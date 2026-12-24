@@ -1282,7 +1282,7 @@ promotion into `.github/workflows/multi-target.yml`).
     commitment (`TvElfObj` with strict O(B) build / O(|q|) lookup bitwise UTF-8 `StrTrie` + AIR/MIR
     arity-bound & manifest-pinned `ExportAbiSig` / `requireFullExportSigs` emitted in `--lib --out-obj`
     certs + `ObjProfile.freestandingLeaf`/`STV_HIDDEN` Lean library policy + `MirRefinesAirH_ElfCommitted` /
-    `source_to_mir_elf_committed_sound`) with 32-file TCB-owned x86-64/AArch64 binary binders
+    `source_to_mir_elf_committed_sound`) with 40-file TCB-owned x86-64/AArch64 binary binders
     (`tv_elf_obj_{bind,arch,abi,a64_abi}.aln`), typed-vector `h.check`/`h.is` subtags, `l.clz`,
     hardware-exact x86-64 sign-flag `sfSet`/`sfClr`, O(n) multi-branch `cond` folding, and 34
     universal/boundary/ABI/visibility/guard/TC-param mutant impossibility proofs; `0 sorry`, `0

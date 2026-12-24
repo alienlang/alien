@@ -9,6 +9,9 @@
   (import sh :as sh)
   (import crypto :as crypto)
   (import rv_mk_wiring :as mkw)
+  (import rv_proof_value :as pv)
+  (import rv_harness :as rvh)
+  (import rv_collateral :as rvc)
   (export check-provenance-file
           run-provenance-check
           run-provenance-audit
@@ -799,6 +802,10 @@
       (let ((r (exec-pins-check root root-rp rel (car pins))))
         (if (eq (car r) 'ok) (verify-all-pins-tags root root-rp rel (cdr pins)) r))))
 
+  ;; True iff an Alien harness reaches, observes and compares the exact proof path at run time.
+  (def- live-harness-p ((raw str) (rel str)) -> bool
+    (rvh/harness-live-p raw (lambda ((x str)) (path-contains x rel))))
+
   ;; Verify all explicit `-- @alien-diff-harness:` paths: dedicated `.aln`/`.lean` (never self, never run_verify/Makefile),
   ;; directly invoked in an unconditional Makefile recipe (shared closed-world allowlist + `+x` check for direct `.aln`).
   (def- verify-diff-harness-tags ((root str) (root-rp (? str)) (rel str) (dhs (list str)) (mk-lines (list str))) (!fs-ro !exec)
@@ -834,6 +841,8 @@
                      (cons 'err (cat "-- @alien-diff-harness: Lean harness '" p "' must reside in same directory as '" rel "'")))
                     ((null (member stem (at lsc 6)))
                      (cons 'err (cat "-- @alien-diff-harness: Lean harness '" p "' does not import module '" stem "'")))
+                    ((not (pv/harness-uses-p lnorm (read-file (sh/path-join root rel))))
+                     (cons 'err (cat "-- @alien-diff-harness: Lean harness '" p "' never evaluates or states anything about '" stem "'")))
                     (t (verify-diff-harness-tags root root-rp rel (cdr dhs) mk-lines)))))
                (t
                 (let ((body (read-stripped-if-file (cdr sp) 59)))
@@ -842,6 +851,8 @@
                      (cons 'err (cat "-- @alien-diff-harness: file has no active code: " p)))
                     ((not (path-contains body rel))
                      (cons 'err (cat "-- @alien-diff-harness: " p " does not reference exact path '" rel "'")))
+                    ((not (live-harness-p body rel))
+                     (cons 'err (cat "-- @alien-diff-harness: " p " is a no-op: nothing reachable from xa-cli-main reads or runs and compares '" rel "'")))
                     (t (verify-diff-harness-tags root root-rp rel (cdr dhs) mk-lines))))))))))))
 
   ;; Check whether an untagged legacy file has a live sibling `.pins` or wired differential/manifest harness.
@@ -930,6 +941,8 @@
             (cons 'err "design-spec tier must not contain '-- BEGIN EXTRACTED' generated blocks"))
            (gen-ban
             (cons 'err "design-spec tier must not carry a mechanical extraction generator header"))
+           ((not (pv/registered-design-spec-p root rel (read-file (sh/path-join root rel))))
+            (cons 'err "design-spec requires the unchanged registered legacy obligation"))
            (t (cons 'ok "design-spec"))))
         (t (cons 'err (cat "invalid provenance tier: " tier))))))
 
@@ -983,7 +996,7 @@
                (walk-lean-entries root-rp abs-dir rel-pfx (cdr entries) depth
                  (walk-lean-entries root-rp crp crel (sys-readdir crp) (fx+ depth 1) acc))
                (walk-lean-entries root-rp abs-dir rel-pfx (cdr entries) depth acc))))
-          ((s/ends-with e ".lean")
+          ((pv/lean-path-p e)
            (walk-lean-entries root-rp abs-dir rel-pfx (cdr entries) depth (cons crel acc)))
           (t (walk-lean-entries root-rp abs-dir rel-pfx (cdr entries) depth acc))))))
 
@@ -1103,10 +1116,9 @@
                     ",\"invalid_tags\":" (str inv) "}"))
         (if (fx> inv 0) (progn (print-errs-loop errs) 1) 0))))
 
-  ;; True iff rel is a `.lean` path under bench/verify/ or lib/.
+  ;; The range gate also covers drivers, benchmarks and new roots outside the legacy audit (case-insensitive).
   (def- tracked-lean-path-p ((rel str)) -> bool
-    (and (s/ends-with rel ".lean")
-         (or (s/starts-with rel "bench/verify/") (s/starts-with rel "lib/"))))
+    (pv/lean-path-p rel))
 
   ;; True iff rel is a `.pins` path under bench/verify/ or lib/.
   (def- tracked-pins-path-p ((rel str)) -> bool
@@ -1218,6 +1230,15 @@
           "lib/db_mobile/admit.aln"
           "bench/verify/db_mobile/check-db-mobile-vectors.aln"))
 
+  ;; Source and harness paths named by one `.pins` manifest.
+  (def- pins-text-deps ((raw str)) -> (list str)
+    (let* ((pr (try-parse-lisp raw))
+           (hd (if (and (eq (at pr 0) 'ok) (pairp (at pr 1)) (pairp (car (at pr 1)))) (car (car (at pr 1))) nil)))
+      (cond
+        ((eq hd 'db-mobile-pin) (db-mobile-pin-deps))
+        ((or (eq hd 'lean-pins) (eq hd 'ml-mobile-pin)) (extract-sexp-pins-deps (cdr (car (at pr 1))) nil))
+        (t (extract-kv-pins-deps (s/split-lines (norm-lf raw)) nil)))))
+
   ;; Extract all transitive source/harness paths referenced inside `.pins` manifests, caching parses in pcache.
   (def- collect-pins-source-deps ((snap str) (root-rp (? str)) (pins-rels (list str)) (pcache (map str (list str))) (acc (list str))) (!fs-ro !exec)
     (if (null pins-rels)
@@ -1228,16 +1249,7 @@
           (let ((sp (safe-repo-path-rp snap root-rp pr-rel)))
             (if (not (eq (car sp) 'ok))
               (collect-pins-source-deps snap root-rp (cdr pins-rels) (put pcache pr-rel nil) acc)
-              (let* ((raw (read-file (cdr sp)))
-                     (pr (try-parse-lisp raw))
-                     (hd (if (and (eq (at pr 0) 'ok) (pairp (at pr 1)) (pairp (car (at pr 1))))
-                           (car (car (at pr 1)))
-                           nil))
-                     (sub-deps (cond
-                                 ((eq hd 'db-mobile-pin) (db-mobile-pin-deps))
-                                 ((or (eq hd 'lean-pins) (eq hd 'ml-mobile-pin))
-                                  (extract-sexp-pins-deps (cdr (car (at pr 1))) nil))
-                                 (t (extract-kv-pins-deps (s/split-lines (norm-lf raw)) nil)))))
+              (let ((sub-deps (pins-text-deps (read-file (cdr sp)))))
                 (collect-pins-source-deps snap root-rp (cdr pins-rels) (put pcache pr-rel sub-deps)
                   (append sub-deps acc)))))))))
 
@@ -1303,6 +1315,9 @@
       nil
       (let ((p (car chg-all)))
         (if (or (has gw-set p)
+                (s/starts-with p ".github/workflows/")
+                (s/starts-with p "tools/ci/")
+                (equal p "lean-toolchain")
                 (and (s/ends-with p ".aln") (s/contains p "extraction"))
                 (equal (sh/basename p) "os_spec_extract.aln"))
           t
@@ -1340,7 +1355,7 @@
           (let ((oldp (car (cdr toks)))
                 (newp (car (cdr (cdr toks)))))
             (parse-rename-pairs (cdr (cdr (cdr toks)))
-              (if (and (s/ends-with oldp ".lean") (s/ends-with newp ".lean"))
+              (if (and (pv/lean-path-p oldp) (pv/lean-path-p newp))
                 (cons (cons oldp newp) acc)
                 acc)))
           (parse-rename-pairs (cdr toks) acc)))))
@@ -1418,6 +1433,16 @@
                    (progn
                      (print-err (cat "  [FAIL] modified " p ": cannot convert an existing non-generated proof into an exempt generated output"))
                      (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx (put checked p t) (fx+ fails 1))))
+                  ((and (not (negative-fixture-p p))
+                        (let ((old-raw (at old-r 1))
+                              (new-raw (read-file abs)))
+                          (or (not (or (pv/obligations-preserved-p old-raw new-raw cur-gen)
+                                       (and (has (at ctx 6) p) (pv/debt-prune-p old-raw new-raw))))
+                              (not (pv/sites-monotonic-p (cons "m" (cons "" (pv/surface old-raw)))
+                                                         (cons "m" (cons "" (pv/surface new-raw))))))))
+                   (progn
+                     (print-err (cat "  [FAIL] modified " p ": dropped/weakened obligation or increased/invalid resource limit"))
+                     (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx (put checked p t) (fx+ fails 1))))
                   ((not (or cur-tagged old-tagged))
                    (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx checked fails))
                   (t
@@ -1471,12 +1496,839 @@
               (progn (print-err (cat "  [FAIL] pins " pp ": " (cdr r)))
                      (ratchet-check-standalone-pins snap root-rp (cdr pins-paths) rev (fx+ fails 1)))))))))
 
-  ;; Run NUL-delimited `--no-renames` git diff across the repo (or scoped dirs when scoped-p=t).
-  (def- git-diff-z ((root str) (filter str) (base-sha str) (head-sha (? str)) (scoped-p bool)) (!exec)
-    (let* ((base-argv (list "git" "-C" root "-c" "core.quotePath=false" "diff" "-z" "--no-renames" "--name-only" (cat "--diff-filter=" filter) base-sha))
-           (mid (if (null head-sha) base-argv (append base-argv (list head-sha))))
-           (argv (if scoped-p (append mid (list "--" "bench/verify" "lib")) mid)))
-      (sh/exec-cmd argv "")))
+  ;; NUL-delimited paths across the entire repository. Renames cannot buy a fresh identity.
+  (def- git-diff-z (root filter base-sha head-sha) !exec
+    (let ((args (list "git" "-C" root "diff" "-z" "--no-renames" "--no-ext-diff" "--name-only"
+                      (cat "--diff-filter=" filter) base-sha)))
+      (sh/exec-cmd (if head-sha (append args (list head-sha "--")) (append args (list "--"))) "")))
+
+  ;; Accepted SHA-256 digests of the whole trusted-comparison CI step, first line through the line before the next step.
+  ;; The gate always runs from the trusted base, so rotate in two commits: add the new digest here, then edit the step.
+  (def- ci-step-digests () -> (list str)
+    (list "ba2a890d134c8d315e44dd37fb0e5f8b1b1a1b1a8db506b1003bd22ae890dda2"))
+
+  ;; First line of the trusted-comparison step.
+  (def- ci-step-head () -> str "      - name: Pin proof comparison to the event base")
+
+  ;; Leading spaces of a line, or -1 when blank.
+  (def- indent-of ((ln str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) -1) ((fx= (byte ln i) 32) (indent-of ln (fx+ i 1) n)) (t i)))
+
+  ;; Collect a step's lines up to the next step or the end of the job.
+  (def- take-step ((lines (list str)) (acc (list str))) -> str
+    (if (or (null lines)
+            (s/starts-with (car lines) "      - ")
+            (let ((d (indent-of (car lines) 0 (len (car lines))))) (and (fx>= d 0) (fx< d 6))))
+      (string-join (reverse acc) "\n")
+      (take-step (cdr lines) (cons (car lines) acc))))
+
+  ;; Header of the trusted job, in order. A trailing `*` accepts any plain value. All 30 shards must be listed: the
+  ;; comparison runs on shard 0 and every Lean suite runs on exactly one of them.
+  (def- ci-job-header () -> (list str)
+    (list "    name: Linux x86-64 Lean 4.36.0 verification (shard ${{ matrix.shard }}/30)" "    runs-on: ubuntu-*"
+          "    needs: [bootstrap-and-crossbuild]" "    timeout-minutes: *" "    strategy:" "      fail-fast: false" "      matrix:"
+          "        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]"))
+
+  ;; Accepted SHA-256 digests of the whole `bootstrap-and-crossbuild` job, comments included. It packs the tools that the
+  ;; trusted job runs, so one extra step there could replace `build/alien-run`. Rotate like `ci-step-digests`.
+  (def- ci-bootstrap-digests () -> (list str)
+    (list "13e0823e9fb348dcc60f4b23d772703f76cfc381339ae30740c0f229201909ce"))
+
+  ;; Keys of the job that builds the tools the trusted job runs. When it is skipped, the trusted job is skipped with it.
+  (def- ci-bootstrap-header () -> (list str)
+    (list "    name: Linux x86-64 bootstrap (Stage-2 == Stage-3), tools & cross-target artifacts" "    runs-on: ubuntu-*"
+          "    needs: [changes]" "    if: needs.changes.outputs.code == 'true'" "    timeout-minutes: *" "    steps:"))
+
+  ;; Accepted SHA-256 digests of the `changes` job without blank and comment lines. It decides whether the other two jobs
+  ;; run at all. Rotate like `ci-step-digests`.
+  (def- ci-changes-digests () -> (list str)
+    (list "78e8fb3c1fcc95fce4e1a673316a5e50e4a448492ddfe77e0497f5bb470cef5a"))
+
+  ;; True iff every byte of x from i is a lowercase letter, a digit, `.` or `-`.
+  (def- plain-value-p ((x str) (i i64)) -> bool
+    (or (fx>= i (len x))
+        (let ((c (byte x i)))
+          (and (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx= c 46) (fx= c 45)) (plain-value-p x (fx+ i 1))))))
+
+  ;; True iff lines are exactly the patterns pats.
+  (def- lines-match-p ((lines (list str)) (pats (list str))) -> bool
+    (cond
+      ((or (null lines) (null pats)) (and (null lines) (null pats)))
+      ((let ((ln (car lines)) (p (car pats)))
+         (if (s/ends-with p "*")
+           (let ((k (fx- (len p) 1))) (and (s/starts-with ln (sub p 0 k)) (fx> (len ln) k) (plain-value-p ln k)))
+           (equal ln p)))
+       (lines-match-p (cdr lines) (cdr pats)))
+      (t nil)))
+
+  ;; Lines of a job body indented less than its steps. A `continue-on-error` at any depth stays in, so it never matches.
+  (def- job-keys ((lines (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null lines) (reverse acc))
+      ((or (fx< (indent-of (car lines) 0 (len (car lines))) 6) (s/contains (car lines) "continue-on-error"))
+       (job-keys (cdr lines) (cons (car lines) acc)))
+      (t (job-keys (cdr lines) acc))))
+
+  ;; True iff YAML and this line scanner see the same lines. YAML also breaks lines at a carriage return, U+0085, U+2028
+  ;; and U+2029, which could end a comment and hide a key behind it.
+  (def- ci-lines-plain-p ((raw str)) -> bool
+    (and (fx< (bytes-find-byte raw 0 13) 0)
+         (fx< (string-find raw (s/hex-to-bytes "c285") 0) 0)
+         (fx< (string-find raw (s/hex-to-bytes "e280a8") 0) 0)
+         (fx< (string-find raw (s/hex-to-bytes "e280a9") 0) 0)))
+
+  ;; Accepted SHA-256 digests of every line between the trusted job's `steps:` and the comparison step. Those steps check
+  ;; out the tree and unpack the tools the comparison runs, so any extra or edited step there is rejected. Rotate like
+  ;; `ci-step-digests`.
+  (def- ci-prefix-digests () -> (list str)
+    (list "0f01aebb0166b4c08d808a09ad439b0f325160126c21c2052a3c5ba2cc3d7e63"))
+
+  ;; Trigger block of the workflow. Dropping `push` or `pull_request`, or filtering their paths, would skip the gate.
+  (def- ci-triggers () -> (list str)
+    (list "on:" "  push:" "    branches: [main]" "  pull_request:" "    branches: [main]" "  workflow_dispatch:"))
+
+  ;; Content lines of a top-level key other than `on:` and `jobs:`. Any other key, such as `defaults:` or `env:`, could
+  ;; reroute every step, and other values of these could cancel a run or hand its token more rights.
+  (def- ci-top-block-ok-p ((lines (list str))) -> bool
+    (or (equal lines (list "name: Multi-Target CI"))
+        (equal lines (list "permissions:" "  contents: read"))
+        (equal lines (list "concurrency:" "  group: multi-target-${{ github.ref }}" "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}"))))
+
+  ;; True iff ln is a plain `name:` job key. A quoted or anchored key could repeat a pinned job under another spelling.
+  (def- ci-job-key-p ((ln str)) -> bool
+    (let ((n (len ln))) (and (fx> n 3) (s/starts-with ln "  ") (s/ends-with ln ":") (plain-value-p (sub ln 2 (fx- n 1)) 0))))
+
+  ;; Lines up to the last one with content.
+  (def- drop-blank-tail ((rev (list str))) -> (list str)
+    (if (and (pairp rev) (ci-blank-p (car rev))) (drop-blank-tail (cdr rev)) (reverse rev)))
+
+  ;; True iff a line carries no YAML content.
+  (def- ci-blank-p ((ln str)) -> bool
+    (or (fx< (indent-of ln 0 (len ln)) 0) (s/starts-with (s/trim ln) "#")))
+
+  ;; Lines from the first to just before the next content line indented at most lim, in order, as (block . rest).
+  (def- take-block ((lines (list str)) (lim i64) (acc (list str)))
+    (if (or (null lines) (and (not (ci-blank-p (car lines))) (fx<= (indent-of (car lines) 0 (len (car lines))) lim)))
+      (cons (reverse acc) lines)
+      (take-block (cdr lines) lim (cons (car lines) acc))))
+
+  ;; Drop blank and comment lines.
+  (def- content-lines ((lines (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null lines) (reverse acc))
+      ((ci-blank-p (car lines)) (content-lines (cdr lines) acc))
+      (t (content-lines (cdr lines) (cons (car lines) acc)))))
+
+  ;; Split lines at the first one that starts with want: (before . rest from it), or nil when absent.
+  (def- split-lines-at ((lines (list str)) (want str) (acc (list str)))
+    (cond
+      ((null lines) nil)
+      ((s/starts-with (car lines) want) (cons (reverse acc) lines))
+      (t (split-lines-at (cdr lines) want (cons (car lines) acc)))))
+
+  ;; Accepted SHA-256 digests of every line after the comparison step, up to the last one with content. That is the step
+  ;; which checks extraction drift and runs all Lean suites, split into as many shards as the matrix has, so a skipped,
+  ;; shortened or extended suite run is rejected. Rotate like `ci-step-digests`.
+  (def- ci-suite-digests () -> (list str)
+    (list "0f51dbc672e8dca5eabdc9036faf6d51301701d5fbb0ab6a3bb9c0201837f8d4"))
+
+  ;; Lines after the step whose lines come first.
+  (def- after-step ((lines (list str))) -> (list str)
+    (cond
+      ((or (null lines) (s/starts-with (car lines) "      - ")) lines)
+      (t (after-step (cdr lines)))))
+
+  ;; Judge the body of `lean-verify:`: the exact header, one `steps:` key, the pinned step prefix, the pinned comparison
+  ;; step, the pinned suite run, and nothing after the steps.
+  (def- ci-job-ok-p ((body (list str))) -> bool
+    (let ((sp (split-lines-at body "    steps:" nil)))
+      (and sp (equal (cadr sp) "    steps:") (lines-match-p (content-lines (car sp) nil) (ci-job-header))
+           (let* ((blk (take-block (cddr sp) 4 nil))
+                  (cs (split-lines-at (car blk) (ci-step-head) nil)))
+             (and cs (null (content-lines (cdr blk) nil))
+                  (not (null (member (crypto/sha256-hex (string-join (car cs) "\n")) (ci-prefix-digests))))
+                  (not (null (member (crypto/sha256-hex (take-step (cddr cs) (list (cadr cs)))) (ci-step-digests))))
+                  (not (null (member (crypto/sha256-hex (string-join (drop-blank-tail (reverse (after-step (cddr cs)))) "\n")) (ci-suite-digests)))))))))
+
+  ;; ---- Jobs outside the pins ----
+  ;; Any other job may read the packed tools but never replace them between the two pinned jobs, nor save a cache that a
+  ;; pinned job restores. GitHub reads YAML, where `"\x6fverwrite"`, an alias or a flow mapping can spell a key in ways a
+  ;; text search misses, so these jobs must keep to plain block style, use known actions only, and give artifacts and
+  ;; caches literal names of their own.
+
+  ;; End of the plain key at i: letters, digits, `_` and `-`.
+  (def- key-end ((ln str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((c (byte ln i))) (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 45))))
+      (key-end ln (fx+ i 1) n)
+      i))
+
+  ;; True iff every byte of x from i belongs to a flat list of plain words, such as `0, 1` or `changes`.
+  (def- flat-list-p ((x str) (i i64)) -> bool
+    (or (fx>= i (len x))
+        (and (or (fx> (key-end x i (len x)) i) (not (null (member (byte x i) '(32 44 46))))) (flat-list-p x (fx+ i 1)))))
+
+  ;; True iff YAML reads the value v exactly as it is written: plain text, a quoted string without escapes that ends on
+  ;; its line, a flat list, or the header of a block scalar.
+  (def- plain-scalar-p ((v str)) -> bool
+    (let* ((n (len v)) (c (if (fx= n 0) 0 (byte v 0))) (q (if (or (fx= c 34) (fx= c 39)) (sub v 0 1) "")))
+      (cond
+        ((fx= n 0) t)
+        ((not (equal q "")) (and (fx> n 1) (s/ends-with v q) (fx= (len (s/split-char v c)) 3) (fx< (bytes-find-byte v 0 92) 0)))
+        ((fx= c 91) (and (s/ends-with v "]") (flat-list-p (sub v 1 (fx- n 1)) 0)))
+        ((or (fx= c 124) (fx= c 62)) (not (null (member v '("|" "|-" "|+" ">" ">-" ">+")))))
+        (t (null (member c '(123 125 93 38 42 33 37 64 96 35 44 63)))))))
+
+  ;; One line as #(column item key value), or nil when it is no plain `key: value`, `- key: value` or `- value`. column is
+  ;; where the key starts and item is true after a dash. YAML also reads a mapping after `-  `, `- - ` or in `- key : value`,
+  ;; so more than one blank after the dash, or a colon in a plain value, is no plain line.
+  (def- yaml-entry ((ln str)) -> any
+    (let* ((n (len ln)) (d (indent-of ln 0 n)) (item (s/starts-with (sub ln d n) "- ")) (i (if item (fx+ d 2) d)) (e (key-end ln i n))
+           (keyed (and (fx> e i) (fx< e n) (fx= (byte ln e) 58) (or (fx= (fx+ e 1) n) (fx= (byte ln (fx+ e 1)) 32))))
+           (v (s/trim (sub ln (if keyed (fx+ e 1) i) n)))
+           (wide (and item (fx< i n) (or (fx= (byte ln i) 32) (fx= (byte ln i) 9)))) (hidden (and (not keyed) (fx>= (bytes-find-byte v 0 58) 0))))
+      (if (and (or keyed (and item (fx> (len v) 0))) (not wide) (not hidden) (plain-scalar-p v)) (vec i item (if keyed (sub ln i e) "") v) nil)))
+
+  ;; Entries of all lines, or 'odd as soon as one is not plain. Lines of a block scalar, which are indented more than the
+  ;; key at column skip, are text; skip is -1 outside of one.
+  (def- yaml-entries ((lines (list str)) (skip i64) (acc (list any))) -> any
+    (cond
+      ((null lines) (reverse acc))
+      ((or (ci-blank-p (car lines)) (and (fx>= skip 0) (fx> (indent-of (car lines) 0 (len (car lines))) skip))) (yaml-entries (cdr lines) skip acc))
+      (t
+       (let ((e (yaml-entry (car lines))))
+         (if (null e)
+           'odd
+           (yaml-entries (cdr lines) (if (or (s/starts-with (at e 3) "|") (s/starts-with (at e 3) ">")) (at e 0) -1) (cons e acc)))))))
+
+  ;; Name of the action a `uses:` value runs, without its version.
+  (def- action-name ((v str)) -> str (car (s/split-char v 64)))
+
+  ;; Actions that jobs outside the pins may run. Others, including local and reusable ones, could replace an artifact.
+  (def- ci-known-actions () -> (list str)
+    (list "actions/checkout" "actions/cache" "actions/cache/restore" "actions/cache/save" "actions/upload-artifact" "actions/download-artifact"))
+
+  ;; x from i with ASCII capitals in lower case, after the pieces acc.
+  (def- lower ((x str) (i i64) (acc (list str))) -> str
+    (if (fx>= i (len x))
+      (string-join (reverse acc) "")
+      (let ((c (byte x i))) (lower x (fx+ i 1) (cons (if (and (fx>= c 65) (fx<= c 90)) (sub "abcdefghijklmnopqrstuvwxyz" (fx- c 65) (fx- c 64)) (sub x i (fx+ i 1))) acc)))))
+
+  ;; True iff every entry of an upload step is an expected key, no value names the packed tools, and the artifact name is
+  ;; a literal.
+  (def- upload-ok-p ((es (list any))) -> bool
+    (or (null es)
+        (let* ((e (car es)) (k (at e 2)) (v (at e 3)))
+          (and (not (null (member k '("name" "uses" "id" "if" "with" "path" "retention-days" "if-no-files-found" "compression-level"))))
+               (not (s/contains (lower v 0 nil) "linux-x64-build"))
+               (or (not (equal k "name")) (fx<= (at e 0) 8) (and (fx> (len v) 0) (plain-value-p v 0)))
+               (upload-ok-p (cdr es))))))
+
+  ;; Prefixes of the cache keys that the pinned jobs restore: the Lean toolchain with its build cache, and the seed compiler.
+  ;; They also restore the newest entry below the prefix, so one entry another job saves there would replace what they run.
+  (def- ci-pinned-caches () -> (list str) (list "lean-4.36.0" "alien-seed"))
+
+  ;; End of the literal part of a cache key: letters, digits, `_`, `-` and `.`.
+  (def- literal-end ((v str) (i i64)) -> i64
+    (let ((e (key-end v i (len v)))) (if (and (fx< e (len v)) (fx= (byte v e) 46)) (literal-end v (fx+ e 1)) e)))
+
+  ;; True iff a cache key with the literal start p can never name an entry in ps. open marks one that a computed part
+  ;; follows, which could spell the rest of a pinned prefix. Both cases of letters count as one.
+  (def- cache-key-free-p ((p str) (v str) (open bool) (ps (list str))) -> bool
+    (or (null ps)
+        (and (not (s/contains v (car ps))) (not (and open (s/starts-with (car ps) p))) (cache-key-free-p p v open (cdr ps)))))
+
+  ;; True iff the step es, which saves a cache, has expected inputs only and a key that starts with literal text of its own.
+  (def- cache-ok-p ((es (list any)) (keyed bool)) -> bool
+    (if (null es)
+      keyed
+      (let* ((e (car es)) (k (at e 2)) (v (lower (at e 3) 0 nil)) (n (literal-end v 0)))
+        (and (not (null (member k '("name" "uses" "id" "if" "with" "path" "key" "restore-keys" "enableCrossOsArchive" "fail-on-cache-miss" "lookup-only" "upload-chunk-size"))))
+             (or (not (equal k "key")) (and (fx> n 0) (cache-key-free-p (sub v 0 n) v (fx< n (len v)) (ci-pinned-caches))))
+             (cache-ok-p (cdr es) (or keyed (equal k "key")))))))
+
+  ;; True iff the step or job header es runs known actions only, uploads nothing in place of the packed tools and saves no
+  ;; cache the pinned jobs restore. `uses:` belongs at the column of a step, where the checks of its inputs expect it.
+  (def- step-ok-p ((es (list any)) (all (list any))) -> bool
+    (or (null es)
+        (let* ((e (car es)) (a (if (equal (at e 2) "uses") (action-name (at e 3)) "")))
+          (and (or (equal a "") (and (fx= (at e 0) 8) (not (null (member a (ci-known-actions))))))
+               (or (not (or (equal a "actions/cache") (equal a "actions/cache/save"))) (cache-ok-p all nil))
+               (not (and (equal (at e 2) "permissions") (fx<= (at e 0) 4)))
+               (or (not (equal a "actions/upload-artifact")) (upload-ok-p all))
+               (step-ok-p (cdr es) all)))))
+
+  ;; Judge the entries of a job step by step. cur holds the ones of the current step, newest first.
+  (def- steps-ok-p ((es (list any)) (cur (list any))) -> bool
+    (cond
+      ((null es) (step-ok-p cur cur))
+      ((and (at (car es) 1) (fx= (at (car es) 0) 8)) (and (step-ok-p cur cur) (steps-ok-p (cdr es) (list (car es)))))
+      (t (steps-ok-p (cdr es) (cons (car es) cur)))))
+
+  ;; Accepted SHA-256 digests of the two steps of `cold-bootstrap-x64` that look up and save its own cache, without blank and
+  ;; comment lines. The save step takes its key from the output of the lookup, so nothing but the text of both shows that
+  ;; the key is harmless. Rotate like `ci-step-digests`.
+  (def- ci-cold-cache-digests () -> (list str)
+    (list "d6814fa2506b71f76df6b84a414231fea21996c2154eacdf29d706da486acc10"
+          "9be33361e1c03ff405598148b0ac814fc37928fba86d929523dd523e7d822876"))
+
+  ;; Digest of the step of body whose first line starts with want, or "".
+  (def- step-digest ((body (list str)) (want str)) -> str
+    (let ((sp (split-lines-at body want nil)))
+      (if (null sp) "" (crypto/sha256-hex (string-join (content-lines (s/split-char (take-step (cddr sp) (list (cadr sp))) 10) nil) "\n")))))
+
+  ;; Number of lines that contain x.
+  (def- lines-with ((lines (list str)) (x str) (n i64)) -> i64
+    (if (null lines) n (lines-with (cdr lines) x (if (s/contains (car lines) x) (fx+ n 1) n))))
+
+  ;; Body of `cold-bootstrap-x64` without its pinned save step, or all of it when that step, the lookup its key comes from or
+  ;; the name that ties them together is not the known one. A computed key is then rejected like in any other job.
+  (def- drop-cold-save ((body (list str))) -> (list str)
+    (let ((look "      - name: Check whether exact-hash cold docs-toolchain cache entry") (save "      - name: Publish exact-hash cold-bootstrapped docs toolchain"))
+      (if (and (equal (list (step-digest body look) (step-digest body save)) (ci-cold-cache-digests)) (fx= (lines-with body "cold-docs-lookup" 0) 3))
+        (let ((sp (split-lines-at body save nil))) (append (car sp) (after-step (cddr sp))))
+        body)))
+
+  ;; True iff the job with key line ln, which is outside the pins, cannot touch the packed tools or the caches of the pinned jobs.
+  (def- ci-foreign-job-ok-p ((ln str) (body (list str))) -> bool
+    (let ((es (yaml-entries (if (equal ln "  cold-bootstrap-x64:") (drop-cold-save body) body) -1 nil))) (and (not (eq es 'odd)) (steps-ok-p es nil))))
+
+  ;; Weight of the job key ln when its body is acceptable: 1 for the trusted job, 10 for the tool build and 100 for the
+  ;; path filter in front of both. -1 rejects the workflow and 0 marks a job the comparison does not depend on.
+  (def- ci-job-weight ((ln str) (body (list str))) -> i64
+    (let ((lines (content-lines body nil)))
+      (cond
+        ((s/contains ln "lean-verify") (if (and (equal ln "  lean-verify:") (ci-job-ok-p body)) 1 -1))
+        ((s/contains ln "bootstrap-and-crossbuild")
+         (if (and (equal ln "  bootstrap-and-crossbuild:") (lines-match-p (job-keys lines nil) (ci-bootstrap-header))
+                  (not (null (member (crypto/sha256-hex (string-join (drop-blank-tail (reverse body)) "\n")) (ci-bootstrap-digests)))))
+           10
+           -1))
+        ((equal ln "  changes:")
+         (if (null (member (crypto/sha256-hex (string-join lines "\n")) (ci-changes-digests))) -1 100))
+        ((ci-foreign-job-ok-p ln body) 0)
+        (t -1))))
+
+  ;; Walk the top level of the workflow once. seen lists the top-level keys so far: a repeated one is rejected, because
+  ;; YAML readers keep only one of them. Jobs count only inside the single `jobs:` block. Returns the sum of the job
+  ;; weights, or -1 as soon as a trigger, a top-level key or a weighted job deviates.
+  (def- ci-scan ((lines (list str)) (seen (list str)) (good i64)) -> i64
+    (if (null lines)
+      (if (and (member "on" seen) (member "jobs" seen)) good -1)
+      (let* ((ln (car lines)) (key (car (s/split-char ln 58))))
+        (cond
+          ((ci-blank-p ln) (ci-scan (cdr lines) seen good))
+          ((or (not (fx= (indent-of ln 0 (len ln)) 0)) (member key seen)) -1)
+          ((equal ln "jobs:")
+           (let* ((b (take-block (cdr lines) 0 nil)) (w (ci-jobs-weight (car b) 0))) (if (fx< w 0) -1 (ci-scan (cdr b) (cons key seen) (fx+ good w)))))
+          (t
+           (let* ((b (take-block (cdr lines) 0 nil)) (all (cons ln (content-lines (car b) nil))))
+             (if (or (equal all (ci-triggers)) (ci-top-block-ok-p all)) (ci-scan (cdr b) (cons key seen) good) -1)))))))
+
+  ;; Sum of the weights of the jobs in a `jobs:` block, or -1.
+  (def- ci-jobs-weight ((lines (list str)) (good i64)) -> i64
+    (cond
+      ((null lines) good)
+      ((ci-blank-p (car lines)) (ci-jobs-weight (cdr lines) good))
+      ((not (ci-job-key-p (car lines))) -1)
+      (t
+       (let* ((b (take-block (cdr lines) 2 nil)) (w (ci-job-weight (car lines) (car b))))
+         (cond
+           ((fx< w 0) -1)
+           ((and (fx= w 0) (not (null (split-lines-at (car b) (ci-step-head) nil)))) -1)
+           (t (ci-jobs-weight (cdr b) (fx+ good w))))))))
+
+  ;; True iff workflow text runs exactly one unmodified trusted comparison that nothing in front of it can skip.
+  (def- ci-accepts-p ((raw str)) -> bool
+    (and (ci-lines-plain-p raw) (fx= (ci-scan (s/split-char raw 10) nil 0) 111)))
+
+  ;; Verify both CI workflow files exist (non-symlink), are byte-identical, and run exactly one unmodified
+  ;; trusted-comparison step in a job that cannot skip or soften it.
+  (def- ci-workflows-wired-p ((snap str)) -> bool !fs-ro
+    (let ((gh-rel ".github/workflows/multi-target.yml")
+          (ci-rel "tools/ci/multi-target.yml"))
+      (if (not (and (pv/regular-no-symlink-p snap gh-rel)
+                    (pv/regular-no-symlink-p snap ci-rel)))
+        nil
+        (let ((gh-raw (read-file (sh/path-join snap gh-rel)))
+              (ci-raw (read-file (sh/path-join snap ci-rel))))
+          (and (equal gh-raw ci-raw)
+               (ci-accepts-p gh-raw))))))
+
+  ;; Only unconditional, verify-reachable commands from the strict parser plus synced CI workflows count.
+  (def- gate-wired-p ((snap str) (lines (list str))) -> bool !fs-ro
+    (and (pv/regular-no-symlink-p snap "bench/verify/rv_proof_value.aln")
+         (pv/regular-no-symlink-p snap "bench/verify/audit_proof_value.aln")
+         (not (null (member "build/alien-run --lib-dir lib bench/verify/audit_proof_value.aln" lines)))
+         (not (null (member "build/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --all --require-lean" lines)))
+         (not (null (member "build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit" lines)))
+         (not (null (member "build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet \"$$PRE_PUSH_BASE\" --head HEAD" lines)))
+         (not (null (member "build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet HEAD" lines)))
+         (not (null (member "build/alien-run --lib-dir lib bench/verify/audit_proof_value.aln --self-test" lines)))
+         (not (null (member "build/alien-run --lib-dir lib tests/lean_provenance_test.aln" lines)))
+         (ci-workflows-wired-p snap)))
+
+  ;; Count entries in a lockfile map whose role starts with "debt:".
+  (def- count-debt-entries ((ks (list str)) (reg (map str any)) (acc i64)) -> i64
+    (if (null ks)
+      acc
+      (let ((role (car (get reg (car ks)))))
+        (count-debt-entries (cdr ks) reg (if (s/starts-with role "debt:") (fx+ acc 1) acc)))))
+
+  ;; Verify provenance tier matches the lockfile role prefix (`extract:*` or `pinned:*`).
+  (def- tier-matches-role-p ((role str) (tier str)) -> bool
+    (cond
+      ((s/starts-with role "extract:") (or (equal tier "extracted") (equal tier "extracted (inline)")))
+      ((s/starts-with role "pinned:") (equal tier "pinned-model"))
+      (t nil)))
+
+  ;; Verify a newly added `support:*` `.lean` file is genuinely wired support (never uncoupled debt disguised as support).
+  (def- valid-new-support-p ((snap str) (p str) (role str) (ctx (vec any))) -> bool (!fs-ro !exec)
+    (let* ((raw (read-file (sh/path-join snap p)))
+           (sc (scan-lean-file (norm-lf raw))))
+      (cond
+        ((equal role "support:generated") (generated-lean-p p (at sc 7) (at sc 4) (at ctx 4)))
+        ((equal role "support:foundation") (support-lib-p p))
+        ((equal role "support:negative") (negative-fixture-p p))
+        ((or (equal role "support:driver") (equal role "support:benchmark") (equal role "support:certificate-input"))
+         (has-path-tok (at ctx 1) p))
+        (t nil))))
+
+  ;; Report one range violation.
+  (def- range-fail ((msg str)) -> i64 !io
+    (progn (print-err (cat "  [FAIL] proof-value range: " msg)) 1))
+
+  ;; Contents of path p at commit sha, or nil when absent.
+  (def- blob-at ((root str) (sha str) (p str)) -> (? str) !exec
+    (let ((r (sh/exec-cmd (list "git" "-C" root "show" (cat sha ":" p)) "")))
+      (if (fx= (at r 0) 0) (at r 1) nil)))
+
+  ;; Text of a role after its first colon.
+  (def- role-arg ((role str)) -> str
+    (sub role (fx+ (bytes-find-byte role 0 58) 1) (len role)))
+
+  ;; Module name of a `.lean` path.
+  (def- lean-stem ((p str)) -> str
+    (let ((b (sh/basename p))) (sub b 0 (fx- (len b) 5))))
+
+  ;; Last component of a dotted module name.
+  (def- mod-tail ((m str)) -> str
+    (let ((d (s/last-index-of m "."))) (sub m (fx+ d 1) (len m))))
+
+  ;; Repo-relative candidate of a dotted module name.
+  (def- mod-file ((m str)) -> str (cat (s/replace-all m "." "/") ".lean"))
+
+  ;; First import whose module name ends in want, or nil.
+  (def- find-import ((imps (list str)) (want str)) -> (? str)
+    (cond ((null imps) nil) ((equal (mod-tail (car imps)) want) (car imps)) (t (find-import (cdr imps) want))))
+
+  ;; Module names of every `debt:spec-input` file in reg.
+  (def- spec-stems ((ks (list str)) (reg (map str any)) (m (map str bool))) -> (map str bool)
+    (if (null ks)
+      m
+      (spec-stems (cdr ks) reg
+        (if (equal (car (get reg (car ks))) "debt:spec-input") (put m (lean-stem (car ks)) t) m))))
+
+  ;; True iff any file reachable from the worklist through scoped imports imports a spec-input module.
+  (def- reaches-spec-p ((snap str) (root-rp (? str)) (wl (list str)) (seen (map str bool)) (specs (map str bool))) -> bool (!fs-ro !exec)
+    (if (null wl)
+      nil
+      (let* ((p (car wl)) (abs (sh/path-join snap p)))
+        (if (or (has seen p) (not (sh/file-p abs)))
+          (reaches-spec-p snap root-rp (cdr wl) seen specs)
+          (let ((imps (pv/import-names (read-file abs))))
+            (if (any-tail-in-p imps specs)
+              t
+              (reaches-spec-p snap root-rp (push-imports snap root-rp (append (scoped-search-dirs p) (list "bench/verify")) imps (cdr wl))
+                (put seen p t) specs)))))))
+
+  ;; True iff some module name ends in a member of set.
+  (def- any-tail-in-p ((ms (list str)) (set (map str bool))) -> bool
+    (cond ((null ms) nil) ((has set (mod-tail (car ms))) t) (t (any-tail-in-p (cdr ms) set))))
+
+  ;; Push every import that resolves inside dirs.
+  (def- push-imports ((snap str) (root-rp (? str)) (dirs (list str)) (imps (list str)) (wl (list str))) -> (list str) (!fs-ro !exec)
+    (if (null imps)
+      wl
+      (let ((r (resolve-mod-rel snap root-rp dirs (mod-file (car imps)))))
+        (push-imports snap root-rp dirs (cdr imps) (if (null r) wl (cons r wl))))))
+
+  ;; Label after `-- BEGIN EXTRACTED` on 1-based line ln.
+  (def- block-label ((lines (list str)) (ln i64)) -> str
+    (cond
+      ((null lines) "")
+      ((fx> ln 1) (block-label (cdr lines) (fx- ln 1)))
+      (t (let ((x (s/trim (car lines)))) (if (fx> (len x) 18) (s/trim (sub x 18 (len x))) "")))))
+
+  ;; True iff one of the inline blocks is labeled want, ignoring case.
+  (def- any-label-p ((lines (list str)) (begins (list i64)) (want str)) -> bool
+    (cond
+      ((null begins) nil)
+      ((equal (ascii-lower-str (block-label lines (car begins))) (ascii-lower-str want)) t)
+      (t (any-label-p lines (cdr begins) want))))
+
+  ;; Lowercase ASCII letters.
+  (def- ascii-lower-str ((x str)) -> str
+    (lower-loop x 0 (len x) nil))
+
+  ;; Lowercase one byte at a time.
+  (def- lower-loop ((x str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((c (byte x i)))
+        (lower-loop x (fx+ i 1) n
+          (cons (if (and (fx>= c 65) (fx<= c 90)) (sub "abcdefghijklmnopqrstuvwxyz" (fx- c 65) (fx- c 64)) (sub x i (fx+ i 1))) acc)))))
+
+  ;; Transition state #(git-root snapshot base-sha base-lock head-lock ctx spec-stems).
+  (def- tr-ctx (tr) -> (vec any) (at tr 5))
+
+  ;; Number of public statements in raw that use the extracted code named by an `extract:<name>` role, or -1 when the
+  ;; name matches neither an imported extracted module nor an inline block. at-base picks the tree modules come from.
+  (def- role-links ((tr (vec any)) (p str) (role str) (raw str) (at-base bool)) -> i64 (!fs-ro !exec)
+    (let* ((norm (norm-lf raw))
+           (sc (scan-lean-file norm))
+           (want (role-arg role))
+           (m (find-import (filter-extracted-imports (pv/import-names norm) nil) want)))
+      (cond
+        (m (let ((src (load-first tr at-base (scoped-search-dirs p) (mod-file m))))
+             (if (null src) -1 (pv/link-count norm src))))
+        ((and (at sc 8) (any-label-p (s/split-lines norm) (at sc 4) want))
+         (pv/link-count-inline norm (at sc 4) (at sc 5)))
+        (t -1))))
+
+  ;; First readable module file among dirs, from the trusted base or the candidate snapshot.
+  (def- load-first ((tr (vec any)) (at-base bool) (dirs (list str)) (mrel str)) -> (? str) (!fs-ro !exec)
+    (if (null dirs)
+      nil
+      (let* ((q (cat (car dirs) "/" mrel))
+             (f (sh/path-join (at tr 1) q))
+             (x (cond (at-base (blob-at (at tr 0) (at tr 2) q)) ((sh/file-p f) (read-file f)) (t nil))))
+        (if (null x) (load-first tr at-base (cdr dirs) mrel) x))))
+
+  ;; role-links evaluated in the candidate snapshot.
+  (def- head-links ((tr (vec any)) (p str) (role str) (raw str)) -> i64 (!fs-ro !exec)
+    (role-links tr p role raw nil))
+
+  ;; role-links evaluated at the trusted base.
+  (def- base-links ((tr (vec any)) (p str) (role str) (raw str)) -> i64 (!fs-ro !exec)
+    (role-links tr p role raw t))
+
+  ;; Require a genuine extraction link for a new or relabeled `extract:*` file.
+  (def- check-extract-link ((tr (vec any)) (p str) (role str) (raw str)) -> i64 (!io !fs-ro !exec)
+    (let ((n (head-links tr p role raw)))
+      (cond
+        ((reaches-spec-p (at tr 1) (at (tr-ctx tr) 0) (list p) (map) (at tr 6))
+         (range-fail (cat role " may not import a debt:spec-input module: " p)))
+        ((fx< n 0) (range-fail (cat "role suffix of " role " names no extracted module or block that " p " uses")))
+        ((fx= n 0) (range-fail (cat "no public theorem statement in " p " uses a definition of " (role-arg role) "; an unused import is not a link")))
+        (t 0))))
+
+  ;; True iff harness h did not already run against p at the trusted base.
+  (def- new-harness-p ((tr (vec any)) (p str) (h str) (old-raw str)) -> bool (!fs-ro !exec)
+    (let* ((root (at tr 0)) (bsha (at tr 2)) (lean (s/ends-with h ".lean"))
+           (old (blob-at root bsha h)) (mk (blob-at root bsha "Makefile")))
+      (or (null old) (null mk)
+          (eq (mkw/mkw-harness-invocation-mode (mkw/mkw-extract-recipe-lines (at tr 1) mk) h lean) 'none)
+          (not (if lean (pv/harness-uses-p old old-raw) (live-harness-p old p))))))
+
+  ;; True iff any listed harness is new evidence.
+  (def- any-new-harness-p ((tr (vec any)) (p str) (hs (list str)) (old-raw str)) -> bool (!fs-ro !exec)
+    (cond ((null hs) nil) ((new-harness-p tr p (car hs) old-raw) t) (t (any-new-harness-p tr p (cdr hs) old-raw))))
+
+  ;; True iff every string in xs is in ys.
+  (def- subset-strs-p ((xs (list str)) (ys (map str bool))) -> bool
+    (cond ((null xs) t) ((has ys (car xs)) (subset-strs-p (cdr xs) ys)) (t nil)))
+
+  ;; Set of strings.
+  (def- str-set ((xs (list str)) (m (map str bool))) -> (map str bool)
+    (if (null xs) m (str-set (cdr xs) (put m (car xs) t))))
+
+  ;; True iff some `.pins` manifest is new, or now binds a source it did not bind at the trusted base.
+  (def- any-new-pins-p ((tr (vec any)) (ps (list str))) -> bool (!fs-ro !exec)
+    (if (null ps)
+      nil
+      (let* ((old (blob-at (at tr 0) (at tr 2) (car ps)))
+             (f (sh/path-join (at tr 1) (car ps))))
+        (if (and (sh/file-p f)
+                 (or (null old) (not (subset-strs-p (pins-text-deps (read-file f)) (str-set (pins-text-deps old) (map))))))
+          t
+          (any-new-pins-p tr (cdr ps))))))
+
+  ;; Require evidence that did not exist at the trusted base before debt may leave its role. A lockfile-only relabel
+  ;; never has any. `debt:pending-diff` waits for a differential harness, so pins alone do not settle it.
+  (def- check-upgrade ((tr (vec any)) (p str) (b-role str) (h-role str) (old-raw str) (new-raw str)) -> i64 (!io !fs-ro !exec)
+    (let* ((sc (scan-lean-file (norm-lf new-raw)))
+           (dhs (tag-vals (at sc 2) nil))
+           (pins0 (tag-vals (at sc 1) nil))
+           (pins (if (null pins0) (list (cat (sub p 0 (fx- (len p) 5)) ".pins")) pins0)))
+      (cond
+        ((and (equal b-role "debt:spec-input") (reaches-spec-p (at tr 1) (at (tr-ctx tr) 0) (list p) (map) (at tr 6)))
+         (range-fail (cat "debt:spec-input cannot upgrade while it still imports a spec-input module: " p)))
+        ((s/starts-with h-role "extract:")
+         (let ((e (check-extract-link tr p h-role new-raw)))
+           (cond
+             ((not (fx= e 0)) e)
+             ((fx<= (head-links tr p h-role new-raw) (base-links tr p h-role old-raw))
+              (range-fail (cat "relabeling " p " from " b-role " to " h-role " adds no new extraction link")))
+             (t 0))))
+        ((any-new-harness-p tr p dhs old-raw) 0)
+        ((equal b-role "debt:pending-diff")
+         (range-fail (cat "debt:pending-diff needs a newly wired, executing diff-harness: " p)))
+        ((any-new-pins-p tr pins) 0)
+        (t (range-fail (cat "relabeling " p " from " b-role " to " h-role " adds no new pins or diff-harness evidence"))))))
+
+  ;; Debt is frozen: identical, with equal or lower limits, or pruned to a strict subset of its theorems.
+  (def- check-debt-entry ((tr (vec any)) (p str) (b-ent any) (h-ent any) (new-raw str)) -> i64 (!io !fs-ro !exec)
+    (let ((h-role (car h-ent)))
+      (cond
+        ((null b-ent) (range-fail (cat "new or swapped Debt forbidden: " p " (" h-role ")")))
+        ((not (equal (car b-ent) h-role)) (range-fail (cat "cannot relabel " p " from " (car b-ent) " to " h-role)))
+        ((pv/retained-p (cdr b-ent) (cdr h-ent)) 0)
+        (t
+         (let ((old-raw (blob-at (at tr 0) (at tr 2) p)))
+           (if (and old-raw (pv/sites-monotonic-p b-ent h-ent) (pv/debt-prune-p old-raw new-raw))
+             (progn (print (cat "  [OK] pruned Debt: " p " (" h-role ")")) 0)
+             (range-fail (cat "Debt obligation surface modified: " p))))))))
+
+  ;; Provenance check of a Tier-A file against the tier its role claims.
+  (def- check-tier ((tr (vec any)) (p str) (role str) (what str)) -> i64 (!io !fs-ro !exec)
+    (let ((pr (check-provenance-with-ctx (at tr 1) p (tr-ctx tr))))
+      (if (and (eq (car pr) 'ok) (tier-matches-role-p role (cdr pr)))
+        0
+        (range-fail (cat what " " role " failed provenance check: " p ": " (cdr pr))))))
+
+  ;; A newly added Tier-A proof: coupled, without limits or weak statements, and really using what it imports.
+  (def- check-new-tier-a ((tr (vec any)) (p str) (h-ent any) (new-raw str)) -> i64 (!io !fs-ro !exec)
+    (let ((h-role (car h-ent)))
+      (cond
+        ((pairp (pv/entry-sites h-ent)) (range-fail (cat "new Tier-A proof may not add resource overrides: " p)))
+        ((pv/has-weak-theorem-p new-raw) (range-fail (cat "new Tier-A proof has weakened theorem (True/False ->): " p)))
+        ((not (fx= (check-tier tr p h-role "new") 0)) 1)
+        ((s/starts-with h-role "extract:") (check-extract-link tr p h-role new-raw))
+        (t 0))))
+
+  ;; An unchanged-role Tier-A update keeps its coupling, and never drops an existing extraction link.
+  (def- check-kept-tier-a ((tr (vec any)) (p str) (h-role str) (old-raw str) (new-raw str)) -> i64 (!io !fs-ro !exec)
+    (let* ((sc (scan-lean-file (norm-lf new-raw)))
+           (e (if (pairp (at sc 0))
+                (check-tier tr p h-role "modified")
+                (let ((lk (classify-legacy-kind (at tr 1) p sc (tr-ctx tr))))
+                  (if (or (and (s/starts-with h-role "extract:") (equal lk "legacy-extracted"))
+                          (and (s/starts-with h-role "pinned:") (equal lk "legacy-pinned-model")))
+                    0
+                    (range-fail (cat "modified legacy " h-role " lost coupling: " p)))))))
+      (cond
+        ((not (fx= e 0)) e)
+        ((and (s/starts-with h-role "extract:") (fx> (base-links tr p h-role old-raw) 0) (fx<= (head-links tr p h-role new-raw) 0))
+         (range-fail (cat "modified " h-role " no longer states anything about its extracted definitions: " p)))
+        (t 0))))
+
+  ;; Coupled Tier-A proofs (`extract:*` / `pinned:*`): new, upgraded from debt, relabeled, or updated in place.
+  (def- check-tier-a-entry ((tr (vec any)) (p str) (b-ent any) (h-ent any) (new-raw str)) -> i64 (!io !fs-ro !exec)
+    (let ((h-role (car h-ent)) (b-role (if (null b-ent) "" (car b-ent))))
+      (cond
+        ((null b-ent) (check-new-tier-a tr p h-ent new-raw))
+        ((s/starts-with b-role "support:") (range-fail (cat "cannot relabel " b-role " into " h-role ": " p)))
+        ((equal b-ent h-ent) 0)
+        (t
+         (let ((old-raw (blob-at (at tr 0) (at tr 2) p)))
+           (cond
+             ((null old-raw) (range-fail (cat "cannot read base blob for " p)))
+             ((not (pv/sites-monotonic-p b-ent h-ent))
+              (range-fail (cat "increased, new, moved or restored resource limit in " p)))
+             ((not (pv/obligations-preserved-p old-raw new-raw nil))
+              (range-fail (cat "dropped/renamed obligation, weakened theorem or replaced statement in " p)))
+             ((s/starts-with b-role "debt:")
+              (let ((e (check-tier tr p h-role "debt upgrade to")))
+                (if (fx= e 0) (check-upgrade tr p b-role h-role old-raw new-raw) e)))
+             ((not (equal b-role h-role))
+              (let ((e (check-tier tr p h-role "relabeled")))
+                (cond ((not (fx= e 0)) e) ((s/starts-with h-role "extract:") (check-extract-link tr p h-role new-raw)) (t 0))))
+             (t (check-kept-tier-a tr p h-role old-raw new-raw))))))))
+
+  ;; Support files: new ones must be wired, existing ones keep their exact role.
+  (def- check-support-entry ((tr (vec any)) (p str) (b-ent any) (h-ent any) (new-raw str)) -> i64 (!io !fs-ro !exec)
+    (let ((h-role (car h-ent)) (b-role (if (null b-ent) "" (car b-ent))) (neg (equal (car h-ent) "support:negative")))
+      (cond
+        ((null b-ent)
+         (cond
+           ((pairp (pv/entry-sites h-ent)) (range-fail (cat "new support file may not add resource overrides: " p)))
+           ((not (valid-new-support-p (at tr 1) p h-role (tr-ctx tr))) (range-fail (cat "new " h-role " file is not wired support: " p)))
+           ((and (not neg) (pv/has-weak-theorem-p new-raw)) (range-fail (cat "new support file has weakened theorem: " p)))
+           (t 0)))
+        ((not (s/starts-with b-role "support:")) (range-fail (cat "cannot downgrade " b-role " into " h-role ": " p)))
+        ((not (equal b-role h-role)) (range-fail (cat "cannot relabel " b-role " as " h-role ": " p)))
+        ((equal b-ent h-ent) 0)
+        (t
+         (let ((old-raw (blob-at (at tr 0) (at tr 2) p)))
+           (cond
+             ((null old-raw) (range-fail (cat "cannot read base blob for " p)))
+             ((not (pv/sites-monotonic-p b-ent h-ent))
+              (range-fail (cat "increased, new, moved or restored resource limit in " p)))
+             ((and (not neg) (not (pv/obligations-preserved-p old-raw new-raw (equal h-role "support:generated"))))
+              (range-fail (cat "dropped/weakened obligation in " p)))
+             (t 0)))))))
+
+  ;; Changed collateral keeps every base clause and statement unless the proof it belongs to is debt that this range
+  ;; retires. New collateral has nothing to keep.
+  (def- check-collateral-entry ((tr (vec any)) (p str) (b-ent any) (h-ent any) (new-raw str)) -> i64 (!io !fs-ro !exec)
+    (if (or (null b-ent) (equal b-ent h-ent) (retired-collateral-p p (at tr 3) (at tr 4)))
+      0
+      (let* ((old-raw (blob-at (at tr 0) (at tr 2) p))
+             (lost (if (null old-raw) "cannot read base blob" (rvc/lost-obligation p old-raw new-raw))))
+        (if (null lost) 0 (range-fail (cat "proof collateral weakened: " p ": " lost))))))
+
+  ;; Validate one head lockfile entry against the trusted base lockfile entry (fail-closed).
+  (def- check-head-entry ((tr (vec any)) (p str)) -> i64 (!io !fs-ro !exec)
+    (let* ((h-ent (get (at tr 4) p))
+           (h-role (car h-ent))
+           (b-ent (if (has (at tr 3) p) (get (at tr 3) p) nil))
+           (new-raw (read-file (sh/path-join (at tr 1) p))))
+      (cond
+        ((s/starts-with h-role "debt:") (check-debt-entry tr p b-ent h-ent new-raw))
+        ;; The audit already matched the bytes of collateral and dependents are rechecked, but its content only grows.
+        ((not (pv/lean-path-p p)) (check-collateral-entry tr p b-ent h-ent new-raw))
+        ((or (s/starts-with h-role "extract:") (s/starts-with h-role "pinned:")) (check-tier-a-entry tr p b-ent h-ent new-raw))
+        ((s/starts-with h-role "support:") (check-support-entry tr p b-ent h-ent new-raw))
+        (t (range-fail (cat "unrecognized role " h-role " for " p))))))
+
+  ;; Check all entries of the candidate lockfile.
+  (def- check-head-entries-loop ((tr (vec any)) (ks (list str)) (fails i64)) -> i64 (!io !fs-ro !exec)
+    (if (null ks)
+      fails
+      (check-head-entries-loop tr (cdr ks) (fx+ fails (check-head-entry tr (car ks))))))
+
+  ;; Proofs a collateral file can belong to: `X.pins` pins X.lean, `XContract.txt` states X, XProof or XProofs.
+  (def- collateral-proofs ((p str)) -> (list str)
+    (cond
+      ((s/ends-with p ".pins") (list (cat (sub p 0 (fx- (len p) 5)) ".lean")))
+      ((s/ends-with p "Contract.txt")
+       (let ((b (sub p 0 (fx- (len p) 12)))) (list (cat b ".lean") (cat b "Proof.lean") (cat b "Proofs.lean"))))
+      (t nil)))
+
+  ;; True iff one of the paths is a debt proof that this range retires and none of them is kept.
+  (def- all-retired-p ((ls (list str)) (base-reg (map str any)) (head-reg (map str any)) (seen bool)) -> bool
+    (cond
+      ((null ls) seen)
+      ((has head-reg (car ls)) nil)
+      ((not (has base-reg (car ls))) (all-retired-p (cdr ls) base-reg head-reg seen))
+      ((s/starts-with (car (get base-reg (car ls))) "debt:") (all-retired-p (cdr ls) base-reg head-reg t))
+      (t nil)))
+
+  ;; True iff p is collateral of a debt proof that this range retires.
+  (def- retired-collateral-p ((p str) (base-reg (map str any)) (head-reg (map str any))) -> bool
+    (all-retired-p (collateral-proofs p) base-reg head-reg nil))
+
+  ;; Check rows of the trusted base lockfile that the candidate drops. Debt may retire, together with its own collateral.
+  ;; Every other collateral row and every coupled proof must stay.
+  (def- check-deleted-entries-loop ((ks (list str)) (base-reg (map str any)) (head-reg (map str any)) (fails i64)) -> i64 !io
+    (if (null ks)
+      fails
+      (let* ((p (car ks)) (b-role (car (get base-reg p))))
+        (check-deleted-entries-loop (cdr ks) base-reg head-reg
+          (cond
+            ((has head-reg p) fails)
+            ((s/starts-with b-role "debt:") (progn (print (cat "  [OK] retired Debt: " p " (" b-role ")")) fails))
+            ((or (s/starts-with b-role "extract:") (s/starts-with b-role "pinned:"))
+             (fx+ fails (range-fail (cat "cannot delete coupled Tier-A proof: " p))))
+            ((and (equal b-role "contract:domain") (not (retired-collateral-p p base-reg head-reg)))
+             (fx+ fails (range-fail (cat "cannot delete proof collateral: " p))))
+            (t fails))))))
+
+  ;; Validate trusted base->head lockfile transition: monotone debt shrinkage + fail-closed guards on all non-debt changes.
+  (def- check-lock-transition ((root str) (snap str) (bsha str) (base-reg (map str any)) (head-reg (map str any)) (ctx (vec any))) -> i64 (!io !fs-ro !exec)
+    (let* ((base-ks (map-keys base-reg))
+           (head-ks (map-keys head-reg))
+           (b-debt (count-debt-entries base-ks base-reg 0))
+           (h-debt (count-debt-entries head-ks head-reg 0))
+           (specs (spec-stems base-ks base-reg (spec-stems head-ks head-reg (map))))
+           (tr (vec root snap bsha base-reg head-reg ctx specs))
+           (f0 (if (fx> h-debt b-debt)
+                 (range-fail (cat "Debt increased (" (str b-debt) " -> " (str h-debt) ")"))
+                 0))
+           (f1 (check-head-entries-loop tr (s/sort-strings head-ks) f0)))
+      (check-deleted-entries-loop (s/sort-strings base-ks) base-reg head-reg f1)))
+
+  ;; Every Git-tracked `.lean` path in any letter case must be registered. This is the only inventory that sees files
+  ;; tracked below ignored build directories, which the filesystem walk skips.
+  (def- check-tracked-inventory ((paths (list str)) (reg (map str any)) (fails i64)) -> i64 !io
+    (cond
+      ((null paths) fails)
+      ((and (or (pv/lean-path-p (car paths)) (pv/collateral-path-p (car paths))) (not (has reg (car paths))))
+       (check-tracked-inventory (cdr paths) reg
+         (fx+ fails (range-fail (cat "Git-tracked proof file is not registered in proof_value.lock: " (car paths))))))
+      (t (check-tracked-inventory (cdr paths) reg fails))))
+
+  ;; Paths that are debt in both lockfiles, the only files allowed to shrink their theorem set.
+  (def- shared-debt ((ks (list str)) (base-reg (map str any)) (head-reg (map str any)) (m (map str bool))) -> (map str bool)
+    (if (null ks)
+      m
+      (let ((k (car ks)))
+        (shared-debt (cdr ks) base-reg head-reg
+          (if (and (has head-reg k) (s/starts-with (car (get base-reg k)) "debt:") (s/starts-with (car (get head-reg k)) "debt:"))
+            (put m k t)
+            m)))))
+
+  ;; Extend the repo context with the debt files shared by both lockfiles (slot 6).
+  (def- with-shared-debt ((ctx (vec any)) (root str) (snap str) (bsha str)) -> (vec any) (!fs-ro !exec)
+    (let* ((lp (sh/path-join snap (pv/lock-path)))
+           (b (blob-at root bsha (pv/lock-path)))
+           (br (if (null b) nil (pv/parse-lock-text b)))
+           (hr (if (sh/file-p lp) (pv/parse-lock-text (read-file lp)) nil))
+           (m (if (or (null br) (null hr)) (map) (shared-debt (map-keys br) br hr (map)))))
+      (vec (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 5) m)))
+
+  ;; Enumerate both Git trees and reconcile trusted base lockfile against candidate snapshot.
+  ;; Post-bootstrap: allows debt retirement and valid coupled Tier-A/Support/collateral updates while failing closed on debt growth/swaps/tampering.
+  ;; Bootstrap: requires zero .lean changes while installing wired gates and byte-exact lockfile.
+  (def- tree-check ((root str) (base str) (head (? str)) (snap str) (ctx (vec any)) (modded (list str))) -> i64 (!io !fs-ro !exec)
+    (let* ((ls (list "git" "-C" root "ls-tree" "-r" "-z" "--name-only"))
+           (a (sh/exec-cmd (append ls (list base)) ""))
+           (b (sh/exec-cmd (if head (append ls (list head)) (list "git" "-C" root "ls-files" "-z")) ""))
+           (old (split-nul (at a 1)))
+           (new (split-nul (at b 1)))
+           (base-has-lock (not (null (member (pv/lock-path) old))))
+           (head-has-lock (or (not (null (member (pv/lock-path) new)))
+                              (sh/file-p (sh/path-join snap (pv/lock-path)))))
+           (lines (at ctx 5)))
+      (cond
+        ((or (not (fx= (at a 0) 0)) (not (fx= (at b 0) 0)))
+         (progn (print-err "[FAIL] cannot enumerate proof trees") 1))
+        (base-has-lock
+         (let ((bl-r (sh/exec-cmd (list "git" "-C" root "show" (cat base ":" (pv/lock-path))) "")))
+           (cond
+             ((not (fx= (at bl-r 0) 0))
+              (progn (print-err "[FAIL] cannot read trusted base proof_value.lock") 1))
+             ((not (gate-wired-p snap lines))
+              (progn (print-err "[FAIL] missing or bypassed verify-provenance or CI workflow wiring") 1))
+             ((not (fx= (pv/audit snap nil) 0)) 1)
+             (t
+              (let ((base-reg (pv/parse-lock-text (at bl-r 1)))
+                    (head-reg (pv/parse-lock-text (read-file (sh/path-join snap (pv/lock-path))))))
+                (if (or (null base-reg) (null head-reg))
+                  (progn (print-err "[FAIL] invalid base or head proof_value.lock") 1)
+                  (check-tracked-inventory new head-reg
+                    (check-lock-transition root snap base base-reg head-reg ctx))))))))
+        (head-has-lock
+         (cond
+           ((or (not (equal (filter-paths old 'lean (map) nil) (filter-paths new 'lean (map) nil)))
+                (pairp modded))
+            (progn (print-err "[FAIL] bootstrap commit installing proof_value.lock may not change .lean files") 1))
+           ((not (gate-wired-p snap lines))
+            (progn (print-err "[FAIL] missing or bypassed verify-provenance or CI workflow wiring") 1))
+           ((not (fx= (pv/audit snap nil) 0)) 1)
+           (t
+            (let ((head-reg (pv/parse-lock-text (read-file (sh/path-join snap (pv/lock-path))))))
+              (if (null head-reg) 1 (check-tracked-inventory new head-reg 0))))))
+        (t 0))))
+
+  ;; Snapshot the staged index itself, never the working tree or an untracked overlay.
+  (def- resolve-head (root ref) !exec
+    (cond
+      ((null ref) (cons 'ok nil))
+      ((equal ref ":index")
+       (let ((r (sh/exec-cmd (list "git" "-C" root "write-tree") "")))
+         (if (fx= (at r 0) 0) (cons 'ok (s/trim (at r 1))) (cons 'err "cannot snapshot staged index"))))
+      (t (resolve-commit-sha root ref))))
 
   ;; Run NUL-delimited `-M20%` rename-detection git diff across scoped dirs (`bench/verify`, `lib`).
   (def- git-diff-renames-z ((root str) (base-sha str) (head-sha (? str))) (!exec)
@@ -1487,7 +2339,7 @@
   ;; CLI entry for `--provenance-ratchet <base-ref>` (with optional `--head <head-ref>` immutable snapshot).
   (def run-provenance-ratchet ((root str) (base-ref str) (head-ref (? str))) -> i64 (!io !fs !exec)
     (let ((br (resolve-commit-sha root base-ref))
-          (hr (if (null head-ref) (cons 'ok nil) (resolve-commit-sha root head-ref))))
+          (hr (resolve-head root head-ref)))
       (cond
         ((not (eq (car br) 'ok))
          (progn (print-err (cat "[FAIL] provenance-ratchet: " (cdr br))) 1))
@@ -1501,10 +2353,10 @@
              (progn (print-err (cat "[FAIL] provenance-ratchet: " (cdr sn))) 1)
              (let* ((snap (at (cdr sn) 0))
                     (clean-p (at (cdr sn) 1))
-                    (r-add (git-diff-z root "ACT" bsha hsha t))
-                    (r-mod (git-diff-z root "M" bsha hsha t))
+                    (r-add (git-diff-z root "ACT" bsha hsha))
+                    (r-mod (git-diff-z root "M" bsha hsha))
                     (r-ren (git-diff-renames-z root bsha hsha))
-                    (r-all (git-diff-z root "AMCTD" bsha hsha nil))
+                    (r-all (git-diff-z root "AMCTD" bsha hsha))
                     (r-unt (if (null hsha)
                              (sh/exec-cmd (list "git" "-C" root "-c" "core.quotePath=false" "ls-files" "-z" "--others" "--exclude-standard") "")
                              (vec 0 "" "")))
@@ -1513,7 +2365,7 @@
                               (not (fx= (at r-ren 0) 0)) (not (fx= (at r-all 0) 0))
                               (not (fx= (at r-unt 0) 0)))
                         (progn (print-err "[FAIL] provenance-ratchet: git diff/ls-files failed") 1)
-                        (let* ((ctx (load-repo-ctx snap))
+                        (let* ((ctx (with-shared-debt (load-repo-ctx snap) root snap bsha))
                                (snap-rp (at ctx 0))
                                (base-rv-ext (load-base-rv-ext-set root bsha))
                                (unt-l (split-nul (at r-unt 1)))
@@ -1522,7 +2374,7 @@
                                (renames (parse-rename-pairs (split-nul (at r-ren 1)) nil))
                                (chg-all (filter-paths (append (split-nul (at r-all 1)) unt-l) 'all (map) nil))
                                (pins-chg (filter-paths chg-all 'pins (map) nil))
-                               (a-res (ratchet-check-added snap added ctx (map) 0))
+                               (a-res (ratchet-check-added snap added ctx (map) (tree-check root bsha hsha snap ctx modded)))
                                (rn-res (ratchet-check-renames root snap bsha base-rv-ext renames ctx (at a-res 1) (at a-res 0)))
                                (m-res (ratchet-check-modified root snap bsha base-rv-ext modded ctx (at rn-res 1) (at rn-res 0)))
                                (rc-res (ratchet-check-rv-reclass root bsha base-rv-ext (map-keys (at ctx 4)) (at m-res 1) (at m-res 0)))
@@ -1556,6 +2408,10 @@
           (print-err (cat "  [FAIL] " label ": expected " (if want-ok "ok" "err")
                           ", got " (if is-ok (cat "ok: " (cdr res)) (cat "err: " (cdr res)))))
           1))))
+
+  ;; Minimal live differential harness for rel, so wiring negatives cannot pass merely because the harness is a no-op.
+  (def- st-harness ((rel str)) -> str
+    (cat "(def xa-cli-main () -> i64 !fs-ro (if (equal (read-file \"" rel "\") \"\") 1 0))\n"))
 
   ;; Generate n blank lines as a single string.
   (def- blank-lines ((n i64) (acc (list str))) -> str
@@ -1622,16 +2478,16 @@
 
   ;; Run Round-9 positive Make validator & live registry scope negative self-tests inside tmp.
   (def- run-provenance-selftest-r9 ((tmp str) (d str)) -> i64 (!io !fs !exec)
-    (let* ((_h1 (write-file (sh/path-join d "ign_err_harness.aln") "(def t () -> str \"bench/verify/demo/BadIgnErr.lean\")\n"))
-           (_h2 (write-file (sh/path-join d "exec_true_harness.aln") "(def t () -> str \"bench/verify/demo/BadExecTrue.lean\")\n"))
-           (_h3 (write-file (sh/path-join d "brace_exit_harness.aln") "(def t () -> str \"bench/verify/demo/BadBraceExit.lean\")\n"))
-           (_h4 (write-file (sh/path-join d "bs_exit_harness.aln") "(def t () -> str \"bench/verify/demo/BadBsExit.lean\")\n"))
-           (_h5 (write-file (sh/path-join d "set_false_harness.aln") "(def t () -> str \"bench/verify/demo/BadSetFalse.lean\")\n"))
-           (_h6 (write-file (sh/path-join d "bad_cd_harness.aln") "(def t () -> str \"bench/verify/demo/BadCd.lean\")\n"))
-           (_h7 (write-file (sh/path-join d "pipe_true_harness.aln") "(def t () -> str \"bench/verify/demo/BadPipeTrue.lean\")\n"))
-           (_h8 (write-file (sh/path-join d "or_true_harness.aln") "(def t () -> str \"bench/verify/demo/BadOrTrue.lean\")\n"))
-           (_h9 (write-file (sh/path-join d "bg_amp_harness.aln") "(def t () -> str \"bench/verify/demo/BadBgAmp.lean\")\n"))
-           (_h10 (write-file (sh/path-join d "semi_true_harness.aln") "(def t () -> str \"bench/verify/demo/BadSemiTrue.lean\")\n"))
+    (let* ((_h1 (write-file (sh/path-join d "ign_err_harness.aln") (st-harness "bench/verify/demo/BadIgnErr.lean")))
+           (_h2 (write-file (sh/path-join d "exec_true_harness.aln") (st-harness "bench/verify/demo/BadExecTrue.lean")))
+           (_h3 (write-file (sh/path-join d "brace_exit_harness.aln") (st-harness "bench/verify/demo/BadBraceExit.lean")))
+           (_h4 (write-file (sh/path-join d "bs_exit_harness.aln") (st-harness "bench/verify/demo/BadBsExit.lean")))
+           (_h5 (write-file (sh/path-join d "set_false_harness.aln") (st-harness "bench/verify/demo/BadSetFalse.lean")))
+           (_h6 (write-file (sh/path-join d "bad_cd_harness.aln") (st-harness "bench/verify/demo/BadCd.lean")))
+           (_h7 (write-file (sh/path-join d "pipe_true_harness.aln") (st-harness "bench/verify/demo/BadPipeTrue.lean")))
+           (_h8 (write-file (sh/path-join d "or_true_harness.aln") (st-harness "bench/verify/demo/BadOrTrue.lean")))
+           (_h9 (write-file (sh/path-join d "bg_amp_harness.aln") (st-harness "bench/verify/demo/BadBgAmp.lean")))
+           (_h10 (write-file (sh/path-join d "semi_true_harness.aln") (st-harness "bench/verify/demo/BadSemiTrue.lean")))
            (_p1 (write-file (sh/path-join d "BadIgnErr.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/ign_err_harness.aln\n"))
            (_p2 (write-file (sh/path-join d "BadExecTrue.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/exec_true_harness.aln\n"))
            (_p3 (write-file (sh/path-join d "BadBraceExit.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/brace_exit_harness.aln\n"))
@@ -1682,18 +2538,18 @@
 
   ;; Run Round-10/11 plain-setup, ctrl-depth, trap body, post-harness masking, and flat-literal registry negative self-tests inside tmp.
   (def- run-provenance-selftest-r10 ((root str) (tmp str) (d str)) -> i64 (!io !fs !exec)
-    (let* ((_h1 (write-file (sh/path-join d "r10_mkdir_and.aln") "(def t () -> str \"bench/verify/demo/R10MkdirAnd.lean\")\n"))
-           (_h2 (write-file (sh/path-join d "r10_bracket_and.aln") "(def t () -> str \"bench/verify/demo/R10BracketAnd.lean\")\n"))
-           (_h3 (write-file (sh/path-join d "r10_trap_and.aln") "(def t () -> str \"bench/verify/demo/R10TrapAnd.lean\")\n"))
-           (_h4 (write-file (sh/path-join d "r10_for_and.aln") "(def t () -> str \"bench/verify/demo/R10ForAnd.lean\")\n"))
-           (_h5 (write-file (sh/path-join d "r10_cmdv_and.aln") "(def t () -> str \"bench/verify/demo/R10CmdvAnd.lean\")\n"))
-           (_h6 (write-file (sh/path-join d "r10_set_and_mask.aln") "(def t () -> str \"bench/verify/demo/R10SetAndMask.lean\")\n"))
-           (_h7 (write-file (sh/path-join d "r10_post_mkdir.aln") "(def t () -> str \"bench/verify/demo/R10PostMkdir.lean\")\n"))
-           (_h8 (write-file (sh/path-join d "r11_for_body.aln") "(def t () -> str \"bench/verify/demo/R11ForBody.lean\")\n"))
-           (_h9 (write-file (sh/path-join d "r11_if_body.aln") "(def t () -> str \"bench/verify/demo/R11IfBody.lean\")\n"))
-           (_h10 (write-file (sh/path-join d "r11_trap_exit0.aln") "(def t () -> str \"bench/verify/demo/R11TrapExit0.lean\")\n"))
-           (_h11 (write-file (sh/path-join d "r12_trap_brace.aln") "(def t () -> str \"bench/verify/demo/R12TrapBrace.lean\")\n"))
-           (_h12 (write-file (sh/path-join d "r12_trap_mkvar.aln") "(def t () -> str \"bench/verify/demo/R12TrapMkvar.lean\")\n"))
+    (let* ((_h1 (write-file (sh/path-join d "r10_mkdir_and.aln") (st-harness "bench/verify/demo/R10MkdirAnd.lean")))
+           (_h2 (write-file (sh/path-join d "r10_bracket_and.aln") (st-harness "bench/verify/demo/R10BracketAnd.lean")))
+           (_h3 (write-file (sh/path-join d "r10_trap_and.aln") (st-harness "bench/verify/demo/R10TrapAnd.lean")))
+           (_h4 (write-file (sh/path-join d "r10_for_and.aln") (st-harness "bench/verify/demo/R10ForAnd.lean")))
+           (_h5 (write-file (sh/path-join d "r10_cmdv_and.aln") (st-harness "bench/verify/demo/R10CmdvAnd.lean")))
+           (_h6 (write-file (sh/path-join d "r10_set_and_mask.aln") (st-harness "bench/verify/demo/R10SetAndMask.lean")))
+           (_h7 (write-file (sh/path-join d "r10_post_mkdir.aln") (st-harness "bench/verify/demo/R10PostMkdir.lean")))
+           (_h8 (write-file (sh/path-join d "r11_for_body.aln") (st-harness "bench/verify/demo/R11ForBody.lean")))
+           (_h9 (write-file (sh/path-join d "r11_if_body.aln") (st-harness "bench/verify/demo/R11IfBody.lean")))
+           (_h10 (write-file (sh/path-join d "r11_trap_exit0.aln") (st-harness "bench/verify/demo/R11TrapExit0.lean")))
+           (_h11 (write-file (sh/path-join d "r12_trap_brace.aln") (st-harness "bench/verify/demo/R12TrapBrace.lean")))
+           (_h12 (write-file (sh/path-join d "r12_trap_mkvar.aln") (st-harness "bench/verify/demo/R12TrapMkvar.lean")))
            (_p1 (write-file (sh/path-join d "R10MkdirAnd.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r10_mkdir_and.aln\n"))
            (_p2 (write-file (sh/path-join d "R10BracketAnd.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r10_bracket_and.aln\n"))
            (_p3 (write-file (sh/path-join d "R10TrapAnd.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r10_trap_and.aln\n"))
@@ -1724,12 +2580,12 @@
 
   ;; Run Round-13 Make-var expansion & allowlisted macro redefinition negative self-tests inside tmp.
   (def- run-provenance-selftest-r13 ((root str) (tmp str) (d str)) -> i64 (!io !fs !exec)
-    (let* ((_h1 (write-file (sh/path-join d "r13_mkdir_brace.aln") "(def t () -> str \"bench/verify/demo/R13MkdirBrace.lean\")\n"))
-           (_h2 (write-file (sh/path-join d "r13_mkdir_paren.aln") "(def t () -> str \"bench/verify/demo/R13MkdirParen.lean\")\n"))
-           (_h3 (write-file (sh/path-join d "r13_var_paren.aln") "(def t () -> str \"bench/verify/demo/R13VarParen.lean\")\n"))
-           (_h4 (write-file (sh/path-join d "r13_export_brace.aln") "(def t () -> str \"bench/verify/demo/R13ExportBrace.lean\")\n"))
-           (_h5 (write-file (sh/path-join d "r13_arg_paren.aln") "(def t () -> str \"bench/verify/demo/R13ArgParen.lean\")\n"))
-           (_h6 (write-file (sh/path-join d "r13_redef_cache.aln") "(def t () -> str \"bench/verify/demo/R13RedefCache.lean\")\n"))
+    (let* ((_h1 (write-file (sh/path-join d "r13_mkdir_brace.aln") (st-harness "bench/verify/demo/R13MkdirBrace.lean")))
+           (_h2 (write-file (sh/path-join d "r13_mkdir_paren.aln") (st-harness "bench/verify/demo/R13MkdirParen.lean")))
+           (_h3 (write-file (sh/path-join d "r13_var_paren.aln") (st-harness "bench/verify/demo/R13VarParen.lean")))
+           (_h4 (write-file (sh/path-join d "r13_export_brace.aln") (st-harness "bench/verify/demo/R13ExportBrace.lean")))
+           (_h5 (write-file (sh/path-join d "r13_arg_paren.aln") (st-harness "bench/verify/demo/R13ArgParen.lean")))
+           (_h6 (write-file (sh/path-join d "r13_redef_cache.aln") (st-harness "bench/verify/demo/R13RedefCache.lean")))
            (_p1 (write-file (sh/path-join d "R13MkdirBrace.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r13_mkdir_brace.aln\n"))
            (_p2 (write-file (sh/path-join d "R13MkdirParen.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r13_mkdir_paren.aln\n"))
            (_p3 (write-file (sh/path-join d "R13VarParen.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r13_var_paren.aln\n"))
@@ -1760,7 +2616,7 @@
                   (mkw/mkw-extract-preamble (s/split-lines (read-file (sh/path-join (cdr tr) "Makefile"))) nil nil nil)
                   ""))
            (hdr (mk-ok-hdr))
-           (_h (write-file (sh/path-join d "r14_ctrl.aln") "(def t () -> str \"bench/verify/demo/R14Ctrl.lean\")\n"))
+           (_h (write-file (sh/path-join d "r14_ctrl.aln") (st-harness "bench/verify/demo/R14Ctrl.lean")))
            (_p (write-file (sh/path-join d "R14Ctrl.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r14_ctrl.aln\n"))
            (base (cat pre "\n" hdr "verify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run bench/verify/demo/r14_ctrl.aln\n"))
            (bad-csh (let ((idx (string-find pre "define CACHE_SH\n" 0)))
@@ -2392,6 +3248,600 @@
                            (cat hdr "define ZSTD_LEAN_FILES\np/A.lean #\nendef\nverify-ok:\n\t@echo $(ZSTD_LEAN_FILES) && build/alien-run bench/verify/demo/r14_ctrl.aln\n") nil))))
       f25))
 
+  ;; Exercise each real harness through the same recipe, reachability and mode parsers as the pins.
+  (def- harness-control (root path mk want label) (!io !fs-ro)
+    (let* ((lines (mkw/mkw-extract-recipe-lines root mk))
+           (mode (mkw/mkw-harness-invocation-mode lines path nil)))
+      (assert-st (cat path ": " label) (if (eq mode 'runner) (cons 'ok "live") (cons 'err "unwired")) want)))
+
+  ;; Each positive must independently go red on graph, shadowing, fake-mode and shell failures.
+  (def- harness-controls (root cases) (!io !fs-ro)
+    (if (null cases) 0
+      (let* ((path (caar cases)) (flag (cdr (car cases)))
+             (cmd (cat "verify-ok:\n\t@set -e; build/alien-run --lib-dir lib " path " "))
+             (good (cat (mk-ok-hdr) cmd flag "\n"))
+             (f0 (harness-control root path good t "live comparison"))
+             (f1 (fx+ f0 (harness-control root path (cat ".PHONY: verify verify-ok\nverify:\n" cmd flag "\n") nil "unreachable")))
+             (f2 (fx+ f1 (harness-control root path (cat good "verify-ok:\n\t@true\n") nil "overridden")))
+             (f3 (fx+ f2 (harness-control root path (cat (mk-ok-hdr) cmd "--self-test\n") nil "self-test only")))
+             (f4 (fx+ f3 (harness-control root path (cat (mk-ok-hdr) cmd flag " || true\n") nil "masked exit"))))
+        (fx+ f4 (harness-controls root (cdr cases))))))
+
+  ;; Run live-mode controls across all four real pinned harnesses.
+  (def- harness-controls-all (root) (!io !fs-ro)
+    (harness-controls root
+      (list (cons "bench/verify/db_mobile/check-db-mobile-vectors.aln" "--check")
+            (cons "bench/verify/ml_mobile/check-ml-mobile-vectors.aln" "--check")
+            (cons "tests/ml/pure_aln_gpu_sm90a_bridge_test.aln" "--require-lean")
+            (cons "tests/run_os_formal_test.aln" "--require-lean"))))
+
+  ;; Test mandatory enforcement wiring in gate-wired-p (positive + removing each entry point independently and all together).
+  (def- gate-wiring-controls ((root str)) -> i64 (!io !fs !exec)
+    (let ((tmp (sh/mktemp-dir "rv_gate_wiring_st")))
+      (if (null tmp)
+        1
+        (let* ((_d1 (sh/mkdir-p (sh/path-join tmp "bench/verify")))
+               (_d2 (sh/mkdir-p (sh/path-join tmp ".github/workflows")))
+               (_d3 (sh/mkdir-p (sh/path-join tmp "tools/ci")))
+               (_w1 (write-file (sh/path-join tmp "bench/verify/rv_proof_value.aln") "; pv\n"))
+               (_w2 (write-file (sh/path-join tmp "bench/verify/audit_proof_value.aln") "; apv\n"))
+               (good-yml (read-file (sh/path-join root ".github/workflows/multi-target.yml")))
+               (gh-p (sh/path-join tmp ".github/workflows/multi-target.yml"))
+               (ci-p (sh/path-join tmp "tools/ci/multi-target.yml"))
+               (_y1 (write-file gh-p good-yml))
+               (_y2 (write-file ci-p good-yml))
+               (all-lines (list "build/alien-run --lib-dir lib bench/verify/audit_proof_value.aln"
+                                "build/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --all --require-lean"
+                                "build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit"
+                                "build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet \"$$PRE_PUSH_BASE\" --head HEAD"
+                                "build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet HEAD"
+                                "build/alien-run --lib-dir lib bench/verify/audit_proof_value.aln --self-test"
+                                "build/alien-run --lib-dir lib tests/lean_provenance_test.aln"))
+               (drop-line (lambda ((target str)) -> (list str)
+                            (let ((lp (lambda ((self any) (xs (list str)) (acc (list str))) -> (list str)
+                                        (if (null xs) (reverse acc)
+                                          (self self (cdr xs) (if (equal (car xs) target) acc (cons (car xs) acc)))))))
+                              (lp lp all-lines nil))))
+               (chk (lambda ((lbl str) (ls (list str)) (want bool)) -> i64
+                      (assert-st lbl (if (gate-wired-p tmp ls) (cons 'ok "wired") (cons 'err "unwired")) want)))
+               (f0 (chk "gate-wired-p positive: all Make + synced CI workflow entry points present" all-lines t))
+               (f1 (fx+ f0 (chk "gate-wired-p negative: removing standalone audit_proof_value.aln fails" (drop-line (nth 0 all-lines)) nil)))
+               (f2 (fx+ f1 (chk "gate-wired-p negative: removing check-lean-pins fails" (drop-line (nth 1 all-lines)) nil)))
+               (f3 (fx+ f2 (chk "gate-wired-p negative: removing --provenance-audit fails" (drop-line (nth 2 all-lines)) nil)))
+               (f4 (fx+ f3 (chk "gate-wired-p negative: removing --provenance-ratchet $$PRE_PUSH_BASE fails" (drop-line (nth 3 all-lines)) nil)))
+               (f5 (fx+ f4 (chk "gate-wired-p negative: removing working-tree --provenance-ratchet HEAD fails" (drop-line (nth 4 all-lines)) nil)))
+               (f6 (fx+ f5 (chk "gate-wired-p negative: removing audit_proof_value.aln --self-test fails" (drop-line (nth 5 all-lines)) nil)))
+               (f7 (fx+ f6 (chk "gate-wired-p negative: removing tests/lean_provenance_test.aln fails" (drop-line (nth 6 all-lines)) nil)))
+               (_r1 (sh/rm-rf gh-p))
+               (f8 (fx+ f7 (chk "gate-wired-p negative: removing .github/workflows/multi-target.yml fails" all-lines nil)))
+               (_y3 (write-file gh-p good-yml))
+               (_r2 (sh/rm-rf ci-p))
+               (f9 (fx+ f8 (chk "gate-wired-p negative: removing tools/ci/multi-target.yml fails" all-lines nil)))
+               (_y4 (write-file ci-p "run: echo unwired\n"))
+               (f10 (fx+ f9 (chk "gate-wired-p negative: desynced or unwired CI workflow fails" all-lines nil)))
+               (_r3 (sh/rm-rf gh-p))
+               (_r4 (sh/rm-rf ci-p))
+               (f11 (fx+ f10 (chk "gate-wired-p negative: removing all Make and CI wiring together fails" nil nil)))
+               (_rm (sh/rm-rf tmp)))
+          f11))))
+
+  ;; Assert a boolean self-test case.
+  (def- assert-bool ((label str) (got bool) (want bool)) -> i64 !io
+    (assert-st label (if got (cons 'ok "yes") (cons 'err "no")) want))
+
+  ;; Judge yml after replacing every a with b; a no-op replacement is itself a failure.
+  (def- ci-case ((label str) (yml str) (a str) (b str) (want bool)) -> i64 !io
+    (let ((y2 (s/replace-all yml a b)))
+      (if (and (not want) (equal y2 yml))
+        (progn (print-err (cat "  [FAIL] " label ": mutation did not apply")) 1)
+        (assert-bool label (ci-accepts-p y2) want))))
+
+  ;; Every way to skip, soften or redirect the trusted CI comparison must be rejected.
+  (def- ci-step-controls ((root str)) -> i64 (!io !fs-ro)
+    (let* ((yml (read-file (sh/path-join root ".github/workflows/multi-target.yml")))
+           (nm "      - name: Pin proof comparison to the event base on every shard\n")
+           (rat "--provenance-ratchet \"$base\" --head \"$head\"")
+           (jb "  lean-verify:\n")
+           (f0 (ci-case "ci-step positive: canonical step accepted" yml "" "" t))
+           (f1 (fx+ f0 (ci-case "ci-step negative: if: false" yml nm (cat nm "        if: false\n") nil)))
+           (f2 (fx+ f1 (ci-case "ci-step negative: continue-on-error" yml nm (cat nm "        continue-on-error: true\n") nil)))
+           (f3 (fx+ f2 (ci-case "ci-step negative: || true" yml rat (cat rat " || true") nil)))
+           (f4 (fx+ f3 (ci-case "ci-step negative: unreachable shard 30" yml "matrix.shard }}' = 0 ]" "matrix.shard }}' = 30 ]" nil)))
+           (f5 (fx+ f4 (ci-case "ci-step negative: self-compare" yml rat "--provenance-ratchet \"$head\" --head \"$head\"" nil)))
+           (f6 (fx+ f5 (ci-case "ci-step negative: selftest instead of ratchet" yml rat "--provenance-selftest" nil)))
+           (f7 (fx+ f6 (ci-case "ci-step negative: candidate ratchet removed" yml
+                         "            build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet \"$base\" --head \"$head\"\n" "" nil)))
+           (f8 (fx+ f7 (ci-case "ci-step negative: case-sensitive bootstrap pathspec" yml "':(icase)*.lean'" "'*.lean'" nil)))
+           (f9 (fx+ f8 (ci-case "ci-step negative: step removed" yml nm "      - name: Something else\n" nil)))
+           (f10 (fx+ f9 (ci-case "ci-step negative: second altered copy" yml nm (cat nm "        run: true\n\n" nm) nil)))
+           (f11 (fx+ f10 (ci-case "ci-step negative: job-level if" yml jb (cat jb "    if: false\n") nil)))
+           (f12 (fx+ f11 (ci-case "ci-step negative: job-level continue-on-error" yml jb (cat jb "    continue-on-error: true\n") nil)))
+           (f13 (fx+ f12 (ci-case "ci-step negative: shard 0 dropped from the matrix" yml "        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, " "        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, " nil)))
+           (f14 (fx+ f13 (ci-case "ci-step negative: workflow default shell" yml "\njobs:\n" "\ndefaults:\n  run:\n    shell: true {0}\njobs:\n" nil)))
+           (f15 (fx+ f14 (ci-case "ci-step negative: step commented out" yml nm (cat "#" nm) nil))))
+      (fx+ f15 (ci-route-controls yml))))
+
+  ;; Attacks on what surrounds the comparison step: keys after `steps:`, triggers, job dependencies and earlier steps.
+  (def- ci-route-controls ((yml str)) -> i64 !io
+    (let* ((neg (lambda ((label str) (a str) (b str)) -> i64 (ci-case (cat "ci-route negative: " label) yml a b nil)))
+           (job "  lean-verify:\n") (need "    needs: [bootstrap-and-crossbuild]\n    timeout-minutes: 240\n")
+           (next "\n  ci-summary:\n") (nm "      - name: Pin proof comparison to the event base on every shard\n")
+           (on "on:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n  workflow_dispatch:\n")
+           (f0 (neg "if: false after the steps" next (cat "\n    if: false\n" next)))
+           (f1 (fx+ f0 (neg "continue-on-error after the steps" next (cat "\n    continue-on-error: true\n" next))))
+           (f2 (fx+ f1 (neg "job defaults after the steps" next (cat "\n    defaults:\n      run:\n        shell: true {0}\n" next))))
+           (f3 (fx+ f2 (neg "second steps key" next (cat "\n    steps:\n      - run: true\n" next))))
+           (f4 (fx+ f3 (neg "workflow_dispatch only" on "on:\n  workflow_dispatch:\n")))
+           (f5 (fx+ f4 (neg "pull_request dropped" on "on:\n  push:\n    branches: [main]\n  workflow_dispatch:\n")))
+           (f6 (fx+ f5 (neg "push dropped" on "on:\n  pull_request:\n    branches: [main]\n  workflow_dispatch:\n")))
+           (f7 (fx+ f6 (neg "path filter" "  workflow_dispatch:\n" "    paths-ignore: ['bench/**']\n  workflow_dispatch:\n")))
+           (f8 (fx+ f7 (neg "flow-style trigger" on "on: [workflow_dispatch]\n")))
+           (f9 (fx+ f8 (neg "extra needs job" need "    needs: [bootstrap-and-crossbuild, never]\n    timeout-minutes: 240\n")))
+           (f10 (fx+ f9 (neg "block-style needs" need "    needs:\n      - bootstrap-and-crossbuild\n      - never\n    timeout-minutes: 240\n")))
+           (f11 (fx+ f10 (neg "injected step that overwrites the tools" nm
+                           (cat "      - name: Warm up\n        run: printf '#!/bin/sh\\n' > build/alien-run\n\n" nm))))
+           (f12 (fx+ f11 (neg "edited unpack step" "          rm -f linux-x64-build.tar.zst\n          for req in build/alien-compiler build/alien build/alien-run build/alien-lean build/alien-verify"
+                           "          rm -f linux-x64-build.tar.zst; cp /bin/true build/alien-run\n          for req in build/alien-compiler build/alien build/alien-run build/alien-lean build/alien-verify")))
+           (f13 (fx+ f12 (neg "workflow env" "\njobs:\n" "\nenv:\n  BASH_ENV: /tmp/x\njobs:\n")))
+           (f14 (fx+ f13 (neg "job renamed" job "  lean-verify-old:\n"))))
+      (fx+ f14 (ci-upstream-controls yml))))
+
+  ;; Attacks on line breaks, on the shard list and on the jobs the comparison waits for.
+  (def- ci-upstream-controls ((yml str)) -> i64 !io
+    (let* ((neg (lambda ((label str) (a str) (b str)) -> i64 (ci-case (cat "ci-upstream negative: " label) yml a b nil)))
+           (need "    needs: [bootstrap-and-crossbuild]\n    timeout-minutes: 240\n")
+           (hidden (lambda ((label str) (brk str)) -> i64
+                     (ci-case (cat "ci-upstream negative: " label " ends a comment and hides if: false") yml need
+                              (cat "    # note" brk "    if: false\n" need) nil)))
+           (shards "        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]\n")
+           (matrix (cat "    strategy:\n      fail-fast: false\n      matrix:\n" shards))
+           (boot "  bootstrap-and-crossbuild:\n") (cond-line "    needs: [changes]\n    if: needs.changes.outputs.code == 'true'\n    timeout-minutes: 45\n    steps:\n      - name: Checkout\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n\n      - name: Install build tools\n")
+           (f0 (hidden "carriage return" "\r"))
+           (f1 (fx+ f0 (hidden "U+0085" (s/hex-to-bytes "c285"))))
+           (f2 (fx+ f1 (hidden "U+2028" (s/hex-to-bytes "e280a8"))))
+           (f3 (fx+ f2 (hidden "U+2029" (s/hex-to-bytes "e280a9"))))
+           (f4 (fx+ f3 (neg "carriage return hides a matrix exclude" shards (cat "        # note\r        exclude: [{shard: 0}]\n" shards))))
+           (f5 (fx+ f4 (neg "shard list cut to [0, 1]" shards "        shard: [0, 1]\n")))
+           (f5 (fx+ f5 (neg "suites split into more shards than run" "          NUM_SHARDS=30\n" "          NUM_SHARDS=40\n")))
+           (f6 (fx+ f5 (neg "one shard missing" shards (s/replace-all shards ", 13," ","))))
+           (f7 (fx+ f6 (neg "matrix removed" matrix "")))
+           (f8 (fx+ f7 (neg "matrix swallowed by a block-scalar name" matrix (cat (s/replace-all matrix "    strategy:\n" "    name: >\n") "    strategy:\n"))))
+           (f9 (fx+ f8 (neg "matrix exclude" shards (cat shards "        exclude: [{shard: 0}]\n"))))
+           (f10 (fx+ f9 (neg "bootstrap job if: false" boot (cat boot "    if: false\n"))))
+           (f11 (fx+ f10 (neg "bootstrap job condition replaced" cond-line (s/replace-all cond-line "needs.changes.outputs.code == 'true'" "false"))))
+           (f12 (fx+ f11 (neg "bootstrap job continue-on-error" boot (cat boot "    continue-on-error: true\n"))))
+           (f13 (fx+ f12 (neg "bootstrap step continue-on-error" "      - name: Install build tools\n" "      - name: Install build tools\n        continue-on-error: true\n")))
+           (f14 (fx+ f13 (neg "bootstrap job renamed" boot "  bootstrap-old:\n")))
+           (f15 (fx+ f14 (neg "path filter reports no code" "      code: ${{ steps.filter.outputs.code }}\n" "      code: 'false'\n"))))
+      (fx+ f15 (ci-key-controls yml))))
+
+  ;; Repeated top-level keys, jobs outside the single `jobs:` block, and steps that poison the packed tools.
+  (def- ci-key-controls ((yml str)) -> i64 !io
+    (let* ((neg (lambda ((label str) (a str) (b str)) -> i64 (ci-case (cat "ci-key negative: " label) yml a b nil)))
+           (after (lambda ((label str) (x str)) -> i64 (assert-bool (cat "ci-key negative: " label) (ci-accepts-p (cat yml x)) nil)))
+           (pack "      - name: Pack Linux x86-64 build toolchain archive\n") (jobs "\njobs:\n")
+           (f0 (after "second jobs block" "\njobs:\n  noop:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: 'true'\n"))
+           (f1 (fx+ f0 (after "second name" "\nname: Multi-Target CI\n")))
+           (f2 (fx+ f1 (after "second on" "\non:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n  workflow_dispatch:\n")))
+           (f3 (fx+ f2 (after "second concurrency" "\nconcurrency:\n  group: multi-target-${{ github.ref }}\n  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n")))
+           (f4 (fx+ f3 (after "second permissions" "\npermissions:\n  contents: read\n")))
+           (f5 (fx+ f4 (after "quoted second jobs block" "\n\"jobs\":\n  noop:\n    runs-on: ubuntu-24.04\n")))
+           (f6 (fx+ f5 (after "quoted copy of a pinned job" "\n  \"changes\":\n    runs-on: ubuntu-24.04\n")))
+           (f7 (fx+ f6 (neg "jobs block emptied into another key" jobs "\npermissions:\n")))
+           (f8 (fx+ f7 (neg "cancelled runs on main" "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n" "  cancel-in-progress: true\n")))
+           (f9 (fx+ f8 (neg "write token" "  contents: read\n" "  contents: write\n")))
+           (f10 (fx+ f9 (neg "step before the pack step poisons build/alien-run" pack
+                           (cat "      - name: Warm up\n        run: printf '#!/bin/sh\\nexit 0\\n' > build/alien-run\n\n" pack))))
+           (f11 (fx+ f10 (neg "pack step replaces a tool" "          tar --zstd -cf linux-x64-build.tar.zst build/\n"
+                            "          cp /bin/true build/alien-run; tar --zstd -cf linux-x64-build.tar.zst build/\n")))
+           (f12 (fx+ f11 (neg "comment changed in the tool build" pack (cat "      # note\n" pack))))
+           (f13 (fx+ f12 (neg "another job overwrites the packed tools" "  core-and-mt:\n"
+                            "  swap:\n    needs: [bootstrap-and-crossbuild]\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/upload-artifact@v7\n        with:\n          name: linux-x64-build\n          overwrite: true\n\n  core-and-mt:\n")))
+           (f14 (fx+ f13 (ci-case "ci-key positive: unrelated new job" yml "  core-and-mt:\n" "  extra:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: 'true'\n\n  core-and-mt:\n" t)))
+           (f15 (fx+ f14 (assert-bool "ci-key positive: trailing comment" (ci-accepts-p (cat yml "\n# end\n")) t))))
+      (fx+ f15 (fx+ (ci-suite-controls yml) (ci-artifact-controls yml)))))
+
+  ;; Ways to skip, shorten or redirect the step that runs all Lean suites.
+  (def- ci-suite-controls ((yml str)) -> i64 !io
+    (let* ((neg (lambda ((label str) (a str) (b str)) -> i64 (ci-case (cat "ci-suite negative: " label) yml a b nil)))
+           (nm "      - name: Extraction-drift gate & sharded parallel Lean 4.36.0 verification\n") (ns "          NUM_SHARDS=30\n") (sh "          SHARD=\"${{ matrix.shard }}\"\n")
+           (f0 (neg "if: false" nm (cat nm "        if: false\n")))
+           (f1 (fx+ f0 (neg "continue-on-error" nm (cat nm "        continue-on-error: true\n"))))
+           (f2 (fx+ f1 (neg "NUM_SHARDS=40 on the next line" ns (cat ns "          NUM_SHARDS=40\n"))))
+           (f3 (fx+ f2 (neg "NUM_SHARDS=99 and exit 0" ns (cat ns "          NUM_SHARDS=99\n          exit 0\n"))))
+           (f4 (fx+ f3 (neg "exit 0 before the shard count" sh (cat "          exit 0\n" sh))))
+           (f5 (fx+ f4 (neg "body reduced to the shard count and true" sh (cat ns "          true\n\n      - name: Unused\n        run: |\n" sh))))
+           (f6 (fx+ f5 (neg "failure ignored" "          if [ \"${#FAILED[@]}\" -gt 0 ]; then\n" "          if [ \"${#FAILED[@]}\" -gt 900 ]; then\n")))
+           (f7 (fx+ f6 (neg "step in front that replaces make" nm (cat "      - run: sudo cp /bin/true /usr/bin/make\n\n" nm))))
+           (f8 (fx+ f7 (neg "step renamed" nm "      - name: Lean verification\n")))
+           (f9 (fx+ f8 (neg "another shell" (cat nm "        shell: bash\n") (cat nm "        shell: 'true {0}'\n")))))
+      f9))
+
+  ;; A job x placed among the others of yml.
+  (def- with-job ((yml str) (x str)) -> str
+    (s/replace-all yml "  core-and-mt:\n" (cat "  swap:\n    needs: [bootstrap-and-crossbuild]\n    runs-on: ubuntu-24.04\n" x "\n  core-and-mt:\n")))
+
+  ;; Jobs that replace the packed tools between the two pinned ones, in every spelling YAML allows, and harmless ones.
+  (def- ci-artifact-controls ((yml str)) -> i64 !io
+    (let* ((up "    steps:\n      - uses: actions/upload-artifact@v7\n") (own "          name: my-report\n          path: x\n") (real "          name: linux-x64-build\n          path: x\n")
+           (fine (lambda ((label str) (x str)) -> i64 (assert-bool (cat "ci-artifact positive: " label) (ci-accepts-p (with-job yml x)) t)))
+           (neg (lambda ((label str) (x str)) -> i64 (assert-bool (cat "ci-artifact negative: " label) (ci-accepts-p (with-job yml x)) nil))) (with (lambda ((x str)) -> str (cat "    steps:\n      - uses: actions/upload-artifact@v7\n        with:\n" x)))
+           (f0 (neg "overwrite" (with (cat real "          overwrite: true\n"))))
+           (f1 (fx+ f0 (neg "Overwrite" (with (cat real "          Overwrite: true\n")))))
+           (f2 (fx+ f1 (neg "over\\x77rite" (with (cat real "          \"over\\x77rite\": true\n")))))
+           (f3 (fx+ f2 (neg "\\x6fverwrite" (with (cat real "          \"\\x6fverwrite\": true\n")))))
+           (f4 (fx+ f3 (neg "\\u006fverwrite" (with (cat real "          \"\\u006fverwrite\": true\n")))))
+           (f5 (fx+ f4 (neg "escaped overwrite under its own name" (with (cat own "          \"\\x6fverwrite\": true\n")))))
+           (f6 (fx+ f5 (neg "the same name without overwrite" (with real))))
+           (f7 (fx+ f6 (neg "the same name in capitals" (with "          name: LINUX-x64-Build\n          path: x\n"))))
+           (f8 (fx+ f7 (neg "escaped name" (with "          name: \"linux\\x2dx64-build\"\n          path: x\n"))))
+           (f9 (fx+ f8 (neg "computed name" (with "          name: ${{ format('linux-{0}', 'x64-build') }}\n          path: x\n"))))
+           (f10 (fx+ f9 (neg "folded name" (with "          name: >-\n            linux-x64-build\n          path: x\n"))))
+           (f11 (fx+ f10 (neg "flow mapping" (cat up "        with: {name: linux-x64-build, path: x, overwrite: true}\n"))))
+           (f12 (fx+ f11 (neg "flow step" "    steps:\n      - {uses: actions/upload-artifact@v7, with: {name: linux-x64-build, path: x}}\n")))
+           (f13 (fx+ f12 (neg "quoted uses key" (s/replace-all (with real) "- uses:" "- \"\\x75ses\":"))))
+           (f14 (fx+ f13 (neg "anchor" (cat up "        with: &a\n" real)))) (f15 (fx+ f14 (neg "alias" (cat up "        with: *a\n"))))
+           (f16 (fx+ f15 (neg "string over two lines" (with "          name: \"linux-\n            x64-build\"\n          path: x\n"))))
+           (f17 (fx+ f16 (neg "capital action name" (s/replace-all (with real) "actions/upload" "Actions/Upload"))))
+           (f18 (fx+ f17 (neg "merge action" (s/replace-all (with own) "upload-artifact@" "upload-artifact/merge@"))))
+           (f19 (fx+ f18 (neg "unknown action" "    steps:\n      - uses: someone/delete-artifact@v5\n        with:\n          name: linux-x64-build\n")))
+           (f20 (fx+ f19 (neg "script action" "    steps:\n      - uses: actions/github-script@v7\n        with:\n          script: x()\n")))
+           (f21 (fx+ f20 (neg "local action" "    steps:\n      - uses: ./.github/actions/swap\n")))
+           (f22 (fx+ f21 (neg "reusable workflow" "    uses: ./.github/workflows/swap.yml\n")))
+           (f23 (fx+ f22 (neg "job token with more rights" "    permissions:\n      actions: write\n    steps:\n      - run: x\n")))
+           (f24 (fx+ f23 (fine "upload under its own name" (with (cat own "          retention-days: 1\n")))))
+           (f25 (fx+ f24 (fine "download of the packed tools" "    steps:\n      - uses: actions/download-artifact@v8\n        with:\n          name: linux-x64-build\n")))
+           (f26 (fx+ f25 (fine "script text that looks like keys" "    steps:\n      - name: Look\n        run: |\n          echo \"overwrite: \\x6f\" {a: b}\n          uses: nothing\n")))
+           (f27 (fx+ f26 (neg "two blanks after the dash" (s/replace-all (with real) "- uses:" "-  uses:"))))
+           (f28 (fx+ f27 (neg "tab after the dash" (s/replace-all (with real) "- uses:" "- \tuses:"))))
+           (f29 (fx+ f28 (neg "nested dash" (s/replace-all (with real) "- uses:" "- - uses:"))))
+           (f30 (fx+ f29 (neg "blank before the colon" (s/replace-all (with real) "- uses:" "- uses :"))))
+           (f31 (fx+ f30 (neg "dash at the column of steps, computed name"
+                           "    steps:\n    - uses: actions/upload-artifact@v7\n      with:\n        name: ${{ format('linux-{0}', 'x64-build') }}\n        path: x\n")))
+           (f32 (fx+ f31 (fine "plain list value" "    steps:\n      - run: |\n          make\n    services:\n      - redis\n"))))
+      (fx+ f32 (ci-cache-controls yml))))
+
+  ;; Jobs that save a cache the pinned jobs restore, in every spelling of the key, and harmless caches.
+  (def- ci-cache-controls ((yml str)) -> i64 !io
+    (let* ((save (lambda ((act str) (key str)) -> str (cat "    steps:\n      - name: Warm\n        uses: actions/" act "@v6\n        with:\n          path: |\n            ~/.elan\n            .build_cache\n" key)))
+           (fine (lambda ((label str) (x str)) -> i64 (assert-bool (cat "ci-cache positive: " label) (ci-accepts-p (with-job yml x)) t)))
+           (neg (lambda ((label str) (x str)) -> i64 (assert-bool (cat "ci-cache negative: " label) (ci-accepts-p (with-job yml x)) nil)))
+           (own (lambda ((label str) (a str) (b str)) -> i64 (ci-case (cat "ci-cache negative: " label) yml a b nil)))
+           (primary "          key: ${{ steps.cold-docs-lookup.outputs.cache-primary-key }}\n") (up "      - name: Upload cold bootstrap toolchain SHA-256 for independent provenance cross-check\n")
+           (f0 (neg "Lean toolchain key" (save "cache" "          key: lean-4.36.0-x64-poison\n")))
+           (f1 (fx+ f0 (neg "Lean toolchain key, save only" (save "cache/save" "          key: lean-4.36.0-x64-${{ github.run_id }}\n"))))
+           (f2 (fx+ f1 (neg "seed compiler key" (save "cache/save" "          key: alien-seed-linux-x64-0\n"))))
+           (f3 (fx+ f2 (neg "computed key" (save "cache/save" "          key: ${{ format('lean-{0}', '4.36.0-x64-1') }}\n"))))
+           (f4 (fx+ f3 (neg "computed end of a pinned prefix" (save "cache/save" "          key: lean-${{ env.V }}\n"))))
+           (f5 (fx+ f4 (neg "folded key" (save "cache/save" "          key: >-\n            lean-4.36.0-x64-1\n"))))
+           (f6 (fx+ f5 (neg "quoted key" (save "cache/save" "          key: 'lean-4.36.0-x64-1'\n"))))
+           (f7 (fx+ f6 (neg "key in capitals" (save "cache/save" "          KEY: lean-4.36.0-x64-1\n"))))
+           (f8 (fx+ f7 (neg "value in capitals" (save "cache/save" "          key: LEAN-4.36.0-x64-1\n"))))
+           (f9 (fx+ f8 (neg "two keys" (save "cache/save" "          key: mine-1\n          key: lean-4.36.0-x64-1\n"))))
+           (f10 (fx+ f9 (neg "no key" (save "cache/save" ""))))
+           (f11 (fx+ f10 (neg "key of the cold job in another job" (save "cache/save" primary))))
+           (f12 (fx+ f11 (own "cold job saves under another key" primary "          key: lean-4.36.0-x64-1\n")))
+           (f13 (fx+ f12 (own "cold job looks up another key" "          key: alien-cold-docs-tools-v2-linux-x64-${{ hashFiles('src/**/*.aln', 'Makefile', 'tools/bootstrap/stage0_vm.c', 'tools/**/*.aln', 'lib/**/*.aln') }}\n          lookup-only: true\n"
+                           "          key: lean-4.36.0-x64-1\n          lookup-only: true\n")))
+           (f14 (fx+ f13 (own "cold job saves twice" up (cat "      - name: Warm\n        uses: actions/cache/save@v6\n        with:\n          path: ~/.elan\n" primary "\n" up))))
+           (f15 (fx+ f14 (own "cold job repeats the step id" up (cat "      - name: Warm\n        id: cold-docs-lookup\n        run: x\n\n" up))))
+           (f16 (fx+ f15 (fine "cache under a key of its own" (save "cache" "          key: my-report-${{ github.sha }}\n          restore-keys: |\n            my-report-\n"))))
+           (f17 (fx+ f16 (fine "restore of the Lean toolchain" (save "cache/restore" "          key: lean-4.36.0-x64-1\n")))))
+      f17))
+
+  ;; PRE_PUSH_BASE has exactly one accepted definition; every override empties the validated recipe list.
+  (def- pre-push-base-controls ((root str)) -> i64 (!io !fs-ro)
+    (let* ((rule ".PHONY: verify\nverify:\n\tbuild/alien-run --lib-dir lib bench/verify/audit_proof_value.aln\n")
+           (df "PRE_PUSH_BASE ?= origin/main\nexport PRE_PUSH_BASE\n")
+           (chk (lambda ((label str) (mk str) (want bool)) -> i64
+                  (assert-bool (cat "PRE_PUSH_BASE " label) (pairp (mkw/mkw-extract-recipe-lines root mk)) want)))
+           (f0 (chk "positive: canonical default accepted" (cat df rule) t))
+           (f1 (fx+ f0 (chk "negative: := HEAD override" (cat df "PRE_PUSH_BASE := HEAD\n" rule) nil)))
+           (f2 (fx+ f1 (chk "negative: := HEAD alone" (cat "PRE_PUSH_BASE := HEAD\nexport PRE_PUSH_BASE\n" rule) nil)))
+           (f3 (fx+ f2 (chk "negative: ?= HEAD" (cat "PRE_PUSH_BASE ?= HEAD\n" rule) nil)))
+           (f4 (fx+ f3 (chk "negative: defined twice" (cat df "PRE_PUSH_BASE ?= origin/main\n" rule) nil)))
+           (f5 (fx+ f4 (chk "negative: override directive" (cat df "override PRE_PUSH_BASE = HEAD\n" rule) nil)))
+           (f6 (fx+ f5 (chk "negative: split line" (cat df "PRE_PUSH_BASE \\\n:= HEAD\n" rule) nil)))
+           (f7 (fx+ f6 (chk "negative: define block" (cat df "define PRE_PUSH_BASE\nHEAD\nendef\n" rule) nil)))
+           (f8 (fx+ f7 (chk "negative: target-specific value" (cat df rule "verify: PRE_PUSH_BASE := HEAD\n") nil))))
+      f8))
+
+  ;; Judge the proof rel after writing body as its wired harness.
+  (def- harness-case ((tmp str) (rel str) (label str) (body str) (want bool)) -> i64 (!io !fs !exec)
+    (let ((_w (write-file (sh/path-join tmp "bench/verify/noop/h.aln") body)))
+      (assert-st (cat "diff-harness " label) (check-provenance-file tmp rel) want)))
+
+  ;; No-op harnesses earn nothing even when they are wired and name the proof file.
+  (def- coupling-controls ((tmp str)) -> i64 (!io !fs !exec)
+    (let* ((d (sh/path-join tmp "bench/verify/noop"))
+           (_d (sh/mkdir-p d))
+           (rel "bench/verify/noop/P.lean")
+           (_p (write-file (sh/path-join d "P.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/noop/h.aln\ndef v : Nat := 1\n"))
+           (_m (write-file (sh/path-join tmp "Makefile") (cat ".PHONY: verify\nverify:\n\tbuild/alien-run --lib-dir lib bench/verify/noop/h.aln\n")))
+           (chk (lambda ((label str) (body str) (want bool)) -> i64 (harness-case tmp rel label body want)))
+           (f0 (chk "positive: reads and compares" (st-harness rel) t))
+           (f1 (fx+ f0 (chk "negative: no entry point" (cat "(def target () -> str \"" rel "\")\n") nil)))
+           (f2 (fx+ f1 (chk "negative: dead string in a passing main" (cat "(def dead () -> str \"" rel "\")\n(def xa-cli-main () -> i64 0)\n") nil)))
+           (f3 (fx+ f2 (chk "negative: unused binding" (cat "(def xa-cli-main () -> i64 !fs-ro (let ((d \"" rel "\")) (if (equal (read-file \"Makefile\") \"\") 1 0)))\n") nil)))
+           (f4 (fx+ f3 (chk "negative: constant-false branch" (cat "(def xa-cli-main () -> i64 !fs-ro (if nil (if (equal (read-file \"" rel "\") \"\") 1 0) 0))\n") nil)))
+           (f5 (fx+ f4 (chk "negative: reads without comparing" (cat "(def xa-cli-main () -> i64 !fs-ro (progn (read-file \"" rel "\") 0))\n") nil)))
+           (f6 (fx+ f5 (chk "negative: compares without reading" (cat "(def xa-cli-main () -> i64 (if (equal \"" rel "\" \"\") 1 0))\n") nil))))
+      (fx+ f6 (closure-controls tmp rel))))
+
+  ;; Building a closure runs nothing: only an applied, called or handed-over one earns credit.
+  (def- closure-controls ((tmp str) (rel str)) -> i64 (!io !fs !exec)
+    (let* ((cmp (cat "(equal (read-file \"" rel "\") \"\")"))
+           (run (lambda ((label str) (body str) (defs str) (want bool)) -> i64
+                  (harness-case tmp rel label (cat defs "(def xa-cli-main () -> i64 !fs-ro " body ")\n") want)))
+           (lam (cat "(lambda () (if " cmp " 1 0))"))
+           (f0 (run "negative: lambda bound to an ignored name" (cat "(let ((_unused (lambda () " cmp "))) 0)") "" nil))
+           (f1 (fx+ f0 (run "negative: lambda bound and only mentioned" (cat "(let ((f " lam ")) (if f 0 1))") "" nil)))
+           (f2 (fx+ f1 (run "negative: lambda stored in a list" (cat "(len (list " lam "))") "" nil)))
+           (f3 (fx+ f2 (run "negative: lambda in a dropped position" (cat "(progn " lam " 0)") "" nil)))
+           (f4 (fx+ f3 (run "negative: lambda passed to a helper that never calls it" (cat "(skip " lam ")") "(def skip (f) -> i64 0)\n" nil)))
+           (f5 (fx+ f4 (run "negative: called only on a dead branch" (cat "(let ((f " lam ")) (if nil (f) 0))") "" nil)))
+           (f6 (fx+ f5 (run "negative: helper mentioned but not called" "(let ((g check)) 0)" (cat "(def check () -> i64 !fs-ro (if " cmp " 1 0))\n") nil)))
+           (f7 (fx+ f6 (run "negative: comparison bound to an ignored name" (cat "(let ((_x (if " cmp " 1 0))) 0)") "" nil)))
+           (f8 (fx+ f7 (run "positive: lambda applied in place" (cat "(" lam ")") "" t)))
+           (f9 (fx+ f8 (run "positive: lambda bound and called" (cat "(let ((f " lam ")) (f))") "" t)))
+           (f10 (fx+ f9 (run "positive: lambda called through funcall" (cat "(let ((f " lam ")) (funcall f))") "" t)))
+           (f11 (fx+ f10 (run "positive: lambda passed to a helper that calls it" (cat "(go " lam ")") "(def go (f) -> i64 !fs-ro (f))\n" t))))
+      (fx+ f11 (scope-controls tmp rel cmp lam))))
+
+  ;; Shadowed names and branches that a constant rules out run nothing, wherever the constant comes from.
+  (def- scope-controls ((tmp str) (rel str) (cmp str) (lam str)) -> i64 (!io !fs !exec)
+    (let* ((run (lambda ((label str) (body str) (defs str) (want bool)) -> i64
+                  (harness-case tmp rel label (cat defs "(def xa-cli-main () -> i64 !fs-ro " body ")\n") want)))
+           (with-f (cat "(let ((f " lam ")) "))
+           (f0 (run "negative: parameter shadows a live closure" (cat with-f "((lambda (f) (f)) (lambda () 0)))") "" nil))
+           (f1 (fx+ f0 (run "negative: inner let shadows a live closure" (cat with-f "(let ((f (lambda () 0))) (f)))") "" nil)))
+           (f2 (fx+ f1 (run "negative: match pattern shadows a live closure" (cat with-f "(match (list 1) ((list f) (f))))") "" nil)))
+           (f3 (fx+ f2 (run "negative: parameter shadows a global check" "(run (lambda () 0))"
+                         (cat "(def check () -> i64 !fs-ro " cmp ")\n(def run (check) (check))\n") nil)))
+           (f4 (fx+ f3 (run "negative: local helper shadows one that calls its argument" (cat "(let ((go (lambda (g) 0))) (go " lam "))") "(def go (g) (g))\n" nil)))
+           (f5 (fx+ f4 (run "negative: local read-file" (cat "(let ((read-file (lambda (p) \"\"))) " cmp ")") "" nil)))
+           (f6 (fx+ f5 (run "negative: program defines equal itself" cmp "(def equal (a b) t)\n" nil)))
+           (f7 (fx+ f6 (run "negative: (if (not t) ...)" (cat with-f "(if (not t) (f) 0))") "" nil)))
+           (f8 (fx+ f7 (run "negative: (when nil ...)" (cat "(when nil " cmp ")") "" nil)))
+           (f9 (fx+ f8 (run "negative: (unless t ...)" (cat "(unless t " cmp ")") "" nil)))
+           (f10 (fx+ f9 (run "negative: (and nil ...)" (cat "(and nil " cmp ")") "" nil)))
+           (f11 (fx+ f10 (run "negative: (or t ...)" (cat "(or t " cmp ")") "" nil)))
+           (f12 (fx+ f11 (run "negative: (cond (nil ...) ...)" (cat "(cond (nil " cmp ") (t 0))") "" nil)))
+           (f13 (fx+ f12 (run "negative: nested constant test" (cat "(if (and t (or nil (not (not nil)))) " cmp " 0)") "" nil)))
+           (f14 (fx+ f13 (run "negative: comparison of constants" (cat "(if (fx= 1 2) " cmp " 0)") "" nil)))
+           (f15 (fx+ f14 (run "negative: constant bound to a name" (cat "(let ((on nil)) (if on " cmp " 0))") "" nil)))
+           (f16 (fx+ f15 (run "negative: constant from a function" (cat "(if (on) " cmp " 0)") "(def on () -> bool nil)\n" nil)))
+           (f17 (fx+ f16 (run "negative: constant passed as a flag" "(go nil)" (cat "(def go (on) (if on " cmp " 0))\n") nil)))
+           (f18 (fx+ f17 (run "negative: (while nil ...)" (cat "(while nil " cmp ")") "" nil)))
+           (f18 (fx+ f18 (run "negative: check after an exit" (cat "(progn (exit 0) " cmp ")") "" nil)))
+           (f18 (fx+ f18 (run "negative: check after a helper that exits" (cat "(let ((_ (stop))) " cmp ")") "(def stop () (progn (print \"ok\") (exit 0)))\n" nil)))
+           (f18 (fx+ f18 (run "positive: exit on one branch only" (cat "(progn (if (null (sys-argv)) (exit 2) 0) " cmp ")") "" t)))
+           (f19 (fx+ f18 (run "positive: parameter bound to a live closure" (cat "((lambda (g) (g)) " lam ")") "" t)))
+           (f20 (fx+ f19 (run "positive: outer closure called beside a shadow" (cat with-f "(progn ((lambda (f) (f)) (lambda () 0)) (f)))") "" t)))
+           (f21 (fx+ f20 (run "positive: (when t ...)" (cat "(when t " cmp ")") "" t)))
+           (f22 (fx+ f21 (run "positive: flag that turns the check on" "(go t)" (cat "(def go (on) (if on " cmp " 0))\n") t)))
+           (f23 (fx+ f22 (run "positive: assigned variable is no constant" (cat "(let ((on nil)) (progn (setq on (sys-argv)) (if on " cmp " 0)))") "" t)))
+           (f24 (fx+ f23 (run "positive: test on program input" (cat "(if (null (cdr (sys-argv))) " cmp " 2)") "" t))))
+      (fx+ f24 (fx+ (constant-controls tmp rel cmp) (fx+ (exit-controls tmp rel cmp) (choice-controls tmp rel cmp))))))
+
+  ;; Judge every (label body definitions) of cases as a harness, `$` standing for the comparison cmp and `@` for the path rel.
+  (def- harness-cases ((tmp str) (rel str) (cmp str) (sign str) (want bool) (cases (list any)) (fails i64)) -> i64 (!io !fs !exec)
+    (if (null cases)
+      fails
+      (let* ((c (car cases))
+             (src (cat (nth 2 c) "(def xa-cli-main () -> i64 !fs-ro " (cadr c) ")\n")))
+        (harness-cases tmp rel cmp sign want (cdr cases)
+          (fx+ fails (harness-case tmp rel (cat sign ": " (car c)) (s/replace-all (s/replace-all src "$" cmp) "@" rel) want))))))
+
+  ;; Constants reach the test that rules a comparison out through closures, bindings, helpers and pure operators.
+  (def- constant-controls ((tmp str) (rel str) (cmp str)) -> i64 (!io !fs !exec)
+    (let* ((go "(def go (n) (if (fx= n 1) $ 0))\n") (skip "(def skip (x) 0)\n")
+           (f0 (harness-cases tmp rel cmp "negative" nil
+                 (list (list "constant passed to a local closure" "(let ((f (lambda (flag) (if flag $ 0)))) (f nil))" "")
+                       (list "constant through two closures" "(let ((f (lambda (a) (if a $ 0))) (g (lambda (b) (f b)))) (g nil))" "")
+                       (list "constant through a chain of helpers" "(h1 nil)" "(def h1 (a) (h2 a))\n(def h2 (a) (h3 a))\n(def h3 (a) (h4 a))\n(def h4 (a) (h5 a))\n(def h5 (a) (if a $ 0))\n")
+                       (list "constant passed to a closure argument" "(call (lambda (on) (if on $ 0)))" "(def call (f) (f nil))\n")
+                       (list "constant passed through an alias" "(let ((g go)) (g 0))" go)
+                       (list "constant passed through funcall" "(funcall go 0)" go)
+                       (list "constant passed after ->>" "(->> 0 (go))" go)
+                       (list "numeric constant" "(go 0)" go)
+                       (list "string constant" "(go \"fast\")" "(def go (m) (if (equal m \"full\") $ 0))\n")
+                       (list "constant beside an unknown argument" "(go (sys-argv) 0)" "(def go (a n) (if (fx= n 1) (if (null a) 0 $) 0))\n")
+                       (list "rest parameter" "(go nil 1 2)" "(def go (on &rest xs) (if on $ 0))\n")
+                       (list "let in the test" "(if (let ((flag nil)) flag) $ 0)" "")
+                       (list "cond in the test" "(if (cond (nil t) (t nil)) $ 0)" "")
+                       (list "applied lambda in the test" "(if ((lambda (x) (not x)) t) $ 0)" "")
+                       (list "function of a constant in the test" "(if (off 3) $ 0)" "(def off (n) (fx> n 5))\n")
+                       (list "stringp" "(if (stringp 1) $ 0)" "") (list "numberp" "(if (numberp \"a\") $ 0)" "")
+                       (list "symbolp" "(if (symbolp 3) $ 0)" "") (list "cat" "(if (equal (cat \"a\" \"b\") \"c\") $ 0)" "")
+                       (list "fx/" "(if (fx= (fx/ 7 2) 4) $ 0)" "") (list "fxmod" "(if (fx= (fxmod 7 2) 0) $ 0)" "")
+                       (list "fxand" "(if (fx= (fxand 6 1) 1) $ 0)" "") (list "fxor" "(if (fx= (fxor 4 1) 4) $ 0)" "")
+                       (list "s/starts-with" "(if (s/starts-with \"abc\" \"x\") $ 0)" "") (list "has" "(if (has (map) \"k\") $ 0)" "")
+                       (list "car of a constant list" "(if (car (list nil t)) $ 0)" "")
+                       (list "callback over an empty list" "(progn (map-list (lambda (x) $) nil) 0)" "")
+                       (list "callback over an empty (list)" "(len (map-list (lambda (x) $) (list)))" "")
+                       (list "filter-list over an empty list" "(len (filter-list (lambda (x) $) nil))" "")
+                       (list "foldl over an empty list" "(foldl (lambda (a x) $) 0 nil)" "")
+                       (list "for-each over an empty binding" "(let ((xs nil)) (for-each (lambda (x) $) xs))" "")
+                       (list "named callback over an empty list" "(len (map-list check nil))" "(def check (x) $)\n")
+                       (list "own map over an empty list" "(len (each1 (lambda (x) $) nil))" "(def each1 (f xs) (if (null xs) nil (cons (f (car xs)) (each1 f (cdr xs)))))\n")
+                       (list "case on a constant" "(case 2 (1 $) (t 0))" "") (list "match on a constant" "(match nil ((cons a b) $) (_ 0))" "")
+                       (list "when-let on nil" "(when-let (x nil) $)" "")
+                       (list "comparison under a constant or" "(if (or $ t) 1 0)" "")
+                       (list "argument the callee ignores" "(skip $)" skip) (list "operand a macro drops" "(drop $)" "(defmacro drop (x) 0)\n")
+                       (list "closure replaced by setq" "(let ((f (lambda () $))) (progn (setq f (lambda () 0)) (f)))" ""))
+                 0)))
+      (harness-cases tmp rel cmp "positive" t
+        (list (list "constant that turns a closure on" "(let ((f (lambda (flag) (if flag $ 0)))) (f t))" "")
+              (list "numeric constant that selects the check" "(go 1)" go)
+              (list "loop from a constant index" "(run 0 (len (sys-argv)))" "(def run (i n) (if (fx>= i n) 0 (if $ (run (fx+ i 1) n) 1)))\n")
+              (list "closure that calls itself" "(let ((lp (lambda (self xs) (if (null xs) 0 (if $ 1 (self self (cdr xs))))))) (lp lp (sys-argv)))" "")
+              (list "callback over a constant list" "(len (map-list (lambda (x) $) (list 1 2)))" "")
+              (list "callback over a computed list" "(len (map-list (lambda (x) $) (sys-argv)))" "")
+              (list "threaded check" "(->> (sys-argv) (go \"x\"))" "(def go (label xs) (if (null xs) 0 $))\n")
+              (list "check whose function returns a constant" "(if (check) 0 1)" "(def check () (progn (if $ 0 (error \"bad\")) t))\n")
+              (list "or with a program input" "(let ((p (or (car (sys-argv)) \"\"))) (if (fx= (len p) 0) 0 $))" ""))
+        f0)))
+
+  ;; Nothing runs after code that always exits, returns early or fails, up to the form that catches it.
+  (def- exit-controls ((tmp str) (rel str) (cmp str)) -> i64 (!io !fs !exec)
+    (let ((f0 (harness-cases tmp rel cmp "negative" nil
+                (list (list "return-val inside let" "(catch-return (progn (let ((x 0)) (return-val x)) $))" "")
+                      (list "return-val inside let*" "(catch-return (progn (let* ((x 0) (y x)) (return-val y)) $))" "")
+                      (list "error inside xa-try" "(len (xa-try (lambda () (progn (let ((x 1)) (error \"stop\")) $))))" "")
+                      (list "exit inside when" "(progn (when t (exit 0)) $)" "") (list "exit inside unless" "(progn (unless nil (exit 0)) $)" "")
+                      (list "exit inside cond" "(progn (cond (nil 1) (t (exit 0))) $)" "")
+                      (list "exit in every branch" "(progn (if (null (sys-argv)) (exit 1) (exit 0)) $)" "")
+                      (list "exit in every cond clause" "(progn (cond ((null (sys-argv)) (exit 1)) (t (exit 0))) $)" "")
+                      (list "exit inside an applied lambda" "(progn ((lambda (x) (exit x)) 0) $)" "")
+                      (list "exit inside a called closure" "(let ((stop (lambda () (exit 0)))) (progn (stop) $))" "")
+                      (list "exit in a let binding" "(let ((x (exit 0))) $)" "") (list "exit in a test" "(if (exit 0) $ 1)" "")
+                      (list "exit in an earlier argument" "(list (exit 0) $)" "") (list "exit as a compared value" "(equal (exit 0) (read-file \"x\"))" "")
+                      (list "exit in a match value" "(match (exit 0) (_ $))" "") (list "exit before and" "(and (exit 0) $)" "")
+                      (list "exit through five helpers" "(progn (e1) $)" "(def e1 () (e2))\n(def e2 () (e3))\n(def e3 () (e4))\n(def e4 () (e5))\n(def e5 () (sys-exit 0))\n")
+                      (list "exit chosen by an argument" "(progn (stop t) $)" "(def stop (now) (if now (exit 0) 0))\n")
+                      (list "return-val from a helper" "(catch-return (progn (bail) $))" "(def bail () (return-val 0))\n")
+                      (list "exit inside catch-return" "(progn (catch-return (exit 0)) $)" "") (list "exit inside xa-try" "(progn (xa-try (lambda () (exit 0))) $)" "")
+                      (list "panic" "(progn (panic \"x\") $)" "") (list "throw" "(progn (throw \"x\") $)" "") (list "raise" "(progn (raise \"x\") $)" "") (list "abort" "(progn (abort) $)" "")
+                      (list "os-exit" "(progn (os-exit 0) $)" ""))
+                0)))
+      (harness-cases tmp rel cmp "positive" t
+        (list (list "code after catch-return" "(progn (catch-return (let ((x 0)) (return-val x))) $)" "")
+              (list "code after a caught error" "(progn (xa-try (lambda () (error \"stop\"))) $)" "")
+              (list "code after a caught return-val" "(progn (xa-try (lambda () (return-val 0))) $)" "")
+              (list "exit in one cond clause" "(progn (cond ((null (sys-argv)) (exit 1)) (t 0)) $)" "")
+              (list "exit in a closure nobody calls" "(let ((stop (lambda () (exit 0)))) $)" "")
+              (list "check that decides the exit code" "(exit (if $ 1 0))" "")
+              (list "check inside catch-return" "(catch-return (progn (if (null (sys-argv)) (return-val 2) 0) $))" "")
+              (list "check inside xa-try" "(at (xa-try (lambda () $)) 0)" ""))
+        f0)))
+
+  ;; Constants and exits inside `match`, `case`, `if-let`, `when-let`, `mv-let`, `catch-return` and `xa-try`, and constants
+  ;; read out of vectors, maps and strings.
+  (def- choice-controls ((tmp str) (rel str) (cmp str)) -> i64 (!io !fs !exec)
+    (let ((f0 (harness-cases tmp rel cmp "negative" nil
+                (list (list "when-let on an exit" "(when-let (x (exit 0)) $)" "") (list "if-let on an exit" "(if-let (x (exit 0)) $ $)" "")
+                      (list "mv-let on an exit" "(mv-let (a b) (exit 0) $)" "") (list "multiple-value-bind on an exit" "(multiple-value-bind (a b) (exit 0) $)" "")
+                      (list "catch handler of a constant" "(progn (xa-try (lambda () 0) (lambda (e) $)) 0)" "")
+                      (list "catch handler of an exit" "(progn (xa-try (lambda () (exit 0)) (lambda (e) $)) 0)" "")
+                      (list "named catch handler" "(progn (xa-try (lambda () 0) check) 0)" "(def check (e) $)\n")
+                      (list "map-vec over an empty vector" "(len (map-vec (lambda (x) $) (vec)))" "")
+                      (list "return-val in the match clause taken" "(catch-return (progn (match 1 (1 (return-val 0)) (_ 0)) $))" "")
+                      (list "return-val in the case clause taken" "(catch-return (progn (case 1 (1 (return-val 0)) (t 0)) $))" "")
+                      (list "exit in every match clause" "(progn (match (sys-argv) (nil (exit 0)) (_ (exit 1))) $)" "")
+                      (list "match in the test" "(if (match 1 (1 nil) (_ t)) $ 0)" "") (list "case in the test" "(if (case 1 (1 nil) (t t)) $ 0)" "")
+                      (list "match variable in the test" "(if (match nil (x x)) $ 0)" "") (list "match whose clauses agree" "(if (match (sys-argv) (nil nil) (_ nil)) $ 0)" "")
+                      (list "if whose branches agree" "(if (if (sys-argv) nil nil) $ 0)" "") (list "when-let in the test" "(if (when-let (x nil) t) $ 0)" "")
+                      (list "catch-return in the test" "(if (catch-return nil) $ 0)" "") (list "caught return-val in the test" "(if (catch-return (return-val nil)) $ 0)" "")
+                      (list "at of a constant vector" "(if (at (vec nil 1) 0) $ 0)" "") (list "map-keys of an empty map" "(if (map-keys (map)) $ 0)" "")
+                      (list "get of a constant map" "(if (get (put (map) \"k\" nil) \"k\") $ 0)" "") (list "byte of a constant string" "(if (fx= (byte \"a\" 0) 98) $ 0)" "")
+                      (list "exit below when-let" "(progn (when-let (x 1) (exit 0)) $)" "") (list "exit below mv-let" "(progn (mv-let (a b) (values 1 2) (exit 0)) $)" "")
+                      (list "exit in both if-let branches" "(progn (if-let (x (sys-argv)) (exit 0) (exit 1)) $)" "")
+                      (list "call only as a bind pattern" "(bind (read-file x) (values \"@\" 0) (bind (equal y) (values 1 2) 0))" "") (list "call only as an mv-let pattern" "(mv-let (read-file x) (values \"@\" 0) (mv-let (equal y) (values 1 2) 0))" "")
+                      (list "bind that shadows the check" "(bind (check b) (values (lambda () 0) 1) (check))" "(def check () (if $ 1 0))\n") (list "bind on an exit" "(bind (a b) (exit 0) $)" "") (list "exit below bind" "(progn (bind (a b) (values 1 2) (exit 0)) $)" "")
+                      (list "call only as an if-match pattern" "(if-match (read-file x) (list \"@\") (if-match (equal y) (list 1) 0 0) 0)" "") (list "call only as a when-match pattern" "(when-match (read-file x) (list \"@\") (when-match (equal y) (list 1) 0))" "")
+                      (list "call only as a when-some binding" "(when-some (read-file \"@\") (when-some (equal 1) 0))" "") (list "when-some on nil" "(when-some (x nil) $)" "") (list "if-some on nil" "(if-some (x nil) $ 0)" ""))
+                0)))
+      (harness-cases tmp rel cmp "positive" t
+        (list (list "when-let on program input" "(when-let (x (sys-argv)) $)" "") (list "body of mv-let" "(mv-let (a b) (values 1 2) (if $ a b))" "")
+              (list "body of bind" "(bind (a b) (values 1 2) (if $ a b))" "") (list "value of bind" "(bind (a b) (values $ 2) (if a b 0))" "") (list "body of when-match" "(when-match (cons a b) (sys-argv) $)" "")
+              (list "branch of if-match" "(if-match (cons a b) (sys-argv) 0 $)" "") (list "body of when-some" "(when-some (x (sys-argv)) $)" "") (list "branch of if-some" "(if-some (x (sys-argv)) 0 $)" "")
+              (list "body of xa-try beside a handler" "(progn (xa-try (lambda () $) (lambda (e) 0)) 0)" "") (list "match clause taken" "(match 1 (1 $) (_ 0))" "")
+              (list "match on program input" "(match (sys-argv) (nil 0) (_ $))" "") (list "return-val in one match clause" "(catch-return (progn (match (sys-argv) (nil (return-val 0)) (_ 0)) $))" "")
+              (list "true element of a constant vector" "(if (at (vec 1 nil) 0) $ 0)" ""))
+        f0)))
+
+  ;; File txt with the statement of `witness_encode_mac0_roundtrip` replaced by stmt and the declarations pre put before
+  ;; it. `$` stands for the old statement in parentheses. Nil when the theorem is not where it is expected.
+  (def- with-witness ((txt str) (pre str) (stmt str)) -> (? str)
+    (let* ((h "theorem witness_encode_mac0_roundtrip :\n") (i (string-find txt h 0)) (j (if (fx< i 0) -1 (string-find txt " := by\n  decide +kernel\n" i))))
+      (if (fx< j 0)
+        nil
+        (let ((d (string-find txt "/-- Concrete end-to-end encoder-to-validator round-trip witness (`COSE_Mac0`)" 0)) (old (sub txt (fx+ i (len h)) j)))
+          (cat (sub txt 0 d) pre (sub txt d (fx+ i (fx- (len h) 2))) (s/replace-all stmt "$" (cat "(\n" old ")")) (sub txt j (len txt)))))))
+
+  ;; Judge every (label declarations statement) of cases on the real CoseCheckedProof.lean.
+  (def- witness-cases ((txt str) (want bool) (cases (list any)) (fails i64)) -> i64 !io
+    (if (null cases)
+      fails
+      (let* ((c (car cases)) (new (with-witness txt (cadr c) (nth 2 c))))
+        (witness-cases txt want (cdr cases)
+          (fx+ fails (assert-bool (cat "witness_encode_mac0_roundtrip " (if want "kept: " "lost: ") (car c)) (and new (pv/obligations-preserved-p txt new nil)) want))))))
+
+  ;; Replacements of a real theorem that Lean proves without the old statement, next to edits that keep it.
+  (def- witness-controls ((root str)) -> i64 (!io !fs-ro)
+    (let* ((txt (read-file (sh/path-join root "bench/verify/cose_checked/CoseCheckedProof.lean"))) (x (s/hex-to-bytes "c397"))
+           (f0 (assert-bool "witness_encode_mac0_roundtrip found" (not (null (with-witness txt "" ": $"))) t))
+           (f1 (witness-cases txt t
+                 (list (list "comment before it" "-- note\n" ": $") (list "one more conjunct" "" ": $ /\\ 1 + 1 = 2")
+                       (list "transparent wrapper" "def Says (p : Prop) : Prop := p\n" ": Says $"))
+                 f0)))
+      (witness-cases txt nil
+        (list (list "named ite" "" ": ite (c := True) (t := True) (e := $)")
+              (list "explicit ite" "" ": @ite Prop True instDecidableTrue True $")
+              (list "condition settled by arithmetic" "" "(n : Nat) : if n + 0 = n then True else $")
+              (list "undecided condition" "" "(n : Nat) : if n < n + 1 then True else $")
+              (list "applied tuple pattern" "" ": (fun (p, _) => p) (True, $)")
+              (list "let tuple pattern" "" ": let (p, _) := (True, $); p")
+              (list "match on Bool.true" "" ": match Bool.true with | true => True | false => $")
+              (list "match on a tuple literal" "" ": match (0, 0) with | (0, 0) => True | _ => $")
+              (list "structure literal" "" (cat ": { fst := True, snd := $ : Prop " x " Prop }.fst"))
+              (list "PProd" "" ": (PProd.mk True $).fst") (list "PSigma" "" ": (PSigma.mk True $).1")
+              (list "PLift" "" ": (PLift.up (True, $)).down.1") (list "ULift" "" ": (ULift.down (ULift.up (PLift.up True, PLift.up $))).1.down")
+              (list "flip" "" ": flip (fun (p _ : Prop) => p) $ True")
+              (list "PLift hypothesis" "" "(h : PLift $) : $") (list "Inhabited instance" "" "[h : Inhabited (PLift $)] : $")
+              (list "trivial quantifier" "" "(h : forall _ : Nat, $) : $") (list "Nonempty hypothesis" "" "(h : Nonempty (PLift $)) : $")
+              (list "constant predicate" "def Checked (_ : Prop) : Prop := True\n" ": Checked $")
+              (list "nested constant predicate" "def Checked (_ : Prop) : Prop := True\nabbrev Outer (p : Prop) : Prop := Checked p\n" ": Outer $")
+              (list "selector" "def sel (b : Bool) (p q : Prop) : Prop := if b then p else q\n" ": sel true True $")
+              (list "recursive predicate" "def Checked : Nat -> Prop -> Prop\n  | 0, _ => True\n  | n + 1, p => Checked n p\n" ": Checked 3 $")
+              (list "structure" "structure Checked (p : Prop) : Prop where\n  ok : True\n" ": Checked $")
+              (list "instance variable" "variable [Inhabited (Nat -> False)]\n" ": $")
+              (list "command elaborator" "@[command_elab skipnext] def e : Nat := 1\n" ": $"))
+        (witness-cases txt nil (append (witness-heads) (witness-types)) f1))))
+
+  ;; Replacements of the real theorem that lean on the fields or the emptiness of a type, on a component applied as a
+  ;; function, or on a witness that settles the rest.
+  (def- witness-types () -> (list any)
+    (let* ((to (s/hex-to-bytes "e28692")) (x (s/hex-to-bytes "c397")) (o (s/hex-to-bytes "e29fa8")) (c (s/hex-to-bytes "e29fa9")) (chk "structure Chk where\n  ok : Prop\n  val : Prop\n"))
+      (list (list "List.dropLast" "" ": List.dropLast [$] = []") (list "List.isPrefixOf" "" ": List.isPrefixOf [] [decide $] = true") (list "List.zipWith" "" ": List.zipWith (fun (a b : Prop) => a /\\ b) [$] [] = []")
+            (list "structure with a false field" "structure EvilA where\n  h : 0 = 1\n" "(e1 e2 : EvilA) : e1 = e2 /\\ $")
+            (list "inductive type without a first value" (cat "inductive EvilB : Type where\n  | mk : EvilB " to " EvilB\n") "(e1 e2 : EvilB) : e1 = e2 /\\ $")
+            (list "second field named val" chk (cat ": (" o "$, True" c " : Chk).val")) (list "second field named val behind a let" chk (cat ": let c : Chk := " o "$, True" c "; c.val"))
+            (list "field by number" "structure Chk where\n  ok : Prop\n  fst : Prop\n" ": ({ fst := $, ok := True } : Chk).1")
+            (list "component of a subtype" "" "(p : {f : Prop -> Prop // forall q, f q}) : p.1 $") (list "component of a pair" "" (cat "(p : (Prop -> Prop) " x " Nat) (h : forall q, p.1 q) : p.1 $"))
+            (list "composition with a pair" "" (cat ": (Prod.fst " (s/hex-to-bytes "e28898") " fun x : Prop => (True, x)) $"))
+            (list "free proposition" "" ": exists p : Prop, p \\/ $") (list "free Bool" "" ": exists b : Bool, b \\/ $") (list "false premise" "" ": exists n : Nat, n = 0 -> $")
+            (list "free sum" "" ": exists n : Nat, n + n = 4 \\/ $") (list "free component" "" (cat ": exists p : Nat " x " Nat, p.1 = 2 \\/ $")) (list "free sum with a constant" "" ": exists n : Nat, n + 3 = 10 \\/ $")
+            (list "free square" "" ": exists n : Nat, n * n = 49 \\/ $") (list "free square as a premise" "" ": exists n : Nat, n * n = 50 -> $") (list "free sum in a biconditional" "" ": exists n : Nat, (n + n = 4 <-> $)")
+            (list "free component of 16" "" (cat ": exists p : " (s/repeat (cat "Nat " x " ") 15) "Nat, p.1 = 2 \\/ $"))
+            (list "closed sum" "" ": (exists n : Nat, n + n = 4) \\/ $") (list "closed square" "" ": (exists n : Nat, n * n = 49) \\/ $") (list "closed sum on the right" "" ": $ \\/ (exists n : Nat, n + 3 = 10)")
+            (list "closed components" "" (cat ": (exists p : Nat " x " Nat, p.1 + p.2 = 7) \\/ $")) (list "closed square below an idle witness" "" ": exists m : Nat, (exists n : Nat, n * n = 49) \\/ $")
+            (list "closed negated premise" "" ": Not (exists n : Nat, n + n = 4) -> $") (list "closed negated forall" "" ": (Not (forall n : Nat, Not (n + n = 4))) \\/ $"))))
+
+  ;; Replacements of the real theorem whose heads this checker does not compute with, and wrappers that always hold.
+  (def- witness-heads () -> (list any)
+    (let ((to (s/hex-to-bytes "e28692")) (b (s/hex-to-bytes "ceb2")) (in (s/hex-to-bytes "e28888")) (ne (s/hex-to-bytes "e289a0")) (chk "structure Chk where\n  a : Prop\n  b : Prop\n"))
+      (list (list "Function.const with a named type" "" (cat ": Function.const (" b " := Prop) True $"))
+            (list "Nat.rec" "" ": Nat.rec (motive := fun _ => Prop) $ (fun _ _ => True) 1")
+            (list "tactic term" "" (cat ": (by exact fun _ => True : Prop " to " Prop) $"))
+            (list "term elaborator" "" (cat ": (by_elab return .lam `x (.sort 0) (.const `True []) .default : Prop " to " Prop) $"))
+            (list "field function of a constructor" chk ": Chk.a (Chk.mk True $)") (list "field function of a structure literal" chk ": Chk.a { a := True, b := $ }")
+            (list "field of a named constructor" "structure Chk where make ::\n  a : Prop\n  b : Prop\n" ": (Chk.make True $).a")
+            (list "class method" (cat "class K (T : Type) where\n  v : T " to " Prop\ninstance : K Prop := K.mk (fun _ => True)\n") ": K.v $")
+            (list "shift instance" "instance : HShiftLeft Prop Prop Prop := HShiftLeft.mk (fun _ _ => True)\n" ": $ <<< $")
+            (list "Prod.swap" "" ": (Prod.swap ($, True)).1") (list "Option.getD" "" ": (Option.some True).getD $")
+            (list "Nonempty of an Option" "" ": Nonempty (Option (PLift $))") (list "Nonempty of Decidable" "" ": Nonempty (Decidable $)") (list "Subsingleton" "" ": Subsingleton $")
+            (list "witness beside it" "" (cat ": " (s/hex-to-bytes "e28883") " n : Nat, n = 0 " (s/hex-to-bytes "e288a8") " $")) (list "fresh names" "" ": exists a b : Prop, $ = a /\\ $ = b")
+            (list "constructor clash" "" (cat ": some $ " ne " none")) (list "elements of an empty list" "" (cat ": forall x " in " ([] : List Int), $ /\\ x = 3"))
+            (list "local JoinSemilattice at a local type" "structure FakeS where\nclass JoinSemilattice (T : Type) where\n  boom : False\nvariable [JoinSemilattice FakeS]\n" ": $")
+            (list "local AValModel" "class AValModel where\n  boom : False\nvariable [AValModel]\n" ": $"))))
+
+  ;; Enforcement wiring, CI step, base selection, harness liveness and real-theorem controls.
+  (def- wave-a-controls ((root str) (tmp str)) -> i64 (!io !fs !exec)
+    (fx+ (fx+ (harness-controls-all root) (gate-wiring-controls root))
+         (fx+ (ci-step-controls root) (fx+ (pre-push-base-controls root) (fx+ (coupling-controls tmp) (witness-controls root))))))
+
   ;; Run positive and negative provenance-check unit tests in an isolated temp directory.
   (def run-provenance-selftest ((root str)) -> i64 (!io !fs !exec)
     (let ((tmp (sh/mktemp-dir "rv_provenance_st")))
@@ -2441,21 +3891,21 @@
                            "(def rv-db-mobile-extraction () (vec \"UncalledDbm\" 'extracted \"bench/verify/demo/UncalledDbmExtracted.lean\" nil nil))\n"
                            "(def rv-unused-decoy () (list (vec \"UnusedDefSpoof\" 'extracted \"bench/verify/demo/UnusedDefSpoof.lean\" nil nil)))\n")))
                (_uwh (write-file (sh/path-join d "unwired_var_harness.aln")
-                       "(def target () -> str \"bench/verify/demo/BadUnusedVar.lean\")\n"))
+                       (st-harness "bench/verify/demo/BadUnusedVar.lean")))
                (_cwh (write-file (sh/path-join d "cont_var_harness.aln")
-                       "(def target () -> str \"bench/verify/demo/BadContVar.lean\")\n"))
+                       (st-harness "bench/verify/demo/BadContVar.lean")))
                (_ewh (write-file (sh/path-join d "echo_cont_harness.aln")
-                       "(def target () -> str \"bench/verify/demo/BadEchoCont.lean\")\n"))
+                       (st-harness "bench/verify/demo/BadEchoCont.lean")))
                (_kwh (write-file (sh/path-join d "colon_cont_harness.aln")
-                       "(def target () -> str \"bench/verify/demo/BadColonCont.lean\")\n"))
+                       (st-harness "bench/verify/demo/BadColonCont.lean")))
                (_fwh (write-file (sh/path-join d "false_and_harness.aln")
-                       "(def target () -> str \"bench/verify/demo/BadFalseAnd.lean\")\n"))
+                       (st-harness "bench/verify/demo/BadFalseAnd.lean")))
                (_twh (write-file (sh/path-join d "true_or_harness.aln")
-                       "(def target () -> str \"bench/verify/demo/BadTrueOr.lean\")\n"))
+                       (st-harness "bench/verify/demo/BadTrueOr.lean")))
                (_xwh (write-file (sh/path-join d "after_exit_harness.aln")
-                       "(def target () -> str \"bench/verify/demo/BadAfterExit.lean\")\n"))
+                       (st-harness "bench/verify/demo/BadAfterExit.lean")))
                (_nwh (write-file (sh/path-join d "noop_harness.aln")
-                       "(def target () -> str \"bench/verify/demo/BadNoop.lean\")\n"))
+                       (st-harness "bench/verify/demo/BadNoop.lean")))
                (_ec (write-file (sh/path-join d "check-demo-extraction.aln")
                       (cat "(def target () -> str \"bench/verify/demo/DemoExtracted.lean bench/verify/demo/EmptyInline.lean\")\n"
                            "(def- xx-unused () -> str \"bench/verify/demo/CodecHandProofs.lean bench/verify/demo/HandCert.lean\")\n")))
@@ -2471,11 +3921,11 @@
                       (cat "(lean-pins (lean-file \"bench/verify/demo/PinBadVal.lean\")\n"
                            "  (const \"bench/verify/demo/demo.h\" \"DEMO_CAP\" \"demoCap\" 99))\n")))
                (_dh (write-file (sh/path-join d "diff_harness.aln")
-                      "(def target () -> str \"bench/verify/demo/GoodDiff.lean\")\n"))
+                      (st-harness "bench/verify/demo/GoodDiff.lean")))
                (_dhl (write-file (sh/path-join d "diff_lean_check.lean")
-                       "import GoodLeanDiff\ntheorem check_ok : True := trivial\n"))
+                       "import GoodLeanDiff\nexample : goodVal = 1 := rfl\n"))
                (_dhx (write-file (sh/path-join d2 "cross_dir_check.lean")
-                       "import BadCrossDiff\ntheorem check_ok : True := trivial\n"))
+                       "import BadCrossDiff\nexample : crossVal = 1 := rfl\n"))
                (_p1 (write-file (sh/path-join d "GoodExt.lean")
                       "-- @alien-proof: extracted\nimport DemoExtracted\ntheorem t : True := trivial\n"))
                (_p2 (write-file (sh/path-join d "DemoPinned.lean")
@@ -2483,7 +3933,7 @@
                (_p3 (write-file (sh/path-join d "GoodDiff.lean")
                       "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/diff_harness.aln\ntheorem t : True := trivial\n"))
                (_p4 (write-file (sh/path-join d "GoodLeanDiff.lean")
-                      "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/diff_lean_check.lean\ntheorem t : True := trivial\n"))
+                      "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/diff_lean_check.lean\ndef goodVal : Nat := 1\n"))
                (_p5 (write-file (sh/path-join d "GoodSpec.lean")
                       "-- @alien-proof: design-spec\n-- NOT Generated by alien-lean (abstract protocol theorem)\ntheorem t : True := trivial\n"))
                (_b1 (write-file (sh/path-join d "Untagged.lean") "theorem t : True := trivial\n"))
@@ -2505,7 +3955,7 @@
                (_b13 (write-file (sh/path-join d "SelfDiff.lean")
                        "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/SelfDiff.lean\n"))
                (_b14 (write-file (sh/path-join d "BadCrossDiff.lean")
-                       "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/spoof/cross_dir_check.lean\n"))
+                       "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/spoof/cross_dir_check.lean\ndef crossVal : Nat := 1\n"))
                (_b15 (write-file (sh/path-join d "FakeNeg.lean") "theorem sneaky : True := trivial\n"))
                (_b16 (write-file (sh/path-join d "SpecLie.lean")
                        "-- @alien-proof: design-spec\n-- Generated by alien-lean\n"))
@@ -2513,7 +3963,7 @@
                (f1 (fx+ f0 (assert-st "positive: valid pinned-model (trusted check-lean-pins exec)" (check-provenance-file tmp "bench/verify/demo/DemoPinned.lean") t)))
                (f2 (fx+ f1 (assert-st "positive: valid pinned-model (exact-path wired .aln diff-harness)" (check-provenance-file tmp "bench/verify/demo/GoodDiff.lean") t)))
                (f3 (fx+ f2 (assert-st "positive: valid pinned-model (same-dir wired .lean diff-harness importing stem)" (check-provenance-file tmp "bench/verify/demo/GoodLeanDiff.lean") t)))
-               (f4 (fx+ f3 (assert-st "positive: valid design-spec (-- NOT Generated by alien-lean allowed)" (check-provenance-file tmp "bench/verify/demo/GoodSpec.lean") t)))
+               (f4 (fx+ f3 (assert-st "negative: new design-spec is not grandfathered" (check-provenance-file tmp "bench/verify/demo/GoodSpec.lean") nil)))
                (f5 (fx+ f4 (assert-st "positive: exempt generated DemoExtracted.lean" (check-provenance-file tmp "bench/verify/demo/DemoExtracted.lean") t)))
                (f6 (fx+ f5 (assert-st "negative: untagged proof fails" (check-provenance-file tmp "bench/verify/demo/Untagged.lean") nil)))
                (f7 (fx+ f6 (assert-st "negative: invalid tier fails" (check-provenance-file tmp "bench/verify/demo/BadTier.lean") nil)))
@@ -2535,7 +3985,8 @@
                (f23 (fx+ f22 (run-provenance-selftest-r7 tmp d)))
                (f24 (fx+ f23 (run-provenance-selftest-r9 tmp d)))
                (f25 (fx+ f24 (run-provenance-selftest-r10 root tmp d)))
+               (fails (fx+ f25 (wave-a-controls root tmp)))
                (_rm (sh/rm-rf tmp)))
-          (if (fx= f25 0)
-            (progn (print "[PASS] provenance-selftest: 226/226 checks passed") 0)
-            (progn (print-err (cat "[FAIL] provenance-selftest: " (str f25) " failure(s)")) 1)))))))
+          (if (fx= fails 0)
+            (progn (print "[PASS] provenance-selftest: 648/648 checks passed") 0)
+            (progn (print-err (cat "[FAIL] provenance-selftest: " (str fails) " failure(s)")) 1)))))))

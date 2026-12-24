@@ -1,0 +1,1969 @@
+;;; bench/verify/rv_lean_red.aln -- Reduction, truth and normal forms of Lean statement terms
+;;; Computes with the terms of rv_lean_term: beta, zeta, matches, projections, core combinators and branches whose
+;;; condition is settled. The verdicts and normal forms here are a syntactic floor, not a prover: a term that needs real
+;;; reasoning stays undecided, and a term that cannot be read becomes `(by)`.
+;;; Nodes added to those of rv_lean_term: (fnd parameters function) is a local definition that call sites unfold,
+;;; (loc name) a local name kept as it is, and (opq name) a local proposition that cannot be unfolded.
+(module rv_lean_red
+  (import str :as s)
+  (import rv_lean_scan :as ls)
+  (import rv_lean_term :as lt)
+  (export kind
+          occurs-p
+          binder-in-p
+          small-p
+          core-p
+          closed-p
+          chooser-p
+          ctor-headed-p
+          red
+          red-proj
+          simp
+          truth
+          judge
+          logic-only
+          empty-p
+          assume
+          relation-p
+          inhabited-p
+          union
+          meets-p
+          any-key-p
+          accept-branches
+          library-p
+          field-credits-p
+          free-choice
+          accept-choices
+          accept-names
+          hollow-p
+          live)
+
+  ;; ---- Trees ----
+
+  ;; Head symbol of a compound node, or nil for a leaf.
+  (def kind ((x any)) -> any (if (pairp x) (car x) nil))
+
+  ;; True iff variable v occurs in x.
+  (def occurs-p ((v str) (x any)) -> bool
+    (cond
+      ((stringp x) (or (equal x v) (and (s/starts-with x v) (equal (lt/head-of x) v))))
+      ((pairp x) (or (occurs-p v (car x)) (occurs-p v (cdr x))))
+      (t nil)))
+
+  ;; True iff some variable in vs occurs in x.
+  (def- any-occurs-p ((vs (list str)) (x any)) -> bool
+    (and (pairp vs) (or (occurs-p (car vs) x) (any-occurs-p (cdr vs) x))))
+
+  ;; Field path fs of e.
+  (def- project ((e any) (fs (list str))) -> any
+    (if (null fs) e (project (list 'proj e (car fs)) (cdr fs))))
+
+  ;; Replace variable v by e in x. Binder names are unique, so nothing can be captured.
+  (def- subst ((x any) (v str) (e any)) -> any
+    (cond
+      ((stringp x)
+       (cond
+         ((equal x v) e)
+         ((and (s/starts-with x v) (equal (lt/head-of x) v)) (project e (s/split-char (sub x (fx+ (len v) 1) (len x)) 46)))
+         (t x)))
+      ((pairp x) (cons (subst (car x) v e) (subst (cdr x) v e)))
+      (t x)))
+
+  ;; Leaves left of budget n after walking x, stopping at 0. Bounds terms that double with every definition.
+  (def- budget-left ((x any) (n i64)) -> i64
+    (cond ((fx<= n 0) 0) ((pairp x) (budget-left (cdr x) (budget-left (car x) n))) ((null x) n) (t (fx- n 1))))
+
+  ;; True iff a substituted term is small enough to go on.
+  (def- fits-p ((x any)) -> bool (small-p x 200000))
+
+  ;; True iff x has fewer than n leaves.
+  (def small-p ((x any) (n i64)) -> bool (fx> (budget-left x n) 0))
+
+  ;; ---- Core vocabulary ----
+
+  ;; Names of Lean's core types, connectives and constructors. A statement about these alone says nothing about a model.
+  (def- core-names () -> (list str)
+    '("Nat" "Int" "Bool" "Fin" "BitVec" "UInt8" "UInt16" "UInt32" "UInt64" "USize" "Int8" "Int16" "Int32" "Int64" "List"
+      "Array" "Vector" "ByteArray" "Option" "Prod" "Sum" "Sigma" "Subtype" "Unit" "PUnit" "Empty" "PEmpty" "String" "Char"
+      "Float" "Prop" "Type" "Sort" "True" "False" "true" "false" "And" "Or" "Not" "Iff" "Eq" "Ne" "HEq" "Exists" "not" "and"
+      "or" "xor" "decide" "Decidable" "DecidableEq" "BEq" "Id" "id" "some" "none" "rfl" "Function" "ite" "dite" "cond"
+      "Nonempty" "Inhabited" "Subsingleton" "Fact" "PLift" "ULift" "outParam" "optParam" "autoParam" "inferInstance" "PProd"
+      "MProd" "PSigma" "flip" "trivial" "inline" "letFun" "_"))
+
+  ;; Members of core namespaces that only compute with core values.
+  (def- core-members () -> (list str)
+    '("succ" "pred" "zero" "add" "sub" "mul" "div" "mod" "pow" "max" "min" "le" "lt" "ge" "gt" "beq" "ble" "blt" "gcd" "lcm"
+      "log2" "toNat" "ofNat" "toInt" "natAbs" "val" "size" "length" "isEmpty" "isSome" "isNone" "isTrue" "isFalse" "fst" "snd"
+      "mk" "nil" "cons" "none" "some" "true" "false" "head" "tail" "get" "getD" "append" "reverse" "map" "replicate" "range"
+      "not" "and" "or" "xor" "const" "comp" "shiftLeft" "shiftRight" "land" "lor" "default" "intro" "elim" "decide" "run" "up" "down" "property" "curry" "uncurry" "swap" "symm" "left" "right"))
+
+  ;; True iff free name nm belongs to Lean's core vocabulary.
+  (def core-p ((nm str)) -> bool
+    (let ((h (lt/head-of nm)))
+      (and (not (null (member h (core-names))))
+           (or (equal h nm) (not (null (member (sub nm (fx+ (len h) 1) (len nm)) (core-members))))))))
+
+  ;; True iff x mentions no variable and no name outside the core vocabulary.
+  (def closed-p ((x any)) -> bool
+    (cond
+      ((stringp x)
+       (or (not (or (ls/ident-tok-p x) (fx= (byte x 0) 46))) (and (not (lt/bound-p x)) (core-p x))))
+      ((not (null (member (kind x) '(loc opq fnd)))) nil)
+      ((eq (kind x) 'named) (closed-p (nth 2 x)))
+      ((eq (kind x) 'proj) (and (closed-p (cadr x)) (closed-p (cat "Nat." (nth 2 x)))))
+      ((pairp x) (and (closed-p (car x)) (closed-p (cdr x))))
+      (t t)))
+
+  ;; ---- Core functions ----
+
+  ;; Parameters of a core function whose meaning is known, or "". `{` marks an implicit one, `[` an instance, `?` one that
+  ;; Lean 4.36.0 gives no name a caller could use, and `%a` to `%f` stand for Greek names (see `greek`).
+  (def- core-layout ((f str)) -> str
+    (cond
+      ((not (null (member f '("Iff" "And" "Or")))) "a b")
+      ((not (null (member f '("and" "or" "xor" "Bool.and" "Bool.or" "Bool.xor" "Nat.div")))) "x y")
+      ((equal f "optParam") "%a default")
+      ((equal f "autoParam") "%a tactic")
+      ((equal f "Eq") "{%a ? ?")
+      ((equal f "Ne") "{%a a b")
+      ((equal f "Not") "a")
+      ((not (null (member f '("not" "Bool.not")))) "x")
+      ((equal f "Id") "type")
+      ((not (null (member f '("outParam" "semiOutParam")))) "%a")
+      ((not (null (member f '("id" "inline")))) "{%a a")
+      ((equal f "Id.run") "{%a x")
+      ((equal f "Nat.succ") "n")
+      ((equal f "HEq") "{%a ? {%b ?")
+      ((not (null (member f '("bne" "GT.gt" "GE.ge")))) "{%a [? a b")
+      ((not (null (member f '("BEq.beq" "LT.lt" "LE.le" "Add.add" "Sub.sub" "Mul.mul" "Div.div" "Mod.mod")))) "{%a [self ? ?")
+      ((equal f "Nat.lt") "n m")
+      ((equal f "Nat.le") "n ?")
+      ((equal f "Nat.pow") "m ?")
+      ((not (null (member f '("Nat.beq" "Nat.ble" "Nat.add" "Nat.mul" "Nat.sub" "Nat.mod")))) "? ?")
+      ((not (null (member f '("HAdd.hAdd" "HSub.hSub" "HMul.hMul" "HDiv.hDiv" "HMod.hMod" "HPow.hPow")))) "{%a {%b {%g [self ? ?")
+      ((equal f "Exists") "{%a p")
+      ((not (null (member f '("Prod.mk" "PProd.mk" "MProd.mk" "Sigma.mk" "PSigma.mk")))) "{%a {%b fst snd")
+      ((equal f "Subtype.mk") "{%a {p val property")
+      ((not (null (member f '("PLift.up" "ULift.up")))) "{%a down")
+      ((not (null (member f '("Subtype.val" "Subtype.property")))) "{%a {p self")
+      ((not (null (member f '("Prod.fst" "Prod.snd" "PProd.fst" "PProd.snd" "MProd.fst" "MProd.snd" "Sigma.fst" "Sigma.snd" "PSigma.fst"
+                              "PSigma.snd"))))
+       "{%a {%b self")
+      ((not (null (member f '("PLift.down" "ULift.down")))) "{%a self")
+      ((or (equal f "ite") (equal f "dite")) "{%a c [h t e")
+      ((equal f "cond") "{%a c x y")
+      ((equal f "letFun") "{%a {%b v f")
+      ((equal f "List.cons") "{%a head tail")
+      ((equal f "List.length") "{%a ?")
+      (t (combinator-layout f))))
+
+  ;; The same for combinators that pick, swap or drop arguments.
+  (def- combinator-layout ((f str)) -> str
+    (cond
+      ((equal f "Function.const") "{%a %b a ?")
+      ((equal f "Function.comp") "{%a {%b {%d f g ?")
+      ((equal f "Function.curry") "{%a {%b {%f ? ? ?")
+      ((equal f "Function.uncurry") "{%a {%b {%f ? ?")
+      ((equal f "flip") "{%a {%b {%f f ? ?")
+      ((or (equal f "Prod.swap") (equal f "Sum.swap")) "{%a {%b ?")
+      ((equal f "Option.getD") "{%a opt dflt")
+      ((equal f "Option.elim") "{%a {%b ? ? ?")
+      ((equal f "Option.map") "{%a {%b f ?")
+      ((equal f "Sum.elim") "{%a {%b {%g f g ?")
+      ((equal f "And.symm") "{a {b ?")
+      ((equal f "And.intro") "{a {b left right")
+      ((or (equal f "And.left") (equal f "And.right")) "{a {b self")
+      (t "")))
+
+  ;; Name of a parameter as Lean spells it: `%a` is alpha, `%b` beta, `%g` gamma, `%d` delta and `%f` phi.
+  (def- greek ((nm str)) -> str
+    (cond
+      ((equal nm "%a") (s/hex-to-bytes "ceb1")) ((equal nm "%b") (s/hex-to-bytes "ceb2")) ((equal nm "%g") (s/hex-to-bytes "ceb3"))
+      ((equal nm "%d") (s/hex-to-bytes "ceb4")) ((equal nm "%f") (s/hex-to-bytes "cf86")) (t nm)))
+
+  ;; Parameters (bracket . name) of a layout.
+  (def- layout-params ((ws (list str)) (acc (list any))) -> (list any)
+    (if (null ws)
+      (reverse acc)
+      (let* ((w (car ws)) (b (byte w 0)) (mark (or (fx= b 123) (fx= b 91))))
+        (layout-params (cdr ws) (cons (if mark (cons (sub w 0 1) (greek (sub w 1 (len w)))) (cons "(" (greek w))) acc)))))
+
+  ;; True iff f picks among its arguments, so a call with some of them missing says nothing about the rest.
+  (def chooser-p ((f str)) -> bool
+    (not (null (member f '("ite" "dite" "cond" "Function.const" "Function.comp" "Function.curry" "Function.uncurry" "flip" "letFun"
+                           "Prod.mk" "PProd.mk" "MProd.mk" "Sigma.mk" "PSigma.mk" "Subtype.mk")))))
+
+  ;; Infix symbol of a two-argument core function, or "".
+  (def- infix-name ((f str)) -> str
+    (cond
+      ((or (equal f "Eq") (equal f "HEq")) "=") ((equal f "Ne") "/=") ((or (equal f "BEq.beq") (equal f "Nat.beq")) "==")
+      ((not (null (member f '("bne" "xor" "Bool.xor")))) "!=") ((or (equal f "LT.lt") (equal f "Nat.lt")) "<") ((or (equal f "LE.le") (equal f "Nat.le") (equal f "Nat.ble")) "<=")
+      ((equal f "GT.gt") ">") ((equal f "GE.ge") ">=") ((equal f "Iff") "<->") ((equal f "And") "/\\") ((equal f "Or") "\\/")
+      ((or (equal f "and") (equal f "Bool.and")) "&&") ((or (equal f "or") (equal f "Bool.or")) "||")
+      ((not (null (member f '("Nat.add" "HAdd.hAdd" "Add.add")))) "+") ((not (null (member f '("Nat.mul" "HMul.hMul" "Mul.mul")))) "*")
+      ((not (null (member f '("Nat.sub" "HSub.hSub" "Sub.sub")))) "-") ((not (null (member f '("Nat.div" "HDiv.hDiv" "Div.div")))) "/")
+      ((not (null (member f '("Nat.mod" "HMod.hMod" "Mod.mod")))) "%") ((or (equal f "Nat.pow") (equal f "HPow.hPow")) "^")
+      ((equal f "List.cons") "::") (t "")))
+
+  ;; x ascribed to the core type whose member f takes or builds it, such as `And` for `And.intro`.
+  (def- of-type ((f str) (x any)) -> any
+    (let ((h (lt/head-of f))) (list 'the x (if (equal h "And") (list 'op "/\\" "_" "_") (list 'app h "_" "_")))))
+
+  ;; Meaning of the core function f applied to exactly its explicit arguments xs.
+  (def- unfold ((f str) (xs (list any))) -> any
+    (let* ((a (car xs)) (b (if (pairp (cdr xs)) (cadr xs) nil)) (op (infix-name f)) (l (lt/last-part f)))
+      (cond
+        ((not (equal op "")) (list 'op op a b))
+        ((equal l "not") (list 'not a))
+        ((equal f "Not") (list 'not a))
+        ((equal f "Nat.succ") (list 'op "+" a "1"))
+        ((equal f "Exists") (if (eq (kind a) 'lam) (cons 'ex (cdr a)) (list 'ex "_" "_" (list 'app a "_"))))
+        ((or (equal l "mk") (equal l "intro")) (of-type f (list 'tup a b)))
+        ((or (equal f "Prod.swap") (equal f "And.symm")) (of-type f (list 'tup (list 'proj (of-type f a) "2") (list 'proj (of-type f a) "1"))))
+        ((equal l "up") (of-type f (list 'tup a)))
+        ((equal l "length") (list 'proj a l))
+        ((not (null (member l '("left" "right" "fst" "snd" "val" "property" "down")))) (list 'proj (of-type f a) l))
+        ((or (equal f "ite") (equal f "cond")) (list 'ite a b (nth 2 xs)))
+        ((equal f "dite") (list 'ite a (list 'app b "_") (list 'app (nth 2 xs) "_")))
+        ((equal f "Function.const") b)
+        ((equal f "Function.comp") (list 'app a (list 'app b (nth 2 xs))))
+        ((equal f "Function.curry") (list 'app a (list 'tup b (nth 2 xs))))
+        ((equal f "Function.uncurry") (list 'app a (list 'proj (of-type "Prod.mk" b) "1") (list 'proj (of-type "Prod.mk" b) "2")))
+        ((equal f "flip") (list 'app a (nth 2 xs) b))
+        ((equal f "letFun") (list 'app b a))
+        (t a))))
+
+  ;; ---- Calls ----
+
+  ;; First k elements of xs with the rest: (first . rest).
+  (def- cut ((xs (list any)) (k i64) (acc (list any))) -> any
+    (if (or (fx<= k 0) (null xs)) (cons (reverse acc) xs) (cut (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Application of f to xs, or f alone.
+  (def- mk-app ((f any) (xs (list any))) -> any (if (null xs) f (cons 'app (cons f xs))))
+
+  ;; Arguments split into positional ones and (name . value) pairs: (positional . named).
+  (def- split-named ((xs (list any)) (pos (list any)) (nam (list any))) -> any
+    (cond
+      ((null xs) (cons (reverse pos) (reverse nam)))
+      ((eq (kind (car xs)) 'named) (split-named (cdr xs) pos (cons (cons (cadr (car xs)) (nth 2 (car xs))) nam)))
+      (t (split-named (cdr xs) (cons (car xs) pos) nam))))
+
+  ;; Value named nm in pairs as a one-element list, or nil.
+  (def- named-value ((nm str) (ns (list any))) -> any
+    (cond ((null ns) nil) ((equal (caar ns) nm) (list (cdr (car ns)))) (t (named-value nm (cdr ns)))))
+
+  ;; Pairs without the first one named nm.
+  (def- drop-named ((nm str) (ns (list any))) -> (list any)
+    (cond ((null ns) nil) ((equal (caar ns) nm) (cdr ns)) (t (cons (car ns) (drop-named nm (cdr ns))))))
+
+  ;; Seat arguments at the parameters ps in order: #(state arguments remaining-positional), where every implicit parameter
+  ;; nobody names gets `_`. full marks an `@f` call, which passes them all by position. state is 'ok when every
+  ;; parameter has its argument, 'short when some are missing, and 'bad when a named argument is left over: this table
+  ;; does not know that name, or an earlier argument is missing, so nothing is known about where it goes.
+  (def- seat ((ps (list any)) (pos (list any)) (ns (list any)) (full bool) (acc (list any))) -> (vec any)
+    (if (null ps)
+      (vec (if (null ns) 'ok 'bad) (reverse acc) pos)
+      (let* ((p (car ps)) (v (named-value (cdr p) ns)))
+        (cond
+          (v (seat (cdr ps) pos (drop-named (cdr p) ns) full (cons (car v) acc)))
+          ((not (or full (equal (car p) "("))) (seat (cdr ps) pos ns full (cons "_" acc)))
+          ((pairp pos) (seat (cdr ps) (cdr pos) ns full (cons (car pos) acc)))
+          (t (vec (if (null ns) 'short 'bad) (reverse acc) nil))))))
+
+  ;; Arguments of explicit parameters.
+  (def- explicit-args ((ps (list any)) (xs (list any)) (acc (list any))) -> (list any)
+    (cond
+      ((or (null ps) (null xs)) (reverse acc))
+      ((equal (caar ps) "(") (explicit-args (cdr ps) (cdr xs) (cons (car xs) acc)))
+      (t (explicit-args (cdr ps) (cdr xs) acc))))
+
+  ;; Unfold the core function f over xs, or keep the call when an argument is missing.
+  (def- call-core ((f str) (xs (list any)) (full bool) (fuel i64)) -> any
+    (let ((ly (core-layout f)))
+      (if (equal ly "")
+        (mk-app (if full (list 'explicit f) f) xs)
+        (let* ((ps (layout-params (s/split-char ly 32) nil)) (sp (split-named xs nil nil)) (r (seat ps (car sp) (cdr sp) full nil)))
+          (cond
+            ((eq (at r 0) 'bad) (list 'by))
+            ((eq (at r 0) 'short) (mk-app (if full (list 'explicit f) f) xs))
+            (t
+             (let* ((ys (explicit-args ps (at r 1) nil)) (y (if (eliminator-p f) (eliminate f ys) (list (unfold f ys)))))
+               (if y (apply-red (red (car y) (fx- fuel 1)) (at r 2) fuel) (mk-app f (append ys (at r 2)))))))))))
+
+  ;; True iff f computes only once its last or first argument shows a constructor.
+  (def- eliminator-p ((f str)) -> bool
+    (not (null (member f '("Option.getD" "Option.elim" "Option.map" "Sum.elim" "Sum.swap")))))
+
+  ;; Value of the eliminator f over its explicit arguments xs in a one-element list, or nil while the value it takes apart
+  ;; shows no constructor.
+  (def- eliminate ((f str) (xs (list any))) -> any
+    (let* ((late (or (equal f "Option.map") (equal f "Sum.elim"))) (c (as-ctor (bare (if late (lt/last-of xs) (car xs)))))
+           (k (if (null c) "" (car c))) (v (if (and c (pairp (cdr c))) (cadr c) nil)) (b (if (pairp (cdr xs)) (cadr xs) nil)))
+      (cond
+        ((and (equal k "none") (equal f "Option.map")) (list "none"))
+        ((equal k "none") (list b))
+        ((null v) nil)
+        ((and (equal k "some") (equal f "Option.getD")) (list v))
+        ((and (equal k "some") (equal f "Option.elim")) (list (list 'app (nth 2 xs) v)))
+        ((and (equal k "some") (equal f "Option.map")) (list (list 'app "some" (list 'app (car xs) v))))
+        ((and (equal f "Sum.elim") (or (equal k "inl") (equal k "inr"))) (list (list 'app (if (equal k "inl") (car xs) b) v)))
+        ((and (equal f "Sum.swap") (or (equal k "inl") (equal k "inr"))) (list (list 'app (if (equal k "inl") "Sum.inr" "Sum.inl") v)))
+        (t nil))))
+
+  ;; x without type ascriptions around it.
+  (def- bare ((x any)) -> any (if (eq (kind x) 'the) (bare (cadr x)) x))
+
+  ;; Call `(x).m a ...` of a core eliminator m whose value x shows a constructor, as the function call Lean makes of it, or
+  ;; nil for any other method.
+  (def- method-call ((x any) (m str) (xs (list any))) -> any
+    (let* ((c (as-ctor (bare x))) (k (if (null c) 0 (family (car c)))) (f (cat (cond ((fx= k 2) "Option.") ((fx= k 4) "Sum.") (t "?")) m)))
+      (cond ((not (eliminator-p f)) nil) ((or (equal f "Option.map") (equal f "Sum.elim")) (cons f (append xs (list x)))) (t (cons f (cons x xs))))))
+
+  ;; Apply a local definition (fnd parameters function) to xs.
+  (def- call-local ((f any) (xs (list any)) (full bool) (fuel i64)) -> any
+    (let* ((sp (split-named xs nil nil)) (r (seat (cadr f) (car sp) (cdr sp) full nil)))
+      (cond
+        ((eq (at r 0) 'bad) (list 'by))
+        ((or (at r 1) (at r 2)) (apply-red (apply-red (nth 2 f) (at r 1) (fx- fuel 1)) (at r 2) fuel))
+        ((pairp (cadr f)) f)
+        (t (nth 2 f)))))
+
+  ;; Function f with the parameter named nm bound to e, or nil when f has none.
+  (def- bind-named ((f any) (nm str) (e any)) -> any
+    (cond
+      ((not (eq (kind f) 'lam)) nil)
+      ((and (stringp (cadr f)) (equal (lt/base-of (cadr f)) nm)) (subst (nth 3 f) (cadr f) e))
+      (t (let ((b (bind-named (nth 3 f) nm e))) (if (null b) nil (list 'lam (cadr f) (nth 2 f) b))))))
+
+  ;; Element i of the literal list xs selected by `xs[i]`, in a one-element list, or nil.
+  (def- indexed ((f any) (x any)) -> any
+    (let ((i (if (and (eq (kind x) 'list) (fx= (len x) 2)) (value-of (cadr x)) nil)))
+      (if (and i (< i (fx- (len f) 1))) (list (nth (fx+ i 1) f)) nil)))
+
+  ;; Reduce the application of the reduced head f to reduced arguments xs.
+  (def- apply-red ((f any) (xs (list any)) (fuel i64)) -> any
+    (let ((k (kind f)))
+      (cond
+        ((fx<= fuel 0) (list 'by))
+        ((eq k 'fnd) (call-local f xs nil fuel))
+        ((null xs) f)
+        ((eq k 'app) (apply-red (cadr f) (append (cddr f) xs) fuel))
+        ((eq k 'the) (apply-red (cadr f) xs fuel))
+        ((and (eq k 'lam) (eq (kind (car xs)) 'named))
+         (let ((g (bind-named f (cadr (car xs)) (nth 2 (car xs))))) (if (null g) (list 'by) (apply-red (red g (fx- fuel 1)) (cdr xs) (fx- fuel 1)))))
+        ((eq k 'lam)
+         (let ((y (if (stringp (cadr f))
+                    (if (equal (cadr f) "_") (nth 3 f) (subst (nth 3 f) (cadr f) (car xs)))
+                    (list 'match (list (car xs)) (list (list (list (cadr (cadr f))) (cddr (cadr f)) (nth 3 f)))))))
+           (if (fits-p y) (apply-red (red y (fx- fuel 1)) (cdr xs) (fx- fuel 1)) (list 'by))))
+        ((eq k 'fn)
+         (let* ((n (if (pairp (cadr f)) (len (caar (cadr f))) 1)) (c (cut xs n nil)))
+           (if (fx< (len xs) n) (mk-app f xs) (apply-red (red-match (car c) (cadr f) (fx- fuel 1)) (cdr c) fuel))))
+        ((and (eq k 'op) (equal (cadr f) "|o")) (red (list 'app (nth 2 f) (list 'app (nth 3 f) (car xs))) (fx- fuel 1)))
+        ((eq k 'ite) (red (list 'ite (cadr f) (mk-app (nth 2 f) xs) (mk-app (nth 3 f) xs)) (fx- fuel 1)))
+        ((and (eq k 'list) (indexed f (car xs))) (apply-red (car (indexed f (car xs))) (cdr xs) fuel))
+        ((and (eq k 'explicit) (stringp (cadr f))) (call-core (cadr f) xs t fuel))
+        ((and (eq k 'explicit) (eq (kind (cadr f)) 'fnd)) (call-local (cadr f) xs t fuel))
+        ((stringp f) (call-core f xs nil fuel))
+        ((and (eq k 'proj) (method-call (cadr f) (nth 2 f) xs))
+         (let ((c (method-call (cadr f) (nth 2 f) xs))) (call-core (car c) (cdr c) nil fuel)))
+        (t (mk-app f xs)))))
+
+  ;; Reduce every element.
+  (def- red-all ((xs (list any)) (fuel i64) (acc (list any))) -> (list any)
+    (if (null xs) (reverse acc) (red-all (cdr xs) fuel (cons (red (car xs) fuel) acc))))
+
+  ;; One spelling per core constant.
+  (def- canon ((x str)) -> any
+    (cond
+      ((or (equal x "Bool.true") (equal x ".true")) "true")
+      ((or (equal x "Bool.false") (equal x ".false")) "false")
+      ((equal x "Nat.zero") "0")
+      ((equal x "Option.none") "none")
+      ((equal x "List.nil") (list 'list))
+      ((or (equal x "Unit.unit") (equal x "PUnit.unit")) "()")
+      (t x)))
+
+  ;; Reduce x. Running out of fuel or space makes the term unreadable, which only withholds credit.
+  (def red ((x any) (fuel i64)) -> any
+    (cond
+      ((stringp x) (canon x))
+      ((not (pairp x)) x)
+      ((fx<= fuel 0) (list 'by))
+      ((eq (car x) 'let)
+       (let ((y (subst (nth 3 x) (cadr x) (red (nth 2 x) fuel))))
+         (if (fits-p y) (red y (fx- fuel 1)) (list 'by))))
+      ((eq (car x) 'app) (let ((y (red-all (cdr x) fuel nil))) (apply-red (car y) (cdr y) fuel)))
+      ((or (eq (car x) 'all) (eq (car x) 'ex) (eq (car x) 'lam))
+       (list (car x) (cadr x) (red (nth 2 x) fuel) (red (nth 3 x) fuel)))
+      ((eq (car x) 'match) (red-match (red-all (cadr x) fuel nil) (nth 2 x) fuel))
+      ((eq (car x) 'fn) (list 'fn (red-arms (cadr x) fuel nil)))
+      ((or (eq (car x) 'by) (eq (car x) 'fnd) (eq (car x) 'loc) (eq (car x) 'opq)) x)
+      ((eq (car x) 'named) (list 'named (cadr x) (red (nth 2 x) fuel)))
+      ((eq (car x) 'proj) (red-proj (red (cadr x) fuel) (nth 2 x)))
+      (t (red-node (cons (car x) (red-all (cdr x) fuel nil)) fuel))))
+
+  ;; Reduce the arms of a match.
+  (def- red-arms ((arms (list any)) (fuel i64) (acc (list any))) -> (list any)
+    (if (null arms)
+      (reverse acc)
+      (red-arms (cdr arms) fuel (cons (list (caar arms) (cadr (car arms)) (red (nth 2 (car arms)) fuel)) acc))))
+
+  ;; Reduce a node whose children are reduced: constant conditions, equal branches and nested pairs.
+  (def- red-node ((x any) (fuel i64)) -> any
+    (let ((k (kind x)))
+      (cond
+        ((eq k 'ite)
+         (let ((v (truth (simp (cadr x)) nil (judge nil))))
+           (cond ((eq v 'yes) (nth 2 x)) ((eq v 'no) (nth 3 x)) ((equal (nth 2 x) (nth 3 x)) (nth 2 x)) (t x))))
+        ((and (eq k 'tup) (fx> (len x) 2) (eq (kind (lt/last-of x)) 'tup)) (append (car (cut x (fx- (len x) 1) nil)) (cdr (lt/last-of x))))
+        ((eq k 'the) (expose (cadr x) (nth 2 x)))
+        (t x))))
+
+  ;; ---- Products ----
+
+  ;; A tuple `(a, b)` is always a `Prod`, but the fields of an anonymous constructor or a structure literal belong to its
+  ;; type. A structure of some file may call its second field `val`, or put an implicit field first, so a projection is
+  ;; computed only when the type is one of the core products. Otherwise it stays, and a field of a constructor in plain
+  ;; sight earns nothing.
+
+  ;; Position of a field of a core product: 1, 2, or 0 for any other field.
+  (def- field-index ((f str)) -> i64
+    (cond ((not (null (member f '("1" "fst" "val" "down" "left")))) 1) ((not (null (member f '("2" "snd" "property" "right")))) 2) (t 0)))
+
+  ;; Field names of the core product type ty in order, or nil for any other type.
+  (def- product-fields ((ty any)) -> (list str)
+    (let ((h (if (and (eq (kind ty) 'app) (stringp (cadr ty))) (cadr ty) "")) (op (if (eq (kind ty) 'op) (cadr ty) "")))
+      (cond
+        ((or (equal op "><") (eq (kind ty) 'ex) (not (null (member h '("Prod" "PProd" "MProd" "Sigma" "PSigma"))))) '("fst" "snd"))
+        ((or (equal op "/\\") (equal h "And")) '("left" "right"))
+        ((equal h "Subtype") '("val" "property"))
+        ((or (equal h "PLift") (equal h "ULift")) '("down"))
+        (t nil))))
+
+  ;; Type of component i, 1 or 2, of the pair type ty, or nil when it is not spelled out.
+  (def- part-type ((ty any) (i i64)) -> any
+    (if (and (pairp ty) (fx= (len ty) 4) (null (member (cadr ty) '("Sigma" "PSigma" "Subtype")))) (nth (fx+ i 1) ty) nil))
+
+  ;; x with type ty, or x alone when there is no type or x shows no constructor that needs one.
+  (def- expose-part ((x any) (ty any)) -> any
+    (if (or (null ty) (null (member (kind x) '(anon struct)))) x (expose x ty)))
+
+  ;; `(x : ty)` for reduced x and ty: a constructor of a core product becomes a tuple, which keeps its type unless its fields
+  ;; are the ones of `Prod`.
+  (def- expose ((x any) (ty any)) -> any
+    (let* ((fs (product-fields ty)) (n (len fs)) (k (kind x)) (seal (lambda ((y any)) -> any (if (equal (car fs) "fst") (red-node y 1) (list 'the y ty)))))
+      (cond
+        ((and (eq k 'tup) (or (null fs) (equal (car fs) "fst"))) x)
+        ((null fs) (list 'the x ty))
+        ((and (eq k 'anon) (fx= n 1) (fx= (len x) 2)) (seal (list 'tup (cadr x))))
+        ((and (eq k 'anon) (fx= n 2) (fx> (len x) 2))
+         (seal (list 'tup (expose-part (cadr x) (part-type ty 1)) (expose-part (if (fx= (len x) 3) (nth 2 x) (cons 'anon (cddr x))) (part-type ty 2)))))
+        ((eq k 'struct) (let ((vs (struct-values fs x nil))) (if (null vs) (list 'the x ty) (seal (cons 'tup vs)))))
+        (t (list 'the x ty)))))
+
+  ;; Values of the fields fs of the structure literal x in order, or nil when it does not give one of them.
+  (def- struct-values ((fs (list str)) (x any) (acc (list any))) -> (list any)
+    (if (null fs)
+      (reverse acc)
+      (let ((v (struct-field (car fs) (cddr x))))
+        (cond (v (struct-values (cdr fs) x (cons (car v) acc))) ((null (cadr x)) nil) (t (struct-values (cdr fs) x (cons (red-proj (cadr x) (car fs)) acc)))))))
+
+  ;; Value of field f among structure fields, in a one-element list, or nil.
+  (def- struct-field ((f str) (fs (list any))) -> any
+    (cond ((null fs) nil) ((equal (cadr (car fs)) f) (list (nth 2 (car fs)))) (t (struct-field f (cdr fs)))))
+
+  ;; Field f of the reduced term `(x : ty)`.
+  (def- typed-proj ((x any) (ty any) (f str)) -> any
+    (let* ((fs (product-fields ty)) (i (if (or (equal f "1") (equal f "2") (not (null (member f fs)))) (field-index f) 0)))
+      (cond
+        ((and (eq (kind x) 'tup) (pairp fs) (fx> i 0) (fx<= i (len fs))) (red-proj x (str i)))
+        ((and (eq (kind x) 'struct) (struct-field f (cddr x))) (car (struct-field f (cddr x))))
+        ((not (null (member (kind (bare x)) '(tup anon struct)))) (list 'proj (list 'the x ty) f))
+        (t (red-proj x f)))))
+
+  ;; Field f of the reduced term x.
+  (def red-proj ((x any) (f str)) -> any
+    (let* ((k (kind x)) (n (if (pairp x) (len x) 0)) (i (if (and (eq k 'tup) (null (member f '("1" "2" "fst" "snd")))) 0 (field-index f))))
+      (cond
+        ((eq k 'the) (typed-proj (cadr x) (nth 2 x) f))
+        ((and (eq k 'tup) (equal f "swap") (fx= n 3)) (list 'tup (nth 2 x) (cadr x)))
+        ((and (eq k 'tup) (fx= i 1)) (cadr x))
+        ((and (eq k 'tup) (fx= i 2) (fx> n 2)) (if (fx= n 3) (nth 2 x) (cons 'tup (cddr x))))
+        ((and (eq k 'list) (equal f "length")) (str (fx- n 1)))
+        ((eq k 'struct)
+         (let ((v (struct-field f (cddr x)))) (cond (v (car v)) ((or (null (cadr x)) (equal f "1") (equal f "2")) (list 'proj x f)) (t (red-proj (cadr x) f)))))
+        ((eq k 'ite) (list 'ite (cadr x) (red-proj (nth 2 x) f) (red-proj (nth 3 x) f)))
+        (t (list 'proj x f)))))
+
+  ;; ---- Patterns ----
+
+  ;; Family of a core constructor. Two different constructors of one family never match each other.
+  (def- family ((c str)) -> i64
+    (cond
+      ((or (equal c "true") (equal c "false")) 1) ((or (equal c "none") (equal c "some")) 2) ((or (equal c "nil") (equal c "cons")) 3)
+      ((or (equal c "inl") (equal c "inr")) 4) ((or (equal c "ok") (equal c "error")) 5) ((or (equal c "zero") (equal c "succ")) 6)
+      ((or (equal c "isTrue") (equal c "isFalse")) 7) ((or (equal c "True") (equal c "False")) 8) (t 0)))
+
+  ;; Constructor call as (short-name . arguments), or nil when x does not look like one.
+  (def- as-ctor ((x any)) -> any
+    (let ((h (cond ((stringp x) x) ((and (eq (kind x) 'app) (stringp (cadr x))) (cadr x)) (t ""))))
+      (if (or (equal h "") (lt/bound-p h) (not (or (s/contains h ".") (fx> (family h) 0)))) nil (cons (lt/last-part h) (if (stringp x) nil (cddr x))))))
+
+  ;; True iff reduced x starts with a constructor or literal, so a match on it is a computation.
+  (def ctor-headed-p ((x any)) -> bool
+    (cond
+      ((stringp x) (or (not (ls/ident-tok-p x)) (fx> (family x) 0) (s/starts-with x ".")))
+      ((not (null (member (kind x) '(tup anon list struct neg)))) t)
+      ((eq (kind x) 'the) (ctor-headed-p (cadr x)))
+      ((and (eq (kind x) 'op) (equal (cadr x) "::")) t)
+      ((and (eq (kind x) 'app) (stringp (cadr x)))
+       (and (not (lt/bound-p (cadr x))) (or (fx> (family (lt/last-part (cadr x))) 0) (s/ends-with (cadr x) ".mk") (s/starts-with (cadr x) "."))))
+      (t (and (closed-p x) (not (eq (kind x) 'by))))))
+
+  ;; Match every pattern against its value: the bindings (variable . value) added to acc, 'no, or 'unk when undecided.
+  (def- match-all ((ps (list any)) (es (list any)) (acc any)) -> any
+    (cond
+      ((and (null ps) (null es)) acc)
+      ((or (null ps) (null es)) 'unk)
+      (t
+       (let ((m (match-one (car ps) (car es) acc)))
+         (cond
+           ((eq m 'no) 'no)
+           ((eq m 'unk) (if (eq (match-all (cdr ps) (cdr es) nil) 'no) 'no 'unk))
+           (t (match-all (cdr ps) (cdr es) m)))))))
+
+  ;; Match pattern p against value e.
+  (def- match-one ((p any) (e any) (acc any)) -> any
+    (let ((k (kind p)))
+      (cond
+        ((equal p "_") acc)
+        ((and (stringp p) (lt/bound-p p)) (cons (cons p e) acc))
+        ((eq (kind e) 'the) (match-one p (cadr e) acc))
+        ((eq k 'the) (match-one (cadr p) e acc))
+        ((equal p "()") acc)
+        ((and (eq k 'app) (stringp (cadr p)) (lt/bound-p (cadr p)) (eq (kind (nth 2 p)) 'explicit)) (match-one (cadr (nth 2 p)) e (cons (cons (cadr p) e) acc)))
+        ((or (eq k 'tup) (eq k 'anon)) (match-product (cdr p) e acc))
+        ((eq k 'struct) (match-fields (cddr p) e acc))
+        ((or (eq k 'list) (and (eq k 'op) (equal (cadr p) "::"))) (match-list p e acc))
+        ((and (stringp p) (fx= (byte p 0) 34)) (if (and (stringp e) (fx= (byte e 0) 34)) (if (equal p e) acc 'no) 'unk))
+        ((or (value-of p) (and (eq k 'op) (equal (cadr p) "+") (value-of (nth 3 p)))) (match-number p e acc))
+        (t (match-ctor (as-ctor p) p e acc)))))
+
+  ;; Match a constructor pattern.
+  (def- match-ctor ((c any) (p any) (e any) (acc any)) -> any
+    (let ((d (as-ctor e)))
+      (cond
+        ((null c) 'unk)
+        ((equal (car c) "zero") (match-number "0" e acc))
+        ((and (equal (car c) "succ") (fx= (len c) 2)) (match-number (list 'op "+" (cadr c) "1") e acc))
+        ((and (fx= (family (car c)) 3) (or (eq (kind e) 'list) (eq (kind e) 'op))) (match-list (if (null (cdr c)) (list 'list) (cons 'op (cons "::" (cdr c)))) e acc))
+        ((null d) 'unk)
+        ((equal (car c) (car d)) (match-all (cdr c) (cdr d) acc))
+        ((and (fx> (family (car c)) 0) (fx= (family (car c)) (family (car d)))) 'no)
+        (t 'unk))))
+
+  ;; Match a numeral or `p + k` against a natural number.
+  (def- match-number ((p any) (e any) (acc any)) -> any
+    (let ((v (value-of p)) (x (value-of e)) (plus (and (eq (kind e) 'op) (equal (cadr e) "+") (value-of (nth 3 e)))))
+      (cond
+        ((and v x) (if (= v x) acc 'no))
+        ((and v plus) (cond ((< v plus) 'no) (t 'unk)))
+        (v 'unk)
+        (t
+         (let ((k (value-of (nth 3 p))))
+           (cond
+             (x (if (< x k) 'no (match-one (nth 2 p) (str (- x k)) acc)))
+             ((and plus (>= plus k)) (match-one (nth 2 p) (if (= plus k) (nth 2 e) (list 'op "+" (nth 2 e) (str (- plus k)))) acc))
+             (t 'unk)))))))
+
+  ;; Match a list pattern.
+  (def- match-list ((p any) (e any) (acc any)) -> any
+    (let ((lp (eq (kind p) 'list)) (le (eq (kind e) 'list)) (ce (and (eq (kind e) 'op) (equal (cadr e) "::"))))
+      (cond
+        ((and lp le) (if (fx= (len p) (len e)) (match-all (cdr p) (cdr e) acc) 'no))
+        ((and lp (null (cdr p))) (if ce 'no 'unk))
+        (le (if (null (cdr e)) 'no (match-all (cddr p) (list (cadr e) (cons 'list (cddr e))) acc)))
+        ((not ce) 'unk)
+        (lp (match-all (list (cadr p) (cons 'list (cddr p))) (cddr e) acc))
+        (t (match-all (cddr p) (cddr e) acc)))))
+
+  ;; Match the fields of a structure pattern.
+  (def- match-fields ((fs (list any)) (e any) (acc any)) -> any
+    (if (null fs)
+      acc
+      (let ((m (match-one (nth 2 (car fs)) (red-proj e (cadr (car fs))) acc)))
+        (cond ((eq m 'no) 'no) ((eq m 'unk) (if (eq (match-fields (cdr fs) e nil) 'no) 'no 'unk)) (t (match-fields (cdr fs) e m))))))
+
+  ;; Match the patterns ps of a tuple. A pair without visible parts is taken apart by projections, as Lean does.
+  (def- match-product ((ps (list any)) (e any) (acc any)) -> any
+    (cond
+      ((null ps) acc)
+      ((and (or (eq (kind e) 'tup) (eq (kind e) 'anon)) (fx= (len ps) (fx- (len e) 1))) (match-all ps (cdr e) acc))
+      ((and (eq (kind e) 'anon) (fx> (len e) 3)) 'unk)
+      ((null (cdr ps)) (match-one (car ps) (if (eq (kind e) 'tup) e (red-proj e "1")) acc))
+      (t
+       (let ((m (match-one (car ps) (red-proj e "1") acc)) (r (red-proj e "2")))
+         (cond
+           ((eq m 'no) 'no)
+           ((null (cddr ps)) (if (eq m 'unk) (if (eq (match-one (cadr ps) r nil) 'no) 'no 'unk) (match-one (cadr ps) r m)))
+           ((eq m 'unk) (if (eq (match-product (cdr ps) r nil) 'no) 'no 'unk))
+           (t (match-product (cdr ps) r m)))))))
+
+  ;; True iff a bare name in ps could be a constructor this scanner does not know: Lean rejects arms after a variable.
+  (def- bare-name-p ((ps (list any))) -> bool
+    (and (pairp ps) (or (and (stringp (car ps)) (lt/bound-p (car ps))) (bare-name-p (cdr ps)))))
+
+  ;; Body of the first arm that takes ds with its variables replaced, in a one-element list; nil when an arm is undecided.
+  (def- pick-arm ((ds (list any)) (arms (list any))) -> any
+    (if (null arms)
+      nil
+      (let* ((a (car arms)) (ps (red-all (car a) 50 nil)) (m (match-all ps ds nil)))
+        (cond
+          ((eq m 'no) (pick-arm ds (cdr arms)))
+          ((or (eq m 'unk) (and (pairp (cdr arms)) (fx= (len m) (len ps)) (bare-name-p ps))) nil)
+          (t (list (subst-all (nth 2 a) m)))))))
+
+  ;; Replace every (variable . value) of m in x.
+  (def- subst-all ((x any) (m (list any))) -> any
+    (if (null m) x (subst-all (subst x (caar m) (cdr (car m))) (cdr m))))
+
+  ;; Reduce a match on reduced values: pick the arm they select, and drop a match whose arms all agree.
+  (def- red-match ((ds (list any)) (arms (list any)) (fuel i64)) -> any
+    (let ((hit (pick-arm ds arms)))
+      (cond
+        ((fx<= fuel 0) (list 'by))
+        (hit (if (fits-p (car hit)) (red (car hit) (fx- fuel 1)) (list 'by)))
+        (t
+         (let ((ar (red-arms arms fuel nil)))
+           (if (and (pairp ar) (same-arms-p ar (nth 2 (car ar)))) (nth 2 (car ar)) (list 'match ds ar)))))))
+
+  ;; True iff x is a numeral, string or nullary core constructor.
+  (def- literal-p ((x str)) -> bool
+    (or (not (ls/ident-tok-p x)) (not (null (member x '("true" "false" "True" "False" "none"))))))
+
+  ;; True iff every arm has body b and binds nothing b uses.
+  (def- same-arms-p ((arms (list any)) (b any)) -> bool
+    (or (null arms)
+        (and (equal (nth 2 (car arms)) b) (not (any-occurs-p (cadr (car arms)) b)) (same-arms-p (cdr arms) b))))
+
+  ;; ---- Numbers ----
+
+  ;; Value of digits in the given base, or nil.
+  (def- digits-value ((x str) (i i64) (base i64) (acc int)) -> any
+    (if (fx>= i (len x))
+      acc
+      (let* ((c (byte x i))
+             (d (cond ((fx= c 95) -1) ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55)) (t 99))))
+        (cond ((fx= d -1) (digits-value x (fx+ i 1) base acc)) ((fx>= d base) nil)
+              (t (digits-value x (fx+ i 1) base (+ (* acc base) d)))))))
+
+  ;; Value of a numeral token, or nil.
+  (def- numeral ((x str)) -> any
+    (let ((c1 (if (fx> (len x) 1) (byte x 1) 0)))
+      (cond
+        ((or (fx> (len x) 160) (not (and (fx>= (byte x 0) 48) (fx<= (byte x 0) 57)))) nil)
+        ((or (fx= c1 120) (fx= c1 88)) (digits-value x 2 16 0))
+        ((or (fx= c1 98) (fx= c1 66)) (digits-value x 2 2 0))
+        ((or (fx= c1 111) (fx= c1 79)) (digits-value x 2 8 0))
+        (t (digits-value x 0 10 0)))))
+
+  ;; Value of a closed natural-number term, or nil. Results that depend on the number type, such as 2 - 3, stay unknown.
+  (def- value-of ((x any)) -> any
+    (cond
+      ((stringp x) (numeral x))
+      ((eq (kind x) 'op)
+       (let ((a (value-of (nth 2 x)))
+             (b (value-of (nth 3 x)))
+             (op (cadr x)))
+         (cond
+           ((or (null a) (null b)) nil)
+           ((equal op "+") (+ a b))
+           ((equal op "*") (* a b))
+           ((equal op "-") (if (>= a b) (- a b) nil))
+           ((equal op "/") (if (= b 0) nil (/ a b)))
+           ((equal op "%") (if (= b 0) nil (- a (* b (/ a b)))))
+           ((equal op "^") (if (<= b 512) (power-of a b 1) nil))
+           (t nil))))
+      ((eq (kind x) 'the) (value-of (cadr x)))
+      (t nil)))
+
+  ;; a to the power b times acc, or nil once it passes 600 bits.
+  (def- power-of ((a int) (b int) (acc int)) -> any
+    (cond ((= b 0) acc) ((and (> a 1) (fx> (len (str acc)) 180)) nil) (t (power-of a (- b 1) (* acc a)))))
+
+  ;; ---- Truth ----
+  ;; Verdicts: 'yes provable by syntax, 'no refutable by syntax, 'shut a relation between constants that is not evaluated,
+  ;; 'type a closed term that is no relation, 'unk everything else. As a conclusion, 'shut and 'type carry no content.
+
+  ;; True iff verdict v leaves nothing to prove.
+  (def empty-p ((v sym)) -> bool (or (eq v 'yes) (eq v 'shut) (eq v 'type)))
+
+  ;; Opposite verdict.
+  (def- opposite ((v sym)) -> sym (cond ((eq v 'yes) 'no) ((eq v 'no) 'yes) (t v)))
+
+  ;; Proposition x with one negation removed, or nil.
+  (def- negated ((x any)) -> any
+    (cond
+      ((eq (kind x) 'not) (cadr x))
+      ((and (eq (kind x) 'op) (equal (cadr x) "/=")) (list 'op "=" (nth 2 x) (nth 3 x)))
+      ((and (eq (kind x) 'all) (equal (cadr x) "_") (equal (nth 3 x) "False")) (nth 2 x))
+      (t nil)))
+
+  ;; True iff hyps contains the negation of x, or x is the negation of a member.
+  (def- clashes-p ((x any) (hyps (list any))) -> bool
+    (let ((n (negated x)))
+      (or (and n (not (null (member n hyps)))) (negation-in-p x hyps))))
+
+  ;; True iff some member of hyps is the negation of x.
+  (def- negation-in-p ((x any) (hyps (list any))) -> bool
+    (and (pairp hyps) (or (equal (negated (car hyps)) x) (negation-in-p x (cdr hyps)))))
+
+  ;; True iff x is a proposition built from a relation or connective, not a plain type.
+  (def relation-p ((x any)) -> bool
+    (or (not (null (member (kind x) '(op not ex ite match by)))) (and (eq (kind x) 'all) (relation-p (nth 3 x)))))
+
+  ;; Types that wrap one proposition: a value of the wrapper is as good as a proof of what it wraps.
+  (def- wrapper-p ((f any)) -> bool
+    (and (stringp f) (not (null (member f '("PLift" "ULift" "Fact" "Nonempty" "Inhabited" "decide" "Decidable.decide" "PLift.up" "Trunc" "Squash"))))))
+
+  ;; True iff ty is a type that is known to have a value.
+  (def inhabited-p ((ty any)) -> bool
+    (cond
+      ((stringp ty)
+       (not (null (member ty '("Nat" "Int" "Bool" "String" "Char" "Float" "Unit" "PUnit" "Prop" "Type" "USize" "UInt8" "UInt16" "UInt32" "UInt64" "ByteArray"
+                               "Int8" "Int16" "Int32" "Int64")))))
+      ((eq (kind ty) 'app) (not (null (member (cadr ty) '("List" "Array" "Option" "BitVec")))))
+      ((and (eq (kind ty) 'op) (equal (cadr ty) "><")) (and (inhabited-p (nth 2 ty)) (inhabited-p (nth 3 ty))))
+      ((eq (kind ty) 'all) (inhabited-p (nth 3 ty)))
+      (t nil)))
+
+  ;; Hypotheses with x and everything it hands over directly added: conjuncts, wrapped propositions, witnesses, the body of a
+  ;; quantifier that ignores its variable, and conclusions of implications whose premise is assumed too.
+  (def assume ((x any) (hyps (list any))) -> (list any)
+    (if (not (null (member x hyps))) hyps (assume-parts x (apply-known x hyps (cons x hyps)))))
+
+  ;; Conclusions that the implications in hs yield from x.
+  (def- apply-known ((x any) (hs (list any)) (acc (list any))) -> (list any)
+    (cond
+      ((null hs) acc)
+      ((and (eq (kind (car hs)) 'all) (equal (nth 2 (car hs)) x) (not (binder-in-p (cadr (car hs)) (nth 3 (car hs)))))
+       (apply-known x (cdr hs) (assume (nth 3 (car hs)) acc)))
+      (t (apply-known x (cdr hs) acc))))
+
+  ;; True iff binder v, a name or a pattern, occurs in b.
+  (def binder-in-p ((v any) (b any)) -> bool
+    (if (stringp v) (and (not (equal v "_")) (occurs-p v b)) (any-occurs-p (cddr v) b)))
+
+  ;; Parts of the hypothesis x added to hyps.
+  (def- assume-parts ((x any) (hyps (list any))) -> (list any)
+    (let* ((k (kind x)) (op (if (eq k 'op) (cadr x) "")) (a (if (and (pairp x) (pairp (cdr x)) (pairp (cddr x))) (nth 2 x) nil)))
+      (cond
+        ((eq k 'the) (assume (cadr x) hyps))
+        ((or (equal op "/\\") (equal op "&&") (equal op "><")) (assume a (assume (nth 3 x) hyps)))
+        ((and (or (equal op "\\/") (equal op "||")) (equal a (nth 3 x))) (assume a hyps))
+        ((and (not (null (member op '("=" "==" "<->")))) (or (equal (nth 3 x) "True") (equal (nth 3 x) "true"))) (assume a hyps))
+        ((and (not (null (member op '("=" "==" "<->")))) (or (equal a "True") (equal a "true"))) (assume (nth 3 x) hyps))
+        ((eq k 'ex) (assume a (assume (nth 3 x) hyps)))
+        ((and (eq k 'not) (eq (kind (cadr x)) 'not)) (assume (cadr (cadr x)) hyps))
+        ((and (eq k 'all) (not (binder-in-p (cadr x) (nth 3 x))) (or (inhabited-p a) (not (null (member a hyps))) (eq (truth a nil (if (fx> (premise-depth a) 1) (in-mode (judge nil) 'flat) (judge nil))) 'yes)))
+         (assume (nth 3 x) hyps))
+        ((not (eq k 'app)) hyps)
+        ((and (wrapper-p (cadr x)) (null (cdr (cddr x)))) (assume a hyps))
+        ((and (not (null (member (cadr x) '("Subtype" "Sigma" "PSigma" "Exists")))) (eq (kind a) 'lam)) (assume (nth 2 a) (assume (nth 3 a) hyps)))
+        ((and (not (null (member (cadr x) '("PProd" "Prod" "MProd")))) (fx= (len x) 4)) (assume a (assume (nth 3 x) hyps)))
+        (t hyps))))
+
+  ;; How deep premises are nested in premises: 2 for `((a -> b) -> c) -> d`, where a premise is more than a name.
+  (def- premise-depth ((x any)) -> i64
+    (cond
+      ((not (pairp x)) 0)
+      ((and (eq (car x) 'all) (pairp (nth 2 x)))
+       (let ((a (fx+ 1 (premise-depth (nth 2 x)))) (b (premise-depth (nth 3 x)))) (if (fx> a b) a b)))
+      (t (let ((a (premise-depth (car x))) (b (premise-depth (cdr x)))) (if (fx> a b) a b)))))
+
+  ;; True iff assuming x, whose verdict is v, contradicts syntax or an earlier hypothesis.
+  (def- absurd-p ((x any) (v sym) (hyps (list any)) (cx any)) -> bool
+    (or (eq v 'no) (and (eq v 'shut) (closed-p x)) (and (not (eq (at cx 3) 'flat)) (clash-any-p (assume x nil) hyps))))
+
+  ;; True iff some x in xs clashes with hyps or with the rest of xs.
+  (def- clash-any-p ((xs (list any)) (hyps (list any))) -> bool
+    (and (pairp xs) (or (clashes-p (car xs) hyps) (clash-any-p (cdr xs) (cons (car xs) hyps)))))
+
+  ;; Judging context #(strict nats logic mode): strict also settles a conclusion that repeats a hypothesis, and nats holds
+  ;; the variables of type Nat. mode is nil, or 'low or 'high where every large `exists` takes that plain value of its type, or
+  ;; 'quiet below an `exists` that tries them for its whole body, or 'flat in a deep nest of premises, which also takes no
+  ;; hypothesis apart: each of these visits a proposition once.
+  (def judge ((strict bool)) -> any (vec strict (map) nil nil))
+
+  ;; Context that settles only what follows from True, False and the connectives, and leaves every relation open.
+  (def logic-only () -> any (vec nil (map) t nil))
+
+  ;; Context cx in another mode.
+  (def- in-mode ((cx any) (mode any)) -> any (vec (at cx 0) (at cx 1) (at cx 2) mode))
+
+  ;; Verdict on proposition x under hyps in context cx.
+  (def truth ((x any) (hyps (list any)) (cx any)) -> sym
+    (let ((k (kind x)))
+      (cond
+        ((and (at cx 0) (pairp hyps) (not (null (member x hyps)))) 'yes)
+        ((stringp x)
+         (cond ((or (equal x "True") (equal x "true")) 'yes)
+               ((not (null (member x '("False" "false" "Empty" "PEmpty")))) 'no)
+               ((and (not (at cx 2)) (closed-p x)) 'type) (t 'unk)))
+        ((eq k 'not) (if (and (at cx 0) (clash-any-p (assume (cadr x) nil) nil)) 'yes (opposite (truth (cadr x) nil cx))))
+        ((eq k 'op) (truth-op (cadr x) (nth 2 x) (nth 3 x) hyps cx))
+        ((eq k 'all)
+         (let* ((ty (nth 2 x)) (u (truth ty nil cx)))
+           (cond
+             ((absurd-p ty u hyps cx) 'yes)
+             ((and (equal ty "Prop") (equal (nth 3 x) (cadr x))) 'no)
+             ((and (equal ty "Nat") (bounds-p (nth 3 x) (cadr x))) 'no)
+             (t
+             (let ((v (truth (nth 3 x) (cond ((equal ty "_") hyps) ((eq (at cx 3) 'flat) (cons ty hyps)) (t (assume ty hyps))) (note-nat x cx))))
+               (if (and (eq v 'no) (not (inhabited-p ty)) (not (eq u 'yes))) 'unk v))))))
+        ((eq k 'ex) (truth-ex (cadr x) (nth 2 x) (nth 3 x) (note-nat x cx)))
+        ((eq k 'ite) (agree (truth (nth 2 x) hyps cx) (truth (nth 3 x) hyps cx)))
+        ((eq k 'match) (truth-arms (nth 2 x) hyps cx))
+        ((eq k 'by) 'shut)
+        ((eq k 'the) (truth (cadr x) hyps cx))
+        ((equal x (list 'app "Fin" "0")) 'no)
+        ((and (eq k 'app) (equal (cadr x) "Vector") (fx= (len x) 4) (value-of (nth 3 x)) (> (value-of (nth 3 x)) 0) (eq (truth (nth 2 x) nil cx) 'no)) 'no)
+        ((and (eq k 'app) (equal (cadr x) "Subtype") (eq (kind (nth 2 x)) 'lam) (eq (truth-ex (cadr (nth 2 x)) (nth 2 (nth 2 x)) (nth 3 (nth 2 x)) (note-nat (nth 2 x) cx)) 'no)) 'no)
+        ((and (eq k 'app) (wrapper-p (cadr x)) (null (cdr (cddr x))))
+         (let ((v (truth (nth 2 x) hyps cx)))
+           (cond
+             ((or (eq v 'yes) (eq v 'no)) v)
+             ((and (not (at cx 2)) (closed-p x)) 'type)
+             (t 'unk))))
+        ((and (not (at cx 2)) (closed-p x)) 'type)
+        (t 'unk))))
+
+  ;; Record the variable of quantifier x when its type is Nat.
+  (def- note-nat ((x any) (cx any)) -> any
+    (if (and (equal (nth 2 x) "Nat") (stringp (cadr x))) (vec (at cx 0) (put (at cx 1) (cadr x) t) (at cx 2) (at cx 3)) cx))
+
+  ;; True iff x bounds the variable v from above by a number, which cannot hold for every natural number.
+  (def- bounds-p ((x any) (v any)) -> bool
+    (and (eq (kind x) 'op)
+         (or (and (equal (nth 2 x) v) (value-of (nth 3 x)) (not (null (member (cadr x) '("=" "==" "<" "<=")))))
+             (and (equal (nth 3 x) v) (value-of (nth 2 x)) (not (null (member (cadr x) '("=" "==" ">" ">="))))))))
+
+  ;; Common verdict of two branches.
+  (def- agree ((a sym) (b sym)) -> sym
+    (cond ((eq a b) a) ((and (empty-p a) (empty-p b)) 'shut) (t 'unk)))
+
+  ;; Common verdict of match arms.
+  (def- truth-arms ((arms (list any)) (hyps (list any)) (cx any)) -> sym
+    (cond
+      ((null arms) 'shut)
+      ((null (cdr arms)) (truth (nth 2 (car arms)) hyps cx))
+      (t (agree (truth (nth 2 (car arms)) hyps cx) (truth-arms (cdr arms) hyps cx)))))
+
+  ;; `exists v : ty, b`. It splits over `or`, and `exists v, v = e /\ b` says what b says about e. A witness that settles b on
+  ;; its own, such as `True` for p in `p \/ q` or 1 for n in `n = 0 -> q`, leaves nothing to prove.
+  (def- truth-ex ((v any) (ty any) (b any) (cx any)) -> sym
+    (let ((e (if (and (stringp v) (not (at cx 2))) (one-point v b) nil)) (u (truth ty nil cx)))
+      (cond
+        ((absurd-p ty u nil cx) 'no)
+        ((equal v "_") (truth-and u (truth b nil cx)))
+        (e (truth (red (subst b v (car e)) 100) nil cx))
+        ((and (eq (kind b) 'op) (not (null (member (cadr b) '("\\/" "||")))))
+         (if (clash-any-p (disjuncts b nil) nil) 'yes (truth-or (truth-ex v ty (nth 2 b) cx) (truth-ex v ty (nth 3 b) cx))))
+        ((not (binder-in-p v b)) (truth b nil cx))
+        ((not (stringp v)) (truth b nil cx))
+        ((and (small-p b 1500) (fx< (count-ex b 0) 4))
+         (let ((r (truth b nil cx)))
+           (cond ((or (eq r 'no) (empty-p r)) r) ((or (settles-p v ty b t nil) (sampled-p (witnesses v ty b) v b cx)) 'yes) (t 'unk))))
+        ((or (eq (at cx 3) 'low) (eq (at cx 3) 'high)) (truth-plain v ty b cx))
+        (t (truth-large v ty b cx)))))
+
+  ;; The same where v takes a plain value of its type. Only a proof counts: another value might do what this one does not.
+  (def- truth-plain ((v str) (ty any) (b any) (cx any)) -> sym
+    (let* ((vs (samples ty)) (e (cond ((null vs) v) ((or (eq (at cx 3) 'low) (null (cdr vs))) (car vs)) (t (cadr vs)))))
+      (if (eq (truth (red (subst b v e) 100) nil cx) 'yes) 'yes 'unk)))
+
+  ;; The same for a body with too many values to try one variable at a time. The outermost such `exists` gives all of them
+  ;; their first plain value and then their second, so a chain costs two passes for each of its links and not two for each
+  ;; of its suffixes.
+  (def- truth-large ((v str) (ty any) (b any) (cx any)) -> sym
+    (let ((r (truth b nil (if (null (at cx 3)) (in-mode cx 'quiet) cx))))
+      (cond
+        ((or (eq r 'no) (empty-p r)) r)
+        ((settles-p v ty b t nil) 'yes)
+        ((and (null (at cx 3)) (or (eq (truth-plain v ty b (in-mode cx 'low)) 'yes) (eq (truth-plain v ty b (in-mode cx 'high)) 'yes))) 'yes)
+        ((asserts-p b (names-of v nil)) 'unk)
+        (t 'shut))))
+
+  ;; True iff a conjunct of x, also below further `exists`, says something on its own about a model or a variable that is
+  ;; not among the witnesses vs. When too many values are left to try, an `exists` without one may hold for any reason, so
+  ;; it earns nothing.
+  (def- asserts-p ((x any) (vs (list str))) -> bool
+    (cond
+      ((eq (kind x) 'ex) (asserts-p (nth 3 x) (names-of (cadr x) vs)))
+      ((and (eq (kind x) 'op) (equal (cadr x) "/\\")) (or (asserts-p (nth 2 x) vs) (asserts-p (nth 3 x) vs)))
+      ((and (eq (kind x) 'op) (equal (cadr x) "\\/")) nil)
+      (t (or (model-p x (map)) (given-p x vs)))))
+
+  ;; True iff x mentions a variable that is not in vs.
+  (def- given-p ((x any) (vs (list str))) -> bool
+    (cond
+      ((stringp x) (and (lt/bound-p x) (null (member (lt/head-of x) vs))))
+      ((pairp x) (or (given-p (car x) vs) (given-p (cdr x) vs)))
+      (t nil)))
+
+  ;; True iff some value of v, of type ty, makes the proposition x true (want) or false on its own, whatever its other parts
+  ;; say. A part that mentions one of the inner variables ws, which stand for every value, does not count.
+  (def- settles-p ((v str) (ty any) (x any) (want bool) (ws any)) -> bool
+    (let* ((k (kind x)) (op (if (eq k 'op) (cadr x) "")) (a (if (and (pairp x) (pairp (cdr x)) (pairp (cddr x))) (nth 2 x) nil)) (b (if a (nth 3 x) nil)))
+      (cond
+        ((stringp x) (and (equal x v) (or (equal ty "Prop") (equal ty "Bool"))))
+        ((eq k 'the) (settles-p v ty (cadr x) want ws))
+        ((eq k 'not) (settles-p v ty (cadr x) (not want) ws))
+        ((or (equal op "\\/") (equal op "||")) (and want (or (settles-p v ty a t ws) (settles-p v ty b t ws))))
+        ((or (equal op "/\\") (equal op "&&")) (and (not want) (or (settles-p v ty a nil ws) (settles-p v ty b nil ws))))
+        ((eq k 'all) (and want (or (settles-p v ty a nil ws) (settles-p v ty b t (cons (cadr x) ws)))))
+        ((eq k 'ex) (and want (inhabited-p a) (settles-p v ty b t ws)))
+        ((and (eq k 'op) (equal a v)) (and (free-of-p b v ws) (reaches-p ty op b want)))
+        ((and (eq k 'op) (equal b v)) (and (free-of-p a v ws) (reaches-p ty (mirrored op) a want)))
+        (t nil))))
+
+  ;; True iff e mentions neither v nor any binder in ws.
+  (def- free-of-p ((e any) (v str) (ws any)) -> bool
+    (and (not (occurs-p v e)) (or (null ws) (and (not (binder-in-p (car ws) e)) (free-of-p e v (cdr ws))))))
+
+  ;; Relation op with its sides swapped.
+  (def- mirrored ((op str)) -> str
+    (cond ((equal op "<") ">") ((equal op ">") "<") ((equal op "<=") ">=") ((equal op ">=") "<=") (t op)))
+
+  ;; True iff some x of type ty makes `x op e` true (want) or false, for any e.
+  (def- reaches-p ((ty any) (op str) (e any) (want bool)) -> bool
+    (let* ((int (equal ty "Int")) (num (or int (equal ty "Nat"))) (above (or int (and num (value-of e) (> (value-of e) 0)))))
+      (cond
+        ((or (equal op "=") (equal op "==")) (or want (roomy-p ty)))
+        ((or (equal op "/=") (equal op "!=")) (or (not want) (roomy-p ty)))
+        ((equal op "<->") (equal ty "Prop"))
+        ((equal op "<=") (or want num))
+        ((equal op ">=") (or want above))
+        ((equal op ">") (or (not want) num))
+        ((equal op "<") (or (not want) above))
+        (t nil))))
+
+  ;; True iff the core type ty is known to have two different values.
+  (def- roomy-p ((ty any)) -> bool
+    (or (and (stringp ty) (inhabited-p ty) (not (equal ty "Unit")) (not (equal ty "PUnit")))
+        (and (eq (kind ty) 'app) (not (null (member (cadr ty) '("List" "Array" "Option")))) (inhabited-p (nth 2 ty)))))
+
+  ;; At most 8 values of the type ty to try as a witness, or nil when none is known. The i-th value of a product takes the
+  ;; i-th value of every component, so there are never more tuples than values of its richest component.
+  (def- samples ((ty any)) -> (list any)
+    (let ((k (kind ty)))
+      (cond
+        ((equal ty "Prop") '("True" "False"))
+        ((equal ty "Bool") '("true" "false"))
+        ((equal ty "String") '("\"\"" "\"?\""))
+        ((stringp ty) (if (and (inhabited-p ty) (null (member ty '("Unit" "PUnit" "Type" "Char" "Float" "ByteArray")))) '("0" "1") nil))
+        ((and (eq k 'app) (equal (cadr ty) "List")) (cons (list 'list) (under-each (list 'list) (cut-to (samples (nth 2 ty)) 7))))
+        ((and (eq k 'app) (equal (cadr ty) "Option")) (cons "none" (under-each (list 'app "some") (cut-to (samples (nth 2 ty)) 7))))
+        ((product-p ty)
+         (let ((cs (samples-each (chain "><" ty nil) nil))) (if (null cs) nil (diagonal cs (longest cs 0) 0 nil))))
+        ((eq k 'all) (under-each (list 'lam "_" (nth 2 ty)) (samples (nth 3 ty))))
+        (t nil))))
+
+  ;; Values of every type in tys, after acc, or nil when one of them has none.
+  (def- samples-each ((tys (list any)) (acc (list any))) -> (list any)
+    (if (null tys) (reverse acc) (let ((c (samples (car tys)))) (if (null c) nil (samples-each (cdr tys) (cons c acc))))))
+
+  ;; True iff ty is a product type `a >< b`.
+  (def- product-p ((ty any)) -> bool (and (eq (kind ty) 'op) (equal (cadr ty) "><")))
+
+  ;; Length of the longest list in cs, or n.
+  (def- longest ((cs (list any)) (n i64)) -> i64
+    (if (null cs) n (longest (cdr cs) (if (fx> (len (car cs)) n) (len (car cs)) n))))
+
+  ;; Tuples i to n - 1 of the component values cs, after acc. A component with fewer values repeats its last one.
+  (def- diagonal ((cs (list any)) (n i64) (i i64) (acc (list any))) -> (list any)
+    (if (fx>= i n) (reverse acc)
+      (diagonal cs n (fx+ i 1) (cons (cons 'tup (level cs i nil)) acc))))
+
+  ;; Value i of every component in cs, after acc.
+  (def- level ((cs (list any)) (i i64) (acc (list any))) -> (list any)
+    (if (null cs) (reverse acc) (let ((c (car cs))) (level (cdr cs) i (cons (nth (if (fx< i (len c)) i (fx- (len c) 1)) c) acc)))))
+
+  ;; Witnesses to try for v of type ty in b: a few plain values, and for a number or a tuple also what b compares it with.
+  ;; There are at most 16, and each one is built in one pass over the components of ty.
+  (def- witnesses ((v str) (ty any) (b any)) -> (list any)
+    (let ((base (samples ty)))
+      (if (or (null base) (not (product-p ty)))
+        (append base (cut-to (rivals v ty b nil nil) 6))
+        (let* ((cs (chain "><" ty nil)) (ds (component-rivals v cs b nil nil)) (rs (reverse ds)))
+          (append base
+            (if (null ds) nil
+              (append (fill-each (cut-to base 2) cs ds nil) (append (fill-each (cut-to base 2) cs ds t) (if (null (cdr ds)) nil (append (fill-each (cut-to base 2) cs rs nil) (fill-each (cut-to base 2) cs rs t)))))))))))
+
+  ;; Each tuple in ts with the components that ds asks for in place, one more for a number when up.
+  (def- fill-each ((ts (list any)) (cs (list any)) (ds (list any)) (up bool)) -> (list any)
+    (if (null ts) nil (cons (cons 'tup (fill (cdr (car ts)) cs ds up 0 nil)) (fill-each (cdr ts) cs ds up))))
+
+  ;; Components xs from position i on, with the first value that ds gives a position in place of the old one.
+  (def- fill ((xs (list any)) (cs (list any)) (ds (list any)) (up bool) (i i64) (acc (list any))) -> (list any)
+    (if (null xs)
+      (reverse acc)
+      (let* ((d (assoc-at i ds)) (num (not (null (member (car cs) '("Nat" "Int")))))
+             (x (cond ((null d) (car xs)) ((and up num) (list 'op "+" (cdr d) "1")) (t (cdr d)))))
+        (fill (cdr xs) (cdr cs) ds up (fx+ i 1) (cons x acc)))))
+
+  ;; First pair of ds whose position is i, or nil.
+  (def- assoc-at ((i i64) (ds (list any))) -> any
+    (cond ((null ds) nil) ((= (car (car ds)) i) (car ds)) (t (assoc-at i (cdr ds)))))
+
+  ;; Pairs (position . value) for each relation of b between a component of the tuple v, whose types are cs, and a term
+  ;; that mentions neither v nor one of the inner variables ws, before acc. The value makes the relation true.
+  (def- component-rivals ((v str) (cs (list any)) (b any) (ws any) (acc (list any))) -> (list any)
+    (if (not (pairp b)) acc
+      (let* ((op (eq (kind b) 'op)) (i (if op (position-of v (nth 2 b) (len cs)) -1)) (j (if op (position-of v (nth 3 b) (len cs)) -1)))
+        (cond
+          ((and (fx>= i 0) (free-of-p (nth 3 b) v ws)) (cons (cons i (wanted (cadr b) (nth 3 b))) acc))
+          ((and (fx>= j 0) (free-of-p (nth 2 b) v ws)) (cons (cons j (wanted (mirrored (cadr b)) (nth 2 b))) acc))
+          ((not (null (member (car b) '(all ex lam)))) (component-rivals v cs (nth 3 b) (cons (cadr b) ws) (component-rivals v cs (nth 2 b) ws acc)))
+          ((not (null (member (car b) '(match fn let)))) acc)
+          (t (component-rivals-in v cs (cdr b) ws acc))))))
+
+  ;; The same for every element of xs.
+  (def- component-rivals-in ((v str) (cs (list any)) (xs any) (ws any) (acc (list any))) -> (list any)
+    (if (pairp xs) (component-rivals-in v cs (cdr xs) ws (component-rivals v cs (car xs) ws acc)) acc))
+
+  ;; A value x with `x op e`, when e itself or e + 1 is one.
+  (def- wanted ((op str) (e any)) -> any
+    (if (or (equal op ">") (equal op "/=") (equal op "!=")) (list 'op "+" e "1") e))
+
+  ;; Position of the component that x reads from the tuple v of n components, such as 2 for `v.2.2.1`, or -1.
+  (def- position-of ((v str) (x any) (n i64)) -> i64
+    (let ((fs (field-path v x nil))) (if (null fs) -1 (walk-path fs 0 n))))
+
+  ;; Fields that x reads from v in order, after fs, or nil when x is anything else.
+  (def- field-path ((v str) (x any) (fs (list str))) -> (list str)
+    (cond
+      ((stringp x) (cond ((equal x v) fs) ((and (s/starts-with x v) (equal (lt/head-of x) v)) (append (cdr (s/split-char x 46)) fs)) (t nil)))
+      ((eq (kind x) 'proj) (field-path v (cadr x) (cons (nth 2 x) fs)))
+      ((eq (kind x) 'the) (field-path v (cadr x) fs))
+      (t nil)))
+
+  ;; Position reached by the fields fs from position i of n: every second half but the last is a tuple again.
+  (def- walk-path ((fs (list str)) (i i64) (n i64)) -> i64
+    (let ((k (field-index (car fs))) (end (null (cdr fs))))
+      (cond ((and (fx= k 1) end (fx< i (fx- n 1))) i) ((not (fx= k 2)) -1) ((not end) (if (fx< i (fx- n 2)) (walk-path (cdr fs) (fx+ i 1) n) -1)) ((fx= i (fx- n 2)) (fx+ i 1)) (t -1))))
+
+  ;; Node h with each element of xs as its last child.
+  (def- under-each ((h (list any)) (xs (list any))) -> (list any)
+    (if (null xs) nil (cons (append h (list (car xs))) (under-each h (cdr xs)))))
+
+  ;; Numbers worth trying as a witness for v in b, before acc: every e that a relation compares v with, and e + 1. A side that
+  ;; mentions one of the inner variables ws is none.
+  (def- rivals ((v str) (ty any) (b any) (ws any) (acc (list any))) -> (list any)
+    (let ((e (cond ((not (eq (kind b) 'op)) nil) ((equal (nth 2 b) v) (nth 3 b)) ((equal (nth 3 b) v) (nth 2 b)) (t nil))))
+      (cond
+        ((or (not (pairp b)) (null (member ty '("Nat" "Int")))) acc)
+        ((and e (free-of-p e v ws)) (cons e (cons (list 'op "+" e "1") acc)))
+        ((not (null (member (car b) '(all ex lam)))) (rivals v ty (nth 3 b) (cons (cadr b) ws) (rivals v ty (nth 2 b) ws acc)))
+        ((not (null (member (car b) '(match fn let)))) acc)
+        (t (rivals-in v ty (cdr b) ws acc)))))
+
+  ;; The same for every element of xs.
+  (def- rivals-in ((v str) (ty any) (xs any) (ws any) (acc (list any))) -> (list any)
+    (if (pairp xs) (rivals-in v ty (cdr xs) ws (rivals v ty (car xs) ws acc)) acc))
+
+  ;; First n elements of xs.
+  (def- cut-to ((xs (list any)) (n i64)) -> (list any) (car (cut xs n nil)))
+
+  ;; Number of `exists` in x, on top of n.
+  (def- count-ex ((x any) (n i64)) -> i64
+    (cond ((not (pairp x)) n) (t (count-ex (cdr x) (count-ex (car x) (if (eq (car x) 'ex) (fx+ n 1) n))))))
+
+  ;; True iff b is provable by syntax for one of the values vs of v.
+  (def- sampled-p ((vs (list any)) (v str) (b any) (cx any)) -> bool
+    (and (pairp vs) (or (eq (truth (red (subst b v (car vs)) 100) nil cx) 'yes) (sampled-p (cdr vs) v b cx))))
+
+  ;; The term e of a conjunct `v = e` or `e = v` of b, also below further `exists`, in a one-element list, or nil.
+  (def- one-point ((v str) (b any)) -> any
+    (cond
+      ((eq (kind b) 'ex)
+       (let ((e (one-point v (nth 3 b)))) (if (or (null e) (binder-in-p (cadr b) (car e))) nil e)))
+      ((not (eq (kind b) 'op)) nil)
+      ((equal (cadr b) "/\\") (or (one-point v (nth 2 b)) (one-point v (nth 3 b))))
+      ((not (equal (cadr b) "=")) nil)
+      ((and (equal (nth 2 b) v) (not (occurs-p v (nth 3 b)))) (list (nth 3 b)))
+      ((and (equal (nth 3 b) v) (not (occurs-p v (nth 2 b)))) (list (nth 2 b)))
+      (t nil)))
+
+  ;; Verdict of a conjunction.
+  (def- truth-and ((a sym) (b sym)) -> sym
+    (cond ((or (eq a 'no) (eq b 'no)) 'no) ((and (empty-p a) (empty-p b)) (if (and (eq a 'yes) (eq b 'yes)) 'yes 'shut)) (t 'unk)))
+
+  ;; Verdict of a disjunction.
+  (def- truth-or ((a sym) (b sym)) -> sym
+    (cond ((or (eq a 'yes) (eq b 'yes)) 'yes) ((and (eq a 'no) (eq b 'no)) 'no) ((or (empty-p a) (empty-p b)) 'shut) (t 'unk)))
+
+  ;; Disjuncts of x.
+  (def- disjuncts ((x any) (acc (list any))) -> (list any)
+    (if (and (eq (kind x) 'op) (not (null (member (cadr x) '("\\/" "||"))))) (disjuncts (nth 2 x) (disjuncts (nth 3 x) acc)) (cons x acc)))
+
+  ;; True iff op builds a value or a type, not a proposition.
+  (def- value-op-p ((op str)) -> bool
+    (not (null (member op '("><" "+" "-" "*" "/" "%" "^" "++" "::" "<<<" ">>>" "&&&" "|||" "^^^" "|o" "<$>" "<*>" ">>=")))))
+
+  ;; Verdict of the infix proposition `a op b`.
+  (def- truth-op ((op str) (a any) (b any) (hyps (list any)) (cx any)) -> sym
+    (cond
+      ((or (equal op "/\\") (equal op "&&")) (truth-and (truth a hyps cx) (truth b hyps cx)))
+      ((and (equal op "><") (or (eq (truth a nil cx) 'no) (eq (truth b nil cx) 'no))) 'no)
+      ((or (equal op "\\/") (equal op "||"))
+       (let ((u (truth a hyps cx)) (v (truth b hyps cx)))
+         (if (clash-any-p (disjuncts a (disjuncts b nil)) nil) 'yes (truth-or u v))))
+      ((equal op "<->")
+       (let ((u (truth a nil cx)) (v (truth b nil cx)))
+         (cond ((or (and (equal a b) (not (at cx 2))) (and (eq u v) (or (eq u 'yes) (eq u 'no)))) 'yes) ((eq u 'yes) v) ((eq v 'yes) u)
+               ((or (and (eq u 'no) (equal (negated a) b)) (and (empty-p u) (empty-p v))) 'shut) (t 'unk))))
+      ((at cx 2) 'unk)
+      ((or (equal op "/=") (equal op "!=")) (opposite (truth-eq a b cx)))
+      ((or (equal op "=") (equal op "==")) (truth-eq a b cx))
+      ((equal op ">") (truth-less b a nil cx))
+      ((equal op ">=") (truth-less b a t cx))
+      ((equal op "<") (truth-less a b nil cx))
+      ((equal op "<=") (truth-less a b t cx))
+      ((and (or (equal op "|dvd") (equal op "|sub")) (equal a b)) 'yes)
+      ((equal op (s/hex-to-bytes "e28888")) (truth-member a (bare b) (closed-p b)))
+      ((equal op (s/hex-to-bytes "e28889")) (opposite (truth-member a (bare b) (closed-p b))))
+      ((and (closed-p a) (closed-p b)) (if (value-op-p op) 'type 'shut))
+      (t 'unk)))
+
+  ;; Verdict of `a in xs` for a list: nothing is in an empty one, and a literal has its own elements.
+  (def- truth-member ((a any) (xs any) (closed bool)) -> sym
+    (cond
+      ((and (eq (kind xs) 'list) (null (cdr xs))) 'no)
+      ((equal xs (s/hex-to-bytes "e28885")) 'no)
+      ((and (eq (kind xs) 'app) (not (null (member (cadr xs) '("List.range" "List.replicate")))) (equal (nth 2 xs) "0")) 'no)
+      ((and (eq (kind xs) 'list) (member a (cdr xs))) 'yes)
+      ((and closed (closed-p a)) 'shut)
+      (t 'unk)))
+
+  ;; Verdict of `a = b` for two terms that both show a constructor, tuple or list, or nil when they do not. Different
+  ;; constructors are never equal, and equal ones are when their arguments are.
+  (def- truth-shapes ((a any) (b any) (cx any)) -> any
+    (let* ((c (as-ctor a)) (d (as-ctor b)) (fam (if (and c d) (family (car c)) 0)) (ka (kind a)) (kb (kind b)))
+      (cond
+        ((and (fx> fam 0) (fx= fam (family (car d))))
+         (if (equal (car c) (car d)) (truth-each (cdr c) (cdr d) cx) 'no))
+        ((and (eq ka 'list) (eq kb 'list)) (if (fx= (len a) (len b)) (truth-each (cdr a) (cdr b) cx) 'no))
+        ((and (or (eq ka 'tup) (eq ka 'anon)) (or (eq kb 'tup) (eq kb 'anon)) (fx= (len a) (len b))) (truth-each (cdr a) (cdr b) cx))
+        ((or (and (equal a (list 'list)) (eq kb 'op) (equal (cadr b) "::")) (and (equal b (list 'list)) (eq ka 'op) (equal (cadr a) "::"))) 'no)
+        (t nil))))
+
+  ;; Verdict of all equations between xs and ys.
+  (def- truth-each ((xs (list any)) (ys (list any)) (cx any)) -> any
+    (cond
+      ((and (null xs) (null ys)) 'yes)
+      ((or (null xs) (null ys)) nil)
+      (t (truth-and (truth-eq (bare (car xs)) (bare (car ys)) cx) (or (truth-each (cdr xs) (cdr ys) cx) 'unk)))))
+
+  ;; Verdict of `a = b`.
+  (def- truth-eq ((a any) (b any) (cx any)) -> sym
+    (let* ((x (value-of a)) (y (value-of b)) (same (equal a b)) (sh (if (or same x y) nil (truth-shapes (bare a) (bare b) cx))))
+      (cond
+        (same 'yes)
+        ((and x y) (if (= x y) 'yes 'no))
+        ((or (equal b "True") (equal b "true")) (sure (truth a nil cx) (closed-p a)))
+        ((or (equal b "False") (equal b "false")) (opposite (sure (truth a nil cx) (closed-p a))))
+        ((and (stringp a) (stringp b) (literal-p a) (literal-p b)) 'no)
+        ((or (eq sh 'yes) (eq sh 'no)) sh)
+        ((and (at cx 0) (or (at-least-p (margin a b cx) 1) (at-least-p (margin b a cx) 1))) 'no)
+        ((and (closed-p a) (closed-p b)) 'shut)
+        (t 'unk))))
+
+  ;; Keep a decided verdict; otherwise only closedness is known.
+  (def- sure ((v sym) (closed bool)) -> sym
+    (cond ((or (eq v 'yes) (eq v 'no)) v) (closed 'shut) (t 'unk)))
+
+  ;; Terms of a sum without the ones it shares with other, and the difference of their constants: (number . terms).
+  (def- surplus ((a any) (b any)) -> any
+    (let* ((x (fold-nums "+" (chain "+" a nil) 0 nil)) (y (fold-nums "+" (chain "+" b nil) 0 nil))) (cons (- (car x) (car y)) (without-each (cdr x) (cdr y)))))
+
+  ;; Elements of xs left after removing each element of ys once.
+  (def- without-each ((xs (list any)) (ys (list any))) -> (list any)
+    (cond ((null ys) xs) ((member (car ys) xs) (without-each (without-first (car ys) xs) (cdr ys))) (t (without-each xs (cdr ys)))))
+
+  ;; xs without its first y.
+  (def- without-first ((y any) (xs (list any))) -> (list any)
+    (cond ((null xs) nil) ((equal (car xs) y) (cdr xs)) (t (cons (car xs) (without-first y (cdr xs))))))
+
+  ;; The constant c when a - b is c plus natural variables of cx, so that a - b is at least c; else nil.
+  (def- margin ((a any) (b any) (cx any)) -> any
+    (let ((x (surplus a b))) (if (and (null (cdr (surplus b a))) (all-nat-p (cdr x) (at cx 1))) (car x) nil)))
+
+  ;; True iff every term is a variable of type Nat.
+  (def- all-nat-p ((xs (list any)) (nats (map str bool))) -> bool
+    (or (null xs) (and (stringp (car xs)) (has nats (car xs)) (all-nat-p (cdr xs) nats))))
+
+  ;; True iff the number or nil m is at least k.
+  (def- at-least-p ((m any) (k int)) -> bool (and m (>= m k)))
+
+  ;; Verdict of `a < b`, or `a <= b` when weak.
+  (def- truth-less ((a any) (b any) (weak bool) (cx any)) -> sym
+    (let ((x (value-of a)) (y (value-of b)))
+      (cond
+        ((equal a b) (if weak 'yes 'no))
+        ((and x y) (if (or (< x y) (and weak (= x y))) 'yes 'no))
+        ((and (at cx 0) (at-least-p (margin b a cx) (if weak 0 1))) 'yes)
+        ((and (at cx 0) (at-least-p (margin a b cx) (if weak 1 0))) 'no)
+        ((and (not weak) (equal b "0") (stringp a) (has (at cx 1) a)) 'no)
+        ((and weak (equal a "0") (stringp b) (has (at cx 1) b)) 'yes)
+        ((and (closed-p a) (closed-p b)) 'shut)
+        (t 'unk))))
+
+  ;; ---- Simplification ----
+
+  ;; Operands of a chain of op, in order.
+  (def- chain ((op str) (x any) (acc (list any))) -> (list any)
+    (if (and (eq (kind x) 'op) (equal (cadr x) op)) (chain op (nth 2 x) (chain op (nth 3 x) acc)) (cons x acc)))
+
+  ;; Rebuild a chain, or unit when it is empty.
+  (def- unchain ((op str) (xs (list any)) (unit str)) -> any
+    (cond ((null xs) unit) ((null (cdr xs)) (car xs)) (t (list 'op op (car xs) (unchain op (cdr xs) unit)))))
+
+  ;; Fold the numerals of a sum or product into one and keep the other operands: (number . operands).
+  (def- fold-nums ((op str) (xs (list any)) (n int) (acc (list any))) -> any
+    (if (null xs)
+      (cons n acc)
+      (let ((v (value-of (car xs))))
+        (if (null v) (fold-nums op (cdr xs) n (cons (car xs) acc)) (fold-nums op (cdr xs) (if (equal op "+") (+ n v) (* n v)) acc)))))
+
+  ;; Order terms by their printed form.
+  (def- sort-terms ((xs (list any))) -> (list any)
+    (let ((m (key-terms xs (map)))) (terms-of (s/sort-strings (map-keys m)) m nil)))
+
+  ;; Printed form -> copies of the term.
+  (def- key-terms ((xs (list any)) (m (map str any))) -> (map str any)
+    (if (null xs) m (let ((k (str (car xs)))) (key-terms (cdr xs) (put m k (cons (car xs) (if (has m k) (get m k) nil)))))))
+
+  ;; Terms of sorted keys.
+  (def- terms-of ((ks (list str)) (m (map str any)) (acc (list any))) -> (list any)
+    (if (null ks) (reverse acc) (terms-of (cdr ks) m (append (get m (car ks)) acc))))
+
+  ;; Sum or product in canonical order, with units dropped and a zero factor absorbing the product.
+  (def- simp-chain ((op str) (x any)) -> any
+    (let* ((sum (equal op "+")) (f (fold-nums op (chain op x nil) (if sum 0 1) nil)) (n (car f)) (ys (sort-terms (cdr f))))
+      (cond
+        ((and (not sum) (= n 0)) "0")
+        ((= n (if sum 0 1)) (unchain op ys (if sum "0" "1")))
+        (t (unchain op (append ys (list (str n))) "0")))))
+
+  ;; Arithmetic node with simplified operands.
+  (def- simp-arith ((op str) (a any) (b any)) -> any
+    (let ((x (list 'op op a b)))
+      (cond
+        ((or (equal op "+") (equal op "*")) (simp-chain op x))
+        ((value-of x) (str (value-of x)))
+        ((or (equal op "-") (equal op "^^^")) (cond ((equal b "0") a) ((equal a b) "0") ((and (equal op "^^^") (equal a "0")) b) (t x)))
+        ((and (equal op "/") (equal b "1")) a)
+        ((and (equal op "%") (equal b "1")) "0")
+        ((and (not (null (member op '("/" "%" "<<<" ">>>" "&&&")))) (equal a "0")) "0")
+        ((and (not (null (member op '("<<<" ">>>")))) (equal b "0")) a)
+        ((and (equal op "&&&") (equal b "0")) "0")
+        ((and (equal op "|||") (equal a "0")) b)
+        ((and (equal op "|||") (equal b "0")) a)
+        ((and (not (null (member op '("&&&" "|||")))) (equal a b)) a)
+        ((and (equal op "^") (equal b "0")) "1")
+        ((and (equal op "^") (equal b "1")) a)
+        ((and (equal op "^") (equal a "1")) "1")
+        ((and (equal op "++") (equal b (list 'list))) a)
+        ((and (equal op "++") (equal a (list 'list))) b)
+        (t x))))
+
+  ;; Relation with simplified sides, oriented so that both spellings of the same fact are equal.
+  (def- simp-rel ((op str) (a any) (b any)) -> any
+    (cond
+      ((or (equal op "=") (equal op "==")) (if (string<=-p (str a) (str b)) (list 'op "=" a b) (list 'op "=" b a)))
+      ((or (equal op "/=") (equal op "!=")) (list 'not (simp-rel "=" a b)))
+      ((equal op ">") (list 'op "<" b a))
+      ((equal op ">=") (list 'op "<=" b a))
+      (t (list 'op op a b))))
+
+  ;; Byte order of two strings.
+  (def- string<=-p ((a str) (b str)) -> bool
+    (equal (car (s/sort-strings (list a b))) a))
+
+  ;; Propositional node without the parts that are true or false by syntax, so a name inside them earns nothing.
+  (def- simp-prop ((op str) (a any) (b any)) -> any
+    (let ((u (truth a nil (judge t))) (v (truth b nil (judge t))))
+      (cond
+        ((not (null (member op '("/\\" "&&")))) (cond ((empty-p u) b) ((empty-p v) a) (t (list 'op "/\\" a b))))
+        ((not (null (member op '("\\/" "||")))) (cond ((eq u 'no) b) ((eq v 'no) a) (t (list 'op "\\/" a b))))
+        ((eq u 'yes) b)
+        ((eq v 'yes) a)
+        (t (list 'op "<->" a b)))))
+
+  ;; Simplify every element.
+  (def- simp-all ((xs any)) -> any
+    (cond ((pairp xs) (cons (simp (car xs)) (simp-all (cdr xs)))) (t xs)))
+
+  ;; Simplify a reduced term bottom-up: arithmetic identities, relation direction, settled connectives and ascriptions.
+  (def simp ((x any)) -> any
+    (let ((k (kind x)))
+      (cond
+        ((null k) x)
+        ((eq k 'the) (simp (cadr x)))
+        ((eq k 'op)
+         (let ((op (cadr x)) (a (simp (nth 2 x))) (b (simp (nth 3 x))))
+           (cond
+             ((not (null (member op '("/\\" "&&" "\\/" "||" "<->")))) (simp-prop op a b))
+             ((not (null (member op '("=" "==" "/=" "!=" "<" ">" "<=" ">=")))) (simp-rel op a b))
+             (t (simp-arith op a b)))))
+        ((eq k 'not) (let ((a (simp (cadr x)))) (if (eq (kind a) 'not) (cadr a) (list 'not a))))
+        ((and (eq k 'ex) (stringp (cadr x)) (one-point (cadr x) (nth 3 x)))
+         (let ((y (subst (nth 3 x) (cadr x) (car (one-point (cadr x) (nth 3 x)))))) (if (fits-p y) (simp (red y 100)) (list 'by))))
+        ((or (eq k 'all) (eq k 'ex) (eq k 'lam))
+         (let ((ty (simp (nth 2 x))) (b (simp (nth 3 x))))
+           (cond
+             ((and (eq k 'all) (eq (truth ty nil (judge t)) 'yes)) b)
+             ((and (eq k 'ex) (stringp (cadr x)) (not (equal (cadr x) "_"))) (simp-ex (cadr x) ty b))
+             (t (list k (cadr x) ty b)))))
+        ((not (null (member k '(loc opq fnd)))) x)
+        ((eq k 'match)
+         (let* ((ds (simp-all (cadr x))) (hit (pick-arm ds (nth 2 x))) (arms (if hit nil (simp-arms (nth 2 x)))))
+           (cond
+             (hit (simp (red (car hit) 100)))
+             ((and (pairp arms) (same-arms-p arms (nth 2 (car arms)))) (nth 2 (car arms)))
+             (t (list 'match ds arms)))))
+        ((eq k 'fn) (list 'fn (simp-arms (cadr x))))
+        ((eq k 'ite)
+         (let* ((c (simp (cadr x))) (v (truth c nil (judge nil))) (a (if (eq v 'no) nil (simp (nth 2 x)))) (b (if (eq v 'yes) nil (simp (nth 3 x)))))
+           (cond ((or (eq v 'yes) (equal a b)) a) ((eq v 'no) b) (t (list 'ite c a b)))))
+        ((eq k 'proj) (let ((y (cadr x))) (red-proj (if (eq (kind y) 'the) (list 'the (simp (cadr y)) (nth 2 y)) (simp y)) (nth 2 x))))
+        ((eq k 'named) (list 'named (cadr x) (simp (nth 2 x))))
+        (t (cons k (simp-all (cdr x)))))))
+
+  ;; `exists v : ty, b` with the conjuncts of b that do not mention v in front of it, so a witness that settles the others
+  ;; cannot lend them credit.
+  (def- simp-ex ((v str) (ty any) (b any)) -> any
+    (let* ((cs (chain "/\\" b nil)) (own (mentioning v cs t)) (free (mentioning v cs nil)))
+      (cond
+        ((null free) (list 'ex v ty b))
+        ((null own) (if (inhabited-p ty) b (list 'ex v ty b)))
+        (t (simp-prop "/\\" (unchain "/\\" free "True") (list 'ex v ty (unchain "/\\" own "True")))))))
+
+  ;; Elements of xs that mention v (want) or do not.
+  (def- mentioning ((v str) (xs (list any)) (want bool)) -> (list any)
+    (cond ((null xs) nil) ((eq (occurs-p v (car xs)) want) (cons (car xs) (mentioning v (cdr xs) want))) (t (mentioning v (cdr xs) want))))
+
+  ;; Simplify the bodies of match arms.
+  (def- simp-arms ((arms (list any))) -> (list any)
+    (if (null arms) nil (cons (list (caar arms) (cadr (car arms)) (simp (nth 2 (car arms)))) (simp-arms (cdr arms)))))
+
+  ;; ---- Dependence ----
+
+  ;; Union of two sets.
+  (def union ((ks (list str)) (m (map str bool))) -> (map str bool)
+    (if (null ks) m (union (cdr ks) (put m (car ks) t))))
+
+  ;; Keys of ks that are in m, as a set.
+  (def- meet ((ks (list str)) (m (map str bool)) (acc (map str bool))) -> (map str bool)
+    (if (null ks) acc (meet (cdr ks) m (if (has m (car ks)) (put acc (car ks) t) acc))))
+
+  ;; Sets of names in every element.
+  (def- live-all ((xs any) (dead (map str bool)) (strict bool) (acc (map str bool))) -> (map str bool)
+    (if (pairp xs) (live-all (cdr xs) dead strict (union (map-keys (live (car xs) dead strict)) acc)) acc))
+
+  ;; True iff some key of ks is a variable or a non-core name in m.
+  (def meets-p ((ks (list str)) (m (map str bool))) -> bool
+    (and (pairp ks) (or (and (has m (car ks)) (or (lt/bound-p (car ks)) (not (core-p (car ks))))) (meets-p (cdr ks) m))))
+
+  ;; Library functions that can ignore part of a literal argument, such as `List.headD [n, x] 0`, or that say nothing about
+  ;; it, such as `List.Nodup [x]`.
+  (def- may-drop-p ((nm str)) -> bool
+    (not (null (member nm '("elimM" "getD" "getD?" "headD" "getLastD" "head" "head!" "head?" "tail" "tail!" "tailD" "getLast"
+                            "getLast!" "getLast?" "get" "get!" "get?" "getElem" "getElem!" "getElem?" "take" "drop" "takeWhile" "dropWhile" "filter" "filterMap"
+                            "foldl" "foldr" "foldlM" "find?" "map" "bind" "all" "any" "zip" "length" "size" "isSome" "isNone" "isEmpty" "contains"
+                            "dropLast" "set" "erase" "pop" "extract" "lookup" "count" "countP" "elem" "intercalate" "isPrefixOf" "isSuffixOf" "zipWith" "flatMap"
+                            "mapM" "repeat" "fold" "insert" "merge" "prod" "Mem" "Perm" "Pairwise" "Nodup" "Sublist" "IsPrefix" "IsSuffix")))))
+
+  ;; True iff some argument is built by a constructor in plain sight. Arithmetic on constants is no constructor.
+  (def- any-built-p ((xs (list any))) -> bool
+    (and (pairp xs)
+         (or (not (null (member (kind (car xs)) '(list tup anon struct))))
+             (and (ctor-headed-p (car xs)) (not (value-of (car xs))) (not (and (eq (kind (car xs)) 'op) (closed-p (car xs)))))
+             (any-built-p (cdr xs)))))
+
+  ;; ---- Credit ----
+  ;; A strict reading starts from nothing: an application, an operator or a field access passes on what its operands
+  ;; mention only when its head is on the lists below or the caller vouches for it. Everything else, such as `by`, a
+  ;; recursor, a class method, a constructor or function from elsewhere and a variable, earns nothing by default. The
+  ;; caller vouches through keys of the map dead: `+f` for the name f, `.f` for the field f, `!f` against a field or
+  ;; `.f` constructor that a local declaration defines, and `?text` for a node it accepts as it is.
+
+  ;; Operators whose value depends on both operands.
+  (def- op-listed-p ((op str)) -> bool
+    (or (value-op-p op)
+        (not (null (member op '("=" "/=" "==" "!=" "<" ">" "<=" ">=" "/\\" "\\/" "&&" "||" "<->" "|dvd" "|sub"))))
+        (equal op (s/hex-to-bytes "e28888")) (equal op (s/hex-to-bytes "e28889"))))
+
+  ;; True iff the operands xs of op earn credit. An operator that builds a value never takes a proposition in Lean's core,
+  ;; so one that does comes from an instance nobody here has read.
+  (def- op-credits-p ((op str) (xs (list any))) -> bool
+    (and (op-listed-p op) (null (member op '("|o" "<$>" "<*>" ">>="))) (or (not (value-op-p op)) (not (any-prop-p xs)))))
+
+  ;; True iff some element is a proposition by its shape.
+  (def- any-prop-p ((xs (list any))) -> bool
+    (and (pairp xs) (or (prop-shaped-p (car xs)) (any-prop-p (cdr xs)))))
+
+  ;; True iff x is a relation, connective or quantifier over one, or holds one directly inside a type former.
+  (def- prop-shaped-p ((x any)) -> bool
+    (cond
+      ((stringp x) (or (equal x "True") (equal x "False")))
+      ((eq (kind x) 'op) (or (not (value-op-p (cadr x))) (any-prop-p (cddr x))))
+      ((eq (kind x) 'all) (prop-shaped-p (nth 3 x)))
+      ((eq (kind x) 'app) (and (type-former-p (cadr x)) (any-prop-p (cddr x))))
+      (t (not (null (member (kind x) '(not ex)))))))
+
+  ;; Core types that are built from other types or from numbers.
+  (def- type-former-p ((h any)) -> bool
+    (and (stringp h) (not (null (member h '("List" "Array" "Option" "Prod" "Sum" "Except" "Vector" "Fin" "BitVec"))))))
+
+  ;; Members of core types whose value depends on every argument.
+  (def- member-listed-p ((m str)) -> bool
+    (not (null (member m
+      '("add" "sub" "mul" "div" "mod" "pow" "succ" "pred" "min" "max" "gcd" "lcm" "log2" "land" "lor" "xor" "shiftLeft" "shiftRight" "testBit" "natAbs"
+        "neg" "not" "and" "or" "fdiv" "fmod" "ediv" "emod" "tdiv" "tmod" "lt" "le" "beq" "ble" "blt" "slt" "sle" "ult" "ule" "udiv" "umod" "sdiv" "srem"
+        "toNat" "ofNat" "toInt" "ofInt" "toBitVec" "ofBitVec" "ofUInt64" "toUInt8" "toUInt16" "toUInt32" "toUInt64" "toInt64" "toFin" "val" "isLt"
+        "signExtend" "zeroExtend" "setWidth" "truncate" "allOnes" "sshiftRight" "ushiftRight" "rotateLeft" "rotateRight" "extractLsb" "extractLsb'"
+        "getLsbD" "getMsbD" "msb" "append" "reverse" "length" "size" "sum" "prod" "flatten" "flatMap" "map" "mapM" "filter" "filterMap" "find?"
+        "foldl" "foldr" "foldlM" "all" "any" "take" "drop" "takeWhile" "dropWhile" "dropLast" "zip" "zipWith" "merge" "count" "countP" "contains" "elem"
+        "insert" "erase" "set" "push" "pop" "extract" "lookup" "replicate" "range" "range'" "finRange" "ofFn" "ofList" "toList" "toArray" "mk" "repeat" "fold"
+        "bind" "getD" "headD" "getLastD" "head" "head!" "head?" "tail" "tail!" "tail?" "getLast" "getLast!" "getLast?" "get" "get!" "get?" "isSome" "isNone"
+        "isEmpty" "isPrefixOf" "isSuffixOf" "intercalate" "toUTF8" "data" "bytes" "Mem" "Perm" "Pairwise" "Nodup" "Sublist" "IsPrefix" "IsSuffix" "some")))))
+
+  ;; True iff every argument of the core function h can change its value.
+  (def- head-listed-p ((h str)) -> bool
+    (let ((o (lt/head-of h)))
+      (or (type-former-p h)
+          (not (null (member h '("max" "min" "decide" "some" "Not" "And" "Or" "Iff" "Eq" "Ne" "HEq" "not" "and" "or" "xor" "~~~" "Membership.mem" "OfNat.ofNat"
+                                 "Prod.mk" "Sum.inl" "Sum.inr" "Except.ok" "Except.error" "Prod.fst" "Prod.snd" "Decidable.decide" "Function.Injective"
+                                 "Function.Surjective" "toString"))))
+          (and (not (equal o h)) (member-listed-p (sub h (fx+ (len o) 1) (len h)))
+               (not (null (member o '("Nat" "Int" "Bool" "Fin" "BitVec" "UInt8" "UInt16" "UInt32" "UInt64" "USize" "Int8" "Int16" "Int32" "Int64" "ISize"
+                                      "List" "Array" "Vector" "ByteArray" "Option" "String" "Char"))))))))
+
+  ;; True iff nm, or the core type it is a member of, belongs to Lean itself, or it is a recursor. Only the lists above
+  ;; can vouch for such a name.
+  (def library-p ((nm str)) -> bool
+    (or (not (null (member (lt/head-of nm) (core-names))))
+        (not (null (member (lt/last-part nm) '("rec" "recOn" "casesOn" "brecOn" "binductionOn" "ndrec" "ndrecOn" "below" "noConfusion" "recAux"))))))
+
+  ;; True iff reading the field f of a value depends on that value.
+  (def field-credits-p ((f str) (dead (map str bool))) -> bool
+    (cond
+      ((has dead f) nil)
+      ((has dead (cat "." f)) t)
+      ((and (fx> (len f) 0) (fx>= (byte f 0) 48) (fx<= (byte f 0) 57)) t)
+      ((has dead (cat "!" f)) nil)
+      (t (or (member-listed-p f) (fx> (field-index f) 0)))))
+
+  ;; True iff every field after the first component of the dotted name nm does.
+  (def- path-credits-p ((nm str) (dead (map str bool))) -> bool (fields-credit-p (cdr (s/split-char nm 46)) dead))
+
+  ;; True iff every field in fs passes credit on.
+  (def- fields-credit-p ((fs (list str)) (dead (map str bool))) -> bool
+    (or (null fs) (and (field-credits-p (car fs) dead) (fields-credit-p (cdr fs) dead))))
+
+  ;; True iff the call of f with arguments xs passes on what they mention.
+  (def- call-credits-p ((f any) (xs (list any)) (dead (map str bool))) -> bool
+    (let* ((h (if (eq (kind f) 'explicit) (cadr f) f)) (m (cond ((stringp h) (lt/last-part h)) ((eq (kind h) 'proj) (nth 2 h)) (t ""))))
+      (cond
+        ((or (field-call-p h) (over-applied-p m xs (fx- (len xs) (if (and (stringp h) (not (lt/bound-p h))) 1 0)))) nil)
+        ((eq (kind h) 'loc) (has dead (cat "+" (cadr h))))
+        ((and (stringp h) (not (lt/bound-p h)) (has dead (cat "+" h))) (not (dead-method-p h dead)))
+        ((or (any-named-p xs) (and (may-drop-p m) (any-built-p (if (stringp h) xs (cons (cadr h) xs)))) (idle-function-p xs) (blind-step-p m xs) (zero-width-p m xs)) nil)
+        ((stringp h)
+         (cond
+           ((lt/bound-p h) (and (s/contains h ".") (path-credits-p h dead)))
+           ((s/starts-with h ".") (and (not (has dead (cat "!" m))) (or (equal m "mk") (fx> (family m) 0))))
+           (t (and (head-listed-p h) (not (dead-method-p h dead)) (not (and (type-former-p h) (any-prop-p xs)))))))
+        ((eq (kind h) 'proj) (field-credits-p m dead))
+        (t nil))))
+
+  ;; True iff the head h of a call is a component of a value, such as `p.1` or `p.val`. That is a function nobody here has
+  ;; read, like a variable, and may ignore what it is applied to.
+  (def- field-call-p ((h any)) -> bool
+    (let ((f (cond ((eq (kind h) 'proj) (nth 2 h)) ((and (stringp h) (lt/bound-p h) (s/contains h ".")) (lt/last-part h)) (t ""))))
+      (and (not (equal f "")) (or (fx> (field-index f) 0) (not (ls/ident-tok-p f))))))
+
+  ;; True iff a method m that gives back something its receiver holds gets more than its own arguments among the n in xs, or a
+  ;; proposition in place of an index. The rest goes to that element, which is then a function nobody here has read.
+  (def- over-applied-p ((m str) (xs (list any)) (n i64)) -> bool
+    (let ((own (cond
+                 ((not (null (member m '("head!" "head?" "getLast!" "getLast?")))) 0)
+                 ((not (null (member m '("head" "getLast" "headD" "getLastD" "get" "get!" "get?")))) 1)
+                 ((not (null (member m '("getD" "foldl" "foldr" "fold" "repeat")))) 2)
+                 (t 99))))
+      (or (fx> n own) (and (not (null (member m '("get" "get!" "get?")))) (any-prop-p xs)))))
+
+  ;; True iff some argument is still passed by name, so nobody seated it.
+  (def- any-named-p ((xs (list any))) -> bool
+    (and (pairp xs) (or (eq (kind (car xs)) 'named) (any-named-p (cdr xs)))))
+
+  ;; True iff some argument is a function that ignores a parameter, such as the step of `foldl (fun a _ => a) n xs`.
+  (def- idle-function-p ((xs (list any))) -> bool
+    (and (pairp xs) (or (idle-lambda-p (car xs)) (idle-function-p (cdr xs)))))
+
+  ;; True iff the function x ignores one of its parameters, takes one from an empty type, so nobody can call it, or gives a
+  ;; proposition that is settled for every argument.
+  (def- idle-lambda-p ((x any)) -> bool
+    (and (eq (kind x) 'lam)
+         (or (not (binder-in-p (cadr x) (nth 3 x))) (eq (truth (nth 2 x) nil (judge nil)) 'no) (idle-lambda-p (nth 3 x))
+             (not (null (member (truth (nth 3 x) nil (judge t)) '(yes no)))))))
+
+  ;; True iff m repeats a step function that is a variable, which may forget the value it starts from.
+  (def- blind-step-p ((m str) (xs (list any))) -> bool
+    (and (or (equal m "repeat") (equal m "fold")) (any-variable-p xs)))
+
+  ;; True iff some element is a variable or a component of one.
+  (def- any-variable-p ((xs (list any))) -> bool
+    (and (pairp xs) (or (and (stringp (car xs)) (lt/bound-p (car xs))) (eq (kind (car xs)) 'proj) (any-variable-p (cdr xs)))))
+
+  ;; True iff m builds something of literal size 0, which holds nothing of its other arguments.
+  (def- zero-width-p ((m str) (xs (list any))) -> bool
+    (if (or (equal m "extractLsb'") (equal m "range'"))
+      (and (pairp xs) (pairp (cdr xs)) (equal (cadr xs) "0"))
+      (and (pairp xs) (equal (car xs) "0")
+           (not (null (member m '("take" "replicate" "setWidth" "zeroExtend" "signExtend" "truncate" "ofNat" "ofInt" "ofFn")))))))
+
+  ;; True iff the dotted name nm may call a local definition that ignores its receiver.
+  (def- dead-method-p ((nm str) (dead (map str bool))) -> bool
+    (and (not (null (map-keys dead))) (s/contains nm ".") (has dead (lt/last-part nm))))
+
+  ;; Names a proposition depends on. A premise or an unused variable counts only when it shares a variable or a name with
+  ;; what follows it: otherwise it says nothing about the conclusion. strict counts only names that no undecided part can
+  ;; make irrelevant: a branch counts what all its sides mention, a call, operator or field what `call-credits-p` and its
+  ;; relatives let through, and unreadable text nothing. dead holds the last name components of local definitions that
+  ;; ignore an argument, next to the keys described under Credit.
+  (def live ((x any) (dead (map str bool)) (strict0 bool)) -> (map str bool)
+    (let* ((k (kind x)) (strict (and strict0 (not (accepted-p k x dead)))))
+      (cond
+        ((stringp x)
+         (cond ((and strict (or (dead-method-p x dead) (and (lt/bound-p x) (not (path-credits-p x dead))))) (map))
+               ((lt/bound-p x) (put (map) (lt/head-of x) t)) ((or (ls/ident-tok-p x) (s/starts-with x ".")) (put (map) x t)) (t (map))))
+        ((or (null k) (eq k 'by)) (map))
+        ((or (eq k 'all) (eq k 'lam) (eq k 'ex))
+         (let ((b (live (nth 3 x) dead strict)) (ty (if (and strict (only-domain-p k (nth 2 x)) (not (has dead (branch-text (nth 2 x))))) (map) (live (nth 2 x) dead strict))))
+           (if (or (binds-live-p (cadr x) b) (and (equal (cadr x) "_") (eq k 'ex)) (and (not (eq k 'lam)) (meets-p (map-keys ty) b)))
+             (union (map-keys ty) b)
+             b)))
+        ((and (eq k 'ite) strict) (meet (map-keys (live (nth 2 x) dead t)) (live (nth 3 x) dead t) (map)))
+        ((eq k 'ite) (live-all (cdr x) dead strict (map)))
+        ((eq k 'match) (if strict (live-match (cadr x) (possible-arms (nth 2 x) nil) dead) (live-all (cadr x) dead nil (live-arms (nth 2 x) dead (map)))))
+        ((eq k 'fn) (if strict (live-match nil (possible-arms (cadr x) nil) dead) (live-arms (cadr x) dead (map))))
+        ((eq k 'proj) (if (and strict (or (ctor-headed-p (cadr x)) (not (field-credits-p (nth 2 x) dead)))) (map) (live (cadr x) dead strict)))
+        ((or (eq k 'named) (eq k 'fnd)) (live (nth 2 x) dead strict))
+        ((or (eq k 'loc) (eq k 'opq)) (put (map) (cadr x) t))
+        ((eq k 'op) (if (and strict (not (op-credits-p (cadr x) (cddr x)))) (map) (live-all (cddr x) dead strict (map))))
+        ((and strict (eq k 'app)) (if (call-credits-p (cadr x) (cddr x) dead) (live-all (cdr x) dead t (map)) (live-head (cadr x))))
+        ((and strict (null (member k '(not neg list tup anon struct explicit the)))) (map))
+        (t (live-all (cdr x) dead strict (map))))))
+
+  ;; True iff the type ty of a function parameter or a witness, which is more than a name, only says where values come
+  ;; from: `exists x : Option (Fin n), p x` may hold whatever n is.
+  (def- only-domain-p ((k sym) (ty any)) -> bool
+    (and (pairp ty) (or (eq k 'lam) (and (eq k 'ex) (or (type-former-p (cadr ty)) (equal (cadr ty) "><"))))))
+
+  ;; What a call whose arguments earn nothing still depends on: the variable or closed proposition at its head.
+  (def- live-head ((f any)) -> (map str bool)
+    (cond ((and (stringp f) (lt/bound-p f)) (put (map) (lt/head-of f) t)) ((eq (kind f) 'opq) (put (map) (cadr f) t)) (t (map))))
+
+  ;; True iff a strict reading of the node x of kind k passes nothing on by itself, so a caller may want to accept it.
+  (def- refused-p ((k any) (x any) (dead (map str bool))) -> bool
+    (cond
+      ((or (eq k 'ite) (eq k 'match)) t)
+      ((not (small-p x 400)) nil)
+      ((eq k 'app) (not (call-credits-p (cadr x) (cddr x) dead)))
+      ((eq k 'op) (not (op-credits-p (cadr x) (cddr x))))
+      ((eq k 'proj) (or (ctor-headed-p (cadr x)) (not (field-credits-p (nth 2 x) dead))))
+      (t nil)))
+
+  ;; True iff x is a refused node whose printed text dead accepts.
+  (def- accepted-p ((k any) (x any) (dead (map str bool))) -> bool
+    (and (has dead "?") (refused-p k x dead) (has dead (branch-text x))))
+
+  ;; Key of a refused node: its text with every name cut to its last component. The caller compares full names.
+  (def- branch-text ((x any)) -> str (cat "?" (lt/untagged (short-names x))))
+
+  ;; Copy of x with free names cut to their last components.
+  (def- short-names ((x any)) -> any
+    (cond
+      ((stringp x) (if (and (ls/ident-tok-p x) (not (lt/bound-p x))) (lt/last-part x) x))
+      ((not (pairp x)) x)
+      ((eq (car x) 'loc) (lt/last-part (cadr x)))
+      (t (cons (short-names (car x)) (short-names (cdr x))))))
+
+  ;; Accept every refused node inside x, and every domain of a function or witness that earns nothing.
+  (def accept-branches ((x any) (dead (map str bool))) -> (map str bool)
+    (if (not (pairp x))
+      dead
+      (let ((m (accept-branches (cdr x) (accept-branches (car x) dead)))) (cond
+          ((refused-p (kind x) x dead) (put (put m "?" t) (branch-text x) t))
+          ((and (not (null (member (kind x) '(ex lam)))) (only-domain-p (kind x) (nth 2 x)) (small-p (nth 2 x) 400)) (put m (branch-text (nth 2 x)) t))
+          (t m)))))
+
+  ;; ---- Free choices ----
+  ;; `exists x, a \/ b` asks for nothing but a witness of a, so b earns nothing when a is only about x and Lean's core:
+  ;; nobody here can tell whether some x satisfies `x * x = 49`. The same goes for `exists x, a -> b`, for a biconditional
+  ;; and for the dual reading below a negation. pol is 1 where a proposition is asserted and -1 where it is assumed. The
+  ;; state st is #(ws us dead cx fuel): ws holds the variables a proof may choose. us lists those as `!v` and the numbers
+  ;; a proof has to deal with as `v`, or `?v` when the type is not written, the innermost first. dead and cx are the ones of `live` and `truth`, and fuel is halved below each biconditional.
+
+  ;; State st with other variables and another context.
+  (def- under ((st (vec any)) (ws (list str)) (us (list str)) (cx any)) -> (vec any) (vec ws us (at st 2) cx (at st 4)))
+
+  ;; Names bound by v, a name or a pattern, before vs.
+  (def- names-of ((v any) (vs (list str))) -> (list str)
+    (cond ((not (stringp v)) (append (cddr v) vs)) ((equal v "_") vs) (t (cons v vs))))
+
+  ;; True iff nm belongs to a class or type of Lean's library that the lists above leave out.
+  (def- lean-p ((nm str)) -> bool
+    (not (null (member (lt/head-of nm)
+      '("sizeOf" "SizeOf" "compare" "Ord" "Ordering" "hash" "Hashable" "Max" "Min" "HAdd" "HSub" "HMul" "HDiv" "HMod" "HPow" "HAnd" "HOr" "HXor"
+        "HShiftLeft" "HShiftRight" "HAppend" "Append" "Add" "Sub" "Mul" "Div" "Mod" "Neg" "Complement" "LT" "LE" "GT" "GE" "bne" "Dvd" "Membership"
+        "GetElem" "OfNat" "NatCast" "IntCast" "Rat" "Except" "PSum" "Quot" "Quotient" "Setoid" "Acc" "WellFounded" "Classical" "Std" "absurd" "cast"
+        "default" "panic" "toString" "ToString" "Thunk" "ISize" "Substring" "Zero" "One")))))
+
+  ;; True iff x mentions a name that may belong to a model. A name counts when dead vouches for it, also through
+  ;; `accept-names`, or, when dead is empty or has the key `?*`, whenever Lean does not own it.
+  (def- model-p ((x any) (dead (map str bool))) -> bool
+    (cond
+      ((stringp x)
+       (and (ls/ident-tok-p x) (not (lt/bound-p x)) (not (equal x "_")) (not (library-p x)) (not (head-listed-p x)) (not (lean-p x))
+            (or (null (map-keys dead)) (has dead "?*") (has dead (cat "+" x)) (has dead (cat "?+" x)))))
+      ((not (pairp x)) nil)
+      ((or (eq (car x) 'loc) (eq (car x) 'opq)) t)
+      ((eq (car x) 'proj) (model-p (cadr x) dead))
+      ((eq (car x) 'named) (model-p (nth 2 x) dead))
+      (t (or (model-p (car x) dead) (model-p (cdr x) dead)))))
+
+  ;; True iff x contains text nobody could read.
+  (def- unread-p ((x any)) -> bool
+    (and (pairp x) (or (eq (car x) 'by) (unread-p (car x)) (unread-p (cdr x)))))
+
+  ;; True iff a proof may settle x by its choices alone and so skip the other side y, which mentions a model: x depends on
+  ;; a choice, mentions no model and is not already known to have the verdict off, which leaves y to prove.
+  (def- choosable-p ((x any) (y any) (off sym) (st (vec any))) -> bool
+    (and (pairp (at st 0)) (or (any-occurs-p (at st 0) x) (unread-p x)) (not (model-p x (at st 2))) (model-p y (at st 2)) (not (eq (truth x nil (at st 3)) off))))
+
+  ;; True iff x mentions no model, does not have the verdict off, and either mentions no variable from outside or picks (own)
+  ;; a witness itself. The first kind is true or false for good whatever the other side y says, which mentions a model, and
+  ;; `(exists n, n + n = k + k) \/ y` is no better than `exists n, n + n = k + k \/ y`. dead may accept the same two sides
+  ;; from an old proposition.
+  (def- fixed-p ((x any) (y any) (own bool) (off sym) (st (vec any))) -> bool
+    (and (model-p y (at st 2)) (not (model-p x (at st 2))) (or own (not (given-p x (binders-of x nil)))) (not (eq (truth x nil (at st 3)) off))
+         (not (and (has (at st 2) "?|") (has (at st 2) (sides-key x y (at st 4)))))))
+
+  ;; True iff a proof of the side x at polarity pol picks the value of some quantifier in it.
+  (def- offers-p ((x any) (pol i64)) -> bool
+    (let ((k (kind x)) (op (if (eq (kind x) 'op) (cadr x) "")))
+      (cond
+        ((or (eq k 'ex) (eq k 'all)) (or (and (picks-p k pol) (stringp (cadr x)) (binder-in-p (cadr x) (nth 3 x))) (offers-p (nth 3 x) pol) (and (eq k 'all) (assertion-p (nth 2 x)) (offers-p (nth 2 x) (fx- 0 pol)))))
+        ((eq k 'not) (offers-p (cadr x) (fx- 0 pol)))
+        ((not (null (member op '("/\\" "&&" "\\/" "||")))) (or (offers-p (nth 2 x) pol) (offers-p (nth 3 x) pol)))
+        ((and (eq k 'app) (wrapper-p (cadr x)) (null (cdr (cddr x)))) (offers-p (nth 2 x) pol))
+        (t nil))))
+
+  ;; Key under which `accept-choices` accepts the side x next to y.
+  (def- sides-key ((x any) (y any) (fuel i64)) -> str (cat "?|" (choice-key (list 'or x y) fuel)))
+
+  ;; Variables that x binds itself, before acc.
+  (def- binders-of ((x any) (acc (list str))) -> (list str)
+    (cond
+      ((not (pairp x)) acc)
+      ((not (null (member (car x) '(all ex lam)))) (binders-of (cddr x) (names-of (cadr x) acc)))
+      ((eq (car x) 'match) (arm-binders (nth 2 x) (binders-of (cadr x) acc)))
+      ((eq (car x) 'fn) (arm-binders (cadr x) acc))
+      (t (binders-of (cdr x) (binders-of (car x) acc)))))
+
+  ;; Variables that the arms of a match bind, before acc.
+  (def- arm-binders ((arms (list any)) (acc (list str))) -> (list str)
+    (if (null arms) acc (arm-binders (cdr arms) (binders-of (nth 2 (car arms)) (append (cadr (car arms)) acc)))))
+
+  ;; True iff a proof may skip the side y of a connective because x at polarity pol, or 0 for a conclusion, stands without it.
+  (def- skips-p ((x any) (y any) (pol i64) (off sym) (st (vec any))) -> bool
+    (or (choosable-p x y off st) (fixed-p x y (and (not (fx= pol 0)) (offers-p x pol)) off st)))
+
+  ;; True iff the premise x is `e < i` or `e <= i` for a number i that comes after every choice in e. Whatever is chosen,
+  ;; some i satisfies it, so `exists k, forall i, k <= i -> b` still has to prove b. `forall i, exists k, k <= i -> b` does
+  ;; not, because k may follow i.
+  (def- eventual-p ((x any) (us (list str)) (cx any)) -> bool
+    (let ((op (if (eq (kind x) 'op) (cadr x) "")))
+      (cond
+        ((or (equal op "<") (equal op "<=")) (beyond-p (nth 3 x) (nth 2 x) us cx))
+        ((or (equal op ">") (equal op ">=")) (beyond-p (nth 2 x) (nth 3 x) us cx))
+        (t nil))))
+
+  ;; True iff i is a number in us and e mentions neither another one nor a choice made after i.
+  (def- beyond-p ((i any) (e any) (us (list str)) (cx any)) -> bool
+    (and (stringp i) (not (after-p us i e))
+         (or (not (null (member i us))) (and (stringp e) (has (at cx 1) e) (not (null (member (cat "?" i) us)))))))
+
+  ;; True iff e mentions a number of us, or a choice that us lists before i and so comes later.
+  (def- after-p ((us (list str)) (i str) (e any)) -> bool
+    (and (pairp us)
+         (let* ((u (car us)) (mark (or (s/starts-with u "?") (s/starts-with u "!"))) (nm (if mark (sub u 1 (len u)) u)))
+           (or (and (occurs-p nm e) (or (not (s/starts-with u "!")) (listed-p (cdr us) i))) (after-p (cdr us) i e)))))
+
+  ;; True iff us lists the number i.
+  (def- listed-p ((us (list str)) (i str)) -> bool (or (not (null (member i us))) (not (null (member (cat "?" i) us)))))
+
+  ;; Names vs with the mark of a choice, before us.
+  (def- chosen ((vs (list str)) (us (list str))) -> (list str) (if (null vs) us (cons (cat "!" (car vs)) (chosen (cdr vs) us))))
+
+  ;; Fuel of a proposition that lies below no biconditional yet.
+  (def- full-fuel () -> i64 32)
+
+  ;; Key under which `accept-choices` accepts the quantifier x, apart for one below a biconditional.
+  (def- choice-key ((x any) (fuel i64)) -> str (cat (if (fx= fuel (full-fuel)) "?!" "?=") (lt/untagged (short-names x))))
+
+  ;; Copy of the proposition x without the parts that a free choice makes unnecessary. Only the names in it mean something.
+  (def free-choice ((x any) (dead (map str bool))) -> any (narrow x 1 (vec nil nil dead (judge t) (full-fuel))))
+
+  ;; The same at polarity pol in state st. A proposition that runs out of fuel earns nothing.
+  (def- narrow ((x any) (pol i64) (st (vec any))) -> any
+    (let ((k (kind x)))
+      (cond
+        ((null k) x)
+        ((fx<= (at st 4) 0) "True")
+        ((eq k 'the) (narrow (cadr x) pol st))
+        ((eq k 'not) (list 'not (narrow (cadr x) (fx- 0 pol) st)))
+        ((eq k 'op) (narrow-op (cadr x) (nth 2 x) (nth 3 x) pol st))
+        ((and (eq k 'all) (premise-p x (at st 0))) (narrow-premise x pol st))
+        ((or (eq k 'all) (eq k 'ex)) (narrow-binder x pol st))
+        ((eq k 'ite) (list 'ite (cadr x) (narrow (nth 2 x) pol st) (narrow (nth 3 x) pol st)))
+        ((eq k 'match) (list 'match (cadr x) (narrow-arms (nth 2 x) (any-occurs-p (at st 0) (cadr x)) pol st nil)))
+        ((and (eq k 'app) (wrapper-p (cadr x)) (null (cdr (cddr x)))) (list 'app (cadr x) (narrow (nth 2 x) pol st)))
+        (t x))))
+
+  ;; True iff the `forall` x reads as an implication, or ranges over a type that a choice in ws decides.
+  (def- premise-p ((x any) (ws (list str))) -> bool
+    (or (equal (cadr x) "_") (assertion-p (nth 2 x)) (any-occurs-p ws (nth 2 x))))
+
+  ;; True iff the type x of a binder is a proposition and not a type of data. A product `a >< b` is written with an operator
+  ;; too, so `relation-p` cannot tell.
+  (def- assertion-p ((x any)) -> bool
+    (or (prop-shaped-p x) (not (null (member (kind x) '(ite match by)))) (and (eq (kind x) 'app) (wrapper-p (cadr x)))))
+
+  ;; `forall` or `exists`, where a proof chooses the value of an asserted `exists` and of an assumed `forall`. dead may
+  ;; accept a choice that was there before.
+  (def- narrow-binder ((x any) (pol i64) (st (vec any))) -> any
+    (let* ((k (car x)) (v (cadr x)) (ty (nth 2 x)) (ws (at st 0)) (us (at st 1)) (dead (at st 2)) (cx (note-nat x (at st 3))) (picks (picks-p k pol))
+           (old (and picks (has dead "?!") (has dead (choice-key x (at st 4)))))
+           (late (cond (picks (chosen (names-of v nil) us)) ((or (not (stringp v)) (equal v "_")) us) ((or (equal ty "Nat") (equal ty "Int")) (cons v us)) ((equal ty "_") (cons (cat "?" v) us)) (t us))))
+      (list k v (if (eq k 'all) (narrow ty (fx- 0 pol) st) ty) (narrow (nth 3 x) pol (under st (if (and picks (not old)) (names-of v ws) ws) late cx)))))
+
+  ;; True iff a proof picks the value of a quantifier of kind k at polarity pol.
+  (def- picks-p ((k sym) (pol i64)) -> bool (if (eq k 'ex) (fx> pol 0) (fx< pol 0)))
+
+  ;; Implication `a -> b`, also with a name for the proof of a.
+  (def- narrow-premise ((x any) (pol i64) (st (vec any))) -> any
+    (let ((a (nth 2 x)) (b (nth 3 x)))
+      (cond
+        ((fx< pol 0) (narrow-binder x pol st))
+        ((and (not (eventual-p a (at st 1) (at st 3))) (or (choosable-p a b 'yes st) (and (assertion-p a) (fixed-p a b nil 'yes st)))) (list 'all (cadr x) a "True"))
+        ((and (or (equal (cadr x) "_") (assertion-p a)) (skips-p b a 0 'no st)) b)
+        (t (narrow-binder x pol st)))))
+
+  ;; Infix proposition `a op b`. A disjunction that is asserted, or a conjunction that is assumed, holds with either side.
+  (def- narrow-op ((op str) (a any) (b any) (pol i64) (st (vec any))) -> any
+    (let* ((either (lambda ((off sym)) -> any
+                     (cond ((skips-p a b pol off st) a) ((skips-p b a pol off st) b)
+                           (t (let ((p (narrow a pol st)) (q (narrow b pol st)))
+                                (cond ((and (equal p a) (equal q b)) (list 'op op a b)) ((skips-p p q pol off st) p) ((skips-p q p pol off st) q) (t (list 'op op p q))))))))
+           (eqn (or (equal op "=") (equal op "=="))) (x (list 'op op a b))
+           (as-is (lambda ((y any) (z any)) -> any (if (equal y z) x y))))
+      (cond
+        ((or (equal op "\\/") (equal op "||")) (if (fx> pol 0) (either 'no) (list 'op op (narrow a pol st) (narrow b pol st))))
+        ((or (equal op "/\\") (equal op "&&")) (if (fx< pol 0) (either 'yes) (narrow-both op a b st)))
+        ((equal op "<->") (as-is (narrow-iff a b pol st) (list 'op "<->" a b)))
+        ((not (or eqn (equal op "/=") (equal op "!="))) x)
+        ((truth-value-p b) (list 'op op (narrow a (if (eq eqn (yes-p b)) pol (fx- 0 pol)) st) b))
+        ((truth-value-p a) (as-is (narrow-op op b a pol st) (list 'op op b a)))
+        ((and eqn (zero-product-p b a)) (as-is (narrow-op op b a pol st) (list 'op op b a)))
+        ((and eqn (zero-product-p a b))
+         (let ((p (list 'op "=" (nth 2 a) "0")) (q (list 'op "=" (nth 3 a) "0"))) (as-is (narrow-op "\\/" p q pol st) (list 'op "\\/" p q))))
+        ((any-verdict-p (list a b)) (as-is (narrow-iff a b (if eqn pol (fx- 0 pol)) st) (list 'op "<->" a b)))
+        (t x))))
+
+  ;; Asserted conjunction `a op b`. A choice that one side ties to a model, as in `f x = ok v /\ (v = 0 \/ g v)`, is not
+  ;; free on the other side.
+  (def- narrow-both ((op str) (a any) (b any) (st (vec any))) -> any
+    (let* ((ws (at st 0)) (tied (lambda ((x any)) -> any (under st (untied ws (chain "/\\" x nil) (at st 2)) (at st 1) (at st 3)))))
+      (if (null ws)
+        (list 'op op (narrow a 1 st) (narrow b 1 st))
+        (list 'op op (narrow a 1 (tied b)) (narrow b 1 (tied a))))))
+
+  ;; Choices in ws that no conjunct in cs ties to a model.
+  (def- untied ((ws (list str)) (cs (list any)) (dead (map str bool))) -> (list str)
+    (cond ((null ws) nil) ((ties-any-p (car ws) cs dead) (untied (cdr ws) cs dead)) (t (cons (car ws) (untied (cdr ws) cs dead)))))
+
+  ;; True iff some element of cs is an equation between a term about a model that does not mention v and one that does.
+  (def- ties-any-p ((v str) (cs (list any)) (dead (map str bool))) -> bool
+    (and (pairp cs)
+         (or (and (eq (kind (car cs)) 'op) (equal (cadr (car cs)) "=")
+                  (let ((a (nth 2 (car cs))) (b (nth 3 (car cs)))) (or (ties-p v a b dead) (ties-p v b a dead))))
+             (ties-any-p v (cdr cs) dead))))
+
+  ;; True iff e is about a model and not about v, and y mentions v.
+  (def- ties-p ((v str) (e any) (y any) (dead (map str bool))) -> bool
+    (and (occurs-p v y) (not (occurs-p v e)) (model-p e dead)))
+
+  ;; Verdicts that the parts of x without a model can give x at polarity 1 whatever the other parts say: 1 for true, 2 for
+  ;; false, 3 for either and 0 for none. Every part is judged by itself, so this may promise too much for a part that
+  ;; occurs twice, which only withholds credit.
+  (def- reach ((x any) (st (vec any))) -> i64
+    (let* ((k (kind x)) (op (if (eq k 'op) (cadr x) "")) (both (lambda ((m i64)) -> (vec bool) (vec (fx= (fxand m 1) 1) (fx= (fxand m 2) 2)))))
+      (cond
+        ((not (model-p x (at st 2)))
+         (let ((v (truth x nil (at st 3))) (free (or (any-occurs-p (at st 0) x) (not (given-p x (binders-of x nil))))))
+           (fx+ (if (and (not (eq v 'no)) (or free (offers-p x 1))) 1 0) (if (and (not (eq v 'yes)) (or free (offers-p x (fx- 0 1)))) 2 0))))
+        ((eq k 'the) (reach (cadr x) st))
+        ((eq k 'not) (let ((m (both (reach (cadr x) st)))) (verdicts (at m 1) (at m 0))))
+        ((and (eq k 'all) (premise-p x nil))
+         (let ((a (both (reach (nth 2 x) st))) (b (both (reach (nth 3 x) st)))) (verdicts (or (at a 1) (at b 0)) (and (at a 0) (at b 1)))))
+        ((null (member op '("\\/" "||" "/\\" "&&" "<->"))) 0)
+        (t
+         (let* ((a (both (reach (nth 2 x) st))) (b (both (reach (nth 3 x) st))) (tt (and (at a 0) (at b 0))) (ff (and (at a 1) (at b 1))))
+           (cond
+             ((equal op "<->") (verdicts (or tt ff) (or (and (at a 0) (at b 1)) (and (at a 1) (at b 0)))))
+             ((or (equal op "/\\") (equal op "&&")) (verdicts tt (or (at a 1) (at b 1))))
+             (t (verdicts (or (at a 0) (at b 0)) ff))))))))
+
+  ;; Verdict bits of `reach`.
+  (def- verdicts ((yes bool) (no bool)) -> i64 (fx+ (if yes 1 0) (if no 2 0)))
+
+  ;; True iff parts without a model settle `a <-> b` at polarity pol, as in `p <-> p \/ b` for a closed p. In `p <-> b` they
+  ;; do not: b has to follow p. dead may accept the same two sides from an old proposition.
+  (def- iff-settled-p ((a any) (b any) (pol i64) (st (vec any))) -> bool
+    (and (or (model-p a (at st 2)) (model-p b (at st 2)))
+         (fx> (fxand (reach (list 'op "<->" a b) st) (if (fx> pol 0) 1 2)) 0)
+         (not (and (has (at st 2) "?|") (has (at st 2) (sides-key a b (at st 4)))))))
+
+  ;; `a <-> b`. A choice that settles one side can follow the other, whatever that says. Otherwise both implications have
+  ;; to hold, and a name counts when one of them needs it, so a side that loses nothing in one of them is kept whole.
+  (def- narrow-iff ((a any) (b any) (pol i64) (st (vec any))) -> any
+    (let* ((low (vec (at st 0) (at st 1) (at st 2) (at st 3) (/ (at st 4) 2)))
+           (half (lambda ((p any) (q any)) -> any
+                   (cond ((and (fx> pol 0) (choosable-p q p 'no st)) q) (t (list 'op "/\\" (narrow p (fx- 0 pol) low) (narrow q pol low)))))))
+      (cond ((choosable-p a b 'none st) a) ((choosable-p b a 'none st) b) ((iff-settled-p a b pol st) "True") (t (let ((l (half a b)) (r (half b a))) (if (or (equal l (list 'op "/\\" a b)) (equal r (list 'op "/\\" b a))) (list 'op "<->" a b) (list 'op "/\\" l r)))))))
+
+  ;; True iff x is the constant for truth or for falsity, as a proposition or a Boolean.
+  (def- truth-value-p ((x any)) -> bool (or (yes-p x) (equal x "false") (equal x "False")))
+
+  ;; True iff x is the constant for truth.
+  (def- yes-p ((x any)) -> bool (or (equal x "true") (equal x "True")))
+
+  ;; True iff `a = b` says that a product is 0, which any one of its factors can bring about.
+  (def- zero-product-p ((a any) (b any)) -> bool (and (equal b "0") (eq (kind a) 'op) (equal (cadr a) "*")))
+
+  ;; True iff some element is a proposition or a Boolean by its shape.
+  (def- any-verdict-p ((xs (list any))) -> bool
+    (and (pairp xs) (or (prop-shaped-p (car xs)) (and (eq (kind (car xs)) 'app) (wrapper-p (cadr (car xs)))) (any-verdict-p (cdr xs)))))
+
+  ;; Arms of a match. The variables of a pattern are chosen together with the value picked is about.
+  (def- narrow-arms ((arms (list any)) (picked bool) (pol i64) (st (vec any)) (acc (list any))) -> (list any)
+    (if (null arms)
+      (reverse acc)
+      (let* ((a (car arms)) (low (if picked (under st (append (cadr a) (at st 0)) (at st 1) (at st 3)) st)))
+        (narrow-arms (cdr arms) picked pol st (cons (list (car a) (cadr a) (narrow (nth 2 a) pol low)) acc)))))
+
+  ;; Let every free name of the old proposition x count as one of a model for `model-p`, also where x does not depend on it.
+  (def accept-names ((x any) (dead (map str bool))) -> (map str bool)
+    (cond
+      ((stringp x) (if (and (ls/ident-tok-p x) (not (lt/bound-p x))) (put dead (cat "?+" x) t) dead))
+      ((pairp x) (accept-names (cdr x) (accept-names (car x) dead)))
+      (t dead)))
+
+  ;; Accept every choice that the old proposition x makes at polarity pol, so that it may come back unchanged.
+  (def accept-choices ((x any) (dead (map str bool))) -> (map str bool) (accept-at x 1 (full-fuel) dead))
+
+  ;; The same at polarity pol with the given fuel.
+  (def- accept-at ((x any) (pol i64) (fuel i64) (dead (map str bool))) -> (map str bool)
+    (let ((k (kind x)))
+      (cond
+        ((or (null k) (fx<= fuel 0)) dead)
+        ((or (eq k 'all) (eq k 'ex))
+         (let ((m (accept-at (nth 3 x) pol fuel (if (eq k 'all) (accept-at (nth 2 x) (fx- 0 pol) fuel (if (fx> pol 0) (accept-sides (nth 2 x) (nth 3 x) fuel dead) dead)) dead))))
+           (if (picks-p k pol) (put (put m "?!" t) (choice-key x fuel) t) m)))
+        ((eq k 'not) (accept-at (cadr x) (fx- 0 pol) fuel dead))
+        ((eq k 'ite) (accept-at (nth 3 x) pol fuel (accept-at (nth 2 x) pol fuel dead)))
+        ((eq k 'match) (accept-arms (nth 2 x) pol fuel dead))
+        ((and (eq k 'app) (wrapper-p (cadr x)) (null (cdr (cddr x)))) (accept-at (nth 2 x) pol fuel dead))
+        ((not (eq k 'op)) dead)
+        ((not (null (member (cadr x) '("/\\" "&&" "\\/" "||")))) (accept-at (nth 3 x) pol fuel (accept-at (nth 2 x) pol fuel (accept-sides (nth 2 x) (nth 3 x) fuel dead))))
+        ((and (equal (cadr x) "=") (truth-value-p (nth 3 x))) (accept-at (nth 2 x) (if (yes-p (nth 3 x)) pol (fx- 0 pol)) fuel dead))
+        ((and (equal (cadr x) "=") (truth-value-p (nth 2 x))) (accept-at (list 'op "=" (nth 3 x) (nth 2 x)) pol fuel dead))
+        ((not (null (member (cadr x) '("<->" "=")))) (accept-both (nth 2 x) (/ fuel 2) (accept-both (nth 3 x) (/ fuel 2) (accept-iff (nth 2 x) (nth 3 x) fuel dead))))
+        (t dead))))
+
+  ;; Accept the sides a and b of one old connective when one of them stands without the other.
+  (def- accept-sides ((a any) (b any) (fuel i64) (dead (map str bool))) -> (map str bool)
+    (let ((st (vec nil nil dead (judge t) fuel)))
+      (if (or (fixed-p a b t 'none st) (fixed-p b a t 'none st)) (put (put (put dead "?|" t) (sides-key a b fuel) t) (sides-key b a fuel) t) dead)))
+
+  ;; Accept the sides a and b of one old equivalence that parts of it settle.
+  (def- accept-iff ((a any) (b any) (fuel i64) (dead (map str bool))) -> (map str bool)
+    (if (fx> (reach (list 'op "<->" a b) (vec nil nil dead (judge t) fuel)) 0) (put (put (put dead "?|" t) (sides-key a b fuel) t) (sides-key b a fuel) t) dead))
+
+  ;; Accept the choices of x at both polarities.
+  (def- accept-both ((x any) (fuel i64) (dead (map str bool))) -> (map str bool)
+    (accept-at x 1 fuel (accept-at x (fx- 0 1) fuel dead)))
+
+  ;; Accept the choices in the bodies of match arms.
+  (def- accept-arms ((arms (list any)) (pol i64) (fuel i64) (dead (map str bool))) -> (map str bool)
+    (if (null arms) dead (accept-arms (cdr arms) pol fuel (accept-at (nth 2 (car arms)) pol fuel dead))))
+
+  ;; True iff x names a model only where a free choice makes it unnecessary.
+  (def hollow-p ((x any)) -> bool
+    (and (model-p x (map)) (not (model-p (free-choice x (map)) (map)))))
+
+  ;; True iff binder v, a name or a pattern, is live.
+  (def- binds-live-p ((v any) (m (map str bool))) -> bool
+    (if (stringp v) (has m v) (any-key-p (cddr v) m)))
+
+  ;; True iff some key is in m.
+  (def any-key-p ((ks (list str)) (m (map str bool))) -> bool
+    (and (pairp ks) (or (has m (car ks)) (any-key-p (cdr ks) m))))
+
+  ;; Names used by match arms.
+  (def- live-arms ((arms (list any)) (dead (map str bool)) (acc (map str bool))) -> (map str bool)
+    (if (null arms) acc (live-arms (cdr arms) dead (union (map-keys (live (nth 2 (car arms)) dead nil)) acc))))
+
+  ;; Arms whose body is not refuted: a refuted one only says that its pattern never occurs.
+  (def- possible-arms ((arms (list any)) (acc (list any))) -> (list any)
+    (cond ((null arms) (reverse acc)) ((eq (truth (nth 2 (car arms)) nil (judge nil)) 'no) (possible-arms (cdr arms) acc)) (t (possible-arms (cdr arms) (cons (car arms) acc)))))
+
+  ;; Strict dependence of an undecided match: what every possible arm mentions. The values ds count when each possible arm
+  ;; uses a part of them, and never when they start with a constructor, because then the match is a computation.
+  (def- live-match ((ds (list any)) (arms (list any)) (dead (map str bool))) -> (map str bool)
+    (if (null arms)
+      (map)
+      (let ((m (common-names arms dead nil)))
+        (if (arms-bind-p arms dead) (live-all (opaque-only ds nil) dead t m) m))))
+
+  ;; Names common to every arm.
+  (def- common-names ((arms (list any)) (dead (map str bool)) (acc any)) -> (map str bool)
+    (if (null arms)
+      acc
+      (let ((m (live (nth 2 (car arms)) dead t))) (common-names (cdr arms) dead (if (null acc) m (meet (map-keys m) acc (map)))))))
+
+  ;; True iff every arm uses one of its own variables.
+  (def- arms-bind-p ((arms (list any)) (dead (map str bool))) -> bool
+    (or (null arms) (and (any-key-p (cadr (car arms)) (live (nth 2 (car arms)) dead t)) (arms-bind-p (cdr arms) dead))))
+
+  ;; Values that do not start with a constructor.
+  (def- opaque-only ((ds (list any)) (acc (list any))) -> (list any)
+    (cond ((null ds) acc) ((ctor-headed-p (car ds)) (opaque-only (cdr ds) acc)) (t (opaque-only (cdr ds) (cons (car ds) acc))))))

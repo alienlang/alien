@@ -20,11 +20,14 @@
      (let ((p (sh/dirname dir)))
        (if (or (equal p dir) (equal p "")) nil (find-repo-root p))))))
 
-;; Assert condition ok for label, returning 0 on pass or 1 on failure.
+;; Packed tally helpers: low 6 digits = passed count, high digits = fail count (1000000 per failure).
+(def- fail-unit () -> i64 1000000)
+
+;; Assert condition ok for label, returning 1 on pass or 1000000 on failure (for dynamic pass/fail tallying).
 (def- check ((label str) (ok bool) (detail str)) -> i64 !io
   (if ok
-    (progn (print (cat "  [OK] " label)) 0)
-    (progn (print-err (cat "  [FAIL] " label ": " detail)) 1)))
+    (progn (print (cat "  [OK] " label)) 1)
+    (progn (print-err (cat "  [FAIL] " label ": " detail)) (fail-unit))))
 
 ;; Assert process result `res` exited with exact code `want-rc` and combined output contains `want-sub`.
 (def- check-cmd ((label str) (res (vec any)) (want-rc i64) (want-sub str)) -> i64 !io
@@ -122,21 +125,32 @@
                          (run-aln-env root root nolean-env "bench/verify/check-lean-pins.aln" (list "--root" tmp "r5_ok.pins")) 0 "[SKIP]"))))
     f11))
 
+;; Verify the actual successful manifest paths, including SM90a, rather than just one sentinel.
+(def- pin-passes (lines acc)
+  (if (null lines) (s/sort-strings acc)
+    (let ((line (car lines)))
+      (pin-passes (cdr lines) (if (s/starts-with line "[PASS] check-lean-pins: ")
+                                (cons (nth 2 (s/split-ws line)) acc) acc)))))
+
 ;; Run positive, tamper, and Round-2..7 C/Lean adversarial CLI tests on check-lean-pins.aln.
 (def- test-check-lean-pins ((root str)) -> i64 (!io !fs !exec)
   (let* ((has-lean (not (null (sh/find-lean))))
          (self (run-aln root root "bench/verify/check-lean-pins.aln" (list "--self-test")))
          (passed (- (len (s/split-str (at self 1) "  [OK] ")) 1))
-         (f0 (+ (check-cmd "check-lean-pins --self-test passes" self 0 "142/142 checks passed")
-                (check "pin self-test assertion count matches summary" (= passed 142) (str passed))))
-         (args (if has-lean (list "--all" "--require-lean") (list "--all")))
-         (all-pins (run-aln root root "bench/verify/check-lean-pins.aln" args))
-         (verified (- (len (s/split-str (at all-pins 1) "[PASS] check-lean-pins: ")) 1))
-         (f1 (+ f0 (check-cmd "check-lean-pins --all" all-pins 0 (if has-lean "AlienOSModel.pins" "[SKIP]"))
-                (check "all 10 repository pin manifests verified" (= verified 10) (str verified))))
+         (f0 (fx+ (check-cmd "check-lean-pins --self-test passes (142/142)" self 0 "142/142 checks passed")
+                  (check "pin self-test assertion count matches summary" (fx= passed 142) (str passed))))
+         (pins (sh/exec-cmd (list "git" "-C" root "ls-files" "--" "*.pins") ""))
+         (expected (s/sort-strings (s/split-ws (at pins 1))))
+         (all (run-aln root root "bench/verify/check-lean-pins.aln"
+                (if has-lean (list "--all" "--require-lean") (list "--all"))))
+         (f1 (fx+ f0 (check "check-lean-pins verifies exactly ten tracked manifests"
+                       (and (fx= (at pins 0) 0) (fx= (len expected) 10) (fx= (at all 0) 0)
+                            (equal expected (pin-passes (s/split-lines (at all 1)) nil))
+                            (or has-lean (s/contains (cat (at all 1) (at all 2)) "[SKIP]")))
+                       (cat (at all 1) (at all 2)))))
          (tmp (sh/mktemp-dir "lean_pins_r5")))
     (if (null tmp)
-      (fx+ f1 1)
+      (fx+ f1 (fail-unit))
       (let* ((_tc (write-file (sh/path-join tmp "lean-toolchain") "leanprover/lean4:v4.36.0\n"))
              (_h (write-file (sh/path-join tmp "abi.h")
                    (cat "#ifndef ABI_GUARD_H\n#define ABI_GUARD_H\n"
@@ -215,8 +229,10 @@
         f13))))
 
 ;; Verify structural invariants on live repo PROVENANCE_AUDIT_JSON (no brittle total == N hardcoding).
-(def- verify-live-audit-invariants ((stdout str)) -> i64 !io
-  (let ((dec (parse-audit-json stdout)))
+(def- verify-live-audit-invariants ((root str) (stdout str)) -> i64 (!io !exec)
+  (let ((dec (parse-audit-json stdout))
+        (tracked (sh/exec-cmd (list "git" "-C" root "ls-files" "--" "bench/verify/*.lean" "lib/*.lean") ""))
+        (value (run-aln root root "bench/verify/audit_proof_value.aln" nil)))
     (if (not (eq (car dec) 'ok))
       (check "live PROVENANCE_AUDIT_JSON parses with lib/sjson" nil (cdr dec))
       (let* ((obj (cdr dec))
@@ -236,13 +252,12 @@
              (ok (and (fx= tot (fx+ (fx+ (fx+ gen sup) neg) prf))
                       (fx= prf (fx+ (fx+ (fx+ ext pin) dsn) ul))
                       (fx= ul (fx+ (fx+ lext lpin) lunp))
-                      (fx= inv 0)
-                      (fx>= prf 200)))
-             (ratchet-ok (and (fx<= ul 127) (fx<= lunp 83) (fx>= ext 62)
-                              (fx>= (fx+ ext pin) 68) (fx>= (fx+ (fx+ ext pin) dsn) 83)))
-             (f0 (check "live PROVENANCE_AUDIT_JSON structural invariants hold (total==gen+sup+neg+proofs, proofs>=200, invalid==0)"
+                      (fx= inv 0) (fx= neg 14) (fx= (at tracked 0) 0)
+                      (fx= tot (len (s/split-ws (at tracked 1)))) (fx= (at value 0) 0)))
+             (ratchet-ok (and (fx<= ul 127) (fx<= lunp 83)))
+             (f0 (check "live PROVENANCE_AUDIT_JSON partitions the tracked tree and preserves registered obligations"
                    ok (cat "tot=" (str tot) " gen=" (str gen) " sup=" (str sup) " neg=" (str neg) " prf=" (str prf) " inv=" (str inv)))))
-        (fx+ f0 (check "OS/Vault/Browser/Mobile provenance ratchet ceilings hold (untagged<=127, unpinned<=83, ext>=62, ext+pin>=68, tagged>=83)"
+        (fx+ f0 (check "legacy ceilings hold (untagged<=127, unpinned<=83)"
                   ratchet-ok (cat "ul=" (str ul) " lunp=" (str lunp) " ext=" (str ext) " pin=" (str pin) " dsn=" (str dsn))))))))
 
 ;; Verify exact counts on a fixed disposable /tmp fixture repository via lib/sjson.
@@ -417,21 +432,30 @@
                   (cat "(lean-pins (lean-version \"4.36.0\") (lean-file \"bench/verify/demo/RawBlob.lean\")\n"
                        "  (prefix-pin \"-- BEGIN GENERATED W7 VECTORS\" \"-- END GENERATED W7 VECTORS\" \""
                        (crypto/sha256-hex raw-body) "\"))\n")))
-         (_ga6b (sh/exec-in-dir tmp nil (list "git" "add" ".gitattributes" "bench/verify/demo/RawBlob.lean" "bench/verify/demo/RawBlob.pins") ""))
+         ;; Put the pinned surface in the base, then force revalidation via the pin alone.
+         (_seed (sh/exec-in-dir tmp nil (list "git" "add" "bench/verify/demo/RawBlob.lean") ""))
+         (_commit (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "seed raw blob") ""))
+         (_ga6b (sh/exec-in-dir tmp nil (list "git" "add" ".gitattributes" "bench/verify/demo/RawBlob.pins") ""))
          (_cm6 (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "raw blob gitattributes test") ""))
          (f9 (fx+ f8 (check-cmd "raw-blob --head snapshot preserves exact LF & unexpanded $Id$ under eol=crlf ident (rc=0)"
                        (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-ratchet" "HEAD~1" "--head" "HEAD")) 0 "[PASS]")))
-         (_rs6 (sh/exec-in-dir tmp nil (list "git" "reset" "--hard" "-q" "HEAD~1") ""))
+         (_rs6 (sh/exec-in-dir tmp nil (list "git" "reset" "--hard" "-q" "HEAD~2") ""))
          (f10 (fx+ f9 (test-ratchet-dbm-source root tmp))))
     f10))
 
+;; Count `[OK]` lines, so a printed total can never drift from the cases that ran.
+(def- count-ok ((lines (list str)) (n i64)) -> i64
+  (if (null lines) n (count-ok (cdr lines) (if (s/starts-with (car lines) "  [OK] ") (fx+ n 1) n))))
+
 ;; Run provenance CLI tests: .lean diff-harness, header-only commit, .gitattributes export-ignore, & --head snapshot.
 (def- test-provenance-cli ((root str)) -> i64 (!io !fs !exec)
-  (let* ((f0 (check-cmd "run_verify --provenance-selftest passes (226/226)"
-               (run-aln root root "bench/verify/run_verify.aln" (list "--provenance-selftest")) 0 "226/226"))
+  (let* ((r-st (run-aln root root "bench/verify/run_verify.aln" (list "--provenance-selftest")))
+         (n-st (str (count-ok (s/split-lines (at r-st 1)) 0)))
+         (f0 (check-cmd (cat "run_verify --provenance-selftest total matches its " n-st " counted cases") r-st 0
+               (cat "[PASS] provenance-selftest: " n-st "/" n-st " checks passed")))
          (r-au (run-aln root root "bench/verify/run_verify.aln" (list "--provenance-audit")))
          (f1 (fx+ f0 (check-cmd "run_verify --provenance-audit exits 0 on live repo" r-au 0 "PROVENANCE_AUDIT_JSON=")))
-         (f2 (fx+ f1 (verify-live-audit-invariants (at r-au 1))))
+         (f2 (fx+ f1 (verify-live-audit-invariants root (at r-au 1))))
          (f3 (fx+ f2 (check-cmd "conflict: --provenance-audit + --summary-selftest exits 2"
                        (run-aln root root "bench/verify/run_verify.aln" (list "--provenance-audit" "--summary-selftest")) 2 "cannot be combined")))
          (f4 (fx+ f3 (check-cmd "conflict: --head without --provenance-ratchet exits 2"
@@ -442,7 +466,7 @@
                        (run-aln root root "bench/verify/run_verify.aln" (list "--provenance-ratchet" "--bad-ref")) 1 "invalid git ref")))
          (tmp (sh/mktemp-dir "prov_ratchet_r5")))
     (if (null tmp)
-      (fx+ f6 1)
+      (fx+ f6 (fail-unit))
       (let* ((_md1 (sh/mkdir-p (sh/path-join tmp "bench/verify/demo")))
              (_md2 (sh/mkdir-p (sh/path-join tmp "tests")))
              (_tc (write-file (sh/path-join tmp "lean-toolchain") "leanprover/lean4:v4.36.0\n"))
@@ -464,9 +488,9 @@
              (_iep (write-file (sh/path-join tmp "bench/verify/demo/InlineExtProof.lean")
                      "-- @alien-proof: extracted\n-- BEGIN EXTRACTED\ndef inline_val : Nat := 1\n-- END EXTRACTED\n"))
              (_dh (write-file (sh/path-join tmp "tests/demo_diff_harness.aln")
-                    "(def target () -> str \"bench/verify/demo/DiffProof.lean\")\n"))
+                    (live-harness "bench/verify/demo/DiffProof.lean" "")))
              (_dhl (write-file (sh/path-join tmp "bench/verify/demo/diff_arena_check.lean")
-                     "import LeanDiffProof\ntheorem check_arena : True := trivial\n"))
+                     "import LeanDiffProof\nexample : arenaCap = 16 := rfl\n"))
              (_h (write-file (sh/path-join tmp "bench/verify/demo/d.h") "#ifndef D_H\n#define D_H\n#define D_CAP 16\n#endif\n"))
              (_pn (write-file (sh/path-join tmp "bench/verify/demo/Pinned.pins")
                     "(lean-pins (lean-version \"4.36.0\") (lean-file \"bench/verify/demo/Pinned.lean\") (const \"bench/verify/demo/d.h\" \"D_CAP\" \"dCap\" 16))\n"))
@@ -475,17 +499,22 @@
              (_dl (write-file (sh/path-join tmp "bench/verify/demo/DiffProof.lean")
                     "-- @alien-proof: pinned-model\n-- @alien-diff-harness: tests/demo_diff_harness.aln\ntheorem ok : True := trivial\n"))
              (_ll (write-file (sh/path-join tmp "bench/verify/demo/LeanDiffProof.lean")
-                    "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/diff_arena_check.lean\ntheorem ok : True := trivial\n"))
-             (_tg (write-file (sh/path-join tmp "bench/verify/TrackedSpec.lean")
-                    "-- @alien-proof: design-spec\ntheorem ok : True := trivial\n"))
+                    "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/diff_arena_check.lean\ndef arenaCap : Nat := 16\n"))
+             ;; A real registered legacy file, never a freshly invented design-spec.
+             (legacy "bench/verify/acr/LifecycleWave2Safety.lean")
+             (lock "bench/verify/proof_value.lock")
+             (_ld (sh/mkdir-p (sh/dirname (sh/path-join tmp legacy))))
+             (_lk (write-file (sh/path-join tmp lock) (read-file (sh/path-join root lock))))
+             (_tg (write-file (sh/path-join tmp legacy) (read-file (sh/path-join root legacy))))
              (_lg (write-file (sh/path-join tmp "bench/verify/LegacyUntagged.lean")
                     "theorem old : True := trivial\n"))
+             (r-fa (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-audit")))
+             (_clean (sh/rm-rf (sh/path-join tmp lock)))
              (_gi (sh/exec-in-dir tmp nil (list "git" "init" "-q") ""))
              (_gc1 (sh/exec-in-dir tmp nil (list "git" "config" "user.email" "test@alien.invalid") ""))
              (_gc2 (sh/exec-in-dir tmp nil (list "git" "config" "user.name" "Alien Test") ""))
              (_ga (sh/exec-in-dir tmp nil (list "git" "add" ".") ""))
              (_gm (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "init") ""))
-             (r-fa (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-audit")))
              (f7 (fx+ f6 (verify-fixture-audit-exact (at r-fa 1))))
              (f8 (fx+ f7 (check-cmd "same-dir wired .lean diff-harness importing stem passes (rc=0)"
                            (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-check" "bench/verify/demo/LeanDiffProof.lean")) 0 "pinned-model")))
@@ -512,25 +541,833 @@
              (_ga2 (sh/exec-in-dir tmp nil (list "git" "add" "bench/verify/CleanNew.lean") ""))
              (_gm2 (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "clean commit") ""))
              (_brk-wt (write-file (sh/path-join tmp "bench/verify/CleanNew.lean") "theorem broken_wt : True := trivial\n"))
-             (f12 (fx+ f11 (check-cmd "--head snapshot dir A: clean commit + broken checkout PASSES --head HEAD (rc=0)"
-                             (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-ratchet" "HEAD~1" "--head" "HEAD")) 0 "[PASS]")))
+             (f12 (fx+ f11 (check-cmd "--head rejects committed design-spec despite different checkout"
+                             (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-ratchet" "HEAD~1" "--head" "HEAD"))
+                             1 "design-spec requires")))
              (_rst-c (sh/exec-in-dir tmp nil (list "git" "reset" "--hard" "-q" "HEAD~1") ""))
              (f13 (fx+ f12 (test-ratchet-extra root tmp)))
              (_rm (sh/rm-rf tmp)))
         f13))))
 
-;; Main entrypoint running all Wave 1B Round-5 regression and adversarial counterexample tests.
+;; Verify duplicate security-sensitive CLI selectors (--provenance-ratchet, --head, --base, --trusted-ref) exit 2.
+(def- test-dup-selectors ((root str)) -> i64 (!io !exec)
+  (let* ((f0 (check-cmd "duplicate --provenance-ratchet exits 2"
+               (run-aln root root "bench/verify/run_verify.aln" (list "--provenance-ratchet" "HEAD" "--provenance-ratchet" "HEAD")) 2 "duplicate selector"))
+         (f1 (fx+ f0 (check-cmd "duplicate --head on run_verify exits 2"
+                       (run-aln root root "bench/verify/run_verify.aln" (list "--provenance-ratchet" "HEAD" "--head" "HEAD" "--head" "HEAD")) 2 "duplicate selector")))
+         (f2 (fx+ f1 (check-cmd "duplicate --base on check_pre_push exits 2"
+                       (run-aln root root "tools/scripts/check_pre_push.aln" (list "--base" "HEAD" "--base" "HEAD")) 2 "duplicate selector")))
+         (f3 (fx+ f2 (check-cmd "duplicate --head on check_pre_push exits 2"
+                       (run-aln root root "tools/scripts/check_pre_push.aln" (list "--head" "HEAD" "--head" "HEAD")) 2 "duplicate selector")))
+         (f4 (fx+ f3 (check-cmd "duplicate --trusted-ref on check_pre_push exits 2"
+                       (run-aln root root "tools/scripts/check_pre_push.aln" (list "--trusted-ref" "HEAD" "--trusted-ref" "HEAD")) 2 "duplicate selector"))))
+    f4))
+
+;; Verify audit_proof_value skips build/, rejects directory-symlink ancestors hiding .lean files, rejects symlinked lock, & catches uppercase .LEAN.
+(def- test-audit-symlink-case-build ((root str)) -> i64 (!io !fs !exec)
+  (let ((tmp (sh/mktemp-dir "pv_sym_case_build"))
+        (out (sh/mktemp-dir "pv_outside")))
+    (if (or (null tmp) (null out))
+      (fail-unit)
+      (let* ((_d1 (sh/mkdir-p (sh/path-join tmp "bench/verify")))
+             (_d2 (sh/mkdir-p (sh/path-join tmp "build/scratch")))
+             (tc "leanprover/lean4:v4.36.0\n")
+             (_tc (write-file (sh/path-join tmp "lean-toolchain") tc))
+             (lock-txt (cat "lean-toolchain contract:domain @surface " (crypto/sha256-hex tc) "\n"))
+             (_lk (write-file (sh/path-join tmp "bench/verify/proof_value.lock") lock-txt))
+             ;; 1. build/scratch/A.lean is skipped cleanly (rc=0)
+             (_bs (write-file (sh/path-join tmp "build/scratch/A.lean") "theorem scratch : 1 = 1 := rfl\n"))
+             (f0 (check-cmd "audit_proof_value skips gitignored build/scratch/A.lean (rc=0)"
+                   (run-aln root tmp "bench/verify/audit_proof_value.aln" nil) 0 "[PASS]"))
+             ;; 2. Directory symlink bench/verify/db -> /outside hiding Hidden.lean rejected (rc=1)
+             (_oh (write-file (sh/path-join out "Hidden.lean") "theorem hidden : 1 = 1 := rfl\n"))
+             (_sd (sh/exec-in-dir tmp nil (list "ln" "-s" out "bench/verify/db") ""))
+             (f1 (fx+ f0 (check-cmd "audit_proof_value rejects directory symlink bench/verify/db -> outside hiding Hidden.lean (rc=1)"
+                           (run-aln root tmp "bench/verify/audit_proof_value.aln" nil) 1 "symlink forbidden")))
+             (_rsd (sh/rm-rf (sh/path-join tmp "bench/verify/db")))
+             ;; 3. Uppercase NewU.LEAN rejected (rc=1)
+             (_ul (write-file (sh/path-join tmp "bench/verify/NewU.LEAN") "theorem sneaky : 1 = 1 := rfl\n"))
+             (f2 (fx+ f1 (check-cmd "audit_proof_value rejects uppercase bench/verify/NewU.LEAN (rc=1)"
+                           (run-aln root tmp "bench/verify/audit_proof_value.aln" nil) 1 "unregistered")))
+             (_rul (sh/rm-rf (sh/path-join tmp "bench/verify/NewU.LEAN")))
+             ;; 4. Symlinked proof_value.lock rejected (rc=1)
+             (_ol (write-file (sh/path-join out "proof_value.lock") lock-txt))
+             (_rl (sh/rm-rf (sh/path-join tmp "bench/verify/proof_value.lock")))
+             (_sl (sh/exec-in-dir tmp nil (list "ln" "-s" (sh/path-join out "proof_value.lock") "bench/verify/proof_value.lock") ""))
+             (f3 (fx+ f2 (check-cmd "audit_proof_value rejects symlinked proof_value.lock (rc=1)"
+                           (run-aln root tmp "bench/verify/audit_proof_value.aln" nil) 1 "symlinked")))
+             (_rm1 (sh/rm-rf tmp))
+             (_rm2 (sh/rm-rf out)))
+        f3))))
+
+;; Minimal harness that reads rel and compares it, followed by extra definitions.
+(def- live-harness ((rel str) (extra str)) -> str
+  (cat "(def xa-cli-main () -> i64 !fs-ro (if (equal (read-file \"" rel "\") \"\") 1 0))\n" extra))
+
+;; Build one canonical sorted proof_value.lock string from a list of `(path role seal raw sites-suffix)` entries.
+(def- mk-lock-text ((rows (list str))) -> str
+  (cat (string-join (s/sort-strings rows) "\n") "\n"))
+
+;; Format one simple lock row `(path role seal raw sites-suffix)` where `body-raw` already omits canonical limit lines.
+(def- mk-lock-row ((p str) (role str) (seal str) (body-raw str) (sites-sfx str)) -> str
+  (let ((base (cat p " " role " " seal " " (crypto/sha256-hex body-raw))))
+    (if (fx= (len sites-sfx) 0) base (cat base " " sites-sfx))))
+
+;; Verify post-bootstrap migration paths PASS (retire debt, regen extracted, new coupled Tier-A, collateral update, lower limit)
+;; while debt swap, appended debt claim, stale/tampered lock, increased/restored/zero limit, weakened theorem, and dropped axioms FAIL.
+(def- test-proof-value-migrations ((root str)) -> i64 (!io !fs !exec)
+  (let ((tmp (sh/mktemp-dir "pv_migrations")))
+    (if (null tmp)
+      (fail-unit)
+      (let* ((_d1 (sh/mkdir-p (sh/path-join tmp "bench/verify/demo")))
+             (_d2 (sh/mkdir-p (sh/path-join tmp "tests")))
+             (_d3 (sh/mkdir-p (sh/path-join tmp ".github/workflows")))
+             (_d4 (sh/mkdir-p (sh/path-join tmp "tools/ci")))
+             (tc "leanprover/lean4:v4.36.0\n")
+             (_tc (write-file (sh/path-join tmp "lean-toolchain") tc))
+             (_pv (write-file (sh/path-join tmp "bench/verify/rv_proof_value.aln") "; pv\n"))
+             (_apv (write-file (sh/path-join tmp "bench/verify/audit_proof_value.aln") "; apv\n"))
+             (yml (read-file (sh/path-join root ".github/workflows/multi-target.yml")))
+             (_y1 (write-file (sh/path-join tmp ".github/workflows/multi-target.yml") yml))
+             (_y2 (write-file (sh/path-join tmp "tools/ci/multi-target.yml") yml))
+             (_rv (write-file (sh/path-join tmp "bench/verify/run_verify.aln")
+                    "(def rv-crypto-modules () (rv-crypto-modules-core))\n(def rv-crypto-modules-core () (list (vec \"DemoExt\" 'extracted \"bench/verify/demo/DemoExtracted.lean\" nil nil)))\n"))
+             (_vt (write-file (sh/path-join tmp "bench/verify/verif_targets.aln") "; marker\n"))
+             (_mk (write-file (sh/path-join tmp "Makefile")
+                    (cat ".PHONY: verify verify-provenance\nverify: verify-provenance\nverify-provenance:\n"
+                         "\t@set -eu; build/alien-run --lib-dir lib bench/verify/audit_proof_value.aln; \\\n"
+                         "\tbuild/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --all --require-lean; \\\n"
+                         "\tbuild/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit; \\\n"
+                         "\tbuild/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet \"$$PRE_PUSH_BASE\" --head HEAD; \\\n"
+                         "\tbuild/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet HEAD; \\\n"
+                         "\tbuild/alien-run --lib-dir lib bench/verify/audit_proof_value.aln --self-test; \\\n"
+                         "\tbuild/alien-run --lib-dir lib tests/lean_provenance_test.aln; \\\n"
+                         "\tbuild/alien-run --lib-dir lib tests/demo_diff_harness.aln --check\n")))
+             (gen1 "-- Generated by alien-lean\ndef demoVal : Nat := 1\n")
+             (ext-pre "-- @alien-proof: extracted\nimport DemoExtracted\n")
+             (ext-post "theorem ok_thm (n : Nat) : n + 0 = n := Nat.add_zero n\n#print axioms ok_thm\n")
+             (ext-body (cat ext-pre ext-post))
+             (ext1 (cat ext-pre "set_option maxHeartbeats 800000 in\n" ext-post))
+             (ext-seal (crypto/sha256-hex "@surface\nok_thm"))
+             (debt1 "theorem legacy_debt (n : Nat) : n = n := rfl\n")
+             (dh1 (live-harness "bench/verify/demo/DiffProof.lean" ""))
+             (dp1 "-- @alien-proof: pinned-model\n-- @alien-diff-harness: tests/demo_diff_harness.aln\ntheorem diff_ok (n : Nat) : n = n := rfl\n")
+             (_w1 (write-file (sh/path-join tmp "bench/verify/demo/DemoExtracted.lean") gen1))
+             (_w2 (write-file (sh/path-join tmp "bench/verify/demo/ExtProof.lean") ext1))
+             (_w3 (write-file (sh/path-join tmp "bench/verify/demo/DebtA.lean") debt1))
+             (_w4 (write-file (sh/path-join tmp "tests/demo_diff_harness.aln") dh1))
+             (_w5 (write-file (sh/path-join tmp "bench/verify/demo/DiffProof.lean") dp1))
+             (r-tc (mk-lock-row "lean-toolchain" "contract:domain" "@surface" tc ""))
+             (r-dh (mk-lock-row "tests/demo_diff_harness.aln" "contract:domain" "@surface" dh1 ""))
+             (r-gen (mk-lock-row "bench/verify/demo/DemoExtracted.lean" "support:generated" "@surface" gen1 ""))
+             (r-ext (mk-lock-row "bench/verify/demo/ExtProof.lean" "extract:DemoExtracted" ext-seal ext-body "2:maxHeartbeats:in:ok_thm=800000"))
+             (r-debt (mk-lock-row "bench/verify/demo/DebtA.lean" "debt:uncoupled" "@surface" debt1 ""))
+             (r-dp (mk-lock-row "bench/verify/demo/DiffProof.lean" "pinned:demo_diff_harness" "@surface" dp1 ""))
+             (_lk0 (write-file (sh/path-join tmp "bench/verify/proof_value.lock")
+                     (mk-lock-text (list r-tc r-dh r-gen r-ext r-debt r-dp))))
+             (_gi (sh/exec-in-dir tmp nil (list "git" "init" "-q") ""))
+             (_gc1 (sh/exec-in-dir tmp nil (list "git" "config" "user.email" "test@alien.invalid") ""))
+             (_gc2 (sh/exec-in-dir tmp nil (list "git" "config" "user.name" "Alien Test") ""))
+             (_ga0 (sh/exec-in-dir tmp nil (list "git" "add" "-A") ""))
+             (_gm0 (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "base") ""))
+             (ratchet (lambda () (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-ratchet" "HEAD~1" "--head" "HEAD"))))
+             (reset1 (lambda () (sh/exec-in-dir tmp nil (list "git" "reset" "--hard" "-q" "HEAD~1") "")))
+             ;; PASS (1): retiring DebtA.lean (Debt 1->0) + updating proof_value.lock
+             (_m1a (sh/exec-in-dir tmp nil (list "git" "rm" "-q" "bench/verify/demo/DebtA.lean") ""))
+             (_m1b (write-file (sh/path-join tmp "bench/verify/proof_value.lock") (mk-lock-text (list r-tc r-dh r-gen r-ext r-dp))))
+             (_m1c (sh/exec-in-dir tmp nil (list "git" "add" "-A") ""))
+             (_m1d (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "retire DebtA") ""))
+             (f0 (check-cmd "migration PASS (1): retiring Debt file (Debt 1->0) + lock update passes (rc=0)" (ratchet) 0 "[PASS]"))
+             (_r1 (reset1))
+             ;; PASS (2): regenerating DemoExtracted.lean + updating proof_value.lock
+             (gen2 "-- Generated by alien-lean\ndef demoVal : Nat := 2\n")
+             (_m2a (write-file (sh/path-join tmp "bench/verify/demo/DemoExtracted.lean") gen2))
+             (_m2b (write-file (sh/path-join tmp "bench/verify/proof_value.lock")
+                     (mk-lock-text (list r-tc r-dh (mk-lock-row "bench/verify/demo/DemoExtracted.lean" "support:generated" "@surface" gen2 "") r-ext r-debt r-dp))))
+             (_m2c (sh/exec-in-dir tmp nil (list "git" "add" "-A") ""))
+             (_m2d (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "regen extracted") ""))
+             (f1 (fx+ f0 (check-cmd "migration PASS (2): regenerating extracted file + lock update passes (rc=0)" (ratchet) 0 "[PASS]")))
+             (_r2 (reset1))
+             ;; PASS (3): adding new coupled Tier-A proof + updating proof_value.lock
+             (new-cp "-- @alien-proof: extracted\nimport DemoExtracted\ntheorem new_ok (n : Nat) : n + demoVal = n + 1 := rfl\n#print axioms new_ok\n")
+             (new-seal (crypto/sha256-hex "@surface\nnew_ok"))
+             (_m3a (write-file (sh/path-join tmp "bench/verify/demo/NewCoupled.lean") new-cp))
+             (_m3b (write-file (sh/path-join tmp "bench/verify/proof_value.lock")
+                     (mk-lock-text (list r-tc r-dh r-gen r-ext r-debt r-dp
+                                         (mk-lock-row "bench/verify/demo/NewCoupled.lean" "extract:DemoExtracted" new-seal new-cp "")))))
+             (_m3c (sh/exec-in-dir tmp nil (list "git" "add" "-A") ""))
+             (_m3d (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "add coupled Tier-A proof") ""))
+             (f2 (fx+ f1 (check-cmd "migration PASS (3): adding new coupled Tier-A proof + lock update passes (rc=0)" (ratchet) 0 "[PASS]")))
+             (_r3 (reset1))
+             ;; PASS (4): updating pinned collateral harness + updating proof_value.lock
+             (dh2 (live-harness "bench/verify/demo/DiffProof.lean" "(def extra () -> i64 42)\n"))
+             (_m4a (write-file (sh/path-join tmp "tests/demo_diff_harness.aln") dh2))
+             (_m4b (write-file (sh/path-join tmp "bench/verify/proof_value.lock")
+                     (mk-lock-text (list r-tc (mk-lock-row "tests/demo_diff_harness.aln" "contract:domain" "@surface" dh2 "") r-gen r-ext r-debt r-dp))))
+             (_m4c (sh/exec-in-dir tmp nil (list "git" "add" "-A") ""))
+             (_m4d (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "update collateral harness") ""))
+             (f3 (fx+ f2 (check-cmd "migration PASS (4): updating pinned collateral harness + lock update passes (rc=0)" (ratchet) 0 "[PASS]")))
+             (_r4 (reset1))
+             (f13 (test-proof-value-migrations-neg root tmp r-tc r-dh r-gen r-ext r-debt r-dp ext-pre ext-post ext-body ext1 ext-seal debt1 gen2 f3))
+             (_rm (sh/rm-rf tmp)))
+        f13))))
+
+;; Negative & limit-ratchet migration tests (FAIL 5..9c + PASS/FAIL 8c) inside the isolated proof_value.lock fixture.
+(def- test-proof-value-migrations-neg ((root str) (tmp str) (r-tc str) (r-dh str) (r-gen str) (r-ext str) (r-debt str) (r-dp str)
+                                       (ext-pre str) (ext-post str) (ext-body str) (ext1 str) (ext-seal str) (debt1 str) (gen2 str) (f3 i64)) -> i64 (!io !fs !exec)
+  (let* ((ratchet (lambda () (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-ratchet" "HEAD~1" "--head" "HEAD"))))
+         (reset1 (lambda () (sh/exec-in-dir tmp nil (list "git" "reset" "--hard" "-q" "HEAD~1") "")))
+         ;; FAIL (5): debt swap (retire DebtA + add DebtB)
+         (debt2 "theorem swapped_debt (n : Nat) : n = n := rfl\n")
+         (_m5a (sh/exec-in-dir tmp nil (list "git" "rm" "-q" "bench/verify/demo/DebtA.lean") ""))
+         (_m5b (write-file (sh/path-join tmp "bench/verify/demo/DebtB.lean") debt2))
+         (_m5c (write-file (sh/path-join tmp "bench/verify/proof_value.lock")
+                 (mk-lock-text (list r-tc r-dh r-gen r-ext r-dp (mk-lock-row "bench/verify/demo/DebtB.lean" "debt:uncoupled" "@surface" debt2 "")))))
+         (_m5d (sh/exec-in-dir tmp nil (list "git" "add" "-A") ""))
+         (_m5e (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "debt swap") ""))
+         (f4 (fx+ f3 (check-cmd "migration FAIL (5): debt swap (retire DebtA + add DebtB) rejected (rc=1)" (ratchet) 1 "new or swapped Debt forbidden")))
+         (_r5 (reset1))
+         ;; FAIL (6): appended claim in existing debt file (even with lock update)
+         (debt-app (cat debt1 "theorem extra_debt (n : Nat) : n = n := rfl\n"))
+         (_m6a (write-file (sh/path-join tmp "bench/verify/demo/DebtA.lean") debt-app))
+         (_m6b (write-file (sh/path-join tmp "bench/verify/proof_value.lock")
+                 (mk-lock-text (list r-tc r-dh r-gen r-ext r-dp (mk-lock-row "bench/verify/demo/DebtA.lean" "debt:uncoupled" "@surface" debt-app "")))))
+         (_m6c (sh/exec-in-dir tmp nil (list "git" "add" "-A") ""))
+         (_m6d (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "append claim in debt") ""))
+         (f5 (fx+ f4 (check-cmd "migration FAIL (6): appended claim in existing Debt file rejected (rc=1)" (ratchet) 1 "Debt obligation surface modified")))
+         (_r6 (reset1))
+         ;; FAIL (7): stale / tampered proof_value.lock
+         (_m7a (write-file (sh/path-join tmp "bench/verify/demo/DemoExtracted.lean") gen2))
+         (_m7b (sh/exec-in-dir tmp nil (list "git" "add" "-A") ""))
+         (_m7c (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "stale lock") ""))
+         (f6 (fx+ f5 (check-cmd "migration FAIL (7): stale/tampered proof_value.lock rejected (rc=1)" (ratchet) 1 "do not match proof_value.lock")))
+         (_r7 (reset1))
+         ;; FAIL (8a): increased maxHeartbeats (800000 -> 1600000) & zero maxHeartbeats 0
+         (_m8a (write-file (sh/path-join tmp "bench/verify/demo/ExtProof.lean") (cat ext-pre "set_option maxHeartbeats 1600000 in\n" ext-post)))
+         (_m8b (write-file (sh/path-join tmp "bench/verify/proof_value.lock")
+                 (mk-lock-text (list r-tc r-dh r-gen r-debt r-dp (mk-lock-row "bench/verify/demo/ExtProof.lean" "extract:DemoExtracted" ext-seal ext-body "2:maxHeartbeats:in:ok_thm=1600000")))))
+         (_m8c (sh/exec-in-dir tmp nil (list "git" "add" "-A") ""))
+         (_m8d (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "raise maxHeartbeats") ""))
+         (f7 (fx+ f6 (check-cmd "migration FAIL (8a): increased maxHeartbeats rejected (rc=1)" (ratchet) 1 "resource limit")))
+         (_r8a (reset1))
+         (_m8z1 (write-file (sh/path-join tmp "bench/verify/demo/ExtProof.lean") (cat ext-pre "set_option maxHeartbeats 0 in\n" ext-post)))
+         (_m8z2 (write-file (sh/path-join tmp "bench/verify/proof_value.lock")
+                  (mk-lock-text (list r-tc r-dh r-gen r-debt r-dp (mk-lock-row "bench/verify/demo/ExtProof.lean" "extract:DemoExtracted" ext-seal (cat ext-pre "set_option maxHeartbeats 0 in\n" ext-post) "")))))
+         (_m8z3 (sh/exec-in-dir tmp nil (list "git" "add" "-A") ""))
+         (_m8z4 (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "zero maxHeartbeats") ""))
+         (f8 (fx+ f7 (check-cmd "migration FAIL (8b): zero/unlimited maxHeartbeats 0 rejected (rc=1)" (ratchet) 1 "untracked, zero")))
+         (_r8z (reset1))
+         ;; PASS + FAIL (8c): lower maxHeartbeats 800000 -> 400000 passes, then restoring 400000 -> 800000 fails!
+         (_m8l1 (write-file (sh/path-join tmp "bench/verify/demo/ExtProof.lean") (cat ext-pre "set_option maxHeartbeats 400000 in\n" ext-post)))
+         (_m8l2 (write-file (sh/path-join tmp "bench/verify/proof_value.lock")
+                  (mk-lock-text (list r-tc r-dh r-gen r-debt r-dp (mk-lock-row "bench/verify/demo/ExtProof.lean" "extract:DemoExtracted" ext-seal ext-body "2:maxHeartbeats:in:ok_thm=400000")))))
+         (_m8l3 (sh/exec-in-dir tmp nil (list "git" "add" "-A") ""))
+         (_m8l4 (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "lower maxHeartbeats") ""))
+         (f9 (fx+ f8 (check-cmd "migration PASS (8c-1): lowering maxHeartbeats 800000->400000 + lock update passes (rc=0)" (ratchet) 0 "[PASS]")))
+         (_m8r1 (write-file (sh/path-join tmp "bench/verify/demo/ExtProof.lean") ext1))
+         (_m8r2 (write-file (sh/path-join tmp "bench/verify/proof_value.lock")
+                  (mk-lock-text (list r-tc r-dh r-gen r-ext r-debt r-dp))))
+         (_m8r3 (sh/exec-in-dir tmp nil (list "git" "add" "-A") ""))
+         (_m8r4 (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "restore maxHeartbeats") ""))
+         (f10 (fx+ f9 (check-cmd "migration FAIL (8c-2): restoring maxHeartbeats 400000->800000 rejected (rc=1)" (ratchet) 1 "resource limit")))
+         (_r8r (sh/exec-in-dir tmp nil (list "git" "reset" "--hard" "-q" "HEAD~2") ""))
+         ;; FAIL (9a): weakened theorem (: True) on retained non-debt file
+         (ext-weak-post "theorem ok_thm (n : Nat) : True := trivial\n#print axioms ok_thm\n")
+         (_m9a (write-file (sh/path-join tmp "bench/verify/demo/ExtProof.lean") (cat ext-pre "set_option maxHeartbeats 800000 in\n" ext-weak-post)))
+         (_m9b (write-file (sh/path-join tmp "bench/verify/proof_value.lock")
+                 (mk-lock-text (list r-tc r-dh r-gen r-debt r-dp (mk-lock-row "bench/verify/demo/ExtProof.lean" "extract:DemoExtracted" ext-seal (cat ext-pre ext-weak-post) "2:maxHeartbeats:in:ok_thm=800000")))))
+         (_m9c (sh/exec-in-dir tmp nil (list "git" "add" "-A") ""))
+         (_m9d (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "weaken theorem to True") ""))
+         (f11 (fx+ f10 (check-cmd "migration FAIL (9a): weakened theorem (: True) rejected (rc=1)" (ratchet) 1 "weakened")))
+         (_r9a (reset1))
+         ;; FAIL (9b): weakened theorem (False ->) on retained non-debt file
+         (ext-vac-post "theorem ok_thm (n : Nat) : False -> n + 0 = n := fun h => False.elim h\n#print axioms ok_thm\n")
+         (_m9v1 (write-file (sh/path-join tmp "bench/verify/demo/ExtProof.lean") (cat ext-pre "set_option maxHeartbeats 800000 in\n" ext-vac-post)))
+         (_m9v2 (write-file (sh/path-join tmp "bench/verify/proof_value.lock")
+                  (mk-lock-text (list r-tc r-dh r-gen r-debt r-dp (mk-lock-row "bench/verify/demo/ExtProof.lean" "extract:DemoExtracted" ext-seal (cat ext-pre ext-vac-post) "2:maxHeartbeats:in:ok_thm=800000")))))
+         (_m9v3 (sh/exec-in-dir tmp nil (list "git" "add" "-A") ""))
+         (_m9v4 (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "weaken theorem to False ->") ""))
+         (f12 (fx+ f11 (check-cmd "migration FAIL (9b): weakened theorem (False ->) rejected (rc=1)" (ratchet) 1 "weakened")))
+         (_r9v (reset1))
+         ;; FAIL (9c): dropped #print axioms on retained non-debt file
+         (ext-drop-post "theorem ok_thm (n : Nat) : n + 0 = n := Nat.add_zero n\n")
+         (_m9d1 (write-file (sh/path-join tmp "bench/verify/demo/ExtProof.lean") (cat ext-pre "set_option maxHeartbeats 800000 in\n" ext-drop-post)))
+         (_m9d2 (write-file (sh/path-join tmp "bench/verify/proof_value.lock")
+                  (mk-lock-text (list r-tc r-dh r-gen r-debt r-dp (mk-lock-row "bench/verify/demo/ExtProof.lean" "extract:DemoExtracted" "@surface" (cat ext-pre ext-drop-post) "2:maxHeartbeats:in:ok_thm=800000")))))
+         (_m9d3 (sh/exec-in-dir tmp nil (list "git" "add" "-A") ""))
+         (_m9d4 (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "drop print axioms") ""))
+         (f13 (fx+ f12 (check-cmd "migration FAIL (9c): dropped #print axioms rejected (rc=1)" (ratchet) 1 "dropped/renamed obligation"))))
+    f13))
+
+;; ---- Range fixtures: each case is one real commit on a small repository, judged by the trusted ratchet ----
+
+;; Write (path . text) edits; a nil text deletes the file.
+(def- apply-edits ((tmp str) (edits (list any))) -> i64 (!io !fs !exec)
+  (if (null edits)
+    0
+    (let* ((e (car edits)) (f (sh/path-join tmp (car e)))
+           (_d (sh/mkdir-p (sh/dirname f)))
+           (_w (if (null (cdr e)) (sh/rm-rf f) (write-file f (cdr e)))))
+      (apply-edits tmp (cdr edits)))))
+
+;; Override rows by path; a nil row removes the path.
+(def- merge-rows ((over (list any)) (m (map str any))) -> (map str any)
+  (cond
+    ((null over) m)
+    ((null (cdr (car over))) (merge-rows (cdr over) (del m (caar over))))
+    (t (merge-rows (cdr over) (put m (caar over) (cdr (car over)))))))
+
+;; Values of m for sorted keys.
+(def- row-values ((ks (list str)) (m (map str any)) (acc (list str))) -> (list str)
+  (if (null ks) (reverse acc) (row-values (cdr ks) m (cons (get m (car ks)) acc))))
+
+;; Commit edits plus lock rows on top of the base, run the ratchet over that one commit, and restore the base.
+(def- range-case ((root str) (tmp str) (base-rows (map str any)) (label str) (edits (list any)) (over (list any)) (want-rc i64) (want-sub str)) -> i64 (!io !fs !exec)
+  (let* ((_e (apply-edits tmp edits))
+         (_l (write-file (sh/path-join tmp "bench/verify/proof_value.lock")
+               (let ((m (merge-rows over base-rows))) (mk-lock-text (row-values (map-keys m) m nil)))))
+         (_a (sh/exec-in-dir tmp nil (list "git" "add" "-A" "-f") ""))
+         (_c (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "--allow-empty" "-m" label) ""))
+         (r (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-ratchet" "HEAD~1" "--head" "HEAD")))
+         (_r (sh/exec-in-dir tmp nil (list "git" "reset" "--hard" "-q" "HEAD~1") "")))
+    (check-cmd label r want-rc want-sub)))
+
+;; (path . row) pair for a Lean file whose only audited names are ids.
+(def- lean-row ((p str) (role str) (ids (list str)) (body str) (sites str)) -> any
+  (cons p (mk-lock-row p role
+            (if (null ids) "@surface" (crypto/sha256-hex (string-join (cons "@surface" (s/sort-strings ids)) "\n")))
+            body sites)))
+
+;; Paths of the range fixture.
+(def- d-path ((n str)) -> str (cat "bench/verify/demo/" n))
+
+;; Two-theorem extracted proof used by limit and identity cases, with an optional line before each theorem.
+(def- two-src ((la str) (lb str)) -> str
+  (cat "-- @alien-proof: extracted\nimport DemoExtracted\n" la "theorem a1 (n : Nat) : n + demoVal = n + 1 := rfl\n"
+       lb "theorem b1 : demoVal = 1 := rfl\n#print axioms a1\n#print axioms b1\n"))
+
+;; Makefile of the range fixture; extra recipe lines come first.
+(def- range-makefile ((defs str) (extra str)) -> str
+  (cat defs ".PHONY: verify verify-provenance\nverify: verify-provenance\nverify-provenance:\n"
+       "\t@set -eu; build/alien-run --lib-dir lib bench/verify/audit_proof_value.aln; \\\n"
+       "\tbuild/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --all --require-lean; \\\n"
+       "\tbuild/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit; \\\n"
+       "\tbuild/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet \"$$PRE_PUSH_BASE\" --head HEAD; \\\n"
+       "\tbuild/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet HEAD; \\\n"
+       "\tbuild/alien-run --lib-dir lib bench/verify/audit_proof_value.aln --self-test; \\\n"
+       "\tbuild/alien-run --lib-dir lib tests/lean_provenance_test.aln; \\\n" extra
+       "\tbuild/alien-run --lib-dir lib tests/demo_diff_harness.aln --check\n"))
+
+;; Debt file texts: a prunable model, a pending differential, and a proof over a hand-written spec module.
+(def- big-src ((mid str)) -> str
+  (cat "namespace Big\ndef m : Nat := 3\ntheorem keep : m = 3 := rfl\n" mid "#print axioms keep\nend Big\n"))
+(def- pend-src () -> str
+  "-- @alien-proof: pinned-model\n-- @alien-diff-harness: tests/demo_diff_harness.aln\ntheorem pend (n : Nat) : n = n := rfl\n")
+(def- spec-src () -> str
+  "-- @alien-proof: extracted\nimport SpecExtracted\ntheorem sp : specVal = 1 := rfl\n")
+(def- spec-mod-src () -> str "-- Generated by alien-lean\ndef specVal : Nat := 1\n")
+(def- gen-src () -> str "-- Generated by alien-lean\ndef demoVal : Nat := 1\n")
+(def- big-drop () -> str "theorem drop : m + 0 = 3 := rfl\n#print axioms drop\n")
+
+;; Real collateral copied into the range fixture.
+(def- os-pins-path () -> str "bench/verify/os/AlienOSModel.pins")
+(def- media-contract-path () -> str "bench/verify/media/MediaContract.txt")
+
+;; Files of the trusted base commit.
+(def- range-base-files ((root str)) -> (list any) !fs-ro
+  (let ((yml (read-file (sh/path-join root ".github/workflows/multi-target.yml"))))
+    (list (cons "lean-toolchain" "leanprover/lean4:v4.36.0\n")
+          (cons "bench/verify/rv_proof_value.aln" "; pv\n") (cons "bench/verify/audit_proof_value.aln" "; apv\n")
+          (cons ".github/workflows/multi-target.yml" yml) (cons "tools/ci/multi-target.yml" yml)
+          (cons "bench/verify/run_verify.aln"
+                (cat "(def rv-crypto-modules () (rv-crypto-modules-core))\n(def rv-crypto-modules-core () (list "
+                     "(vec \"DemoExt\" 'extracted \"bench/verify/demo/DemoExtracted.lean\" nil nil)\n"
+                     "  (vec \"SpecExt\" 'extracted \"bench/verify/demo/SpecExtracted.lean\" nil nil)))\n"))
+          (cons "bench/verify/verif_targets.aln" "; marker\n")
+          (cons "Makefile" (range-makefile "PRE_PUSH_BASE ?= origin/main\nexport PRE_PUSH_BASE\n" ""))
+          (cons "tests/demo_diff_harness.aln" (live-harness (d-path "Pend.lean") ""))
+          (cons (d-path "DemoContract.txt") "0 1 255\n")
+          (cons (os-pins-path) (read-file (sh/path-join root (os-pins-path))))
+          (cons (media-contract-path) (read-file (sh/path-join root (media-contract-path))))
+          (cons (d-path "DemoExtracted.lean") (gen-src)) (cons (d-path "SpecExtracted.lean") (spec-mod-src))
+          (cons (d-path "Two.lean") (two-src "set_option maxHeartbeats 400000 in\n" "set_option maxHeartbeats 800000 in\n"))
+          (cons (d-path "Pend.lean") (pend-src)) (cons (d-path "SpecProof.lean") (spec-src))
+          (cons (d-path "Plain.lean") "theorem plain (n : Nat) : n = n := rfl\n")
+          (cons (d-path "Big.lean") (big-src (big-drop))))))
+
+;; Lock rows of the trusted base commit.
+(def- range-base-rows ((root str)) -> (map str any) !fs-ro
+  (merge-rows
+    (list (lean-row "lean-toolchain" "contract:domain" nil "leanprover/lean4:v4.36.0\n" "")
+          (lean-row "tests/demo_diff_harness.aln" "contract:domain" nil (live-harness (d-path "Pend.lean") "") "")
+          (lean-row (d-path "DemoContract.txt") "contract:domain" nil "0 1 255\n" "")
+          (lean-row (os-pins-path) "contract:domain" nil (read-file (sh/path-join root (os-pins-path))) "")
+          (lean-row (media-contract-path) "contract:domain" nil (read-file (sh/path-join root (media-contract-path))) "")
+          (lean-row (d-path "DemoExtracted.lean") "support:generated" nil (gen-src) "")
+          (lean-row (d-path "SpecExtracted.lean") "debt:spec-input" nil (spec-mod-src) "")
+          (lean-row (d-path "Two.lean") "extract:DemoExtracted" (list "a1" "b1") (two-src "" "")
+                    "2:maxHeartbeats:in:a1=400000 3:maxHeartbeats:in:b1=800000")
+          (lean-row (d-path "Pend.lean") "debt:pending-diff" nil (pend-src) "")
+          (lean-row (d-path "SpecProof.lean") "debt:spec-input" nil (spec-src) "")
+          (lean-row (d-path "Plain.lean") "debt:uncoupled" nil "theorem plain (n : Nat) : n = n := rfl\n" "")
+          (lean-row (d-path "Big.lean") "debt:uncoupled" (list "Big.keep" "Big.drop") (big-src (big-drop)) ""))
+    (map)))
+
+;; Two.lean edit plus its lock row, for cases that change only that file.
+(def- two-case ((root str) (tmp str) (rows (map str any)) (label str) (src str) (ids (list str)) (body str) (sites str) (want-rc i64) (want-sub str)) -> i64 (!io !fs !exec)
+  (range-case root tmp rows label (list (cons (d-path "Two.lean") src))
+    (list (lean-row (d-path "Two.lean") "extract:DemoExtracted" ids body sites)) want-rc want-sub))
+
+;; Statement, lexer, identity and limit bypasses on a retained Tier-A proof.
+(def- range-proof-cases ((root str) (tmp str) (rows (map str any))) -> i64 (!io !fs !exec)
+  (let* ((hb "set_option maxHeartbeats 800000 in\n") (lo "set_option maxHeartbeats 400000 in\n") (ids (list "a1" "b1"))
+         (sl "2:maxHeartbeats:in:a1=400000 3:maxHeartbeats:in:b1=800000")
+         (body (two-src "" "")) (src (two-src lo hb))
+         (swap (lambda ((from str) (to str)) (vec (s/replace-all src from to) (s/replace-all body from to))))
+         (weak (lambda ((label str) (from str) (to str)) -> i64
+                 (let ((x (swap from to))) (two-case root tmp rows (cat "range FAIL: weakened to " label) (at x 0) ids (at x 1) sl 1 "weakened"))))
+         (st ": demoVal = 1 := rfl") (sn "(n : Nat) : n + demoVal = n + 1 := rfl")
+         (f0 (range-case root tmp rows "range PASS: unchanged tree" nil nil 0 "[PASS]"))
+         (f1 (fx+ f0 (weak ": (True)" st ": (True) := trivial")))
+         (f2 (fx+ f1 (weak "True by equation arms" sn "(n : Nat) : True\n  | _ => trivial")))
+         (f3 (fx+ f2 (weak "True behind a default argument" sn "(n : Nat := 0) : True := trivial")))
+         (f4 (fx+ f3 (weak ": (False) ->" st ": (False) -> demoVal = 1 := False.elim")))
+         (f5 (fx+ f4 (weak "forall _h : False" st ": forall _h : False, demoVal = 1 := False.elim")))
+         (q (cat "def q : Char := '\"'\nset_option maxHeartbeats 0 in\n"))
+         (f6 (fx+ f5 (two-case root tmp rows "range FAIL: maxHeartbeats 0 hidden behind a '\"' char literal" (cat src q "theorem z : demoVal = 1 := rfl\ndef r := '\"'\n")
+                       ids (cat body q "theorem z : demoVal = 1 := rfl\ndef r := '\"'\n") sl 1 "untracked, zero")))
+         (x7 (swap "#print axioms a1\n" "/- \n#print axioms a1\n-/\n"))
+         (f7 (fx+ f6 (two-case root tmp rows "range FAIL: commented #print axioms" (at x7 0) (list "b1") (at x7 1) sl 1 "dropped/renamed")))
+         (mv (lambda ((x str)) (s/replace-all x "import DemoExtracted\n" "import DemoExtracted\nnamespace Moved\n")))
+         (f8 (fx+ f7 (two-case root tmp rows "range FAIL: theorem moved to namespace Moved" (cat (mv src) "end Moved\n") (list "Moved.a1" "Moved.b1")
+                       (cat (mv body) "end Moved\n") "3:maxHeartbeats:in:Moved.a1=400000 4:maxHeartbeats:in:Moved.b1=800000" 1 "resource limit")))
+         (f9 (fx+ f8 (two-case root tmp rows "range FAIL: 800k limit traded from sibling b1 to a1" (cat (two-src hb "") "-- r\n") ids (cat body "-- r\n")
+                       "2:maxHeartbeats:in:a1=800000" 1 "resource limit")))
+         (c "theorem c1 : demoVal + 0 = 1 := rfl\n")
+         (f10 (fx+ f9 (two-case root tmp rows "range FAIL: 800k limit handed to a fresh theorem" (cat (two-src lo "") hb c) ids (cat body c)
+                        "2:maxHeartbeats:in:a1=400000 6:maxHeartbeats:in:c1=800000" 1 "resource limit")))
+         (f11 (fx+ f10 (two-case root tmp rows "range PASS: limits follow their owners through a refactor" (cat src c) ids (cat body c) sl 0 "[PASS]")))
+         (gen2 "-- Generated by alien-lean\ndef renamedVal : Nat := 1\n")
+         (f12 (fx+ f11 (range-case root tmp rows "range FAIL: extracted module no longer defines what the proof names"
+                         (list (cons (d-path "DemoExtracted.lean") gen2) (cons (d-path "Two.lean") (cat src "-- r\n")))
+                         (list (lean-row (d-path "DemoExtracted.lean") "support:generated" nil gen2 "")
+                               (lean-row (d-path "Two.lean") "extract:DemoExtracted" ids (cat body "-- r\n") sl))
+                         1 "no longer states anything"))))
+    (fx+ f12 (fx+ (range-spelling-cases root tmp rows src body ids sl)
+                (fx+ (range-reduced-cases root tmp rows src body ids sl) (range-wrapper-cases root tmp rows src body ids))))))
+
+;; Replacement statements that only show their emptiness once they are reduced, statements about something else, and
+;; theorems that Lean never adds. Each one is a real commit with a matching lockfile.
+(def- range-reduced-cases ((root str) (tmp str) (rows (map str any)) (src str) (body str) (ids (list str)) (sl str)) -> i64 (!io !fs !exec)
+  (let* ((st "theorem b1 : demoVal = 1 := rfl\n")
+         (put-b1 (lambda ((x str) (new str)) -> str (s/replace-all x st new)))
+         (swap (lambda ((label str) (new str)) -> i64
+                 (two-case root tmp rows (cat "range FAIL: b1 replaced by " label) (put-b1 src (cat "theorem b1 " new "\n")) ids
+                   (put-b1 body (cat "theorem b1 " new "\n")) sl 1 "weakened theorem or replaced statement")))
+         (f0 (swap "(fun p : Prop => p) True" ": (fun p : Prop => p) True := trivial"))
+         (f1 (fx+ f0 (swap "if True then True else False" ": if True then True else False := by simp")))
+         (f2 (fx+ f1 (swap "(if True then True else False)" ": (if True then True else False) := by simp")))
+         (f3 (fx+ f2 (swap "if True then True else 1 = 2" ": if True then True else 1 = 2 := by simp")))
+         (f4 (fx+ f3 (swap "let T := True; T" ": let T := True; T := trivial")))
+         (f5 (fx+ f4 (swap "(let x := True; x)" ": (let x := True; x) := trivial")))
+         (f6 (fx+ f5 (swap "(id) True" ": (id) True := trivial")))
+         (f7 (fx+ f6 (swap "id (a := True)" ": id (a := True) := trivial")))
+         (f8 (fx+ f7 (swap "id $ True" ": id $ True := trivial")))
+         (f9 (fx+ f8 (swap "Id True" ": Id True := trivial")))
+         (f10 (fx+ f9 (swap "forall n, Ne n n -> 1 = 2" (cat ": " (s/hex-to-bytes "e28880") " n : Nat, Ne n n " (s/hex-to-bytes "e28692") " 1 = 2 := fun _ h => absurd rfl h"))))
+         (f11 (fx+ f10 (swap "1 + 1 = 2" ": 1 + 1 = 2 := rfl")))
+         (f12 (fx+ f11 (swap "an unrelated fact" "(n : Nat) : n + 0 = n := rfl")))
+         (f13 (fx+ f12 (swap "a fact about another definition" ": Nat.gcdA 2 4 = 1 := rfl")))
+         (f14 (fx+ f13 (swap "an idle premise" ": demoVal = 2 -> demoVal = 1 := fun _ => rfl")))
+         (f15 (fx+ f14 (swap "an arithmetic identity on demoVal" ": demoVal + 0 = demoVal := rfl")))
+         (add (lambda ((label str) (from str) (to str) (rc i64) (sub str)) -> i64
+                (two-case root tmp rows label (s/replace-all src from to) ids (s/replace-all body from to) sl rc sub)))
+         (keep "range PASS: b1 strengthened by a conjunct")
+         (f16 (fx+ f15 (add keep st "theorem b1 : demoVal = 1 /\\ demoVal < 2 := by decide\n" 0 "[PASS]")))
+         (bad "quoted declarations")
+         (f17 (fx+ f16 (add "range FAIL: #exit above b1" st (cat "#exit\n" st) 1 bad)))
+         (f18 (fx+ f17 (add "range FAIL: #guard_msgs (drop error) above b1" st (cat "#guard_msgs (drop error) in\n" st) 1 bad)))
+         (f19 (fx+ f18 (add "range FAIL: b1 only quoted by a macro" st "macro \"mk\" : command => `(theorem b1 : demoVal = 1 := rfl)\n" 1 bad)))
+         (f20 (fx+ f19 (let ((own (lambda ((x str)) -> str (s/replace-all x "import DemoExtracted\n" "import DemoExtracted\ndef demoVal := 1\n"))))
+                         (two-case root tmp rows "range FAIL: local definition captures demoVal" (own src) ids (own body)
+                           "3:maxHeartbeats:in:a1=400000 4:maxHeartbeats:in:b1=800000" 1 "replaced statement")))))
+    f20))
+
+;; Two.lean with b1 restated as new after the declarations pre, judged as a real commit.
+(def- restated-case ((root str) (tmp str) (rows (map str any)) (label str) (src str) (body str) (ids (list str)) (pre str) (new str) (want-rc i64) (want-sub str)) -> i64 (!io !fs !exec)
+  (let* ((k (fx+ 1 (len (s/split-char pre 10)))) (st "theorem b1 : demoVal = 1 := rfl\n")
+         (put-in (lambda ((x str)) -> str
+                   (s/replace-all (s/replace-all x "import DemoExtracted\n" (cat "import DemoExtracted\n" pre)) st (cat "theorem b1 " new " := x\n")))))
+    (two-case root tmp rows label (put-in src) ids (put-in body)
+      (cat (str k) ":maxHeartbeats:in:a1=400000 " (str (fx+ k 1)) ":maxHeartbeats:in:b1=800000") want-rc want-sub)))
+
+;; Statements that drop `demoVal = 1` behind a branch, a tuple, a wrapper or a new meaning of its names, as real commits.
+(def- range-wrapper-cases ((root str) (tmp str) (rows (map str any)) (src str) (body str) (ids (list str))) -> i64 (!io !fs !exec)
+  (let* ((lost (lambda ((label str) (pre str) (new str)) -> i64
+                 (restated-case root tmp rows (cat "range FAIL: b1 lost behind " label) src body ids pre new 1 "weakened theorem or replaced statement")))
+         (f0 (lost "a named ite" "" ": ite (c := True) (t := True) (e := demoVal = 1)"))
+         (f1 (fx+ f0 (lost "an explicit ite" "" ": @ite Prop True instDecidableTrue True (demoVal = 1)")))
+         (f2 (fx+ f1 (lost "a condition settled by arithmetic" "" "(n : Nat) : if n + 0 = n then True else demoVal = 1")))
+         (f3 (fx+ f2 (lost "a tuple pattern" "" ": let (p, _) := (True, demoVal = 1); p")))
+         (f4 (fx+ f3 (lost "match Bool.true" "" ": match Bool.true with | true => True | false => demoVal = 1")))
+         (f5 (fx+ f4 (lost "a structure literal" "" ": ({ fst := True, snd := demoVal = 1 } : PProd Prop Prop).fst")))
+         (f6 (fx+ f5 (lost "a PLift hypothesis" "" "(h : PLift (demoVal = 1)) : demoVal = 1")))
+         (f7 (fx+ f6 (lost "a constant predicate" "def Checked (_ : Prop) : Prop := True\n" ": Checked (demoVal = 1)")))
+         (f8 (fx+ f7 (lost "an ignoring function" "def ign (_ : Nat) : Prop := True\n" ": ign demoVal")))
+         (f9 (fx+ f8 (lost "a section variable" "variable (demoVal : Nat)\n" ": demoVal = 1")))
+         (f10 (fx+ f9 (lost "an instance variable" "variable [MyCtx]\n" ": demoVal = 1")))
+         (f11 (fx+ f10 (restated-case root tmp rows "range FAIL: command elaborator above b1" src body ids "@[command_elab skipnext] def e : Nat := 1\n" ": demoVal = 1" 1 "quoted declarations"))))
+    (fx+ f11 (fx+ (restated-case root tmp rows "range PASS: b1 under a transparent local predicate" src body ids "def Says (p : Prop) : Prop := p\n" ": Says (demoVal = 1)" 0 "[PASS]")
+                (range-head-cases root tmp rows src body ids)))))
+
+;; Statements that keep `demoVal = 1` only as an argument of something that ignores it, and instances of fake classes, as
+;; real commits. Lean 4.36.0 proves each of them without the old statement.
+(def- range-head-cases ((root str) (tmp str) (rows (map str any)) (src str) (body str) (ids (list str))) -> i64 (!io !fs !exec)
+  (let* ((lost (lambda ((label str) (pre str) (new str)) -> i64
+                 (restated-case root tmp rows (cat "range FAIL: b1 lost behind " label) src body ids pre new 1 "weakened theorem or replaced statement")))
+         (chk "structure Chk where\n  a : Prop\n  b : Prop\n") (to (s/hex-to-bytes "e28692"))
+         (f0 (lost "Function.const with a named type" "" (cat ": Function.const (" (s/hex-to-bytes "ceb2") " := Prop) True (demoVal = 1)")))
+         (f1 (fx+ f0 (lost "Nat.rec" "" ": Nat.rec (motive := fun _ => Prop) (demoVal = 1) (fun _ _ => True) 1")))
+         (f2 (fx+ f1 (lost "a tactic term" "" (cat ": (by exact fun _ => True : Prop " to " Prop) (demoVal = 1)"))))
+         (f3 (fx+ f2 (lost "a field function" chk ": Chk.a (Chk.mk True (demoVal = 1))")))
+         (f4 (fx+ f3 (lost "a class method" "class K (T : Type) where\n  v : T -> Prop\ninstance : K Prop := K.mk (fun _ => True)\n" ": K.v (demoVal = 1)")))
+         (f5 (fx+ f4 (lost "Prod.swap" "" ": (Prod.swap (demoVal = 1, True)).1")))
+         (f6 (fx+ f5 (lost "Option.getD" "" ": (Option.some True).getD (demoVal = 1)")))
+         (f7 (fx+ f6 (lost "Nonempty" "" ": Nonempty (Option (PLift (demoVal = 1)))")))
+         (f8 (fx+ f7 (lost "a free witness" "" ": exists n : Nat, n = 0 \\/ demoVal = 1")))
+         (f9 (fx+ f8 (lost "a local JoinSemilattice" "structure FakeS where\nclass JoinSemilattice (T : Type) where\n  boom : False\nvariable [JoinSemilattice FakeS]\n" ": demoVal = 1")))
+         (f10 (fx+ f9 (lost "a local AValModel" "class AValModel where\n  boom : False\nvariable [AValModel]\n" ": demoVal = 1"))))
+    (fx+ (range-seal-cases root tmp rows src body ids)
+         (fx+ f10 (restated-case root tmp rows "range PASS: b1 behind a pair that is swapped back" src body ids "" ": (Prod.swap (0 < 1, demoVal = 1)).1" 0 "[PASS]")))))
+
+;; Statements that lean on a collection function, a type without values, the fields of a type nobody read, a component
+;; applied as a function, a composition or a free witness, as real commits next to one that only looks similar.
+(def- range-seal-cases ((root str) (tmp str) (rows (map str any)) (src str) (body str) (ids (list str))) -> i64 (!io !fs !exec)
+  (let* ((lost (lambda ((label str) (pre str) (new str)) -> i64
+                 (restated-case root tmp rows (cat "range FAIL: b1 lost behind " label) src body ids pre new 1 "weakened theorem or replaced statement")))
+         (val "structure Chk where\n  ok : Prop\n  val : Prop\n") (x (s/hex-to-bytes "c397")) (o (s/hex-to-bytes "e29fa8")) (c (s/hex-to-bytes "e29fa9"))
+         (f0 (lost "List.dropLast" "" ": List.dropLast [demoVal = 1] = []"))
+         (f1 (fx+ f0 (lost "List.isPrefixOf" "" ": List.isPrefixOf [] [demoVal] = true")))
+         (f2 (fx+ f1 (lost "a structure with a false field" "structure EvilA where\n  h : 0 = 1\n" "(e1 e2 : EvilA) : e1 = e2 /\\ demoVal = 1")))
+         (f3 (fx+ f2 (lost "an inductive type without a first value" "inductive EvilB : Type where\n  | mk : EvilB -> EvilB\n" "(e1 e2 : EvilB) : e1 = e2 /\\ demoVal = 1")))
+         (f4 (fx+ f3 (lost "a second field named val" val (cat ": (" o "demoVal = 1, True" c " : Chk).val"))))
+         (f5 (fx+ f4 (lost "a second field named val behind a let" val (cat ": let c : Chk := " o "demoVal = 1, True" c "; c.val"))))
+         (f6 (fx+ f5 (lost "a field by number" "structure Chk where\n  ok : Prop\n  fst : Prop\n" ": ({ fst := demoVal = 1, ok := True } : Chk).1")))
+         (f7 (fx+ f6 (lost "a component of a subtype" "" "(p : {f : Prop -> Prop // forall q, f q}) : p.1 (demoVal = 1)")))
+         (f8 (fx+ f7 (lost "a component of a pair" "" (cat "(p : (Prop -> Prop) " x " Nat) (h : forall q, p.1 q) : p.1 (demoVal = 1)"))))
+         (f9 (fx+ f8 (lost "a composition" "" (cat ": (Prod.fst " (s/hex-to-bytes "e28898") " fun x : Prop => (True, x)) (demoVal = 1)"))))
+         (f10 (fx+ f9 (lost "a free proposition" "" ": exists p : Prop, p \\/ demoVal = 1")))
+         (f11 (fx+ f10 (lost "a free Bool" "" ": exists b : Bool, b \\/ demoVal = 1")))
+         (f12 (fx+ f11 (lost "a premise a witness breaks" "" ": exists n : Nat, n = 0 -> demoVal = 1"))))
+    (fx+ (fx+ f12 (range-choice-cases root tmp rows src body ids)) (restated-case root tmp rows "range PASS: b1 as a component of a pair type" src body ids "" (cat ": (" o "0 < 1, demoVal = 1" c " : 0 < 1 /\\ demoVal = 1).2") 0 "[PASS]"))))
+
+;; Statements with a branch that a free witness settles, as real commits next to one that keeps `demoVal = 1` in front.
+(def- range-choice-cases ((root str) (tmp str) (rows (map str any)) (src str) (body str) (ids (list str))) -> i64 (!io !fs !exec)
+  (let* ((lost (lambda ((label str) (new str)) -> i64
+                 (restated-case root tmp rows (cat "range FAIL: b1 lost behind " label) src body ids "" new 1 "weakened theorem or replaced statement")))
+         (x (cat " " (s/hex-to-bytes "c397") " "))
+         (f0 (lost "a sum" ": exists n : Nat, n + n = 4 \\/ demoVal = 1"))
+         (f1 (fx+ f0 (lost "a component of a pair" (cat ": exists p : Nat" x "Nat, p.1 = 2 \\/ demoVal = 1"))))
+         (f2 (fx+ f1 (lost "a sum with a constant" ": exists n : Nat, n + 3 = 10 \\/ demoVal = 1")))
+         (f3 (fx+ f2 (lost "a square" ": exists n : Nat, n * n = 49 \\/ demoVal = 1")))
+         (f4 (fx+ f3 (lost "a component of 16" (cat ": exists p : " (s/repeat (cat "Nat" x) 15) "Nat, p.1 = 2 \\/ demoVal = 1"))))
+         (f5 (fx+ f4 (lost "a closed sum" ": (exists n : Nat, n + n = 4) \\/ demoVal = 1")))
+         (f6 (fx+ f5 (lost "a closed square" ": (exists n : Nat, n * n = 49) \\/ demoVal = 1")))
+         (f7 (fx+ f6 (lost "a closed sum on the right" ": demoVal = 1 \\/ (exists n : Nat, n + 3 = 10)")))
+         (f8 (fx+ f7 (lost "closed components of a pair" (cat ": (exists p : Nat" x "Nat, p.1 + p.2 = 7) \\/ demoVal = 1"))))
+         (f9 (fx+ f8 (lost "a closed square below an idle witness" ": exists m : Nat, (exists n : Nat, n * n = 49) \\/ demoVal = 1")))
+         (f10 (fx+ f9 (lost "a closed negated premise" ": Not (exists n : Nat, n + n = 4) -> demoVal = 1")))
+         (f11 (fx+ f10 (lost "a closed negated forall" ": (Not (forall n : Nat, Not (n + n = 4))) \\/ demoVal = 1")))
+         (f12 (fx+ f11 (lost "a closed sum in the middle" ": demoVal = 1 \\/ (exists n : Nat, n + n = 4) \\/ demoVal = 2")))
+         (f13 (fx+ f12 (lost "a closed sum on the left, twice" ": ((exists n : Nat, n + n = 4) \\/ demoVal = 1) \\/ demoVal = 1")))
+         (f14 (fx+ f13 (lost "a sum below its own exists" ": (exists n : Nat, n + n = 4 \\/ demoVal = 1) \\/ demoVal = 1")))
+         (f15 (fx+ f14 (lost "a sum in the middle of an exists" ": exists n : Nat, demoVal = 1 \\/ n + n = 4 \\/ demoVal = 2")))
+         (f16 (fx+ f15 (lost "an equivalence with itself or more" ": (exists n : Nat, n + n = 4) <-> (exists n : Nat, n + n = 4) \\/ demoVal = 1"))))
+    (fx+ f16 (restated-case root tmp rows "range PASS: b1 in front of a free witness" src body ids "" ": demoVal = 1 /\\ exists n : Nat, n + n = 4" 0 "[PASS]"))))
+
+;; Spellings of weak statements and hidden text that Lean 4.36.0 accepts, each on the retained Tier-A proof.
+(def- range-spelling-cases ((root str) (tmp str) (rows (map str any)) (src str) (body str) (ids (list str)) (sl str)) -> i64 (!io !fs !exec)
+  (let* ((swap (lambda ((label str) (from str) (to str) (sub str)) -> i64
+                 (two-case root tmp rows (cat "range FAIL: " label) (s/replace-all src from to) ids (s/replace-all body from to) sl 1 sub)))
+         (st ": demoVal = 1 := rfl") (sn "(n : Nat) : n + demoVal = n + 1 := rfl")
+         (f0 (swap "show Prop from True" st ": (show Prop from True) := trivial" "weakened"))
+         (f1 (fx+ f0 (swap "show Prop from False ->" st ": (show Prop from False -> demoVal = 1) := fun h => h.elim" "weakened")))
+         (f2 (fx+ f1 (swap "letI True" sn "(n : Nat) : letI _ := n; True := trivial" "weakened")))
+         (f3 (fx+ f2 (swap "haveI True" sn "(n : Nat) : haveI _ := n; True := trivial" "weakened")))
+         (f4 (fx+ f3 (swap "newline let (True)" sn "(n : Nat) : let _ := n\n  (True) := trivial" "weakened")))
+         (f5 (fx+ f4 (swap "newline let False ->" sn "(n : Nat) : let _ := n\n  False -> 1 = 2 := fun h => h.elim" "weakened")))
+         (f6 (fx+ f5 (swap "newline have True" sn "(n : Nat) : have _ := n\n  True := trivial" "weakened")))
+         (f7 (fx+ f6 (swap "reflexive 1 = 1" st ": 1 = 1 := rfl" "weakened")))
+         (f8 (fx+ f7 (swap "reflexive x = x" sn "(x : Nat) : x = x := rfl" "weakened")))
+         (vf "variable (hf : False)\n")
+         (f9 (fx+ f8 (two-case root tmp rows "range FAIL: variable (hf : False)" (cat src vf) ids (cat body vf) sl 1 "weakened")))
+         (b1 "theorem b1 : demoVal = 1 := rfl\n")
+         (hide (lambda ((open str)) -> i64
+                 (let ((off (lambda ((x str)) -> str (s/replace-all x b1 (cat open "\n" b1 "-/\n")))))
+                   (two-case root tmp rows (cat "range FAIL: theorem commented out by " open) (off (two-src "set_option maxHeartbeats 400000 in\n" ""))
+                     ids (off (two-src "" "")) "2:maxHeartbeats:in:a1=400000" 1 "dropped/renamed"))))
+         (f10 (fx+ f9 (hide "/--/")))
+         (f11 (fx+ f10 (hide "/-!/")))
+         (q "def q : Nat := (s!\"{['}', '\"'].length}\").length\nset_option maxHeartbeats 0\n-- \"\n")
+         (f12 (fx+ f11 (two-case root tmp rows "range FAIL: maxHeartbeats 0 hidden behind an interpolated char literal"
+                         (cat src q) ids (cat body q) sl 1 "ambiguous Lean lexing"))))
+    f12))
+
+;; Role, coupling and debt transitions.
+(def- range-role-cases ((root str) (tmp str) (rows (map str any))) -> i64 (!io !fs !exec)
+  (let* ((judge (lambda ((label str) (edits (list any)) (over (list any)) (rc i64) (sub str)) -> i64 (range-case root tmp rows label edits over rc sub)))
+         (imp "-- @alien-proof: extracted\nimport DemoExtracted\n")
+         (unused (cat imp "theorem u (n : Nat) : n + 0 = n := rfl\n#print axioms u\n"))
+         (used (cat imp "theorem u : demoVal = 1 := rfl\n#print axioms u\n"))
+         (up (cat imp "theorem plain (n : Nat) : n = n := rfl\n")) (up2 (cat up "theorem link : demoVal = 1 := rfl\n"))
+         (nw (d-path "New.lean")) (pl (d-path "Plain.lean")) (pe (d-path "Pend.lean")) (bg (d-path "Big.lean")) (sp (d-path "SpecProof.lean"))
+         (f0 (judge "range PASS: new proof about its extracted module" (list (cons nw used)) (list (lean-row nw "extract:DemoExtracted" (list "u") used "")) 0 "[PASS]"))
+         (f1 (fx+ f0 (judge "range FAIL: new proof with an unused import" (list (cons nw unused)) (list (lean-row nw "extract:DemoExtracted" (list "u") unused "")) 1 "an unused import is not a link")))
+         (f2 (fx+ f1 (judge "range FAIL: role suffix names another module" (list (cons nw used)) (list (lean-row nw "extract:OtherExtracted" (list "u") used "")) 1 "role suffix")))
+         (f3 (fx+ f2 (judge "range FAIL: debt promoted by an unused import" (list (cons pl up)) (list (lean-row pl "extract:DemoExtracted" nil up "")) 1 "an unused import is not a link")))
+         (f4 (fx+ f3 (judge "range PASS: debt promoted by a real extraction link" (list (cons pl up2)) (list (lean-row pl "extract:DemoExtracted" nil up2 "")) 0 "[PASS]")))
+         (f5 (fx+ f4 (judge "range FAIL: lockfile-only debt:pending-diff flip" nil (list (lean-row pe "pinned:demo" nil (pend-src) "")) 1 "needs a newly wired")))
+         (unref (cat up "theorem link (_unused : Nat := demoVal) (n : Nat) : n + 0 = n := rfl\n"))
+         (loose (lambda ((label str) (stmt str)) -> i64
+                  (let ((x (cat imp "theorem u " stmt "\n#print axioms u\n")))
+                    (range-case root tmp rows (cat "range FAIL: new proof that only mentions demoVal in " label) (list (cons nw x))
+                      (list (lean-row nw "extract:DemoExtracted" (list "u") x "")) 1 "an unused import is not a link"))))
+         (f5 (fx+ f5 (loose "an unused local function" "(n : Nat) : let unused (n : Nat) := demoVal; n + 0 = n := rfl")))
+         (f5 (fx+ f5 (loose "a discarded typed argument" "(n : Nat) : (fun _ : Nat => n + 0 = n) demoVal := rfl")))
+         (f5 (fx+ f5 (loose "a discarded named argument" "(n : Nat) : (fun _x => n + 0 = n) demoVal := rfl")))
+         (f5 (fx+ f5 (loose "an unrelated premise" "(n : Nat) : demoVal = 3 -> n + 0 = n := fun _ => rfl")))
+         (f5 (fx+ f5 (loose "0 * demoVal" "(n : Nat) : n + 0 * demoVal = n := by simp")))
+         (f5 (fx+ f5 (loose "demoVal * 0" "(n : Nat) : n + demoVal * 0 = n := by simp")))
+         (f5b (fx+ f5 (judge "range FAIL: debt promoted by an unused default argument" (list (cons pl unref)) (list (lean-row pl "extract:DemoExtracted" nil unref "")) 1 "an unused import is not a link")))
+         (h2 "tests/new_diff_harness.aln") (pend2 (s/replace-all (pend-src) "tests/demo_diff_harness.aln" h2))
+         (wire (range-makefile "PRE_PUSH_BASE ?= origin/main\nexport PRE_PUSH_BASE\n" "\tbuild/alien-run --lib-dir lib tests/new_diff_harness.aln --check; \\\n"))
+         (up-row (lean-row pe "pinned:demo" nil pend2 ""))
+         (lam (cat "(def xa-cli-main () -> i64 !fs-ro (let ((_unused (lambda () (equal (read-file \"" pe "\") \"\")))) 0))\n"))
+         (f5c (fx+ f5b (judge "range FAIL: pending-diff with a harness whose only comparison is an uncalled lambda"
+                         (list (cons pe pend2) (cons "Makefile" wire) (cons h2 lam)) (list up-row) 1 "is a no-op")))
+         (cmp (cat "(equal (read-file \"" pe "\") \"\")"))
+         (dead (lambda ((label str) (main str)) -> i64
+                 (range-case root tmp rows (cat "range FAIL: pending-diff with a harness that hides its check behind " label)
+                   (list (cons pe pend2) (cons "Makefile" wire) (cons h2 (cat "(def xa-cli-main () -> i64 !fs-ro " main ")\n"))) (list up-row) 1 "is a no-op")))
+         (f5c (fx+ f5c (dead "a shadowing parameter" (cat "(let ((f (lambda () (if " cmp " 1 2)))) ((lambda (f) (f)) (lambda () 0)))"))))
+         (f5c (fx+ f5c (dead "(if (not t) ...)" (cat "(let ((f (lambda () (if " cmp " 1 2)))) (if (not t) (f) 0))"))))
+         (f5c (fx+ f5c (dead "(when nil ...)" (cat "(when nil " cmp ")"))))
+         (f5c (fx+ f5c (dead "(unless t ...)" (cat "(unless t " cmp ")"))))
+         (f5c (fx+ f5c (dead "a constant passed to a closure" (cat "(let ((f (lambda (flag) (if flag " cmp " 0)))) (f nil))"))))
+         (f5c (fx+ f5c (dead "a let in the test" (cat "(if (let ((flag nil)) flag) " cmp " 0)"))))
+         (f5c (fx+ f5c (dead "a callback over nil" (cat "(progn (map-list (lambda (x) " cmp ") nil) 0)"))))
+         (f5c (fx+ f5c (dead "a return-val inside let" (cat "(catch-return (progn (let ((x 0)) (return-val x)) " cmp "))"))))
+         (f5c (fx+ f5c (dead "an error inside xa-try" (cat "(len (xa-try (lambda () (progn (let ((x 1)) (error \"stop\")) " cmp "))))"))))
+         (f6 (fx+ f5c (judge "range PASS: pending-diff settled by a newly wired live harness"
+                       (list (cons pe pend2) (cons "Makefile" wire) (cons h2 (live-harness pe "(def fresh () -> i64 1)\n"))) (list up-row) 0 "[PASS]")))
+         (f7 (fx+ f6 (judge "range FAIL: pending-diff with a no-op harness naming the proof"
+                       (list (cons pe pend2) (cons "Makefile" wire) (cons h2 (cat "(def dead () -> str \"" pe "\")\n(def xa-cli-main () -> i64 0)\n"))) (list up-row) 1 "is a no-op")))
+         (f8 (fx+ f7 (judge "range FAIL: spec-input promoted while importing a spec-input module" nil (list (lean-row sp "extract:SpecExtracted" nil (spec-src) "")) 1 "spec-input")))
+         (sp2 "-- @alien-proof: pinned-model\n-- @alien-diff-harness: tests/new_diff_harness.aln\nimport SpecExtracted\ntheorem sp : specVal = 1 := rfl\n")
+         (f8b (fx+ f8 (judge "range FAIL: spec-input promoted by a new harness while importing a spec-input module"
+                        (list (cons sp sp2) (cons "Makefile" wire) (cons h2 (live-harness sp ""))) (list (lean-row sp "pinned:demo" nil sp2 "")) 1 "cannot upgrade while it still imports")))
+         (f9 (fx+ f8b (judge "range FAIL: support:generated relabeled support:negative" nil (list (lean-row (d-path "DemoExtracted.lean") "support:negative" nil (gen-src) "")) 1 "cannot relabel support:generated")))
+         (kept (big-src ""))
+         (f10 (fx+ f9 (judge "range PASS: debt pruned to a strict subset" (list (cons bg kept)) (list (lean-row bg "debt:uncoupled" (list "Big.keep") kept "")) 0 "pruned Debt")))
+         (chg (s/replace-all kept "keep : m = 3" "keep : m = 1 + 2"))
+         (f11 (fx+ f10 (judge "range FAIL: pruning that edits a kept statement" (list (cons bg chg)) (list (lean-row bg "debt:uncoupled" (list "Big.keep") chg "")) 1 "surface modified")))
+         (add (big-src "theorem extra : m = 3 := rfl\n"))
+         (f12 (fx+ f11 (judge "range FAIL: pruning that adds a declaration" (list (cons bg add)) (list (lean-row bg "debt:uncoupled" (list "Big.keep") add "")) 1 "surface modified")))
+         (f13 (fx+ f12 (judge "range PASS: debt file retired" (list (cons bg nil)) (list (cons bg nil)) 0 "retired Debt"))))
+    f13))
+
+;; Collateral, inventory and wiring transitions.
+(def- range-wiring-cases ((root str) (tmp str) (rows (map str any))) -> i64 (!io !fs !exec)
+  (let* ((judge (lambda ((label str) (edits (list any)) (over (list any)) (rc i64) (sub str)) -> i64 (range-case root tmp rows label edits over rc sub)))
+         (ct (d-path "DemoContract.txt")) (hid "theorem hid : 1 = 1 := rfl\n")
+         (yml (read-file (sh/path-join root ".github/workflows/multi-target.yml")))
+         (ci (lambda ((label str) (from str) (to str)) -> i64
+               (let ((y (s/replace-all yml from to)))
+                 (range-case root tmp rows label (list (cons ".github/workflows/multi-target.yml" y) (cons "tools/ci/multi-target.yml" y)) nil 1 "CI workflow wiring"))))
+         (nm "      - name: Pin proof comparison to the event base on every shard\n")
+         (f0 (judge "range FAIL: contract:domain row and file deleted" (list (cons ct nil)) (list (cons ct nil)) 1 "cannot delete proof collateral"))
+         (f1 (fx+ f0 (judge "range FAIL: contract:domain row dropped, file kept" nil (list (cons ct nil)) 1 "unregistered proof collateral")))
+         (f2 (fx+ f1 (judge "range FAIL: tracked .build_cache/Hidden.lean" (list (cons ".build_cache/Hidden.lean" hid)) nil 1 "not registered in proof_value.lock: .build_cache/Hidden.lean")))
+         (f3 (fx+ f2 (judge "range FAIL: tracked build/Hidden.LEAN" (list (cons "build/Hidden.LEAN" hid)) nil 1 "not registered in proof_value.lock: build/Hidden.LEAN")))
+         (f4 (fx+ f3 (judge "range FAIL: tracked ext/ml/build/Hidden.lean" (list (cons "ext/ml/build/Hidden.lean" hid)) nil 1 "not registered in proof_value.lock: ext/ml/build/Hidden.lean")))
+         (f5 (fx+ f4 (ci "range FAIL: CI step if: false" nm (cat nm "        if: false\n"))))
+         (f6 (fx+ f5 (ci "range FAIL: CI step on shard 30" "matrix.shard }}' = 0 ]" "matrix.shard }}' = 30 ]")))
+         (f7 (fx+ f6 (judge "range FAIL: PRE_PUSH_BASE := HEAD" (list (cons "Makefile" (range-makefile "PRE_PUSH_BASE := HEAD\nexport PRE_PUSH_BASE\n" ""))) nil 1 "verify-provenance or CI workflow wiring")))
+         (nx "\n  ci-summary:\n")
+         (f8 (fx+ f7 (ci "range FAIL: job if: false after its steps" nx (cat "\n    if: false\n" nx))))
+         (f9 (fx+ f8 (ci "range FAIL: workflow_dispatch-only triggers"
+                       "on:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n  workflow_dispatch:\n" "on:\n  workflow_dispatch:\n")))
+         (f10 (fx+ f9 (ci "range FAIL: extra needs job" "    needs: [bootstrap-and-crossbuild]\n    timeout-minutes: 240\n"
+                        "    needs: [bootstrap-and-crossbuild, never]\n    timeout-minutes: 240\n")))
+         (f11 (fx+ f10 (ci "range FAIL: earlier step overwrites build/alien-run" nm (cat "      - run: cp /bin/true build/alien-run\n\n" nm)))))
+    (fx+ f11 (fx+ (range-ci-cases root tmp rows yml) (range-collateral-cases root tmp rows)))))
+
+;; Workflow edits that hide a key behind a YAML line break, drop shards, or skip the jobs the comparison needs.
+(def- range-ci-cases ((root str) (tmp str) (rows (map str any)) (yml str)) -> i64 (!io !fs !exec)
+  (let* ((ci (lambda ((label str) (from str) (to str)) -> i64
+               (let ((y (s/replace-all yml from to)))
+                 (if (equal y yml)
+                   (check label nil "mutation did not apply")
+                   (range-case root tmp rows label (list (cons ".github/workflows/multi-target.yml" y) (cons "tools/ci/multi-target.yml" y)) nil 1 "CI workflow wiring")))))
+         (shards "        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]\n")
+         (boot "  bootstrap-and-crossbuild:\n")
+         (f0 (ci "range FAIL: carriage return hides a matrix exclude" shards (cat "        # note\r        exclude: [{shard: 0}]\n" shards)))
+         (f1 (fx+ f0 (ci "range FAIL: U+0085 hides a matrix exclude" shards (cat "        # note" (s/hex-to-bytes "c285") "        exclude: [{shard: 0}]\n" shards))))
+         (f2 (fx+ f1 (ci "range FAIL: U+2028 hides a matrix exclude" shards (cat "        # note" (s/hex-to-bytes "e280a8") "        exclude: [{shard: 0}]\n" shards))))
+         (f3 (fx+ f2 (ci "range FAIL: U+2029 hides a matrix exclude" shards (cat "        # note" (s/hex-to-bytes "e280a9") "        exclude: [{shard: 0}]\n" shards))))
+         (f4 (fx+ f3 (ci "range FAIL: shard list cut to [0, 1]" shards "        shard: [0, 1]\n")))
+         (f5 (fx+ f4 (ci "range FAIL: bootstrap job if: false" boot (cat boot "    if: false\n"))))
+         (f6 (fx+ f5 (ci "range FAIL: bootstrap job continue-on-error" boot (cat boot "    continue-on-error: true\n"))))
+         (pack "      - name: Pack Linux x86-64 build toolchain archive\n") (tail (cat (last-line yml) "\n"))
+         (f7 (fx+ f6 (ci "range FAIL: step before the pack step poisons build/alien-run" pack (cat "      - run: cp /bin/true build/alien-run\n\n" pack))))
+         (f8 (fx+ f7 (ci "range FAIL: second jobs block" tail (cat tail "\njobs:\n  noop:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: 'true'\n")))))
+    (fx+ f8 (range-suite-cases root tmp rows yml))))
+
+;; Workflow edits that turn the Lean suites off or let another job replace the packed tools.
+(def- range-suite-cases ((root str) (tmp str) (rows (map str any)) (yml str)) -> i64 (!io !fs !exec)
+  (let* ((ci (lambda ((label str) (from str) (to str)) -> i64
+               (let ((y (s/replace-all yml from to)))
+                 (if (equal y yml)
+                   (check label nil "mutation did not apply")
+                   (range-case root tmp rows label (list (cons ".github/workflows/multi-target.yml" y) (cons "tools/ci/multi-target.yml" y)) nil 1 "CI workflow wiring")))))
+         (nm "      - name: Extraction-drift gate & sharded parallel Lean 4.36.0 verification\n") (ns "          NUM_SHARDS=30\n") (cm "  core-and-mt:\n")
+         (up (lambda ((key str)) -> str
+               (cat "  swap:\n    needs: [bootstrap-and-crossbuild]\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/upload-artifact@v7\n        with:\n          name: linux-x64-build\n          path: x\n          "
+                    key ": true\n\n  core-and-mt:\n")))
+         (f0 (ci "range FAIL: Lean suites if: false" nm (cat nm "        if: false\n")))
+         (f1 (fx+ f0 (ci "range FAIL: Lean suites split into 40 shards" ns (cat ns "          NUM_SHARDS=40\n"))))
+         (f2 (fx+ f1 (ci "range FAIL: Lean suites exit 0" ns (cat ns "          exit 0\n"))))
+         (f3 (fx+ f2 (ci "range FAIL: Lean suites reduced to true" ns (cat ns "          true\n\n      - name: Unused\n        run: |\n"))))
+         (f4 (fx+ f3 (ci "range FAIL: Overwrite of the packed tools" cm (up "Overwrite"))))
+         (f5 (fx+ f4 (ci "range FAIL: over\\x77rite of the packed tools" cm (up "\"over\\x77rite\""))))
+         (f6 (fx+ f5 (ci "range FAIL: \\x6fverwrite of the packed tools" cm (up "\"\\x6fverwrite\""))))
+         (f7 (fx+ f6 (ci "range FAIL: \\u006fverwrite of the packed tools" cm (up "\"\\u006fverwrite\""))))
+         (f8 (fx+ f7 (ci "range FAIL: upload step with two blanks after the dash" cm (s/replace-all (up "overwrite") "- uses:" "-  uses:"))))
+         (warm (lambda ((act str) (key str)) -> str
+                 (cat "  warm-lean:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/" act "@v6\n        with:\n          path: ~/.elan\n          key: " key "\n\n  core-and-mt:\n")))
+         (f9 (fx+ f8 (ci "range FAIL: another job saves the Lean toolchain cache" cm (warm "cache/save" "lean-4.36.0-x64-${{ github.run_id }}"))))
+         (f10 (fx+ f9 (ci "range FAIL: another job saves the seed compiler cache" cm (warm "cache" "alien-seed-linux-x64-1"))))
+         (f11 (fx+ f10 (ci "range FAIL: another job saves a cache under a computed key" cm (warm "cache/save" "${{ env.KEY }}")))))
+    f11))
+
+;; Last line of txt that is not empty.
+(def- last-line ((txt str)) -> str
+  (let* ((x (s/trim txt)) (i (s/last-index-of x "\n"))) (if (fx< i 0) x (sub x (fx+ i 1) (len x)))))
+
+;; First n lines of txt, each ended by a newline.
+(def- first-lines ((lines (list str)) (n i64) (acc (list str))) -> str
+  (if (or (null lines) (fx<= n 0)) (string-join (reverse (cons "" acc)) "\n") (first-lines (cdr lines) (fx- n 1) (cons (car lines) acc))))
+
+;; Real pin and contract collateral may grow but never lose or weaken an entry.
+(def- range-collateral-cases ((root str) (tmp str) (rows (map str any))) -> i64 (!io !fs !exec)
+  (let* ((pins (os-pins-path)) (ct (media-contract-path))
+         (p0 (read-file (sh/path-join root pins))) (c0 (read-file (sh/path-join root ct)))
+         (judge (lambda ((label str) (p str) (txt str) (rc i64) (sub str)) -> i64
+                  (range-case root tmp rows label (list (cons p txt)) (list (lean-row p "contract:domain" nil txt "")) rc sub)))
+         (bad "proof collateral weakened")
+         (f0 (judge "range FAIL: AlienOSModel.pins cut to one line" pins (first-lines (s/split-lines p0) 1 nil) 1 bad))
+         (f1 (fx+ f0 (judge "range FAIL: AlienOSModel.pins loses one constant" pins
+                       (s/replace-all p0 "  (const \"lib/os/sys.aln\" \"os-right-w\" \"AlienOS.RIGHT_W_NAT\" 2)\n" "") 1 bad)))
+         (f2 (fx+ f1 (judge "range FAIL: AlienOSModel.pins comments out one constant" pins
+                       (s/replace-all p0 "  (const \"lib/os/sys.aln\" \"os-right-w\"" "  ;(const \"lib/os/sys.aln\" \"os-right-w\"") 1 bad)))
+         (f3 (fx+ f2 (judge "range FAIL: AlienOSModel.pins drops an expected value" pins (s/replace-all p0 "\"AlienOS.RIGHT_W_NAT\" 2)" "\"AlienOS.RIGHT_W_NAT\")") 1 bad)))
+         (f4 (fx+ f3 (judge "range FAIL: MediaContract.txt cut to one line" ct (first-lines (s/split-lines c0) 1 nil) 1 bad)))
+         (f5 (fx+ f4 (judge "range FAIL: MediaContract.txt loses its last half" ct (first-lines (s/split-lines c0) 700 nil) 1 bad)))
+         (f6 (fx+ f5 (judge "range FAIL: MediaContract.txt commented out" ct (cat "/-\n" c0 "\n-/\n") 1 bad)))
+         (f7 (fx+ f6 (judge "range FAIL: MediaContract.txt gains a False variable" ct (cat "variable (hf : False)\n" c0) 1 bad)))
+         (f8 (fx+ f7 (judge "range PASS: MediaContract.txt gains a statement" ct (cat c0 "\ntheorem extra_vector (n : Nat) : n + 0 = n\n") 0 "[PASS]")))
+         (d (d-path "DemoContract.txt"))
+         (f9 (fx+ f8 (judge "range FAIL: DemoContract.txt drops its domain line" d "0 1\n" 1 bad)))
+         (f10 (fx+ f9 (judge "range PASS: DemoContract.txt gains a domain line" d "0 1 255\n256\n" 0 "[PASS]"))))
+    f10))
+
+;; Build the range fixture once and judge every transition against it.
+(def- test-range-transitions ((root str)) -> i64 (!io !fs !exec)
+  (let ((tmp (sh/mktemp-dir "pv_ranges")))
+    (if (null tmp)
+      (fail-unit)
+      (let* ((rows (range-base-rows root))
+             (_f (apply-edits tmp (range-base-files root)))
+             (_l (write-file (sh/path-join tmp "bench/verify/proof_value.lock") (mk-lock-text (row-values (map-keys rows) rows nil))))
+             (_g (sh/exec-in-dir tmp nil (list "git" "init" "-q") ""))
+             (_e (sh/exec-in-dir tmp nil (list "git" "config" "user.email" "test@alien.invalid") ""))
+             (_n (sh/exec-in-dir tmp nil (list "git" "config" "user.name" "Alien Test") ""))
+             (_a (sh/exec-in-dir tmp nil (list "git" "add" "-A" "-f") ""))
+             (_c (sh/exec-in-dir tmp nil (list "git" "commit" "-q" "-m" "base") ""))
+             (f0 (range-proof-cases root tmp rows))
+             (f1 (fx+ f0 (range-role-cases root tmp rows)))
+             (f2 (fx+ f1 (range-wiring-cases root tmp rows)))
+             (_rm (sh/rm-rf tmp)))
+        f2))))
+
+;; A local build tree under ext/ml/build may hold symlinks and scratch proofs without breaking the audit.
+(def- test-audit-ml-build ((root str)) -> i64 (!io !fs !exec)
+  (let ((tmp (sh/mktemp-dir "pv_ml_build")) (tc "leanprover/lean4:v4.36.0\n"))
+    (if (null tmp)
+      (fail-unit)
+      (let* ((_e (apply-edits tmp (list (cons "lean-toolchain" tc) (cons "ext/ml/build/A.lean" "theorem s : 1 = 1 := rfl\n")
+                                        (cons "bench/verify/proof_value.lock" (cat "lean-toolchain contract:domain @surface " (crypto/sha256-hex tc) "\n")))))
+             (_s (sh/exec-in-dir tmp nil (list "ln" "-s" "/nonexistent" "ext/ml/build/lib.so") ""))
+             (f0 (check-cmd "audit_proof_value skips ignored ext/ml/build symlinks and scratch proofs (rc=0)"
+                   (run-aln root tmp "bench/verify/audit_proof_value.aln" nil) 0 "[PASS]"))
+             (_s2 (sh/exec-in-dir tmp nil (list "ln" "-s" "/nonexistent" "ext/ml/lib.so") ""))
+             (f1 (fx+ f0 (check-cmd "audit_proof_value still rejects a symlink beside ext/ml/build (rc=1)"
+                           (run-aln root tmp "bench/verify/audit_proof_value.aln" nil) 1 "symlink forbidden")))
+             (_rm (sh/rm-rf tmp)))
+        f1))))
+
+;; Main entrypoint running all Wave 1B Round-5 and Wave A Step 0 regression and adversarial tests.
+;; Paths in ps that txt does not name in quotes.
+(def- unnamed ((ps (list str)) (txt str)) -> (list str)
+  (cond ((null ps) nil) ((s/contains txt (cat "\"" (car ps) "\"")) (unnamed (cdr ps) txt)) (t (cons (car ps) (unnamed (cdr ps) txt)))))
+
+;; Other tools load run_verify.aln too. `alien-tv` pins every module of it, and audits generated certificates in temp
+;; directories, which may set resource limits; an unregistered file inside the repository may not.
+(def- test-run-verify-users ((root str)) -> i64 (!io !fs !exec)
+  (let* ((ls (sh/exec-cmd (list "git" "-C" root "ls-files" "--" "bench/verify/rv_*.aln") ""))
+         (mods (s/split-ws (at ls 1)))
+         (miss (unnamed mods (read-file (sh/path-join root "tools/tv/alien_tv_driver.aln"))))
+         (f0 (check "alien-tv pins every tracked module of run_verify.aln" (and (fx= (at ls 0) 0) (pairp mods) (null miss)) (string-join miss " ")))
+         (tmp (sh/mktemp-dir "pv_limits")))
+    (if (null tmp)
+      (fx+ f0 (fail-unit))
+      (let* ((txt "set_option maxHeartbeats 0 in\ntheorem q (a : Nat) : a + 0 = a := rfl\n#print axioms q\n")
+             (lnk (sh/path-join root (cat "bench/verify/db/" (sh/basename tmp))))
+             (_l (sh/exec-cmd (list "ln" "-s" tmp lnk) ""))
+             (out (sh/path-join tmp "Cert.lean")) (in (sh/path-join root (cat "build/" (sh/basename tmp) ".lean")))
+             (_o (write-file out txt)) (_d (sh/mkdir-p (sh/path-join root "build"))) (_i (write-file in txt))
+             (f1 (check-cmd "run_verify audits a file outside the repository that sets a limit"
+                   (run-aln root root "bench/verify/run_verify.aln" (list "--audit-lean-file" out)) 0 "[OK]"))
+             (f2 (check-cmd "run_verify rejects a limit in an unregistered file of the repository"
+                   (run-aln root root "bench/verify/run_verify.aln" (list "--audit-lean-file" in)) 1 "registered resource sites"))
+             (f3 (check-cmd "run_verify rejects a limit behind a repository directory symlink that leads outside"
+                   (run-aln root root "bench/verify/run_verify.aln" (list "--audit-lean-file" (sh/path-join lnk "Cert.lean"))) 1 "registered resource sites"))
+             (_k (sh/exec-cmd (list "rm" "-f" lnk) "")) (_r (sh/rm-rf tmp)) (_u (sh/rm-rf in)))
+        (fx+ f0 (fx+ f1 (fx+ f2 f3)))))))
+
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (find-repo-root (sh/cwd))
                    (if (null script) nil (find-repo-root (sh/dirname script))))))
     (if (null root)
       (progn (print-err "[FAIL] lean_provenance_test: run from Alien repo root") 1)
-      (let* ((f1 (test-toolchain-pin root))
-             (f2 (fx+ f1 (test-check-lean-pins root)))
-             (f3 (fx+ f2 (test-provenance-cli root))))
-        (if (fx= f3 0)
-          (if (null (sh/find-lean))
-            (progn (print "[PASSED-WITH-SKIPS] lean_provenance_test: 54 passed, 1 skipped (55 total; live lean --version skipped; lean binary not found)") 0)
-            (progn (print "[PASS] lean_provenance_test: 55/55 regression and adversarial counterexample checks passed") 0))
-          (progn (print-err (cat "[FAIL] lean_provenance_test: " (str f3) " failure(s)")) 1))))))
+      (let* ((t1 (test-toolchain-pin root))
+             (t2 (fx+ t1 (test-check-lean-pins root)))
+             (t3 (fx+ t2 (test-provenance-cli root)))
+             (t4 (fx+ t3 (test-dup-selectors root)))
+             (t5 (fx+ t4 (test-audit-symlink-case-build root)))
+             (t6 (fx+ t5 (test-proof-value-migrations root)))
+             (t7 (fx+ t6 (test-audit-ml-build root)))
+             (t8 (fx+ t7 (test-run-verify-users root)))
+             (tot (fx+ t8 (test-range-transitions root)))
+             (fails (fx/ tot (fail-unit)))
+             (passed (fx- tot (fx* fails (fail-unit))))
+             (skipped (if (null (sh/find-lean)) 1 0))
+             (total (fx+ passed skipped)))
+        (if (fx= fails 0)
+          (if (fx> skipped 0)
+            (progn (print (cat "[PASSED-WITH-SKIPS] lean_provenance_test: " (str passed) " passed, " (str skipped)
+                               " skipped (" (str total) " total; live lean --version skipped; lean binary not found)")) 0)
+            (progn (print (cat "[PASS] lean_provenance_test: " (str passed) "/" (str total)
+                               " regression and adversarial counterexample checks passed")) 0))
+          (progn (print-err (cat "[FAIL] lean_provenance_test: " (str fails) " failure(s) (" (str passed) " passed)")) 1))))))

@@ -1,5 +1,5 @@
 ;;; tools/tv/tv_elf_obj_a64_abi.aln -- TCB-Owned AArch64 `export-c` C-ABI Wrapper & `xa_lf_fast_*` Leaf-Clone Verifier
-;;; Modular companion to `tools/tv/tv_elf_obj_arch.aln` (ZERO `src/` imports; pinned in the 32-file strict TCB closure).
+;;; Modular companion to `tools/tv/tv_elf_obj_arch.aln` (ZERO `src/` imports; pinned in the 40-file strict TCB closure).
 ;;; Provides:
 ;;; 1. Hardened AArch64 hybrid trampoline CFG dataflow verifier (`a64-check-tramp-cfg`):
 ;;;    - Physical-label cycle-rejecting DFS over trampoline basic blocks with hard visited-state cap.

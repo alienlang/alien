@@ -1622,6 +1622,19 @@
                              (kept (if (null stmts) nil (validate-mk-stmts root svars stmts nil nil 0 0 nil nil))))
                         (filter-recorded-recipes root svars eligible-rids (cdr recs) (append (reverse kept) acc)))))))))))))
 
+  ;; True iff every non-recipe mention of PRE_PUSH_BASE is the one canonical default, its bare export, or a comment.
+  ;; Checked on physical lines, so `:=`, `override`, `define`, target-specific and split spellings all fail.
+  (def- pre-push-base-ok-p ((lines (list str)) (defs i64)) -> bool
+    (if (null lines)
+      (fx<= defs 1)
+      (let ((ln (car lines)))
+        (cond
+          ((not (s/contains ln "PRE_PUSH_BASE")) (pre-push-base-ok-p (cdr lines) defs))
+          ((equal ln "PRE_PUSH_BASE ?= origin/main") (pre-push-base-ok-p (cdr lines) (fx+ defs 1)))
+          ((or (equal ln "export PRE_PUSH_BASE") (s/starts-with ln "#") (s/starts-with ln "\t"))
+           (pre-push-base-ok-p (cdr lines) defs))
+          (t nil)))))
+
   ;; Public API: parse raw Makefile content and return validated unconditional allowlisted command segments reachable from .PHONY `verify`.
   (def mkw-extract-recipe-lines ((root str) (mtxt str)) -> (list str) !fs-ro
     (let* ((raw-lines (s/split-lines (s/replace-all mtxt "\r\n" "\n")))
@@ -1644,7 +1657,7 @@
                          (or (not (has seen "DB_MOBILE_JOBS_GUARD")) (has bad "DB_MOBILE_JOBS_GUARD")
                              (not (has seen "DB_MOBILE_JOB_VALUES")) (has bad "DB_MOBILE_JOB_VALUES")
                              (not (has seen "DB_MOBILE_TEST_JOBS")) (has bad "DB_MOBILE_TEST_JOBS")))))
-      (if (or pall dbg-bad (not has-verify))
+      (if (or pall dbg-bad (not has-verify) (not (pre-push-base-ok-p raw-lines 0)))
         nil
         (let* ((svars (build-safe-vars seen bad pvars nil))
                (reach (compute-verify-reachable rule-prereqs tgt-rids phony))
@@ -1671,8 +1684,8 @@
            (if (pure-var-assign-p t0) (skip-shell-env (cdr toks)) nil))
           (t toks)))))
 
-  ;; Skip strictly allowlisted `--lib-dir lib` / `--lib-dir ./lib` immediately after `alien-run` to locate the script token.
-  (def- alien-run-script-tok ((rest (list str))) -> (? str)
+  ;; Keep the script and arguments together: an invocation in help or fixture mode earns nothing.
+  (def- alien-run-script ((rest (list str))) -> (list str)
     (if (null rest)
       nil
       (let ((a (car rest)))
@@ -1680,14 +1693,25 @@
           ((and (equal a "--lib-dir") (pairp (cdr rest)))
            (let ((d (car (cdr rest))))
              (if (or (equal d "lib") (equal d "./lib"))
-               (alien-run-script-tok (cdr (cdr rest)))
+               (alien-run-script (cddr rest))
                nil)))
           ((s/starts-with a "--lib-dir=")
            (let ((d (sub a 10 (len a))))
              (if (or (equal d "lib") (equal d "./lib"))
-               (alien-run-script-tok (cdr rest))
+               (alien-run-script (cdr rest))
                nil)))
-          (t (strip-dot-slash a))))))
+          (t (cons (strip-dot-slash a) (cdr rest)))))))
+
+  ;; Require the actual comparison modes, not just the path of the harness. Unknown argument
+  ;; combinations (including quoted flags and help) are not evidence of a live invocation.
+  (def- live-mode-p (path args)
+    (cond
+      ((or (equal path "tests/run_os_formal_test.aln") (equal path "tests/ml/pure_aln_gpu_sm90a_bridge_test.aln"))
+       (equal args (list "--require-lean")))
+      ((equal path "bench/verify/ml_mobile/check-ml-mobile-vectors.aln") (equal args (list "--check")))
+      ((equal path "bench/verify/db_mobile/check-db-mobile-vectors.aln")
+       (or (equal args (list "--check")) (equal args (list "--check" "--lean" "\"$$LEAN_BIN\""))))
+      (t (or (null args) (equal args (list "--check")) (equal args (list "--require-lean"))))))
 
   ;; Closed-world `lean` flag allowlist: permits ONLY `-DwarningAsError=true` plus `.lean` file args matching dh-rel.
   (def- lean-args-invoke-harness-p ((args (list str)) (dh-rel str) (matched bool)) -> bool
@@ -1710,12 +1734,11 @@
               (rest (cdr toks)))
           (cond
             ((not is-lean)
-             (cond
-               ((and (or (equal cmd "alien-run") (equal cmd "build/alien-run"))
-                     (equal (alien-run-script-tok rest) dh-rel))
-                'runner)
-               ((equal cmd dh-rel) 'direct)
-               (t 'none)))
+             (let ((script (and (or (equal cmd "alien-run") (equal cmd "build/alien-run")) (alien-run-script rest))))
+               (cond
+                 ((and script (equal (car script) dh-rel) (live-mode-p dh-rel (cdr script))) 'runner)
+                 ((and (equal cmd dh-rel) (live-mode-p dh-rel rest)) 'direct)
+                 (t 'none))))
             ((and (or (equal cmd "lean") (equal cmd "$(LEAN)") (equal cmd "$$LEAN")
                       (equal cmd "$$LEAN_BIN") (equal cmd "\"$$LEAN_BIN\"") (equal cmd "\"$$LEAN\""))
                   (lean-args-invoke-harness-p rest dh-rel nil))

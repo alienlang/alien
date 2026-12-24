@@ -314,7 +314,7 @@
          (_cr7tvc (if (not (fx= (at rr7tvc 0) 0)) (print "[KILL R7-C1-rv] run_verify.aln --audit-lean-file rejected TvCert.lean Char-literal bypass") (error "R7-C1 run_verify escaped")))
          ;; Panel C R7-M1 & Panel A R7-L2: multiline `(import\n  ...)` and same-line 2nd `(import ...)` rejected by `--check-tcb-closure --strict`!
          (tcb-chk-r (sh/exec-cmd (list alien-tv "--check-tcb-closure" "--strict") ""))
-         (_ctcbok (if (fx= (at tcb-chk-r 0) 0) (print "[POS R7-TCB] stock --check-tcb-closure --strict verified exact 32-file closure") (error "stock TCB closure failed")))
+         (_ctcbok (if (fx= (at tcb-chk-r 0) 0) (print "[POS R7-TCB] stock --check-tcb-closure --strict verified exact 40-file closure") (error "stock TCB closure failed")))
          ;; M30a-sorry: forged sorry rejected by run_verify.aln!
          (m30a-sr (sh/path-join td "TvCert.lean"))
          (_wsr (write-file m30a-sr "import TvSemantics\ntheorem tv_cert_main : True := by sorry\n#print axioms tv_cert_main\n"))

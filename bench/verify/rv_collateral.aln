@@ -1,0 +1,154 @@
+;;; bench/verify/rv_collateral.aln -- Monotone content check for proof collateral
+;;; Pin manifests, contract statements and theorem manifests say what a proof must keep. They may gain entries, but every
+;;; entry of the trusted base has to survive, so none of them can be hollowed out while its proof stays registered.
+(module rv_collateral
+  (import str :as s)
+  (import rv_lean_scan :as ls)
+  (export lost-obligation)
+
+  ;; ---- Multisets of keys ----
+
+  ;; Count each key.
+  (def- tally ((ks (list str)) (m (map str i64))) -> (map str i64)
+    (if (null ks) m (tally (cdr ks) (put m (car ks) (fx+ 1 (if (has m (car ks)) (get m (car ks)) 0))))))
+
+  ;; First key of ks that new does not hold at least as often, or nil. Every use consumes one copy.
+  (def- first-lost ((ks (list str)) (new (map str i64))) -> (? str)
+    (cond
+      ((null ks) nil)
+      ((and (has new (car ks)) (fx> (get new (car ks)) 0))
+       (first-lost (cdr ks) (put new (car ks) (fx- (get new (car ks)) 1))))
+      (t (car ks))))
+
+  ;; ---- Pin manifests ----
+
+  ;; True iff every byte of x from i is a lowercase hex digit.
+  (def- hex-p ((x str) (i i64)) -> bool
+    (or (fx>= i (len x))
+        (let ((c (byte x i)))
+          (and (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))) (hex-p x (fx+ i 1))))))
+
+  ;; Stable text of one atom. A SHA-256 digest or an integer stands for a value that the live pin checkers compare with
+  ;; the tree, so it may be refreshed but not dropped. All other text must stay exact.
+  (def- atom-key ((x any)) -> str
+    (cond
+      ((and (stringp x) (fx= (len x) 64) (hex-p x 0)) "<sha256>")
+      ((stringp x) (cat "\"" x "\""))
+      ((numberp x) "<int>")
+      (t (str x))))
+
+  ;; Atoms of a form joined in order, with nested forms shown as `()`.
+  (def- atoms-key ((xs any) (acc (list str))) -> str
+    (if (not (pairp xs))
+      (string-join (reverse acc) " ")
+      (atoms-key (cdr xs) (cons (if (pairp (car xs)) "()" (atom-key (car xs))) acc))))
+
+  ;; Head symbol of a form as text.
+  (def- head-key ((x any)) -> str
+    (if (and (pairp x) (not (pairp (car x)))) (atom-key (car x)) "()"))
+
+  ;; Keys of every innermost clause, each under the path of forms around it, so a clause cannot move into a form that the
+  ;; checkers ignore. A leading `lean-version` value may change because the toolchain check fixes it.
+  (def- clause-keys ((x any) (path str) (acc (list str))) -> (list str)
+    (cond
+      ((not (pairp x)) acc)
+      ((equal (head-key x) "lean-version") (cons (cat path "/lean-version") acc))
+      ((has-form-p (cdr x)) (sub-clauses (cdr x) (cat path "/" (head-key x)) acc))
+      (t (cons (cat path "/(" (atoms-key x nil) ")") acc))))
+
+  ;; True iff some element is itself a form.
+  (def- has-form-p ((xs any)) -> bool
+    (and (pairp xs) (or (pairp (car xs)) (has-form-p (cdr xs)))))
+
+  ;; Keys of the elements of a compound form.
+  (def- sub-clauses ((xs any) (path str) (acc (list str))) -> (list str)
+    (cond
+      ((not (pairp xs)) acc)
+      ((pairp (car xs)) (sub-clauses (cdr xs) path (clause-keys (car xs) path acc)))
+      (t (sub-clauses (cdr xs) path (cons (cat path "/" (atom-key (car xs))) acc)))))
+
+  ;; Keys of the top-level forms, numbered so that a second form cannot stand in for the first.
+  (def- form-keys ((forms any) (i i64) (acc (list str))) -> (list str)
+    (if (not (pairp forms)) (reverse acc) (form-keys (cdr forms) (fx+ i 1) (clause-keys (car forms) (str i) acc))))
+
+  ;; Clause keys of a manifest, or nil when it does not parse.
+  (def- pins-keys ((raw str)) -> (list str)
+    (let ((pr (try-parse-lisp raw))) (if (eq (at pr 0) 'ok) (form-keys (at pr 1) 0 nil) nil)))
+
+  ;; ---- Contract statements ----
+
+  ;; Key of one contract command: kind, scope, name and every token up to the next command.
+  (def- command-key ((code str) (c any)) -> str
+    (cat (ls/cmd-kind c) " " (ls/cmd-path c) " " (ls/cmd-name c) " "
+         (ls/code-digest code (ls/cmd-start c) (ls/cmd-end c))))
+
+  ;; Keys of all commands. ctx collects the ones that are not declarations, which can change what the rest means.
+  (def- command-keys ((code str) (cmds (list any)) (acc (list str)) (ctx (list str))) -> (pair (list str) (list str))
+    (if (null cmds)
+      (cons (reverse acc) (reverse ctx))
+      (let ((k (command-key code (car cmds))))
+        (if (ls/decl-kind-p (ls/cmd-kind (car cmds)))
+          (command-keys code (cdr cmds) (cons k acc) ctx)
+          (command-keys code (cdr cmds) acc (cons k ctx))))))
+
+  ;; Nonblank, non-comment lines, with runs of blanks collapsed.
+  (def- plain-lines ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines)
+      (reverse acc)
+      (let ((x (string-join (s/split-ws (car lines)) " ")))
+        (plain-lines (cdr lines) (if (or (equal x "") (s/starts-with x "#")) acc (cons x acc))))))
+
+  ;; Contract as #(declarations context preamble-lines), or nil when it does not lex unambiguously.
+  (def- contract ((raw str)) -> any
+    (let ((code (ls/strip raw)))
+      (if (null code)
+        nil
+        (let* ((cmds (ls/commands code))
+               (ks (command-keys code cmds nil nil))
+               (pre (if (null cmds) code (sub code 0 (ls/cmd-start (car cmds))))))
+          (vec (car ks) (cdr ks) (plain-lines (s/split-lines pre) nil))))))
+
+  ;; Theorem named by a command key, for the report.
+  (def- key-label ((k str)) -> str
+    (let ((i (s/last-index-of k " "))) (if (fx< i 0) k (sub k 0 i))))
+
+  ;; First thing a changed contract lost, or nil. Declarations may be added, but a new `variable`, `open` or `notation`
+  ;; could change the meaning of a kept statement, so the context stays exact.
+  (def- lost-statement ((old-raw str) (new-raw str)) -> (? str)
+    (let ((old (contract old-raw)) (new (contract new-raw)))
+      (if (or (null old) (null new))
+        "contract text does not lex unambiguously"
+        (let ((d (first-lost (at old 0) (tally (at new 0) (map)))) (l (first-lost (at old 2) (tally (at new 2) (map)))))
+          (cond
+            (d (cat "missing or changed statement: " (key-label d)))
+            (l (cat "missing line: " l))
+            ((not (equal (at old 1) (at new 1))) "changed scope, option, variable or notation commands")
+            (t nil))))))
+
+  ;; ---- Theorem manifests ----
+
+  ;; Fields of a manifest row with its closure digest left out: check_manifest recomputes that digest.
+  (def- row-keys ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines)
+      (reverse acc)
+      (let* ((x (car lines)) (i (s/last-index-of x " ")) (last (sub x (fx+ i 1) (len x))))
+        (row-keys (cdr lines) (cons (if (and (fx= (len last) 64) (hex-p last 0)) (cat (sub x 0 (fx+ i 1)) "<sha256>") x) acc)))))
+
+  ;; Row keys of manifest text.
+  (def- manifest-keys ((raw str)) -> (list str)
+    (row-keys (plain-lines (s/split-lines raw) nil) nil))
+
+  ;; ---- Entry point ----
+
+  ;; Describe the first base obligation of collateral file p that new-raw no longer holds, or return nil. Harness and
+  ;; generator programs have no obligation list here: the audits that run them judge their changes.
+  (def lost-obligation ((p str) (old-raw str) (new-raw str)) -> (? str)
+    (cond
+      ((s/ends-with p ".pins")
+       (let ((k (first-lost (pins-keys old-raw) (tally (pins-keys new-raw) (map)))))
+         (if (null k) nil (cat "missing or changed pin clause: " k))))
+      ((s/ends-with p "Contract.txt") (lost-statement old-raw new-raw))
+      ((s/ends-with p ".txt")
+       (let ((k (first-lost (manifest-keys old-raw) (tally (manifest-keys new-raw) (map)))))
+         (if (null k) nil (cat "missing manifest row: " k))))
+      (t nil))))

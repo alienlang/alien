@@ -1,0 +1,789 @@
+;;; bench/verify/rv_lean_scan.aln -- Fail-closed Lean 4.36 lexer and command scanner for the proof-value ratchet
+;;; Follows Lean's `whitespace`, `tokenFnAux`, `identFnAux` and `numberFnAux`. Wherever Lean's own reading depends on
+;;; its extensible token table (glued comment openers, glued quotes, guillemets, unbalanced interpolation braces) the
+;;; whole file is rejected instead of guessed at, so no hidden text can escape the scanners built on top.
+;;; All passes share one stripped copy of the source. rv_lean_term and rv_lean_stmt read the statement tokens from here.
+(module rv_lean_scan
+  (import str :as s)
+  (import crypto :as crypto)
+  (export strip
+          count-nl
+          tok-end
+          skip-ws
+          commands
+          cmd-kind
+          cmd-name
+          cmd-private
+          cmd-start
+          cmd-kw
+          cmd-hdr
+          cmd-end
+          cmd-path
+          qualify
+          name-in-scope
+          header-toks
+          def-toks
+          cmd-toks
+          code-digest
+          theorem-kind-p
+          decl-kind-p
+          def-kind-p
+          prefix-toks
+          ident-tok-p
+          open-tok-p
+          close-tok-p
+          let-tok-p
+          split-at
+          take-group)
+
+  ;; ---- Characters ----
+
+  ;; Byte length of the UTF-8 character at i, clipped to n.
+  (def- cp-len ((txt str) (i i64) (n i64)) -> i64
+    (let* ((c (byte txt i))
+           (k (cond ((fx< c 128) 1) ((fx< c 224) 2) ((fx< c 240) 3) (t 4))))
+      (if (fx> (fx+ i k) n) (fx- n i) k)))
+
+  ;; Continuation-byte payload at i, or 0 past the end.
+  (def- cont ((txt str) (i i64) (n i64)) -> i64
+    (if (fx< i n) (fxand (byte txt i) 63) 0))
+
+  ;; Unicode scalar at i, assuming well-formed UTF-8.
+  (def- cp-at ((txt str) (i i64) (n i64)) -> i64
+    (let ((c (byte txt i)))
+      (cond
+        ((fx< c 128) c)
+        ((fx< c 224) (fx+ (fx* (fxand c 31) 64) (cont txt (fx+ i 1) n)))
+        ((fx< c 240) (fx+ (fx* (fxand c 15) 4096)
+                          (fx+ (fx* (cont txt (fx+ i 1) n) 64) (cont txt (fx+ i 2) n))))
+        (t (fx+ (fx* (fxand c 7) 262144)
+                (fx+ (fx* (cont txt (fx+ i 1) n) 4096)
+                     (fx+ (fx* (cont txt (fx+ i 2) n) 64) (cont txt (fx+ i 3) n))))))))
+
+  ;; True iff o lies in the inclusive range lo..hi.
+  (def- in-range ((o i64) (lo i64) (hi i64)) -> bool
+    (and (fx>= o lo) (fx<= o hi)))
+
+  ;; Lean's `isLetterLike`: Greek except lambda, Pi and Sigma, plus Coptic, letterlike, math and Latin letters.
+  (def- letter-like-p ((o i64)) -> bool
+    (or (and (in-range o 945 969) (not (fx= o 955)))
+        (and (in-range o 913 937) (not (fx= o 928)) (not (fx= o 931)))
+        (in-range o 970 1019)
+        (in-range o 7936 8190)
+        (in-range o 8448 8527)
+        (in-range o 119964 120223)
+        (and (in-range o 192 383) (not (fx= o 215)) (not (fx= o 247)))))
+
+  ;; Lean's `isSubScriptAlnum`.
+  (def- subscript-p ((o i64)) -> bool
+    (or (in-range o 8320 8329) (in-range o 8336 8348) (in-range o 7522 7530) (fx= o 11388)))
+
+  ;; ASCII decimal digit.
+  (def- digit-p ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+
+  ;; Lean whitespace byte.
+  (def- ws-p ((c i64)) -> bool (or (fx= c 32) (fx= c 10) (fx= c 9) (fx= c 13)))
+
+  ;; Lean's `isIdFirst` at i.
+  (def- id-first-p ((txt str) (i i64) (n i64)) -> bool
+    (and (fx< i n)
+         (let ((c (byte txt i)))
+           (if (fx< c 128)
+             (or (in-range c 97 122) (in-range c 65 90) (fx= c 95))
+             (letter-like-p (cp-at txt i n))))))
+
+  ;; Lean's `isIdRest` at i.
+  (def- id-rest-p ((txt str) (i i64) (n i64)) -> bool
+    (let ((c (byte txt i)))
+      (if (fx< c 128)
+        (or (in-range c 97 122) (in-range c 65 90) (digit-p c) (fx= c 95) (fx= c 39) (fx= c 33) (fx= c 63))
+        (let ((o (cp-at txt i n))) (or (letter-like-p o) (subscript-p o))))))
+
+  ;; End of the dotted identifier whose first character is at i.
+  (def- ident-end ((txt str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((id-rest-p txt i n) (ident-end txt (fx+ i (cp-len txt i n)) n))
+      ((and (fx= (byte txt i) 46) (id-first-p txt (fx+ i 1) n)) (ident-end txt (fx+ i 1) n))
+      (t i)))
+
+  ;; End of a run of digits, letters and `_` (covers decimal, hex and binary literals).
+  (def- alnum-end ((txt str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n)
+             (let ((c (byte txt i)))
+               (or (digit-p c) (in-range c 97 122) (in-range c 65 90) (fx= c 95))))
+      (alnum-end txt (fx+ i 1) n)
+      i))
+
+  ;; End of a run of digits and `_`.
+  (def- digits-end ((txt str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (digit-p (byte txt i)) (fx= (byte txt i) 95)))
+      (digits-end txt (fx+ i 1) n)
+      i))
+
+  ;; End of a hex digit or `_` run.
+  (def- hex-end ((txt str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n)
+             (let ((c (byte txt i)))
+               (or (digit-p c) (in-range c 97 102) (in-range c 65 70) (fx= c 95))))
+      (hex-end txt (fx+ i 1) n)
+      i))
+
+  ;; End of the numeral at i. After `.` Lean reads a plain field index.
+  (def- number-end ((txt str) (i i64) (n i64)) -> i64
+    (let ((c1 (if (fx< (fx+ i 1) n) (byte txt (fx+ i 1)) 0)))
+      (cond
+        ((and (fx= (byte txt i) 48) (or (fx= c1 120) (fx= c1 88))) (hex-end txt (fx+ i 2) n))
+        ((and (fx= (byte txt i) 48) (or (fx= c1 98) (fx= c1 66) (fx= c1 111) (fx= c1 79)))
+         (digits-end txt (fx+ i 2) n))
+        ((and (fx> i 0) (fx= (byte txt (fx- i 1)) 46)) (digits-end txt i n))
+        (t
+         (let* ((e0 (digits-end txt i n))
+                (e1 (if (and (fx< (fx+ e0 1) n) (fx= (byte txt e0) 46) (digit-p (byte txt (fx+ e0 1))))
+                      (digits-end txt (fx+ e0 1) n)
+                      e0))
+                (ex (and (fx< (fx+ e1 1) n) (or (fx= (byte txt e1) 101) (fx= (byte txt e1) 69))))
+                (sg (if (and ex (fx< (fx+ e1 2) n)
+                             (or (fx= (byte txt (fx+ e1 1)) 45) (fx= (byte txt (fx+ e1 1)) 43)))
+                      (fx+ e1 2)
+                      (fx+ e1 1))))
+           (if (and ex (digit-p (byte txt sg))) (digits-end txt sg n) e1))))))
+
+  ;; ---- Lexer: comments become blanks and literals become inert digests, one output line per input line ----
+
+  ;; Prepend k newlines to acc.
+  (def- push-nl ((k i64) (acc (list str))) -> (list str)
+    (if (fx<= k 0) acc (push-nl (fx- k 1) (cons "\n" acc))))
+
+  ;; Count newlines in txt[i..e), starting from k.
+  (def count-nl ((txt str) (i i64) (e i64) (k i64)) -> i64
+    (let ((h (bytes-find-byte txt i 10)))
+      (if (or (fx< h 0) (fx>= h e)) k (count-nl txt (fx+ h 1) e (fx+ k 1)))))
+
+  ;; Literal stand-in: a quoted digest, so statements still distinguish different literals. A resource option named
+  ;; inside an interpolation hole is code, so its name stays visible.
+  (def- push-lit ((txt str) (i i64) (e i64) (holes bool) (acc (list str))) -> (list str)
+    (let* ((body (sub txt i e))
+           (mark (if (and holes (or (s/contains body "maxHeartbeats") (s/contains body "maxRecDepth")))
+                   " maxHeartbeats "
+                   "")))
+      (push-nl (count-nl txt i e 0) (cons (cat "\"" (crypto/sha256-hex body) "\"" mark) acc))))
+
+  ;; End of a string body from i (index of the closing quote), or -1 when unclosed.
+  (def- str-close ((txt str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte txt i) 92) (str-close txt (fx+ i 2) n))
+      ((fx= (byte txt i) 34) i)
+      (t (str-close txt (fx+ i 1) n))))
+
+  ;; Index of the first byte at or after i that is not blank, or e.
+  (def- hole-start ((txt str) (i i64) (e i64)) -> i64
+    (if (and (fx< i e) (ws-p (byte txt i))) (hole-start txt (fx+ i 1) e) i))
+
+  ;; True iff the byte at i can hide a brace or the closing quote from a brace count: a quote, an operator backslash, a
+  ;; comment opener or a guillemet.
+  (def- hole-hazard-p ((txt str) (i i64) (e i64)) -> bool
+    (let ((c (byte txt i)) (c1 (if (fx< (fx+ i 1) e) (byte txt (fx+ i 1)) 0)))
+      (or (fx= c 39) (fx= c 92)
+          (and (or (fx= c 45) (fx= c 47)) (fx= c1 45))
+          (and (fx= c 194) (or (fx= c1 171) (fx= c1 187))))))
+
+  ;; Net brace depth of txt[i..e): 0 balanced, -1 never opened, -2 unbalanced or with a hazard inside a hole, so an
+  ;; interpolated reading could end somewhere else. A hole cannot start with a backslash, so `{\"` marks plain text and
+  ;; ends the check: Lean rejects that string if it is interpolated.
+  (def- brace-balance ((txt str) (i i64) (e i64) (d i64) (seen bool)) -> i64
+    (cond
+      ((fx>= i e) (cond ((not (fx= d 0)) -2) (seen 0) (t -1)))
+      ((and (fx> d 0) (hole-hazard-p txt i e)) -2)
+      ((fx= (byte txt i) 92) (brace-balance txt (fx+ i 2) e d seen))
+      ((fx= (byte txt i) 123)
+       (let ((h (hole-start txt (fx+ i 1) e)))
+         (if (and (fx= d 0) (fx< h e) (fx= (byte txt h) 92)) -1 (brace-balance txt (fx+ i 1) e (fx+ d 1) t))))
+      ((fx= (byte txt i) 125) (if (fx= d 0) -2 (brace-balance txt (fx+ i 1) e (fx- d 1) seen)))
+      (t (brace-balance txt (fx+ i 1) e d seen))))
+
+  ;; End of a valid char literal opened at i, or -1 when the quote opens none.
+  (def- char-close ((txt str) (i i64) (n i64)) -> i64
+    (let ((c1 (if (fx< (fx+ i 1) n) (byte txt (fx+ i 1)) 39)))
+      (cond
+        ((fx= c1 39) -1)
+        ((fx= c1 92)
+         (let* ((e (if (fx< (fx+ i 2) n) (byte txt (fx+ i 2)) 0))
+                (k (cond ((fx= e 120) 5) ((fx= e 117) 7) (t 3)))
+                (q (fx+ i k)))
+           (if (and (fx< q n) (fx= (byte txt q) 39)) (fx+ q 1) -1)))
+        (t
+         (let ((q (fx+ (fx+ i 1) (cp-len txt (fx+ i 1) n))))
+           (if (and (fx< q n) (fx= (byte txt q) 39)) (fx+ q 1) -1))))))
+
+  ;; End of the nested block comment body from i, or -1 when unclosed.
+  (def- block-close ((txt str) (i i64) (n i64) (d i64)) -> i64
+    (cond
+      ((fx= d 0) i)
+      ((fx>= (fx+ i 1) n) -1)
+      ((and (fx= (byte txt i) 47) (fx= (byte txt (fx+ i 1)) 45)) (block-close txt (fx+ i 2) n (fx+ d 1)))
+      ((and (fx= (byte txt i) 45) (fx= (byte txt (fx+ i 1)) 47)) (block-close txt (fx+ i 2) n (fx- d 1)))
+      (t (block-close txt (fx+ i 1) n d))))
+
+  ;; First body byte of the comment opened at i. `/--` and `/-!` are three-byte tokens, so `/--/` stays open.
+  (def- block-body ((txt str) (i i64) (n i64)) -> i64
+    (let ((c (if (fx< (fx+ i 2) n) (byte txt (fx+ i 2)) 0)))
+      (fx+ i (if (or (fx= c 45) (fx= c 33)) 3 2))))
+
+  ;; Blank stand-in for the comment txt[i..e): the same line breaks, and the same width after the last one, so columns
+  ;; of later tokens on the line are preserved.
+  (def- push-blank ((txt str) (i i64) (e i64) (acc (list str))) -> (list str)
+    (let ((ls (s/last-index-of (sub txt i e) "\n")))
+      (cons (s/repeat " " (cp-count txt (fx+ i (fx+ ls 1)) e 0)) (push-nl (count-nl txt i e 0) acc))))
+
+  ;; Count characters in txt[i..e), starting from k.
+  (def- cp-count ((txt str) (i i64) (e i64) (k i64)) -> i64
+    (if (fx>= i e) k (cp-count txt (fx+ i (cp-len txt i e)) e (fx+ k 1))))
+
+  ;; Index past a run of `#`.
+  (def- hashes-end ((txt str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte txt i) 35)) (hashes-end txt (fx+ i 1) n) i))
+
+  ;; True iff the byte before i is an opening ASCII bracket or a comma.
+  (def- after-open-p ((txt str) (i i64)) -> bool
+    (and (fx> i 0)
+         (let ((c (byte txt (fx- i 1)))) (or (fx= c 40) (fx= c 91) (fx= c 123) (fx= c 44)))))
+
+  ;; Lex an identifier or raw string at i.
+  (def- lex-word ((txt str) (i i64) (n i64) (p i64) (gap bool) (acc (list str))) -> (? str)
+    (let ((h (if (fx= (byte txt i) 114) (hashes-end txt (fx+ i 1) n) n)))
+      (if (and (fx< h n) (fx= (byte txt h) 34))
+        (let* ((close-tok (cat "\"" (sub txt (fx+ i 1) h)))
+               (q (string-find txt close-tok (fx+ h 1))))
+          (if (or (fx< q 0) (not (or gap (after-open-p txt i))))
+            nil
+            (let ((e (fx+ q (len close-tok))))
+              (lex txt e n e t (push-lit txt (fx+ h 1) q nil (cons (sub txt p i) acc))))))
+        (lex txt (ident-end txt i n) n p nil acc))))
+
+  ;; Lex the string literal opened at i. Unbalanced braces mean an interpolation hole could hold the closing quote.
+  (def- lex-string ((txt str) (i i64) (n i64) (p i64) (acc (list str))) -> (? str)
+    (let* ((q (str-close txt (fx+ i 1) n))
+           (b (if (fx< q 0) -2 (brace-balance txt (fx+ i 1) q 0 nil))))
+      (if (fx= b -2)
+        nil
+        (lex txt (fx+ q 1) n (fx+ q 1) t
+          (push-lit txt (fx+ i 1) q (fx= b 0) (cons (sub txt p i) acc))))))
+
+  ;; Lex a quote at i: a char literal at a token start, a token byte elsewhere, and a rejection when both readings fit.
+  (def- lex-quote ((txt str) (i i64) (n i64) (p i64) (gap bool) (acc (list str))) -> (? str)
+    (let ((e (char-close txt i n)))
+      (cond
+        ((fx< e 0) (lex txt (fx+ i 1) n p nil acc))
+        ((or gap (after-open-p txt i))
+         (lex txt e n e t (push-lit txt (fx+ i 1) (fx- e 1) nil (cons (sub txt p i) acc))))
+        (t nil))))
+
+  ;; Main lexer loop. p marks the start of the pending verbatim slice; gap is Lean's `whitespace` state. Returns nil on
+  ;; any unclosed or ambiguous construct.
+  (def- lex ((txt str) (i i64) (n i64) (p i64) (gap bool) (acc (list str))) -> (? str)
+    (if (fx>= i n)
+      (bytes-concat (reverse (cons (sub txt p n) acc)))
+      (let ((c (byte txt i))
+            (c1 (if (fx< (fx+ i 1) n) (byte txt (fx+ i 1)) 0)))
+        (cond
+          ((ws-p c) (lex txt (fx+ i 1) n p t acc))
+          ((and (or (fx= c 45) (fx= c 47)) (fx= c1 45))
+           (cond
+             ((not gap) nil)
+             ((fx= c 45)
+              (let* ((h (bytes-find-byte txt i 10)) (e (if (fx< h 0) n h)))
+                (lex txt e n e t (cons (sub txt p i) acc))))
+             (t
+              (let ((e (block-close txt (block-body txt i n) n 1)))
+                (if (fx< e 0)
+                  nil
+                  (lex txt e n e t (push-blank txt i e (cons (sub txt p i) acc))))))))
+          ((fx= c 34) (lex-string txt i n p acc))
+          ((fx= c 39) (lex-quote txt i n p gap acc))
+          ((and (fx= c 96) (id-first-p txt (fx+ i 1) n))
+           (let ((e (ident-end txt (fx+ i 1) n)))
+             (lex txt e n e nil (push-lit txt (fx+ i 1) e nil (cons (sub txt p i) acc)))))
+          ((digit-p c)
+           (let ((e (number-end txt i n)))
+             (if (or (id-first-p txt e n) (fx<= e i)) nil (lex txt e n p nil acc))))
+          ((id-first-p txt i n) (lex-word txt i n p gap acc))
+          ((and (fx= c 194) (or (fx= c1 171) (fx= c1 187))) nil)
+          (t (lex txt (fx+ i (cp-len txt i n)) n p nil acc))))))
+
+  ;; Strip comments and literals from Lean source. Returns nil when Lean's reading is unclosed or ambiguous, or when the
+  ;; text can show declarations that Lean never adds.
+  (def strip ((raw str)) -> (? str)
+    (let ((c (lex raw 0 (len raw) 0 t nil)))
+      (if (or (null c) (unreal-p c 0 (len c) 0 (extension-kinds) "")) nil c)))
+
+  ;; Commands that can teach Lean a new reading of later commands.
+  (def- extension-kinds () -> (map str bool)
+    (key-set '("macro" "macro_rules" "syntax" "elab" "elab_rules" "declare_syntax_cat" "run_cmd" "run_elab" "run_meta"
+               "initialize" "builtin_initialize")
+             (map)))
+
+  ;; Attributes that register a parser, elaborator, macro or eliminator, so that existing text can get a new meaning.
+  (def- extension-attrs () -> (map str bool)
+    (key-set '("command_parser" "command_elab" "term_parser" "term_elab" "app_elab" "tactic_parser" "elab_as_elim" "elab_without_expected_type"
+               "builtin_command_parser" "builtin_command_elab" "builtin_term_parser" "builtin_term_elab" "builtin_macro" "category_parser")
+             (map)))
+
+  ;; True iff c runs or names metaprogramming code, which can change the environment once `import Lean` provides it.
+  (def- meta-code-p ((c str)) -> bool
+    (or (s/contains c "#eval") (s/contains c "Elab") (s/contains c "open Lean") (s/contains c "Lean.") (s/contains c "MetaM") (s/contains c "CoreM")))
+
+  ;; True iff the word tk at j extends Lean: an attribute above, `macro` in an attribute list, or an import of a part of
+  ;; Lean itself. Plain `import Lean` is fine while nothing in the file uses it to run code.
+  (def- extends-lean-p ((c str) (j i64) (e i64) (n i64) (prev str)) -> bool
+    (let ((tk (sub c j e)))
+      (cond
+        ((equal tk "import")
+         (let* ((a (skip-ws c e n)) (ae (if (fx< a n) (tok-end c a n) a)) (m0 (sub c a ae))
+                (b (skip-ws c ae n)) (m (if (equal m0 "all") (sub c b (if (fx< b n) (tok-end c b n) b)) m0)))
+           (or (s/starts-with m "Lean.") (and (equal m "Lean") (meta-code-p c)))))
+        ((equal tk "macro") (not (null (member prev '("[" "," "local" "scoped")))))
+        (t (and (s/contains tk "_") (has (extension-attrs) tk))))))
+
+  ;; True iff the code from i holds text whose declarations may not exist for Lean. `#exit` ends the file early,
+  ;; `#guard_msgs` can swallow the error of a failed declaration, a declaration keyword inside brackets is syntax quoted by
+  ;; a macro, and a new command syntax or elaborator can discard the declaration after it. Tactic macros are harmless. d is
+  ;; the bracket depth and prev the token before i.
+  (def- unreal-p ((c str) (i i64) (n i64) (d i64) (exts (map str bool)) (prev str)) -> bool
+    (let ((j (skip-ws c i n)))
+      (if (fx>= j n)
+        nil
+        (let* ((e (tok-end c j n)) (b (byte c j)))
+          (cond
+            ((fx= b 35)
+             (let ((tk (sub c j e))) (or (equal tk "#exit") (s/starts-with tk "#guard_msgs") (unreal-p c e n d exts tk))))
+            ((in-range b 97 122)
+             (cond
+               ((and (fx> j 0) (fx= (byte c (fx- j 1)) 46)) (unreal-p c e n d exts "."))
+               ((extends-lean-p c j e n prev) t)
+               ((and (fx> d 0) (decl-kind-p (sub c j e))) t)
+               ((and (fx= d 0) (word-in-p exts c j e) (not (and (equal (sub c j e) "macro") (tactic-macro-p c e n ""))))
+                t)
+               (t (unreal-p c e n d exts (sub c j e)))))
+            (t
+             (let ((tk (norm-tok c j e)))
+               (unreal-p c e n (cond ((open-tok-p tk) (fx+ d 1)) ((close-tok-p tk) (if (fx> d 0) (fx- d 1) 0)) (t d)) exts tk))))))))
+
+  ;; True iff the macro whose keyword ends at i defines a tactic: `: tactic =>` comes before its body.
+  (def- tactic-macro-p ((c str) (i i64) (n i64) (prev str)) -> bool
+    (let ((j (skip-ws c i n)))
+      (if (fx>= j n)
+        nil
+        (let* ((e (tok-end c j n)) (tk (sub c j e)))
+          (if (equal tk "=>") (equal prev "tactic") (tactic-macro-p c e n tk))))))
+
+  ;; ---- Tokens over stripped code ----
+
+  ;; First non-blank index at or after i.
+  (def skip-ws ((c str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-p (byte c i))) (skip-ws c (fx+ i 1) n) i))
+
+  ;; Symbol tokens that matter to the statement grammar, longest first.
+  (def- symbols () -> (list str)
+    '("<|>" "|||" ":=" "<->" "->" "<-" "=>" "||" "|>" "<|" "/\\" "\\/" "::"))
+
+  ;; Length of the first listed symbol at i, or 0.
+  (def- symbol-len ((c str) (i i64) (n i64) (xs (list str))) -> i64
+    (cond
+      ((null xs) 0)
+      ((and (fx<= (fx+ i (len (car xs))) n) (string-eq-at c i (car xs))) (len (car xs)))
+      (t (symbol-len c i n (cdr xs)))))
+
+  ;; End of the token at non-blank index i.
+  (def tok-end ((c str) (i i64) (n i64)) -> i64
+    (let ((b (byte c i)))
+      (cond
+        ((id-first-p c i n) (ident-end c i n))
+        ((digit-p b) (let ((e (number-end c i n))) (if (fx> e i) e (fx+ i 1))))
+        ((fx= b 34) (let ((q (bytes-find-byte c (fx+ i 1) 34))) (if (fx< q 0) n (fx+ q 1))))
+        ((and (fx= b 35) (id-first-p c (fx+ i 1) n)) (ident-end c (fx+ i 1) n))
+        ((or (fx= b 60) (fx= b 124) (fx= b 58) (fx= b 45) (fx= b 61) (fx= b 47) (fx= b 92))
+         (let ((k (symbol-len c i n (symbols)))) (fx+ i (if (fx> k 0) k 1))))
+        (t (fx+ i (cp-len c i n))))))
+
+  ;; ASCII spelling of the logical connectives and brackets the statement checks read.
+  (def- norm-tok ((c str) (i i64) (e i64)) -> str
+    (if (or (fx< (byte c i) 194) (fx> (fx- e i) 3))
+      (sub c i e)
+      (let ((o (cp-at c i e)))
+        (cond
+          ((fx= o 8594) "->")
+          ((or (fx= o 8704) (fx= o 928)) "forall")
+          ((fx= o 8707) "exists")
+          ((fx= o 8743) "/\\")
+          ((fx= o 8744) "\\/")
+          ((fx= o 172) "Not")
+          ((fx= o 8596) "<->")
+          ((fx= o 955) "fun")
+          ((fx= o 10627) "{")
+          ((fx= o 10628) "}")
+          ((fx= o 10216) "<(")
+          ((fx= o 10217) ")>")
+          (t (sub c i e))))))
+
+  ;; True iff tk opens a bracket.
+  (def open-tok-p ((tk str)) -> bool
+    (or (equal tk "(") (equal tk "{") (equal tk "[") (equal tk "<(")))
+
+  ;; True iff tk closes a bracket.
+  (def close-tok-p ((tk str)) -> bool
+    (or (equal tk ")") (equal tk "}") (equal tk "]") (equal tk ")>")))
+
+  ;; ---- Commands ----
+
+  ;; Accessors of one command record #(kind name private start keyword header end path).
+  (def cmd-kind (c) -> str (at c 0))
+  ;; Fully qualified declaration name, or the raw argument for non-declarations.
+  (def cmd-name (c) -> str (at c 1))
+  ;; True for `private` declarations.
+  (def cmd-private (c) -> bool (at c 2))
+  ;; First byte, including attributes, modifiers and `... in` prefixes.
+  (def cmd-start (c) -> i64 (at c 3))
+  ;; Byte offset of the command keyword.
+  (def cmd-kw (c) -> i64 (at c 4))
+  ;; First byte after the declared name.
+  (def cmd-hdr (c) -> i64 (at c 5))
+  ;; First byte of the next command.
+  (def cmd-end (c) -> i64 (at c 6))
+  ;; Enclosing namespace path, "" at the root.
+  (def cmd-path (c) -> str (at c 7))
+
+  ;; Theorem-like keywords.
+  (def theorem-kind-p ((k str)) -> bool (or (equal k "theorem") (equal k "lemma")))
+
+  ;; Keywords that introduce a definition a statement can refer to.
+  (def def-kind-p ((k str)) -> bool
+    (not (null (member k '("def" "abbrev" "structure" "class" "inductive" "opaque")))))
+
+  ;; Keywords that introduce any declaration, named or not.
+  (def decl-kind-p ((k str)) -> bool
+    (or (theorem-kind-p k) (def-kind-p k) (not (null (member k '("instance" "example" "axiom"))))))
+
+  ;; Reserved command keywords. `open`, `set_option` and friends also occur inside terms, always followed by `in`.
+  (def- command-kinds () -> (map str bool)
+    (key-set '("theorem" "lemma" "def" "abbrev" "structure" "class" "inductive" "opaque" "instance" "example" "axiom"
+               "namespace" "section" "end" "mutual" "import" "open" "export" "universe" "variable" "set_option"
+               "attribute" "notation" "infix" "infixl" "infixr" "prefix" "postfix" "macro" "macro_rules" "syntax"
+               "elab" "elab_rules" "declare_syntax_cat" "initialize" "builtin_initialize" "include" "omit" "run_cmd")
+             (map)))
+
+  ;; Insert every string into a set.
+  (def- key-set ((xs (list str)) (m (map str bool))) -> (map str bool)
+    (if (null xs) m (key-set (cdr xs) (put m (car xs) t))))
+
+  ;; Modifiers that may precede a declaration keyword.
+  (def- modifiers () -> (map str bool)
+    (key-set '("private" "protected" "public" "noncomputable" "unsafe" "partial" "nonrec" "local" "scoped" "meta"
+               "deriving")
+             (map)))
+
+  ;; True iff c[j..e) is a word of set ks and not a field or dot-notation name such as `.open`.
+  (def- word-in-p ((ks (map str bool)) (c str) (j i64) (e i64)) -> bool
+    (and (in-range (byte c j) 97 122)
+         (not (and (fx> j 0) (fx= (byte c (fx- j 1)) 46)))
+         (has ks (sub c j e))))
+
+  ;; Index past the bracket group that opens at token i.
+  (def- skip-group ((c str) (i i64) (n i64) (d i64)) -> i64
+    (let ((j (skip-ws c i n)))
+      (if (fx>= j n)
+        n
+        (let* ((e (tok-end c j n))
+               (tk (norm-tok c j e))
+               (d2 (cond ((open-tok-p tk) (fx+ d 1)) ((close-tok-p tk) (fx- d 1)) (t d))))
+          (if (fx<= d2 0) e (skip-group c e n d2))))))
+
+  ;; Index past the `in` that ends an `open A B in` style prefix, or -1 when a command starts first.
+  (def- scoped-in ((c str) (i i64) (n i64) (kinds (map str bool))) -> i64
+    (let ((j (skip-ws c i n)))
+      (if (fx>= j n)
+        -1
+        (let ((e (tok-end c j n)))
+          (cond
+            ((and (fx= (fx- e j) 2) (string-eq-at c j "in")) e)
+            ((or (word-in-p kinds c j e) (fx= (byte c j) 35)) -1)
+            (t (scoped-in c e n kinds)))))))
+
+  ;; Skip attributes, modifiers and `... in` prefixes from i, returning (next-index . private).
+  (def- skip-prefix ((c str) (i i64) (n i64) (kinds (map str bool)) (mods (map str bool)) (priv bool)) -> (pair i64 bool)
+    (let ((j (skip-ws c i n)))
+      (if (fx>= j n)
+        (cons n priv)
+        (let* ((e (tok-end c j n)) (b (byte c j)))
+          (cond
+            ((fx= b 64)
+             (if (and (fx< e n) (fx= (byte c e) 91)) (skip-prefix c (skip-group c e n 0) n kinds mods priv) (cons j priv)))
+            ((not (or (word-in-p mods c j e) (word-in-p kinds c j e))) (cons j priv))
+            (t
+             (let ((tk (sub c j e)))
+               (cond
+                 ((has mods tk) (skip-prefix c e n kinds mods (or priv (equal tk "private"))))
+                 ((or (equal tk "open") (equal tk "set_option") (equal tk "variable") (equal tk "include") (equal tk "omit"))
+                  (let ((k (scoped-in c e n kinds)))
+                    (if (fx< k 0) (cons j priv) (skip-prefix c k n kinds mods priv))))
+                 (t (cons j priv))))))))))
+
+  ;; Split a dotted name and push one namespace scope per component onto the stack of paths.
+  (def- push-namespace ((parts (list str)) (stk (list str))) -> (list str)
+    (if (null parts)
+      stk
+      (let ((cur (if (null stk) "" (car stk))))
+        (push-namespace (cdr parts) (cons (if (equal cur "") (car parts) (cat cur "." (car parts))) stk)))))
+
+  ;; Repeat the current path k times for section and mutual scopes, which never change names.
+  (def- push-section ((k i64) (stk (list str))) -> (list str)
+    (if (fx<= k 0) stk (push-section (fx- k 1) (cons (if (null stk) "" (car stk)) stk))))
+
+  ;; Drop k scopes.
+  (def- pop-scopes ((k i64) (stk (list str))) -> (list str)
+    (if (or (fx<= k 0) (null stk)) stk (pop-scopes (fx- k 1) (cdr stk))))
+
+  ;; Scope stack after a namespace, section, mutual or end command.
+  (def- next-scopes ((kind str) (arg str) (stk (list str))) -> (list str)
+    (let ((k (if (equal arg "") 1 (len (s/split-char arg 46)))))
+      (cond
+        ((equal kind "namespace") (push-namespace (s/split-char arg 46) stk))
+        ((or (equal kind "section") (equal kind "mutual")) (push-section k stk))
+        ((equal kind "end") (pop-scopes k stk))
+        (t stk))))
+
+  ;; Qualify a declared name against its namespace path. `_root_.x` ignores the path.
+  (def qualify ((path str) (nm str)) -> str
+    (cond
+      ((s/starts-with nm "_root_.") (sub nm 7 (len nm)))
+      ((equal path "") nm)
+      (t (cat path "." nm))))
+
+  ;; Prepend the end offset to the newest pending record.
+  (def- seal-last ((acc (list any)) (e i64)) -> (list any)
+    (if (null acc)
+      nil
+      (let ((r (car acc)))
+        (cons (vec (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) (at r 5) e (at r 7)) (cdr acc)))))
+
+  ;; Walk every token once and record each command with its namespace path.
+  (def- scan-commands ((c str) (i i64) (n i64) (kinds (map str bool)) (mods (map str bool)) (stk (list str)) (acc (list any))) -> (list any)
+    (let ((st (skip-ws c i n)))
+      (if (fx>= st n)
+        (reverse (seal-last acc n))
+        (let* ((pf (skip-prefix c st n kinds mods nil))
+               (j (car pf)))
+          (if (fx>= j n)
+            (reverse (seal-last acc n))
+            (let* ((e (tok-end c j n))
+                   (b (byte c j))
+                   (hash (and (fx= b 35) (fx> e (fx+ j 1))))
+                   (kind (if (or hash (word-in-p kinds c j e)) (sub c j e) "")))
+              (if (equal kind "")
+                (scan-commands c (if (fx> j st) j e) n kinds mods stk acc)
+                (let* ((a (skip-ws c e n))
+                       (ae (if (id-first-p c a n) (ident-end c a n) a))
+                       (raw-arg (sub c a ae))
+                       (arg (if (or (has kinds raw-arg) (has mods raw-arg)) "" raw-arg))
+                       (path (if (null stk) "" (car stk)))
+                       (name (if (and (decl-kind-p kind) (not (equal arg ""))) (qualify path arg) arg))
+                       (h (if (equal arg "") e ae))
+                       (rec (vec kind name (cdr pf) st j h n path)))
+                  (scan-commands c h n kinds mods (next-scopes kind arg stk)
+                    (cons rec (seal-last acc st)))))))))))
+
+  ;; Every command of stripped Lean code in source order.
+  (def commands ((c str)) -> (list any)
+    (scan-commands c 0 (len c) (command-kinds) (modifiers) nil nil))
+
+  ;; Resolve nm from path outwards against the declared set, returning the innermost declared match or nil.
+  (def name-in-scope ((decls (map str any)) (path str) (nm str)) -> (? str)
+    (let ((q (qualify path nm)))
+      (cond
+        ((has decls q) q)
+        ((equal path "") nil)
+        (t (let ((d (s/last-index-of path ".")))
+             (name-in-scope decls (if (fx< d 0) "" (sub path 0 d)) nm))))))
+
+  ;; ---- Statements ----
+
+  ;; Collect normalized tokens of c[i..e).
+  (def- collect-toks ((c str) (i i64) (e i64) (acc (list str))) -> (list str)
+    (let ((j (skip-ws c i e)))
+      (if (fx>= j e)
+        (reverse acc)
+        (let ((k (tok-end c j e))) (collect-toks c k e (cons (norm-tok c j k) acc))))))
+
+  ;; Digest of the token sequence c[i..e): formatting and comments do not matter, everything else does.
+  (def code-digest ((c str) (i i64) (e i64)) -> str
+    (crypto/sha256-hex (string-join (collect-toks c i e nil) " ")))
+
+  ;; Keywords that bind a local value before a body.
+  (def let-tok-p ((tk str)) -> bool
+    (or (equal tk "let") (equal tk "have") (equal tk "letI") (equal tk "haveI")))
+
+  ;; True iff tk is an operator or separator that always continues the term around it. c1 is the byte after tk.
+  (def- infix-tok-p ((tk str) (c1 i64)) -> bool
+    (or (not (null (member tk '("->" "<->" "/\\" "\\/" "=" "<" ">" "+" "-" "*" "/" "%" "^" "&" "|" ":" ":=" "=>" "<-"
+                                "::" "||" "|||" "|>" "<|" "<|>" "$" "," ";" "\\"))))
+        (and (equal tk "!") (fx= c1 61))
+        (and (fx>= (byte tk 0) 194)
+             (let ((o (cp-at tk 0 (len tk))))
+               (or (fx= o 215) (fx= o 8712) (fx= o 8713) (fx= o 8728) (fx= o 8739) (fx= o 8745) (fx= o 8746) (fx= o 8781)
+                   (in-range o 8800 8805) (fx= o 8838) (fx= o 9656))))))
+
+  ;; How the previous token leaves a term: 'open when more must follow, 'done when it can end there, else 'unknown.
+  (def- prev-state ((tk str)) -> sym
+    (cond
+      ((or (equal tk "") (open-tok-p tk) (infix-tok-p tk 0)
+           (not (null (member tk '("then" "else" "from" "with" "by" "do" "in" "show" "fun" "forall" "exists" "Not")))))
+       'open)
+      ((or (close-tok-p tk) (id-first-p tk 0 (len tk)) (digit-p (byte tk 0)) (fx= (byte tk 0) 34)) 'done)
+      (t 'unknown)))
+
+  ;; How a token that starts a line can relate to a finished term: 'more continues it, 'body can only start a new term,
+  ;; 'arg is an argument when indented past the `let`, else 'unknown.
+  (def- line-state ((tk str) (c1 i64)) -> sym
+    (cond
+      ((or (infix-tok-p tk c1) (not (null (member tk '("then" "else" "from" "with" "in" "at"))))) 'more)
+      ((or (let-tok-p tk) (not (null (member tk '("forall" "exists" "show" "if" "bif" "match" "suffices"))))) 'body)
+      ((or (equal tk "fun") (equal tk "by") (equal tk "do")) 'unknown)
+      ((or (open-tok-p tk) (id-first-p tk 0 (len tk)) (digit-p (byte tk 0)) (fx= (byte tk 0) 34) (equal tk "@")
+           (equal tk "`") (equal tk "Not"))
+       'arg)
+      (t 'unknown)))
+
+  ;; Index of the first byte of the line holding i.
+  (def- line-start ((c str) (i i64)) -> i64
+    (if (or (fx= i 0) (fx= (byte c (fx- i 1)) 10)) i (line-start c (fx- i 1))))
+
+  ;; Lean column of i, or -1 when a literal earlier on the line was replaced by a digest of another width.
+  (def- column ((c str) (i i64)) -> i64
+    (let* ((b (line-start c i)) (q (bytes-find-byte c b 34)))
+      (if (and (fx>= q 0) (fx< q i)) -1 (cp-count c b i 0))))
+
+  ;; A `let` frame is #(depth phase low): phase 0 before its `:=`, 1 in its value, 2 in a value whose sub-terms move
+  ;; Lean's saved position, 3 in a value holding a tactic or `do` block. low is the smallest column the `let` or a
+  ;; sub-term saved. Lean ends the value at a line break before a token that is not indented past every saved position,
+  ;; or that cannot be an argument. Returns 'semi there, 'unsure when this scanner cannot decide, and 'none otherwise.
+  (def- layout ((c str) (i i64) (j i64) (e i64) (d i64) (top (vec any)) (prev str) (tk str)) -> sym
+    (let ((h (bytes-find-byte c i 10)))
+      (if (or (not (fx= (at top 0) d)) (fx= (at top 1) 0) (fx< h 0) (fx>= h j))
+        'none
+        (let* ((pv (prev-state prev))
+               (k (fx+ j (len tk)))
+               (ls (line-state tk (if (fx< k e) (byte c k) 0))))
+          (cond
+            ((or (eq pv 'open) (eq ls 'more)) 'none)
+            ((or (eq pv 'unknown) (fx< (at top 2) 0)) 'unsure)
+            ((fx<= (column c j) (at top 2)) (if (eq ls 'unknown) 'unsure 'semi))
+            ((or (eq ls 'unknown) (fx= (at top 1) 3)) 'unsure)
+            ((eq ls 'body) 'semi)
+            ((fx= (at top 1) 2) 'unsure)
+            (t 'none))))))
+
+  ;; Drop the frames opened deeper than d.
+  (def- drop-frames ((fr (list any)) (d i64)) -> (list any)
+    (if (and (pairp fr) (fx> (at (car fr) 0) d)) (drop-frames (cdr fr) d) fr))
+
+  ;; True iff tk opens an indented block whose first item sets the column of the rest.
+  (def- block-tok-p ((tk str)) -> bool
+    (or (equal tk "by") (equal tk "do") (equal tk "calc")))
+
+  ;; Update the innermost `let` frame for the value token tk at j, in bracket depth d.
+  (def- advance ((c str) (j i64) (d i64) (fr (list any)) (prev str) (tk str)) -> (list any)
+    (let ((top (if (null fr) nil (car fr))))
+      (if (or (null top) (not (fx= (at top 0) d)) (fx= (at top 1) 0))
+        fr
+        (let* ((moves (or (equal tk "match") (equal tk "if") (equal tk "bif") (equal tk "|")))
+               (low (cond ((block-tok-p prev) (fx- (column c j) 1)) (moves (column c j)) (t (at top 2)))))
+          (cons (vec d (cond ((block-tok-p tk) 3) ((and moves (fx= (at top 1) 1)) 2) (t (at top 1)))
+                     (if (fx< low (at top 2)) low (at top 2)))
+                (cdr fr))))))
+
+  ;; Statement tokens from i: stops at the first depth-0 `:=` not owned by a `let`, at an equation-style `|` not owned by
+  ;; a `match`, or at `where`. Default arguments `(n : Nat := 0)` sit at depth 1 and never end the statement. A line break
+  ;; that ends a `let` value becomes an explicit `;`, and one this scanner cannot judge becomes `?layout`. Returns the tokens
+  ;; with the index where they stop.
+  (def- statement-loop ((c str) (i i64) (e i64) (d i64) (fr0 (list any)) (with bool) (prev str) (acc0 (list str))) -> (pair (list str) i64)
+    (let ((j (skip-ws c i e)))
+      (if (fx>= j e)
+        (cons (reverse acc0) e)
+        (let* ((k (tok-end c j e)) (tk (norm-tok c j k))
+               (lay (if (null fr0) 'none (layout c i j e d (car fr0) prev tk)))
+               (fr (advance c j d (if (eq lay 'none) fr0 (cdr fr0)) prev tk))
+               (acc (cons tk (cond ((eq lay 'semi) (cons ";" acc0)) ((eq lay 'unsure) (cons "?layout" acc0)) (t acc0))))
+               (top (if (and (pairp fr) (fx= (at (car fr) 0) d)) (car fr) nil))
+               (ph (if (null top) -1 (at top 1))))
+          (cond
+            ((open-tok-p tk) (statement-loop c k e (fx+ d 1) fr with tk acc))
+            ((close-tok-p tk)
+             (let ((d2 (if (fx> d 0) (fx- d 1) 0))) (statement-loop c k e d2 (drop-frames fr d2) with tk acc)))
+            ((let-tok-p tk) (statement-loop c k e d (cons (vec d 0 (column c j)) fr) with tk acc))
+            ((and (fx= ph 0) (equal tk ":="))
+             (statement-loop c k e d (cons (vec d 1 (at top 2)) (cdr fr)) with tk acc))
+            ((and (fx> ph 0) (equal tk ";"))
+             (statement-loop c k e d (cdr fr) with tk (if (fx= ph 3) (cons "?layout" acc) acc)))
+            ((and (fx= d 0) (or (equal tk ":=") (equal tk "where") (and (equal tk "|") (not with)))) (cons (reverse acc0) j))
+            (t
+             (statement-loop c k e d fr (or with (and (fx= d 0) (equal tk "with"))) tk acc)))))))
+
+  ;; Statement tokens of a theorem command, from after its name up to its proof.
+  (def header-toks ((c str) (cmd any)) -> (list str)
+    (car (statement-loop c (cmd-hdr cmd) (cmd-end cmd) 0 nil nil "" nil)))
+
+  ;; Header and body tokens of a definition command. The body starts with `:=`, `|` or `where` and stops before a
+  ;; termination hint; it is empty when the command has none.
+  (def def-toks ((c str) (cmd any)) -> (pair (list str) (list str))
+    (let* ((h (statement-loop c (cmd-hdr cmd) (cmd-end cmd) 0 nil nil "" nil))
+           (i (cdr h))
+           (e (cmd-end cmd)))
+      (cons (car h)
+        (if (fx>= i e)
+          nil
+          (let* ((k (tok-end c i e))
+                 (tk (norm-tok c i k))
+                 (b (statement-loop c (if (equal tk "|") i k) e 0 nil t "" nil))
+                 (ts (car b))
+                 (cut (split-at ts '("termination_by" "decreasing_by" "deriving") 0 nil))
+                 (all
+                   (cond
+                     ((fx< (skip-ws c (cdr b) e) e)
+                      (append ts (list "?layout")))
+                     ((null cut) ts)
+                     (t (car cut)))))
+            (if (equal tk "|") all (cons tk all)))))))
+
+  ;; Every token of a command after its keyword.
+  (def cmd-toks ((c str) (cmd any)) -> (list str)
+    (collect-toks c (tok-end c (cmd-kw cmd) (cmd-end cmd)) (cmd-end cmd) nil))
+
+  ;; Every token of the attributes, modifiers and `... in` prefixes before a command keyword.
+  (def prefix-toks ((c str) (cmd any)) -> (list str)
+    (collect-toks c (cmd-start cmd) (cmd-kw cmd) nil))
+
+  ;; True iff tk is spelled like an identifier or word.
+  (def ident-tok-p ((tk str)) -> bool (id-first-p tk 0 (len tk)))
+
+  ;; Split toks at the first depth-0 token listed in seps: (before . (sep . after)), or nil when absent.
+  (def split-at ((toks (list str)) (seps (list str)) (d i64) (acc (list str)))
+    (if (null toks)
+      nil
+      (let ((tk (car toks)))
+        (cond
+          ((and (fx= d 0) (not (null (member tk seps)))) (cons (reverse acc) (cons tk (cdr toks))))
+          ((open-tok-p tk) (split-at (cdr toks) seps (fx+ d 1) (cons tk acc)))
+          ((close-tok-p tk) (split-at (cdr toks) seps (if (fx> d 0) (fx- d 1) 0) (cons tk acc)))
+          (t (split-at (cdr toks) seps d (cons tk acc)))))))
+
+  ;; Split off the bracket group at the head of toks: (inside . after).
+  (def take-group ((toks (list str)) (d i64) (acc (list str)))
+    (if (null toks)
+      (cons (reverse acc) nil)
+      (let* ((tk (car toks))
+             (d2 (cond ((open-tok-p tk) (fx+ d 1)) ((close-tok-p tk) (fx- d 1)) (t d))))
+        (cond
+          ((fx= d2 0) (cons (reverse acc) (cdr toks)))
+          ((fx= d 0) (take-group (cdr toks) d2 acc))
+          (t (take-group (cdr toks) d2 (cons tk acc))))))))

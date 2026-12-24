@@ -2597,6 +2597,7 @@ test-ml-mobile: build/alien-compiler build/alien build/alien-ir-verify build/ali
 verify-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-lean
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib bench/verify/ml_mobile/check-ml-mobile-extraction.aln --self-test; \
+	build/alien-run --lib-dir lib bench/verify/ml_mobile/check-ml-mobile-vectors.aln --check; \
 	build/alien-run --lib-dir lib bench/verify/ml_mobile/check-ml-mobile-vectors.aln --self-test; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	host=$$(uname -sm); replay=""; if [ "$$host" = "Linux x86_64" ]; then replay=--require-replay; fi; \
@@ -5237,12 +5238,20 @@ verify-typed-pilot: build/alien-compiler build/alien build/alien-lean build/alie
 	build/alien-run --lib-dir lib bench/verify/typed_pilot/check-typed-pilot-extraction.aln --check; \
 	build/alien-run --lib-dir lib bench/verify/typed_pilot/check-typed-pilot-parity.aln --verify-all --jobs "$(VERIFY_JOBS)"
 
-# Verify repo-wide Lean 4 proof provenance (.pins manifests, 3-tier provenance audit, and regression suite).
+.PHONY: audit-proof-value
+audit-proof-value: build/alien-compiler build/alien build/alien-run
+	@build/alien-run --lib-dir lib bench/verify/audit_proof_value.aln
+
+# Check the working tree as well as the committed range. CI sets PRE_PUSH_BASE to the event base.
 verify-provenance: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	build/alien-run --lib-dir lib bench/verify/audit_proof_value.aln; \
 	build/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --all --require-lean; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit; \
-	build/alien-run --lib-dir lib tests/tooling/lean_provenance_test.aln
+	build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet "$$PRE_PUSH_BASE" --head HEAD; \
+	build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet HEAD; \
+	build/alien-run --lib-dir lib bench/verify/audit_proof_value.aln --self-test; \
+	build/alien-run --lib-dir lib tests/lean_provenance_test.aln
 
 # Standalone Workload 5 runner invoked by both `make verify` and sharded CI (single source of truth).
 run-verify-core: build/alien-compiler build/alien build/alien-lean build/alien-opt build/alien-ir-verify build/alien-run build/alien-runner

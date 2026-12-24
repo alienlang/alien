@@ -1,0 +1,1663 @@
+;;; Structural proof-value gate. No subprocesses, Git calls, candidate code or generated success logs.
+;;; A frozen closure is deliberately stricter than a theorem-name or statement count: it also covers
+;;; private helpers, imported definitions, generators' outputs and the complete pinned test domains.
+(module rv_proof_value
+  (import str :as s)
+  (import crypto :as crypto)
+  (import rv_lean_scan :as ls)
+  (import rv_lean_defs :as df)
+  (import rv_lean_stmt :as st)
+  (export audit
+          self-test
+          registered-p
+          registered-design-spec-p
+          lean-path-p
+          regular-no-symlink-p
+          parse-lock-text
+          surface
+          preserves-p
+          retained-p
+          sites-monotonic-p
+          has-untracked-limit-p
+          has-limit-sites-p
+          obligations-preserved-p
+          has-weak-theorem-p
+          debt-prune-p
+          link-count
+          link-count-inline
+          harness-uses-p
+          import-names
+          collateral-path-p
+          entry-role
+          entry-sites
+          format-row
+          lock-path)
+
+  ;; Canonical repo-relative path of the structural obligation lockfile.
+  (def lock-path () -> str "bench/verify/proof_value.lock")
+
+  ;; Case-insensitive `.lean` suffix match (rejects `.LEAN`, `.Lean`, etc. evasion).
+  (def lean-path-p ((p str)) -> bool
+    (let ((n (len p)))
+      (and (fx>= n 5)
+           (fx= (byte p (fx- n 5)) 46)
+           (let ((b1 (byte p (fx- n 4)))
+                 (b2 (byte p (fx- n 3)))
+                 (b3 (byte p (fx- n 2)))
+                 (b4 (byte p (fx- n 1))))
+             (and (or (fx= b1 108) (fx= b1 76))
+                  (or (fx= b2 101) (fx= b2 69))
+                  (or (fx= b3 97) (fx= b3 65))
+                  (or (fx= b4 110) (fx= b4 78)))))))
+
+  ;; Return t iff path contains a NUL byte.
+  (def- has-nul-p ((txt str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil)
+          ((fx= (byte txt i) 0) t)
+          (t (has-nul-p txt (fx+ i 1) n))))
+
+  ;; Return t iff split path segments contain "", ".", or "..".
+  (def- bad-segs-p ((segs (list str))) -> bool
+    (cond ((null segs) nil)
+          ((or (equal (car segs) "") (equal (car segs) ".") (equal (car segs) "..")) t)
+          (t (bad-segs-p (cdr segs)))))
+
+  ;; True iff rel is a canonical relative repo path (no leading '/', '.', '..', '//', or NUL).
+  (def- canonical-rel-p ((rel str)) -> bool
+    (and (fx> (len rel) 0)
+         (not (s/starts-with rel "/"))
+         (not (has-nul-p rel 0 (len rel)))
+         (not (bad-segs-p (s/split-char rel 47)))))
+
+  ;; Check file type bits via lstat without following symlinks or spawning stat(1).
+  (def- mode ((path str)) -> i64 !fs-ro
+    (let ((st (sys-lstat path))) (if st (fxand (nth 2 st) 61440) 0)))
+
+  ;; Validate every ancestor directory component is a real directory (16384) and the leaf is a regular file (32768).
+  (def- regular-segs-p ((cur str) (segs (list str))) -> bool !fs-ro
+    (if (null segs)
+      nil
+      (let ((nxt (cat cur "/" (car segs))))
+        (if (null (cdr segs))
+          (fx= (mode nxt) 32768)
+          (and (fx= (mode nxt) 16384) (regular-segs-p nxt (cdr segs)))))))
+
+  ;; Validate rel under root with zero symlink components in any ancestor directory or leaf.
+  (def regular-no-symlink-p ((root str) (rel str)) -> bool !fs-ro
+    (and (fx= (mode root) 16384)
+         (canonical-rel-p rel)
+         (regular-segs-p root (s/split-char rel 47))))
+
+  ;; ---- One analysis per file ----
+  ;; #(digest sites ids code commands declared) or nil when the file does not lex unambiguously, when it shows
+  ;; declarations Lean may never add, or when a resource option appears anywhere but on a live canonical line.
+
+  ;; Value of a canonical `set_option maxHeartbeats N in` line (or the unscoped form), as (kind scope . N), else nil.
+  (def- limit-line ((ln str))
+    (let ((words (if (s/starts-with ln "set_option max") (s/split-ws ln) nil)))
+      (if (not (or (fx= (len words) 3) (and (fx= (len words) 4) (equal (nth 3 words) "in"))))
+        nil
+        (let ((val (s/parse-pos-int (nth 2 words))))
+          (if (and val (<= val 100000000) (equal (str val) (nth 2 words)) (equal ln (string-join words " "))
+                   (or (equal (cadr words) "maxHeartbeats") (equal (cadr words) "maxRecDepth")))
+            (cons (cadr words) (cons (if (fx= (len words) 4) "in" "global") val))
+            nil)))))
+
+  ;; Split raw and stripped lines in lockstep into bodies without live limit lines, plus slots #(line offset kind scope
+  ;; value). A canonical line inside a comment or string differs from its stripped line, so it stays in the body.
+  (def- split-limits ((raws (list str)) (codes (list str)) (pos i64) (off i64) (rb (list str)) (cb (list str)) (slots (list any))) -> (vec any)
+    (if (or (null raws) (null codes))
+      (vec (string-join (reverse rb) "\n") (string-join (reverse cb) "\n") (reverse slots))
+      (let* ((r (car raws)) (c (car codes)) (lim (if (equal r c) (limit-line r) nil)))
+        (if lim
+          (split-limits (cdr raws) (cdr codes) pos off rb cb (cons (vec pos off (car lim) (cadr lim) (cddr lim)) slots))
+          (split-limits (cdr raws) (cdr codes) (fx+ pos 1) (fx+ off (fx+ (len c) 1)) (cons r rb) (cons c cb) slots)))))
+
+  ;; Stable identity of a declaration: its qualified name, or a statement digest when it has none.
+  (def- decl-id ((code str) (c any)) -> str
+    (if (equal (ls/cmd-name c) "")
+      (cat "@" (ls/cmd-kind c) "." (sub (ls/code-digest code (ls/cmd-hdr c) (ls/cmd-end c)) 0 16))
+      (ls/cmd-name c)))
+
+  ;; Declaration a slot at byte off governs. A scoped limit must sit in the prefix of the very next command; anything
+  ;; else is bound to the command it sits inside. A global limit records its namespace and the next declaration in it.
+  (def- slot-owner ((code str) (cmds (list any)) (prev str) (off i64) (scope str)) -> str
+    (cond
+      ((null cmds) (cat prev "@end"))
+      ((equal scope "in")
+       (let ((c (car cmds)))
+         (if (and (ls/decl-kind-p (ls/cmd-kind c))
+                  (or (fx<= (ls/cmd-start c) off) (fx>= (ls/skip-ws code off (len code)) (ls/cmd-start c))))
+           (decl-id code c)
+           (cat prev "@inner"))))
+      ((equal (ls/cmd-kind (car cmds)) "end") (cat (ls/cmd-path (car cmds)) "@end"))
+      ((ls/decl-kind-p (ls/cmd-kind (car cmds)))
+       (cat (ls/cmd-path (car cmds)) "@" (decl-id code (car cmds))))
+      (t (slot-owner code (cdr cmds) prev off scope))))
+
+  ;; Bind slots to declarations with one forward pass over the commands.
+  (def- bind-slots ((code str) (slots (list any)) (cmds (list any)) (prev str) (acc (list any))) -> (list any)
+    (cond
+      ((null slots) (reverse acc))
+      ((and (pairp cmds) (fx< (ls/cmd-kw (car cmds)) (at (car slots) 1)))
+       (bind-slots code slots (cdr cmds)
+         (if (ls/decl-kind-p (ls/cmd-kind (car cmds))) (decl-id code (car cmds)) prev) acc))
+      (t
+       (let* ((sl (car slots))
+              (own (slot-owner code cmds prev (at sl 1) (at sl 3)))
+              (key (cat (str (at sl 0)) ":" (at sl 2) ":" (at sl 3) ":" own)))
+         (bind-slots code (cdr slots) cmds prev (cons (cons key (at sl 4)) acc))))))
+
+  ;; Qualified name -> command for every named declaration.
+  (def- declared ((cmds (list any)) (m (map str any))) -> (map str any)
+    (if (null cmds)
+      m
+      (let ((c (car cmds)))
+        (declared (cdr cmds)
+          (if (and (ls/decl-kind-p (ls/cmd-kind c)) (not (equal (ls/cmd-name c) ""))) (put m (ls/cmd-name c) c) m)))))
+
+  ;; Names audited by live `#print axioms` commands, resolved against the file's own namespaces. Text in comments and
+  ;; strings is already gone, so a commented command audits nothing.
+  (def- audited ((code str) (cmds (list any)) (decls (map str any)) (acc (list str))) -> (list str)
+    (cond
+      ((null cmds) acc)
+      ((and (equal (ls/cmd-kind (car cmds)) "#print") (equal (ls/cmd-name (car cmds)) "axioms"))
+       (let* ((c (car cmds))
+              (i (ls/skip-ws code (ls/cmd-hdr c) (ls/cmd-end c)))
+              (nm (if (fx< i (ls/cmd-end c)) (sub code i (ls/tok-end code i (ls/cmd-end c))) "@missing")))
+         (audited code (cdr cmds) decls (cons (or (ls/name-in-scope decls (ls/cmd-path c) nm) nm) acc))))
+      (t (audited code (cdr cmds) decls acc))))
+
+  ;; Analyze one Lean file: strip once, then derive every inventory from the same stripped body.
+  (def- analyze ((raw str)) -> any
+    (let ((code0 (ls/strip raw)))
+      (if (null code0)
+        nil
+        (let* ((sp (if (s/contains raw "set_option max")
+                     (split-limits (s/split-char raw 10) (s/split-char code0 10) 0 0 nil nil nil)
+                     (vec raw code0 nil)))
+               (code (at sp 1)))
+          (if (or (s/contains code "maxHeartbeats") (s/contains code "maxRecDepth"))
+            nil
+            (let* ((cmds (ls/commands code))
+                   (decls (declared cmds (map))))
+              (vec (crypto/sha256-hex (at sp 0))
+                   (bind-slots code (at sp 2) cmds "" nil)
+                   (cons "@surface" (s/sort-strings (audited code cmds decls nil)))
+                   code cmds decls)))))))
+
+  ;; Body digest and bound resource sites, `(digest . sites)`, or nil when the file is not analyzable.
+  (def surface ((raw str))
+    (let ((a (analyze raw))) (if (null a) nil (cons (at a 0) (at a 1)))))
+
+  ;; True iff a resource option is hidden, zero, noncanonical, or the file does not lex unambiguously.
+  (def has-untracked-limit-p ((raw str)) -> bool
+    (null (analyze raw)))
+
+  ;; True iff the file has at least one live registered-form limit. Files without one never unlock `set_option`.
+  (def has-limit-sites-p ((raw str)) -> bool
+    (let ((x (surface raw))) (and (pairp x) (pairp (cdr x)))))
+
+  ;; ---- Resource limits ----
+
+  ;; Ordered subsequence by exact slot key. Zero (unlimited) is never a reduction.
+  (def- subset-p (old new)
+    (cond
+      ((null new) t)
+      ((null old) nil)
+      ((and (equal (caar old) (caar new)) (fx<= (cdr (car new)) (cdr (car old))))
+       (subset-p (cdr old) (cdr new)))
+      (t (subset-p (cdr old) new))))
+
+  ;; `<kind>:<scope>:<declaration>` of a `<line>:<kind>:<scope>:<declaration>` key.
+  (def- site-owner ((site str)) -> str
+    (sub site (fx+ (bytes-find-byte site 0 58) 1) (len site)))
+
+  ;; Group site values by owner, keeping source order within each owner.
+  (def- by-owner ((sites (list any)) (m (map str any))) -> (map str any)
+    (if (null sites)
+      m
+      (let ((k (site-owner (caar sites))))
+        (by-owner (cdr sites) (put m k (cons (cdr (car sites)) (if (has m k) (get m k) nil)))))))
+
+  ;; Drop leading old values until one covers v, returning the rest, or 'none.
+  (def- cover (vals v)
+    (cond ((null vals) 'none) ((fx<= v (car vals)) (cdr vals)) (t (cover (cdr vals) v))))
+
+  ;; Every site must be covered by an equal or larger old limit on the same declaration. Limits never move.
+  (def- owned-subset-p ((old (map str any)) (rev-new (list any))) -> bool
+    (if (null rev-new)
+      t
+      (let* ((k (site-owner (caar rev-new)))
+             (r (cover (if (has old k) (get old k) nil) (cdr (car rev-new)))))
+        (if (eq r 'none) nil (owned-subset-p (put old k r) (cdr rev-new))))))
+
+  ;; Exact body preservation plus exact-position monotone resource limits.
+  (def preserves-p (old new)
+    (and old new (equal (car old) (car new)) (subset-p (cdr old) (cdr new))))
+
+  ;; Require exact identifiers as well as frozen bodies and exact-position resource limits.
+  (def retained-p (before after)
+    (and before after (equal (car before) (car after)) (preserves-p (cdr before) (cdr after))))
+
+  ;; Role of a lockfile entry `(role seal digest . sites)`.
+  (def entry-role (ent) -> str (car ent))
+  ;; Resource sites of a lockfile entry.
+  (def entry-sites (ent) (cddr (cdr ent)))
+
+  ;; Monotone resource check between two lockfile entries. An unchanged body needs exact positions; a changed body
+  ;; needs the same declaration identity, so a limit cannot be traded between siblings or handed to a new theorem.
+  (def sites-monotonic-p (old-ent new-ent)
+    (cond
+      ((or (null old-ent) (null new-ent)) nil)
+      ((equal (nth 2 old-ent) (nth 2 new-ent)) (subset-p (entry-sites old-ent) (entry-sites new-ent)))
+      (t (owned-subset-p (by-owner (entry-sites old-ent) (map)) (reverse (entry-sites new-ent))))))
+
+  ;; ---- Obligations ----
+
+  ;; Seal keys separately from the checked bytes. Repeated or missing keys are never equivalent.
+  (def- id-seal (ids)
+    (cond
+      ((not (equal ids (s/uniq-sorted ids))) nil)
+      ((null (cdr ids)) "@surface")
+      (t (crypto/sha256-hex (string-join ids "\n")))))
+
+  ;; True iff every string in xs is a key of m.
+  (def- all-keys-p ((xs (list str)) (m (map str any))) -> bool
+    (cond ((null xs) t) ((has m (car xs)) (all-keys-p (cdr xs) m)) (t nil)))
+
+  ;; Set of strings.
+  (def- str-set ((xs (list str)) (m (map str any))) -> (map str any)
+    (if (null xs) m (str-set (cdr xs) (put m (car xs) t))))
+
+  ;; True iff c is a named public theorem.
+  (def- public-theorem-p ((c any)) -> bool
+    (and (ls/theorem-kind-p (ls/cmd-kind c)) (not (ls/cmd-private c)) (not (equal (ls/cmd-name c) ""))))
+
+  ;; Set of public theorem names.
+  (def- public-theorems ((cmds (list any)) (m (map str any))) -> (map str any)
+    (cond
+      ((null cmds) m)
+      ((public-theorem-p (car cmds)) (public-theorems (cdr cmds) (put m (ls/cmd-name (car cmds)) t)))
+      (t (public-theorems (cdr cmds) m))))
+
+  ;; Commands that give existing text a new meaning, such as `notation "demoVal" => 1`.
+  (def- respells-p ((k str)) -> bool
+    (not (null (member k '("notation" "infix" "infixl" "infixr" "prefix" "postfix")))))
+
+  ;; True iff c gives an operator, a literal or a coercion a new meaning through a type class instance.
+  (def- respells-instance-p ((code str) (c any)) -> bool
+    (and (equal (ls/cmd-kind c) "instance")
+         (let ((t0 (ls/split-at (ls/cmd-toks code c) '(":") 0 nil)))
+           (and t0 (pairp (cddr t0))
+                (not (null (member (nth 2 t0) '("Coe" "CoeTail" "CoeHead" "CoeOut" "CoeDep" "CoeT" "CoeSort" "CoeFun" "CoeHTC" "CoeHTCT" "LE" "LT" "BEq" "HAdd" "HSub"
+                                                "HMul" "HDiv" "HMod" "HPow" "HAnd" "HOr" "HXor" "HAppend" "Add" "Sub" "Mul" "Div" "Mod" "Pow" "Neg" "Append" "OfNat"
+                                                "HShiftLeft" "HShiftRight" "ShiftLeft" "ShiftRight" "HOrElse" "HAndThen" "OrElse" "AndThen" "AndOp" "OrOp" "XorOp" "Xor"
+                                                "Complement" "SMul" "HSMul" "Max" "Min" "SDiff" "OfScientific" "NatCast" "IntCast" "Functor" "Seq" "Bind" "Pure" "Monad"
+                                                "Membership" "GetElem" "Dvd" "Union" "Inter" "HasSubset" "HasEquiv" "Singleton" "Insert" "EmptyCollection"))))))))
+
+  ;; Weak facts of a file: public theorem name -> statement text for every trivially true, reflexive or vacuous
+  ;; statement, plus one `@context` entry per command that hides a premise, per notation and
+  ;; per instance that gives notation a new meaning. A repeated name
+  ;; keeps them all. classes marks the local classes that a `variable` instance can name.
+  (def- weak-facts ((code str) (cmds (list any)) (frs (list any)) (f (vec any)) (classes str) (m (map str str))) -> (map str str)
+    (if (null cmds)
+      m
+      (let* ((c (car cmds)) (th (public-theorem-p c)) (sm (if th (df/statement code c (car frs)) nil))
+             (nm (ls/cmd-name c))
+             (m1 (if (and th (st/weak-statement-p sm f nil))
+                   (put m nm (cat (if (has m nm) (get m nm) "") "\n" (string-join (at sm 3) " ")))
+                   m)))
+        (weak-facts code (cdr cmds) (cdr frs) f classes
+          (if (or (st/hidden-premise-p code c (car frs) f) (respells-p (ls/cmd-kind c)) (respells-instance-p code c))
+            (put m1 (cat "@context." (ls/code-digest code (ls/cmd-start c) (ls/cmd-end c))) classes)
+            m1)))))
+
+  ;; True iff new holds a weak fact that old does not hold with the same statement. An untouched weak theorem may stay, but
+  ;; no statement may become weak or be swapped for another weak one.
+  (def- newly-weak-p ((ks (list str)) (old (map str str)) (new (map str str))) -> bool
+    (cond
+      ((null ks) nil)
+      ((not (and (has old (car ks)) (equal (get old (car ks)) (get new (car ks))))) t)
+      (t (newly-weak-p (cdr ks) old new))))
+
+  ;; Scopes and definitions of an analyzed file.
+  (def- meaning-of ((a any)) -> (vec any) (df/file-of (at a 3) (at a 4) (at a 5)))
+
+  ;; Weak facts of an analyzed file with meaning f.
+  (def- facts-of ((a any) (f (vec any))) -> (map str str)
+    (weak-facts (at a 3) (at a 4) (at f 3) f (st/local-classes (at a 3) (at a 4) "") (map)))
+
+  ;; True iff raw Lean source contains any trivially true, reflexive or vacuous public theorem. Unanalyzable input counts.
+  (def has-weak-theorem-p ((raw str)) -> bool
+    (let ((a (analyze raw))) (or (null a) (pairp (map-keys (facts-of a (meaning-of a)))))))
+
+  ;; Public theorem name -> list of its statements, one per declaration of that name.
+  (def- statements-of ((code str) (cmds (list any)) (frs (list any)) (m (map str any))) -> (map str any)
+    (if (null cmds)
+      m
+      (let* ((c (car cmds)) (nm (ls/cmd-name c)))
+        (statements-of code (cdr cmds) (cdr frs)
+          (if (public-theorem-p c)
+            (put m nm (cons (df/statement code c (car frs)) (if (has m nm) (get m nm) nil)))
+            m)))))
+
+  ;; True iff statement x of new-file preserves one of the statements olds had for the same name in old-file.
+  (def- keeps-one-p ((x any) (olds (list any)) (old-file any) (new-file any)) -> bool
+    (and (pairp olds) (or (st/keeps-obligation-p (car olds) x old-file new-file) (keeps-one-p x (cdr olds) old-file new-file))))
+
+  ;; True iff every statement in xs preserves an old one.
+  (def- keep-each-p ((xs (list any)) (olds (list any)) (old-file any) (new-file any)) -> bool
+    (or (null xs) (and (keeps-one-p (car xs) olds old-file new-file) (keep-each-p (cdr xs) olds old-file new-file))))
+
+  ;; True iff every theorem name in ks that new still declares keeps saying what old said.
+  (def- statements-kept-p ((ks (list str)) (old (map str any)) (new (map str any)) (old-file any) (new-file any)) -> bool
+    (or (null ks)
+        (and (or (not (has new (car ks))) (keep-each-p (get new (car ks)) (get old (car ks)) old-file new-file))
+             (statements-kept-p (cdr ks) old new old-file new-file))))
+
+  ;; Verify a retained file keeps every audited name and (unless generated) every public theorem under the same qualified
+  ;; name, hides no resource limit, weakens no statement, and (unless generated) replaces none by an unrelated one.
+  (def obligations-preserved-p ((old-raw str) (new-raw str) (is-generated bool)) -> bool
+    (let ((new (analyze new-raw)) (old (analyze old-raw)))
+      (if (or (null new) (null old))
+        nil
+        (let* ((nf (meaning-of new)) (of (meaning-of old)) (new-weak (facts-of new nf)))
+          (and (not (null (id-seal (at new 2))))
+               (all-keys-p (at old 2) (str-set (at new 2) (map)))
+               (or is-generated (all-keys-p (map-keys (public-theorems (at old 4) (map))) (public-theorems (at new 4) (map))))
+               (not (newly-weak-p (map-keys new-weak) (facts-of old of) new-weak))
+               (or is-generated
+                   (let ((ss (statements-of (at old 3) (at old 4) (at of 3) (map))))
+                     (statements-kept-p (map-keys ss) ss (statements-of (at new 3) (at new 4) (at nf 3) (map)) of nf))))))))
+
+  ;; ---- Debt pruning ----
+
+  ;; Comparison key of a command: theorems by statement, everything else by its whole text. Scope brackets and axiom
+  ;; audits yield nil because other checks cover them.
+  (def- prune-key ((code str) (c any)) -> (? str)
+    (let ((k (ls/cmd-kind c)))
+      (cond
+        ((or (equal k "namespace") (equal k "section") (equal k "end") (equal k "#print")) nil)
+        ((ls/theorem-kind-p k)
+         (cat k " " (if (ls/cmd-private c) "private " "") (ls/cmd-name c) " "
+              (crypto/sha256-hex (string-join (ls/header-toks code c) " "))))
+        (t (cat k " " (ls/cmd-path c) " " (ls/cmd-name c) " " (ls/code-digest code (ls/cmd-start c) (ls/cmd-end c)))))))
+
+  ;; Commands whose removal can only drop facts. Removing `open`, `variable` or `notation` could change what a kept
+  ;; statement means, so those must stay.
+  (def- droppable-p ((c any)) -> bool
+    (let ((k (ls/cmd-kind c)))
+      (or (ls/decl-kind-p k) (s/starts-with k "#") (not (null (member k '("import" "attribute" "mutual")))))))
+
+  ;; Skip droppable old commands until one matches key, returning (rest . dropped public theorem names), or 'none.
+  (def- drop-until ((code str) (olds (list any)) (key str) (gone (list str)))
+    (if (null olds)
+      'none
+      (let* ((c (car olds)) (k (prune-key code c)))
+        (cond
+          ((and k (equal k key)) (cons (cdr olds) gone))
+          ((and k (not (droppable-p c))) 'none)
+          (t (drop-until code (cdr olds) key (add-gone c gone)))))))
+
+  ;; Record a dropped public theorem.
+  (def- add-gone ((c any) (gone (list str))) -> (list str)
+    (if (and (ls/theorem-kind-p (ls/cmd-kind c)) (not (ls/cmd-private c))) (cons (ls/cmd-name c) gone) gone))
+
+  ;; Match new commands as an ordered subsequence of old ones; returns dropped public theorem names or 'none.
+  (def- prune-walk ((ocode str) (olds (list any)) (ncode str) (news (list any)) (gone (list str)))
+    (if (null news)
+      (if (null-tail-p ocode olds) (tail-gone olds gone) 'none)
+      (let ((k (prune-key ncode (car news))))
+        (if (null k)
+          (prune-walk ocode olds ncode (cdr news) gone)
+          (let ((r (drop-until ocode olds k gone)))
+            (if (eq r 'none) 'none (prune-walk ocode (car r) ncode (cdr news) (cdr r))))))))
+
+  ;; True iff every remaining old command may be dropped.
+  (def- null-tail-p ((code str) (olds (list any))) -> bool
+    (cond
+      ((null olds) t)
+      ((and (prune-key code (car olds)) (not (droppable-p (car olds)))) nil)
+      (t (null-tail-p code (cdr olds)))))
+
+  ;; Public theorem names in the dropped tail.
+  (def- tail-gone ((olds (list any)) (gone (list str))) -> (list str)
+    (if (null olds) gone (tail-gone (cdr olds) (add-gone (car olds) gone))))
+
+  ;; Remove dropped names from an audited-name set.
+  (def- without ((xs (list str)) (gone (map str any)) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse acc))
+      ((has gone (car xs)) (without (cdr xs) gone acc))
+      (t (without (cdr xs) gone (cons (car xs) acc)))))
+
+  ;; True iff new-raw only prunes old-raw: at least one public theorem is gone, every kept statement and definition is
+  ;; unchanged and in order, nothing is new, and each kept theorem keeps its axiom audit.
+  (def debt-prune-p ((old-raw str) (new-raw str)) -> bool
+    (let ((old (analyze old-raw)) (new (analyze new-raw)))
+      (if (or (null old) (null new) (null (id-seal (at new 2))))
+        nil
+        (let ((gone (prune-walk (at old 3) (at old 4) (at new 3) (at new 4) nil)))
+          (and (pairp gone)
+               (equal (at new 2) (without (at old 2) (str-set gone (map)) nil)))))))
+
+  ;; ---- Coupling ----
+
+  ;; Definitions (not theorems) among commands, optionally limited to byte ranges.
+  (def- definitions ((cmds (list any)) (m (map str any))) -> (map str any)
+    (if (null cmds)
+      m
+      (let ((c (car cmds)))
+        (definitions (cdr cmds)
+          (if (and (ls/def-kind-p (ls/cmd-kind c)) (not (equal (ls/cmd-name c) ""))) (put m (ls/cmd-name c) c) m)))))
+
+  ;; Count public theorems whose proposition states a non-weak fact about a definition in defs.
+  (def- count-links ((code str) (cmds (list any)) (frs (list any)) (f (vec any)) (defs (map str any)) (n i64)) -> i64
+    (if (null cmds)
+      n
+      (let ((c (car cmds)))
+        (count-links code (cdr cmds) (cdr frs) f defs
+          (if (and (ls/theorem-kind-p (ls/cmd-kind c)) (not (ls/cmd-private c))
+                   (let ((sm (df/statement code c (car frs))))
+                     (and (st/statement-links-p sm f defs) (not (st/weak-statement-p sm f t)))))
+            (fx+ n 1)
+            n)))))
+
+  ;; Number of public theorem statements in proof-raw that use a definition from module source mod-raw.
+  (def link-count ((proof-raw str) (mod-raw str)) -> i64
+    (let ((p (analyze proof-raw)) (m (ls/strip mod-raw)))
+      (if (or (null p) (null m))
+        0
+        (let ((f (meaning-of p))) (count-links (at p 3) (at p 4) (at f 3) f (definitions (ls/commands m) (map)) 0)))))
+
+  ;; True iff a Lean harness evaluates or states something about a definition of the proof module it checks.
+  (def harness-uses-p ((harness-raw str) (proof-raw str)) -> bool
+    (let ((h (analyze harness-raw)) (p (ls/strip proof-raw)))
+      (if (or (null h) (null p))
+        nil
+        (let ((f (meaning-of h))) (any-use-p (at h 3) (at h 4) (at f 3) f (definitions (ls/commands p) (map)))))))
+
+  ;; Scan harness commands for a live use: a non-weak statement, or an `#eval`/`#guard`.
+  (def- any-use-p ((code str) (cmds (list any)) (frs (list any)) (f (vec any)) (defs (map str any))) -> bool
+    (if (null cmds)
+      nil
+      (let* ((c (car cmds)) (k (ls/cmd-kind c)) (fr (car frs))
+             (sm (cond
+                   ((or (ls/theorem-kind-p k) (equal k "example"))
+                    (let ((sm (df/statement code c fr))) (if (st/weak-statement-p sm f t) nil sm)))
+                   ((or (equal k "#eval") (equal k "#guard"))
+                    (let ((ts (cons ":" (ls/cmd-toks code c)))) (vec ts (at fr 0) (ls/cmd-path c) ts)))
+                   (t nil))))
+        (or (and sm (st/statement-links-p sm f defs)) (any-use-p code (cdr cmds) (cdr frs) f defs)))))
+
+  ;; Module names imported by Lean source, including several on one line.
+  (def import-names ((raw str)) -> (list str)
+    (let ((code (ls/strip raw))) (if (null code) nil (imports-of code (ls/commands code) nil))))
+
+  ;; Collect the argument of each `import` command, skipping the `all` keyword.
+  (def- imports-of ((code str) (cmds (list any)) (acc (list str))) -> (list str)
+    (cond
+      ((null cmds) (reverse acc))
+      ((equal (ls/cmd-kind (car cmds)) "import")
+       (let ((ts (ls/cmd-toks code (car cmds))))
+         (imports-of code (cdr cmds)
+           (cond ((null ts) acc) ((and (equal (car ts) "all") (pairp (cdr ts))) (cons (cadr ts) acc)) (t (cons (car ts) acc))))))
+      (t (imports-of code (cdr cmds) acc))))
+
+  ;; Definitions whose keyword line lies strictly inside one of the ordered (begin, end) line ranges.
+  (def- block-definitions ((code str) (cmds (list any)) (pos i64) (line i64) (begins (list i64)) (ends (list i64)) (m (map str any))) -> (map str any)
+    (if (or (null cmds) (null begins) (null ends))
+      m
+      (let* ((c (car cmds)) (ln (ls/count-nl code pos (ls/cmd-kw c) line)))
+        (if (fx> ln (car ends))
+          (block-definitions code cmds (ls/cmd-kw c) ln (cdr begins) (cdr ends) m)
+          (block-definitions code (cdr cmds) (ls/cmd-kw c) ln begins ends
+            (if (and (fx> ln (car begins)) (ls/def-kind-p (ls/cmd-kind c)) (not (equal (ls/cmd-name c) "")))
+              (put m (ls/cmd-name c) c)
+              m))))))
+
+  ;; Remove every key of ks from m.
+  (def- drop-keys ((ks (list str)) (m (map str any))) -> (map str any)
+    (if (null ks) m (drop-keys (cdr ks) (del m (car ks)))))
+
+  ;; Same count for definitions inside the file's own extracted blocks, given as 1-based marker lines.
+  (def link-count-inline ((raw str) (begins (list i64)) (ends (list i64))) -> i64
+    (let ((code (ls/strip raw)))
+      (if (or (null code) (has-untracked-limit-p raw))
+        0
+        (let* ((cmds (ls/commands code))
+               (defs (block-definitions code cmds 0 1 begins ends (map)))
+               (f (df/file-of code cmds (drop-keys (map-keys defs) (declared cmds (map))))))
+          (count-links code cmds (at f 3) f defs 0)))))
+
+  ;; Proof collateral that must always be registered, derived from the tree rather than from the candidate lockfile.
+  (def collateral-path-p ((p str)) -> bool
+    (or (equal p "lean-toolchain")
+        (and (or (s/starts-with p "bench/verify/") (s/starts-with p "lib/"))
+             (or (s/ends-with p ".pins")
+                 (and (s/starts-with p "bench/verify/") (or (s/ends-with p "Contract.txt") (s/ends-with p "/theorems.txt")))))))
+
+  ;; True iff role is on the closed-world allowlist for path p.
+  (def- valid-role-p ((p str) (role str)) -> bool
+    (if (lean-path-p p)
+      (or (and (s/starts-with role "extract:") (fx> (len role) 8))
+          (and (s/starts-with role "pinned:") (fx> (len role) 7))
+          (not (null (member role (list "support:benchmark" "support:certificate-input" "support:driver"
+                                        "support:foundation" "support:generated" "support:negative"))))
+          (not (null (member role (list "debt:design-spec" "debt:mixed-foundation" "debt:pending-diff"
+                                        "debt:spec-input" "debt:unbound-tv" "debt:uncoupled")))))
+      (equal role "contract:domain")))
+
+  ;; Validate one `<line>:<kind>:<scope>:<declaration>` site token.
+  (def- valid-site-key-p ((k str)) -> bool
+    (let ((parts (s/split-char k 58)))
+      (and (fx= (len parts) 4) (fx> (len (nth 3 parts)) 0)
+           (let ((pos (s/parse-uint (car parts)))
+                 (kind (cadr parts))
+                 (scope (nth 2 parts)))
+             (and (not (null pos))
+                  (equal (str pos) (car parts))
+                  (or (equal kind "maxHeartbeats") (equal kind "maxRecDepth"))
+                  (or (equal scope "in") (equal scope "global")))))))
+
+  ;; Strictly decode `site=val` pairs; returns ('ok . sites) or ('err . nil).
+  (def- decode-sites ((xs (list str)) (acc (list any)))
+    (if (null xs)
+      (cons 'ok (reverse acc))
+      (let ((parts (s/split-char (car xs) 61)))
+        (if (not (fx= (len parts) 2))
+          (cons 'err nil)
+          (let ((k (car parts))
+                (vs (cadr parts))
+                (v (s/parse-pos-int (cadr parts))))
+            (if (and (valid-site-key-p k) v (<= v 100000000) (equal (str v) vs))
+              (decode-sites (cdr xs) (cons (cons k v) acc))
+              (cons 'err nil)))))))
+
+  ;; Reject duplicate modules, invalid roles, malformed sites, blank lines, and non-canonical paths.
+  (def- parse-lock-lines ((lines (list str)) (acc (map str any)))
+    (if (null lines)
+      acc
+      (let ((ln (car lines)))
+        (if (fx= (len ln) 0)
+          nil
+          (let ((fields (s/split-ws ln)))
+            (cond
+              ((or (fx< (len fields) 4) (has acc (car fields))) nil)
+              ((not (canonical-rel-p (car fields))) nil)
+              ((not (valid-role-p (car fields) (cadr fields))) nil)
+              (t
+               (let ((ds (decode-sites (cddr (cddr fields)) nil)))
+                 (if (not (eq (car ds) 'ok))
+                   nil
+                   (parse-lock-lines (cdr lines)
+                     (put acc (car fields)
+                       (cons (cadr fields) (cons (nth 2 fields) (cons (nth 3 fields) (cdr ds)))))))))))))))
+
+  ;; Parse canonical `proof_value.lock` text into map `path -> (role seal sha256 . sites)`, or nil if invalid.
+  (def parse-lock-text ((raw str))
+    (if (or (fx= (len raw) 0) (not (fx= (byte raw (fx- (len raw) 1)) 10)))
+      nil
+      (let ((body (sub raw 0 (fx- (len raw) 1))))
+        (parse-lock-lines (s/split-char body 10) (map)))))
+
+  ;; Serialize `site=val` list into space-separated suffix tokens.
+  (def- format-sites ((sites (list any)) (acc (list str))) -> (list str)
+    (if (null sites)
+      (reverse acc)
+      (format-sites (cdr sites) (cons (cat (caar sites) "=" (str (cdr (car sites)))) acc))))
+
+  ;; Serialize one canonical lockfile row from precomputed components.
+  (def- serialize-entry ((p str) (role str) (seal str) (surf any)) -> str
+    (let ((base (cat p " " role " " seal " " (car surf)))
+          (st (format-sites (cdr surf) nil)))
+      (if (null st) base (cat base " " (string-join st " ")))))
+
+  ;; Observed `(seal digest . sites)` and audited names of one file: #(entry ids), or nil when it is not analyzable or
+  ;; repeats an audited name. Collateral has no Lean structure, so only its bytes count.
+  (def- observe ((p str) (raw str)) -> any
+    (if (not (lean-path-p p))
+      (vec (cons "@surface" (cons (crypto/sha256-hex raw) nil)) (list "@surface"))
+      (let* ((a (analyze raw)) (seal (if (null a) nil (id-seal (at a 2)))))
+        (if (null seal) nil (vec (cons seal (cons (at a 0) (at a 1))) (at a 2))))))
+
+  ;; Compute canonical lockfile row string for (path, role, raw-contents), or nil if invalid.
+  (def format-row ((p str) (role str) (raw str)) -> (? str)
+    (let ((o (observe p raw)))
+      (if (or (null o) (not (valid-role-p p role)))
+        nil
+        (serialize-entry p role (car (at o 0)) (cdr (at o 0))))))
+
+  ;; Read and parse `bench/verify/proof_value.lock` without following any symlink ancestor or leaf.
+  (def- registry ((root str)) !fs-ro
+    (if (not (regular-no-symlink-p root (lock-path)))
+      nil
+      (parse-lock-text (read-file (cat root "/" (lock-path))))))
+
+  ;; Preserve legacy limits only at their canonical non-symlink path and registered surface.
+  (def registered-p ((root str) (rel str) (raw str)) -> bool !fs-ro
+    (let ((reg (registry root)))
+      (and reg
+           (regular-no-symlink-p root rel)
+           (has reg rel)
+           (let ((o (observe rel raw))) (and o (retained-p (cdr (get reg rel)) (at o 0)))))))
+
+  ;; Verify legacy `design-spec` proof matches its exact registered `debt:*` entry.
+  (def registered-design-spec-p ((root str) (rel str) (raw str)) -> bool !fs-ro
+    (let ((reg (registry root)))
+      (and reg
+           (regular-no-symlink-p root rel)
+           (has reg rel)
+           (s/starts-with (car (get reg rel)) "debt:")
+           (let ((o (observe rel raw))) (and o (retained-p (cdr (get reg rel)) (at o 0)))))))
+
+  ;; Build outputs named in .gitignore. The walk has no Git access, so the range gate separately rejects any tracked
+  ;; file below these paths; skipping them here only keeps local build products out of the inventory.
+  (def- build-dir-p ((p str)) -> bool
+    (or (equal p ".git") (equal p "build") (equal p ".build_cache") (equal p "ext/ml/build")))
+
+  ;; Walk a materialized tree skipping `.git` and the ignored build directories.
+  ;; Rejects EVERY symlink anywhere in the walked tree (including directory symlinks hiding `.lean` files).
+  ;; Returns ('ok . (cons lean-paths seen-reg-map)) or ('err . bad-path).
+  (def- walk-tree ((root str) (prefix str) (entries (list str)) (reg (map str any)) (leans (list str)) (seen-reg (map str bool))) !fs-ro
+    (if (null entries)
+      (cons 'ok (cons leans seen-reg))
+      (let* ((e (car entries))
+             (p (cat prefix e))
+             (abs (cat root "/" p)))
+        (if (or (equal e ".") (equal e "..") (build-dir-p p))
+          (walk-tree root prefix (cdr entries) reg leans seen-reg)
+          (let ((m (mode abs)))
+            (cond
+              ((fx= m 40960)
+               (cons 'err (cat "symlink forbidden in repository tree: " p)))
+              ((fx= m 16384)
+               (let ((sub-r (walk-tree root (cat p "/") (sys-readdir abs) reg leans seen-reg)))
+                 (if (not (eq (car sub-r) 'ok))
+                   sub-r
+                   (walk-tree root prefix (cdr entries) reg (car (cdr sub-r)) (cdr (cdr sub-r))))))
+              ((and (fx= m 32768) (collateral-path-p p) (not (has reg p)))
+               (cons 'err (cat "unregistered proof collateral: " p)))
+              ((fx= m 32768)
+               (let ((leans2 (if (lean-path-p p) (cons p leans) leans))
+                     (seen2 (if (has reg p) (put seen-reg p t) seen-reg)))
+                 (walk-tree root prefix (cdr entries) reg leans2 seen2)))
+              ((or (lean-path-p p) (has reg p))
+               (cons 'err (cat "non-regular obligation path: " p)))
+              (t (walk-tree root prefix (cdr entries) reg leans seen-reg))))))))
+
+  ;; Infrastructure is a role, not a seventh evidence grade.
+  (def- grade ((id str)) -> str
+    (cond
+      ((or (s/starts-with id "extract:") (s/starts-with id "pinned:")) "Tier A-QUARANTINED")
+      ((s/starts-with id "support:") "Support")
+      (t "Debt")))
+
+  ;; Reconcile every discovered `.lean`/`.LEAN` path and every registered path against the actual filesystem.
+  (def- reconcile ((root str) (paths (list str)) (reg (map str any)) (seen-reg (map str bool))
+                   (counts (map str i64)) (uses i64) (files i64) (rows (list str)) (verbose bool)) (!io !fs-ro)
+    (if (null paths)
+      (vec counts uses files (reverse rows))
+      (let* ((p (car paths))
+             (abs (cat root "/" p))
+             (old (get reg p))
+             (role (if (and old (stringp (car old))) (car old) "unregistered"))
+             (tier (grade role))
+             (lean (lean-path-p p))
+             (reg-ok (and (has seen-reg p) (regular-no-symlink-p root p)))
+             (st (and reg-ok (sys-lstat abs)))
+             (raw (and st (or (not lean) (fx= (fxand (nth 2 st) 73) 0)) (read-file abs)))
+             (obs (if raw (observe p raw) nil))
+             (new (if obs (at obs 0) nil))
+             (seal (if new (car new) nil))
+             (surf (if new (cdr new) nil))
+             (ids (if obs (at obs 1) nil)))
+        (cond
+          ((not (and old reg-ok raw new (retained-p (cdr old) new)))
+           (progn
+             (print-err (cat "[FAIL] proof-value: " p " " role ": "
+                             (cond
+                               ((not old) "new unregistered .lean file (no lockfile binding)")
+                               ((not reg-ok) "missing, hidden, or symlinked path component")
+                               ((not raw) "non-regular or executable .lean file")
+                               ((and (not new) (has-untracked-limit-p raw))
+                                "untracked, zero, or non-canonical maxHeartbeats/maxRecDepth, ambiguous Lean lexing, or `#exit`/`#guard_msgs`/quoted declarations")
+                               ((not new) "duplicate or invalid #print axioms obligation ID")
+                               ((not (equal (cadr old) (car new))) "obligation ID mismatch with proof_value.lock")
+                               (t "file surface or resource sites do not match proof_value.lock"))))
+             nil))
+          (t
+           (let* ((n (len (cdr surf)))
+                  (key (if lean tier "collateral"))
+                  (row (serialize-entry p role (if (stringp seal) seal "") surf))
+                  (_ (if verbose
+                       (print (cat p "\t" key "\t" role "\t" (if (stringp (car surf)) (car surf) "") "\t" (str n) "\t" (string-join ids ",")))
+                       nil)))
+             (reconcile root (cdr paths) reg seen-reg
+               (put counts key (fx+ 1 (or (get counts key) 0)))
+               (fx+ uses n)
+               (if (fx> n 0) (fx+ files 1) files)
+               (cons row rows)
+               verbose)))))))
+
+  ;; Reconcile the entire tree (0 subprocesses) and require `bench/verify/proof_value.lock` to match byte-for-byte.
+  (def audit ((root str) (verbose bool)) -> i64 (!io !fs-ro)
+    (if (not (and (fx= (mode root) 16384) (regular-no-symlink-p root (lock-path))))
+      (progn (print-err "[FAIL] proof-value: missing, symlinked, or non-regular proof_value.lock") 1)
+      (let* ((lock-raw (read-file (cat root "/" (lock-path))))
+             (reg (parse-lock-text lock-raw)))
+        (if (not reg)
+          (progn (print-err "[FAIL] proof-value: invalid or malformed proof_value.lock") 1)
+          (let ((wr (walk-tree root "" (sys-readdir root) reg nil (map))))
+            (if (not (eq (car wr) 'ok))
+              (progn (print-err (cat "[FAIL] proof-value: " (cdr wr))) 1)
+              (let* ((leans (car (cdr wr)))
+                     (seen-reg (cdr (cdr wr)))
+                     (paths (s/uniq-sorted (s/sort-strings (append leans (map-keys reg)))))
+                     (result (reconcile root paths reg seen-reg (map) 0 0 nil verbose)))
+                (if (not result)
+                  1
+                  (let* ((expected-lock (cat (string-join (at result 3) "\n") "\n"))
+                         (c (at result 0))
+                         (col (or (get c "collateral") 0))
+                         (ta (or (get c "Tier A") 0))
+                         (taq (or (get c "Tier A-QUARANTINED") 0))
+                         (tbtv (or (get c "Tier B-TV") 0))
+                         (tbdf (or (get c "Tier B-DIFF") 0))
+                         (sup (or (get c "Support") 0))
+                         (dbt (or (get c "Debt") 0)))
+                    (if (not (equal lock-raw expected-lock))
+                      (progn (print-err "[FAIL] proof-value: bench/verify/proof_value.lock does not match computed structural inventory byte-for-byte") 1)
+                      (progn
+                        (print (cat "[PASS] proof-value: " (str (fx- (len paths) col)) " Lean files; "
+                                    "Tier A=" (str ta) " Tier A-QUARANTINED=" (str taq)
+                                    " Tier B-TV=" (str tbtv) " Tier B-DIFF=" (str tbdf)
+                                    " Support=" (str sup) " Debt=" (str dbt)
+                                    "; overrides=" (str (at result 1)) " in " (str (at result 2)) " files; structural only"))
+                        0)))))))))))
+
+  ;; ---- Self-test ----
+
+  ;; Count failing `(label . ok)` cases, printing each failing label.
+  (def- failing ((cases (list any)) (n i64)) -> i64 !io
+    (if (null cases)
+      n
+      (failing (cdr cases)
+        (if (cdr (car cases)) n (progn (print-err (cat "  [FAIL] proof-value self-test: " (caar cases))) (fx+ n 1))))))
+
+  ;; Observed `(seal digest . sites)` of Lean text, or nil.
+  (def- obs-of ((txt str))
+    (let ((o (observe "x.lean" txt))) (if (null o) nil (at o 0))))
+
+  ;; Lockfile-shaped entry for Lean text.
+  (def- ent-of ((txt str)) (cons "extract:X" (obs-of txt)))
+
+  ;; Base fixture used by the self-test.
+  (def- st-body () -> str "theorem live (n : Nat) : n = n := rfl\n#print axioms live\n")
+
+  ;; Paths, seals, frozen bodies and exact-position limits.
+  (def- cases-surface () -> (list any)
+    (let* ((body (st-body)) (base (obs-of body))
+           (hb "set_option maxHeartbeats 800000 in\n") (lo "set_option maxHeartbeats 400000 in\n")
+           (limited (obs-of (cat hb body))) (lower (obs-of (cat lo body))))
+      (list (cons "case-insensitive .lean" (and (lean-path-p "a/B.lean") (lean-path-p "X.LeAn") (not (lean-path-p "a/B.aln"))))
+            (cons "duplicate audit id" (null (obs-of "#print axioms x\n#print axioms x\n")))
+            (cons "retain identical" (retained-p base base))
+            (cons "retain lowered" (retained-p limited lower))
+            (cons "retain removed" (retained-p limited base))
+            (cons "reject missing" (not (or (retained-p nil base) (retained-p base nil))))
+            (cons "reject added limit" (not (retained-p base limited)))
+            (cons "reject added depth" (not (retained-p base (obs-of (cat "set_option maxRecDepth 4096\n" body)))))
+            (cons "reject raised limit" (not (retained-p lower limited)))
+            (cons "reject doubled limit" (not (retained-p limited (obs-of (cat hb hb body)))))
+            (cons "reject moved limit" (not (retained-p limited (obs-of (cat body hb)))))
+            (cons "reject widened scope" (not (retained-p limited (obs-of (cat "set_option maxHeartbeats 800000\n" body)))))
+            (cons "reject tag edit" (not (retained-p base (obs-of (cat "-- @alien-proof: bogus\n" body)))))
+            (cons "hidden .build dirs" (and (build-dir-p "ext/ml/build") (not (build-dir-p "bench/build"))))
+            (cons "collateral paths" (and (collateral-path-p "bench/verify/a/B.pins") (collateral-path-p "bench/verify/a/XContract.txt")
+                                          (not (collateral-path-p "docs/a.pins")))))))
+
+  ;; Lexer bypasses: every hidden or unlimited resource option is either visible or makes the file unanalyzable.
+  (def- cases-lexer () -> (list any)
+    (let ((body (st-body)) (z "set_option maxHeartbeats 0 in\n"))
+      (list (cons "zero limit" (has-untracked-limit-p (cat z body)))
+            (cons "split option" (has-untracked-limit-p (cat "set_option /-x-/\n maxRecDepth 200 in\n" body)))
+            (cons "char literal quote" (has-untracked-limit-p (cat "def q : Char := '\"'\n" z body "def r : Char := '\"'\n")))
+            (cons "escaped char literal" (has-untracked-limit-p (cat "def q : Char := '\\\"'\n" z body)))
+            ;; Each case below closes a misread literal inside a later comment, so a naive reading looks complete.
+            (cons "raw string backslash" (has-untracked-limit-p (cat "def q := r\"\\\"\n" z body "-- \"\n")))
+            (cons "raw hash string" (has-untracked-limit-p (cat "def q := r#\"a\"b\"#\n" z body)))
+            (cons "interpolated quote" (has-untracked-limit-p (cat "def q := s!\"{'\"'}\"\n" z body "-- \"\n")))
+            (cons "option in interpolation" (has-untracked-limit-p (cat "def q := s!\"{by set_option maxHeartbeats 0 in exact 1}\"\n" body)))
+            (cons "glued comment opener" (has-untracked-limit-p (cat "def q := f <--set_option maxHeartbeats 0 in 1\n" body)))
+            (cons "guillemet option" (has-untracked-limit-p (cat "set_option " (s/hex-to-bytes "c2ab") "maxHeartbeats" (s/hex-to-bytes "c2bb") " 0 in\n" body)))
+            (cons "guillemet quote" (has-untracked-limit-p (cat "def " (s/hex-to-bytes "c2ab") "q\"" (s/hex-to-bytes "c2bb") " := 1\n" z body "-- \"\n")))
+            (cons "char literal closes a hole early"
+                  (has-untracked-limit-p "def q : Nat := (s!\"{['}', '\"'].length}\").length\nset_option maxHeartbeats 0\n-- \"\n"))
+            (cons "comment hides a closing brace" (has-untracked-limit-p (cat "def q := s!\"{1 -- }\"\n  }\"\n" body)))
+            (cons "operator backslash in a hole" (has-untracked-limit-p (cat "def q := s!\"{\"a\" \\\"}\"}\"\n" body)))
+            (cons "doc comment opener is three bytes" (has-untracked-limit-p (cat "/--/\n" z body)))
+            (cons "module doc opener is three bytes" (has-untracked-limit-p (cat "/-!/\n" z body)))
+            (cons "plain comment opener is two bytes" (not (has-untracked-limit-p (cat "/-/ x -/\n/---/\n" body))))
+            (cons "escaped braces in plain text" (not (has-untracked-limit-p (cat "def q := \"{\\\"a\\\": 'x'}\"\n" body))))
+            (cons "unclosed comment" (has-untracked-limit-p (cat body "/- open")))
+            (cons "prime is not a quote" (not (has-untracked-limit-p (cat "theorem h' (n' : Nat) : n' = n' := rfl\n" body))))
+            (cons "comment mention" (not (has-untracked-limit-p (cat "-- comment about maxRecDepth\n" body))))
+            (cons "string mention" (not (has-untracked-limit-p (cat "def q := \"maxRecDepth\"\n" body))))
+            (cons "live site unlocks" (has-limit-sites-p (cat "set_option maxHeartbeats 800000 in\n" body)))
+            (cons "commented site never unlocks" (not (has-limit-sites-p (cat "/-\nset_option maxHeartbeats 800000 in\n-/\n" body))))
+            (cons "zero limit never unlocks" (not (has-limit-sites-p (cat z body))))
+            (cons "commented limit is no site"
+                  (null (cddr (obs-of (cat "/-\nset_option maxHeartbeats 800000 in\n-/\n" body))))))))
+
+  ;; Limits stay with the declaration they were granted to once the body changes.
+  (def- cases-sites () -> (list any)
+    (let* ((hb "set_option maxHeartbeats 800000 in\n") (lo "set_option maxHeartbeats 400000 in\n")
+           (a "theorem a (n : Nat) : n = n := rfl\n") (b "theorem b (n : Nat) : n + 0 = n := rfl\n")
+           (c "theorem c (n : Nat) : 0 + n = n := Nat.zero_add n\n") (r "-- refactored\n")
+           (gl "set_option maxRecDepth 4096\n")
+           (two (ent-of (cat lo a hb b))))
+      (list (cons "same owner after refactor" (sites-monotonic-p (ent-of (cat hb a)) (ent-of (cat r hb a))))
+            (cons "reordered owners" (sites-monotonic-p two (ent-of (cat r hb b lo a))))
+            (cons "sibling trade" (not (sites-monotonic-p two (ent-of (cat r hb a b)))))
+            (cons "transfer to new theorem" (not (sites-monotonic-p (ent-of (cat hb a)) (ent-of (cat a hb c)))))
+            (cons "second limit on one owner" (not (sites-monotonic-p (ent-of (cat hb a)) (ent-of (cat r hb hb a)))))
+            (cons "raise after refactor" (not (sites-monotonic-p (ent-of (cat lo a)) (ent-of (cat r hb a)))))
+            (cons "scoped to global" (not (sites-monotonic-p (ent-of (cat hb a)) (ent-of (cat r "set_option maxHeartbeats 800000\n" a)))))
+            (cons "owner moved to namespace" (not (sites-monotonic-p (ent-of (cat hb a)) (ent-of (cat "namespace N\n" hb a "end N\n")))))
+            (cons "global limit moved earlier" (not (sites-monotonic-p (ent-of (cat a gl b)) (ent-of (cat r gl a b)))))
+            (cons "attribute between limit and owner" (sites-monotonic-p (ent-of (cat hb a)) (ent-of (cat hb "@[simp] " a)))))))
+
+  ;; Weak statements in every spelling, and strong ones that only look similar.
+  (def- cases-weak () -> (list any)
+    (let ((weak (lambda ((h str)) (has-weak-theorem-p (cat "theorem w " h)))))
+      (list (cons ": True" (weak ": True := trivial\n"))
+            (cons ":True" (weak ":True := trivial\n"))
+            (cons ": (True)" (weak ": ((True)) := trivial\n"))
+            (cons ": (True : Prop)" (weak ": (True : Prop) := trivial\n"))
+            (cons "equation arm" (weak "(n : Nat) : True\n  | _ => trivial\n"))
+            (cons "default argument" (weak "(n : Nat := 0) : True := trivial\n"))
+            (cons "forall True" (weak ": forall n : Nat, True := fun _ => trivial\n"))
+            (cons "unicode forall True" (weak (cat ": " (s/hex-to-bytes "e28880") " n : Nat, True := fun _ => trivial\n")))
+            (cons "arrow True" (weak ": Nat -> (True) := fun _ => trivial\n"))
+            (cons "unicode arrow True" (weak (cat ": Nat " (s/hex-to-bytes "e28692") " True := fun _ => trivial\n")))
+            (cons "True and True" (weak ": True /\\ True := by simp\n"))
+            (cons "or True" (weak "(n : Nat) : n = 1 \\/ True := by simp\n"))
+            (cons "Not False" (weak ": Not False := id\n"))
+            (cons "let True" (weak ": let x := 1; True := trivial\n"))
+            (cons "match True" (weak "(n : Nat) : match n with | 0 => True | _ => True := by simp\n"))
+            (cons "False arrow" (weak ": False -> 1 = 2 := False.elim\n"))
+            (cons "(False) arrow" (weak ": (False) -> 1 = 2 := False.elim\n"))
+            (cons "tight False arrow" (weak ": False->1 = 2 := False.elim\n"))
+            (cons "False binder" (weak "(h : False) : 1 = 2 := h.elim\n"))
+            (cons "(False) binder" (weak "(h : (False)) : 1 = 2 := h.elim\n"))
+            (cons "strict False binder" (weak "{h : False} : 1 = 2 := h.elim\n"))
+            (cons "forall False" (weak ": forall _h : False, 1 = 2 := False.elim\n"))
+            (cons "forall (False)" (weak ": forall (_h : False), 1 = 2 := False.elim\n"))
+            (cons "where proof" (weak ": True where\n"))
+            (cons "commented type" (weak ": /- 1 = 1 -/ True := trivial\n"))
+            (cons "second theorem on one line" (has-weak-theorem-p "theorem a : 1 = 1 := rfl theorem w : True := trivial\n"))
+            (cons "strong: plain" (not (weak "(n : Nat) : n + 0 = n := rfl\n")))
+            (cons "strong: default argument" (not (weak "(n : Nat := 0) : n + 0 = n := rfl\n")))
+            (cons "strong: dot keyword" (not (weak "(s : S) (h : s.phase = .open) : s.size = 1 := h\n")))
+            (cons "reflexive = True" (weak "(b : Bool) : (b = b) = True := by simp\n"))
+            (cons "strong: = True" (not (weak "(p : Prop) (h : p) : (p /\\ p) = True := by simp [h]\n")))
+            (cons "strong: False conclusion" (not (weak "(n : Nat) (h : n + 1 = 0) : False := by cases h\n")))
+            (cons "refuted constant hypothesis" (weak "(n : Nat) (h : 1 = 2) : n = 7 := by cases h\n"))
+            (cons "strong: iff" (not (weak "(p : Prop) : (p -> False) <-> Not p := Iff.rfl\n")))
+            (cons "strong: True implies" (not (weak "(n : Nat) : True -> n + 0 = n := fun _ => rfl\n")))
+            (cons "let of a constant" (weak ": let x := 1; x = 1 := rfl\n"))
+            (cons "strong: let" (not (weak "(n : Nat) : let x := n; x + 0 = n := rfl\n"))))))
+
+  ;; Weak statements behind wrappers, local definitions and line layout. Lean 4.36.0 accepts every rejected spelling.
+  (def- cases-wrapped () -> (list any)
+    (let ((weak (lambda ((h str)) (has-weak-theorem-p (cat "theorem w " h)))))
+      (list (cons "show True" (weak ": (show Prop from True) := trivial\n"))
+            (cons "bare show True" (weak ": show Prop from True := trivial\n"))
+            (cons "show False arrow" (weak ": (show Prop from False -> 1 = 2) := fun h => h.elim\n"))
+            (cons "show by tactic" (weak ": (show Prop by exact True) := trivial\n"))
+            (cons "show hypothesis" (weak "(h : show Prop from False) : 1 = 2 := h.elim\n"))
+            (cons "nested show and ascription" (weak ": ((show Prop from (True : Prop)) : Prop) := trivial\n"))
+            (cons "id True" (weak ": id True := trivial\n"))
+            (cons "@id Prop True" (weak ": @id Prop (True) := trivial\n"))
+            (cons "id <| True" (weak ": id <| True := trivial\n"))
+            (cons "applied fun" (weak "(n : Nat) : (fun _ => True) n := trivial\n"))
+            (cons "open in" (weak ": open Nat in True := trivial\n"))
+            (cons "if True" (weak "(n : Nat) : if n = 0 then True else True := by simp\n"))
+            (cons "ascribed forall" (weak ": (forall _x : Nat, True : Prop) := fun _ => trivial\n"))
+            (cons "letI" (weak "(n : Nat) : letI _ := n; True := trivial\n"))
+            (cons "haveI" (weak "(n : Nat) : haveI _ := n; True := trivial\n"))
+            (cons "typed let in parentheses" (weak ": (let _x : Nat := 1; True) := trivial\n"))
+            (cons "newline let (True)" (weak "(n : Nat) : let _ := n\n  (True) := trivial\n"))
+            (cons "newline let False arrow" (weak "(n : Nat) : let _ := n\n  False -> 1 = 2 := fun h => h.elim\n"))
+            (cons "newline have" (weak "(n : Nat) : have _ := n\n  True := trivial\n"))
+            (cons "newline letI and haveI" (weak "(n : Nat) :\n  letI _ := n\n  haveI _ := n\n  True := trivial\n"))
+            (cons "newline let after an argument line" (weak "(n : Nat) :\n  let _ := Nat.succ\n     n\n  True := trivial\n"))
+            (cons "newline let after an operator line" (weak "(n : Nat) :\n  let _ := n\n  + 1\n  True := trivial\n"))
+            (cons "newline let after match" (weak "(n : Nat) :\n  let _ := match n with\n  | 0 => 1\n  | _ => 2\n  True := trivial\n"))
+            (cons "newline let after a tactic block" (weak "(n : Nat) :\n  let _ := by\n    exact n\n  True := trivial\n"))
+            (cons "newline let after a block comment" (weak "(n : Nat) : let _ := n /- c\n -/ True := trivial\n"))
+            (cons "newline let in parentheses" (weak "(n : Nat) : (let _ := n\n  True) := trivial\n"))
+            (cons "1 = 1" (weak ": 1 = 1 := rfl\n"))
+            (cons "x = (x)" (weak "(x : Nat) : x = (x) := rfl\n"))
+            (cons "Eq x x" (weak "(x : Nat) : Eq x x := rfl\n"))
+            (cons "p <-> p" (weak "(p : Prop) : p <-> p := Iff.rfl\n"))
+            (cons "reflexive conjuncts" (weak "(x : Nat) : x = x /\\ True := by simp\n"))
+            (cons "absurd inequality" (weak "(h : Not (1 = 1)) : 1 = 2 := (h rfl).elim\n"))
+            (cons "Empty binder" (weak "(h : Empty) : 1 = 2 := h.elim\n"))
+            (cons "variable False" (has-weak-theorem-p "variable (hf : False)\ntheorem w : 1 = 2 := hf.elim\n"))
+            (cons "variable PEmpty" (has-weak-theorem-p "variable {n : Nat} (hf : PEmpty)\ntheorem w : 1 = 2 := hf.elim\n"))
+            (cons "variable False in" (has-weak-theorem-p "variable (hf : False) in\ninclude hf in\ntheorem w : 1 = 2 := hf.elim\n"))
+            (cons "strong: variable" (not (has-weak-theorem-p "variable (n : Nat)\ntheorem w : n + 0 = n := rfl\n")))
+            (cons "show of a constant fact" (weak ": (show Prop from 1 + 1 = 2) := rfl\n"))
+            (cons "strong: show" (not (weak "(n : Nat) : (show Prop from n + 0 = n) := rfl\n")))
+            (cons "strong: newline let" (not (weak "(n : Nat) :\n  let m := n\n  m + 0 = n := rfl\n")))
+            (cons "strong: newline let if" (not (weak "(n : Nat) :\n  let m := if n = 0 then 1\n    else 2\n  0 < m := by simp\n")))
+            (cons "strong: Not False and" (not (weak "(p : Prop) (h : p) : Not False /\\ p := by simp [h]\n")))
+            (cons "strong: one reflexive conjunct" (not (weak "(x : Nat) : x = x /\\ x + 0 = x := by simp\n"))))))
+
+  ;; Statements that become trivial or vacuous once they are reduced, and close relatives that do not. Lean 4.36.0 accepts
+  ;; the rejected spellings, except for `Id True`, whose argument must be a `Type`.
+  (def- cases-reduced () -> (list any)
+    (let ((weak (lambda ((h str)) (has-weak-theorem-p (cat "theorem w " h)))) (ne (s/hex-to-bytes "e289a0")) (all (s/hex-to-bytes "e28880")) (to (s/hex-to-bytes "e28692")))
+      (list (cons "applied identity" (weak ": (fun p : Prop => p) True := trivial\n"))
+            (cons "applied function of two arguments" (weak "(n : Nat) : (fun (p : Prop) (_ : Nat) => p) True n := trivial\n"))
+            (cons "function passed to a function" (weak ": (fun f : Prop -> Prop => f True) (fun p => p) := trivial\n"))
+            (cons "if True then True else False" (weak ": if True then True else False := by simp\n"))
+            (cons "(if True then True else False)" (weak ": (if True then True else False) := by simp\n"))
+            (cons "if True then True else 1 = 2" (weak ": if True then True else 1 = 2 := by simp\n"))
+            (cons "if False then 1 = 2 else True" (weak ": if False then 1 = 2 else True := by simp\n"))
+            (cons "if (not False)" (weak ": if (Not False) then True else 1 = 2 := by simp\n"))
+            (cons "if (not True)" (weak "(n : Nat) : if (Not True) then n = 2 else True := by simp\n"))
+            (cons "if on constants" (weak "(n : Nat) : if 2 < 3 then True else n = 2 := by simp\n"))
+            (cons "let T := True; T" (weak ": let T := True; T := trivial\n"))
+            (cons "(let x := True; x)" (weak ": (let x := True; x) := trivial\n"))
+            (cons "have and nested let" (weak ": have T := True; let U := T; U := trivial\n"))
+            (cons "let function" (weak "(n : Nat) : let f (_ : Nat) := True; f n := trivial\n"))
+            (cons "(id) True" (weak ": (id) True := trivial\n"))
+            (cons "id (a := True)" (weak ": id (a := True) := trivial\n"))
+            (cons "id $ True" (weak ": id $ True := trivial\n"))
+            (cons "True |> id" (weak ": True |> id := trivial\n"))
+            (cons "Id True" (weak ": Id True := trivial\n"))
+            (cons "id (id True)" (weak ": id (id True) := trivial\n"))
+            (cons "id.{1} True" (weak ": id.{1} True := trivial\n"))
+            (cons "outParam True" (weak ": outParam True := trivial\n"))
+            (cons "projection of a pair" (weak "(n : Nat) : (True, n).1 := trivial\n"))
+            (cons "match on a literal" (weak "(n : Nat) : match 0 with | 0 => True | _ => n = 1 := trivial\n"))
+            (cons "forall n, Ne n n ->" (weak (cat ": " all " n : Nat, Ne n n " to " 1 = 2 := fun _ h => absurd rfl h\n")))
+            (cons "n /= n ->" (weak (cat "(n : Nat) : n " ne " n -> 1 = 2 := fun h => absurd rfl h\n")))
+            (cons "n < n ->" (weak "(n : Nat) : n < n -> 1 = 2 := by omega\n"))
+            (cons "n < 0 ->" (weak "(n : Nat) : n < 0 -> n = 2 := by omega\n"))
+            (cons "Not True ->" (weak "(n : Nat) : Not True -> n = 2 := by simp\n"))
+            (cons "contradictory hypotheses" (weak "(p : Prop) (h : p) (k : Not p) : 1 = 2 := absurd h k\n"))
+            (cons "excluded middle" (weak "(n : Nat) : n = 1 \\/ Not (n = 1) := Classical.em _\n"))
+            (cons "1 + 1 = 2" (weak ": 1 + 1 = 2 := rfl\n"))
+            (cons "0 = 0" (weak ": 0 = 0 := rfl\n"))
+            (cons "constant bounds" (weak ": 4 * 16 <= 0x40 /\\ (3 : Nat) < 4 := by decide\n"))
+            (cons "constant list" (weak ": [1, 2].length = 2 := rfl\n"))
+            (cons "exists n, n = 1" (weak ": exists n : Nat, n = 1 := Exists.intro 1 rfl\n"))
+            (cons "definitions that double in size" (weak ": let a := (True /\\ True); let b := (a, a); let c := (b, b); let d := (c, c); let e := (d, d); e = e := rfl\n"))
+            (cons "notation" (has-weak-theorem-p "notation \"demoVal\" => 1\ntheorem w (n : Nat) : n + 0 = n := rfl\n"))
+            (cons "strong: product type" (not (weak "(x : Nat * Nat) : x.1 + 0 = x.1 := rfl\n")))
+            (cons "strong: cast" (not (weak "(x : Nat) : (x : Int) = ((x : Nat) : Int) + 0 := by simp\n")))
+            (cons "strong: let inside a hypothesis" (not (weak "(n : Nat) (h : let k := n\n   k < 5) : n < 6 := by omega\n")))
+            (cons "strong: shadowed name" (not (weak "(True : Prop) (h : True /\\ True) : True := h.1\n")))
+            (cons "strong: undecided if" (not (weak "(n : Nat) : if n = 0 then True else 0 < n := by omega\n")))
+            (cons "strong: match on a variable" (not (weak "(n : Nat) : match n with | 0 => True | m => 0 < m := by omega\n"))))))
+
+  ;; A changed statement has to keep saying what the old one said.
+  (def- cases-preserved () -> (list any)
+    (let* ((old "theorem b1 : demoVal = 1 := rfl\n")
+           (keep (lambda ((h str)) (obligations-preserved-p "theorem b1 : demoVal = 1 := rfl\n" (cat "theorem b1 " h) nil)))
+           (pair (lambda ((a str) (b str)) (obligations-preserved-p (cat "theorem b1 " a) (cat "theorem b1 " b) nil))))
+      (list (cons "same statement, new proof" (keep ": demoVal = 1 := by decide\n"))
+            (cons "reformatted" (keep ":\n    demoVal = /- one -/ 1 := rfl\n"))
+            (cons "strengthened by a conjunct" (keep ": demoVal = 1 /\\ demoVal < 2 := by decide\n"))
+            (cons "generalized over a variable" (keep "(n : Nat) : demoVal + n = n + 1 := by omega\n"))
+            (cons "hypothesis on a variable of the conclusion" (keep "(n : Nat) (h : n < 4) : demoVal + n < 5 := by omega\n"))
+            (cons "respelled relation" (pair "(a b : Nat) : Ne (a + b) 7 := x\n" (cat "(a b : Nat) : a + b " (s/hex-to-bytes "e289a0") " 7 := x\n")))
+            (cons "qualified after dropping open" (obligations-preserved-p (cat "open D\n" old) "theorem b1 : D.demoVal = 1 := rfl\n" nil))
+            (cons "replaced by 1 + 1 = 2" (not (keep ": 1 + 1 = 2 := rfl\n")))
+            (cons "replaced by an unrelated fact" (not (keep "(n : Nat) : n + 0 = n := rfl\n")))
+            (cons "replaced by another definition" (not (keep ": otherVal = 7 := rfl\n")))
+            (cons "same short name elsewhere" (not (keep ": Fake.demoVal = 1 := rfl\n")))
+            (cons "local definition of the same name" (not (obligations-preserved-p (cat "namespace N\n" old "end N\n") (cat "namespace N\ndef demoVal := 1\n" old "end N\n") nil)))
+            (cons "name moved into a premise" (not (keep "(n : Nat) : demoVal = 1 -> n + 0 = n := fun _ => rfl\n")))
+            (cons "idle premise added" (not (keep ": demoVal = 2 -> demoVal = 1 := fun _ => rfl\n")))
+            (cons "idle quantified premise added" (not (keep ": (forall n : Nat, n < 3) -> demoVal = 1 := fun _ => rfl\n")))
+            (cons "conclusion assumed" (not (keep "(h : demoVal = 1) : demoVal = 1 := h\n")))
+            (cons "arithmetic identity" (not (keep ": demoVal + 0 = demoVal := rfl\n")))
+            (cons "commuted identity" (not (keep "(n : Nat) : demoVal + n = n + demoVal := by omega\n")))
+            (cons "zero product" (not (keep ": 0 * demoVal = 0 := by simp\n")))
+            (cons "excluded middle" (not (keep ": demoVal = 1 \\/ Not (demoVal = 1) := by decide\n")))
+            (cons "name beside a settled conjunct" (not (keep "(n m : Nat) : demoVal = demoVal /\\ n + m < 9 := x\n")))
+            (cons "one of two names dropped" (not (pair ": f a = g a := rfl\n" ": f a = 3 := rfl\n")))
+            (cons "core-only statement replaced" (not (pair "(n : Nat) : n + 0 = n := rfl\n" "(n : Nat) : n * 2 < 9 := x\n")))
+            (cons "core-only statement extended" (pair "(n : Nat) : n + 0 = n := rfl\n" "(n : Nat) : n + 0 = n /\\ n < n + 1 := x\n"))
+            (cons "second declaration of the same name" (not (obligations-preserved-p old (cat old "theorem b1 : otherVal = 7 := rfl\n") nil)))
+            (cons "open redirects the name" (not (obligations-preserved-p (cat "open D\n" old) (cat "namespace Fake\ndef demoVal := 1\nend Fake\nopen Fake\n" old) nil)))
+            (cons "other local definitions are fine" (obligations-preserved-p old (cat "namespace Aux\ndef helper := 1\nend Aux\nopen Aux\n" old) nil))
+            (cons "variable adds a premise" (not (obligations-preserved-p old (cat "variable (h : demoVal = 2)\ninclude h\n" old) nil)))
+            (cons "instance variable adds a premise" (not (obligations-preserved-p old (cat "variable [Fact (demoVal = 2)]\n" old) nil)))
+            (cons "variable in adds a premise" (not (obligations-preserved-p old (cat "variable (h : demoVal = 2) in\ninclude h in\n" old) nil)))
+            (cons "plain variables are fine" (obligations-preserved-p (cat "import AlienPrelude\nimport CrdtSec\n" old) (cat "import AlienPrelude\nimport CrdtSec\nvariable [AValModel] (k : Nat) {C : Type} [JoinSemilattice C]\n" old) nil))
+            (cons "generated file may change" (obligations-preserved-p old "theorem b1 : otherVal = 7 := rfl\n" t)))))
+
+  ;; Theorems that the text shows but Lean never adds.
+  (def- cases-unreal () -> (list any)
+    (let* ((th "theorem b1 : demoVal = 1 := rfl\n") (gone (lambda ((new str)) (not (obligations-preserved-p "theorem b1 : demoVal = 1 := rfl\n" new nil)))))
+      (list (cons "#exit before a theorem" (gone (cat "#exit\n" th)))
+            (cons "#exit after a theorem" (gone (cat th "#exit\ntheorem x : demoVal = 1 := rfl\n")))
+            (cons "#guard_msgs (drop error) in" (gone (cat "#guard_msgs (drop error) in\n" th)))
+            (cons "#guard_msgs in" (gone (cat "#guard_msgs in\n" th)))
+            (cons "theorem quoted by a macro" (gone "macro \"mk\" : command => `(theorem b1 : demoVal = 1 := rfl)\n"))
+            (cons "theorem quoted with a category" (gone "macro \"mk\" : command => `(command| theorem b1 : demoVal = 1 := rfl)\n"))
+            (cons "command macro that drops its argument" (gone (cat "macro \"skip\" c:command : command => `(section)\nskip " th)))
+            (cons "macro_rules" (gone (cat "macro_rules | `(x) => `(y)\n" th)))
+            (cons "elab" (gone (cat "elab \"skip\" c:command : command => pure ()\nskip " th)))
+            (cons "tactic macro is fine" (obligations-preserved-p th (cat "macro \"tac\" : tactic => `(tactic| omega)\n" th) nil))
+            (cons "#exit in a comment is fine" (obligations-preserved-p th (cat "-- #exit\n" th) nil))
+            (cons "field named like a keyword is fine" (obligations-preserved-p th (cat th "def g (s : S) := (s.instance)\n") nil)))))
+
+  ;; Audited names and public theorems survive under the same qualified name.
+  (def- cases-obligations () -> (list any)
+    (let* ((body (st-body)) (keep (lambda ((new str)) (obligations-preserved-p body new nil))))
+      (list (cons "append theorem" (keep (cat body "theorem extra (n : Nat) : n + 0 = n := Nat.add_zero n\n#print axioms extra\n")))
+            (cons "drop audit" (not (keep "theorem live (n : Nat) : n = n := rfl\n")))
+            (cons "commented audit" (not (keep "theorem live (n : Nat) : n = n := rfl\n/- \n#print axioms live\n-/\n")))
+            (cons "line-commented audit" (not (keep "theorem live (n : Nat) : n = n := rfl\n-- #print axioms live\n")))
+            (cons "audit in string" (not (keep "theorem live (n : Nat) : n = n := rfl\ndef s := \"\n#print axioms live\n\"\n")))
+            (cons "rename" (not (keep "theorem renamed (n : Nat) : n = n := rfl\n#print axioms live\n")))
+            (cons "namespace move" (not (keep (cat "namespace Moved\n" body "end Moved\n"))))
+            (cons "namespace move, root audit" (not (keep "namespace Moved\ntheorem live (n : Nat) : n = n := rfl\nend Moved\n#print axioms live\n")))
+            (cons "root escape keeps identity" (keep "namespace M\ntheorem _root_.live (n : Nat) : n = n := rfl\n#print axioms live\nend M\n"))
+            (cons "closed namespace" (keep (cat "namespace M\ndef x := 1\nend M\n" body)))
+            (cons "made private" (not (keep "private theorem live (n : Nat) : n = n := rfl\n#print axioms live\n")))
+            (cons "made private with modifier" (not (keep "private nonrec theorem live (n : Nat) : n = n := rfl\n#print axioms live\n")))
+            (cons "demoted to def" (not (keep "def live (n : Nat) : n = n := rfl\n#print axioms live\n")))
+            (cons "weakened" (not (keep "theorem live (n : Nat) : True := trivial\n#print axioms live\n")))
+            (cons "vacuous" (not (keep "theorem live (h : False) : 1 = 2 := False.elim h\n#print axioms live\n")))
+            (cons "commented by /--/" (not (keep "/--/\ntheorem live (n : Nat) : n = n := rfl\n-/\n#print axioms live\n")))
+            (cons "commented by /-!/" (not (keep "/-!/\ntheorem live (n : Nat) : n = n := rfl\n-/\n#print axioms live\n")))
+            (cons "reflexive theorem kept" (keep (cat "-- note\n" body)))
+            (cons "reflexive theorem swapped for another" (not (keep "theorem live (n : Nat) : 1 = 1 := rfl\n#print axioms live\n")))
+            (cons "replaced by 1 = 1"
+                  (not (obligations-preserved-p "theorem s (n : Nat) : n + 0 = n := rfl\n" "theorem s : 1 = 1 := rfl\n" nil)))
+            (cons "new False variable" (not (keep (cat "variable (hf : False)\n" body))))
+            (cons "existing False variable kept"
+                  (obligations-preserved-p (cat "variable (hf : False)\n" body) (cat "-- n\nvariable (hf : False)\n" body) nil)))))
+
+  ;; Debt may only shrink: statements, definitions and context of whatever is kept stay identical.
+  (def- cases-prune () -> (list any)
+    (let* ((h "namespace D\ndef m : Nat := 3\nvariable (k : Nat)\n")
+           (a "theorem a : m = 3 := rfl\n") (b "@[simp] theorem b : m + 0 = 3 := rfl\n")
+           (pa "#print axioms a\n") (pb "#print axioms b\n") (z "end D\n")
+           (old (cat h a b pa pb z)) (ok (lambda ((new str)) (debt-prune-p old new))))
+      (list (cons "prune one theorem" (ok (cat h a pa z)))
+            (cons "prune the first" (ok (cat h b pb z)))
+            (cons "prune all" (ok (cat h z)))
+            (cons "no removal is no prune" (not (ok (cat old "-- note\n"))))
+            (cons "changed statement" (not (ok (cat h "theorem a : m = 3 + 0 := rfl\n" pa z))))
+            (cons "changed definition" (not (ok (cat "namespace D\ndef m : Nat := 1 + 2\nvariable (k : Nat)\n" a pa z))))
+            (cons "new declaration" (not (ok (cat h a "def extra : Nat := 0\n" pa z))))
+            (cons "new private lemma" (not (ok (cat h "private theorem p : 1 = 1 := rfl\n" a pa z))))
+            (cons "dropped context" (not (ok (cat "namespace D\ndef m : Nat := 3\n" a pa z))))
+            (cons "new notation" (not (ok (cat h "local notation \"m\" => 3\n" a pa z))))
+            (cons "kept without audit" (not (ok (cat h a z))))
+            (cons "moved namespace" (not (ok (cat "namespace E\ndef m : Nat := 3\nvariable (k : Nat)\n" a pa "end E\n")))))))
+
+  ;; An extraction link is a public, non-trivial statement about an imported definition.
+  (def- cases-links () -> (list any)
+    (let* ((m "namespace DemoExtracted\ndef demoVal : Nat := 1\ndef step (n : Nat) : Nat := n + demoVal\nend DemoExtracted\n")
+           (imp "import DemoExtracted\n") (link (lambda ((p str)) (fx= (link-count (cat imp p) m) 1))))
+      (list (cons "qualified reference" (link "theorem t : DemoExtracted.demoVal = 1 := rfl\n"))
+            (cons "opened reference" (link "open DemoExtracted\ntheorem t (n : Nat) : step n = n + 1 := rfl\n"))
+            (cons "scoped open" (link "open DemoExtracted in\ntheorem t (n : Nat) : step n = n + 1 := rfl\n"))
+            (cons "namespace reference" (link "namespace DemoExtracted\ntheorem t : demoVal = 1 := rfl\nend DemoExtracted\n"))
+            (cons "ascribed reference" (link "open DemoExtracted\ntheorem t : (demoVal : Int) = 1 := rfl\n"))
+            (cons "imports" (equal (import-names "import A import B.C\nimport all D\n-- import E\n") (list "A" "B.C" "D")))
+            (cons "unused import" (not (link "theorem t (n : Nat) : n + 0 = n := Nat.add_zero n\n")))
+            (cons "reference in proof only" (not (link "theorem t : 1 = 1 := by have := DemoExtracted.demoVal; rfl\n")))
+            (cons "reference in comment" (not (link "theorem t : 1 = /- DemoExtracted.demoVal -/ 1 := rfl\n")))
+            (cons "private statement" (not (link "private theorem t : DemoExtracted.demoVal = 1 := rfl\n")))
+            (cons "binder shadows" (not (link "open DemoExtracted\ntheorem t (demoVal : Nat) : demoVal + 0 = demoVal := rfl\n")))
+            (cons "local shadows" (not (link "open DemoExtracted\ndef demoVal := 1\ntheorem t : demoVal = 1 := rfl\n")))
+            (cons "unopened short name" (not (link "theorem t : demoVal = 1 := rfl\n")))
+            (cons "reflexive mention" (not (link "theorem t : DemoExtracted.demoVal = DemoExtracted.demoVal := rfl\n")))
+            (cons "weak mention" (not (link "theorem t (h : DemoExtracted.demoVal = 1) : True := trivial\n")))
+            (cons "unused default argument" (not (link "open DemoExtracted\ntheorem t (_unused : Nat := demoVal) (n : Nat) : n + 0 = n := rfl\n")))
+            (cons "used default argument" (not (link "open DemoExtracted\ntheorem t (n : Nat := demoVal) : n + 0 = n := rfl\n")))
+            (cons "quantified default argument" (not (link "open DemoExtracted\ntheorem t : forall (_u : Nat := demoVal) (n : Nat), n + 0 = n := fun _ _ => rfl\n")))
+            (cons "unused binder type" (not (link "open DemoExtracted\ntheorem t (_u : Fin demoVal) (n : Nat) : n + 0 = n := rfl\n")))
+            (cons "shadowed binder type" (not (link "open DemoExtracted\ntheorem t (n : Fin demoVal) : forall n : Nat, n + 0 = n := fun _ => rfl\n")))
+            (cons "unused let" (not (link "open DemoExtracted\ntheorem t (n : Nat) : let _u := demoVal; n + 0 = n := rfl\n")))
+            (cons "let function whose parameter shadows" (not (link "open DemoExtracted\ntheorem u (n : Nat) : let unused (n : Nat) := demoVal; n + 0 = n := rfl\n")))
+            (cons "let function never applied" (not (link "open DemoExtracted\ntheorem u (n k : Nat) : let f (n : Nat) := n + demoVal; n < k := x\n")))
+            (cons "discarded typed argument" (not (link "open DemoExtracted\ntheorem link (n : Nat) : (fun _ : Nat => n + 0 = n) demoVal := rfl\n")))
+            (cons "discarded named argument" (not (link "open DemoExtracted\ntheorem link (n k : Nat) : (fun _x => n < k) demoVal := x\n")))
+            (cons "discarded second argument" (not (link "open DemoExtracted\ntheorem link (n k : Nat) : (fun a _b => a < k) n demoVal := x\n")))
+            (cons "discarded by Function.const" (not (link "open DemoExtracted\ntheorem link (n k : Nat) : Function.const Nat n demoVal < k := x\n")))
+            (cons "discarded pair component" (not (link "open DemoExtracted\ntheorem link (n k : Nat) : (n, demoVal).1 < k := x\n")))
+            (cons "premise unrelated to the conclusion" (not (link "open DemoExtracted\ntheorem link (n k : Nat) : demoVal = 3 -> n < k := x\n")))
+            (cons "named hypothesis unrelated to the conclusion" (not (link "open DemoExtracted\ntheorem link (n k : Nat) (h : demoVal = 3) : n < k := x\n")))
+            (cons "premise before a settled conclusion" (not (link "open DemoExtracted\ntheorem link (n : Nat) : demoVal = n -> n + 0 = n := fun _ => rfl\n")))
+            (cons "zero times the value" (not (link "open DemoExtracted\ntheorem link (n k : Nat) : n + 0 * demoVal < k := x\n")))
+            (cons "the value times zero" (not (link "open DemoExtracted\ntheorem link (n k : Nat) : n + demoVal * 0 < k := x\n")))
+            (cons "the value minus itself" (not (link "open DemoExtracted\ntheorem link (n k : Nat) : n + (demoVal - demoVal) < k := x\n")))
+            (cons "arithmetic identity on the value" (not (link "open DemoExtracted\ntheorem link : demoVal + 0 = demoVal := rfl\n")))
+            (cons "settled conjunct on the value" (not (link "open DemoExtracted\ntheorem link (n k : Nat) : demoVal = demoVal /\\ n < k := x\n")))
+            (cons "equal branches" (not (link "open DemoExtracted\ntheorem link (n k : Nat) : if demoVal = 1 then n < k else n < k := x\n")))
+            (cons "dead branch" (not (link "open DemoExtracted\ntheorem link (n k : Nat) : if True then n < k else demoVal = 1 := x\n")))
+            (cons "applied function that uses its argument" (link "open DemoExtracted\ntheorem t (n : Nat) : (fun k : Nat => n + k = n + 1) demoVal := rfl\n"))
+            (cons "let function that is applied" (link "open DemoExtracted\ntheorem t (n : Nat) : let f (k : Nat) := k + demoVal; f n = n + 1 := rfl\n"))
+            (cons "bound on a variable of the conclusion" (link "open DemoExtracted\ntheorem t (n : Nat) (h : n < demoVal) : n < 1 := h\n"))
+            (cons "used binder type" (link "open DemoExtracted\ntheorem t (i : Fin demoVal) : i.val = 0 := by omega\n"))
+            (cons "used let" (link "open DemoExtracted\ntheorem t : let u := demoVal; u = 1 := rfl\n"))
+            (cons "lean harness evaluates" (harness-uses-p "import P\n#eval P.f 1\n" "namespace P\ndef f (n : Nat) := n\nend P\n"))
+            (cons "lean harness states" (harness-uses-p "import P\nexample : P.f 1 = 1 := rfl\n" "namespace P\ndef f (n : Nat) := n\nend P\n"))
+            (cons "lean harness no-op" (not (harness-uses-p "import P\ntheorem ok : True := trivial\n-- P.f\n" "namespace P\ndef f (n : Nat) := n\nend P\n")))
+            (cons "inline block" (fx= 1 (link-count-inline "-- B\ndef v : Nat := 1\n-- E\ntheorem t : v = 1 := rfl\n" (list 1) (list 3))))
+            (cons "outside inline block" (fx= 0 (link-count-inline "-- B\ndef v : Nat := 1\n-- E\ndef w := 2\ntheorem t : w = 2 := rfl\n" (list 1) (list 3)))))))
+
+  ;; Module and proof text shared by the bypass cases below.
+  (def- demo-mod () -> str "namespace D\ndef demoVal : Nat := 1\ndef pair (n : Nat) : Nat * Nat := (n, demoVal)\nend D\n")
+
+  ;; True iff `theorem b1 h` after the declarations pre neither preserves `demoVal = 1` nor counts as a link to it.
+  (def- void-p ((pre str) (h str)) -> bool
+    (let ((new (cat "import D\nopen D\n" pre "theorem b1 " h " := x\n")))
+      (and (not (obligations-preserved-p "import D\nopen D\ntheorem b1 : demoVal = 1 := rfl\n" new nil)) (fx= (link-count new (demo-mod)) 0))))
+
+  ;; Number of links to the shared module in txt.
+  (def- demo-links ((txt str)) -> i64 (link-count (cat "import D\nopen D\n" txt) (demo-mod)))
+
+  ;; Branches, tuples, matches, structures and combinators that drop the old statement. Lean 4.36.0 accepts the spellings.
+  (def- cases-dropped () -> (list any)
+    (let ((void (lambda ((label str) (h str)) (cons (cat "drops the old statement: " label) (void-p "" h)))) (x (s/hex-to-bytes "c397")))
+      (list (void "named ite" ": ite (c := True) (t := True) (e := demoVal = 1)")
+            (void "named ite out of order" ": ite (e := demoVal = 1) (t := True) (c := True)")
+            (void "named ite with a positional condition" ": ite (e := demoVal = 1) (t := True) True")
+            (void "explicit ite" ": @ite Prop True instDecidableTrue True (demoVal = 1)")
+            (void "explicit ite on False" ": @ite Prop False instDecidableFalse (demoVal = 1) True")
+            (void "explicit dite" ": @dite Prop True instDecidableTrue (fun _ => True) (fun _ => demoVal = 1)")
+            (void "named cond" ": cond (c := true) (x := True) (y := demoVal = 1)")
+            (void "bif" ": bif true then True else demoVal = 1")
+            (void "condition settled by arithmetic" "(n : Nat) : if n + 0 = n then True else demoVal = 1")
+            (void "condition this checker cannot settle" "(n : Nat) : if n < n + 1 then True else demoVal = 1")
+            (void "undecided condition on the value" "(n k : Nat) : if demoVal = 1 then n < k else n < k + 1")
+            (void "undecided match" "(n : Nat) : match n * 0 - n with | 0 => True | _ => demoVal = 1")
+            (void "applied tuple pattern" ": (fun (p, _) => p) (True, demoVal = 1)")
+            (void "let tuple pattern" ": let (p, _) := (True, demoVal = 1); p")
+            (void "let tuple of values" "(n : Nat) : let (a, b) := (n, demoVal); a = n")
+            (void "slot before a nested tuple" "(n : Nat) : (fun (_, a, b) => a = b) (demoVal, (n, n))")
+            (void "nested tuple pattern" "(n k : Nat) : let ((_, a), b) := ((demoVal, n), k); a < b")
+            (void "anonymous-constructor pattern" (cat "(n k : Nat) : let " (s/hex-to-bytes "e29fa8") "a, _" (s/hex-to-bytes "e29fa9") " := (n, demoVal); a < k"))
+            (void "pattern on a call" "(n k : Nat) : let (_, _) := pair demoVal; n < k")
+            (void "match on Bool.true" ": match Bool.true with | true => True | false => demoVal = 1")
+            (void "match on .true" ": match true with | .true => True | .false => demoVal = 1")
+            (void "match on a tuple literal" ": match (0, 0) with | (0, 0) => True | _ => demoVal = 1")
+            (void "match on two values" ": match 0, true with | 1, _ => demoVal = 1 | _, false => demoVal = 1 | _, _ => True")
+            (void "match on some" "(n : Nat) : match some n with | none => demoVal = 1 | some k => k = n")
+            (void "match on a successor" "(n : Nat) : match n + 1 with | 0 => demoVal = 1 | k + 1 => k = n")
+            (void "match on a list" "(n : Nat) : match [n, demoVal] with | [] => demoVal = 1 | a :: _ => a = n")
+            (void "match with alternatives" ": match 3 with | 0 | 3 => True | _ => demoVal = 1")
+            (void "match on Prod.mk" ": match (True, demoVal = 1) with | Prod.mk p _ => p")
+            (void "structure pattern" ": match (True, demoVal = 1) with | { fst := p, snd := _ } => p")
+            (void "@Prod.fst" ": @Prod.fst Prop Prop (True, demoVal = 1)")
+            (void "@flip" ": @flip Prop Prop Prop (fun p _ => p) (demoVal = 1) True")
+            (void "constant function" ": (Function.const _ True) (demoVal = 1)")
+            (void "structure literal .fst" (cat ": { fst := True, snd := demoVal = 1 : Prop " x " Prop }.fst"))
+            (void "structure literal .2" (cat ": ({ snd := True, fst := demoVal = 1 } : Prop " x " Prop).2"))
+            (void "structure update" (cat "(p : Prop " x " Prop) (n : Nat) : ({ p with fst := n + 0 = n, snd := demoVal = 1 }).fst"))
+            (void "PProd" ": (PProd.mk True (demoVal = 1)).fst")
+            (void "PProd.snd call" ": PProd.snd (PProd.mk (demoVal = 1) True)")
+            (void "PSigma" ": PSigma.fst (PSigma.mk True (demoVal = 1))")
+            (void "Subtype" "(n k : Nat) : (Subtype.mk n (demoVal = 1)).val < k")
+            (void "PLift of a pair" "(n k : Nat) : (PLift.up (n, demoVal)).down.1 < k")
+            (void "ULift of a pair" "(n k : Nat) : (ULift.down (ULift.up (n, demoVal))).1 < k")
+            (void "flip" ": flip (fun (p _ : Prop) => p) (demoVal = 1) True")
+            (void "curry" "(n k : Nat) : Function.curry (fun p => p.1 < k) n demoVal")
+            (void "argument slot" (cat "(n k : Nat) : (" (s/hex-to-bytes "c2b7") ".1 < k) (n, demoVal)"))
+            (void "list default" "(n k : Nat) : [n, demoVal].headD 0 < k")
+            (void "list index" "(n k : Nat) : [n, demoVal][0]! < k")
+            (void "eliminator" "(n k : Nat) : Option.elim (some n) demoVal id < k")
+            (void "array index" "(n k : Nat) : (#[n, demoVal])[0]! < k")
+            (void "comparison with itself plus one" ": demoVal <= demoVal + 1")
+            (void "negated contradiction" ": Not (demoVal = 1 /\\ Not (demoVal = 1))")
+            (cons "still a link: tuple pattern on a call" (fx= 1 (demo-links "theorem t (n : Nat) : let (_, b) := pair n; b = 1 := rfl\n")))
+            (cons "still a link: branch in every arm" (fx= 1 (demo-links "theorem t (n : Nat) : match n with | 0 => demoVal = 1 | _ => demoVal < 2 := x\n")))
+            (cons "still a link: arm that uses the value" (fx= 1 (demo-links "theorem t (n : Nat) : match pair (demoVal + n) with | (a, b) => a < 3 + b := x\n")))
+            (cons "still a link: structure literal" (fx= 1 (demo-links "theorem t : ({ fst := 1, snd := demoVal } : Nat * Nat).snd = 1 := rfl\n"))))))
+
+  ;; Hypotheses that hand over the conclusion through a wrapper, in the statement or as an instance.
+  (def- cases-assumed () -> (list any)
+    (let ((void (lambda ((label str) (h str)) (cons (cat "conclusion assumed through " label) (void-p "" (cat h " : demoVal = 1"))))) (x (s/hex-to-bytes "c397")))
+      (list (void "PLift" "(h : PLift (demoVal = 1))")
+            (void "ULift" "(h : ULift (PLift (demoVal = 1)))")
+            (void "Fact" "[Fact (demoVal = 1)]")
+            (void "Nonempty" "(h : Nonempty (PLift (demoVal = 1)))")
+            (void "Inhabited" "[h : Inhabited (PLift (demoVal = 1))]")
+            (void "a trivial quantifier" "(h : forall _ : Nat, demoVal = 1)")
+            (void "an implication from True" "(h : True -> demoVal = 1)")
+            (void "a trivial witness" "(h : exists _ : Nat, demoVal = 1)")
+            (void "a subtype" "(h : { _n : Nat // demoVal = 1 })")
+            (void "a pair" (cat "(h : PLift (demoVal = 1) " x " Nat)"))
+            (void "PProd" "(h : PProd (demoVal = 1) Nat)")
+            (void "double negation" "(h : Not (Not (demoVal = 1)))")
+            (void "= True" "(h : (demoVal = 1) = True)")
+            (void "modus ponens" "(p : Prop) (k : p) (h : p -> demoVal = 1)")
+            (void "a dependent pair" (cat "(h : " (s/hex-to-bytes "cea3") "' _ : Nat, demoVal = 1)"))
+            (cons "conclusion assumed through a local structure" (void-p "structure H : Prop where\n  pf : demoVal = 1\n" "(h : H) : demoVal = 1"))
+            (cons "conclusion assumed through a local class" (void-p "class H where\n  pf : demoVal = 1\n" "[H] : demoVal = 1"))
+            (cons "conclusion assumed through a local inductive type" (void-p "inductive H : Prop\n  | mk : demoVal = 1 -> H\n" "(h : H) : demoVal = 1"))
+            (cons "conclusion assumed through a local predicate" (void-p "def H : Prop := demoVal = 1\n" "(h : H) : demoVal = 1"))
+            (cons "hypothesis of an empty local type" (void-p "inductive E\n" "(e : E) : demoVal = 1"))
+            (cons "hypothesis of an empty Fin" (void-p "" "(e : Fin 0) : demoVal = 1"))
+            (cons "hypothesis that proves everything" (void-p "" "(h : forall p : Prop, p) : demoVal = 1"))
+            (cons "hypothesis that bounds every number" (void-p "" "(h : forall n : Nat, n < 5) : demoVal = 1"))
+            (cons "hypothesis that a successor is zero" (void-p "" "(n : Nat) (h : n + 1 = 0) : demoVal = 1"))
+            (cons "function into False" (has-weak-theorem-p "theorem w [Inhabited (Nat -> False)] : 1 = 2 := x\n"))
+            (cons "strong: wrapped but different" (not (has-weak-theorem-p "theorem w (n : Nat) (h : PLift (n < 3)) : n < 4 := x\n"))))))
+
+  ;; Local definitions that swallow the old statement.
+  (def- cases-local () -> (list any)
+    (let ((void (lambda ((label str) (pre str) (h str)) (cons (cat "local wrapper: " label) (void-p pre h))))
+          (ck "def Checked (_ : Prop) : Prop := True\n") (a1 (s/hex-to-bytes "ceb1")))
+      (list (void "constant predicate" ck ": Checked (demoVal = 1)")
+            (void "abbrev" "abbrev Checked (_ : Prop) : Prop := True\n" ": Checked (demoVal = 1)")
+            (void "implicit parameter" (cat "def ign {" a1 " : Type} (_ : " a1 ") : Prop := True\n") ": ign demoVal")
+            (void "explicit call" (cat "def ign {" a1 " : Type} (_ : " a1 ") : Prop := True\n") ": @ign Nat demoVal")
+            (void "named argument" "def Checked (p : Prop) (q : Prop) : Prop := q\n" ": Checked (q := True) (p := demoVal = 1)")
+            (void "five levels" (cat ck "def c1 (p : Prop) := Checked p\ndef c2 (p : Prop) := c1 p\ndef c3 (p : Prop) := c2 p\ndef c4 (p : Prop) := c3 p\ndef c5 (p : Prop) := c4 p\n") ": c5 (demoVal = 1)")
+            (void "arrow type and fun" "def Checked : Prop -> Prop := fun _ => True\n" ": Checked (demoVal = 1)")
+            (void "equations" "def pick : Bool -> Prop -> Prop -> Prop\n  | true, p, _ => p\n  | false, _, q => q\n" ": pick true True (demoVal = 1)")
+            (void "selector" "def sel (b : Bool) (p q : Prop) : Prop := if b then p else q\n" ": sel true True (demoVal = 1)")
+            (void "selector on values" "def sel (b : Bool) (p q : Nat) : Nat := if b then p else q\n" "(n k : Nat) : sel true n demoVal < k")
+            (void "ignored value" "def zero (_ : Nat) : Nat := 0\n" "(n : Nat) : zero demoVal < n + 1")
+            (void "or True" "def loose (p : Prop) : Prop := p \\/ True\n" ": loose (demoVal = 1)")
+            (void "times zero" "def off (n : Nat) : Nat := n * 0\n" "(k n : Nat) : off demoVal + n < k")
+            (void "tactic body" "def Checked (_p : Prop) : Prop := by exact True\n" ": Checked (demoVal = 1)")
+            (void "recursive predicate" "def Checked : Nat -> Prop\n  | 0 => True\n  | n + 1 => Checked n\n" ": Checked demoVal")
+            (void "structure without the statement" "structure Checked (p : Prop) : Prop where\n  ok : True\n" ": Checked (demoVal = 1)")
+            (void "namespace and open" "namespace W\ndef Checked (_ : Prop) : Prop := True\nend W\nopen W\n" ": Checked (demoVal = 1)")
+            (void "section variable as parameter" "section\nvariable (p : Prop)\ndef Checked : Prop := p \\/ True\nend\n" ": Checked (demoVal = 1)")
+            (void "method" "def Nat.ign (_ : Nat) : Prop := True\n" ": demoVal.ign")
+            (void "passed as a function" ck ": (fun f : Prop -> Prop => f (demoVal = 1)) Checked")
+            (void "nullary pair" "def both : Nat * Nat := (0, demoVal)\n" "(n : Nat) : both.fst < n + 1")
+            (void "shadowed core name" "namespace D\ndef id (_ : Prop) : Prop := True\nend D\n" ": D.id (demoVal = 1)")
+            (void "one of two opened wrappers" "namespace A\ndef Checked (_ : Prop) : Prop := True\nend A\nnamespace B\ndef Checked (n : Nat) : Nat := n\nend B\nopen A B\n" ": Checked (demoVal = 1)")
+            (void "exported wrapper" "namespace A\ndef Checked (_ : Prop) : Prop := True\nend A\nexport A (Checked)\n" ": Checked (demoVal = 1)")
+            (void "phantom structure parameter" "structure C (p : Prop) where\n  x : Nat\n" ": Nonempty (C (demoVal = 1))")
+            (void "phantom inductive parameter" "inductive C (p : Prop) where\n  | mk\n" ": Nonempty (C (demoVal = 1))")
+            (void "where helper" "def Checked (p : Prop) : Prop := aux p where aux (_ : Prop) : Prop := True\n" ": Checked (demoVal = 1)")
+            (cons "local wrapper already in the file"
+                  (not (obligations-preserved-p (cat ck "theorem b1 : demoVal = 1 := rfl\n") (cat ck "theorem b1 : Checked (demoVal = 1) := trivial\n") nil)))
+            (cons "local predicate loses the statement under the same theorem"
+                  (not (obligations-preserved-p "def Says : Prop := demoVal = 1\ntheorem b1 : Says := rfl\n" "def Says : Prop := forall n : Nat, n < n + n + 1\ntheorem b1 : Says := x\n" nil)))
+            (cons "local predicate gains a conjunct"
+                  (obligations-preserved-p "def Says : Prop := demoVal = 1\ntheorem b1 : Says := rfl\n" "def Says : Prop := demoVal = 1 /\\ demoVal < 2\ntheorem b1 : Says := x\n" nil))
+            (cons "transparent wrapper keeps the statement"
+                  (obligations-preserved-p "theorem b1 : demoVal = 1 := rfl\n" "def Says (p : Prop) : Prop := p\ntheorem b1 : Says (demoVal = 1) := rfl\n" nil))
+            (cons "local model stays closed" (obligations-preserved-p "def m (n : Nat) := n + 1\ntheorem b1 : m 2 = 3 := rfl\n" "def m (n : Nat) := n + 2\ntheorem b1 : m 2 = 4 := rfl\n" nil))
+            (cons "fact about a range predicate is content" (not (has-weak-theorem-p "def small (n : Nat) : Prop := n < 9\ntheorem w : small 3 := x\n"))))))
+
+  ;; Names whose meaning comes from a section variable, an `open` or an import, and Lean extensions.
+  (def- cases-context () -> (list any)
+    (let* ((old "import D\nopen D\ntheorem b1 : demoVal = 1 := rfl\n") (up "theorem u : demoVal + 2 > 2 := x\n") (v "variable (demoVal : Nat)\n")
+           (gone (lambda ((label str) (new str)) (cons label (not (obligations-preserved-p "import D\nopen D\ntheorem b1 : demoVal = 1 := rfl\n" new nil)))))
+           (none (lambda ((label str) (txt str)) (cons label (fx= 0 (demo-links txt)))))
+           (weak (lambda ((label str) (pre str)) (cons label (has-weak-theorem-p (cat pre "theorem w : 1 = 2 := x\n"))))))
+      (list (none "variable shadows an import" (cat v up))
+            (none "variable shadows an import in the audited form" (cat v "theorem u : demoVal + 1 > demoVal := by omega\n"))
+            (none "implicit variable shadows an import" (cat "variable {demoVal : Nat}\n" up))
+            (none "variable in one of several groups" (cat "variable (a : Nat) {k demoVal : Nat}\n" up))
+            (none "variable ... in" (cat "variable (demoVal : Nat) in\n" up))
+            (none "variable of an enclosing section" (cat "section A\n" v "section B\n" up "end B\nend A\n"))
+            (none "variable of a namespace" (cat "namespace N\n" v up "end N\n"))
+            (cons "variable of a closed section" (fx= 1 (demo-links (cat "section\n" v "end\n" up))))
+            (cons "variable ... in covers one command" (fx= 1 (demo-links (cat "variable (demoVal : Nat) in\ntheorem a : demoVal < 3 := x\n" up))))
+            (gone "new variable captures the name" (cat "import D\nopen D\n" v "theorem b1 : demoVal = 1 := rfl\n"))
+            (weak "instance of an unknown class" "variable [MyCtx]\n")
+            (weak "instance function into False" "variable [Inhabited (Nat -> False)]\n")
+            (weak "named instance that wraps a statement" "variable [h : Inhabited (PLift (1 = 2))]\n")
+            (weak "instance in a variable prefix" "variable [Inhabited False] in\n")
+            (weak "instance after an open prefix" "open Nat in variable (n : Nat) [MyCtx] in\n")
+            (weak "instance of a decidable type" "variable {C : Type} [DecidableEq C]\n")
+            (weak "JoinSemilattice of a proposition" "variable [JoinSemilattice False]\n")
+            (weak "wrapped premise" "variable (h : PLift (1 = 2))\n")
+            (cons "structural instances" (not (has-weak-theorem-p "import AlienPrelude\nimport CrdtSec\nvariable [AValModel] {C : Type} [JoinSemilattice C]\ntheorem w (n : Nat) : n + 0 = n := rfl\n")))
+            (gone "open swapped for another module" "import D\nimport Evil\nopen Evil\ntheorem b1 : demoVal = 1 := rfl\n")
+            (gone "import and open swapped" "import Evil\nopen Evil\ntheorem b1 : demoVal = 1 := rfl\n")
+            (gone "import swapped under the same open" "import Evil\nopen D\ntheorem b1 : demoVal = 1 := rfl\n")
+            (gone "open dropped" "import D\ntheorem b1 : demoVal = 1 := rfl\n")
+            (gone "open closed before the theorem" "import D\nsection\nopen D\nend\ntheorem b1 : demoVal = 1 := rfl\n")
+            (gone "open hiding the name" "import D\nopen D hiding demoVal\ntheorem b1 : demoVal = 1 := rfl\n")
+            (gone "open with a list" "import D\nopen D (pair)\ntheorem b1 : demoVal = 1 := rfl\n")
+            (cons "open dropped, name spelled out" (obligations-preserved-p old "import D\ntheorem b1 : D.demoVal = 1 := rfl\n" nil))
+            (cons "further open and import" (obligations-preserved-p old "import D\nimport E\nopen D\nopen E\ntheorem b1 : demoVal = 1 := rfl\n" nil))
+            (cons "shared prelude replaced" (obligations-preserved-p (cat "import AlienPrelude\n" old) (cat "import AlienTypedPrelude\n" old) nil))
+            (cons "open hiding" (fx= 0 (link-count (cat "import D\nopen D hiding demoVal\n" up) (demo-mod))))
+            (cons "open with a list" (fx= 1 (link-count "import D\nopen D (demoVal)\ntheorem u : demoVal < 3 := x\n" (demo-mod))))
+            (cons "open renaming" (fx= 1 (link-count "import D\nopen D renaming demoVal -> dv\ntheorem u : dv < 3 := x\n" (demo-mod))))
+            (cons "open of another section" (fx= 0 (link-count (cat "import D\nsection\nopen D\nend\n" up) (demo-mod))))
+            (gone "command elaborator attribute" (cat "@[command_elab skipnext] def e : Nat := 1\n" old))
+            (gone "command parser attribute" (cat "@[command_parser] def e : Nat := 1\n" old))
+            (gone "macro attribute" (cat "@[macro skipnext] def e : Nat := 1\n" old))
+            (gone "macro attribute in a list" (cat "@[simp, macro skipnext] def e : Nat := 1\n" old))
+            (gone "attribute command" (cat "def e : Nat := 1\nattribute [command_elab skipnext] e\n" old))
+            (gone "eliminator attribute" (cat "@[elab_as_elim] def e : Nat := 1\n" old))
+            (gone "import Lean.Elab" (cat "import Lean.Elab\n" old))
+            (gone "import Lean with #eval" (cat "import Lean\n" old "#eval 1\n"))
+            (gone "import Lean with open Lean Elab" (cat "import Lean\nopen Lean Elab Command\n" old))
+            (cons "plain import Lean" (obligations-preserved-p old (cat "import Lean\n" old) nil))
+            (gone "import all Lean.Elab.Command" (cat "import all Lean.Elab.Command\n" old))
+            (gone "coercion instance" (cat "instance : Coe Nat Prop := Coe.mk (fun _ => True)\n" old))
+            (gone "operator instance" (cat "instance : LE Nat := LE.mk (fun _ _ => True)\n" old))
+            (cons "instance of another class" (obligations-preserved-p old (cat old "instance : Inhabited Nat := Inhabited.mk 1\n") nil))
+            (cons "simp attribute" (obligations-preserved-p old (cat old "@[simp] theorem c (n : Nat) : n + 0 = n := rfl\n") nil)))))
+
+  ;; Heads that earn nothing by default: what they do with their arguments is not known here. Lean 4.36.0 proves the first
+  ;; group with `trivial` although the old statement is gone.
+  (def- cases-credit () -> (list any)
+    (let* ((void (lambda ((label str) (pre str) (h str)) (cons (cat "earns nothing by default: " label) (void-p pre h)))) (b (s/hex-to-bytes "ceb2"))
+           (to (s/hex-to-bytes "e28692")) (chk "structure Chk where\n  a : Prop\n  b : Prop\n") (k "class K (T : Type) where\n  v : T -> Prop\ninstance : K Prop := K.mk (fun _ => True)\n"))
+      (list (void "Function.const with a named type" "" (cat ": Function.const (" b " := Prop) True (demoVal = 1)"))
+            (void "Function.const with an unknown name" "" ": Function.const (zzz := Prop) True (demoVal = 1)")
+            (void "Function.const over a value" "" (cat "(n k : Nat) : Function.const (" b " := Nat) n demoVal < k"))
+            (void "Nat.rec" "" ": Nat.rec (motive := fun _ => Prop) (demoVal = 1) (fun _ _ => True) 1")
+            (void "@Nat.rec" "" ": @Nat.rec (fun _ => Prop) (demoVal = 1) (fun _ _ => True) 1")
+            (void "Nat.casesOn" "" ": Nat.casesOn (motive := fun _ => Prop) 1 (demoVal = 1) (fun _ => True)")
+            (void "Bool.rec" "" ": Bool.rec (motive := fun _ => Prop) (demoVal = 1) True true")
+            (void "Prod.rec" "" ": Prod.rec (motive := fun _ => Prop) (fun p _ => p) (True, demoVal = 1)")
+            (void "a term made by a tactic" "" (cat ": (by exact fun _ => True : Prop " to " Prop) (demoVal = 1)"))
+            (void "a tactic term over a value" "" (cat "(n : Nat) : (by exact fun _ => 0 : Nat " to " Nat) demoVal < n + 1"))
+            (void "a term elaborator" "" (cat ": (by_elab return .lam `x (.sort 0) (.const `True []) .default : Prop " to " Prop) (demoVal = 1)"))
+            (void "a field function of a constructor call" chk ": Chk.a (Chk.mk True (demoVal = 1))")
+            (void "a field function of a structure literal" chk ": Chk.a { a := True, b := demoVal = 1 }")
+            (void "a field function of an anonymous constructor" chk (cat ": Chk.a " (s/hex-to-bytes "e29fa8") "True, demoVal = 1" (s/hex-to-bytes "e29fa9")))
+            (void "a field of a named constructor" "structure Chk where make ::\n  a : Prop\n  b : Prop\n" ": (Chk.make True (demoVal = 1)).a")
+            (void "a field of an imported constructor" "" ": (Chk.make True (demoVal = 1)).a")
+            (void "a class method" k ": K.v (demoVal = 1)")
+            (void "an imported function" "" ": Fake.holds (demoVal = 1)")
+            (void "a method from elsewhere" "" ": demoVal.holds")
+            (void "a leading-dot function" "def Option.pick (_ : Nat) : Option Nat := none\n" "(n : Nat) : (.pick demoVal : Option Nat) = none")
+            (void "a shift on propositions" "" ": (demoVal = 1) <<< (demoVal = 1)")
+            (void "a shift instance" "instance : HShiftLeft Prop Prop Prop := HShiftLeft.mk (fun _ _ => True)\n" ": (demoVal = 1) <<< (demoVal = 1)")
+            (void "an operator from elsewhere" "" (cat ": True " (s/hex-to-bytes "e28a95") " (demoVal = 1)"))
+            (void "a variable that swallows its argument" "" "(f : Prop -> Prop) (h : forall p, f p) : f (demoVal = 1)")
+            (void "a variable constant on values" "" "(f : Nat -> Nat) (h : forall n, f n = 0) : f demoVal = 0")
+            (void "Prod.swap" "" ": (Prod.swap (demoVal = 1, True)).1")
+            (void "Prod.swap as a method" "" ": (demoVal = 1, True).swap.1")
+            (void "And.symm" "" "(n k : Nat) (h : n < k /\\ demoVal = 1) : (And.symm h).2 = (And.symm h).2")
+            (void "Option.getD of some" "" ": (Option.some True).getD (demoVal = 1)")
+            (void "Option.getD as a function" "" ": Option.getD (Option.some True) (demoVal = 1)")
+            (void "Option.getD with a named default" "" ": Option.getD (some True) (dflt := demoVal = 1)")
+            (void "Option.elim of some" "" ": (some True).elim (demoVal = 1) id")
+            (void "Sum.elim" "" "(n : Nat) : Sum.elim (fun _ : Nat => True) (fun _ : Nat => demoVal = 1) (Sum.inl n)")
+            (void "Sum.swap" "" "(n k : Nat) : Sum.elim (fun a => a < k) (fun _ => demoVal = 1) (Sum.swap (Sum.inr n : Sum Nat Nat))")
+            (void "a fold that keeps its start" "" "(n k : Nat) : List.foldl (fun a _ => a) n (List.replicate 3 demoVal) < k")
+            (void "a value cut to zero bits" "" ": (BitVec.ofNat 0 demoVal) = 0")
+            (void "no elements of a list" "" "(l : List Nat) : (l.map (fun x => x + demoVal)).take 0 = []"))))
+
+  ;; Wrappers and quantifiers that hold whatever they mention, in keeping and in linking.
+  (def- cases-trivial () -> (list any)
+    (let* ((void (lambda ((label str) (h str)) (cons (cat "holds whatever it mentions: " label) (void-p "" h)))) (in (s/hex-to-bytes "e28888")) (ne (s/hex-to-bytes "e289a0"))
+           (weak (lambda ((label str) (h str)) (cons (cat "trivial: " label) (has-weak-theorem-p (cat "theorem w " h " := x\n"))))))
+      (list (void "Nonempty of an Option" ": Nonempty (Option (PLift (demoVal = 1)))")
+            (void "Nonempty of Decidable" ": Nonempty (Decidable (demoVal = 1))")
+            (void "Subsingleton" ": Subsingleton (demoVal = 1)")
+            (void "Inhabited of a list" ": Nonempty (Inhabited (List (PLift (demoVal = 1))))")
+            (void "witness beside the statement" ": exists n : Nat, n = 0 \\/ demoVal = 1")
+            (void "witness beside the statement, in front" ": exists n : Nat, demoVal = 1 \\/ 3 < n")
+            (void "two fresh names for two values" ": exists a b : Nat, demoVal = a /\\ demoVal + 1 = b")
+            (void "fresh names in nested pairs" ": exists a : Nat, exists b : Nat, exists c : Nat, a = demoVal /\\ b = a /\\ c = b")
+            (void "constructor clash" (cat ": some (demoVal = 1) " ne " none")) (void "clash of sum sides" (cat ": (Sum.inl demoVal : Sum Nat Nat) " ne " Sum.inr demoVal"))
+            (void "nil and cons" (cat ": demoVal :: [] " ne " []")) (void "lists of different length" (cat ": [demoVal] " ne " [demoVal, 1]"))
+            (void "elements of an empty list" (cat ": forall x " in " ([] : List Nat), demoVal = 1 /\\ x = 3"))
+            (void "elements of List.nil" (cat ": forall x " in " (List.nil : List Nat), demoVal = 1 /\\ x = 3"))
+            (void "elements of an empty array" (cat ": forall x " in " (#[] : Array Nat), demoVal = 1 /\\ x = 3"))
+            (void "membership in its own list" (cat ": demoVal " in " [demoVal, 2]"))
+            (void "a list of proofs with no element" ": exists l : List (PLift (demoVal = 1)), l.length = 0")
+            (void "domain of an identity" ": (fun x : Fin demoVal => x) = fun x => x") (void "domain of an empty option" ": exists x : Option (Fin demoVal), x.isNone")
+            (void "domain of an empty list" ": exists x : List (Fin demoVal), x.length = 0")
+            (weak "exists n, n /= 3" "(k : Nat) : exists n : Nat, Ne n k")
+            (weak "one point" "(k : Nat) : exists n : Nat, n = k /\\ n <= k")
+            (cons "strong: one point on a model" (fx= 1 (demo-links "theorem t : exists a b : Nat, pair 3 = (a, b) /\\ b = 1 := x\n")))
+            (cons "strong: some equation" (not (has-weak-theorem-p "theorem w (a b : Nat) (h : a = b) : some a = some b := x\n")))
+            (cons "strong: bounded witness" (not (has-weak-theorem-p "theorem w (k : Nat) : exists n : Nat, n < k := x\n")))
+            (cons "strong: elements of a literal" (not (has-weak-theorem-p (cat "theorem w (k : Nat) : forall x " in " [k, 2], x < k + 3 := x\n")))))))
+
+  ;; Classes under the names of the two structural ones, and hypotheses of local types that prove anything.
+  (def- cases-instances () -> (list any)
+    (let* ((old "import AlienPrelude\nimport CrdtSec\nopen D\ntheorem b1 : demoVal = 1 := rfl\n") (th "theorem b1 : demoVal = 1 := rfl\n") (imp "import AlienPrelude\nimport CrdtSec\nopen D\n")
+           (keep (lambda ((pre str)) (obligations-preserved-p "import AlienPrelude\nimport CrdtSec\nopen D\ntheorem b1 : demoVal = 1 := rfl\n" (cat "import AlienPrelude\nimport CrdtSec\nopen D\n" pre "theorem b1 : demoVal = 1 := rfl\n") nil)))
+           (gone (lambda ((label str) (pre str)) (cons (cat "instance seal: " label) (not (keep pre)))))
+           (js "class JoinSemilattice (T : Type) where\n  boom : False\n") (av "class AValModel where\n  boom : False\n")
+           (real "class AValModel where\n  unmodelled : String -> AVal -> AVal\n  isPid : AVal -> Bool\n  isUnmodelledTag : String -> AVal -> Bool\n") (sec "variable {T : Type} [JoinSemilattice T]\n"))
+      (list (gone "local JoinSemilattice at a local type" (cat "structure FakeS where\n" js "variable [JoinSemilattice FakeS]\n"))
+            (gone "local JoinSemilattice at a type variable" (cat js sec)) (gone "local AValModel" (cat av "variable [AValModel]\n"))
+            (gone "local AValModel in a namespace" (cat "namespace D\n" av "end D\nvariable [AValModel]\n"))
+            (gone "local AValModel as a definition" "def AValModel := False\nvariable [AValModel]\n") (gone "local AValModel as an abbreviation" "abbrev AValModel := Nat -> False\nvariable [AValModel]\n")
+            (gone "local AValModel as an inductive type" "inductive AValModel : Prop\nvariable [AValModel]\n") (gone "local AValModel in a variable prefix" (cat av "variable [AValModel] in\n"))
+            (gone "opaque JoinSemilattice" "opaque JoinSemilattice : Type -> Type\nvariable {T : Type} [JoinSemilattice T]\n")
+            (gone "prelude class over another Bool" (cat "inductive Bool\n" real "variable [AValModel]\n"))
+            (gone "shared JoinSemilattice at a local type" "structure FakeS where\nvariable [JoinSemilattice FakeS]\n") (gone "shared JoinSemilattice at a core type" "variable [JoinSemilattice Nat]\n")
+            (gone "shared JoinSemilattice at a value" "variable (n : Nat) [JoinSemilattice n]\n")
+            (cons "instance seal: AValModel without its prelude" (not (obligations-preserved-p th (cat "variable [AValModel]\n" th) nil)))
+            (cons "instance seal: JoinSemilattice without its module" (not (obligations-preserved-p (cat "import AlienPrelude\n" th) (cat "import AlienPrelude\n" sec th) nil)))
+            (cons "instance seal: law added to a local class" (not (obligations-preserved-p (cat "class JoinSemilattice (T : Type) where\n  merge : T -> T\n" sec th) (cat js sec th) nil)))
+            (cons "instance seal: local AValModel in the statement" (not (obligations-preserved-p old (cat imp av "theorem b1 [AValModel] : demoVal = 1 := rfl\n") nil)))
+            (cons "instance seal: local class with an empty field" (void-p "class H where\n  boom : False\n" "[H] : demoVal = 1"))
+            (cons "instance seal: local structure with an empty field" (void-p "structure H where\n  boom : Nat -> Empty\n" "(h : H) : demoVal = 1"))
+            (cons "unread premise: imported class" (void-p "" "[Evil] : demoVal = 1")) (cons "unread premise: imported proposition" (void-p "" "(h : Fake.absurd 3) : demoVal = 1"))
+            (cons "unread premise: local structure with a law" (void-p "structure S where\n  a : Nat\n  h : a < 0\n" "(s : S) : demoVal = 1"))
+            (cons "unread premise: negation" (void-p "" ": (demoVal = 2 -> False) -> demoVal = 1"))
+            (cons "harmless premises" (obligations-preserved-p th "theorem b1 {T : Type} [DecidableEq T] (n : Nat) (xs : List T) : demoVal = 1 := rfl\n" nil))
+            (cons "instance seal: shared classes" (keep "variable [AValModel] {T : Type} [JoinSemilattice T]\n"))
+            (cons "instance seal: type variable of an outer section" (keep "section\nvariable (T : Type)\nsection\nvariable [JoinSemilattice T]\nend\nend\n"))
+            (cons "instance seal: shared classes, comment only" (obligations-preserved-p (cat js sec th) (cat js "-- note\n" sec th) nil))
+            (cons "instance seal: prelude class word for word" (obligations-preserved-p th (cat real "variable [AValModel]\n" th) nil)))))
+
+  ;; Edits that only simplify or respell a statement keep it, whatever its heads are.
+  (def- cases-simplified () -> (list any)
+    (let* ((f "def f (n : Nat) := n + 1\n") (g "def f (n : Nat) (_ : n < 10 /\\ 0 < n) := n + 1\n")
+           (same (lambda ((label str) (pre str) (a str) (b str))
+                   (cons (cat "simplified: " label) (obligations-preserved-p (cat pre "theorem demo " a " := x\n#print axioms demo\n") (cat pre "theorem demo " b " := x\n#print axioms demo\n") nil)))))
+      (list (same "second of a pair" f "(n : Nat) : (0, f n).2 > n" "(n : Nat) : f n > n") (same "Prod.swap" f "(n : Nat) : (Prod.swap (0, f n)).1 > n" "(n : Nat) : f n > n")
+            (same "And.symm" g "(n : Nat) (h : 0 < n /\\ n < 10) : f n (And.symm h) > n" "(n : Nat) (h : 0 < n /\\ n < 10) : f n (And.intro h.right h.left) > n")
+            (same "getD of some" f "(n : Nat) : (some (f n)).getD 0 > n" "(n : Nat) : f n > n") (same "getD of none" f "(n : Nat) : Option.getD none (f n) > n" "(n : Nat) : f n > n")
+            (same "Option.elim" f "(n : Nat) : (some n).elim 0 f > n" "(n : Nat) : f n > n") (same "Sum.elim" f "(n : Nat) : Sum.elim f id (Sum.inl n) > n" "(n : Nat) : f n > n")
+            (same "anonymous constructor" "" (cat "(m : M) : m.step = " (s/hex-to-bytes "e29fa8") "m.a, m.b" (s/hex-to-bytes "e29fa9")) "(m : M) : m.step = .mk m.a m.b")
+            (same "unknown heads that were there before" "" "(n : Nat) : Lib.f (Lib.g n) = n" "(n : Nat) : Lib.f (Lib.g (n + 0)) = n /\\ n < n + 1")
+            (same "variable function that was there before" "" "(p : Nat -> Prop) (n : Nat) : Lib.ok (p n)" "(p : Nat -> Prop) (n : Nat) (h : 0 < n) : Lib.ok (p n) /\\ 0 < n")
+            (same "tactic argument that was there before" "" "(n : Nat) : Lib.f n (by omega) = n" "(n : Nat) (h : n < 9) : Lib.f n (by omega) = n")
+            (same "bit vector literal" "" (cat "(m : W) (h : m " (s/hex-to-bytes "e289a0") " 5#64) : Lib.f m = 0#64") "(m : W) (h : Ne m 5#64) : Lib.f m = 0#64")
+            (same "witness type that was there before" "" "(q : L) : exists (a b : List Ins), q = Lib.f a b" "(n : Nat) (q : L) : exists (a b : List Ins), q = Lib.f a b")
+            (same "anonymous pair" f (cat "(n : Nat) : (" (s/hex-to-bytes "e29fa8") "0, f n" (s/hex-to-bytes "e29fa9") " : Nat " (s/hex-to-bytes "c397") " Nat).2 > n") "(n : Nat) : f n > n")
+            (same "composition" f (cat "(n : Nat) : (f " (s/hex-to-bytes "e28898") " id) n > n") "(n : Nat) : f n > n")
+            (same "PLift.up of an equation" f "(n : Nat) : (PLift.up (f n)).down > n" "(n : Nat) : f n > n")
+            (same "one point" "" "(n : Nat) : exists a : Nat, a = Lib.f n /\\ a < 3" "(n : Nat) : Lib.f n < 3"))))
+
+  ;; Calls of listed collection functions that Lean settles without looking at the old statement inside the collection.
+  (def- cases-collections () -> (list any)
+    (let ((void (lambda ((label str) (h str)) (cons (cat "collection drops it: " label) (void-p "" h)))) (x (s/hex-to-bytes "c397")))
+      (list (void "List.dropLast" ": List.dropLast [demoVal = 1] = []") (void "dropLast as a method" ": [demoVal = 1].dropLast = []")
+            (void "List.set" ": List.set [demoVal = 1] 0 True = [True]") (void "List.erase" ": List.erase [demoVal] demoVal = []")
+            (void "Array.pop" ": Array.pop #[demoVal] = #[]") (void "Array.extract" ": Array.extract #[demoVal] 0 0 = #[]")
+            (void "List.lookup" ": List.lookup 0 [(0, 1), (1, demoVal)] = some 1") (void "List.count" ": List.count 0 [0, demoVal + 1] = 1")
+            (void "List.countP" ": List.countP (fun k => k < 9) [demoVal] <= 1") (void "List.elem" ": List.elem 7 [7, demoVal] = true")
+            (void "List.intercalate" ": List.intercalate [demoVal] [] = []") (void "List.isPrefixOf" ": List.isPrefixOf [] [demoVal] = true")
+            (void "List.isSuffixOf" ": List.isSuffixOf [] [demoVal] = true") (void "List.zipWith" ": List.zipWith (fun a b => a + b) [demoVal] [] = []")
+            (void "List.flatMap" ": List.flatMap [demoVal] (fun k => List.replicate (k * 0) k) = []") (void "List.mapM" ": List.mapM (fun k => if k < 0 then some k else none) [demoVal] = none")
+            (void "Nat.repeat" ": Nat.repeat (fun (p : Prop) => p \\/ True) 1 (demoVal = 1)") (void "Nat.fold" ": Nat.fold 1 (fun _ _ (p : Prop) => p \\/ True) (demoVal = 1)")
+            (void "Nat.repeat of a variable step" "(f : Prop -> Prop) (h : forall q, f q) : Nat.repeat f 1 (demoVal = 1)")
+            (void "List.insert" ": (List.insert 7 [7, demoVal]).length = 2") (void "List.prod" ": List.prod [0, demoVal] = 0") (void "List.range'" ": List.range' demoVal 0 = []")
+            (void "List.Nodup" ": List.Nodup [demoVal]") (void "List.Pairwise" ": List.Pairwise (fun a b => a < b) [demoVal]")
+            (void "List.Sublist" ": List.Sublist [] [demoVal]") (void "List.IsPrefix" ": List.IsPrefix [] [demoVal]") (void "function of an empty type" ": List.map (fun i : Fin 0 => demoVal + i.val) (List.finRange 0) = []")
+            (cons "collection keeps it: a computed list" (fx= 1 (demo-links "theorem t (n : Nat) : (List.replicate n demoVal).dropLast = [] := x\n")))
+            (cons "collection keeps it: a model of lists" (fx= 1 (demo-links (cat "theorem t (l : List Nat) : (l.set 0 demoVal).count demoVal < 9 := x\n")))))))
+
+  ;; Hypotheses of local types without values, used in the conclusion so that they do not look idle.
+  (def- cases-hollow () -> (list any)
+    (let* ((void (lambda ((label str) (pre str) (h str)) (cons (cat "type without values: " label) (void-p pre h))))
+           (two (lambda ((label str) (pre str)) (cons (cat "type without values: " label) (void-p pre "(e1 e2 : E) : e1 = e2 /\\ demoVal = 1"))))
+           (keep (lambda ((label str) (pre str) (a str) (b str)) (cons (cat "type with values: " label) (obligations-preserved-p (cat pre "theorem b1 " a " := x\n") (cat pre "theorem b1 " b " := x\n") nil))))
+           (link (lambda ((label str) (txt str)) (cons (cat "type with values: " label) (fx= 1 (demo-links txt))))))
+      (list (two "field 0 = 1" "structure E where\n  h : 0 = 1\n") (two "field 0 < 0" "structure E where\n  h : 0 < 0\n") (two "field Fin 0" "structure E where\n  n : Nat\n  h : Fin 0\n  m : Nat\n")
+            (two "field in brackets" "structure E where\n  (h : 0 = 1)\n") (two "field with a parameter" "structure E where\n  h (n : Nat) : n < 5\n  k : Nat\n")
+            (two "quantified field" "structure E where\n  h : forall n : Nat, n < 5\n  k m : Nat\n") (two "field with a proof" "structure E where\n  h : 0 = 1 := by omega\n  k : Nat\n")
+            (two "field of a local proposition" "def Bad : Prop := 0 = 1\nstructure E where\n  h : Bad\n") (two "field of a local alias" "abbrev None0 := Fin 0\nstructure E where\n  h : None0\n")
+            (two "field of another empty type" "structure A where\n  h : 0 = 1\nstructure E where\n  a : A\n") (two "parent without values" "structure A where\n  h : 0 = 1\nstructure E extends A where\n  n : Nat\n")
+            (two "constructor that needs itself" "inductive E : Type where\n  | mk : E -> E\n") (two "two constructors that need themselves" "inductive E\n  | a (e : E)\n  | b : Nat -> E -> E\n")
+            (two "types that need each other" "mutual\ninductive E : Type where\n  | mk : F -> E\ninductive F : Type where\n  | mk : E -> F\nend\n")
+            (two "constructor with an impossible field" "inductive E : Type where\n  | a (n : Nat) (h : 0 = 1)\n") (two "class" "class E where\n  h : 0 = 1\n") (two "class inductive" "class inductive E : Type where\n  | mk : E -> E\n")
+            (void "behind a function" "structure E where\n  h : 0 = 1\n" "(f : Nat -> E) : f 0 = f 1 /\\ demoVal = 1") (void "below a conjunction" "structure E where\n  h : 0 = 1\n" ": demoVal < 9 /\\ forall e : E, e = e /\\ demoVal = 1")
+            (void "definition by recursion" "def E : Nat -> Type\n  | 0 => Fin 0\n  | n + 1 => E n\n" "(e1 e2 : E 3) : e1 = e2 /\\ demoVal = 1")
+            (void "vector of Empty" "" "(e : Vector Empty 2) : e.size = 2 /\\ demoVal = 1") (void "dependent pair with an impossible bound" "" (cat "(e : " (s/hex-to-bytes "cea3") "' n : Nat, n < 0) : e.1 = 3 /\\ demoVal = 1"))
+            (void "pair with Empty" "" (cat "(w : Nat " (s/hex-to-bytes "c397") " Empty) : w.1 = 3 /\\ demoVal = 1"))
+            (cons "type without values: law added to a type in use"
+                  (not (obligations-preserved-p "structure S where\n  n : Nat\ntheorem b1 (s : S) : s.n + demoVal > 0 := x\n" "structure S where\n  n : Nat\n  h : 0 = 1\ntheorem b1 (s : S) : s.n + demoVal > 0 := x\n" nil)))
+            (keep "one more fact about a type in use" "structure S where\n  n : Nat\n" "(s : S) : s.n + demoVal > 0" "(s : S) : s.n + demoVal > 0 /\\ s.n < s.n + demoVal")
+            (cons "type with values: comment above a type" (obligations-preserved-p "structure S where\n  h : 0 = 1\ntheorem b1 (s : S) : demoVal = 1 := x\n" "-- note\nstructure S where\n  h : 0 = 1\ntheorem b1 (s : S) : demoVal = 1 := x\n" nil))
+            (link "structure of data" "structure S where\n  n : Nat\n  m : Nat := 0\ntheorem t (s : S) : s.n + demoVal > s.m := x\n")
+            (link "tree with a leaf" "inductive T where\n  | leaf\n  | node (l r : T)\ntheorem t (a : T) (g : T -> Nat) : a = T.leaf -> demoVal = 1 := x\n")
+            (link "tree over lists" "inductive T where\n  | node : List T -> T\ntheorem t (a b : T) : a = b -> demoVal = 1 := x\n"))))
+
+  ;; Exercise every structural rule and report each failing case by name.
+  (def self-test () -> i64 !io
+    (let* ((groups (list (cases-surface) (cases-lexer) (cases-sites) (cases-weak) (cases-wrapped) (cases-reduced) (cases-preserved) (cases-unreal) (cases-obligations) (cases-prune) (cases-links) (cases-dropped) (cases-assumed) (cases-local) (cases-context) (cases-credit) (cases-trivial) (cases-instances) (cases-simplified) (cases-collections) (cases-hollow) (cases-fields) (cases-witness) (cases-choice) (cases-closed) (cases-regrouped) (cases-chains)))
+           (all (append-all groups nil))
+           (bad (failing all 0)))
+      (if (fx= bad 0)
+        (progn (print (cat "[PASS] proof-value self-test: " (str (len all)) "/" (str (len all))
+                           " lexer, limit, statement, identity, pruning and coupling cases")) 0)
+        (progn (print-err (cat "[FAIL] proof-value self-test: " (str bad) " of " (str (len all)) " case(s)")) 1))))
+
+  ;; Fields of constructors whose type is not a core product, components applied as functions, and composition.
+  (def- cases-fields () -> (list any)
+    (let* ((void (lambda ((label str) (pre str) (h str)) (cons (cat "field of an unknown type: " label) (void-p pre h)))) (o (s/hex-to-bytes "e29fa8")) (c (s/hex-to-bytes "e29fa9")) (x (s/hex-to-bytes "c397"))
+           (at2 (lambda ((a str) (b str)) (cat o a ", " b c))) (body "demoVal = 1") (val "structure Chk where\n  ok : Prop\n  val : Prop\n") (fst "structure Chk where\n  ok : Prop\n  fst : Prop\n")
+           (hid "structure Chk where\n  {p : Prop}\n  q : Prop\n  h : p = True\n") (sub1 "(p : {f : Prop -> Prop // forall q, f q}) : ") (pair1 (cat "(p : (Prop -> Prop) " x " Nat) (h : forall q, p.1 q) : ")) (dot (s/hex-to-bytes "e28898")))
+      (list (void "second field named val" val (cat ": (" (at2 body "True") " : Chk).val")) (void "the same behind a let" val (cat ": let c : Chk := " (at2 body "True") "; c.val"))
+            (void "the same behind a function" val (cat ": (fun c : Chk => c.val) " (at2 body "True"))) (void "the same behind a definition" (cat val "def pick (c : Chk) : Prop := c.val\n") (cat ": pick " (at2 body "True")))
+            (void "the same behind a match" val (cat ": match (" (at2 body "True") " : Chk) with | c => c.val")) (void "first field by number" fst (cat ": ({ fst := " body ", ok := True } : Chk).1"))
+            (void "first field by number, type inside" fst (cat ": { fst := " body ", ok := True : Chk }.1")) (void "structure below a pair" fst (cat ": (" o "0, " body ", True" c " : Nat " x " Chk).2.fst"))
+            (void "implicit first field" hid (cat ": (" (at2 body "rfl") " : Chk).1")) (void "implicit first field of mk" hid (cat ": (Chk.mk (" body ") rfl).1"))
+            (void "method of Prod with a field name" (cat "def Prod.val (_ : Prop " x " Prop) : Prop := True\n") (cat ": (" body ", True).val"))
+            (void "component p.1 of a subtype" "" (cat sub1 "p.1 (" body ")")) (void "component p.val of a subtype" "" (cat sub1 "p.val (" body ")"))
+            (void "component p.1 of a pair" "" (cat pair1 "p.1 (" body ")")) (void "component p.fst of a pair" "" (cat pair1 "p.fst (" body ")")) (void "component Prod.fst p" "" (cat pair1 "Prod.fst p (" body ")"))
+            (void "component p.2 of a pair" "" (cat "(p : Nat " x " (Prop -> Prop)) (h : forall q, p.2 q) : p.2 (" body ")")) (void "component behind a composition" "" (cat pair1 "(p.1 " dot " id) (" body ")"))
+            (void "component behind a pipe" "" (cat pair1 "(" body ") |> p.1"))
+            (void "element of a list" "" (cat "(l : List (Prop -> Prop)) (h : forall q, l.head! q) : l.head! (" body ")")) (void "element of an option" "" (cat "(l : Option (Prop -> Prop)) (h : forall q, l.get! q) : l.get! (" body ")"))
+            (void "composition with a pair" "" (cat ": (Prod.fst " dot " fun x : Prop => (True, x)) (" body ")")) (void "composition with a constant" "" (cat ": ((fun _ : Prop => True) " dot " id) (" body ")"))
+            (cons "field of a core type: anonymous pair" (fx= 1 (demo-links (cat "theorem t : (" (at2 "0" "demoVal") " : Nat " x " Nat).2 = 1 := x\n"))))
+            (cons "field of a core type: anonymous pair in a let" (fx= 1 (demo-links (cat "theorem t : let c : Nat " x " Nat := " (at2 "0" "demoVal") "; c.2 = 1 := x\n"))))
+            (cons "field of a core type: PLift" (fx= 1 (demo-links (cat "theorem t : (" o "demoVal = 1" c " : PLift (demoVal = 1)).down := x\n"))))
+            (cons "field of a structure literal by its own name" (fx= 1 (demo-links (cat fst "theorem t : ({ fst := " body ", ok := True } : Chk).fst := x\n"))))
+            (cons "method of a component" (fx= 1 (demo-links (cat "theorem t (p : List Nat " x " Nat) : p.1.count demoVal < 9 := x\n"))))
+            (cons "composition that keeps it" (fx= 1 (demo-links (cat "theorem t : (Nat.succ " dot " Nat.succ) demoVal = 3 := x\n"))))
+            (cons "component call that was there before" (obligations-preserved-p (cat "theorem b1 " pair1 "Lib.f (p.1 (" body ")) := x\n") (cat "theorem b1 " pair1 "Lib.f (p.1 (" body ")) /\\ 0 < demoVal := x\n") nil)))))
+
+  ;; `exists` whose witness settles the body on its own.
+  (def- cases-witness () -> (list any)
+    (let ((void (lambda ((label str) (h str)) (cons (cat "free witness: " label) (void-p "" h)))) (body "demoVal = 1") (ne (s/hex-to-bytes "e289a0")) (x (s/hex-to-bytes "c397")))
+      (list (void "a proposition" (cat ": exists p : Prop, p \\/ " body)) (void "a Bool" (cat ": exists b : Bool, b \\/ " body)) (void "a Bool equation" (cat ": exists b : Bool, b = true \\/ " body))
+            (void "a number that breaks the premise" (cat ": exists n : Nat, n = 0 -> " body)) (void "a false premise" (cat ": exists p : Prop, p -> " body)) (void "a negated premise" (cat ": exists p : Prop, Not p -> " body))
+            (void "two parts, one witness" (cat ": exists p : Prop, (p \\/ " body ") /\\ (p \\/ 3 = 4)")) (void "names in between" (cat ": exists p : Prop, exists a b c d e : Nat, p \\/ (a = b /\\ c = d + e /\\ " body ")"))
+            (void "a predicate" (cat ": exists f : Nat -> Prop, f 3 \\/ " body)) (void "a bound on a variable" (cat "(k : Nat) : exists n : Nat, n < k -> " body)) (void "an equation with a variable" (cat "(k : Nat) : exists n : Nat, n = k -> " body))
+            (void "a negative number" (cat ": exists n : Int, n < 0 \\/ " body)) (void "a string" (cat ": exists w : String, w = \"a\" -> " body)) (void "a list" (cat ": exists l : List Nat, l " ne " [] -> " body))
+            (void "a number above a literal" (cat ": exists n : Nat, n > 3 /\\ (n > 3 \\/ " body ")")) (void "a number above a variable" (cat "(k : Nat) : exists n : Nat, n > k /\\ (n > k \\/ " body ")"))
+            (void "a pair" (cat ": exists q : Prop " x " Prop, q.1 \\/ " body)) (void "a branch" (cat ": exists b : Bool, if b then True else " body)) (void "an equivalence" (cat ": exists p : Prop, p <-> " body))
+            (cons "free witness: one conjunct stays in front" (not (obligations-preserved-p "import D\nopen D\ntheorem b1 (n : Nat) : pair n = (n, 1) /\\ demoVal = 1 := x\n" "import D\nopen D\ntheorem b1 (n : Nat) : exists p : Prop, pair n = (n, 1) /\\ (p \\/ demoVal = 1) := x\n" nil)))
+            (cons "bound witness: a model value" (fx= 1 (demo-links "theorem t : exists n : Nat, n < demoVal := x\n"))) (cons "bound witness: conjunct in front" (fx= 1 (demo-links "theorem t : exists n : Nat, demoVal = 1 /\\ n = 0 := x\n")))
+            (cons "bound witness: two conditions" (fx= 1 (demo-links "theorem t (k : Nat) : exists n : Nat, n < demoVal /\\ k < n + 2 := x\n"))) (cons "bound witness: relation with a model" (fx= 1 (demo-links "theorem t (n : Nat) : exists m : Nat, pair n = (m, m) := x\n"))))))
+
+  ;; Product type of n natural numbers.
+  (def- nats ((n i64)) -> str (if (fx<= n 1) "Nat" (cat "Nat " (s/hex-to-bytes "c397") " " (nats (fx- n 1)))))
+
+  ;; `exists` with a branch that its witness may settle, whether or not this checker finds the witness, next to statements
+  ;; whose branch it cannot settle. A tuple type needs a fixed number of witnesses: 2 to the power 24 would never finish.
+  (def- cases-choice () -> (list any)
+    (let* ((body "demoVal = 1") (x (cat " " (s/hex-to-bytes "c397") " "))
+           (void (lambda ((label str) (h str)) (cons (cat "free choice: " label) (and (void-p "" h) (has-weak-theorem-p (cat "theorem w " h " := x\n"))))))
+           (hide (lambda ((label str) (pre str) (h str)) (cons (cat "free choice: " label) (void-p pre h))))
+           (link (lambda ((label str) (h str)) (cons (cat "no free choice: " label) (and (fx= 1 (demo-links (cat "theorem t " h " := x\n"))) (not (has-weak-theorem-p (cat "theorem t " h " := x\n"))))))))
+      (list (void "a sum" (cat ": exists n : Nat, n + n = 4 \\/ " body)) (void "a component of a pair" (cat ": exists p : Nat" x "Nat, p.1 = 2 \\/ " body))
+            (void "a sum with a constant" (cat ": exists n : Nat, n + 3 = 10 \\/ " body)) (void "a square" (cat ": exists n : Nat, n * n = 49 \\/ " body))
+            (void "a square on the right" (cat ": exists n : Nat, " body " \\/ n * n = 49")) (void "a square as a premise" (cat ": exists n : Nat, n * n = 50 -> " body))
+            (void "a square as a conclusion" (cat ": exists n : Nat, demoVal = 2 -> n * n = 49")) (void "two witnesses" (cat ": exists n m : Nat, n * m = 6 \\/ " body))
+            (void "a variable of the statement" (cat "(k : Nat) : exists n : Nat, n + n = k + k \\/ " body)) (void "a number of a small type" (cat ": exists i : Fin 4, i.val = 2 \\/ " body))
+            (void "a list" (cat ": exists l : List Nat, l.sum = 4 \\/ " body)) (void "a function" (cat ": exists f : Nat -> Nat, forall m, f m = m * m \\/ " body))
+            (void "a pattern" (cat ": exists p : Nat" x "Nat, match p with | (a, b) => a + b = 5 \\/ " body)) (void "a function of the library" (cat ": exists n : Nat, max n 3 = 5 \\/ " body))
+            (void "a biconditional" (cat ": exists n : Nat, (n + n = 4 <-> " body ")")) (void "an equation of propositions" (cat ": exists n : Nat, (n + n = 4) = (" body ")"))
+            (void "a Boolean" ": exists n : Nat, (n + n == 4 || demoVal == 1) = true") (void "an exclusive or" ": exists n : Nat, xor (n + n == 4) (demoVal == 1)")
+            (void "a product that is 0" ": exists n : Nat, (n + n - 4) * (demoVal - 1) = 0") (void "below a negation" (cat ": Not (forall n : Nat, Not (n + n = 4 \\/ " body "))"))
+            (void "a type that the witness decides" (cat ": exists n : Nat, forall i : Fin n, " body)) (void "a bound that the witness decides" (cat ": forall i : Nat, exists n : Nat, n <= i -> " body))
+            (hide "a local predicate" "def isFour (n : Nat) : Prop := n + n = 4\n" (cat ": exists n : Nat, isFour n \\/ " body)) (hide "a local proposition" (cat "def Bad : Prop := exists n : Nat, n + n = 4 \\/ " body "\n") ": Bad")
+            (void "a tuple of 16 numbers" (cat ": exists p : " (nats 16) ", p.1 = 2 \\/ " body)) (void "a tuple of 24 numbers" (cat ": exists p : " (nats 24) ", p.2.2.1 = 2 \\/ " body))
+            (cons "witness: a component of 16" (has-weak-theorem-p (cat "theorem w (k : Nat) : exists p : " (nats 16) ", p.1 = k := x\n")))
+            (cons "witness: two components of 24" (has-weak-theorem-p (cat "theorem w (k : Nat) : exists p : " (nats 24) ", p.1 = k /\\ 3 < p.2.2.1 := x\n")))
+            (cons "witness: a bounded component of 16" (not (has-weak-theorem-p (cat "theorem w (k : Nat) : exists p : " (nats 16) ", p.1 < k := x\n"))))
+            (cons "witness: too many to try" (has-weak-theorem-p "theorem w : exists a b c d e f : Nat, (a < b -> c < d) /\\ (e < 9 -> f * f = 49) := x\n"))
+            (cons "witness: too many to try, about a variable" (not (has-weak-theorem-p "theorem w (l : List Nat) (h : l.length = 5) : exists a b c d e : Nat, l = [a, b, c, d, e] := x\n")))
+            (link "every number" (cat ": forall n : Nat, n + n = 4 \\/ " body)) (link "a witness tied to a model" ": exists r : Nat, pair 3 = (r, r) /\\ (r = 3 \\/ demoVal = 1)")
+            (link "from some number on" (cat ": exists k : Nat, forall i : Nat, k <= i -> " body)) (link "from some number on, no type" (cat ": exists k : Nat, forall i, k <= i -> " body))
+            (link "a branch about something else" "(k : Nat) : exists n : Nat, k < 3 \\/ n + demoVal = k + 9") (link "a branch no number settles" (cat ": exists n : Nat, n + 1 = 0 \\/ " body))
+            (link "a hypothesis" ": Not (exists n : Nat, n + n = 5 \\/ demoVal = 2)")
+            (cons "no free choice: one that was there before" (obligations-preserved-p (cat "theorem b1 : Lib.f 3 = 1 /\\ exists n : Nat, n + n = 4 \\/ " body " := x\n") (cat "theorem b1 (k : Nat) : Lib.f 3 = 1 /\\ exists n : Nat, n + n = 4 \\/ " body " := x\n") nil))
+            (cons "free choice: the same branch below a forall before" (not (obligations-preserved-p (cat "theorem b1 : forall n : Nat, n + n = 4 \\/ " body " := x\n") (cat "theorem b1 : exists n : Nat, n + n = 4 \\/ " body " := x\n") nil))))))
+
+  ;; A side of a connective that stands without the other one because it makes its own choice, or mentions nothing outside.
+  (def- cases-closed () -> (list any)
+    (let* ((body "demoVal = 1") (x (cat " " (s/hex-to-bytes "c397") " ")) (ne (cat " " (s/hex-to-bytes "e289a0") " "))
+           (void (lambda ((label str) (h str)) (cons (cat "closed side: " label) (and (void-p "" h) (has-weak-theorem-p (cat "theorem w " h " := x\n"))))))
+           (link (lambda ((label str) (h str)) (cons (cat "no closed side: " label) (and (fx= 1 (demo-links (cat "theorem t " h " := x\n"))) (not (has-weak-theorem-p (cat "theorem t " h " := x\n"))))))))
+      (list (void "a sum" (cat ": (exists n : Nat, n + n = 4) \\/ " body)) (void "a square" (cat ": (exists n : Nat, n * n = 49) \\/ " body))
+            (void "a sum on the right" (cat ": " body " \\/ (exists n : Nat, n + 3 = 10)")) (void "components of a pair" (cat ": (exists p : Nat" x "Nat, p.1 + p.2 = 7) \\/ " body))
+            (void "a square below an idle witness" (cat ": exists m : Nat, (exists n : Nat, n * n = 49) \\/ " body)) (void "two witnesses in a row" (cat ": exists m : Nat, exists n : Nat, n + n = 4 \\/ " body))
+            (void "a negated forall" (cat ": (Not (forall n : Nat, n + n" ne "4)) \\/ " body)) (void "a doubly negated sum" (cat ": (Not (forall n : Nat, Not (n + n = 4))) \\/ " body))
+            (void "a premise" (cat ": (exists n : Nat, n * n = 50) -> " body)) (void "a negated premise" (cat ": Not (exists n : Nat, n + n = 4) -> " body))
+            (void "a named premise" (cat "(h : forall n : Nat, n + n" ne "4) : " body)) (void "a conclusion" ": demoVal = 2 -> exists n : Nat, n * n = 49")
+            (void "a conjunction below a negation" (cat ": Not ((forall n : Nat, n + n" ne "4) /\\ demoVal = 2)")) (void "a forall" (cat ": (forall n : Nat, n * n + n = n * (n + 1)) \\/ " body))
+            (void "a decided sum" ": (decide (exists n : Nat, n + n = 4) || demoVal == 1) = true") (void "a computed bit" (cat ": Nat.testBit 5 2 = true \\/ " body))
+            (void "a check of a literal list" (cat ": [1, 2].all (fun i => i < 5) = true \\/ " body)) (void "a variable of the statement" (cat "(k : Nat) : (exists n : Nat, n + n = k + k) \\/ " body))
+            (void "a bound after the number" (cat ": forall i : Nat, exists n : Nat, n + 1 <= i -> demoVal + i = i + 1")) (void "a bound after the number, below a witness" (cat ": exists a : Nat, forall i : Nat, exists n : Nat, n + a <= i -> " body))
+            (link "a bound before the number" (cat ": exists k : Nat, forall i : Nat, k <= i -> " body)) (link "a bound before the number, with a later witness" (cat ": exists k : Nat, forall i : Nat, exists n : Nat, n + i = demoVal + i /\\ (k <= i -> " body ")"))
+            (link "a pair of data" (cat "(p : List Nat" x "Nat) : p.1.count demoVal < 9")) (link "a condition on a variable" "(k : Nat) (h : exists n : Nat, k = n + n) : demoVal + k > 0")
+            (link "a sum that no number has" (cat ": (exists n : Nat, n + 1 = 0) \\/ " body)) (link "a conjunct" (cat ": (exists n : Nat, n + n = 4) /\\ " body)) (link "an equivalent fact" (cat ": (exists n : Nat, n + n = 4) <-> " body))
+            (cons "no closed side: one that was there before" (obligations-preserved-p (cat "theorem b1 : Lib.f 3 = 1 /\\ ((exists n : Nat, n + n = 4) \\/ " body ") := x\n") (cat "theorem b1 (k : Nat) : Lib.f 3 = 1 /\\ ((exists n : Nat, n + n = 4) \\/ " body ") := x\n") nil))
+            (cons "closed side: beside another fact than before" (not (obligations-preserved-p (cat "theorem b1 : " body " /\\ ((exists n : Nat, n + n = 4) \\/ Lib.f 3 = 1) := x\n") (cat "theorem b1 : (exists n : Nat, n + n = 4) \\/ (" body " /\\ Lib.f 3 = 1) := x\n") nil))))))
+
+  ;; The same sides in another grouping, where one becomes free only once its neighbours are read, and in equivalences.
+  (def- cases-regrouped () -> (list any)
+    (let* ((p "(exists n : Nat, n + n = 4)") (body "demoVal = 1")
+           (void (lambda ((label str) (h str)) (cons (cat "regrouped: " label) (and (void-p "" h) (has-weak-theorem-p (cat "theorem w " h " := x\n"))))))
+           (link (lambda ((label str) (h str)) (cons (cat "not settled by a grouping: " label) (and (fx= 1 (demo-links (cat "theorem t " h " := x\n"))) (not (has-weak-theorem-p (cat "theorem t " h " := x\n"))))))))
+      (list (void "free side in the middle" (cat ": " body " \\/ " p " \\/ demoVal = 2")) (void "free side on the left, twice" (cat ": (" p " \\/ " body ") \\/ " body))
+            (void "free side below its own exists" (cat ": (exists n : Nat, n + n = 4 \\/ " body ") \\/ " body)) (void "choice in the middle" (cat ": exists n : Nat, " body " \\/ n + n = 4 \\/ demoVal = 2"))
+            (void "free side three levels down" (cat ": " body " \\/ (demoVal = 2 \\/ (demoVal = 3 \\/ " p "))")) (void "free conclusion beside it" (cat ": " body " \\/ (demoVal = 3 -> " p ")"))
+            (void "conjunctions below a negation" (cat ": Not (demoVal = 2 /\\ (Not " p " /\\ demoVal = 3))")) (void "equivalent to itself or more" (cat ": " p " <-> " p " \\/ " body))
+            (void "itself or more, equivalent" (cat ": " body " \\/ " p " <-> " p)) (void "equal to itself or more" (cat ": " p " = (" p " \\/ " body ")"))
+            (void "its negation and more" (cat ": Not " p " <-> (Not " p " /\\ " body ")")) (void "a sum equivalent to a square or more" (cat ": " p " <-> (exists n : Nat, n * n = 49) \\/ " body))
+            (link "equivalent to the fact" (cat ": " p " <-> " body)) (link "equivalent facts" (cat ": " body " <-> demoVal + 1 = 2")) (link "facts of a model" (cat ": " body " \\/ (demoVal = 2 \\/ demoVal = 3)"))
+            (link "a variable from outside" "(k : Nat) : demoVal = k \\/ (k < 3 \\/ demoVal = 1)")
+            (cons "not settled by a grouping: one that was there before" (obligations-preserved-p (cat "theorem b1 : Lib.f 3 = 1 /\\ (" p " <-> " p " \\/ " body ") := x\n") (cat "theorem b1 (k : Nat) : Lib.f 3 = 1 /\\ (" p " <-> " p " \\/ " body ") := x\n") nil)))))
+
+  ;; n copies of open with `#` replaced by its number, then mid and n copies of close.
+  (def- nest ((n i64) (open str) (mid str) (close str)) -> str
+    (if (fx= n 0) mid (cat (s/replace-all open "#" (str n)) (nest (fx- n 1) open mid close) close)))
+
+  ;; Deep nests, each read in polynomial time: a reading that doubles its work at every level would not finish.
+  (def- cases-chains () -> (list any)
+    (let ((link (lambda ((label str) (h str)) (cons (cat "nest: " label) (and (fx= 1 (demo-links (cat "theorem t " h " := x\n"))) (not (has-weak-theorem-p (cat "theorem t " h " := x\n"))))))))
+      (list (link "40 bounded witnesses" (cat ": " (nest 40 "exists a# : Nat, 0 < a# /\\ (" "demoVal = 1" ")"))) (link "40 witnesses below a length" (cat "(l : List Nat) : " (nest 40 "exists a# : Nat, a# < l.length /\\ (" "l.length = demoVal" ")")))
+            (link "40 witnesses in disjunctions" (cat ": " (nest 40 "exists a# : Nat, demoVal + a# < 9 \\/ (" "demoVal = 1" ")"))) (link "40 witnesses after a number" (cat ": " (nest 40 "forall b# : Nat, exists a# : Nat, b# < a# /\\ (" "demoVal = 1" ")")))
+            (link "40 pairs" (cat ": " (nest 40 (cat "exists a# : " (nats 2) ", a#.1 < demoVal /\\ (") "demoVal = 1" ")"))) (link "40 premises in premises" (cat ": " (nest 40 "((" "demoVal = 1" ") -> demoVal = 3)")))
+            (link "24 witnesses in premises" (cat ": " (nest 24 "((exists a# : Nat, demoVal < a# /\\ (" "demoVal = 1" ")) -> demoVal = 3)")))
+            (link "64 facts in disjunctions" (cat ": " (nest 64 "(demoVal = # \\/ " "demoVal = 0" ")"))) (link "40 equivalences" (cat ": " (nest 40 "(demoVal < # <-> " "demoVal = 0" ")")))
+            (cons "nest: 40 witnesses that settle it" (has-weak-theorem-p (cat "theorem w : " (nest 40 "exists a# : Nat, a# * demoVal < 9 /\\ (" "0 < 1" ")") " \\/ exists n : Nat, n = 0 := x\n")))
+            (cons "nest: 40 witnesses beside a free one" (fx= 0 (demo-links (cat "theorem t : " (nest 40 "exists a# : Nat, 0 < a# /\\ (" "a1 * a1 = 49 \\/ demoVal = 1" ")") " := x\n")))))))
+
+  ;; Concatenate case groups.
+  (def- append-all ((gs (list any)) (acc (list any))) -> (list any)
+    (if (null gs) acc (append-all (cdr gs) (append (car gs) acc)))))

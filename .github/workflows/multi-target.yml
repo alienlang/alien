@@ -775,9 +775,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Cache Lean 4.36.0 toolchain (shard 12 / test-tv)
+      # Restore only: the trusted `lean-verify` job restores this key, so no other job may save under it.
+      - name: Restore Lean 4.36.0 toolchain (shard 12 / test-tv)
         if: matrix.shard == 12
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v6.1.0
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v6.1.0
         with:
           path: |
             ~/.elan
@@ -1468,6 +1469,33 @@ jobs:
               *) touch -c "$tool" ;;
             esac
           done
+
+      - name: Pin proof comparison to the event base on every shard
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'main' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            BASE="main"
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE"
+          base=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+          echo "PRE_PUSH_BASE=$base" >> "$GITHUB_ENV"
+          if [ '${{ matrix.shard }}' = 0 ]; then
+            head=$(git rev-parse --verify HEAD)
+            if git cat-file -e "$base:bench/verify/rv_proof_value.aln"; then
+              trusted=$(mktemp -d)
+              trap 'rm -rf "$trusted"' EXIT
+              git archive "$base" -- lib bench/verify | tar -x -C "$trusted"
+              ln -s "$PWD/build" "$trusted/build"
+              ALIEN_TRUSTED_TOOL_ROOT="$trusted" build/alien-run --lib-dir "$trusted/lib" \
+                "$trusted/bench/verify/run_verify.aln" --provenance-ratchet "$base" --head "$head"
+            else
+              git diff --exit-code "$base" "$head" -- ':(icase)*.lean'
+              echo '::warning::Pending trusted proof auditor bootstrap; not publication approval'
+            fi
+            build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet "$base" --head "$head"
+          fi
 
       - name: Extraction-drift gate & sharded parallel Lean 4.36.0 verification
         shell: bash
