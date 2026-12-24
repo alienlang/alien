@@ -608,7 +608,7 @@
   (if (or (u> peer 16777154) (u> raw (- 16777154 peer))) (return -11))
   (return (+ (+ 62 peer) raw)))
 
-;; Core plans: 0 drain scan/loss, 1 checkpoint, 2 vector reopen, 3 export capacity, 4 page rounding.
+;; Core plans: 0 drain scan/loss, 1 checkpoint, 2 vector reopen, 4 page rounding.
 (def adm_s_core_op_plan ((mode i64) (buf (slice u8)) (vals (ptr i64)) (out (ptr i64 mut))) -> i64
   (if (ptr-null? vals) (return -1))
   (if (= mode 0)
@@ -651,10 +651,6 @@
       (if (and (!= wm 0) (u>= cmn 448)) (return -11))
       (ptr-put-i64! out 0 cm) (ptr-put-i64! out 1 wm) (ptr-put-i64! out 2 (if (!= cm 0) 1 2))
       (return 0)))
-  (if (= mode 3)
-    (let* ((hm i64 (ptr-load-i64 vals 0)) (lv i64 (ptr-load-i64 vals 1)) (mx i64 (ptr-load-i64 vals 2))
-           (cap i64 (if (!= hm 0) lv (if (> lv 0) lv 4194304))))
-      (return (if (u> cap mx) mx cap))))
   (if (= mode 4)
     (let ((sub i64 (ptr-load-i64 vals 0)))
       (if (= sub 1)

@@ -251,7 +251,6 @@ static int32_t db_ensure_materialized_admr_locked(AdmDbHandle *h, uint8_t *resp_
 typedef struct AdmMvCur {
     const uint8_t *p;
     size_t len;
-    size_t pos;
 } AdmMvCur;
 
 static bool parse_admr_header(const uint8_t *resp, size_t len, uint32_t *out_status, AdmMvCur *cur) {
@@ -259,7 +258,8 @@ static bool parse_admr_header(const uint8_t *resp, size_t len, uint32_t *out_sta
     int64_t st = 0;
     if (adm_s_admr_verify_hdr(resp, (int64_t)len, (int64_t)adm_crc32c(resp, len - 4u), &st) == 0) return false;
     *out_status = (uint32_t)st;
-    cur->p = resp + 16; cur->len = len - 20u; cur->pos = 0u;
+    cur->p = resp + 16;
+    cur->len = len - 20u;
     return true;
 }
 
@@ -475,30 +475,17 @@ static bool unmap_quarantine_is_edition_blocked(const char *enc_name, const char
     return blocked;
 }
 
-typedef struct { bool active; int64_t slot_tok; uint64_t db_inc_id; char imp_id[96]; } AdmVecPendingBind;
+/* The synchronous mmap callback borrows the caller's 96-byte generated import name. */
+typedef struct { int64_t ids[2]; const char *name; } AdmVecPendingBind;
 static _Thread_local AdmVecPendingBind g_vec_pending_bind;
-#ifndef ADM_NO_NATIVE_ENGINE
-static void vec_pending_bind_set(int64_t slot_tok, uint64_t inc_id, const char *imp_id) {
-    memset(&g_vec_pending_bind, 0, sizeof(g_vec_pending_bind));
-    if (slot_tok > 0 && inc_id > 0u && imp_id != NULL && imp_id[0] != '\0') {
-        g_vec_pending_bind.active = true; g_vec_pending_bind.slot_tok = slot_tok; g_vec_pending_bind.db_inc_id = inc_id;
-        snprintf(g_vec_pending_bind.imp_id, sizeof(g_vec_pending_bind.imp_id), "%s", imp_id);
-    }
-}
-static void vec_pending_bind_clear(void) { memset(&g_vec_pending_bind, 0, sizeof(g_vec_pending_bind)); }
-#endif
 
 int32_t adm_host_vec_consume_pending_bind(int64_t slot_tok, int64_t inc_id,
                                           const void *meta_ptr, int64_t meta_len) {
-    if (!g_vec_pending_bind.active) return 0;
-    bool ok = (slot_tok > 0 && inc_id > 0 && meta_ptr != NULL && meta_len > 36 &&
-               g_vec_pending_bind.slot_tok == slot_tok && g_vec_pending_bind.db_inc_id == (uint64_t)inc_id &&
-               adm_s_vec_bind_check((const uint8_t *)g_vec_pending_bind.imp_id,
-                                    (int64_t)strlen(g_vec_pending_bind.imp_id),
-                                    (const uint8_t *)meta_ptr, meta_len) != 0);
+    const char *name = g_vec_pending_bind.name;
     /* One-use trusted binding: always clear on consume. */
-    memset(&g_vec_pending_bind, 0, sizeof(g_vec_pending_bind));
-    return ok ? 1 : 0;
+    g_vec_pending_bind.name = NULL;
+    return name && adm_s_vec_bind_check(g_vec_pending_bind.ids, (const uint8_t *)name, 96,
+                                       slot_tok, inc_id, meta_ptr, meta_len);
 }
 
 static void drain_all_live_dbs(AdmShell *sh);
@@ -650,11 +637,9 @@ static void db_free_dyn_tables(AdmDbHandle *db) {
 }
 
 static void *db_grow_arr(void *arr, uint32_t *cap, uint32_t need, size_t esz) {
-    if (cap == NULL || esz == 0u) return NULL;
     if (need <= *cap) return arr;
     int64_t ncap = adm_s_next_pow2_cap((int64_t)*cap, (int64_t)need, 8, (int64_t)ADM_MAX_SEG_META);
     if (ncap < 0 || (size_t)ncap > SIZE_MAX / esz) return NULL;
-    if ((uint32_t)ncap <= *cap) return arr;
     void *p = realloc(arr, (size_t)ncap * esz);
     if (p != NULL) *cap = (uint32_t)ncap;
     return p;
@@ -785,10 +770,6 @@ static bool db_record_mapped_entry(AdmDbHandle *db, uint8_t map_kind, const char
                                (const uint8_t *)name, (int64_t)strlen(name), (const uint8_t *)stage_name) == 0) return false;
     atomic_store_explicit(&db->mapped_seg_count, cur_n + 1u, memory_order_release);
     return true;
-}
-
-static bool db_record_mapped_seg(AdmDbHandle *db, const char *name, int64_t slot_tok) {
-    return db_record_mapped_entry(db, ADM_MAP_KIND_MANIFEST_SEG, name, NULL, 0, 0u, slot_tok);
 }
 
 _Static_assert(sizeof(AdmMappedSegEntry) == 224u && offsetof(AdmMappedSegEntry, name) == 1u &&
@@ -1835,7 +1816,7 @@ static int32_t db_attach_mapped_seg_locked(AdmShell *sh, AdmDbHandle *db, AdmSto
     int64_t av[6] = { 1, est, marg.out_status, sh->trapped, marg.out_slot_tok, is_ckpt };
     int64_t ar = adm_s_core_lifecycle_plan(2, av, NULL);
     if (ar <= 0) return (int32_t)ar;
-    if (!db_record_mapped_seg(db, fname, marg.out_slot_tok)) {
+    if (!db_record_mapped_entry(db, ADM_MAP_KIND_MANIFEST_SEG, fname, NULL, 0, 0u, marg.out_slot_tok)) {
         int32_t st = ext_revoke(db, &(ExtRevokeArg){ .slot_tok = marg.out_slot_tok, .strict = true });
         return st ? st : ADM_ERR_CAPACITY_EXCEEDED;
     }
@@ -2659,7 +2640,7 @@ static int32_t db_rotate_locked(AdmDbHandle *h, int64_t mode, int64_t seq, const
     size_t rlen = 0u;
     uint32_t admr_st = 0u;
     char lstr[64] = { 0 };
-    AdmMvCur cur = { (r != NULL) ? r->p : NULL, (r != NULL) ? r->len : 0u, 0u };
+    AdmMvCur cur = r ? *r : (AdmMvCur){0};
     _Static_assert(sizeof(pairs) == 512u && sizeof(slhdr) == 100u && sizeof(lstr) == 64u, "adm_s_rotate_walk geometry");
     if (ev != NULL) memcpy(ws + 20, ev, 10u * sizeof(int64_t));
     while ((k = adm_s_rotate_walk(ws, rc, rq)) == 1) {
@@ -2878,13 +2859,23 @@ void adm_test_set_ckpt_post_flush_hook(AdmCkptTestHookFn fn, void *ctx) {
 }
 #endif
 
-/* Read exact count bytes at file offset via pread loop; returns true iff exact n bytes were read. */
-static bool pread_exact_fd(int fd, uint8_t *buf, size_t n, uint64_t off) {
-    for (size_t done = 0u; done < n; ) {
-        ssize_t r = pread(fd, buf + done, n - done, (off_t)(off + done));
-        if (r < 0) { if (errno == EINTR) continue; return false; }
-        if (r == 0) return false;
-        done += (size_t)r;
+/* Retry interrupted reads. Negative offset means use the fd's current position. */
+static ssize_t read_retry(int fd, void *buf, size_t n, off_t off) {
+    ssize_t r;
+    do {
+        r = off < 0 ? read(fd, buf, n) : pread(fd, buf, n, off);
+    } while (r < 0 && errno == EINTR);
+    return r;
+}
+
+/* Read exactly n bytes. A zero-byte probe is kept separate from an empty span. */
+static bool read_exact_fd(int fd, uint8_t *buf, size_t n, off_t off) {
+    while (n) {
+        ssize_t r = read_retry(fd, buf, n, off);
+        if (r <= 0) return false;
+        buf += r;
+        n -= (size_t)r;
+        if (off >= 0) off += r;
     }
     return true;
 }
@@ -2894,15 +2885,14 @@ static bool pread_exact_fd(int fd, uint8_t *buf, size_t n, uint64_t off) {
 static int64_t ckpt_rb_exec(int fd, const int64_t *rq, uint8_t *const *sl, int64_t *ws) {
     int64_t op = rq[0], s = rq[1], a = rq[2], n = rq[3];
     if (op == 5) { /* EOF probe at file offset a >= 0 (slot unused). */
-        uint8_t extra = 0u; ssize_t er = 0;
-        do { er = pread(fd, &extra, 1u, (off_t)a); } while (er < 0 && errno == EINTR);
-        return (er == 0) ? 1 : 0;
+        uint8_t extra;
+        return read_retry(fd, &extra, 1u, (off_t)a) == 0;
     }
     if ((uint64_t)s > 3u || sl[s] == NULL) return -1;
     if (op == 4) /* ADRS v2 step in slot 1: rq[2..7) = {mode, off, n0, n1, io}, io span ws[io..io+6) of ws[0..32). */
-        return (pread_exact_fd(fd, sl[1], (size_t)(rq[4] + rq[5]), (uint64_t)n) &&
-                adm_s_adrs_verify_step(a, sl[1], rq[4], sl[1] + rq[4], rq[5], ws + rq[6]) == 1) ? 1 : 0;
-    if (op == 0) return pread_exact_fd(fd, sl[s], (size_t)n, (uint64_t)a) ? 1 : 0;
+        return read_exact_fd(fd, sl[1], (size_t)(rq[4] + rq[5]), (off_t)n) &&
+               adm_s_adrs_verify_step(a, sl[1], rq[4], sl[1] + rq[4], rq[5], ws + rq[6]) == 1;
+    if (op == 0) return read_exact_fd(fd, sl[s], (size_t)n, (off_t)a);
     if (op == 1) return (int64_t)adm_crc32c_update((uint32_t)rq[4], sl[s] + a, (size_t)n);
     return (op == 2) ? adm_s_validate_adms_hdr(sl[0], 80, rq[4], rq[5], rq[6], (uint64_t *)&ws[39])
                      : adm_s_validate_adms_v2_footer(sl[2], n, rq[4]);
@@ -3219,7 +3209,7 @@ int32_t adm_db_sync_open(AdmDbHandle *h, int32_t dir, const uint8_t *in, size_t 
     return sync_crypt(h, 9, dir, in, n, NULL, out, cap, len);
 }
 
-/* Seal the reply in place inside the consumed ADMR buffer.
+/* Reuse the consumed ADMR buffer's prefix for the salt; write ciphertext to saved or out.
  * Reserve pending storage before committing either sync operation. */
 static int32_t sync_sealed(AdmDbHandle *h, bool pass, int32_t role, const char *peer, const uint8_t *in, size_t n,
                            int64_t a, int64_t b, uint8_t *out, size_t cap, size_t *len, int32_t *kind, int32_t *skew) {
@@ -3412,14 +3402,6 @@ int32_t adm_bridge_emit_hint(const char *store_id, const char *query_tag, uint64
  * Standalone ADMH v1 Host Vector Lifecycle APIs (Addendum section 2.5)
  * -------------------------------------------------------------------------- */
 
-static size_t encode_vec_meta(uint8_t *out, size_t cap, uint64_t inc_id, int64_t sid,
-                              int64_t tid, uint64_t max_bytes, uint32_t flags, const char *imp_id) {
-    if (!out || !imp_id || cap < 36u || cap > 65536u) return 0u;
-    size_t max_il = cap - 36u, il = strnlen(imp_id, max_il + 1u);
-    int64_t v[5] = { (int64_t)inc_id, sid, tid, (int64_t)max_bytes, (int64_t)flags };
-    return (il > max_il) ? 0u : (size_t)adm_s_vec_meta_encode(out, (int64_t)cap, v, (const uint8_t *)imp_id, (int64_t)il);
-}
-
 /* Poison handle on malformed/undecodable post-commit receipt so committed backings are never
  * revoked while still referenced by the engine; adm_db_close tears down engine first (Opus M2; Sol #3). */
 static int32_t db_poison_handle_locked(AdmDbHandle *h) {
@@ -3487,9 +3469,9 @@ static int64_t ext_cb_vec_mmap(AdmShell *sh, void *varg) {
         a->out_va_fallback = (a->out_status == ADM_ERR_CAPACITY_EXCEEDED);
         return tok;
     }
-    vec_pending_bind_set(tok, a->db->db_incarnation_tag, a->imp_id);
+    g_vec_pending_bind = (AdmVecPendingBind){ { tok, (int64_t)a->db->db_incarnation_tag }, a->imp_id };
     int64_t arc = sh->r1_vec_reopen_ext(a->db->engine_handle, a->meta, (int64_t)a->meta_len, tok, a->rbuf, (int64_t)sizeof(a->rbuf));
-    vec_pending_bind_clear();
+    g_vec_pending_bind.name = NULL;
 
     int cls = vec_classify_admr_reply(sh, a, arc);
     if (!a->abort_ev) {
@@ -3536,19 +3518,18 @@ static int64_t ext_cb_vec_export(AdmShell *sh, void *varg) {
     return a->out_rc;
 }
 
-static bool read_all_fd_exact(int fd, uint8_t *buf, size_t len) {
-    for (size_t off = 0u; off < len; ) {
-        ssize_t r = read(fd, buf + off, len - off);
-        if (r < 0) { if (errno == EINTR) continue; return false; }
-        if (r == 0) return false;
-        off += (size_t)r;
-    }
-    uint8_t extra = 0u; ssize_t er;
-    do { er = read(fd, &extra, 1u); } while (er < 0 && errno == EINTR);
-    return (er == 0);
+/* Shared preflight check + op_mu acquisition for vector rebuild/drop/export operations. */
+static int32_t db_vec_lock_preflight(AdmDbHandle *h, bool materialize, bool reject_sealed) {
+    AdmShell *sh = h->shell;
+    if (!shell_check_direct_owner(sh)) return ADM_ERR_LOCKED;
+    if (sh->ops.profile_level == NULL || sh->ops.profile_level() < 3) return ADM_ERR_UNSUPPORTED_PROFILE;
+    pthread_mutex_lock(&h->op_mu);
+    int32_t st = (int32_t)adm_s_live(atomic_load_explicit(&h->state, memory_order_acquire), sh->thread_started,
+                                     h->engine_handle, h->vec_api_supported, reject_sealed && h->sealed);
+    if (st == ADM_OK && materialize && h->open_end_deferred) st = db_ensure_writable_materialized_locked(h, NULL);
+    if (st != ADM_OK) pthread_mutex_unlock(&h->op_mu);
+    return st;
 }
-
-static int32_t db_vec_lock_preflight(AdmDbHandle *h, bool materialize, bool reject_sealed);
 
 /* Heap reopen, rebuild and drop share the same verified ADMR handoff on both dispatch paths. */
 static int32_t vec_exec_locked(ExtVecArg *a) {
@@ -3556,8 +3537,7 @@ static int32_t vec_exec_locked(ExtVecArg *a) {
     AdmShell *sh = h->shell;
     if (sh->use_r1_direct) {
         int32_t st = shell_call_ext(sh, ext_cb_vec_op, a, NULL);
-        if (st != ADM_OK) return st;
-        return a->out_poison ? db_poison_handle_locked(h) : a->out_status;
+        return st ? st : a->out_poison ? db_poison_handle_locked(h) : a->out_status;
     }
     int64_t op = a->mode == 0 ? ADM_CMD_VEC_REOPEN_HEAP : a->mode == 1 ? ADM_CMD_VEC_REBUILD : ADM_CMD_VEC_DROP;
     int64_t len = a->mode == 0 ? (int64_t)a->file_size : a->sid, hint = 0, got = 0;
@@ -3603,7 +3583,9 @@ static int32_t vec_reopen_try_heap_locked(ExtVecArg *a, uint64_t max_bytes) {
                     admit_reserve(h->shell, 0, bres[1], bres[1], true) == ADM_OK;
     a->heap_buf = reserved ? malloc(a->file_size) : NULL;
     if (reserved && !a->heap_buf) admit_release(h->shell, 0, bres[1]);
-    bool ok = a->heap_buf && read_all_fd_exact(a->fd, a->heap_buf, a->file_size);
+    uint8_t extra;
+    bool ok = a->heap_buf && read_exact_fd(a->fd, a->heap_buf, a->file_size, -1) &&
+              read_retry(a->fd, &extra, 1u, -1) == 0;
     if (a->fd >= 0) close(a->fd);
     a->fd = -1;
     if (a->stage_name[0]) adm_store_vec_unlink_staged(&h->store_h, a->stage_name);
@@ -3619,14 +3601,9 @@ static int32_t vec_reopen_try_heap_locked(ExtVecArg *a, uint64_t max_bytes) {
 /* op_mu keeps the old mapping stable until this point. Validate before any insert or swap-drop. */
 static int32_t vec_commit_locked(ExtVecArg *a, int64_t *live, int64_t *shards) {
     AdmDbHandle *h = a->db;
-    int64_t n = atomic_load_explicit(&h->mapped_seg_count, memory_order_relaxed);
-    const uint8_t *rows = (const uint8_t *)h->mapped_segs;
-    int64_t i = rows ? adm_s_mapped_find_sid(rows, n * 224, n, a->sid, 0) : -1;
-    const char *old = i < 0 ? NULL : h->mapped_segs[i].name;
-    int64_t rv[4];
-    bool ok = (rows || !n) && adm_s_parse_vec_receipt(a->body.p, (int64_t)a->body.len, a->mode, rv) &&
-              (old ? adm_s_vec_check_retired(rows, n * 224, a->body.p + rv[2], rv[3], (const uint8_t *)old,
-                                             (int64_t)strnlen(old, 96)) : rv[3] == 0);
+    int64_t n = atomic_load_explicit(&h->mapped_seg_count, memory_order_relaxed), rv[4];
+    bool ok = adm_s_vec_parse_commit((const uint8_t *)h->mapped_segs, n * 224, a->sid,
+                                    a->body.p, (int64_t)a->body.len, a->mode, rv) != 0;
     int64_t act = adm_s_vec_commit(a->mode, a->out_slot_tok, a->held, ok ? rv : NULL);
     if ((act & 2) && !vec_record_map(a)) act |= 1;
     if ((act & 16) && !vec_heap_record_sid(h, a->sid, a->held)) act |= 33;
@@ -3677,21 +3654,21 @@ int32_t adm_db_vec_reopen_file(AdmDbHandle *h, int64_t sid, int64_t tid, const c
         goto unlock;
     }
 
-    char stage_name[96] = {0}, imp_id[96];
-    uint64_t seq = h->vec_import_seq++, fsz = 0u;
-    int mfd = -1;
-    AdmStatus sst = adm_store_vec_open_and_stage(&h->store_h, path, copy_mode, seq, sid, &fsz, &mfd, stage_name, sizeof(stage_name));
-    if (sst != ADM_OK) { rc = (int32_t)sst; goto unlock; }
-
-    int64_t ifv[2] = { (int64_t)seq, sid };
-    (void)adm_s_store_fmt_name((uint8_t *)imp_id, (int64_t)sizeof(imp_id), 1, ifv, NULL, 0);
+    char imp_id[96], stage_name[96];
     uint8_t meta_buf[256];
-    size_t meta_len = encode_vec_meta(meta_buf, sizeof(meta_buf), h->db_incarnation_tag, sid, tid, max_bytes, import_flags, imp_id);
-    if (meta_len == 0u) {
-        close(mfd);
-        if (stage_name[0] != '\0') adm_store_vec_unlink_staged(&h->store_h, stage_name);
-        rc = ADM_ERR_BAD_ARG; goto unlock;
+    uint64_t seq = h->vec_import_seq++, fsz;
+    int64_t ifv[2] = { (int64_t)seq, sid };
+    int64_t il = adm_s_store_fmt_name((uint8_t *)imp_id, sizeof(imp_id), 1, ifv, NULL, 0);
+    int64_t mv[5] = { (int64_t)h->db_incarnation_tag, sid, tid, (int64_t)max_bytes, import_flags };
+    int64_t meta_len = adm_s_vec_meta_encode(meta_buf, sizeof(meta_buf), mv, (const uint8_t *)imp_id, il);
+    if (!meta_len) {
+        rc = ADM_ERR_BAD_ARG;
+        goto unlock;
     }
+    int mfd;
+    rc = adm_store_vec_open_and_stage(&h->store_h, path, copy_mode, seq, sid, &fsz, &mfd, stage_name,
+                                     sizeof(stage_name));
+    if (rc != ADM_OK) goto unlock;
 
     ExtVecArg a = {
         .db = h, .sid = sid, .fd = mfd, .file_size = fsz, .meta = meta_buf, .meta_len = meta_len,
@@ -3703,19 +3680,6 @@ int32_t adm_db_vec_reopen_file(AdmDbHandle *h, int64_t sid, int64_t tid, const c
 unlock:
     pthread_mutex_unlock(&h->op_mu);
     return rc;
-}
-
-/* Shared preflight check + op_mu acquisition for vector rebuild/drop/export operations. */
-static int32_t db_vec_lock_preflight(AdmDbHandle *h, bool materialize, bool reject_sealed) {
-    AdmShell *sh = h->shell;
-    if (!shell_check_direct_owner(sh)) return ADM_ERR_LOCKED;
-    if (sh->ops.profile_level == NULL || sh->ops.profile_level() < 3) return ADM_ERR_UNSUPPORTED_PROFILE;
-    pthread_mutex_lock(&h->op_mu);
-    int32_t st = (int32_t)adm_s_live(atomic_load_explicit(&h->state, memory_order_acquire), sh->thread_started,
-                                     h->engine_handle, h->vec_api_supported, reject_sealed && h->sealed);
-    if (st == ADM_OK && materialize && h->open_end_deferred) st = db_ensure_writable_materialized_locked(h, NULL);
-    if (st != ADM_OK) pthread_mutex_unlock(&h->op_mu);
-    return st;
 }
 
 static int32_t db_vec_rebuild_or_drop(AdmDbHandle *h, int64_t sid, bool is_rebuild,
@@ -3751,14 +3715,10 @@ int32_t adm_db_vec_export_file(AdmDbHandle *h, int64_t sid, const char *out_path
     AdmStatus pst = adm_store_vec_export_preflight(&h->store_h, out_path, &pfd, leaf, sizeof(leaf));
     if (pst != ADM_OK) { pthread_mutex_unlock(&h->op_mu); return (int32_t)pst; }
     uint32_t cur_n = atomic_load_explicit(&h->mapped_seg_count, memory_order_relaxed);
-    int64_t idx = adm_s_mapped_find_sid((const uint8_t *)h->mapped_segs, (int64_t)cur_n * 224, cur_n, sid, 2);
-    int64_t cnt = h->vec_heap_sids ? h->vec_heap_count : 0;
-    int64_t hint = idx >= 0 ? (int64_t)h->mapped_segs[idx].byte_len
-                            : adm_s_vec_heap_op((uint8_t *)h->vec_heap_sids, cnt * 16, cnt, sid, 0, NULL);
-    int64_t sizes[] = { idx >= 0, hint, ADM_ADMH_MAX_FILE_BYTES };
-    int64_t cap = adm_s_core_op_plan(3, NULL, 0, sizes, NULL), extra = cap, held = 0;
+    int64_t cap = adm_s_vec_export_cap((const uint8_t *)h->mapped_segs, (int64_t)cur_n * 224,
+                                       (const uint8_t *)h->vec_heap_sids, (int64_t)h->vec_heap_count * 16, sid);
+    int64_t extra = cap, held = 0;
     uint8_t *buf = NULL;
-    st = ADM_ERR_CAPACITY_EXCEEDED;
     for (int attempt = 0; cap > 0; attempt++) {
         st = ADM_ERR_CAPACITY_EXCEEDED;
         if (extra && admit_reserve(sh, 0, (uint64_t)extra, (uint64_t)extra, true) != ADM_OK) break;
@@ -3833,5 +3793,7 @@ int32_t adm_hc_verify_sealed_inner_v1(const uint8_t *pt, uint64_t n, int32_t k, 
 }
 uint64_t adm_hc_encode_vec_meta(uint8_t *out, uint64_t cap, uint64_t inc, int64_t sid, int64_t tid,
                                 uint64_t mb, uint32_t fl, const char *imp) {
-    return (uint64_t)encode_vec_meta(out, (cap > (uint64_t)INT64_MAX) ? (size_t)INT64_MAX : (size_t)cap, inc, sid, tid, mb, fl, imp);
+    int64_t v[5] = { (int64_t)inc, sid, tid, (int64_t)mb, fl };
+    int64_t n = adm_s_vec_cstr_len(out, (int64_t)cap, (const uint8_t *)imp);
+    return n < 0 ? 0u : (uint64_t)adm_s_vec_meta_encode(out, (int64_t)cap, v, (const uint8_t *)imp, n);
 }
