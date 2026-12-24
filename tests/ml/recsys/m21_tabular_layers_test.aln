@@ -11,8 +11,7 @@
 (import ml.cuda_ple :as cple)
 (import ml.cuda_node_tree :as cnode)
 (import ml_recsys_try_helpers :only (fails-p))
-
-(def abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64* -1.0 x) x))
+(import ml_recsys_pure_helpers :only (abs-f64 mk-f64))
 
 (def assert-true ((cond bool) (msg str)) -> i64
   (if cond 0 (error (cat "FAIL: " msg))))
@@ -26,13 +25,6 @@
 (def fails-with-p ((thunk (fn () any)) (prefix str)) -> bool !try
   (let ((r (xa-try thunk)))
     (and (eq (at r 0) 'err) (fx= (string-find (str (at r 1)) prefix 0) 0))))
-
-(def mk-f64-loop ((rem (list f64)) (i i64) (acc !f64-vec)) -> f64-vec
-  (if (null rem) acc (mk-f64-loop (cdr rem) (fx+ i 1) (f64-vec-set acc i (car rem)))))
-
-(def mk-f64 ((xs (list f64))) -> f64-vec
-  (let* ((n (length xs)) ((v !f64-vec) (f64-vec-make n 0.0)))
-    (mk-f64-loop xs 0 v)))
 
 (def list-nth ((xs (list any)) (i i64)) -> f64
   (if (fx<= i 0) (car xs) (list-nth (cdr xs) (fx- i 1))))

@@ -19,34 +19,18 @@
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
+(import ml_root_effect_helpers :only (find-bin))
+(import ml_root_pure_helpers :only (b1 patch-bytes read-cstr strip-lead-us syms-to-map u16-le u32-le))
+(import ml_root_str_effect_helpers :only (darwin-host?))
 
 ;; Fails closed with label when ok is false.
 (def- check! ((label str) (ok bool)) -> bool !io
   (if ok t (error (cat "m18_w8c_dist_suite_fs_test FAIL: " label))))
 
-;; Resolves a host tool from local path or PATH.
-(def- find-bin ((local-path str) (name str)) -> str (!fs-ro !exec)
-  (cond
-    ((sh/exec-p local-path) local-path)
-    ((not (null (sh/which name))) (str (sh/which name)))
-    (t local-path)))
-
-;; True iff running on macOS/Darwin.
-(def- darwin-host? () -> bool !exec
-  (let ((r (sh/exec-cmd (list "uname" "-s") "")))
-    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Darwin"))))
-
 ;; Counts lines in a file.
 (def- file-loc ((path str)) -> i64 !fs-ro
   (let ((txt (read-file path)))
     (if (fx= (len txt) 0) 0 (length (s/split-lines txt)))))
-
-;; Little-endian binary readers + overflow-safe u64 bounds helpers.
-(def- u16-le ((b str) (off i64)) -> i64
-  (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
-
-(def- u32-le ((b str) (off i64)) -> i64
-  (fxor (u16-le b off) (fxshl (u16-le b (fx+ off 2)) 16)))
 
 ;; Overflow-safe non-negative 64-bit little-endian reader for Alien tagged fixnums.
 ;; Rejects hi >= 2^29 (including bits 61, 62, 63 set) so fxshl hi 32 can never wrap.
@@ -60,21 +44,8 @@
   (let ((v (rd-u64-nz b off)))
     (if (or (fx< v 0) (fx> v lim)) -1 v)))
 
-(def- read-cstr-end ((b str) (off i64) (lim i64)) -> i64
-  (if (or (fx>= off lim) (fx= (byte b off) 0)) off (read-cstr-end b (fx+ off 1) lim)))
-
-(def- read-cstr ((b str) (off i64) (lim i64)) -> str
-  (if (or (fx< off 0) (fx>= off lim)) "" (sub b off (read-cstr-end b off lim))))
-
-(def- strip-lead-us ((nm str)) -> str
-  (if (and (fx> (len nm) 0) (fx= (byte nm 0) 95)) (sub nm 1 (len nm)) nm))
-
 (def- w8c-sym-name? ((nm str)) -> bool
   (s/starts-with (strip-lead-us nm) "w8c_"))
-
-;; Builds a 1-byte string from integer byte value v.
-(def- b1 ((v i64)) -> str
-  (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (fxand v 255))))
 
 ;; Builds little-endian 2-byte / 4-byte strings for binary mutation self-tests.
 (def- enc-u16 ((v i64)) -> str
@@ -89,10 +60,6 @@
                        (fxand (fxshr v 8) 255))
                      (fxand (fxshr v 16) 255))
                    (fxand (fxshr v 24) 255))))
-
-;; Replaces slice [off..off+len(patch)) in binary string b.
-(def- patch-bytes ((b str) (off i64) (patch str)) -> str
-  (cat (sub b 0 off) patch (sub b (fx+ off (len patch)) (len b))))
 
 ;; =========================================================================
 ;; Pure-Alien Fail-Closed ELF64 ET_REL Verifier (returns (ok . nglob) or (err . msg))
@@ -581,9 +548,6 @@
          (symoff (u32-le b (fx+ sc 8))) (nsyms (u32-le b (fx+ sc 12)))
          (stroff (u32-le b (fx+ sc 16))) (strsz (u32-le b (fx+ sc 20))))
     (macho64-walk-und b symoff nsyms stroff (fx+ stroff strsz) 0 nil)))
-
-(def- syms-to-map ((xs (list str)) (m (map str bool))) -> (map str bool)
-  (if (null xs) m (syms-to-map (cdr xs) (put m (car xs) t))))
 
 (def- assert-all-present! ((label str) (want (list str)) (have (map str bool))) -> bool !io
   (if (null want) t

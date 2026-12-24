@@ -10,6 +10,7 @@
 (import ml.ann :as ann)
 (import ml.ann_rt :as art)
 (import ml_recsys_test_helpers :only (assert-eq assert-err-contains assert-ok cli-flag-or))
+(import ml_recsys_pure_helpers :only (count-f32-bit-diffs diff-f32-f64 diff-i64))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and data helpers
@@ -40,39 +41,21 @@
   (let (((o !i64-vec) (i64-vec-make n 0)))
     (ids-loop 0 n base o)))
 
-;; Counts positions where two i64-vecs differ.
-(def lab-diff-loop ((a i64-vec) (b i64-vec) (i i64) (n i64) (bad i64)) -> i64
-  (if (fx>= i n)
-    bad
-    (lab-diff-loop a b (fx+ i 1) n (if (fx= (i64-vec-ref a i) (i64-vec-ref b i)) bad (fx+ bad 1)))))
-
-;; Counts positions where daemon f32 distances differ from reference f64 distances (exact compare).
-(def dist-diff-loop ((a f32-vec) (b f64-vec) (i i64) (n i64) (bad i64)) -> i64
-  (if (fx>= i n)
-    bad
-    (dist-diff-loop a b (fx+ i 1) n (if (f64= (f32-vec-ref a i) (f64-vec-ref b i)) bad (fx+ bad 1)))))
-
 ;; Asserts a daemon (f32-vec . i64-vec) result equals a pure (f64-vec . i64-vec) reference bit-for-bit.
 (def assert-same-topk (name res ref cnt)
-  (let ((lb (lab-diff-loop (cdr res) (cdr ref) 0 cnt 0))
-        (db (dist-diff-loop (car res) (car ref) 0 cnt 0)))
+  (let ((lb (diff-i64 (cdr res) (cdr ref) 0 cnt 0))
+        (db (diff-f32-f64 (car res) (car ref) 0 cnt 0)))
     (if (and (fx= lb 0) (fx= db 0))
       t
       (error (cat "PARITY FAILED: " name " label-mismatches=" (str lb) " dist-mismatches=" (str db))))))
 
 ;; Asserts two daemon results are identical (labels and distances).
 (def assert-same-res (name a b cnt)
-  (let ((lb (lab-diff-loop (cdr a) (cdr b) 0 cnt 0))
-        (db (f32-diff-loop (car a) (car b) 0 cnt 0)))
+  (let ((lb (diff-i64 (cdr a) (cdr b) 0 cnt 0))
+        (db (count-f32-bit-diffs (car a) (car b) 0 cnt 0)))
     (if (and (fx= lb 0) (fx= db 0))
       t
       (error (cat "RESULT MISMATCH: " name " labels=" (str lb) " dists=" (str db))))))
-
-;; Counts differing f32 lanes (f64= treats +0 and -0 as equal; NaN never appears in results).
-(def f32-diff-loop ((a f32-vec) (b f32-vec) (i i64) (n i64) (bad i64)) -> i64
-  (if (fx>= i n)
-    bad
-    (f32-diff-loop a b (fx+ i 1) n (if (f64= (f32-vec-ref a i) (f32-vec-ref b i)) bad (fx+ bad 1)))))
 
 ;; Returns t when every label of the result row set is allowed by pred-ids membership (or -1 padding).
 (def labels-in-set-loop ((labs i64-vec) (i i64) (n i64) (allowed (list i64))) -> bool

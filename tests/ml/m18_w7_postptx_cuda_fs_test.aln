@@ -18,6 +18,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime_build :as rb)
+(import ml_root_pure_helpers :only (patch-bytes rd-u16 rd-u32))
 
 (def- chk! ((msg str) (ok bool)) -> bool (!io)
   (if ok t (error (cat "FAIL: " msg))))
@@ -37,15 +38,6 @@
   (let* ((r (sh/exec-cmd (list "uname" "-m") ""))
          (m (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
     (or (equal m "arm64") (equal m "aarch64"))))
-
-(def- rd-u16 ((b str) (off i64)) -> i64
-  (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
-
-(def- rd-u32 ((b str) (off i64)) -> i64
-  (fxor (byte b off)
-        (fxor (fxshl (byte b (fx+ off 1)) 8)
-              (fxor (fxshl (byte b (fx+ off 2)) 16)
-                    (fxshl (byte b (fx+ off 3)) 24)))))
 
 (def- rd-u64-nz ((b str) (off i64)) -> bool
   (or (not (fx= (rd-u32 b off) 0)) (not (fx= (rd-u32 b (fx+ off 4)) 0))))
@@ -69,9 +61,6 @@
 
 (def- wr-u64-lohi ((lo i64) (hi i64)) -> str
   (cat (bytes-u32 lo) (bytes-u32 hi)))
-
-(def- patch-bytes ((b str) (off i64) (rep str)) -> str
-  (cat (sub b 0 off) rep (sub b (fx+ off (len rep)) (len b))))
 
 ;; Builds one freestanding W7 leaf object into out with build_fs_leaf_obj.aln.
 (def- build-leaf! ((src str) (out str) (extra (list str))) -> bool (!io !fs-ro !exec)

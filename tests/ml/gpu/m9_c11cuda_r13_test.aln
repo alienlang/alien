@@ -37,6 +37,8 @@
 (import ml.gpu_ir :as ir)
 (import ml.cuda_ops :as cops)
 (import ml.ptx_emit :as ptx)
+(import ml_gpu_test_helpers :only (assert-eq))
+(import ml_gpu_pure_helpers :only (f32-vec->list-loop f64-sum-l))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions, packing, and transfer helpers
@@ -45,12 +47,6 @@
 ;; Raises a descriptive error unless cond-val is truthy.
 (def- assert-true ((name str) (cond-val any)) -> bool
   (if cond-val t (error (cat "ASSERTION FAILED (expected true): " name))))
-
-;; Raises unless expected and actual are structurally equal.
-(def- assert-eq ((name str) (expected any) (actual any)) -> bool
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " got " (format-sexp actual)))))
 
 ;; Unwraps (ok . val) or raises.
 (def- assert-ok ((name str) (res any)) -> any
@@ -105,10 +101,6 @@
 ;; Uploads integers as an i32 tensor handle.
 (def- up-i32 ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
   (assert-ok "upload i32" (rt/rt-upload-bytes sess 'i32 (length xs) (pack-i32-loop xs nil))))
-
-;; Converts an f32-vec into a list of f64 values.
-(def- f32-vec->list-loop ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
-  (if (fx< i 0) acc (f32-vec->list-loop v (fx- i 1) (cons (f32-vec-ref v i) acc))))
 
 ;; Downloads an f32 handle as a list.
 (def- dl-f32 ((sess rt/RtSession) (h i64)) -> (list f64) (!io !fs-ro !net !try)
@@ -310,10 +302,6 @@
     (reverse acc)
     (pa-weights (cdr ss) mx (cons (if (num/f64-inf-p (car ss)) 0.0 (mp/exp (f64- (car ss) mx))) acc))))
 
-;; Sums a list of f64 values.
-(def- sum-f64 ((xs (list f64)) (acc f64)) -> f64
-  (if (null xs) acc (sum-f64 (cdr xs) (f64+ acc (car xs)))))
-
 ;; Weighted value sum for output dim j.
 (def- pa-wsum ((ws (list f64)) (b i64) (p i64) (kvh i64) (j i64) (acc f64)) -> f64
   (if (null ws) acc (pa-wsum (cdr ws) b (fx+ p 1) kvh j (f64+ acc (f64* (car ws) (pa-v b p kvh j))))))
@@ -331,7 +319,7 @@
       ((not (num/f64-finite-p mx)) (append (repeat-list (num/f64-nan) d nil) acc))
       (t
        (let ((ws (pa-weights ss mx nil)))
-         (pa-out-dims ws (sum-f64 ws 0.0) b kvh 0 d acc))))))
+         (pa-out-dims ws (f64-sum-l ws 0.0) b kvh 0 d acc))))))
 
 ;; Appends expected rows for every head of one query token (reversed per element).
 (def- pa-expect-heads ((scs (list any)) (b i64) (tq i64) (qh i64) (nh i64) (nkv i64) (d i64) (scale f64) (acc (list f64))) -> (list f64)

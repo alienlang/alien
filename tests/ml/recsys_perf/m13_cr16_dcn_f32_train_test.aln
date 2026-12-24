@@ -29,6 +29,9 @@
 (import ml.exec_rt :as xr)
 (import ml.math_pure :as mp)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_math_pure_helpers :only (bce64-loop))
+(import ml_recsys_perf_pure_helpers :only (abs64 dot64 max64))
+(import ml_recsys_perf_str_pure_helpers :only (count-prefix))
 
 ;; Asserts cond, aborting with msg on failure.
 (def- check ((msg str) (ok bool)) -> bool
@@ -37,10 +40,6 @@
 ;; Unwraps (ok . v) or aborts with who.
 (def- ok ((who str) (r (pair sym any))) -> any
   (if (eq (car r) 'ok) (cdr r) (error (cat "m13_cr16_dcn_f32_train_test: " who ": " (format-sexp r)))))
-
-;; Counts lines starting with pre.
-(def- count-prefix ((ls (list str)) (pre str) (acc i64)) -> i64
-  (if (null ls) acc (count-prefix (cdr ls) pre (if (s/starts-with (car ls) pre) (fx+ acc 1) acc))))
 
 ;; Counts non-overlapping occurrences of needle in text.
 (def- count-sub ((text str) (needle str) (pos i64) (acc i64)) -> i64
@@ -224,10 +223,6 @@
 ;; Gate 2: float64 host reference & live CUDA strict-FP32 parity / determinism
 ;; ---------------------------------------------------------------------------
 
-;; |x| and max(a, b) in f64.
-(def- abs64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
-(def- max64 ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
-
 ;; Deterministic seeded random f32-vec in [-sc, sc].
 (def- rnd-fill ((v !f32-vec) (i i64) (n i64) (s i64) (sc f64)) -> f32-vec
   (if (fx>= i n) v
@@ -265,17 +260,13 @@
     ((fx>= c cols) (transpose-f32 src dst rows cols (fx+ r 1) 0))
     (t (transpose-f32 src (put dst (fx+ (fx* c rows) r) (at src (fx+ (fx* r cols) c))) rows cols r (fx+ c 1)))))
 
-;; Inner dot product for f64 matmul.
-(def- mm-dot ((a f64-vec) (b f64-vec) (ai i64) (as i64) (bi i64) (bs i64) (k i64) (acc f64)) -> f64
-  (if (fx<= k 0) acc (mm-dot a b (fx+ ai as) as (fx+ bi bs) bs (fx- k 1) (f64+ acc (f64* (at a ai) (at b bi))))))
-
 ;; Strided f64 matmul C[m, n] = A[m, k] @ B[k, n].
 (def- mm64-loop ((a f64-vec) (b f64-vec) (c !f64-vec) (m i64) (n i64) (k i64) (ar i64) (ak i64) (bk i64) (bc i64)
                  (i i64) (j i64)) -> f64-vec
   (cond
     ((fx>= i m) c)
     ((fx>= j n) (mm64-loop a b c m n k ar ak bk bc (fx+ i 1) 0))
-    (t (let ((v (mm-dot a b (fx* i ar) ak (fx* j bc) bk k 0.0)))
+    (t (let ((v (dot64 a b (fx* i ar) ak (fx* j bc) bk k 0.0)))
          (mm64-loop a b (put c (fx+ (fx* i n) j) v) m n k ar ak bk bc i (fx+ j 1))))))
 
 ;; f64 matmul wrapper.
@@ -313,15 +304,6 @@
     (cons x acc)
     (let ((y (mm64 x (car ws) m n n n 1 1 n)))
       (fwd64 x0 (ew64 x0 y (car bs) x n 'dcn) (cdr ws) (cdr bs) m n (cons x acc)))))
-
-;; BCE-with-logits in f64: returns (loss . dz).
-(def- bce64-loop ((z f64-vec) (y f64-vec) (dz !f64-vec) (i i64) (acc f64)) -> (pair f64 f64-vec)
-  (let ((n (f64 (len z))))
-    (if (fx>= i (len z))
-      (cons (f64/ acc n) dz)
-      (let* ((zv (at z i)) (yv (at y i)) (sg (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 zv)))))
-             (l (f64+ (f64- (max64 zv 0.0) (f64* zv yv)) (mp/log (f64+ 1.0 (mp/exp (f64- 0.0 (abs64 zv))))))))
-        (bce64-loop z y (put dz i (f64/ (f64- sg yv) n)) (fx+ i 1) (f64+ acc l))))))
 
 ;; Backward cross layers in f64; returns (dW_0 db_0 .. dW_{L-1} db_{L-1}).
 (def- bwd64 ((x0 f64-vec) (xs (list f64-vec)) (wsr (list f64-vec)) (g f64-vec) (m i64) (n i64) (acc (list f64-vec)))

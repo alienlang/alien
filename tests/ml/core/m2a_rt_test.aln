@@ -14,16 +14,12 @@
 (import ml.kernels :as kern)
 (import ml.cpu_emit :as cemit)
 (import ml.runtime :as rt)
+(import ml_core_test_helpers :only (assert-true))
+(import ml_core_pure_helpers :only (list->f32-vec))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion, conversion, and info-parsing helpers
 ;; ---------------------------------------------------------------------------
-
-;; Assert that cond-val is truthy, raising a descriptive error otherwise.
-(def assert-true (name cond-val)
-  (if cond-val
-    t
-    (error (cat "ASSERTION FAILED (expected true): " name))))
 
 ;; Assert that expected equals actual structurally, raising a formatted error otherwise.
 (def assert-eq (name expected actual)
@@ -117,17 +113,6 @@
     ((null xs) nil)
     ((pairp xs) xs)
     (t (vec-to-int-list-loop xs 0 (len xs) nil))))
-
-;; Convert a list of f64 values into an f32-vec.
-(def list->f32-vec-loop ((xs (list f64)) (out !f32-vec) (i i64)) -> f32-vec
-  (if (null xs)
-    out
-    (let (((out1 !f32-vec) (put out i (car xs))))
-      (list->f32-vec-loop (cdr xs) out1 (fx+ i 1)))))
-
-(def list->f32-vec ((xs (list f64))) -> f32-vec
-  (let (((out !f32-vec) (f32-vec-make (len xs) 0.0)))
-    (list->f32-vec-loop xs out 0)))
 
 ;; Convert a list of f64 values into an f64-vec.
 (def list->f64-vec ((xs (list f64))) -> f64-vec

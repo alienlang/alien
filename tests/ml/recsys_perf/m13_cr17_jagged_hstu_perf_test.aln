@@ -13,7 +13,6 @@
 
 (import str :as s)
 (import sh :as sh)
-(import ml.math_pure :as mp)
 (import ml.runtime :as rt)
 (import ml.cuda_graph :as cg)
 (import ml.cuda_jagged_attn :as ja)
@@ -21,6 +20,9 @@
 (import ml.cuda_jagged_hstu_gate :as hg)
 (import ml.plan_jagged_wire :as pw)
 (import ml.cuda_jagged_plan :as jp)
+(import ml_common_helpers :only (lcg))
+(import ml_recsys_perf_math_pure_helpers :only (silu64))
+(import ml_recsys_perf_pure_helpers :only (max-rel-n))
 
 ;; ---------------------------------------------------------------------------
 ;; Shared assertions, RNG, upload/download, and PTX helpers
@@ -33,10 +35,6 @@
 ;; Unwraps (ok . v) or aborts with ctx.
 (def- ok ((ctx str) (r (pair sym any))) -> any (!io)
   (if (eq (car r) 'ok) (cdr r) (error (cat "m13_cr17_jagged_hstu_perf_test " ctx ": " (str (cdr r))))))
-
-;; Deterministic LCG step.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
 
 ;; Fills an f32-vec with deterministic pseudo-random values in (base - scale, base + scale).
 (def- rnd-fill! ((v !f32-vec) (i i64) (n i64) (st i64) (base f64) (scale f64)) -> !f32-vec
@@ -76,15 +74,6 @@
 ;; Loads a raw PTX kernel into sess via shared ml.cuda_jagged_plan/jagged-ensure-ptx-kernel!.
 (def- load-ptx! ((sess rt/RtSession) (name str) (ptx str) (bx i64)) -> i64 (!io !fs !net !try)
   (car (ok (cat "load " name) (jp/jagged-ensure-ptx-kernel! sess nil name ptx bx))))
-
-;; Largest relative error |a[i] - b[i]| / max(1, |b[i]|) over [0, n); 1e30 on NaN.
-(def- max-rel ((a f32-vec) (b f32-vec) (n i64) (i i64) (m f64)) -> f64
-  (if (fx>= i n) m
-    (let* ((x (f64 (at a i))) (y (f64 (at b i))) (d (f64- x y))
-           (ad (if (f64< d 0.0) (f64- 0.0 d) d))
-           (ay (if (f64< y 0.0) (f64- 0.0 y) y))
-           (r (f64/ ad (if (f64> ay 1.0) ay 1.0))))
-      (max-rel a b n (fx+ i 1) (if (or (f64> r m) (not (f64= r r))) (if (f64= r r) r 1.0e30) m)))))
 
 ;; True when two f32-vecs are bit-identical over [0, n).
 (def- vec-exact-p ((a f32-vec) (b f32-vec) (n i64) (i i64)) -> bool
@@ -186,10 +175,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Independent Pure-Alien CPU FP64 Reference (Gate-LN & Full HSTU Layer)
 ;; ---------------------------------------------------------------------------
-
-;; FP64 SiLU(x) = x / (1 + exp(-x)).
-(def- silu64 ((x f64)) -> f64
-  (f64/ x (f64+ 1.0 (mp/exp (f64- 0.0 x)))))
 
 ;; Row sum of x[base .. base+cols-1] in FP64.
 (def- row-sum ((x f32-vec) (base i64) (c i64) (cols i64) (acc f64)) -> f64
@@ -325,7 +310,7 @@
          (got (dn! gpu dt hy))
          (ref (gate-ref-rows! vx vu vg vb has-gb has-gb 0 rows cols u-stride u-off 1.0e-5
                               (f32-vec-make (fx* rows cols) 0.0)))
-         (err (max-rel got ref (fx* rows cols) 0 0.0))
+         (err (max-rel-n got ref (fx* rows cols) 0 0.0))
          (lab (cat "gate " (str dt) " rows=" (str rows) " cols=" (str cols) " uoff=" (str u-off))))
     (check (cat lab " err=" (str err)) (f64< err (tol-dt dt)))
     (free-all! gpu (list hx hu hg-h hb-h hy))
@@ -357,7 +342,7 @@
          (_r (ok "run ref" (jp/jagged-hstu-stack-run! gpu st t 1)))
          (got (dn! gpu dt (jp/jaggedhstustack-x-out st)))
          (ref (hstu-layer-cpu-ref vx lens tl h d ms causal vwq vbq vgam vbet vwo vbo has-b has-gb 1.0e-5))
-         (err (max-rel got ref (fx* tl dm) 0 0.0))
+         (err (max-rel-n got ref (fx* tl dm) 0 0.0))
          (lab (cat "hstu-ref " (str dt) " H=" (str h) " causal=" (if causal "1" "0") " b=" (if has-b "1" "0"))))
     (check (cat lab " err=" (str err)) (f64< err (tol-dt dt)))
     (ok "free st" (jp/jagged-hstu-stack-free! gpu st))
@@ -383,7 +368,7 @@
          (got (dn! gpu dt ho))
          (ref (attn-ref-seqs! vqkvu lens 0 h d dm causal (ja/ja-hstu-alpha d) (ja/ja-hstu-inv-n ms)
                               (f32-vec-make (fx* tl dm) 0.0)))
-         (err (max-rel got ref (fx* tl dm) 0 0.0))
+         (err (max-rel-n got ref (fx* tl dm) 0 0.0))
          (lab (cat "attn-multiq " (str dt) " ms=" (str ms) " causal=" (if causal "1" "0"))))
     (check (cat lab " err=" (str err)) (f64< err (tol-dt dt)))
     (free-all! gpu (list hq hcu ho))

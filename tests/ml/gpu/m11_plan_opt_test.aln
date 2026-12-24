@@ -20,6 +20,7 @@
 (import ml.recsys :as rec)
 (import ml.recsys_models :as rm)
 (import ml_gpu_test_helpers :only (abs-f64))
+(import ml_gpu_pure_helpers :only (const-list prod-i64))
 
 ;; ---------------------------------------------------------------------------
 ;; Test assertion helpers
@@ -589,14 +590,10 @@
 ;; T5: Fused LayerNorm Forward & Backward (ops/t-layer-norm + VJP + plan)
 ;; ---------------------------------------------------------------------------
 
-;; Computes the product of dimensions in a shape list.
-(def- shape-prod ((xs (list i64)) (acc i64)) -> i64
-  (if (null xs) acc (shape-prod (cdr xs) (fx* acc (car xs)))))
-
 ;; Verifies fused LayerNorm fwd+bwd matches composed ops/t-layernorm within 1e-6 relative.
 (def- check-layernorm-case! ((sess rt/RtSession) (label str) (shape (list i64))
                              (d i64) (use-bias bool) (eps f64) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((numel (shape-prod shape 1))
+  (let* ((numel (prod-i64 shape 1))
          (x-t (assert-ok "ln-x" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list shape (gen-f32-list numel seed 2.0)))))
          (w-t (assert-ok "ln-w" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list (list d) (gen-f32-list d (fx+ seed 3) 1.0)))))
          (b-t (if use-bias
@@ -769,18 +766,12 @@
 ;; T6: Direct EW_CHAIN 0-ULP bit-identity + fail-closed checks
 ;; ---------------------------------------------------------------------------
 
-;; Generates a constant list of n copies of val.
-(def- const-f64-list-loop ((n i64) (val f64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0)
-    acc
-    (const-f64-list-loop (fx- n 1) val (cons val acc))))
-
 ;; Verifies LAYERNORM_FWD and LAYERNORM_BWD on a constant row of length d yield exact 0.0 y and dw.
 (def- check-ln-const-row! ((sess rt/RtSession) (label str) (val f64) (d i64)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((cx (upload-f32! sess (const-f64-list-loop d val nil)))
-         (cw (upload-f32! sess (const-f64-list-loop d 1.0 nil)))
+  (let* ((cx (upload-f32! sess (const-list d val nil)))
+         (cw (upload-f32! sess (const-list d 1.0 nil)))
          (cdy (upload-f32! sess (gen-f32-list d 819 1.0)))
-         (zeros (const-f64-list-loop d 0.0 nil))
+         (zeros (const-list d 0.0 nil))
          (cy (assert-ok (cat label "-fwd") (popt/rt-layernorm-fwd! sess cx cw 0 1 d 1e-5)))
          (cyv (download-f32! sess cy d))
          (_ (assert-allclose (cat label "-y-zero") cyv zeros 0.0 0.0))

@@ -21,6 +21,8 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_math_pure_helpers :only (rel-l2-f64))
+(import ml_recsys_perf_pure_helpers :only (f64-abs p-refs ref-dot))
 
 ;; Aborts the test with a descriptive message when pass is nil.
 (def- check ((label str) (pass bool)) -> bool
@@ -50,17 +52,6 @@
            (w (f64+ 0.5 (f64/ (f64 nx) 2147483647.0)))
            ((v1 !f32-vec) (put v i w)))
       (gen-tw v1 (fx+ i 1) n nx))))
-
-;; Positive f64 square root via ml.math_pure/rsqrt.
-(def- my-sqrt ((x f64)) -> f64
-  (if (not (f64> x 0.0)) 0.0 (f64/ 1.0 (mp/rsqrt x))))
-
-;; Relative L2 error between f32-vec a and f64-vec ref over [0, n).
-(def- rel-l2 ((a f32-vec) (ref f64-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
-  (if (fx>= i n)
-    (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
-    (let* ((rv (at ref i)) (diff (f64- (at a i) rv)))
-      (rel-l2 a ref (fx+ i 1) n (f64+ d2 (f64* diff diff)) (f64+ r2 (f64* rv rv))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: Pure --caps none, fail-closed validation, and ptxas -v audit
@@ -222,11 +213,6 @@
     (let* ((s (ref-dot a (fx* i k) b (fx* j k) 0 k 0.0))
            ((c1 !f64-vec) (put c (fx+ (fx* i n) j) s)))
       (ref-gemm-nt-j a b c1 i (fx+ j 1) n k))))
-
-;; Dot product of a[ao..ao+k) and b[bo..bo+k) in f64.
-(def- ref-dot ((a f64-vec) (ao i64) (b f64-vec) (bo i64) (p i64) (k i64) (acc f64)) -> f64
-  (if (fx>= p k) acc
-    (ref-dot a ao b bo (fx+ p 1) k (f64+ acc (f64* (at a (fx+ ao p)) (at b (fx+ bo p)))))))
 
 ;; Converts f32-vec to f64-vec.
 (def- to-f64 ((v f32-vec)) -> f64-vec
@@ -407,14 +393,10 @@
   (let ((v (s/parse-int-strict (map-get-or (ok "rt-info" (rt/rt-info sess)) "active_handles" "-1"))))
     (if (null v) -1 v)))
 
-;; Builds p:0..p:(n-1) input ref map for keys ks.
-(def- make-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
-  (if (null ks) acc (make-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
-
 ;; Compiles an inference MmoePleHandle on sess.
 (def- compile-infer! ((sess rt/RtSession) (c ple/MmoePleCfg)) -> ple/MmoePleHandle (!io !fs !net !try)
   (let* ((ks (ple/mmoe-ple-input-keys))
-         (refs (make-refs ks 0 (map))))
+         (refs (p-refs ks 0 (map))))
     (ok "compile-infer"
         (ple/mmoe-ple-plan-compile!
           (lambda ((nm str) (ptx str) (th i64)) (mh/load-ptx-blob! sess nm ptx th))
@@ -424,7 +406,7 @@
 ;; Compiles a training MmoePleHandle on sess.
 (def- compile-train! ((sess rt/RtSession) (c ple/MmoePleCfg)) -> ple/MmoePleHandle (!io !fs !net !try)
   (let* ((ks (ple/mmoe-ple-train-input-keys))
-         (refs (make-refs ks 0 (map))))
+         (refs (p-refs ks 0 (map))))
     (ok "compile-train"
         (ple/mmoe-ple-train-plan-compile!
           (lambda ((nm str) (ptx str) (th i64)) (mh/load-ptx-blob! sess nm ptx th))
@@ -444,9 +426,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Gate 2a: FP64 parity (MMoE & PLE, infer & train, BCE & MSE, NaN/-Inf edge)
 ;; ---------------------------------------------------------------------------
-
-;; Absolute value of f64.
-(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Copies f64-vec into a fresh mutable f64-vec with element idx bumped by delta.
 (def- bump-f64 ((v f64-vec) (idx i64) (delta f64)) -> f64-vec
@@ -556,9 +535,9 @@
          (fwd (ref-forward c (to-f64 vx) (to-f64 vwe) (to-f64 vwg) (to-f64 vwt0) (to-f64 vwt1)))
          (ref-loss (car (ref-mt-loss lk (at fwd 0) (to-f64 vtgt) (to-f64 vtw) tt bb)))
          (tol (if (eq dt 'f32) 1.0e-4 3.0e-2))
-         (e-log (rel-l2 gi-log (at fwd 0) 0 (fx* tt bb) 0.0 0.0))
-         (e-pr (rel-l2 gi-pr (at fwd 1) 0 (fx* (fx* bb tt) ek) 0.0 0.0))
-         (e-ym (rel-l2 gi-ym (at fwd 2) 0 (fx* (fx* tt bb) dd) 0.0 0.0))
+         (e-log (rel-l2-f64 gi-log (at fwd 0) 0 (fx* tt bb) 0.0 0.0))
+         (e-pr (rel-l2-f64 gi-pr (at fwd 1) 0 (fx* (fx* bb tt) ek) 0.0 0.0))
+         (e-ym (rel-l2-f64 gi-ym (at fwd 2) 0 (fx* (fx* tt bb) dd) 0.0 0.0))
          (e-ls (f64/ (f64-abs (f64- (at gt-loss 0) ref-loss))
                      (f64+ 1.0e-6 (f64-abs ref-loss)))))
     (check (cat tag " logits relL2=" (str e-log)) (f64< e-log tol))
@@ -677,7 +656,7 @@
          (gd (download-dt! sess hdl 'f32 n))
          (ref (ref-mt-loss 'bce (to-f64 vlog) (to-f64 vtgt) (to-f64 vtw) tt bb))
          (e-ls (f64/ (f64-abs (f64- (at gl 0) (car ref))) (f64+ 1.0e-6 (f64-abs (car ref)))))
-         (e-dl (rel-l2 gd (cdr ref) 0 n 0.0 0.0)))
+         (e-dl (rel-l2-f64 gd (cdr ref) 0 n 0.0 0.0)))
     (free-all! sess outs)
     (ok "pfree" (rt/rt-plan-free sess pid))
     (free-all! sess (list hlog htgt htw hdl hpart hloss))

@@ -20,6 +20,7 @@
 (import ml_gpu_test_helpers :only (assert-contains assert-ok assert-true get-out-buf list-to-pvec pvec-fill-n pvec-to-list-all run-nvdisasm-one))
 (import ml_gpu_gir_helpers :only (parse-and-verify))
 (import ml_gpu_ptx_helpers :only (emit-pair-spec))
+(import ml_gpu_pure_helpers :only (list->f32-vec))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and collection helpers
@@ -627,18 +628,6 @@
       env-bin
       (let ((r (rt/rt-build-daemon "." nil)))
         (if (eq (car r) 'ok) (cdr r) (error (cat "rt-build-daemon failed: " (str (cdr r)))))))))
-
-;; Convert a list of f64 values into an f32-vec.
-(def list->f32-vec-loop ((xs (list f64)) (out !f32-vec) (i i64)) -> f32-vec
-  (if (null xs)
-    out
-    (let (((out1 !f32-vec) (put out i (car xs))))
-      (list->f32-vec-loop (cdr xs) out1 (fx+ i 1)))))
-
-;; Convert a list of f64 values into an f32-vec.
-(def list->f32-vec ((xs (list f64))) -> f32-vec
-  (let (((out !f32-vec) (f32-vec-make (len xs) 0.0)))
-    (list->f32-vec-loop xs out 0)))
 
 ;; Upload an f32 list into an alien-ml-rt session, returning (ok . handle).
 (def upload-f32 (sess xs) (!io !fs !net !try)

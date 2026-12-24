@@ -23,6 +23,8 @@
 (import ml.cabi_harness :as ch)
 (import ml.runtime_build :as rb)
 (import ml_root_test_helpers :only (resolve-eff-cf x86-64-host?))
+(import ml_root_pure_helpers :only (tsan-supp-src))
+(import ml_root_str_pure_helpers :only (has-ws?))
 
 ;; Shim header: includes alien_ml_rt_lib.c in whitebox-only mode, pins ABI facts, and defines the bridge table macros.
 (def- shim-head-src () -> str
@@ -726,16 +728,9 @@
           "   fun:allocate_dtv" "   ..." "   fun:pthread_create*" "   fun:rt_pal_spawn_thread" "}" "")
     "\n"))
 
-;; TSan suppression file body: thread-leak reports whose creation stack contains the Alien actor spawn symbol.
-(def- tsan-supp-src () -> str "thread:rt_pal_spawn_thread\n")
-
 ;; Names of the generated suppression files (written into the whitespace-free private fixture dir).
 (def- valgrind-supp-path ((fix-dir str)) -> str (sh/path-join fix-dir "m20_actor_tls.supp"))
 (def- tsan-supp-path ((fix-dir str)) -> str (sh/path-join fix-dir "m20_actor_threads.tsan.supp"))
-
-;; Returns true when the host path contains ASCII whitespace (RPC checkpoint paths must be whitespace-free).
-(def- has-ws? ((sv str)) -> bool
-  (or (s/contains sv " ") (s/contains sv "\t") (s/contains sv "\n") (s/contains sv "\r")))
 
 ;; Resolves optional M20_TIMEOUT_SEC (positive integer); defaults to 300s (normal) or 900s (Valgrind).
 (def- resolve-timeout-sec ((want-vg bool)) -> i64 !exec

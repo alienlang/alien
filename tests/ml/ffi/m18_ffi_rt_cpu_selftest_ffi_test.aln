@@ -8,6 +8,8 @@
 (import str :as s)
 (import ml.cabi_harness :as ch)
 (import ml.runtime_build :as rb)
+(import ml_ffi_str_effect_helpers :only (x86-64-host?))
+(import ml_ffi_str_pure_helpers :only (has-ws?))
 
 ;; Minimal C11 shim: ABI _Static_asserts, O_NOFOLLOW/O_EXCL POSIX file I/O, mallopt hint, chdir, and procfs read.
 (def- rt-cpu-st-shim-src () -> str
@@ -75,15 +77,6 @@
       "  return (int64_t)off;"
       "}")
     "\n"))
-
-;; Returns true iff sv contains ASCII whitespace (disallowed in whitespace-delimited RPC paths).
-(def- has-ws? ((sv str)) -> bool
-  (or (s/contains sv " ") (s/contains sv "\t") (s/contains sv "\n") (s/contains sv "\r")))
-
-;; Returns true on x86_64 Linux hosts (used to disable AVX-512 when building standalone under Valgrind).
-(def- x86-64-host? () -> bool !exec
-  (let ((r (sh/exec-cmd (list "uname" "-m") "")))
-    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "x86_64"))))
 
 ;; Allocates a private whitespace-free fixture dir; if tmp contains whitespace, falls back to a private mktemp under /tmp.
 (def- make-fix-dir! ((tmp str)) -> (pair str bool) (!io !fs !exec)

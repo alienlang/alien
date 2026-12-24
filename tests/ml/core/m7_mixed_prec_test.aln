@@ -16,6 +16,7 @@
 (import ml.runtime_build :as rb)
 (import ml.exec_rt :as xrt)
 (import ml.mixed_precision :as mp)
+(import ml_core_pure_helpers :only (f32v->list))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and numeric reference helpers
@@ -39,16 +40,10 @@
     (cdr res)
     (error (cat "ASSERTION FAILED (" msg "): expected ok, got " (str res)))))
 
-;; Converts a flat numeric list or f32-vec to a list of f64 values.
-(def to-f64-list-loop ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
-  (if (fx< i 0)
-    acc
-    (to-f64-list-loop v (fx- i 1) (cons (f32-vec-ref v i) acc))))
-
 ;; Normalizes an f32-vec or list into a flat list of f64.
 (def to-f64-list ((xs any)) -> (list f64)
   (if (f32-vecp xs)
-    (to-f64-list-loop xs (fx- (f32-vec-len xs) 1) nil)
+    (f32v->list xs (fx- (f32-vec-len xs) 1) nil)
     xs))
 
 ;; Compares two f64 lists elementwise within rtol/atol tolerances.

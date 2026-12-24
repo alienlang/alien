@@ -12,6 +12,7 @@
 (import sh :as sh)
 (import str :as s)
 (import alien_serve_mock_libcuda :as mlc)
+(import ml_llm_test_helpers :only (count-sub))
 
 ;; Executes argv in the repo root with env, returning stdout; fails the suite with the full output otherwise.
 (def- run-ok! ((label str) (env (list (pair str str))) (argv (list str))) -> str (!io !exec)
@@ -19,11 +20,6 @@
     (if (fx= (at r 0) 0)
       (at r 1)
       (error (cat "alien_serve_host_test FAILED (" label ", rc=" (str (at r 0)) "):\n" (at r 1) "\n" (at r 2))))))
-
-;; Counts non-overlapping occurrences of sub in s starting at pos.
-(def- count-sub ((s str) (sub str) (pos i64) (acc i64)) -> i64
-  (let ((idx (string-find s sub pos)))
-    (if (fx< idx 0) acc (count-sub s sub (fx+ idx (len sub)) (fx+ acc 1)))))
 
 ;; The tool at env-k when it names an executable, else the repo build/ default, else the bare name on PATH.
 (def- tool ((env-k str) (dflt str) (name str)) -> str (!fs-ro !exec)

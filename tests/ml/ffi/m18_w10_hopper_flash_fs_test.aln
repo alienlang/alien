@@ -17,11 +17,8 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime_build :as rb)
-
-;; Resolves a repo-local tool under build/ or falls back to PATH.
-(def- find-tool ((name str)) -> str (!fs-ro !exec)
-  (let ((local (sh/path-join "build" name)))
-    (if (sh/exec-p local) local (or (sh/which name) name))))
+(import ml_ffi_test_helpers :only (find-tool))
+(import ml_ffi_pure_helpers :only (rd-cstr strip-us))
 
 ;; Asserts cond is true, raising a diagnostic error otherwise.
 (def- chk! ((msg str) (ok bool)) -> bool
@@ -74,16 +71,6 @@
 ;; Reads little-endian u64 from byte string b at offset off.
 (def- rd-u64 ((b str) (off i64)) -> i64
   (fxor (rd-u32 b off) (fxshl (rd-u32 b (fx+ off 4)) 32)))
-
-;; Reads NUL-terminated ASCII string from b starting at off, bounded by lim.
-(def- rd-cstr ((b str) (off i64) (lim i64) (cur i64)) -> str
-  (if (or (fx>= cur lim) (fx= (byte b cur) 0))
-    (sub b off cur)
-    (rd-cstr b off lim (fx+ cur 1))))
-
-;; Strips a single leading '_' from a Mach-O symbol name if present.
-(def- strip-us ((nm str)) -> str
-  (if (and (fx> (len nm) 0) (fx= (byte nm 0) 95)) (sub nm 1 (len nm)) nm))
 
 ;; Verifies every expected symbol name in xs is present in got.
 (def- chk-symset-loop ((tag str) (xs (list str)) (got (map str bool))) -> bool

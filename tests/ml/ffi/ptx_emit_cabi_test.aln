@@ -9,10 +9,8 @@
 (import ml.ptx_verify_isa :as isa)
 (import ml.ptx_emit_sm80 :as sm80)
 (import str :as s)
-
-;; Asserts cond is truthy, signalling error with msg on failure.
-(def- check! ((msg str) (ok bool)) -> bool !io
-  (if ok t (error (cat "FAIL: " msg))))
+(import ml_ffi_test_helpers :only (check!))
+(import ml_ffi_pure_helpers :only (count-sub-go))
 
 ;; Tests nested c-let shadowing inside c-if/c-for preserves outer variable physical register.
 (def- test-shadowing () -> bool !io
@@ -3481,11 +3479,6 @@
                  (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-cas-ty))) 'err)
                  (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-cas-sp))) 'err)))))
 
-;; Counts non-overlapping occurrences of pat inside s from pos.
-(def- count-sub-cabi ((s str) (pat str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find s pat pos)))
-    (if (fx< i 0) acc (count-sub-cabi s pat (fx+ i (len pat)) (fx+ acc 1)))))
-
 ;; Verifies match.any.sync.b32 lowering, hex/octal masks, 10-digit caps, and scope rules.
 (def- test-w5b-r2-match-guards () -> bool !io
   (let* ((h70 ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k()\n{\n")
@@ -3536,7 +3529,7 @@
                  (s/contains (cdr r-10dig-low) "and.b32 %r4294967294, %r0, 0xffffffff;")
                  (eq (car r-nest-low) 'ok)
                  (not (s/contains (cdr r-nest-low) "match.any.sync.b32"))
-                 (fx= (count-sub-cabi (cdr r-nest-low)
+                 (fx= (count-sub-go (cdr r-nest-low)
                                       "and.b32 %r0, %r1, 0xffffffff;" 0 0) 2)
                  (eq (car r-nest-keep) 'err)
                  (s/contains (str (cdr r-nest-keep)) "unexpected trailing line after '}'")

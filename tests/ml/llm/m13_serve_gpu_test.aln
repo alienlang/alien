@@ -41,6 +41,9 @@
 (import ml.runtime :as rt)
 (import ml.recsys_serve :as rs)
 (import ml.serve_gpu :as sg)
+(import ml_llm_test_helpers :only (f64-abs has-flag))
+(import ml_llm_pure_helpers :only (arg-after last-of))
+(import ml_llm_tensor_pure_helpers :only (flat-weights make-tables rand-tensor))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions
@@ -69,10 +72,6 @@
         (max-rel-loop (cdr a) (cdr b) (if (f64> r m) r m))
         1.0e30))))
 
-;; Absolute value.
-(def- f64-abs ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
-
 ;; Asserts two output lists agree within tol and prints the error.
 (def- check-close ((label str) (a (list f64)) (b (list f64)) (tol f64)) -> bool !io
   (let ((e (max-rel a b)))
@@ -80,44 +79,9 @@
       (progn (print (cat "  [PASS] " label " max-rel " (str e))) t)
       (error (cat "M13-SG parity " label ": max-rel " (str e) " >= " (str tol))))))
 
-;; Value after flag in argv, or "".
-(def- arg-after ((argv (list str)) (flag str)) -> str
-  (cond ((or (null argv) (null (cdr argv))) "") ((equal (car argv) flag) (car (cdr argv))) (t (arg-after (cdr argv) flag))))
-
-;; True when flag is present.
-(def- has-flag ((argv (list str)) (flag str)) -> bool
-  (cond ((null argv) nil) ((equal (car argv) flag) t) (t (has-flag (cdr argv) flag))))
-
 ;; ---------------------------------------------------------------------------
 ;; Deterministic fixtures
 ;; ---------------------------------------------------------------------------
-
-;; Deterministic f32 values in [-scale, scale) from a 31-bit LCG.
-(def- lcg-list ((n i64) (state i64) (scale f64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0)
-    (reverse acc)
-    (let* ((s2 (fxmod (fx+ (fx* state 1103515245) 12345) 2147483648))
-           (u (f64/ (f64 s2) 2147483648.0)))
-      (lcg-list (fx- n 1) s2 scale (cons (f64* scale (f64- (f64* 2.0 u) 1.0)) acc)))))
-
-;; Deterministic f32 tensor of a 1-D or 2-D shape.
-(def- rand-tensor ((shape (list i64)) (seed i64) (scale f64)) -> ten/Tensor
-  (ten/tensor-from-f32-list shape (lcg-list (fx* (car shape) (if (null (cdr shape)) 1 (car (cdr shape)))) (fx+ seed 7) scale nil)))
-
-;; Embedding tables name -> [rows, d].
-(def- make-tables ((names (list str)) (sizes (list i64)) (d i64) (seed i64) (acc (map str ten/Tensor)))
-  -> (map str ten/Tensor)
-  (if (null names)
-    acc
-    (make-tables (cdr names) (cdr sizes) d (fx+ seed 13) (put acc (car names) (rand-tensor (list (car sizes) d) seed 0.5)))))
-
-;; Prefixes every key of src with pfx into acc.
-(def- prefix-keys ((src (map str ten/Tensor)) (ks (list str)) (pfx str) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
-  (if (null ks) acc (prefix-keys src (cdr ks) pfx (put acc (cat pfx (car ks)) (get src (car ks))))))
-
-;; Flattens (tables, dense) into "sparse.<t>" / "dense.<k>" keys.
-(def- flat-weights ((tables (map str ten/Tensor)) (dense (map str ten/Tensor))) -> (map str ten/Tensor)
-  (prefix-keys dense (map-keys dense) "dense." (prefix-keys tables (map-keys tables) "sparse." (map))))
 
 ;; Test tables and sizes shared by every embedding ranker fixture.
 (def- tnames () -> (list str) (list "user" "item" "ctx"))
@@ -355,7 +319,7 @@
          (z (bytes-u64 0))
          (pk (sg/pack-hstu items 4 8 z))
          (seq (cdr pk))
-         (l (last-row (sg/hstu-last-rows items))))
+         (l (last-of (sg/hstu-last-rows items))))
     (check "token csr size" (fx= (len (car pk)) (fx* 8 (fx+ 33 32))))
     (check "seq offsets size 2B+1" (fx= (len seq) (fx* 8 9)))
     (check "seq offsets end at Lc" (fx= 32 (bytes-i64-at seq (fx* 8 8))))
@@ -364,10 +328,6 @@
     (check "tail sequences at most S tokens" (tail-ok-p seq 3 9 8))
     (print "  [PASS] jagged HSTU packing")
     t))
-
-;; Last element.
-(def- last-row ((xs (list i64))) -> i64
-  (if (null (cdr xs)) (car xs) (last-row (cdr xs))))
 
 ;; True when the i64 words [i, n) of s never decrease.
 (def- monotone-p ((s str) (i i64) (n i64)) -> bool
@@ -844,7 +804,6 @@
       (print (cat "  [SKIP] " tag " chunked table upload: the mock driver does not emulate CUDA_COPY_STRIDED_INTO_F32"))
       (check-chunked! tag dev dirs (list 'fp32 'bf16 'int8 'int4)))
     t))
-
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 4: live HTTP/1.1 server (binary built with --acr)

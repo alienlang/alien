@@ -11,15 +11,14 @@
 (import testkit :as tk)
 (import ml.bin_codec :as bc)
 (import ml.runtime_build :as rt-build)
+(import ml_ffi_test_helpers :only (count-occ))
+(import ml_ffi_effect_helpers :only (prepend-ld))
+(import ml_ffi_pure_helpers :only (c-flags c-libs f32-bits-to-f8 host-push-u32))
+(import ml_ffi_str_effect_helpers :only (relay run-step!))
 
 ;; Reports a failed check and aborts.
 (def- check! ((label str) (ok bool)) -> bool
   (if ok t (error (cat "m17_sm90a_wgmma_ffi_test: " label))))
-
-;; Counts non-overlapping occurrences of needle in hay at or after index i.
-(def- count-occ ((hay str) (needle str) (i i64) (acc i64)) -> i64
-  (let ((j (string-find hay needle i)))
-    (if (fx< j 0) acc (count-occ hay needle (fx+ j (len needle)) (fx+ acc 1)))))
 
 ;; True when the operand text ops occurs and every occurrence follows exactly the opcode op (any other opcode or
 ;; modifier on those operands, such as max.ftz.f32 or setp.ge.f32, fails the pin).
@@ -473,39 +472,6 @@
               (and (fx>= m80 0) (fx= (count-occ m8b "add.rn.f32 %tf4, %vf0, %tf3;" 0 0) 64))))
     (print "[PASS] PTX NaN/GELU/persistent-wrap/GQA8-LSE pins (max.NaN.f32, GELU -12 clamp, L_PERS_SETUP 2^31-1, GQA-8 LSE)")
     t))
-
-;; Prints each line of txt with prefix pfx.
-(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
-  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
-
-;; Relays non-empty output lines with prefix pfx.
-(def- relay ((pfx str) (txt str)) -> bool !io
-  (if (fx= (len txt) 0) t (relay-lines pfx (s/split-lines (s/rstrip-nl txt)))))
-
-;; Strict C11 warning and FP flags matching libalien_ml_rt.so builds.
-(def- c-flags () -> (list str)
-  (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
-
-;; Standard link libraries for libalien_ml_rt.so and C test binaries.
-(def- c-libs () -> (list str)
-  (list "-pthread" "-ldl" "-lm"))
-
-;; Prepends dir to LD_LIBRARY_PATH.
-(def- prepend-ld ((dir str)) -> str !exec
-  (let ((cur (sh/getenv "LD_LIBRARY_PATH")))
-    (if (and (stringp cur) (fx> (len cur) 0)) (cat dir ":" cur) dir)))
-
-;; Runs one command, prints [PASS]/[FAIL], relays output on failure or show-out.
-(def- run-step! ((label str) (argv (list str)) (env (list (pair str str))) (show-out bool)) -> bool (!io !exec)
-  (let* ((res (sh/exec-env env argv ""))
-         (ok (fx= (at res 0) 0)))
-    (print (cat (if ok "[PASS] " "[FAIL] ") label))
-    (if (or show-out (not ok))
-      (progn
-        (relay "  " (at res 1))
-        (relay "  [err] " (at res 2)))
-      nil)
-    ok))
 
 ;; Builds (or reuses via ALIEN_ML_RT_LIBDIR) libalien_ml_rt.so, mock_libcuda.so, and Pure-Alien m17_sm90a_wgmma_cabi_test.
 (def- build-c-artifacts! ((cc-cmd (list str)) (alien-bin str) (tmp str) (ptx-dir str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec !try)
@@ -2253,15 +2219,6 @@
   (let ((u16 (fx/ (bc/f32-to-bits v) 65536)))
     (strbuf-push-byte! (strbuf-push-byte! sb (fxand u16 255)) (fxand (fx/ u16 256) 255))))
 
-;; Helper implementing host push u32.
-(def- host-push-u32 ((sb !strbuf) (u i64)) -> !strbuf
-  (strbuf-push-byte!
-    (strbuf-push-byte!
-      (strbuf-push-byte!
-        (strbuf-push-byte! sb (fxand u 255)) (fxand (fx/ u 256) 255))
-      (fxand (fx/ u 65536) 255))
-    (fxand (fx/ u 16777216) 255)))
-
 ;; Helper implementing host read bf16.
 (def- host-read-bf16 ((bs str) (idx i64)) -> f64
   (let ((off (fx* idx 2)))
@@ -2345,10 +2302,6 @@
     (let ((v (odd-n-x-val (fxand i 31) (fxand (fx/ i 32) 7))))
       (build-ja-bf16-in-loop (host-push-bf16 sb v) (fx+ i 1)))))
 
-;; Integer power of two for exact pure-Alien IEEE RNE subnormal scaling.
-(def- host-pow2-int ((k i64) (acc i64)) -> i64
-  (if (fx<= k 0) acc (host-pow2-int (fx- k 1) (fx* acc 2))))
-
 ;; Floating-point power of two for exact pure-Alien FP8 decode reference.
 (def- host-pow2-f64 ((k i64) (acc f64)) -> f64
   (cond ((fx= k 0) acc) ((fx> k 0) (host-pow2-f64 (fx- k 1) (f64* acc 2.0))) (t (host-pow2-f64 (fx+ k 1) (f64* acc 0.5)))))
@@ -2380,58 +2333,10 @@
       (fxand (fx/ (fx+ u rb) 65536) 65535))))
 
 ;; Encodes IEEE f32 bit pattern u into exact IEEE RNE satfinite OFP8 E4M3FN byte (matching m16 oracle).
-(def- host-f32-bits-to-e4m3 ((u i64)) -> i64
-  (let* ((sign (fxand (fx/ u 16777216) 128))
-         (mag (fxand u 2147483647))
-         (e32 (fxand (fx/ mag 8388608) 255))
-         (frac (fxand mag 8388607)))
-    (cond
-      ((fx> mag 2139095040) (fx+ sign 127))
-      ((fx= mag 2139095040) (fx+ sign 126))
-      ((fx= mag 0) sign)
-      (t
-       (let ((exp (fx- e32 127)))
-         (cond
-           ((fx> exp 8) (fx+ sign 126))
-           ((fx< exp -10) sign)
-           ((fx>= exp -6)
-            (let* ((e0 (fx+ exp 7)) (m0 (fx/ frac 1048576)) (rem (fxand frac 1048575))
-                   (m1 (if (or (fx> rem 524288) (and (fx= rem 524288) (fx= (fxand m0 1) 1))) (fx+ m0 1) m0))
-                   (e1 (if (fx= m1 8) (fx+ e0 1) e0)) (m2 (if (fx= m1 8) 0 m1))
-                   (code (fx+ (fx* e1 8) m2)))
-              (fx+ sign (if (fx> code 126) 126 code))))
-           (t
-            (let* ((sig (fx+ 8388608 frac)) (div (host-pow2-int (fx+ 20 (fx- -6 exp)) 1))
-                   (half (fx/ div 2)) (m0 (fx/ sig div)) (rem (fxmod sig div))
-                   (m1 (if (or (fx> rem half) (and (fx= rem half) (fx= (fxand m0 1) 1))) (fx+ m0 1) m0)))
-              (fx+ sign (fxand m1 127))))))))))
+(def- host-f32-bits-to-e4m3 ((u i64)) -> i64 (f32-bits-to-f8 u 3 7 8 126 t))
 
 ;; Encodes IEEE f32 bit pattern u into exact IEEE RNE satfinite OFP8 E5M2 byte (matching m16 oracle).
-(def- host-f32-bits-to-e5m2 ((u i64)) -> i64
-  (let* ((sign (fxand (fx/ u 16777216) 128))
-         (mag (fxand u 2147483647))
-         (e32 (fxand (fx/ mag 8388608) 255))
-         (frac (fxand mag 8388607)))
-    (cond
-      ((fx> mag 2139095040) (fx+ sign 127))
-      ((fx= mag 2139095040) (fx+ sign 123))
-      ((fx= mag 0) sign)
-      (t
-       (let ((exp (fx- e32 127)))
-         (cond
-           ((fx> exp 15) (fx+ sign 123))
-           ((fx< exp -17) sign)
-           ((fx>= exp -14)
-            (let* ((e0 (fx+ exp 15)) (m0 (fx/ frac 2097152)) (rem (fxand frac 2097151))
-                   (m1 (if (or (fx> rem 1048576) (and (fx= rem 1048576) (fx= (fxand m0 1) 1))) (fx+ m0 1) m0))
-                   (e1 (if (fx= m1 4) (fx+ e0 1) e0)) (m2 (if (fx= m1 4) 0 m1))
-                   (code (fx+ (fx* e1 4) m2)))
-              (fx+ sign (if (fx> code 123) 123 code))))
-           (t
-            (let* ((sig (fx+ 8388608 frac)) (div (host-pow2-int (fx+ 21 (fx- -14 exp)) 1))
-                   (half (fx/ div 2)) (m0 (fx/ sig div)) (rem (fxmod sig div))
-                   (m1 (if (or (fx> rem half) (and (fx= rem half) (fx= (fxand m0 1) 1))) (fx+ m0 1) m0)))
-              (fx+ sign (fxand m1 127))))))))))
+(def- host-f32-bits-to-e5m2 ((u i64)) -> i64 (f32-bits-to-f8 u 2 15 15 123 t))
 
 ;; Deterministic diverse finite BF16 pattern for the 1,031-element 2B-unaligned FP8 quant/dequant fixture.
 (def- fp8-unaligned-bf16-u16 ((i i64)) -> i64

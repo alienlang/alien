@@ -39,6 +39,10 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_common_pure_helpers :only (gen-vec ids labels))
+(import ml_recsys_perf_pure_helpers :only (b01))
+(import ml_recsys_perf_str_pure_helpers :only (code-of first-line g-val median-us))
+(import ml_recsys_perf_tensor_pure_helpers :only (at-keys handles merge-into pick refs-of zip-into))
 
 ;; Fails the test with a descriptive message.
 (def- check ((label str) (pass bool)) -> bool
@@ -47,24 +51,6 @@
 ;; Unwraps (ok . v) or raises with the error payload.
 (def- ok ((label str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "m13_cr12_session_flash_test " label ": " (format-sexp r)))))
-
-;; Fills v[i..n) with values in (-scale, scale).
-(def- fill-vec! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
-  (if (fx>= i n) v
-    (let* ((nx (mh/lcg seed)) (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0)) ((v1 !f32-vec) (put v i (f64* scale u))))
-      (fill-vec! v1 (fx+ i 1) n nx scale))))
-
-;; n deterministic values in (-scale, scale).
-(def- gen-vec ((n i64) (seed i64) (scale f64)) -> f32-vec
-  (fill-vec! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 17)) scale))
-
-;; n item ids in [0, m).
-(def- ids ((x i64) (n i64) (m i64) (acc (list i64))) -> (list i64)
-  (if (fx<= n 0) acc (ids (mh/lcg x) (fx- n 1) m (cons (fxmod (fxshr x 5) m) acc))))
-
-;; n binary labels.
-(def- labels ((x i64) (n i64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (labels (mh/lcg x) (fx- n 1) (cons (if (fx= 0 (fxand (fxshr x 9) 1)) 0.0 1.0) acc))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: purity, fail-closed checks, plan rewrites, ptxas
@@ -77,14 +63,6 @@
        "  (let* ((a (fa/fa-ptx-module (list (fa/fa-fwd-ptx 'bf16 64 256 'ml nil) (fa/fa-bwd-ptx 'f32 33 64 'p t))))\n"
        "         (c (pf/make-sesscfg 'f16 t 8 16 64 50 4 32)) (k (pf/session-flash-kernels c)))\n"
        "    (if (and (fx> (len a) 1000) (fx> (length k) 5)) \"CR12_W1_CAPS_NONE_OK\" (error \"probe\"))))\n"))
-
-;; Source text without its comment lines.
-(def- code-of ((src str)) -> str
-  (string-join (code-lines (s/split-lines src) nil) "\n"))
-
-;; Tail of code-of.
-(def- code-lines ((ls (list str)) (acc (list str))) -> (list str)
-  (cond ((null ls) (reverse acc)) ((s/starts-with (s/trim (car ls)) ";") (code-lines (cdr ls) acc)) (t (code-lines (cdr ls) (cons (car ls) acc)))))
 
 ;; --caps none build of both modules (and zero !dyn in their code).
 (def- caps-none! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
@@ -358,14 +336,6 @@
 (def- klines ((e (list str))) -> (list str)
   (s/split-lines (string-join e "\n")))
 
-;; Value of operand x in guard state m: a register or special register (unset reads 0) or a decimal immediate.
-(def- gval ((m (map str i64)) (x str)) -> i64
-  (if (fx= (byte x 0) 37) (get-or m x 0) (s/parse-int-strict x)))
-
-;; 1 when b holds, else 0.
-(def- b01 ((b bool)) -> i64
-  (if b 1 0))
-
 ;; Guard state m after the instruction op with operands a (destination first), params read from env by name.
 (def- gstep ((m (map str i64)) (env (map str i64)) (op str) (a (list str))) -> (map str i64)
   (let* ((d (car a))
@@ -373,8 +343,8 @@
            (cond
              ((null (cdr a)) 0)
              ((s/starts-with (nth 1 a) "[") 0)
-             (t (gval m (nth 1 a)))))
-         (x2 (if (fx< (length a) 3) 0 (gval m (nth 2 a)))))
+             (t (g-val m (nth 1 a)))))
+         (x2 (if (fx< (length a) 3) 0 (g-val m (nth 2 a)))))
     (cond
       ((or (equal op "ld.param.u64") (equal op "ld.param.u32"))
        (let ((p (sub (nth 1 a) 1 (fx- (len (nth 1 a)) 1))))
@@ -386,7 +356,7 @@
       ((equal op "add.u64") (put m d (fx+ x1 x2)))
       ((or (equal op "sub.u64") (equal op "sub.u32")) (put m d (fx- x1 x2)))
       ((equal op "max.u32") (put m d (if (fx> x1 x2) x1 x2)))
-      ((equal op "selp.b64") (put m d (if (fx= 1 (gval m (nth 3 a))) x1 x2)))
+      ((equal op "selp.b64") (put m d (if (fx= 1 (g-val m (nth 3 a))) x1 x2)))
       ((or (equal op "setp.ne.u32") (equal op "setp.ne.u64")) (put m d (b01 (not (fx= x1 x2)))))
       ((or (equal op "setp.eq.u32") (equal op "setp.eq.u64")) (put m d (b01 (fx= x1 x2))))
       ((equal op "setp.lt.u64") (put m d (b01 (fx< x1 x2))))
@@ -552,14 +522,6 @@
        (check (cat nm " " u " + 1 takes the scalar path") (eq 'scalar (funcall run (put us u (fx+ 1 (get-or us u 0))) 3 (map) (map) th)))
        (fx+ 1 (fa-align-cases nm nil (cdr un) run us th))))
     (t 0)))
-
-;; Index of the first line of ls containing any of pats, or -1.
-(def- first-line ((ls (list str)) (pats (list str)) (i i64)) -> i64
-  (cond ((null ls) -1) ((any-sub (car ls) pats) i) (t (first-line (cdr ls) pats (fx+ i 1)))))
-
-;; True when s contains any of pats.
-(def- any-sub ((s str) (pats (list str))) -> bool
-  (cond ((null pats) nil) ((s/contains s (car pats)) t) (t (any-sub s (cdr pats)))))
 
 ;; True when no line of ls from the "Lfa_scalar:" label on is a vector global access or a cp.async copy (its empty
 ;; commit / wait groups stay).
@@ -1011,29 +973,9 @@
 (def- upload! ((sess rt/RtSession) (host (map str ten/Tensor)) (ks (list str)) (acc (map str ten/Tensor))) -> (map str ten/Tensor) (!io !fs !net !try)
   (if (null ks) acc (upload! sess host (cdr ks) (put acc (car ks) (ok (car ks) (xr/ml-upload-tensor! sess (get host (car ks))))))))
 
-;; Values of keys ks.
-(def- at-keys ((m (map str ten/Tensor)) (ks (list str))) -> (list ten/Tensor)
-  (if (null ks) nil (cons (get m (car ks)) (at-keys m (cdr ks)))))
-
-;; Puts ks[i] -> xs[i].
-(def- zip-into ((ks (list str)) (xs (list ten/Tensor)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
-  (if (null ks) acc (zip-into (cdr ks) (cdr xs) (put acc (car ks) (car xs)))))
-
-;; a with b's values at ks.
-(def- merge-into ((a (map str ten/Tensor)) (b (map str ten/Tensor)) (ks (list str))) -> (map str ten/Tensor)
-  (if (null ks) a (merge-into (put a (car ks) (get b (car ks))) b (cdr ks))))
-
-;; Sub-map at ks.
-(def- pick ((m (map str ten/Tensor)) (ks (list str)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
-  (if (null ks) acc (pick m (cdr ks) (put acc (car ks) (get m (car ks))))))
-
 ;; Realizes a lazy map into acc.
 (def- realize! ((sess rt/RtSession) (lazy (map str ten/Tensor)) (acc (map str ten/Tensor))) -> (map str ten/Tensor) (!io !fs !net !try)
   (let* ((ks (map-keys lazy)) (outs (ok "realize" (xr/ml-run! sess (at-keys lazy ks) nil)))) (zip-into ks outs acc)))
-
-;; Handles of tensors.
-(def- handles ((ts (list ten/Tensor))) -> (list i64)
-  (if (null ts) nil (cons (ten/tensor-rt-handle (car ts)) (handles (cdr ts)))))
 
 ;; Session parameters (f32 masters, the CR9 / CR11 model and data) and inputs on device.
 (def- session-data! ((sess rt/RtSession) (b i64) (sl i64) (v i64) (d i64) (fu i64) (hid i64)) -> (map str ten/Tensor) (!io !fs !net !try)
@@ -1078,10 +1020,6 @@
   (if (null ks) acc
     (load-all! sess (cdr ks) (put acc (pf/kspec-name (car ks)) (mh/load-ptx-i64! sess (pf/kspec-name (car ks)) (pf/kspec-ptx (car ks)) (pf/kspec-threads (car ks)))))))
 
-;; Handle refs of keys ks.
-(def- refs-of ((m (map str ten/Tensor)) (ks (list str)) (acc (map str str))) -> (map str str)
-  (if (null ks) acc (refs-of m (cdr ks) (put acc (car ks) (cat "h:" (str (ten/tensor-rt-handle (get m (car ks)))))))))
-
 ;; Device rel-l2 of a against b (both reduced on the GPU).
 (def- rel! ((sess rt/RtSession) (a ten/Tensor) (b ten/Tensor)) -> f64 (!io !fs !fs-ro !net !try)
   (let* ((af (ten/t-reshape (bl/t-to-f32 a) (list (ten/tensor-numel a)))) (bf (ten/t-reshape (bl/t-to-f32 b) (list (ten/tensor-numel b))))
@@ -1104,14 +1042,6 @@
     (let* ((t0 (sys-time-ns)) (outs (ok "run" (xr/ml-plan-run! sess pl ins nil))) (t1 (sys-time-ns)))
       (mh/free-all! sess (handles outs))
       (graph-ns! sess pl ins (fx- n 1) (cons (fx- t1 t0) acc)))))
-
-;; Median of ns samples in microseconds.
-(def- median-us ((xs (list i64))) -> f64
-  (let ((v (s/sort-f64s (to-f64s xs nil)))) (if (null v) 0.0 (f64/ (nth (fx/ (length v) 2) v) 1000.0))))
-
-;; i64 list as f64 list.
-(def- to-f64s ((xs (list i64)) (acc (list f64))) -> (list f64)
-  (if (null xs) acc (to-f64s (cdr xs) (cons (f64 (car xs)) acc))))
 
 ;; Output tensors of a fused plan run (every output is f32).
 (def- wrap ((hs (list i64)) (names (list str)) (m (map str ten/Tensor)) (b i64)) -> (list ten/Tensor)

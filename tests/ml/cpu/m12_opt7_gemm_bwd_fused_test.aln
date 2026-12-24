@@ -29,6 +29,8 @@
 (import ml.autograd :as ag)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
+(import ml_cpu_test_helpers :only (fabs))
+(import ml_cpu_pure_helpers :only (hr pos-vals-loop))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and deterministic generators
@@ -43,10 +45,6 @@
 ;; Raises with label unless cond-val is truthy.
 (def- assert-true ((label str) (cond-val bool)) -> bool
   (if cond-val t (error (cat "M12_OPT7 FAIL [" label "]"))))
-
-;; Absolute value for f64.
-(def- fabs ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; First byte offset where two equal-length strings differ, or -1.
 (def- first-byte-diff ((a str) (b str) (i i64) (n i64)) -> i64
@@ -173,10 +171,6 @@
   (let* ((info (assert-ok "rt-info" (rt/rt-info sess)))
          (v (s/parse-int-strict (map-get-or info key ""))))
     (if (null v) -1 v)))
-
-;; Formats a handle reference for V1 batch lines.
-(def- hr ((h i64)) -> str
-  (cat "h:" (str h)))
 
 ;; Uploads an f32 list to sess and returns its handle.
 (def- up-f32! ((sess rt/RtSession) (vals (list f64))) -> i64 (!io !fs !net !try)
@@ -481,13 +475,6 @@
     (assert-true "SDPA NaN row dv[0] is NaN" (num/f64-nan-p (f32-vec-ref dvn 0)))
     (free-all! s8 (list hq hk hv hdo ho hqn hon))))
 
-;; Generates n strictly positive f32-exact values so active lanes never form 0 * Inf.
-(def- pos-f32-loop ((i i64) (seed i64) (acc (list f64))) -> (list f64)
-  (if (fx< i 0)
-    acc
-    (pos-f32-loop (fx- i 1) seed
-                  (cons (f64+ 0.25 (f64* 0.125 (f64 (fxmod (fx+ (fx* i 7) (fx* seed 3)) 5)))) acc))))
-
 ;; Builds a daemon wrapper that enables SIGFPE on FE_INVALID before rt_daemon_main runs.
 (def- build-fe-invalid-daemon! ((tmpdir str)) -> any (!fs !fs-ro !exec !try)
   (let* ((env-cc (sh/getenv "ALIEN_ML_TRAP_CC"))
@@ -519,11 +506,11 @@
 ;; Runs odd-D SDPA_BWD_Q and SDPA_BWD_KV (dK & dV) with v[0]=+Inf on sess and trap-sess.
 (def- check-sdpa-inf-odd-d! ((s1 rt/RtSession) (st rt/RtSession) (d i64)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((sq 3) (sk 3) (n (fx* sq d))
-         (qs (pos-f32-loop (fx- n 1) 1 nil))
-         (ks (pos-f32-loop (fx- n 1) 2 nil))
-         (vs (cons (num/f64-inf) (cdr (pos-f32-loop (fx- n 1) 3 nil))))
-         (dos (pos-f32-loop (fx- n 1) 4 nil))
-         (os (pos-f32-loop (fx- n 1) 5 nil))
+         (qs (pos-vals-loop (fx- n 1) 1 nil))
+         (ks (pos-vals-loop (fx- n 1) 2 nil))
+         (vs (cons (num/f64-inf) (cdr (pos-vals-loop (fx- n 1) 3 nil))))
+         (dos (pos-vals-loop (fx- n 1) 4 nil))
+         (os (pos-vals-loop (fx- n 1) 5 nil))
          (dims (cat "1 " (str sq) " " (str sk) " " (str d) " 0 0.25"))
          (hq1 (up-f32! s1 qs)) (hk1 (up-f32! s1 ks)) (hv1 (up-f32! s1 vs))
          (hdo1 (up-f32! s1 dos)) (ho1 (up-f32! s1 os))

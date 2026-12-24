@@ -23,6 +23,7 @@
 (import ml.hf_gpt2 :as gpt)
 (import ml.runtime :as rt)
 (import ml.exec_rt :as xrt)
+(import ml_cpu_pure_helpers :only (numel))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and deterministic data
@@ -51,10 +52,6 @@
 ;; Returns the list [start, start + 1, ..., start + n - 1].
 (def- iota ((n i64) (start i64)) -> (list i64)
   (if (fx<= n 0) nil (cons start (iota (fx- n 1) (fx+ start 1)))))
-
-;; Returns the element count of a shape.
-(def- numel ((shape (list i64))) -> i64
-  (if (null shape) 1 (fx* (car shape) (numel (cdr shape)))))
 
 ;; Builds a deterministic f32 tensor of the given shape.
 (def- det-f32 ((shape (list i64)) (seed i64)) -> ten/Tensor

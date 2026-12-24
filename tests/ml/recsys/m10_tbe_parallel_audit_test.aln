@@ -24,10 +24,7 @@
 (import ml.runtime_build :as rb)
 (import testkit :as tk)
 (import san_probe :as sp)
-
-;; Raises a labeled error unless ok holds, so the first broken invariant names itself.
-(def- check ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "ASSERTION FAILED: " label))))
+(import ml_recsys_pure_helpers :only (check))
 
 ;; The C audit harness: it includes ext/ml/alien_ml_rt.c with the daemon main renamed and drives the
 ;; four TBE ops directly (48-line chunks keep each cat call small).

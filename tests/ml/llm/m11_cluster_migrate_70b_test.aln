@@ -18,6 +18,9 @@
 (import ml.pd_disagg_70b :as pd)
 (import ml.cluster_migrate_70b :as cm)
 (import ml_llm_test_helpers :only (arg-or has-flag say0 spawn-all!))
+(import ml_llm_effect_helpers :only (relay!))
+(import ml_llm_pure_helpers :only (toks-text))
+(import ml_llm_str_effect_helpers :only (probe-gpus req-int))
 
 ;; Unwraps (ok . v) or raises with context label.
 (def- must ((what str) (r (pair sym any))) -> any !try
@@ -26,11 +29,6 @@
 ;; Raises unless cond-ok is true.
 (def- check! ((label str) (cond-ok bool)) -> bool !try
   (if cond-ok t (error (cat "FAILED [" label "]"))))
-
-;; Parses integer in [lo, hi] strictly or raises.
-(def- req-int ((label str) (text str) (lo i64) (hi i64)) -> i64 !try
-  (let ((n (s/parse-int-strict text)))
-    (if (and (not (null n)) (fx<= lo n) (fx<= n hi)) n (error (cat "invalid " label ": " text)))))
 
 ;; Reads an integer field from rt-info.
 (def- info-int ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
@@ -61,10 +59,6 @@
 ;; Builds b distinct initial token ids for batch testing.
 (def- batch-seed-toks ((b i64) (i i64) (acc (list i64))) -> (list i64)
   (if (fx>= i b) (reverse acc) (batch-seed-toks b (fx+ i 1) (cons (fx+ 10 (fx* i 37)) acc))))
-
-;; Formats i64 list as space-separated string.
-(def- toks-text ((xs (list i64)) (acc (list str))) -> str
-  (if (null xs) (string-join (reverse acc) " ") (toks-text (cdr xs) (cons (str (car xs)) acc))))
 
 ;; Extracts the B sampled tokens from an l3-run! reply (header is 4 ints).
 (def- drop4 ((xs (list i64))) -> (list i64)
@@ -483,22 +477,12 @@
     (check-no-leaks! sess "final")
     (if (fx= (must "rt-stop" (rt/rt-stop sess)) 0) 0 (error "daemon stop failed"))))
 
-;; Relays child stdout lines until exit and returns exit status.
-(def- relay! ((proc i64)) -> i64 (!io !exec)
-  (let ((ln (proc-read-line proc)))
-    (if (null ln) (proc-wait proc) (progn (print ln) (relay! proc)))))
-
 ;; Waits for all 8 rank processes.
 (def- wait-all! ((ps (list i64)) (failed bool)) -> bool (!io !exec)
   (if (null ps)
     (not failed)
     (let ((st (relay! (car ps))))
       (wait-all! (cdr ps) (or failed (not (fx= st 0)))))))
-
-;; Probes available CUDA GPU count via nvidia-smi.
-(def- probe-gpus () -> i64 (!exec)
-  (let ((r (sh/exec-cmd (list "/usr/bin/nvidia-smi" "--query-gpu=index" "--format=csv,noheader") "")))
-    (if (fx= (at r 0) 0) (len (s/split-lines (s/trim (at r 1)))) 0)))
 
 ;; Main entrypoint: runs pure checks, checks GPU count (skip guard < 8 GPUs), coordinates 8 ranks.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)

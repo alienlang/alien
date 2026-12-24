@@ -11,14 +11,11 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml_gpu_pure_helpers :only (has?))
 
 ;; Fails fast with msg when cond is false.
 (def- check! ((msg str) (cond bool)) -> bool (!io !try)
   (if cond t (progn (print (cat "FAIL: " msg)) (error msg) nil)))
-
-;; Returns true iff sub occurs inside s.
-(def- has? ((s str) (sub str)) -> bool
-  (fx>= (string-find s sub 0) 0))
 
 ;; Verifies every name in names appears as a .visible .entry inside ptx.
 (def- check-entries ((ptx str) (names (list str))) -> bool (!io !try)

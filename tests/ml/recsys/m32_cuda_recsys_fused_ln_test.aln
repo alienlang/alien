@@ -23,11 +23,7 @@
 (import ml_recsys_test_helpers :only (assert-true det-f32-lp param-refs rel-l2-lp unwrap))
 (import ml_recsys_try_helpers :only (assert-raises))
 (import ml_recsys_numeric_helpers :only (bit-eq-lp))
-
-;; Counts occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((idx (s/index-of (sub hay pos (len hay)) needle)))
-    (if (fx< idx 0) acc (count-sub hay needle (fx+ pos (fx+ idx (len needle))) (fx+ acc 1)))))
+(import ml_recsys_str_pure_helpers :only (count-sub))
 
 (def- det-f32 ((n i64) (seed i64) (amp f64)) -> f32-vec
   (let (((v !f32-vec) (f32-vec-make n 0.0))) (det-f32-lp 0 n seed amp v)))

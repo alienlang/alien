@@ -24,6 +24,9 @@
 (import ml.llama3_tokenizer :as l3t)
 (import ml.tp4_awq_engine :as tp4)
 (import ml.tp4_oai_server :as srv)
+(import ml_llm_test_helpers :only (iota))
+(import ml_llm_pure_helpers :only (bad-blocks cb codes-ok-rest del-rid drop-n ins-asc int-strs mark-add rep-str take-n))
+(import ml_llm_str_effect_helpers :only (count-cuda-gpus))
 
 ;; Asserts ok is truthy or aborts with label.
 (def- check! ((lbl str) (ok bool)) -> bool
@@ -32,10 +35,6 @@
 ;; Asserts an xa-try result r is an error.
 (def- throws! ((lbl str) (r any)) -> bool
   (check! (cat "expected error: " lbl) (not (eq (at r 0) 'ok))))
-
-;; Builds deterministic integer list [start .. start + n - 1].
-(def- iota ((start i64) (n i64) (acc (list i64))) -> (list i64)
-  (if (fx<= n 0) (reverse acc) (iota (fx+ start 1) (fx- n 1) (cons start acc))))
 
 ;; Next MINSTD (Park-Miller) state; products stay below 2^47 so fixnum arithmetic never overflows.
 (def- rng-next ((x i64)) -> i64 (fxmod (fx* x 48271) 2147483647))
@@ -215,9 +214,6 @@
 ;; 2. Adversarial OpenAI validator, SSE framing fuzz & --pf-mode parsing
 ;; ---------------------------------------------------------------------------
 
-;; /v1/completions body with prompt "hi" plus raw extra JSON members.
-(def- cb ((extra str)) -> str (cat "{\"prompt\":\"hi\"" extra "}"))
-
 ;; /v1/chat/completions body with one user message plus raw extra JSON members.
 (def- hb ((extra str)) -> str (cat "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]" extra "}"))
 
@@ -242,8 +238,8 @@
     (list "nested token arrays" 'comp "{\"prompt\":[[1,2],[3]]}" 'err)
     (list "float token" 'comp "{\"prompt\":[1,2.5]}" 'err)
     (list "null token" 'comp "{\"prompt\":[1,null]}" 'err)
-    (list "token array at cap 4095" 'comp (cat "{\"prompt\":[" (string-join (map-strs (iota 1 4095 nil) nil) ",") "]}") 'ok)
-    (list "token array over cap 4096" 'comp (cat "{\"prompt\":[" (string-join (map-strs (iota 1 4096 nil) nil) ",") "]}") 'err)
+    (list "token array at cap 4095" 'comp (cat "{\"prompt\":[" (string-join (int-strs (iota 1 4095 nil) nil) ",") "]}") 'ok)
+    (list "token array over cap 4096" 'comp (cat "{\"prompt\":[" (string-join (int-strs (iota 1 4096 nil) nil) ",") "]}") 'err)
     (list "empty string prompt" 'comp "{\"prompt\":\"\"}" 'ok)
     (list "utf8 prompt" 'comp "{\"prompt\":\"h\\u00e9llo \\ud83d\\ude00 \\u4e16\\u754c\"}" 'ok)
     (list "control-char prompt" 'comp "{\"prompt\":\"a\\u0000b\\u001fc\\r\\n\\t\"}" 'ok)
@@ -311,10 +307,6 @@
     (list "chat n 3" 'chat (hb ",\"n\":3") 'err)
     (list "chat stream bool ok" 'chat (hb ",\"stream\":true") 'ok)))
 
-;; Converts integers to decimal strings.
-(def- map-strs ((xs (list i64)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (map-strs (cdr xs) (cons (str (car xs)) acc))))
-
 ;; Comma-joins n copies of item.
 (def- rep-join ((item str) (n i64)) -> str
   (string-join (rep-list item n nil) ","))
@@ -322,10 +314,6 @@
 ;; List of n copies of item.
 (def- rep-list ((item str) (n i64) (acc (list str))) -> (list str)
   (if (fx<= n 0) acc (rep-list item (fx- n 1) (cons item acc))))
-
-;; Repeats st n times onto acc.
-(def- rep-str ((st str) (n i64) (acc str)) -> str
-  (if (fx<= n 0) acc (rep-str st (fx- n 1) (cat acc st))))
 
 ;; Runs every adversarial table case, returning the number executed.
 (def- run-adv-cases ((cs (list any)) (n i64)) -> i64 (!io !try)
@@ -613,10 +601,6 @@
               'n-abort (fx+ (get st 'n-abort) 1))
          'live (del-rid (get st 'live) rid nil))))
 
-;; Removes rid from xs.
-(def- del-rid ((xs (list i64)) (rid i64) (acc (list i64))) -> (list i64)
-  (cond ((null xs) (reverse acc)) ((fx= (car xs) rid) (del-rid (cdr xs) rid acc)) (t (del-rid (cdr xs) rid (cons (car xs) acc)))))
-
 ;; Aborts up to k rids chosen pseudo-randomly from cands.
 (def- soak-abort-some ((st any) (cands (list i64)) (k i64)) -> any
   (if (or (fx<= k 0) (null cands)) st
@@ -650,12 +634,6 @@
 (def- abort-all ((sc any) (rids (list any))) -> any
   (if (null rids) sc (abort-all (srv/tp4-sched-abort sc (car rids)) (cdr rids))))
 
-;; Adds k to cnt[b] for every block b in bs.
-(def- mark-add ((bs (list i64)) (k i64) (cnt !i64-vec)) -> !i64-vec
-  (if (null bs) cnt
-    (let* ((b (car bs)) (old (at cnt b)))
-      (mark-add (cdr bs) k (i64-vec-set cnt b (fx+ old k))))))
-
 ;; Adds 1000 for each radix node's physical block.
 (def- mark-nodes ((nodes any) (ks (list any)) (cnt !i64-vec)) -> !i64-vec
   (if (null ks) cnt
@@ -676,11 +654,6 @@
 ;; Tail helper of pv-list.
 (def- pv-list-go ((pv any) (i i64) (acc (list i64))) -> (list i64)
   (if (fx< i 0) acc (pv-list-go pv (fx- i 1) (cons (pvec-ref pv i) acc))))
-
-;; Counts blocks whose tag is not exactly 1 (free xor one private owner) or 1000 (one radix node).
-(def- bad-blocks ((cnt i64-vec) (i i64) (n i64) (acc i64)) -> i64
-  (if (fx>= i n) acc
-    (let ((v (at cnt i))) (bad-blocks cnt (fx+ i 1) n (if (or (fx= v 1) (fx= v 1000)) acc (fx+ acc 1))))))
 
 ;; Exact KV block partition: free list, radix node blocks and live private blocks tile [0, nblocks) with no
 ;; overlap, no double ownership and no leaked (unowned) block; nfree must equal the free-list length.
@@ -711,11 +684,7 @@
 
 ;; Tail helper of sort-i64.
 (def- sort-go ((xs (list i64)) (acc (list i64))) -> (list i64)
-  (if (null xs) acc (sort-go (cdr xs) (ins-i64 (car xs) acc))))
-
-;; Inserts x into ascending list ys.
-(def- ins-i64 ((x i64) (ys (list i64))) -> (list i64)
-  (cond ((null ys) (list x)) ((fx<= x (car ys)) (cons x ys)) (t (cons (car ys) (ins-i64 x (cdr ys))))))
+  (if (null xs) acc (sort-go (cdr xs) (ins-asc (car xs) acc))))
 
 ;; Sum over live sequences of computed-beyond-hit prefill tokens (ncomp - hit).
 (def- live-pref ((seqs any) (ks (list any)) (acc i64)) -> i64
@@ -745,7 +714,7 @@
   (let* ((rows (seg-rows segs nil)) (ntok (seg-ntoks segs 0)))
     (check! "step tokens <= budget" (fx<= ntok (get sc 'budget)))
     (check! "step rows unique" (equal (sort-i64 rows) (dedup-sorted (sort-i64 rows) nil)))
-    (check! "step rows in [0, max-seqs)" (rows-in-p rows (get sc 'max-seqs)))
+    (check! "step rows in [0, max-seqs)" (codes-ok-rest rows (get sc 'max-seqs)))
     (check! "step logit rows <= max-seqs" (fx<= (length lrids) (get sc 'max-seqs)))))
 
 ;; Rows of segments.
@@ -761,10 +730,6 @@
   (cond ((null xs) (reverse acc))
         ((and (not (null acc)) (fx= (car acc) (car xs))) (dedup-sorted (cdr xs) acc))
         (t (dedup-sorted (cdr xs) (cons (car xs) acc)))))
-
-;; True when every row is in [0, n).
-(def- rows-in-p ((rows (list i64)) (n i64)) -> bool
-  (cond ((null rows) t) ((or (fx< (car rows) 0) (fx>= (car rows) n)) nil) (t (rows-in-p (cdr rows) n))))
 
 ;; Applies emissions to driver state: checks gen, token, finish flag and reason against the request model.
 (def- soak-apply-emits ((st any) (ems (list any))) -> any
@@ -916,15 +881,6 @@
 ;; 4. Live 4xA100 70B AWQ non-identical multi-row T = 20/24/28/32 dec-DMA parity
 ;; ---------------------------------------------------------------------------
 
-;; Counts visible CUDA GPUs via nvidia-smi (0 when absent or ALIEN_ML_SKIP_GPU=1).
-(def- count-cuda-gpus () -> i64 (!io !exec !try)
-  (if (equal (sh/getenv-or "ALIEN_ML_SKIP_GPU" "") "1")
-    0
-    (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L 2>/dev/null | wc -l || echo 0") "")))
-      (if (fx= (at r 0) 0)
-        (let ((v (s/parse-int-strict (s/trim (at r 1))))) (if (null v) 0 v))
-        0))))
-
 ;; Resolves the CUDA daemon binary ($ALIEN_ML_RT_BIN, $ALIEN_ML_RT, or a fresh rt-build-daemon).
 (def- resolve-rt () -> str (!io !fs !fs-ro !exec !try)
   (let ((ev1 (sh/getenv-or "ALIEN_ML_RT_BIN" "")) (ev2 (sh/getenv-or "ALIEN_ML_RT" "")))
@@ -936,14 +892,6 @@
 ;; Slices [lo, lo + n) of xs.
 (def- take-from ((xs (list i64)) (lo i64) (n i64)) -> (list i64)
   (take-n (drop-n xs lo) n nil))
-
-;; Drops the first n elements of xs.
-(def- drop-n ((xs (list i64)) (n i64)) -> (list i64)
-  (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
-
-;; First n elements of xs.
-(def- take-n ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
-  (if (or (fx<= n 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
 ;; Distinct natural-text prompt for row i: BOS + a body slice at a row-specific offset with length 24 + 7i
 ;; (distinct lengths give distinct KV positions; distinct offsets give distinct token sequences).

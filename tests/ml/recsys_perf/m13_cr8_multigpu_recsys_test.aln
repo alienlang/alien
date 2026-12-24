@@ -16,6 +16,7 @@
 (import ml.cuda_graph :as cg)
 (import ml.recsys_sharded_4gpu :as rs4)
 (import ml.recsys_sharded_hstu_4gpu :as rh4)
+(import ml_recsys_perf_pure_helpers :only (cli-get cli-has))
 
 ;; Unwraps an (ok . val) result or raises a contextual failure.
 (def- must ((r (pair sym any)) (ctx str)) -> any !io
@@ -30,20 +31,6 @@
   (if (and (pairp r) (eq (car r) 'err))
     t
     (error (cat "FAIL [" label "]: expected err, got " (str r)))))
-
-;; Reads a CLI flag value or returns default-val.
-(def- cli-get ((args (list str)) (flag str) (default-val str)) -> str
-  (cond
-    ((or (null args) (null (cdr args))) default-val)
-    ((equal (car args) flag) (car (cdr args)))
-    (t (cli-get (cdr args) flag default-val))))
-
-;; Returns t iff flag appears in args.
-(def- cli-has ((args (list str)) (flag str)) -> bool
-  (cond
-    ((null args) nil)
-    ((equal (car args) flag) t)
-    (t (cli-has (cdr args) flag))))
 
 ;; Parses an integer string or returns dflt.
 (def- parse-i64-or ((st str) (dflt i64)) -> i64

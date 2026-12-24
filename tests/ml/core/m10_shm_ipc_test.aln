@@ -11,6 +11,7 @@
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
 (import ml_core_test_helpers :only (assert-eq assert-ok))
+(import ml_core_pure_helpers :only (cli-has))
 
 ;; Asserts cond-val is truthy or raises an error naming the failed check.
 (def assert-true ((name str) (cond-val any)) -> bool
@@ -451,13 +452,6 @@
         (t
          (parse-args-loop (cdr args) daemon unix-mode))))))
 
-;; Tests whether flag appears verbatim in the CLI argument list.
-(def- has-flag-p ((args (list str)) (flag str)) -> bool
-  (cond
-    ((null args) nil)
-    ((equal (car args) flag) t)
-    (t (has-flag-p (cdr args) flag))))
-
 ;; Runs the M10 SHM IPC test suite and AF_UNIX vs SHM Ring latency benchmark.
 (def xa-cli-main () -> any (!io !fs !fs-ro !net !exec !try !dyn)
   (let* ((parsed (parse-args-loop (cli-args) "" nil))
@@ -515,7 +509,7 @@
         (print (cat "[BENCH] AF_UNIX  PLAN_RUN (" (str n-plan) " iters): " unix-plan-us " us/call"))
         (print (cat "[BENCH] SHM_RING PLAN_RUN (" (str n-plan) " iters): " shm-plan-us " us/call"))
         (if (or is-asan
-                (has-flag-p (cli-args) "--no-latency")
+                (cli-has (cli-args) "--no-latency")
                 (equal (sh/getenv "ALIEN_ML_SKIP_LATENCY_ASSERT") "1"))
           (print "[SKIP] SHM PING < 10 us latency bound: sanitizer daemon, GC64K stress, or --no-latency run")
           (assert-true (cat "SHM PING avg RTT < 10 us (got " shm-ping-us " us)")

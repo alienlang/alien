@@ -14,9 +14,7 @@
 
 (import sh :as sh)
 (import train_ptx_all :as tptx)
-(import ml_llm_test_helpers :only (count-sub resolve-tool))
-
-(def- has? ((s str) (sub str)) -> bool (fx>= (string-find s sub 0) 0))
+(import ml_llm_test_helpers :only (count-sub has? resolve-tool))
 
 (def- check! ((msg str) (ok bool)) -> i64 !io
   (if ok 0 (progn (print (cat "FAIL: " msg)) (error msg))))

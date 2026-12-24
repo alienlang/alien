@@ -27,6 +27,9 @@
 (import ml.cuda_recsys_sm90a :as s90)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :only (count-sub fails-p fill-f32! strip-comments))
+(import ml_recsys_perf_math_pure_helpers :only (my-sqrt rel-l2))
+(import ml_recsys_perf_pure_helpers :only (dot-f64 nan-p pow2-f64 ref-dcn))
 
 ;; Aborts with a descriptive message when pass is nil.
 (def- check ((label str) (pass bool)) -> bool
@@ -36,23 +39,6 @@
 (def- ok ((label str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
     (error (cat "m13_cr18_hopper_recsys_test " label ": " (format-sexp r)))))
-
-;; Counts non-overlapping occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
-
-;; True when thunk raises an error.
-(def- fails-p ((thunk (fn () any))) -> bool !try
-  (eq (at (xa-try thunk) 0) 'err))
-
-;; Strips ; comments from source lines.
-(def- strip-comments ((lines (list str)) (acc (list str))) -> str
-  (if (null lines) (string-join (reverse acc) "\n")
-    (let* ((ln (car lines))
-           (i (string-find ln ";" 0))
-           (clean (if (fx< i 0) ln (sub ln 0 i))))
-      (strip-comments (cdr lines) (cons clean acc)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: --caps none, 0 !dyn, 0 bra.uni, structural audit, fail-closed, ptxas
@@ -468,18 +454,9 @@
 ;; Pure FP64 OCP E4M3FN Reference Model
 ;; ---------------------------------------------------------------------------
 
-;; True when x is NaN in f64.
-(def- nan-p ((x f64)) -> bool (not (f64= x x)))
-
 ;; True when x is finite in f64 (not NaN and not +/-Inf).
 (def- finite-p ((x f64)) -> bool
   (and (f64= x x) (not (f64> x 1.0e300)) (not (f64< x -1.0e300))))
-
-;; Scales x by 2^k in f64.
-(def- pow2-f64 ((k i64)) -> f64
-  (cond ((fx= k 0) 1.0)
-        ((fx> k 0) (f64* 2.0 (pow2-f64 (fx- k 1))))
-        (t (f64* 0.5 (pow2-f64 (fx+ k 1))))))
 
 ;; Decodes one OCP E4M3FN byte b (0..255) to exact f64 (returns NaN for 0x7F/0xFF).
 (def- ref-e4m3-decode ((b i64)) -> f64
@@ -582,18 +559,6 @@
          (_f3 (ok "fsc" (rt/rt-free sess hsc)))
          (_f4 (ok "fo" (rt/rt-free sess ho))))
     t))
-
-;; Deterministic LCG step.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
-;; Fills v[i..n) with deterministic values in (-scale, scale).
-(def- fill-f32! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
-  (if (fx>= i n) v
-    (let* ((nx (lcg seed))
-           (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0))
-           ((v1 !f32-vec) (put v i (f64* scale u))))
-      (fill-f32! v1 (fx+ i 1) n nx scale))))
 
 ;; Builds edge-case matrix [4, 13] covering 0.0, -0.0, subnormals, 448.0 clamp, NaN, Inf, all-zero.
 (def- make-edge-matrix () -> f32-vec
@@ -767,17 +732,6 @@
           (print "[PASS] Gate 3: compute-sanitizer memcheck/racecheck/initcheck 0/0/0 (quant+dequant, 3 shapes)")
           t)))))
 
-;; Positive f64 square root via ml.math_pure/rsqrt.
-(def- my-sqrt ((x f64)) -> f64
-  (if (not (f64> x 0.0)) 0.0 (f64/ 1.0 (mp/rsqrt x))))
-
-;; Relative L2 error between f32-vec a and f64-vec ref over [0, n).
-(def- rel-l2 ((a f32-vec) (ref f64-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
-  (if (fx>= i n)
-    (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
-    (let* ((rv (at ref i)) (df (f64- (at a i) rv)))
-      (rel-l2 a ref (fx+ i 1) n (f64+ d2 (f64* df df)) (f64+ r2 (f64* rv rv))))))
-
 ;; Relative L2 error on the DCN-V2 cross term (out - x) vs (ref - x) over [0, n).
 (def- rel-l2-cross ((a f32-vec) (x f32-vec) (ref f64-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
   (if (fx>= i n)
@@ -804,22 +758,6 @@
     (let* ((v (num/f32-round (f64* (ref-e4m3-decode (at bs i)) sw)))
            ((o1 !f32-vec) (put out i v)))
       (dequant-fp8-tensor bs n (fx+ i 1) sw o1))))
-
-;; FP64 dot product of a[ao..ao+k) and b[bo..bo+k).
-(def- dot-f64 ((a f32-vec) (ao i64) (b f32-vec) (bo i64) (i i64) (k i64) (acc f64)) -> f64
-  (if (fx>= i k) acc
-    (dot-f64 a ao b bo (fx+ i 1) k (f64+ acc (f64* (at a (fx+ ao i)) (at b (fx+ bo i)))))))
-
-;; FP64 reference for DCN-V2 y = x0 * (x @ W^T + b) + x over [m, d].
-(def- ref-dcn ((x0 f32-vec) (x f32-vec) (w f32-vec) (b f32-vec) (m i64) (d i64)
-               (r i64) (c i64) (out !f64-vec)) -> f64-vec
-  (cond
-    ((fx>= r m) out)
-    ((fx>= c d) (ref-dcn x0 x w b m d (fx+ r 1) 0 out))
-    (t (let* ((acc (dot-f64 x (fx* r d) w (fx* c d) 0 d (at b c)))
-              (idx (fx+ (fx* r d) c))
-              ((o1 !f64-vec) (put out idx (f64+ (f64* (at x0 idx) acc) (at x idx)))))
-         (ref-dcn x0 x w b m d r (fx+ c 1) o1)))))
 
 ;; FP64 reference for multi-expert MoE Gate+Up over [e, cap, n] with counts[e] active rows.
 (def- ref-moe-gu-multi ((x f32-vec) (wg f32-vec) (wu f32-vec) (cnts i32-vec) (act sym)

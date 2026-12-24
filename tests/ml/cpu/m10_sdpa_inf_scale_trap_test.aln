@@ -15,25 +15,14 @@
 (import testkit :as tk)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
-
-;; Raises a descriptive error unless cond-val holds.
-(def- assert-true ((name str) (cond-val bool)) -> bool
-  (if cond-val
-    t
-    (error (cat "ASSERTION FAILED (expected true): " name))))
+(import ml_cpu_test_helpers :only (assert-true))
+(import ml_cpu_pure_helpers :only (pos-vals trap-wrapper-src))
 
 ;; Returns the payload of an (ok . val) result, raising otherwise.
 (def- assert-ok ((name str) (res any)) -> any
   (if (and (pairp res) (eq (car res) 'ok))
     (cdr res)
     (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
-
-;; The daemon with FE_INVALID, FE_OVERFLOW and FE_DIVBYZERO trapping (SIGFPE) before its own main runs.
-(def- trap-wrapper-src () -> str
-  (cat "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n#include <fenv.h>\n"
-       "int feenableexcept(int);\nint main(int argc, char **argv) {\n"
-       "    feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);\n"
-       "    return rt_daemon_main(argc, argv);\n}\n"))
 
 ;; Builds the trapping daemon with cc into dir using the release daemon's flags and returns its path.
 (def- build-trap-daemon! ((cc str) (dir str)) -> str (!fs !fs-ro !exec !try)
@@ -47,17 +36,6 @@
                           "")))
     (assert-true (cat "trapping daemon build (" cc ") failed: " (at rc 2)) (fx= (at rc 0) 0))
     out))
-
-;; n strictly positive f32-exact values (every q . k dot is nonzero, so 0 * Inf never arises from real keys).
-(def- pos-vals ((n i64) (seed i64)) -> (list f64)
-  (pos-vals-loop (fx- n 1) seed nil))
-
-;; Accumulates value i = 0.25 + 0.125 * ((7i + 3seed) mod 5) from the top index down.
-(def- pos-vals-loop ((i i64) (seed i64) (acc (list f64))) -> (list f64)
-  (if (fx< i 0)
-    acc
-    (pos-vals-loop (fx- i 1) seed
-                   (cons (f64+ 0.25 (f64* 0.125 (f64 (fxmod (fx+ (fx* i 7) (fx* seed 3)) 5)))) acc))))
 
 ;; Uploads values as an f32 tensor and returns the handle.
 (def- up! ((sess rt/RtSession) (vals (list f64))) -> i64 (!io !fs !net !try)

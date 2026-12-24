@@ -12,22 +12,13 @@
 (import sh :as sh)
 (import sjson :as json)
 (import str :as sx)
-
-;; Use named assertions so failures identify the serving invariant involved.
-(def- check ((ok bool) (label str)) -> bool
-  (if ok t (error label)))
+(import ml_recsys_perf_effect_helpers :only (fd-count))
+(import ml_recsys_perf_pure_helpers :only (backend candidate-rows check))
+(import ml_recsys_perf_tensor_pure_helpers :only (full))
 
 ;; Unwrap a checked API call with its original diagnostic intact.
 (def- value ((r (pair sym any))) -> any
   (if (eq (car r) 'ok) (cdr r) (error (str (cdr r)))))
-
-;; Exact dyadic weights make bit-for-bit expectations independent of reduction order.
-(def- full ((shape (list i64)) (v f64)) -> ten/Tensor
-  (ten/tensor-full shape 'f32 v))
-
-;; Mix low and high candidates so omitting TOPK changes the result.
-(def- candidate-rows ((n i64) (acc (list f64))) -> (list f64)
-  (if (fx= n 0) acc (candidate-rows (fx- n 1) (cons 1.0 acc))))
 
 ;; Each fixture has a closed-form logit and standard SafeTensors FP32 storage.
 (def- fixture ((arch str)) -> (pair (map str any) (map str ten/Tensor))
@@ -122,11 +113,6 @@
       (let ((p (value (pt/serve-gpu-microbatch-step! io e1 (list a large) 2 10 1013))))
         (check (and (equal (nth 1 p) (list large)) (equal (nth 2 p) (list (list 3.0)))) "did not stop before oversized tail")
         (car p)))))
-
-;; Count the parent's live descriptors, not the inspection subprocess's descriptors.
-(def- fd-count () -> i64 !exec
-  (let ((r (sh/exec-cmd (list "sh" "-c" "for f in /proc/$PPID/fd/*; do printf x; done") "")))
-    (if (fx= (at r 0) 0) (len (at r 1)) -1)))
 
 ;; Reject incompatible exports before any model or execution allocation.
 (def- reject! ((s sg/SgSess) (dir str) (w ten/Tensor)) -> bool (!io !fs !fs-ro !net !try)
@@ -404,11 +390,6 @@
            "fused a GEMM output with two readers")
     (print "[PASS] CUDA serving epilogue fusion")
     t))
-
-;; Select CPU by default and never probe an unrequested GPU.
-(def- backend ((args (list str))) -> str
-  (cond ((null args) "cpu") ((equal (car args) "--backend") (if (null (cdr args)) (error "missing backend") (car (cdr args))))
-        (t (backend (cdr args)))))
 
 ;; Always stop the daemon and remove the temporary fixture directory, even on a failed assertion.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)

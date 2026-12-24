@@ -13,7 +13,8 @@
 (import ml.runtime_build :as rb)
 (import ml.tensor :as ten)
 (import sh :as sh)
-(import str :as s)
+(import ml_recsys_perf_pure_helpers :only (f32v-to-list i64v-to-list))
+(import ml_recsys_perf_str_pure_helpers :only (count-prefix))
 
 ;; Fails closed on numerical, protocol, or resource regressions.
 (def- check ((label str) (pass bool)) -> bool
@@ -26,14 +27,6 @@
 ;; Frees a list of resident handles on sess.
 (def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
   (if (null hs) t (let ((_f (ok! "free" (rt/rt-free sess (car hs))))) (free-hs! sess (cdr hs)))))
-
-;; Converts an f32-vec to a list of f64 values.
-(def- f32v-to-list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
-  (if (fx< i 0) acc (f32v-to-list v (fx- i 1) (cons (f32-vec-ref v i) acc))))
-
-;; Converts an i64-vec to a list of i64 values.
-(def- i64v-to-list ((v i64-vec) (i i64) (acc (list i64))) -> (list i64)
-  (if (fx< i 0) acc (i64v-to-list v (fx- i 1) (cons (i64-vec-ref v i) acc))))
 
 ;; Downloads an i64 handle as a list of i64 values.
 (def- dl-i64! ((sess rt/RtSession) (h i64)) -> (list i64) (!io !fs-ro !net !try)
@@ -323,12 +316,6 @@
          (_p (print (cat "[OK] First-class gr/op-topk ml-run! + ml-plan-compile! 2-stage DAG (" tag ")"))))
     t))
 
-;; Counts how many emitted plan op strings begin with prefix.
-(def- count-ops-prefix ((ops (list str)) (pfx str) (acc i64)) -> i64
-  (if (null ops)
-    acc
-    (count-ops-prefix (cdr ops) pfx (if (s/starts-with (car ops) pfx) (fx+ acc 1) acc))))
-
 ;; Asserts directly via ml-plan-compile-cpu-via! that a CPU graph consuming both topk-values and topk-indices
 ;; emits exactly 1 TOPK_F32 op (2 total ops: ALLOC + TOPK_F32) in both output orders.
 (def- test-cpu-single-topk-ops! () -> bool (!io)
@@ -348,7 +335,7 @@
                            (cond
                              ((not (fx= (len ops) 2))
                               (cons 'err (cat lbl " expected 2 ops, got " (str (len ops)) ": " (format-sexp ops))))
-                             ((not (fx= (count-ops-prefix ops "TOPK_F32 " 0) 1))
+                             ((not (fx= (count-prefix ops "TOPK_F32 " 0) 1))
                               (cons 'err (cat lbl " expected 1 TOPK_F32, got " (format-sexp ops))))
                              (t (cons 'ok 1))))
                          (lambda ((_h i64)) -> (pair sym any) (cons 'ok nil))))

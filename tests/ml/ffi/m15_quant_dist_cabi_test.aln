@@ -9,6 +9,10 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.bin_codec :as bc)
+(import ml_ffi_bin_codec_effect_helpers :only (get-f32 pack-f32-list!))
+(import ml_ffi_bin_codec_pure_helpers :only (f32 ref-bf16-to-f32 ref-f32-to-bf16))
+(import ml_ffi_effect_helpers :only (get-i32-le get-u16-le put-u16-le! put-u32-le! write-cstr-loop!))
+(import ml_ffi_pure_helpers :only (abs-diff dt-bf16 dt-f16 dt-f32 dt-i32 dt-u8 find-byte near-f64 rt-e-dtype rt-e-inval rt-e-poisoned rt-e-stale rt-e-unsupported rt-ok))
 
 ;; ---------------------------------------------------------------------------
 ;; C ABI imports (ext/ml/rt_ffi_api.h, rt_dlpack.h, mock_libcuda.so, POSIX)
@@ -91,30 +95,6 @@
 ;; Constants & low-level helpers
 ;; ---------------------------------------------------------------------------
 
-;; RT_FFI_OK constant.
-(def- rt-ok () -> i64 0)
-;; RT_FFI_E_INVAL constant.
-(def- rt-e-inval () -> i64 -1)
-;; RT_FFI_E_STALE constant.
-(def- rt-e-stale () -> i64 -7)
-;; RT_FFI_E_DTYPE constant.
-(def- rt-e-dtype () -> i64 -8)
-;; RT_FFI_E_UNSUPPORTED constant.
-(def- rt-e-unsupported () -> i64 -9)
-;; RT_FFI_E_POISONED constant.
-(def- rt-e-poisoned () -> i64 -10)
-
-;; RT_FFI_F32 dtype constant.
-(def- dt-f32 () -> i64 0)
-;; RT_FFI_I32 dtype constant.
-(def- dt-i32 () -> i64 2)
-;; RT_FFI_F16 dtype constant.
-(def- dt-f16 () -> i64 7)
-;; RT_FFI_BF16 dtype constant.
-(def- dt-bf16 () -> i64 8)
-;; RT_FFI_U8 dtype constant.
-(def- dt-u8 () -> i64 9)
-
 ;; Quantized matmul mode W8A16.
 (def- q-w8a16 () -> i64 0)
 ;; Quantized matmul mode W8A8 static.
@@ -146,75 +126,12 @@
 (def- unsetenv! ((k str)) -> bool (!io !ffi)
   (check! (cat "unsetenv " k) (fx= (c-unsetenv k) 0)))
 
-;; Writes an unsigned 16-bit integer in little-endian order at p+off.
-(def- put-u16-le! ((p i64) (off i64) (u i64)) -> bool !ffi
-  (ffi-write-u8 p off (fxand u 255))
-  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
-  t)
-
-;; Reads an unsigned 16-bit integer in little-endian order at p+off.
-(def- get-u16-le ((p i64) (off i64)) -> i64 !ffi
-  (fxor (ffi-read-u8 p off) (fxshl (ffi-read-u8 p (fx+ off 1)) 8)))
-
-;; Writes an unsigned 32-bit integer in little-endian order at p+off.
-(def- put-u32-le! ((p i64) (off i64) (u i64)) -> bool !ffi
-  (ffi-write-u8 p off (fxand u 255))
-  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
-  (ffi-write-u8 p (fx+ off 2) (fxand (fxshr u 16) 255))
-  (ffi-write-u8 p (fx+ off 3) (fxand (fxshr u 24) 255))
-  t)
-
-;; Reads an unsigned 32-bit integer in little-endian order at p+off.
-(def- get-u32-le ((p i64) (off i64)) -> i64 !ffi
-  (let ((b0 (ffi-read-u8 p off))
-        (b1 (ffi-read-u8 p (fx+ off 1)))
-        (b2 (ffi-read-u8 p (fx+ off 2)))
-        (b3 (ffi-read-u8 p (fx+ off 3))))
-    (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24)))))
-
-;; Reads a signed 32-bit integer in little-endian order at p+off.
-(def- get-i32-le ((p i64) (off i64)) -> i64 !ffi
-  (let ((u (get-u32-le p off)))
-    (if (fx>= u 2147483648) (fx- u 4294967296) u)))
-
-;; Writes a single-precision float at p+off.
-(def- put-f32! ((p i64) (off i64) (v f64)) -> bool !ffi
-  (put-u32-le! p off (bc/f32-to-bits v)))
-
-;; Reads a single-precision float at p+off.
-(def- get-f32 ((p i64) (off i64)) -> f64 !ffi
-  (bc/bits-to-f32 (get-u32-le p off)))
-
-;; Computes |a - b| in f64.
-(def- abs-diff ((a f64) (b f64)) -> f64
-  (let ((d (f64- a b))) (if (f64< d 0.0) (f64- 0.0 d) d)))
-
-;; NaN-safe finite proximity predicate: returns nil whenever a, b, or (a - b) is NaN.
-(def- near-f64 ((a f64) (b f64) (tol f64)) -> bool
-  (let ((d (f64- a b)))
-    (and (f64= a a) (f64= b b) (f64= d d) (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) tol)))))
-
-;; Rounds f64 to single-precision IEEE-754 float.
-(def- f32 ((x f64)) -> f64 (bc/bits-to-f32 (bc/f32-to-bits x)))
-
 ;; Computes 2^exp as exact f64 for integer exp (ldexpf equivalent).
 (def- pow2-f64 ((e i64)) -> f64
   (let ((biased (fx+ e 1023)))
     (if (and (fx> biased 0) (fx< biased 2047))
       (bits->f64 (u64-shl biased 52))
       0.0)))
-
-;; Encodes f64 into BF16 u16 (round-to-nearest-even + quiet NaN).
-(def- ref-f32-to-bf16 ((f f64)) -> i64
-  (let ((u (bc/f32-to-bits f)))
-    (if (fx> (fxand u 2147483647) 2139095040)
-      (fxand (fxor (fxshr u 16) 64) 65535)
-      (let ((lsb (fxand (fxshr u 16) 1)))
-        (fxand (fxshr (fx+ (fx+ u 32767) lsb) 16) 65535)))))
-
-;; Decodes BF16 u16 to f64.
-(def- ref-bf16-to-f32 ((b i64)) -> f64
-  (bc/bits-to-f32 (fxshl (fxand b 65535) 16)))
 
 ;; Encodes f64 into IEEE-754 F16 u16 (matching ref_f32_to_f16).
 (def- ref-f32-to-f16 ((f f64)) -> i64
@@ -352,13 +269,6 @@
     (check! (cat "invalid integer payload in '" txt "'") (car res))
     (cdr res)))
 
-;; Finds first byte b at or after index i in txt, or -1.
-(def- find-byte ((txt str) (b i64) (i i64) (n i64)) -> i64
-  (cond
-    ((fx>= i n) -1)
-    ((fx= (byte txt i) b) i)
-    (t (find-byte txt b (fx+ i 1) n))))
-
 ;; Strictly extracts integer payload from "OK <req_id> <val>" (rejecting missing/non-numeric payloads).
 (def- parse-ok-int ((resp str)) -> i64 (!io !ffi)
   (let* ((n (len resp))
@@ -366,10 +276,6 @@
          (p2 (if (fx>= p1 0) (find-byte resp 32 (fx+ p1 1) n) -1)))
     (check! (cat "bad OK response '" resp "'") (fx>= p2 0))
     (parse-int-strict! resp (fx+ p2 1))))
-
-;; Packs a list of f64 into a native f32 buffer and uploads as RT_FFI_F32.
-(def- pack-f32-list! ((p i64) (xs (list f64)) (i i64)) -> bool !ffi
-  (if (null xs) t (progn (put-f32! p (fx* i 4) (car xs)) (pack-f32-list! p (cdr xs) (fx+ i 1)))))
 
 ;; Uploads a list of f64 values as RT_FFI_F32 and returns handle.
 (def- upload-f32-list! ((st i64) (xs (list f64))) -> i64 (!io !ffi)
@@ -458,12 +364,6 @@
   (put-u32-le! p 16 (fxand dtype 4294967295))
   (put-u32-le! p 20 (fxand flags 4294967295))
   t)
-
-;; Writes an Alien ASCII string + NUL terminator into native buffer dst.
-(def- write-cstr-loop! ((dst i64) (st str) (i i64) (n i64)) -> bool !ffi
-  (if (fx>= i n)
-    (progn (ffi-write-u8 dst n 0) t)
-    (progn (ffi-write-u8 dst i (byte st i)) (write-cstr-loop! dst st (fx+ i 1) n))))
 
 ;; Returns environment variable value as Alien string, or "" if unset.
 (def- getenv-str ((name str)) -> str !ffi

@@ -2,6 +2,7 @@
 ;;; for Elastic Giant-TBE (ETBE_*) over libalien_ml_rt.so (--hostile, --multictx, --tsan).
 
 (import str :as s)
+(import ml_ffi_effect_helpers :only (fails write-i32-list!))
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -150,9 +151,6 @@
              (_c (c-fclose fp)))
         sz))))
 
-;; Reads failure count from fp.
-(def- fails ((fp int)) -> i64 !ffi (ffi-read-i64-fx fp 0))
-
 ;; Executes one bare command; returns (ok? . trimmed-payload-or-err-response).
 (def- cmd! ((ctx int) (line str)) -> (pair bool str) !ffi
   (let* ((cn (len line))
@@ -205,10 +203,6 @@
 (struct Fix
   (tw i64) (acc i64) (ro i64) (ix i64) (bo i64)
   (out i64) (dout i64) (drows i64) (dcnt i64) (dense i64))
-
-;; Fills i32 C array from a list of i64 values.
-(def- write-i32-list! ((p int) (i i64) (xs (list i64))) -> bool !ffi
-  (if (null xs) t (progn (ffi-write-i32 p (fx* i 4) (car xs)) (write-i32-list! p (fx+ i 1) (cdr xs)))))
 
 ;; Fills f32 table buffer for fixture.
 (def- fill-fix-tab! ((p int) (i i64) (n i64)) -> bool !ffi

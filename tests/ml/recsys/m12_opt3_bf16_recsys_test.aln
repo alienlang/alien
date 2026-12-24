@@ -14,6 +14,7 @@
 (import ml.featprep_rt :as prep)
 (import ml.tbe_rt :as tbrt)
 (import ml.runtime :as rt)
+(import ml_recsys_pure_helpers :only (f64-abs))
 
 ;; Unwraps (ok . val) or aborts with a clear diagnostic.
 (def- ok! ((where str) (r (pair sym any))) -> any
@@ -30,10 +31,6 @@
 ;; Asserts condition is true.
 (def- assert-true ((where str) (cond-val bool)) -> bool
   (if cond-val t (error (cat "FAIL (expected true): " where))))
-
-;; Returns absolute value of an f64.
-(def- f64-abs ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Converts a list of i64 values into an i64-vec.
 (def- list->i64v-loop ((xs (list i64)) (v !i64-vec) (i i64)) -> !i64-vec

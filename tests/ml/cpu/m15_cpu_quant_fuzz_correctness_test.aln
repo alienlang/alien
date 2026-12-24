@@ -12,6 +12,8 @@
 (import ml.num :as num)
 (import ml.runtime :as rt)
 (import ml_cpu_test_helpers :only (fabs))
+(import ml_cpu_num_pure_helpers :only (gen-loop))
+(import ml_cpu_pure_helpers :only (dv-to-list))
 
 ;; Raises a descriptive error unless cond-val holds.
 (def- assert-true ((name str) (cond-val bool)) -> bool
@@ -58,15 +60,6 @@
 ;; Asserts two lists match within tolerance.
 (def- assert-close ((name str) (actual (list any)) (expected (list any)) (tol f64)) -> bool
   (allclose-loop name actual expected tol 0))
-
-;; Deterministic pseudo-random f32 values via LCG.
-(def- gen-loop ((i i64) (n i64) (seed i64) (scale f64) (acc (list f64))) -> (list f64)
-  (if (fx>= i n)
-    (reverse acc)
-    (let* ((s (fxmod (fx+ (fx* seed 1103515245) 12345) 2147483648))
-           (u (f64/ (f64 (fxmod (fxshr s 4) 1000003)) 1000003.0))
-           (v (num/f32-round (f64* scale (f64- (f64* 2.0 u) 1.0)))))
-      (gen-loop (fx+ i 1) n s scale (cons v acc)))))
 
 ;; Generates n deterministic f32 values in [-scale, scale].
 (def- gen ((n i64) (seed i64) (scale f64)) -> (list f64)
@@ -182,10 +175,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Test: GEMM f64 hostile shapes
 ;; ---------------------------------------------------------------------------
-;; Converts f64-vec to list of f64.
-(def- dv-to-list ((dv f64-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
-  (if (fx>= i n) (reverse acc)
-    (dv-to-list dv (fx+ i 1) n (cons (f64-vec-ref dv i) acc))))
 
 ;; Runs one GEMM f64 test case and verifies against pure f64 reference.
 (def- test-gemm-f64! ((sess any) (M i64) (N i64) (K i64) (seed i64)) -> bool (!io !fs !net !try)

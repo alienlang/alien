@@ -44,6 +44,7 @@
 (import ml.llama4_maverick_tp8 :as l4)
 (import ml_root_test_helpers :only (check collect! consensus emit f32-strs fill-i32 fixture-prompt int-strs member-p ms-since must opt req-int slices spawn! trace-tokens))
 (import ml_root_runtime_helpers :only (check-no-leaks gpu-count))
+(import ml_root_pure_helpers :only (rep))
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers
@@ -69,10 +70,6 @@
 ;; 0 .. n-1.
 (def- iota ((n i64) (acc (list i64))) -> (list i64)
   (if (fx<= n 0) acc (iota (fx- n 1) (cons (fx- n 1) acc))))
-
-;; Repeats integer v n times.
-(def- rep ((v i64) (n i64) (acc (list i64))) -> (list i64)
-  (if (fx<= n 0) acc (rep v (fx- n 1) (cons v acc))))
 
 ;; Uploads an i32 list into a fresh device slot.
 (def- up-i32! ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)

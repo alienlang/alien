@@ -1,0 +1,48 @@
+;; ML recsys_perf tests: shared typed pure helpers (deduplicated from sibling suites).
+(module ml_recsys_perf_tensor_pure_helpers
+  (export
+    at-keys full handles host-values merge-into mk-sym-list pick refs-of rep-ten zip-into)
+
+  (import ml.tensor :as ten)
+
+  ;; Values of m at ks.
+  (def at-keys ((m (map str ten/Tensor)) (ks (list str))) -> (list ten/Tensor)
+    (if (null ks) nil (cons (get m (car ks)) (at-keys m (cdr ks)))))
+
+  ;; Exact dyadic weights make bit-for-bit expectations independent of reduction order.
+  (def full ((shape (list i64)) (v f64)) -> ten/Tensor
+    (ten/tensor-full shape 'f32 v))
+
+  ;; Handles of tensors.
+  (def handles ((ts (list ten/Tensor))) -> (list i64)
+    (if (null ts) nil (cons (ten/tensor-rt-handle (car ts)) (handles (cdr ts)))))
+
+  ;; Evaluates the pure oracle once per input batch.
+  (def host-values ((xs (list ten/Tensor))) -> (list (list f64))
+    (if (null xs) nil
+      (cons (ten/tensor-to-list (ten/ml-eval-pure (car xs))) (host-values (cdr xs)))))
+
+  ;; m with the keys ks taken from q.
+  (def merge-into ((m (map str ten/Tensor)) (q (map str ten/Tensor)) (ks (list str))) -> (map str ten/Tensor)
+    (if (null ks) m (merge-into (put m (car ks) (get q (car ks))) q (cdr ks))))
+
+  ;; Builds a list of k symbolic tensors with distinct names (so content-hashing keeps k launches).
+  (def mk-sym-list ((pfx str) (dt sym) (shp (list i64)) (i i64) (k i64) (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (fx>= i k) (reverse acc)
+      (mk-sym-list pfx dt shp (fx+ i 1) k (cons (ten/tensor-symbolic (cat pfx (str i)) dt shp) acc))))
+
+  ;; Sub-map of keys ks.
+  (def pick ((m (map str ten/Tensor)) (ks (list str)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (null ks) acc (pick m (cdr ks) (put acc (car ks) (get m (car ks))))))
+
+  ;; Handle refs of keys ks.
+  (def refs-of ((m (map str ten/Tensor)) (ks (list str)) (acc (map str str))) -> (map str str)
+    (if (null ks) acc (refs-of m (cdr ks) (put acc (car ks) (cat "h:" (str (ten/tensor-rt-handle (get m (car ks)))))))))
+
+  ;; Repeats tensor tn k times in a list.
+  (def rep-ten ((tn ten/Tensor) (k i64) (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (fx<= k 0) acc (rep-ten tn (fx- k 1) (cons tn acc))))
+
+  ;; Map of keys to values.
+  (def zip-into ((ks (list str)) (xs (list ten/Tensor)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (null ks) acc (zip-into (cdr ks) (cdr xs) (put acc (car ks) (car xs))))))

@@ -21,10 +21,8 @@
 (import sh :as sh)
 (import str :as s)
 (import result :as r)
-
-;; Raise inside the suite's cleanup boundary with a precise failing invariant.
-(def- check ((good bool) (msg str)) -> bool
-  (if good t (error msg)))
+(import ml_recsys_perf_pure_helpers :only (check fill-off fill-ro fill-w wval))
+(import ml_recsys_perf_runtime_effect_helpers :only (rpc-fail!))
 
 ;; Bridge the legacy runtime Result convention at the test boundary.
 (def- legacy ((x (pair sym any))) -> any
@@ -42,11 +40,6 @@
 (def- rpc! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
   (str (legacy (rt/rt-rpc sess cmd))))
 
-;; Send one V1 command that must fail, returning the error text.
-(def- rpc-fail! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
-  (let ((x (rt/rt-rpc sess cmd)))
-    (if (eq (car x) 'ok) (error (cat cmd ": unexpectedly succeeded")) (str (cdr x)))))
-
 ;; Snapshot an INFO counter (active_handles, cuda_syncs).
 (def- counter ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
   (let* (((info (map str str)) (legacy (rt/rt-info sess)))
@@ -55,10 +48,6 @@
 
 ;; TBE problem: batch, tables, embedding dim, pooling factor and rows per table.
 (struct Tbe (b i64) (t i64) (d i64) (l i64) (rows i64))
-
-;; Weight of global row r at column c: a small integer, so every pooled sum is exact in f32.
-(def- wval ((r i64) (c i64)) -> i64
-  (fxmod (fx+ (fx* r 3) (fx* c 5)) 16))
 
 ;; Table-local index of slot k of bag (t, b) at step i.
 (def- idx-of ((cfg Tbe) (i i64) (t i64) (b i64) (k i64)) -> i64
@@ -75,10 +64,6 @@
 (def- step-idx ((cfg Tbe) (i i64)) -> i64-vec
   (let ((n (fx* (fx* (tbe-t cfg) (tbe-b cfg)) (tbe-l cfg))))
     (fill-idx cfg i (i64-vec-make n 0) 0 n)))
-
-;; Fill fixed-pooling bag offsets 0, L, 2L, ...
-(def- fill-off ((v !i64-vec) (j i64) (n i64) (l i64)) -> i64-vec
-  (if (fx= j n) v (fill-off (i64-vec-set v j (fx* j l)) (fx+ j 1) n l)))
 
 ;; Build the [T*B + 1] bag offsets.
 (def- bag-offs ((cfg Tbe)) -> i64-vec
@@ -101,14 +86,6 @@
 (def- step-ref ((cfg Tbe) (i i64)) -> str
   (let ((n (fx* (fx* (tbe-b cfg) (tbe-t cfg)) (tbe-d cfg))))
     (bytes-from-tvec (fill-ref cfg i (f32-vec-make n 0.0) 0 n) 0 n)))
-
-;; Fill the [T*rows, D] weight table.
-(def- fill-w ((v !f32-vec) (q i64) (n i64) (d i64)) -> f32-vec
-  (if (fx= q n) v (fill-w (f32-vec-set v q (f64 (wval (fx/ q d) (fxmod q d)))) (fx+ q 1) n d)))
-
-;; Fill table row offsets 0, rows, 2 rows, ...
-(def- fill-ro ((v !i64-vec) (j i64) (n i64) (rows i64)) -> i64-vec
-  (if (fx= j n) v (fill-ro (i64-vec-set v j (fx* j rows)) (fx+ j 1) n rows)))
 
 ;; A fixed resident TBE model: weights, row offsets and its compiled one-op plan.
 (struct Model (w i64) (ro i64) (plan i64) (cfg Tbe))

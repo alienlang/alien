@@ -1,0 +1,22 @@
+;; ML top-level tests: shared typed effectful helpers (deduplicated from sibling suites).
+(module ml_root_str_effect_helpers
+  (export
+    darwin-host? darwin-p file-loc)
+
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; True iff running on macOS/Darwin.
+  (def darwin-host? () -> bool !exec
+    (let ((r (sh/exec-cmd (list "uname" "-s") "")))
+      (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Darwin"))))
+
+  ;; True on macOS/Darwin hosts (uname -s).
+  (def darwin-p () -> bool !exec
+    (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Darwin"))
+
+  ;; Counts lines in a file (number of newline-terminated lines).
+  (def file-loc ((path str)) -> i64 !fs-ro
+    (let* ((txt (read-file path))
+           (n (len txt)))
+      (if (fx= n 0) 0 (length (s/split-lines txt))))))

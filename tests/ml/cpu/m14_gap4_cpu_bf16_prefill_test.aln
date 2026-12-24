@@ -28,6 +28,7 @@
 (import ml.quant :as qnt)
 (import ml.infer_model :as mdl)
 (import ml.infer_engine :as eng)
+(import ml_cpu_pure_helpers :only (abs-f64 href iota make-seq-slots))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and deterministic data
@@ -47,10 +48,6 @@
 (def- assert-err ((label str) (res any) (needle str)) -> bool
   (assert-true (cat label ": expected error containing " needle ", got " (format-sexp res))
     (and (pairp res) (eq (car res) 'err) (strx/contains (format-sexp (cdr res)) needle))))
-
-;; Returns the absolute value of x.
-(def- abs-f64 ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Fills out[i..n) with a 31-bit LCG in [-scale, scale).
 (def- lcg-fill ((out !f32-vec) (i i64) (n i64) (s i64) (scale f64)) -> !f32-vec
@@ -98,9 +95,6 @@
          (v (dl! sess h))
          (_f (free-all! sess (list h))))
     v))
-
-;; Renders "h:<id>".
-(def- href ((h i64)) -> str (cat "h:" (str h)))
 
 ;; Renders one CPU_WPACK op line.
 (def- wpack-op ((fmt str) (w i64) (s i64) (n i64) (k i64)) -> str
@@ -332,14 +326,6 @@
            (t2 (up-w! sess (nth 1 w) (nth 2 w) seed sc)))
       (up-list! sess lp (cdr ws) (fx+ seed 1) sc (put params (cat lp (nth 0 w)) (car t2)) (cons (cdr t2) hs)))))
 
-;; Builds [0, n).
-(def- iota ((i i64) (n i64) (acc (list i64))) -> (list i64)
-  (if (fx>= i n) (reverse acc) (iota (fx+ i 1) n (cons i acc))))
-
-;; Builds (block offset) slot pairs for positions [0, n).
-(def- slot-pairs ((i i64) (n i64) (bsz i64) (acc (list i64))) -> (list i64)
-  (if (fx>= i n) (reverse acc) (slot-pairs (fx+ i 1) n bsz (cons (fxmod i bsz) (cons (fx/ i bsz) acc)))))
-
 ;; One cold prefill forward of prompt; returns the last-row logits.
 (def- prefill! ((sess rt/RtSession) (engine eng/InferEngine) (prompt (list i64))) -> f32-vec (!io !fs !net !try)
   (let* ((plen (length prompt))
@@ -348,7 +334,7 @@
          (nb (fx/ (fx+ plen (fx- bsz 1)) bsz))
          (r (assert-ok "forward"
               (mdl/infer-ragged-forward-plan! sess (eng/weightsnapshot-weights ws) (eng/weightsnapshot-plan ws)
-                (eng/inferengine-k-pools engine) (eng/inferengine-v-pools engine) nil 0 (slot-pairs 0 plen bsz nil)
+                (eng/inferengine-k-pools engine) (eng/inferengine-v-pools engine) nil 0 (make-seq-slots 0 plen bsz nil)
                 prompt (iota 0 plen nil) (list plen) (list plen) (iota 0 nb nil) nb nil nil nil))))
     (f32-vec-from-list (car r))))
 

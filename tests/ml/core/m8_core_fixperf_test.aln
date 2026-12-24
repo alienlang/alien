@@ -47,6 +47,7 @@
 (import ml.gpu_bank_check :as gbc)
 (import ml.fuse :as fu)
 (import ml.fuse_rt :as frt)
+(import ml_core_pure_helpers :only (bytes-to-list det-zero f32v->list))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and data helpers
@@ -97,12 +98,6 @@
     (let ((v (fxmod (fx+ (fx* (fx+ i seed) 2654435761) (fx* seed 40503)) 129)))
       (det-list n seed (fx+ i 1) (cons (f64/ (f64 (fx- v 64)) 64.0) acc)))))
 
-;; Converts a byte string into a list of unsigned byte values.
-(def- bytes-to-list ((raw str) (i i64) (acc (list i64))) -> (list i64)
-  (if (fx< i 0)
-    acc
-    (bytes-to-list raw (fx- i 1) (cons (byte raw i) acc))))
-
 ;; Decodes little-endian u32 words from a byte string.
 (def- bytes-to-u32-list ((raw str) (i i64) (acc (list i64))) -> (list i64)
   (if (fx< i 0)
@@ -114,10 +109,6 @@
                                            (fxor (fxshl (byte raw (fx+ off 2)) 16)
                                                  (fxshl (byte raw (fx+ off 3)) 24))))
                                acc)))))
-
-;; Converts packed f32-vec elements [0, i] into a list of f64.
-(def- f32v-loop ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
-  (if (fx< i 0) acc (f32v-loop v (fx- i 1) (cons (f32-vec-ref v i) acc))))
 
 ;; Converts packed f64-vec elements [0, i] into a list of f64.
 (def- f64v-loop ((v f64-vec) (i i64) (acc (list f64))) -> (list f64)
@@ -133,7 +124,7 @@
 
 ;; Converts a downloaded f32-vec into a list of f64.
 (def- f32v-list ((v f32-vec)) -> (list f64)
-  (f32v-loop v (fx- (f32-vec-len v) 1) nil))
+  (f32v->list v (fx- (f32-vec-len v) 1) nil))
 
 ;; Converts a downloaded f64-vec into a list of f64.
 (def- f64v-list ((v f64-vec)) -> (list f64)
@@ -678,10 +669,6 @@
          (r-sim (assert-ok "sim pow" (sim/sim-launch k '(1 1 1) (mk-args) 4000000)))
          (r-pi (assert-ok "ptx pow" (pi/ptx-launch-for-kernel ptx k '(1 1 1) (mk-args) 4000000))))
     (cons (buf-f64-list (get (cadr r-sim) "out")) (buf-f64-list (get (cadr r-pi) "out")))))
-
-;; Builds a list of n zeros.
-(def- det-zero ((n i64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (det-zero (fx- n 1) (cons 0.0 acc))))
 
 ;; Checks each kernel pow result is bit-identical to math_pure pow (all cases have exact IEEE answers).
 (def- pow-check-loop ((label str) (as (list f64)) (bs (list f64)) (got (list any)) (dt sym)) -> bool

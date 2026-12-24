@@ -32,6 +32,8 @@
 (import ml.exec_rt :as xrt)
 (import ml.trainer_core :as tc)
 (import ml.trainer :as tr)
+(import ml_core_test_helpers :only (assert-eq assert-ok))
+(import ml_core_pure_helpers :only (abs-f64))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion & numeric helpers
@@ -41,28 +43,11 @@
 (def- assert-true ((name str) (cond-val bool)) -> bool
   (if cond-val t (error (cat "ASSERTION FAILED (expected true): " name))))
 
-;; Asserts structural equality between expected and actual values.
-(def- assert-eq ((name str) (expected any) (actual any)) -> bool
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
-                " got " (format-sexp actual)))))
-
-;; Asserts res is (ok . val) and returns val.
-(def- assert-ok ((name str) (res any)) -> any
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
-
 ;; Asserts res is (err . msg) and returns msg.
 (def- assert-err ((name str) (res any)) -> any
   (if (and (pairp res) (eq (car res) 'err))
     (cdr res)
     (error (cat "ASSERTION FAILED in " name ": expected err, got " (format-sexp res)))))
-
-;; Returns |x| for f64.
-(def- abs-f64 ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Converts an exact integer or f64 JSON value to f64.
 (def- to-f64 ((v any)) -> f64
@@ -321,16 +306,16 @@
      (sh/exec-cmd (list "sleep" "0.02") "")
      (wait-for-port-file! path (fx- retries 1)))))
 
-;; Builds a deterministic C AF_UNIX proxy wrapping real rt-bin that delays PLAN_RUN by delay-ms
-;; (either once across restarts when marker-path is non-empty, or on every PLAN_RUN).
-(def- build-rt-delay-proxy! ((tmpdir str) (cc str) (name str) (rt-bin str)
-                             (delay-ms i64) (marker-path str)) -> str (!fs !fs-ro !exec !try)
+;; Writes and compiles a deterministic C AF_UNIX proxy around real rt-bin that relays one request line at a time;
+;; inc, helpers, sock, state and delay are the per-proxy C fragments spliced into the shared relay loop.
+(def- build-rt-proxy! ((tmpdir str) (cc str) (name str) (rt-bin str) (kind str) (inc str) (helpers str)
+                       (sock str) (state str) (delay str)) -> str (!fs !fs-ro !exec !try)
   (let* ((c-path (sh/path-join tmpdir (cat name ".c")))
          (bin-path (sh/path-join tmpdir name))
          (src (bytes-concat
                 (list
                   "#define _GNU_SOURCE\n"
-                  "#include <errno.h>\n#include <fcntl.h>\n#include <signal.h>\n"
+                  "#include <errno.h>\n" inc "#include <signal.h>\n"
                   "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
                   "#include <sys/socket.h>\n#include <sys/un.h>\n#include <sys/wait.h>\n"
                   "#include <unistd.h>\n"
@@ -356,12 +341,7 @@
                   "  buf[pos] = '\\0';\n"
                   "  return (ssize_t)pos;\n"
                   "}\n"
-                  "static int should_delay(const char *marker) {\n"
-                  "  if (!marker || !marker[0]) return 1;\n"
-                  "  int fd = open(marker, O_CREAT | O_EXCL | O_WRONLY, 0600);\n"
-                  "  if (fd >= 0) { close(fd); return 1; }\n"
-                  "  return 0;\n"
-                  "}\n"
+                  helpers
                   "int main(int argc, char **argv) {\n"
                   "  signal(SIGPIPE, SIG_IGN);\n"
                   "  int pfd[2]; if (pipe(pfd) != 0) return 2;\n"
@@ -382,7 +362,7 @@
                   "  if (rn <= 0) return 4;\n"
                   "  char tag[32], rsock[256], rdir[256], rbe[64];\n"
                   "  if (sscanf(rline, \"%31s %255s %255s %63s\", tag, rsock, rdir, rbe) != 4) return 5;\n"
-                  "  char psock[320]; snprintf(psock, sizeof(psock), \"%s/proxy.sock\", rdir);\n"
+                  "  char psock[320]; snprintf(psock, sizeof(psock), \"%s/" sock "\", rdir);\n"
                   "  int lfd = socket(AF_UNIX, SOCK_STREAM, 0); if (lfd < 0) return 6;\n"
                   "  struct sockaddr_un la; memset(&la, 0, sizeof(la)); la.sun_family = AF_UNIX;\n"
                   "  strncpy(la.sun_path, psock, sizeof(la.sun_path) - 1);\n"
@@ -391,7 +371,7 @@
                   "  printf(\"READY %s %s %s\\n\", psock, rdir, rbe); fflush(stdout);\n"
                   "  char *lbuf = (char *)malloc(1048576); char *rbuf = (char *)malloc(1048576);\n"
                   "  if (!lbuf || !rbuf) return 8;\n"
-                  "  int running = 1;\n"
+                  state
                   "  while (running) {\n"
                   "    int cfd = accept(lfd, NULL, NULL);\n"
                   "    if (cfd < 0) { if (errno == EINTR) continue; break; }\n"
@@ -405,9 +385,7 @@
                   "      ssize_t n = read_line(cfd, lbuf, 1048576);\n"
                   "      if (n <= 0) break;\n"
                   "      int is_sd = (strstr(lbuf, \" SHUTDOWN\") != NULL);\n"
-                  "      if (strstr(lbuf, \" PLAN_RUN \") != NULL && should_delay(\"" marker-path "\")) {\n"
-                  "        usleep(" (str (fx* delay-ms 1000)) ");\n"
-                  "      }\n"
+                  delay
                   "      if (write_all(sfd, lbuf, (size_t)n) != 0) { if (is_sd) running = 0; break; }\n"
                   "      ssize_t m = read_line(sfd, rbuf, 1048576);\n"
                   "      if (is_sd) running = 0;\n"
@@ -425,7 +403,23 @@
          (rc (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" c-path "-o" bin-path) "")))
     (if (fx= (at rc 0) 0)
       bin-path
-      (error (cat "failed compiling rt delay proxy " name ": " (at rc 2))))))
+      (error (cat "failed compiling rt " kind " proxy " name ": " (at rc 2))))))
+
+;; Builds a deterministic C AF_UNIX proxy wrapping real rt-bin that delays PLAN_RUN by delay-ms
+;; (either once across restarts when marker-path is non-empty, or on every PLAN_RUN).
+(def- build-rt-delay-proxy! ((tmpdir str) (cc str) (name str) (rt-bin str)
+                             (delay-ms i64) (marker-path str)) -> str (!fs !fs-ro !exec !try)
+  (build-rt-proxy! tmpdir cc name rt-bin "delay" "#include <fcntl.h>\n"
+                   (cat "static int should_delay(const char *marker) {\n"
+                        "  if (!marker || !marker[0]) return 1;\n"
+                        "  int fd = open(marker, O_CREAT | O_EXCL | O_WRONLY, 0600);\n"
+                        "  if (fd >= 0) { close(fd); return 1; }\n"
+                        "  return 0;\n"
+                        "}\n")
+                   "proxy.sock" "  int running = 1;\n"
+                   (cat "      if (strstr(lbuf, \" PLAN_RUN \") != NULL && should_delay(\"" marker-path "\")) {\n"
+                        "        usleep(" (str (fx* delay-ms 1000)) ");\n"
+                        "      }\n")))
 
 ;; ---------------------------------------------------------------------------
 ;; DLRM Fixture Helpers
@@ -674,201 +668,20 @@
 ;; Builds a C AF_UNIX proxy that sleeps delay-ms once on UPLOAD/UPLOAD_INLINE whenever trigger-path exists.
 (def- build-rt-upload-delay-proxy! ((tmpdir str) (cc str) (name str) (rt-bin str)
                                     (delay-ms i64) (trigger-path str)) -> str (!fs !fs-ro !exec !try)
-  (let* ((c-path (sh/path-join tmpdir (cat name ".c")))
-         (bin-path (sh/path-join tmpdir name))
-         (src (bytes-concat
-                (list
-                  "#define _GNU_SOURCE\n"
-                  "#include <errno.h>\n#include <fcntl.h>\n#include <signal.h>\n"
-                  "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
-                  "#include <sys/socket.h>\n#include <sys/un.h>\n#include <sys/wait.h>\n"
-                  "#include <unistd.h>\n"
-                  "static int write_all(int fd, const char *buf, size_t n) {\n"
-                  "  size_t off = 0;\n"
-                  "  while (off < n) {\n"
-                  "    ssize_t w = write(fd, buf + off, n - off);\n"
-                  "    if (w < 0) { if (errno == EINTR) continue; return -1; }\n"
-                  "    off += (size_t)w;\n"
-                  "  }\n"
-                  "  return 0;\n"
-                  "}\n"
-                  "static ssize_t read_line(int fd, char *buf, size_t cap) {\n"
-                  "  size_t pos = 0;\n"
-                  "  while (pos + 1 < cap) {\n"
-                  "    char ch;\n"
-                  "    ssize_t r = read(fd, &ch, 1);\n"
-                  "    if (r < 0) { if (errno == EINTR) continue; return -1; }\n"
-                  "    if (r == 0) return (ssize_t)pos;\n"
-                  "    buf[pos++] = ch;\n"
-                  "    if (ch == '\\n') break;\n"
-                  "  }\n"
-                  "  buf[pos] = '\\0';\n"
-                  "  return (ssize_t)pos;\n"
-                  "}\n"
-                  "int main(int argc, char **argv) {\n"
-                  "  signal(SIGPIPE, SIG_IGN);\n"
-                  "  int pfd[2]; if (pipe(pfd) != 0) return 2;\n"
-                  "  pid_t child = fork();\n"
-                  "  if (child < 0) return 3;\n"
-                  "  if (child == 0) {\n"
-                  "    close(pfd[0]); dup2(pfd[1], 1); close(pfd[1]);\n"
-                  "    char *args[8]; int ai = 0;\n"
-                  "    args[ai++] = \"" rt-bin "\";\n"
-                  "    for (int i = 1; i < argc && ai < 7; ++i) args[ai++] = argv[i];\n"
-                  "    args[ai] = NULL;\n"
-                  "    execv(args[0], args); _exit(127);\n"
-                  "  }\n"
-                  "  close(pfd[1]);\n"
-                  "  char rline[1024];\n"
-                  "  ssize_t rn = read_line(pfd[0], rline, sizeof(rline));\n"
-                  "  close(pfd[0]);\n"
-                  "  if (rn <= 0) return 4;\n"
-                  "  char tag[32], rsock[256], rdir[256], rbe[64];\n"
-                  "  if (sscanf(rline, \"%31s %255s %255s %63s\", tag, rsock, rdir, rbe) != 4) return 5;\n"
-                  "  char psock[320]; snprintf(psock, sizeof(psock), \"%s/uproxy.sock\", rdir);\n"
-                  "  int lfd = socket(AF_UNIX, SOCK_STREAM, 0); if (lfd < 0) return 6;\n"
-                  "  struct sockaddr_un la; memset(&la, 0, sizeof(la)); la.sun_family = AF_UNIX;\n"
-                  "  strncpy(la.sun_path, psock, sizeof(la.sun_path) - 1);\n"
-                  "  unlink(psock);\n"
-                  "  if (bind(lfd, (struct sockaddr *)&la, sizeof(la)) != 0 || listen(lfd, 8) != 0) return 7;\n"
-                  "  printf(\"READY %s %s %s\\n\", psock, rdir, rbe); fflush(stdout);\n"
-                  "  char *lbuf = (char *)malloc(1048576); char *rbuf = (char *)malloc(1048576);\n"
-                  "  if (!lbuf || !rbuf) return 8;\n"
-                  "  int running = 1;\n"
-                  "  while (running) {\n"
-                  "    int cfd = accept(lfd, NULL, NULL);\n"
-                  "    if (cfd < 0) { if (errno == EINTR) continue; break; }\n"
-                  "    int sfd = socket(AF_UNIX, SOCK_STREAM, 0);\n"
-                  "    struct sockaddr_un sa; memset(&sa, 0, sizeof(sa)); sa.sun_family = AF_UNIX;\n"
-                  "    strncpy(sa.sun_path, rsock, sizeof(sa.sun_path) - 1);\n"
-                  "    if (sfd < 0 || connect(sfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {\n"
-                  "      close(cfd); if (sfd >= 0) close(sfd); break;\n"
-                  "    }\n"
-                  "    while (running) {\n"
-                  "      ssize_t n = read_line(cfd, lbuf, 1048576);\n"
-                  "      if (n <= 0) break;\n"
-                  "      int is_sd = (strstr(lbuf, \" SHUTDOWN\") != NULL);\n"
-                  "      if ((strstr(lbuf, \" UPLOAD \") != NULL || strstr(lbuf, \" UPLOAD_INLINE \") != NULL || strstr(lbuf, \" BLOB_ALLOC \") != NULL) && unlink(\"" trigger-path "\") == 0) {\n"
-                  "        usleep(" (str (fx* delay-ms 1000)) ");\n"
-                  "      }\n"
-                  "      if (write_all(sfd, lbuf, (size_t)n) != 0) { if (is_sd) running = 0; break; }\n"
-                  "      ssize_t m = read_line(sfd, rbuf, 1048576);\n"
-                  "      if (is_sd) running = 0;\n"
-                  "      if (m <= 0) break;\n"
-                  "      if (write_all(cfd, rbuf, (size_t)m) != 0) break;\n"
-                  "      if (is_sd) break;\n"
-                  "    }\n"
-                  "    close(sfd); close(cfd);\n"
-                  "  }\n"
-                  "  close(lfd); unlink(psock); free(lbuf); free(rbuf);\n"
-                  "  int st = 0; waitpid(child, &st, 0);\n"
-                  "  return 0;\n"
-                  "}\n")))
-         (_w (write-file c-path src))
-         (rc (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" c-path "-o" bin-path) "")))
-    (if (fx= (at rc 0) 0)
-      bin-path
-      (error (cat "failed compiling rt upload delay proxy " name ": " (at rc 2))))))
+  (build-rt-proxy! tmpdir cc name rt-bin "upload delay" "#include <fcntl.h>\n" "" "uproxy.sock" "  int running = 1;\n"
+                   (cat "      if ((strstr(lbuf, \" UPLOAD \") != NULL || strstr(lbuf, \" UPLOAD_INLINE \") != NULL"
+                        " || strstr(lbuf, \" BLOB_ALLOC \") != NULL) && unlink(\"" trigger-path "\") == 0) {\n"
+                        "        usleep(" (str (fx* delay-ms 1000)) ");\n"
+                        "      }\n")))
 
 ;; Builds a C AF_UNIX proxy delaying the first PLAN_RUN by first-ms and all subsequent PLAN_RUNs by next-ms.
 (def- build-rt-twotier-delay-proxy! ((tmpdir str) (cc str) (name str) (rt-bin str)
                                      (first-ms i64) (next-ms i64)) -> str (!fs !fs-ro !exec !try)
-  (let* ((c-path (sh/path-join tmpdir (cat name ".c")))
-         (bin-path (sh/path-join tmpdir name))
-         (src (bytes-concat
-                (list
-                  "#define _GNU_SOURCE\n"
-                  "#include <errno.h>\n#include <signal.h>\n"
-                  "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
-                  "#include <sys/socket.h>\n#include <sys/un.h>\n#include <sys/wait.h>\n"
-                  "#include <unistd.h>\n"
-                  "static int write_all(int fd, const char *buf, size_t n) {\n"
-                  "  size_t off = 0;\n"
-                  "  while (off < n) {\n"
-                  "    ssize_t w = write(fd, buf + off, n - off);\n"
-                  "    if (w < 0) { if (errno == EINTR) continue; return -1; }\n"
-                  "    off += (size_t)w;\n"
-                  "  }\n"
-                  "  return 0;\n"
-                  "}\n"
-                  "static ssize_t read_line(int fd, char *buf, size_t cap) {\n"
-                  "  size_t pos = 0;\n"
-                  "  while (pos + 1 < cap) {\n"
-                  "    char ch;\n"
-                  "    ssize_t r = read(fd, &ch, 1);\n"
-                  "    if (r < 0) { if (errno == EINTR) continue; return -1; }\n"
-                  "    if (r == 0) return (ssize_t)pos;\n"
-                  "    buf[pos++] = ch;\n"
-                  "    if (ch == '\\n') break;\n"
-                  "  }\n"
-                  "  buf[pos] = '\\0';\n"
-                  "  return (ssize_t)pos;\n"
-                  "}\n"
-                  "int main(int argc, char **argv) {\n"
-                  "  signal(SIGPIPE, SIG_IGN);\n"
-                  "  int pfd[2]; if (pipe(pfd) != 0) return 2;\n"
-                  "  pid_t child = fork();\n"
-                  "  if (child < 0) return 3;\n"
-                  "  if (child == 0) {\n"
-                  "    close(pfd[0]); dup2(pfd[1], 1); close(pfd[1]);\n"
-                  "    char *args[8]; int ai = 0;\n"
-                  "    args[ai++] = \"" rt-bin "\";\n"
-                  "    for (int i = 1; i < argc && ai < 7; ++i) args[ai++] = argv[i];\n"
-                  "    args[ai] = NULL;\n"
-                  "    execv(args[0], args); _exit(127);\n"
-                  "  }\n"
-                  "  close(pfd[1]);\n"
-                  "  char rline[1024];\n"
-                  "  ssize_t rn = read_line(pfd[0], rline, sizeof(rline));\n"
-                  "  close(pfd[0]);\n"
-                  "  if (rn <= 0) return 4;\n"
-                  "  char tag[32], rsock[256], rdir[256], rbe[64];\n"
-                  "  if (sscanf(rline, \"%31s %255s %255s %63s\", tag, rsock, rdir, rbe) != 4) return 5;\n"
-                  "  char psock[320]; snprintf(psock, sizeof(psock), \"%s/tproxy.sock\", rdir);\n"
-                  "  int lfd = socket(AF_UNIX, SOCK_STREAM, 0); if (lfd < 0) return 6;\n"
-                  "  struct sockaddr_un la; memset(&la, 0, sizeof(la)); la.sun_family = AF_UNIX;\n"
-                  "  strncpy(la.sun_path, psock, sizeof(la.sun_path) - 1);\n"
-                  "  unlink(psock);\n"
-                  "  if (bind(lfd, (struct sockaddr *)&la, sizeof(la)) != 0 || listen(lfd, 8) != 0) return 7;\n"
-                  "  printf(\"READY %s %s %s\\n\", psock, rdir, rbe); fflush(stdout);\n"
-                  "  char *lbuf = (char *)malloc(1048576); char *rbuf = (char *)malloc(1048576);\n"
-                  "  if (!lbuf || !rbuf) return 8;\n"
-                  "  int running = 1, plan_cnt = 0;\n"
-                  "  while (running) {\n"
-                  "    int cfd = accept(lfd, NULL, NULL);\n"
-                  "    if (cfd < 0) { if (errno == EINTR) continue; break; }\n"
-                  "    int sfd = socket(AF_UNIX, SOCK_STREAM, 0);\n"
-                  "    struct sockaddr_un sa; memset(&sa, 0, sizeof(sa)); sa.sun_family = AF_UNIX;\n"
-                  "    strncpy(sa.sun_path, rsock, sizeof(sa.sun_path) - 1);\n"
-                  "    if (sfd < 0 || connect(sfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {\n"
-                  "      close(cfd); if (sfd >= 0) close(sfd); break;\n"
-                  "    }\n"
-                  "    while (running) {\n"
-                  "      ssize_t n = read_line(cfd, lbuf, 1048576);\n"
-                  "      if (n <= 0) break;\n"
-                  "      int is_sd = (strstr(lbuf, \" SHUTDOWN\") != NULL);\n"
-                  "      if (strstr(lbuf, \" PLAN_RUN \") != NULL) {\n"
-                  "        plan_cnt++;\n"
-                  "        usleep(plan_cnt == 1 ? " (str (fx* first-ms 1000)) " : " (str (fx* next-ms 1000)) ");\n"
-                  "      }\n"
-                  "      if (write_all(sfd, lbuf, (size_t)n) != 0) { if (is_sd) running = 0; break; }\n"
-                  "      ssize_t m = read_line(sfd, rbuf, 1048576);\n"
-                  "      if (is_sd) running = 0;\n"
-                  "      if (m <= 0) break;\n"
-                  "      if (write_all(cfd, rbuf, (size_t)m) != 0) break;\n"
-                  "      if (is_sd) break;\n"
-                  "    }\n"
-                  "    close(sfd); close(cfd);\n"
-                  "  }\n"
-                  "  close(lfd); unlink(psock); free(lbuf); free(rbuf);\n"
-                  "  int st = 0; waitpid(child, &st, 0);\n"
-                  "  return 0;\n"
-                  "}\n")))
-         (_w (write-file c-path src))
-         (rc (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" c-path "-o" bin-path) "")))
-    (if (fx= (at rc 0) 0)
-      bin-path
-      (error (cat "failed compiling rt twotier delay proxy " name ": " (at rc 2))))))
+  (build-rt-proxy! tmpdir cc name rt-bin "twotier delay" "" "" "tproxy.sock" "  int running = 1, plan_cnt = 0;\n"
+                   (cat "      if (strstr(lbuf, \" PLAN_RUN \") != NULL) {\n"
+                        "        plan_cnt++;\n"
+                        "        usleep(plan_cnt == 1 ? " (str (fx* first-ms 1000)) " : " (str (fx* next-ms 1000)) ");\n"
+                        "      }\n")))
 
 ;; Computes offline exact reference (logit . prob) for any dense-vals list and standard sparse bags.
 (def- offline-ref-dense ((cfg rec/DlrmCfg) (params (map str (map str ten/Tensor)))

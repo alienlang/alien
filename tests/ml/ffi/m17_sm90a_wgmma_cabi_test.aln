@@ -8,6 +8,10 @@
 (import str :as s)
 (import ml.bin_codec :as bc)
 (import ml.math_pure :as mp)
+(import ml_ffi_bin_codec_effect_helpers :only (get-f32 pack-f32-list! put-f32!))
+(import ml_ffi_bin_codec_pure_helpers :only (f32 ref-f32-to-bf16))
+(import ml_ffi_effect_helpers :only (get-i32-le get-u16-le put-u16-le! put-u32-le!))
+(import ml_ffi_pure_helpers :only (abs-diff dt-bf16 dt-f32 dt-i32 dt-u8 near-f64 pow2-f64 rt-e-dtype rt-e-inval rt-e-poisoned rt-e-stale rt-e-unsupported rt-ok))
 
 ;; ---------------------------------------------------------------------------
 ;; C ABI imports (ext/ml/rt_ffi_api.h + ext/ml/rt_dlpack.h + POSIX)
@@ -52,30 +56,8 @@
 ;; Constants & low-level memory helpers
 ;; ---------------------------------------------------------------------------
 
-;; RT_FFI_OK status code.
-(def- rt-ok () -> i64 0)
-;; RT_FFI_E_INVAL status code.
-(def- rt-e-inval () -> i64 -1)
 ;; RT_FFI_E_CLOSED status code.
 (def- rt-e-closed () -> i64 -3)
-;; RT_FFI_E_STALE status code.
-(def- rt-e-stale () -> i64 -7)
-;; RT_FFI_E_DTYPE status code.
-(def- rt-e-dtype () -> i64 -8)
-;; RT_FFI_E_UNSUPPORTED status code.
-(def- rt-e-unsupported () -> i64 -9)
-;; RT_FFI_E_POISONED status code.
-(def- rt-e-poisoned () -> i64 -10)
-
-;; RT_FFI_F32 dtype constant.
-(def- dt-f32 () -> i64 0)
-;; RT_FFI_I32 dtype constant.
-(def- dt-i32 () -> i64 2)
-;; RT_FFI_BF16 dtype constant.
-(def- dt-bf16 () -> i64 8)
-;; RT_FFI_U8 dtype constant.
-(def- dt-u8 () -> i64 9)
-
 ;; WGMMA softmax full attention mode.
 (def- attn-softmax-full () -> i64 0)
 ;; WGMMA softmax causal attention mode.
@@ -110,78 +92,15 @@
 (def- unsetenv! ((k str)) -> bool (!io !ffi)
   (check! (cat "unsetenv " k) (fx= (c-unsetenv k) 0)))
 
-;; Writes u16 little-endian at p+off.
-(def- put-u16-le! ((p i64) (off i64) (u i64)) -> bool !ffi
-  (ffi-write-u8 p off (fxand u 255))
-  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
-  t)
-
-;; Reads u16 little-endian at p+off.
-(def- get-u16-le ((p i64) (off i64)) -> i64 !ffi
-  (fxor (ffi-read-u8 p off) (fxshl (ffi-read-u8 p (fx+ off 1)) 8)))
-
-;; Writes u32 little-endian at p+off.
-(def- put-u32-le! ((p i64) (off i64) (u i64)) -> bool !ffi
-  (ffi-write-u8 p off (fxand u 255))
-  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
-  (ffi-write-u8 p (fx+ off 2) (fxand (fxshr u 16) 255))
-  (ffi-write-u8 p (fx+ off 3) (fxand (fxshr u 24) 255))
-  t)
-
-;; Reads u32 little-endian at p+off.
-(def- get-u32-le ((p i64) (off i64)) -> i64 !ffi
-  (let ((b0 (ffi-read-u8 p off))
-        (b1 (ffi-read-u8 p (fx+ off 1)))
-        (b2 (ffi-read-u8 p (fx+ off 2)))
-        (b3 (ffi-read-u8 p (fx+ off 3))))
-    (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24)))))
-
-;; Reads signed i32 little-endian at p+off.
-(def- get-i32-le ((p i64) (off i64)) -> i64 !ffi
-  (let ((u (get-u32-le p off)))
-    (if (fx>= u 2147483648) (fx- u 4294967296) u)))
-
-;; Writes f32 bits at p+off.
-(def- put-f32! ((p i64) (off i64) (v f64)) -> bool !ffi
-  (put-u32-le! p off (bc/f32-to-bits v)))
-
 ;; Writes raw f32 bit pattern u at p+off.
 (def- put-f32-bits! ((p i64) (off i64) (u i64)) -> bool !ffi
   (put-u32-le! p off u))
-
-;; Reads f32 at p+off as f64.
-(def- get-f32 ((p i64) (off i64)) -> f64 !ffi
-  (bc/bits-to-f32 (get-u32-le p off)))
-
-;; Computes |a - b| in f64.
-(def- abs-diff ((a f64) (b f64)) -> f64
-  (let ((d (f64- a b))) (if (f64< d 0.0) (f64- 0.0 d) d)))
-
-;; NaN-safe finite proximity predicate: returns nil whenever a, b, or (a - b) is NaN.
-(def- near-f64 ((a f64) (b f64) (tol f64)) -> bool
-  (let ((d (f64- a b)))
-    (and (f64= a a) (f64= b b) (f64= d d) (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) tol)))))
 
 ;; Returns true iff x is NaN.
 (def- nan-p ((x f64)) -> bool (not (f64= x x)))
 
 ;; Returns true iff x is -Infinity.
 (def- neg-inf-p ((x f64)) -> bool (and (f64< x -1e300) (f64= x (f64* x 2.0))))
-
-;; Rounds f64 to IEEE-754 single precision.
-(def- f32 ((x f64)) -> f64 (bc/bits-to-f32 (bc/f32-to-bits x)))
-
-;; Computes exact 2^exp as f64.
-(def- pow2-f64 ((e i64)) -> f64
-  (bits->f64 (u64-shl (fx+ e 1023) 52)))
-
-;; Encodes f64 into BF16 u16 (round-to-nearest-even + quiet NaN).
-(def- f32-to-bf16 ((x f64)) -> i64
-  (let ((u (bc/f32-to-bits x)))
-    (if (fx> (fxand u 2147483647) 2139095040)
-      (fxand (fxor (fxshr u 16) 64) 65535)
-      (let ((lsb (fxand (fxshr u 16) 1)))
-        (fxand (fxshr (fx+ (fx+ u 32767) lsb) 16) 65535)))))
 
 ;; Decodes BF16 u16 to f64.
 (def- bf16-to-f32 ((h i64)) -> f64
@@ -284,16 +203,12 @@
       (c-free buf)
       h)))
 
-;; Packs a list of f64 values as f32 and uploads as RT_FFI_F32.
-(def- pack-f32-loop! ((p i64) (xs (list f64)) (i i64)) -> bool !ffi
-  (if (null xs) t (progn (put-f32! p (fx* i 4) (car xs)) (pack-f32-loop! p (cdr xs) (fx+ i 1)))))
-
 ;; Uploads a list of f64 values as RT_FFI_F32.
 (def- up-f32-list! ((st i64) (xs (list f64))) -> i64 (!io !ffi)
   (let* ((n (len xs))
          (buf (c-calloc n 4)))
     (check! "calloc f32" (not (fx= buf 0)))
-    (pack-f32-loop! buf xs 0)
+    (pack-f32-list! buf xs 0)
     (let ((h (up-buf! st (dt-f32) buf n)))
       (c-free buf)
       h)))
@@ -422,7 +337,7 @@
         (let ((c (ref-f32-to-e4m3 v)))
           (ffi-write-u8 raw i c)
           (fill-det-qkv! raw (f64-vec-set fv i (ref-e4m3-to-f32 c)) (fx+ i 1) n base scale fp8))
-        (let ((b (f32-to-bf16 v)))
+        (let ((b (ref-f32-to-bf16 v)))
           (put-u16-le! raw (fx* i 2) b)
           (fill-det-qkv! raw (f64-vec-set fv i (bf16-to-f32 b)) (fx+ i 1) n base scale fp8))))))
 
@@ -487,7 +402,7 @@
            (v (f32 (f64* (f64-vec-ref exp-o dd) oscale))))
       (if out-fp8
         (check! "attn fp8 out" (fx= (ffi-read-u8 out-got idx) (ref-f32-to-e4m3 v)))
-        (let ((eb (bf16-to-f32 (f32-to-bf16 v)))
+        (let ((eb (bf16-to-f32 (ref-f32-to-bf16 v)))
               (gb (bf16-to-f32 (get-u16-le out-got (fx* idx 2)))))
           (check! "attn bf16 out" (near-f64 eb gb 1e-4))))
       (check-attn-out-loop! exp-o out-got qbase oscale out-fp8 (fx+ dd 1) d))))
@@ -676,7 +591,7 @@
          (hcuq (up-i32-list! st (list -5 2 99)))
          (hcuk (up-i32-list! st (list -1 0 10)))
          (obuf (c-calloc 384 2))
-         (_fo (fill-u16-const! obuf 0 384 (f32-to-bf16 9.0)))
+         (_fo (fill-u16-const! obuf 0 384 (ref-f32-to-bf16 9.0)))
          (hout (up-buf! st (dt-bf16) obuf 384))
          (hlse (up-f32-list! st (list 1.0 2.0 3.0 4.0 5.0 6.0)))
          (desc (make-attn-desc! hq hk hv hcuq hcuk hout hlse 2 3 0 2 2 1 64 (attn-softmax-full) 0.125 1.0)))
@@ -762,7 +677,7 @@
         (progn
           (put-f32! raw (fx* i 4) v)
           (fill-det-bias! raw (f64-vec-set bv i v) (fx+ i 1) n base is-f32))
-        (let ((b (f32-to-bf16 v)))
+        (let ((b (ref-f32-to-bf16 v)))
           (put-u16-le! raw (fx* i 2) b)
           (fill-det-bias! raw (f64-vec-set bv i (bf16-to-f32 b)) (fx+ i 1) n base is-f32))))))
 
@@ -803,7 +718,7 @@
            (check! "gg fp8 out" (fx= (ffi-read-u8 out-got idx) (ref-f32-to-e4m3 y))))
           (t
            (let ((gv (bf16-to-f32 (get-u16-le out-got (fx* idx 2))))
-                 (ev (bf16-to-f32 (f32-to-bf16 y))))
+                 (ev (bf16-to-f32 (ref-f32-to-bf16 y))))
              (check! "gg bf16 out" (near-f64 gv ev 1e-4)))))
         (check-gg-cols! ctx g m ag (fx+ n 1))))))
 
@@ -919,8 +834,8 @@
   (let ((xb (c-calloc 1 2))
         (wb (c-calloc 2 2)))
     (put-u16-le! xb 0 32704)
-    (put-u16-le! wb 0 (f32-to-bf16 1.0))
-    (put-u16-le! wb 2 (f32-to-bf16 -2.0))
+    (put-u16-le! wb 0 (ref-f32-to-bf16 1.0))
+    (put-u16-le! wb 2 (ref-f32-to-bf16 -2.0))
     (test-gg-nan-loop! st xb wb 0)
     (c-free wb)
     (c-free xb)

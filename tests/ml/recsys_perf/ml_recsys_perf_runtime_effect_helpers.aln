@@ -1,0 +1,42 @@
+;; ML recsys_perf tests: shared typed effectful helpers (deduplicated from sibling suites).
+(module ml_recsys_perf_runtime_effect_helpers
+  (export
+    download-f64! free-hmap! free-hs! rpc-fail! upload-f64!)
+
+  (import ml.runtime :as rt)
+  (import ml_recsys_perf_pure_helpers :only (f32v->list))
+
+  ;; Downloads a GPU tensor handle of dtype dt to a host f64 list.
+  (def download-f64! ((sess rt/RtSession) (dt sym) (h i64)) -> (list f64) (!io !fs-ro !net !try)
+    (let ((r (cond
+               ((eq dt 'bf16) (rt/rt-download-bf16 sess h))
+               ((eq dt 'f16) (rt/rt-download-f16 sess h))
+               (t (rt/rt-download-f32 sess h)))))
+      (if (eq (car r) 'err) (error (cat "download-f64! failed: " (str (cdr r))))
+        (let ((fv (cdr r))) (f32v->list fv 0 (f32-vec-len fv) nil)))))
+
+  ;; Frees all handles in a string->handle map.
+  (def free-hmap! ((sess rt/RtSession) (m (map str i64)) (ks (list str))) -> bool (!io !net !try)
+    (if (null ks) t
+      (let ((_ (rt/rt-free sess (get m (car ks)))))
+        (free-hmap! sess m (cdr ks)))))
+
+  ;; Frees a list of GPU tensor handles.
+  (def free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+    (if (null hs) t
+      (let ((_r (rt/rt-free sess (car hs))))
+        (free-hs! sess (cdr hs)))))
+
+  ;; Send one V1 command that must fail, returning the error text.
+  (def rpc-fail! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
+    (let ((x (rt/rt-rpc sess cmd)))
+      (if (eq (car x) 'ok) (error (cat cmd ": unexpectedly succeeded")) (str (cdr x)))))
+
+  ;; Uploads a list of f64 values as a GPU tensor of dtype dt on sess, returning handle.
+  (def upload-f64! ((sess rt/RtSession) (dt sym) (vals (list f64))) -> i64 (!io !fs !net !try)
+    (let* ((fv (f32-vec-from-list vals))
+           (r (cond
+                ((eq dt 'bf16) (rt/rt-upload-bf16 sess fv))
+                ((eq dt 'f16) (rt/rt-upload-f16 sess fv))
+                (t (rt/rt-upload-f32 sess fv)))))
+      (if (eq (car r) 'err) (error (cat "upload-f64! failed: " (str (cdr r)))) (cdr r)))))

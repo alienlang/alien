@@ -9,6 +9,8 @@
 ;;;     INT32_MIN / INT32_MAX, and the current fesetround mode never changes the result.
 ;;; Prints M13_OPUS2_R45_NEON_QUANT_PASSED on success (M13_OPUS2_R45_NEON_QUANT_FAILED (n) and exit 1 otherwise).
 
+(import ml_fixtures_effect_helpers :only (fill-bytes!))
+
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c r45-quantize "r45_quantize" ((src c-ptr) (dst c-ptr) (n i64) (scale c-ptr)) -> i32)
@@ -50,10 +52,6 @@
            0
            (fail (cat "underflowed scale: element " (str i) " does not dequantize exactly")))
          (dequant-fail p sc (fx+ i 1) (cdr xs)))))
-
-;; Fills n bytes of host p with byte b.
-(def- fill-bytes! ((p int) (i i64) (n i64) (b i64)) -> bool !ffi
-  (or (fx>= i n) (progn (ffi-write-u8 p i b) (fill-bytes! p (fx+ i 1) n b))))
 
 ;; Quantizes the row (binary32 bits, an exact-size source) into a dbytes destination (pre-filled with 0x55 when fill)
 ;; with an initial scale of bits sc0; (accepted codes scale-bits). Exact buffers let Memcheck see any overrun.

@@ -18,12 +18,11 @@
 (import ml.ptx_interp :as pi)
 (import ml.cuda_recsys_cross :as rc)
 (import ml_recsys_test_helpers :only (assert-true fill-det-loop param-refs unwrap))
+(import ml_recsys_pure_helpers :only (f64->f32 parse-hex-go))
+(import ml_recsys_str_pure_helpers :only (str-contains))
 
 (def- assert-err ((msg str) (r any)) -> bool
   (if (and (pairp r) (eq (car r) 'err)) t (error (cat "ASSERT_ERR_FAIL: " msg " got " (format-sexp r)))))
-
-(def- str-contains ((hay str) (needle str)) -> bool
-  (fx>= (s/index-of hay needle) 0))
 
 (def- check-kspecs ((ks (list rc/RcKSpec))) -> bool
   (if (null ks) t
@@ -37,17 +36,8 @@
 (def- ptx-parse-u64 ((tok str)) -> i64
   (let ((t (s/trim tok)))
     (if (s/starts-with t "0x")
-      (ptx-hex-loop t 2 (len t) 0)
+      (parse-hex-go t 2 (len t) 0)
       (let ((v (s/parse-int-strict t))) (if (null v) 0 v)))))
-
-(def- ptx-hex-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
-  (if (fx>= i n) acc
-    (let* ((c (byte s i))
-           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-                    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
-                    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-                    (t 0))))
-      (ptx-hex-loop s (fx+ i 1) n (fx+ (fxshl acc 4) d)))))
 
 ;; Splits a PTX instruction line into (op . args-list).
 (def- ptx-split-args ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
@@ -749,12 +739,6 @@
 
 (def- mk-det-f64 ((n i64) (salt i64) (scale f64)) -> f64-vec
   (let (((v !f64-vec) (f64-vec-make n 0.0))) (fill-det-loop v 0 n salt scale)))
-
-(def- f64->f32-loop ((a f64-vec) (out !f32-vec) (i i64) (n i64)) -> f32-vec
-  (if (fx>= i n) out (f64->f32-loop a (f32-vec-set out i (f64-vec-ref a i)) (fx+ i 1) n)))
-
-(def- f64->f32 ((a f64-vec)) -> f32-vec
-  (let* ((n (len a)) ((o !f32-vec) (f32-vec-make n 0.0))) (f64->f32-loop a o 0 n)))
 
 (def- sig64 ((x f64)) -> f64 (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 x)))))
 

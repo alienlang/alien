@@ -17,14 +17,12 @@
 (import ml.cuda_streams :as cs)
 (import ml_llm_test_helpers :only (cli-get parse-i64 wait-all!))
 (import ml_llm_runtime_helpers :only (expect-err! free-list! rpc!))
+(import ml_llm_effect_helpers :only (cuda-host-p spawn-workers!))
+(import ml_llm_pure_helpers :only (check! f64abs))
 
 ;; Unwraps (ok . v) or fails with context label.
 (def- ok! ((label str) (res (pair sym any))) -> any
   (if (eq (car res) 'ok) (cdr res) (error (cat "FAIL [" label "]: " (str (cdr res))))))
-
-;; Asserts cond-v is true, raising label otherwise.
-(def- check! ((label str) (cond-v bool)) -> bool
-  (if cond-v t (error (cat "ASSERTION FAILED: " label))))
 
 ;; Parses i64 from RPC response.
 (def- rpc-i64! ((sess rt/RtSession) (cmd str) (label str)) -> i64 (!io !net !try)
@@ -47,9 +45,6 @@
 ;; Returns active_handles count.
 (def- active-handles! ((sess rt/RtSession)) -> i64 (!io !fs !net !try)
   (parse-i64 (get (ok! "info" (rt/rt-info sess)) "active_handles") -1))
-
-;; Absolute value of f64.
-(def- f64abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Format f64 to 6 decimals.
 (def- fmt6 ((x f64)) -> str
@@ -761,25 +756,11 @@
       (check! "active_handles == 0" (fx= ah 0))
       (if (fx= rank 0) (print-err "PASS m15_8gpu_train_oss_parity_test") nil) 0)))
 
-;; Spawns W worker processes.
-(def- spawn-workers! ((self str) (rt-bin str) (w i64) (port str) (r i64)
-                      (acc (list i64))) -> (list i64) (!exec)
-  (if (fx>= r w) (reverse acc)
-    (spawn-workers! self rt-bin w port (fx+ r 1)
-      (cons (proc-spawn (list "/usr/bin/env" "NCCL_SHM_DISABLE=0"
-                              self "--call" "xa-cli-main" "--" "--role" "worker"
-                              "--rt" rt-bin "--rank" (str r) "--world" (str w)
-                              "--port" port)) acc))))
-
 ;; Checks that at least 8 CUDA GPUs exist; prints [SKIP] otherwise.
 (def- check-gpus! ((rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let ((r (rt/rt-start-device rt-bin "cuda" 7)))
     (if (eq (car r) 'ok) (progn (rt/rt-stop (cdr r)) t)
       (progn (print-err "[SKIP] m15_8gpu_train_oss_parity_test: fewer than 8 CUDA GPUs") nil))))
-
-;; Fast early check: returns t when /dev/nvidiactl exists (CUDA host).
-(def- cuda-host-p () -> bool !fs-ro
-  (sh/exists-p "/dev/nvidiactl"))
 
 ;; Entrypoint for the 8-GPU FSDP8 parity test.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)

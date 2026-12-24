@@ -1,0 +1,21 @@
+;; ML ffi tests: shared typed pure helpers (deduplicated from sibling suites).
+(module ml_ffi_bin_codec_pure_helpers
+  (export
+    f32 ref-bf16-to-f32 ref-f32-to-bf16)
+
+  (import ml.bin_codec :as bc)
+
+  ;; Rounds f64 to IEEE-754 single precision.
+  (def f32 ((x f64)) -> f64 (bc/bits-to-f32 (bc/f32-to-bits x)))
+
+  ;; Decodes BF16 u16 to f64.
+  (def ref-bf16-to-f32 ((b i64)) -> f64
+    (bc/bits-to-f32 (fxshl (fxand b 65535) 16)))
+
+  ;; Encodes f64 into BF16 u16 (round-to-nearest-even + quiet NaN).
+  (def ref-f32-to-bf16 ((f f64)) -> i64
+    (let ((u (bc/f32-to-bits f)))
+      (if (fx> (fxand u 2147483647) 2139095040)
+        (fxand (fxor (fxshr u 16) 64) 65535)
+        (let ((lsb (fxand (fxshr u 16) 1)))
+          (fxand (fxshr (fx+ (fx+ u 32767) lsb) 16) 65535))))))
