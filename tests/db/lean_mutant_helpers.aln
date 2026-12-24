@@ -1,0 +1,790 @@
+;;; tests/db/lean_mutant_helpers.aln -- Live semantic-mutation gate shared by the AlienDB and AlienDB Mobile suites.
+;;; Each case edits one unique production `.aln` occurrence inside a disposable snapshot and must then show, in order:
+;;; stale-output rejection by the shipped extraction checker, a changed generated definition after re-extraction, a
+;;; rejection of the frozen proof inside the named theorem, and a kernel-checked refutation of the frozen contract
+;;; statement. A broken proof without that refutation is INVALID, never KILLED. Generated Lean is never edited.
+;;; The refutation is only compiled where its script runs. A separate Audit.lean, which runs no script, then reads the
+;;; compiled module as data, replays it through the kernel, and alone reports the statement and its axioms.
+;;; Callers choose an edit and a tactic script only: the Lean goal and the required outcome follow from a closed case
+;;; kind, and the case constructor is private, so no caller can earn KILLED by proving some other statement.
+
+(module lean_mutant_helpers
+  (import sh :as sh)
+  (import str :as s)
+  (import verify_mutants :as vm)
+  (export LeanSuite make-LeanSuite LeanCase kill const-kill closed renamed preserved refactor-invalid unrelated-goal
+          no-op run-suite)
+
+  ;; Closed set of case kinds. Semantic mutants are SemanticKill; the others are controls of the gate itself.
+  (data CaseKind (SemanticKill) (PreservedClaim) (RefactorInvalid) (UnrelatedGoal) (NoOpEdit))
+  ;; Production modules, checker and generator commands and frozen Lean files of one extracted-proof family. `manifest`
+  ;; names the run_verify.aln definition that lists its extraction roots; `sources` and `roots` are the reviewed copies.
+  (struct LeanSuite (name str) (dir str) (ext-mod str) (proof-mod str) (contract str) (checker (list str))
+                    (regen (list str)) (preludes (list str)) (manifest str) (sources (list str)) (roots (list str))
+                    (cases (list LeanCase)) (controls (list LeanCase)))
+  ;; One edit, the generated definition it must change, and the tactic script offered for the goal of its kind.
+  (struct LeanCase (kind CaseKind) (mut vm/MutantSpec) (def-name str) (script str))
+  ;; A case in flight: live until a stage assigns its final status.
+  (struct Run (lc LeanCase) (dir str) (status str) (detail str) (ms i64))
+  ;; Resolved tools and frozen inputs shared by every stage.
+  (struct Ctx (suite LeanSuite) (root str) (tmp str) (lean str) (jobs i64) (ext str) (contract str)
+              (sigs (map str str)))
+
+  (type JobResult (tuple str i64 str str i64))
+
+  ;; Semantic mutant: `witness` closes `Not FrozenClaim` from `h : FrozenClaim`.
+  (def kill ((def-name str) (file str) (thm str) (needle str) (repl str) (witness str)) -> LeanCase
+    (make-LeanCase (SemanticKill) (vm/make-file-mutant def-name file thm needle repl) def-name (cat "intro h\n  " witness)))
+
+  ;; Witness for a statement without binders: evaluate it on the regenerated definitions.
+  (def closed () -> str "exact absurd h (by unfold FrozenClaim; decide)")
+
+  ;; Mutate the literal of a nullary accessor against a statement without binders.
+  (def const-kill ((file str) (thm str) (accessor str) (old str) (new str)) -> LeanCase
+    (let ((head (cat " " accessor " () -> i64 ")))
+      (kill (lean-name (string-downcase accessor)) file thm (cat head old ")") (cat head new ")") (closed))))
+
+  ;; Give an additional mutant of an already covered root its own identifier.
+  (def renamed ((id str) (lc LeanCase)) -> LeanCase (relabel id lc (SemanticKill) (LeanCase-script lc)))
+
+  ;; Control over a behavior-preserving edit of the definition that `real` breaks: the frozen proof fails, yet the very
+  ;; script that refutes the claim for `real` must be rejected. preflight requires `real` to be a mutant of the suite.
+  (def refactor-invalid ((id str) (real LeanCase) (needle str) (repl str)) -> LeanCase
+    (make-LeanCase (RefactorInvalid) (vm/make-file-mutant id (vm/MutantEdit-file (case-edit real)) (case-thm real) needle repl)
+                   (LeanCase-def-name real) (LeanCase-script real)))
+
+  ;; Control over the same edit: `proof` must establish the frozen statement itself, so no refutation can exist.
+  (def preserved ((id str) (lc LeanCase) (proof str)) -> LeanCase (relabel id lc (PreservedClaim) proof))
+
+  ;; Control over a real mutant whose script proves only the unrelated goal `True`: it must not count as a kill.
+  (def unrelated-goal ((id str) (lc LeanCase)) -> LeanCase (relabel id lc (UnrelatedGoal) "exact True.intro"))
+
+  ;; Edit that must leave the extraction byte-identical and therefore never reach Lean.
+  (def no-op ((id str) (file str) (thm str) (needle str) (repl str)) -> LeanCase
+    (make-LeanCase (NoOpEdit) (vm/make-file-mutant id file thm needle repl) "" "intro h"))
+
+  ;; Copy a case under another identifier, kind and script.
+  (def- relabel ((id str) (lc LeanCase) (kind CaseKind) (script str)) -> LeanCase
+    (let ((m (LeanCase-mut lc)))
+      (make-LeanCase kind (vm/make-multi-mutant id (vm/MutantSpec-target-thm m) (vm/MutantSpec-edits m))
+                     (LeanCase-def-name lc) script)))
+
+  ;; The only outcome that satisfies a case of this kind.
+  (def- expected ((kind CaseKind)) -> str
+    (match kind
+      ((SemanticKill) "KILLED")
+      ((PreservedClaim) "PRESERVED")
+      ((RefactorInvalid) "REFACTOR_INVALID")
+      ((UnrelatedGoal) "UNRELATED_REJECTED")
+      ((NoOpEdit) "NO-OP")))
+
+  ;; Name of the Lean theorem that a case of this kind must state.
+  (def- verdict-name ((kind CaseKind)) -> str (match kind ((PreservedClaim) "preserve") (_ "refute")))
+
+  ;; Goal of that theorem. Every kind except PreservedClaim states the negation of the frozen contract statement.
+  (def- verdict-goal ((kind CaseKind)) -> str (match kind ((PreservedClaim) "FrozenClaim") (_ "Not FrozenClaim")))
+
+  ;; Lean spelling of an Alien root name.
+  (def- lean-name ((root str)) -> str (s/replace-all (s/replace-all root "-" "_") "?" "_p"))
+
+  (def- case-id ((lc LeanCase)) -> str (vm/MutantSpec-id (LeanCase-mut lc)))
+  (def- case-thm ((lc LeanCase)) -> str (vm/MutantSpec-target-thm (LeanCase-mut lc)))
+  (def- case-edit ((lc LeanCase)) -> vm/MutantEdit (car (vm/MutantSpec-edits (LeanCase-mut lc))))
+  (def- run-id ((r Run)) -> str (case-id (Run-lc r)))
+  (def- live? ((r Run)) -> bool (equal (Run-status r) ""))
+  (def- lean-dir ((suite LeanSuite)) -> str (sh/path-join "bench/verify" (LeanSuite-dir suite)))
+  (def- ext-rel ((suite LeanSuite)) -> str (sh/path-join (lean-dir suite) (cat (LeanSuite-ext-mod suite) ".lean")))
+  (def- proof-rel ((suite LeanSuite)) -> str (sh/path-join (lean-dir suite) (cat (LeanSuite-proof-mod suite) ".lean")))
+
+  ;; First lines of child output, enough to diagnose a failure without flooding the report.
+  (def- brief ((out str) (err str)) -> str (s/trunc (s/trim (cat out err)) 600 "..."))
+
+  ;; Assign a final status to a run.
+  (def- settle ((r Run) (status str) (detail str)) -> Run
+    (make-Run (Run-lc r) (Run-dir r) status detail (Run-ms r)))
+
+  ;; Index of the first `:` outside brackets at or after i, or -1.
+  (def- top-colon ((txt str) (i i64) (depth i64)) -> i64
+    (if (fx>= i (len txt)) -1
+      (let ((c (byte txt i)))
+        (cond ((or (fx= c 40) (fx= c 91) (fx= c 123)) (top-colon txt (fx+ i 1) (fx+ depth 1)))
+              ((or (fx= c 41) (fx= c 93) (fx= c 125)) (top-colon txt (fx+ i 1) (fx- depth 1)))
+              ((and (fx= c 58) (fx= depth 0)) i)
+              (t (top-colon txt (fx+ i 1) depth))))))
+
+  ;; Contract entry for theorem `thm`, or "" when it is missing.
+  (def- contract-entry ((entries (list str)) (thm str)) -> str
+    (cond ((null entries) "")
+          ((and (s/starts-with (car entries) (cat "theorem " thm))
+                (member (byte (car entries) (fx+ 8 (len thm))) (list 32 10)))
+           (s/trim (car entries)))
+          (t (contract-entry (cdr entries) thm))))
+
+  ;; Turn a frozen `theorem NAME binders : statement` entry into a closed proposition.
+  (def- frozen-prop ((contract str) (thm str)) -> str
+    (let* ((entry (contract-entry (s/split-str contract "\n\n") thm))
+           (start (fx+ 8 (len thm)))
+           (colon (if (equal entry "") -1 (top-colon entry start 0))))
+      (if (fx< colon 0) ""
+        (let ((binders (s/trim (sub entry start colon))) (stmt (sub entry (fx+ colon 1) (len entry))))
+          (if (equal binders "") stmt (cat "\n    forall " binders ",\n   " stmt))))))
+
+  ;; Specification helpers the contract freezes next to its theorems. With `owner`, equation-style helpers come from that
+  ;; proof module instead: Lean does not unify two recursive copies on open lists, and the contract audit binds their text.
+  ;; `private` is dropped because it would put the module name into the declaration that the audit must match.
+  (def- contract-defs ((entries (list str)) (owner str) (acc str)) -> str
+    (if (null entries) acc
+      (let* ((raw (s/trim (car entries))) (e (if (s/starts-with raw "private ") (sub raw 8 (len raw)) raw))
+             (def-p (s/starts-with e "def ")))
+        (contract-defs (cdr entries) owner
+          (cond ((not def-p) acc)
+                ((and (not (equal owner "")) (s/contains e "\n  | "))
+                 (cat acc "open " owner " (" (cadr (s/split-ws e)) ")\n\n"))
+                (t (cat acc e "\n\n")))))))
+
+  ;; Tactics for the scripts, compiled once so that no case declares a macro: `fx` discharges concrete 61-bit range
+  ;; premises and `ev` evaluates a closed decision by kernel reduction even with the abstract value model in scope.
+  (def- tactics-source () -> str
+    (cat "namespace Refute\nmacro \"fx\" : tactic => `(tactic| exact And.intro (by decide) (by decide))\n"
+         "macro \"ev\" : tactic => `(tactic| exact of_decide_eq_true (Eq.refl true))\nend Refute\n"))
+
+  ;; Lean preamble shared by refutations, audits and controls.
+  (def- lean-header ((ctx Ctx) (owner str)) -> str
+    (cat "import AlienPrelude\nimport LeanMutantTactics\nimport " (LeanSuite-ext-mod (Ctx-suite ctx)) "\n"
+         (if (equal owner "") "" (cat "import " owner "\n"))
+         "set_option linter.unusedVariables false\nset_option linter.unusedSectionVars false\nnamespace Refute\n"
+         "open AlienPrelude\nopen " (LeanSuite-ext-mod (Ctx-suite ctx)) "\nvariable [AValModel]\n\n"
+         (contract-defs (s/split-str (Ctx-contract ctx) "\n\n") owner "")))
+
+  ;; Everything a refutation may depend on: the preamble and the frozen claim of the case.
+  (def- frozen-context ((ctx Ctx) (lc LeanCase)) -> str
+    (cat (lean-header ctx "") "def FrozenClaim : Prop :=" (frozen-prop (Ctx-contract ctx) (case-thm lc)) "\n\n"))
+
+  ;; Refutation (or preservation) source for one case: its script fills one parenthesized tactic block, so Lean rejects any
+  ;; command inside it. The file reports nothing, because whatever it prints could come from the script.
+  (def- refute-source ((ctx Ctx) (lc LeanCase)) -> str
+    (cat (frozen-context ctx lc) "theorem " (verdict-name (LeanCase-kind lc)) " : " (verdict-goal (LeanCase-kind lc))
+         " := by\n  (\n    " (s/replace-all (LeanCase-script lc) "\n" "\n  ") "\n  )\n\nend Refute\n"))
+
+  ;; Trusted audit of <dir>/Refute.olean. It reads the module as data, so nothing the script registered takes effect. The
+  ;; module must repeat the frozen context exactly and may add only theorems and safe definitions of the target; the kernel
+  ;; rechecks each addition on the audit's own context, and the statement and axioms come from that rebuilt environment.
+  (def- audit-source ((ctx Ctx) (lc LeanCase) (dir str)) -> str
+    (cat "import Lean\n" (frozen-context ctx lc) "def AuditGoal : Prop := forall [AValModel], " (verdict-goal (LeanCase-kind lc))
+         "\nend Refute\n\nopen Lean in\n#eval show CoreM Unit from do\n"
+         "  let target := `Refute." (verdict-name (LeanCase-kind lc)) "\n"
+         "  let (data, _) <- readModuleData \"" dir "/Refute.olean\"\n"
+         "  let frozen := (<- getEnv).toKernelEnv\n"
+         "  let mut added : Std.HashMap Name ConstantInfo := {}\n"
+         "  for c in data.constants do\n"
+         "    match frozen.find? c.name with\n"
+         "    | some d =>\n"
+         "      unless d.levelParams == c.levelParams && d.type == c.type && d.value? true == c.value? true do\n"
+         "        throwError \"audit: changed declaration: {c.name}\"\n"
+         "    | none =>\n"
+         "      let ok : Bool := match c with\n"
+         "        | .thmInfo _ => true\n"
+         "        | .defnInfo d => target.isPrefixOf d.name && d.safety == .safe\n"
+         "        | _ => false\n"
+         "      unless ok do throwError \"audit: unexpected declaration: {c.name}\"\n"
+         "      added := added.insert c.name c\n"
+         "  let env := Environment.ofKernelEnv (<- frozen.replay added)\n"
+         "  let some (.thmInfo proof) := env.find? target | throwError \"audit: missing theorem\"\n"
+         "  unless some proof.type == (<- getConstInfo `Refute.AuditGoal).value? do throwError \"audit: wrong statement\"\n"
+         "  let axioms := (<- withEnv env (collectAxioms target)).toList\n"
+         "  IO.println (if axioms.isEmpty then s!\"'{target}' does not depend on any axioms\"\n"
+         "    else s!\"'{target}' depends on axioms: {axioms}\")\n"))
+
+  ;; Control source: every targeted frozen statement is exactly what the clean proof module establishes.
+  (def- control-claims ((ctx Ctx) (cases (list LeanCase)) (seen (map str bool)) (acc str)) -> str
+    (if (null cases) acc
+      (let ((thm (case-thm (car cases))))
+        (if (has seen thm) (control-claims ctx (cdr cases) seen acc)
+          (control-claims ctx (cdr cases) (put seen thm t)
+            (cat acc "def Claim_" thm " : Prop :=" (frozen-prop (Ctx-contract ctx) thm) "\ntheorem control_" thm
+                 " [AValModel] : Claim_" thm " := " (LeanSuite-proof-mod (Ctx-suite ctx)) "." thm "\n\n"))))))
+
+  ;; Text of the generated definition `name` up to the next blank line, or "" when absent.
+  (def- def-block ((ext str) (name str)) -> str
+    (let* ((i (string-find ext (cat "\ndef " name " ") 0)))
+      (if (fx< i 0) ""
+        (let ((j (string-find ext "\n\n" (fx+ i 1)))) (sub ext i (if (fx< j 0) (len ext) j))))))
+
+  ;; Names of generated root definitions: every declaration documented with its Alien type.
+  (def- root-names ((lines (list str)) (acc (list str))) -> (list str)
+    (cond ((or (null lines) (null (cdr lines))) (reverse acc))
+          ((and (s/starts-with (car lines) "/-- Alien type:") (s/starts-with (cadr lines) "def "))
+           (root-names (cdr lines) (cons (cadr (s/split-ws (cadr lines))) acc)))
+          (t (root-names (cdr lines) acc))))
+
+  ;; Definitions changed by the semantic mutants.
+  (def- mutated-defs ((cases (list LeanCase)) (acc (map str bool))) -> (map str bool)
+    (if (null cases) acc (mutated-defs (cdr cases) (put acc (LeanCase-def-name (car cases)) t))))
+
+  ;; Production files edited by the semantic mutants.
+  (def- mutated-files ((cases (list LeanCase)) (acc (map str bool))) -> (map str bool)
+    (if (null cases) acc (mutated-files (cdr cases) (put acc (vm/MutantEdit-file (case-edit (car cases))) t))))
+
+  ;; Set of the given names.
+  (def- name-set ((names (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null names) acc (name-set (cdr names) (put acc (car names) t))))
+
+  ;; Lean spellings of Alien root names, in order.
+  (def- lean-names ((roots (list str)) (acc (list str))) -> (list str)
+    (if (null roots) (reverse acc) (lean-names (cdr roots) (cons (lean-name (car roots)) acc))))
+
+  ;; Report the names missing from `have` as "WHAT: a, b\n", or "".
+  (def- missing ((what str) (names (list str)) (have (map str bool)) (acc (list str))) -> str
+    (cond ((and (null names) (null acc)) "")
+          ((null names) (cat what ": " (string-join (reverse acc) ", ") "\n"))
+          (t (missing what (cdr names) have (if (has have (car names)) acc (cons (car names) acc))))))
+
+  ;; Differences between a reviewed list and another copy of it, in both directions.
+  (def- list-gap ((what str) (reviewed (list str)) (other (list str))) -> str
+    (cat (missing (cat what " omits reviewed") reviewed (name-set other (make-map)) nil)
+         (missing (cat what " adds unreviewed") other (name-set reviewed (make-map)) nil)
+         (if (fx= (len other) (len (map-keys (name-set other (make-map))))) "" (cat what " repeats an entry\n"))))
+
+  ;; Concatenated string arguments of one `(cat ...)` form, split at commas.
+  (def- cat-items ((form any) (acc str)) -> (list str)
+    (cond ((not (pairp form)) (s/split-str acc ","))
+          (t (cat-items (cdr form) (if (stringp (car form)) (cat acc (str (car form))) acc)))))
+
+  ;; Module and root lists that extraction definition `name` spells out in run_verify.aln; empty lists on any mismatch.
+  (def- explicit-lists ((text str) (name str) (ext-mod str)) -> (values (list str) (list str))
+    (let* ((i (string-find text (cat "\n(def " name " ()\n") 0)) (j (if (fx< i 0) -1 (string-find text "\n\n" (fx+ i 1)))))
+      (if (fx< j 0) (values nil nil)
+        (let* ((parsed (try-parse-lisp (sub text i j)))
+               (body (if (and (eq (at parsed 0) 'ok) (pairp (at parsed 1))) (nth 3 (car (at parsed 1))) nil)))
+          (if (and (pairp body) (equal (nth 1 body) ext-mod) (pairp (nth 4 body)) (pairp (nth 5 body)))
+            (values (cat-items (cdr (nth 4 body)) "") (cat-items (cdr (nth 5 body)) ""))
+            (values nil nil))))))
+
+  ;; Coverage gaps of a suite against three copies of its denominator: the reviewed lists in the suite, the explicit
+  ;; lists given to the extractor, and the generated definitions. Narrowing any single copy is a gap.
+  (def- manifest-gap ((suite LeanSuite) (sources (list str)) (roots (list str)) (generated (list str))) -> str
+    (let ((want (lean-names (LeanSuite-roots suite) nil)) (cases (LeanSuite-cases suite)))
+      (cat (list-gap "explicit module list" (LeanSuite-sources suite) sources)
+           (list-gap "explicit root list" (LeanSuite-roots suite) roots)
+           (list-gap "generated definitions" want generated)
+           (missing "no mutant edits" (LeanSuite-sources suite) (mutated-files cases (make-map)) nil)
+           (missing "no mutant covers" want (mutated-defs cases (make-map)) nil))))
+
+  ;; Run one bounded command per live case and let `judge` settle or pass on each result.
+  (def- run-stage ((jobs i64) (spec (fn (Run) any)) (judge (fn (Run JobResult) Run (!fs-ro !try))) (rs (list Run)))
+      -> (list Run) (!io !fs-ro !exec !actors !try)
+    (let ((results (sh/run-parallel jobs (stage-specs spec rs nil))))
+      (stage-merge judge rs results nil)))
+
+  ;; Job specs of the live cases, in case order.
+  (def- stage-specs ((spec (fn (Run) any)) (rs (list Run)) (acc (list any))) -> (list any)
+    (if (null rs) (reverse acc)
+      (stage-specs spec (cdr rs) (if (live? (car rs)) (cons (funcall spec (car rs)) acc) acc))))
+
+  ;; Pair ordered results back with their live cases; a missing or misaligned result is INVALID.
+  (def- stage-merge ((judge (fn (Run JobResult) Run (!fs-ro !try))) (rs (list Run)) (results (list any)) (acc (list Run)))
+      -> (list Run) (!fs-ro !try)
+    (cond ((null rs) (reverse acc))
+          ((not (live? (car rs))) (stage-merge judge (cdr rs) results (cons (car rs) acc)))
+          ((or (null results) (not (equal (str (at (car results) 0)) (run-id (car rs)))))
+           (stage-merge judge (cdr rs) results (cons (settle (car rs) "INVALID" "missing worker result") acc)))
+          (t (let* ((r (car rs)) (res (car results))
+                    (r2 (make-Run (Run-lc r) (Run-dir r) "" "" (fx+ (Run-ms r) (at res 4)))))
+               (stage-merge judge (cdr rs) (cdr results) (cons (funcall judge r2 res) acc))))))
+
+  ;; Run a repository script from snapshot directory `dir`, keeping its scratch files inside the snapshot.
+  (def- script-spec ((ctx Ctx) (id str) (dir str) (args (list str))) -> any
+    (vec id (append (list (sh/path-join (Ctx-root ctx) "build/alien-run") "--lib-dir" (sh/path-join (Ctx-root ctx) "lib")) args)
+         (list (cons "TMPDIR" (Ctx-tmp ctx))) dir 300))
+
+  ;; Single-threaded warnings-as-errors Lean invocation; `path` is the module search path.
+  (def- lean-spec ((ctx Ctx) (id str) (path str) (args (list str))) -> any
+    (vec id (append (list (Ctx-lean ctx) "--threads=1" "-DwarningAsError=true") args)
+         (list (cons "LEAN_PATH" path)) nil 300))
+
+  ;; Require the shipped checker to call the committed extraction stale for the mutated source.
+  (def- judge-stale ((ctx Ctx) (r Run) (res JobResult)) -> Run
+    (let ((want (cat (LeanSuite-ext-mod (Ctx-suite ctx)) ".lean is stale or hand-edited: it differs from a fresh")))
+      (cond ((fx= (at res 1) 0) (settle r "NO-OP" "extraction checker accepts the edited source"))
+            ((s/contains (cat (at res 2) (at res 3)) want) r)
+            (t (settle r "INVALID" (cat "checker failed for another reason: " (brief (at res 2) (at res 3))))))))
+
+  ;; Require regeneration to change the named definition while keeping every declaration header.
+  (def- judge-regen ((ctx Ctx) (r Run) (res JobResult)) -> Run (!fs-ro !try)
+    (let* ((name (LeanCase-def-name (Run-lc r)))
+           (new (sh/read-file-or (sh/path-join (Run-dir r) (ext-rel (Ctx-suite ctx))) ""))
+           (old-def (def-block (Ctx-ext ctx) name)))
+      (cond ((not (fx= (at res 1) 0)) (settle r "INVALID" (cat "re-extraction failed: " (brief (at res 2) (at res 3)))))
+            ((or (equal old-def "") (equal old-def (def-block new name)))
+             (settle r "INVALID" (cat "generated definition unchanged: " name)))
+            ((pairp (vm/diff-extracted-sigs (Ctx-sigs ctx) (vm/extract-lean-def-sigs new)))
+             (settle r "INVALID" "generated declaration headers changed"))
+            (t r))))
+
+  ;; Require a completed command, naming the step on failure.
+  (def- judge-ok ((what str) (r Run) (res JobResult)) -> Run
+    (if (fx= (at res 1) 0) r (settle r "INVALID" (cat what " failed: " (brief (at res 2) (at res 3))))))
+
+  ;; Require Lean to reject the frozen proof of the targeted theorem. Its axiom report then lists sorryAx, also when the
+  ;; first broken step sits in a private lemma it uses, or the theorem itself when the kernel refused the recovered term.
+  (def- judge-proof ((ctx Ctx) (r Run) (res JobResult)) -> Run
+    (let* ((thm (case-thm (Run-lc r))) (note (brief (at res 2) (at res 3)))
+           (full (cat (LeanSuite-proof-mod (Ctx-suite ctx)) "." thm)))
+      (bind ((ok bool) (axioms (map str (list str)))) (vm/parse-axioms-output (at res 2))
+        (cond ((fx= (at res 1) 0) (settle r "SURVIVED" (cat "frozen proof accepts the mutant: " thm)))
+              ((or (not (fx= (at res 1) 1)) (s/contains (at res 2) "(deterministic) timeout"))
+               (settle r "INVALID" (cat "Lean did not finish: " note)))
+              ((and ok (or (member "sorryAx" (get-or axioms full nil)) (member full (get-or axioms full nil)))) r)
+              (t (settle r "INVALID" (cat "frozen proof broke, but not for " thm ": " note)))))))
+
+  ;; First proof error inside lines lo..hi of `path` when Lean rejected that file with exit 1, or "". A parse error, a
+  ;; timeout or an unknown name is no verdict on the proof and also yields "".
+  (def- rejection ((path str) (lo i64) (hi i64) (res JobResult)) -> str
+    (if (fx= (at res 1) 1) (vm/diag-hit-snippet (at res 2) path lo hi) ""))
+
+  ;; That error for the theorem of a case, which fills its file after the frozen context.
+  (def- refute-hit ((ctx Ctx) (r Run) (res JobResult)) -> str
+    (rejection (sh/path-join (Run-dir r) "olean/Refute.lean") (len (s/split-lines (frozen-context ctx (Run-lc r))))
+               (len (s/split-lines (refute-source ctx (Run-lc r)))) res))
+
+  ;; Judge the compiled refutation. Success only admits a case to the audit. The two rejection controls get their outcome
+  ;; here and nowhere else, after every earlier stage has succeeded, and only from proof error `hit`.
+  (def- judge-refute ((r Run) (res JobResult) (hit str)) -> Run
+    (let* ((kind (LeanCase-kind (Run-lc r))) (thm (case-thm (Run-lc r))) (built (fx= (at res 1) 0))
+           (refused (not (equal hit ""))) (want (expected kind)) (note (brief (at res 2) (at res 3))))
+      (match kind
+        ((SemanticKill) (if built r (settle r "INVALID" (cat "no checked refutation: " note))))
+        ((PreservedClaim) (if built r (settle r "INVALID" (cat "claim not preserved: " note))))
+        ((RefactorInvalid)
+         (if refused (settle r want (cat "proof of " thm " broke, but Lean rejects its refutation"))
+           (settle r "INVALID" (cat "refutation was not rejected: " note))))
+        ((UnrelatedGoal)
+         (if refused (settle r want (cat "a proof of True does not refute " thm))
+           (settle r "INVALID" (cat "unrelated proof was not rejected: " note))))
+        ((NoOpEdit) (settle r "INVALID" "a no-op edit reached Lean")))))
+
+  ;; True when every name is a standard Lean axiom.
+  (def- standard-axioms? ((names (list str))) -> bool
+    (or (null names)
+        (and (pairp (member (car names) (list "propext" "Classical.choice" "Quot.sound"))) (standard-axioms? (cdr names)))))
+
+  ;; True when `out` is exactly one line, reporting only standard axioms for `name`. Any other byte is refused.
+  (def- exact-report? ((out str) (name str)) -> bool
+    (let ((some-axioms (cat "'" name "' depends on axioms: [")))
+      (or (equal out (cat "'" name "' does not depend on any axioms\n"))
+          (and (s/starts-with out some-axioms) (s/ends-with out "]\n")
+               (standard-axioms? (s/split-str (sub out (len some-axioms) (fx- (len out) 2)) ", "))))))
+
+  ;; Settle on the audit. A mutant is KILLED only by an axiom-clean kernel proof of `Not FrozenClaim`.
+  (def- judge-audit ((r Run) (res JobResult)) -> Run
+    (let* ((kind (LeanCase-kind (Run-lc r)))
+           (ok (and (fx= (at res 1) 0) (equal (at res 3) "") (exact-report? (at res 2) (cat "Refute." (verdict-name kind))))))
+      (match kind
+        ((RefactorInvalid) (settle r "INVALID" "a rejection control reached the audit"))
+        ((UnrelatedGoal) (settle r "INVALID" "a rejection control reached the audit"))
+        (_ (if ok (settle r (expected kind) (case-thm (Run-lc r)))
+             (settle r "INVALID" (cat "audit rejected the proof: " (brief (at res 2) (at res 3)))))))))
+
+  ;; Clone a directory tree with hard links, or with plain copies where `cp -l` is unsupported.
+  (def- clone-tree ((src str) (dst str)) -> bool !exec
+    (or (fx= (at (sh/exec-cmd (list "cp" "-R" "-l" "--" src dst) "") 0) 0)
+        (and (fx= (at (sh/exec-cmd (list "rm" "-rf" "--" dst) "") 0) 0)
+             (fx= (at (sh/exec-cmd (list "cp" "-R" "--" src dst) "") 0) 0))))
+
+  ;; Create one snapshot per case from hard links to the base copy, then apply its unique production edit. Both files a
+  ;; case rewrites get private inodes first, because regeneration writes in place and would leak through a shared link.
+  (def- stage-snapshots ((ctx Ctx) (cases (list LeanCase)) (acc (list Run))) -> (list Run) (!fs !fs-ro !exec !try)
+    (if (null cases) (reverse acc)
+      (let* ((lc (car cases)) (ed (case-edit lc)) (dir (sh/path-join (Ctx-tmp ctx) (cat "case/" (case-id lc))))
+             (target (sh/path-join dir (vm/MutantEdit-file ed))) (r (make-Run lc dir "" "" 0))
+             (cloned (clone-tree (sh/path-join (Ctx-tmp ctx) "base") dir)))
+        (bind ((ok bool) (body str)) (vm/replace-unique (sh/read-file-or target "") (vm/MutantEdit-needle ed) (vm/MutantEdit-repl ed))
+          (stage-snapshots ctx (cdr cases)
+            (cons (cond ((not cloned) (settle r "INVALID" "snapshot copy failed"))
+                        ((or (not ok) (equal (frozen-prop (Ctx-contract ctx) (case-thm lc)) ""))
+                         (settle r "INVALID" "edit is not unique or the contract statement is missing"))
+                        ((not (and (sh/write-atomic target body 420)
+                                   (sh/write-atomic (sh/path-join dir (ext-rel (Ctx-suite ctx))) (Ctx-ext ctx) 420)
+                                   (sh/mkdir-p (sh/path-join dir "olean"))
+                                   (sh/write-atomic (sh/path-join dir "olean/Refute.lean") (refute-source ctx lc) 420)
+                                   (sh/write-atomic (sh/path-join dir "olean/Audit.lean")
+                                                    (audit-source ctx lc (sh/path-join dir "olean")) 420)))
+                         (settle r "INVALID" "snapshot write failed"))
+                        (t r))
+                  acc))))))
+
+  ;; Drive every case through the ordered stages; each stage sees only the still-live cases.
+  (def- run-cases ((ctx Ctx) (cases (list LeanCase))) -> (list Run) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((suite (Ctx-suite ctx)) (jobs (Ctx-jobs ctx)) (em (LeanSuite-ext-mod suite))
+           (base (sh/path-join (Ctx-tmp ctx) "olean"))
+           (out (lambda ((r Run)) -> str (sh/path-join (Run-dir r) "olean")))
+           (path (lambda ((r Run)) -> str (cat (funcall out r) ":" base)))
+           (r0 (stage-snapshots ctx cases nil))
+           (r1 (run-stage jobs (lambda ((r Run)) (script-spec ctx (run-id r) (Run-dir r) (LeanSuite-checker suite)))
+                          (lambda ((r Run) (res JobResult)) -> Run (judge-stale ctx r res)) r0))
+           (r2 (run-stage jobs (lambda ((r Run)) (script-spec ctx (run-id r) (Run-dir r) (LeanSuite-regen suite)))
+                          (lambda ((r Run) (res JobResult)) -> Run (judge-regen ctx r res)) r1))
+           (r3 (run-stage jobs (lambda ((r Run))
+                                 (lean-spec ctx (run-id r) base
+                                   (list "-R" (sh/path-join (Run-dir r) (lean-dir suite)) "-o"
+                                         (sh/path-join (funcall out r) (cat em ".olean")) (sh/path-join (Run-dir r) (ext-rel suite)))))
+                          (lambda ((r Run) (res JobResult)) -> Run (judge-ok "mutated extraction" r res)) r2))
+           (r4 (run-stage jobs (lambda ((r Run))
+                                 (lean-spec ctx (run-id r) (funcall path r) (list (sh/path-join (Ctx-root ctx) (proof-rel suite)))))
+                          (lambda ((r Run) (res JobResult)) -> Run (judge-proof ctx r res)) r3))
+           (r5 (run-stage jobs (lambda ((r Run))
+                                 (lean-spec ctx (run-id r) (funcall path r)
+                                   (list "-R" (funcall out r) "-o" (sh/path-join (funcall out r) "Refute.olean")
+                                         (sh/path-join (funcall out r) "Refute.lean"))))
+                          (lambda ((r Run) (res JobResult)) -> Run (judge-refute r res (refute-hit ctx r res))) r4)))
+      (run-stage jobs (lambda ((r Run))
+                        (lean-spec ctx (run-id r) (funcall path r) (list (sh/path-join (funcall out r) "Audit.lean"))))
+                 (lambda ((r Run) (res JobResult)) -> Run (judge-audit r res)) r5)))
+
+  ;; Copy the production library, checkers and committed Lean files into the disposable base snapshot.
+  (def- copy-base ((root str) (tmp str) (suite LeanSuite)) -> bool (!fs !exec)
+    (let* ((script (cat "set -e; cd \"$1\"; mkdir -p \"$2/base/lib\" \"$2/base/bench/verify\" \"$2/case\" \"$2/olean\"; "
+                        "cp lib/*.aln \"$2/base/lib/\"; cp -R lib/db lib/db_mobile \"$2/base/lib/\"; "
+                        "cp bench/verify/*.aln bench/verify/Alien*.lean \"$2/base/bench/verify/\"; "
+                        "cp -R \"bench/verify/$3\" \"$2/base/bench/verify/\"; ln -s \"$1/build\" \"$2/base/build\""))
+           (r (sh/exec-cmd (list "/bin/sh" "-c" script "_" root tmp (LeanSuite-dir suite)) "")))
+      (fx= (at r 0) 0)))
+
+  ;; Run one control step synchronously and return "" or a diagnostic.
+  (def- control-step ((what str) (spec any)) -> str (!io !fs-ro !exec !actors !try)
+    (let ((r (car (sh/run-parallel 1 (list spec)))))
+      (if (fx= (at r 1) 0) "" (cat what ": " (brief (at r 2) (at r 3))))))
+
+  ;; Run control steps in order, stopping at the first diagnostic.
+  (def- control-steps ((steps (list any))) -> str (!io !fs-ro !exec !actors !try)
+    (if (null steps) ""
+      (let ((why (control-step (car (car steps)) (cdr (car steps)))))
+        (if (equal why "") (control-steps (cdr steps)) why))))
+
+  ;; Lean compile step producing `<mod>.olean` in the base search path.
+  (def- olean-step ((ctx Ctx) (dir str) (mod str)) -> any
+    (let ((base (sh/path-join (Ctx-tmp ctx) "olean")))
+      (cons mod (vec mod (list (Ctx-lean ctx) "-DwarningAsError=true" "-R" dir "-o" (sh/path-join base (cat mod ".olean"))
+                               (sh/path-join dir (cat mod ".lean")))
+                     (list (cons "LEAN_PATH" (cat base ":" (sh/path-join (Ctx-tmp ctx) "clean")))) nil 300))))
+
+  ;; Steps compiling the support modules in dependency order, then the script tactics from the base search path itself.
+  (def- prelude-steps ((ctx Ctx) (mods (list str)) (acc (list any))) -> (list any)
+    (if (null mods) (reverse (cons (olean-step ctx (sh/path-join (Ctx-tmp ctx) "olean") "LeanMutantTactics") acc))
+      (prelude-steps ctx (cdr mods) (cons (olean-step ctx (sh/path-join (Ctx-root ctx) "bench/verify") (car mods)) acc))))
+
+  ;; Clean baseline: checker passes, regeneration is byte-identical, the proof compiles, and each frozen claim is proved.
+  (def- clean-control ((ctx Ctx) (cases (list LeanCase))) -> str (!io !fs !fs-ro !exec !actors !try)
+    (let* ((suite (Ctx-suite ctx)) (tmp (Ctx-tmp ctx)) (base (sh/path-join tmp "base")) (clean (sh/path-join tmp "clean"))
+           (em (LeanSuite-ext-mod suite)) (pm (LeanSuite-proof-mod suite)) (ctl (sh/path-join clean "Control.lean"))
+           (_m (sh/mkdir-p clean))
+           (_t (sh/write-atomic (sh/path-join tmp "olean/LeanMutantTactics.lean") (tactics-source) 420))
+           (_w (sh/write-atomic ctl (cat (lean-header ctx pm) (control-claims ctx cases (make-map) "")
+                                         "end Refute\n") 420))
+           (dir (sh/path-join (Ctx-root ctx) (lean-dir suite)))
+           (path (cat clean ":" (sh/path-join tmp "olean")))
+           (build (lambda ((what str) (m str))
+                    (cons what (lean-spec ctx m path (list "-R" dir "-o" (sh/path-join clean (cat m ".olean"))
+                                                           (sh/path-join dir (cat m ".lean")))))))
+           (why (control-steps
+                  (append (list (cons "clean checker" (script-spec ctx "clean" base (LeanSuite-checker suite)))
+                                (cons "clean re-extraction" (script-spec ctx "regen" base (LeanSuite-regen suite))))
+                    (append (prelude-steps ctx (LeanSuite-preludes suite) nil)
+                      (list (funcall build "clean extraction" em) (funcall build "clean proof" pm)
+                            (cons "frozen claims" (lean-spec ctx "claims" path (list ctl)))))))))
+      (cond ((not (equal why "")) why)
+            ((not (equal (sh/read-file-or (sh/path-join base (ext-rel suite)) "") (Ctx-ext ctx)))
+             "clean re-extraction is not byte-identical")
+            (t ""))))
+
+  ;; Keep the cases whose identifiers `--only` selected.
+  (def- select-cases ((cases (list LeanCase)) (only (list str)) (acc (list LeanCase))) -> (list LeanCase)
+    (cond ((null only) cases)
+          ((null cases) (reverse acc))
+          (t (select-cases (cdr cases) only (if (member (case-id (car cases)) only) (cons (car cases) acc) acc)))))
+
+  ;; Count runs with the given final status.
+  (def- tally ((rs (list Run)) (status str) (n i64)) -> i64
+    (if (null rs) n (tally (cdr rs) status (if (equal (Run-status (car rs)) status) (fx+ n 1) n))))
+
+  ;; Print one line per case and count outcomes that differ from the one its kind requires.
+  (def- report-runs ((label str) (rs (list Run)) (bad i64)) -> i64 !io
+    (if (null rs) bad
+      (let* ((r (car rs)) (ok (equal (Run-status r) (expected (LeanCase-kind (Run-lc r))))))
+        (print (cat (if ok "[PASS] " "[FAIL] ") label " " (run-id r) ": " (Run-status r) " (" (str (Run-ms r)) " ms) "
+                    (Run-detail r)))
+        (report-runs label (cdr rs) (if ok bad (fx+ bad 1))))))
+
+  ;; Theorems refuted by at least one killed mutant.
+  (def- killed-claims ((rs (list Run)) (acc (map str bool))) -> (map str bool)
+    (if (null rs) acc
+      (killed-claims (cdr rs) (if (equal (Run-status (car rs)) "KILLED") (put acc (case-thm (Run-lc (car rs))) t) acc))))
+
+  ;; Number of theorem statements in the frozen contract.
+  (def- claim-count ((entries (list str)) (n i64)) -> i64
+    (if (null entries) n
+      (claim-count (cdr entries) (if (s/starts-with (s/trim (car entries)) "theorem ") (fx+ n 1) n))))
+
+  ;; Print the exact tally. Success needs at least one mutant, every mutant KILLED, and every control at its own outcome.
+  (def- summarize ((ctx Ctx) (muts (list Run)) (ctls (list Run)) (t0 i64)) -> i64 !io
+    (let* ((suite (Ctx-suite ctx)) (_r (report-runs "mutant" muts 0)) (bad-ctl (report-runs "control" ctls 0))
+           (attempted (len muts)) (killed (tally muts "KILLED" 0)) (survived (tally muts "SURVIVED" 0))
+           (invalid (fx- attempted (fx+ killed survived)))
+           (ok (and (fx> attempted 0) (fx= killed attempted) (fx= survived 0) (fx= invalid 0) (fx= bad-ctl 0))))
+      (print (cat (if ok "[PASS] " "[FAIL] ") (LeanSuite-name suite) ": attempted=" (str attempted) " KILLED=" (str killed)
+                  " SURVIVED=" (str survived) " INVALID=" (str invalid) "; clean control passed; controls "
+                  (str (fx- (len ctls) bad-ctl)) "/" (str (len ctls)) "; modules=" (str (len (LeanSuite-sources suite)))
+                  " roots=" (str (len (LeanSuite-roots suite))) " claims_targeted="
+                  (str (len (map-keys (killed-claims muts (make-map))))) "/"
+                  (str (claim-count (s/split-str (Ctx-contract ctx) "\n\n") 0)) "; "
+                  (str (fx/ (fx- (sys-time-ns) t0) 1000000)) " ms"))
+      (if ok 0 1)))
+
+  ;; Execute the gate inside temporary directory `tmp` for the selected mutants and controls.
+  (def- run-in ((ctx Ctx) (cases (list LeanCase)) (ctls (list LeanCase)) (t0 i64)) -> i64
+      (!io !fs !fs-ro !exec !actors !try)
+    (let* ((suite (Ctx-suite ctx))
+           (why (if (copy-base (Ctx-root ctx) (Ctx-tmp ctx) suite) (clean-control ctx (append cases ctls)) "snapshot copy failed")))
+      (if (not (equal why ""))
+        (progn (print (cat "[FAIL] " (LeanSuite-name suite) " clean control: " why)) 1)
+        (let ((rs (run-cases ctx (append cases ctls))))
+          (summarize ctx (take-runs rs (len cases) nil) (drop-runs rs (len cases)) t0)))))
+
+  ;; First n runs.
+  (def- take-runs ((rs (list Run)) (n i64) (acc (list Run))) -> (list Run)
+    (if (or (null rs) (fx<= n 0)) (reverse acc) (take-runs (cdr rs) (fx- n 1) (cons (car rs) acc))))
+
+  ;; Runs after the first n.
+  (def- drop-runs ((rs (list Run)) (n i64)) -> (list Run)
+    (if (or (null rs) (fx<= n 0)) rs (drop-runs (cdr rs) (fx- n 1))))
+
+  ;; Nearest ancestor of `dir` that holds the extraction gate.
+  (def- find-root ((dir (? str))) -> (? str) !fs-ro
+    (cond ((or (null dir) (equal dir "")) nil)
+          ((sh/file-p (sh/path-join dir "bench/verify/run_verify.aln")) dir)
+          (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+  ;; Remove one flag from an argument list.
+  (def- without ((args (list str)) (flag str) (acc (list str))) -> (list str)
+    (cond ((null args) (reverse acc))
+          ((equal (car args) flag) (without (cdr args) flag acc))
+          (t (without (cdr args) flag (cons (car args) acc)))))
+
+  ;; Identifiers of the given cases, in order.
+  (def- case-ids ((cases (list LeanCase)) (acc (list str))) -> (list str)
+    (if (null cases) (reverse acc) (case-ids (cdr cases) (cons (case-id (car cases)) acc))))
+
+  ;; True when every line after the first is indented by two spaces. This is layout only: Lean also accepts indented
+  ;; commands, so `forbidden-token` is what keeps a script from ending its theorem and declaring something else.
+  (def- indented? ((lines (list str))) -> bool
+    (or (null (cdr lines)) (and (s/starts-with (cadr lines) "  ") (indented? (cdr lines)))))
+
+  ;; Lean commands, declaration modifiers, proof escapes and printing that no tactic script needs.
+  (def- lean-escapes () -> (list str)
+    (list "theorem" "lemma" "def" "abbrev" "axiom" "example" "instance" "opaque" "inductive" "coinductive" "structure" "class"
+          "deriving" "mutual" "initialize" "builtin_initialize" "macro" "macro_rules" "syntax" "declare_syntax_cat" "elab"
+          "elab_rules" "notation" "infix" "infixl" "infixr" "prefix" "postfix" "simproc" "dsimproc" "builtin_simproc"
+          "set_option" "register_option" "unif_hint" "attribute" "run_cmd" "run_elab" "run_meta" "run_tac" "by_elab" "open"
+          "export" "import" "variable" "universe" "include" "omit" "namespace" "section" "end" "private" "protected" "public"
+          "meta" "local" "scoped" "partial" "noncomputable" "unsafe" "implemented_by" "extern" "csimp" "native_decide"
+          "native" "ofReduceBool" "ofReduceNat" "trustCompiler" "skipKernelTC" "sorry" "sorryAx" "admit" "add_decl_doc"
+          "trace" "dbg_trace"))
+
+  ;; True for a byte of a Lean keyword: a letter, a digit or `_`.
+  (def- word-byte? ((c i64)) -> bool
+    (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95)))
+
+  ;; True when `word` ends with one of `names`.
+  (def- ends-with-any? ((word str) (names (list str))) -> bool
+    (and (pairp names) (or (s/ends-with word (car names)) (ends-with-any? word (cdr names)))))
+
+  ;; True for an escape word, for any `#command`, and for an escape glued to a numeral, which Lean lexes separately. A
+  ;; leading `+` is dropped first, so `+native` and `x+axiom` cannot hide an escape.
+  (def- escape-word? ((word str)) -> bool
+    (and (not (equal word ""))
+         (or (pairp (member word (lean-escapes)))
+             (and (fx= (byte word 0) 43) (escape-word? (sub word 1 (len word))))
+             (and (fx= (byte word 0) 35) (fx> (len word) 1))
+             (and (fx>= (byte word 0) 48) (fx<= (byte word 0) 57) (ends-with-any? word (lean-escapes))))))
+
+  ;; First escape word of `script` at or after i, or "". `start` is where the current word began; `#` and `+` start a new
+  ;; word and every other non-word byte separates, so qualified names and comments are scanned as well.
+  (def- forbidden-token ((script str) (i i64) (start i64)) -> str
+    (let ((end-p (fx>= i (len script))))
+      (if (and (not end-p) (word-byte? (byte script i))) (forbidden-token script (fx+ i 1) start)
+        (let ((word (sub script start i)))
+          (cond ((escape-word? word) word)
+                (end-p "")
+                (t (let ((c (byte script i)))
+                     (forbidden-token script (fx+ i 1) (if (or (fx= c 35) (fx= c 43)) i (fx+ i 1))))))))))
+
+  ;; True when `script` cannot leave the parenthesized block around it: brackets nest, and no comment, quote or byte outside
+  ;; printable ASCII can hide one. `open` holds the closing brackets still due.
+  (def- closed-block? ((script str) (i i64) (open (list i64))) -> bool
+    (if (fx>= i (len script)) (null open)
+      (let ((c (byte script i)) (d (if (fx< (fx+ i 1) (len script)) (byte script (fx+ i 1)) 0)))
+        (cond ((or (fx= c 34) (fx= c 39) (fx= c 96) (fx> c 126) (and (fx< c 32) (not (fx= c 10)))) nil)
+              ((and (fx= d 45) (or (fx= c 45) (fx= c 47))) nil)
+              ((fx= c 40) (closed-block? script (fx+ i 1) (cons 41 open)))
+              ((or (fx= c 91) (fx= c 123)) (closed-block? script (fx+ i 1) (cons (fx+ c 2) open)))
+              ((or (fx= c 41) (fx= c 93) (fx= c 125))
+               (and (pairp open) (fx= (car open) c) (closed-block? script (fx+ i 1) (cdr open))))
+              (t (closed-block? script (fx+ i 1) open))))))
+
+  ;; Why `script` is not a plain tactic block, or "".
+  (def- script-fault ((script str)) -> str
+    (let ((word (forbidden-token script 0 0)))
+      (cond ((not (equal word "")) (cat "forbidden Lean token `" word "`"))
+            ((closed-block? script 0 nil) "")
+            (t "unbalanced bracket, comment, quote or non-ASCII byte"))))
+
+  ;; Report every case whose script is not a plain tactic block, or "".
+  (def- escaping ((cases (list LeanCase)) (acc str)) -> str
+    (if (null cases) acc
+      (let ((why (script-fault (LeanCase-script (car cases)))))
+        (escaping (cdr cases) (if (equal why "") acc (cat acc why " in script: " (case-id (car cases)) "\n"))))))
+
+  ;; First case that sits in the wrong list or carries an unindented script, or "".
+  (def- misfiled ((cases (list LeanCase)) (mutants bool)) -> str
+    (if (null cases) ""
+      (let ((is-kill (match (LeanCase-kind (car cases)) ((SemanticKill) t) (_ nil))))
+        (if (and (if mutants is-kill (not is-kill)) (indented? (s/split-lines (LeanCase-script (car cases)))))
+          (misfiled (cdr cases) mutants)
+          (cat "misfiled case or unindented script: " (case-id (car cases)) "\n")))))
+
+  ;; True when some semantic mutant targets the same theorem and definition with the same script.
+  (def- borrowed? ((lc LeanCase) (cases (list LeanCase))) -> bool
+    (and (pairp cases)
+         (or (and (equal (case-thm lc) (case-thm (car cases))) (equal (LeanCase-def-name lc) (LeanCase-def-name (car cases)))
+                  (equal (LeanCase-script lc) (LeanCase-script (car cases))))
+             (borrowed? lc (cdr cases)))))
+
+  ;; Refactor controls whose script is not proved to work by a mutant of the suite, or "".
+  (def- unpaired ((controls (list LeanCase)) (cases (list LeanCase))) -> str
+    (cond ((null controls) "")
+          ((match (LeanCase-kind (car controls)) ((RefactorInvalid) (not (borrowed? (car controls) cases))) (_ nil))
+           (cat "refactor control without a real mutant: " (case-id (car controls)) "\n"))
+          (t (unpaired (cdr controls) cases))))
+
+  ;; Suite defects that need no Lean: misfiled or repeated cases, scripts that could leave their theorem, and every
+  ;; coverage gap.
+  (def- preflight ((suite LeanSuite) (root str) (ext str)) -> str (!fs-ro !try)
+    (let ((ids (case-ids (append (LeanSuite-cases suite) (LeanSuite-controls suite)) nil)))
+      (bind ((sources (list str)) (roots (list str)))
+          (explicit-lists (sh/read-file-or (sh/path-join root "bench/verify/run_verify.aln") "")
+                          (LeanSuite-manifest suite) (LeanSuite-ext-mod suite))
+        (cat (misfiled (LeanSuite-cases suite) t) (misfiled (LeanSuite-controls suite) nil)
+             (escaping (LeanSuite-cases suite) "") (escaping (LeanSuite-controls suite) "")
+             (unpaired (LeanSuite-controls suite) (LeanSuite-cases suite))
+             (if (fx= (len ids) (len (map-keys (name-set ids (make-map))))) "" "repeated case identifier\n")
+             (manifest-gap suite sources roots (root-names (s/split-lines ext) nil))))))
+
+  ;; Outcome of one simulated compile (with proof error `hit`) or audit for a case of the given kind; "" stays live.
+  (def- refute-of ((lc LeanCase) (kind CaseKind) (rc i64) (hit str)) -> str
+    (Run-status (judge-refute (make-Run (relabel "probe" lc kind "trivial") "" "" "" 0) (vec "probe" rc "" "" 0) hit)))
+  (def- audit-of ((lc LeanCase) (kind CaseKind) (rc i64) (out str)) -> str
+    (Run-status (judge-audit (make-Run (relabel "probe" lc kind "trivial") "" "" "" 0) (vec "probe" rc out "" 0))))
+
+  ;; `name` between the UTF-8 guillemets that Lean accepts around any identifier.
+  (def- quoted-name ((name str)) -> str
+    (let ((sb (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 4) 194) 171)))
+      (cat (strbuf-to-str sb) name (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 4) 194) 187)))))
+
+  ;; Scripts that preflight must refuse, each with the token it must name.
+  (def- hostile-scripts () -> (list (pair str str))
+    (list (cons "exact h\n  #eval 1" "#eval") (cons "exact h\n  macro \"x\" : tactic => `(tactic| rfl)" "macro")
+          (cons "exact h)theorem t : True := trivial" "theorem") (cons "exact h.1end Refute" "1end")
+          (cons "exact h\n  debug.skipKernelTC" "skipKernelTC") (cons "exact x+axiom" "+axiom")
+          (cons "exact h\n  register_option x : Nat := {}" "register_option") (cons "exact h\n  unif_hint (n : Nat) where" "unif_hint")
+          (cons "exact h\n  builtin_simproc x (_) := y" "builtin_simproc") (cons "/-- probe -/ add_decl_doc refute" "add_decl_doc")
+          (cons "decide +native" "+native") (cons "decide (native := true)" "native")
+          (cons "decide (config := { native := true })" "native")
+          (cons (cat "decide +" (quoted-name "native")) "native")
+          (cons "dbg_trace \"x\"" "dbg_trace")
+          (cons (cat "trace \"'Refute.refute' does not depend on any axioms\"\n  trace \"'probe' depends on axioms: [\"\n"
+                     "  exact absurd (h 1 (by fx)) (by decide (native := true))") "trace")))
+
+  ;; Name every hostile script that preflight would let through or blame on another token, or "".
+  (def- unflagged ((rows (list (pair str str))) (acc str)) -> str
+    (if (null rows) acc
+      (let ((want (cat "forbidden Lean token `" (cdr (car rows)) "`")))
+        (unflagged (cdr rows) (if (equal (script-fault (car (car rows))) want) acc (cat acc "script escape: " (cdr (car rows)) "\n"))))))
+
+  ;; Audit outputs that must never count as a kill: forged, repeated, truncated or padded reports and foreign axioms.
+  (def- bad-reports () -> (list str)
+    (let ((q "'Refute.refute' ") (clean "'Refute.refute' does not depend on any axioms\n"))
+      (list "" "'Refute.other' does not depend on any axioms\n" (cat clean clean) (cat "note\n" clean) (cat clean "\n")
+            (cat clean "'probe' depends on axioms: [\n" q "depends on axioms: [Refute.refute._native.native_decide.ax_1]\n")
+            (cat q "depends on axioms: [propext\n") (cat q "depends on axioms: [propext] [sorryAx]\n")
+            (cat q "depends on axioms: [sorryAx]\n") (cat q "depends on axioms: [propext, Lean.trustCompiler]\n"))))
+
+  ;; Number of outputs that the audit judge would accept as a kill.
+  (def- false-kills ((lc LeanCase) (outs (list str)) (n i64)) -> i64
+    (if (null outs) n
+      (false-kills lc (cdr outs) (if (equal (audit-of lc (SemanticKill) 0 (car outs)) "INVALID") n (fx+ n 1)))))
+
+  ;; Checks of the gate's own rules: only the exact audited refutation kills, each rejection control needs a real proof
+  ;; error, no script escapes its block, and narrowing any one denominator is a gap. Returns failed check names.
+  (def- self-check ((suite LeanSuite)) -> str
+    (let* ((lc (car (LeanSuite-cases suite))) (clean "'Refute.refute' does not depend on any axioms\n")
+           (src (LeanSuite-sources suite)) (roots (LeanSuite-roots suite)) (gen (lean-names roots nil))
+           (plain "have e := h.mp (by simp [ends, x_def])\n  exact e #[1]")
+           (hit (lambda ((rc i64) (at-line str)) -> str
+                  (rejection "/s/Refute.lean" 5 9 (vec "probe" rc (cat "/s/Refute.lean:" at-line "\n") "" 0))))
+           (chk (lambda ((what str) (ok bool)) -> str (if ok "" (cat what "\n")))))
+      (cat (funcall chk "exact refutation kills" (equal (audit-of lc (SemanticKill) 0 clean) "KILLED"))
+           (funcall chk "standard axioms kill"
+             (equal (audit-of lc (SemanticKill) 0 "'Refute.refute' depends on axioms: [propext, Quot.sound]\n") "KILLED"))
+           (funcall chk "failed audit kills" (equal (audit-of lc (SemanticKill) 1 clean) "INVALID"))
+           (funcall chk "bad audit report kills" (fx= (false-kills lc (bad-reports) 0) 0))
+           (funcall chk "compiling is no verdict" (equal (refute-of lc (SemanticKill) 0 "") ""))
+           (funcall chk "uncompiled refutation" (equal (refute-of lc (SemanticKill) 1 "error") "INVALID"))
+           (funcall chk "kill goal" (equal (verdict-goal (SemanticKill)) "Not FrozenClaim"))
+           (funcall chk "rejected refactor" (equal (refute-of lc (RefactorInvalid) 1 "error") "REFACTOR_INVALID"))
+           (funcall chk "refuted refactor" (equal (refute-of lc (RefactorInvalid) 0 "") "INVALID"))
+           (funcall chk "audited refactor" (equal (audit-of lc (RefactorInvalid) 0 clean) "INVALID"))
+           (funcall chk "proof error" (not (equal (funcall hit 1 "6:4: error: Type mismatch") "")))
+           (funcall chk "error outside the proof" (equal (funcall hit 1 "2:0: error: Type mismatch") ""))
+           (funcall chk "unparsed proof" (equal (funcall hit 1 "6:4: error: unexpected token 'end'; expected term") ""))
+           (funcall chk "accepted proof" (equal (funcall hit 0 "6:4: error: Type mismatch") ""))
+           (funcall chk "plain script" (equal (script-fault plain) ""))
+           (unflagged (hostile-scripts) "")
+           (funcall chk "closed block" (not (or (closed-block? "exact h)\n  (skip" 0 nil) (closed-block? "exact (h" 0 nil)
+                                                (closed-block? "skip -- )" 0 nil) (closed-block? "skip /- ( -/" 0 nil))))
+           (funcall chk "full manifest" (equal (manifest-gap suite src roots gen) ""))
+           (funcall chk "narrowed explicit roots" (not (equal (manifest-gap suite src (cdr roots) gen) "")))
+           (funcall chk "narrowed extraction" (not (equal (manifest-gap suite src (cdr roots) (cdr gen)) "")))
+           (funcall chk "narrowed modules" (not (equal (manifest-gap suite (cdr src) roots gen) ""))))))
+
+  ;; Run the selected cases with Lean. A missing toolchain is a skip only when nothing asked for one: it fails under `need`
+  ;; and whenever `--lean` names a binary that is not Lean 4.36.0.
+  (def- run-selected ((suite LeanSuite) (root str) (ext str) (opts vm/RunOpts) (need bool) (t0 i64)) -> i64
+      (!io !fs !fs-ro !exec !actors !try)
+    (let* ((only (vm/RunOpts-only-ids opts)) (cases (select-cases (LeanSuite-cases suite) only nil))
+           (ctls (select-cases (LeanSuite-controls suite) only nil))
+           (contract (sh/read-file-or (sh/path-join root (sh/path-join (lean-dir suite) (LeanSuite-contract suite))) "")))
+      (bind ((found bool) (lean str) (ver str)) (vm/discover-lean (vm/RunOpts-lean-bin opts) "4.36.0")
+        (cond ((null cases) (print-err "--only must name at least one semantic mutant") 2)
+              ((and (not found) (or need (not (equal (vm/RunOpts-lean-bin opts) ""))))
+               (print (cat "[FAIL] " (LeanSuite-name suite) ": lean 4.36.0 is required: " ver)) 1)
+              ((not found) (print (cat "[SKIP] " (LeanSuite-name suite) ": lean 4.36.0 not found")) 0)
+              (t (sh/with-temp-dir "alien-lean-mutants"
+                   (lambda ((tmp str)) -> i64
+                     (run-in (make-Ctx suite root tmp lean (vm/RunOpts-jobs opts) ext contract (vm/extract-lean-def-sigs ext))
+                             cases ctls t0))))))))
+
+  ;; Run a suite with the shared `--lean/--jobs/--only` options (4 jobs by default). The gate's own rules and the coverage
+  ;; denominator are checked even without Lean. Exit 2 reports a usage error, including an unknown `--only` identifier.
+  (def run-suite ((suite LeanSuite) (args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((t0 (sys-time-ns)) (need (or (pairp (member "--require-lean" args)) (equal (sh/getenv "ALIEN_REQUIRE_LEAN") "1")))
+           (script (sh/getenv "ALIEN_SCRIPT_PATH")) (all (append (LeanSuite-cases suite) (LeanSuite-controls suite)))
+           (found (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
+           (root (if (null found) "" (or (sh/abs-path found) ""))) (ext (sh/read-file-or (sh/path-join root (ext-rel suite)) "")))
+      (bind ((ok bool) (opts vm/RunOpts) (err str)) (vm/parse-cli-opts (without args "--require-lean" nil) 4)
+        (let ((unknown (missing "unknown --only identifier" (vm/RunOpts-only-ids opts) (name-set (case-ids all nil) (make-map)) nil)))
+          (cond ((not ok) (print-err err) 2)
+                ((not (equal unknown "")) (print-err (s/trim unknown)) 2)
+                ((equal root "") (print "[FAIL] run from an Alien checkout") 1)
+                (t (let ((why (cat (self-check suite) (preflight suite root ext))))
+                     (if (equal why "") (run-selected suite root ext opts need t0)
+                       (progn (print (cat "[FAIL] " (LeanSuite-name suite) " preflight: " (s/trim why))) 1))))))))))
