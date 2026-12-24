@@ -91,6 +91,20 @@
       (ptr-put-u64! k 19 min_gen)
       (return (+ 2 sy_ok)))))
 
+;; Clear a plaintext response or random scratch span with volatile stores. Empty or absent spans need no write.
+(def adm_jni_s_wipe ((buf (slice u8 mut))) -> i64
+  (if (or (slice-null? buf) (<= (len buf) 0)) (return 0))
+  (secure-wipe! buf)
+  (return (len buf)))
+
+;; Consume the input flags once, even on partial acquisition. The key span includes all three inline key buffers,
+;; never the adjacent config. Return the total bytes cleared for callers auditing cleanup.
+(def adm_jni_s_wipe_inputs ((plan i64) (req (slice u8 mut)) (keys (slice u8 mut))) -> i64
+  (let ((n i64 0))
+    (if (!= (bit-and plan 16) 0) (set! n (call-leaf adm_jni_s_wipe req)))
+    (if (!= (bit-and plan 256) 0) (set! n (+ n (call-leaf adm_jni_s_wipe keys))))
+    (return n)))
+
 ;; Scalar entrypoint flags indexed by kind 0..10 (destroy-db, profile, dur-class, free-space, set-mmap, mmap, flush,
 ;; dur-cb, manifest-gen, mapped, seg-fmt); bits: 1=arg must be 1..2, 2=NULL env fails, 4=pending exception fails,
 ;; 8=int[1] out, 16=long[1] out (bits 3..4 = out width), 32=out required, 64=write failure maps to -16 (IO), 128=write
