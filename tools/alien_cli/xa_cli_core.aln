@@ -792,18 +792,22 @@
 (def xac-realpath-missing ((path any)) -> any (!fs-ro !try)
   (xac-realpath-core path t))
 
-;; Directory of the running binary, read from /proc/self/exe without forking (Linux, never argv[0]/CWD); without
-;; /proc (macOS) an absolute argv[0], or a relative one containing '/' (`build/alien`) canonicalized against the CWD.
-(def xac-real-self-dir ((argv0 str)) -> str (!fs-ro !try)
+;; Linux supplies a canonical executable independently of argv[0]. Only macOS trusts a launcher path
+;; or the first executable on absolute PATH entries. Resolve symlinks before looking for siblings.
+(def- xac-real-self-exe ((argv0 str)) -> any (!fs-ro !exec !try)
   (let ((out (sys-readlink "/proc/self/exe")))
     (cond
-      ((and (not (null out)) (fx> (len out) 1) (xac-abs-path-p out))
-       (xac-dirname out))
-      ((xac-abs-path-p argv0) (xac-dirname argv0))
-      ((and (fx> (len argv0) 0) (fx>= (string-find argv0 "/" 0) 0))
-       (let ((rp (xac-realpath argv0)))
-         (if (and (stringp rp) (xac-abs-path-p rp)) (xac-dirname rp) "")))
-      (t ""))))
+      ((xac-abs-path-p out) out)
+      ((not (xac-host-is-macos-p)) nil)
+      (t (let ((p (if (fx>= (string-find argv0 "/" 0) 0) argv0 (xac-which argv0))))
+           (if (and p (xac-exec-ok-p p)) (xac-realpath p) nil))))))
+
+;; Only a physical bin/ with a regular VERSION marker identifies an installed toolchain.
+(def- xac-package-prefix ((dir str)) -> any (!fs-ro !try)
+  (if (xac-str-ends-with-p dir "/bin")
+    (let ((root (xac-dirname dir)))
+      (if (xac-stat-regular-p (xac-try-lstat (xac-path-join root "VERSION"))) root nil))
+    nil))
 
 ;; Zero-fork macOS host probe for the BSD userland and Apple OS symlink rules: no /proc and the SystemVersion.plist
 ;; every macOS install ships is a regular file, so every Linux code path stays unchanged.
@@ -844,26 +848,23 @@
     (reverse acc)
     (xac-join-all-loop dir (cdr names) (cons (xac-abs-join dir (car names)) acc))))
 
-;; NOTE: the "self-dir" parameter threaded through the CLI is really argv[0]; the
-;; real directory of the running binary is computed lazily via /proc/$PPID/exe.
 ;; Map candidate tool binary names onto an absolute directory path for sibling probing.
 (def xac-join-all ((dir str) (names xac-StrList)) -> xac-StrList
   (xac-join-all-loop dir names nil))
 
-;; The real executable (kernel view, symlinks resolved) is always consulted first;
-;; argv0 is only a fallback when /proc is unavailable.  Never trust a dir next to a symlink.
-;; Returns (path . stat-tuple-or-nil), or nil if no tool is found.
-(def- xac-find-tool-st ((argv0 str) (names xac-StrList)) -> any (!fs-ro !exec !try)
-  (let* ((d (xac-real-self-dir argv0))
-         (hit (xac-probe-exec-st (xac-join-all d names))))
-    (if (not (null hit))
-      hit
-      (let ((w (xac-which-first names)))
-        (if (null w) nil (cons w nil))))))
+;; Never substitute a PATH hit or checkout alias for a missing package component.
+(def- xac-find-tool-st ((dir str) (names xac-StrList)) -> any (!fs-ro !exec !try)
+  (let* ((name (car names))
+         (hit (xac-probe-exec-st (list (xac-abs-join dir name)))))
+    (cond
+      (hit hit)
+      ((and (or (equal name "alien-compiler") (equal name "alien-fmt")) (xac-package-prefix dir)) nil)
+      (t (or (xac-probe-exec-st (xac-join-all dir (cdr names)))
+             (let ((w (xac-which-first names))) (if (null w) nil (cons w nil))))))))
 
 ;; Resolve a sibling tool next to the running binary or via trusted PATH lookup.
-(def xac-find-tool ((argv0 str) (names xac-StrList)) -> any (!fs-ro !exec !try)
-  (let ((hit (xac-find-tool-st argv0 names)))
+(def xac-find-tool ((dir str) (names xac-StrList)) -> any (!fs-ro !exec !try)
+  (let ((hit (xac-find-tool-st dir names)))
     (if (null hit) nil (car hit))))
 
 ;; Resolve the first candidate tool name available via trusted absolute PATH lookup.
@@ -1132,6 +1133,7 @@
     (print "Usage: alien [options]")
     (print "")
     (print "Modes:")
+    (print "  --version                 Print the installed release tag or dev (standalone)")
     (print (cat "  --assemble [dir]          Assemble " (str (length (xac-compiler-modules)))
                 " compiler .aln modules -> <dir>/xa_compiler_all.aln"))
     (print "  --file <path>             Input .aln source file to compile or extract")
@@ -1172,7 +1174,7 @@
     (print "  --acr-rt-qos              Opt-in soft-real-time QoS build: stamps lib/acr_qos.aln enabled (with --acr)")
     (print "  --acr-workers <N>         ACR worker thread count 1..256 (sets ALIEN_ACR_WORKERS=<N>)")
     (print "  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
-    (print "  --target <triple>         Target OS/arch (default: x86-64-linux; aarch64-apple-darwin on a macOS arm64 host)")
+    (print "  --target <triple>         Target OS/arch (default: package target, macOS arm64 on Apple Silicon, else x86-64-linux)")
     (print "                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),")
     (print "                            aarch64-apple-darwin (arm64-apple-darwin, arm64-macos, arm64-apple-macos),")
     (print "                            aarch64-apple-ios (arm64-ios), aarch64-apple-ios-sim (arm64-ios-sim),")

@@ -1,0 +1,153 @@
+#!/usr/bin/env alien-run
+;; Stage a stable release on Linux from the verified download directory, never a checkout build.
+(import sh :as sh)
+(import str :as s)
+
+;; Keep win32-x64 and darwin-x64 reserved: the npm template accepts both, but neither ships.
+(def- targets () -> (list str)
+  (list "linux-x64" "linux-arm64" "darwin-arm64"))
+
+;; Translate npm's CPU names only at the release asset boundary.
+(def- archive ((target str)) -> str
+  (case target
+    ("linux-x64" "alien-linux-x86_64.tar.gz")
+    ("linux-arm64" "alien-linux-aarch64.tar.gz")
+    ("darwin-arm64" "alien-darwin-arm64.tar.gz")
+    (else (error (cat "unsupported release target: " target)))))
+
+;; Stable components are canonical decimal strings, not numbers subject to rounding.
+(def- component-p ((part str)) -> bool
+  (and (s/digits-p part) (or (equal part "0") (not (s/starts-with part "0")))))
+
+;; Reject prereleases before interpolating a tag into either Ruby or JSON.
+(def- stable-p ((tag str)) -> bool
+  (ensures (or (not result) (>= (len tag) 6)))
+  (and (s/starts-with tag "v")
+       (let ((parts (s/split-char (sub tag 1 (len tag)) ".")))
+         (and (= (len parts) 3) (component-p (car parts)) (component-p (cadr parts)) (component-p (nth 2 parts))))))
+
+;; Stop at the first failed precondition; the outer staging boundary removes the private tree.
+(def- ensure ((ok bool) (message str)) -> bool
+  (if ok t (error message)))
+
+;; Missing release tooling is fatal, never a successful empty stage.
+(def- preflight ((tools (list str))) -> bool (!fs-ro !exec)
+  (if (null tools) t
+    (progn
+      (ensure (not (null (sh/sys-which (car tools)))) (cat "[SKIP] package staging: " (car tools) " not found"))
+      (preflight (cdr tools)))))
+
+;; Pass paths as argv, never shell code. Ignore inherited tar and compressor options.
+(def- run ((args (list str))) -> str !exec
+  (let ((r (sh/exec-env (list (cons "TAR_OPTIONS" nil) (cons "GZIP" nil) (cons "PATH" "/usr/bin:/bin:/usr/local/bin")) args "")))
+    (ensure (= (at r 0) 0) (cat (car args) " failed: " (at r 2)))
+    (at r 1)))
+
+;; Require exactly the specified entries, including hidden files, in a real directory.
+(def- inventory ((dir str) (names (list str))) -> bool !fs-ro
+  (ensure (and (not (sh/symlink-p dir)) (sh/dir-p dir)
+               (equal (s/sort-strings (sys-readdir dir)) (s/sort-strings names)))
+    (cat "unexpected inventory: " dir)))
+
+;; Do not follow symlinks when selecting the manifest, archives or extracted metadata.
+(def- regular ((path str)) -> str !fs-ro
+  (ensure (and (not (sh/symlink-p path)) (sh/file-p path)) (cat "expected regular file: " path))
+  path)
+
+;; Hash private snapshots so extraction cannot reopen replaced downloads. Stream large files
+;; through sha256sum; --zero disables escaping even if the parent path contains backslashes.
+(def- verify-assets ((rest (list str)) (dist str) (work str) (lines (list str)) (formula str)) -> str (!fs-ro !exec)
+  (if (null rest) formula
+    (let* ((target (car rest))
+           (name (archive target))
+           (src (regular (sh/path-join dist name)))
+           (copy (sh/path-join work name))
+           (_cp (run (list "cp" "--" src copy)))
+           (digest (sub (run (list "sha256sum" "--zero" "--" copy)) 0 64)))
+      (ensure (not (null (member (cat digest "  " name) lines))) (cat "SHA256SUMS.txt mismatch: " name))
+      (verify-assets (cdr rest) dist work lines (s/replace-all formula (cat "@" target "@") digest)))))
+
+;; Exactly three distinct required rows leave no room for duplicate, missing or unrelated checksums.
+(def- verified-formula ((dist str) (work str) (version str)) -> str (!fs-ro !exec)
+  (inventory dist (list "SHA256SUMS.txt" (archive "linux-x64") (archive "linux-arm64") (archive "darwin-arm64")))
+  (let ((lines (s/split-lines (read-file (regular (sh/path-join dist "SHA256SUMS.txt")))))
+        (template (read-file "packaging/homebrew/alien.rb.in")))
+    (ensure (= (len lines) (len (targets))) "expected one checksum per release asset")
+    (verify-assets (targets) dist work lines (s/replace-all template "@VERSION@" version))))
+
+;; Fail on write errors, including when the destination directory could not be created.
+(def- emit ((path str) (body str) (mode i64)) -> bool (!fs !try)
+  (ensure (and (sh/mkdir-p (sh/dirname path)) (sh/write-atomic path body mode)) (cat "cannot write " path)))
+
+;; Validate the common payload before moving the single archive root into the npm tree.
+(def- check-payload ((root str) (tag str)) -> bool (!fs-ro !exec)
+  (inventory root (list "bin" "lib" "VERSION" "README.md" "LICENSE-APACHE" "LICENSE-MIT"))
+  (let ((bin (sh/path-join root "bin")) (lib (sh/path-join root "lib")))
+    (inventory bin (list "alien" "alien-compiler" "alien-fmt" "alien-run"))
+    (ensure (equal (run (list "find" root "!" "-type" "d" "!" "-type" "f" "-print" "-quit")) "")
+      (cat "non-regular archive entry in " root))
+    (ensure (and (sh/dir-p lib) (pairp (sys-readdir lib))) "missing or empty lib directory")
+    (ensure (equal (read-file (regular (sh/path-join root "VERSION"))) (cat tag "\n")) "archive VERSION mismatch")
+    (regular (sh/path-join root "README.md"))
+    (regular (sh/path-join root "LICENSE-APACHE"))
+    (regular (sh/path-join root "LICENSE-MIT"))
+    (ensure (and (sh/exec-p (regular (sh/path-join bin "alien")))
+                 (sh/exec-p (regular (sh/path-join bin "alien-compiler")))
+                 (sh/exec-p (regular (sh/path-join bin "alien-fmt")))
+                 (sh/exec-p (regular (sh/path-join bin "alien-run")))) "non-executable tool in release")))
+
+;; Unpack only after all hashes matched, isolating each maintainer-built archive from its siblings.
+(def- stage-platforms ((rest (list str)) (work str) (out str) (tag str) (template str)) -> bool (!fs !exec !try)
+  (if (null rest) t
+    (let* ((target (car rest)) (parts (s/split-char target "-"))
+           (temp (sh/path-join work target)) (root (sh/path-join temp "alien"))
+           (dest (sh/path-join out target))
+           (body (s/replace-all (s/replace-all template "@OS@" (car parts)) "@CPU@" (cadr parts))))
+      (ensure (sh/mkdir-p temp) (cat "cannot create " temp))
+      (run (list "tar" "--no-same-owner" "--no-same-permissions" "--force-local" "-xzf" (sh/path-join work (archive target)) "-C" temp))
+      (inventory temp (list "alien"))
+      (check-payload root tag)
+      (ensure (sys-rename root dest) (cat "cannot stage " target))
+      (emit (sh/path-join dest "package.json") body 420)
+      (stage-platforms (cdr rest) work out tag template))))
+
+;; Bind each command at staging time: npm's symlinks and shims need not preserve argv[0].
+(def- stage-cli ((out str) (version str)) -> bool (!fs !try)
+  (let ((dir (sh/path-join out "cli")) (js (read-file "packaging/npm/cli/bin/alien.js"))
+        (pkg (read-file "packaging/npm/cli/package.json.in")))
+    (emit (sh/path-join dir "package.json") (s/replace-all pkg "@VERSION@" version) 420)
+    (emit (sh/path-join dir "bin/alien.js") (s/replace-all js "@TOOL@" "alien") 493)
+    (emit (sh/path-join dir "bin/alien-fmt.js") (s/replace-all js "@TOOL@" "alien-fmt") 493)
+    (emit (sh/path-join dir "bin/alien-run.js") (s/replace-all js "@TOOL@" "alien-run") 493)
+    (emit (sh/path-join dir "LICENSE-MIT") (read-file (sh/path-join out "linux-x64/LICENSE-MIT")) 420)
+    (emit (sh/path-join dir "LICENSE-APACHE") (read-file (sh/path-join out "linux-x64/LICENSE-APACHE")) 420)))
+
+;; Publish the complete directory in one no-clobber rename, never merge into stale packages.
+(def- stage ((tag str) (dist str) (dest str) (work str)) -> bool (!fs !exec !try)
+  (let* ((version (sub tag 1 (len tag))) (out (sh/path-join work "packages"))
+         (formula (verified-formula dist work version))
+         (platform (s/replace-all (read-file "packaging/npm/platform/package.json.in") "@VERSION@" version)))
+    (emit (sh/path-join out "Formula/alien.rb") formula 420)
+    (stage-platforms (targets) work out tag platform)
+    (stage-cli out version)
+    (ensure (= (sys-rename-noreplace out dest) 0) (cat "cannot create output: " dest))))
+
+;; Keep snapshots private and on the same filesystem as the final package directory.
+(def- stage-private ((tag str) (dist str) (dest str)) -> bool (!fs !exec !try)
+  (preflight (list "mktemp" "cp" "sha256sum" "tar" "gzip" "find" "rm"))
+  (ensure (null (sys-lstat dest)) (cat "output already exists: " dest))
+  (ensure (sh/mkdir-p (sh/dirname dest)) "cannot create output parent")
+  (let* ((pattern (sh/path-join (sh/dirname dest) ".alien-packages.XXXXXXXX"))
+         (work (s/rstrip-nl (run (list "mktemp" "-d" "--" pattern))))
+         (result (xa-try (lambda () (stage tag dist dest work)))))
+    (ensure (sh/rm-rf work) (cat "cannot remove temporary directory: " work))
+    (if (eq (at result 0) 'ok) t (error (at result 1)))))
+
+;; Accept the explicit runner separator as well as direct shebang invocation.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((raw (cdr (sys-argv))) (args (if (and (pairp raw) (equal (car raw) "--")) (cdr raw) raw)))
+    (if (not (and (= (len args) 3) (stable-p (car args)) (> (len (cadr args)) 0) (> (len (nth 2 args)) 0)))
+      (progn (print-err "usage: stage_release_packages.aln -- vMAJOR.MINOR.PATCH DIST NEW_OUTPUT") 2)
+      (let ((result (xa-try (lambda () (stage-private (car args) (cadr args) (nth 2 args))))))
+        (if (eq (at result 0) 'ok) 0
+          (progn (print-err (cat "package staging failed: " (str (at result 1)))) 1))))))

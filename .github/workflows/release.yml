@@ -1,0 +1,473 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N tag
+        required: true
+        type: string
+      prerelease:
+        description: Must match the -rc.N suffix
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+concurrency:
+  # GitHub keeps one pending run; redispatch superseded tags from that exact tag ref.
+  group: alien-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_REPO: alienlang/alien
+  TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+  LC_ALL: C
+
+jobs:
+  resolve:
+    if: github.repository == 'alienlang/alien' && (github.ref_type == 'tag' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.ref.outputs.sha }}
+      preview: ${{ steps.ref.outputs.preview }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: ref
+        env:
+          REQUESTED: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          n='(0|[1-9][0-9]{0,8})'
+          pattern="^v$n\\.$n\\.$n(-rc\\.$n)?$"
+          [[ $TAG =~ $pattern ]]
+          preview=false
+          if [[ $TAG == *-rc.* ]]; then preview=true; fi
+          sha=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          git merge-base --is-ancestor "$sha" refs/remotes/origin/main
+          if [[ $GITHUB_EVENT_NAME == push || $GITHUB_REF != refs/heads/main ]]; then
+            [[ $sha == "$GITHUB_SHA" && $GITHUB_REF == "refs/tags/$TAG" ]]
+          fi
+          if [[ $GITHUB_EVENT_NAME != push ]]; then [[ $preview == "$REQUESTED" ]]; fi
+          printf 'sha=%s\npreview=%s\n' "$sha" "$preview" >> "$GITHUB_OUTPUT"
+
+  bootstrap:
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - name: Cold Stage-0 through exact Stage-2 == Stage-3
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" bootstrap
+          make templates-check
+          mkdir -p seeds/x64 seeds/arm seeds/mac
+          cp build/{alien,alien-compiler,alien-run,alien-fmt} seeds/x64/
+          printf '%s\n' build/xa_compiler_all.aln tools/cli/xa_compiler_main.aln > build/compiler.manifest
+      - name: Cross-build Linux ARM64 host tools and Apple Silicon bootstrap object
+        run: |
+          set -euo pipefail
+          # Linux needs the packed runtime dispatcher for --jit-aln, not the Apple object entry point.
+          build/alien --target aarch64-linux --file build/xa_compiler_all.aln --bin seeds/arm/alien-compiler
+          for tool in cli run fmt; do
+            name=alien-$tool
+            if [[ $tool == cli ]]; then name=alien; fi
+            build/alien --target aarch64-linux --file "build/xa_${tool}_all.aln" --bin "seeds/arm/$name"
+          done
+          build/alien-compiler --call xa-compile-air-obj-cli -- --target aarch64-apple-darwin --minos 14.0 -O2 \
+            --aln-manifest build/compiler.manifest --out-obj seeds/mac/stage1.o
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: seeds
+          path: seeds/
+          if-no-files-found: error
+          overwrite: true
+
+  native:
+    needs: [resolve, bootstrap]
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, platform: linux-x86_64, seed: x64, cpu: x86_64}
+          - {os: ubuntu-24.04-arm, platform: linux-aarch64, seed: arm, cpu: aarch64}
+          - {os: macos-15, platform: darwin-arm64, seed: mac, cpu: arm64}
+    runs-on: ${{ matrix.os }}
+    env:
+      SEED: ${{ matrix.seed }}
+      ARCHIVE: alien-${{ matrix.platform }}.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: seeds
+          path: seeds
+      - name: Link Apple host natively and assemble the distribution
+        run: |
+          set -euo pipefail
+          [[ $(uname -m) == '${{ matrix.cpu }}' ]]
+          mkdir -p alien/bin
+          if [[ $SEED == mac ]]; then
+            make -j4 bootstrap BOOTSTRAP_OBJ=seeds/mac/stage1.o
+            cp build/{alien,alien-compiler,alien-run,alien-fmt} alien/bin/
+          else
+            cp seeds/"$SEED"/{alien,alien-compiler,alien-run,alien-fmt} alien/bin/
+          fi
+          chmod 755 alien/bin/*
+          cp -R lib README.md LICENSE-APACHE LICENSE-MIT alien/
+          printf '%s\n' "$TAG" > alien/VERSION
+          COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" alien
+      - name: Relocate archive and compile an import outside the checkout
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d "$RUNNER_TEMP/alien.XXXXXXXX")
+          tar -xzf "$ARCHIVE" -C "$work"
+          cd "$work"
+          work=$(pwd -P)
+          bin=$work/alien/bin
+          mkdir links project project/lib project/bin
+          cd project
+          printf '%s\n' '(import str :as s)' '(def xa-cli-main () -> i64 !io (print (s/trim " hello ")) 0)' > hello.aln
+          printf 'invalid\n' > lib/str.aln
+          touch bin/alien-compiler
+          for name in alien alien-run; do
+            ln -s "$bin/$name" "../links/$name"
+            ln -s "../alien/bin/$name" "../links/rel-$name"
+          done
+          export PATH="$bin:$PATH"
+          version=$(alien --version)
+          [[ $version == "alien $TAG" ]]
+          if [[ $RUNNER_OS == Linux ]]; then
+            spoof=$(bash -c 'exec -a ./bin/decoy "$1" --version' _ "$bin/alien")
+            [[ $spoof == "$version" ]]
+            decoy=$(mktemp -d "$HOME/.alien-decoy.XXXXXX")
+            cp /bin/false "$decoy/alien-compiler-a64"
+            jit=$(PATH="$decoy:$PATH" alien --jit-aln hello.aln --run xa-cli-main)
+            [[ $jit == $'hello\n0' ]]
+            rm "$decoy/alien-compiler-a64"
+            rmdir "$decoy"
+          fi
+          for prefix in "$bin/" '' "$work/links/" ../links/rel-; do
+            rm -f hello
+            "${prefix}alien" --file hello.aln --bin hello
+            compiled=$(./hello)
+            interpreted=$("${prefix}alien-run" --no-cache hello.aln)
+            [[ $compiled == hello && $interpreted == hello ]]
+          done
+          alien --lib-dir "$work/alien/lib" --file hello.aln --bin explicit
+          result=$(./explicit)
+          [[ $result == hello ]]
+          alien-fmt --help > /dev/null
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: archive-${{ matrix.platform }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+          overwrite: true
+
+  verify:
+    needs: [resolve, native]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: dist
+      - name: Verify exact inventory and exercise the installer offline
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck ruby
+          bash -n install.sh
+          shellcheck install.sh
+          (cd dist && test "$(ls -A)" = "$(printf '%s\n' alien-{darwin-arm64,linux-aarch64,linux-x86_64}.tar.gz)" && sha256sum -- alien-*.tar.gz > SHA256SUMS.txt)
+          tar -xzf dist/alien-linux-x86_64.tar.gz
+          mkdir -p build
+          cp alien/bin/* build/
+          export PATH="$PWD/build:$PATH"
+          alien-run --lib-dir lib tools/scripts/test_release_install.aln -- dist/alien-linux-x86_64.tar.gz
+      - name: Check Homebrew and offline npm installation
+        if: needs.resolve.outputs.preview == 'false'
+        run: |
+          set -euo pipefail
+          build/alien-run --lib-dir lib tools/scripts/stage_release_packages.aln -- "$TAG" dist staged
+          ruby -c staged/Formula/alien.rb
+          if node staged/cli/bin/alien.js --version 2>missing.log; then exit 1; fi
+          grep -F 'optional dependencies' missing.log
+          mkdir offline
+          npm pack --silent --ignore-scripts --pack-destination offline ./staged/linux-x64 ./staged/cli
+          cd offline
+          npm install --offline --no-audit --no-fund --ignore-scripts ./*.tgz
+          direct=$(node_modules/.bin/alien --version)
+          via_npm=$(npm exec --offline -- @alienlang/cli --version)
+          [[ $direct == "alien $TAG" && $via_npm == "$direct" ]]
+          printf '%s\n' '(import str :as s)' '(def xa-cli-main () -> i64 !io (print (s/trim " hi ")) 0)' > hello.aln
+          result=$(node_modules/.bin/alien-run --no-cache hello.aln)
+          [[ $result == hi ]]
+          node_modules/.bin/alien-fmt --help >/dev/null
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verified
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: [resolve, verify]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      stable: ${{ steps.publish.outputs.stable }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: verified
+          path: dist
+      - id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          PREVIEW: ${{ needs.resolve.outputs.preview }}
+        run: |
+          set -euo pipefail
+          check_tag() {
+            [[ $(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha) == "$SHA" ]]
+          }
+          check_tag
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" --slurp | jq 'add // []' > releases.json
+          existing=$(jq -ce --arg tag "$TAG" '[.[] | select(.tag_name == $tag)] | if length > 1 then error("duplicate release") else .[0] // {} end' releases.json)
+          stable=false
+          if [[ $PREVIEW == false ]]; then
+            stable=$(jq -r --arg tag "$TAG" '
+              def version: ltrimstr("v") | split(".") | map(tonumber);
+              ($tag | version) as $candidate |
+              all(.[] | select(.draft == false and .prerelease == false) | .tag_name |
+                select(test("^v(0|[1-9][0-9]{0,8})([.](0|[1-9][0-9]{0,8})){2}$")); version <= $candidate)' releases.json)
+            [[ $stable == true || $stable == false ]]
+          fi
+          if [[ $existing == '{}' ]]; then
+            gh release create "$TAG" --verify-tag --draft --target "$SHA" --prerelease="$PREVIEW" \
+              --title "Alien $TAG" --notes "Source: $SHA. Linux x86-64, Linux ARM64 and Apple Silicon (macOS 14+ with command line tools)."
+          else
+            jq -e --argjson preview "$PREVIEW" --arg sha "$SHA" '.prerelease == $preview and (.body | startswith("Source: " + $sha + "."))' <<< "$existing"
+          fi
+          draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+          names=$(printf '%s\n' SHA256SUMS.txt alien-{darwin-arm64,linux-aarch64,linux-x86_64}.tar.gz)
+          if [[ $draft == true ]]; then
+            (cd dist && sha256sum alien-{darwin-arm64,linux-aarch64,linux-x86_64}.tar.gz | cmp - SHA256SUMS.txt)
+            gh release upload "$TAG" dist/* --clobber
+          fi
+          [[ $(gh release view "$TAG" --json assets --jq '.assets[].name' | sort) == "$names" ]]
+          gh release download "$TAG" --dir live
+          (cd live && sha256sum alien-{darwin-arm64,linux-aarch64,linux-x86_64}.tar.gz | cmp - SHA256SUMS.txt)
+          check_tag
+          if [[ $draft == true ]]; then
+            cmp dist/SHA256SUMS.txt live/SHA256SUMS.txt
+            gh release edit "$TAG" --verify-tag --draft=false --latest="$stable"
+          fi
+          [[ $(gh release view "$TAG" --json isDraft --jq .isDraft) == false ]]
+          echo "stable=$stable" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: steps.publish.outputs.stable == 'true'
+        with:
+          name: published
+          path: live/
+          if-no-files-found: error
+          overwrite: true
+
+  pages:
+    needs: [resolve, publish]
+    if: needs.publish.outputs.stable == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pages: write
+    steps:
+      - name: Mirror only the reviewed Unix installer, preserving all other Pages files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ $(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name) == "$TAG" ]]
+          gh api "repos/$GH_REPO/contents/install.sh?ref=$SHA" --jq .content | base64 --decode > install.sh
+          test -s install.sh
+          gh auth setup-git --hostname github.com
+          git init -q site
+          cd site
+          git remote add origin "https://github.com/$GH_REPO.git"
+          git fetch --depth=1 origin refs/heads/gh-pages
+          git read-tree FETCH_HEAD
+          blob=$(git hash-object -w ../install.sh)
+          git update-index --add --cacheinfo "100755,$blob,install.sh"
+          tree=$(git write-tree)
+          if [[ $tree != "$(git rev-parse 'FETCH_HEAD^{tree}')" ]]; then
+            next=$(git -c user.name='Yariv Sadan' -c user.email='12111+yariv@users.noreply.github.com' \
+              commit-tree "$tree" -p FETCH_HEAD -m "Mirror installer for $TAG")
+            git push origin "$next:refs/heads/gh-pages"
+          fi
+          # A GITHUB_TOKEN push alone does not trigger a legacy Pages rebuild.
+          gh api -X POST "repos/$GH_REPO/pages/builds"
+
+  packages:
+    needs: [resolve, publish]
+    if: needs.publish.outputs.stable == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: published
+          path: dist
+      - name: Stage exclusively from verified release assets
+        run: |
+          set -euo pipefail
+          tar -xzf dist/alien-linux-x86_64.tar.gz
+          alien/bin/alien-run --lib-dir lib tools/scripts/stage_release_packages.aln -- "$TAG" dist staged
+          tar -czf packages.tar.gz staged
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: channels
+          path: packages.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
+  homebrew:
+    needs: packages
+    runs-on: ubuntu-24.04
+    steps:
+      - id: enabled
+        env:
+          TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: if [[ -n $TOKEN ]]; then echo 'yes=true' >> "$GITHUB_OUTPUT"; else echo 'No tap token; skipping'; fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: steps.enabled.outputs.yes == 'true'
+        with:
+          name: channels
+      - if: steps.enabled.outputs.yes == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          tar -xzf packages.tar.gz staged/Formula/alien.rb
+          gh auth setup-git --hostname github.com
+          git clone https://github.com/alienlang/homebrew-tap.git tap
+          cd tap
+          if [[ -e Formula/alien.rb ]]; then
+            old=$(awk '/^  version "/ {gsub(/"/, "", $2); print $2}' Formula/alien.rb)
+            [[ $old =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            [[ $(printf '%s\n' "v$old" "$TAG" | sort -V | tail -1) == "$TAG" ]] || exit 0
+            if [[ v$old == "$TAG" ]]; then cmp Formula/alien.rb ../staged/Formula/alien.rb; exit 0; fi
+          fi
+          mkdir -p Formula
+          cp ../staged/Formula/alien.rb Formula/
+          git add Formula/alien.rb
+          git -c user.name='Yariv Sadan' -c user.email='12111+yariv@users.noreply.github.com' commit -m "Alien $TAG"
+          git push origin HEAD:refs/heads/main
+
+  publish-npm:
+    # npm attests the workflow SHA, not checkout's ref. Retry from the tag, never an advanced main.
+    needs: [resolve, packages]
+    if: github.sha == needs.resolve.outputs.sha && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - id: enabled
+        env:
+          TOKEN: ${{ vars.NPM_TRUSTED_PUBLISHING != 'true' && secrets.NPM_TOKEN || '' }}
+          TRUSTED: ${{ vars.NPM_TRUSTED_PUBLISHING }}
+        run: if [[ -n $TOKEN || $TRUSTED == true ]]; then echo 'yes=true' >> "$GITHUB_OUTPUT"; else echo 'No npm credentials; skipping'; fi
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: steps.enabled.outputs.yes == 'true'
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: steps.enabled.outputs.yes == 'true'
+        with:
+          name: channels
+      - name: Pack without lifecycle scripts
+        if: steps.enabled.outputs.yes == 'true'
+        run: |
+          set -euo pipefail
+          [[ $(printf '%s\n' 11.5.1 "$(npm -v)" | sort -V | head -1) == 11.5.1 ]]
+          tar -xzf packages.tar.gz
+          for pkg in linux-x64 linux-arm64 darwin-arm64 cli; do
+            npm pack --ignore-scripts --json "./staged/$pkg" > "$pkg.json"
+          done
+      - name: Publish platform packages before the CLI, with provenance
+        id: publish
+        if: steps.enabled.outputs.yes == 'true'
+        env:
+          # Keep account 2FA enabled. Only the first publish uses a scoped automation token.
+          # Once trusted publishers are linked, never allow a token fallback on OIDC failure.
+          NODE_AUTH_TOKEN: ${{ vars.NPM_TRUSTED_PUBLISHING != 'true' && secrets.NPM_TOKEN || '' }}
+        run: |
+          set -euo pipefail
+          if [[ -n $NODE_AUTH_TOKEN ]]; then
+            # npm, not the shell, expands this placeholder at publish time.
+            # shellcheck disable=SC2016
+            printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$RUNNER_TEMP/npmrc"
+            export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/npmrc"
+          else
+            unset NODE_AUTH_TOKEN
+          fi
+          for pkg in linux-x64 linux-arm64 darwin-arm64 cli; do
+            name=@alienlang/$pkg
+            version=${TAG#v}
+            jq -e --arg n "$name" --arg v "$version" 'length == 1 and .[0].name == $n and .[0].version == $v' "$pkg.json"
+            status=$(curl -sS -o registry.json -w '%{http_code}' "https://registry.npmjs.org/@alienlang%2F$pkg")
+            if [[ $status == 200 ]]; then
+              latest=$(jq -er '.["dist-tags"].latest' registry.json)
+              [[ $latest =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+              [[ $(printf '%s\n' "$latest" "$version" | sort -V | tail -1) == "$version" ]] || exit 0
+              if jq -e --arg v "$version" '.versions[$v]' registry.json > /dev/null; then
+                [[ $(jq -er --arg v "$version" '.versions[$v].dist.integrity' registry.json) == "$(jq -er '.[0].integrity' "$pkg.json")" ]]
+                continue
+              fi
+            else
+              [[ $status == 404 ]]
+            fi
+            npm publish "$(jq -er '.[0].filename' "$pkg.json")" --access public --provenance --ignore-scripts
+          done
+          echo 'published=true' >> "$GITHUB_OUTPUT"
+      - name: Smoke-test the public package without credentials
+        if: steps.publish.outputs.published == 'true'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          for attempt in {1..6}; do
+            echo "Registry check $attempt/6"
+            if actual=$(npx --yes --ignore-scripts "@alienlang/cli@${TAG#v}" --version) && [[ $actual == "alien $TAG" ]]; then exit 0; fi
+            sleep 10
+          done
+          exit 1
