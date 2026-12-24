@@ -8,8 +8,6 @@
 
 static ampk_fenv_saved g_saved;
 
-uint32_t kh_ap_bytes(void);
-void kh_ap_set(void *ap, uint32_t i, const uint8_t *p);
 void kh_fenv_begin(int32_t hostile, void *regs32);
 void kh_fenv_end(void *regs32);
 int32_t kh_quant(const void *t, int32_t is256, const void *x, uint32_t k, void *out);
@@ -27,8 +25,6 @@ int32_t kh_silu_row(const void *x, const void *y, void *out, uint32_t n);
 int32_t kh_simd4_quad(const void *x, void *ev4, void *sv4);
 int32_t kh_store_f16(const void *x, void *dst, uint32_t n);
 
-uint32_t kh_ap_bytes(void) { return (uint32_t)(16u * sizeof(const uint8_t *)); }
-void kh_ap_set(void *ap, uint32_t i, const uint8_t *p) { ((const uint8_t **)ap)[i] = p; }
 void kh_fenv_begin(int32_t hostile, void *regs32) {
     uint64_t *r = (uint64_t *)regs32;
 #if !defined(HX_NO_FENV)

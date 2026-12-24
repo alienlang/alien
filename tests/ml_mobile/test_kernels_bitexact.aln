@@ -1341,7 +1341,7 @@
                      " --export=hx_puts --export=hx_wasm_buffer --export=hx_wasm_capacity"
                      " --export=hx_wasm_arg_buffer --export=hx_scratch_base --export=hx_scratch_cap"
                      " --export=hx_stack_low --export=hx_guarded --export=hx_guarded_free"
-                     " --export=hx_buf_alloc --export=hx_buf_free --export=kh_ap_bytes --export=kh_ap_set"
+                     " --export=hx_buf_alloc --export=hx_buf_free"
                      " --export=ampk_find_tier"
                      " --export=kh_fenv_begin --export=kh_fenv_end --export=kh_quant --export=kh_dot_qa"
                      " --export=kh_dot_l3 --export=kh_dot_l12 --export=kh_scalar_op --export=kh_dot_f32"
