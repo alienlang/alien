@@ -56,66 +56,26 @@ static int check_caps(const ampk_prefix_info *pi, ampk_diag *d) {
     if (pi->idx[AMPK_SEC_TOKENIZER] >= 0) { const ampk_section *tok = &pi->sec[pi->idx[AMPK_SEC_TOKENIZER]]; if (tok->size < 32 || tok->size > AMPK_TOKENIZER_CAP) return REJ(SECTION_CAP, AMPK_SEC_TOKENIZER); }
     uint64_t w = pi->sec[pi->idx[AMPK_SEC_WEIGHTS]].size; return (w == 0 || (w & 0xFFFFu) != 0) ? REJ(WEIGHTS_SIZE, AMPK_SEC_WEIGHTS) : AMPK_OK;
 }
-static int check_meta_counts(const ampk_prefix_info *pi, ampk_diag *d) {
-    const uint8_t *m = pi->meta; uint32_t kind = ampk_le32(m + AMPK_M_MODEL_KIND), arch = ampk_le32(m + AMPK_M_ARCH);
-    if (kind < AMPK_KIND_TEXT || kind > AMPK_KIND_VISION) return REJ(META_KIND, AMPK_M_MODEL_KIND);
-    static const uint8_t arch_kind[] = {0, 1, 1, 1, 1, 2, 3, 4, 4};
-    if (arch >= sizeof arch_kind || arch_kind[arch] != kind) return REJ(META_ARCH, AMPK_M_ARCH);
-    uint64_t region = ampk_le64(m + AMPK_M_STATIC_REGION);
-    uint32_t buffers = ampk_le32(m + AMPK_M_BUFFER_COUNT), roles = ampk_le32(m + AMPK_M_ROLE_COUNT), programs = ampk_le32(m + AMPK_M_PROGRAM_COUNT), ops = ampk_le32(m + AMPK_M_OP_COUNT), views = ampk_le32(m + AMPK_M_VIEW_COUNT);
-    if (region > AMPK_STATIC_REGION_MAX || buffers > AMPK_BUFFER_COUNT_MAX || roles > AMPK_ROLE_COUNT_MAX || programs < 1 || programs > AMPK_PROGRAM_COUNT_MAX || ops < 1 || ops > AMPK_OP_COUNT_MAX || views < 1 || views > AMPK_VIEW_COUNT_MAX) { return REJ(META_COUNTS, AMPK_M_STATIC_REGION); }
-    uint64_t plan = AMPK_PLAN_HEADER + (uint64_t)AMPK_PROGRAM_ENTRY * programs + (uint64_t)AMPK_VIEW_ENTRY * views + (uint64_t)AMPK_OP_ENTRY * ops, memplan = AMPK_MEMPLAN_HEADER + (uint64_t)AMPK_BUFFER_ENTRY * buffers + (uint64_t)AMPK_ROLE_ENTRY * roles;
-    if (pi->sec[pi->idx[AMPK_SEC_PLAN]].size != plan) return REJ(PLAN_LENGTH, AMPK_SEC_PLAN);
-    if (pi->sec[pi->idx[AMPK_SEC_MEMPLAN]].size != memplan) return REJ(MEMPLAN_LENGTH, AMPK_SEC_MEMPLAN);
-    return AMPK_OK;
-}
-int64_t ampk_view_scratch(const uint8_t *a_base, int64_t a_len, int64_t validate);
+
+int64_t ampk_view_meta(const uint8_t *a_base, int64_t a_len, int64_t plan, int64_t mem, int64_t tok);
 int ampk_validate_prefix(const uint8_t *prefix, uint64_t observed_size, int wasm32, ampk_prefix_info *out, ampk_diag *diag) {
     diag->check = AMPK_CHK_OK; diag->where = 0; for (int k = 0; k < 7; k++) out->idx[k] = -1;
     out->unknown_optional = 0; out->meta = prefix + AMPK_META_OFFSET;
     int rc = check_header(prefix, observed_size, wasm32, diag); if (rc != AMPK_OK) return rc;
     out->file_size = observed_size; out->count = ampk_le32(prefix + AMPK_H_SECTION_COUNT);
     if ((rc = check_slots(prefix, out, diag)) != AMPK_OK || (rc = check_placement(out, diag)) != AMPK_OK ||
-        (rc = check_caps(out, diag)) != AMPK_OK || (rc = check_meta_counts(out, diag)) != AMPK_OK) return rc;
-    int64_t mode = out->idx[AMPK_SEC_TOKENIZER] < 0 ? 2 : 3;
-    int64_t result = ampk_view_scratch(out->meta, AMPK_META_PREFIX_BYTES, mode);
+        (rc = check_caps(out, diag)) != AMPK_OK) return rc;
+    int64_t result = ampk_view_meta(out->meta, AMPK_META_PREFIX_BYTES, out->sec[out->idx[AMPK_SEC_PLAN]].size,
+                                    out->sec[out->idx[AMPK_SEC_MEMPLAN]].size, out->idx[AMPK_SEC_TOKENIZER] >= 0);
     return result ? ampk_reject(diag, result & 255, result >> 8) : AMPK_OK;
 }
-static int inside(uint64_t off, uint64_t size, uint64_t s_off, uint64_t s_size) { return off >= s_off && size <= s_size && off - s_off <= s_size - size; }
-static int check_spans(const uint8_t *sec, uint32_t ntensors, uint32_t nspans, uint64_t wsize, ampk_diag *d) {
-    uint64_t prev_end = 0; const uint8_t *s0 = sec + AMPK_TENSORS_HEADER + (uint64_t)AMPK_TENSOR_ENTRY * ntensors;
-    for (uint32_t i = 0; i < nspans; i++) {
-        const uint8_t *e = s0 + (uint64_t)AMPK_SPAN_ENTRY * i; uint64_t off = ampk_le64(e), size = ampk_le64(e + 8);
-        if (size % AMPK_SPAN_ALIGN != 0 || size == 0 || size > AMPK_SPAN_SIZE_MAX ||
-            size > wsize || off > wsize - size || off != prev_end) return REJ(SPAN_TABLE, i);
-        prev_end = off + size;
-    }
-    if (wsize - prev_end >= 65536u) return REJ(SPAN_TABLE, nspans);
-    return AMPK_OK;
-}
-static int check_tensor(const uint8_t *sec, uint32_t i, uint32_t nt, uint32_t ns, ampk_diag *d) {
-    const uint8_t *e = sec + AMPK_TENSORS_HEADER + (uint64_t)AMPK_TENSOR_ENTRY * i;
-    uint32_t span = ampk_le32(e + 12);
-    uint64_t qoff = ampk_le64(e + 32), qsize = ampk_le64(e + 40), soff = ampk_le64(e + 48), ssize = ampk_le64(e + 56);
-    if (ampk_le32(e) != i) return REJ(TENSOR_ID, i);
-    uint32_t check = (uint32_t)ampk_view_check(e, AMPK_TENSOR_ENTRY, NULL, 0);
-    if (check) return ampk_reject(d, check, i);
-    if (qoff % AMPK_ARRAY_ALIGN != 0 || soff % AMPK_ARRAY_ALIGN != 0) return REJ(TENSOR_ALIGN, i);
-    if (span >= ns) return REJ(TENSOR_SPAN, i);
-    const uint8_t *s = sec + AMPK_TENSORS_HEADER + (uint64_t)AMPK_TENSOR_ENTRY * nt + (uint64_t)AMPK_SPAN_ENTRY * span;
-    uint64_t s_off = ampk_le64(s), s_size = ampk_le64(s + 8);
-    if (!inside(qoff, qsize, s_off, s_size) || (ssize != 0 && !inside(soff, ssize, s_off, s_size))) { return REJ(TENSOR_SPAN, i); }
-    if (ssize != 0 && qoff < soff + ssize && soff < qoff + qsize) return REJ(TENSOR_OVERLAP, i);
-    return AMPK_OK;
-}
+
+int64_t ampk_view_tensors(const uint8_t *ts_base, int64_t ts_len, int64_t weights);
 int ampk_validate_tensors(const uint8_t *sec, uint64_t len, const ampk_prefix_info *pi, ampk_diag *d) {
-    d->check = AMPK_CHK_OK; d->where = 0;
+    d->check = AMPK_CHK_OK;
+    d->where = 0;
     if (pi->idx[AMPK_SEC_TENSORS] < 0 || pi->idx[AMPK_SEC_WEIGHTS] < 0) return AMPK_ERR_ARG;
-    if (len != pi->sec[pi->idx[AMPK_SEC_TENSORS]].size || len < AMPK_TENSORS_HEADER) return REJ(TENSORS_LENGTH, 0);
-    uint32_t nt = ampk_le32(sec), ns = ampk_le32(sec + 4);
-    if (nt < 1 || nt > AMPK_TENSOR_COUNT_MAX || ns < 1 || ns > AMPK_SPAN_COUNT_MAX || len != AMPK_TENSORS_HEADER + (uint64_t)AMPK_TENSOR_ENTRY * nt + (uint64_t)AMPK_SPAN_ENTRY * ns) return REJ(TENSORS_LENGTH, 0);
-    if (ampk_le64(sec + 8) != 0) return REJ(TENSOR_RESERVED, 0);
-    int rc = check_spans(sec, nt, ns, pi->sec[pi->idx[AMPK_SEC_WEIGHTS]].size, d); if (rc != AMPK_OK) return rc;
-    for (uint32_t i = 0; i < nt; i++) if ((rc = check_tensor(sec, i, nt, ns, d)) != AMPK_OK) return rc;
-    return AMPK_OK;
+    if (len != pi->sec[pi->idx[AMPK_SEC_TENSORS]].size) return REJ(TENSORS_LENGTH, 0);
+    int64_t result = ampk_view_tensors(sec, len, pi->sec[pi->idx[AMPK_SEC_WEIGHTS]].size);
+    return result ? ampk_reject(d, result & 255, result >> 8) : AMPK_OK;
 }
