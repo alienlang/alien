@@ -418,11 +418,11 @@
       (list "bench/verify/game/GameProofs.lean")
       "./bench/verify/run_verify.aln --game-extract")
     (script-entry "browser" "tests/browser/check_browser_extraction.aln" nil
-      (list "lib/browser/verify_sec_theorems.lean")
+      (list "bench/verify/browser/verify_sec_theorems.lean")
       (list "lib/browser/verify_sec.aln" "lib/browser/verify_sec_v18.aln"
-            "lib/browser/verify_sec_manifest.sha256" "lib/browser/" "examples/alien_browser/")
-      (list "lib/browser/verify_sec_theorems.lean")
-      "sha256sum lib/browser/verify_sec.aln lib/browser/verify_sec_v18.aln lib/browser/verify_sec_theorems.lean > lib/browser/verify_sec_manifest.sha256")
+            "bench/verify/browser/verify_sec_manifest.sha256" "lib/browser/" "examples/alien_browser/")
+      (list "bench/verify/browser/verify_sec_theorems.lean")
+      "sha256sum lib/browser/verify_sec.aln lib/browser/verify_sec_v18.aln bench/verify/browser/verify_sec_theorems.lean > bench/verify/browser/verify_sec_manifest.sha256")
     (script-entry "browser-render-math" "bench/verify/browser/check-browser-render-extraction.aln" (list "--check")
       (list "bench/verify/browser/BrowserRenderMathExtracted.lean")
       (browser-render-watched-paths)

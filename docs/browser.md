@@ -15,7 +15,7 @@
   <em>Live-rendered AlienBrowser showcase (Obsidian Bioluminescence dark &amp; Glacial Porcelain light themes, smooth scrolling, real JS-DOM click execution, and Shield Inspector; rendered natively via AlienBrowser's engine with measured render timings and verified via <code>examples/alien_browser/render_showcase_gif.aln --check</code>).</em>
 </p>
 
-It runs **two document tiers** over one shared, formally verified security core ([`verify_sec.aln`](../lib/browser/verify_sec.aln) + [`verify_sec_theorems.lean`](../lib/browser/verify_sec_theorems.lean)):
+It runs **two document tiers** over one shared, formally verified security core ([`verify_sec.aln`](../lib/browser/verify_sec.aln) + [`verify_sec_theorems.lean`](../bench/verify/browser/verify_sec_theorems.lean)):
 
 1. **Tier 1 (AML-Native, primary):**
    - S-expression **Alien Markup Language** (`.aml` text and `.amlb` binary slab) with explicit capability manifests (`(caps none)` by default).

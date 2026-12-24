@@ -105,8 +105,8 @@ The following sets overlap or contain non-proofs:
 - The other rows include the FSM audit driver and three planner checks. Some files have
   partial links already. A file decision governs the surviving obligation, not every lemma.
   Do not count a driver, a literal preset, or an imported reference model as a production proof.
-- There are 404 tracked Lean files under `bench/verify` and four elsewhere. Include
-  `lib/browser/verify_sec_theorems.lean` (design spec), `lib/touch/verify_touch_theorems.lean`
+- The audit counted 404 tracked Lean files under `bench/verify` and four elsewhere. Include
+  the relocated `bench/verify/browser/verify_sec_theorems.lean` (design spec), `lib/touch/verify_touch_theorems.lean`
   (pinned), `bench/u64/U64AluProofs.lean` and `ext/ml/diffusion/DiffusionEvalDriver.lean`.
   Check TV validators and new paths outside the usual proof directories too. A scope omission
   is not an exemption. Resolve extra orphans before claiming zero.
@@ -1516,7 +1516,7 @@ without charging their lines to the decision totals. Apply the removal transacti
 
 ### Outside the Decision List
 
-- **Browser security owner, Wave C3:** retire `lib/browser/verify_sec_theorems.lean` (9,464 lines, 777
+- **Browser security owner, Wave C3:** retire `bench/verify/browser/verify_sec_theorems.lean` (9,464 lines, 777
   column-zero `theorem` or `private theorem` matches, not the structural count). First replay malformed origins,
   redirects, capability attenuation, parser bounds and cross-origin denials through the actual browser in
   `test-browser`. Plant an unauthorized cross-origin allow. Preserve the exercised extracted guard contracts.
