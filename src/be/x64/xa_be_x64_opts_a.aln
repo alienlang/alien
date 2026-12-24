@@ -52,6 +52,7 @@
       215 216 217 218 219 220 221 222 223 224 225 226 262 264 265 268 269 270 273 274 275 276 277 278 289 290 293 295 296 297 298 299 300 301 302 303 304 305 308 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 328 329 330 331 332 333 334 335 336 337 338 341 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 366 367 368 369 370 371 374 375 376 377 378 379 380 381 382 387 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 417 418)
      live)
     (416 (fxand live 65535))
+    (420 (fxor live 2048))
     (419 (fxor live (xa-op419-gpr-mask ins)))
     ((245 261 284 288) (fxor (fxand live (fxxor 131071 (fxshl 1 (cadr ins)))) (fxshl 1 (nth 2 ins))))
     ((271 272 383 396 397) (fxand live (fxxor 131071 (fxshl 1 (cadr ins)))))
@@ -152,6 +153,7 @@
       215 216 217 218 219 220 221 222 223 224 225 226 262 264 265 268 269 270 273 274 275 276 277 278 289 290 293 295 296 297 298 299 300 301 302 303 304 305 308 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 328 329 330 331 332 333 334 335 336 337 338 341 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 366 367 368 369 370 371 374 375 376 377 378 379 380 381 382 387 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 417 418)
      (xa-be-x64-lv-body-ud-ex rem u k call-arity-m lcall-p lslots))
     (416 (xa-be-x64-lv-body-ud-ex rem (fxand u 65535) (fxor k 65536) call-arity-m lcall-p lslots))
+    (420 (xa-be-x64-lv-body-ud-ex rem (fxor u 2048) k call-arity-m lcall-p lslots))
     (419 (xa-be-x64-lv-body-ud-ex rem (fxor u (xa-op419-gpr-mask ins)) k call-arity-m lcall-p lslots))
     ((245 261 284 288)
      (let ((db (fxshl 1 (cadr ins))))
@@ -1029,7 +1031,7 @@
          (let ((r (if (and (equal (nth 1 ins) "ne") (pairp rest)) (xa-be-x64-lv-nz-test-reg (car rest)) -1)))
            (xa-be-x64-lv-nz-scan-rev blks i nb rest (xa-be-x64-lv-nz-lbl-merge m (nth 2 ins) r))))
         ((7 8 9 17 47) (xa-be-x64-lv-nz-scan-rev blks i nb rest (put m (nth 1 ins) -1)))
-        ((15 16 180) (xa-be-x64-lv-nz-scan-rev blks i nb rest (put m (nth 2 ins) -1)))
+        ((15 16 180 420) (xa-be-x64-lv-nz-scan-rev blks i nb rest (put m (nth 2 ins) -1)))
         (else (xa-be-x64-lv-nz-scan-rev blks i nb rest m))))))
 
 ;; Build a map from local labels to a GPR guaranteed non-zero on every incoming edge, or `nil` if indirect jumps exist.

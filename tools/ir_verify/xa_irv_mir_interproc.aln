@@ -2491,7 +2491,7 @@
            (cond
              ((or (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 243) (fx= op 244) (fx= op 59)
                   (fx= op 70) (fx= op 71) (fx= op 103) (fx= op 104) (fx= op 105)
-                  (fx= op 150) (fx= op 177) (fx= op 178) (fx= op 180)
+                  (fx= op 150) (fx= op 177) (fx= op 178) (fx= op 180) (fx= op 420)
                   (and (not is-ipra-sse) (not (fx= (fxor xrm xwm) 0))))
               (values -1 nil))
              ((fx= op 60)

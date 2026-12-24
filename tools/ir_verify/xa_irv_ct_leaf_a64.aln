@@ -2488,7 +2488,7 @@
                 (xav-ws-check-call-args ws (put pw0 k (xav-pw-join (at pw0 k) (xav-pw-join req-c req-s))) cpw (fx+ j 1) np is-x64)))))))))
 ;; Explicit allowlist of pure x86-64 RFLAGS-preserving opcodes for `cmp-info` (excludes all ALU/RMW/compare ops).
 (def- xav-amir-flag-pres-p ((op i64)) -> bool (case op
-  ((0 1 2 3 4 5 6 7 8 14 18 19 38 39 40 41 42 43 44 45 50 51 81 95 96 97 98 106 107 111 114 115 121 122 126 127 128 134 135 136 141 142 143 144 148 151 171 187 188 191 196 197 210 211 245 246 247 248 261 267 389 419) t) (else nil)))
+  ((0 1 2 3 4 5 6 7 8 14 18 19 38 39 40 41 42 43 44 45 50 51 81 95 96 97 98 106 107 111 114 115 121 122 126 127 128 134 135 136 141 142 143 144 148 151 171 187 188 191 196 197 210 211 245 246 247 248 261 267 389 419 420) t) (else nil)))
 ;; Step x86-64 write/read-safety state `ws` across one basic block `imap[i..e)`, returning `(values ws1 pw1 pr1 cmp-info)`.
 (def- xav-amir-pw-step-blk ((imap xai-inst-vec) (i i64) (e i64) (l2b xai-str-int-map) (pwm map) (prm map) (ws vec) (pw vec) (pr vec) cmp-info)
                            -> (values vec vec vec any)
@@ -2820,8 +2820,8 @@
            (s (if (and (fx= o 0) (fx> (len lbl) 0) (fx= (at lbl 0) 95)) 1 o)))
       (or (string-eq-at lbl s "xba_dfk_") (string-eq-at lbl s "xba_fk_") (string-eq-at lbl s "xba_df64_")
           (string-eq-at lbl s "xba_vb16_") (string-eq-at lbl s "xbx_dfk_") (string-eq-at lbl s "xbx_fk_")
-          (string-eq-at lbl s "xbx_df64_") (string-eq-at lbl s "xbx_vb16_") (string-eq-at lbl s "xf64_")
-          (string-eq-at lbl s "xf32_")))))
+          (string-eq-at lbl s "xbx_df64_") (string-eq-at lbl s "xbx_vb16_") (string-eq-at lbl s "xbx_f32k_")
+          (string-eq-at lbl s "xf64_") (string-eq-at lbl s "xf32_")))))
 
 ;; True when every slot target in jump-table manifest `jtbls` is a defined local label in `llbls` (non-empty).
 (def- xav-fs-jtbl-slots-local-p (slots (llbls xai-str-set)) -> bool

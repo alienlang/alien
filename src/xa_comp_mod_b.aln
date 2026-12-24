@@ -171,7 +171,7 @@
     (reverse acc)
     (let* ((ins (car insts)) (op (if (pairp ins) (if (numberp (car ins)) (car ins) (xa-op-id (car ins))) -1))
            (nl1 (case op ((7 8 9 17 47) (get ren (nth 1 ins))) (else nil)))
-           (nl2 (case op ((5 6 15 16 180) (get ren (nth 2 ins))) (47 (if (and (pairp (cdr (cdr ins))) (stringp (nth 2 ins))) (get ren (nth 2 ins)) nil)) (else nil))))
+           (nl2 (case op ((5 6 15 16 180 420) (get ren (nth 2 ins))) (47 (if (and (pairp (cdr (cdr ins))) (stringp (nth 2 ins))) (get ren (nth 2 ins)) nil)) (else nil))))
       (xa-par-ren-ir (cdr insts) ren
         (cons (if (and (null nl1) (null nl2)) ins
                 (let ((a1 (if (null nl1) (nth 1 ins) nl1)) (r2 (cdr (cdr ins))))

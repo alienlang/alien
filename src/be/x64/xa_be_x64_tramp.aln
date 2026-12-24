@@ -1710,7 +1710,7 @@
     (t (let* ((ins (car xs)) (op (car ins)) (rwd (xa-be-x64-lc-rw-def ins)))
          (cond
            ((fx= op 0) (if (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (cons (nth 1 ins) wl) 'bad))
-           ((or (fx= op 9) (fx= op 59) (fx= op 60) (fx= op 15) (fx= op 16) (fx= op 17) (fx= op 47) (fx= op 180) (null rwd)) 'bad)
+           ((or (fx= op 9) (fx= op 59) (fx= op 60) (fx= op 15) (fx= op 16) (fx= op 17) (fx= op 47) (fx= op 180) (fx= op 420) (null rwd)) 'bad)
            ((not (fx= (fxand (cdr rwd) (fxor (fxshl 1 a) (fxshl 1 lim))) 0)) 'bad)
            ((or (fx= op 7) (fx= op 8)) (if (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (cons (nth 1 ins) wl) 'bad))
            ((or (fx= op 5) (fx= op 6))
@@ -2361,7 +2361,7 @@
       (let* ((ins (car xs)) (op (car ins)))
         (and (not
                (or (fx= op 47) (fx= op 59) (fx= op 60)
-                   (and (or (fx= op 15) (fx= op 16) (fx= op 180)) (xa-be-x64-peep-local-lbl-p (nth 2 ins)))
+                   (and (or (fx= op 15) (fx= op 16) (fx= op 180) (fx= op 420)) (xa-be-x64-peep-local-lbl-p (nth 2 ins)))
                    (and (or (fx= op 17) (fx= op 9)) (xa-be-x64-peep-local-lbl-p (nth 1 ins)))))
              (xa-be-x64-swhr-safe-ir-p (cdr xs) (fx+ n 1)))))))
 ;; True when the entry prefix before the first branch/epilogue uses only frame-free instructions.

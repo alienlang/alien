@@ -2443,10 +2443,8 @@
 (def xa-dump-air-mir-jtbls-sexp (jtbls)
   (if (null jtbls) "nil" (xa-dump-air-mir-jtbls-sexp-loop jtbls (list "("))))
 
-;; Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify --file).
-;; Format:
-;;   (xa-air-mir-dump <mode-str> <air-h-mod> <air-l-mod> ((<fn-lbl> <n-gc-slots> <tot-bytes> <noguard-p> <insts> <jtbls>) ...))
-(def xa-dump-air-mir-fns-loop (funcs fn-lbl-map data-map cmod facts ipra acc)
+;; Tail loop for `xa-dump-air-mir-fns-loop` maintaining incremental O(F + D) rodata index `ro-m`.
+(def- xa-dump-air-mir-fns-loop-ro (funcs fn-lbl-map data-map cmod facts ipra ro-m acc)
   (if (null funcs)
     (xa-join-rev (cons ")" acc))
     (let* ((afn (car funcs))
@@ -2468,15 +2466,21 @@
                (ninsts (xa-norm-insts opt))
                (flbl (xa-be-x64-fn-lbl (xa-air-fn-name afn) fn-lbl-map))
                (jtbls (xa-dump-air-mir-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map) nil))
+               (ro-m1 (xa-be-x64-t2-index-rodata-prefix (xa-cmod-xcmdata new-cmod) old-data ro-m))
                (entry (xa-cat5
                         (xa-cat5 "(" (xa-ir-sexp-esc flbl) " " (str n-gc-slots) " ")
                         (str tot-bytes)
                         (if noguard-p " t\n" " nil\n")
                         (xa-ir-sexp-list ninsts)
                         (xa-cat4 " " (xa-dump-air-mir-jtbls-sexp jtbls)
-                          (xa-be-x64-tier2-dump-ev-data afn ninsts (xa-cmod-xcmdata new-cmod)) ")\n"))))
-          (xa-dump-air-mir-fns-loop (cdr funcs) fn-lbl-map data-map new-cmod facts
-            (xa-be-x64-ipra-record ipra afn ir-list) (cons entry acc)))))))
+                          (xa-be-x64-tier2-dump-ev-data afn ninsts ro-m1) ")\n"))))
+          (xa-dump-air-mir-fns-loop-ro (cdr funcs) fn-lbl-map data-map new-cmod facts
+            (xa-be-x64-ipra-record ipra afn ir-list) ro-m1 (cons entry acc)))))))
+
+;; Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify --file).
+(def xa-dump-air-mir-fns-loop (funcs fn-lbl-map data-map cmod facts ipra acc)
+  (xa-dump-air-mir-fns-loop-ro funcs fn-lbl-map data-map cmod facts ipra
+    (xa-be-x64-t2-index-rodata (xa-cmod-xcmdata cmod) (map)) acc))
 
 ;; Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, returning chunk strings for streaming output.
 (def xa-dump-air-mir-sexp-chunks (forms m4b-p o2) (!jit !io !try)
