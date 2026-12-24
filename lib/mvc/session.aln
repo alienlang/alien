@@ -159,22 +159,45 @@
                     (let ((s (mvc/make-sessiondata (sub p 8 30) uv epv abv (mvc/FlashNone) nil)))
                       (if (data-valid-p s now) s nil)))))))))))
 
+  ;; True iff all 8 bytes of u64 word w are ASCII decimal digits '0'..'9' (zero bare (u64) calls).
+  (defmacro sess-u64-digits8? (w)
+    `(let ((__dw ,w))
+       (u64= (u64-and (u64-or __dw (u64-or (u64- __dw 3472328296227680304) (u64+ __dw 5063812098665367110)))
+                      9259542123273814144)
+             0)))
+
+  ;; Decode 2 verified ASCII digits at s[i..i+2) via one u16 load.
+  (defmacro sess-d2-u16 (s i)
+    `(let ((__p (bytes-u16-at ,s ,i)))
+       (fx+ (fx* (fx- (fxand __p 255) 48) 10) (fx- (fxshr __p 8) 48))))
+
   ;; Strict parser for the compact payload: exact layout, canonical 1..18 digit fields, nothing after the final dot.
+  ;; Zero-loop SWAR fast path for anonymous 10-digit Unix expiry "~<sid22>.0.0.<10-digit>." (39 B).
   (def- decode-compact ((p str) (now i64)) -> (? mvc/SessionData)
     (let ((n (len p)))
-      (if (or (fx< n 30) (not (fx= (byte p 0) 126)) (not (fx= (byte p 23) 46)))
-        nil
-        (bind ((uv i64) (up i64)) (parse-dec-until p 24 n 46 0 0)
-          (if (fx< up 0)
-            nil
-            (bind ((epv i64) (epp i64)) (parse-dec-until p (fx+ up 1) n 46 0 0)
-              (if (fx< epp 0)
-                nil
-                (bind ((abv i64) (abp i64)) (parse-dec-until p (fx+ epp 1) n 46 0 0)
-                  (if (or (fx< abp 0) (not (fx= (fx+ abp 1) n)))
-                    nil
-                    (let ((s (mvc/make-sessiondata (sub p 1 23) uv epv abv (mvc/FlashNone) nil)))
-                      (if (data-valid-p s now) s nil)))))))))))
+      (cond
+        ((or (fx< n 30) (not (fx= (byte p 0) 126)) (not (fx= (byte p 23) 46))) nil)
+        ((and (fx= n 39) (fx= (bytes-u32-at p 24) 774909488) (fx= (byte p 38) 46)
+              (not (fx= (byte p 28) 48))
+              (sess-u64-digits8? (bytes-u64-at p 28))
+              (sess-u64-digits8? (bytes-u64-at p 30)))
+         (let* ((abv (fx+ (fx* (fx+ (fx* (fx+ (fx* (fx+ (fx* (sess-d2-u16 p 28) 100) (sess-d2-u16 p 30)) 100)
+                                              (sess-d2-u16 p 32)) 100) (sess-d2-u16 p 34)) 100)
+                          (sess-d2-u16 p 36)))
+                (s (mvc/make-sessiondata (sub p 1 23) 0 0 abv (mvc/FlashNone) nil)))
+           (if (data-valid-p s now) s nil)))
+        (t
+         (bind ((uv i64) (up i64)) (parse-dec-until p 24 n 46 0 0)
+           (if (fx< up 0)
+             nil
+             (bind ((epv i64) (epp i64)) (parse-dec-until p (fx+ up 1) n 46 0 0)
+               (if (fx< epp 0)
+                 nil
+                 (bind ((abv i64) (abp i64)) (parse-dec-until p (fx+ epp 1) n 46 0 0)
+                   (if (or (fx< abp 0) (not (fx= (fx+ abp 1) n)))
+                     nil
+                     (let ((s (mvc/make-sessiondata (sub p 1 23) uv epv abv (mvc/FlashNone) nil)))
+                       (if (data-valid-p s now) s nil))))))))))))
 
   ;; Decode the JSON payload: canonical fast path first, then the full strict JSON parser.
   (def- decode-json-payload ((payload str) (now i64)) -> (res/Result mvc/SessionData str)
@@ -216,17 +239,29 @@
               (bounded (if (fx= age (mw/cookiecfg-max-age cfg)) cfg (mw/cookiecfg-with-max-age cfg age))))
          (if (fx> (len payload) 2000) (res/Err "ErrSessionTooLarge") (mw/cookie-seal bounded nonce payload now))))))
 
-  ;; Scan one Cookie header for name=value pairs matching want, rejecting duplicates (cookie tossing).
+  ;; Scan one Cookie header for name=value pairs matching want, rejecting duplicates (zero key substring / trim-ows fast path).
   (def- cookie-scan-unique ((s str) (pos i64) (n i64) (want str) (found (? str))) -> (res/Result (? str) str)
     (if (fx>= pos n)
       (res/Ok found)
       (let* ((semi (bytes-find-byte s pos 59))
              (end (if (fx< semi 0) n semi))
              (eq0 (bytes-find-byte-in s pos end 61)))
-        (if (and (fx>= eq0 pos) (equal (wt/trim-ows (sub s pos eq0)) want))
+        (if (and (fx>= eq0 pos)
+                 (or (and (fx= (fx- eq0 pos) (len want))
+                          (or (fx= eq0 pos)
+                              (let ((k0 (byte s pos)) (k1 (byte s (fx- eq0 1))))
+                                (and (not (fx= k0 32)) (not (fx= k0 9)) (not (fx= k1 32)) (not (fx= k1 9)))))
+                          (string-eq-at s pos want))
+                     (equal (wt/trim-ows (sub s pos eq0)) want)))
           (if (not (null found))
             (res/Err "session: duplicate session cookie")
-            (cookie-scan-unique s (fx+ end 1) n want (wt/trim-ows (sub s (fx+ eq0 1) end))))
+            (let* ((vs (fx+ eq0 1))
+                   (val (if (and (fx< vs end)
+                                 (let ((b0 (byte s vs)) (b1 (byte s (fx- end 1))))
+                                   (and (not (fx= b0 32)) (not (fx= b0 9)) (not (fx= b1 32)) (not (fx= b1 9)))))
+                          (sub s vs end)
+                          (wt/trim-ows (sub s vs end)))))
+              (cookie-scan-unique s (fx+ end 1) n want val)))
           (cookie-scan-unique s (fx+ end 1) n want found)))))
 
   ;; Scan request headers directly for Cookie headers matching want (zero intermediate list allocation).

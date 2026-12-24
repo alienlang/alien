@@ -40,6 +40,7 @@
     defmodel mvc__decode-opt mvc__decode-list mvc__decode-groups mvc__decode-map
     mvc__decode-packed-opt mvc__decode-packed-list mvc__decode-packed-groups mvc__decode-packed-map
     mvc__decode-packed-list-chunks mvc__decode-packed-groups-chunks mvc__decode-packed-map-chunks
+    mvc__decode-packed-list-batch mvc__decode-packed-groups-batch
     mvc__create-tx! mvc__create! mvc__update-tx! mvc__update! mvc__destroy! mvc__collect-pks)
 
   (import result :as res)
@@ -1645,6 +1646,8 @@
   (def (mvc__decode-packed-list-chunks a !e) ((r (res/Result (list str) core/RepoErr)) (dec (fn (str i64) (res/Result a str) !e))) -> (res/Result (list a) core/RepoErr) !e (rf/dec-packed-list-chunks-pub r dec))
   (def (mvc__decode-packed-groups-chunks a !e) ((r (res/Result (list str) core/RepoErr)) (dec (fn (str i64) (res/Result a str) !e))) -> (res/Result (map i64 (list a)) core/RepoErr) !e (rf/dec-packed-groups-chunks-pub r dec))
   (def (mvc__decode-packed-map-chunks a !e) ((r (res/Result (list str) core/RepoErr)) (dec (fn (str i64) (res/Result a str) !e))) -> (res/Result (map i64 a) core/RepoErr) !e (rf/dec-packed-map-chunks-pub r dec))
+  (def (mvc__decode-packed-list-batch a !e) ((r (res/Result (list str) core/RepoErr)) (dec (fn (str i64 i64 (list a)) (res/Result (pair (list a) i64) core/RepoErr) !e))) -> (res/Result (list a) core/RepoErr) !e (rf/dec-packed-list-batch-pub r dec))
+  (def (mvc__decode-packed-groups-batch a !e) ((r (res/Result (list str) core/RepoErr)) (dec (fn (str i64 i64 (list a)) (res/Result (pair (list a) i64) core/RepoErr) !e))) -> (res/Result (map i64 (list a)) core/RepoErr) !e (rf/dec-packed-groups-batch-pub r dec))
 
   ;; Create one model row and return (created-model . committed-tx-id) for read-your-writes -find-at.
   (def (mvc__create-tx! a !e) ((repo MvcRepo) (tid i64) (tag sym) (auto-p bool) (cs (core/Changeset a))
@@ -1767,7 +1770,7 @@
     (if (null cols) nil
       (let* ((c (car cols)) (csym (nth 0 c)) (cstr (str csym)) (ty (nth 1 c)) (ik (nth 2 c))
              (kind (cond ((not (null ik)) ik) ((not (null (member csym uniq))) 'hash) (t nil)))
-             (ctor (dbval-ctor ty)) (ixname (cat n "_" cstr)) (dec (mksym "packed->" n)) (tid (mksym n "-table-id"))
+             (ctor (dbval-ctor ty)) (ixname (cat n "_" cstr)) (dec (mksym "packed->" n "-decode-rows")) (tid (mksym n "-table-id"))
              (rest (gen-index-fns name n (cdr cols) uniq)))
         (cond
           ((null kind) rest)
@@ -1776,34 +1779,34 @@
              `((def ,(mksym n "-find-by-" cstr) ((mvc_r mvc.model/MvcRepo) (mvc_v ,ty) (mvc_lim i64))
                    -> (result/Result (list ,name) mvc.core/RepoErr) (!io !actors)
                  (let ((mvc_dv (,ctor mvc_v)))
-                   (mvc.model/mvc__decode-packed-list-chunks
+                   (mvc.model/mvc__decode-packed-list-batch
                      (mvc.model/repo-read-packed-chunks mvc_r 0 (mvc.model/SubIndexRangeAsc (,tid) ,ixname mvc_dv mvc_dv mvc_lim)) ,dec)))
                (def ,(mksym n "-range-" cstr) ((mvc_r mvc.model/MvcRepo) (mvc_lo ,ty) (mvc_hi ,ty) (mvc_lim i64))
                    -> (result/Result (list ,name) mvc.core/RepoErr) (!io !actors)
-                 (mvc.model/mvc__decode-packed-list-chunks
+                 (mvc.model/mvc__decode-packed-list-batch
                    (mvc.model/repo-read-packed-chunks mvc_r 0 (mvc.model/SubIndexRangeAsc (,tid) ,ixname (,ctor mvc_lo) (,ctor mvc_hi) mvc_lim)) ,dec))
                (def ,(mksym n "-range-" cstr "-desc") ((mvc_r mvc.model/MvcRepo) (mvc_lo ,ty) (mvc_hi ,ty) (mvc_lim i64))
                    -> (result/Result (list ,name) mvc.core/RepoErr) (!io !actors)
-                 (mvc.model/mvc__decode-packed-list-chunks
+                 (mvc.model/mvc__decode-packed-list-batch
                    (mvc.model/repo-read-packed-chunks mvc_r 0 (mvc.model/SubIndexRangeDesc (,tid) ,ixname (,ctor mvc_lo) (,ctor mvc_hi) mvc_lim)) ,dec)))
              rest))
           (t
            (cons `(def ,(mksym n "-find-by-" cstr) ((mvc_r mvc.model/MvcRepo) (mvc_v ,ty) (mvc_lim i64))
                       -> (result/Result (list ,name) mvc.core/RepoErr) (!io !actors)
-                    (mvc.model/mvc__decode-packed-list-chunks
+                    (mvc.model/mvc__decode-packed-list-batch
                       (mvc.model/repo-read-packed-chunks mvc_r 0 (mvc.model/SubIndexEq (,tid) ,ixname (,ctor mvc_v) mvc_lim)) ,dec))
                  rest))))))
 
   (def- gen-has-many (name n pk-sym hm)
     (if (null hm) nil
       (let* ((h (car hm)) (aname (str (nth 0 h))) (cty (nth 1 h)) (cn (str cty)) (fk (str (nth 2 h)))
-             (pkget (mksym n "-" (str pk-sym))) (ctid (mksym cn "-table-id")) (cdec (mksym "packed->" cn)))
+             (pkget (mksym n "-" (str pk-sym))) (ctid (mksym cn "-table-id")) (cdec (mksym "packed->" cn "-decode-rows")))
         (append
           `((def ,(mksym n "-preload-" aname) ((mvc_r mvc.model/MvcRepo) (mvc_ps (list ,name)))
                 -> (result/Result (map i64 (list ,cty)) mvc.core/RepoErr) (!io !actors)
               (let ((mvc_pks (mvc.model/mvc__collect-pks mvc_ps ,pkget)))
                 (if (null mvc_pks) (result/Ok (map))
-                  (mvc.model/mvc__decode-packed-groups-chunks
+                  (mvc.model/mvc__decode-packed-groups-batch
                     (mvc.model/repo-read-packed-chunks mvc_r 0 (mvc.model/SubPreloadByFk (,ctid) ,fk mvc_pks 200))
                     ,cdec))))
             (def ,(mksym n "-verify-" aname "-fk-index") ((mvc_r mvc.model/MvcRepo))
@@ -1863,8 +1866,8 @@
         (def ,(mksym n "-find") ((mvc_r mvc.model/MvcRepo) (mvc_id i64)) -> (result/Result ,name mvc.core/RepoErr) (!io !actors)
           (,(mksym n "-find-at") mvc_r mvc_id 0))
         (def ,(mksym n "-paginate-after") ((mvc_r mvc.model/MvcRepo) (mvc_after i64) (mvc_lim i64)) -> (result/Result (list ,name) mvc.core/RepoErr) (!io !actors)
-          (mvc.model/mvc__decode-packed-list-chunks
-            (mvc.model/repo-read-packed-chunks mvc_r 0 (mvc.model/SubPkScanAsc (,tid) mvc_after mvc_lim)) ,dec))
+          (mvc.model/mvc__decode-packed-list-batch
+            (mvc.model/repo-read-packed-chunks mvc_r 0 (mvc.model/SubPkScanAsc (,tid) mvc_after mvc_lim)) ,(mksym "packed->" n "-decode-rows")))
         (def ,(mksym n "-paginate-after-json") ((mvc_r mvc.model/MvcRepo) (mvc_after i64) (mvc_lim i64)) -> (result/Result str mvc.core/RepoErr) (!io !actors)
           (,(mksym "packed->" n "-chunks-json")
             (mvc.model/repo-read-packed-chunks mvc_r 0 (mvc.model/SubPkScanAsc (,tid) mvc_after mvc_lim))))

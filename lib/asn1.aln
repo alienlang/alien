@@ -644,28 +644,44 @@
                             (let ((n (fxor (fxshl hi 8) (byte s (fx+ p 3)))))
                               (if (fx<= (fx+ body n) end) (fx+ body n) -1)))))))))
          (if (or (fx< q 0) (not (primitive-ok-id? s body q b))) -1 (fxor body (fxshl q 16)))))))
-  ;; Compact inner DER scanner: handles all hot short primitives, short SEQ/SET/context pushes, and 0/1/2-level
-  ;; SEQUENCE closes; writes status (-2=ok,-1=err,-3=fallback, >=0=paused p) into stk[0..3].
+  ;; Write paused view-dec-fast state into stk[0..3] (keeps view-dec-fast compact and <= 150 LOC).
+  (defmacro vdf-pause (stk p eo spl)
+    `(i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set ,stk 0 ,p) 1 ,eo) 2 (fxand ,spl 262143)) 3 (fxshr ,spl 18)))
+  ;; Pure-leaf inline UTCTime (13B) / GeneralizedTime (15B) check inside view-dec-fast (zero non-tail calls).
+  (defmacro vdf-time-ok? (s body q utc)
+    `(and (fx= (byte ,s (fx- ,q 1)) 90)
+          (u64-digits8? (bytes-u64-at ,s ,body))
+          (u64-digits8? (bytes-u64-at ,s (fx+ ,body ,(if utc 4 6))))
+          (let* ((__a (d2-u16 ,s ,body))
+                 (__y ,(if utc `(fx+ (if (fx>= __a 50) 1900 2000) __a) `(fx+ (fx* __a 100) (d2-u16 ,s (fx+ ,body 2)))))
+                 (__p (fx+ ,body ,(if utc 2 4)))
+                 (__mo (d2-u16 ,s __p)) (__dy (d2-u16 ,s (fx+ __p 2)))
+                 (__hr (d2-u16 ,s (fx+ __p 4))) (__mi (d2-u16 ,s (fx+ __p 6))) (__sc (d2-u16 ,s (fx+ __p 8)))
+                 (__dm (cond ((or (fx< __mo 1) (fx> __mo 12)) 0)
+                             ((fx= __mo 2) (if (and (fx= (fxand __y 3) 0) (or (not (fx= (fxmod __y 100) 0)) (fx= (fxmod __y 400) 0))) 29 28))
+                             ((not (fx= (fxand (fxshr 5546 __mo) 1) 0)) 31)
+                             (t 30))))
+            (and (fx> __y 0) (fx>= __dy 1) (fx<= __dy __dm) (fx<= __hr 23) (fx<= __mi 59) (fx<= __sc 59)))))
+  ;; Compact inner DER scanner: handles all hot short primitives (incl. BOOLEAN, UTCTime, GeneralizedTime),
+  ;; short/long SEQ/SET/context pushes, and 0/1/2/3-level SEQUENCE/single-SET closes; status in stk[0..3].
   (def- view-dec-fast ((s str) (stk !i32-vec) (p i64) (end-ord i64) (sp-lim i64)) -> !i32-vec
     (let ((end (fxand end-ord 65535)))
       (if (or (fx< (fx- end p) 2) (fx< sp-lim 262144))
         (i32-vec-set stk 0 -1)
-        (let ((b (byte s p))
-              (lb (byte s (fx+ p 1))))
+        (let* ((hd (bytes-u16-at s p)) (b (fxand hd 255)) (lb (fxshr hd 8)))
           (cond
             ((and (fx= (fxand b 32) 0) (fx< lb 128))
              (let ((body (fx+ p 2)) (q (fx+ (fx+ p 2) lb)) (sp0 (fxand sp-lim 511)))
                (cond
                  ((fx= (fxand b 31) 31) (i32-vec-set stk 0 -3))
-                 ((or (and (fx< b 31) (fx= (fxand (fxshr 136901850878 b) 1) 0)) (fx> q end))
-                  (i32-vec-set stk 0 -1))
-                 ((or (fx>= b 64) (fx= b 4)
-                      (and (fx= b 5) (fx= lb 0))
+                 ((fx> q end) (i32-vec-set stk 0 -1))
+                 ((or (fx>= b 64) (fx= b 4) (and (fx= b 5) (fx= lb 0))
                       (and (fx= b 6) (fx= lb 3)
-                           (fx= (fxand (fxor (byte s body) (fxor (byte s (fx+ body 1)) (byte s (fx+ body 2)))) 128) 0))
+                           (let ((w2 (bytes-u16-at s body)))
+                             (fx= (fxand (fxor w2 (fxor (fxshr w2 8) (byte s (fx+ body 2)))) 128) 0)))
                       (and (fx= b 2) (fx> lb 0)
                            (or (fx= lb 1)
-                               (let ((x0 (byte s body)) (x1 (byte s (fx+ body 1))))
+                               (let* ((w2 (bytes-u16-at s body)) (x0 (fxand w2 255)) (x1 (fxshr w2 8)))
                                  (not (or (and (fx= x0 0) (fx< x1 128)) (and (fx= x0 255) (fx>= x1 128)))))))
                       (and (fx= b 3) (fx> lb 0)
                            (let ((pad (byte s body)))
@@ -674,8 +690,7 @@
                                       (and (fx> lb 1) (fx= (fxand (byte s (fx- q 1)) (fx- (fxshl 1 pad) 1)) 0))))))
                       (and (fx= b 12)
                            (cond
-                             ((fx= lb 0) t)
-                             ((fx= lb 1) (fx< (byte s body) 128))
+                             ((fx= lb 0) t) ((fx= lb 1) (fx< (byte s body) 128))
                              ((fx<= lb 4) (fx= (fxand (fxor (bytes-u16-at s body) (bytes-u16-at s (fx- q 2))) 32896) 0))
                              ((fx<= lb 6) (fx= (fxand (fxor (bytes-u32-at s body) (bytes-u32-at s (fx- q 4))) 2155905152) 0))
                              ((fx<= lb 14) (fx= (fxand (fxor (bytes-u56-at s body) (bytes-u56-at s (fx- q 7))) 36170086419038336) 0))
@@ -684,40 +699,46 @@
                                    (fx= (fxand (fxor (bytes-u56-at s (fx- q 14)) (bytes-u56-at s (fx- q 7))) 36170086419038336) 0)))
                              (t nil)))
                       (and (fx= b 19) (fx= lb 2)
-                           (let ((lut (PRINTABLE-LUT)))
-                             (not (fx= (fxand (fxand (byte lut (byte s body)) (byte lut (byte s (fx+ body 1)))) 1) 0)))))
+                           (let ((lut (PRINTABLE-LUT)) (w2 (bytes-u16-at s body)))
+                             (not (fx= (fxand (fxand (byte lut (fxand w2 255)) (byte lut (fxshr w2 8))) 1) 0))))
+                      (and (fx= b 1) (fx= lb 1) (let ((vb (byte s body))) (or (fx= vb 0) (fx= vb 255))))
+                      (and (fx= b 23) (fx= lb 13) (vdf-time-ok? s body q t))
+                      (and (fx= b 24) (fx= lb 15) (vdf-time-ok? s body q nil)))
                   (cond
                     ((and (fx< end-ord 65536) (fx< q end) (not (fx= sp0 4)))
                      (view-dec-fast s stk q end-ord (fx- sp-lim 262144)))
                     ((and (fx< end-ord 65536) (fx= sp0 7))
                      (i32-vec-set stk 0 (if (fx= q (len s)) -2 -1)))
-                    ((and (fx< end-ord 65536) (fx>= sp0 10)
-                          (let ((peo (i32-vec-ref stk (fx- sp0 6))))
-                            (or (and (fx< peo 65536) (fx< q peo))
-                                (and (fx>= sp0 13)
-                                     (let ((gpeo (i32-vec-ref stk (fx- sp0 9))))
-                                       (and (fx< gpeo 65536) (fx< q gpeo)
-                                            (or (and (fx< peo 65536) (fx= q peo))
-                                                (and (fx>= peo 65536) (fx= q (fxand peo 65535))
-                                                     (fx< (i32-vec-ref stk (fx- sp0 4)) 0)))))))))
+                    ((and (fx< end-ord 65536) (fx>= sp0 10))
                      (let ((peo (i32-vec-ref stk (fx- sp0 6))))
-                       (if (and (fx< peo 65536) (fx< q peo))
-                         (view-dec-fast s stk q peo (fx- sp-lim 262147))
-                         (let ((gpeo (i32-vec-ref stk (fx- sp0 9))))
-                           (view-dec-fast s stk q gpeo (fx- sp-lim 262150))))))
-                    (t (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set stk 0 p) 1 end-ord)
-                                      2 (fxand sp-lim 262143)) 3 (fxshr sp-lim 18)))))
-                 (t (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set stk 0 p) 1 end-ord)
-                                   2 (fxand sp-lim 262143)) 3 (fxshr sp-lim 18))))))
+                       (cond
+                         ((and (fx< peo 65536) (fx< q peo))
+                          (view-dec-fast s stk q peo (fx- sp-lim 262147)))
+                         ((and (fx>= sp0 13)
+                               (or (and (fx< peo 65536) (fx= q peo))
+                                   (and (fx>= peo 65536) (fx= q (fxand peo 65535))
+                                        (fx< (i32-vec-ref stk (fx- sp0 4)) 0))))
+                          (let ((gpeo (i32-vec-ref stk (fx- sp0 9))))
+                            (cond
+                              ((and (fx< gpeo 65536) (fx< q gpeo))
+                               (view-dec-fast s stk q gpeo (fx- sp-lim 262150)))
+                              ((and (fx>= sp0 16) (fx< gpeo 65536) (fx= q gpeo))
+                               (let ((ggpeo (i32-vec-ref stk (fx- sp0 12))))
+                                 (if (and (fx< ggpeo 65536) (fx< q ggpeo))
+                                   (view-dec-fast s stk q ggpeo (fx- sp-lim 262153))
+                                   (vdf-pause stk p end-ord sp-lim))))
+                              (t (vdf-pause stk p end-ord sp-lim)))))
+                         (t (vdf-pause stk p end-ord sp-lim)))))
+                    (t (vdf-pause stk p end-ord sp-lim))))
+                 ((and (fx< b 31) (fx= (fxand (fxshr 136901850878 b) 1) 0)) (i32-vec-set stk 0 -1))
+                 (t (vdf-pause stk p end-ord sp-lim)))))
             ((and (fx< lb 128) (fx> lb 0)
                   (or (fx= b 48) (fx= b 49)
                       (and (fx>= b 64) (not (fx= (fxand b 32) 0)) (not (fx= (fxand b 31) 31)))))
              (let ((body (fx+ p 2)) (q (fx+ (fx+ p 2) lb)) (sp (fxand sp-lim 511)) (max-sp (fxand (fxshr sp-lim 9) 511)))
                (cond
                  ((or (fx> q end) (fx>= (fx+ sp 3) max-sp)) (i32-vec-set stk 0 -1))
-                 ((fx> (fx+ sp 3) (i32-vec-len stk))
-                  (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set stk 0 p) 1 end-ord)
-                                 2 (fxand sp-lim 262143)) 3 (fxshr sp-lim 18)))
+                 ((fx> (fx+ sp 3) (i32-vec-len stk)) (vdf-pause stk p end-ord sp-lim))
                  ((and (not (fx= b 49)) (fx< end-ord 65536))
                   (view-dec-fast s (i32-vec-set stk sp q) body q (fx- sp-lim 262141)))
                  (t (let* ((neo (if (fx= b 49) (fxor q 65536) q))
@@ -728,21 +749,15 @@
                     (nlen
                       (cond
                         ((fx> body end) -1)
-                        ((fx= lb 129)
-                         (let ((v (byte s (fx+ p 2)))) (if (fx>= v 128) v -1)))
-                        (t
-                         (let ((hi (byte s (fx+ p 2)))) (if (fx= hi 0) -1 (fxor (fxshl hi 8) (byte s (fx+ p 3))))))))
+                        ((fx= lb 129) (let ((v (byte s (fx+ p 2)))) (if (fx>= v 128) v -1)))
+                        (t (let ((hi (byte s (fx+ p 2)))) (if (fx= hi 0) -1 (fxor (fxshl hi 8) (byte s (fx+ p 3))))))))
                     (q (if (fx< nlen 0) -1 (fx+ body nlen)))
-                    (sp (fxand sp-lim 511))
-                    (max-sp (fxand (fxshr sp-lim 9) 511)))
+                    (sp (fxand sp-lim 511)) (max-sp (fxand (fxshr sp-lim 9) 511)))
                (cond
                  ((or (fx< q 0) (fx> q end) (fx>= (fx+ sp 3) max-sp)) (i32-vec-set stk 0 -1))
-                 ((fx> (fx+ sp 3) (i32-vec-len stk))
-                  (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set stk 0 p) 1 end-ord)
-                                 2 (fxand sp-lim 262143)) 3 (fxshr sp-lim 18)))
+                 ((fx> (fx+ sp 3) (i32-vec-len stk)) (vdf-pause stk p end-ord sp-lim))
                  (t (view-dec-fast s (i32-vec-set stk sp q) body q (fx- sp-lim 262141))))))
-            (t (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set stk 0 p) 1 end-ord)
-                              2 (fxand sp-lim 262143)) 3 (fxshr sp-lim 18))))))))
+            (t (vdf-pause stk p end-ord sp-lim)))))))
   ;; Self-tail-recursive DER validator driving leaf view-dec-fast and handling cold primitives/SET-close/long-length/grow.
   (def- view-dec-loop ((s str) (stk !i32-vec) (p i64) (end-ord i64) (sp-lim i64)) -> i64
     (let* (((s1 !i32-vec) (view-dec-fast s stk p end-ord sp-lim))
@@ -1363,9 +1378,15 @@
   (def- skip-lines ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 10) (fx= b 13))))
       (skip-lines s (after-line s i n) n) i))
-  ;; Fast 64-col LF PEM body copier (defers character validation to strict b64/base64-decode, falling back to pem-body on any error).
+  ;; Fast 64-col LF PEM body copier (2x65 unrolled; defers validation to strict b64/base64-decode).
   (def- pem-body-fast ((s str) (i i64) (end-pos i64) (acc !strbuf)) -> !strbuf
     (cond
+      ((fx<= (fx+ i 130) end-pos)
+       (if (and (fx= (byte s (fx+ i 64)) 10) (fx= (byte s (fx+ i 129)) 10)
+                (not (fx= (byte s i) 45)) (not (fx= (byte s (fx+ i 65)) 45)))
+         (pem-body-fast s (fx+ i 130) end-pos
+           (strbuf-push-slice! (strbuf-push-slice! acc s i (fx+ i 64)) s (fx+ i 65) (fx+ i 129)))
+         (strbuf-push-byte! (strbuf-clear! acc) 10)))
       ((fx<= (fx+ i 65) end-pos)
        (if (and (fx= (byte s (fx+ i 64)) 10) (not (fx= (byte s i) 45)))
          (pem-body-fast s (fx+ i 65) end-pos (strbuf-push-slice! acc s i (fx+ i 64)))
@@ -1450,30 +1471,33 @@
   ;; Expose decoded octets, including an empty canonical payload.
   (def (pem-bytes a) ((v a)) -> (r/Option str)
     (if (pem-block? v) (r/Some (slot v 2)) (r/None)))
-  ;; Append folded 64-col Base64 into an affine !strbuf.
+  ;; Append folded 64-col Base64 into an affine !strbuf (2x64 unrolled).
   (def- pem-wrap ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
     (cond
+      ((fx<= (fx+ i 128) n)
+       (pem-wrap s (fx+ i 128) n
+         (strbuf-push-byte! (strbuf-push-slice! (strbuf-push-byte! (strbuf-push-slice! sb s i (fx+ i 64)) 10) s (fx+ i 64) (fx+ i 128)) 10)))
       ((fx<= (fx+ i 64) n)
        (pem-wrap s (fx+ i 64) n (strbuf-push-byte! (strbuf-push-slice! sb s i (fx+ i 64)) 10)))
       ((fx< i n) (strbuf-push-byte! (strbuf-push-slice! sb s i n) 10))
       (t sb)))
   ;; Canonically encode a strict PEM label and binary payload with 64-column Base64.
   (def (pem-encode a c) ((label a) (raw c)) -> (r/Option str)
-    (if (and (stringp label) (label-ok? label) (stringp raw) (fx<= (len raw) 16777216))
-      (let* (((ls str) (cast label))
-             ((rs str) (cast raw))
-             (chars (fx* 4 (fx/ (fx+ (len rs) 2) 3)))
-             (total (fx+ (fx+ chars (fx/ (fx+ chars 63) 64)) (fx+ 32 (fx* 2 (len ls))))))
-        (if (fx> total 16777216) (r/None)
-          (let* ((cert? (eq ls "CERTIFICATE"))
-                 ((sb !strbuf) (strbuf-new total))
-                 ((head !strbuf) (if cert? (strbuf-push-str! sb "-----BEGIN CERTIFICATE-----\n")
-                                   (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "-----BEGIN ") ls) "-----\n")))
-                 ((body !strbuf) (pem-wrap (b64/base64-encode rs) 0 chars head))
-                 ((fin !strbuf) (if cert? (strbuf-push-str! body "-----END CERTIFICATE-----\n")
-                                  (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! body "-----END ") ls) "-----\n"))))
-            (r/Some (strbuf-to-str fin)))))
-      (r/None)))
+    (let ((cert? (eq label "CERTIFICATE")))
+      (if (and (or cert? (and (stringp label) (label-ok? label))) (stringp raw) (fx<= (len raw) 16777216))
+        (let* (((ls str) (cast label))
+               ((rs str) (cast raw))
+               (chars (fx* 4 (fx/ (fx+ (len rs) 2) 3)))
+               (total (fx+ (fx+ chars (fx/ (fx+ chars 63) 64)) (fx+ 32 (fx* 2 (len ls))))))
+          (if (fx> total 16777216) (r/None)
+            (let* (((sb !strbuf) (strbuf-new total))
+                   ((head !strbuf) (if cert? (strbuf-push-str! sb "-----BEGIN CERTIFICATE-----\n")
+                                     (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "-----BEGIN ") ls) "-----\n")))
+                   ((body !strbuf) (pem-wrap (b64/base64-encode rs) 0 chars head))
+                   ((fin !strbuf) (if cert? (strbuf-push-str! body "-----END CERTIFICATE-----\n")
+                                    (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! body "-----END ") ls) "-----\n"))))
+              (r/Some (strbuf-to-str fin)))))
+        (r/None))))
   ;; Decode the implicit or explicit encoding alternative of EXTERNAL (X.690 8.18).
   (def- external-encoding? ((v Der)) -> bool
     (and (fx= (der-class v) 2)
@@ -1913,7 +1937,6 @@
   ;; Validate the bounded decimal text before handing it to the runtime's exact integer parser.
   (def- decimal-text? ((s str) (i i64) (n i64)) -> bool
     (fx= (digit-end s i n) n))
-
   ;; Produce 2^n with logarithmically many exact products, without fixnum range narrowing.
   (def- (power-of-two a b) ((n i64) (acc a) (base b)) -> a
     (cond
@@ -1922,7 +1945,6 @@
       (else
        (power-of-two (fxshr n 1) (if (fx= (fxand n 1) 0) acc (cast (* (int acc) (int base))))
                      (cast (* (int base) (int base)))))))
-
   ;; Check canonical nonnegative decimal notation and the signed 1024-octet INTEGER bound.
   (def- (path-text-ok? a) ((value a)) -> bool
     (and (stringp value)
@@ -1930,54 +1952,43 @@
            (and (between? n 1 2466) (or (fx= n 1) (not (fx= (byte s 0) 48)))
                 (decimal-text? s 0 n)
                 (or (fx< n 2466) (< (int s) (int (power-of-two 8191 (cast 1) (cast 2)))))))))
-
   ;; Reject forged BasicConstraints, including a path length when the authority flag is false.
   (def- (basic-handle? a) ((v a)) -> bool
     (and (shape? v 'basic-view 3)
          (let ((ca (slot v 1)) (path (slot v 2)))
            (or (and (null ca) (null path)) (and (eq ca t) (or (null path) (path-text-ok? path)))))))
-
   ;; Return a validated BasicConstraints view if the extension is present.
   (def (x509-basic-constraints a) ((v a)) -> (r/Option Basic)
     (let ((p (extension-slot v (extension-oid 19))))
       (if (basic-handle? p) (r/Some (cast p)) (r/None))))
-
   ;; Return the CA flag, distinguishing false (Some nil) from an invalid handle (None).
   (def (basic-constraints-ca? a) ((v a)) -> (r/Option bool)
     (if (basic-handle? v) (r/Some (slot v 1)) (r/None)))
-
   ;; Return the exact path length if a canonical value and its CA flag are present.
   (def (basic-constraints-path-len a b) ((v a)) -> (r/Option b)
     (if (and (basic-handle? v) (not (null (slot v 2))))
       (r/Some (cast (int (slot v 2)))) (r/None)))
-
   ;; Return the nine-bit KeyUsage mask, with bit n corresponding to ASN.1 bit n.
   (def (x509-key-usage a) ((v a)) -> (r/Option i64)
     (let ((n (bounded (extension-slot v (extension-oid 15)) 511)))
       (if (fx> n 0) (r/Some n) (r/None))))
-
   ;; Return an ordered nonempty list of ExtendedKeyUsage OIDs.
   (def (x509-ext-key-usage a) ((v a)) -> (r/Option (list str))
     (let ((xs (extension-slot v (extension-oid 37))))
       (if (and (pairp xs) (fx>= (string-list-budget xs 200000) 0)) (r/Some (cast xs)) (r/None))))
-
   ;; Share one item budget across the three lists in an already shape-checked SAN view.
   (def- (san-lists? a) ((s a) (i i64) (left i64)) -> bool
     (if (fx= i 3) t
       (let ((rest (string-list-budget (slot s i) left)))
         (and (fx>= rest 0) (san-lists? s (fx+ i 1) rest)))))
-
   ;; Check the SAN extension and typed list projections before exposing any of them.
   (def- (san-slot a) ((v a) (i i64)) -> (r/Option (list str))
     (let ((s (extension-slot v (extension-oid 17))))
       (if (and (vecp s) (fx= (len s) 3) (san-lists? s 0 200000))
         (r/Some (slot s i)) (r/None))))
-
   ;; Return DNS SAN entries in wire order, if the extension is present.
   (def (x509-san-dns a) ((v a)) -> (r/Option (list str)) (san-slot v 0))
-
   ;; Return IPv4 and IPv6 SAN entries as normalized text, if the extension is present.
   (def (x509-san-ips a) ((v a)) -> (r/Option (list str)) (san-slot v 1))
-
   ;; Return URI SAN entries in wire order, if the extension is present.
   (def (x509-san-uris a) ((v a)) -> (r/Option (list str)) (san-slot v 2)))

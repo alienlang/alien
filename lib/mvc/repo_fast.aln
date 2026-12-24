@@ -27,7 +27,8 @@
     pack-groups-pub! unpack-groups-pub
     pack-rows-chunks pack-groups-chunks
     dec-packed-opt-pub dec-packed-list-pub dec-packed-groups-pub dec-packed-map-pub
-    dec-packed-list-chunks-pub dec-packed-groups-chunks-pub dec-packed-map-chunks-pub)
+    dec-packed-list-chunks-pub dec-packed-groups-chunks-pub dec-packed-map-chunks-pub
+    dec-packed-list-batch-pub dec-packed-groups-batch-pub)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -618,6 +619,48 @@
   (def (dec-packed-map-chunks-pub a !e) ((r (res/Result (list str) core/RepoErr)) (dec (fn (str i64) (res/Result a str) !e)))
       -> (res/Result (map i64 a) core/RepoErr) !e
     (match r ((res/Err e) (res/Err e)) ((res/Ok cs) (dec-map-chunks-loop "" 0 0 cs dec (map)))))
+
+  ;; Decode whole-row kind-2 chunks via monomorphic batch decoder (1 call per chunk, zero per-row funcall/Result).
+  (def- (dec-list-batch-loop a !e) ((cs (list str)) (dec-batch (fn (str i64 i64 (list a)) (res/Result (pair (list a) i64) core/RepoErr) !e))
+                                    (acc (list a))) -> (res/Result (list a) core/RepoErr) !e
+    (if (null cs) (res/Ok (reverse acc))
+      (let ((s (car cs)))
+        (if (not (fx= (packed-kind s) 2)) (res/Err (core/RepoErrInternal "bad rows"))
+          (match (funcall dec-batch s 9 (bytes-u32-at s 5) acc)
+            ((res/Err e) (res/Err e))
+            ((res/Ok pr)
+             (if (fx= (cdr pr) (len s))
+               (dec-list-batch-loop (cdr cs) dec-batch (car pr))
+               (res/Err (core/RepoErrInternal "trailing packed row bytes")))))))))
+
+  (def (dec-packed-list-batch-pub a !e) ((r (res/Result (list str) core/RepoErr))
+      (dec-batch (fn (str i64 i64 (list a)) (res/Result (pair (list a) i64) core/RepoErr) !e))) -> (res/Result (list a) core/RepoErr) !e
+    (match r ((res/Err e) (res/Err e)) ((res/Ok cs) (dec-list-batch-loop cs dec-batch nil))))
+
+  ;; Decode whole-group kind-4 chunks via monomorphic batch decoder into ONE affine !map (1 call per group).
+  (def- (dec-groups-batch-loop a !e) ((s str) (p i64) (k i64) (cs (list str))
+      (dec-batch (fn (str i64 i64 (list a)) (res/Result (pair (list a) i64) core/RepoErr) !e))
+      (acc (!map i64 (list a)))) -> (res/Result (map i64 (list a)) core/RepoErr) !e
+    (cond
+      ((fx> k 0)
+       (if (or (fx< p 0) (fx> p (fx- (len s) 12)) (not (rp/rowpack-i64-ok s p)))
+         (res/Err (core/RepoErrInternal "truncated packed group"))
+         (match (funcall dec-batch s (fx+ p 12) (bytes-u32-at s (fx+ p 8)) nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr)
+            (dec-groups-batch-loop s (cdr pr) (fx- k 1) cs dec-batch (put acc (bytes-i64-at s p) (reverse (car pr))))))))
+      ((not (fx= p (len s))) (res/Err (core/RepoErrInternal "trailing packed group bytes")))
+      ((null cs) (res/Ok acc))
+      (t (let ((nxt (car cs)))
+           (case (packed-kind nxt)
+             (-1 (dec-groups-batch-loop "" 0 0 (cdr cs) dec-batch acc))
+             (4 (dec-groups-batch-loop nxt 9 (bytes-u32-at nxt 5) (cdr cs) dec-batch acc))
+             (else (res/Err (core/RepoErrInternal "expected grouped rows"))))))))
+
+  (def (dec-packed-groups-batch-pub a !e) ((r (res/Result (list str) core/RepoErr))
+      (dec-batch (fn (str i64 i64 (list a)) (res/Result (pair (list a) i64) core/RepoErr) !e)))
+      -> (res/Result (map i64 (list a)) core/RepoErr) !e
+    (match r ((res/Err e) (res/Err e)) ((res/Ok cs) (dec-groups-batch-loop "" 0 0 cs dec-batch (map)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure Transaction, Metadata & Decode Helpers (Moved Out of mvc.model)
