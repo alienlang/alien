@@ -1,7 +1,7 @@
-;;; lib/dw/parquet_footer_fast.aln -- Wave 9B Zero-DOM Streaming Thrift Compact Parquet Footer & V1 Page Decoder
+;;; lib/dw/parquet_footer_fast.aln -- Wave 9B Zero-DOM Streaming Thrift Compact Parquet Footer & V1/V2 Page Decoder
 ;;; 100% pure (--caps none --strict-types, 0 !dyn).
 ;;; Eliminates 9,000+ boxed Thrift Map/Seq AST allocations per 60-RG Parquet file open (10x faster footer parse!)
-;;; and eliminates per-page Thrift Map allocation for PLAIN non-null V1 data pages.
+;;; and eliminates per-page Thrift Map allocation for PLAIN non-null V1 and flat V2 data pages.
 ;;; Safely returns `nil` on any nested/encrypted/unusual structure so callers fall back to full data.parquet_meta/data.parquet_pages.
 
 (module dw.parquet_footer_fast
@@ -519,7 +519,7 @@
     (if (or (fx< foff 4) (fx<= (len footer) 0)) nil
       (parse-fmd-fast footer 0 (len footer) 0 foff -1 -1 nil nil 0 nil nil 0 nil)))
 
-  ;; == 3. Zero-Map Streaming V1 PageHeader + Direct Snappy/ZSTD PLAIN Column Decoder ==
+  ;; == 3. Zero-Map Streaming V1/V2 PageHeader + Direct Snappy/ZSTD PLAIN Column Decoder ==
   ;; Parse V1 DataPageHeader (fid 1=num_values, fid 2=encoding, fid 3=def_enc, fid 4=rep_enc) with strictly increasing field IDs.
   (def- parse-dph1 ((s str) (p i64) (end i64) (prev i64) (nv i64) (enc i64) (de i64) (re i64))
                    -> (values i64 i64 i64 i64 i64)
@@ -534,14 +534,57 @@
         ((or (fx= tag 1) (fx= tag 2)) (parse-dph1 s q end fid nv enc de re))
         (t (parse-dph1 s (skip-val s q end tag 8) end fid nv enc de re)))))
 
-  ;; Parse PageHeader (fid 1=type, fid 2=uncomp, fid 3=comp, fid 4=crc [fall back if present], fid 5=data_page_header).
+  ;; DATA_PAGE_V2 headers fold into the V1 page shape inside `parse-ph1`: the uncompressed level bytes are skipped (and proven
+  ;; all-ones RLE when present), the returned body, raw and csz cover the values section only, kind is reported as 0, and `de`
+  ;; carries dl (low 32 bits), the not-compressed flag (bit 32) and the V2 marker (bit 33). V1 `de` values stay below the marker.
+  (def- v2-dl ((de i64)) -> i64 (fxand de 4294967295))
+
+  ;; True when the values section is stored verbatim: chunk codec 0, or a V2 page with is_compressed = false.
+  (def- page-raw-p ((cod i64) (de i64)) -> bool
+    (or (fx= cod 0) (and (fx>= de 8589934592) (not (fx= (fxand de 4294967296) 0)))))
+
+  ;; True when a V2 page's level bytes agree with the column: none for required (`ldef` 0), all-ones RLE for optional (1).
+  (def- v2-ldef-ok ((ldef i64) (de i64)) -> bool
+    (or (and (fx= ldef 0) (fx= (v2-dl de) 0)) (and (fx= ldef 1) (fx> (v2-dl de) 0))))
+
+  ;; Full uncompressed page byte size including V2 definition-level bytes charged against DW-MAX-COL-UNCOMP.
+  (def- page-full-raw ((raw i64) (de i64)) -> i64
+    (if (fx>= de 8589934592) (fx+ raw (v2-dl de)) raw))
+
+  ;; Parse DataPageHeaderV2 at `p`: fid 1 num_values, 2 num_nulls, 3 num_rows, 4 encoding, 5 def-levels bytes,
+  ;; 6 rep-levels bytes, 7 is_compressed (bool tag 1/2, default true). Returns (end nv nulls nrows enc dl rl comp), end -1 on error.
+  (def- parse-dph2 ((s str) (p i64) (end i64) (prev i64) (nv i64) (nulls i64) (nrows i64) (enc i64)
+                    (dl i64) (rl i64) (comp i64)) -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (bind ((q i64) (fid i64) (tag i64)) (next-field s p end prev)
+      (cond
+        ((fx< q 0) (values -1 -1 -1 -1 -1 -1 -1 1))
+        ((fx= tag 0) (values q nv nulls nrows enc dl rl comp))
+        ((and (fx= fid 1) (fx= tag 5)) (bind ((q2 i64) (v i64)) (rd-zz32 s q end) (parse-dph2 s q2 end fid v nulls nrows enc dl rl comp)))
+        ((and (fx= fid 2) (fx= tag 5)) (bind ((q2 i64) (v i64)) (rd-zz32 s q end) (parse-dph2 s q2 end fid nv v nrows enc dl rl comp)))
+        ((and (fx= fid 3) (fx= tag 5)) (bind ((q2 i64) (v i64)) (rd-zz32 s q end) (parse-dph2 s q2 end fid nv nulls v enc dl rl comp)))
+        ((and (fx= fid 4) (fx= tag 5)) (bind ((q2 i64) (v i64)) (rd-zz32 s q end) (parse-dph2 s q2 end fid nv nulls nrows v dl rl comp)))
+        ((and (fx= fid 5) (fx= tag 5)) (bind ((q2 i64) (v i64)) (rd-zz32 s q end) (parse-dph2 s q2 end fid nv nulls nrows enc v rl comp)))
+        ((and (fx= fid 6) (fx= tag 5)) (bind ((q2 i64) (v i64)) (rd-zz32 s q end) (parse-dph2 s q2 end fid nv nulls nrows enc dl v comp)))
+        ((and (fx= fid 7) (or (fx= tag 1) (fx= tag 2)))
+         (parse-dph2 s q end fid nv nulls nrows enc dl rl (if (fx= tag 1) 1 0)))
+        ((fx= fid 7) (values -1 -1 -1 -1 -1 -1 -1 1))
+        ((or (fx= tag 1) (fx= tag 2)) (parse-dph2 s q end fid nv nulls nrows enc dl rl comp))
+        (t (parse-dph2 s (skip-val s q end tag 8) end fid nv nulls nrows enc dl rl comp)))))
+
+  ;; Parse PageHeader (fid 1=type, fid 2=uncomp, fid 3=comp, fid 4=crc [fall back if present], fid 5=data_page_header,
+  ;; fid 8=data_page_header_v2, folded into the V1 shape as described at `v2-dl`).
   (def- parse-ph1 ((s str) (p i64) (end i64) (prev i64) (kind i64) (raw i64) (csz i64)
                    (nv i64) (enc i64) (de i64) (has-crc bool))
                   -> (values i64 i64 i64 i64 i64 i64 i64 bool)
     (bind ((q i64) (fid i64) (tag i64)) (next-field s p end prev)
       (cond
         ((fx< q 0) (values -1 -1 -1 -1 -1 -1 -1 t))
-        ((fx= tag 0) (values q kind raw csz nv enc de has-crc))
+        ((fx= tag 0)
+         (cond
+           ((fx< de 8589934592) (values q kind raw csz nv enc de has-crc))
+           ((or (fx> (fx+ q (v2-dl de)) end) (and (fx> (v2-dl de) 0) (not (rle1-all-ones-p s q (fx+ q (v2-dl de)) nv))))
+            (values -1 -1 -1 -1 -1 -1 -1 t))
+           (t (values (fx+ q (v2-dl de)) 0 (fx- raw (v2-dl de)) (fx- csz (v2-dl de)) nv enc de has-crc))))
         ((and (fx= fid 1) (fx= tag 5)) (bind ((q2 i64) (v i64)) (rd-zz32 s q end) (parse-ph1 s q2 end fid v raw csz nv enc de has-crc)))
         ((and (fx= fid 2) (fx= tag 5)) (bind ((q2 i64) (v i64)) (rd-zz32 s q end) (parse-ph1 s q2 end fid kind v csz nv enc de has-crc)))
         ((and (fx= fid 3) (fx= tag 5)) (bind ((q2 i64) (v i64)) (rd-zz32 s q end) (parse-ph1 s q2 end fid kind raw v nv enc de has-crc)))
@@ -549,6 +592,13 @@
         ((and (fx= fid 5) (fx= tag 12))
          (bind ((q2 i64) (nv1 i64) (e1 i64) (d1 i64) (_r1 i64)) (parse-dph1 s q end 0 -1 -1 -1 -1)
            (if (fx< q2 0) (values -1 -1 -1 -1 -1 -1 -1 t) (parse-ph1 s q2 end fid kind raw csz nv1 e1 d1 has-crc))))
+        ((and (fx= fid 8) (fx= tag 12))
+         (bind ((q2 i64) (nv2 i64) (nulls i64) (nrows i64) (enc2 i64) (dl i64) (rl i64) (comp i64))
+           (parse-dph2 s q end 0 -1 -1 -1 -1 -1 -1 1)
+           (if (or (fx< q2 0) (not (fx= kind 3)) (fx<= nv2 0) (not (fx= nulls 0)) (not (fx= nrows nv2))
+                   (fx< dl 0) (not (fx= rl 0)) (fx> dl raw) (fx> dl csz))
+             (values -1 -1 -1 -1 -1 -1 -1 t)
+             (parse-ph1 s q2 end fid kind raw csz nv2 enc2 (fxor (fxor dl (fxshl (fx- 1 comp) 32)) 8589934592) has-crc))))
         ((or (fx= tag 1) (fx= tag 2)) (parse-ph1 s q end fid kind raw csz nv enc de has-crc))
         (t (parse-ph1 s (skip-val s q end tag 8) end fid kind raw csz nv enc de has-crc)))))
 
@@ -716,51 +766,56 @@
       ((and (fx= pty 5) (match ty (s/DwF64 t) (_ nil))) 8)
       (t 0)))
 
-  ;; Validate optional RLE def-levels (all 1s) and return value-payload start offset in `buf`, or -1.
+  ;; Validate optional RLE def-levels (all 1s; V2 levels were already validated by `parse-ph1`) and return the value-payload
+  ;; start offset in `buf`, or -1.
   (def- page-val-start ((buf str) (b0 i64) (stop i64) (ldef i64) (de i64) (nv i64)) -> i64
     (cond
+      ((fx>= de 8589934592) (if (v2-ldef-ok ldef de) b0 -1))
       ((fx= ldef 0) b0)
       ((and (fx= ldef 1) (fx= de 3) (fx<= 4 (fx- stop b0)))
        (let ((dl (bytes-u32-at buf b0)) (d0 (fx+ b0 4)))
          (if (and (fx<= dl (fx- stop d0)) (rle1-all-ones-p buf d0 (fx+ d0 dl) nv)) (fx+ d0 dl) -1)))
       (t -1)))
 
-  ;; Validate and skip one V1 PLAIN data page without decompressing it (used ONLY by half-RG partitioning where the
-  ;; sibling half-RG task inflates and validates every skipped page). Returns (next-pos, nv, raw) or (-1, 0, 0).
+  ;; Validate and skip one V1 or flat V2 PLAIN data page without decompressing it (used ONLY by half-RG partitioning where the
+  ;; sibling half-RG task inflates and validates every skipped page). Returns (next-pos, nv, full-raw) or (-1, 0, 0).
   (def- skip-one-plain-page-nv ((raw-s str) (pos i64) (end i64) (cod i64) (ldef i64) (elem-sz i64) (rem i64) (rem-raw i64))
                                -> (values i64 i64 i64)
     (bind ((q i64) (kind i64) (raw i64) (csz i64) (nv i64) (enc i64) (de i64) (has-crc bool))
       (parse-ph1 raw-s pos end 0 -1 -1 -1 -1 -1 -1 nil)
       (if (or (fx< q 0) has-crc (not (fx= kind 0)) (not (fx= enc 0))
-              (fx<= nv 0) (fx> nv rem) (and (fx= ldef 1) (not (fx= de 3)))
-              (and (fx= cod 0) (not (fx= csz raw)))
+              (fx<= nv 0) (fx> nv rem) (and (fx= ldef 1) (fx< de 8589934592) (not (fx= de 3)))
+              (and (page-raw-p cod de) (not (fx= csz raw)))
+              (and (not (page-raw-p cod de)) (fx<= csz 0))
               (fx< csz 0) (fx> csz (fx- end q)))
         (values -1 0 0)
-        (let* ((data-sz (fx* nv elem-sz)) (max-raw (fx+ data-sz (fx+ 20 nv))))
-          (if (or (fx< raw data-sz) (fx> raw max-raw) (fx> raw rem-raw))
+        (let* ((data-sz (fx* nv elem-sz)) (max-raw (fx+ data-sz (fx+ 20 nv)))
+               (full-raw (page-full-raw raw de)))
+          (if (or (fx< raw data-sz) (fx> raw max-raw) (fx> full-raw rem-raw)
+                  (and (fx>= de 8589934592) (or (not (fx= raw data-sz)) (not (v2-ldef-ok ldef de)))))
             (values -1 0 0)
-            (values (fx+ q csz) nv raw))))))
+            (values (fx+ q csz) nv full-raw))))))
 
-  ;; Validate and skip one V1 PLAIN data page with exact expected row count `expect-nv` (and csz==raw for cod==0).
+  ;; Validate and skip one V1 or flat V2 PLAIN data page with exact expected row count `expect-nv` (and csz==raw when uncompressed).
   (def- skip-one-plain-page ((raw-s str) (pos i64) (end i64) (cod i64) (ldef i64) (elem-sz i64) (expect-nv i64) (rem-raw i64))
                             -> (values i64 i64)
     (bind ((np i64) (nv i64) (raw i64)) (skip-one-plain-page-nv raw-s pos end cod ldef elem-sz expect-nv rem-raw)
       (if (and (fx>= np 0) (fx= nv expect-nv)) (values np raw) (values -1 0))))
 
-  ;; Count V1 PLAIN pages in a column chunk via O(#pages) header jumps (returns 0 on any mismatch/violation).
+  ;; Count V1 or flat V2 PLAIN pages in a column chunk in O(header bytes + definition-level bytes) without value decompression (0 on violation).
   (def- count-plain-pages-lp ((raw-s str) (pos i64) (end i64) (cod i64) (ldef i64) (elem-sz i64) (rem i64) (rem-raw i64) (npg i64)) -> i64
     (if (fx= rem 0)
       (if (fx= pos end) npg 0)
       (bind ((np i64) (nv i64) (raw i64)) (skip-one-plain-page-nv raw-s pos end cod ldef elem-sz rem rem-raw)
         (if (fx< np 0) 0 (count-plain-pages-lp raw-s np end cod ldef elem-sz (fx- rem nv) (fx- rem-raw raw) (fx+ npg 1))))))
 
-  ;; Count valid V1 PLAIN pages in column chunk `raw-s` via O(#pages) header jumps (returns 0 on any mismatch/violation).
+  ;; Count valid V1 or flat V2 PLAIN pages in column chunk `raw-s` in O(header bytes + definition-level bytes) without value decompression.
   (def dw-pq-fast-count-plain-pages ((raw-s str) (ch m/Chunk) (want-pty i64) (elem-sz i64) (rows i64)) -> i64
     (if (not (fast-col-ok-p ch want-pty elem-sz rows)) 0
       (count-plain-pages-lp raw-s 0 (len raw-s) (m/chunk-codec ch) (m/leaf-def (m/chunk-leaf ch)) elem-sz rows (s/DW-MAX-COL-UNCOMP) 0)))
 
-  ;; Parse, inflate, and validate one V1 PLAIN non-null data page at `raw-s[pos..end)`.
-  ;; Returns (next-pos, nv, raw, buf, vstart, stop) on success, or (-1, 0, 0, nil, 0, 0) on any violation.
+  ;; Parse, inflate, and validate one V1 or flat V2 PLAIN non-null data page at `raw-s[pos..end)`.
+  ;; Returns (next-pos, nv, full-raw, buf, vstart, stop) on success, or (-1, 0, 0, nil, 0, 0) on any violation.
   (def- inflate-one-plain-page ((raw-s str) (pos i64) (end i64) (cod i64) (ldef i64)
                                 (elem-sz i64) (rem i64) (rem-raw i64))
                                -> (values i64 i64 i64 (? str) i64 i64)
@@ -770,19 +825,21 @@
               (fx<= nv 0) (fx> nv rem)
               (fx< csz 0) (fx> csz (fx- end q)))
         (values -1 0 0 nil 0 0)
-        (let* ((data-sz (fx* nv elem-sz)) (max-raw (fx+ data-sz (fx+ 20 nv))))
-          (if (or (fx< raw data-sz) (fx> raw max-raw) (fx> raw rem-raw))
+        (let* ((data-sz (fx* nv elem-sz)) (max-raw (fx+ data-sz (fx+ 20 nv)))
+               (full-raw (page-full-raw raw de)))
+          (if (or (fx< raw data-sz) (fx> raw max-raw) (fx> full-raw rem-raw)
+                  (and (fx>= de 8589934592) (or (not (fx= raw data-sz)) (not (v2-ldef-ok ldef de)))))
             (values -1 0 0 nil 0 0)
-            (let ((ip (inflate-page-fast raw-s q (fx+ q csz) raw cod)))
+            (let ((ip (inflate-page-fast raw-s q (fx+ q csz) raw (if (page-raw-p cod de) 0 cod))))
               (if (null ip)
                 (values -1 0 0 nil 0 0)
                 (let* ((buf (car ip)) (b0 (cdr ip)) (stop (fx+ b0 raw))
                        (vstart (page-val-start buf b0 stop ldef de nv)))
                   (if (or (fx< vstart 0) (not (fx= (fx- stop vstart) data-sz)))
                     (values -1 0 0 nil 0 0)
-                    (values (fx+ q csz) nv raw buf vstart stop))))))))))
+                    (values (fx+ q csz) nv full-raw buf vstart stop))))))))))
 
-  ;; Append remaining V1 PLAIN pages into preallocated `!strbuf` `sb` until `got == rows` and `pos == end`.
+  ;; Append remaining V1 or flat V2 PLAIN pages into preallocated `!strbuf` `sb` until `got == rows` and `pos == end`.
   (def- inflate-plain-more-lp ((raw-s str) (pos i64) (end i64) (cod i64) (ldef i64) (elem-sz i64)
                                (rows i64) (got i64) (cum-raw i64) (sb !strbuf)) -> (? (pair str i64))
     (if (fx>= pos end)
@@ -797,7 +854,7 @@
               (if (fx= next-pos end) (cons (strbuf-to-str sb2) 0) nil)
               (inflate-plain-more-lp raw-s next-pos end cod ldef elem-sz rows got2 cum-raw2 sb2)))))))
 
-  ;; Inflate and validate a single- or multi-page V1 PLAIN non-null column chunk.
+  ;; Inflate and validate a single- or multi-page V1 or flat V2 PLAIN non-null column chunk.
   ;; Single-page returns `(buf . vstart)` with zero extra copy; multi-page copies into one preallocated `!strbuf`.
   (def dw-pq-fast-inflate-plain-page ((ty s/DwType) (raw-s str) (ch m/Chunk) (rows i64)) -> (? (pair str i64))
     (let* ((leaf (m/chunk-leaf ch)) (elem-sz (plain-elem-size ty (m/leaf-type leaf))) (ldef (m/leaf-def leaf))
@@ -824,21 +881,21 @@
                         ((sb !strbuf) (strbuf-push-slice! (strbuf-new init-cap) buf vstart stop)))
                    (inflate-plain-more-lp raw-s next-pos end cod ldef elem-sz rows nv raw sb))))))))))
 
-  ;; Direct single- or multi-page V1 PLAIN non-null i32 decoder (memcpy-backed strbuf + bytes-to-i32-vec).
+  ;; Direct single- or multi-page V1 or flat V2 PLAIN non-null i32 decoder (memcpy-backed strbuf + bytes-to-i32-vec).
   (def dw-pq-fast-decode-plain-i32 ((ty s/DwType) (raw-s str) (ch m/Chunk) (rows i64)) -> (? i32-vec)
     (if (not (match ty (s/DwI32 t) (s/DwDate32 t) (_ nil)))
       nil
       (let ((ip (dw-pq-fast-inflate-plain-page ty raw-s ch rows)))
         (if (null ip) nil (bytes-to-i32-vec (car ip) (cdr ip) rows)))))
 
-  ;; Direct single- or multi-page V1 PLAIN non-null f64 decoder (memcpy-backed strbuf + bytes-to-f64-vec).
+  ;; Direct single- or multi-page V1 or flat V2 PLAIN non-null f64 decoder (memcpy-backed strbuf + bytes-to-f64-vec).
   (def dw-pq-fast-decode-plain-f64 ((ty s/DwType) (raw-s str) (ch m/Chunk) (rows i64)) -> (? f64-vec)
     (if (not (match ty (s/DwF64 t) (_ nil)))
       nil
       (let ((ip (dw-pq-fast-inflate-plain-page ty raw-s ch rows)))
         (if (null ip) nil (bytes-to-f64-vec (car ip) (cdr ip) rows)))))
 
-  ;; Direct single- or multi-page V1 PLAIN non-null i64 decoder with 61-bit fixnum validation on every lane.
+  ;; Direct single- or multi-page V1 or flat V2 PLAIN non-null i64 decoder with 61-bit fixnum validation on every lane.
   (def dw-pq-fast-decode-plain-i64 ((ty s/DwType) (raw-s str) (ch m/Chunk) (rows i64)) -> (? i64-vec)
     (if (not (match ty (s/DwI64 t) (_ nil)))
       nil
@@ -847,8 +904,8 @@
           nil
           (let ((iv (bytes-to-i64-vec (car ip) (cdr ip) rows))) (if (i64-all-fixnum-p iv 0 rows) iv nil))))))
 
-  ;; Fast single- or multi-page V1 PLAIN non-null column chunk decoder (zero Thrift Map, zero page list!).
-  ;; Returns nil if dictionary, V2, CRC-checked, nullable with nulls, or non-PLAIN so caller falls back to full pqp/scan-chunk.
+  ;; Fast single- or multi-page V1 or flat V2 PLAIN non-null column chunk decoder (zero Thrift Map, zero page list!).
+  ;; Returns nil if dictionary, nested V2, CRC-checked, nullable with nulls, or non-PLAIN so caller falls back to full pqp/scan-chunk.
   (def dw-pq-fast-decode-plain-chunk ((ty s/DwType) (raw-s str) (ch m/Chunk) (rows i64)) -> (? c/DwColChunk)
     (let ((pty (m/leaf-type (m/chunk-leaf ch))))
       (cond
@@ -859,7 +916,7 @@
 
   ;; == 4. Zero-Copy Lockstep Page-Streaming Aggregators (PQ2, PQ3, PQ4, PQ5 -> 0 strbuf, 0 vec copy!) ==
 
-  ;; True when chunk metadata satisfies the fast V1 PLAIN non-null preconditions for physical type `want-pty` and width `elem-sz`.
+  ;; True when chunk metadata satisfies the fast V1/V2 PLAIN non-null preconditions for physical type `want-pty` and width `elem-sz`.
   (def- fast-col-ok-p ((ch m/Chunk) (want-pty i64) (elem-sz i64) (rows i64)) -> bool
     (let* ((leaf (m/chunk-leaf ch)) (ldef (m/leaf-def leaf)) (cod (m/chunk-codec ch)))
       (and (fx= (m/leaf-type leaf) want-pty)

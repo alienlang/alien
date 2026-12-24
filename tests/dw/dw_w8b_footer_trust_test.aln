@@ -1354,6 +1354,187 @@
                       (_ nil)))))
     (all-ok (list c1 c2 c3 c4 c5 c6))))
 
+;; Encode a Thrift Compact DATA_PAGE_V2 PageHeader: PLAIN values, `dl` def-level bytes, no rep levels, and
+;; is_compressed `comp` (1 true, 0 false, -1 omitted so the default of true applies).
+(def- mk-v2-ph ((raw i64) (csz i64) (nv i64) (nulls i64) (nrows i64) (dl i64) (comp i64)) -> str
+  (let* ((d0 (put (put (put (put (put (put (map) 1 (tc/Number 5 nv)) 2 (tc/Number 5 nulls)) 3 (tc/Number 5 nrows))
+                       4 (tc/Number 5 0)) 5 (tc/Number 5 dl)) 6 (tc/Number 5 0)))
+         (d1 (if (fx< comp 0) d0 (put d0 7 (tc/Flag (fx= comp 1)))))
+         (ph (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 3)) 2 (tc/Number 5 raw)) 3 (tc/Number 5 csz))
+                             8 (tc/Fields d1)))))
+    (match (tc/encode ph) ((res/Ok b) b) ((res/Err e) (error e)))))
+
+;; One V2 page: header, uncompressed level bytes `lv`, then the values wire bytes `vwire` of raw payload `vraw`.
+(def- mk-v2-pg ((lv str) (vraw str) (vwire str) (nv i64) (comp i64)) -> str
+  (cat (mk-v2-ph (fx+ (len lv) (len vraw)) (fx+ (len lv) (len vwire)) nv 0 nv (len lv) comp) (cat lv vwire)))
+
+;; Single-segment ZSTD frame holding one compressed block (bkind 2) with raw literals and zero sequences (`n < 32`).
+(def- mk-zstd-cframe ((raw str)) -> str
+  (let* ((n (len raw)) (bh (fxor 5 (fxshl (fx+ n 2) 3))))
+    (bytes-concat (list (bytes-byte 40) (bytes-byte 181) (bytes-byte 47) (bytes-byte 253) (bytes-byte 160) (le4 n)
+                        (bytes-byte (fxand bh 255)) (bytes-byte (fxand (fxshr bh 8) 255))
+                        (bytes-byte (fxand (fxshr bh 16) 255)) (bytes-byte (fxshl n 3)) raw (bytes-byte 0)))))
+
+;; Snappy block for `raw` (test fixture; aborts on encoder failure).
+(def- snappy-of ((raw str)) -> str (match (sn/compress raw) ((res/Ok x) x) ((res/Err e) (error e))))
+
+;; Column chunk over int32 leaf (`def` 0 required or 1 optional) with codec `cod` and `n` rows.
+(def- v2-ch ((dfl i64) (cod i64) (n i64)) -> pqm/Chunk
+  (pqm/make-chunk (pqm/make-leaf (list "x") 0 1 0 dfl 0 (pqm/NoLogical) -1 -1) cod n 0 512 0 -1 (fx* n 4) (pqm/no-stats) nil -1))
+
+;; True iff decoding `raw` as a 3-row int32 column chunk yields exactly (a b c).
+(def- v2-i32-is ((raw str) (ch pqm/Chunk) (a i64) (b i64) (c i64)) -> bool
+  (let ((v (pff/dw-pq-fast-decode-plain-i32 (s/DwI32) raw ch 3)))
+    (and (not (null v)) (fx= (i32-vec-ref v 0) a) (fx= (i32-vec-ref v 1) b) (fx= (i32-vec-ref v 2) c))))
+
+;; DATA_PAGE_V2 round-trips: PLAIN, Snappy, ZSTD raw and compressed (bkind 2) blocks, is_compressed=false under a
+;; compressed chunk codec, optional all-ones RLE levels, plus page counting and lockstep streaming over V2 pages.
+(def- test-v2-pages () -> bool !io
+  (let* ((va (cat (le4 11) (le4 22))) (vb (le4 33))
+         (p-plain (cat (mk-v2-pg "" va va 2 -1) (mk-v2-pg "" vb vb 1 -1)))
+         (p-snap (cat (mk-v2-pg "" va (snappy-of va) 2 1) (mk-v2-pg "" vb (snappy-of vb) 1 1)))
+         (p-zraw (cat (mk-v2-pg "" va (mk-zstd-frame va) 2 -1) (mk-v2-pg "" vb (mk-zstd-frame vb) 1 -1)))
+         (p-zblk (cat (mk-v2-pg "" va (mk-zstd-cframe va) 2 1) (mk-v2-pg "" vb (mk-zstd-cframe vb) 1 1)))
+         (p-unc6 (cat (mk-v2-pg "" va va 2 0) (mk-v2-pg "" vb vb 1 0)))
+         (lv2 (cat (bytes-byte 4) (bytes-byte 1))) (lv1 (cat (bytes-byte 2) (bytes-byte 1)))
+         (p-opt (cat (mk-v2-pg lv2 va va 2 -1) (mk-v2-pg lv1 vb vb 1 -1)))
+         (p-optz (cat (mk-v2-pg lv2 va (mk-zstd-cframe va) 2 1) (mk-v2-pg lv1 vb (mk-zstd-cframe vb) 1 1)))
+         (c1 (check "V2-1: PLAIN uncompressed V2 pages round-trip (zero-copy)" (v2-i32-is p-plain (v2-ch 0 0 3) 11 22 33)))
+         (c2 (check "V2-2: Snappy V2 pages round-trip" (v2-i32-is p-snap (v2-ch 0 1 3) 11 22 33)))
+         (c3 (check "V2-3: ZSTD raw-block V2 pages round-trip" (v2-i32-is p-zraw (v2-ch 0 6 3) 11 22 33)))
+         (c4 (check "V2-4: ZSTD interior bkind=2 V2 pages round-trip" (v2-i32-is p-zblk (v2-ch 0 6 3) 11 22 33)))
+         (c5 (check "V2-5: is_compressed=false under ZSTD and Snappy chunk codecs reads values verbatim"
+                    (and (v2-i32-is p-unc6 (v2-ch 0 6 3) 11 22 33) (v2-i32-is p-unc6 (v2-ch 0 1 3) 11 22 33))))
+         (c6 (check "V2-6: optional column with all-ones RLE def levels (no length prefix) round-trips"
+                    (and (v2-i32-is p-opt (v2-ch 1 0 3) 11 22 33) (v2-i32-is p-optz (v2-ch 1 6 3) 11 22 33))))
+         (c7 (check "V2-7: dw-pq-fast-count-plain-pages counts V2 pages via header jumps"
+                    (and (fx= (pff/dw-pq-fast-count-plain-pages p-snap (v2-ch 0 1 3) 1 4 3) 2)
+                         (fx= (pff/dw-pq-fast-count-plain-pages p-optz (v2-ch 1 6 3) 1 4 3) 2))))
+         (lff (pqm/make-leaf (list "z") 0 5 0 0 0 (pqm/NoLogical) -1 -1))
+         (chf (pqm/make-chunk lff 6 3 0 512 0 -1 24 (pqm/no-stats) nil -1))
+         (ep1 (cat (lef64 10.0) (lef64 20.0))) (ep2 (lef64 30.0))
+         (dc1 (cat (lef64 0.1) (lef64 0.2))) (dc2 (lef64 0.5))
+         (pe (cat (mk-v2-pg "" ep1 (mk-zstd-cframe ep1) 2 1) (mk-v2-pg "" ep2 (mk-zstd-cframe ep2) 1 1)))
+         (pd (cat (mk-v2-pg "" dc1 (mk-zstd-cframe dc1) 2 1) (mk-v2-pg "" dc2 (mk-zstd-cframe dc2) 1 1)))
+         (sm (pff/dw-pq-fast-stream-glob-m1m-rg 3 0 0 pe chf pd chf nil nil))
+         (c8 (check "V2-8: lockstep 2-page ZSTD V2 stream-glob-m1m exact"
+                    (and (not (null sm))
+                         (f64= (car sm) (f64+ (f64+ (f64* 10.0 0.9) (f64* 20.0 0.8)) (f64* 30.0 0.5)))
+                         (fx= (cdr sm) 3))))
+         (chf0 (pqm/make-chunk lff 0 3 0 512 0 -1 24 (pqm/no-stats) nil -1))
+         (v1m (pff/dw-pq-fast-stream-glob-m1m-rg 3 0 0 (mk-2p-f64 10.0 20.0 30.0) chf0 (mk-2p-f64 0.1 0.2 0.5) chf0 nil nil))
+         (c9 (check "V2-9: V2 lockstep sums are bit-identical to the same data in V1 pages (same reduction tree)"
+                    (and (not (null v1m)) (not (null sm)) (equal (f64->bits (car v1m)) (f64->bits (car sm)))
+                         (fx= (cdr v1m) (cdr sm))))))
+    (all-ok (list c1 c2 c3 c4 c5 c6 c7 c8 c9))))
+
+;; Build a valid V2 Page 2 matching (dfl, cod) so hostile Page 1 tests are non-vacuous.
+(def- mk-v2-valid-pg2 ((dfl i64) (cod i64) (vb str)) -> str
+  (let* ((lv (if (fx= dfl 1) (cat (bytes-byte 2) (bytes-byte 1)) ""))
+         (vw (cond ((fx= cod 1) (snappy-of vb)) ((fx= cod 6) (mk-zstd-cframe vb)) (t vb)))
+         (cp (if (fx= cod 0) -1 1)))
+    (mk-v2-pg lv vb vw 1 cp)))
+
+;; Encode a raw Thrift Compact V2 PageHeader with explicit kind, encoding, rep-level bytes, optional CRC, or bad fid 7 tag.
+(def- mk-v2-ph-raw ((kind i64) (raw i64) (csz i64) (nv i64) (enc i64) (dl i64) (rl i64)
+                    (comp-tag i64) (comp-val i64) (has-crc bool)) -> str
+  (let* ((d0 (put (put (put (put (put (put (map) 1 (tc/Number 5 nv)) 2 (tc/Number 5 0)) 3 (tc/Number 5 nv))
+                       4 (tc/Number 5 enc)) 5 (tc/Number 5 dl)) 6 (tc/Number 5 rl)))
+         (d1 (cond ((fx= comp-tag 0) d0)
+                   ((fx= comp-tag 1) (put d0 7 (tc/Flag (fx= comp-val 1))))
+                   (t (put d0 7 (tc/Number comp-tag comp-val)))))
+         (p0 (put (put (put (map) 1 (tc/Number 5 kind)) 2 (tc/Number 5 raw)) 3 (tc/Number 5 csz)))
+         (p1 (if has-crc (put p0 4 (tc/Number 5 12345)) p0))
+         (ph (tc/Fields (put p1 8 (tc/Fields d1)))))
+    (match (tc/encode ph) ((res/Ok b) b) ((res/Err e) (error e)))))
+
+;; Primary hostile V2 checks with valid Page 2 matching (dfl, cod) plus positive control confirming Page 2 is non-vacuous.
+(def- test-v2-hostile () -> bool !io
+  (let* ((va (cat (le4 11) (le4 22))) (vb (le4 33))
+         (lv2 (cat (bytes-byte 4) (bytes-byte 1))) (lv0 (cat (bytes-byte 4) (bytes-byte 0)))
+         (pg2 (lambda ((hdr str) (body str) (dfl i64) (cod i64)) -> str (cat (cat hdr body) (mk-v2-valid-pg2 dfl cod vb))))
+         (zc (mk-zstd-cframe va)) (sc (snappy-of va))
+         (rej (lambda ((raw str) (dfl i64) (cod i64)) -> bool (null (pff/dw-pq-fast-decode-plain-i32 (s/DwI32) raw (v2-ch dfl cod 3) 3))))
+         (c0 (check "V2-HOSTILE-0: positive control valid pg1 + matching pg2 succeeds across all (dfl, cod)"
+                    (and (v2-i32-is (funcall pg2 (mk-v2-ph 8 8 2 0 2 0 -1) va 0 0) (v2-ch 0 0 3) 11 22 33)
+                         (v2-i32-is (funcall pg2 (mk-v2-ph 10 10 2 0 2 2 -1) (cat lv2 va) 1 0) (v2-ch 1 0 3) 11 22 33)
+                         (v2-i32-is (funcall pg2 (mk-v2-ph 8 (len sc) 2 0 2 0 1) sc 0 1) (v2-ch 0 1 3) 11 22 33)
+                         (v2-i32-is (funcall pg2 (mk-v2-ph 10 (fx+ 2 (len zc)) 2 0 2 2 1) (cat lv2 zc) 1 6) (v2-ch 1 6 3) 11 22 33))))
+         (c1 (check "V2-HOSTILE-1: def-level bytes exceeding raw or compressed size rejected"
+                    (and (funcall rej (funcall pg2 (mk-v2-ph 8 8 2 0 2 9 -1) (cat va "x") 1 0) 1 0)
+                         (funcall rej (funcall pg2 (mk-v2-ph 20 8 2 0 2 12 1) (cat va "x") 1 1) 1 1))))
+         (c2 (check "V2-HOSTILE-2: num_nulls > num_values, num_nulls > 0, and num_rows != num_values rejected"
+                    (and (funcall rej (funcall pg2 (mk-v2-ph 8 8 2 5 2 0 -1) va 0 0) 0 0)
+                         (funcall rej (funcall pg2 (mk-v2-ph 8 8 2 1 2 0 -1) va 0 0) 0 0)
+                         (funcall rej (funcall pg2 (mk-v2-ph 8 8 2 0 3 0 -1) va 0 0) 0 0))))
+         (c3 (check "V2-HOSTILE-3: def levels claiming NULLs (all-zero RLE) or lying null_count=0 rejected"
+                    (and (funcall rej (funcall pg2 (mk-v2-ph 10 10 2 0 2 2 -1) (cat lv0 va) 1 0) 1 0)
+                         (funcall rej (funcall pg2 (mk-v2-ph 8 8 2 0 2 0 -1) va 1 0) 1 0)
+                         (funcall rej (funcall pg2 (mk-v2-ph 10 10 2 0 2 2 -1) (cat lv2 va) 0 0) 0 0))))
+         (c4 (check "V2-HOSTILE-4: truncated Snappy and ZSTD payloads, bad magic, and empty payload rejected"
+                    (and (funcall rej (funcall pg2 (mk-v2-ph 8 (fx- (len sc) 1) 2 0 2 0 1) (sub sc 0 (fx- (len sc) 1)) 0 1) 0 1)
+                         (funcall rej (funcall pg2 (mk-v2-ph 8 (fx- (len zc) 1) 2 0 2 0 1) (sub zc 0 (fx- (len zc) 1)) 0 6) 0 6)
+                         (funcall rej (funcall pg2 (mk-v2-ph 8 12 2 0 2 0 1) "NOT_ZSTD_123" 0 6) 0 6)
+                         (funcall rej (funcall pg2 (mk-v2-ph 8 0 2 0 2 0 1) "" 0 6) 0 6))))
+         (c5 (check "V2-HOSTILE-5: raw size mismatch, csz != raw when uncompressed, and size bomb rejected"
+                    (and (funcall rej (funcall pg2 (mk-v2-ph 12 12 2 0 2 0 -1) (cat va "abcd") 0 0) 0 0)
+                         (funcall rej (funcall pg2 (mk-v2-ph 8 12 2 0 2 0 0) (cat va "abcd") 0 6) 0 6)
+                         (funcall rej (funcall pg2 (mk-v2-ph 20000000 (len zc) 2 0 2 0 1) zc 0 6) 0 6))))
+         (c6 (check "V2-HOSTILE-6: trailing garbage after the final V2 page and a missing second page rejected"
+                    (and (funcall rej (cat (cat (mk-v2-pg "" va va 2 -1) (mk-v2-pg "" vb vb 1 -1)) "JUNK") 0 0)
+                         (funcall rej (mk-v2-pg "" va va 2 -1) 0 0)))))
+    (all-ok (list c0 c1 c2 c3 c4 c5 c6))))
+
+;; Extra guard-killing V2 tests: bad fid 7 tag, CRC, rl!=0, enc!=0, kind!=3, dl OOB, bit-packed levels, csz==0, and 16 MiB cap.
+(def- test-v2-hostile-guards () -> bool !io
+  (let* ((va (cat (le4 11) (le4 22))) (sc (snappy-of va))
+         (bp-all1 (cat (bytes-byte 3) (bytes-byte 3))) (bp-zero (cat (bytes-byte 3) (bytes-byte 1)))
+         (rej2 (lambda ((raw str) (dfl i64) (cod i64)) -> bool (null (pff/dw-pq-fast-decode-plain-i32 (s/DwI32) raw (v2-ch dfl cod 2) 2))))
+         (c7 (check "V2-HOSTILE-7: non-boolean fid 7 tag rejected for both raw and compressed V2 pages"
+                    (and (funcall rej2 (cat (mk-v2-ph-raw 3 8 8 2 0 0 0 5 1 nil) va) 0 0)
+                         (funcall rej2 (cat (mk-v2-ph-raw 3 8 (len sc) 2 0 0 0 5 1 nil) sc) 0 1))))
+         (c8 (check "V2-HOSTILE-8: V2 page with CRC, rl!=0, enc!=0, kind!=3 with fid 8, and dl past end rejected"
+                    (and (funcall rej2 (cat (mk-v2-ph-raw 3 8 8 2 0 0 0 0 0 t) va) 0 0)
+                         (funcall rej2 (cat (mk-v2-ph-raw 3 8 8 2 0 0 2 0 0 nil) va) 0 0)
+                         (funcall rej2 (cat (mk-v2-ph-raw 3 8 8 2 2 0 0 0 0 nil) va) 0 0)
+                         (funcall rej2 (cat (mk-v2-ph-raw 0 8 8 2 0 0 0 0 0 nil) va) 0 0)
+                         (funcall rej2 (cat (mk-v2-ph-raw 3 10 10 2 0 2 0 0 0 nil) (bytes-byte 4)) 1 0))))
+         (c9 (check "V2-HOSTILE-9: bit-packed all-ones accepted while bit-packed with a 0 bit rejected"
+                    (and (not (null (pff/dw-pq-fast-decode-plain-i32 (s/DwI32)
+                                      (cat (mk-v2-ph 10 10 2 0 2 2 -1) (cat bp-all1 va)) (v2-ch 1 0 2) 2)))
+                         (funcall rej2 (cat (mk-v2-ph 10 10 2 0 2 2 -1) (cat bp-zero va)) 1 0))))
+         (p-csz0 (cat (mk-v2-ph 8 0 2 0 2 0 1) ""))
+         (big-n 4194304)
+         (big-dl (cat (enc-rle-uvar (fxshl big-n 1) (strbuf-new 8)) (bytes-byte 1)))
+         (big-hdr (mk-v2-ph (fx+ (fx* big-n 4) (len big-dl)) (fx+ (len big-dl) (fx* big-n 4)) big-n 0 big-n (len big-dl) 0))
+         (big-pad (bytes-from-tvec (u8-vec-make (fx* big-n 4) 0) 0 (fx* big-n 4)))
+         (big-raw (cat big-hdr (cat big-dl big-pad)))
+         (ok-n 4194302)
+         (ok-dl (cat (enc-rle-uvar (fxshl ok-n 1) (strbuf-new 8)) (bytes-byte 1)))
+         (ok-pg1 (cat (mk-v2-ph (fx+ (fx* ok-n 4) (len ok-dl)) (fx+ (len ok-dl) (fx* ok-n 4)) ok-n 0 ok-n (len ok-dl) 0)
+                      (cat ok-dl (sub big-pad 0 (fx* ok-n 4)))))
+         (p2-dl (cat (bytes-byte 2) (bytes-byte 1)))
+         (p2-raw (cat (mk-v2-ph 6 6 1 0 1 2 0) (cat p2-dl (le4 77))))
+         (cum-raw (cat ok-pg1 p2-raw))
+         (c10 (check "V2-HOSTILE-10: csz==0 compressed page and single/multi-page raw+dl > 16 MiB rejected in decode and count"
+                     (and (fx= (pff/dw-pq-fast-count-plain-pages p-csz0 (v2-ch 0 1 2) 1 4 2) 0)
+                          (fx= (pff/dw-pq-fast-count-plain-pages (cat (mk-v2-ph-raw 3 8 8 2 0 0 0 5 1 nil) va) (v2-ch 0 0 2) 1 4 2) 0)
+                          (not (null (pff/dw-pq-fast-decode-plain-i32 (s/DwI32) ok-pg1 (v2-ch 1 6 ok-n) ok-n)))
+                          (fx= (pff/dw-pq-fast-count-plain-pages ok-pg1 (v2-ch 1 6 ok-n) 1 4 ok-n) 1)
+                          (null (pff/dw-pq-fast-decode-plain-i32 (s/DwI32) big-raw (v2-ch 1 6 big-n) big-n))
+                          (fx= (pff/dw-pq-fast-count-plain-pages big-raw (v2-ch 1 6 big-n) 1 4 big-n) 0)
+                          (null (pff/dw-pq-fast-decode-plain-i32 (s/DwI32) cum-raw (v2-ch 1 6 (fx+ ok-n 1)) (fx+ ok-n 1)))
+                          (fx= (pff/dw-pq-fast-count-plain-pages cum-raw (v2-ch 1 6 (fx+ ok-n 1)) 1 4 (fx+ ok-n 1)) 0))))
+         (bad-sd (cat (mk-v2-ph-raw 3 8 8 2 0 0 0 5 1 nil) va))
+         (ok-q2 (mk-v2-pg "" va va 2 -1))
+         (ch2 (v2-ch 0 0 2))
+         (chf2 (pqm/make-chunk (pqm/make-leaf (list "z") 0 5 0 0 0 (pqm/NoLogical) -1 -1) 0 2 0 512 0 -1 16 (pqm/no-stats) nil -1))
+         (f2 (cat (lef64 1.0) (lef64 2.0)))
+         (ok-f2 (mk-v2-pg "" f2 f2 2 -1))
+         (c11 (check "V2-HOSTILE-11: hostile V2 rejected by dw-pq-fast-stream-glob-q6-rg-part"
+                     (null (pff/dw-pq-fast-stream-glob-q6-rg-part 2 0 100 0.0 1.0 24 ok-f2 chf2 ok-q2 ch2 ok-f2 chf2 bad-sd ch2 0 1)))))
+    (all-ok (list c7 c8 c9 c10 c11))))
+
 ;; Run every footer-trust regression in a private temporary directory.
 (def main () -> i64 (!io !fs !fs-ro !actors !try !exec)
   (sh/with-temp-dir "alien_dw_w8b_footer"
@@ -1368,6 +1549,7 @@
                         (test-footer-opt-pad-and-bounds dir) (test-par-oob-guards)
                         (test-parquet-dict-str-bomb) (test-fast-plan-oob-guards)
                         (test-parquet-and-format-hardening) (test-date32-parquet-arrow-codecs)
-                        (test-arrow-date64-and-type-check) (test-zstd-range-pages)))
+                        (test-arrow-date64-and-type-check) (test-zstd-range-pages)
+                        (test-v2-pages) (test-v2-hostile) (test-v2-hostile-guards)))
         (progn (print "DW_W8B_FOOTER_OK ALL_TESTS_PASSED") 0)
         (progn (print "DW_W8B_FOOTER FAILED") 1)))))
