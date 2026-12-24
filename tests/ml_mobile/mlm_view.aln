@@ -23,6 +23,9 @@
       (let* ((header (read-file h)) (c (read-file "ext/ml_mobile/ampk_plan_ops.c"))
              (h0 (read-file "ext/ml_mobile/ampk_internal.h")) (format (read-file "ext/ml_mobile/ampk_validate.c"))
              (prefix "int64_t ampk_view_prefix(const uint8_t *p_base, int64_t p_len, int64_t observed, int64_t wasm);")
+             (piece (cat "int64_t ampk_view_piece(const uint8_t *s_base, int64_t s_len, "
+                         "const uint8_t *r_base, int64_t r_len, int64_t family);"))
+             (tok (string-join (s/split-ws (read-file "ext/ml_mobile/ampk_tok.c")) " "))
              (tail "int64_t ampk_view_tail(const uint8_t *s_base, int64_t s_len, int64_t vocab, int64_t kind);")
              (tensors "int64_t ampk_view_tensors(const uint8_t *ts_base, int64_t ts_len, int64_t weights);")
              (check (cat "int64_t ampk_view_check(const uint8_t *e_base, int64_t e_len, "
@@ -37,6 +40,7 @@
              (hit "int64_t ampk_view_hit(int64_t d, int64_t st, int64_t w, int64_t n, int64_t other);"))
         (if (and (s/contains header structure) (s/contains plan structure)
                  (s/contains header prefix) (s/contains format prefix)
+                 (s/contains header piece) (s/contains tok piece)
                  (s/contains header tail) (s/contains (read-file "ext/ml_mobile/ampk_meta_tail.h") tail)
                  (s/contains header tensors) (s/contains format tensors)
                  (s/contains header scratch) (s/contains c scratch) (s/contains header memory) (s/contains plan memory)
@@ -61,11 +65,12 @@
     (let ((ld (tc/find-lld)) (re (sh/which "readelf")) (so (cat obj ".so")))
       (if (or (null ld) (null re)) (tc/skip (cat "plan view " triple ": ld.lld or readelf not found"))
         (let ((ops (caller cc triple obj "plan_ops")) (pl (caller cc triple obj "plan"))
-              (ten (caller cc triple obj "validate")))
-          (checked (append (elf-driver ld) (list "-shared" ops pl ten obj "-o" so)))
+              (ten (caller cc triple obj "validate")) (tok (caller cc triple obj "tok")))
+          (checked (append (elf-driver ld) (list "-shared" ops pl ten tok obj "-o" so)))
           (let ((dyn (checked (list re "-Wr" "--dyn-syms" so))) (syms (checked (list re "-Ws" ops)))
                 (plan (checked (list re "-Ws" pl))) (format (checked (list re "-Ws" ten))))
-            (if (and (s/contains plan "UND ampk_view_plan") (s/contains plan "UND ampk_view_memory")
+            (if (and (s/contains (checked (list re "-Ws" tok)) "UND ampk_view_piece")
+                     (s/contains plan "UND ampk_view_plan") (s/contains plan "UND ampk_view_memory")
                      (s/contains format "UND ampk_view_prefix") (s/contains format "UND ampk_view_tensors")
                      (s/contains syms "UND ampk_view_scratch")
                      (s/contains syms "UND ampk_view_end") (s/contains syms "UND ampk_view_hit")
@@ -75,7 +80,7 @@
   ;; Strip immediate prefixes before looking for reserved platform registers in decoded instructions.
   (def- regs-ok ((od str) (obj str)) -> bool !exec
     (let ((dis (s/replace-all (checked (list od "-d" obj)) "0x" "#")))
-      (and (s/contains dis "ampk_view_plan") (s/contains dis "ampk_view_scratch")
+      (and (s/contains dis "ampk_view_piece") (s/contains dis "ampk_view_plan") (s/contains dis "ampk_view_scratch")
            (s/contains dis "ampk_view_check") (s/contains dis "ampk_view_hit")
            (s/contains dis "ampk_view_prefix") (s/contains dis "ampk_view_tail") (s/contains dis "ampk_view_tensors")
            (s/contains dis "ampk_view_end") (s/contains dis "ampk_view_memory") (s/contains dis "ret")
@@ -85,7 +90,7 @@
   ;; Direct Alien-S Mach-O has three sections, unlike the single-section freestanding repacker.
   (def- private-exports ((nm str) (obj str)) -> bool !exec
     (let ((rows (s/split-lines (s/trim (checked (list nm "-gm" obj))))))
-      (and (fx= (len rows) 9) (all-private rows))))
+      (and (fx= (len rows) 10) (all-private rows))))
 
   ;; Reject even one visible Mach-O definition.
   (def- all-private ((rows (list str))) -> bool
@@ -105,12 +110,12 @@
                    (equal (s/split-ws (checked (list nm "-g" "--defined-only" "--just-symbol-name" obj)))
                           (list (cat p "ampk_view_check") (cat p "ampk_view_end")
                                 (cat p "ampk_view_hit") (cat p "ampk_view_memory")
-                                (cat p "ampk_view_plan") (cat p "ampk_view_prefix")
+                                (cat p "ampk_view_piece") (cat p "ampk_view_plan") (cat p "ampk_view_prefix")
                                 (cat p "ampk_view_scratch") (cat p "ampk_view_tail") (cat p "ampk_view_tensors")))
                    (or (not apple) (private-exports nm obj)) (or x64 (regs-ok od obj))) 0)
              (t (error (cat "view exports or reserved registers: " target)))))))
 
-  ;; Link without runtime memory or logging imports. All nine shipped leaves must stand alone.
+  ;; Link without runtime memory or logging imports. All ten shipped leaves must stand alone.
   (def- wasm ((dir str)) -> i64 (!io !fs-ro !exec)
     (let ((ld (tc/find-wasm-ld)) (out (cat dir "/view.wasm")))
       (if (null ld) (tc/skip "plan view: wasm-ld not found")
@@ -118,7 +123,8 @@
           (checked (list ld "--no-entry" "--export=ampk_view_check" "--export=ampk_view_end"
                          "--export=ampk_view_hit" "--export=ampk_view_memory"
                          "--export=ampk_view_prefix" "--export=ampk_view_tail" "--export=ampk_view_tensors"
-                         "--export=ampk_view_plan" "--export=ampk_view_scratch" obj "-o" out))
+                         "--export=ampk_view_piece" "--export=ampk_view_plan" "--export=ampk_view_scratch"
+                         obj "-o" out))
           (let ((imports (wa/wasm-imports-of (read-file out))))
             (if (and (car imports) (null (cdr imports))) 0 (error "plan view: invalid wasm or imports")))))))
 
@@ -130,7 +136,7 @@
                 (audit cc dir "aarch64-linux-android" "aarch64-linux-android29")
                 (audit cc dir "aarch64-apple-darwin" "") (audit cc dir "aarch64-apple-ios" "")
                 (audit cc dir "aarch64-apple-ios-sim" "") (wasm dir))))
-      (if (= n 0) (print "[PASS] PLAN: 7 targets, 9 hidden leaves, no UND, x18/x28, ELF leaks or wasm imports") nil)
+      (if (= n 0) (print "[PASS] PLAN: 8 targets, 10 hidden leaves, no UND, x18/x28, ELF leaks or wasm imports") nil)
       n))
 
   ;; Move the former header and container mutants with their checks, including both product limits.
@@ -264,6 +270,36 @@
           (cons "(u< (- first 0xf490) 48)" "(u< (- first 0xf491) 47)")
           (cons "(shr (at s off) 6)" "(shr (at s off) 7)")))
 
+  ;; Replay identical UTF-8 whitespace runs with EOF, punctuation and digit stops in Lean and the live object.
+  ;; No single space followed by punctuation: that earlier prefix alternative is outside the theorem.
+  (def- whitespace ((dir str) (bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((lean (sh/find-lean)))
+      (if (null lean) (tc/skip "whitespace differential: lean not found")
+        (let* ((src (cat dir "/Whitespace.lean"))
+               (ws (cat (bytes-byte 227) (bytes-byte 128) (bytes-byte 128))) ; U+3000
+               (cases (list " " "  " "  1" "  !" "\n  !" "\t\r  " "\n\t\n   1" "\r\n"
+                            (cat ws ws "!") (cat ws "\n" ws ws)))
+               (driver (cat "\ndef main (args : List String) : IO Unit := do\n"
+                            "  for s in args do\n"
+                            "    let stop : Int := if s.endsWith \"1\" then 2 else if s.endsWith \"!\" then 0 else -1\n"
+                            "    let run := if stop < 0 then s.toList else s.toList.dropLast\n"
+                            "    for f in [1,2,3] do\n"
+                            "      let cut := MlMobilePlanProofs.whitespaceEnd f run stop\n"
+                            "      IO.println (String.ofList (run.take cut)).utf8ByteSize\n"))
+               (_ (write-file src (cat (read-file "bench/verify/ml_mobile/MlMobilePlanProofs.lean") driver)))
+               (want (checked (append (list lean "-DwarningAsError=true" "--run" src) cases)))
+               (got (checked (cons bin cases))))
+          (if (and (equal got want) (fx= (len (s/split-ws got)) 30))
+            (progn (print "[PASS] tokenizer: 30 whitespace byte cuts agree with Lean and ref_tok") 0)
+            (error (cat "whitespace byte cuts: " got " vs " want)))))))
+
+  ;; Exercise the nonempty-cut guarantee, digit grouping, contraction and UTF-8 scalar reconstruction.
+  (def- piece-mutations () -> (list (pair str str))
+    (list (cons "(return nl)" "(return (- nl 1))") (cons "(set! p prev)" "(set! p 0)")
+          (cons "(or (= f3 0) (!= cat 2))" "(= f3 0)")
+          (cons "(if (= family 1) 3 1)" "1") (cons "(= pair 0xbfc5)" "(= pair 0xbfc6)")
+          (cons "(bit-or pair 0x2020)" "pair") (cons "(* cp 64)" "(* cp 32)")))
+
   ;; Require a diagnostic and exit 1. Failed compilation, missing symbols, and crashes fail this gate.
   (def- kill ((cc str) (dir str) (objs (list str)) (args (list str)) (ms (list (pair str str))) (idx i64))
     -> i64 (!io !fs !fs-ro !exec)
@@ -307,10 +343,10 @@
                                (cons "(> nb 1024)) 8" "(>= nb 1024)) 8") (cons "(shr buf 3)" "(shr buf 4)")
                                (cons "(u> off (- region sz))" "(u>= off (- region sz))")))
                  (ms (append guards (scratch-mutations) (storage-mutations) (byte-mutations) (row-mutations)
-                             (tail-mutations)))
+                             (tail-mutations) (piece-mutations)))
                  (direct (if full (kill cc dir (list rt) nil ms 0) 0))
                  (kills (if full (kill cc dir (fx/leaf-companions cc hosted dir) (list fix expected)
                                        (append (plan-mutations) (memory-mutations)) direct) 0)))
             (print (cat "[PASS] plan view: 100000 row pairs, 10000 tensor cases, META tail and boundary cases"
                         (if full (cat ", " (str kills) " mutants killed") ""))))
-          sk)))))
+          (fx+ sk (if full (whitespace dir bin) 0)))))))

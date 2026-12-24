@@ -1163,7 +1163,10 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     [`lib/ml_mobile/verify_quant.aln`](../lib/ml_mobile/verify_quant.aln),
     [`lib/ml_mobile/verify_layout.aln`](../lib/ml_mobile/verify_layout.aln), and
     [`lib/ml_mobile/verify_plan.aln`](../lib/ml_mobile/verify_plan.aln) on single-read private snapshots.
-  - Runs `run_verify.aln --verify-acr-file` with exact public-theorem count equality (`0 sorry`, zero skipped proof steps inside Lean, standard axioms only), kernel-elaborated (`Lean.Elab.runFrontend`) Init-only + standard-axiom SHA-256 obligation-closure pins across both unedited and edited snapshots for all **62** required obligations (**62 public / 106 total** deduplicated theorems: 8 extracted `[E]` contracts + 54 Init-only `[M]` proofs + 44 private helpers), and 16 self-tests. Fails closed without `lean`; also run by `make verify` and `make check`.
+  - Runs `run_verify.aln --verify-acr-file` with exact public-theorem counts (`0 sorry`, zero skipped proof steps
+    inside Lean, standard axioms only). Checks kernel-elaborated SHA-256 obligation-closure pins for all
+    **63 public / 107 total** theorems: 8 extracted `[E]` contracts, 55 Init-only `[M]` proofs, and 44 private helpers.
+    Runs 18 manifest self-tests and fails closed without `lean`. Also run by `make verify` and `make check`.
 - **`make verify-aliennet`:**
   - Runs [`tests/run_os_net_access_test.aln`](../tests/run_os_net_access_test.aln) `--require-lean`,
     [`tests/os/net/run_os_net_wl_access_test.aln`](../tests/os/net/run_os_net_wl_access_test.aln)

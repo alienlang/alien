@@ -1381,11 +1381,11 @@
      (car (cdr (car fields))))
     (t (sexp-str-field (cdr fields) key))))
 
-;; Parse strict 6-field `(ml-mobile-pin ...)` / `(pure-aln-gpu-sm90a-pin ...)` schema; rejects duplicates, unknowns, and dotted tails.
+;; Parse strict `(ml-mobile-pin ...)` / `(pure-aln-gpu-sm90a-pin ...)` schema: 6 required fields plus optional piece-sha256.
 (def- parse-mlm-fields ((fields any) (acc (map str any)))
   (cond
     ((null fields)
-     (if (and (fx= (len acc) 6) (has acc "lean-version") (has acc "prefix-sha256")
+     (if (and (fx= (len acc) (if (has acc "piece-sha256") 7 6)) (has acc "lean-version") (has acc "prefix-sha256")
               (has acc "lean-file") (has acc "vector-harness")
               (has acc "pinned-constants") (has acc "model-constants"))
        (cons 'ok acc)
@@ -1399,10 +1399,10 @@
            (cond
              ((not (or (equal k "lean-version") (equal k "prefix-sha256")
                        (equal k "lean-file") (equal k "vector-harness")
-                       (equal k "pinned-constants") (equal k "model-constants")))
+                       (equal k "pinned-constants") (equal k "model-constants") (equal k "piece-sha256")))
               (cons 'err (cat "ml-mobile-pin unknown field '" k "'")))
              ((has acc k) (cons 'err (cat "ml-mobile-pin duplicate field '" k "'")))
-             ((or (equal k "lean-version") (equal k "prefix-sha256")
+             ((or (equal k "lean-version") (equal k "prefix-sha256") (equal k "piece-sha256")
                   (equal k "lean-file") (equal k "vector-harness"))
               (if (and (fx= (length f) 2) (stringp (car (cdr f))))
                 (parse-mlm-fields (cdr fields) (put acc k (car (cdr f))))
@@ -1449,6 +1449,12 @@
               (cons 'err (cat "model-constants snippet missing from Lean file: " snip)))))
          (cons 'err "malformed entry in model-constants (expected (sym int \"snippet\"))"))))))
 
+;; Only the ml_mobile vector harness checks piece-sha256, so no other manifest may carry it.
+(def- mlm-piece-ok-p ((piece any) (vharn str)) -> bool
+  (or (null piece)
+      (and (equal vharn "bench/verify/ml_mobile/check-ml-mobile-vectors.aln")
+           (hex64-lower-p piece 0 (len piece)))))
+
 ;; Verify `(ml-mobile-pin ...)` manifest (toolchain, whole-file LF SHA-256, wired vector-harness, pinned/model constants).
 (def- verify-ml-mobile-pin ((root str) (root-rp str) (pins-rel str) (fields (list any)) (expect-lean (? str)) (req-lean bool) (fcache (map str any))) (!io !fs-ro !exec)
   (let ((pf (parse-mlm-fields fields (map))))
@@ -1460,12 +1466,15 @@
              (lfile (get fmap "lean-file"))
              (vharn (get fmap "vector-harness"))
              (pconsts (get fmap "pinned-constants"))
-             (mconsts (get fmap "model-constants")))
+             (mconsts (get fmap "model-constants"))
+             (piece (get-or fmap "piece-sha256" nil)))
         (cond
           ((fx= (len lver) 0) (vec 'err (cat pins-rel ": missing lean-version") fcache))
           ((not (hex64-lower-p psha 0 (len psha))) (vec 'err (cat pins-rel ": missing 64-hex prefix-sha256") fcache))
           ((fx= (len lfile) 0) (vec 'err (cat pins-rel ": missing lean-file") fcache))
           ((fx= (len vharn) 0) (vec 'err (cat pins-rel ": missing vector-harness") fcache))
+          ((not (mlm-piece-ok-p piece vharn))
+           (vec 'err (cat pins-rel ": invalid or unsupported piece-sha256") fcache))
           ((and (not (null expect-lean)) (not (equal lfile expect-lean)))
            (vec 'err (cat pins-rel ": lean-file '" lfile "' does not match expected '" expect-lean "'") fcache))
           (t
@@ -2767,6 +2776,16 @@
     (fx+ (fx+ f4 (run-dbm-r23-selftests droot lpfx cblk mblk prel lrel))
          (run-r25-allowlist-selftests tmp droot prel lrel))))
 
+;; Optional piece-sha256 is absent, or 64 lower hex under the ml_mobile harness.
+(def- run-mlm-piece-selftests () -> i64 !io
+  (let* ((h "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (v "bench/verify/ml_mobile/check-ml-mobile-vectors.aln")
+         (res (lambda (ok) (cons (if ok 'ok 'err) "mlm-piece-ok-p")))
+         (f0 (assert-selftest "ml piece-sha256 under the ml_mobile harness" (res (mlm-piece-ok-p h v)) t))
+         (f1 (fx+ f0 (assert-selftest "negative: short piece-sha256 rejected" (res (mlm-piece-ok-p (sub h 1 64) v)) nil))))
+    (fx+ f1 (assert-selftest "negative: piece-sha256 under another harness rejected"
+                             (res (mlm-piece-ok-p h "diff_check.aln")) nil))))
+
 ;; Run built-in positive and negative tamper unit tests in an isolated temp directory.
 (def- run-self-test () -> i64 (!io !fs !exec)
   (let ((tmp (sh/mktemp-dir "check_lean_pins_st")))
@@ -2838,10 +2857,11 @@
              (f10 (fx+ f9 (run-mk-var-selftests tmp)))
              (f11 (fx+ f10 (run-mk-r14-selftests tmp)))
              (f12 (fx+ f11 (run-dbm-pin-selftests tmp)))
+             (f13 (fx+ f12 (run-mlm-piece-selftests)))
              (_rm (sh/rm-rf tmp)))
-        (if (fx= f12 0)
-          (progn (print "[PASS] check-lean-pins --self-test: 137/137 checks passed") 0)
-          (progn (print-err (cat "[FAIL] check-lean-pins --self-test: " (str f12) " failure(s)")) 1))))))
+        (if (fx= f13 0)
+          (progn (print "[PASS] check-lean-pins --self-test: 140/140 checks passed") 0)
+          (progn (print-err (cat "[FAIL] check-lean-pins --self-test: " (str f13) " failure(s)")) 1))))))
 
 ;; Parse CLI arguments into #(root expect-lean all-p st-p req-lean help-p paths err-msg).
 (def- parse-cli ((args (list str)) (root (? str)) (exp-lean (? str)) (all-p bool) (st-p bool) (req-lean bool) (help-p bool) (paths (list str)))

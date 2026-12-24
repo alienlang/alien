@@ -1179,4 +1179,26 @@ theorem greedy_masked_nan_rejects (allow finite : Nat -> Bool) (n : Nat) :
       fun h => .intro (fun i hi hai => h i (by omega) hai) ?_
     cases hak : allow k <;> simp only [Bool.false_eq_true, reduceIte]; exact h k (by omega) hak
 
+/-- Section 7.8, after prefix alternatives have failed. In a nonempty whitespace run, families
+    1/2 prefer the last line break. Otherwise leave one scalar before nonspace unless family 3
+    splits there anyway (digit). Counts are scalars, not bytes. Stop categories: -1 EOF, 2 digit. -/
+def whitespaceEnd (family : Nat) (run : List Char) (stop : Int) : Nat :=
+  let tail := run.reverse.takeWhile fun c => c != '\n' && c != '\r'
+  if family != 3 && tail.length < run.length then run.length - tail.length
+  else if Or (stop = -1) (And (family = 3) (stop = 2)) then run.length
+  else max 1 (run.length - 1)
+
+/-- For arbitrarily long runs the cut makes progress without crossing the stop. Discarding more
+    than one scalar is possible only at the last line break, never in the single-digit family.
+    `mlm_view` compares the byte extent of this prefix with the shipped `ampk_view_piece`. -/
+theorem whitespace_cut_bounds (family : Nat) (run : List Char) (stop : Int) (h : 0 < run.length) :
+    let n := whitespaceEnd family run stop
+    And (0 < n) (And (n <= run.length)
+      (n + 1 < run.length -> And (Ne family 3)
+        (n + (run.reverse.takeWhile fun c => c != '\n' && c != '\r').length = run.length))) := by
+  simp only [whitespaceEnd, Bool.and_eq_true, bne_iff_ne, decide_eq_true_eq]
+  split
+  next => omega
+  next => split <;> omega
+
 end MlMobilePlanProofs

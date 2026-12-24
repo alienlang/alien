@@ -79,7 +79,8 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
     - `metal_e3_native.o`, `host_e3_native.o` and Apple `metal_apple_e3_native.o` from
       `lib/ml_mobile_{host,metal}_native.aln`.
     - `ampk_view_s.o` from `ext/ml_mobile/ampk_view_s.aln`: header padding, section table and META
-      (`ampk_view_meta`), tensor spans and storage (`ampk_view_tensors`), PLAN records (`ampk_view_plan`),
+      (`ampk_view_prefix`, `ampk_view_tail`), tokenizer piece boundaries (`ampk_view_piece`),
+      tensor spans and storage (`ampk_view_tensors`), PLAN records (`ampk_view_plan`),
       view geometry (`ampk_view_check`, `ampk_view_end`, `ampk_view_hit`), MEMPLAN buffer placement and
       role bindings (`ampk_view_memory`), and per-thread scratch and region limits (`ampk_view_scratch`).
 - **ISA flags & dispatch:** exact per-unit `-march` flags; runtime gating via `getauxval(AT_HWCAP/2)` (Linux/Android) and `sysctl` (Apple); Android linked with `-Wl,-z,max-page-size=16384` ([multi-target guide](../../multi-target.md#2-object-emission-library-mode--host-link-flags)).
@@ -90,7 +91,9 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
   - Steps 5-10 reserve the 64 KiB-aligned slab, single-cursor read + full validation (canonical views, tight buffers/region, kind sets) + zero-fill regions 2-4, copy or `mmap` `WEIGHTS`, spawn `eff_threads` OS-guarded stacks, init Metal if admitted, and retain `B` in the ledger until `ampk_close`.
 - **Hot-interval zero-alloc & threads:** zero `malloc`/`mmap`/thread/`memory.grow` between `ampk_open` and `ampk_close` (audited via interposition, `strace`, and single-`memory.grow` Wasm decode); sense-reversing spin+futex/condvar pool with `cpufreq` big-core pinning (Android) or user-interactive QoS (Apple).
 - **Sampler (`ampk_sample.c`, oracle `ref_sample.aln`):** deterministic binary64 pipeline (repetition penalty -> greedy if `temp == 0` -> descending sort + `top_k` -> max-shifted `exp` softmax -> `top_p` -> `min_p` -> Philox-4x32-10 draw) entirely inside `SAMPLER_SCRATCH`.
-- **Tokenizer (`ampk_tok.c`):** family-specific byte-level BPE scanners (Llama 3, Qwen2/3 NFC, SmolLM2, Whisper decode-only) over package-embedded Unicode tables, binary-searched `(left, right)` merges, special-token trie (`<= 1,024` specials), bounded heap in `TOKENIZER_SCRATCH`.
+- **Tokenizer (`ampk_view_piece`, `ampk_tok.c`):** Typed Alien-S selects piece boundaries for Llama 3, Qwen2/3,
+  and SmolLM2 over package-embedded Unicode ranges. C handles binary-searched `(left, right)` merges, the
+  special-token trie (`<= 1,024` specials), and the bounded heap in `TOKENIZER_SCRATCH`. Whisper is decode-only.
 - **Wasm32 host interface:** two-stage async open (`ampk_wasm_open_{begin,write,finish,abort}`, `8 MiB` staging buffer, single `memory.grow`, linear memory reused across opens; separate SIMD128 & relaxed-SIMD `.wasm` modules). `lib/ml_mobile/rt.aln` exposes fixnum-handle `!ffi` bindings with zero Alien-heap per-token allocation.
 - **Footprint budget:** profiles `text`, `speech`, `vision`, `full` strictly `< 200,000 B` across Apple (`-dead_strip` segment delta), Android/Linux (stripped `.so` + JNI), browser (`.wasm` + minified JS), and WASI.
 

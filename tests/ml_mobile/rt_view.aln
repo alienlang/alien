@@ -4,6 +4,8 @@
 (import ml_mobile.ampk_check :as ac)
 (import ml_mobile.ampk_format :as af)
 (import ml_mobile.ampk_plan_ops_check :as po)
+(import ml_mobile.ref_tok :as rt)
+(import ml_mobile.tok_unicode :as tu)
 
 (extern-c alloc "malloc" ((n u64)) -> c-ptr)
 (extern-c release "free" ((p c-ptr)) -> void)
@@ -20,6 +22,49 @@
 
 ;; Validate the Appendix A.7 tail using the same leaf as native and Wasm staged open.
 (extern-c tail-check "ampk_view_tail" ((p c-ptr) (n i64) (vocab i64) (kind i64)) -> i64)
+
+;; Family 1/2/3 literal piece lengths in bytes, before BPE merges can hide a wrong boundary.
+(extern-c piece "ampk_view_piece" ((s c-ptr) (n i64) (r c-ptr) (bytes i64) (family i64)) -> i64)
+
+;; Compare every cut, including suffixes following invalid UTF-8. Each match proves forward progress.
+(def- cuts ((p int) (n i64) (r int) (bytes i64) (family i64) (pieces (list str))) -> bool !ffi
+  (if (null pieces) (fx= n 0)
+    (let ((k (piece p n r bytes family)))
+      (and (fx> k 0) (fx= k (len (car pieces)))
+           (cuts (ffi-ptr-add p k) (fx- n k) r bytes family (cdr pieces))))))
+
+;; The separate trace mode emits the first cut for direct comparison with the proved whitespace evaluator.
+(def- check-pieces ((p int) (r int) (bytes i64) (xs (list str)) (trace bool)) -> bool (!ffi !io)
+  (if (null xs) t
+    (let* ((s (car xs)) (n (len s)))
+      (if (fx> n 256) (error "piece fixture too large") nil)
+      (ffi-write-bytes p n s)
+      (and (loop-family p r bytes s trace 1) (check-pieces p r bytes (cdr xs) trace)))))
+
+;; Use the independent pure pre-tokenizer on the identical Unicode table, including in trace mode.
+(def- loop-family ((p int) (r int) (bytes i64) (s str) (trace bool) (f i64)) -> bool (!ffi !io)
+  (if (fx> f 3) t
+    (let ((ref (rt/init-reftok f nil nil (tu/unicode-ranges-vec) (tu/unicode-range-count))))
+      (if trace (print (str (piece p (len s) r bytes f))) nil)
+      (and (cuts p (len s) r bytes f (rt/ref-pretokenize ref s)) (loop-family p r bytes s trace (fx+ f 1))))))
+
+;; Use unaligned ranges and exercise each prefix, digit and whitespace transition.
+(def- piece-limits ((args (list str))) -> bool (!ffi !io)
+  (let* ((ranges (tu/unicode-ranges-bytes)) (n (len ranges)) (raw (alloc (fx+ n 257)))
+         (xs (if args args
+               (list "'REa 'llb 's! 'M! 'd! 'Ve! 't!" (fixture-bytes "27c5bf7a" 0 "")
+                     "  abc1234!!\r\n" (fixture-bytes "21c3a9e7958c" 0 "") "\nabc" "1abc"
+                     "  9" "\n  !" "  \r  " "  !" "  " " !" "  abc"
+                     (cat (fixture-bytes "f09f9880" 0 "") "abc")
+                     (fixture-bytes "20d9a1d9a2d9a3d9a4" 0 "")
+                     (fixture-bytes "61e38182e38181" 0 "")
+                     (cat (bytes-byte 255) "a" (bytes-byte 224) "abc")))))
+    (if (= raw 0) (error "piece oracle allocation failed") nil)
+    (let ((r (ffi-ptr-add raw 257)))
+      (ffi-write-bytes r n ranges)
+      (let ((ok (check-pieces raw r n xs (pairp args))))
+        (release raw)
+        ok))))
 
 ;; Compare the leaf and the packer on unaligned tails, including exact error order.
 (def- tail-case ((p int) (body str) (vocab i64) (kind i64) (want i64)) -> bool !ffi
@@ -273,6 +318,10 @@
 
 ;; A mutant counts only when the linked executable explicitly reports a mismatch, not on a trap.
 (def xa-cli-main () -> i64 (!ffi !io)
-  (if (and (tail-limits) (scratch-limits) (memory-limits) (limits) (records) (fuzz 100000 13849))
-    (progn (print "view oracle passed") 0)
-    (progn (print "view oracle mismatch") 1)))
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((not (piece-limits args)) (print "view oracle mismatch") 1)
+      (args 0)
+      ((and (tail-limits) (scratch-limits) (memory-limits) (limits) (records) (fuzz 100000 13849))
+       (print "view oracle passed") 0)
+      (t (print "view oracle mismatch") 1))))

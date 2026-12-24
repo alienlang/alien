@@ -125,8 +125,8 @@
 ;; Run positive, tamper, and Round-2..7 C/Lean adversarial CLI tests on check-lean-pins.aln.
 (def- test-check-lean-pins ((root str)) -> i64 (!io !fs !exec)
   (let* ((has-lean (not (null (sh/find-lean))))
-         (f0 (check-cmd "check-lean-pins --self-test passes (137/137)"
-               (run-aln root root "bench/verify/check-lean-pins.aln" (list "--self-test")) 0 "137/137"))
+         (f0 (check-cmd "check-lean-pins --self-test passes (140/140)"
+               (run-aln root root "bench/verify/check-lean-pins.aln" (list "--self-test")) 0 "140/140"))
          (f1 (fx+ f0 (if has-lean
                        (check-cmd "check-lean-pins --all --require-lean passes on all 8 repo .pins (db_mobile + ml_mobile + os + touch + Wave 7/8)"
                          (run-aln root root "bench/verify/check-lean-pins.aln" (list "--all" "--require-lean")) 0 "AlienOSModel.pins")
