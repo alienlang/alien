@@ -68,7 +68,7 @@ else
   fi
 fi
 
-WORK_DIR="$(mktemp -d /tmp/conc_bench_XXXXXX)"
+WORK_DIR="$(mktemp -d -t conc_bench_XXXXXX)"
 
 # List a root PID and all its live descendant PIDs (handles both single-process and cluster servers).
 proc_tree_pids() {
