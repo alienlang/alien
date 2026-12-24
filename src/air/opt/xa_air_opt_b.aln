@@ -102,9 +102,12 @@
            (if changed acc (xa-air-opt-dce-copy-suffix iv (fx+ i 1) (fx- (vec-len iv) 1) nil)) t bctx))
         (t
          (let* ((iargs (vec-ref ins 3)) (ifs (vec-ref ins 4)) (nacc (if changed (cons ins acc) nil))
-                (fwl (if (or (null ifs) (and (null (cdr ifs)) (not (pairp (car ifs))))) nil (xa-air-opt-dce-facts-wl ifs nil))))
+                (fwl0 (if (or (null ifs) (and (null (cdr ifs)) (not (pairp (car ifs))))) nil (xa-air-opt-dce-facts-wl ifs nil)))
+                (fwl (if (or (null dsts) (and (null (cdr dsts)) (null (cddr (car dsts))))) fwl0 (xa-air-opt-dce-pfacts-wl dsts fwl0))))
            (cond
-             ((not (null fwl)) (xa-air-opt-dce-mark-wl (xa-rev-prepend fwl iargs) bits live iv (fx- i 1) nacc changed bctx))
+             ((not (null fwl))
+              (if (or changed (not (null (vec-ref bctx 2)))) 'retry
+                (xa-air-opt-dce-mark-wl (xa-rev-prepend fwl iargs) bits live iv (fx- i 1) nacc changed bctx)))
              ((null iargs) (xa-air-opt-dce-blk-insts iv (fx- i 1) bits live nacc changed bctx))
              (t
               (let* ((a0 (car iargs)) (r1 (cdr iargs)) (t0 (if (pairp a0) (car a0) nil)))
@@ -174,10 +177,12 @@
        (xa-air-opt-dce-blk-insts iv (fx- i 1) bits live
          (if changed acc (xa-air-opt-dce-copy-suffix iv (fx+ i 1) (fx- (vec-len iv) 1) nil)) t bctx))
       (t
-       (let* (((ins vec) (vec-ref iv i)) (iargs (vec-ref ins 3)) (ifs (vec-ref ins 4))
+       (let* (((ins vec) (vec-ref iv i)) (dsts (vec-ref ins 1)) (iargs (vec-ref ins 3)) (ifs (vec-ref ins 4))
               (nacc (if changed (cons ins acc) nil))
-              (fwl (if (or (null ifs) (and (null (cdr ifs)) (not (pairp (car ifs))))) nil (xa-air-opt-dce-facts-wl ifs nil))))
-         (xa-air-opt-dce-mark-wl (if (null fwl) iargs (xa-rev-prepend fwl iargs)) bits live iv (fx- i 1) nacc changed bctx))))))
+              (fwl0 (if (or (null ifs) (and (null (cdr ifs)) (not (pairp (car ifs))))) nil (xa-air-opt-dce-facts-wl ifs nil)))
+              (fwl (if (null dsts) fwl0 (xa-air-opt-dce-pfacts-wl dsts fwl0))))
+         (if (and (not (null fwl)) (or changed (not (null (vec-ref bctx 2))))) 'retry
+           (xa-air-opt-dce-mark-wl (if (null fwl) iargs (xa-rev-prepend fwl iargs)) bits live iv (fx- i 1) nacc changed bctx)))))))
 
 ;; Operand worklist marker for reverse-RPO DCE, tail-returning directly to `xa-air-opt-dce-blk-insts`.
 (def- xa-air-opt-dce-mark-wl (wl (bits !i64-vec) (live !map) (iv vec) (i i64) acc changed (bctx vec))
@@ -199,7 +204,9 @@
              (let ((args (car (cddr (if (eq tag 'blk-ref) op (car (cddr op)))))))
                (xa-air-opt-dce-mark-wl (cond ((null rem) args) ((null args) rem) (t (xa-rev-prepend args rem))) bits live iv i acc changed bctx)))
             ((eq tag 'imm-fact)
-             (xa-air-opt-dce-mark-wl (xa-air-opt-fact-peers-wl (cadr op) rem) bits live iv i acc changed bctx))
+             (let ((pwl (xa-air-opt-fact-peers-wl (cadr op) rem)))
+               (if (and (not (eq pwl rem)) (or changed (not (null (vec-ref bctx 2))))) 'retry
+                 (xa-air-opt-dce-mark-wl pwl bits live iv i acc changed bctx))))
             (t (xa-air-opt-dce-mark-wl rem bits live iv i acc changed bctx))))))))
 
 ;; Finish one block in reverse-RPO DCE and advance to the next block in `todo`.
@@ -215,17 +222,20 @@
              (twl (if (null term) nil (vec-ref term 2)))
              (wl0 (if (null bps) twl (xa-air-opt-dce-pfacts-wl bps twl)))
              (nbctx (vec blocks (cdr todo) next-edits next-b)))
-        (xa-air-opt-dce-mark-wl wl0 bits live next-insts (fx- (vec-len next-insts) 1) nil nil nbctx)))))
+        (if (and (not (eq wl0 twl)) (not (null next-edits))) 'retry
+          (xa-air-opt-dce-mark-wl wl0 bits live next-insts (fx- (vec-len next-insts) 1) nil nil nbctx))))))
 
-;; Start the reverse SSA sweep with a 512/1024-word zero-GC `!i64-vec` bitset (0 words under Stage-0 -> pure `!map`, zero `i64-vec-set` cloning).
+;; Start the reverse SSA sweep with a 512/1024-word zero-GC `!i64-vec` bitset (0 words under Stage-0 -> pure `!map`),
+;; falling back to exact use-count DCE if a fact peer appears after an earlier deletion (forward reference).
 (def- xa-air-opt-dce-live-blks (rev-rpo (blocks vec))
-  (let ((nw
+  (let* ((nw
           (cond
             ((xa-stage0-p) 0)
             ((and (fx<= (vec-len blocks) 8) (xa-dense-alloc-ok-p 512)) 512)
             ((xa-dense-alloc-ok-p 1024) 1024)
-            (t 0))))
-    (xa-air-opt-dce-blk-done (i64-vec-make nw 0) (map) nil nil (vec blocks rev-rpo nil -1))))
+            (t 0)))
+         (r (xa-air-opt-dce-blk-done (i64-vec-make nw 0) (map) nil nil (vec blocks rev-rpo nil -1))))
+    (if (pairp r) r (xa-air-opt-dce-rpo-loop blocks rev-rpo 1 nil))))
 ;; DCE after unreachable pruning. Keep use-count semantics on exceptional CFGs, or if no full RPO is available.
 (def xa-air-opt-dce-after-prune (pr exceptional)
   (let* ((blocks (nth 0 pr)) (nb (vec-len blocks)) (rpo (nth 3 pr))) (cond

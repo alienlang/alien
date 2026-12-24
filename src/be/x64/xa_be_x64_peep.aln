@@ -1628,15 +1628,16 @@
      (xa-be-x64-pp-skip-unref (cdr xs) ref-m))
     (t xs)))
 
-;; R2 post-liveness micro-peepholes: returns `(cons rev-emitted rest)` or nil.
-;; Rules (15)-(16) strictly require full 128-bit `op 97` (`movupd-xm` load) and `op 152` (`movapd` move) for EVERY matched
-;; copy, preserving exact IEEE-754 operand order and 128-bit exit states.
-;; Rule (14) is restricted strictly to scalar `op 94` (`movsd`, never `152` `movapd`) so upper 64-bit lanes are never disturbed.
-;; `no-mv-ret-p` ONLY marks `rcx/r8` dead at `ret` inside `xa-be-x64-pp-r2-dead-wl` (`rax` and `rdx` stay live at `ret`);
-;; legacy helpers (`dead-at-lbl-p` / `overwrites-soon-sr-p`) always receive `nil`.
+;;; R2 post-liveness micro-peepholes: returns `(cons rev-emitted rest)` or nil.
+;;; Rules (15)-(16) strictly require full 128-bit `op 97` (`movupd-xm` load) and `op 152` (`movapd` move) for EVERY matched
+;;; copy, preserving exact IEEE-754 operand order and 128-bit exit states.
+;;; Rule (14) is restricted strictly to scalar `op 94` (`movsd`, never `152` `movapd`) so upper 64-bit lanes are never disturbed.
+;;; `no-mv-ret-p` ONLY marks `rcx/r8` dead at `ret` inside `xa-be-x64-pp-r2-dead-wl` (`rax` and `rdx` stay live at `ret`);
+;;; legacy helpers (`dead-at-lbl-p` / `overwrites-soon-sr-p`) always receive `nil`.
+;;; Scan `fl` bits: 1=non-entry local lbl, 2=cmov(76), 4=bt(263), 8=jcc+[lbl]+jmp, 16=mov-rr(non-sp/bp), 32=dm120 ops(120/135/140/145),
+;;; 64=local jmp(7/8), 128=jmp-r(60), 256=local call(9), 512=call-r(59), 1024=local lbl addr(15/16/47).
+
 ;; Single-pass `!map` R2 metadata collector: builds `(list lt-m ref-m-or-nil st32-m-or-has-vol lpos-m fl ind-p bk-m)` in one IR walk.
-;; `fl` bits: 1=non-entry local lbl, 2=cmov(76), 4=bt(263), 8=jcc+jmp, 16=mov-rr(non-sp/bp), 32=dm120 ops(120/135/140/145),
-;; 64=local jmp(7/8), 128=jmp-r(60), 256=local call(9), 512=call-r(59), 1024=local lbl addr(15/16/47).
 (def xa-be-x64-pp-r2-scan (xs (i i64) unref-ok-p has-vol-p (lt !map) (rf !map) (st !map) (pm !map) (bk !map) ind-p (fl i64))
   (if (null xs)
     (list lt (if (or (not unref-ok-p) ind-p) nil rf) (if has-vol-p 'has-vol st) pm fl ind-p bk)
@@ -1652,7 +1653,8 @@
            (xa-be-x64-pp-r2-scan r1 i1 unref-ok-p has-vol-p lt rf st pm bk ind-p
              (if (and (not (fx= d s)) (not (fx= d 4)) (not (fx= d 5)) (not (fx= s 4)) (not (fx= s 5))) (fxor fl 16) fl))))
         ((5 6)
-         (let* ((t1 (nth 2 ins)) (ib (if (and (pairp r1) (or (fx= (car (car r1)) 7) (fx= (car (car r1)) 8))) 8 0))
+         (let* ((t1 (nth 2 ins)) (rj (if (and (pairp r1) (fx= (car (car r1)) 0)) (cdr r1) r1))
+                (ib (if (and (pairp rj) (or (fx= (car (car rj)) 7) (fx= (car (car rj)) 8))) 8 0))
                 (jb (if (xa-be-x64-peep-local-lbl-p t1) 2048 0))
                 (bk-p (has pm t1)))
            (xa-be-x64-pp-r2-scan r1 i1 unref-ok-p has-vol-p lt (if (and unref-ok-p (not ind-p)) (put rf t1 t) rf) st pm

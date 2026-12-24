@@ -24,7 +24,7 @@
            (cn (if (or rt direct (and policy (equal op "h.const"))) (xa-air-v-callee-name (xa-air-inst-args ins)) nil))
            (k (if rt (xa-air-pwf-rt-kind cn) nil))
            (fb1 (cond ((or (fx< fb 0) (null k)) fb) ((eq k 'strbuf) (fx+ fb 1)) (t -1)))
-           (p (if (and policy (xa-air-nf32-op-ok-p op cn (xa-air-inst-attrs ins) policy)) policy nil)))
+           (p (if (and policy (xa-air-nf32-op-ok-p op (xa-air-inst-args ins) cn (xa-air-inst-attrs ins) policy)) policy nil)))
       (xa-air-pwf-ptw-scan-insts insts (fx+ i 1) n fb1 (if (and direct (stringp cn)) (cons cn cs) cs) p))))
 ;; Scan AIR-H blocks `b..nb-1` for packed-vector/strbuf FBIP writes and direct/tailcall/closure targets.
 (def- xa-air-pwf-ptw-scan-blks (blks b nb fb cs policy)
@@ -35,7 +35,7 @@
            (direct (xa-air-v-call-op-p op)) (p (nth 2 ir))
            (cn (if (or direct (equal op "tailcall.rt")) (xa-air-v-callee-name (xa-air-term-args term)) nil))
            (p1 (if (and p term (xa-air-nf32-attrs-ok-p (xa-air-blk-attrs blk) p)
-                        (xa-air-nf32-op-ok-p op cn (xa-air-term-attrs term) p)) p nil)))
+                        (xa-air-nf32-op-ok-p op (xa-air-term-args term) cn (xa-air-term-attrs term) p)) p nil)))
       (xa-air-pwf-ptw-scan-blks blks (fx+ b 1) nb (car ir)
         (if (and direct (stringp cn)) (cons cn (cadr ir)) (cadr ir)) p1))))
 ;; Record `caller` in the reverse-call adjacency map `rev` for each callee in `cs`.

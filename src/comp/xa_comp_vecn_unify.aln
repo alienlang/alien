@@ -2899,14 +2899,11 @@
                (m1 (if (and (pairp a1) (eq (car a1) 'imm-fact))
                      (xa-air-mark-peer-facts (list (cadr a1)) m) m)))
           (xa-air-mark-refine-frefs insts (fx+ i 1) n m1))))))
-;; Push `(list 'var peer)` entries for `(len-of ...)` facts in `fs` onto worklist `wl`.
+;; Push `(list 'var peer)` entries for `(len-of ...)` and `(len-lin ...)` facts in `fs` onto worklist `wl`.
 (def xa-air-opt-dce-facts-wl (fs wl)
   (if (null fs) wl
-    (let ((f (car fs)))
-      (xa-air-opt-dce-facts-wl (cdr fs)
-        (if (and (pairp f) (equal (car f) "len-of") (pairp (cdr f)) (stringp (cadr f)))
-          (cons (list 'var (cadr f)) wl) wl)))))
-;; Push `(list 'var peer)` entries for block-parameter `(len-of ...)` facts in `ps` onto worklist `wl`.
+    (xa-air-opt-dce-facts-wl (cdr fs) (xa-air-opt-fact-peers-wl (car fs) wl))))
+;; Push `(list 'var peer)` entries for param or destination `(len-of ...)` / `(len-lin ...)` facts in `ps` onto `wl`.
 (def xa-air-opt-dce-pfacts-wl (ps wl)
   (if (null ps) wl
     (let ((t2 (cddr (car ps))))
@@ -2915,15 +2912,12 @@
           (let ((fs (car t2)))
             (if (and (null (cdr fs)) (not (pairp (car fs)))) wl (xa-air-opt-dce-facts-wl fs wl)))
           wl)))))
-;; Increment unique `!map` `uses-m` for each `(len-of ...)` peer ref in fact list `fs`.
+;; Increment unique `!map` `uses-m` for each `(len-of ...)` or `(len-lin ...)` peer ref in fact list `fs`.
 (def- xa-air-opt-dce-inc-facts (fs (uses-m !map)) -> !map
   (if (null fs) uses-m
-    (let ((f (car fs)))
-      (xa-air-opt-dce-inc-facts (cdr fs)
-        (if (and (pairp f) (equal (car f) "len-of") (pairp (cdr f)) (stringp (cadr f)))
-          (let* ((v (cadr f)) (c0 (get uses-m v))) (put uses-m v (if (null c0) 1 (fx+ c0 1))))
-          uses-m)))))
-;; Increment unique `!map` `uses-m` for each `(len-of ...)` peer ref in block-parameter facts `ps`.
+    (let ((pwl (xa-air-opt-fact-peers-wl (car fs) nil)))
+      (xa-air-opt-dce-inc-facts (cdr fs) (if (null pwl) uses-m (xa-air-opt-count-uses-ops-u pwl uses-m))))))
+;; Increment unique `!map` `uses-m` for each `(len-of ...)` or `(len-lin ...)` peer ref in param/dst facts `ps`.
 (def- xa-air-opt-dce-inc-pfacts (ps (uses-m !map)) -> !map
   (if (null ps) uses-m
     (let ((t2 (cddr (car ps))))
@@ -2933,34 +2927,38 @@
             (if (and (null (cdr fs)) (not (pairp (car fs)))) uses-m (xa-air-opt-dce-inc-facts fs uses-m)))
           uses-m)))))
 ;; Single-pass `!map` fallback-DCE use counter: counts instruction/terminator operands plus persistent
-;; block-parameter and removable instruction `(len-of ...)` peer refs into `uses-m`.
+;; block-parameter and removable instruction/destination `(len-of ...)` / `(len-lin ...)` peer refs into `uses-m`.
 (def xa-air-opt-dce-count-uses-u ((blocks vec) (b i64) (nb i64) (insts vec) (i i64) (ni i64) (uses-m !map)) -> !map
   (cond
     ((fx< i ni)
-     (let* (((ins vec) (vec-ref insts i)) (fs (vec-ref ins 4))
-            ((u1 !map) (xa-air-opt-count-uses-ops-u (vec-ref ins 3) uses-m)))
+     (let* (((ins vec) (vec-ref insts i)) (ds (vec-ref ins 1)) (fs (vec-ref ins 4))
+            ((u1 !map) (xa-air-opt-count-uses-ops-u (vec-ref ins 3) uses-m))
+            ((u2 !map) (if (or (null ds) (and (null (cdr ds)) (null (cddr (car ds))))) u1 (xa-air-opt-dce-inc-pfacts ds u1))))
        (xa-air-opt-dce-count-uses-u blocks b nb insts (fx+ i 1) ni
-         (if (or (null fs) (and (null (cdr fs)) (not (pairp (car fs))))) u1 (xa-air-opt-dce-inc-facts fs u1)))))
+         (if (or (null fs) (and (null (cdr fs)) (not (pairp (car fs))))) u2 (xa-air-opt-dce-inc-facts fs u2)))))
     ((fx>= b nb) uses-m)
     (t (let* (((blk vec) (vec-ref blocks b)) (bps (vec-ref blk 3)) ((is vec) (vec-ref blk 4)) (tm (vec-ref blk 5))
               ((u0 !map) (if (null bps) uses-m (xa-air-opt-dce-inc-pfacts bps uses-m)))
               ((u1 !map) (if (null tm) u0 (xa-air-opt-count-uses-ops-u (vec-ref tm 2) u0))))
          (xa-air-opt-dce-count-uses-u blocks (fx+ b 1) nb is 0 (vec-len is) u1)))))
-;; Decrement `uses-m` for each `(len-of ...)` peer ref in dropped instruction fact list `fs`.
+;; Decrement `uses-m` for each `(len-of ...)` or `(len-lin ...)` peer ref in dropped fact list `fs`.
 (def- xa-air-opt-dce-dec-facts (fs (uses-m xa-air-opt-use-map)) -> xa-air-opt-use-map
-  (if (null fs)
-    uses-m
-    (let ((f (car fs)))
-      (xa-air-opt-dce-dec-facts (cdr fs)
-        (if (and (pairp f) (equal (car f) "len-of") (pairp (cdr f)) (stringp (cadr f)))
-          (let* ((v (cadr f))
-                 (c (get uses-m v)))
-            (cond
-              ((null c) uses-m)
-              ((fx<= c 1) (del uses-m v))
-              (t (put uses-m v (fx- c 1)))))
+  (if (null fs) uses-m
+    (let ((pwl (xa-air-opt-fact-peers-wl (car fs) nil)))
+      (xa-air-opt-dce-dec-facts (cdr fs) (if (null pwl) uses-m (xa-air-opt-dec-uses-ops pwl uses-m))))))
+;; Decrement `uses-m` for each `(len-of ...)` or `(len-lin ...)` peer ref in dropped destination facts `ps`.
+(def- xa-air-opt-dce-dec-pfacts (ps (uses-m xa-air-opt-use-map)) -> xa-air-opt-use-map
+  (if (null ps) uses-m
+    (let ((t2 (cddr (car ps))))
+      (xa-air-opt-dce-dec-pfacts (cdr ps)
+        (if (and (pairp t2) (pairp (car t2)))
+          (let ((fs (car t2)))
+            (if (and (null (cdr fs)) (not (pairp (car fs)))) uses-m (xa-air-opt-dce-dec-facts fs uses-m)))
           uses-m)))))
-;; Decrement `uses-m` for a dropped instruction's operands and `(len-of ...)` instruction facts.
+;; Decrement `uses-m` for a dropped instruction's operands, destination facts, and instruction facts.
 (def xa-air-opt-dce-dec-inst (ins (uses-m xa-air-opt-use-map)) -> xa-air-opt-use-map
-  (let ((u1 (xa-air-opt-dec-uses-ops (xa-air-inst-args ins) uses-m)) (fs (xa-air-inst-facts ins)))
-    (if (or (null fs) (and (null (cdr fs)) (not (pairp (car fs))))) u1 (xa-air-opt-dce-dec-facts fs u1))))
+  (let* ((u1 (xa-air-opt-dec-uses-ops (xa-air-inst-args ins) uses-m))
+         (ds (xa-air-inst-dsts ins))
+         (u2 (if (or (null ds) (and (null (cdr ds)) (null (cddr (car ds))))) u1 (xa-air-opt-dce-dec-pfacts ds u1)))
+         (fs (xa-air-inst-facts ins)))
+    (if (or (null fs) (and (null (cdr fs)) (not (pairp (car fs))))) u2 (xa-air-opt-dce-dec-facts fs u2))))

@@ -929,16 +929,24 @@
          (diag (cat "res=" (cat (str r-res) (cat " be=" (cat (str r-be) (cat " ee=" (cat (str r-ee) (cat " tr=" (cat (str r-tr) (cat " ok=" (str r-ok))))))))))))
     (ck400 ok "Wasm32 decoder negative checks: rejects reserved 0xfd 0xa2, block+else, double-else, trailing byte; accepts if+else" diag)))
 
-;; Decode all Code bodies matching `needle`, returning `(list n-found all-ok nfd nbm)`.
-(def- wasm-fn-simd-counts ((s str) codes (fid i64) nm (needle str) (nf i64) (ok bool) (nfd i64) (nbm i64)) -> (list any)
+;; Decode all Code bodies whose name contains `needle`, or equals it when `exact`: `(list n-found all-ok nfd nbm)`.
+(def- wasm-fn-simd-counts ((s str) codes (fid i64) nm (needle str) (exact bool) (nf i64) (ok bool) (nfd i64) (nbm i64)) -> (list any)
   (if (null codes) (list nf ok nfd nbm)
     (let* ((sp (car codes))
            (fnm (if (has nm fid) (get nm fid) "")))
-      (if (s/contains fnm needle)
+      (if (if exact (equal fnm needle) (s/contains fnm needle))
         (let ((r (wasm-decode-body-simd s (car sp) (cdr sp))))
-          (wasm-fn-simd-counts s (cdr codes) (fx+ fid 1) nm needle (fx+ nf 1) (and ok (nth 0 r))
+          (wasm-fn-simd-counts s (cdr codes) (fx+ fid 1) nm needle exact (fx+ nf 1) (and ok (nth 0 r))
                                (fx+ nfd (nth 1 r)) (fx+ nbm (nth 2 r))))
-        (wasm-fn-simd-counts s (cdr codes) (fx+ fid 1) nm needle nf ok nfd nbm)))))
+        (wasm-fn-simd-counts s (cdr codes) (fx+ fid 1) nm needle exact nf ok nfd nbm)))))
+
+;; Count like `wasm-fn-simd-counts`, but when no body has `needle` left in its name, it was inlined: then count in the
+;; one body named exactly `caller`, never in one whose name merely contains it.
+(def- wasm-inl-simd-counts ((s str) codes (fid i64) nm (needle str) (caller str)) -> (list any)
+  (let ((r (wasm-fn-simd-counts s codes fid nm needle nil 0 t 0 0)))
+    (if (fx> (nth 0 r) 0) r
+      (let ((c (wasm-fn-simd-counts s codes fid nm caller t 0 t 0 0)))
+        (if (fx= (nth 0 c) 1) c (list 0 nil 0 0))))))
 
 ;; Verify Wasm32 `--opt-notes` (0 fallbacks), -O1/-O2 fn presence + exact bytecode decode, and `i32x4.bitmask` (-O2 > 0, -O1 == 0).
 (def- check-wasm-simd-retention ((w1path str) (w2path str) (on-json str)) -> i64 (!io !fs-ro)
@@ -948,10 +956,10 @@
          (env1 (wb/wasm-envelope-valid? raw1 nil))
          (ws2 (if env2 (wasm-walk-secs raw2 8 (len raw2) 0 nil (map)) (list 0 nil (map))))
          (ws1 (if env1 (wasm-walk-secs raw1 8 (len raw1) 0 nil (map)) (list 0 nil (map))))
-         (c1 (wasm-fn-simd-counts raw2 (nth 1 ws2) (nth 0 ws2) (nth 2 ws2) "mask1-slab" 0 t 0 0))
-         (c4 (wasm-fn-simd-counts raw2 (nth 1 ws2) (nth 0 ws2) (nth 2 ws2) "mask4-slab" 0 t 0 0))
-         (b1 (wasm-fn-simd-counts raw1 (nth 1 ws1) (nth 0 ws1) (nth 2 ws1) "mask1-slab" 0 t 0 0))
-         (b4 (wasm-fn-simd-counts raw1 (nth 1 ws1) (nth 0 ws1) (nth 2 ws1) "mask4-slab" 0 t 0 0))
+         (c1 (wasm-inl-simd-counts raw2 (nth 1 ws2) (nth 0 ws2) (nth 2 ws2) "mask1-slab" "run-len"))
+         (c4 (wasm-fn-simd-counts raw2 (nth 1 ws2) (nth 0 ws2) (nth 2 ws2) "mask4-slab" nil 0 t 0 0))
+         (b1 (wasm-fn-simd-counts raw1 (nth 1 ws1) (nth 0 ws1) (nth 2 ws1) "mask1-slab" nil 0 t 0 0))
+         (b4 (wasm-fn-simd-counts raw1 (nth 1 ws1) (nth 0 ws1) (nth 2 ws1) "mask4-slab" nil 0 t 0 0))
          (on-ok (and (s/contains on-json "\"target_bailout_count\":0")
                      (s/contains on-json "\"by_pass\":{}")
                      (fx>= (count-substr-from on-json "\"site\":\"body_0_lf0_vec0\"" 0 0) 2)

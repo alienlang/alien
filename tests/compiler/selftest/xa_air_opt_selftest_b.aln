@@ -2978,7 +2978,7 @@
              (m (xa-air-mk-mod "nf" nil (xa-air-l-fix-effects-opts fs1 nil) nil)))
         (and (equal (cadr (car (xa-air-fn-params f))) ty) (equal (xa-air-fn-rets f) (list ty)) (equal (xa-air-v-val-type "r" (xa-air-fn-valtbl u)) ty)
              (equal (xa-air-v-val-type "p" (xa-air-fn-valtbl u)) ty)
-             (eq (has (xa-air-fn-valtbl u) "s") (not want)) (eq input (xa-air-opt-narrow-f32 input bad ctx))
+             (eq (has (xa-air-fn-valtbl u) "s") (not want)) (xa-air-nf-st-wide-p input (xa-air-opt-narrow-f32 input bad ctx))
              (null (xa-air-w13b-verify-abi-mod m)) (car (xa-air-verify-mod m)))))))
 
 ;; Positive and negative controls differ by just one edge, proof, target, or consumer.
