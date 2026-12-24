@@ -79,12 +79,12 @@
   (def- finite-p ((x f64)) -> bool
     (f64= (f64- x x) 0.0))
 
-  ;; Scalar tail for 2-accumulator dot product over a[ao+i..ao+len) and b[bo+i..bo+len).
+  ;; Ordered scalar tail for flat-dot2 and flat-dot8 over a[ao+i..ao+len) and b[bo+i..bo+len).
   (def- flat-dot-tail ((a &f64-vec) (ao i64) (b &f64-vec) (bo i64) (i i64) (len i64) (acc f64)) -> f64
     (if (fx>= i len) acc
       (flat-dot-tail a ao b bo (fx+ i 1) len (f64+ acc (f64* (f64-vec-ref a (fx+ ao i)) (f64-vec-ref b (fx+ bo i)))))))
 
-  ;; Mode-A 2-accumulator vectorized dot product (unrolled 2x = 4 lanes/iter, zero per-op FMA flag branch).
+  ;; Mode-A 2-accumulator dot product preserved as cold-path overflow-recovery fallback for flat-dot8.
   (def- flat-dot2 ((a &f64-vec) (ao i64) (b &f64-vec) (bo i64) (i i64) (len2 i64) (len i64) (s0 f64) (s1 f64)) -> f64
     (if (fx>= i len2)
       (flat-dot-tail a ao b bo i len (f64+ s0 s1))
@@ -93,103 +93,113 @@
           (f64+ s0 (f64* (f64-vec-ref a (fx+ ao i)) (f64-vec-ref b (fx+ bo i))))
           (f64+ s1 (f64* (f64-vec-ref a (fx+ ao i1)) (f64-vec-ref b (fx+ bo i1))))))))
 
-  ;; Vectorized dot product between slices a[ao..ao+len) and b[bo..bo+len) (borrows both).
+  ;; Mode-A 8-accumulator vectorized dot product (512-bit AVX-512 / 256-bit AVX2, 8 source lanes/iter).
+  (def- flat-dot8 ((a &f64-vec) (ao i64) (b &f64-vec) (bo i64) (i i64) (len8 i64) (len i64)
+                   (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (s6 f64) (s7 f64)) -> f64
+    (if (fx>= i len8)
+      (flat-dot-tail a ao b bo i len (f64+ (f64+ (f64+ s0 s1) (f64+ s2 s3)) (f64+ (f64+ s4 s5) (f64+ s6 s7))))
+      (let ((pa (fx+ ao i)) (pb (fx+ bo i)))
+        (flat-dot8 a ao b bo (fx+ i 8) len8 len
+          (f64+ s0 (f64* (f64-vec-ref a pa) (f64-vec-ref b pb)))
+          (f64+ s1 (f64* (f64-vec-ref a (fx+ pa 1)) (f64-vec-ref b (fx+ pb 1))))
+          (f64+ s2 (f64* (f64-vec-ref a (fx+ pa 2)) (f64-vec-ref b (fx+ pb 2))))
+          (f64+ s3 (f64* (f64-vec-ref a (fx+ pa 3)) (f64-vec-ref b (fx+ pb 3))))
+          (f64+ s4 (f64* (f64-vec-ref a (fx+ pa 4)) (f64-vec-ref b (fx+ pb 4))))
+          (f64+ s5 (f64* (f64-vec-ref a (fx+ pa 5)) (f64-vec-ref b (fx+ pb 5))))
+          (f64+ s6 (f64* (f64-vec-ref a (fx+ pa 6)) (f64-vec-ref b (fx+ pb 6))))
+          (f64+ s7 (f64* (f64-vec-ref a (fx+ pa 7)) (f64-vec-ref b (fx+ pb 7))))))))
+
+  ;; Vectorized dot product between slices a[ao..ao+len) and b[bo..bo+len) with cold-path flat-dot2 retry on lane overflow.
   (def- flat-dot ((a &f64-vec) (ao i64) (b &f64-vec) (bo i64) (i i64) (len i64) (acc f64)) -> f64
     (if (fx< (fx- len i) 16)
       (flat-dot-tail a ao b bo i len acc)
-      (let ((len2 (fx- len (fxand (fx- len i) 1))))
-        (f64+ acc (flat-dot2 a ao b bo i len2 len 0.0 0.0)))))
+      (let* ((len8 (fx- len (fxand (fx- len i) 7)))
+             (res (f64+ acc (flat-dot8 a ao b bo i len8 len 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))))
+        (if (finite-p res)
+          res
+          (f64+ acc (flat-dot2 a ao b bo i (fx- len (fxand (fx- len i) 1)) len 0.0 0.0))))))
 
   ;; Single-IV #505-BCE auto-vectorized in-place axpy: dst[doff..doff+len) += alpha * src[soff..soff+len).
   (def- flat-axpy! ((dst !f64-vec) (doff i64) (src &f64-vec) (soff i64) (i i64) (len i64) (alpha f64)) -> !f64-vec
-    (if (fx>= i len)
-      dst
+    (if (fx>= i len) dst
       (let ((pd (fx+ doff i)))
         (flat-axpy! (f64-vec-set dst pd (f64+ (f64-vec-ref dst pd) (f64* alpha (f64-vec-ref src (fx+ soff i)))))
           doff src soff (fx+ i 1) len alpha))))
 
   ;; Single-IV #505-BCE auto-vectorized in-place slice scale: w[off..off+len) *= s.
   (def- flat-scale! ((w !f64-vec) (off i64) (i i64) (len i64) (s f64)) -> !f64-vec
-    (if (fx>= i len)
-      w
-      (let ((p (fx+ off i)))
-        (flat-scale! (f64-vec-set w p (f64* (f64-vec-ref w p) s)) off (fx+ i 1) len s))))
+    (if (fx>= i len) w
+      (let ((p (fx+ off i))) (flat-scale! (f64-vec-set w p (f64* (f64-vec-ref w p) s)) off (fx+ i 1) len s))))
 
   ;; In-place slice division fallback w[off..off+len) /= d for subnormal pivots where 1.0 / d overflows.
   (def- flat-div! ((w !f64-vec) (off i64) (i i64) (len i64) (d f64)) -> !f64-vec
-    (if (fx>= i len)
-      w
-      (let ((p (fx+ off i)))
-        (flat-div! (f64-vec-set w p (f64/ (f64-vec-ref w p) d)) off (fx+ i 1) len d))))
+    (if (fx>= i len) w
+      (let ((p (fx+ off i))) (flat-div! (f64-vec-set w p (f64/ (f64-vec-ref w p) d)) off (fx+ i 1) len d))))
 
-  ;; Copies w lanes from borrowed src[soff..soff+w) into dst[0..w) via 256-bit AVX2 SLP.
+  ;; Copies w lanes from borrowed src[soff..soff+w) into dst[0..w) via 512-bit/256-bit SIMD SLP.
   (def- copy-slice-in ((src &f64-vec) (soff i64) (dst !f64-vec) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w)
-      dst
-      (copy-slice-in src soff (f64-vec-set dst j (f64-vec-ref src (fx+ soff j))) (fx+ j 1) w)))
+    (if (fx>= j w) dst (copy-slice-in src soff (f64-vec-set dst j (f64-vec-ref src (fx+ soff j))) (fx+ j 1) w)))
 
-  ;; Copies w lanes from borrowed src[0..w) into dst[doff..doff+w) via 256-bit AVX2 SLP.
-  (def- copy-slice-out ((src &f64-vec) (dst !f64-vec) (doff i64) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w)
-      dst
-      (copy-slice-out src (f64-vec-set dst (fx+ doff j) (f64-vec-ref src j)) doff (fx+ j 1) w)))
-
-  ;; Copies w lanes from borrowed src[soff..soff+w) into dst[doff..doff+w) via 256-bit AVX2 SLP.
+  ;; Copies w lanes from borrowed src[soff..soff+w) into dst[doff..doff+w) via 512-bit/256-bit SIMD SLP.
   (def- copy-slice-off ((src &f64-vec) (soff i64) (dst !f64-vec) (doff i64) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w)
-      dst
-      (copy-slice-off src soff (f64-vec-set dst (fx+ doff j) (f64-vec-ref src (fx+ soff j))) doff (fx+ j 1) w)))
+    (if (fx>= j w) dst (copy-slice-off src soff (f64-vec-set dst (fx+ doff j) (f64-vec-ref src (fx+ soff j))) doff (fx+ j 1) w)))
 
-  ;; Zero-spill 512-bit AVX-512 / 256-bit AVX2 1x8 in-place update from stride-260 slab u[uoff + 0..1820].
-  (def- axpy8-off-260! ((m !f64-vec) (coff i64) (u &f64-vec) (uoff i64)
-                        (a0 f64) (a1 f64) (a2 f64) (a3 f64)
-                        (a4 f64) (a5 f64) (a6 f64) (a7 f64) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w)
-      m
+  ;; Zero-spill 512-bit AVX-512 / 256-bit AVX2 1x8 two-chain update (uoff=0, 11 ZMM regs, loads m[cj] first) over stride-264 u[0..1848].
+  (def- axpy8-264! ((m !f64-vec) (coff i64) (u &f64-vec)
+                    (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w) m
       (let* ((cj (fx+ coff j))
-             (uj (fx+ uoff j))
-             (x0 (f64+ (f64-vec-ref m cj) (f64* (f64-vec-ref u uj) a0)))
-             (x1 (f64+ x0 (f64* (f64-vec-ref u (fx+ uj 260)) a1)))
-             (x2 (f64+ x1 (f64* (f64-vec-ref u (fx+ uj 520)) a2)))
-             (x3 (f64+ x2 (f64* (f64-vec-ref u (fx+ uj 780)) a3)))
-             (y0 (f64* (f64-vec-ref u (fx+ uj 1040)) a4))
-             (y1 (f64+ y0 (f64* (f64-vec-ref u (fx+ uj 1300)) a5)))
-             (y2 (f64+ y1 (f64* (f64-vec-ref u (fx+ uj 1560)) a6)))
-             (y3 (f64+ y2 (f64* (f64-vec-ref u (fx+ uj 1820)) a7))))
-        (axpy8-off-260! (f64-vec-set m cj (f64+ x3 y3)) coff u uoff a0 a1 a2 a3 a4 a5 a6 a7 (fx+ j 1) w))))
+             (s0 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref m cj) (f64* (f64-vec-ref u j) a0))
+                                   (f64* (f64-vec-ref u (fx+ j 264)) a1))
+                             (f64* (f64-vec-ref u (fx+ j 528)) a2))
+                       (f64* (f64-vec-ref u (fx+ j 792)) a3)))
+             (s1 (f64+ (f64+ (f64+ (f64* (f64-vec-ref u (fx+ j 1056)) a4)
+                                   (f64* (f64-vec-ref u (fx+ j 1320)) a5))
+                             (f64* (f64-vec-ref u (fx+ j 1584)) a6))
+                       (f64* (f64-vec-ref u (fx+ j 1848)) a7))))
+        (axpy8-264! (f64-vec-set m cj (f64+ s0 s1)) coff u a0 a1 a2 a3 a4 a5 a6 a7 (fx+ j 1) w))))
 
-  ;; Zero-spill 512-bit / 256-bit 1x4 in-place update from stride-260 slab u[uoff + 0..780].
-  (def- axpy4-off-260! ((m !f64-vec) (coff i64) (u &f64-vec) (uoff i64)
+  ;; Zero-spill 512-bit AVX-512 / 256-bit AVX2 1x8 two-chain update (11 ZMM regs, loads m[cj] first) over stride-264 u[uoff + 0..1848].
+  (def- axpy8-off-264! ((m !f64-vec) (coff i64) (u &f64-vec) (uoff i64)
+                        (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w) m
+      (let* ((cj (fx+ coff j)) (uj (fx+ uoff j))
+             (s0 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref m cj) (f64* (f64-vec-ref u uj) a0))
+                                   (f64* (f64-vec-ref u (fx+ uj 264)) a1))
+                             (f64* (f64-vec-ref u (fx+ uj 528)) a2))
+                       (f64* (f64-vec-ref u (fx+ uj 792)) a3)))
+             (s1 (f64+ (f64+ (f64+ (f64* (f64-vec-ref u (fx+ uj 1056)) a4)
+                                   (f64* (f64-vec-ref u (fx+ uj 1320)) a5))
+                             (f64* (f64-vec-ref u (fx+ uj 1584)) a6))
+                       (f64* (f64-vec-ref u (fx+ uj 1848)) a7))))
+        (axpy8-off-264! (f64-vec-set m cj (f64+ s0 s1)) coff u uoff a0 a1 a2 a3 a4 a5 a6 a7 (fx+ j 1) w))))
+
+  ;; Zero-spill 512-bit / 256-bit ordered 1x4 update over odd-cache-line stride-264 (64B-multiple) slab u[uoff + 0..792].
+  (def- axpy4-off-264! ((m !f64-vec) (coff i64) (u &f64-vec) (uoff i64)
                         (a0 f64) (a1 f64) (a2 f64) (a3 f64) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w)
-      m
-      (let* ((cj (fx+ coff j))
-             (uj (fx+ uoff j))
-             (x0 (f64+ (f64-vec-ref m cj) (f64* (f64-vec-ref u uj) a0)))
-             (x1 (f64+ x0 (f64* (f64-vec-ref u (fx+ uj 260)) a1)))
-             (x2 (f64+ x1 (f64* (f64-vec-ref u (fx+ uj 520)) a2)))
-             (x3 (f64+ x2 (f64* (f64-vec-ref u (fx+ uj 780)) a3))))
-        (axpy4-off-260! (f64-vec-set m cj x3) coff u uoff a0 a1 a2 a3 (fx+ j 1) w))))
+    (if (fx>= j w) m
+      (let* ((cj (fx+ coff j)) (uj (fx+ uoff j))
+             (s (f64+ (f64+ (f64+ (f64+ (f64-vec-ref m cj) (f64* (f64-vec-ref u uj) a0))
+                                  (f64* (f64-vec-ref u (fx+ uj 264)) a1))
+                            (f64* (f64-vec-ref u (fx+ uj 528)) a2))
+                      (f64* (f64-vec-ref u (fx+ uj 792)) a3))))
+        (axpy4-off-264! (f64-vec-set m cj s) coff u uoff a0 a1 a2 a3 (fx+ j 1) w))))
 
-  ;; Zero-spill 512-bit / 256-bit 2x4 in-place update over two stride-260 rows of dst and 4 rows of src.
-  (def- wy-k2x4-260! ((dst !f64-vec) (coff i64) (src &f64-vec) (soff i64)
+  ;; Zero-spill 512-bit / 256-bit 2x4 in-place update over two odd-cache-line stride-264 rows of dst and 4 rows of src.
+  (def- wy-k2x4-264! ((dst !f64-vec) (coff i64) (src &f64-vec) (soff i64)
                       (a00 f64) (a01 f64) (a02 f64) (a03 f64)
                       (a10 f64) (a11 f64) (a12 f64) (a13 f64) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w)
-      dst
-      (let* ((cj (fx+ coff j))
-             (sj (fx+ soff j))
-             (v0 (f64-vec-ref src sj))
-             (v1 (f64-vec-ref src (fx+ sj 260)))
-             (v2 (f64-vec-ref src (fx+ sj 520)))
-             (v3 (f64-vec-ref src (fx+ sj 780)))
+    (if (fx>= j w) dst
+      (let* ((cj (fx+ coff j)) (sj (fx+ soff j))
+             (v0 (f64-vec-ref src sj)) (v1 (f64-vec-ref src (fx+ sj 264)))
+             (v2 (f64-vec-ref src (fx+ sj 528))) (v3 (f64-vec-ref src (fx+ sj 792)))
              (r0 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref dst cj) (f64* v0 a00)) (f64* v1 a01)) (f64* v2 a02)) (f64* v3 a03)))
-             (r1 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref dst (fx+ cj 260)) (f64* v0 a10)) (f64* v1 a11)) (f64* v2 a12)) (f64* v3 a13)))
+             (r1 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref dst (fx+ cj 264)) (f64* v0 a10)) (f64* v1 a11)) (f64* v2 a12)) (f64* v3 a13)))
              ((d1 !f64-vec) (f64-vec-set dst cj r0)))
-        (wy-k2x4-260! (f64-vec-set d1 (fx+ cj 260) r1) coff src soff a00 a01 a02 a03 a10 a11 a12 a13 (fx+ j 1) w))))
+        (wy-k2x4-264! (f64-vec-set d1 (fx+ cj 264) r1) coff src soff a00 a01 a02 a03 a10 a11 a12 a13 (fx+ j 1) w))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Blocked Right-Looking BLAS-3 LU with Partial Pivoting (BCE 4x4 Col-Major Panel + 1x6 ZMM/AVX2)
+  ;; Blocked Right-Looking BLAS-3 LU with Partial Pivoting (BCE 4x4 Col-Major Panel + 1x8 ZMM/AVX2)
   ;; ---------------------------------------------------------------------------
 
   ;; Initializes identity pivot vector piv[i] = i for i in [0, n).
@@ -204,9 +214,12 @@
         (lu-axpy1-off! (f64-vec-set m cj (f64+ (f64-vec-ref m cj) (f64* (f64-vec-ref u12 (fx+ uoff j)) a0)))
           coff u12 uoff a0 (fx+ j 1) w))))
 
-  ;; Non-overlapping in-place AVX2 slice copy within one vector: v[doff..doff+w) = v[soff..soff+w) ('noov guard).
-  (def- lu-copy-self! ((v !f64-vec) (soff i64) (doff i64) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w) v (lu-copy-self! (f64-vec-set v (fx+ doff j) (f64-vec-ref v (fx+ soff j))) soff doff (fx+ j 1) w)))
+  ;; Single-pass 512-bit AVX-512 / 256-bit AVX2 non-overlapping in-place row swap within one vector ('noov guard).
+  (def- lu-swap-vec! ((v !f64-vec) (o1 i64) (o2 i64) (j i64) (w i64)) -> !f64-vec
+    (if (fx>= j w)
+      v
+      (let* ((p1 (fx+ o1 j)) (p2 (fx+ o2 j)) (v1 (f64-vec-ref v p1)) (v2 (f64-vec-ref v p2)))
+        (lu-swap-vec! (f64-vec-set (f64-vec-set v p1 v2) p2 v1) o1 o2 (fx+ j 1) w))))
 
   ;; Non-overlapping in-place AVX2 1x1 update within one vector: v[coff+j] += a0 * v[lcoff+j] ('noov guard).
   (def- lu-axpy1-self! ((v !f64-vec) (coff i64) (lcoff i64) (a0 f64) (j i64) (w i64)) -> !f64-vec
@@ -269,34 +282,49 @@
     (if (fx>= r h) lu
       (lu-wri1-col cpan (f64-vec-set lu (fx+ dbase (fx* r n)) (f64-vec-ref cpan (fx+ sbase r))) (fx+ r 1) h sbase dbase n)))
 
-  ;; Writes pb x ch column-major cpan back into flat lu[k0..k0+h, k0..k0+pb) via BCE 4x4 strips.
-  (def- lu-write-cpan ((cpan &f64-vec) (lu !f64-vec) (k0 i64) (c i64) (h i64) (ch i64) (pb i64) (n i64)) -> !f64-vec
+  ;; Writes one 16-row L1D-hot band [r0..r1) across all pb columns of cpan back into row-major lu (1 cache pass per line).
+  (def- lu-write-band ((cpan &f64-vec) (lu !f64-vec) (k0 i64) (c i64) (r0 i64) (r1 i64) (r4 i64) (ch i64) (pb i64) (n i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ c 4) pb)
-       (let* ((r4 (fxand h -4)) (sb (fx* c ch)) (db (fx+ (fx* k0 n) (fx+ k0 c)))
-              ((l1 !f64-vec) (if (fx> r4 0) (lu-wri4-rows cpan lu 0 r4 sb db ch n) lu))
-              ((l2 !f64-vec) (if (fx< r4 h)
-                               (lu-wri1-col cpan (lu-wri1-col cpan (lu-wri1-col cpan (lu-wri1-col cpan l1 r4 h sb db n)
-                                 r4 h (fx+ sb ch) (fx+ db 1) n) r4 h (fx+ sb (fxshl ch 1)) (fx+ db 2) n)
-                                 r4 h (fx+ sb (fx* 3 ch)) (fx+ db 3) n) l1)))
-         (lu-write-cpan cpan l2 k0 (fx+ c 4) h ch pb n)))
+       (let* ((sb (fx* c ch)) (db (fx+ (fx* k0 n) (fx+ k0 c)))
+              ((l1 !f64-vec) (if (fx> r4 r0) (lu-wri4-rows cpan lu r0 r4 sb db ch n) lu))
+              ((l2 !f64-vec) (if (fx< r4 r1)
+                               (lu-wri1-col cpan (lu-wri1-col cpan (lu-wri1-col cpan (lu-wri1-col cpan l1 r4 r1 sb db n)
+                                 r4 r1 (fx+ sb ch) (fx+ db 1) n) r4 r1 (fx+ sb (fxshl ch 1)) (fx+ db 2) n)
+                                 r4 r1 (fx+ sb (fx* 3 ch)) (fx+ db 3) n) l1)))
+         (lu-write-band cpan l2 k0 (fx+ c 4) r0 r1 r4 ch pb n)))
       ((fx< c pb)
-       (lu-write-cpan cpan (lu-wri1-col cpan lu 0 h (fx* c ch) (fx+ (fx* k0 n) (fx+ k0 c)) n) k0 (fx+ c 1) h ch pb n))
+       (lu-write-band cpan (lu-wri1-col cpan lu r0 r1 (fx* c ch) (fx+ (fx* k0 n) (fx+ k0 c)) n)
+         k0 (fx+ c 1) r0 r1 r4 ch pb n))
       (t lu)))
 
-  ;; Returns padded column stride ch avoiding power-of-two L1d set conflicts (multiple of 32 -> +4).
-  (def- lu-pad-h ((h i64)) -> i64
-    (if (and (fx>= h 32) (fx= (fxand h 31) 0)) (fx+ h 4) h))
+  ;; Writes pb x ch column-major cpan back into flat lu[k0..k0+h, k0..k0+pb) in 16-row L1D-hot tiles.
+  (def- lu-write-cpan ((cpan &f64-vec) (lu !f64-vec) (k0 i64) (r0 i64) (h i64) (ch i64) (pb i64) (n i64)) -> !f64-vec
+    (if (fx>= r0 h)
+      lu
+      (let* ((r1 (let ((e (fx+ r0 16))) (if (fx< e h) e h)))
+             (r4 (fx+ r0 (fxand (fx- r1 r0) -4))))
+        (lu-write-cpan cpan (lu-write-band cpan lu k0 0 r0 r1 r4 ch pb n) k0 r1 h ch pb n))))
 
-  ;; Stride-1 BCE pivot search along column p of column-major cpan[coff + r] avoiding movq/fabs roundtrips.
+  ;; Pads column stride ch by +8 when h is a multiple of 32 (preserves 64B stride spacing and avoids L1D set conflicts).
+  (def- lu-pad-h ((h i64)) -> i64
+    (if (and (fx>= h 32) (fx= (fxand h 31) 0)) (fx+ h 8) h))
+
+  ;; 2x-unrolled stride-1 BCE pivot search along column p of column-major cpan[coff + r] (branch-free on non-new-best).
   (def- lu-find-piv-c ((cpan &f64-vec) (coff i64) (r i64) (h i64) (best-r i64) (best-v f64) (neg-v f64)) -> i64
-    (if (fx>= r h)
-      best-r
-      (let ((x (f64-vec-ref cpan (fx+ coff r))))
-        (cond
-          ((f64> x best-v) (lu-find-piv-c cpan coff (fx+ r 1) h r x (f64- 0.0 x)))
-          ((f64< x neg-v) (lu-find-piv-c cpan coff (fx+ r 1) h r (f64- 0.0 x) x))
-          (t (lu-find-piv-c cpan coff (fx+ r 1) h best-r best-v neg-v))))))
+    (cond
+      ((fx<= (fx+ r 2) h)
+       (let* ((p (fx+ coff r)) (x0 (f64-vec-ref cpan p)) (x1 (f64-vec-ref cpan (fx+ p 1))))
+         (if (or (f64> x0 best-v) (f64< x0 neg-v) (f64> x1 best-v) (f64< x1 neg-v))
+           (let* ((a0 (fabs x0)) (a1 (fabs x1))
+                  (r1 (if (f64> a0 best-v) r best-r)) (v1 (if (f64> a0 best-v) a0 best-v))
+                  (r2 (if (f64> a1 v1) (fx+ r 1) r1)) (v2 (if (f64> a1 v1) a1 v1)))
+             (lu-find-piv-c cpan coff (fx+ r 2) h r2 v2 (f64- 0.0 v2)))
+           (lu-find-piv-c cpan coff (fx+ r 2) h best-r best-v neg-v))))
+      ((fx< r h)
+       (let ((x (f64-vec-ref cpan (fx+ coff r))))
+         (cond ((f64> x best-v) r) ((f64< x neg-v) r) (t best-r))))
+      (t best-r)))
 
   ;; Swaps local rows r1 and r2 across all pb columns of column-major cpan.
   (def- lu-cpan-swap ((cpan !f64-vec) (r1 i64) (r2 i64) (c i64) (pb i64) (h i64)) -> !f64-vec
@@ -319,20 +347,6 @@
          (f64-vec-set (f64-vec-set v p1 v2) p2 v1)))
       (t v)))
 
-  ;; Applies recorded panel swap pr for local row p to columns [0, k0) and [k1, n) of lu (borrows swp for AVX2 path).
-  (def- lu-swap-step-lu ((lu !f64-vec) (swp &f64-vec) (o1 i64) (o2 i64) (k0 i64) (k1 i64) (w i64) (n i64) (which i64)) -> !f64-vec
-    (cond
-      ((fx= which 0)
-       (cond
-         ((fx>= k0 16)
-          (copy-slice-out swp (lu-copy-self! lu o2 o1 0 k0) o2 0 k0))
-         ((fx> k0 0) (lu-swap-scalar lu o1 o2 0 k0))
-         (t lu)))
-      ((fx>= w 16)
-       (copy-slice-out swp (lu-copy-self! lu (fx+ o2 k1) (fx+ o1 k1) 0 w) (fx+ o2 k1) 0 w))
-      ((fx> w 0) (lu-swap-scalar lu o1 o2 k1 n))
-      (t lu)))
-
   ;; Updates mini-panel columns c = p+1..p1-1 of column-major cpan directly in place via 256-bit AVX2 ('noov on cpan).
   (def- lu-cpan-upd-mini ((cpan !f64-vec) (lcoff i64) (p i64) (c i64) (p1 i64) (ch i64) (rem i64)) -> !f64-vec
     (if (fx>= c p1) cpan
@@ -352,23 +366,23 @@
              ((cp1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set cpan (fx+ cp0 1) u1) (fx+ cp0 2) u2) (fx+ cp0 3) u3)))
         (lu-cpan-trsm4 cp1 (fx+ c 1) p0 pb ch l10 l20 l21 l30 l31 l32))))
 
-  ;; Sweeps trailing panel columns c in [p1, pb) applying zero-spill 256-bit AVX2 lu-axpy4-260! on strip [off..off+sw).
+  ;; Sweeps trailing panel columns c in [p1, pb) applying zero-spill 512-bit/256-bit axpy4-off-264! on strip [off..off+sw).
   (def- lu-cpan-upd4-cols ((cpan !f64-vec) (u12 &f64-vec) (c i64) (p0 i64) (p1 i64) (pb i64)
                            (ch i64) (off i64) (sw i64)) -> !f64-vec
     (if (fx>= c pb) cpan
       (let* ((coff (fx* c ch)) (cp0 (fx+ coff p0))
              (a0 (f64- 0.0 (f64-vec-ref cpan cp0))) (a1 (f64- 0.0 (f64-vec-ref cpan (fx+ cp0 1))))
              (a2 (f64- 0.0 (f64-vec-ref cpan (fx+ cp0 2)))) (a3 (f64- 0.0 (f64-vec-ref cpan (fx+ cp0 3))))
-             ((cp1 !f64-vec) (axpy4-off-260! cpan (fx+ coff (fx+ p1 off)) u12 0 a0 a1 a2 a3 0 sw)))
+             ((cp1 !f64-vec) (axpy4-off-264! cpan (fx+ coff (fx+ p1 off)) u12 0 a0 a1 a2 a3 0 sw)))
         (lu-cpan-upd4-cols cp1 u12 (fx+ c 1) p0 p1 pb ch off sw))))
 
-  ;; Packs 4 panel L columns [p0..p0+3] at strip [p1+off..+sw) from borrowed cpan into stride-260 u12.
+  ;; Packs 4 panel L columns [p0..p0+3] at strip [p1+off..+sw) from borrowed cpan into stride-264 u12.
   (def- lu-pack-l4 ((cpan &f64-vec) (u12 !f64-vec) (p0 i64) (p1 i64) (ch i64) (off i64) (sw i64)) -> !f64-vec
     (let* ((c0 (fx+ (fx* p0 ch) (fx+ p1 off))) (c1 (fx+ c0 ch)) (c2 (fx+ c1 ch)) (c3 (fx+ c2 ch))
            ((u1 !f64-vec) (copy-slice-off cpan c0 u12 0 0 sw))
-           ((u2 !f64-vec) (copy-slice-off cpan c1 u1 260 0 sw))
-           ((u3 !f64-vec) (copy-slice-off cpan c2 u2 520 0 sw)))
-      (copy-slice-off cpan c3 u3 780 0 sw)))
+           ((u2 !f64-vec) (copy-slice-off cpan c1 u1 264 0 sw))
+           ((u3 !f64-vec) (copy-slice-off cpan c2 u2 528 0 sw)))
+      (copy-slice-off cpan c3 u3 792 0 sw)))
 
   ;; Applies mini-TRSM on rows p0..p0+3 across trailing panel columns [p1, pb).
   (def- lu-cpan-do-trsm4 ((cpan !f64-vec) (p0 i64) (p1 i64) (pb i64) (ch i64)) -> !f64-vec
@@ -381,24 +395,24 @@
            (l32 (f64- 0.0 (f64-vec-ref cpan (fx+ c2 (fx+ p0 3))))))
       (lu-cpan-trsm4 cpan p1 p0 pb ch l10 l20 l21 l30 l31 l32)))
 
-  ;; Applies rows t in [t, m) of stride-260 L1d slab u12 to row lu[ro + col-off .. +jw) during mini-TRSM.
+  ;; Applies rows t in [t, m) of stride-264 L1d slab u12 to row lu[ro + col-off .. +jw) during mini-TRSM.
   (def- lu-trsm-tail ((lu !f64-vec) (u12 &f64-vec) (ro i64) (col-off i64) (kq i64) (t0 i64) (m i64) (jw i64)) -> !f64-vec
     (if (fx>= t0 m) lu
       (let* ((a0 (f64- 0.0 (f64-vec-ref lu (fx+ ro (fx+ kq t0)))))
-             ((lu1 !f64-vec) (if (f64= a0 0.0) lu (lu-axpy1-off! lu (fx+ ro col-off) u12 (fx* t0 260) a0 0 jw))))
+             ((lu1 !f64-vec) (if (f64= a0 0.0) lu (lu-axpy1-off! lu (fx+ ro col-off) u12 (fx* t0 264) a0 0 jw))))
         (lu-trsm-tail lu1 u12 ro col-off kq (fx+ t0 1) m jw))))
 
-  ;; Solves row m of a 6-row mini-TRSM slab in place on lu[ro + col-off .. +jw) using u12[0..m-1].
-  (def- lu-trsm-row ((lu !f64-vec) (u12 &f64-vec) (ro i64) (col-off i64) (kq i64) (m i64) (jw i64)) -> !f64-vec
+  ;; Solves row m of an 8-row mini-TRSM slab in place on lu[ro + col-off .. +jw) using stride-264 u8[0..m-1].
+  (def- lu-trsm-row ((lu !f64-vec) (u8 &f64-vec) (ro i64) (col-off i64) (kq i64) (m i64) (jw i64)) -> !f64-vec
     (if (fx>= m 4)
       (let* ((rq (fx+ ro kq))
              (a0 (f64- 0.0 (f64-vec-ref lu rq))) (a1 (f64- 0.0 (f64-vec-ref lu (fx+ rq 1))))
              (a2 (f64- 0.0 (f64-vec-ref lu (fx+ rq 2)))) (a3 (f64- 0.0 (f64-vec-ref lu (fx+ rq 3))))
-             ((lu1 !f64-vec) (axpy4-off-260! lu (fx+ ro col-off) u12 0 a0 a1 a2 a3 0 jw)))
-        (lu-trsm-tail lu1 u12 ro col-off kq 4 m jw))
-      (lu-trsm-tail lu u12 ro col-off kq 0 m jw)))
+             ((lu1 !f64-vec) (axpy4-off-264! lu (fx+ ro col-off) u8 0 a0 a1 a2 a3 0 jw)))
+        (lu-trsm-tail lu1 u8 ro col-off kq 4 m jw))
+      (lu-trsm-tail lu u8 ro col-off kq 0 m jw)))
 
-  ;; Sweeps rows r in [r, h) updating lu[(k0+r)*n + col-off .. +jw) -= sum_{m=0..7} L[r, q+m] * u8[m*260..] (zero-spill 1x8).
+  ;; Sweeps rows r in [r, h) updating lu[(k0+r)*n + col-off .. +jw) -= sum_{m=0..7} L[r, q+m] * u8[m*264..] (zero-spill 1x8).
   (def- lu-sweep-axpy8 ((lu !f64-vec) (u8 &f64-vec) (r i64) (h i64) (k0 i64) (col-off i64) (q i64) (jw i64) (n i64)) -> !f64-vec
     (if (fx>= r h) lu
       (let* ((ro (fx* (fx+ k0 r) n)) (rq (fx+ ro (fx+ k0 q)))
@@ -407,10 +421,10 @@
              (a4 (f64- 0.0 (f64-vec-ref lu (fx+ rq 4)))) (a5 (f64- 0.0 (f64-vec-ref lu (fx+ rq 5))))
              (a6 (f64- 0.0 (f64-vec-ref lu (fx+ rq 6)))) (a7 (f64- 0.0 (f64-vec-ref lu (fx+ rq 7)))))
         (lu-sweep-axpy8
-          (axpy8-off-260! lu (fx+ ro col-off) u8 0 a0 a1 a2 a3 a4 a5 a6 a7 0 jw)
+          (axpy8-264! lu (fx+ ro col-off) u8 a0 a1 a2 a3 a4 a5 a6 a7 0 jw)
           u8 (fx+ r 1) h k0 col-off q jw n))))
 
-  ;; Chooses panel width pb = 16 (2x8 rank-8 trailing sweeps, 4x4 panel TRSM, half panel extract/writeback); full when h <= 24.
+  ;; Chooses panel width pb = 16 (2x8 rank-8 trailing sweeps, 4x4 panel TRSM); full when h <= 24.
   (def- lu-panel-width ((h i64)) -> i64
     (if (fx<= h 24) h 16))
 
@@ -421,9 +435,9 @@
         (res/Ok (make-luraw n lu-fin piv sgn ss))
         (res/Err "linalg: numeric overflow during LU factorization"))))
 
-  ;; Strictly self-tail-recursive zero-alloc BLAS-3 blocked LU driver reusing persistent cpan/u8/swp/lpiv across all panels.
+  ;; Strictly self-tail-recursive zero-alloc BLAS-3 blocked LU driver reusing persistent cpan/u8/lpiv across all panels.
   ;; Mode: 0=col-major panel pivot/scale, 1=panel rank-4 strip, 2=apply SIMD row swaps, 3=1x8 in-place TRSM+trailing strip.
-  (def- lu-factor-panel ((mode i64) (lu !f64-vec) (cpan !f64-vec) (u8 !f64-vec) (swp !f64-vec)
+  (def- lu-factor-panel ((mode i64) (lu !f64-vec) (cpan !f64-vec) (u8 !f64-vec)
                          (lpiv !i64-vec) (piv !i64-vec)
                          (sgn i64) (p i64) (p0 i64) (p1 i64) (sub i64) (k0 i64) (pb i64) (h i64) (ch i64) (n i64)) -> (res/Result LuRaw str)
     (cond
@@ -434,56 +448,58 @@
             (let* ((nh (fx- n k1)) (nch (lu-pad-h nh)) (npb (lu-panel-width nh))
                    (np1 (if (fx< npb 4) npb 4))
                    ((cp0 !f64-vec) (lu-extract-cpan lu cpan k1 0 nh nch npb n)))
-              (lu-factor-panel 0 lu cp0 u8 swp lpiv piv sgn 0 0 np1 0 k1 npb nh nch n)))
+              (lu-factor-panel 0 lu cp0 u8 lpiv piv sgn 0 0 np1 0 k1 npb nh nch n)))
            ((fx>= sub w)
-            (lu-factor-panel 3 lu cpan u8 swp lpiv piv sgn (fx+ p 8) p0 p1 0 k0 pb h ch n))
+            (lu-factor-panel 3 lu cpan u8 lpiv piv sgn (fx+ p 8) p0 p1 0 k0 pb h ch n))
            (t
             (let* ((jw (let ((d (fx- w sub))) (if (fx< d 256) d 256)))
                    (col-off (fx+ k1 sub)) (kq (fx+ k0 p)) (ro0 (fx* kq n))
                    ((u0 !f64-vec) (copy-slice-off lu (fx+ ro0 col-off) u8 0 0 jw))
                    (ro1 (fx+ ro0 n)) ((l1 !f64-vec) (lu-trsm-row lu u0 ro1 col-off kq 1 jw))
-                   ((u1 !f64-vec) (copy-slice-off l1 (fx+ ro1 col-off) u0 260 0 jw))
+                   ((u1 !f64-vec) (copy-slice-off l1 (fx+ ro1 col-off) u0 264 0 jw))
                    (ro2 (fx+ ro1 n)) ((l2 !f64-vec) (lu-trsm-row l1 u1 ro2 col-off kq 2 jw))
-                   ((u2 !f64-vec) (copy-slice-off l2 (fx+ ro2 col-off) u1 520 0 jw))
+                   ((u2 !f64-vec) (copy-slice-off l2 (fx+ ro2 col-off) u1 528 0 jw))
                    (ro3 (fx+ ro2 n)) ((l3 !f64-vec) (lu-trsm-row l2 u2 ro3 col-off kq 3 jw))
-                   ((u3 !f64-vec) (copy-slice-off l3 (fx+ ro3 col-off) u2 780 0 jw))
+                   ((u3 !f64-vec) (copy-slice-off l3 (fx+ ro3 col-off) u2 792 0 jw))
                    (ro4 (fx+ ro3 n)) ((l4 !f64-vec) (lu-trsm-row l3 u3 ro4 col-off kq 4 jw))
-                   ((u4 !f64-vec) (copy-slice-off l4 (fx+ ro4 col-off) u3 1040 0 jw))
+                   ((u4 !f64-vec) (copy-slice-off l4 (fx+ ro4 col-off) u3 1056 0 jw))
                    (ro5 (fx+ ro4 n)) ((l5 !f64-vec) (lu-trsm-row l4 u4 ro5 col-off kq 5 jw))
-                   ((u5 !f64-vec) (copy-slice-off l5 (fx+ ro5 col-off) u4 1300 0 jw))
+                   ((u5 !f64-vec) (copy-slice-off l5 (fx+ ro5 col-off) u4 1320 0 jw))
                    (ro6 (fx+ ro5 n)) ((l6 !f64-vec) (lu-trsm-row l5 u5 ro6 col-off kq 6 jw))
-                   ((u6 !f64-vec) (copy-slice-off l6 (fx+ ro6 col-off) u5 1560 0 jw))
+                   ((u6 !f64-vec) (copy-slice-off l6 (fx+ ro6 col-off) u5 1584 0 jw))
                    (ro7 (fx+ ro6 n)) ((l7 !f64-vec) (lu-trsm-row l6 u6 ro7 col-off kq 7 jw))
-                   ((u7 !f64-vec) (copy-slice-off l7 (fx+ ro7 col-off) u6 1820 0 jw))
+                   ((u7 !f64-vec) (copy-slice-off l7 (fx+ ro7 col-off) u6 1848 0 jw))
                    ((l8 !f64-vec) (lu-sweep-axpy8 l7 u7 (fx+ p 8) h k0 col-off p jw n)))
-              (lu-factor-panel 3 l8 cpan u7 swp lpiv piv sgn p p0 p1 (fx+ sub jw) k0 pb h ch n))))))
+              (lu-factor-panel 3 l8 cpan u7 lpiv piv sgn p p0 p1 (fx+ sub jw) k0 pb h ch n))))))
       ((fx= mode 2)
        (let ((k1 (fx+ k0 pb)))
          (if (fx>= sub pb)
            (let* (((lu2 !f64-vec) (lu-write-cpan cpan lu k0 0 h ch pb n)))
              (if (fx>= k1 n)
                (lu-finish n lu2 piv sgn)
-               (lu-factor-panel 3 lu2 cpan u8 swp lpiv piv sgn 0 0 0 0 k0 pb h ch n)))
+               (lu-factor-panel 3 lu2 cpan u8 lpiv piv sgn 0 0 0 0 k0 pb h ch n)))
            (let ((pr (i64-vec-ref lpiv sub)))
              (if (fx= pr sub)
-               (lu-factor-panel 2 lu cpan u8 swp lpiv piv sgn p p0 p1 (fx+ sub 1) k0 pb h ch n)
+               (lu-factor-panel 2 lu cpan u8 lpiv piv sgn p p0 p1 (fx+ sub 1) k0 pb h ch n)
                (let* ((o1 (fx* (fx+ k0 sub) n)) (o2 (fx* (fx+ k0 pr) n)) (w (fx- n k1))
-                      ((s1 !f64-vec) (if (fx>= k0 16) (copy-slice-in lu o1 swp 0 k0) swp))
-                      ((lu1 !f64-vec) (lu-swap-step-lu lu s1 o1 o2 k0 k1 w n 0))
-                      ((s2 !f64-vec) (if (fx>= w 16) (copy-slice-in lu1 (fx+ o1 k1) s1 0 w) s1))
-                      ((lu2 !f64-vec) (lu-swap-step-lu lu1 s2 o1 o2 k0 k1 w n 1)))
-                 (lu-factor-panel 2 lu2 cpan u8 s2 lpiv piv sgn p p0 p1 (fx+ sub 1) k0 pb h ch n)))))))
+                      ((lu1 !f64-vec) (cond ((fx>= k0 16) (lu-swap-vec! lu o1 o2 0 k0))
+                                            ((fx> k0 0) (lu-swap-scalar lu o1 o2 0 k0))
+                                            (t lu)))
+                      ((lu2 !f64-vec) (cond ((fx>= w 16) (lu-swap-vec! lu1 (fx+ o1 k1) (fx+ o2 k1) 0 w))
+                                            ((fx> w 0) (lu-swap-scalar lu1 o1 o2 k1 n))
+                                            (t lu1))))
+                 (lu-factor-panel 2 lu2 cpan u8 lpiv piv sgn p p0 p1 (fx+ sub 1) k0 pb h ch n)))))))
       ((fx= mode 1)
        (let ((rem (fx- h p1)))
          (if (fx>= sub rem)
            (let ((np1 (if (fx< (fx+ p1 4) pb) (fx+ p1 4) pb)))
-             (lu-factor-panel 0 lu cpan u8 swp lpiv piv sgn p1 p1 np1 0 k0 pb h ch n))
+             (lu-factor-panel 0 lu cpan u8 lpiv piv sgn p1 p1 np1 0 k0 pb h ch n))
            (let* ((sw (let ((d (fx- rem sub))) (if (fx< d 256) d 256)))
                   ((u1 !f64-vec) (lu-pack-l4 cpan u8 p0 p1 ch sub sw))
                   ((cp1 !f64-vec) (lu-cpan-upd4-cols cpan u1 p1 p0 p1 pb ch sub sw)))
-             (lu-factor-panel 1 lu cp1 u1 swp lpiv piv sgn p p0 p1 (fx+ sub sw) k0 pb h ch n)))))
-      ((fx>= p pb) (lu-factor-panel 2 lu cpan u8 swp lpiv piv sgn p p0 p1 0 k0 pb h ch n))
-      ((fx>= p p1) (lu-factor-panel 1 lu (lu-cpan-do-trsm4 cpan p0 p1 pb ch) u8 swp lpiv piv sgn p p0 p1 0 k0 pb h ch n))
+             (lu-factor-panel 1 lu cp1 u1 lpiv piv sgn p p0 p1 (fx+ sub sw) k0 pb h ch n)))))
+      ((fx>= p pb) (lu-factor-panel 2 lu cpan u8 lpiv piv sgn p p0 p1 0 k0 pb h ch n))
+      ((fx>= p p1) (lu-factor-panel 1 lu (lu-cpan-do-trsm4 cpan p0 p1 pb ch) u8 lpiv piv sgn p p0 p1 0 k0 pb h ch n))
       (t
        (let* ((coff (fx* p ch)) (a0 (fabs (f64-vec-ref cpan (fx+ coff p))))
               (pr (lu-find-piv-c cpan coff (fx+ p 1) h p a0 (f64- 0.0 a0)))
@@ -499,23 +515,23 @@
            (res/Err "linalg: numeric overflow during LU factorization")
            (let ((rem (fx- h (fx+ p 1))))
              (if (or (f64= pv 0.0) (fx<= rem 0))
-               (lu-factor-panel 0 lu cp1 u8 swp lpiv1 piv1 nsgn (fx+ p 1) p0 p1 0 k0 pb h ch n)
+               (lu-factor-panel 0 lu cp1 u8 lpiv1 piv1 nsgn (fx+ p 1) p0 p1 0 k0 pb h ch n)
                (let* ((use-mul (f64> (fabs pv) 1.0e-300)) (np (fx+ p 1)) (lcoff (fx+ coff np))
                       ((cp2 !f64-vec) (if use-mul (flat-scale! cp1 lcoff 0 rem (f64/ 1.0 pv)) (flat-div! cp1 lcoff 0 rem pv)))
                       ((cp3 !f64-vec) (if (fx>= np p1) cp2 (lu-cpan-upd-mini cp2 lcoff p np p1 ch rem))))
-                 (lu-factor-panel 0 lu cp3 u8 swp lpiv1 piv1 nsgn np p0 p1 0 k0 pb h ch n)))))))))
+                 (lu-factor-panel 0 lu cp3 u8 lpiv1 piv1 nsgn np p0 p1 0 k0 pb h ch n)))))))))
 
   ;; Runs validated LU factorization: unblocked zero-scratch for n <= 16, unified zero-alloc blocked BLAS-3 for n > 16.
   (def- lu-raw ((a lc/Matrix)) -> (res/Result LuRaw str)
     (match (lc/mat-validate a)
       ((res/Err msg) (res/Err msg))
       ((res/Ok _tot)
-       (let ((m (lc/matrix-rows a)) (n (lc/matrix-cols a)))
+       (let ((m (lc/matrix-rows a)) (n (lc/matrix-cols a)) (ad (lc/matrix-data a)))
          (cond
            ((not (fx= m n)) (res/Err "linalg: LU requires a square matrix"))
            ((fx= n 0) (res/Ok (make-luraw 0 (f64-vec-make 0 0.0) (i64-vec-make 0 0) 1 0.0)))
            ((fx<= n 16)
-            (match (lc/lu-small-factor (f64-vec-scale (lc/matrix-data a) 1.0) (lu-init-piv (i64-vec-make n 0) 0 n) 1 0 n)
+            (match (lc/lu-small-factor (f64-vec-scale ad 1.0) (lu-init-piv (i64-vec-make n 0) 0 n) 1 0 n)
               ((res/Err msg) (res/Err msg))
               ((res/Ok tup) (lu-finish n (at tup 0) (at tup 1) (at tup 2)))))
            (t
@@ -523,13 +539,12 @@
             (let* ((pb (lu-panel-width n)) (p1 (if (fx< pb 4) pb 4)) (ch (lu-pad-h n))
                    ((piv0 !i64-vec) (lu-init-piv (i64-vec-make n 0) 0 n))
                    ((lpiv0 !i64-vec) (i64-vec-make 24 0))
-                   ((u8 !f64-vec) (f64-vec-make 2080 0.0))
-                   ((swp0 !f64-vec) (f64-vec-make n 0.0))
-                   (cpan-sz (let ((c1 (fx* (fx+ n 4) pb))) (if (fx> c1 576) c1 576)))
+                   ((u8 !f64-vec) (f64-vec-make 2112 0.0))
+                   (cpan-sz (let ((c1 (fx* (fx+ n 8) pb))) (if (fx> c1 576) c1 576)))
                    ((cpan-raw !f64-vec) (f64-vec-make cpan-sz 0.0))
-                   ((lu0 !f64-vec) (f64-vec-scale (lc/matrix-data a) 1.0))
+                   ((lu0 !f64-vec) (f64-vec-scale ad 1.0))
                    ((cpan0 !f64-vec) (lu-extract-cpan lu0 cpan-raw 0 0 n ch pb n)))
-              (lu-factor-panel 0 lu0 cpan0 u8 swp0 lpiv0 piv0 1 0 0 p1 0 0 pb n ch n))))))))
+              (lu-factor-panel 0 lu0 cpan0 u8 lpiv0 piv0 1 0 0 p1 0 0 pb n ch n))))))))
 
   ;; Computes partial-pivoting LU factorization P*A = L*U for any finite square matrix (singular allowed).
   (def lu ((a lc/Matrix)) -> (res/Result LuFactor str)
@@ -698,15 +713,15 @@
              ((l1 !f64-vec)
               (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set l
                 base (f64-vec-ref u8 j))
-                (fx+ base 1) (f64-vec-ref u8 (fx+ j 260)))
-                (fx+ base 2) (f64-vec-ref u8 (fx+ j 520)))
-                (fx+ base 3) (f64-vec-ref u8 (fx+ j 780))))
+                (fx+ base 1) (f64-vec-ref u8 (fx+ j 264)))
+                (fx+ base 2) (f64-vec-ref u8 (fx+ j 528)))
+                (fx+ base 3) (f64-vec-ref u8 (fx+ j 792))))
              ((l2 !f64-vec)
               (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set l1
-                (fx+ base 4) (f64-vec-ref u8 (fx+ j 1040)))
-                (fx+ base 5) (f64-vec-ref u8 (fx+ j 1300)))
-                (fx+ base 6) (f64-vec-ref u8 (fx+ j 1560)))
-                (fx+ base 7) (f64-vec-ref u8 (fx+ j 1820)))))
+                (fx+ base 4) (f64-vec-ref u8 (fx+ j 1056)))
+                (fx+ base 5) (f64-vec-ref u8 (fx+ j 1320)))
+                (fx+ base 6) (f64-vec-ref u8 (fx+ j 1584)))
+                (fx+ base 7) (f64-vec-ref u8 (fx+ j 1848)))))
         (chol-write-l8 l2 u8 (fx+ j 1) k0 col-off jw n))))
 
   ;; Writes 1 transposed remainder row u0 into column k0 of flat lower-triangular L.
@@ -748,7 +763,7 @@
     (if (fx>= t0 p)
       rtmp
       (let* ((a0 (f64- 0.0 (f64-vec-ref a (fx+ ro (fx+ k0 t0)))))
-             ((r1 !f64-vec) (if (f64= a0 0.0) rtmp (lu-axpy1-off! rtmp 0 u8 (fx* t0 260) a0 0 jw))))
+             ((r1 !f64-vec) (if (f64= a0 0.0) rtmp (lu-axpy1-off! rtmp 0 u8 (fx* t0 264) a0 0 jw))))
         (chol-trsm-tail a r1 u8 ro k0 (fx+ t0 1) p jw))))
 
   ;; Solves one panel TRSM row p into scratch rtmp[0..jw) borrowing a and u8 (uses 1x4 + 1x1 zero-spill SIMD).
@@ -760,11 +775,11 @@
                (a1 (f64- 0.0 (f64-vec-ref a (fx+ rq 1))))
                (a2 (f64- 0.0 (f64-vec-ref a (fx+ rq 2))))
                (a3 (f64- 0.0 (f64-vec-ref a (fx+ rq 3))))
-               ((r1 !f64-vec) (axpy4-off-260! r0 0 u8 0 a0 a1 a2 a3 0 jw)))
+               ((r1 !f64-vec) (axpy4-off-264! r0 0 u8 0 a0 a1 a2 a3 0 jw)))
           (chol-trsm-tail a r1 u8 ro k0 4 p jw))
         (chol-trsm-tail a r0 u8 ro k0 0 p jw))))
 
-  ;; Solves panel TRSM rows p in [0, 8) for column strip [col-off..col-off+jw) into stride-260 slab u8 (borrows a).
+  ;; Solves panel TRSM rows p in [0, 8) for column strip [col-off..col-off+jw) into stride-264 slab u8 (borrows a).
   (def- chol-panel-trsm ((a &f64-vec) (u8 !f64-vec) (rtmp !f64-vec) (k0 i64) (col-off i64) (p i64) (jw i64) (n i64)) -> !f64-vec
     (if (fx>= p 8)
       u8
@@ -774,7 +789,7 @@
              ((r1 !f64-vec) (if (fx= p 0) rtmp (chol-trsm-row a rtmp u8 ro col-off k0 p jw)))
              ((u1 !f64-vec) (if (fx= p 0)
                               (chol-ext-scale-off a (fx+ ro col-off) u8 0 invp 0 jw)
-                              (chol-ext-scale-off r1 0 u8 (fx* p 260) invp 0 jw))))
+                              (chol-ext-scale-off r1 0 u8 (fx* p 264) invp 0 jw))))
         (chol-panel-trsm a u1 r1 k0 col-off (fx+ p 1) jw n))))
 
   ;; Sweeps rows [row..row-end) applying zero-spill 512-bit/256-bit rank-8 update from u8 on strip [col-off..col-off+jw).
@@ -787,7 +802,7 @@
              (a4 (f64- 0.0 (f64-vec-ref a (fx+ rq 4)))) (a5 (f64- 0.0 (f64-vec-ref a (fx+ rq 5))))
              (a6 (f64- 0.0 (f64-vec-ref a (fx+ rq 6)))) (a7 (f64- 0.0 (f64-vec-ref a (fx+ rq 7)))))
         (chol-trail-8
-          (axpy8-off-260! a (fx+ ro col-off) u8 0 a0 a1 a2 a3 a4 a5 a6 a7 js jw)
+          (axpy8-264! a (fx+ ro col-off) u8 a0 a1 a2 a3 a4 a5 a6 a7 js jw)
           u8 (fx+ row 1) row-end k0 col-off jw n))))
 
   ;; Symmetric rank-1 trailing update remainder on upper triangle of working buffer a (w <= 6).
@@ -822,7 +837,7 @@
                      ((a3 !f64-vec) (chol-trail-1 a2 nu0 0 k1 w n)))
                 (chol-step1 a3 nu0 k1 n))))))))
 
-  ;; Strictly self-tail-recursive blocked bs=8 right-looking Cholesky reusing flat a and 16.6 KiB stride-260 u8.
+  ;; Strictly self-tail-recursive blocked bs=8 right-looking Cholesky reusing flat a and 16.5 KiB stride-264 u8.
   ;; mode=0: factor 8x8 diagonal block (p = 0..7); mode=1: strip-mine trailing <= 256-col chunks from col-off.
   (def- chol-step8 ((mode i64) (a !f64-vec) (u8 !f64-vec) (k0 i64) (p i64) (col-off i64) (n i64)) -> (res/Result f64-vec str)
     (cond
@@ -832,7 +847,7 @@
            (chol-step8 0 a u8 k1 0 0 n)
            (let* ((rem (fx- n col-off))
                   (jw (if (fx< rem 256) rem 256))
-                  ((u1 !f64-vec) (chol-panel-trsm a u8 (f64-vec-make 260 0.0) k0 col-off 0 jw n))
+                  ((u1 !f64-vec) (chol-panel-trsm a u8 (f64-vec-make 264 0.0) k0 col-off 0 jw n))
                   ((a1 !f64-vec) (chol-write-l8 a u1 0 k0 col-off jw n))
                   ((a2 !f64-vec) (chol-trail-8 a1 u1 k1 (fx+ col-off jw) k0 col-off jw n)))
              (chol-step8 1 a2 u1 k0 0 (fx+ col-off jw) n)))))
@@ -862,7 +877,7 @@
   ;; Runs single-buffer zero-spill blocked bs=8 Cholesky on validated symmetric matrix data ad (length n * n).
   (def- chol-flat ((ad f64-vec) (n i64)) -> (res/Result f64-vec str)
     (let* ((tot (fx* n n))
-           ((u8 !f64-vec) (f64-vec-make 2080 0.0))
+           ((u8 !f64-vec) (f64-vec-make 2112 0.0))
            ((work !f64-vec) (copy-slice-in ad 0 (f64-vec-make tot 0.0) 0 tot)))
       (chol-step8 0 work u8 0 0 0 n)))
 
@@ -871,9 +886,7 @@
     (match (lc/mat-validate a)
       ((res/Err msg) (res/Err msg))
       ((res/Ok _tot)
-       (let ((m (lc/matrix-rows a))
-             (n (lc/matrix-cols a))
-             (ad (lc/matrix-data a)))
+       (let ((m (lc/matrix-rows a)) (n (lc/matrix-cols a)) (ad (lc/matrix-data a)))
          (cond
            ((not (fx= m n)) (res/Err "linalg: Cholesky requires a square matrix"))
            ((fx= n 0) (res/Ok (lc/make-matrix 0 0 (f64-vec-make 0 0.0))))
@@ -1041,57 +1054,57 @@
               (qr-q-band col v-cols taus (fx- i 1) lo)
               (qr-q-band (f64-vec-axpy sc vi col) v-cols taus (fx- i 1) lo)))))))
 
-  ;; Packs rh rows of flat submatrix M[base-r..base-r+rh, cs..cs+jw) into reusable stride-260 buffer mp.
+  ;; Packs rh rows of flat submatrix M[base-r..base-r+rh, cs..cs+jw) into reusable stride-264 buffer mp.
   (def- wy-pack-strip ((m &f64-vec) (mp !f64-vec) (r i64) (rh i64) (base-r i64) (cs i64) (jw i64) (stride i64)) -> !f64-vec
     (if (fx>= r rh)
       mp
-      (wy-pack-strip m (copy-slice-off m (fx+ (fx* (fx+ base-r r) stride) cs) mp (fx* r 260) 0 jw)
+      (wy-pack-strip m (copy-slice-off m (fx+ (fx* (fx+ base-r r) stride) cs) mp (fx* r 264) 0 jw)
         (fx+ r 1) rh base-r cs jw stride)))
 
   ;; Zeroes n lanes of buffer dst[0..n) via 512-bit/256-bit SIMD stores (for reusing wbuf/zbuf across strips).
   (def- wy-zero-buf ((dst !f64-vec) (j i64) (n i64)) -> !f64-vec
     (if (fx>= j n) dst (wy-zero-buf (f64-vec-set dst j 0.0) (fx+ j 1) n)))
 
-  ;; Accumulates two rows (p, p+1) of W = Y^T * M from row chunk [rb..rb+rh) packed in mp into stride-260 wbuf.
+  ;; Accumulates two rows (p, p+1) of W = Y^T * M from row chunk [rb..rb+rh) packed in mp into stride-264 wbuf.
   (def- wy-wt-2row ((mp &f64-vec) (v0 f64-vec) (v1 f64-vec) (wbuf !f64-vec)
                     (coff i64) (rb i64) (r i64) (rh i64) (jw i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ r 4) rh)
        (let ((gr (fx+ rb r)))
          (wy-wt-2row mp v0 v1
-           (wy-k2x4-260! wbuf coff mp (fx* r 260)
+           (wy-k2x4-264! wbuf coff mp (fx* r 264)
              (f64-vec-ref v0 gr) (f64-vec-ref v0 (fx+ gr 1)) (f64-vec-ref v0 (fx+ gr 2)) (f64-vec-ref v0 (fx+ gr 3))
              (f64-vec-ref v1 gr) (f64-vec-ref v1 (fx+ gr 1)) (f64-vec-ref v1 (fx+ gr 2)) (f64-vec-ref v1 (fx+ gr 3)) 0 jw)
            coff rb (fx+ r 4) rh jw)))
       ((fx< r rh)
        (let* ((gr (fx+ rb r))
-              (mo (fx* r 260))
+              (mo (fx* r 264))
               (a0 (f64-vec-ref v0 gr))
               (a1 (f64-vec-ref v1 gr))
               ((w1 !f64-vec) (if (f64= a0 0.0) wbuf (lu-axpy1-off! wbuf coff mp mo a0 0 jw)))
-              ((w2 !f64-vec) (if (f64= a1 0.0) w1 (lu-axpy1-off! w1 (fx+ coff 260) mp mo a1 0 jw))))
+              ((w2 !f64-vec) (if (f64= a1 0.0) w1 (lu-axpy1-off! w1 (fx+ coff 264) mp mo a1 0 jw))))
          (wy-wt-2row mp v0 v1 w2 coff rb (fx+ r 1) rh jw)))
       (t wbuf)))
 
-  ;; Accumulates one unpaired odd row of W = Y^T * M from row chunk [rb..rb+rh) packed in mp into stride-260 wbuf.
+  ;; Accumulates one unpaired odd row of W = Y^T * M from row chunk [rb..rb+rh) packed in mp into stride-264 wbuf.
   (def- wy-wt-1row ((mp &f64-vec) (vp f64-vec) (wbuf !f64-vec) (coff i64) (rb i64) (r i64) (rh i64) (jw i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ r 8) rh)
        (let ((gr (fx+ rb r)))
          (wy-wt-1row mp vp
-           (axpy8-off-260! wbuf coff mp (fx* r 260)
+           (axpy8-off-264! wbuf coff mp (fx* r 264)
              (f64-vec-ref vp gr) (f64-vec-ref vp (fx+ gr 1)) (f64-vec-ref vp (fx+ gr 2)) (f64-vec-ref vp (fx+ gr 3))
              (f64-vec-ref vp (fx+ gr 4)) (f64-vec-ref vp (fx+ gr 5)) (f64-vec-ref vp (fx+ gr 6)) (f64-vec-ref vp (fx+ gr 7)) 0 jw)
            coff rb (fx+ r 8) rh jw)))
       ((fx<= (fx+ r 4) rh)
        (let ((gr (fx+ rb r)))
          (wy-wt-1row mp vp
-           (axpy4-off-260! wbuf coff mp (fx* r 260)
+           (axpy4-off-264! wbuf coff mp (fx* r 264)
              (f64-vec-ref vp gr) (f64-vec-ref vp (fx+ gr 1)) (f64-vec-ref vp (fx+ gr 2)) (f64-vec-ref vp (fx+ gr 3)) 0 jw)
            coff rb (fx+ r 4) rh jw)))
       ((fx< r rh)
        (let ((a0 (f64-vec-ref vp (fx+ rb r))))
-         (wy-wt-1row mp vp (if (f64= a0 0.0) wbuf (lu-axpy1-off! wbuf coff mp (fx* r 260) a0 0 jw))
+         (wy-wt-1row mp vp (if (f64= a0 0.0) wbuf (lu-axpy1-off! wbuf coff mp (fx* r 264) a0 0 jw))
            coff rb (fx+ r 1) rh jw)))
       (t wbuf)))
 
@@ -1105,16 +1118,16 @@
            wbuf
            (let ((rs (if (fx> p rb) (fx- p rb) 0)))
              (wy-ytm-chunk ycols mp
-               (wy-wt-2row mp (vec-ref ycols p) (vec-ref ycols (fx+ p 1)) wbuf (fx* p 260) rb rs rh jw)
+               (wy-wt-2row mp (vec-ref ycols p) (vec-ref ycols (fx+ p 1)) wbuf (fx* p 264) rb rs rh jw)
                (fx+ p 2) nb rb rh jw))))
         ((fx< p nb)
          (if (fx<= rend p)
            wbuf
            (let ((rs (if (fx> p rb) (fx- p rb) 0)))
-             (wy-wt-1row mp (vec-ref ycols p) wbuf (fx* p 260) rb rs rh jw))))
+             (wy-wt-1row mp (vec-ref ycols p) wbuf (fx* p 264) rb rs rh jw))))
         (t wbuf))))
 
-  ;; Multiplies one row of triangular T (or T^T when trans-p) by flat stride-260 wbuf into zbuf[coff..coff+jw).
+  ;; Multiplies one row of triangular T (or T^T when trans-p) by flat stride-264 wbuf into zbuf[coff..coff+jw).
   (def- wy-mul-t-row ((tmat f64-vec) (wbuf &f64-vec) (zbuf !f64-vec) (coff i64)
                       (p i64) (q i64) (qend i64) (nb i64) (jw i64) (trans-p bool)) -> !f64-vec
     (cond
@@ -1122,7 +1135,7 @@
        (let* ((st (if trans-p nb 1))
               (base (if trans-p (fx+ (fx* q nb) p) (fx+ (fx* p nb) q))))
          (wy-mul-t-row tmat wbuf
-           (axpy8-off-260! zbuf coff wbuf (fx* q 260)
+           (axpy8-off-264! zbuf coff wbuf (fx* q 264)
              (f64-vec-ref tmat base) (f64-vec-ref tmat (fx+ base st))
              (f64-vec-ref tmat (fx+ base (fx* 2 st))) (f64-vec-ref tmat (fx+ base (fx* 3 st)))
              (f64-vec-ref tmat (fx+ base (fx* 4 st))) (f64-vec-ref tmat (fx+ base (fx* 5 st)))
@@ -1132,46 +1145,46 @@
        (let* ((st (if trans-p nb 1))
               (base (if trans-p (fx+ (fx* q nb) p) (fx+ (fx* p nb) q))))
          (wy-mul-t-row tmat wbuf
-           (axpy4-off-260! zbuf coff wbuf (fx* q 260)
+           (axpy4-off-264! zbuf coff wbuf (fx* q 264)
              (f64-vec-ref tmat base) (f64-vec-ref tmat (fx+ base st))
              (f64-vec-ref tmat (fx+ base (fx* 2 st))) (f64-vec-ref tmat (fx+ base (fx* 3 st))) 0 jw)
            coff p (fx+ q 4) qend nb jw trans-p)))
       ((fx< q qend)
        (let ((a0 (f64-vec-ref tmat (if trans-p (fx+ (fx* q nb) p) (fx+ (fx* p nb) q)))))
          (wy-mul-t-row tmat wbuf
-           (if (f64= a0 0.0) zbuf (lu-axpy1-off! zbuf coff wbuf (fx* q 260) a0 0 jw))
+           (if (f64= a0 0.0) zbuf (lu-axpy1-off! zbuf coff wbuf (fx* q 264) a0 0 jw))
            coff p (fx+ q 1) qend nb jw trans-p)))
       (t zbuf)))
 
-  ;; Computes Z = T * W (or T^T * W when trans-p) into flat stride-260 zbuf.
+  ;; Computes Z = T * W (or T^T * W when trans-p) into flat stride-264 zbuf.
   (def- wy-compute-tz ((tmat f64-vec) (wbuf &f64-vec) (zbuf !f64-vec)
                        (p i64) (nb i64) (jw i64) (trans-p bool)) -> !f64-vec
     (if (fx>= p nb)
       zbuf
       (let ((q0 (if trans-p 0 p)) (q1 (if trans-p (fx+ p 1) nb)))
-        (wy-compute-tz tmat wbuf (wy-mul-t-row tmat wbuf zbuf (fx* p 260) p q0 q1 nb jw trans-p)
+        (wy-compute-tz tmat wbuf (wy-mul-t-row tmat wbuf zbuf (fx* p 264) p q0 q1 nb jw trans-p)
           (fx+ p 1) nb jw trans-p))))
 
-  ;; Stores rh rows of stride-260 L1d tile cb back into flat M[base-r..base-r+rh, cs..cs+jw).
+  ;; Stores rh rows of stride-264 L1d tile cb back into flat M[base-r..base-r+rh, cs..cs+jw).
   (def- wy-unpack-strip ((cb &f64-vec) (m !f64-vec) (r i64) (rh i64) (base-r i64) (cs i64) (jw i64) (stride i64)) -> !f64-vec
     (if (fx>= r rh) m
-      (wy-unpack-strip cb (copy-slice-off cb (fx* r 260) m (fx+ (fx* (fx+ base-r r) stride) cs) 0 jw)
+      (wy-unpack-strip cb (copy-slice-off cb (fx* r 264) m (fx+ (fx* (fx+ base-r r) stride) cs) 0 jw)
         (fx+ r 1) rh base-r cs jw stride)))
 
-  ;; Sweeps rh <= 8 L1d-hot rows of cb against 4 rows of zbuf (wy-k2x4-260! = 34.5 GFLOPS 512-bit ZMM, zero L2 traffic!).
+  ;; Sweeps rh <= 8 L1d-hot rows of cb against 4 rows of zbuf (wy-k2x4-264! 512-bit ZMM, zero L2 traffic).
   (def- wy-yz-cb-r4 ((cb !f64-vec) (v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
                      (zbuf &f64-vec) (zoff i64) (r i64) (rh i64) (rb i64) (jw i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ r 2) rh)
        (let ((gr0 (fx+ rb r)) (gr1 (fx+ rb (fx+ r 1))))
          (wy-yz-cb-r4
-           (wy-k2x4-260! cb (fx* r 260) zbuf zoff
+           (wy-k2x4-264! cb (fx* r 264) zbuf zoff
              (f64-vec-ref v0 gr0) (f64-vec-ref v1 gr0) (f64-vec-ref v2 gr0) (f64-vec-ref v3 gr0)
              (f64-vec-ref v0 gr1) (f64-vec-ref v1 gr1) (f64-vec-ref v2 gr1) (f64-vec-ref v3 gr1) 0 jw)
            v0 v1 v2 v3 zbuf zoff (fx+ r 2) rh rb jw)))
       ((fx< r rh)
        (let ((gr (fx+ rb r)))
-         (axpy4-off-260! cb (fx* r 260) zbuf zoff
+         (axpy4-off-264! cb (fx* r 264) zbuf zoff
            (f64-vec-ref v0 gr) (f64-vec-ref v1 gr) (f64-vec-ref v2 gr) (f64-vec-ref v3 gr) 0 jw)))
       (t cb)))
 
@@ -1179,7 +1192,7 @@
   (def- wy-yz-cb-r1 ((cb !f64-vec) (v0 f64-vec) (zbuf &f64-vec) (zoff i64) (r i64) (rh i64) (rb i64) (jw i64)) -> !f64-vec
     (if (fx>= r rh) cb
       (let ((a0 (f64-vec-ref v0 (fx+ rb r))))
-        (wy-yz-cb-r1 (if (f64= a0 0.0) cb (lu-axpy1-off! cb (fx* r 260) zbuf zoff a0 0 jw))
+        (wy-yz-cb-r1 (if (f64= a0 0.0) cb (lu-axpy1-off! cb (fx* r 264) zbuf zoff a0 0 jw))
           v0 zbuf zoff (fx+ r 1) rh rb jw))))
 
   ;; Updates ONE 8-row L1d tile cb against ALL q in [0..nb) of Y * Z before writing back to M ONCE (4x less L2 traffic!).
@@ -1190,16 +1203,16 @@
         ((fx<= (fx+ q 4) nb)
          (wy-yz-cb-q
            (wy-yz-cb-r4 cb (vec-ref ycols q) (vec-ref ycols (fx+ q 1)) (vec-ref ycols (fx+ q 2)) (vec-ref ycols (fx+ q 3))
-             zbuf (fx* q 260) 0 rh rb jw)
+             zbuf (fx* q 264) 0 rh rb jw)
            ycols zbuf (fx+ q 4) nb rb rh jw))
         (t
-         (wy-yz-cb-q (wy-yz-cb-r1 cb (vec-ref ycols q) zbuf (fx* q 260) 0 rh rb jw)
+         (wy-yz-cb-q (wy-yz-cb-r1 cb (vec-ref ycols q) zbuf (fx* q 264) 0 rh rb jw)
            ycols zbuf (fx+ q 1) nb rb rh jw)))))
 
   ;; Fills W_left = Y_top^T for the untouched [I_nb; 0] columns [k0..k0+nb) in wy-accum-q (zero GEMM flops).
   (def- wy-fill-w-ident ((ycols (vec f64-vec)) (wbuf !f64-vec) (p i64) (nb i64)) -> !f64-vec
     (if (fx>= p nb) wbuf
-      (wy-fill-w-ident ycols (copy-slice-off (vec-ref ycols p) 0 wbuf (fx* p 260) 0 nb) (fx+ p 1) nb)))
+      (wy-fill-w-ident ycols (copy-slice-off (vec-ref ycols p) 0 wbuf (fx* p 264) 0 nb) (fx+ p 1) nb)))
 
   ;; Gathers column col-idx of flat row-major a[k0..k0+h, col-idx] directly into fresh length-h buffer dst.
   (def- wy-gather-col-a ((a &f64-vec) (k0 i64) (col-idx i64) (h i64) (n i64) (r i64) (dst !f64-vec)) -> !f64-vec
@@ -1289,13 +1302,13 @@
            ((fx< rb h)
             (let* ((rem (fx- w s0)) (jw (if (fx< rem 256) rem 256)) (cs (fx+ k1 s0))
                    (rrem (fx- h rb)) (rh (if (fx< rrem 12) rrem 12))
-                   ((w0 !f64-vec) (if (fx= rb 0) (wy-zero-buf wbuf 0 (fx* nb 260)) wbuf))
+                   ((w0 !f64-vec) (if (fx= rb 0) (wy-zero-buf wbuf 0 (fx* nb 264)) wbuf))
                    ((mp1 !f64-vec) (wy-pack-strip a mp 0 rh (fx+ k0 rb) cs jw n))
                    ((w1 !f64-vec) (wy-ytm-chunk (wyblock-ycols blk) mp1 w0 0 nb rb rh jw)))
               (wy-qr-driver 1 a q mp1 w1 zbuf ztmp ycols taus tmat blocks k0 nb h 0 s0 (fx+ rb rh) m n k)))
            (t
             (let* ((rem (fx- w s0)) (jw (if (fx< rem 256) rem 256))
-                   ((z0 !f64-vec) (wy-zero-buf zbuf 0 (fx* nb 260)))
+                   ((z0 !f64-vec) (wy-zero-buf zbuf 0 (fx* nb 264)))
                    ((z1 !f64-vec) (wy-compute-tz (wyblock-tmat blk) wbuf z0 0 nb jw t)))
               (wy-qr-driver 4 a q mp wbuf z1 ztmp ycols taus tmat blocks k0 nb h 0 s0 0 m n k))))))
       ((fx= phase 4)
@@ -1312,7 +1325,7 @@
        (if (null blocks)
          (res/Ok (cons a q))
          (let* ((blk (car blocks)) (bk0 (wyblock-k0 blk)) (bnb (wyblock-nb blk)) (bh (wyblock-h blk))
-                (yc (wyblock-ycols blk)) (tm (wyblock-tmat blk)) (wz-len (fx* bnb 260))
+                (yc (wyblock-ycols blk)) (tm (wyblock-tmat blk)) (wz-len (fx* bnb 264))
                 ((w1 !f64-vec) (wy-fill-w-ident yc wbuf 0 bnb))
                 ((z0 !f64-vec) (wy-zero-buf zbuf 0 wz-len))
                 ((z1 !f64-vec) (wy-compute-tz tm w1 z0 0 bnb bnb nil)))
@@ -1333,13 +1346,13 @@
            ((fx< rb h)
             (let* ((rem (fx- w s0)) (jw (if (fx< rem 256) rem 256)) (cs (fx+ k1 s0))
                    (rrem (fx- h rb)) (rh (if (fx< rrem 12) rrem 12))
-                   ((w0 !f64-vec) (if (fx= rb 0) (wy-zero-buf wbuf 0 (fx* nb 260)) wbuf))
+                   ((w0 !f64-vec) (if (fx= rb 0) (wy-zero-buf wbuf 0 (fx* nb 264)) wbuf))
                    ((mp1 !f64-vec) (wy-pack-strip q mp 0 rh (fx+ k0 rb) cs jw k))
                    ((w1 !f64-vec) (wy-ytm-chunk (wyblock-ycols blk) mp1 w0 0 nb rb rh jw)))
               (wy-qr-driver 3 a q mp1 w1 zbuf ztmp ycols taus tmat blocks k0 nb h 0 s0 (fx+ rb rh) m n k)))
            (t
             (let* ((rem (fx- w s0)) (jw (if (fx< rem 256) rem 256))
-                   ((z0 !f64-vec) (wy-zero-buf zbuf 0 (fx* nb 260)))
+                   ((z0 !f64-vec) (wy-zero-buf zbuf 0 (fx* nb 264)))
                    ((z1 !f64-vec) (wy-compute-tz (wyblock-tmat blk) wbuf z0 0 nb jw nil)))
               (wy-qr-driver 5 a q mp wbuf z1 ztmp ycols taus tmat blocks k0 nb h 0 s0 0 m n k))))))
       (t
@@ -1369,9 +1382,9 @@
                   (lc/make-matrix 0 n (f64-vec-make 0 0.0))))
         (let* ((nb0 (if (fx< k 32) k 32))
                (mp-rows (if (fx< m 12) m 12))
-               ((mp !f64-vec) (f64-vec-make (fx* mp-rows 260) 0.0))
-               ((wbuf !f64-vec) (f64-vec-make (fx* nb0 260) 0.0))
-               ((zbuf !f64-vec) (f64-vec-make (fx* nb0 260) 0.0))
+               ((mp !f64-vec) (f64-vec-make (fx* mp-rows 264) 0.0))
+               ((wbuf !f64-vec) (f64-vec-make (fx* nb0 264) 0.0))
+               ((zbuf !f64-vec) (f64-vec-make (fx* nb0 264) 0.0))
                ((ztmp !f64-vec) (f64-vec-make nb0 0.0))
                ((r0 !f64-vec) (copy-slice-in (lc/matrix-data a) 0 (f64-vec-make tot 0.0) 0 tot))
                ((q0 !f64-vec) (wy-init-eye (f64-vec-make (fx* m k) 0.0) 0 k)))
