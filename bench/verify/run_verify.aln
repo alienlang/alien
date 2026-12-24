@@ -3772,6 +3772,9 @@
     (vec "NetPktCheckedExtracted" 'extracted-typed "bench/verify/net_pkt_checked/NetPktCheckedExtracted.lean"
          "lib/net_pkt_checked.aln"
          "@manifest:bench/verify/net_pkt_checked/net_pkt_roots.txt")
+    (vec "ParquetCheckedExtracted" 'extracted-typed "bench/verify/parquet_checked/ParquetCheckedExtracted.lean"
+         "lib/parquet_checked.aln"
+         "@manifest:bench/verify/parquet_checked/parquet_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -4162,6 +4165,7 @@
     (vec "TvCheckReshape" 'proof "bench/verify/tv/TvCheckReshape.lean" nil nil)
     (vec "TvCheckReshapeNeg" 'proof "bench/verify/tv/TvCheckReshapeNeg.lean" nil nil)))
 
+;; List the production roots for the whole-system v4 access policy extraction.
 (def- rv-os-whole-v4-access-roots () -> str ()
   (cat "os.whole_v4_access/os-whole-v4-vault-pq-op-ok,"
        "os.whole_v4_access/os-whole-v4-wl-wifi-roam-ok,"
@@ -8972,6 +8976,7 @@
 ;; True when every error line lies inside `[lo, hi]` and at least one error exists.
 (def rv-t21-errs-in-p (ls (lo i64) (hi i64)) -> bool
   (and (not (null ls)) (rv-t21-all-in-p ls lo hi)))
+;; Check the inclusive line bounds for the remaining diagnostics.
 (def rv-t21-all-in-p (ls (lo i64) (hi i64)) -> bool
   (cond ((null ls) t) ((and (fx>= (car ls) lo) (fx<= (car ls) hi)) (rv-t21-all-in-p (cdr ls) lo hi)) (t nil)))
 
@@ -11893,6 +11898,15 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict net_pkt_checked Init-only allowlist")))
          ((null (member "NetPktCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import NetPktCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "ParquetCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "ParquetCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict parquet_checked Init-only allowlist")))
+         ((null (member "ParquetCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import ParquetCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "AlienDbSafety.lean")
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))
