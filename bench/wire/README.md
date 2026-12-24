@@ -44,14 +44,40 @@ MsgPack and CBOR emit outputs at or below 4 MiB directly into sized affine build
 
 Every arm must match the pinned full SHA-256 of the output before it is timed. The `cbor` input and output digests differ. The timed processes still materialize the entire output but check only a 64-byte sample, so neither full hashing nor writing multi-megabyte files dominates the timing. Reported wall, user+system CPU and peak RSS are process-level medians from the shared Linux `wait4` adapter. They include process startup, fixture read and any schema initialization. `ALLOC_BYTES` is an Alien GC counter collected in a separate invocation, not a comparable cross-runtime heap statistic. Missing allocation counters for other arms are intentional.
 
-## Latest Verified Sweep (`bench/wire/results.json`, CPU 140, 11 Interleaved Reps, GCC 15.2.1, `rustc 1.99.1`, Go 1.27.3, Node v24.19.0, Python 3.12.15, Clang 21.1.0 C ASan+UBSan+LSan PASS, Exact SHA-256 Parity)
+## Recorded results
 
-Alien sweeps **4/4 (`#1` overall)** across all four wire formats on wall-time medians (`1.33x` [`1.327x`] equal-suite geomean vs best native / `1.39x` vs C / `1.34x` vs Rust, all 24 arms `med/min <= 1.136`, max Alien `1.077`, `baseline.c` verified clean under Clang 21.1.0 ASan+UBSan+LSan across all 4 workloads):
+[Median wall times](results.json) in milliseconds. CPU 9, 11 rounds. These timings predate the latest CBOR, MessagePack and Protobuf codec changes. The one-minute load was about 64 to 65. The raw samples show substantial variation; compare the medians rather than treating a single run as representative.
 
-- **`protobuf` (`#1` overall):** Alien **4.12 ms** (**1.33x** faster than Rust `5.49 ms`, **1.49x** faster than C `6.13 ms`, **2.48x** faster than Go `10.20 ms`, **29.26x** Python `120.41 ms`, **31.53x** Node `129.78 ms`).
-- **`msgpack` (`#1` overall):** Alien **4.37 ms** (**1.33x** faster than C `5.82 ms`, **1.40x** faster than Rust `6.13 ms`, **2.22x** faster than Go `9.72 ms`, **22.88x** Python `100.01 ms`, **37.80x** Node `165.22 ms`).
-- **`cbor` (`#1` overall):** Alien **4.31 ms** (**1.35x** faster than Rust `5.81 ms`, **1.38x** faster than C `5.94 ms`, **2.21x** faster than Go `9.53 ms`, **26.10x** Python `112.45 ms`, **37.29x** Node `160.64 ms`).
-- **`cbor-det` (`#1` overall):** Alien **4.48 ms** (**1.29x** faster than Rust `5.79 ms`, **1.35x** faster than C `6.06 ms`, **2.18x** faster than Go `9.76 ms`, **25.36x** Python `113.53 ms`, **36.11x** Node `161.69 ms`).
+Alien has the lowest median on all 4 workloads among the implementations measured. Its geometric mean speedup over the fastest available C, Rust or Go baseline per workload is **1.463x**.
+
+- **`protobuf`**:
+  - Alien: 4.503 ms.
+  - C: 6.682 ms.
+  - Rust: 5.514 ms.
+  - Go: 11.143 ms.
+  - Node.js: 150.444 ms.
+  - Python: 116.966 ms.
+- **`msgpack`**:
+  - Alien: 3.816 ms.
+  - C: 5.648 ms.
+  - Rust: 6.013 ms.
+  - Go: 9.179 ms.
+  - Node.js: 165.883 ms.
+  - Python: 93.943 ms.
+- **`cbor`**:
+  - Alien: 3.727 ms.
+  - C: 6.048 ms.
+  - Rust: 6.060 ms.
+  - Go: 9.369 ms.
+  - Node.js: 171.711 ms.
+  - Python: 106.974 ms.
+- **`cbor-det`**:
+  - Alien: 3.585 ms.
+  - C: 5.861 ms.
+  - Rust: 5.581 ms.
+  - Go: 8.938 ms.
+  - Node.js: 162.738 ms.
+  - Python: 101.065 ms.
 
 Set `ALIEN_OUT_JSON=bench/wire/results.json` or pass `--out-json bench/wire/results.json` to regenerate [`results.json`](results.json) directly from `./bench/wire/run.aln`.
 

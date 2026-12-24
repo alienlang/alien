@@ -20,11 +20,37 @@ The runner needs Linux `taskset` and `uptime`, a C compiler, Rust, Go, Node, and
 
 All six arms consume identical seeded edge lists and preserve row order. Brandes 8c runs independent sources in eight-source batches and reduces the results in the same order as 1c. Louvain uses ascending vertex order, strict modularity gain, at most 32 levels and 100 sweeps per level, and no connectedness refinement. Quantization uses half-away-from-zero bins of `1e-11` for PageRank/modularity and `1e-5` for Brandes. The 32-bit checksum includes every output lane, plus global triangle count, community count and modularity for the SBM. A separate instrumented C binary is checked on every workload with ASan, UBSan and integrated leak detection.
 
-## Latest Verified Results (4/4 `#1` Clean Sweep)
+## Recorded results
 
-Pinned CPU 40 (`40,116,4,36,48,74,90,12` distinct physical cores for 8c) GCC 15.2.1 measurements ([`results.json`](results.json), Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15, Clang 21.1.0 C ASan+UBSan+LSan pass on all 4 workloads, `1.49x` equal-suite geomean vs best native):
+[Median times](results.json) in milliseconds. CPU 10 for single-core runs and CPUs `10,17,20,25,44,46,48,54` for parallel Brandes. One-minute load fell from 32.37 to 31.47. These timings predate later changes to the graph libraries. The runner checks the same checksum on every run and takes the median of three timings.
 
-- **`PageRank` (`#1` overall):** Alien **36.33 ms** (**2.03x** faster than C `73.72 ms`, **2.25x** Rust `81.85 ms`, **3.45x** Go `125.52 ms`, **3.94x** Node `143.29 ms`, **211.75x** Python `7,692.90 ms`).
-- **`Brandes 1c` (`#1` overall):** Alien **75.05 ms** (**1.33x** faster than C `100.17 ms`, **1.46x** Rust `109.78 ms`, **1.65x** Go `123.79 ms`, **1.90x** Node `142.95 ms`, **21.45x** Python `1,609.75 ms`).
-- **`Brandes 8c` (`#1` overall):** Alien **20.97 ms** (**1.62x** faster than C `33.92 ms`, **2.14x** Rust `44.91 ms`, **2.18x** Go `45.78 ms`, **2.76x** Node `57.96 ms`, **30.70x** Python `643.69 ms`).
-- **`Triangles + k-core + Louvain` (`#1` overall):** Alien **28.06 ms** (**1.12x** faster than C `31.51 ms`, **1.31x** Rust `36.70 ms`, **1.53x** Go `42.80 ms`, **2.39x** Node `67.13 ms`, **50.36x** Python `1,413.16 ms`).
+Alien has the lowest median on all 4 workloads among the implementations measured. Its geometric mean speedup over the fastest available C, Rust or Go baseline per workload is **1.715x**.
+
+- **`PageRank`**:
+  - Alien: 27.510 ms.
+  - C: 52.010 ms.
+  - Rust: 54.270 ms.
+  - Go: 89.310 ms.
+  - Node.js: 96.810 ms.
+  - Python: 5,097.020 ms.
+- **`Brandes 1c`**:
+  - Alien: 66.020 ms.
+  - C: 109.530 ms.
+  - Rust: 100.100 ms.
+  - Go: 116.820 ms.
+  - Node.js: 126.150 ms.
+  - Python: 1,463.270 ms.
+- **`Brandes 8c`**:
+  - Alien: 8.600 ms.
+  - C: 24.110 ms.
+  - Rust: 26.130 ms.
+  - Go: 28.070 ms.
+  - Node.js: 43.750 ms.
+  - Python: 335.310 ms.
+- **`Triangles + k-core + Louvain`**:
+  - Alien: 26.850 ms.
+  - C: 28.880 ms.
+  - Rust: 33.380 ms.
+  - Go: 39.020 ms.
+  - Node.js: 56.980 ms.
+  - Python: 1,080.000 ms.

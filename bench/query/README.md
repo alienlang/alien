@@ -13,12 +13,35 @@ export PATH="$PWD/build:$PATH"
 
 Optional overrides: `ALIEN_CC` / `ALIEN_GCC`, `ALIEN_SANITIZER_CC`, `ALIEN_PYTHON_BIN`, `ALIEN_OUT_JSON`.
 
-## Latest Verified Results (`bench/query/results.json`, CPU 24, 7 Reps, GCC 15.2.1, Go 1.27.3, Node v24.19.0, Python 3.9.25, Clang 21.1.0 C ASan+UBSan+LSan Clean)
+## Recorded results
 
-All 19 arms have `med/min <= 1.086` (max Alien `1.060`), and Alien sweeps **5/5 (`100%`) `#1`** (`1.69x` equal-suite geomean vs best native):
+[Median wall times](results.json) in milliseconds. CPU 13, seven rounds. One-minute load rose from 37.90 to 39.53.
 
-- **`sql` (`#1` overall):** Alien **38.48 ms** (**2.28x** faster than C-SQLite3 `87.60 ms`, **2.68x** faster than Python-SQLite3 `103.09 ms`).
-- **`jsonpath` (`#1` overall):** Alien **29.02 ms** (**2.44x** faster than Go `70.94 ms`, **3.52x** faster than Node `102.13 ms`, **5.38x** faster than Python `156.04 ms`).
-- **`graphql` (`#1` overall):** Alien **8.73 ms** (**1.99x** faster than Go `17.39 ms`, **14.33x** faster than Node `125.04 ms`, **27.10x** faster than Python `236.51 ms`).
-- **`diff-5pct` (`#1` overall):** Alien **2.86 ms** (**1.06x** faster than GNU diff `3.04 ms`, **1.35x** faster than C-Myers `3.86 ms`, **160.36x** faster than Python difflib `458.11 ms`).
-- **`diff-20pct` (`#1` overall):** Alien **9.40 ms** (**1.13x** faster than GNU diff `10.61 ms`, **1.16x** faster than C-Myers `10.95 ms`, **45.30x** faster than Python difflib `425.92 ms`).
+SQL, JSONPath and GraphQL require matching output hashes. For diff, C Myers must match the Alien hash. GNU diff and Python difflib can emit different patches if applying each patch reconstructs the target. The sanitizer result covers C Myers on both diff workloads.
+
+Alien has the lowest median on all 5 workloads among the implementations measured. Its geometric mean speedup over the fastest available C, Rust or Go baseline per workload is **1.918x**.
+
+- **`sql`**:
+  - Alien: 26.706 ms.
+  - C (SQLite): 73.542 ms.
+  - Python (SQLite): 88.051 ms.
+- **`jsonpath`**:
+  - Alien: 21.672 ms.
+  - Node.js: 88.092 ms.
+  - Go: 67.436 ms.
+  - Python: 128.353 ms.
+- **`graphql`**:
+  - Alien: 5.920 ms.
+  - Node.js: 113.518 ms.
+  - Go: 14.117 ms.
+  - Python: 202.015 ms.
+- **`diff-5pct`**:
+  - Alien: 2.473 ms.
+  - C (Myers): 3.238 ms.
+  - GNU diff: 2.646 ms.
+  - Python (difflib): 393.027 ms.
+- **`diff-20pct`**:
+  - Alien: 7.727 ms.
+  - C (Myers): 9.166 ms.
+  - GNU diff: 9.406 ms.
+  - Python (difflib): 360.533 ms.

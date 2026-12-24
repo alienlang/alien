@@ -654,6 +654,13 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       - [JSON Schema](../bench/jsonschema/results.json): `1.329x`.
       - [Datalog](../bench/datalog/results.json): `4.114x`.
       - [Ropes and CRDTs](../bench/rope_crdt/results.json): `1.395x`.
+      - [Vector search](../bench/ann/README.md): `1.563x`.
+      - [Graph analytics](../bench/graph_analytics/README.md): `1.715x`.
+      - [JSON and web formats](../bench/json_web/README.md): `2.998x`.
+      - [PEG parsing](../bench/peg/README.md): `1.663x`.
+      - [Queries and diffs](../bench/query/README.md): `1.918x`.
+      - [Regex, CSV and templates](../bench/regcsv/README.md): `2.310x`.
+      - [Wire formats](../bench/wire/README.md): `1.463x`.
     - **[Hashes and sketches](../bench/hash_sketch/README.md):** Alien has the lowest median on all six workloads in the recorded run. XXH32 and SHA-256 are near-ties.
     - **Verified GCC 15.2 + C ASan/UBSan/LSan sweeps (core +
       [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci) domain suites):** `bpe` (`3/3 #1`,
@@ -673,18 +680,14 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       140, 9 rounds, `1.22x` [`1.218x`] suite geomean vs best native, compiled & NumPy `med/min <= 1.128`,
       Node `pf` `1.151` disclosed: `ukf` flipped `#1` `5.64` [`1.04x` C `5.89` / `1.06x` Rust `5.95`], `pf`
       `20.19` [`1.06x` Rust `21.43` / `1.07x` C `21.62`], `graph` `29.40 ms` [`1.63x` C `47.93` / `1.70x`
-      Rust `50.07`]), `wire` (`4/4 #1`, CPU 140, 11 reps, `1.33x` [`1.327x`] suite geomean vs best native,
-      all 24 arms `med/min <= 1.136`, max Alien `1.077`, `baseline.c` Clang 21.1.0 ASan+UBSan+LSan PASS on
-      all 4 workloads: `protobuf` `4.12` [`1.33x` Rust `5.49` / `1.49x` C `6.13`], `msgpack` `4.37` [`1.33x`
-      C `5.82` / `1.40x` Rust `6.13`], `cbor` `4.31` [`1.35x` Rust `5.81` / `1.38x` C `5.94`], `cbor-det`
-      `4.48 ms` [`1.29x` Rust `5.79` / `1.35x` C `6.06`]), `cas` (`4/4 #1`, CPU 140, 7r x 3, `2.40x`
+      Rust `50.07`]), `cas` (`4/4 #1`, CPU 140, 7r x 3, `2.40x`
       [`2.404x`] native geomean on `w1`/`w3`, all 13 arms `med/min <= 1.026`, `baseline.c` Clang 21.1.0
       ASan+UBSan+LSan PASS: `w1` `17.52` [`1.28x` C `__int128` `22.39` / `6.72x` Python `117.73`], `w2`
       `34.28` [`7.06x` Python `241.96`], `w3` `16.21` [`4.52x` Go `73.34` / `4.72x` Node `76.48`], `w4`
       `2.50 ms` [`471.29x` Python SymPy `1,180.57`]), `search` (`4/4 #1`, CPU `140 / 140-147`, 7 rounds,
       Clang 21.1.0 C ASan+UBSan+LSan `CLEAN (hnsw_c, exit 0)`, Alien/C/Rust/Python/NumPy `med/min <= 1.078`,
       Go HNSW query `1.183` disclosed: `bm25` query `29.74 ms` [`33,622.0 QPS`, `2.18x` Rust `64.82` /
-      `3.03x` Go `90.06` / `154.97x` C SQLite3 FTS5] & build `84.58 ms` [`1.42x` Go / `1.62x` Rust], `hnsw`
+      `3.03x` Go `90.06` / `154.97x` SQLite3 FTS5 with different top-10 checksums] & build `84.58 ms` [`1.42x` Go / `1.62x` Rust], `hnsw`
       1c query `90.63 ms` [`1.36x` Rust `123.21` / `1.78x` C `161.46`] & 8c query `15.95 ms`
       [`62,714.6 QPS`, `5.68x` over 1c] & build `2,093.36 ms` [`2.40x` Rust / `3.43x` C]), `chem_kinetics`
       (`3/3 #1`, CPU 140, 9 rounds, `3.23x` [`3.225x`] suite geomean vs best native, all 18 arms
@@ -712,10 +715,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       7r x 3 reps, `3.05x` suite geomean vs best native: `iir` `7.97` [`1.41x` SciPy / `2.27x` C], `fir`
       `13.35` [`1.89x` SciPy / `5.50x` Rust / `5.80x` C], `fftconv` `17.52` [`1.72x` SciPy / `3.23x` C],
       `resmel` `26.83` [`3.22x` Rust / `3.70x` C], `resmel8` `9.95 ms` [`2.01x` C / `2.14x` Rust]),
-      `json_web` (`9/9 #1`, CPU 24, 9 reps, all 41 arms `med/min <= 1.151`, max Alien `1.071`, `2.86x` suite
-      geomean: `json` `18.31` [`1.34x` Rust / `2.09x` C], `sjson` `18.71` [`1.27x` Rust / `2.07x` C],
-      `jsonl` `42.42` [`1.05x` C / `1.51x` Rust], `jsonrpc` `31.11`, `sse` `10.90`, `jwt-hs256` `61.76`,
-      `jwt-eddsa` `97.31`, `semver` `43.27`, `glob` `10.98 ms`), `queue_rely` (`3/3 #1`, CPU 52, 7r, `5.72x`
+      `queue_rely` (`3/3 #1`, CPU 52, 7r, `5.72x`
       suite geomean, all 18 arms `med/min <= 1.037`: `markov` `5.482` [`5.56x` Rust / `5.91x` C], `network`
       `0.600` [`5.06x` C / `5.51x` Rust], `design` `6.642 ms` [`6.06x` NumPy / `6.66x` C / `7.83x` Rust]),
       `fmm_levelset` (`3/3 #1`, CPU 52, 3r, `2.05x` suite geomean, all 18 arms `med/min <= 1.024`: `fmm`
@@ -795,9 +795,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       [`1.79x` C], `radiosity` `0.324` [`1.61x` C], `rating` `7.72 ms` [`2.57x` Rust / `2.71x` C], all 18
       arms `med/min <= 1.069`), `robo` (`3/3 #1`, CPU 40, 5r, `1.61x` suite geomean: RNEA+CRBA `33.36`
       [`1.81x` C / `2.27x` Rust], ABA+RK4 `50.47` [`1.83x` C / `2.73x` Rust], 7-DOF IK `0.504 ms` [`1.26x`
-      Rust / `1.53x` C], all 18 arms `med/min <= 1.102`), `graph_analytics` (`4/4 #1`, CPU 40 / 8 distinct
-      cores, `1.49x` suite geomean: `PageRank` `36.33` [`2.03x` C / `2.25x` Rust], `Brandes 1c` `75.05`
-      [`1.33x` C], `Brandes 8c` `20.97` [`1.62x` C], `Triangles + k-core + Louvain` `28.06 ms` [`1.12x` C]),
+      Rust / `1.53x` C], all 18 arms `med/min <= 1.102`),
       `sdp` (`3/3 #1`, CPU 40, 7r x 3, `1.46x` suite geomean: `admm_maxcut48` `11.22` [`1.69x` C / `1.98x`
       Rust], `ipm_dense20` `4.68` [`1.49x` C / `1.64x` Rust], `psd_proj32` `9.96 ms` [`1.24x` C / `1.32x`
       Rust], all compiled & Python `med/min <= 1.012`, Node `ipm_dense20` `1.533` disclosed), `spatial`
@@ -854,13 +852,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       `2.63` [`1.24x` C / `1.39x` Rust], IPMSM `8.93` [`6.89x` C / `6.97x` Rust], all 18 arms
       `med/min <= 1.065`), `nurbs` (`3/3 #1`, CPU 66, `2.41x` suite geomean: `surface_grid` `5.49` [`1.69x`
       C / `1.78x` Rust], `interpolate_eval` `0.75` [`2.18x` Rust / `2.21x` C], `projections` `4.51` [`3.81x`
-      C / `4.22x` Rust], all 18 arms `med/min <= 1.041`), `query` (`5/5 #1`, CPU 24, `1.69x` suite geomean:
-      `sql` `38.48` [`2.28x` C-SQLite3], `jsonpath` `29.02` [`2.44x` Go], `graphql` `8.73` [`1.99x` Go],
-      `diff-5pct` `2.86` [`1.06x` GNU diff / `1.35x` C-Myers], `diff-20pct` `9.40` [`1.13x` GNU diff /
-      `1.16x` C-Myers], all 19 arms `med/min <= 1.086`), `ann` (`5/5 #1`, CPU1 24 / 8 distinct physical
-      cores, `1.36x` suite geomean: `hnsw_build` `391.32` [`1.42x` Rust / `1.62x` C], `hnsw_query` `29.60`
-      [`1.37x` Rust / `1.45x` C], `pq16_adc` `36.24` [`1.39x` C / `1.79x` Rust], `exact_1c` `12.90` [`1.72x`
-      C / `1.81x` Rust], `exact_8c` `6.29` [`1.02x` Rust / `1.03x` C], all Alien arms `med/min <= 1.147`),
+      C / `4.22x` Rust], all 18 arms `med/min <= 1.041`),
       `atmo_met` (`3/3 #1`, CPU 84, `5.11x` suite geomean: `psychro` `32.89` [`7.70x` C / `8.28x` Rust],
       `sounding` `141.48` [`5.84x` C / `6.15x` Rust], `radiation` `4.21` [`2.96x` C / `3.13x` Rust], all 18
       arms `med/min <= 1.017`), `sph_xpbd` (`3/3 #1`, CPU 84, `2.62x` suite geomean: `wcsph` `9.74` [`2.57x`
@@ -914,11 +906,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       [`1.59x`/`1.60x`], `oufpt` 1c `77.98` vs Rust `123.98` / C `140.09 ms`, `oufpt` 8c `10.19` vs C
       `20.59 ms` [`2.02x`]), `physics2d` (`1/1 #1` on wall time, CPU 74, 7r, `1.91x` suite geomean, all 6
       arms `med/min <= 1.122`: `lane_500` `8.00` vs Rust `15.25` [`1.91x`] / C `20.62 ms` [`2.58x`];
-      peak RSS `2,656 KiB` vs C `1,360` / Rust `1,332` / Go `6,696` / Python `10,824 KiB`), `regcsv`
-      (`6/6 #1` across eligible arms, CPU 154, 9 reps, `2.23x` suite geomean: `regex-scan` `31.11` [`3.81x`
-      Rust / `7.85x` C], `regex-cap` `23.02` [`5.28x` C / `8.48x` Rust], `regex-redos` `0.60` [`1.10x` C
-      CPU], `csv` `31.49` [`1.13x` C], `template` `3.53` [`4.43x` Go], `datetime` `20.50 ms` CPU [`1.15x`
-      C]), `ddg` (`3/3 #1`, CPU 60, 7r, `1.39x` suite geomean, all 18 arms `med/min <= 1.036`:
+      peak RSS `2,656 KiB` vs C `1,360` / Rust `1,332` / Go `6,696` / Python `10,824 KiB`), `ddg` (`3/3 #1`, CPU 60, 7r, `1.39x` suite geomean, all 18 arms `med/min <= 1.036`:
       `cotan_meyer_curvature_10242` `2,792` vs C `3,492` [`1.25x`] / Rust `3,602 us` [`1.29x`], `heat_2562`
       `3,346` vs C `4,593` [`1.37x`] / Rust `8,630 us` [`2.58x`], `mean_curvature_flow_5x2562` `5,467` vs C
       `8,546` [`1.56x`] / Rust `13,579 us` [`2.48x`]), `gopt` (`3/3 #1`, CPU 77: `cmaes` `14.82` [`1.20x`
@@ -973,9 +961,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       `0.036` [`1.52x` C], `match` `1.73 ms` [`4.31x` C]), `pcloud` (CPU 54, 7r, GCC 15.2.1 + Clang 21.1.0 C
       ASan+UBSan+LSan PASS, all 18 arms `med/min <= 1.029`, `2.51x` suite geomean: matched `kd` `30.00`
       [`1.60x` C / `1.75x` Rust], `plane_icp` `22.33` [`7.89x` C / `9.34x` Rust]; `pca_normals` `15.04 ms`
-      [`1.25x` C / `1.39x` Rust, radius-certified 3D grid disclosed]), `peg` (memo-free FastPlan VM, CPU 96,
-      GCC 15.2.1 + Clang 21.1.0 sanitizers pass: `json_2m` `19.8 ms` [`1.41x` C `27.9`], `arith_500k`
-      `13.1 ms` [`1.48x` C `19.4`]), `power_grid` (CPU 16, 7r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan
+      [`1.25x` C / `1.39x` Rust, radius-certified 3D grid disclosed]), `power_grid` (CPU 16, 7r, GCC 15.2.1 + Clang 21.1.0 C ASan+UBSan+LSan
       PASS, all 18 arms `med/min <= 1.094`, `1.67x` suite geomean: AC NR `6.04` [`2.49x` C, sparse AMD-LU],
       DC PTDF/LODF `0.140` [`1.35x` C, matched dense], fault sweep `0.398 ms` [`1.39x` C, sparse AMD-LU]),
       `cryst_xrd` (`w0` windowed recurrence; `w1` is Active WIP below), `comp_lam` (`w2` Pade `[6/6]`;

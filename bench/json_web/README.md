@@ -74,12 +74,65 @@ It builds `diff_cases.aln` (10 families, `CASES_PER_FAMILY` each, an integer in 
 
 Build the driver with `build/alien --lib-dir lib --caps io,fs -O2 --file bench/json_web/driver.aln --bin DRIVER`, generate inputs with `build/alien-run -O2 bench/json_web/fixtures.aln DIR`, and profile one workload directly: `perf stat -e cycles:u -- DRIVER jsonl DIR/logs.jsonl` or `perf record -e cycles:u -- DRIVER glob DIR/glob.txt` (add `-g` to the build for symbols). A third argument writes the full output to a verification file instead of printing the signature.
 
-## Current Results and Open Compiler Optimization Opportunities
+## Recorded results
 
-Latest CPU-24 9-rep in-process measurements (`results.json`, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15, Clang 21.1.0 C ASan+UBSan+LSan clean, all 41 arms `med/min <= 1.151`, max Alien `1.071`, `2.86x` equal-suite geomean vs best native):
+[Median wall times](results.json) in milliseconds. CPU 6, nine rounds. One-minute load rose from 36.00 to 36.67. These timings predate later changes to the JSON, JSON-RPC, SSE, SemVer and glob libraries.
 
-- **Alien #1 on 9 of 9 workloads:** `json` **18.31 ms** (**1.34x** Rust `24.56 ms`, **2.05x** Node `37.54 ms`, **2.09x** C `38.34 ms`, **3.34x** Python `61.11 ms`, **5.43x** Go `99.47 ms`), `sjson` **18.71 ms** (**1.27x** Rust `23.85 ms`, **2.03x** Node `37.90 ms`, **2.07x** C `38.72 ms`, **3.30x** Python `61.67 ms`, **5.31x** Go `99.44 ms`), `jsonl` **42.42 ms** (**1.05x** C `44.73 ms`, **1.51x** Rust `64.05 ms`, **2.86x** Node `121.29 ms`, **6.52x** Python `276.75 ms`, **10.18x** Go `431.86 ms`), `jsonrpc` **31.11 ms** (**2.60x** Node `80.88 ms`, **6.45x** Go `200.61 ms`, **7.76x** Python `241.52 ms`), `sse` **10.90 ms** (**8.03x** Node `87.58 ms`, **8.67x** Go `94.55 ms`, **16.55x** Python `180.43 ms`), `jwt-hs256` **61.76 ms** (**4.57x** Go `282.36 ms`, **5.74x** Python `354.81 ms`, **14.28x** Node `881.70 ms`), `jwt-eddsa` **97.31 ms** (**1.21x** Go `118.16 ms`, **2.23x** Node `216.56 ms`), `semver` **43.27 ms** (**1.94x** Node `83.93 ms`, **2.43x** Go `105.36 ms`, **3.75x** Python `162.27 ms`), `glob` **10.98 ms** (**6.09x** Node `66.84 ms`, **9.95x** Python `109.26 ms`, **17.11x** Go `187.80 ms`).
+The standard library summary uses end-to-end wall time, including startup. The second figure for each implementation measures work inside the process.
 
-Open compiler optimization opportunities on `jsonl`:
+Alien has the lowest median on all 9 workloads among the implementations measured. Its geometric mean speedup over the fastest available C, Rust or Go baseline per workload is **2.998x**.
 
-- **Zero-copy borrowed string slices:** Parsing each JSONL object still allocates fresh GC strings for field keys and string values before `jsonl/filter-encode-lines` inspects and re-emits kept records. Borrowed read-only `str` slices backed by the input buffer would cut allocation and GC traffic on discarded lines and close the remaining gap to C.
+- **`json`**:
+  - Alien: 15.867 ms wall, 14.172 ms in process.
+  - C: 48.586 ms wall, 33.207 ms in process.
+  - Rust: 22.567 ms wall, 20.604 ms in process.
+  - Go: 87.984 ms wall, 84.249 ms in process.
+  - Node.js: 72.487 ms wall, 30.006 ms in process.
+  - Python: 78.347 ms wall, 51.568 ms in process.
+- **`sjson`**:
+  - Alien: 16.128 ms wall, 14.519 ms in process.
+  - C: 47.342 ms wall, 32.763 ms in process.
+  - Rust: 22.153 ms wall, 19.789 ms in process.
+  - Go: 88.012 ms wall, 84.627 ms in process.
+  - Node.js: 72.957 ms wall, 29.950 ms in process.
+  - Python: 76.588 ms wall, 50.064 ms in process.
+- **`jsonl`**:
+  - Alien: 39.100 ms wall, 34.483 ms in process.
+  - C: 42.681 ms wall, 35.973 ms in process.
+  - Rust: 63.212 ms wall, 56.270 ms in process.
+  - Go: 378.071 ms wall, 369.507 ms in process.
+  - Node.js: 175.910 ms wall, 100.842 ms in process.
+  - Python: 269.085 ms wall, 233.567 ms in process.
+- **`jsonrpc`**:
+  - Alien: 27.560 ms wall, 25.808 ms in process.
+  - Go: 179.243 ms wall, 175.101 ms in process.
+  - Node.js: 127.730 ms wall, 72.555 ms in process.
+  - Python: 239.494 ms wall, 212.223 ms in process.
+- **`sse`**:
+  - Alien: 12.472 ms wall, 9.321 ms in process.
+  - Go: 87.303 ms wall, 81.080 ms in process.
+  - Node.js: 139.028 ms wall, 74.696 ms in process.
+  - Python: 196.815 ms wall, 155.664 ms in process.
+- **`jwt-hs256`**:
+  - Alien: 60.014 ms wall, 56.569 ms in process.
+  - Go: 260.024 ms wall, 254.871 ms in process.
+  - Node.js: 775.408 ms wall, 719.015 ms in process.
+  - Python: 329.124 ms wall, 301.749 ms in process.
+- **`jwt-eddsa`**:
+  - Alien: 78.122 ms wall, 76.357 ms in process.
+  - Go: 93.603 ms wall, 89.942 ms in process.
+  - Node.js: 191.538 ms wall, 150.693 ms in process.
+- **`semver`**:
+  - Alien: 39.486 ms wall, 37.144 ms in process.
+  - Go: 91.934 ms wall, 89.470 ms in process.
+  - Node.js: 115.444 ms wall, 69.991 ms in process.
+  - Python: 152.407 ms wall, 126.399 ms in process.
+- **`glob`**:
+  - Alien: 9.884 ms wall, 8.775 ms in process.
+  - Go: 164.988 ms wall, 162.579 ms in process.
+  - Node.js: 92.229 ms wall, 51.445 ms in process.
+  - Python: 113.798 ms wall, 89.061 ms in process.
+
+## Optimization opportunities for `jsonl`
+
+- **Zero-copy borrowed string slices:** Parsing each JSONL object still allocates fresh GC strings for field keys and string values before `jsonl/filter-encode-lines` inspects and re-emits kept records. Borrowed read-only `str` slices backed by the input buffer could reduce allocation and GC traffic on discarded lines.

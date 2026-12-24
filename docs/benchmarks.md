@@ -343,7 +343,7 @@ All six arms and the shared HTTP client inherit the same 16-CPU affinity mask. S
   - **C (`pthreads`/`epoll`):** 468,027.1 (102.9 / 269.6 us, 2,236 KB)
   - **Rust (`std`):** 403,911.1 (56.7 / 1,415.4 us, 3,480 KB)
 
-Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 7 runs, stdlib-only with zero external packages, commit `8a452c781c`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
+Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 7 runs, stdlib-only with zero external packages, commit `8247cacde1`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
 <!-- BENCH:CONCURRENCY_TABLE:END -->
 
 </details>
