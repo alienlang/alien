@@ -760,12 +760,18 @@
               (let (((o2 !f64-vec) (v/u8-to-f64-into! sc1 out base pn)))
                 (stream-plain-doubles s codec (cdr xs) (fx+ base pn) sc1 o2))))))))
 
+  ;; Appends one decoded BYTE_ARRAY page's prefixed Seg onto segs; returns nil on truncated PLAIN payload.
+  (def- push-bytes-page-seg ((pg str) (q i64) (e i64) (base i64) (pn i64) (empty i64-vec)
+                             (segs (list by/Seg))) -> (? (list by/Seg))
+    (match (by/plain-seg pg q e base pn empty 0 t)
+      ((r/Err _e) nil)
+      ((r/Ok seg) (cons seg segs))))
+
   ;; Self-tail-recursive single-chunk ZSTD workspace decoder (reuses one ftab/fscr/htab/htab2 across all pages in c;
-  ;; used by read-column and read-parallel, eliminating duplicate dctx-decode-in! bytecode on Wasm32).
+  ;; freezes decoded BYTE_ARRAY pages in-place via FBIP bytes-from-tvec into L2-hot per-page Segs with 0 bout copy and 0 >1 MiB snapshots).
   (def- stream-zstd-col ((s str) (c m/Chunk) (g i64) (rows i64) (tab f64-vec)
-                         (mode i64) (n i64) (rtot i64) (all-spans (list p/PlainSpan))
-                         (xs (list p/PlainSpan)) (base i64) (dc zstd/Dictionary)
-                         (iout !i64-vec) (fout !f64-vec) (i32out !i32-vec) (bout !u8-vec)
+                         (mode i64) (n i64) (xs (list p/PlainSpan)) (base i64) (dc zstd/Dictionary)
+                         (iout !i64-vec) (fout !f64-vec) (i32out !i32-vec) (segs (list by/Seg))
                          (dst !u8-vec) (ftab (!i64-vec 1280)) (fscr (!i32-vec 320))
                          (htab (!i32-vec 2048)) (htab2 (!i32-vec 2048))) -> (? Column)
     (if (null xs)
@@ -776,31 +782,38 @@
           ((fx= mode 2)
            (let ((sum (f64-vec-sum fout)))
              (if (not (f64= sum sum)) nil (make-column leaf g n empty empty (v/Floats fout (map)) stats rows tab))))
-          (t
-           (let* ((pg (bytes-from-tvec bout 0 rtot))
-                  (segs (coalesced-bytes-seg pg all-spans n rtot empty)))
-             (if (null segs) nil (make-column leaf g n empty empty (v/Bytes segs) stats rows tab))))))
+          (t (make-column leaf g n empty empty (v/Bytes (apply vec (reverse segs))) stats rows tab))))
       (let* ((sp (car xs)) (q (p/plainspan-q sp)) (e (p/plainspan-e sp))
-             (raw (p/plainspan-raw sp)) (pn (p/plainspan-n sp)))
+             (raw (p/plainspan-raw sp)) (pn (p/plainspan-n sp)) (rest (cdr xs)))
         (if (and (not (zw/wksp-active? fscr)) (not (p/plainspan-comp sp)))
-          (stream-zstd-col s c g rows tab mode n rtot all-spans (cdr xs) (fx+ base pn) dc
-                           (if (fx= mode 1) (v/str-to-i64-into! s q iout base pn) iout)
-                           (if (fx= mode 2) (v/str-to-f64-into! s q fout base pn) fout)
-                           (if (fx= mode 4) (v/str-to-i32v-into! s q i32out base pn) i32out)
-                           (if (fx= mode 5) (u8-vec-copy-str bout (p/plainspan-boff sp) (sub s q e)) bout)
-                           dst ftab fscr htab htab2)
-          (let (((fs0 (!i32-vec 320)) (if (zw/wksp-active? fscr) fscr
-                                        (zw/wksp-open-dict-range! fscr s q e dc raw 134217728))))
-            (zw/zctx-wksp-step! (s dc dst ftab fs0 htab htab2) (d1 ft1 fs1 ht1 ht21)
+          (let ((segs1 (if (fx= mode 5) (push-bytes-page-seg s q e base pn (i64-vec-make 0 0) segs) segs)))
+            (if (and (fx= mode 5) (null segs1)) nil
+              (stream-zstd-col s c g rows tab mode n rest (fx+ base pn) dc
+                               (if (fx= mode 1) (v/str-to-i64-into! s q iout base pn) iout)
+                               (if (fx= mode 2) (v/str-to-f64-into! s q fout base pn) fout)
+                               (if (fx= mode 4) (v/str-to-i32v-into! s q i32out base pn) i32out)
+                               (if (null segs1) nil segs1) dst ftab fscr htab htab2)))
+          (let* ((active? (zw/wksp-active? fscr))
+                 ((fs0 (!i32-vec 320)) (if active? fscr
+                                         (zw/wksp-open-dict-range! fscr s q e dc raw 134217728)))
+                 ((d0 !u8-vec) (if active? dst (ensure-page-scratch-for dst 6 raw))))
+            (zw/zctx-wksp-step! (s dc d0 ftab fs0 htab htab2) (d1 ft1 fs1 ht1 ht21)
               (if (zw/wksp-active? fs1)
-                (stream-zstd-col s c g rows tab mode n rtot all-spans xs base dc iout fout i32out bout d1 ft1 fs1 ht1 ht21)
+                (stream-zstd-col s c g rows tab mode n xs base dc iout fout i32out segs d1 ft1 fs1 ht1 ht21)
                 (if (not (and (fx= (i32-vec-ref fs1 288) -1) (fx= (i32-vec-ref fs1 315) 0) (fx= (i32-vec-ref fs1 291) raw))) nil
-                  (stream-zstd-col s c g rows tab mode n rtot all-spans (cdr xs) (fx+ base pn) dc
-                                   (if (fx= mode 1) (v/u8-to-i64-into! d1 iout base pn) iout)
-                                   (if (fx= mode 2) (v/u8-to-f64-into! d1 fout base pn) fout)
-                                   (if (fx= mode 4) (v/u8-to-i32v-into! d1 i32out base pn) i32out)
-                                   (if (fx= mode 5) (u8-vec-copy bout (p/plainspan-boff sp) d1 0 raw) bout)
-                                   d1 ft1 fs1 ht1 ht21)))))))))
+                  (if (fx= mode 5)
+                    (let ((segs1 (push-bytes-page-seg (bytes-from-tvec d1 0 raw) 0 raw base pn (i64-vec-make 0 0) segs)))
+                      (if (null segs1) nil
+                        (let (((d2 !u8-vec) (if (and (pairp rest) (p/plainspan-comp (car rest)))
+                                              (zstd/make-dctx (p/plainspan-raw (car rest)))
+                                              (u8-vec-make 0 0))))
+                          (stream-zstd-col s c g rows tab mode n rest (fx+ base pn) dc
+                                           iout fout i32out segs1 d2 ft1 fs1 ht1 ht21))))
+                    (stream-zstd-col s c g rows tab mode n rest (fx+ base pn) dc
+                                     (if (fx= mode 1) (v/u8-to-i64-into! d1 iout base pn) iout)
+                                     (if (fx= mode 2) (v/u8-to-f64-into! d1 fout base pn) fout)
+                                     (if (fx= mode 4) (v/u8-to-i32v-into! d1 i32out base pn) i32out)
+                                     segs d1 ft1 fs1 ht1 ht21))))))))))
 
   ;; Inflates compressed BYTE_ARRAY pages into per-page Segs (Snappy/LZ4_RAW use zero-copy decompress-range;
   ;; ZSTD chunks use stream-zstd-col / read-zstd-sc).
@@ -859,13 +872,13 @@
           (cond
             ((fx= codec 6)
              (let* ((mode (cond ((fx= ty 1) 4) ((fx= ty 2) 1) ((fx= ty 5) 2) (t 5)))
-                    (rtot (p/plainplan-raw-tot pl))
-                    (col (stream-zstd-col s c g rows tab mode n rtot spans spans 0 (zstd/empty-dictionary)
+                    (col (stream-zstd-col s c g rows tab mode n spans 0 (zstd/empty-dictionary)
                            (if (fx= mode 1) (i64-vec-make n 0) (i64-vec-make 0 0))
                            (if (fx= mode 2) (f64-vec-make n 0.0) (f64-vec-make 0 0.0))
                            (if (fx= mode 4) (i32-vec-make n 0) (i32-vec-make 0 0))
-                           (if (fx= mode 5) (u8-vec-make rtot 0) (u8-vec-make 0 0))
-                           (zstd/make-dctx mx) (zstd/make-zctx-ftab) (zstd/make-zctx-fscr)
+                           nil
+                           (zstd/make-dctx (if (and (fx= mode 5) (pairp spans)) (p/plainspan-raw (car spans)) mx))
+                           (zstd/make-zctx-ftab) (zstd/make-zctx-fscr)
                            (zstd/make-zctx-htab) (zstd/make-zctx-htab))))
                (if (null col) nil (make-step col nbg))))
             ((fx= ty 1)

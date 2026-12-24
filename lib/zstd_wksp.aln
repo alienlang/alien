@@ -566,7 +566,7 @@
           (f-clb (sym "zstd_seq/choose-lbase")) (f-eur (sym "zstd_seq/ensure-u8-room"))
           (f-dlw (sym "zstd_huff/decode-literals-into-at-wksp"))
           (f-pf (sym "zstd_seq/emit-u8-parse-fse")) (f-f1t (sym "zstd_wksp/wksp-fast1-ftab!"))
-          (f-ex0 (sym "zstd_seq/exec-seqs-borrow-0")))
+          (f-ex0 (sym "zstd_seq/exec-seqs-1blk-cmov")))
       `(let* ((s1# ,s-in) (st1# ,st-in) (en1# ,en-in) (ol1# ,ol-in) (wl1# ,wl-in)
               (ok0# (and (fx= ol1# 67108864) (fx= wl1# 8388608)
                          (fx>= st1# 0) (fx<= st1# en1#) (fx<= en1# (len s1#)) (fx>= (fx- en1# st1#) 12)
@@ -616,9 +616,9 @@
               (du-l# (u8-vec-len ,du-in))
               (dnf1# (if (fx> du-l# 64) (fx- du-l# 64) 0))
               ((dc# !u8-vec) (if ok6#
-                               (,f-ex0 s1# "" ,du-in n1# dnf1# nil nil ,ft-o bend1#
+                               (,f-ex0 s1# ,du-in n1# dnf1# ,ft-o bend1#
                                        (i32-vec-ref ,fs-o 273) (i32-vec-ref ,fs-o 260) (i32-vec-ref ,fs-o 264) (i32-vec-ref ,fs-o 268)
-                                       lb1# k1# n1# nil cnt1# 1 4 8 0 db#)
+                                       lb1# k1# n1# cnt1# db#)
                                db#))
               ((,dst-o !u8-vec)
                (cond
