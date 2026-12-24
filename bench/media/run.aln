@@ -13,7 +13,7 @@
 
 ;; ------------------------------------------------------------------------------------------------ pins
 ;; Repository commit whose AlienPic photos and AlienTouch capture the fixtures are generated from.
-(def- fixture-commit () -> str "69b03b567")
+(def- fixture-commit () -> str "e3913f7c2")
 
 ;; Pinned library sources: name, URL, SHA-256, and local file name.
 (def- sources () -> (list (list str)) (w10o/pinned-sources))
