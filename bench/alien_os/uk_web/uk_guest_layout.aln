@@ -26,7 +26,7 @@
     ;; Negotiated features, large-slot free count, live-connection bitmap (4 words), adaptive idle spin, and the
     ;; boot timeline (TSC at entry, KV store built, device live, ready). K-BP-SPIN is written by the VMM.
     (K-H-FEAT 1280) (K-H-BIGN 1288) (K-H-LIVE 1296) (K-BP-SPIN 1328) (K-H-SPIN 1336) (K-T-ENTRY 1344)
-    (K-T-KV 1352) (K-T-VNET 1360) (K-T-READY 1368) (K-P-RXOK 1376) (K-P-FLEN 1384)
+    (K-T-KV 1352) (K-T-VNET 1360) (K-T-READY 1368) (K-P-RXOK 1376) (K-P-FLEN 1384) (K-T-APP 1392) (K-T-BAR 1400)
     ;; Second statistics block (8 u64 counters; order matches uk_vmm.c print_stats) and 256-bit OS ready bitmap.
     (K-S-TSO 1408) (K-S-TXOFF 1416) (K-S-RXOFF 1424) (K-S-GSODROP 1432) (K-S-SPINHIT 1440) (K-S-SPINMISS 1448)
     (K-S-BIGFULL 1456) (K-S-TSOB 1464) (K-H-RDY 1472) (K-S-TXWRAP 1504)
@@ -85,7 +85,7 @@
     ;; virtio-mmio v2 register offsets.
     (K-M-MAGIC 0) (K-M-VER 4) (K-M-DEV 8) (K-M-DFEAT 16) (K-M-DFSEL 20) (K-M-GFEAT 32) (K-M-GFSEL 36)
     (K-M-QSEL 48) (K-M-QMAX 52) (K-M-QNUM 56) (K-M-QREADY 68) (K-M-NOTIFY 80) (K-M-STATUS 112)
-    (K-M-QDESC 128) (K-M-QDRV 144) (K-M-QDEV 160) (K-M-BATCH 240) (K-M-CFGGEN 252) (K-M-CFG 256)
+    (K-M-QDESC 128) (K-M-QDRV 144) (K-M-QDEV 160) (K-M-BATCH 240) (K-M-BACKFILL 244) (K-M-CFGGEN 252) (K-M-CFG 256)
     ;; BCFG v1 batched bring-up block in the boot page (VMM: offer magic, device features, then MAC and status after
     ;; the commit; driver: features, queue size, and both queues' desc / avail / used addresses).
     (K-BC-OFFER 3584) (K-BC-DFEAT 3592) (K-BC-MAC 3600) (K-BC-STATUS 3608) (K-BC-GFEAT 3616) (K-BC-QNUM 3624)

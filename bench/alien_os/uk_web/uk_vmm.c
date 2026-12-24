@@ -41,14 +41,12 @@
 #include <unistd.h>
 
 /* Guest physical layouts (Wave 2 flat + Wave 3 ELF64 W^X). */
-enum { MAX_CPUS = 8, CLI_BYTES = 608, EV_READY = 1 };
-/* Byte offsets in a queue's K-QLEN region (uk_guest_layout.aln K-*): boot TSC stamps, TX used ring. */
-enum { BP_TBOOT = 1344, Q_TXU = 24576 };
+enum { MAX_CPUS = 8, CLI_BYTES = 608, Q_TXU = 24576 };
 /* struct vdev fd slots: the int[FD_N] fd table of the vmm_plan_vhost_* ioctl plans (slot FD_VM is g.vm). */
 enum { FD_VM, FD_VHOST, FD_TAP, FD_KICK, FD_CALL = 5, FD_CAL = 7, FD_N };
-static const uint64_t PT_GPA = 0x1000ULL, PAL_META_GPA = 0x10000ULL, CODE_GPA_FLAT = 0x100000ULL;
+static const uint64_t PT_GPA = 0x1000ULL, CODE_GPA_FLAT = 0x100000ULL;
 static const uint64_t ELF_MAX_BYTES = 6ULL << 20, ELF_TEXT_BASE = 0x400000ULL, SHARED_GPA_FLAT = 0x200000ULL;
-static const uint64_t Q_LEN = 0x800000ULL, F_GUEST_CSUM = 2, F_VERSION_1 = 1ULL << 32;
+static const uint64_t Q_LEN = 0x800000ULL, F_VERSION_1 = 1ULL << 32;
 
 /* Typed Alien-S leaves linked from uk_vmm_leaves.o (prototypes generated via --emit-header). */
 #include "uk_vmm_leaves.h"
@@ -69,14 +67,17 @@ struct rtnl_link_info {
 _Static_assert(sizeof(struct vdev_regs) == 96 && offsetof(struct vdev_regs, q) == 32 &&
                sizeof(struct rtnl_link_info) == 48 && offsetof(struct rtnl_link_info, canon) == 28,
                "vdev_regs / rtnl_link_info ABI must match uk_vmm_leaves.aln");
-_Static_assert(sizeof(struct kvm_cpuid_entry2) == 40 && offsetof(struct kvm_cpuid_entry2, eax) == 12 &&
+_Static_assert(sizeof(struct kvm_userspace_memory_region) == 32 && offsetof(struct kvm_cpuid2, entries) == 8 &&
+               offsetof(struct kvm_userspace_memory_region, userspace_addr) == 24 && TUN_F_CSUM == 1 &&
+               offsetof(struct kvm_userspace_memory_region, memory_size) == 16 && IFNAMSIZ == 16 &&
+               sizeof(struct kvm_cpuid_entry2) == 40 && offsetof(struct kvm_cpuid_entry2, eax) == 12 &&
                offsetof(struct kvm_cpuid_entry2, edx) == 24 && RTM_GETLINK == 18 && RTM_NEWLINK == 16 &&
                IFLA_ALT_IFNAME == 53 && IFF_UP == 1 && sizeof(struct kvm_sregs) == 312 &&
                sizeof(struct kvm_segment) == 24 && offsetof(struct kvm_sregs, efer) == 264 &&
                sizeof(struct kvm_regs) == 144 && offsetof(struct kvm_regs, rdi) == 40 &&
                sizeof(struct kvm_msrs) == 8 && sizeof(struct kvm_msr_entry) == 16 &&
                offsetof(struct kvm_msr_entry, data) == 8 && offsetof(struct kvm_regs, r8) == 64 &&
-               offsetof(struct kvm_regs, rip) == 128 && EINTR == 4 && EAGAIN == 11 && ENOSYS == 38 &&
+               offsetof(struct kvm_regs, rip) == 128 && EINTR == 4 && EAGAIN == 11 && ENOTTY == 25 && ENOSYS == 38 &&
                EOPNOTSUPP == 95 && BPF_MAP_TYPE_ARRAY == 2 && BPF_PROG_TYPE_SOCKET_FILTER == 1 &&
                offsetof(union bpf_attr, max_entries) == 12 && offsetof(union bpf_attr, insns) == 8 &&
                offsetof(union bpf_attr, license) == 16 && sizeof(union bpf_attr) >= 40 && AF_UNIX == 1 &&
@@ -104,7 +105,7 @@ struct vcpu {
   pthread_t th;
   uint64_t ctr[C_NUM]; /* exits, wakes, lazy prefault req/done bytes (prefault_range) */
   uint64_t lazy[3];     /* idle backfill [cur, end) + chunk (vmm_lazy_bounds) */
-  int64_t created_ns;
+  int64_t created_ns, create_ns, run_tsc;
 };
 
 static struct {
@@ -114,60 +115,46 @@ static struct {
   int64_t dev_lo[MAX_CPUS], dev_hi[MAX_CPUS], dev_owner[MAX_CPUS], kick[MAX_CPUS], busyloop[MAX_CPUS];
   int kvm, vm, is_elf, link_held, need_up;
   int tap_off, devices_live, tap_ifidx, rtnl_sock, claim_fd, can_prefault; /* can_prefault: __atomic_* only */
-  char tap_canon[IFNAMSIZ];
-  atomic_int stop;
+  struct kvm_userspace_memory_region region;
+  atomic_int stop, mem_ready;
   atomic_uint rtnl_seq;
-  pthread_mutex_t tap_lock, rtnl_lock, link_lock;
-  pthread_t tap_th;
-  pthread_barrier_t bar_pf, bar_setup, bar_run;
+  pthread_mutex_t tap_lock, rtnl_lock, link_lock, mem_lock;
+  pthread_cond_t mem_cv;
+  pthread_t tap_th, elf_th;
+  pthread_barrier_t bar_mem, bar_pf, bar_setup, bar_run;
   uint8_t *mem, elf_perms[3072];
   uint64_t elf_meta[80]; /* vmm_validate_elf64: entry, pal_ctx, fatal_ret, nload, code bytes, ..., PT_LOADs @8 */
-  uint64_t mem_size, q_gpa, code_len, want_xcr0, cpu_feat, wall_boot_ns;
+  uint64_t mem_size, q_gpa, cpu_plan, wall_boot_ns;
   uint64_t pf_boot[2], lay[7]; /* boot prefault req/done bytes (fixed before vCPUs run); guest layout record */
   int64_t tsc[MAX_CPUS][4]; /* per vCPU: KVM_GET_TSC_KHZ, TSC, MONOTONIC_RAW midpoint, half-width (vmm_tsc_check) */
   long run_size;
   const char *kernel, *tap;
-  struct kvm_cpuid2 *cpuid_base, *cpuid_fb;
   struct vdev dev[MAX_CPUS];
   struct vcpu cpu[MAX_CPUS];
-  int64_t t0_ns, t_kvm_ns, prefault_ns, t_vhost_ns[MAX_CPUS];
+  int64_t t0_ns, t_kvm_ns, elf_load_ns, kvm_vm_ns, prefault_ns, t_vhost_ns[MAX_CPUS], t_vhost_join_ns[MAX_CPUS];
 } g = {.tap_off = -1, .rtnl_sock = -1, .claim_fd = -1, .tap_lock = PTHREAD_MUTEX_INITIALIZER,
        .rtnl_lock = PTHREAD_MUTEX_INITIALIZER, .link_lock = PTHREAD_MUTEX_INITIALIZER,
+       .mem_lock = PTHREAD_MUTEX_INITIALIZER, .mem_cv = PTHREAD_COND_INITIALIZER,
        .dev = {[0 ... MAX_CPUS - 1] = {.fd = {[FD_VHOST] = -1, [FD_TAP] = -1}, .lock = PTHREAD_MUTEX_INITIALIZER}}};
 _Static_assert(offsetof(__typeof__(g), busyloop) + sizeof(g.busyloop) == CLI_BYTES, "CLI block: see uk_vmm_leaves.aln");
 #define CLI ((const uint8_t *)&g), CLI_BYTES /* the CLI block argument pair of the vmm_* leaves */
 #define ADDR(p) ((int64_t)(uintptr_t)(p))
+#define INPUT(obj) (const uint8_t *)&(obj), sizeof(obj)
+#define OUTPUT(obj) (uint8_t *)&(obj), sizeof(obj)
 
 static atomic_int dying;
-
-__attribute__((noreturn)) static void exit_once(int code) {
-  if (atomic_exchange(&dying, 1)) for (;;) pause();
-  exit(code);
+__attribute__((noreturn)) static void exit_once(int c) { if (atomic_exchange(&dying, 1)) for (;;) pause(); exit(c); }
+__attribute__((noreturn)) static void die(const char *w) {
+  fprintf(stderr, "uk_vmm: %s: %s\n", w, strerror(errno)); exit_once(1);
 }
-
-__attribute__((noreturn)) static void die(const char *what) {
-  fprintf(stderr, "uk_vmm: %s: %s\n", what, strerror(errno));
-  exit_once(1);
-}
-
-__attribute__((noreturn)) static void fail(const char *msg) {
-  fprintf(stderr, "uk_vmm: %s\n", msg);
-  exit_once(1);
-}
-
+__attribute__((noreturn)) static void fail(const char *m) { fprintf(stderr, "uk_vmm: %s\n", m); exit_once(1); }
 static int64_t clk_ns(clockid_t clk) {
-  struct timespec t;
-  if (clock_gettime(clk, &t) < 0) die("clock_gettime");
+  struct timespec t; if (clock_gettime(clk, &t) < 0) die("clock_gettime");
   return (int64_t)t.tv_sec * 1000000000LL + (int64_t)t.tv_nsec;
 }
-
 static int64_t now_ns(void) { return clk_ns(CLOCK_MONOTONIC) - g.t0_ns; }
-
 __attribute__((noreturn)) static void usage(void) {
-  uint8_t text[1024];
-  int64_t n = vmm_cli_usage(text, sizeof(text));
-  fwrite(text, 1, n > 0 ? (size_t)n : 0, stderr);
-  exit(2);
+  uint8_t t[1024]; int64_t n = vmm_cli_usage(t, sizeof(t)); fwrite(t, 1, n > 0 ? (size_t)n : 0, stderr); exit(2);
 }
 
 /* vmm_cli_opt applies each `--key value` pair; vmm_cli_finish validates, partitions and plans. */
@@ -212,10 +199,9 @@ static void load_and_validate_kernel(void) {
   size_t sz = (size_t)st.st_size, hlen = sz < 4096 ? sz : 4096;
   uint8_t hdr[4096], extra = 0;
   pread_exact(fd, hdr, hlen, 0);
-  g.is_elf = (hlen >= 4 && memcmp(hdr, "\x7f" "ELF", 4) == 0);
-  int64_t msz = vmm_guest_layout((uint8_t *)g.lay, sizeof(g.lay), (const uint8_t *)&g, CLI_BYTES, g.is_elf,
-                                 (int64_t)sz); /* also checks a flat kernel's size and --entry-off */
+  int64_t msz = vmm_image_layout(OUTPUT(g.lay), CLI, hdr, hlen, sz);
   if (msz < 0) fail("flat kernel requires valid --entry-off, <= 1 MiB, and --queues >= --cpus");
+  g.is_elf = (int)g.lay[0];
   g.q_gpa = g.lay[3];
   g.mem_size = (uint64_t)msz;
   (void)prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0);
@@ -226,25 +212,22 @@ static void load_and_validate_kernel(void) {
   madvise(g.mem, g.mem_size, MADV_NOHUGEPAGE);
   if (!g.is_elf) (void)madvise(g.mem + SHARED_GPA_FLAT, 0x200000, MADV_HUGEPAGE);
   if (g.is_elf) {
-    uint8_t *meta = (uint8_t *)g.elf_meta;
-    int64_t rc = vmm_validate_elf64_hdr(hdr, (int64_t)hlen, (int64_t)sz, g.elf_perms, sizeof(g.elf_perms), meta,
-                                        sizeof(g.elf_meta));
-    const uint64_t *m = g.elf_meta;
-    if (rc == 0 && m[6] >= m[5] && m[5] <= sz) { /* section headers in the tail file[m[5]..sz) after PT_LOAD data */
+    int64_t rc = vmm_elf_load_plan(hdr, hlen, sz, OUTPUT(g.elf_perms), OUTPUT(g.elf_meta));
+    if (rc == 0) { /* section headers in the tail after PT_LOAD data */
       load_segments(fd, NULL);
-      size_t tlen = sz - (size_t)m[5];
+      size_t base = g.elf_meta[5], tlen = sz - base;
       uint8_t tstack[16384], *tbuf = tlen <= sizeof(tstack) ? tstack : malloc(tlen ? tlen : 1);
       if (!tbuf) fail("oom");
-      pread_exact(fd, tbuf, tlen, (off_t)m[5]);
-      rc = vmm_validate_elf64_tail(tbuf, (int64_t)tlen, (int64_t)m[5], (int64_t)sz, meta, sizeof(g.elf_meta));
+      pread_exact(fd, tbuf, tlen, (off_t)base);
+      rc = vmm_validate_elf64_tail(tbuf, tlen, base, sz, OUTPUT(g.elf_meta));
       if (tbuf != tstack) free(tbuf);
-    } else if (rc == 0) rc = 1;
+    }
     if (rc == 1) {
       uint8_t *kbuf = malloc(sz);
       if (!kbuf) fail("oom");
       memcpy(kbuf, hdr, hlen);
       if (sz > hlen) pread_exact(fd, kbuf + hlen, sz - hlen, (off_t)hlen);
-      rc = vmm_validate_elf64(kbuf, (int64_t)sz, g.elf_perms, sizeof(g.elf_perms), meta, sizeof(g.elf_meta));
+      rc = vmm_validate_elf64(kbuf, sz, OUTPUT(g.elf_perms), OUTPUT(g.elf_meta));
       if (rc == 0) load_segments(fd, kbuf);
       free(kbuf);
     }
@@ -253,9 +236,7 @@ static void load_and_validate_kernel(void) {
       fprintf(stderr, "uk_vmm: malformed ELF64 kernel (code %lld)\n", (long long)rc);
       exit_once(1);
     }
-    g.code_len = m[4];
   } else {
-    g.code_len = (uint64_t)sz;
     memcpy(g.mem + CODE_GPA_FLAT, hdr, hlen);
     if (sz > hlen) pread_exact(fd, g.mem + CODE_GPA_FLAT + hlen, sz - hlen, (off_t)hlen);
   }
@@ -263,42 +244,36 @@ static void load_and_validate_kernel(void) {
   do { tail = pread(fd, &extra, 1, (off_t)sz); } while (tail < 0 && errno == EINTR);
   close(fd);
   if (tail != 0) fail("kernel file grew concurrently during read");
-  g.lay[4] = g.code_len;
-  g.lay[5] = g.elf_meta[3];
-}
-
-static void build_guest_pt(void) {
-  if (vmm_build_pt(g.mem + PT_GPA, 0xA000, g.elf_perms, sizeof(g.elf_perms), (const uint8_t *)g.lay, sizeof(g.lay),
-                   (int64_t)g.mem_size) != 0)
+  if (vmm_finish_image(g.mem, g.mem_size, ADDR(g.mem), OUTPUT(g.lay), INPUT(g.elf_meta), INPUT(g.elf_perms),
+                       OUTPUT(g.region)))
     fail(g.is_elf ? "ELF64 W^X page-table build/self-verify failed" : "flat page-table build failed");
 }
 
-/* CPUID template (stripped to want_xcr0) and its x87/SSE-only fallback for hosts that refuse XCR0. */
+static void *elf_load_main(void *arg) {
+  int64_t t0 = now_ns();
+  load_and_validate_kernel();
+  g.elf_load_ns = now_ns() - t0;
+  return arg;
+}
+
+static uint64_t cpuid_base[1 + 4096 * 5], cpuid_fb[1 + 4096 * 5]; /* kvm_cpuid2 + 4096 entries, in BSS */
+/* cpu_plan: XCR0 in the low 16 bits, then RDRAND, RDSEED and invariant TSC. */
 static void init_cpuid_template(void) {
-  size_t bytes = sizeof(struct kvm_cpuid2) + 4096 * sizeof(struct kvm_cpuid_entry2);
-  struct kvm_cpuid2 *c = calloc(1, bytes);
-  if (!c || !(g.cpuid_fb = malloc(bytes))) fail("oom");
-  c->nent = 4096;
-  if (ioctl(g.kvm, KVM_GET_SUPPORTED_CPUID, c) < 0)
+  cpuid_base[0] = 4096;
+  if (ioctl(g.kvm, KVM_GET_SUPPORTED_CPUID, cpuid_base) < 0)
     die(errno == E2BIG ? "KVM_GET_SUPPORTED_CPUID exceeded 4096 entries" : "KVM_GET_SUPPORTED_CPUID");
-  int cap_xcrs = ioctl(g.kvm, KVM_CHECK_EXTENSION, KVM_CAP_XCRS) > 0 ? 1 : 0;
-  int64_t eb = (int64_t)c->nent * (int64_t)sizeof(struct kvm_cpuid_entry2);
-  int64_t res = vmm_cpuid_scan((const uint8_t *)c->entries, eb, c->nent, (g.simd_mode & 3) | (cap_xcrs << 2));
-  if (res < 0) fail("KVM guest CPUID lacks required FXSR/SSE/SSE2");
-  g.want_xcr0 = (uint64_t)(res & 0xffff);
-  g.cpu_feat = (uint64_t)res >> 16; /* bit 0 RDRAND, 1 RDSEED, 2 invariant TSC */
-  vmm_cpuid_strip((uint8_t *)c->entries, eb, c->nent, (int64_t)g.want_xcr0);
-  memcpy(g.cpuid_fb, c, sizeof(*c) + (size_t)eb);
-  vmm_cpuid_strip((uint8_t *)g.cpuid_fb->entries, eb, c->nent, 0);
-  g.cpuid_base = c;
+  int cap = ioctl(g.kvm, KVM_CHECK_EXTENSION, KVM_CAP_XCRS);
+  int64_t plan = vmm_cpu_templates(OUTPUT(cpuid_base), OUTPUT(cpuid_fb), g.simd_mode, cap);
+  if (plan < 0) fail("KVM guest CPUID lacks required FXSR/SSE/SSE2");
+  g.cpu_plan = (uint64_t)plan;
 }
 
 /* CPUID + long-mode sregs (vmm_fill_sregs) with XCR0; a refused XCR0 retries once with the fallback template. */
 static void setup_vcpu_sregs_and_simd(struct vcpu *v) {
   struct kvm_sregs sr;
   if (ioctl(v->fd, KVM_GET_SREGS, &sr) < 0) die("KVM_GET_SREGS");
-  for (uint64_t xcr0 = g.want_xcr0;; xcr0 = 0) {
-    if (ioctl(v->fd, KVM_SET_CPUID2, xcr0 == g.want_xcr0 ? g.cpuid_base : g.cpuid_fb) < 0) die("KVM_SET_CPUID2");
+  for (uint64_t xcr0 = g.cpu_plan & 0xffff;; xcr0 = 0) {
+    if (ioctl(v->fd, KVM_SET_CPUID2, xcr0 ? cpuid_base : cpuid_fb) < 0) die("KVM_SET_CPUID2");
     vmm_fill_sregs((uint8_t *)&sr, sizeof(sr), (int64_t)PT_GPA, xcr0 >= 3);
     if (ioctl(v->fd, KVM_SET_SREGS, &sr) < 0) die("KVM_SET_SREGS");
     struct kvm_xcrs x = {.nr_xcrs = 1, .xcrs = {{.xcr = 0, .value = xcr0}}}, rb = {0};
@@ -318,19 +293,22 @@ static void fill_random(void *buf, size_t n) {
   }
 }
 
-/* Host address of byte `off` in queue k's region (uk_guest_layout.aln offsets, see the BP_* / Q_* enum). */
-static uint64_t *qw(int64_t k, int off) { return (uint64_t *)(g.mem + g.q_gpa + (uint64_t)k * Q_LEN + (uint64_t)off); }
+static uint8_t *queue_base(int64_t k) { return g.mem + g.q_gpa + k * Q_LEN; }
+
+static int64_t vcpu_tsc(int fd) {
+  uint64_t msr[3] = {1, 0x10}; /* kvm_msrs + kvm_msr_entry {IA32_TSC} */
+  if (ioctl(fd, KVM_GET_MSRS, msr) != 1) die("KVM_GET_MSRS(IA32_TSC)");
+  return (int64_t)msr[2];
+}
 
 static void sample_vcpu_tsc(struct vcpu *v) {
-  uint64_t msr[3] = {1, 0x10}; /* kvm_msrs {nmsrs=1, pad=0} + kvm_msr_entry {index=IA32_TSC, reserved=0, data} */
   int64_t s[5]; /* MONOTONIC_RAW and (vCPU 0) REALTIME brackets around the TSC read (vmm_tsc_bracket) */
   for (int tries = 0; tries < 64; tries++) {
     s[2] = v->idx == 0 ? clk_ns(CLOCK_REALTIME) : 0;
     s[0] = clk_ns(CLOCK_MONOTONIC_RAW);
-    if (ioctl(v->fd, KVM_GET_MSRS, msr) != 1) die("KVM_GET_MSRS(IA32_TSC)");
+    s[4] = vcpu_tsc(v->fd);
     s[1] = clk_ns(CLOCK_MONOTONIC_RAW);
     s[3] = v->idx == 0 ? clk_ns(CLOCK_REALTIME) : 0;
-    s[4] = (int64_t)msr[2];
     if (vmm_tsc_bracket((uint8_t *)g.tsc[v->idx], 32, (uint8_t *)&g.wall_boot_ns, 8, (const uint8_t *)s, sizeof(s),
                         v->idx == 0))
       break;
@@ -340,22 +318,19 @@ static void sample_vcpu_tsc(struct vcpu *v) {
 
 static void finalize_elf_pal_meta(void) {
   (void)madvise(g.mem + g.q_gpa, g.mem_size - g.q_gpa, MADV_HUGEPAGE); /* after the 4 KiB boot prefault */
-  unsigned a = 0, b = 0, c = 0, d = 0, hv = 0, host_inv = 0;
-  if (__get_cpuid(1u, &a, &b, &c, &d)) hv = (c >> 31) & 1u;
-  if (__get_cpuid(0x80000007u, &a, &b, &c, &d)) host_inv = (d >> 8) & 1u;
+  unsigned a, b, c, d, leaf1 = 0, power = 0;
+  __get_cpuid(1u, &a, &b, &leaf1, &d);
+  __get_cpuid(0x80000007u, &a, &b, &c, &power);
   if (ioctl(g.kvm, KVM_CHECK_EXTENSION, KVM_CAP_GET_TSC_KHZ) <= 0) fail("KVM lacks KVM_CAP_GET_TSC_KHZ");
-  /* Bare metal requires CPUID(0x80000007).EDX bit 8 (INVTSC); nested KVM (HV=1) relies on KVM_GET_TSC_KHZ > 0. */
-  if (!(g.cpu_feat & 4) && !host_inv && !hv) fail("host CPU lacks invariant TSC (CPUID 0x80000007.EDX bit 8)");
-  uint64_t cfg[3] = {g.wall_boot_ns, (uint64_t)g.nqueues, g.cpu_feat & 3}; /* see vmm_fill_pal_meta */
   uint8_t seeds[256];
   fill_random(seeds, sizeof(seeds));
-  int64_t rc = vmm_fill_pal_meta(g.mem + PAL_META_GPA, 0x10000, (const uint8_t *)g.tsc, 32 * g.ncpu,
-                                 (const uint8_t *)cfg, sizeof(cfg), seeds, 256);
+  int64_t rc = vmm_install_pal(g.mem, g.mem_size, g.elf_meta[1], (const uint8_t *)g.tsc, 32 * g.ncpu,
+                               INPUT(seeds), g.wall_boot_ns, g.nqueues, g.cpu_plan >> 16, leaf1, power);
   explicit_bzero(seeds, sizeof(seeds));
+  if (rc == -5) fail("host CPU lacks invariant TSC (CPUID 0x80000007.EDX bit 8)");
   if (rc == -2) fail("KVM_GET_TSC_KHZ mismatch across vCPUs");
   if (rc != 0)
     fail(rc == -3 ? "cross-vCPU TSC skew >= 100 us" : rc == -4 ? "TSC skew not bounded" : "vmm_fill_pal_meta failed");
-  *(uint64_t *)(g.mem + g.elf_meta[1]) = PAL_META_GPA; /* the guest's alienos_pal_ctx */
 }
 
 /* Index-addressed rtnetlink TAP resolution, queue precondition & link control;
@@ -401,17 +376,16 @@ out:
   return ret;
 }
 
-static int rtnl_getlink_once(int by_idx, const char *name, int use_alt, struct rtnl_link_info *out) {
+static int rtnl_getlink(struct rtnl_link_info *out) {
   uint8_t req[288];
-  uint32_t seq = atomic_fetch_add(&g.rtnl_seq, 1) + 1;
-  int64_t rlen = vmm_build_rtnl_getlink(req, sizeof(req), seq, by_idx > 0 ? by_idx : (use_alt ? -1 : 0),
-                                        (const uint8_t *)(name ? name : ""), name ? (int64_t)strlen(name) : 0);
-  return rlen < 0 ? -EINVAL : rtnl_transact(req, (size_t)rlen, seq, out);
-}
-
-static int rtnl_resolve_tap(const char *name, struct rtnl_link_info *out) {
-  int rc = strlen(name) < IFNAMSIZ ? rtnl_getlink_once(0, name, 0, out) : -ENODEV;
-  return rc != -ENODEV ? rc : rtnl_getlink_once(0, name, 1, out);
+  for (int retry = 0; retry <= 1; retry++) {
+    uint32_t seq = atomic_fetch_add(&g.rtnl_seq, 1) + 1;
+    int64_t n = vmm_getlink_plan(OUTPUT(req), seq, g.tap_ifidx, (const uint8_t *)g.tap, strlen(g.tap), retry);
+    if (n <= 0) return n < 0 ? -EINVAL : -ENODEV;
+    int rc = rtnl_transact(req, (size_t)n, seq, out);
+    if (rc != -ENODEV) return rc;
+  }
+  return -ENODEV;
 }
 
 static int tap_link_try(int up) {
@@ -446,15 +420,13 @@ static void set_steering(int tapfd) {
   int fds[3] = {-1, -1, -1}; /* round-robin slot map, counter map, program */
   union bpf_attr a;
   uint8_t prog[544];
-  for (int i = 0; i < 2 && g.nqueues > 1 && g.steer_rr; i++)
-    if (vmm_bpf_map_attr((uint8_t *)&a, sizeof(a), i ? 1 : 65536) || (fds[i] = bpf(BPF_MAP_CREATE, &a)) < 0)
-      die("BPF_MAP_CREATE");
-  if (g.nqueues > 1) {
-    int64_t cnt = g.steer_rr ? vmm_build_bpf_rr(prog, sizeof(prog), g.nqueues, fds[0], fds[1])
-                             : vmm_build_bpf_hash(prog, sizeof(prog), g.nqueues);
-    if (cnt <= 0 || vmm_bpf_prog_attr((uint8_t *)&a, sizeof(a), ADDR(prog), cnt, ADDR("GPL")))
-      fail("vmm_build_bpf failed");
-    if ((fds[2] = bpf(BPF_PROG_LOAD, &a)) < 0) die("BPF_PROG_LOAD");
+  for (;;) {
+    int i = vmm_steering_step(OUTPUT(a), OUTPUT(prog), ADDR(prog), ADDR("GPL"), g.nqueues, g.steer_rr,
+                              fds[0], fds[1], fds[2]);
+    if (i == 3) break;
+    if (i < 0 || i > 2) fail("vmm_steering_step");
+    fds[i] = bpf(i == 2 ? BPF_PROG_LOAD : BPF_MAP_CREATE, &a);
+    if (fds[i] < 0) die(i == 2 ? "BPF_PROG_LOAD" : "BPF_MAP_CREATE");
   }
   if (ioctl(tapfd, TUNSETSTEERINGEBPF, &fds[2]) < 0) die("TUNSETSTEERINGEBPF");
   for (int i = 0; i < 3; i++) if (fds[i] >= 0) close(fds[i]);
@@ -464,7 +436,7 @@ static void *setup_tap_queues(void *arg) {
   g.rtnl_sock = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
   if (g.rtnl_sock < 0) die("socket NETLINK_ROUTE");
   struct rtnl_link_info li;
-  int rc = rtnl_resolve_tap(g.tap, &li);
+  int rc = rtnl_getlink(&li);
   if (rc < 0) { errno = -rc; die("RTM_GETLINK (--tap)"); }
   if (!li.is_tun) fail("--tap is not a tun/tap interface");
   g.tap_ifidx = (int)li.ifidx;
@@ -477,40 +449,33 @@ static void *setup_tap_queues(void *arg) {
     if (errno == EADDRINUSE) fail("another uk_vmm is using this TAP");
     die("bind (TAP claim)");
   }
-  int64_t qc = rtnl_getlink_once(g.tap_ifidx, NULL, 0, &li) ? 1 : vmm_tap_queues((const uint8_t *)&li, sizeof(li), 0);
+  int64_t qc = rtnl_getlink(&li) ? 1 : vmm_tap_queues(INPUT(li), 0);
   if (qc == 1) fail("TAP disappeared after claim");
   if (qc == 2) fail("TAP lacks multi_queue queue-count attributes");
   if (qc == 3) {
     fprintf(stderr, "uk_vmm: TAP already has attached queues (active=%u disabled=%u)\n", li.numq, li.disq);
     exit_once(1);
   }
-  memcpy(g.tap_canon, li.canon, IFNAMSIZ);
   for (int k = 0, hdr = 12; k < g.nqueues; k++) {
     struct ifreq ifr = {.ifr_flags = IFF_TAP | IFF_NO_PI | IFF_VNET_HDR | IFF_MULTI_QUEUE};
-    memcpy(ifr.ifr_name, g.tap_canon, IFNAMSIZ - 1);
+    memcpy(ifr.ifr_name, li.canon, IFNAMSIZ - 1);
     int fd = g.dev[k].fd[FD_TAP] = open("/dev/net/tun", O_RDWR | O_CLOEXEC);
-    if (fd < 0 || ioctl(fd, TUNSETIFF, &ifr) < 0) {
-      close_partial_taps(k + 1);
-      die("attach TAP queue (open /dev/net/tun, TUNSETIFF)");
-    }
+    if (fd < 0 || ioctl(fd, TUNSETIFF, &ifr) < 0) { close_partial_taps(k + 1); die("attach TAP queue"); }
     /* Each queue must sit on the claimed ifindex (a delete-and-recreate under the same name gets a new one). */
     memset(&ifr, 0, sizeof(ifr));
     if (ioctl(fd, TUNGETIFF, &ifr) || ioctl(g.rtnl_sock, SIOCGIFINDEX, &ifr) || ifr.ifr_ifindex != g.tap_ifidx) {
-      close_partial_taps(k + 1);
-      fail("TAP ifindex changed during queue attach");
+      close_partial_taps(k + 1); fail("TAP ifindex changed during queue attach");
     }
     if (ioctl(fd, TUNSETVNETHDRSZ, &hdr) < 0) die("TUNSETVNETHDRSZ");
     if (ioctl(fd, TUNSETOFFLOAD, 0) < 0) die("TUNSETOFFLOAD");
   }
-  if (rtnl_getlink_once(g.tap_ifidx, NULL, 0, &li) || vmm_tap_queues((const uint8_t *)&li, sizeof(li), g.nqueues)) {
-    close_partial_taps(g.nqueues);
-    fail("TAP queue count mismatch after attach");
-  }
+  int link = rtnl_getlink(&li) ? -1 : vmm_link_plan(INPUT(li), g.nqueues);
+  if (link < 0) { close_partial_taps(g.nqueues); fail("TAP queue count mismatch after attach"); }
   /* Hold originally-UP multi-queue TAP down during boot; never bring an initially-DOWN TAP up on rejected kernels. */
-  int hold = g.nqueues > 1 && (li.flags & IFF_UP), bad = 0;
+  int bad = 0;
   pthread_mutex_lock(&g.link_lock);
-  if (hold) bad = atexit(restore_link) || ((g.link_held = 1) && tap_link_try(0));
-  if (hold || !(li.flags & IFF_UP)) g.need_up = 1;
+  if (link == 2 && !(bad = atexit(restore_link))) { g.link_held = 1; bad = tap_link_try(0); }
+  g.need_up = link != 0;
   pthread_mutex_unlock(&g.link_lock);
   if (bad) { close_partial_taps(g.nqueues); fail("atexit / RTM_NEWLINK (TAP link down)"); }
   for (int k = 0; k < g.nqueues && g.nqueues > 1; k++) drain_queue(g.dev[k].fd[FD_TAP]);
@@ -521,8 +486,8 @@ static void *setup_tap_queues(void *arg) {
 /* ---- Prefault (zero-preserving host touch + checked KVM_PRE_FAULT_MEMORY retry loop) ----
  * ctr = requested / prefaulted bytes, bumped atomically: g.pf_boot (boot set, immutable once vCPUs run) or a
  * vCPU's lazy idle-backfill ctr[C_PF_REQ..] (read by print_stats); can_prefault is shared too (__atomic_* only). */
-static void prefault_range(int vcpu_fd, uint64_t gpa_flags, uint64_t size, uint64_t *ctr) {
-  if (!size) return;
+static uint64_t prefault_range(int vcpu_fd, uint64_t gpa_flags, uint64_t size, uint64_t *ctr) {
+  if (!size) return 0;
   int64_t gpa = vmm_pf_range((int64_t)gpa_flags, (int64_t)size, (int64_t)g.mem_size); /* bit 0: skip madvise */
   if (gpa < 0) fail("invalid prefault range");
   if (!(gpa_flags & 1)) {
@@ -535,8 +500,9 @@ static void prefault_range(int vcpu_fd, uint64_t gpa_flags, uint64_t size, uint6
     if (!backed) vmm_touch_pages(g.mem, (int64_t)g.mem_size, gpa, (int64_t)size);
   }
   __atomic_fetch_add(&ctr[0], size, __ATOMIC_RELAXED);
+  uint64_t done = 0;
 #if defined(KVM_CAP_PRE_FAULT_MEMORY) && defined(KVM_PRE_FAULT_MEMORY)
-  if (!__atomic_load_n(&g.can_prefault, __ATOMIC_RELAXED)) return;
+  if (!__atomic_load_n(&g.can_prefault, __ATOMIC_RELAXED)) return 0;
   struct kvm_pre_fault_memory pf = {.gpa = (uint64_t)gpa, .size = size, .flags = 0};
   uint64_t st[7] = {(uint64_t)gpa, size, 0, 0, 0, size / 4096}; /* vmm_prefault_step state */
   for (int64_t act = 0; act == 0 && pf.size > 0;) {
@@ -544,7 +510,7 @@ static void prefault_range(int vcpu_fd, uint64_t gpa_flags, uint64_t size, uint6
     int r = ioctl(vcpu_fd, KVM_PRE_FAULT_MEMORY, &pf), err = errno;
     act = vmm_prefault_step((const uint8_t *)&pf, sizeof(pf), (uint8_t *)st, sizeof(st), r, err);
     if (act == -1) fail("KVM_PRE_FAULT_MEMORY: malformed progress");
-    __atomic_fetch_add(&ctr[1], st[6], __ATOMIC_RELAXED);
+    __atomic_fetch_add(&ctr[1], st[6], __ATOMIC_RELAXED); done += st[6];
     if (act == -2) fail("KVM_PRE_FAULT_MEMORY: invalid progress");
     if (act == 2) __atomic_store_n(&g.can_prefault, 0, __ATOMIC_RELAXED);
     if (act == 3) { errno = err; die("KVM_PRE_FAULT_MEMORY"); }
@@ -552,21 +518,13 @@ static void prefault_range(int vcpu_fd, uint64_t gpa_flags, uint64_t size, uint6
 #else
   (void)vcpu_fd;
 #endif
+  return done;
 }
 
 static void prefault_boot_working_set(int vcpu_fd, int idx) {
   if (!g.prefault) return;
-#if defined(KVM_CAP_PRE_FAULT_MEMORY) && defined(KVM_PRE_FAULT_MEMORY)
-  int ext_fd = g.kvm;
-#ifdef KVM_CAP_CHECK_EXTENSION_VM
-  if (ioctl(g.kvm, KVM_CHECK_EXTENSION, KVM_CAP_CHECK_EXTENSION_VM) > 0) ext_fd = g.vm;
-#endif
-  if (ioctl(ext_fd, KVM_CHECK_EXTENSION, KVM_CAP_PRE_FAULT_MEMORY) > 0)
-    __atomic_store_n(&g.can_prefault, 1, __ATOMIC_RELAXED);
-#endif
   uint64_t ranges[256];
-  int64_t nr = vmm_build_prefault_list((const uint8_t *)g.elf_meta, sizeof(g.elf_meta), (const uint8_t *)g.lay,
-                                       sizeof(g.lay), idx, (uint8_t *)ranges, sizeof(ranges));
+  int64_t nr = vmm_build_prefault_list(INPUT(g.elf_meta), INPUT(g.lay), idx, OUTPUT(ranges));
   for (int64_t i = 0; i < nr; i++) prefault_range(vcpu_fd, ranges[i * 2], ranges[i * 2 + 1], g.pf_boot);
 }
 
@@ -602,6 +560,11 @@ static void *vhost_prepare(void *queue) {
   if (!(f & F_VERSION_1)) fail("vhost-net lacks VIRTIO_F_VERSION_1");
   for (int i = FD_KICK; i < FD_CAL + !!g.calibrate; i++)
     if ((d->fd[i] = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) < 0) die("eventfd");
+  if (!atomic_load_explicit(&g.mem_ready, memory_order_acquire)) {
+    pthread_mutex_lock(&g.mem_lock);
+    while (!atomic_load_explicit(&g.mem_ready, memory_order_relaxed)) pthread_cond_wait(&g.mem_cv, &g.mem_lock);
+    pthread_mutex_unlock(&g.mem_lock);
+  }
   run_plan(d->fd, plan, vmm_plan_vhost_prepare((uint8_t *)plan, sizeof(plan), (uint8_t *)arg, sizeof(arg), ADDR(arg),
                                                CLI, (const uint8_t *)d->fd, 32, k, (int64_t)g.q_gpa, ADDR(g.mem)));
   if (g.calibrate) close(d->fd[FD_CAL]); /* KVM holds its own reference */
@@ -609,7 +572,6 @@ static void *vhost_prepare(void *queue) {
   return NULL;
 }
 
-/* Joins every queue's vhost_prepare thread (callers hold tap_lock). */
 static void join_prepared(void) {
   for (int k = 0; k < g.nqueues; k++) {
     if (!g.dev[k].prepared && pthread_join(g.dev[k].prep, NULL)) fail("pthread_join prepare");
@@ -620,19 +582,20 @@ static void join_prepared(void) {
 static int vhost_start(int k) {
   struct vdev *d = &g.dev[k];
   uint64_t arg[16], plan[8 * 8];
-  unsigned off = (d->r.gfeat & F_GUEST_CSUM) ? TUN_F_CSUM : 0;
+  int64_t tj0 = now_ns();
   pthread_mutex_lock(&g.tap_lock);
   join_prepared(); /* Queue 0 joins TAP attach for all queues before the plan snapshots the backend fd. */
-  int64_t n = vmm_plan_vhost_start((uint8_t *)plan, sizeof(plan), (uint8_t *)arg, sizeof(arg), ADDR(arg), CLI,
-                                   (const uint8_t *)&d->r, 96, (const uint8_t *)d->fd, 32, k, (int64_t)g.q_gpa,
-                                   ADDR(g.mem));
-  int agree = n != -2 && (g.tap_off < 0 || g.tap_off == (int)off); /* -2: not startable (vmm_dev_ready) */
-  if (agree && g.tap_off < 0) {
+  g.t_vhost_join_ns[k] = now_ns() - tj0;
+  int64_t n = vmm_plan_vhost_start(OUTPUT(plan), OUTPUT(arg), ADDR(arg), CLI, INPUT(d->r), INPUT(d->fd),
+                                   k, g.q_gpa, ADDR(g.mem));
+  if (n == -1) fail("vmm_plan_vhost_start");
+  int off = vmm_tap_offload(n, d->r.gfeat, g.tap_off);
+  if (off >= 0 && g.tap_off < 0) {
     if (ioctl(d->fd[FD_TAP], TUNSETOFFLOAD, off) < 0) die("TUNSETOFFLOAD");
-    g.tap_off = (int)off;
+    g.tap_off = off;
   }
   pthread_mutex_unlock(&g.tap_lock);
-  if (!agree) return -1;
+  if (off < 0) return -1;
   run_plan(d->fd, plan, n);
   __atomic_store_n(&d->r.configured, 1, __ATOMIC_RELEASE);
   g.t_vhost_ns[k] = now_ns();
@@ -649,53 +612,56 @@ static int vhost_start(int k) {
 
 static void handle_mmio(struct vcpu *v) {
   struct kvm_run *r = v->run;
-  uint64_t a = r->mmio.phys_addr, off = a & 0xfff; /* 4 KiB device windows */
+  uint64_t a = r->mmio.phys_addr;
   int64_t k = vmm_mmio_route((int64_t)a, r->mmio.len, g.nqueues, g.dev_lo[v->idx], g.dev_hi[v->idx]);
   if (k < 0) {
     fprintf(stderr, "uk_vmm: vcpu %d: bad or unowned MMIO gpa=0x%llx len=%u\n", v->idx, (ull)a, r->mmio.len);
     exit_once(1);
   }
   struct vdev *d = &g.dev[k];
-  uint8_t *vr = (uint8_t *)&d->r, *bp = (uint8_t *)qw(k, 0);
-  int64_t df = vmm_dev_features(CLI);
   pthread_mutex_lock(&d->lock);
-  int64_t act = vmm_mmio_exit(vr, sizeof(d->r), bp, 4096, r->mmio.data, 8, (int64_t)off, r->mmio.is_write, df,
-                              g.mac_last, -1);
+  int64_t act = vmm_mmio_exit(OUTPUT(d->r), queue_base(k), 4096, OUTPUT(r->mmio.data), a, r->mmio.is_write, CLI, -1);
   if (act < 0) fail("guest reset a live device (unsupported)");
   if (act == 1) /* DRIVER_OK: start the device, then complete (or fail) the status write */
-    vmm_mmio_exit(vr, sizeof(d->r), bp, 4096, r->mmio.data, 8, (int64_t)off, 1, df, g.mac_last, vhost_start(k) == 0);
+    vmm_mmio_exit(OUTPUT(d->r), queue_base(k), 4096, OUTPUT(r->mmio.data), a, 1, CLI, vhost_start(k) == 0);
   pthread_mutex_unlock(&d->lock);
+  if (act == 2) { /* vendor 0xf4 read: poll-mode bounded post-ready lazy prefault step */
+    uint64_t at = v->lazy[0];
+    int64_t sz = vmm_poll_backfill(OUTPUT(v->lazy), OUTPUT(r->mmio.data),
+                                   __atomic_load_n(&g.can_prefault, __ATOMIC_RELAXED));
+    if (sz > 0 && prefault_range(v->fd, at, (uint64_t)sz, &v->ctr[C_PF_REQ]) < (uint64_t)sz) {
+      v->lazy[0] = at; memset(r->mmio.data, 0, 4);
+    }
+  }
 }
 
 static void handle_io(struct vcpu *v) {
   struct kvm_run *r = v->run;
+  if (r->io.data_offset > (uint64_t)g.run_size) fail("invalid KVM I/O offset");
   uint8_t *p = (uint8_t *)r + r->io.data_offset;
-  int64_t kind = vmm_io_kind(r->io.direction, r->io.port, r->io.size, r->io.count); /* 1 debug byte, 2 event word */
-  if (kind == 1) {
-    fputc(p[0], stderr);
+  int64_t kind = vmm_port_exit(p, g.run_size - r->io.data_offset, r->io.direction, r->io.port,
+                               r->io.size, r->io.count, CLI);
+  if (kind == 1) { fputc(p[0], stderr); return; }
+  if (kind == 2 || kind == 3) {
+    int64_t sample[] = {v->idx, now_ns(), g.t_kvm_ns, v->created_ns, g.elf_load_ns, g.kvm_vm_ns, v->create_ns,
+                        v->run_tsc, g.pf_boot[0], g.pf_boot[1], g.prefault_ns, g.tsc[v->idx][0]};
+    uint8_t line[1024], scratch[88];
+    int64_t n = vmm_boot_report(OUTPUT(line), CLI, g.mem, g.mem_size, g.q_gpa, INPUT(sample),
+                                INPUT(g.t_vhost_ns), INPUT(g.t_vhost_join_ns), OUTPUT(scratch));
+    if (n < 0) fail("vmm_boot_report");
+    fwrite(line, 1, (size_t)n, stdout);
+    fflush(stdout);
+    if (kind == 3) sched_yield();
     return;
   }
-  if (kind == 2) {
+  if (kind == 4) {
     uint32_t ev;
-    memcpy(&ev, p, 4);
-    if ((ev >> 8) == EV_READY) {
-      int64_t k0 = g.dev_lo[v->idx], nd = g.dev_hi[v->idx] - k0, n;
-      int64_t in[11] = {v->idx, now_ns(), g.t_kvm_ns, v->created_ns, 0, 0, 0, 0, g.pf_boot[0], g.pf_boot[1],
-                        g.prefault_ns}; /* vhost time and boot phases: filled in by vmm_fmt_ready */
-      uint8_t line[512];
-      if ((n = vmm_fmt_ready(line, sizeof(line), (uint8_t *)in, sizeof(in), (const uint8_t *)(g.t_vhost_ns + k0),
-                             8 * nd, (const uint8_t *)qw(k0, BP_TBOOT), nd > 0 ? 32 : 0, g.tsc[v->idx][0])) < 0)
-        fail("vmm_fmt_ready");
-      fwrite(line, 1, (size_t)n, stdout);
-      fflush(stdout);
-      if (g.ncpu == 1 && g.nqueues == 1) sched_yield();
-      return;
-    }
+    memcpy(&ev, p, sizeof(ev));
     fprintf(stderr, "uk_vmm: vcpu %d: guest fatal event 0x%x\n", v->idx, ev);
     exit_once(3);
   }
-  fprintf(stderr, "uk_vmm: vcpu %d: disallowed port I/O port=0x%x dir=%u size=%u\n", v->idx, r->io.port,
-          r->io.direction, r->io.size);
+  fprintf(stderr, "uk_vmm: vcpu %d: disallowed port I/O port=0x%x dir=%u size=%u\n",
+          v->idx, r->io.port, r->io.direction, r->io.size);
   exit_once(1);
 }
 
@@ -716,7 +682,7 @@ static void halt_wait(struct vcpu *v) {
   for (int64_t k = g.dev_lo[v->idx]; k < g.dev_hi[v->idx]; k++) {
     struct vdev *d = &g.dev[k];
     if (!__atomic_load_n(&d->r.configured, __ATOMIC_ACQUIRE)) continue;
-    int64_t plan = vmm_halt_queue((uint8_t *)qw(k, 0), Q_TXU + 2); /* kicks deferred to this exit (K-H-KICKMODE 1) */
+    int64_t plan = vmm_halt_queue(queue_base(k), Q_TXU + 2); /* deferred kicks (K-H-KICKMODE 1) */
     if (plan & 1) (void)!write(d->fd[FD_KICK + 1], &one, 8);
     if (plan & 2) (void)!write(d->fd[FD_KICK], &one, 8);
     p[nfds++] = (struct pollfd){d->fd[FD_CALL], POLLIN, 0};
@@ -736,39 +702,35 @@ static void halt_wait(struct vcpu *v) {
 
 static void on_sigusr1(int s) { (void)s; }
 static void on_stop_sig(int s) {
-  (void)s;
-  atomic_store(&g.stop, 1);
-  if (g.cpu[0].run) g.cpu[0].run->immediate_exit = 1;
+  (void)s; atomic_store(&g.stop, 1); if (g.cpu[0].run) g.cpu[0].run->immediate_exit = 1;
 }
 
-static void vcpu_init(struct vcpu *v) {
-  cpu_set_t orig;
+static void vcpu_create_early(struct vcpu *v) { /* no guest RAM / ELF dependency: runs in parallel with elf_th (P1) */
+  int64_t t0 = now_ns(); cpu_set_t orig;
   if (g.npin) pin_self_cpu(g.pin[v->idx], &orig);
-  v->fd = ioctl(g.vm, KVM_CREATE_VCPU, v->idx);
-  if (v->fd < 0) die("KVM_CREATE_VCPU");
+  if ((v->fd = ioctl(g.vm, KVM_CREATE_VCPU, v->idx)) < 0) die("KVM_CREATE_VCPU");
   v->run = mmap(NULL, (size_t)g.run_size, PROT_READ | PROT_WRITE, MAP_SHARED, v->fd, 0);
   if (v->run == MAP_FAILED) die("mmap kvm_run");
   setup_vcpu_sregs_and_simd(v);
   int khz = ioctl(v->fd, KVM_GET_TSC_KHZ, 0);
   if (khz <= 0) die("KVM_GET_TSC_KHZ");
-  g.tsc[v->idx][0] = khz;
-  v->created_ns = now_ns();
-  struct kvm_regs r; /* vmm_vcpu_boot: boot regs, owned queues' boot blocks and the idle backfill bounds */
-  uint64_t seed[MAX_CPUS];
+  g.tsc[v->idx][0] = khz; v->create_ns = now_ns() - t0;
+}
+
+static void vcpu_boot_regs(struct vcpu *v) { /* runs strictly after elf_th join + KVM_SET_USER_MEMORY_REGION */
+  int64_t t0 = now_ns(); struct kvm_regs r; uint64_t seed[MAX_CPUS];
   fill_random(seed, sizeof(seed));
-  if (vmm_vcpu_boot((uint8_t *)&r, sizeof(r), g.mem, (int64_t)g.mem_size, CLI, (const uint8_t *)g.lay, sizeof(g.lay),
-                    (const uint8_t *)g.elf_meta, sizeof(g.elf_meta), v->idx, khz, (uint8_t *)seed, 64,
-                    (uint8_t *)v->lazy, 24))
+  if (vmm_vcpu_boot(OUTPUT(r), g.mem, g.mem_size, CLI, INPUT(g.lay), INPUT(g.elf_meta), v->idx, g.tsc[v->idx][0],
+                    INPUT(seed), OUTPUT(v->lazy)))
     fail("vmm_vcpu_boot");
   if (ioctl(v->fd, KVM_SET_REGS, &r) < 0) die("KVM_SET_REGS");
+  v->create_ns += now_ns() - t0; v->created_ns = now_ns();
 }
 
 static void vcpu_run_loop(struct vcpu *v) {
+  v->run_tsc = vcpu_tsc(v->fd);
   while (!atomic_load(&g.stop)) {
-    if (ioctl(v->fd, KVM_RUN, 0) < 0) {
-      if (errno == EINTR) continue;
-      die("KVM_RUN");
-    }
+    if (ioctl(v->fd, KVM_RUN, 0) < 0) { if (errno == EINTR) continue; die("KVM_RUN"); }
     switch (v->run->exit_reason) {
     case KVM_EXIT_MMIO: v->ctr[C_MMIO]++; handle_mmio(v); break;
     case KVM_EXIT_HLT: v->ctr[C_HLT]++; halt_wait(v); break;
@@ -784,46 +746,41 @@ static void vcpu_run_loop(struct vcpu *v) {
 
 static void *vcpu_main(void *arg) {
   struct vcpu *v = arg;
-  vcpu_init(v);
+  vcpu_create_early(v);
+  pthread_barrier_wait(&g.bar_mem);
+  vcpu_boot_regs(v);
   pthread_barrier_wait(&g.bar_pf);
   int64_t pf_t0 = !v->idx ? now_ns() : 0;
-  prefault_boot_working_set(v->fd, v->idx); /* in parallel */
+  prefault_boot_working_set(v->fd, v->idx);
   pthread_barrier_wait(&g.bar_pf);
   if (!v->idx && g.prefault) g.prefault_ns = now_ns() - pf_t0;
   if (g.is_elf) sample_vcpu_tsc(v);
   pthread_barrier_wait(&g.bar_setup);
   pthread_barrier_wait(&g.bar_run);
-  sigset_t un;
-  vmm_sigset((uint8_t *)&un, sizeof(un), 1LL << (SIGUSR1 - 1));
-  pthread_sigmask(SIG_UNBLOCK, &un, NULL);
+  sigset_t un; vmm_sigset((uint8_t *)&un, sizeof(un), 1LL << (SIGUSR1 - 1)); pthread_sigmask(SIG_UNBLOCK, &un, NULL);
   vcpu_run_loop(v);
   return NULL;
 }
 
 static uint64_t proc_kib(const char *path, const char *key) {
   static char buf[16384];
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
-  ssize_t n = fd < 0 ? 0 : read(fd, buf, sizeof(buf));
+  int fd = open(path, O_RDONLY | O_CLOEXEC); ssize_t n = fd < 0 ? 0 : read(fd, buf, sizeof(buf));
   if (fd >= 0) close(fd);
   return (uint64_t)vmm_proc_kib((const uint8_t *)buf, n > 0 ? n : 0, (const uint8_t *)key, (int64_t)strlen(key));
 }
 
-/* Exit report (UK_STATS / UK_CAL / UK_MEM / UK_HEAP lines, formatted by vmm_fmt_stats). */
 static void print_stats(void) {
   static uint8_t out[32768];
-  size_t pages = g.mem_size / 4096;
-  uint8_t *res = malloc(pages); /* guest RAM residency (mincore) */
+  size_t pages = g.mem_size / 4096; uint8_t *res = malloc(pages);
   if (res && mincore(g.mem, g.mem_size, res)) pages = 0;
-  uint64_t sc[49], host[7 + C_NUM * MAX_CPUS] = {g.is_elf, g.q_gpa, g.mem_size / 1024, 0,
-                                                proc_kib("/proc/self/status", "VmHWM:"),
-                                                proc_kib("/proc/self/smaps_rollup", "AnonHugePages:"), g.code_len};
-  for (int vi = 0; vi < g.ncpu; vi++) memcpy(host + 7 + C_NUM * vi, g.cpu[vi].ctr, sizeof(g.cpu[vi].ctr));
-  int64_t n = vmm_fmt_stats(out, sizeof(out), (uint8_t *)sc, sizeof(sc), (const uint8_t *)&g, CLI_BYTES, g.mem,
-                            (int64_t)g.mem_size, res, res ? (int64_t)pages : 0, (const uint8_t *)host, sizeof(host));
+  uint64_t sc[49], counters[MAX_CPUS][C_NUM] = {0};
+  for (int i = 0; i < g.ncpu; i++) memcpy(counters[i], g.cpu[i].ctr, sizeof(counters[i]));
+  int64_t n = vmm_fmt_stats(OUTPUT(out), OUTPUT(sc), CLI, g.mem, g.mem_size, res, res ? pages : 0, INPUT(g.lay),
+                            INPUT(counters), proc_kib("/proc/self/status", "VmHWM:"),
+                            proc_kib("/proc/self/smaps_rollup", "AnonHugePages:"));
   free(res);
   if (n < 0) fail("vmm_fmt_stats");
-  fwrite(out, 1, (size_t)n, stdout);
-  fflush(stdout);
+  fwrite(out, 1, (size_t)n, stdout); fflush(stdout);
 }
 
 static void host_syscall_ns(void) {
@@ -833,39 +790,36 @@ static void host_syscall_ns(void) {
 }
 
 int main(int argc, char **argv) {
-  g.t0_ns = clk_ns(CLOCK_MONOTONIC);
-  parse_args(argc, argv);
-  if (g.calibrate) host_syscall_ns();
+  g.t0_ns = clk_ns(CLOCK_MONOTONIC); parse_args(argc, argv); if (g.calibrate) host_syscall_ns();
   sigset_t block;
   vmm_sigset((uint8_t *)&block, sizeof(block), 1LL << (SIGTERM - 1) | 1LL << (SIGINT - 1) | 1LL << (SIGUSR1 - 1));
   if (pthread_sigmask(SIG_BLOCK, &block, NULL)) fail("pthread_sigmask");
-  g.kvm = open("/dev/kvm", O_RDWR | O_CLOEXEC);
-  if (g.kvm < 0) { perror("uk_vmm: open /dev/kvm"); return 77; }
-  if (pthread_create(&g.tap_th, NULL, setup_tap_queues, NULL)) fail("pthread_create TAP"); /* async */
-  load_and_validate_kernel();
+  if ((g.kvm = open("/dev/kvm", O_RDWR | O_CLOEXEC)) < 0) { perror("uk_vmm: open /dev/kvm"); return 77; }
+  if (pthread_create(&g.tap_th, NULL, setup_tap_queues, NULL)) fail("pthread_create TAP");
+  if (pthread_create(&g.elf_th, NULL, elf_load_main, NULL)) fail("pthread_create ELF");
+  int64_t vm_t0 = now_ns();
   if (ioctl(g.kvm, KVM_GET_API_VERSION, 0) != KVM_API_VERSION) fail("KVM API version mismatch");
-  g.vm = ioctl(g.kvm, KVM_CREATE_VM, 0);
-  if (g.vm < 0) die("KVM_CREATE_VM");
-  struct kvm_userspace_memory_region mr = {0, 0, 0, g.mem_size, (uint64_t)(uintptr_t)g.mem};
-  if (ioctl(g.vm, KVM_SET_USER_MEMORY_REGION, &mr) < 0) die("KVM_SET_USER_MEMORY_REGION");
-  g.t_kvm_ns = now_ns();
-  g.run_size = ioctl(g.kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
-  if (g.run_size <= 0) die("KVM_GET_VCPU_MMAP_SIZE");
-  struct sigaction sa = {0};
-  for (int k = 0; k < g.nqueues; k++) /* overlaps vCPU setup */
+  if ((g.vm = ioctl(g.kvm, KVM_CREATE_VM, 0)) < 0) die("KVM_CREATE_VM");
+  if ((g.run_size = ioctl(g.kvm, KVM_GET_VCPU_MMAP_SIZE, 0)) <= 0) die("KVM_GET_VCPU_MMAP_SIZE");
+#if defined(KVM_CAP_PRE_FAULT_MEMORY) && defined(KVM_PRE_FAULT_MEMORY)
+  int ext_fd = g.kvm;
+#ifdef KVM_CAP_CHECK_EXTENSION_VM
+  if (ioctl(g.kvm, KVM_CHECK_EXTENSION, KVM_CAP_CHECK_EXTENSION_VM) > 0) ext_fd = g.vm;
+#endif
+  if (g.prefault && ioctl(ext_fd, KVM_CHECK_EXTENSION, KVM_CAP_PRE_FAULT_MEMORY) > 0)
+    __atomic_store_n(&g.can_prefault, 1, __ATOMIC_RELAXED);
+#endif
+  for (int k = 0; k < g.nqueues; k++) /* P1: VHOST_SET_OWNER overlaps ELF + CPUID + vCPU */
     if (pthread_create(&g.dev[k].prep, NULL, vhost_prepare, (void *)(intptr_t)k)) fail("pthread_create prepare");
   init_cpuid_template();
-  build_guest_pt();
-  if (g.ncpu == 1 && g.nqueues == 1) {
+  g.kvm_vm_ns = now_ns() - vm_t0;
+  struct sigaction sa = {0}; int single = (g.ncpu == 1 && g.nqueues == 1);
+  if (single) {
     sa.sa_handler = on_stop_sig; sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL);
-    g.cpu[0].idx = 0; vcpu_init(&g.cpu[0]);
-    int64_t t0 = now_ns(); prefault_boot_working_set(g.cpu[0].fd, 0); if (g.prefault) g.prefault_ns = now_ns() - t0;
-    if (g.is_elf) { sample_vcpu_tsc(&g.cpu[0]); finalize_elf_pal_meta(); }
-    pthread_sigmask(SIG_UNBLOCK, &block, NULL);
-    vcpu_run_loop(&g.cpu[0]);
+    g.cpu[0].idx = 0; vcpu_create_early(&g.cpu[0]);
   } else {
-    sa.sa_handler = on_sigusr1;
-    sigaction(SIGUSR1, &sa, NULL);
+    sa.sa_handler = on_sigusr1; sigaction(SIGUSR1, &sa, NULL);
+    pthread_barrier_init(&g.bar_mem, NULL, (unsigned)g.ncpu + 1);
     pthread_barrier_init(&g.bar_pf, NULL, (unsigned)g.ncpu);
     pthread_barrier_init(&g.bar_setup, NULL, (unsigned)g.ncpu + 1);
     pthread_barrier_init(&g.bar_run, NULL, (unsigned)g.ncpu + 1);
@@ -873,19 +827,29 @@ int main(int argc, char **argv) {
       g.cpu[v].idx = v;
       if (pthread_create(&g.cpu[v].th, NULL, vcpu_main, &g.cpu[v])) fail("pthread_create vcpu");
     }
-    pthread_barrier_wait(&g.bar_setup);
+  }
+  if (pthread_join(g.elf_th, NULL)) fail("pthread_join ELF"); /* memory-layout join before memslot & KVM_RUN */
+  int64_t ms_t0 = now_ns();
+  if (ioctl(g.vm, KVM_SET_USER_MEMORY_REGION, &g.region) < 0) die("KVM_SET_USER_MEMORY_REGION");
+  g.t_kvm_ns = now_ns(); g.kvm_vm_ns += g.t_kvm_ns - ms_t0;
+  pthread_mutex_lock(&g.mem_lock); atomic_store_explicit(&g.mem_ready, 1, memory_order_release);
+  pthread_cond_broadcast(&g.mem_cv); pthread_mutex_unlock(&g.mem_lock);
+  if (single) {
+    vcpu_boot_regs(&g.cpu[0]);
+    int64_t t0 = now_ns(); prefault_boot_working_set(g.cpu[0].fd, 0); if (g.prefault) g.prefault_ns = now_ns() - t0;
+    if (g.is_elf) { sample_vcpu_tsc(&g.cpu[0]); finalize_elf_pal_meta(); }
+    pthread_sigmask(SIG_UNBLOCK, &block, NULL);
+    vcpu_run_loop(&g.cpu[0]);
+  } else {
+    pthread_barrier_wait(&g.bar_mem); pthread_barrier_wait(&g.bar_setup);
     if (g.is_elf) finalize_elf_pal_meta();
     pthread_barrier_wait(&g.bar_run);
-    int sig = 0;
-    sigdelset(&block, SIGUSR1); /* SIGTERM / SIGINT */
-    sigwait(&block, &sig);
+    int sig = 0; sigdelset(&block, SIGUSR1); sigwait(&block, &sig);
     atomic_store(&g.stop, 1);
     for (int v = 0; v < g.ncpu; v++) { g.cpu[v].run->immediate_exit = 1; pthread_kill(g.cpu[v].th, SIGUSR1); }
     for (int v = 0; v < g.ncpu; v++) pthread_join(g.cpu[v].th, NULL);
   }
-  pthread_mutex_lock(&g.tap_lock);
-  join_prepared();
-  pthread_mutex_unlock(&g.tap_lock);
+  pthread_mutex_lock(&g.tap_lock); join_prepared(); pthread_mutex_unlock(&g.tap_lock);
   print_stats();
   for (int k = 0; k < g.nqueues; k++) {
     struct vdev *d = &g.dev[k];

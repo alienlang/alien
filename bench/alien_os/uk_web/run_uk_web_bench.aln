@@ -565,9 +565,12 @@
          (total (fnum res "total"))
          (http (uk-sum out "http"))
          (mem (lines-with out "UK_MEM"))
-         (rdy (lines-with out "UK_READY vcpu=0 ")))
+         (rdy (lines-with out "UK_READY vcpu=0 "))
+         (bt (lines-with out "UK_BOOT vcpu=0 ")))
     (if (not (null (keep-containing (lines-with out "UK_READY") "=-" nil)))
       (error (cat "invalid guest boot timeline: " (car (keep-containing (lines-with out "UK_READY") "=-" nil)))))
+    (if (not (null (keep-containing (lines-with out "UK_BOOT") "=-" nil)))
+      (error (cat "invalid guest boot timeline: " (car (keep-containing (lines-with out "UK_BOOT") "=-" nil)))))
     (if (not (or (equal (field res "srv_thp") "1")
                  (and (equal (field res "srv_thp") "0") (not (member (thp-policy "enabled") (list "always" "madvise"))))))
       (error (cat "server ran without THP allowed (srv_thp=" (field res "srv_thp") ")")))
@@ -602,7 +605,8 @@
             "uk_boot_prefault_ms" (if (null rdy) 0.0 (/ (fnum (car rdy) "prefault_us") 1000.0))
             "uk_boot_guest_kv_ms" (if (null rdy) 0.0 (/ (fnum (car rdy) "guest_kv_us") 1000.0))
             "uk_boot_guest_vnet_ms" (if (null rdy) 0.0 (/ (fnum (car rdy) "guest_vnet_us") 1000.0))
-            "uk_boot_guest_net_ms" (if (null rdy) 0.0 (/ (fnum (car rdy) "guest_net_us") 1000.0)))
+            "uk_boot_guest_net_ms" (if (null rdy) 0.0 (/ (fnum (car rdy) "guest_net_us") 1000.0))
+            "uk_boot_guest_app_init_ms" (if (null bt) 0.0 (/ (fnum (car bt) "guest_app_init_us") 1000.0)))
       (map))))
 
 ;; Largest over smallest `key` across the lines (1.0 for a single line; -1.0 when some line reports 0).
@@ -646,7 +650,7 @@
                     "uk_guest_resident_kib" "uk_guest_ram_kib" "uk_anon_huge_kib" "uk_heap_hwm_kib" "uk_heap_mmaps"
                     "uk_heap_zeroed_kib" "uk_tso_segs_per_req" "uk_vcpu_req_skew" "uk_boot_ready_ms"
                     "uk_boot_kvm_vm_ms" "uk_boot_vcpu_created_ms" "uk_boot_prefault_ms" "uk_boot_guest_kv_ms"
-                    "uk_boot_guest_vnet_ms" "uk_boot_guest_net_ms"))))
+                    "uk_boot_guest_vnet_ms" "uk_boot_guest_net_ms" "uk_boot_guest_app_init_ms"))))
 
 ;; Raises unless every record's order-bound checksum equals `want`.
 (def- all-checksums ((recs (list any)) (want str) (what str)) -> nil
