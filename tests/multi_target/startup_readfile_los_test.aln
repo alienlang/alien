@@ -494,7 +494,7 @@
          (v4 (if (fx= (at fe4 0) 0) (int (s/trim (at fe4 1))) -1))
          (fw2 (sh/exec-cmd (list "timeout" "30" "/bin/sh" "-c" (cat "ulimit -v 62000 && ALIEN_POOL_MAX_WORKERS=2 '" fbin "' --gc-size 8388608 --call test-w2-oom-reclaim --int-arg 4 --gc-stats")) ""))
          (sw2 (cat (at fw2 1) (at fw2 2)))
-         (fa1 (sh/exec-cmd (list "timeout" "30" "/bin/sh" "-c" (cat "ulimit -v 305000 && ALIEN_POOL_MAX_WORKERS=2 '" abin "' --call test-acr-init-old --gc-stats")) ""))
+         (fa1 (sh/exec-cmd (list "timeout" "30" "/bin/sh" "-c" (cat "ulimit -v 305000 && ALIEN_ACR_WORKERS=1 ALIEN_POOL_MAX_WORKERS=2 '" abin "' --call test-acr-init-old --gc-stats")) ""))
          (sa1 (cat (at fa1 1) (at fa1 2)))
          (fa2 (sh/exec-cmd (list "timeout" "30" "/bin/sh" "-c" (cat "ulimit -v 250000 && '" abin "' --call test-acr-pathc-emerg")) ""))
          (fa3a (sh/exec-cmd (list "timeout" "30" "/bin/sh" "-c" (cat "ulimit -v 262000 && '" abin "' --call test-acr-emerg-live --int-arg 5")) ""))

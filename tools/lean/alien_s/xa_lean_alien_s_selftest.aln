@@ -550,12 +550,12 @@
          (cmd (append args (if (null out-olean) (list path) (list "-o" out-olean path))))
          (lp (if use-lp tmp-dir "")))
     (sys-exec (append (list "/bin/sh" "-c"
-                       "if [ -n \"$1\" ]; then LEAN_PATH=\"$1\"; export LEAN_PATH; else unset LEAN_PATH; fi; shift; exec -- \"$@\""
+                       "if [ -n \"$1\" ]; then LEAN_PATH=\"$1\"; export LEAN_PATH; else unset LEAN_PATH; fi; shift; [ \"$#\" -gt 0 ] || exit 1; case \"$1\" in -*) exec ./\"$@\";; *) exec \"$@\";; esac"
                        "_" lp) cmd) "")))
 
 ;; Runs the live `alien-lean` binary via `/bin/sh` so relative or PATH-resolved `argv[0]` executes cleanly without stderr leakage.
 (def- xal-as-exec-self ((args (list str))) -> (list any) (!io !exec)
-  (sys-exec (append (list "/bin/sh" "-c" "exec -- \"$@\"" "_" (car (sys-argv))) args) ""))
+  (sys-exec (append (list "/bin/sh" "-c" "[ \"$#\" -gt 0 ] || exit 1; case \"$1\" in -*) exec ./\"$@\";; *) exec \"$@\";; esac" "_" (car (sys-argv))) args) ""))
 
 ;; Exercises the REAL CLI `--check` path (exact match exits 0, 1-byte tamper exits 1) and L7 CLI flag checks via subprocess.
 (def- xal-as-st-cli-check ((as-dir str) (src str)) -> bool (!io !fs !exec !try)

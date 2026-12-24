@@ -3508,8 +3508,9 @@ promotion into `.github/workflows/multi-target.yml`).
     5-rank NaN/Inf/sentinel strict total comparator, mathematical deduplicated Top-K merge model (while v1
     `dw_vec_merge_partials_kernel` executes an `O(S + K log S)` tournament merge over disjoint partial
     lists), plus design-model bounds for planned v2 Tier B partitioned join, dense Group-By, and 11-bit
-    radix passes; `0 sorry`, `0 native_decide`, exact 157-theorem elaborated audit with strict 3-axiom
-    allowlist; see [AlienDW-GPU Design](designs/ml/alien-dw-gpu-design.md))
+    radix passes; `0 sorry`, `0 native_decide`, exact 78/78 source-declared public theorem bijection
+    and complete elaborated-environment audit with strict 3-axiom allowlist; see
+    [AlienDW-GPU Design](designs/ml/alien-dw-gpu-design.md))
 - **AlienNet Hardening & Wireless v3/v4 Extracted Refinements:**
   - **Directory / Files:** [`bench/verify/os_net_extract/`](../bench/verify/os_net_extract/) (`OsNetHardeningExtracted`, `OsNetHardeningExtractionProofs`, `OsNetWlSmExtracted`, `OsNetWlSmExtractionProofs`, `OsNetWlV4SmExtracted`, `OsNetWlV4SmExtractionProofs`)
   - **Files:** 6

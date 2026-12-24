@@ -437,6 +437,20 @@ jobs:
             gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           ./tools/scripts/setup-deps.sh --check || true
           command -v qemu-aarch64 && command -v clang && command -v node && node -v
+          # GitHub's ubuntu-24.04 image runs `chmod -R 777 /usr/local/bin` (actions/runner-images#3727),
+          # causing sh/safe-exe-p to reject /usr/local/bin/node. Tighten go-w on node and its ancestor
+          # dirs on this ephemeral runner without weakening sh/safe-exe-p.
+          node_bin="$(command -v node)"
+          node_real="$(readlink -f "$node_bin")"
+          sudo chmod go-w "$node_real"
+          for p in "$node_bin" "$node_real"; do
+            d="$(dirname "$p")"
+            while [ "$d" != "/" ] && [ -n "$d" ]; do
+              sudo chmod go-w "$d"
+              d="$(dirname "$d")"
+            done
+          done
+          ls -ldL /usr/local /usr/local/bin "$node_bin" "$node_real"
           command -v llvm-nm || command -v llvm-nm-18
           command -v wasm-ld || command -v ld.lld
           command -v timeout && command -v aarch64-linux-gnu-gcc
@@ -998,14 +1012,14 @@ jobs:
           make test-mt
 
   lean-verify:
-    name: Linux x86-64 Lean 4.36.0 verification (shard ${{ matrix.shard }}/10)
+    name: Linux x86-64 Lean 4.36.0 verification (shard ${{ matrix.shard }}/20)
     runs-on: ubuntu-24.04
     needs: [bootstrap-and-crossbuild]
-    timeout-minutes: 90
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1071,7 +1085,7 @@ jobs:
         run: |
           set -euo pipefail
           SHARD="${{ matrix.shard }}"
-          NUM_SHARDS=10
+          NUM_SHARDS=20
           # Query GNU Make's own resolved database under the exact CI variables so multiple rules,
           # continuations, comments, spacing, order-only prerequisites, and expansions stay exact.
           MAKE_ERR="$(mktemp)"

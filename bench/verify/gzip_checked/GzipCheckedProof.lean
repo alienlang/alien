@@ -191,9 +191,88 @@ theorem gzip_header_and_single_invalid_args_and_magic_universal
       gzip_checked_gzip_validate_single_into_typed buf pos end_ flags me ms mi mr mt =
         gzip_checked_meta_fail_typed mt (-2)) := by
   have := alien_u8Len_nonneg buf; have hrc := fun e => meta_fail_rc_typed mt e hmt
-  unfold gzip_checked_gzip_parse_header_into_typed gzip_checked_gzip_validate_single_into_typed
-    gzip_checked_parse_gzip_header_core_typed gzip_checked_check_bounds_typed gzip_checked_gzip_flags_valid_p_typed
-  dsimp only; grind
+  have h1 : Not (aI64VecLenTyped mt < 10) := by omega
+  have hcb_iff : gzip_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_ = true <->
+      (0 <= pos /\ pos <= end_ /\ end_ <= aU8VecLenTyped buf) := by
+    unfold gzip_checked_check_bounds_typed; simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
+  have hfl_iff : gzip_checked_gzip_flags_valid_p_typed flags = true <-> (0 <= flags /\ flags <= 31) := by
+    unfold gzip_checked_gzip_flags_valid_p_typed; simp only [Bool.and_eq_true, decide_eq_true_eq]
+  refine And.intro ?_ (And.intro ?_ (And.intro ?_ ?_))
+  . intro h
+    unfold gzip_checked_gzip_parse_header_into_typed; simp only [h1, dite_false]
+    have hbad : (if _h : (!(gzip_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_)) = true then true
+      else if _h : (!(gzip_checked_gzip_flags_valid_p_typed flags)) = true then true
+      else if _h : me < 0 then true else decide (ms < 0)) = true := by
+      by_cases hb : gzip_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_ = true
+      . simp only [hb, Bool.not_true, Bool.false_eq_true, dite_false]
+        by_cases hf : gzip_checked_gzip_flags_valid_p_typed flags = true
+        . simp only [hf, Bool.not_true, Bool.false_eq_true, dite_false]
+          by_cases hme : me < 0
+          . simp only [hme, dite_true]
+          . simp only [hme, dite_false, decide_eq_true_eq]; have := hcb_iff.mp hb; have := hfl_iff.mp hf; omega
+        . simp only [Bool.eq_false_iff.mpr hf, Bool.not_false, dite_true]
+      . simp only [Bool.eq_false_iff.mpr hb, Bool.not_false, dite_true]
+    simp only [hbad, dite_true]
+  . intro h
+    unfold gzip_checked_gzip_validate_single_into_typed; simp only [h1, dite_false]
+    have hbad : (if _h : (!(gzip_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_)) = true then true
+      else if _h : (!(gzip_checked_gzip_flags_valid_p_typed flags)) = true then true
+      else if _h : me < 0 then true else if _h : ms < 0 then true
+      else if _h : mi < 0 then true else decide (mr < 0)) = true := by
+      by_cases hb : gzip_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_ = true
+      . simp only [hb, Bool.not_true, Bool.false_eq_true, dite_false]
+        by_cases hf : gzip_checked_gzip_flags_valid_p_typed flags = true
+        . simp only [hf, Bool.not_true, Bool.false_eq_true, dite_false]
+          by_cases hme : me < 0
+          . simp only [hme, dite_true]
+          . simp only [hme, dite_false]
+            by_cases hms : ms < 0
+            . simp only [hms, dite_true]
+            . simp only [hms, dite_false]
+              by_cases hmi : mi < 0
+              . simp only [hmi, dite_true]
+              . simp only [hmi, dite_false, decide_eq_true_eq]; have := hcb_iff.mp hb; have := hfl_iff.mp hf; omega
+        . simp only [Bool.eq_false_iff.mpr hf, Bool.not_false, dite_true]
+      . simp only [Bool.eq_false_iff.mpr hb, Bool.not_false, dite_true]
+    simp only [hbad, dite_true]
+  . intro hpos hend hlen hfl0 hfl1 hme hms hbad
+    have hb : gzip_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_ = true :=
+      hcb_iff.mpr (And.intro hpos (And.intro hend hlen))
+    have hf : gzip_checked_gzip_flags_valid_p_typed flags = true := hfl_iff.mpr (And.intro hfl0 hfl1)
+    unfold gzip_checked_gzip_parse_header_into_typed
+    simp only [h1, hb, hf, Bool.not_true, Bool.false_eq_true, dite_false,
+      show Not (me < 0) by omega, show Not (ms < 0) by omega, decide_eq_true_eq]
+    by_cases hlt : end_ - pos < 10
+    . simp only [hlt, dite_true]
+    . simp only [hlt, dite_false]; unfold gzip_checked_parse_gzip_header_core_typed; dsimp only
+      have hmag : ((!(decide (gzip_checked_get_u8_typed buf pos = 31))) || (!(decide (gzip_checked_get_u8_typed buf (pos + 1) = 139)))) = true := by
+        simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not]
+        rcases hbad with hlt' | hid1 | hid2
+        . omega
+        . exact Or.inl hid1
+        . exact Or.inr hid2
+      simp only [hmag, dite_true]
+  . intro hpos hend hlen hfl0 hfl1 hme hms hmi hmr hbad
+    have hb : gzip_checked_check_bounds_typed (aU8VecLenTyped buf) pos end_ = true :=
+      hcb_iff.mpr (And.intro hpos (And.intro hend hlen))
+    have hf : gzip_checked_gzip_flags_valid_p_typed flags = true := hfl_iff.mpr (And.intro hfl0 hfl1)
+    unfold gzip_checked_gzip_validate_single_into_typed
+    simp only [h1, hb, hf, Bool.not_true, Bool.false_eq_true, dite_false,
+      show Not (me < 0) by omega, show Not (ms < 0) by omega,
+      show Not (mi < 0) by omega, show Not (mr < 0) by omega, decide_eq_true_eq]
+    by_cases hlt : end_ - pos < 18
+    . simp only [hlt, dite_true]
+    . simp only [hlt, dite_false]
+      have hcore : gzip_checked_parse_gzip_header_core_typed buf pos end_ flags me ms mt = gzip_checked_meta_fail_typed mt (-2) := by
+        unfold gzip_checked_parse_gzip_header_core_typed; dsimp only
+        have hmag : ((!(decide (gzip_checked_get_u8_typed buf pos = 31))) || (!(decide (gzip_checked_get_u8_typed buf (pos + 1) = 139)))) = true := by
+          simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not]
+          rcases hbad with hlt' | hid1 | hid2
+          . omega
+          . exact Or.inl hid1
+          . exact Or.inr hid2
+        simp only [hmag, dite_true]
+      rw [hcore, hrc (-2)]; simp only [show ((-2 : Int) < 0) by omega, dite_true]
 #print axioms gzip_header_and_single_invalid_args_and_magic_universal
 
 /-- Universal Theorem 4: `CM != 8` fails closed with `-3`, reserved `FLG & 0xE0 != 0` with `-4`, and
