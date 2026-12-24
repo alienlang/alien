@@ -454,21 +454,17 @@
   ;; Borrow-safe 6-op 8-byte special mask: zero iff all 8 bytes are ASCII >= 32 and != '"'(34).
   (defmacro swar8-fast-hql (w) `(u64-and (swar8-fast-hql-raw ,w) (swar8-c80)))
 
-  ;; Borrow-safe quoted-mode mask: zero iff all 8 bytes are ASCII (< 128) and none of '"'(34), CR(13), 0x1E, or 0x1F.
-  ;; Embedded LF(10) and TAB(9) inside quoted fields advance at full 8-byte SWAR throughput without stopping.
-  (defmacro swar8-fast-q (w)
-    (let ((c22 (* 34 72340172838076673)) (c0d (* 13 72340172838076673))
-          (c1f (* 31 72340172838076673)) (c01 72340172838076673) (c80 (* 128 72340172838076673)))
-      `(u64-and (u64-or (u64-or ,w (u64- (u64-xor ,w ,c22) ,c01))
-                        (u64-or (u64- (u64-xor ,w ,c0d) ,c01) (u64- (u64-xor (u64-or ,w ,c01) ,c1f) ,c01)))
-                ,c80)))
-
   ;; Carry-free 8-byte ASCII equality mask: bit 8*k+7 is 1 iff byte k of ASCII word w equals b.
   (defmacro swar8-ascii-eq (w b)
     (let ((cb (* b 72340172838076673)) (c7f (* 127 72340172838076673)) (c80 (* 128 72340172838076673)))
       `(u64-and (u64-not (u64+ (u64-xor ,w ,cb) ,c7f)) ,c80)))
   ;; Translate every ASCII comma(44) byte in ASCII word w to US(31) via XOR 51 (carry-free for bytes < 128).
   (defmacro swar8-comma-xlat (w) `(u64-xor ,w (u64* (u64-shr (swar8-ascii-eq ,w 44) 7) 51)))
+  ;; Exact lowest-match / zero-test 8-byte equality mask (HASZERO: 100% exact for == 0 and i64-ctz on any bytes 0..255).
+  (defmacro swar8-eq-first (w b)
+    (let ((cb (* b 72340172838076673)) (c01 72340172838076673) (c80 (* 128 72340172838076673)))
+      `(let ((__ef (u64-xor ,w ,cb)))
+         (u64-and (u64-and (u64- __ef ,c01) (u64-not __ef)) ,c80))))
   ;; Exact any-byte equality mask (bit 8*k+7 set iff byte k of w equals b); carry-free even for bytes >= 128.
   (defmacro swar8-eq-exact (w b)
     (let ((cb (* b 72340172838076673)) (c7f (* 127 72340172838076673)) (c80 (* 128 72340172838076673)))
@@ -673,18 +669,18 @@
              ((fx>= __nr1 500000) (flat-std-err ,s __rs __pos "csv: input exceeds max-rows"))
              (t (flat-grow-resume __o1 ,s __nx __nr1 __ol1 __d1 ,offs ,lim8)))))))
 
-  ;; Hot PWF SWAR flat scanner (out param 0!): combined 16B quoted + 24B unquoted SWAR, high-offset BCE, single unq-emit-lf!.
+  ;; Hot PWF SWAR flat scanner (out param 0!): 16B quoted (5-op swar8-fast-hql) + 24B unquoted SWAR, BCE, single unq-emit-lf!.
   (def- flat-std-loop ((out !strbuf) (s str) (i i64) (rsnr i64) (delta i64) (offs !i32-vec) (lim8 i64))
     -> (res/Result CsvFlat str)
     (cond
       ((fx< rsnr 0)
        (if (fx> i lim8) (flat-std-tail s i (fx+ lim8 8) (fx+ i delta) (fxxor rsnr -1) t offs out)
-         (let* ((w0 (bytes-u64-at s i)) (hit (swar8-fast-q w0)))
+         (let* ((w0 (bytes-u64-at s i)) (hit (swar8-fast-hql w0)))
            (if (u64= hit 0)
              (let (((o1 !strbuf) (strbuf-push-u64! out w0)) (i1 (fx+ i 8)))
                (if (fx<= i1 lim8)
                  (let ((w1 (bytes-u64-at s i1)))
-                   (if (u64= (swar8-fast-q w1) 0)
+                   (if (u64= (swar8-fast-hql w1) 0)
                      (flat-std-loop (strbuf-push-u64! o1 w1) s (fx+ i 16) rsnr delta offs lim8)
                      (flat-std-loop o1 s i1 rsnr delta offs lim8)))
                  (flat-std-loop o1 s i1 rsnr delta offs lim8)))
@@ -714,12 +710,12 @@
                           ((u64= nb 13) (flat-slow-fallback s))
                           ((or (u64= nb 30) (u64= nb 31)) (flat-reserved-err))
                           (t (flat-std-err s (fxand (fxxor rsnr -1) 16777215) j1 "csv: trailing byte after closing quote")))))))
-                 ((u64>= b 128)
+                 ((u64= b 13) (flat-slow-fallback s))
+                 ((or (u64= b 30) (u64= b 31)) (flat-reserved-err))
+                 (t
                   (let ((hx (swar8-qhit-exact w0)))
                     (if (u64= hx 0) (flat-std-loop (strbuf-push-u64! out w0) s (fx+ i 8) rsnr delta offs lim8)
-                      (let ((kk (fxshr (i64-ctz hx) 3))) (flat-std-loop (push-u64-k-sm! out w0 kk) s (fx+ i kk) rsnr delta offs lim8)))))
-                 ((u64= b 13) (flat-slow-fallback s))
-                 (t (flat-reserved-err))))))))
+                      (let ((kk (fxshr (i64-ctz hx) 3))) (flat-std-loop (push-u64-k-sm! out w0 kk) s (fx+ i kk) rsnr delta offs lim8)))))))))))
       ((fx> i lim8) (flat-std-tail s i (fx+ lim8 8) (fx+ i delta) rsnr nil offs out))
       (t
        (let* ((w0 (bytes-u64-at s i)) (hql (swar8-fast-hql w0)))
@@ -1801,17 +1797,17 @@
               (let ((r (flat-dirty-in-32 data (fx+ pos k0) (fx+ pos 32)))) (if (fx>= r 0) r (flat-find-dirty data (fx+ pos 32) end)))))))
       (flat-find-dirty-8 data pos end)))
 
-  ;; Find the next US(31) cell terminator in data[i..end) via branchless 16B/8B SWAR (zero ASCII/UTF8 split branch!).
+  ;; Find the next US(31) cell terminator in data[i..end) via branchless 16B/8B HASZERO SWAR.
   (def- flat-find-us ((data str) (i i64) (end i64)) -> i64
     (cond
       ((fx<= (fx+ i 16) end)
-       (let ((h0 (swar8-eq-exact (bytes-u64-at data i) 31)))
+       (let ((h0 (swar8-eq-first (bytes-u64-at data i) 31)))
          (if (not (u64= h0 0)) (fx+ i (fxshr (i64-ctz h0) 3))
-           (let ((h1 (swar8-eq-exact (bytes-u64-at data (fx+ i 8)) 31)))
+           (let ((h1 (swar8-eq-first (bytes-u64-at data (fx+ i 8)) 31)))
              (if (not (u64= h1 0)) (fx+ (fx+ i 8) (fxshr (i64-ctz h1) 3))
                (flat-find-us data (fx+ i 16) end))))))
       ((fx<= (fx+ i 8) end)
-       (let ((h (swar8-eq-exact (bytes-u64-at data i) 31)))
+       (let ((h (swar8-eq-first (bytes-u64-at data i) 31)))
          (if (u64= h 0) (flat-find-us data (fx+ i 8) end) (fx+ i (fxshr (i64-ctz h) 3)))))
       ((or (fx>= i end) (fx= (byte data i) 31)) i)
       (t (flat-find-us data (fx+ i 1) end))))
@@ -1894,15 +1890,15 @@
           (flat-copy-clean-byte (strbuf-push-byte! out 10) data (fx+ pos 2) end)
           (flat-copy-clean-byte (strbuf-push-byte! out (if (fx= b 31) 44 b)) data (fx+ pos 1) end)))))
 
-  ;; 5-arg PWF quoted-cell emitter (out param 0): branchless 16B swar8-eq-exact + compact 1-shot u64 tail!
+  ;; 5-arg PWF quoted-cell emitter (out param 0): branchless 16B HASZERO + compact 1-shot u64 tail!
   (def- write-quoted-u64 ((out !strbuf) (data str) (i i64) (end i64) (trail16 i64)) -> !strbuf
     (cond
       ((fx<= (fx+ i 8) end)
-       (let* ((w0 (bytes-u64-at data i)) (h0 (swar8-eq-exact w0 34)))
+       (let* ((w0 (bytes-u64-at data i)) (h0 (swar8-eq-first w0 34)))
          (if (u64= h0 0)
            (let ((i1 (fx+ i 8)))
              (if (fx<= (fx+ i1 8) end)
-               (let* ((w1 (bytes-u64-at data i1)) (h1 (swar8-eq-exact w1 34)))
+               (let* ((w1 (bytes-u64-at data i1)) (h1 (swar8-eq-first w1 34)))
                  (if (u64= h1 0)
                    (write-quoted-u64 (strbuf-push-u64! (strbuf-push-u64! out w0) w1) data (fx+ i 16) end trail16)
                    (write-quoted-u64 (strbuf-push-u64! out w0) data i1 end trail16)))
@@ -1910,7 +1906,7 @@
            (let* ((k (fxshr (i64-ctz h0) 3)) ((o1 !strbuf) (if (fx= k 0) out (push-u64-k-sm! out w0 k))))
              (write-quoted-u64 (strbuf-push-u16! o1 8738) data (fx+ (fx+ i k) 1) end trail16)))))
       ((and (fx< i end) (fx<= (fx+ i 8) (string-length data)))
-       (let* ((w0 (bytes-u64-at data i)) (rem (fx- end i)) (h0 (swar8-eq-exact w0 34)))
+       (let* ((w0 (bytes-u64-at data i)) (rem (fx- end i)) (h0 (swar8-eq-first w0 34)))
          (if (or (u64= h0 0) (fx>= (fxshr (i64-ctz h0) 3) rem))
            (if (fx<= rem 6)
              (let* ((sh (fxshl rem 3))
@@ -1928,9 +1924,7 @@
 
   ;; Counts occurrences of byte b in data[i..end) for exact clean/quoted span bounds and rectangular row checks.
   (def- count-byte ((data str) (i i64) (end i64) (b i64) (acc i64)) -> i64
-    (if (fx>= i end) acc
-      (let ((q (bytes-find-byte-in data i end b)))
-        (if (fx< q 0) acc (count-byte data (fx+ q 1) end b (fx+ acc 1))))))
+    (if (fx>= i end) acc (let ((q (bytes-find-byte-in data i end b))) (if (fx< q 0) acc (count-byte data (fx+ q 1) end b (fx+ acc 1))))))
   ;; Verify row/cell limits (max-cols, max-cells, strict-cols, max-field-bytes, and when rem >= 0, max-bytes) in row order.
   (def- flat-check-lims ((data str) (offs i32-vec) (r i64) (nr i64) (pos i64) (rhi i64) (max-c i64) (budget i64) (max-f i64) (want i64) (rem i64) (bom? bool)) -> str
     (cond
@@ -1939,22 +1933,28 @@
          (cond ((fx< us 0) "") ((fx> clen max-f) "csv: field exceeds max-field-bytes")
                ((fx< rem 0) (flat-check-lims data offs r nr (fx+ us 1) rhi max-c budget max-f want rem nil))
                (t (let ((rem1 (fx- rem (if (or bom? (fx>= (flat-find-dirty data pos us) 0)) (fx+ clen (fx+ (count-byte data pos us 34 0) 2)) clen))))
-                    (if (fx< rem1 0) "csv: output exceeds max-bytes"
-                      (flat-check-lims data offs r nr (fx+ us 1) rhi max-c budget max-f want rem1 nil)))))))
+                    (if (fx< rem1 0) "csv: output exceeds max-bytes" (flat-check-lims data offs r nr (fx+ us 1) rhi max-c budget max-f want rem1 nil)))))))
       ((fx>= r nr) "")
       (t (let* ((rlo (i32-vec-ref offs r)) (hi (fx- (i32-vec-ref offs (fx+ r 1)) 1)) (w (count-byte data rlo hi 31 0)) (rem0 (if (fx>= rem 0) (fx- rem w) -1)))
            (cond ((fx> w max-c) "csv: row exceeds max-cols") ((fx> w budget) "csv: output exceeds max-cells")
-                 ((and (fx>= want 0) (not (fx= w want))) "csv: nonrectangular rows")
-                 ((and (fx>= rem 0) (fx< rem0 0)) "csv: output exceeds max-bytes")
+                 ((and (fx>= want 0) (not (fx= w want))) "csv: nonrectangular rows") ((and (fx>= rem 0) (fx< rem0 0)) "csv: output exceeds max-bytes")
                  (t (flat-check-lims data offs (fx+ r 1) nr (if (or (fx>= rem 0) (fx> (fx- hi rlo) max-f)) rlo hi) hi
                                      max-c (fx- budget w) max-f (if (fx= want -1) -1 w) rem0 bom?)))))))
   ;; Exact quoted-cell size guard: returns t iff quoting data[cstart..us) + trailing byte fits within rem bytes.
   (def- quote-cell-fits? ((data str) (cstart i64) (us i64) (rem i64)) -> bool
     (let ((w (fx- us cstart)))
-      (cond ((fx> (fx+ w 3) rem) nil)
-            ((fx<= (fx+ (fxshl w 1) 3) rem) t)
+      (cond ((fx> (fx+ w 3) rem) nil) ((fx<= (fx+ (fxshl w 1) 3) rem) t)
             (t (fx<= (fx+ (fx+ w 3) (count-byte data cstart us 34 0)) rem)))))
-  ;; Across-rows flat formatter driver: skips strbuf-len checks when lim < 0 and freezes zero-copy via flat-fmt-done.
+  ;; 3-arg zero-fallback PWF flat formatter fast path when dlen == len(data), output cannot exceed max-bytes, and no BOM.
+  (def- flat-fmt-unlim ((out !strbuf) (data str) (pos i64)) -> (res/Result str str)
+    (let ((dlen (string-length data)))
+      (if (fx>= pos dlen) (flat-fmt-done out)
+        (let ((hit (flat-find-dirty data pos dlen)))
+          (if (fx< hit 0) (flat-fmt-done (flat-copy-clean out data pos dlen))
+            (let* ((cstart (flat-cell-start data hit pos)) ((o1 !strbuf) (if (fx> cstart pos) (flat-copy-clean out data pos cstart) out))
+                   (us (flat-find-us data hit dlen)) (is-eol (and (fx< (fx+ us 1) dlen) (fx= (byte data (fx+ us 1)) 30))))
+              (flat-fmt-unlim (write-quoted-u64 (strbuf-push-byte! o1 34) data cstart us (if is-eol 2594 11298)) data (fx+ us (if is-eol 2 1)))))))))
+  ;; Across-rows flat formatter driver for bounded max-bytes or initial BOM; freezes zero-copy via flat-fmt-done.
   (def- flat-fmt-stream ((out !strbuf) (data str) (pos i64) (dlen i64) (lim i64) (force-q bool)) -> (res/Result str str)
     (if (fx>= pos dlen)
       (if (and (fx>= lim 0) (fx> (strbuf-len out) lim)) (res/Err "csv: output exceeds max-bytes") (flat-fmt-done out))
@@ -1965,13 +1965,11 @@
                            (let ((rem (fx- lim (strbuf-len out))))
                              (or (fx<= clen rem)
                                  (and (fx<= (fxshr clen 1) rem) (fx<= (fx- clen (count-byte data pos cstart 30 0)) rem)))))))
-        (if (not clean-ok)
-          (res/Err "csv: output exceeds max-bytes")
+        (if (not clean-ok) (res/Err "csv: output exceeds max-bytes")
           (let (((o1 !strbuf) (if (fx> clen 0) (flat-copy-clean out data pos cstart) out)))
             (if (fx< hit 0)
               (if (and (fx>= lim 0) (fx> (strbuf-len o1) lim)) (res/Err "csv: output exceeds max-bytes") (flat-fmt-done o1))
-              (let* ((us (flat-find-us data hit dlen))
-                     (is-eol (and (fx< (fx+ us 1) dlen) (fx= (byte data (fx+ us 1)) 30))))
+              (let* ((us (flat-find-us data hit dlen)) (is-eol (and (fx< (fx+ us 1) dlen) (fx= (byte data (fx+ us 1)) 30))))
                 (if (and (fx>= lim 0) (not (quote-cell-fits? data cstart us (fx- lim (strbuf-len o1)))))
                   (res/Err "csv: output exceeds max-bytes")
                   (flat-fmt-stream (write-quoted-u64 (strbuf-push-byte! o1 34) data cstart us (if is-eol 2594 11298))
@@ -1994,5 +1992,7 @@
                 (lerr (if (or (csvopts-strict-cols opts) (fx< mc 4096) (fx< mcells 5000000) (fx< mf 1048576))
                         (flat-check-lims data offs 0 nr 0 0 mc mcells mf (if (csvopts-strict-cols opts) -2 -1)
                                          (if (fx< flim 0) -1 (if (fx< lim s0) 0 (fx- lim s0))) bom?) "")))
-           (if (fx> (len lerr) 0) (res/Err lerr) (flat-fmt-stream out data 0 dlen flim bom?))))
+           (cond ((fx> (len lerr) 0) (res/Err lerr))
+                 ((and (fx< flim 0) (not bom?) (fx= dlen (string-length data))) (flat-fmt-unlim out data 0))
+                 (t (flat-fmt-stream out data 0 dlen flim bom?)))))
         (t (res/Err "csv: csv-flat-format-finish supports standard comma/quote LF dialect"))))))
