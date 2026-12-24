@@ -208,10 +208,11 @@ Reproduce exact per-module size attribution at any time with:
                                   | fixed 16+4 MiB buffers (wasm32)
                                   v
 +-------------------------------------------------------------------+
-|  Pure Alien Engine (lib/db_mobile/, 59 modules, --caps none)      |
+|  Pure Alien Engine (lib/db_mobile/, 60 modules, --caps none)      |
 |  - engine, recover, log, segment, verified_view, row_seg_view     |
 |  - query, live, validate, admit, registers, sync{,_tree,_codec,_persist} |
-|  - search, search_{norm,attach,seg,util,view}, vector{,_seg,_seg_view} |
+|  - search, hybrid_search, search_{norm,attach,seg,util,view}      |
+|  - vector{,_seg,_seg_view}                                        |
 |  - seal, seal_ffi, seal_key_{native,wasm}, profile_seal{,_native} |
 |  - step_{codec,state,open,local,core,search,full}                 |
 |  - ffi_{slot,lib,ext_native,serve_native}, profile_{local..full}  |
@@ -220,7 +221,7 @@ Reproduce exact per-module size attribution at any time with:
 
 ### Core Guarantees
 
-1. **Zero-ambient-I/O pure engine**: All 59 modules in `lib/db_mobile/` compile cleanly (`--strict-types` on regular modules and `--alien-s --verify-ir` on `adm_core_leaf_s.aln`, `adm_store_leaf_s.aln`, and `adm_jni_leaf_s.aln`) and perform zero direct syscalls or host imports (except the thin `!ffi` boundary and key-adapter modules); storage reads, writes, flushes, and directory lifecycle steps are driven explicitly by the host shell.
+1. **Zero-ambient-I/O pure engine**: All 60 modules in `lib/db_mobile/` compile cleanly (`--strict-types` on regular modules and `--alien-s --verify-ir` on `adm_core_leaf_s.aln`, `adm_store_leaf_s.aln`, and `adm_jni_leaf_s.aln`) and perform zero direct syscalls or host imports (except the thin `!ffi` boundary and key-adapter modules); storage reads, writes, flushes, and directory lifecycle steps are driven explicitly by the host shell.
 2. **Crash-safe storage (S1-S10) and full typed SDK pumps**: Dual 64 KiB `ADMN` manifest slots with CRC32C,
    `ADML` append-only framed logs, 6-state edition classification (`EdStable`, `EdUnstable`, `EdDestroying`,
    `EdUnreadableMeta`, `EdCorrupt`, `EdGarbage`), component-by-component `O_NOFOLLOW` descriptor traversal
@@ -338,6 +339,10 @@ payloads).
 
 ### 3.5 Pure Alien Usage
 
+Use [`db_mobile.hybrid_search`](../lib/db_mobile/hybrid_search.aln) to reconcile immediate local results with a remote page. Give every request a fresh epoch. On completion, pass `hybrid-merge-held` the current local hits and the keys of all writes the reply might predate: unsynced edits, deletes, and writes acknowledged after the request was sent. A stale ticket returns `nil`.
+
+Display `hybridpage-hits`. Cache `hybridpage-hydrate` in the same transaction as the merge. Consume `hybridpage-overflow` before advancing the remote cursor. It holds only undisplayed remote rows. Recheck their keys against writes since the original request, not the next page's request. Page local suggestions separately: a full display can cut off even an acknowledged local row. See the [executable examples](../tests/db_mobile/hybrid_search_test.aln).
+
 Inside Alien programs, import [`db_mobile.search`](../lib/db_mobile/search.aln), [`db_mobile.engine`](../lib/db_mobile/engine.aln), [`db_mobile.sync`](../lib/db_mobile/sync.aln), or [`db_mobile.step_full`](../lib/db_mobile/step_full.aln) directly with `--lib-dir lib`:
 
 ```lisp
@@ -367,7 +372,7 @@ import db.types as dbt;
 
 All subsystem tests, native/Wasm32 conformance suites, POSIX fault-injection tests, platform qualification checks, CT-taint audits, sanitizers, and Lean 4 formal proofs are wired into standard `make` targets:
 
-- **Native & Wasm32 Test Suites (`make test-db-mobile`)**: 40 native suites + 28 `wasm32` suites, including:
+- **Native & Wasm32 Test Suites (`make test-db-mobile`)** include:
   - [`c_store_conformance_suite.aln`](../tests/db_mobile/c_store_conformance_suite.aln) (`1,003` S1-S10
     checks: C core under `ASan+UBSan`, full native suite under trapping `UBSan` and `Valgrind Memcheck`),
     [`posix_fault_test.c`](../tests/db_mobile/posix_fault_test.c) (`150` fault-injection checks under

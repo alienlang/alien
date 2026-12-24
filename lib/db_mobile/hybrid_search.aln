@@ -1,0 +1,73 @@
+;;; Reconcile a locally ranked search page with an asynchronous remote page.
+;;; The two indexes can have different document frequencies. Their scores cannot
+;;; be compared directly. Preserve order within each source, never re-sort.
+(module db_mobile.hybrid_search
+  (export HybridQuery make-hybridquery hybridquery-epoch hybridquery-text hybridquery-scope hybridquery-cursor
+          HybridHit make-hybridhit hybridhit-key hybridhit-value hybridhit-pending
+          HybridPage hybridpage-hits hybridpage-hydrate hybridpage-overflow
+          hybrid-current-p hybrid-merge-held hybrid-merge)
+
+  ;; Allocate a fresh, non-reused epoch per request, even on backspace to the same
+  ;; text. Scope identifies a tenant, filter, or index; cursor identifies the page.
+  (struct HybridQuery (epoch i64) (text str) (scope str) (cursor i64))
+
+  ;; Use the same collision-free key in both sources, including the entity kind.
+  ;; A pending local write takes precedence over the corresponding server row.
+  (struct (HybridHit a) (key str) (value a) (pending bool))
+
+  ;; Hydrate contains all accepted remote rows. Overflow is its undisplayed
+  ;; suffix: consume it before advancing the remote cursor. Neither is a delete
+  ;; list. Recheck local writes at commit if hydration is not atomic with merge.
+  (struct (HybridPage a) (hits (list (HybridHit a))) (hydrate (list (HybridHit a)))
+                         (overflow (list (HybridHit a))))
+
+  ;; Both the display and the cache must be fenced against out-of-order replies.
+  (def hybrid-current-p ((active HybridQuery) (issued HybridQuery)) -> bool
+    (and (fx= (hybridquery-epoch active) (hybridquery-epoch issued))
+         (fx= (hybridquery-cursor active) (hybridquery-cursor issued))
+         (equal (hybridquery-scope active) (hybridquery-scope issued))
+         (equal (hybridquery-text active) (hybridquery-text issued))))
+
+  ;; Reversed accumulators keep each pass linear in the size of its input page.
+  (struct (Acc a) (seen (map str bool)) (left i64) (display (list (HybridHit a))) (cache (list (HybridHit a))))
+
+  ;; First occurrence wins. Only scan beyond the visible window to protect a
+  ;; pending key from a remote reply or to produce the remote hydration list.
+  (def- (scan a) ((rows (list (HybridHit a))) (pending bool) (remote bool) (complete bool)
+                  (held (map str bool)) (s (Acc a))) -> (Acc a)
+    (if (or (null rows) (and (not complete) (fx<= (acc-left s) 0))) s
+      (let* ((hit (car rows)) (key (hybridhit-key hit)) (show (fx> (acc-left s) 0)))
+        (if (or (if pending (not (hybridhit-pending hit)) (hybridhit-pending hit))
+                (and remote (has held key)) (has (acc-seen s) key))
+          (scan (cdr rows) pending remote complete held s)
+          (scan (cdr rows) pending remote complete held
+            (make-acc (put (acc-seen s) key t) (if show (fx- (acc-left s) 1) 0)
+                      (if show (cons hit (acc-display s)) (acc-display s))
+                      (if remote (cons hit (acc-cache s)) (acc-cache s))))))))
+
+  ;; Share the undisplayed tail with the hydration list; do not copy payloads.
+  (def- (skip a) ((xs (list a)) (n i64)) -> (list a)
+    (if (or (null xs) (fx<= n 0)) xs (skip (cdr xs) (fx- n 1))))
+
+  ;; Pass current local hits and the ticket captured on send. Held is a set
+  ;; (key presence) of writes the reply might predate, including local deletes,
+  ;; edits missing from this page, and edits acknowledged since send. It fences
+  ;; the remote source only: a now-current local version may still be a hit.
+  ;; A stale completion returns nil, not an empty page. Only local hits may be
+  ;; pending. Nonpositive limits suppress display, not hydration or overflow.
+  (def (hybrid-merge-held a) ((active HybridQuery) (issued HybridQuery) (local (list (HybridHit a)))
+                              (remote (list (HybridHit a))) (held (map str bool)) (limit i64)) -> (? (HybridPage a))
+    (cond
+      ((not (hybrid-current-p active issued)) nil)
+      ((and (null remote) (fx<= limit 0)) (make-hybridpage nil nil nil))
+      (t (let* ((left (if (fx> limit 0) limit 0))
+                (pinned (scan local t nil (not (null remote)) held (make-acc (map) left nil nil)))
+                (fresh (scan remote nil t t held pinned)) (all (scan local nil nil nil held fresh))
+                (cache (reverse (acc-cache all))) (shown (fx- (acc-left pinned) (acc-left fresh))))
+           (make-hybridpage (reverse (acc-display all)) cache (skip cache shown))))))
+
+  ;; For read-only pages or when all writes the reply might predate are
+  ;; present as pending hits. For deletes or intervening ACKs use held.
+  (def (hybrid-merge a) ((active HybridQuery) (issued HybridQuery) (local (list (HybridHit a)))
+                         (remote (list (HybridHit a))) (limit i64)) -> (? (HybridPage a))
+    (hybrid-merge-held active issued local remote (map) limit)))
