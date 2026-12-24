@@ -30,7 +30,10 @@
 (import ml.runtime_build :as rb)
 (import ml_cpu_test_helpers :only (assert-true fabs))
 (import ml_cpu_num_pure_helpers :only (gen-loop))
-(import ml_cpu_pure_helpers :only (hr pos-vals range-list trap-cflags trap-wrapper-src))
+(import ml_cpu_pure_helpers :only (hr pos-vals range-list trap-cflags trap-wrapper-with-include))
+
+;; Use the same runtime include for the trap daemon's cache key and source.
+(def- trap-wrapper-src () -> str (trap-wrapper-with-include "#include \"alien_ml_rt.c\""))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and pure helpers
