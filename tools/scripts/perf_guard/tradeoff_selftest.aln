@@ -614,8 +614,8 @@
                          "amendment gate rejects serialized fractional/exponent counts, accepts JSON integer counts" f2)))
       (csa-case (and (s0 (put b0 z zu) z) (s0 (put b0 o2 o2r) o2) (s0 (put b0 o2 o2h) o2))
                 "score-tradeoff Step 0 rejects serialized 1e-400, 1000.00000000000001, and 1000.5 as ERROR" f3)))
-  ;; Full protected-to-head budget diff and 3-LLM panel of a `compiler-size-policy:` raise covering all 5 `compiler-self-size-metric-p`
-  ;; metrics (`size.src.loc`, `size.compiler.{text,bytes,data}`, pure-.aln `size.tools.loc`): an unlisted raise on another host profile, a
+  ;; Full protected-to-head budget diff and 3-LLM panel of a `compiler-size-policy:` raise covering all 8 `compiler-self-size-metric-p`
+  ;; metrics (`size.src.loc`, `size.compiler.{text,bytes,rodata,data,bss,dirty_pages}`, pure-.aln `size.tools.loc`): an unlisted raise on another host profile, a
   ;; same-host WARN-only row, a non-compiler `sizes` key, `abs_limit_bytes`, or `tolerance_bp`, or a dropped/added key or profile, rejects.
   (def- test-csa-diff ((pol any) (fails i64)) -> i64 !io
     (let* ((h "test-host") (x "xeon-host") (z "runtime.leaf_cabi.insns") (o2 "compile.mini_o2_x64.insns") (r3 "compile.hello_o0_x64.insns")
@@ -652,26 +652,43 @@
                                                                           (fx= (map-len (at r 1)) 0))) (at (run (mk2 hsz prof xm) t) 0))
                          "compiler-size-policy: raise without the 3-LLM panel rejected with no Gate 2 authorization, accepted with it" f6)))
       (test-csa-tools-and-data pol f7)))
-  ;; Regression checks for pure-.aln `size.tools.loc` + `rule4` `size.compiler.data` under `compiler-size-policy:`:
+  ;; Regression checks for pure-.aln `size.tools.loc` + `rule4` `size.compiler.{data,bss,dirty_pages}` under `compiler-size-policy:`:
   ;; (H1) ordinary non-CSP `size.tools.loc` raises reject whether `abs_limit_bytes.size.tools.loc` is unchanged, raised, or deleted, and CSP rejects any `abs_limit_bytes` raise/drop;
-  ;; (H2) CSP `size.compiler.data` enters `step2-allow` (`at r 2`) while staying out of Debt-Bank `reb-br` (`at r 3`), passing end-to-end `score-tradeoff` at `+6.53%` as `NON_TRADEOFF_OK`.
+  ;; (H2) CSP `size.compiler.{data,bss,dirty_pages}` enter `step2-allow` (`at r 2`) while staying out of Debt-Bank `reb-br` (`at r 3`), passing end-to-end `score-tradeoff` as `NON_TRADEOFF_OK`, while user-program `size.app_crypto_x64.dirty_pages` and `size.tools_non_aln.loc` reject.
   (def- test-csa-tools-and-data ((pol any) (fails i64)) -> i64 !io
     (let* ((h "test-host") (z "runtime.leaf_cabi.insns") (o2 "compile.mini_o2_x64.insns") (r3 "compile.hello_o0_x64.insns")
-           (b0 (map z 0 r3 1000 o2 1000 "size.tools.loc" 500 "size.compiler.data" 7599360))
-           (a0 (put (put b0 "size.tools.loc" 520) "size.compiler.data" 8095952))
+           (b0 (map z 0 r3 1000 o2 1000 "size.tools.loc" 500 "size.compiler.data" 7599360
+                    "size.compiler.bss" 7206800 "size.compiler.dirty_pages" 3700))
+           (a0 (put (put (put (put b0 "size.tools.loc" 520) "size.compiler.data" 8095952)
+                         "size.compiler.bss" 7252384) "size.compiler.dirty_pages" 3781))
            (prof (map z 0 r3 1000 o2 1000))
-           (sz (map "size.compiler.text" 100 "size.compiler.data" 7599360 "size.tools.loc" 500 "size.tools_non_aln.loc" 50))
-           (hsz (map "size.compiler.text" 110 "size.compiler.data" 8095952 "size.tools.loc" 520 "size.tools_non_aln.loc" 50))
+           (sz (map "size.compiler.text" 100 "size.compiler.data" 7599360 "size.compiler.bss" 7206800
+                    "size.compiler.dirty_pages" 3700 "size.tools.loc" 500 "size.tools_non_aln.loc" 50
+                    "size.app_crypto_x64.dirty_pages" 1))
+           (hsz (map "size.compiler.text" 110 "size.compiler.data" 8095952 "size.compiler.bss" 7252384
+                     "size.compiler.dirty_pages" 3781 "size.tools.loc" 520 "size.tools_non_aln.loc" 50
+                     "size.app_crypto_x64.dirty_pages" 1))
            (with-tl (lambda ((b any) (v i64)) -> any (put b "abs_limit_bytes" (put (get b "abs_limit_bytes") "size.tools.loc" v))))
            (del-tl (lambda ((b any)) -> any (put b "abs_limit_bytes" (del (get b "abs_limit_bytes") "size.tools.loc"))))
            (bud (with-tl (mk-budgets h sz prof) 9749))
            (hbud-ok (with-tl (mk-budgets h hsz prof) 9749))
            (csp-all (list "size.compiler.text 100->110 compiler-size-policy: R2 test"
                           "size.compiler.data 7599360->8095952 compiler-size-policy: R2 test"
+                          "size.compiler.bss 7206800->7252384 compiler-size-policy: R2 test"
+                          "size.compiler.dirty_pages 3700->3781 compiler-size-policy: R2 test"
                           "size.tools.loc 500->520 compiler-size-policy: R2 test"))
            (r-ok (pgts/verify-cli-budget-raises pol bud hbud-ok h b0 a0 csp-all (make-map) (make-map) t))
            (r-na (pgts/verify-cli-budget-raises pol bud (with-tl (mk-budgets h (put hsz "size.tools_non_aln.loc" 51) prof) 9749) h b0 a0
                    (cons "size.tools_non_aln.loc 50->51 compiler-size-policy: bad" csp-all) (make-map) (make-map) t))
+           (r-udp (pgts/verify-cli-budget-raises pol bud (with-tl (mk-budgets h (put hsz "size.app_crypto_x64.dirty_pages" 2) prof) 9749) h b0 a0
+                    (cons "size.app_crypto_x64.dirty_pages 1->2 compiler-size-policy: bad" csp-all) (make-map) (make-map) t))
+           (sz-p (put sz "size.app_crypto_x64.dirty_pages" 3))
+           (hsz-p (put sz "size.app_crypto_x64.dirty_pages" 4))
+           (bud-p (with-tl (mk-budgets h sz-p prof) 9749))
+           (hbud-p (with-tl (mk-budgets h hsz-p prof) 9749))
+           (udp-solo (list "size.app_crypto_x64.dirty_pages 3->4 compiler-size-policy: probe"))
+           (r-udp-solo-1 (pgts/verify-cli-budget-raises pol bud-p hbud-p h b0 b0 udp-solo (make-map) (make-map) nil))
+           (r-udp-solo-3 (pgts/verify-cli-budget-raises pol bud-p hbud-p h b0 b0 udp-solo (make-map) (make-map) t))
            (r-csp-hi (pgts/verify-cli-budget-raises pol bud (with-tl (mk-budgets h hsz prof) 9750) h b0 a0 csp-all (make-map) (make-map) t))
            (r-csp-del (pgts/verify-cli-budget-raises pol bud (del-tl (mk-budgets h hsz prof)) h b0 a0 csp-all (make-map) (make-map) t))
            (ord-tl (list "size.tools.loc 500->520 ordinary non-csp raise"))
@@ -684,9 +701,16 @@
                          "any-budget-raised" t "g1-exempt" (at r-ok 2))))
            (f1 (csa-case (and (at r-ok 0) (has (at r-ok 1) "size.compiler.data") (has (at r-ok 2) "size.compiler.data")
                               (not (has (at r-ok 3) "size.compiler.data"))
+                              (has (at r-ok 1) "size.compiler.bss") (has (at r-ok 2) "size.compiler.bss")
+                              (not (has (at r-ok 3) "size.compiler.bss"))
+                              (has (at r-ok 1) "size.compiler.dirty_pages") (has (at r-ok 2) "size.compiler.dirty_pages")
+                              (not (has (at r-ok 3) "size.compiler.dirty_pages"))
                               (has (at r-ok 1) "size.tools.loc") (has (at r-ok 2) "size.tools.loc") (has (at r-ok 3) "size.tools.loc")
-                              (not (at r-na 0)) (s/contains (at r-na 4) "found ordinary raise on size.tools_non_aln.loc"))
-                         "CSP grants step2-allow to all 5 metrics (incl. rule4 size.compiler.data, reb-br rule5-only) and rejects size.tools_non_aln.loc" fails))
+                              (not (at r-na 0)) (s/contains (at r-na 4) "forbidden on size.tools_non_aln.loc")
+                              (not (at r-udp 0)) (s/contains (at r-udp 4) "forbidden on size.app_crypto_x64.dirty_pages")
+                              (not (at r-udp-solo-1 0)) (s/contains (at r-udp-solo-1 4) "forbidden on size.app_crypto_x64.dirty_pages")
+                              (not (at r-udp-solo-3 0)) (s/contains (at r-udp-solo-3 4) "forbidden on size.app_crypto_x64.dirty_pages"))
+                         "CSP grants step2-allow to all 8 metrics (incl. rule4 compiler data/bss/dirty_pages, reb-br rule5-only) and rejects mixed/standalone nonmember user dirty_pages / size.tools_non_aln.loc" fails))
            (f2 (csa-case (and (not (at r-csp-hi 0)) (s/contains (at r-csp-hi 4) "abs_limit_bytes.size.tools.loc raised 9749 -> 9750")
                               (not (at r-csp-del 0)) (s/contains (at r-csp-del 4) "abs_limit_bytes.size.tools.loc dropped")
                               (not (at r-ord-same 0)) (s/contains (at r-ord-same 4) "cannot authorize protected rule5/abs_limit_bytes key: size.tools.loc")
@@ -694,7 +718,7 @@
                               (not (at r-ord-del 0)) (s/contains (at r-ord-del 4) "cannot authorize protected rule5/abs_limit_bytes key: size.tools.loc"))
                          "ordinary non-CSP size.tools.loc raises (unchanged/raised/deleted abs_limit_bytes) and CSP abs_limit_bytes loosening/drop rejected" f1)))
       (csa-case (and (equal (get r-e2e "verdict") "NON_TRADEOFF_OK") (null (get r-e2e "errors")))
-                "end-to-end score-tradeoff accepts +6.53% rule4 size.compiler.data + +4.00% size.tools.loc under compiler-size-policy: as NON_TRADEOFF_OK" f2)))
+                "end-to-end score-tradeoff accepts rule4 compiler data/bss/dirty_pages + size.tools.loc under compiler-size-policy: as NON_TRADEOFF_OK" f2)))
   ;; Zero-capable Rule 5 rises in Steps 2 and 3: a confirmed exemption covers 0 -> positive `.loc` creation only, never runtime.leaf_cabi.insns,
   ;; and `mem.*.alloc_bytes` / `mem.*.peak_live_bytes` 0 -> positive is a Layer 2 Red Line even when exempted.
   (def- test-zero-rise-exempt ((pol any) (fails i64)) -> i64 !io

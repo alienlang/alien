@@ -1437,10 +1437,14 @@
                (cons (cat "commit " sha ": budgets.json ratchet_floor_bp." c " must be integer") errs)))
             ((fx< cv-raw 0) (check-floor-struct-loop sha (cdr cs) pm cm pbr-map used-pbr br
                (cons (cat "commit " sha ": budgets.json ratchet_floor_bp." c " cannot be negative") errs)))
-            ((fx> cv-raw bv) (let ((mr (match-budget-raise pbr-map used-pbr "ratchet_floor_bp" c bv cv-raw)))
-               (check-floor-struct-loop sha (cdr cs) pm cm pbr-map (at mr 1) t (if (at mr 0) errs
-                   (cons (cat "commit " sha ": budgets.json ratchet_floor_bp." c " raised (" (str bv) "->" (str cv-raw)
-                              ") without exact Perf-Budget-Raise: ratchet_floor_bp." c " " (str bv) "->" (str cv-raw) " <reason>") errs)))))
+            ((fx> cv-raw bv) (let* ((mr (match-budget-raise pbr-map used-pbr "ratchet_floor_bp" c bv cv-raw))
+                                    (e1 (if (at mr 0) errs
+                                          (cons (cat "commit " sha ": budgets.json ratchet_floor_bp." c " raised (" (str bv) "->" (str cv-raw)
+                                                     ") without exact Perf-Budget-Raise: ratchet_floor_bp." c " " (str bv) "->" (str cv-raw) " <reason>") errs)))
+                                    (e2 (if (and (at mr 0) (s/contains (at mr 2) "compiler-size-policy:"))
+                                          (cons (cat "commit " sha ": compiler-size-policy: marker is forbidden on non-compiler-self-size metric ratchet_floor_bp." c) e1)
+                                          e1)))
+               (check-floor-struct-loop sha (cdr cs) pm cm pbr-map (at mr 1) t e2)))
             (t (check-floor-struct-loop sha (cdr cs) pm cm pbr-map used-pbr br errs))))))
 ;; Checks `workloads` SHA-256 map (rejects deletion without `Perf-Budget-Delete:` or hash change without `Perf-Workload-Update:`).
 (def- check-wl-struct-loop ((sha str) (ks (list str)) (pm any) (cm any) (del-set (map str bool))
@@ -1513,6 +1517,9 @@
 ;; True when `mr` matched a `compiler-size-policy:` raise on a `compiler-self-size-metric-p` key without unanimous 3-LLM `Reviewed-By:`.
 (def- csp-missing-3llm-p ((k str) (mr (vec any)) (has-3llm bool)) -> bool
   (and (at mr 0) (pgt/compiler-self-size-metric-p k) (s/contains (at mr 2) "compiler-size-policy:") (not has-3llm)))
+;; True when `mr` matched a `compiler-size-policy:` marker on a metric `k` outside `compiler-self-size-metric-p`.
+(def- csp-nonmember-p ((k str) (mr (vec any))) -> bool
+  (and (at mr 0) (not (pgt/compiler-self-size-metric-p k)) (s/contains (at mr 2) "compiler-size-policy:")))
 ;; Checks one flat integer ceiling map (`sizes`, `abs_limit_bytes`, or a single host profile) for protected Rule 2a/2b/3 raises (comparing live keys strictly against immediate parents `(p1, p2)` so whole-range and incremental pushes match 100%, while using `tight-abs` for absent `abs_limit_bytes` reintroductions!), exact per-commit non-protected `Perf-Budget-Raise:` + shared `pgt/priced-raise-needs-tf-p` governance (enforcing unanimous 3-LLM `Reviewed-By:` whenever `compiler-size-policy:` is used on a `compiler-self-size-metric-p` key!) on ALL actual raises (including merge restorations!), one-sided merge inheritance, and divergent 2-parent merge reconciliations, returning `(vec used-pbr div-idx bud-raised errs)`.
 (def- check-budget-map-one ((sha str) (pol any) (pol-ok bool) (sec str) (fld-pfx str) (host str) (is-abs bool) (is-m bool)
                             (cm (map str i64)) (p1 (map str i64)) (p2 (map str i64)) (lca (map str i64))
@@ -1531,12 +1538,16 @@
                 (cond ((and prot (fx> nv lo)) (let* ((fld (cat fld-pfx k)) (de (vec "loosen" fld (str lo) (str nv)))
                               (mr (match-budget-raise pbr-map up sec k lo nv)) (ok-pc (and (has pc-map fld) (pgt/policy-change-matches-p (get pc-map fld) de)))
                               (ok-ma (has ma-pfields fld)) (ok-pol (and ok-pc ok-ma has-3llm))
-                              (ok-w (and is-r2b3 (at mr 0) (has ma-waived k) has-3llm))) (vec (at mr 1) di t (if (or ok-pol ok-w) cur
-                                (cons (cat "commit " sha ": protected " (if is-abs "abs_limit_bytes" rule)
-                                           " raise on " k " (" (str lo) "->" (str nv) ") requires " (if is-r2b3
-                                             (cat "exact Perf-Budget-Raise: + Maintainer-Approval: scope=" k ":" rule " + 3-LLM Reviewed-By: (or Perf-Policy-Change: loosen " fld ")")
-                                             (cat "Perf-Policy-Change: loosen " fld " " (str lo) "->" (str nv) " <reason>, 3-LLM Reviewed-By:, and Maintainer-Approval: scope=policy:" fld)))
-                                      cur))))) ((and (not prot) (not is-m) has-p1 (fx> nv v1))
+                              (ok-w (and is-r2b3 (at mr 0) (has ma-waived k) has-3llm))
+                              (e1 (if (or ok-pol ok-w) cur
+                                    (cons (cat "commit " sha ": protected " (if is-abs "abs_limit_bytes" rule)
+                                               " raise on " k " (" (str lo) "->" (str nv) ") requires " (if is-r2b3
+                                                 (cat "exact Perf-Budget-Raise: + Maintainer-Approval: scope=" k ":" rule " + 3-LLM Reviewed-By: (or Perf-Policy-Change: loosen " fld ")")
+                                                 (cat "Perf-Policy-Change: loosen " fld " " (str lo) "->" (str nv) " <reason>, 3-LLM Reviewed-By:, and Maintainer-Approval: scope=policy:" fld)))
+                                          cur)))
+                              (e2 (if (csp-nonmember-p k mr)
+                                    (cons (cat "commit " sha ": compiler-size-policy: marker is forbidden on non-compiler-self-size metric " k) e1)
+                                    e1))) (vec (at mr 1) di t e2))) ((and (not prot) (not is-m) has-p1 (fx> nv v1))
                    (let* ((mr (match-budget-raise pbr-map up sec k v1 nv)) (e1 (if (at mr 0) cur
                                 (cons (cat "commit " sha ": unapproved budgets.json raise on " k " (" (str v1) "->" (str nv)
                                            ") requires exact Perf-Budget-Raise: " k " " (str v1) "->" (str nv) " <reason> on THIS commit") cur)))
@@ -1545,7 +1556,10 @@
                                 e1))
                           (e3 (if (csp-missing-3llm-p k mr has-3llm)
                                 (cons (cat "commit " sha ": compiler-size-policy: budget raise on " k " requires unanimous 3-LLM Reviewed-By:") e2)
-                                e2))) (vec (at mr 1) di t e3))) ((and (not prot) is-m (or has-p1 has-p2) (fx> nv hi))
+                                e2))
+                          (e4 (if (csp-nonmember-p k mr)
+                                (cons (cat "commit " sha ": compiler-size-policy: marker is forbidden on non-compiler-self-size metric " k) e3)
+                                e3))) (vec (at mr 1) di t e4))) ((and (not prot) is-m (or has-p1 has-p2) (fx> nv hi))
                    (let* ((mr (match-budget-raise pbr-map up sec k hi nv)) (e1 (if (at mr 0) cur
                                 (cons (cat "commit " sha ": merge raises budgets.json on " k " above both parents (" (str hi) "->" (str nv)
                                            ") without exact Perf-Budget-Raise: " k " " (str hi) "->" (str nv) " <reason> on THIS commit") cur)))
@@ -1554,7 +1568,10 @@
                                 e1))
                           (e3 (if (csp-missing-3llm-p k mr has-3llm)
                                 (cons (cat "commit " sha ": compiler-size-policy: budget raise on " k " requires unanimous 3-LLM Reviewed-By:") e2)
-                                e2))) (vec (at mr 1) di t e3))) ((and is-m (not prot) has-p1 has-p2 (not (fx= v1 v2)) (fx> nv lo) (fx<= nv hi))
+                                e2))
+                          (e4 (if (csp-nonmember-p k mr)
+                                (cons (cat "commit " sha ": compiler-size-policy: marker is forbidden on non-compiler-self-size metric " k) e3)
+                                e3))) (vec (at mr 1) di t e4))) ((and is-m (not prot) has-p1 has-p2 (not (fx= v1 v2)) (fx> nv lo) (fx<= nv hi))
                    (let* ((has-lca (has lca k)) (vl (if has-lca (get lca k) -1))
                           ;; Clean one-sided inheritance: ONLY one parent changed from LCA and merge keeps that uniquely-changed parent's value!
                           (one-sided-ok (and has-lca (or (and (fx= v1 vl) (fx= nv v2)) (and (fx= v2 vl) (fx= nv v1)))))
@@ -1568,7 +1585,10 @@
                                      e1))
                                (e3 (if (csp-missing-3llm-p k mr has-3llm)
                                      (cons (cat "commit " sha ": compiler-size-policy: budget raise on " k " requires unanimous 3-LLM Reviewed-By:") e2)
-                                     e2))) (vec (at mr 1) di t e3))) (t (let ((di1 (record-div-idx di host k lo hi nv)))
+                                     e2))
+                               (e4 (if (csp-nonmember-p k mr)
+                                     (cons (cat "commit " sha ": compiler-size-policy: marker is forbidden on non-compiler-self-size metric " k) e3)
+                                     e3))) (vec (at mr 1) di t e4))) (t (let ((di1 (record-div-idx di host k lo hi nv)))
                             (if (and (vecp br-ent) (fx= (at br-ent 0) lo) (fx= (at br-ent 1) hi) (fx= (at br-ent 2) nv)) (vec up di1 br cur)
                               (vec up di1 br (cons (cat "commit " sha ": divergent merge ceiling on " k " (" (str lo) "/" (str hi) "->" (str nv)
                                                         ") requires exact Perf-Budget-Reconcile: " k " " (str lo) "/" (str hi) "->" (str nv) " <reason>") cur))))))))
@@ -2237,7 +2257,7 @@
                  (null ok-ex) (pairp bad-ex) (pairp bad-r2a-ex) (pairp bad-ex-r2a))
             "Tradeoff:, Maintainer-Approval:, Perf-Exempt:, case-insensitive dups, octopus merges, & protected tradeoff.json gates pass" fails))))
 ;; Self-test proving `check-budget-map-one` enforces unanimous 3-LLM `Reviewed-By:` on `compiler-size-policy:` raises
-;; (`size.tools.loc`, `size.compiler.data`, `size.src.loc`: 1-reviewer REJECTED, 3-LLM ACCEPTED) while rejecting Rule 2a `size.tools_non_aln.loc`.
+;; (`size.tools.loc`, `size.compiler.{data,bss,dirty_pages}`, `size.src.loc`: 1-reviewer REJECTED, 3-LLM ACCEPTED) while rejecting `size.tools_non_aln.loc` and excluding user-program `size.app_crypto_x64.dirty_pages`.
 (def- st-chk-csp-3llm ((pol any) (fails i64)) -> i64 !io
   (let* ((run1 (lambda ((k str) (ov i64) (nv i64) (h3 bool)) -> (list str)
                  (at (check-budget-map-one "c1" pol t "sizes" "budgets." "" nil nil
@@ -2248,14 +2268,43 @@
          (e-tl-3 (run1 "size.tools.loc" 520280 541308 t))
          (e-cd-1 (run1 "size.compiler.data" 7599360 8095952 nil))
          (e-cd-3 (run1 "size.compiler.data" 7599360 8095952 t))
+         (e-cb-1 (run1 "size.compiler.bss" 7206800 7252384 nil))
+         (e-cb-3 (run1 "size.compiler.bss" 7206800 7252384 t))
+         (e-dp-1 (run1 "size.compiler.dirty_pages" 3700 3781 nil))
+         (e-dp-3 (run1 "size.compiler.dirty_pages" 3700 3781 t))
          (e-sl-1 (run1 "size.src.loc" 541894 586377 nil))
          (e-sl-3 (run1 "size.src.loc" 541894 586377 t))
-         (e-na-3 (run1 "size.tools_non_aln.loc" 18763 18764 t)))
+         (e-na-3 (run1 "size.tools_non_aln.loc" 18763 18764 t))
+         (e-udp-1 (run1 "size.app_crypto_x64.dirty_pages" 3 4 nil))
+         (e-udp-3 (run1 "size.app_crypto_x64.dirty_pages" 3 4 t))
+         (e-udp-m (at (check-budget-map-one "cm" pol t "sizes" "budgets." "" nil t
+                        (map "size.app_crypto_x64.dirty_pages" 4) (map "size.app_crypto_x64.dirty_pages" 3)
+                        (map "size.app_crypto_x64.dirty_pages" 3) (map "size.app_crypto_x64.dirty_pages" 3)
+                        (make-map) (make-map) (make-map) (make-map) (make-map)
+                        (map "size.app_crypto_x64.dirty_pages|3->4" "compiler-size-policy: probe")
+                        (make-map) (make-map) t nil (make-map) nil nil) 3))
+         (e-prot-w (at (check-budget-map-one "cp" pol t "sizes" "budgets." "" nil nil
+                         (map "size.hello_o1_x64.bytes" 143049) (map "size.hello_o1_x64.bytes" 143048)
+                         (make-map) (make-map) (make-map) (make-map) (map "size.hello_o1_x64.bytes" t) (make-map) (make-map)
+                         (map "size.hello_o1_x64.bytes|143048->143049" "compiler-size-policy: probe")
+                         (make-map) (make-map) t nil (make-map) nil nil) 3))
+         (e-flr (at (check-floor-struct-loop "cf" (list "compile_insns") (map "compile_insns" 25) (map "compile_insns" 26)
+                      (map "ratchet_floor_bp.compile_insns|25->26" "compiler-size-policy: probe") (make-map) nil nil) 2)))
     (st-chk (and (pairp e-tl-1) (s/contains (car e-tl-1) "requires unanimous 3-LLM Reviewed-By:") (null e-tl-3)
                  (pairp e-cd-1) (s/contains (car e-cd-1) "requires unanimous 3-LLM Reviewed-By:") (null e-cd-3)
+                 (pairp e-cb-1) (s/contains (car e-cb-1) "requires unanimous 3-LLM Reviewed-By:") (null e-cb-3)
+                 (pairp e-dp-1) (s/contains (car e-dp-1) "requires unanimous 3-LLM Reviewed-By:") (null e-dp-3)
                  (pairp e-sl-1) (s/contains (car e-sl-1) "requires unanimous 3-LLM Reviewed-By:") (null e-sl-3)
-                 (pairp e-na-3) (s/contains (car e-na-3) "protected rule2a raise on size.tools_non_aln.loc"))
-            "compiler-size-policy: enforces unanimous 3-LLM Reviewed-By: on size.tools.loc/size.compiler.data/size.src.loc & rejects size.tools_non_aln.loc" fails)))
+                 (pairp e-na-3) (s/contains (car e-na-3) "forbidden on non-compiler-self-size metric size.tools_non_aln.loc")
+                 (pairp (cdr e-na-3)) (s/contains (car (cdr e-na-3)) "protected rule2a raise on size.tools_non_aln.loc")
+                 (pairp e-udp-1) (s/contains (car e-udp-1) "forbidden on non-compiler-self-size metric size.app_crypto_x64.dirty_pages")
+                 (pairp e-udp-3) (s/contains (car e-udp-3) "forbidden on non-compiler-self-size metric size.app_crypto_x64.dirty_pages")
+                 (pairp e-udp-m) (s/contains (car e-udp-m) "forbidden on non-compiler-self-size metric size.app_crypto_x64.dirty_pages")
+                 (pairp e-prot-w) (s/contains (car e-prot-w) "forbidden on non-compiler-self-size metric size.hello_o1_x64.bytes")
+                 (pairp e-flr) (s/contains (car e-flr) "forbidden on non-compiler-self-size metric ratchet_floor_bp.compile_insns")
+                 (not (pgt/compiler-self-size-metric-p "size.app_crypto_x64.dirty_pages"))
+                 (not (pgt/compiler-self-size-metric-p "size.tools_non_aln.loc")))
+            "compiler-size-policy: enforces unanimous 3-LLM Reviewed-By: on size.tools.loc/size.compiler.{data,bss,dirty_pages}/size.src.loc & rejects nonmembers across normal/merge/protected/floor paths" fails)))
 ;; Verifies every extension in `(nas/non-aln-code-exts)` returns t from zero-alloc `(nas/non-aln-code-ext-p)` in both lowercase & ASCII uppercase.
 (def- st-all-exts-ok-p ((xs (list str))) -> bool
   (if (null xs) t

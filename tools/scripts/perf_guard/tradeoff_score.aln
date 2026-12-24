@@ -631,6 +631,8 @@ bkt-proj dmult sec-xf waived has-br any-br flip-row adv0 (at s2 1) (at s2 2)))))
               (t (parse-cli-budget-raises (cdr ls) (put acc m (vec (cdr op) (cdr np) rsn))))))))
   ;; True when raise `ent` (`(vec old new reason)`) on metric `k` claims the standalone `compiler-size-policy:` compiler self-size carve-out.
   (def- csp-raise-p ((k str) (ent any)) -> bool (and (pgt/compiler-self-size-metric-p k) (s/contains (at ent 2) "compiler-size-policy:")))
+  ;; True when raise `ent` carries the `compiler-size-policy:` marker on a metric `k` outside `compiler-self-size-metric-p`.
+  (def- nonmember-csp-p ((k str) (ent any)) -> bool (and (not (pgt/compiler-self-size-metric-p k)) (s/contains (at ent 2) "compiler-size-policy:")))
   ;; First loosened ceiling from map `bm` to `hm` under label `lbl`: a key dropped, added, or raised (unless `ok-raise` accepts the key), else `""`.
   (def- csp-map-loosen ((lbl str) (bm any) (hm any) (ok-raise any)) -> str
     (let* ((b (if (mapp bm) bm (make-map))) (h (if (mapp hm) hm (make-map)))
@@ -682,17 +684,21 @@ bkt-proj dmult sec-xf waived has-br any-br flip-row adv0 (at s2 1) (at s2 2)))))
   ;; unloosened. Returns `(vec err csa-err)`; `csa-err` is computed only when a policy raise exists.
   (def- cli-raise-preflight ((pol any) (brm any) (bud any) (hbud any) (bp any) (hp any) (host str) (before any) (after any) (has-3llm bool)) -> (vec str)
     (let* ((ncsp (map-fold (lambda ((n i64) (k str) (ent any)) -> i64 (if (csp-raise-p k ent) (fx+ n 1) n)) 0 brm))
+           (bad-csp (map-fold (lambda ((o str) (k str) (ent any)) -> str (if (or (fx> (len o) 0) (not (nonmember-csp-p k ent))) o k)) "" brm))
            (ord (map-fold (lambda ((o str) (k str) (ent any)) -> str (if (or (fx> (len o) 0) (csp-raise-p k ent)) o k)) "" brm)))
       (cond ((not (mapp bp)) (vec (cat "--budget-raise: unknown host profile in protected budgets.json: " host) ""))
-            ((not (mapp hp)) (vec (cat "--budget-raise: unknown host profile in head budgets.json: " host) "")) ((fx= ncsp 0) (vec "" ""))
+            ((not (mapp hp)) (vec (cat "--budget-raise: unknown host profile in head budgets.json: " host) ""))
+            ((fx> (len bad-csp) 0) (vec (cat "--budget-raise compiler-size-policy: is restricted to "
+                                             "size.src.loc, size.compiler.{text,bytes,rodata,data,bss,dirty_pages}, or size.tools.loc (forbidden on " bad-csp ")") ""))
+            ((fx= ncsp 0) (vec "" ""))
             ((fx> (len ord) 0) (vec (cat "--budget-raise compiler-size-policy: requires a standalone re-baselining commit raising only "
-                                         "size.src.loc, size.compiler.text, size.compiler.bytes, size.compiler.data, or size.tools.loc under that marker (found ordinary raise on " ord ")") ""))
+                                         "size.src.loc, size.compiler.{text,bytes,rodata,data,bss,dirty_pages}, or size.tools.loc under that marker (found ordinary raise on " ord ")") ""))
             ((not has-3llm) (vec (cat "--budget-raise compiler-size-policy: requires the unanimous 3-LLM review panel (--reviewed-by naming "
                                       "gemini-4-neon, claude-opus-5-6, and gpt-6.3-astra with clean (0C/0H/0M) verdicts)") ""))
             (t (let ((de (csp-budget-diff-err bud hbud brm)))
                  (if (fx> (len de) 0) (vec (cat "--budget-raise compiler-size-policy: standalone re-baselining commit loosens an unlisted ceiling: " de) "")
                    (vec "" (pgt/compiler-size-amendment-err pol bp before after))))))))
-  ;; Verifies CLI `--budget-raise` entries against protected `bud` vs `hbud` ceilings AND measured `(before, after)` deltas for `host`, returning `(vec ok g2-auth-map step2-allow-map reb-br-map err-msg)` (rejects an unknown host, a mixed `compiler-size-policy:` commit, one without the 3-LLM panel, or one loosening any other protected-to-head ceiling, rejects Rule 1/2a and all `abs_limit_bytes` keys except `size.tools.loc` under `compiler-size-policy:` with `abs_limit_bytes.size.tools.loc` unloosened, enforces scoped `--maintainer-approval` + 3-LLM `--reviewed-by` on Rule 2b/3, checks measured `(before, after)` deltas against `pgt/priced-raise-needs-tf-p`, fails closed on a `compiler-size-policy:` raise unless `pgt/compiler-size-amendment-err` accepts both complete reports, grants `step2-allow` for all 5 `compiler-self-size-metric-p` metrics including `rule4` `size.compiler.data`, and keeps `reb-br` Debt-Bank rebases scoped strictly to `rule5`).
+  ;; Verifies CLI `--budget-raise` entries against protected `bud` vs `hbud` ceilings AND measured `(before, after)` deltas for `host`, returning `(vec ok g2-auth-map step2-allow-map reb-br-map err-msg)` (rejects an unknown host, a mixed `compiler-size-policy:` commit, one without the 3-LLM panel, or one loosening any other protected-to-head ceiling, rejects Rule 1/2a and all `abs_limit_bytes` keys except `size.tools.loc` under `compiler-size-policy:` with `abs_limit_bytes.size.tools.loc` unloosened, enforces scoped `--maintainer-approval` + 3-LLM `--reviewed-by` on Rule 2b/3, checks measured `(before, after)` deltas against `pgt/priced-raise-needs-tf-p`, fails closed on a `compiler-size-policy:` raise unless `pgt/compiler-size-amendment-err` accepts both complete reports, grants `step2-allow` for all 8 `compiler-self-size-metric-p` metrics including `rule4` `size.compiler.{rodata,data,bss,dirty_pages}`, and keeps `reb-br` Debt-Bank rebases scoped strictly to `rule5`).
   (def verify-cli-budget-raises ((pol any) (bud any) (hbud any) (host str) (before any) (after any) (br-ls (list str))
                                   (w-eff (map str bool)) (ex-g1 (map str bool)) (has-3llm bool)) -> (vec any)
     (let ((pr (parse-cli-budget-raises br-ls (make-map)))) (if (not (at pr 0)) (vec nil (make-map) (make-map) (make-map) (at pr 2))

@@ -91,8 +91,9 @@ Before writing custom hot parsers, hash tables, or math loops, reuse Alien's ver
   - Default ceilings: compile instructions `<= +5%`, runtime instructions `<= +3%`, binary/code/source sizes `<= +2%` (outside eligible reviewed compiler-size re-baselines below), memory/RSS/GC allocation `<= +5%`; zero-tolerance invariants (`0` violations): no W+X segments, no executable stack, fully static outputs, `src/*.aln <= 3,000` LOC, and byte-identical Stage-2 == Stage-3 fixed point.
   - Enforced non-`.aln` & compile ratchets: `abs_limit_bytes = 1` on `size.ext_ml_{h,cu,c}.loc`, strict `+0` (`abs_limit_bytes = 0`) on `size.tools_non_aln.loc` (`tools/**/*.{py,sh,c,h,js,mjs,cjs,ts,mts,cts,cpp,cc,hpp}`), `size.tests_non_aln.loc`, and `size.examples_non_aln.loc` (both sharing `lib/non_aln_scope.aln`), downward-only `size.ext_{ml.tu_bytes,touch.loc,db_mobile.loc,ml_mobile.loc,other.loc}` and `compile.*` budgets.
   - **Compiler Code Size vs. Emitted Binary Size Policy (Live Now):** Compiler self-size and pure-`.aln`
-    tools LOC (`size.src.loc`, `size.compiler.text`, `size.compiler.bytes`, `size.compiler.data`, and
-    pure-`.aln` `size.tools.loc`, with `size.tools_non_aln.loc` strictly excluded and frozen at
+    tools LOC (`size.src.loc`, `size.compiler.{text,bytes,rodata,data,bss,dirty_pages}`, and
+    pure-`.aln` `size.tools.loc`, with `size.tools_non_aln.loc` and all emitted user-program sizes and
+    `dirty_pages` strictly excluded, and `size.tools_non_aln.loc` frozen at
     `abs_limit_bytes = 0`) may grow and be cleanly re-baselined in `bench/perf_guard/budgets.json` (using a
     3-LLM-reviewed `Perf-Budget-Raise: <m> <old>-><new> compiler-size-policy:` trailer enforced by both
     `--score-tradeoff` and `check_pre_push.aln`, keeping `abs_limit_bytes.size.tools.loc` locked) when

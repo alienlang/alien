@@ -819,15 +819,18 @@
   (let ((x (pgt/f64-log-ratio -1.0 -1.0)))
     (chk (not (f64= x x)) "log-ratio of two negative operands returns NaN" fails)))
 
-;; Pin compiler-self-size-metric-p membership: all 5 compiler self-size / pure-.aln tools metrics IN;
-;; size.tools_non_aln.loc (Rule 2a, +0) and all non-compiler / emitted user-program metrics strictly OUT.
+;; Pin compiler-self-size-metric-p membership: all 8 compiler self-size / pure-.aln tools metrics IN;
+;; size.tools_non_aln.loc (Rule 2a, +0) and all non-compiler / emitted user-program sizes & dirty_pages strictly OUT.
 (def- test-compiler-self-size-policy ((pol any) (fails i64)) -> i64 !io
   (let* ((f1 (chk (and (pgt/compiler-self-size-metric-p "size.src.loc")
                        (pgt/compiler-self-size-metric-p "size.compiler.text")
                        (pgt/compiler-self-size-metric-p "size.compiler.bytes")
+                       (pgt/compiler-self-size-metric-p "size.compiler.rodata")
                        (pgt/compiler-self-size-metric-p "size.compiler.data")
+                       (pgt/compiler-self-size-metric-p "size.compiler.bss")
+                       (pgt/compiler-self-size-metric-p "size.compiler.dirty_pages")
                        (pgt/compiler-self-size-metric-p "size.tools.loc"))
-                  "compiler-self-size-metric-p must include compiler self-size + pure-.aln size.tools.loc"
+                  "compiler-self-size-metric-p must include all 8 compiler self-size + pure-.aln size.tools.loc metrics"
                   fails))
          (f2 (chk (and (not (pgt/compiler-self-size-metric-p "size.tools_non_aln.loc"))
                        (not (pgt/compiler-self-size-metric-p "size.tests_non_aln.loc"))
@@ -835,12 +838,19 @@
                        (not (pgt/compiler-self-size-metric-p "size.lib.loc"))
                        (not (pgt/compiler-self-size-metric-p "size.rt_templates.bytes"))
                        (not (pgt/compiler-self-size-metric-p "size.hello_o1_x64.bytes"))
+                       (not (pgt/compiler-self-size-metric-p "size.hello_o1_x64.dirty_pages"))
                        (not (pgt/compiler-self-size-metric-p "size.deltablue_o2_a64.bytes"))
-                       (not (pgt/compiler-self-size-metric-p "size.app_crypto_x64.bytes")))
+                       (not (pgt/compiler-self-size-metric-p "size.deltablue_o2_x64.rodata"))
+                       (not (pgt/compiler-self-size-metric-p "size.app_crypto_x64.bytes"))
+                       (not (pgt/compiler-self-size-metric-p "size.app_crypto_x64.bss"))
+                       (not (pgt/compiler-self-size-metric-p "size.app_crypto_x64.dirty_pages")))
                   "compiler-self-size-metric-p must exclude size.tools_non_aln.loc and non-compiler/emitted metrics"
                   f1)))
     (chk (and (equal (pgt/metric-rule pol "size.tools.loc") "rule5")
+              (equal (pgt/metric-rule pol "size.compiler.rodata") "rule4")
               (equal (pgt/metric-rule pol "size.compiler.data") "rule4")
+              (equal (pgt/metric-rule pol "size.compiler.bss") "rule4")
+              (equal (pgt/metric-rule pol "size.compiler.dirty_pages") "rule4")
               (equal (pgt/metric-rule pol "size.tools_non_aln.loc") "rule2a")
               (not (pgt/priced-raise-needs-tf-p pol "size.tools.loc" 520280 541308
                      "compiler-size-policy: pure-.aln tools" nil (make-map)))

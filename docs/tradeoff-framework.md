@@ -106,10 +106,12 @@ Small individually rational regressions cannot silently compound forever. `bench
 ## Compiler Code-Size Re-Baselining Policy (`compiler-size-policy`)
 
 Live now for [`bench/perf_guard/budgets.json`](../bench/perf_guard/budgets.json) (to be mirrored in
-`tradeoff.json`): **only** the five compiler self-size and pure-`.aln` tools metrics (`size.src.loc`,
-`size.compiler.text`, `size.compiler.bytes`, `size.compiler.data`, and pure-`.aln` `size.tools.loc`, with
-`size.tools_non_aln.loc` strictly excluded and frozen at `abs_limit_bytes = 0`) may grow and be re-baselined
-in a **standalone re-baselining commit** (raising only those five metrics) via a 3-LLM-reviewed
+`tradeoff.json`): **only** the eight compiler self-size and pure-`.aln` tools metrics (`size.src.loc`,
+`size.compiler.{text,bytes,rodata,data,bss,dirty_pages}`, and pure-`.aln` `size.tools.loc`, where
+`size.compiler.dirty_pages = ceil((data + bss) / 4096)` grows mechanically with `size.compiler.data`,
+while `size.tools_non_aln.loc` and all emitted user-program sizes and `dirty_pages` remain strictly
+excluded) may grow and be re-baselined in a **standalone re-baselining commit** (raising only those
+eight metrics) via a 3-LLM-reviewed
 `Perf-Budget-Raise: <metric> <old>-><new> compiler-size-policy: <evidence>` trailer when all three
 conditions hold against each metric's **pre-growth baseline** (the commit where its budget was last
 re-baselined, or matched per-commit deltas for the commits being re-baselined since then when unrelated
@@ -130,8 +132,8 @@ commits intervened):
   The amendment then requires the host profile's runtime, Rule 3, and `-O2` compile rows as exact integer
   counts in both reports and compares every valid pair, zeros included.
 - **Strictly excluded from this carve-out:** `size.tools_non_aln.loc`, `size.tests_non_aln.loc`,
-  `size.examples_non_aln.loc`, all emitted user-program sizes (`-Os`, mobile `*_a64`, Wasm32 `*_wasm32`,
-  `hello_*`, `-Os` `app_media_full_x64`, `-O2` `deltablue_*`/`symbolic_lisp_*`/`app_*_x64`,
+  `size.examples_non_aln.loc`, all emitted user-program sizes and `dirty_pages` (`-Os`, mobile `*_a64`,
+  Wasm32 `*_wasm32`, `hello_*`, `-Os` `app_media_full_x64`, `-O2` `deltablue_*`/`symbolic_lisp_*`/`app_*_x64`,
   `size.rt_templates.bytes`), and all compile-time and runtime budgets
   (`-Os`/mobile/Wasm32/`hello_*`/`app_media_full_x64`, `*_non_aln`, and `-O0`/`-O1` compile remain strictly
   downward-only `+0`; `-O2` compile/runtime/emitted-size require an explicitly reviewed Layer 3 Tradeoff
