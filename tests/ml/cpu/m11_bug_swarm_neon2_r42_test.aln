@@ -21,7 +21,10 @@
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
 (import ml.plan_opt_rt :as popt)
-(import ml_cpu_pure_helpers :only (assert-true href trap-wrapper-src))
+(import ml_cpu_pure_helpers :only (assert-true href trap-wrapper-with-include))
+
+;; Use the same runtime include for the trap daemon's cache key and source.
+(def- trap-wrapper-src () -> str (trap-wrapper-with-include "#include \"alien_ml_rt.c\""))
 
 ;; Unwraps an (ok . v) result or raises a descriptive failure.
 (def- assert-ok ((label str) (res (pair sym any))) -> any
