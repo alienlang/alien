@@ -190,19 +190,20 @@
   (def- starts-proxy-dash-p ((s str)) -> bool
     (and (fx>= (len s) 6) (ascii-eq-lower-loop s "proxy-" 0 6)))
 
-  ;; True iff header name is reserved/forbidden for caller supply (exact Section 6.4 set).
+  ;; True iff header name is reserved/forbidden for caller supply (exact Section 6.4 set, length-gated before compare).
   (def- reserved-hdr-name-p ((nm str)) -> bool
-    (if (fx= (len nm) 0) nil
-      (case (fxor (byte nm 0) 32)
-        (97 (ascii-eq-lower-p nm "accept-encoding"))
-        (99 (or (ascii-eq-lower-p nm "content-length") (ascii-eq-lower-p nm "connection")))
-        (101 (ascii-eq-lower-p nm "expect"))
-        (104 (ascii-eq-lower-p nm "host"))
-        (107 (ascii-eq-lower-p nm "keep-alive"))
-        (112 (starts-proxy-dash-p nm))
-        (116 (or (ascii-eq-lower-p nm "transfer-encoding") (ascii-eq-lower-p nm "te") (ascii-eq-lower-p nm "trailer")))
-        (117 (ascii-eq-lower-p nm "upgrade"))
-        (t nil))))
+    (let ((nl (len nm)))
+      (if (fx= nl 0) nil
+        (case (fxor (byte nm 0) 32)
+          (97 (and (fx= nl 15) (ascii-eq-lower-p nm "accept-encoding")))
+          (99 (or (and (fx= nl 14) (ascii-eq-lower-p nm "content-length")) (and (fx= nl 10) (ascii-eq-lower-p nm "connection"))))
+          (101 (and (fx= nl 6) (ascii-eq-lower-p nm "expect")))
+          (104 (and (fx= nl 4) (ascii-eq-lower-p nm "host")))
+          (107 (and (fx= nl 10) (ascii-eq-lower-p nm "keep-alive")))
+          (112 (starts-proxy-dash-p nm))
+          (116 (or (and (fx= nl 17) (ascii-eq-lower-p nm "transfer-encoding")) (and (fx= nl 2) (ascii-eq-lower-p nm "te")) (and (fx= nl 7) (ascii-eq-lower-p nm "trailer"))))
+          (117 (and (fx= nl 7) (ascii-eq-lower-p nm "upgrade")))
+          (t nil)))))
 
   ;; True iff method is in exact Section 6.4 allowlist.
   (def os-net-http1-codec-method-allowed-p ((method str)) -> bool
@@ -279,29 +280,38 @@
            (def-port (url/os-net-scheme-default-port (url/parsedurl-scheme pu))))
       (if (fx= (url/parsedurl-port pu) def-port) h-fmt (cat h-fmt ":" (str (url/parsedurl-port pu))))))
 
-  ;; Closed-world 8-byte SWAR RFC 9110 HTTP token validator (overlapping final 8B word + ctz bad-byte skip).
+  ;; Carry-free 8-byte SWAR bad-mask for ASCII letters + '-' (token fast path; inline constant keeps u64 strictly unboxed).
+  (defmacro req-tok-bad (w)
+    `(let* ((rt--w ,w) (rt--lo (u64-or rt--w (u64-shl 72340172838076673 5)))
+            (rt--d (u64-xor rt--w (u64* 72340172838076673 45))))
+       (u64-and (u64-or rt--w (u64-and (u64-or (u64+ rt--lo 361700864190383365) (u64-not (u64+ rt--lo (u64* 72340172838076673 31))))
+                                       (u64+ rt--d (u64* 72340172838076673 127))))
+                (u64-shl 72340172838076673 7))))
+
+  ;; Carry-free 8-byte SWAR bad-mask for printable ASCII 32..126 (value fast path; inline constant keeps u64 strictly unboxed).
+  (defmacro req-val-bad (w)
+    `(let ((rv--w ,w))
+       (u64-and (u64-or (u64-or rv--w (u64+ rv--w 72340172838076673)) (u64-not (u64+ rv--w (u64* 72340172838076673 96))))
+                (u64-shl 72340172838076673 7))))
+
+  ;; Closed-world 8-byte SWAR RFC 9110 HTTP token validator (overlapping final 8B word + ctz skip).
   (def- req-token-swar-loop ((s str) (i i64) (n i64)) -> bool
     (let ((lim8 (fx- n 8)))
       (cond
         ((fx>= i n) t)
         ((fx<= i lim8)
-         (let* ((w (bytes-u64-at s i)) (lo (u64-or w (u64-shl 72340172838076673 5)))
-                (d (u64-xor w (u64* 72340172838076673 45)))
-                (bad (u64-and (u64-or w (u64-and (u64-or (u64+ lo 361700864190383365) (u64-not (u64+ lo (u64* 72340172838076673 31))))
-                                                 (u64+ d (u64* 72340172838076673 127))))
-                              (u64-shl 72340172838076673 7))))
+         (let ((bad (req-tok-bad (bytes-u64-at s i))))
            (if (u64= bad 0)
              (req-token-swar-loop s (fx+ i 8) n)
              (let ((q (fx+ i (fxshr (i64-ctz bad) 3))))
                (if (span-tchar-byte-ok-p (byte s q)) (req-token-swar-loop s (fx+ q 1) n) nil)))))
-        ((fx>= lim8 0)
-         (let* ((w (bytes-u64-at s lim8)) (lo (u64-or w (u64-shl 72340172838076673 5)))
-                (d (u64-xor w (u64* 72340172838076673 45)))
-                (bad (u64-and (u64-or w (u64-and (u64-or (u64+ lo 361700864190383365) (u64-not (u64+ lo (u64* 72340172838076673 31))))
-                                                 (u64+ d (u64* 72340172838076673 127))))
-                              (u64-shl 72340172838076673 7))))
-           (if (u64= bad 0) t (req-token-tail s i n))))
+        ((fx>= lim8 0) (if (u64= (req-tok-bad (bytes-u64-at s lim8)) 0) t (req-token-tail s i n)))
         (t (req-token-tail s i n)))))
+
+  ;; Straight-line 8..16 B u64 SWAR entry for RFC 9110 HTTP token validation.
+  (def- req-token-ok-p ((s str) (n i64)) -> bool
+    (if (and (fx>= n 8) (fx<= n 16) (u64= (u64-or (req-tok-bad (bytes-u64-at s 0)) (req-tok-bad (bytes-u64-at s (fx- n 8)))) 0))
+      t (req-token-swar-loop s 0 n)))
 
   ;; Scalar tail for req-token-swar-loop when len < 8 or overlapping tail hits a digit/symbol.
   (def- req-token-tail ((s str) (i i64) (n i64)) -> bool
@@ -309,28 +319,24 @@
 
   ;; Scalar tail for req-val-swar-loop when len < 8 or overlapping tail hits HTAB.
   (def- req-val-tail ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let ((c (byte s i))) (if (or (fx= c 9) (and (fx>= c 32) (fx<= c 126))) (req-val-tail s (fx+ i 1) n) nil))))
+    (if (fx>= i n) t (let ((c (byte s i))) (if (or (fx= c 9) (and (fx>= c 32) (fx<= c 126))) (req-val-tail s (fx+ i 1) n) nil))))
 
-  ;; Closed-world 8-byte SWAR RFC 9110 ASCII field-value validator (overlapping final 8B word + ctz bad-byte skip).
+  ;; Closed-world 8-byte SWAR RFC 9110 ASCII field-value validator (overlapping final 8B word + ctz skip).
   (def- req-val-swar-loop ((s str) (i i64) (n i64)) -> bool
     (let ((lim8 (fx- n 8)))
       (cond
         ((fx>= i n) t)
         ((fx<= i lim8)
-         (let* ((w (bytes-u64-at s i))
-                (bad (u64-and (u64-or (u64-or w (u64+ w 72340172838076673)) (u64-not (u64+ w (u64* 72340172838076673 96))))
-                              (u64-shl 72340172838076673 7))))
-           (if (u64= bad 0)
-             (req-val-swar-loop s (fx+ i 8) n)
-             (let ((q (fx+ i (fxshr (i64-ctz bad) 3))))
-               (if (fx= (byte s q) 9) (req-val-swar-loop s (fx+ q 1) n) nil)))))
-        ((fx>= lim8 0)
-         (let* ((w (bytes-u64-at s lim8))
-                (bad (u64-and (u64-or (u64-or w (u64+ w 72340172838076673)) (u64-not (u64+ w (u64* 72340172838076673 96))))
-                              (u64-shl 72340172838076673 7))))
-           (if (u64= bad 0) t (req-val-tail s i n))))
+         (let ((bad (req-val-bad (bytes-u64-at s i))))
+           (if (u64= bad 0) (req-val-swar-loop s (fx+ i 8) n)
+             (let ((q (fx+ i (fxshr (i64-ctz bad) 3)))) (if (fx= (byte s q) 9) (req-val-swar-loop s (fx+ q 1) n) nil)))))
+        ((fx>= lim8 0) (if (u64= (req-val-bad (bytes-u64-at s lim8)) 0) t (req-val-tail s i n)))
         (t (req-val-tail s i n)))))
+
+  ;; Straight-line 8..16 B u64 SWAR entry for RFC 9110 ASCII field-value validation.
+  (def- req-val-ok-p ((s str) (n i64)) -> bool
+    (if (and (fx>= n 8) (fx<= n 16) (u64= (u64-or (req-val-bad (bytes-u64-at s 0)) (req-val-bad (bytes-u64-at s (fx- n 8)))) 0))
+      t (req-val-swar-loop s 0 n)))
 
   ;; Single-pass validate-and-push caller headers into !strbuf (returns len 0 on ERR_ARG, len 1 on ERR_SIZE).
   (def- push-validated-req-hdrs! ((sb !strbuf) (hs (list (pair str str))) (tot i64)) -> !strbuf
@@ -338,9 +344,9 @@
       (let* ((kv (car hs)) (nm (car kv)) (vl (cdr kv)) (nl (len nm)) (vlen (len vl))
              (ntot (fx+ tot (fx+ (fx+ nl vlen) 4))))
         (cond
-          ((or (fx= nl 0) (not (req-token-swar-loop nm 0 nl))
+          ((or (fx= nl 0) (not (req-token-ok-p nm nl))
                (and (fx> vlen 0)
-                    (or (ows-p (byte vl 0)) (ows-p (byte vl (fx- vlen 1))) (not (req-val-swar-loop vl 0 vlen))))
+                    (or (ows-p (byte vl 0)) (ows-p (byte vl (fx- vlen 1))) (not (req-val-ok-p vl vlen))))
                (reserved-hdr-name-p nm))
            (strbuf-clear! sb))
           ((fx> ntot (HTTP1-CALLER-HDR-MAX-BYTES)) (strbuf-push-byte! (strbuf-clear! sb) 1))
