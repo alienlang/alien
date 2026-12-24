@@ -1207,20 +1207,20 @@
            (wo (sh/path-join dir (cat "r4_f2_w32" opt ".o")))
            (ww (sh/path-join dir (cat "r4_f2_w32" opt ".wasm"))))
       (s35-ok (cat "r4-f2-w32-compile" opt) (list alien "--target" "wasm32-none" opt "--verify-ir" "--file" src "--out-obj" wo))
-      (if (and (stringp wasm-ld) (stringp node))
+      (if (and (fx> (len wasm-ld) 0) (fx> (len node) 0))
         (let ((js (bytes-concat (list
                     "const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync('" ww "'));"
                     "const i=new WebAssembly.Instance(m,{});const e=i.exports;"
                     "if(e.norm_p(4294967297n)!==1n)throw new Error('bad hi:'+e.norm_p(4294967297n));"
                     "if(e.norm_p(-1n)!==4294967295n)throw new Error('bad neg:'+e.norm_p(-1n));"))))
-          (s35-ok (cat "r4-f2-w32-link" opt) (list wasm-ld "--no-entry" "--export-all" "--initial-memory=65536" "-o" ww wo))
+          (s35-ok (cat "r4-f2-w32-link" opt) (list wasm-ld "--no-entry" "--export-all" "-o" ww wo))
           (s35-ok (cat "r4-f2-w32-run" opt) (list node "-e" js)))
         0)
       (s35-r4-w32-ptr-norm-loop (cdr opts) alien dir src wasm-ld node))))
 
 ;; R4 Surgical Finalizer suite covering ALL 8 R4 findings (reg 31 mutants, Wasm32 -Os ptr norm, typed ptr let-mv,
 ;; local-buf 1..9 + dynamic slice-sub 4-op matrix, AArch64 ccmp-i depth guard, 256-SCC O(V+E) scaling, Wasm32 BR --verify-ir).
-(def- s35-suite-r4-all-findings ((alien str) (irv str) (dir str) (wasm-ld any) (node any)) -> i64 (!io !fs !exec)
+(def- s35-suite-r4-all-findings ((alien str) (irv str) (dir str) (wasm-ld str) (node str)) -> i64 (!io !fs !exec)
   (let* ((opts (list "-O1" "-O2" "-Os"))
          (m1a (sh/path-join dir "r4_f1_a64_ldur31_cmpr31.mir"))
          (m1b (sh/path-join dir "r4_f1_a64_movz31_addi31.mir"))
