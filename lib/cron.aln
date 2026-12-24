@@ -244,25 +244,28 @@
           ((fx>= p 59) (highbit (fxand m 1152921504606846975)))
           (t (highbit (fxand m (fx- (fxshl 1 (fx+ p 1)) 1))))))
 
-  ;; === Gregorian calendar (Howard Hinnant's civil algorithms) ===
-  ;; Days since 1970-01-01 of a civil date.
+  ;; === Gregorian calendar (division-free Hinnant/Neri-Schneider civil algorithms) ===
+  ;; Exact division-free floor(c / 86400) for Unix timestamps c in [0, 253402300799] (years 1970..9999).
+  (defmacro div-86400-m (c)
+    `(let ((d86--c ,c)) (if (fx< d86--c 0) (fx/ d86--c 86400) (let ((d86--q (u64-and (u64-mulhi (u64-shr d86--c 7) 27328509738828966) 4194303))) (if (fixnump d86--q) d86--q 0)))))
+  ;; Days since 1970-01-01 of a civil date (division-free for y in [0..1000000], exact Hinnant fallback outside).
   (def- dfc ((y0 i64) (m i64) (d i64)) -> i64
-    (let* ((y (if (fx<= m 2) (fx- y0 1) y0)) (era (fx/ y 400)) (yoe (fx- y (fx* era 400)))
-           (mp (if (fx> m 2) (fx- m 3) (fx+ m 9)))
-           (doy (fx+ (fx/ (fx+ (fx* 153 mp) 2) 5) (fx- d 1)))
-           (doe (fx+ (fx+ (fx* yoe 365) (fx- (fx/ yoe 4) (fx/ yoe 100))) doy)))
+    (let* ((y (if (fx<= m 2) (fx- y0 1) y0)) (era (if (and (fx>= y 0) (fx<= y 1000000)) (fxshr (fx* y 671089) 28) (fx/ y 400))) (yoe (fx- y (fx* era 400)))
+           (mp (if (fx> m 2) (fx- m 3) (fx+ m 9))) (doy (fx+ (fxshr (fx* (fx+ (fx* 153 mp) 2) 13108) 16) (fx- d 1)))
+           (doe (fx+ (fx+ (fx* yoe 365) (fx- (fxshr yoe 2) (fxshr (fx* yoe 671089) 26))) doy)))
       (fx- (fx+ (fx* era 146097) doe) 719468)))
-  ;; Civil date of a day number, packed as y*512 + m*32 + d.
+  ;; Civil date of a day number in [-719468..2932896] (0000-03-01..9999-12-31), packed as y*512 + m*32 + d (division-free Neri-Schneider).
   (def- cfd ((days i64)) -> i64
-    (let* ((z (fx+ days 719468)) (era (fx/ z 146097)) (doe (fx- z (fx* era 146097)))
-           (yoe (fx/ (fx- (fx+ (fx- doe (fx/ doe 1460)) (fx/ doe 36524)) (fx/ doe 146096)) 365))
-           (doy (fx- doe (fx+ (fx* 365 yoe) (fx- (fx/ yoe 4) (fx/ yoe 100)))))
-           (mp (fx/ (fx+ (fx* 5 doy) 2) 153)) (d (fx+ (fx- doy (fx/ (fx+ (fx* 153 mp) 2) 5)) 1))
-           (m (if (fx< mp 10) (fx+ mp 3) (fx- mp 9))) (y (fx+ yoe (fx* era 400))))
+    (let* ((n (fx+ days 865565)) (c (fxshr (fx+ (fx* n 120414424) 90310818) 42)) (r (fx- n (fxshr (fx* c 146097) 2)))
+           (yoc (fxshr (fx+ (fx* r 47035920) 35276940) 34)) (doy (fx- r (fxshr (fx* yoc 1461) 2)))
+           (mp (fxshr (fx* (fx+ (fx* 5 doy) 2) 1714) 18)) (d (fx+ (fx- doy (fxshr (fx* (fx+ (fx* 153 mp) 2) 13108) 16)) 1))
+           (m (if (fx< mp 10) (fx+ mp 3) (fx- mp 9))) (y (fx+ (fx* (fx- c 4) 100) yoc)))
       (fx+ (fx* (if (fx<= m 2) (fx+ y 1) y) 512) (fx+ (fx* m 32) d))))
-  ;; 1 for Gregorian leap years, else 0.
+  ;; 1 for Gregorian leap years, else 0 (division-free for y in [0..1000000], exact fallback outside).
   (def- leap ((y i64)) -> i64
-    (if (and (fx= (fxand y 3) 0) (or (not (fx= (fxmod y 100) 0)) (fx= (fxmod y 400) 0))) 1 0))
+    (cond ((not (fx= (fxand y 3) 0)) 0)
+          ((and (fx>= y 0) (fx<= y 1000000)) (let ((q100 (fxshr (fx* y 671089) 26))) (if (or (not (fx= (fx* q100 100) y)) (fx= (fxand q100 3) 0)) 1 0)))
+          (t (if (or (not (fx= (fxmod y 100) 0)) (fx= (fxmod y 400) 0)) 1 0))))
   ;; Days before month m (1..12) in a year with leap flag lp (division-free).
   (def- cum ((lp i64) (m i64)) -> i64
     (fx+ (case m (1 0) (2 31) (3 59) (4 90) (5 120) (6 151) (7 181) (8 212) (9 243) (10 273) (11 304) (else 334))
@@ -270,10 +273,13 @@
   ;; Length of month m (1..12) in a year with leap flag lp (division-free bitmask 0x15AA).
   (def- mdays ((lp i64) (m i64)) -> i64
     (if (fx= m 2) (fx+ 28 lp) (fx+ 30 (fxand (fxshr 5546 m) 1))))
-  ;; Weekday of a day number, Sunday = 0.
-  (def- wday ((z i64)) -> i64 (pmod (fx+ z 4) 7))
-  ;; First second of month index mi = year*12 + month - 1.
-  (def- mstart ((mi i64)) -> i64 (fx* (dfc (fx/ mi 12) (fx+ (fxmod mi 12) 1) 1) 86400))
+  ;; Weekday of a day number, Sunday = 0 (division-free for z in [-4..3999995], exact pmod fallback outside).
+  (def- wday ((z i64)) -> i64
+    (let ((a (fx+ z 4))) (if (and (fx>= a 0) (fx< a 4000000)) (fx- a (fx* (fxshr (fx* a 613566757) 32) 7)) (pmod a 7))))
+  ;; First second of month index mi = year*12 + month - 1 (division-free for mi in [0..120000], exact fallback outside).
+  (def- mstart ((mi i64)) -> i64
+    (if (and (fx>= mi 0) (fx<= mi 120000)) (let* ((y (fxshr (fx* mi 5592406) 26)) (m (fx+ (fx- mi (fx* y 12)) 1))) (fx* (dfc y m 1) 86400))
+      (fx* (dfc (fx/ mi 12) (fx+ (fxmod mi 12) 1) 1) 86400)))
 
   ;; === Per-month day sets shared by cron and RRULE ===
   ;; Days whose weekday is in the 7-bit set w, given the weekday w1 of day 1.
@@ -377,7 +383,7 @@
             (t -9))))
   ;; One search step at cursor c with pre-unpacked PA/PB/PC and day-filter weight w.
   (def- step-p ((r Sched) (pa PA) (pb PB) (pc PC) (c i64) (dir i64) (w i64)) -> (values i64 i64)
-    (let* ((z (fx/ c 86400)) (sod (fxmod c 86400)) (p (cfd z)) (y (fxshr p 9)) (m (fxand (fxshr p 5) 15))
+    (let* ((z (div-86400-m c)) (sod (fx- c (fx* z 86400))) (p (cfd z)) (y (fxshr p 9)) (m (fxand (fxshr p 5) 15))
            (d (fxand p 31)) (ym (step-ym-p pa pb pc y m dir)))
       (if (not (fx= ym -9)) (values ym 3)
         (let* ((ds (fx* (fx- z (fx- d 1)) 86400)) (lp (leap y))
@@ -948,7 +954,7 @@
   (def- weekly-step-one ((pa PA) (dow i64) (c i64) (dir i64)) -> (res/Result i64 str)
     (if (or (fx< c 0) (fx> c (cron-max-time)))
       (res/Err "cron: no occurrence in range")
-      (let* ((z (fx/ c 86400)) (sod (fxmod c 86400)) (wd (wday z))
+      (let* ((z (div-86400-m c)) (sod (fx- c (fx* z 86400))) (wd (wday z))
              (hr (pa-hr pa)) (mn (pa-mn pa)) (sec (pa-sec pa))
              (x (if (bit? dow wd) (day-time hr mn sec sod dir) -1)))
         (if (fx>= x 0)
@@ -1293,8 +1299,8 @@
                     (nh (pop h))
                     (stride (pop m))
                     (st (fx+ s 1))
-                    (z0 (fx/ st 86400))
-                    (sod0 (fxmod st 86400))
+                    (z0 (div-86400-m st))
+                    (sod0 (fx- st (fx* z0 86400)))
                     (day (wday z0))
                     (next (seek w day 1))
                     (delta (if (fx< next 0) (fx- (fx+ 7 (lowbit w)) day) (fx- next day)))
