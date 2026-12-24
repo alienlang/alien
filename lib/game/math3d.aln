@@ -30,9 +30,13 @@
   (def m3-lerp ((a f64) (b f64) (t f64)) -> f64
     (f64+ a (f64* (f64- b a) t)))
 
-  ;; Convert normalized channel intensity v into clamped 0..255 byte (m3-clamp01 guarantees [0, 255]).
+  ;; Truncate x to a byte: same as (f64->int (m3-clamp x 0.0 255.0)) with NaN mapping to 0, but smaller on Wasm32.
+  (def- clamp-byte ((x f64)) -> i64
+    (if (f64> x 0.0) (if (f64< x 255.0) (f64->int x) 255) 0))
+
+  ;; Convert normalized channel intensity v into a clamped 0..255 byte.
   (def- ch-byte ((v f64)) -> i64
-    (f64->int (f64* (m3-clamp01 v) 255.0)))
+    (clamp-byte (f64* v 255.0)))
 
   ;; Pack four 8-bit channels into 0xRRGGBBAA.
   (def m3-pack-rgba ((r i64) (g i64) (b i64) (a i64)) -> i64
@@ -46,14 +50,17 @@
            (rm (f64* (f64 (fxand (fxshr rim-rgba sh) 255)) 0.00392156862745098)))
       (ch-byte (f64+ base (f64* (f64+ rm bias) s2)))))
 
+  ;; Scale the channel at bit shift `sh` by k and clamp. One multiply, so k=1 is exact and no double rounding.
+  (def- shade-ch ((rgba i64) (sh i64) (k f64)) -> i64
+    (clamp-byte (f64* (f64 (fxand (fxshr rgba sh) 255)) k)))
+
   ;; Multiply RGB of packed 0xRRGGBBAA by lighting scalar k in [0, 2], preserving alpha.
   (def m3-shade-rgba ((rgba i64) (k f64)) -> i64
-    (let ((ds (f64* k 0.00392156862745098)))
-      (m3-pack-rgba
-        (ch-byte (f64* (f64 (fxand (fxshr rgba 24) 255)) ds))
-        (ch-byte (f64* (f64 (fxand (fxshr rgba 16) 255)) ds))
-        (ch-byte (f64* (f64 (fxand (fxshr rgba 8) 255)) ds))
-        (fxand rgba 255))))
+    (m3-pack-rgba
+      (shade-ch rgba 24 k)
+      (shade-ch rgba 16 k)
+      (shade-ch rgba 8 k)
+      (fxand rgba 255)))
 
   ;; Metallic Blinn-Phong specular highlight + Fresnel rim blend over base color.
   (def m3-shade-specular ((rgba i64) (diff f64) (spec f64) (rim-rgba i64)) -> i64
@@ -497,7 +504,7 @@
 
   ;; Pack AGDL v1 TRI header word with flags=0 and quantized z16 from average depth.
   (def- tri-z-hdr ((wz-sum f64)) -> i64
-    (fxor 5 (fxshl (m3-depth-u16 (f64* 0.3333 wz-sum)) 16)))
+    (fxor 5 (fxshl (m3-depth-u16 (f64/ wz-sum 3.0)) 16)))
 
   ;; Hardware Z-buffered spinning 3D octahedron as ONE fused 256-byte chunk (pre-cleans 6 verts once: 12 vs 48 f32c!).
   (def m3-emit-octahedron-z ((db gdraw/AgDrawBuf)

@@ -562,6 +562,33 @@
       ((or (fx< (string-find rm "mutWatchdog" 0) 0) (fx< (string-find sb "curWorker.onerror" 0) 0)) 880)
       (t 0))))
 
+;; Count gray codes 0..255 (alpha carries the same code) that unit shade fails to return bit-identical.
+(def- count-shade-lost ((v i64) (lost i64)) -> i64
+  (if (fx> v 255) lost
+    (let ((px (gm3/m3-pack-rgba v v v v)))
+      (count-shade-lost (fx+ v 1) (if (fx= (gm3/m3-shade-rgba px 1.0) px) lost (fx+ lost 1))))))
+
+;; Verify exact unit shade, shade clamping, and average-of-three triangle depth in the upright Z octahedron.
+(def- check-math3d-shade-depth () -> i64
+  (let* ((px (gm3/m3-pack-rgba 33 148 244 127))
+         (db (gm3/m3-emit-octahedron-z (gdraw/agdl-begin 360 640 0 1 1 0 1024)
+                                       0.0 0.0 40.0 3.0 0.0 0.0 px px 180.0 320.0 300.0 1.0 0.0))
+         (raw (gdraw/agdl-finish db)))
+    (cond
+      ((not (fx= (gm3/m3-shade-rgba px 1.0) px)) 950)
+      ((not (fx= (count-shade-lost 0 0) 0)) 951)
+      ((not (fx= (gm3/m3-shade-rgba px 0.0) 127)) 952)
+      ((not (fx= (gm3/m3-shade-rgba px -1.0) 127)) 953)
+      ((not (fx= (gm3/m3-shade-rgba px (f64/ 0.0 0.0)) 127)) 954)
+      ((not (fx= (gm3/m3-shade-rgba px 2.0) (gm3/m3-pack-rgba 66 255 255 127))) 955)
+      ;; k = 1 - 2^-53: ch*k lies just below ch for powers of two, so a second rounding step would restore ch.
+      ((not (fx= (gm3/m3-shade-rgba (gm3/m3-pack-rgba 1 2 128 127) (f64- 1.0 (f64/ 1.0 9007199254740992.0)))
+                 (gm3/m3-pack-rgba 0 1 127 127))) 959)
+      ((not (fx= (len raw) 296)) 956)
+      ((not (fx= (bytes-u16-at raw 42) (gm3/m3-depth-u16 41.0))) 957)
+      ((not (fx< (gm3/m3-depth-u16 40.998) (bytes-u16-at raw 42))) 958)
+      (t 0))))
+
 ;; Run every pure AlienGames core, frame, collision, draw, guard, web_core, and site_gen check; returns 0 on success.
 (def main () -> i64
   (let ((r1 (check-core-step)))
@@ -585,4 +612,4 @@
                                       (let ((r10 (check-underflow-miss-pins)))
                                         (if (not (fx= r10 0)) r10
                                           (let ((r11 (check-draw-linear-and-bounds)))
-                                            (if (not (fx= r11 0)) r11 (let ((r12 (check-web-core-and-site-gen))) (if (not (fx= r12 0)) r12 (check-site-gen-pages))))))))))))))))))))))))))
+                                            (if (not (fx= r11 0)) r11 (let ((r12 (check-web-core-and-site-gen))) (if (not (fx= r12 0)) r12 (let ((r13 (check-site-gen-pages))) (if (not (fx= r13 0)) r13 (check-math3d-shade-depth))))))))))))))))))))))))))))
