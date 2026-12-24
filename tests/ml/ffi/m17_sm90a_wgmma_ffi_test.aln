@@ -686,7 +686,7 @@
                                       (append (c-flags)
                                               (append (list "-DALIEN_ML_HAVE_GENERATED_PTX"
                                                             "-DALIEN_ML_HAVE_W4E_LEAVES"
-                                                            "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES"
+                                                            "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES"
                                                             (cat "-I" ptx-dir) inc-ml)
                                                       (append ldf
                                                               (append (list src w4e-o w10-o "-o" bin "-lm")

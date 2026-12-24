@@ -1,0 +1,417 @@
+;;; ext/ml/kernels/rt_c8b_conv1d_leaves.aln -- Freestanding zero-UND hidden Typed Alien-S leaves
+;;; for ext/ml/rt_cuda_conv1d_direct.h (Wave C8B Module 1, 8 hidden c8b_c1d_* exports).
+;;;
+;;; Implements C1D_* verb classification, ALIEN_C1D_TILE parsing, dynamic shared-memory sizing,
+;;; FP64 tile + split-K cost-model selection, and complete validation/overflow/aliasing/grid
+;;; planning for C1D_CONV, C1D_FINAL, C1D_WATTN, and C1D_RES.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--visibility hidden --allow-fp-simd
+;;; --strict-unpriv --verify-ir, 0 UND, 0 relocs across x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O64).
+
+;; Flat C-ABI struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_conv1d_direct.h).
+(def xa-c8b-c1d-layout-src ()
+  '(
+    ;; Exact mirror of RtTtsSlotDesc (48 bytes).
+    (struct-layout C8bSlot
+      (dev_ptr i64) (numel i64) (nbytes i64) (dtype i64) (present i64) (slot_id i64))
+
+    ;; C1D_CONV request descriptor (112 bytes = 14 x i64).
+    (struct-layout C8bC1dConvReq
+      (dim_t i64) (dim_l i64) (dim_ci i64) (dim_n i64) (dim_k i64) (dil i64) (pad i64)
+      (oc i64) (epi i64) (mode i64) (sms i64) (max_smem i64) (force_tile i64) (rsv i64))
+
+    ;; C1D_CONV launch plan output (64 bytes = 8 x i64).
+    (struct-layout C8bC1dConvPlan
+      (fn_idx i64) (gx i64) (gy i64) (nsplit i64) (smem i64) (ocv i64) (rb i64) (tile i64))))
+
+;; Pure helpers: tile geometry, overflow-safe arithmetic, slot checks, and shared-memory math.
+(def xa-c8b-c1d-util-src ()
+  '(
+    ;; Returns tile BM (rows) for tile index ti in 0..3.
+    (def- c1d_tile_bm ((ti i64)) -> i64
+      (return (if (< ti 2) 128 64)))
+
+    ;; Returns tile BN (output cols) for tile index ti in 0..3.
+    (def- c1d_tile_bn ((ti i64)) -> i64
+      (if (= ti 0) (return 96))
+      (if (= ti 2) (return 128))
+      (return 64))
+
+    ;; Returns modeled A100 tile relative efficiency for ti in 0..3.
+    (def- c1d_tile_eff ((ti i64)) -> f64
+      (if (= ti 0) (return 1.0))
+      (if (= ti 1) (return 0.9))
+      (if (= ti 2) (return 0.85))
+      (return 0.7))
+
+    ;; Exact ceil(x) for f64 x >= 0 (values >= 2^52, +Inf included, are already integral and skip f64->i64).
+    (def- c1d_f64_ceil_pos ((x f64)) -> f64
+      (if (= (f64-ge x 4503599627370496.0) 1) (return x))
+      (let* ((qi i64 (f64->i64 x))
+             (qf f64 (i64->f64 qi)))
+        (return (if (= (f64-lt qf x) 1) (i64->f64 (+ qi 1)) qf))))
+
+    ;; Overflow-safe non-negative a * b returning -1 on negative or signed i64 overflow.
+    (def- c1d_mul_ok ((a i64) (b i64)) -> i64
+      (if (or (< a 0) (< b 0)) (return -1))
+      (if (!= (umulh a b) 0) (return -1))
+      (let ((p i64 (* a b)))
+        (return (if (< p 0) -1 p))))
+
+    ;; Computes ceil(n / per) capped at 0x7FFFFFFF (0 on n == 0, per <= 0, or overflow).
+    (def- c1d_blocks ((n i64) (per i64)) -> i64
+      (if (or (= n 0) (<= per 0)) (return 0))
+      (let ((b i64 (+ (udiv (- n 1) per) 1)))
+        (return (if (u> b 2147483647) 0 b))))
+
+    ;; Checks slot[idx] in C8bSlot array: optional iff opt!=0, else DT_F32(0) and numel >= need.
+    (def- c1d_slot_ok ((slots (slice u8)) (idx i64) (opt i64) (need i64)) -> i64
+      (let ((base i64 (* idx 48)))
+        (if (or (< idx 0) (> (+ base 48) (len slots))) (return 0))
+        (let ((pres i64 (field-get C8bSlot present slots base)))
+          (if (= pres 0) (return (if (!= opt 0) 1 0)))
+          (let ((dt i64 (field-get C8bSlot dtype slots base))
+                (num i64 (field-get C8bSlot numel slots base)))
+            (if (or (!= dt 0) (< need 0) (< num need)) (return 0))
+            (return 1)))))
+
+    ;; Returns 1 iff slots[idx] is present.
+    (def- c1d_slot_pres ((slots (slice u8)) (idx i64)) -> i64
+      (let ((base i64 (* idx 48)))
+        (if (or (< idx 0) (> (+ base 48) (len slots))) (return 0))
+        (return (if (!= (field-get C8bSlot present slots base) 0) 1 0))))
+
+    ;; Returns 1 iff slots[ia] and slots[ib] are both present and share any device bytes.
+    (def- c1d_ov_at ((slots (slice u8)) (ia i64) (ib i64)) -> i64
+      (let ((ba i64 (* ia 48)) (bb i64 (* ib 48)))
+        (if (or (< ia 0) (< ib 0) (> (+ ba 48) (len slots)) (> (+ bb 48) (len slots))) (return 1))
+        (if (or (= (field-get C8bSlot present slots ba) 0) (= (field-get C8bSlot present slots bb) 0)) (return 0))
+        (let* ((a0 i64 (field-get C8bSlot dev_ptr slots ba))
+               (na i64 (field-get C8bSlot nbytes slots ba))
+               (b0 i64 (field-get C8bSlot dev_ptr slots bb))
+               (nb i64 (field-get C8bSlot nbytes slots bb))
+               (umax i64 -1)
+               (a1 i64 (if (u<= a0 (- umax na)) (+ a0 na) umax))
+               (b1 i64 (if (u<= b0 (- umax nb)) (+ b0 nb) umax)))
+          (return (if (and (u< a0 b1) (u< b0 a1)) 1 0)))))
+
+    ;; Internal dynamic shared memory computation for valid ti in 0..3, kv>=1, dil>=1, bk>0.
+    (def- c1d_smem_calc ((ti i64) (kv i64) (dil i64) (bk i64)) -> i64
+      (let* ((bm i64 (call-leaf c1d_tile_bm ti))
+             (bn i64 (call-leaf c1d_tile_bn ti))
+             (na i64 (if (= kv 1) 3 2))
+             (kd i64 (call-leaf c1d_mul_ok (- kv 1) dil)))
+        (if (< kd 0) (return -1))
+        (let ((a_rows i64 (+ bm kd)))
+          (if (< a_rows 0) (return -1))
+          (let ((na_a i64 (call-leaf c1d_mul_ok na a_rows)))
+            (if (< na_a 0) (return -1))
+            (let ((tot_r i64 (+ na_a (* 3 bn))))
+              (if (< tot_r 0) (return -1))
+              (let ((b4 i64 (call-leaf c1d_mul_ok bk 4)))
+                (if (< b4 0) (return -1))
+                (return (call-leaf c1d_mul_ok tot_r b4))))))))))
+
+;; Public C-ABI exports: verb classification, tile env parsing, smem query, and FP64 tile/split-K picker.
+(def xa-c8b-c1d-pick-src ()
+  '(
+    ;; Classifies C1D_* verb with argument count na (ntoks - 3):
+    ;; 0 = not handled; >0 = matched (1=PREPARE, 2=CONV, 3=RES, 4=WATTN, 5=FINAL); -id = wrong arity.
+    (def c8b_c1d_classify_verb ((verb (slice u8)) (na i64)) -> i64
+      (let ((n i64 (len verb)))
+        (if (< n 4) (return 0))
+        (if (or (!= (at verb 0) 67) (!= (at verb 1) 49) (!= (at verb 2) 68) (!= (at verb 3) 95))
+          (return 0))
+        ;; C1D_PREPARE (11)
+        (if (and (= n 11) (= (at verb 4) 80) (= (at verb 5) 82) (= (at verb 6) 69) (= (at verb 7) 80)
+                 (= (at verb 8) 65) (= (at verb 9) 82) (= (at verb 10) 69))
+          (return (if (= na 0) 1 -1)))
+        ;; C1D_CONV (8)
+        (if (and (= n 8) (= (at verb 4) 67) (= (at verb 5) 79) (= (at verb 6) 78) (= (at verb 7) 86))
+          (return (if (= na 22) 2 -2)))
+        ;; C1D_RES (7)
+        (if (and (= n 7) (= (at verb 4) 82) (= (at verb 5) 69) (= (at verb 6) 83))
+          (return (if (= na 16) 3 -3)))
+        ;; C1D_WATTN (9)
+        (if (and (= n 9) (= (at verb 4) 87) (= (at verb 5) 65) (= (at verb 6) 84)
+                 (= (at verb 7) 84) (= (at verb 8) 78))
+          (return (if (= na 6) 4 -4)))
+        ;; C1D_FINAL (9)
+        (if (and (= n 9) (= (at verb 4) 70) (= (at verb 5) 73) (= (at verb 6) 78)
+                 (= (at verb 7) 65) (= (at verb 8) 76))
+          (return (if (= na 6) 5 -5)))
+        (return 0)))
+
+    ;; Parses ALIEN_C1D_TILE env string: returns 0..3 for single digit '0'..'3', else -1.
+    (def c8b_c1d_parse_force_tile ((env (slice u8))) -> i64
+      (if (= (len env) 1)
+        (let ((c i64 (at env 0)))
+          (if (and (>= c 48) (< c 52)) (return (- c 48)))))
+      (return -1))
+
+    ;; Public dynamic shared-memory calculation for tile ti (0..3), taps kv>=1, dil>=1, bk>0.
+    (def c8b_c1d_smem_bk ((ti i64) (kv i64) (dil i64) (bk i64)) -> i64
+      (if (or (< ti 0) (>= ti 4) (< kv 1) (< dil 1) (<= bk 0)) (return -1))
+      (return (call-leaf c1d_smem_calc ti kv dil bk)))
+
+    ;; Picks tile (0..3 or -1) and split-K factor (written to out[0..16)) using the A100 FP64 cost model.
+    (def c8b_c1d_pick ((sms i64) (max_smem i64) (force_tile i64) (tv i64) (nv i64) (ci i64)
+                       (kv i64) (dil i64) (ny i64) (ws_cap i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 16) (return -1))
+      (put-u64! out 0 -1)
+      (put-u64! out 8 1)
+      (if (or (< tv 1) (< nv 1) (< ci 16) (< kv 1) (< dil 1) (< max_smem 0)) (return -1))
+      (let* ((eff_sms i64 (if (> sms 0) sms 108))
+             (slots f64 (f64* 2.0 (i64->f64 eff_sms)))
+             (per_slot f64 (f64/ 25e12 216.0))
+             (nck i64 (shr ci 4))
+             (max_s_ws i64 (if (and (> ny 0) (> ws_cap 0)) (udiv ws_cap ny) 0))
+             ;; The environment override is not a loop-bounded tile. Use the checked sizing entry point.
+             (fs i64 (call-leaf c8b_c1d_smem_bk force_tile kv dil 16))
+             (force_ok i64 (if (and (>= fs 0) (<= fs max_smem)) 1 0))
+             (best i64 -1)
+             (best_s i64 1)
+             (best_ns f64 0.0)
+             (pass i64 0))
+        (while (and (< pass 2) (< best 0))
+          (let ((ti i64 0))
+            (while (< ti 4)
+              (let* ((bm i64 (call-leaf c1d_tile_bm ti))
+                     (bn i64 (call-leaf c1d_tile_bn ti))
+                     (sm16 i64 (call-leaf c1d_smem_calc ti kv dil 16))
+                     (skip_f i64 (if (and (!= force_ok 0) (!= ti force_tile)) 1 0))
+                     (skip_div i64 (if (and (= pass 0) (!= (urem nv bn) 0)) 1 0))
+                     (skip_sm i64 (if (or (< sm16 0) (> sm16 max_smem)) 1 0)))
+                (if (and (= skip_f 0) (= skip_div 0) (= skip_sm 0))
+                  (let* ((gx i64 (udiv (+ tv (- bm 1)) bm))
+                         (gy i64 (udiv (+ nv (- bn 1)) bn))
+                         (ctas f64 (f64* (i64->f64 gx) (i64->f64 gy)))
+                         (eff f64 (call-leaf c1d_tile_eff ti))
+                         (denom f64 (f64* eff per_slot))
+                         (s_lim i64 (if (= ti 0) 1 16))
+                         (s i64 1))
+                    (while (and (<= s s_lim) (<= s nck))
+                      (if (and (> s 1) (> s max_s_ws))
+                        (set! s (+ s_lim 1))
+                        (let* ((sf f64 (i64->f64 s))
+                               (macs f64 (f64/ (f64* (f64* (f64* (i64->f64 bm) (i64->f64 bn)) (i64->f64 kv)) (i64->f64 ci)) sf))
+                               (waves f64 (call-leaf c1d_f64_ceil_pos (f64/ (f64* ctas sf) slots)))
+                               (ns0 f64 (f64* (f64/ (f64* (f64* waves 2.0) macs) denom) 1e9))
+                               (ns f64 (if (> s 1)
+                                         (f64+ ns0
+                                               (f64+ (f64* (f64/ (f64* (f64* (f64* (i64->f64 (+ s 2)) (i64->f64 tv)) (i64->f64 nv)) 4.0) 1.3e12) 1e9)
+                                                     4000.0))
+                                         ns0)))
+                          (if (or (< best 0) (= (f64-lt ns best_ns) 1))
+                            (progn (set! best ti) (set! best_ns ns) (set! best_s s)))
+                          (set! s (+ s 1))))))))
+              (set! ti (+ ti 1))))
+          (set! pass (+ pass 1)))
+        (put-u64! out 0 best)
+        (put-u64! out 8 best_s)
+        (return best)))))
+
+;; Public C-ABI export: C1D_CONV validation, aliasing, tile/split-K, and launch planner.
+(def xa-c8b-c1d-conv-src ()
+  '(
+    ;; Validates C1D_CONV dims, sizes, all 12 slots, pairing, aliasing, tile/split-K pick, k32 & smem.
+    ;; Returns 0 on success (plan written to out[0..64)), or negative error code -1..-14 matching exact C precedence.
+    (def c8b_c1d_plan_conv ((req (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 112) (< (len slots) 576) (< (len out) 64)) (return -1))
+      (let* ((tv i64 (field-get C8bC1dConvReq dim_t req 0))
+             (lv i64 (field-get C8bC1dConvReq dim_l req 0))
+             (ci i64 (field-get C8bC1dConvReq dim_ci req 0))
+             (nv i64 (field-get C8bC1dConvReq dim_n req 0))
+             (kv i64 (field-get C8bC1dConvReq dim_k req 0))
+             (dil i64 (field-get C8bC1dConvReq dil req 0))
+             (pad i64 (field-get C8bC1dConvReq pad req 0))
+             (oc i64 (field-get C8bC1dConvReq oc req 0))
+             (epi i64 (field-get C8bC1dConvReq epi req 0))
+             (mode i64 (field-get C8bC1dConvReq mode req 0))
+             (sms i64 (field-get C8bC1dConvReq sms req 0))
+             (max_smem i64 (field-get C8bC1dConvReq max_smem req 0))
+             (force_tile i64 (field-get C8bC1dConvReq force_tile req 0)))
+        (if (or (< tv 1) (> tv 67108864) (< lv 1) (> lv 67108864)
+                (< ci 16) (> ci 16384) (!= (bit-and ci 15) 0)
+                (< nv 8) (> nv 65536) (!= (bit-and nv 7) 0)
+                (< kv 1) (> kv 16) (< dil 1) (> dil 64)
+                (< pad 0) (> pad (* (- kv 1) dil))
+                (and (!= epi 0) (!= epi 1))
+                (and (!= mode 1) (!= mode 3)))
+          (return -1))
+        (let* ((nx i64 (call-leaf c1d_mul_ok lv ci))
+               (nw i64 (call-leaf c1d_mul_ok (* nv kv) ci))
+               (ny i64 (call-leaf c1d_mul_ok tv nv)))
+          (if (or (< nx 0) (< nw 0) (< ny 0)) (return -2))
+          ;; Slots: 0=x, 1=w, 2=bias, 3=res, 4=gamma, 5=sa, 6=sib, 7=oa, 8=oib, 9=y, 10=y2, 11=ws
+          (if (or (= (call-leaf c1d_slot_ok slots 0 0 nx) 0)
+                  (= (call-leaf c1d_slot_ok slots 1 0 nw) 0)
+                  (= (call-leaf c1d_slot_ok slots 2 1 nv) 0)
+                  (= (call-leaf c1d_slot_ok slots 3 1 ny) 0)
+                  (= (call-leaf c1d_slot_ok slots 4 1 nv) 0)
+                  (= (call-leaf c1d_slot_ok slots 5 1 ci) 0)
+                  (= (call-leaf c1d_slot_ok slots 6 1 ci) 0)
+                  (= (call-leaf c1d_slot_ok slots 9 0 ny) 0)
+                  (= (call-leaf c1d_slot_ok slots 10 1 ny) 0)
+                  (= (call-leaf c1d_slot_ok slots 11 1 1) 0))
+            (return -3))
+          (let ((p_sa i64 (call-leaf c1d_slot_pres slots 5))
+                (p_sib i64 (call-leaf c1d_slot_pres slots 6)))
+            (if (!= p_sa p_sib) (return -4)))
+          (let ((need_oa i64 (if (> oc 0) oc 1)))
+            (if (or (= (call-leaf c1d_slot_ok slots 7 1 need_oa) 0)
+                    (= (call-leaf c1d_slot_ok slots 8 1 need_oa) 0))
+              (return -5)))
+          (let ((p_oa i64 (call-leaf c1d_slot_pres slots 7))
+                (p_oib i64 (call-leaf c1d_slot_pres slots 8))
+                (p_y2 i64 (call-leaf c1d_slot_pres slots 10))
+                (p_gamma i64 (call-leaf c1d_slot_pres slots 4))
+                (p_res i64 (call-leaf c1d_slot_pres slots 3))
+                (p_ws i64 (call-leaf c1d_slot_pres slots 11)))
+            (if (!= p_oa p_oib) (return -5))
+            (if (and (!= p_oa 0) (or (< oc 2) (!= (bit-and oc 1) 0) (!= (urem nv oc) 0))) (return -6))
+            (if (and (!= p_y2 0) (= p_oa 0)) (return -7))
+            (if (and (!= p_gamma 0) (= p_res 0)) (return -8))
+            ;; y (9) and y2 (10) must not overlap inputs {0,1,2,4,5,6,7,8}.
+            (let ((i i64 0))
+              (while (< i 9)
+                (if (!= i 3)
+                  (if (or (!= (call-leaf c1d_ov_at slots 9 i) 0)
+                          (!= (call-leaf c1d_ov_at slots 10 i) 0))
+                    (return -9)))
+                (set! i (+ i 1))))
+            ;; y2 (10) must not overlap y (9) or res (3).
+            (if (or (!= (call-leaf c1d_ov_at slots 10 9) 0)
+                    (!= (call-leaf c1d_ov_at slots 10 3) 0))
+              (return -10))
+            ;; ws (11) must not overlap any of 0..10.
+            (let ((i i64 0))
+              (while (< i 11)
+                (if (!= (call-leaf c1d_ov_at slots 11 i) 0) (return -11))
+                (set! i (+ i 1))))
+            ;; res (3) may equal y (9) in place, but partial overlap is rejected.
+            (if (and (!= p_res 0)
+                     (!= (call-leaf c1d_ov_at slots 9 3) 0)
+                     (!= (field-get C8bSlot dev_ptr slots 144) (field-get C8bSlot dev_ptr slots 432)))
+              (return -12))
+            (let* ((ws_cap i64 (if (!= p_ws 0) (field-get C8bSlot numel slots 528) 0))
+                   (ti i64 (call-leaf c8b_c1d_pick sms max_smem force_tile tv nv ci kv dil ny ws_cap out)))
+              (if (< ti 0) (return -13))
+              (let* ((nsplit i64 (load-u64 out 8))
+                     (rb i64 (if (> nsplit 1) (call-leaf c1d_blocks (shr ny 1) 256) 1)))
+                (if (and (> nsplit 1) (= rb 0)) (return -14))
+                (let* ((bm i64 (call-leaf c1d_tile_bm ti))
+                       (bn i64 (call-leaf c1d_tile_bn ti))
+                       (gx i64 (udiv (+ tv (- bm 1)) bm))
+                       (gy i64 (udiv (+ nv (- bn 1)) bn))
+                       (sm32 i64 (call-leaf c1d_smem_calc ti kv dil 32))
+                       (k32 i64 (if (and (= mode 3) (> kv 1) (= (bit-and ci 31) 0)
+                                         (<= nsplit (shr ci 5)) (< ti 3)
+                                         (>= sm32 0) (<= sm32 81920) (<= sm32 max_smem))
+                                  1 0))
+                       (smem i64 (if (!= k32 0) sm32 (call-leaf c1d_smem_calc ti kv dil 16)))
+                       (fn i64 (if (!= k32 0) (+ 8 ti) (+ ti (if (= mode 1) 4 0))))
+                       (ocv i64 (if (!= p_oa 0) oc nv)))
+                  (field-put! C8bC1dConvPlan fn_idx out 0 fn)
+                  (field-put! C8bC1dConvPlan gx out 0 gx)
+                  (field-put! C8bC1dConvPlan gy out 0 gy)
+                  (field-put! C8bC1dConvPlan nsplit out 0 nsplit)
+                  (field-put! C8bC1dConvPlan smem out 0 smem)
+                  (field-put! C8bC1dConvPlan ocv out 0 ocv)
+                  (field-put! C8bC1dConvPlan rb out 0 rb)
+                  (field-put! C8bC1dConvPlan tile out 0 ti)
+                  (return 0))))))))))
+
+;; Public C-ABI exports: C1D_FINAL, C1D_WATTN, and C1D_RES launch planners.
+(def xa-c8b-c1d-aux-plans-src ()
+  '(
+    ;; Validates C1D_FINAL (tv, cv, 4 slots: x, pcm, w, b) and writes gx to out[0..8).
+    ;; Returns 0 ok, -1 bad dims, -2 overflow, -3 slot/alias mismatch, -4 grid too large.
+    (def c8b_c1d_plan_final ((tv i64) (cv i64) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len slots) 192) (< (len out) 8)) (return -1))
+      (if (or (< tv 1) (> tv 67108864) (< cv 1) (> cv 4096)) (return -1))
+      (let ((nx i64 (call-leaf c1d_mul_ok tv cv)))
+        (if (< nx 0) (return -2))
+        (if (or (= (call-leaf c1d_slot_ok slots 0 0 nx) 0)
+                (= (call-leaf c1d_slot_ok slots 1 0 tv) 0)
+                (= (call-leaf c1d_slot_ok slots 2 0 (* cv 7)) 0)
+                (= (call-leaf c1d_slot_ok slots 3 0 1) 0)
+                (!= (call-leaf c1d_ov_at slots 1 0) 0)
+                (!= (call-leaf c1d_ov_at slots 1 2) 0)
+                (!= (call-leaf c1d_ov_at slots 1 3) 0))
+          (return -3))
+        (let ((gx i64 (call-leaf c1d_blocks tv 8)))
+          (if (= gx 0) (return -4))
+          (put-u64! out 0 gx)
+          (return 0))))
+
+    ;; Validates C1D_WATTN (tv, hv, win, scale_f32_bits, 2 slots: qkv, out) and writes gx to out[0..8).
+    ;; Returns 0 ok, -1 bad dims/scale, -2 overflow, -3 slot/alias mismatch, -4 grid too large.
+    (def c8b_c1d_plan_wattn ((tv i64) (hv i64) (win i64) (scale_bits i64)
+                             (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len slots) 96) (< (len out) 8)) (return -1))
+      (let* ((u i64 (bit-and scale_bits 4294967295))
+             (neg i64 (bit-and u 2147483648))
+             (exp i64 (bit-and u 2139095040))
+             (mag i64 (bit-and u 2147483647))
+             (scale_ok i64 (if (and (= neg 0) (!= exp 2139095040) (!= mag 0)) 1 0)))
+        (if (or (< tv 1) (> tv 16777216) (< hv 1) (> hv 256) (< win 1) (> win 96) (= scale_ok 0))
+          (return -1))
+        (let* ((h64 i64 (* hv 64))
+               (nq i64 (call-leaf c1d_mul_ok (* tv 3) h64))
+               (no i64 (call-leaf c1d_mul_ok tv h64)))
+          (if (or (< nq 0) (< no 0)) (return -2))
+          (if (or (= (call-leaf c1d_slot_ok slots 0 0 nq) 0)
+                  (= (call-leaf c1d_slot_ok slots 1 0 no) 0)
+                  (!= (call-leaf c1d_ov_at slots 0 1) 0))
+            (return -3))
+          (let ((gx i64 (call-leaf c1d_blocks (* tv hv) 4)))
+            (if (= gx 0) (return -4))
+            (put-u64! out 0 gx)
+            (return 0)))))
+
+    ;; Validates C1D_RES (tv, cv, kv, dil, pad, max_smem, 11 slots: s_,w1,b1,qa,qib,w2,b2,x,na,nib,y2).
+    ;; Writes gx to out[0..8) and smem64 to out[8..16).
+    ;; Returns 0 ok, -1 bad dims, -2 overflow, -3 slot/pair mismatch, -4 input alias, -5 y2 aliases x, -6 smem exceeded.
+    (def c8b_c1d_plan_res ((tv i64) (cv i64) (kv i64) (dil i64) (pad i64) (max_smem i64)
+                           (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len slots) 528) (< (len out) 16)) (return -1))
+      (if (or (< tv 1) (> tv 67108864) (!= cv 96) (< kv 1) (> kv 16)
+              (< dil 1) (> dil 64) (< pad 0) (> pad (* (- kv 1) dil)))
+        (return -1))
+      (let* ((nx i64 (call-leaf c1d_mul_ok tv cv))
+             (nw1 i64 (call-leaf c1d_mul_ok (* cv kv) cv)))
+        (if (or (< nx 0) (< nw1 0)) (return -2))
+        (let ((p_na i64 (call-leaf c1d_slot_pres slots 8))
+              (p_nib i64 (call-leaf c1d_slot_pres slots 9))
+              (p_y2 i64 (call-leaf c1d_slot_pres slots 10)))
+          (if (or (= (call-leaf c1d_slot_ok slots 0 0 nx) 0)
+                  (= (call-leaf c1d_slot_ok slots 1 0 nw1) 0)
+                  (= (call-leaf c1d_slot_ok slots 2 0 cv) 0)
+                  (= (call-leaf c1d_slot_ok slots 3 0 cv) 0)
+                  (= (call-leaf c1d_slot_ok slots 4 0 cv) 0)
+                  (= (call-leaf c1d_slot_ok slots 5 0 (* cv cv)) 0)
+                  (= (call-leaf c1d_slot_ok slots 6 0 cv) 0)
+                  (= (call-leaf c1d_slot_ok slots 7 0 nx) 0)
+                  (= (call-leaf c1d_slot_ok slots 8 1 cv) 0)
+                  (= (call-leaf c1d_slot_ok slots 9 1 cv) 0)
+                  (= (call-leaf c1d_slot_ok slots 10 1 nx) 0)
+                  (!= p_na p_nib)
+                  (and (!= p_y2 0) (= p_na 0)))
+            (return -3))
+          ;; x (7) and y2 (10) must not overlap inputs {0..6, 8, 9}.
+          (let ((i i64 0))
+            (while (< i 10)
+              (if (!= i 7)
+                (if (or (!= (call-leaf c1d_ov_at slots 7 i) 0)
+                        (!= (call-leaf c1d_ov_at slots 10 i) 0))
+                  (return -4)))
+              (set! i (+ i 1))))
+          (if (!= (call-leaf c1d_ov_at slots 10 7) 0) (return -5))
+          (let* ((na_st i64 (if (= kv 1) 3 2))
+                 (ring i64 (* (+ (* na_st (+ 64 (* (- kv 1) dil))) 288) 128))
+                 (fuse i64 36864)
+                 (smem64 i64 (if (> ring fuse) ring fuse)))
+            (if (> smem64 max_smem) (return -6))
+            (put-u64! out 0 (udiv (+ tv 63) 64))
+            (put-u64! out 8 smem64)
+            (return 0)))))))

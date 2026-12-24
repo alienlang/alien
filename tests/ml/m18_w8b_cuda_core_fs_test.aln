@@ -586,7 +586,7 @@
         "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_RT_LEAVES"
         "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
         "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"
-        "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES"))
+        "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES"))
 
 (def- gate1-loop! ((cc str) (dir str) (cases (list (pair str str)))) -> bool (!io !fs !exec)
   (if (null cases) t
@@ -1277,7 +1277,10 @@
                             (sh/file-p "ext/ml/build/rt_w10c_cuda_attn_opt_leaves_c.o")
                             (sh/file-p "ext/ml/build/rt_w10d_cuda_shampoo_cg_leaves_a.o")
                             (sh/file-p "ext/ml/build/rt_w10d_cuda_shampoo_cg_leaves_b.o")
-                            (sh/file-p "ext/ml/build/rt_c9e_leaves.o")))
+                            (sh/file-p "ext/ml/build/rt_c9e_leaves.o")
+                            (sh/file-p "ext/ml/build/rt_c8b_conv1d_leaves.o")
+                            (sh/file-p "ext/ml/build/rt_c8b_tts_leaves.o")
+                            (sh/file-p "ext/ml/build/rt_c8b_audio_omni_leaves.o")))
          (sib-flags (if has-prebuilt
                       (append (prev-wave-defs)
                               (cons "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES"

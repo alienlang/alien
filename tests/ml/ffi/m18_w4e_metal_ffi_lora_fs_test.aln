@@ -427,8 +427,9 @@
              (r-w10b (if (eq (car r-w10a) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w10b-path-cluster") r-w10a))
              (r-w10c (if (eq (car r-w10b) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w10c-cuda-attn-opt") r-w10b))
              (r-w10d (if (eq (car r-w10c) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w10d-shampoo-cg") r-w10c))
-             (r-w4d (if (eq (car r-w10d) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w4d") r-w10d))
-             (w2-sp (if (eq (car r-w10d) 'ok) (split-defs-objs (append (cdr r-w2b1) (cdr r-w2b2) (cdr r-w5a) (cdr r-w3) (cdr r-w1b) (cdr r-w7a) (cdr r-w7b) (cdr r-w7c) (cdr r-w9b) (cdr r-w9a) (cdr r-w6p) (cdr r-w7cf) (cdr r-w7co) (cdr r-w7rt) (cdr r-w7ta) (cdr r-w9c) (cdr r-w8b) (cdr r-w8a) (cdr r-w8c) (cdr r-c9e) (cdr r-w9d) (cdr r-w8f) (cdr r-w8e) (cdr r-w7dl) (cdr r-w10) (cdr r-c7b) (cdr r-w8d) (cdr r-w11) (cdr r-w10a) (cdr r-w10b) (cdr r-w10c) (cdr r-w10d)) nil nil) (cons nil nil)))
+             (r-c8b (if (eq (car r-w10d) 'ok) (rb/emit-ptx-overlays-into "." so-dir "c8b") r-w10d))
+             (r-w4d (if (eq (car r-c8b) 'ok) (rb/emit-ptx-overlays-into "." so-dir "w4d") r-c8b))
+             (w2-sp (if (eq (car r-c8b) 'ok) (split-defs-objs (append (cdr r-w2b1) (cdr r-w2b2) (cdr r-w5a) (cdr r-w3) (cdr r-w1b) (cdr r-w7a) (cdr r-w7b) (cdr r-w7c) (cdr r-w9b) (cdr r-w9a) (cdr r-w6p) (cdr r-w7cf) (cdr r-w7co) (cdr r-w7rt) (cdr r-w7ta) (cdr r-w9c) (cdr r-w8b) (cdr r-w8a) (cdr r-w8c) (cdr r-c9e) (cdr r-w9d) (cdr r-w8f) (cdr r-w8e) (cdr r-w7dl) (cdr r-w10) (cdr r-c7b) (cdr r-w8d) (cdr r-w11) (cdr r-w10a) (cdr r-w10b) (cdr r-w10c) (cdr r-w10d) (cdr r-c8b)) nil nil) (cons nil nil)))
              (w4d-objs (if (eq (car r-w4d) 'ok)
                          (list (sh/path-join so-dir "rt_w4d_vlm_vit_rl_leaves.o")
                                (sh/path-join so-dir "rt_w4d_quant_fp8_leaves.o")
@@ -482,7 +483,7 @@
                                      "-Wl,-unexported_symbol,_w7_*"
                                      "-Wl,-unexported_symbol,_w7rt_*"
                                      "-Wl,-unexported_symbol,_w7_tbe_*" "-Wl,-unexported_symbol,_w7_ann_*"
-                                     "-Wl,-unexported_symbol,_w7dl_*" "-Wl,-unexported_symbol,_w7fp_*" "-Wl,-unexported_symbol,_w7in_*" "-Wl,-unexported_symbol,_c7b_*"
+                                     "-Wl,-unexported_symbol,_w7dl_*" "-Wl,-unexported_symbol,_w7fp_*" "-Wl,-unexported_symbol,_w7in_*" "-Wl,-unexported_symbol,_c7b_*" "-Wl,-unexported_symbol,_c8b_*"
                                      "-Wl,-unexported_symbol,_rs_as_*" "-Wl,-unexported_symbol,_w8b_*" "-Wl,-unexported_symbol,_w8a_*" "-Wl,-unexported_symbol,_w8c_*" "-Wl,-unexported_symbol,_c9e_*" "-Wl,-unexported_symbol,_dllm_as_*" "-Wl,-unexported_symbol,_w8f_*" "-Wl,-unexported_symbol,_w8e_*" "-Wl,-unexported_symbol,_w8d_*" "-Wl,-unexported_symbol,_w4a_*" "-Wl,-unexported_symbol,_w10a_*" "-Wl,-unexported_symbol,_w10c_*" "-Wl,-unexported_symbol,_w10d_*" "-framework" "Metal" "-framework" "Foundation"
                                      "-o" so "-lm"))
                        (append (list cc "-std=c11" "-O1" "-fPIC" "-shared" "-fvisibility=hidden"
@@ -518,7 +519,7 @@
     (let* ((h (car hdrs))
            (csrc (sh/path-join tmp "w4e_ptx_guard_check.c"))
            (_w (write-file csrc (cat "#include \"" h "\"\nint x;\n")))
-           (r (sh/exec-cmd (list cc "-std=c11" "-DALIEN_ML_HAVE_GENERATED_PTX" "-Iext/ml" "-E" csrc "-o" "/dev/null") ""))
+           (r (sh/exec-cmd (list cc "-std=c11" "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_C8B_LEAVES" "-Iext/ml" "-E" csrc "-o" "/dev/null") ""))
            (msg (cat (at r 1) (at r 2))))
       (if (and (not (fx= (at r 0) 0)) (s/contains msg "ALIEN_ML_HAVE_W4E_LEAVES"))
         (verify-ptx-compile-fail-loop! cc tmp (cdr hdrs))
@@ -613,10 +614,11 @@
          (w10b (if (eq (car w10a) 'ok) (rb/emit-ptx-overlays-into "." tmp "w10b-path-cluster") w10a))
          (w10c (if (eq (car w10b) 'ok) (rb/emit-ptx-overlays-into "." tmp "w10c-cuda-attn-opt") w10b))
          (w10d (if (eq (car w10c) 'ok) (rb/emit-ptx-overlays-into "." tmp "w10d-shampoo-cg") w10c))
-         (rc (if (eq (car w10d) 'ok)
+         (c8b (if (eq (car w10d) 'ok) (rb/emit-ptx-overlays-into "." tmp "c8b") w10d))
+         (rc (if (eq (car c8b) 'ok)
                (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" csrc)
-                                    (cdr w2b1) (cdr w5a) (cdr w3) (cdr w1b) (cdr w7a) (cdr w7b) (cdr w7c) (cdr w9b) (cdr w9a) (cdr w6p) (cdr w7cf) (cdr w7co) (cdr w7rt) (cdr w7ta) (cdr w9c) (cdr w8b) (cdr w8a) (cdr w8c) (cdr c9e) (cdr w9d) (cdr w8f) (cdr w8e) (cdr w7dl) (cdr w10) (cdr c7b) (cdr w8d) (cdr w11) (cdr w10a) (cdr w10b) (cdr w10c) (cdr w10d) (list "-o" exe "-pthread" "-ldl" "-lm")) "")
-               (list 1 "" (str (cdr w10d)))))
+                                    (cdr w2b1) (cdr w5a) (cdr w3) (cdr w1b) (cdr w7a) (cdr w7b) (cdr w7c) (cdr w9b) (cdr w9a) (cdr w6p) (cdr w7cf) (cdr w7co) (cdr w7rt) (cdr w7ta) (cdr w9c) (cdr w8b) (cdr w8a) (cdr w8c) (cdr c9e) (cdr w9d) (cdr w8f) (cdr w8e) (cdr w7dl) (cdr w10) (cdr c7b) (cdr w8d) (cdr w11) (cdr w10a) (cdr w10b) (cdr w10c) (cdr w10d) (cdr c8b) (list "-o" exe "-pthread" "-ldl" "-lm")) "")
+               (list 1 "" (str (cdr c8b)))))
          (rr (if (fx= (at rc 0) 0) (sh/exec-cmd (list exe) "") rc))
          (ov (rb/emit-ptx-overlays "." "metal-msl"))
          (ov-ok (if (eq (car ov) 'ok)

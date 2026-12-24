@@ -1,0 +1,727 @@
+;;; ext/ml/kernels/rt_c8b_audio_omni_leaves.aln -- Freestanding zero-UND hidden Typed Alien-S leaves
+;;; for ext/ml/rt_cuda_whisper.h, ext/ml/rt_cuda_omni.h, and ext/ml/rt_cuda_omni_talker.h
+;;; (Wave C8B Module 3, 11 hidden c8b_* exports).
+;;;
+;;; Implements:
+;;;   Whisper: Slaney Mel filterbank + periodic-Hann DFT matrix synthesis, PCM16/PCM32/F32
+;;;            multi-channel WAV downmix decoding, and 26-verb WHISPER_* classification + param spec.
+;;;   Omni:    Mono PCM16/F32 WAV decoding, Slaney Mel filterbank synthesis, audio-pos ninc,
+;;;            15-verb OMNI_* classification + 1/2-stage launch spec, MoE/W4 tensor validation.
+;;;   Talker:  13-verb OT_* classification + param binding spec and IEEE-754 float range checks.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--visibility hidden --allow-fp-simd
+;;; --strict-unpriv --verify-ir, 0 UND, 0 relocs across x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O64).
+
+;; Flat C-ABI struct layouts (pinned with _Static_assert in rt_cuda_{whisper,omni,omni_talker}.h).
+(def xa-c8b-ao-layout-src ()
+  '(
+    ;; Whisper 32-byte verb schema & kernel param descriptor.
+    (struct-layout C8bWhVerbSpec
+      (op u8) (nsl u8) (opt u8) (ni u8)
+      (i64_p u8) (nf u8) (f_nn u8) (is_adv u8)
+      (n_params u8))
+
+    ;; Omni 32-byte verb schema & 1/2-stage kernel launch descriptor.
+    (struct-layout C8bOmVerbSpec
+      (w4c_op u8) (n_slots u8) (n_ints u8) (fn1 u8)
+      (bx1_sh u8) (gy1_mode u8) (n_p1 u8) (n_p2 u8)
+      (fn2 u8) (bx2_sh u8) (cap1 u8) (cap2 u8))
+
+    ;; Omni-Talker 64-byte verb schema & kernel param descriptor.
+    (struct-layout C8bOtVerbSpec
+      (op u8) (fn_id u8) (n_slots u8) (n_ints u8)
+      (u64_tok u8) (u64_di u8) (n_f32 u8) (f_mode u8)
+      (n_params u8) (nd_plan u8))))
+
+;; Shared pure IEEE-754 f64 transcendental math (sin, cos, ln, exp; zero libc, 0 UND).
+(def xa-c8b-ao-math-src ()
+  '(
+    ;; Full-precision IEEE-754 f64 sin (want_cos==0) or cos (want_cos!=0) via 3-part Cody-Waite reduction.
+    (def- ao_sincos ((x f64) (want_cos i64)) -> f64
+      (let* ((inv_pi2 f64 0.63661977236758134307553505349006)
+             (scaled f64 (f64* x inv_pi2))
+             (adj f64 (if (= (f64-ge scaled 0.0) 1) (f64+ scaled 0.5) (f64- scaled 0.5)))
+             (ki i64 (f64->i64 adj))
+             (kf f64 (i64->f64 ki))
+             (pi2_hi f64 (bits->f64 4609753056924401664))
+             (pi2_mid f64 (bits->f64 4454258360616747008))
+             (pi2_lo f64 (bits->f64 4297306550709743731))
+             (r f64 (f64- (f64- (f64- x (f64* kf pi2_hi)) (f64* kf pi2_mid)) (f64* kf pi2_lo)))
+             (r2 f64 (f64* r r))
+             (q0 i64 (bit-and ki 3))
+             (q i64 (if (!= want_cos 0) (bit-and (+ q0 1) 3) q0))
+             (use_cos i64 (bit-and q 1))
+             (neg i64 (bit-and (shr q 1) 1))
+             (p f64 0.0))
+        (if (= use_cos 0)
+          (progn
+            (set! p -7.6471637318198164759e-13)
+            (set! p (f64+ 1.6059043836821614599e-10 (f64* r2 p)))
+            (set! p (f64+ -2.5052108385441718775e-8 (f64* r2 p)))
+            (set! p (f64+ 2.7557319223985890653e-6 (f64* r2 p)))
+            (set! p (f64+ -0.00019841269841269841270 (f64* r2 p)))
+            (set! p (f64+ 0.0083333333333333333333 (f64* r2 p)))
+            (set! p (f64+ -0.16666666666666666667 (f64* r2 p)))
+            (set! p (f64* r (f64+ 1.0 (f64* r2 p)))))
+          (progn
+            (set! p 4.7794773323873852974e-14)
+            (set! p (f64+ -1.1470745597729724714e-11 (f64* r2 p)))
+            (set! p (f64+ 2.0876756987868098979e-9 (f64* r2 p)))
+            (set! p (f64+ -2.7557319223985890653e-7 (f64* r2 p)))
+            (set! p (f64+ 2.4801587301587301587e-5 (f64* r2 p)))
+            (set! p (f64+ -0.0013888888888888888889 (f64* r2 p)))
+            (set! p (f64+ 0.041666666666666666667 (f64* r2 p)))
+            (set! p (f64+ -0.5 (f64* r2 p)))
+            (set! p (f64+ 1.0 (f64* r2 p)))))
+        (return (if (!= neg 0) (f64-neg p) p))))
+
+    ;; Full-precision IEEE-754 f64 natural logarithm ln(x) for positive finite normal x.
+    (def- ao_ln ((x f64)) -> f64
+      (let* ((b i64 (f64->bits x))
+             (e i64 (- (shr b 52) 1023))
+             (mb i64 (bit-or (bit-and b 4503599627370495) 4607182418800017408))
+             (m0 f64 (bits->f64 mb))
+             (big i64 (f64-ge m0 1.41421356237309504880))
+             (m f64 (if (!= big 0) (f64* m0 0.5) m0))
+             (ek i64 (if (!= big 0) (+ e 1) e))
+             (tv f64 (f64/ (f64- m 1.0) (f64+ m 1.0)))
+             (t2 f64 (f64* tv tv))
+             (p f64 0.058823529411764705882))
+        (set! p (f64+ 0.066666666666666666667 (f64* t2 p)))
+        (set! p (f64+ 0.076923076923076923077 (f64* t2 p)))
+        (set! p (f64+ 0.090909090909090909091 (f64* t2 p)))
+        (set! p (f64+ 0.11111111111111111111 (f64* t2 p)))
+        (set! p (f64+ 0.14285714285714285714 (f64* t2 p)))
+        (set! p (f64+ 0.2 (f64* t2 p)))
+        (set! p (f64+ 0.33333333333333333333 (f64* t2 p)))
+        (set! p (f64+ 1.0 (f64* t2 p)))
+        (return (f64+ (f64* (f64* 2.0 tv) p) (f64* (i64->f64 ek) 0.69314718055994530941723212145818)))))
+
+    ;; Full-precision IEEE-754 f64 exp(x) for finite x (clamped safely outside normal range).
+    (def- ao_exp ((x f64)) -> f64
+      (let* ((inv_ln2 f64 1.44269504088896340735992468100189)
+             (sc f64 (f64* x inv_ln2))
+             (adj f64 (if (= (f64-ge sc 0.0) 1) (f64+ sc 0.5) (f64- sc 0.5)))
+             (ki i64 (f64->i64 adj))
+             (kf f64 (i64->f64 ki))
+             (ln2_hi f64 (bits->f64 4604418534311723008))
+             (ln2_lo f64 (bits->f64 4461442080421002358))
+             (r f64 (f64- (f64- x (f64* kf ln2_hi)) (f64* kf ln2_lo)))
+             (p f64 2.0876756987868098979e-9))
+        (if (< ki -1022) (return 0.0))
+        (if (> ki 1023) (return (bits->f64 9218868437227405312)))
+        (set! p (f64+ 2.5052108385441718775e-8 (f64* r p)))
+        (set! p (f64+ 2.7557319223985890653e-7 (f64* r p)))
+        (set! p (f64+ 2.7557319223985890653e-6 (f64* r p)))
+        (set! p (f64+ 2.4801587301587301587e-5 (f64* r p)))
+        (set! p (f64+ 0.00019841269841269841270 (f64* r p)))
+        (set! p (f64+ 0.0013888888888888888889 (f64* r p)))
+        (set! p (f64+ 0.0083333333333333333333 (f64* r p)))
+        (set! p (f64+ 0.041666666666666666667 (f64* r p)))
+        (set! p (f64+ 0.16666666666666666667 (f64* r p)))
+        (set! p (f64+ 0.5 (f64* r p)))
+        (set! p (f64+ 1.0 (f64* r p)))
+        (set! p (f64+ 1.0 (f64* r p)))
+        (return (f64* p (bits->f64 (shl (+ ki 1023) 52))))))))
+
+;; Shared overflow-safe arithmetic, byte/string/bit helpers, and Slaney Mel conversions.
+(def xa-c8b-ao-util-src ()
+  '(
+    ;; Overflow-safe non-negative a * b returning -1 on a negative factor or signed i64 overflow.
+    ;; umulh == 0 alone still admits products in [2^63, 2^64), so the sign is checked too.
+    (def- ao_mul_ok ((a i64) (b i64)) -> i64
+      (if (or (< a 0) (< b 0)) (return -1))
+      (if (!= (umulh a b) 0) (return -1))
+      (let ((p i64 (* a b)))
+        (return (if (< p 0) -1 p))))
+
+    ;; Returns 1 iff bytes [off, off + span) lie inside a buffer of n bytes, without forming off + span.
+    (def- ao_span_ok ((off i64) (span i64) (n i64)) -> i64
+      (if (or (< off 0) (< span 0) (< n 0) (> off n)) (return 0))
+      (return (if (> span (- n off)) 0 1)))
+
+    ;; Compares slice suffix s[pfx..want_n) against up to 24 packed ASCII bytes in (w0, w1, w2).
+    (def- ao_eq ((s (slice u8)) (pfx i64) (want_n i64) (w0 i64) (w1 i64) (w2 i64)) -> i64
+      (if (!= (len s) want_n) (return 0))
+      (let ((i i64 pfx))
+        (while (< i want_n)
+          (let* ((k i64 (- i pfx))
+                 (wb i64 (if (< k 8) (bit-and (shr w0 (shl k 3)) 255)
+                           (if (< k 16) (bit-and (shr w1 (shl (- k 8) 3)) 255)
+                             (bit-and (shr w2 (shl (- k 16) 3)) 255)))))
+            (if (!= (at s i) wb) (return 0)))
+          (set! i (+ i 1))))
+      (return 1))
+
+    ;; Writes cnt (<=8) bytes from little-endian packed word w into out[base..base+cnt).
+    (def- ao_put_bytes ((out (slice u8 mut)) (base i64) (cnt i64) (w i64)) -> i64
+      (let ((i i64 0))
+        (while (< i cnt)
+          (put! out (+ base i) (bit-and (shr w (shl i 3)) 255))
+          (set! i (+ i 1))))
+      (return 0))
+
+    ;; Sign-extends 16-bit LE unsigned value to signed i64.
+    (def- ao_sext16 ((u i64)) -> i64
+      (let ((v i64 (bit-and u 65535)))
+        (return (if (>= v 32768) (- v 65536) v))))
+
+    ;; Sign-extends 32-bit LE unsigned value to signed i64.
+    (def- ao_sext32 ((u i64)) -> i64
+      (let ((v i64 (bit-and u 4294967295)))
+        (return (if (>= v 2147483648) (- v 4294967296) v))))
+
+    ;; Decodes finite IEEE-754 f32 bits to f64, mapping NaN/Inf to 0.0.
+    (def- ao_f32_fin_f64 ((bits i64)) -> f64
+      (let ((u i64 (bit-and bits 4294967295)))
+        (if (= (bit-and u 2139095040) 2139095040) (return 0.0))
+        (return (f32->f64 (bits->f32 u)))))
+
+    ;; Slaney Hz -> Mel conversion.
+    (def- ao_hz_to_mel ((f f64)) -> f64
+      (if (= (f64-ge f 1000.0) 1)
+        (let ((ln64 f64 (call-leaf ao_ln 6.4)))
+          (return (f64+ 15.0 (f64* (call-leaf ao_ln (f64/ f 1000.0)) (f64/ 27.0 ln64)))))
+        (return (f64/ (f64* 3.0 f) 200.0))))
+
+    ;; Slaney Mel -> Hz conversion.
+    (def- ao_mel_to_hz ((m f64)) -> f64
+      (if (= (f64-ge m 15.0) 1)
+        (let ((ln64 f64 (call-leaf ao_ln 6.4)))
+          (return (f64* 1000.0 (call-leaf ao_exp (f64* (f64/ ln64 27.0) (f64- m 15.0))))))
+        (return (f64/ (f64* 200.0 m) 3.0))))))
+
+;; Whisper public audio leaves: Mel/DFT table synthesis and multi-channel WAV PCM downmix.
+(def xa-c8b-wh-audio-src ()
+  '(
+    ;; Synthesizes Whisper periodic-Hann DFT matrix dft[402*400] (643,200 B) and
+    ;; 128-bin Slaney Mel filterbank fb[128*201] (102,912 B) as IEEE-754 f32.
+    (def c8b_wh_fill_mel_tables ((dft (slice u8 mut)) (fb (slice u8 mut))) -> i64
+      (if (or (< (len dft) 643200) (< (len fb) 102912)) (return -1))
+      (let* ((two_pi f64 6.283185307179586476925286766559)
+             (n i64 0))
+        ;; n is the outer loop so each of the 400 periodic-Hann weights is evaluated once.
+        (while (< n 400)
+          (let* ((nf f64 (i64->f64 n))
+                 (hann f64 (f64* 0.5 (f64- 1.0 (call-leaf ao_sincos (f64/ (f64* two_pi nf) 400.0) 1))))
+                 (k i64 0))
+            (while (< k 201)
+              (let* ((ang f64 (f64/ (f64* (f64* two_pi (i64->f64 k)) nf) 400.0))
+                     (re f32 (f64->f32 (f64* hann (call-leaf ao_sincos ang 1))))
+                     (im f32 (f64->f32 (f64* (f64-neg hann) (call-leaf ao_sincos ang 0)))))
+                (put-u32! dft (shl (+ (* k 400) n) 2) (f32->bits re))
+                (put-u32! dft (shl (+ (* (+ 201 k) 400) n) 2) (f32->bits im)))
+              (set! k (+ k 1))))
+          (set! n (+ n 1)))
+        (let* ((f_sp f64 (f64/ 200.0 3.0))
+               (min_log_hz f64 1000.0)
+               (min_log_mel f64 (f64/ min_log_hz f_sp))
+               (logstep f64 (f64/ (call-leaf ao_ln 6.4) 27.0))
+               (m_max f64 (f64+ min_log_mel (f64/ (call-leaf ao_ln (f64/ 8000.0 min_log_hz)) logstep)))
+               (m i64 0))
+          (while (< m 128)
+            (let* ((m0 f64 (f64/ (f64* m_max (i64->f64 m)) 129.0))
+                   (m1 f64 (f64/ (f64* m_max (i64->f64 (+ m 1))) 129.0))
+                   (m2 f64 (f64/ (f64* m_max (i64->f64 (+ m 2))) 129.0))
+                   (f_lo f64 (if (= (f64-lt m0 min_log_mel) 1) (f64* f_sp m0)
+                               (f64* min_log_hz (call-leaf ao_exp (f64* logstep (f64- m0 min_log_mel))))))
+                   (f_mid f64 (if (= (f64-lt m1 min_log_mel) 1) (f64* f_sp m1)
+                                (f64* min_log_hz (call-leaf ao_exp (f64* logstep (f64- m1 min_log_mel))))))
+                   (f_hi f64 (if (= (f64-lt m2 min_log_mel) 1) (f64* f_sp m2)
+                               (f64* min_log_hz (call-leaf ao_exp (f64* logstep (f64- m2 min_log_mel))))))
+                   (enorm f64 (f64/ 2.0 (f64- f_hi f_lo)))
+                   (kb i64 0))
+              (while (< kb 201)
+                (let* ((ff f64 (f64/ (f64* 8000.0 (i64->f64 kb)) 200.0))
+                       (lo f64 (f64/ (f64- ff f_lo) (f64- f_mid f_lo)))
+                       (hi f64 (f64/ (f64- f_hi ff) (f64- f_hi f_mid)))
+                       (v0 f64 (if (= (f64-lt lo hi) 1) lo hi))
+                       (v f64 (if (= (f64-gt v0 0.0) 1) v0 0.0)))
+                  (put-u32! fb (shl (+ (* m 201) kb) 2) (f32->bits (f64->f32 (f64* v enorm)))))
+                (set! kb (+ kb 1))))
+            (set! m (+ m 1)))
+          (return 0))))
+
+    ;; Decodes multi-channel PCM16/PCM32/IEEE-F32 WAV frames to mono f32[n_samples] (zero-padded).
+    ;; Returns 0 on success, -1 on invalid bounds or unsupported format.
+    (def c8b_wh_decode_wav_pcm ((raw (slice u8)) (data_off i64) (frame_bytes i64)
+                                (fmt_tag i64) (nch i64) (bps i64) (lim i64) (n_samples i64)
+                                (out_f32 (slice u8 mut))) -> i64
+      (let* ((step_c i64 (shr bps 3))
+             (ok_fmt i64 (if (or (and (= fmt_tag 1) (or (= bps 16) (= bps 32)))
+                                 (and (= fmt_tag 3) (= bps 32)))
+                           1 0))
+             (min_fb i64 (call-leaf ao_mul_ok nch step_c))
+             (span i64 (call-leaf ao_mul_ok lim frame_bytes))
+             (out_b i64 (call-leaf ao_mul_ok n_samples 4)))
+        (if (or (= ok_fmt 0) (< nch 1) (> lim n_samples) (< min_fb 0) (< frame_bytes min_fb)
+                (= (call-leaf ao_span_ok data_off span (len raw)) 0)
+                (= (call-leaf ao_span_ok 0 out_b (len out_f32)) 0))
+          (return -1))
+        (let ((inv_nch f64 (i64->f64 nch)) (i i64 0))
+          (while (< i lim)
+            (let ((acc f64 0.0) (c i64 0) (base i64 (+ data_off (* i frame_bytes))))
+              (while (< c nch)
+                (let ((p i64 (+ base (* c step_c))))
+                  (if (and (= fmt_tag 1) (= bps 16))
+                    (set! acc (f64+ acc (f64/ (i64->f64 (call-leaf ao_sext16 (load-u16 raw p))) 32768.0)))
+                    (if (and (= fmt_tag 1) (= bps 32))
+                      (set! acc (f64+ acc (f64/ (i64->f64 (call-leaf ao_sext32 (load-u32 raw p))) 2147483648.0)))
+                      (set! acc (f64+ acc (call-leaf ao_f32_fin_f64 (load-u32 raw p)))))))
+                (set! c (+ c 1)))
+              (put-u32! out_f32 (shl i 2) (f32->bits (f64->f32 (f64/ acc inv_nch)))))
+            (set! i (+ i 1)))
+          (while (< i n_samples)
+            (put-u32! out_f32 (shl i 2) 0)
+            (set! i (+ i 1)))
+          (return 0))))))
+
+;; Whisper 26-verb classification and C8bWhVerbSpec descriptor encoding.
+(def xa-c8b-wh-verbs-src ()
+  '(
+    ;; Helper: initializes 32-byte C8bWhVerbSpec.
+    (def- wh_spec_set ((out (slice u8 mut)) (op i64) (nsl i64) (opt i64) (ni i64)
+                       (i64p i64) (nf i64) (fnn i64) (adv i64) (np i64) (w0 i64) (w1 i64)) -> i64
+      (let ((k i64 0))
+        (while (< k 32) (put-u64! out k 0) (set! k (+ k 8))))
+      (field-put! C8bWhVerbSpec op out 0 op)
+      (field-put! C8bWhVerbSpec nsl out 0 nsl)
+      (field-put! C8bWhVerbSpec opt out 0 opt)
+      (field-put! C8bWhVerbSpec ni out 0 ni)
+      (field-put! C8bWhVerbSpec i64_p out 0 i64p)
+      (field-put! C8bWhVerbSpec nf out 0 nf)
+      (field-put! C8bWhVerbSpec f_nn out 0 fnn)
+      (field-put! C8bWhVerbSpec is_adv out 0 adv)
+      (field-put! C8bWhVerbSpec n_params out 0 np)
+      (let* ((c0 i64 (if (< np 8) np 8))
+             (_r0 i64 (call-leaf ao_put_bytes out 9 c0 w0))
+             (_r1 i64 (if (> np 8) (call-leaf ao_put_bytes out 17 (- np 8) w1) 0)))
+        (return (+ _r0 _r1))))
+
+    ;; Classifies all 26 WHISPER_* verbs with na = ntoks - 3:
+    ;; 0 = not WHISPER_* or unknown; -1 = ERR_PARSE (PREPARE/MEL_TABLES/WAV_LOAD_F32 arity);
+    ;; -2 = device verb arity (ERR_INVALID_ARG once the module is loaded); -3 = ZERO arity (ERR_INVALID_ARG); 100=PREPARE, 101=ZERO, 102=MEL_TABLES,
+    ;; 103=WAV_LOAD_F32; 1..21 = device op (with 32-byte C8bWhVerbSpec written to out_spec).
+    (def c8b_wh_classify_verb ((verb (slice u8)) (na i64) (out_spec (slice u8 mut))) -> i64
+      (let ((n i64 (len verb)))
+        (if (or (< n 9) (< (len out_spec) 32)) (return 0))
+        ;; Prefix "WHISPER_" (87,72,73,83,80,69,82,95)
+        (if (or (!= (at verb 0) 87) (!= (at verb 1) 72) (!= (at verb 2) 73) (!= (at verb 3) 83)
+                (!= (at verb 4) 80) (!= (at verb 5) 69) (!= (at verb 6) 82) (!= (at verb 7) 95))
+          (return 0))
+        ;; Special verbs
+        (if (!= (call-leaf ao_eq verb 8 15 19512213866107472 0 0) 0) (return (if (= na 0) 100 -1)))
+        (if (!= (call-leaf ao_eq verb 8 12 1330791770 0 0) 0) (return (if (= na 1) 101 -3)))
+        (if (!= (call-leaf ao_eq verb 8 18 5495026325977318733 21317 0) 0) (return (if (= na 2) 102 -1)))
+        (if (!= (call-leaf ao_eq verb 8 20 4918299457500889431 842221151 0) 0) (return (if (= na 4) 103 -1)))
+        (let ((op i64 0) (lo i64 0) (hi i64 0) (nsl i64 0) (opt i64 0) (ni i64 0) (i64p i64 0)
+              (nf i64 0) (fnn i64 0) (adv i64 0) (np i64 0) (w0 i64 0) (w1 i64 0))
+          (if (!= (call-leaf ao_eq verb 8 19 5928530753616106817 4541761 0) 0)
+            (progn (set! op 1) (set! lo 5) (set! hi 5) (set! nsl 2) (set! ni 3) (set! np 5) (set! w0 51724812544)))
+          (if (!= (call-leaf ao_eq verb 8 17 4996549518206191172 82 0) 0)
+            (progn (set! op 2) (set! lo 3) (set! hi 3) (set! nsl 2) (set! ni 1) (set! np 3) (set! w0 1114368)))
+          (if (!= (call-leaf ao_eq verb 8 20 6866939730446470988 1297239886 0) 0)
+            (progn (set! op 3) (set! lo 5) (set! hi 6) (set! nsl 2) (set! ni 3) (set! np 6) (set! w0 16544399230976)))
+          (if (!= (call-leaf ao_eq verb 8 20 6295825782779301699 1346720336 0) 0)
+            (progn (set! op 4) (set! lo 5) (set! hi 5) (set! nsl 2) (set! ni 3) (set! np 5) (set! w0 51724812544)))
+          (if (!= (call-leaf ao_eq verb 8 20 4854682826642181449 827739727 0) 0)
+            (progn (set! op 5) (set! lo 5) (set! hi 5) (set! nsl 2) (set! ni 3) (set! np 5) (set! w0 51724812544)))
+          (if (!= (call-leaf ao_eq verb 8 22 3624633948904899911 55333662510915 0) 0)
+            (progn (set! op 6) (set! lo 5) (set! hi 5) (set! nsl 2) (set! ni 3) (set! np 5) (set! w0 51724812544)))
+          (if (!= (call-leaf ao_eq verb 8 18 4708589686171125063 21571 0) 0)
+            (progn (set! op 7) (set! lo 3) (set! hi 3) (set! nsl 2) (set! ni 1) (set! i64p 1) (set! np 3) (set! w0 1114368)))
+          (if (!= (call-leaf ao_eq verb 8 20 4919128570704184647 1397706847 0) 0)
+            (progn (set! op 8) (set! lo 6) (set! hi 6) (set! nsl 3) (set! ni 3) (set! np 6) (set! w0 16540086960384)))
+          (if (!= (call-leaf ao_eq verb 8 21 5931045349527994700 232754929485 0) 0)
+            (progn (set! op 9) (set! lo 10) (set! hi 10) (set! nsl 7) (set! opt 38) (set! ni 2) (set! nf 1) (set! fnn 1) (set! np 10) (set! w0 722270305028014336) (set! w1 4619)))
+          (if (!= (call-leaf ao_eq verb 8 22 5427223841569787987 75124485283670 0) 0)
+            (progn (set! op 10) (set! lo 8) (set! hi 8) (set! nsl 4) (set! ni 4) (set! np 8) (set! w0 1084253747917488384)))
+          (if (!= (call-leaf ao_eq verb 8 21 6218168526126731347 293455020639 0) 0)
+            (progn (set! op 11) (set! lo 7) (set! hi 7) (set! nsl 3) (set! ni 4) (set! np 7) (set! w0 4235366202736896)))
+          (if (!= (call-leaf ao_eq verb 8 19 6867800724908230722 4477762 0) 0)
+            (progn (set! op 12) (set! lo 6) (set! hi 6) (set! nsl 2) (set! ni 4) (set! np 6) (set! w0 16544399229184)))
+          (if (!= (call-leaf ao_eq verb 8 20 5644228872749928005 909198943 0) 0)
+            (progn (set! op 13) (set! lo 9) (set! hi 9) (set! nsl 4) (set! ni 4) (set! nf 1) (set! np 7) (set! w0 5079808195297536)))
+          (if (!= (call-leaf ao_eq verb 8 20 4990636297426257220 1313627972 0) 0)
+            (progn (set! op 14) (set! lo 13) (set! hi 13) (set! nsl 8) (set! ni 4) (set! nf 1) (set! fnn 1) (set! np 13) (set! w0 506097522914230528) (set! w1 77528304394)))
+          (if (!= (call-leaf ao_eq verb 8 24 6076553674686743891 4991201437376864078 0) 0)
+            (progn (set! op 15) (set! lo 10) (set! hi 10) (set! nsl 5) (set! ni 4) (set! nf 1) (set! np 9) (set! w0 867798365545562368) (set! w1 18)))
+          (if (!= (call-leaf ao_eq verb 8 25 6071238584156770883 4922226882518142548 69) 0)
+            (progn (set! op 16) (set! lo 11) (set! hi 11) (set! nsl 5) (set! opt 16) (set! ni 5) (set! nf 1) (set! np 10) (set! w0 867798365545562368) (set! w1 4622)))
+          (if (!= (call-leaf ao_eq verb 8 23 5570184486969553222 21757463603532639 0) 0)
+            (progn (set! op 17) (set! lo 8) (set! hi 8) (set! nsl 4) (set! opt 4) (set! ni 4) (set! np 8) (set! w0 940982984771764480)))
+          (if (!= (call-leaf ao_eq verb 8 19 6007617465428169281 5260628 0) 0)
+            (progn (set! op 18) (set! lo 9) (set! hi 9) (set! nsl 4) (set! opt 12) (set! ni 5) (set! np 10) (set! w0 940138559841632512) (set! w1 4111)))
+          (if (!= (call-leaf ao_eq verb 8 23 3904979727157510467 14130126175294559 0) 0)
+            (progn (set! op 19) (set! lo 3) (set! hi 3) (set! nsl 2) (set! ni 1) (set! i64p 1) (set! np 3) (set! w0 1114368)))
+          (if (!= (call-leaf ao_eq verb 8 17 3550630145986281810 54 0) 0)
+            (progn (set! op 20) (set! lo 4) (set! hi 4) (set! nsl 1) (set! ni 1) (set! nf 2) (set! np 5) (set! w0 81907028224)))
+          (if (!= (call-leaf ao_eq verb 8 15 23720122427592528 0 0) 0)
+            (progn (set! op 21) (set! lo 2) (set! hi 2) (set! nsl 1) (set! ni 1) (set! np 2) (set! w0 5120)))
+          (if (!= (call-leaf ao_eq verb 8 19 4708025508025290576 4539214 0) 0)
+            (progn (set! op 21) (set! lo 2) (set! hi 2) (set! nsl 1) (set! ni 1) (set! adv 1) (set! np 2) (set! w0 5120)))
+          (if (= op 0) (return 0))
+          (if (or (< na lo) (> na hi)) (return -2))
+          (let ((_r i64 (call-leaf wh_spec_set out_spec op nsl opt ni i64p nf fnn adv np w0 w1)))
+            (return op)))))))
+
+;; Omni public audio leaves: mono WAV decode, Slaney Mel filterbank, and audio-pos ninc.
+(def xa-c8b-om-audio-src ()
+  '(
+    ;; Decodes mono PCM16 (fmt==1) or IEEE-F32 (fmt==3, non-finite -> 0) WAV samples into out_f32[ns].
+    (def c8b_om_decode_wav_pcm ((raw (slice u8)) (data_off i64) (ns i64) (fmt i64)
+                                (out_f32 (slice u8 mut))) -> i64
+      (let ((esz i64 (if (= fmt 1) 2 (if (= fmt 3) 4 0))))
+        (if (or (= esz 0) (< ns 1)
+                (= (call-leaf ao_span_ok data_off (call-leaf ao_mul_ok ns esz) (len raw)) 0)
+                (= (call-leaf ao_span_ok 0 (call-leaf ao_mul_ok ns 4) (len out_f32)) 0))
+          (return -1))
+        (let ((i i64 0))
+          (while (< i ns)
+            (if (= fmt 1)
+              (let ((s16 i64 (call-leaf ao_sext16 (load-u16 raw (+ data_off (shl i 1))))))
+                (put-u32! out_f32 (shl i 2) (f32->bits (f32/ (i64->f32 s16) (f32 32768.0)))))
+              (let ((u i64 (load-u32 raw (+ data_off (shl i 2)))))
+                (put-u32! out_f32 (shl i 2)
+                          (if (= (bit-and u 2139095040) 2139095040) 0 u))))
+            (set! i (+ i 1)))
+          (return 0))))
+
+    ;; Synthesizes Omni Slaney Mel filterbank [nf][n_mels] (nf = n_fft/2 + 1) as IEEE-754 f32 with O(1) scratch.
+    (def c8b_om_fill_mel_filters ((n_fft i64) (n_mels i64) (sr i64) (fmax i64) (out_f32 (slice u8 mut))) -> i64
+      (if (or (< n_fft 2) (< n_mels 1) (> n_mels 1024) (< sr 2) (< fmax 1)) (return -1))
+      (let* ((nf i64 (+ (shr n_fft 1) 1))
+             (n_tot i64 (call-leaf ao_mul_ok nf n_mels)))
+        (if (= (call-leaf ao_span_ok 0 (call-leaf ao_mul_ok n_tot 4) (len out_f32)) 0) (return -1))
+        (let* ((m0 f64 (call-leaf ao_hz_to_mel 0.0))
+               (m1 f64 (call-leaf ao_hz_to_mel (i64->f64 fmax)))
+               (dm f64 (f64- m1 m0))
+               (nm1 f64 (i64->f64 (+ n_mels 1)))
+               (sr_half f64 (i64->f64 (shr sr 1)))
+               (nf1 f64 (i64->f64 (- nf 1)))
+               (hz0 f64 (call-leaf ao_mel_to_hz m0))
+               (hz1 f64 (call-leaf ao_mel_to_hz (f64+ m0 (f64/ dm nm1))))
+               (m i64 0))
+          (while (< m n_mels)
+            (let* ((hz2 f64 (call-leaf ao_mel_to_hz (f64+ m0 (f64/ (f64* dm (i64->f64 (+ m 2))) nm1))))
+                   (d_lo f64 (f64- hz1 hz0))
+                   (d_hi f64 (f64- hz2 hz1))
+                   (enorm f64 (f64/ 2.0 (f64- hz2 hz0)))
+                   (k i64 0))
+              (while (< k nf)
+                (let* ((fk f64 (f64/ (f64* sr_half (i64->f64 k)) nf1))
+                       (down f64 (f64/ (f64- fk hz0) d_lo))
+                       (up f64 (f64/ (f64- hz2 fk) d_hi))
+                       (w0 f64 (if (= (f64-lt down up) 1) down up))
+                       (w f64 (if (= (f64-lt w0 0.0) 1) 0.0 w0)))
+                  (put-u32! out_f32 (shl (+ (* k n_mels) m) 2) (f32->bits (f64->f32 (f64* w enorm)))))
+                (set! k (+ k 1)))
+              (set! hz0 hz1)
+              (set! hz1 hz2))
+            (set! m (+ m 1)))
+          (return 0))))
+
+    ;; Returns IEEE-754 f32 bits for -(log(10000.0) / (D/2 - 1)), or -1 if D < 4.
+    (def c8b_om_audio_pos_ninc ((dv i64)) -> i64
+      (let ((denom i64 (- (shr dv 1) 1)))
+        (if (or (< dv 4) (<= denom 0)) (return -1))
+        (let ((v f32 (f64->f32 (f64-neg (f64/ 9.21034037197618273607 (i64->f64 denom))))))
+          (return (bit-and (f32->bits v) 4294967295)))))))
+
+;; Omni 15-verb classification and C8bOmVerbSpec launch descriptor helpers.
+(def xa-c8b-om-verbs-src ()
+  '(
+    ;; Helper: initializes 32-byte C8bOmVerbSpec header (fields 0..11).
+    (def- om_spec_hdr ((out (slice u8 mut)) (op i64) (nsl i64) (ni i64) (fn1 i64) (bx1 i64)
+                       (gym i64) (np1 i64) (np2 i64) (fn2 i64) (bx2 i64) (cap1 i64) (cap2 i64)) -> i64
+      (let ((k i64 0))
+        (while (< k 32) (put-u64! out k 0) (set! k (+ k 8))))
+      (field-put! C8bOmVerbSpec w4c_op out 0 op)
+      (field-put! C8bOmVerbSpec n_slots out 0 nsl)
+      (field-put! C8bOmVerbSpec n_ints out 0 ni)
+      (field-put! C8bOmVerbSpec fn1 out 0 fn1)
+      (field-put! C8bOmVerbSpec bx1_sh out 0 bx1)
+      (field-put! C8bOmVerbSpec gy1_mode out 0 gym)
+      (field-put! C8bOmVerbSpec n_p1 out 0 np1)
+      (field-put! C8bOmVerbSpec n_p2 out 0 np2)
+      (field-put! C8bOmVerbSpec fn2 out 0 fn2)
+      (field-put! C8bOmVerbSpec bx2_sh out 0 bx2)
+      (field-put! C8bOmVerbSpec cap1 out 0 cap1)
+      (field-put! C8bOmVerbSpec cap2 out 0 cap2)
+      (return 0))
+
+    ;; Helper: writes C8bOmVerbSpec parameter byte arrays.
+    (def- om_spec_params ((out (slice u8 mut)) (np1 i64) (np2 i64) (a0 i64) (a1 i64) (b0 i64)) -> i64
+      (let* ((c0 i64 (if (< np1 8) np1 8))
+             (_r0 i64 (call-leaf ao_put_bytes out 12 c0 a0))
+             (_r1 i64 (if (> np1 8) (call-leaf ao_put_bytes out 20 (- np1 8) a1) 0))
+             (_r2 i64 (if (> np2 0) (call-leaf ao_put_bytes out 24 np2 b0) 0)))
+        (return (+ _r0 (+ _r1 _r2)))))
+
+    ;; Classifies all 15 OMNI_* verbs with total token count ntoks:
+    ;; 0 = not OMNI_*; -1 = unknown OMNI_* (ERR_PARSE); -2 = wrong arity (ERR_PARSE);
+    ;; 100=PREPARE, 101=WAV_LOAD, 102=MEL_FILTERS, 103=LOAD_MOE_LAYER_W4, 104=LOAD_W4;
+    ;; 1..10 = kernel-launch verb (with 32-byte C8bOmVerbSpec written to out_spec).
+    (def c8b_om_classify_verb ((verb (slice u8)) (ntoks i64) (out_spec (slice u8 mut))) -> i64
+      (let ((n i64 (len verb)))
+        (if (or (< n 5) (< (len out_spec) 32)) (return 0))
+        ;; Prefix "OMNI_" (79,77,78,73,95)
+        (if (or (!= (at verb 0) 79) (!= (at verb 1) 77) (!= (at verb 2) 78)
+                (!= (at verb 3) 73) (!= (at verb 4) 95))
+          (return 0))
+        ;; OMNI_LOAD_W4 (variable arity: ntoks in [7..14])
+        (if (!= (call-leaf ao_eq verb 5 12 14732765467594572 0 0) 0)
+          (return (if (and (>= ntoks 7) (<= ntoks 14)) 104 -2)))
+        (let ((na i64 (- ntoks 3)))
+          (if (!= (call-leaf ao_eq verb 5 12 19512213866107472 0 0) 0) (return (if (= na 0) 100 -2)))
+          (if (!= (call-leaf ao_eq verb 5 13 4918299457500889431 0 0) 0) (return (if (= na 2) 101 -2)))
+          (if (!= (call-leaf ao_eq verb 5 16 6074310564011328845 5460549 0) 0) (return (if (= na 5) 102 -2)))
+          (if (!= (call-leaf ao_eq verb 5 22 4994295583339532108 6295841261890915423 52) 0) (return (if (= na 10) 103 -2)))
+          (let ((vid i64 0) (need i64 0) (op i64 0) (nsl i64 0) (ni i64 0) (fn1 i64 0) (bx1 i64 8)
+                (gym i64 0) (np1 i64 0) (np2 i64 0) (fn2 i64 0) (bx2 i64 0) (cap1 i64 0) (cap2 i64 0)
+                (a0 i64 0) (a1 i64 0) (b0 i64 0))
+            (if (!= (call-leaf ao_eq verb 5 8 4998477 0 0) 0)
+              (progn (set! vid 1) (set! need 7) (set! op 1) (set! nsl 4) (set! ni 3) (set! fn1 0) (set! bx1 8) (set! gym 0)
+                     (set! np1 6) (set! np2 3) (set! fn2 1) (set! bx2 10) (set! cap1 3) (set! cap2 34)
+                     (set! a0 13241417796096) (set! b0 201730)))
+            (if (!= (call-leaf ao_eq verb 5 16 5711513546572191041 3233358 0) 0)
+              (progn (set! vid 2) (set! need 8) (set! op 2) (set! nsl 4) (set! ni 4) (set! fn1 2) (set! bx1 7) (set! gym 0)
+                     (set! np1 11) (set! cap1 4) (set! a0 216736917680228864) (set! a1 857621)))
+            (if (!= (call-leaf ao_eq verb 5 14 6007604331249028425 50 0) 0)
+              (progn (set! vid 3) (set! need 7) (set! op 3) (set! nsl 2) (set! ni 5) (set! fn1 3) (set! bx1 8) (set! gym 0)
+                     (set! np1 8) (set! cap1 2) (set! a0 1014739337311092992)))
+            (if (!= (call-leaf ao_eq verb 5 12 19777325084263750 0 0) 0)
+              (progn (set! vid 4) (set! need 6) (set! op 4) (set! nsl 2) (set! ni 4) (set! fn1 4) (set! bx1 8) (set! gym 0)
+                     (set! np1 5) (set! cap1 2) (set! a0 56036622592)))
+            (if (!= (call-leaf ao_eq verb 5 14 5715172721269429569 83 0) 0)
+              (progn (set! vid 5) (set! need 4) (set! op 5) (set! nsl 1) (set! ni 3) (set! fn1 5) (set! bx1 8) (set! gym 0)
+                     (set! np1 5) (set! cap1 1) (set! a0 129051068928)))
+            (if (!= (call-leaf ao_eq verb 5 13 5644228872750647639 0 0) 0)
+              (progn (set! vid 6) (set! need 8) (set! op 6) (set! nsl 4) (set! ni 4) (set! fn1 6) (set! bx1 7) (set! gym 1)
+                     (set! np1 8) (set! cap1 4) (set! a0 2165400232974745856)))
+            (if (!= (call-leaf ao_eq verb 5 14 6147222482878549837 80 0) 0)
+              (progn (set! vid 7) (set! need 6) (set! op 8) (set! nsl 3) (set! ni 3) (set! fn1 7) (set! bx1 8) (set! gym 2)
+                     (set! np1 5) (set! cap1 3) (set! a0 47580315904)))
+            (if (!= (call-leaf ao_eq verb 5 14 5142886849345572685 85 0) 0)
+              (progn (set! vid 8) (set! need 11) (set! op 9) (set! nsl 6) (set! ni 5) (set! fn1 8) (set! bx1 7) (set! gym 1)
+                     (set! np1 10) (set! cap1 6) (set! a0 867792867987423488) (set! a1 5134)))
+            (if (!= (call-leaf ao_eq verb 5 16 4926714067231788877 5134159 0) 0)
+              (progn (set! vid 9) (set! need 13) (set! op 10) (set! nsl 8) (set! ni 5) (set! fn1 9) (set! bx1 7) (set! gym 1)
+                     (set! np1 10) (set! np2 4) (set! fn2 10) (set! bx2 8) (set! cap1 7) (set! cap2 98)
+                     (set! a0 794327899065942272) (set! a1 5132) (set! b0 235603718)))
+            (if (!= (call-leaf ao_eq verb 5 12 23449629682321750 0 0) 0)
+              (progn (set! vid 10) (set! need 7) (set! op 11) (set! nsl 2) (set! ni 5) (set! fn1 11) (set! bx1 8) (set! gym 0)
+                     (set! np1 7) (set! cap1 2) (set! a0 3954995049922816)))
+            (if (= vid 0) (return -1))
+            (if (!= na need) (return -2))
+            (let* ((_r0 i64 (call-leaf om_spec_hdr out_spec op nsl ni fn1 bx1 gym np1 np2 fn2 bx2 cap1 cap2))
+                   (_r1 i64 (call-leaf om_spec_params out_spec np1 np2 a0 a1 b0)))
+              (return vid))))))))
+
+;; Omni MoE expert and W4 tensor validation and planning leaves.
+(def xa-c8b-om-tensor-src ()
+  '(
+    ;; Validates one MoE expert's 3 tensors (meta = 3 x 4 x i64 = 96 B: rank, sdt, shape0, shape1)
+    ;; against (uI, uD), and computes expert byte offsets + quant launch counts into out_offs (48 B).
+    ;; words (32 B = 4 x i64) holds (gu_words, dn_words, gu_sc, dn_sc). Returns 0 ok, -1 invalid.
+    (def c8b_om_check_moe_expert ((meta (slice u8)) (ui i64) (ud i64) (e i64)
+                                  (words (slice u8)) (out_offs (slice u8 mut))) -> i64
+      (if (or (< (len meta) 96) (< (len words) 32) (< (len out_offs) 48)
+              (< ui 128) (< ud 128) (< e 0))
+        (return -1))
+      (let* ((r0 i64 (load-u64 meta 0)) (d0 i64 (load-u64 meta 8)) (s00 i64 (load-u64 meta 16)) (s01 i64 (load-u64 meta 24))
+             (r1 i64 (load-u64 meta 32)) (d1 i64 (load-u64 meta 40)) (s10 i64 (load-u64 meta 48)) (s11 i64 (load-u64 meta 56))
+             (r2 i64 (load-u64 meta 64)) (d2 i64 (load-u64 meta 72)) (s20 i64 (load-u64 meta 80)) (s21 i64 (load-u64 meta 88)))
+        (if (or (!= r0 2) (!= r1 2) (!= r2 2) (< d0 0) (< d1 0) (< d2 0)
+                (!= s00 ui) (!= s01 ud) (!= s10 ui) (!= s11 ud) (!= s20 ud) (!= s21 ui))
+          (return -1))
+        ;; ao_mul_ok propagates -1 through the outer scale, so one sign test covers each product and its shift.
+        (let* ((o_gu i64 (call-leaf ao_mul_ok (call-leaf ao_mul_ok e (load-u64 words 0)) 4))
+               (o_dn i64 (call-leaf ao_mul_ok (call-leaf ao_mul_ok e (load-u64 words 8)) 4))
+               (o_sgu i64 (call-leaf ao_mul_ok (call-leaf ao_mul_ok e (load-u64 words 16)) 4))
+               (o_sdn i64 (call-leaf ao_mul_ok (call-leaf ao_mul_ok e (load-u64 words 24)) 4))
+               (n_gu i64 (call-leaf ao_mul_ok (call-leaf ao_mul_ok ui (shr ud 7)) 32))
+               (n_dn i64 (call-leaf ao_mul_ok (call-leaf ao_mul_ok ud (shr ui 7)) 32)))
+          (if (or (< o_gu 0) (< o_dn 0) (< o_sgu 0) (< o_sdn 0) (< n_gu 0) (< n_dn 0)) (return -1))
+          (put-u64! out_offs 0 o_gu)
+          (put-u64! out_offs 8 o_sgu)
+          (put-u64! out_offs 16 o_dn)
+          (put-u64! out_offs 24 o_sdn)
+          (put-u64! out_offs 32 n_gu)
+          (put-u64! out_offs 40 n_dn)
+          (return 0))))
+
+    ;; Validates 1..8 OMNI_LOAD_W4 tensors (meta rows = 5 x i64: rank, sdt, shape0, shape1, bytes) in order.
+    ;; Writes (N, K, max_bytes) to out (24 B). Returns 0 ok, or -1 on invalid tensor / row overflow.
+    (def c8b_om_plan_w4_tensors ((meta (slice u8)) (nnames i64) (out (slice u8 mut))) -> i64
+      (if (or (< nnames 1) (> nnames 8) (< (len meta) (* nnames 40)) (< (len out) 24)) (return -1))
+      (let ((kv i64 0) (nv i64 0) (max_b i64 0) (i i64 0))
+        (while (< i nnames)
+          (let* ((base i64 (* i 40))
+                 (rk i64 (load-u64 meta base))
+                 (sdt i64 (load-u64 meta (+ base 8)))
+                 (s0 i64 (load-u64 meta (+ base 16)))
+                 (s1 i64 (load-u64 meta (+ base 24)))
+                 (nb i64 (load-u64 meta (+ base 32))))
+            (if (or (!= rk 2) (< sdt 0) (= s0 0) (and (> i 0) (!= s1 kv))) (return -1))
+            (set! kv s1)
+            (let ((next_n i64 (+ nv s0)))
+              (if (u< next_n nv) (return -1))
+              (set! nv next_n))
+            (if (u> nb max_b) (set! max_b nb)))
+          (set! i (+ i 1)))
+        (put-u64! out 0 nv)
+        (put-u64! out 8 kv)
+        (put-u64! out 16 max_b)
+        (return 0)))))
+
+;; Omni-Talker public leaves: 13-verb classification + param binding spec and float range checks.
+(def xa-c8b-ot-src ()
+  '(
+    ;; Validates IEEE-754 f32 range predicates per OT f_mode:
+    ;; 0=none, 1=(f0>0 && f1>0), 2=(f0>0), 3=(0<f0<=1 && f1>=0 && f2>0). Returns 1 ok, 0 invalid.
+    (def c8b_ot_check_floats ((f_mode i64) (f0_bits i64) (f1_bits i64) (f2_bits i64)) -> i64
+      (if (= f_mode 0) (return 1))
+      (let* ((u0 i64 (bit-and f0_bits 4294967295))
+             (u1 i64 (bit-and f1_bits 4294967295))
+             (u2 i64 (bit-and f2_bits 4294967295))
+             (p0 i64 (if (and (= (bit-and u0 2147483648) 0)
+                              (!= (bit-and u0 2139095040) 2139095040)
+                              (!= (bit-and u0 2147483647) 0))
+                       1 0))
+             (p1 i64 (if (and (= (bit-and u1 2147483648) 0)
+                              (!= (bit-and u1 2139095040) 2139095040)
+                              (!= (bit-and u1 2147483647) 0))
+                       1 0))
+             (p2 i64 (if (and (= (bit-and u2 2147483648) 0)
+                              (!= (bit-and u2 2139095040) 2139095040)
+                              (!= (bit-and u2 2147483647) 0))
+                       1 0)))
+        (if (= f_mode 1) (return (if (and (!= p0 0) (!= p1 0)) 1 0)))
+        (if (= f_mode 2) (return p0))
+        (if (= f_mode 3)
+          (let* ((f0_le1 i64 (if (and (!= p0 0) (<= u0 1065353216)) 1 0))
+                 (f1_nn i64 (if (and (!= (bit-and u1 2139095040) 2139095040)
+                                     (or (= (bit-and u1 2147483648) 0) (= (bit-and u1 2147483647) 0)))
+                              1 0)))
+            (return (if (and (!= f0_le1 0) (!= f1_nn 0) (!= p2 0)) 1 0))))
+        (return 0)))
+
+    ;; Helper: writes 64-byte C8bOtVerbSpec header fields.
+    (def- ot_spec_hdr ((out (slice u8 mut)) (op i64) (nsl i64) (ni i64) (u64t i64) (u64d i64)
+                       (nf i64) (fm i64) (np i64) (nd i64)) -> i64
+      (let ((k i64 0))
+        (while (< k 64) (put-u64! out k 0) (set! k (+ k 8))))
+      (field-put! C8bOtVerbSpec op out 0 op)
+      (field-put! C8bOtVerbSpec fn_id out 0 op)
+      (field-put! C8bOtVerbSpec n_slots out 0 nsl)
+      (field-put! C8bOtVerbSpec n_ints out 0 ni)
+      (field-put! C8bOtVerbSpec u64_tok out 0 u64t)
+      (field-put! C8bOtVerbSpec u64_di out 0 u64d)
+      (field-put! C8bOtVerbSpec n_f32 out 0 nf)
+      (field-put! C8bOtVerbSpec f_mode out 0 fm)
+      (field-put! C8bOtVerbSpec n_params out 0 np)
+      (field-put! C8bOtVerbSpec nd_plan out 0 nd)
+      (return 0))
+
+    ;; Helper: writes C8bOtVerbSpec token index arrays (slot_tok, int_tok, int_di, f32_tok).
+    (def- ot_spec_toks ((out (slice u8 mut)) (nsl i64) (ni i64) (nf i64)
+                        (sl0 i64) (sl1 i64) (it0 i64) (it1 i64) (id0 i64) (id1 i64) (ft i64)) -> i64
+      (let* ((s0c i64 (if (< nsl 8) nsl 8))
+             (i0c i64 (if (< ni 8) ni 8))
+             (_r0 i64 (call-leaf ao_put_bytes out 10 s0c sl0))
+             (_r1 i64 (if (> nsl 8) (call-leaf ao_put_bytes out 18 (- nsl 8) sl1) 0))
+             (_r2 i64 (call-leaf ao_put_bytes out 21 i0c it0))
+             (_r3 i64 (if (> ni 8) (call-leaf ao_put_bytes out 29 (- ni 8) it1) 0))
+             (_r4 i64 (call-leaf ao_put_bytes out 30 i0c id0))
+             (_r5 i64 (if (> ni 8) (call-leaf ao_put_bytes out 38 (- ni 8) id1) 0))
+             (_r6 i64 (if (> nf 0) (call-leaf ao_put_bytes out 39 nf ft) 0)))
+        (return (+ _r0 (+ _r1 (+ _r2 (+ _r3 (+ _r4 (+ _r5 _r6)))))))))
+
+    ;; Helper: writes C8bOtVerbSpec parameter code array (p_code at offset 42..58).
+    (def- ot_spec_pcode ((out (slice u8 mut)) (np i64) (pc0 i64) (pc1 i64) (pc2 i64)) -> i64
+      (let* ((p0c i64 (if (< np 8) np 8))
+             (p1c i64 (if (> np 8) (if (< (- np 8) 8) (- np 8) 8) 0))
+             (_r0 i64 (call-leaf ao_put_bytes out 42 p0c pc0))
+             (_r1 i64 (if (> p1c 0) (call-leaf ao_put_bytes out 50 p1c pc1) 0))
+             (_r2 i64 (if (> np 16) (call-leaf ao_put_bytes out 58 (- np 16) pc2) 0)))
+        (return (+ _r0 (+ _r1 _r2)))))
+
+    ;; Classifies all 13 OT_* verbs with na = ntoks - 3:
+    ;; 0 = not OT_* or unknown; -1 = wrong arity (ERR_PARSE); 100 = OT_PREPARE;
+    ;; 1..12 = matched OT kernel op (op = ret - 1), writing 64-byte C8bOtVerbSpec to out_spec.
+    (def c8b_ot_classify_verb ((verb (slice u8)) (na i64) (out_spec (slice u8 mut))) -> i64
+      (let ((n i64 (len verb)))
+        (if (or (< n 4) (< (len out_spec) 64)) (return 0))
+        ;; Prefix "OT_" (79,84,95)
+        (if (or (!= (at verb 0) 79) (!= (at verb 1) 84) (!= (at verb 2) 95)) (return 0))
+        (if (!= (call-leaf ao_eq verb 3 10 19512213866107472 0 0) 0) (return (if (= na 0) 100 -1)))
+        (let ((op i64 -1) (need i64 0) (nsl i64 0) (ni i64 0) (u64t i64 255) (u64d i64 0)
+              (nf i64 0) (fm i64 0) (np i64 0) (nd i64 0)
+              (sl0 i64 0) (sl1 i64 0) (it0 i64 0) (it1 i64 0) (id0 i64 0) (id1 i64 0)
+              (ft i64 0) (pc0 i64 0) (pc1 i64 0) (pc2 i64 0))
+          ;; 0: OT_ATTN_DEC
+          (if (!= (call-leaf ao_eq verb 3 11 4847355750060938305 0 0) 0)
+            (progn (set! op 0) (set! need 17) (set! nsl 11) (set! ni 4) (set! nf 2) (set! fm 1) (set! np 17) (set! nd 4)
+                   (set! sl0 506097522914230528) (set! sl1 1050888) (set! it0 218893066) (set! id0 50462976)
+                   (set! ft 3854) (set! pc0 506097522914230528) (set! pc1 3110323876263102728) (set! pc2 10)))
+          ;; 1: OT_MOE_ROUTE
+          (if (!= (call-leaf ao_eq verb 3 12 6076850487410642765 69 0) 0)
+            (progn (set! op 1) (set! need 12) (set! nsl 8) (set! ni 3) (set! nf 1) (set! fm 2) (set! np 12) (set! nd 3)
+                   (set! sl0 795458214199165184) (set! it0 394500) (set! id0 131328) (set! ft 7)
+                   (set! pc0 3032634574774599936) (set! pc1 117835012)))
+          ;; 2: OT_MOE_DEC_GU
+          (if (!= (call-leaf ao_eq verb 3 13 6864406417001238349 21831 0) 0)
+            (progn (set! op 2) (set! need 11) (set! nsl 6) (set! ni 5) (set! np 11) (set! nd 5)
+                   (set! sl0 11012346609920) (set! it0 38789383685) (set! id0 17230332160)
+                   (set! pc0 1591200050808226048) (set! pc1 333847)))
+          ;; 3: OT_MOE_DEC_DOWN
+          (if (!= (call-leaf ao_eq verb 3 15 6864406417001238349 1314344772 0) 0)
+            (progn (set! op 3) (set! need 13) (set! nsl 8) (set! ni 5) (set! np 13) (set! nd 5)
+                   (set! sl0 866385493103870208) (set! it0 47413004295) (set! id0 17230332160)
+                   (set! pc0 1442846245407293696) (set! pc1 30468937237)))
+          ;; 4: OT_ROUTE_ROWS
+          (if (!= (call-leaf ao_eq verb 3 13 5715735628458839890 21335 0) 0)
+            (progn (set! op 4) (set! need 8) (set! nsl 4) (set! ni 4) (set! np 8) (set! nd 4)
+                   (set! sl0 100992000) (set! it0 117637633) (set! id0 50462976) (set! pc0 1658171291491177472)))
+          ;; 5: OT_MOE_GU
+          (if (!= (call-leaf ao_eq verb 3 9 93765029416781 0 0) 0)
+            (progn (set! op 5) (set! need 10) (set! nsl 5) (set! ni 5) (set! np 9) (set! nd 5)
+                   (set! sl0 17230332160) (set! it0 38789383685) (set! id0 17230332160)
+                   (set! pc0 2458999498635084032) (set! pc1 41)))
+          ;; 6: OT_MOE_DOWN
+          (if (!= (call-leaf ao_eq verb 3 11 5645067813006954317 0 0) 0)
+            (progn (set! op 6) (set! need 11) (set! nsl 6) (set! ni 5) (set! np 9) (set! nd 5)
+                   (set! sl0 5514788471040) (set! it0 43101193990) (set! id0 17230332160)
+                   (set! pc0 2314574248280195328) (set! pc1 41)))
+          ;; 7: OT_MOE_COMBINE
+          (if (!= (call-leaf ao_eq verb 3 14 4777561930489745229 4542025 0) 0)
+            (progn (set! op 7) (set! need 8) (set! nsl 5) (set! ni 3) (set! np 7) (set! nd 3)
+                   (set! sl0 17230332160) (set! it0 460293) (set! id0 131328) (set! pc0 6215556462149888)))
+          ;; 8: OT_CP_INPUT
+          (if (!= (call-leaf ao_eq verb 3 11 6076851569375006787 0 0) 0)
+            (progn (set! op 8) (set! need 10) (set! nsl 6) (set! ni 4) (set! np 10) (set! nd 4)
+                   (set! sl0 9921441693952) (set! it0 134677763) (set! id0 50462976)
+                   (set! pc0 1586416071706018048) (set! pc1 1303)))
+          ;; 9: OT_FRAME_EMBED
+          (if (!= (call-leaf ao_eq verb 3 14 5567961265566995014 4474178 0) 0)
+            (progn (set! op 9) (set! need 14) (set! nsl 9) (set! ni 5) (set! np 14) (set! nd 5)
+                   (set! sl0 795175631154512128) (set! sl1 13) (set! it0 51707839490) (set! id0 17230332160)
+                   (set! pc0 1586396357505319168) (set! pc1 8899291186693)))
+          ;; 10: OT_SAMPLE
+          (if (!= (call-leaf ao_eq verb 3 9 76194067071315 0 0) 0)
+            (progn (set! op 10) (set! need 17) (set! nsl 4) (set! ni 9) (set! u64t 5) (set! u64d 2)
+                   (set! nf 3) (set! fm 3) (set! np 16) (set! nd 10)
+                   (set! sl0 269355520) (set! it0 940138551319069185) (set! it1 15)
+                   (set! id0 578437695752306944) (set! id1 9) (set! ft 590851)
+                   (set! pc0 1663561278214706176) (set! pc1 216765530969811992)))
+          ;; 11: OT_C2W_EMBED
+          (if (!= (call-leaf ao_eq verb 3 12 4990636297427563075 68 0) 0)
+            (progn (set! op 11) (set! need 9) (set! nsl 3) (set! ni 6) (set! np 8) (set! nd 6)
+                   (set! sl0 393984) (set! it0 8826241942017) (set! id0 5514788471040)
+                   (set! pc0 1802028184176497664)))
+          (if (< op 0) (return 0))
+          (if (!= na need) (return -1))
+          (let* ((_r0 i64 (call-leaf ot_spec_hdr out_spec op nsl ni u64t u64d nf fm np nd))
+                 (_r1 i64 (call-leaf ot_spec_toks out_spec nsl ni nf sl0 sl1 it0 it1 id0 id1 ft))
+                 (_r2 i64 (call-leaf ot_spec_pcode out_spec np pc0 pc1 pc2)))
+            (return (+ op 1))))))))

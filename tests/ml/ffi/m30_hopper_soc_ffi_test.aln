@@ -160,7 +160,7 @@
              (w2-objs (if w2-ok (keep-non-flags (append (cdr w2r) (append (cdr w4r) (cdr w10r))) nil) nil))
              (c-defs (list "-DALIEN_ML_WITH_HOPPER_SOC" "-DRT_HSOC_HAVE_GENERATED_PTX"
                            "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_W2H_LEAVES"
-                           "-DALIEN_ML_HAVE_W4E_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" (cat "-I" ptx-dir) inc-ml))
+                           "-DALIEN_ML_HAVE_W4E_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES" (cat "-I" ptx-dir) inc-ml))
              (hsoc-cmd (append cc-cmd
                                (append cppf
                                        (append eff-cf

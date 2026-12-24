@@ -2,12 +2,15 @@
 #define ALIEN_ML_RT_CUDA_TTS_H
 
 /* -------------------------------------------------------------------------
- * Qwen3-TTS-12Hz-1.7B-CustomVoice CUDA thin shell (Wave 5 Stream 17)
+ * Qwen3-TTS-12Hz-1.7B-CustomVoice CUDA thin shell (Wave 5 Stream 17 + Wave C8B)
  *
  * Pure-CPU validation, overflow-safe sizing, PCM16 RIFF/WAVE encoding,
- * RoPE BF16 packing, O(N log N) TTS_MEGA role/aliasing verification, and
+ * O(N log N) TTS_MEGA role/aliasing verification, and
  * kernel/grid planning live in freestanding Typed Alien-S
  * (ext/ml/kernels/rt_tts_leaves.aln).
+ * Pure-CPU RoPE f32/BF16 tables, 24k->16k windowed-sinc resample taps,
+ * TTS_MEGA registry/table/spec preparation, and all 35 TTS_* verb schemas +
+ * parameter binding tables live in ext/ml/kernels/rt_c8b_tts_leaves.aln.
  * Pure-Alien PTX overlay (rt_cuda_tts_ptx.h) is emitted by emit_ml_ptx.aln.
  * ------------------------------------------------------------------------- */
 
@@ -16,6 +19,10 @@
 #include <stddef.h>
 #include "rt_common.h"
 #include "rt_path_guard.h"
+
+#if defined(ALIEN_ML_HAVE_GENERATED_PTX) && !defined(ALIEN_ML_HAVE_C8B_LEAVES)
+#error "ext/ml/rt_cuda_tts.h requires -DALIEN_ML_HAVE_C8B_LEAVES and rt_c8b_tts_leaves.o on PTX builds"
+#endif
 
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_tts_ptx.h"
@@ -66,14 +73,40 @@ _Static_assert(sizeof(RtTtsMegaSpecDesc) == 160 && offsetof(RtTtsMegaSpecDesc, m
 #ifndef ALIEN_ML_HAVE_W2F_LEAVES
 #error "rt_cuda_tts.h requires -DALIEN_ML_HAVE_W2F_LEAVES and rt_tts_leaves.o"
 #endif
-extern int64_t tts_as_mad(int64_t a, int64_t b, int64_t c, uint8_t *out, int64_t out_len);
-extern int64_t tts_as_blocks(int64_t n, int64_t per);
-extern int64_t tts_as_slot_overlap(const uint8_t *sa, int64_t sa_len, const uint8_t *sb, int64_t sb_len);
 extern int64_t tts_as_wav_encode(const uint8_t *pcm, int64_t pcm_len, uint8_t *out, int64_t out_len, int64_t n, int64_t sr);
 extern int64_t tts_as_mega_validate(const uint8_t *sp, int64_t sp_len, const uint8_t *slots, int64_t slots_len,
                                     uint8_t *scratch, int64_t scratch_len);
 extern int64_t tts_as_plan_op(const uint8_t *args, int64_t args_len, const uint8_t *slots, int64_t slots_len,
                               uint8_t *plan, int64_t plan_len);
+
+#ifdef ALIEN_ML_HAVE_C8B_LEAVES
+/* Pinned 64-byte verb descriptor matching C8bTtsVerbSpec in rt_c8b_tts_leaves.aln. */
+typedef struct {
+    uint8_t verb_id, plan_op, n_slots, n_ints, i64_tok, u64_tok, f0_tok, f1_tok;
+    uint8_t f_flags, ar_mode, n_params, pad0;
+    uint8_t slot_tok[11], int_tok[12], p_code[21], pad1[8];
+} C8bTtsVerbSpecDesc;
+
+/* Registry capacities hard-coded in c8b_tts_mega_{table_plan,prep,reg_find}. */
+_Static_assert(RT_TTS_MEGA_MAX == 640 && RT_TTS_MEGA_REGS == 8 && RT_TTS_FN_MEGA == 29 && RT_TTS_FN_COUNT == 30,
+               "TTS_MEGA capacities must match rt_c8b_tts_leaves.aln");
+_Static_assert(sizeof(C8bTtsVerbSpecDesc) == 64 && offsetof(C8bTtsVerbSpecDesc, slot_tok) == 12 &&
+               offsetof(C8bTtsVerbSpecDesc, int_tok) == 23 && offsetof(C8bTtsVerbSpecDesc, p_code) == 35,
+               "C8bTtsVerbSpecDesc must match C8bTtsVerbSpec");
+
+extern int64_t c8b_tts_fill_rope_table(int64_t maxp, int64_t half, int64_t theta_bits, int64_t bf,
+                                       uint8_t *out_c, int64_t clen, uint8_t *out_s, int64_t slen);
+extern int64_t c8b_tts_fill_resample_taps(uint8_t *out, int64_t olen);
+extern int64_t c8b_tts_mega_reg_find(const uint8_t *tabs, int64_t tlen, int64_t live_mask, int64_t tab, int64_t create);
+extern int64_t c8b_tts_mega_table_plan(int64_t na, int64_t off, int64_t tab_numel);
+extern int64_t c8b_tts_mega_prep(const uint8_t *dims, int64_t dlen, const uint8_t *f32s, int64_t flen,
+                                 int64_t reg_n, uint8_t *out_sp, int64_t splen);
+extern int64_t c8b_tts_verb_spec_by_id(int64_t vid, uint8_t *out, int64_t olen);
+extern int64_t c8b_tts_pack_args(const uint8_t *sp, int64_t splen, const uint8_t *iv, int64_t ivlen,
+                                 int64_t i64v, int64_t u64v, int64_t f0_bits, int64_t f1_bits,
+                                 int64_t ds2_pres, uint8_t *ar, int64_t arlen);
+extern int64_t c8b_tts_classify_verb(const uint8_t *verb, int64_t vlen, int64_t na, uint8_t *out_spec, int64_t splen);
+#endif /* ALIEN_ML_HAVE_C8B_LEAVES */
 
 static RtTtsState *rt_tts_state(RtState *st, bool create) {
     RtTtsState *ts = st ? (RtTtsState *)st->tts_state : NULL;
@@ -91,7 +124,7 @@ static int rt_tts_err(char *errcode, const char *code, char *errbuf, size_t errs
 
 #define RT_TTS_BAD(...) rt_tts_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, __VA_ARGS__)
 
-static bool rt_tts_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
+static inline bool rt_tts_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock) {
         rt_tts_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "TTS kernels require a physical CUDA backend"); return false;
     }
@@ -121,9 +154,6 @@ static bool rt_tts_ensure_module(RtState *st, char *errcode, char *errbuf, size_
 }
 
 /* Shared helpers (also consumed by rt_cuda_conv1d_direct.h and rt_cuda_omni_talker.h). */
-static bool rt_tts_mad(int64_t a, int64_t b, int64_t c, int64_t *need) { return tts_as_mad(a, b, c, (uint8_t *)need, 8) != 0; }
-static unsigned rt_tts_blocks(uint64_t n, unsigned per) { return (unsigned)tts_as_blocks((int64_t)n, (int64_t)per); }
-
 static void rt_tts_pack_slot(const RtSlot *s, RtTtsSlotDesc *d) {
     memset(d, 0, sizeof(*d));
     if (!s || !s->is_cuda) return;
@@ -131,18 +161,13 @@ static void rt_tts_pack_slot(const RtSlot *s, RtTtsSlotDesc *d) {
     d->dtype = (int64_t)s->dtype; d->present = 1; d->slot_id = (int64_t)(uintptr_t)s;
 }
 
-static bool rt_tts_slot(RtState *st, const char *tok, RtDtype dt, bool opt, int64_t need, RtTtsArg *o) {
+static inline bool rt_tts_slot(RtState *st, const char *tok, RtDtype dt, bool opt, int64_t need, RtTtsArg *o) {
     uint64_t h = 0; memset(o, 0, sizeof(*o));
     if (!rt_parse_u64(tok, &h)) return false;
     o->h = h; if (h == 0) return opt;
     RtSlot *s = rt_lookup_handle(st, h);
     if (!s || !s->is_cuda || s->dtype != dt || need < 0 || s->numel < need) return false;
     o->s = s; o->p = s->dev_ptr; return true;
-}
-
-static bool rt_tts_overlap(const RtTtsArg *a, const RtTtsArg *b) {
-    RtTtsSlotDesc da, db; rt_tts_pack_slot(a->s, &da); rt_tts_pack_slot(b->s, &db);
-    return tts_as_slot_overlap((const uint8_t *)&da, (int64_t)sizeof(da), (const uint8_t *)&db, (int64_t)sizeof(db)) != 0;
 }
 
 static bool rt_tts_ints(char **a, int n, int *out) {
@@ -165,30 +190,6 @@ static bool rt_tts_raw_slot(RtState *st, const char *tok, RtTtsArg *o, RtTtsSlot
     o->s = s; o->p = s->dev_ptr; rt_tts_pack_slot(s, d); return true;
 }
 
-static bool rt_tts_load_idx(RtState *st, char **a, const int *idx, int n, RtTtsArg *ops, RtTtsSlotDesc *ds) {
-    for (int i = 0; i < n; ++i) if (!rt_tts_raw_slot(st, a[idx[i]], &ops[i], &ds[i])) return false;
-    return true;
-}
-
-static int rt_tts_launch_ops(RtState *st, const RtTtsPlanDesc *pl, void **params,
-                             const RtTtsArg *ops, int nops, char *errcode, char *errbuf, size_t errsz) {
-    uint64_t hs[11];
-    if (nops > 11) return rt_tts_err(errcode, "ERR_INTERNAL", errbuf, errsz, "too many captured operands");
-    for (int i = 0; i < nops; ++i) hs[i] = ops[i].h;
-    if (pl->gx <= 0 || pl->gy <= 0 || pl->gy > 65535) return RT_TTS_BAD("tts kernel %lld: invalid grid", (long long)pl->fn_idx);
-    if (nops > 0 && !rt_cuda_flash_capture_slots(st, hs, nops, errcode, errbuf, errsz)) return -1;
-    RtTtsState *ts = rt_tts_state(st, false);
-    CUresult r = st->cu.cuLaunchKernel(ts->fn[pl->fn_idx], (unsigned)pl->gx, (unsigned)pl->gy, 1u,
-                                       (unsigned)pl->bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS) return rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "tts kernel %s: %d", k_rt_tts_names[pl->fn_idx], (int)r);
-    st->cuda_launches++;
-    return 1;
-}
-
-static void rt_tts_copy_iv(RtTtsArgsDesc *ar, const int *iv, int n) {
-    for (int i = 0; i < n; ++i) ar->d[i] = iv[i];
-}
-
 static bool rt_tts_plan(int64_t op, RtTtsArgsDesc *ar, const RtTtsSlotDesc *ds, int nslots, RtTtsPlanDesc *pl,
                         char *errcode, char *errbuf, size_t errsz) {
     ar->op = op; memset(pl, 0, sizeof(*pl));
@@ -199,51 +200,161 @@ static bool rt_tts_plan(int64_t op, RtTtsArgsDesc *ar, const RtTtsSlotDesc *ds, 
     return true;
 }
 
+/* ----------------------------- persistent frame megakernel (B = 1) ----------------------------- */
+
+typedef struct {
+    int td, tf, tnh, tl, tv, cd, cf, cnh, cl, cv;
+    int max_ctx, max_frames, top_k, eos, sup_lo, sup_hi, min_new, nblk;
+    uint32_t seed;
+    float temp, cp_temp, rep, eps, scale;
+} RtTtsMegaArgs;
+
+static RtTtsMegaReg *rt_tts_mega_reg(RtState *st, uint64_t tab, bool create) {
+    RtTtsState *ts = rt_tts_state(st, create);
+    if (!ts) return NULL;
+#ifdef ALIEN_ML_HAVE_C8B_LEAVES
+    uint64_t tabs[RT_TTS_MEGA_REGS];
+    int64_t live_mask = 0;
+    for (int i = 0; i < RT_TTS_MEGA_REGS; ++i) {
+        tabs[i] = ts->mega[i].tab;
+        if (tabs[i] && rt_lookup_handle(st, tabs[i])) live_mask |= (1LL << i);
+    }
+    int64_t idx = c8b_tts_mega_reg_find((const uint8_t *)tabs, (int64_t)sizeof(tabs), live_mask,
+                                        (int64_t)tab, create ? 1 : 0);
+    if (idx < 0) return NULL;
+    if (idx < RT_TTS_MEGA_REGS) return &ts->mega[idx];
+    RtTtsMegaReg *fe = &ts->mega[idx - RT_TTS_MEGA_REGS];
+    memset(fe, 0, sizeof(*fe));
+    fe->tab = tab;
+    return fe;
+#else
+    (void)tab;
+    return NULL;
+#endif
+}
+
+static inline int rt_tts_mega(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
+    RtTtsMegaArgs A;
+    int d[13];
+    uint64_t th = 0, seed = 0;
+    memset(&A, 0, sizeof(A));
+    if (!rt_parse_u64(a[0], &th) || !rt_tts_ints(a + 1, 13, d) || !rt_parse_u64(a[14], &seed) ||
+        !rt_tts_f32(a[15], &A.temp) || !rt_tts_f32(a[16], &A.cp_temp) || !rt_tts_f32(a[17], &A.rep) ||
+        !rt_parse_int(a[18], &A.eos) || !rt_parse_int(a[19], &A.sup_lo) || !rt_parse_int(a[20], &A.sup_hi) ||
+        !rt_parse_int(a[21], &A.min_new) || !rt_tts_f32(a[22], &A.eps) || !rt_tts_f32(a[23], &A.scale))
+        return RT_TTS_BAD("TTS_MEGA: parse error");
+    A.td = d[0];
+    A.tf = d[1];
+    A.tnh = d[2];
+    A.tl = d[3];
+    A.tv = d[4];
+    A.cd = d[5];
+    A.cf = d[6];
+    A.cnh = d[7];
+    A.cl = d[8];
+    A.cv = d[9];
+    A.max_ctx = d[10];
+    A.max_frames = d[11];
+    A.top_k = d[12];
+    A.seed = (uint32_t)seed;
+    RtTtsMegaReg *r = rt_tts_mega_reg(st, th, false);
+    if (!r) return RT_TTS_BAD("TTS_MEGA: bad table");
+#ifndef ALIEN_ML_HAVE_C8B_LEAVES
+    return rt_tts_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "TTS_MEGA requires -DALIEN_ML_HAVE_C8B_LEAVES");
+#else
+    int64_t dims18[18] = {
+        A.td, A.tf, A.tnh, A.tl, A.tv, A.cd, A.cf, A.cnh, A.cl, A.cv,
+        A.max_ctx, A.max_frames, A.top_k, A.eos, A.sup_lo, A.sup_hi, A.min_new, (int64_t)seed
+    };
+    float fv[5] = {A.temp, A.cp_temp, A.rep, A.eps, A.scale};
+    RtTtsMegaSpecDesc sp = {0};
+    int64_t total64 = c8b_tts_mega_prep((const uint8_t *)dims18, (int64_t)sizeof(dims18),
+                                        (const uint8_t *)fv, (int64_t)sizeof(fv), r->n,
+                                        (uint8_t *)&sp, (int64_t)sizeof(sp));
+    if (total64 < 44) return RT_TTS_BAD("TTS_MEGA: bad table");
+    int total = (int)total64;
+    RtTtsSlotDesc ds[RT_TTS_MEGA_MAX + 1];
+    uint8_t scratch[RT_TTS_MEGA_MAX * 24];
+    for (int i = 0; i < total; ++i) {
+        rt_tts_pack_slot(rt_lookup_handle(st, r->h[i]), &ds[i]);
+        ds[i].slot_id = (int64_t)(uint64_t)r->p[i];
+    }
+    RtSlot *tab_s = rt_lookup_handle(st, th);
+    rt_tts_pack_slot(tab_s, &ds[total]);
+    if (tts_as_mega_validate((const uint8_t *)&sp, (int64_t)sizeof(sp), (const uint8_t *)ds,
+                             (int64_t)((size_t)(total + 1) * sizeof(RtTtsSlotDesc)),
+                             scratch, (int64_t)sizeof(scratch)) != 0)
+        return RT_TTS_BAD("TTS_MEGA: invalid dims, entry, or aliasing");
+    int nsm = 0;
+    if (st->cu.cuDeviceGetAttribute(&nsm, 16, st->cu.dev) != CUDA_SUCCESS || nsm < 1 || nsm > 1024)
+        return rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "TTS_MEGA: SM count query failed");
+    A.nblk = nsm;
+    uint64_t hs[11];
+    int c = 0;
+    hs[c++] = th;
+    for (int k = 0; k < total; ++k) {
+        hs[c++] = r->h[k];
+        if (c == 11) {
+            if (!rt_cuda_flash_capture_slots(st, hs, c, errcode, errbuf, errsz)) return -1;
+            c = 0;
+        }
+    }
+    if (c > 0 && !rt_cuda_flash_capture_slots(st, hs, c, errcode, errbuf, errsz)) return -1;
+    CUdeviceptr tab_p = tab_s->dev_ptr;
+    void *params[] = {&tab_p, &A};
+    RtTtsState *ts = rt_tts_state(st, false);
+    CUresult cr = st->cu.cuLaunchKernel(ts->fn[RT_TTS_FN_MEGA], (unsigned)nsm, 1u, 1u, 512u, 1u, 1u, 0u,
+                                        st->cu.stream, params, NULL);
+    if (cr != CUDA_SUCCESS) return rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "tts_frame_mega: %d", (int)cr);
+    st->cuda_launches++;
+    return 1;
+#endif
+}
+
+#ifdef ALIEN_ML_HAVE_C8B_LEAVES
 /* ----------------------------- host-side verbs ----------------------------- */
 
 static int rt_tts_rope_table(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    int maxp = 0, half = 0; float theta = 0.0f; bool bf = strcmp(a[5], "bf16") == 0;
-    RtTtsArg ops[2]; RtTtsSlotDesc ds[2]; RtTtsArgsDesc ar = {0}; RtTtsPlanDesc pl;
+    int maxp = 0, half = 0;
+    float theta = 0.0f;
+    bool bf = strcmp(a[5], "bf16") == 0;
+    RtTtsArg ops[2];
+    RtTtsSlotDesc ds[2];
+    RtTtsArgsDesc ar = {0};
+    RtTtsPlanDesc pl;
     if (st->cu.is_capturing) return rt_tts_err(errcode, "ERR_CAPTURE", errbuf, errsz, "TTS_ROPE_TABLE outside capture");
     if (!rt_parse_int(a[2], &maxp) || !rt_parse_int(a[3], &half) || !rt_tts_f32(a[4], &theta) ||
         theta <= 1.0f || (!bf && strcmp(a[5], "f32") != 0) ||
         !rt_tts_raw_slot(st, a[0], &ops[0], &ds[0]) || !rt_tts_raw_slot(st, a[1], &ops[1], &ds[1]))
         return RT_TTS_BAD("TTS_ROPE_TABLE: bad args");
-    ar.d[0] = maxp; ar.d[1] = half; ar.d[2] = bf ? 1 : 0;
+    ar.d[0] = maxp;
+    ar.d[1] = half;
+    ar.d[2] = bf ? 1 : 0;
     if (!rt_tts_plan(2, &ar, ds, 2, &pl, errcode, errbuf, errsz)) return -1;
-    size_t n = (size_t)pl.aux0, esz = bf ? 2u : 4u;
-    float *fc = (float *)malloc(n * 4u), *fs = (float *)malloc(n * 4u), inv[256];
-    uint8_t *hc = bf ? (uint8_t *)malloc(n * 2u) : NULL, *hsn = bf ? (uint8_t *)malloc(n * 2u) : NULL;
-    if (!fc || !fs || (bf && (!hc || !hsn))) {
-        free(fc); free(fs); free(hc); free(hsn); return rt_tts_err(errcode, "ERR_OOM", errbuf, errsz, "TTS_ROPE_TABLE alloc");
+    size_t nb = (size_t)pl.aux0 * (bf ? 2u : 4u);
+    uint8_t *bc = (uint8_t *)malloc(nb), *bs = (uint8_t *)malloc(nb);
+    if (!bc || !bs) {
+        free(bc);
+        free(bs);
+        return rt_tts_err(errcode, "ERR_OOM", errbuf, errsz, "TTS_ROPE_TABLE alloc");
     }
-    for (int f = 0; f < half; ++f) inv[f] = (float)(1.0 / pow((double)theta, (double)(2 * f) / (double)(2 * half)));
-    for (size_t i = 0; i < n; ++i) {
-        float ang = inv[i % (size_t)half] * (float)(i / (size_t)half);
-        fc[i] = (float)cos((double)ang); fs[i] = (float)sin((double)ang);
-    }
-    int64_t ok = bf ? (cmn_as_f32_to_lowp_buf((const uint8_t *)fc, (int64_t)(n * 4u), hc, (int64_t)(n * 2u), (int64_t)n, 1) |
-                       cmn_as_f32_to_lowp_buf((const uint8_t *)fs, (int64_t)(n * 4u), hsn, (int64_t)(n * 2u), (int64_t)n, 1)) : 0;
-    CUresult r = (ok == 0) ? st->cu.cuMemcpyHtoD_v2(ops[0].p, bf ? (const void *)hc : (const void *)fc, n * esz) : (CUresult)1;
-    if (r == CUDA_SUCCESS) r = st->cu.cuMemcpyHtoD_v2(ops[1].p, bf ? (const void *)hsn : (const void *)fs, n * esz);
-    free(fc); free(fs); free(hc); free(hsn);
+    uint32_t tb = 0;
+    memcpy(&tb, &theta, 4);
+    int64_t ok = c8b_tts_fill_rope_table(maxp, half, (int64_t)tb, bf ? 1 : 0, bc, (int64_t)nb, bs, (int64_t)nb);
+    CUresult r = (ok == 0) ? st->cu.cuMemcpyHtoD_v2(ops[0].p, bc, nb) : (CUresult)1;
+    if (r == CUDA_SUCCESS) r = st->cu.cuMemcpyHtoD_v2(ops[1].p, bs, nb);
+    free(bc);
+    free(bs);
     return (r == CUDA_SUCCESS) ? 1 : rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "rope upload failed");
 }
 
 static int rt_tts_resample_taps(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.is_capturing) return rt_tts_err(errcode, "ERR_CAPTURE", errbuf, errsz, "TTS_RESAMPLE_TAPS outside capture");
-    RtTtsArg h; if (!rt_tts_slot(st, a[0], DT_F32, false, 128, &h)) return RT_TTS_BAD("TTS_RESAMPLE_TAPS expects f32[128]");
-    float taps[128]; const double pi = 3.14159265358979323846, fc = 7600.0 / 24000.0;
-    for (int ph = 0; ph < 2; ++ph) {
-        double sum = 0.0, tmp[64];
-        for (int i = 0; i < 64; ++i) {
-            double dt = 0.5 * ph + 31.0 - (double)i, arg = 2.0 * pi * fc * dt;
-            double sinc = dt == 0.0 ? 1.0 : sin(arg) / arg;
-            double win = fabs(dt) >= 32.0 ? 0.0 : 0.5 + 0.5 * cos(pi * dt / 32.0);
-            tmp[i] = 2.0 * fc * sinc * win; sum += tmp[i];
-        }
-        for (int i = 0; i < 64; ++i) taps[ph * 64 + i] = (float)(tmp[i] / sum);
-    }
+    RtTtsArg h;
+    if (!rt_tts_slot(st, a[0], DT_F32, false, 128, &h)) return RT_TTS_BAD("TTS_RESAMPLE_TAPS expects f32[128]");
+    float taps[128];
+    if (c8b_tts_fill_resample_taps((uint8_t *)taps, (int64_t)sizeof(taps)) != 0)
+        return rt_tts_err(errcode, "ERR_INTERNAL", errbuf, errsz, "taps synth failed");
     CUresult r = st->cu.cuMemcpyHtoD_v2(h.p, taps, sizeof(taps));
     return r == CUDA_SUCCESS ? 1 : rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "taps upload failed");
 }
@@ -285,86 +396,108 @@ static int rt_tts_wav_save(RtState *st, char **a, char *errcode, char *errbuf, s
     return 1;
 }
 
-/* ----------------------------- persistent frame megakernel (B = 1) ----------------------------- */
-
-typedef struct {
-    int td, tf, tnh, tl, tv, cd, cf, cnh, cl, cv;
-    int max_ctx, max_frames, top_k, eos, sup_lo, sup_hi, min_new, nblk;
-    uint32_t seed;
-    float temp, cp_temp, rep, eps, scale;
-} RtTtsMegaArgs;
-
-static RtTtsMegaReg *rt_tts_mega_reg(RtState *st, uint64_t tab, bool create) {
-    RtTtsState *ts = rt_tts_state(st, create);
-    if (!ts) return NULL;
-    RtTtsMegaReg *free_e = NULL;
-    for (int i = 0; i < RT_TTS_MEGA_REGS; ++i) {
-        RtTtsMegaReg *r = &ts->mega[i];
-        if (r->tab == tab && rt_lookup_handle(st, tab)) return r;
-        if (!free_e && (r->tab == 0 || !rt_lookup_handle(st, r->tab))) free_e = r;
-    }
-    if (!create || !free_e) return NULL;
-    memset(free_e, 0, sizeof(*free_e)); free_e->tab = tab; return free_e;
-}
-
 static int rt_tts_mega_table(RtState *st, char **a, int na, char *errcode, char *errbuf, size_t errsz) {
-    int off = 0, nh = na - 2; uint64_t th = 0; RtTtsArg tab;
+    int off = 0;
+    uint64_t th = 0;
+    RtTtsArg tab;
     if (st->cu.is_capturing) return rt_tts_err(errcode, "ERR_CAPTURE", errbuf, errsz, "TTS_MEGA_TABLE outside capture");
-    if (!rt_parse_u64(a[0], &th) || !rt_parse_int(a[1], &off) || nh < 1 || off < 0 || (int64_t)off + nh > RT_TTS_MEGA_MAX ||
-        !rt_tts_slot(st, a[0], DT_U64, false, (int64_t)off + nh, &tab)) return RT_TTS_BAD("TTS_MEGA_TABLE: bad table/args");
+    if (!rt_parse_u64(a[0], &th) || !rt_parse_int(a[1], &off) || !rt_tts_slot(st, a[0], DT_U64, false, 1, &tab))
+        return RT_TTS_BAD("TTS_MEGA_TABLE: bad table/args");
+    int64_t nh64 = c8b_tts_mega_table_plan(na, off, tab.s->numel);
+    if (nh64 < 1) return RT_TTS_BAD("TTS_MEGA_TABLE: bad table/args");
+    int nh = (int)nh64;
     RtTtsMegaReg *r = rt_tts_mega_reg(st, th, true);
     if (!r) return rt_tts_err(errcode, "ERR_OOM", errbuf, errsz, "TTS_MEGA_TABLE: registry full");
     uint64_t ptrs[RT_TTS_MEGA_MAX];
     for (int i = 0; i < nh; ++i) {
-        uint64_t h = 0; RtSlot *s = NULL;
+        uint64_t h = 0;
+        RtSlot *s = NULL;
         if (!rt_parse_u64(a[2 + i], &h) || h == th || !(s = rt_lookup_handle(st, h)) || !s->is_cuda)
             return RT_TTS_BAD("TTS_MEGA_TABLE: entry %d invalid", off + i);
-        r->h[off + i] = h; r->p[off + i] = s->dev_ptr; ptrs[i] = (uint64_t)s->dev_ptr;
+        r->h[off + i] = h;
+        r->p[off + i] = s->dev_ptr;
+        ptrs[i] = (uint64_t)s->dev_ptr;
     }
     if (off + nh > r->n) r->n = off + nh;
     CUresult cr = st->cu.cuMemcpyHtoD_v2(tab.p + (CUdeviceptr)((uint64_t)(uint32_t)off * 8u), ptrs, (size_t)nh * 8u);
     return cr == CUDA_SUCCESS ? 1 : rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "TTS_MEGA_TABLE upload: %d", (int)cr);
 }
 
-static int rt_tts_mega(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtTtsMegaArgs A; int d[13]; uint64_t th = 0, seed = 0; memset(&A, 0, sizeof(A));
-    if (!rt_parse_u64(a[0], &th) || !rt_tts_ints(a + 1, 13, d) || !rt_parse_u64(a[14], &seed) ||
-        !rt_tts_f32(a[15], &A.temp) || !rt_tts_f32(a[16], &A.cp_temp) || !rt_tts_f32(a[17], &A.rep) ||
-        !rt_parse_int(a[18], &A.eos) || !rt_parse_int(a[19], &A.sup_lo) || !rt_parse_int(a[20], &A.sup_hi) ||
-        !rt_parse_int(a[21], &A.min_new) || !rt_tts_f32(a[22], &A.eps) || !rt_tts_f32(a[23], &A.scale))
-        return RT_TTS_BAD("TTS_MEGA: parse error");
-    A.td = d[0]; A.tf = d[1]; A.tnh = d[2]; A.tl = d[3]; A.tv = d[4]; A.cd = d[5]; A.cf = d[6]; A.cnh = d[7];
-    A.cl = d[8]; A.cv = d[9]; A.max_ctx = d[10]; A.max_frames = d[11]; A.top_k = d[12]; A.seed = (uint32_t)seed;
-    RtTtsMegaReg *r = rt_tts_mega_reg(st, th, false);
-    if (A.tl < 0 || A.cl < 0 || A.tl > RT_TTS_MEGA_MAX || A.cl > RT_TTS_MEGA_MAX) return RT_TTS_BAD("TTS_MEGA: bad table");
-    int64_t total64 = 44LL + 10LL * (int64_t)A.tl + 10LL * (int64_t)A.cl;
-    if (!r || total64 < 44 || total64 > RT_TTS_MEGA_MAX || r->n != (int)total64) return RT_TTS_BAD("TTS_MEGA: bad table");
-    int total = (int)total64;
-    RtTtsMegaSpecDesc sp = {A.td, A.tf, A.tnh, A.tl, A.tv, A.cd, A.cf, A.cnh, A.cl, A.cv,
-                            A.max_ctx, A.max_frames, A.top_k, A.eos, A.sup_lo, A.sup_hi, A.min_new, (int64_t)seed,
-                            (A.temp >= 0.0f && A.cp_temp >= 0.0f && A.rep > 0.0f && A.eps > 0.0f && A.scale > 0.0f) ? 1 : 0, r->n};
-    RtTtsSlotDesc ds[RT_TTS_MEGA_MAX + 1]; uint8_t scratch[RT_TTS_MEGA_MAX * 24];
-    for (int i = 0; i < total; ++i) { rt_tts_pack_slot(rt_lookup_handle(st, r->h[i]), &ds[i]); ds[i].slot_id = (int64_t)(uint64_t)r->p[i]; }
-    RtSlot *tab_s = rt_lookup_handle(st, th); rt_tts_pack_slot(tab_s, &ds[total]);
-    if (tts_as_mega_validate((const uint8_t *)&sp, (int64_t)sizeof(sp), (const uint8_t *)ds,
-                             (int64_t)((size_t)(total + 1) * sizeof(RtTtsSlotDesc)), scratch, (int64_t)sizeof(scratch)) != 0)
-        return RT_TTS_BAD("TTS_MEGA: invalid dims, entry, or aliasing");
-    int nsm = 0;
-    if (st->cu.cuDeviceGetAttribute(&nsm, 16, st->cu.dev) != CUDA_SUCCESS || nsm < 1 || nsm > 1024)
-        return rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "TTS_MEGA: SM count query failed");
-    A.nblk = nsm;
-    uint64_t hs[11]; int c = 0; hs[c++] = th;
-    for (int k = 0; k < total; ++k) {
-        hs[c++] = r->h[k];
-        if (c == 11) { if (!rt_cuda_flash_capture_slots(st, hs, c, errcode, errbuf, errsz)) return -1; c = 0; }
-    }
-    if (c > 0 && !rt_cuda_flash_capture_slots(st, hs, c, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr tab_p = tab_s->dev_ptr; void *params[] = {&tab_p, &A};
+static int rt_tts_launch_ops(RtState *st, const RtTtsPlanDesc *pl, void **params,
+                             const RtTtsArg *ops, int nops, char *errcode, char *errbuf, size_t errsz) {
+    uint64_t hs[11];
+    if (nops > 11) return rt_tts_err(errcode, "ERR_INTERNAL", errbuf, errsz, "too many captured operands");
+    for (int i = 0; i < nops; ++i) hs[i] = ops[i].h;
+    if (pl->gx <= 0 || pl->gy <= 0 || pl->gy > 65535)
+        return RT_TTS_BAD("tts kernel %lld: invalid grid", (long long)pl->fn_idx);
+    if (nops > 0 && !rt_cuda_flash_capture_slots(st, hs, nops, errcode, errbuf, errsz)) return -1;
     RtTtsState *ts = rt_tts_state(st, false);
-    CUresult cr = st->cu.cuLaunchKernel(ts->fn[RT_TTS_FN_MEGA], (unsigned)nsm, 1u, 1u, 512u, 1u, 1u, 0u, st->cu.stream, params, NULL);
-    if (cr != CUDA_SUCCESS) return rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "tts_frame_mega: %d", (int)cr);
-    st->cuda_launches++; return 1;
+    CUresult r = st->cu.cuLaunchKernel(ts->fn[pl->fn_idx], (unsigned)pl->gx, (unsigned)pl->gy, 1u,
+                                       (unsigned)pl->bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS)
+        return rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "tts kernel %s: %d", k_rt_tts_names[pl->fn_idx], (int)r);
+    st->cuda_launches++;
+    return 1;
 }
+
+/* Executes any of the 27 TTS device verbs driven by Alien-S C8bTtsVerbSpecDesc. ds stays zeroed past n_slots:
+ * verbs with fewer than 3 slots still pass ds[2].present to the leaf. */
+static int rt_tts_exec_device(RtState *st, const C8bTtsVerbSpecDesc *sp, char **a, const char *verb,
+                              char *errcode, char *errbuf, size_t errsz) {
+    RtTtsArg ops[11];
+    RtTtsSlotDesc ds[11] = {0};
+    RtTtsArgsDesc ar = {0};
+    RtTtsPlanDesc pl;
+    bool ok = true;
+    int iv[12] = {0}, iv_i64 = 0;
+    int64_t iv64[12] = {0}, i64 = 0;
+    uint64_t u64 = 0;
+    uint32_t u32_sd = 0, f0b = 0, f1b = 0;
+    float f0 = 0.0f, f1 = 0.0f;
+    for (int i = 0; ok && i < sp->n_slots; ++i) ok = rt_tts_raw_slot(st, a[sp->slot_tok[i]], &ops[i], &ds[i]);
+    for (int i = 0; ok && i < sp->n_ints; ++i) {
+        ok = rt_parse_int(a[sp->int_tok[i]], &iv[i]);
+        iv64[i] = iv[i];
+    }
+    if (!ok || (sp->i64_tok != 0xFFu && !rt_parse_i64(a[sp->i64_tok], &i64)) ||
+        (sp->u64_tok != 0xFFu && !rt_parse_u64(a[sp->u64_tok], &u64)) ||
+        (sp->f0_tok != 0xFFu && !rt_tts_f32(a[sp->f0_tok], &f0)) ||
+        (sp->f1_tok != 0xFFu && !rt_tts_f32(a[sp->f1_tok], &f1)))
+        return RT_TTS_BAD("%s: bad slot, integer or float argument", verb);
+    memcpy(&f0b, &f0, 4);
+    memcpy(&f1b, &f1, 4);
+    if (c8b_tts_pack_args((const uint8_t *)sp, (int64_t)sizeof(*sp), (const uint8_t *)iv64, (int64_t)sizeof(iv64),
+                          i64, (int64_t)u64, (int64_t)f0b, (int64_t)f1b, ds[2].present,
+                          (uint8_t *)&ar, (int64_t)sizeof(ar)) != 0)
+        return RT_TTS_BAD("%s: float argument out of range", verb);
+    if (!rt_tts_plan(sp->plan_op, &ar, ds, sp->n_slots, &pl, errcode, errbuf, errsz)) return -1;
+    CUdeviceptr p_off0 = 0, p_off1 = 0;
+    if (sp->i64_tok != 0xFFu) {
+        u64 = (uint64_t)i64;
+        iv_i64 = (int)i64;
+    }
+    u32_sd = (uint32_t)u64;
+    void *params[21];
+    for (int i = 0; i < sp->n_params; ++i) {
+        uint8_t c = sp->p_code[i];
+        if (c < 11u) params[i] = &ops[c].p;
+        else if (c >= 11u && c <= 13u) {
+            p_off0 = ops[c - 11u].p + (CUdeviceptr)pl.off0_bytes;
+            params[i] = &p_off0;
+        } else if (c == 14u) {
+            p_off1 = ops[2].s ? ops[2].p + (CUdeviceptr)pl.off1_bytes : 0;
+            params[i] = &p_off1;
+        }
+        else if (c >= 20u && c < 32u) params[i] = &iv[c - 20u];
+        else if (c == 40u) params[i] = &u64;
+        else if (c == 41u) params[i] = &u32_sd;
+        else if (c == 42u) params[i] = &f0;
+        else if (c == 43u) params[i] = &f1;
+        else params[i] = &iv_i64;
+    }
+    return rt_tts_launch_ops(st, &pl, params, ops, sp->n_slots, errcode, errbuf, errsz);
+}
+#endif /* ALIEN_ML_HAVE_C8B_LEAVES */
 
 /* ----------------------------- unified device & verb dispatch ----------------------------- */
 
@@ -377,244 +510,91 @@ enum {
     RT_TTS_V_COPY_COLS, RT_TTS_V_CAST, RT_TTS_V_MEGA_TABLE, RT_TTS_V_MEGA
 };
 
-static int rt_tts_run_codec(RtState *st, int id, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtTtsArg ops[11]; RtTtsSlotDesc ds[11]; RtTtsArgsDesc ar = {0}; RtTtsPlanDesc pl;
-    int iv[17] = {0}; float f0 = 0.0f; uint64_t u64 = 0; int64_t i64 = 0;
-    switch (id) {
-        case RT_TTS_V_RVQ: {
-            static const int si[4] = {0, 3, 4, 7};
-            if (!rt_parse_int(a[1], &iv[0]) || !rt_parse_int(a[2], &iv[1]) || !rt_parse_int(a[5], &iv[2]) ||
-                !rt_parse_int(a[6], &iv[3]) || !rt_parse_int(a[8], &iv[4]) || !rt_tts_load_idx(st, a, si, 4, ops, ds)) return RT_TTS_BAD("TTS_RVQ");
-            rt_tts_copy_iv(&ar, iv, 5); if (!rt_tts_plan(12, &ar, ds, 4, &pl, errcode, errbuf, errsz)) return -1;
-            CUdeviceptr pc = ops[0].p + (CUdeviceptr)pl.off0_bytes;
-            void *p[] = {&pc, &iv[0], &ops[1].p, &ops[2].p, &iv[2], &iv[3], &ops[3].p}; return rt_tts_launch_ops(st, &pl, p, ops, 4, errcode, errbuf, errsz);
-        }
-        case RT_TTS_V_IM2COL: {
-            static const int si[4] = {0, 1, 7, 8};
-            if (!rt_tts_ints(a + 2, 5, iv) || !rt_tts_load_idx(st, a, si, 4, ops, ds)) return RT_TTS_BAD("TTS_IM2COL");
-            rt_tts_copy_iv(&ar, iv, 5); if (!rt_tts_plan(13, &ar, ds, 4, &pl, errcode, errbuf, errsz)) return -1;
-            void *p[] = {&ops[0].p, &ops[1].p, &iv[0], &iv[1], &iv[2], &iv[3], &iv[4], &ops[2].p, &ops[3].p};
-            return rt_tts_launch_ops(st, &pl, p, ops, 4, errcode, errbuf, errsz);
-        }
-        case RT_TTS_V_ROPE_F32: {
-            static const int si[3] = {0, 4, 5};
-            if (!rt_tts_ints(a + 1, 3, iv) || !rt_tts_load_idx(st, a, si, 3, ops, ds)) return RT_TTS_BAD("TTS_ROPE_F32");
-            rt_tts_copy_iv(&ar, iv, 3); if (!rt_tts_plan(14, &ar, ds, 3, &pl, errcode, errbuf, errsz)) return -1;
-            void *p[] = {&ops[0].p, &iv[0], &iv[1], &iv[2], &ops[1].p, &ops[2].p}; return rt_tts_launch_ops(st, &pl, p, ops, 3, errcode, errbuf, errsz);
-        }
-        case RT_TTS_V_CODEC_ATTN: {
-            static const int si[2] = {0, 1};
-            if (!rt_tts_ints(a + 2, 3, iv) || !rt_tts_f32(a[5], &f0) || !(f0 > 0.0f) || !rt_tts_load_idx(st, a, si, 2, ops, ds)) return RT_TTS_BAD("TTS_CODEC_ATTN");
-            rt_tts_copy_iv(&ar, iv, 3); if (!rt_tts_plan(15, &ar, ds, 2, &pl, errcode, errbuf, errsz)) return -1;
-            void *p[] = {&ops[0].p, &ops[1].p, &iv[0], &iv[1], &iv[2], &f0}; return rt_tts_launch_ops(st, &pl, p, ops, 2, errcode, errbuf, errsz);
-        }
-        case RT_TTS_V_SCALE_ADD: {
-            static const int si[3] = {0, 1, 2};
-            if (!rt_parse_i64(a[3], &i64) || !rt_parse_int(a[4], &iv[0]) || !rt_tts_load_idx(st, a, si, 3, ops, ds)) return RT_TTS_BAD("TTS_SCALE_ADD");
-            ar.d[0] = i64; ar.d[1] = iv[0]; if (!rt_tts_plan(16, &ar, ds, 3, &pl, errcode, errbuf, errsz)) return -1;
-            u64 = (uint64_t)i64; void *p[] = {&ops[0].p, &ops[1].p, &ops[2].p, &u64, &iv[0]}; return rt_tts_launch_ops(st, &pl, p, ops, 3, errcode, errbuf, errsz);
-        }
-        case RT_TTS_V_DWCONV: case RT_TTS_V_FINAL: {
-            static const int si[6] = {0, 1, 4, 5, 6, 7};
-            if (!rt_tts_ints(a + 2, 2, iv) || !rt_tts_load_idx(st, a, si, 6, ops, ds)) return RT_TTS_BAD("TTS_CONV");
-            ar.d[0] = iv[0]; ar.d[1] = iv[1]; if (!rt_tts_plan(id == RT_TTS_V_DWCONV ? 17 : 18, &ar, ds, 6, &pl, errcode, errbuf, errsz)) return -1;
-            void *p[] = {&ops[0].p, &ops[1].p, &iv[0], &iv[1], &ops[2].p, &ops[3].p, &ops[4].p, &ops[5].p};
-            return rt_tts_launch_ops(st, &pl, p, ops, 6, errcode, errbuf, errsz);
-        }
-        case RT_TTS_V_RESAMPLE: {
-            static const int si[3] = {0, 1, 4};
-            if (!rt_tts_ints(a + 2, 2, iv) || !rt_tts_load_idx(st, a, si, 3, ops, ds)) return RT_TTS_BAD("TTS_RESAMPLE");
-            ar.d[0] = iv[0]; ar.d[1] = iv[1]; if (!rt_tts_plan(19, &ar, ds, 3, &pl, errcode, errbuf, errsz)) return -1;
-            void *p[] = {&ops[0].p, &ops[1].p, &iv[0], &iv[1], &ops[2].p}; return rt_tts_launch_ops(st, &pl, p, ops, 3, errcode, errbuf, errsz);
-        }
-        case RT_TTS_V_CONV_WPREP: case RT_TTS_V_TCONV_WPREP: {
-            bool tc = id == RT_TTS_V_TCONV_WPREP; static const int si[4] = {0, 1, 2, 3}; iv[3] = 1;
-            if (!rt_tts_ints(a + (tc ? 4 : 2), tc ? 4 : 3, iv) || !rt_tts_load_idx(st, a, si, tc ? 4 : 2, ops, ds)) return RT_TTS_BAD("TTS_WPREP");
-            ar.d[0] = tc ? 1 : 0; for (int i = 0; i < 4; ++i) ar.d[1 + i] = iv[i];
-            if (!rt_tts_plan(20, &ar, ds, tc ? 4 : 2, &pl, errcode, errbuf, errsz)) return -1;
-            if (tc) { void *p[] = {&ops[0].p, &ops[1].p, &ops[2].p, &ops[3].p, &iv[0], &iv[1], &iv[2], &iv[3]}; return rt_tts_launch_ops(st, &pl, p, ops, 4, errcode, errbuf, errsz); }
-            void *p[] = {&ops[0].p, &ops[1].p, &iv[0], &iv[1], &iv[2]}; return rt_tts_launch_ops(st, &pl, p, ops, 2, errcode, errbuf, errsz);
-        }
-        case RT_TTS_V_CB_NORM: {
-            static const int si[3] = {0, 1, 2};
-            if (!rt_tts_ints(a + 3, 2, iv) || !rt_tts_f32(a[5], &f0) || !(f0 > 0.0f) || !rt_tts_load_idx(st, a, si, 3, ops, ds)) return RT_TTS_BAD("TTS_CB_NORM");
-            ar.d[0] = iv[0]; ar.d[1] = iv[1]; if (!rt_tts_plan(21, &ar, ds, 3, &pl, errcode, errbuf, errsz)) return -1;
-            void *p[] = {&ops[0].p, &ops[1].p, &ops[2].p, &iv[0], &iv[1], &f0}; return rt_tts_launch_ops(st, &pl, p, ops, 3, errcode, errbuf, errsz);
-        }
-        case RT_TTS_V_SNAKE: {
-            static const int si[4] = {0, 1, 2, 3};
-            if (!rt_parse_int(a[4], &iv[0]) || !rt_tts_load_idx(st, a, si, 4, ops, ds)) return RT_TTS_BAD("TTS_SNAKE");
-            ar.d[0] = iv[0]; if (!rt_tts_plan(22, &ar, ds, 4, &pl, errcode, errbuf, errsz)) return -1;
-            void *p[] = {&ops[0].p, &ops[1].p, &ops[2].p, &ops[3].p, &iv[0]}; return rt_tts_launch_ops(st, &pl, p, ops, 4, errcode, errbuf, errsz);
-        }
-        case RT_TTS_V_COPY_COLS: {
-            static const int si[2] = {0, 2};
-            if (!rt_parse_int(a[1], &iv[0]) || !rt_tts_ints(a + 3, 4, iv + 1) || !rt_tts_load_idx(st, a, si, 2, ops, ds)) return RT_TTS_BAD("TTS_COPY_COLS");
-            rt_tts_copy_iv(&ar, iv, 5); if (!rt_tts_plan(23, &ar, ds, 2, &pl, errcode, errbuf, errsz)) return -1;
-            CUdeviceptr ps = ops[0].p + (CUdeviceptr)pl.off0_bytes;
-            void *p[] = {&ps, &ops[1].p, &iv[1], &iv[2], &iv[3], &iv[4]}; return rt_tts_launch_ops(st, &pl, p, ops, 2, errcode, errbuf, errsz);
-        }
-        case RT_TTS_V_CAST: {
-            static const int si[2] = {0, 1};
-            if (!rt_parse_i64(a[2], &i64) || !rt_tts_load_idx(st, a, si, 2, ops, ds)) return RT_TTS_BAD("TTS_CAST");
-            ar.d[0] = i64; if (!rt_tts_plan(24, &ar, ds, 2, &pl, errcode, errbuf, errsz)) return -1;
-            u64 = (uint64_t)i64; void *p[] = {&ops[0].p, &ops[1].p, &u64}; return rt_tts_launch_ops(st, &pl, p, ops, 2, errcode, errbuf, errsz);
-        }
-        default: return rt_tts_err(errcode, "ERR_INTERNAL", errbuf, errsz, "unknown TTS verb id %d", id);
-    }
-}
+/* Verb ids returned by c8b_tts_classify_verb and accepted by c8b_tts_verb_spec_by_id (6..32). */
+_Static_assert(RT_TTS_V_ZERO == 1 && RT_TTS_V_SET_I32 == 2 && RT_TTS_V_ROPE_TABLE == 3 && RT_TTS_V_TAPS == 4 &&
+               RT_TTS_V_WAV == 5 && RT_TTS_V_GEMV == 6 && RT_TTS_V_ATTN == 7 && RT_TTS_V_SAMPLE == 8 &&
+               RT_TTS_V_FRAME == 9 && RT_TTS_V_ADVANCE == 10 && RT_TTS_V_GATHER == 11 && RT_TTS_V_SILU == 12 &&
+               RT_TTS_V_ADD_ROWS == 13 && RT_TTS_V_ADD_RMSNORM == 14 && RT_TTS_V_SWIGLU == 15 && RT_TTS_V_RVQ == 16 &&
+               RT_TTS_V_IM2COL == 17 && RT_TTS_V_RMSNORM_F32 == 18 && RT_TTS_V_ROPE_F32 == 19 &&
+               RT_TTS_V_CODEC_ATTN == 20 && RT_TTS_V_SWIGLU_F32 == 21 && RT_TTS_V_SCALE_ADD == 22 &&
+               RT_TTS_V_GELU == 23 && RT_TTS_V_DWCONV == 24 && RT_TTS_V_FINAL == 25 && RT_TTS_V_RESAMPLE == 26 &&
+               RT_TTS_V_CONV_WPREP == 27 && RT_TTS_V_TCONV_WPREP == 28 && RT_TTS_V_CB_NORM == 29 &&
+               RT_TTS_V_SNAKE == 30 && RT_TTS_V_COPY_COLS == 31 && RT_TTS_V_CAST == 32 && RT_TTS_V_MEGA_TABLE == 33 &&
+               RT_TTS_V_MEGA == 34, "RT_TTS_V_* order must match rt_c8b_tts_leaves.aln");
 
-static int rt_tts_run_verb(RtState *st, int id, char **a, int na, char *errcode, char *errbuf, size_t errsz) {
-    RtTtsArg ops[11]; RtTtsSlotDesc ds[11]; RtTtsArgsDesc ar = {0}; RtTtsPlanDesc pl;
-    int iv[17] = {0}; float f0 = 0.0f, f1 = 0.0f; uint64_t u64 = 0; int64_t i64 = 0;
-    switch (id) {
-        case RT_TTS_V_ZERO: {
-            RtSlot *s = NULL;
-            if (!rt_parse_u64(a[0], &u64) || !(s = rt_lookup_handle(st, u64)) || !s->is_cuda) return RT_TTS_BAD("TTS_ZERO");
-            if (!rt_cuda_flash_capture_slots(st, &u64, 1, errcode, errbuf, errsz)) return -1;
-            if (s->nbytes == 0) return 1;
-            return st->cu.cuMemsetD8Async(s->dev_ptr, 0, s->nbytes, st->cu.stream) == CUDA_SUCCESS ? 1 : rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "TTS_ZERO memset failed");
-        }
-        case RT_TTS_V_SET_I32: {
-            int nv = na - 2;
-            if (st->cu.is_capturing) return rt_tts_err(errcode, "ERR_CAPTURE", errbuf, errsz, "TTS_SET_I32 outside capture");
-            if (nv < 1 || nv > 16 || !rt_parse_int(a[1], &iv[0]) || !rt_tts_ints(a + 2, nv, iv + 1) ||
-                !rt_tts_raw_slot(st, a[0], &ops[0], &ds[0])) return RT_TTS_BAD("TTS_SET_I32");
-            ar.d[0] = iv[0]; ar.d[1] = nv;
-            if (!rt_tts_plan(1, &ar, ds, 1, &pl, errcode, errbuf, errsz)) return -1;
-            return st->cu.cuMemcpyHtoD_v2(ops[0].p + (CUdeviceptr)pl.off0_bytes, iv + 1, (size_t)nv * 4u) == CUDA_SUCCESS ? 1 : rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "TTS_SET_I32 copy");
-        }
-        case RT_TTS_V_ROPE_TABLE: return rt_tts_rope_table(st, a, errcode, errbuf, errsz);
-        case RT_TTS_V_TAPS: return rt_tts_resample_taps(st, a, errcode, errbuf, errsz);
-        case RT_TTS_V_WAV: return rt_tts_wav_save(st, a, errcode, errbuf, errsz);
-        case RT_TTS_V_MEGA_TABLE: return rt_tts_mega_table(st, a, na, errcode, errbuf, errsz);
-        case RT_TTS_V_MEGA: return rt_tts_mega(st, a, errcode, errbuf, errsz);
-        case RT_TTS_V_GEMV: {
-            static const int si[8] = {0, 1, 3, 7, 8, 9, 10, 17};
-            if (!rt_parse_int(a[2], &iv[0]) || !rt_tts_ints(a + 4, 3, iv + 1) || !rt_tts_ints(a + 11, 5, iv + 4) ||
-                !rt_tts_f32(a[16], &f0) || !(f0 > 0.0f) || !rt_tts_load_idx(st, a, si, 8, ops, ds)) return RT_TTS_BAD("TTS_GEMV");
-            rt_tts_copy_iv(&ar, iv, 9); ar.d[9] = ds[2].present;
-            if (!rt_tts_plan(3, &ar, ds, 8, &pl, errcode, errbuf, errsz)) return -1;
-            CUdeviceptr px = ops[1].p + (CUdeviceptr)pl.off0_bytes, pi = ops[2].s ? ops[2].p + (CUdeviceptr)pl.off1_bytes : 0;
-            void *p[] = {&px, &pi, &iv[2], &iv[3], &ops[3].p, &ops[4].p, &ops[5].p, &ops[6].p, &ops[0].p,
-                         &iv[4], &iv[5], &iv[6], &iv[7], &iv[8], &f0, &ops[7].p};
-            return rt_tts_launch_ops(st, &pl, p, ops, 8, errcode, errbuf, errsz);
-        }
-        case RT_TTS_V_ATTN: {
-            static const int si[11] = {0, 2, 3, 4, 5, 7, 8, 9, 10, 11, 20};
-            if (!rt_parse_int(a[1], &iv[0]) || !rt_parse_int(a[6], &iv[1]) || !rt_tts_ints(a + 12, 6, iv + 2) ||
-                !rt_tts_f32(a[18], &f0) || !rt_tts_f32(a[19], &f1) || !(f0 > 0.0f) || !(f1 > 0.0f) ||
-                !rt_parse_int(a[21], &iv[8]) || !rt_tts_load_idx(st, a, si, 11, ops, ds)) return RT_TTS_BAD("TTS_ATTN");
-            for (int i = 0; i < 9; ++i) ar.d[i] = iv[i];
-            if (!rt_tts_plan(4, &ar, ds, 11, &pl, errcode, errbuf, errsz)) return -1;
-            void *p[] = {&ops[0].p, &iv[0], &ops[1].p, &ops[2].p, &ops[3].p, &ops[4].p, &iv[1], &ops[5].p, &ops[6].p,
-                         &ops[7].p, &ops[8].p, &ops[9].p, &iv[2], &iv[3], &iv[4], &iv[5], &iv[6], &iv[7], &f0, &f1, &ops[10].p};
-            return rt_tts_launch_ops(st, &pl, p, ops, 11, errcode, errbuf, errsz);
-        }
-        case RT_TTS_V_SAMPLE: {
-            static const int si[4] = {0, 10, 15, 17};
-            if (!rt_parse_int(a[1], &iv[0]) || !rt_parse_int(a[2], &iv[1]) || !rt_parse_int(a[3], &iv[2]) ||
-                !rt_tts_f32(a[4], &f0) || !rt_parse_u64(a[5], &u64) || !rt_parse_int(a[6], &iv[3]) ||
-                !rt_parse_int(a[7], &iv[4]) || !rt_parse_int(a[8], &iv[5]) || !rt_tts_f32(a[9], &f1) ||
-                !rt_tts_ints(a + 11, 4, iv + 6) || !rt_parse_int(a[16], &iv[10]) || !rt_parse_int(a[18], &iv[11]) ||
-                f0 < 0.0f || !(f1 > 0.0f) || !rt_tts_load_idx(st, a, si, 4, ops, ds)) return RT_TTS_BAD("TTS_SAMPLE");
-            rt_tts_copy_iv(&ar, iv, 12); ar.d[12] = u64 <= 0xffffffffull ? 1 : 0;
-            if (!rt_tts_plan(5, &ar, ds, 4, &pl, errcode, errbuf, errsz)) return -1;
-            uint32_t sd = (uint32_t)u64;
-            void *p[] = {&ops[0].p, &iv[0], &iv[1], &iv[2], &f0, &sd, &iv[3], &iv[4], &iv[5], &f1, &ops[1].p,
-                         &iv[6], &iv[7], &iv[8], &iv[9], &ops[2].p, &iv[10], &ops[3].p};
-            return rt_tts_launch_ops(st, &pl, p, ops, 4, errcode, errbuf, errsz);
-        }
-        case RT_TTS_V_FRAME: {
-            static const int si[7] = {0, 1, 3, 5, 6, 8, 10};
-            if (!rt_parse_int(a[2], &iv[0]) || !rt_parse_int(a[4], &iv[1]) || !rt_parse_int(a[7], &iv[2]) ||
-                !rt_parse_int(a[9], &iv[3]) || !rt_parse_int(a[11], &iv[4]) || !rt_tts_load_idx(st, a, si, 7, ops, ds)) return RT_TTS_BAD("TTS_FRAME");
-            for (int i = 0; i < 5; ++i) ar.d[i] = iv[i];
-            if (!rt_tts_plan(6, &ar, ds, 7, &pl, errcode, errbuf, errsz)) return -1;
-            void *p[] = {&ops[0].p, &ops[1].p, &iv[0], &ops[2].p, &iv[1], &ops[3].p, &ops[4].p, &iv[2], &ops[5].p, &iv[3], &ops[6].p};
-            return rt_tts_launch_ops(st, &pl, p, ops, 7, errcode, errbuf, errsz);
-        }
-        case RT_TTS_V_ADVANCE: {
-            static const int si[2] = {0, 1};
-            if (!rt_parse_int(a[2], &iv[0]) || !rt_tts_load_idx(st, a, si, 2, ops, ds)) return RT_TTS_BAD("TTS_ADVANCE");
-            ar.d[0] = iv[0]; if (!rt_tts_plan(7, &ar, ds, 2, &pl, errcode, errbuf, errsz)) return -1;
-            void *p[] = {&ops[0].p, &ops[1].p, &iv[0]}; return rt_tts_launch_ops(st, &pl, p, ops, 2, errcode, errbuf, errsz);
-        }
-        case RT_TTS_V_GATHER: case RT_TTS_V_ADD_ROWS: {
-            bool add = id == RT_TTS_V_ADD_ROWS; const int si[3] = {add ? 1 : 0, add ? 2 : 1, add ? 0 : 3};
-            if (!rt_parse_int(a[add ? 3 : 2], &iv[0]) || !rt_parse_int(a[add ? 4 : 5], &iv[1]) || !rt_parse_int(a[add ? 5 : 6], &iv[2]) ||
-                (!add && !rt_parse_int(a[4], &iv[3])) || !rt_tts_load_idx(st, a, si, 3, ops, ds)) return RT_TTS_BAD("TTS_ROWS");
-            ar.d[0] = add ? 1 : 0; ar.d[1] = iv[0]; ar.d[2] = iv[1]; ar.d[3] = iv[2]; ar.d[4] = iv[3];
-            if (!rt_tts_plan(8, &ar, ds, 3, &pl, errcode, errbuf, errsz)) return -1;
-            CUdeviceptr po = ops[2].p + (CUdeviceptr)pl.off0_bytes;
-            if (add) { void *p[] = {&ops[2].p, &ops[0].p, &ops[1].p, &iv[0], &iv[2]}; return rt_tts_launch_ops(st, &pl, p, ops, 3, errcode, errbuf, errsz); }
-            void *p[] = {&ops[0].p, &ops[1].p, &iv[0], &po, &iv[2]}; return rt_tts_launch_ops(st, &pl, p, ops, 3, errcode, errbuf, errsz);
-        }
-        case RT_TTS_V_ADD_RMSNORM: case RT_TTS_V_RMSNORM_F32: {
-            bool f32 = id == RT_TTS_V_RMSNORM_F32; static const int si[4] = {0, 1, 2, 3}; int b = f32 ? 3 : 4;
-            if (!rt_parse_int(a[b], &iv[0]) || !rt_parse_int(a[b + 1], &iv[1]) || !rt_tts_f32(a[b + 2], &f0) || !(f0 > 0.0f) ||
-                !rt_tts_load_idx(st, a, si, f32 ? 3 : 4, ops, ds)) return RT_TTS_BAD("TTS_NORM");
-            ar.d[0] = f32 ? 1 : 0; ar.d[1] = iv[0]; ar.d[2] = iv[1];
-            if (!rt_tts_plan(9, &ar, ds, f32 ? 3 : 4, &pl, errcode, errbuf, errsz)) return -1;
-            if (f32) { void *p[] = {&ops[0].p, &ops[1].p, &ops[2].p, &iv[1], &f0}; return rt_tts_launch_ops(st, &pl, p, ops, 3, errcode, errbuf, errsz); }
-            void *p[] = {&ops[0].p, &ops[1].p, &ops[2].p, &ops[3].p, &iv[1], &f0}; return rt_tts_launch_ops(st, &pl, p, ops, 4, errcode, errbuf, errsz);
-        }
-        case RT_TTS_V_SWIGLU: case RT_TTS_V_SWIGLU_F32: {
-            static const int si[2] = {0, 1};
-            if (!rt_parse_int(a[2], &iv[0]) || !rt_parse_int(a[3], &iv[1]) || !rt_tts_load_idx(st, a, si, 2, ops, ds)) return RT_TTS_BAD("TTS_SWIGLU");
-            ar.d[0] = id == RT_TTS_V_SWIGLU_F32 ? 1 : 0; ar.d[1] = iv[0]; ar.d[2] = iv[1];
-            if (!rt_tts_plan(10, &ar, ds, 2, &pl, errcode, errbuf, errsz)) return -1;
-            void *p[] = {&ops[0].p, &ops[1].p, &iv[0], &iv[1]}; return rt_tts_launch_ops(st, &pl, p, ops, 2, errcode, errbuf, errsz);
-        }
-        case RT_TTS_V_SILU: case RT_TTS_V_GELU: {
-            bool gl = id == RT_TTS_V_GELU;
-            if (!rt_parse_i64(a[1], &i64) || !rt_tts_raw_slot(st, a[0], &ops[0], &ds[0])) return RT_TTS_BAD("TTS_ACT");
-            ar.d[0] = gl ? 1 : 0; ar.d[1] = i64; if (!rt_tts_plan(11, &ar, ds, 1, &pl, errcode, errbuf, errsz)) return -1;
-            if (gl) { u64 = (uint64_t)i64; void *p[] = {&ops[0].p, &u64}; return rt_tts_launch_ops(st, &pl, p, ops, 1, errcode, errbuf, errsz); }
-            iv[0] = (int)i64; void *p[] = {&ops[0].p, &iv[0]}; return rt_tts_launch_ops(st, &pl, p, ops, 1, errcode, errbuf, errsz);
-        }
-        default: return rt_tts_run_codec(st, id, a, errcode, errbuf, errsz);
+static inline int rt_tts_run_verb(RtState *st, int id, char **a, int na, char *errcode, char *errbuf, size_t errsz) {
+    if (id == RT_TTS_V_ZERO) {
+        uint64_t u64 = 0;
+        RtSlot *s = NULL;
+        if (!rt_parse_u64(a[0], &u64) || !(s = rt_lookup_handle(st, u64)) || !s->is_cuda) return RT_TTS_BAD("TTS_ZERO");
+        if (!rt_cuda_flash_capture_slots(st, &u64, 1, errcode, errbuf, errsz)) return -1;
+        if (s->nbytes == 0) return 1;
+        return st->cu.cuMemsetD8Async(s->dev_ptr, 0, s->nbytes, st->cu.stream) == CUDA_SUCCESS
+                   ? 1
+                   : rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "TTS_ZERO memset failed");
     }
+    if (id == RT_TTS_V_SET_I32) {
+        RtTtsArg ops[1];
+        RtTtsSlotDesc ds[1];
+        RtTtsArgsDesc ar = {0};
+        RtTtsPlanDesc pl;
+        int iv[17] = {0}, nv = na - 2;
+        if (st->cu.is_capturing) return rt_tts_err(errcode, "ERR_CAPTURE", errbuf, errsz, "TTS_SET_I32 outside capture");
+        if (nv < 1 || nv > 16 || !rt_parse_int(a[1], &iv[0]) || !rt_tts_ints(a + 2, nv, iv + 1) ||
+            !rt_tts_raw_slot(st, a[0], &ops[0], &ds[0]))
+            return RT_TTS_BAD("TTS_SET_I32");
+        ar.d[0] = iv[0];
+        ar.d[1] = nv;
+        if (!rt_tts_plan(1, &ar, ds, 1, &pl, errcode, errbuf, errsz)) return -1;
+        return st->cu.cuMemcpyHtoD_v2(ops[0].p + (CUdeviceptr)pl.off0_bytes, iv + 1, (size_t)nv * 4u) == CUDA_SUCCESS
+                   ? 1
+                   : rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "TTS_SET_I32 copy");
+    }
+    if (id == RT_TTS_V_MEGA) return rt_tts_mega(st, a, errcode, errbuf, errsz);
+#ifndef ALIEN_ML_HAVE_C8B_LEAVES
+    return rt_tts_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "TTS verb %d requires -DALIEN_ML_HAVE_C8B_LEAVES", id);
+#else
+    if (id == RT_TTS_V_ROPE_TABLE) return rt_tts_rope_table(st, a, errcode, errbuf, errsz);
+    if (id == RT_TTS_V_TAPS) return rt_tts_resample_taps(st, a, errcode, errbuf, errsz);
+    if (id == RT_TTS_V_WAV) return rt_tts_wav_save(st, a, errcode, errbuf, errsz);
+    if (id == RT_TTS_V_MEGA_TABLE) return rt_tts_mega_table(st, a, na, errcode, errbuf, errsz);
+    C8bTtsVerbSpecDesc sp = {0};
+    if (c8b_tts_verb_spec_by_id(id, (uint8_t *)&sp, (int64_t)sizeof(sp)) != 0)
+        return rt_tts_err(errcode, "ERR_INTERNAL", errbuf, errsz, "unknown TTS verb id %d", id);
+    return rt_tts_exec_device(st, &sp, a, "TTS device verb", errcode, errbuf, errsz);
+#endif
 }
 
 static int rt_cuda_tts_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                     char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
-    static const struct { const char *verb; int nargs; int id; } k_verbs[] = {
-        {"TTS_ZERO", 1, RT_TTS_V_ZERO}, {"TTS_SET_I32", -1, RT_TTS_V_SET_I32}, {"TTS_ROPE_TABLE", 6, RT_TTS_V_ROPE_TABLE},
-        {"TTS_RESAMPLE_TAPS", 1, RT_TTS_V_TAPS}, {"TTS_WAV_SAVE", 4, RT_TTS_V_WAV}, {"TTS_GEMV", 18, RT_TTS_V_GEMV},
-        {"TTS_ATTN", 22, RT_TTS_V_ATTN}, {"TTS_SAMPLE", 19, RT_TTS_V_SAMPLE}, {"TTS_FRAME_EMBED", 12, RT_TTS_V_FRAME},
-        {"TTS_ADVANCE", 3, RT_TTS_V_ADVANCE}, {"TTS_GATHER", 7, RT_TTS_V_GATHER}, {"TTS_SILU", 2, RT_TTS_V_SILU},
-        {"TTS_ADD_ROWS", 6, RT_TTS_V_ADD_ROWS}, {"TTS_ADD_RMSNORM", 7, RT_TTS_V_ADD_RMSNORM}, {"TTS_SWIGLU", 4, RT_TTS_V_SWIGLU},
-        {"TTS_RVQ", 9, RT_TTS_V_RVQ}, {"TTS_IM2COL", 9, RT_TTS_V_IM2COL}, {"TTS_RMSNORM_F32", 6, RT_TTS_V_RMSNORM_F32},
-        {"TTS_ROPE_F32", 6, RT_TTS_V_ROPE_F32}, {"TTS_CODEC_ATTN", 6, RT_TTS_V_CODEC_ATTN},
-        {"TTS_SWIGLU_F32", 4, RT_TTS_V_SWIGLU_F32}, {"TTS_SCALE_ADD", 5, RT_TTS_V_SCALE_ADD}, {"TTS_GELU", 2, RT_TTS_V_GELU},
-        {"TTS_DWCONV_LN", 8, RT_TTS_V_DWCONV}, {"TTS_FINAL_CONV", 8, RT_TTS_V_FINAL}, {"TTS_RESAMPLE", 5, RT_TTS_V_RESAMPLE},
-        {"TTS_CONV_WPREP", 5, RT_TTS_V_CONV_WPREP}, {"TTS_TCONV_WPREP", 8, RT_TTS_V_TCONV_WPREP},
-        {"TTS_CB_NORM", 6, RT_TTS_V_CB_NORM}, {"TTS_SNAKE_PREP", 5, RT_TTS_V_SNAKE}, {"TTS_COPY_COLS", 7, RT_TTS_V_COPY_COLS},
-        {"TTS_BF16_TO_F32", 3, RT_TTS_V_CAST}, {"TTS_MEGA_TABLE", -2, RT_TTS_V_MEGA_TABLE}, {"TTS_MEGA", 24, RT_TTS_V_MEGA},
-    };
-    (void)payload; (void)psz;
+    (void)payload;
+    (void)psz;
     if (strncmp(verb, "TTS_", 4) != 0) return 0;
-    char **a = toks + 3; int na = ntoks - 3;
-    if (strcmp(verb, "TTS_PREPARE") == 0) {
-        if (na != 0) return rt_tts_err(errcode, "ERR_PARSE", errbuf, errsz, "TTS_PREPARE takes no args");
-        return rt_tts_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
-    }
-    for (size_t i = 0; i < sizeof(k_verbs) / sizeof(k_verbs[0]); ++i) {
-        if (strcmp(verb, k_verbs[i].verb) != 0) continue;
-        if ((k_verbs[i].nargs >= 0 && na != k_verbs[i].nargs) || (k_verbs[i].nargs == -1 && (na < 3 || na > 18)) ||
-            (k_verbs[i].nargs == -2 && (na < 3 || na > 240)))
-            return rt_tts_err(errcode, "ERR_PARSE", errbuf, errsz, "%s: wrong arg count %d", verb, na);
-        if (!rt_tts_ensure_module(st, errcode, errbuf, errsz)) return -1;
-        return rt_tts_run_verb(st, k_verbs[i].id, a, na, errcode, errbuf, errsz);
-    }
-    return 0;
+#ifndef ALIEN_ML_HAVE_C8B_LEAVES
+    (void)st;
+    (void)toks;
+    (void)ntoks;
+    return rt_tts_err(errcode, "ERR_NO_CUDA", errbuf, errsz, "TTS requires -DALIEN_ML_HAVE_C8B_LEAVES");
+#else
+    char **a = toks + 3;
+    int na = ntoks - 3;
+    C8bTtsVerbSpecDesc sp = {0};
+    int64_t vid = c8b_tts_classify_verb((const uint8_t *)verb, (int64_t)strnlen(verb, 18u), na,
+                                        (uint8_t *)&sp, (int64_t)sizeof(sp));
+    if (vid == 0) return 0;
+    if (vid < 0) return rt_tts_err(errcode, "ERR_PARSE", errbuf, errsz, "%s: wrong arg count %d", verb, na);
+    if (!rt_tts_ensure_module(st, errcode, errbuf, errsz)) return -1;
+    if (vid == 100) return 1;
+    if (vid >= RT_TTS_V_GEMV && vid <= RT_TTS_V_CAST) return rt_tts_exec_device(st, &sp, a, verb, errcode, errbuf, errsz);
+    return rt_tts_run_verb(st, (int)vid, a, na, errcode, errbuf, errsz);
+#endif
 }
 
 static void rt_tts_shutdown(RtState *st) {
     RtTtsState *ts = st ? (RtTtsState *)st->tts_state : NULL;
     if (!ts) return;
-    if (ts->mod && st->cu.loaded && st->cu.cuModuleUnload && !st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck)
+    if (ts->mod && st->cu.loaded && st->cu.cuModuleUnload && !st->poisoned &&
+        !st->cu.is_capturing && !st->cu.capture_stuck)
         (void)st->cu.cuModuleUnload(ts->mod);
     else if (ts->mod && (st->cu.is_capturing || st->cu.capture_stuck))
         (void)rt_cublas_defer_stuck_handle((void *)ts->mod);
