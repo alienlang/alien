@@ -201,14 +201,21 @@
         (EmErr (p/AM-ERR-VERIFY) "branch offset exceeds s16 range")
         (EmOk (patch-word st jpc (enc-ad-s16 op reg rel))))))
 
+  ;; Look up variable name in lexical register scope with hoisted length and byte-0 reject.
+  (def- lookup-var-in ((env (list VarSlot)) (name str) (n i64) (b0 i64)) -> i64
+    (if (null env)
+      -1
+      (let* ((vs (car env))
+             (k (varslot-name vs)))
+        (if (and (fx= (len k) n)
+                 (or (fx= n 0) (and (fx= (byte k 0) b0) (equal k name))))
+          (varslot-reg vs)
+          (lookup-var-in (cdr env) name n b0)))))
+
   ;; Look up variable name in lexical register scope.
   (def- lookup-var ((env (list VarSlot)) (name str)) -> i64
-    (cond
-      ((null env) -1)
-      ((let ((k (varslot-name (car env))))
-         (and (fx= (len k) (len name)) (equal k name)))
-       (varslot-reg (car env)))
-      (t (lookup-var (cdr env) name))))
+    (let ((n (len name)))
+      (lookup-var-in env name n (if (fx> n 0) (byte name 0) 0))))
 
   ;; Compute runtime struct type_tag = (type_id << 16) | ctor_id.
   (def- runtime-struct-tag ((type-idx i64) (ctor-id i64)) -> i64
@@ -423,19 +430,6 @@
                 (let ((st9 (push-word st8 (enc-abc (p/AM-OP-LOAD-BOOL) dst 0 0))))
                   (patch-branch st9 j-end (p/AM-OP-JMP) 0 (fnemit-pc st9)))))))))))
 
-  ;; Schedule MEBinOp emission onto stk (non-recursive).
-  (def- sched-binop ((op str) (lhs fe/MirExpr) (rhs fe/MirExpr) (env (list VarSlot))
-                     (dst i64) (top i64) (rest (list BcTask))) -> (res/Result (list BcTask) (pair i64 str))
-    (let ((w (cond
-               ((equal op ">") (enc-abc (p/AM-OP-CMP-LT) dst (fx+ top 1) top))
-               ((equal op ">=") (enc-abc (p/AM-OP-CMP-LE) dst (fx+ top 1) top))
-               (t (let ((opc (binop-opcode op))) (if (fx< opc 0) -1 (enc-abc opc dst top (fx+ top 1))))))))
-      (if (fx< w 0)
-        (res/Err (cons (p/AM-ERR-VERIFY) (cat "unknown binop: " op)))
-        (res/Ok (cons (BtExpr lhs env top (fx+ top 1) nil)
-                      (cons (BtExpr rhs env (fx+ top 1) (fx+ top 2) nil)
-                            (cons (BtWord w dst (fx+ top 1)) rest)))))))
-
   ;; Schedule MEPrim emission onto stk (non-recursive).
   (def- sched-prim ((op str) (args (list fe/MirExpr)) (env (list VarSlot))
                     (dst i64) (top i64) (rest (list BcTask))) -> (res/Result (list BcTask) (pair i64 str))
@@ -471,12 +465,10 @@
     (BsNext (st FnEmit) (stk (list BcTask)))
     (BsErr (code i64) (msg str)))
 
-  ;; Expand one BtExpr task into updated BcStep (non-recursive, fused push-word-reg).
+  ;; Expand cold BtExpr variants not handled inline by bc-run-buf (non-recursive).
   (def- step-expr ((e fe/MirExpr) (st FnEmit) (env (list VarSlot)) (dst i64) (top i64)
                    (in-tail bool) (rest (list BcTask))) -> BcStep
     (match e
-      ((fe/MENil) (BsNext (push-word-reg st dst (enc-abc (p/AM-OP-LOAD-NIL) dst 0 0)) rest))
-      ((fe/MEBool v) (BsNext (push-word-reg st dst (enc-abc (p/AM-OP-LOAD-BOOL) dst (if v 1 0) 0)) rest))
       ((fe/MEInt v) (match (emit-int st dst v) ((EmErr c m) (BsErr c m)) ((EmOk s1) (BsNext s1 rest))))
       ((fe/MEStr s) (match (emit-str st dst s) ((EmErr c m) (BsErr c m)) ((EmOk s1) (BsNext s1 rest))))
       ((fe/MEVar nm)
@@ -484,8 +476,8 @@
          (cond ((fx< r 0) (BsErr (p/AM-ERR-VERIFY) (cat "unbound register var: " nm)))
                ((fx= r dst) (BsNext (touch-reg st dst) rest))
                (t (BsNext (push-word-reg st dst (enc-abc (p/AM-OP-MOV) dst r 0)) rest)))))
-      ((fe/MELet bs body) (BsNext st (cons (BtLet bs body env dst top in-tail) rest)))
-      ((fe/MEIf ce te ee) (BsNext st (cons (BtExpr ce env top (fx+ top 1) nil) (cons (BtIfElse te ee env dst top in-tail) rest))))
+      ((fe/MENil) (BsNext (push-word-reg st dst (enc-abc (p/AM-OP-LOAD-NIL) dst 0 0)) rest))
+      ((fe/MEBool v) (BsNext (push-word-reg st dst (enc-abc (p/AM-OP-LOAD-BOOL) dst (if v 1 0) 0)) rest))
       ((fe/MECase sc arms def-e)
        (BsNext st (cons (BtExpr sc env top (fx+ top 1) nil)
                         (cons (BtTouch top) (cons (BtCaseArms arms def-e top env dst (fx+ top 1) in-tail nil) rest)))))
@@ -496,8 +488,6 @@
       ((fe/MENot arg)
        (BsNext st (cons (BtExpr arg env top (fx+ top 1) nil) (cons (BtWord (enc-abc (p/AM-OP-NOT) dst top 0) dst -1) rest))))
       ((fe/MEProgn es) (BsNext st (cons (BtProgn es env dst top in-tail) rest)))
-      ((fe/MEBinOp op lhs rhs)
-       (match (sched-binop op lhs rhs env dst top rest) ((res/Err ep) (BsErr (car ep) (cdr ep))) ((res/Ok stk1) (BsNext st stk1))))
       ((fe/MEStrOp op args)
        (let ((subc (strop-subcode op)))
          (if (fx< subc 0)
@@ -515,8 +505,6 @@
             (let ((cnt (len args)))
               (BsNext s1 (push-arg-window args env (fx+ top 1)
                            (cons (BtWord (enc-abc (p/AM-OP-MAKE-STRUCT) dst top cnt) dst (fx+ top cnt)) rest))))))))
-      ((fe/MEStructGet obj fidx _)
-       (BsNext st (cons (BtExpr obj env top (fx+ top 1) nil) (cons (BtWord (enc-abc (p/AM-OP-STRUCT-GET) dst top fidx) dst -1) rest))))
       ((fe/MEStructPred obj tidx cid)
        (BsNext st (cons (BtExpr obj env top (fx+ top 1) nil) (cons (BtStructPredTail tidx cid dst top) rest))))
       ((fe/MEMkVNode kind key props binds children style extra)
@@ -530,46 +518,20 @@
                    (enc-call (p/AM-OP-CALL) dst top fn-idx))))
          (BsNext st (push-arg-window args env top
                       (cons (BtWord w dst (if (fx= argc 0) -1 (fx+ top (fx- argc 1)))) rest)))))
-      ((fe/METrap code) (BsNext (push-word st (enc-ad-s16 (p/AM-OP-TRAP) 0 code)) rest))))
+      ((fe/METrap code) (BsNext (push-word st (enc-ad-s16 (p/AM-OP-TRAP) 0 code)) rest))
+      (_ (BsErr (p/AM-ERR-VERIFY) "internal: unexpected MirExpr in step-expr"))))
 
-  ;; Execute one BcTask step returning flat BcStep (non-recursive).
+  ;; Execute cold BcTask variants not handled inline by bc-run-buf (non-recursive).
   (def- step-ctrl ((task BcTask) (st FnEmit) (rest (list BcTask))) -> BcStep
     (match task
-      ((BtWord w t0 t1)
-       (let* ((mr (fnemit-max-reg st))
-              (r0 (if (fx> t0 mr) t0 mr))
-              (r1 (if (fx> t1 r0) t1 r0)))
-         (BsNext (make-fnemit (fnemit-pools st) (cons w (fnemit-words-rev st)) (fnemit-fixups st)
-                              (fx+ (fnemit-pc st) 1) r1) rest)))
-      ((BtTouch reg) (BsNext (touch-reg st reg) rest))
-      ((BtPatch jpc op reg)
-       (match (patch-branch st jpc op reg (fnemit-pc st)) ((EmErr c m) (BsErr c m)) ((EmOk s1) (BsNext s1 rest))))
       ((BtPatchAll jpcs op reg)
        (match (patch-all-jmps st jpcs op reg (fnemit-pc st)) ((EmErr c m) (BsErr c m)) ((EmOk s1) (BsNext s1 rest))))
-      ((BtLet bs body env dst top in-tail)
-       (if (null bs)
-         (BsNext st (cons (BtExpr body env dst top in-tail) rest))
-         (let ((b (car bs)))
-           (BsNext st (cons (BtExpr (fe/mirbind-val b) env top (fx+ top 1) nil)
-                            (cons (BtTouch top)
-                                  (cons (BtLet (cdr bs) body (cons (make-varslot (fe/mirbind-name b) top) env)
-                                               dst (fx+ top 1) in-tail) rest)))))))
       ((BtProgn es env dst top in-tail)
        (cond
          ((null es) (BsNext (push-word-reg st dst (enc-abc (p/AM-OP-LOAD-NIL) dst 0 0)) rest))
          ((null (cdr es)) (BsNext st (cons (BtExpr (car es) env dst top in-tail) rest)))
          (t (BsNext st (cons (BtExpr (car es) env top (fx+ top 1) nil)
                              (cons (BtProgn (cdr es) env dst top in-tail) rest))))))
-      ((BtIfElse te ee env dst top in-tail)
-       (let* ((j-else (fnemit-pc st))
-              (s1 (push-word-reg st top (enc-ad-s16 (p/AM-OP-JMP-IF-FALSE) top 0))))
-         (BsNext s1 (cons (BtExpr te env dst top in-tail) (cons (BtIfEnd j-else ee env dst top in-tail) rest)))))
-      ((BtIfEnd j-else ee env dst top in-tail)
-       (let* ((j-end (fnemit-pc st))
-              (s1 (push-word st (enc-ad-s16 (p/AM-OP-JMP) 0 0))))
-         (match (patch-branch s1 j-else (p/AM-OP-JMP-IF-FALSE) top (fnemit-pc s1))
-           ((EmErr c m) (BsErr c m))
-           ((EmOk s2) (BsNext s2 (cons (BtExpr ee env dst top in-tail) (cons (BtPatch j-end (p/AM-OP-JMP) 0) rest)))))))
       ((BtAnd es env dst top jpcs)
        (cond
          ((null es)
@@ -653,48 +615,158 @@
            ((EmOk s2) (BsNext s2 (cons (BtMatchArms arms sc-reg tag-reg env dst top in-tail (cons j-end end-jpcs)) rest))))))
       ((BtStructPredTail tidx cid dst top)
        (match (emit-struct-pred-tail st tidx cid dst top) ((EmErr c m) (BsErr c m)) ((EmOk s1) (BsNext s1 rest))))
-      ((BtExpr e env dst top in-tail) (step-expr e st env dst top in-tail rest))))
+      (_ (BsErr (p/AM-ERR-VERIFY) "internal: unexpected BcTask in step-ctrl"))))
 
-  ;; Strictly self-tail-recursive AMBC work-stack driver (O(1) stack on Wasm32 --wasm-no-tail-call).
-  ;; Inlines hot BtWord, BtTouch, and leaf BtExpr cases directly to avoid BsNext heap allocations (~75% of steps).
-  (def- bc-run-loop ((st FnEmit) (stk (list BcTask))) -> EmitRes
+  ;; Copy i64-vec prefix src[i..n) into dst for instruction buffer growth.
+  (def- copy-words! ((src &i64-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i n) dst (copy-words! src (fx+ i 1) n (i64-vec-set dst i (i64-vec-ref src i)))))
+
+  ;; Ensure affine instruction buffer words has room for at least need slots (doubling on cold overflow).
+  (def- ensure-words! ((words !i64-vec) (pc i64) (need i64)) -> !i64-vec
+    (let ((cap (i64-vec-len words)))
+      (if (fx<= need cap)
+        words
+        (let* ((nc0 (fxshl cap 1))
+               (nc (if (fx< nc0 need) need nc0)))
+          (copy-words! words 0 pc (i64-vec-make nc 0))))))
+
+  ;; Cold helper growing instruction buffer and writing w at words[pc] (kept out-of-line for compact Wasm32).
+  (def- w-push-grow! ((words !i64-vec) (pc i64) (w i64)) -> !i64-vec
+    (if (fx< pc -1) (w-push-grow! words pc w) (i64-vec-set (ensure-words! words pc (fx+ pc 1)) pc w)))
+
+  ;; Write one 32-bit instruction word at words[pc], growing words only on cold overflow (out-of-line for compact Wasm32).
+  (def- w-push! ((words !i64-vec) (pc i64) (w i64)) -> !i64-vec
+    (cond
+      ((fx< pc 0) (w-push! words 0 w))
+      ((fx< pc (i64-vec-len words)) (i64-vec-set words pc w))
+      (t (w-push-grow! words pc w))))
+
+  ;; Flush reversed instruction words from a cold FnEmit step into words[idx down to start].
+  (def- flush-words-rev! ((ws (list i64)) (idx i64) (words !i64-vec)) -> !i64-vec
+    (if (null ws) words (flush-words-rev! (cdr ws) (fx- idx 1) (i64-vec-set words idx (car ws)))))
+
+  ;; Apply cold FnEmit fixups (oldest-to-newest via reverse) directly into affine words buffer.
+  (def- flush-fixups! ((fxs (list (pair i64 i64))) (words !i64-vec)) -> !i64-vec
+    (if (null fxs) words
+      (let ((p (car fxs))) (flush-fixups! (cdr fxs) (i64-vec-set words (car p) (cdr p))))))
+
+  ;; Flush cold FnEmit delta (words-rev + fixups) into affine words buffer, returning updated words.
+  (def- flush-cold-emit! ((words !i64-vec) (old-pc i64) (st1 FnEmit)) -> !i64-vec
+    (let* ((new-pc (fnemit-pc st1))
+           (ws (fnemit-words-rev st1))
+           (fxs (fnemit-fixups st1))
+           ((w1 !i64-vec) (if (null ws) words
+                            (flush-words-rev! ws (fx- new-pc 1) (ensure-words! words old-pc new-pc)))))
+      (if (null fxs) w1 (flush-fixups! (reverse fxs) w1))))
+
+  ;; Pure leaf instruction encoder for MEVar / s16 MEInt (out-of-line for compact Wasm32): >=0 word, -2 no-op, -1 non-leaf.
+  (def- leaf-word ((e fe/MirExpr) (env (list VarSlot)) (dst i64)) -> i64
+    (if (fx< dst 0) (leaf-word e env 0)
+      (match e
+        ((fe/MEVar nm)
+         (let ((r (lookup-var env nm)))
+           (cond ((fx< r 0) -1) ((fx= r dst) -2) (t (enc-abc (p/AM-OP-MOV) dst r 0)))))
+        ((fe/MEInt v)
+         (if (and (fx>= v -32768) (fx<= v 32767)) (enc-ad-s16 (p/AM-OP-LOAD-IMM) dst v) -1))
+        (_ -1))))
+
+  ;; Encode one binary op instruction word for (op, dst, a, b), or -1 if op is unknown (out-of-line for compact Wasm32).
+  (def- binop-word ((op str) (dst i64) (a i64) (b i64)) -> i64
+    (cond
+      ((fx< dst 0) (binop-word op 0 a b))
+      ((equal op ">") (enc-abc (p/AM-OP-CMP-LT) dst b a))
+      ((equal op ">=") (enc-abc (p/AM-OP-CMP-LE) dst b a))
+      (t (let ((opc (binop-opcode op))) (if (fx< opc 0) -1 (enc-abc opc dst a b))))))
+
+  ;; Push up to 3 instruction words (skipping lw/rw < 0) with a single capacity check (out-of-line for compact Wasm32).
+  (def- w-push-bin3! ((words !i64-vec) (pc i64) (lw i64) (rw i64) (w i64)) -> !i64-vec
+    (if (fx< pc 0) (w-push-bin3! words 0 lw rw w)
+      (let* (((w0 !i64-vec) (if (fx<= (fx+ pc 3) (i64-vec-len words)) words (ensure-words! words pc (fx+ pc 3))))
+             ((w1 !i64-vec) (if (fx>= lw 0) (i64-vec-set w0 pc lw) w0))
+             (p1 (if (fx>= lw 0) (fx+ pc 1) pc))
+             ((w2 !i64-vec) (if (fx>= rw 0) (i64-vec-set w1 p1 rw) w1))
+             (p2 (if (fx>= rw 0) (fx+ p1 1) p1)))
+        (i64-vec-set w2 p2 w))))
+
+  ;; Outcome of direct affine-buffer function bytecode emission (zero intermediate FnEmit/cons/fixups).
+  (data BufEmitRes
+    (BeOk (pools BcPools) (words i64-vec) (pc i64) (max-reg i64))
+    (BeErr (code i64) (msg str)))
+
+  ;; Direct self-tail-recursive AMBC work-stack driver writing directly into affine !i64-vec (zero duplication with step-ctrl).
+  (def- bc-run-buf ((pools BcPools) (words !i64-vec) (pc i64) (mr i64) (stk (list BcTask))) -> BufEmitRes
     (if (null stk)
-      (EmOk st)
+      (BeOk pools words pc mr)
       (let ((task (car stk)) (rest (cdr stk)))
         (match task
           ((BtWord w t0 t1)
-           (let* ((mr (fnemit-max-reg st))
-                  (r0 (if (fx> t0 mr) t0 mr))
-                  (r1 (if (fx> t1 r0) t1 r0)))
-             (bc-run-loop (make-fnemit (fnemit-pools st) (cons w (fnemit-words-rev st)) (fnemit-fixups st)
-                                       (fx+ (fnemit-pc st) 1) r1) rest)))
-          ((BtTouch reg) (bc-run-loop (touch-reg st reg) rest))
+           (let* ((r0 (if (fx> t0 mr) t0 mr)) (r1 (if (fx> t1 r0) t1 r0)))
+             (bc-run-buf pools (w-push! words pc w) (fx+ pc 1) r1 rest)))
+          ((BtTouch reg) (bc-run-buf pools words pc (if (fx> reg mr) reg mr) rest))
+          ((BtPatch jpc op reg)
+           (let ((rel (fx- pc (fx+ jpc 1))))
+             (if (or (fx< rel -32768) (fx> rel 32767))
+               (BeErr (p/AM-ERR-VERIFY) "branch offset exceeds s16 range")
+               (bc-run-buf pools (i64-vec-set words jpc (enc-ad-s16 op reg rel)) pc mr rest))))
+          ((BtIfElse te ee env dst top in-tail)
+           (bc-run-buf pools (w-push! words pc (enc-ad-s16 (p/AM-OP-JMP-IF-FALSE) top 0)) (fx+ pc 1)
+                       (if (fx> top mr) top mr)
+                       (cons (BtExpr te env dst top in-tail) (cons (BtIfEnd pc ee env dst top in-tail) rest))))
+          ((BtIfEnd j-else ee env dst top in-tail)
+           (let* (((w1 !i64-vec) (w-push! words pc (enc-ad-s16 (p/AM-OP-JMP) 0 0)))
+                  (pc1 (fx+ pc 1)) (rel (fx- pc1 (fx+ j-else 1))))
+             (if (or (fx< rel -32768) (fx> rel 32767))
+               (BeErr (p/AM-ERR-VERIFY) "branch offset exceeds s16 range")
+               (bc-run-buf pools (i64-vec-set w1 j-else (enc-ad-s16 (p/AM-OP-JMP-IF-FALSE) top rel)) pc1 mr
+                           (cons (BtExpr ee env dst top in-tail) (cons (BtPatch pc (p/AM-OP-JMP) 0) rest))))))
+          ((BtLet bs body env dst top in-tail)
+           (if (null bs)
+             (bc-run-buf pools words pc mr (cons (BtExpr body env dst top in-tail) rest))
+             (let* ((b (car bs)) (val (fe/mirbind-val b)) (env1 (cons (make-varslot (fe/mirbind-name b) top) env))
+                    (top1 (fx+ top 1)) (bs1 (cdr bs)) (vw (leaf-word val env top))
+                    (nxt (if (null bs1) (BtExpr body env1 dst top1 in-tail) (BtLet bs1 body env1 dst top1 in-tail))))
+               (if (not (fx= vw -1))
+                 (bc-run-buf pools (if (fx>= vw 0) (w-push! words pc vw) words)
+                             (if (fx>= vw 0) (fx+ pc 1) pc) (if (fx> top mr) top mr) (cons nxt rest))
+                 (bc-run-buf pools words pc mr (cons (BtExpr val env top top1 nil) (cons (BtTouch top) (cons nxt rest))))))))
           ((BtExpr e env dst top in-tail)
-           (match e
-             ((fe/MEVar nm)
-              (let ((r (lookup-var env nm)))
-                (cond ((fx< r 0) (EmErr (p/AM-ERR-VERIFY) (cat "unbound register var: " nm)))
-                      ((fx= r dst) (bc-run-loop (touch-reg st dst) rest))
-                      (t (bc-run-loop (push-word-reg st dst (enc-abc (p/AM-OP-MOV) dst r 0)) rest)))))
-             ((fe/MEInt v)
-              (match (emit-int st dst v) ((EmErr c m) (EmErr c m)) ((EmOk s1) (bc-run-loop s1 rest))))
-             ((fe/MEStr s)
-              (match (emit-str st dst s) ((EmErr c m) (EmErr c m)) ((EmOk s1) (bc-run-loop s1 rest))))
-             ((fe/MENil) (bc-run-loop (push-word-reg st dst (enc-abc (p/AM-OP-LOAD-NIL) dst 0 0)) rest))
-             ((fe/MEBool v) (bc-run-loop (push-word-reg st dst (enc-abc (p/AM-OP-LOAD-BOOL) dst (if v 1 0) 0)) rest))
-             (_
-              (match (step-expr e st env dst top in-tail rest)
-                ((BsErr c m) (EmErr c m))
-                ((BsNext s1 stk1) (bc-run-loop s1 stk1))))))
-          (_
-           (match (step-ctrl task st rest)
-             ((BsErr c m) (EmErr c m))
-             ((BsNext s1 stk1) (bc-run-loop s1 stk1))))))))
-
-  ;; Emit AMBC instructions for a single MirExpr into register dst in O(1) stack.
-  (def- emit-expr ((e fe/MirExpr) (st FnEmit) (env (list VarSlot))
-                   (dst i64) (top i64) (in-tail bool)) -> EmitRes
-    (bc-run-loop st (list (BtExpr e env dst top in-tail))))
+           (let ((lw0 (leaf-word e env dst)))
+             (if (not (fx= lw0 -1))
+               (bc-run-buf pools (if (fx>= lw0 0) (w-push! words pc lw0) words)
+                           (if (fx>= lw0 0) (fx+ pc 1) pc) (if (fx> dst mr) dst mr) rest)
+               (match e
+                 ((fe/MELet bs body) (bc-run-buf pools words pc mr (cons (BtLet bs body env dst top in-tail) rest)))
+                 ((fe/MEIf ce te ee)
+                  (bc-run-buf pools words pc mr (cons (BtExpr ce env top (fx+ top 1) nil) (cons (BtIfElse te ee env dst top in-tail) rest))))
+                 ((fe/MEBinOp op lhs rhs)
+                  (let* ((top1 (fx+ top 1)) (w (binop-word op dst top top1)))
+                    (if (fx< w 0) (BeErr (p/AM-ERR-VERIFY) (cat "unknown binop: " op))
+                      (let ((lw (leaf-word lhs env top)) (rw (leaf-word rhs env top1)))
+                        (if (and (not (fx= lw -1)) (not (fx= rw -1)))
+                          (let* ((r0 (if (fx> dst mr) dst mr)) (r1 (if (fx> top1 r0) top1 r0)))
+                            (bc-run-buf pools (w-push-bin3! words pc lw rw w)
+                                        (fx+ pc (fx+ 1 (fx+ (if (fx>= lw 0) 1 0) (if (fx>= rw 0) 1 0)))) r1 rest))
+                          (bc-run-buf pools words pc mr
+                                      (cons (BtExpr lhs env top top1 nil)
+                                            (cons (BtExpr rhs env top1 (fx+ top 2) nil) (cons (BtWord w dst top1) rest)))))))))
+                 ((fe/MEStructGet obj fidx _)
+                  (let ((ow (leaf-word obj env top)))
+                    (if (fx= ow -1)
+                      (bc-run-buf pools words pc mr
+                                  (cons (BtExpr obj env top (fx+ top 1) nil)
+                                        (cons (BtWord (enc-abc (p/AM-OP-STRUCT-GET) dst top fidx) dst -1) rest)))
+                      (let* (((w1 !i64-vec) (if (fx>= ow 0) (w-push! words pc ow) words))
+                             (pc1 (if (fx>= ow 0) (fx+ pc 1) pc)) (mr1 (if (fx> top mr) top mr)))
+                        (bc-run-buf pools (w-push! w1 pc1 (enc-abc (p/AM-OP-STRUCT-GET) dst top fidx))
+                                    (fx+ pc1 1) (if (fx> dst mr1) dst mr1) rest)))))
+                 (_ (match (step-expr e (make-fnemit pools nil nil pc mr) env dst top in-tail rest)
+                      ((BsErr c m) (BeErr c m))
+                      ((BsNext s1 stk1)
+                       (bc-run-buf (fnemit-pools s1) (flush-cold-emit! words pc s1) (fnemit-pc s1) (fnemit-max-reg s1) stk1))))))))
+          (_ (match (step-ctrl task (make-fnemit pools nil nil pc mr) rest)
+               ((BsErr c m) (BeErr c m))
+               ((BsNext s1 stk1)
+                (bc-run-buf (fnemit-pools s1) (flush-cold-emit! words pc s1) (fnemit-pc s1) (fnemit-max-reg s1) stk1))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Function-level compilation and module assembly
@@ -714,48 +786,26 @@
       (init-param-env (cdr ps) (fx+ idx 1)
                       (cons (make-varslot (fe/mirparam-name (car ps)) idx) acc))))
 
-  ;; Encode resolved words once so both AMBC and AMDP can reuse the same chunk.
-  (def- enc-words-plain ((ws (list i64)) (sb !strbuf)) -> str
-    (if (null ws)
-      (strbuf-to-str sb)
-      (enc-words-plain (cdr ws) (strbuf-push-u32! sb (car ws)))))
-
-  ;; Populate flat !i64-vec from reversed instruction list words-rev at indices idx down to 0.
-  (def- fill-words-rev! ((ws (list i64)) (idx i64) (v !i64-vec)) -> !i64-vec
-    (if (null ws) v (fill-words-rev! (cdr ws) (fx- idx 1) (i64-vec-set v idx (car ws)))))
-
-  ;; Apply (pc . word) fixups in reverse (latest fixup wins, matching map overwrite semantics).
-  (def- apply-fixups-vec! ((fxs (list (pair i64 i64))) (v !i64-vec)) -> !i64-vec
-    (if (null fxs) v
-      (let ((p (car fxs)))
-        (apply-fixups-vec! (cdr fxs) (i64-vec-set v (car p) (cdr p))))))
-
   ;; Serialize flat resolved i64-vec words [i..n) into strbuf.
   (def- enc-words-vec ((v i64-vec) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
       (enc-words-vec v (fx+ i 1) n (strbuf-push-u32! sb (i64-vec-ref v i)))))
 
-  ;; Compile one function without visiting the existing pools or any other functions.
+  ;; Compile one function directly into an affine !i64-vec without FnEmit/cons/fixups churn.
   (def bc-compile-one-fn-fast ((f fe/MirFn) (pools BcPools)) -> (res/Result (pair CompiledFn BcPools) (pair i64 str))
     (let* ((ps (fe/mirfn-params f))
            (arity (len ps))
            (env (init-param-env ps 0 nil))
-           (st0 (make-fnemit pools nil nil 0 arity)))
-      (match (emit-expr (fe/mirfn-body f) st0 env arity (fx+ arity 1) t)
-        ((EmErr c m) (res/Err (cons c (cat (fe/mirfn-name f) ": " m))))
-        ((EmOk st1)
-         (let* ((st2 (push-word-reg st1 arity (enc-abc (p/AM-OP-RET) arity 0 0)))
-                (locals (fx+ (fnemit-max-reg st2) 1))
-                (n (fnemit-pc st2)))
+           (stk0 (list (BtExpr (fe/mirfn-body f) env arity (fx+ arity 1) t)
+                       (BtWord (enc-abc (p/AM-OP-RET) arity 0 0) arity -1))))
+      (match (bc-run-buf pools (i64-vec-make 64 0) 0 arity stk0)
+        ((BeErr c m) (res/Err (cons c (cat (fe/mirfn-name f) ": " m))))
+        ((BeOk p1 w1 n mr1)
+         (let ((locals (fx+ mr1 1)))
            (if (fx> locals 64)
              (res/Err (cons (p/AM-ERR-VERIFY) (cat (fe/mirfn-name f) ": local count exceeds 64")))
-             (let* ((fxs (fnemit-fixups st2))
-                    (code (if (null fxs)
-                            (enc-words-plain (reverse (fnemit-words-rev st2)) (strbuf-new (fx* n 4)))
-                            (let* (((v0 !i64-vec) (fill-words-rev! (fnemit-words-rev st2) (fx- n 1) (i64-vec-make n 0)))
-                                   (v1 (apply-fixups-vec! (reverse fxs) v0)))
-                              (enc-words-vec v1 0 n (strbuf-new (fx* n 4)))))))
-               (res/Ok (cons (make-compiledfn arity locals code n) (fnemit-pools st2))))))))))
+             (let ((code (enc-words-vec w1 0 n (strbuf-new (fxshl n 2)))))
+               (res/Ok (cons (make-compiledfn arity locals code n) p1)))))))))
 
   ;; Compile in source order into a flat O(1) vector to maintain first-use pool order (zero pvec-ref in bc-assemble).
   (def- compile-all-fns ((fns (list fe/MirFn)) (pools BcPools) (i i64)
@@ -822,16 +872,15 @@
   (def- sum-code-words ((cfs (vec CompiledFn)) (i i64) (n i64) (acc i64)) -> i64
     (if (fx= i n) acc (sum-code-words cfs (fx+ i 1) n (fx+ acc (compiledfn-words (vec-ref cfs i))))))
 
-  ;; Write the function table directly into `sb` without intermediate staging buffers (O(1) flat vec-ref).
+  ;; Write the function table directly into `sb` using paired u64+u32 writes (2x fewer strbuf calls).
   (def- enc-fn-table! ((cfs (vec CompiledFn)) (i i64) (n i64) (pc i64) (sb !strbuf)) -> !strbuf
     (if (fx= i n)
       sb
       (let* ((cf (vec-ref cfs i))
              (end (fx+ pc (compiledfn-words cf)))
-             ((s1 !strbuf) (strbuf-push-u32! sb pc))
-             ((s2 !strbuf) (strbuf-push-u32! s1 end))
-             ((s3 !strbuf) (strbuf-push-u16! s2 (compiledfn-arity cf))))
-        (enc-fn-table! cfs (fx+ i 1) n end (strbuf-push-u16! s3 (compiledfn-locals cf))))))
+             ((s1 !strbuf) (strbuf-push-u64! sb (fxor pc (fxshl end 32)))))
+        (enc-fn-table! cfs (fx+ i 1) n end
+          (strbuf-push-u32! s1 (fxor (compiledfn-arity cf) (fxshl (compiledfn-locals cf) 16)))))))
 
   ;; Append all compiled function bytecode slices directly into `sb` without intermediate copies (O(1) flat vec-ref).
   (def- enc-code! ((cfs (vec CompiledFn)) (i i64) (n i64) (sb !strbuf)) -> !strbuf

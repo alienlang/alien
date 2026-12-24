@@ -120,11 +120,11 @@
           (raw-text (at c 3)))
       (if (eq kind 'blank)
         ""
-        (let* ((has-cr (fx>= (string-find raw-text "\r" 0) 0))
+        (let* ((has-cr (fx>= (bytes-find-byte raw-text 0 13) 0))
                (text (if has-cr (strip-cr-loop raw-text 0 (len raw-text) (strbuf-new (len raw-text))) raw-text))
                (pref (comment-prefix kind))
                (n (len text))
-               (has-nl (fx>= (string-find text "\n" 0) 0))
+               (has-nl (fx>= (bytes-find-byte text 0 10) 0))
                (need-first (and neut-first (cmt-starts-pragma-at-p text 0 n))))
           (if (and (not has-nl) (not need-first))
             (cat pref text)
@@ -620,12 +620,22 @@
                  (emit-list-default items indent c-ind kmax st)))
           (else (emit-list-default items indent c-ind kmax st))))))
 
+  ;; True iff atom string s is guaranteed single-line (non-empty and not string-quoted or bar-quoted, else verified).
+  (def- atom-flat-p ((s str)) -> bool
+    (let ((n (len s)))
+      (if (fx= n 0)
+        t
+        (let ((b0 (byte s 0)))
+          (if (and (not (fx= b0 34)) (not (fx= b0 124)))
+            t
+            (and (fx< (bytes-find-byte s 0 10) 0) (fx< (bytes-find-byte s 0 13) 0)))))))
+
   ;; Emits the syntactic payload of an EmitNode (without leading/trailing comments or row bookkeeping).
   (def- emit-node-body ((node any) (indent i64) (kmax i64) (st EmitState)) -> EmitState
-    (let ((k (at node 0))
-          (p (at node 1)))
+    (let ((k (vec-ref node 0))
+          (p (vec-ref node 1)))
       (cond
-        ((eq k 'atom) (push-str p st))
+        ((eq k 'atom) (if (atom-flat-p p) (push-flat p st) (push-str p st)))
         ((eq k 'list)
          (emit-close-paren indent (emit-list-contents p indent kmax (push-flat "(" st))))
         ((eq k 'dotted)
@@ -676,38 +686,44 @@
                 (st2 (push-str line st1)))
            (push-nl st2))))))
 
-  ;; Emits one EmitNode with leading/trailing comments, raw boundary safety, and ALMAP1 row recording.
+  ;; Emits one EmitNode with plain commentless atom fast path, raw boundary safety, and ALMAP1 row recording.
   (def- emit-node ((node any) (indent i64) (kmax i64) (st EmitState)) -> EmitState
-    (let* ((lead (at node 8))
-           (trail (at node 9))
-           (k (at node 0))
-           (p (at node 1)))
-      (if (eq k 'cmt)
-        (let* ((st0 (ensure-bol st))
-               (st1 (if (null lead) st0 (emit-lead-loop lead indent st0)))
-               (st2 (emit-lead-loop p indent st1)))
-          (emit-trail trail indent st2))
-        (let* ((st0
-                 (cond
-                   ((not (null lead))
-                    (push-spaces indent (emit-lead-loop lead indent (ensure-bol st))))
-                   ((and (fx= (emitstate-cur-col st) 1) (fx> indent 0))
-                    (push-spaces indent st))
-                   (t st)))
-               (st1 (if (and (eq k 'raw) (at p 2) (emitstate-at-byte0 st0))
-                      (push-nl st0)
-                      st0))
-               (want (want-row-p node (emitstate-src-idx st1)))
-               (saved-par (emitstate-cur-parent st1))
-               (my-idx (emitstate-next-idx st1))
-               (sl (emitstate-cur-line st1))
-               (sc (emitstate-cur-col st1))
-               (st2 (emit-node-body node indent kmax (open-row want st1)))
-               (st3 (close-row want node saved-par my-idx sl sc st2))
-               (st4 (if (and (eq k 'raw) (at p 1) (fx> (emitstate-cur-col st3) 1))
-                      (push-nl st3)
-                      st3)))
-          (if (null trail) st4 (emit-trail trail indent st4))))))
+    (let* ((lead (vec-ref node 8))
+           (trail (vec-ref node 9))
+           (k (vec-ref node 0))
+           (p (vec-ref node 1)))
+      (cond
+        ((and (eq k 'atom) (null lead) (null trail)
+              (or (null (emitstate-src-idx st)) (fx= (len (vec-ref node 6)) 0))
+              (or (fx> (emitstate-cur-col st) 1) (fx= indent 0)))
+         (if (atom-flat-p p) (push-flat p st) (push-str p st)))
+        ((eq k 'cmt)
+         (let* ((st0 (ensure-bol st))
+                (st1 (if (null lead) st0 (emit-lead-loop lead indent st0)))
+                (st2 (emit-lead-loop p indent st1)))
+           (emit-trail trail indent st2)))
+        (t
+         (let* ((st0
+                  (cond
+                    ((not (null lead))
+                     (push-spaces indent (emit-lead-loop lead indent (ensure-bol st))))
+                    ((and (fx= (emitstate-cur-col st) 1) (fx> indent 0))
+                     (push-spaces indent st))
+                    (t st)))
+                (st1 (if (and (eq k 'raw) (at p 2) (emitstate-at-byte0 st0))
+                       (push-nl st0)
+                       st0))
+                (want (want-row-p node (emitstate-src-idx st1)))
+                (saved-par (emitstate-cur-parent st1))
+                (my-idx (emitstate-next-idx st1))
+                (sl (emitstate-cur-line st1))
+                (sc (emitstate-cur-col st1))
+                (st2 (emit-node-body node indent kmax (open-row want st1)))
+                (st3 (close-row want node saved-par my-idx sl sc st2))
+                (st4 (if (and (eq k 'raw) (at p 1) (fx> (emitstate-cur-col st3) 1))
+                       (push-nl st3)
+                       st3)))
+           (if (null trail) st4 (emit-trail trail indent st4)))))))
 
   ;; ---- Top-level program emission ----
 
@@ -773,26 +789,29 @@
              (acc2 (if (null tr) acc1 (push-nonblank-cmts tr acc1))))
         (collect-tok-cmts toks (fx+ i 1) n acc2))))
 
-  ;; Iteratively records all emitted comment keys across an EmitNode list without host stack recursion.
-  (def- collect-emitted-keys-loop ((stk list) (seen any)) -> any
-    (if (null stk)
-      seen
-      (let* ((nd (car stk))
-             (rem (cdr stk))
-             (k (at nd 0))
-             (p (at nd 1))
-             (ld (at nd 8))
-             (tr (at nd 9))
+  ;; Iteratively records all emitted comment keys across sibling lists without per-child cons copying (O(depth) stack).
+  (def- collect-emitted-keys-loop ((xs list) (stk list) (seen any)) -> any
+    (if (null xs)
+      (if (null stk) seen (collect-emitted-keys-loop (car stk) (cdr stk) seen))
+      (let* ((nd (car xs))
+             (rem (cdr xs))
+             (k (vec-ref nd 0))
+             (p (vec-ref nd 1))
+             (ld (vec-ref nd 8))
+             (tr (vec-ref nd 9))
              (s1 (if (null ld) seen (record-cmt-keys ld seen)))
              (s2 (if (null tr) s1 (record-cmt-keys tr s1))))
         (cond
-          ((eq k 'cmt) (collect-emitted-keys-loop rem (record-cmt-keys p s2)))
-          ((eq k 'quote) (collect-emitted-keys-loop (cons p rem) s2))
           ((or (eq k 'list) (eq k 'vec))
-           (collect-emitted-keys-loop (rev-prepend-nodes p rem) s2))
+           (if (null p)
+             (collect-emitted-keys-loop rem stk s2)
+             (collect-emitted-keys-loop p (if (null rem) stk (cons rem stk)) s2)))
+          ((eq k 'atom) (collect-emitted-keys-loop rem stk s2))
+          ((eq k 'cmt) (collect-emitted-keys-loop rem stk (record-cmt-keys p s2)))
+          ((eq k 'quote) (collect-emitted-keys-loop (cons p rem) stk s2))
           ((eq k 'dotted)
-           (collect-emitted-keys-loop (cons (cdr p) (rev-prepend-nodes (car p) rem)) s2))
-          (t (collect-emitted-keys-loop rem s2))))))
+           (collect-emitted-keys-loop (car p) (cons (cons (cdr p) rem) stk) s2))
+          (t (collect-emitted-keys-loop rem stk s2))))))
 
   ;; Pushes node list xs onto stack stk in O(len xs).
   (def- rev-prepend-nodes ((xs list) (stk list)) -> list
@@ -861,7 +880,7 @@
            (all (reverse (push-nonblank-cmts eof-cmts all0))))
       (if (null all)
         (vec emits eof-cmts)
-        (let* ((seen0 (collect-emitted-keys-loop emits (map)))
+        (let* ((seen0 (collect-emitted-keys-loop emits nil (map)))
                (seen (record-cmt-keys eof-cmts seen0))
                (miss (filter-missing-cmts all seen nil)))
           (if (null miss)

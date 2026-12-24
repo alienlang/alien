@@ -503,8 +503,9 @@
                            (and (fx>= pid 100) (fx<= pid 105) (fx<= sl 65535)
                                 (cond
                                   ((fx= sl 0) t)
-                                  ((fx= sl 1) (fx< (byte s 0) 128))
-                                  ((fx= sl 2) (and (fx< (byte s 0) 128) (fx< (byte s 1) 128)))
+                                  ((fx<= sl 3) (fx= (fxand (fxor (byte s 0) (fxor (byte s (fx- sl 1)) (byte s (fxshr sl 1)))) 128) 0))
+                                  ((fx<= sl 8) (fx= (fxand (fxor (bytes-u32-at s 0) (bytes-u32-at s (fx- sl 4))) 2155905152) 0))
+                                  ((fx<= sl 16) (fx= (fxand (fxor (fxor (bytes-u32-at s 0) (bytes-u32-at s 4)) (fxor (bytes-u32-at s (fx- sl 8)) (bytes-u32-at s (fx- sl 4)))) 2155905152) 0))
                                   (t (fx= (bytes-find-non-ascii s 0) sl))))))
                   (admit-kids-rem profile (cdr cs) depth (fxor fl (fx- rem 1)))
                   (let ((e (node-admit-err profile c "")))
@@ -830,18 +831,18 @@
     (if (null cs) (res/Ok (reverse acc))
       (let* ((c (car cs)) (cst (ui/vnode-style c)) (mn-w (ui/style-min-w-q4 cst))
              (cw (if use-fv (i64-vec-ref fv (fx+ (fxshl idx 3) 6))
-                   (p/am-clamp-i64 (ui/style-w-q4 cst) mn-w (max2 mn-w (ui/style-max-w-q4 cst)))))
-             (mn-h (ui/style-min-h-q4 cst)) (ch (p/am-clamp-i64 (ui/style-h-q4 cst) mn-h (max2 mn-h (ui/style-max-h-q4 cst))))
+                   (let ((sw (ui/style-w-q4 cst)) (mx-w (ui/style-max-w-q4 cst)))
+                     (if (and (fx<= mn-w sw) (fx<= sw mx-w)) sw (p/am-clamp-i64 sw mn-w (max2 mn-w mx-w))))))
+             (sh (ui/style-h-q4 cst)) (mn-h (ui/style-min-h-q4 cst)) (mx-h (ui/style-max-h-q4 cst))
+             (ch (if (and (fx<= mn-h sh) (fx<= sh mx-h)) sh (p/am-clamp-i64 sh mn-h (max2 mn-h mx-h))))
              (cy (if (fx= ch inner-h) pad-t (fx+ pad-t (cross-offset inner-h ch (effective-align (ui/style-align-self cst) parent-align))))))
         (if (rect-overflow-p pos-x cy cw ch) (lay-err (p/AM-ERR-OVERFLOW) "")
-          (let* ((slot (fx+ extra-gap (if (fx< gap-idx gap-rem) 1 0)))
-                 (sp (if around
-                       (let ((nslot (fx+ extra-gap (if (fx< (fx+ gap-idx 1) gap-rem) 1 0))))
-                         (fx+ (fx- slot (fxshr slot 1)) (fxshr nslot 1)))
-                       slot)))
-            (place-hstack-leaves (cdr cs) fv use-fv (fx+ idx 1) inner-h pad-t parent-align
-                                 (fx+ (fx+ (fx+ pos-x cw) base-gap) sp) base-gap extra-gap gap-rem (fx+ gap-idx 1) around
-                                 (cons (mk-laynode c (make-frame pos-x cy cw ch) nil (res/None) (res/None) "") acc)))))))
+          (let ((nx (if (and (fx= extra-gap 0) (fx= gap-rem 0)) (fx+ (fx+ pos-x cw) base-gap)
+                      (let* ((slot (fx+ extra-gap (if (fx< gap-idx gap-rem) 1 0)))
+                             (sp (if around (let ((ns (fx+ extra-gap (if (fx< (fx+ gap-idx 1) gap-rem) 1 0)))) (fx+ (fx- slot (fxshr slot 1)) (fxshr ns 1))) slot)))
+                        (fx+ (fx+ (fx+ pos-x cw) base-gap) sp)))))
+            (place-hstack-leaves (cdr cs) fv use-fv (fx+ idx 1) inner-h pad-t parent-align nx base-gap extra-gap gap-rem (fx+ gap-idx 1) around
+                                 (cons (make-layoutnode c (make-frame pos-x cy cw ch) nil (res/None) (res/None)) acc)))))))
 
   ;; Parent continuation frame for O(1)-stack iterative width-plan.
   (struct WPFrame (node ui/VNode) (row bool) (gap i64) (depth i64) (acc i64)

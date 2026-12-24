@@ -191,51 +191,53 @@
   (def- highest-pow2 ((step i64) (n i64)) -> i64
     (if (fx<= step (fxshr n 1)) (highest-pow2 (fxshl step 1) n) step))
 
-  (def- vl-find-loop ((bit i64-vec) (n i64) (y-q4 i64) (step i64) (pos i64) (acc i64)) -> i64
+  (def- vl-find-loop-sum ((bit i64-vec) (n i64) (y-q4 i64) (step i64) (pos i64) (acc i64)) -> (values i64 i64)
     (if (fx<= step 0)
-      pos
+      (values pos acc)
       (let ((nxt (fx+ pos step))
             (hstep (fxshr step 1)))
         (if (fx<= nxt n)
           (let ((s (fx+ acc (i64-vec-ref bit nxt))))
             (if (fx<= s y-q4)
-              (vl-find-loop bit n y-q4 hstep nxt s)
-              (vl-find-loop bit n y-q4 hstep pos acc)))
-          (vl-find-loop bit n y-q4 hstep pos acc)))))
+              (vl-find-loop-sum bit n y-q4 hstep nxt s)
+              (vl-find-loop-sum bit n y-q4 hstep pos acc)))
+          (vl-find-loop-sum bit n y-q4 hstep pos acc)))))
 
   (def varlist-find-offset ((vl VarList) (y-q4 i64)) -> i64
     (let ((n (vl-safe-count vl)))
       (if (or (fx<= n 0) (fx<= y-q4 0))
         0
-        (vl-find-loop (varlist-bit vl) n y-q4 (highest-pow2 1 n) 0 0))))
+        (bind ((pos i64) (_acc i64)) (vl-find-loop-sum (varlist-bit vl) n y-q4 (highest-pow2 1 n) 0 0) pos))))
 
-  ;; Row window [first, end) of am_varlist_window: the visible rows always fit, and the overscan spends only the row
-  ;; budget they leave (top first, as am_lazy_compute_window); status VIEWPORT_ROWS past AM_MAX_LAZY_ROWS visible rows.
+  ;; Row window [first, end) of am_varlist_window: reuses bit/n/hp2 and prefix sums from Fenwick descent (zero extra walks).
   (def varlist-window ((vl VarList) (scroll-y-q4 i64) (viewport-h-q4 i64) (overscan i64)) -> VarListWindow
     (let* ((ov (p/am-clamp-i64 overscan 0 (p/AM-LAZY-OVERSCAN-MAX)))
            (vp (max2 0 viewport-h-q4))
            (n (vl-safe-count vl))
-           (total (max2 0 (varlist-total-height vl)))
+           (bit (varlist-bit vl))
+           (total (if (fx<= n 0) 0 (max2 0 (vl-prefix-loop bit n 0))))
            (max-scroll (if (fx> total vp) (fx- total vp) 0))
            (clamped-scroll (p/am-clamp-i64 scroll-y-q4 0 max-scroll)))
       (if (or (fx<= n 0) (fx= vp 0))
         (make-varlistwindow 0 0 0 total max-scroll clamped-scroll (p/AM-OK))
-        (let* ((vf0 (varlist-find-offset vl clamped-scroll))
-               (vis-first (if (fx>= vf0 n) (fx- n 1) vf0))
-               (bottom-y (if (fx> vp (fx- 1152921504606846975 clamped-scroll)) 1152921504606846975 (fx+ clamped-scroll vp)))
-               (vis-last (varlist-find-offset vl bottom-y))
-               (ve0 (if (and (fx< vis-last n) (fx< (varlist-prefix vl vis-last) bottom-y))
-                      (fx+ vis-last 1)
-                      vis-last))
-               (vis-end (min2 n (if (fx<= ve0 vis-first) (fx+ vis-first 1) ve0)))
-               (rem (- (p/AM-MAX-LAZY-ROWS) (- vis-end vis-first))))
-          (if (fx< rem 0)
-            (make-varlistwindow 0 0 0 total max-scroll clamped-scroll (p/AM-ERR-VIEWPORT-ROWS))
-            (let* ((ov-top (min2 ov (min2 vis-first (/ rem 2))))
-                   (ov-bot (min2 ov (min2 (- n vis-end) (- rem ov-top))))
-                   (first (- vis-first ov-top)))
-              (make-varlistwindow first (+ vis-end ov-bot) (varlist-prefix vl first)
-                                  total max-scroll clamped-scroll (p/AM-OK))))))))
+        (let ((hp2 (highest-pow2 1 n)))
+          (bind ((vf0 i64) (vf0-sum i64)) (vl-find-loop-sum bit n clamped-scroll (if (fx<= clamped-scroll 0) 0 hp2) 0 0)
+            (let* ((vis-first (if (fx>= vf0 n) (fx- n 1) vf0))
+                   (bottom-y (if (fx> vp (fx- 1152921504606846975 clamped-scroll)) 1152921504606846975 (fx+ clamped-scroll vp))))
+              (bind ((vis-last i64) (vl-sum i64)) (vl-find-loop-sum bit n bottom-y hp2 0 0)
+                (let* ((ve0 (if (and (fx< vis-last n) (fx< vl-sum bottom-y)) (fx+ vis-last 1) vis-last))
+                       (vis-end (min2 n (if (fx<= ve0 vis-first) (fx+ vis-first 1) ve0)))
+                       (rem (- (p/AM-MAX-LAZY-ROWS) (- vis-end vis-first))))
+                  (if (fx< rem 0)
+                    (make-varlistwindow 0 0 0 total max-scroll clamped-scroll (p/AM-ERR-VIEWPORT-ROWS))
+                    (let* ((ov-top (min2 ov (min2 vis-first (/ rem 2))))
+                           (ov-bot (min2 ov (min2 (- n vis-end) (- rem ov-top))))
+                           (first (- vis-first ov-top))
+                           (origin-y (cond ((fx<= first 0) 0)
+                                           ((and (fx= ov-top 0) (fx< vf0 n)) vf0-sum)
+                                           (t (vl-prefix-loop bit first 0)))))
+                      (make-varlistwindow first (+ vis-end ov-bot) origin-y
+                                          total max-scroll clamped-scroll (p/AM-OK))))))))))))
 
   ;; Scroll offset keeping the anchor at its screen offset, clamped to [0, max-scroll]; the shift is exact even
   ;; past the i64 range, matching the C11 wrapping uint64_t sum on every input of magnitude <= 2^61.
@@ -338,23 +340,20 @@
                        (cons (make-linespec (linespec-start sp) (linespec-length sp) (fx+ (linespec-cross sp) add))
                              acc)))))
 
-  ;; Single-line integer flex resolver matching am_flex_resolve bit-for-bit (unboxed fx ops + fused 1-pass sum).
-  ;; Packed !i64-vec stride 8 per item: [base min max grow shrink frozen size in_e] + 4 scratch slots.
-  (def- lf-fill ((its (list FlexWrapItem)) (i i64) (n i64) (fv !i64-vec) (hyp i64)) -> !i64-vec
-    (if (fx>= i n)
-      (i64-vec-set fv (fx+ (fxshl n 3) 1) hyp)
+  ;; Single-line integer flex resolver matching am_flex_resolve bit-for-bit (unboxed fx ops + stride-8 stepping + fast-freeze).
+  ;; Packed !i64-vec stride 8 per item: [base min max grow shrink frozen size in_e] + 4 scratch slots [sb..sb+3].
+  (def- lf-fill ((its (list FlexWrapItem)) (off i64) (sb i64) (fv !i64-vec) (hyp i64) (wfl i64)) -> !i64-vec
+    (if (fx>= off sb)
+      (let (((v1 !i64-vec) (i64-vec-set fv (fx+ sb 1) hyp)))
+        (i64-vec-set v1 (fx+ sb 2) wfl))
       (let* ((it (car its))
-             (off (fxshl i 3))
-             (base (flexwrapitem-main-base it))
-             (mn (flexwrapitem-main-min it))
-             (mx0 (flexwrapitem-main-max it))
-             (gr (flexwrapitem-grow it))
-             (sh (flexwrapitem-shrink it)))
+             (base (flexwrapitem-main-base it)) (mn (flexwrapitem-main-min it))
+             (mx0 (flexwrapitem-main-max it)) (gr (flexwrapitem-grow it)) (sh (flexwrapitem-shrink it)))
         (if (not (or (item-ok base mn mx0 gr sh)
                      (and (lens-ok base mn mx0 0) (<= 0 gr) (<= gr 4096) (<= 0 sh) (<= sh 4096))))
           (i64-vec-make 0 0)
           (let* ((mx (max2 mn mx0))
-                 (cl (p/am-clamp-i64 base mn mx))
+                 (cl (if (and (fx<= mn base) (fx<= base mx)) base (p/am-clamp-i64 base mn mx)))
                  ((v1 !i64-vec) (i64-vec-set fv off base))
                  ((v2 !i64-vec) (i64-vec-set v1 (fx+ off 1) mn))
                  ((v3 !i64-vec) (i64-vec-set v2 (fx+ off 2) mx))
@@ -362,173 +361,155 @@
                  ((v5 !i64-vec) (i64-vec-set v4 (fx+ off 4) sh))
                  ((v6 !i64-vec) (i64-vec-set v5 (fx+ off 5) 0))
                  ((v7 !i64-vec) (i64-vec-set v6 (fx+ off 6) cl))
-                 ((v8 !i64-vec) (i64-vec-set v7 (fx+ off 7) 0)))
-            (lf-fill (cdr its) (fx+ i 1) n v8 (fx+ hyp cl)))))))
+                 ((v8 !i64-vec) (i64-vec-set v7 (fx+ off 7) 0))
+                 (fl1 (fxor wfl (fxor (if (fx> gr 0) 1 0) (if (fx> sh 0) 2 0)))))
+            (lf-fill (cdr its) (fx+ off 8) sb v8 (fx+ hyp cl) fl1))))))
 
-  (def- lf-init-freeze ((fv !i64-vec) (i i64) (n i64) (free0 i64) (uc i64)) -> !i64-vec
-    (if (fx>= i n)
-      (let* ((sb (fxshl n 3))
-             ((v1 !i64-vec) (i64-vec-set fv (fx+ sb 2) uc)))
+  (def- lf-init-freeze ((fv !i64-vec) (off i64) (sb i64) (free0 i64) (uc i64)) -> !i64-vec
+    (if (fx>= off sb)
+      (let (((v1 !i64-vec) (i64-vec-set fv (fx+ sb 2) uc)))
         (i64-vec-set v1 (fx+ sb 3) 0))
-      (let* ((off (fxshl i 3))
-             (mn (i64-vec-ref fv (fx+ off 1)))
-             (mx (i64-vec-ref fv (fx+ off 2)))
-             (gr (i64-vec-ref fv (fx+ off 3)))
-             (sh (i64-vec-ref fv (fx+ off 4)))
+      (let* ((mn (i64-vec-ref fv (fx+ off 1))) (mx (i64-vec-ref fv (fx+ off 2)))
+             (gr (i64-vec-ref fv (fx+ off 3))) (sh (i64-vec-ref fv (fx+ off 4)))
              (frz (or (fx= free0 0) (and (fx> free0 0) (fx= gr 0)) (and (fx< free0 0) (fx= sh 0)) (fx= mn mx))))
         (if frz
-          (lf-init-freeze (i64-vec-set fv (fx+ off 5) 1) (fx+ i 1) n free0 uc)
-          (lf-init-freeze fv (fx+ i 1) n free0 (fx+ uc 1))))))
+          (lf-init-freeze (i64-vec-set fv (fx+ off 5) 1) (fx+ off 8) sb free0 uc)
+          (lf-init-freeze fv (fx+ off 8) sb free0 (fx+ uc 1))))))
 
   ;; Single fused pass accumulating frozen sum sf, unfrozen base sum su, grow weight sum sg, and shrink weight sum ss.
-  (def- lf-rem-and-w ((fv !i64-vec) (i i64) (n i64) (sf i64) (su i64) (sg i64) (ss i64)) -> !i64-vec
-    (if (fx>= i n)
-      (let* ((sb (fxshl n 3))
-             ((v1 !i64-vec) (i64-vec-set fv sb sf))
-             ((v2 !i64-vec) (i64-vec-set v1 (fx+ sb 1) su))
-             ((v3 !i64-vec) (i64-vec-set v2 (fx+ sb 2) sg)))
-        (i64-vec-set v3 (fx+ sb 3) ss))
-      (let* ((off (fxshl i 3))
-             (frz (i64-vec-ref fv (fx+ off 5))))
-        (if (fx= frz 1)
-          (let ((sz (i64-vec-ref fv (fx+ off 6))))
-            (lf-rem-and-w fv (fx+ i 1) n (fx+ sf sz) su sg ss))
-          (let ((base (i64-vec-ref fv off))
-                (gr (i64-vec-ref fv (fx+ off 3)))
-                (sh (i64-vec-ref fv (fx+ off 4))))
-            (lf-rem-and-w fv (fx+ i 1) n sf (fx+ su base) (fx+ sg gr)
-                          (if (fx<= n 262144) (fx+ ss (fx* sh base)) (+ ss (fx* sh base)))))))))
+  (def- lf-rem-and-w ((fv !i64-vec) (off i64) (sb i64) (small-n bool) (sf i64) (su i64) (sg i64) (ss i64)) -> !i64-vec
+    (cond
+      ((fx>= off sb)
+       (let* (((v1 !i64-vec) (i64-vec-set fv sb sf))
+              ((v2 !i64-vec) (i64-vec-set v1 (fx+ sb 1) su))
+              ((v3 !i64-vec) (i64-vec-set v2 (fx+ sb 2) sg)))
+         (i64-vec-set v3 (fx+ sb 3) ss)))
+      ((fx= (i64-vec-ref fv (fx+ off 5)) 1)
+       (let ((sz (i64-vec-ref fv (fx+ off 6))))
+         (lf-rem-and-w fv (fx+ off 8) sb small-n (fx+ sf sz) su sg ss)))
+      (t
+       (let ((base (i64-vec-ref fv off)) (gr (i64-vec-ref fv (fx+ off 3))) (sh (i64-vec-ref fv (fx+ off 4))))
+         (lf-rem-and-w fv (fx+ off 8) sb small-n sf (fx+ su base) (fx+ sg gr)
+                       (if small-n (fx+ ss (fx* sh base)) (+ ss (fx* sh base))))))))
 
-  (def- lf-freeze-rest ((fv !i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx>= i n)
+  (def- lf-freeze-rest ((fv !i64-vec) (off i64) (sb i64)) -> !i64-vec
+    (cond
+      ((fx>= off sb) fv)
+      ((fx= (i64-vec-ref fv (fx+ off 5)) 1)
+       (lf-freeze-rest fv (fx+ off 8) sb))
+      (t
+       (let* ((cl (p/am-clamp-i64 (i64-vec-ref fv off) (i64-vec-ref fv (fx+ off 1)) (i64-vec-ref fv (fx+ off 2))))
+              ((v1 !i64-vec) (i64-vec-set fv (fx+ off 5) 1))
+              ((v2 !i64-vec) (i64-vec-set v1 (fx+ off 6) cl)))
+         (lf-freeze-rest v2 (fx+ off 8) sb)))))
+
+  (def- lf-eval ((fv !i64-vec) (off i64) (sb i64) (pos bool) (mag i64) (mag-ok bool) (sum-w i64) (viol i64)) -> !i64-vec
+    (cond
+      ((fx>= off sb) (i64-vec-set fv sb viol))
+      ((fx= (i64-vec-ref fv (fx+ off 5)) 1)
+       (lf-eval fv (fx+ off 8) sb pos mag mag-ok sum-w viol))
+      (t
+       (let* ((base (i64-vec-ref fv off)) (mn (i64-vec-ref fv (fx+ off 1))) (mx (i64-vec-ref fv (fx+ off 2)))
+              (wi (if pos (i64-vec-ref fv (fx+ off 3)) (fx* (i64-vec-ref fv (fx+ off 4)) base)))
+              (delta (if (and mag-ok (fx< wi 1073741824)) (fx/ (fx* mag wi) sum-w) (/ (* mag wi) sum-w)))
+              (target (if pos (fx+ base delta) (fx- base delta)))
+              (cl (if (and (fx<= mn target) (fx<= target mx)) target (p/am-clamp-i64 target mn mx)))
+              ((v1 !i64-vec) (i64-vec-set fv (fx+ off 6) cl))
+              ((v2 !i64-vec) (i64-vec-set v1 (fx+ off 7) target)))
+         (lf-eval v2 (fx+ off 8) sb pos mag mag-ok sum-w (fx+ viol (fx- cl target)))))))
+
+  (def- lf-apply ((fv !i64-vec) (off i64) (sb i64) (viol i64) (pos bool) (uc i64) (he i64)) -> !i64-vec
+    (cond
+      ((fx>= off sb)
+       (let (((v1 !i64-vec) (i64-vec-set fv (fx+ sb 2) uc)))
+         (i64-vec-set v1 (fx+ sb 3) he)))
+      ((fx= (i64-vec-ref fv (fx+ off 5)) 1)
+       (lf-apply fv (fx+ off 8) sb viol pos uc he))
+      (t
+       (let ((cl (i64-vec-ref fv (fx+ off 6))) (target (i64-vec-ref fv (fx+ off 7)))
+             (mn (i64-vec-ref fv (fx+ off 1))) (mx (i64-vec-ref fv (fx+ off 2))))
+         (cond
+           ((fx= viol 0)
+            (let* ((slack (if pos (fx< cl mx) (fx> cl mn)))
+                   ((v1 !i64-vec) (i64-vec-set fv (fx+ off 5) 1))
+                   ((v2 !i64-vec) (i64-vec-set v1 (fx+ off 7) (if slack 1 0))))
+              (lf-apply v2 (fx+ off 8) sb viol pos uc (if slack 1 he))))
+           ((or (and (fx> viol 0) (fx> cl target)) (and (fx< viol 0) (fx< cl target)))
+            (let* (((v1 !i64-vec) (i64-vec-set fv (fx+ off 5) 1))
+                   ((v2 !i64-vec) (i64-vec-set v1 (fx+ off 7) 0)))
+              (lf-apply v2 (fx+ off 8) sb viol pos uc he)))
+           (t (lf-apply (i64-vec-set fv (fx+ off 7) 0) (fx+ off 8) sb viol pos (fx+ uc 1) he)))))))
+
+  (def- lf-loop ((fv !i64-vec) (sb i64) (small-n bool) (inner i64) (gaps i64) (iters i64)) -> !i64-vec
+    (if (or (fx<= (i64-vec-ref fv (fx+ sb 2)) 0) (fx<= iters 0))
       fv
-      (let* ((off (fxshl i 3))
-             (frz (i64-vec-ref fv (fx+ off 5))))
-        (if (fx= frz 1)
-          (lf-freeze-rest fv (fx+ i 1) n)
-          (let* ((cl (p/am-clamp-i64 (i64-vec-ref fv off) (i64-vec-ref fv (fx+ off 1)) (i64-vec-ref fv (fx+ off 2))))
-                 ((v1 !i64-vec) (i64-vec-set fv (fx+ off 5) 1))
-                 ((v2 !i64-vec) (i64-vec-set v1 (fx+ off 6) cl)))
-            (lf-freeze-rest v2 (fx+ i 1) n))))))
+      (let* (((v0 !i64-vec) (lf-rem-and-w fv 0 sb small-n 0 0 0 0))
+             (rem (fx- inner (fx+ (fx+ gaps (i64-vec-ref v0 sb)) (i64-vec-ref v0 (fx+ sb 1)))))
+             (pos (fx> rem 0)))
+        (if (fx= rem 0)
+          (i64-vec-set (lf-freeze-rest v0 0 sb) (fx+ sb 3) 0)
+          (let ((sw (if pos (i64-vec-ref v0 (fx+ sb 2)) (i64-vec-ref v0 (fx+ sb 3)))))
+            (if (fx= sw 0)
+              (i64-vec-set (lf-freeze-rest v0 0 sb) (fx+ sb 3) 0)
+              (let* ((mag (abs-i64 rem))
+                     ((v1 !i64-vec) (lf-eval v0 0 sb pos mag (fx< mag 1073741824) sw 0))
+                     (viol (i64-vec-ref v1 sb))
+                     ((v2 !i64-vec) (lf-apply v1 0 sb viol pos 0 0)))
+                (if (fx= viol 0) v2 (lf-loop v2 sb small-n inner gaps (fx- iters 1))))))))))
 
-  (def- lf-eval ((fv !i64-vec) (i i64) (n i64) (pos bool) (mag i64) (sum-w i64) (viol i64)) -> !i64-vec
-    (if (fx>= i n)
-      (i64-vec-set fv (fxshl n 3) viol)
-      (let ((off (fxshl i 3)))
-        (if (fx= (i64-vec-ref fv (fx+ off 5)) 1)
-          (lf-eval fv (fx+ i 1) n pos mag sum-w viol)
-          (let* ((base (i64-vec-ref fv off))
-                 (mn (i64-vec-ref fv (fx+ off 1)))
-                 (mx (i64-vec-ref fv (fx+ off 2)))
-                 (wi (if pos (i64-vec-ref fv (fx+ off 3)) (fx* (i64-vec-ref fv (fx+ off 4)) base)))
-                 (delta (if (and (fx< mag 1073741824) (fx< wi 1073741824))
-                          (fx/ (fx* mag wi) sum-w)
-                          (/ (* mag wi) sum-w)))
-                 (target (if pos (fx+ base delta) (fx- base delta)))
-                 (cl (p/am-clamp-i64 target mn mx))
-                 ((v1 !i64-vec) (i64-vec-set fv (fx+ off 6) cl))
-                 ((v2 !i64-vec) (i64-vec-set v1 (fx+ off 7) target)))
-            (lf-eval v2 (fx+ i 1) n pos mag sum-w (fx+ viol (fx- cl target))))))))
+  (def- lf-rem-pass ((fv !i64-vec) (off i64) (sb i64) (rem i64) (chg i64)) -> !i64-vec
+    (cond
+      ((or (fx>= off sb) (fx= rem 0))
+       (let (((v1 !i64-vec) (i64-vec-set fv sb rem)))
+         (i64-vec-set v1 (fx+ sb 1) chg)))
+      ((fx= (i64-vec-ref fv (fx+ off 7)) 0)
+       (lf-rem-pass fv (fx+ off 8) sb rem chg))
+      (t
+       (let ((sz (i64-vec-ref fv (fx+ off 6))))
+         (cond
+           ((and (fx> rem 0) (fx< sz (i64-vec-ref fv (fx+ off 2))))
+            (lf-rem-pass (i64-vec-set fv (fx+ off 6) (fx+ sz 1)) (fx+ off 8) sb (fx- rem 1) 1))
+           ((and (fx< rem 0) (fx> sz (i64-vec-ref fv (fx+ off 1))))
+            (lf-rem-pass (i64-vec-set fv (fx+ off 6) (fx- sz 1)) (fx+ off 8) sb (fx+ rem 1) 1))
+           (t (lf-rem-pass fv (fx+ off 8) sb rem chg)))))))
 
-  (def- lf-apply ((fv !i64-vec) (i i64) (n i64) (viol i64) (pos bool) (uc i64) (he i64)) -> !i64-vec
-    (if (fx>= i n)
-      (let* ((sb (fxshl n 3))
-             ((v1 !i64-vec) (i64-vec-set fv (fx+ sb 2) uc)))
-        (i64-vec-set v1 (fx+ sb 3) he))
-      (let* ((off (fxshl i 3))
-             (frz (i64-vec-ref fv (fx+ off 5))))
-        (if (fx= frz 1)
-          (lf-apply fv (fx+ i 1) n viol pos uc he)
-          (let* ((cl (i64-vec-ref fv (fx+ off 6)))
-                 (target (i64-vec-ref fv (fx+ off 7)))
-                 (mn (i64-vec-ref fv (fx+ off 1)))
-                 (mx (i64-vec-ref fv (fx+ off 2))))
-            (cond
-              ((fx= viol 0)
-               (let* ((slack (if pos (fx< cl mx) (fx> cl mn)))
-                      ((v1 !i64-vec) (i64-vec-set fv (fx+ off 5) 1))
-                      ((v2 !i64-vec) (i64-vec-set v1 (fx+ off 7) (if slack 1 0))))
-                 (lf-apply v2 (fx+ i 1) n viol pos uc (if slack 1 he))))
-              ((or (and (fx> viol 0) (fx> cl target)) (and (fx< viol 0) (fx< cl target)))
-               (let* (((v1 !i64-vec) (i64-vec-set fv (fx+ off 5) 1))
-                      ((v2 !i64-vec) (i64-vec-set v1 (fx+ off 7) 0)))
-                 (lf-apply v2 (fx+ i 1) n viol pos uc he)))
-              (t (lf-apply (i64-vec-set fv (fx+ off 7) 0) (fx+ i 1) n viol pos (fx+ uc 1) he))))))))
-
-  (def- lf-loop ((fv !i64-vec) (n i64) (inner i64) (gaps i64) (iters i64)) -> !i64-vec
-    (let* ((sb (fxshl n 3))
-           (uc (i64-vec-ref fv (fx+ sb 2))))
-      (if (or (fx<= uc 0) (fx<= iters 0))
-        fv
-        (let* (((v0 !i64-vec) (lf-rem-and-w fv 0 n 0 0 0 0))
-               (rem (fx- inner (fx+ (fx+ gaps (i64-vec-ref v0 sb)) (i64-vec-ref v0 (fx+ sb 1)))))
-               (pos (fx> rem 0)))
-          (if (fx= rem 0)
-            (let (((vfr !i64-vec) (lf-freeze-rest v0 0 n)))
-              (i64-vec-set vfr (fx+ sb 3) 0))
-            (let ((sw (if pos (i64-vec-ref v0 (fx+ sb 2)) (i64-vec-ref v0 (fx+ sb 3)))))
-              (if (fx= sw 0)
-                (let (((vfr !i64-vec) (lf-freeze-rest v0 0 n)))
-                  (i64-vec-set vfr (fx+ sb 3) 0))
-                (let* (((v1 !i64-vec) (lf-eval v0 0 n pos (abs-i64 rem) sw 0))
-                       (viol (i64-vec-ref v1 sb))
-                       ((v2 !i64-vec) (lf-apply v1 0 n viol pos 0 0)))
-                  (if (fx= viol 0)
-                    v2
-                    (lf-loop v2 n inner gaps (fx- iters 1)))))))))))
-
-  (def- lf-rem-pass ((fv !i64-vec) (i i64) (n i64) (rem i64) (chg i64)) -> !i64-vec
-    (if (or (fx>= i n) (fx= rem 0))
-      (let* ((sb (fxshl n 3))
-             ((v1 !i64-vec) (i64-vec-set fv sb rem)))
-        (i64-vec-set v1 (fx+ sb 1) chg))
-      (let* ((off (fxshl i 3))
-             (ine (i64-vec-ref fv (fx+ off 7))))
-        (if (fx= ine 0)
-          (lf-rem-pass fv (fx+ i 1) n rem chg)
-          (let ((sz (i64-vec-ref fv (fx+ off 6))))
-            (cond
-              ((and (fx> rem 0) (fx< sz (i64-vec-ref fv (fx+ off 2))))
-               (lf-rem-pass (i64-vec-set fv (fx+ off 6) (fx+ sz 1)) (fx+ i 1) n (fx- rem 1) 1))
-              ((and (fx< rem 0) (fx> sz (i64-vec-ref fv (fx+ off 1))))
-               (lf-rem-pass (i64-vec-set fv (fx+ off 6) (fx- sz 1)) (fx+ i 1) n (fx+ rem 1) 1))
-              (t (lf-rem-pass fv (fx+ i 1) n rem chg))))))))
-
-  (def- lf-rem-loop ((fv !i64-vec) (n i64) (rem i64)) -> !i64-vec
+  (def- lf-rem-loop ((fv !i64-vec) (sb i64) (rem i64)) -> !i64-vec
     (if (fx= rem 0)
       fv
-      (let* ((sb (fxshl n 3))
-             ((v1 !i64-vec) (lf-rem-pass fv 0 n rem 0))
-             (nr (i64-vec-ref v1 sb))
-             (chg (i64-vec-ref v1 (fx+ sb 1))))
-        (if (or (fx= nr 0) (fx= chg 0)) v1 (lf-rem-loop v1 n nr)))))
+      (let* (((v1 !i64-vec) (lf-rem-pass fv 0 sb rem 0))
+             (nr (i64-vec-ref v1 sb)) (chg (i64-vec-ref v1 (fx+ sb 1))))
+        (if (or (fx= nr 0) (fx= chg 0)) v1 (lf-rem-loop v1 sb nr)))))
 
-  (def- lf-sum-sizes-mut ((fv !i64-vec) (i i64) (n i64) (acc i64)) -> !i64-vec
-    (if (fx>= i n)
-      (i64-vec-set fv (fxshl n 3) acc)
-      (let ((sz (i64-vec-ref fv (fx+ (fxshl i 3) 6))))
-        (lf-sum-sizes-mut fv (fx+ i 1) n (fx+ acc sz)))))
+  (def- lf-sum-sizes-mut ((fv !i64-vec) (off i64) (sb i64) (acc i64)) -> !i64-vec
+    (if (fx>= off sb)
+      (i64-vec-set fv sb acc)
+      (let ((sz (i64-vec-ref fv (fx+ off 6))))
+        (lf-sum-sizes-mut fv (fx+ off 8) sb (fx+ acc sz)))))
 
-  (def- lf-sum-sizes ((fv &i64-vec) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) acc (lf-sum-sizes fv (fx+ i 1) n (fx+ acc (i64-vec-ref fv (fx+ (fxshl i 3) 6))))))
-
-  ;; Sizes of the first n items of its into reusable scratch !i64-vec (size at slot 8k+6); empty vec on out-of-envelope.
+  ;; Sizes of the first n items of its into reusable scratch !i64-vec (size at slot 8k+6, total sum at slot sb).
   (def- solve-line-flex! ((its (list FlexWrapItem)) (n i64) (c-main i64) (line-gaps i64) (buf !i64-vec)) -> !i64-vec
-    (let* ((need (fx+ (fxshl n 3) 4))
+    (let* ((sb (fxshl n 3)) (need (fx+ sb 4))
            ((b0 !i64-vec) (if (fx>= (i64-vec-len buf) need) buf (i64-vec-make need 0)))
-           ((v0 !i64-vec) (lf-fill its 0 n b0 0)))
+           ((v0 !i64-vec) (lf-fill its 0 sb b0 0 0)))
       (if (fx= (i64-vec-len v0) 0)
         v0
-        (let* ((sb (fxshl n 3))
-               (hyp (i64-vec-ref v0 (fx+ sb 1)))
-               (free0 (fx- c-main (fx+ hyp line-gaps)))
-               ((v1 !i64-vec) (lf-init-freeze v0 0 n free0 0))
-               ((v2 !i64-vec) (lf-loop v1 n c-main line-gaps n)))
-          (if (fx= (i64-vec-ref v2 (fx+ sb 3)) 0)
-            v2
-            (let* (((v2s !i64-vec) (lf-sum-sizes-mut v2 0 n 0))
-                   (rem (fx- c-main (fx+ line-gaps (i64-vec-ref v2s sb)))))
-              (lf-rem-loop v2s n rem)))))))
+        (let* ((hyp (i64-vec-ref v0 (fx+ sb 1)))
+               (wfl (i64-vec-ref v0 (fx+ sb 2)))
+               (free0 (fx- c-main (fx+ hyp line-gaps))))
+          (if (or (fx= free0 0)
+                  (and (fx> free0 0) (fx= (fxand wfl 1) 0))
+                  (and (fx< free0 0) (fx= (fxand wfl 2) 0)))
+            (i64-vec-set v0 sb hyp)
+            (let* (((v1 !i64-vec) (lf-init-freeze v0 0 sb free0 0))
+                   ((v2 !i64-vec) (lf-loop v1 sb (fx<= n 262144) c-main line-gaps n)))
+              (if (fx= (i64-vec-ref v2 (fx+ sb 3)) 0)
+                (lf-sum-sizes-mut v2 0 sb 0)
+                (let* (((v2s !i64-vec) (lf-sum-sizes-mut v2 0 sb 0))
+                       (sum0 (i64-vec-ref v2s sb))
+                       (rem0 (fx- c-main (fx+ line-gaps sum0)))
+                       ((v3 !i64-vec) (lf-rem-loop v2s sb rem0))
+                       (rem1 (if (fx= rem0 0) 0 (i64-vec-ref v3 sb))))
+                  (i64-vec-set v3 sb (fx+ sum0 (fx- rem0 rem1)))))))))))
 
   ;; Walk pre-ordered flex lines linearly in O(n-lines) time to populate each line's cross-axis start offset.
   (def- build-line-cross-pos ((ls (list LineSpec)) (n-lines i64) (wrap-mode i64)
@@ -542,7 +523,7 @@
         (build-line-cross-pos (cdr ls) n-lines wrap-mode lead eff-gap (fx+ ord 1) nxt
                               (i64-vec-set posv l cursor)))))
 
-  ;; A line's justify plan (lead . (slot . thr)): two conses, cheaper per line than a struct and its accessors.
+  ;; A line's justify plan (lead . (slot . thr)): two conses, pinned by Wave 1C Lean AST check.
   (def- jplan ((lead i64) (slot i64) (thr i64)) -> (pair i64 (pair i64 i64))
     (cons lead (cons slot thr)))
 
@@ -592,7 +573,7 @@
              ((fv !i64-vec) (solve-line-flex! rest ln c-main line-gaps buf)))
         (if (fx= (i64-vec-len fv) 0)
           (cons nil -1)
-          (let* ((used (fx+ (lf-sum-sizes fv 0 ln 0) line-gaps))
+          (let* ((used (fx+ (i64-vec-ref fv (fxshl ln 3)) line-gaps))
                  (jp (justify-plan justify (fx- c-main used) ln))
                  (er (emit-line-rects rest fv 0 ln l is-col (i64-vec-ref posv l) (linespec-cross sp)
                                       (car jp) (+ main-gap (car (cdr jp))) (cdr (cdr jp)) acc)))
