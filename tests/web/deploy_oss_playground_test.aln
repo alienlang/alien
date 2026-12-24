@@ -261,6 +261,7 @@
          (_c (git! work (list "checkout" "--" app)))
          (stamp (git! bare (list "show" "refs/heads/gh-pages:playground/BUILD_SHA.txt")))
          (ch (s/split-lines (git! bare (list "diff-tree" "--no-commit-id" "--name-only" "-r" "refs/heads/gh-pages"))))
+         (expected "Yariv Sadan <12111+yariv@users.noreply.github.com>")
          (who (git! bare (list "log" "-1" "--format=%an <%ae>|%cn <%ce>" "refs/heads/gh-pages"))) (r2 (deploy root work nil))
          (p0 (pages-oid bare)) (old (git! work (list "rev-parse" "HEAD~3"))) (rb (deploy root work (list "--ref" old))) (p1 (pages-oid bare)))
     (->> fails
@@ -270,7 +271,7 @@
          (chk (equal stamp (s/trim (cat "input_sha256=" live "\nsource_main=" head))) "deploy: BUILD_SHA.txt carries input_sha256 + source_main")
          (chk (and (not (null ch)) (equal (first-non-pg ch) "")) "deploy: committed tree touches only playground/")
          (chk (equal (git! bare (list "show" "refs/heads/gh-pages:docs/x.html")) "keep") "deploy: preserves non-playground pages content")
-         (chk (equal who "Yariv Sadan <yarivmeta@users.noreply.github.com>|Yariv Sadan <yarivmeta@users.noreply.github.com>") "deploy: commit identity")
+         (chk (equal who (cat expected "|" expected)) "deploy: commit identity")
          (chk (and (fx= (at r2 0) 0) (s/contains (at r2 1) "skipping deploy")) "deploy: idempotent skip once up-to-date")
          (chk (and (fx= (at rb 0) 1) (s/contains (at rb 1) "refusing to roll back a newer deployment") (equal p0 p1))
               "deploy: an older commit never rolls back a newer live deployment")
