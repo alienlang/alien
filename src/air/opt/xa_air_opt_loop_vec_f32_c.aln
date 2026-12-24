@@ -2577,34 +2577,35 @@
     ((let ((iv (xa-air-blk-insts (vec-ref blks b)))) (xa-air-f32c-has-cvt-iv-p iv 0 (vec-len iv))) t)
     (t (xa-air-f32c-has-cvt-p blks (fx+ b 1) nb))))
 
-;; Collect known-quiet `f32` defs in `q32` and `l.cvt.f64.f32` var defs in `cvt-m` across `iv[i..n)`.
-(def- xa-air-f32c-scan-iv ((iv vec) (i i64) (n i64) q32 cvt-m)
+;; Collect known-quiet `f32` defs in `q32` and `l.cvt.f64.f32` var defs in `cvt-m` across `iv[i..n)`. Wasm32 (`wasm-p`) admits
+;; arithmetic only: the integer code of `l.f16.widen` keeps NaN payloads which a deterministic engine canonicalizes on demotion.
+(def- xa-air-f32c-scan-iv ((iv vec) (i i64) (n i64) wasm-p q32 cvt-m)
   (if (fx>= i n)
     (cons q32 cvt-m)
     (let* ((ins (vec-ref iv i))
            (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
       (cond
-        ((xa-lvf-quiet-f32-op-p op)
+        ((and (xa-lvf-quiet-f32-op-p op) (not (and wasm-p (equal op "l.f16.widen"))))
          (let ((ds (xa-air-inst-dsts ins)))
            (if (and (pairp ds) (null (cdr ds)) (xa-air-f32c-ty-eq-p (xa-air-v-param-type (car ds)) "f32"))
-             (xa-air-f32c-scan-iv iv (fx+ i 1) n (put q32 (xa-air-v-dst-name (car ds)) t) cvt-m)
-             (xa-air-f32c-scan-iv iv (fx+ i 1) n q32 cvt-m))))
+             (xa-air-f32c-scan-iv iv (fx+ i 1) n wasm-p (put q32 (xa-air-v-dst-name (car ds)) t) cvt-m)
+             (xa-air-f32c-scan-iv iv (fx+ i 1) n wasm-p q32 cvt-m))))
         ((equal op "l.cvt.f64.f32")
          (let ((ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
            (if (and (pairp ds) (null (cdr ds)) (pairp as) (null (cdr as))
                     (eq (xa-air-v-op-tag (car as)) 'var)
                     (xa-air-f32c-ty-eq-p (xa-air-v-param-type (car ds)) "f64"))
-             (xa-air-f32c-scan-iv iv (fx+ i 1) n q32 (put cvt-m (xa-air-v-dst-name (car ds)) (xa-air-v-op-arg1 (car as))))
-             (xa-air-f32c-scan-iv iv (fx+ i 1) n q32 cvt-m))))
-        (t (xa-air-f32c-scan-iv iv (fx+ i 1) n q32 cvt-m))))))
+             (xa-air-f32c-scan-iv iv (fx+ i 1) n wasm-p q32 (put cvt-m (xa-air-v-dst-name (car ds)) (xa-air-v-op-arg1 (car as))))
+             (xa-air-f32c-scan-iv iv (fx+ i 1) n wasm-p q32 cvt-m))))
+        (t (xa-air-f32c-scan-iv iv (fx+ i 1) n wasm-p q32 cvt-m))))))
 
 ;; Scan all blocks `blks[b..nb)` for quiet `f32` defs and `l.cvt.f64.f32` defs.
-(def- xa-air-f32c-scan-blks ((blks vec) (b i64) (nb i64) q32 cvt-m)
+(def- xa-air-f32c-scan-blks ((blks vec) (b i64) (nb i64) wasm-p q32 cvt-m)
   (if (fx>= b nb)
     (cons q32 cvt-m)
     (let* ((iv (xa-air-blk-insts (vec-ref blks b)))
-           (r (xa-air-f32c-scan-iv iv 0 (vec-len iv) q32 cvt-m)))
-      (xa-air-f32c-scan-blks blks (fx+ b 1) nb (car r) (cdr r)))))
+           (r (xa-air-f32c-scan-iv iv 0 (vec-len iv) wasm-p q32 cvt-m)))
+      (xa-air-f32c-scan-blks blks (fx+ b 1) nb wasm-p (car r) (cdr r)))))
 
 ;; Collect `(dn -> src-x)` folds and key list `ks` for `(l.cvt.f32.f64 (var v))` where `v = (l.cvt.f64.f32 src-x)` and `src-x` is quiet `f32`.
 (def- xa-air-f32c-collect-iv ((iv vec) (i i64) (n i64) q32 cvt-m raw-sm ks)
@@ -2697,13 +2698,20 @@
                     niv (xa-air-blk-term blk) (xa-air-blk-attrs blk)))))
       (xa-air-f32c-drop-blks blks (fx+ b 1) nb drop-m (cons nb1 acc)))))
 
-;; Core of `xa-air-opt-l-f32-cvt-fold-fn` after caller already verified `-O2`, non-`tgt-wasm`, and `has-cvt-p`.
+;; True for a strict `-O2` body whose conversion pairs may fold. A Wasm32 `f32` operation returns a canonical or arithmetic
+;; NaN, and promoting then demoting it may return that same NaN. No `--wasm-compact` module changes, nor its `-O2` bodies.
+(def xa-air-f32c-fold-target-p (fn) -> bool
+  (let ((at (xa-air-fn-attrs fn)))
+    (and (xa-air-o2-only-fn-p fn) (not (and (xa-air-v-has-attr-p at "tgt-wasm") (xa-air-v-has-attr-p at "wasm-compact-mod"))))))
+
+;; Core of `xa-air-opt-l-f32-cvt-fold-fn` after caller already verified `xa-air-f32c-fold-target-p` and `has-cvt-p`. On Wasm32
+;; `xa-air-f32k-dead-widens` admits no promotion which DCE may keep, and none at all if some block is unreachable.
 (def xa-air-opt-l-f32-cvt-fold-core (fn (blks vec) (nb i64))
-  (let* ((sc (xa-air-f32c-scan-blks blks 0 nb (map) (map)))
-         (q32 (car sc)) (cvt-m (cdr sc)))
+  (let* ((wasm-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "tgt-wasm"))
+         (sc (xa-air-f32c-scan-blks blks 0 nb wasm-p (map) (map))) (q32 (car sc)) (cvt-m (cdr sc)))
     (if (or (fx= (map-len q32) 0) (fx= (map-len cvt-m) 0))
       fn
-      (let* ((cr (xa-air-f32c-collect-blks blks 0 nb q32 cvt-m (map) nil))
+      (let* ((cr (xa-air-f32c-collect-blks blks 0 nb q32 (if wasm-p (xa-air-f32k-dead-widens fn blks nb cvt-m) cvt-m) (map) nil))
              (raw-sm (car cr)) (ks (cdr cr)))
         (if (null ks)
           fn
@@ -2718,11 +2726,10 @@
                   (xa-air-opt-rebuild-fn-bi fn (car (xa-air-opt-dce-with-rpo blks2 bi nil)) bi)
                   (xa-air-opt-dce-fn (xa-air-opt-rebuild-fn fn blks2)))))))))))
 
-;; Strictly `-O2`-only native AIR-L fold eliminating redundant `l.cvt.f32.f64 (l.cvt.f64.f32 x)` on quiet `f32`
-;; chains via direct SSA use substitution, instruction deletion, and dead-widen DCE (zero `l.copy` ops).
-;; Skips `tgt-wasm` because WebAssembly promote/demote may canonicalize non-canonical qNaN payloads.
+;; Strictly `-O2`-only AIR-L fold of `l.cvt.f32.f64 (l.cvt.f64.f32 x)` by SSA use substitution, deletion and dead-widen DCE
+;; (zero `l.copy` ops). `x` must be an arithmetic result, since the pair quiets raw bits; on Wasm32 the promotion must die too.
 (def xa-air-opt-l-f32-cvt-fold-fn (fn)
-  (if (or (not (xa-air-o2-only-fn-p fn)) (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "tgt-wasm"))
+  (if (not (xa-air-f32c-fold-target-p fn))
     fn
     (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)))
       (if (or (fx<= nb 0) (not (xa-air-f32c-has-cvt-p blks 0 nb)))

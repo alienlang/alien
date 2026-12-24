@@ -3,7 +3,8 @@
 ;;; Copies signed zeros, NaN payloads, subnormals and infinities, narrows f64 constants which round, overflow or
 ;;; underflow, and gathers and scatters at large constant offsets. A negative index counts from the end, so it must not
 ;;; pass for a proven one, and an index that leaves the vector or wraps around must trap at every level. Compare x86-64
-;;; (-O1, -O2, -Os, no AVX2), `alien-eval`, AArch64 and Wasm32.
+;;; (-O1, -O2, -Os, no AVX2), `alien-eval`, AArch64 and Wasm32. On Wasm32, also decode the emitted code: a narrowed literal
+;;; is one `f32.const` in every profile, a NaN is demoted at run time, and arithmetic results are not converted twice at -O2.
 ;;; Usage: [ALIEN=...] [EVAL=...] [IRV=...] [SELFTEST_COMPILER=...] ./tests/multi_target/w4o_f32_const_disp_test.aln
 
 (import str :as s)
@@ -427,6 +428,384 @@
              "x86-64 -O2 literal f32 spill remat shrinks frame (<= 0x50) and spill moves"
              (cat "frame=" (str fb) " B, " (str nrbp) " rbp refs")))))))
 
+;;; Narrowed literals on Wasm32. Each row is `(decimal f64-bits f32-bits)`: zeros, inexact values, ties to even both ways, the
+;;; least subnormal and its half, the greatest subnormal, rounding up to the least normal, overflow, and underflow.
+
+;; Return the rows of finite literals.
+(def- lit-rows () -> (list any)
+  '(("0.0" 0 0) ("-0.0" -9223372036854775808 2147483648) ("0.1" 4591870180066957722 1036831949)
+    ("-0.1" -4631501856787818086 3184315597) ("16777217.0" 4715268810125344768 1266679808)
+    ("1.0000000596046448" 4607182419068452864 1065353216) ("1.0000001788139343" 4607182419605323776 1065353218)
+    ("1.000000059604645" 4607182419068452865 1065353217) ("-1.0000001788139343" -4616189617249452032 3212836866)
+    ("1.401298464324817e-45" 3936146074321813504 1) ("7.006492321624085e-46" 3931642474694443008 0)
+    ("7.006492321624087e-46" 3931642474694443009 1) ("2.1019476964872256e-45" 3938397874135498752 2)
+    ("-7.006492321624085e-46" -5291729562160332800 2147483648) ("1.1754942106924411e-38" 4039728864677593088 8388607)
+    ("1.1754942807573643e-38" 4039728865214464000 8388608) ("1.1754942807573642e-38" 4039728865214463999 8388607)
+    ("1.1754943508222875e-38" 4039728865751334912 8388608) ("3.4028234663852886e+38" 5183643170566569984 2139095039)
+    ("3.4028235677973366e+38" 5183643170835005440 2139095040) ("3.4028235677973362e+38" 5183643170835005439 2139095039)
+    ("-3.4028235677973366e+38" -4039728866019770368 4286578688) ("1.0e300" 9094988921128908188 2139095040)
+    ("-1.0e300" -128383115725867620 4286578688) ("1.0e-60" 3709195899275879974 0) ("-1.0e-60" -5514176137578895834 2147483648)))
+
+;; Return field `j` of each of `rows` between `pre` and `post`, prepended to the reversed list `acc`.
+(def- row-strs ((rows (list any)) (j i64) (pre str) (post str) (acc (list str))) -> (list str)
+  (if (null rows) (reverse acc) (row-strs (cdr rows) j pre post (cons (cat pre (str (nth j (car rows))) post) acc))))
+
+;; Print each literal twice: folded as an operand of `f32-fma`, and narrowed at run time from a list. Print then a chain of
+;; binary32 operations over subnormal, overflowing, infinite and NaN inputs, whose results must survive the conversions.
+(def- lit-src ((rows (list any))) -> str
+  (cat "(def- lits ((one f64)) -> (list i64) (list "
+       (string-join (row-strs rows 0 "(f64->f32-bits (f32-fma one " " -0.0))" nil) "\n  ") "))
+(def- narrow ((xs (list f64)) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (narrow (cdr xs) (cons (f64->f32-bits (f32-round (car xs))) acc))))
+(def- chain ((v !f32-vec) (s &f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((x (f32-vec-ref s i)) (y (f32-round (f64* x 0.1))) (z (f32-round (f64+ (f32-round (f64- y 1.0e-39)) x)))
+           (w (f32-round (f64* (f32-fma z y 1.0e-45) z))))
+      (chain (f32-vec-set v i (f64/ w y)) s (fx+ i 1) n))))
+(def- fill ((v !f32-vec) (i i64) (bs (list i64))) -> !f32-vec
+  (if (null bs) v (fill (f32-vec-set v i (f32-bits->f64 (car bs))) (fx+ i 1) (cdr bs))))
+(def- show ((v &f32-vec) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) \",\")
+    (let ((x (f32-vec-ref v i))) (show v (fx+ i 1) n (cons (if (f64= x x) (str (f64->f32-bits x)) \"nan\") acc)))))
+(def- commas ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) \",\") (commas (cdr xs) (cons (str (car xs)) acc))))
+(def xa-cli-main () -> i64 !io
+  (let* ((s (fill (f32-vec-make 16 1.5) 0 (list 0 2147483648 1 8388607 8388608 2139095039 4286578687 2139095040 4286578688
+                    2139095041 4290772993 1036831949 1065353217 3212836865))))
+    (print (commas (lits (f64/ (f32-vec-ref s 14) 1.5)) nil))) (print (commas (narrow (list "
+       (string-join (row-strs rows 0 "" "" nil) " ") ") nil) nil))
+  (let ((s (fill (f32-vec-make 16 1.5) 0 (list 0 2147483648 1 8388607 8388608 2139095039 4286578687 2139095040 4286578688
+                   2139095041 4290772993 1036831949 1065353217 3212836865))))
+    (print (show (chain (f32-vec-make 16 0.0) s 0 16) 0 16 nil))) 0)\n"))
+
+;;; Pure-Alien decoder of the Wasm code section, stricter than its model in `w4k_avx2_mem_vbcast_parity_test.aln`. A reader takes an
+;;; offset and returns the next one, or -1 past `end` and for each overlong integer, unknown opcode, reserved subopcode or type
+;;; outside Core 2.0. It checks that blocks nest and that `else` and `catch` are inside one, but not inside which kind, and it
+;;; validates neither the stack nor indices or alignments.
+
+;; Decode an unsigned LEB128 u32 at `bs[p..end)` from bit `sh` on. Return `(value . next)`, or `(-1 . -1)`.
+(def- u32-at ((bs str) (p i64) (end i64) (acc i64) (sh i64)) -> (pair i64 i64)
+  (if (or (fx< p 0) (fx>= p end)) (cons -1 -1)
+    (let* ((b (at bs p)) (v (fxor acc (fxshl (fxand b 127) sh))))
+      (cond ((and (fx= sh 28) (fx> b 15)) (cons -1 -1)) ((fx< b 128) (cons v (fx+ p 1))) (t (u32-at bs (fx+ p 1) end v (fx+ sh 7)))))))
+
+;; Skip `n` bytes.
+(def- skip-n ((p i64) (end i64) (n i64)) -> i64 (if (or (fx< p 0) (fx< n 0) (fx> n (fx- end p))) -1 (fx+ p n)))
+
+;; Skip `n` unsigned integers.
+(def- skip-u32s ((bs str) (p i64) (end i64) (n i64)) -> i64
+  (cond ((fx< p 0) -1) ((fx<= n 0) p) (t (skip-u32s bs (cdr (u32-at bs p end 0 0)) end (fx- n 1)))))
+
+;; Skip a signed LEB128 integer of at most `k` bytes. The bits of its last possible byte above `top` must repeat the sign.
+(def- skip-sleb ((bs str) (p i64) (end i64) (k i64) (top i64)) -> i64
+  (if (or (fx< p 0) (fx>= p end)) -1
+    (let ((b (at bs p)))
+      (cond ((fx> k 1) (if (fx< b 128) (fx+ p 1) (skip-sleb bs (fx+ p 1) end (fx- k 1) top)))
+            ((or (fx< b top) (and (fx< b 128) (fx>= b (fx- 128 top)))) (fx+ p 1)) (t -1)))))
+
+;; Skip one byte, which must be one of `tys`.
+(def- skip-type ((bs str) (p i64) (end i64) (tys (list i64))) -> i64
+  (if (or (fx< p 0) (fx>= p end) (not (member (at bs p) tys))) -1 (fx+ p 1)))
+
+;; Return the reference types of Core 2.0: `externref` and `funcref`.
+(def- ref-types () -> (list i64) '(111 112))
+
+;; Return the value types of Core 2.0: the reference types, `v128`, `f64`, `f32`, `i64` and `i32`.
+(def- val-types () -> (list i64) '(111 112 123 124 125 126 127))
+
+;; Skip a block type: empty, one value type, or a type index of 33 signed bits, which must not be negative.
+(def- skip-block-type ((bs str) (p i64) (end i64)) -> i64
+  (let* ((b (if (fx< p end) (at bs p) 65)) (idx-p (or (fx< b 64) (fx> b 127))) (q (if idx-p (skip-sleb bs p end 5 16) -1)))
+    (cond ((not idx-p) (if (fx= b 64) (fx+ p 1) (skip-type bs p end (val-types)))) ((or (fx< q 0) (fx> (at bs (fx- q 1)) 63)) -1) (t q))))
+
+;; Skip the subopcode and the immediates of a `0xfc` instruction.
+(def- skip-fc ((bs str) (p i64) (end i64)) -> i64
+  (let* ((r (u32-at bs p end 0 0)) (s (car r)) (q (cdr r)))
+    (cond ((or (fx< s 0) (fx> s 17)) -1) ((fx< s 8) q) (t (skip-u32s bs q end (if (member s '(8 10 12 14)) 2 1))))))
+
+;; Skip the subopcode and the immediates of a `0xfd` SIMD instruction.
+(def- skip-simd ((bs str) (p i64) (end i64)) -> i64
+  (let* ((r (u32-at bs p end 0 0)) (s (car r)) (q (cdr r)))
+    (cond ((or (fx< s 0) (fx> s 255) (member s '(154 162 165 166 175 176 178 179 180 187 194 197 198 207 208 210 211 212 226 238))) -1)
+          ((or (fx< s 12) (fx= s 92) (fx= s 93)) (skip-u32s bs q end 2))
+          ((fx< s 14) (skip-n q end 16))
+          ((and (fx> s 20) (fx< s 35)) (skip-n q end 1))
+          ((and (fx> s 83) (fx< s 92)) (skip-n (skip-u32s bs q end 2) end 1))
+          (t q))))
+
+;; Skip the immediates of the opcode `op`, which start at `p`.
+(def- skip-imm ((bs str) (op i64) (p i64) (end i64)) -> i64
+  (cond ((or (member op '(0 1 5 11 15 25 26 27 209)) (and (fx> op 68) (fx< op 197))) p)
+        ((member op '(2 3 4 6)) (skip-block-type bs p end))
+        ((or (member op '(7 8 9 12 13 16 18 24 63 64 210)) (and (fx> op 31) (fx< op 39))) (skip-u32s bs p end 1))
+        ((or (fx= op 17) (fx= op 19) (and (fx> op 39) (fx< op 63))) (skip-u32s bs p end 2))
+        ((fx= op 14) (let ((r (u32-at bs p end 0 0))) (skip-u32s bs (cdr r) end (fx+ (car r) 1))))
+        ((fx= op 28) (let ((r (u32-at bs p end 0 0))) (if (fx= (car r) 1) (skip-type bs (cdr r) end (val-types)) -1)))
+        ((fx= op 65) (skip-sleb bs p end 5 8)) ((fx= op 66) (skip-sleb bs p end 10 1))
+        ((fx= op 67) (skip-n p end 4)) ((fx= op 68) (skip-n p end 8)) ((fx= op 208) (skip-type bs p end (ref-types)))
+        ((fx= op 252) (skip-fc bs p end)) ((fx= op 253) (skip-simd bs p end)) (t -1)))
+
+;; Read a little-endian u32.
+(def- le32 ((bs str) (p i64)) -> i64
+  (fxor (at bs p) (fxor (fxshl (at bs (fx+ p 1)) 8) (fxor (fxshl (at bs (fx+ p 2)) 16) (fxshl (at bs (fx+ p 3)) 24)))))
+
+;; Return the instructions `(opcode . bits)` of the body `bs[p..end)` at the nesting `depth` in reverse onto `acc`, or nil unless
+;; its last `end` closes the function at `end`. Only `f32.const` (67) and `f64.const` (68) have bits other than 0.
+(def- body-ops ((bs str) (p i64) (end i64) (depth i64) (acc (list any))) -> (list any)
+  (if (fx>= p end) nil
+    (let* ((op (at bs p)) (p1 (fx+ p 1)) (q (skip-imm bs op p1 end))
+           (d (cond ((member op '(2 3 4 6)) (fx+ depth 1)) ((or (fx= op 11) (fx= op 24)) (fx- depth 1)) (t depth))))
+      (if (or (fx< q 0) (and (fx< depth 2) (member op '(5 7 24 25)))) nil
+        (let ((a (cons (cons op (cond ((fx= op 67) (le32 bs p1)) ((fx= op 68) (+ (le32 bs p1) (* 4294967296 (le32 bs (fx+ p1 4))))) (t 0))) acc)))
+          (cond ((fx> d 0) (body-ops bs q end d a)) ((fx= q end) a) (t nil)))))))
+
+;; Skip `n` groups of locals, each a count and a value type.
+(def- skip-locals ((bs str) (p i64) (end i64) (n i64)) -> i64
+  (if (or (fx< p 0) (fx<= n 0)) p (skip-locals bs (skip-type bs (skip-u32s bs p end 1) end (val-types)) end (fx- n 1))))
+
+;; Decode `n` function bodies which fill `bs[p..end)`. Return their instruction lists, or nil.
+(def- code-bodies ((bs str) (p i64) (end i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx<= n 0) (if (and (fx= n 0) (fx= p end)) acc nil)
+    (let* ((r (u32-at bs p end 0 0)) (e (skip-n (cdr r) end (car r))) (l (u32-at bs (cdr r) e 0 0)) (q (skip-locals bs (cdr l) e (car l)))
+           (ops (if (fx< q 0) nil (body-ops bs q e 1 nil))))
+      (if (null ops) nil (code-bodies bs e end (fx- n 1) (cons ops acc))))))
+
+;; Walk the sections of `bs[p..n)`, which must end at `n`, and decode its only code section. Return the bodies `found`, or nil.
+(def- wasm-sections ((bs str) (p i64) (n i64) (found (list any))) -> (list any)
+  (if (fx= p n) found
+    (let* ((r (u32-at bs (fx+ p 1) n 0 0)) (e (skip-n (cdr r) n (car r))) (id (at bs p)))
+      (cond ((or (fx< e 0) (fx> id 13)) nil) ((not (fx= id 10)) (wasm-sections bs e n found))
+            (t (let* ((c (u32-at bs (cdr r) e 0 0)) (fs (code-bodies bs (cdr c) e (car c) nil)))
+                 (if (or found (null fs)) nil (wasm-sections bs e n fs))))))))
+
+;; Return the header of a Wasm module of version 1.
+(def- wasm-magic () -> str (bytes-concat (list (bytes-u32 1836278016) (bytes-u32 1))))
+
+;; Decode the module `bs`: a nonempty list with the instructions of each function in reverse, or nil for a malformed one.
+(def- wasm-bodies ((bs str)) -> (list any)
+  (if (and (fx>= (len bs) 8) (equal (sub bs 0 8) (wasm-magic))) (wasm-sections bs 8 (len bs) nil) nil))
+
+;; Return a module whose bytes after the header are `xs`.
+(def- wasm-of ((xs (list i64))) -> str
+  (bytes-concat (cons (wasm-magic) (map-list (lambda ((x i64)) -> str (bytes-byte x)) xs nil))))
+
+;; Map `f` over `xs`, onto the reversed `acc`.
+(def- map-list (f (xs (list any)) (acc (list any))) -> (list any)
+  (if (null xs) (reverse acc) (map-list f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+;; Decode a module with one function without locals, whose code is `ops`.
+(def- decode-ops ((ops (list i64))) -> (list any)
+  (wasm-bodies (wasm-of (append (list 10 (fx+ (len ops) 3) 1 (fx+ (len ops) 1) 0) ops))))
+
+;; Count the elements of `xs` which `decode` accepts.
+(def- count-decoded (decode (xs (list any)) (n i64)) -> i64
+  (if (null xs) n (count-decoded decode (cdr xs) (if (null (funcall decode (car xs))) n (fx+ n 1)))))
+
+;; Return the integers from 0 to `i`, onto `acc`.
+(def- upto ((i i64) (acc (list i64))) -> (list i64) (if (fx< i 0) acc (upto (fx- i 1) (cons i acc))))
+
+;; True when `decode` accepts, of all possible bytes, the types `good` only.
+(def- only-types-p (decode (good (list i64))) -> bool
+  (and (fx= (count-decoded decode good 0) (len good)) (fx= (count-decoded decode (upto 255 nil) 0) (len good))))
+
+;; Check each place of a type: `ref.null`, `select`, the locals and a block, where 0 to 63 are type indices and 64 is empty. A
+;; `select` has exactly one type, and no type index is negative.
+(def- check-decoder-types () -> i64 !io
+  (let ((bad '((28 0 11) (28 2 127 127 11) (28 1 64 11) (208 127 11) (208 64 11) (2 128 64 11 11) (3 255 127 11 11) (4 128 128 128 128 112 11 11)
+               (2 255 255 255 255 127 11 11))))
+    (+ (ck (only-types-p (lambda ((b i64)) -> (list any) (decode-ops (list 208 b 26 11))) (ref-types)) "decoder checks the type of ref.null" "")
+       (ck (only-types-p (lambda ((b i64)) -> (list any) (decode-ops (list 28 1 b 11))) (val-types)) "decoder checks the type of select" "")
+       (ck (only-types-p (lambda ((b i64)) -> (list any) (wasm-bodies (wasm-of (list 10 6 1 4 1 1 b 11)))) (val-types)) "decoder checks the types of locals" "")
+       (ck (only-types-p (lambda ((b i64)) -> (list any) (decode-ops (list 2 b 11 11))) (append (upto 64 nil) (val-types))) "decoder checks block types" "")
+       (ck (fx= (count-decoded decode-ops bad 0) 0) "decoder refuses malformed types and negative type indices" (str (count-decoded decode-ops bad 0))))))
+
+;; Check the decoder itself: it reads well-formed code, and refuses truncated or overlong integers, unknown opcodes and
+;; subopcodes, unbalanced blocks, and sizes which do not match.
+(def- check-decoder () -> i64 !io
+  (let ((good '((11) (67 0 0 128 63 26 11) (32 255 255 255 255 15 26 11) (65 128 128 128 128 120 26 11) (65 255 255 255 255 7 26 11)
+                (66 128 128 128 128 128 128 128 128 128 127 26 11) (2 64 11 11) (4 127 5 11 11) (3 128 128 128 128 15 11 11) (2 192 0 11 11) (14 1 0 0 11) (28 1 127 11)
+                (252 10 0 0 11) (253 12 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 11) (253 84 0 0 1 11) (253 255 1 11)))
+        (leb '((32 128) (32 128 11) (32 128 128 128 128 128 0 11) (32 255 255 255 255 16 11) (65 128 128 128 128 8 11) (65 255 255 255 255 119 11)
+               (65 128 128 128 128 128 0 11) (66 128 128 128 128 128 128 128 128 128 1 11) (3 128 128 128 128 16 11 11) (14 2 0 0) (253 128)))
+        (ops '((10 11) (39 11) (197 11) (208) (255 11) (252 11) (252 18 0 11) (252 128) (253 154 1 11) (253 238 1 11) (253 128 2 11) (2 65 11 11)))
+        (cut '((1) (2 64 11) (11 1) (5 11) (25 11) (67 0 0 11) (68 0 0 0 0 0 0 11) (253 12 0 0 11) (253 21) (253 84 0 0) (28 9 127 11) (40 2)))
+        (secs '((10 4 1 2 0) (10 5 1 2 0 11) (10 4 2 2 0 11) (10 4 1 3 0 11) (10 4 1 1 0 11) (10 128) (10 128 128 128 128 16) (10 4 1 2 1 11)
+                (10 4 1 2 0 11 0) (14 0 10 4 1 2 0 11) (10 4 1 2 0 11 10 4 1 2 0 11) (0 0) (10 1 0) (10 0)))
+        (dec (lambda ((xs (list i64))) -> (list any) (wasm-bodies (wasm-of xs)))))
+    (+ (ck (fx= (count-decoded decode-ops good 0) (len good)) "decoder reads well-formed code" (str (count-decoded decode-ops good 0)))
+       (ck (and (equal (decode-ops '(68 1 0 0 0 0 0 240 255 182 67 0 0 128 63 11)) '(((11 . 0) (67 . 1065353216) (182 . 0) (68 . 18442240474082181121))))
+                (equal (len (funcall dec '(0 1 9 10 7 2 2 0 11 2 0 11 11 0))) 2)) "decoder returns constants and every body" "")
+       (ck (fx= (count-decoded decode-ops leb 0) 0) "decoder refuses truncated and overlong integers" (str (count-decoded decode-ops leb 0)))
+       (ck (fx= (count-decoded decode-ops ops 0) 0) "decoder refuses unknown opcodes and subopcodes" (str (count-decoded decode-ops ops 0)))
+       (ck (fx= (count-decoded decode-ops cut 0) 0) "decoder refuses unbalanced and truncated code" (str (count-decoded decode-ops cut 0)))
+       (ck (and (fx= (count-decoded dec secs 0) 0) (null (wasm-bodies "")) (null (wasm-bodies (wasm-magic))) (null (wasm-bodies (cat "x" (wasm-of '(10 4 1 2 0 11))))))
+         "decoder refuses mismatched sections" (str (count-decoded dec secs 0))))))
+
+;; True when the f64 `bits` are a NaN.
+(def- nan-bits-p ((bits int)) -> bool (> (mod bits 9223372036854775808) 9218868437227405312))
+
+;; Count in the reversed `ops` each `b` right after an `a` whose bits satisfy `p`.
+(def- pairs-in ((ops (list any)) (a i64) (b i64) p (n i64)) -> i64
+  (if (or (null ops) (null (cdr ops))) n
+    (pairs-in (cdr ops) a b p (if (and (equal (caar ops) b) (equal (car (cadr ops)) a) (funcall p (cdr (cadr ops)))) (fx+ n 1) n))))
+
+;; Count the instructions of `ops` with the opcode `op` and, unless nil, the bits `k`.
+(def- count-op ((ops (list any)) (op i64) (k any) (n i64)) -> i64
+  (if (null ops) n (count-op (cdr ops) op k (if (and (equal (caar ops) op) (or (null k) (equal (cdar ops) k))) (fx+ n 1) n))))
+
+;; Sum `f` over the bodies `fs`.
+(def- sum-bodies (f (fs (list any)) (n i64)) -> i64 (if (null fs) n (sum-bodies f (cdr fs) (fx+ n (funcall f (car fs))))))
+
+;; Count the constants in all of `fs` with the opcode `op` and the bits `k`.
+(def- count-const ((fs (list any)) (op i64) (k any)) -> i64 (sum-bodies (lambda (ops) -> i64 (count-op ops op k 0)) fs 0))
+
+;; Return `(finite nan pairs)`: the demoted finite and NaN literals, and the promotions which are demoted at once.
+(def- demotions ((fs (list any))) -> (list i64)
+  (let ((go (lambda (a p) -> i64 (sum-bodies (lambda (ops) -> i64 (pairs-in ops a 182 p 0)) fs 0))))
+    (list (funcall go 68 (lambda (k) -> bool (not (nan-bits-p k)))) (funcall go 68 nan-bits-p) (funcall go 187 (lambda (k) -> bool t)))))
+
+;; True when the binary32 bits of each of `rows` are an `f32.const` in `fs`.
+(def- has-consts-p ((rows (list any)) (fs (list any))) -> bool
+  (cond ((null rows) t) ((fx> (count-const fs 67 (nth 2 (car rows))) 0) (has-consts-p (cdr rows) fs)) (t nil)))
+
+;; Compile `src` to Wasm32 with `opts`, which `--verify-ir` joins except at -O0, and run it: `(ok output . bodies)`.
+(def- build-wasm ((alien str) (nd str) (work str) (src str) (opts (list str))) -> (list any) (!io !fs-ro !fs !exec)
+  (let* ((w (join-path work "case.wasm")) (vf (if (member "-O0" opts) nil (list "--verify-ir")))
+         (b (run-cmd (append (list alien "--file" (join-path work src) "--target" "wasm32-wasi" "--out-obj" w) (append vf opts))))
+         (r (if (car b) (run-cmd (list nd (join-path work "run_wasm.mjs") w)) b)))
+    (cons (car r) (cons (s/trim (cdr r)) (if (car b) (wasm-bodies (read-file w)) nil)))))
+
+;; Build the literal program for the profile `opts`, and compare its output with `want`. Its code must hold every literal as
+;; an `f32.const` and demote none. Only the strict -O2 profile (`o2-p`) drops the conversions between operations.
+(def- check-lit-profile ((alien str) (nd str) (work str) (opts (list str)) (o2-p bool) (want str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((lbl (cat "Wasm32 literals " (string-join opts " "))) (r (build-wasm alien nd work "lit.aln" opts)) (fs (cddr r)) (d (demotions fs)))
+    (+ (ck (and (car r) (equal (cadr r) want)) (cat lbl ": output") (cat (cadr r) "\nwant:\n" want))
+       (ck (and fs (fx= (nth 0 d) 0) (has-consts-p (lit-rows) fs)) (cat lbl ": every literal is an f32.const") (str d))
+       (ck (and fs (equal (fx= (nth 2 d) 0) o2-p)) (cat lbl (if o2-p ": no pair of conversions is left" ": conversion pairs stay")) (str d)))))
+
+;;; Uses which limit the folds at -O2. `four` and `five` share 0.3 and 0.7 in as many narrowings across a branch. `mixed` uses a
+;;; result as f64 and as f32. The bits which `raws` copies come from bytes, so they include signaling NaNs. `mem` reads the
+;;; stored words of a vector without any conversion: the source keeps its signaling NaNs, and their copies are quiet.
+
+;; Print the f64 bits of each result of `mixed` next to its f32 bits, or for a NaN whether both agree in sign and payload.
+(def- uses-src () -> str
+  "(def- both ((w f64) (n i64)) -> str
+  (let* ((b (f64->bits w)) (r (mod b 9223372036854775808)))
+    (if (f64= w w) (cat (str b) \":\" (str n) \" \")
+      (if (= (+ (* 2147483648 (if (= b r) 0 1)) (+ 2139095040 (/ (mod r 4503599627370496) 536870912))) n) \"nan \" \"differ \"))))
+(def- mixed ((s &f32-vec) (d !f32-vec) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) (cat acc (str (f64->f32-bits (f32-vec-ref d 5))))
+    (let* ((x (f32-vec-ref s i)) (w (f32-round (f64* x 1.7))) ((d1 !f32-vec) (f32-vec-set d i w)))
+      (mixed s d1 (fx+ i 1) n (cat acc (both w (f64->f32-bits w)))))))
+(def- four ((s &f32-vec) (i i64)) -> f64
+  (let* ((x (f32-vec-ref s i)) (y (f32-fma x 0.3 0.3))) (if (f64< x 1.0) (f32-fma y 0.3 1.5) (f32-fma y x 0.3))))
+(def- five ((s &f32-vec) (i i64)) -> f64
+  (let* ((x (f32-vec-ref s i)) (y (f32-fma x 0.7 0.7))) (if (f64< x 1.0) (f32-fma y 0.7 1.5) (f32-fma y 0.7 0.7))))
+(def- raws ((d !f32-vec) (s &f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) d (raws (f32-vec-set d i (f32-vec-ref s i)) s (fx+ i 1) n)))
+(def- show ((v &f32-vec) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (show v (fx+ i 1) n (cat acc (str (f64->f32-bits (f32-vec-ref v i))) \" \"))))
+(def- mem ((b str) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (mem b (fx+ i 1) n (cat acc (str (bytes-u32-at b (fx* i 4))) \" \"))))
+(def xa-cli-main () -> i64 !io
+  (let* ((r (bytes-to-f32-vec (bytes-concat (list (bytes-u32 2139095041) (bytes-u32 4286578689) (bytes-u32 2143363909) (bytes-u32 4290772993)
+              (bytes-u32 2139095040) (bytes-u32 1036831949) (bytes-u32 1069547520) (bytes-u32 1))) 0 8))
+         (d (raws (f32-vec-make 8 0.0) r 0 8)))
+    (print (mem (bytes-from-tvec r 0 8) 0 8 \"\")) (print (mem (bytes-from-tvec d 0 8) 0 8 \"\"))
+    (print (show r 0 8 \"\")) (print (show d 0 8 \"\")) (print (mixed r (f32-vec-make 8 0.0) 0 8 \"\"))
+    (print (cat (str (f64->bits (four r 5))) \" \" (str (f64->bits (four r 6))) \" \" (str (f64->bits (five r 5))) \" \" (str (f64->bits (five r 6))))) 0))
+")
+
+;; Expected words of the raw vector in memory, which still holds both signaling NaNs.
+(def- want-mem () -> str "2139095041 4286578689 2143363909 4290772993 2139095040 1036831949 1069547520 1")
+
+;; Expected bits of its elements, and of its copy in memory: both signaling NaNs are quiet, and all else keeps its bits.
+(def- want-raws () -> str "2143289345 4290772993 2143363909 4290772993 2139095040 1036831949 1069547520 1")
+
+;; Count each promotion right after a demotion in the bodies of `fs` which hold the constant 1.7 of `mixed`. A fold which keeps
+;; the promotion alive would put a local between them.
+(def- live-widens ((fs (list any))) -> i64
+  (sum-bodies (lambda (ops) -> i64 (if (fx> (count-op ops 68 4610334938539176755 0) 0) (pairs-in ops 182 187 (lambda (k) -> bool t) 0) 0)) fs 0))
+
+;; Build the program of `uses-src` for `opts` and compare its output with `want`. At strict -O2 (`o2-p`) four narrowings of a
+;; shared constant become literals, but five do not. At -O0 no constant is shared. `mixed` always keeps its demotions.
+(def- check-uses-profile ((alien str) (nd str) (work str) (opts (list str)) (o2-p bool) (want str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((lbl (cat "Wasm32 uses " (string-join opts " "))) (r (build-wasm alien nd work "uses.aln" opts)) (fs (cddr r))
+         (k4 (count-const fs 68 4599075939470750515)) (l4 (count-const fs 67 1050253722)) (k5 (count-const fs 68 4604480259023595110))
+         (l5 (count-const fs 67 1060320051)) (m (live-widens fs)) (d (str (list k4 l4 k5 l5 m))))
+    (+ (ck (and (car r) (equal (cadr r) want)) (cat lbl ": output") (cat (cadr r) "\nwant:\n" want))
+       (ck (cond ((member "-O0" opts) (and (fx= k4 0) (fx> l4 3) (fx= k5 0) (fx> l5 4))) (o2-p (and (fx= k4 0) (fx> l4 3) (fx> k5 0) (fx= l5 0)))
+                 (t (and (fx> k4 0) (fx= l4 0) (fx> k5 0) (fx= l5 0)))) (cat lbl ": literals of shared constants") d)
+       (ck (and (fx> m 0) (fx= m (count-const fs 68 4610334938539176755))) (cat lbl ": a live promotion keeps its demotions") d))))
+
+;; Emit the AIR-L check of one narrowing: of a constant variable, or with `imm-p` of a literal operand. `w` is nil for a NaN,
+;; which has no fixed result but must become quiet.
+(def- lit-row-air ((i i64) (k str) (w any) (imm-p bool)) -> str
+  (let ((n (str i)))
+    (cat (if imm-p "" (cat " (= (z" n " f64) (l.bitcast (type f64) (i " k ")))")) " (= (r" n " f32) (l.cvt.f32.f64 " (if imm-p (cat "(f " k ")") (cat "z" n)) "))"
+         " (= (b" n " i32) (l.bitcast (type i32) r" n ")) (= (x" n " i64) (l.zext (type i64) b" n "))"
+         (if (null w) (cat " (= (q" n " i64) (l.and x" n " (i 2143289344))) (= (k" n " b1) (l.eq q" n " (i 2143289344)))")
+           (cat " (= (k" n " b1) (l.eq x" n " (i " (str w) ")))"))
+         " (= (e" n " i64) (l.select k" n " e" (str (fx- i 1)) " (i " n ")))\n")))
+
+;; Append the checks of the constants of `rows` to `acc`.
+(def- lit-rows-air ((rows (list any)) (i i64) (acc str)) -> str
+  (if (null rows) acc
+    (lit-rows-air (cdr rows) (fx+ i 1) (cat acc (lit-row-air i (str (nth 1 (car rows))) (nth 2 (car rows)) nil)))))
+
+;; Infinities, then quiet and signaling NaNs of both signs, as constants of raw bits, and four literal operands.
+(def- lit-air () -> str
+  (let ((rows (append (lit-rows) '(("inf" 9218868437227405312 2139095040) ("-inf" -4503599627370496 4286578688) ("qnan" 9221120237041090560 nil)
+                                   ("-qnan" -2251799813685247 nil) ("snan" 9218868437227405313 nil) ("-snan" -4503599627370495 nil))))
+        (n (fx+ (len (lit-rows)) 7)))
+    (cat "(air-module lits (attrs privileged) (func main () -> (i64) (attrs (effects trap) (caps) noguard) (block e ()
+      (= (e0 i64) (l.add (i 42) (i 0)))\n" (lit-rows-air rows 1 "")
+         (lit-row-air n "0.3" 1050253722 t) (lit-row-air (fx+ n 1) "#x36a0000000000000" 1 t) (lit-row-air (fx+ n 2) "#x7ff0000000000001" nil t)
+         (lit-row-air (fx+ n 3) "#xfff0000000000001" nil t) "(= (out i64) (l.shl e" (str (fx+ n 3)) " (i 3))) (ret out))))\n")))
+
+;; Pass raw AIR-L through the Wasm32 backend alone, for each profile of `ms`: exactly the six NaNs may be demoted.
+(def- check-lit-air ((sc str) (nd str) (work str) (ms (list str)) (fails i64)) -> i64 (!io !fs-ro !fs !exec)
+  (if (null ms) fails
+    (let* ((air (join-path work "lit.air")) (w (join-path work "lit_air.wasm")) (lbl (cat "Wasm32 backend literals " (car ms))) (_ (write-file air (lit-air)))
+           (b (run-cmd (list sc "--call" "xa-be-wasm-f32-fmsub-fixture-cli" "--" air w (car ms))))
+           (js "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));console.log(String(new WebAssembly.Instance(m,{env:{dummy:()=>0n}}).exports.main()))")
+           (r (if (car b) (run-cmd (list nd "-e" js w)) b)) (d (demotions (if (car b) (wasm-bodies (read-file w)) nil))))
+      (check-lit-air sc nd work (cdr ms)
+        (+ fails (ck (and (car r) (equal (s/trim (cdr r)) "42")) (cat lbl ": every result (else the failing row)") (cdr r))
+           (ck (equal d '(0 6 0)) (cat lbl ": only NaNs are demoted") (str d)))))))
+
+;; Return the options of every Wasm32 profile, and whether it is a strict -O2 one.
+(def- profiles () -> (list any)
+  '((("-O0") . nil) (("-O1") . nil) (("-O2") . t) (("-O2" "--wasm-no-simd") . t) (("-Os") . nil) (("-O2" "--wasm-compact") . nil)
+    (("-O2" "--wasm-embedded") . nil)))
+
+;; Check both programs in each of the profiles `ps`, given their expected outputs `lits` and `uses`.
+(def- check-profiles ((alien str) (nd str) (work str) (ps (list any)) (lits str) (uses str) (fails i64)) -> i64 (!io !fs-ro !fs !exec)
+  (if (null ps) fails
+    (check-profiles alien nd work (cdr ps) lits uses
+      (+ fails (check-lit-profile alien nd work (caar ps) (cdar ps) lits) (check-uses-profile alien nd work (caar ps) (cdar ps) uses)))))
+
+;; Build the program `name` for x86-64 at -O1 and run it: `(ok . output)`.
+(def- run-ref ((alien str) (work str) (name str)) -> (pair bool str) (!io !fs-ro !fs !exec)
+  (let* ((bin (join-path work "ref1")) (b (run-cmd (list alien "--file" (join-path work name) "-O1" "--bin" bin))) (r (if (car b) (run-cmd (list bin)) b)))
+    (cons (car r) (s/trim (cdr r)))))
+
+;; Check the literals and their uses in every Wasm32 profile, against x86-64 -O1 and the expected bits.
+(def- check-lits ((alien str) (work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let ((nd (sh/which "node")) (sc (env-or "SELFTEST_COMPILER" "build/alien-compiler-selftest")))
+    (if (not (and (stringp nd) (fx> (len nd) 0)))
+      (progn (print "[SKIP] Wasm32 literals: node not found") 0)
+      (let* ((_1 (write-file (join-path work "lit.aln") (lit-src (lit-rows)))) (_2 (write-file (join-path work "uses.aln") (uses-src)))
+             (_3 (write-file (join-path work "run_wasm.mjs") (wasm-runner-js))) (r (run-ref alien work "lit.aln")) (u (run-ref alien work "uses.aln"))
+             (want (cdr r)) (ls (s/split-lines want)) (row (string-join (row-strs (lit-rows) 2 "" "" nil) ",")) (us (s/split-lines (cdr u))))
+        (+ (ck (and (car r) (equal (nth 0 ls) row) (equal (nth 1 ls) row)) "x86-64 -O1 literals match the expected bits" (cat want "\nwant:\n" row))
+           (ck (and (car u) (equal (s/trim (nth 0 us)) (want-mem))) "x86-64 -O1 source memory keeps raw signaling NaNs" (cdr u))
+           (ck (and (car u) (equal (s/trim (nth 1 us)) (want-raws)) (equal (s/trim (nth 2 us)) (want-raws)) (equal (s/trim (nth 3 us)) (want-raws))
+                    (not (s/contains (nth 4 us) "differ"))) "x86-64 -O1 copies raw signaling NaNs as quiet ones" (cdr u))
+           (check-profiles alien nd work (profiles) want (cdr u) 0)
+           (if (sh/file-p sc) (check-lit-air sc nd work (list "o1" "o2" "os") 0)
+             (progn (print "[SKIP] Wasm32 backend literals: build/alien-compiler-selftest not found") 0)))))))
+
 ;; Compare every engine and level with the -O1 report, after checking its rows against the expected bits.
 (def- run-suite ((alien str) (work str)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((src (join-path work "w4o.aln")) (_ (write-file src (fixture-src))) (o1 (join-path work "ref"))
@@ -442,7 +821,8 @@
        (native "x86-64 -O1" "o1" (list "-O1") nil) (native "x86-64 -O2" "o2" (list "-O2") nil)
        (native "x86-64 -Os" "os" (list "-Os") nil) (native "x86-64 -O2 without AVX2" "o2" (list "-O2") (list "env" "ALIEN_NO_AVX2=1"))
        (ck (and (car ev) (equal (s/trim (cdr ev)) want)) "alien-eval output" (cdr ev)) (ck (car iv) "alien-ir-verify" (cdr iv))
-       (check-disasm alien work) (check-w4pb-disasm alien work) (check-policy alien work) (check-wasm alien work want)
+       (check-disasm alien work) (check-w4pb-disasm alien work) (check-policy alien work) (check-decoder) (check-decoder-types)
+       (check-wasm alien work want) (check-lits alien work)
        (if (null qemu) (progn (print "[SKIP] AArch64: qemu-aarch64 not found") 0)
          (+ (native "AArch64 -O1" "a1" (list "-O1" "--target" "aarch64-linux") (list qemu))
             (native "AArch64 -O2" "a2" (list "-O2" "--target" "aarch64-linux") (list qemu)))))))
