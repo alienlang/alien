@@ -4,15 +4,15 @@
   "benchmark_scope": "synthetic_shared_layer_fixed_kv_forward_pass",
   "kernel_location": "benchmark_local_kernels",
   "provenance": {
-    "base_commit": "fd2c75bb6b9f1fad0e488be0e5456538a8a370d7",
+    "base_commit": "a6fe9ce5737db5687e5e753d287c14c8a9cf8870",
     "collector": "bench/ml/bench_h100_oss_frameworks_collect_pure_aln.aln",
     "driver": "bench/ml/bench_h100_oss_frameworks_pure_aln.aln",
     "rival_harness": "bench/ml/bench_h100_oss_frameworks_pt_ref.py",
-    "driver_elf_sha256": "61dc4210b6bc371ccf48151941f700f575ced73814792ea353be7109048bd97b",
-    "source_tree_sha256": "873c19745ffd45f0a47e787a532516d8c3ee0ca9de5b0cc6319b6a2d6759984c",
+    "driver_elf_sha256": "90891e2afb5eee73a502206714470bfaae5eb8e72511a5af3eae9d5242fd4258",
+    "source_tree_sha256": "d34eb2da183004b65eb5462f6f41e9180e8d004e2c805a1243c8cccf64de5372",
     "wa_sm90a_ptx_sha256": "8ae5a01625532ef26d14d071699256fa01291af0357bc54f7eb21c8a24911044",
-    "wb_sm90a_ptx_sha256": "8040a2ae5c41f72fcf16ca2a4f2e668859c57e04b0b5f80d3c566182a225996c",
-    "pinned_gpu_uuid_sha256": "b89fc03a95e1f5df1eb15f3107b8d40e53a2e2e52bf6b388dc19fca94e691782",
+    "wb_sm90a_ptx_sha256": "4f063be40b1bb0f709998dc0b54d628483de8fab6d7e18d3fb175be49eadd71a",
+    "pinned_gpu_uuid_sha256": "fed3243288d89e3d9049e84b4e0fa9975f221a4e4eabd5817907e0d7e1716020",
     "gpu": "NVIDIA H100",
     "compute_capability": "9.0",
     "python_version": "3.14.11",
@@ -30,86 +30,86 @@
   },
   "baselines_note": "Shared-layer fixed-KV forward pass across all 45 cells (3 models x 3 precisions x 5 cells) and all 114 required PyTorch arms (zero omitted baselines). All 45 cells execute 100 percent Pure-Alien (.aln -> PTX) attention and epilogue kernels (zero PyTorch SDPA fallback on llama3_1b Dh=64).",
   "summary_vs_pytorch_native_cg": {"win": 45, "tie": 0, "loss": 0},
-  "summary_vs_pytorch_strongest_cg": {"win": 24, "tie": 9, "loss": 12},
+  "summary_vs_pytorch_strongest_cg": {"win": 28, "tie": 6, "loss": 11},
   "cells": [
     {
       "model": "llama3_1b",
       "precision": "bf16",
       "cell": "s128",
       "phase": "prefill",
-      "alien_decode_attention": "pure_alien_flash_prefill_wgmma",
+      "alien_decode_attention": "pure_alien_flash_prefill_rope64_wgmma",
       "alien_linear_backend": "cublaslt_bf16",
       "alien": {
-        "median_ms": 1.5564,
-        "tok_s": 82242.8
+        "median_ms": 1.5077,
+        "tok_s": 84899.6
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch.mm",
-          "median_ms": 2.1460,
-          "tok_s": 59645.4,
-          "alien_speedup": 1.381,
-          "min_pair_speedup": 1.378,
+          "median_ms": 2.1451,
+          "tok_s": 59671.2,
+          "alien_speedup": 1.418,
+          "min_pair_speedup": 1.417,
           "classification": "win"
         },
         "pytorch_compile_cg": {
           "op_backend": "torch.compile(bf16_layer)",
-          "median_ms": 1.5725,
-          "tok_s": 81399.3,
-          "alien_speedup": 1.010,
-          "min_pair_speedup": 1.009,
-          "classification": "tie"
+          "median_ms": 1.5740,
+          "tok_s": 81322.3,
+          "alien_speedup": 1.046,
+          "min_pair_speedup": 1.038,
+          "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_compile_cg",
-      "speedup_vs_strongest": 1.010,
-      "min_pair_speedup_vs_strongest": 1.009,
-      "classification_vs_strongest": "tie",
+      "speedup_vs_strongest": 1.046,
+      "min_pair_speedup_vs_strongest": 1.038,
+      "classification_vs_strongest": "win",
       "inner_replays_per_evict": 1,
       "parity": {
         "cos": 0.999986,
-        "rel_l2": 0.005314,
+        "rel_l2": 0.005312,
         "max_abs": 0.1875
       },
-      "status": "Active WIP (optimization in progress)"
+      "status": "WIN"
     },
     {
       "model": "llama3_1b",
       "precision": "bf16",
       "cell": "s512",
       "phase": "prefill",
-      "alien_decode_attention": "pure_alien_flash_prefill_wgmma",
+      "alien_decode_attention": "pure_alien_flash_prefill_rope64_wgmma",
       "alien_linear_backend": "cublaslt_bf16",
       "alien": {
-        "median_ms": 2.2015,
-        "tok_s": 232568.3
+        "median_ms": 2.1768,
+        "tok_s": 235202.5
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch.mm",
-          "median_ms": 3.0166,
-          "tok_s": 169728.9,
-          "alien_speedup": 1.367,
-          "min_pair_speedup": 1.350,
+          "median_ms": 2.9931,
+          "tok_s": 171059.0,
+          "alien_speedup": 1.375,
+          "min_pair_speedup": 1.362,
           "classification": "win"
         },
         "pytorch_compile_cg": {
           "op_backend": "torch.compile(bf16_layer)",
-          "median_ms": 2.0976,
-          "tok_s": 244084.8,
-          "alien_speedup": 0.950,
-          "min_pair_speedup": 0.948,
+          "median_ms": 2.0775,
+          "tok_s": 246447.7,
+          "alien_speedup": 0.952,
+          "min_pair_speedup": 0.949,
           "classification": "loss"
         }
       },
       "strongest_baseline": "pytorch_compile_cg",
-      "speedup_vs_strongest": 0.950,
-      "min_pair_speedup_vs_strongest": 0.948,
+      "speedup_vs_strongest": 0.952,
+      "min_pair_speedup_vs_strongest": 0.949,
       "classification_vs_strongest": "loss",
       "inner_replays_per_evict": 1,
       "parity": {
         "cos": 0.999989,
-        "rel_l2": 0.004669,
+        "rel_l2": 0.004662,
         "max_abs": 0.1875
       },
       "status": "Active WIP (optimization in progress)"
@@ -122,30 +122,30 @@
       "alien_decode_attention": "pure_alien_flash_decode_fast",
       "alien_linear_backend": "cublaslt_bf16",
       "alien": {
-        "median_ms": 1.3339,
-        "tok_s": 749.7
+        "median_ms": 1.3260,
+        "tok_s": 754.2
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch.mm",
-          "median_ms": 1.5388,
-          "tok_s": 649.9,
-          "alien_speedup": 1.153,
-          "min_pair_speedup": 1.153,
+          "median_ms": 1.5390,
+          "tok_s": 649.8,
+          "alien_speedup": 1.160,
+          "min_pair_speedup": 1.160,
           "classification": "win"
         },
         "pytorch_compile_cg": {
           "op_backend": "torch.compile(bf16_layer)",
-          "median_ms": 1.2938,
-          "tok_s": 772.9,
-          "alien_speedup": 0.970,
-          "min_pair_speedup": 0.969,
+          "median_ms": 1.2926,
+          "tok_s": 773.7,
+          "alien_speedup": 0.974,
+          "min_pair_speedup": 0.972,
           "classification": "loss"
         }
       },
       "strongest_baseline": "pytorch_compile_cg",
-      "speedup_vs_strongest": 0.970,
-      "min_pair_speedup_vs_strongest": 0.969,
+      "speedup_vs_strongest": 0.974,
+      "min_pair_speedup_vs_strongest": 0.972,
       "classification_vs_strongest": "loss",
       "inner_replays_per_evict": 2,
       "parity": {
@@ -163,31 +163,31 @@
       "alien_decode_attention": "pure_alien_flash_decode_fast",
       "alien_linear_backend": "cublaslt_bf16",
       "alien": {
-        "median_ms": 1.3573,
-        "tok_s": 5894.0
+        "median_ms": 1.3473,
+        "tok_s": 5937.7
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch.mm",
-          "median_ms": 1.6506,
-          "tok_s": 4846.7,
-          "alien_speedup": 1.217,
-          "min_pair_speedup": 1.215,
+          "median_ms": 1.6510,
+          "tok_s": 4845.5,
+          "alien_speedup": 1.225,
+          "min_pair_speedup": 1.194,
           "classification": "win"
         },
         "pytorch_compile_cg": {
           "op_backend": "torch.compile(bf16_layer)",
-          "median_ms": 1.3274,
-          "tok_s": 6027.0,
-          "alien_speedup": 0.978,
-          "min_pair_speedup": 0.974,
-          "classification": "loss"
+          "median_ms": 1.3316,
+          "tok_s": 6007.7,
+          "alien_speedup": 0.988,
+          "min_pair_speedup": 0.984,
+          "classification": "tie"
         }
       },
       "strongest_baseline": "pytorch_compile_cg",
-      "speedup_vs_strongest": 0.978,
-      "min_pair_speedup_vs_strongest": 0.974,
-      "classification_vs_strongest": "loss",
+      "speedup_vs_strongest": 0.988,
+      "min_pair_speedup_vs_strongest": 0.984,
+      "classification_vs_strongest": "tie",
       "inner_replays_per_evict": 2,
       "parity": {
         "cos": 0.999932,
@@ -201,38 +201,38 @@
       "precision": "bf16",
       "cell": "b32",
       "phase": "decode",
-      "alien_decode_attention": "pure_alien_flash_decode_gqa",
+      "alien_decode_attention": "pure_alien_flash_decode_gqa_v2",
       "alien_linear_backend": "cublaslt_bf16",
       "alien": {
-        "median_ms": 1.4804,
-        "tok_s": 21616.4
+        "median_ms": 1.4780,
+        "tok_s": 21651.5
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch.mm",
-          "median_ms": 1.7280,
-          "tok_s": 18518.9,
-          "alien_speedup": 1.167,
-          "min_pair_speedup": 1.166,
+          "median_ms": 1.7199,
+          "tok_s": 18606.0,
+          "alien_speedup": 1.164,
+          "min_pair_speedup": 1.162,
           "classification": "win"
         },
         "pytorch_compile_cg": {
           "op_backend": "torch.compile(bf16_layer)",
-          "median_ms": 1.3978,
-          "tok_s": 22892.5,
-          "alien_speedup": 0.944,
+          "median_ms": 1.3911,
+          "tok_s": 23002.9,
+          "alien_speedup": 0.940,
           "min_pair_speedup": 0.938,
           "classification": "loss"
         }
       },
       "strongest_baseline": "pytorch_compile_cg",
-      "speedup_vs_strongest": 0.944,
+      "speedup_vs_strongest": 0.940,
       "min_pair_speedup_vs_strongest": 0.938,
       "classification_vs_strongest": "loss",
       "inner_replays_per_evict": 2,
       "parity": {
         "cos": 0.999928,
-        "rel_l2": 0.011982,
+        "rel_l2": 0.012006,
         "max_abs": 0.0547
       },
       "status": "Active WIP (optimization in progress)"
@@ -242,47 +242,47 @@
       "precision": "w8a16",
       "cell": "s128",
       "phase": "prefill",
-      "alien_decode_attention": "pure_alien_flash_prefill_wgmma",
+      "alien_decode_attention": "pure_alien_flash_prefill_rope64_wgmma",
       "alien_linear_backend": "pure_alien_dequant_cublaslt",
       "alien": {
-        "median_ms": 2.2535,
-        "tok_s": 56799.6
+        "median_ms": 2.2280,
+        "tok_s": 57450.6
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int8pack_mm",
-          "median_ms": 277.3068,
-          "tok_s": 461.6,
-          "alien_speedup": 123.123,
-          "min_pair_speedup": 122.025,
+          "median_ms": 275.2635,
+          "tok_s": 465.0,
+          "alien_speedup": 123.448,
+          "min_pair_speedup": 123.278,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(int8_dequant_mm)",
-          "median_ms": 2.4682,
-          "tok_s": 51859.8,
-          "alien_speedup": 1.095,
-          "min_pair_speedup": 1.092,
+          "median_ms": 2.4702,
+          "tok_s": 51816.8,
+          "alien_speedup": 1.109,
+          "min_pair_speedup": 1.108,
           "classification": "win"
         },
         "pytorch_gptfast_postscale_cg": {
           "op_backend": "torch.compile(int8_to_bf16_mm_postscale)",
-          "median_ms": 2.4713,
-          "tok_s": 51795.0,
-          "alien_speedup": 1.096,
-          "min_pair_speedup": 1.089,
+          "median_ms": 2.4768,
+          "tok_s": 51680.6,
+          "alien_speedup": 1.109,
+          "min_pair_speedup": 1.108,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_dequant_mm_cg",
-      "speedup_vs_strongest": 1.095,
-      "min_pair_speedup_vs_strongest": 1.092,
+      "speedup_vs_strongest": 1.109,
+      "min_pair_speedup_vs_strongest": 1.108,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 1,
       "parity": {
         "cos": 0.999988,
-        "rel_l2": 0.004887,
-        "max_abs": 0.1250
+        "rel_l2": 0.004879,
+        "max_abs": 0.1563
       },
       "status": "WIN"
     },
@@ -291,46 +291,46 @@
       "precision": "w8a16",
       "cell": "s512",
       "phase": "prefill",
-      "alien_decode_attention": "pure_alien_flash_prefill_wgmma",
+      "alien_decode_attention": "pure_alien_flash_prefill_rope64_wgmma",
       "alien_linear_backend": "pure_alien_dequant_cublaslt",
       "alien": {
-        "median_ms": 3.4705,
-        "tok_s": 147529.3
+        "median_ms": 3.4222,
+        "tok_s": 149611.7
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int8pack_mm",
-          "median_ms": 1094.4599,
+          "median_ms": 1094.4289,
           "tok_s": 467.8,
-          "alien_speedup": 315.521,
-          "min_pair_speedup": 313.211,
+          "alien_speedup": 319.553,
+          "min_pair_speedup": 317.345,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(int8_dequant_mm)",
-          "median_ms": 3.2979,
-          "tok_s": 155249.4,
-          "alien_speedup": 0.951,
-          "min_pair_speedup": 0.943,
+          "median_ms": 3.3063,
+          "tok_s": 154856.4,
+          "alien_speedup": 0.966,
+          "min_pair_speedup": 0.962,
           "classification": "loss"
         },
         "pytorch_gptfast_postscale_cg": {
           "op_backend": "torch.compile(int8_to_bf16_mm_postscale)",
-          "median_ms": 3.3180,
-          "tok_s": 154307.6,
-          "alien_speedup": 0.957,
-          "min_pair_speedup": 0.954,
+          "median_ms": 3.3329,
+          "tok_s": 153620.9,
+          "alien_speedup": 0.974,
+          "min_pair_speedup": 0.974,
           "classification": "loss"
         }
       },
       "strongest_baseline": "pytorch_dequant_mm_cg",
-      "speedup_vs_strongest": 0.951,
-      "min_pair_speedup_vs_strongest": 0.943,
+      "speedup_vs_strongest": 0.966,
+      "min_pair_speedup_vs_strongest": 0.962,
       "classification_vs_strongest": "loss",
       "inner_replays_per_evict": 1,
       "parity": {
         "cos": 0.999990,
-        "rel_l2": 0.004425,
+        "rel_l2": 0.004429,
         "max_abs": 0.1875
       },
       "status": "Active WIP (optimization in progress)"
@@ -343,38 +343,38 @@
       "alien_decode_attention": "pure_alien_flash_decode_fast",
       "alien_linear_backend": "pure_alien",
       "alien": {
-        "median_ms": 0.9357,
-        "tok_s": 1068.7
+        "median_ms": 0.9273,
+        "tok_s": 1078.4
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int8pack_mm",
-          "median_ms": 10.1712,
-          "tok_s": 98.3,
-          "alien_speedup": 10.872,
-          "min_pair_speedup": 10.871,
+          "median_ms": 10.2184,
+          "tok_s": 97.9,
+          "alien_speedup": 11.018,
+          "min_pair_speedup": 11.013,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(int8_dequant_mm)",
-          "median_ms": 2.2317,
-          "tok_s": 448.1,
-          "alien_speedup": 2.385,
-          "min_pair_speedup": 2.381,
+          "median_ms": 2.2445,
+          "tok_s": 445.5,
+          "alien_speedup": 2.415,
+          "min_pair_speedup": 2.404,
           "classification": "win"
         },
         "pytorch_gptfast_postscale_cg": {
           "op_backend": "torch.compile(int8_to_bf16_mm_postscale)",
-          "median_ms": 2.2176,
-          "tok_s": 450.9,
-          "alien_speedup": 2.370,
-          "min_pair_speedup": 2.369,
+          "median_ms": 2.2301,
+          "tok_s": 448.4,
+          "alien_speedup": 2.396,
+          "min_pair_speedup": 2.394,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_gptfast_postscale_cg",
-      "speedup_vs_strongest": 2.370,
-      "min_pair_speedup_vs_strongest": 2.369,
+      "speedup_vs_strongest": 2.396,
+      "min_pair_speedup_vs_strongest": 2.394,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 2,
       "parity": {
@@ -392,38 +392,38 @@
       "alien_decode_attention": "pure_alien_flash_decode_fast",
       "alien_linear_backend": "pure_alien",
       "alien": {
-        "median_ms": 1.3443,
-        "tok_s": 5951.0
+        "median_ms": 1.3460,
+        "tok_s": 5943.6
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int8pack_mm",
-          "median_ms": 21.4054,
-          "tok_s": 373.7,
-          "alien_speedup": 15.887,
-          "min_pair_speedup": 15.886,
+          "median_ms": 21.2719,
+          "tok_s": 376.1,
+          "alien_speedup": 15.817,
+          "min_pair_speedup": 15.754,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(int8_dequant_mm)",
-          "median_ms": 2.2513,
-          "tok_s": 3553.6,
-          "alien_speedup": 1.669,
-          "min_pair_speedup": 1.665,
+          "median_ms": 2.2612,
+          "tok_s": 3538.0,
+          "alien_speedup": 1.679,
+          "min_pair_speedup": 1.668,
           "classification": "win"
         },
         "pytorch_gptfast_postscale_cg": {
           "op_backend": "torch.compile(int8_to_bf16_mm_postscale)",
-          "median_ms": 2.2341,
-          "tok_s": 3580.8,
-          "alien_speedup": 1.662,
-          "min_pair_speedup": 1.657,
+          "median_ms": 2.2447,
+          "tok_s": 3564.0,
+          "alien_speedup": 1.665,
+          "min_pair_speedup": 1.659,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_gptfast_postscale_cg",
-      "speedup_vs_strongest": 1.662,
-      "min_pair_speedup_vs_strongest": 1.657,
+      "speedup_vs_strongest": 1.665,
+      "min_pair_speedup_vs_strongest": 1.659,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 2,
       "parity": {
@@ -438,46 +438,46 @@
       "precision": "w8a16",
       "cell": "b32",
       "phase": "decode",
-      "alien_decode_attention": "pure_alien_flash_decode_gqa",
+      "alien_decode_attention": "pure_alien_flash_decode_gqa_v2",
       "alien_linear_backend": "pure_alien_dequant_cublaslt",
       "alien": {
-        "median_ms": 2.0773,
-        "tok_s": 15404.7
+        "median_ms": 2.0648,
+        "tok_s": 15498.2
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int8pack_mm",
-          "median_ms": 70.9560,
+          "median_ms": 70.9587,
           "tok_s": 451.0,
-          "alien_speedup": 34.168,
-          "min_pair_speedup": 34.102,
+          "alien_speedup": 34.186,
+          "min_pair_speedup": 33.985,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(int8_dequant_mm)",
-          "median_ms": 2.3028,
-          "tok_s": 13895.9,
-          "alien_speedup": 1.111,
-          "min_pair_speedup": 1.111,
+          "median_ms": 2.3153,
+          "tok_s": 13821.0,
+          "alien_speedup": 1.119,
+          "min_pair_speedup": 1.118,
           "classification": "win"
         },
         "pytorch_gptfast_postscale_cg": {
           "op_backend": "torch.compile(int8_to_bf16_mm_postscale)",
-          "median_ms": 2.2890,
-          "tok_s": 13980.2,
-          "alien_speedup": 1.106,
-          "min_pair_speedup": 1.102,
+          "median_ms": 2.3018,
+          "tok_s": 13902.0,
+          "alien_speedup": 1.114,
+          "min_pair_speedup": 1.113,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_gptfast_postscale_cg",
-      "speedup_vs_strongest": 1.106,
-      "min_pair_speedup_vs_strongest": 1.102,
+      "speedup_vs_strongest": 1.114,
+      "min_pair_speedup_vs_strongest": 1.113,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 2,
       "parity": {
         "cos": 0.999793,
-        "rel_l2": 0.020355,
+        "rel_l2": 0.020338,
         "max_abs": 0.0859
       },
       "status": "WIN"
@@ -487,33 +487,33 @@
       "precision": "w4a16",
       "cell": "s128",
       "phase": "prefill",
-      "alien_decode_attention": "pure_alien_flash_prefill_wgmma",
+      "alien_decode_attention": "pure_alien_flash_prefill_rope64_wgmma",
       "alien_linear_backend": "pure_alien_dequant_cublaslt",
       "alien": {
-        "median_ms": 2.0308,
-        "tok_s": 63029.3
+        "median_ms": 1.9779,
+        "tok_s": 64716.0
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int4pack_mm",
-          "median_ms": 9.5747,
-          "tok_s": 13368.6,
-          "alien_speedup": 4.709,
-          "min_pair_speedup": 4.702,
+          "median_ms": 9.5679,
+          "tok_s": 13378.0,
+          "alien_speedup": 4.839,
+          "min_pair_speedup": 4.833,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(w4_dequant_mm)",
-          "median_ms": 2.7461,
-          "tok_s": 46611.4,
-          "alien_speedup": 1.352,
-          "min_pair_speedup": 1.351,
+          "median_ms": 2.7408,
+          "tok_s": 46701.1,
+          "alien_speedup": 1.386,
+          "min_pair_speedup": 1.383,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_dequant_mm_cg",
-      "speedup_vs_strongest": 1.352,
-      "min_pair_speedup_vs_strongest": 1.351,
+      "speedup_vs_strongest": 1.386,
+      "min_pair_speedup_vs_strongest": 1.383,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 1,
       "parity": {
@@ -528,38 +528,38 @@
       "precision": "w4a16",
       "cell": "s512",
       "phase": "prefill",
-      "alien_decode_attention": "pure_alien_flash_prefill_wgmma",
+      "alien_decode_attention": "pure_alien_flash_prefill_rope64_wgmma",
       "alien_linear_backend": "pure_alien_dequant_cublaslt",
       "alien": {
-        "median_ms": 3.3114,
-        "tok_s": 154619.3
+        "median_ms": 3.2621,
+        "tok_s": 156953.5
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int4pack_mm",
-          "median_ms": 34.6261,
-          "tok_s": 14786.5,
-          "alien_speedup": 10.456,
-          "min_pair_speedup": 10.451,
+          "median_ms": 34.5745,
+          "tok_s": 14808.6,
+          "alien_speedup": 10.342,
+          "min_pair_speedup": 10.341,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(w4_dequant_mm)",
-          "median_ms": 3.6528,
-          "tok_s": 140165.8,
-          "alien_speedup": 1.102,
-          "min_pair_speedup": 1.082,
+          "median_ms": 3.6516,
+          "tok_s": 140211.9,
+          "alien_speedup": 1.118,
+          "min_pair_speedup": 1.094,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_dequant_mm_cg",
-      "speedup_vs_strongest": 1.102,
-      "min_pair_speedup_vs_strongest": 1.082,
+      "speedup_vs_strongest": 1.118,
+      "min_pair_speedup_vs_strongest": 1.094,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 1,
       "parity": {
         "cos": 0.999989,
-        "rel_l2": 0.004711,
+        "rel_l2": 0.004705,
         "max_abs": 0.1875
       },
       "status": "WIN"
@@ -572,46 +572,46 @@
       "alien_decode_attention": "pure_alien_flash_decode_fast",
       "alien_linear_backend": "pure_alien",
       "alien": {
-        "median_ms": 0.5364,
-        "tok_s": 1864.4
+        "median_ms": 0.5383,
+        "tok_s": 1857.7
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int4pack_mm",
-          "median_ms": 0.7902,
-          "tok_s": 1265.5,
-          "alien_speedup": 1.472,
-          "min_pair_speedup": 1.471,
+          "median_ms": 0.8305,
+          "tok_s": 1204.1,
+          "alien_speedup": 1.543,
+          "min_pair_speedup": 1.542,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(w4_dequant_mm)",
-          "median_ms": 2.4086,
-          "tok_s": 415.2,
-          "alien_speedup": 4.483,
-          "min_pair_speedup": 4.479,
+          "median_ms": 2.4055,
+          "tok_s": 415.7,
+          "alien_speedup": 4.468,
+          "min_pair_speedup": 4.465,
           "classification": "win"
         },
         "pytorch_int4pack_compile_cg": {
           "op_backend": "torch.compile(_weight_int4pack_mm)",
-          "median_ms": 0.5451,
-          "tok_s": 1834.5,
-          "alien_speedup": 1.016,
-          "min_pair_speedup": 1.015,
-          "classification": "tie"
+          "median_ms": 0.5592,
+          "tok_s": 1788.2,
+          "alien_speedup": 1.041,
+          "min_pair_speedup": 1.038,
+          "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_int4pack_compile_cg",
-      "speedup_vs_strongest": 1.016,
-      "min_pair_speedup_vs_strongest": 1.015,
-      "classification_vs_strongest": "tie",
+      "speedup_vs_strongest": 1.041,
+      "min_pair_speedup_vs_strongest": 1.038,
+      "classification_vs_strongest": "win",
       "inner_replays_per_evict": 2,
       "parity": {
         "cos": 0.999823,
         "rel_l2": 0.018868,
         "max_abs": 0.0781
       },
-      "status": "Active WIP (optimization in progress)"
+      "status": "WIN"
     },
     {
       "model": "llama3_1b",
@@ -621,39 +621,39 @@
       "alien_decode_attention": "pure_alien_flash_decode_fast",
       "alien_linear_backend": "pure_alien",
       "alien": {
-        "median_ms": 0.9477,
-        "tok_s": 8441.7
+        "median_ms": 0.9058,
+        "tok_s": 8831.7
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int4pack_mm",
-          "median_ms": 1.2059,
-          "tok_s": 6633.9,
-          "alien_speedup": 1.275,
-          "min_pair_speedup": 1.272,
+          "median_ms": 1.2198,
+          "tok_s": 6558.5,
+          "alien_speedup": 1.347,
+          "min_pair_speedup": 1.339,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(w4_dequant_mm)",
-          "median_ms": 2.4322,
-          "tok_s": 3289.1,
-          "alien_speedup": 2.571,
-          "min_pair_speedup": 2.560,
+          "median_ms": 2.4202,
+          "tok_s": 3305.5,
+          "alien_speedup": 2.664,
+          "min_pair_speedup": 2.651,
           "classification": "win"
         },
         "pytorch_int4pack_compile_cg": {
           "op_backend": "torch.compile(_weight_int4pack_mm)",
-          "median_ms": 0.9156,
-          "tok_s": 8737.7,
-          "alien_speedup": 0.966,
-          "min_pair_speedup": 0.963,
-          "classification": "loss"
+          "median_ms": 0.9196,
+          "tok_s": 8699.3,
+          "alien_speedup": 1.015,
+          "min_pair_speedup": 1.012,
+          "classification": "tie"
         }
       },
       "strongest_baseline": "pytorch_int4pack_compile_cg",
-      "speedup_vs_strongest": 0.966,
-      "min_pair_speedup_vs_strongest": 0.963,
-      "classification_vs_strongest": "loss",
+      "speedup_vs_strongest": 1.015,
+      "min_pair_speedup_vs_strongest": 1.012,
+      "classification_vs_strongest": "tie",
       "inner_replays_per_evict": 2,
       "parity": {
         "cos": 0.999813,
@@ -667,46 +667,46 @@
       "precision": "w4a16",
       "cell": "b32",
       "phase": "decode",
-      "alien_decode_attention": "pure_alien_flash_decode_gqa",
-      "alien_linear_backend": "pure_alien_dequant_cublaslt",
+      "alien_decode_attention": "pure_alien_flash_decode_gqa_v2",
+      "alien_linear_backend": "pure_alien",
       "alien": {
-        "median_ms": 1.8874,
-        "tok_s": 16954.6
+        "median_ms": 1.8359,
+        "tok_s": 17430.6
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int4pack_mm",
-          "median_ms": 2.8727,
-          "tok_s": 11139.5,
-          "alien_speedup": 1.528,
-          "min_pair_speedup": 1.527,
+          "median_ms": 2.8960,
+          "tok_s": 11049.8,
+          "alien_speedup": 1.572,
+          "min_pair_speedup": 1.566,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(w4_dequant_mm)",
-          "median_ms": 2.5180,
-          "tok_s": 12708.7,
-          "alien_speedup": 1.334,
-          "min_pair_speedup": 1.333,
+          "median_ms": 2.5143,
+          "tok_s": 12727.4,
+          "alien_speedup": 1.370,
+          "min_pair_speedup": 1.370,
           "classification": "win"
         },
         "pytorch_int4pack_compile_cg": {
           "op_backend": "torch.compile(_weight_int4pack_mm)",
-          "median_ms": 2.5464,
-          "tok_s": 12566.7,
-          "alien_speedup": 1.349,
-          "min_pair_speedup": 1.348,
+          "median_ms": 2.5706,
+          "tok_s": 12448.6,
+          "alien_speedup": 1.400,
+          "min_pair_speedup": 1.393,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_dequant_mm_cg",
-      "speedup_vs_strongest": 1.334,
-      "min_pair_speedup_vs_strongest": 1.333,
+      "speedup_vs_strongest": 1.370,
+      "min_pair_speedup_vs_strongest": 1.370,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 2,
       "parity": {
-        "cos": 0.999929,
-        "rel_l2": 0.011888,
+        "cos": 0.999930,
+        "rel_l2": 0.011869,
         "max_abs": 0.0547
       },
       "status": "WIN"
@@ -716,39 +716,39 @@
       "precision": "bf16",
       "cell": "s128",
       "phase": "prefill",
-      "alien_decode_attention": "pure_alien_flash_prefill_wgmma",
+      "alien_decode_attention": "pure_alien_flash_prefill_rope64_wgmma",
       "alien_linear_backend": "cublaslt_bf16",
       "alien": {
-        "median_ms": 4.0237,
-        "tok_s": 31811.3
+        "median_ms": 3.9530,
+        "tok_s": 32380.1
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch.mm",
-          "median_ms": 5.0082,
-          "tok_s": 25558.0,
-          "alien_speedup": 1.255,
-          "min_pair_speedup": 1.244,
+          "median_ms": 4.9854,
+          "tok_s": 25674.8,
+          "alien_speedup": 1.259,
+          "min_pair_speedup": 1.259,
           "classification": "win"
         },
         "pytorch_compile_cg": {
           "op_backend": "torch.compile(bf16_layer)",
-          "median_ms": 3.8411,
-          "tok_s": 33323.6,
-          "alien_speedup": 0.955,
-          "min_pair_speedup": 0.954,
+          "median_ms": 3.8405,
+          "tok_s": 33329.3,
+          "alien_speedup": 0.972,
+          "min_pair_speedup": 0.971,
           "classification": "loss"
         }
       },
       "strongest_baseline": "pytorch_compile_cg",
-      "speedup_vs_strongest": 0.955,
-      "min_pair_speedup_vs_strongest": 0.954,
+      "speedup_vs_strongest": 0.972,
+      "min_pair_speedup_vs_strongest": 0.971,
       "classification_vs_strongest": "loss",
       "inner_replays_per_evict": 1,
       "parity": {
         "cos": 0.999986,
-        "rel_l2": 0.005335,
-        "max_abs": 0.5000
+        "rel_l2": 0.005321,
+        "max_abs": 0.3750
       },
       "status": "Active WIP (optimization in progress)"
     },
@@ -757,38 +757,38 @@
       "precision": "bf16",
       "cell": "s512",
       "phase": "prefill",
-      "alien_decode_attention": "pure_alien_flash_prefill_wgmma",
+      "alien_decode_attention": "pure_alien_flash_prefill_rope64_wgmma",
       "alien_linear_backend": "cublaslt_bf16",
       "alien": {
-        "median_ms": 5.8940,
-        "tok_s": 86867.5
+        "median_ms": 5.7904,
+        "tok_s": 88422.9
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch.mm",
-          "median_ms": 7.0865,
-          "tok_s": 72249.9,
-          "alien_speedup": 1.198,
-          "min_pair_speedup": 1.183,
+          "median_ms": 7.0886,
+          "tok_s": 72228.6,
+          "alien_speedup": 1.237,
+          "min_pair_speedup": 1.236,
           "classification": "win"
         },
         "pytorch_compile_cg": {
           "op_backend": "torch.compile(bf16_layer)",
-          "median_ms": 5.2887,
-          "tok_s": 96810.1,
-          "alien_speedup": 0.897,
-          "min_pair_speedup": 0.890,
+          "median_ms": 5.2638,
+          "tok_s": 97268.9,
+          "alien_speedup": 0.909,
+          "min_pair_speedup": 0.907,
           "classification": "loss"
         }
       },
       "strongest_baseline": "pytorch_compile_cg",
-      "speedup_vs_strongest": 0.897,
-      "min_pair_speedup_vs_strongest": 0.890,
+      "speedup_vs_strongest": 0.909,
+      "min_pair_speedup_vs_strongest": 0.907,
       "classification_vs_strongest": "loss",
       "inner_replays_per_evict": 1,
       "parity": {
         "cos": 0.999988,
-        "rel_l2": 0.004804,
+        "rel_l2": 0.004806,
         "max_abs": 0.5000
       },
       "status": "Active WIP (optimization in progress)"
@@ -801,30 +801,30 @@
       "alien_decode_attention": "pure_alien_flash_decode_fast",
       "alien_linear_backend": "pure_alien",
       "alien": {
-        "median_ms": 3.3598,
-        "tok_s": 297.6
+        "median_ms": 3.3748,
+        "tok_s": 296.3
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch.mm",
-          "median_ms": 3.8929,
-          "tok_s": 256.9,
-          "alien_speedup": 1.158,
-          "min_pair_speedup": 1.158,
+          "median_ms": 3.8906,
+          "tok_s": 257.0,
+          "alien_speedup": 1.151,
+          "min_pair_speedup": 1.151,
           "classification": "win"
         },
         "pytorch_compile_cg": {
           "op_backend": "torch.compile(bf16_layer)",
-          "median_ms": 3.3857,
-          "tok_s": 295.4,
-          "alien_speedup": 1.008,
-          "min_pair_speedup": 1.007,
+          "median_ms": 3.3784,
+          "tok_s": 296.0,
+          "alien_speedup": 1.001,
+          "min_pair_speedup": 0.999,
           "classification": "tie"
         }
       },
       "strongest_baseline": "pytorch_compile_cg",
-      "speedup_vs_strongest": 1.008,
-      "min_pair_speedup_vs_strongest": 1.007,
+      "speedup_vs_strongest": 1.001,
+      "min_pair_speedup_vs_strongest": 0.999,
       "classification_vs_strongest": "tie",
       "inner_replays_per_evict": 2,
       "parity": {
@@ -842,36 +842,36 @@
       "alien_decode_attention": "pure_alien_flash_decode_fast",
       "alien_linear_backend": "cublaslt_bf16",
       "alien": {
-        "median_ms": 3.5660,
-        "tok_s": 2243.4
+        "median_ms": 3.5448,
+        "tok_s": 2256.8
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch.mm",
-          "median_ms": 4.1171,
-          "tok_s": 1943.1,
-          "alien_speedup": 1.173,
-          "min_pair_speedup": 1.172,
+          "median_ms": 4.1149,
+          "tok_s": 1944.2,
+          "alien_speedup": 1.162,
+          "min_pair_speedup": 1.161,
           "classification": "win"
         },
         "pytorch_compile_cg": {
           "op_backend": "torch.compile(bf16_layer)",
-          "median_ms": 3.4692,
-          "tok_s": 2306.0,
-          "alien_speedup": 0.973,
-          "min_pair_speedup": 0.973,
+          "median_ms": 3.4665,
+          "tok_s": 2307.8,
+          "alien_speedup": 0.979,
+          "min_pair_speedup": 0.978,
           "classification": "loss"
         }
       },
       "strongest_baseline": "pytorch_compile_cg",
-      "speedup_vs_strongest": 0.973,
-      "min_pair_speedup_vs_strongest": 0.973,
+      "speedup_vs_strongest": 0.979,
+      "min_pair_speedup_vs_strongest": 0.978,
       "classification_vs_strongest": "loss",
       "inner_replays_per_evict": 2,
       "parity": {
-        "cos": 0.999866,
-        "rel_l2": 0.016397,
-        "max_abs": 0.1250
+        "cos": 0.999865,
+        "rel_l2": 0.016413,
+        "max_abs": 0.1406
       },
       "status": "Active WIP (optimization in progress)"
     },
@@ -880,39 +880,39 @@
       "precision": "bf16",
       "cell": "b32",
       "phase": "decode",
-      "alien_decode_attention": "pure_alien_flash_decode_gqa",
+      "alien_decode_attention": "pure_alien_flash_decode_gqa_v2",
       "alien_linear_backend": "cublaslt_bf16",
       "alien": {
-        "median_ms": 3.7879,
-        "tok_s": 8447.9
+        "median_ms": 3.8131,
+        "tok_s": 8392.0
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch.mm",
-          "median_ms": 4.3480,
-          "tok_s": 7359.7,
-          "alien_speedup": 1.149,
-          "min_pair_speedup": 1.148,
+          "median_ms": 4.3356,
+          "tok_s": 7380.7,
+          "alien_speedup": 1.134,
+          "min_pair_speedup": 1.131,
           "classification": "win"
         },
         "pytorch_compile_cg": {
           "op_backend": "torch.compile(bf16_layer)",
-          "median_ms": 3.6598,
-          "tok_s": 8743.7,
-          "alien_speedup": 0.966,
-          "min_pair_speedup": 0.966,
+          "median_ms": 3.6607,
+          "tok_s": 8741.6,
+          "alien_speedup": 0.962,
+          "min_pair_speedup": 0.958,
           "classification": "loss"
         }
       },
       "strongest_baseline": "pytorch_compile_cg",
-      "speedup_vs_strongest": 0.966,
-      "min_pair_speedup_vs_strongest": 0.966,
+      "speedup_vs_strongest": 0.962,
+      "min_pair_speedup_vs_strongest": 0.958,
       "classification_vs_strongest": "loss",
       "inner_replays_per_evict": 2,
       "parity": {
-        "cos": 0.999864,
-        "rel_l2": 0.016485,
-        "max_abs": 0.1875
+        "cos": 0.999867,
+        "rel_l2": 0.016321,
+        "max_abs": 0.1719
       },
       "status": "Active WIP (optimization in progress)"
     },
@@ -921,47 +921,47 @@
       "precision": "w8a16",
       "cell": "s128",
       "phase": "prefill",
-      "alien_decode_attention": "pure_alien_flash_prefill_wgmma",
+      "alien_decode_attention": "pure_alien_flash_prefill_rope64_wgmma",
       "alien_linear_backend": "pure_alien_dequant_cublaslt",
       "alien": {
-        "median_ms": 5.5190,
-        "tok_s": 23192.7
+        "median_ms": 5.3846,
+        "tok_s": 23771.7
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int8pack_mm",
-          "median_ms": 811.3717,
-          "tok_s": 157.8,
-          "alien_speedup": 147.421,
-          "min_pair_speedup": 147.288,
+          "median_ms": 811.5603,
+          "tok_s": 157.7,
+          "alien_speedup": 149.788,
+          "min_pair_speedup": 149.222,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(int8_dequant_mm)",
-          "median_ms": 7.0846,
-          "tok_s": 18067.3,
-          "alien_speedup": 1.284,
-          "min_pair_speedup": 1.282,
+          "median_ms": 7.0901,
+          "tok_s": 18053.3,
+          "alien_speedup": 1.317,
+          "min_pair_speedup": 1.311,
           "classification": "win"
         },
         "pytorch_gptfast_postscale_cg": {
           "op_backend": "torch.compile(int8_to_bf16_mm_postscale)",
-          "median_ms": 7.1397,
-          "tok_s": 17928.0,
-          "alien_speedup": 1.295,
-          "min_pair_speedup": 1.295,
+          "median_ms": 7.1402,
+          "tok_s": 17926.8,
+          "alien_speedup": 1.323,
+          "min_pair_speedup": 1.319,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_dequant_mm_cg",
-      "speedup_vs_strongest": 1.284,
-      "min_pair_speedup_vs_strongest": 1.282,
+      "speedup_vs_strongest": 1.317,
+      "min_pair_speedup_vs_strongest": 1.311,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 1,
       "parity": {
         "cos": 0.999988,
-        "rel_l2": 0.004878,
-        "max_abs": 0.5000
+        "rel_l2": 0.004884,
+        "max_abs": 0.5625
       },
       "status": "WIN"
     },
@@ -970,46 +970,46 @@
       "precision": "w8a16",
       "cell": "s512",
       "phase": "prefill",
-      "alien_decode_attention": "pure_alien_flash_prefill_wgmma",
+      "alien_decode_attention": "pure_alien_flash_prefill_rope64_wgmma",
       "alien_linear_backend": "pure_alien_dequant_cublaslt",
       "alien": {
-        "median_ms": 9.0280,
-        "tok_s": 56712.3
+        "median_ms": 8.8709,
+        "tok_s": 57716.9
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int8pack_mm",
-          "median_ms": 3182.6886,
+          "median_ms": 3181.9078,
           "tok_s": 160.9,
-          "alien_speedup": 357.024,
-          "min_pair_speedup": 356.749,
+          "alien_speedup": 360.265,
+          "min_pair_speedup": 358.735,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(int8_dequant_mm)",
-          "median_ms": 9.0017,
-          "tok_s": 56878.4,
-          "alien_speedup": 1.013,
-          "min_pair_speedup": 0.987,
-          "classification": "tie"
+          "median_ms": 9.0736,
+          "tok_s": 56427.1,
+          "alien_speedup": 1.028,
+          "min_pair_speedup": 1.017,
+          "classification": "win"
         },
         "pytorch_gptfast_postscale_cg": {
           "op_backend": "torch.compile(int8_to_bf16_mm_postscale)",
-          "median_ms": 8.8502,
-          "tok_s": 57851.7,
-          "alien_speedup": 0.980,
-          "min_pair_speedup": 0.975,
+          "median_ms": 8.8920,
+          "tok_s": 57579.7,
+          "alien_speedup": 1.002,
+          "min_pair_speedup": 0.984,
           "classification": "tie"
         }
       },
       "strongest_baseline": "pytorch_gptfast_postscale_cg",
-      "speedup_vs_strongest": 0.980,
-      "min_pair_speedup_vs_strongest": 0.975,
+      "speedup_vs_strongest": 1.002,
+      "min_pair_speedup_vs_strongest": 0.984,
       "classification_vs_strongest": "tie",
       "inner_replays_per_evict": 1,
       "parity": {
         "cos": 0.999887,
-        "rel_l2": 0.015015,
+        "rel_l2": 0.015014,
         "max_abs": 0.8750
       },
       "status": "Active WIP (optimization in progress)"
@@ -1022,38 +1022,38 @@
       "alien_decode_attention": "pure_alien_flash_decode_fast",
       "alien_linear_backend": "pure_alien",
       "alien": {
-        "median_ms": 2.1152,
-        "tok_s": 472.8
+        "median_ms": 2.1365,
+        "tok_s": 468.1
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int8pack_mm",
-          "median_ms": 23.8770,
+          "median_ms": 23.8427,
           "tok_s": 41.9,
-          "alien_speedup": 11.287,
-          "min_pair_speedup": 11.281,
+          "alien_speedup": 11.156,
+          "min_pair_speedup": 11.149,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(int8_dequant_mm)",
-          "median_ms": 6.5505,
-          "tok_s": 152.7,
-          "alien_speedup": 3.098,
-          "min_pair_speedup": 3.096,
+          "median_ms": 6.5668,
+          "tok_s": 152.3,
+          "alien_speedup": 3.073,
+          "min_pair_speedup": 3.072,
           "classification": "win"
         },
         "pytorch_gptfast_postscale_cg": {
           "op_backend": "torch.compile(int8_to_bf16_mm_postscale)",
-          "median_ms": 6.5310,
-          "tok_s": 153.1,
-          "alien_speedup": 3.089,
-          "min_pair_speedup": 3.085,
+          "median_ms": 6.5374,
+          "tok_s": 153.0,
+          "alien_speedup": 3.061,
+          "min_pair_speedup": 3.059,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_gptfast_postscale_cg",
-      "speedup_vs_strongest": 3.089,
-      "min_pair_speedup_vs_strongest": 3.085,
+      "speedup_vs_strongest": 3.061,
+      "min_pair_speedup_vs_strongest": 3.059,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 2,
       "parity": {
@@ -1071,43 +1071,43 @@
       "alien_decode_attention": "pure_alien_flash_decode_fast",
       "alien_linear_backend": "pure_alien",
       "alien": {
-        "median_ms": 3.1415,
-        "tok_s": 2546.6
+        "median_ms": 3.1652,
+        "tok_s": 2527.5
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int8pack_mm",
-          "median_ms": 62.2261,
-          "tok_s": 128.6,
-          "alien_speedup": 19.792,
-          "min_pair_speedup": 19.791,
+          "median_ms": 62.6603,
+          "tok_s": 127.7,
+          "alien_speedup": 19.851,
+          "min_pair_speedup": 19.822,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(int8_dequant_mm)",
-          "median_ms": 6.5733,
-          "tok_s": 1217.0,
-          "alien_speedup": 2.090,
-          "min_pair_speedup": 2.069,
+          "median_ms": 6.5716,
+          "tok_s": 1217.4,
+          "alien_speedup": 2.079,
+          "min_pair_speedup": 2.077,
           "classification": "win"
         },
         "pytorch_gptfast_postscale_cg": {
           "op_backend": "torch.compile(int8_to_bf16_mm_postscale)",
-          "median_ms": 6.5372,
-          "tok_s": 1223.8,
-          "alien_speedup": 2.079,
-          "min_pair_speedup": 2.078,
+          "median_ms": 6.5328,
+          "tok_s": 1224.6,
+          "alien_speedup": 2.065,
+          "min_pair_speedup": 2.062,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_gptfast_postscale_cg",
-      "speedup_vs_strongest": 2.079,
-      "min_pair_speedup_vs_strongest": 2.078,
+      "speedup_vs_strongest": 2.065,
+      "min_pair_speedup_vs_strongest": 2.062,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 2,
       "parity": {
         "cos": 0.999509,
-        "rel_l2": 0.031338,
+        "rel_l2": 0.031330,
         "max_abs": 0.2188
       },
       "status": "WIN"
@@ -1117,47 +1117,47 @@
       "precision": "w8a16",
       "cell": "b32",
       "phase": "decode",
-      "alien_decode_attention": "pure_alien_flash_decode_gqa",
+      "alien_decode_attention": "pure_alien_flash_decode_gqa_v2",
       "alien_linear_backend": "pure_alien_dequant_cublaslt",
       "alien": {
-        "median_ms": 5.4185,
-        "tok_s": 5905.7
+        "median_ms": 5.4170,
+        "tok_s": 5907.3
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int8pack_mm",
-          "median_ms": 205.3192,
-          "tok_s": 155.9,
-          "alien_speedup": 37.471,
-          "min_pair_speedup": 37.451,
+          "median_ms": 206.8596,
+          "tok_s": 154.7,
+          "alien_speedup": 38.194,
+          "min_pair_speedup": 37.763,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(int8_dequant_mm)",
-          "median_ms": 6.7308,
-          "tok_s": 4754.2,
-          "alien_speedup": 1.241,
-          "min_pair_speedup": 1.241,
+          "median_ms": 6.7531,
+          "tok_s": 4738.6,
+          "alien_speedup": 1.232,
+          "min_pair_speedup": 1.195,
           "classification": "win"
         },
         "pytorch_gptfast_postscale_cg": {
           "op_backend": "torch.compile(int8_to_bf16_mm_postscale)",
-          "median_ms": 6.6860,
-          "tok_s": 4786.1,
-          "alien_speedup": 1.234,
-          "min_pair_speedup": 1.219,
+          "median_ms": 6.7009,
+          "tok_s": 4775.5,
+          "alien_speedup": 1.237,
+          "min_pair_speedup": 1.230,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_gptfast_postscale_cg",
-      "speedup_vs_strongest": 1.234,
-      "min_pair_speedup_vs_strongest": 1.219,
+      "speedup_vs_strongest": 1.237,
+      "min_pair_speedup_vs_strongest": 1.230,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 2,
       "parity": {
         "cos": 0.999525,
-        "rel_l2": 0.030810,
-        "max_abs": 0.2500
+        "rel_l2": 0.030832,
+        "max_abs": 0.3125
       },
       "status": "WIN"
     },
@@ -1166,38 +1166,38 @@
       "precision": "w4a16",
       "cell": "s128",
       "phase": "prefill",
-      "alien_decode_attention": "pure_alien_flash_prefill_wgmma",
+      "alien_decode_attention": "pure_alien_flash_prefill_rope64_wgmma",
       "alien_linear_backend": "pure_alien_dequant_cublaslt",
       "alien": {
-        "median_ms": 4.9818,
-        "tok_s": 25693.5
+        "median_ms": 4.9655,
+        "tok_s": 25778.0
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int4pack_mm",
-          "median_ms": 26.0454,
-          "tok_s": 4914.5,
-          "alien_speedup": 5.237,
-          "min_pair_speedup": 5.227,
+          "median_ms": 25.9940,
+          "tok_s": 4924.2,
+          "alien_speedup": 5.228,
+          "min_pair_speedup": 5.206,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(w4_dequant_mm)",
-          "median_ms": 7.5235,
-          "tok_s": 17013.3,
-          "alien_speedup": 1.510,
-          "min_pair_speedup": 1.509,
+          "median_ms": 7.5509,
+          "tok_s": 16951.6,
+          "alien_speedup": 1.522,
+          "min_pair_speedup": 1.514,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_dequant_mm_cg",
-      "speedup_vs_strongest": 1.510,
-      "min_pair_speedup_vs_strongest": 1.509,
+      "speedup_vs_strongest": 1.522,
+      "min_pair_speedup_vs_strongest": 1.514,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 1,
       "parity": {
         "cos": 0.999986,
-        "rel_l2": 0.005303,
+        "rel_l2": 0.005293,
         "max_abs": 0.5000
       },
       "status": "WIN"
@@ -1207,39 +1207,39 @@
       "precision": "w4a16",
       "cell": "s512",
       "phase": "prefill",
-      "alien_decode_attention": "pure_alien_flash_prefill_wgmma",
+      "alien_decode_attention": "pure_alien_flash_prefill_rope64_wgmma",
       "alien_linear_backend": "pure_alien_dequant_cublaslt",
       "alien": {
-        "median_ms": 8.2784,
-        "tok_s": 61847.6
+        "median_ms": 8.1376,
+        "tok_s": 62917.4
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int4pack_mm",
-          "median_ms": 98.2559,
-          "tok_s": 5210.9,
-          "alien_speedup": 11.868,
-          "min_pair_speedup": 11.850,
+          "median_ms": 98.1366,
+          "tok_s": 5217.2,
+          "alien_speedup": 11.977,
+          "min_pair_speedup": 11.693,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(w4_dequant_mm)",
-          "median_ms": 9.7414,
-          "tok_s": 52559.4,
-          "alien_speedup": 1.177,
-          "min_pair_speedup": 1.176,
+          "median_ms": 9.7415,
+          "tok_s": 52558.4,
+          "alien_speedup": 1.193,
+          "min_pair_speedup": 1.162,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_dequant_mm_cg",
-      "speedup_vs_strongest": 1.177,
-      "min_pair_speedup_vs_strongest": 1.176,
+      "speedup_vs_strongest": 1.193,
+      "min_pair_speedup_vs_strongest": 1.162,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 1,
       "parity": {
         "cos": 0.999989,
-        "rel_l2": 0.004667,
-        "max_abs": 0.6250
+        "rel_l2": 0.004672,
+        "max_abs": 0.5625
       },
       "status": "WIN"
     },
@@ -1251,38 +1251,38 @@
       "alien_decode_attention": "pure_alien_flash_decode_fast",
       "alien_linear_backend": "pure_alien",
       "alien": {
-        "median_ms": 1.3011,
-        "tok_s": 768.6
+        "median_ms": 1.2845,
+        "tok_s": 778.5
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int4pack_mm",
-          "median_ms": 1.8803,
-          "tok_s": 531.8,
-          "alien_speedup": 1.444,
-          "min_pair_speedup": 1.444,
+          "median_ms": 1.8956,
+          "tok_s": 527.6,
+          "alien_speedup": 1.478,
+          "min_pair_speedup": 1.471,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(w4_dequant_mm)",
-          "median_ms": 6.8806,
-          "tok_s": 145.3,
-          "alien_speedup": 5.265,
-          "min_pair_speedup": 5.262,
+          "median_ms": 6.8757,
+          "tok_s": 145.4,
+          "alien_speedup": 5.366,
+          "min_pair_speedup": 5.364,
           "classification": "win"
         },
         "pytorch_int4pack_compile_cg": {
           "op_backend": "torch.compile(_weight_int4pack_mm)",
-          "median_ms": 1.3363,
-          "tok_s": 748.3,
-          "alien_speedup": 1.024,
-          "min_pair_speedup": 1.023,
+          "median_ms": 1.3398,
+          "tok_s": 746.4,
+          "alien_speedup": 1.044,
+          "min_pair_speedup": 1.035,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_int4pack_compile_cg",
-      "speedup_vs_strongest": 1.024,
-      "min_pair_speedup_vs_strongest": 1.023,
+      "speedup_vs_strongest": 1.044,
+      "min_pair_speedup_vs_strongest": 1.035,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 2,
       "parity": {
@@ -1300,38 +1300,38 @@
       "alien_decode_attention": "pure_alien_flash_decode_fast",
       "alien_linear_backend": "pure_alien",
       "alien": {
-        "median_ms": 2.3690,
-        "tok_s": 3377.0
+        "median_ms": 2.3309,
+        "tok_s": 3432.1
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int4pack_mm",
-          "median_ms": 3.1398,
-          "tok_s": 2548.0,
-          "alien_speedup": 1.327,
-          "min_pair_speedup": 1.317,
+          "median_ms": 3.1249,
+          "tok_s": 2560.1,
+          "alien_speedup": 1.346,
+          "min_pair_speedup": 1.339,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(w4_dequant_mm)",
-          "median_ms": 6.8967,
-          "tok_s": 1160.0,
-          "alien_speedup": 2.913,
-          "min_pair_speedup": 2.910,
+          "median_ms": 6.9225,
+          "tok_s": 1155.6,
+          "alien_speedup": 2.974,
+          "min_pair_speedup": 2.957,
           "classification": "win"
         },
         "pytorch_int4pack_compile_cg": {
           "op_backend": "torch.compile(_weight_int4pack_mm)",
-          "median_ms": 2.5139,
-          "tok_s": 3182.3,
-          "alien_speedup": 1.065,
-          "min_pair_speedup": 1.056,
+          "median_ms": 2.5062,
+          "tok_s": 3192.1,
+          "alien_speedup": 1.075,
+          "min_pair_speedup": 1.074,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_int4pack_compile_cg",
-      "speedup_vs_strongest": 1.065,
-      "min_pair_speedup_vs_strongest": 1.056,
+      "speedup_vs_strongest": 1.075,
+      "min_pair_speedup_vs_strongest": 1.074,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 2,
       "parity": {
@@ -1346,46 +1346,46 @@
       "precision": "w4a16",
       "cell": "b32",
       "phase": "decode",
-      "alien_decode_attention": "pure_alien_flash_decode_gqa",
+      "alien_decode_attention": "pure_alien_flash_decode_gqa_v2",
       "alien_linear_backend": "pure_alien_dequant_cublaslt",
       "alien": {
-        "median_ms": 4.8867,
-        "tok_s": 6548.4
+        "median_ms": 4.9487,
+        "tok_s": 6466.3
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int4pack_mm",
-          "median_ms": 7.9464,
-          "tok_s": 4027.0,
-          "alien_speedup": 1.622,
-          "min_pair_speedup": 1.594,
+          "median_ms": 7.9474,
+          "tok_s": 4026.5,
+          "alien_speedup": 1.578,
+          "min_pair_speedup": 1.575,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(w4_dequant_mm)",
-          "median_ms": 7.1075,
-          "tok_s": 4502.3,
-          "alien_speedup": 1.453,
-          "min_pair_speedup": 1.429,
+          "median_ms": 7.1130,
+          "tok_s": 4498.8,
+          "alien_speedup": 1.437,
+          "min_pair_speedup": 1.436,
           "classification": "win"
         },
         "pytorch_int4pack_compile_cg": {
           "op_backend": "torch.compile(_weight_int4pack_mm)",
-          "median_ms": 7.2925,
-          "tok_s": 4388.1,
-          "alien_speedup": 1.464,
-          "min_pair_speedup": 1.464,
+          "median_ms": 7.2743,
+          "tok_s": 4399.0,
+          "alien_speedup": 1.446,
+          "min_pair_speedup": 1.444,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_dequant_mm_cg",
-      "speedup_vs_strongest": 1.453,
-      "min_pair_speedup_vs_strongest": 1.429,
+      "speedup_vs_strongest": 1.437,
+      "min_pair_speedup_vs_strongest": 1.436,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 2,
       "parity": {
-        "cos": 0.999848,
-        "rel_l2": 0.017446,
+        "cos": 0.999849,
+        "rel_l2": 0.017365,
         "max_abs": 0.1719
       },
       "status": "WIN"
@@ -1395,39 +1395,39 @@
       "precision": "bf16",
       "cell": "s128",
       "phase": "prefill",
-      "alien_decode_attention": "pure_alien_flash_prefill_wgmma",
+      "alien_decode_attention": "pure_alien_flash_prefill_rope64_wgmma",
       "alien_linear_backend": "cublaslt_bf16",
       "alien": {
-        "median_ms": 8.5365,
-        "tok_s": 14994.4
+        "median_ms": 8.4826,
+        "tok_s": 15089.8
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch.mm",
-          "median_ms": 9.8015,
-          "tok_s": 13059.2,
-          "alien_speedup": 1.147,
-          "min_pair_speedup": 1.146,
+          "median_ms": 9.7778,
+          "tok_s": 13090.9,
+          "alien_speedup": 1.160,
+          "min_pair_speedup": 1.152,
           "classification": "win"
         },
         "pytorch_compile_cg": {
           "op_backend": "torch.compile(bf16_layer)",
-          "median_ms": 8.2061,
-          "tok_s": 15598.1,
-          "alien_speedup": 0.961,
-          "min_pair_speedup": 0.959,
+          "median_ms": 8.2320,
+          "tok_s": 15549.0,
+          "alien_speedup": 0.971,
+          "min_pair_speedup": 0.969,
           "classification": "loss"
         }
       },
       "strongest_baseline": "pytorch_compile_cg",
-      "speedup_vs_strongest": 0.961,
-      "min_pair_speedup_vs_strongest": 0.959,
+      "speedup_vs_strongest": 0.971,
+      "min_pair_speedup_vs_strongest": 0.969,
       "classification_vs_strongest": "loss",
       "inner_replays_per_evict": 1,
       "parity": {
         "cos": 0.999985,
-        "rel_l2": 0.005456,
-        "max_abs": 0.7500
+        "rel_l2": 0.005418,
+        "max_abs": 0.8750
       },
       "status": "Active WIP (optimization in progress)"
     },
@@ -1436,38 +1436,38 @@
       "precision": "bf16",
       "cell": "s512",
       "phase": "prefill",
-      "alien_decode_attention": "pure_alien_flash_prefill_wgmma",
+      "alien_decode_attention": "pure_alien_flash_prefill_rope64_wgmma",
       "alien_linear_backend": "cublaslt_bf16",
       "alien": {
-        "median_ms": 13.1486,
-        "tok_s": 38939.5
+        "median_ms": 12.6955,
+        "tok_s": 40329.2
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch.mm",
-          "median_ms": 14.6641,
-          "tok_s": 34915.2,
-          "alien_speedup": 1.119,
-          "min_pair_speedup": 1.092,
+          "median_ms": 14.6026,
+          "tok_s": 35062.3,
+          "alien_speedup": 1.151,
+          "min_pair_speedup": 1.143,
           "classification": "win"
         },
         "pytorch_compile_cg": {
           "op_backend": "torch.compile(bf16_layer)",
-          "median_ms": 12.4304,
-          "tok_s": 41189.2,
-          "alien_speedup": 0.945,
-          "min_pair_speedup": 0.891,
+          "median_ms": 12.0187,
+          "tok_s": 42600.2,
+          "alien_speedup": 0.947,
+          "min_pair_speedup": 0.937,
           "classification": "loss"
         }
       },
       "strongest_baseline": "pytorch_compile_cg",
-      "speedup_vs_strongest": 0.945,
-      "min_pair_speedup_vs_strongest": 0.891,
+      "speedup_vs_strongest": 0.947,
+      "min_pair_speedup_vs_strongest": 0.937,
       "classification_vs_strongest": "loss",
       "inner_replays_per_evict": 1,
       "parity": {
         "cos": 0.999989,
-        "rel_l2": 0.004616,
+        "rel_l2": 0.004610,
         "max_abs": 0.7500
       },
       "status": "Active WIP (optimization in progress)"
@@ -1480,38 +1480,38 @@
       "alien_decode_attention": "pure_alien_flash_decode_fast",
       "alien_linear_backend": "pure_alien",
       "alien": {
-        "median_ms": 7.3463,
-        "tok_s": 136.1
+        "median_ms": 7.2963,
+        "tok_s": 137.1
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch.mm",
-          "median_ms": 8.0862,
-          "tok_s": 123.7,
-          "alien_speedup": 1.100,
-          "min_pair_speedup": 1.100,
+          "median_ms": 8.0672,
+          "tok_s": 124.0,
+          "alien_speedup": 1.106,
+          "min_pair_speedup": 1.106,
           "classification": "win"
         },
         "pytorch_compile_cg": {
           "op_backend": "torch.compile(bf16_layer)",
-          "median_ms": 7.4329,
-          "tok_s": 134.5,
-          "alien_speedup": 1.012,
-          "min_pair_speedup": 1.011,
-          "classification": "tie"
+          "median_ms": 7.4469,
+          "tok_s": 134.3,
+          "alien_speedup": 1.021,
+          "min_pair_speedup": 1.020,
+          "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_compile_cg",
-      "speedup_vs_strongest": 1.012,
-      "min_pair_speedup_vs_strongest": 1.011,
-      "classification_vs_strongest": "tie",
+      "speedup_vs_strongest": 1.021,
+      "min_pair_speedup_vs_strongest": 1.020,
+      "classification_vs_strongest": "win",
       "inner_replays_per_evict": 2,
       "parity": {
         "cos": 0.999858,
         "rel_l2": 0.016832,
         "max_abs": 0.1563
       },
-      "status": "Active WIP (optimization in progress)"
+      "status": "WIN"
     },
     {
       "model": "llama3_8b",
@@ -1521,30 +1521,30 @@
       "alien_decode_attention": "pure_alien_flash_decode_fast",
       "alien_linear_backend": "cublaslt_bf16",
       "alien": {
-        "median_ms": 7.6332,
-        "tok_s": 1048.0
+        "median_ms": 7.6403,
+        "tok_s": 1047.1
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch.mm",
-          "median_ms": 8.3603,
-          "tok_s": 956.9,
-          "alien_speedup": 1.097,
-          "min_pair_speedup": 1.097,
+          "median_ms": 8.3624,
+          "tok_s": 956.7,
+          "alien_speedup": 1.094,
+          "min_pair_speedup": 1.094,
           "classification": "win"
         },
         "pytorch_compile_cg": {
           "op_backend": "torch.compile(bf16_layer)",
-          "median_ms": 7.5291,
-          "tok_s": 1062.5,
+          "median_ms": 7.5305,
+          "tok_s": 1062.4,
           "alien_speedup": 0.986,
-          "min_pair_speedup": 0.986,
+          "min_pair_speedup": 0.985,
           "classification": "tie"
         }
       },
       "strongest_baseline": "pytorch_compile_cg",
       "speedup_vs_strongest": 0.986,
-      "min_pair_speedup_vs_strongest": 0.986,
+      "min_pair_speedup_vs_strongest": 0.985,
       "classification_vs_strongest": "tie",
       "inner_replays_per_evict": 2,
       "parity": {
@@ -1559,38 +1559,38 @@
       "precision": "bf16",
       "cell": "b32",
       "phase": "decode",
-      "alien_decode_attention": "pure_alien_flash_decode_gqa",
+      "alien_decode_attention": "pure_alien_flash_decode_gqa_v2",
       "alien_linear_backend": "cublaslt_bf16",
       "alien": {
-        "median_ms": 8.0465,
-        "tok_s": 3976.9
+        "median_ms": 8.0973,
+        "tok_s": 3952.0
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch.mm",
-          "median_ms": 8.8082,
-          "tok_s": 3633.0,
-          "alien_speedup": 1.096,
-          "min_pair_speedup": 1.095,
+          "median_ms": 8.7880,
+          "tok_s": 3641.3,
+          "alien_speedup": 1.084,
+          "min_pair_speedup": 1.082,
           "classification": "win"
         },
         "pytorch_compile_cg": {
           "op_backend": "torch.compile(bf16_layer)",
-          "median_ms": 7.9151,
-          "tok_s": 4042.9,
-          "alien_speedup": 0.984,
-          "min_pair_speedup": 0.982,
-          "classification": "tie"
+          "median_ms": 7.9030,
+          "tok_s": 4049.1,
+          "alien_speedup": 0.976,
+          "min_pair_speedup": 0.976,
+          "classification": "loss"
         }
       },
       "strongest_baseline": "pytorch_compile_cg",
-      "speedup_vs_strongest": 0.984,
-      "min_pair_speedup_vs_strongest": 0.982,
-      "classification_vs_strongest": "tie",
+      "speedup_vs_strongest": 0.976,
+      "min_pair_speedup_vs_strongest": 0.976,
+      "classification_vs_strongest": "loss",
       "inner_replays_per_evict": 2,
       "parity": {
-        "cos": 0.999844,
-        "rel_l2": 0.017686,
+        "cos": 0.999845,
+        "rel_l2": 0.017609,
         "max_abs": 0.2344
       },
       "status": "Active WIP (optimization in progress)"
@@ -1600,46 +1600,46 @@
       "precision": "w8a16",
       "cell": "s128",
       "phase": "prefill",
-      "alien_decode_attention": "pure_alien_flash_prefill_wgmma",
+      "alien_decode_attention": "pure_alien_flash_prefill_rope64_wgmma",
       "alien_linear_backend": "pure_alien",
       "alien": {
-        "median_ms": 10.9222,
-        "tok_s": 11719.3
+        "median_ms": 10.8242,
+        "tok_s": 11825.3
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int8pack_mm",
-          "median_ms": 1984.9287,
+          "median_ms": 1984.8757,
           "tok_s": 64.5,
-          "alien_speedup": 181.435,
-          "min_pair_speedup": 181.270,
+          "alien_speedup": 183.031,
+          "min_pair_speedup": 182.541,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(int8_dequant_mm)",
-          "median_ms": 17.7933,
-          "tok_s": 7193.7,
-          "alien_speedup": 1.630,
-          "min_pair_speedup": 1.626,
+          "median_ms": 17.8058,
+          "tok_s": 7188.7,
+          "alien_speedup": 1.641,
+          "min_pair_speedup": 1.638,
           "classification": "win"
         },
         "pytorch_gptfast_postscale_cg": {
           "op_backend": "torch.compile(int8_to_bf16_mm_postscale)",
-          "median_ms": 17.8516,
-          "tok_s": 7170.2,
-          "alien_speedup": 1.633,
-          "min_pair_speedup": 1.631,
+          "median_ms": 17.8472,
+          "tok_s": 7172.0,
+          "alien_speedup": 1.653,
+          "min_pair_speedup": 1.648,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_dequant_mm_cg",
-      "speedup_vs_strongest": 1.630,
-      "min_pair_speedup_vs_strongest": 1.626,
+      "speedup_vs_strongest": 1.641,
+      "min_pair_speedup_vs_strongest": 1.638,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 1,
       "parity": {
         "cos": 0.999988,
-        "rel_l2": 0.004940,
+        "rel_l2": 0.004938,
         "max_abs": 0.6250
       },
       "status": "WIN"
@@ -1649,49 +1649,49 @@
       "precision": "w8a16",
       "cell": "s512",
       "phase": "prefill",
-      "alien_decode_attention": "pure_alien_flash_prefill_wgmma",
+      "alien_decode_attention": "pure_alien_flash_prefill_rope64_wgmma",
       "alien_linear_backend": "pure_alien_dequant_cublaslt",
       "alien": {
-        "median_ms": 21.0845,
-        "tok_s": 24283.3
+        "median_ms": 20.6629,
+        "tok_s": 24778.7
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int8pack_mm",
-          "median_ms": 7847.1575,
-          "tok_s": 65.2,
-          "alien_speedup": 370.853,
-          "min_pair_speedup": 370.125,
+          "median_ms": 7846.6599,
+          "tok_s": 65.3,
+          "alien_speedup": 378.215,
+          "min_pair_speedup": 377.250,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(int8_dequant_mm)",
-          "median_ms": 21.5543,
-          "tok_s": 23754.0,
-          "alien_speedup": 1.023,
-          "min_pair_speedup": 1.021,
+          "median_ms": 21.5903,
+          "tok_s": 23714.3,
+          "alien_speedup": 1.043,
+          "min_pair_speedup": 1.043,
           "classification": "win"
         },
         "pytorch_gptfast_postscale_cg": {
           "op_backend": "torch.compile(int8_to_bf16_mm_postscale)",
-          "median_ms": 21.1702,
-          "tok_s": 24184.9,
-          "alien_speedup": 1.004,
-          "min_pair_speedup": 0.998,
-          "classification": "tie"
+          "median_ms": 21.2618,
+          "tok_s": 24080.8,
+          "alien_speedup": 1.028,
+          "min_pair_speedup": 1.028,
+          "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_gptfast_postscale_cg",
-      "speedup_vs_strongest": 1.004,
-      "min_pair_speedup_vs_strongest": 0.998,
-      "classification_vs_strongest": "tie",
+      "speedup_vs_strongest": 1.028,
+      "min_pair_speedup_vs_strongest": 1.028,
+      "classification_vs_strongest": "win",
       "inner_replays_per_evict": 1,
       "parity": {
         "cos": 0.999853,
-        "rel_l2": 0.017159,
+        "rel_l2": 0.017164,
         "max_abs": 1.5000
       },
-      "status": "Active WIP (optimization in progress)"
+      "status": "WIN"
     },
     {
       "model": "llama3_8b",
@@ -1701,38 +1701,38 @@
       "alien_decode_attention": "pure_alien_flash_decode_fast",
       "alien_linear_backend": "pure_alien",
       "alien": {
-        "median_ms": 4.2241,
+        "median_ms": 4.2245,
         "tok_s": 236.7
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int8pack_mm",
-          "median_ms": 62.5373,
-          "tok_s": 16.0,
-          "alien_speedup": 14.818,
-          "min_pair_speedup": 14.761,
+          "median_ms": 61.9637,
+          "tok_s": 16.1,
+          "alien_speedup": 14.667,
+          "min_pair_speedup": 14.595,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(int8_dequant_mm)",
-          "median_ms": 17.0208,
-          "tok_s": 58.8,
+          "median_ms": 17.0226,
+          "tok_s": 58.7,
           "alien_speedup": 4.029,
-          "min_pair_speedup": 4.025,
+          "min_pair_speedup": 4.027,
           "classification": "win"
         },
         "pytorch_gptfast_postscale_cg": {
           "op_backend": "torch.compile(int8_to_bf16_mm_postscale)",
-          "median_ms": 16.9653,
-          "tok_s": 58.9,
+          "median_ms": 16.9523,
+          "tok_s": 59.0,
           "alien_speedup": 4.014,
-          "min_pair_speedup": 4.011,
+          "min_pair_speedup": 4.012,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_gptfast_postscale_cg",
       "speedup_vs_strongest": 4.014,
-      "min_pair_speedup_vs_strongest": 4.011,
+      "min_pair_speedup_vs_strongest": 4.012,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 2,
       "parity": {
@@ -1750,38 +1750,38 @@
       "alien_decode_attention": "pure_alien_flash_decode_fast",
       "alien_linear_backend": "pure_alien",
       "alien": {
-        "median_ms": 5.9324,
-        "tok_s": 1348.5
+        "median_ms": 5.9443,
+        "tok_s": 1345.8
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int8pack_mm",
-          "median_ms": 131.7452,
+          "median_ms": 131.7162,
           "tok_s": 60.7,
-          "alien_speedup": 22.167,
-          "min_pair_speedup": 22.031,
+          "alien_speedup": 22.319,
+          "min_pair_speedup": 22.210,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(int8_dequant_mm)",
-          "median_ms": 17.0195,
+          "median_ms": 17.0212,
           "tok_s": 470.0,
-          "alien_speedup": 2.870,
-          "min_pair_speedup": 2.846,
+          "alien_speedup": 2.889,
+          "min_pair_speedup": 2.845,
           "classification": "win"
         },
         "pytorch_gptfast_postscale_cg": {
           "op_backend": "torch.compile(int8_to_bf16_mm_postscale)",
-          "median_ms": 16.9478,
-          "tok_s": 472.0,
-          "alien_speedup": 2.857,
-          "min_pair_speedup": 2.851,
+          "median_ms": 16.9407,
+          "tok_s": 472.2,
+          "alien_speedup": 2.851,
+          "min_pair_speedup": 2.842,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_gptfast_postscale_cg",
-      "speedup_vs_strongest": 2.857,
-      "min_pair_speedup_vs_strongest": 2.851,
+      "speedup_vs_strongest": 2.851,
+      "min_pair_speedup_vs_strongest": 2.842,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 2,
       "parity": {
@@ -1796,46 +1796,46 @@
       "precision": "w8a16",
       "cell": "b32",
       "phase": "decode",
-      "alien_decode_attention": "pure_alien_flash_decode_gqa",
-      "alien_linear_backend": "pure_alien_dequant_cublaslt",
+      "alien_decode_attention": "pure_alien_flash_decode_gqa_v2",
+      "alien_linear_backend": "pure_alien",
       "alien": {
-        "median_ms": 12.8288,
-        "tok_s": 2494.4
+        "median_ms": 10.7512,
+        "tok_s": 2976.4
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int8pack_mm",
-          "median_ms": 507.1501,
-          "tok_s": 63.1,
-          "alien_speedup": 39.583,
-          "min_pair_speedup": 39.525,
+          "median_ms": 503.2993,
+          "tok_s": 63.6,
+          "alien_speedup": 46.893,
+          "min_pair_speedup": 46.840,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(int8_dequant_mm)",
-          "median_ms": 17.1833,
-          "tok_s": 1862.3,
-          "alien_speedup": 1.339,
-          "min_pair_speedup": 1.339,
+          "median_ms": 17.1511,
+          "tok_s": 1865.8,
+          "alien_speedup": 1.595,
+          "min_pair_speedup": 1.586,
           "classification": "win"
         },
         "pytorch_gptfast_postscale_cg": {
           "op_backend": "torch.compile(int8_to_bf16_mm_postscale)",
-          "median_ms": 17.0933,
-          "tok_s": 1872.1,
-          "alien_speedup": 1.332,
-          "min_pair_speedup": 1.322,
+          "median_ms": 17.0737,
+          "tok_s": 1874.2,
+          "alien_speedup": 1.589,
+          "min_pair_speedup": 1.585,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_gptfast_postscale_cg",
-      "speedup_vs_strongest": 1.332,
-      "min_pair_speedup_vs_strongest": 1.322,
+      "speedup_vs_strongest": 1.589,
+      "min_pair_speedup_vs_strongest": 1.585,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 2,
       "parity": {
-        "cos": 0.999421,
-        "rel_l2": 0.034021,
+        "cos": 0.999418,
+        "rel_l2": 0.034117,
         "max_abs": 0.3750
       },
       "status": "WIN"
@@ -1845,38 +1845,38 @@
       "precision": "w4a16",
       "cell": "s128",
       "phase": "prefill",
-      "alien_decode_attention": "pure_alien_flash_prefill_wgmma",
+      "alien_decode_attention": "pure_alien_flash_prefill_rope64_wgmma",
       "alien_linear_backend": "pure_alien",
       "alien": {
-        "median_ms": 10.0045,
-        "tok_s": 12794.3
+        "median_ms": 9.9446,
+        "tok_s": 12871.3
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int4pack_mm",
-          "median_ms": 61.6231,
-          "tok_s": 2077.1,
-          "alien_speedup": 6.140,
-          "min_pair_speedup": 6.139,
+          "median_ms": 61.5192,
+          "tok_s": 2080.7,
+          "alien_speedup": 6.196,
+          "min_pair_speedup": 6.123,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(w4_dequant_mm)",
-          "median_ms": 17.7531,
-          "tok_s": 7210.0,
-          "alien_speedup": 1.775,
-          "min_pair_speedup": 1.775,
+          "median_ms": 17.7627,
+          "tok_s": 7206.1,
+          "alien_speedup": 1.787,
+          "min_pair_speedup": 1.783,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_dequant_mm_cg",
-      "speedup_vs_strongest": 1.775,
-      "min_pair_speedup_vs_strongest": 1.775,
+      "speedup_vs_strongest": 1.787,
+      "min_pair_speedup_vs_strongest": 1.783,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 1,
       "parity": {
         "cos": 0.999986,
-        "rel_l2": 0.005251,
+        "rel_l2": 0.005242,
         "max_abs": 0.6250
       },
       "status": "WIN"
@@ -1886,38 +1886,38 @@
       "precision": "w4a16",
       "cell": "s512",
       "phase": "prefill",
-      "alien_decode_attention": "pure_alien_flash_prefill_wgmma",
+      "alien_decode_attention": "pure_alien_flash_prefill_rope64_wgmma",
       "alien_linear_backend": "pure_alien_dequant_cublaslt",
       "alien": {
-        "median_ms": 19.7541,
-        "tok_s": 25918.7
+        "median_ms": 19.4113,
+        "tok_s": 26376.4
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int4pack_mm",
-          "median_ms": 240.2151,
-          "tok_s": 2131.4,
-          "alien_speedup": 12.142,
-          "min_pair_speedup": 12.039,
+          "median_ms": 238.3452,
+          "tok_s": 2148.1,
+          "alien_speedup": 12.294,
+          "min_pair_speedup": 12.294,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(w4_dequant_mm)",
-          "median_ms": 22.7128,
-          "tok_s": 22542.4,
-          "alien_speedup": 1.150,
-          "min_pair_speedup": 1.148,
+          "median_ms": 22.4039,
+          "tok_s": 22853.1,
+          "alien_speedup": 1.155,
+          "min_pair_speedup": 1.154,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_dequant_mm_cg",
-      "speedup_vs_strongest": 1.150,
-      "min_pair_speedup_vs_strongest": 1.148,
+      "speedup_vs_strongest": 1.155,
+      "min_pair_speedup_vs_strongest": 1.154,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 1,
       "parity": {
-        "cos": 0.999990,
-        "rel_l2": 0.004559,
+        "cos": 0.999989,
+        "rel_l2": 0.004696,
         "max_abs": 0.8750
       },
       "status": "WIN"
@@ -1930,38 +1930,38 @@
       "alien_decode_attention": "pure_alien_flash_decode_fast",
       "alien_linear_backend": "pure_alien",
       "alien": {
-        "median_ms": 2.5341,
-        "tok_s": 394.6
+        "median_ms": 2.5043,
+        "tok_s": 399.3
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int4pack_mm",
-          "median_ms": 3.2380,
-          "tok_s": 308.8,
-          "alien_speedup": 1.278,
-          "min_pair_speedup": 1.274,
+          "median_ms": 3.2304,
+          "tok_s": 309.6,
+          "alien_speedup": 1.290,
+          "min_pair_speedup": 1.283,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(w4_dequant_mm)",
-          "median_ms": 16.8272,
-          "tok_s": 59.4,
-          "alien_speedup": 6.646,
-          "min_pair_speedup": 6.641,
+          "median_ms": 16.8872,
+          "tok_s": 59.2,
+          "alien_speedup": 6.740,
+          "min_pair_speedup": 6.703,
           "classification": "win"
         },
         "pytorch_int4pack_compile_cg": {
           "op_backend": "torch.compile(_weight_int4pack_mm)",
-          "median_ms": 2.5304,
-          "tok_s": 395.2,
-          "alien_speedup": 0.999,
-          "min_pair_speedup": 0.998,
+          "median_ms": 2.5356,
+          "tok_s": 394.4,
+          "alien_speedup": 1.012,
+          "min_pair_speedup": 1.009,
           "classification": "tie"
         }
       },
       "strongest_baseline": "pytorch_int4pack_compile_cg",
-      "speedup_vs_strongest": 0.999,
-      "min_pair_speedup_vs_strongest": 0.998,
+      "speedup_vs_strongest": 1.012,
+      "min_pair_speedup_vs_strongest": 1.009,
       "classification_vs_strongest": "tie",
       "inner_replays_per_evict": 2,
       "parity": {
@@ -1979,38 +1979,38 @@
       "alien_decode_attention": "pure_alien_flash_decode_fast",
       "alien_linear_backend": "pure_alien",
       "alien": {
-        "median_ms": 4.3292,
-        "tok_s": 1847.9
+        "median_ms": 4.2239,
+        "tok_s": 1894.0
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int4pack_mm",
-          "median_ms": 6.0430,
-          "tok_s": 1323.8,
-          "alien_speedup": 1.402,
-          "min_pair_speedup": 1.391,
+          "median_ms": 6.0469,
+          "tok_s": 1323.0,
+          "alien_speedup": 1.438,
+          "min_pair_speedup": 1.436,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(w4_dequant_mm)",
-          "median_ms": 16.8184,
+          "median_ms": 16.8170,
           "tok_s": 475.7,
-          "alien_speedup": 3.872,
-          "min_pair_speedup": 3.864,
+          "alien_speedup": 3.957,
+          "min_pair_speedup": 3.955,
           "classification": "win"
         },
         "pytorch_int4pack_compile_cg": {
           "op_backend": "torch.compile(_weight_int4pack_mm)",
-          "median_ms": 5.2576,
-          "tok_s": 1521.6,
-          "alien_speedup": 1.214,
-          "min_pair_speedup": 1.208,
+          "median_ms": 5.2662,
+          "tok_s": 1519.1,
+          "alien_speedup": 1.245,
+          "min_pair_speedup": 1.241,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_int4pack_compile_cg",
-      "speedup_vs_strongest": 1.214,
-      "min_pair_speedup_vs_strongest": 1.208,
+      "speedup_vs_strongest": 1.245,
+      "min_pair_speedup_vs_strongest": 1.241,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 2,
       "parity": {
@@ -2025,47 +2025,47 @@
       "precision": "w4a16",
       "cell": "b32",
       "phase": "decode",
-      "alien_decode_attention": "pure_alien_flash_decode_gqa",
-      "alien_linear_backend": "pure_alien_dequant_cublaslt",
+      "alien_decode_attention": "pure_alien_flash_decode_gqa_v2",
+      "alien_linear_backend": "pure_alien",
       "alien": {
-        "median_ms": 11.2394,
-        "tok_s": 2847.1
+        "median_ms": 8.8172,
+        "tok_s": 3629.3
       },
       "frameworks": {
         "pytorch_native_cg": {
           "op_backend": "torch._weight_int4pack_mm",
-          "median_ms": 16.7735,
-          "tok_s": 1907.8,
-          "alien_speedup": 1.497,
-          "min_pair_speedup": 1.494,
+          "median_ms": 16.7211,
+          "tok_s": 1913.8,
+          "alien_speedup": 1.896,
+          "min_pair_speedup": 1.886,
           "classification": "win"
         },
         "pytorch_dequant_mm_cg": {
           "op_backend": "torch.compile(w4_dequant_mm)",
-          "median_ms": 17.0662,
-          "tok_s": 1875.0,
-          "alien_speedup": 1.519,
-          "min_pair_speedup": 1.517,
+          "median_ms": 17.0057,
+          "tok_s": 1881.7,
+          "alien_speedup": 1.923,
+          "min_pair_speedup": 1.921,
           "classification": "win"
         },
         "pytorch_int4pack_compile_cg": {
           "op_backend": "torch.compile(_weight_int4pack_mm)",
-          "median_ms": 15.9348,
-          "tok_s": 2008.2,
-          "alien_speedup": 1.422,
-          "min_pair_speedup": 1.415,
+          "median_ms": 15.9034,
+          "tok_s": 2012.2,
+          "alien_speedup": 1.803,
+          "min_pair_speedup": 1.799,
           "classification": "win"
         }
       },
       "strongest_baseline": "pytorch_int4pack_compile_cg",
-      "speedup_vs_strongest": 1.422,
-      "min_pair_speedup_vs_strongest": 1.415,
+      "speedup_vs_strongest": 1.803,
+      "min_pair_speedup_vs_strongest": 1.799,
       "classification_vs_strongest": "win",
       "inner_replays_per_evict": 2,
       "parity": {
-        "cos": 0.999488,
-        "rel_l2": 0.031996,
-        "max_abs": 0.4063
+        "cos": 0.999495,
+        "rel_l2": 0.031783,
+        "max_abs": 0.5000
       },
       "status": "WIN"
     }

@@ -17,6 +17,7 @@ import json
 import math
 import os
 import statistics
+import struct
 import sys
 import time
 
@@ -273,6 +274,7 @@ def gen_op_fixtures(fix_dir: str):
         write_bin(f"{fix_dir}/fa_q_d{dh}.bin", (torch.randn((128, hq * dh), generator=g, dtype=torch.float32) * 0.3).to(torch.bfloat16))
         write_bin(f"{fix_dir}/fa_k_d{dh}.bin", (torch.randn((128, hkv * dh), generator=g, dtype=torch.float32) * 0.3).to(torch.bfloat16))
         write_bin(f"{fix_dir}/fa_v_d{dh}.bin", (torch.randn((128, hkv * dh), generator=g, dtype=torch.float32) * 0.3).to(torch.bfloat16))
+        write_bin(f"{fix_dir}/fa_qkv_d{dh}.bin", (torch.randn((128, qkv_d), generator=g, dtype=torch.float32) * 0.3).to(torch.bfloat16))
 
     # Extreme-range RMSNorm (2^64 overflow, 2^-80 underflow, zero-row W=+Inf), slow-path D=4112 Add+RMSNorm, and FA3 -3.2e31 causal scores
     write_bin(f"{fix_dir}/rms_ext_2p64_x.bin", torch.full((1, 2048), 2.0 ** 64, dtype=torch.bfloat16))
@@ -289,12 +291,216 @@ def gen_op_fixtures(fix_dir: str):
     write_bin(f"{fix_dir}/fa3_neg_q.bin", torch.full((64, 64), 2.0e15, dtype=torch.bfloat16))
     write_bin(f"{fix_dir}/fa3_neg_k.bin", torch.full((64, 64), -2.0e15, dtype=torch.bfloat16))
     write_bin(f"{fix_dir}/fa3_neg_v.bin", (torch.randn((64, 64), generator=g, dtype=torch.float32) * 0.5).to(torch.bfloat16))
+
+    gen_b2_extreme_fixtures(fix_dir)
     print(f"WAVE_B_OP_FIXTURES_GENERATED: {fix_dir}", flush=True)
+
+
+def gen_b2_extreme_fixtures(fix_dir: str):
+    # Wave B2 extreme-range fixtures: sum4+RMSNorm (2^64, 2^-80, zero+Inf, NaN), SwiGLU (-100, 2^126), GQA v2 V=2^126 overflow & exact cancellation
+    write_bin(f"{fix_dir}/sum4_ext_2p64.bin", torch.full((1, 4096), 2.0 ** 64, dtype=torch.bfloat16))
+    write_bin(f"{fix_dir}/sum4_ext_2m80.bin", torch.full((1, 4096), 2.0 ** -80, dtype=torch.bfloat16))
+    write_bin(f"{fix_dir}/sum4_ext_zero.bin", torch.zeros((1, 4096), dtype=torch.bfloat16))
+    s_nan = torch.ones((1, 4096), dtype=torch.bfloat16)
+    s_nan[0, 0] = float("nan")
+    write_bin(f"{fix_dir}/sum4_ext_nan.bin", s_nan)
+    write_bin(f"{fix_dir}/sum4_ext_w1.bin", torch.ones((4096,), dtype=torch.bfloat16))
+    write_bin(f"{fix_dir}/sum4_ext_winf.bin", torch.full((4096,), float("inf"), dtype=torch.bfloat16))
+    g_pat = torch.tensor([-100.0, -150.0, -195.0, -250.0, 0.0, 2.0, -2.0, -80.0], dtype=torch.bfloat16).repeat(4, 128)
+    u_pat = torch.tensor([2.0 ** 126, 2.0 ** 126, 2.0 ** 126, 2.0 ** 126, 1.0, 1.0, 1.0, 2.0 ** 100], dtype=torch.bfloat16).repeat(4, 128)
+    write_bin(f"{fix_dir}/sw_ext_gu.bin", torch.cat([g_pat, u_pat], dim=1))
+    write_bin(f"{fix_dir}/sw_ext_g.bin", g_pat)
+    write_bin(f"{fix_dir}/sw_ext_u.bin", u_pat)
+    # W4 & W8 extreme SwiGLU fixtures: x = 1.0, gate rows = -100.0 (q=-1, sc=100/512), up rows = 2^126 (q=+1, sc=2^117)
+    x_sw = torch.ones((32, 512), dtype=torch.bfloat16)
+    wq_sw = torch.empty((256, 64), dtype=torch.uint32)
+    wq_sw[:128, :] = 0x77777777
+    wq_sw[128:, :] = 0x99999999
+    sc_sw = torch.empty((256, 4), dtype=torch.bfloat16)
+    sc_sw[:128, :] = torch.tensor(100.0 / 512.0, dtype=torch.bfloat16)
+    sc_sw[128:, :] = torch.tensor(2.0 ** 117, dtype=torch.bfloat16)
+    write_bin(f"{fix_dir}/sw_ext_x.bin", x_sw)
+    write_bin(f"{fix_dir}/sw_ext_w4_wq.bin", wq_sw)
+    write_bin(f"{fix_dir}/sw_ext_w4_sc.bin", sc_sw)
+    w8_sw = torch.empty((256, 512), dtype=torch.int8)
+    w8_sw[:128, :] = -1
+    w8_sw[128:, :] = 1
+    sc8_sw = torch.empty((256,), dtype=torch.bfloat16)
+    sc8_sw[:128] = torch.tensor(100.0 / 512.0, dtype=torch.bfloat16)
+    sc8_sw[128:] = torch.tensor(2.0 ** 117, dtype=torch.bfloat16)
+    write_bin(f"{fix_dir}/sw_ext_w8_wq.bin", w8_sw)
+    write_bin(f"{fix_dir}/sw_ext_w8_sc.bin", sc8_sw)
+    for dh, hq, hkv in ((64, 8, 2), (128, 6, 2)):
+        write_bin(f"{fix_dir}/gqa_ext_kc_d{dh}.bin", torch.zeros((2, hkv, 64, dh), dtype=torch.bfloat16))
+        write_bin(f"{fix_dir}/gqa_ext_vc_d{dh}.bin", torch.full((2, hkv, 64, dh), 2.0 ** 126, dtype=torch.bfloat16))
+        vc = torch.zeros((2, hkv, 64, dh), dtype=torch.bfloat16)
+        vc[:, :, 0, 0] = 2.0 ** 126
+        vc[:, :, 56, 0] = -(2.0 ** 126)
+        vc[:, :, 0, 1] = 2.0 ** 126
+        vc[:, :, 57, 1] = -(2.0 ** 126)
+        write_bin(f"{fix_dir}/gqa_cancel_vc_d{dh}.bin", vc)
+        # Adversarial GQA v2 fixtures: nonuniform-score cancellation, deep-score [-90]*2^126
+        qa = torch.zeros((2, (hq + 2 * hkv) * dh), dtype=torch.bfloat16)
+        for h in range(hq):
+            qa[:, h * dh] = 1.0
+        write_bin(f"{fix_dir}/gqa_adv_qkv_d{dh}.bin", qa)
+        knu = torch.zeros((2, hkv, 64, dh), dtype=torch.bfloat16)
+        knu[:, :, 8, 0] = 4.0 * math.sqrt(dh)
+        knu[:, :, 16, 0] = 8.0 * math.sqrt(dh)
+        knu[:, :, 25, 0] = 12.0 * math.sqrt(dh)
+        write_bin(f"{fix_dir}/gqa_nu_kc_d{dh}.bin", knu)
+        kdp = torch.zeros((2, hkv, 2, dh), dtype=torch.bfloat16)
+        kdp[:, :, 1, 0] = -90.0 * math.sqrt(dh)
+        vdp = torch.zeros((2, hkv, 2, dh), dtype=torch.bfloat16)
+        vdp[:, :, 1, :] = 2.0 ** 126
+        write_bin(f"{fix_dir}/gqa_deep_kc_d{dh}.bin", kdp)
+        write_bin(f"{fix_dir}/gqa_deep_vc_d{dh}.bin", vdp)
+        # Near-equal-score extreme-V fixture: dot=[0, 2^-17, 256], V=[-2^126, +2^126, 0] (erased by f32 s-ma)
+        knq = torch.zeros((2, hkv, 64, dh), dtype=torch.bfloat16)
+        knq[:, :, 8, 0] = 2.0 ** -17
+        knq[:, :, 16, 0] = 256.0
+        vnq = torch.zeros((2, hkv, 64, dh), dtype=torch.bfloat16)
+        vnq[:, :, 0, :] = -(2.0 ** 126)
+        vnq[:, :, 8, :] = 2.0 ** 126
+        write_bin(f"{fix_dir}/gqa_neareq_kc_d{dh}.bin", knq)
+        write_bin(f"{fix_dir}/gqa_neareq_vc_d{dh}.bin", vnq)
+        # Non-power-of-two exact cancellation (S=64 cached for d64, S=72 streaming for d128):
+        # scores [0, 0, 1] at tokens 0, 8 (same warp), 16; V = +/-(1 + 2^-7)*2^126 (breaks under fma.rn.f64).
+        s_ext = 64 if dh == 64 else 72
+        knp = torch.zeros((2, hkv, s_ext, dh), dtype=torch.bfloat16)
+        knp[:, :, 16, 0] = float(math.sqrt(dh))
+        vnp = torch.zeros((2, hkv, s_ext, dh), dtype=torch.bfloat16)
+        v_npo2 = (1.0 + 2.0 ** -7) * (2.0 ** 126)
+        vnp[:, :, 0, :] = v_npo2
+        vnp[:, :, 8, :] = -v_npo2
+        write_bin(f"{fix_dir}/gqa_npo2_kc_d{dh}.bin", knp)
+        write_bin(f"{fix_dir}/gqa_npo2_vc_d{dh}.bin", vnp)
+        # Huge exact BF16-input dots differing by 1 (6262818231812096 vs 6262818231812097, S=64 d64 / S=72 d128):
+        # erased if scaled before subtracting max.
+        qbd = torch.zeros((2, (hq + 2 * hkv) * dh), dtype=torch.bfloat16)
+        for h in range(hq):
+            qbd[:, h * dh] = 2.0 ** 26
+            qbd[:, h * dh + 1] = 1.0
+        kbd = torch.zeros((2, hkv, s_ext, dh), dtype=torch.bfloat16)
+        kbd[:, :, :, 0] = -(2.0 ** 26)
+        kbd[:, :, 0, 0] = (89.0 / 64.0) * (2.0 ** 26)
+        kbd[:, :, 1, 0] = (89.0 / 64.0) * (2.0 ** 26)
+        kbd[:, :, 1, 1] = 1.0
+        vbd = torch.zeros((2, hkv, s_ext, dh), dtype=torch.bfloat16)
+        vbd[:, :, 0, :] = -1.0
+        vbd[:, :, 1, :] = 1.0
+        write_bin(f"{fix_dir}/gqa_bigdot_qkv_d{dh}.bin", qbd)
+        write_bin(f"{fix_dir}/gqa_bigdot_kc_d{dh}.bin", kbd)
+        write_bin(f"{fix_dir}/gqa_bigdot_vc_d{dh}.bin", vbd)
+        # Direct FP64->BF16 RNE midpoint anti-double-rounding fixture (S=64 cached d64, S=72 streaming d128):
+        # sum(V)/S = 1.0 + 2^-8 + 2^-20/S -> FP64->FP32->BF16 double-rounds to 0x3f80; direct RNE gives 0x3f81.
+        kmd = torch.zeros((2, hkv, s_ext, dh), dtype=torch.bfloat16)
+        vmd = torch.zeros((2, hkv, s_ext, dh), dtype=torch.bfloat16)
+        vmd[:, :, 0, :] = float(s_ext)
+        vmd[:, :, 1, :] = float(s_ext) / 256.0
+        vmd[:, :, 2, :] = 2.0 ** -20
+        write_bin(f"{fix_dir}/gqa_mid_kc_d{dh}.bin", kmd)
+        write_bin(f"{fix_dir}/gqa_mid_vc_d{dh}.bin", vmd)
+        # Parallel binary64 reduction-order witnesses:
+        # 1) Dot XOR warp-butterfly order: lanes 0, 1, 2 (k = 0, nd, 2*nd where nd = dh//32) hold [2^60, -2^60, 1],
+        #    V[0]=+1, V[1]=-1 -> butterfly mask 2 absorbs 1 into 2^60 before mask 1 cancels -> 0x0000 (vs sequential 0x3b08/0x3aa8).
+        nd_lane = dh // 32
+        qdo = torch.zeros((2, (hq + 2 * hkv) * dh), dtype=torch.bfloat16)
+        for h in range(hq):
+            qdo[:, h * dh] = 1.0
+            qdo[:, h * dh + nd_lane] = 1.0
+            qdo[:, h * dh + 2 * nd_lane] = 1.0
+        kdo = torch.zeros((2, hkv, s_ext, dh), dtype=torch.bfloat16)
+        kdo[:, :, 0, 0] = 2.0 ** 60
+        kdo[:, :, 0, nd_lane] = -(2.0 ** 60)
+        kdo[:, :, 0, 2 * nd_lane] = 1.0
+        vdo = torch.zeros((2, hkv, s_ext, dh), dtype=torch.bfloat16)
+        vdo[:, :, 0, :] = 1.0
+        vdo[:, :, 1, :] = -1.0
+        write_bin(f"{fix_dir}/gqa_dotord_qkv_d{dh}.bin", qdo)
+        write_bin(f"{fix_dir}/gqa_dotord_kc_d{dh}.bin", kdo)
+        write_bin(f"{fix_dir}/gqa_dotord_vc_d{dh}.bin", vdo)
+        # 2) Value 8-warp strided bucket order: uniform K=0, V[0]=+2^126, V[1]=1, V[8]=-2^126 -> warp 0 cancels (0,8) -> 1/S (0x3c80/0x3c64 vs sequential 0x0000).
+        vvo = torch.zeros((2, hkv, s_ext, dh), dtype=torch.bfloat16)
+        vvo[:, :, 0, :] = 2.0 ** 126
+        vvo[:, :, 1, :] = 1.0
+        vvo[:, :, 8, :] = -(2.0 ** 126)
+        write_bin(f"{fix_dir}/gqa_valord_vc_d{dh}.bin", vvo)
+        # 3) Value left-to-right 8-warp sm[0..7] merge witness: uniform K=0, V[0]=+2^126, V[1]=1, V[4]=-2^126 ->
+        #    ((+2^126 + 1) + 0 + 0) + (-2^126) = 0x0000 (distinguishes sequential sm[0..7] fold from paired (0,4)+(1,5) which gives 0x3c80/0x3c64).
+        vvm = torch.zeros((2, hkv, s_ext, dh), dtype=torch.bfloat16)
+        vvm[:, :, 0, :] = 2.0 ** 126
+        vvm[:, :, 1, :] = 1.0
+        vvm[:, :, 4, :] = -(2.0 ** 126)
+        write_bin(f"{fix_dir}/gqa_valmerge_vc_d{dh}.bin", vvm)
+    # Constant max-finite BF16 V=0x7f7f with S=327680 unequal scores (would overflow to +Inf under f32 denominator)
+    qm = torch.zeros((1, 3 * 64), dtype=torch.bfloat16)
+    qm[0, 0] = 1.0
+    km = torch.full((1, 1, 327680, 64), 0.0, dtype=torch.bfloat16)
+    km[:, :, :, 0] = -16.8 * 8.0
+    km[:, :, :8, 0] = 0.0
+    vmax = torch.tensor([0x7F7F], dtype=torch.uint16).view(torch.bfloat16).item()
+    vm = torch.full((1, 1, 327680, 64), vmax, dtype=torch.bfloat16)
+    write_bin(f"{fix_dir}/gqa_vmax_qkv_d64.bin", qm)
+    write_bin(f"{fix_dir}/gqa_vmax_kc_d64.bin", km)
+    write_bin(f"{fix_dir}/gqa_vmax_vc_d64.bin", vm)
 
 
 def require(cond: bool, msg: str):
     if not cond:
         raise RuntimeError(msg)
+
+
+def f64_to_bf16_u16_rne(val: float) -> int:
+    # Direct IEEE round-to-nearest-even from float64 to BF16 uint16 (zero intermediate FP32 double-rounding).
+    require(math.isfinite(val), f"expected finite float64, got {val}")
+    if val == 0.0:
+        return 0x8000 if math.copysign(1.0, val) < 0.0 else 0x0000
+    bits = struct.unpack("<Q", struct.pack("<d", val))[0]
+    sign = (bits >> 63) & 1
+    exp = ((bits >> 52) & 0x7FF) - 1023
+    sig = (1 << 52) | (bits & ((1 << 52) - 1))
+    if exp >= -126:
+        shift = 45  # keep 8 bits (1 hidden + 7 frac)
+        q = sig >> shift
+        rem = sig & ((1 << shift) - 1)
+        half = 1 << (shift - 1)
+        if rem > half or (rem == half and (q & 1) == 1):
+            q += 1
+            if q == 256:
+                q = 128
+                exp += 1
+        require(exp <= 127, f"BF16 overflow for {val}")
+        return (sign << 15) | ((exp + 127) << 7) | (q & 0x7F)
+    shift = 45 + (-126 - exp)
+    if shift >= 60:
+        return sign << 15
+    q = sig >> shift
+    rem = sig & ((1 << shift) - 1)
+    half = 1 << (shift - 1)
+    if rem > half or (rem == half and (q & 1) == 1):
+        q += 1
+    if q >= 128:
+        return (sign << 15) | (1 << 7)
+    return (sign << 15) | (q & 0x7F)
+
+
+def bf16_ulp_dist(got_u16: torch.Tensor, ref_u16: int) -> int:
+    def to_ord(u: torch.Tensor) -> torch.Tensor:
+        i = u.to(torch.int32)
+        return torch.where((i & 0x8000) != 0, -(i & 0x7FFF), i)
+    r_ord = -(ref_u16 & 0x7FFF) if (ref_u16 & 0x8000) else ref_u16
+    return int((to_ord(got_u16) - r_ord).abs().max().item())
+
+
+def check_bf16_ulp(got: torch.Tensor, exp_f64: float, name: str, max_ulp: int = 1):
+    require(bool(torch.isfinite(got).all().item()), f"{name} non-finite")
+    ref_u16 = f64_to_bf16_u16_rne(exp_f64)
+    got_u16 = got.view(torch.uint16)
+    ulp = bf16_ulp_dist(got_u16, ref_u16)
+    g0 = int(got_u16.reshape(-1)[0].item())
+    require(ulp <= max_ulp, f"{name} exceeded {max_ulp} BF16 ULP: got=0x{g0:04x} ({got.reshape(-1)[0].item():.6e}) ref=0x{ref_u16:04x} ({exp_f64:.6e}) max_ulp={ulp}")
+    print(f"  [PASS] {name:26s} got=0x{g0:04x} ref=0x{ref_u16:04x} ulp={ulp} (<= {max_ulp} BF16 ULP)", flush=True)
 
 
 def verify_sm90_op_outputs(fix_dir: str, out_dir: str):
@@ -328,6 +534,178 @@ def verify_sm90_op_outputs(fix_dir: str, out_dir: str):
     vn = read_bin(f"{fix_dir}/fa3_neg_v.bin", (64, 64), torch.bfloat16, "cpu").to(torch.float64)
     ref_neg = torch.stack([vn[:i + 1].mean(dim=0) for i in range(64)], dim=0).to(torch.bfloat16)
     check_parity(read_bin(f"{out_dir}/fa3_neg_score.bin", (64, 64), torch.bfloat16, "cpu"), ref_neg, "fa3_neg_score_lt_m1e30", 0.99995, 0.005)
+
+
+def verify_b2_op_outputs(fix_dir: str, out_dir: str, arch: str) -> int:
+    def ref_rms64(x_, w_):
+        xf = x_.to(torch.float64)
+        inv = torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + 1e-5)
+        return (xf * inv * w_.to(torch.float64)).to(torch.bfloat16)
+
+    xr2 = read_bin(f"{fix_dir}/rms_x_2048.bin", (4, 2048), torch.bfloat16, "cpu")
+    check_parity(read_bin(f"{out_dir}/sw_fast.bin", (4, 1024), torch.bfloat16, "cpu"),
+                 ref_swiglu(xr2[:, :1024], xr2[:, 1024:]), "swiglu_fast", 0.99995, 0.004)
+    xr4 = read_bin(f"{fix_dir}/rms_x_4096.bin", (4, 4096), torch.bfloat16, "cpu")
+    pr4 = read_bin(f"{fix_dir}/rms_p_4096.bin", (4, 4096), torch.bfloat16, "cpu")
+    wr4 = read_bin(f"{fix_dir}/rms_w_4096.bin", (4096,), torch.bfloat16, "cpu")
+    check_parity(read_bin(f"{out_dir}/sw_pair_fast.bin", (4, 4096), torch.bfloat16, "cpu"),
+                 ref_swiglu(xr4, pr4), "swiglu_pair_fast", 0.99995, 0.004)
+    ref_s4 = ((xr4.float() + pr4.float()) + (xr4.float() + pr4.float()) + xr4.float()).to(torch.bfloat16)
+    check_parity(read_bin(f"{out_dir}/sum4_rms_ho.bin", (4, 4096), torch.bfloat16, "cpu"), ref_s4, "sum4_rms_ho", 0.99999, 0.001)
+    check_parity(read_bin(f"{out_dir}/sum4_rms_xn.bin", (4, 4096), torch.bfloat16, "cpu"), ref_rms64(ref_s4, wr4), "sum4_rms_xn", 0.99999, 0.002)
+
+    for dh, hq, hkv in ((64, 8, 2), (128, 6, 2)):
+        qkv_d = (hq + 2 * hkv) * dh
+        qkv = read_bin(f"{fix_dir}/fd_qkv_d{dh}.bin", (2, qkv_d), torch.bfloat16, "cpu")
+        kc = read_bin(f"{fix_dir}/fd_kc_d{dh}.bin", (2, hkv, 64, dh), torch.bfloat16, "cpu").to(torch.float64)
+        vc = read_bin(f"{fix_dir}/fd_vc_d{dh}.bin", (2, hkv, 64, dh), torch.bfloat16, "cpu").to(torch.float64)
+        cs0 = read_bin(f"{fix_dir}/fd_cos_d{dh}.bin", (128, dh // 2), torch.float32, "cpu")[37].to(torch.float64)
+        sn0 = read_bin(f"{fix_dir}/fd_sin_d{dh}.bin", (128, dh // 2), torch.float32, "cpu")[37].to(torch.float64)
+        q0 = qkv[:, :hq * dh].view(2, hq, dh).to(torch.float64)
+        qr = torch.cat([q0[..., :dh // 2] * cs0 - q0[..., dh // 2:] * sn0,
+                        q0[..., dh // 2:] * cs0 + q0[..., :dh // 2] * sn0], dim=-1).to(torch.bfloat16).to(torch.float64)
+        att = torch.softmax(torch.einsum("bhd,bhsd->bhs", qr, kc.repeat_interleave(hq // hkv, dim=1)) / math.sqrt(dh), dim=-1)
+        ref_o = torch.einsum("bhs,bhsd->bhd", att, vc.repeat_interleave(hq // hkv, dim=1)).reshape(2, hq * dh).to(torch.bfloat16)
+        check_parity(read_bin(f"{out_dir}/fdec_gqa_v2_d{dh}.bin", (2, hq * dh), torch.bfloat16, "cpu"), ref_o, f"fdec_gqa_v2_d{dh}", 0.99995, 0.005)
+
+    xwg = read_bin(f"{fix_dir}/wg_x.bin", (128, 512), torch.bfloat16, "cpu")
+    rwg = read_bin(f"{fix_dir}/wg_res.bin", (128, 256), torch.bfloat16, "cpu")
+    wq8 = read_bin(f"{fix_dir}/w8_wg_wq.bin", (256, 512), torch.int8, "cpu")
+    sc8 = read_bin(f"{fix_dir}/w8_wg_sc.bin", (256,), torch.bfloat16, "cpu")
+    wq4 = read_bin(f"{fix_dir}/w4_wg_wq.bin", (256, 64), torch.uint32, "cpu")
+    sc4 = read_bin(f"{fix_dir}/w4_wg_sc.bin", (256, 4), torch.bfloat16, "cpu")
+    w4_deq = pt_dequant_w4_bf16(wq4, sc4)
+    gu4_8 = ref_bf16_linear(xwg[:8], w4_deq)
+    check_parity(read_bin(f"{out_dir}/w4_bm8_sw.bin", (8, 128), torch.bfloat16, "cpu"),
+                 ref_swiglu(gu4_8[:, :128], gu4_8[:, 128:]), "w4_bm8_swiglu", 0.99995, 0.004)
+    n_b2 = 7
+
+    if arch == "sm_90a":
+        x32, r32 = xwg[:32], rwg[:32]
+        gu8_32 = ref_w8_linear(x32, wq8, sc8)
+        gu4_32 = ref_bf16_linear(x32, w4_deq)
+        check_parity(read_bin(f"{out_dir}/dec_w8_nr.bin", (32, 256), torch.bfloat16, "cpu"), gu8_32, "dec_w8_m64n64_nores", 0.99999, 0.001)
+        check_parity(read_bin(f"{out_dir}/dec_w8_r.bin", (32, 256), torch.bfloat16, "cpu"), ref_w8_linear(x32, wq8, sc8, r32), "dec_w8_m64n64_res", 0.99999, 0.001)
+        check_parity(read_bin(f"{out_dir}/dec_w8_sk.bin", (32, 256), torch.bfloat16, "cpu"), ref_w8_linear(x32, wq8, sc8, r32), "dec_w8_m64n64_sk4", 0.99999, 0.001)
+        check_parity(read_bin(f"{out_dir}/dec_w8_sw.bin", (32, 128), torch.bfloat16, "cpu"), ref_swiglu(gu8_32[:, :128], gu8_32[:, 128:]), "dec_w8_m64n64_swiglu", 0.99995, 0.004)
+        check_parity(read_bin(f"{out_dir}/dec_w4_nr.bin", (32, 256), torch.bfloat16, "cpu"), gu4_32, "dec_w4_m64n64_nores", 0.99999, 0.001)
+        check_parity(read_bin(f"{out_dir}/dec_w4_r.bin", (32, 256), torch.bfloat16, "cpu"), ref_bf16_linear(x32, w4_deq, r32), "dec_w4_m64n64_res", 0.99999, 0.001)
+        check_parity(read_bin(f"{out_dir}/dec_w4_sk.bin", (32, 256), torch.bfloat16, "cpu"), ref_bf16_linear(x32, w4_deq, r32), "dec_w4_m64n64_sk4", 0.99999, 0.001)
+        check_parity(read_bin(f"{out_dir}/dec_w4_sw.bin", (32, 128), torch.bfloat16, "cpu"), ref_swiglu(gu4_32[:, :128], gu4_32[:, 128:]), "dec_w4_m64n64_swiglu", 0.99995, 0.004)
+        for dh, hq, hkv in ((64, 8, 2), (128, 6, 2)):
+            qkv = read_bin(f"{fix_dir}/fa_qkv_d{dh}.bin", (128, (hq + 2 * hkv) * dh), torch.bfloat16, "cpu")
+            cs = read_bin(f"{fix_dir}/fd_cos_d{dh}.bin", (128, dh // 2), torch.float32, "cpu").to(torch.float64).unsqueeze(1)
+            sn = read_bin(f"{fix_dir}/fd_sin_d{dh}.bin", (128, dh // 2), torch.float32, "cpu").to(torch.float64).unsqueeze(1)
+            q = qkv[:, :hq * dh].view(128, hq, dh).to(torch.float64)
+            k = qkv[:, hq * dh:(hq + hkv) * dh].view(128, hkv, dh).to(torch.float64)
+            v = qkv[:, (hq + hkv) * dh:].view(128, hkv, dh).to(torch.float64).repeat_interleave(hq // hkv, dim=1)
+            qr = torch.cat([q[..., :dh // 2] * cs - q[..., dh // 2:] * sn, q[..., dh // 2:] * cs + q[..., :dh // 2] * sn], dim=-1).to(torch.bfloat16).to(torch.float64)
+            kr = torch.cat([k[..., :dh // 2] * cs - k[..., dh // 2:] * sn, k[..., dh // 2:] * cs + k[..., :dh // 2] * sn], dim=-1).to(torch.bfloat16).to(torch.float64).repeat_interleave(hq // hkv, dim=1)
+            logits = torch.einsum("qhd,khd->hqk", qr, kr) / math.sqrt(dh)
+            logits = logits.masked_fill(torch.triu(torch.ones((128, 128), dtype=torch.bool), diagonal=1).unsqueeze(0), float("-inf"))
+            ref_fa = torch.einsum("hqk,khd->qhd", torch.softmax(logits, dim=-1), v).reshape(128, hq * dh).to(torch.bfloat16)
+            check_parity(read_bin(f"{out_dir}/fa3_r64_d{dh}.bin", (128, hq * dh), torch.bfloat16, "cpu"), ref_fa, f"fa3_rope64_d{dh}", 0.99995, 0.005)
+        check_parity(read_bin(f"{out_dir}/dec_w4_part_sk3.bin", (20, 160), torch.bfloat16, "cpu"),
+                     ref_bf16_linear(xwg[:20], w4_deq[:160]), "dec_w4_partial_sk3", 0.99999, 0.001)
+        qkv96 = read_bin(f"{fix_dir}/fa_qkv_d64.bin", (128, 12 * 64), torch.bfloat16, "cpu")[:96]
+        cs96 = read_bin(f"{fix_dir}/fd_cos_d64.bin", (128, 32), torch.float32, "cpu")[:96].to(torch.float64).unsqueeze(1)
+        sn96 = read_bin(f"{fix_dir}/fd_sin_d64.bin", (128, 32), torch.float32, "cpu")[:96].to(torch.float64).unsqueeze(1)
+        q96 = qkv96[:, :512].view(96, 8, 64).to(torch.float64)
+        k96 = qkv96[:, 512:640].view(96, 2, 64).to(torch.float64)
+        v96 = qkv96[:, 640:].view(96, 2, 64).to(torch.float64).repeat_interleave(4, dim=1)
+        qr96 = torch.cat([q96[..., :32] * cs96 - q96[..., 32:] * sn96, q96[..., 32:] * cs96 + q96[..., :32] * sn96], dim=-1).to(torch.bfloat16).to(torch.float64)
+        kr96 = torch.cat([k96[..., :32] * cs96 - k96[..., 32:] * sn96, k96[..., 32:] * cs96 + k96[..., :32] * sn96], dim=-1).to(torch.bfloat16).to(torch.float64).repeat_interleave(4, dim=1)
+        lg96 = (torch.einsum("qhd,khd->hqk", qr96, kr96) / 8.0).masked_fill(torch.triu(torch.ones((96, 96), dtype=torch.bool), diagonal=1).unsqueeze(0), float("-inf"))
+        ref96 = torch.einsum("hqk,khd->qhd", torch.softmax(lg96, dim=-1), v96).reshape(96, 512).to(torch.bfloat16)
+        check_parity(read_bin(f"{out_dir}/fa3_r64_d64_s96.bin", (96, 512), torch.bfloat16, "cpu"), ref96, "fa3_rope64_d64_s96", 0.99995, 0.005)
+        n_b2 += 12
+    n_b2 += verify_b2_extreme_outputs(fix_dir, out_dir, arch)
+    return n_b2
+
+
+def verify_b2_extreme_outputs(fix_dir: str, out_dir: str, arch: str) -> int:
+    for nm, exp_v in (("sum4_ext_2p64", 1.0), ("sum4_ext_2m80", 1.0), ("sum4_ext_zero_winf", 0.0)):
+        got = read_bin(f"{out_dir}/{nm}.bin", (1, 4096), torch.bfloat16, "cpu").float()
+        require(bool(torch.isfinite(got).all().item()), f"{nm} non-finite")
+        require(bool((got - exp_v).abs().max().item() <= 0.02), f"{nm} expected {exp_v}, got min={got.min().item()} max={got.max().item()}")
+        print(f"  [PASS] {nm:26s} min={got.min().item():.4f} max={got.max().item():.4f}", flush=True)
+    got_nan = read_bin(f"{out_dir}/sum4_ext_nan.bin", (1, 4096), torch.bfloat16, "cpu").float()
+    require(bool(torch.isnan(got_nan).all().item()), f"sum4_ext_nan failed NaN propagation: non-nan count={int((~torch.isnan(got_nan)).sum().item())}")
+    print(f"  [PASS] {'sum4_ext_nan':26s} all 4096 elements NaN", flush=True)
+    eg = read_bin(f"{fix_dir}/sw_ext_gu.bin", (4, 2048), torch.bfloat16, "cpu")
+    ref_swe = ref_swiglu(eg[:, :1024], eg[:, 1024:])
+    for nm, fn in (("swiglu_fast_ext_tail", "sw_fast_ext.bin"), ("swiglu_pair_ext_tail", "sw_pair_ext.bin")):
+        got_swe = read_bin(f"{out_dir}/{fn}", (4, 1024), torch.bfloat16, "cpu")
+        require(bool(torch.isfinite(got_swe).all().item()), f"{nm} non-finite")
+        require(bool((got_swe.to(torch.float64)[:, 0] - ref_swe.to(torch.float64)[:, 0]).abs().max().item() < 1e-5),
+                f"{nm}(-100,2^126) mismatch: got={got_swe[0,0].item()} ref={ref_swe[0,0].item()}")
+        check_parity(got_swe, ref_swe, nm, 0.99995, 0.004)
+    x_sw = read_bin(f"{fix_dir}/sw_ext_x.bin", (32, 512), torch.bfloat16, "cpu")
+    wq_sw = read_bin(f"{fix_dir}/sw_ext_w4_wq.bin", (256, 64), torch.uint32, "cpu")
+    sc_sw = read_bin(f"{fix_dir}/sw_ext_w4_sc.bin", (256, 4), torch.bfloat16, "cpu")
+    gu_sw = ref_bf16_linear(x_sw, pt_dequant_w4_bf16(wq_sw, sc_sw))
+    ref_sw8 = ref_swiglu(gu_sw[:8, :128], gu_sw[:8, 128:])
+    got_sw8 = read_bin(f"{out_dir}/w4_bm8_sw_ext.bin", (8, 128), torch.bfloat16, "cpu")
+    require(bool(torch.isfinite(got_sw8).all().item() and (got_sw8.to(torch.float64) - ref_sw8.to(torch.float64)).abs().max().item() < 1e-5),
+            f"w4_bm8_sw_ext mismatch: got={got_sw8[0,0].item()} ref={ref_sw8[0,0].item()}")
+    print(f"  [PASS] {'w4_bm8_swiglu_ext_tail':26s} got={got_sw8[0,0].item():.6f} ref={ref_sw8[0,0].item():.6f}", flush=True)
+    for dh, hq in ((64, 8), (128, 6)):
+        got_g = read_bin(f"{out_dir}/fdec_gqa_v2_ext_d{dh}.bin", (2, hq * dh), torch.bfloat16, "cpu").to(torch.float64)
+        exp_g = float(torch.tensor(2.0 ** 126, dtype=torch.bfloat16).item())
+        require(bool(torch.isfinite(got_g).all().item()), f"fdec_gqa_v2_ext_d{dh} non-finite")
+        rel_e = float((got_g - exp_g).abs().max().item() / exp_g)
+        require(rel_e <= 0.02, f"fdec_gqa_v2_ext_d{dh} rel_err={rel_e}")
+        print(f"  [PASS] {f'fdec_gqa_v2_ext_d{dh}':26s} rel_err={rel_e:.5f} (V=2^126 finite)", flush=True)
+        got_c = read_bin(f"{out_dir}/fdec_gqa_v2_cancel_d{dh}.bin", (2, hq * dh), torch.bfloat16, "cpu").view(torch.uint16).to(torch.int32)
+        require(bool((got_c == 0x0000).all().item()),
+                f"fdec_gqa_v2_cancel_d{dh} expected bitwise 0x0000, got min=0x{int(got_c.min().item()):04x} max=0x{int(got_c.max().item()):04x}")
+        print(f"  [PASS] {f'fdec_gqa_v2_cancel_d{dh}':26s} BITWISE_EXACT 0x0000 (isolated pair cancellation)", flush=True)
+        got_nu = read_bin(f"{out_dir}/fdec_gqa_v2_nu_cancel_d{dh}.bin", (2, hq * dh), torch.bfloat16, "cpu").view(torch.uint16).to(torch.int32)
+        require(bool((got_nu == 0x0000).all().item()),
+                f"fdec_gqa_v2_nu_cancel_d{dh} expected bitwise 0x0000, got min=0x{int(got_nu.min().item()):04x} max=0x{int(got_nu.max().item()):04x}")
+        print(f"  [PASS] {f'fdec_gqa_v2_nu_cancel_d{dh}':26s} BITWISE_EXACT 0x0000 (nonuniform max cancellation)", flush=True)
+        k1 = float(read_bin(f"{fix_dir}/gqa_deep_kc_d{dh}.bin", (2, 2, 2, dh), torch.bfloat16, "cpu")[0, 0, 1, 0].item())
+        exp_dp = math.exp(k1 / math.sqrt(dh)) * (2.0 ** 126) / (1.0 + math.exp(k1 / math.sqrt(dh)))
+        check_bf16_ulp(read_bin(f"{out_dir}/fdec_gqa_v2_deep_d{dh}.bin", (2, hq * dh), torch.bfloat16, "cpu"), exp_dp, f"fdec_gqa_v2_deep_d{dh}", 1)
+        sc_nq = 1.0 / math.sqrt(dh)
+        w0_nq, w8_nq = math.exp(-256.0 * sc_nq), math.exp(((2.0 ** -17) - 256.0) * sc_nq)
+        exp_nq = (w8_nq - w0_nq) * (2.0 ** 126) / (1.0 + w8_nq + 62.0 * w0_nq)
+        check_bf16_ulp(read_bin(f"{out_dir}/fdec_gqa_v2_neareq_d{dh}.bin", (2, hq * dh), torch.bfloat16, "cpu"), exp_nq, f"fdec_gqa_v2_neareq_d{dh}", 1)
+        got_np = read_bin(f"{out_dir}/fdec_gqa_v2_npo2_cancel_d{dh}.bin", (2, hq * dh), torch.bfloat16, "cpu").view(torch.uint16).to(torch.int32)
+        require(bool((got_np == 0x0000).all().item()),
+                f"fdec_gqa_v2_npo2_cancel_d{dh} expected bitwise 0x0000, got min=0x{int(got_np.min().item()):04x} max=0x{int(got_np.max().item()):04x}")
+        print(f"  [PASS] {f'fdec_gqa_v2_npo2_cancel_d{dh}':26s} BITWISE_EXACT 0x0000 (non-pow2 pair cancellation)", flush=True)
+        w0_bd = math.exp(-1.0 / math.sqrt(dh))
+        exp_bd = (1.0 - w0_bd) / (1.0 + w0_bd)
+        got_bd = read_bin(f"{out_dir}/fdec_gqa_v2_bigdot_d{dh}.bin", (2, hq * dh), torch.bfloat16, "cpu")
+        check_bf16_ulp(got_bd, exp_bd, f"fdec_gqa_v2_bigdot_d{dh}", 0 if dh == 64 else 1)
+        s_ext = 64 if dh == 64 else 72
+        exp_mid = (float(s_ext) + float(s_ext) / 256.0 + 2.0 ** -20) / float(s_ext)
+        got_mid = read_bin(f"{out_dir}/fdec_gqa_v2_mid_d{dh}.bin", (2, hq * dh), torch.bfloat16, "cpu")
+        check_bf16_ulp(got_mid, exp_mid, f"fdec_gqa_v2_mid_d{dh}", 0)
+        got_do = read_bin(f"{out_dir}/fdec_gqa_v2_dotorder_d{dh}.bin", (2, hq * dh), torch.bfloat16, "cpu").view(torch.uint16).to(torch.int32)
+        require(bool((got_do == 0x0000).all().item()),
+                f"fdec_gqa_v2_dotorder_d{dh} expected bitwise 0x0000 (XOR warp-butterfly order), got min=0x{int(got_do.min().item()):04x} max=0x{int(got_do.max().item()):04x}")
+        print(f"  [PASS] {f'fdec_gqa_v2_dotorder_d{dh}':26s} BITWISE_EXACT 0x0000 (XOR butterfly dot order)", flush=True)
+        got_vo = read_bin(f"{out_dir}/fdec_gqa_v2_valorder_d{dh}.bin", (2, hq * dh), torch.bfloat16, "cpu")
+        check_bf16_ulp(got_vo, 1.0 / float(s_ext), f"fdec_gqa_v2_valorder_d{dh}", 0)
+        got_vmg = read_bin(f"{out_dir}/fdec_gqa_v2_valmerge_d{dh}.bin", (2, hq * dh), torch.bfloat16, "cpu").view(torch.uint16).to(torch.int32)
+        require(bool((got_vmg == 0x0000).all().item()),
+                f"fdec_gqa_v2_valmerge_d{dh} expected bitwise 0x0000 (sequential sm[0..7] 8-warp fold), got min=0x{int(got_vmg.min().item()):04x} max=0x{int(got_vmg.max().item()):04x}")
+        print(f"  [PASS] {f'fdec_gqa_v2_valmerge_d{dh}':26s} BITWISE_EXACT 0x0000 (left-to-right 8-warp sm[0..7] fold)", flush=True)
+    got_vm = read_bin(f"{out_dir}/fdec_gqa_v2_vmax_d64.bin", (1, 64), torch.bfloat16, "cpu").view(torch.uint16).to(torch.int32)
+    require(bool((got_vm == 0x7F7F).all().item()), f"fdec_gqa_v2_vmax_d64 expected 0x7f7f, got min=0x{int(got_vm.min().item()):04x} max=0x{int(got_vm.max().item()):04x}")
+    print(f"  [PASS] {'fdec_gqa_v2_vmax_d64':26s} BITWISE_EXACT 0x7f7f (S=327680 unequal scores)", flush=True)
+    cnt = 30
+    if arch == "sm_90a":
+        ref_sw32 = ref_swiglu(gu_sw[:, :128], gu_sw[:, 128:])
+        for nm, fn in (("dec_w4_swiglu_ext_tail", "dec_w4_sw_ext.bin"), ("dec_w8_swiglu_ext_tail", "dec_w8_sw_ext.bin")):
+            got_sw32 = read_bin(f"{out_dir}/{fn}", (32, 128), torch.bfloat16, "cpu")
+            require(bool(torch.isfinite(got_sw32).all().item() and (got_sw32.to(torch.float64) - ref_sw32.to(torch.float64)).abs().max().item() < 1e-5),
+                    f"{nm} mismatch: got={got_sw32[0,0].item()} ref={ref_sw32[0,0].item()}")
+            print(f"  [PASS] {nm:26s} got={got_sw32[0,0].item():.6f} ref={ref_sw32[0,0].item():.6f}", flush=True)
+        cnt += 2
+    return cnt
 
 
 def verify_op_outputs(fix_dir: str, out_dir: str, arch: str):
@@ -460,7 +838,7 @@ def verify_op_outputs(fix_dir: str, out_dir: str, arch: str):
     check_parity(read_bin(f"{out_dir}/arms_slow_ho.bin", (1, 4112), torch.bfloat16, "cpu"), ref_sho, "arms_slow_d4112_ho", bitwise_exact=True)
     check_parity(read_bin(f"{out_dir}/arms_slow_xn.bin", (1, 4112), torch.bfloat16, "cpu"), ref_rms64(ref_sho, ws), "arms_slow_d4112_xn", 0.99999, 0.002)
 
-    n_pass = 39
+    n_pass = 39 + verify_b2_op_outputs(fix_dir, out_dir, arch)
     if arch == "sm_90a":
         verify_sm90_op_outputs(fix_dir, out_dir)
         n_pass += 12
