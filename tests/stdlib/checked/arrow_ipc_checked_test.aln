@@ -1,0 +1,1268 @@
+;;; Comprehensive tests for lib/arrow_ipc_checked.aln:
+;;; - All error codes 0, -1..-12 and all policy flags 0..31
+;;; - Short meta (0..9) clearing, MAX_FIXNUM caps, monotonic max-buffers-cap
+;;; - Deep FlatBuffers alignment, NUL-terminated strings, optional Field.name,
+;;;   required Schema.fields, KeyValue custom_metadata, nested Field.children & depth cap,
+;;;   DictionaryEncoding, Type 1..26 (RunEndEncoded, BinaryView, Utf8View, ListView, LargeListView)
+;;; - Tensor (valid + OOB data Buffer -8) and SparseTensor (-6)
+;;; - Schema/RecordBatch/DictionaryBatch consistency (nodes, buffers, buffer offset alignment,
+;;;   FieldNode.length, undeclared dict ID, batch-before-dict)
+;;; - O(n) File validation: duplicate/out-of-order/overlapping Block rejection, zero slack,
+;;;   embedded stream <-> Footer Schema & EOS reconciliation, signed i32 footer_len
+;;; - Encoder arbitrary pay_off & wp with 0xAA canary preservation & untouched dst on -12
+;;; - Real bidirectional interop with lib/data/arrow_ipc.aln & lib/data/arrow_ipc_write.aln
+(import arrow_ipc_checked :as ac)
+(import data.arrow_ipc :as a)
+(import data.arrow_ipc_meta :as am)
+(import data.arrow_ipc_write :as aw)
+(import result :as r)
+(import base64 :as b64)
+
+;; Assert `got == want` for test `name`, failing loudly on mismatch.
+(def- check-eq ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want)
+    0
+    (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Assert boolean predicate `ok` holds for test `name`.
+(def- check-true ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name ": expected true"))))
+
+;; Copy bytes of string `s` into `!u8-vec` `out` in reverse index order.
+(def- str->u8-loop ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx< i 0) out (str->u8-loop s (fx- i 1) (u8-vec-set out i (byte s i)))))
+
+;; Convert a raw byte string into a fresh `!u8-vec`.
+(def- str->u8 ((s str)) -> !u8-vec
+  (let ((n (len s))) (str->u8-loop s (fx- n 1) (u8-vec-make n 0))))
+
+;; Append `v[i..n)` into `!strbuf` `sb` and freeze to a string.
+(def- u8->str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (u8->str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Convert a `&u8-vec` into an exact byte string.
+(def- u8->str ((v &u8-vec)) -> str
+  (let ((n (u8-vec-len v))) (u8->str-loop v 0 n (strbuf-new n))))
+
+;; Copy `src[i..n)` into `!u8-vec` `out`.
+(def- clone-u8-loop ((src &u8-vec) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
+  (if (fx>= i n) out (clone-u8-loop src (fx+ i 1) n (u8-vec-set out i (u8-vec-ref src i)))))
+
+;; Allocate an independent mutable copy of `src`.
+(def- clone-u8 ((src &u8-vec)) -> !u8-vec
+  (let ((n (u8-vec-len src))) (clone-u8-loop src 0 n (u8-vec-make n 0))))
+
+;; Copy `src[soff+i..soff+n)` into `dst[doff+i..doff+n)`.
+(def- clone-into-loop ((src &u8-vec) (soff i64) (dst !u8-vec) (doff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (clone-into-loop src soff (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff (fx+ i 1) n)))
+
+;; Copy `n` bytes from `src[soff..)` into `dst[doff..)`.
+(def- clone-into ((src &u8-vec) (soff i64) (dst !u8-vec) (doff i64) (n i64)) -> !u8-vec
+  (clone-into-loop src soff dst doff 0 n))
+
+;; Copy `src[off+i..off+n)` into fresh `out`.
+(def- slice-u8-loop ((src &u8-vec) (off i64) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
+  (if (fx>= i n) out (slice-u8-loop src off (fx+ i 1) n (u8-vec-set out i (u8-vec-ref src (fx+ off i))))))
+
+;; Extract slice `src[off..off+n)` as a new `!u8-vec`.
+(def- slice-u8 ((src &u8-vec) (off i64) (n i64)) -> !u8-vec
+  (slice-u8-loop src off 0 n (u8-vec-make n 0)))
+
+;; Write little-endian 16-bit integer `x` at `v[p..p+2)`.
+(def- put-le16-t ((v !u8-vec) (p i64) (x i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set v p (fxand x 255)) (fx+ p 1) (fxand (fxshr x 8) 255)))
+
+;; Write little-endian 32-bit integer `x` at `v[p..p+4)`.
+(def- put-le32-t ((v !u8-vec) (p i64) (x i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set (u8-vec-set v p (fxand x 255)) (fx+ p 1) (fxand (fxshr x 8) 255))
+      (fx+ p 2) (fxand (fxshr x 16) 255))
+    (fx+ p 3) (fxand (fxshr x 24) 255)))
+
+;; Write little-endian 64-bit integer `(lo, hi)` at `v[p..p+8)`.
+(def- put-le64-t ((v !u8-vec) (p i64) (lo i64) (hi i64)) -> !u8-vec
+  (put-le32-t (put-le32-t v p lo) (fx+ p 4) hi))
+
+;; True iff every byte in `v[lo..hi)` equals `b`.
+(def- all-byte? ((v &u8-vec) (lo i64) (hi i64) (b i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((fx= (u8-vec-ref v lo) b) (all-byte? v (fx+ lo 1) hi b))
+    (t nil)))
+
+;; True iff every slot in `m[i..n)` equals `-1`.
+(def- all-neg1? ((m &i64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (i64-vec-ref m i) -1) (all-neg1? m (fx+ i 1) n))
+    (t nil)))
+
+;; Append `n` zero bytes into `sb`.
+(def- push-zeros-t ((sb !strbuf) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (push-zeros-t (strbuf-push-byte! sb 0) (fx- n 1))))
+
+;; Build a nested `aw/field` `List<...<Int32>>` of depth `d` (`d == 0` -> Int32 leaf).
+(def- nested-list-aw ((d i64)) -> am/Field
+  (if (fx<= d 0)
+    (aw/field "leaf" (am/TInt 32 t) nil nil)
+    (aw/field "lst" (am/TList) nil (list (nested-list-aw (fx- d 1))))))
+
+;; Build a 176-byte V5 Schema + Tensor (`header_type=4`, `data={0, data-len}`, `bodyLength=24`) + EOS stream.
+(def- build-tensor-stream ((base &u8-vec) (data-len-lo i64) (data-len-hi i64)) -> !u8-vec
+  (let* (((v !u8-vec) (u8-vec-make 320 0))
+         ((v !u8-vec) (clone-into base 0 v 0 128))
+         ;; Message at 128: V5 prefix (8B) + 152B FlatBuffer -> 160B header + 24B body + 8B EOS = 320B
+         (b 136)
+         ((v !u8-vec) (put-le32-t (put-le32-t v 128 4294967295) 132 152))
+         ;; Root uoffset=16 -> Message at b+16 (vtable at b+4: vtlen=12, tlen=24, slots 4,6,8,16)
+         ((v !u8-vec) (put-le16-t (put-le16-t (put-le16-t (put-le16-t (put-le16-t (put-le16-t (put-le32-t v b 16)
+                         (fx+ b 4) 12) (fx+ b 6) 24) (fx+ b 8) 4) (fx+ b 10) 6) (fx+ b 12) 8) (fx+ b 14) 16))
+         ;; Message: soff=12, ver=4, htype=4 (Tensor), header uoff=32 -> b+56, bodyLength=24
+         ((v !u8-vec) (put-le64-t (put-le32-t (u8-vec-set (put-le16-t (put-le32-t v (fx+ b 16) 12)
+                         (fx+ b 20) 4) (fx+ b 22) 4) (fx+ b 24) 32) (fx+ b 32) 24 0))
+         ;; Tensor vtable at b+40: vtlen=14, tlen=32; slot0(type_type)=4, slot1(type)=8, slot2(shape)=12, slot3(strides)=0, slot4(data Buffer 16B)=16
+         ((v !u8-vec) (put-le16-t (put-le16-t (put-le16-t (put-le16-t (put-le16-t (put-le16-t (put-le16-t v
+                         (fx+ b 40) 14) (fx+ b 42) 32) (fx+ b 44) 4) (fx+ b 46) 8) (fx+ b 48) 12) (fx+ b 50) 0) (fx+ b 52) 16))
+         ;; Tensor table at b+56 (soff=16 -> vt b+40): type_type=2(Int), type uoff=32->b+96, shape uoff=36->b+104, data={0, data-len} at b+72
+         ((v !u8-vec) (put-le64-t (put-le64-t (put-le32-t (put-le32-t (u8-vec-set (put-le32-t v (fx+ b 56) 16)
+                         (fx+ b 60) 2) (fx+ b 64) 32) (fx+ b 68) 36) (fx+ b 72) 0 0) (fx+ b 80) data-len-lo data-len-hi))
+         ;; Int table at b+96 (vtable at b+88: vtlen=8, tlen=8, slot0=4; soff=8, bitWidth=32)
+         ((v !u8-vec) (put-le32-t (put-le32-t (put-le16-t (put-le16-t (put-le16-t v (fx+ b 88) 8)
+                         (fx+ b 90) 8) (fx+ b 92) 4) (fx+ b 96) 8) (fx+ b 100) 32))
+         ;; shape vector at b+104: len=1, elem0 uoff=20 -> TensorDim at b+128
+         ((v !u8-vec) (put-le32-t (put-le32-t v (fx+ b 104) 1) (fx+ b 108) 20))
+         ;; TensorDim vtable at b+112 (vtlen=8, tlen=16, slot0(size)=8), table at b+128 (soff=16, size=4)
+         ((v !u8-vec) (put-le64-t (put-le32-t (put-le16-t (put-le16-t (put-le16-t v (fx+ b 112) 8)
+                         (fx+ b 114) 16) (fx+ b 116) 8) (fx+ b 128) 16) (fx+ b 136) 4 0)))
+    ;; EOS at 312..320
+    (put-le32-t (put-le32-t v 312 4294967295) 316 0)))
+
+;; Build a valid V5 Utf8View (type_type=24) stream with `variadicBufferCounts = [1]` (3 buffers total).
+(def- build-utf8view-stream ((base &u8-vec) (neg-vbc bool)) -> !u8-vec
+  (let* (((v !u8-vec) (u8-vec-make 352 0))
+         ((v !u8-vec) (clone-into base 0 v 0 128))
+         ;; Change Schema Field[0].type_type from 2 (Int) to 24 (Utf8View) at offset 8+88=96
+         ((v !u8-vec) (u8-vec-set v 96 24))
+         ;; RecordBatch message at 128: V5 prefix (8B) + 192B FlatBuffer + 16B body + 8B EOS = 352B
+         (b 136)
+         ((v !u8-vec) (put-le32-t (put-le32-t v 128 4294967295) 132 192))
+         ((v !u8-vec) (put-le16-t (put-le16-t (put-le16-t (put-le16-t (put-le16-t (put-le16-t (put-le32-t v b 16)
+                         (fx+ b 4) 12) (fx+ b 6) 24) (fx+ b 8) 4) (fx+ b 10) 6) (fx+ b 12) 8) (fx+ b 14) 16))
+         ((v !u8-vec) (put-le64-t (put-le32-t (u8-vec-set (put-le16-t (put-le32-t v (fx+ b 16) 12)
+                         (fx+ b 20) 4) (fx+ b 22) 3) (fx+ b 24) 32) (fx+ b 32) 16 0))
+         ;; RecordBatch vtable at b+40: vtlen=14, tlen=28; slot0(rows)=8, slot1(nodes)=16, slot2(bufs)=20, slot3(comp)=0, slot4(vbc)=24
+         ((v !u8-vec) (put-le16-t (put-le16-t (put-le16-t (put-le16-t (put-le16-t (put-le16-t (put-le16-t v
+                         (fx+ b 40) 14) (fx+ b 42) 28) (fx+ b 44) 8) (fx+ b 46) 16) (fx+ b 48) 20) (fx+ b 50) 0) (fx+ b 52) 24))
+         ;; RecordBatch table at b+56 (soff=16): rows=1, nodes uoff=12->b+84, bufs uoff=32->b+108, vbc uoff=84->b+164
+         ((v !u8-vec) (put-le32-t (put-le32-t (put-le32-t (put-le64-t (put-le32-t v (fx+ b 56) 16)
+                         (fx+ b 64) 1 0) (fx+ b 72) 12) (fx+ b 76) 32) (fx+ b 80) 84))
+         ;; nodes vector at b+84 (data at b+88 % 8 == 0): 1 FieldNode {length=1, nulls=0}
+         ((v !u8-vec) (put-le64-t (put-le32-t v (fx+ b 84) 1) (fx+ b 88) 1 0))
+         ;; buffers vector at b+108 (data at b+112 % 8 == 0): 3 Buffers {0,0}, {0,16}, {0,0}
+         ((v !u8-vec) (put-le64-t (put-le32-t v (fx+ b 108) 3) (fx+ b 136) 16 0))
+         ;; variadicBufferCounts vector at b+164 (data at b+168 % 8 == 0): len=1, [1] (or [-1] if neg-vbc)
+         ((v !u8-vec) (put-le64-t (put-le32-t v (fx+ b 164) 1) (fx+ b 168) (if neg-vbc 4294967295 1) (if neg-vbc 4294967295 0))))
+    (put-le32-t (put-le32-t v 344 4294967295) 348 0)))
+
+;; Test basic flags, error codes, short meta clearing, and MAX_FIXNUM / monotonic max-buffers-cap.
+(def- test-basics-and-short-meta () -> i64
+  (let* ((pay (str->u8 "hello arrow"))
+         (enc (ac/arrow-encode-min-stream pay 0 (u8-vec-len pay)))
+         (n (u8-vec-len enc))
+         (f0 (fx+ (check-true "flags-0" (ac/arrow-flags-valid? 0))
+                  (fx+ (check-true "flags-31" (ac/arrow-flags-valid? 31))
+                       (fx+ (check-true "flags-neg" (not (ac/arrow-flags-valid? -1)))
+                            (check-true "flags-32" (not (ac/arrow-flags-valid? 32)))))))
+         (f1 (fx+ (check-eq "bad-flags" (ac/arrow-validate enc 0 n 32 10 10 100 10 4096 4096) -1)
+                  (fx+ (check-eq "bad-bounds" (ac/arrow-validate enc -1 n 0 10 10 100 10 4096 4096) -1)
+                       (fx+ (check-eq "bad-max-msg" (ac/arrow-validate enc 0 n 0 0 10 100 10 4096 4096) -1)
+                            (fx+ (check-eq "bad-max-rows" (ac/arrow-validate enc 0 n 0 10 10 -1 10 4096 4096) -1)
+                                 (check-eq "trunc-3" (ac/arrow-validate enc 0 3 0 10 10 100 10 4096 4096) -2))))))
+         (sm0 (ac/arrow-validate-into enc 0 n 0 10 10 100 10 4096 4096 (i64-vec-make 0 7)))
+         (sm5 (ac/arrow-validate-into enc 0 n 0 10 10 100 10 4096 4096 (i64-vec-make 5 7)))
+         (sm9 (ac/arrow-validate-into enc 0 n 0 10 10 100 10 4096 4096 (i64-vec-make 9 7)))
+         (f2 (fx+ (check-eq "sm0-rc" (ac/arrow-meta-rc sm0) -1)
+                  (fx+ (check-true "sm5-cleared" (all-neg1? sm5 0 5))
+                       (fx+ (check-true "sm9-cleared" (all-neg1? sm9 0 9))
+                            (check-eq "sm9-rc" (ac/arrow-meta-rc sm9) -1)))))
+         (maxfx 1152921504606846975)
+         (f3 (fx+ (check-eq "maxfx-caps" (ac/arrow-validate enc 0 n 30 maxfx maxfx maxfx maxfx maxfx maxfx) 0)
+                  (fx+ (check-eq "monotonic-cap" (ac/arrow-validate enc 0 n 30 16 16 100 384307168202282326 4096 4096) 0)
+                       (fx+ (check-true "err-msg-0" (fx> (len (ac/arrow-err-msg 0)) 0))
+                            (fx+ (check-true "err-msg-12" (fx> (len (ac/arrow-err-msg -12)) 0))
+                                 (check-true "has-file-magic-false" (not (ac/arrow-has-file-magic? enc 0 n)))))))))
+    (progn
+      (check-eq "empty-range" (ac/arrow-validate enc 0 0 0 1 1 0 1 1 0) -2)
+      (check-eq "zero-field-cap" (ac/arrow-validate enc 0 n 0 10 0 100 10 4096 4096) -1)
+      (check-eq "zero-row-cap" (ac/arrow-validate enc 0 n 0 10 10 0 10 4096 4096) -8)
+      (check-eq "zero-meta-cap" (ac/arrow-validate enc 0 n 0 10 10 100 10 0 4096) -1)
+      (check-true "new-cleared" (all-neg1? (ac/arrow-meta-new) 0 10))
+      (check-true "fail-cleared" (all-neg1? (ac/arrow-validate-into enc -1 n 0 10 10 10 10 1 1 (i64-vec-make 10 7)) 0 10))
+      (fx+ f0 (fx+ f1 (fx+ f2 f3))))))
+
+;; Test canonical encoder at arbitrary pay_off and wp with 0xAA canaries and untouched short dst on -12.
+(def- test-encoder-canaries-and-roundtrip () -> i64
+  (let* ((src (str->u8 "XXXhello-arrow-ipc-payloadYYY"))
+         (poff 3)
+         (plen 23)
+         (need (ac/arrow-encode-min-stream-size plen))
+         (wp 17)
+         ((dst0 !u8-vec) (u8-vec-make (fx+ wp (fx+ need 19)) 170))
+         (dst1 (ac/arrow-encode-min-stream-into src poff plen dst0 wp))
+         (f0 (fx+ (check-eq "enc-size" need 312)
+                  (fx+ (check-eq "enc-check-ok" (ac/arrow-encode-min-stream-check (u8-vec-len src) poff plen (u8-vec-len dst1) wp) 0)
+                       (fx+ (check-true "canary-pre" (all-byte? dst1 0 wp 170))
+                            (check-true "canary-post" (all-byte? dst1 (fx+ wp need) (u8-vec-len dst1) 170))))))
+         (m (ac/arrow-validate-into dst1 wp (fx+ wp need) 30 16 16 100 16 4096 4096 (ac/arrow-meta-new)))
+         (f1 (fx+ (check-eq "rt-rc" (ac/arrow-meta-rc m) 0)
+                  (fx+ (check-eq "rt-is-file" (i64-vec-ref m 0) 0)
+                       (fx+ (check-eq "rt-ver" (i64-vec-ref m 1) 4)
+                            (fx+ (check-eq "rt-endian" (i64-vec-ref m 2) 0)
+                                 (fx+ (check-eq "rt-fields" (i64-vec-ref m 3) 1)
+                                      (fx+ (check-eq "rt-msgs" (i64-vec-ref m 4) 2)
+                                           (fx+ (check-eq "rt-batches" (i64-vec-ref m 5) 1)
+                                                (fx+ (check-eq "rt-dicts" (i64-vec-ref m 6) 0)
+                                                     (fx+ (check-eq "rt-rows" (i64-vec-ref m 7) plen)
+                                                          (fx+ (check-eq "rt-body" (i64-vec-ref m 8) 24)
+                                                               (check-eq "rt-consumed" (i64-vec-ref m 9) need))))))))))))
+         ((small !u8-vec) (u8-vec-make (fx- need 1) 170))
+         (small2 (ac/arrow-encode-min-stream-into src poff plen small 0))
+         (f2 (fx+ (check-eq "enc-check-small" (ac/arrow-encode-min-stream-check (u8-vec-len src) poff plen (fx- need 1) 0) -12)
+                  (fx+ (check-eq "enc-size-neg" (ac/arrow-encode-min-stream-size -1) -12)
+                       (check-true "small-untouched" (all-byte? small2 0 (u8-vec-len small2) 170)))))
+         (enc0 (ac/arrow-encode-min-stream src 0 0))
+         (f3 (check-eq "enc-empty-valid" (ac/arrow-validate enc0 0 (u8-vec-len enc0) 30 16 16 100 16 4096 4096) 0)))
+    (progn
+      (check-eq "one-byte-padding" (ac/arrow-encode-min-stream-size 1) 296)
+      (check-eq "wp-short" (ac/arrow-encode-min-stream-check 1 0 1 296 1) -12)
+      (check-eq "payload-at-offset" (u8-vec-ref dst1 (fx+ wp 280)) 104)
+      (check-eq "padding-cleared" (u8-vec-ref dst1 (fx+ wp 303)) 0)
+      (fx+ f0 (fx+ f1 (fx+ f2 f3))))))
+
+;; Verify every UInt8 element of decoded Arrow array `arr` matches string `want`.
+(def- check-u8-col ((arr am/Array) (want str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    0
+    (let ((v (a/uint-at arr i)) (w (byte want i)))
+      (if (= v w) (check-u8-col arr want (fx+ i 1) n)
+        (error (cat "FAIL col-byte at " (str i) ": got=" (str v) " want=" (str w)))))))
+
+;; Verify canonical encoder output decodes byte-identically through stdlib `data.arrow_ipc/read-stream`.
+(def- test-interop-checked-to-stdlib () -> i64
+  (let* ((want "Arrow-IPC-Checked-Interop-0123456789!")
+         (src (str->u8 want))
+         (enc (ac/arrow-encode-min-stream src 0 (u8-vec-len src)))
+         (s (u8->str enc)))
+    (match (a/read-stream s)
+      ((r/Err e) (error (cat "FAIL read-stream on encoded min stream: " e)))
+      ((r/Ok tb)
+       (let* ((fs (am/schema-fields (a/table-schema tb)))
+              (bs (a/table-batches tb))
+              (f0 (fx+ (check-eq "iop-fields" (len fs) 1)
+                       (check-eq "iop-batches" (length bs) 1))))
+         (if (fx> f0 0)
+           f0
+           (let* ((b0 (car bs))
+                  (col0 (at (am/batch-columns b0) 0)))
+             (fx+ (check-eq "iop-rows" (am/batch-length b0) (len want))
+                  (check-u8-col col0 want 0 (len want))))))))))
+
+;; Verify stdlib `data.arrow_ipc_write` streams, files, LZ4 compression, dictionaries, and nested List<Int32> validate cleanly.
+(def- test-interop-stdlib-to-checked () -> i64
+  (let* ((sc (aw/schema (list (aw/field "id" (am/TInt 32 t) nil nil)
+                              (aw/field "val" (am/TFloat 2) t nil)
+                              (aw/field "tag" (am/TUtf8) nil nil))
+                        (list (cons "producer" "alien"))))
+         (a1 (match (aw/int-array (am/TInt 32 t) (list 10 20 30) nil) ((r/Ok x) x) ((r/Err _) (am/make-array (am/TNull) 0 0 (am/empty-buf) (am/empty-buf) (am/empty-buf) (vec) nil))))
+         (a2 (match (aw/float-array 2 (list 1.5 2.5 3.5) (list t nil t)) ((r/Ok x) x) ((r/Err _) (am/make-array (am/TNull) 0 0 (am/empty-buf) (am/empty-buf) (am/empty-buf) (vec) nil))))
+         (a3 (match (aw/binary-array (am/TUtf8) (list "aa" "bbb" "cccc") nil) ((r/Ok x) x) ((r/Err _) (am/make-array (am/TNull) 0 0 (am/empty-buf) (am/empty-buf) (am/empty-buf) (vec) nil))))
+         (b1 (aw/batch 3 (list a1 a2 a3)))
+         (st-raw (match (aw/write-stream sc (list b1) (aw/default-options)) ((r/Ok s) s) ((r/Err _) "")))
+         (fl-raw (match (aw/write-file sc (list b1) (aw/default-options)) ((r/Ok s) s) ((r/Err _) "")))
+         (lz4-opt (aw/make-options 0 8 (list (cons "fk" "fv")) 67108864))
+         (lz4-raw (match (aw/write-file sc (list b1) lz4-opt) ((r/Ok s) s) ((r/Err _) "")))
+         (st-u8 (str->u8 st-raw))
+         (fl-u8 (str->u8 fl-raw))
+         (lz4-u8 (str->u8 lz4-raw))
+         (ms (ac/arrow-validate-into st-u8 0 (u8-vec-len st-u8) 30 16 16 100 16 65536 65536 (ac/arrow-meta-new)))
+         (mf (ac/arrow-validate-into fl-u8 0 (u8-vec-len fl-u8) 31 16 16 100 16 65536 65536 (ac/arrow-meta-new)))
+         (f0 (fx+ (check-eq "std-stream-rc" (ac/arrow-meta-rc ms) 0)
+                  (fx+ (check-eq "std-stream-isfile" (i64-vec-ref ms 0) 0)
+                       (fx+ (check-eq "std-stream-fields" (i64-vec-ref ms 3) 3)
+                            (fx+ (check-eq "std-stream-msgs" (i64-vec-ref ms 4) 2)
+                                 (fx+ (check-eq "std-stream-rows" (i64-vec-ref ms 7) 3)
+                                      (check-eq "std-stream-reqfile" (ac/arrow-validate st-u8 0 (u8-vec-len st-u8) 1 16 16 100 16 65536 65536) -2)))))))
+         (f1 (fx+ (check-eq "std-file-rc" (ac/arrow-meta-rc mf) 0)
+                  (fx+ (check-true "std-file-magic" (ac/arrow-has-file-magic? fl-u8 0 (u8-vec-len fl-u8)))
+                       (fx+ (check-eq "std-file-isfile" (i64-vec-ref mf 0) 1)
+                            (fx+ (check-eq "std-file-ver" (i64-vec-ref mf 1) 4)
+                                 (fx+ (check-eq "std-file-fields" (i64-vec-ref mf 3) 3)
+                                      (fx+ (check-eq "std-file-msgs" (i64-vec-ref mf 4) 2)
+                                           (fx+ (check-eq "std-file-batches" (i64-vec-ref mf 5) 1)
+                                                (check-eq "std-file-rows" (i64-vec-ref mf 7) 3)))))))))
+         (f2 (fx+ (check-eq "std-lz4-allow" (ac/arrow-validate lz4-u8 0 (u8-vec-len lz4-u8) 27 16 16 100 16 65536 65536) 0)
+                  (check-eq "std-lz4-forbid" (ac/arrow-validate lz4-u8 0 (u8-vec-len lz4-u8) 4 16 16 100 16 65536 65536) -9)))
+         (dsc (aw/schema (list (aw/dict-field "d" (am/TUtf8) (am/TInt 32 t) 0 nil nil)) nil))
+         (dvals (match (aw/binary-array (am/TUtf8) (list "red" "blue") nil) ((r/Ok x) x) ((r/Err _) a3)))
+         (darr (match (aw/dict-array 0 (am/TInt 32 t) (list 0 1 0) nil (list dvals)) ((r/Ok x) x) ((r/Err _) a1)))
+         (dfl-raw (match (aw/write-file dsc (list (aw/batch 3 (list darr))) (aw/default-options)) ((r/Ok s) s) ((r/Err _) "")))
+         (dfl-u8 (str->u8 dfl-raw))
+         (md (ac/arrow-validate-into dfl-u8 0 (u8-vec-len dfl-u8) 31 16 16 100 16 65536 65536 (ac/arrow-meta-new)))
+         (f3 (fx+ (check-eq "dict-file-rc" (ac/arrow-meta-rc md) 0)
+                  (fx+ (check-eq "dict-file-msgs" (i64-vec-ref md 4) 3)
+                       (fx+ (check-eq "dict-file-dicts" (i64-vec-ref md 6) 1)
+                            (check-eq "dict-file-batches" (i64-vec-ref md 5) 1)))))
+         ;; Nested List<Int32> stream: child field MUST be charged against max-fields!
+         (lsc (aw/schema (list (aw/field "xs" (am/TList) nil (list (aw/field "item" (am/TInt 32 t) nil nil)))) nil))
+         (lch (match (aw/int-array (am/TInt 32 t) (list 1 2 3 4 5) nil) ((r/Ok x) x) ((r/Err _) a1)))
+         (larr (match (aw/list-array (am/TList) lch (list 0 2 5) nil) ((r/Ok x) x) ((r/Err _) a1)))
+         (lst-raw (match (aw/write-stream lsc (list (aw/batch 2 (list larr))) (aw/default-options)) ((r/Ok s) s) ((r/Err _) "")))
+         (lst-u8 (str->u8 lst-raw))
+         (f4 (fx+ (check-eq "list-maxfields-1-reject" (ac/arrow-validate lst-u8 0 (u8-vec-len lst-u8) 30 16 1 100 16 65536 65536) -10)
+                  (check-eq "list-maxfields-2-ok" (ac/arrow-validate lst-u8 0 (u8-vec-len lst-u8) 30 16 2 100 16 65536 65536) 0))))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4))))))
+
+;; Test core adversarial FlatBuffers, framing, version, schema, RecordBatch, and budget rejections.
+(def- test-adversarial-rejections () -> i64
+  (let* ((pay (str->u8 "01234567"))
+         (base (ac/arrow-encode-min-stream pay 0 8))
+         (n (u8-vec-len base))
+         (leg2 (slice-u8 base 4 (fx- n 4)))
+         (f0 (fx+ (check-eq "adv-legacy-flag" (ac/arrow-validate leg2 0 (u8-vec-len leg2) 8 16 16 100 16 4096 4096) -4)
+                  (check-eq "adv-trunc-body" (ac/arrow-validate base 0 (fx- n 12) 0 16 16 100 16 4096 4096) -4)))
+         (self-vt (put-le32-t (clone-u8 base) 24 0))
+         (oob-vt (put-le32-t (clone-u8 base) 24 10000))
+         (oob-root (put-le32-t (clone-u8 base) 8 9999))
+         ;; Non-NUL terminated Field.name string ("b" at 8+96=104; NUL byte at 109) -> -5 (NOT -7!)
+         (non-nul-name (u8-vec-set (clone-u8 base) 109 65))
+         ;; OOB-NUL string (slen = room = 20 at 8+96=104 -> no room for NUL!) -> -5!
+         (oob-nul-name (put-le32-t (clone-u8 base) 104 20))
+         ;; Misaligned i16 field (Message.version foff=5 at vt 8+4+4=16 -> 16+5=21 odd!) -> -5!
+         (misalign-i16 (put-le16-t (clone-u8 base) 16 5))
+         ;; Misaligned 16B struct vector data (RecordBatch.nodes uoff shifted by +4 from 12 -> 16 at 128+8+72=208 -> vec at 88, data at 92 % 8 == 4!) -> -5!
+         (misalign-vec (put-le32-t (clone-u8 base) 208 16))
+         ;; Optional omitted Field.name (Field vtable slot 0 = 0 at 8+68+4=80) -> 0 (VALID per Schema.fbs!)
+         (omit-name (put-le16-t (clone-u8 base) 80 0))
+         ;; Missing Schema.fields (Schema vtable slot 1 = 0 at 8+40+6=54) -> -7!
+         (miss-fields (put-le16-t (clone-u8 base) 54 0))
+         (f1 (fx+ (check-eq "adv-self-vt" (ac/arrow-validate self-vt 0 n 0 16 16 100 16 4096 4096) -5)
+                  (fx+ (check-eq "adv-oob-vt" (ac/arrow-validate oob-vt 0 n 0 16 16 100 16 4096 4096) -5)
+                       (fx+ (check-eq "adv-oob-root" (ac/arrow-validate oob-root 0 n 0 16 16 100 16 4096 4096) -5)
+                            (fx+ (check-eq "adv-non-nul-name" (ac/arrow-validate non-nul-name 0 n 0 16 16 100 16 4096 4096) -5)
+                                 (fx+ (check-eq "adv-oob-nul-name" (ac/arrow-validate oob-nul-name 0 n 0 16 16 100 16 4096 4096) -5)
+                                      (fx+ (check-eq "adv-misalign-i16" (ac/arrow-validate misalign-i16 0 n 0 16 16 100 16 4096 4096) -5)
+                                           (fx+ (check-eq "adv-misalign-vec" (ac/arrow-validate misalign-vec 0 n 0 16 16 100 16 4096 4096) -5)
+                                                (fx+ (check-eq "adv-omit-name-ok" (ac/arrow-validate omit-name 0 n 0 16 16 100 16 4096 4096) 0)
+                                                     (check-eq "adv-miss-fields" (ac/arrow-validate miss-fields 0 n 0 16 16 100 16 4096 4096) -7))))))))))
+         (v4 (put-le16-t (clone-u8 base) 28 3))
+         (v5bad (put-le16-t (clone-u8 base) 28 5))
+         (htbad (u8-vec-set (clone-u8 base) 30 9))
+         (htsparse (u8-vec-set (clone-u8 base) 158 5))
+         (f2 (fx+ (check-eq "adv-v4-allow" (ac/arrow-validate v4 0 n 0 16 16 100 16 4096 4096) 0)
+                  (fx+ (check-eq "adv-v4-forbid" (ac/arrow-validate v4 0 n 2 16 16 100 16 4096 4096) -6)
+                       (fx+ (check-eq "adv-v5bad" (ac/arrow-validate v5bad 0 n 0 16 16 100 16 4096 4096) -6)
+                            (fx+ (check-eq "adv-htbad" (ac/arrow-validate htbad 0 n 0 16 16 100 16 4096 4096) -6)
+                                 (check-eq "adv-sparse-tensor-rej" (ac/arrow-validate htsparse 0 n 0 16 16 100 16 4096 4096) -6))))))
+         (bigend (put-le16-t (clone-u8 base) 60 1))
+         (bad-tt (u8-vec-set (clone-u8 base) 96 0))
+         (bad-tt27 (u8-vec-set (clone-u8 base) 96 27))
+         (bad-int-bw (put-le32-t (clone-u8 base) 124 24))
+         (only-eos (put-le32-t (put-le32-t (u8-vec-make 8 0) 0 4294967295) 4 0))
+         (f3 (fx+ (check-eq "adv-be-allow" (ac/arrow-validate bigend 0 n 0 16 16 100 16 4096 4096) 0)
+                  (fx+ (check-eq "adv-be-forbid" (ac/arrow-validate bigend 0 n 16 16 16 100 16 4096 4096) -7)
+                       (fx+ (check-eq "adv-bad-tt" (ac/arrow-validate bad-tt 0 n 0 16 16 100 16 4096 4096) -7)
+                            (fx+ (check-eq "adv-bad-tt27" (ac/arrow-validate bad-tt27 0 n 0 16 16 100 16 4096 4096) -7)
+                                 (fx+ (check-eq "adv-bad-int-bw" (ac/arrow-validate bad-int-bw 0 n 0 16 16 100 16 4096 4096) -7)
+                                      (check-eq "adv-no-schema" (ac/arrow-validate only-eos 0 8 0 16 16 100 16 4096 4096) -7)))))))
+         (bad-nulls (put-le64-t (clone-u8 base) 232 9 0))
+         (oob-buf (put-le64-t (clone-u8 base) 272 16 0))
+         (ovf-buf (put-le64-t (put-le64-t (clone-u8 base) 264 4294967295 268435455) 272 8 0))
+         ;; Schema/Batch consistency: empty nodes (0), empty buffers (0), wrong FieldNode.length (7 != 8), unaligned Buffer.offset (4)
+         (empty-nodes (put-le32-t (clone-u8 base) 220 0))
+         (empty-bufs (put-le32-t (clone-u8 base) 244 0))
+         (bad-nlen (put-le64-t (clone-u8 base) 224 7 0))
+         (unalign-boff (put-le64-t (put-le64-t (clone-u8 base) 264 4 0) 272 4 0))
+         (f4 (fx+ (check-eq "adv-nulls-gt-len" (ac/arrow-validate bad-nulls 0 n 0 16 16 100 16 4096 4096) -8)
+                  (fx+ (check-eq "adv-oob-buf" (ac/arrow-validate oob-buf 0 n 0 16 16 100 16 4096 4096) -8)
+                       (fx+ (check-eq "adv-ovf-buf" (ac/arrow-validate ovf-buf 0 n 0 16 16 100 16 4096 4096) -8)
+                            (fx+ (check-eq "adv-max-rows" (ac/arrow-validate base 0 n 0 16 16 7 16 4096 4096) -8)
+                                 (fx+ (check-eq "adv-empty-nodes" (ac/arrow-validate empty-nodes 0 n 0 16 16 100 16 4096 4096) -8)
+                                      (fx+ (check-eq "adv-empty-bufs" (ac/arrow-validate empty-bufs 0 n 0 16 16 100 16 4096 4096) -8)
+                                           (fx+ (check-eq "adv-bad-nlen" (ac/arrow-validate bad-nlen 0 n 0 16 16 100 16 4096 4096) -8)
+                                                (check-eq "adv-unalign-boff" (ac/arrow-validate unalign-boff 0 n 0 16 16 100 16 4096 4096) -8)))))))))
+         (two-rb
+           (let* ((m2-len 160)
+                  ((v !u8-vec) (u8-vec-make (fx+ n m2-len) 0))
+                  ((v1 !u8-vec) (clone-into base 0 v 0 288))
+                  ((v2 !u8-vec) (clone-into base 128 v1 288 m2-len)))
+             (put-le32-t (put-le32-t v2 448 4294967295) 452 0)))
+         (f5 (fx+ (check-eq "adv-max-msgs" (ac/arrow-validate base 0 n 0 1 16 100 16 4096 4096) -10)
+                  (fx+ (check-eq "adv-dag-nodes-dos" (ac/arrow-validate two-rb 0 (u8-vec-len two-rb) 0 16 16 100 1 4096 4096) -10)
+                       (fx+ (check-eq "adv-dag-nodes-ok" (ac/arrow-validate two-rb 0 (u8-vec-len two-rb) 0 16 16 100 2 4096 4096) 0)
+                            (check-eq "adv-max-body" (ac/arrow-validate base 0 n 0 16 16 100 16 4096 4) -11))))))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))))
+
+;; Test newer Arrow types (22..26), variadicBufferCounts, Tensor validation, depth cap, and dictionary consistency.
+(def- test-newer-types-tensor-and-consistency () -> i64
+  (let* ((pay (str->u8 "01234567"))
+         (base (ac/arrow-encode-min-stream pay 0 8))
+         ;; 1. Utf8View (24) with variadicBufferCounts = [1] -> 0, and negative vbc -> -8!
+         (uv-ok (build-utf8view-stream base nil))
+         (uv-neg (build-utf8view-stream base t))
+         ;; 2. Schema-only streams for types 22=RunEndEncoded, 23=BinaryView, 25=ListView, 26=LargeListView -> 0!
+         (sc128 (slice-u8 base 0 128))
+         (t22 (u8-vec-set (clone-u8 sc128) 96 22))
+         (t23 (u8-vec-set (clone-u8 sc128) 96 23))
+         (t25 (u8-vec-set (clone-u8 sc128) 96 25))
+         (t26 (u8-vec-set (clone-u8 sc128) 96 26))
+         ;; 3. Valid Tensor (data={0,16}, body=24) -> 0, and hostile Tensor claiming 2^40 B -> -8!
+         (tn-ok (build-tensor-stream base 16 0))
+         (tn-oob (build-tensor-stream base 0 256))
+         ;; 4. Nesting depth 7 (8 levels: ok!) vs depth 8 (9 levels: -10!) via aw/write-stream (0 batches)
+         (d7-raw (match (aw/write-stream (aw/schema (list (nested-list-aw 7)) nil) nil (aw/default-options)) ((r/Ok s) s) ((r/Err _) "")))
+         (d8-raw (match (aw/write-stream (aw/schema (list (nested-list-aw 8)) nil) nil (aw/default-options)) ((r/Ok s) s) ((r/Err _) "")))
+         (d7-s (str->u8 d7-raw))
+         (d8-s (str->u8 d8-raw))
+         ;; 5. Dictionary consistency via aw/write-stream on a real dictionary-encoded schema
+         (dsc (aw/schema (list (aw/dict-field "d" (am/TUtf8) (am/TInt 32 t) 0 nil nil)) nil))
+         (dvals (match (aw/binary-array (am/TUtf8) (list "red" "blue") nil) ((r/Ok x) x) ((r/Err _) (am/make-array (am/TNull) 0 0 (am/empty-buf) (am/empty-buf) (am/empty-buf) (vec) nil))))
+         (darr (match (aw/dict-array 0 (am/TInt 32 t) (list 0 1 0) nil (list dvals)) ((r/Ok x) x) ((r/Err _) dvals)))
+         (dst-raw (match (aw/write-stream dsc (list (aw/batch 3 (list darr))) (aw/default-options)) ((r/Ok s) s) ((r/Err _) "")))
+         (dst-u8 (str->u8 dst-raw))
+         ;; Locate the DictionaryBatch message right after Schema in dst-u8 and drop it to get RecordBatch-before-Dict!
+         (sc-mlen (fx+ (u8-vec-ref dst-u8 4) (fx* (u8-vec-ref dst-u8 5) 256)))
+         (m1-off (fx+ 8 sc-mlen))
+         (m1-mlen (fx+ (u8-vec-ref dst-u8 (fx+ m1-off 4)) (fx* (u8-vec-ref dst-u8 (fx+ m1-off 5)) 256)))
+         ;; Read m1 bodyLength (at Message table +16? Instead scan cleanly using validated dst-u8: find next 0xFFFFFFFF!)
+         (m2-off (find-next-cont dst-u8 (fx+ m1-off (fx+ 8 m1-mlen)) (u8-vec-len dst-u8)))
+         (rb-before-dict
+           (let* ((tail-len (fx- (u8-vec-len dst-u8) m2-off))
+                  ((v !u8-vec) (u8-vec-make (fx+ m1-off tail-len) 0))
+                  ((v1 !u8-vec) (clone-into dst-u8 0 v 0 m1-off)))
+             (clone-into dst-u8 m2-off v1 m1-off tail-len)))
+         ;; Empty Schema.fields vector (valid pa.schema([])) + 0-node 0-buffer RecordBatch via aw/write-stream -> 0!
+         (empty-raw (match (aw/write-stream (aw/schema nil nil) (list (aw/batch 0 nil)) (aw/default-options)) ((r/Ok s) s) ((r/Err _) "")))
+         (empty-s (str->u8 empty-raw)))
+    (fx+ (check-eq "utf8view-vbc-ok" (ac/arrow-validate uv-ok 0 (u8-vec-len uv-ok) 30 16 16 100 16 65536 65536) 0)
+         (fx+ (check-eq "utf8view-neg-vbc" (ac/arrow-validate uv-neg 0 (u8-vec-len uv-neg) 30 16 16 100 16 65536 65536) -8)
+              (fx+ (check-eq "childless-ree" (ac/arrow-validate t22 0 128 30 16 16 100 16 65536 65536) -7)
+                   (fx+ (check-eq "type-23-binview-ok" (ac/arrow-validate t23 0 128 30 16 16 100 16 65536 65536) 0)
+                        (fx+ (check-eq "childless-listview" (ac/arrow-validate t25 0 128 30 16 16 100 16 65536 65536) -7)
+                             (fx+ (check-eq "childless-llistview" (ac/arrow-validate t26 0 128 30 16 16 100 16 65536 65536) -7)
+                                  (fx+ (check-eq "tensor-ok" (ac/arrow-validate tn-ok 0 (u8-vec-len tn-ok) 30 16 16 100 16 65536 65536) 0)
+                                       (fx+ (check-eq "tensor-oob-2p40" (ac/arrow-validate tn-oob 0 (u8-vec-len tn-oob) 30 16 16 100 16 65536 65536) -8)
+                                            (fx+ (check-eq "depth-8-ok" (ac/arrow-validate d7-s 0 (u8-vec-len d7-s) 30 16 16 100 16 65536 65536) 0)
+                                                 (fx+ (check-eq "depth-9-cap" (ac/arrow-validate d8-s 0 (u8-vec-len d8-s) 30 16 16 100 16 65536 65536) -10)
+                                                      (fx+ (check-eq "dict-stream-ok" (ac/arrow-validate dst-u8 0 (u8-vec-len dst-u8) 30 16 16 100 16 65536 65536) 0)
+                                                           (fx+ (check-eq "rb-before-dict" (ac/arrow-validate rb-before-dict 0 (u8-vec-len rb-before-dict) 30 16 16 100 16 65536 65536) -8)
+                                                                (check-eq "empty-schema-ok" (ac/arrow-validate empty-s 0 (u8-vec-len empty-s) 30 16 16 100 16 65536 65536) 0)))))))))))))))
+
+;; Locate next 8-byte aligned V5 continuation marker (`0xFFFFFFFF`) starting at `p` in `v[0..n)`.
+(def- find-next-cont ((v &u8-vec) (p i64) (n i64)) -> i64
+  (cond
+    ((fx> (fx+ p 8) n) n)
+    ((and (fx= (u8-vec-ref v p) 255) (fx= (u8-vec-ref v (fx+ p 1)) 255)
+          (fx= (u8-vec-ref v (fx+ p 2)) 255) (fx= (u8-vec-ref v (fx+ p 3)) 255))
+     p)
+    (t (find-next-cont v (fx+ p 8) n))))
+
+;; Read unsigned 32-bit little-endian integer at `v[p..p+4)`.
+(def- get-le32-t ((v &u8-vec) (p i64)) -> i64
+  (fx+ (fx+ (u8-vec-ref v p) (fx* (u8-vec-ref v (fx+ p 1)) 256))
+       (fx+ (fx* (u8-vec-ref v (fx+ p 2)) 65536) (fx* (u8-vec-ref v (fx+ p 3)) 16777216))))
+
+;; Build a spec-compliant V5 Arrow IPC File from canonical encoded stream `base[0..296)`:
+;; `ARROW1\0\0` (8B) + Schema (128B @ 8) + RecordBatch (160B @ 136) + optional EOS (8B @ 296)
+;; + optional garbage (8B) + Footer + footer_len (4B) + `ARROW1` (6B).
+(def- build-custom-file ((base &u8-vec) (with-eos bool) (with-garbage bool)
+                         (blk-off i64) (blk-meta i64) (blk-body i64)
+                         (dup-blk bool) (bad-sc-name bool)) -> !u8-vec
+  (let* ((emb-len (fx+ 288 (fx+ (if with-eos 8 0) (if with-garbage 8 0))))
+         (fb 0)
+         (flen (if dup-blk 176 152))
+         (tot (fx+ 18 (fx+ emb-len flen)))
+         ((v !u8-vec) (u8-vec-make tot 0))
+         ;; Leading ARROW1\0\0
+         ((v !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set v 0 65) 1 82) 2 82) 3 79) 4 87) 5 49))
+         ;; Embedded Schema (128B @ 8) + RecordBatch (160B @ 136)
+         ((v !u8-vec) (clone-into base 0 v 8 288))
+         ;; Optional EOS at 296
+         ((v !u8-vec) (if with-eos (put-le32-t (put-le32-t v 296 4294967295) 300 0) v))
+         ;; Optional trailing garbage before Footer
+         ((v !u8-vec) (if with-garbage (put-le32-t v (if with-eos 304 296) 12345) v))
+         (foff (fx+ 8 emb-len))
+         ;; Footer FlatBuffer at foff (size flen):
+         ;; root uoff=16 -> Footer table at foff+16 (vt at foff+4: vtlen=12, tlen=20, slots 4,8,0,12)
+         ((v !u8-vec) (put-le16-t (put-le16-t (put-le16-t (put-le16-t (put-le16-t (put-le16-t (put-le32-t v foff 16)
+                         (fx+ foff 4) 12) (fx+ foff 6) 20) (fx+ foff 8) 4) (fx+ foff 10) 8) (fx+ foff 12) 0) (fx+ foff 14) 12))
+         ;; Footer: soff=12, ver=4, schema uoff=16->foff+40, recordBatches uoff=88->foff+116 (data at foff+120 % 8 == 0!)
+         ((v !u8-vec) (put-le32-t (put-le32-t (put-le16-t (put-le32-t v (fx+ foff 16) 12) (fx+ foff 20) 4)
+                         (fx+ foff 24) 16) (fx+ foff 28) 88))
+         ;; Schema at foff+40 (vt at foff+32: vtlen=8, tlen=12, slots 4,8; fields uoff=4->foff+52)
+         ((v !u8-vec) (put-le16-t (put-le16-t (put-le16-t (put-le16-t v (fx+ foff 32) 8) (fx+ foff 34) 12) (fx+ foff 36) 4) (fx+ foff 38) 8))
+         ((v !u8-vec) (put-le32-t (put-le32-t (put-le32-t (put-le32-t v (fx+ foff 40) 8) (fx+ foff 48) 4) (fx+ foff 52) 1) (fx+ foff 56) 16))
+         ;; Field at foff+72 (vt at foff+60: vtlen=12, tlen=16, slots 4,0,8,12; name uoff=12->foff+88, tt=2, type uoff=20->foff+104)
+         ((v !u8-vec) (put-le16-t (put-le16-t (put-le16-t (put-le16-t (put-le16-t v (fx+ foff 60) 12)
+                         (fx+ foff 62) 16) (fx+ foff 64) 4) (fx+ foff 68) 8) (fx+ foff 70) 12))
+         ((v !u8-vec) (put-le32-t (u8-vec-set (put-le32-t (put-le32-t v (fx+ foff 72) 12) (fx+ foff 76) 12)
+                         (fx+ foff 80) 2) (fx+ foff 84) 20))
+         ;; Field.name string at foff+88: len=1, "b" (98) or "z" (122) if bad-sc-name
+         ((v !u8-vec) (u8-vec-set (put-le32-t v (fx+ foff 88) 1) (fx+ foff 92) (if bad-sc-name 122 98)))
+         ;; Int type at foff+104 (vt at foff+96: vtlen=8, tlen=8, slot0=4; soff=8, bitWidth=8)
+         ((v !u8-vec) (put-le32-t (put-le32-t (put-le16-t (put-le16-t (put-le16-t v (fx+ foff 96) 8)
+                         (fx+ foff 98) 8) (fx+ foff 100) 4) (fx+ foff 104) 8) (fx+ foff 108) 8))
+         ;; recordBatches Block vector at foff+116 (data at foff+120 % 8 == 0): 1 or 2 Blocks
+         ((v !u8-vec) (put-le32-t v (fx+ foff 116) (if dup-blk 2 1)))
+         ((v !u8-vec) (put-le64-t (put-le32-t (put-le64-t v (fx+ foff 120) blk-off 0) (fx+ foff 128) blk-meta) (fx+ foff 136) blk-body 0))
+         ((v !u8-vec) (if dup-blk
+                        (put-le64-t (put-le32-t (put-le64-t v (fx+ foff 144) blk-off 0) (fx+ foff 152) blk-meta) (fx+ foff 160) blk-body 0)
+                        v))
+         (tpos (fx+ foff flen))
+         ((v !u8-vec) (put-le32-t v tpos flen)))
+    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set v (fx+ tpos 4) 65)
+      (fx+ tpos 5) 82) (fx+ tpos 6) 82) (fx+ tpos 7) 79) (fx+ tpos 8) 87) (fx+ tpos 9) 49)))
+
+;; Test O(n) Arrow IPC File anti-DoS (duplicate/overlapping/out-of-order Blocks, slack, stream/Footer reconciliation, signed i32 footer_len).
+(def- test-file-adversarial () -> i64
+  (let* ((pay (str->u8 "01234567"))
+         (base (ac/arrow-encode-min-stream pay 0 8))
+         (sc (aw/schema (list (aw/field "x" (am/TInt 32 t) nil nil)) nil))
+         (a1 (match (aw/int-array (am/TInt 32 t) (list 1 2) nil) ((r/Ok x) x) ((r/Err _) (am/make-array (am/TNull) 0 0 (am/empty-buf) (am/empty-buf) (am/empty-buf) (vec) nil))))
+         (fl-raw (match (aw/write-file sc (list (aw/batch 2 (list a1))) (aw/default-options)) ((r/Ok s) s) ((r/Err _) "")))
+         (fl (str->u8 fl-raw))
+         (n (u8-vec-len fl))
+         (bad-pad (u8-vec-set (clone-u8 fl) 6 1))
+         (bad-tail (u8-vec-set (clone-u8 fl) (fx- n 1) 50))
+         (bad-flen (put-le32-t (clone-u8 fl) (fx- n 10) 999999))
+         (neg-flen (put-le32-t (clone-u8 fl) (fx- n 10) 2147483648))
+         ;; Valid File with EOS & without EOS
+         (f-ok (build-custom-file base t nil 136 152 8 nil nil))
+         (f-no-eos (build-custom-file base nil nil 136 152 8 nil nil))
+         ;; Trailing garbage between EOS and Footer -> -3!
+         (f-garb (build-custom-file base t t 136 152 8 nil nil))
+         ;; Duplicate Block pointing to same RecordBatch (quadratic DoS pattern) -> -3!
+         (f-dup (build-custom-file base t nil 136 152 8 t nil))
+         ;; Block with slack bytes (metaDataLength = 160 > actual 152) -> -3!
+         (f-slack (build-custom-file base t nil 136 160 0 nil nil))
+         ;; Footer Schema column name mismatch ("z" vs "b") -> -3!
+         (f-bad-sc (build-custom-file base t nil 136 152 8 nil t))
+         ;; Out-of-order Blocks on a 2-batch file from aw/write-file: swap Block[0] and Block[1] -> -3!
+         (fl2-raw (match (aw/write-file sc (list (aw/batch 2 (list a1)) (aw/batch 2 (list a1))) (aw/default-options)) ((r/Ok s) s) ((r/Err _) "")))
+         (fl2 (str->u8 fl2-raw))
+         (n2 (u8-vec-len fl2))
+         (flen2 (get-le32-t fl2 (fx- n2 10)))
+         (foff2 (fx- (fx- n2 10) flen2))
+         ;; Find the two 24-byte blocks in fl2's Footer and swap their offsets (or corrupt block 0 offset to 999999/swap with block 1)
+         ((f-ooo0 !u8-vec) (build-custom-file base t nil 136 152 8 t nil))
+         (foff-ooo (fx+ 8 296))
+         (f-ooo (put-le64-t f-ooo0 (fx+ foff-ooo 120) 200 0))
+         ;; Missing leading Schema message (overwrite Schema header_type=1 -> 3 at offset 8+8+22=38) -> -7!
+         (f-no-sc (u8-vec-set (clone-u8 f-ok) 38 3)))
+    (fx+ (check-eq "file-bad-pad" (ac/arrow-validate bad-pad 0 n 0 16 16 100 16 4096 4096) -2)
+         (fx+ (check-eq "file-bad-tail" (ac/arrow-validate bad-tail 0 n 0 16 16 100 16 4096 4096) -2)
+              (fx+ (check-eq "file-bad-flen" (ac/arrow-validate bad-flen 0 n 0 16 16 100 16 4096 4096) -3)
+                   (fx+ (check-eq "file-neg-flen" (ac/arrow-validate neg-flen 0 n 0 16 16 100 16 4096 4096) -3)
+                        (fx+ (check-eq "file-custom-ok" (ac/arrow-validate f-ok 0 (u8-vec-len f-ok) 31 16 16 100 16 4096 4096) 0)
+                             (fx+ (check-eq "file-no-eos-ok" (ac/arrow-validate f-no-eos 0 (u8-vec-len f-no-eos) 31 16 16 100 16 4096 4096) 0)
+                                  (fx+ (check-eq "file-eos-garbage" (ac/arrow-validate f-garb 0 (u8-vec-len f-garb) 0 16 16 100 16 4096 4096) -3)
+                                       (fx+ (check-eq "file-dup-block-dos" (ac/arrow-validate f-dup 0 (u8-vec-len f-dup) 0 16 16 100 16 4096 4096) -3)
+                                            (fx+ (check-eq "file-ooo-blocks" (ac/arrow-validate f-ooo 0 (u8-vec-len f-ooo) 0 16 16 100 16 4096 4096) -3)
+                                                 (fx+ (check-eq "file-slack-block" (ac/arrow-validate f-slack 0 (u8-vec-len f-slack) 0 16 16 100 16 4096 4096) -3)
+                                                      (fx+ (check-eq "file-schema-mismatch" (ac/arrow-validate f-bad-sc 0 (u8-vec-len f-bad-sc) 0 16 16 100 16 4096 4096) -3)
+                                                           (fx+ (check-eq "file-2batch-ok" (ac/arrow-validate fl2 0 n2 31 16 16 100 16 4096 4096) 0)
+                                                                (check-eq "file-missing-schema-msg" (ac/arrow-validate f-no-sc 0 (u8-vec-len f-no-sc) 0 16 16 100 16 4096 4096) -7)))))))))))))))
+
+;; Compact binary vectors written with PyArrow 21 ipc.new_file/new_stream. The late file
+;; swaps two whole blocks and adjusts their footer offsets (checked with ipc.open_file).
+;; Tensor appends ipc.write_tensor(int32[2,2]) after the empty batch, before EOS.
+(def- gold-bytes ((encoded str)) -> !u8-vec
+  (match (b64/base64-decode encoded) ((r/Ok s) (str->u8 s)) ((r/Err msg) (error msg))))
+
+;; PyArrow 21.0.0: file, 642 bytes.
+(def- gold-file () -> !u8-vec
+  (gold-bytes (cat
+    "QVJST1cxAAD/////eAAAABAAAAAAAAoADAAGAAUACAAKAAAAAAEEAAwAAAAIAAgAAAAEAAgAAAAEAAAAAQAAABQAAAAQABQACAAGAAcADAAAABAA"
+    "EAAAAAAAAQIQAAAAHAAAAAQAAAAAAAAAAQAAAHgAAAAIAAwACAAHAAgAAAAAAAABIAAAAP////+IAAAAFAAAAAAAAAAMABYABgAFAAgADAAMAAAA"
+    "AAMEABgAAAAIAAAAAAAAAAAACgAYAAwABAAIAAoAAAA8AAAAEAAAAAIAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAA"
+    "AAAAAAAAAAABAAAAAgAAAAAAAAAAAAAAAAAAAAEAAAACAAAA/////4gAAAAUAAAAAAAAAAwAFgAGAAUACAAMAAwAAAAAAwQAGAAAAAgAAAAAAAAA"
+    "AAAKABgADAAEAAgACgAAADwAAAAQAAAAAgAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAEAAAACAAAA"
+    "AAAAAAAAAAAAAAAAAQAAAAIAAAD/////AAAAABAAAAAMABQABgAIAAwAEAAMAAAAAAAEAEwAAAA8AAAABAAAAAIAAACIAAAAAAAAAJAAAAAAAAAA"
+    "CAAAAAAAAAAgAQAAAAAAAJAAAAAAAAAACAAAAAAAAAAAAAAACAAIAAAABAAIAAAABAAAAAEAAAAUAAAAEAAUAAgABgAHAAwAAAAQABAAAAAAAAEC"
+    "EAAAABwAAAAEAAAAAAAAAAEAAAB4AAAACAAMAAgABwAIAAAAAAAAASAAAAC4AAAAQVJST1cx"
+    )))
+
+;; PyArrow 21.0.0: v4, 466 bytes.
+(def- gold-v4 () -> !u8-vec
+  (gold-bytes (cat
+    "QVJST1cxAAD/////eAAAABAAAAAAAAoADAAGAAUACAAKAAAAAAEDAAwAAAAIAAgAAAAEAAgAAAAEAAAAAQAAABQAAAAQABQACAAGAAcADAAAABAA"
+    "EAAAAAAAAQIQAAAAHAAAAAQAAAAAAAAAAQAAAHgAAAAIAAwACAAHAAgAAAAAAAABIAAAAP////+IAAAAFAAAAAAAAAAMABYABgAFAAgADAAMAAAA"
+    "AAMDABgAAAAIAAAAAAAAAAAACgAYAAwABAAIAAoAAAA8AAAAEAAAAAIAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAA"
+    "AAAAAAAAAAABAAAAAgAAAAAAAAAAAAAAAAAAAAEAAAACAAAA/////wAAAAAQAAAADAAUAAYACAAMABAADAAAAAAABAA0AAAAJAAAAAQAAAABAAAA"
+    "iAAAAAAAAACQAAAAAAAAAAgAAAAAAAAAAAAAAAgACAAAAAQACAAAAAQAAAABAAAAFAAAABAAFAAIAAYABwAMAAAAEAAQAAAAAAABAhAAAAAcAAAA"
+    "BAAAAAAAAAABAAAAeAAAAAgADAAIAAcACAAAAAAAAAEgAAAAoAAAAEFSUk9XMQ=="
+    )))
+
+;; PyArrow 21.0.0: multi, 440 bytes.
+(def- gold-multi () -> !u8-vec
+  (gold-bytes (cat
+    "/////3gAAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAIAAAABAAIAAAABAAAAAEAAAAUAAAAEAAUAAgABgAHAAwAAAAQABAAAAAAAAEC"
+    "EAAAABwAAAAEAAAAAAAAAAEAAAB4AAAACAAMAAgABwAIAAAAAAAAASAAAAD/////iAAAABQAAAAAAAAADAAWAAYABQAIAAwADAAAAAADBAAYAAAA"
+    "CAAAAAAAAAAAAAoAGAAMAAQACAAKAAAAPAAAABAAAAACAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAAAAAA"
+    "AQAAAAIAAAAAAAAAAAAAAAAAAAABAAAAAgAAAP////+IAAAAFAAAAAAAAAAMABYABgAFAAgADAAMAAAAAAMEABgAAAAIAAAAAAAAAAAACgAYAAwA"
+    "BAAIAAoAAAA8AAAAEAAAAAIAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAABAAAAAgAAAAAAAAAAAAAA"
+    "AAAAAAEAAAACAAAA/////wAAAAA="
+    )))
+
+;; PyArrow 21.0.0: empty, 136 bytes.
+(def- gold-empty () -> !u8-vec
+  (gold-bytes (cat
+    "/////zAAAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAIAAAABAAIAAAABAAAAAAAAAD/////QAAAABAAAAAAAAoADgAGAAUACAAKAAAA"
+    "AAMEABAAAAAAAAoADAAAAAQACAAKAAAADAAAAAQAAAAAAAAAAAAAAAAAAAD/////AAAAAA=="
+    )))
+
+;; PyArrow 21.0.0: dict, 856 bytes.
+(def- gold-dict () -> !u8-vec
+  (gold-bytes (cat
+    "/////+AAAAAUAAAAAAAAAAAACgAMAAYABQAIAAoAAAAAAQQABAAAAGz///8EAAAAAgAAAGQAAAAEAAAAtP///wAAAQUUAAAAPAAAABwAAAAEAAAA"
+    "AAAAAAEAAABiAAAACAAQAAgABAAIAAAADAAAAAEAAAAAAAAArP///wAAAAEgAAAApP///xAAGAAIAAYABwAMABAAFAAQAAAAAAABBRQAAABAAAAA"
+    "HAAAAAQAAAAAAAAAAQAAAGEAAAAIAAgAAAAEAAgAAAAMAAAACAAMAAgABwAIAAAAAAAAASAAAAAEAAQABAAAAP////+oAAAAFAAAAAAAAAAMABQA"
+    "BgAFAAgADAAMAAAAAAIEABQAAAAYAAAAAAAAAAgACgAAAAQACAAAABAAAAAAAAoAGAAMAAQACAAKAAAATAAAABAAAAACAAAAAAAAAAAAAAADAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAAAAAAAAAAQAAAAAAAAAAIAAAAAAAAAAAAAAAEAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAACAAAA"
+    "AAAAAGFiAAAAAAAA/////7AAAAAUAAAAAAAAAAwAFAAGAAUACAAMAAwAAAAAAgQAFAAAABgAAAAAAAAACAASAAgABAAIAAAAGAAAAAEAAAAAAAAA"
+    "AAAKABgADAAEAAgACgAAAEwAAAAQAAAAAgAAAAAAAAAAAAAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwAAAAAAAAAEAAAAAAAAAACAAAA"
+    "AAAAAAAAAAABAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAgAAAAAAAABtbgAAAAAAAP////+4AAAAFAAAAAAAAAAMABYABgAFAAgADAAMAAAA"
+    "AAMEABgAAAAQAAAAAAAAAAAACgAYAAwABAAIAAoAAABcAAAAEAAAAAIAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAA"
+    "AAAAAAgAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAgAAAAAAAAAAAAAAAIAAAACAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAABAAAA"
+    "AAAAAAEAAAD/////AAAAAA=="
+    )))
+
+;; PyArrow 21.0.0: dictfile, 1186 bytes.
+(def- gold-dictfile () -> !u8-vec
+  (gold-bytes (cat
+    "QVJST1cxAAD/////4AAAABQAAAAAAAAAAAAKAAwABgAFAAgACgAAAAABBAAEAAAAbP///wQAAAACAAAAZAAAAAQAAAC0////AAABBRQAAAA8AAAA"
+    "HAAAAAQAAAAAAAAAAQAAAGIAAAAIABAACAAEAAgAAAAMAAAAAQAAAAAAAACs////AAAAASAAAACk////EAAYAAgABgAHAAwAEAAUABAAAAAAAAEF"
+    "FAAAAEAAAAAcAAAABAAAAAAAAAABAAAAYQAAAAgACAAAAAQACAAAAAwAAAAIAAwACAAHAAgAAAAAAAABIAAAAAQABAAEAAAA/////6gAAAAUAAAA"
+    "AAAAAAwAFAAGAAUACAAMAAwAAAAAAgQAFAAAABgAAAAAAAAACAAKAAAABAAIAAAAEAAAAAAACgAYAAwABAAIAAoAAABMAAAAEAAAAAIAAAAAAAAA"
+    "AAAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMAAAAAAAAABAAAAAAAAAAAgAAAAAAAAAAAAAAAQAAAAIAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AQAAAAIAAAAAAAAAYWIAAAAAAAD/////sAAAABQAAAAAAAAADAAUAAYABQAIAAwADAAAAAACBAAUAAAAGAAAAAAAAAAIABIACAAEAAgAAAAYAAAA"
+    "AQAAAAAAAAAAAAoAGAAMAAQACAAKAAAATAAAABAAAAACAAAAAAAAAAAAAAADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAAAAAAAAAAQAAAA"
+    "AAAAAAIAAAAAAAAAAAAAAAEAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAACAAAAAAAAAG1uAAAAAAAA/////7gAAAAUAAAAAAAAAAwAFgAGAAUA"
+    "CAAMAAwAAAAAAwQAGAAAABAAAAAAAAAAAAAKABgADAAEAAgACgAAAFwAAAAQAAAAAgAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAgAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAACAAAAAAAAAAAAAAAAgAAAAIAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAEAAAAAAAAAAQAAAP////8AAAAAEAAAAAwAFAAGAAgADAAQAAwAAAAAAAQAYAAAACgAAAAEAAAAAQAAAIgCAAAAAAAAwAAAAAAAAAAQAAAA"
+    "AAAAAAAAAAACAAAA8AAAAAAAAACwAAAAAAAAABgAAAAAAAAAuAEAAAAAAAC4AAAAAAAAABgAAAAAAAAAbP///wQAAAACAAAAZAAAAAQAAAC0////"
+    "AAABBRQAAAA8AAAAHAAAAAQAAAAAAAAAAQAAAGIAAAAIABAACAAEAAgAAAAMAAAAAQAAAAAAAACs////AAAAASAAAACk////EAAYAAgABgAHAAwA"
+    "EAAUABAAAAAAAAEFFAAAAEAAAAAcAAAABAAAAAAAAAABAAAAYQAAAAgACAAAAAQACAAAAAwAAAAIAAwACAAHAAgAAAAAAAABIAAAAAQABAAEAAAA"
+    "OAEAAEFSUk9XMQ=="
+    )))
+
+;; PyArrow 21.0.0: late, 738 bytes.
+(def- gold-late () -> !u8-vec
+  (gold-bytes (cat
+    "QVJST1cxAAD/////kAAAABAAAAAAAAoADAAGAAUACAAKAAAAAAEEAAQAAAC8////BAAAAAEAAAAUAAAAEAAYAAgABgAHAAwAEAAUABAAAAAAAAEF"
+    "FAAAAEAAAAAcAAAABAAAAAAAAAABAAAAYQAAAAgACAAAAAQACAAAAAwAAAAIAAwACAAHAAgAAAAAAAABIAAAAAQABAAEAAAAAAAAAP////+IAAAA"
+    "FAAAAAAAAAAMABYABgAFAAgADAAMAAAAAAMEABgAAAAIAAAAAAAAAAAACgAYAAwABAAIAAoAAAA8AAAAEAAAAAIAAAAAAAAAAAAAAAIAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAABAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAABAAAA/////6gAAAAUAAAAAAAAAAwAFAAGAAUA"
+    "CAAMAAwAAAAAAgQAFAAAABgAAAAAAAAACAAKAAAABAAIAAAAEAAAAAAACgAYAAwABAAIAAoAAABMAAAAEAAAAAIAAAAAAAAAAAAAAAMAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAMAAAAAAAAABAAAAAAAAAAAgAAAAAAAAAAAAAAAQAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAIAAAAAAAAA"
+    "YWIAAAAAAAD/////AAAAABAAAAAMABQABgAIAAwAEAAMAAAAAAAEAEgAAAAoAAAABAAAAAEAAACgAAAAAAAAAJAAAAAAAAAACAAAAAAAAAAAAAAA"
+    "AQAAADgBAAAAAAAAsAAAAAAAAAAYAAAAAAAAALz///8EAAAAAQAAABQAAAAQABgACAAGAAcADAAQABQAEAAAAAAAAQUUAAAAQAAAABwAAAAEAAAA"
+    "AAAAAAEAAABhAAAACAAIAAAABAAIAAAADAAAAAgADAAIAAcACAAAAAAAAAEgAAAABAAEAAQAAADQAAAAQVJST1cx"
+    )))
+
+;; PyArrow 21.0.0: nested, 2946 bytes.
+(def- gold-nested () -> !u8-vec
+  (gold-bytes (cat
+    "QVJST1cxAAD/////eAMAABAAAAAAAAoADAAGAAUACAAKAAAAAAEEAAwAAAAIAAgAAAAEAAgAAAAEAAAABgAAAKwCAADsAQAAWAEAALwAAABgAAAA"
+    "BAAAABT9//8AAAEaFAAAABgAAAAEAAAAAQAAABAAAAABAAAAZgAAAED9//88/f//AAABAhAAAAAYAAAABAAAAAAAAAAEAAAAaXRlbQAAAAAw/f//"
+    "AAAAARAAAABs/f//AAABGRQAAAAYAAAABAAAAAEAAAAQAAAAAQAAAGUAAACY/f//lP3//wAAAQIQAAAAGAAAAAQAAAAAAAAABAAAAGl0ZW0AAAAA"
+    "iP3//wAAAAEQAAAAxP3//wAAAQ4YAAAAJAAAAAQAAAACAAAAVAAAACwAAAABAAAAZAAAAAgADAAGAAgACAAAAAAAAQAEAAAAAgAAAAIAAAAEAAAA"
+    "DP7//wAAAQUQAAAAFAAAAAQAAAAAAAAAAQAAADEAAAA0/v//MP7//wAAAQIQAAAAFAAAAAQAAAAAAAAAAQAAADAAAAAg/v//AAAAAUAAAABc/v//"
+    "AAABFhgAAAAcAAAABAAAAAIAAABEAAAAEAAAAAEAAABjAAAAjP7//4j+//8AAAECEAAAABgAAAAEAAAAAAAAAAYAAAB2YWx1ZXMAAHz+//8AAAAB"
+    "IAAAAET///8AAAACEAAAABwAAAAEAAAAAAAAAAgAAABydW5fZW5kcwAAAACw/v//AAAAARAAAADs/v//AAABERQAAAAYAAAABAAAAAEAAAAQAAAA"
+    "AQAAAGIAAAAY////oP///wAAAA0YAAAAIAAAAAQAAAACAAAAWAAAABQAAAAHAAAAZW50cmllcwBI////RP///wAAAQIQAAAAGAAAAAQAAAAAAAAA"
+    "BQAAAHZhbHVlAAAAOP///wAAAAEgAAAAEAAUAAgAAAAHAAwAAAAQABAAAAAAAAAFEAAAABQAAAAEAAAAAAAAAAMAAABrZXkArP///6j///8AAAEM"
+    "FAAAABgAAAAEAAAAAQAAABAAAAABAAAAYQAAANT////Q////AAABDRQAAAAgAAAABAAAAAEAAAAoAAAABAAAAGl0ZW0AAAAABAAEAAQAAAAQABQA"
+    "CAAGAAcADAAAABAAEAAAAAAAAQIQAAAAHAAAAAQAAAAAAAAAAQAAAGkAAAAIAAwACAAHAAgAAAAAAAABQAAAAP////+IAwAAFAAAAAAAAAAMABYA"
+    "BgAFAAgADAAMAAAAAAMEABgAAAC4AAAAAAAAAAAACgAYAAwABAAIAAoAAAA8AgAAEAAAAAIAAAAAAAAAAAAAACIAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAMAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAIAAAAAAAAABgAAAAAAAAAAAAAAAAAAAAYAAAA"
+    "AAAAAAwAAAAAAAAAKAAAAAAAAAAAAAAAAAAAACgAAAAAAAAAAAAAAAAAAAAoAAAAAAAAAAgAAAAAAAAAMAAAAAAAAAABAAAAAAAAADgAAAAAAAAA"
+    "AAAAAAAAAAA4AAAAAAAAAAQAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAgAAAAAAAABIAAAAAAAAAAAAAAAAAAAASAAAAAAAAAAEAAAA"
+    "AAAAAFAAAAAAAAAAAgAAAAAAAABYAAAAAAAAAAgAAAAAAAAAYAAAAAAAAAAAAAAAAAAAAGAAAAAAAAAACAAAAAAAAABoAAAAAAAAAAAAAAAAAAAA"
+    "aAAAAAAAAAAIAAAAAAAAAHAAAAAAAAAAAgAAAAAAAAB4AAAAAAAAAAAAAAAAAAAAeAAAAAAAAAAIAAAAAAAAAIAAAAAAAAAACAAAAAAAAACIAAAA"
+    "AAAAAAAAAAAAAAAAiAAAAAAAAAAEAAAAAAAAAJAAAAAAAAAAAAAAAAAAAACQAAAAAAAAABAAAAAAAAAAoAAAAAAAAAAQAAAAAAAAALAAAAAAAAAA"
+    "AAAAAAAAAACwAAAAAAAAAAQAAAAAAAAAAAAAABEAAAACAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAACAAAA"
+    "AAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAEAAAAAAAAA"
+    "AAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAA"
+    "AAAAAAIAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAAAAAABAAAAAAAAAAAAAAABAAAA"
+    "AQAAAAAAAAAAAAAAAQAAAGsAAAAAAAAAAgAAAAAAAAACAAAAAAAAAAUAAAAAAAAAAgQAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAIAAABhYgAA"
+    "AAAAAAAAAAABAAAAAQAAAAEAAAABAAIAAAAAAAAAAAAAAAAAAQAAAAAAAAABAAAAAAAAAAEAAAAAAAAAAQACAAAAAAD/////AAAAABAAAAAMABQA"
+    "BgAIAAwAEAAMAAAAAAAEADQAAAAkAAAABAAAAAEAAACIAwAAAAAAAJADAAAAAAAAuAAAAAAAAAAAAAAACAAIAAAABAAIAAAABAAAAAYAAACsAgAA"
+    "7AEAAFgBAAC8AAAAYAAAAAQAAAAU/f//AAABGhQAAAAYAAAABAAAAAEAAAAQAAAAAQAAAGYAAABA/f//PP3//wAAAQIQAAAAGAAAAAQAAAAAAAAA"
+    "BAAAAGl0ZW0AAAAAMP3//wAAAAEQAAAAbP3//wAAARkUAAAAGAAAAAQAAAABAAAAEAAAAAEAAABlAAAAmP3//5T9//8AAAECEAAAABgAAAAEAAAA"
+    "AAAAAAQAAABpdGVtAAAAAIj9//8AAAABEAAAAMT9//8AAAEOGAAAACQAAAAEAAAAAgAAAFQAAAAsAAAAAQAAAGQAAAAIAAwABgAIAAgAAAAAAAEA"
+    "BAAAAAIAAAACAAAABAAAAAz+//8AAAEFEAAAABQAAAAEAAAAAAAAAAEAAAAxAAAANP7//zD+//8AAAECEAAAABQAAAAEAAAAAAAAAAEAAAAwAAAA"
+    "IP7//wAAAAFAAAAAXP7//wAAARYYAAAAHAAAAAQAAAACAAAARAAAABAAAAABAAAAYwAAAIz+//+I/v//AAABAhAAAAAYAAAABAAAAAAAAAAGAAAA"
+    "dmFsdWVzAAB8/v//AAAAASAAAABE////AAAAAhAAAAAcAAAABAAAAAAAAAAIAAAAcnVuX2VuZHMAAAAAsP7//wAAAAEQAAAA7P7//wAAAREUAAAA"
+    "GAAAAAQAAAABAAAAEAAAAAEAAABiAAAAGP///6D///8AAAANGAAAACAAAAAEAAAAAgAAAFgAAAAUAAAABwAAAGVudHJpZXMASP///0T///8AAAEC"
+    "EAAAABgAAAAEAAAAAAAAAAUAAAB2YWx1ZQAAADj///8AAAABIAAAABAAFAAIAAAABwAMAAAAEAAQAAAAAAAABRAAAAAUAAAABAAAAAAAAAADAAAA"
+    "a2V5AKz///+o////AAABDBQAAAAYAAAABAAAAAEAAAAQAAAAAQAAAGEAAADU////0P///wAAAQ0UAAAAIAAAAAQAAAABAAAAKAAAAAQAAABpdGVt"
+    "AAAAAAQABAAEAAAAEAAUAAgABgAHAAwAAAAQABAAAAAAAAECEAAAABwAAAAEAAAAAAAAAAEAAABpAAAACAAMAAgABwAIAAAAAAAAAUAAAACgAwAA"
+    "QVJST1cx"
+    )))
+
+;; PyArrow 21.0.0: views, 536 bytes.
+(def- gold-views () -> !u8-vec
+  (gold-bytes (cat
+    "/////5gAAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAIAAAABAAIAAAABAAAAAIAAAA8AAAABAAAANz///8AAAEXEAAAABQAAAAEAAAA"
+    "AAAAAAEAAABiAAAAzP///xAAFAAIAAYABwAMAAAAEAAQAAAAAAABGBAAAAAYAAAABAAAAAAAAAABAAAAcwAAAAQABAAEAAAAAAAAAP/////4AAAA"
+    "FAAAAAAAAAAMABYABgAFAAgADAAMAAAAAAMEABwAAABwAAAAAAAAAAAADgAcABAABAAIAAAADAAOAAAAmAAAACwAAAAQAAAAAgAAAAAAAAAAAAAA"
+    "AgAAAAEAAAAAAAAAAQAAAAAAAAAAAAAABgAAAAAAAAAAAAAAAQAAAAAAAAAIAAAAAAAAACAAAAAAAAAAKAAAAAAAAAATAAAAAAAAAEAAAAAAAAAA"
+    "AAAAAAAAAABAAAAAAAAAACAAAAAAAAAAYAAAAAAAAAAQAAAAAAAAAAAAAAACAAAAAgAAAAAAAAABAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAABAAAA"
+    "AAAAABMAAAB0aGlzAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAdGhpcyBpcyBhIGxvbmcgdmlldwAAAAAAEAAAADAxMjMAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAwMTIzNDU2Nzg5YWJjZGVm/////wAAAAA="
+    )))
+
+;; PyArrow 21.0.0: scalar, 1458 bytes.
+(def- gold-scalar () -> !u8-vec
+  (gold-bytes (cat
+    "QVJST1cxAAD/////qAEAABAAAAAAAAoADgAGAAUACAAKAAAAAAEEABAAAAAAAAoADAAAAAQACAAKAAAANAAAAAQAAAABAAAADAAAAAgADAAEAAgA"
+    "CAAAABAAAAAEAAAAAwAAAHZhbAABAAAAawAAAAYAAAAYAQAA0AAAAKAAAABoAAAAMAAAAAQAAAAQ////AAABAxAAAAAUAAAABAAAAAAAAAABAAAA"
+    "ZgAAAHL///8AAAIAOP///wAAAQoQAAAAFAAAAAQAAAAAAAAAAQAAAGUAAADM////AAACAAQAAAADAAAAVVRDAGz///8AAAEJEAAAABwAAAAEAAAA"
+    "AAAAAAEAAABkAAAACAAMAAYACAAIAAAAAAACAEAAAACg////AAABCRAAAAAYAAAABAAAAAAAAAABAAAAYwAGAAgABgAGAAAAAAAAAMz///8AAAEH"
+    "EAAAABwAAAAEAAAAAAAAAAEAAABiAAoADAAEAAAACAAKAAAATAAAAAABAAAQABQACAAGAAcADAAAABAAEAAAAAAAAQcQAAAAGAAAAAQAAAAAAAAA"
+    "AQAAAGEABgAIAAQABgAAACYAAAD/////eAEAABQAAAAAAAAADAAWAAYABQAIAAwADAAAAAADBAAYAAAAmAAAAAAAAAAAAAoAGAAMAAQACAAKAAAA"
+    "3AAAABAAAAACAAAAAAAAAAAAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAIAAAAAAAAABAAAAA"
+    "AAAAAGAAAAAAAAAAAAAAAAAAAABgAAAAAAAAAAgAAAAAAAAAaAAAAAAAAAAAAAAAAAAAAGgAAAAAAAAAEAAAAAAAAAB4AAAAAAAAAAAAAAAAAAAA"
+    "eAAAAAAAAAAQAAAAAAAAAIgAAAAAAAAAAAAAAAAAAACIAAAAAAAAABAAAAAAAAAAAAAAAAYAAAACAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAA"
+    "AAAAAAIAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAA"
+    "AgAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAA"
+    "AgAAAAEAAAAAAAAAAgAAAAAAAAABAAAAAAAAAAIAAAAAAAAAAAAAAAAA8D8AAAAAAAAAQP////8AAAAAEAAAAAwAFAAGAAgADAAQAAwAAAAAAAQA"
+    "OAAAACQAAAAEAAAAAQAAALgBAAAAAAAAgAEAAAAAAACYAAAAAAAAAAAAAAAAAAoADAAAAAQACAAKAAAANAAAAAQAAAABAAAADAAAAAgADAAEAAgA"
+    "CAAAABAAAAAEAAAAAwAAAHZhbAABAAAAawAAAAYAAAAYAQAA0AAAAKAAAABoAAAAMAAAAAQAAAAQ////AAABAxAAAAAUAAAABAAAAAAAAAABAAAA"
+    "ZgAAAHL///8AAAIAOP///wAAAQoQAAAAFAAAAAQAAAAAAAAAAQAAAGUAAADM////AAACAAQAAAADAAAAVVRDAGz///8AAAEJEAAAABwAAAAEAAAA"
+    "AAAAAAEAAABkAAAACAAMAAYACAAIAAAAAAACAEAAAACg////AAABCRAAAAAYAAAABAAAAAAAAAABAAAAYwAGAAgABgAGAAAAAAAAAMz///8AAAEH"
+    "EAAAABwAAAAEAAAAAAAAAAEAAABiAAoADAAEAAAACAAKAAAATAAAAAABAAAQABQACAAGAAcADAAAABAAEAAAAAAAAQcQAAAAGAAAAAQAAAAAAAAA"
+    "AQAAAGEABgAIAAQABgAAACYAAADQAQAAQVJST1cx"
+    )))
+
+;; PyArrow 21.0.0: tensor, 408 bytes.
+(def- gold-tensor () -> !u8-vec
+  (gold-bytes (cat
+    "/////zAAAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAIAAAABAAIAAAABAAAAAAAAAD/////QAAAABAAAAAAAAoADgAGAAUACAAKAAAA"
+    "AAMEABAAAAAAAAoADAAAAAQACAAKAAAADAAAAAQAAAAAAAAAAAAAAAAAAAD/////+AAAABQAAAAAAAAADAAaAAYABQAIAAwADAAAAAAEBAAgAAAA"
+    "EAAAAAAAAAAAAAAAAAAOACgABwAIAAwAEAAUAA4AAAAAAAACkAAAADQAAAAYAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAACAAAACAAAAAAAAAAEAAAA"
+    "AAAAAAAAAAACAAAAMAAAAAwAAAAIABAACAAEAAgAAAAMAAAAAgAAAAAAAAAAAAAAAAAAAAgAFAAIAAQACAAAABAAAAACAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAgADAAIAAcACAAAAAAAAAEgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAIAAAADAAAABAAAAP////8AAAAA"
+    )))
+
+;; PyArrow 21.0.0: delta, 872 bytes.
+(def- gold-delta () -> !u8-vec
+  (gold-bytes (cat
+    "/////5AAAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAEAAAAvP///wQAAAABAAAAFAAAABAAGAAIAAYABwAMABAAFAAQAAAAAAABBRQAAABAAAAA"
+    "HAAAAAQAAAAAAAAAAQAAAGEAAAAIAAgAAAAEAAgAAAAMAAAACAAMAAgABwAIAAAAAAAAASAAAAAEAAQABAAAAAAAAAD/////qAAAABQAAAAAAAAA"
+    "DAAUAAYABQAIAAwADAAAAAACBAAUAAAAGAAAAAAAAAAIAAoAAAAEAAgAAAAQAAAAAAAKABgADAAEAAgACgAAAEwAAAAQAAAAAgAAAAAAAAAAAAAA"
+    "AwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwAAAAAAAAAEAAAAAAAAAACAAAAAAAAAAAAAAABAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAABAAAA"
+    "AgAAAAAAAABhYgAAAAAAAP////+IAAAAFAAAAAAAAAAMABYABgAFAAgADAAMAAAAAAMEABgAAAAIAAAAAAAAAAAACgAYAAwABAAIAAoAAAA8AAAA"
+    "EAAAAAIAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAABAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAABAAAA"
+    "/////7AAAAAUAAAAAAAAAAwAFgAGAAUACAAMAAwAAAAAAgQAGAAAABAAAAAAAAAAAAAKAA4AAAAIAAcACgAAAAAAAAEQAAAAAAAKABgADAAEAAgA"
+    "CgAAAEwAAAAQAAAAAQAAAAAAAAAAAAAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAACAAAAAAAAAABAAAAAAAAAAAAAAABAAAA"
+    "AQAAAAAAAAAAAAAAAAAAAAAAAAABAAAAYwAAAAAAAAD/////iAAAABQAAAAAAAAADAAWAAYABQAIAAwADAAAAAADBAAYAAAAEAAAAAAAAAAAAAoA"
+    "GAAMAAQACAAKAAAAPAAAABAAAAADAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAAAAAAAAAAAAAAAAQAAAAMAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAQAAAAIAAAAAAAAA/////wAAAAA="
+    )))
+
+
+;; PyArrow 21.0.0: BinaryView before Int32. The last field must not reset variadic mode.
+(def- gold-mixed () -> !u8-vec
+  (gold-bytes (cat
+    "/////6gAAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAIAAAABAAIAAAABAAAAAIAAABMAAAABAAAAMz///8AAAECEAAAABwAAAAEAAAA"
+    "AAAAAAEAAABiAAAACAAMAAgABwAIAAAAAAAAASAAAAAQABQACAAGAAcADAAAABAAEAAAAAAAARcQAAAAGAAAAAQAAAAAAAAAAQAAAGEAAAAEAAQA"
+    "BAAAAAAAAAD/////4AAAABQAAAAAAAAADAAWAAYABQAIAAwADAAAAAADBAAcAAAAeAAAAAAAAAAAAA4AHAAQAAQACAAAAAwADgAAAIAAAAAkAAAA"
+    "EAAAAAIAAAAAAAAAAAAAAAEAAAABAAAAAAAAAAAAAAAFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAgAAAAAAAAAFAAAAAAAAAA"
+    "cAAAAAAAAAAAAAAAAAAAAHAAAAAAAAAACAAAAAAAAAAAAAAAAgAAAAIAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAKAAAAHZ2dnYAAAAA"
+    "AAAAACgAAAB2dnZ2AAAAACgAAAB2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2dnZ2"
+    "dnZ2dnZ2dnZ2dnZ2dnZ2dgEAAAACAAAA/////wAAAAA=")))
+
+;; PyArrow 21.0.0: Two Null batches, isolating the node budget from the buffer cap.
+(def- gold-nulls () -> !u8-vec
+  (gold-bytes (cat
+    "/////3AAAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAIAAAABAAIAAAABAAAAAEAAAAUAAAAEAAUAAgABgAHAAwAAAAQABAAAAAAAAEB"
+    "EAAAABgAAAAEAAAAAAAAAAEAAABhAAAABAAEAAQAAAAAAAAA/////1gAAAAUAAAAAAAAAAAACgAOAAYABQAIAAoAAAAAAwQAEAAAAAAACgAUAAwA"
+    "BAAIAAoAAAAUAAAADAAAAAIAAAAAAAAAAAAAAAEAAAACAAAAAAAAAAIAAAAAAAAA/////1gAAAAUAAAAAAAAAAAACgAOAAYABQAIAAoAAAAAAwQA"
+    "EAAAAAAACgAUAAwABAAIAAoAAAAUAAAADAAAAAIAAAAAAAAAAAAAAAEAAAACAAAAAAAAAAIAAAAAAAAA/////wAAAAA=")))
+
+;; Swap Footer dictionary assignments while retaining field names and the exact same ID set.
+(def- swapped-ids () -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (gold-dictfile) 996 8) 1000 96) 1036 97) 1128 98))
+
+;; Check both the wire result and cumulative counters on a complete message sequence.
+(def- gold-ok ((name str) (v &u8-vec) (rows i64) (batches i64) (dicts i64)) -> i64
+  (let* ((n (u8-vec-len v)) (m (ac/arrow-validate-into v 0 n 0 64 64 128 128 65536 65536 (ac/arrow-meta-new))))
+    (fx+ (check-eq name (ac/arrow-meta-rc m) 0)
+         (fx+ (check-eq name (i64-vec-ref m 9) n)
+              (fx+ (check-eq name (i64-vec-ref m 7) rows)
+                   (fx+ (check-eq name (i64-vec-ref m 5) batches) (check-eq name (i64-vec-ref m 6) dicts)))))))
+
+;; Reuse the exact same corpus for deterministic tests and seeded adversarial mutations.
+(def- gold-rc ((v &u8-vec)) -> i64
+  (ac/arrow-validate v 0 (u8-vec-len v) 0 64 64 128 128 65536 65536))
+
+;; PyArrow 21 V4 stream: REE, sparse union, FixedSizeList(2), Struct and LargeBinary.
+(def- gold-r4 () -> !u8-vec (gold-bytes (cat
+    "/////3ACAAAQAAAAAAAKAAwABgAFAAgACgAAAAABAwAEAAAA4P7//wQAAAAFAAAAiAEAAOgAAACEAAAALAAAAAQAAABc/v//AAABExAAAAAUAAAA"
+    "BAAAAAAAAAABAAAAZQAAAIT+//+A/v//AAABDRQAAAAYAAAABAAAAAEAAAAQAAAAAQAAAGQAAACs/v//qP7//wAAAQIQAAAAFAAAAAQAAAAAAAAA"
+    "AQAAAHgAAABQ/v//AAAAAUAAAADU/v//AAABEBQAAAAcAAAABAAAAAEAAAAYAAAAAQAAAGMABgAIAAQABgAAAAIAAAAE////AAABAhAAAAAYAAAA"
+    "BAAAAAAAAAAEAAAAaXRlbQAAAACw/v//AAAAAQgAAAA0////AAABDhgAAAAkAAAABAAAAAIAAABYAAAAKAAAAAEAAABiAAAACAAIAAAABAAIAAAA"
+    "BAAAAAIAAAAAAAAAAQAAAHj///8AAAECEAAAABQAAAAEAAAAAAAAAAEAAAAxAAAAIP///wAAAAEgAAAApP///wAAAQIQAAAAFAAAAAQAAAAAAAAA"
+    "AQAAADAAAABM////AAAAAQgAAADQ////AAABFhgAAAAgAAAABAAAAAIAAABoAAAAJAAAAAEAAABhAAAABAAEAAQAAAAQABQACAAGAAcADAAAABAA"
+    "EAAAAAAAAQIQAAAAGAAAAAQAAAAAAAAABgAAAHZhbHVlcwAAvP///wAAAAEgAAAAEAAUAAgAAAAHAAwAAAAQABAAAAAAAAACEAAAACQAAAAEAAAA"
+    "AAAAAAgAAABydW5fZW5kcwAAAAAIAAwACAAHAAgAAAAAAAABEAAAAAAAAAD/////SAIAABQAAAAAAAAADAAWAAYABQAIAAwADAAAAAADAwAYAAAA"
+    "eAAAAAAAAAAAAAoAGAAMAAQACAAKAAAAXAEAABAAAAADAAAAAAAAAAAAAAAUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAQAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAACAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAADAAAAAAAAABgAAAAAAAAA"
+    "AAAAAAAAAAAYAAAAAAAAAAMAAAAAAAAAIAAAAAAAAAAAAAAAAAAAACAAAAAAAAAADAAAAAAAAAAwAAAAAAAAAAAAAAAAAAAAMAAAAAAAAAAAAAAA"
+    "AAAAADAAAAAAAAAABgAAAAAAAAA4AAAAAAAAAAAAAAAAAAAAOAAAAAAAAAAAAAAAAAAAADgAAAAAAAAAGAAAAAAAAABQAAAAAAAAAAAAAAAAAAAA"
+    "UAAAAAAAAAAgAAAAAAAAAHAAAAAAAAAAAwAAAAAAAAAAAAAACwAAAAMAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAA"
+    "AAAAAAMAAAAAAAAAAAAAAAAAAAADAAAAAAAAAAAAAAAAAAAAAwAAAAAAAAAAAAAAAAAAAAMAAAAAAAAAAAAAAAAAAAAGAAAAAAAAAAAAAAAAAAAA"
+    "AwAAAAAAAAAAAAAAAAAAAAMAAAAAAAAAAAAAAAAAAAADAAAAAAAAAAAAAAAAAAAAAQADAAAAAAABAAAAAgAAAAABAAAAAAAAAQIDAAAAAAADAAAA"
+    "AgAAAAEAAAAAAAAAAQIDBAUGAAABAAAAAAAAAAIAAAAAAAAAAwAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAgAAAAAAAAADAAAAAAAAAGFiYwAAAAAA"
+    "/////wAAAAA=")))
+
+;; Ordered dictionary file closed without writing a batch.
+(def- gold-empty-dict () -> !u8-vec (gold-bytes (cat
+    "QVJST1cxAAD/////oAAAABAAAAAAAAoADAAGAAUACAAKAAAAAAEEAAwAAAAIAAgAAAAEAAgAAAAEAAAAAQAAABQAAAAQABgACAAGAAcADAAQABQA"
+    "EAAAAAAAAQIUAAAAQAAAABwAAAAEAAAAAAAAAAEAAABhAAoADAAAAAgABwAKAAAAAAAAAQQAAAD0////AAAAAQgAAAAIAAwACAAHAAgAAAAAAAAB"
+    "CAAAAAAAAAD/////AAAAABAAAAAMABQABgAIAAwAEAAMAAAAAAAEABwAAAAMAAAABAAAAAAAAAAAAAAACAAIAAAABAAIAAAABAAAAAEAAAAUAAAA"
+    "EAAYAAgABgAHAAwAEAAUABAAAAAAAAECFAAAAEAAAAAcAAAABAAAAAAAAAABAAAAYQAKAAwAAAAIAAcACgAAAAAAAAEEAAAA9P///wAAAAEIAAAA"
+    "CAAMAAgABwAIAAAAAAAAAQgAAACsAAAAQVJST1cx")))
+
+;; Schema-only streams: remap the second ID to zero without changing either field name.
+(def- gold-shared () -> !u8-vec (u8-vec-set (gold-bytes (cat
+    "//////gAAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAIAAAABAAIAAAABAAAAAIAAABwAAAABAAAAKj///8AAAECFAAAAEAAAAAcAAAA"
+    "BAAAAAAAAAABAAAAYgAKABQADAAIAAcACgAAAAAAAAEMAAAAAQAAAAAAAACU////AAAAAQgAAACg////AAAAAQgAAAAQABgACAAGAAcADAAQABQA"
+    "EAAAAAAAAQIUAAAAQAAAABwAAAAEAAAAAAAAAAEAAABhAAoADAAAAAgABwAKAAAAAAAAAQQAAAD0////AAAAAQgAAAAIAAwACAAHAAgAAAAAAAAB"
+    "CAAAAP////8AAAAA")) 120 0))
+
+;; The same remapping with List<Int8> dictionary values.
+(def- gold-shared-list () -> !u8-vec (u8-vec-set (gold-bytes (cat
+    "/////2gBAAAUAAAAAAAAAAAACgAMAAYABQAIAAoAAAAAAQQADAAAAAgACAAAAAQACAAAAAQAAAACAAAAnAAAAAQAAAB8////AAABDBgAAABEAAAA"
+    "IAAAAAQAAAABAAAAOAAAAAEAAABiAAoAFAAMAAgABwAKAAAAAAAAAQwAAAABAAAAAAAAACz///8AAAABCAAAAHT///9w////AAABAhAAAAAYAAAA"
+    "BAAAAAAAAAAEAAAAaXRlbQAAAABg////AAAAAQgAAAAQABgACAAGAAcADAAQABQAEAAAAAAAAQwYAAAAQAAAACAAAAAEAAAAAQAAAEQAAAABAAAA"
+    "YQAKAAwAAAAIAAcACgAAAAAAAAEEAAAAuP///wAAAAEIAAAABAAEAAQAAAAQABQACAAGAAcADAAAABAAEAAAAAAAAQIQAAAAIAAAAAQAAAAAAAAA"
+    "BAAAAGl0ZW0AAAAACAAMAAgABwAIAAAAAAAAAQgAAAD/////AAAAAA==")) 128 0))
+
+;; PyArrow 27 standalone V5 REE with signed Int16 ends and nullable Int8 values.
+(def- gold-ree () -> !u8-vec (gold-bytes (cat
+    "//////AAAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAIAAAABAAIAAAABAAAAAEAAAAEAAAA0P///wAAARYYAAAAIAAAAAQAAAACAAAA"
+    "aAAAACQAAAABAAAAYQAAAAQABAAEAAAAEAAUAAgABgAHAAwAAAAQABAAAAAAAAECEAAAABgAAAAEAAAAAAAAAAYAAAB2YWx1ZXMAALz///8AAAAB"
+    "CAAAABAAFAAIAAAABwAMAAAAEAAQAAAAAAAAAhAAAAAkAAAABAAAAAAAAAAIAAAAcnVuX2VuZHMAAAAACAAMAAgABwAIAAAAAAAAARAAAAD/////"
+    "yAAAABQAAAAAAAAADAAWAAYABQAIAAwADAAAAAADBAAYAAAAEAAAAAAAAAAAAAoAGAAMAAQACAAKAAAAXAAAABAAAAADAAAAAAAAAAAAAAAEAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAACAAAAAAAAAACAAAAAAAAAAAAAAADAAAAAwAAAAAAAAAAAAAA"
+    "AAAAAAIAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAQADAAAAAAABAgAAAAAAAP////8AAAAA")))
+
+;; Null owns no buffers. The next Int64 column has an empty validity slot.
+(def- gold-null-first () -> !u8-vec (gold-bytes (cat
+    "/////6gAAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAIAAAABAAIAAAABAAAAAIAAABMAAAABAAAAMz///8AAAECEAAAABwAAAAEAAAA"
+    "AAAAAAEAAABiAAAACAAMAAgABwAIAAAAAAAAAUAAAAAQABQACAAGAAcADAAAABAAEAAAAAAAAQEQAAAAGAAAAAQAAAAAAAAAAQAAAGEAAAAEAAQA"
+    "BAAAAAAAAAD/////mAAAABQAAAAAAAAADAAWAAYABQAIAAwADAAAAAADBAAYAAAAGAAAAAAAAAAAAAoAGAAMAAQACAAKAAAAPAAAABAAAAADAAAA"
+    "AAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGAAAAAAAAAAAAAAAAgAAAAMAAAAAAAAAAwAAAAAAAAADAAAAAAAAAAAAAAAAAAAA"
+    "AQAAAAAAAAACAAAAAAAAAAMAAAAAAAAA/////wAAAAA=")))
+
+;; PyArrow 27 ZSTD: Int32[3], data length at 264 and prefix at 296.
+(def- gold-zstd () -> !u8-vec (gold-bytes (cat
+    "/////3gAAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAIAAAABAAIAAAABAAAAAEAAAAUAAAAEAAUAAgABgAHAAwAAAAQABAAAAAAAAEC"
+    "EAAAABwAAAAEAAAAAAAAAAEAAABhAAAACAAMAAgABwAIAAAAAAAAASAAAAD/////oAAAABQAAAAAAAAADAAYAAYABQAIAAwADAAAAAADBAAcAAAA"
+    "IAAAAAAAAAAAAAAADAAeABAABAAIAAwADAAAAFAAAAAkAAAAGAAAAAMAAAAAAAAAAAAAAAAABgAIAAcABgAAAAAAAAECAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAHQAAAAAAAAAAAAAAAQAAAAMAAAAAAAAAAAAAAAAAAAAMAAAAAAAAACi1L/0gDGEAAAEAAAACAAAAAwAAAAAAAP////8AAAAA")))
+
+;; PyArrow 27 fixed-width arrays with all values null, but full physical data buffers.
+(def- gold-widths () -> !u8-vec (gold-bytes (cat
+    "/////3gBAAAQAAAAAAAKAAwABgAFAAgACgAAAAABBAAMAAAACAAIAAAABAAIAAAABAAAAAcAAAAcAQAA4AAAALQAAACIAAAAXAAAADQAAAAEAAAA"
+    "EP///wAAAQ8QAAAAGAAAAAQAAAAAAAAAAQAAAGcABgAIAAQABgAAAAUAAAA8////AAABCBAAAAAUAAAABAAAAAAAAAABAAAAZgAAALT///9g////"
+    "AAABCBAAAAAUAAAABAAAAAAAAAABAAAAZQAAAFL///8AAAAAiP///wAAAQMQAAAAGAAAAAQAAAAAAAAAAQAAAGQAAAAEAAQABAAAALD///8AAAEL"
+    "EAAAABQAAAAEAAAAAAAAAAEAAABjAAAAov///wAAAgDY////AAABEhAAAAAUAAAABAAAAAAAAAABAAAAYgAAAMr///8AAAIAEAAUAAgABgAHAAwA"
+    "AAAQABAAAAAAAAEKEAAAABgAAAAEAAAAAAAAAAEAAABhAAYACAAGAAYAAAAAAAIA/////6gBAAAUAAAAAAAAAAwAFgAGAAUACAAMAAwAAAAAAwQA"
+    "GAAAAKgAAAAAAAAAAAAKABgADAAEAAgACgAAAPwAAAAQAAAAAgAAAAAAAAAAAAAADgAAAAAAAAAAAAAAAQAAAAAAAAAIAAAAAAAAABAAAAAAAAAA"
+    "GAAAAAAAAAABAAAAAAAAACAAAAAAAAAAEAAAAAAAAAAwAAAAAAAAAAEAAAAAAAAAOAAAAAAAAAAgAAAAAAAAAFgAAAAAAAAAAQAAAAAAAABgAAAA"
+    "AAAAAAQAAAAAAAAAaAAAAAAAAAABAAAAAAAAAHAAAAAAAAAACAAAAAAAAAB4AAAAAAAAAAEAAAAAAAAAgAAAAAAAAAAQAAAAAAAAAJAAAAAAAAAA"
+    "AQAAAAAAAACYAAAAAAAAAAoAAAAAAAAAAAAAAAcAAAACAAAAAAAAAAIAAAAAAAAAAgAAAAAAAAACAAAAAAAAAAIAAAAAAAAAAgAAAAAAAAACAAAA"
+    "AAAAAAIAAAAAAAAAAgAAAAAAAAACAAAAAAAAAAIAAAAAAAAAAgAAAAAAAAACAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/////wAAAAA=")))
+
+;; Two nested dictionary<Struct<x:Int8,y:Int16>> references remapped to ID zero.
+(def- gold-aliases () -> !u8-vec (u8-vec-set (gold-bytes (cat
+    "/////9gBAAAUAAAAAAAAAAAACgAMAAYABQAIAAoAAAAAAQQABAAAANz+//8EAAAAAQAAAAQAAACc/v//AAABDRgAAAAcAAAABAAAAAIAAADQAAAA"
+    "EAAAAAEAAAB6AAAA+P7//1T///8AAAENHAAAAEQAAAAkAAAABAAAAAIAAABkAAAANAAAAAEAAABiAAAACAAQAAgABAAIAAAADAAAAAEAAAAAAAAA"
+    "3P7//wAAAAEIAAAATP///xz///8AAAECEAAAABQAAAAEAAAAAAAAAAEAAAB5AAAADP///wAAAAEQAAAASP///wAAAQIQAAAAFAAAAAQAAAAAAAAA"
+    "AQAAAHgAAAA4////AAAAAQgAAAAQABgACAAGAAcADAAQABQAEAAAAAAAAQ0cAAAAQAAAACQAAAAEAAAAAgAAAHAAAAAwAAAAAQAAAGEAAAAIAAgA"
+    "AAAEAAgAAAAEAAAAkP///wAAAAEIAAAABAAEAAQAAADU////AAABAhAAAAAUAAAABAAAAAAAAAABAAAAeQAAAMT///8AAAABEAAAABAAFAAIAAYA"
+    "BwAMAAAAEAAQAAAAAAABAhAAAAAcAAAABAAAAAAAAAABAAAAeAAAAAgADAAIAAcACAAAAAAAAAEIAAAA/////wAAAAA=")) 160 0))
+
+;; Raise the row cap so representability is the only failing precondition.
+(def- ree-length ((bits i64) (lo i64) (hi i64)) -> i64
+  (let ((v (put-le64-t (put-le64-t (u8-vec-set (u8-vec-set (gold-ree) 244 bits) 360 (if (fx= bits 64) 16 8)) 320 lo hi) 408 lo hi)))
+    (ac/arrow-validate v 0 480 0 64 64 1152921504606846975 128 65536 65536)))
+
+;; Remove the late dictionary and its footer entry, retaining a reconciled batch and EOS.
+(def- missing-file-base () -> !u8-vec
+  (let ((v (gold-late)))
+    (u8-vec-set (clone-into v 512 (slice-u8 v 0 538) 312 226) 388 0)))
+
+;; End the two-dictionary file just before its batch, with one or both bases present.
+(def- no-batch-file ((partial bool)) -> !u8-vec
+  (let* ((v (gold-dictfile)) (end (if partial 440 648))
+         ((out !u8-vec) (clone-into v 856 (slice-u8 v 0 (fx+ end 330)) end 330)))
+    (u8-vec-set (u8-vec-set out (fx+ end 44) 0) (fx+ end 76) (if partial 1 2))))
+
+;; Preserve EOS after reducing the body to just the eight-byte decoded-size prefix.
+(def- prefix-only ((codec i64)) -> !u8-vec
+  (let* ((z (gold-zstd)) ((v !u8-vec) (clone-into z 328 (slice-u8 z 0 312) 304 8)))
+    (put-le64-t (u8-vec-set (u8-vec-set (u8-vec-set v 235 codec) 168 8) 264 8) 296 12 0)))
+
+;; Insert a third Buffer before the nodes. Empty Utf8 has no offset minimum, but
+;; its second buffer is still subject to compressed framing, even at zero rows.
+(def- empty-utf8-frame ((size i64)) -> !u8-vec
+  (let* ((z (gold-zstd)) ((a !u8-vec) (clone-into z 0 (u8-vec-make 352 0) 0 272))
+         ((b !u8-vec) (clone-into z 272 a 288 64))
+         ((c !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b 83 5) 132 176) 196 96)))
+    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set c 208 0) 236 3) 264 size) 272 32) 296 0)))
+
+;; Plain Bool[8] with a single null. Both the validity and data bitmap need one byte.
+(def- bool-eight ((size i64)) -> !u8-vec
+  (let* (((a !u8-vec) (u8-vec-set (u8-vec-set (gold-zstd) 83 6) 190 0))
+         ((b !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set a 208 8) 280 8) 288 1)))
+    (u8-vec-set (u8-vec-set (u8-vec-set b 248 1) 256 8) 264 size)))
+
+;; Set both the logical and node lengths, leaving no runs and no values.
+(def- zero-runs ((rows i64)) -> !u8-vec
+  (let (((a !u8-vec) (u8-vec-set (u8-vec-set (gold-ree) 320 rows) 408 rows)))
+    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set a 424 0) 440 0) 360 0) 392 0)))
+
+;; Replace the optional run_ends name with a valid empty DictionaryEncoding table.
+(def- encoded-ends () -> !u8-vec
+  (let ((a (u8-vec-set (u8-vec-set (gold-ree) 176 0) 184 8)))
+    (put-le32-t (put-le32-t (put-le32-t (slice-u8 a 0 248) 196 20) 212 262148) 216 4)))
+
+;; Share a signed Int16 leaf across the implicit-code union's child entries.
+(def- union-entries ((v !u8-vec) (p i64) (n i64)) -> !u8-vec
+  (if (fx= n 0) v (union-entries (put-le32-t v p (fx- 784 p)) (fx+ p 4) (fx- n 1))))
+
+;; Reuse the empty type table at 104 with no typeIds. Move the child vector to 248.
+(def- implicit-union ((n i64)) -> i64
+  (let* ((src (gold-ree)) ((a !u8-vec) (clone-into src 0 (u8-vec-make 848 0) 0 248))
+         ((b !u8-vec) (clone-into src 172 a 768 76))
+         ((c !u8-vec) (put-le32-t (u8-vec-set (u8-vec-set b 67 14) 76 172) 4 840))
+         (v (union-entries (put-le32-t c 248 n) 252 n)))
+    (ac/arrow-validate v 0 848 0 64 512 128 512 65536 65536)))
+
+;; Exercise a complete embedded stream, not a Footer mismatch or malformed vector.
+(def- nested-stream () -> !u8-vec (slice-u8 (gold-nested) 8 2000))
+
+;; Move the Footer over the optional EOS while keeping the first dictionary block.
+(def- partial-no-eos () -> !u8-vec
+  (let ((v (no-batch-file t))) (clone-into v 448 (slice-u8 v 0 762) 440 322)))
+
+;; Hold the exact framing, schema and layout decisions at the public boundary.
+(def boundary-regressions () -> i64
+  (let* ((z (gold-zstd))
+         (map3 (put-le32-t (u8-vec-set (u8-vec-set (nested-stream) 692 0) 612 3) 624 16)))
+    (progn
+      (check-eq "prefix-only-zstd" (gold-rc (prefix-only 1)) -8)
+      (check-eq "prefix-only-lz4" (gold-rc (prefix-only 0)) -8)
+      (check-eq "seven-byte-frame" (gold-rc (u8-vec-set (clone-u8 z) 264 7)) -8)
+      (check-eq "unsigned-low-word" (gold-rc (put-le64-t (u8-vec-set (clone-u8 z) 264 9) 296 4294967295 0)) 0)
+      (check-eq "empty-utf8" (gold-rc (empty-utf8-frame 0)) 0)
+      (check-eq "empty-utf8-second-frame" (gold-rc (empty-utf8-frame 7)) -8)
+      (check-eq "optional-positive-prefix" (gold-rc (empty-utf8-frame 8)) -8)
+      (check-eq "empty-utf8-zero-prefix" (gold-rc (put-le64-t (empty-utf8-frame 8) 312 0 0)) 0)
+      (check-eq "empty-utf8-raw-prefix" (gold-rc (put-le64-t (empty-utf8-frame 8) 312 4294967295 4294967295)) 0)
+      (check-eq "one-row-no-runs" (gold-rc (zero-runs 1)) -8)
+      (check-eq "empty-no-runs" (gold-rc (zero-runs 0)) 0)
+      (check-eq "dictionary-ends" (gold-rc (encoded-ends)) -7)
+      (check-eq "map-nullable-entries" (gold-rc (u8-vec-set (u8-vec-set (nested-stream) 694 6) 598 1)) -7)
+      (check-eq "map-three-children" (gold-rc (slice-u8 map3 0 896)) -7)
+      (check-eq "implicit-union-128" (implicit-union 128) 0)
+      (check-eq "implicit-union-129" (implicit-union 129) -7)
+      (check-eq "partial-file-eof" (gold-rc (partial-no-eos)) -8)
+      (check-eq "default-index-stream" (gold-rc (u8-vec-set (gold-dict) 102 0)) 0)
+      (check-eq "default-index-short" (gold-rc (u8-vec-set (u8-vec-set (gold-dict) 102 0) 784 7)) -8)
+      (check-eq "default-index-embedded" (gold-rc (u8-vec-set (gold-dictfile) 110 0)) 0)
+      (check-eq "default-index-footer" (gold-rc (u8-vec-set (gold-dictfile) 1046 0)) 0)
+      (check-eq "exact-validity-byte" (gold-rc (bool-eight 1)) 0)
+      (check-eq "short-bool-data" (gold-rc (bool-eight 0)) -8)
+      (check-eq "short-dense-offsets" (gold-rc (u8-vec-set (nested-stream) 1280 7)) -8))))
+
+;; Pin logical layout independently from missing bitmaps, schema errors and byte caps.
+(def- sealed-layouts () -> i64
+  (progn
+    (boundary-regressions)
+    (gold-ok "standalone-ree" (gold-ree) 3 1 0)
+    (check-eq "zero-runs" (gold-rc (u8-vec-set (gold-r4) 1064 0)) -8)
+    (check-eq "ree-parent-null" (gold-rc (u8-vec-set (gold-r4) 1056 1)) -8)
+    (check-eq "ree-ends-null" (gold-rc (u8-vec-set (u8-vec-set (gold-r4) 744 1) 1072 1)) -8)
+    (check-eq "ree-ends-no-bitmap" (gold-rc (u8-vec-set (gold-r4) 1072 1)) -8)
+    (check-eq "ree16-limit" (ree-length 16 32767 0) 0)
+    (check-eq "ree16-over" (ree-length 16 32768 0) -8)
+    (check-eq "ree32-limit" (ree-length 32 2147483647 0) 0)
+    (check-eq "ree32-over" (ree-length 32 2147483648 0) -8)
+    (check-eq "ree64-limit" (ree-length 64 4294967295 268435455) 0)
+    (check-eq "map-entries-no-bitmap" (gold-rc (u8-vec-set (gold-nested) 1616 1)) -8)
+    (check-eq "map-keys-no-bitmap" (gold-rc (u8-vec-set (gold-nested) 1632 1)) -8)
+    (check-eq "map-entries-null" (gold-rc (u8-vec-set (u8-vec-set (gold-nested) 1112 1) 1616 1)) -8)
+    (check-eq "map-keys-null" (gold-rc (u8-vec-set (u8-vec-set (gold-nested) 1128 1) 1632 1)) -8)
+    (check-eq "map-values-null" (gold-rc (u8-vec-set (u8-vec-set (gold-nested) 1176 1) 1648 1)) 0)
+    (check-eq "union-word" (gold-rc (put-le32-t (gold-r4) 348 65536)) -7)
+    (check-eq "large-utf8" (gold-rc (u8-vec-set (gold-r4) 75 20)) 0)
+    (check-eq "short-large-utf8" (gold-rc (u8-vec-set (u8-vec-set (gold-r4) 75 20) 1016 31)) -8)
+    (check-eq "fixed-overflow" (ac/arrow-fixed-list-length 1152921504606846975 2) -1)
+    (check-eq "fixed-limit" (ac/arrow-fixed-list-length 576460752303423487 2) 1152921504606846974)
+    (check-eq "nested-child-minimum" (gold-rc (u8-vec-set (gold-nested) 1576 0)) -8)
+    (gold-ok "nested-aliases" (gold-aliases) 0 0 0)
+    (check-eq "shared-struct-arity" (gold-rc (u8-vec-set (gold-aliases) 312 1)) -7)
+    (check-eq "nested-second-alias" (gold-rc (u8-vec-set (gold-aliases) 224 32)) -7)
+    (check-eq "dictionary-value-short" (gold-rc (u8-vec-set (gold-dict) 360 11)) -8)
+    (check-eq "distinct-dictionary-layouts" (gold-rc (u8-vec-set (u8-vec-set (gold-dict) 67 20) 568 24)) 0)
+    (check-eq "schema-only" (gold-rc (slice-u8 (gold-dict) 0 232)) 0)
+    (check-eq "partial-eof" (gold-rc (slice-u8 (gold-dict) 0 432)) -8)
+    (check-eq "partial-eos" (gold-rc (put-le32-t (slice-u8 (gold-dict) 0 440) 436 0)) -8)
+    (check-eq "all-bases" (gold-rc (slice-u8 (gold-dict) 0 640)) 0)
+    (gold-ok "no-batches-no-bases" (gold-empty-dict) 0 0 0)
+    (gold-ok "no-batches-all-bases" (no-batch-file nil) 0 0 2)
+    (check-eq "no-batches-partial" (gold-rc (no-batch-file t)) -8)
+    (check-eq "one-batch-no-base" (gold-rc (missing-file-base)) -8)))
+
+;; Cross each physical minimum by exactly one byte, including raw and compressed framing.
+(def- sealed-storage () -> i64
+  (let ((raw (put-le64-t (gold-zstd) 296 4294967295 4294967295)))
+    (progn
+      (gold-ok "zstd" (gold-zstd) 3 1 0)
+      (check-eq "one-byte-frame" (gold-rc (u8-vec-set (gold-zstd) 264 1)) -8)
+      (check-eq "bad-optional-frame" (gold-rc (u8-vec-set (gold-zstd) 248 1)) -8)
+      (check-eq "negative-prefix" (gold-rc (u8-vec-set (clone-u8 raw) 296 254)) -8)
+      (check-eq "raw-exact" (gold-rc (u8-vec-set (clone-u8 raw) 264 20)) 0)
+      (check-eq "raw-short" (gold-rc (u8-vec-set (clone-u8 raw) 264 19)) -8)
+      (check-eq "compressed-short" (gold-rc (u8-vec-set (gold-zstd) 296 11)) -8)
+      (gold-ok "exact-widths" (gold-widths) 2 1 0)
+      (check-eq "timestamp-short" (gold-rc (u8-vec-set (gold-widths) 496 15)) -8)
+      (check-eq "duration-short" (gold-rc (u8-vec-set (gold-widths) 528 15)) -8)
+      (check-eq "interval-short" (gold-rc (u8-vec-set (gold-widths) 560 31)) -8)
+      (check-eq "interval-day-short" (gold-rc (u8-vec-set (u8-vec-set (gold-widths) 282 1) 560 15)) -8)
+      (check-eq "interval-month-short" (gold-rc (u8-vec-set (u8-vec-set (gold-widths) 282 0) 560 7)) -8)
+      (check-eq "float16-short" (gold-rc (u8-vec-set (gold-widths) 592 3)) -8)
+      (check-eq "date32-short" (gold-rc (u8-vec-set (gold-widths) 624 7)) -8)
+      (check-eq "date64-short" (gold-rc (u8-vec-set (gold-widths) 656 15)) -8)
+      (check-eq "fixed-binary-short" (gold-rc (u8-vec-set (gold-widths) 688 9)) -8)
+      (check-eq "utf8view-short" (gold-rc (u8-vec-set (gold-views) 304 31)) -8)
+      (check-eq "decimal128-short" (gold-rc (u8-vec-set (gold-scalar) 552 31)) -8)
+      (check-eq "decimal256-short" (gold-rc (u8-vec-set (gold-scalar) 584 63)) -8)
+      (check-eq "time32-short" (gold-rc (u8-vec-set (gold-scalar) 616 7)) -8)
+      (check-eq "time64-short" (gold-rc (u8-vec-set (gold-scalar) 648 15)) -8)
+      (check-eq "float64-short" (gold-rc (u8-vec-set (gold-scalar) 712 15)) -8)
+      (check-eq "index64-short" (gold-rc (u8-vec-set (gold-dict) 128 64)) -8)
+      (check-eq "index8-exact" (gold-rc (u8-vec-set (u8-vec-set (gold-dict) 128 8) 784 2)) 0)
+      (gold-ok "null-no-bitmap" (gold-null-first) 3 1 0))))
+
+;; Check physical sizes at each nested cursor and shared value types before any data is read.
+(def- golden-layouts () -> i64
+  (progn
+    (gold-ok "legacy-ree-union" (gold-r4) 3 1 0)
+    (gold-ok "dictionary-without-batches" (gold-empty-dict) 0 0 0)
+    (gold-ok "shared-int8" (gold-shared) 0 0 0)
+    (gold-ok "shared-list" (gold-shared-list) 0 0 0)
+    (check-eq "conflict-width" (gold-rc (u8-vec-set (gold-shared) 148 64)) -7)
+    (check-eq "conflict-tag" (gold-rc (u8-vec-set (gold-shared) 71 5)) -7)
+    (check-eq "conflict-int32-string" (gold-rc (u8-vec-set (u8-vec-set (gold-shared) 252 32) 71 5)) -7)
+    (check-eq "conflict-child" (gold-rc (u8-vec-set (gold-shared-list) 196 64)) -7)
+    (check-eq "ordered-footer" (gold-rc (u8-vec-set (gold-empty-dict) 319 0)) -3)
+    (check-eq "nullable-key" (gold-rc (u8-vec-set (u8-vec-set (gold-nested) 702 6) 718 1)) -7)
+    (check-eq "nullable-ends" (gold-rc (u8-vec-set (u8-vec-set (gold-r4) 558 6) 574 1)) -7)
+    (check-eq "unsigned-ends" (gold-rc (u8-vec-set (gold-r4) 623 0)) -7)
+    (check-eq "int8-ends" (gold-rc (u8-vec-set (gold-r4) 624 8)) -7)
+    (check-eq "union-negative" (gold-rc (put-le32-t (gold-r4) 348 4294967295)) -7)
+    (check-eq "union-128" (gold-rc (put-le32-t (gold-r4) 348 128)) -7)
+    (check-eq "union-256" (gold-rc (put-le32-t (gold-r4) 348 256)) -7)
+    (check-eq "union-300" (gold-rc (put-le32-t (gold-r4) 348 300)) -7)
+    (check-eq "union-duplicate-schema" (gold-rc (slice-u8 (u8-vec-set (gold-r4) 348 0) 0 632)) 0)
+    (check-eq "union-max-code" (gold-rc (slice-u8 (u8-vec-set (gold-r4) 348 127) 0 632)) 0)
+    (check-eq "short-ree" (gold-rc (u8-vec-set (gold-r4) 1080 1)) -8)
+    (check-eq "short-sparse" (gold-rc (u8-vec-set (gold-r4) 1128 2)) -8)
+    (check-eq "short-fixed-list" (gold-rc (u8-vec-set (gold-r4) 1160 5)) -8)
+    (check-eq "short-struct" (gold-rc (u8-vec-set (gold-r4) 1192 2)) -8)
+    (check-eq "short-binary-view" (gold-rc (u8-vec-set (gold-views) 352 16)) -8)
+    (check-eq "short-union-codes" (gold-rc (u8-vec-set (gold-r4) 824 2)) -8)
+    (check-eq "missing-final-offset" (gold-rc (u8-vec-set (gold-nested) 1016 8)) -8)
+    (check-eq "short-map-offsets" (gold-rc (u8-vec-set (gold-nested) 1096 4)) -8)
+    (check-eq "short-large-binary" (gold-rc (u8-vec-set (gold-r4) 1016 16)) -8)
+    (check-eq "short-listview-offsets" (gold-rc (u8-vec-set (gold-nested) 1400 4)) -8)
+    (check-eq "short-large-listview-sizes" (gold-rc (u8-vec-set (gold-nested) 1496 8)) -8)
+    (check-eq "negative-stride-before-empty" (gold-rc (u8-vec-set (u8-vec-set (gold-tensor) 247 255) 288 0)) -8)
+    (check-eq "scalar-over-limit" (gold-rc (u8-vec-set (u8-vec-set (u8-vec-set (gold-tensor) 260 0) 236 0) 224 3)) -8)
+    (check-eq "max-dimension-before-empty" (gold-rc (u8-vec-set (put-le64-t (gold-tensor) 320 4294967295 268435455) 288 0)) 0)))
+
+;; Public framing and FlatBuffers witnesses for boundary mutations.
+(def- golden-edges () -> i64
+  (let ((base (ac/arrow-encode-min-stream (u8-vec-make 8 1) 0 8)))
+    (progn
+      (check-true "magic-only" (ac/arrow-has-file-magic? (gold-file) 0 8))
+      (check-eq "truncated-magic" (gold-rc (str->u8 "ARROW1")) -2)
+      (check-eq "short-continuation" (gold-rc (put-le32-t (u8-vec-make 6 0) 0 4294967295)) -4)
+      (check-eq "unaligned-metadata" (gold-rc (put-le32-t (clone-u8 base) 4 119)) -4)
+      (check-eq "signed-version" (gold-rc (put-le16-t (clone-u8 base) 28 32768)) -6)
+      (check-eq "negative-version" (gold-rc (put-le16-t (clone-u8 base) 28 65535)) -6)
+      (check-eq "int128" (gold-rc (put-le32-t (clone-u8 base) 124 128)) -7)
+      (check-eq "field-cap" (ac/arrow-validate (gold-views) 0 536 0 64 1 128 128 4096 4096) -10)
+      (check-eq "footer-cap" (ac/arrow-validate (gold-file) 0 642 0 64 64 128 128 160 4096) -3)
+      (check-eq "unaligned-empty-buffer" (gold-rc (u8-vec-set (clone-u8 base) 248 1)) -8)
+      (check-eq "negative-null-count" (gold-rc (u8-vec-set (u8-vec-set (clone-u8 base) 239 255) 256 1)) -8)
+      (check-eq "one-excess-null" (gold-rc (u8-vec-set (u8-vec-set (clone-u8 base) 232 9) 256 1)) -8))))
+
+;; Exercise both absent and nonempty vectors and nested physical layouts.
+(def- golden-positive () -> i64
+  (progn
+    (gold-ok "default-empty-dict-vector-data-540" (gold-file) 4 2 0)
+    (gold-ok "v4-with-v5-footer" (gold-v4) 2 1 0)
+    (gold-ok "multi" (gold-multi) 4 2 0)
+    (gold-ok "mixed-view-first" (gold-mixed) 2 1 0)
+    (gold-ok "null-nodes" (gold-nulls) 4 2 0)
+    (gold-ok "zero-columns" (gold-empty) 0 1 0)
+    (gold-ok "two-ids" (gold-dict) 2 1 2)
+    (gold-ok "two-ids-file" (gold-dictfile) 2 1 2)
+    (gold-ok "late-base-file" (gold-late) 2 1 1)
+    (gold-ok "delta" (gold-delta) 5 2 2)
+    (gold-ok "list-struct-map-ree-dense-union-listviews" (gold-nested) 2 1 0)
+    (gold-ok "string-and-binary-view" (gold-views) 2 1 0)
+    (gold-ok "decimal128-256-time32-64-utc-f64" (gold-scalar) 2 1 0)
+    (gold-ok "tensor" (gold-tensor) 0 1 0)))
+
+;; Adversarial counts [MAX_FIXNUM, 0] must never promote an addition to BigInt.
+(def- max-vbc () -> !u8-vec
+  (put-le64-t (put-le64-t (gold-views) 256 4294967295 268435455) 264 0 0))
+
+;; The little-endian root 0x00040004 also decodes as a four-byte vtable for a
+;; four-byte table. Point that table back at the root word itself, never at a vtable.
+(def- overlapping-root () -> !u8-vec
+  (let* (((v !u8-vec) (put-le32-t (put-le32-t (u8-vec-make 262160 0) 0 4294967295) 4 262152)))
+    (put-le32-t (put-le32-t v 8 262148) 262156 262148)))
+
+;; Exercise semantic disagreements independently of the writer and of buffer extents.
+(def- golden-negative () -> i64
+  (let ((v4 (gold-v4)) (multi (gold-multi)))
+    (progn
+      (check-eq "root-vtable-overlap" (ac/arrow-validate (overlapping-root) 0 262160 0 8 8 8 8 262152 0) -5)
+      (check-eq "misaligned-single-node" (gold-rc (u8-vec-set (u8-vec-set (gold-multi) 192 64) 256 1)) -5)
+      (check-eq "strict-v4" (ac/arrow-validate v4 0 466 2 64 64 100 100 4096 4096) -6)
+      (check-eq "cumulative-nodes" (ac/arrow-validate (gold-nulls) 0 320 0 64 64 100 1 4096 4096) -10)
+      (check-eq "cumulative-body" (ac/arrow-validate multi 0 440 0 64 64 100 10 4096 8) -11)
+      (check-eq "alignment-before-cap" (ac/arrow-validate (u8-vec-set (gold-multi) 168 5) 0 440 0 64 64 100 10 4096 4) -4)
+      (check-eq "cumulative-rows" (ac/arrow-validate multi 0 440 0 64 64 3 100 4096 4096) -8)
+      (check-eq "footer-width" (gold-rc (u8-vec-set (gold-file) 628 16)) -3)
+      (check-eq "footer-signed" (gold-rc (u8-vec-set (gold-file) 627 0)) -3)
+      (check-eq "footer-nullable" (gold-rc (u8-vec-set (gold-file) 586 0)) -3)
+      (check-eq "footer-grandchild" (gold-rc (u8-vec-set (gold-nested) 2932 32)) -3)
+      (check-eq "footer-id" (gold-rc (u8-vec-set (gold-dictfile) 1056 2)) -3)
+      (check-eq "footer-permuted-ids" (gold-rc (swapped-ids)) -3)
+      (check-eq "footer-index" (gold-rc (u8-vec-set (gold-dictfile) 1072 16)) -3)
+      (check-eq "footer-timezone" (gold-rc (u8-vec-set (gold-scalar) 1236 65)) -3)
+      (check-eq "footer-float-width" (gold-rc (u8-vec-set (gold-scalar) 1186 1)) -3)
+      (check-eq "footer-union-id" (gold-rc (u8-vec-set (gold-nested) 2360 3)) -3)
+      (check-eq "footer-union-mode" (gold-rc (u8-vec-set (gold-nested) 2350 0)) -3)
+      (check-eq "late-base-stream" (ac/arrow-validate (gold-late) 8 536 0 64 64 100 100 4096 4096) -8)
+      (check-eq "max-supported-id" (gold-rc (u8-vec-set (u8-vec-set (gold-dict) 112 57) 496 57)) 0)
+      (check-eq "unsupported-id" (gold-rc (u8-vec-set (gold-dict) 112 58)) -8)
+      (check-eq "unsupported-batch-id" (gold-rc (u8-vec-set (gold-dict) 496 59)) -8)
+      (check-eq "bad-index-width" (gold-rc (u8-vec-set (gold-dict) 128 12)) -7)
+      (check-eq "missing-utf8-buffers" (gold-rc (u8-vec-set (gold-dict) 332 0)) -8)
+      (check-eq "delta-without-base" (gold-rc (clone-into (gold-delta) 504 (gold-delta) 152 200)) -8)
+      (check-eq "duplicate-base-file" (gold-rc (u8-vec-set (u8-vec-set (u8-vec-set (gold-dictfile) 120 0) 1056 0) 504 0)) -8)
+      (check-eq "top-level-after-list" (gold-rc (u8-vec-set (gold-nested) 1592 1)) -8)
+      (check-eq "short-values" (gold-rc (u8-vec-set (gold-multi) 240 1)) -8)
+      (check-eq "no-bitmap" (gold-rc (u8-vec-set (gold-views) 288 0)) -8)
+      (check-eq "two-views-one-count" (gold-rc (u8-vec-set (u8-vec-set (gold-views) 252 1) 256 2)) -8)
+      (check-eq "vbc-overflow" (gold-rc (max-vbc)) -8)
+      (check-eq "map-arity" (gold-rc (u8-vec-set (gold-nested) 620 1)) -7)
+      (check-eq "map-entries-not-struct" (gold-rc (u8-vec-set (gold-nested) 607 12)) -7)
+      (check-eq "run-end-arity" (gold-rc (u8-vec-set (gold-nested) 436 1)) -7)
+      (check-eq "run-end-width" (gold-rc (u8-vec-set (gold-nested) 556 8)) -7)
+      (check-eq "listview-arity" (gold-rc (u8-vec-set (gold-nested) 196 0)) -7)
+      (check-eq "large-listview-arity" (gold-rc (u8-vec-set (gold-nested) 108 0)) -7)
+      (check-eq "union-arity" (gold-rc (u8-vec-set (gold-nested) 284 0)) -7)
+      (check-eq "union-id-count" (gold-rc (u8-vec-set (gold-nested) 324 1)) -7)
+      (check-eq "union-id-bounds" (gold-rc (u8-vec-set (gold-nested) 324 255)) -5)
+      (check-eq "decimal128" (gold-rc (u8-vec-set (gold-scalar) 436 39)) -7)
+      (check-eq "decimal256" (gold-rc (u8-vec-set (gold-scalar) 372 77)) -7)
+      (check-eq "time32" (gold-rc (u8-vec-set (gold-scalar) 326 2)) -7)
+      (check-eq "time64" (gold-rc (u8-vec-set (gold-scalar) 278 1)) -7)
+      (check-eq "timestamp-zone" (gold-rc (u8-vec-set (gold-scalar) 231 1)) -5)
+      (check-eq "keyvalue-value" (gold-rc (u8-vec-set (gold-scalar) 103 1)) -5)
+      (check-eq "float-precision" (gold-rc (u8-vec-set (gold-scalar) 178 3)) -7)
+      (check-eq "negative-dim" (gold-rc (u8-vec-set (gold-tensor) 327 255)) -8)
+      (check-eq "negative-stride" (gold-rc (u8-vec-set (gold-tensor) 247 255)) -8)
+      (check-eq "strided-extent" (gold-rc (u8-vec-set (gold-tensor) 240 64)) -8)
+      (check-eq "variable-element" (gold-rc (u8-vec-set (gold-tensor) 203 5)) -8)
+      (check-eq "empty-dimension" (gold-rc (u8-vec-set (gold-tensor) 320 0)) 0)
+      (check-eq "size-cap" (ac/arrow-encode-min-stream-size 67108864) 67109152)
+      (check-eq "size-over-cap" (ac/arrow-encode-min-stream-size 67108865) -12)
+      (check-eq "wrapper-high-byte" (u8-vec-ref (ac/arrow-encode-min-stream (u8-vec-make 2 255) 1 1) 280) 255))))
+
+;; Rotate through the writer corpus, corrupting one semantic parameter per iteration.
+(def- fuzz-gold-loop ((n i64) (s i64)) -> i64
+  (if (fx<= n 0) 0
+    (let* ((next (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295))
+           (x (fx+ 77 (fxmod next 170)))
+           (v (case (fxmod n 6)
+                (0 (gold-rc (u8-vec-set (gold-scalar) 372 x)))
+                (1 (gold-rc (u8-vec-set (gold-scalar) 436 x)))
+                (2 (gold-rc (u8-vec-set (gold-scalar) 178 x)))
+                (3 (gold-rc (u8-vec-set (gold-tensor) 240 x)))
+                (4 (gold-rc (u8-vec-set (gold-dict) 112 x)))
+                (else (gold-rc (u8-vec-set (gold-nested) 1592 x))))))
+      (progn (check-eq "seeded-wire-mutation" v (if (fx< (fxmod n 6) 3) -7 -8))
+             (fuzz-gold-loop (fx- n 1) next)))))
+
+;; Run the full structured regression corpus before seeded single-parameter mutations.
+(def fuzz-gold () -> i64
+  (progn (golden-positive) (golden-negative) (sealed-layouts) (sealed-storage) (fuzz-gold-loop 256 356792)))
+
+;; Reuse all validation storage for a malformed-input allocation measurement.
+(def- malformed-loop ((v &u8-vec) (n i64) (m !i64-vec)) -> i64
+  (if (fx<= n 0) 0
+    (let (((next !i64-vec) (ac/arrow-validate-into v 0 (u8-vec-len v) 0 32 32 100 32 4096 4096 m)))
+      (if (fx= (ac/arrow-meta-rc next) -8) (malformed-loop v (fx- n 1) next) -1))))
+
+;; Measure malformed-input allocation independently of encoder and success paths.
+(def gc-malformed ((n i64)) -> i64
+  (malformed-loop (max-vbc) n (ac/arrow-meta-new)))
+
+;; Steady-state zero-alloc encode+validate reuse loop for GC-stats verification.
+(def- reuse-loop ((src &u8-vec) (plen i64) (sz i64) (n i64) (meta !i64-vec) (dst !u8-vec) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* (((d1 !u8-vec) (ac/arrow-encode-min-stream-into src 0 plen dst 0))
+           ((m1 !i64-vec) (ac/arrow-validate-into d1 0 sz 30 16 16 65536 16 4096 65536 meta))
+           (rc (ac/arrow-meta-rc m1))
+           (c (i64-vec-ref m1 9)))
+      (if (fx< rc 0) -1 (reuse-loop src plen sz (fx- n 1) m1 d1 (fx+ acc c))))))
+
+;; Zero-alloc GC-stats & throughput probe entrypoint (`n` steady-state encode+validate iterations).
+(def gc-probe ((n i64)) -> i64
+  (let* ((pay (u8-vec-make 256 42))
+         (sz (ac/arrow-encode-min-stream-size 256))
+         ((meta !i64-vec) (ac/arrow-meta-new))
+         ((dst !u8-vec) (u8-vec-make sz 0)))
+    (reuse-loop pay 256 sz n meta dst 0)))
+
+;; Run all `arrow_ipc_checked` conformance, adversarial, and interop tests.
+(def main () -> str
+  (let ((fails (fx+ (progn (golden-positive) (golden-negative) (sealed-layouts) (sealed-storage)
+                           (golden-layouts) (golden-edges) (test-basics-and-short-meta))
+                    (fx+ (test-encoder-canaries-and-roundtrip)
+                         (fx+ (test-interop-checked-to-stdlib)
+                              (fx+ (test-interop-stdlib-to-checked)
+                                   (fx+ (test-adversarial-rejections)
+                                        (fx+ (test-newer-types-tensor-and-consistency)
+                                             (test-file-adversarial)))))))))
+    (if (fx= fails 0)
+      "ARROW_IPC_CHECKED_OK ALL_TESTS_PASSED"
+      (error (cat "arrow_ipc_checked_test failed: " (str fails) " failures")))))

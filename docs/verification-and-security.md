@@ -690,13 +690,13 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**428** Lean 4 proof files prove **16,374 public / 23,183 total deduplicated theorems** with
+**430** Lean 4 proof files prove **16,447 public / 23,360 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
-([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 150
+([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 151
 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`,
 `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed
 `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode`
@@ -709,7 +709,7 @@ promotion into `.github/workflows/multi-target.yml`).
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked
   Wire/DNS/WebSocket/ASN.1/QUIC/TLS
-  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML/RESP/PostgreSQL/MQTT/PDF
+  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML/RESP/PostgreSQL/MQTT/Arrow IPC/PDF
   Codecs & TV x86-64 / Validators:** `make verify-acr`, `make verify-tv`, `make verify-ml`,
   `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`,
   `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-dns-checked`,
@@ -727,7 +727,7 @@ promotion into `.github/workflows/multi-target.yml`).
   `make verify-pe-checked`, `make verify-snappy-checked`, `make verify-macho-checked`,
   `make verify-sqlite-checked`, `make verify-ogg-checked`, `make verify-mp4-checked`,
   `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-rtp-rtcp-checked`,
-  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
+  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-arrow-ipc-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU,
   AlienVLM, AlienDW-GPU & Typed Extraction Support/Pilots:** `make verify-os`, `make verify-os-extract`,
@@ -4062,6 +4062,49 @@ promotion into `.github/workflows/multi-target.yml`).
     inherited proof holes, promoted warnings and resource exhaustion do not count. The property fuzzer
     exercises 21 scenario buckets in 500,000 iterations. Clean-room pattern inspired by
     [anthropics/rattle](https://github.com/anthropics/rattle).
+- **Checked Apache Arrow IPC streams and files (checked codec 53):**
+  - **Directory / Files:** [`bench/verify/arrow_ipc_checked/`](../bench/verify/arrow_ipc_checked/) (`ArrowIpcCheckedExtracted`, `ArrowIpcCheckedProof`)
+  - **Files:** 2
+  - **Public Theorems:** 73
+  - **Total Theorems:** 177
+  - **Make Target / Notes:** `make verify-arrow-ipc-checked ARROW_IPC_MUTANT_JOBS=2` compares all
+    146 roots of [`lib/arrow_ipc_checked.aln`](../lib/arrow_ipc_checked.aln) against fresh typed extraction.
+    Lean 4.36.0 checks recursive definitions using `termination_by` and `decreasing_by`. The 30 extracted
+    `*_spec` statements are fuel-bound lemmas. Three generated bridge lemmas and 40 public companion
+    proofs complete the public count. The latter cover bounds, framing, validation guards, schema and
+    batch accounting, the minimal UInt8 encoder and concrete wire witnesses, not all Arrow semantics.
+    The [mutant gate](../bench/verify/arrow_ipc_checked/test-arrow-ipc-mutants.aln) requires 122 direct
+    failures spanning all 40 public companion theorems and independent runtime kills for all 22 boundary
+    mutants. It also checks 500,000 property iterations, 10,000 raw inputs
+    and seeded mutations of the [PyArrow corpus](../tests/stdlib/checked/arrow_ipc_checked_test.aln).
+  - Reuse `arrow-meta-new` with `arrow-validate-into` at untrusted boundaries. Empty vectors need only
+    an aligned header. Nonempty vectors must also align their elements. File messages may be older than
+    the Footer unless flag 2 requires V5 throughout. Embedded and Footer fields must agree recursively,
+    including type parameters, dictionary encodings and child order. Dictionary IDs are exact in `0..57`;
+    any other signed 64-bit ID fails with `-8`. Deltas require a base. Streams require definitions before use;
+    files allow late definitions but no replacement. Files with record batches require all bases by EOF;
+    streams and files without batches may omit all bases, but not just some of them. References sharing
+    an ID must agree on the value type and its children,
+    not on the column name or index width. Union codes are signed words in `0..127`; like PyArrow 21,
+    the schema reader accepts repeated codes. Each code consumes traversal budget.
+  - The preorder walk checks top-level row counts, Struct and sparse Union children, FixedSizeList products,
+    V4 Union and run-end validity slots, non-null Map entries and keys, and one variadic count per view.
+    `arrow-fixed-list-length` returns the product or `-1` on invalid input or overflow. Nonempty run-end
+    arrays need at least one run and enough values. Parent and ends have zero nulls, and the logical length
+    must fit the signed end type. Buffers must cover bitmaps, fixed widths, offsets and view sizes. Each
+    nonempty compressed buffer starts with an eight-byte signed little-endian size. The check uses this
+    declared size, or the remaining raw bytes for `-1`, and rejects other negatives. A positive size needs
+    payload after the prefix for both LZ4_FRAME and ZSTD. Nonempty variable-width
+    arrays need a final offset; zero-length arrays may omit its storage. At most 58 dictionary passes
+    keep time linear without per-batch allocation. Tensor extents use checked strides or contiguous sizes.
+    This is structural validation, not decompression or validation of every payload value, offset or index.
+  - `0` means success. Errors: `-1` arguments, caps or short metadata; `-2` missing framing or magic;
+    `-3` file blocks, Footer or reconciliation; `-4` message framing; `-5` malformed FlatBuffers;
+    `-6` version or header; `-7` schema or type; `-8` batch, dictionary, tensor or physical layout;
+    `-9` compression; `-10` traversal or count budget; `-11` cumulative body cap. Encoder size and
+    preflight return `-12` for invalid requests, including payloads above 64 MiB. `-into` leaves the
+    destination unchanged on failure; the allocating wrapper returns an empty vector.
+    Clean-room checked-wire design inspired by [anthropics/rattle](https://github.com/anthropics/rattle).
 - **AlienServe-Scale Multi-GPU Tensor Parallelism (Sharding, Staging Slab & Collective Protocol Models):**
   - **Directory / Files:** [`bench/verify/serve_scale/`](../bench/verify/serve_scale/) (`TpShardArenaProofs`, `TpCollectiveProtocolProofs`)
   - **Files:** 2
@@ -4125,9 +4168,9 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-browser-render` (also run by `make verify` and `make check`; Tier-1 mechanically extracted Lean 4.36.0 proofs over zero-import pure [`lib/browser/render_math.aln`](../lib/browser/render_math.aln) with 42 mirrored production kernels = 21 direct 1-to-1 full-definition mirrors plus 21 structurally pinned compound/sub-AST kernels and 0 unpinned standalone exports, mechanically pinned with strict export uniqueness, per-file exact qualified helper checks, anti-shadowing checks, full ordered signatures, and O(N) structural AST checks across 35 production function pins in 10 `lib/browser/*.aln` modules plus 7 resolved-import pins and 5 transitive helper pins in `lib/common_util.aln` and `lib/browser/limits.aln` by [`bench/verify/browser/check-browser-render-extraction.aln`](../bench/verify/browser/check-browser-render-extraction.aln), verifying CSS number and math-expression bit packing, exact `10^8` scanner overflow threshold, box sizing and min/max clamping against exact mathematical percentages, Q4 floor/span clipping, 8-byte-headroom `fill-end`/`u64-lane?` guard equivalence and zero-trap `AVal` bounds, sc=2 text and card-band guards establishing all admission invariants (`min_p <= plen`, text-range, width/height, `w = tw`, exact `band-lo`/`band-hi`, and `body1` row-length invariants), and `div255`/gradient/alpha-blend ranges and monotonicity; `0 sorry`, `0` custom axioms, paired with differential production parity and exhaustive 16,777,216/16,777,216 byte-triple `v15-blend-channel`, 65,536/65,536 byte-pair `v15-eff-opacity`, and 65,026/65,026 `[0..65025]` `v15-div255-exact` oracle checks in [`tests/browser/test_browser_render_math.aln`](../tests/browser/test_browser_render_math.aln))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **428**
-  - **Public Theorems:** **16,374**
-  - **Total Theorems:** **23,183**
+  - **Files:** **430**
+  - **Public Theorems:** **16,447**
+  - **Total Theorems:** **23,360**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

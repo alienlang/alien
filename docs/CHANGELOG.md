@@ -90,6 +90,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Added [checked PDF 1.0-2.0 classic framing](../lib/pdf_checked.aln) and a minimal PDF 1.4 encoder.
   The [mechanically extracted proof suite](../bench/verify/pdf_checked/) uses a clean-room
   checked-codec methodology inspired by [anthropics/rattle](https://github.com/anthropics/rattle).
+- Added [checked Apache Arrow IPC validation](../lib/arrow_ipc_checked.aln) for streams, files and
+  tensors, with a minimal UInt8 stream encoder. The [mechanically extracted proof suite](../bench/verify/arrow_ipc_checked/)
+  uses a clean-room checked-codec methodology inspired by [anthropics/rattle](https://github.com/anthropics/rattle).
 
 - **API change:** `ets-size`, `ets-expire-now`, `ets-i64-size` and `ets-i64-expire-now` in
   [`acr_ets`](../lib/acr_ets.aln) now return `(? i64)`: `nil` when a shard is unavailable, never a
