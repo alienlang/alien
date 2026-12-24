@@ -864,7 +864,7 @@ Instruction selection runs **before** register allocation and produces target MI
   whole life ([`xa-air-ra-lx-reloc-find`](../src/air/xa_air_ra_alloc.aln#L1132), for example a `val` into a
   free root register). Failing that, it evicts the occupant with the lowest spill cost per register time it
   frees from the current position, provided that density is no higher than the interval's and its cost is at
-  most twice the interval's ([`xa-air-ra-evict-one-w`](../src/air/xa_air_ra.aln#L2498)); a fixed-register
+  most twice the interval's ([`xa-air-ra-evict-one-w`](../src/air/xa_air_ra.aln#L2496)); a fixed-register
   hint is only a preference and shields no occupant. Inside loops where the raws and the `val`s live across
   no call or safepoint outnumber the registers raws may use, a `val` takes the root registers first
   ([`xa-air-ra-raw-pressure-maxp`](../src/air/xa_air_ra_alloc.aln#L1376)), leaving the caller-saved
@@ -909,11 +909,14 @@ Instruction selection runs **before** register allocation and produces target MI
   scan spills it. If the linear scan still spills such a constant, the function is lowered once more with
   the spilled constants rematerialized at their uses, kept only when the frame is no larger (and only while
   the function has at most 48 vregs per rematerialized constant, which bounds the extra allocation time).
-  Constants are never pointers, so GC root maps and arena scrub plans only lose entries. On x86-64 the same
-  retry also clones the raw copy `(l.val.bits x)` of a `fix` `val` held in a root register (`rbx`, `r14`,
-  `r15`) right before each of its uses (at most 6, at least one in another block) in arena-free functions
-  that have a loop and spilled an `i64` ([`xa-air-ra-remat-vb-x64`](../src/air/xa_air_ra.aln)), freeing the
-  copy's register: `x` then lives longer, but its root-map entries only ever hold a fixnum. Operands of an
+  Constants are never pointers, so GC root maps and arena scrub plans only lose entries. On x86-64 arena-free
+  functions with a loop, the same retry ([`xa-air-ra-remat-vb-x64`](../src/air/xa_air_ra.aln) and
+  [`xa-air-ra-spill-candidates`](../src/air/opt/xa_air_opt_dense.aln)) also clones three cross-block families:
+  `(l.val.bits x)` of an owned-`fix` `val` held in a GPR (up to 6 uses when an `i64` spills, freeing the
+  copy's register while `x`'s root-map entries only ever hold a fixnum), plus at `-O2` spilled literal
+  `(l.cvt.f32.f64 (f imm))` narrowings (lowered via `.rodata` pool loads; no spilled `i64` required) and
+  spilled `(l.fix.word x) (attr tag0 t)` aliases of an already-spilled non-`l.val.bits` `i64` (up to 16 uses,
+  excluding fact-pinned values and sources simultaneously selected for splitting). Operands of an
   adjacent `l.mul` + `l.umulh`/`l.mulh` pair are never split, so the pair still fuses into one `mul`.
   The sandbox `O(N)` allocator does neither.
 - A post-RA checker ([`xa-air-ra-check-result`](../src/air/xa_air_ra_emit.aln#L1132)) independently re-verifies hole-aware crossing and interference over every block.

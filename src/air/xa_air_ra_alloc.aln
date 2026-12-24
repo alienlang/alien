@@ -2618,9 +2618,11 @@
 ;;; with that definition cloned right before each use (xa-air-ra-remat-fn): the spilled interval, its stack slot and
 ;;; its spill store disappear, and every use materializes the immediate in a tiny interval that crosses no call or
 ;;; safepoint. Constants are never pointers, so GC root maps and arena scrub
-;;; plans only lose entries; edge arguments become ordinary parallel-copy sources. On x86-64 the retry also clones
-;;; `(l.val.bits x)` of a proven-fixnum `val` in arena-free loops (xa-air-ra-remat-vb-x64): `x` lives longer, but its
-;;; root-map entries only ever hold a fixnum, and arena-free functions have no scrub plan.
+;;; plans only lose entries; edge arguments become ordinary parallel-copy sources. On x86-64 arena-free loops the
+;;; retry (`xa-air-ra-remat-vb-x64`, `xa-air-ra-spill-candidates`) also clones three families at cross-block uses:
+;;; `(l.val.bits x)` of an owned-`fix` GPR `val` (<=6 uses when an `i64` spills), plus at `-O2` spilled literal
+;;; `(l.cvt.f32.f64 (f imm))` narrowings (no spilled `i64` required) and spilled `(l.fix.word x) (attr tag0 t)`
+;;; aliases of an already-spilled non-`l.val.bits` `i64` (<=16 uses, excluding fact-pinned or simultaneously-split sources).
 
 ;; True when an `h.const` operand is a cheap immutable constant one instruction materializes on `tname`: nil, a small
 ;; fixnum (imm32 on x86-64, movz/movn on AArch64), or on x86-64 a 1-insn RIP-relative global (`imm-t`, `imm-sym`, `""`).
@@ -2802,9 +2804,8 @@
                 (xa-air-blk-attrs blk))
               acc)))))
 
-;; Rematerialization rewrite of AIR-L function `air-fn` after allocation `ra-res` of its MIR `mfn` on `target`:
-;; returns the split function when spilled remat constants (or x86-64 split-reg `(l.val.bits fix)` copies in
-;; `i64`-spilling arena-free loops) fit the retry cost bound xa-air-ra-remat-vregs-per-slot, else nil.
+;; Retry allocation only for bounded rematerialization of spilled constants and arena-free x64 loop copies.
+;; Rebuild SSA before the retry so liveness and root locations follow the new uses.
 (def xa-air-ra-remat-fn (air-fn mfn ra-res target)
   (let* ((vregs (vec-ref mfn 2)) (loc-map (xa-air-ra-res-loc-map ra-res)))
     (if (not (xa-air-ra-remat-any-val-slot-p vregs 0 (vec-len vregs) loc-map)) nil
@@ -2817,7 +2818,7 @@
              (has-loop (xa-air-opt-licm-has-retreat-p blocks 0 nb bmap))
              (aug (if (and (equal tname "x86-64") has-loop
                            (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "opt-size")))
-                    (xa-air-ra-remat-vb-x64 blocks nb (xa-air-fn-valtbl air-fn) vregs ra-res (nth 0 sc) (nth 1 sc) split0)
+                    (xa-air-ra-remat-vb-x64 air-fn vregs ra-res (nth 0 sc) (nth 1 sc) split0)
                     (cons (nth 0 sc) split0)))
              (defs (car aug)) (split1 (cdr aug))
              (split (if (fx= (map-len split1) 0) split1 (xa-air-ra-remat-filter-i64 blocks nb defs split1)))

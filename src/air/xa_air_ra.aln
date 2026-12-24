@@ -2363,18 +2363,18 @@
   (if (null ivs) m
     (let ((iv (car ivs)))
       (xa-air-ra-rvb-cross-map (cdr ivs) (if (xa-air-ra-iv-crosses-any-p iv) (put m (vec-ref iv 0) t) m)))))
-;; Collects x86-64 GPR-resident `val` regs (`rm !map`), `i64` GPR/crossing-`'spill` locs (`vloc !map`), and whether any `i64` spilled.
-(def- xa-air-ra-rvb-locs (vregs (i i64) (n i64) loc-map cm (rm !map) (vloc !map) i64sp)
-  (if (fx>= i n) (list rm vloc i64sp)
+;; Collect register locations and, at -O2, spilled SSA names by representation, never by reusable stack offset.
+(def- xa-air-ra-rvb-locs (vregs (i i64) (n i64) loc-map cm (rm !map) (vloc !map) i64sp o2 (spills !map))
+  (if (fx>= i n) (list rm vloc i64sp spills)
     (let* ((vr (vec-ref vregs i)) (vid (vec-ref vr 0)) (rep (vec-ref vr 2)) (nm (vec-ref vr 1)) (loc (get loc-map vid))
            (is-i64 (equal rep "i64"))
            (sp (and is-i64 (xa-air-ra-any-slot-p loc))))
       (xa-air-ra-rvb-locs vregs (fx+ i 1) n loc-map cm
         (if (and (not is-i64) (equal rep "val") (stringp loc)) (put rm nm loc) rm)
         (cond ((and is-i64 (stringp loc)) (put vloc nm loc)) ((and sp (has cm vid)) (put vloc nm 'spill)) (t vloc))
-        (or i64sp sp)))))
+        (or i64sp sp) o2 (if (and o2 (xa-air-ra-any-slot-p loc)) (put spills nm rep) spills)))))
 ;; Scans block `b`'s instructions for `(l.val.bits fix_var)` copies (root-split GPR or spilled `i64`), nil on arena ops.
-(def- xa-air-ra-rvb-scan-insts (insts (i i64) (n i64) (b i64) valtbl rm vloc defs bad vbd dup)
+(def- xa-air-ra-rvb-scan-insts (blocks insts (i i64) (n i64) (b i64) valtbl rm vloc defs bad vbd dup)
   (if (fx>= i n) (cons vbd dup)
     (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))))
       (if (or (equal op "h.arena.enter") (equal op "h.arena.exit")) nil
@@ -2382,22 +2382,21 @@
                (hit (and (equal op "l.val.bits") (pairp ds) (null (cdr ds)) (equal (str (nth 1 (car ds))) "i64")
                          (pairp as) (null (cdr as)) (pairp (car as)) (eq (car (car as)) 'var)
                          (let* ((y (nth 0 (car ds))) (x (nth 1 (car as))) (ly (get vloc y)) (rx (get rm x))
-                                (rt (or (equal rx "rbx") (equal rx "r14") (equal rx "r15")))
-                                (ent (if (null rx) nil (xa-air-v-val-entry x valtbl))))
+                                (rt (or (equal rx "rbx") (equal rx "r14") (equal rx "r15"))))
                            (and (not (null rx)) (not (null ly))
                                 (or (eq ly 'spill) (and rt (not (equal ly rx))))
                                 (not (has defs x)) (not (has defs y)) (not (has bad y))
-                                (not (null ent)) (xa-air-v-has-fact-p (nth 2 ent) "fix"))))))
-          (if (not hit) (xa-air-ra-rvb-scan-insts insts (fx+ i 1) n b valtbl rm vloc defs bad vbd dup)
+                                (xa-air-v-has-fact-p (xa-air-opt-val-owned-facts x blocks valtbl) "fix"))))))
+          (if (not hit) (xa-air-ra-rvb-scan-insts blocks insts (fx+ i 1) n b valtbl rm vloc defs bad vbd dup)
             (let ((y (nth 0 (car ds))))
-              (xa-air-ra-rvb-scan-insts insts (fx+ i 1) n b valtbl rm vloc defs bad
+              (xa-air-ra-rvb-scan-insts blocks insts (fx+ i 1) n b valtbl rm vloc defs bad
                 (cond ((has dup y) vbd) ((has vbd y) (del vbd y)) (t (put vbd y (cons b ins))))
                 (if (has vbd y) (put dup y t) dup)))))))))
 ;; Scans blocks `b..nb` for GPR-resident `(l.val.bits fix_var)` copies, returning nil if any block uses arenas.
 (def- xa-air-ra-rvb-scan-blks (blocks (b i64) (nb i64) valtbl rm vloc defs bad vbd dup)
   (if (fx>= b nb) vbd
     (let* ((is (xa-air-blk-insts (vec-ref blocks b)))
-           (r (xa-air-ra-rvb-scan-insts is 0 (vec-len is) b valtbl rm vloc defs bad vbd dup)))
+           (r (xa-air-ra-rvb-scan-insts blocks is 0 (vec-len is) b valtbl rm vloc defs bad vbd dup)))
       (if (null r) nil
         (xa-air-ra-rvb-scan-blks blocks (fx+ b 1) nb valtbl rm vloc defs bad (car r) (cdr r))))))
 ;; Updates `(count . cross-blk-p)` in linear `!map` `uc` for uses in `vns` inside block `b`.
@@ -2420,28 +2419,27 @@
            ((u1 !map) (xa-air-ra-rvb-cnt-insts is 0 (vec-len is) b vbd uc)))
       (xa-air-ra-rvb-cnt-blks blocks (fx+ b 1) nb vbd
         (if (null tm) u1 (xa-air-ra-rvb-bump (xa-air-ra-remat-all-vars (xa-air-term-args tm) nil) b vbd u1))))))
-;; Returns the list of cross-block `l.val.bits` candidate names from `ks` with 1..6 uses.
+;; Bound clone growth: at most six uses for `l.val.bits`, sixteen for spilled aliases or literal loads.
 (def- xa-air-ra-rvb-pick (ks vbd uc acc)
   (if (null ks) acc
     (let* ((k (car ks)) (c (get uc k)))
-      (xa-air-ra-rvb-pick (cdr ks) vbd uc (if (and (not (null c)) (cdr c) (fx<= (car c) 6)) (cons k acc) acc)))))
-;; Installs picked `l.val.bits` candidates into `(defs . split)`.
-(def- xa-air-ra-rvb-install (ks vbd defs split)
-  (if (null ks) (cons defs split)
-    (let ((k (car ks))) (xa-air-ra-rvb-install (cdr ks) vbd (put defs k (cdr (get vbd k))) (put split k t)))))
-;; On x86-64 `i64`-spilling arena-free loops, rematerializes cross-block `(l.val.bits fix_var)` copies that either
-;; hold a duplicate scratch GPR beside a root-GPR `val` or spill across a call/safepoint while their `val` is in a GPR.
-(def xa-air-ra-remat-vb-x64 (blocks (nb i64) valtbl vregs ra-res defs bad split0)
-  (let* ((ivinfo (xa-air-ra-res-ivinfo ra-res))
+      (xa-air-ra-rvb-pick (cdr ks) vbd uc
+        (if (and c (cdr c) (fx<= (car c) (if (equal (str (xa-air-inst-op (cdr (get vbd k)))) "l.val.bits") 6 16)))
+          (cons k acc) acc)))))
+;; Split cross-block fixnum copies and literal f32 spills in the existing bounded, arena-free x64 RA retry.
+(def xa-air-ra-remat-vb-x64 (fn vregs ra-res defs bad split0)
+  (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (valtbl (xa-air-fn-valtbl fn))
+         (o2 (xa-air-o2-only-fn-p fn)) (ivinfo (xa-air-ra-res-ivinfo ra-res))
          (cm (if (null ivinfo) (map) (xa-air-ra-rvb-cross-map (xa-air-ra-ivinfo-ivs ivinfo) (map))))
-         (ls (xa-air-ra-rvb-locs vregs 0 (vec-len vregs) (xa-air-ra-res-loc-map ra-res) cm (map) (map) nil))
-         (rm (nth 0 ls)) (vloc (nth 1 ls)) (i64sp (nth 2 ls)))
-    (if (or (not i64sp) (fx= (map-len rm) 0)) (cons defs split0)
-      (let ((vbd (xa-air-ra-rvb-scan-blks blocks 0 nb valtbl rm vloc defs bad (map) (map))))
+         (ls (xa-air-ra-rvb-locs vregs 0 (vec-len vregs) (xa-air-ra-res-loc-map ra-res) cm (map) (map) nil o2 (map)))
+         (rm (nth 0 ls)) (vloc (nth 1 ls)) (old (and (nth 2 ls) (fx> (map-len rm) 0)))
+         (extra (if o2 (xa-air-ra-spill-candidates fn (nth 3 ls) defs bad) (map))))
+    (if (and (not old) (fx= (map-len extra) 0)) (cons defs split0)
+      (let ((vbd (xa-air-ra-rvb-scan-blks blocks 0 nb valtbl (if old rm (map)) vloc defs bad extra (map))))
         (if (or (null vbd) (fx= (map-len vbd) 0)) (cons defs split0)
           (let* ((uc (xa-air-ra-rvb-cnt-blks blocks 0 nb vbd (map)))
                  (picked (xa-air-ra-rvb-pick (map-keys vbd) vbd uc nil)))
-            (if (null picked) (cons defs split0) (xa-air-ra-rvb-install picked vbd defs split0))))))))
+            (if (null picked) (cons defs split0) (xa-air-ra-spill-install picked vbd defs split0))))))))
 ;; End position of the last non-cold block in `ord`, or -1 when `blk-spans` is nil or every block is cold.
 (def- xa-air-ra-hot-end (ord blks blk-spans (hi i64)) -> i64
   (cond
