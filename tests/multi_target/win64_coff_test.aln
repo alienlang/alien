@@ -7,8 +7,9 @@
 (import sh :as sh)
 (import str :as s)
 (import runner_fixtures :only (count-substr-from has-substr-p))
-(import mt_test_helpers :only (exec-argv hex-nib seh-epi-pops-p seh-starts-rec-p seh-strip-comment seh-wr-rbp-p
-                               seh-wr-rsp-p tally3-check tally3-skip text-after))
+(import mt_test_helpers :only (exec-argv exec-sh hex-nib seh-epi-pops-p seh-starts-rec-p
+                               seh-strip-comment seh-wr-rbp-p seh-wr-rsp-p tally3-check
+                               tally3-skip text-after))
 
 ;; Check whether an executable file exists at the given absolute path.
 (def w4-tool-exists-p ((path str)) -> bool !fs-ro
@@ -773,9 +774,14 @@
           ok)
         (cdr objs)))))
 
-;; True when an instruction line overwrites rax/eax without reading it (the call result is discarded).
+;; True when an instruction line overwrites rax/eax without reading it (the call result is
+;; discarded). Only a mov or lea does so: `cmp $imm, %rax` and `add $imm, %rax` read it.
 (def w4-rax-killed-p ((ln str)) -> bool
-  (and (or (s/ends-with ln ", %rax") (s/ends-with ln ", %eax")) (not (s/contains ln "%rax,")) (not (s/contains ln "%eax,"))))
+  (and (or (s/ends-with ln ", %rax") (s/ends-with ln ", %eax"))
+       (or (s/contains ln "\tmov") (s/contains ln "\tlea"))
+       (not (s/contains ln "%rax,")) (not (s/contains ln "%eax,"))
+       (not (s/contains ln "%rax)"))
+       (not (s/contains ln "%ax,")) (not (s/contains ln "%al,"))))
 
 ;; True when an instruction line narrows eax into rax (movslq %eax,%rax or movl %eax,%eax).
 (def w4-narrow-line-p ((ln str)) -> bool
@@ -830,11 +836,17 @@
            (ints (w4-pal-ret-scan lines
                    (list "bind" "listen" "connect" "sendto" "recvfrom" "setsockopt" "getsockopt" "getsockname"
                          "shutdown" "WSAPoll" "closesocket" "ioctlsocket" "WSAStartup" "WSAGetLastError" "GetLastError"
-                         "CloseHandle" "WriteFile" "ReadFile" "VirtualFree" "SetFilePointerEx" "CreateDirectoryA"
-                         "DeleteFileA" "SleepConditionVariableSRW" "GetCurrentDirectoryA" "GetProcessTimes"
-                         "GetThreadTimes" "TlsAlloc" "TlsSetValue" "BCryptGenRandom" "GetFileAttributesExA")
+                         "CloseHandle" "WriteFile" "ReadFile" "VirtualFree" "SetFilePointerEx"
+                         "CreateDirectoryW"
+                         "DeleteFileW" "SleepConditionVariableSRW" "GetCurrentDirectoryW"
+                         "GetProcessTimes" "GetThreadTimes" "TlsAlloc" "TlsSetValue"
+                         "BCryptGenRandom" "MoveFileExW" "GetFileType"
+                         "GetFileInformationByHandle" "GetFileInformationByHandleEx"
+                         "GetModuleFileNameW" "MultiByteToWideChar" "WideCharToMultiByte")
                    t 0 nil))
-           (ptrs (w4-pal-ret-scan lines (list "VirtualAlloc" "socket" "accept" "CreateFileA" "GetStdHandle" "TlsGetValue")
+           (ptrs (w4-pal-ret-scan lines
+                   (list "VirtualAlloc" "socket" "accept" "CreateFileW" "GetStdHandle"
+                         "TlsGetValue" "GetCommandLineW" "FindFirstFileW")
                    nil 0 nil))
            (_ (if (pairp (cdr ints)) (print (cat "    un-narrowed 32-bit results: " (str (cdr ints)))) nil))
            (_ (if (pairp (cdr ptrs)) (print (cat "    truncated pointer results: " (str (cdr ptrs)))) nil))
@@ -918,10 +930,6 @@
       (and (fx= (nth 0 cb-l) 0) (fx= (nth 0 cb-p) 0) (equal (nth 1 cb-l) (nth 1 cb-p))
            (has-substr-p (nth 1 cb-l) "__alien_cb_0_add2") (fx= (nth 0 cb-r) 0)))))
 
-;; Repeat s n more times onto acc.
-(def w4-rep ((s str) (n i64) (acc str)) -> str
-  (if (fx<= n 0) acc (w4-rep s (fx- n 1) (cat acc s))))
-
 ;; Bindings `(a0 (cons n nil)) ...` for w4-big-frame-src.
 (def w4-big-binds ((i i64) (n i64) (acc str)) -> str
   (if (fx>= i n) acc (w4-big-binds (fx+ i 1) n (cat acc "(a" (str i) " (cons n nil)) "))))
@@ -983,29 +991,31 @@
                           " verified records, 0 uncovered rsp moves") ok)
         dir (cdr cases)))))
 
+;; Bundle a Win64 function that runs ops `pre`, n `push rdi` ops, and ops `post`, then returns.
+(def w4-push-frame ((pre str) (n i64) (post str)) -> (list any) !exec
+  (w4-bundle (cat "((0 \"f\")" pre (s/repeat " (20 7)" n) post " (21))")
+    "((tc-r15 . t) (win64 . t))"))
+
 ;; Win64 unwind for counted rbp frames with more than 30 pushes (mt2 r15 #2): SET_FPREG(rbp, 15) closes the prolog
 ;; right after the 30th push, a nonvolatile push past it fails closed, and real objects keep their .pdata/.xdata.
 (def w4-test-win64-big-frames ((st (list i64)) (dir str)) -> (list i64) (!io !fs !exec)
-  (let* ((opts "((tc-r15 . t) (win64 . t))")
-         (b40 (w4-bundle (cat "((0 \"f\") (18 5) (1 5 4)" (w4-rep " (20 7)" 40 "") " (12 4 8) (11 4 328) (19 5) (21))") opts))
+  (let* ((rbp " (18 5) (1 5 4)")
+         (b40 (w4-push-frame rbp 40 " (12 4 8) (11 4 328) (19 5)"))
          (st1 (tally3-check st "win64 unwind: 40 pushes after mov rbp,rsp keep 30 and SET_FPREG(rbp,15) ends the prolog at +64"
                 (and (fx= (nth 0 b40) 0)
                      (has-substr-p (nth 1 b40) " 64 ((push-nonvol 1 5) (alloc 6 8) (alloc 8 8)")
                      (has-substr-p (nth 1 b40) "(alloc 62 8) (alloc 64 8) (set-fpreg 64 5 15)))")
                      (not (has-substr-p (nth 1 b40) "(alloc 66 8)")))))
-         (b30 (w4-bundle (cat "((0 \"f\") (18 5) (1 5 4)" (w4-rep " (20 7)" 30 "") " (12 4 8) (11 4 248) (19 5) (21))") opts))
+         (b30 (w4-push-frame rbp 30 " (12 4 8) (11 4 248) (19 5)"))
          (st2 (tally3-check st1 "win64 unwind: exactly 30 pushes still describe every push before SET_FPREG(rbp,15)"
                 (and (fx= (nth 0 b30) 0) (has-substr-p (nth 1 b30) "(alloc 62 8) (alloc 64 8) (set-fpreg 64 5 15)))"))))
-         (bnv (w4-bundle (cat "((0 \"f\") (18 5) (1 5 4)" (w4-rep " (20 7)" 31 "") " (18 3) (12 4 8) (11 4 264) (19 5) (21))")
-                opts))
+         (bnv (w4-push-frame rbp 31 " (18 3) (12 4 8) (11 4 264) (19 5)"))
          (st3 (tally3-check st2 "win64 unwind: a nonvolatile push past the 30-push window fails closed"
                 (and (not (fx= (nth 0 bnv) 0))
                      (has-substr-p (nth 2 bnv) "nonvolatile push past the 30-push SET_FPREG window"))))
-         (bcut (w4-bundle (cat "((0 \"f\") (18 5) (1 5 4)" (w4-rep " (20 7)" 126 "") " (18 3) (12 4 8) (11 4 1024) (19 5) (21))")
-                 opts))
-         (bvol (w4-bundle (cat "((0 \"f\") (18 5) (1 5 4)" (w4-rep " (20 7)" 126 "") " (18 0) (20 7) (12 4 8) (11 4 1040) (19 5) (21))")
-                 opts))
-         (bnofp (w4-bundle (cat "((0 \"f\")" (w4-rep " (20 7)" 130 "") " (12 4 8) (11 4 1048) (21))") opts))
+         (bcut (w4-push-frame rbp 126 " (18 3) (12 4 8) (11 4 1024) (19 5)"))
+         (bvol (w4-push-frame rbp 126 " (18 0) (20 7) (12 4 8) (11 4 1040) (19 5)"))
+         (bnofp (w4-push-frame "" 130 " (12 4 8) (11 4 1048)"))
          (st4 (tally3-check st3 "win64 unwind: past the 255-byte prolog limit a nonvolatile push still fails closed, volatile ones are covered"
                 (and (not (fx= (nth 0 bcut) 0))
                      (has-substr-p (nth 2 bcut) "nonvolatile push past the 30-push SET_FPREG window")
@@ -1059,6 +1069,323 @@
                     (and (has-substr-p sf "$0x225c17d04") (has-substr-p sf "$0x7fffffffffffffff")))))
         (tally3-check st5 "win64 PAL: rt_pal_futex_wait saturates timeout_ns > 4294967294000000 (0xf423fffe17b80) before +999999"
           (and (has-substr-p fw "$0xf423fffe17b80") (has-substr-p fw "$0xfffffffe")))))))
+
+;; acc followed by the bytes written as hex digit pairs in h from index i.
+(def w4-hex-text ((h str) (i i64) (acc str)) -> str
+  (if (fx>= i (len h))
+    acc
+    (let ((hi (hex-nib (char-code-at h i))) (lo (hex-nib (char-code-at h (fx+ i 1)))))
+      (w4-hex-text h (fx+ i 2) (cat acc (bytes-byte (fx+ (fx* 16 hi) lo)))))))
+
+;; File names in Latin-1 letters, CJK, an emoji (a UTF-16 surrogate pair), and U+FFFD.
+(def w4-pal-names () -> (list str)
+  (list (w4-hex-text "c3a5c3a4c3b62e747874" 0 "")
+        (w4-hex-text "e697a5e69cace8aa9e2e747874" 0 "")
+        (w4-hex-text "f09f98802e747874" 0 "") (w4-hex-text "61efbfbd2e747874" 0 "")))
+
+;; (command line, argv, cli-args) cases. The first five are the examples in Microsoft's
+;; "Parsing C command-line arguments"; argv[0] keeps backslashes literal.
+(def w4-argv-cases () -> (list (list any))
+  (let* ((aao (w4-hex-text "c3a5c3a4c3b6" 0 ""))
+         (emoji (w4-hex-text "f09f9880" 0 ""))
+         (cjk (w4-hex-text "e697a5e69cace8aa9e" 0 ""))
+         (cjks (s/repeat cjk 1000))
+         (repl (w4-hex-text "efbfbd" 0 ""))
+         (low0 (cat "a" (w4-hex-text "c480" 0 "") (s/repeat "x" 100))))
+    (list
+      (list "p.exe \"abc\" d e" (list "p.exe" "abc" "d" "e") nil)
+      (list "p.exe a\\\\b d\"e f\"g h" (list "p.exe" "a\\\\b" "de fg" "h") nil)
+      (list "p.exe a\\\\\\\"b c d" (list "p.exe" "a\\\"b" "c" "d") nil)
+      (list "p.exe a\\\\\\\\\"b c\" d e" (list "p.exe" "a\\\\b c" "d" "e") nil)
+      (list "p.exe a\"b\"\" c d" (list "p.exe" "ab\" c d") nil)
+      (list (cat "\"C:\\Program Files\\" aao "\\p.exe\" x")
+        (list (cat "C:\\Program Files\\" aao "\\p.exe") "x") nil)
+      (list "\"C:\\dir\\\" x" (list "C:\\dir\\" "x") nil)
+      (list "C:\\a\" \"b\\\\p.exe x" (list "C:\\a b\\\\p.exe" "x") nil)
+      (list "p" (list "p") nil)
+      (list "" (list "") nil)
+      (list " x" (list "" "x") nil)
+      (list " a b" (list "" "a" "b") nil)
+      (list "p a b c d e f g h" (list "p" "a" "b" "c" "d" "e" "f" "g" "h") nil)
+      (list "p \"\" x \"\"" (list "p" "" "x" "") nil)
+      (list "p a\\\\ b\\" (list "p" "a\\\\" "b\\") nil)
+      (list "p \"a\\\\\" b" (list "p" "a\\" "b") nil)
+      (list "p\t \ta\t\tb \t" (list "p" "a" "b") nil)
+      (list "p \"a b" (list "p" "a b") nil)
+      (list "p \"\"\"a b\"\"\" c" (list "p" "\"a b\"" "c") nil)
+      (list "p \\\\\\\\ \\\"" (list "p" "\\\\\\\\" "\"") nil)
+      (list (cat "p " aao ".txt " emoji " \"" aao " " emoji "\"")
+        (list "p" (cat aao ".txt") emoji (cat aao " " emoji)) nil)
+      (list (cat "p " low0) (list "p" low0) nil)
+      (list (cat "p a" repl "b " repl) (list "p" (cat "a" repl "b") repl) nil)
+      (list cjk (list cjk) nil)
+      (list (cat "p " cjks) (list "p" cjks) nil)
+      (list "\"--\" a" (list "--" "a") nil)
+      (list "-- a -- b" (list "--" "a" "--" "b") (list "b"))
+      (list (cat "p a -- " aao " \"c d\" --") (list "p" "a" "--" aao "c d" "--")
+        (list aao "c d" "--"))
+      (list "p a --" (list "p" "a" "--") nil)
+      (list "p -- --" (list "p" "--" "--") (list "--"))
+      (list (cat "p " (s/repeat "\\" 3000) "\" " (s/repeat "x" 3000))
+        (list "p" (cat (s/repeat "\\" 1500) " " (s/repeat "x" 3000))) nil)
+      (list "p \"x\\\\\"\"y\" z" (list "p" "x\\\"y" "z") nil)
+      (list (cat "p " (s/repeat "x" 253)) (list "p" (s/repeat "x" 253)) nil))))
+
+;; acc followed by lines `tag[i]=<x>` for the elements of xs.
+(def w4-show-list ((tag str) (xs (list str)) (i i64) (acc str)) -> str
+  (if (null xs)
+    acc
+    (w4-show-list tag (cdr xs) (fx+ i 1) (cat acc tag "[" (str i) "]=<" (car xs) ">\n"))))
+
+;; Run every argv case; returns the number whose program output differs.
+(def w4-argv-bad ((exe str) (obj str) (cases (list (list any))) (bad i64)) -> i64 (!io !exec)
+  (if (null cases)
+    bad
+    (let* ((c (car cases))
+           (r (exec-argv (list exe obj (nth 0 c) "C:\\")))
+           (ok (and (fx= (nth 0 r) 0)
+                    (equal (nth 1 r)
+                      (w4-show-list "cli" (nth 2 c) 0
+                        (w4-show-list "argv" (nth 1 c) 0 "")))))
+           (_ (if ok nil
+                (print (cat "    argv mismatch for " (nth 0 c) ": " (nth 1 r) (nth 2 r))))))
+      (w4-argv-bad exe obj (cdr cases) (if ok bad (fx+ bad 1))))))
+
+;; Expected output of `fs <dir> <name>` in pc_win64_pal.aln.
+(def w4-fs-want () -> str
+  (cat "write: t\nappend: t\nread: hello world\nstat: (11 33188 nil)\nlstat: (11 33188 nil)\n"
+       "read far: hello world\nstat far: (11 33188 nil)\neaccess-x: nil\n"
+       "mkdir: t\nmkdir again: t\nstat dir: (0 16877 t)\n"
+       "rename: t\nstat gone: nil\nread gone: ERR\nread new: hello world\n"
+       "stat link: (5 1614834367 33188 nil)\nstat old: (3 -315521755 33188 nil)\n"
+       "lstat link: (0 41471 nil)\nstat dangling: nil\nlstat dangling: (0 41471 nil)\n"
+       "lstat denied.dedup: (2 33188 nil)\nlstat notag.reparse: ERR\n"
+       "stat ro.txt: (2 33060 nil)\nunlink: t\nunlink again: nil\n"
+       "bad utf-8 read: ERR\nbad utf-8 write: ERR\nbad utf-8 stat: ERR\n"))
+
+;; Run the file operations for each name on each object; returns the number of mismatches.
+(def w4-fs-bad ((exe str) (dir str) (objs (list str)) (names (list str)) (bad i64)) -> i64
+  (!io !exec)
+  (cond
+    ((null objs) bad)
+    ((null names) (w4-fs-bad exe dir (cdr objs) (w4-pal-names) bad))
+    (t
+     (let* ((nm (car names))
+            (r (exec-argv (list exe (car objs) (cat "p.exe fs \"" dir "\" " nm) "C:\\")))
+            (ok (and (fx= (nth 0 r) 0) (equal (nth 1 r) (w4-fs-want))))
+            (_ (if ok nil (print (cat "    fs mismatch for " nm ": " (nth 1 r) (nth 2 r)))))
+            (_rm (exec-argv (list "/bin/rm" "-rf" (cat dir "/" nm ".d")))))
+       (w4-fs-bad exe dir objs (cdr names) (if ok bad (fx+ bad 1)))))))
+
+;; ANSI Win32 path imports left in object text o.
+(def w4-ansi-imports ((o str) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names)
+    acc
+    (w4-ansi-imports o (cdr names)
+      (if (has-substr-p o (cat (car names) (bytes-byte 0))) (cons (car names) acc) acc))))
+
+;; Compile src for Win64 at each optimization level; true when every compile succeeds.
+(def w4-pal-build ((src str) (objs (list str)) (opts (list str))) -> bool !exec
+  (or (null objs)
+      (and (fx= 0 (nth 0 (exec-argv (list "./build/alien" "--target" "x86-64-pc-windows-msvc"
+                                      "--lib-dir" "lib" (car opts) "--file" src
+                                      "--out-obj" (car objs)))))
+           (w4-pal-build src (cdr objs) (cdr opts)))))
+
+;; Run (command line, cwd, host arguments, stdout) cases; true when every output matches.
+(def w4-pal-runs ((exe str) (obj str) (cases (list (list any))) (acc bool)) -> bool (!io !exec)
+  (if (null cases)
+    acc
+    (let* ((c (car cases))
+           (r (exec-argv (append (list exe obj (nth 0 c) (nth 1 c)) (nth 2 c))))
+           (ok (and (fx= (nth 0 r) 0) (equal (nth 1 r) (nth 3 c))))
+           (_ (if ok nil (print (cat "    " (nth 0 c) ": " (nth 1 r) (nth 2 r))))))
+      (w4-pal-runs exe obj (cdr cases) (and acc ok)))))
+
+;; sys-getcwd up to its 4096-byte buffer, and a cwd that is refused or not UTF-8.
+(def w4-pal-env-cases () -> (list (list any))
+  (let ((wide (s/repeat (w4-hex-text "e697a5" 0 "") 1365)))
+    (list (list "p cwd" "C" nil "cwd: C\n")
+          (list "p cwd" wide nil (cat "cwd: " wide "\n"))
+          (list "p cwd" (cat wide "x") nil "cwd: ERR\n")
+          (list "p cwd" "" nil "cwd: ERR\n")
+          (list "p cwd" (w4-hex-text "eda0bd" 0 "") nil "cwd: ERR\n"))))
+
+;; Command lines that are not valid UTF-16: `p fs <d> <name>` or a bad program name. Removing
+;; the quotes before the check would join `HI""LO` or `HI"LO` into U+1F600, and the program
+;; would replace and delete the existing file `a<U+1F600>`.
+(def w4-bad-lines ((d str)) -> (list str)
+  (let ((fs (cat "p fs \"" d "\" "))
+        (hi (w4-hex-text "eda0bd" 0 "")) (lo (w4-hex-text "edb880" 0 "")))
+    (list (cat fs "a" hi) (cat fs "a" lo) (cat "p a" hi "b") (cat "p " lo hi) hi
+          (cat fs "a" hi "\"\"" lo) (cat fs "a" hi "\"" lo) (cat fs "a" hi "\"" lo "\"")
+          (cat fs "\"a" hi "\"" lo) (cat fs "a" hi "\"\"\"\"" lo) (cat fs "a" hi "\\\"" lo)
+          (cat fs "\"a" hi "\"\"" lo "\"") (cat fs "\"a" hi "\"") (cat fs "\"a" lo "\"")
+          (cat hi "\"\"" lo) (cat "\"" hi "\"" lo) (cat "\"" hi "\"\"" lo "\""))))
+
+;; acc preceded by an exit case for each invalid command line.
+(def w4-line-cases ((lines (list str)) (acc (list (list any)))) -> (list (list any))
+  (if (null lines)
+    acc
+    (w4-line-cases (cdr lines) (cons (list (list (car lines) "C:\\") 1 "") acc))))
+
+;; (host arguments after the object, exit code, stderr) cases that stop before the program
+;; prints. An unpaired surrogate, or a failed argv check, allocation, or conversion, exits with
+;; code 1. It must not become U+FFFD, which names the existing file `a<U+FFFD>`, or leave the
+;; ANSI argv. The last case fails a check inside an emulated Win32 call.
+(def w4-pal-exit-cases ((d str)) -> (list (list any))
+  (w4-line-cases (w4-bad-lines d)
+    (list (list (list "p a" "C:\\" "check") 1 "")
+          (list (list "p a" "C:\\" "alloc") 1 "")
+          (list (list "p a" "C:\\" "utf8") 1 "")
+          (list (list "p a" "C:\\" "badfree") 77
+            "WIN64_FAIL: VirtualFree releases a live block\n"))))
+
+;; Run the exit cases on each object; true when each one has its exit code, its stderr, and no
+;; stdout.
+(def w4-pal-exits ((exe str) (objs (list str)) (all (list (list any)))
+                   (cases (list (list any))) (acc bool)) -> bool (!io !exec)
+  (cond
+    ((null objs) acc)
+    ((null cases) (w4-pal-exits exe (cdr objs) all all acc))
+    (t
+     (let* ((c (car cases))
+            (r (exec-argv (append (list exe (car objs)) (nth 0 c))))
+            (ok (equal r (list (nth 1 c) "" (nth 2 c))))
+            (_ (if ok nil (print (cat "    " (car objs) " " (str (nth 0 c)) ": " (str r))))))
+       (w4-pal-exits exe objs all (cdr cases) (and acc ok))))))
+
+;; True when file p, which no program may touch, is unchanged.
+(def w4-kept-p ((p str)) -> bool (!io !fs !fs-ro !try)
+  (and (not (null (sys-stat p))) (equal (read-file p) "keep") (null (sys-stat (cat p ".d")))))
+
+;; Run the direct PAL checks on fixture directory d once per working directory, on a 1 MiB
+;; stack (the Windows default).
+(def w4-pal-direct ((exe str) (d str) (objs (list str)) (cwds (list str)) (acc bool)) -> bool
+  (!io !exec)
+  (if (null cwds)
+    acc
+    (let* ((r (exec-argv (list "/bin/sh" "-c" "ulimit -s 1024 && exec \"$@\"" "sh"
+                           exe (car objs) "p" (car cwds) d)))
+           (ok (and (fx= (nth 0 r) 0) (has-substr-p (nth 1 r) "WIN64_PAL_DIRECT_OK")))
+           (_ (if ok nil (print (cat "    " (nth 1 r) (nth 2 r))))))
+      (w4-pal-direct exe d (cdr objs) (cdr cwds) (and acc ok)))))
+
+;; True when expression y occurs in an expression of worklist xs, at any depth.
+(def w4-has-expr-p ((xs (list any)) (y any)) -> bool
+  (if (null xs)
+    nil
+    (let ((x (car xs)))
+      (cond ((equal x y) t)
+            ((pairp x) (w4-has-expr-p (cons (car x) (cons (cdr x) (cdr xs))) y))
+            (t (w4-has-expr-p (cdr xs) y))))))
+
+;; acc preceded by the scratch buffer argument of each rt_win_wpath call in worklist xs, at any
+;; depth.
+(def w4-wpath-bufs ((xs (list any)) (acc (list any))) -> (list any)
+  (if (null xs)
+    acc
+    (let ((x (car xs)))
+      (if (pairp x)
+        (w4-wpath-bufs (cons (car x) (cons (cdr x) (cdr xs)))
+          (if (and (equal (car x) 'call) (equal (nth 1 x) "rt_win_wpath"))
+            (cons (nth 3 x) acc)
+            acc))
+        (w4-wpath-bufs (cdr xs) acc)))))
+
+;; Count the rt_win_wpath calls in routines rs whose scratch buffer is a 1040-byte alloca, the
+;; 520 WCHARs that rt_win_wpath may write; -1 when another size is found. Spill slots above the
+;; second buffer of rt_pal_rename hide a short one from the live checks.
+(def w4-wpath-scratch ((rs (list any)) (bufs (list any)) (n i64)) -> i64
+  (cond
+    ((pairp bufs)
+     (if (w4-has-expr-p (list (car rs)) (list (car bufs) 'i64 '(ptr->i64 (alloca 1040))))
+       (w4-wpath-scratch rs (cdr bufs) (fx+ n 1))
+       -1))
+    ((or (null rs) (null (cdr rs))) n)
+    (t (w4-wpath-scratch (cdr rs) (w4-wpath-bufs (list (nth 1 rs)) nil) n))))
+
+;; Execute Win64 programs against the emulated UTF-16 Win32 API of host_win64_pal.aln: the UCRT
+;; argv rules, UTF-8 file names through every path builtin, and the PAL stat, path, and cwd
+;; routines called directly.
+(def w4-test-win64-pal-live ((st (list i64)) (dir str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((fix "tests/multi_target/fixtures/leaf_cabi")
+         (gcc (w4-gcc))
+         (src (cat fix "/pc_win64_pal.aln"))
+         (objs (list (cat dir "/pal1.obj") (cat dir "/pal2.obj") (cat dir "/pals.obj")))
+         (built (w4-pal-build src objs (list "-O1" "-O2" "-Os")))
+         (st1 (tally3-check st "win64 PAL live: compile the test program at -O1..-Os" built))
+         (o2 (if built (read-file (nth 1 objs)) ""))
+         (left (w4-ansi-imports o2
+                 (list "CreateFileA" "GetFileAttributesExA" "CreateDirectoryA" "DeleteFileA"
+                       "MoveFileExA" "GetCurrentDirectoryA" "GetModuleFileNameA"
+                       "GetCommandLineA") nil))
+         (st2 (tally3-check st1 (cat "win64 PAL live: no ANSI path imports " (str left))
+                (and (null left) (has-substr-p o2 "CreateFileW")
+                     (has-substr-p o2 "GetCommandLineW"))))
+         (rts (car (parse-lisp
+                     (nth 1 (w4-compiler-call "xa-air-rt-pal-win-routines" "()")))))
+         (st2b (tally3-check st2 "win64 PAL: every path scratch holds 520 WCHARs"
+                 (and (w4-has-expr-p (list rts) '(call "rt_win_decode" src sb 520))
+                      (w4-has-expr-p (list rts)
+                        '((sb i64 (ptr->i64 (alloca 1040))) (w i64 sb) (cap i64 520)
+                          (res i64 -36)))
+                      (fx= (w4-wpath-scratch (cons nil rts) nil 0) 6)))))
+    (if (fx= (len gcc) 0)
+      (tally3-skip st2b "win64 PAL live: execution" "gcc")
+      (let* ((exe (cat dir "/pal_host"))
+             (hobj (cat dir "/pal_host.o"))
+             (b1 (exec-argv (list "./build/alien" "--target" "x86-64-linux" "-O1"
+                              "--lib-dir" fix "--lib-dir" "lib"
+                              "--caps" "io,fs-ro,ffi,try" "--out-obj" hobj
+                              "--file" (cat fix "/host_win64_pal.aln"))))
+             (b2 (if (fx= (nth 0 b1) 0)
+                   (exec-argv (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe hobj
+                                (cat fix "/win64_msabi_bridge.c") "-lm" "-pthread")) b1))
+             (d (cat dir "/pal"))
+             (mk (exec-sh (cat "mkdir -p '" d "' && cd '" d "' && "
+                            "printf hello >file.txt && printf old >old.txt && "
+                            "touch -d '2021-03-04 05:06:07.123456789 UTC' file.txt && "
+                            "touch -d '1960-01-02 03:04:05.678912345 UTC' old.txt && "
+                            "truncate -s 5000000000 big.bin && mkdir sub denied.dir && "
+                            "ln -s file.txt link && ln -s sub junction && "
+                            "ln -s file.txt denied.lnk && printf 1 >dedup.txt && "
+                            "printf 22 >denied.txt && printf 333 >locked.txt && "
+                            "truncate -s 5000000001 denied.big && printf 4444 >notag.txt && "
+                            "printf 55555 >notag.reparse && ln -s none dangling && "
+                            "ln -s none denied.dangling && ln -s sub denied.junction && "
+                            "printf 22 | tee denied.dedup locked.dedup denied.ro locked.ro "
+                            "notag.ro noinfo.txt >ro.txt && chmod 444 *.ro ro.txt && "
+                            "mkdir -m 555 ro.dir && "
+                            "printf keep >\"$(printf 'a\\357\\277\\275')\" && "
+                            "printf keep >\"$(printf 'a\\360\\237\\230\\200')\" && "
+                            "printf x >run.sh && chmod 755 run.sh")))
+             (st3 (tally3-check st2b "win64 PAL live: build the emulated Win32 host and files"
+                    (and (fx= (nth 0 b2) 0) (fx= (nth 0 mk) 0))))
+             (_ (if (fx= (nth 0 b2) 0) nil (print (nth 2 b2)))))
+        (if (not (and (fx= (nth 0 b2) 0) built))
+          st3
+          (let* ((ncase (len (w4-argv-cases)))
+                 (st4 (tally3-check st3 (cat "win64 PAL live: UTF-8 sys-argv and cli-args in "
+                                          (str ncase) " UCRT command lines")
+                        (fx= (w4-argv-bad exe (nth 1 objs) (w4-argv-cases) 0) 0)))
+                 (st5 (tally3-check st4 "win64 PAL live: file builtins on UTF-8 names"
+                        (fx= (w4-fs-bad exe d objs (w4-pal-names) 0) 0)))
+                 (long (cat "C:"
+                         (s/repeat (cat "\\" (w4-hex-text "c3a5f09f9880" 0 "")) 700)))
+                 (cwds (list "C:\\" long (w4-hex-text "eda0bd" 0 "")
+                         (cat "C:\\" (s/repeat "x" 516))
+                         (cat "C:\\" (s/repeat "x" 517)) (s/repeat "x" 40000)
+                         (s/repeat "x" 70000) ""))
+                 (st6 (tally3-check st5 "win64 PAL live: sys-getcwd limits"
+                        (w4-pal-runs exe (nth 1 objs) (w4-pal-env-cases) t)))
+                 (cases (w4-pal-exit-cases d))
+                 (st7 (tally3-check st6 "win64 PAL live: exit without exact UTF-8 argv"
+                        (and (w4-pal-exits exe objs cases cases t)
+                             (w4-kept-p (cat d "/a" (w4-hex-text "efbfbd" 0 "")))
+                             (w4-kept-p (cat d "/a" (w4-hex-text "f09f9880" 0 "")))))))
+            (tally3-check st7 "win64 PAL live: stat structs, FILETIMEs, long paths, leaks"
+              (w4-pal-direct exe d (append objs (append objs objs)) cwds t))))))))
 
 ;; Deterministic LCG step for signature generation.
 (def w4-lcg ((x i64)) -> i64
@@ -1195,7 +1522,8 @@
              (st8 (w4-test-classifier-agree st7))
              (st9 (w4-test-win64-big-frames st8 dir))
              (st10 (w4-test-win64-pal-threads st9 dir))
-             (st11 (w4-test-ror64 st10 dir))
+             (st10b (w4-test-win64-pal-live st10 dir))
+             (st11 (w4-test-ror64 st10b dir))
              (st12 (w4-test-coff-bounds st11))
              (p (nth 0 st12))
              (f (nth 1 st12))
