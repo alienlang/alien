@@ -13,12 +13,17 @@
   (import common_util :as _cu)
   (import db.types :as dbt)
 
+  ;; Sequence Result bindings, returning the first Err unchanged.
+  (defmacro try-ok (bs body)
+    (if (null bs) body
+      `(match ,(car (cdr (car bs))) ((res/Err e#) (res/Err e#)) ((res/Ok ,(car (car bs))) (try-ok ,(cdr bs) ,body)))))
+
+
   ;; Wire fields after validation, before computing ranking state or adding an overlay.
   (struct DecodedFts
     (flags i64) (nd i64) (live i64) (tot i64) (dl i32-vec)
     (deleted u8-vec) (has-deleted? bool) (docs (vec str)) (nt i64)
-    (tb str) (toff i32-vec) (ht-h i64-vec) (ht-t i32-vec) (mask i64)
-    (poff i32-vec) (posts i64-vec))
+    (tb str) (toff i32-vec) (ht-h i64-vec) (ht-t i32-vec) (mask i64) (poff i32-vec) (posts i64-vec))
 
   ;; True when byte b is an ASCII letter, digit, underscore, or UTF-8 multibyte byte (>= 128).
   (def- word-byte? ((b i64)) -> bool
@@ -30,15 +35,11 @@
 
   ;; Advance index past non-word delimiter bytes in s[i..n).
   (def- skip-delims ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (word-byte? (byte s i)))
-      i
-      (skip-delims s (fx+ i 1) n)))
+    (if (or (fx>= i n) (word-byte? (byte s i))) i (skip-delims s (fx+ i 1) n)))
 
   ;; Scan to the end of the current word token starting at i in s[i..n).
   (def- scan-word ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (not (word-byte? (byte s i))))
-      i
-      (scan-word s (fx+ i 1) n)))
+    (if (or (fx>= i n) (not (word-byte? (byte s i)))) i (scan-word s (fx+ i 1) n)))
 
   ;; True when lowercased term s is a common English stopword.
   (def fts-stopword? ((s str)) -> bool
@@ -66,8 +67,7 @@
 
   ;; True when string s ends with suffix suf and has length > min-len.
   (def- ends-with-min? ((s str) (suf str) (min-len i64)) -> bool
-    (let ((ns (len s)) (nf (len suf)))
-      (and (fx> ns min-len) (fx>= ns nf) (string-eq-at s (fx- ns nf) suf))))
+    (let ((ns (len s)) (nf (len suf))) (and (fx> ns min-len) (fx>= ns nf) (string-eq-at s (fx- ns nf) suf))))
 
   ;; Strip English plural suffix (-sses, -ies, -s excluding -ss) as step 1 of fts-stem.
   (def- stem-plural ((tok str)) -> str
@@ -76,16 +76,14 @@
         ((fx<= n 3) tok)
         ((ends-with-min? tok "sses" 5) (sub tok 0 (fx- n 2)))
         ((ends-with-min? tok "ies" 4) (cat (sub tok 0 (fx- n 3)) "i"))
-        ((and (fx= (byte tok (fx- n 1)) 115)
-              (not (fx= (byte tok (fx- n 2)) 115)))
+        ((and (fx= (byte tok (fx- n 1)) 115) (not (fx= (byte tok (fx- n 2)) 115)))
          (sub tok 0 (fx- n 1)))
         (t tok))))
 
   ;; Porter-lite suffix stripper over an already lowercased token.
   ;; Strips plurals first so e.g. "statements" and "statement" stem identically.
   (def fts-stem ((tok str)) -> str
-    (let* ((s (stem-plural tok))
-           (n (len s)))
+    (let* ((s (stem-plural tok)) (n (len s)))
       (cond
         ((fx<= n 3) s)
         ((ends-with-min? s "ation" 6) (cat (sub s 0 (fx- n 5)) "e"))
@@ -103,18 +101,14 @@
   ;; Normalize one raw token using the supplied options; returns "" when filtered out as a stopword.
   (def- normalize-tok ((stem? bool) (stopwords? bool) (raw str)) -> str
     (let* ((lo (bytes-ascii-downcase raw)))
-      (cond
-        ((and stopwords? (fts-stopword? lo)) "")
-        (stem? (fts-stem lo))
-        (t lo))))
+      (cond ((and stopwords? (fts-stopword? lo)) "") (stem? (fts-stem lo)) (t lo))))
 
   ;; Collect normalized tokens from s[i..n) into acc (in reverse order).
   (def- tokenize-loop ((stem? bool) (stopwords? bool) (s str) (i i64) (n i64) (acc (list str))) -> (list str)
     (let ((st (skip-delims s i n)))
       (if (fx>= st n)
         (reverse acc)
-        (let* ((en (scan-word s st n))
-               (tok (normalize-tok stem? stopwords? (sub s st en))))
+        (let* ((en (scan-word s st n)) (tok (normalize-tok stem? stopwords? (sub s st en))))
           (tokenize-loop stem? stopwords? s en n (if (fx> (len tok) 0) (cons tok acc) acc))))))
 
   ;; Tokenize and normalize text using the supplied options, returning tokens in document order.
@@ -125,13 +119,11 @@
   (def- hash-lower-slice ((s str) (i i64) (end i64) (h i64)) -> i64
     (if (fx>= i end)
       (if (fx= h 0) 1 h)
-      (let* ((b (_cu/lower (byte s i)))
-             (h1 (fxand (fx* (fxxor h b) 1099511628211) 1099511627775)))
+      (let* ((b (_cu/lower (byte s i))) (h1 (fxand (fx* (fxxor h b) 1099511628211) 1099511627775)))
         (hash-lower-slice s (fx+ i 1) end h1))))
 
   ;; Non-zero 40-bit FNV-1a hash of a whole already-lowercased string.
-  (def- hash-str ((s str)) -> i64
-    (hash-lower-slice s 0 (len s) 2166136261))
+  (def- hash-str ((s str)) -> i64 (hash-lower-slice s 0 (len s) 2166136261))
 
   ;; Copy bytes s[si..si+rem) lowercased into tbytes starting at ti.
   (def- copy-lower-to-u8 ((s str) (si i64) (rem i64) (tb !u8-vec) (ti i64)) -> !u8-vec
@@ -174,32 +166,25 @@
       ((fx>= i n) (vec (reverse req) (reverse opt) (reverse phrs) (reverse prefs)))
       ((fx<= (byte q i) 32) (parse-query-loop q (fx+ i 1) n req opt phrs prefs))
       ((fx= (byte q i) 34)
-       (let* ((j (bytes-find-byte q (fx+ i 1) 34))
-              (en (if (fx< j 0) n j))
-              (phr (sub q (fx+ i 1) en))
+       (let* ((j (bytes-find-byte q (fx+ i 1) 34)) (en (if (fx< j 0) n j)) (phr (sub q (fx+ i 1) en))
               (nxt (if (fx< j 0) n (fx+ j 1))))
          (parse-query-loop q nxt n req opt (cons phr phrs) prefs)))
       ((fx= (byte q i) 43)
-       (let* ((st (fx+ i 1))
-              (en (scan-word q st n)))
+       (let* ((st (fx+ i 1)) (en (scan-word q st n)))
          (if (fx> en st)
            (parse-query-loop q en n (cons (sub q st en) req) opt phrs prefs)
            (parse-query-loop q (fx+ i 1) n req opt phrs prefs))))
       ((word-byte? (byte q i))
-       (let* ((en (scan-word q i n))
-              (tok (sub q i en)))
+       (let* ((en (scan-word q i n)) (tok (sub q i en)))
          (if (and (fx< en n) (fx= (byte q en) 42))
            (parse-query-loop q (fx+ en 1) n req opt phrs (cons tok prefs))
            (parse-query-loop q en n req (cons tok opt) phrs prefs))))
       (t (parse-query-loop q (fx+ i 1) n req opt phrs prefs))))
 
   ;; Next power of two >= max(16, n).
-  (def- next-pow2 ((n i64) (p i64)) -> i64
-    (if (fx>= p n) p (next-pow2 n (fxshl p 1))))
+  (def- next-pow2 ((n i64) (p i64)) -> i64 (if (fx>= p n) p (next-pow2 n (fxshl p 1))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 8. Deterministic Binary Codec (AFTS v1 + Delta-Varint Postings + CRC32C)
-  ;; ---------------------------------------------------------------------------
+  ;; == 8. Deterministic Binary Codec (AFTS v1 + Delta-Varint Postings + CRC32C) ==
 
   ;; Append unsigned non-negative integer v as ULEB128 varint to sb.
   (def- push-varint! ((sb !strbuf) (v i64)) -> !strbuf
@@ -209,23 +194,17 @@
 
   ;; Encode doc_lens[i..n) as ULEB128 varints.
   (def- enc-doc-lens ((sb !strbuf) (dl i32-vec) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (enc-doc-lens (push-varint! sb (i32-vec-ref dl i)) dl (fx+ i 1) n)))
+    (if (fx>= i n) sb (enc-doc-lens (push-varint! sb (i32-vec-ref dl i)) dl (fx+ i 1) n)))
 
   ;; Encode deleted tombstone flags as a packed byte array.
   (def- enc-deleted ((sb !strbuf) (del u8-vec) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (enc-deleted (strbuf-push-byte! sb (u8-vec-ref del i)) del (fx+ i 1) n)))
+    (if (fx>= i n) sb (enc-deleted (strbuf-push-byte! sb (u8-vec-ref del i)) del (fx+ i 1) n)))
 
   ;; @opt-hot Encode one term's posting slice using delta-varint (doc_id delta, tf).
   (def- enc-term-posts ((sb !strbuf) (posts i64-vec) (i i64) (end i64) (prev-doc i64)) -> !strbuf
     (if (fx>= i end)
       sb
-      (let* ((p (i64-vec-ref posts i))
-             (d (fxshr p 20))
-             (tf (fxand p 1048575))
+      (let* ((p (i64-vec-ref posts i)) (d (fxshr p 20)) (tf (fxand p 1048575))
              ((sb1 !strbuf) (push-varint! sb (fx- d prev-doc)))
              ((sb2 !strbuf) (push-varint! sb1 tf)))
         (enc-term-posts sb2 posts (fx+ i 1) end d))))
@@ -238,10 +217,7 @@
       ((fx>= bi be) 1)
       (t
        (let ((ba (byte a ai)) (bb (byte b bi)))
-         (cond
-           ((fx< ba bb) -1)
-           ((fx> ba bb) 1)
-           (t (slice-cmp a (fx+ ai 1) ae b (fx+ bi 1) be)))))))
+         (cond ((fx< ba bb) -1) ((fx> ba bb) 1) (t (slice-cmp a (fx+ ai 1) ae b (fx+ bi 1) be)))))))
 
   ;; Fill i32-vec a[i..n) with 0..n-1.
   (def- fill-iota-i32 ((a !i32-vec) (i i64) (n i64)) -> !i32-vec
@@ -438,16 +414,14 @@
         ((fx< n 36) (res/Err (dbt/DbErrCorruptCkpt "afts: too short")))
         ((fx> n 67108864) (res/Err (dbt/DbErrCorruptCkpt "afts: exceeds 64 MiB limit")))
         (t
-         (let* ((body-len (fx- n 4))
-                (s (u8-vec->str data)))
+         (let* ((body-len (fx- n 4)) (s (u8-vec->str data)))
            (cond
              ((not (string-eq-at s 0 "AFTS"))
               (res/Err (dbt/DbErrCorruptCkpt "afts: bad magic")))
              ((not (fx= (bytes-u32-at s 4) 1))
               (res/Err (dbt/DbErrCorruptCkpt "afts: unsupported version")))
              (t
-              (let* ((tbl (dbt/crc32c-make-table))
-                     (got-crc (bytes-u32-at s body-len))
+              (let* ((tbl (dbt/crc32c-make-table)) (got-crc (bytes-u32-at s body-len))
                      (exp-crc (dbt/crc32c-u8-with-table tbl data 0 body-len)))
                 (if (not (fx= got-crc exp-crc))
                   (res/Err (dbt/DbErrCorruptCkpt "afts: crc32c mismatch"))
@@ -455,10 +429,7 @@
 
   ;; Decode validated AFTS v1 body fields after header and CRC32C checks.
   (def- fts-decode-body ((s str) (body-len i64)) -> (res/Result DecodedFts dbt/DbErr)
-    (let* ((flags (bytes-u32-at s 8))
-           (nd (bytes-u32-at s 12))
-           (live (bytes-u32-at s 16))
-           (nt (bytes-u32-at s 20))
+    (let* ((flags (bytes-u32-at s 8)) (nd (bytes-u32-at s 12)) (live (bytes-u32-at s 16)) (nt (bytes-u32-at s 20))
            (tot (bytes-i64-at s 24)))
       (cond
         ((not (fx= (fxand flags 7) flags))
@@ -473,47 +444,29 @@
         ((or (fx> nd 16777216) (fx>= nt 2097152))
          (res/Err (dbt/DbErrCorruptCkpt "afts: header counts exceed index limits")))
         (t
-         (match (dec-doc-lens s 32 body-len 0 nd (i32-vec-make nd 0))
-           ((res/Err e) (res/Err e))
-           ((res/Ok dlpr)
-             (let ((dl (car dlpr))
-                   (p1 (cdr dlpr)))
+         (try-ok ((dlpr (dec-doc-lens s 32 body-len 0 nd (i32-vec-make nd 0))))
+           (let ((dl (car dlpr)) (p1 (cdr dlpr)))
                (if (fx> nd (fx- body-len p1))
                  (res/Err (dbt/DbErrCorruptCkpt "afts: truncated tombstones"))
-                 (match (dec-deleted s p1 0 nd (u8-vec-make nd 0) nil dl live tot)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok delpr)
-                     (let* ((ht-cap (next-pow2 (fx* (fx+ nt 1) 2) 16))
-                            (mask (fx- ht-cap 1))
+                 (try-ok ((delpr (dec-deleted s p1 0 nd (u8-vec-make nd 0) nil dl live tot)))
+                   (let* ((ht-cap (next-pow2 (fx* (fx+ nt 1) 2) 16)) (mask (fx- ht-cap 1))
                             (init-tb
                               (if (fx= nt 0)
                                 16
-                                (let ((e (fx* nt 8)))
-                                  (cond
-                                    ((fx< e 256) 256)
-                                    ((fx> e 65536) 65536)
-                                    (t e)))))
+                                (let ((e (fx* nt 8))) (cond ((fx< e 256) 256) ((fx> e 65536) 65536) (t e)))))
                             (init-pc
                               (if (fx= nt 0)
                                 0
-                                (let ((e (fx/ body-len 12)))
-                                  (cond
-                                    ((fx< e 64) 64)
-                                    ((fx> e 65536) 65536)
-                                    (t e))))))
-                       (match (dec-all-terms s (fx+ p1 nd) body-len 0 nt nd dl 0 0 0 t 0
+                                (let ((e (fx/ body-len 12))) (cond ((fx< e 64) 64) ((fx> e 65536) 65536) (t e))))))
+                       (try-ok ((tr (dec-all-terms s (fx+ p1 nd) body-len 0 nt nd dl 0 0 0 t 0
                                 (strbuf-new init-tb) (i32-vec-make (fx+ nt 1) 0)
                                 (i32-vec-make (fx+ nt 1) 0) (i64-vec-make init-pc 0) 0 init-pc
-                                (i64-vec-make ht-cap 0) (i32-vec-make ht-cap 0) mask)
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok tr)
-                          (if (fx> nd (fx- body-len (at tr 6)))
+                                (i64-vec-make ht-cap 0) (i32-vec-make ht-cap 0) mask)))
+                         (if (fx> nd (fx- body-len (at tr 6)))
                             (res/Err (dbt/DbErrCorruptCkpt "afts: truncated doc text"))
-                            (match (dec-docs s (at tr 6) body-len 0 nd (vec-make nd ""))
-                              ((res/Err e) (res/Err e))
-                              ((res/Ok dpr)
-                               (if (not (fx= (cdr dpr) body-len))
+                            (try-ok ((dpr (dec-docs s (at tr 6) body-len 0 nd (vec-make nd ""))))
+                              (if (not (fx= (cdr dpr) body-len))
                                  (res/Err (dbt/DbErrCorruptCkpt "afts: trailing bytes"))
                                  (res/Ok (make-decodedfts flags nd live tot dl (car delpr)
                                            (cdr delpr) (car dpr) nt (at tr 0) (at tr 1)
-                                           (at tr 4) (at tr 5) mask (at tr 2) (at tr 3)))))))))))))))))))))
+                                           (at tr 4) (at tr 5) mask (at tr 2) (at tr 3)))))))))))))))))

@@ -50,9 +50,7 @@
   ;; Render a parameterized SQL equivalent of graph-edge-range(id1, atype, pos, limit), clamping negative pos/limit to 0.
   (def graph-render-edge-range-sql ((d sr/SqlDialect) (id1 i64) (atype sym) (pos i64) (limit i64))
       -> sr/RenderedSql
-    (let ((p (match d
-               (sr/DialectPostgres (vec "$1" "$2" "$3" "$4"))
-               (sr/DialectSqlite (vec "?1" "?2" "?3" "?4"))))
+    (let ((p (match d (sr/DialectPostgres (vec "$1" "$2" "$3" "$4")) (sr/DialectSqlite (vec "?1" "?2" "?3" "?4"))))
           (lim0 (if (fx> limit 0) limit 0))
           (pos0 (if (fx> pos 0) pos 0)))
       (sr/make-renderedsql

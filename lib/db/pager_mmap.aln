@@ -57,9 +57,7 @@
   ;; Register set by pager-mmap-get / pager-mmap-scan: 1 when the mapping served the call, 0 when it fell back.
   (def pager-ix-mmap-served () -> i64 (mx serv))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 1. Mapped-page header and fixnum guards
-  ;; ---------------------------------------------------------------------------
+  ;; == 1. Mapped-page header and fixnum guards ==
 
   ;; A word copied out of the mapping by a bulk read, or the largest fixnum when it lies outside the fixnum range.
   (defmacro fxw (v) `(let ((fxw-v ,v)) (if (fixnump fxw-v) fxw-v (FIXMAX))))
@@ -69,14 +67,10 @@
   (def- hdr-ok-p ((w0 i64) (n i64) (w4 i64)) -> bool
     (and (fx= (fxand w0 4294967295) (PG-MAGIC)) (or (fx= (fxshr w0 32) 1) (fx= (fxshr w0 32) 2)) (wb/layout-ok-p n w4)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 2. Window lower bound and mapped fallback search (small 5-cache-line reads)
-  ;; ---------------------------------------------------------------------------
+  ;; == 2. Window lower bound and mapped fallback search (small 5-cache-line reads) ==
 
   ;; Mapped word at byte off, or -1 when it lies outside the fixnum range (a word no pager page holds).
-  (def- mrd ((h i64) (off i64)) -> i64 (!fs-ro)
-    (let ((w (fd-mmap-read-i64 h off)))
-      (if (fixnump w) w -1)))
+  (def- mrd ((h i64) (off i64)) -> i64 (!fs-ro) (let ((w (fd-mmap-read-i64 h off))) (if (fixnump w) w -1)))
 
   ;; Binary lower bound of key over the 16-entry window wv (5 comparisons, returning 0..16).
   (def- win-lb ((wv i64-vec) (key i64)) -> i64
@@ -127,15 +121,11 @@
         ((fx< (mrd h (fx+ poff (fxshl (fx+ eb (fxshl g 1)) 3))) key) (mup-ix h poff eb n key g 1))
         (t (mdown-ix h poff eb key g 1)))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 3. 6-arg zero-spill descent, point lookup, inline row run and range scan
-  ;; ---------------------------------------------------------------------------
+  ;; == 3. 6-arg zero-spill descent, point lookup, inline row run and range scan ==
 
   ;; Point lookup on resident leaf frame p (entry base eb, n entries) with zero heap allocations.
   (def- rleaf-get ((st !i64-vec) (p i64) (eb i64) (n i64) (key i64) (lo i64) (hi i64)) -> !i64-vec
-    (let* ((peb (fx+ p eb))
-           (pos (gp/lb-bounded-ix st peb n key lo hi))
-           (w (fx+ peb (fxshl pos 1)))
+    (let* ((peb (fx+ p eb)) (pos (gp/lb-bounded-ix st peb n key lo hi)) (w (fx+ peb (fxshl pos 1)))
            (hit (and (fx< pos n) (fx= (rd-fx st w) key)))
            (v (if hit (rd st (fx+ w 1)) 0)))
       (wr (wr (wr st (mx serv) 1) (pg/pager-ix-found) (if hit 1 0)) (pg/pager-ix-val) v)))
@@ -209,8 +199,7 @@
 
   ;; Sync mapped-leaf header cache epoch against (writes, h); clears st[35648..68415] (32K slots) only on WAL clobber or epoch wrap.
   (def- mcache-sync ((st !i64-vec) (h i64)) -> !i64-vec
-    (let* ((w (rd-fx st (pg/pager-ix-writes)))
-           (ep0 (fx+ (rd-fx st 308) 1))
+    (let* ((w (rd-fx st (pg/pager-ix-writes))) (ep0 (fx+ (rd-fx st 308) 1))
            (wipe (or (not (fx= (rd-fx st 309) 0)) (fx>= ep0 4194303)))
            ((s1 !i64-vec) (if wipe (gp/zero-range st 35648 32768) st))
            (ep (if wipe 1 ep0)))
@@ -229,8 +218,7 @@
 
   ;; Cold mapped-page header read for mdesc-get (populates verified leaf-header cache when wblen == 0).
   (def- mdesc-get-map-miss ((st0 !i64-vec) (h i64) (pid i64) (key i64) (depth i64) (lo i64) (hi i64)) -> !i64-vec (!fs-ro)
-    (let* ((poff (fxshl pid 12))
-           (hv (fd-mmap-read-i64-vec h poff 8))
+    (let* ((poff (fxshl pid 12)) (hv (fd-mmap-read-i64-vec h poff 8))
            (w0r (i64-vec-ref hv 0)) (nr (i64-vec-ref hv 3)) (w4r (i64-vec-ref hv 4))
            (w5r (i64-vec-ref hv 5)) (rr (i64-vec-ref hv 6))
            (fok (and (fixnump w0r) (fixnump nr) (fixnump w4r)))
@@ -251,16 +239,14 @@
 
   ;; Cold mapped-page step for mdesc-get: checks verified leaf-header cache (1 mmap call instead of 2 on hit).
   (def- mdesc-get-map ((st !i64-vec) (pid i64) (key i64) (depth i64) (lo i64) (hi i64)) -> !i64-vec (!fs-ro)
-    (let* ((h (rd-fx st (mx h)))
-           (ep (rd-fx st 308))
+    (let* ((h (rd-fx st (mx h))) (ep (rd-fx st 308))
            (mc-ok (and (fx= (rd-fx st (pg/pager-ix-wblen)) 0) (fx>= pid 0) (fx< pid 1048576) (fx> ep 0)
                        (fx= (rd-fx st 306) (rd-fx st (pg/pager-ix-writes)))
                        (fx= (rd-fx st 307) h) (fx= (rd-fx st 309) 0))))
       (if mc-ok
         (let ((ent (rd-fx st (fx+ 35648 (fxand pid 32767)))))
           (if (fx= (fxshr ent 17) (fxor (fxshl ep 20) pid))
-            (let ((eb (fx+ 8 (fxshl (fxand (fxshr ent 9) 255) 1)))
-                  (n (fxand (fxshr ent 1) 255)))
+            (let ((eb (fx+ 8 (fxshl (fxand (fxshr ent 9) 255) 1))) (n (fxand (fxshr ent 1) 255)))
               (mleaf-get-win st h (fxshl pid 12) eb n key lo hi))
             (mdesc-get-map-miss st h pid key depth lo hi)))
         (mdesc-get-map-miss st h pid key depth lo hi))))
@@ -272,8 +258,7 @@
       (let ((b (pg/pager-res-base st pid depth)))
         (cond
           ((fx>= b 0)
-           (let* ((ty (fxshr (rd-fx st b) 32))
-                  (n (rd-fx st (fx+ b 3)))
+           (let* ((ty (fxshr (rd-fx st b) 32)) (n (rd-fx st (fx+ b 3)))
                   (eb (fx+ 8 (fxshl (fxand (fxshr (rd-fx st (fx+ b 4)) 32) 65535) 1))))
              (cond
                ((fx= ty 1)
@@ -286,8 +271,7 @@
                ((fx= ty 2) (rleaf-get st b eb n key lo hi))
                (t (wr st (mx serv) 0)))))
           ((fx< b -1)
-           (let* ((p (fx- -2 b)) ((s1 !i64-vec) (gp/gap-close st p))
-                  (n (rd-fx s1 (fx+ p 3)))
+           (let* ((p (fx- -2 b)) ((s1 !i64-vec) (gp/gap-close st p)) (n (rd-fx s1 (fx+ p 3)))
                   (eb (fx+ 8 (fxshl (fxand (fxshr (rd-fx s1 (fx+ p 4)) 32) 65535) 1))))
              (rleaf-get s1 p eb n key lo hi)))
           ((and (fx>= pid 2) (fx< pid (rd-fx st (mx np)))) (mdesc-get-map st pid key depth lo hi))
@@ -321,8 +305,7 @@
       ((fx>= cnt limit) (wr (wr (wr st (pg/pager-ix-scan-n) cnt) (pg/pager-ix-val) sum) (mx serv) 1))
       ((fx>= e end) (wr (wr (wr st (pg/pager-ix-scan-n) cnt) (pg/pager-ix-val) sum) (mx serv) 2))
       (t
-       (let ((k (i64-vec-ref ev e))
-             (v (i64-vec-ref ev (fx+ e 1))))
+       (let ((k (i64-vec-ref ev e)) (v (i64-vec-ref ev (fx+ e 1))))
          (cond
            ((not (and (fixnump k) (fixnump v))) (wr st (mx serv) 0))
            ((fx> k hi) (wr (wr (wr st (pg/pager-ix-scan-n) cnt) (pg/pager-ix-val) sum) (mx serv) 1))
@@ -334,8 +317,7 @@
 
   ;; Scan resident leaf frame p from entry i (n entries from word eb) without allocating any temporary vector.
   (def- mwalk-res-one ((st !i64-vec) (p i64) (i i64) (n i64) (eb i64) (hi i64) (limit i64) (mask i64)) -> !i64-vec
-    (let* ((cnt (rd-fx st (pg/pager-ix-scan-n)))
-           (sum (rd st (pg/pager-ix-val)))
+    (let* ((cnt (rd-fx st (pg/pager-ix-scan-n))) (sum (rd st (pg/pager-ix-val)))
            (want (if (not (fx= mask 0)) (fx- n i) (fx- limit cnt)))
            (take (if (fx< (fx- n i) want) (fx- n i) want))
            (e0 (fx+ p (fx+ eb (fxshl i 1))))
@@ -348,8 +330,7 @@
       ((fx>= cnt limit) (wr (wr (wr st (pg/pager-ix-scan-n) cnt) (pg/pager-ix-val) sum) (mx serv) 1))
       ((fx>= e end) (wr (wr (wr st (pg/pager-ix-scan-n) cnt) (pg/pager-ix-val) sum) (mx serv) 2))
       (t
-       (let ((k (rd-fx st e))
-             (v (rd st (fx+ e 1))))
+       (let ((k (rd-fx st e)) (v (rd st (fx+ e 1))))
          (cond
            ((fx> k hi) (wr (wr (wr st (pg/pager-ix-scan-n) cnt) (pg/pager-ix-val) sum) (mx serv) 1))
            ((not (fx= (fxand k mask) mask)) (mrun-res st (fx+ e 2) end hi limit cnt sum mask))
@@ -400,8 +381,7 @@
                 (let (((s1 !i64-vec) (mwalk-res-one s0 p 0 n eb hi limit mask)))
                   (if (fx= (rd-fx s1 (mx serv)) 2) (mwalk-sib s1 right pid hi limit (fx- hops 1) mask) s1)))))
            ((and (fx>= pid 2) (fx< pid (rd-fx st (mx np))))
-            (let* ((h (rd-fx st (mx h)))
-                   (hv (fd-mmap-read-i64-vec h (fxshl pid 12) 7))
+            (let* ((h (rd-fx st (mx h))) (hv (fd-mmap-read-i64-vec h (fxshl pid 12) 7))
                    (w0r (i64-vec-ref hv 0)) (nr (i64-vec-ref hv 3)) (w4r (i64-vec-ref hv 4)) (rr (i64-vec-ref hv 6))
                    (fok (and (fixnump w0r) (fixnump nr) (fixnump w4r)))
                    (w0 (if fok w0r 0)) (n (if fok nr 0)) (w4 (if fok w4r 0))
@@ -413,8 +393,7 @@
 
   ;; Finish a scan from resident starting leaf frame p (entry base eb, n entries, start slot i, page pid).
   (def- scan-from-res ((st !i64-vec) (p i64) (eb i64) (n i64) (i i64) (pid i64)) -> !i64-vec (!fs-ro)
-    (let* ((hi (rd st (mx ref))) (limit (rd-fx st (mx n))) (mask (rd-fx st (mx eb)))
-           (right (rd-fx st (fx+ p 6)))
+    (let* ((hi (rd st (mx ref))) (limit (rd-fx st (mx n))) (mask (rd-fx st (mx eb))) (right (rd-fx st (fx+ p 6)))
            ((s1 !i64-vec) (mwalk-res-one (wr (wr st (pg/pager-ix-scan-n) 0) (pg/pager-ix-val) 0) p i n eb hi limit mask)))
       (if (not (fx= (rd-fx s1 (mx serv)) 2))
         s1
@@ -427,8 +406,7 @@
   ;; scans (like index equality lookups) complete in 2 reads (5 cache lines) instead of 3+ reads.
   (def- mleaf-scan-start ((st !i64-vec) (h i64) (pid i64) (eb i64) (n i64) (rr i64) (key i64) (lo i64) (hi i64))
       -> !i64-vec (!fs-ro)
-    (let* ((poff (fxshl pid 12))
-           (shi (rd st (mx ref))) (limit (rd-fx st (mx n))) (mask (rd-fx st (mx eb)))
+    (let* ((poff (fxshl pid 12)) (shi (rd st (mx ref))) (limit (rd-fx st (mx n))) (mask (rd-fx st (mx eb)))
            (np (rd-fx st (mx np))) (npg (rd-fx st (pg/pager-ix-npages)))
            (hcap (fx+ np (fxshr (i64-vec-len st) 9)))
            (hops (if (fx< npg hcap) npg hcap))
@@ -457,8 +435,7 @@
 
   ;; Cold mapped-page header read for mdesc-scan (populates verified leaf-header cache when wblen == 0).
   (def- mdesc-scan-map-miss ((st0 !i64-vec) (h i64) (pid i64) (key i64) (depth i64) (lo i64) (hi i64)) -> !i64-vec (!fs-ro)
-    (let* ((poff (fxshl pid 12))
-           (hv (fd-mmap-read-i64-vec h poff 8))
+    (let* ((poff (fxshl pid 12)) (hv (fd-mmap-read-i64-vec h poff 8))
            (w0r (i64-vec-ref hv 0)) (nr (i64-vec-ref hv 3)) (w4r (i64-vec-ref hv 4))
            (w5r (i64-vec-ref hv 5)) (rr (i64-vec-ref hv 6))
            (fok (and (fixnump w0r) (fixnump nr) (fixnump w4r)))
@@ -479,16 +456,14 @@
 
   ;; Cold mapped-page step for mdesc-scan: checks verified leaf-header cache (1 mmap call on short scans, lazy rr read).
   (def- mdesc-scan-map ((st !i64-vec) (pid i64) (key i64) (depth i64) (lo i64) (hi i64)) -> !i64-vec (!fs-ro)
-    (let* ((h (rd-fx st (mx h)))
-           (ep (rd-fx st 308))
+    (let* ((h (rd-fx st (mx h))) (ep (rd-fx st 308))
            (mc-ok (and (fx= (rd-fx st (pg/pager-ix-wblen)) 0) (fx>= pid 0) (fx< pid 1048576) (fx> ep 0)
                        (fx= (rd-fx st 306) (rd-fx st (pg/pager-ix-writes)))
                        (fx= (rd-fx st 307) h) (fx= (rd-fx st 309) 0))))
       (if mc-ok
         (let ((ent (rd-fx st (fx+ 35648 (fxand pid 32767)))))
           (if (fx= (fxshr ent 17) (fxor (fxshl ep 20) pid))
-            (let ((eb (fx+ 8 (fxshl (fxand (fxshr ent 9) 255) 1)))
-                  (n (fxand (fxshr ent 1) 255))
+            (let ((eb (fx+ 8 (fxshl (fxand (fxshr ent 9) 255) 1))) (n (fxand (fxshr ent 1) 255))
                   (rr (if (fx= (fxand ent 1) 1) 0 -1)))
               (mleaf-scan-start st h pid eb n rr key lo hi))
             (mdesc-scan-map-miss st h pid key depth lo hi)))
@@ -512,12 +487,10 @@
                        (chi (if (fx< i n) (rd-fx st (fx+ peb (fxshl i 1))) hi)))
                   (mdesc-scan st c key (fx+ depth 1) clo chi)))
                ((fx= ty 2)
-                (let ((pos (gp/lb-bounded-ix st (fx+ b eb) n key lo hi)))
-                  (scan-from-res st b eb n pos pid)))
+                (let ((pos (gp/lb-bounded-ix st (fx+ b eb) n key lo hi))) (scan-from-res st b eb n pos pid)))
                (t (wr st (mx serv) 0)))))
           ((fx< b -1)
-           (let* ((p (fx- -2 b)) ((s1 !i64-vec) (gp/gap-close st p))
-                  (n (rd-fx s1 (fx+ p 3)))
+           (let* ((p (fx- -2 b)) ((s1 !i64-vec) (gp/gap-close st p)) (n (rd-fx s1 (fx+ p 3)))
                   (eb (fx+ 8 (fxshl (fxand (fxshr (rd-fx s1 (fx+ p 4)) 32) 65535) 1)))
                   (pos (gp/lb-bounded-ix s1 (fx+ p eb) n key lo hi)))
              (scan-from-res s1 p eb n pos pid)))
@@ -557,8 +530,7 @@
   ;; mleaf-run of a resident leaf at frame word p: the lower bound of key, then the frame entries up to hi; serv = 0
   ;; only when they run to the leaf's end and it has a right sibling (zero heap allocation).
   (def- frame-run ((st !i64-vec) (p i64) (eb i64) (n i64) (key i64) (hi i64) (lo i64) (hb i64)) -> !i64-vec
-    (let* ((peb (fx+ p eb))
-           (i (gp/lb-bounded-ix st peb n key lo hb))
+    (let* ((peb (fx+ p eb)) (i (gp/lb-bounded-ix st peb n key lo hb))
            ((s2 !i64-vec) (frame-copy st (fx+ peb (fxshl i 1)) (fx+ peb (fxshl n 1)) hi 0))
            (e (fx+ i (rd-fx s2 (pg/pager-ix-scan-n)))))
       (wr s2 (mx serv) (if (or (fx< e n) (fx= (rd-fx s2 (fx+ p 6)) 0)) 1 0))))
@@ -567,17 +539,14 @@
   (def- frame-copy ((st !i64-vec) (w i64) (end i64) (hi i64) (cnt i64)) -> !i64-vec
     (if (or (fx>= w end) (fx> (rd-fx st w) hi) (fx>= cnt (pg/pager-scan-max)))
       (wr st (pg/pager-ix-scan-n) cnt)
-      (let ((o (pg/pager-ix-scan-key cnt))
-            (k (rd-fx st w))
-            (v (rd st (fx+ w 1))))
+      (let ((o (pg/pager-ix-scan-key cnt)) (k (rd-fx st w)) (v (rd st (fx+ w 1))))
         (frame-copy (wr (wr st o k) (fx+ o 1) v) (fx+ w 2) end hi (fx+ cnt 1)))))
 
   ;; Copy window entries j..15 with key <= hi to scan pairs cnt..; serv becomes 0 if any word lies outside fixnum.
   (def- win-copy ((st !i64-vec) (wv i64-vec) (j i64) (hi i64) (cnt i64)) -> !i64-vec
     (if (fx>= j 16)
       (wr st (pg/pager-ix-scan-n) cnt)
-      (let ((k (i64-vec-ref wv (fxshl j 1)))
-            (v (i64-vec-ref wv (fx+ (fxshl j 1) 1))))
+      (let ((k (i64-vec-ref wv (fxshl j 1))) (v (i64-vec-ref wv (fx+ (fxshl j 1) 1))))
         (cond
           ((not (fixnump k)) (wr st (mx serv) 0))
           ((fx> k hi) (wr st (pg/pager-ix-scan-n) cnt))
@@ -608,8 +577,7 @@
 
   ;; Cold mapped-page header read for mdesc-run (populates verified leaf-header cache when wblen == 0).
   (def- mdesc-run-map-miss ((st0 !i64-vec) (h i64) (pid i64) (key i64) (depth i64) (lo i64) (hi i64)) -> !i64-vec (!fs-ro)
-    (let* ((poff (fxshl pid 12))
-           (hv (fd-mmap-read-i64-vec h poff 8))
+    (let* ((poff (fxshl pid 12)) (hv (fd-mmap-read-i64-vec h poff 8))
            (w0r (i64-vec-ref hv 0)) (nr (i64-vec-ref hv 3)) (w4r (i64-vec-ref hv 4))
            (w5r (i64-vec-ref hv 5)) (rr (i64-vec-ref hv 6))
            (fok (and (fixnump w0r) (fixnump nr) (fixnump w4r)))
@@ -631,16 +599,14 @@
 
   ;; Cold mapped-page step for mdesc-run: checks verified leaf-header cache (1 mmap call instead of 2 on hit).
   (def- mdesc-run-map ((st !i64-vec) (pid i64) (key i64) (depth i64) (lo i64) (hi i64)) -> !i64-vec (!fs-ro)
-    (let* ((h (rd-fx st (mx h)))
-           (ep (rd-fx st 308))
+    (let* ((h (rd-fx st (mx h))) (ep (rd-fx st 308))
            (mc-ok (and (fx= (rd-fx st (pg/pager-ix-wblen)) 0) (fx>= pid 0) (fx< pid 1048576) (fx> ep 0)
                        (fx= (rd-fx st 306) (rd-fx st (pg/pager-ix-writes)))
                        (fx= (rd-fx st 307) h) (fx= (rd-fx st 309) 0))))
       (if mc-ok
         (let ((ent (rd-fx st (fx+ 35648 (fxand pid 32767)))))
           (if (fx= (fxshr ent 17) (fxor (fxshl ep 20) pid))
-            (let ((eb (fx+ 8 (fxshl (fxand (fxshr ent 9) 255) 1)))
-                  (n (fxand (fxshr ent 1) 255))
+            (let ((eb (fx+ 8 (fxshl (fxand (fxshr ent 9) 255) 1))) (n (fxand (fxshr ent 1) 255))
                   (rr (if (fx= (fxand ent 1) 1) 0 1))
                   (rhi (rd st (mx ix))))
               (mapped-run-win st h (fxshl pid 12) eb n rr key rhi lo hi))
@@ -667,8 +633,7 @@
                ((fx= ty 2) (let ((rhi (rd st (mx ix)))) (frame-run st b eb n key rhi lo hi)))
                (t (wr st (mx serv) 0)))))
           ((fx< b -1)
-           (let* ((p (fx- -2 b)) ((s1 !i64-vec) (gp/gap-close st p))
-                  (n (rd-fx s1 (fx+ p 3)))
+           (let* ((p (fx- -2 b)) ((s1 !i64-vec) (gp/gap-close st p)) (n (rd-fx s1 (fx+ p 3)))
                   (eb (fx+ 8 (fxshl (fxand (fxshr (rd-fx s1 (fx+ p 4)) 32) 65535) 1)))
                   (rhi (rd s1 (mx ix))))
              (frame-run s1 p eb n key rhi lo hi)))
@@ -677,10 +642,7 @@
 
   ;; Overflow-safe scan limit for pager-mmap-run fallback: 0 when lo > hi, else min(hi - lo + 1, 1024).
   (def- run-limit ((lo i64) (hi i64)) -> i64
-    (cond
-      ((fx> lo hi) 0)
-      ((and (fx<= lo (fx- (FIXMAX) 1023)) (fx> hi (fx+ lo 1023))) 1024)
-      (t (fx+ (fx- hi lo) 1))))
+    (cond ((fx> lo hi) 0) ((and (fx<= lo (fx- (FIXMAX) 1023)) (fx> hi (fx+ lo 1023))) 1024) (t (fx+ (fx- hi lo) 1))))
 
   ;; Range read of the keys lo..hi (at most 1,024 of them, such as an db.pager_schema inline row's 32): the scan
   ;; buffer and scan-n get every pair as pager-mmap-scan leaves them, served by one mapped leaf read when the pairs
@@ -696,18 +658,14 @@
              ((s1 !i64-vec) (mdesc-run (wr st (mx ix) hi) root lo 0 (FIXMIN) (FIXMAX))))
         (if (fx= (rd-fx s1 (mx serv)) 1) s1 (mscan s1 lo hi (run-limit lo hi))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 4. Mapping lifecycle: attach (with a one-time CRC32C sweep), remap, detach, and the wrapped pager calls
-  ;; ---------------------------------------------------------------------------
+  ;; == 4. Mapping lifecycle: attach (with a one-time CRC32C sweep), remap, detach, and the wrapped pager calls ==
 
   ;; True when pages i .. k-1 of chunk s (page pid0 + j at byte 4096 j) are all well-formed sealed APG1 pages: magic,
   ;; page id, CRC32C, slot layout, and 61-bit fixnum header and live entry words (matching page-load-live).
   (def- chunk-ok-p ((s str) (pid0 i64) (i i64) (k i64)) -> bool
     (if (fx>= i k)
       t
-      (let* ((o (fx* i 4096))
-             (n (bytes-i64-at s (fx+ o 24)))
-             (w4 (bytes-i64-at s (fx+ o 32))))
+      (let* ((o (fx* i 4096)) (n (bytes-i64-at s (fx+ o 24))) (w4 (bytes-i64-at s (fx+ o 32))))
         (if (and (fx= (bytes-u32-at s o) (PG-MAGIC)) (= (bytes-i64-at s (fx+ o 8)) (fx+ pid0 i))
                  (fx= (bytes-u32-at s (fx+ o 56)) (crc32c-str (crc32c-str 0 s o 56) s (fx+ o 64) 4032))
                  (wb/layout-ok-p n w4)
@@ -721,17 +679,14 @@
   (def- pages-ok-p ((fd i64) (pid i64) (m i64)) -> bool (!fs-ro !try)
     (if (fx>= pid m)
       t
-      (let* ((k (if (fx< (fx- m pid) 64) (fx- m pid) 64))
-             (r (wb/pread-or-nil fd (fx* k 4096) (fx* pid 4096)))
+      (let* ((k (if (fx< (fx- m pid) 64) (fx- m pid) 64)) (r (wb/pread-or-nil fd (fx* k 4096) (fx* pid 4096)))
              (s (if (null r) "" r)))
         (if (and (fx= (len s) (fx* k 4096)) (chunk-ok-p s pid 0 k)) (pages-ok-p fd (fx+ pid k) m) nil))))
 
   ;; Pages of pager.db that a mapping may cover: the smaller of the file's whole pages and the allocated page count
   ;; (-1 when the size query fails).
   (def- mappable ((st !i64-vec)) -> !i64-vec (!fs-ro)
-    (let* ((sz (fd-size (rd st (pg/pager-ix-dbfd))))
-           (fp (fxshr sz 12))
-           (np (rd st (pg/pager-ix-npages))))
+    (let* ((sz (fd-size (rd st (pg/pager-ix-dbfd)))) (fp (fxshr sz 12)) (np (rd st (pg/pager-ix-npages))))
       (wr st (mx ix) (cond ((fx< sz 0) -1) ((fx< fp np) fp) (t np)))))
 
   ;; Map pager.db read-only after a CRC32C sweep over its data pages (an open pager without a mapping only): on
@@ -740,8 +695,7 @@
   (def pager-mmap-attach ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
     (if (or (not (fx= (rd st (pg/pager-ix-err)) 0)) (fx> (rd st (mx h)) 0) (fx< (rd st (pg/pager-ix-dbfd)) 0))
       st
-      (let* (((s1 !i64-vec) (mappable st))
-             (m (rd s1 (mx ix))) (fd (rd s1 (pg/pager-ix-dbfd)))
+      (let* (((s1 !i64-vec) (mappable st)) (m (rd s1 (mx ix))) (fd (rd s1 (pg/pager-ix-dbfd)))
              (ok (and (fx> m 2) (pages-ok-p fd 2 m)))
              (h (if ok (fd-mmap-ro fd (fx* m 4096) 0) -1)))
         (if (fx> h 0) (wr (wr (wr s1 309 1) (mx h) h) (mx np) m) (wr (wr (wr s1 309 1) (mx h) 0) (mx np) 0)))))
@@ -751,19 +705,15 @@
   (def pager-mmap-remap ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
     (if (not (mapped-p st))
       st
-      (let* (((s1 !i64-vec) (mappable st))
-             (m (rd s1 (mx ix))) (h (rd s1 (mx h))))
+      (let* (((s1 !i64-vec) (mappable st)) (m (rd s1 (mx ix))) (h (rd s1 (mx h))))
         (if (fx<= m (rd s1 (mx np)))
           s1
-          (let* ((_u (fd-munmap h))
-                 (h2 (fd-mmap-ro (rd s1 (pg/pager-ix-dbfd)) (fx* m 4096) 0)))
+          (let* ((_u (fd-munmap h)) (h2 (fd-mmap-ro (rd s1 (pg/pager-ix-dbfd)) (fx* m 4096) 0)))
             (if (fx> h2 0) (wr (wr (wr s1 309 1) (mx h) h2) (mx np) m) (wr (wr (wr s1 309 1) (mx h) 0) (mx np) 0)))))))
 
   ;; Unmap pager.db (a no-op without a mapping); the handle keeps working on the pool path.
   (def pager-mmap-detach ((st !i64-vec)) -> !i64-vec (!fs)
-    (let* ((h (rd st (mx h)))
-           (_u (if (fx> h 0) (fd-munmap h) 0)))
-      (wr (wr (wr st 309 1) (mx h) 0) (mx np) 0)))
+    (let* ((h (rd st (mx h))) (_u (if (fx> h 0) (fd-munmap h) 0))) (wr (wr (wr st 309 1) (mx h) 0) (mx np) 0)))
 
   ;; pg/pager-open, then pager-mmap-attach (check pg/pager-ix-err as usual; the handle register says whether pager.db is
   ;; mapped).
@@ -773,8 +723,7 @@
   ;; pg/pager-commit, then a remap once the allocated pages pass twice the mapped ones (amortized, so a long load maps
   ;; O(log n) times; pages past the mapping are read through the pool meanwhile).
   (def pager-mmap-commit ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
-    (let* (((s1 !i64-vec) (pg/pager-commit st))
-           (grow (fx> (rd s1 (pg/pager-ix-npages)) (fx* 2 (rd s1 (mx np))))))
+    (let* (((s1 !i64-vec) (pg/pager-commit st)) (grow (fx> (rd s1 (pg/pager-ix-npages)) (fx* 2 (rd s1 (mx np))))))
       (if grow (pager-mmap-remap s1) s1)))
 
   ;; pg/pager-checkpoint (every dirty page written), then a remap over the whole file.
@@ -782,9 +731,7 @@
     (pager-mmap-remap (pg/pager-checkpoint st)))
 
   ;; Unmap, then pg/pager-close (checkpoint and close); returns 0 or the PG-ERR-* code.
-  (def pager-mmap-close ((st !i64-vec)) -> i64 (!fs !fs-ro !try)
-    (pg/pager-close (pager-mmap-detach st)))
+  (def pager-mmap-close ((st !i64-vec)) -> i64 (!fs !fs-ro !try) (pg/pager-close (pager-mmap-detach st)))
 
   ;; Unmap, then pg/pager-crash-close (no flush); returns the error register.
-  (def pager-mmap-crash-close ((st !i64-vec)) -> i64 (!fs)
-    (pg/pager-crash-close (pager-mmap-detach st))))
+  (def pager-mmap-crash-close ((st !i64-vec)) -> i64 (!fs) (pg/pager-crash-close (pager-mmap-detach st))))

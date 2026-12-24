@@ -72,16 +72,14 @@
 
   ;; Require that the physical integer key agrees with the key used by CDC and ordered scans.
   (def- pk-valid ((row dt/DbRow) (pk-col i64)) -> bool
-    (match (at (dt/dbrow-vals row) pk-col)
-      ((dt/DbInt x) (fx= x (dt/dbrow-pk row))) (_ nil)))
+    (match (at (dt/dbrow-vals row) pk-col) ((dt/DbInt x) (fx= x (dt/dbrow-pk row))) (_ nil)))
 
   ;; Validate the integer keys and map all heterogeneous rows in their existing order.
   (def- map-rows ((sc s/DwSchema) (rows (list dt/DbRow)) (pk i64) (out (pvec (pvec s/DwVal))))
       -> (r/Result (pvec (pvec s/DwVal)) s/DwErr)
     (if (null rows) (r/Ok out)
       (let* ((row (car rows)) (vals (dt/dbrow-vals row)) (cols (s/dwschema-cols sc))
-             (v (if (and (fx= (len vals) (pvec-len cols)) (pk-valid row pk))
-                  (map-row cols vals 0 (pvec-empty)) nil)))
+             (v (if (and (fx= (len vals) (pvec-len cols)) (pk-valid row pk)) (map-row cols vals 0 (pvec-empty)) nil)))
         (if (null v) (r/Err (s/DwErrTypeError "row does not match live bridge schema or integer PK"))
           (map-rows sc (cdr rows) pk (pvec-push out v))))))
 
@@ -119,8 +117,7 @@
            (r/Ok (pvec-ref (c/dwtable-stripes (c/dw-build-table-from-rows no-bloom sc data 0)) 0)))))))
 
   ;; Add a partition ID to a deterministic ordered index.
-  (def- ordered-add ((order bt/OrdTree) (key i64)) -> bt/OrdTree
-    (bt/ord-insert order (dt/DbInt key) key))
+  (def- ordered-add ((order bt/OrdTree) (key i64)) -> bt/OrdTree (bt/ord-insert order (dt/DbInt key) key))
 
   ;; Assemble only the stripe spine, reusing all packed slabs not modified by the batch.
   (def- stripes ((order bt/OrdTree) (parts (map i64 c/DwStripe)) (out (pvec c/DwStripe))) -> (pvec c/DwStripe)
@@ -203,8 +200,7 @@
 
   ;; Detect source advances that did not touch the watched table's rows.
   (def- shared-rows ((b LiveHtapBridge) (next st/DbSnap)) -> bool
-    (let* ((tid (livehtapbridge-tid b))
-           (old (get (st/dbsnap-tables (livehtapbridge-snap b)) tid))
+    (let* ((tid (livehtapbridge-tid b)) (old (get (st/dbsnap-tables (livehtapbridge-snap b)) tid))
            (after (get (st/dbsnap-tables next) tid)))
       (eq (st/tabledata-rows old) (st/tabledata-rows after))))
 
@@ -259,9 +255,8 @@
                ((fx= (len dirty) 0) (r/Err (s/DwErrCdcGap "source rows changed without any watched-table ops")))
                (t (apply-dirty b next (map-keys dirty))))))))))
 
-  ;; Synchronize to an authoritative same-source snapshot using the exact row diff.
-  ;; DbSnap has no predecessor pointer: callers select the source branch. To require
-  ;; a pinned predecessor, use live-apply-ops or validated WAL replay.
+  ;; Synchronize to an authoritative same-source snapshot using the exact row diff. DbSnap has no predecessor pointer:
+  ;; callers select the source branch. To require a pinned predecessor, use live-apply-ops or validated WAL replay.
   (def live-apply-snap ((b LiveHtapBridge) (next st/DbSnap)) -> (r/Result LiveHtapBridge s/DwErr)
     (match (validate-next b next)
       ((r/Err e) (r/Err e))

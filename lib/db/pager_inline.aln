@@ -21,7 +21,7 @@
 (module db.pager_inline
   (export
     inl-encode inl-count inl-head inl-data inl-head-count inl-head-base inl-head-ok-p inl-decode inl-decode-bytes
-    inl-decode-u8 inl-push-head inl-push-word inl-word-ok-p INL-MAX inl-encode-typed inl-encode-batch inl-batch-head
+    inl-decode-u8 inl-decode-2w inl-push-head inl-push-word inl-word-ok-p INL-MAX inl-encode-typed inl-encode-batch inl-batch-head
     inl-batch-data)
 
   (import db.types :as dbt)
@@ -509,6 +509,78 @@
             (if (not (fx= (fxshr bm (fxshl ncols 1)) 0))
               nil
               (dec-cols-u8 uv nb (fxor (fxshl bm 9) (fxor (fxshl ncols 4) k)) types 0 (vec-make ncols (dbt/DbNull)))))))))
+
+  ;; Byte o (0 <= o < 13) of a 13-byte k=2 inline row stored across registers lo56 (bytes 0..6) and hi48 (bytes 7..12).
+  (def- b2w ((lo56 i64) (hi48 i64) (o i64)) -> i64
+    (if (fx< o 7) (fxand (fxshr lo56 (fxshl o 3)) 255) (fxand (fxshr hi48 (fxshl (fx- o 7) 3)) 255)))
+
+  ;; Extract short string/bytes of length n (0 <= n <= 4) from (lo56, hi48) at offset b with minimal allocation.
+  (def- str-2w ((lo56 i64) (hi48 i64) (b i64) (n i64)) -> str
+    (if (fx= n 0)
+      ""
+      (let ((w (fxor (b2w lo56 hi48 b)
+                     (fxor (if (fx> n 1) (fxshl (b2w lo56 hi48 (fx+ b 1)) 8) 0)
+                           (fxor (if (fx> n 2) (fxshl (b2w lo56 hi48 (fx+ b 2)) 16) 0)
+                                 (if (fx> n 3) (fxshl (b2w lo56 hi48 (fx+ b 3)) 24) 0))))))
+        (if (fx= n 4) (bytes-u32 w) (sub (bytes-u32 w) 0 n)))))
+
+  ;; Fallback from 2-word register decoder to u8-vec decoder for rare >3-byte varints, raw 8-byte f64, or >4-byte strings.
+  (def- inl-decode-2w-fallback ((lo56 i64) (hi48 i64) (types i64) (ncols i64)) -> (? (vec dbt/DbVal))
+    (let (((u0 !u8-vec) (u8-vec-set-u56 (u8-vec-make 13 0) 0 lo56)))
+      (inl-decode-u8 (u8-vec-set-u56 u0 6 (fxor (fxshr lo56 48) (fxshl hi48 8))) 2 types ncols)))
+
+  ;; 5-arg zero-TLS-spill zero-u8-vec column decoder for k=2 inline rows (obni packs o[0..3], i[4..8], n[9..13], bm[14..53]).
+  (def- dec-cols-2w ((lo56 i64) (hi48 i64) (obni i64) (types i64) (out (!vec dbt/DbVal))) -> (? (vec dbt/DbVal))
+    (let ((o (fxand obni 15)) (i (fxand (fxshr obni 4) 31)) (n (fxand (fxshr obni 9) 31)))
+      (if (fx>= i n)
+        (if (and (fx>= o 7) (fx<= o 13)
+                 (or (fx>= o 13) (fx= (fxshr hi48 (fxshl (fx- o 7) 3)) 0)))
+          out nil)
+        (let ((c (fxand (fxshr (fxshr obni 14) (fxshl i 1)) 3))
+              (tc (col-type types i))
+              (base-next (fx+ (fxand obni -16) 16)))
+          (cond
+            ((fx= c 0) (dec-cols-2w lo56 hi48 (fxor base-next o) types out))
+            ((fx= tc 4) (if (fx= c 1) nil (dec-cols-2w lo56 hi48 (fxor base-next o) types (vec-set out i (dbt/DbBool (fx= c 3))))))
+            ((or (and (fx= tc 1) (fx= c 1)) (and (fx= tc 2) (fx= c 2)))
+             (if (fx>= o 13)
+               nil
+               (let* ((b0 (b2w lo56 hi48 o))
+                      (b1 (if (fx< (fx+ o 1) 13) (b2w lo56 hi48 (fx+ o 1)) 128))
+                      (b2 (if (fx< (fx+ o 2) 13) (b2w lo56 hi48 (fx+ o 2)) 128))
+                      (lenv (cond ((fx< b0 128) 1) ((fx< b1 128) 2) ((fx< b2 128) 3) (t 0))))
+                 (if (fx= lenv 0)
+                   (inl-decode-2w-fallback lo56 hi48 types n)
+                   (let* ((v (cond
+                               ((fx= lenv 1) (fxshr b0 1))
+                               ((fx= lenv 2) (fxor (fxand (fxshr b0 1) 63) (fxshl b1 6)))
+                               (t (fxor (fxand (fxshr b0 1) 63) (fxor (fxshl (fxand b1 127) 6) (fxshl b2 13))))))
+                          (sv (if (fx= (fxand b0 1) 1) (fx- -1 v) v))
+                          (dv (if (fx= tc 1) (dbt/DbInt sv) (dbt/DbReal (f64* (f64 sv) 0.5)))))
+                     (dec-cols-2w lo56 hi48 (fxor base-next (fx+ o lenv)) types (vec-set out i dv)))))))
+            ((not (fx= c 1)) nil)
+            ((fx= tc 2) (inl-decode-2w-fallback lo56 hi48 types n))
+            (t
+             (if (fx>= o 13)
+               nil
+               (let ((b0 (b2w lo56 hi48 o)))
+                 (if (and (fx<= b0 4) (fx<= (fx+ (fx+ o 1) b0) 13))
+                   (let ((s (str-2w lo56 hi48 (fx+ o 1) b0)))
+                     (dec-cols-2w lo56 hi48 (fxor base-next (fx+ (fx+ o 1) b0)) types
+                                  (vec-set out i (if (fx= tc 3) (dbt/DbText s) (dbt/DbBytes s)))))
+                   (inl-decode-2w-fallback lo56 hi48 types n))))))))))
+
+  ;; Decode a k=2 inline row directly from its 48-bit head payload d and 56-bit data word w with zero u8-vec allocation.
+  (def inl-decode-2w ((d i64) (w i64) (types i64) (ncols i64)) -> (? (vec dbt/DbVal))
+    (if (or (fx< ncols 0) (fx> ncols 20))
+      nil
+      (let* ((lo56 (fxor (fxand d 281474976710655) (fxshl (fxand w 255) 48)))
+             (hi48 (fxshr w 8))
+             (nb (fxshr (fx+ ncols 3) 2))
+             (bm (fxand lo56 (fx- (fxshl 1 (fxshl nb 3)) 1))))
+        (if (not (fx= (fxshr bm (fxshl ncols 1)) 0))
+          nil
+          (dec-cols-2w lo56 hi48 (fxor (fxshl bm 14) (fxor (fxshl ncols 9) nb)) types (vec-make ncols (dbt/DbNull)))))))
 
   ;; Append data words ws (each checked), or return "" for a word outside [0, 2^56).
   (def- push-words ((sb !strbuf) (ws (list i64))) -> str
