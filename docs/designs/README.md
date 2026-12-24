@@ -12,12 +12,11 @@ Canonical live doc: [`../audio-dsp.md`](../audio-dsp.md)
 - [`alien-audio-dsp-phase2-design.md`](audio/alien-audio-dsp-phase2-design.md) (formerly `docs/ALIEN-AUDIO-DSP-PHASE2-DESIGN.md`)
 - [`alien-audio-dsp-phase3-design.md`](audio/alien-audio-dsp-phase3-design.md) (formerly `docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md`)
 
-## Compiler, Backends, Verification & Tooling (`docs/designs/compiler/`, 28 docs)
+## Compiler, Backends, Verification & Tooling (`docs/designs/compiler/`, 27 docs)
 
 Canonical live doc: [`../internals.md`](../internals.md)
 
 - [`air-pareto-w13-design.md`](compiler/air-pareto-w13-design.md) (formerly `docs/AIR-PARETO-W13-DESIGN.md`)
-- [`alien-dev-studio-design.md`](compiler/alien-dev-studio-design.md) (`alien-dev` Pure-Alien interactive hot-reload dev studio across Touch UI, AlienGame 2D, and AlienBrowser)
 - [`alien-disjoint-slice-par-write-design.md`](compiler/alien-disjoint-slice-par-write-design.md) (Zero-alloc disjoint-slice parallel writes over unique linear typed vectors and coordinated LOS/slab placement)
 - [`alien-ext-bytes-r2-design.md`](compiler/alien-ext-bytes-r2-design.md) (formerly `docs/ALIEN-EXT-BYTES-R2-DESIGN.md`)
 - [`alien-ext-bytes-r2-p2-addendum.md`](compiler/alien-ext-bytes-r2-p2-addendum.md) (formerly `docs/ALIEN-EXT-BYTES-R2-P2-ADDENDUM.md`)
