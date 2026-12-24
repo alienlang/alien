@@ -1007,7 +1007,8 @@ ML_W5A_CP_LEAVES_O := $(ML_RT_BUILD)/w5a_cuda_plan_leaves.o
 ML_W5A_LD_LEAVES_O := $(ML_RT_BUILD)/w5a_llama3_dist_leaves.o
 ML_W5A_MD_LEAVES_O := $(ML_RT_BUILD)/w5a_metal_dw_recsys_leaves.o
 ML_W5A_LEAVES_OBJS := $(ML_W5A_CP_LEAVES_O) $(ML_W5A_LD_LEAVES_O) $(ML_W5A_MD_LEAVES_O)
-ML_PLAIN_LEAVES_OBJS := $(ML_RT_BUILD)/rt_ops_plan_leaves.o
+ML_OPS_PLAN_LEAVES_O := $(ML_RT_BUILD)/rt_ops_plan_leaves.o
+ML_PLAIN_LEAVES_OBJS := $(ML_OPS_PLAN_LEAVES_O)
 ML_CPU_LEAVES_OBJS := $(ML_PLAIN_LEAVES_OBJS)
 ML_GEMM_LEAVES_O := $(ML_RT_BUILD)/rt_gemm_leaves.o
 ML_NEON_LEAVES_O := $(ML_RT_BUILD)/rt_neon_leaves.o
@@ -1148,10 +1149,10 @@ ML_C7B_INTERACT_LEAVES_O := $(ML_RT_BUILD)/rt_c7b_interact_leaves.o
 ML_C7B_RECSYS_LEAVES_O := $(ML_RT_BUILD)/rt_c7b_recsys_e2e_leaves.o
 ML_C7B_LEAVES_OBJS := $(ML_C7B_INTERACT_LEAVES_O)
 ML_C7B_ALL_LEAVES_OBJS := $(ML_C7B_INTERACT_LEAVES_O) $(ML_C7B_RECSYS_LEAVES_O)
-ML_W8D_NCCL_TP_EP_LEAVES_A_O := $(ML_RT_BUILD)/rt_w8d_nccl_tp_ep_leaves_a.o
-ML_W8D_NCCL_TP_EP_LEAVES_B_O := $(ML_RT_BUILD)/rt_w8d_nccl_tp_ep_leaves_b.o
-ML_W8D_NCCL_TP_EP_LEAVES_C_O := $(ML_RT_BUILD)/rt_w8d_nccl_tp_ep_leaves_c.o
-ML_W8D_NCCL_TP_EP_LEAVES_OBJS := $(ML_W8D_NCCL_TP_EP_LEAVES_A_O) $(ML_W8D_NCCL_TP_EP_LEAVES_B_O) $(ML_W8D_NCCL_TP_EP_LEAVES_C_O)
+ML_W8D_NCCL_TP_EP_A_LEAVES_O := $(ML_RT_BUILD)/rt_w8d_nccl_tp_ep_leaves_a.o
+ML_W8D_NCCL_TP_EP_B_LEAVES_O := $(ML_RT_BUILD)/rt_w8d_nccl_tp_ep_leaves_b.o
+ML_W8D_NCCL_TP_EP_C_LEAVES_O := $(ML_RT_BUILD)/rt_w8d_nccl_tp_ep_leaves_c.o
+ML_W8D_NCCL_TP_EP_LEAVES_OBJS := $(ML_W8D_NCCL_TP_EP_A_LEAVES_O) $(ML_W8D_NCCL_TP_EP_B_LEAVES_O) $(ML_W8D_NCCL_TP_EP_C_LEAVES_O)
 ML_W11_OPTIM_ETBE_LEAVES_O := $(ML_RT_BUILD)/rt_w11_optim_etbe_leaves.o
 ML_W11_DIST_GRAPH_LEAVES_O := $(ML_RT_BUILD)/rt_w11_dist_graph_leaves.o
 ML_W11_FP8_KV_GRAPH_LEAVES_O := $(ML_RT_BUILD)/rt_w11_fp8_kv_graph_leaves.o
@@ -1682,8 +1683,8 @@ $(ML_W4C_MLA_LEAVES_O): $(if $(filter $(ML_W4C_MLA_LEAVES_O),$(ML_W2_TAMPERED_OB
 $(ML_W4C_OMNI_LEAVES_O): $(if $(filter $(ML_W4C_OMNI_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
 $(ML_W4C_MIG_LEAVES_O): $(if $(filter $(ML_W4C_MIG_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
 $(ML_W4C_Q3_LEAVES_O): $(if $(filter $(ML_W4C_Q3_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
+$(ML_OPS_PLAN_LEAVES_O): $(if $(filter $(ML_OPS_PLAN_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
 endif
-$(foreach o,$(ML_PLAIN_LEAVES_OBJS),$(eval $(o): $(if $(filter $(o),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)))
 
 ML_SPACE := $(empty) $(empty)
 ML_COMMA := ,
@@ -1976,11 +1977,11 @@ $(ML_W10_PAGED_MLA_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w10_paged_mla_leaves.aln $
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 
 # Freestanding Typed Alien-S Wave 8D leaves (NCCL P2P, Llama-3 TP4, EP8 Train, 8-GPU Scale; 48 hidden globals, 0 UND).
-$(ML_W8D_NCCL_TP_EP_LEAVES_A_O): $(ML_RT_DIR)/kernels/rt_w8d_nccl_tp_ep_leaves_a.aln $(ML_W3_LEAF_DEPS)
+$(ML_W8D_NCCL_TP_EP_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8d_nccl_tp_ep_leaves_a.aln $(ML_W3_LEAF_DEPS)
 	$(call ML_BUILD_W3_LEAF_CMD,auto)
-$(ML_W8D_NCCL_TP_EP_LEAVES_B_O): $(ML_RT_DIR)/kernels/rt_w8d_nccl_tp_ep_leaves_b.aln $(ML_W3_LEAF_DEPS)
+$(ML_W8D_NCCL_TP_EP_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8d_nccl_tp_ep_leaves_b.aln $(ML_W3_LEAF_DEPS)
 	$(call ML_BUILD_W3_LEAF_CMD,auto)
-$(ML_W8D_NCCL_TP_EP_LEAVES_C_O): $(ML_RT_DIR)/kernels/rt_w8d_nccl_tp_ep_leaves_c.aln $(ML_W3_LEAF_DEPS)
+$(ML_W8D_NCCL_TP_EP_C_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8d_nccl_tp_ep_leaves_c.aln $(ML_W3_LEAF_DEPS)
 	$(call ML_BUILD_W3_LEAF_CMD,auto)
 # Freestanding Typed Alien-S Wave 11-Hopper-CUDA-Dist-Graph leaves (Optim/ETBE, Dist Graph/One-Shot, FP8/KV-Xfer/CUDA Graph).
 $(ML_W11_OPTIM_ETBE_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w11_optim_etbe_leaves.aln $(ML_FS_LEAF_DEPS)
@@ -2001,12 +2002,12 @@ $(ML_W11_FP8_KV_GRAPH_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w11_fp8_kv_graph_leaves
 # switch never links the previous target's object.
 ML_CPU_LEAF_FLAGS := --alien-s --hidden --allow-fp-simd -O2 --verify-ir
 ML_PUBLISH_PAIR_SH = mv -f -- "$$2" "$$3.sha256" && mv -f -- "$$1" "$$3"
-$(ML_PLAIN_LEAVES_OBJS): $(ML_RT_BUILD)/%.o: $(ML_RT_DIR)/kernels/%.aln build/alien build/alien-ir-verify Makefile
+$(ML_OPS_PLAN_LEAVES_O): $(ML_RT_DIR)/kernels/rt_ops_plan_leaves.aln build/alien build/alien-ir-verify Makefile
 	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
 	if [ -L "$(ML_RT_DIR)/kernels" ] || [ -L "$<" ] || [ ! -f "$<" ]; then echo "ERROR: symlinked or missing leaf source refused: $<" >&2; exit 1; fi; \
 	if [ -L "$@" ] || [ -d "$@" ] || [ -L "$@.sha256" ] || [ -d "$@.sha256" ]; then echo "ERROR: symlinked or directory leaf object refused: $@" >&2; exit 1; fi; \
 	mkdir -p $(ML_RT_BUILD); \
-	tmp=$$(mktemp "$(ML_RT_BUILD)/.$*.XXXXXX"); side=$$(mktemp "$(ML_RT_BUILD)/.$*.sha.XXXXXX"); trap 'rm -f -- "$$tmp" "$$side"' EXIT; \
+	tmp=$$(mktemp "$(ML_RT_BUILD)/.rt_ops_plan_leaves.XXXXXX"); side=$$(mktemp "$(ML_RT_BUILD)/.rt_ops_plan_leaves.sha.XXXXXX"); trap 'rm -f -- "$$tmp" "$$side"' EXIT; \
 	build/alien $(ML_CPU_LEAF_FLAGS) --target "$(ML_LEAF_TARGET)" --out-obj "$$tmp" --file "$<"; \
 	if command -v nm >/dev/null 2>&1; then und=$$(nm -u "$$tmp"); if [ -n "$$und" ]; then echo "ERROR: undefined symbols in $@: $$und" >&2; exit 1; fi; else echo "[SKIP] nm not found; skipping UND symbol check for $@"; fi; \
 	case "$$(od -An -tx1 -N4 "$$tmp" | tr -d ' \n')" in \
@@ -2139,9 +2140,9 @@ $(ML_W10_FLASH_LEAVES_O): $(if $(filter $(ML_W10_FLASH_LEAVES_O),$(ML_W4_LEAF_ST
 $(ML_W10_PAGED_MLA_LEAVES_O): $(if $(filter $(ML_W10_PAGED_MLA_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_C7B_INTERACT_LEAVES_O): $(if $(filter $(ML_C7B_INTERACT_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_C7B_RECSYS_LEAVES_O): $(if $(filter $(ML_C7B_RECSYS_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
-$(ML_W8D_NCCL_TP_EP_LEAVES_A_O): $(if $(filter $(ML_W8D_NCCL_TP_EP_LEAVES_A_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
-$(ML_W8D_NCCL_TP_EP_LEAVES_B_O): $(if $(filter $(ML_W8D_NCCL_TP_EP_LEAVES_B_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
-$(ML_W8D_NCCL_TP_EP_LEAVES_C_O): $(if $(filter $(ML_W8D_NCCL_TP_EP_LEAVES_C_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W8D_NCCL_TP_EP_A_LEAVES_O): $(if $(filter $(ML_W8D_NCCL_TP_EP_A_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W8D_NCCL_TP_EP_B_LEAVES_O): $(if $(filter $(ML_W8D_NCCL_TP_EP_B_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W8D_NCCL_TP_EP_C_LEAVES_O): $(if $(filter $(ML_W8D_NCCL_TP_EP_C_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W11_OPTIM_ETBE_LEAVES_O): $(if $(filter $(ML_W11_OPTIM_ETBE_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W11_DIST_GRAPH_LEAVES_O): $(if $(filter $(ML_W11_DIST_GRAPH_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W11_FP8_KV_GRAPH_LEAVES_O): $(if $(filter $(ML_W11_FP8_KV_GRAPH_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
