@@ -1455,7 +1455,7 @@
                        (t
                         (let ((sh-argv (cons "/bin/sh"
                                              (cons "-c"
-                                                   (cons "CDPATH=; d=\"$1\"; case \"$d\" in -) d=\"./-\";; esac; cd -- \"$d\" && shift && exec -- \"$@\""
+                                                   (cons "CDPATH=; case \"$1\" in -) cd ./-;; *) cd -- \"$1\";; esac && shift && [ \"$#\" -gt 0 ] && case \"$1\" in -*) exec ./\"$@\";; *) exec \"$@\";; esac"
                                                          (cons "_" (cons dir argv)))))))
                           (sh/exec-timeout tsecs envp sh-argv "")))))))
                 ((eq kind 'temp-cmd)

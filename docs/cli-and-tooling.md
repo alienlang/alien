@@ -215,7 +215,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     to `1,468` LOC, `2.12x` bytes, `1.54x` amortizing `1,436` shared support LOC across 3 suites;
     see [`bench/verify/typed_pilot/README.md`](../bench/verify/typed_pilot/README.md)).
   - `verify-provenance` runs [`bench/verify/check-lean-pins.aln`](../bench/verify/check-lean-pins.aln) `--all --require-lean`, [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) `--provenance-audit`, and [`tests/tooling/lean_provenance_test.aln`](../tests/tooling/lean_provenance_test.aln).
-  - `verify-dw-gpu` runs `make -C ext/ml/dw_gpu all` (350-line modularity gate, C11 header check, 3-way C11/Pure-Alien/Lean planner whitebox test, `test_dw_gpu_aln.aln`, Pure-Alien FFI ELF link/smoke check, and [`bench/verify/dw_gpu/verify_lean.sh`](../bench/verify/dw_gpu/verify_lean.sh) auditing 78 public / 157 elaborated Init-only Lean 4.37.1 theorems with `0 sorry`, `0 native_decide`, and `0` custom axioms).
+  - `verify-dw-gpu` runs `make -C ext/ml/dw_gpu all` (350-line modularity gate, C11 header check, 3-way C11/Pure-Alien/Lean planner whitebox test, `test_dw_gpu_aln.aln`, Pure-Alien FFI ELF link/smoke check, and [`bench/verify/dw_gpu/verify_lean.sh`](../bench/verify/dw_gpu/verify_lean.sh) auditing exact 78/78 public theorem bijection and all elaborated Init-only Lean theorems with `0 sorry`, `0 native_decide`, and `0` custom axioms).
   - `verify-asn1-checked` and `verify-quic-checked` pin Lean 4.36.0 and verify zero-drift mechanical
     `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for
     [`lib/asn1_checked.aln`](../lib/asn1_checked.aln) (66 roots, 51 public / 124 total theorems covering

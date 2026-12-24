@@ -605,11 +605,11 @@
          (ws (xa-try (lambda () (bytes-write-file "(def main () 0)\n" src 384))))
          (wm (xa-try (lambda () (bytes-write-file (cat src "\n") man 384))))
          (out-ex (xal-path-join td "refused_sym_out.elf"))
-         (r-cwd (sys-exec (list "/bin/sh" "-c" "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"" "_"
+         (r-cwd (sys-exec (list "/bin/sh" "-c" "CDPATH=; cd -- \"$1\" && shift && [ \"$#\" -gt 0 ] && case \"$1\" in -*) exec ./\"$@\";; *) exec \"$@\";; esac" "_"
                                 symc exe "--manifest" man "--out-elf" out-ex
                                 "--compiler" comp "--cache-dir" "rel_sub")
                           ""))
-         (r-cwd-ex (sys-exec (list "/bin/sh" "-c" "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"" "_"
+         (r-cwd-ex (sys-exec (list "/bin/sh" "-c" "CDPATH=; cd -- \"$1\" && shift && [ \"$#\" -gt 0 ] && case \"$1\" in -*) exec ./\"$@\";; *) exec \"$@\";; esac" "_"
                                    symc exe "--manifest" man "--out-elf" out-ex
                                    "--compiler" comp "--cache-dir" "existing_sub")
                              ""))
