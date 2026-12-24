@@ -1800,6 +1800,7 @@
       (xrt-cmd-job "r1-u8-vec-word-copy-fill" "" (xrt-aln-script repo "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln" nil) env wd 180)
       (xrt-cmd-job "gc-los-nonmoving" "" (xrt-aln-script repo "tests/multi_target/gc_los_nonmoving_test.aln" nil) env wd 180)
       (xrt-cmd-job "par-pool-nursery-perf" "" (xrt-aln-script repo "tests/multi_target/par_pool_nursery_perf_test.aln" nil) env wd 180)
+      (xrt-cmd-job "par-pool-cold-boot" "" (xrt-aln-script repo "tests/multi_target/par_pool_cold_boot_test.aln" nil) env wd 180)
       (xrt-cmd-job "rt-hamt-str-perf" "" (xrt-aln-script repo "tests/multi_target/rt_hamt_str_perf_test.aln" nil) env wd 180)
       (xrt-cmd-job "rt-gc-num-perf" "" (xrt-aln-script repo "tests/multi_target/rt_gc_num_perf_test.aln" nil) env wd 180)
       (xrt-cmd-job "rt-scan-strbuf-gc-fastpath" "" (xrt-aln-script repo "tests/multi_target/rt_scan_strbuf_gc_fastpath_test.aln" nil) env wd 180)
