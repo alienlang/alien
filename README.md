@@ -199,14 +199,14 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **5.1x** fewer handwritten Lean 4 proof lines than C11
     - **53x** fewer manual hypotheses than C11
   - **263-module** compiler (**243** core + **20** ACR) targeting **[12 platforms](docs/multi-target.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
-- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,030 core modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
+- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,035 core modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
   - **Overall core stdlib ([`stdlib_summary.json`](bench/stdlib_summary.json), `34/34` native suites `#1`):**
-    - **2.006x** geometric mean speedup over the fastest native rival per workload (`min(C, Rust, Go)`)
-    - **2.044x** vs C `-O3`
-    - **2.113x** vs Rust `-O`
-    - **3.803x** vs Go
-    - **10.894x** vs Node V8
-    - **19.706x** vs Python and its libraries
+    - **2.048x** geometric mean speedup over the fastest eligible native rival per workload (`min(C, Rust, Go)`)
+    - **2.095x** vs C and native command-line tools
+    - **2.157x** vs Rust `-O`
+    - **3.884x** vs Go
+    - **11.839x** vs Node V8
+    - **20.164x** vs Python and its libraries
   - **Cryptography ([Guide](docs/cryptography.md) | [Benchmarks](bench/crypto/README.md)):** Constant-time PQC, ECC, AEAD, hashing, RSA/ModExp, and TLS 1.3/QUIC with `SecretSlot` slabs (*not externally audited or FIPS 140-3 validated*, [Audit Scope](docs/designs/crypto/crypto-audit-scope.md)):
     - **1.56x** geomean faster than OpenSSL `3.5.9`
     - **2.00x** geomean faster than Go `1.27`
@@ -221,12 +221,14 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **8.6x** faster than `WebRTC` AEC3
   - **Text, Codecs, Search & Wasm ([`bench/xlang/`](bench/xlang/README.md) | [`bench/search/`](bench/search/README.md) | [`bench/wasm/`](bench/wasm/README.md)):**
     - Unicode 16.0: **2.35x** faster than C `libicu`
-    - Structured & compression codecs (JSON, YAML, TOML, XML, CSV, Regex, Protobuf, CBOR, DEFLATE, Bzip2, XZ): faster than C `-O3` and Go
-    - [Parquet](bench/parquet/README.md): **2.29x** the speed of PyArrow on eight cores (geometric mean of median times; single-core Zstd remains Active WIP)
+    - [Bzip2 and XZ](bench/bzip2_xz/README.md): **1.95x** the speed of the system command-line tools across four file-to-file tests. Go covers Bzip2 decoding only.
+    - [Parquet](bench/parquet/README.md): **2.29x** the speed of PyArrow on eight logical CPUs (geometric mean of median times; single-core Zstd remains Active WIP)
     - [Archives](bench/netarch/README.md): Alien leads `libarchive` on both ZIP workloads but trails on TAR (Active WIP)
     - BM25 search: **2.18x** the query throughput of Rust with identical top-10 checksums
     - HNSW search: **1.36x** the single-core query throughput of Rust at the same recall
-    - Pure-Alien Wasm execution: **1.3x-60x** faster than Node V8 JIT
+    - [Wasm interpreter](bench/wasm/README.md) vs Node V8 on seven workloads (geometric means):
+      - **2.90x** in process. Alien trails on `float` (Active WIP).
+      - **31.08x** by wall time, including startup. The Node aggregate uses this measure.
   - **OpenTelemetry & Compiler Diagnostics ([OTel Guide](docs/otel.md) | [`--opt-notes`](docs/designs/compiler/alien-opt-notes-design.md)):**
     - Compile-time erasable `!trace` OTLP v1.3.2 SDK: **0 B** disabled overhead, **214** public Lean 4 proofs
     - `#1` vs C++ and Go on disabled path, spans, ring, OTLP/Protobuf, and HTTP/1.1 (`W4` W3C parse `Active WIP`)
@@ -249,32 +251,33 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
 <summary>Aggregated core stdlib methodology &amp; competitor breakdown (38 core suites)</summary>
 
 - **Methodology ([`stdlib_summary.json`](bench/stdlib_summary.json)):** Each suite has equal weight in the geometric mean of speed ratios (`1.00x` = parity; higher = Alien faster). The generator includes **38** of 44 non-pillar core suites and lists the six unsupported schemas. The [TSDB query](bench/tsdb/README.md) compares eight Alien cores with single-core rivals, not equal core counts. The `112` specialized scientific and engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci) are separate.
+  - The C baseline includes system tools such as `xz` and GNU diff. The [query suite](bench/query/README.md) also reports results for valid patches excluded by the aggregate's exact-hash filter.
 - **Language baselines:** Each speedup is the geometric mean across suites. The middle 50% range describes individual workloads.
-  - **Fastest native rival per workload: 2.006x**
+  - **Fastest eligible native rival per workload: 2.048x**
     - Alien leads on `34/34` suite averages and `158/161` workloads.
-    - Median suite speedup: `1.693x`.
-    - Middle 50% of workload ratios: `1.230x` to `2.755x`.
+    - Median suite speedup: `1.714x`.
+    - Middle 50% of workload ratios: `1.250x` to `2.849x`.
     - [TAR, eight-core sparse matrix-vector multiplication and Zstd page decoding](docs/why-alien-is-fast.md#core-benchmark-gaps) remain Active WIP.
-  - **C (`-O3`): 2.044x**
+  - **C and native command-line tools: 2.095x**
     - Alien leads on `34/34` suite averages and `146/149` workloads.
-    - Median suite speedup: `1.668x`.
-    - Middle 50% of workload ratios: `1.230x` to `2.803x`.
-  - **Rust (`-O`): 2.113x**
+    - Median suite speedup: `1.849x`.
+    - Middle 50% of workload ratios: `1.263x` to `2.885x`.
+  - **Rust (`-O`): 2.157x**
     - Alien leads on `20/20` suite averages and `87/87` workloads.
-    - Median suite speedup: `2.022x`.
-    - Middle 50% of workload ratios: `1.428x` to `3.133x`.
-  - **Go: 3.803x**
+    - Median suite speedup: `2.098x`.
+    - Middle 50% of workload ratios: `1.436x` to `3.280x`.
+  - **Go: 3.884x**
     - Alien leads on `32/32` suite averages and `140/140` workloads.
-    - Median suite speedup: `3.602x`.
-    - Middle 50% of workload ratios: `2.295x` to `5.873x`.
-  - **Node.js (V8): 10.894x**
+    - Median suite speedup: `3.764x`.
+    - Middle 50% of workload ratios: `2.295x` to `5.940x`.
+  - **Node.js (V8): 11.839x**
     - Alien leads on `30/30` suite averages and `126/126` workloads.
-    - Median suite speedup: `10.271x`.
-    - Middle 50% of workload ratios: `5.106x` to `18.962x`.
-  - **Python and its libraries: 19.706x**
+    - Median suite speedup: `10.670x`.
+    - Middle 50% of workload ratios: `5.726x` to `21.640x`.
+  - **Python and its libraries: 20.164x**
     - Alien leads on `34/35` suite averages and `153/159` workloads.
-    - Median suite speedup: `18.512x`.
-    - Middle 50% of workload ratios: `3.482x` to `60.179x`.
+    - Median suite speedup: `21.309x`.
+    - Middle 50% of workload ratios: `3.831x` to `63.357x`.
     - [Real FFT, matrix multiplication and LU solve](bench/linalg_fft/README.md) remain Active WIP against NumPy.
 - **Named production library baselines:**
   - **OpenSSL `3.5.9`** (Crypto, PQC, TLS 1.3 & QUIC, `27` workloads): **1.56x** geomean
@@ -291,7 +294,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **`xiph/rnnoise`:** **1.05x-3.75x** faster
   - **C `libicu`** (Unicode 16.0, `6` ops): **2.35x** geomean
   - **[PyArrow 27.0.0](bench/parquet/results.json)** (Parquet, equal weight per projection):
-    - Eight cores: **2.29x** by median time (`11/11` wins in this run; `zstd:i` variability and `dict:all` scaling remain Active WIP).
+    - Eight logical CPUs: **2.29x** by median time (`11/11` wins in this run; `zstd:i` variability and `dict:all` scaling remain Active WIP).
     - One core: **1.49x** by median time (`9/11` wins; `zstd:i` and `zstd:all` remain Active WIP).
   - **[SQLite3 FTS5](bench/search/README.md)** (BM25): **154.97x** by median query time. Both return 10,000 hits, but the top-10 checksums differ. This is not an identical-ranking comparison.
   - **[`libarchive`](bench/netarch/results.json)** (median wall time):
@@ -459,7 +462,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Machine Learning (Alien-ML)
 
-**Alien-ML ([`lib/ml/`](lib/ml/), 357 modules; [`ext/ml/`](ext/ml/))** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML ([`lib/ml/`](lib/ml/), 359 modules; [`ext/ml/`](ext/ml/))** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **LLM Serving ([Full ML Benchmarks](docs/benchmarks.md#5-alien-ml-benchmarks-vs-pytorch--quantized-inference) | [ML Guide](docs/ml.md)):**
   - **Single-GPU A100:**

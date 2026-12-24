@@ -169,7 +169,7 @@
            pal)
          (svg-row 89.0  "Alien (-O2)" "1.00x" 1.0 vmax (nth 5 pal) t pal)
          (svg-row 127.0 "C Codecs (jpeg/png/webp)" (cat (fmt-dec v-med 2) "x") v-med vmax (nth 11 pal) nil pal)
-         (svg-row 165.0 (cat "C (-O3) | " (str (req-i64 cm "suites")) " suites") (cat (fmt-dec v-c 2) "x") v-c vmax (nth 6 pal) nil pal)
+         (svg-row 165.0 (cat "C + CLI | " (str (req-i64 cm "suites")) " suites") (cat (fmt-dec v-c 2) "x") v-c vmax (nth 6 pal) nil pal)
          (svg-row 203.0 (cat "Rust (-O) | " (str (req-i64 rm "suites")) " suites") (cat (fmt-dec v-r 2) "x") v-r vmax (nth 7 pal) nil pal)
          (svg-row 241.0 (cat "OpenSSL 3.5 | " (str (req-i64 ossl "workloads")) " ops") (cat (fmt-dec v-o 2) "x") v-o vmax (nth 12 pal) nil pal)
          (svg-row 279.0 (cat "Go (1.27) | " (str (req-i64 gm "suites")) " suites") (cat (fmt-dec v-g 2) "x") v-g vmax (nth 8 pal) nil pal)
