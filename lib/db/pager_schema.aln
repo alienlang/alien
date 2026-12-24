@@ -1185,22 +1185,23 @@
               (buf-fill-u8 st (fx+ ii 65536) (fx+ k0 1) (fx- m 1) (u8-vec-set-u56 uv dst w) (fx+ dst 7)))
              (t nil)))))))
 
-  ;; The row of pk with head h: decoded directly from a compact u8-vec (fast-paths 1-data-word k=2 inline rows without
-  ;; buf-fill-u8), or read from the heap for a positive loc; nil on any missing entry or decode mismatch.
+  ;; The row of pk with head h: decoded via inline 2-word register fast path (zero cross-module bit checks) or u8-vec.
   (def- buf-row ((st &i64-vec) (i0 i64) (i1 i64) (pk i64) (h i64)) -> (? dbt/DbRow) (!fs-ro !try)
     (cond
       ((fx> h 0) (st-row st h pk))
-      ((not (il/inl-head-ok-p h)) nil)
+      ((fx>= h 0) nil)
       (t
-       (let* ((k (il/inl-head-count h)) (d (fxxor h -1152921504606846976)) (k0 (rkey pk (il/inl-head-base h)))
-              (vs (if (and (fx= k 2) (fx>= (fx- i1 2) i0) (fx= (rd-fx st (pg/pager-ix-scan-key (fx- i1 2))) k0))
-                    (let ((w (rd st (pg/pager-ix-scan-val (fx- i1 2)))))
-                      (if (il/inl-word-ok-p w) (il/inl-decode-2w d w (rd-fx st (ux types)) (rd-fx st (ux ncols))) nil))
-                    (let* (((u0 !u8-vec) (u8-vec-make (fx+ 6 (fx* 7 (fx- k 1))) 0))
-                           ((u1 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u32 u0 0 (fxand d 4294967295)) 4 (fxand (fxshr d 32) 65535)))
-                           (uv (buf-fill-u8 st (fxor (fxshl i0 16) i1) k0 (fx- k 1) u1 6)))
-                      (if (null uv) nil (il/inl-decode-u8 uv k (rd-fx st (ux types)) (rd-fx st (ux ncols))))))))
-         (if (null vs) nil (dbt/make-dbrow pk vs))))))
+       (let* ((d (fxxor h -1152921504606846976)) (k (fxand (fxshr d 48) 15)) (base (fxand (fxshr d 52) 31)))
+         (if (or (fx< k 1) (fx> k 10) (fx> (fx+ base (fx- k 1)) 31) (fx>= d 144115188075855872)) nil
+           (let* ((k0 (rkey pk base))
+                  (vs (if (and (fx= k 2) (fx>= (fx- i1 2) i0) (fx= (rd-fx st (pg/pager-ix-scan-key (fx- i1 2))) k0))
+                        (let ((w (rd st (pg/pager-ix-scan-val (fx- i1 2)))))
+                          (if (and (fx>= w 0) (fx< w 72057594037927936)) (il/inl-decode-2w d w (rd-fx st (ux types)) (rd-fx st (ux ncols))) nil))
+                        (let* (((u0 !u8-vec) (u8-vec-make (fx+ 6 (fx* 7 (fx- k 1))) 0))
+                               ((u1 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u32 u0 0 (fxand d 4294967295)) 4 (fxand (fxshr d 32) 65535)))
+                               (uv (buf-fill-u8 st (fxor (fxshl i0 16) i1) k0 (fx- k 1) u1 6)))
+                          (if (null uv) nil (il/inl-decode-u8 uv k (rd-fx st (ux types)) (rd-fx st (ux ncols))))))))
+             (if (null vs) nil (dbt/make-dbrow pk vs))))))))
 
   ;; The row pschema-get just found for pk, or nil when it found none: read through the heap mapping (or pread) for a
   ;; heap loc, decoded from the leaf entries an inline table's lookup left in the scan buffer for an inline head. Call

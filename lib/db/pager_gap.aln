@@ -329,10 +329,15 @@
          (if (fx= step 1) g (lb-loop st eb (fx+ lo 1) (fx- step 1) key)))
         (t (lb-down st eb key lo (fxshl step 1))))))
 
-  ;; Lower bound over the n sorted entries at eb seeded by guessed slot g in [0, n): exact-hit shortcut before gallop.
+  ;; Lower bound over the n sorted entries at eb seeded by guessed slot g in [0, n): checks g and +/-1 inline before gallop.
   (def- lb-near ((st &i64-vec) (eb i64) (n i64) (key i64) (g i64)) -> i64
     (let ((kg (rd-fx st (fx+ eb (fxshl g 1)))))
-      (cond ((fx= kg key) g) ((fx< kg key) (up-gallop st eb n key g 1)) (t (lb-down st eb key g 1)))))
+      (cond
+        ((fx= kg key) g)
+        ((fx< kg key)
+         (let ((g1 (fx+ g 1))) (cond ((fx>= g1 n) n) ((fx>= (rd-fx st (fx+ eb (fxshl g1 1))) key) g1) (t (up-gallop st eb n key g1 2)))))
+        ((fx<= g 0) 0)
+        (t (let ((gm (fx- g 1))) (if (fx< (rd-fx st (fx+ eb (fxshl gm 1))) key) g (lb-down st eb key gm 2)))))))
 
   ;; Lower bound (first index whose key is >= key) over the n sorted entries at eb, returned directly.
   (def lb-find-ix ((st &i64-vec) (eb i64) (n i64) (key i64)) -> i64 (find-lb st eb n key))
