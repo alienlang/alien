@@ -309,7 +309,7 @@
 
   ;; Run bidirectional sealed sync rounds between initiator dbA and responder dbB until kind == 2.
   (def- seal-sync-rt-loop ((chk int) (dba int) (dbb int) (rt i64) (wa int) (wan i64) (wb int)
-                           (wbn int) (wanp int) (ka int) (sa int) (cb int) (sb int)) -> i64 (!io !ffi)
+                           (wbn int) (wanp int) (ka int) (sa int) (cb int) (sb int) (seen int)) -> i64 (!io !ffi)
     (let ((kind (ffi-read-i32 ka 0)))
       (if (or (fx>= rt 16) (not (fx= kind 1)) (fx<= wan 0))
         kind
@@ -317,10 +317,12 @@
                (bn (tf/read-size-bounded wbn 262144)))
           (tf/chk-ok chk (and (fx= rcb 0) (fx> bn 4) (equal (ffi-read-str wb 4) "ADME"))
                      "seal-sync: responder adm_db_sync_step_sealed ok")
+          (if (fx= (ffi-read-i32 sb 0) 1) (ffi-write-i32 seen 0 1) nil)
           (if (fx> bn 4)
             (let ((rca (c-db-sstep dba 1 "repB" wb bn (fx+ 2100 rt) 256 wa 262144 wanp ka sa)))
               (tf/chk-ok chk (fx= rca 0) "seal-sync: initiator adm_db_sync_step_sealed ok")
-              (seal-sync-rt-loop chk dba dbb (fx+ rt 1) wa (tf/read-size-bounded wanp 262144) wb wbn wanp ka sa cb sb))
+              (seal-sync-rt-loop chk dba dbb (fx+ rt 1) wa (tf/read-size-bounded wanp 262144) wb wbn wanp ka sa
+                                 cb sb seen))
             -1)))))
 
   ;; End-to-end two-replica sealed sync (plain OP-SYNC-PASS refused, short-buf drain, ADME wire convergence).
@@ -329,7 +331,7 @@
            (sca (tf/xalloc 64)) (scb (tf/xalloc 64)) (rlen (tf/xalloc 8)) (oa (tf/xalloc 8)) (ob (tf/xalloc 8))
            (ow (tf/xalloc 4)) (od (tf/xalloc 4)) (wa (tf/xalloc 262144)) (wb (tf/xalloc 262144)) (tiny (tf/xalloc 8))
            (wan (tf/xalloc 8)) (wbn (tf/xalloc 8)) (nn (tf/xalloc 8))
-           (ka (tf/xalloc 4)) (sa (tf/xalloc 4)) (cb (tf/xalloc 4)) (sb (tf/xalloc 4)))
+           (ka (tf/xalloc 4)) (sa (tf/xalloc 4)) (cb (tf/xalloc 4)) (sb (tf/xalloc 4)) (seen (tf/xalloc 4)))
       (fill-key32 da 33 0) (fill-key32 db 49 0) (fill-key32 aa 81 0) (fill-key32 ab 97 0) (fill-key32 sy 145 0)
       (ffi-write-ptr sca 0 da) (ffi-write-u64 sca 8 32) (ffi-write-ptr sca 16 aa) (ffi-write-u64 sca 24 32)
       (ffi-write-u64 sca 32 777) (ffi-write-ptr sca 40 sy) (ffi-write-u64 sca 48 32)
@@ -352,18 +354,25 @@
         (tf/chk-ok chk (fx= (c-db-sync dbb p49 (len m49) resp 4194304 rlen) 0) "seal-sync: sync_join B ok")
         (tf/chk-ok chk (fx= (seal-write-row-op dba 1 1 "from-c-A" 11 1 resp 4194304 rlen) 0) "seal-sync: write row 1 on A")
         (tf/chk-ok chk (fx= (seal-write-row-op dbb 1 2 "from-c-B" 22 1 resp 4194304 rlen) 0) "seal-sync: write row 2 on B")
+        ;; Stamped more than one day ahead of every responder clock below, so B must report skew when A pushes it.
+        (tf/chk-ok chk (fx= (seal-write-row-op dba 1 100000000 "future-c-A" 33 1 resp 4194304 rlen) 0)
+                   "seal-sync: write future-dated row on A")
         (tf/chk-ok chk (fx= (c-db-sync dba p50 (len m50) resp 4194304 rlen) -17)
                    "seal-sync: plaintext adm_db_sync_step_durable(OP-SYNC-PASS) refused on sealed DB")
         (tf/xfree p48) (tf/xfree p49) (tf/xfree p50)
+        (ffi-write-i32 sa 0 7) (ffi-write-i32 seen 0 0)
         (tf/chk-ok chk (and (fx= (c-db-spass dba "repB" 1 16 tiny 8 nn ka sa) -11)
                             (> (ffi-read-u64 nn 0) 8) (<= (ffi-read-u64 nn 0) 262144))
                    "seal-sync: short out buf returns CAPACITY_EXCEEDED with exact required sealed length")
+        (tf/chk-ok chk (fx= (ffi-read-i32 sa 0) 0) "seal-sync: initiator pass reports no clock skew")
         (let ((need (ffi-read-u64 nn 0)))
           (tf/chk-ok chk (and (fx= (c-db-rresp dba wa 262144 wan) 0) (= (ffi-read-u64 wan 0) need)
                               (fx= (ffi-read-i32 ka 0) 1) (equal (ffi-read-str wa 4) "ADME"))
                      "seal-sync: adm_db_read_response drained exact committed ADME sealed response")
-          (let ((fk (seal-sync-rt-loop chk dba dbb 0 wa (tf/read-size-bounded wan 262144) wb wbn wan ka sa cb sb)))
-            (tf/chk-ok chk (fx= fk 2) "seal-sync: bidirectional sealed sync converged to Done (kind=2)")))
+          (let ((fk (seal-sync-rt-loop chk dba dbb 0 wa (tf/read-size-bounded wan 262144) wb wbn wan ka sa cb sb seen)))
+            (tf/chk-ok chk (fx= fk 2) "seal-sync: bidirectional sealed sync converged to Done (kind=2)"))
+          (tf/chk-ok chk (fx= (ffi-read-i32 seen 0) 1)
+                     "seal-sync: responder reports clock skew for the pushed future-dated row"))
         (tf/chk-ok chk (seal-get-row dba 2 "from-c-B" 22 resp 4194304 rlen) "seal-sync: A received row 2 from B")
         (tf/chk-ok chk (seal-get-row dbb 1 "from-c-A" 11 resp 4194304 rlen) "seal-sync: B received row 1 from A")
         (tf/chk-ok chk (fx= (c-db-close dba) 0) "seal-sync: close A")
@@ -373,7 +382,8 @@
       (tf/mem-set da 0 32) (tf/mem-set db 0 32) (tf/mem-set aa 0 32) (tf/mem-set ab 0 32) (tf/mem-set sy 0 32)
       (tf/xfree da) (tf/xfree db) (tf/xfree aa) (tf/xfree ab) (tf/xfree sy) (tf/xfree sca) (tf/xfree scb)
       (tf/xfree rlen) (tf/xfree oa) (tf/xfree ob) (tf/xfree ow) (tf/xfree od) (tf/xfree wa) (tf/xfree wb)
-      (tf/xfree tiny) (tf/xfree wan) (tf/xfree wbn) (tf/xfree nn) (tf/xfree ka) (tf/xfree sa) (tf/xfree cb) (tf/xfree sb) 0))
+      (tf/xfree tiny) (tf/xfree wan) (tf/xfree wbn) (tf/xfree nn) (tf/xfree ka) (tf/xfree sa) (tf/xfree cb) (tf/xfree sb)
+      (tf/xfree seen) 0))
 
   ;; Write 14 x 250 KiB sealed rows for seal-test-big-3m.
   (def- write-big3m-rows ((chk int) (sdb int) (pk i64) (tail str) (resp int) (rlen int)) -> i64 (!io !ffi)
