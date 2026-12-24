@@ -1483,42 +1483,37 @@
                                ((b6 !u8-vec) (pb-write-fast-attrs-uv b5 (fx+ p-sn 17) attrs 0 an scode sflags)))
                           (pb-encode-spans-gen spans (fx+ i 1) n (fx+ pos sp-total) ncap b6))))))))))))
 
-  ;; Cold mismatch handler for pb-encode-spans-hot: encodes ONLY span i via pb-encode-spans-gen and returns !u8-vec
-  ;; (non-inlined via self-rec guard; caller self-tail-recurses so Wasm32 --wasm-no-tail-call stays strictly O(1) stack).
+  ;; Cold mismatch handler for pb-encode-spans-hot: encodes ONLY span i via pb-encode-spans-gen and returns !u8-vec.
   (def- pb-encode-spans-hot-miss ((spans (vec OtelRawSpan)) (i i64) (pos i64) (buf !u8-vec)) -> !u8-vec
     (if (fx< i 0)
       (pb-encode-spans-hot-miss spans 0 pos buf)
       (pb-encode-spans-gen spans i (fx+ i 1) pos (u8-vec-len buf) buf)))
 
-  ;; Cold grow handler for pb-encode-spans-hot (bounded O(log cap) <= 14 growths up to 60 MiB; keeps hot loop spill-free).
-  (def- pb-encode-spans-hot-grow ((spans (vec OtelRawSpan)) (i i64) (n i64) (pos i64) (buf !u8-vec) (cache PbBatchCache)) -> !u8-vec
-    (let* ((cap (u8-vec-len buf))
-           (need (fx+ pos (fx+ (pbbatchcache-hot-sp-total cache) 64))))
-      (if (fx> need 62914560)
-        (u8-vec-set-u32 buf (fx- cap 4) 0)
-        (pb-encode-spans-hot spans i n pos (pb-uv-grow buf pos cap need) cache))))
+  ;; Non-overlapping doubling self-copy tiling cnt copies of sp-total bytes at buf[pos..] (<=10 AVX-512 copies for 512 spans).
+  (def- pb-tile-dbl ((buf !u8-vec) (pos i64) (sp-total i64) (done i64) (cnt i64)) -> !u8-vec
+    (if (fx>= done cnt) buf
+      (let* ((rem (fx- cnt done)) (take (if (fx< done rem) done rem)))
+        (pb-tile-dbl (u8-vec-copy buf (fx+ pos (fx* done sp-total)) buf pos (fx* take sp-total))
+          pos sp-total (fx+ done take) cnt))))
 
-  ;; Helper macro: encode one missed span out-of-line then strictly self-tail-recurse in pb-encode-spans-hot-in (O(1) Wasm32 stack).
-  (defmacro pb-hot-miss-step (spans i n pos buf cache full-uv ts nm pid0 pid1 k0 s0 k1 s1 k2 k3 meta i2 hi0)
-    `(let* (((__bm !u8-vec) (pb-encode-spans-hot-miss ,spans ,i ,pos ,buf))
-            (__ncap (u8-vec-len __bm))
-            (__np (u8-vec-u32-at __bm (fx- __ncap 4))))
-       (if (fx= __np 0) __bm
-         (pb-encode-spans-hot-in ,spans (fx+ ,i 1) ,n __np __ncap __bm ,cache ,full-uv
-           ,ts ,nm ,pid0 ,pid1 ,k0 ,s0 ,k1 ,s1 ,k2 ,k3 ,meta ,i2 ,hi0))))
+  ;; Cold miss handoff from pre-tiled hot loop: encodes span i then hands off one-way to pb-encode-spans-fresh (strictly O(N)).
+  (def- pb-hot-miss-handoff ((spans (vec OtelRawSpan)) (i i64) (n i64) (pos i64) (buf !u8-vec) (cache PbBatchCache)) -> !u8-vec
+    (let* (((bm !u8-vec) (pb-encode-spans-hot-miss spans i pos buf))
+           (np (u8-vec-u32-at bm (fx- (u8-vec-len bm) 4))))
+      (if (fx= np 0) bm (pb-encode-spans-fresh spans (fx+ i 1) n np bm cache))))
 
-  ;; Unpacked inner hot loop for homogeneous 4-attr (str,str,int,int) batches: eliminates all 18 per-span PbBatchCache field tag checks.
+  ;; Pre-tiled inner hot loop for homogeneous 4-attr (str,str,int,int) batches: ZERO per-span u8-vec-copy and ZERO cap checks.
   (def- pb-encode-spans-hot-in ((spans (vec OtelRawSpan)) (i i64) (n i64) (pos i64) (cap i64) (buf !u8-vec)
-                                (cache PbBatchCache) (full-uv u8-vec) (ts str) (nm str) (pid0 i64) (pid1 i64)
+                                (cache PbBatchCache) (ts str) (nm str) (pid0 i64) (pid1 i64)
                                 (k0 str) (s0 str) (k1 str) (s1 str) (k2 str) (k3 str)
                                 (meta i64) (i2 i64) (hi0 i64)) -> !u8-vec
     (if (fx>= i n)
       (u8-vec-set-u32 buf (fx- cap 4) pos)
       (let* ((sp (vec-ref spans i)) (attrs (otelrawspan-attrs sp))
-             (pid (otelrawspan-parent-span-id sp)) (sm (otelrawspan-status-msg sp))
-             (kind (fxand meta 63)) (scode (fxand (fxshr meta 6) 63)))
+             (pid (otelrawspan-parent-span-id sp)) (sm (otelrawspan-status-msg sp)))
         (if (and (eq (otelrawspan-tracestate sp) ts) (eq (otelrawspan-name sp) nm)
-                 (fx= (otelrawspan-span-kind sp) kind) (fx= (otelrawspan-status-code sp) scode)
+                 (fx= (otelrawspan-span-kind sp) (fxand meta 63))
+                 (fx= (otelrawspan-status-code sp) (fxand (fxshr meta 6) 63))
                  (fx= (vec-len attrs) 4) (fx= (string-length pid) 8)
                  (u64= (bytes-u64-at pid 0) (u64-or pid0 (u64-shl pid1 32)))
                  (fx= (fxor (vec-len (otelrawspan-events sp)) (vec-len (otelrawspan-links sp))) 0)
@@ -1539,33 +1534,29 @@
                  (let* ((u (pb-as-u64 u0)) (m4 (otelu64-lo32 u))
                         (tid (otelrawspan-trace-id sp)) (sid (otelrawspan-span-id sp))
                         (sflags (fxor (fxand (otelrawspan-trace-flags sp) 255)
-                                  (if (otelrawspan-has-is-remote sp) (if (otelrawspan-is-remote sp) 768 256)
-                                    (if (otelrawspan-is-remote sp) 512 0)))))
+                                  (fxor (if (otelrawspan-has-is-remote sp) 256 0) (if (otelrawspan-is-remote sp) 512 0)))))
                    (if (and (fx= (fxor (otelu64-hi32 u) (fxand m4 -16384)) 0) (fx>= m4 128)
                             (fx= (string-length tid) 16) (fx= (string-length sid) 8) (not (fx= sflags 0)))
-                     (let* ((sp-total (fxand (fxshr meta 12) 32767)) (need (fx+ pos (fx+ sp-total 64))))
-                       (if (fx> need cap)
-                         (pb-encode-spans-hot-grow spans i n pos buf cache)
-                         (let* (((b1 !u8-vec) (u8-vec-copy buf pos full-uv 0 sp-total))
-                                ((b2 !u8-vec) (u8-vec-set-u64 (u8-vec-set-u64 b1 (fx+ pos 5) (bytes-u64-at tid 0)) (fx+ pos 13) (bytes-u64-at tid 8)))
-                                ((b3 !u8-vec) (u8-vec-set-u64 b2 (fx+ pos 23) (bytes-u64-at sid 0)))
-                                (sn (otelrawspan-start-ns sp)) (en (otelrawspan-end-ns sp))
-                                (p-sn (fx+ pos (fxand (fxshr meta 27) 32767)))
-                                (sn-hi (otelu64-hi32 sn)) (en-hi (otelu64-hi32 en))
-                                ((b4 !u8-vec)
-                                  (if (and (fx= sn-hi hi0) (fx= en-hi hi0))
-                                    (u8-vec-set-u32 (u8-vec-set-u32 b3 p-sn (otelu64-lo32 sn)) (fx+ p-sn 9) (otelu64-lo32 en))
-                                    (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 b3 p-sn (otelu64-lo32 sn)) (fx+ p-sn 4) sn-hi) (fx+ p-sn 9) (otelu64-lo32 en)) (fx+ p-sn 13) en-hi)))
-                                (p-m4 (fx+ pos (fxshr meta 42)))
-                                ((b5 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 b4 p-m4 (fxor (fxor 128 (fxand m4 127)) (fxshl (fxshr m4 7) 8))) (fx+ p-m4 8) sflags)))
-                           (pb-encode-spans-hot-in spans (fx+ i 1) n (fx+ pos sp-total) cap b5 cache full-uv
-                             ts nm pid0 pid1 k0 s0 k1 s1 k2 k3 meta i2 hi0))))
-                     (pb-hot-miss-step spans i n pos buf cache full-uv ts nm pid0 pid1 k0 s0 k1 s1 k2 k3 meta i2 hi0))))
-                (_ (pb-hot-miss-step spans i n pos buf cache full-uv ts nm pid0 pid1 k0 s0 k1 s1 k2 k3 meta i2 hi0)))
-              (pb-hot-miss-step spans i n pos buf cache full-uv ts nm pid0 pid1 k0 s0 k1 s1 k2 k3 meta i2 hi0)))
-          (pb-hot-miss-step spans i n pos buf cache full-uv ts nm pid0 pid1 k0 s0 k1 s1 k2 k3 meta i2 hi0)))))
+                     (let* ((sp-total (fxand (fxshr meta 12) 32767))
+                            ((b2 !u8-vec) (u8-vec-set-u64 (u8-vec-set-u64 buf (fx+ pos 5) (bytes-u64-at tid 0)) (fx+ pos 13) (bytes-u64-at tid 8)))
+                            ((b3 !u8-vec) (u8-vec-set-u64 b2 (fx+ pos 23) (bytes-u64-at sid 0)))
+                            (sn (otelrawspan-start-ns sp)) (en (otelrawspan-end-ns sp))
+                            (p-sn (fx+ pos (fxand (fxshr meta 27) 32767)))
+                            (sn-hi (otelu64-hi32 sn)) (en-hi (otelu64-hi32 en))
+                            ((b4 !u8-vec)
+                              (if (and (fx= sn-hi hi0) (fx= en-hi hi0))
+                                (u8-vec-set-u32 (u8-vec-set-u32 b3 p-sn (otelu64-lo32 sn)) (fx+ p-sn 9) (otelu64-lo32 en))
+                                (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 b3 p-sn (otelu64-lo32 sn)) (fx+ p-sn 4) sn-hi) (fx+ p-sn 9) (otelu64-lo32 en)) (fx+ p-sn 13) en-hi)))
+                            (p-m4 (fx+ pos (fxshr meta 42)))
+                            ((b5 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 b4 p-m4 (fxor (fxor 128 (fxand m4 127)) (fxshl (fxshr m4 7) 8))) (fx+ p-m4 8) sflags)))
+                       (pb-encode-spans-hot-in spans (fx+ i 1) n (fx+ pos sp-total) cap b5 cache
+                         ts nm pid0 pid1 k0 s0 k1 s1 k2 k3 meta i2 hi0))
+                     (pb-hot-miss-handoff spans i n pos buf cache))))
+                (_ (pb-hot-miss-handoff spans i n pos buf cache)))
+              (pb-hot-miss-handoff spans i n pos buf cache)))
+          (pb-hot-miss-handoff spans i n pos buf cache)))))
 
-  ;; Unpack immutable PbBatchCache once per batch and enter pb-encode-spans-hot-in (O(1) Wasm32 stack).
+  ;; Unpack immutable PbBatchCache once per batch, peel non-matching root span 0, pre-tile remaining spans via doubling AVX-512 copies.
   (def- pb-encode-spans-hot ((spans (vec OtelRawSpan)) (i i64) (n i64) (pos i64) (buf !u8-vec) (cache PbBatchCache)) -> !u8-vec
     (let ((ps (pbbatchcache-pid-str cache)) (cap (u8-vec-len buf))
           (knd (pbbatchcache-kind cache)) (sc (pbbatchcache-scode cache))
@@ -1573,11 +1564,24 @@
       (if (not (and (fx= (string-length ps) 8) (fx>= knd 0) (fx< knd 64) (fx>= sc 0) (fx< sc 64)
                     (fx> spt 0) (fx< spt 32768) (fx>= osn 0) (fx< osn 32768) (fx>= om4 0) (fx< om4 32768)))
         (u8-vec-set-u32 buf (fx- cap 4) 0)
-        (let ((meta (fxor knd (fxor (fxshl sc 6) (fxor (fxshl spt 12) (fxor (fxshl osn 27) (fxshl om4 42)))))))
-          (pb-encode-spans-hot-in spans i n pos cap buf cache (pbbatchcache-full-uv cache)
-            (pbbatchcache-ts cache) (pbbatchcache-nm cache) (bytes-u32-at ps 0) (bytes-u32-at ps 4)
-            (pbbatchcache-k0 cache) (pbbatchcache-s0 cache) (pbbatchcache-k1 cache) (pbbatchcache-s1 cache)
-            (pbbatchcache-k2 cache) (pbbatchcache-k3 cache) meta (pbbatchcache-i2 cache) (pbbatchcache-hi0 cache))))))
+        (let* ((p0 (if (fx< i n) (otelrawspan-parent-span-id (vec-ref spans i)) ""))
+               (peel0 (and (fx< i n) (or (not (fx= (string-length p0) 8)) (not (u64= (bytes-u64-at p0 0) (bytes-u64-at ps 0))))))
+               ((b1 !u8-vec) (if peel0 (pb-encode-spans-hot-miss spans i pos buf) buf))
+               (cap1 (u8-vec-len b1))
+               (pos1 (if peel0 (u8-vec-u32-at b1 (fx- cap1 4)) pos))
+               (i1 (if peel0 (fx+ i 1) i))
+               (left (fx- n i1)))
+          (cond
+            ((and peel0 (fx= pos1 0)) b1)
+            ((fx<= left 0) (u8-vec-set-u32 b1 (fx- cap1 4) pos1))
+            ((fx> (fx+ pos1 (fx+ (fx* left spt) 64)) cap1) (pb-encode-spans-fresh spans i1 n pos1 b1 cache))
+            (t
+             (let* ((meta (fxor knd (fxor (fxshl sc 6) (fxor (fxshl spt 12) (fxor (fxshl osn 27) (fxshl om4 42))))))
+                    ((b2 !u8-vec) (pb-tile-dbl (u8-vec-copy b1 pos1 (pbbatchcache-full-uv cache) 0 spt) pos1 spt 1 left)))
+               (pb-encode-spans-hot-in spans i1 n pos1 cap1 b2 cache
+                 (pbbatchcache-ts cache) (pbbatchcache-nm cache) (bytes-u32-at ps 0) (bytes-u32-at ps 4)
+                 (pbbatchcache-k0 cache) (pbbatchcache-s0 cache) (pbbatchcache-k1 cache) (pbbatchcache-s1 cache)
+                 (pbbatchcache-k2 cache) (pbbatchcache-k3 cache) meta (pbbatchcache-i2 cache) (pbbatchcache-hi0 cache)))))))))
 
   ;; Validate one span against PbBatchCache (fresh-copy string-equal path), isolated from !u8-vec so PWF never falls back.
   (def- pb-check-fresh-span ((sp OtelRawSpan) (cache PbBatchCache)) -> i64

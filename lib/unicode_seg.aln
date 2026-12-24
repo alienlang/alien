@@ -240,24 +240,23 @@
            (cond
              ((w3x2-gplain? w) (g-plain s n (fx+ i 6) 0 (fx+ acc 2)))
              ((fx= (fxand w 212197150096895) 141295355986403) (g-plain s n (fx+ i 6) 0 (fx+ acc 2)))
+             ((and (fx>= (fxand w 15) 10) (syllable-w? w))
+              (let ((h3 (fxshr w 24)))
+                (cond
+                  ((and (u/w3? h3) (syllable-w? h3)) (g-plain s n (fx+ i 6) 14 (fx+ acc 2)))
+                  ((let ((b3 (fxand h3 255))) (and (fx>= b3 32) (fx< b3 127)))
+                   (g-plain s n (fx+ i 4) 0 (fx+ acc 2)))
+                  (t (g-plain s n (fx+ i 3) 14 (fx+ acc 1))))))
              (t
               (let ((i3 (sd/g-plain-i3)) (l3 (sd/g-plain-l3)))
-                (cond
-                  ((or (kana-w3? w) (g-plain-w3-with i3 l3 w))
-                   (let ((h3 (fxshr w 24)))
-                     (cond
-                       ((and (u/w3? h3) (or (kana-w3? h3) (g-plain-w3-with i3 l3 h3))) (g-plain s n (fx+ i 6) 0 (fx+ acc 2)))
-                       ((let ((b3 (fxand h3 255))) (and (fx>= b3 32) (fx< b3 127)))
-                        (g-plain s n (fx+ i 4) 0 (fx+ acc 2)))
-                       (t (g-plain s n (fx+ i 3) 0 (fx+ acc 1))))))
-                  ((syllable-w? w)
-                   (let ((h3 (fxshr w 24)))
-                     (cond
-                       ((and (u/w3? h3) (syllable-w? h3)) (g-plain s n (fx+ i 6) 14 (fx+ acc 2)))
-                       ((let ((b3 (fxand h3 255))) (and (fx>= b3 32) (fx< b3 127)))
-                        (g-plain s n (fx+ i 4) 0 (fx+ acc 2)))
-                       (t (g-plain s n (fx+ i 3) 14 (fx+ acc 1))))))
-                  (t (values i st acc)))))))
+                (if (or (kana-w3? w) (g-plain-w3-with i3 l3 w))
+                  (let ((h3 (fxshr w 24)))
+                    (cond
+                      ((and (u/w3? h3) (or (kana-w3? h3) (g-plain-w3-with i3 l3 h3))) (g-plain s n (fx+ i 6) 0 (fx+ acc 2)))
+                      ((let ((b3 (fxand h3 255))) (and (fx>= b3 32) (fx< b3 127)))
+                       (g-plain s n (fx+ i 4) 0 (fx+ acc 2)))
+                      (t (g-plain s n (fx+ i 3) 0 (fx+ acc 1)))))
+                  (values i st acc))))))
           ((and (u/w4? w) (sd/g-plain-w4 w)) (g-plain s n (fx+ i 4) 0 (fx+ acc 1)))
           (t (values i st acc))))))
 
