@@ -1406,24 +1406,33 @@
               ((m1 !map) (if (or (null tm) (null (vec-ref tm 2))) m (xa-air-r2jt-ub-ops (vec-ref tm 2) nil b m))))
          (xa-air-r2jt-use-blks blocks (fx+ b 1) nb niv 0 (vec-len niv) b m1)))))
 
-;;; Closed-world binary32 transport. Every rewrite needs the whole-module token `'closed-x64`. No source
+;;; Closed-world binary32 transport. Every rewrite needs the whole-module token `'closed-x64`, never `'closed-a64`. No source
 ;;; is exempt, not even one known to be quiet: without the token the module is left untouched.
 ;;; Connect slots which must change representation together, including both directions of recursive calls.
 ;;; A component needs a real widening and narrowing and no opaque f64 edge. If one of its sources may
 ;;; signal, all of its sinks must also quiet. Both f32 and f64 already have the same native FP locations.
 ;;; Do not change the Wasm signature or size profiles.
 
-;; Only the standalone M4b ELF driver can supply a closed program. In particular, an object can
-;; acquire an external observer at link time even if none of its own definitions is an export.
-(def xa-air-nf32-standalone-p (cm)
-  (and cm (xa-cmod-o2-strict-p cm) (xa-tgt-x64-p (xa-cmod-target-desc cm)) (xa-tgt-linux-p (xa-cmod-target-desc cm))
+;; True for a strict -O2 Linux executable without a sandbox, telemetry or FFI. An object can acquire an external
+;; observer at link time even if none of its own definitions is an export.
+(def- xa-air-nf32-linux-exe-p (cm)
+  (and cm (xa-cmod-o2-strict-p cm) (xa-tgt-linux-p (xa-cmod-target-desc cm))
        (not (xa-cmod-out-obj-p cm)) (not (xa-cmod-lib-mode-p cm)) (not (xa-cmod-sandbox-p cm))
        (not (xa-cmod-otel-p cm)) (not (xa-ffi-cmod-cb-used-p cm)) (not (xa-ffi-cmod-ind-used-p cm))
        (let ((ffi (xa-cmod-ffi cm))) (or (null ffi) (and (pairp ffi) (null (car ffi)) (null (cdr ffi)))))))
 
+;; Only the standalone x86-64 M4b ELF driver can supply a closed x86-64 program.
+(def xa-air-nf32-standalone-p (cm) (and (xa-air-nf32-linux-exe-p cm) (xa-tgt-x64-p (xa-cmod-target-desc cm))))
+
+;; Only the standalone AArch64 ELF driver can supply a closed AArch64 program, and never with a profile of any kind.
+(def xa-air-nf32-standalone-a64-p (cm)
+  (and (xa-air-nf32-linux-exe-p cm) (xa-tgt-a64-p (xa-cmod-target-desc cm)) (null (xa-cmod-xcmprof cm))
+       (not (xa-pgo-active-p (xa-cmod-pgo cm)))))
+
 ;; List every op, runtime entry and attribute allowed in a closed program (assuming valid AIR and facts; exact
-;; names, not prefixes). Anything else withholds the token, including asm, indirect, closure and external calls.
-(def xa-air-nf32-policy ()
+;; names, not prefixes), given the attributes `own` of one target, its tag first. Anything else withholds the token.
+(def- xa-air-nf32-policy-for (own)
+  ;; This includes asm, indirect, closure and external calls. Both targets share one audited set of runtime entries.
   ;; Runtime entries are limited to arithmetic, containers, data processing, kernel I/O and actor primitives.
   ;; Every one which writes binary32 cells narrows an f64. No raw store, bitcast or allocation is admitted.
   (vec
@@ -1451,10 +1460,17 @@
         rt_b_sha256 rt_b_str rt_b_strbuf_new rt_fbip_strbuf_push_byte rt_fbip_strbuf_push_slice rt_fbip_strbuf_push_str
         rt_fbip_strbuf_to_str rt_b_bytes_write_file rt_b_print rt_b_sys_argv rt_b_sys_time_ns
         rt_b_pmap_vec rt_b_recv rt_b_self rt_b_send rt_b_spawn) (map))
-    (xa-air-ptw-cw-to-map
-      '(target-independent tgt-x64-sysv loop-opt mod-local closed-world crf-notrap sv-nomv sv-nomv-a64 h-final raw-f64-v2 raw-mv
+    (xa-air-ptw-cw-to-map (append own
+      '(target-independent loop-opt mod-local closed-world crf-notrap sv-nomv sv-nomv-a64 h-final raw-f64-v2 raw-mv
         ipa-owner effects loop-header cold bmask catch-result-count f64-zero fix61 k0 k1 mv-exact non-nil slen tag0
-        pure vfold) (map))))
+        pure vfold)) (map))
+    (car own)))
+
+;; The policy of closed x86-64 programs.
+(def xa-air-nf32-policy () (xa-air-nf32-policy-for '("tgt-x64-sysv")))
+
+;; The policy of closed AArch64 programs. It admits the names of locals, so that `-g` emits the same code as an ordinary build.
+(def xa-air-nf32-policy-a64 () (xa-air-nf32-policy-for '("tgt-a64" "dbg-locals")))
 
 ;; Reject FFI (512) and JIT (64) capabilities even on inlined operations. Only internal W13-B conventions
 ;; are admissible; an unknown ABI is not a promise that the callee is pure Alien.
@@ -1468,10 +1484,10 @@
                  (t (has (vec-ref policy 2) key)))
            (xa-air-nf32-attrs-ok-p (cdr attrs) policy)))))
 
-;; Check the whole function header, even for functions PTW would normally skip.
+;; Check the whole function header, even for functions PTW would normally skip. Slot 3 of `policy` names the target.
 (def xa-air-nf32-header-ok-p (f policy)
   (let ((at (xa-air-fn-attrs f)) (bs (xa-air-fn-blocks f)))
-    (and (vecp bs) (fx> (vec-len bs) 0) (xa-air-v-has-attr-p at "tgt-x64-sysv")
+    (and (vecp bs) (fx> (vec-len bs) 0) (xa-air-v-has-attr-p at (vec-ref policy 3))
          (not (string-eq-at (xa-air-fn-name f) 0 "rt_")) (not (xa-air-v-clo-builtin-name-p (xa-air-fn-name f)))
          (fx= 0 (fxand 576 (xa-air-v-req-mask (xa-air-fn-caps f) 0))) (xa-air-nf32-attrs-ok-p at policy))))
 
@@ -1491,19 +1507,41 @@
 (def- xa-air-nf32-outside-p (cs defs)
   (cond ((null cs) nil) ((not (has defs (car cs))) t) (t (xa-air-nf32-outside-p (cdr cs) defs))))
 
-;; Return the proof token `'closed-x64` for a whole standalone x86-64 Linux program, else nil. A missing or
-;; partial scan, foreign header/op, or any unresolved direct call disqualifies the entire program.
-(def xa-air-nf32-closed (scan)
+;; Return `token` for the scan of a whole standalone program, else nil. A missing or partial scan, foreign header/op, or
+;; any unresolved direct call disqualifies the entire program.
+(def- xa-air-nf32-scan-token (scan token)
   ;; Resolve forward references from the existing reverse index, never by rewalking AIR.
   (if (or (not (eq (nth 3 scan) t)) (fx= (map-len (car scan)) 0)
           (xa-air-nf32-outside-p (nth 4 scan) (car scan))
           (and (cadr scan) (map-fold (lambda (bad nm _callers) (or bad (not (has (car scan) nm)))) nil (cadr scan))))
-    nil 'closed-x64))
+    nil token))
+
+;; Return the proof token `'closed-x64` for the scan of a whole standalone x86-64 Linux program, else nil.
+(def xa-air-nf32-closed (scan) (xa-air-nf32-scan-token scan 'closed-x64))
+
+;; Return `'closed-a64` for the scan of a whole standalone AArch64 Linux program, else nil. It never permits the transport:
+;; `fmadd` picks its NaN by another operand order than x86-64, so only copies may go.
+(def xa-air-nf32-closed-a64 (scan) (xa-air-nf32-scan-token scan 'closed-a64))
+
+;; Scan the AIR-H `hmod` of the AArch64 program `cmod`: return `'closed-a64` or nil. The scan sees neither JIT code nor a
+;; builtin closure in quoted data, so either one withholds the token.
+(def xa-air-nf32-scan-a64 (cmod hmod)
+  (let* ((fns (xa-air-mod-funcs hmod))
+         (ok (and (xa-air-nf32-standalone-a64-p cmod) (not (xa-air-m4b-hfuncs-jit-p fns))
+                  (null (cdr (xa-air-m4b-scan-sexp-bclos (xa-cmod-xcmdata cmod) 'raw (map) nil)))))
+         (policy (if ok (xa-air-nf32-policy-a64) nil)))
+    (if (and policy (xa-air-nf32-attrs-ok-p (xa-air-mod-attrs hmod) policy))
+      (xa-air-nf32-closed-a64 (xa-air-pwf-ptw-scan-module fns (map) nil nil policy nil)) nil)))
 
 ;; Only a body tagged for the SysV ABI can inherit the module proof. An absent target is not evidence.
 (def- xa-air-nf-x64-p (at)
   (and (xa-air-v-has-attr-p at "tgt-x64-sysv") (not (xa-air-v-has-attr-p at "tgt-win64"))
        (not (xa-air-v-has-attr-p at "tgt-a64")) (not (xa-air-v-has-attr-p at "tgt-wasm"))))
+
+;; Only a body tagged for AArch64 and for no other target can inherit the proof of an AArch64 module.
+(def- xa-air-nf-a64-p (at)
+  (and (xa-air-v-has-attr-p at "tgt-a64") (not (xa-air-v-has-attr-p at "tgt-x64-sysv"))
+       (not (xa-air-v-has-attr-p at "tgt-win64")) (not (xa-air-v-has-attr-p at "tgt-wasm"))))
 
 ;; Only an eligible x86-64 body can take part in the transport.
 (def- xa-air-nf-body-p (f) (and (xa-air-nf-x64-p (xa-air-fn-attrs f)) (xa-air-nf-shape-p f)))
@@ -1932,7 +1970,7 @@
   (let* ((r (if (< b 0) (+ b 9223372036854775808) b)) (e (/ r 4503599627370496)) (m (mod r 4503599627370496)))
     (cond ((= r 0) t)
           ((= e 2047) (= m 0))
-          ((or (eq closed 'closed-x64) (mapp closed)) t)
+          ((or (eq closed 'closed) (mapp closed)) t)
           (t (and (>= e 897) (<= e 1150) (= (mod m 536870912) 0))))))
 
 ;; Render unsigned 64-bit `u` as the `#x` literal of an AIR f64 immediate, keeping every bit.
@@ -2000,7 +2038,7 @@
     (let* ((ins (vec-ref iv i)) (op (vec-ref ins 2)) (ds (vec-ref ins 1))
            (hit (and (pairp ds) (null (cdr ds))
                      (or (equal op "l.cvt.f32.f64") (equal op "l.fadd") (equal op "v.add") (equal op "v.broadcast"))))
-           (x (if (and hit (eq closed 'closed-x64)) (xa-air-f32k-copy-of ins vt blks) nil))
+           (x (if (and hit (eq closed 'closed)) (xa-air-f32k-copy-of ins vt blks) nil))
            (ni (if (and hit (null x)) (xa-air-f32k-lit ins vt blks closed) ins)))
       (xa-air-f32k-iv iv (fx+ i 1) n vt blks closed (if x (put sm (caar ds) x) sm) (if x (cons (caar ds) ks) ks)
         (cons ni acc) (or changed (not (eq ni ins)))))))
@@ -2059,9 +2097,11 @@
 
 ;; Only these bodies can profit: x86-64 SysV, Wasm32, or AArch64 without the attribute of any other target.
 (def- xa-air-f32k-target-p (at)
-  (or (xa-air-nf-x64-p at) (xa-air-f32k-wasm-p at)
-      (and (xa-air-v-has-attr-p at "tgt-a64") (not (xa-air-v-has-attr-p at "tgt-x64-sysv"))
-           (not (xa-air-v-has-attr-p at "tgt-win64")) (not (xa-air-v-has-attr-p at "tgt-wasm")))))
+  (or (xa-air-nf-x64-p at) (xa-air-f32k-wasm-p at) (xa-air-nf-a64-p at)))
+
+;; True when `closed` is the token of a native target other than that of `at`: a body of another program, or none at all.
+(def- xa-air-f32k-foreign-p (at closed)
+  (or (and (eq closed 'closed-x64) (not (xa-air-nf-x64-p at))) (and (eq closed 'closed-a64) (not (xa-air-nf-a64-p at)))))
 
 ;; Count in `m` the narrowings of each variable over the instructions `iv[i..n)` and then the blocks `blks[b..nb)`, without
 ;; those whose result is in `pins`.
@@ -2099,12 +2139,14 @@
   (let ((ds (xa-air-f32k-demoted f blks nb 1152921504606846975)))
     (map-fold (lambda (m w q) (if (and (has ds w) (stringp q) (not (string-eq-at q 0 "nt:"))) (put m w q) m)) (map) cvt-m)))
 
-;; Erase binary32 copies in a closed x86-64 program, and narrow constants to literals in `-O2` bodies. On Wasm32 at most 4
-;; share one: an `f32.const` takes 5 bytes, a shared `f64.const` at least 9, and each narrowing of its local 3.
+;; Erase binary32 copies given the token `closed` of the target, and narrow constants to literals in `-O2` bodies: on Wasm32 at
+;; most 4 share one, as an `f32.const` takes 5 bytes and a shared `f64.const` 9 or more. The token of another target stops both.
 (def xa-air-opt-l-f32k-fn (f closed)
   (let* ((blks (xa-air-fn-blocks f)) (nb (vec-len blks)) (at (xa-air-fn-attrs f)))
-    (if (not (and (xa-air-f32k-target-p at) (xa-air-f32c-has-cvt-p blks 0 nb) (xa-air-nf-shape-p f))) f
-      (let* ((tok (cond ((xa-air-nf-x64-p at) closed) ((xa-air-f32k-wasm-p at) (xa-air-f32k-demoted f blks nb 4)) (t nil)))
+    (if (not (and (xa-air-f32k-target-p at) (not (xa-air-f32k-foreign-p at closed)) (xa-air-f32c-has-cvt-p blks 0 nb)
+                  (xa-air-nf-shape-p f))) f
+      (let* ((tok (cond ((xa-air-f32k-wasm-p at) (xa-air-f32k-demoted f blks nb 4))
+                        ((or (eq closed 'closed-x64) (eq closed 'closed-a64)) 'closed) (t nil)))
              (r (xa-air-f32k-blks blks 0 nb (xa-air-fn-valtbl f) tok (map) nil nil nil))
              (ks (nth 2 r)) (bi (xa-air-fn-blkidx f))
              (kp (if (null ks) nil

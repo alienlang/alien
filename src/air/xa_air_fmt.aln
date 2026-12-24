@@ -273,9 +273,8 @@
   (or (equal hd "wproof") (equal hd "wproof-body") (equal hd "wproof-calls") (equal hd "abi") (equal hd "fma3")
       (equal hd "f16c") (equal hd "sse41") (equal hd "bmi2") (equal hd "fpre") (equal hd "nz") (equal hd "u32")))
 
-;; Internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`, `mod-local`, `raw-mv`, `raw-f64-v2`,
-;; `closed-world`, and the leaf clone compile's `leaf-nojt`), rejected in parsed input as atoms and as list heads since
-;; `xa-air-v-has-attr-p` matches both shapes.
+;; Internal function attributes, such as `mod-local`, `closed-world`, `crf-notrap` and `nf32-closed-a64`, which only the compiler
+;; may set. Parsed input must have them neither as atoms nor as list heads, since `xa-air-v-has-attr-p` matches both shapes.
 (def- xa-air-reserved-fn-attr-p (x) -> bool
   (let ((k (cond
              ((and (pairp x) (xa-air-proper-list-p x)) (xa-air-ident-str (car x)))
@@ -283,7 +282,7 @@
              (t nil))))
     (or (equal k "h-final") (equal k "wproof-body") (equal k "wproof-calls") (equal k "fpre") (equal k "mod-local")
         (equal k "raw-mv") (equal k "raw-f64-v2") (equal k "fs-stack") (equal k "closed-world") (equal k "leaf-nojt") (equal k "ipa-ub")
-        (equal k "crf-notrap"))))
+        (equal k "crf-notrap") (equal k "nf32-closed-a64"))))
 
 ;; Rejects (attr k v) keys that have dedicated first-class clause syntax.
 (def- xa-air-reserved-attr-key-p (k)
@@ -1486,12 +1485,14 @@
 (def- xa-air-fmt-fn-blocks (blocks i n acc)
   (if (fx>= i n) acc (xa-air-fmt-fn-blocks blocks (fx+ i 1) n (xa-air-fmt-block (vec-ref blocks i) (cons "\n" acc)))))
 
-;; Formats non-effects/non-caps function attributes for inclusion in a function's (attrs ...) clause.
+;; Formats non-effects/non-caps function attributes for inclusion in a function's (attrs ...) clause. Those which the parser
+;; reserves and no reader of printed AIR needs are left out: `mod-local`, `crf-notrap` and the stamp `(nf32-closed-a64 t)`.
 (def- xa-air-fmt-fn-extra-attrs (xs acc)
   (if (null xs)
     (reverse acc)
     (let ((x (car xs)))
-      (if (or (equal x "mod-local") (equal x "crf-notrap"))
+      (if (or (equal x "mod-local") (equal x "crf-notrap")
+              (equal (xa-air-ident-str (if (pairp x) (car x) x)) "nf32-closed-a64"))
         (xa-air-fmt-fn-extra-attrs (cdr xs) acc)
         (xa-air-fmt-fn-extra-attrs (cdr xs)
           (cons (cond

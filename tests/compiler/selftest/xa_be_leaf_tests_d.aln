@@ -2378,6 +2378,13 @@
 (def- xa-air-nf-st-closed (fs)
   (xa-air-nf32-closed (xa-air-pwf-ptw-scan-module fs (map) (map) nil (xa-air-nf32-policy) nil)))
 
+;; Scan `fs` as an AArch64 program, whose only token is `'closed-a64`.
+(def- xa-air-nf-st-closed-a64 (fs)
+  (xa-air-nf32-closed-a64 (xa-air-pwf-ptw-scan-module fs (map) (map) nil (xa-air-nf32-policy-a64) nil)))
+
+;; Scan `fs` for the target whose attribute is `tag`.
+(def- xa-air-nf-st-closed-for (fs tag) (if (equal tag "tgt-a64") (xa-air-nf-st-closed-a64 fs) (xa-air-nf-st-closed fs)))
+
 ;; A sibling outside the selected partition invalidates the proof for every arithmetic sink. No change
 ;; to the private calls themselves, so a function-local or partition-only check would fail this test.
 (def- xa-air-nf-st-arith (ty body)
@@ -2439,10 +2446,48 @@
          (not (xa-air-nf32-standalone-p (xa-cmod-set-ffi cm '((external)))))
          (not (xa-air-nf32-standalone-p (xa-cmod-set-ffi cm '(nil exported)))))))
 
+;; Return the module `cm` retargeted to the triple `tn` with the object and library flags `obj` and `lib`.
+(def- xa-air-nf-st-retarget (cm tn obj lib)
+  (xa-cmod-set-cflags cm (xa-cflags-with-mt (xa-cmod-cflags cm) (xa-mt-opts-mk (xa-tgt-lookup tn) obj lib "" 0 0))))
+
+;; True when `xa-air-nf32-standalone-a64-p` rejects `cm` retargeted to each of `tns`.
+(def- xa-air-nf-st-no-a64-p (cm tns) -> bool
+  (cond ((null tns) t) ((xa-air-nf32-standalone-a64-p (xa-air-nf-st-retarget cm (car tns) nil nil)) nil)
+        (t (xa-air-nf-st-no-a64-p cm (cdr tns)))))
+
+;; Only a strict -O2 `aarch64-linux` executable is standalone. Each rejected module differs from it in one respect.
+(def- xa-air-nf-st-standalone-a64-p () -> bool
+  (let* ((base (xa-cmod-set-o2 (xa-cmod-new) t)) (cm (xa-air-nf-st-retarget base "aarch64-linux" nil nil)) (cf (xa-cmod-cflags cm))
+         (no (lambda (m) (not (xa-air-nf32-standalone-a64-p m)))) (o2 (lambda (v) (xa-cmod-set-o2 cm (cons v (cdr (xa-cmod-xcmo2 cm)))))))
+    (and (xa-air-nf32-standalone-a64-p cm) (not (xa-air-nf32-standalone-p cm)) (xa-air-nf32-standalone-a64-p (funcall o2 t))
+         (xa-air-nf-st-no-a64-p base '("aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim" "aarch64-linux-android"
+           "aarch64-alienos" "aarch64-none" "aarch64-apple-none" "x86-64-linux" "android-x64" "win64" "wasm32-wasi" "wasm32-none"))
+         (funcall no (xa-air-nf-st-retarget base "aarch64-linux" t nil)) (funcall no (xa-air-nf-st-retarget base "aarch64-linux" nil t))
+         (funcall no (xa-cmod-set-cflags cm (xa-air-uiv-set-nth cf 2 t nil))) (funcall no (xa-cmod-with-otel cm t))
+         (funcall no (xa-cmod-set-typtbl cm (list nil (xa-sb-put " ?ffi_cb_used" t nil))))
+         (funcall no (xa-cmod-set-typtbl cm (list nil (xa-sb-put " ?ffi_ind_used" t nil))))
+         (funcall no (xa-cmod-set-ffi cm '((external)))) (funcall no (xa-cmod-set-ffi cm '(nil exported)))
+         (funcall no (xa-cmod-upd cm :prof t)) (funcall no (xa-cmod-set-pgo cm (vec t)))
+         (funcall no (funcall o2 nil)) (funcall no (funcall o2 'size)) (funcall no nil))))
+
+;; The AArch64 token never permits the transport, neither across calls nor in one body: `fmadd` and x86-64 pick different NaNs.
+(def- xa-air-nf-st-no-transport-a64-p () -> bool
+  (let* ((fs (xa-air-nf-st-fns "(func use ((x f32)) -> (f32) (attrs loop-opt) (block e ((x f32)) (= (w f64) (l.cvt.f64.f32 x))
+           (= (r f64) (call (sym relay) w)) (= (s f32) (l.cvt.f32.f64 r)) (= (v f64) (l.cvt.f64.f32 s)) (= (u f32) (l.cvt.f32.f64 v))
+           (= (out f32) (l.fma s u u)) (ret out)))"))
+         (x64 (xa-obj-add-fn-attr-fns fs "tgt-x64-sysv" nil)) (a64 (xa-obj-add-fn-attr-fns fs "tgt-a64" nil))
+         (mod (lambda (xs tok) (xa-air-opt-narrow-f32-mod xs (map) nil tok))))
+    (and (not (eq x64 (funcall mod x64 'closed-x64))) (eq x64 (funcall mod x64 'closed-a64))
+         (eq a64 (funcall mod a64 'closed-a64)) (eq a64 (funcall mod a64 'closed-x64))
+         (eq a64 (xa-air-opt-narrow-f32-mod a64 (map) 'partition 'closed-a64))
+         (eq (cadr a64) (xa-air-opt-narrow-local-f32 (cadr a64) 'closed-a64))
+         (eq (cadr x64) (xa-air-opt-narrow-local-f32 (cadr x64) 'closed-a64))
+         (eq (xa-air-nf-st-closed-a64 a64) 'closed-a64) (null (xa-air-nf-st-closed-a64 x64)) (null (xa-air-nf-st-closed a64)))))
+
 ;; Every arithmetic sink folds in a closed program only. Both splat encodings and a bitcast forward raw bits.
 (def xa-air-nf-st-sinks-p () -> bool
   (let ((v "(v f32 4)") (bc "(= (b (v f32 4)) (v.broadcast s)) "))
-    (and (xa-air-nf-st-standalone-p)
+    (and (xa-air-nf-st-standalone-p) (xa-air-nf-st-standalone-a64-p) (xa-air-nf-st-no-transport-a64-p)
          (xa-air-nf-st-arith "f32" "(= (out f32) (l.fadd s s))")
          (xa-air-nf-st-arith v (cat bc "(= (out (v f32 4)) (v.add b b))"))
          (xa-air-nf-st-arith "f32" "(= (out f32) (l.fma s s s))")
@@ -2795,14 +2840,28 @@
   (let ((out (xa-air-opt-l-f32k-fn (xa-air-f32k-st-fn ty body (list tag)) closed)))
     (if (xa-air-nf-st-mod (list out)) (xa-air-opt-st-count-op out op) -1)))
 
-;; Check `(type op body . count)` rows. Only the exact token may remove anything, and never on another target.
+;; True when the pass returns the very function `body` gives for each `(token . tags)` of `ps`: a foreign token stops everything.
+(def- xa-air-f32k-st-same-p (ty body ps) -> bool
+  (if (null ps) t
+    (let ((f (xa-air-f32k-st-fn ty body (cdar ps))))
+      (and (eq f (xa-air-opt-l-f32k-fn f (caar ps))) (xa-air-f32k-st-same-p ty body (cdr ps))))))
+
+;; Return every native token with the tags of a body which is not of its target alone, as `(token . tags)`.
+(def- xa-air-f32k-st-foreign ()
+  '((closed-x64 "tgt-a64") (closed-x64 "tgt-wasm") (closed-x64 "tgt-win64") (closed-x64) (closed-x64 "tgt-x64-sysv" "tgt-a64")
+    (closed-x64 "tgt-x64-sysv" "tgt-win64") (closed-x64 "tgt-x64-sysv" "tgt-wasm")
+    (closed-a64 "tgt-x64-sysv") (closed-a64 "tgt-wasm") (closed-a64 "tgt-win64") (closed-a64) (closed-a64 "tgt-a64" "tgt-x64-sysv")
+    (closed-a64 "tgt-a64" "tgt-win64") (closed-a64 "tgt-a64" "tgt-wasm")))
+
+;; Check `(type op body . count)` rows. Only the exact token of the target of a body may remove anything.
 (def- xa-air-f32k-st-rows (rows) -> bool
   (if (null rows) t
     (let* ((r (car rows)) (ty (car r)) (op (nth 1 r)) (b (nth 2 r)) (k (xa-air-opt-st-count-op (xa-air-f32k-st-fn ty b nil) op)))
       (and (fx= (xa-air-f32k-st-n ty b "tgt-x64-sysv" 'closed-x64 op) (nth 3 r))
            (fx= (xa-air-f32k-st-n ty b "tgt-x64-sysv" nil op) k) (fx= (xa-air-f32k-st-n ty b "tgt-x64-sysv" t op) k)
-           (fx= (xa-air-f32k-st-n ty b "tgt-a64" nil op) k) (fx= (xa-air-f32k-st-n ty b "tgt-a64" 'closed-x64 op) k)
-           (fx= (xa-air-f32k-st-n ty b "tgt-wasm" 'closed-x64 op) k)
+           (fx= (xa-air-f32k-st-n ty b "tgt-a64" nil op) k) (fx= (xa-air-f32k-st-n ty b "tgt-wasm" nil op) k)
+           (fx= (xa-air-f32k-st-n ty b "tgt-a64" 'closed-a64 op) (nth 3 r)) (fx= (xa-air-f32k-st-n ty b "tgt-a64" t op) k)
+           (xa-air-f32k-st-same-p ty b (xa-air-f32k-st-foreign))
            (xa-air-f32k-st-rows (cdr rows))))))
 
 ;; A sum with -0.0 copies a loaded or computed value, but quiets a bitcast or a parameter. +0.0 also changes -0.0.
@@ -2840,16 +2899,19 @@
   (if (null rows) t
     (let* ((r (car rows)) (b (car r)) (w (nth 1 r)) (o (if (nth 2 r) w nil)))
       (and (equal (xa-air-f32k-st-const b "tgt-x64-sysv" 'closed-x64) w) (equal (xa-air-f32k-st-const b "tgt-x64-sysv" nil) o)
-           (equal (xa-air-f32k-st-const b "tgt-a64" nil) o) (equal (xa-air-f32k-st-const b "tgt-a64" 'closed-x64) o)
-           (equal (xa-air-f32k-st-const b "tgt-wasm" nil) w) (equal (xa-air-f32k-st-const b "tgt-wasm" 'closed-x64) w)
+           (equal (xa-air-f32k-st-const b "tgt-a64" nil) o)
+           (equal (xa-air-f32k-st-const b "tgt-a64" 'closed-a64) w) (equal (xa-air-f32k-st-const b "tgt-wasm" nil) w)
+           ;; Under a foreign token not even an exact constant may become a literal.
+           (xa-air-f32k-st-same-p "f32" (cat "(= (z f64) (l.bitcast (type f64) (i " b "))) (= (out f32) (l.cvt.f32.f64 z))") (xa-air-f32k-st-foreign))
            (xa-air-f32k-st-consts (cdr rows))))))
 
-;; Only `(l.bitcast (type f64) (i K))` is a constant, and no body is native which also has the tag of another target.
+;; Only `(l.bitcast (type f64) (i K))` is a constant, and no body is native which also has the tag of another target. The tags
+;; are tried without a token, which alone would stop the pass on a foreign target.
 (def- xa-air-f32k-st-shapes-p () -> bool
   (let ((bits (lambda (def) (let ((f (xa-air-f32k-st-fn "f32" (cat def " (= (out f32) (l.cvt.f32.f64 z))") '("tgt-x64-sysv"))))
                               (eq f (xa-air-opt-l-f32k-fn f 'closed-x64)))))
         (tags (lambda (ts) (let ((f (xa-air-f32k-st-fn "f32" "(= (z f64) (l.bitcast (type f64) (i 0))) (= (out f32) (l.cvt.f32.f64 z))" ts)))
-                             (eq f (xa-air-opt-l-f32k-fn f 'closed-x64))))))
+                             (eq f (xa-air-opt-l-f32k-fn f nil))))))
     (and (not (funcall bits "(= (z f64) (l.bitcast (type f64) (i 0)))")) (funcall bits "(= (z f64) (l.bitcast x (i 0)))")
          (funcall bits "(= (z f64) (l.bitcast (type i64) (i 0)))") (funcall bits "(= (z f64) (l.bitcast (type f64) (i 0) (i 0)))")
          (funcall bits "(= (z f64) (l.bitcast (type f64)))") (funcall bits "(= (z f64) (l.bitcast (type f64) x))")
@@ -3017,29 +3079,29 @@
 
 ;;; The scan itself must refuse a module that could put raw bits into binary32 memory: only then is a load quiet.
 
-;; Check that each body in `rows` alone changes the token of the closed module `base` to `want`.
-(def- xa-air-f32k-st-scan (base rows want) -> bool
+;; Check that each body in `rows` alone changes the token of the closed module `base` for the target `tag` to `want`.
+(def- xa-air-f32k-st-scan (base rows want tag) -> bool
   (if (null rows) t
     (let ((fs (xa-obj-add-fn-attr-fns (cdr (xa-air-nf-st-fns (cat "(func other ((v val) (p ptr) (x f32) (y i32) (w (v f32 8)))
-            -> () (attrs loop-opt) (block e ((v val) (p ptr) (x f32) (y i32) (w (v f32 8))) " (car rows) " (ret)))"))) "tgt-x64-sysv" nil)))
-      (and (eq (xa-air-nf-st-closed (append base fs)) want) (xa-air-f32k-st-scan base (cdr rows) want)))))
+            -> () (attrs loop-opt) (block e ((v val) (p ptr) (x f32) (y i32) (w (v f32 8))) " (car rows) " (ret)))"))) tag nil)))
+      (and (eq (xa-air-nf-st-closed-for (append base fs) tag) want) (xa-air-f32k-st-scan base (cdr rows) want tag)))))
 
 ;; Store the bits of a signaling NaN, load them as binary32, and return the bits of their sum with -0.0. The scan denies
-;; the token, so the sum stays. The same body with a forged token shows that nothing else would have kept it.
-(def- xa-air-f32k-st-raw-p () -> bool
+;; the token, so the sum stays. The same body with a forged token shows that nothing else would have kept it. Try the target `tag`.
+(def- xa-air-f32k-st-raw-p (tag tok) -> bool
   (let* ((fs (xa-air-nf-st-fns "(func test ((v val)) -> (i32) (attrs loop-opt) (block e ((v val))
             (= (k i32) (l.trunc (type i32) (i 2139095041))) (l.store (type i32) v (i 11) k) (= (a f32) (l.load (type f32) v (i 11)))
             (= (nb f64) (l.bitcast (type f64) (i -9223372036854775808))) (= (nz f32) (l.cvt.f32.f64 nb))
             (= (b f32) (l.fadd a nz)) (= (out i32) (l.bitcast (type i32) b)) (ret out)))"))
-         (input (xa-obj-add-fn-attr-fns fs "tgt-x64-sysv" nil)) (f (cadr input)) (base (list (car input)))
-         (token (xa-air-nf-st-closed input)) (cm (xa-cmod-set-o2 (xa-cmod-new) t)) (m (xa-air-nf-st-mod input))
+         (input (xa-obj-add-fn-attr-fns fs tag nil)) (f (cadr input)) (base (list (car input)))
+         (token (xa-air-nf-st-closed-for input tag)) (cm (xa-cmod-set-o2 (xa-cmod-new) t)) (m (xa-air-nf-st-mod input))
          (cw (xa-air-ptw-cw-mk-ctx cm m "test" nil nil t)))
-    (and (null token) (vecp cw) (null (vec-ref cw 6)) (eq (xa-air-nf-st-closed base) 'closed-x64)
+    (and (null token) (vecp cw) (null (vec-ref cw 6)) (eq (xa-air-nf-st-closed-for base tag) tok)
          (fx= (xa-air-opt-st-count-op (xa-air-opt-l-f32k-fn f token) "l.fadd") 1)
          (fx= (xa-air-opt-st-count-op (cadr (xa-air-opt-narrow-f32 input (map) cw)) "l.fadd") 1)
-         (fx= (xa-air-opt-st-count-op (xa-air-opt-l-f32k-fn f 'closed-x64) "l.fadd") 0)
+         (fx= (xa-air-opt-st-count-op (xa-air-opt-l-f32k-fn f tok) "l.fadd") 0)
          (xa-air-f32k-st-scan base '("(= (a val) (l.load (type val) v (i 3)))" "(= (a i64) (l.load (type i64) v (i 3)))"
-           "(= (a val) (call.rt (sym rt_fbip_f32_vec_set) v v v))" "(= (a f32) (l.fadd x x))") 'closed-x64)
+           "(= (a val) (call.rt (sym rt_fbip_f32_vec_set) v v v))" "(= (a f32) (l.fadd x x))") tok tag)
          (xa-air-f32k-st-scan base '("(l.store (type i32) v (i 11) y)" "(l.store (type f32) v (i 11) x)" "(l.store (type val) v (i 3) v)"
            "(l.storex (type i32) v (i 0) (i 4) (i 11) y)" "(v.store (type (v f32 8)) v (i 11) w)"
            "(= (a f32) (l.load (type f32) v (i 11)))" "(= (a i32) (l.load (type i32) v (i 11)))" "(= (a f64) (l.load (type f64) v (i 3)))"
@@ -3047,12 +3109,12 @@
            "(= (a f32) (l.bitcast (type f32) y))" "(= (a i32) (l.bitcast (type i32) x))" "(= (a f64) (l.bitcast (type f64) (i 0)))"
            "(= (a ptr) (l.alloc (i 24) (i 6152)))" "(= (a val) (l.tag p (i 5)))" "(= (a ptr) (l.i64.to.ptr (i 8)))"
            "(= (a val) (call.rt (sym rt_b_bytes_to_f32_vec) v v v))" "(= (a val) (call.rt (sym rt_b_fd_mmap_read_f32_vec) v v v))"
-           "(= (a val) (call.rt (sym rt_b_bytes_f32_at) v v))") nil))))
+           "(= (a val) (call.rt (sym rt_b_bytes_f32_at) v v))") nil tag))))
 
-;; Print the token which the scan grants to the AIR-H module in the first argument, compiled for standalone x86-64.
+;; Print the token of the AIR-H module in the first argument, compiled for standalone x86-64 or the target tag which follows.
 (def xa-air-nf-st-closed-cli () (!io !fs-rw)
-  (let* ((pr (xa-air-parse-str (read-file (car (xa-obj-cli-after-dd (sys-argv)))))) (fs (if (car pr) (xa-air-mod-funcs (cdr pr)) nil)))
-    (str (xa-air-nf-st-closed (xa-obj-add-fn-attr-fns (xa-obj-add-fn-attr-fns fs "loop-opt" nil) "tgt-x64-sysv" nil)))))
+  (let* ((args (xa-obj-cli-after-dd (sys-argv))) (tag (if (cdr args) (cadr args) "tgt-x64-sysv")) (pr (xa-air-parse-str (read-file (car args)))) (fs (if (car pr) (xa-air-mod-funcs (cdr pr)) nil)))
+    (str (xa-air-nf-st-closed-for (xa-obj-add-fn-attr-fns (xa-obj-add-fn-attr-fns fs "loop-opt" nil) tag nil) tag))))
 
 ;; Splat a narrowed 1.0: only a native 256-bit splat has a literal form. Return the tag of its scalar operand.
 (def- xa-air-f32k-st-splat (ty tag)
@@ -3319,7 +3381,8 @@
              ("18446744073709551616" nil nil) ("36893488147419103232" nil nil) ("-9223372036854775809" nil nil)
              ("-18446744073709551617" nil nil) ("-36893488147419103232" nil nil)))
          (fx= (xa-air-f32k-st-shared 4 nil) 0) (fx= (xa-air-f32k-st-shared 5 nil) 1) (fx= (xa-air-f32k-st-shared 1 t) 1)
-         (xa-air-f32k-st-shapes-p) (xa-air-f32k-st-facts-p) (xa-air-f32k-st-pinned-p) (xa-air-f32k-st-kept-p) (xa-air-f32k-st-raw-p)
+         (xa-air-f32k-st-shapes-p) (xa-air-f32k-st-facts-p) (xa-air-f32k-st-pinned-p) (xa-air-f32k-st-kept-p)
+         (xa-air-f32k-st-raw-p "tgt-x64-sysv" 'closed-x64) (xa-air-f32k-st-raw-p "tgt-a64" 'closed-a64)
          (eq (xa-air-f32k-st-splat "(v f32 8)" "tgt-x64-sysv") 'imm-f) (eq (xa-air-f32k-st-splat "(v f32 4)" "tgt-x64-sysv") 'var)
          (eq (xa-air-f32k-st-splat "(v f32 8)" "tgt-wasm") 'var)
          (eq size (xa-air-opt-l-f32k-fn size 'closed-x64)) (eq bare (xa-air-opt-l-f32k-fn bare 'closed-x64))
