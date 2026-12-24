@@ -413,6 +413,15 @@
     "lib/game/wasm_frame_elision_guard.aln" "lib/game/android_jni_guard.aln"
     "lib/game/wasm_f64x2_guard.aln" "lib/game/ptw_ipa_guard.aln"))
 
+;; Watched production, transitive helper, and mirror source paths for BrowserRenderMathExtracted (10 browser files + 2 helpers + mirror).
+(def- browser-render-watched-paths () -> (list str)
+  (list
+    "lib/browser/render_math.aln" "lib/browser/paint_fx.aln" "lib/browser/paint_band.aln"
+    "lib/browser/web_v17.aln" "lib/browser/web_v15f.aln" "lib/browser/web_v18.aln"
+    "lib/browser/render_rich.aln" "lib/browser/web_paint_v11.aln" "lib/browser/web_grid_table.aln"
+    "lib/browser/glyph_atlas.aln" "lib/browser/web_style.aln"
+    "lib/common_util.aln" "lib/browser/limits.aln"))
+
 ;; DB, media, touch, game, browser, audio-rt, privacy/MVC, ml-mobile, web vectors, and interlock checks.
 (def- manifest-domains () -> (list CheckEntry)
   (list
@@ -457,6 +466,11 @@
             "lib/browser/verify_sec_manifest.sha256" "lib/browser/" "examples/alien_browser/")
       (list "lib/browser/verify_sec_theorems.lean")
       "sha256sum lib/browser/verify_sec.aln lib/browser/verify_sec_v18.aln lib/browser/verify_sec_theorems.lean > lib/browser/verify_sec_manifest.sha256")
+    (script-entry "browser-render-math" "bench/verify/browser/check-browser-render-extraction.aln" (list "--check")
+      (list "bench/verify/browser/BrowserRenderMathExtracted.lean")
+      (browser-render-watched-paths)
+      (list "bench/verify/browser/BrowserRenderMath.lean")
+      "./bench/verify/browser/check-browser-render-extraction.aln --update")
     (script-entry "audio-rt" "bench/verify/audio_rt/gen_certs.aln" (list "--check")
       (list "bench/verify/audio_rt/AdspCertificates.lean" "bench/verify/audio_rt/AdspHelpers.lean")
       (list "lib/audio_rt/voice_alloc.aln" "lib/audio_rt/cert.aln" "lib/audio_rt/cert_emit.aln"

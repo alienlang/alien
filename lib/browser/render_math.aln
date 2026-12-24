@@ -1,0 +1,161 @@
+;;; lib/browser/render_math.aln -- Zero-import scalar rendering math and bounds kernels for AlienBrowser.
+;;;
+;;; PROOF-ONLY MODULE: never import it from browser_wasm_web.aln (Wasm32 size delta stays 0 bytes).
+;;; Pure (--caps none --strict-types), ZERO imports, fx* scalar arithmetic only (except `fill-end`, which uses
+;;; generic `>=`/`+`/`-` for Lean well-founded termination extraction), so build/alien-lean extracts every function
+;;; into bench/verify/browser/BrowserRenderMathExtracted.lean for bench/verify/browser/BrowserRenderMath.lean.
+;;; Kernels mirror shipped production functions (42 exports: 21 direct 1-to-1 full-definition mirrors plus 21
+;;; compound/sub-expression mirrors across 10 lib/browser/*.aln modules and 2 transitive helper modules),
+;;; are mechanically AST-pinned by bench/verify/browser/check-browser-render-extraction.aln, and are
+;;; differentially checked against exported production entry points in tests/browser/test_browser_render_math.aln.
+
+(module browser.render_math
+  (export
+    ;; 1. CSS number and math-expression bit packing
+    pn17-pack pn17-pos pn17-ovf pn17-neg pn17-fv pn17-iv
+    pe-pack pe-pos pe-ops pe-dim pe-q16
+    num-ovf-next num-iv-next num-fv-next num-sc-next
+    ;; 2. CSS box sizing and min/max clamping
+    pos0 min2 max2 adj-box add-box pct clamp-b clamp-content
+    ;; 3. Span clipping and framebuffer byte bounds
+    q4c q4-end px-floor clamp-px clip-lo clip-hi px-off u64-lane? fill-end
+    pat-range-base band-lo band-hi band-guard?
+    ;; 4. Color, gradient and alpha-blend arithmetic
+    div255-raw div255-exact blend-chan lerp-chan grad-frac lerp-q16)
+
+  ;; --- 1. CSS number and math-expression bit packing ---
+
+  ;; Mirror: browser.web_v17/pk-pn (`pos:0..11 | ovf:12 | neg:13 | frac4:14..27 | int:28..57`).
+  (def pn17-pack ((iv i64) (fv i64) (neg bool) (ovf bool) (pos i64)) -> i64
+    (fxor pos (fxor (if ovf 4096 0) (fxor (if neg 8192 0) (fxor (fxshl fv 14) (fxshl iv 28))))))
+  ;; End position field of `pn17-pack`.
+  (def pn17-pos ((pn i64)) -> i64 (fxand pn 4095))
+  ;; Overflow flag field (`0` or `1`) of `pn17-pack`.
+  (def pn17-ovf ((pn i64)) -> i64 (fxand (fxshr pn 12) 1))
+  ;; Sign flag field (`0` or `1`) of `pn17-pack`.
+  (def pn17-neg ((pn i64)) -> i64 (fxand (fxshr pn 13) 1))
+  ;; Four-digit fraction field of `pn17-pack`.
+  (def pn17-fv ((pn i64)) -> i64 (fxand (fxshr pn 14) 16383))
+  ;; Integer-part field of `pn17-pack`.
+  (def pn17-iv ((pn i64)) -> i64 (fxshr pn 28))
+
+  ;; Mirror: browser.web_v17/pk-pe (`pos:0..9 | ops:10..15 | dim:16 | (q16+2^35):17..53`).
+  (def pe-pack ((q16 i64) (dim i64) (ops i64) (pos i64)) -> i64
+    (fxor pos (fxor (fxshl ops 10) (fxor (fxshl dim 16) (fxshl (fx+ q16 34359738368) 17)))))
+  ;; Mirror: browser.web_v17/pe-pos.
+  (def pe-pos ((e i64)) -> i64 (fxand e 1023))
+  ;; Mirror: browser.web_v17/pe-ops.
+  (def pe-ops ((e i64)) -> i64 (fxand (fxshr e 10) 63))
+  ;; Mirror: browser.web_v17/pe-dim.
+  (def pe-dim ((e i64)) -> i64 (fxand (fxshr e 16) 1))
+  ;; Mirror: browser.web_v17/pe-q16.
+  (def pe-q16 ((e i64)) -> i64 (fx- (fxshr e 17) 34359738368))
+
+  ;; Mirror: next overflow flag of the integer-digit step in browser.web_v17/scan-num-go.
+  (def num-ovf-next ((iv i64) (d i64) (ovf bool)) -> bool
+    (cond (ovf t) ((fx> iv 100000000) t) ((fx= iv 100000000) (fx> d 0)) (t nil)))
+  ;; Mirror: next integer part (saturating at 10^9) of the integer-digit step in browser.web_v17/scan-num-go.
+  (def num-iv-next ((iv i64) (d i64) (ovf bool)) -> i64
+    (if (num-ovf-next iv d ovf) 1000000000 (fx+ (fx* iv 10) d)))
+  ;; Mirror: next fraction value of the fraction-digit step in browser.web_v17/scan-num-go (`sc` = weight of digit `d`).
+  (def num-fv-next ((fv i64) (d i64) (sc i64)) -> i64 (if (fx> sc 0) (fx+ fv (fx* d sc)) fv))
+  ;; Mirror: next fraction digit weight of browser.web_v17/scan-num-go (reaches 0 when precision is exhausted).
+  (def num-sc-next ((sc i64)) -> i64 (if (fx> sc 0) (fx/ sc 10) 0))
+
+  ;; --- 2. CSS box sizing and min/max clamping ---
+
+  ;; Mirror: browser.web_style/pos0.
+  (def pos0 ((v i64)) -> i64 (if (fx> v 0) v 0))
+  ;; Mirror: browser.web_style/imin.
+  (def min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  ;; Mirror: browser.web_style/imax.
+  (def max2 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  ;; Mirror: browser.web_grid_table/adj-box (specified dimension to content extent).
+  (def adj-box ((bb bool) (x i64) (pad i64)) -> i64 (if bb (pos0 (fx- x pad)) x))
+  ;; Mirror: browser.web_grid_table/add-box (specified dimension to border-box extent).
+  (def add-box ((bb bool) (x i64) (pad i64)) -> i64 (if bb (max2 pad x) (fx+ x pad)))
+  ;; Mirror: browser.web_grid_table/pct.
+  (def pct ((a i64) (p i64)) -> i64 (fx/ (fx* a p) 100))
+  ;; Mirror: browser.web_grid_table/clamp-b (`min?` selects the operator: `t` applies max-width, nil applies min-width).
+  (def clamp-b ((bb bool) (padh i64) (cap i64) (r i64) (p i64) (min? bool) (w i64)) -> i64
+    (let* ((w1 (if (fx>= r 0) (if min? (min2 w (adj-box bb r padh)) (max2 w (adj-box bb r padh))) w)))
+      (if (fx> p 0) (let ((v (adj-box bb (pct cap p) padh))) (if min? (min2 w1 v) (max2 w1 v))) w1)))
+  ;; Mirror: browser.web_grid_table/clamp-content-w on unpacked style fields (max-width first, then min-width).
+  (def clamp-content ((bb bool) (padh i64) (cap i64) (mnw i64) (mnp i64) (mxw i64) (mxp i64) (w i64)) -> i64
+    (clamp-b bb padh cap mnw mnp nil (clamp-b bb padh cap mxw mxp t w)))
+
+  ;; --- 3. Span clipping and framebuffer byte bounds ---
+
+  ;; Mirror: browser.paint_fx/q4c.
+  (def q4c ((v i64)) -> i64 (cond ((fx< v -536870912) -536870912) ((fx> v 536870911) 536870911) (t v)))
+  ;; Mirror: browser.paint_fx/q4-end (saturated far edge `v + d`).
+  (def q4-end ((v i64) (d i64)) -> i64
+    (cond ((and (fx>= v 0) (fx>= d 0)) (if (or (fx> v 536870911) (fx> d 536870911)) 536870911 (q4c (fx+ v d))))
+          ((and (fx< v 0) (fx< d 0)) (if (or (fx< v -536870912) (fx< d -536870912)) -536870912 (q4c (fx+ v d))))
+          (t (q4c (fx+ v d)))))
+  ;; Mirror: Q4-to-pixel floor shift in browser.paint_fx/blit-bitmap-raw!.
+  (def px-floor ((v i64)) -> i64 (fxshr v 4))
+  ;; Mirror: browser.paint_fx/clamp-px.
+  (def clamp-px ((v i64) (lo i64) (hi i64)) -> i64 (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+  ;; Mirror: lower clip clamp in browser.web_v15f/clip-box (`[x, x+d)` inside `[c0, c1)`).
+  (def clip-lo ((x i64) (c0 i64) (c1 i64)) -> i64 (clamp-px x c0 c1))
+  ;; Mirror: upper clip clamp in browser.web_v15f/clip-box (saturated far edge clamped to `[clip-lo, c1]`; equal for nonnegative extents).
+  (def clip-hi ((x i64) (d i64) (c0 i64) (c1 i64)) -> i64 (clamp-px (q4-end x d) (clip-lo x c0 c1) c1))
+  ;; Mirror: RGBA byte offset of pixel `(x, y)` in browser.glyph_atlas/pat-range-base and browser.paint_band/blit-band-template!.
+  (def px-off ((x i64) (y i64) (w i64)) -> i64 (fxshl (fx+ (fx* y w) x) 2))
+  ;; Mirror: loop guard of the 8-byte store fast path in browser.web_v15f/fill-u32-1!.
+  (def u64-lane? ((off i64) (end i64)) -> bool (fx<= (fx+ off 8) end))
+  ;; Mirror: high-water byte mark of browser.web_v15f/fill-u32-1! writing `rem` pixels from `off` (2 px per u64 store, then u32 tail).
+  ;; Uses generic `>=`/`+`/`-` for Lean termination extraction; requires 8-byte fixnum headroom (`off + 4 * rem + 8 <= maxFixnum`)
+  ;; matching framebuffer bounds (`fb-len <= 2^28`) so `u64-lane?` `(fx+ off 8)` never wraps.
+  (def fill-end ((off i64) (rem i64)) -> i64
+    (requires (and (>= off -1152921504606846976)
+                   (>= rem 0)
+                   (<= rem 1152921504606846975)
+                   (<= (+ off (* rem 4)) 1152921504606846967)))
+    (ensures (= result (+ off (* rem 4))))
+    (decreases rem)
+    (cond ((>= rem 2) (fill-end (+ off 8) (- rem 2)))
+          ((>= rem 1) (+ off 4))
+          (t off)))
+  ;; Mirror: browser.glyph_atlas/pat-range-base (byte base of an sc=2 text run, or `-1` when any row or cell would escape).
+  (def pat-range-base ((blen i64) (w i64) (plen i64) (min-p i64) (tlen i64) (i0 i64) (i1 i64) (x i64) (y i64)) -> i64
+    (let ((max-h (if (and (fx> w 0) (fx<= w 16384)) (fx/ (fxshr blen 2) w) 0)) (cnt (fx- i1 i0)))
+      (if (or (fx< i0 0) (fx<= cnt 0) (fx> i1 tlen) (fx<= w 0) (fx> w 16384)
+              (fx< x 0) (fx> x w) (fx< y 0) (fx> y max-h) (fx< plen min-p)
+              (fx> cnt 16384) (fx> (fx- (fxshl cnt 3) 2) (fx- w x)) (fx> 10 (fx- max-h y)))
+        -1 (fxshl (fx+ (fx* y w) x) 2))))
+  ;; Mirror: first blitted row of browser.paint_band/blit-band-template!.
+  (def band-lo ((y0 i64) (cy0 i64)) -> i64 (let ((v (if (fx> y0 cy0) y0 cy0))) (if (fx< v 0) 0 v)))
+  ;; Mirror: one past the last blitted row of browser.paint_band/blit-band-template!.
+  (def band-hi ((y1 i64) (cy1 i64)) -> i64 (if (fx< y1 cy1) y1 cy1))
+  ;; Mirror: admission guard of browser.paint_band/blit-band-template! including body1 row-length check (true means the band may be written).
+  (def band-guard? ((blen i64) (w i64) (tw i64) (cx0 i64) (cx1 i64) (ay0 i64) (ay1 i64) (body-len i64)) -> bool
+    (cond ((or (fx>= ay0 ay1) (fx<= cx1 cx0) (fx<= w 0) (not (fx= w tw))
+               (fx< cx0 0) (fx> cx1 w) (fx> w (fxshr blen 2))
+               (not (fx= body-len (fxshl (fx- cx1 cx0) 2))))
+           nil)
+          ((and (fx<= w 65536) (fx<= ay1 65536)) (fx<= (fxshl (fx* ay1 w) 2) blen))
+          (t (let ((stride (fxshl w 2))) (if (fx<= stride 0) nil (fx<= ay1 (fx/ blen stride)))))))
+
+  ;; --- 4. Color, gradient and alpha-blend arithmetic ---
+
+  ;; Mirror: browser.web_paint_v11/div255 (exact `round(x / 255)` for `0 <= x <= 65025`).
+  (def div255-raw ((x i64)) -> i64 (let ((t0 (fx+ x 128))) (fxshr (fx+ t0 (fxshr t0 8)) 8)))
+  ;; Mirror: browser.web_v15f/div255-go and browser.web_v18/div255-fast (input clamped to `[0, 65025]`).
+  (def div255-exact ((x i64)) -> i64 (div255-raw (clamp-px x 0 65025)))
+  ;; Mirror: browser.web_v15f/v15-blend-channel (straight-alpha blend of one channel over an opaque destination).
+  (def blend-chan ((src i64) (dst i64) (a i64)) -> i64
+    (let ((s (clamp-px src 0 255)) (d (clamp-px dst 0 255)) (ac (clamp-px a 0 255)))
+      (cond ((fx= ac 0) d)
+            ((fx= ac 255) s)
+            (t (div255-exact (fx+ (fx* s ac) (fx* d (fx- 255 ac))))))))
+  ;; Mirror: browser.render_rich/lerp-chan (returns `a` instead of dividing when `den <= 0`).
+  (def lerp-chan ((a i64) (b i64) (num i64) (den i64)) -> i64
+    (if (fx<= den 0) a (fx+ a (fx/ (fx* (fx- b a) num) den))))
+  ;; Mirror: Q16 stop fraction in browser.web_v18/sample-stops-go (a collapsed or reversed range selects the far stop).
+  (def grad-frac ((x i64) (p0 i64) (p1 i64)) -> i64
+    (let ((span (fx- p1 p0)))
+      (if (fx<= span 0) 65536 (clamp-px (fx/ (fxshl (fx- x p0) 16) span) 0 65536))))
+  ;; Mirror: browser.web_v18/lerp-ch (Q16 channel interpolation).
+  (def lerp-q16 ((a i64) (b i64) (t-q16 i64)) -> i64 (clamp-px (fx+ a (fxshr (fx* (fx- b a) t-q16) 16)) 0 255)))
