@@ -814,6 +814,58 @@
                                 "\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n"))))
     (run-wasm32-compact-marker repo-dir alien tmp-dir "bench_order" wsrc (list "--caps" "io" "--verify-ir") mk t1)))
 
+;; Strictly fail-closed Node WASI gate for jsonschema_test under --wasm-compact --wasm-no-tail-call:
+;; requires .wasm creation, exit 0, alien_last_error()==0, exact dedicated stdout SHA-256 line, and rejects [SKIP-SUITE].
+(def- run-jsonschema-wasi-strict ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64)
+    (!io !fs !exec)
+  (let* ((file "tests/stdlib/formats/jsonschema_test.aln")
+         (mk "ALL_TESTS_PASSED (1730 checks, sha256 054094694dc56cccbff48e49ba29cf6264201a51ca69e9cfcda17de0c3f7f4c7)")
+         (node (sh/sys-which "node"))
+         (wsrc (sh/path-join tmp-dir "jsonschema_wasi_strict.aln"))
+         (wout (sh/path-join tmp-dir "jsonschema_wasi_strict.wasm"))
+         (_h (write-file (sh/path-join tmp-dir "formats_test_helpers.aln")
+               (read-file (sh/path-join repo-dir "tests/stdlib/formats/formats_test_helpers.aln"))))
+         (_w (write-file wsrc (cat (s/replace-all (read-file (sh/path-join repo-dir file)) "(def main () -> str"
+                                     "(def wasm-test-main () -> str")
+                                "\n;; WASI entry point printing the exact compliance digest line.\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n")))
+         (t1 (run-marker-check repo-dir "jsonschema build wasm32 compact/no-tail-call -Os --verify-ir"
+               (list alien "-Os" "--target" "wasm32-wasip1" "--wasm-compact" "--wasm-no-tail-call"
+                     "--strict-types" "--caps" "io" "--verify-ir" "--lib-dir" "lib" "--file" wsrc "--out-obj" wout)
+               nil nil tally)))
+    (cond
+      ((null node)
+       (progn (print "[FAIL] jsonschema wasm32 strict WASI: node not found") (cons (car t1) (fx+ (cdr t1) 1))))
+      ((not (sh/file-p wout))
+       (progn (print "[FAIL] jsonschema wasm32 strict WASI: .wasm output missing") (cons (car t1) (fx+ (cdr t1) 1))))
+      (t
+       (let* ((js (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[1];"
+                       "const w=new WASI({version:'preview1',args:[p],env:{}});"
+                       "WebAssembly.instantiate(fs.readFileSync(p),w.getImportObject())"
+                       ".then(({instance})=>{const rc=w.start(instance)||0;const e=instance.exports;"
+                       "if(typeof e.alien_last_error!=='function'){console.error('missing alien_last_error export');process.exit(2);}"
+                       "const lp=e.alien_last_error();"
+                       "if(lp){const m=new Uint8Array(e.memory.buffer);"
+                       "console.error('alien_last_error: '+new TextDecoder().decode(m.subarray(lp,m.indexOf(0,lp))));process.exit(2);}"
+                       "process.exitCode=rc;})"
+                       ".catch(e=>{console.error(e&&e.message?e.message:e);process.exit(3);});"))
+              (t2 (run-strict-marker-check repo-dir "jsonschema wasm32 compact/no-tail-call -Os strict stdout parity (node wasi)"
+                    (list node "-e" js wout) nil mk t1))
+              (rsrc (sh/path-join tmp-dir "jsonschema_wasi_h12.aln"))
+              (rout (sh/path-join tmp-dir "jsonschema_wasi_h12.wasm"))
+              (_rw (write-file rsrc
+                     (cat (s/replace-all (read-file (sh/path-join repo-dir "tests/stdlib/formats/jsonschema_regress_test.aln"))
+                            "(def main () -> str" "(def regress-main () -> str")
+                          "\n;; WASI entry point pinning 1000-key O(1)-stack members/fv-members under --stack-size=200.\n"
+                          "(def main () -> i64 !io (progn (print (case-wasi-h12)) 0))\n")))
+              (t3 (run-marker-check repo-dir "jsonschema_regress wasi-h12 build wasm32 compact/no-tail-call -Os --verify-ir"
+                    (list alien "-Os" "--target" "wasm32-wasip1" "--wasm-compact" "--wasm-no-tail-call"
+                          "--strict-types" "--caps" "io" "--verify-ir" "--lib-dir" "lib" "--file" rsrc "--out-obj" rout)
+                    nil nil t2)))
+         (if (not (sh/file-p rout))
+           (progn (print "[FAIL] jsonschema_regress wasi-h12: .wasm output missing") (cons (car t3) (fx+ (cdr t3) 1)))
+           (run-strict-marker-check repo-dir "jsonschema_regress wasi-h12 1000-key O(1)-stack (node --stack-size=200)"
+             (list node "--stack-size=200" "-e" js rout) nil "OK" t3)))))))
+
 ;; /bin/sh harness: create dir $1, enter it, remove it, then exec $2 with the remaining arguments, so the program
 ;; starts in a deleted current directory (getcwd fails with ENOENT).
 (def deleted-cwd-script ()
@@ -4880,20 +4932,26 @@
     ;; and property suite and the review regressions in every mode and on AArch64, and the hostile suite at -O2 and GC64K
     ;; plus its quick AArch64 form.
     (sec "jsonschema" '((rat run-pdf-compiles
-                          ("jtools.jsonpatch" "jsonschema_format" "jsonschema_dfa" "jsonschema_compile" "jsonschema" "query.jmespath_parse" "query.jmespath"))
-      (r run-marker-check "jsonschema/jsonpatch/jmespath hot kernels -O2 --opt-notes --fail-on-opt-fallback"
-        (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" "jsonschema/fd-obj-loop"
-          "--opt-notes-fn" "jsonschema/fd-plan-obj" "--opt-notes-fn" "jsonschema/fd-plan-obj-found" "--opt-notes-fn" "jsonschema/fd-plan-num-f64"
-          "--opt-notes-fn" "jsonschema/fd-enum-s" "--opt-notes-fn" "jsonschema/fd-swar2-s" "--opt-notes-fn" "jsonschema_dfa/run-class"
-          "--opt-notes-fn" "jtools.jsonpatch/sdiff-fold-step" "--opt-notes-fn" "jtools.jsonpatch/ident-step-1" "--opt-notes-fn" "jtools.jsonpatch/obj-ident-fold?"
-          "--opt-notes-fn" "jtools.jsonpatch/apply-root-obj" "--opt-notes-fn" "query.jmespath/plan-filter-1pass-i" "--opt-notes-fn"
-          "query.jmespath/plan-filter-wide-i" "--opt-notes-fn" "query.jmespath/plan-len-filter-2i" "--opt-notes-fn" "query.jmespath/plan-sum-fx"
-          "--opt-notes-fn" "query.jmespath/plan-ext-flt" "--opt-notes-fn" "query.jmespath/plan-minby-flt" "--opt-notes-fn"
-          "query.jmespath/eval-mhash-entry" "--opt-notes-fn" "query.jmespath/eval-plan" "--opt-notes-fn" "query.jmespath/eval-plan-hi" "--lib-dir"
-          "lib" "--file" "tests/stdlib/formats/jsonschema_regress_test.aln") nil nil)
+                          ("jtools.jsonpatch" "jsonschema_format" "jsonschema_dfa" "jsonschema_compile" "jsonschema_fast" "jsonschema" "query.jmespath_parse" "query.jmespath"))
+      (ra run-opt-fallback-dual "jsonschema_fast (13 @opt-hot)" "lib/jsonschema_fast.aln")
+      (r run-marker-check "jsonschema/jsonpatch/jmespath hot kernels x86-64 -O2 --opt-notes --fail-on-opt-fallback"
+        (alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
+          "--opt-notes-fn" "jsonschema/fd-obj-loop" "--opt-notes-fn" "jsonschema/fd-plan-obj" "--opt-notes-fn" "jsonschema/fd-plan-obj-found"
+          "--opt-notes-fn" "jsonschema/fd-plan-num-f64" "--opt-notes-fn" "jsonschema/fd-enum-s" "--opt-notes-fn" "jsonschema/fd-arr-str-loop"
+          "--opt-notes-fn" "jsonschema_dfa/run-class" "--opt-notes-fn" "jtools.jsonpatch/sdiff-fold-step" "--opt-notes-fn" "jtools.jsonpatch/ident-step-1"
+          "--opt-notes-fn" "jtools.jsonpatch/obj-ident-fold?" "--opt-notes-fn" "jtools.jsonpatch/apply-root-obj" "--opt-notes-fn" "query.jmespath/plan-filter-1pass-i"
+          "--opt-notes-fn" "query.jmespath/plan-filter-wide-i" "--opt-notes-fn" "query.jmespath/plan-len-filter-2i" "--opt-notes-fn" "query.jmespath/plan-sum-fx"
+          "--opt-notes-fn" "query.jmespath/plan-ext-flt" "--opt-notes-fn" "query.jmespath/plan-minby-flt" "--opt-notes-fn" "query.jmespath/eval-mhash-entry"
+          "--opt-notes-fn" "query.jmespath/eval-plan" "--opt-notes-fn" "query.jmespath/eval-plan-hi" "--lib-dir" "lib" "--file"
+          "tests/stdlib/formats/jsonschema_regress_test.aln") nil nil)
+      (r run-marker-check "jsonschema hot kernels aarch64 -O2 --opt-notes --fail-on-opt-fallback"
+        (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
+          "--opt-notes-fn" "jsonschema/fd-obj-loop" "--opt-notes-fn" "jsonschema/fd-plan-arr" "--opt-notes-fn" "jsonschema/fd-arr-str-loop"
+          "--lib-dir" "lib" "--file" "tests/stdlib/formats/jsonschema_regress_test.aln") nil nil)
       (ra run-modes "jsonschema compliance + RFC 6902/7396 property + JMESPath suite --strict-types --caps none"
         "tests/stdlib/formats/jsonschema_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "jsonschema" "tests/stdlib/formats/jsonschema_test.aln")
+      (rat run-jsonschema-wasi-strict)
       (ra run-modes "jsonschema_regress review regressions C1 H1-H4 M1-M4 L1 L2 --strict-types --caps none"
         "tests/stdlib/formats/jsonschema_regress_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "jsonschema_regress" "tests/stdlib/formats/jsonschema_regress_test.aln")
