@@ -2,7 +2,7 @@
 ;;; tests/os/run_os_kvm_test.aln -- End-to-end hardening and functional test suite for the AlienOS K1 /dev/kvm benchmark.
 ;;; Usage: build/alien-run --lib-dir lib tests/os/run_os_kvm_test.aln [--require-kvm] [WORKDIR]
 
-(import os_kvm_test_helpers :only (apply-elf-patches field find-phdr host-cpu-flag-p ifield kvm-available-p line-with parse-cli-args patch-all patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le))
+(import os_kvm_test_helpers :only (apply-elf-patches check-policy-unit compile-probe field find-phdr host-cpu-flag-p ifield kvm-available-p line-with parse-cli-args patch-all patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le))
 (import sh :as sh)
 (import str :as s)
 (import os_test_util :only (tcase))
@@ -172,34 +172,27 @@
          (report ok "kvm_build.aln stale-artifact cleanup (regular files + dangling symlink + blocker)"
                  (if ok "failed closed with zero surviving stale files" (s/trim (at r 2)))))))))
 
-;; Compile and run kvm_policy_test.c, and prove it refuses to compile under -DNDEBUG.
-(def- check-policy-unit ((work str) (gcc str)) -> (list sym) (!fs-ro !exec !io)
-  (let* ((bin (cat work "/kvm_policy_test"))
-         (flags (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-I" "bench/alien_os/kvm"
-                      "bench/alien_os/kvm/kvm_policy_test.c"))
-         (b (sh/exec-timeout 60 nil (append flags (list "-o" bin)) nil))
-         (r (if (fx= (at b 0) 0) (sh/exec-timeout 20 nil (list bin) nil) (vec 1 "" (at b 2))))
-         (nd (sh/exec-timeout 60 nil (append flags (list "-DNDEBUG" "-o" (cat bin "-ndebug"))) nil))
-         (nd-ok (and (not (fx= (at nd 0) 0)) (s/contains (at nd 2) "must not be built with NDEBUG"))))
-    (list
-      (report (and (fx= (at r 0) 0) (s/contains (at r 1) "K1-POLICY-UNIT PASS"))
-              "K1 host policy unit tests (kvm_policy_test.c: I/O port, payload bounds, CLI, page math)"
-              (if (fx= (at r 0) 0) (s/trim (at r 1)) (cat "rc=" (str (at r 0)) " " (at r 2))))
-      (report nd-ok "K1 policy unit test refuses -DNDEBUG builds"
-              (if nd-ok "#error under -DNDEBUG" (cat "rc=" (str (at nd 0)) " " (s/trim (at nd 2))))))))
+;; A read failure must produce only the map diagnostic, never a runtime backtrace.
+(def- rejects-map-path ((bin str) (path str)) -> bool (!fs-ro !exec !io)
+  (let ((r (sh/exec-timeout 20 nil (list bin path) nil)))
+    (or (and (fx= (at r 0) 1) (equal (at r 1) "") (equal (at r 2) (cat "K1 cannot read export map: " path "\n")))
+        (progn (print-err (cat "unexpected map read result: " (str r))) nil))))
 
-;; Link the emitted aos.S export wrapper with kvm_aos_link_test.c and call the routines through their symbols.
-(def- check-aos-link ((work str) (gcc str)) -> sym (!fs-ro !exec !io)
-  (let* ((src (or (sh/realpath-existing "bench/alien_os/kvm/kvm_aos_link_test.c") ""))
-         (b (sh/exec-in-dir work nil
-              (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-no-pie" src "aos.S" "-o" "kvm_aos_link_test")
-              nil))
-         (r (if (fx= (at b 0) 0)
-              (sh/exec-timeout 20 nil (list (cat work "/kvm_aos_link_test") (cat work "/aos.elf.map")) nil)
-              (vec 1 "" (at b 2)))))
-    (report (and (fx= (at r 0) 0) (s/contains (at r 1) "K1-AOS-LINK PASS exports=28/28"))
-            "K1 aos.S export wrapper links and binds 28/28 routines at their map offsets (kvm_aos_link_test.c)"
-            (if (fx= (at r 0) 0) (s/trim (at r 1)) (cat "rc=" (str (at r 0)) " " (s/trim (at r 2)))))))
+;; Export the linked symbols for dlsym. Keep the deliberate checked-store trap in a separate bounded process.
+(def- check-aos-link ((work str) (gcc str)) -> (list sym) (!fs-ro !exec !io)
+  (let* ((bin (cat work "/kvm_aos_link_test")) (obj (cat work "/aos_link.o"))
+         (b (if (compile-probe "kvm_aos_link_probe" obj)
+              (sh/exec-in-dir work nil
+                (list "timeout" "-k" "2" "60" gcc "-no-pie" "-rdynamic" obj "aos.S" "-lm" "-ldl" "-lpthread" "-o" bin) nil)
+              (vec 1 "" "probe compilation failed"))))
+    (if (not (fx= (at b 0) 0)) (list (report nil "K1 aos.S link" (at b 2)))
+      (let ((r (sh/exec-timeout 20 nil (list bin (cat work "/aos.elf.map")) nil))
+            (trap (sh/exec-timeout 20 nil (list bin "--trap") nil)))
+        (list (report (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "K1-AOS-LINK PASS exports=28/28 map=ok leaf_calls=ok")
+                           (rejects-map-path bin (cat work "/missing.map")) (rejects-map-path bin work))
+                      "K1 aos.S linked exports, calls and map errors" (s/trim (cat (at r 1) (at r 2))))
+              (report (fx= (at trap 0) 99) "K1 checked store reaches rt_prim_oob"
+                      (cat "rc=" (str (at trap 0)) " " (at trap 2))))))))
 
 ;; Shared VMM invocation context: #(vmm aos-elf offsets cpu).
 (def- vmm-argv ((ctx (vec str)) (opts (list str)) (tail (list str))) -> (list str)
@@ -544,7 +537,7 @@
   (let ((gcc (sh/which "gcc")))
     (if (null gcc)
       (list (skip "K1 host policy unit tests and aos.S link test" "gcc not found"))
-      (append (check-policy-unit work gcc) (list (check-aos-link work gcc))))))
+      (cons (check-policy-unit work "K1") (check-aos-link work gcc)))))
 
 ;; Run the post-opt soundness guard selftest inside the already-built kvm_emit binary.
 (def- check-post-opt-guards ((work str)) -> sym (!fs-ro !exec !io)

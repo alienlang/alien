@@ -1,4 +1,4 @@
-/* Pure host-side K1 policy shared by kvm_os_bench.c and kvm_policy_test.c: the fail-closed KVM_EXIT_IO
+/* Pure host-side K1 policy shared by kvm_os_bench.c and kvm_policy_probe.aln: the fail-closed KVM_EXIT_IO
  * port/width/direction rules, overflow-safe kvm_run payload bounds, and strict CLI argument parsers. */
 #ifndef ALIEN_OS_K1_POLICY_H
 #define ALIEN_OS_K1_POLICY_H

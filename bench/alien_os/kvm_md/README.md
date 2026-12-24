@@ -24,7 +24,7 @@ If KVM is unavailable, or with `ALIEN_KVM_MD_NO_KVM=1`, the guest arms print `[S
 - **[`kvm_md_kernels.aln`](kvm_md_kernels.aln):** Typed Alien-S handlers, strict MIR emitter, `.elf.map` and `.S` export wrapper generator
 - **[`kvm_md_build.aln`](kvm_md_build.aln):** Gated scratch builder (`20/20` x86-64 + `20/20` AArch64 `--strict-unpriv` MIR gate, `.globl`/map parity, `--check-mir`, stale cleanup, embedded AOS build)
 - **[`kvm_md_policy.h`](kvm_md_policy.h):** Pure host-side fail-closed `KVM_EXIT_IO` port/width/direction policy, overflow-safe `kvm_run` payload bounds, layout parity, and strict CLI parsers
-- **[`kvm_md_policy_test.c`](kvm_md_policy_test.c):** `-DNDEBUG`-guarded unit test suite for `kvm_md_policy.h`
+- **[`kvm_policy_probe.aln`](../../../tests/os/kvm_policy_probe.aln):** Strict Alien tests for `kvm_md_policy.h`, including all 65,536 ports and single-field mutations of all 12 layout words. The header adapter rejects `-DNDEBUG`.
 - **[`kvm_md_c_kernel.h`](kvm_md_c_kernel.h):** Bare-metal C twin of every handler (same checks; a failed check traps with `ud2`)
 - **[`kvm_md_virtio.h`](kvm_md_virtio.h):** Fail-closed virtio-mmio block device model (status lifecycle, DMA window, bounded avail work) and its self-check
 - **[`kvm_md_bench.c`](kvm_md_bench.c):** VMM: pre-`/dev/kvm` ELF64 loader (embedded and `--kernel`), VM/vCPU setup, page tables, virtio-mmio device model, witnesses, probes, fuzz, direct-call arms, timing loop
