@@ -196,8 +196,51 @@
       (assert-ok (cat stub-name " is AArch64 b instruction") (fx= op 5))
       (assert-ok (cat stub-name " branches to " target-name) (fx= dest tva)))))
 
+;; Return true iff `img[off..end)` consists solely of 4-byte AArch64 `nop` (`0xd503201f`) instructions.
+(def- a64-nops-p ((img str) (off i64) (end i64)) -> bool
+  (cond
+    ((fx>= off end) (fx= off end))
+    ((fx= (le-uint img off 4) 3573751839) (a64-nops-p img (fx+ off 4) end))
+    (t nil)))
+
+;; Return true iff `img[foff..foff+ssz)` at virtual address `sva` is the exact 12-byte AArch64 `exit_group(1)` stub
+;; (`movz x0, #1; movz x8, #94; svc #0`), optionally followed by 4..28 bytes of `nop` alignment padding up to a 32-byte boundary.
+(def- a64-exit1-stub-p ((img str) (foff i64) (sva i64) (ssz i64)) -> bool
+  (and (fx>= foff 0)
+       (fx>= ssz 12)
+       (fx<= ssz 40)
+       (fx= (fxand ssz 3) 0)
+       (fx<= (fx+ foff ssz) (len img))
+       (or (fx= ssz 12) (fx= (fxand (fx+ sva ssz) 31) 0))
+       (fx= (le-uint img foff 4) 3531604000)
+       (fx= (le-uint img (fx+ foff 4) 4) 3531606984)
+       (fx= (le-uint img (fx+ foff 8) 4) 3556769793)
+       (a64-nops-p img (fx+ foff 12) (fx+ foff ssz))))
+
+;; Pack one little-endian 32-bit AArch64 instruction word into a 4-byte string.
+(def- a64-u32-le ((w i64)) -> str
+  (cat (bytes-byte (fxand w 255))
+       (bytes-byte (fxand (fxshr w 8) 255))
+       (bytes-byte (fxand (fxshr w 16) 255))
+       (bytes-byte (fxand (fxshr w 24) 255))))
+
+;; Self-test `a64-exit1-stub-p` with positive (12B bare + 40B 32B-aligned nop-padded) and negative mutants.
+(def- check-a64-exit1-stub-selftest () -> bool
+  (let* ((stub (cat (a64-u32-le 3531604000) (a64-u32-le 3531606984) (a64-u32-le 3556769793)))
+         (nop (a64-u32-le 3573751839))
+         (pad7 (cat nop nop nop nop nop nop nop))
+         (bad-imm (cat (a64-u32-le 3531604032) (a64-u32-le 3531606984) (a64-u32-le 3556769793)))
+         (bad-tail (cat stub (a64-u32-le 3596551104))))
+    (assert-ok "exit1-selftest bare 12B" (a64-exit1-stub-p stub 0 4194324 12))
+    (assert-ok "exit1-selftest 40B 32B-aligned nops" (a64-exit1-stub-p (cat stub pad7) 0 4194328 40))
+    (assert-ok "exit1-selftest rejects wrong imm" (not (a64-exit1-stub-p bad-imm 0 4194324 12)))
+    (assert-ok "exit1-selftest rejects non-nop tail" (not (a64-exit1-stub-p bad-tail 0 4194320 16)))
+    (assert-ok "exit1-selftest rejects unaligned pad" (not (a64-exit1-stub-p (cat stub nop) 0 4194328 16)))
+    (assert-ok "exit1-selftest rejects >40B" (not (a64-exit1-stub-p (cat stub pad7 nop) 0 4194324 44)))))
+
 ;; Verify AArch64 ACR non-JIT compact shaking strips JIT evacuation/sandbox bodies into exact AArch64 branch stubs.
 (def- check-a64-nonjit-syms ((wd str)) -> bool (!fs-ro !exec)
+  (check-a64-exit1-stub-selftest)
   (let ((dbg-bin (sh/path-join wd "shake-t01-a64-dbg")))
     (run-ok "build-t01-a64-dbg"
       (list "build/alien" "--acr" "--target" "aarch64-linux" "-g" "--file" "tests/acr/t01_basic_ping_pong.aln" "--bin" dbg-bin))
@@ -216,7 +259,9 @@
       (assert-ok "rt_acr_decode_local_down absent on a64 t01" (null (elf-sym-info img "rt_acr_decode_local_down")))
       (assert-ok "rt_sandbox_worker_main is small exit stub"
         (let ((sw (elf-sym-info img "rt_sandbox_worker_main")))
-          (and (pairp sw) (fx> (cdr sw) 0) (fx<= (cdr sw) 24)))))))
+          (and (pairp sw)
+               (fx>= (car sw) code-va)
+               (a64-exit1-stub-p img (fx+ code-off (fx- (car sw) code-va)) (car sw) (cdr sw))))))))
 
 ;; Verify closed-binary ACR feature shaking for links, spawn-link, and monitors: plain actor programs omit all link and
 ;; monitor hooks, link-only programs retain propagate_links while omitting spawn_link_install and monitor hooks, and
