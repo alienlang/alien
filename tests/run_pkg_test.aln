@@ -658,6 +658,70 @@
     (list 'o2 'o2gc)
     (list 'o1 'o2 'o1gc 'o2gc)))
 
+;; Returns t when want is non-empty and matches at least one line in lines exactly.
+(def- exact-line-in? ((lines (list str)) (want str)) -> bool
+  (cond
+    ((or (null lines) (fx= (len want) 0)) nil)
+    ((equal (car lines) want) t)
+    (t (exact-line-in? (cdr lines) want))))
+
+;; Returns "" when a Node WASI run passes all fail-closed invariants, or a non-empty failure reason.
+(def- wasi-strict-fail-reason ((rc i64) (stdout str) (stderr str) (marker str)) -> str
+  (cond
+    ((not (fx= rc 0)) (cat "non-zero Node exit (" (str rc) ")"))
+    ((or (s/contains stdout "alien_last_error") (s/contains stderr "alien_last_error"))
+     "alien_last_error reported")
+    ((or (s/contains stdout "[SKIP-SUITE]") (s/contains stderr "[SKIP-SUITE]")
+         (tk/has-skip-suite stdout) (tk/has-skip-suite stderr))
+     "[SKIP-SUITE] rejected by fail-closed WASI gate")
+    ((not (exact-line-in? (s/split-lines stdout) marker))
+     (cat "missing exact stdout marker line " marker))
+    (t "")))
+
+;; Fail-closed wasm32-wasip1 -O2 --wasm-compact --wasm-no-tail-call gate: verifies .wasm existence, rc=0,
+;; zero alien_last_error or [SKIP-SUITE] on stdout/stderr, and exact dedicated stdout marker line.
+(def run-wasm32-compact-strict (repo-dir alien tmp-dir name file extra-flags marker tally) (!io !fs-ro !exec)
+  (let ((node (sh/sys-which "node"))
+        (p0 (car tally))
+        (f0 (cdr tally)))
+    (if (null node)
+      (progn
+        (print (cat "[FAIL] " name " wasm32 compact/no-tail-call -O2: node not found"))
+        (cons p0 (fx+ f0 1)))
+      (let* ((wout (sh/path-join tmp-dir (cat name "_strict_w2.wasm")))
+             (bargv (append (list alien "-O2" "--target" "wasm32-wasip1" "--wasm-compact" "--wasm-no-tail-call")
+                            (append extra-flags (list "--lib-dir" "lib" "--file" file "--out-obj" wout))))
+             (bres (sh/exec-in-dir repo-dir nil bargv ""))
+             (brc (at bres 0))
+             (bout (cat (at bres 1) (at bres 2))))
+        (if (or (not (fx= brc 0)) (not (sh/file-p wout)))
+          (progn
+            (print (cat "[FAIL] " name " build wasm32 compact/no-tail-call -O2: "
+                        (if (not (fx= brc 0)) (cat "exited " (str brc)) (cat "missing output " wout))))
+            (if (fx> (len bout) 0) (print (s/rstrip-nl bout)) nil)
+            (cons p0 (fx+ f0 1)))
+          (let* ((_bp (print (cat "[PASS] " name " build wasm32 compact/no-tail-call -O2")))
+                 (p1 (fx+ p0 1))
+                 (js (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[1];"
+                          "const w=new WASI({version:'preview1',args:[p],env:{}});"
+                          "WebAssembly.instantiate(fs.readFileSync(p),w.getImportObject())"
+                          ".then(({instance})=>{const rc=w.start(instance)||0;const e=instance.exports;"
+                          "const lp=e.alien_last_error?e.alien_last_error():0;"
+                          "if(lp){const m=new Uint8Array(e.memory.buffer);"
+                          "console.error('alien_last_error: '+new TextDecoder().decode(m.subarray(lp,m.indexOf(0,lp))));process.exit(2);}"
+                          "process.exitCode=rc;})"
+                          ".catch(e=>{console.error(e&&e.message?e.message:e);process.exit(3);});"))
+                 (nres (sh/exec-in-dir repo-dir nil (list node "-e" js wout) ""))
+                 (why (wasi-strict-fail-reason (at nres 0) (at nres 1) (at nres 2) marker)))
+            (if (fx> (len why) 0)
+              (let ((nout (cat (at nres 1) (at nres 2))))
+                (print (cat "[FAIL] " name " wasm32 compact/no-tail-call -O2 (node wasi): " why))
+                (if (fx> (len nout) 0) (print (s/rstrip-nl nout)) nil)
+                (cons p1 (fx+ f0 1)))
+              (progn
+                (print (cat "[PASS] " name " wasm32 compact/no-tail-call -O2 (node wasi)"))
+                (cons (fx+ p1 1) f0)))))))))
+
 ;; Builds file for wasm32-wasip1 -O2 with --wasm-compact --wasm-no-tail-call and verifies marker under Node WASI.
 (def- run-wasm32-compact-impl (repo-dir alien tmp-dir name file extra-flags marker whole-line tally) (!io !fs-ro !exec)
   (if (pkg-fast-p)
@@ -3614,17 +3678,27 @@
         "WASM_MEM_OK" (mem 100663296 12884901888 0) (o1 o2))))
     ;; Section archive: zero-caps compile check of archive, tar hot-kernel --fail-on-opt-fallback + 1024-slot dup-table
     ;; ALLOC_BYTES gates, pure tar/tar.gz/zip suite in every mode and on AArch64, and 100 MiB bomb timing check (< 5 ms).
-    (sec "archive" '((rat run-pdf-compiles ("compress.archive"))
-      (r run-marker-check "archive tar hot kernels -O2 --fail-on-opt-fallback"
-        (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/stdlib/codec/archive_test.aln" "--opt-notes"
-          "--fail-on-opt-fallback" "--opt-notes-fn"
-          "compress.archive/tar-pack,compress.archive/tar-unpack,compress.archive/tar-measure,compress.archive/tar-write-loop,compress.archive/tar-emit-entry!,compress.archive/tar-push-file-hdr!,compress.archive/tar-decode-loop,compress.archive/sum-u8-512,compress.archive/tar-chksum-fast?,compress.archive/tar-oct12-fast,compress.archive/path-ascii-fast?,compress.archive/path-ascii-safe?,compress.archive/tar-ht-probe,compress.archive/tar-pow2-cap")
+    (sec "archive" '((rat run-pdf-compiles ("compress.archive" "compress.tar_num"))
+      (r run-marker-check "archive tar hot kernels x86-64 -O2 --fail-on-opt-fallback"
+        (alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+          "tests/stdlib/codec/archive_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
+          "compress.archive/tar-pack,compress.archive/tar-unpack,compress.archive/tar-measure,compress.archive/tar-write-loop,compress.archive/tar-emit-entry!,compress.archive/tar-push-file-hdr!,compress.archive/tar-decode-loop,compress.archive/sum-u8-512,compress.archive/sum-u8-name32,compress.archive/tar-chksum-fast?,compress.archive/tar-oct12-fast,compress.archive/path-ascii-fast?,compress.archive/path-ascii-safe?,compress.archive/tar-ht-probe,compress.archive/tar-pow2-cap,compress.archive/tar-scan-name-loop,compress.archive/tar-scan-fast-name,compress.archive/tar-hash-str,compress.archive/tar-hash-loop,compress.archive/tar-hash-long")
+        nil "0 fallback(s)")
+      (r run-marker-check "archive tar hot kernels aarch64 -O2 --fail-on-opt-fallback"
+        (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+          "tests/stdlib/codec/archive_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
+          "compress.archive/tar-pack,compress.archive/tar-unpack,compress.archive/tar-measure,compress.archive/tar-write-loop,compress.archive/tar-emit-entry!,compress.archive/tar-push-file-hdr!,compress.archive/tar-decode-loop,compress.archive/sum-u8-512,compress.archive/sum-u8-name32,compress.archive/tar-chksum-fast?,compress.archive/tar-oct12-fast,compress.archive/path-ascii-fast?,compress.archive/path-ascii-safe?,compress.archive/tar-ht-probe,compress.archive/tar-pow2-cap,compress.archive/tar-scan-name-loop,compress.archive/tar-scan-fast-name,compress.archive/tar-hash-str,compress.archive/tar-hash-loop,compress.archive/tar-hash-long")
         nil "0 fallback(s)")
       (rat run-archive-ht1024-alloc-gate)
       (ra run-modes "archive --strict-types --caps none" "tests/stdlib/codec/archive_test.aln" strict "ALL_TESTS_PASSED" all)
+      (ra run-modes "archive_tar_opt --strict-types --caps none" "tests/stdlib/codec/archive_tar_opt_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-a64-file nil "[SKIP] archive aarch64 -O2: qemu-aarch64 not found" "archive_a64" "archive build aarch64 -O2"
         ("-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none") "tests/stdlib/codec/archive_test.aln" "archive aarch64 -O2 (qemu-aarch64)"
         "main" "ALL_TESTS_PASSED")
+      (rat run-a64-file nil "[SKIP] archive_tar_opt aarch64 -O2: qemu-aarch64 not found" "archive_tar_opt_a64" "archive_tar_opt build aarch64 -O2"
+        ("-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none") "tests/stdlib/codec/archive_tar_opt_test.aln"
+        "archive_tar_opt aarch64 -O2 (qemu-aarch64)" "main" "ALL_TESTS_PASSED")
+      (rat run-wasm32-compact-strict "archive_wasm32" "tests/stdlib/codec/archive_wasm32_test.aln" ("--strict-types" "--caps" "io") "ARCHIVE_WASM32_OK")
       (ra run-modes "archive 100 MiB tar.gz & zip bombs rejected in < 5 ms" "tests/stdlib/codec/archive_bomb_time.aln" ("--strict-types" "--caps" "io")
         "ARCHIVE_BOMB_OK" (o1 o2))))
     ;; Section sql: zero-caps compile check of sql, its pure suite in every mode and on AArch64, and the DoS guard.
@@ -3640,7 +3714,11 @@
       (ra run-modes "webauth --strict-types --caps none" "tests/webauth_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "webauth" "tests/webauth_test.aln")
       (ra run-modes "webauth_jwks --strict-types --caps none" "tests/crypto/webauth_jwks_test.aln" strict "WEBAUTH_JWKS_ALL_PASSED" all)
-      (rat run-crypto-suite-a64 "webauth_jwks" "tests/crypto/webauth_jwks_test.aln" "WEBAUTH_JWKS_ALL_PASSED")))
+      (rat run-crypto-suite-a64 "webauth_jwks" "tests/crypto/webauth_jwks_test.aln" "WEBAUTH_JWKS_ALL_PASSED")))))
+
+;; Section rows, part 3 of 10, in `all` execution order (see section-table).
+(def- section-rows-3 () (!io !fs !exec !dyn)
+  (list
     ;; Section toml: zero-caps compile check of toml, pure TOML v1.0.0 suite in every mode and on AArch64,
     ;; the 1 MiB header + 20,000 lines linear-time DoS guard (< 1 s), and the 16 MB pathological-input heap bound
     ;; (PEAK_LIVE <= 128 MiB under --gc-stats).
@@ -3661,11 +3739,7 @@
         (o1 o2))
       (ra run-peak-live-modes "toml 16 MB escapes/CRLF/8M-element array/deep-sibling format PEAK_LIVE <= 128 MiB"
         "tests/stdlib/formats/toml_mem_test.aln" strict "TOML_MEM_OK" 134217728 (o1 o2))))
-    (sec "graph" run-graph)))
-
-;; Section rows, part 3 of 10, in `all` execution order (see section-table).
-(def- section-rows-3 () (!io !fs !exec !dyn)
-  (list
+    (sec "graph" run-graph)
     ;; Strict pure module builds, mathematical oracles, and a memory- and time-bounded validation campaign.
     (sec "graph_comm" '((r run-catalog-count) (rat scicomp-compiles ("query.graph_comm" "query.graph_cent" "query.graph_spectral"))
       (ra run-modes "graph analytics independent oracles" "tests/stdlib/data/graph_comm_test.aln" strict
