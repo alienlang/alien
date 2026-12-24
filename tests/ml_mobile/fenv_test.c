@@ -31,7 +31,8 @@ typedef struct {
     uint32_t pad;
 } fenv_res;
 
-_Static_assert(AMPK_ERR_NONFINITE == 5 && AMPK_ERR_RANGE == 6, "ampk status ABI pin");
+_Static_assert(AMPK_ERR_NONFINITE == 5 && AMPK_ERR_RANGE == 6 && offsetof(ampk_tier, name) == 0 &&
+               sizeof(((ampk_tier *)0)->name) == 8, "ampk status and tier name ABI pin");
 _Static_assert(sizeof(fenv_res) == 128 && offsetof(fenv_res, c0) == 0 && offsetof(fenv_res, s0) == 8 &&
                offsetof(fenv_res, c2) == 16 && offsetof(fenv_res, s2) == 24 &&
                offsetof(fenv_res, c3) == 32 && offsetof(fenv_res, s3) == 40 &&
@@ -105,13 +106,9 @@ static int probe_cb(void *ctx) {
     return 0;
 }
 
-const void *ft_find_tier(const char *name);
-const char *ft_tier_name(const void *t);
 int32_t ft_arch_kind(void);
 const void *ft_run_case(const void *t, uint64_t control, uint64_t status);
 
-const void *ft_find_tier(const char *name) { return (const void *)ampk_find_tier(name); }
-const char *ft_tier_name(const void *t) { return t ? ((const ampk_tier *)t)->name : ""; }
 int32_t ft_arch_kind(void) { return FT_ARCH_KIND; }
 
 /* Arm hostile FP state, run probes inside ampk_fenv_call, read back registers, and restore + read contract state. */
