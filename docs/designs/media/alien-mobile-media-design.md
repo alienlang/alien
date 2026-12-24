@@ -32,7 +32,7 @@ Make Alien's pure, memory-safe PNG/WebP codecs and camera pipelines faster than 
 
 ## 2. Measured Baseline (x86-64, directional)
 
-- **Method:** Shared AMD EPYC Genoa host (`taskset` 1 core, 3 rotated rounds, Alien `-O2` @ `69b03b567` vs Clang 23.1.3 `-O3` libpng 1.6.59 + zlib 1.3.1, Wuffs `0.4.0-alpha.12`, libwebp 1.6.0, libyuv `71532fd` ), fixtures derived from [`examples/alienpic/assets/photos/`](../../../examples/alienpic/assets/photos/) and [`docs/assets/showcases/touch-iteration-ios.gif`](../../assets/showcases/touch-iteration-ios.gif) , 100% byte-exact
+- **Method:** Shared AMD EPYC Genoa host (`taskset` 1 core, 3 rotated rounds, Alien `-O2` @ `72dc3b410` vs Clang 23.1.3 `-O3` libpng 1.6.59 + zlib 1.3.1, Wuffs `0.4.0-alpha.12`, libwebp 1.6.0, libyuv `71532fd` ), fixtures derived from [`examples/alienpic/assets/photos/`](../../../examples/alienpic/assets/photos/) and [`docs/assets/showcases/touch-iteration-ios.gif`](../../assets/showcases/touch-iteration-ios.gif) , 100% byte-exact
   parity checked.
 - **PNG decode & phases:** Alien trailed libpng `1.41x` (ui RGBA8 `10.0 vs 7.12 ms` ) to `2.00x-2.18x` (photo 1080p `83.8 vs 42.0 ms`, 12 MP `556.7 vs 255.5 ms`, Adam7 `114.8 vs 53.2 ms` ) to `3.38x` (palette8 `7.25 vs 2.14 ms` ); Wuffs ran `1.12x-2.34x` faster than libpng. Phase split: non-inflate/non-CRC remainder was `45%-61%` (`50.0 ms` on 1080p, dominated by Paeth on `1046/1080` rows), inflate `30.5 vs 26.0 ms`, CRC-32
   `2.83 vs 0.61 ms` (`4.7x` slower). Root causes in [`lib/png_filter.aln`](../../../lib/png_filter.aln) / [`paeth`](../../../lib/png_geom.aln#L139) / [`png-decode-direct-str`](../../../lib/png_filter.aln#L256) / [`unpack-plte-row`](../../../lib/png_filter.aln#L598) / [`zlib-decompress-limit`](../../../lib/deflate.aln#L1685) : temporary 8 B row strings, branchy Paeth, generic `bpp=1` path, per-row copies, per-pixel palette lookup, 4 KiB
@@ -100,7 +100,7 @@ General-purpose span primitives with pure `media_row` references and 3-target di
 
 ### 6.5 `wasm32` builds and the parallel pool
 
-Single-threaded serial lowering of pure `pmap-vec`/`pfold`/`par-let`/`future` on `wasm32` (`R6`) landed in `931405f0d` and is verified across all 21 codec/camera tests in [`tests/media/wasm_parity_test.aln`](../../../tests/media/wasm_parity_test.aln) (`(wasm32-wasi | wasm32-web) x (simd | nosimd)`). Pure core shards (`png_geom`, `media_geom`, `media_frame`, `media_pipeline`) remain independent of `image` and parallel pools.
+Single-threaded serial lowering of pure `pmap-vec`/`pfold`/`par-let`/`future` on `wasm32` (`R6`) landed in `c9856bc17` and is verified across all 21 codec/camera tests in [`tests/media/wasm_parity_test.aln`](../../../tests/media/wasm_parity_test.aln) (`(wasm32-wasi | wasm32-web) x (simd | nosimd)`). Pure core shards (`png_geom`, `media_geom`, `media_frame`, `media_pipeline`) remain independent of `image` and parallel pools.
 
 ## 7. Safety and Robustness
 
@@ -145,7 +145,7 @@ Linux x86-64/AArch64: `taskset` pinned, load `< 0.10 * cpus`, CV `<= 3%`. Apple 
 
 ### 10.2 Waves
 
-1. **W1:** `bench/media/`, tests, proof spike, Wasm32 check (`931405f0d`), [`png-decode-pixels-str`](../../../lib/png_filter.aln#L961) phase timing.
+1. **W1:** `bench/media/`, tests, proof spike, Wasm32 check (`c9856bc17`), [`png-decode-pixels-str`](../../../lib/png_filter.aln#L961) phase timing.
 2. **W2:** PNG decode P1 + `png_geom` (`P1..P3`), `>= 1.20x` speedup gate, G1 on UI PNGs.
 3. **W3:** Adopt R1/R2/R3 as landed.
 4. **W4:** Inflate split into Wave 4A ([`alien-mobile-media-w4-addendum.md`](alien-mobile-media-w4-addendum.md)) and Phase P2 streaming.

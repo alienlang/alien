@@ -16,7 +16,7 @@ This specification defines six general-purpose Typed Alien-S waves (`S3-1` throu
 those gaps across x86-64, AArch64, and Wasm32 while preserving Typed Alien-S's fail-closed default
 `--strict-unpriv` trust model and compiler and user binary budgets.
 
-### 1.1 Pinned Repository Non-`.aln` Inventory (`origin/main` `d3343ef220`)
+### 1.1 Pinned Repository Non-`.aln` Inventory (`origin/main` `e7ac1db111`)
 
 Reproducible counting command (tracked files excluding `bench/` and `docs/rendered/`):
 
@@ -24,7 +24,7 @@ Reproducible counting command (tracked files excluding `bench/` and `docs/render
 git ls-files | grep -vE '^(bench|docs/rendered)/' | grep -iE '\.(c|h|s|m|mm|cu|cuh)$' | xargs wc -l
 ```
 
-At `origin/main` (`d3343ef220`), tracked C, headers, assembly, Objective-C, and CUDA files
+At `origin/main` (`e7ac1db111`), tracked C, headers, assembly, Objective-C, and CUDA files
 (`.c/.h/.S/.s/.m/.mm/.cu/.cuh`) outside `bench/` and `docs/rendered/` total **516 files / 260,071
 physical lines** (adding `.cc/.cpp/.hpp` gives **523 files / 261,239 lines**;
 `tools/bootstrap/stage0_vm.c` is 1 file / 13,556 lines). Directory breakdown (C/H/S/ObjC/CUDA):
@@ -61,11 +61,11 @@ multiple waves; exact per-file conversion ledgers live in each domain's burn-dow
 ### 1.2 Prerequisite Branches and Reconciled Landing Plan
 
 Six Typed Alien-S prerequisites sit at the Phase 2 to Phase 3 boundary (`P1` and `P2` have landed on
-`origin/main` at `d3343ef220`; `P3` through `P6` remain unmerged topic branches on `origin`). Each wave
+`origin/main` at `e7ac1db111`; `P3` through `P6` remain unmerged topic branches on `origin`). Each wave
 re-verifies its prerequisite contracts once those branches land on `main`:
 
-- `P1` `cf3ac1ab27` (landed on `origin/main`): freestanding `-Os` code density on `wasm32-none` and `aarch64-none`.
-- `P2` `0d0cb2b06d` (landed on `origin/main`): native scalar `f32` codegen across x86-64 and AArch64 plus Wasm32 `f32x4`/`f64x2` SIMD (advancing x86-64 opcode ceiling to `418`).
+- `P1` `f20deceaf0` (landed on `origin/main`): freestanding `-Os` code density on `wasm32-none` and `aarch64-none`.
+- `P2` `727347b984` (landed on `origin/main`): native scalar `f32` codegen across x86-64 and AArch64 plus Wasm32 `f32x4`/`f64x2` SIMD (advancing x86-64 opcode ceiling to `418`).
 - `P3` `origin/comp/p1-alien-s-xmod-call-leaf-2db0613c` (`fdabfefae6`, unmerged): cross-module `(extern-leaf ...)` with typed verifier allowlist `--allow-extern-leaf <sym[:ngpr[:gpr|fp[:nfp]]],...>` and `--emit-leaf-sigs`.
 - `P4` `origin/comp/p2-a64-flat-el1-2db0613c` (`c8cf596be1`, unmerged): AArch64 `CurrentEL`/`CPACR_EL1`/`VBAR_EL1`, `def-reset-entry`, and `def-el1-vectors`.
 - `P5` `origin/comp/p1-alien-s-extern-c-obj-2db0613c` (`f423b4400e`, unmerged): zero-GC `(extern-c alias ((p ty) ...) -> ret "csym" [:variadic nfixed])` with direct alias calls `(alias a0 ...)` across ELF64, Mach-O64, and Wasm32 (includes `f32`/`f64`, variadic `al = nf`, Apple 8-byte stack variadics, rejection of unpromoted variadic `f32`, and non-variadic Wasm32 `env.<sym>` imports).
@@ -407,7 +407,7 @@ capabilities:
 
 ### 3.3 Wave S3-3: Wide and ML SIMD (`v256`, `v512`, `f16`/`bf16`, Exact Dot Products), Cached `isa-dispatch`, and Ordered `with-fp-ctrl`
 
-**Prerequisites:** `P2` (`0d0cb2b06d`, landed), `S3-2` (for `xa_irv_wasm_fs.aln` Wasm32 auditing and static
+**Prerequisites:** `P2` (`727347b984`, landed), `S3-2` (for `xa_irv_wasm_fs.aln` Wasm32 auditing and static
 section plumbing), `--allow-fp-simd`.
 
 **Vector Types, Baseline Fallbacks, Exact Semantics, and Overflow-Safe Bounds:**
@@ -481,7 +481,7 @@ section plumbing), `--allow-fp-simd`.
 
 **Exact Opcode Inventory (`> 418`), Cached `isa-dispatch`, and Ordered `with-fp-ctrl`:**
 
-- Live x86-64 opcode ceiling on `d3343ef220` is **`418`**
+- Live x86-64 opcode ceiling on `e7ac1db111` is **`418`**
   ([`src/ir/xa_ir_asm.aln`](../../../src/ir/xa_ir_asm.aln#L80) (line 80), `maxss-xx:418`). Existing YMM/ZMM opcodes
   are reused by explicit mnemonic. Net-new x86-64 opcodes start at **`419`** (YMM saturating
   `vpaddusb-yyy`/`vpsubusb-yyy`, 128-bit `vfmadd231ps-xxx`, 256-bit F16C `vcvtph2ps-yx`/`vcvtps2ph-xyi`,
@@ -602,7 +602,7 @@ section plumbing), `--allow-fp-simd`.
 
 ### 3.5 Wave S3-5: `-Os` Inlining, Frameless True Leaves, Multi-Word Returns, Bounded Recursion, Byte-Slice Bulk Ops, and Struct Headers
 
-**Prerequisites:** `P1` (`cf3ac1ab27`, landed), `P3` (`fdabfefae6`), reconciled `P6` (`cd89a288dd`), and
+**Prerequisites:** `P1` (`f20deceaf0`, landed), `P3` (`fdabfefae6`), reconciled `P6` (`cd89a288dd`), and
 `S3-2` (for `tools/ir_verify/xa_irv_wasm_fs.aln` Wasm32 stack-budget and multivalue auditing).
 
 1. **Cost-Gated Small `def-` Inlining (Extending Existing AIR-L Inliner):**
@@ -854,7 +854,7 @@ and AArch64 nested EL0 exception veneers
 
 ### 4.1 Saturated Files and Reconciled Sibling Module Plan
 
-Live line counts at `d3343ef220` on saturated compiler/verifier files:
+Live line counts at `e7ac1db111` on saturated compiler/verifier files:
 [`src/be/x64/xa_be_x64_api.aln`](../../../src/be/x64/xa_be_x64_api.aln) (3,000), `tools/ir_verify/xa_irv_a64_frame.aln`
 (3,000), `src/obj/xa_obj_wasm.aln` (2,999), `src/air/xa_air.aln` (2,981), `src/ir/xa_ir_asm.aln` (2,980),
 [`src/ir/xa_ir_asm_enc.aln`](../../../src/ir/xa_ir_asm_enc.aln) (2,980),
