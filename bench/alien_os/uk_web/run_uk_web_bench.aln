@@ -399,7 +399,7 @@
                        "alienweb-2" "alienweb-veth-2" "c-2" "c-veth-2"))
      2)
     ((member arm (list "aw-4v-poll-8c" "aw-8v-halt-8c" "aw-2v6q-poll-8c" "aw-6v2h-poll-8c" "aw-7v1h-poll-8c"
-                       "aw-5v3q-spsc-8c" "aw-6v2q-spsc-8c"
+                       "aw-5v3q-spsc-8c" "aw-6v2q-spsc-8c" "aw-7v1q-spsc-8c"
                        "uk-4v-poll" "uk-4v-poll-hash"
                        "uk-8v-halt-8c" "alienweb-8" "alienweb-veth-8" "c-8" "c-veth-8"))
      8)
@@ -417,6 +417,7 @@
     ((s/contains arm "3v1q") 1)
     ((s/contains arm "5v3q") 3)
     ((s/contains arm "6v2q") 2)
+    ((s/contains arm "7v1q") 1)
     (t (arm-vcpus arm))))
 
 ;; Server argv of `arm` for workload `wl`.
@@ -449,6 +450,8 @@
        (aw-cmd work 5 3 "poll" amode (string-join (take-n cpus 5) ",") (string-join (drop-n cpus 5) ",") cl nil))
       ((equal arm "aw-6v2q-spsc-8c")
        (aw-cmd work 6 2 "poll" amode (string-join (take-n cpus 6) ",") (string-join (drop-n cpus 6) ",") cl nil))
+      ((equal arm "aw-7v1q-spsc-8c")
+       (aw-cmd work 7 1 "poll" amode (string-join (take-n cpus 7) ",") (nth 7 cpus) cl nil))
       ;; Asymmetric vCPU:vhost poll layouts: N polling vCPUs (zero HLT exits) plus fewer dedicated vhost cores, each
       ;; driving several TAP queues.
       ((equal arm "aw-3v1h-poll-4c")

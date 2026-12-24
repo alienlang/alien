@@ -417,6 +417,8 @@
          (check-prefault-partition-unit work)
          (check-flat-layout-rejects-spsc-unit work)
          (check-spsc-stale-slot-unit work)
+         (check-spsc-direct-txb-unit work)
+         (check-spsc-secondary-rings-unit work)
          (check-multidev-fairness-unit work))))
 
 ;; Host-linked unit test of the AlienOS PAL page allocator (uk_os.o): recycled pages (whole, partial-middle and
@@ -1451,7 +1453,14 @@
            "                 (_f5 (k-cfree q 8388608 c5))\n"
            "                 (_clr (aos-rpop q 8388608 m 4096 0)))\n"
            "            (mv-let (_nc3 _cr3 _lv3 _cw3 _fr3) (uaw/finish-spsc-one q s 2097152 0 g5 1 4 64 cur5 hh cr2 opts 0)\n"
-           "              (let ((vf0 (aos-rpop q 8388608 m 4096 0)))\n"
+           "              (let* ((vf0 (aos-rpop q 8388608 m 4096 0))\n"
+           "                     ;; 6. worker-run-one redirects >16128 B (/table/100000000 = 16240 B) to slab without touching ddst\n"
+           "                     (d (c-calloc 1 65536))\n"
+           "                     (_dd (ffi-write-u64 s 11784 d))\n"
+           "                     (wn (uaw/worker-run-one s 2097152 7 0 100000000 hh))\n"
+           "                     (big-job-slab-p (and (fx= wn 1) (= (aos-smeta s 2097152 7 0 1) 16240)\n"
+           "                                          (= (ffi-read-u64 d 0) 0) (= (ffi-read-u64 d 16128) 0)\n"
+           "                                          (not (= (ffi-read-u64 s (fx+ 65536 (fxshl 28 15))) 0)))))\n"
            "                (cond ((not (and (fx= p1 1) (fx= p2 2) (fx= p3 3) (fx= p4 4) (fx= p5 -1) (fx= m0 11))) 1)\n"
            "                      ((not (and (not h-sb) h-idle (not h-inf) h-after)) 2)\n"
            "                      ((not (and (fx= g1 1) (fx= sp1 5) (fx= c3 c1) (fx= g3 3))) 3)\n"
@@ -1462,8 +1471,267 @@
            "                                 (fx= (fxand vf3 255) 0) (fx= (fxand (fxshr vf3 32) 1) 1)\n"
            "                                 (fx= (fxand (fxshr vf3 33) 16777215) 5))) 5)\n"
            "                      ((not (fx= vf0 -1)) 6)\n"
+           "                      ((not big-job-slab-p) 7)\n"
            "                      (t 0))))))))))\n")
       (list (cat work "/uk_os.o")))))
+
+;; Exercise both primary (7v1q) and secondary (5v3q) direct-TXB SPSC pinning, fused poll/prep,
+;; quarantine release on concurrent conn_free, and clean slab fallback when TX ring is non-empty:
+;; (1) `aos_spsc_submit` pins `K-CF-ZCINFL = 1`, publishes `direct_dst = q + c + K-CF-TXB + 256` at meta field 5,
+;;     and consumes `rx_len` bytes in one crossing.
+;; (2) `aos_spsc_poll_next` returns packed `(w, cid, dev, direct=1, blen)`, `aos_spsc_direct_prep` unpins
+;;     `K-CF-ZCINFL -> 0`, sets `txoff = 256 - hlen`, `txlen = hlen + blen`, and returns header destination pointer.
+;; (3) Quarantine safety: if `conn_free` runs while a direct-TXB SPSC job holds `K-CF-ZCINFL = 1`, `conn_free`
+;;     quarantines `cid` (`K-H-ZCNPEND == 1`, `K-H-CFREE == 0`); `aos_spsc_direct_prep` on the closed slot unpins
+;;     `K-CF-ZCINFL -> 0`, returns `0`, and releases `cid` back to `K-CFREES` (`K-H-CFREE == 1`, `K-H-ZCNPEND == 0`).
+;; (4) Fallback safety: when `txlen > 0` at submit time, `aos_spsc_submit` sets `direct_dst = 0` (`K-CF-ZCINFL == 0`).
+(def- check-spsc-direct-txb-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w7/spsc-direct-txb-and-quarantine"
+    (host-unit-app work "spsc_direct_txb_unit"
+      (cat "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c k-cnew \"conn_new\" ((q i64) (ql i64) (pip i64) (pp i64)) -> i64)\n"
+           "(extern-c k-cfree \"conn_free\" ((q i64) (ql i64) (c i64)) -> i64)\n"
+           "(extern-c aos-cgen \"aos_tcp_conn_gen\" ((q i64) (ql i64) (cid i64)) -> i64)\n"
+           "(extern-c aos-ssub \"aos_spsc_submit\" ((q i64) (ql i64) (s i64) (sl i64) (io i64) (nq i64) (nc i64) (pg i64) (cid i64) (gen i64) (dev i64) (rxl i64)) -> i64)\n"
+           "(extern-c aos-sfin \"aos_spsc_finish\" ((s i64) (sl i64) (w i64) (seq i64) (blen i64)) -> i64)\n"
+           "(extern-c aos-spoll \"aos_spsc_poll_next\" ((s i64) (sl i64) (io i64) (nq i64) (nc i64)) -> i64)\n"
+           "(extern-c aos-dprep \"aos_spsc_direct_prep\" ((q i64) (ql i64) (s i64) (sl i64) (cid i64) (w i64) (hlen i64) (blen i64)) -> i64)\n"
+           "(extern-c aos-scons \"aos_spsc_cons_seq\" ((s i64) (sl i64) (w i64)) -> i64)\n"
+           "(extern-c aos-sack \"aos_spsc_cons_ack\" ((s i64) (sl i64) (w i64)) -> i64)\n"
+           "(extern-c aos-smeta \"aos_spsc_meta_load\" ((s i64) (sl i64) (w i64) (seq i64) (fld i64)) -> i64)\n"
+           "(def- exercise ((io i64) (nq i64) (nc i64) (first-ring i64)) -> i64 !ffi\n"
+           "  (let* ((q (c-calloc 1 8388608)) (s (c-calloc 1 2097152))\n"
+           "         ;; Enable ZC mode (K-H-ZC=1512), set QGPA=q (48), 1 free conn cid=0 (K-H-CFREE=144, K-CFREES=30720)\n"
+           "         (_q0 (progn (ffi-write-u64 q 48 q) (ffi-write-u64 q 1512 1) (ffi-write-u64 q 144 1) (ffi-write-u16 q 30720 0)))\n"
+           "         (c1 (k-cnew q 8388608 167772161 40001))\n"
+           "         (g1 (aos-cgen q 8388608 0))\n"
+           "         (_s1 (progn (ffi-write-u64 q (fx+ c1 0) 2) (ffi-write-u64 q (fx+ c1 88) 75)))\n"
+           "         ;; 1. Submit on idle TX ring (txlen=0, zcinfl=0) -> pins K-CF-ZCINFL=1, consumes 75 RX bytes\n"
+           "         (w1 (aos-ssub q 8388608 s 2097152 io nq nc 42 0 g1 0 75))\n"
+           "         (z1 (ffi-read-u64 q (fx+ c1 312)))\n"
+           "         (rx1 (ffi-read-u64 q (fx+ c1 88)))\n"
+           "         (dd1 (aos-smeta s 2097152 w1 0 5))\n"
+           "         (want-dd (fx+ q (fx+ c1 (fx+ 2048 256))))\n"
+           "         ;; 2. Worker finishes with DIRECT_BIT | 14000 -> poll_next unpacks dir=1, blen=14000\n"
+           "         (_f1 (aos-sfin s 2097152 w1 0 (fxor 14000 1073741824)))\n"
+           "         (hit1 (aos-spoll s 2097152 io nq nc))\n"
+           "         (hd1 (aos-dprep q 8388608 s 2097152 0 w1 126 14000))\n"
+           "         (z2 (ffi-read-u64 q (fx+ c1 312)))\n"
+           "         (toff1 (ffi-read-u64 q (fx+ c1 256)))\n"
+           "         (tlen1 (ffi-read-u64 q (fx+ c1 80)))\n"
+           "         (_a1 (aos-sack s 2097152 w1))\n"
+           "         ;; 4. Non-empty TX ring (tlen1=14126 > 0): submit must NOT pin (direct_dst=0, zcinfl stays 0); RR advances\n"
+           "         (w2 (aos-ssub q 8388608 s 2097152 io nq nc 43 0 g1 0 0))\n"
+           "         (dd2 (aos-smeta s 2097152 w2 0 5))\n"
+           "         (z3 (ffi-read-u64 q (fx+ c1 312)))\n"
+           "         (_f2 (aos-sfin s 2097152 w2 0 14000))\n"
+           "         (hd2 (aos-dprep q 8388608 s 2097152 0 w2 126 14000))\n"
+           "         (_a2 (aos-sack s 2097152 w2))\n"
+           "         ;; 3. Quarantine safety: clear txlen=0, submit direct-TXB pin (secondary wraps), then conn_free while pinned\n"
+           "         (_clr (ffi-write-u64 q (fx+ c1 80) 0))\n"
+           "         (w3 (aos-ssub q 8388608 s 2097152 io nq nc 44 0 g1 0 0))\n"
+           "         (_cf (k-cfree q 8388608 c1))\n"
+           "         (np-q (ffi-read-u64 q 1520))\n"
+           "         (cf-q (ffi-read-u64 q 144))\n"
+           "         (_f3 (aos-sfin s 2097152 w3 (if (fx= w3 w1) 1 0) (fxor 14000 1073741824)))\n"
+           "         (hd3 (aos-dprep q 8388608 s 2097152 0 w3 126 14000))\n"
+           "         (z4 (ffi-read-u64 q (fx+ c1 312)))\n"
+           "         (np-r (ffi-read-u64 q 1520))\n"
+           "         (cf-r (ffi-read-u64 q 144))\n"
+           "         (_a3 (aos-sack s 2097152 w3))\n"
+           "         ;; 5. Active ZC frames (K-CF-ZCINFL=2, txlen=0): submit must NOT pin (direct_dst=0, zcinfl stays 2)\n"
+           "         (c2 (k-cnew q 8388608 167772162 40002))\n"
+           "         (g2 (aos-cgen q 8388608 0))\n"
+           "         (_s2 (progn (ffi-write-u64 q (fx+ c2 0) 2) (ffi-write-u64 q (fx+ c2 80) 0)\n"
+           "                     (ffi-write-u64 q (fx+ c2 312) 2)))\n"
+           "         (w4 (aos-ssub q 8388608 s 2097152 io nq nc 45 0 g2 0 0))\n"
+           "         (q4 (aos-scons s 2097152 w4))\n"
+           "         (dd4 (aos-smeta s 2097152 w4 q4 5))\n"
+           "         (z5 (ffi-read-u64 q (fx+ c2 312)))\n"
+           "         (_f4 (aos-sfin s 2097152 w4 q4 14000))\n"
+           "         (hd4 (aos-dprep q 8388608 s 2097152 0 w4 126 14000))\n"
+           "         (z5b (ffi-read-u64 q (fx+ c2 312)))\n"
+           "         (_a4 (aos-sack s 2097152 w4))\n"
+           "         ;; 6a. Direct-prep boundary: hlen=257 (> K-SPSC-DIRECT-HDR=256) rejected and unpinned\n"
+           "         (_z0 (ffi-write-u64 q (fx+ c2 312) 0))\n"
+           "         (w5 (aos-ssub q 8388608 s 2097152 io nq nc 46 0 g2 0 0))\n"
+           "         (q5 (aos-scons s 2097152 w5))\n"
+           "         (z6a (ffi-read-u64 q (fx+ c2 312)))\n"
+           "         (_f5 (aos-sfin s 2097152 w5 q5 (fxor 14000 1073741824)))\n"
+           "         (hd5 (aos-dprep q 8388608 s 2097152 0 w5 257 14000))\n"
+           "         (z6b (ffi-read-u64 q (fx+ c2 312)))\n"
+           "         (tl5 (ffi-read-u64 q (fx+ c2 80)))\n"
+           "         (_a5 (aos-sack s 2097152 w5))\n"
+           "         ;; 6b. Direct-prep boundary: blen=16128 (== K-SPSC-DIRECT-CAP) accepted and unpinned\n"
+           "         (w6 (aos-ssub q 8388608 s 2097152 io nq nc 47 0 g2 0 0))\n"
+           "         (q6 (aos-scons s 2097152 w6))\n"
+           "         (_f6 (aos-sfin s 2097152 w6 q6 (fxor 16128 1073741824)))\n"
+           "         (hd6 (aos-dprep q 8388608 s 2097152 0 w6 126 16128))\n"
+           "         (z7 (ffi-read-u64 q (fx+ c2 312)))\n"
+           "         (to6 (ffi-read-u64 q (fx+ c2 256)))\n"
+           "         (tl6 (ffi-read-u64 q (fx+ c2 80)))\n"
+           "         (_a6 (aos-sack s 2097152 w6))\n"
+           "         ;; 6c. Direct-prep boundary: blen=16129 (> K-SPSC-DIRECT-CAP) rejected and unpinned\n"
+           "         (_clr6 (ffi-write-u64 q (fx+ c2 80) 0))\n"
+           "         (w7 (aos-ssub q 8388608 s 2097152 io nq nc 48 0 g2 0 0))\n"
+           "         (q7 (aos-scons s 2097152 w7))\n"
+           "         (z8a (ffi-read-u64 q (fx+ c2 312)))\n"
+           "         (_f7 (aos-sfin s 2097152 w7 q7 (fxor 16129 1073741824)))\n"
+           "         (hd7 (aos-dprep q 8388608 s 2097152 0 w7 126 16129))\n"
+           "         (z8b (ffi-read-u64 q (fx+ c2 312)))\n"
+           "         (tl7 (ffi-read-u64 q (fx+ c2 80)))\n"
+           "         (_a7 (aos-sack s 2097152 w7)))\n"
+           "    (cond ((not (and (fx= w1 first-ring) (= z1 1) (= rx1 0) (fx= dd1 want-dd))) 1)\n"
+           "          ((not (and (fx>= hit1 0) (fx= (fxand hit1 7) w1) (fx= (fxand (fxshr hit1 14) 1) 1)\n"
+           "                     (fx= (fxand (fxshr hit1 16) 65535) 14000))) 2)\n"
+           "          ((not (and (fx= hd1 (fx+ q (fx+ c1 (fx+ 2048 130)))) (= z2 0) (= toff1 130) (= tlen1 14126))) 3)\n"
+           "          ((not (and (fx= w2 (fx+ first-ring 1)) (fx= dd2 0) (= z3 0) (fx= hd2 0))) 4)\n"
+           "          ((not (and (fx= w3 (if (fx= io 0) 3 0)) (= np-q 1) (= cf-q 0) (fx= hd3 0) (= z4 0) (= np-r 0) (= cf-r 1))) 5)\n"
+           "          ((not (and (fx>= w4 0) (fx= dd4 0) (= z5 2) (fx= hd4 0) (= z5b 2))) 6)\n"
+           "          ((not (and (fx>= w5 0) (= z6a 1) (fx= hd5 0) (= z6b 0) (= tl5 0))) 7)\n"
+           "          ((not (and (fx>= w6 0) (fx= hd6 (fx+ q (fx+ c2 (fx+ 2048 130)))) (= z7 0) (= to6 130) (= tl6 16254))) 8)\n"
+           "          ((not (and (fx>= w7 0) (= z8a 1) (fx= hd7 0) (= z8b 0) (= tl7 0))) 9)\n"
+           "          (t 0))))\n"
+           "(def main () -> i64 !ffi\n"
+           "  (let ((rc (exercise 0 1 7 1))) (if (fx= rc 0) (exercise 2 3 5 0) rc)))\n")
+      (list (cat work "/uk_os.o")))))
+
+;; Production-linked unit test (`uk_alienweb.aln` + `uk_os.o`) verifying orphan secondary SPSC ring ownership,
+;; disjointness, load-balancing, fullness cap, and `should-halt-p` safety for asymmetric topologies (`5v3q`, `4v3q`):
+;; (1) `5v3q` (`nq=3, ncpu=5`): `io=0 -> ring 3`, `io=1 -> ring 4`, orphan `io=2 -> secondary rings {0, 1}` (disjoint
+;;     from primary rings `[3, 5)`), load-balancing `0 -> 1 -> -1` at dispatch cap 1 per ring.
+;; (2) `uaw/should-halt-p` suppresses halt for orphan `io=2` while either secondary ring `0` or `1` has unconsumed work,
+;;     and re-enables halt once all secondary ring jobs are acknowledged.
+;; (3) Non-orphan topologies (`3v1q` `io=0 -> {1, 2}`, `6v2q` `io=0 -> {2, 4}`, `io=1 -> {3, 5}`), non-SPSC (`4v4q -> -1`),
+;;     and out-of-range `io` (`-1`, `nq`) behave strictly as specified.
+(def- check-spsc-secondary-rings-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w7/spsc-secondary-rings-5v3q"
+    (host-unit-app work "spsc_sec_unit"
+      (cat "(import uk_alienweb :as uaw)\n"
+           "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c aos-pick \"aos_spsc_pick_worker\" ((s i64) (sl i64) (io i64) (nq i64) (ncpu i64)) -> i64)\n"
+           "(extern-c aos-spush \"aos_spsc_push\" ((s i64) (sl i64) (w i64) (pg i64) (cid i64) (gen i64) (dev i64)) -> i64)\n"
+           "(extern-c aos-sfin \"aos_spsc_finish\" ((s i64) (sl i64) (w i64) (seq i64) (blen i64)) -> i64)\n"
+           "(extern-c aos-sack \"aos_spsc_cons_ack\" ((s i64) (sl i64) (w i64)) -> i64)\n"
+           "(extern-c aos-spoll \"aos_spsc_poll_next\" ((s i64) (sl i64) (io i64) (nq i64) (nc i64)) -> i64)\n"
+           "(extern-c fmt-stats \"vmm_fmt_stats\" ((o i64) (ol i64) (sc i64) (scl i64) (cli i64) (cl i64) (m i64)\n"
+           "                                     (ml i64) (res i64) (rl i64) (lay i64) (ll i64) (ctr i64) (ctl i64)\n"
+           "                                     (hwm i64) (hg i64)) -> i64)\n"
+           "(def- has-sub ((s str) (sub str)) -> bool (fx>= (string-find s sub 0) 0))\n"
+           ";; Verify production vmm_fmt_stats accounts for 5v3q secondary rings 0..1 alongside primary rings 3..4\n"
+           ";; and deduplicates helpers_active per physical helper.\n"
+           "(def- check-vmm-spsc-stats () -> bool !ffi\n"
+           "  (let* ((o (c-calloc 1 32768)) (sc (c-calloc 1 392)) (cli (c-calloc 1 608))\n"
+           "         (qgpa 12582912) (ml (fx+ qgpa 25165824)) (m (c-calloc 1 ml))\n"
+           "         (res (c-calloc 1 1)) (lay (c-calloc 1 56)) (ctr (c-calloc 1 448))\n"
+           "         (_c (progn (ffi-write-u64 cli 24 5) (ffi-write-u64 cli 32 3)\n"
+           "                    (ffi-write-u64 cli 288 0) (ffi-write-u64 cli 352 1) (ffi-write-u64 cli 416 0)\n"
+           "                    (ffi-write-u64 cli 296 1) (ffi-write-u64 cli 360 2) (ffi-write-u64 cli 424 1)\n"
+           "                    (ffi-write-u64 cli 304 2) (ffi-write-u64 cli 368 3) (ffi-write-u64 cli 432 2)))\n"
+           "         (_l (progn (ffi-write-u64 lay 0 1) (ffi-write-u64 lay 24 qgpa)))\n"
+           "         ;; Primary ring 3: 1/1 completed+acked (rp=1, wp=1, rc=1); secondary ring 0: unacked (rp=1, wp=1, rc=0).\n"
+           "         (_r3 (progn (ffi-write-u64 m (fx+ 10489856 (fxshl 3 8)) 1)\n"
+           "                     (ffi-write-u64 m (fx+ (fx+ 10489856 (fxshl 3 8)) 64) 1)\n"
+           "                     (ffi-write-u64 m (fx+ (fx+ 10489856 (fxshl 3 8)) 128) 1)))\n"
+           "         (_r0 (progn (ffi-write-u64 m 10489856 1)\n"
+           "                     (ffi-write-u64 m (fx+ 10489856 64) 1)\n"
+           "                     (ffi-write-u64 m (fx+ 10489856 128) 0)))\n"
+           "         (n1 (fmt-stats o 32768 sc 392 cli 608 m ml res 1 lay 56 ctr 448 0 0))\n"
+           "         (t1 (if (fx> n1 0) (ffi-read-str o n1) \"\"))\n"
+           "         ;; Now helper 4 completes 1 job on secondary ring 1 only (primary ring 4 stays 0/0/0) -> helpers_active=2.\n"
+           "         (_r1 (progn (ffi-write-u64 m (fx+ 10489856 256) 1)\n"
+           "                     (ffi-write-u64 m (fx+ (fx+ 10489856 256) 64) 1)\n"
+           "                     (ffi-write-u64 m (fx+ (fx+ 10489856 256) 128) 1)))\n"
+           "         (n2 (fmt-stats o 32768 sc 392 cli 608 m ml res 1 lay 56 ctr 448 0 0))\n"
+           "         (t2 (if (fx> n2 0) (ffi-read-str o n2) \"\"))\n"
+           "         ;; Checked u64 addition: 4 * (2^62 - 1) succeeds cleanly; 4 * (2^62 + 1) overflows and returns -1.\n"
+           "         (_ok4 (progn (ffi-write-u64 m 10489856 4611686018427387903)\n"
+           "                      (ffi-write-u64 m (fx+ 10489856 256) 4611686018427387903)\n"
+           "                      (ffi-write-u64 m (fx+ 10489856 (fxshl 3 8)) 4611686018427387903)\n"
+           "                      (ffi-write-u64 m (fx+ 10489856 (fxshl 4 8)) 4611686018427387903)\n"
+           "                      (ffi-write-u64 m (fx+ 10489856 128) 0) (ffi-write-u64 m (fx+ (fx+ 10489856 256) 128) 0)\n"
+           "                      (ffi-write-u64 m (fx+ (fx+ 10489856 (fxshl 3 8)) 128) 0)\n"
+           "                      (ffi-write-u64 m (fx+ (fx+ 10489856 (fxshl 4 8)) 128) 0)))\n"
+           "         (n3 (fmt-stats o 32768 sc 392 cli 608 m ml res 1 lay 56 ctr 448 0 0))\n"
+           "         (t3 (if (fx> n3 0) (ffi-read-str o n3) \"\"))\n"
+           "         (_ov4 (progn (ffi-write-u64 m 10489856 4611686018427387905)\n"
+           "                      (ffi-write-u64 m (fx+ 10489856 256) 4611686018427387905)\n"
+           "                      (ffi-write-u64 m (fx+ 10489856 (fxshl 3 8)) 4611686018427387905)\n"
+           "                      (ffi-write-u64 m (fx+ 10489856 (fxshl 4 8)) 4611686018427387905)))\n"
+           "         (n4 (fmt-stats o 32768 sc 392 cli 608 m ml res 1 lay 56 ctr 448 0 0))\n"
+           "         ;; 6v2q (nh=4 >= nq=2): non-zero dummy values in rings 0..1 must NOT be counted alongside ring 2.\n"
+           "         (m6 (c-calloc 1 ml))\n"
+           "         (_c6 (progn (ffi-write-u64 cli 24 6) (ffi-write-u64 cli 32 2)\n"
+           "                     (ffi-write-u64 m6 10489856 99) (ffi-write-u64 m6 (fx+ 10489856 64) 99)\n"
+           "                     (ffi-write-u64 m6 (fx+ 10489856 128) 99) (ffi-write-u64 m6 (fx+ 10489856 256) 99)\n"
+           "                     (ffi-write-u64 m6 (fx+ (fx+ 10489856 256) 64) 99)\n"
+           "                     (ffi-write-u64 m6 (fx+ (fx+ 10489856 256) 128) 99)\n"
+           "                     (ffi-write-u64 m6 (fx+ 10489856 (fxshl 2 8)) 1)\n"
+           "                     (ffi-write-u64 m6 (fx+ (fx+ 10489856 (fxshl 2 8)) 64) 1)\n"
+           "                     (ffi-write-u64 m6 (fx+ (fx+ 10489856 (fxshl 2 8)) 128) 1)))\n"
+           "         (n5 (fmt-stats o 32768 sc 392 cli 608 m6 ml res 1 lay 56 ctr 448 0 0))\n"
+           "         (t5 (if (fx> n5 0) (ffi-read-str o n5) \"\")))\n"
+           "    (and (has-sub t1 \"UK_SPSC_STATS spsc_sub=2 spsc_done=1 helpers_active=1\\n\")\n"
+           "         (has-sub t2 \"UK_SPSC_STATS spsc_sub=3 spsc_done=2 helpers_active=2\\n\")\n"
+           "         (has-sub t3 \"UK_SPSC_STATS spsc_sub=18446744073709551612 spsc_done=0 helpers_active=2\\n\")\n"
+           "         (fx= n4 -1)\n"
+           "         (has-sub t5 \"UK_SPSC_STATS spsc_sub=1 spsc_done=1 helpers_active=1\\n\"))))\n"
+           ";; Fill all four physical slots per ring, then check every request and response at its exact address.\n"
+           "(def- slots ((s i64) (i i64)) -> bool !ffi\n"
+           "  (if (fx= i 32) (= (ffi-read-u64 s 12288) 0)\n"
+           "    (let* ((r (fxshr i 2)) (seq (fxand i 3)) (mo (fx+ 8192 (fxshl i 7)))\n"
+           "           (pg (fx+ 100 i)) (bl (fx+ 200 i)))\n"
+           "      (and (fx= (aos-spush s 2097152 r pg i 1 0) (fx+ seq 1))\n"
+           "           (fx= (aos-sfin s 2097152 r seq bl) (fx+ seq 1)) (slots s (fx+ i 1))\n"
+           "           (= (ffi-read-u64 s mo) pg) (= (ffi-read-u64 s (fx+ mo 64)) bl)))))\n"
+           "(def main () -> i64 !ffi\n"
+           "  (let* ((s (c-calloc 1 2097152))\n"
+           "         ;; 1. 5v3q primary vs secondary ring assignment and round-robin balancing on orphan io=2\n"
+           "         (p0 (aos-pick s 2097152 0 3 5))\n"
+           "         (p1 (aos-pick s 2097152 1 3 5))\n"
+           "         (o0 (aos-pick s 2097152 2 3 5))\n"
+           "         (_u0 (aos-spush s 2097152 o0 10 0 1 0))\n"
+           "         (o1 (aos-pick s 2097152 2 3 5))\n"
+           "         (_u1 (aos-spush s 2097152 o1 11 1 1 0))\n"
+           "         (o2 (aos-pick s 2097152 2 3 5))\n"
+           "         (_f0 (aos-sfin s 2097152 0 0 64))\n"
+           "         (still-full (aos-pick s 2097152 2 3 5))\n"
+           "         (hit (aos-spoll s 2097152 2 3 5))\n"
+           "         (miss (aos-spoll s 2097152 0 3 5))\n"
+           "         ;; Primary rings 3 and 4 remain completely untouched by orphan io=2 pushes\n"
+           "         (p0b (aos-pick s 2097152 0 3 5))\n"
+           "         (p1b (aos-pick s 2097152 1 3 5))\n"
+           "         ;; 2. should-halt-p suppresses halt on io=2 while secondary rings have inflight jobs\n"
+           "         (h-inf (uaw/should-halt-p t nil 0 t nil s 2097152 2 3 5))\n"
+           "         (_d0 (aos-sack s 2097152 0))\n"
+           "         (again (aos-pick s 2097152 2 3 5))\n"
+           "         (h-half (uaw/should-halt-p t nil 0 t nil s 2097152 2 3 5))\n"
+           "         (_f1 (aos-sfin s 2097152 1 0 64))\n"
+           "         (hit1 (aos-spoll s 2097152 2 3 5))\n"
+           "         (_d1 (aos-sack s 2097152 1))\n"
+           "         (h-done (uaw/should-halt-p t nil 0 t nil s 2097152 2 3 5))\n"
+           "         ;; 3. Non-orphan (3v1q, 6v2q), non-SPSC (4v4q), and OOB checks\n"
+           "         (s2 (c-calloc 1 2097152))\n"
+           "         (q31a (aos-pick s2 2097152 0 1 3))\n"
+           "         (_x1 (aos-spush s2 2097152 q31a 1 0 1 0))\n"
+           "         (q31b (aos-pick s2 2097152 0 1 3))\n"
+           "         (s3 (c-calloc 1 2097152))\n"
+           "         (q62a (aos-pick s3 2097152 0 2 6))\n"
+           "         (q62b (aos-pick s3 2097152 1 2 6))\n"
+           "         (q44 (aos-pick s3 2097152 0 4 4))\n"
+           "         (oob1 (aos-pick s3 2097152 -1 3 5))\n"
+           "         (oob2 (aos-pick s3 2097152 3 3 5)))\n"
+           "    (cond ((not (and (fx= p0 3) (fx= p1 4) (fx= p0b 3) (fx= p1b 4))) 1)\n"
+           "          ((not (and (fx= o0 0) (fx= o1 1) (fx= o2 -1) (fx= still-full -1) (fx= again 0))) 2)\n"
+           "          ((not (and (not h-inf) (not h-half) h-done)) 3)\n"
+           "          ((not (and (fx= q31a 1) (fx= q31b 2) (fx= q62a 2) (fx= q62b 3))) 4)\n"
+           "          ((not (and (fx= q44 -1) (fx= oob1 -1) (fx= oob2 -1))) 5)\n"
+           "          ((not (and (fx= hit 4194304) (fx= hit1 4194313) (fx= miss -1))) 6)\n"
+           "          ((not (and (fx= (aos-pick s3 2097152 2 3 4) -1) (fx= (aos-pick s3 2097152 0 1 9) -1))) 7)\n"
+           "          ((not (slots (c-calloc 1 2097152) 0)) 8)\n"
+           "          ((not (check-vmm-spsc-stats)) 9)\n"
+           "          (t 0))))\n")
+      (list (cat work "/uk_os.o") (cat work "/uk_vmm_leaves.o")))))
 
 ;; Production-linked unit test (`uk_alienweb.aln` + `uk_os.o`) verifying all Round 3 fairness & halt-safety fixes:
 ;; (1) 2,048 non-app RX completions on dev 0 never starve ready dev 1 in `aos_net_poll_any(start_dev=0)`.
@@ -1612,7 +1880,7 @@
        "  while [ $(grep -o 'UK_READY vcpu=[0-9]*' \"$PFX.$TAG\" 2>/dev/null | sort -u | wc -l) -lt \"$C\" ]; do "
        "    i=$((i+1)); [ $i -gt 400 ] && { kill $VP; echo NO_READY_$TAG; return 8; }; sleep 0.025; done; "
        "  LOADGEN_HOST=10.0.0.22 \"$LG\" \"$WL\" 18080 \"$CL\" \"$N\" > \"$PFX.$TAG.lg\" 2>&1 || R=1; "
-       "  kill $VP; wait $VP || R=1; "
+       "  sleep 0.1; kill $VP; wait $VP || R=1; "
        "  sed \"s/^/CFG_${TAG}_/\" \"$PFX.$TAG\"; sed \"s/^/LG_${TAG}_/\" \"$PFX.$TAG.lg\"; }; "
        "VMM=$1; ELF=$2; LG=$3; PFX=$4; "
        "run_cfg 1v3q 1 3 max w1 32 100 http; "
@@ -1975,7 +2243,7 @@
              (e (string-find padded " " b)))
         (sub padded b (if (< e 0) (len padded) e))))))
 
-;; Shell script for Wave 6 pure-Alien guest-RAM SPSC render-worker parity tests (`3v1q`, `6v2q`, and
+;; Shell script for guest-RAM SPSC render-worker parity tests (`3v1q`, `5v3q`, `6v2q`, `7v1q`, and
 ;; `3v1q --mode halt` sequential latency): compares unordered and order-bound W4 checksums against Linux
 ;; `bench_web_alien` and verifies zero 2 ms halt-sleep stalls under sequential `3v1q --mode halt` requests.
 (def- aw-spsc-script () -> str
@@ -1988,6 +2256,8 @@
        "LOADGEN_HOST=127.0.0.1 \"$LG\" w4 18081 8 60 > \"$PFX.lin3.lg\" 2>&1 || R=1; "
        "LOADGEN_HOST=127.0.0.1 \"$LG\" w4 18081 16 60 > \"$PFX.lin6.lg\" 2>&1 || R=1; "
        "LOADGEN_HOST=127.0.0.1 \"$LG\" w4 18081 1 30 > \"$PFX.lin3h.lg\" 2>&1 || R=1; "
+       "curl -fsS --http1.1 -o /dev/null -o \"$PFX.linbig\" http://127.0.0.1:18081/table/1 http://127.0.0.1:18081/table/100000000 || R=1; "
+       "echo \"BIG_lin bytes=$(wc -c < \"$PFX.linbig\" | tr -d ' ') sha=$(sha256sum \"$PFX.linbig\" | awk '{print $1}')\"; "
        "kill $LP 2>/dev/null; wait $LP 2>/dev/null || true; "
        "sed 's/^/LG_lin3_/' \"$PFX.lin3.lg\"; sed 's/^/LG_lin6_/' \"$PFX.lin6.lg\"; "
        "sed 's/^/LG_lin3h_/' \"$PFX.lin3h.lg\"; "
@@ -1998,10 +2268,16 @@
        "  while [ $(grep -o 'UK_READY vcpu=[0-9]*' \"$PFX.$TAG\" 2>/dev/null | sort -u | wc -l) -lt \"$C\" ]; do "
        "    i=$((i+1)); [ $i -gt 400 ] && { kill $VP; echo NO_READY_$TAG; R=1; return; }; sleep 0.025; done; "
        "  LOADGEN_HOST=10.0.0.22 \"$LG\" w4 18080 \"$CL\" \"$N\" > \"$PFX.$TAG.lg\" 2>&1 || R=1; "
-       "  kill $VP; wait $VP || R=1; "
+       "  curl -fsS --http1.1 -o /dev/null -o \"$PFX.$TAG.big\" http://10.0.0.22:18080/table/1 http://10.0.0.22:18080/table/100000000 || R=1; "
+       "  echo \"BIG_${TAG} bytes=$(wc -c < \"$PFX.$TAG.big\" | tr -d ' ') sha=$(sha256sum \"$PFX.$TAG.big\" | awk '{print $1}')\"; "
+       ;; Allow two 50 ms credit-report ticks after the last client closes, outside the timed workload.
+       ;; Killing the VMM immediately can snapshot an I/O vCPU before it consumes the final FINs.
+       "  sleep 0.1; kill $VP; wait $VP || R=1; "
        "  sed \"s/^/SPSC_${TAG}_/\" \"$PFX.$TAG\"; sed \"s/^/LG_${TAG}_/\" \"$PFX.$TAG.lg\"; }; "
        "run_spsc 3v1q 3 1 poll 8 60; "
+       "run_spsc 5v3q 5 3 poll 16 60; "
        "run_spsc 6v2q 6 2 poll 16 60; "
+       "run_spsc 7v1q 7 1 poll 16 60; "
        "run_spsc 3v1qh 3 1 halt 1 30; "
        "exit $R"))
 
@@ -2094,28 +2370,42 @@
          (c-rf (if (null ref) "" (field-str (car ref) "checksum")))
          (o-rf (if (null ref) "" (field-str (car ref) "ordered_checksum")))
          (p50 (if (null lg) -1 (field-us-int (car lg) "p50_us")))
-         (lat-ok (or (<= max-p50-us 0) (and (>= p50 0) (< p50 max-p50-us)))))
+         (lat-ok (or (<= max-p50-us 0) (and (>= p50 0) (< p50 max-p50-us))))
+         (bg (filter-s ls (cat "BIG_" tag " ") "bytes="))
+         (br (filter-s ls "BIG_lin " "bytes="))
+         (bg-b (if (null bg) -1 (field-int (car bg) "bytes")))
+         (br-b (if (null br) -1 (field-int (car br) "bytes")))
+         (bg-s (if (null bg) "" (field-str (car bg) "sha")))
+         (br-s (if (null br) "" (field-str (car br) "sha"))))
     (check name
            (and (= (length rdy) ncpu) (exact-vcpu-set-p rdy 0 ncpu) (no-neg-field-p rdy) (helpers-zero-boot-p rdy nq)
                 (boot-lines-valid-p bt ncpu nq)
                 (dev-ids-p st 0 nq) (vcpu-ids-p hp 0 ncpu)
                 (= (length sp) 1) (> s-sub 0) (= s-done s-sub) (>= s-act 1)
-                (> (len c-uk) 0) (equal c-uk c-rf) (equal o-uk o-rf) lat-ok
+                (> (len c-uk) 0) (> (len o-uk) 0) (equal c-uk c-rf) (equal o-uk o-rf) lat-ok
+                (> bg-b 16128) (= bg-b br-b) (> (len bg-s) 0) (equal bg-s br-s)
                 (= (stat-sum st "retx" 0) 0) (= (stat-sum st "http_bad" 0) 0)
-                (= (stat-sum st "drop_csum" 0) 0) (= (stat-sum st "rst_tx" 0) 0)
-                (= (stat-sum st "tx_full" 0) 0) (= (stat-sum hp "cred_final" 0) 0)
+                (= (stat-sum st "drop_csum" 0) 0) (= (stat-sum st "drop_ip" 0) 0) (= (stat-sum st "drop_tcp" 0) 0)
+                (= (stat-sum st "rst_tx" 0) 0) (= (stat-sum st "tx_full" 0) 0) (= (stat-sum hp "cred_final" 0) 0)
                 (>= (stat-sum st "http" 0) min-http))
            (cat "rdy=" (str (length rdy)) "/" (str ncpu) " devs=" (str (length st)) "/" (str nq)
                 " spsc=" (str s-sub) "/" (str s-done) " act=" (str s-act) " p50_us=" (str p50)
                 " csum=" c-uk "/" c-rf " ocsum=" o-uk "/" o-rf
+                " big=" (str bg-b) "/" (str br-b) " bsha=" bg-s "/" br-s
                 " retx=" (str (stat-sum st "retx" 0)) " bad=" (str (stat-sum st "http_bad" 0))
-                " http=" (str (stat-sum st "http" 0))))))
+                " http=" (str (stat-sum st "http" 0))
+                " drops=" (str (stat-sum st "drop_csum" 0)) "/" (str (stat-sum st "drop_ip" 0)) "/"
+                (str (stat-sum st "drop_tcp" 0))
+                " rst=" (str (stat-sum st "rst_tx" 0)) " full=" (str (stat-sum st "tx_full" 0))
+                " cred=" (str (stat-sum hp "cred_final" 0))))))
 
-;; Validates all three Wave 6 SPSC live KVM W4 tests (`3v1q`, `6v2q`, and `3v1q --mode halt` latency).
+;; Validate all four poll topologies and 3v1q halt latency.
 (def- check-w6-spsc ((r any)) -> bool !io
   (let ((ls (s/split-lines (cat (at r 2) (at r 3)))))
     (and (spsc-ok "w6/spsc-3v1q-w4" ls "3v1q" 3 1 "lin3" 480 0)
+         (spsc-ok "w6/spsc-5v3q-w4" ls "5v3q" 5 3 "lin6" 960 0)
          (spsc-ok "w6/spsc-6v2q-w4" ls "6v2q" 6 2 "lin6" 960 0)
+         (spsc-ok "w7/spsc-7v1q-w4" ls "7v1q" 7 1 "lin6" 960 0)
          (spsc-ok "w6/spsc-3v1q-halt-w4-latency" ls "3v1qh" 3 1 "lin3h" 30 1000)
          (check "w6/spsc-suite-rc" (= (at r 1) 0) (cat "rc=" (str (at r 1)) " " (at r 3))))))
 
