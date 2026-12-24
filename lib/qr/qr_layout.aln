@@ -4,7 +4,7 @@
           QrLayout qrlayout-size qrlayout-bits qrlayout-total qrlayout-data qrlayout-blocks qrlayout-ecc
           qrlayout-short qrlayout-small qr-layout qr-block-data qr-data-slot qr-ecc-slot
           qr-level-index qr-format-word qr-version-word qr-format-index qr-version-index qr-bit
-          qr-template qr-route qr-count-width qr-alphabet)
+          qr-template qr-base-matrix qr-route qr-count-width qr-alphabet)
   (import result :as res)
 
   ;; Bounds the input matrix, render raster, and serialized byte output independently.
@@ -140,77 +140,93 @@
     (let ((x (fx+ (fx- n 11) (fxmod i 3))) (y (fx/ i 3)))
       (if (fx= copy 0) (fx+ (fx* y n) x) (fx+ (fx* x n) y))))
 
-  ;; Places the alternating horizontal and vertical light/dark timing lanes with zero per-step multiply.
-  (def- timing-go ((out !u8-vec) (n i64) (hp i64) (vp i64) (end i64) (c i64)) -> !u8-vec
+  ;; Places the alternating horizontal and vertical timing lanes (tag=2 writes 2/3; tag=0 writes only dark 1s).
+  (def- timing-go ((out !u8-vec) (n i64) (hp i64) (vp i64) (end i64) (c i64) (step i64)) -> !u8-vec
     (if (fx>= hp end) out
-      (timing-go (u8-vec-set (u8-vec-set out hp c) vp c) n (fx+ hp 1) (fx+ vp n) end (fxxor c 1))))
+      (timing-go (u8-vec-set (u8-vec-set out hp c) vp c) n (fx+ hp step) (fx+ vp (fx* n step))
+        end (if (fx= step 1) (fxxor c 1) c) step)))
 
-  ;; Places the alternating horizontal and vertical light/dark timing lanes (out param 0 for PWF).
-  (def- timing ((out !u8-vec) (n i64) (i i64)) -> !u8-vec
-    (let ((h0 (fx* 6 n)))
-      (timing-go out n (fx+ h0 i) (fx+ (fx* i n) 6) (fx+ h0 n) (fx- 3 (fxand i 1)))))
+  ;; Stamps one 7x8 finder core in 7 u64 stores (shared by tagged template and untagged base matrix).
+  (def- stamp-finder7! ((out !u8-vec) (p0 i64) (n i64) (r0 i64) (r1 i64) (r2 i64)) -> !u8-vec
+    (let* ((p1 (fx+ p0 n)) (p2 (fx+ p1 n)) (p3 (fx+ p2 n))
+           (p4 (fx+ p3 n)) (p5 (fx+ p4 n)) (p6 (fx+ p5 n))
+           ((o1 !u8-vec) (u8-vec-set-u64 out p0 r0))
+           ((o2 !u8-vec) (u8-vec-set-u64 o1 p1 r1))
+           ((o3 !u8-vec) (u8-vec-set-u64 o2 p2 r2))
+           ((o4 !u8-vec) (u8-vec-set-u64 o3 p3 r2))
+           ((o5 !u8-vec) (u8-vec-set-u64 o4 p4 r2))
+           ((o6 !u8-vec) (u8-vec-set-u64 o5 p5 r1)))
+      (u8-vec-set-u64 o6 p6 r0)))
 
-  ;; Computes the Chebyshev-radius rings shared by square finder and alignment footprints.
-  (def- stamp-color ((x i64) (y i64) (r i64)) -> i64
-    (let* ((u (if (fx< x 0) (fx- 0 x) x)) (v (if (fx< y 0) (fx- 0 y) y)) (d (if (fx> u v) u v)))
-      (if (if (fx= r 4) (or (fx= d 2) (fx= d 4)) (fx= d 1)) 2 3)))
-
-  ;; Stamps clipped concentric squares; finder radius four includes the white separator (out param 0 for PWF).
-  (def- stamp ((out !u8-vec) (n i64) (cx i64) (cy i64) (r i64) (x i64) (y i64)) -> !u8-vec
-    (cond
-      ((fx> y r) out)
-      ((fx> x r) (stamp out n cx cy r (fx- 0 r) (fx+ y 1)))
-      (t (let ((a (fx+ cx x)) (b (fx+ cy y)))
-           (stamp (if (and (fx>= a 0) (fx< a n) (fx>= b 0) (fx< b n))
-                    (u8-vec-set out (fx+ (fx* b n) a) (stamp-color x y r)) out)
-             n cx cy r (fx+ x 1) y)))))
+  ;; Stamps all three 8x8 corner finder+separator blocks with shared tag offset (tag=2 template, tag=0 base).
+  (def- stamp-finders! ((out !u8-vec) (n i64) (tag i64)) -> !u8-vec
+    (let* ((tw (fx* tag 72340172838076673)) (bl0 (fx* (fx- n 7) n)) (tr0 (fx- n 8))
+           (c0 282578800148737) (c1 281474976710657) (c2 281479288520705)
+           (r0l (fx+ c0 tw)) (r1l (fx+ c1 tw)) (r2l (fx+ c2 tw))
+           ((o1 !u8-vec) (stamp-finder7! out 0 n r0l r1l r2l))
+           ((o2 !u8-vec) (stamp-finder7! o1 tr0 n (fx+ (fxshl c0 8) tw) (fx+ (fxshl c1 8) tw) (fx+ (fxshl c2 8) tw)))
+           ((o3 !u8-vec) (stamp-finder7! o2 bl0 n r0l r1l r2l)))
+      (if (fx= tag 0) o3
+        (let* (((o4 !u8-vec) (u8-vec-set-u64 o3 (fx* 7 n) tw))
+               ((o5 !u8-vec) (u8-vec-set-u64 o4 (fx+ (fx* 7 n) tr0) tw)))
+          (u8-vec-set-u64 o5 (fx* (fx- n 8) n) tw)))))
 
   ;; Stamps an interior 5x5 alignment square in 10 stores (5 u32 + 5 u8) with zero inner loop or clipping.
-  (def- stamp-align5! ((out !u8-vec) (n i64) (cx i64) (cy i64)) -> !u8-vec
-    (let* ((r0 (fx+ (fx* (fx- cy 2) n) (fx- cx 2))) (r1 (fx+ r0 n))
+  (def- stamp-align5! ((out !u8-vec) (n i64) (cx i64) (cy i64) (tag i64)) -> !u8-vec
+    (let* ((tw (fx* tag 16843009)) (dk (fx+ 1 tag))
+           (a0 (fx+ 16843009 tw)) (a1 (fx+ 1 tw)) (a2 (fx+ 65537 tw))
+           (r0 (fx+ (fx* (fx- cy 2) n) (fx- cx 2))) (r1 (fx+ r0 n))
            (r2 (fx+ r1 n)) (r3 (fx+ r2 n)) (r4 (fx+ r3 n))
-           ((o1 !u8-vec) (u8-vec-set (u8-vec-set-u32 out r0 50529027) (fx+ r0 4) 3))
-           ((o2 !u8-vec) (u8-vec-set (u8-vec-set-u32 o1 r1 33686019) (fx+ r1 4) 3))
-           ((o3 !u8-vec) (u8-vec-set (u8-vec-set-u32 o2 r2 33751555) (fx+ r2 4) 3))
-           ((o4 !u8-vec) (u8-vec-set (u8-vec-set-u32 o3 r3 33686019) (fx+ r3 4) 3)))
-      (u8-vec-set (u8-vec-set-u32 o4 r4 50529027) (fx+ r4 4) 3)))
+           ((o1 !u8-vec) (u8-vec-set (u8-vec-set-u32 out r0 a0) (fx+ r0 4) dk))
+           ((o2 !u8-vec) (u8-vec-set (u8-vec-set-u32 o1 r1 a1) (fx+ r1 4) dk))
+           ((o3 !u8-vec) (u8-vec-set (u8-vec-set-u32 o2 r2 a2) (fx+ r2 4) dk))
+           ((o4 !u8-vec) (u8-vec-set (u8-vec-set-u32 o3 r3 a1) (fx+ r3 4) dk)))
+      (u8-vec-set (u8-vec-set-u32 o4 r4 a0) (fx+ r4 4) dk)))
 
   ;; Alignment centers are spaced back from the last center; the first center is fixed at six.
   (def- center ((n i64) (count i64) (step i64) (i i64)) -> i64
     (if (fx= i 0) 6 (fx- (fx- n 7) (fx* (fx- (fx- count 1) i) step))))
 
   ;; Draws the Cartesian grid of alignment centers except at the three finder corners (out param 0 for PWF).
-  (def- align ((out !u8-vec) (n i64) (a i64) (step i64) (x i64) (y i64)) -> !u8-vec
+  (def- align ((out !u8-vec) (n i64) (a i64) (step i64) (x i64) (y i64) (tag i64)) -> !u8-vec
     (cond
       ((fx= y a) out)
-      ((fx= x a) (align out n a step 0 (fx+ y 1)))
+      ((fx= x a) (align out n a step 0 (fx+ y 1) tag))
       ((or (and (fx= x 0) (or (fx= y 0) (fx= y (fx- a 1)))) (and (fx= x (fx- a 1)) (fx= y 0)))
-       (align out n a step (fx+ x 1) y))
-      (t (align (stamp-align5! out n (center n a step x) (center n a step y)) n a step (fx+ x 1) y))))
+       (align out n a step (fx+ x 1) y tag))
+      (t (align (stamp-align5! out n (center n a step x) (center n a step y) tag) n a step (fx+ x 1) y tag))))
 
-  ;; Reserves format modules and stamps both copies of the version information (out param 0 for PWF).
-  (def- metadata ((out !u8-vec) (n i64) (v i64) (version i64) (i i64)) -> u8-vec
+  ;; Stamps format (when tag=2), version info (v>=7), and dark module with shared tag offset.
+  (def- metadata ((out !u8-vec) (n i64) (v i64) (version i64) (i i64) (tag i64)) -> !u8-vec
     (cond
       ((fx< i 15)
        (metadata (u8-vec-set (u8-vec-set out (qr-format-index n 0 i) 2) (qr-format-index n 1 i) 2)
-         n v version (fx+ i 1)))
+         n v version (fx+ i 1) tag))
       ((and (fx>= v 7) (fx< i 33))
-       (let* ((j (fx- i 15)) (b (fx+ 2 (qr-bit version j))))
-         (metadata (u8-vec-set (u8-vec-set out (qr-version-index n 0 j) b) (qr-version-index n 1 j) b)
-           n v version (fx+ i 1))))
-      (t (u8-vec-set out (fx+ (fx* (fx- n 8) n) 8) 3))))
+       (let* ((j (fx- i 15)) (b (fx+ tag (qr-bit version j))))
+         (metadata (if (fx= b 0) out
+                     (u8-vec-set (u8-vec-set out (qr-version-index n 0 j) b) (qr-version-index n 1 j) b))
+           n v version (fx+ i 1) tag)))
+      (t (u8-vec-set out (fx+ (fx* (fx- n 8) n) 8) (fx+ 1 tag)))))
 
-  ;; Builds the reserved-module template: 0 writable, 2 fixed light, 3 fixed dark (empty on invalid v or n).
-  (def qr-template ((v i64) (n i64)) -> u8-vec
+  ;; Builds fixed QR patterns into a fresh !u8-vec (tag=2 reserved template, tag=0 direct 0/1 base matrix).
+  (def- fixed-matrix ((v i64) (n i64) (tag i64)) -> !u8-vec
     (if (or (fx< v 1) (fx> v 40) (not (fx= n (fx+ (fx* v 4) 17))))
       (u8-vec-make 0 0)
       (let* ((a (fx+ (fx/ v 7) 2))
              (step (if (fx= v 32) 26 (fx* 2 (fx/ (fx+ (fx* v 4) (fx+ (fx* a 2) 1)) (fx- (fx* a 2) 2)))))
-             ((s0 !u8-vec) (timing (u8-vec-make (fx* n n) 0) n 0))
-             ((s1 !u8-vec) (stamp s0 n 3 3 4 -4 -4))
-             ((s2 !u8-vec) (stamp s1 n (fx- n 4) 3 4 -4 -4))
-             ((s3 !u8-vec) (stamp s2 n 3 (fx- n 4) 4 -4 -4)))
-        (metadata (if (fx= v 1) s3 (align s3 n a step 0 0)) n v (qr-version-word v) 0))))
+             (h0 (fx* 6 n))
+             ((s0 !u8-vec) (timing-go (u8-vec-make (fx* n n) 0) n h0 6 (fx+ h0 n)
+                             (fx+ 1 tag) (if (fx= tag 0) 2 1)))
+             ((s1 !u8-vec) (stamp-finders! s0 n tag)))
+        (metadata (if (fx= v 1) s1 (align s1 n a step 0 0 tag)) n v (qr-version-word v)
+          (if (fx= tag 0) 15 0) tag))))
+
+  ;; Builds the reserved-module template: 0 writable, 2 fixed light, 3 fixed dark (empty on invalid v or n).
+  (def qr-template ((v i64) (n i64)) -> u8-vec (fixed-matrix v n 2))
+
+  ;; Builds a direct untagged 0/1 output matrix with all fixed patterns stamped (no shade pass or template copy).
+  (def qr-base-matrix ((v i64) (n i64)) -> !u8-vec (fixed-matrix v n 0))
 
   ;; Traverses all two-column serpentine strips in one strictly self-tail-recursive loop (O(1) stack on Wasm32).
   ;; nr packs n | (right << 9) | (up << 18) so route-strip stays within 7 GPRs with out at param 0 for PWF.

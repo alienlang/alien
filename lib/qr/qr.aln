@@ -95,10 +95,13 @@
   (def- raw-bytes ((s str) (i i64) (p i64) (o !u8-vec)) -> !u8-vec
     (if (fx= i (len s)) o (raw-bytes s (fx+ i 1) (fx+ p 8) (emit o p (byte s i) 8))))
 
-  ;; Fills remaining byte-aligned capacity with the alternating standard pad bytes.
+  ;; Fills remaining byte-aligned capacity with alternating 0xEC/0x11 pad bytes using 4B u32 SWAR writes.
+  ;; Always entered with b = 236 (0xEC), so every 4-byte step writes 0x11EC11EC and preserves b = 236.
   (def- pad ((o !u8-vec) (p i64) (b i64) (n i64)) -> str
-    (if (fx>= p n) (bytes-from-tvec o 0 n)
-      (pad (u8-vec-set o p b) (fx+ p 1) (fxxor b 253) n)))
+    (cond
+      ((and (fx= b 236) (fx<= (fx+ p 4) n)) (pad (u8-vec-set-u32 o p 300683756) (fx+ p 4) 236 n))
+      ((fx>= p n) (bytes-from-tvec o 0 n))
+      (t (pad (u8-vec-set o p b) (fx+ p 1) (fxxor b 253) n))))
 
   ;; Writes the header, body, at most four zero terminator bits, and the data padding.
   (def- data-stream ((s str) (mode i64) (v i64) (n i64)) -> str
@@ -145,15 +148,15 @@
           (place out w route (fx+ i 1) end n)
           (place (u8-vec-set out (i32-vec-ref route i) 1) w route (fx+ i 1) end n)))))
 
-  ;; Builds the final matrix from the selected (or explicitly forced) mask (fused serpentine fast path when forced >= 0).
+  ;; Builds the final matrix from the selected (or explicitly forced) mask (single-buffer direct fast path when forced >= 0).
   (def- matrix ((w str) (layout q/QrLayout) (v i64) (mode sym) (e i64) (opts QrOptions)) -> QrCode
-    (let* ((n (q/qrlayout-size layout)) (count (fx* n n)) (template (q/qr-template v n))
-           (forced (qroptions-mask opts))
-           ((base0 !u8-vec) (shade (u8-vec-make count 0) template 0 count)))
+    (let ((n (q/qrlayout-size layout)) (forced (qroptions-mask opts)))
       (if (fx>= forced 0)
         (make-qrcode v n (qroptions-level opts) mode forced
-          (mask/qr-place-masked base0 template w n e forced (q/qrlayout-bits layout)))
-        (let* ((route (q/qr-route layout template))
+          (mask/qr-place-masked-v (q/qr-base-matrix v n) w v n e forced (q/qrlayout-bits layout)))
+        (let* ((count (fx* n n)) (template (q/qr-template v n))
+               ((base0 !u8-vec) (shade (u8-vec-make count 0) template 0 count))
+               (route (q/qr-route layout template))
                (base (place base0 w route 0 (fxshl (len w) 3) count))
                (best (mask/qr-best-mask base n e route)))
           (make-qrcode v n (qroptions-level opts) mode (mask/qrmask-number best) (mask/qrmask-modules best))))))

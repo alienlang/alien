@@ -16,15 +16,9 @@
           ((2) (fx- (fx- (fx* n n) 1) p))
           (else (fx+ (fx* (fx- far x) n) y)))))))
 
-  ;; Exposes the unrotated coordinate view without allocating a rotated copy.
-  (def- module-at ((m u8-vec) (n i64) (rot i64) (p i64)) -> i64
-    (if (fx= rot 0) (u8-vec-ref m p)
-      (module-at-inv m n (fx+ (fx/ 67108864 n) 1) rot p)))
-
-  ;; Finder cores are three concentric dark/light/dark rectangles.
+  ;; Finder cores are three concentric dark/light/dark rectangles (49-bit constant mask).
   (def- finder-bit ((x i64) (y i64)) -> i64
-    (if (or (fx= x 0) (fx= x 6) (fx= y 0) (fx= y 6)
-            (and (fx>= x 2) (fx<= x 4) (fx>= y 2) (fx<= y 4))) 1 0))
+    (fxand (fxshr 560810450968831 (fx+ (fx* y 7) x)) 1))
 
   ;; Scores finder mismatches with division-free (x, y) loops, leaving margin for damaged finder patterns.
   (def- finder-distance-xy ((m u8-vec) (n i64) (inv i64) (rot i64) (p i64) (x i64) (y i64) (diff i64)) -> i64
@@ -41,56 +35,52 @@
            (fx<= (finder-distance-xy m n inv rot far 0 0 0) 10)
            (fx<= (finder-distance-xy m n inv rot (fx* far n) 0 0 0) 10))))
 
-  ;; Reads one metadata copy in polynomial-bit order from the oriented input.
-  (def- metadata ((m u8-vec) (n i64) (rot i64) (copy i64) (i i64) (ver bool) (w i64)) -> i64
+  ;; Reads one metadata copy in polynomial-bit order from the oriented input (reuses precomputed inv).
+  (def- metadata ((m u8-vec) (n i64) (inv i64) (rot i64) (copy i64) (i i64) (ver bool) (w i64)) -> i64
     (if (fx< i 0) w
       (let ((p (if ver (q/qr-version-index n copy i) (q/qr-format-index n copy i))))
-        (metadata m n rot copy (fx- i 1) ver (fxxor (fxshl w 1) (module-at m n rot p))))))
+        (metadata m n inv rot copy (fx- i 1) ver (fxxor (fxshl w 1) (module-at-inv m n inv rot p))))))
 
-  ;; Counts differing bits, using four as a sentinel outside the correction radius.
-  (def- distance ((x i64) (count i64)) -> i64
-    (if (or (fx= x 0) (fx= count 4)) count (distance (fxand x (fx- x 1)) (fx+ count 1))))
-
-  ;; Packs the unique in-radius match as distance * 32 + format; 128 means no match.
+  ;; Packs the unique in-radius match as distance * 32 + format; 128 means no match (hardware i64-popcnt).
   (def- format-match ((w i64) (i i64)) -> i64
     (if (fx= i 32) 128
-      (let ((d (distance (fxxor w (q/qr-format-word (fxshr i 3) (fxand i 7))) 0)))
+      (let ((d (i64-popcnt (fxxor w (q/qr-format-word (fxshr i 3) (fxand i 7))))))
         (if (fx< d 4) (fx+ (fxshl d 5) i) (format-match w (fx+ i 1))))))
 
   ;; The side length pins the expected version. Either redundant copy may certify it.
   (def- version-ok? ((m u8-vec) (n i64) (rot i64) (v i64)) -> bool
     (or (fx< v 7)
-        (let ((expected (q/qr-version-word v)))
-          (or (fx< (distance (fxxor expected (metadata m n rot 0 17 t 0)) 0) 4)
-              (fx< (distance (fxxor expected (metadata m n rot 1 17 t 0)) 0) 4)))))
+        (let ((expected (q/qr-version-word v)) (inv (fx+ (fx/ 67108864 n) 1)))
+          (or (fx< (i64-popcnt (fxxor expected (metadata m n inv rot 0 17 t 0))) 4)
+              (fx< (i64-popcnt (fxxor expected (metadata m n inv rot 1 17 t 0))) 4)))))
 
-  ;; Strided zero-multiply byte copy from interleaved wire stream s[slot + k*step] into out[i .. end).
-  (def- gather-stride ((out !u8-vec) (s str) (slot i64) (step i64) (i i64) (end i64)) -> !u8-vec
+  ;; Strided zero-multiply byte copy from interleaved wire stream s[slot + k*step] into !strbuf.
+  (def- gather-stride ((out !strbuf) (s str) (slot i64) (step i64) (i i64) (end i64)) -> !strbuf
     (if (fx>= i end) out
-      (gather-stride (u8-vec-set out i (byte s slot)) s (fx+ slot step) step (fx+ i 1) end)))
+      (gather-stride (strbuf-push-byte! out (byte s slot)) s (fx+ slot step) step (fx+ i 1) end)))
 
-  ;; Gathers one complete systematic block using zero-multiply strided loops (out param 0 for PWF).
-  (def- gather ((out !u8-vec) (lay q/QrLayout) (s str) (b i64) (d i64) (n i64)) -> str
+  ;; Gathers one complete systematic block directly into a zero-copy !strbuf (no u8-vec + bytes-from-tvec double alloc).
+  (def- gather ((lay q/QrLayout) (s str) (b i64) (d i64) (n i64)) -> str
     (let* ((nb (q/qrlayout-blocks lay)) (sh (q/qrlayout-short lay))
-           ((o1 !u8-vec) (gather-stride out s b nb 0 sh))
-           ((o2 !u8-vec) (if (fx> d sh)
-                           (u8-vec-set o1 sh (byte s (fx+ (fx* sh nb) (fx- b (q/qrlayout-small lay))))) o1))
-           ((o3 !u8-vec) (gather-stride o2 s (fx+ (q/qrlayout-data lay) b) nb d n)))
-      (bytes-from-tvec o3 0 n)))
+           ((o1 !strbuf) (gather-stride (strbuf-new n) s b nb 0 sh))
+           ((o2 !strbuf) (if (fx> d sh)
+                           (strbuf-push-byte! o1 (byte s (fx+ (fx* sh nb) (fx- b (q/qrlayout-small lay))))) o1)))
+      (strbuf-to-str (gather-stride o2 s (fx+ (q/qrlayout-data lay) b) nb d n))))
 
   ;; Decodes each block and concatenates its corrected data in original order.
-  (def- blocks ((lay q/QrLayout) (codec rs/RsCodec) (s str) (b i64) (o !strbuf) (erasures i64-vec)) -> (res/Result str str)
+  (def- blocks ((lay q/QrLayout) (codec rs/RsCodec) (s str) (b i64)
+                (o !strbuf) (erasures i64-vec)) -> (res/Result str str)
     (if (fx= b (q/qrlayout-blocks lay)) (res/Ok (strbuf-to-str o))
       (let* ((d (q/qr-block-data lay b)) (n (fx+ d (q/qrlayout-ecc lay)))
-             (w (gather (u8-vec-make n 0) lay s b d n)))
+             (w (gather lay s b d n)))
         (match (rs/rs-decode-with codec w erasures)
           ((res/Err e) (res/Err e))
           ((res/Ok data) (blocks lay codec s (fx+ b 1) (strbuf-push-str! o data) erasures))))))
 
-  ;; Separates metadata recovery from the bounded layout and codeword allocations (fused serpentine wire read, lean RS codec).
+  ;; Separates metadata recovery from bounded layout and codeword allocations (zero-template analytic rot=0 read).
   (def- read-symbol ((m u8-vec) (n i64) (rot i64) (v i64) (fmt i64) (budget i64)) -> (res/Result str str)
     (let* ((lay (q/qr-layout v (fxshr fmt 3)))
-           (s (mask/qr-read-wire (q/qr-template v n) m n (fxand fmt 7) rot (q/qrlayout-total lay))))
+           (s (mask/qr-read-wire-v v m n (fxand fmt 7) rot (q/qrlayout-total lay))))
       (match (rs/rs-qr-codec (q/qrlayout-ecc lay) (q/qrlayout-blocks lay))
         ((res/Err e) (res/Err e))
         ((res/Ok codec)
@@ -110,7 +100,9 @@
 
   ;; Ranks candidates by their BCH distance, using copy zero first on a tie.
   (def- read-formats ((m u8-vec) (n i64) (rot i64) (v i64) (budget i64)) -> (res/Result str str)
-    (let ((a (format-match (metadata m n rot 0 14 nil 0) 0)) (b (format-match (metadata m n rot 1 14 nil 0) 0)))
+    (let* ((inv (fx+ (fx/ 67108864 n) 1))
+           (a (format-match (metadata m n inv rot 0 14 nil 0) 0))
+           (b (format-match (metadata m n inv rot 1 14 nil 0) 0)))
       (if (fx<= (fxshr a 5) (fxshr b 5)) (read-candidates m n rot v budget a b)
         (read-candidates m n rot v budget b a))))
 
@@ -124,15 +116,11 @@
            ((res/Ok value) (res/Ok value))
            ((res/Err e) (orientations m n (fx+ r 1) v budget e))))))
 
-  ;; Validates all caller-owned module bytes (16B/4B SWAR u32 word check) before applying arithmetic to them.
+  ;; Validates all caller-owned module bytes (SIMD16 eq-mask fast path) before applying arithmetic to them.
   (def- binary? ((m u8-vec) (p i64) (n i64)) -> bool
     (cond
       ((fx<= (fx+ p 16) n)
-       (let ((u (fxor (fxor (u8-vec-u32-at m p) (u8-vec-u32-at m (fx+ p 4)))
-                      (fxor (u8-vec-u32-at m (fx+ p 8)) (u8-vec-u32-at m (fx+ p 12))))))
-         (and (fx= (fxand u 4278124286) 0) (binary? m (fx+ p 16) n))))
-      ((fx<= (fx+ p 4) n)
-       (and (fx= (fxand (u8-vec-u32-at m p) 4278124286) 0) (binary? m (fx+ p 4) n)))
+       (and (fx= (fxor (u8-vec-eq16-mask m p 0) (u8-vec-eq16-mask m p 1)) 65535) (binary? m (fx+ p 16) n)))
       ((fx= p n) t)
       (t (and (fx<= (u8-vec-ref m p) 1) (binary? m (fx+ p 1) n)))))
 

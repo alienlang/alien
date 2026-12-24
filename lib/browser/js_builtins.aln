@@ -413,9 +413,11 @@
   ;; Closed safe HTML attribute allowlist for mediated DOM setAttribute.
   (def dom-attr-allowed? ((k str)) -> bool
     (lim/tbl-has? ";id;class;title;alt;aria-label;role;data-value;placeholder;" (bytes-ascii-downcase k)))
+  ;; Internal bounds-checked token lookup avoiding exported entry guards on intra-module JS parser calls.
+  (def- tok-at-i ((toks (vec JTok)) (i i64)) -> JTok
+    (if (and (fx>= i 0) (fx< i (len toks))) (vec-ref toks i) (make-jtok "eof" "" t)))
   ;; Safe bounds-checked token lookup returning EOF sentinel on out-of-range index.
-  (def tok-at ((toks (vec JTok)) (i i64)) -> JTok
-    (if (or (fx< i 0) (fx>= i (len toks))) (make-jtok "eof" "" t) (vec-ref toks i)))
+  (def tok-at ((toks (vec JTok)) (i i64)) -> JTok (tok-at-i toks i))
   ;; Exact kind test for JTok kinds ("id", "punc", "op", "eof", etc.).
   (def- kind-is? ((tk JTok) (k str)) -> bool (lim/lim-se? (jtok-kind tk) k))
   ;; Inline word-compare test for JTok kind "id".
@@ -425,17 +427,17 @@
   ;; Match punctuation without mistaking a string literal for syntax.
   (def- punc-tok? ((tk JTok) (s str)) -> bool (and (punc-kind? (jtok-kind tk)) (lim/lim-se? (jtok-val tk) s)))
   ;; Match punctuation at a possibly out-of-range token index.
-  (def- tok-punc? ((toks (vec JTok)) (i i64) (s str)) -> bool (punc-tok? (tok-at toks i) s))
+  (def- tok-punc? ((toks (vec JTok)) (i i64) (s str)) -> bool (punc-tok? (tok-at-i toks i) s))
   ;; Match a keyword or name without accepting quoted text.
   (def- tok-id? ((toks (vec JTok)) (i i64) (s str)) -> bool
-    (let ((itok (tok-at toks i))) (and (id-kind? (jtok-kind itok)) (lim/lim-se? (jtok-val itok) s))))
+    (let ((itok (tok-at-i toks i))) (and (id-kind? (jtok-kind itok)) (lim/lim-se? (jtok-val itok) s))))
   ;; True when tk is a punctuation or operator token (not a string literal spelling one).
   (def- sym-tok? ((tk JTok)) -> bool
     (let ((k (jtok-kind tk))) (or (punc-kind? k) (and (fx= (len k) 2) (fx= (bytes-u16-at k 0) 28783)))))
   ;; Text of the token at i when it is punctuation or an operator ("" otherwise), for separator dispatch.
-  (def tok-sym ((toks (vec JTok)) (i i64)) -> str (let ((tk (tok-at toks i))) (if (sym-tok? tk) (jtok-val tk) "")))
+  (def tok-sym ((toks (vec JTok)) (i i64)) -> str (let ((tk (tok-at-i toks i))) (if (sym-tok? tk) (jtok-val tk) "")))
   ;; Text of the token at i when it is an identifier ("" otherwise), for names and member/method names.
-  (def tok-name ((toks (vec JTok)) (i i64)) -> str (let ((tk (tok-at toks i))) (if (id-kind? (jtok-kind tk)) (jtok-val tk) "")))
+  (def tok-name ((toks (vec JTok)) (i i64)) -> str (let ((tk (tok-at-i toks i))) (if (id-kind? (jtok-kind tk)) (jtok-val tk) "")))
   ;; Copy JArr elements [lo, hi) into a new vec.
   (def (jarr-slice-go Elem) ((xs (vec Elem)) (i i64) (hi i64) (acc (list Elem))) -> (vec Elem)
     (if (fx>= i hi) (apply vec (reverse acc)) (jarr-slice-go xs (fx+ i 1) hi (cons (at xs i) acc))))
