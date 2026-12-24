@@ -588,6 +588,10 @@
           ((ws-p c) -1)
           (t (scan-norm-ref-end s (fx+ i 1) lim start nil))))))
 
+  ;; Pure read-only fallback byte search for scan-delim-end so stream-flat-inline keeps 0 [pwf] proof_killed fallbacks.
+  (def- scan-delim-dirty ((s str) (i i64) (hi i64) (ch i64)) -> i64
+    (cond ((fx>= i hi) -1) ((fx= (byte s i) ch) i) (t (scan-delim-dirty s (fx+ i 1) hi ch))))
+
   ;; Single-pass scanner for emphasis/strikethrough body s[i..hi) up to delimiter ch:
   ;; returns (q | (1<<27)) when every byte in s[i..q) is HTML-clean (skips stream-flat-body), else q or -1.
   (def- scan-delim-end ((s str) (i i64) (hi i64) (ch i64) (lut str)) -> i64
@@ -596,7 +600,7 @@
         (cond
           ((fx= b ch) (fxor i (fxshl 1 27)))
           ((fx= (byte lut b) 0) (scan-delim-end s (fx+ i 1) hi ch lut))
-          (t (bytes-find-byte-in s (fx+ i 1) hi ch))))))
+          (t (scan-delim-dirty s (fx+ i 1) hi ch))))))
 
   ;; True when s[i..end) is already normalized for direct RefMap lookup (lowercase, no [ ] \, single spaces).
   (def- norm-label-range-p ((s str) (i i64) (end i64) (start i64) (prev-sp bool)) -> bool
@@ -816,18 +820,19 @@
       (t i)))
 
   ;; 32-byte (4x u64) single-branch XOR-OR unrolled + overlapping 8-byte tail span comparator over s[a..a+m) vs s[b..b+m).
+  ;; Groups a-loads and b-loads separately so [bw] coalesces BOTH base windows (zero per-load bounds checks).
   (def- span-eq? ((s str) (a i64) (b i64) (m i64)) -> bool
     (cond
       ((fx>= m 32)
-       (and (u64= (u64-or (u64-or (u64-xor (bytes-u64-at s a) (bytes-u64-at s b))
-                                  (u64-xor (bytes-u64-at s (fx+ a 8)) (bytes-u64-at s (fx+ b 8))))
-                          (u64-or (u64-xor (bytes-u64-at s (fx+ a 16)) (bytes-u64-at s (fx+ b 16)))
-                                  (u64-xor (bytes-u64-at s (fx+ a 24)) (bytes-u64-at s (fx+ b 24))))) 0)
-            (span-eq? s (fx+ a 32) (fx+ b 32) (fx- m 32))))
+       (let ((a0 (bytes-u64-at s a)) (a1 (bytes-u64-at s (fx+ a 8))) (a2 (bytes-u64-at s (fx+ a 16))) (a3 (bytes-u64-at s (fx+ a 24)))
+             (b0 (bytes-u64-at s b)) (b1 (bytes-u64-at s (fx+ b 8))) (b2 (bytes-u64-at s (fx+ b 16))) (b3 (bytes-u64-at s (fx+ b 24))))
+         (and (u64= (u64-or (u64-or (u64-xor a0 b0) (u64-xor a1 b1)) (u64-or (u64-xor a2 b2) (u64-xor a3 b3))) 0)
+              (span-eq? s (fx+ a 32) (fx+ b 32) (fx- m 32)))))
       ((fx>= m 16)
-       (and (u64= (u64-or (u64-xor (bytes-u64-at s a) (bytes-u64-at s b))
-                          (u64-xor (bytes-u64-at s (fx+ a 8)) (bytes-u64-at s (fx+ b 8)))) 0)
-            (span-eq? s (fx+ a 16) (fx+ b 16) (fx- m 16))))
+       (let ((a0 (bytes-u64-at s a)) (a1 (bytes-u64-at s (fx+ a 8)))
+             (b0 (bytes-u64-at s b)) (b1 (bytes-u64-at s (fx+ b 8))))
+         (and (u64= (u64-or (u64-xor a0 b0) (u64-xor a1 b1)) 0)
+              (span-eq? s (fx+ a 16) (fx+ b 16) (fx- m 16)))))
       ((fx>= m 8)
        (u64= (u64-or (u64-xor (bytes-u64-at s a) (bytes-u64-at s b))
                      (u64-xor (bytes-u64-at s (fx- (fx+ a m) 8)) (bytes-u64-at s (fx- (fx+ b m) 8)))) 0))
@@ -958,18 +963,18 @@
         (t
          (bcache-put! bc (bcache-hash16 s lo hi mtag) lo (fx- hi lo) mtag off olen extra)))))
 
-  ;; Read-only probe of 64-slot bcache at s[pos..n) under mtag (inlined 16B hash + O(1) tail/mid prechecks, zero extra calls).
+  ;; Read-only probe of 64-slot bcache at s[pos..n) under mtag (direct i64-vec-ref unlocks span-eq?__fx, zero rt_b_at).
   (def- bc-probe-ro ((bc &i64-vec) (s str) (pos i64) (n i64) (mtag i64) (need-lt bool)) -> i64
-    (let ((b391 (at bc 391)))
-      (if (or (fx<= b391 0) (and need-lt (fx<= (at bc 393) 0))) -1
+    (let ((b391 (i64-vec-ref bc 391)))
+      (if (or (fx<= b391 0) (and need-lt (fx<= (i64-vec-ref bc 393) 0))) -1
         (let* ((h (if (fx<= (fx+ pos 16) n)
                     (let* ((w1 (bytes-u64-at s (fx+ pos 8))) (w0 (bytes-u64-at s pos))
                            (hv (u64-shr (u64* (u64-xor (u64-xor w0 (u64-rotl w1 17)) (u64-or mtag 0)) 11400714819323198485) 58)))
                       (if (fixnump hv) hv 0))
                     (fxand (fxxor (if (fx< pos n) (byte s pos) 0) mtag) 63)))
-               (b (fx* h 6)) (bm (at bc (fx+ b 2))) (clen (at bc (fx+ b 1))))
+               (b (fx* h 6)) (bm (i64-vec-ref bc (fx+ b 2))) (clen (i64-vec-ref bc (fx+ b 1))))
           (if (and (fx= bm mtag) (fx> clen 0) (fx<= (fx+ pos clen) n))
-            (let ((orig (at bc b)))
+            (let ((orig (i64-vec-ref bc b)))
               (cond
                 ((and (fx>= clen 8) (not (u64= (bytes-u64-at s (fx- (fx+ pos clen) 8)) (bytes-u64-at s (fx- (fx+ orig clen) 8))))) -2)
                 ((and (fx>= clen 24) (not (u64= (bytes-u64-at s (fx+ pos (fxshr clen 1))) (bytes-u64-at s (fx+ orig (fxshr clen 1)))))) -2)
@@ -979,16 +984,16 @@
 
   ;; Applies adaptive budget update after bc-probe-ro (zero writes on empty miss or hit when bc[391] is already 64).
   (def- bc-apply-probe! ((bc !i64-vec) (res i64)) -> !i64-vec
-    (cond ((fx>= res 0) (if (fx= (at bc 391) 64) bc (put bc 391 64)))
+    (cond ((fx>= res 0) (if (fx= (i64-vec-ref bc 391) 64) bc (put bc 391 64)))
           ((fx= res -1) bc)
-          ((fx= res -2) (put bc 391 (fx- (at bc 391) 1)))
+          ((fx= res -2) (put bc 391 (fx- (i64-vec-ref bc 391) 1)))
           (t (bc-account! bc -1 (fx- -3 res)))))
 
   ;; Probes 64-slot bcache for exact span s[lo..hi) under mtag when bc[391] > 0; returns (slot|-1) and updates budgets.
   (def- bc-find-exact ((bc &i64-vec) (s str) (lo i64) (hi i64) (mtag i64)) -> i64
-    (if (fx<= (at bc 391) 0) -1
+    (if (fx<= (i64-vec-ref bc 391) 0) -1
       (let* ((ln (fx- hi lo)) (b (fx* (bcache-hash16 s lo hi mtag) 6)))
-        (if (and (fx= (at bc (fx+ b 1)) ln) (fx= (at bc (fx+ b 2)) mtag) (fx> (span-eq-budget s lo (at bc b) ln) 0)) b -1))))
+        (if (and (fx= (i64-vec-ref bc (fx+ b 1)) ln) (fx= (i64-vec-ref bc (fx+ b 2)) mtag) (fx> (span-eq-budget s lo (i64-vec-ref bc b) ln) 0)) b -1))))
 
   ;; Copies cached output bytes [off..off+olen) into sb via strbuf-push-backref! (returns sb-bail3 on cap overflow).
   (def- bc-copy! ((sb !strbuf) (off i64) (olen i64) (cap i64)) -> !strbuf
