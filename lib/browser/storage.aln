@@ -391,34 +391,26 @@
       (t (filter-bm-folder-go (cdr bs) folder acc))))
   (def- filter-bm-folder ((bs (list Bookmark)) (folder str)) -> (list Bookmark)
     (filter-bm-folder-go bs folder nil))
-  (def- find-hist-visits ((hs (list HistoryItem)) (url str)) -> i64
+  ;; Find the first visit count and keep the newest distinct-from-url entries in one pass.
+  ;; Even when the output is full, the oldest item may be the one being revisited.
+  (def- history-tail ((hs (list HistoryItem)) (url str) (room i64) (visits (? i64)) (acc (list HistoryItem)))
+      -> (pair i64 (list HistoryItem))
     (cond
-      ((null hs) 0)
-      ((equal (historyitem-url (car hs)) url) (historyitem-visits (car hs)))
-      (t (find-hist-visits (cdr hs) url))))
-  (def- drop-hist-url-go ((hs (list HistoryItem)) (url str) (acc (list HistoryItem))) -> (list HistoryItem)
-    (cond
-      ((null hs) (reverse acc))
-      ((equal (historyitem-url (car hs)) url) (drop-hist-url-go (cdr hs) url acc))
-      (t (drop-hist-url-go (cdr hs) url (cons (car hs) acc)))))
-  (def- drop-hist-url ((hs (list HistoryItem)) (url str)) -> (list HistoryItem)
-    (drop-hist-url-go hs url nil))
-  (def- take-n-hist-go ((hs (list HistoryItem)) (n i64) (acc (list HistoryItem))) -> (list HistoryItem)
-    (if (or (null hs) (fx<= n 0)) (reverse acc) (take-n-hist-go (cdr hs) (fx- n 1) (cons (car hs) acc))))
-  (def- take-n-hist ((hs (list HistoryItem)) (n i64)) -> (list HistoryItem)
-    (take-n-hist-go hs n nil))
-  ;; Record a validated navigation in browser history (MRU ordered, capped at 4096 entries).
+      ((null hs) (cons (if (null visits) 0 visits) (reverse acc)))
+      ((equal (historyitem-url (car hs)) url)
+       (history-tail (cdr hs) url room (if (null visits) (historyitem-visits (car hs)) visits) acc))
+      ((fx<= room 0) (history-tail (cdr hs) url 0 visits acc))
+      (t (history-tail (cdr hs) url (fx- room 1) visits (cons (car hs) acc)))))
+  ;; Record a validated navigation in bounded MRU order.
   (def storage-history-record ((st BrowserStorage) (raw-url str) (title str) (now-ms i64))
       -> (res/Result BrowserStorage str)
     (match (validate-nav-url raw-url)
       ((res/Err e) (res/Err e))
       ((res/Ok canon)
-       (let* ((hs (browserstorage-history st))
-              (prev-v (find-hist-visits hs canon))
-              (rest (drop-hist-url hs canon))
-              (item (make-historyitem canon (sanitize-label title 256) (fx+ prev-v 1)
+       (let* ((tail (history-tail (browserstorage-history st) canon (fx- (MAX-HISTORY) 1) nil nil))
+              (item (make-historyitem canon (sanitize-label title 256) (fx+ (car tail) 1)
                       (let ((t0 (clamp-ts now-ms))) (if (fx< t0 0) 0 t0))))
-              (next-hs (take-n-hist (cons item rest) (MAX-HISTORY))))
+              (next-hs (cons item (cdr tail))))
          (res/Ok (make-browserstorage (browserstorage-partitions st) (browserstorage-total-bytes st)
                    (browserstorage-bookmarks st) next-hs))))))
   ;; Case-insensitive substring match for omnibox history autocomplete.

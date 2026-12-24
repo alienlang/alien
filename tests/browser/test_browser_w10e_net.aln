@@ -1,0 +1,122 @@
+;;; Browser service accounting, header sets, policy intersection and storage regressions.
+(import browser.net_svc :as svc)
+(import browser.net_tab :as nt)
+(import browser.net_cache :as nc)
+(import browser.cors :as cors)
+(import browser.csp :as csp)
+(import browser.sec_url :as u)
+(import browser.sec_validate :as sv)
+(import browser.storage :as st)
+(import result :as res)
+
+;; Duplicate names with different casing must retain first-seen order.
+(def- many-headers ((n i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx= n 0) acc
+    (many-headers (fx- n 1) (cons (cons (cat "X-" (str n)) "1") (cons (cons (cat "x-" (str n)) "2") acc)))))
+
+;; Exercise long header walks on a small Wasm stack, including wildcard exceptions.
+(def- preflight-ok? ((a u/Origin) (b u/Origin)) -> bool
+  (let* ((hs (many-headers 2048 nil))
+         (names (cors/cors-non-safelisted-headers hs))
+         (req (cors/make-corsreq a b "PUT" (cons (cons "Authorization" "a") hs) (cors/CORS-CORS) (cors/CRED-OMIT)))
+         (allow (map "access-control-allow-origin" "*" "access-control-allow-methods" "PUT"
+                     "access-control-allow-headers" "*"))
+         (explicit (put allow "access-control-allow-headers" "*, AUTHORIZATION")))
+    (and (fx= (len names) 2048) (equal (car names) "x-1") (equal (car (cdr names)) "x-2")
+         (res/err-p (cors/cors-check-preflight-response req 204 allow))
+         (res/ok-p (cors/cors-check-preflight-response req 204 explicit))
+         (res/err-p (cors/cors-check-preflight-response req 204 (put explicit "access-control-allow-methods" "put"))))))
+
+;; Explicit origins compare by value, including across independently parsed policies.
+(def- policy-ok? ((a u/Origin)) -> bool
+  (let* ((p (csp/csp-parse-header "img-src 'self' https://b.example"))
+         (q (csp/csp-parse-header "img-src https://b.example https://c.example"))
+         (both (csp/csp-intersect p q)))
+    (and (csp/csp-allows-resource? both (csp/RES-IMG) a "https://b.example/p" "" "")
+         (not (csp/csp-allows-resource? both (csp/RES-IMG) a "https://a.example/p" "" ""))
+         (not (csp/csp-allows-resource? both (csp/RES-IMG) a "https://c.example/p" "" "")))))
+
+;; Refresh an older item and check MRU order, deduplication and ASCII search.
+(def- history-ok? () -> bool
+  (let* ((s1 (res/ok-val (st/storage-history-record (st/storage-new) "https://a.example/one" "Old" 1)))
+         (s2 (res/ok-val (st/storage-history-record s1 "https://b.example/two" "Other" 2)))
+         (s3 (res/ok-val (st/storage-history-record s2 "https://a.example/one" "New" 3)))
+         (hits (st/storage-history-search s3 "nEW" 1)))
+    (and (fx= (len (st/browserstorage-history s3)) 2) (fx= (len hits) 1)
+         (equal hits (st/storage-history-search s3 "" 1)) (null (st/storage-history-search s3 "old" 1)))))
+
+;; Fill one partition to the exact per-origin limit.
+(def- fill-jar ((jar nc/CookieJar) (url u/SafeUrl) (a u/Origin) (remaining i64)) -> nc/CookieJar
+  (if (fx= remaining 0) jar
+    (let ((next (nc/cookie-jar-set-header jar a url (cat "k" (str remaining) "=v"))))
+      (fill-jar (res/ok-val next) url a (fx- remaining 1)))))
+
+;; Expiry, replacement and deletion must all leave the jar count exact.
+(def- cookies-ok? ((url u/SafeUrl) (a u/Origin)) -> bool
+  (let* ((j1 (res/ok-val (nc/cookie-jar-set-header-at (nc/cookie-jar-new) a url "a=1; Max-Age=1" 0)))
+         (j2 (res/ok-val (nc/cookie-jar-set-header-at j1 a url "b=2" 1000)))
+         (j3 (res/ok-val (nc/cookie-jar-set-header-at j2 a url "b=3" 1100)))
+         (j4 (res/ok-val (nc/cookie-jar-set-header-at j3 a url "b=; Max-Age=0" 1200)))
+         (full (fill-jar j4 url a 64)))
+    (and (res/err-p (nc/cookie-jar-set-header full a url "overflow=yes"))
+         (res/ok-p (nc/cookie-jar-set-header full a url "k1=replaced"))
+         (fx= (nc/cookiejar-count j3) 1) (fx= (nc/cookiejar-count j4) 0)
+         (equal (nc/cookie-jar-build-header-at j3 a url 1100) "b=3"))))
+
+;; A tab sees the union of exposed fields, never redirect Location or Set-Cookie.
+(def- headers-ok? ((s svc/BrowserNetSvcState)) -> bool
+  (let* ((r (svc/net-svc-wasm-register-ticket s "tab-0" 1 "1" "https://a.example" 1 "https://b.example/" "GET"))
+         (ticket (nt/tab-table-get-ticket (svc/browsernetsvcstate-tab-table (car r)) (cdr r)))
+         (hs (list (cons "Access-Control-Expose-Headers" "X-A, Location") (cons "access-control-expose-headers" "x-B")
+                   (cons "X-A" "a") (cons "Location" "/") (cons "x-b" "b") (cons "Set-Cookie" "c=1") (cons "X-C" "c"))))
+    (and (not (null ticket))
+         (equal (nt/tab-filter-response-headers ticket nil t hs) (list (cons "X-A" "a") (cons "x-b" "b")))
+         (res/err-p (nt/tab-cors-check-response ticket (u/origin-opaque-new)
+                       (list (cons "Access-Control-Allow-Origin" "*") (cons "access-control-allow-origin" "*")))))))
+
+;; Retire payloads in FIFO order, even when the consumer requests more than its balance.
+(def- refunds-ok? ((s svc/BrowserNetSvcState)) -> bool
+  (let* ((b (svc/make-ipcframebudget (map "tab-0" 2) 2 0 1 0 5 256))
+         (queued (svc/make-browsernetsvcstate (svc/browsernetsvcstate-bs s) (nt/BACKEND-MOCK)
+                   (svc/browsernetsvcstate-tab-table s) (map) (map) (map) t b (map) (map) (map) (map) (map) (map)
+                   (map "tab-0" (list "a" "b")) (list "d1" "d2") (list "v1") (map) nil 1 1))
+         (d (svc/net-svc-release-dec-frames queued 1))
+         (v (svc/net-svc-release-val-frames d 99))
+         (r (svc/net-svc-release-slot-frames v "tab-0" 1)))
+    (and (equal (svc/browsernetsvcstate-decode-deliveries r) (list "d2"))
+         (null (svc/browsernetsvcstate-val-deliveries r))
+         (equal (get (svc/browsernetsvcstate-staged-deliveries r) "tab-0") (list "b"))
+         (fx= (svc/ipcframebudget-global-used (svc/browsernetsvcstate-budget r)) 2)
+         (equal (svc/browsernetsvcstate-decode-deliveries queued) (list "d1" "d2")))))
+
+;; Interleave grants, locks, service generations and partial frame refunds without losing unrelated fields.
+(def- service-ok? () -> bool
+  (let* ((s (res/ok-val (svc/net-svc-boot 1 "service-seed" (nt/BACKEND-MOCK))))
+         (s1 (svc/net-svc-with-grant-meta (svc/net-svc-with-service-gens s 7 9) 3 t 4 5))
+         (s2 (res/ok-val (svc/net-svc-acquire-hop-lock s1 3 5 11)))
+         (b (svc/make-ipcframebudget (map "tab-0" 2 "tab-1" 3) 4 1 2 0 12 256))
+         (s3 (res/ok-val (svc/net-svc-acquire-inbound-frame (svc/net-svc-with-budget s2 b))))
+         (s4 (svc/net-svc-release-dec-frames (svc/net-svc-release-val-frames s3 20) 3))
+         (s5 (svc/net-svc-release-slot-frames (svc/net-svc-free-inbound-frame s4) "tab-1" 2))
+         (after (svc/browsernetsvcstate-budget s5)))
+    (and (fx= (svc/net-svc-budget-used-net after) 5) (fx= (svc/ipcframebudget-global-used after) 5)
+         (fx= (svc/ipcframebudget-dec-queued after) 1) (fx= (svc/ipcframebudget-val-queued after) 0)
+         (fx= (get (svc/browsernetsvcstate-grant-slot-epoch-map s5) 3) 5)
+         (fx= (svc/browsernetsvcstate-decode-gen s5) 7) (fx= (svc/browsernetsvcstate-validator-gen s5) 9)
+         (res/err-p (svc/net-svc-acquire-hop-lock s5 3 5 12))
+         (res/ok-p (svc/net-svc-acquire-hop-lock (svc/net-svc-release-hop-lock s5 3) 3 5 12))
+         (refunds-ok? s) (headers-ok? s))))
+
+;; Stable failure codes keep the native and compact Wasm assertions identical.
+(def main () -> i64
+  (let* ((url (res/ok-val (u/sec-url-parse "https://a.example/" (u/url-default-policy))))
+         (a (u/safeurl-origin url))
+         (b (u/safeurl-origin (res/ok-val (u/sec-url-parse "https://b.example/" (u/url-default-policy))))))
+    (cond ((not (preflight-ok? a b)) 1) ((not (policy-ok? a)) 2) ((not (history-ok?)) 3)
+          ((not (cookies-ok? url a)) 4) ((not (service-ok?)) 5)
+          ((sv/svg-has-external-ref? "<path fill='url(#a)' stroke='URL(#b)'/>") 6)
+          ((not (sv/svg-has-external-ref? "<path fill='url(#a)' stroke='URL(other)'/>")) 7)
+          (t 0))))
+
+;; Wasm's default entry reports execution success, so trap on any failed assertion.
+(if (fx= (main) 0) 0 (error "browser net regression"))

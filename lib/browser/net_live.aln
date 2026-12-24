@@ -137,12 +137,10 @@
   (def- anet5-strip-hdr-pairs ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str)) (if (null hs)
       (reverse acc) (let ((p (car hs))) (if (anet5-broker-owned-hdr-p (car p)) (anet5-strip-hdr-pairs (cdr hs) acc)
           (anet5-strip-hdr-pairs (cdr hs) (cons p acc))))))
-  ;; Convert a header map into a pair-list for AlienNet Section 6.4 broker-owned header stripping.
-  (def- hdr-map-to-pairs ((ks (list str)) (hm (map str str)) (acc (list (pair str str)))) -> (list (pair str str))
-    (if (null ks) (reverse acc) (let ((k (car ks))) (hdr-map-to-pairs (cdr ks) hm (cons (cons k (get hm k)) acc)))))
-  ;; Strip AlienNet Section 6.4 broker-owned and hop-by-hop headers from a caller-supplied header map.
+  ;; Remove broker-owned keys directly, sharing the original map when all headers are allowed.
   (def- strip-hdr-map ((hm (map str str))) -> (map str str)
-    (pairs-to-hdr-map (anet5-strip-hdr-pairs (hdr-map-to-pairs (map-keys hm) hm nil) nil) (map)))
+    (map-fold (lambda ((acc (map str str)) (key str) (_value str)) -> (map str str)
+                (if (anet5-broker-owned-hdr-p key) (del acc key) acc)) hm hm))
   ;; Flatten acr_http response header value (str or list of str) into a single string.
   (def- flatten-hdr-val ((v (or str (list str)))) -> str (cond ((stringp v) v) ((and (pairp v) (stringp (car v))) (car v))
       (t "")))
@@ -164,14 +162,11 @@
   ;; Canonical AlienBrowser Accept negotiation header.
   (def net-live-accept-header () -> str (live-accept-header))
   ;; Strip Cookie, Authorization, and If-None-Match headers on cross-origin redirect hops (prevents ETag tracking!).
-  (def- strip-cred-hdrs ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str)) (if (null hs)
-      (reverse acc) (let ((k (bytes-ascii-downcase (car (car hs)))))
-        (if (or (se? k "cookie") (se? k "authorization") (se? k "if-none-match")) (strip-cred-hdrs (cdr hs) acc)
-          (strip-cred-hdrs (cdr hs) (cons (car hs) acc))))))
-  ;; Strip target-specific conditional validators (If-None-Match) on same-origin redirects (RFC 9110 §15.4).
-  (def- strip-cond-hdrs ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str)) (if (null hs)
-      (reverse acc) (let ((k (bytes-ascii-downcase (car (car hs))))) (if (se? k "if-none-match")
-          (strip-cond-hdrs (cdr hs) acc) (strip-cond-hdrs (cdr hs) (cons (car hs) acc))))))
+  (def- redirect-headers ((hs (list (pair str str))) (same? bool) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null hs) (reverse acc)
+      (let* ((k (bytes-ascii-downcase (car (car hs))))
+             (drop (or (se? k "if-none-match") (and (not same?) (or (se? k "cookie") (se? k "authorization"))))))
+        (redirect-headers (cdr hs) same? (if drop acc (cons (car hs) acc))))))
   ;; Trim ASCII OWS (space/tab) around Content-Encoding token to match `browser.decode/decode-content-encoding`.
   (def- trim-ce-lo ((s str) (i i64) (n i64)) -> i64
     (if (and (< i n) (let ((b (byte s i))) (or (= b 32) (= b 9)))) (trim-ce-lo s (+ i 1) n) i))
@@ -346,7 +341,7 @@
                    (match (u/sec-url-resolve su loc upol) ((res/Err e) (res/Err e)) ((res/Ok next-su)
                       (match (u/sec-url-check-redirect hops su next-su t upol) ((res/Err e) (res/Err e)) ((res/Ok _)
                          (let* ((same? (u/origin-same? orig (u/safeurl-origin next-su)))
-                                (hdrs1 (if same? (strip-cond-hdrs hdr-pairs nil) (strip-cred-hdrs hdr-pairs nil)))
+                                (hdrs1 (redirect-headers hdr-pairs same? nil))
                                 (has-pin? (fx> (len (get-or tls-opts 'pin "")) 0))) (cond
                              ((and check-sse? (not (null tab-orig))
                                    (not (nc/sse-url-allowed? cap-mask tab-orig next-su allow-origs)))

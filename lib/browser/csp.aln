@@ -307,21 +307,10 @@
         (csppolicy-img-src base) (csppolicy-style-src base) (csppolicy-connect-src base)
         (csppolicy-frame-src base) fa t t t t t t t t rp nil nil nil nil)))
 
-  ;; Exact equality on CspSource for monotonic policy intersection.
-  (def- source-eq? ((a CspSource) (b CspSource)) -> bool
-    (match a
-      ((CspNone) (match b ((CspNone) t) (_ nil)))
-      ((CspSelf) (match b ((CspSelf) t) (_ nil)))
-      ((CspOrigin oa) (match b ((CspOrigin ob) (equal oa ob)) (_ nil)))
-      ((CspScheme sa) (match b ((CspScheme sb) (equal sa sb)) (_ nil)))
-      ((CspNonce na) (match b ((CspNonce nb) (equal na nb)) (_ nil)))
-      ((CspSha256 ha) (match b ((CspSha256 hb) (equal ha hb)) (_ nil)))))
-
-  (def- source-in? ((x CspSource) (ys (list CspSource))) -> bool
-    (cond
-      ((null ys) nil)
-      ((source-eq? x (car ys)) t)
-      (t (source-in? x (cdr ys)))))
+  ;; Structural keys include the variant tag as well as the source value. Index the
+  ;; right side once instead of scanning its entire list for each left-hand source.
+  (def- source-index ((xs (list CspSource)) (acc (map CspSource bool))) -> (map CspSource bool)
+    (if (null xs) acc (source-index (cdr xs) (put acc (car xs) t))))
 
   (def- has-none-loop? ((xs (list CspSource))) -> bool
     (cond
@@ -332,16 +321,19 @@
   (def- has-none? ((xs (list CspSource))) -> bool
     (or (null xs) (has-none-loop? xs)))
 
-  (def- intersect-loop ((a (list CspSource)) (b (list CspSource)) (acc (list CspSource))) -> (list CspSource)
+  ;; Preserve left-side order and duplicates, denying an empty intersection.
+  (def- intersect-loop ((a (list CspSource)) (b (map CspSource bool)) (acc (list CspSource))) -> (list CspSource)
     (cond
       ((null a) (if (null acc) (list (CspNone)) (reverse acc)))
-      ((source-in? (car a) b) (intersect-loop (cdr a) b (cons (car a) acc)))
+      ((has b (car a)) (intersect-loop (cdr a) b (cons (car a) acc)))
       (t (intersect-loop (cdr a) b acc))))
 
+  ;; Avoid a map for identical defaults and preserve the absorbing 'none' rule.
   (def- intersect-sources ((a (list CspSource)) (b (list CspSource))) -> (list CspSource)
-    (if (or (has-none? a) (has-none? b))
-      (list (CspNone))
-      (intersect-loop a b nil)))
+    (cond
+      ((or (has-none? a) (has-none? b)) (list (CspNone)))
+      ((eq a b) a)
+      (t (intersect-loop a (source-index b (map)) nil))))
 
   ;; True lattice meet for Referrer-Policy: incomparable pairs (`same-origin` meet `strict-origin`) and
   ;; any unknown policy values strictly collapse to `"no-referrer"` so intersection NEVER widens!
