@@ -91,7 +91,10 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 - **Training & KV decode:** Runs MiniGPT training step **2.73x faster** (**1.40 ms** vs 3.84 ms) and GPT-2 KV decode **2.35x faster** (**0.097 ms/tok** vs 0.227 ms/tok).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 
-- **Graph-compile endpoints ([`bench/ml/results.json`](../bench/ml/results.json)):** median plan **0.032 ms** vs `50.7 ms` (**1,562x**), cold-first plan **0.087 ms** vs `55.1 ms` (**632x**), and fused block **0.155 ms** vs `2,207 ms` (**14,264x**).
+- [Graph-compile times](../bench/ml/results.json), Alien vs PyTorch:
+  - Median plan: `0.032 ms` vs `55.6 ms`.
+  - Cold first plan: `0.087 ms` vs `834.8 ms`.
+  - Fused block: `0.142 ms` vs `3,344 ms`.
 
 <details>
 <summary>Full Alien-ML CPU & quantized inference benchmark tables</summary>

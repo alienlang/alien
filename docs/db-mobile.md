@@ -46,28 +46,28 @@ Three parity-verified harnesses measure AlienDB Mobile against SQLite `3.34.1` W
 ### 4.1 10,000 Records (1,600 Keystrokes, `match_hash=336894652706431684`)
 
 - **Matched Search Arms (identical match-set and static-rank semantics)**:
-  - **W2 Match-Set (1-2 cp p50 / p99)**: **`1.23 us / 6.72 us`** vs SQLite3 `37.77 us / 215.20 us` (**30.7x / 32.0x faster**)
-  - **W2 Match-Set (>=3 cp p50 / p99)**: **`1.58 us / 5.45 us`** vs SQLite3 `35.55 us / 101.67 us` (**22.5x / 18.7x faster**)
-  - **W2 Static-Rank (1-2 cp p50 / p99)**: **`0.61 us / 1.04 us`** vs SQLite3 `1,116.51 us / 2,000.56 us` (**1,830x / 1,924x faster**)
+  - **W2 Match-Set (1-2 cp p50 / p99)**: **`1.65 us / 19.74 us`** vs SQLite3 `41.36 us / 162.67 us` (**25.1x / 8.2x faster**)
+  - **W2 Match-Set (>=3 cp p50 / p99)**: **`2.18 us / 7.34 us`** vs SQLite3 `46.18 us / 89.85 us` (**21.2x / 12.2x faster**)
+  - **W2 Static-Rank (1-2 cp p50 / p99)**: **`0.73 us / 1.55 us`** vs SQLite3 `1,243.53 us / 2,464.36 us` (**1,703x / 1,590x faster**)
 - **Product Search Arm (separately ranked per Design Section 12.3; no "faster than" claim)**:
-  - **W2 Product BM25 (p50 / p99)**: AlienDB Mobile **`1.63 us / 26.82 us`**; SQLite3 FTS5 `87.03 us / 5,321.14 us`
+  - **W2 Product BM25 (p50 / p99)**: AlienDB Mobile **`1.85 us / 25.59 us`**; SQLite3 FTS5 `108.43 us / 5,313.01 us`
 - **Bulk Load, Open View, and Peak Memory**:
-  - **W1 Bulk Load (10k docs)**: AlienDB Mobile **`291.05 ms`** (streaming CSR `search-bulk-load-stream`); SQLite3 WAL+FTS5 `635.06 ms` (**2.18x faster**)
-  - **W5 Open**: Alien zero-copy CRC32C `search-seg-open-view` + first query **`0.17 ms`** (eager full-structure validation `search-seg-open`: `70.98 ms`); SQLite3 isolated-process reopen `0.75 ms` (**4.39x faster**)
-  - **W6 Peak `VmHWM`**: AlienDB Mobile **`53.6 MiB`** (`54,868 KiB`); SQLite3 `8.4 MiB` (`8,564 KiB`)
+  - **W1 Bulk Load (10k docs)**: AlienDB Mobile **`291.02 ms`** (streaming CSR `search-bulk-load-stream`); SQLite3 WAL+FTS5 `648.91 ms` (**2.23x faster**)
+  - **W5 Open**: Alien zero-copy CRC32C `search-seg-open-view` + first query **`0.17 ms`** (eager full-structure validation `search-seg-open`: `68.70 ms`); SQLite3 isolated-process reopen `0.89 ms` (**5.24x faster**)
+  - **W6 Peak `VmHWM`**: AlienDB Mobile **`53.9 MiB`** (`55,220 KiB`); SQLite3 `8.2 MiB` (`8,444 KiB`)
 
 ### 4.2 100,000 Records (8,000 Keystrokes, `match_hash=589111362385543272`)
 
 - **Matched Search Arms (identical match-set and static-rank semantics)**:
-  - **W2 Match-Set (1-2 cp p50 / p99)**: **`3.90 us / 21.84 us`** vs SQLite3 `108.93 us / 1,210.42 us` (**27.9x / 55.4x faster**)
-  - **W2 Match-Set (>=3 cp p50 / p99)**: **`2.54 us / 35.10 us`** vs SQLite3 `73.21 us / 2,163.84 us` (**28.8x / 61.6x faster**)
-  - **W2 Static-Rank (1-2 cp p50 / p99)**: **`1.25 us / 2.28 us`** vs SQLite3 `13,990.99 us / 27,053.04 us` (**11,193x / 11,865x faster**)
+  - **W2 Match-Set (1-2 cp p50 / p99)**: **`4.03 us / 41.49 us`** vs SQLite3 `78.73 us / 199.59 us` (**19.5x / 4.8x faster**)
+  - **W2 Match-Set (>=3 cp p50 / p99)**: **`1.82 us / 31.42 us`** vs SQLite3 `54.31 us / 164.55 us` (**29.8x / 5.2x faster**)
+  - **W2 Static-Rank (1-2 cp p50 / p99)**: **`0.75 us / 1.27 us`** vs SQLite3 `13,742.76 us / 20,381.10 us` (**18,324x / 16,048x faster**)
 - **Product Search Arm (separately ranked per Design Section 12.3; no "faster than" claim)**:
-  - **W2 Product BM25 (p50 / p99)**: AlienDB Mobile **`10.22 us / 130.57 us`** (`0.13 ms` p99, well under the `4 ms` mobile target); SQLite3 FTS5 `381.66 us / 59,012.71 us`
+  - **W2 Product BM25 (p50 / p99)**: AlienDB Mobile **`8.80 us / 113.86 us`** (`0.11 ms` p99, well under the `4 ms` mobile target); SQLite3 FTS5 `309.12 us / 54,778.21 us`
 - **Bulk Load, Open View, and Peak Memory**:
-  - **W1 Bulk Load (100k docs)**: AlienDB Mobile **`6,240.39 ms`** (streaming CSR); SQLite3 WAL+FTS5 `8,183.40 ms` (**1.31x faster**)
-  - **W5 Open**: Alien zero-copy CRC32C `search-seg-open-view` + first query **`1.98 ms`** (eager full-structure validation `search-seg-open`: `1,773.53 ms`); SQLite3 isolated-process reopen `0.81 ms` (DRAM CRC32C floor over full `21 MiB` ADMF vs SQLite's unverified 4 KiB Page 1 read)
-  - **W6 Peak `VmHWM`**: AlienDB Mobile **`224.2 MiB`** (`229,624 KiB`, **8.9x lower** than `1,994 MiB` via `CompactSeg` CSR + `RowSegView` `ADRS v2`); SQLite3 `9.4 MiB` (`9,620 KiB`)
+  - **W1 Bulk Load (100k docs)**: AlienDB Mobile **`1,294.36 ms`** (streaming CSR); SQLite3 WAL+FTS5 `8,207.29 ms` (**6.34x faster**)
+  - **W5 Open**: Alien zero-copy CRC32C `search-seg-open-view` + first query **`1.24 ms`** (eager full-structure validation `search-seg-open`: `649.40 ms`); SQLite3 isolated-process reopen `0.738 ms` (DRAM CRC32C floor over full ADMF vs SQLite's unverified 4 KiB Page 1 read)
+  - **W6 Peak `VmHWM`**: AlienDB Mobile **`209.0 MiB`** (`214,028 KiB`); SQLite3 `8.9 MiB` (`9,104 KiB`)
 
 ### 4.3 Equal-Work W3 Durable POSIX WAL OLTP, W4 10k Sync, W7 Persistent HNSW & ADME v1 Encryption
 
@@ -93,27 +93,26 @@ Three parity-verified harnesses measure AlienDB Mobile against SQLite `3.34.1` W
 - **W4 10,000-Row Plaintext `ADMC` Sync Reconciliation (`2,000` shared + `10,000` divergent -> `12,000` exact row-by-row verified convergence)**:
   - **Total Reconciliation Time**: **`64.72 ms`** (**`154,509 diff rows/s`**; `14.35 ms` codec, `50.35 ms` merge)
   - **Wire Traffic**: `516` round trips, `2,031,198 B` total (`203.12 B / diff row`), `51.1 MiB` peak `VmHWM`
-- **W7 Persistent `ADMH v1` HNSW Vector & Hybrid RRF (`10,000` vectors, Cosine, `M=16, ef_con=100, ef_search=64`, bit-identical reopen, [`results_w7_vector.json`](../bench/db_mobile/results_w7_vector.json))**:
-  - **128-dim**: Top-10 ANN **`0.056 ms` p50 (`17,164 QPS`, `99.4%` Recall@10, `1.62x` faster than SIMD brute force)**, real disk file reopen **`21.39 ms`** (**`22.67x` faster** than `484.8 ms` rebuild; `13.65 ms` in-memory decode), hybrid BM25+Vector RRF **`0.157 ms` p50**.
-  - **384-dim**: Top-10 ANN **`0.119 ms` p50 (`8,267 QPS`, `99.0%` Recall@10, `3.70x` faster than SIMD brute force)**, real disk file reopen **`52.61 ms`** (**`17.72x` faster** than `932.4 ms` rebuild; `37.21 ms` in-memory decode), hybrid BM25+Vector RRF **`0.256 ms` p50**.
+- **W7 Persistent `ADMH v1` HNSW Vector & Hybrid RRF (`10,000` vectors, Cosine, `M=16, ef_con=100, ef_search=64`, bit-identical reopen, [`results_w7_vector.json`](../bench/db_mobile/results_w7_vector.json); exact brute-force and approximate HNSW ANN reported separately)**:
+  - **128-dim**: Top-10 HNSW ANN **`0.102 ms` p50 (`6,172 QPS`, `99.4%` Recall@10)**; Alien exact brute-force **`0.131 ms` p50 (`7,114 QPS`)** vs C11+SQLite3 exact `0.162 ms` (`5,964 QPS`, **1.24x**); real disk file reopen **`2.816 ms`** (**`183.24x` faster** than `516.1 ms` build, **3.51x** faster than SQLite3 `9.885 ms`; `1.349 ms` decode); hybrid BM25+Vector RRF **`0.157 ms` p50**.
+  - **384-dim**: Top-10 HNSW ANN **`0.203 ms` p50 (`4,784 QPS`, `99.0%` Recall@10)**; Alien exact brute-force **`0.628 ms` p50 (`1,618 QPS`)** vs C11+SQLite3 exact `0.590 ms` (`1,697 QPS`); real disk file reopen **`5.275 ms`** (**`193.55x` faster** than `1,021.1 ms` build, **3.35x** faster than SQLite3 `17.684 ms`; `2.350 ms` decode); hybrid BM25+Vector RRF **`0.221 ms` p50**.
 - **ADME v1 Authenticated Encryption (`seal` add-on, [`results_seal.json`](../bench/db_mobile/results_seal.json))**:
   - **Sealed 10k-Row `ADMC` Sync (`516` rounds, `2,097,246 B` wire)**: `90.2 ms` total (**`7.0 ms`** AEAD seal/open overhead)
   - **1 MiB `ADMS` Segment Seal / Open**: **`1,466.1 MB/s`** (`0.7 ms`) seal / **`1,505.1 MB/s`** (`0.7 ms`) open
   - **64 KiB Random-Access Chunk Open**: **`3,988.2 MB/s`** (`1.6 ms` for 100 chunks)
   - **100x Dual-Slot Manifest Seal/Open**: `11.8 ms`
-- **R2 `ext-bytes` POSIX `mmap` Isolated-Process Reopen & Memory Benchmarks (`row_v1_v2_and_search_readonly_reopen`, 5 trials/arm, exact FNV-1a parity `cafaa6c8eb0726bb` on 100k rows and `1e6f4225c4474c77` on 100k search, [`results_r2_mmap.json`](../bench/db_mobile/results_r2_mmap.json))**:
-  - **100k Warm Row Reopen (`ADMS v2` & full-CRC32C)**: `alien_v2_lazy_mmap_on` **`0.578 ms`** open /
-    **`0.184 ms`** `q100_warm` (`open_anon = 676 KiB`, `open_minflt = 114`, **2.52x faster warm `q100`**
-    than SQLite3 `mmap=512 MiB` `0.463 ms`) and `alien_v1_mmap_normal` full-CRC32C **`1.784 ms`** open /
-    **`0.009 ms`** `q1` / **`0.163 ms`** `q100` (`open_anon = 700 KiB`, **2.84x faster `q100`** than SQLite3
-    `mmap=512 MiB`) vs SQLite3 `mmap=0` (`0.384 ms` open, `0.408 ms` `q100`) and `mmap=512 MiB` (`0.378 ms`
-    open, `0.463 ms` `q100`).
-  - **100k Evicted Row Reopen (`POSIX_FADV_DONTNEED`, verified `mincore_res = 0`)**: `alien_v2_lazy_mmap_on` **`4.217 ms`** open / **`1.562 ms`** `q1` / **`1.506 ms`** `q100` (`open_anon = 676 KiB`, `open_minflt = 112`, **1.63x faster `q100`** than SQLite3 `mmap=512 MiB` `2.454 ms` and **13.04x faster** than `mmap=0` `19.634 ms`), total `7.285 ms` (**2.99x faster** than SQLite3 `mmap=0` `21.770 ms`).
-  - **100k Warm Search Reopen (`ADMF` + `ADMD` + `ADMS v2`)**: `alien_mmap_on` **`2.185 ms`** open / **`0.026 ms`** `q1` / **`1.416 ms`** `q100` / **`3.627 ms`** total `open+q1+q100` (**68.8x faster total** and **168.7x faster `q100`** than SQLite3 FTS5 `mmap=512 MiB` `249.547 ms` / `238.908 ms`; `open_anon = 772 KiB`, **45.4x lower** than `mmap=off` `35.1 MiB`).
-  - **100k Evicted Search Reopen (`mincore_res = 0`)**: `alien_mmap_on` **`10.603 ms`** open / **`0.032 ms`** `q1` / **`1.480 ms`** `q100` / **`12.115 ms`** total `open+q1+q100` (**22.7x faster total** and **168.4x faster `q100`** than SQLite3 FTS5 `mmap=512 MiB` `275.535 ms` / `249.278 ms`; `open_anon = 776 KiB`).
-  - **10k Warm / Evicted Row Reopen**: `alien_mmap_on` **`0.683 ms` warm / `2.298 ms` evicted** (`0.008 ms` warm `q1`, `0.118 ms` / `0.135 ms` `q100`), **`700 KiB`** dirty anon RAM (`open_minflt = 133`).
+- **R2 `ext-bytes` POSIX `mmap` Isolated-Process Reopen & Memory Benchmarks (`row_v1_v2_and_search_readonly_reopen`, 7 interleaved trials/arm, exact FNV-1a parity `cafaa6c8eb0726bb` on 100k rows and `1e6f4225c4474c77` on 100k search, [`results_r2_mmap.json`](../bench/db_mobile/results_r2_mmap.json))**:
+  - **100k Warm Row Reopen (`rows_100k_warm_v2`)**:
+    - `alien_v2_lazy_mmap_on`: **`0.597 ms`** open (`#1` vs SQLite3 `mmap=0` `0.621 ms` and `mmap=512m` `0.614 ms`; `open_anon = 812 KiB`, `VmHWM = 5,156 KiB` / `5.04 MiB`, `open_minflt = 45`), **`0.657 ms`** `open+q1` (trails `0.635` / `0.638 ms`), **`1.241 ms`** first-touch lazy block-CRC `q100` (**`0.150 ms`** post-verification `q100_warm` vs SQLite3 `0.420` / `0.524 ms`), and **`1.901 ms`** `open+q1+q100` (trails `1.028` / `1.156 ms`, Active WIP).
+    - `alien_v1_mmap_normal` (full-CRC32C): **`2.674 ms`** open / **`0.020 ms`** `q1` / **`0.152 ms`** `q100` (`0.108 ms` `q100_warm`, `open_anon = 808 KiB`, `VmHWM = 14,492 KiB`).
+  - **100k Evicted Row Reopen (`rows_100k_evicted_v2`, `POSIX_FADV_DONTNEED`, verified `mincore_res = 0`)**:
+    - `alien_v2_lazy_mmap_on`: **`1.173 ms`** open (trails SQLite3 `mmap=0` `1.014 ms` and `mmap=512m` `1.001 ms`, Active WIP; `open_anon = 812 KiB`, `VmHWM = 5,108 KiB` / `4.99 MiB`, `open_minflt = 46`), **`0.681 ms`** `q1`, **`1.835 ms`** `open+q1` (**`#1`** vs both SQLite3 `1.868` and `2.840 ms`), **`4.055 ms`** `q100` (**4.09x faster** than `mmap=0` `16.589 ms`, trails `mmap=512m` `1.843 ms`; `q100_warm = 0.169 ms`), and **`5.813 ms`** `open+q1+q100` (**3.17x faster** than `mmap=0` `18.403 ms`, trails `mmap=512m` `4.683 ms`).
+  - **100k Search Reopen (`ADMF` + `ADMD` + `ADMS v2`; cross-semantics per `ranking_note`: Alien reads a precomputed static-rank `ADMF` segment, while SQLite3 FTS5 joins docs and sorts by `score DESC`)**:
+    - Warm (`search_100k_warm`): `alien_mmap_on` **`2.677 ms`** open / **`0.052 ms`** `q1` / **`2.721 ms`** `open+q1` / **`1.370 ms`** `q100` (`open_anon = 996 KiB`, `29.8x` lower than `mmap=off` `29,724 KiB`) vs SQLite3 FTS5 `mmap=0` (`0.741` / `8.157` / `8.894` / `207.920 ms`) and `mmap=512m` (`0.743` / `9.626` / `10.349` / `249.343 ms`).
+    - Evicted (`search_100k_evicted`, `mincore_res = 0`): `alien_mmap_on` **`9.090 ms`** open / **`0.049 ms`** `q1` / **`9.161 ms`** `open+q1` / **`1.346 ms`** `q100` (`open_anon = 996 KiB`) vs SQLite3 FTS5 `mmap=0` (`2.674` / `81.629` / `86.697` / `229.913 ms`) and `mmap=512m` (`3.732` / `21.210` / `26.036` / `241.401 ms`).
+  - **10k Warm / Evicted Row Reopen**: `alien_mmap_on` **`0.785 ms` warm / `2.097 ms` evicted** open (`0.020 ms` `q1`, `0.122 ms` / `0.115 ms` `q100`, **`808 / 804 KiB`** open anon RAM, `57 / 56` `open_minflt`).
 - **Zero-Copy `ADMH v1` Vector `mmap` Reopen & Certified SIMD ANN (`10k x 384D` Cosine, `ef=48`, `k=10`, exact parity `35255dbef3a849b2`, [`results_r2_vector.json`](../bench/db_mobile/results_r2_vector.json))**:
-  - **Warm Reopen**: `alien_admh_v1_mmap` **`2.036 ms`** (**10.5x** faster than `admv_heap` `21.301 ms`, `open_anon = 2,200 KiB` = **28.7x** lower than `63,040 KiB` `admv_heap` open anon, `VmHWM = 23,248 KiB`).
+  - **Warm Reopen**: `alien_admh_v1_mmap` **`2.036 ms`** (**10.5x** faster than `admv_heap` `21.301 ms`, `open_anon = 2,200 KiB` = **28.7x** lower than `63,040 KiB` `admv_heap` open anon, `VmHWM = 23,248 KiB`; certified arm `alien_admh_v1_mmap_certify` open **`3.402 ms`**).
   - **Certified SIMD ANN (`ADM_VEC_IMPORT_CERTIFY_LANES`)**: `alien_admh_v1_mmap_certify` **`0.097 ms` p50 /
     `0.141 ms` p99** (`Recall@10 = 0.9920`, `RssAnon = 2,732 KiB` flat across all 50 queries,
     `VmHWM = 23,792 KiB`, exact + shared-PK score parity PASS) using 4-row AVX2+FMA / NEON
@@ -122,18 +121,14 @@ Three parity-verified harnesses measure AlienDB Mobile against SQLite `3.34.1` W
     / `0.151 ms` p99 across the C-host pthread RPC boundary).
 
 **Honest scope notes and remaining tradeoffs**:
-- On matched keystroke search (W2 Match-Set and Static-Rank), AlienDB Mobile beats SQLite3 FTS5 by **18.7x to 11,865x** using flat unboxed CSR `CompactSeg` postings, advancing binary-search intersections, precomputed `pref12` top-200 lists, and UB-pruned MaxScore BM25, and on full isolated-process 100k search reopen + 100 queries beats SQLite3 FTS5 by **68.8x warm** (`3.63` vs `249.55 ms`) and **22.7x cold evicted** (`12.12` vs `275.54 ms`).
+- [Keystroke search](../bench/db_mobile/results.json) uses compact postings and precomputed top-200 lists. Match-set and static-rank queries use matched semantics. Product BM25 ranks separately (`8.80 us` p50 and `113.86 us` p99 at 100k).
+  - The [reopen benchmark](../bench/db_mobile/results_r2_mmap.json) reads precomputed static ranks in Alien. SQLite3 FTS5 joins documents and sorts by score, so these are not like-for-like ranking times.
+  - Open plus first query in Alien: `2.721 ms` warm and `9.161 ms` with an evicted cache.
 - On W3 durable POSIX WAL OLTP, AlienDB Mobile beats SQLite3 WAL on point PK reads (**3.07x** throughput / **3.97x** p50 Linux, **15.73x** Apple M4 Pro), 50-row range scans (**1.74x** Linux / **1.17x** Apple M4 Pro), single-row durable commits (**1.33x** throughput / **1.43x** p50 Linux, **1.56x** Apple M4 Pro), and 1,000-row batched commits (**1.15x** Linux), while 10k seed (`18.61` vs `14.94 ms`) and warm lazy reopen (`0.573` vs `0.418 ms`) are Active WIP (optimization in progress).
-- With R2 `ext-bytes` POSIX `mmap`, header-first single-slot manifest framing, stack-buffered `getdents64`,
-  and `ADMS v2` 64 KiB block-CRC lazy verification, isolated-process 100k-row dirty anonymous RAM drops to
-  **`676 KiB`** (`114` minor faults, **-54%** vs pre-lazy baseline) and 100k warm reopen reaches
-  **`0.578 ms`** (with `0.184 ms` warm `q100`, **2.52x faster** than SQLite3 `mmap=512 MiB` `0.463 ms`).
-  Verified protocol/language ceilings remain where Alien performs extra safety work SQLite omits:
-  cold-process Alien GC/runtime TC init + upfront multi-file manifest/footer CRC32C and 64 KiB first-touch
-  block CRC32C (`0.578 ms` warm / `4.217 ms` cold evicted vs SQLite3's 1-file unverified `0.378 ms` /
-  `1.102 ms`), fresh WAL + manifest `fdatasync`s on first post-reopen durable commit (`2.853 ms` vs SQLite3
-  `1.266 ms`), and 2-semispace copying GC `VmHWM` (`16.6 MiB` W3 / `224 MiB` 100k in-memory build vs
-  SQLite3's `4.2 MiB` / `9.4 MiB`).
+- [Lazy block verification](../bench/db_mobile/results_r2_mmap.json) keeps open anonymous memory at `812 KiB` for 100k rows. The first access pays the CRC32C cost for each new 64 KiB block.
+  - Warm open leads SQLite3, but the total including queries trails (`1.901 ms` vs `1.028-1.156 ms`, Active WIP).
+  - With the cache evicted, open plus the first query leads both SQLite3 arms. The total trails SQLite3 with a 512 MiB mapping (`5.813 ms` vs `4.683 ms`, Active WIP).
+  - The first durable commit after reopening also trails (`2.853 ms` vs `1.266 ms`, Active WIP).
 
 Reproduce all benchmarks and refresh the SVG charts end-to-end with:
 
@@ -235,10 +230,10 @@ Reproduce exact per-module size attribution at any time with:
 3. **R2 `ext-bytes` POSIX `mmap` zero-copy `RowSegView` (`ADRS v2`) and paired `SearchSegView`
    (`ADMF`/`ADMD`)**: Reopened row checkpoints and search segments read directly out of POSIX
    `mmap(PROT_READ | MAP_PRIVATE)` segments (`ext-bytes`, zero retained FDs, versioned `ExtBytesRegistry`,
-   Lean 4 safety proofs, and in-place 3-way `ADMS v1` CRC32C verification + P5 bounds checks), keeping dirty
-   anonymous heap RAM constant at **`928 KiB` (`0.91 MiB`)** across both 10k and 100k row reopens (**23.8x
-   lower** than `22.1 MiB` heap-backed reopen) while reopening 100k rows in **`8.79 ms`** (**9.1x faster**
-   than `80.13 ms` heap-backed reopen).
+   Lean 4 safety proofs, and in-place CRC32C verification + P5 bounds checks), keeping open dirty
+   anonymous heap RAM constant at **`804-812 KiB`** across 10k-100k row reopens (**24.2x lower** than
+   `19,516 KiB` heap-backed reopen at 100k) while reopening 100k rows warm in **`2.919 ms`** full-CRC32C
+   (**10.3x faster** than `29.979 ms` heap-backed) or **`0.597 ms`** with `ADMS v2` 64 KiB lazy block-CRC.
 4. **Per-thread GC-rooted R1 library handles**: Native profiles expose direct `adm_{open,step,read,close}_r1` handles over the compiler's per-thread 62-slot GC-rooted handle table (`ffi-handle-*`) alongside the serve-loop ABI, with busy-state reentrancy rejection, allocation-free unwind trap poisoning, `alien_lib_thread_detach` busy guards, and global atomic generation isolation.
 5. **Fail-closed memory admission, trap drain, and durability modes**: Every open/create reserves memory in
    two stages against a process budget (`64 MiB` native default, `256 MiB` / 4 slots Web default).

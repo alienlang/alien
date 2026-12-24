@@ -7,7 +7,7 @@ Run on Linux after `make -j6 compiler tools`. Select an idle CPU in the process 
   set -eu
   export PATH="$PWD/build:$PATH"
   cpu=0                         # an allowed, otherwise idle logical CPU
-  before_revision=origin/main   # optional reference: any compatible revision, same compiler
+  before_revision=origin/main   # optional reference: must provide the TAR slice APIs
   scratch=$(mktemp -d)
   trap 'rm -rf -- "$scratch"' EXIT   # a failed run leaves no scratch behind
   git archive --format=tar -o "$scratch/before.tar" "$before_revision" lib
@@ -54,7 +54,7 @@ Run on Linux after `make -j6 compiler tools`. Select an idle CPU in the process 
 )
 ```
 
-The driver imports `compress.archive` and `http.http1`. For a reference tree where either or both still live at the `lib/` root (flat `archive.aln` pre-Wave-3S, flat `http1.aln` pre-Wave-3R, or both), the block builds `alien-before` from a scratch copy of the driver whose only changes are the corresponding flat `(import archive` and/or `(import http1` spellings (with a `cmp -s` no-op guard on each rewrite). A tree holding both layouts or neither for either module, whose `compress` or `http` entry is a symlink (dangling or not) or not a directory, or whose `archive.aln` or `http1.aln` entry is a symlink, directory or other non-regular file, stops with exit status 1 before anything is built. A failed run removes its scratch directory; a successful run keeps it for the results.
+The [current driver](driver.aln) needs a reference library that exports both `tar-pack-slices` and `tar-unpack-slices`. The [archive API change](https://github.com/alienlang/alien/commit/c8444d5b69d3e6a30e953a9260b9a8bf07f2650e) introduced them. Rewriting flat imports in the recipe only adapts paths. It does not make an older API compatible. For a run without a reference arm, build the current tools and pass `-` instead of the reference executable.
 
 Pass `-` instead of the reference ELF to omit that arm. The runner writes `results.json` into a fresh `netarch.*` directory under scratch. Timings include process startup, one buffered file read, both codec directions, and materializing canonical output. A timed sample checks output length and a sampled byte; full SHA-256 and output-file writes are untimed. Wall and CPU times use Linux `wait4`. Peak RSS is whole-process KiB; `ALLOC_BYTES` is total allocation from a separate Alien GC-stat run, not a comparable metric for other runtimes. Results retain per-round wall samples and start/end uptime. A loaded run is diagnostic, not an architectural ceiling.
 
@@ -72,6 +72,8 @@ Pass `-` instead of the reference ELF to omit that arm. The runner writes `resul
   - **Verification bytes:** Ordered length-prefixed paths and complete member data, not necessarily identical packed containers
 
 The [C comparator](baseline.c) uses libresolv, OpenSSL ASN.1/PEM and libarchive, plus a bounded HTTP scanner. The [Go comparator](baseline.go) uses `encoding/asn1`, `encoding/pem`, `net/http`, `archive/tar` and `archive/zip`. Python uses `http.client`, `http.server`, `tarfile`, `zipfile` and `base64`. Node uses `Buffer` and hand-written framing, with no archive arm. Other DNS and DER comparators materialize the fixture-profile fields and reserialize them, but do not reproduce every Alien validation rule. The C HTTP arm likewise does not implement the full HTTP state machine. Equal verification hashes establish the same output for these inputs, not identical validation or compression effort. Only synthetic local inputs are used; no live DNS/HTTP I/O or filesystem archive extraction is involved.
+
+The TAR driver now passes slices into the fixture and the packed archive rather than copying each payload into a separate string. C uses spans into the input and reads the archive through `libarchive`. Go uses `io.ReadAll` for each entry. All three materialize the same canonical output. The result is a round-trip comparison, not an isolated measure of the unpacker.
 
 ## Differential and exact-size checks
 
@@ -143,13 +145,48 @@ Run the same [differential driver](diff.aln) against the before and after `--lib
 
 To sanitize the C baseline, build with `-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer` in place of `-O2`, using the same `-lresolv -lcrypto -larchive` link flags (or `-l:libarchive.so.13` when only the Linux runtime is installed). Run it on the six emitted inputs, passing `archive.bin` for both ZIP modes and TAR.
 
-## Current Results (`results.json`, 5/6 `#1` + 1 Active WIP)
+## Recorded results
 
-Latest CPU-135 9-rep wall-time medians ([`results.json`](results.json), GCC 15.2.1, Go 1.27.4, Node v24.19.0, Python 3.12.16, all 27 arms `med/min <= 1.083` [max Alien `<= 1.050`], `1.58x` [`1.575x`] equal-suite geomean vs best native; `clang 23.1.3` C ASan+UBSan+LSan clean):
+Alien leads on five of six median wall times. The geometric mean speedup over the faster of C and Go is **1.607x**. TAR now leads `libarchive`, while DNS trails C. These rankings come from one [capture](results.json), not a controlled before-and-after experiment.
 
-- **`dns` (`#1` overall):** Alien **14.88 ms** (**1.05x** faster than C `15.59 ms`, **2.75x** Go `40.93 ms`, **18.13x** Node `269.87 ms`, **35.45x** Python `527.53 ms`).
-- **`asn1` (`#1` overall):** Alien **26.25 ms** (**2.53x** faster than C `66.36 ms`, **10.51x** Go `275.85 ms`, **15.69x** Node `411.81 ms`, **20.42x** Python `536.03 ms`).
-- **`http1` (`#1` overall):** Alien **8.97 ms** (**1.19x** faster than C `10.67 ms`, **10.37x** Go `93.00 ms`, **22.21x** Node `199.16 ms`, **90.88x** Python `814.81 ms`).
-- **`zip-store` (`#1` overall):** Alien **21.24 ms** (**1.90x** faster than C `40.31 ms`, **1.95x** Go `41.32 ms`, **4.49x** Python `95.28 ms`).
-- **`zip-deflate` (`#1` overall):** Alien **74.74 ms** (**2.87x** faster than Go `214.36 ms`, **3.44x** C `257.15 ms`, **4.13x** Python `308.31 ms`).
-- **`tar` (Active WIP vs C):** Alien **20.10 ms** beats Go `34.44 ms` (**1.71x**) and Python `104.22 ms` (**5.19x**) while trailing C `17.90 ms` by `+12.3%` (`0.89x`, Active WIP).
+- The runner pinned all processes to logical CPU 86 on AMD EPYC Genoa. Both hardware threads were at least 98% idle over three seconds before the run. One-minute load moved from `14.11` to `15.41`. A second window did not meet the idle threshold.
+- Nine rotated rounds followed the untimed output checks. All 27 arms passed their full-output SHA-256 checks. The capture used Alien `-O2 --strict-types`, GCC 15.2.1 `-O2`, Go 1.27.4, Node v24.19.0 and Python 3.12.15. Node has no archive arm. C sanitizer checks were skipped because the runtimes were unavailable.
+- DNS ranges overlap. Alien's minimum was `17.002 ms` vs `17.370 ms` for C, but its median was higher. Alien's largest maximum-to-median ratio was `2.09` on ASN.1. All samples are retained.
+- TAR allocated `38,230,792 B` in the separate Alien allocation check, down from `63,290,680 B` in the earlier capture. The CPU and load changed as well as the driver.
+
+### Wall times by workload
+
+Times are medians. Ratios divide rival time by Alien time. Each Alien row also shows its minimum and maximum.
+
+- **`dns` (Active WIP (optimization in progress)):** Alien `19.125 ms` (range `17.002` to `31.694 ms`).
+  - C: `18.271 ms` (Alien `0.955x`).
+  - Go: `46.832 ms` (Alien `2.449x`).
+  - Node: `299.386 ms` (Alien `15.654x`).
+  - Python: `488.043 ms` (Alien `25.518x`).
+
+- **`asn1` (#1):** Alien `23.122 ms` (range `21.060` to `48.229 ms`).
+  - C: `75.299 ms` (Alien `3.257x`).
+  - Go: `282.927 ms` (Alien `12.236x`).
+  - Node: `444.947 ms` (Alien `19.243x`).
+  - Python: `476.780 ms` (Alien `20.620x`).
+
+- **`http1` (#1):** Alien `11.160 ms` (range `9.620` to `13.303 ms`).
+  - C: `12.111 ms` (Alien `1.085x`).
+  - Go: `95.273 ms` (Alien `8.537x`).
+  - Node: `197.070 ms` (Alien `17.658x`).
+  - Python: `585.637 ms` (Alien `52.475x`).
+
+- **`tar` (#1):** Alien `18.238 ms` (range `16.166` to `19.769 ms`).
+  - C: `22.990 ms` (Alien `1.261x`).
+  - Go: `40.648 ms` (Alien `2.229x`).
+  - Python: `94.502 ms` (Alien `5.182x`).
+
+- **`zip-store` (#1):** Alien `31.129 ms` (range `29.362` to `59.733 ms`).
+  - C: `47.329 ms` (Alien `1.520x`).
+  - Go: `49.683 ms` (Alien `1.596x`).
+  - Python: `91.668 ms` (Alien `2.945x`).
+
+- **`zip-deflate` (#1):** Alien `95.798 ms` (range `89.768` to `134.372 ms`).
+  - C: `285.136 ms` (Alien `2.976x`).
+  - Go: `255.431 ms` (Alien `2.666x`).
+  - Python: `354.397 ms` (Alien `3.699x`).
