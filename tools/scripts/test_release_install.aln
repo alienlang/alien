@@ -1,0 +1,204 @@
+#!/usr/bin/env alien-run
+;;; Offline installer tests: build/alien-run --lib-dir lib tools/scripts/test_release_install.aln -- [alien-<target>.tar.gz]
+;;; Pipes install.sh into /bin/sh with fake curl, uname and sysctl programs first on PATH, so no request leaves
+;;; the machine and the installer needs no test hooks. The fake curl also checks the TLS flags and URL prefix.
+;;; Given a release archive for this host, the first install uses it and compiles a program; otherwise stubs do.
+
+(import sh :as sh)
+(import str :as s)
+;; Fake curl: requires the strict flags, logs the URL, then copies from the local mirror or exits 22 like a 404.
+(def- curl-shim () -> str
+  (cat "#!/bin/sh\n[ \"$1 $2 $3 $4 $5 $6\" = '-q --proto =https --proto-redir =https --tlsv1.2' ] || exit 90\n"
+    "while [ $# -gt 1 ]; do [ \"$1\" != -o ] || out=$2; shift; done\nprintf '%s\\n' \"$1\" >>\"$MOCK/log\"\n"
+    "case $1 in https://github.com/alienlang/alien/releases/latest/download/*) f=latest/${1##*/} ;;\n"
+    "https://github.com/alienlang/alien/releases/download/v*/*) f=${1#*/download/} ;; *) exit 91 ;; esac\n"
+    "[ -z \"$MOCK_KILL\" ] || kill -TERM $PPID\n[ -f \"$MOCK/mirror/$f\" ] || exit 22\ncp \"$MOCK/mirror/$f\" \"$out\"\n"))
+
+;; Runs a shell snippet with positional arguments, returning #(rc stdout stderr).
+(def- shell (env script args) !exec
+  (sh/exec-env env (append (list "/bin/sh" "-c" script "sh") args) ""))
+
+;; Runs a setup command and raises when it fails, so a broken fixture never looks like a passing check.
+(def- must (script args) !exec
+  (let ((r (shell nil script args))) (if (= (at r 0) 0) (s/trim (at r 1)) (error (cat "fixture failed: " script ": " (at r 2))))))
+
+;; Writes an executable file.
+(def- put-exe (path body) (!fs !try)
+  (if (sh/write-atomic path body 493) t (error (cat "cannot write " path))))
+
+;; Writes the checksum manifest for one mirror directory.
+(def- write-sums (tmp dir asset) !exec
+  (must "cd \"$1/mirror/$2\" && { sha256sum \"$3\" 2>/dev/null || shasum -a 256 \"$3\"; } >SHA256SUMS.txt" (list tmp dir asset)))
+
+;; Publishes a stub package: version is its VERSION file, body the alien script, entries the tar operands.
+(def- publish (tmp dir asset version body entries) (!fs !exec !try)
+  (let ((tree (cat tmp "/tree/alien")))
+    (must "rm -rf \"$1\"; mkdir -p \"$1/bin\" \"$1/lib\" \"$2\"; cd \"$1\"; touch README.md LICENSE-APACHE LICENSE-MIT lib/a.aln"
+      (list tree (cat tmp "/mirror/" dir)))
+    (sh/write-atomic (cat tree "/VERSION") (cat version "\n") 420)
+    (put-exe (cat tree "/bin/alien") (cat "#!/bin/sh\n" body "\n"))
+    (must "cd \"$1/bin\"; printf '#!/bin/sh\\n' >alien-run; chmod 755 alien-run; cp alien-run alien-fmt; cp alien-run alien-compiler" (list tree))
+    (must "cd \"$1/tree\"; out=$2; shift 2; tar -P -czf \"$out\" \"$@\""
+      (append (list tmp (cat tmp "/mirror/" dir "/" asset)) entries))
+    (write-sums tmp dir asset)))
+
+;; Publishes a well-formed stub release under its own tag.
+(def- publish-good (tmp tag asset) (!fs !exec !try)
+  (publish tmp tag asset tag (cat "echo alien " tag) (list "alien")))
+
+;; Pipes install.sh into /bin/sh as documented, with HOME at home and env overriding the fake platform.
+(def- install (repo tmp home env args) !exec
+  (shell (append (list (cons "PATH" (cat tmp "/mock:/usr/bin:/bin")) (cons "HOME" home) (cons "MOCK" tmp)
+                       (cons "SHELL" "/bin/sh") (cons "ALIEN_INSTALL" nil) (cons "ALIEN_VERSION" nil)
+                       (cons "MOCK_KILL" nil) (cons "MOCK_ROSETTA" nil) (cons "ZDOTDIR" nil) (cons "XDG_CONFIG_HOME" nil))
+           env)
+    "f=$1; shift; cat \"$f\" | /bin/sh -s -- \"$@\"" (cons (cat repo "/install.sh") args)))
+
+;; Paths, link targets and small-file checksums under dir, for before and after comparison.
+(def- snapshot (dir) !exec
+  (must "cd \"$1\"; find . | sort; find . -type l -exec readlink {} \\;; find . -type f -size -99 -exec cksum {} + | sort" (list dir)))
+
+;; Prints one result line and returns 0 on success or 1 on failure.
+(def- check (label ok-p r) !io
+  (print (cat (if ok-p "[PASS] " "[FAIL] ") label)) (if ok-p 0 (progn (print (format-sexp r)) 1)))
+
+;; Requires failure with the expected status and message, and an unchanged home directory.
+(def- check-refused (repo tmp home platform c) (!io !exec)
+  (let* ((before (snapshot home))
+         (r (install repo tmp home (append platform (at c 1)) (at c 2))))
+    (check (cat "refused, state unchanged: " (at c 0)) (and (= (at r 0) (at c 3)) (s/contains (at r 2) (at c 4)) (equal before (snapshot home))) r)))
+
+;; Runs every refusal case in order and returns the number of failures.
+(def- check-all-refused (repo tmp home platform cases acc) (!io !exec)
+  (if (null cases) acc
+    (check-all-refused repo tmp home platform (cdr cases) (+ acc (check-refused repo tmp home platform (car cases))))))
+
+;; Builds the damaged releases, each under its own valid tag.
+(def- publish-bad (tmp asset) (!fs !exec !try)
+  (let ((good (list "alien")) (extra (cat tmp "/extra")))
+    (publish-good tmp "v1.0.1" asset)
+    (must "printf x >>\"$1\"" (list (cat tmp "/mirror/v1.0.1/" asset)))
+    (publish-good tmp "v1.0.2" asset)
+    (must "cat \"$1\" \"$1\" >\"$1.2\"; mv \"$1.2\" \"$1\"" (list (cat tmp "/mirror/v1.0.2/SHA256SUMS.txt")))
+    (publish-good tmp "v1.0.3" asset)
+    (must "sed 's/alien-/x-alien-/' \"$1\" >\"$1.2\"; mv \"$1.2\" \"$1\"" (list (cat tmp "/mirror/v1.0.3/SHA256SUMS.txt")))
+    (publish tmp "v1.0.4" asset "v1.0.0" "echo alien v1.0.0" good)
+    (publish tmp "v1.0.5" asset "v1.0.5" "echo alien v9.9.9" good)
+    (publish tmp "v1.0.6" asset "v1.0.6" "echo alien v1.0.6; exit 3" good)
+    (publish tmp "v1.0.7" asset "v1.0.7" "case $0 in */.stage.*) echo alien v1.0.7 ;; *) exit 1 ;; esac" good)
+    (must "mkdir -p \"$1/alien\"; ln -s /etc/passwd \"$1/alien/link\"; touch \"$1/stray\"" (list extra))
+    (publish tmp "v1.0.8" asset "v1.0.8" "echo alien v1.0.8" (list "alien" "-C" extra "alien/link"))
+    (publish tmp "v1.0.9" asset "v1.0.9" "echo alien v1.0.9" (list "alien" "-C" extra "stray"))
+    (publish tmp "v1.0.10" asset "v1.0.10" "echo alien v1.0.10" (list "alien" "alien/../alien/VERSION"))))
+
+;; Expands (label tag message) rows into #(label env args rc message) cases that pin ALIEN_VERSION, before tail.
+(def- tag-cases (rows tail)
+  (if (null rows) tail
+    (let ((r (car rows)))
+      (cons (vec (car r) (list (cons "ALIEN_VERSION" (nth 1 r))) nil 1 (nth 2 r)) (tag-cases (cdr rows) tail)))))
+
+;; Failed-upgrade cases: #(label env args rc message).
+(def- refused-cases (tmp)
+  (tag-cases
+    '(("tampered archive" "v1.0.1" "checksum mismatch") ("duplicate checksum" "v1.0.2" "exactly once")
+      ("missing checksum" "v1.0.3" "exactly once") ("wrong version" "v1.0.4" "archive contains v1.0.0")
+      ("wrong --version" "v1.0.5" "smoke test") ("nonzero --version" "v1.0.6" "smoke test")
+      ("rollback after switch" "v1.0.7" "installed v1.0.7 failed") ("link in archive" "v1.0.8" "links")
+      ("stray root entry" "v1.0.9" "outside alien/") ("parent traversal" "v1.0.10" "outside alien/")
+      ("missing release" "v7.7.7" "download failed") ("leading zero" "v01.0.0" "ALIEN_VERSION") ("short tag" "v1.0" "ALIEN_VERSION")
+      ("bad suffix" "v1.0.0-rc.01" "ALIEN_VERSION") ("path in tag" "../v1.0.0" "ALIEN_VERSION") ("newline in tag" "v1.0.0\nv1.0.0" "ALIEN_VERSION"))
+    (list (vec "hasher failure" (list (cons "PATH" (cat tmp "/badsum:" tmp "/mock:/usr/bin:/bin"))) nil 1 "could not hash")
+      (vec "terminated download" (list (cons "MOCK_KILL" "1")) nil 143 "") (vec "unknown option" nil (list "--x") 1 "unknown option")
+      (vec "relative root" (list (cons "ALIEN_INSTALL" "x/y")) nil 1 "absolute"))))
+
+;; Checks which archive a platform requests; want nil means the platform must be rejected before any download.
+(def- check-platform (repo tmp os arch rosetta want) (!io !fs-ro !exec !try)
+  (must "rm -f \"$1/log\"" (list tmp))
+  (let* ((r (install repo tmp (cat tmp "/platform") (list (cons "MOCK_OS" os) (cons "MOCK_ARCH" arch)
+                    (cons "MOCK_ROSETTA" rosetta) (cons "ALIEN_VERSION" "v2.0.0-rc.1")) nil))
+         (log (sh/read-file-or (cat tmp "/log") "")))
+    (check (cat "platform " os " " arch " rosetta=" rosetta)
+      (if want (s/contains log (cat "/v2.0.0-rc.1/alien-" want ".tar.gz\n")) (and (equal log "") (s/contains (at r 2) "no prebuilt"))) r)))
+
+;; Installs twice for one login shell under an awkward HOME, then resolves alien from the edited profile.
+(def- check-shell (repo tmp platform shell-name profile) (!io !fs !fs-ro !exec !try)
+  (let ((exe (sh/which shell-name)) (home (cat tmp "/h'o $m\\e " shell-name)) (env (cons (cons "SHELL" (cat "/x/" shell-name)) platform)))
+    (if (null exe) (progn (print (cat "[SKIP] profile " shell-name ": " shell-name " not found")) 0)
+      (let* ((_ (must "mkdir -p \"$(dirname \"$1/$2\")\"; printf '# keep' >\"$1/$2\"" (list home profile)))
+             (a (install repo tmp home env nil)) (once (sh/read-file-or (cat home "/" profile) ""))
+             (b (install repo tmp home env nil)) (twice (sh/read-file-or (cat home "/" profile) ""))
+             (r (sh/exec-env (list (cons "PATH" "/usr/bin:/bin") (cons "HOME" home) (cons "P" (cat home "/" profile)))
+                  (list exe "-c" ". \"$P\"; . \"$P\"; command -v alien; printf '%s\\n' \"$PATH\"") "")))
+        (check (cat "profile " shell-name)
+          (and (= (at a 0) 0) (= (at b 0) 0) (equal once twice) (s/starts-with once "# keep\n")
+            (s/starts-with (at r 1) (cat home "/.alien/bin/alien\n")) (= (len (s/split-str (at r 1) ".alien/bin")) 3)) (list a b r once))))))
+
+;; Output of the installed alien --version.
+(def- version-of (bin) !exec
+  (s/trim (at (shell nil "\"$1\" --version" (list bin)) 1)))
+
+;; Main sequence on one home: fresh install, repeat, prerelease, failures, conflicts and --no-modify-path.
+(def- run-lifecycle (repo tmp home platform tag archive) (!io !fs !fs-ro !exec !try)
+  (let* ((bin (cat home "/.alien/bin/alien"))
+         (_ (must "mkdir -p \"$1/.alien/toolchains/v0.0.1.abcdef\" \"$1/.alien/bin\"; echo mine >\"$1/.alien/bin/mine\"" (list home)))
+         (a (install repo tmp home platform nil)) (v1 (version-of bin)) (p1 (sh/read-file-or (cat home "/.profile") ""))
+         (b (install repo tmp home platform nil)) (v2 (version-of bin)) (p2 (sh/read-file-or (cat home "/.profile") ""))
+         (n1 (check "fresh install of latest" (and (= (at a 0) 0) (equal v1 (cat "alien " tag)) (s/contains p1 ".alien/bin")) a))
+         (n2 (check "repeat install is idempotent" (and (= (at b 0) 0) (equal v2 v1) (equal p1 p2)) b))
+         (prog (cat tmp "/hello.aln")) (_w (sh/write-atomic prog "(import str :as s)\n(def xa-cli-main () -> i64 !io (progn (print (s/trim \" hi \")) 0))\n" 420))
+         (h (if archive (shell (list (cons "HOME" home) (cons "ALIEN_SCRIPT_CACHE" (cat tmp "/cache"))) "cd / && \"$1-run\" \"$2\"" (list bin prog)) (vec 0 "hi" "")))
+         (n3 (check (if archive "installed alien-run compiles a library import" "stub package (no compile check)") (equal (s/trim (at h 1)) "hi") h))
+         (c (install repo tmp home (cons (cons "ALIEN_VERSION" "v2.0.0-rc.1") platform) nil))
+         (n4 (check "upgrade to a prerelease tag" (and (= (at c 0) 0) (equal (version-of bin) "alien v2.0.0-rc.1")) c))
+         (n5 (check "unrelated data preserved" (and (sh/file-p (cat home "/.alien/bin/mine")) (sh/dir-p (cat home "/.alien/toolchains/v0.0.1.abcdef"))) nil))
+         (n6 (check-all-refused repo tmp home platform (refused-cases tmp) 0))
+         (_l (must "mkdir \"$1/.alien/.install.lock\"" (list home))) (n7 (check-refused repo tmp home platform (vec "lock held" nil nil 1 "another install holds")))
+         (other (cat tmp "/other")) (_o (must "mkdir -p \"$1/.alien/bin\" \"$2/real\" \"$2/.alien\"; echo x >\"$1/.alien/bin/alien\"; ln -s ../real \"$2/.alien/bin\"; mkdir -p \"$1/.alien/toolchains\"" (list other (cat other "2"))))
+         (n8 (check-refused repo tmp other platform (vec "unmanaged bin/alien" nil nil 1 "refusing to replace")))
+         (n9 (check-refused repo tmp (cat other "2") platform (vec "symlinked bin" nil nil 1 "symlinked")))
+         (_v (must "mkdir -p \"$1/.alien/bin\" \"$1/.alien/toolchains/vendor\"; ln -s toolchains/vendor \"$1/.alien/current\"" (list (cat other "3"))))
+         (nv (check-refused repo tmp (cat other "3") platform (vec "unmanaged current" nil nil 1 "refusing to replace")))
+         (u (install repo tmp (cat tmp "/unset") (cons (cons "SHELL" nil) platform) nil))
+         (nu (check "unset SHELL" (and (= (at u 0) 0) (sh/file-p (cat tmp "/unset/.profile"))) u))
+         (q (install repo tmp (cat tmp "/quiet") platform (list "--no-modify-path")))
+         (n10 (check "--no-modify-path" (and (= (at q 0) 0) (not (sh/exists-p (cat tmp "/quiet/.profile")))) q))
+         (z (shell (list (cons "HOME" (cat tmp "/cut"))) "sed '$d' \"$1\" | /bin/sh" (list (cat repo "/install.sh")))))
+    (+ n1 n2 n3 n4 n5 n6 n7 n8 n9 n10 nv nu
+      (check "truncated script does nothing" (and (= (at z 0) 0) (equal (at z 1) "") (not (sh/exists-p (cat tmp "/cut")))) z))))
+
+;; Parses install.ps1 when PowerShell is available; behavior needs a Windows host.
+(def- check-powershell (repo) (!io !fs-ro !exec)
+  (let ((exe (sh/which "pwsh")))
+    (if (null exe) (progn (print "[SKIP] install.ps1 syntax: pwsh not found") 0)
+      (let ((r (sh/exec-env (list (cons "F" (cat repo "/install.ps1"))) (list exe "-NoProfile" "-Command"
+                 "$e=$null; [void][Management.Automation.Language.Parser]::ParseFile($env:F,[ref]$null,[ref]$e); exit $e.Count") "")))
+        (check "install.ps1 syntax" (= (at r 0) 0) r)))))
+
+;; Builds the fixtures in tmp and runs every check, returning the number of failures.
+(def- run-all (repo tmp archive) (!io !fs !fs-ro !exec !try)
+  (let* ((name (if archive (sh/basename archive) "alien-linux-x86_64.tar.gz")) (darwin (s/contains name "darwin"))
+         (os (if darwin "Darwin" "Linux")) (arch (cond (darwin "arm64") ((s/contains name "aarch64") "aarch64") (t "x86_64")))
+         (asset (cat "alien-" (if darwin "darwin-" "linux-") arch ".tar.gz")) (platform (list (cons "MOCK_OS" os) (cons "MOCK_ARCH" arch)))
+         (tag (if archive (must "tar -xzOf \"$1\" alien/VERSION" (list archive)) "v0.1.0")))
+    (must "mkdir -p \"$1/mock\" \"$1/badsum\" \"$1/mirror/latest\" \"$1/home\" \"$1/platform\"" (list tmp))
+    (put-exe (cat tmp "/mock/curl") (curl-shim)) (put-exe (cat tmp "/mock/uname") "#!/bin/sh\n[ \"$1\" = -s ] && echo \"$MOCK_OS\" || echo \"$MOCK_ARCH\"\n")
+    (put-exe (cat tmp "/mock/sysctl") "#!/bin/sh\necho \"$MOCK_ROSETTA\"\n")
+    (put-exe (cat tmp "/badsum/sha256sum") "#!/bin/sh\nPATH=/usr/bin:/bin\nsha256sum || shasum -a 256\nexit 3\n")
+    (if archive (progn (must "cp \"$1\" \"$2\"" (list archive (cat tmp "/mirror/latest/" asset))) (write-sums tmp "latest" asset))
+      (publish tmp "latest" asset tag (cat "echo alien " tag) (list "alien")))
+    (publish-good tmp "v2.0.0-rc.1" asset) (publish-bad tmp asset)
+    (+ (run-lifecycle repo tmp (cat tmp "/home") platform tag archive)
+      (check-platform repo tmp "Linux" "x86_64" "" "linux-x86_64") (check-platform repo tmp "Linux" "aarch64" "" "linux-aarch64") (check-platform repo tmp "Linux" "riscv64" "" nil)
+      (check-platform repo tmp "Darwin" "arm64" "0" "darwin-arm64") (check-platform repo tmp "Darwin" "x86_64" "1" "darwin-arm64") (check-platform repo tmp "Darwin" "x86_64" "0" nil)
+      (check-shell repo tmp platform "sh" ".profile") (check-shell repo tmp platform "bash" ".bashrc")
+      (check-shell repo tmp platform "zsh" ".zshrc") (check-shell repo tmp platform "fish" ".config/fish/conf.d/alien.fish") (check-powershell repo))))
+
+;; Entry point: an optional release archive path; exits 1 when any check fails.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((argv (cdr (sys-argv))) (args (if (and (pairp argv) (equal (car argv) "--")) (cdr argv) argv))
+         (archive (if (pairp args) (sh/realpath-existing (car args)) nil))
+         (repo (sh/dirname (sh/dirname (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" "tools/scripts/x"))))))
+    (if (and (pairp args) (or (null archive) (pairp (cdr args))))
+      (progn (print-err "usage: test_release_install.aln [alien-<target>.tar.gz]\n") 2) (let ((n (sh/with-temp-dir "alien-install-test" (lambda (tmp) (run-all repo tmp archive)))))
+        (print (if (= n 0) "RELEASE_INSTALL_TESTS_PASSED" (cat "RELEASE_INSTALL_TESTS_FAILED " (str n))))
+        (if (= n 0) 0 1)))))
