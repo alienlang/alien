@@ -24,6 +24,7 @@
     vec-sidecar-delta-count vec-sidecar-shard-count vec-sidecar-shards vec-sidecar-tokens vec-sidecar-est-bytes vec-shard-cap-for-dim
     vec-sidecar-needs-promote-p vec-sidecar-shard-needs-rebuild-p vec-sidecar-get vec-sidecar-token
     vec-validate-and-canon vec-validate-canon-f32 vec-scalar-dist
+    UnitRows unit-rows-build unit-rows-topk padded-row-width
     vec-put vec-delete vec-on-row-incarnation
     vec-promote-delta vec-rebuild-shards vec-rebuild-shards-checked
     vec-search vec-search-mv-reals vec-hybrid-rrf
@@ -42,6 +43,7 @@
   (import db.vector :as dv)
   (import db_mobile.codec :as cd)
   (import db_mobile.vector_seg_view :as vsv)
+  (import db_mobile.search_util :as su)
 
   ;; Forward the error payload (the success type can change across a step), evaluate expr once
   ;; and keep body in tail position.
@@ -404,6 +406,102 @@
       ((MetricL2) (l2-slab-loop q slab base 0 dim 0.0))
       ((MetricIP) (canon-zero (f64- 0.0 (dot-slab-loop q slab base 0 dim 0.0))))
       ((MetricCosine) (canon-zero (f64- 1.0 (dot-slab-loop q slab base 0 dim 0.0))))))
+
+  ;; Validated immutable view over the live prefix of a strided slab. Padding is never scored.
+  (struct UnitRows (dim i64) (stride i64) (n i64) (slab f32-vec))
+
+  ;; Check unit norms once, before admitting any row to the bounded-error SIMD scan.
+  (def- unit-check ((slab f32-vec) (dim i64) (stride i64) (n i64) (i i64)) -> (res/Result UnitRows VecErr)
+    (if (fx>= i n) (res/Ok (make-unitrows dim stride n slab))
+      (let ((base (fx* i stride)))
+        (with-ok n2 (check-canon-f32-loop slab base (fx+ base dim) 0.0 0)
+          (if (cosine-unit-norm2-p dim n2) (unit-check slab dim stride n (fx+ i 1)) (res/Err (VecDegenerate)))))))
+
+  ;; Share a packed or padded slab without copying. Check the extent before multiplying.
+  (def unit-rows-build ((slab f32-vec) (dim i64) (stride i64) (n i64)) -> (res/Result UnitRows VecErr)
+    (cond
+      ((or (fx< dim 1) (fx> dim (VEC-MAX-DIM)) (fx< stride dim)) (res/Err (VecBadDim)))
+      ((or (fx< n 0) (fx> n (fx/ (f32-vec-len slab) stride))) (res/Err (VecBadArg)))
+      (t (unit-check slab dim stride n 0))))
+
+  ;; Max heap of (negative dot, ordinal) after 512 scratch lanes. Compare ordinals even during eviction.
+  (def- unit-worse ((a f64) (u f64) (b f64) (v f64)) -> bool
+    (or (f64> a b) (and (f64= a b) (f64> u v))))
+
+  ;; Fill a hole with the worse child until the new pair dominates both children.
+  (def- unit-sift ((s !f64-vec) (off i64) (end i64) (d f64) (u f64)) -> !f64-vec
+    (let ((l (fx+ 514 (fx* 2 (fx- off 512)))))
+      (if (fx>= l end) (f64-vec-set (f64-vec-set s off d) (fx+ off 1) u)
+        (let* ((r (fx+ l 2))
+               (j (if (and (fx< r end)
+                           (unit-worse (f64-vec-ref s r) (f64-vec-ref s (fx+ r 1))
+                                       (f64-vec-ref s l) (f64-vec-ref s (fx+ l 1)))) r l))
+               (dj (f64-vec-ref s j)) (uj (f64-vec-ref s (fx+ j 1))))
+          (if (unit-worse dj uj d u)
+            (unit-sift (f64-vec-set (f64-vec-set s off dj) (fx+ off 1) uj) j end d u)
+            (f64-vec-set (f64-vec-set s off d) (fx+ off 1) u))))))
+
+  ;; Only exact left-to-right f64 scores enter the result heap. Its initial 2.0 sentinels lose to every unit row.
+  (def- unit-offer ((q f32-vec) (rows UnitRows) (ord i64) (s !f64-vec)) -> !f64-vec
+    (let* ((base (fx* ord (unitrows-stride rows))) (end (f64-vec-len s))
+           (d (vec-scalar-dist-slab (MetricIP) (unitrows-dim rows) q (unitrows-slab rows) base))
+           (u (f64 ord)))
+      (if (unit-worse (f64-vec-ref s 512) (f64-vec-ref s 513) d u) (unit-sift s 512 end d u) s)))
+
+  ;; If the cutoff overlaps, revisit every possible winner, including all ties across tile boundaries.
+  (def- unit-refine ((q f32-vec) (rows UnitRows) (start i64) (i i64) (cnt i64) (cut f64) (s !f64-vec)) -> !f64-vec
+    (if (fx>= i cnt) s
+      (unit-refine q rows start (fx+ i 1) cnt cut
+                   (if (f64> (f64-vec-ref s i) cut) s (unit-offer q rows (fx+ start i) s)))))
+
+  ;; First pass keeps k+1 SIMD scores. An optional second pass uses the same tiles and a certified cutoff.
+  ;; @opt-hot
+  (def- unit-scan ((neg f32-vec) (rows UnitRows) (start i64) (ids i32-vec) (skip u8-vec)
+                   (exact-q (? f32-vec)) (cut f64) (s !f64-vec)) -> !f64-vec
+    (let ((left (fx- (unitrows-n rows) start)))
+      (if (fx<= left 0) s
+        (let* ((cnt (if (fx< left 512) left 512))
+               ((dots !f64-vec) (f32-vec-dot-rows neg (unitrows-slab rows) (unitrows-dim rows)
+                                                   (unitrows-stride rows) start cnt s)))
+          (unit-scan neg rows (fx+ start cnt) ids skip exact-q cut
+                     (if (null exact-q) (f64-beam-merge dots 0 ids start cnt 512 skip)
+                       (unit-refine exact-q rows start 0 cnt cut dots)))))))
+
+  ;; Rescore the certified shortlist and re-order, including internal ties. Beam payloads start at 512+4+1.
+  (def- unit-rank ((q f32-vec) (rows UnitRows) (beam f64-vec) (i i64) (end i64) (s !f64-vec)) -> !f64-vec
+    (if (fx>= i end) s
+      (unit-rank q rows beam (fx+ i 2) end (unit-offer q rows (f64->int (f64-vec-ref beam (fx+ i 5))) s))))
+
+  ;; Pop worst first, returning (zero-based ordinal . negative dot) pairs in ascending order.
+  (def- unit-hits ((s !f64-vec) (end i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (fx<= end 512) acc
+      (let* ((last (fx- end 2)) (hit (cons (f64->int (f64-vec-ref s 513)) (f64-vec-ref s 512)))
+             (d (f64-vec-ref s last)) (u (f64-vec-ref s (fx+ last 1))))
+        (unit-hits (unit-sift s 512 last d u) last (cons hit acc)))))
+
+  ;; Exact maximum inner product over canonical cosine rows. Cauchy bounds sum |q_i*x_i| by 1.000002.
+  ;; At most ceil(dim/16)+1 f32 roundings per lane path, plus f64 reduction and scalar rescore.
+  (def unit-rows-topk ((rows UnitRows) (q f32-vec) (k i64)) -> (res/Result (list (pair i64 f64)) VecErr)
+    (let* ((dim (unitrows-dim rows)) (n (unitrows-n rows))
+           (kk (if (fx< k n) k n)))
+      (cond
+        ((fx<= k 0) (res/Err (VecBadArg)))
+        ((fx> kk (fx/ (fx- 33554432 518) 2)) (res/Err (VecCapacityExceeded)))
+        (t (with-ok _ (vec-validate-canon-f32 (MetricCosine) dim q)
+             ;; Twice unit roundoff per step covers double rounding, tiny underflows and f64 error.
+             (let* ((eps (f64* (f64 (fx+ 2 (fx/ dim 16))) 1.2e-7))
+                    (end (fx+ 512 (fx* 2 kk)))
+                    (cap (fx+ kk 1)) (neg (f32-vec-scale q -1.0))
+                    (ids (i32-vec-make 0 0)) (skip (u8-vec-make 0 0))
+                    ((s !f64-vec) (f64-beam-reset (f64-vec-make (fx+ end 6) 0.0) 512 cap 0))
+                    (beam (f64-beam-sort (unit-scan neg rows 0 ids skip nil 0.0 s) 512 cap))
+                    ;; The true kth key is at most SIMD kth + eps. Any omitted winner must be within 2*eps.
+                    (cut (if (fx= n kk) 2.0 (f64+ (f64-vec-ref beam (fx+ end 2)) (f64+ eps eps))))
+                    ((hp !f64-vec) (f64-vec-make end 2.0))
+                    ((r !f64-vec) (if (or (fx= n kk) (f64< cut (f64-vec-ref beam (fx+ end 4))))
+                                    (unit-rank q rows beam 512 end hp)
+                                    (unit-scan neg rows 0 ids skip q cut hp))))
+               (res/Ok (unit-hits r end nil))))))))
 
   ;; Copy `dim` canonical lanes from HNSW slab starting at `base` into affine `!f32-vec` (tail-rec).
   (def- copy-slab-row ((slab f32-vec) (base i64) (i i64) (dim i64) (out !f32-vec)) -> f32-vec
@@ -1086,42 +1184,6 @@
       ((fx> (vechit-pk a) (vechit-pk b)) 1)
       (t 0)))
 
-  ;; Prepend rev in reverse onto tail for VecHit lists (100% tail-recursive).
-  (def- rev-app-hits ((rev (list VecHit)) (tail (list VecHit))) -> (list VecHit)
-    (if (null rev) tail (rev-app-hits (cdr rev) (cons (car rev) tail))))
-
-  ;; Merge two sorted VecHit runs (`desc=nil` -> dist ASC, PK ASC; `desc=t` -> RRF DESC, PK ASC).
-  (def- merge-hits ((a (list VecHit)) (b (list VecHit)) (desc bool) (acc (list VecHit))) -> (list VecHit)
-    (cond
-      ((null a) (rev-app-hits acc b))
-      ((null b) (rev-app-hits acc a))
-      ((fx<= (if desc (cmp-hit-rrf (car a) (car b)) (cmp-hit-dist (car a) (car b))) 0)
-       (merge-hits (cdr a) b desc (cons (car a) acc)))
-      (t (merge-hits a (cdr b) desc (cons (car b) acc)))))
-
-  ;; Wrap each VecHit into a singleton sorted run (100% tail-recursive).
-  (def- hits-to-runs ((xs (list VecHit)) (acc (list (list VecHit)))) -> (list (list VecHit))
-    (if (null xs) (reverse acc) (hits-to-runs (cdr xs) (cons (list (car xs)) acc))))
-
-  ;; Merge adjacent pairs of sorted VecHit runs in one O(n) pass (100% tail-recursive).
-  (def- hits-merge-pairs ((runs (list (list VecHit))) (desc bool) (acc (list (list VecHit)))) -> (list (list VecHit))
-    (cond
-      ((null runs) (reverse acc))
-      ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t (hits-merge-pairs (cdr (cdr runs)) desc (cons (merge-hits (car runs) (car (cdr runs)) desc nil) acc)))))
-
-  ;; Repeatedly merge VecHit runs until one sorted list remains (O(n log n), 100% tail-recursive).
-  (def- sort-hits-runs ((runs (list (list VecHit))) (desc bool)) -> (list VecHit)
-    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (sort-hits-runs (hits-merge-pairs runs desc nil) desc))))
-
-  ;; Bottom-up O(n log n) merge sort for VecHits.
-  (def- sort-hits ((xs (list VecHit)) (desc bool)) -> (list VecHit)
-    (sort-hits-runs (hits-to-runs xs nil) desc))
-
-  ;; Take leading k VecHits (100% tail-recursive).
-  (def- take-vechits ((xs (list VecHit)) (k i64) (acc (list VecHit))) -> (list VecHit)
-    (if (or (null xs) (fx<= k 0)) (reverse acc) (take-vechits (cdr xs) (fx- k 1) (cons (car xs) acc))))
-
   ;; Re-score HNSW candidate `(slot . approx-dist)` pairs directly from the shard slab (zero copy, tail-rec).
   (def- rescore-shard-cands ((cands (list (pair i64 f64))) (pks (vec i64)) (metric VecMetric) (dim i64)
                              (rw i64) (slab f32-vec) (q f32-vec) (acc (list VecHit))) -> (list VecHit)
@@ -1266,7 +1328,7 @@
            (d (vecsidecar-delta vs)))
       (with-ok h1 (query-shards-loop (vecsidecar-shards vs) m dim rw qv k ef-search exact allowed nil)
         (let ((h2 (scan-delta-exact d 0 (vecdelta-next-slot d) m dim qv allowed h1)))
-          (res/Ok (take-vechits (sort-hits h2 nil) k nil))))))
+          (res/Ok (su/select-topk-by h2 cmp-hit-dist k))))))
 
   ;; Zero-intermediate search directly from ADMQ tagged `MvReal` bytes at `raw[qpos..qpos+dim*9)`.
   (def vec-search-mv-reals ((vs VecSidecar) (raw str) (qpos i64) (qdim i64) (k i64) (ef-search i64)
@@ -1317,7 +1379,7 @@
       (let* ((m1 (rrf-add-list bm25-pks 1 1 rrf-k (map) (map)))
              (m2 (rrf-add-list vec-pks 1 1 rrf-k (map) m1))
              (hs (rrf-map-to-hits (map-keys m2) m2 nil)))
-        (res/Ok (take-vechits (sort-hits hs t) k nil)))))
+        (res/Ok (su/select-topk-by hs cmp-hit-rrf k)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Canonical 4-Byte f32 Logical Vector Segment Codec (`ADMV` v1, section 8.4)

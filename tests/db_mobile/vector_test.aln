@@ -12,6 +12,7 @@
 (import result :as res)
 (import db.types :as dbt)
 (import db_mobile.vector :as vc)
+(import db_mobile.search_util :as su)
 
 ;; Fail-closed assertion helper.
 (def- chk ((_name str) (ok bool)) -> bool ok)
@@ -937,6 +938,85 @@
                  (match (vc/vec-search-mv-reals s0 (cat (bytes-byte 4) "short") 1152921504606846975 4 5 16 t)
                    ((res/Err (vc/VecBadArg)) t) (_ nil))))))))
 
+;; Unit rows padded with an invalid lane. The final two win by 2^-28, lost by the SIMD lane-0 sum.
+(def- near-rows ((i i64) (slab !f32-vec)) -> f32-vec
+  (if (fx>= i 514) slab
+    (let* ((off (fx* i 33))
+           ((s !f32-vec) (f32-vec-set (f32-vec-set slab off 1.0) (fx+ off 32) 1.0e30)))
+      (near-rows (fx+ i 1) (if (fx< i 512) s (f32-vec-set s (fx+ off 16) 0.00006103515625))))))
+
+;; Compare every emitted key bit and ordinal with the canonical scalar oracle, including the cutoff tie.
+(def- unit-matches ((rows vc/UnitRows) (q f32-vec) (k i64) (want (list (pair i64 f64)))) -> bool
+  (match (vc/unit-rows-topk rows q k)
+    ((res/Err _) nil)
+    ((res/Ok hits) (unit-equal hits want))))
+
+;; Value equality would miss signed zero.
+(def- unit-equal ((xs (list (pair i64 f64))) (ys (list (pair i64 f64)))) -> bool
+  (cond
+    ((null xs) (null ys))
+    ((null ys) nil)
+    (t (and (fx= (car (car xs)) (car (car ys)))
+            (= (f64->bits (cdr (car xs))) (f64->bits (cdr (car ys))))
+            (unit-equal (cdr xs) (cdr ys))))))
+
+;; SIMD strictly prefers row 1 (1+2^-29) to row 0 (rounds to 1); f64 puts row 0 first (1+2^-28).
+(def- unit-inversion ((q f32-vec)) -> bool
+  (let* ((query (f32-vec-set q 1 0.00006103515625))
+         (a (f32-vec-set (f32-vec-set (f32-vec-make 64 0.0) 0 1.0) 16 0.00006103515625))
+         (slab (f32-vec-set (f32-vec-set a 32 1.0) 33 0.000030517578125)))
+    (match (vc/unit-rows-build slab 32 32 2)
+      ((res/Err _) nil)
+      ((res/Ok rows) (unit-matches rows query 1 (list (cons 0 (vc/vec-scalar-dist (vc/MetricIP) 32 query q))))))))
+
+;; Independently sort all scalar keys. Repeat ordinals' scores to exercise tie eviction below the heap root.
+(def- unit-order ((a (pair i64 f64)) (b (pair i64 f64))) -> i64
+  (cond ((f64< (cdr a) (cdr b)) -1) ((f64> (cdr a) (cdr b)) 1) (t (fx- (car a) (car b)))))
+
+;; Sparse unit vectors vary at the last lane, in the extra SIMD half-block or the scalar tail.
+(def- unit-differential ((dim i64) (q f32-vec) (i i64) (slab !f32-vec) (all (list (pair i64 f64)))) -> bool
+  (if (fx>= i 53)
+    (match (vc/unit-rows-build slab dim dim i)
+      ((res/Err _) nil)
+      ((res/Ok rows) (unit-matches rows q 10 (su/select-topk-by all (lambda (a b) (unit-order a b)) 10))))
+    (let* ((x (f64/ (f64 (fxmod (fx* i 13) 23)) 32.0)) (y (f64sqrt (f64- 1.0 (f64* x x))))
+           (last (fx- dim 1)) (base (fx* i dim))
+           (row (f32-vec-set (f32-vec-set (f32-vec-make dim 0.0) 0 y) last x))
+           (d (vc/vec-scalar-dist (vc/MetricIP) dim q row)))
+      (unit-differential dim q (fx+ i 1) (f32-vec-set (f32-vec-set slab base y) (fx+ base last) x)
+                         (cons (cons i d) all)))))
+
+;; Force both the separated shortlist and a cross-tile rescan, with partial and empty final tiles.
+(def- g-unit-rows () -> bool
+  (let* ((a (f32-vec-set (f32-vec-make 32 0.0) 0 1.0))
+         (q (f32-vec-set a 16 0.00006103515625))
+         (d (vc/vec-scalar-dist (vc/MetricIP) 32 q q))
+         (slab (near-rows 0 (f32-vec-make (fx* 514 33) 0.0)))
+         (v (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 6 0.0) 0 -1.0) 3 1.0) 4 1.0))
+         (x (f32-vec-set (f32-vec-make 2 0.0) 0 1.0)))
+    (and (f64< d -1.0) (unit-inversion q)
+         (unit-differential 24 (f32-vec-set (f32-vec-make 24 0.0) 23 1.0) 0 (f32-vec-make (fx* 53 24) 0.0) nil)
+         (unit-differential 31 (f32-vec-set (f32-vec-make 31 0.0) 30 1.0) 0 (f32-vec-make (fx* 53 31) 0.0) nil)
+         (match (vc/unit-rows-build slab 32 33 514)
+           ((res/Err _) nil)
+           ((res/Ok rows)
+            (and (unit-matches rows q 1 (list (cons 512 d)))
+                 (unit-matches rows q 3 (list (cons 512 d) (cons 513 d) (cons 0 -1.0)))
+                 (fx> (err-code (vc/unit-rows-topk rows q 0)) 0)
+                 (fx> (err-code (vc/unit-rows-topk rows x 1)) 0)
+                 (fx> (err-code (vc/unit-rows-topk rows (f32-vec-make 32 0.0) 1)) 0))))
+         (match (vc/unit-rows-build v 2 2 3)
+           ((res/Err _) nil)
+           ((res/Ok rows)
+            (and (unit-matches rows x 2 (list (cons 2 -1.0) (cons 1 0.0)))
+                 (unit-matches rows x 9 (list (cons 2 -1.0) (cons 1 0.0) (cons 0 1.0))))))
+         (match (vc/unit-rows-build v 2 2 0) ((res/Ok rows) (unit-matches rows x 1 nil)) (_ nil))
+         (fx> (err-code (vc/unit-rows-build v 2 1 3)) 0)
+         (fx> (err-code (vc/unit-rows-build v 2 2 -1)) 0)
+         (fx> (err-code (vc/unit-rows-build v 2 2 1152921504606846975)) 0)
+         (fx> (err-code (vc/unit-rows-build (f32-vec-set v 4 0.0) 2 2 3)) 0)
+         (fx> (err-code (vc/unit-rows-build (f32-vec-set v 4 1.0e30) 2 2 3)) 0))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
@@ -948,4 +1028,5 @@
     ((not (g-max-dim-partial-promote)) 6)
     ((not (g-huge-ef-k-and-edges)) 7)
     ((not (g-unfiltered-allow-all-parity)) 8)
+    ((not (g-unit-rows)) 9)
     (t 0)))

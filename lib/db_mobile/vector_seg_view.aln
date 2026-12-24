@@ -1551,6 +1551,26 @@
              ((bm1 !u8-vec) (if (fx= b 0) bm (u8-vec-set bm (fxshr u 3) b))))
         (build-mbm-scan-notomb raw (fx+ p 192) allowed (fx+ u 8) n bm1 (fx+ cnt hits)))))
 
+  ;; For a gapless certified PK range, the sorted rank is just pk-lo, even for permuted ordinals.
+  (def- pack-by-rank ((raw ext-bytes) (soff i64) (lo i64) (hi i64) (ks (list i64)) (bm !u8-vec) (cnt i64))
+      -> (pair u8-vec i64)
+    (cond
+      ((null ks) (cons bm cnt))
+      ((or (not (fixnump (car ks))) (fx< (car ks) lo) (fx> (car ks) hi))
+       (pack-by-rank raw soff lo hi (cdr ks) bm cnt))
+      (t (let ((u (ext-bytes-u32-at raw (fx+ soff (fx* 12 (fx- (car ks) lo))))))
+           (pack-by-rank raw soff lo hi (cdr ks) (vis-set! bm u) (fx+ cnt 1))))))
+
+  ;; Strictly increasing certified keys fill the interval iff its width is n-1. Compare without fixnum overflow.
+  (def- live-filter ((view VectorSegView) (allowed (map i64 bool)) (n i64)) -> (pair u8-vec i64)
+    (let* ((raw (vectorsegview-raw view)) (soff (vectorsegview-sorted-pk-off view))
+           (last (fx- n 1)) ((bm !u8-vec) (u8-vec-make (fxshr (fx+ n 7) 3) 0)))
+      (bind (lo _a) (read-i61-ext raw soff)
+        (bind (hi _b) (read-i61-ext raw (fx+ soff (fx* last 12)))
+          (if (and (fx<= (map-len allowed) (fxshr n 1)) (= (+ lo last) hi))
+            (pack-by-rank raw (fx+ soff 8) lo hi (map-keys allowed) bm 0)
+            (build-mbm-scan-notomb raw (vsegheader-pk-off (vectorsegview-hdr view)) allowed 0 n bm 0))))))
+
   ;; Build packed match bitmap by scanning ordinals `u..n-1` against `allowed` (tail-rec).
   (def- build-mbm-scan ((view VectorSegView) (ov-bm u8-vec) (allowed (map i64 bool))
                         (u i64) (n i64) (bm !u8-vec) (cnt i64)) -> (pair u8-vec i64)
@@ -1621,8 +1641,7 @@
                                              sords nil qv n n-live-eff matched k ef plan t ov-count)))))
              (t
               (let* ((bp (if (and (fx= (vsegheader-n-live hdr) n) (fx= ov-count 0))
-                           (build-mbm-scan-notomb (vectorsegview-raw view) (vsegheader-pk-off hdr)
-                                                  allowed 0 n (u8-vec-make (fxshr (fx+ n 7) 3) 0) 0)
+                           (live-filter view allowed n)
                            (build-mbm-scan view ov-bm allowed 0 n (u8-vec-make (fxshr (fx+ n 7) 3) 0) 0)))
                      (mbm (car bp)) (matched (cdr bp)) (plan (if exact 1 (select-filter-plan n-live-eff matched k ef))))
                 (cond ((fx<= matched 0) (res/Ok nil))

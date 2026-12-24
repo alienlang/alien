@@ -643,6 +643,20 @@
          dead-empty-ok dead-base-ok empty-prng-ok
          empty-sh-rej hdel-sh-rej oob-del-rej oversize-sh-rej u32-sh-ok)))
 
+;; Sorted rank differs from ordinal. Check both endpoints, crossing zero and out-of-range filter entries.
+(def- dense-filter-parity ((rows (vec (vec f64))) (toks (vec vc/VecToken)) (q (vec f64))) -> bool
+  (match (vs/admv-index-build 1 1 (vc/MetricCosine) 4 4 16 (vec 0 -2 1 -1) rows toks)
+    ((res/Err _) nil)
+    ((res/Ok base)
+     (match (vs/admv-decode (vs/admv-encode base))
+       ((res/Err _) nil)
+       ((res/Ok view)
+        (let ((ends (put (put (map) -2 t) 1 t)) (mixed (put (put (map) -1 t) 2 t))
+              (outside (put (put (map) -3 t) 3 t)))
+          (and (equal (vs/admv-search base q 3 16 t ends) (vs/admv-search view q 3 16 t ends))
+               (equal (vs/admv-search base q 3 16 t mixed) (vs/admv-search view q 3 16 t mixed))
+               (equal (vs/admv-search view q 3 16 t outside) (res/Ok nil)))))))))
+
 ;; Group 7: Zero-copy view-backed admv-decode overlay delete, filtered/exact/compact parity, and empty prng-state preservation.
 (def- g7-view-backed-decode-roundtrip () -> bool
   (let* ((pks (vec 10 20 30 40))
@@ -717,6 +731,7 @@
                    (equal (vs/admv-search b1 q 1 16 t allow1) (vs/admv-search v1 q 1 16 t allow1))
                    (equal (vs/admv-search b1 q 3 16 t nil) (vs/admv-search vc1 q 3 16 t nil))
                    eager-ok
+                   (dense-filter-parity vs toks q)
                    disconn-ann-ok
                    empty-prng-ok
                    (match (vs/admv-decode raw-del)
