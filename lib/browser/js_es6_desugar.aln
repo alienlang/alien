@@ -566,7 +566,8 @@
                                    (let ((av (car tmps))
                                          (iv (cdr tmps)))
                                      (cons (fx+ rb 1)
-                                           (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{var " av) "=(") arr-expr) ");for(var ") iv) "=0;") iv) "<") av) ".length;") iv) "=") iv) "+1){var ") vn) "=") av) "[") iv) "];") body-js) "}}")))))))))))))))))))))
+                                           (cat "{var " av "=(" arr-expr ");for(var " iv "=0;" iv "<" av ".length;"
+                                                iv "=" iv "+1){var " vn "=" av "[" iv "];" body-js "}}")))))))))))))))))))))
   (def- scan-go ((v18s (map str bool)) (fi (? ForIndex)) (s str) (i i64) (n i64) (dep i64) (cap i64) (for-id i64) (sb !strbuf)) -> (res/Result str str)
     (cond
       ((fx> (strbuf-len sb) cap) (res/Err "ES6 desugar output exceeds 128 KiB cap"))
@@ -577,23 +578,23 @@
            ;; Skip single-line `//...` comments so apostrophes/backticks never corrupt lexing.
            ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 47))
             (let ((ni (skip-line-comment s (fx+ i 2) n)))
-              (scan-go v18s fi s ni n dep cap for-id (strbuf-push-str! sb (sub s i ni)))))
+              (scan-go v18s fi s ni n dep cap for-id (strbuf-push-slice! sb s i ni))))
            ;; Skip block `/*...*/` comments cleanly (unterminated fails closed).
            ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 42))
             (let ((ni (skip-block-comment s (fx+ i 2) n)))
               (if (fx< ni 0)
                 (res/Err "unterminated block comment")
-                (scan-go v18s fi s ni n dep cap for-id (strbuf-push-str! sb (sub s i ni))))))
+                (scan-go v18s fi s ni n dep cap for-id (strbuf-push-slice! sb s i ni)))))
            ;; Preserve regex literals verbatim so `/` / `=>` / `` ` `` inside regexes never confuse desugaring (unterminated fails closed).
            ((and (fx= b 47) (regex-can-start? s i))
             (let ((ni (skip-regex-go s (fx+ i 1) n nil)))
               (if (fx< ni 0)
                 (res/Err "unterminated regex literal")
-                (scan-go v18s fi s ni n dep cap for-id (strbuf-push-str! sb (sub s i ni))))))
+                (scan-go v18s fi s ni n dep cap for-id (strbuf-push-slice! sb s i ni)))))
            ;; Preserve single- and double-quoted strings verbatim.
            ((or (fx= b 34) (fx= b 39))
             (let ((ni (skip-quoted s (fx+ i 1) n b)))
-              (scan-go v18s fi s ni n dep cap for-id (strbuf-push-str! sb (sub s i ni)))))
+              (scan-go v18s fi s ni n dep cap for-id (strbuf-push-slice! sb s i ni))))
            ;; Template literal: `` `...` `` (always parenthesize interpolated `+` expressions for unary/mul precedence).
            ((fx= b 96)
             (let ((r (desugar-tpl-go v18s s (fx+ i 1) n (fx+ i 1) t dep cap (strbuf-new 64))))
@@ -624,13 +625,14 @@
                    (scan-go v18s fi1 s (car fo) n dep cap (fx+ for-id 1) (strbuf-push-str! sb (cdr fo))))
                   (t (scan-go v18s fi1 s (fx+ i 3) n dep cap for-id (strbuf-push-str! sb "for")))))
               (let* ((ie (ident-end s i n))
-                     (ar (skip-hws s ie n))
-                     (id (sub s i ie)))
-                (if (and (at-arrow? s ar n) (not (lim/lim-se? id "return")) (not (lim/lim-se? id "case")))
-                  (let ((r (emit-arrow v18s s id (fx+ ar 2) n dep cap)))
+                     (ar (skip-hws s ie n)))
+                (if (and (at-arrow? s ar n)
+                         (not (and (fx= (fx- ie i) 6) (string-eq-at s i "return")))
+                         (not (and (fx= (fx- ie i) 4) (string-eq-at s i "case"))))
+                  (let ((r (emit-arrow v18s s (sub s i ie) (fx+ ar 2) n dep cap)))
                     (if (fx< (car r) 0) (res/Err "invalid single-arg arrow body")
                       (scan-go v18s fi s (car r) n dep cap for-id (strbuf-push-str! sb (cdr r)))))
-                  (scan-go v18s fi s ie n dep cap for-id (strbuf-push-str! sb id))))))
+                  (scan-go v18s fi s ie n dep cap for-id (strbuf-push-slice! sb s i ie))))))
            (t (scan-go v18s fi s (fx+ i 1) n dep cap for-id (strbuf-push-byte! sb b))))))))
   (def- desugar-pass ((v18s (map str bool)) (s str) (dep i64) (cap i64)) -> (res/Result str str)
     (cond
@@ -639,6 +641,10 @@
       (t (scan-go v18s nil s 0 (len s) dep cap 0 (strbuf-new (fx+ (len s) 32))))))
   ;; Desugar bounded ES6 source into ES5-compatible Alien JS-VM source (fail-closed on cap/depth overflow).
   (def v18-es6-desugar ((src str)) -> (res/Result str str)
-    (if (fx> (len src) (V18-ES6-MAX-IN))
-      (res/Err "ES6 input exceeds 64 KiB cap")
-      (desugar-pass (collect-v18-idents src 0 (len src) (map)) src 0 (V18-ES6-MAX-OUT)))))
+    (cond
+      ((fx> (len src) (V18-ES6-MAX-IN)) (res/Err "ES6 input exceeds 64 KiB cap"))
+      ;; Without backtick, slash (comment/regex validation), `=>`, or `for`, the desugar pass is an exact identity.
+      ((and (fx< (bytes-find-byte src 0 96) 0) (fx< (bytes-find-byte src 0 47) 0)
+            (fx< (string-find src "=>" 0) 0) (fx< (string-find src "for" 0) 0))
+       (res/Ok src))
+      (t (desugar-pass (collect-v18-idents src 0 (len src) (map)) src 0 (V18-ES6-MAX-OUT))))))
