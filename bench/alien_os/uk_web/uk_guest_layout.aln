@@ -81,7 +81,10 @@
     (K-MAXRETRY 8) (K-MINMSS 88) (K-RTO-MIN-MS 200) (K-RTO-MAX-MS 8000) (K-RTO-SYN-MS 1000) (K-IDLE-MS 60000) (K-TW-MS 1000)
     ;; Shared region: KV-ready / boot-ready flag, boot barrier counter, Wave 2 KV store, and Wave 6 SPSC render pool.
     (K-SH-READY 0) (K-SH-UP 8) (K-KV 4096) (K-KVN 10000)
+    ;; In the AlienWeb image (no flat KV), 8 x 256 B controls occupy [4096,6144). The 32 x 128 B slots
+    ;; fill [8192,12288) exactly: ring 7, seq & 3 = 3 starts at 12160 and its response word ends at 12232.
     (K-SPSC-CTRL 4096) (K-SPSC-META 8192) (K-SPSC-RING 4) (K-SPSC-RMASK 3) (K-SPSC-SLAB 65536) (K-SPSC-SLABSZ 32768)
+    (K-SPSC-DIRECT-HDR 256) (K-SPSC-DIRECT-CAP 16128) (K-SPSC-DIRECT-BIT 1073741824)
     ;; virtio-mmio v2 register offsets.
     (K-M-MAGIC 0) (K-M-VER 4) (K-M-DEV 8) (K-M-DFEAT 16) (K-M-DFSEL 20) (K-M-GFEAT 32) (K-M-GFSEL 36)
     (K-M-QSEL 48) (K-M-QMAX 52) (K-M-QNUM 56) (K-M-QREADY 68) (K-M-NOTIFY 80) (K-M-STATUS 112)

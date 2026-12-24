@@ -7,7 +7,7 @@
 
 (module uk_alienweb
   (export
-    uk-main finish-spsc-one rdy-chain-commit rdy-chain-pop should-halt-p MAX-RDY-CHAIN)
+    uk-main finish-spsc-one worker-run-one rdy-chain-commit rdy-chain-pop should-halt-p MAX-RDY-CHAIN)
 
   (import web.types :as wt)
   (import web.router :as wr)
@@ -28,7 +28,6 @@
   (extern-c aos-rdy-set-if-pending "aos_rdy_set_if_pending" ((q-ptr i64) (q-len i64) (cid i64)) -> i64)
   (extern-c aos-tcp-rx-ptr "aos_tcp_rx_ptr" ((q-ptr i64) (q-len i64) (cid i64)) -> i64)
   (extern-c aos-tcp-rx-info "aos_tcp_rx_info" ((q-ptr i64) (q-len i64) (cid i64)) -> i64)
-  (extern-c aos-tcp-rx-consume "aos_tcp_rx_consume" ((q-ptr i64) (q-len i64) (cid i64) (n i64)) -> i64)
   (extern-c aos-tcp-set-cur "aos_tcp_set_cur" ((q0-ptr i64) (q0-len i64) (slot i64)) -> i64)
   (extern-c aos-tcp-rx-view-cur "aos_tcp_rx_view_cur" ((q0-ptr i64) (q0-len i64) (slot i64) (gen i64)) -> i64)
   (extern-c aos-tcp-tx-claim "aos_tcp_tx_claim" ((q-ptr i64) (q-len i64) (cid i64) (want i64)) -> i64)
@@ -53,11 +52,16 @@
   (extern-c aos-pal-nqueues "aos_pal_nqueues" ((pm-ptr i64)) -> i64)
   (extern-c aos-vcpu-from-heap-ptr "aos_vcpu_from_heap_ptr" ((pm-ptr i64) (addr i64)) -> i64)
   (extern-c aos-worker-wait-ready "aos_worker_wait_ready" ((s-ptr i64) (s-len i64) (v i64)) -> i64)
-  (extern-c aos-spsc-pick-worker "aos_spsc_pick_worker" ((s-ptr i64) (s-len i64) (io i64) (nq i64) (ncpu i64)) -> i64)
-  (extern-c aos-spsc-push "aos_spsc_push" ((s-ptr i64) (s-len i64) (w i64) (page-id i64) (cid i64) (gen i64) (dev i64)) -> i64)
+  (extern-c aos-spsc-submit "aos_spsc_submit"
+    ((q-ptr i64) (q-len i64) (s-ptr i64) (s-len i64) (io i64) (nq i64) (ncpu i64)
+     (page-id i64) (cid i64) (gen i64) (dev i64) (rx-len i64)) -> i64)
   (extern-c aos-spsc-req-poll "aos_spsc_req_poll" ((s-ptr i64) (s-len i64) (w i64) (seq i64)) -> i64)
   (extern-c aos-spsc-finish "aos_spsc_finish" ((s-ptr i64) (s-len i64) (w i64) (seq i64) (blen i64)) -> i64)
-  (extern-c aos-spsc-resp-poll "aos_spsc_resp_poll" ((s-ptr i64) (s-len i64) (w i64)) -> i64)
+  (extern-c aos-spsc-poll-next "aos_spsc_poll_next" ((s-ptr i64) (s-len i64) (io i64) (nq i64) (ncpu i64)) -> i64)
+  (extern-c aos-spsc-direct-prep "aos_spsc_direct_prep"
+    ((q-ptr i64) (q-len i64) (s-ptr i64) (s-len i64) (cid i64) (w i64) (hlen i64) (blen i64)) -> i64)
+  (extern-c aos-spsc-direct-commit "aos_spsc_direct_commit"
+    ((q-ptr i64) (q-len i64) (s-ptr i64) (s-len i64) (cid i64) (w i64)) -> i64)
   (extern-c aos-spsc-cons-seq "aos_spsc_cons_seq" ((s-ptr i64) (s-len i64) (w i64)) -> i64)
   (extern-c aos-spsc-cons-ack "aos_spsc_cons_ack" ((s-ptr i64) (s-len i64) (w i64)) -> i64)
   (extern-c aos-spsc-meta-load "aos_spsc_meta_load" ((s-ptr i64) (s-len i64) (w i64) (seq i64) (field i64)) -> i64)
@@ -69,6 +73,8 @@
   (def- CONN-STRIDE () -> i64 18432)
   (def- SPSC-SLAB-OFF () -> i64 65536)
   (def- SPSC-SLAB-SZ () -> i64 32768)
+  (def- SPSC-DIRECT-CAP () -> i64 16128)
+  (def- SPSC-DIRECT-BIT () -> i64 1073741824)
   ;; Boot timeline offsets (mirrored from uk_guest_layout.aln) and vendor backfill MMIO register.
   (def- K-T-READY () -> i64 1368)
   (def- K-T-APP () -> i64 1392)
@@ -105,20 +111,31 @@
       ((not (fx= (i64-vec-ref bm i) 0)) t)
       (t (bmap-any bm (fx+ i 1) nw))))
 
-  ;; True when any SPSC helper owned by this I/O vCPU (`w = nq + vcpu, +nq, ... < ncpu`) has an unconsumed job.
-  (def- spsc-inflight-p ((s-ptr i64) (s-len i64) (w i64) (nq i64) (ncpu i64)) -> bool !ffi
+  ;; Match the fused kernel scans: secondary ring r is polled by helper nq + r. An empty range
+  ;; (more orphans than helpers) stays on the local path. Do not carry extra bounds through serve-loop.
+  (def- spsc-ring-range ((io i64) (nq i64) (ncpu i64)) -> (values i64 i64 i64)
+    (let ((nh (fx- ncpu nq)))
+      (cond
+        ((or (fx<= nh 0) (fx> ncpu 8) (fx< io 0) (fx>= io nq)) (values 0 1 0))
+        ((fx< io nh) (values (fx+ nq io) nq ncpu))
+        (t (values (fx- io nh) (fx- nq nh) nh)))))
+
+  ;; True until all jobs in the owned ring range have been acknowledged.
+  (def- spsc-inflight-p ((s-ptr i64) (s-len i64) (w i64) (step i64) (hi i64)) -> bool !ffi
     (cond
-      ((fx>= w ncpu) nil)
-      ((fx>= (aos-spsc-req-poll s-ptr s-len w (aos-spsc-cons-seq s-ptr s-len w)) 0)
-       t)
-      (t (spsc-inflight-p s-ptr s-len (fx+ w nq) nq ncpu))))
+      ((fx>= w hi) nil)
+      ((fx>= (aos-spsc-req-poll s-ptr s-len w (aos-spsc-cons-seq s-ptr s-len w)) 0) t)
+      (t (spsc-inflight-p s-ptr s-len (fx+ w step) step hi))))
 
   ;; True when an I/O vCPU may enter `aos-idle-halt` without losing an in-flight SPSC helper completion wakeup.
   (def should-halt-p ((halt-p bool) (kick1-p bool) (work i64) (has-spsc bool) (sbusy-any bool)
                       (s-ptr i64) (s-len i64) (vcpu i64) (nqueues i64) (ncpu i64)) -> bool !ffi
     (and halt-p
          (or (fx= work 0) kick1-p)
-         (not (and has-spsc (or sbusy-any (spsc-inflight-p s-ptr s-len (fx+ nqueues vcpu) nqueues ncpu))))))
+         (not (and has-spsc
+                   (or sbusy-any
+                       (mv-let (lo step hi) (spsc-ring-range vcpu nqueues ncpu)
+                         (spsc-inflight-p s-ptr s-len lo step hi)))))))
 
   ;; Bounded ready-chain commit/advance used by `serve-loop` PH-RDY: commits one step and either chains via
   ;; `aos-tcp-step-done-any` when `work < MAX-RDY-CHAIN`, or flushes rings and yields `-1` to `PH-POLL` at the cap.
@@ -398,8 +415,23 @@
            (w0 (sys-wall-seconds)))
       (if (fx> w0 0) (fx- w0 (fx/ t0 1000000000)) 0)))
 
-  ;; Pure-Alien helper render-worker loop (q-len == 0): polls its guest-RAM SPSC ring, renders W4 HTML via shared
-  ;; `bwh/w4-page-resp`, writes raw HTML bytes into its fixed guest-RAM slab, and publishes length via release fence.
+  ;; Render a primary or secondary job into the pinned TXB or its ring-specific 32 KiB fallback slab.
+  (def worker-run-one ((s-ptr i64) (s-len i64) (r i64) (seq i64) (pg i64) (hh (list (pair str str)))) -> i64 (!ffi !try)
+    (let* ((ddst (aos-spsc-meta-load s-ptr s-len r seq 5))
+           (resp (bwh/w4-page-resp hh (vec (cons "page" (str pg)))))
+           (html-s (match (wt/webresp-body resp) ((wt/RespHtml doc) (wh/safehtml-bytes doc)) (_ "")))
+           (blen (len html-s)))
+      (cond
+        ((and (not (fx= ddst 0)) (fx> blen 0) (fx<= blen (SPSC-DIRECT-CAP)))
+         (ffi-write-bytes ddst blen html-s)
+         (aos-spsc-finish s-ptr s-len r seq (fxor blen (SPSC-DIRECT-BIT))))
+        ((and (fx> blen 0) (fx<= blen (SPSC-SLAB-SZ)))
+         (let ((slab-ptr (fx+ s-ptr (fx+ (SPSC-SLAB-OFF) (fxshl (fx+ (fxshl r 2) (fxand seq 3)) 15)))))
+           (ffi-write-bytes slab-ptr blen html-s)
+           (aos-spsc-finish s-ptr s-len r seq blen)))
+        (t (aos-spsc-finish s-ptr s-len r seq -2)))))
+
+  ;; Single-ring helpers never test for secondary work in the hot loop.
   (def- worker-loop ((s-ptr i64) (s-len i64) (v i64) (seq i64) (warm-p i64) (idle-cnt i64)
                      (hh (list (pair str str)))) -> i64 (!ffi !try)
     (let ((pg (aos-spsc-req-poll s-ptr s-len v seq)))
@@ -410,16 +442,23 @@
                       warm-p))
                (ic2 (if (fx>= ic1 16) 0 ic1)))
           (worker-loop s-ptr s-len v seq wp1 ic2 hh))
-        (let* ((resp (bwh/w4-page-resp hh (vec (cons "page" (str pg)))))
-               (html-s (match (wt/webresp-body resp) ((wt/RespHtml doc) (wh/safehtml-bytes doc)) (_ "")))
-               (blen (len html-s))
-               (slab-ptr (fx+ s-ptr (fx+ (SPSC-SLAB-OFF) (fxshl (fx+ (fxshl v 2) (fxand seq 3)) 15))))
-               (nseq (if (and (fx> blen 0) (fx<= blen (SPSC-SLAB-SZ)))
-                       (progn
-                         (ffi-write-bytes slab-ptr blen html-s)
-                         (aos-spsc-finish s-ptr s-len v seq blen))
-                       (aos-spsc-finish s-ptr s-len v seq -2))))
-          (worker-loop s-ptr s-len v nseq warm-p 0 hh)))))
+        (worker-loop s-ptr s-len v (worker-run-one s-ptr s-len v seq pg hh) warm-p 0 hh))))
+
+  ;; Give the other ring first refusal after every render. Rotate ring and sequence together, but
+  ;; always warm the physical helper's heap, even if its only work so far came from an orphan.
+  (def- worker-loop-dual ((s-ptr i64) (s-len i64) (v i64) (a i64) (sa i64) (b i64) (sb i64)
+                          (warm-p i64) (idle-cnt i64) (hh (list (pair str str)))) -> i64 (!ffi !try)
+    (let ((pa (aos-spsc-req-poll s-ptr s-len a sa)))
+      (if (fx>= pa 0)
+        (worker-loop-dual s-ptr s-len v b sb a (worker-run-one s-ptr s-len a sa pa hh) warm-p 0 hh)
+        (let ((pb (aos-spsc-req-poll s-ptr s-len b sb)))
+          (if (fx>= pb 0)
+            (worker-loop-dual s-ptr s-len v a sa b (worker-run-one s-ptr s-len b sb pb hh) warm-p 0 hh)
+            (let* ((ic (fx+ idle-cnt 1))
+                   (wp (if (and (fx>= ic 16) (or (fx> sa 0) (fx> sb 0)) (fx< warm-p (WARM-CAP-PAGES)))
+                         (aos-heap-warm 65536 v warm-p (WARM-CAP-PAGES))
+                         warm-p)))
+              (worker-loop-dual s-ptr s-len v a sa b sb wp (if (fx>= ic 16) 0 ic) hh)))))))
 
   ;; Single-owner O(1) in-place tail-recursive event loop across all `ndev` devices on this I/O vCPU.
   ;; Non-SPSC configs run the 2-crossing fast path (`aos_tcp_tx_claim_cur` + `aos_tcp_step_done_any`) with 3-span
@@ -436,64 +475,80 @@
                          (write-fn (fn (str i64 i64) i64 !e))
                          (write3-fn (fn (str str str) i64 !e))) -> i64 (!io !ffi !try !e)
     (cond
-      ;; Phase 4/5: drain completed SPSC jobs across owned workers `wi = nqueues + vcpu, +nqueues, ... < ncpu`.
+      ;; Phase 4/5: drain completed SPSC jobs across all owned workers in 1 fused C-ABI scan (`aos-spsc-poll-next`),
+      ;; using zero-copy direct-TXB commit (`aos-spsc-direct-prep` + 126 B header write + `aos-spsc-direct-commit`).
       ;; For PH-SPSC-RDY, `mask` carries the pending next ready view (`nview`) across the drain.
       ((or (fx= phase (PH-SPSC-POLL)) (fx= phase (PH-SPSC-RDY)))
-       (if (fx>= wi ncpu)
-         (progn
-           (if (fx> did 0) (flush-devs-loop q-base m-base 0 ndev))
-           (cond
-             ((fx= phase (PH-SPSC-POLL))
-              (let ((r0 (aos-net-poll-any q-base q-len m-base m-len ndev rr-dev)))
-                (cond
-                  ((fx= r0 -1)
-                   (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
-                     conns live cwait sbusy credit peak-cred cred-waits rep-cur rep-pk rep-cw opts wall-off-s
-                     now-ns env next-tmo-ns warm-p (fx+ served did)
-                     (PH-POLL) ndev rr-dev 0 0 0 (fx+ work did) idle-cnt freed handler write-fn write3-fn))
-                  ((fx= r0 -2)
-                   (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
-                     conns live cwait sbusy credit peak-cred cred-waits rep-cur rep-pk rep-cw opts wall-off-s
-                     now-ns env next-tmo-ns warm-p (fx+ served did)
-                     (PH-POLL) ndev (next-rr-dev rr-dev ndev) 0 0 0 (fx+ work (fx+ did 1)) idle-cnt freed handler write-fn write3-fn))
-                  (t
-                   (let ((d0 (fxand (fxshr r0 57) 7)))
+       (let ((hit (aos-spsc-poll-next s-ptr s-len vcpu nqueues ncpu)))
+         (if (fx< hit 0)
+           (progn
+             (if (fx> did 0) (flush-devs-loop q-base m-base 0 ndev))
+             (cond
+               ((fx= phase (PH-SPSC-POLL))
+                (let ((r0 (aos-net-poll-any q-base q-len m-base m-len ndev rr-dev)))
+                  (cond
+                    ((fx= r0 -1)
                      (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
                        conns live cwait sbusy credit peak-cred cred-waits rep-cur rep-pk rep-cw opts wall-off-s
                        now-ns env next-tmo-ns warm-p (fx+ served did)
-                       (PH-RDY) d0 (next-rr-dev d0 ndev) 0 r0 0 (fx+ work (fx+ did 1)) idle-cnt freed handler write-fn write3-fn))))))
-             ((fx< mask 0)
-              (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
-                conns live cwait sbusy credit peak-cred cred-waits rep-cur rep-pk rep-cw opts wall-off-s
-                now-ns env next-tmo-ns warm-p (fx+ served did)
-                (PH-POLL) ndev rr-dev 0 0 0 (fx+ work did) idle-cnt freed handler write-fn write3-fn))
-             (t
-              (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
-                conns live cwait sbusy credit peak-cred cred-waits rep-cur rep-pk rep-cw opts wall-off-s
-                now-ns env next-tmo-ns warm-p (fx+ served did)
-                (PH-RDY) (fxand (fxshr mask 57) 7) rr-dev 0 mask 0 (fx+ work did) idle-cnt freed handler write-fn write3-fn))))
-         (let ((blen (aos-spsc-resp-poll s-ptr s-len wi)))
-           (if (fx= blen -1)
-             (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
-               conns live cwait sbusy credit peak-cred cred-waits rep-cur rep-pk rep-cw opts wall-off-s
-               now-ns env next-tmo-ns warm-p served
-               phase dev rr-dev (fx+ wi nqueues) mask did work idle-cnt freed handler write-fn write3-fn)
-             (let* ((seq (aos-spsc-cons-seq s-ptr s-len wi))
-                    (cid (aos-spsc-meta-load s-ptr s-len wi seq 2))
-                    (gen (aos-spsc-meta-load s-ptr s-len wi seq 3))
-                    (d (aos-spsc-meta-load s-ptr s-len wi seq 4))
-                    (slot (fx+ (fxshl d 8) cid))
-                    (qp (fx+ q-base (fx* d (DEV-Q-LEN)))))
-               (mv-let (nc cr1 lv1 clr-cw f1)
-                 (finish-spsc-one qp s-ptr s-len cid gen wi seq blen (vec-ref conns slot) hh credit opts now-ns)
-                 (let* ((_ak (aos-spsc-cons-ack s-ptr s-len wi))
-                        (u1 (h1/h1credit-used-bytes cr1))
-                        (pk1 (if (fx> u1 peak-cred) u1 peak-cred)))
+                       (PH-POLL) ndev rr-dev 0 0 0 (fx+ work did) idle-cnt freed handler write-fn write3-fn))
+                    ((fx= r0 -2)
+                     (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
+                       conns live cwait sbusy credit peak-cred cred-waits rep-cur rep-pk rep-cw opts wall-off-s
+                       now-ns env next-tmo-ns warm-p (fx+ served did)
+                       (PH-POLL) ndev (next-rr-dev rr-dev ndev) 0 0 0 (fx+ work (fx+ did 1)) idle-cnt freed handler write-fn write3-fn))
+                    (t
+                     (let ((d0 (fxand (fxshr r0 57) 7)))
+                       (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
+                         conns live cwait sbusy credit peak-cred cred-waits rep-cur rep-pk rep-cw opts wall-off-s
+                         now-ns env next-tmo-ns warm-p (fx+ served did)
+                         (PH-RDY) d0 (next-rr-dev d0 ndev) 0 r0 0 (fx+ work (fx+ did 1)) idle-cnt freed handler write-fn write3-fn))))))
+               ((fx< mask 0)
+                (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
+                  conns live cwait sbusy credit peak-cred cred-waits rep-cur rep-pk rep-cw opts wall-off-s
+                  now-ns env next-tmo-ns warm-p (fx+ served did)
+                  (PH-POLL) ndev rr-dev 0 0 0 (fx+ work did) idle-cnt freed handler write-fn write3-fn))
+               (t
+                (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
+                  conns live cwait sbusy credit peak-cred cred-waits rep-cur rep-pk rep-cw opts wall-off-s
+                  now-ns env next-tmo-ns warm-p (fx+ served did)
+                  (PH-RDY) (fxand (fxshr mask 57) 7) rr-dev 0 mask 0 (fx+ work did) idle-cnt freed handler write-fn write3-fn))))
+           (let* ((w (fxand hit 7))
+                  (cid (fxand (fxshr hit 3) 255))
+                  (d (fxand (fxshr hit 11) 7))
+                  (dir (fxand (fxshr hit 14) 1))
+                  (bl16 (fxand (fxshr hit 16) 65535))
+                  (blen (if (fx= bl16 65535) -2 bl16))
+                  (slot (fx+ (fxshl d 8) cid))
+                  (qp (fx+ q-base (fx* d (DEV-Q-LEN))))
+                  (cur (vec-ref conns slot))
+                  (head0 (if (and (fx= dir 1) (not (null cur)) (fx> blen 0))
+                           (h1/web-h1-conn-cached-head cur opts hh blen)
+                           nil))
+                  (hlen (if (null head0) 0 (len head0)))
+                  (hdst (aos-spsc-direct-prep qp (DEV-Q-LEN) s-ptr s-len cid w hlen blen)))
+             (if (and (fx> hdst 0) (not (null cur)) (not (null head0)))
+               (progn
+                 (ffi-write-bytes hdst hlen head0)
+                 (aos-spsc-direct-commit qp (DEV-Q-LEN) s-ptr s-len cid w)
+                 (let ((nc (h1/web-h1-conn-commit-fast cur opts now-ns)))
                    (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
-                     (vec-set conns slot nc) (bmap-set live slot lv1) (if clr-cw (bmap-set cwait slot nil) cwait)
-                     (bmap-set sbusy slot nil)
-                     cr1 pk1 cred-waits rep-cur rep-pk rep-cw opts wall-off-s now-ns env next-tmo-ns warm-p served
-                     phase dev rr-dev wi mask (fx+ did 1) work idle-cnt (or freed f1) handler write-fn write3-fn))))))))
+                     (vec-set conns slot nc) (bmap-set live slot t) cwait (bmap-set sbusy slot nil)
+                     credit peak-cred cred-waits rep-cur rep-pk rep-cw opts wall-off-s now-ns env next-tmo-ns warm-p served
+                     phase dev rr-dev 0 mask (fx+ did 1) work idle-cnt freed handler write-fn write3-fn)))
+               (let* ((seq (aos-spsc-cons-seq s-ptr s-len w))
+                      (gen (aos-spsc-meta-load s-ptr s-len w seq 3))
+                      (fblen (if (fx= dir 1) -2 blen)))
+                 (mv-let (nc cr1 lv1 clr-cw f1)
+                   (finish-spsc-one qp s-ptr s-len cid gen w seq fblen cur hh credit opts now-ns)
+                   (let* ((_ak (aos-spsc-cons-ack s-ptr s-len w))
+                          (u1 (h1/h1credit-used-bytes cr1))
+                          (pk1 (if (fx> u1 peak-cred) u1 peak-cred)))
+                     (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
+                       (vec-set conns slot nc) (bmap-set live slot lv1) (if clr-cw (bmap-set cwait slot nil) cwait)
+                       (bmap-set sbusy slot nil)
+                       cr1 pk1 cred-waits rep-cur rep-pk rep-cw opts wall-off-s now-ns env next-tmo-ns warm-p served
+                       phase dev rr-dev 0 mask (fx+ did 1) work idle-cnt (or freed f1) handler write-fn write3-fn)))))))))
 
       ;; Phase 0: poll all `ndev` devices in one C-ABI crossing (`aos-net-poll-any`) or finish round -> timers / cwait / halt.
       ((fx= phase (PH-POLL))
@@ -502,7 +557,7 @@
           (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
             conns live cwait sbusy credit peak-cred cred-waits rep-cur rep-pk rep-cw opts wall-off-s
             now-ns env next-tmo-ns warm-p served
-            (PH-SPSC-POLL) 0 rr-dev (fx+ nqueues vcpu) 0 0 work idle-cnt freed handler write-fn write3-fn))
+            (PH-SPSC-POLL) 0 rr-dev 0 0 0 work idle-cnt freed handler write-fn write3-fn))
          ((fx< dev ndev)
           (let* ((sdev (if (fx= dev 0) rr-dev dev))
                  (r0 (aos-net-poll-any q-base q-len m-base m-len ndev sdev)))
@@ -537,7 +592,7 @@
             now-ns env next-tmo-ns warm-p served
             (PH-CWAIT) 0 rr-dev 0 0 0 work 0 nil handler write-fn write3-fn))
          (t
-          (let* ((sb-any (and has-spsc (bmap-any sbusy 0 nw)))
+          (let* ((sb-any (and halt-p has-spsc (bmap-any sbusy 0 nw)))
                  (cur (h1/h1credit-used-bytes credit))
                  (pk (if (fx> cur peak-cred) cur peak-cred))
                  (do-halt (should-halt-p halt-p kick1-p work has-spsc sb-any s-ptr s-len vcpu nqueues ncpu))
@@ -600,28 +655,39 @@
                    (pfin (not (fx= (fxand (fxshr mask 32) 1) 0)))
                    (rx-ptr (fx+ qp (fx+ (CONN-RXB-BASE) (fx+ (fx* cid (CONN-STRIDE)) rxoff))))
                    (rx-str (if (fx> rx-len 0) (ffi-read-str rx-ptr rx-len) ""))
-                   (w-spsc (if (and has-spsc (fx> rx-len 0) (not pfin))
-                             (aos-spsc-pick-worker s-ptr s-len vcpu nqueues ncpu)
-                             -1))
-                   (pg-spsc (if (fx>= w-spsc 0)
+                   (pg-spsc (if (and has-spsc (fx> rx-len 0) (not pfin))
                               (let ((req (h1/web-h1-conn-try-fast-get cur opts rx-str rx-len nil)))
                                 (if (and (not (null req)) (h1/web-h1-conn-has-cached-hdrs cur hh))
                                   (parse-w4-page-path (wt/webreq-path req))
                                   -1))
-                              -1)))
-              (if (and (fx>= pg-spsc 0) (fx>= (aos-spsc-push s-ptr s-len w-spsc pg-spsc cid (h1/h1conn-gen cur) dev) 0))
-                (progn
-                  (aos-tcp-rx-consume qp (DEV-Q-LEN) cid rx-len)
-                  (let ((nview (rdy-chain-pop q-base q-len m-base m-len dev work)))
-                    (if (fx< nview 0)
-                      (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
-                        conns live cwait (bmap-set sbusy slot t) credit peak-cred cred-waits rep-cur rep-pk rep-cw opts wall-off-s
-                        now-ns env next-tmo-ns warm-p (fx+ served 1)
-                        (PH-POLL) ndev (next-rr-dev dev ndev) 0 0 0 work idle-cnt freed handler write-fn write3-fn)
-                      (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
-                        conns live cwait (bmap-set sbusy slot t) credit peak-cred cred-waits rep-cur rep-pk rep-cw opts wall-off-s
-                        now-ns env next-tmo-ns warm-p (fx+ served 1)
-                        (PH-RDY) (fxand (fxshr nview 57) 7) rr-dev 0 nview (fx+ did 1) (fx+ work 1) idle-cnt freed handler write-fn write3-fn))))
+                              -1))
+                   ;; Keep both the retry poll and its branch off the local path. Ring 0 is a successful submit.
+                   (dispatch
+                     (cond
+                       ((fx< pg-spsc 0) 0)
+                       ((fx>= (aos-spsc-submit qp (DEV-Q-LEN) s-ptr s-len vcpu nqueues ncpu pg-spsc cid
+                                (h1/h1conn-gen cur) dev rx-len) 0) 1)
+                       ((fx>= (aos-spsc-poll-next s-ptr s-len vcpu nqueues ncpu) 0) -1)
+                       (t 0))))
+              (if (not (fx= dispatch 0))
+                (if (fx< dispatch 0)
+                  ;; A full ring has completed. Drain before retrying the unconsumed ready view.
+                  (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
+                    conns live cwait sbusy credit peak-cred cred-waits rep-cur rep-pk rep-cw opts wall-off-s
+                    now-ns env next-tmo-ns warm-p served
+                    (PH-SPSC-RDY) dev rr-dev 0 mask 0 work idle-cnt freed handler write-fn write3-fn)
+                 (let ((nview (rdy-chain-pop q-base q-len m-base m-len dev work))
+                       (d1 (fx+ did 1)))
+                   (if (or (fx< nview 0) (fx= (fxand d1 3) 0))
+                     (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
+                       conns live cwait (bmap-set sbusy slot t) credit peak-cred cred-waits rep-cur rep-pk rep-cw opts wall-off-s
+                       now-ns env next-tmo-ns warm-p (fx+ served 1)
+                       (PH-SPSC-RDY) dev (next-rr-dev dev ndev) 0 nview 0 (if (fx>= nview 0) (fx+ work 1) work)
+                       idle-cnt freed handler write-fn write3-fn)
+                     (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
+                       conns live cwait (bmap-set sbusy slot t) credit peak-cred cred-waits rep-cur rep-pk rep-cw opts wall-off-s
+                       now-ns env next-tmo-ns warm-p (fx+ served 1)
+                       (PH-RDY) (fxand (fxshr nview 57) 7) rr-dev 0 nview d1 (fx+ work 1) idle-cnt freed handler write-fn write3-fn))))
                 (mv-let (nc cr1 consumed sfl hcalls)
                   (h1/web-h1-conn-step-mv3 cur credit opts rx-str 0 rx-len pfin now-ns env handler write-fn write3-fn)
                   (let* ((closed (not (fx= (fxand sfl 4) 0)))
@@ -642,7 +708,7 @@
                          (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
                            conns1 live1 cwait1 sbusy cr1 pk1 cw1 rep-cur rep-pk rep-cw opts wall-off-s
                            now-ns env next-tmo-ns warm-p (fx+ served 1)
-                           (PH-SPSC-RDY) dev (next-rr-dev dev ndev) (fx+ nqueues vcpu) nview 0 (if (fx>= nview 0) (fx+ work 1) work)
+                           (PH-SPSC-RDY) dev (next-rr-dev dev ndev) 0 nview 0 (if (fx>= nview 0) (fx+ work 1) work)
                            idle-cnt (or freed f1) handler write-fn write3-fn)))
                       ((fx< nview 0)
                        (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
@@ -775,9 +841,13 @@
              (_f (ffi-free-buf probe 4096)))
         (if (fx< v 0)
           (aos-fatal q-ptr (DEV-Q-LEN) -22)
-          (progn
+          (let* ((nq (aos-pal-nqueues 65536))
+                 (nh (fx- (aos-pal-ncpu 65536) nq))
+                 (hh (bwh/html-hdrs)))
             (aos-worker-wait-ready s-ptr s-len v)
-            (worker-loop s-ptr s-len v 0 0 0 (bwh/html-hdrs)))))
+            (if (and (fx> nh 0) (fx< nh nq))
+              (worker-loop-dual s-ptr s-len v v 0 (fx- v nq) 0 0 0 hh)
+              (worker-loop s-ptr s-len v 0 0 0 hh)))))
       (let* ((_t0 (aos-boot-t0 q-ptr (DEV-Q-LEN)))
              (ndev (aos-boot-ndev q-ptr (DEV-Q-LEN)))
              (appmode (aos-boot-appmode q-ptr (DEV-Q-LEN)))
@@ -800,7 +870,8 @@
                      (hh (bwh/html-hdrs))
                      (ncpu (aos-pal-ncpu 65536))
                      (nqueues (aos-pal-nqueues 65536))
-                     (has-spsc (and (fx> ncpu nqueues) (fx< (fx+ nqueues vcpu) ncpu)))
+                     (has-spsc (and (fx> ncpu nqueues)
+                                    (mv-let (lo _step hi) (spsc-ring-range vcpu nqueues ncpu) (fx< lo hi))))
                      (total (fxshl ndev 8))
                      (nw (fxshl ndev 3))
                      ((conns (!vec (? h1/H1Conn))) (vec-make total nil))
