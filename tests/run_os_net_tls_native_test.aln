@@ -3,7 +3,9 @@
 ;;;
 ;;; Covers every Wave 4 test bullet in docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Section 9.2 and
 ;;; every adversarial review regression (H2, H3, M1..M5, M7, L1..L5, ANET4-L1, ANET4-L2).
-;;; Usage: tests/run_os_net_tls_native_test.aln [--smaps-child [--reads PATH one|many]]
+;;; Usage: tests/run_os_net_tls_native_test.aln
+;;;   [--smaps-child [--reads PATH one|many | --big FIXTURE OVER | --race DIR | --swap DIR |
+;;;   --report]]
 
 (import result :as res)
 (import sh :as sh)
@@ -18,6 +20,7 @@
 (import os.net_http1_codec :as h1c)
 (import os.net_entropy_hal :as ent)
 (import os.net_t1_tls_loop :as t1tls)
+(import os.net_t1_tls_ca_loop :as t1ca)
 
 ;; Record one boolean check and print diagnostic on failure.
 (def- chk ((ok bool) (name str) (acc bool)) -> bool !io
@@ -417,6 +420,42 @@
 (def- smaps-live-ro () -> i64 !fs-ro
   (t1tls/t1-tls-read-smaps-anon-gc-bytes))
 
+;; Capability pin: the T1-TLS-CA total-Rss file reader stays callable with only !fs-ro.
+(def- ca-rss-at-ro ((path str)) -> i64 !fs-ro
+  (t1ca/t1-tls-ca-read-smaps-rss-bytes-at path))
+
+;; Capability pin: the T1-TLS-CA 4-metric report stays callable with only !fs-ro.
+(def- ca-metrics-ro () -> t1ca/T1TlsCaQualMetrics !fs-ro
+  (t1ca/t1-tls-ca-measure-metrics))
+
+;; Capability pin: the T1-TLS-CA report on given files stays callable with only !fs-ro.
+(def- ca-metrics-at-ro ((smaps str) (rollup str)) -> t1ca/T1TlsCaQualMetrics !fs-ro
+  (t1ca/t1-tls-ca-measure-metrics-at smaps rollup))
+
+;; The raise message of the T1-TLS-CA report on files smaps and rollup ("" if it returns).
+(def- ca-report-at-msg ((smaps str) (rollup str)) -> str (!fs-ro !try)
+  (match (res/from-try (xa-try (lambda () -> i64
+           (t1ca/t1tlscaqualmetrics-process-rss-bytes (ca-metrics-at-ro smaps rollup)))))
+    ((res/Ok _) "")
+    ((res/Err e) e)))
+
+;; The raise message of the live T1-TLS-CA report ("" if it returns).
+(def- ca-report-msg () -> str (!fs-ro !try)
+  (match (res/from-try (xa-try (lambda () -> i64
+           (t1ca/t1tlscaqualmetrics-process-rss-bytes (ca-metrics-ro)))))
+    ((res/Ok _) "")
+    ((res/Err e) e)))
+
+;; True iff, within `tries` reports, the report's process Rss equals a direct total-Rss read
+;; of /proc/self/smaps right after it (a first-run code path can fault in more text pages).
+(def- ca-rss-matches-p ((tries i64)) -> bool !fs-ro
+  (cond
+    ((fx<= tries 0) nil)
+    ((fx= (t1ca/t1tlscaqualmetrics-process-rss-bytes (ca-metrics-ro))
+          (ca-rss-at-ro "/proc/self/smaps"))
+     t)
+    (t (ca-rss-matches-p (fx- tries 1)))))
+
 ;; True iff, within `tries` back-to-back attempts, the live sampler equals the file reader on
 ;; /proc/self/smaps (a first-ever read can map arena pages that only the next read sees).
 (def- smaps-live-matches-p ((tries i64)) -> bool !fs-ro
@@ -425,11 +464,19 @@
     ((fx= (smaps-live-ro) (smaps-at-ro "/proc/self/smaps")) t)
     (t (smaps-live-matches-p (fx- tries 1)))))
 
-;; Read smaps file p, mapping a raised I/O error to -2 (a value the reader never returns).
-(def- smaps-try-at ((p str)) -> i64 (!fs-ro !try)
-  (match (res/from-try (xa-try (lambda () -> i64 (smaps-at-ro p))))
-    ((res/Ok v) v)
-    ((res/Err _) -2)))
+;; Read smaps file p with the T1-TLS anon GC reader (ca nil) or the T1-TLS-CA total-Rss
+;; reader (ca t): (result . ""), or (-2 . message) when it raises (-2 is never a result).
+(def- smaps-try-at ((ca bool) (p str)) -> (pair i64 str) (!fs-ro !try)
+  (match (res/from-try (xa-try (lambda () -> i64 (if ca (ca-rss-at-ro p) (smaps-at-ro p)))))
+    ((res/Ok v) (cons v ""))
+    ((res/Err e) (cons -2 e))))
+
+;; One reader case: path, the expected (T1-TLS anon GC . T1-TLS-CA total Rss) results (-2 =
+;; raised; gc -3 = the T1-TLS reader is not run, a FIFO would block it), text the T1-TLS-CA
+;; raise message must contain ("": no raise) and a name.
+(def- rcase ((p str) (gc i64) (ca i64) (why str) (name str))
+  -> (pair str (pair (pair i64 i64) (pair str str)))
+  (cons p (cons (cons gc ca) (cons why name))))
 
 ;; True iff a plain read-file of p raises (false as root, which can read a mode-000 file).
 (def- read-raises-p ((p str)) -> bool (!fs-ro !try)
@@ -437,19 +484,43 @@
     ((res/Ok _) nil)
     ((res/Err _) t)))
 
-;; Check each (path . (expected . name)) smaps reader case in order (-2 = raised).
-(def- smaps-cases-loop ((cs (list (pair str (pair i64 str)))) (acc bool)) -> bool
-  (!io !fs-ro !try)
+;; Check each rcase against both smaps readers in order.
+(def- smaps-cases-loop ((cs (list (pair str (pair (pair i64 i64) (pair str str))))) (acc bool))
+  -> bool (!io !fs-ro !try)
   (if (null cs)
     acc
     (let* ((c (car cs))
-           (got (smaps-try-at (car c)))
-           (want (car (cdr c))))
+           (want (car (cdr c)))
+           (why (car (cdr (cdr c))))
+           (gc (if (fx= (car want) -3) -3 (car (smaps-try-at nil (car c)))))
+           (ca (smaps-try-at t (car c))))
       (smaps-cases-loop
         (cdr cs)
-        (chk (fx= got want)
-             (cat "smaps reader: " (cdr (cdr c)) " (want " (str want) ", got " (str got) ")")
+        (chk (and (fx= gc (car want)) (fx= (car ca) (cdr want))
+                  (if (equal why "") (equal (cdr ca) "") (s/contains (cdr ca) why)))
+             (cat "smaps readers: " (cdr (cdr (cdr c))) " (want " (str (car want)) "/"
+                  (str (cdr want)) " " why ", got " (str gc) "/" (str (car ca)) " "
+                  (cdr ca) ")")
              acc)))))
+
+;; One T1-TLS-CA report-on-files check: gc and rss metrics, or the raise text when want-gc
+;; is -2.
+(def- ca-report-case ((sm str) (ro str) (gc i64) (rss i64) (why str) (name str) (acc bool))
+  -> bool (!io !fs-ro !try)
+  (if (fx= gc -2)
+    (let ((e (ca-report-at-msg sm ro)))
+      (chk (and (not (equal why "")) (s/contains e why))
+           (cat "T1-TLS-CA report on files: " name " (want a raise with " why ", got " e ")")
+           acc))
+    (let* ((m (ca-metrics-at-ro sm ro))
+           (g (t1ca/t1tlscaqualmetrics-host-gc-smaps-bytes m))
+           (r (t1ca/t1tlscaqualmetrics-process-rss-bytes m)))
+      (chk (and (fx= g gc) (fx= r rss)
+                (fx= (t1ca/t1tlscaqualmetrics-logical-static-bytes m) 174576)
+                (not (t1ca/t1tlscaqualmetrics-bare-metal-qualified m)))
+           (cat "T1-TLS-CA report on files: " name " (want " (str gc) "/" (str rss) ", got "
+                (str g) "/" (str r) ")")
+           acc))))
 
 ;; Parse the unsigned decimal at s[pos..] (-1 when no digit is present).
 (def- parse-dec-at ((s str) (pos i64) (acc i64) (seen bool)) -> i64
@@ -460,11 +531,13 @@
       (seen acc)
       (t -1))))
 
-;; Child --reads mode: read fixture `path` n times; 0 iff every read sums exactly 65,536 B.
+;; Child --reads mode: read fixture `path` n times with both readers; 0 iff every read sums
+;; exactly 65,536 B.
 (def- run-smaps-reads ((path str) (i i64) (n i64)) -> i64 !fs-ro
   (cond
     ((fx>= i n) 0)
-    ((fx= (smaps-at-ro path) 65536) (run-smaps-reads path (fx+ i 1) n))
+    ((and (fx= (smaps-at-ro path) 65536) (fx= (ca-rss-at-ro path) 65536))
+     (run-smaps-reads path (fx+ i 1) n))
     (t 1)))
 
 ;; Run the GC64K child's --reads mode (1 or 2,049 reads) with ALIEN_GC_STATS=1 (a custom-CLI
@@ -509,6 +582,15 @@
   (let* ((smaps-start (t1tls/t1-tls-read-smaps-anon-gc-bytes))
          ;; An absent path must read -1 without touching the heap (no xa-try symbol interning).
          (miss (smaps-at-ro "/proc/self/absent-smaps"))
+         ;; Same for the T1-TLS-CA reader; that read and a whole CA report must leave the live
+         ;; sample as it was: an xa-try maps the lazy symbol table, a per-line substring scan
+         ;; grows the resident reader arena.
+         (ca-pre (smaps-live-ro))
+         (ca-miss (ca-rss-at-ro "/proc/self/absent-smaps"))
+         (ca-m (ca-metrics-ro))
+         (ca-moved (fx- (smaps-live-ro) ca-pre))
+         (ca-gc (t1ca/t1tlscaqualmetrics-host-gc-smaps-bytes ca-m))
+         (ca-rss (t1ca/t1tlscaqualmetrics-process-rss-bytes ca-m))
          (pol (build-t1-tls-pol 8192))
          (br (res/ok-val (cs/net-broker-boot 1 1000 pol nil nil (cs/net-boot-prereqs-ok))))
          (e2 (ent/hal-entropy-v2-test-new 11 22 1 (rep-byte 42 1024)))
@@ -537,12 +619,18 @@
          (smaps-peak (if (fx> smaps-steady (cdr (cdr churn))) smaps-steady (cdr (cdr churn))))
          (delta (fx- smaps-steady smaps-start))
          (same (smaps-live-matches-p 8))
+         (ca-same (ca-rss-matches-p 8))
          ;; Controlled residency change: a live 512 KiB object must raise the live sample.
          (big (rep-byte 122 524288))
          (grew (fx- (smaps-live-ro) smaps-steady)))
     (if (and (car churn)
              (fx= miss -1)
              same
+             (fx= ca-miss -1)
+             (fx= ca-moved 0)
+             (fx= ca-gc ca-pre)
+             (fx> ca-rss ca-gc)
+             ca-same
              (fx> smaps-steady 0)
              (fx<= smaps-peak (t1tls/T1-TLS-GC-OVERLAP-LIMIT-BYTES))
              (fx<= delta (t1tls/T1-TLS-STEADY-HEAP-LIMIT-BYTES))
@@ -552,69 +640,611 @@
       (progn
         (print (cat "[PASS] smaps-child: start=" (str smaps-start) " B touched=" (str smaps-touched)
                     " B peak=" (str smaps-peak) " B (<= 512 KiB) delta=" (str delta)
-                    " B (<= 256 KiB) plateau=0B-growth grew=" (str grew) " B (>= 256 KiB)"))
+                    " B (<= 256 KiB) plateau=0B-growth grew=" (str grew) " B (>= 256 KiB)"
+                    " ca-gc=" (str ca-gc) " B ca-rss=" (str ca-rss) " B ca-moved=0 B"))
         0)
       (progn
         (print-err (cat "[FAIL] smaps-child: ok=" (str (car churn))
                         " start=" (str smaps-start) " touched=" (str smaps-touched)
                         " peak-early=" (str peak-early) " peak=" (str smaps-peak)
                         " steady=" (str smaps-steady) " delta=" (str delta)
-                        " miss=" (str miss) " grew=" (str grew) " same=" (if same "1" "0")))
+                        " miss=" (str miss) " grew=" (str grew) " same=" (if same "1" "0")
+                        " ca-miss=" (str ca-miss) " ca-pre=" (str ca-pre)
+                        " ca-moved=" (str ca-moved) " ca-gc=" (str ca-gc)
+                        " ca-rss=" (str ca-rss) " ca-same=" (if ca-same "1" "0")))
         1))))
 
-;; Test 5a: smaps file reader contract. Distinct sums; 0 (never -1) for empty or zero-total
-;; input; -1 only when sys-stat finds no entry (missing, non-directory or overlong component,
-;; dangling link); a raise for directories and unreadable files, after which it still works.
-(def- test-smaps-reader-contract () -> bool (!io !fs-ro !fs !exec !try)
-  (let* ((w (sh/mktemp-dir "alien-t1-tls-smaps"))
-         (one (cat w "/one.txt"))
-         (mixed (cat w "/mixed.txt"))
-         (zero (cat w "/zero.txt"))
-         (empty (cat w "/empty.txt"))
-         (dead (cat w "/dangling"))
-         (link (cat w "/link"))
-         (locked (cat w "/locked.txt"))
-         (anon64 "7f000000-7f010000 rw-p 00000000 00:00 0\nRss: 64 kB\n")
+;; Byte length of the live /proc/self/smaps text, read off the managed heap.
+(def- smaps-text-len () -> i64 !fs-ro
+  (with-arena (len (read-file "/proc/self/smaps"))))
+
+;; Map the first page of fd again (each mapping is its own VMA) until /proc/self/smaps
+;; passes target bytes or all 256 runtime mmap slots are used: the live handles.
+(def- map-until ((fd i64) (target i64) (hs (list i64)) (n i64)) -> (list i64) !fs-ro
+  (if (or (fx>= n 256) (fx> (smaps-text-len) target))
+    hs
+    (let ((h (fd-mmap-ro fd 4096 0)))
+      (if (fx< h 0) hs (map-until fd target (cons h hs) (fx+ n 1))))))
+
+;; Unmap every handle in hs.
+(def- unmap-all ((hs (list i64))) -> i64 !fs-ro
+  (if (null hs) 0 (progn (fd-munmap (car hs)) (unmap-all (cdr hs)))))
+
+;; Which of three reads fail closed with their exact message: the report (1), a total-Rss read
+;; of /proc/self/smaps (2), both over the text cap, and one of the regular file `over`, raised
+;; before it is read (4).
+(def- big-probes ((over str)) -> i64 (!fs-ro !try)
+  (let ((text-msg "t1-tls-ca smaps: text over 262144 B: /proc/self/smaps")
+        (file-msg (cat "t1-tls-ca smaps: file over 262144 B: " over)))
+    (fx+ (if (s/contains (ca-report-msg) text-msg) 1 0)
+         (fx+ (if (s/contains (cdr (smaps-try-at t "/proc/self/smaps")) text-msg) 2 0)
+              (if (s/contains (cdr (smaps-try-at t over)) file-msg) 4 0)))))
+
+;; big-probes from `pad` bytes further up the nursery. An arena starts at the nursery's top, so
+;; the last page a read touches moves up with every small allocation before it (messages, whose
+;; lengths follow the path's): warming the pages past a pad larger than all of those keeps them
+;; out of a later sample, while snapshot text left on the managed heap still passes the pad.
+(def- big-warm ((over str) (pad i64)) -> i64 (!fs-ro !try)
+  (with-arena
+    (let ((fill (rep-byte 112 pad)))
+      (if (fx= (len fill) pad) (big-probes over) -1))))
+
+;; Child --big mode (GC64K): grow /proc/self/smaps past the T1-TLS-CA reader's 256 KiB text
+;; cap (but well inside its arena) with mappings of the long-named fixture fx. The report and
+;; the reader must then fail closed on it without moving the live sample, the regular file
+;; `over` must raise before it is read, and the report must work again once unmapped.
+(def- run-smaps-big ((fx str) (over str)) -> i64 (!io !fs-ro !fs !try)
+  (let* ((fd (fd-open fx 0 0))
+         (hs (map-until fd 278528 nil 0))
+         (sz (smaps-text-len))
+         ;; Warm up twice: the first xa-try maps the lazy symbol table, which lengthens smaps.
+         (warm (fx+ (big-warm over 16384) (big-warm over 16384)))
+         (pre (smaps-live-ro))
+         (hits (big-probes over))
+         (moved (fx- (smaps-live-ro) pre))
+         ;; The same raises once more, as text for the report line.
+         (rep (ca-report-msg))
+         (rd (cdr (smaps-try-at t "/proc/self/smaps")))
+         (big (cdr (smaps-try-at t over)))
+         (roll (ca-rss-at-ro "/proc/self/smaps_rollup"))
+         (_u (unmap-all hs))
+         (_c (fd-close fd))
+         (again (ca-report-msg))
+         (info (cat " maps=" (str (len hs)) " smaps=" (str sz) " B moved=" (str moved)
+                    " B roll=" (str roll) " B warm=" (str warm) " hits=" (str hits)
+                    " report=[" rep "] read=[" rd "] over=[" big "] again=[" again "]")))
+    (cond
+      ((and (fx= (len hs) 256) (fx<= sz (t1ca/T1-TLS-CA-SMAPS-MAX-BYTES)))
+       (progn (print (cat "[SKIP] smaps-big: 256 mappings stay under the cap:" info)) 0))
+      ((and (fx< sz 491520) (fx= warm 14) (fx= hits 7) (fx= moved 0) (fx> roll 0)
+            (equal again ""))
+       (progn (print (cat "[PASS] smaps-big:" info)) 0))
+      (t (progn (print-err (cat "[FAIL] smaps-big:" info)) 1)))))
+
+;; Read `path` like smaps-try-at with probe k: the T1-TLS-CA reader (0), or the report's gc
+;; metric (1) or rss metric (2) with the other file absent.
+(def- race-read ((path str) (k i64)) -> (pair i64 str) (!fs-ro !try)
+  (let ((none (cat path "-absent")))
+    (match (res/from-try (xa-try (lambda () -> i64
+             (cond
+               ((fx= k 0) (ca-rss-at-ro path))
+               ((fx= k 1)
+                (t1ca/t1tlscaqualmetrics-host-gc-smaps-bytes (ca-metrics-at-ro path none)))
+               (t (t1ca/t1tlscaqualmetrics-process-rss-bytes (ca-metrics-at-ro none path)))))))
+      ((res/Ok v) (cons v ""))
+      ((res/Err e) (cons -2 e)))))
+
+;; Class of one race-read: 1 a sum of either regular file (the longer one has no anon VMA), -1
+;; (absent) or a raise from the first stat or a vanished open, 2 a FIFO found by the open, 3 a
+;; size changed since the stat, 4 a path changed between the stats, 0 anything else.
+(def- race-class ((r (pair i64 str)) (path str) (k i64)) -> i64
+  (let ((v (car r))
+        (e (cdr r)))
+    (cond
+      ((not (fx= v -2))
+       (if (or (fx= v 65536) (fx= v (if (fx= k 1) 0 3072)) (fx= v -1)) 1 0))
+      ((s/contains e "mmap-file: not a regular file") 2)
+      ((equal e (cat "t1-tls-ca smaps: size changed: " path)) 3)
+      ((equal e (cat "t1-tls-ca smaps: path changed during stat: " path)) 4)
+      ((equal e (cat "t1-tls-ca smaps: not a regular file: " path)) 1)
+      ((s/contains e "File I/O error") 1)
+      (t 0))))
+
+;; The --race child's counters as text (fifo: bit k is set once probe k opened a FIFO).
+(def- race-info ((n i64) (fifo i64) (size i64) (moved i64)) -> str
+  (cat "reads=" (str n) " fifo-at-open-probes=" (str fifo) " size-changed=" (str size)
+       " path-changed=" (str moved)))
+
+;; Child --race mode: read `path` with probes 0, 1 and 2 in turn until each opened a FIFO and 2
+;; reads saw a changed size and 2 a changed path (0), or until an unknown read class or time
+;; `end` (1). A probe whose open blocks on the FIFO never returns from its first one.
+(def- run-smaps-race ((path str) (end i64) (n i64) (k i64) (fifo i64) (size i64) (moved i64))
+  -> i64 (!io !fs-ro !try)
+  (let* ((r (race-read path k))
+         (c (race-class r path k)))
+    (cond
+      ((and (fx= fifo 7) (fx>= size 2) (fx>= moved 2))
+       (progn (print (cat "[PASS] smaps-race: " (race-info n fifo size moved))) 0))
+      ((or (fx= c 0) (fx> (sys-time-ns) end))
+       (progn (print-err (cat "[FAIL] smaps-race: " (race-info n fifo size moved) " probe="
+                              (str k) " last=" (str (car r)) " " (cdr r)))
+              1))
+      (t
+       (run-smaps-race path end (fx+ n 1) (if (fx= k 2) 0 (fx+ k 1))
+                       (if (fx= c 2) (fxor fifo (if (fx= k 0) 1 (fx* k 2))) fifo)
+                       (if (fx= c 3) (fx+ size 1) size)
+                       (if (fx= c 4) (fx+ moved 1) moved))))))
+
+;; Child --swap mode: while file `go` exists, atomically exchange p with f and then with b
+;; (so p is each of the three files in turn), then move p to `away` and back. Without `go`, one
+;; exchange of p and b: 0, or 3 when the file system has no RENAME_EXCHANGE.
+(def- run-smaps-swap ((go str) (p str) (f str) (b str) (away str)) -> i64 (!fs-ro !fs)
+  (if (null (sys-stat go))
+    (if (fx< (fd-renameat2 -100 p -100 b 2) 0) 3 0)
+    (let* ((_1 (fd-renameat2 -100 p -100 f 2))
+           (_2 (fd-renameat2 -100 p -100 b 2))
+           (_3 (fd-renameat2 -100 p -100 away 0))
+           (_4 (fd-renameat2 -100 away -100 p 0)))
+      (run-smaps-swap go p f b away))))
+
+;; Run the --race child of `elf` while its --swap child rotates a 64 kB regular file, a FIFO
+;; and a longer 3 kB regular file through the path it reads. The files go into a directory on
+;; /dev/shm when there is one (renames on a disk file system hit the window between a stat and
+;; an open some 100 times less often), else into w; the script removes them on every exit.
+(def- smaps-swap-race ((elf str) (w str)) -> any (!fs-ro !exec)
+  (sh/exec-timeout 60 nil
+    (list "/bin/sh" "-c"
+          (cat "d=$(mktemp -d /dev/shm/alien-t1-tls-race.XXXXXX 2>/dev/null) || d=$2/race\n"
+               "mkdir -p \"$d\" && trap 'rm -rf \"$d\"' EXIT || exit 9\n"
+               "mkfifo \"$d/race-f\" || exit 9\n"
+               "printf '7f000000-7f010000 rw-p 00000000 00:00 0\\nRss: 64 kB\\n' "
+               "> \"$d/race-p\" || exit 9\n"
+               "printf 'Rss: 3 kB\\n%090d\\n' 0 > \"$d/race-b\" || exit 9\n"
+               "child() { \"$e\" --call xa-cli-main -- --smaps-child \"$@\"; }\n"
+               "e=$1; child --swap \"$d\"; rc=$?\n"
+               "[ $rc != 3 ] || { echo '[SKIP] smaps-race: no RENAME_EXCHANGE'; exit 0; }\n"
+               "[ $rc = 0 ] && : > \"$d/race-go\" || exit 9\n"
+               "child --swap \"$d\" &\n"
+               "timeout -k 2 50 \"$e\" --call xa-cli-main -- "
+               "--smaps-child --race \"$d\"; rc=$?\n"
+               "rm -f \"$d/race-go\"; wait; exit $rc")
+          "_" elf w)
+    ""))
+
+;; Child --report mode: print the live T1-TLS-CA report's gc and rss metrics.
+(def- run-smaps-report () -> i64 (!io !fs-ro)
+  (let ((m (ca-metrics-ro)))
+    (print (cat "report gc=" (str (t1ca/t1tlscaqualmetrics-host-gc-smaps-bytes m))
+                " rss=" (str (t1ca/t1tlscaqualmetrics-process-rss-bytes m))))
+    0))
+
+;; Bind a unix socket at p and close it at once: p stays a socket file (nil on failure or when
+;; p is over the 107 bytes a socket address holds).
+(def- socket-file ((p str)) -> bool !net
+  (if (fx> (len p) 107)
+    nil
+    (let ((h (unix-listen p)))
+      (if (fx< h 0) nil (progn (unix-close h) t)))))
+
+;; Path of smaps fixture f in directory w.
+(def- fxp ((w str) (f str)) -> str
+  (cat w "/" f))
+
+;; Text of n bytes: one 1 kB Rss line, then filler and a final newline.
+(def- rss-1kb-file ((n i64)) -> str
+  (cat "Rss: 1 kB\n" (rep-byte 120 (fx- n 11)) "\n"))
+
+;; Write every smaps reader fixture into directory w (a mode-000 file and directory, link
+;; loops, dangling and live links, a mode-0755 file, a FIFO, kB-bound and size-cap files). Link
+;; targets are bare names, so they also resolve when w is a relative path.
+(def- write-smaps-fixtures ((w str)) -> bool (!fs-ro !fs !exec)
+  (let* ((anon64 "7f000000-7f010000 rw-p 00000000 00:00 0\nRss: 64 kB\n")
          (heap "55d0-55e0 rw-p 00000000 00:00 0 [heap]\nRss: 100 kB\n")
-         (_w1 (write-file one anon64))
-         (_w2 (write-file mixed
+         (_w1 (write-file (fxp w "one.txt") anon64))
+         (_w2 (write-file (fxp w "mixed.txt")
                 (cat "7f000000-7f003000 rw-p 00000000 00:00 0\nRss: 12 kB\n" heap
                      "7f100000-7f200000 rw-p 00001000 08:01 77 /lib/x.so\nRss: 200 kB\n"
                      "7f300000-7f310000 ---p 00000000 00:00 0\nRss: 300 kB\n"
                      "7f400000-7f401000 rw-p 00000000 00:00 0\nRss: 4 kB")))
-         (_w3 (write-file zero heap))
-         (_w4 (write-file empty ""))
-         (_w5 (write-file locked anon64))
-         (_l1 (sh/exec-cmd (list "ln" "-s" (cat w "/absent") dead) ""))
-         (_l2 (sh/exec-cmd (list "ln" "-s" one link) ""))
-         (_c (sh/chmod "000" locked))
-         (ok (smaps-cases-loop
-               (list (cons one (cons 65536 "64 kB anon fixture"))
-                     (cons mixed (cons 16384 "only anon rw-p VMAs of a mixed fixture"))
-                     (cons zero (cons 0 "zero-total file reads 0"))
-                     (cons empty (cons 0 "empty file reads 0"))
-                     (cons (cat w "/absent") (cons -1 "missing path"))
-                     (cons (cat one "/x") (cons -1 "non-directory path component"))
-                     ;; sys-stat coalesces ENAMETOOLONG with ENOENT: also -1.
-                     (cons (cat w "/" (rep-byte 110 256)) (cons -1 "overlong path component"))
-                     (cons dead (cons -1 "dangling symlink (stat follows links)"))
-                     (cons link (cons 65536 "symlink reads its target"))
-                     (cons w (cons -2 "directory raises")))
-               t))
-         (ok (if (read-raises-p locked)
-               (chk (fx= (smaps-try-at locked) -2) "smaps reader: mode-000 file raises" ok)
-               (progn (print "[SKIP] smaps reader mode-000 raise: this user reads it") ok)))
-         (ok (chk (fx= (smaps-try-at one) 65536) "smaps reader: sums again after raises" ok))
-         (ok (chk (fx> (smaps-live-ro) 0) "smaps reader: live sample is positive" ok)))
-    (sh/rm-rf w)
+         (_w3 (write-file (fxp w "zero.txt") heap))
+         (_w4 (write-file (fxp w "empty.txt") ""))
+         (_w5 (write-file (fxp w "locked.txt") anon64))
+         (_w6 (write-file (fxp w "exe.txt") anon64))
+         ;; Total-Rss scanner edges: Rss at byte 0 before any header and with no space, a
+         ;; near-miss key, an indented key, a number-less Rss line, first number only, and a
+         ;; last line without a newline.
+         (_w7 (write-file (fxp w "odd.txt")
+                (cat "Rss:16 kB\nRssx: 9 kB\n Rss: 5 kB\n"
+                     "7f000000-7f001000 rw-p 00000000 00:00 0\n"
+                     "Rss: kB\nPss: 7 kB\nRss: 2390 kB 8\nRss: 1")))
+         ;; A leading empty line must not end the scan.
+         (_w8 (write-file (fxp w "blank.txt") "\nRss: 3 kB\n"))
+         ;; A tab (not a space) between the key and the number.
+         (_w9 (write-file (fxp w "tab.txt")
+                "7f000000-7f001000 rw-p 00000000 00:00 0\nRss:\t9 kB\n"))
+         ;; kB bound 2^50 - 1 = 1125899906842623: exact, one over, split across two lines,
+         ;; a 25-digit run, the bound followed by one more digit and leading zeros. Then
+         ;; values whose unchecked 61-bit wrap is small and positive: 2^61 + 5 kB (the digit
+         ;; run wraps to 5 kB) and 2^51 + 1 kB (its bytes wrap to 1024 B).
+         (_k1 (write-file (fxp w "kb-max.txt") "Rss: 1125899906842623 kB\n"))
+         (_k2 (write-file (fxp w "kb-over.txt") "Rss: 1125899906842624 kB\n"))
+         (_k3 (write-file (fxp w "kb-split.txt") "Rss: 1125899906842622 kB\nRss: 1 kB\n"))
+         (_k4 (write-file (fxp w "kb-split-over.txt") "Rss: 1125899906842623 kB\nRss: 1 kB\n"))
+         (_k5 (write-file (fxp w "kb-digits.txt") (cat "Rss: " (rep-byte 57 25) " kB\n")))
+         (_k6 (write-file (fxp w "kb-max-tail.txt") "Rss: 11258999068426230 kB\n"))
+         (_k7 (write-file (fxp w "kb-zeros.txt") (cat "Rss: " (rep-byte 48 24) "9 kB\n")))
+         (_k8 (write-file (fxp w "kb-wrap.txt") "Rss: 2305843009213693957 kB\n"))
+         (_k9 (write-file (fxp w "kb-wrap-sum.txt") "Rss: 2251799813685249 kB\n"))
+         ;; An in-range anon VMA beside an out-of-range file-backed one, and the bound in an
+         ;; anon VMA: a gc read checks the whole total first.
+         (_a1 (write-file (fxp w "anon-over.txt")
+                (cat anon64 "7f100000-7f200000 r--p 00000000 08:01 77 /lib/x.so\n"
+                     "Rss: 1125899906842624 kB\n")))
+         (_a2 (write-file (fxp w "anon-max.txt")
+                (cat "7f000000-7f010000 rw-p 00000000 00:00 0\n"
+                     "Rss: 1125899906842623 kB\n")))
+         ;; Text cap 262144 B: a file of exactly that size, one byte more, 600 KiB, 1.2 MiB.
+         (_c1 (write-file (fxp w "at-cap.txt") (rss-1kb-file 262144)))
+         (_c2 (write-file (fxp w "cap-plus-1.txt") (rss-1kb-file 262145)))
+         (_c3 (write-file (fxp w "big-600k.txt") (rss-1kb-file 614400)))
+         (_c4 (write-file (fxp w "big-1200k.txt") (rss-1kb-file 1228800)))
+         (_l1 (sh/exec-cmd (list "ln" "-s" "absent" (fxp w "dangling")) ""))
+         (_l2 (sh/exec-cmd (list "ln" "-s" "one.txt" (fxp w "link")) ""))
+         (_l3 (sh/exec-cmd (list "ln" "-s" "loop-b" (fxp w "loop-a")) ""))
+         (_l4 (sh/exec-cmd (list "ln" "-s" "loop-a" (fxp w "loop-b")) ""))
+         (_p1 (sh/exec-cmd (list "mkfifo" (fxp w "fifo")) ""))
+         (_p2 (sh/exec-cmd (list "ln" "-s" "fifo" (fxp w "fifo-link")) ""))
+         (_d (sh/exec-cmd (list "mkdir" "-m" "000" (fxp w "shut")) ""))
+         (_m1 (sh/chmod "000" (fxp w "locked.txt"))))
+    (sh/chmod "755" (fxp w "exe.txt"))
+    t))
+
+;; The reader rows over the fixtures in w: kB and size bounds, then path errors.
+(def- smaps-reader-rows ((w str)) -> (list (pair str (pair (pair i64 i64) (pair str str))))
+  (let ((one (fxp w "one.txt"))
+        (bmax 1152921504606845952))
+    (list (rcase one 65536 65536 "" "64 kB anon fixture")
+          (rcase (fxp w "mixed.txt") 16384 630784 "" "mixed: anon rw-p VMAs vs all Rss")
+          (rcase (fxp w "odd.txt") 2448384 2464768 ""
+                 "scanner edges: exact Rss: key, first number")
+          (rcase (fxp w "blank.txt") 0 3072 "" "leading empty line")
+          (rcase (fxp w "zero.txt") 0 102400 "" "zero anon total reads 0 (heap Rss is total)")
+          (rcase (fxp w "empty.txt") 0 0 "" "empty file reads 0")
+          (rcase (fxp w "tab.txt") 9216 9216 "" "tab between key and number")
+          (rcase (fxp w "kb-max.txt") 0 bmax "" "Rss total of exactly 2^50 - 1 kB")
+          (rcase (fxp w "kb-over.txt") 0 -2
+                 (cat "Rss total over 1125899906842623 kB: " (fxp w "kb-over.txt"))
+                 "2^50 kB raises")
+          (rcase (fxp w "kb-split.txt") 0 bmax "" "two lines summing to the bound")
+          (rcase (fxp w "kb-split-over.txt") 0 -2 "Rss total over" "two lines past the bound")
+          (rcase (fxp w "kb-digits.txt") 0 -2 "Rss total over" "25-digit kB value (no wrap)")
+          (rcase (fxp w "kb-max-tail.txt") 0 -2 "Rss total over" "the bound and one digit")
+          (rcase (fxp w "kb-zeros.txt") 0 9216 "" "24 leading zeros do not count as overflow")
+          (rcase (fxp w "kb-wrap.txt") 0 -2 "Rss total over" "2^61 + 5 kB (digits would wrap)")
+          (rcase (fxp w "kb-wrap-sum.txt") 0 -2 "Rss total over" "2^51 + 1 kB (bytes wrap)")
+          (rcase (fxp w "at-cap.txt") 0 1024 "" "regular file of exactly 262144 B")
+          (rcase (fxp w "cap-plus-1.txt") 0 -2
+                 (cat "file over 262144 B: " (fxp w "cap-plus-1.txt")) "262145 B, unread")
+          (rcase (fxp w "big-600k.txt") 0 -2 "file over 262144 B" "600 KiB file raises unread")
+          (rcase (fxp w "big-1200k.txt") 0 -2 "file over 262144 B" "1.2 MiB file, unread")
+          (rcase (fxp w "absent") -1 -1 "" "missing path (ENOENT)")
+          (rcase "" -1 -1 "" "empty path (ENOENT)")
+          (rcase (fxp w "dangling") -1 -1 "" "dangling symlink (ENOENT: stat follows links)")
+          (rcase (cat one "/x") -1 -2 (cat "stat errno 20: " one "/x")
+                 "non-directory component (ENOTDIR)")
+          (rcase (cat one "/") -1 -2 (cat "stat errno 20: " one "/")
+                 "trailing slash on a file (ENOTDIR)")
+          (rcase (fxp w (rep-byte 110 256)) -1 -2 "stat errno 36: "
+                 "overlong path component (ENAMETOOLONG)")
+          (rcase (fxp w "link") 65536 65536 "" "symlink reads its target")
+          (rcase (fxp w "exe.txt") 65536 65536 "" "mode 0755 regular file")
+          (rcase w -2 -2 (cat "not a regular file: " w) "directory raises (EISDIR)")
+          (rcase "/dev/null" 0 -2 "not a regular file: /dev/null" "a device")
+          (rcase (fxp w "fifo") -3 -2 (cat "not a regular file: " (fxp w "fifo"))
+                 "FIFO with no writer raises at once")
+          (rcase (fxp w "fifo-link") -3 -2 (cat "not a regular file: " (fxp w "fifo-link"))
+                 "symlink to a FIFO raises at once")
+          (rcase (fxp w "loop-a") -2 -2 "File I/O error" "symlink loop raises (ELOOP)"))))
+
+;; One report row: the smaps and rollup files, expected gc and rss metrics (gc -2: raises),
+;; the text the raise must contain and a name.
+(def- qcase ((sm str) (ro str) (gc i64) (rss i64) (why str) (name str))
+  -> (pair (pair str str) (pair (pair i64 i64) (pair str str)))
+  (cons (cons sm ro) (cons (cons gc rss) (cons why name))))
+
+;; Check each qcase against the T1-TLS-CA report on files in order.
+(def- ca-report-cases-loop
+  ((cs (list (pair (pair str str) (pair (pair i64 i64) (pair str str))))) (acc bool))
+  -> bool (!io !fs-ro !try)
+  (if (null cs)
+    acc
+    (let* ((c (car cs))
+           (want (car (cdr c))))
+      (ca-report-cases-loop
+        (cdr cs)
+        (ca-report-case (car (car c)) (cdr (car c)) (car want) (cdr want)
+                        (car (cdr (cdr c))) (cdr (cdr (cdr c))) acc)))))
+
+;; The T1-TLS-CA report on the fixture files in w: each metric -1 only when its own file is
+;; absent, the anon GC sum from smaps and the total from rollup, raising like the reader.
+(def- ca-report-file-rows ((w str))
+  -> (list (pair (pair str str) (pair (pair i64 i64) (pair str str))))
+  (let ((one (fxp w "one.txt"))
+        (absent (fxp w "absent"))
+        (dead (fxp w "dangling"))
+        (bmax 1152921504606845952))
+    (list (qcase absent absent -1 -1 "" "both files absent")
+          (qcase absent one -1 65536 "" "smaps absent")
+          (qcase one absent 65536 -1 "" "rollup absent")
+          (qcase dead dead -1 -1 "" "dangling links")
+          (qcase (fxp w "mixed.txt") (fxp w "odd.txt") 16384 2464768 ""
+                 "anon of smaps, total of rollup")
+          (qcase (fxp w "odd.txt") (fxp w "mixed.txt") 2448384 630784 ""
+                 "the same, files swapped")
+          (qcase (fxp w "anon-max.txt") (fxp w "kb-max.txt") bmax bmax ""
+                 "anon and total at the kB bound")
+          (qcase (fxp w "anon-over.txt") one -2 0 "Rss total over" "gc checks the total")
+          (qcase one (fxp w "kb-over.txt") -2 0 "Rss total over" "rollup over the bound")
+          (qcase (cat one "/x") one -2 0 (cat "stat errno 20: " one "/x") "smaps ENOTDIR")
+          (qcase one (cat one "/x") -2 0 (cat "stat errno 20: " one "/x") "rollup ENOTDIR")
+          (qcase w one -2 0 (cat "not a regular file: " w) "smaps is a dir")
+          (qcase (fxp w "fifo") one -2 0 "not a regular file: " "smaps is a FIFO")
+          (qcase one (fxp w "fifo") -2 0 "not a regular file: " "rollup is a FIFO")
+          (qcase (fxp w "big-1200k.txt") one -2 0
+                 (cat "file over 262144 B: " (fxp w "big-1200k.txt")) "smaps over the cap"))))
+
+;; Check each (got . want) string pair in order.
+(def- eq-cases-loop ((cs (list (pair str str))) (acc bool)) -> bool !io
+  (if (null cs)
+    acc
+    (let ((g (car (car cs)))
+          (w (cdr (car cs))))
+      (eq-cases-loop (cdr cs)
+                     (chk (equal g w) (cat "smaps reader code: got " g ", want " w) acc)))))
+
+;; Text of the T1-TLS-CA reader's result for count or code v on path "/p", or its raise.
+(def- ca-result-text ((v i64)) -> str !try
+  (match (res/from-try (xa-try (lambda () -> str (str (t1ca/t1-tls-ca-smaps-result v "/p")))))
+    ((res/Ok r) r)
+    ((res/Err e) e)))
+
+;; Test 5a, pure part: the T1-TLS-CA reader's stat classification, its text sum with the size
+;; check and its results and raises, including the outcomes only a concurrent writer causes.
+(def- test-ca-smaps-codes () -> bool (!io !try)
+  (let* ((sc (lambda ((st any) (re any)) -> str (str (t1ca/t1-tls-ca-smaps-stat-code st re))))
+         (ts (lambda ((txt str) (sz i64) (gc bool)) -> str
+               (str (t1ca/t1-tls-ca-smaps-text-sum txt sz gc))))
+         (vma "7f000000-7f010000 rw-p 00000000 00:00 0\nRss: 64 kB\nPss: 1 kB\nRss: 2 kB\n")
+         (n (len vma))
+         (over "Rss: 1125899906842624 kB\n"))
+    (eq-cases-loop
+      (list (cons (funcall sc (list 100 0 33188 nil) 0) "100")
+            (cons (funcall sc (list 0 0 33060 nil) 0) "0")
+            (cons (funcall sc (list 262144 0 33188 nil) 0) "262144")
+            (cons (funcall sc (list 262145 0 33188 nil) 0) "-4098")
+            (cons (funcall sc (list 100 0 4516 nil) 0) "-4096")
+            (cons (funcall sc nil -2) "-2")
+            (cons (funcall sc nil -20) "-20")
+            (cons (funcall sc nil (vec 1 2 3 33188 5 6)) "-4097")
+            (cons (funcall ts vma n nil) "67584")
+            (cons (funcall ts vma 0 nil) "67584")
+            (cons (funcall ts vma (fx+ n 1) nil) "-4100")
+            (cons (funcall ts vma (fx+ n 1) t) "-4100")
+            (cons (funcall ts vma (fx- n 1) nil) "-4100")
+            (cons (funcall ts "" n nil) "-4100")
+            (cons (funcall ts "" 1 t) "-4100")
+            (cons (funcall ts "" 0 nil) "0")
+            ;; The bytes beside the digits ('/' and ':') end a number.
+            (cons (funcall ts "Rss: 2/3 kB\nRss: /5:7 kB\n" 0 nil) "7168")
+            (cons (funcall ts (rss-1kb-file 262144) 0 nil) "1024")
+            (cons (funcall ts (rss-1kb-file 262145) 0 nil) "-4099")
+            (cons (funcall ts (rss-1kb-file 262145) 100 t) "-4099")
+            (cons (funcall ts over 0 nil) "-4101")
+            (cons (funcall ts over (len over) t) "-4101")
+            (cons (ca-result-text 0) "0")
+            (cons (ca-result-text 7168) "7168")
+            (cons (ca-result-text -2) "-1")
+            (cons (ca-result-text -1) "t1-tls-ca smaps: stat errno 1: /p")
+            (cons (ca-result-text -3) "t1-tls-ca smaps: stat errno 3: /p")
+            (cons (ca-result-text -4096) "t1-tls-ca smaps: not a regular file: /p")
+            (cons (ca-result-text -4097) "t1-tls-ca smaps: path changed during stat: /p")
+            (cons (ca-result-text -4098) "t1-tls-ca smaps: file over 262144 B: /p")
+            (cons (ca-result-text -4099) "t1-tls-ca smaps: text over 262144 B: /p")
+            (cons (ca-result-text -4100) "t1-tls-ca smaps: size changed: /p")
+            (cons (ca-result-text -4101)
+                  "t1-tls-ca smaps: Rss total over 1125899906842623 kB: /p")
+            (cons (ca-result-text -20) "t1-tls-ca smaps: stat errno 20: /p")
+            (cons (ca-result-text -4102) "t1-tls-ca smaps: stat errno 4102: /p"))
+      t)))
+
+;; A sysfs attribute (short-reads: its stat size is a page, its text a few bytes).
+(def- CPU-ONLINE () -> str "/sys/devices/system/cpu/online")
+
+;; True iff p is a regular file whose stat size exceeds its text length (a sysfs attribute).
+(def- short-file-p ((p str)) -> bool !fs-ro
+  (let ((st (sys-stat p)))
+    (if (null st) nil (fx> (car st) (len (read-file p))))))
+
+;; A sysfs attribute is a regular file whose stat size (4096) is not its text length, so it
+;; short-reads with no race: the T1-TLS-CA reader and both report metrics must raise.
+(def- test-ca-short-read ((one str) (ok bool)) -> bool (!io !fs-ro !try)
+  (let ((p (CPU-ONLINE)))
+    (if (not (short-file-p p))
+      (progn (print (cat "[SKIP] smaps reader short read: no sysfs file " p)) ok)
+      (ca-report-cases-loop
+        (list (qcase p one -2 0 (cat "size changed: " p) "smaps short read")
+              (qcase one p -2 0 (cat "size changed: " p) "rollup short read"))
+        (smaps-cases-loop
+          (list (rcase p 0 -2 (cat "size changed: " p) "short read (sysfs)")) ok)))))
+
+;; Test 5a: smaps file reader contract. Both readers give distinct sums, 0 (never -1) for
+;; empty or zero-total input and raise on directories, link loops and unreadable files. The
+;; T1-TLS anon GC reader gives -1 whenever sys-stat finds no entry (ENOENT, ENOTDIR and
+;; ENAMETOOLONG alike); the T1-TLS-CA reader gives -1 only for ENOENT (missing path, dangling
+;; link), raises otherwise (naming the errno of ENOTDIR and ENAMETOOLONG) and also rejects
+;; non-regular files, regular files over its 256 KiB cap, sizes that changed since the stat and
+;; Rss totals over 2^50 - 1 kB. Then the T1-TLS-CA report on files. Fixtures go into the
+;; temporary directory w, which the caller removes even when a check raises.
+(def- test-smaps-reader-contract ((w str)) -> bool (!io !fs-ro !fs !exec !try !net)
+  (let* ((sock (fxp w "sock"))
+         (bound (socket-file sock))
+         (_f (write-smaps-fixtures w))
+         (ok (chk (and (fx= (t1ca/T1-TLS-CA-SMAPS-MAX-BYTES) 262144)
+                       (fx= (t1ca/T1-TLS-CA-RSS-KB-MAX) 1125899906842623))
+                  "T1-TLS-CA smaps bounds: 262144 B of text, 2^50 - 1 kB of Rss" t))
+         (ok (smaps-cases-loop (smaps-reader-rows w) ok))
+         ;; A socket file stats fine but is not regular (read-file would fail with ENXIO).
+         (ok (if bound
+               (smaps-cases-loop
+                 (list (rcase sock -2 -2 (cat "not a regular file: " sock) "socket file"))
+                 ok)
+               (progn (print "[SKIP] smaps reader socket: long path or bind failed") ok))))
+    (->>
+      (if (read-raises-p (fxp w "locked.txt"))
+        (smaps-cases-loop
+          (list (rcase (fxp w "locked.txt") -2 -2 "File I/O error"
+                       "mode-000 file raises (EACCES)")
+                (rcase (fxp w "shut/x") -2 -2 "File I/O error"
+                       "search-denied directory raises (EACCES)"))
+          ok)
+        (progn (print "[SKIP] smaps reader mode-000 raises: this user reads them") ok))
+      (smaps-cases-loop
+        (list (rcase (fxp w "one.txt") 65536 65536 ""
+                     "sums again after raises")))
+      (chk (fx> (smaps-live-ro) 0) "smaps reader: live sample is positive")
+      (test-ca-short-read (fxp w "one.txt"))
+      (ca-report-cases-loop (ca-report-file-rows w)))))
+
+;; Test 5b: every T1-TLS-CA function declares at most !fs-ro. Capabilities are inferred from
+;; bodies, so the !fs-ro caller pins above cannot see an unused declared !try; a module-level
+;; --caps fs-ro check can (shown live on a widened declaration).
+(def- test-ca-module-caps ((w str)) -> bool (!io !fs-ro !fs !exec)
+  (let* ((wide (cat w "/wide.aln"))
+         (_w (write-file wide "(def f () -> i64 (!fs-ro !try) 1)\n(def main () -> i64 (f))\n"))
+         (r1 (sh/exec-timeout 300 nil
+               (list "build/alien" "--caps" "fs-ro" "--check-only" "--lib-dir" "lib"
+                     "--file" "lib/os/net_t1_tls_ca_loop.aln") ""))
+         (r2 (sh/exec-timeout 120 nil
+               (list "build/alien" "--caps" "fs-ro" "--check-only" "--file" wide) ""))
+         (e2 (cat (at r2 1) (at r2 2)))
+         (ok (chk (fx= (at r1 0) 0)
+                  (cat "T1-TLS-CA module passes --caps fs-ro: "
+                       (s/trim (cat (at r1 1) (at r1 2))))
+                  t))
+         (ok (chk (and (not (fx= (at r2 0) 0)) (s/contains e2 "declared !try not allowed"))
+                  (cat "--caps fs-ro rejects an unused declared !try: " (s/trim e2)) ok)))
     ok))
 
+;; Run shell `script` with $1 = `arg` in a user + mount namespace with a tmpfs on /proc.
+(def- proc-tmpfs-sh ((script str) (arg str)) -> any (!fs-ro !exec)
+  (let ((unshare (sh/which "unshare")))
+    (if (null unshare)
+      (vec 1 "" "unshare not found")
+      (sh/exec-timeout 60 nil
+        (list unshare "-U" "-r" "-m" "/bin/sh" "-c"
+              (cat "mount -t tmpfs none /proc && " script) "_" arg) ""))))
+
+;; Live-report rows on a tmpfs /proc: a shell prefix that fills /proc ("" or commands ending in
+;; "&& ") and the exact line --report prints, or the text it raises. gc must come from smaps
+;; (whose 3 kB file-backed VMA is in no gc sum), rss from smaps_rollup, each -1 only when its
+;; own file is absent; `short` adds links to the short-reading sysfs file CPU-ONLINE.
+(def- proc-tmpfs-rows ((short bool)) -> (list (pair str str))
+  (let* ((dir "mkdir /proc/self && ")
+         (sm (cat "printf '7f000000-7f010000 rw-p 00000000 00:00 0\\nRss: 64 kB\\n"
+                  "7f100000-7f101000 r--p 00000000 08:01 7 /lib/x.so\\nRss: 3 kB\\n' "
+                  "> /proc/self/smaps && "))
+         (ro (cat "printf '00400000-7fff0000 ---p 00000000 00:00 0 [rollup]\\nRss: 7 kB\\n' "
+                  "> /proc/self/smaps_rollup && "))
+         (link (cat "ln -s " (CPU-ONLINE) " /proc/self/"))
+         (raised "t1-tls-ca smaps: "))
+    (append
+      (list (cons "" "report gc=-1 rss=-1")
+            (cons (cat dir sm ro) "report gc=65536 rss=7168")
+            (cons (cat dir sm) "report gc=65536 rss=-1")
+            (cons (cat dir ro) "report gc=-1 rss=7168")
+            (cons (cat dir ro "mkfifo /proc/self/smaps && ")
+                  (cat raised "not a regular file: /proc/self/smaps"))
+            (cons (cat dir sm "mkfifo /proc/self/smaps_rollup && ")
+                  (cat raised "not a regular file: /proc/self/smaps_rollup")))
+      (if short
+        (list (cons (cat dir ro link "smaps && ")
+                    (cat raised "size changed: /proc/self/smaps"))
+              (cons (cat dir sm link "smaps_rollup && ")
+                    (cat raised "size changed: /proc/self/smaps_rollup")))
+        nil))))
+
+;; Check each proc-tmpfs-rows row against the live T1-TLS-CA report of child `elf`: a report
+;; line must be all it prints, with exit 0; a raise must exit non-zero and name its text.
+(def- proc-tmpfs-loop ((elf str) (rows (list (pair str str))) (acc bool))
+  -> bool (!io !fs-ro !exec)
+  (if (null rows)
+    acc
+    (let* ((want (cdr (car rows)))
+           (r (proc-tmpfs-sh
+                (cat (car (car rows))
+                     "exec \"$1\" --call xa-cli-main -- --smaps-child --report")
+                elf))
+           (rc (at r 0))
+           (out (s/trim (at r 1)))
+           (err (s/trim (at r 2))))
+      (proc-tmpfs-loop
+        elf (cdr rows)
+        (chk (if (s/starts-with want "report ")
+               (and (fx= rc 0) (equal out want))
+               (and (not (fx= rc 0)) (equal out "")
+                    (s/contains (cat err "\n") (cat want "\n"))))
+             (cat "T1-TLS-CA report on a tmpfs /proc: want [" want "], got rc=" (str rc) " ["
+                  out "] " err)
+             acc)))))
+
+;; The live T1-TLS-CA report of child `elf` with a tmpfs on /proc. Only a probe that runs no
+;; Alien code may skip it.
+(def- test-ca-proc-tmpfs ((elf str) (ok bool)) -> bool (!io !fs-ro !exec)
+  (let ((probe (proc-tmpfs-sh "test ! -e /proc/self/smaps" ""))
+        (rows (proc-tmpfs-rows (short-file-p (CPU-ONLINE)))))
+    (if (not (fx= (at probe 0) 0))
+      (progn (print (cat "[SKIP] T1-TLS-CA report on a tmpfs /proc: no user+mount namespace: "
+                         (s/trim (at probe 2))))
+             ok)
+      (progn (print (cat "[INFO] T1-TLS-CA report on a tmpfs /proc: " (str (len rows))
+                         " cases"))
+             (proc-tmpfs-loop elf rows ok)))))
+
+;; Test 6: the T1-TLS-CA profile root builds and passes as an --acr build, which rejects
+;; mmap-file anywhere the live report can reach.
+(def- test-ca-root-acr ((w str)) -> bool (!io !fs-ro !exec)
+  (let* ((elf (cat w "/ca_root_acr.elf"))
+         (b (sh/exec-timeout 180 nil
+              (list "build/alien" "--acr" "-O2" "--lib-dir" "lib" "--file"
+                    "examples/alien_os/embedded/embedded_net_t1_tls_ca.aln" "--out-elf" elf)
+              ""))
+         (r (if (fx= (at b 0) 0)
+              (sh/exec-timeout 60 nil (list elf "--call" "xa-cli-main") "")
+              (vec 1 "" (s/trim (cat (at b 1) (at b 2)))))))
+    (print (cat "[INFO] T1-TLS-CA root (--acr): " (s/trim (at r 1))))
+    (chk (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] embedded_net_t1_tls_ca:"))
+         (cat "T1-TLS-CA root builds and passes with --acr -O2: " (s/trim (at r 2)))
+         t)))
+
+;; Print a child run's stdout and, when it wrote any, its stderr (FAIL details go there).
+(def- print-child ((tag str) (r any)) -> i64 !io
+  (let ((err (s/trim (at r 2))))
+    (print (cat "[INFO] " (s/trim (at r 1))))
+    (if (equal err "") 0 (progn (print (cat "[INFO] " tag " stderr: " err)) 0))))
+
 ;; Test 5: Honest --gc-size 64K child qualification (touched buffers + maximal churn + size report, H3).
-(def- test-gc64k-qualification () -> bool (!io !fs-ro !fs !exec !try)
+(def- test-gc64k-qualification ((work str)) -> bool (!io !fs-ro !fs !exec !try)
   (let* ((ok t)
-         (work (sh/mktemp-dir "alien-t1-tls-gc64"))
          (fx-path (cat work "/smaps_fixture.txt"))
          (_fx (write-file fx-path "7f000000-7f010000 rw-p 00000000 00:00 0\nRss: 64 kB\n"))
+         ;; A 4 KiB page under two 250-byte directory names (long smaps VMA records), and a
+         ;; 1.2 MiB smaps-format file, for the --big child.
+         (long-dir (cat work "/" (rep-byte 100 250) "/" (rep-byte 101 250)))
+         (_md (sh/exec-cmd (list "mkdir" "-p" long-dir) ""))
+         (page-path (cat long-dir "/page.bin"))
+         (_pg (write-file page-path (rep-byte 112 4096)))
+         (over-path (cat work "/over_cap_smaps.txt"))
+         (_ov (write-file over-path (cat "Rss: 1 kB\n" (rep-byte 120 1228789) "\n")))
          (child-elf (cat work "/t1_tls_smaps_child.elf"))
          (ex-elf (cat work "/embedded_net_t1_tls.elf"))
          (b1 (sh/exec-timeout 120 nil
@@ -626,12 +1256,30 @@
                (vec 1 "" "")))
          (ok (chk (and (fx= (at r1 0) 0) (s/contains (at r1 1) "[PASS] smaps-child:"))
                   "smaps churn child passes steady <= 256 KiB & peak <= 512 KiB under --gc-size 64K (H3)" ok))
-         ;; The whole read (sys-stat metadata, file text, parse) stays off the managed heap.
+         ;; The whole read (stat metadata, file text, parse) stays off the managed heap.
          (a-one (smaps-reads-alloc child-elf fx-path "one"))
          (a-many (smaps-reads-alloc child-elf fx-path "many"))
          (ok (chk (and (fx>= a-one 0) (fx>= a-many a-one) (fx< (fx- a-many a-one) 8192))
                   (cat "2,048 more smaps reads add < 8 KiB of ALLOC_BYTES: " (str a-one) " -> "
                        (str a-many)) ok))
+         ;; Over the 256 KiB text cap the T1-TLS-CA report fails closed without skew.
+         (r3 (if (fx= (at b1 0) 0)
+               (sh/exec-timeout 120 nil
+                 (list child-elf "--call" "xa-cli-main" "--" "--smaps-child" "--big" page-path
+                       over-path) "")
+               (vec 1 "" "")))
+         (big-skip (s/contains (at r3 1) "[SKIP] smaps-big:"))
+         (ok (chk (and (fx= (at r3 0) 0)
+                       (or big-skip (s/contains (at r3 1) "[PASS] smaps-big:")))
+                  "T1-TLS-CA report raises, 0 B moved, on smaps text over its 256 KiB cap" ok))
+         ;; A file swapped for a FIFO between the stat and the open must raise, not block.
+         (r4 (smaps-swap-race child-elf work))
+         (ok (chk (and (fx= (at r4 0) 0)
+                       (or (s/contains (at r4 1) "[SKIP] smaps-race:")
+                           (s/contains (at r4 1) "[PASS] smaps-race:")))
+                  (cat "T1-TLS-CA reads of a path swapped with a FIFO never block: rc="
+                       (str (at r4 0))) ok))
+         (ok (test-ca-proc-tmpfs child-elf ok))
          (b2 (sh/exec-timeout 120 nil
                (list "build/alien" "--gc-size" "65536" "--lib-dir" "lib"
                      "--file" "examples/alien_os/embedded/embedded_net_t1_tls.aln" "--out-elf" ex-elf) ""))
@@ -641,32 +1289,49 @@
          (ok (chk (and (fx= (at r2 0) 0) (s/contains (at r2 1) "[PASS] embedded_net_t1_tls:"))
                   "embedded_net_t1_tls ELF passes --gc-size 64K gate with touched buffers" ok))
          (size-bin (sh/which "size")))
-    (print (cat "[INFO] " (s/trim (at r1 1))))
-    (print (cat "[INFO] " (s/trim (at r2 1))))
+    (print-child "smaps-child" r1)
+    (print-child "smaps-big" r3)
+    (print-child "smaps-race" r4)
+    (print-child "embedded_net_t1_tls" r2)
     (print (cat "[INFO] smaps reader ALLOC_BYTES: 1 read=" (str a-one)
                 " B, 2049 reads=" (str a-many) " B"))
     (if (null size-bin)
       (print "[SKIP] size report on embedded_net_t1_tls.elf: size not found")
       (let ((sz (sh/exec-timeout 15 nil (list size-bin ex-elf) "")))
         (print (cat "[INFO] embedded_net_t1_tls.elf size:\n" (s/trim (at sz 1))))))
-    (sh/rm-rf work)
     ok))
 
 ;; CLI entry point for the os.net_tls_native & T1-TLS adversarial test suite.
-(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try !net)
   (let ((args (cdr (sys-argv))))
     (if (not (null (member "--smaps-child" args)))
-      (let ((rd (member "--reads" args)))
-        (if (null rd)
-          (run-smaps-child)
-          (run-smaps-reads (nth 1 rd) 0 (if (equal (nth 2 rd) "many") 2049 1))))
+      (let ((rd (member "--reads" args))
+            (bg (member "--big" args))
+            (rc (member "--race" args))
+            (sw (member "--swap" args)))
+        (cond
+          ((not (null rd))
+           (run-smaps-reads (nth 1 rd) 0 (if (equal (nth 2 rd) "many") 2049 1)))
+          ((not (null bg)) (run-smaps-big (nth 1 bg) (nth 2 bg)))
+          ((not (null rc))
+           (run-smaps-race (fxp (nth 1 rc) "race-p") (fx+ (sys-time-ns) 40000000000)
+                           0 0 0 0 0))
+          ((not (null sw))
+           (let ((w (nth 1 sw)))
+             (run-smaps-swap (fxp w "race-go") (fxp w "race-p") (fxp w "race-f")
+                             (fxp w "race-b") (fxp w "race-away"))))
+          ((not (null (member "--report" args))) (run-smaps-report))
+          (t (run-smaps-child))))
       (let* ((ok t)
              (ok (and (test-prod-open-and-keyupdate) ok))
              (ok (and (test-split-hs-entropy-and-m2) ok))
              (ok (and (test-records-eof-close-and-fin) ok))
              (ok (and (test-t1-tls-s1-to-s9-and-m4) ok))
-             (ok (and (test-smaps-reader-contract) ok))
-             (ok (and (test-gc64k-qualification) ok)))
+             (ok (and (test-ca-smaps-codes) ok))
+             (ok (and (sh/with-temp-dir "alien-t1-tls-smaps" test-smaps-reader-contract) ok))
+             (ok (and (sh/with-temp-dir "alien-t1-tls-caps" test-ca-module-caps) ok))
+             (ok (and (sh/with-temp-dir "alien-t1-tls-gc64" test-gc64k-qualification) ok))
+             (ok (and (sh/with-temp-dir "alien-t1-tls-root" test-ca-root-acr) ok)))
         (if ok
           (progn (print "[PASS] run_os_net_tls_native_test: all native TLS 1.3 & T1-TLS checks passed") 0)
           (progn (print-err "[FAIL] run_os_net_tls_native_test: one or more checks failed") 1))))))

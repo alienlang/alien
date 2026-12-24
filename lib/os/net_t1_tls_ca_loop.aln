@@ -30,7 +30,10 @@
     t1-tls-ca-roughtime-relay-ok-p t1-tls-ca-apply-roughtime-replies
     t1-tls-ca-query-fresh-interval t1-tls-ca-verify-cert-chain
     ;; Boot, live peer exchange & 4-metric qualification report
-    t1-tls-ca-boot-production t1-tls-ca-run-peer-exchange t1-tls-ca-measure-metrics)
+    t1-tls-ca-boot-production t1-tls-ca-run-peer-exchange t1-tls-ca-measure-metrics
+    t1-tls-ca-measure-metrics-at t1-tls-ca-read-smaps-rss-bytes-at
+    t1-tls-ca-smaps-stat-code t1-tls-ca-smaps-text-sum t1-tls-ca-smaps-result
+    T1-TLS-CA-SMAPS-MAX-BYTES T1-TLS-CA-RSS-KB-MAX)
 
   (import os.net_abi :as abi)
   (import os.net_profiles :as prof)
@@ -304,40 +307,138 @@
                        (t1tlscaloopstate-production-mode st))))
             (res/Ok (cons st1 (cdr pr)))))))))
 
-  ;; Parse first non-negative decimal integer in s starting at idx.
-  (def- parse-uint-at ((s str) (i i64) (started bool) (acc i64)) -> i64
-    (if (fx>= i (len s))
+  ;; Largest smaps text a reader accepts (256 KiB). !fs-ro has no bounded or streaming read
+  ;; (fd-open and fd-openat need !fs-rw; read-file and mmap-file read to EOF), and a whole-file
+  ;; read stays off the managed heap only while it fits the reader's arena (at --gc-size 64K a
+  ;; 462 KB snapshot did and a 709 KB one did not), so larger text raises instead.
+  (def T1-TLS-CA-SMAPS-MAX-BYTES () -> i64 262144)
+
+  ;; Largest Rss total in kB a reader accepts: 2^50 - 1, the most whose byte count fits a
+  ;; fixnum (real totals are bounded by physical memory, far below it).
+  (def T1-TLS-CA-RSS-KB-MAX () -> i64 1125899906842623)
+
+  ;; Parse the first decimal digit run in s[i..end) (zero allocation). Stops as soon as the
+  ;; value passes T1-TLS-CA-RSS-KB-MAX and returns it (at most 10 * max + 9: no fixnum wrap).
+  (def- parse-uint-at ((s str) (i i64) (end i64) (started bool) (acc i64)) -> i64
+    (if (or (fx>= i end) (fx> acc (T1-TLS-CA-RSS-KB-MAX)))
       acc
       (let ((c (byte s i)))
         (cond
           ((and (fx>= c 48) (fx<= c 57))
-           (parse-uint-at s (fx+ i 1) t (fx+ (fx* acc 10) (fx- c 48))))
+           (parse-uint-at s (fx+ i 1) end t (fx+ (fx* acc 10) (fx- c 48))))
           (started acc)
-          (t (parse-uint-at s (fx+ i 1) nil 0))))))
+          (t (parse-uint-at s (fx+ i 1) end nil 0))))))
 
-  ;; Sum all Rss: kB lines in /proc/self/smaps for whole-process RSS attribution.
+  ;; Sum every `Rss:` line of smaps text in bytes with no per-line substrings, or -4101 once
+  ;; the kB total passes T1-TLS-CA-RSS-KB-MAX (so neither the sum nor the bytes can wrap).
   (def- sum-total-rss-loop ((txt str) (pos i64) (rss-kb i64)) -> i64
     (let ((n (len txt)))
-      (if (fx>= pos n)
-        (fx* rss-kb 1024)
-        (let* ((nl (string-find txt "\n" pos))
-               (end (if (fx< nl 0) n nl))
-               (line (sub txt pos end))
-               (nxt (if (fx< nl 0) n (fx+ nl 1))))
-          (if (and (fx>= (len line) 4) (equal (sub line 0 4) "Rss:"))
-            (sum-total-rss-loop txt nxt (fx+ rss-kb (parse-uint-at line 4 nil 0)))
-            (sum-total-rss-loop txt nxt rss-kb))))))
+      (cond
+        ((fx> rss-kb (T1-TLS-CA-RSS-KB-MAX)) -4101)
+        ((fx>= pos n) (fx* rss-kb 1024))
+        (t
+         (let* ((nl (string-find txt "\n" pos))
+                (end (if (fx< nl 0) n nl))
+                (kb (if (string-eq-at txt pos "Rss:")
+                      (parse-uint-at txt (fx+ pos 4) end nil 0)
+                      0)))
+           (sum-total-rss-loop txt (if (fx< nl 0) n (fx+ nl 1)) (fx+ rss-kb kb)))))))
+
+  ;; Size of a regular file from its sys-stat result `st`, or a negative code: the errno in
+  ;; `re`, the fd-fstatat result of the same path (used only when st is nil), -4096 for a file
+  ;; that is not regular, -4097 when `re` found the file st missed (the path changed between
+  ;; the two stats) or -4098 for a size over T1-TLS-CA-SMAPS-MAX-BYTES.
+  (def t1-tls-ca-smaps-stat-code ((st any) (re any)) -> i64
+    (cond
+      ((null st) (if (vecp re) -4097 re))
+      ((not (fx= (fxand (nth 2 st) 61440) 32768)) -4096)
+      ((fx> (car st) (T1-TLS-CA-SMAPS-MAX-BYTES)) -4098)
+      (t (car st))))
+
+  ;; Total Rss bytes of smaps text `txt` or, with `gc`, its anonymous rw-p GC mmap Rss bytes;
+  ;; -4099 for text over T1-TLS-CA-SMAPS-MAX-BYTES, -4100 when a positive stat size `sz` is not
+  ;; the length read (truncated or grown since the stat; procfs reports size 0) and -4101 for
+  ;; an Rss total over T1-TLS-CA-RSS-KB-MAX. A `gc` sum checks the total first, so the
+  ;; anonymous subset it then sums cannot wrap either.
+  (def t1-tls-ca-smaps-text-sum ((txt str) (sz i64) (gc bool)) -> i64
+    (cond
+      ((fx> (len txt) (T1-TLS-CA-SMAPS-MAX-BYTES)) -4099)
+      ((and (fx> sz 0) (not (fx= (len txt) sz))) -4100)
+      (t (let ((tot (sum-total-rss-loop txt 0 0)))
+           (if (and gc (fx>= tot 0)) (t1tls/t1-tls-parse-smaps-anon-gc-bytes txt) tot)))))
+
+  ;; Reader result for `v`, a byte count or a negative code: the count itself, -1 for ENOENT
+  ;; (-2) only, and a raise that names every other code and `path`.
+  (def t1-tls-ca-smaps-result ((v i64) (path str)) -> i64
+    (cond
+      ((fx>= v 0) v)
+      ((fx= v -2) -1)
+      (t
+       (error
+         (cat "t1-tls-ca smaps: "
+              (cond
+                ((fx= v -4096) "not a regular file")
+                ((fx= v -4097) "path changed during stat")
+                ((fx= v -4098) (cat "file over " (str (T1-TLS-CA-SMAPS-MAX-BYTES)) " B"))
+                ((fx= v -4099) (cat "text over " (str (T1-TLS-CA-SMAPS-MAX-BYTES)) " B"))
+                ((fx= v -4100) "size changed")
+                ((fx= v -4101) (cat "Rss total over " (str (T1-TLS-CA-RSS-KB-MAX)) " kB"))
+                (t (cat "stat errno " (str (fx- 0 v)))))
+              ": " path)))))
+
+  ;; t1-tls-ca-smaps-stat-code of `path` (following links) in its own arena. sys-stat folds
+  ;; ENOTDIR and ENAMETOOLONG into the nil of ENOENT, so a nil is re-checked by fd-fstatat,
+  ;; which keeps the errno. Found files skip fd-fstatat: its first success in a process faults
+  ;; in a page of runtime static data, which the live anon GC sample would count.
+  (def- stat-regular-size ((path str)) -> i64 !fs-ro
+    (with-arena
+      (let ((st (sys-stat path)))
+        (t1-tls-ca-smaps-stat-code st (if (null st) (fd-fstatat -100 path 0) 0)))))
+
+  ;; Bytes of smaps-format file `path`: its total Rss or, with `gc`, its anonymous rw-p GC mmap
+  ;; Rss, read off the managed heap and never through xa-try, whose result tag interns a
+  ;; symbol and so maps the lazy runtime symbol table mid-sample. -1 only for ENOENT (a missing
+  ;; path or a dangling link); t1-tls-ca-smaps-result raises for every other code, outside the
+  ;; reader's arenas, and ELOOP, EACCES and read errors raise in the runtime.
+  ;; mmap-file, unlike read-file, opens with O_NONBLOCK and checks the opened file, so a FIFO
+  ;; or device swapped in after the stat raises instead of blocking the open.
+  (def- read-smaps-sum-at ((path str) (gc bool)) -> i64 !fs-ro
+    (let ((sz (stat-regular-size path)))
+      (t1-tls-ca-smaps-result
+        (if (fx< sz 0) sz (with-arena (t1-tls-ca-smaps-text-sum (mmap-file path) sz gc)))
+        path)))
+
+  ;; read-smaps-sum-at for the two fixed procfs paths of the live report. It reads with
+  ;; read-file because an --acr build has no mmap-file; that open could block on a FIFO, but
+  ;; only the kernel names files in /proc/self, so none can be swapped in after the stat.
+  (def- read-procfs-sum ((path str) (gc bool)) -> i64 !fs-ro
+    (let ((sz (stat-regular-size path)))
+      (t1-tls-ca-smaps-result
+        (if (fx< sz 0) sz (with-arena (t1-tls-ca-smaps-text-sum (read-file path) sz gc)))
+        path)))
+
+  ;; Total Rss in bytes of smaps-format file `path` (-1 only if absent; see read-smaps-sum-at).
+  (def t1-tls-ca-read-smaps-rss-bytes-at ((path str)) -> i64 !fs-ro
+    (read-smaps-sum-at path nil))
+
+  ;; The 4-metric report for anonymous rw-p GC mmap Rss `gc` and process Rss `rss`.
+  (def- smaps-report ((gc i64) (rss i64)) -> T1TlsCaQualMetrics
+    (make-t1tlscaqualmetrics (T1-TLS-CA-LOGICAL-TOTAL-BYTES) gc rss nil))
+
+  ;; The 4-metric report on given files: anonymous rw-p GC mmap Rss of smaps file `smaps` and
+  ;; total Rss of `rollup`, each -1 only when its own file is absent (see read-smaps-sum-at).
+  (def t1-tls-ca-measure-metrics-at ((smaps str) (rollup str)) -> T1TlsCaQualMetrics !fs-ro
+    (smaps-report (read-smaps-sum-at smaps t) (read-smaps-sum-at rollup nil)))
 
   ;; Measure all four honest T1-TLS-CA qualification metrics (Section 4.2):
   ;;   1. logical static buffers (174,576 B <= 192 KiB),
-  ;;   2. host-Linux --gc-size 64K anonymous rw-p GC mmap bytes,
-  ;;   3. whole-process RSS from /proc/self/smaps,
+  ;;   2. host-Linux --gc-size 64K anonymous rw-p GC mmap bytes from /proc/self/smaps,
+  ;;   3. whole-process RSS from /proc/self/smaps_rollup: the kernel's sum of every smaps
+  ;;      Rss line, one fixed-size record however many mappings the process has,
   ;;   4. bare-metal hard RAM qualification (always nil until target-board qualification).
-  (def t1-tls-ca-measure-metrics () -> T1TlsCaQualMetrics (!fs-ro !try)
-    (let* ((gc-b (t1tls/t1-tls-read-smaps-anon-gc-bytes))
-           (rss-b (with-arena
-                    (let ((tr (xa-try (lambda () -> str (read-file "/proc/self/smaps")))))
-                      (if (at tr 0)
-                        (sum-total-rss-loop (at tr 1) 0 0)
-                        -1)))))
-      (make-t1tlscaqualmetrics (T1-TLS-CA-LOGICAL-TOTAL-BYTES) gc-b rss-b nil))))
+  ;; Only metric 2's read grows with the process. Over T1-TLS-CA-SMAPS-MAX-BYTES of smaps text
+  ;; the report raises (fails closed), and a snapshot too large for the reader's arena can
+  ;; move the managed heap during that read, before the raise.
+  (def t1-tls-ca-measure-metrics () -> T1TlsCaQualMetrics !fs-ro
+    (smaps-report (read-procfs-sum "/proc/self/smaps" t)
+                  (read-procfs-sum "/proc/self/smaps_rollup" nil))))
