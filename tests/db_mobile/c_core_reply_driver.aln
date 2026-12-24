@@ -1,7 +1,10 @@
-;;; Differential oracle for worker exit, handle admission and the internal and public read protocols.
+;;; Differential oracle for worker exit, admission, reads and recovery slot selection.
 
 (extern-c alloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c release "free" ((p c-ptr)) -> void)
+(extern-c slot-plan "adm_s_slot_plan" ((phase i64) (a i64) (b i64) (hint i64)) -> i64)
+(extern-c inspect "adm_s_admn_seg_meta_and_seal"
+          ((mode i64) (p c-ptr) (n i64) (name c-ptr) (len i64) (crc c-ptr)) -> i64)
 (extern-c trap "adm_s_exit_trap" ((r i64) (rc i64) (e i64) (s i64) (q i64)) -> i64)
 (extern-c live "adm_s_live" ((st i64) (run i64) (h i64) (api i64) (deny i64)) -> i64)
 (extern-c plan "adm_s_exec_plan" ((ph i64) (rc i64) (cap i64) (scratch i64)) -> i64)
@@ -41,7 +44,21 @@
       (ffi-write-i64 p 0 -99)
       (and (= (read-rc rc bias cut cap mn p) want) (= (ffi-read-i64 p 0) size)))))
 
-;; Rows pin the first divergent edge of each mutant: worker, live, internal, then public read.
+;; Independently vary the stored checksum, generation, durability pair and feature bits of a full slot.
+(def- rank-ok ((p int) (gen int) (pair int) (flags int) (crc int) (want int) (candidate int)) -> bool !ffi
+  (let ((word (ffi-ptr-add p 65536)))
+    (ffi-write-i32 p 0 1313686593)
+    (ffi-write-i32 p 4 1)
+    (ffi-write-i64 p 8 gen)
+    (ffi-write-i32 p 16 (+ pair (* flags 65536)))
+    (ffi-write-i32 p 65532 crc)
+    (ffi-write-i64 word 0 123)
+    (and (= (inspect 4 p 65536 0 0 word) want)
+         (= (inspect 3 p 65536 0 0 0) candidate)
+         (= (inspect 1 p 65536 0 0 word) (if (= want -17) 1 0))
+         (= (inspect 4 p 65535 0 0 word) 0) (= (inspect 4 p 65536 0 0 0) 0))))
+
+;; Rows pin the first divergent edge of each mutant: worker, live, internal, public read, slot plan and rank.
 (def- edges () -> (list (vec int))
   (list (vec 0 1 0 0 0 1) (vec 0 1 0 1 1 1) (vec 0 0 0 1 1 1) (vec 0 0 1 1 1 0)
         (vec 0 0 0 0 1 0) (vec 0 0 0 1 1 0) (vec 0 1 0 0 1 0)
@@ -57,7 +74,16 @@
         (vec 3 17 64 -64 16 16) (vec 3 17 64 -64 16 0) (vec 3 -64 64 -64 16 0) (vec 3 -65 64 -64 16 0)
         (vec 3 -4194368 64 -64 16 16) (vec 3 -4194369 64 -64 16 16) (vec 3 -21 0 -20 0 16)
         (vec 3 -20 0 -20 0 16) (vec 3 -10 0 -20 0 16) (vec 3 -63 64 -60 0 0)
-        (vec 0 1 0 2 1 0) (vec 0 1 0 -1 1 0)))
+        (vec 0 1 0 2 1 0) (vec 0 1 0 -1 1 0)
+        (vec 4 0 65536 -1 1 2) (vec 4 0 65536 -1 0 0) (vec 4 0 -1 65536 0 1)
+        (vec 4 0 65536 0 0 2) (vec 4 0 0 65536 0 2) (vec 4 0 65535 -1 0 2) (vec 4 0 -1 65535 0 2)
+        (vec 4 1 -17 0 0 -17) (vec 4 1 1 -17 2 -17) (vec 4 1 0 0 1 1) (vec 4 1 0 0 0 0)
+        (vec 4 1 42 42 2 2) (vec 4 1 42 41 2 0) (vec 4 1 0 1 2 1) (vec 4 1 0 0 2 2)
+        (vec 4 2 65536 0 0 0) (vec 4 2 65536 65536 -13 -13) (vec 4 2 65536 0 -6 2)
+        (vec 4 2 0 65536 -11 2) (vec 4 2 0 65535 -6 -6) (vec 4 3 65536 0 -6 -1)
+        (vec 5 42 257 1 123 42 0) (vec 5 42 257 3 123 -17 1) (vec 5 42 257 3 124 0 1)
+        (vec 5 0 0 0 123 0 0) (vec 5 1152921504606846975 514 2 123 1152921504606846975 0)
+        (vec 5 1152921504606846976 0 0 123 0 0) (vec 5 1 256 0 123 0 0) (vec 5 1 0 9 123 -17 1)))
 
 ;; Enumerate both shutdown protocols and every combination of state, transport and seal flags.
 (def- state-ok ((kind int) (a int) (b int) (c int) (d int) (e int)) -> bool !ffi
@@ -72,6 +98,8 @@
     (let* ((x (car xs)) (k (at x 0)) (a (at x 1)) (b (at x 2)) (c (at x 3)) (d (at x 4))
            (ok (cond ((= k 2) (= (plan a b c d) (expected a b c d)))
                      ((= k 3) (read-ok (if (= (len x) 7) 0 p) a b c d (at x 5)))
+                     ((= k 4) (= (slot-plan a b c d) (at x 5)))
+                     ((= k 5) (rank-ok p a b c d (at x 5) (at x 6)))
                      (t (state-ok k a b c d (at x 5))))))
       (if ok (check-edges p (cdr xs) (fx+ i 1))
         (progn (print (cat "[FAIL] core_s reply edge " (str i))) nil)))))
@@ -100,11 +128,14 @@
                        (t (read-ok p rc 64 -64 cap (if (fx= k 13) 16 0))))))
         (if ok (sweep p sizes (fx+ i 1)) (progn (print (cat "[FAIL] core_s reply case " (str i))) nil))))))
 
-;; Reuse one aligned output word across all public calls, resetting it before each check.
+;; One manifest and an aligned checksum word. Public read cases reuse the first word.
 (def main () -> i64 (!io !ffi)
-  (let* ((p (alloc 1 8))
+  (let* ((p (alloc 1 65544)) (cases (edges))
          (sizes (vec -9223372036854775808 -4194369 -4194368 -4194305 -4194304 -1 0 1 15 16 17 4095 4096 4097
                      8191 8192 8193 4194303 4194304 4194305 9223372036854775807))
-         (ok (and (not (= p 0)) (check-edges p (edges) 1) (states 0) (sweep p sizes 0))))
+         (ok (and (not (= p 0)) (check-edges p cases 1) (states 0) (sweep p sizes 0))))
     (release p)
-    (if ok (progn (print "[PASS] adm_core_s reply differential (304 states, 34335 reply cases, 51 edges)") 0) 1)))
+    (if ok
+      (progn (print (cat "[PASS] adm_core_s reply differential (304 states, 34335 reply cases, "
+                         (str (len cases)) " edges)")) 0)
+      1)))
