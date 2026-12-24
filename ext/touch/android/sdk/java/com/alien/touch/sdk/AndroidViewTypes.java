@@ -44,6 +44,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.Arrays;
 
+import static com.alien.touch.sdk.TextMeasureCache.poolTypoOp;
+
 /**
  * Package-private state records, pooled views, dirty-flag masks, pure helpers, and the sample-Activity
  * host base shared across AndroidViewBackend, its presentation/chrome helpers, and the SDK Activities.
@@ -359,12 +361,12 @@ final class AndroidViewTypes {
         tv.setText(next);
     }
 
-    private static int initTypoState(TextView tv, long[] typo, int defaultGravity) {
+    private static Typeface initTypoState(TextView tv, long[] typo, int gravity) {
         Typeface tf = tv.getTypeface();
         // -1 means the theme face, when it differs from the protocol's normal/bold faces.
-        int defStyle = (tf == null) ? Typeface.NORMAL : (tf == Typeface.DEFAULT_BOLD ? Typeface.BOLD : -1);
-        TextMeasureCache.poolTypoOp(typo, 10, defStyle, defaultGravity, tv.getMaxLines());
-        return defStyle;
+        int style = tf == null ? Typeface.NORMAL : tf == Typeface.DEFAULT_BOLD ? Typeface.BOLD : -1;
+        poolTypoOp(typo, 10, style, gravity, tv.getMaxLines());
+        return tf;
     }
 
     /**
@@ -380,7 +382,7 @@ final class AndroidViewTypes {
         if (typo != null) {
             int extra = (op == 11) ? Float.floatToRawIntBits(scaledDensity)
                 : ((op == 12 && v instanceof PooledButton) ? 1 : 0);
-            if (TextMeasureCache.poolTypoOp(typo, op, 0, value, extra) == 0) return;
+            if (poolTypoOp(typo, op, 0, value, extra) == 0) return;
         } else if (op == 12) {
             ColorStateList cur = tv.getTextColors();
             if (cur != null && !cur.isStateful() && cur.getDefaultColor() == value) return;
@@ -392,46 +394,31 @@ final class AndroidViewTypes {
         else if (op == 15) tv.setGravity(value);
     }
 
-    static void resetPooledTypo(TextView tv, long[] typo, Typeface defaultTypeface, ColorStateList defaultColors,
-                                int defaultMaxLines, int defaultMaxHeight, int defaultGravity, boolean isButton) {
-        // Size is restored on obtain, when the current configuration is known.
-        if (tv.length() != 0) {
-            tv.setText("");
+    private static void resetPooledTypo(NodeRecord rec, ViewPool pool, long[] typo, Typeface face, int height) {
+        TextView tv = (TextView) rec.view;
+        PooledButton b = tv instanceof PooledButton ? (PooledButton) tv : null;
+        System.arraycopy(typo, 0, pool.plan, 0, 10);
+        int mask = poolTypoOp(pool.plan, 17, b != null && tv.getTypeface() != face ? 1 : 0,
+            b != null ? 1 : 0, b != null && tv.getTextColors() != b.defaultColors ? 1 : 0);
+        if ((mask & ~127) != 256 || (b == null && (mask & 16) != 0) || (mask & 36) == 36) {
+            throw new UnsatisfiedLinkError("Invalid SDK typography reset");
         }
-        int tfChg = (isButton && tv.getTypeface() != defaultTypeface) ? 1 : 0;
-        int colChg = (isButton && tv.getTextColors() != defaultColors) ? 1 : 0;
-        int mask = TextMeasureCache.poolTypoOp(typo, 16, tfChg, isButton ? 1 : 0, colChg);
-        if ((mask & 1) != 0) {
-            if (isButton) {
-                tv.setTextColor(defaultColors);
-            } else {
-                tv.setTextColor(Color.BLACK);
-            }
-        }
-        if ((mask & 2) != 0) {
-            // Clear TextView's synthetic bold/italic paint flags before restoring theme face.
-            tv.setTypeface(null, Typeface.NORMAL);
-            if (defaultTypeface != null) {
-                tv.setTypeface(defaultTypeface);
-            }
-        }
-        if ((mask & 4) != 0) {
-            if (defaultMaxLines < 0) {
-                tv.setMaxHeight(defaultMaxHeight);
-            } else {
-                tv.setMaxLines(defaultMaxLines);
-            }
-        }
-        if ((mask & 8) != 0) {
-            tv.setGravity(defaultGravity);
-        }
+        System.arraycopy(pool.plan, 0, typo, 0, 10);
+        resetPooledView(rec, pool);
+        if (tv.length() != 0) tv.setText("");
+        if ((mask & 1) != 0) tv.setTextColor(Color.BLACK);
+        if ((mask & 16) != 0) tv.setTextColor(b.defaultColors);
+        // NORMAL clears synthetic bold/italic.
+        if ((mask & 2) != 0) tv.setTypeface(null, Typeface.NORMAL);
+        if ((mask & 64) != 0) tv.setTypeface(face);
+        if ((mask & 4) != 0) tv.setMaxLines((int) typo[2]);
+        if ((mask & 32) != 0) tv.setMaxHeight(height);
+        if ((mask & 8) != 0) tv.setGravity((int) typo[1]);
     }
 
     /** Tracks the actual style, including chrome tint and the scale used to apply text size. */
     static final class PooledTextView extends TextView {
         private final Typeface defaultTypeface;
-        private final int defaultGravity;
-        private final int defaultMaxLines;
         private final int defaultMaxHeight;
         private final long[] typo = new long[10];
 
@@ -439,16 +426,8 @@ final class AndroidViewTypes {
             super(context);
             setTextColor(Color.BLACK);
             setIncludeFontPadding(true);
-            defaultTypeface = getTypeface();
-            defaultGravity = getGravity();
-            defaultMaxLines = getMaxLines();
+            defaultTypeface = initTypoState(this, typo, getGravity());
             defaultMaxHeight = getMaxHeight();
-            initTypoState(this, typo, defaultGravity);
-        }
-
-        void resetText() {
-            resetPooledTypo(this, typo, defaultTypeface, null,
-                defaultMaxLines, defaultMaxHeight, defaultGravity, false);
         }
     }
 
@@ -457,7 +436,6 @@ final class AndroidViewTypes {
         final Drawable defaultBackground;
         final ColorStateList defaultColors;
         final Typeface defaultTypeface;
-        final int defaultMaxLines;
         final int defaultMaxHeight;
         final boolean defaultClickable;
         final float defaultElevation;
@@ -478,13 +456,11 @@ final class AndroidViewTypes {
             setIncludeFontPadding(true);
             defaultBackground = getBackground();
             defaultColors = getTextColors();
-            defaultTypeface = getTypeface();
-            defaultMaxLines = getMaxLines();
+            defaultTypeface = initTypoState(this, typo, Gravity.CENTER);
             defaultMaxHeight = getMaxHeight();
             defaultClickable = isClickable();
             defaultElevation = getElevation();
             defaultTranslationZ = getTranslationZ();
-            initTypoState(this, typo, Gravity.CENTER);
         }
 
         void resetDefaultColor() {
@@ -492,11 +468,6 @@ final class AndroidViewTypes {
                 setTextColor(defaultColors);
                 typo[9] &= ~1L;
             }
-        }
-
-        void resetText() {
-            resetPooledTypo(this, typo, defaultTypeface, defaultColors,
-                defaultMaxLines, defaultMaxHeight, Gravity.CENTER, true);
         }
     }
 
@@ -517,12 +488,9 @@ final class AndroidViewTypes {
         if ((flags & DIRTY_TAP) != 0) v.setClickable(b != null && b.defaultClickable);
         GradientDrawable oldBg = rec.bgDrawable;
         rec.bgDrawable = null;
-        if ((flags & DIRTY_BACKGROUND) != 0) {
-            v.setBackground(b != null ? b.defaultBackground : null);
-            if (b != null) b.setPadding(0, 0, 0, 0);
-        } else if (oldBg != null) {
-            v.setBackground(b != null ? b.defaultBackground : null);
-        }
+        boolean dirty = (flags & DIRTY_BACKGROUND) != 0;
+        if (dirty || oldBg != null) v.setBackground(b != null ? b.defaultBackground : null);
+        if (dirty && b != null) b.setPadding(0, 0, 0, 0);
         if (oldBg != null && pool != null) pool.recycleBgDrawable(oldBg);
         if ((flags & DIRTY_OUTLINE) != 0) resetOutline(v, pool);
         if ((flags & DIRTY_GROUP_CLIP) != 0) {
@@ -635,7 +603,6 @@ final class AndroidViewTypes {
     static final class ViewPool {
         private static final int P_REC = 0;
         private static final int P_TEXT = 1;
-        private static final int P_BOX = 2;
         private static final int P_IMG = 3;
         private static final int P_BTN = 4;
         private static final int P_SPACER = 5;
@@ -646,10 +613,11 @@ final class AndroidViewTypes {
             new NodeRecord[256], new PooledTextView[96], new AlienLayoutViewGroup[96], new ImageView[96],
             new PooledButton[96], new View[32], new GradientDrawable[128], new RoundRectOutlineProvider[96]
         };
+        final long[] plan = new long[10];
         private long nextIncarnation;
 
         private Object pop(int p) {
-            int slot = TextMeasureCache.poolTypoOp(counts, 0, p, 0, 0);
+            int slot = poolTypoOp(counts, 0, p, 0, 0);
             if (slot < 0) return null;
             Object o = buckets[p][slot];
             buckets[p][slot] = null;
@@ -657,7 +625,7 @@ final class AndroidViewTypes {
         }
 
         private boolean push(int p, Object obj) {
-            int slot = TextMeasureCache.poolTypoOp(counts, 1, p, 0, 0);
+            int slot = poolTypoOp(counts, 1, p, 0, 0);
             if (slot < 0) return false;
             buckets[p][slot] = obj;
             return true;
@@ -705,7 +673,7 @@ final class AndroidViewTypes {
         /* Pop (or build) a pooled kind's view: am_sdk_s_pool_typo_op 5 pops the kind's pool,
          * returning pool | (slot + 1) << 3 (slot -1 = empty). */
         View obtainView(Context context, int kind, int defaultFontSizeQ4, float scaledDensity) {
-            int r = TextMeasureCache.poolTypoOp(counts, 5, kind, 0, 0);
+            int r = poolTypoOp(counts, 5, kind, 0, 0);
             if (r < 0) throw new IllegalStateException("am_sdk_s_pool_typo_op 5 rejected kind " + kind);
             int p = r & 7, slot = (r >> 3) - 1;
             View v = (slot >= 0) ? (View) buckets[p][slot] : null;
@@ -728,13 +696,15 @@ final class AndroidViewTypes {
             View v = rec.view;
             boolean emptyGroup = v instanceof AlienLayoutViewGroup && ((ViewGroup) v).getChildCount() == 0
                 && !rec.hasFlag(TextMeasureCache.NF_HAS_SYNTH_CHILD);
-            int p = TextMeasureCache.poolTypoOp(counts, 4, rec.kind, emptyGroup ? 1 : 0, 0);
+            int p = poolTypoOp(counts, 4, rec.kind, emptyGroup ? 1 : 0, 0);
             if (p < 0) return false;
-            resetPooledView(rec, this);
+            if (!(v instanceof PooledTextView || v instanceof PooledButton)) resetPooledView(rec, this);
             if (v instanceof PooledTextView) {
-                ((PooledTextView) v).resetText();
+                PooledTextView t = (PooledTextView) v;
+                resetPooledTypo(rec, this, t.typo, t.defaultTypeface, t.defaultMaxHeight);
             } else if (v instanceof PooledButton) {
-                ((PooledButton) v).resetText();
+                PooledButton b = (PooledButton) v;
+                resetPooledTypo(rec, this, b.typo, b.defaultTypeface, b.defaultMaxHeight);
             } else if (v instanceof AlienLayoutViewGroup) {
                 ((AlienLayoutViewGroup) v).resetSurfaceBoundsForPool();
             } else if (v instanceof ImageView) {
@@ -743,12 +713,9 @@ final class AndroidViewTypes {
                 if ((rec.dirtyFlags & DIRTY_IMAGE_TINT) != 0 || iv.getImageTintList() != null) {
                     iv.setImageTintList(null);
                 }
-                if (iv.getColorFilter() != null) {
-                    iv.clearColorFilter();
-                }
-                if (iv.getScaleType() != ImageView.ScaleType.CENTER_INSIDE) {
-                    iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-                }
+                if (iv.getColorFilter() != null) iv.clearColorFilter();
+                ImageView.ScaleType scale = ImageView.ScaleType.CENTER_INSIDE;
+                if (iv.getScaleType() != scale) iv.setScaleType(scale);
             }
             return push(p, v);
         }
@@ -774,19 +741,12 @@ final class AndroidViewTypes {
             }
         }
 
-        void trimHalf() {
-            for (int p = 0; p < 8; p++) {
+        void trim(boolean clear) {
+            for (int p = 0; p < counts.length; p++) {
                 int old = (int) counts[p];
-                int keep = TextMeasureCache.poolTypoOp(counts, 2, p, 0, 0);
+                int keep = clear ? 0 : poolTypoOp(counts, 2, p, 0, 0);
                 if (keep >= 0 && keep < old) Arrays.fill(buckets[p], keep, old, null);
-            }
-        }
-
-        void clear() {
-            for (int p = 0; p < 8; p++) {
-                int n = (int) counts[p];
-                if (n > 0) Arrays.fill(buckets[p], 0, n, null);
-                counts[p] = 0L;
+                if (clear) counts[p] = 0L;
             }
         }
     }

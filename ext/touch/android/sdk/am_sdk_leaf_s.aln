@@ -912,7 +912,11 @@
       (if (= (ptr-load-i64 buf 7) a0) (return 0))
       (ptr-put-i64! buf 7 a0)
       (return 1)))
-  (if (= op 16)
+  ;; Op 17 refines the raw op 16 reset into Android setters. idx/a0/a1 = face changed/button/colors changed.
+  ;; Words 0..2 hold the theme face code (0 only for null), gravity and max lines; negative lines mean pixel cap.
+  ;; JNI stateOp range-checks the i64 result before narrowing to jint or copying the reset state back.
+  (if (and (= op 17) (or (< idx 0) (> idx 1) (< a0 0) (> a0 1) (< a1 0) (> a1 1))) (return 0))
+  (if (or (= op 16) (= op 17))
     (let ((fl i64 (ptr-load-i64 buf 9)) (mask i64 0))
       (if (!= a0 0)
         (progn
@@ -930,7 +934,12 @@
       (if (!= (ptr-load-i64 buf 7) (ptr-load-i64 buf 1))
         (progn (ptr-put-i64! buf 7 (ptr-load-i64 buf 1)) (set! mask (bit-or mask 8))))
       (ptr-put-i64! buf 9 fl)
-      (return mask)))
+      (if (= op 16) (return mask))
+      ;; Tagged even on dedup: black/normal/lines/gravity = 1/2/4/8, theme colors/height/theme face = 16/32/64.
+      (if (and (!= (bit-and mask 1) 0) (= a0 1)) (set! mask (bit-xor mask 17)))
+      (if (and (!= (bit-and mask 4) 0) (< (ptr-load-i64 buf 2) 0)) (set! mask (bit-xor mask 36)))
+      (if (and (!= (bit-and mask 2) 0) (!= (ptr-load-i64 buf 0) 0)) (set! mask (bit-or mask 64)))
+      (return (bit-or 256 mask))))
   (return 0))
 
 ;; Modal stack PUSH/POP default-slide detector over packed [presKind, screenId, rootNodeId] triples.
@@ -1309,7 +1318,8 @@
 ;; 5=assetBucketPx(a0=wQ4, a1=hQ4), 6=scrollVelQ4(a0=dyPx, a1=dtNs), 7=refreshDensityBits(a0=densityDpi,
 ;; a1=dmDensityBits, d=current), 8=scrollPhysPx(a0=logicalYQ4, a1=windowBaseYQ4) `q4ToPx(clampQ4Long(max(0,
 ;; a0 - a1)))` with a saturating difference. Op 9 uses a0=property, a1=value and db=current input type.
-;; Op 10 selects the chrome walk from a0=mode and a1=role ID.
+;; Op 10 selects the chrome walk from a0=mode and a1=role ID. Op 11 maps Android memory pressure (a0) to
+;; 256 keep, 257 halve view and bitmap pools + drop text, 258 clear all three and drawable IDs.
 (def am_sdk_s_scalar_plan ((op i64) (a0 i64) (a1 i64) (db i64)) -> i64
   (if (= op 0)
     (let ((v f32 (f32* (f32* (i64->f32 a0) 0.0625) (bits->f32 db))))
@@ -1354,6 +1364,7 @@
         (return (call-leaf am_sdk_s_f32_round (f32->bits v))))))
   (if (= op 9) (return (call-leaf am_sdk_s_text_prop_plan a0 a1 db)))
   (if (= op 10) (return (call-leaf am_sdk_s_chrome_walk a0 a1)))
+  (if (= op 11) (return (cond ((>= a0 40) 258) ((>= a0 15) 257) (t 256))))
   (return 0))
 
 ;; stateOp 4: extra's high word 1 selects style dispatch with raw density bits below. Untagged signed int extras
