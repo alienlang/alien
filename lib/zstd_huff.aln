@@ -1092,12 +1092,12 @@
                         (dstart (i32-vec-ref fs1 279)))
                    (if (fx<= depth 0)
                      (stamp-hdr-wksp fs1 21 0 0 0 0 0 hs-clean)
-                     ;; For depth == 9, build X2 only when avg code length <= 5.0 bits/sym (8*k <= 5*n) and n >= 24 KiB
-                     ;; (keeps huff_heavy >= 1.28x on X2 while routing high-entropy Parquet int64/zstd:i/j to quad4-x1-d9).
+                     ;; For depth == 9, build X2/X3 when avg code length <= 5.0 bits/sym (8*k <= 5*n) and n >= 8 KiB
+                     ;; (unlocks X3 for Parquet BYTE_ARRAY/zstd:s ~14-23 KiB @ 4.2 b/sym while keeping high-entropy zstd:i/d/j on quad4-x1-d9).
                      (let* ((want-x2 (and (fx>= n 4096)
                                           (or (fx= fmt 0)
                                               (and (or (not (fx= depth 9))
-                                                       (and (fx>= n 24576) (fx<= (fxshl k 3) (fx* n 5))))
+                                                       (and (fx>= n 8192) (fx<= (fxshl k 3) (fx* n 5))))
                                                    (fx< r 134217720)))))
                             (nhs (fxor depth (fxor 32 (if want-x2 80 0)))))
                        (stamp-hdr-wksp fs1 0 kind fmt dstart (fx+ hs k) n nhs)))))
