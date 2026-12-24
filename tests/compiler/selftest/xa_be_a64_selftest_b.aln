@@ -932,7 +932,7 @@
          (_adversarial-audit-regressions-bjoin-vals (xa-be-a64-selftest-adversarial-audit-regressions-bjoin cmod0 sb-tr-ir))
          (r15-ok (car _adversarial-audit-regressions-bjoin-vals))
          (adv-ok (nth 1 _adversarial-audit-regressions-bjoin-vals)))
-    (if (and (xa-be-a64-w7-selftest) (xa-be-a64-far-unconditional-selftest) (xa-be-a64-align-enc-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-w256-selftest) (xa-be-a64-scalar-dens-selftest) (xa-be-a64-opt-codegen-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (xa-be-a64-ccsw-ec-clobber-selftest) (xa-be-a64-r2-spill-soundness-selftest) (stringp (xa-be-a64-leaf-selftest)) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
+    (if (and (xa-be-a64-w7-selftest) (xa-be-a64-far-unconditional-selftest) (xa-be-a64-align-enc-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-w256-selftest) (xa-be-a64-closed-quiet-selftest) (xa-be-a64-scalar-dens-selftest) (xa-be-a64-opt-codegen-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (xa-be-a64-ccsw-ec-clobber-selftest) (xa-be-a64-r2-spill-soundness-selftest) (stringp (xa-be-a64-leaf-selftest)) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
       t
       (error (cat "a64 selftest failed: "
                (format-sexp (list 'm4b m4b-ok 'lim lim-ok 'gate gate-ok 'rx rx-ok 'shift shift-ok 'r3 r3-ok 'r4 r4-ok 'r5 r5-ok 'r15 r15-ok
@@ -2267,6 +2267,74 @@
                                   'ldp (if ir (xa-be-a64-ir-has-op-p ir 'ldp-q-off) nil)
                                   'stp (if ir (xa-be-a64-ir-has-op-p ir 'stp-q-off) nil)
                                   'fadd (if ir (xa-be-a64-ir-has-op-p ir 'v-fadd) nil))))))))
+
+;; Parse a function whose binary32 values come from loads, raw bits or parameters, with the attributes `at` in its text.
+(def- xa-be-a64-cq-parse (at body)
+  (xa-air-parse-str (cat "(air-module cq (func f ((v val) (o i64) (raw i32) (x f32) (y (vec f32 4))) -> (f32) (attrs loop-opt tgt-a64 " at ")
+           (block e ((v val) (o i64) (raw i32) (x f32) (y (vec f32 4)))
+             (= (a f32) (l.load (type f32) v (i 11))) (= (b f32) (l.loadx (type f32) v o (i 4) (i 11)))
+             (= (va (vec f32 4)) (v.load (type (vec f32 4)) v (i 11))) (= (vb (vec f32 4)) (v.load (type (vec f32 4)) v (i 27)))
+             (= (r f32) (l.bitcast (type f32) raw)) " body " (ret out))))")))
+
+;; Build such a function, and put the attribute `stamp` in front of its others in memory unless it is nil.
+(def- xa-be-a64-cq-fn (stamp body)
+  (let* ((pr (xa-be-a64-cq-parse "" body)) (f (if (car pr) (car (xa-air-mod-funcs (cdr pr))) (error (str (cdr pr))))))
+    (if (null stamp) f (xa-air-uiv-set-nth f 10 (cons stamp (xa-air-fn-attrs f)) nil))))
+
+;; Count the occurrences of "fq_" in `s` from `p` on.
+(def- xa-be-a64-cq-count ((s str) (p i64) (n i64)) -> i64
+  (let ((q (string-find s "fq_" p))) (if (fx< q 0) n (xa-be-a64-cq-count s (fx+ q 3) (fx+ n 1)))))
+
+;; Quiet such a function and return how often it then names a value of the quieting pass, or -1 if the verifier, which does not
+;; know the packed `fmls` of the backend, rejects it.
+(def- xa-be-a64-cq-n (stamp body) -> i64
+  (let* ((f (xa-be-a64-neon-f32-quiet-fn (xa-be-a64-cq-fn stamp body))) (m (xa-air-mk-mod "cq" nil (xa-air-l-fix-effects-opts (list f) nil) nil)))
+    (if (or (fx>= (string-find body "v.a64.fmls" 0) 0) (car (xa-air-verify-mod m))) (xa-be-a64-cq-count (xa-air-print-mod m) 0 0) -1)))
+
+;; In `rows` of `(quiet-p . body)`, the stamp must remove all quieting from quiet bodies, and change none of the others. Return
+;; the failing rows as `(unstamped-count stamped-count body)`.
+(def- xa-be-a64-cq-rows (rows bad)
+  (if (null rows) bad
+    (let* ((b (cdr (car rows))) (open (xa-be-a64-cq-n nil b)) (n (xa-be-a64-cq-n (xa-be-a64-nf32-stamp) b)))
+      (xa-be-a64-cq-rows (cdr rows) (if (and (fx> open 0) (fx= n (if (car (car rows)) 0 open))) bad (cons (list open n b) bad))))))
+
+;; True when the pass quiets the loads of `body` under each attribute of `stamps` as without any: only the exact stamp counts.
+(def- xa-be-a64-cq-inexact-p (stamps body) -> bool
+  (cond ((null stamps) t) ((not (fx= (xa-be-a64-cq-n (car stamps) body) (xa-be-a64-cq-n nil body))) nil)
+        (t (xa-be-a64-cq-inexact-p (cdr stamps) body))))
+
+;; True when the parser rejects each of the attributes `ats` as reserved, in text which it accepts without them.
+(def- xa-be-a64-cq-reserved-p (ats body) -> bool
+  (if (null ats) (if (car (xa-be-a64-cq-parse "" body)) t nil)
+    (let ((pr (xa-be-a64-cq-parse (car ats) body)))
+      (and (not (car pr)) (fx>= (string-find (str (cdr pr)) "reserved (nf32-closed-a64" 0) 0) (xa-be-a64-cq-reserved-p (cdr ats) body)))))
+
+;; No text can forge the stamp. The printer leaves it out, so that a stamped function parses and verifies again, without it. Return
+;; the results in order.
+(def- xa-be-a64-cq-stamp-checks () -> (list any)
+  (let* ((b "(= (out f32) (l.fsub b a))") (st (xa-be-a64-nf32-stamp)) (mk (lambda (x) (xa-air-mk-mod "cq" nil (xa-air-l-fix-effects-opts (list (xa-be-a64-cq-fn x b)) nil) nil)))
+         (m (funcall mk st)) (f (car (xa-air-mod-funcs m))) (s (xa-air-print-mod m)) (pr (xa-air-parse-str s)) (g (if (car pr) (car (xa-air-mod-funcs (cdr pr))) nil)))
+    (list (if (member st (xa-air-fn-attrs f)) t nil) (fx< (string-find s "nf32-closed" 0) 0) (and g (car (xa-air-verify-mod (cdr pr))))
+          (and g (not (xa-air-v-has-attr-p (xa-air-fn-attrs g) "nf32-closed-a64"))) (equal s (xa-air-print-mod (funcall mk nil)))
+          (xa-be-a64-cq-reserved-p '("nf32-closed-a64" "(nf32-closed-a64 t)" "\"nf32-closed-a64\"" "(nf32-closed-a64)" "(nf32-closed-a64 nil)" "(\"NF32-closed-a64\" t)") b)
+          (xa-be-a64-cq-inexact-p '("nf32-closed-a64" ("nf32-closed-a64") ("nf32-closed-a64" nil) ("nf32-closed-a64" 1) ("nf32-closed-a64" t t)
+            ("nf32-closed-a64" "t") ("nf32-closed-x64" t)) b))))
+
+;; Loads are quiet in the stamped functions of a closed program alone. Raw bits, parameters, block parameters fed by them, call
+;; results and packed `fmls` keep their quieting.
+(def xa-be-a64-closed-quiet-selftest () -> bool
+  (let* ((ex "(= (out f32) (v.extract (type f32) s (i 0)))") (v4 "(= (s (vec f32 4)) ") (sc (xa-be-a64-cq-stamp-checks))
+         (bad (xa-be-a64-cq-rows
+          (list (cons t "(= (out f32) (l.fsub b a))") (cons t "(= (out f32) (l.fadd a b))") (cons t "(= (p f32) (l.fdiv x a)) (= (out f32) (l.fmul p b))")
+                (cons t (cat v4 "(v.sub va vb)) " ex)) (cons t (cat v4 "(v.min y vb)) " ex)) (cons t (cat v4 "(v.fma y va vb)) " ex))
+                (cons t (cat "(= (ba (vec f32 4)) (v.broadcast a)) " v4 "(v.mul y ba)) " ex))
+                (cons t "(jump (j b))) (block j ((k f32)) (= (out f32) (l.fadd a k))")
+                (cons nil "(= (out f32) (l.fadd a r))") (cons nil "(= (out f32) (l.fmul b x))") (cons nil (cat v4 "(v.add va y)) " ex))
+                (cons nil (cat "(= (br (vec f32 4)) (v.broadcast r)) " v4 "(v.max va br)) " ex))
+                (cons nil "(jump (j r))) (block j ((k f32)) (= (out f32) (l.fadd a k))")
+                (cons nil "(= (c f32) (call (sym f) v o raw x y)) (= (out f32) (l.fsub a c))")
+                (cons nil (cat "(= (m (vec f32 4)) (v.a64.fmls va vb va)) " v4 "(v.add va m)) " ex))) nil)))
+    (if (and (null bad) (not (member nil sc))) t (error (cat "a64 closed-program quieting selftest: " (format-sexp (list bad sc)))))))
 
 ;; Self-test for branchless boolean/select compaction, tail-diamond hoisting, suffix-aware epilogue merging,
 ;; dual-imm/x17 store pairing, 1-bit compare merging, narrow-load mask unscaling, and multi-array idx11 sharing.

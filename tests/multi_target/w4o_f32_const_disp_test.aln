@@ -5,11 +5,13 @@
 ;;; pass for a proven one, and an index that leaves the vector or wraps around must trap at every level. Compare x86-64
 ;;; (-O1, -O2, -Os, no AVX2), `alien-eval`, AArch64 and Wasm32. On Wasm32, also decode the emitted code: a narrowed literal
 ;;; is one `f32.const` in every profile, a NaN is demoted at run time, and arithmetic results are not converted twice at -O2.
+;;; On AArch64, count the sums as well: only a closed program at -O2 may omit those with -0.0 which quiet a loaded value.
+;;; Every other profile, object, library and FFI program keeps them, or the widenings which quiet a value instead.
 ;;; Usage: [ALIEN=...] [EVAL=...] [IRV=...] [SELFTEST_COMPILER=...] ./tests/multi_target/w4o_f32_const_disp_test.aln
 
 (import str :as s)
 (import sh :as sh)
-(import mt_test_helpers :only (ck count-of env-or find-qemu-a64-or-nil join-path run-cmd))
+(import mt_test_helpers :only (ck count-of count-lines-with rd-u16 rd-u32 rd-u64 env-or find-qemu-a64-or-nil join-path run-cmd))
 
 ;; Return the program under test. Its first argument selects the parity report or one trap case.
 (def- fixture-src () -> str
@@ -167,10 +169,11 @@
 ;; Count the scalar and packed binary32 sums in `d`.
 (def- count-sums ((d str)) -> i64 (+ (count-of d "addss " 0 0) (count-of d "addps " 0 0)))
 
-;; Compile `src` and return whether -O1 and -O2 print the same report with three rows of `want-seeds`, and that report.
-(def- run-closed ((alien str) (src str) (o1 str) (o2 str)) -> (pair bool str) (!io !exec)
-  (let* ((b1 (run-cmd (list alien "--file" src "-O1" "--bin" o1))) (b2 (run-cmd (list alien "--file" src "-O2" "--bin" o2)))
-         (r1 (if (car b1) (run-cmd (list o1)) b1)) (r2 (if (car b2) (run-cmd (list o2)) b2)) (ls (s/split-lines (cdr r2))) (w (want-seeds)))
+;; Compile `src` with the options `opts`, run it with the prefix `pre`, and return whether -O1 and -O2 print the same report
+;; with three rows of `want-seeds`, and that report.
+(def- run-closed ((alien str) (src str) (o1 str) (o2 str) (opts (list str)) (pre (list str))) -> (pair bool str) (!io !exec)
+  (let* ((b1 (run-cmd (append (list alien "--file" src "-O1" "--bin" o1) opts))) (b2 (run-cmd (append (list alien "--file" src "-O2" "--bin" o2) opts)))
+         (r1 (if (car b1) (run-cmd (append pre (list o1))) b1)) (r2 (if (car b2) (run-cmd (append pre (list o2))) b2)) (ls (s/split-lines (cdr r2))) (w (want-seeds)))
     (cons (and (car r1) (car r2) (equal (cdr r1) (cdr r2)) (equal (nth 0 ls) w) (equal (nth 1 ls) w) (equal (nth 2 ls) w))
           (cat (cdr r1) "\n" (cdr r2)))))
 
@@ -180,7 +183,7 @@
   (let* ((objd (sh/which "objdump")) (src (join-path work "closed.aln")) (osrc (join-path work "open.aln"))
          (_1 (write-file src (closed-src ""))) (_2 (write-file osrc (closed-src (open-extra))))
          (o2 (join-path work "c2")) (p2 (join-path work "p2"))
-         (r (run-closed alien src (join-path work "c1") o2)) (p (run-closed alien osrc (join-path work "p1") p2))
+         (r (run-closed alien src (join-path work "c1") o2 nil nil)) (p (run-closed alien osrc (join-path work "p1") p2 nil nil))
          (f (+ (ck (car r) "closed program seeds and copies NaN and infinity bits" (cdr r))
                (ck (car p) "open twin seeds and copies NaN and infinity bits" (cdr p)))))
     (if (null objd) (progn (print "[SKIP] x86-64 disassembly: objdump not found") f)
@@ -191,10 +194,11 @@
            (ck (and (fx= sums 2) (fx> open 2)) "x86-64 -O2 adds -0.0 only to raw bits, and only in a closed program"
              (cat (str sums) " sums, open " (str open))))))))
 
-;; Run the closure scan of the selftest compiler `sc` on the AIR-H text `air`: it must print `want`.
-(def- check-token ((sc str) (path str) (air str) (want str) (lbl str)) -> i64 (!io !fs !exec)
-  (let* ((_ (write-file path air)) (r (run-cmd (list sc "--call" "xa-air-nf-st-closed-cli" "--" path))))
-    (ck (and (car r) (equal (s/trim (cdr r)) want)) lbl (cdr r))))
+;; Run the closure scan of the selftest compiler `sc` on the AIR-H text `air`. It must print `x64` for x86-64, and `a64` for AArch64.
+(def- check-token ((sc str) (path str) (air str) (x64 str) (a64 str) (lbl str)) -> i64 (!io !fs !exec)
+  (let* ((_ (write-file path air)) (r (run-cmd (list sc "--call" "xa-air-nf-st-closed-cli" "--" path)))
+         (q (run-cmd (list sc "--call" "xa-air-nf-st-closed-cli" "--" path "tgt-a64"))))
+    (fx+ (ck (and (car r) (equal (s/trim (cdr r)) x64)) lbl (cdr r)) (ck (and (car q) (equal (s/trim (cdr q)) a64)) (cat "AArch64: " lbl) (cdr q)))))
 
 ;; Run the scan of `xa-air-nf32-policy` on the AIR-H of the closed program, of its open twin, and with a raw store added.
 (def- check-policy ((alien str) (work str)) -> i64 (!io !fs-ro !fs !exec)
@@ -203,10 +207,208 @@
       (let* ((air (cdr (run-cmd (list alien "--file" (join-path work "closed.aln") "--emit-air"))))
              (open (cdr (run-cmd (list alien "--file" (join-path work "open.aln") "--emit-air")))) (path (join-path work "scan.air"))
              (at "(= (c0 b1) (h.fx.ge j n))") (raw (s/replace-all air at (cat at " (l.store (type i32) rp (i 11) (i 1))"))))
-        (+ (check-token sc path air "\"closed-x64\"" "the scan closes the pure program")
-           (check-token sc path open "\"nil\"" "the scan refuses an entry outside the policy")
+        (+ (check-token sc path air "\"closed-x64\"" "\"closed-a64\"" "the scan closes the pure program")
+           (check-token sc path open "\"nil\"" "\"nil\"" "the scan refuses an entry outside the policy")
            (ck (not (equal raw air)) "raw store fixture" "anchor not found")
-           (check-token sc path raw "\"nil\"" "the scan refuses a raw store"))))))
+           (check-token sc path raw "\"nil\"" "\"nil\"" "the scan refuses a raw store"))))))
+
+;;; Binary32 arithmetic of closed AArch64 programs. `source` fills two vectors with every kind of value in all pairs, and a third
+;;; one with other triples. Vector loops with a tail, scalar code and a filter combine them. The raw variant keeps signaling NaNs
+;;; in both vectors, so its code must still quiet every load.
+
+;; Return the program whose `source` is the expression `mk`, with the expression `extra` in its `main`.
+(def- arith-src ((mk str) (extra str)) -> str
+  (cat "(def- seed ((i i64)) -> i64
+  (case (fxmod i 19) (0 2139095041) (1 4286578689) (2 2143289343) (3 2143289345) (4 2143289346) (5 4290772993) (6 2139095040) (7 4286578688)
+    (8 1) (9 2147483649) (10 8388607) (11 0) (12 2147483648) (13 1065353216) (14 3226468352) (15 2139095039) (16 8388608) (17 1036831949) (else 1086324736)))
+(def- fill ((v !f32-vec) (i i64) (n i64) (m i64)) -> !f32-vec
+  (if (fx>= i n) v (fill (f32-vec-set v i (f32-bits->f64 (seed (fx/ (fx* i m) 19)))) (fx+ i 1) n m)))
+(def- raws ((i i64) (n i64) (m i64) (acc str)) -> str
+  (if (fx>= i n) acc (raws (fx+ i 1) n m (bytes-concat (list acc (bytes-u32 (seed (fx/ (fx* i m) 19))))))))
+(def- source ((n i64) (m i64)) -> f32-vec " mk ")
+(def- hash ((v &f32-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (hash v (fx+ i 1) n (fxand (fx+ (fx* h 31) (f64->f32-bits (f32-vec-ref v i))) 1099511627775))))
+(def- adds ((d !f32-vec) (a &f32-vec) (b &f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) d (adds (f32-vec-set d i (f64+ (f32-vec-ref a i) (f32-vec-ref b i))) a b (fx+ i 1) n)))
+(def- subs ((d !f32-vec) (a &f32-vec) (b &f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) d (subs (f32-vec-set d i (f64- (f32-vec-ref a i) (f32-vec-ref b i))) a b (fx+ i 1) n)))
+(def- muls ((d !f32-vec) (a &f32-vec) (b &f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) d (muls (f32-vec-set d i (f64* (f32-vec-ref a i) (f32-vec-ref b i))) a b (fx+ i 1) n)))
+(def- divs ((d !f32-vec) (a &f32-vec) (b &f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) d (divs (f32-vec-set d i (f64/ (f32-vec-ref a i) (f32-vec-ref b i))) a b (fx+ i 1) n)))
+(def- mins ((d !f32-vec) (a &f32-vec) (b &f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) d (let* ((x (f32-vec-ref a i)) (y (f32-vec-ref b i))) (mins (f32-vec-set d i (if (f64< x y) x y)) a b (fx+ i 1) n))))
+(def- maxs ((d !f32-vec) (a &f32-vec) (b &f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) d (let* ((x (f32-vec-ref a i)) (y (f32-vec-ref b i))) (maxs (f32-vec-set d i (if (f64> x y) x y)) a b (fx+ i 1) n))))
+(def- fmas ((d !f32-vec) (a &f32-vec) (b &f32-vec) (c &f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) d (fmas (f32-vec-set d i (f32-fma (f32-vec-ref a i) (f32-vec-ref b i) (f32-vec-ref c i))) a b c (fx+ i 1) n)))
+(def- copy ((d !f32-vec) (a &f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) d (copy (f32-vec-set d i (f64+ -0.0 (f32-vec-ref a i))) a (fx+ i 1) n)))
+;; Every operation on single elements, in an order which no vector code can take.
+(def- mixed ((d !f32-vec) (a &f32-vec) (b &f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) d
+    (let* ((x (f32-vec-ref a i)) (y (f32-vec-ref b (fx- (fx- n 1) i))) (s (f32-round (f64+ x y))) (p (f32-round (f64* y x)))
+           (q (f32-round (f64- p x))) (r (f32-round (f64/ s y))) (m (if (f64< x p) x p)) (f (f32-fma m y (f64+ x -0.0)))
+           ((d1 !f32-vec) (f32-vec-set d i (f32-round (f64+ (f32-round (f64- q r)) (f32-fma x f y))))))
+      (mixed d1 a b (fx+ i 1) n))))
+;; A filter whose loaded sample reaches the next iterations through block parameters.
+(def- biquad ((d !f32-vec) (a &f32-vec) (i i64) (n i64) (x1 f64) (x2 f64) (y1 f64)) -> !f32-vec
+  (if (fx>= i n) d
+    (let* ((x (f32-vec-ref a i)) (u (f32-round (f64+ (f32-round (f64* 0.5 x)) (f32-round (f64* 0.25 x1)))))
+           (v (f32-round (f64+ (f32-round (f64- u x2)) (f32-round (f64* y1 0.125))))) ((d1 !f32-vec) (f32-vec-set d i v)))
+      (biquad d1 a (fx+ i 1) n x x1 v))))
+;; Raw words reach arithmetic without passing through a binary32 cell, so they still need quieting in a closed program.
+(def- words ((v !i32-vec) (i i64) (n i64) (m i64)) -> !i32-vec
+  (if (fx>= i n) v (let ((s (seed (fx/ (fx* i m) 19)))) (words (i32-vec-set v i (if (fx>= s 2147483648) (fx- s 4294967296) s)) (fx+ i 1) n m))))
+(def- word ((w &i32-vec) (i i64)) -> f64 (f32-bits->f64 (fxand (i32-vec-ref w i) 4294967295)))
+(def- wsub ((d !f32-vec) (a &f32-vec) (w &i32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) d (wsub (f32-vec-set d i (f64- (f32-vec-ref a i) (word w i))) a w (fx+ i 1) n)))
+(def- wfma ((d !f32-vec) (a &f32-vec) (w &i32-vec) (v &i32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) d (wfma (f32-vec-set d i (f32-fma (word w i) (f32-vec-ref a i) (word v i))) a w v (fx+ i 1) n)))
+(def- show ((v &f32-vec) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (show v (fx+ i 1) n (cat acc (str (f64->f32-bits (f32-vec-ref v i))) \",\"))))
+(def- line ((v &f32-vec) (n i64)) -> str (cat (str (hash v 0 n 0)) \" \" (show v 0 19 \"\")))
+(def xa-cli-main () -> i64 !io
+  (let* ((n (fx* 366 (len (sys-argv)))) (a (source n 19)) (b (source n 1)) (c (source n 57))
+         (w (words (i32-vec-make n 0) 0 n 1)) (v (words (i32-vec-make n 0) 0 n 57)))
+    (print (line (wsub (f32-vec-make n 0.0) a w 0 n) n)) (print (line (wfma (f32-vec-make n 0.0) a w v 0 n) n))
+    (print (line (adds (f32-vec-make n 0.0) a b 0 n) n)) (print (line (subs (f32-vec-make n 0.0) a b 0 n) n))
+    (print (line (muls (f32-vec-make n 0.0) a b 0 n) n)) (print (line (divs (f32-vec-make n 0.0) a b 0 n) n))
+    (print (line (mins (f32-vec-make n 0.0) a b 0 n) n)) (print (line (maxs (f32-vec-make n 0.0) a b 0 n) n))
+    (print (line (fmas (f32-vec-make n 0.0) a b c 0 n) n)) (print (line (fmas (f32-vec-make n 0.0) c b a 0 n) n))
+    (print (line (copy (f32-vec-make n 0.0) a 0 n) n)) (print (line (mixed (f32-vec-make n 0.0) a b 0 n) n))
+    (print (line (biquad (f32-vec-make n 0.0) a 0 n 0.0 0.0 0.0) n))
+    (print (cat (str (f64->f32-bits (f32-fma (f32-vec-ref a 13) (f32-vec-ref a 14) (f32-vec-ref a 4)))) \" \"
+                (str (f64->f32-bits (f32-fma (f32-vec-ref a 6) (f32-vec-ref a 11) (f32-vec-ref a 4))))))" extra " 0))\n"))
+
+;; Narrow each cell from f64, which quiets it.
+(def- quiet-source () -> str "(fill (f32-vec-make n 0.0) 0 n m)")
+
+;; Copy the raw bits of each cell from bytes.
+(def- raw-source () -> str "(bytes-to-f32-vec (raws 0 n m \"\") 0 n)")
+
+;; Count the 32-bit words of `b` from `p` on which equal `x` or `y` under `mask`.
+(def- words-in ((b str) (p i64) (mask i64) (x i64) (y i64) (n i64)) -> i64
+  (if (fx> (fx+ p 4) (len b)) n
+    (let ((w (fxand (rd-u32 b p) mask))) (words-in b (fx+ p 4) mask x y (if (or (fx= w x) (fx= w y)) (fx+ n 1) n)))))
+
+;; Count the binary32 sums in the AArch64 code `c`: `fadd s, s, s` and `fadd v.4s, v.4s, v.4s`, but no binary64 or `.2s` form.
+(def- count-fadds ((c str)) -> i64 (words-in c 0 4292934656 505423872 1310774272 0))
+
+;; Count the widenings `fcvt d, s` in the AArch64 code `c`. Each one quiets a signaling NaN.
+(def- count-widens ((c str)) -> i64 (words-in c 0 4294966272 505593856 505593856 0))
+
+;; Append to `acc` the bytes of each `SHT_PROGBITS` section with `SHF_EXECINSTR` among the headers at `h`, `n` in all.
+(def- exec-secs ((b str) (h i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) (reverse acc)
+    (let ((p (rd-u64 b (fx+ h 24))) (x (and (fx= (rd-u32 b (fx+ h 4)) 1) (fx= (fxand (rd-u32 b (fx+ h 8)) 4) 4))))
+      (exec-secs b (fx+ h 64) (fx- n 1) (if x (cons (sub b p (fx+ p (rd-u64 b (fx+ h 32)))) acc) acc)))))
+
+;; Append to `acc` the bytes of each `PT_LOAD` segment with `PF_X` among the headers at `h`, `n` in all, from the offset `lo` on.
+(def- exec-loads ((b str) (h i64) (n i64) (lo i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) (reverse acc)
+    (let ((p (rd-u64 b (fx+ h 8))) (x (and (fx= (rd-u32 b h) 1) (fx= (fxand (rd-u32 b (fx+ h 4)) 1) 1))))
+      (exec-loads b (fx+ h 56) (fx- n 1) lo (if x (cons (sub b (if (fx< p lo) lo p) (fx+ p (rd-u64 b (fx+ h 32)))) acc) acc)))))
+
+;; Return the code of the ELF64 file `b`: the executable segments of a program without its headers, or the executable sections of an object.
+(def- elf-code ((b str)) -> str
+  (let* ((ph (rd-u64 b 32)) (n (rd-u16 b 56)))
+    (bytes-concat (if (fx= n 0) (exec-secs b (rd-u64 b 40) (rd-u16 b 60) nil) (exec-loads b ph n (fx+ ph (fx* 56 n)) nil)))))
+
+;; Return the bytes of the words `ws`.
+(def- word-bytes ((ws (list i64))) -> str (bytes-concat (map-list (lambda ((w i64)) -> str (bytes-u32 w)) ws nil)))
+
+;; Check the counters on every form of `fadd`, then on an object whose data section holds sums as well.
+(def- check-a64-scan () -> i64 !io
+  (let* ((ws '(505423872 1310774272 509618176 1314968576 237032448 1847645184 505427968 505593856))
+         (sec (lambda ((ty i64) (fl i64) (p i64) (n i64)) -> str (word-bytes (list 0 ty fl 0 0 0 p 0 n 0 0 0 0 0 0 0))))
+         (o (bytes-concat (list (word-bytes '(1179403647 0 0 0 0 0 0 0 0 0 128 0 0 0 0 4)) (word-bytes ws) (word-bytes ws) (funcall sec 0 0 0 0)
+                            (funcall sec 1 6 64 32) (funcall sec 1 2 96 32) (funcall sec 8 6 96 32)))))
+    (+ (ck (and (fx= (count-fadds (word-bytes ws)) 2) (fx= (count-widens (word-bytes ws)) 1)) "AArch64 scan counts binary32 sums and widenings alone" "")
+       (ck (equal (elf-code o) (word-bytes ws)) "AArch64 scan reads executable sections alone" (str (len (elf-code o)))))))
+
+;; Build `src` for AArch64 with `opts`, run it with `qemu`, and return `(ok output . code)`.
+(def- run-a64 ((alien str) (qemu str) (src str) (bin str) (opts (list str))) -> (pair bool (pair str str)) (!io !fs-ro !exec)
+  (let* ((b (run-cmd (append (list alien "--file" src "--target" "aarch64-linux" "--bin" bin) opts))) (r (if (car b) (run-cmd (list qemu bin)) b)))
+    (cons (car r) (cons (cdr r) (if (car b) (elf-code (read-file bin)) "")))))
+
+;; Check that each build of `src` with the options in `os` prints `want`. With `code`, it must hold exactly these bytes.
+(def- check-a64-builds ((alien str) (qemu str) (src str) (bin str) (lbl str) (os (list any)) (want str) (code any) (fails i64)) -> i64 (!io !fs-ro !exec)
+  (if (null os) fails
+    (let* ((r (run-a64 alien qemu src bin (car os))) (l (cat "AArch64 " lbl " " (string-join (car os) " "))))
+      (check-a64-builds alien qemu src bin lbl (cdr os) want code
+        (+ fails (ck (and (car r) (equal (cadr r) want)) (cat l ": output") (cat (cadr r) "\nwant:\n" want))
+           (if (null code) 0 (ck (equal (cddr r) code) (cat l ": .text is byte-identical") (cat (str (len (cddr r))) " B, want " (str (len code))))))))))
+
+;; Compare `count-fadds` of the program `bin` with the disassembly of `llvm-objdump`, when there is one.
+(def- check-a64-dis ((bin str) (lbl str)) -> i64 (!io !fs-ro !exec)
+  (let* ((w (sh/which "llvm-objdump")) (od (cond ((stringp w) w) ((sh/exec-p "/opt/llvm/bin/llvm-objdump") "/opt/llvm/bin/llvm-objdump") (t nil))))
+    (if (null od) (progn (print "[SKIP] AArch64 disassembly: llvm-objdump not found") 0)
+      (let* ((ls (s/split-lines (cdr (run-cmd (list od "-D" "--no-show-raw-insn" bin))))) (n (count-fadds (elf-code (read-file bin))))
+             (k (+ (count-lines-with ls "\tfadd\ts" 0) (count-4s ls 0))))
+        (ck (and (fx> n 0) (fx= k n)) (cat "AArch64 disassembly holds as many binary32 sums: " lbl) (cat (str k) ", want " (str n)))))))
+
+;; Count the packed sums of four binary32 lanes in the disassembly lines `ls`.
+(def- count-4s ((ls (list str)) (n i64)) -> i64
+  (if (null ls) n (count-4s (cdr ls) (if (and (s/contains (car ls) "\tfadd\tv") (s/contains (car ls) ".4s")) (fx+ n 1) n))))
+
+;; Printed by a program whose runtime routines add in binary32 at every level. No proof ever reaches the runtime.
+(def- builtin-extra () -> str "\n    (print (line (f32-vec-add a b) n)) (print (line (f32-vec-scale b 0.5) n)) (print (str (f64->bits (f32-vec-dot (f32-vec-scale c 0.0) b))))")
+
+;; Check each profile in `os`, none of which counts as closed. The closed program `src` adds in binary64 there, so it holds no
+;; binary32 sum, and as many quieting widenings as its open twin `osrc`. The runtime routines of `bsrc` keep `k` binary32 sums.
+(def- check-a64-profiles ((alien str) (qemu str) (src str) (osrc str) (bsrc str) (bin str) (os (list any)) (want str) (bwant str) (k i64) (fails i64)) -> i64 (!io !fs-ro !exec)
+  (if (null os) fails
+    (let* ((o (car os)) (l (cat "AArch64 " (string-join o " "))) (r (run-a64 alien qemu src bin o)) (p (run-a64 alien qemu osrc bin o)) (b (run-a64 alien qemu bsrc bin o))
+           (n (count-fadds (cddr r))) (w (count-widens (cddr r))) (pw (count-widens (cddr p))) (bn (count-fadds (cddr b))))
+      (check-a64-profiles alien qemu src osrc bsrc bin (cdr os) want bwant k
+        (+ fails (ck (and (car r) (equal (cadr r) want)) (cat l " closed: output") (cadr r))
+           (ck (and (car p) (fx= n 0) (fx> w 0) (fx= w pw)) (cat l " closed: every quieting widening stays") (str (list n w pw)))
+           (ck (and (car b) (equal (cadr b) bwant)) (cat l " builtins: output") (cat (cadr b) "\nwant:\n" bwant))
+           (ck (fx= bn k) (cat l " builtins: every quieting sum stays") (cat (str bn) " sums, want " (str k))))))))
+
+;; Compile `src` at -O2 to the AArch64 object `o` with `opts`. It must hold at least `k` binary32 sums.
+(def- check-a64-obj ((alien str) (src str) (o str) (lbl str) (opts (list str)) (k i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((b (run-cmd (append (list alien "--file" src "--target" "aarch64-linux" "-O2" "--out-obj" o) opts)))
+         (n (if (car b) (count-fadds (elf-code (read-file o))) -1)))
+    (ck (fx>= n k) (cat "AArch64 -O2 " lbl " is not a closed program") (cat (str n) " sums, open " (str k) "\n" (cdr b)))))
+
+;; Compile objects of the closed program `src` at -O2: plain, as a library with a C export, and with an imported C function.
+;; None is a closed program, so each must hold at least the `k` sums of the open executable.
+(def- check-a64-objs ((alien str) (work str) (src str) (k i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((lsrc (join-path work "al.aln")) (fsrc (join-path work "af.aln")) (o (join-path work "a64.o")) (a (read-file src)) (main "(def xa-cli-main () -> i64 !io") (args "(len (sys-argv))")
+         (_1 (write-file lsrc (cat (s/replace-all (s/replace-all a main "(def report ((k i64)) -> i64 !io") args "k") "(export-c \"w4p_report\" report ((k i64)) -> i64)\n")))
+         (_2 (write-file fsrc (s/replace-all (s/replace-all a main "(extern-c c-args \"c_args\" ((k i64)) -> i64)\n(def xa-cli-main () -> i64 (!io !ffi)") args "(c-args 1)"))))
+    (+ (check-a64-obj alien src o "--out-obj" nil k) (check-a64-obj alien lsrc o "--lib --out-obj" (list "--lib") k)
+       (check-a64-obj alien fsrc o "--out-obj with FFI" nil k))))
+
+;; Compare the closed program with its open twin and with the raw one. A sum with -0.0 quiets a value, and only the closed
+;; program needs none. An object, and the profiles other than -O2, never count as closed.
+(def- check-a64 ((alien str) (work str) (qemu str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((src (join-path work "ac.aln")) (osrc (join-path work "ao.aln")) (rsrc (join-path work "ar.aln")) (bsrc (join-path work "ab.aln")) (bin (join-path work "a64"))
+         (_1 (write-file src (arith-src (quiet-source) ""))) (_2 (write-file rsrc (arith-src (raw-source) ""))) (_3 (write-file bsrc (arith-src (raw-source) (builtin-extra))))
+         (_4 (write-file osrc (arith-src (quiet-source) "\n    (print (str (string-find (show a 0 4 \"\") \"9\" 0)))")))
+         (r1 (run-a64 alien qemu src bin (list "-O1"))) (want (cadr r1)) (p1 (run-a64 alien qemu osrc bin (list "-O1")))
+         (b1 (run-a64 alien qemu bsrc bin (list "-O1"))) (bn (count-fadds (cddr b1))) (bdis (check-a64-dis bin "builtins"))
+         (p (run-a64 alien qemu osrc bin (list "-O2"))) (w (run-a64 alien qemu rsrc bin (list "-O2"))) (r (run-a64 alien qemu src bin (list "-O2")))
+         (dis (check-a64-dis bin "closed")) (n (count-fadds (cddr r))) (k (count-fadds (cddr p))) (a64 (list "--target" "aarch64-linux"))
+         (c (run-closed alien (join-path work "closed.aln") (join-path work "a64c1") (join-path work "a64c2") a64 (list qemu)))
+         (q (run-closed alien (join-path work "open.aln") (join-path work "a64p1") (join-path work "a64p2") a64 (list qemu))) (ls (s/split-lines want)))
+    (+ (check-a64-scan) bdis dis (ck (car c) "AArch64 closed program seeds and copies NaN and infinity bits" (cdr c))
+       (ck (car q) "AArch64 open twin seeds and copies NaN and infinity bits" (cdr q))
+       ;; An invalid product outranks a quiet NaN addend on AArch64, but not on x86-64.
+       (ck (and (car r1) (fx= (len ls) 14) (equal (nth 13 ls) "2143289346 2143289344")) "AArch64 -O1 fma picks its own NaN" want)
+       (ck (and (car p1) (car p) (equal (cadr p1) (cadr p)) (s/starts-with (cadr p) (s/trim want))) "AArch64 open twin output" (cadr p))
+       (ck (and (fx> n 0) (fx< n k)) "AArch64 -O2 quiets no load of a closed program" (cat (str n) " sums, open " (str k)))
+       (ck (fx= (count-fadds (cddr w)) k) "AArch64 -O2 quiets every load of a raw program" (cat (str (count-fadds (cddr w))) " sums, open " (str k)))
+       (ck (and (car b1) (fx> bn 0)) "AArch64 -O1 builtins hold quieting sums" (cat (str bn) " sums"))
+       (check-a64-builds alien qemu src bin "closed" '(("-O2" "--verify-ir") ("-O2" "-g")) want (cddr r) 0)
+       (check-a64-builds alien qemu src bin "closed" '(("-O2") ("-O1" "--verify-ir") ("-O1" "-g")) want nil 0)
+       (check-a64-builds alien qemu rsrc bin "raw" '(("-O2") ("-O2" "--verify-ir") ("-O2" "-g")) want (cddr w) 0)
+       (check-a64-builds alien qemu rsrc bin "raw" '(("-O0") ("-O1") ("-Os")) want nil 0)
+       (check-a64-builds alien qemu bsrc bin "builtins" '(("-O2")) (cadr b1) nil 0)
+       (check-a64-profiles alien qemu src osrc bsrc bin '(("-O0") ("-O1") ("-Os")) want (cadr b1) bn 0)
+       (check-a64-objs alien work src k))))
 
 ;; Return a tiny Node.js WASI runner passing optional argv[3] on stdin and forwarding stdout, stderr, and proc_exit.
 (def- wasm-runner-js () -> str
@@ -824,7 +1026,7 @@
        (check-disasm alien work) (check-w4pb-disasm alien work) (check-policy alien work) (check-decoder) (check-decoder-types)
        (check-wasm alien work want) (check-lits alien work)
        (if (null qemu) (progn (print "[SKIP] AArch64: qemu-aarch64 not found") 0)
-         (+ (native "AArch64 -O1" "a1" (list "-O1" "--target" "aarch64-linux") (list qemu))
+         (+ (check-a64 alien work qemu) (native "AArch64 -O1" "a1" (list "-O1" "--target" "aarch64-linux") (list qemu))
             (native "AArch64 -O2" "a2" (list "-O2" "--target" "aarch64-linux") (list qemu)))))))
 
 ;; Run natively on x86-64 Linux only, inside a scratch directory.

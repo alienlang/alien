@@ -2537,8 +2537,9 @@
 ;; True when operand `a` is a variable recorded in quiet/non-NaN set `qm`.
 (def xa-be-a64-fq-op-quiet-p (a qm) (and (pairp a) (eq (xa-air-v-op-tag a) 'var) (has qm (nth 1 a))))
 
-;; Scan `insts[i..n)` updating quiet scalar `sqm`, non-NaN scalar `snnm`, quiet vector `vqm`, and const `i32m`.
-(def- xa-be-a64-fq-scan-insts (insts (i i64) (n i64) sqm snnm vqm i32m)
+;; Scan `insts[i..n)` updating quiet scalar `sqm`, non-NaN scalar `snnm`, quiet vector `vqm`, and const `i32m`. Loads are
+;; quiet too when `closed`: no cell of a closed program holds raw bits.
+(def- xa-be-a64-fq-scan-insts (insts (i i64) (n i64) closed sqm snnm vqm i32m)
   (if (fx>= i n)
     (list sqm snnm vqm i32m)
     (let* ((ins (vec-ref insts i))
@@ -2557,6 +2558,7 @@
            (b32 (if f32-p (xa-be-a64-fq-sf32-const-bits op args i1) -1))
            (sq-hit (and f32-p
                         (or (xa-be-a64-fq-sf32-quiet-p op)
+                            (and closed (or (equal op "l.load") (equal op "l.loadx")))
                             (and (fx>= b32 0) (not (xa-be-a64-fq-f32-snan-p b32)))
                             (and (or (equal op "l.copy") (equal op "h.refine") (equal op "l.fneg") (equal op "l.fabs"))
                                  (pairp args) (xa-be-a64-fq-op-quiet-p (car args) sqm))
@@ -2576,7 +2578,7 @@
            (n1 (if sn-hit (put snnm dnm t) snnm))
            (v1 (cond
                  ((not (xa-be-a64-fq-vf32-p dty)) vqm)
-                 ((xa-be-a64-fq-vf32-quiet-p op) (put vqm dnm t))
+                 ((or (xa-be-a64-fq-vf32-quiet-p op) (and closed (equal op "v.load"))) (put vqm dnm t))
                  ((and (equal op "v.broadcast") (pairp args))
                   (let ((src (if (eq (xa-air-v-op-tag (car args)) 'imm-type) (nth 1 args) (car args))))
                     (if (and (pairp src)
@@ -2584,7 +2586,7 @@
                                  (and (eq (xa-air-v-op-tag src) 'var) (has s1 (nth 1 src)))))
                       (put vqm dnm t) vqm)))
                  (t vqm))))
-      (xa-be-a64-fq-scan-insts insts (fx+ i 1) n s1 n1 v1 i1))))
+      (xa-be-a64-fq-scan-insts insts (fx+ i 1) n closed s1 n1 v1 i1))))
 
 ;; True when parameter type `ty` is tracked for quietness (scalar `f32` or `(vec f32 4)`).
 (def- xa-be-a64-fq-qparam-ty-p (ty) (or (equal ty "f32") (xa-be-a64-fq-vf32-p ty)))
@@ -2670,17 +2672,17 @@
       (xa-be-a64-fq-mark-qps blocks (fx+ b 1) nb bad (car r) (cdr r)))))
 
 ;; Scan all blocks `blocks[b..nb)` once, returning `(list sqm snnm vqm i32m)`.
-(def- xa-be-a64-fq-scan-pass (blocks (b i64) (nb i64) sqm snnm vqm i32m)
+(def- xa-be-a64-fq-scan-pass (blocks (b i64) (nb i64) closed sqm snnm vqm i32m)
   (if (fx>= b nb)
     (list sqm snnm vqm i32m)
     (let* ((insts (xa-air-blk-insts (vec-ref blocks b)))
-           (r (xa-be-a64-fq-scan-insts insts 0 (vec-len insts) sqm snnm vqm i32m)))
-      (xa-be-a64-fq-scan-pass blocks (fx+ b 1) nb (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r)))))
+           (r (xa-be-a64-fq-scan-insts insts 0 (vec-len insts) closed sqm snnm vqm i32m)))
+      (xa-be-a64-fq-scan-pass blocks (fx+ b 1) nb closed (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r)))))
 
 ;; Collect guaranteed-quiet scalar (`sqm`), non-NaN scalar (`snnm`), and quiet vector (`vqm`) maps across `blocks`
-;; using an O(V+E) greatest-fixpoint BFS over block-parameter edges (proves shift-register chains like `y1 -> y2`).
-(def xa-be-a64-fq-scan-all ((blocks vec) (nb i64))
-  (let* ((r0 (xa-be-a64-fq-scan-pass blocks 0 nb (map) (map) (map) (map)))
+;; using an O(V+E) BFS over block-parameter edges (`y1 -> y2`). `closed` marks a user function of a closed program.
+(def xa-be-a64-fq-scan-all ((blocks vec) (nb i64) closed)
+  (let* ((r0 (xa-be-a64-fq-scan-pass blocks 0 nb closed (map) (map) (map) (map)))
          (bp (xa-be-a64-fq-bmap blocks 1 nb (map) (map)))
          (bm (car bp)) (pty-m (cdr bp)))
     (if (fx= (map-len bm) 0)
@@ -2688,7 +2690,7 @@
       (let* ((er (xa-be-a64-fq-scan-edges blocks 0 nb bm (nth 0 r0) (nth 2 r0) pty-m (map) (map)))
              (bad (xa-be-a64-fq-prop-bad (map-keys (car er)) (cdr er) (car er)))
              (mp (xa-be-a64-fq-mark-qps blocks 1 nb bad (nth 0 r0) (nth 2 r0)))
-             (r1 (xa-be-a64-fq-scan-pass blocks 0 nb (car mp) (nth 1 r0) (cdr mp) (nth 3 r0))))
+             (r1 (xa-be-a64-fq-scan-pass blocks 0 nb closed (car mp) (nth 1 r0) (cdr mp) (nth 3 r0))))
         (list (nth 0 r1) (nth 1 r1) (nth 2 r1) bm)))))
 
 ;; Bitmask of quieting needed in `insts[i..n)`: bit 0 = scalar `f32`, bit 1 = `(vec f32 4)`.

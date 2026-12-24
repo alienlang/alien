@@ -859,6 +859,20 @@
         (xa-cflags-with-mt (xa-cmod-cflags cmod)
           (cons (xa-tgt-lookup "aarch64-linux") (if (pairp mo) (cdr mo) (list nil nil "" 0 0))))))))
 
+;; Erase binary32 copies in the user functions `fns` of a closed program, and stamp each for `xa-be-a64-neon-f32-quiet-fn`.
+;; Runtime routines never pass here: some of them load raw bits.
+(def- xa-be-a64-nf32-close-fns (fns closed acc)
+  (if (null fns) (reverse acc)
+    (let ((f (xa-air-opt-l-f32k-fn (car fns) closed)))
+      (xa-be-a64-nf32-close-fns (cdr fns) closed
+        (cons (xa-air-uiv-set-nth f 10 (cons (xa-be-a64-nf32-stamp) (xa-air-fn-attrs f)) nil) acc)))))
+
+;; Apply `xa-be-a64-nf32-close-fns` to the final AIR-L module `lmod`, or return `lmod` itself without the token.
+(def- xa-be-a64-nf32-close-mod (lmod closed)
+  (if (null closed) lmod
+    (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) (xa-be-a64-nf32-close-fns (xa-air-mod-funcs lmod) closed nil)
+      (xa-air-mod-attrs lmod))))
+
 ;; Worker of `xa-be-a64-build-elf-from-cmod` on a module that names its target.
 (def- xa-be-a64-build-elf-from-cmod-tgt (cmod0 prof) (!jit !io !try)
   (let* ((verify-ir (xa-cli-verify-ir-p))
@@ -925,7 +939,10 @@
              (prof-real (if o0-p nil prof))
              (no-inl (or o0-p (not (null (xa-air-m4b-no-inline-p cmod0 prof-real)))))
              (on-p (xa-on-cmod-on-p cmod0))
-             (rlmod (xa-air-opt-compile-hmod-cw-on-pgo-prof o0-p hmod no-inl (xa-air-cwclo-cmod-ok-p cmod0) on-p (xa-cmod-pgo cmod0) (xa-cmod-rmv-opt-prof cmod0)))
+             ;; Remove closure calls before the scan, not inside the optimizer: a closure call withholds the token.
+             (hmodc (if (and (not no-inl) (xa-air-cwclo-cmod-ok-p cmod0)) (xa-air-cwclo-mod hmod) hmod))
+             (closed (if (null prof) (xa-air-nf32-scan-a64 cmod0 hmodc) nil))
+             (rlmod (xa-air-opt-compile-hmod-cw-on-pgo-prof o0-p hmodc no-inl nil on-p (xa-cmod-pgo cmod0) (xa-cmod-rmv-opt-prof cmod0)))
              (lmod0 (xa-on-v rlmod on-p))
              (lfuncs0 (xa-air-mod-funcs lmod0))
              (cmod0s (xa-air-filter-shaken-funord-set cmod0 pre-set lfuncs0))
@@ -941,12 +958,13 @@
                          (xa-air-mod-attrs lmod0))))
              (bclo-pre (xa-air-rt-collect-bclo-refs lmod0b cmod0p0))
              (uses-jit-pre (xa-air-m4b-mod-uses-jit-p lmod0b bclo-pre))
-             (lmod (if (and (not uses-jit-pre) (null (xa-cmod-sandbox-p cmod0p0)))
-                     (xa-air-opt-no-sb2-mod
-                       (if (and (not o0-p) (null prof-real) (not (xa-cmod-out-obj-p cmod0p0)) (not (xa-cmod-lib-mode-p cmod0p0)))
-                         (xa-air-ptw-collapse-cw-mod lmod0b (xa-host-export-names-for cmod0p0) top-fn)
-                         lmod0b))
-                     lmod0b))
+             (lmod1 (if (and (not uses-jit-pre) (null (xa-cmod-sandbox-p cmod0p0)))
+                      (xa-air-opt-no-sb2-mod
+                        (if (and (not o0-p) (null prof-real) (not (xa-cmod-out-obj-p cmod0p0)) (not (xa-cmod-lib-mode-p cmod0p0)))
+                          (xa-air-ptw-collapse-cw-mod lmod0b (xa-host-export-names-for cmod0p0) top-fn)
+                          lmod0b))
+                      lmod0b))
+             (lmod (xa-be-a64-nf32-close-mod lmod1 (if uses-jit-pre nil closed)))
              (_verify (if verify-ir (xa-air-m4b-verify-user lmod) t))
              (lfuncs (xa-air-mod-funcs lmod))
              (cmod0p (if on-p (xa-on-cmod-set-fns (xa-on-cmod-add-ev cmod0p0 (xa-on-e rlmod on-p)) lfuncs) cmod0p0))

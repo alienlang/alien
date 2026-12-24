@@ -2897,13 +2897,18 @@
          (st (xa-be-a64-fq-defq-blks blocks 0 nb qblks qloads snz is0 valtbl nil t0 k0)))
     (list (xa-air-list-to-vec (nth 0 st)) snz (nth 1 st) (nth 2 st))))
 
+;; The attribute which marks a user function of a closed AArch64 program. Only this exact pair counts: the AIR parser rejects
+;; the name in every shape, and the printer leaves it out.
+(def xa-be-a64-nf32-stamp () '("nf32-closed-a64" t))
+
 ;; AArch64-only pre-RA pass quieting non-quiet scalar `f32` and `(vec f32 4)` 2nd operands (plus `v.fma` b/c and
 ;; `fq-a`-tagged `v.fma` a) for ARMv8 vs x86-64 NaN-payload parity (helpers in `src/be/a64/xa_be_a64_abi.aln`).
 (def xa-be-a64-neon-f32-quiet-fn (fn)
   (let* ((blocks0 (xa-air-fn-blocks fn))
          (nb (vec-len blocks0))
          (valtbl (xa-air-fn-valtbl fn))
-         (qm0 (xa-be-a64-fq-scan-all blocks0 nb))
+         (closed (if (member (xa-be-a64-nf32-stamp) (xa-air-fn-attrs fn)) t nil))
+         (qm0 (xa-be-a64-fq-scan-all blocks0 nb closed))
          (qloads (xa-be-a64-fq-find-defq-loads blocks0 nb (nth 0 qm0) (nth 1 qm0) (nth 3 qm0)))
          (has-dq (fx> (map-len qloads) 0))
          (dqr (if has-dq (xa-be-a64-fq-defq-apply blocks0 nb qloads valtbl) nil))
@@ -2911,7 +2916,7 @@
          (psnz0 (if has-dq (put (map) 0 (nth 1 dqr)) (map)))
          (taken0 (if has-dq (nth 2 dqr) (map)))
          (k0 (if has-dq (nth 3 dqr) 0))
-         (qm (if has-dq (xa-be-a64-fq-scan-all blocks nb) qm0))
+         (qm (if has-dq (xa-be-a64-fq-scan-all blocks nb closed) qm0))
          (sqm (nth 0 qm)) (snnm (nth 1 qm)) (vqm (nth 2 qm))
          (bids (xa-be-a64-fq-need-blks blocks 0 nb sqm snnm vqm nil)))
     (cond
