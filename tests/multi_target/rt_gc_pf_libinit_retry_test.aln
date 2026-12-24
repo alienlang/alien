@@ -3,8 +3,9 @@
 ;;; Cross-target verification for:
 ;;;   1. Linux x86-64/AArch64 MADV_POPULATE_WRITE (23) on regular-thread packed vecs (and 0 on pool-worker
 ;;;      slabs), ALIEN_NO_PREFAULT=1 suppression (static binaries), AArch64 16 KiB inward old-end bounds
-;;;      safety, zero dead rt_w1s_old_pf_step in --lib, and Lock #41 aligned rt_slab_pool caps (<= 72 MiB /
-;;;      64 slabs single-threaded & --lib, <= 193 MiB / 64 slabs static multicore when rt_pool_nworkers > 0).
+;;;      safety, unified TC+272 / rt_slab_pool+128 suppression of rt_w1s_old_pf_step & rt_w1s_thp_hint in
+;;;      --lib, and Lock #41 aligned rt_slab_pool caps (<= 72 MiB / 64 slabs single-threaded & --lib,
+;;;      <= 193 MiB / 64 slabs static multicore when rt_pool_nworkers > 0).
 ;;;   2. Retryable --lib <prefix>alien_lib_init() under real transient OOM / RLIMIT_AS across x86-64 (%gs:,
 ;;;      --lib-tc=r15, --lib-shared-rt incl. mst==2 caller-only clearing & cross-module error isolation,
 ;;;      leaf_gate, and 4-thread race), live Win64 COFF loader (>= 4-cell static quote survival +
@@ -207,7 +208,7 @@
            "(def check-fn () -> i64 (walk-tree (qdata) 152 0))\n")
          "(export-c \"" pfx "check\" check-fn () -> i64 :on-error -77)\n")))
 
-;; Fresh unrelated shared-rt module for Opus R4 L1 first-time init cross-module error isolation checks.
+;; Fresh unrelated shared-rt module for first-time init cross-module error isolation checks.
 (def- src-fresh-mod-lib ((pfx str)) -> str
   (cat "(def val-fn () -> i64 99)\n"
        "(export-c \"" pfx "val\" val-fn () -> i64 :on-error -77)\n"))
@@ -345,10 +346,10 @@
        "    uint64_t vm = read_vmsize_bytes();\n"
        "    if (vm > 0) set_as_limit(vm, &g_stree_sv);\n"
        "  }\n  return 0;\n}\n"
-       "static pthread_barrier_t g_bar0, g_bar1;\nstatic int32_t g_rc[4];\nstatic int64_t g_res[4];\n"
+       "static pthread_barrier_t g_bar0, g_bar1, g_bar2;\nstatic int32_t g_rc[4];\nstatic int64_t g_res[4];\n"
        "static void *mt_fail_fn(void *p) {\n"
        "  int id = *(int*)p; pthread_barrier_wait(&g_bar0); pthread_barrier_wait(&g_bar1);\n"
-       "  g_rc[id] = rtry_alien_lib_init(); return NULL;\n}\n"
+       "  g_rc[id] = rtry_alien_lib_init(); pthread_barrier_wait(&g_bar2); return NULL;\n}\n"
        "static void *mt_ok_fn(void *p) {\n"
        "  int id = *(int*)p; pthread_barrier_wait(&g_bar0); g_rc[id] = rtry_alien_lib_init();\n"
        "  if (g_rc[id] == 0) { g_res[id] = rtry_work(50) + rtry_leaf(41); if (rtry_alien_lib_thread_detach() != 0) g_rc[id] = -9; }\n"
@@ -375,13 +376,15 @@
        "  pid_t p = fork(); if (p < 0) return 91;\n"
        "  if (p == 0) {\n"
        "    pthread_t th[4]; int ids[4] = {0,1,2,3}; struct rlimit sv;\n"
-       "    pthread_barrier_init(&g_bar0, NULL, 5); pthread_barrier_init(&g_bar1, NULL, 5);\n"
+       "    pthread_barrier_init(&g_bar0, NULL, 5); pthread_barrier_init(&g_bar1, NULL, 5); pthread_barrier_init(&g_bar2, NULL, 5);\n"
        "    for (int i = 0; i < 4; i++) if (pthread_create(&th[i], NULL, mt_fail_fn, &ids[i]) != 0) _exit(32);\n"
        "    pthread_barrier_wait(&g_bar0);\n"
        "    uint64_t vm = read_vmsize_bytes(); if (vm == 0) _exit(30);\n"
        "    if (set_as_limit(vm + 320ULL * 1024ULL, &sv) != 0) _exit(31);\n"
        "    pthread_barrier_wait(&g_bar1);\n"
+       "    pthread_barrier_wait(&g_bar2);\n"
        "    for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);\n"
+       "    pthread_barrier_destroy(&g_bar1); pthread_barrier_destroy(&g_bar2);\n"
        "    for (int i = 0; i < 4; i++) if (g_rc[i] != -1) _exit(33);\n"
        "    if (setrlimit(RLIMIT_AS, &sv) != 0) _exit(34);\n"
        "    pthread_barrier_destroy(&g_bar0); pthread_barrier_init(&g_bar0, NULL, 4);\n"
@@ -1248,17 +1251,21 @@
          (f2 (if (null lod)
                (opt-skip "AArch64 static vs Darwin & AArch64 --lib old_pf_step parity" "objdump not found" no-skip f1)
                (let* ((da (if (fx= (at c2 0) 0) (sh/exec-cmd (list lod "-d" b-a64g) "") c2))
-                      (dl (if (fx= (at c3 0) 0) (sh/exec-cmd (list lod "-d" o-a64l) "") c3))
+                      (dl (if (fx= (at c3 0) 0) (sh/exec-cmd (list lod "-dr" o-a64l) "") c3))
+                      (dt (if (fx= (at c3 0) 0) (sh/exec-cmd (list lod "-t" o-a64l) "") c3))
                       (dd (if (fx= (at c4 0) 0) (sh/exec-cmd (list lod "-d" o-dar) "") c4))
                       (a64-thp (fn-disasm (at da 1) "rt_w1s_thp_hint"))
                       (a64-pf (fn-disasm (at da 1) "rt_w1s_old_pf_step"))
                       (lib-pf (fn-disasm (at dl 1) "rt_w1s_old_pf_step"))
+                      (lib-thp (fn-disasm (at dl 1) "rt_w1s_thp_hint"))
+                      (lib-di (fn-disasm (at dl 1) "rt_lib_do_init"))
+                      (sp-rel (a64-bss-rel-tgt (at dt 1) "rt_slab_pool"))
                       (dar-pf (fn-disasm (at dd 1) "_rt_w1s_old_pf_step")))
-                 (chk (and (fx= (at da 0) 0) (s/contains a64-thp "#0x17") (s/contains a64-pf "<rt_w1s_thp_hint>")
-                           (fx= (at dl 0) 0) (not (s/contains lib-pf "rt_w1s_thp_hint"))
-                           (fx= (at dd 0) 0) (not (s/contains dar-pf "rt_w1s_thp_hint")))
-                   "AArch64 static enables MADV_POPULATE_WRITE (0x17) in thp_hint/old_pf_step; Darwin & AArch64 --lib old_pf_step stay no-op"
-                   (cat "thp=" (str (len a64-thp)) " pf=" (str (len a64-pf)) " lpf=" lib-pf " dar=" dar-pf) f1)))))
+                 (chk (and (fx= (at da 0) 0) (fx= (at dl 0) 0) (fx= (at dt 0) 0) (fx= (at dd 0) 0)
+                           (a64-stlr-one-mutants-ok-p)
+                           (a64-lib-pf-disasm-ok-p a64-thp a64-pf lib-pf lib-thp lib-di sp-rel dar-pf))
+                   "AArch64 static enables MADV_POPULATE_WRITE (0x17); --lib suppresses via rt_slab_pool+128=1 & non-main; Darwin stays no-op"
+                   (cat "thp=" (str (len a64-thp)) " pf=" (str (len a64-pf)) " rel=" sp-rel " lpf=" lib-pf " ldi=" lib-di " dar=" dar-pf) f1)))))
     (if (or (null gcc) (null objcp))
       (opt-skip "--lib multi-worker burst <= 72 MiB / 64-slab pool cap probe" "gcc or objcopy not found" no-skip f2)
       (let* ((cl (sh/exec-cmd (list "build/alien" "-O2" "--lib" "--lib-prefix" "wb_" "--file" f-wbl "--out-obj" o-wbl) ""))
@@ -1269,6 +1276,134 @@
         (chk (and (fx= (at gl 0) 0) (fx= (at r3 0) 0) (s/contains (at r3 1) "POOL p1="))
           (cat "--lib multi-worker burst retains >32..<=64 slabs & <= 72 MiB: " (s/trim (at r3 1)))
           (cat (at gl 2) " " (at r3 1) " " (at r3 2)) f2)))))
+
+;; Scan `ln` starting at `i` skipping ASCII space/tab (`ws` = t) or non-comma/space/tab (`ws` = nil).
+(def- a64-scan-tok ((ln str) (i i64) (n i64) (ws bool)) -> i64
+  (if (fx>= i n) i
+    (let* ((c (byte ln i))
+           (is-ws (or (fx= c 32) (fx= c 9)))
+           (keep (if ws is-ws (not (or is-ws (fx= c 44))))))
+      (if keep (a64-scan-tok ln (fx+ i 1) n ws) i))))
+
+;; Extract the first register token following `op` in an objdump line (stopping at comma/whitespace), or "".
+(def- a64-first-reg ((ln str) (op str)) -> str
+  (let ((p (string-find ln op 0)))
+    (if (fx< p 0) ""
+      (let* ((n (len ln))
+             (s0 (a64-scan-tok ln (fx+ p (len op)) n t))
+             (e0 (a64-scan-tok ln s0 n nil)))
+        (if (fx> e0 s0) (sub ln s0 e0) "")))))
+
+;; True when objdump line ends an immediate operand at exact token `imm` (rejects `#0x800` for `#0x80`).
+(def- a64-imm-tok-p ((ln str) (imm str)) -> bool
+  (let ((p (cat ", " imm)))
+    (or (s/contains ln (cat p " ")) (s/contains ln (cat p "\t")) (s/ends-with ln p))))
+
+;; True when objdump line matches exact immediate `hx` or `dc` (e.g. `#0x80` / `#128`, `#0x1` / `#1`).
+(def- a64-imm-eq-p ((ln str) (hx str) (dc str)) -> bool
+  (or (a64-imm-tok-p ln hx) (a64-imm-tok-p ln dc)))
+
+;; True when a relocation line has exact relocation type `rty` and exact target `want` or `rt_slab_pool`.
+(def- a64-rel-match-p ((ln str) (rty str) (want str)) -> bool
+  (let ((tln (s/trim ln)))
+    (and (s/contains tln rty)
+         (or (and (fx> (len want) 0)
+                  (or (s/ends-with tln (cat "\t" want)) (s/ends-with tln (cat " " want))))
+             (s/ends-with tln "\trt_slab_pool")
+             (s/ends-with tln " rt_slab_pool")))))
+
+;; Format non-negative integer `v` as lowercase hex without leading zeros.
+(def- hex-lower-loop ((v i64) (acc str)) -> str
+  (if (fx= v 0)
+    (if (fx> (len acc) 0) acc "0")
+    (let* ((d (fxand v 15))
+           (ch (sub "0123456789abcdef" d (fx+ d 1))))
+      (hex-lower-loop (fxshr v 4) (cat ch acc)))))
+
+;; Find `.bss` relocation target for `sym` in `objdump -t` output (".bss" if offset 0, else ".bss+0x<hex>").
+(def- a64-bss-rel-scan ((lines (list str)) (sym str)) -> str
+  (if (null lines) ""
+    (let* ((ln (s/trim (car lines)))
+           (hit (and (s/contains ln ".bss")
+                     (or (s/ends-with ln (cat " " sym)) (s/ends-with ln (cat "\t" sym))))))
+      (if hit
+        (let ((off (parse-hex ln 0 (len ln) 0 nil)))
+          (cond ((fx< off 0) "")
+                ((fx= off 0) ".bss")
+                (t (cat ".bss+0x" (hex-lower-loop off "")))))
+        (a64-bss-rel-scan (cdr lines) sym)))))
+
+(def- a64-bss-rel-tgt ((symtab str) (sym str)) -> str
+  (a64-bss-rel-scan (split-nl symtab 0 (len symtab) nil) sym))
+
+;; Split `s` on newlines into a list of lines (O(N), no extra imports).
+(def- split-nl ((s str) (pos i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= pos n) (reverse acc)
+    (let* ((nl (string-find s "\n" pos))
+           (end (if (fx< nl 0) n nl)))
+      (split-nl s (fx+ end 1) n (cons (sub s pos end) acc)))))
+
+;; Canonical AArch64 GPR number string (strips leading `x`/`w`, so `w16` and `x16` both map to `"16"`).
+(def- a64-reg-num ((r str)) -> str
+  (if (and (fx> (len r) 1) (or (fx= (byte r 0) 120) (fx= (byte r 0) 119)))
+    (sub r 1 (len r))
+    r))
+
+;; Scan `objdump -dr` lines for `adrp base` (rel `rt_slab_pool`) -> `add base, base, #0x0` (rel) ->
+;; `add rd, base, #0x80` (exact, rejects `#0x800`) -> `mov rv, #0x1` (canonical `rv != rd`) -> `stlr rv, [rd]`.
+(def- a64-stlr-one-scan ((lines (list str)) (rem i64) (rel-tgt str)) -> bool
+  (if (fx< rem 7)
+    nil
+    (let* ((l0 (nth 0 lines)) (l1 (nth 1 lines)) (l2 (nth 2 lines)) (l3 (nth 3 lines))
+           (l4 (nth 4 lines)) (l5 (nth 5 lines)) (l6 (nth 6 lines))
+           (base (if (and (s/contains l0 "\tadrp\t")
+                          (a64-rel-match-p l1 "R_AARCH64_ADR_PREL_PG_HI21" rel-tgt))
+                   (a64-first-reg l0 "\tadrp\t") ""))
+           (lo-ok (and (fx> (len base) 0)
+                       (s/contains l2 "\tadd\t")
+                       (equal (a64-first-reg l2 "\tadd\t") base)
+                       (s/contains l2 (cat ", " base ", "))
+                       (a64-imm-eq-p l2 "#0x0" "#0")
+                       (a64-rel-match-p l3 "R_AARCH64_ADD_ABS_LO12_NC" rel-tgt)))
+           (rd (if (and lo-ok (s/contains l4 "\tadd\t")
+                        (s/contains l4 (cat ", " base ", "))
+                        (a64-imm-eq-p l4 "#0x80" "#128"))
+                 (a64-first-reg l4 "\tadd\t") ""))
+           (rv (if (and (fx> (len rd) 0) (s/contains l5 "\tmov\t") (a64-imm-eq-p l5 "#0x1" "#1"))
+                 (a64-first-reg l5 "\tmov\t") "")))
+      (if (and (fx> (len rv) 0) (not (equal (a64-reg-num rv) (a64-reg-num rd)))
+               (s/contains l6 "\tstlr\t") (s/contains l6 (cat rv ", [" rd "]")))
+        t
+        (a64-stlr-one-scan (cdr lines) (fx- rem 1) rel-tgt)))))
+
+;; Verify AArch64 `-dr` disassembly of `rt_lib_do_init` stores immediate `1` via `stlr` to `rt_slab_pool+0x80`.
+(def- a64-stlr-one-at-80-p ((dis str) (rel-tgt str)) -> bool
+  (let ((lines (split-nl dis 0 (len dis) nil)))
+    (a64-stlr-one-scan lines (length lines) rel-tgt)))
+
+;; Quick self-check mutants verifying `a64-stlr-one-at-80-p` rejects wrong base, `#0x800`, `rv == rd` (incl. `w16`/`x16`), bad reloc, and `#0x0`.
+(def- a64-stlr-one-mutants-ok-p () -> bool
+  (let* ((pfx "  ae54:\tadrp\tx0, 0x0\n\t\t0: R_AARCH64_ADR_PREL_PG_HI21\t.bss\n  ae58:\tadd\tx0, x0, #0x0\n\t\t4: R_AARCH64_ADD_ABS_LO12_NC\t.bss\n")
+         (good (cat pfx "  ae5c:\tadd\tx16, x0, #0x80\n  ae60:\tmov\tx17, #0x1\n  ae64:\tstlr\tx17, [x16]\n"))
+         (m-base (cat pfx "  ae5c:\tadd\tx16, x1, #0x80\n  ae60:\tmov\tx17, #0x1\n  ae64:\tstlr\tx17, [x16]\n"))
+         (m-800 (cat pfx "  ae5c:\tadd\tx16, x0, #0x800\n  ae60:\tmov\tx17, #0x1\n  ae64:\tstlr\tx17, [x16]\n"))
+         (m-clob (cat pfx "  ae5c:\tadd\tx16, x0, #0x80\n  ae60:\tmov\tx16, #0x1\n  ae64:\tstlr\tx16, [x16]\n"))
+         (m-zero (cat pfx "  ae5c:\tadd\tx16, x0, #0x80\n  ae60:\tmov\tx17, #0x0\n  ae64:\tstlr\tx17, [x16]\n"))
+         (m-walias (cat pfx "  ae5c:\tadd\tx16, x0, #0x80\n  ae60:\tmov\tw16, #0x1\n  ae64:\tstlr\tw16, [x16]\n")))
+    (and (a64-stlr-one-at-80-p good ".bss")
+         (not (a64-stlr-one-at-80-p good ".bss+0x40"))
+         (not (a64-stlr-one-at-80-p m-base ".bss"))
+         (not (a64-stlr-one-at-80-p m-800 ".bss"))
+         (not (a64-stlr-one-at-80-p m-clob ".bss"))
+         (not (a64-stlr-one-at-80-p m-zero ".bss"))
+         (not (a64-stlr-one-at-80-p m-walias ".bss")))))
+
+;; Return true when `lib-pf`, `lib-thp`, `lib-di`, and `dar-pf` satisfy AArch64 --lib suppression & Darwin no-op pins.
+(def- a64-lib-pf-disasm-ok-p ((a64-thp str) (a64-pf str) (lib-pf str) (lib-thp str) (lib-di str) (sp-rel str) (dar-pf str)) -> bool
+  (and (s/contains a64-thp "#0x17") (s/contains a64-pf "<rt_w1s_thp_hint>")
+       (s/contains lib-pf "#0x110") (s/contains lib-pf "cbnz")
+       (s/contains lib-thp "#0x80") (a64-stlr-one-at-80-p lib-di sp-rel)
+       (not (s/contains dar-pf "rt_w1s_thp_hint"))))
 
 ;; Compile one x86-64 standalone --lib object file with optional `--lib-tc=...` flag.
 (def- compile-x64-lib ((tc-flag str) (pfx str) (src str) (out str)) -> (vec any) !exec
@@ -1533,6 +1668,379 @@
           "AArch64-alienos --lib live qemu-aarch64 real mmap -ENOMEM Stage A/B/C retry + exact 0-leak check"
           (cat "rc=" (str (at xaos 0)) " " (at cs-o 2) " " (at cs-h 2) " " (at laos 2) " " (at xaos 1) " " (at xaos 2)))))))
 
+;; Scenario (a): OOM -> nested `unwind-protect` + `defer` cleanup restores RLIMIT_AS/VA and catches inner
+;; stack overflow via `xa-try` -> outer rethrow still preserves transient OOM (`-4`) -> 2nd init succeeds (`3214`).
+(def- src-up-oom-lib () -> str
+  (cat "(extern-c arm-fn \"up_oom_arm\" ((on i64)) -> i64)\n"
+       "(extern-c cln-fn \"up_oom_cln\" ((tag i64)) -> i64)\n"
+       "(def- blow-stk ((n i64)) -> i64\n"
+       "  (if (fx<= n 0) 1 (fx+ 1 (fx* 3 (blow-stk (fx- n 1))))))\n"
+       "(let ((_r (unwind-protect\n"
+       "            (progn\n"
+       "              (defer (cln-fn 1))\n"
+       "              (defer (let ((rc (xa-try (lambda () -> i64 (blow-stk 10000000)))))\n"
+       "                       (cln-fn (if (eq (at rc 0) 'err) 2 9))))\n"
+       "              (unwind-protect\n"
+       "                (progn (arm-fn 1) (u8-vec-ref (u8-vec-make 8388608 7) 0))\n"
+       "                (progn (arm-fn 0)\n"
+       "                       (let ((rs (xa-try (lambda () -> i64 (blow-stk 10000000)))))\n"
+       "                         (cln-fn (if (eq (at rs 0) 'err) 3 9))))))\n"
+       "            (cln-fn 4))))\n"
+       "  _r)\n"
+       "(def leaf-fn ((x i64)) -> i64 (fx+ x 1))\n"
+       "(export-c \"upoom_leaf\" leaf-fn ((x i64)) -> i64 :on-error -77)\n"))
+
+;; Scenario (b): OOM -> nested `unwind-protect` + `defer` cleanup restores RLIMIT_AS/VA and catches benign
+;; `(error "benign")` via `xa-try` -> outer rethrow still preserves transient OOM (`-4`) -> 2nd init succeeds (`3214`).
+(def- src-up-ben-lib () -> str
+  (cat "(extern-c arm-fn \"up_ben_arm\" ((on i64)) -> i64)\n"
+       "(extern-c cln-fn \"up_ben_cln\" ((tag i64)) -> i64)\n"
+       "(let ((_r (unwind-protect\n"
+       "            (progn\n"
+       "              (defer (cln-fn 1))\n"
+       "              (defer (let ((rb (xa-try (lambda () -> i64 (error \"benign-defer\")))))\n"
+       "                       (cln-fn (if (eq (at rb 0) 'err) 2 9))))\n"
+       "              (unwind-protect\n"
+       "                (progn (arm-fn 1) (u8-vec-ref (u8-vec-make 8388608 7) 0))\n"
+       "                (progn (arm-fn 0)\n"
+       "                       (let ((rb (xa-try (lambda () -> i64 (error \"benign\")))))\n"
+       "                         (cln-fn (if (eq (at rb 0) 'err) 3 9))))))\n"
+       "            (cln-fn 4))))\n"
+       "  _r)\n"
+       "(def leaf-fn ((x i64)) -> i64 (fx+ x 1))\n"
+       "(export-c \"upben_leaf\" leaf-fn ((x i64)) -> i64 :on-error -77)\n"))
+
+;; Nested `unwind-protect` + `defer` stack-overflow retry module (cleanup catches benign error; 4 LIFO cleanups: 3, 2, 1, 4).
+(def- src-up-stk-lib () -> str
+  (cat "(extern-c arm-fn \"up_stk_arm\" () -> i64)\n"
+       "(extern-c cln-fn \"up_stk_cln\" ((tag i64)) -> i64)\n"
+       "(def- blow-stk ((n i64)) -> i64\n"
+       "  (if (fx<= n 0) 1 (fx+ 1 (fx* 3 (blow-stk (fx- n 1))))))\n"
+       "(let ((_r (unwind-protect\n"
+       "            (progn\n"
+       "              (defer (cln-fn 1))\n"
+       "              (defer (cln-fn 2))\n"
+       "              (unwind-protect\n"
+       "                (if (fx= (arm-fn) 1) (blow-stk 10000000) 42)\n"
+       "                (let ((rb (xa-try (lambda () -> i64 (error \"benign-stk\")))))\n"
+       "                  (cln-fn (if (eq (at rb 0) 'err) 3 9)))))\n"
+       "            (cln-fn 4))))\n"
+       "  _r)\n"
+       "(def leaf-fn ((x i64)) -> i64 (fx+ x 1))\n"
+       "(export-c \"upstk_leaf\" leaf-fn ((x i64)) -> i64 :on-error -77)\n"))
+
+;; Spoof-latch module 1: real stack overflow whose `unwind-protect` cleanup throws a spoofed OOM error (must latch).
+(def- src-up-cln-err-lib () -> str
+  (cat "(extern-c bump \"up_cln_bump\" () -> i64)\n"
+       "(def- blow-stk ((n i64)) -> i64\n"
+       "  (if (fx<= n 0) 1 (fx+ 1 (fx* 3 (blow-stk (fx- n 1))))))\n"
+       "(let ((_b (bump)))\n"
+       "  (unwind-protect (blow-stk 10000000)\n"
+       "    (error \"Out of memory: cleanup spoof\")))\n"
+       "(def f () -> i64 1)\n"
+       "(export-c \"upcln_f\" f () -> i64 :on-error -77)\n"))
+
+;; Spoof-latch module 2: catches real OOM in `xa-try` and re-raises exact caught OOM string via `error` (must latch).
+(def- src-up-catch-reraise-lib () -> str
+  (cat "(extern-c bump \"up_cr_bump\" () -> i64)\n"
+       "(extern-c arm-fn \"up_cr_arm\" ((on i64)) -> i64)\n"
+       "(let* ((_b (bump))\n"
+       "       (_w (u8-vec-make 16 1))\n"
+       "       (r (xa-try (lambda () -> i64 (progn (arm-fn 1) (u8-vec-ref (u8-vec-make 16777216 7) 0)))))\n"
+       "       (_u (arm-fn 0)))\n"
+       "  (unwind-protect\n"
+       "    (if (eq (at r 0) 'err) (error (at r 1)) (error \"unexpected-no-oom\"))\n"
+       "    (bump)))\n"
+       "(def f () -> i64 1)\n"
+       "(export-c \"upcr_f\" f () -> i64 :on-error -77)\n"))
+
+;; Spoof-latch module 3: catches real stack overflow in `xa-try`, then traps with `rt_div_zero` (must clear TC+73984 != msg & latch).
+(def- src-up-catch-div0-lib () -> str
+  (cat "(extern-c bump \"up_cd_bump\" () -> i64)\n"
+       "(extern-c zero-fn \"up_cd_zero\" () -> i64)\n"
+       "(def- blow-stk ((n i64)) -> i64\n"
+       "  (if (fx<= n 0) 1 (fx+ 1 (fx* 3 (blow-stk (fx- n 1))))))\n"
+       "(let* ((_b (bump))\n"
+       "       (r (xa-try (lambda () -> i64 (blow-stk 10000000)))))\n"
+       "  (if (eq (at r 0) 'err) (fx/ 1 (zero-fn)) (error \"unexpected-no-stkovf\")))\n"
+       "(def f () -> i64 1)\n"
+       "(export-c \"upcd_f\" f () -> i64 :on-error -77)\n"))
+
+;; Native x86-64 C host verifying `unwind-protect` + `defer` OOM/stack-overflow retry (incl. caught cleanup
+;; stack-overflow & benign error) and 3 spoof-latch cases.
+(def- host-up-x64-c ((shared bool)) -> str
+  (cat (host-rlimit-helpers-c)
+       "extern int32_t upoom_alien_lib_init(void), upoom_alien_lib_thread_detach(void), upoom_alien_lib_shutdown(void);\n"
+       "extern const char *upoom_alien_last_error(void); extern int64_t upoom_leaf(int64_t);\n"
+       "extern int32_t upben_alien_lib_init(void), upben_alien_lib_thread_detach(void), upben_alien_lib_shutdown(void);\n"
+       "extern const char *upben_alien_last_error(void); extern int64_t upben_leaf(int64_t);\n"
+       "extern int32_t upstk_alien_lib_init(void), upstk_alien_lib_thread_detach(void), upstk_alien_lib_shutdown(void);\n"
+       "extern const char *upstk_alien_last_error(void); extern int64_t upstk_leaf(int64_t);\n"
+       "extern int32_t upcln_alien_lib_init(void), upcln_alien_lib_shutdown(void); extern const char *upcln_alien_last_error(void);\n"
+       "extern int32_t upcr_alien_lib_init(void), upcr_alien_lib_shutdown(void); extern const char *upcr_alien_last_error(void);\n"
+       "extern int32_t upcd_alien_lib_init(void), upcd_alien_lib_shutdown(void); extern const char *upcd_alien_last_error(void);\n"
+       "static int g_oom_arm = 0, g_ben_arm = 0, g_stk_arm = 0, g_cr_arm = 0;\n"
+       "static struct rlimit g_oom_sv, g_ben_sv, g_cr_sv;\n"
+       "static int64_t g_oom_log = 0, g_ben_log = 0, g_stk_log = 0, g_cln_b = 0, g_cr_b = 0, g_cd_b = 0;\n"
+       "int64_t up_oom_arm(int64_t on) {\n"
+       "  if (on && g_oom_arm) { uint64_t vm = read_vmsize_bytes(); if (vm > 0) set_as_limit(vm + (2ULL << 20), &g_oom_sv); }\n"
+       "  else if (!on && g_oom_arm) { setrlimit(RLIMIT_AS, &g_oom_sv); g_oom_arm = 0; }\n"
+       "  return 0;\n}\n"
+       "int64_t up_oom_cln(int64_t t) { g_oom_log = g_oom_log * 10 + t; return 0; }\n"
+       "int64_t up_ben_arm(int64_t on) {\n"
+       "  if (on && g_ben_arm) { uint64_t vm = read_vmsize_bytes(); if (vm > 0) set_as_limit(vm + (2ULL << 20), &g_ben_sv); }\n"
+       "  else if (!on && g_ben_arm) { setrlimit(RLIMIT_AS, &g_ben_sv); g_ben_arm = 0; }\n"
+       "  return 0;\n}\n"
+       "int64_t up_ben_cln(int64_t t) { g_ben_log = g_ben_log * 10 + t; return 0; }\n"
+       "int64_t up_stk_arm(void) { return g_stk_arm; }\n"
+       "int64_t up_stk_cln(int64_t t) { g_stk_log = g_stk_log * 10 + t; return 0; }\n"
+       "int64_t up_cln_bump(void) { return ++g_cln_b; }\n"
+       "int64_t up_cr_bump(void) { return ++g_cr_b; }\n"
+       "int64_t up_cr_arm(int64_t on) {\n"
+       "  if (on && g_cr_arm) { uint64_t vm = read_vmsize_bytes(); if (vm > 0) set_as_limit(vm + (2ULL << 20), &g_cr_sv); }\n"
+       "  else if (!on && g_cr_arm) { setrlimit(RLIMIT_AS, &g_cr_sv); g_cr_arm = 0; }\n"
+       "  return 0;\n}\n"
+       "int64_t up_cd_bump(void) { return ++g_cd_b; }\n"
+       "int64_t up_cd_zero(void) { return 0; }\n"
+       "int main(int argc, char **argv) {\n"
+       "  (void)argc;\n"
+       "  struct rlimit sr;\n"
+       "  if (getrlimit(RLIMIT_STACK, &sr) == 0 && (sr.rlim_cur == RLIM_INFINITY || sr.rlim_cur > (16ULL << 20))) {\n"
+       "    sr.rlim_cur = 8ULL << 20;\n"
+       "    if (sr.rlim_max != RLIM_INFINITY && sr.rlim_cur > sr.rlim_max) sr.rlim_cur = sr.rlim_max;\n"
+       "    if (setrlimit(RLIMIT_STACK, &sr) == 0) { execv(\"/proc/self/exe\", argv); _exit(28); }\n"
+       "  }\n"
+       "  g_oom_arm = 1; g_oom_log = 0;\n"
+       "  if (upoom_alien_lib_init() != -1) return 1;\n"
+       "  if (g_oom_arm && setrlimit(RLIMIT_AS, &g_oom_sv) != 0) return 4;\n"
+       "  g_oom_arm = 0;\n"
+       "  if (g_oom_log != 3214) return 2;\n"
+       "  const char *eo = upoom_alien_last_error(); if (!eo || !strstr(eo, \"Out of memory\")) return 3;\n"
+       "  g_oom_log = 0;\n"
+       "  if (upoom_alien_lib_init() != 0 || g_oom_log != 3214 || upoom_alien_last_error() != NULL || upoom_leaf(41) != 42) return 5;\n"
+       "  g_ben_arm = 1; g_ben_log = 0;\n"
+       "  if (upben_alien_lib_init() != -1) return 22;\n"
+       "  if (g_ben_arm && setrlimit(RLIMIT_AS, &g_ben_sv) != 0) return 23;\n"
+       "  g_ben_arm = 0;\n"
+       "  if (g_ben_log != 3214) return 24;\n"
+       "  const char *eb = upben_alien_last_error(); if (!eb || !strstr(eb, \"Out of memory\")) return 25;\n"
+       "  g_ben_log = 0;\n"
+       "  if (upben_alien_lib_init() != 0 || g_ben_log != 3214 || upben_alien_last_error() != NULL || upben_leaf(41) != 42) return 26;\n"
+       "  g_stk_arm = 1; g_stk_log = 0;\n"
+       "  if (upstk_alien_lib_init() != -1 || g_stk_log != 3214) return 6;\n"
+       "  const char *es = upstk_alien_last_error(); if (!es || !strstr(es, \"Stack overflow\")) return 7;\n"
+       "  g_stk_arm = 0; g_stk_log = 0;\n"
+       "  if (upstk_alien_lib_init() != 0 || g_stk_log != 3214 || upstk_alien_last_error() != NULL || upstk_leaf(41) != 42) return 8;\n"
+       "  if (upcln_alien_lib_init() != -1 || g_cln_b != 1) return 9;\n"
+       "  const char *ec = upcln_alien_last_error(); if (!ec || !strstr(ec, \"cleanup spoof\")) return 10;\n"
+       "  if (upcln_alien_lib_init() != -1 || g_cln_b != 1) return 11;\n"
+       "  g_cr_arm = 1;\n"
+       "  if (upcr_alien_lib_init() != -1 || g_cr_b != 2) return 12;\n"
+       "  if (g_cr_arm && setrlimit(RLIMIT_AS, &g_cr_sv) != 0) return 13;\n"
+       "  g_cr_arm = 0;\n"
+       "  const char *er = upcr_alien_last_error(); if (!er || !strstr(er, \"Out of memory\")) return 14;\n"
+       "  if (upcr_alien_lib_init() != -1 || g_cr_b != 2) return 15;\n"
+       "  if (upcd_alien_lib_init() != -1 || g_cd_b != 1) return 16;\n"
+       "  const char *ed = upcd_alien_last_error(); if (!ed || !strstr(ed, \"Division by zero\")) return 17;\n"
+       "  if (upcd_alien_lib_init() != -1 || g_cd_b != 1) return 18;\n"
+       (if shared
+         "  if (upoom_alien_lib_thread_detach() != 0 || upoom_alien_lib_shutdown() != 0) return 19;\n"
+         "  if (upoom_alien_lib_thread_detach() != 0 || upoom_alien_lib_shutdown() != 0) return 19;\n  if (upben_alien_lib_thread_detach() != 0 || upben_alien_lib_shutdown() != 0) return 27;\n  if (upstk_alien_lib_thread_detach() != 0 || upstk_alien_lib_shutdown() != 0) return 20;\n  if (upcln_alien_lib_shutdown() != 0 || upcr_alien_lib_shutdown() != 0 || upcd_alien_lib_shutdown() != 0) return 21;\n")
+       "  puts(\"UP_DEFER_RETRY_OK\"); return 0;\n}\n"))
+
+;; Freestanding AArch64 C host (qemu-aarch64 -R 512M) verifying `unwind-protect` + `defer` OOM/stack-overflow
+;; retry (incl. caught cleanup stack-overflow & benign error) & spoof latches.
+(def- host-up-a64-c ((shared bool)) -> str
+  (cat "#include <stdint.h>\n#include <stddef.h>\n"
+       "uint64_t entry_sp; static void *tls_slot[4]; static unsigned g_nkey = 0;\n"
+       "static struct { long p; long sz; } g_bal[512]; static int g_nbal = 0;\n"
+       "static int g_oom_arm = 0, g_ben_arm = 0, g_stk_arm = 0, g_cr_arm = 0;\n"
+       "static int64_t g_oom_log = 0, g_ben_log = 0, g_stk_log = 0, g_cln_b = 0, g_cr_b = 0, g_cd_b = 0;\n"
+       "__asm__(\".text\\n.global _start\\n_start:\\n mov x0,sp\\n adrp x1,entry_sp\\n str x0,[x1,:lo12:entry_sp]\\n bl main\\n mov x8,#94\\n svc #0\\n\");\n"
+       "static long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {\n"
+       "  register long x0 __asm__(\"x0\")=a0, x1 __asm__(\"x1\")=a1, x2 __asm__(\"x2\")=a2, x3 __asm__(\"x3\")=a3, x4 __asm__(\"x4\")=a4, x5 __asm__(\"x5\")=a5, x8 __asm__(\"x8\")=nr;\n"
+       "  __asm__ volatile(\"svc #0\" : \"+r\"(x0) : \"r\"(x1),\"r\"(x2),\"r\"(x3),\"r\"(x4),\"r\"(x5),\"r\"(x8) : \"memory\"); return x0;\n}\n"
+       "static void free_bal(void) { for (int i = 0; i < g_nbal; i++) sc6(215, g_bal[i].p, g_bal[i].sz, 0, 0, 0, 0); g_nbal = 0; }\n"
+       "static void exhaust_va(void) {\n"
+       "  for (long sz = 64L << 20; sz >= (64L << 10); sz >>= 1) {\n"
+       "    while (g_nbal < 512) {\n"
+       "      long p = sc6(222, 0, sz, 0, 34, -1, 0);\n"
+       "      if (p < 0 || (unsigned long)p > (unsigned long)-4096L) break;\n"
+       "      g_bal[g_nbal].p = p; g_bal[g_nbal].sz = sz; g_nbal++;\n    }\n  }\n}\n"
+       "int64_t up_oom_arm(int64_t on) { if (on && g_oom_arm) exhaust_va(); else if (!on) { free_bal(); g_oom_arm = 0; } return 0; }\n"
+       "int64_t up_oom_cln(int64_t t) { g_oom_log = g_oom_log * 10 + t; return 0; }\n"
+       "int64_t up_ben_arm(int64_t on) { if (on && g_ben_arm) exhaust_va(); else if (!on) { free_bal(); g_ben_arm = 0; } return 0; }\n"
+       "int64_t up_ben_cln(int64_t t) { g_ben_log = g_ben_log * 10 + t; return 0; }\n"
+       "int64_t up_stk_arm(void) { return g_stk_arm; }\n"
+       "int64_t up_stk_cln(int64_t t) { g_stk_log = g_stk_log * 10 + t; return 0; }\n"
+       "int64_t up_cln_bump(void) { return ++g_cln_b; }\n"
+       "int64_t up_cr_bump(void) { return ++g_cr_b; }\n"
+       "int64_t up_cr_arm(int64_t on) { if (on && g_cr_arm) exhaust_va(); else if (!on) { free_bal(); g_cr_arm = 0; } return 0; }\n"
+       "int64_t up_cd_bump(void) { return ++g_cd_b; }\n"
+       "int64_t up_cd_zero(void) { return 0; }\n"
+       "uint64_t pthread_self(void) { return 1; }\n"
+       "int pthread_getattr_np(uint64_t t, void *a) { (void)t; (void)a; return 0; }\n"
+       "int pthread_attr_getstack(void *a, void **b, uint64_t *n) { (void)a; *n = 4ul << 20; *b = (void *)((entry_sp & ~4095ul) - *n); return 0; }\n"
+       "int pthread_attr_destroy(void *a) { (void)a; return 0; }\n"
+       "int pthread_key_create(unsigned *k, void (*d)(void *)) { (void)d; *k = g_nkey < 4 ? g_nkey++ : 3; return 0; }\n"
+       "int pthread_key_delete(unsigned k) { if (k < 4) tls_slot[k] = 0; return 0; }\n"
+       "void *pthread_getspecific(unsigned k) { return k < 4 ? tls_slot[k] : 0; }\n"
+       "int pthread_setspecific(unsigned k, const void *p) { if (k < 4) tls_slot[k] = (void *)p; return 0; }\n"
+       "int pthread_setcancelstate(int s, int *o) { if (o) *o = 0; (void)s; return 0; }\n"
+       "int pthread_mutex_init(void *m, const void *a) { (void)m; (void)a; return 0; }\n"
+       "int pthread_mutex_destroy(void *m) { (void)m; return 0; }\n"
+       "int pthread_mutex_lock(void *m) { (void)m; return 0; }\n"
+       "int pthread_mutex_unlock(void *m) { (void)m; return 0; }\n"
+       "int pthread_cond_init(void *c, const void *a) { (void)c; (void)a; return 0; }\n"
+       "int pthread_cond_destroy(void *c) { (void)c; return 0; }\n"
+       "int pthread_cond_wait(void *c, void *m) { (void)c; (void)m; return 0; }\n"
+       "int pthread_cond_signal(void *c) { (void)c; return 0; }\n"
+       "static int has_sub(const char *h, const char *n) {\n"
+       "  if (!h) return 0;\n"
+       "  for (size_t i = 0; h[i]; i++) { size_t j = 0; while (n[j] && h[i+j] == n[j]) j++; if (!n[j]) return 1; }\n"
+       "  return 0;\n}\n"
+       "extern int32_t upoom_alien_lib_init(void), upoom_alien_lib_thread_detach(void), upoom_alien_lib_shutdown(void);\n"
+       "extern const char *upoom_alien_last_error(void); extern int64_t upoom_leaf(int64_t);\n"
+       "extern int32_t upben_alien_lib_init(void), upben_alien_lib_thread_detach(void), upben_alien_lib_shutdown(void);\n"
+       "extern const char *upben_alien_last_error(void); extern int64_t upben_leaf(int64_t);\n"
+       "extern int32_t upstk_alien_lib_init(void), upstk_alien_lib_thread_detach(void), upstk_alien_lib_shutdown(void);\n"
+       "extern const char *upstk_alien_last_error(void); extern int64_t upstk_leaf(int64_t);\n"
+       "extern int32_t upcln_alien_lib_init(void), upcln_alien_lib_shutdown(void); extern const char *upcln_alien_last_error(void);\n"
+       "extern int32_t upcr_alien_lib_init(void), upcr_alien_lib_shutdown(void); extern const char *upcr_alien_last_error(void);\n"
+       "extern int32_t upcd_alien_lib_init(void), upcd_alien_lib_shutdown(void); extern const char *upcd_alien_last_error(void);\n"
+       "int main(void) {\n"
+       "  g_oom_arm = 1; g_oom_log = 0;\n"
+       "  if (upoom_alien_lib_init() != -1 || g_oom_log != 3214) return 1;\n"
+       "  free_bal(); g_oom_arm = 0;\n"
+       "  if (!has_sub(upoom_alien_last_error(), \"Out of memory\")) return 2;\n"
+       "  g_oom_log = 0;\n"
+       "  if (upoom_alien_lib_init() != 0 || g_oom_log != 3214 || upoom_alien_last_error() != 0 || upoom_leaf(41) != 42) return 3;\n"
+       "  g_ben_arm = 1; g_ben_log = 0;\n"
+       "  if (upben_alien_lib_init() != -1 || g_ben_log != 3214) return 16;\n"
+       "  free_bal(); g_ben_arm = 0;\n"
+       "  if (!has_sub(upben_alien_last_error(), \"Out of memory\")) return 17;\n"
+       "  g_ben_log = 0;\n"
+       "  if (upben_alien_lib_init() != 0 || g_ben_log != 3214 || upben_alien_last_error() != 0 || upben_leaf(41) != 42) return 18;\n"
+       "  g_stk_arm = 1; g_stk_log = 0;\n"
+       "  if (upstk_alien_lib_init() != -1 || g_stk_log != 3214) return 4;\n"
+       "  if (!has_sub(upstk_alien_last_error(), \"Stack overflow\")) return 5;\n"
+       "  g_stk_arm = 0; g_stk_log = 0;\n"
+       "  if (upstk_alien_lib_init() != 0 || g_stk_log != 3214 || upstk_alien_last_error() != 0 || upstk_leaf(41) != 42) return 6;\n"
+       "  if (upcln_alien_lib_init() != -1 || g_cln_b != 1 || !has_sub(upcln_alien_last_error(), \"cleanup spoof\")) return 7;\n"
+       "  if (upcln_alien_lib_init() != -1 || g_cln_b != 1) return 8;\n"
+       "  g_cr_arm = 1;\n"
+       "  if (upcr_alien_lib_init() != -1 || g_cr_b != 2) return 9;\n"
+       "  free_bal(); g_cr_arm = 0;\n"
+       "  if (!has_sub(upcr_alien_last_error(), \"Out of memory\") || upcr_alien_lib_init() != -1 || g_cr_b != 2) return 10;\n"
+       "  if (upcd_alien_lib_init() != -1 || g_cd_b != 1 || !has_sub(upcd_alien_last_error(), \"Division by zero\")) return 11;\n"
+       "  if (upcd_alien_lib_init() != -1 || g_cd_b != 1) return 12;\n"
+       (if shared
+         "  if (upoom_alien_lib_thread_detach() != 0 || upoom_alien_lib_shutdown() != 0) return 13;\n"
+         "  if (upoom_alien_lib_thread_detach() != 0 || upoom_alien_lib_shutdown() != 0) return 13;\n  if (upben_alien_lib_thread_detach() != 0 || upben_alien_lib_shutdown() != 0) return 19;\n  if (upstk_alien_lib_thread_detach() != 0 || upstk_alien_lib_shutdown() != 0) return 14;\n  if (upcln_alien_lib_shutdown() != 0 || upcr_alien_lib_shutdown() != 0 || upcd_alien_lib_shutdown() != 0) return 15;\n")
+       "  static const char ok[] = \"A64_UP_DEFER_RETRY_OK\\n\";\n"
+       "  sc6(64, 1, (long)ok, (long)(sizeof(ok) - 1), 0, 0, 0); return 0;\n}\n"))
+
+;; Compile a list of x86-64 `--lib` or `--lib-shared-rt` modules, returning `(cons ok stderr-acc)`.
+(def- compile-x64-up-mods ((tc-flag str) (shared bool) (ps (list str)) (ss (list str)) (os (list str)) (ok bool) (err str)) -> (pair bool str) !exec
+  (if (null ps) (cons ok err)
+    (let ((r (if shared (compile-x64-srt-mod tc-flag (car ps) (car ss) (car os))
+               (compile-x64-lib tc-flag (car ps) (car ss) (car os)))))
+      (compile-x64-up-mods tc-flag shared (cdr ps) (cdr ss) (cdr os) (and ok (fx= (at r 0) 0)) (cat err (at r 2))))))
+
+;; Compile & run one x86-64 `unwind-protect` + `defer` retry & spoof-latch configuration (`shared` = nil / t).
+(def- run-x64-up-one ((wd str) (gcc str) (tag str) (lbl str) (tc-flag str) (shared bool) (srcs (list str)) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((tf (if (fx> (len tc-flag) 0) (list tc-flag) nil))
+         (c-up (sh/path-join wd (cat "host_up_" tag ".c")))
+         (_wc (write-file c-up (host-up-x64-c shared)))
+         (pfxs '("upoom_" "upben_" "upstk_" "upcln_" "upcr_" "upcd_"))
+         (objs (list (sh/path-join wd (cat "upoom_" tag ".o")) (sh/path-join wd (cat "upben_" tag ".o"))
+                     (sh/path-join wd (cat "upstk_" tag ".o")) (sh/path-join wd (cat "upcln_" tag ".o"))
+                     (sh/path-join wd (cat "upcr_" tag ".o")) (sh/path-join wd (cat "upcd_" tag ".o"))))
+         (o-rt (sh/path-join wd (cat "uprt_" tag ".o")))
+         (b-up (sh/path-join wd (cat "host_up_" tag)))
+         (c-mods (compile-x64-up-mods tc-flag shared pfxs srcs objs t ""))
+         (c-rt (if (and shared (car c-mods))
+                 (sh/exec-cmd (append (list "build/alien" "-O2" "--lib" "--emit-lib-rt")
+                                (append tf (list "--rt-from" (nth 0 objs) "--rt-from" (nth 1 objs)
+                                                 "--rt-from" (nth 2 objs) "--rt-from" (nth 3 objs)
+                                                 "--rt-from" (nth 4 objs) "--rt-from" (nth 5 objs)
+                                                 "--out-obj" o-rt))) "")
+                 (list 0 "" "")))
+         (link-objs (if shared (append objs (list o-rt)) objs))
+         (l-up (if (and (car c-mods) (fx= (at c-rt 0) 0))
+                 (sh/exec-cmd (append (list gcc "-O2" "-Wall" "-Wextra" "-Werror" c-up)
+                                (append link-objs (list "-lpthread" "-o" b-up))) "")
+                 (list 1 "" (cat (cdr c-mods) " " (at c-rt 2)))))
+         (x-up (if (fx= (at l-up 0) 0) (sh/exec-cmd (list b-up) "") l-up)))
+    (chk (and (fx= (at x-up 0) 0) (s/contains (at x-up 1) "UP_DEFER_RETRY_OK"))
+      (cat "x86-64 " lbl " unwind-protect/defer nested OOM + stack-overflow retry (incl. cleanup xa-try) & spoof latches")
+      (cat "rc=" (str (at x-up 0)) " " (at l-up 2) " " (at x-up 1) " " (at x-up 2)) fail)))
+
+;; Compile a list of AArch64-linux `--lib` or `--lib-shared-rt` modules, returning `(cons ok stderr-acc)`.
+(def- compile-a64-up-mods ((sflags (list str)) (ps (list str)) (ss (list str)) (os (list str)) (ok bool) (err str)) -> (pair bool str) !exec
+  (if (null ps) (cons ok err)
+    (let ((r (sh/exec-cmd (append (list "build/alien" "-O2" "--verify-ir" "--target" "aarch64-linux")
+                            (append sflags (list "--lib-prefix" (car ps) "--file" (car ss) "--out-obj" (car os)))) "")))
+      (compile-a64-up-mods sflags (cdr ps) (cdr ss) (cdr os) (and ok (fx= (at r 0) 0)) (cat err (at r 2))))))
+
+;; Compile & run one AArch64-linux `unwind-protect` + `defer` retry & spoof-latch configuration under qemu-aarch64 -R 512M.
+(def- run-a64-up-one ((wd str) (clang str) (lld str) (qemu str) (tag str) (lbl str) (shared bool) (srcs (list str)) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((c-up (sh/path-join wd (cat "host_a64_up_" tag ".c")))
+         (_wc (write-file c-up (host-up-a64-c shared)))
+         (pfxs '("upoom_" "upben_" "upstk_" "upcln_" "upcr_" "upcd_"))
+         (objs (list (sh/path-join wd (cat "a64_upoom_" tag ".o")) (sh/path-join wd (cat "a64_upben_" tag ".o"))
+                     (sh/path-join wd (cat "a64_upstk_" tag ".o")) (sh/path-join wd (cat "a64_upcln_" tag ".o"))
+                     (sh/path-join wd (cat "a64_upcr_" tag ".o")) (sh/path-join wd (cat "a64_upcd_" tag ".o"))))
+         (o-rt (sh/path-join wd (cat "a64_uprt_" tag ".o")))
+         (oh (sh/path-join wd (cat "host_a64_up_" tag ".o")))
+         (b-up (sh/path-join wd (cat "host_a64_up_" tag)))
+         (sflags (if shared (list "--lib" "--lib-shared-rt") (list "--lib")))
+         (c-mods (compile-a64-up-mods sflags pfxs srcs objs t ""))
+         (c-rt (if (and shared (car c-mods))
+                 (sh/exec-cmd (list "build/alien" "-O2" "--target" "aarch64-linux" "--lib" "--emit-lib-rt"
+                                    "--rt-from" (nth 0 objs) "--rt-from" (nth 1 objs) "--rt-from" (nth 2 objs)
+                                    "--rt-from" (nth 3 objs) "--rt-from" (nth 4 objs) "--rt-from" (nth 5 objs)
+                                    "--out-obj" o-rt) "")
+                 (list 0 "" "")))
+         (ch (if (and (car c-mods) (fx= (at c-rt 0) 0))
+               (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-std=c99" "-O2" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-c" c-up "-o" oh) "")
+               (list 1 "" (cat (cdr c-mods) " " (at c-rt 2)))))
+         (link-objs (if shared (append objs (list o-rt)) objs))
+         (lld-pfx (if (s/ends-with lld "ld.lld") (list lld "-static" "-o" b-up oh) (list lld "-flavor" "gnu" "-static" "-o" b-up oh)))
+         (l-up (if (fx= (at ch 0) 0) (sh/exec-cmd (append lld-pfx link-objs) "") ch))
+         (x-up (if (fx= (at l-up 0) 0) (sh/exec-cmd (list qemu "-R" "512M" b-up) "") l-up)))
+    (chk (and (fx= (at x-up 0) 0) (s/contains (at x-up 1) "A64_UP_DEFER_RETRY_OK"))
+      (cat "AArch64-linux " lbl " unwind-protect/defer nested OOM + stack-overflow retry (incl. cleanup xa-try) & spoof latches (qemu-aarch64 -R 512M)")
+      (cat "rc=" (str (at x-up 0)) " " (at l-up 2) " " (at x-up 1) " " (at x-up 2)) fail)))
+
+;; Part B4: Nested `unwind-protect` + `defer` OOM/stack-overflow retry & spoof-latch tests across x86-64 & AArch64.
+(def- run-part-up-retry ((wd str) (gcc (? str)) (clang (? str)) (lld (? str)) (qemu (? str)) (no-skip bool) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((f-oom (sh/path-join wd "up_oom.aln"))
+         (f-ben (sh/path-join wd "up_ben.aln"))
+         (f-stk (sh/path-join wd "up_stk.aln"))
+         (f-cln (sh/path-join wd "up_cln.aln"))
+         (f-cr (sh/path-join wd "up_cr.aln"))
+         (f-cd (sh/path-join wd "up_cd.aln"))
+         (_w1 (write-file f-oom (src-up-oom-lib)))
+         (_wb (write-file f-ben (src-up-ben-lib)))
+         (_w2 (write-file f-stk (src-up-stk-lib)))
+         (_w3 (write-file f-cln (src-up-cln-err-lib)))
+         (_w4 (write-file f-cr (src-up-catch-reraise-lib)))
+         (_w5 (write-file f-cd (src-up-catch-div0-lib)))
+         (srcs (list f-oom f-ben f-stk f-cln f-cr f-cd))
+         (f1 (if (null gcc)
+               (opt-skip "x86-64 unwind-protect/defer OOM & stack-overflow retry" "gcc not found" no-skip fail)
+               (->> fail
+                 (run-x64-up-one wd gcc "gs" "--lib (%gs:)" "" nil srcs)
+                 (run-x64-up-one wd gcc "r15" "--lib (--lib-tc=r15)" "--lib-tc=r15" nil srcs)
+                 (run-x64-up-one wd gcc "srt_gs" "--lib-shared-rt (%gs:)" "" t srcs)
+                 (run-x64-up-one wd gcc "srt_r15" "--lib-shared-rt (--lib-tc=r15)" "--lib-tc=r15" t srcs)))))
+    (if (or (null clang) (null lld) (null qemu))
+      (opt-skip "AArch64 unwind-protect/defer OOM & stack-overflow retry" "clang, lld, or qemu-aarch64 not found" no-skip f1)
+      (->> f1
+        (run-a64-up-one wd clang lld qemu "st" "--lib" nil srcs)
+        (run-a64-up-one wd clang lld qemu "srt" "--lib-shared-rt" t srcs)))))
+
 ;; Main driver executing all GC page-fault and --lib OOM init-retry checks.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((no-skip (equal (sh/getenv-or "ALIEN_NO_SKIP" "0") "1"))
@@ -1550,7 +2058,8 @@
                (f2 (run-part-a2 wd gcc objcp lod st-bin no-skip f1))
                (f3 (run-part-b1 wd gcc objcp no-skip f2))
                (f4 (run-part-win64 wd gcc lod no-skip f3))
-               (f5 (run-part-a64-lib wd clang lld qemu objcp no-skip f4)))
-          (if (fx= f5 0)
+               (f5 (run-part-a64-lib wd clang lld qemu objcp no-skip f4))
+               (f6 (run-part-up-retry wd gcc clang lld qemu no-skip f5)))
+          (if (fx= f6 0)
             (progn (print "=== rt_gc_pf_libinit_retry_test: ALL PASSED ===") 0)
-            (progn (print-err (cat "=== rt_gc_pf_libinit_retry_test: FAILED (" (str f5) ") ===")) 1)))))))
+            (progn (print-err (cat "=== rt_gc_pf_libinit_retry_test: FAILED (" (str f6) ") ===")) 1)))))))

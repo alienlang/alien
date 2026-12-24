@@ -137,7 +137,7 @@
   (store i64 p 0 8216)(store val p 8(data\"rt_d_t\"))($x3 p 16 0 24 0)(ret(i64->val(or(ptr->i64 p)3)))))")))
 
 ;; Expand trap stub rows in exact order: `(routine "<name>" "<msg>")` -> void fatal trap;
-;; `(routine "<name>" transient "<msg>")` -> runtime-internal transient trap marking TC+73984 on `--lib`;
+;; `(routine "<name>" transient "<msg>")` -> runtime-internal transient trap marking TC+73984;
 ;; `(routine "<name>" val "<target>")` -> val-typed wrapper calling `<target>`.
 (def- xa-air-rt-core-traps (rows acc)
   (if (null rows)
@@ -150,9 +150,10 @@
                        (list 'call-void (nth 3 r)) '(ret (nil))))
                     ((eq (nth 2 r) 'transient)
                      (list 'routine nm nil '-> nil '(attrs noguard noreturn)
-                       '(impl (static (progn)) (wasm32 (progn)) (freestanding (progn))
-                          (portable (store i64 (i64->ptr (+ (tc-load base) 73984)) 0 1)))
-                       (list 'tailcall "rt_fatal_str" (list 'data (nth 3 r)))))
+                       (list 'let (list (list 'msg 'val (list 'data (nth 3 r))))
+                         '(impl (wasm32 (progn)) (freestanding (progn))
+                            (portable (store i64 (i64->ptr (+ (tc-load base) 73984)) 0 (val->i64 msg))))
+                         '(tailcall "rt_fatal_str" msg))))
                     (t
                      (list 'routine nm nil '-> nil '(attrs noguard noreturn)
                        (list 'tailcall "rt_fatal_str" (list 'data (nth 2 r))))))))

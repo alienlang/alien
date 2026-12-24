@@ -427,8 +427,7 @@
             (if (< skip 0)
               (if (== skip -1)
                 (progn
-                  (impl (static (if (!= (load i64 (i64->ptr (sym-addr "rt_slab_pool")) 128) 0) (ret)))
-                    (portable (progn)))
+                  (if (!= (load i64 (i64->ptr (sym-addr "rt_slab_pool")) 128) 0) (ret))
                   (impl
                     (aarch64 (set! lo (and (+ base 16383) -16384)) (set! hi (and hi -16384)))
                     (portable (set! lo (and (+ base 4095) -4096)) (set! hi (and hi -4096))))
@@ -437,19 +436,19 @@
                 (progn (set! lo base) (set! adv (- 0 skip)))))
             (if (u> hi lo) (sys-void madvise lo (- hi lo) adv))))
         (portable (ret))))
-    ;; Demand-driven 2 MiB virgin old-gen write-populate step on static Linux main thread (returns next watermark or -1).
+    ;; Demand-driven 2 MiB virgin old-gen write-populate step on Linux main thread (no-op on non-main / --lib).
     (routine "rt_w1s_old_pf_step" ((tp i64) (oe i64)) -> (i64)
       (attrs noguard)
       (impl
-        (static
-          (impl
-            (linux-kernel
-              (let ((rem i64 (- oe tp)))
-                (if (or (!= (tc-load non-main) 0) (u<= oe tp) (u< rem 65536)) (ret -1))
-                (let ((big b1 (u> rem 2097152)))
-                  (call-void "rt_w1s_thp_hint" tp (select big 2097152 rem) -1)
-                  (ret (select big (+ tp 2097152) -1)))))
-            (portable (ret -1))))
+        (linux-kernel
+          (let ((p0 i64 0))
+            (impl (aarch64 (set! p0 (and (+ tp 16383) -16384)))
+                  (portable (set! p0 (and (+ tp 4095) -4096))))
+            (let ((rem i64 (- oe p0)))
+              (if (or (!= (tc-load non-main) 0) (u<= oe p0) (u< rem 65536)) (ret -1))
+              (let ((big b1 (u> rem 2097152)))
+                (call-void "rt_w1s_thp_hint" p0 (select big 2097152 rem) -1)
+                (ret (select big (+ p0 2097152) -1))))))
         (portable (ret -1))))
     ;; Huge-page hint (rt_w1s_thp_hint) for a GC heap region [base, base + (sz & -4)) that collections fill front to
     ;; back (an old generation or a major GC to-space): bit 1 of sz (set by rt_w1s_old_try_init for >= 2 MiB large
@@ -1275,7 +1274,7 @@
 ;; Bounded process-wide large-slab reuse pool: intrusive LIFO list, guarded TC drop, bucketing, and worker (non-main == 2) direct alloc.
 ;; Layout of rt_slab_pool (544 B 16B-aligned in .bss): [0]=lock, [8]=cnt, [16]=total_bytes, [24]=head ([m+0]=next, [m+8]=bytes
 ;; inside exclusively owned dead slabs), [64]=arena_epoch_gen (separate cache line for rt_w1d_arena_epoch_get),
-;; [128]=no_prefault (separate read-mostly cache line set by rt_cli_env_telemetry when ALIEN_NO_PREFAULT=1).
+;; [128]=no_prefault (separate read-mostly cache line set by rt_cli_env_telemetry when ALIEN_NO_PREFAULT=1, and by rt_lib_do_init in --lib builds).
 ;; cnt is strictly bounded (<=64, <=72 MiB single-thread/--lib + 1 oversized slot <=128 MiB, <=193 MiB static multicore), so
 ;; O(1)-bounded traversal keeps rt_w1s_slab_pool_op compact for every compiled binary while eliminating mmap/munmap churn.
 (def- xa-air-rt-w1s-slab-pool ()

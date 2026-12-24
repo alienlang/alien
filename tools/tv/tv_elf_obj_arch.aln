@@ -179,11 +179,11 @@
   ;; Missing/unreadable shards return `'infra` (exit 3); hash mismatches fail closed `'reject` (exit 1).
   (def- tmpl-shard-sha-pin ((nm str)) -> str
     (cond
-      ((equal nm "core") "6a1030f3a5d122a3d2c0e48889cc32de3e26bab7fe69ee86087f22c0defc978a")
+      ((equal nm "core") "8c15ae1055670b3764a515e8305fc105e74d83d297ab7f882f3b53d09634b1a0")
       ((equal nm "num")  "e65a6eac9f55eaf206289ab13b68c3f3103ccf99868377ebbdf335d330c6eaf7")
       ((equal nm "data") "87b51f61a0e939dbce77b4cc3a0d208161b21884b352455a09df2258e4733431")
-      ((equal nm "sys")  "12d6f753bae4d1cde92227df42bd7fbdbdae93d6ecec5e888382b0a354bd3f8a")
-      ((equal nm "sb")   "657e5f2c068408518d8fd6d77516002125116acba078935d7278503134b2108c")
+      ((equal nm "sys")  "60e023b52e86f4f4616d73b37bf075c6e5914f75aac31e4764b6a7fe1047ae4d")
+      ((equal nm "sb")   "155b393b9e76bd949521ff1ec7c98d0962447555f484887ff88f11655b205975")
       ((equal nm "par")  "23d2b6af2a46a3e1819ead9c402fc4a65b1b66732f5517385b77da615ca8a20e")
       ((equal nm "pal")  "7f96bf76bb5f1ae3248127cc8dfec3b1f29f5af4c3603ef1ca800bec3e4c8547")
       (t "")))
@@ -654,16 +654,13 @@
               (and (fx>= tgt rt-base) (fx< tgt text-sz) (has rt-va-set tgt))))
            (t nil))))
 
-  ;; Exact 43-name positive allowlist of `--lib` `ncode` overrides whose ABI/TLS/static-vs-lib `(impl ...)` layout
+  ;; Exact 35-name positive allowlist of `--lib` `ncode` overrides whose ABI/TLS/static-vs-lib `(impl ...)` layout
   ;; differs from standalone template shards (ZERO prefix wildcards; strictly enforced as non-empty range inside
   ;; `[0, ncode-sz)` when `rt-base < text-sz`!).
   (def- ncode-lib-override-sym-p ((nm str)) -> bool
     (or (equal nm "rt_pal_init_fsgsbase") (equal nm "rt_pal_auxv_query") (equal nm "rt_pal_stack_limit_raw")
         (equal nm "rt_gc_entry") (equal nm "rt_gc_run") (equal nm "rt_x64_wr_slow") (equal nm "rt_call_clo")
         (equal nm "rt_bad_ret") (equal nm "rt_sb_longjmp") (equal nm "rt_jit_invoke_tramp")
-        (equal nm "rt_fatal_str") (equal nm "rt_b_error") (equal nm "rt_err_val") (equal nm "rt_b_error_str")
-        (equal nm "rt_gc_oom") (equal nm "rt_sb_stack_err")
-        (equal nm "rt_w1s_thp_hint") (equal nm "rt_w1s_old_pf_step")
         (equal nm "rt_w1s_slab_pool_op") (equal nm "rt_w1s_slab_pool_op_noar")
         (equal nm "rt_w1s_perm_alloc_grow_try_nolock")
         (equal nm "rt_str_cache_ensure")
