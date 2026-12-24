@@ -210,7 +210,7 @@
          (svg-row 255.0 "C11 Machine Model" (cat (str c-hyp) " hyps") (f64 c-hyp) hyp-max (nth 6 pal) nil pal)
          "  <line x1=\"16.0\" y1=\"282.0\" x2=\"370.0\" y2=\"282.0\" stroke=\"" (nth 16 pal) "\" stroke-width=\"1\"/>\n"
          "  <text x=\"16.0\" y=\"304.0\" font-size=\"13.0\" font-weight=\"700\" fill=\"" (nth 3 pal) "\">AST TO LEAN 4 EXTRACTION</text>\n"
-         "  <text x=\"16.0\" y=\"325.0\" font-size=\"13.5\" font-weight=\"700\" fill=\"" (nth 5 pal) "\">Alien: " (fmt-dec ext-ms 1) " ms automatic (" (str ext-loc) " LOC)</text>\n"
+         "  <text x=\"16.0\" y=\"325.0\" font-size=\"13.5\" font-weight=\"700\" fill=\"" (nth 5 pal) "\">Alien: " (fmt-dec ext-ms 1) " ms, " (str ext-loc) " LOC (+ shared prelude)</text>\n"
          "  <text x=\"16.0\" y=\"345.0\" font-size=\"13.0\" fill=\"" (nth 17 pal) "\">C / Rust / Go / Node / Python: manual model</text>\n"
          (svg-badge2
            (cat (fmt-dec loc-ratio 1) "x less Lean LOC | " (fmt-dec hyp-ratio 1) "x fewer hypotheses")

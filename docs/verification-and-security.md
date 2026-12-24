@@ -985,8 +985,8 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Public Theorems:** 62
   - **Total Theorems:** 106
   - **Make Target / Notes:** `make verify-ml-mobile` (also run by `make verify` and `make check`; see [Alien-ML Mobile Design](designs/ml/alien-ml-mobile-design.md#101-proofs)):
-    - 8 mechanically extracted `[E]` contracts from `lib/ml_mobile/verify_{quant,layout,plan}.aln` (including B35 `encoder_kv_index_bound` for Whisper `ENCODER_KV`, with zero-`lean` byte-exact freshness verified by [`check-ml-mobile-extraction.aln`](../bench/verify/ml_mobile/check-ml-mobile-extraction.aln), inlining the shared `alien-lean` prelude deduplicated in `AlienPrelude.lean`).
-    - 54 Init-only `[M]` pinned-model proofs (+ 44 private helpers, tagged `-- @alien-proof: pinned-model`
+    - 8 mechanically extracted `[E]` contracts from `lib/ml_mobile/verify_{quant,layout,plan}.aln` (including B35 `encoder_kv_index_bound` for Whisper `ENCODER_KV`, with zero-`lean` byte-exact freshness verified by [`check-ml-mobile-extraction.aln`](../bench/verify/ml_mobile/check-ml-mobile-extraction.aln), importing the shared `AlienPrelude.lean` via `--import-prelude`).
+    - 54 `[M]` pinned-model proofs (imports limited to `Init` and the paired contract module) (+ 44 private helpers, tagged `-- @alien-proof: pinned-model`
       with `.pins` manifests and live `lib/ml_mobile/` differential vectors verified by
       [`check-ml-mobile-vectors.aln`](../bench/verify/ml_mobile/check-ml-mobile-vectors.aln)) covering block
       quantization bounds (Q8_0, Q4_0, Q4_K, Q6_K, A8 group sum & clamp bounds, `smmla` 4-step lane bounds,
