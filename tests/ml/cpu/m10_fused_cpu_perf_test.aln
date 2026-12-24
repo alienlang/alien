@@ -45,7 +45,10 @@
 (import ml.fuse_rt :as frt)
 (import ml.num :as num)
 (import ml.plan_opt_rt :as popt)
-(import ml_cpu_pure_helpers :only (trap-cflags trap-wrapper-src))
+(import ml_cpu_pure_helpers :only (trap-cflags trap-wrapper-with-include))
+
+;; Use the same runtime include for the trap daemon's cache key and source.
+(def- trap-wrapper-src () -> str (trap-wrapper-with-include "#include \"alien_ml_rt.c\""))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions, formatting, and CLI argument parsing
