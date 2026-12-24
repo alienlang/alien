@@ -2032,29 +2032,7 @@
           (xa-be-x64-mir-insts-rev
             insts (fx+ i 1) n vmap vrep-m target all-caller-clobs nogc-fns
             (cons mi acc) (fxor fmask (fxor (fxand (vec-ref mi 4) 32767) extra)) clo1 call-ucfg))))))
-;; True when no block opens a catch region or an arena (`handler` block, `h.catch.enter`, `h.arena.enter`), so a
-;; cold block's call may become a cold safepoint: an unwind into this frame would skip the reload after the call, and
-;; the arena scrub plan does not cover the save slots.
-(def- xa-be-x64-cold-csp-ok-p (blocks i n)
-  (if (fx>= i n)
-    t
-    (let* ((blk (if (vecp blocks) (vec-ref blocks i) (xa-air-v-blk-at blocks i)))
-           (battrs (if (vecp blk) (vec-ref blk 6) (xa-air-blk-attrs blk)))
-           (insts (if (vecp blk) (vec-ref blk 4) (xa-air-blk-insts blk))))
-      (cond
-        ((and (pairp battrs) (xa-air-v-has-attr-p battrs "handler")) nil)
-        ((xa-be-x64-insts-open-region-p insts 0 (if (vecp insts) (vec-len insts) (xa-air-v-ninsts insts))) nil)
-        (t (xa-be-x64-cold-csp-ok-p blocks (fx+ i 1) n))))))
-;; True when insts[i..n) holds an `h.catch.enter` or `h.arena.enter`.
-(def- xa-be-x64-insts-open-region-p (insts i n)
-  (if (fx>= i n)
-    nil
-    (let* ((ins (if (vecp insts) (vec-ref insts i) (xa-air-v-inst-at insts i)))
-           (op0 (if (vecp ins) (vec-ref ins 2) (xa-air-inst-op ins)))
-           (op (if (stringp op0) op0 (str op0))))
-      (if (and (fx> (len op) 0) (fx= (byte op 0) 104) (or (equal op "h.catch.enter") (equal op "h.arena.enter")))
-        t
-        (xa-be-x64-insts-open-region-p insts (fx+ i 1) n)))))
+;; (`xa-be-x64-cold-csp-ok-p` and `xa-be-x64-insts-open-region-p` live in `src/be/x64/xa_be_x64_api_b.aln`.)
 ;; A call inside a cold block (a slow path) becomes a cold safepoint (MIR flag 256) without caller-saved clobbers: values
 ;; live across it keep their registers through the hot path, and the backend saves and reloads the caller-saved ones
 ;; around the call itself (RA save plan), instead of the allocator spilling them for their whole lifetime.
@@ -2178,7 +2156,7 @@
          (bmap (if (and (mapp bi0) (fx= (map-len bi0) nblks)) bi0 (xa-air-ra-bridge-blk-map-loop blocks 0 nblks (map))))
          (bpvids (xa-air-ra-bridge-blk-param-vids-loop blocks 0 nblks vmap nil))
          (all-caller-clobs (xa-air-ra-tgt-all-caller target))
-         (cold-ok (xa-be-x64-cold-csp-ok-p blocks 0 nblks))
+         (cold-ok (xa-be-x64-cold-csp-ok-p blocks 0 nblks (xa-air-ra-s-leaf-p (xa-air-fn-name air-fn) (xa-air-fn-attrs air-fn))))
          (abn-edges-m (if (or cold-ok (not (xa-air-ra-blocks-have-handler-p blocks 0 nblks)))
                         nil
                         (xa-air-ra-bridge-catch-wl
@@ -2979,3 +2957,19 @@
       (if (fx= hg dhi) st1 (xa-be-x64-store-gpr d-hi-xloc dhi st1))
       (let ((st2 (if (fx= lg dlo) st1 (xa-be-x64-store-gpr d-lo-xloc dlo st1))))
         (if (fx= hg dhi) st2 (xa-be-x64-store-gpr d-hi-xloc dhi st2))))))
+
+;; Bounded post-RA fixpoint applying `xa-be-x64-r1w-param-ra-fn` until verified clean; fails closed by stripping all
+;; remaining `val`-param-derived `tag0` sites and re-allocating once if the iteration bound `rem` is exhausted.
+(def xa-be-x64-r1w-post-ra-fix (air-fn mir ra fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map rem fn-pgo)
+  (let ((nfn (xa-be-x64-r1w-param-ra-fn air-fn (nth 0 mir) (nth 1 mir) ra fn-lbl-map ipra-m)))
+    (cond
+      ((null nfn) (list air-fn mir ra))
+      ((fx<= rem 0)
+       (let ((ffn (xa-be-x64-r1w-strip-all-fn air-fn)))
+         (if (null ffn)
+           (list air-fn mir ra)
+           (xa-be-x64-ra-remat-once ffn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map fn-pgo))))
+      (t
+       (let ((r (xa-be-x64-ra-remat-once nfn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map fn-pgo)))
+         (xa-be-x64-r1w-post-ra-fix (nth 0 r) (nth 1 r) (nth 2 r) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map
+           (fx- rem 1) fn-pgo))))))

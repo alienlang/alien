@@ -1,5 +1,6 @@
 ;;; src/ir/xa_ir_asm_enc_p3.aln -- x86-64 privileged ISA opcode sizing/encoding/GAS (opcodes 421..439)
-;;; and factored scalar ALU32 / CRC32C / AVX2-int helpers keeping xa_ir_asm.aln and xa_ir_asm_enc.aln <= 2,950 LOC.
+;;; and factored scalar ALU32 / CRC32C / AVX2-int helpers keeping xa_ir_asm.aln and xa_ir_asm_enc.aln <= 2,950 LOC, plus
+;;; ELF64 section-name and `Elf64_Rela` helpers factored out of src/obj/xa_obj_elf.aln.
 ;;; Pure Stage-0 Alien dialect (zero defvar/setq/while).
 
 ;; Validate control-register number for `mov-rcr` (`cr` in `{0,2,3,4}`) or `mov-crr` (`cr` in `{0,3,4}`).
@@ -287,3 +288,24 @@
       ((401 402) (cons (xa-pk6 98 (xa-evex-p0 2 d 0 1) (if (fx= op 401) 126 254) 72 56 (xa-modrm 3 (xa-reg-lo d) 1)) acc))
       ((403 404) (cons (xa-pk6 98 (xa-evex-p0 2 1 0 d) (if (fx= op 403) 126 254) 72 57 (xa-modrm 3 1 (xa-reg-lo d))) acc))
       (else (xa-x64-mir-unknown-err op)))))
+
+;; Find the smallest unused suffixed section name `base_k` starting from cursor `k >= 2`, returning `(name . next-k)`.
+(def xa-obj-elf-gc-uniq-name (base used k)
+  (let ((cand (cat base "_" (str k))))
+    (if (has used cand) (xa-obj-elf-gc-uniq-name base used (fx+ k 1)) (cons cand (fx+ k 1)))))
+
+;; Allocate unique section names `pfx + sym` for indices `i..n-1` of `roots-v` in O(N) amortized time via `next-m`.
+(def xa-obj-elf-gc-sec-names (roots-v i n pfx nm-m used next-m acc)
+  (if (fx>= i n) (apply vec (reverse acc))
+    (let* ((off (i64-vec-ref roots-v i)) (raw0 (get nm-m off)) (raw (if (pairp raw0) (car raw0) raw0))
+           (base (cat pfx (if (stringp raw) raw (cat "s" (str i)))))
+           (hit (has used base))
+           (pr (if hit (xa-obj-elf-gc-uniq-name base used (or (get next-m base) 2)) nil))
+           (nm (if hit (car pr) base))
+           (next-m1 (if hit (put next-m base (cdr pr)) next-m)))
+      (xa-obj-elf-gc-sec-names roots-v (fx+ i 1) n pfx nm-m (put used nm t) next-m1 (cons nm acc)))))
+
+;; Pack one 24-byte `Elf64_Rela` entry as a flat byte string (outlined to avoid 4x inline bloat).
+(def xa-obj-elf-rela24 (off rtype sidx ra)
+  (if (null off) (xa-obj-elf-rela24 0 0 0 0)
+    (bytes-concat (list (bytes-u64 off) (bytes-u32 rtype) (bytes-u32 sidx) (xa-obj-elf-u64-str ra)))))

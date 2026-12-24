@@ -1786,7 +1786,7 @@
 ;; R9 Astra H1/M1/L1 direct unit regression suite against live `tools/ir_verify/xa_irv_fs_p3.aln`.
 (def- s35-suite-r9-astra-fixes ((dir str)) -> i64 (!io !fs !exec)
   (let* ((ev (s35-bin "ALIEN_EVAL_BIN" "build/alien-eval"))
-         (p3-src (read-file "tools/ir_verify/xa_irv_fs_p3.aln"))
+         (p3-src (bytes-concat (list (read-file "tools/ir_verify/xa_irv_fs_atomics.aln") "\n" (read-file "tools/ir_verify/xa_irv_fs_p3.aln"))))
          (drv (sh/path-join dir "r9_astra_unit.aln"))
          (hdr (bytes-concat (list
            "(type xai-str-int-map map)\n(type xai-int-int-map map)\n(type xai-amir-st vec)\n(type xai-str-list list)\n"
@@ -1990,7 +1990,7 @@
   (let* ((opts (list "-O1" "-O2" "-Os"))
          (m1-src (sh/path-join dir "r10_m1_helpers.aln"))
          (ev (s35-bin "ALIEN_EVAL_BIN" "build/alien-eval"))
-         (p3-src (read-file "tools/ir_verify/xa_irv_fs_p3.aln"))
+         (p3-src (bytes-concat (list (read-file "tools/ir_verify/xa_irv_fs_atomics.aln") "\n" (read-file "tools/ir_verify/xa_irv_fs_p3.aln"))))
          (drv (sh/path-join dir "r10_opus_unit.aln")))
     (write-file m1-src (s35-r10-m1-src))
     (s35-r4-opts-loop "r10-m1-x64" "x86-64-none" opts (list "--allow-bounded-recursion" "--allow-fp-simd") alien dir m1-src)

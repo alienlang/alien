@@ -1492,7 +1492,7 @@
                 (xa-air-fn-caps fn) nbs (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
                 (xa-air-fn-attrs fn)))))))))
 ;; Single RA (+ optional remat) pass returning `(list air-fn mir ra)`.
-(def- xa-be-x64-ra-remat-once (air-fn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map fn-pgo)
+(def xa-be-x64-ra-remat-once (air-fn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map fn-pgo)
   (let* ((mir0 (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc-flm air-fn target nogc-fns fn-lbl-map) air-fn ipra-m))
          (ra0 (if fast-ra-p
                 (xa-air-ra-allocate-fast-opts (nth 0 mir0) target check-p)
@@ -1503,22 +1503,17 @@
       (list air-fn mir0 ra0)
       (let* ((mir1 (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc-flm fn1 target nogc-fns fn-lbl-map) fn1 ipra-m))
              (ra1 (xa-air-ra-allocate-opts-pgo (nth 0 mir1) target check-p (xa-pgo-project-fn-pgo fn-pgo fn1))))
-        (if (xa-air-ra-remat-better-p ra0 ra1) (list fn1 mir1 ra1) (list air-fn mir0 ra0))))))
-;; Bounded post-RA fixpoint applying `xa-be-x64-r1w-param-ra-fn` until verified clean; fails closed by stripping all
-;; remaining `val`-param-derived `tag0` sites and re-allocating once if the iteration bound `rem` is exhausted.
-(def- xa-be-x64-r1w-post-ra-fix (air-fn mir ra fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map rem fn-pgo)
-  (let ((nfn (xa-be-x64-r1w-param-ra-fn air-fn (nth 0 mir) (nth 1 mir) ra fn-lbl-map ipra-m)))
-    (cond
-      ((null nfn) (list air-fn mir ra))
-      ((fx<= rem 0)
-       (let ((ffn (xa-be-x64-r1w-strip-all-fn air-fn)))
-         (if (null ffn)
-           (list air-fn mir ra)
-           (xa-be-x64-ra-remat-once ffn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map fn-pgo))))
-      (t
-       (let ((r (xa-be-x64-ra-remat-once nfn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map fn-pgo)))
-         (xa-be-x64-r1w-post-ra-fix (nth 0 r) (nth 1 r) (nth 2 r) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map
-           (fx- rem 1) fn-pgo))))))
+        (cond
+          ((xa-air-ra-remat-must-take-p air-fn)
+           (let* ((fn2a (xa-air-ra-remat-fn fn1 (nth 0 mir1) ra1 target))
+                  (fn2 (if (null fn2a) nil (xa-air-l-r1w-fn fn2a))))
+             (if (null fn2)
+               (list fn1 mir1 ra1)
+               (let* ((mir2 (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc-flm fn2 target nogc-fns fn-lbl-map) fn2 ipra-m))
+                      (ra2 (xa-air-ra-allocate-opts-pgo (nth 0 mir2) target check-p (xa-pgo-project-fn-pgo fn-pgo fn2))))
+                 (list fn2 mir2 ra2)))))
+          ((xa-air-ra-remat-better-p ra0 ra1) (list fn1 mir1 ra1))
+          (t (list air-fn mir0 ra0)))))))
 ;; Dispatch x86-64 BMI2 versioning in order: whole-fn `ver-fn-ex` -> `ver-ext-fn-ex`, then inline `lv-avx2` fallback if unchanged.
 (def xa-be-x64-bmi2-ver-dispatch-fn (fn target allow-wc)
   (let* ((fn1 (xa-be-x64-bmi2-ver-fn-ex fn allow-wc))
@@ -2964,3 +2959,29 @@
         ((or (not ok) (and lb (has ref-m (nth 1 (car r1))))) (xa-be-x64-pp-inv-br-loop orig r1 o2-p ref-m (cons i0 acc) chg))
         (t (let ((j (list 5 (xa-be-x64-invert-cc (nth 1 i0)) (nth 1 (car rj)))))
              (xa-be-x64-pp-inv-br-loop orig (cdr rj) o2-p ref-m (if lb (cons (car r1) (cons j acc)) (cons j acc)) t)))))))
+
+;; True when insts[i..n) holds an `h.catch.enter`, `h.arena.enter`, or (on Alien-S leaves) `l.alloca`/`l.fp.get`/`l.sym.addr`.
+(def- xa-be-x64-insts-open-region-p (insts i n s-leaf-p)
+  (if (fx>= i n)
+    nil
+    (let* ((ins (if (vecp insts) (vec-ref insts i) (xa-air-v-inst-at insts i)))
+           (op0 (if (vecp ins) (vec-ref ins 2) (xa-air-inst-op ins)))
+           (op (if (stringp op0) op0 (str op0)))
+           (c0 (if (fx> (len op) 0) (byte op 0) 0)))
+      (if (or (and (fx= c0 104) (or (equal op "h.catch.enter") (equal op "h.arena.enter")))
+              (and s-leaf-p (fx= c0 108) (or (equal op "l.alloca") (equal op "l.fp.get") (equal op "l.sym.addr"))))
+        t
+        (xa-be-x64-insts-open-region-p insts (fx+ i 1) n s-leaf-p)))))
+
+;; True when no block opens a catch region or an arena (`handler` block, `h.catch.enter`, `h.arena.enter`), so a
+;; cold block's call may become a cold safepoint.
+(def xa-be-x64-cold-csp-ok-p (blocks i n s-leaf-p)
+  (if (fx>= i n)
+    t
+    (let* ((blk (if (vecp blocks) (vec-ref blocks i) (xa-air-v-blk-at blocks i)))
+           (battrs (if (vecp blk) (vec-ref blk 6) (xa-air-blk-attrs blk)))
+           (insts (if (vecp blk) (vec-ref blk 4) (xa-air-blk-insts blk))))
+      (cond
+        ((and (pairp battrs) (xa-air-v-has-attr-p battrs "handler")) nil)
+        ((xa-be-x64-insts-open-region-p insts 0 (if (vecp insts) (vec-len insts) (xa-air-v-ninsts insts)) s-leaf-p) nil)
+        (t (xa-be-x64-cold-csp-ok-p blocks (fx+ i 1) n s-leaf-p))))))

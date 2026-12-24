@@ -1703,16 +1703,16 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   length, a reader reached only from dead code and the named program entry `xfn___air_top_init*` /
   `xa_top_*` / `xfn_xa_top_*` are rejected (W8-1; a lifted lambda body referenced only by other dead lambdas
   is dead code, exempt, and grounds nothing). Externally callable entries (`xfn:*`, `<pfx>xfn:*`, non-lambda
-  `<pfx>xfn_*`, and `alien_*`, [`xav-env-ext-entry-p`](../tools/ir_verify/xa_irv_mir_interproc.aln#L1031))
+  `<pfx>xfn_*`, and `alien_*`, [`xav-env-ext-entry-p`](../tools/ir_verify/xa_irv_mir_interproc.aln#L1032))
   and bare whole-program top-level functions (non-lambda `xfn_*`,
-  [`xav-env-ungrounded`](../tools/ir_verify/xa_irv_mir_interproc.aln#L1122)) may never read `r10` (`x9`) on
+  [`xav-env-ungrounded`](../tools/ir_verify/xa_irv_mir_interproc.aln#L1123)) may never read `r10` (`x9`) on
   entry even when grounded locally, because another unit can invoke them or materialize their 0-capture
   static closure record without seeing their body, and in whole-program builds the host enters exported
   functions through their 0-capture static closure records (`rt_call_clo`) or directly via
   `export-c`/`--lib` trampolines; dually, in Tier A any cross-unit direct transfer (AArch64
   `b`/`bl`/`bcond`/`cbz`/`cbnz`/`tbz`/`tbnz`) or entry address (AArch64 `adr-lbl`, x86-64
   `lea-rip`/`quad-label`) naming a code label the dump does not define must satisfy
-  [`xav-env-ext-call-p`](../tools/ir_verify/xa_irv_mir_interproc.aln#L1042) (never a private
+  [`xav-env-ext-call-p`](../tools/ir_verify/xa_irv_mir_interproc.aln#L1043) (never a private
   `xfn_lam_*`/`<pfx>xfn_lam_*`, bare `xfn_*`, `alien_*`, runtime-reserved, or non-namespace label), and
   AArch64 enforces the same user-namespace restrictions on function/local label definitions and `adr-ldr-x`
   targets. A static closure record (W8-7: the compiler's 40-byte `.data` record with no captured slot that
@@ -1724,7 +1724,7 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   dump does not define, and so is a direct, `rt_tail_guard` entry or back-edge transfer into a reader whose
   environment is static-derived (the S mark on x86-64, `sa-m` on AArch64, kept through copies, frame spills
   and `cmov`), since the reader would take its captured values from the words past the record
-  ([`xav-sclo-err`](../tools/ir_verify/xa_irv_mir_interproc.aln#L1208)). An `rt_alloc_clo` of a reader
+  ([`xav-sclo-err`](../tools/ir_verify/xa_irv_mir_interproc.aln#L1209)). An `rt_alloc_clo` of a reader
   allocates at least the captured slots its body reads (W9-3): a per-dump forward may-analysis over each
   reader's blocks (`xav-amir-env-extents`, `xav-a64-env-extents`) tracks the registers that may hold the
   entry environment at a known byte offset (copies, `lea` / `add` / `sub` immediates, `cmov` / `csel` joins)
@@ -1910,6 +1910,6 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
 - **`alien-ir-verify` compiler<->verifier parity, AArch64 `raw-mv` `cd-m`, and Wasm32 `--verify-ir`**:
   - Helper-table parity ([`xat-phase0-irv-parity`](../tools/self_test/xa_st_phase0.aln#L2048)): `build/alien-test --only 0` checks bidirectional equality between `src/` (`xa-be-a64-rt-nogc-p`, `xa-air-ffi-nogc-p`, `xa-word-rt-*`, `xa-be-x64-fpx-soft-nogc-p`, `xa-air-rt-bclo-table-*`) and [`tools/ir_verify/`](../tools/ir_verify/).
   - Covered `tools/ir_verify/` tables: `xav-a64-csp-rt-nogc-names`, `xav-rt-strict-noalloc-set`, and `xav-air-builtin-clo-names`.
-  - AArch64 `raw-mv`: [`xav-a64-exit-ptr-err`](../tools/ir_verify/xa_irv_a64_frame.aln#L882) rejects call-clobbered dead registers (`cd-m`) on every returned lane including `raw-mv` `x1..x7`, alongside inter-procedural callee live-in argument masks (`xav-a64-arg-masks`) on direct calls and tail branches.
+  - AArch64 `raw-mv`: [`xav-a64-exit-ptr-err`](../tools/ir_verify/xa_irv_a64_frame.aln#L887) rejects call-clobbered dead registers (`cd-m`) on every returned lane including `raw-mv` `x1..x7`, alongside inter-procedural callee live-in argument masks (`xav-a64-arg-masks`) on direct calls and tail branches.
   - Wasm32 `--verify-ir` (`wasm32-wasi`, `wasm32-web`): runs user AIR checks plus [`xa-be-wasm-verify-ir-mod`](../src/be/wasm/xa_be_wasm_vec_b.aln#L2575) for target-sized shadow-stack frame caps over compacted interference-graph slots and independent binary section/function/code-framing/import/memory/data validation.
 - `rt2_symbol_intern_hash_pattern` is skipped on AArch64 (a timing-based self-check under `qemu`), while its deterministic companion `rt2_symbol_intern_hash_safety` runs in every mode.

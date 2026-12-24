@@ -1844,6 +1844,7 @@
       (xrt-cmd-job "alien-s-wave-b1" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_wave_b1_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-gt6-param-words" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_gt6_param_words_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-s3-ergonomics-size" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_s3_ergonomics_size_test.aln" nil) env wd 180)
+      (xrt-cmd-job "alien-s-xmod-call-leaf" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_xmod_call_leaf_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-emit-header-slice" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_emit_header_slice_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-wasm32-obj" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_wasm32_obj_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-wasm32-fp-simd" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_wasm32_fp_simd_test.aln" nil) env wd 180)
@@ -2975,9 +2976,7 @@
                                               ((get cfg "has-env-jobs") (xrt-validate-jobs (get cfg "env-jobs")))
                                               (t (cli/ok (xrt-detect-jobs-with (get cfg "has-omp-env")))))))
                              (if (not (cli/ok-p jobs-res))
-                               (progn
-                                 (print-err (cdr jobs-res))
-                                 2)
+                               (progn (print-err (cdr jobs-res)) 2)
                                (let ((jobs (cdr jobs-res)))
                                  (cond
                                    ((equal cmd "web") (xrt-cmd-web cfg jobs opts))
@@ -2991,7 +2990,4 @@
                                    ((equal cmd "verify") (xrt-cmd-verify cfg))
                                    ((equal cmd "all") (xrt-cmd-all cfg jobs))
                                    ((equal cmd "fuzz") (xrt-cmd-fuzz cfg jobs))
-                                   (t
-                                    (progn
-                                      (print-err (xrt-usage-text prog))
-                                      2))))))))))))))))))))
+                                   (t (progn (print-err (xrt-usage-text prog)) 2))))))))))))))))))))

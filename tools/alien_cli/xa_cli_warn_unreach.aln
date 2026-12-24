@@ -1220,3 +1220,20 @@
                          nil
                          (xac-wu-filter-parity stops rtops nil))))
         (if (null verified) nil (xac-wia-walk verified nil))))))
+
+;; Serialize located warnings as a JSON array string `[{...},...]`.
+(def xac-warn-json-array ((file str) (ws (list vec)) (acc xac-StrList)) -> str
+  (if (null ws)
+    (cat "[" (bytes-concat (reverse acc)) "]")
+    (let* ((w (car ws))
+           (item (bytes-concat
+                   (list
+                     (if (null acc) "" ",")
+                     "{\"kind\":" (xac-json-str (at w 0))
+                     ",\"message\":" (xac-json-str (at w 2))
+                     ",\"file\":" (xac-json-str file)
+                     ",\"line\":" (str (at w 3))
+                     ",\"col\":" (str (at w 4))
+                     ",\"symbol\":" (xac-json-str (at w 1))
+                     "}"))))
+      (xac-warn-json-array file (cdr ws) (cons item acc)))))

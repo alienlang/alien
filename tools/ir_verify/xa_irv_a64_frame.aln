@@ -637,7 +637,12 @@
                ((or (fx= dbase 31)
                     (and (xav-a64-frame-ptr-reg-p dbase st) (not (xav-a64-alloca-dyn-ok-p ins st ctx fn-name))))
                 (cat fn-name "@" (str idx) ": forbidden indexed/atomic store through frame/stack/TC base x" (str dbase)))
-               (t (xav-a64-check-ptr-escape ins st dbase 0 fn-name idx))))
+               (t (let ((pe (xav-a64-check-ptr-escape ins st dbase 0 fn-name idx)))
+                    (cond
+                      ((not (equal pe "")) pe)
+                      ((and (xav-a64-frame-ptr-reg-p dbase st)
+                            (case op ((str-rx str-rw str-rh str-rb) t) (else nil))) "")
+                      (t (xav-a64-raw-s-ro-store-err ins st ctx fn-name idx)))))))
             (t
              (bind (is-st base lo hi) (xav-a64-store-span ins)
                (cond
@@ -715,7 +720,7 @@
                        (cat fn-name "@" (str idx) ": store through unknown-offset frame/TC pointer x" (str base)))
                       ((and (fx>= base 0) (fx< base 31) (not (fx= (fxand (at st 33) (xav-bit base)) 0)))
                        (cat fn-name "@" (str idx) ": forbidden store through call-clobbered dead register x" (str base)))
-                      (t "")))))))))))))
+                      (t (xav-a64-raw-s-ro-store-err ins st ctx fn-name idx))))))))))))))
 
 ;; Reject any memory load whose base or index register is call-clobbered-dead (`cd-m`, slot 33) or any FP/SIMD load
 ;; reading a stack word holding a spilled call-clobbered-dead register (`eslots` bit 8; sticky bit 31 in `cd-m`).
@@ -2886,30 +2891,4 @@
         ((equal (xav-air-id r) "val") (xav-t2-a64-raw-mv-raw-bits (cdr rreps) (fx+ gi 1) rm))
         (t (xav-t2-a64-raw-mv-raw-bits (cdr rreps) (fx+ gi 1) (fxor rm (fxshl 1 gi))))))))
 
-;; Fold bound AIR-L `raw-mv` raw-GPR return masks (`bits 20..27`) into AArch64 GC-verifier map `lf` and clear their `pfix` bits.
-(def- xav-t2-a64-rmv-raw-lf-loop (fents pos-afns fmap (lf xai-str-int-map)) -> xai-str-int-map
-  (if (not (pairp fents))
-    lf
-    (let* ((fe (car fents))
-           (pafn (if (pairp pos-afns) (car pos-afns) nil))
-           (next-p (if (pairp pos-afns) (cdr pos-afns) nil))
-           (fn-name (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) nil)))
-      (if (not (stringp fn-name))
-        (xav-t2-a64-rmv-raw-lf-loop (cdr fents) next-p fmap lf)
-        (bind (ok _msg afn) (xav-t2-bind-one-air-fn fe fn-name fmap pafn t)
-          (let* ((parts (if (and ok (not (null afn))) (xav-t2-air-fn-parts afn) nil))
-                 (conv (if (null parts) "legacy" (xav-t2-air-conv (nth 2 parts))))
-                 (rm (if (xav-t2-conv-has-p conv "raw-mv") (xav-t2-a64-raw-mv-raw-bits (nth 1 parts) 0 0) 0)))
-            (if (fx= rm 0)
-              (xav-t2-a64-rmv-raw-lf-loop (cdr fents) next-p fmap lf)
-              (let* ((old (get-or lf fn-name 0))
-                     (nv (fxor (fxand old (fxxor rm -1)) (fxshl rm 20))))
-                (xav-t2-a64-rmv-raw-lf-loop (cdr fents) next-p fmap (put lf fn-name nv))))))))))
-
-;; Augment AArch64 GC-verifier `lf` map with per-lane `raw-mv` raw-GPR return masks (`x0..x7` in bits `20..27`).
-(def xav-t2-a64-rmv-raw-into-lf (fents lmod (lf xai-str-int-map)) -> xai-str-int-map
-  (let ((afns (if (null lmod) nil (xav-t2-lmod-funcs lmod))))
-    (if (or (null afns) (not (pairp fents)))
-      lf
-      (xav-t2-a64-rmv-raw-lf-loop fents (if (fx= (xav-list-len fents) (xav-list-len afns)) afns nil)
-        (xav-t2-air-fn-map afns (map)) lf))))
+;; (`xav-t2-a64-rmv-raw-lf-loop` and `xav-t2-a64-rmv-raw-into-lf` live in `tools/xa_ir_verify.aln`.)

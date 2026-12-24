@@ -370,15 +370,23 @@
 
 ;; True when x86-64 bounds-option value `bopts` enables linked-image CPU-feature FMA/F16C opcodes (`t` or odd bitmask).
 (def- xav-bopts-fpx-p (bopts) -> bool
-  (or (eq bopts t) (and (fixnump bopts) (not (fx= (fxand bopts 1) 0)))))
+  (let ((b (if (pairp bopts) (car bopts) bopts)))
+    (or (eq b t) (and (fixnump b) (not (fx= (fxand b 1) 0))))))
 
 ;; Analysis 1 checks of one MIR function entry: bind its entry label, verify its stack guard and operand bounds.
-(def xav-amir-fn-bounds-err (fent ll (fn-entries xai-str-set) (code-lbls xai-str-set) (strict-p bool) (bopts i64))
+(def xav-amir-fn-bounds-err (fent ll (fn-entries xai-str-set) (code-lbls xai-str-set) (strict-p bool) bopts)
   (let ((flen (if (pairp fent) (xav-list-len fent) -1)))
     (if (not (or (fx= flen 5) (fx= flen 6)))
       "malformed AIR MIR function entry"
-      (let* ((fn-name (str (nth 0 fent))) (tot-bytes (nth 2 fent)) (insts (nth 4 fent))
-             (mode (nth 3 fent)) (fopts (if (eq mode t) bopts (fxand bopts -5)))
+      (let* ((fn-name (str (nth 0 fent)))
+             (tot-bytes (nth 2 fent))
+             (insts (nth 4 fent))
+             (mode (nth 3 fent))
+             (fopts
+               (cond
+                 ((eq mode t) bopts)
+                 ((pairp bopts) (cons (fxand (car bopts) -5) (cdr bopts)))
+                 (t (fxand bopts -5))))
              (req-frame (if (and (numberp tot-bytes) (not (f64p tot-bytes)) (> tot-bytes 0)) (+ tot-bytes 16) 0)))
         (cond
           ((or (not (pairp insts)) (not (pairp (car insts))) (not (eq (car (car insts)) 0))
@@ -391,7 +399,8 @@
 
 ;; True when x86-64 bounds-option value `bopts` enables the narrow Typed Alien-S `l.isa` matrix under `--strict-unpriv`.
 (def- xav-bopts-priv-p (bopts) -> bool
-  (and (fixnump bopts) (not (fx= (fxand bopts 2) 0))))
+  (let ((b (if (pairp bopts) (car bopts) bopts)))
+    (and (fixnump b) (not (fx= (fxand b 2) 0)))))
 
 ;; Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`
 ;; unless `--allow-priv-isa` is also active).
@@ -449,11 +458,11 @@
 ;; probe 182); label ops route to `xav-amir-check-inst-labels`.
 ;; Check label/call/rip opcodes, admitting Tier A verified `rt_otel_catch_unwind` brackets before label policy checks.
 (def- (xav-amir-check-inst-lbl-wrap v) ((ins list) (fn-name str) (idx i64) (local-lbls (map str v)) (fn-entries xai-str-set)
-                                        (code-lbls xai-str-set) (strict-p bool) op (alen i64) (all-insts xai-inst-vec))
+                                        (code-lbls xai-str-set) (strict-p bool) ext-m op (alen i64) (all-insts xai-inst-vec))
   (if (and (fx= op 9) (not strict-p) (fx= alen 2) (equal (xav-i1 ins) "rt_otel_catch_unwind")
            (xav-amir-otel-catch-unwind-p all-insts (fx- idx 6) (vec-len all-insts)))
     nil
-    (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen)))
+    (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p ext-m op alen)))
 
 ;; Validate operands of AVX2 memory-operand op 419 (`vex-ym-op`).
 (def- xav-amir-check-op419 (ins (fn-name str) (idx i64) (alen i64)) -> (? str)
@@ -475,7 +484,7 @@
         (cat fn-name "@" (str idx) ": MIR opcode out of range 0..446: " (str op))
         (case op
           ((0 5 6 7 8 9 15 16 17 47 180 420)
-           (xav-amir-check-inst-lbl-wrap ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen all-insts))
+           (xav-amir-check-inst-lbl-wrap ins fn-name idx local-lbls fn-entries code-lbls strict-p (if (pairp bopts) (cdr bopts) nil) op alen all-insts))
           ((177 178)
            (cond
              ((not (and (fx= alen 2) (xav-reg-ok-p (xav-i1 ins))))
@@ -519,7 +528,7 @@
           (else (xav-check-inst-bounds ins fn-name idx local-lbls fn-entries)))))))
 
 ;; Label, branch-target and rip-relative checks of xav-amir-check-inst-bounds via O(1) `case op` dispatch.
-(def- (xav-amir-check-inst-labels v) ((ins list) (fn-name str) (idx i64) (local-lbls (map str v)) (fn-entries xai-str-set) (code-lbls xai-str-set) (strict-p bool) op (alen i64))
+(def- (xav-amir-check-inst-labels v) ((ins list) (fn-name str) (idx i64) (local-lbls (map str v)) (fn-entries xai-str-set) (code-lbls xai-str-set) (strict-p bool) ext-m op (alen i64))
   (case op
     (0
      (cond
@@ -568,6 +577,9 @@
            ((equal tgt "__xa_tsan_on")
             (cat fn-name "@" (str idx) ": forbidden reserved target: " tgt))
            ((and (xav-tsan-sym-p tgt) (has fn-entries "__xa_tsan_on")) nil)
+           ((and strict-p (mapp ext-m) (has ext-m tgt)
+                 (or (fx= op 9) (and (fx= op 7) (fx<= (xav-ext-val-ngpr (get ext-m tgt)) 6))))
+            nil)
            ((and strict-p (xav-amir-strict-cross-unit-lbl-p tgt fn-entries))
             (cat fn-name "@" (str idx) ": forbidden cross-unit call/jump under --strict-unpriv: " tgt))
            (t (xav-check-inst-bounds ins fn-name idx local-lbls fn-entries))))
@@ -1297,6 +1309,8 @@
                        (values nil 0)))
                     ((and tsan-p (xav-tsan-sym-p tgt))
                      (if (or has-framed-hdr (fx= allow-r1213 0)) (values deps tk) (values nil 0)))
+                    ((has strict-noalloc tgt)
+                     (if (or has-framed-hdr (fx= allow-r1213 0)) (values deps 2) (values nil 0)))
                     (t (values (cons tgt (if (eq deps t) nil deps)) tk)))))
                (t (values deps tk)))
              (xav-amir-nhr-scan-insts (cdr insts) (fx+ idx 1) next-bs imap l2b strict-noalloc allow-r1213 has-framed-hdr has-entry-sg jtbls d1 tk1 allow-sys tsan-p))))))))
@@ -2838,76 +2852,6 @@
         (at s 6) (at s 7) (xav-amir-pack-aux 0 0 0) (fxand (at s 9) 4096) f3 (map) 0 hcd)
       4294901758 0 (at s 16))))
 
-;; Catch edge of throw point `ins` at index `idx`, stepped from `st` to `nst`: when this function's catch stack (fpm key
-;; 35, xav-amir-cstack-step) is non-empty, every call (a callee may execute h.catch-ret) and every call, jump or
-;; conditional jump to a trap label (rt_unwind_return unwinds; the others are fatal, counted all the same) may unwind
-;; into the handler of the innermost record, which is entered in xav-amir-handler-st of the state after the call (or at
-;; the trap), with each caller-saved GPR that held a frame or TC pointer before it tainted (the thrower may leave it as
-;; it was, xav-fpm-call-clobber); the inline catch-ret tail passes its own state as `nst` with `tail-p`. The throw
-;; point's rsp may not lie above the record's saved rsp, whose frame the call's return address, a callee's frame or
-;; rt_unwind_return's saves would overwrite, nor may the record's saved rsp lie above the active GC root window
-;; `-8*(nhi+2)` (running-count HI). Returns (values ok edges err).
-(def xav-amir-throw-edge ((ins list) (st xai-amir-st) (nst xai-amir-st) (tail-p bool) (l2b xai-str-int-map) (fn-name str) (idx i64)
-                          (edges xai-edge-list))
-  (let ((fpm-st (at st 10)))
-    (if (fx= (map-len fpm-st) 0)
-      (values t edges "")
-      (let ((cs (get-or fpm-st 35 nil)))
-        (if (not (pairp cs))
-          (values t edges "")
-          (let* ((op (car ins))
-                 (tgt (cond ((or (fx= op 9) (fx= op 7) (fx= op 8)) (xav-i1 ins))
-                            ((or (fx= op 5) (fx= op 6)) (xav-i2 ins))
-                            (t nil)))
-                 (trap (and (not (null tgt)) (xav-trap-label-p tgt)))
-                 (s (cond
-                      (tail-p nst)
-                      ((or (equal tgt "rt_x64_wr_slow") (xav-rt-fpx-pa-p tgt)) nil)
-                      ((or trap (fx= op 9) (fx= op 59))
-                       (xav-amir-st-cfi-of
-                         (xav-amir-mk-st (at nst 0) (at nst 1) (at nst 2) (at nst 3) (at nst 4) (at nst 5) (at nst 6)
-                           (at nst 7) (at nst 8) (at nst 9) (xav-fpm-call-clobber fpm-st 4039 0) (at nst 11) (at nst 12)
-                           (at nst 13))
-                         nst))
-                      (t nil)))
-                 (top (car cs))
-                 (s-ns (if (null s) 0 (at s 1)))
-                 (s-fl (if (null s) 0 (at s 2)))
-                 (s-nhi (if (fx> (xav-hi s-fl) s-ns) (xav-hi s-fl) s-ns)))
-            (cond
-              ((null s) (values t edges ""))
-              ((fx> (at st 0) (cdr top))
-               (values nil edges (cat fn-name "@" (str idx) ": unwind from rsp=" (str (at st 0))
-                                      " above the saved rsp=" (str (cdr top)) " of the catch record it targets")))
-              ((and (xav-flag-pm s-fl 1) (xav-flag-pm s-fl 2) (fx> s-nhi 0) (fx> (cdr top) (fx* -8 (fx+ s-nhi 2))))
-               (values nil edges (cat fn-name "@" (str idx) ": unwind to saved rsp=" (str (cdr top))
-                                      " above active GC root slots (nhi=" (str s-nhi) ")")))
-              ((or (has fpm-st 38) (not (fx= (get-or fpm-st 39 0) 0)))
-               (values nil edges (cat fn-name "@" (str idx)
-                                      ": R4 violation: unwind into catch handler while r12/r13 borrowed")))
-              ((and (not (xav-flag-pm s-fl 1)) (not (null (at st 7))))
-               (values nil edges (cat fn-name "@" (str idx)
-                                      ": R3 violation: unwind with live compact callee-save slot")))
-              (t (values t (cons (cons (get l2b (xav-lbl-key (car top)))
-                                       (xav-amir-handler-dlv-cfi (xav-amir-handler-st s (cdr top) (cdr cs))
-                                         (if tail-p nst st) tail-p (and (not tail-p) (equal tgt "rt_unwind_return"))))
-                                 edges)
-                         "")))))))))
-
-;; Handler entry state `hst` (xav-amir-handler-st) for a delivery from throw state `s` of this function (the state
-;; before the transfer: a `call rt_unwind_return` step already clobbers rdi's marks): rax takes the F/S marks of the
-;; delivered rdi (an rt_unwind_return transfer `uw-p`, or the inline catch-ret tail `tail-p`, which
-;; also delivers rdx, rcx and r8 with their own marks), so a forged word never comes back as a clean value.
-(def xav-amir-handler-dlv-cfi ((hst xai-amir-st) (s xai-amir-st) (tail-p bool) (uw-p bool)) -> xai-amir-st
-  (if (not (or tail-p uw-p))
-    hst
-    (let* ((as (at s 14))
-           (a1 (xav-cfa-put (at hst 14) 0 (xav-cfi-has-p as 0 7) (xav-cfi-has-p as 16 7) nil))
-           (a2 (if tail-p
-                 (xav-cfa-put (xav-cfa-put (xav-cfa-put a1 2 (xav-cfi-has-p as 0 2) (xav-cfi-has-p as 16 2) nil)
-                                1 (xav-cfi-has-p as 0 1) (xav-cfi-has-p as 16 1) nil)
-                   8 (xav-cfi-has-p as 0 8) (xav-cfi-has-p as 16 8) nil)
-                 a1)))
-      (xav-amir-st-cfi hst a2 (at hst 15) (at hst 16)))))
-
-;; (moved xav-amir-root-word-store-err to tools/ir_verify/xa_irv_encoder.aln)
+;; (`xav-amir-throw-edge` lives in `tools/ir_verify/xa_irv_wasm_fs_br.aln`;
+;; `xav-amir-handler-dlv-cfi` lives in `tools/xa_ir_verify.aln`;
+;; `xav-amir-root-word-store-err` lives in `tools/ir_verify/xa_irv_encoder.aln`.)

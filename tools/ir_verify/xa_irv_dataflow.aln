@@ -760,7 +760,7 @@
   (map-fold
     (lambda ((a xai-fp-map) (k i64) va) -> xai-fp-map
       (cond
-        ((or (fx= k 36) (fx= k 37) (fx= k 39) (fx= k 47) (fx= k 52) (fx= k 55))
+        ((or (fx= k 36) (fx= k 37) (fx= k 39) (fx= k 47) (fx= k 52) (fx= k 53) (fx= k 55))
          (let ((m (fxor va (get-or b k 0))))
            (cond ((fx= m va) a) ((fx= m 0) (del a k)) (t (put a k m)))))
         ((fx= k 40)
@@ -784,7 +784,7 @@
     (lambda ((acc xai-fp-map) (k i64) vb) -> xai-fp-map
       (cond
         ((has orig-a k) acc)
-        ((or (fx= k 36) (fx= k 37) (fx= k 39) (fx= k 47) (fx= k 52) (fx= k 55)) (if (fx= vb 0) acc (put acc k vb)))
+        ((or (fx= k 36) (fx= k 37) (fx= k 39) (fx= k 47) (fx= k 52) (fx= k 53) (fx= k 55)) (if (fx= vb 0) acc (put acc k vb)))
         ((fx= k 40) (put acc k vb))
         ((fx>= k 32) acc)
         (t (put acc k 'raw))))
@@ -2926,11 +2926,26 @@
                (and (or (eq op 'ldr-x) (eq op 'ldur-x)) (equal (xav-i2 ins) 29) (equal (xav-i3 ins) 0))
                (fx< (fxand (fxshr f0b 10) 31) 30)))))
 
-;; True when a key `k` of word map `m` with a bit of `bit` set overlaps the byte span `[lo, hi)` (an unordered map-fold).
-(def xav-a64-word-bit-overlap-p ((m xai-int-int-map) (lo i64) (hi i64) (bit i64)) -> bool
-  (and (fx> (map-len m) 0)
-       (map-fold (lambda ((acc bool) (k i64) v) -> bool
-                   (or acc (and (fx< k hi) (fx> (fx+ k 8) lo) (not (fx= (fxand v bit) 0)))))
-         nil m)))
+;; Probe 8-byte aligned keys `[w, w1]` in word map `m` for any bit in `bit` in O(nw) with early exit.
+(def- xav-a64-word-bit-range-p ((m xai-int-int-map) (w i64) (w1 i64) (bit i64)) -> bool
+  (cond
+    ((fx> w w1) nil)
+    ((not (fx= (fxand (get-or m w 0) bit) 0)) t)
+    (t (xav-a64-word-bit-range-p m (fx+ w 8) w1 bit))))
 
-;; (`xav-a64-load-width` .. `xav-a64-crec-install-src-p` live in `xa_irv_fs_priv.aln`.)
+;; True when an 8-byte aligned key `k` of word map `m` with a bit of `bit` set overlaps `[lo, hi)`: probes the exact
+;; aligned range in O(nw) when `nw <= |m|` (O(1) for fixed loads & bounded ABI stack windows), else O(|m|) map-fold.
+(def xav-a64-word-bit-overlap-p ((m xai-int-int-map) (lo i64) (hi i64) (bit i64)) -> bool
+  (let ((n (map-len m)))
+    (if (or (fx<= n 0) (fx<= hi lo))
+      nil
+      (let* ((w0 (fxand lo -8))
+             (w1 (fxand (fx- hi 1) -8))
+             (nw (fx+ (fxshr (fx- w1 w0) 3) 1)))
+        (if (fx<= nw n)
+          (xav-a64-word-bit-range-p m w0 w1 bit)
+          (map-fold (lambda ((acc bool) (k i64) v) -> bool
+                      (or acc (and (fx< k hi) (fx> (fx+ k 8) lo) (not (fx= (fxand v bit) 0)))))
+            nil m))))))
+
+;; (`xav-a64-load-width` .. `xav-a64-crec-install-src-p` live in `xa_irv_fs_priv_b.aln`.)

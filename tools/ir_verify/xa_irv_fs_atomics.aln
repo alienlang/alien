@@ -22,6 +22,12 @@
 (def xav-x64-rmw-width ((op i64)) -> i64
   (case op ((440 442 445) 1) ((441 443 446) 2) ((146 147 444) 4) (else 8)))
 
+;; Register whose old value may survive a LOCK RMW `ins`, or -1: `cmpxchg` can leave `rax` unchanged, and an 8/16-bit
+;; `xadd`/`xchg` keeps the upper bits of its operand register.
+(def xav-x64-rmw-keep-reg ((ins list)) -> i64
+  (let ((op (car ins)))
+    (cond ((xav-x64-rmw-cas-p op) 0) ((and (xav-x64-rmw-reg-p op) (fx< (xav-x64-rmw-width op) 4)) (nth 3 ins)) (t -1))))
+
 ;;; ============================================================================
 ;;; 2. AArch64 Ordered LL/SC (`ldxr`/`stxr`) & LSE (`cas*`/`ldadd*`/`swp*`/`ldset*`/`ldclr*`)
 ;;; ============================================================================
@@ -92,6 +98,11 @@
     ((and (fx>= (len nm) 5) (equal (sub nm (fx- (len nm) 5) (len nm)) "_load")) 2)
     ((and (fx>= (len nm) 21) (equal (sub nm (fx- (len nm) 21) (len nm)) "_compare_exchange_val")) 5)
     (t 3)))
+
+;; True when a TSan hook returns a value (every load and RMW; `*_store` and `__tsan_atomic_thread_fence` return void).
+(def xav-tsan-ret-p ((nm any)) -> bool
+  (and (xav-tsan-sym-p nm) (not (equal nm "__tsan_atomic_thread_fence"))
+       (not (equal (sub nm (fx- (len nm) 6) (len nm)) "_store"))))
 
 ;; Per-function AArch64 static-audit summary vector for a TSan hook: writing hooks mark `x0` as a store sink
 ;; (`meta = 1`), while read-only `*_load` and `__tsan_atomic_thread_fence` return `nil` (zero store sink).
