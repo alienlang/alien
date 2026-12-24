@@ -12,6 +12,8 @@ tests/ml_mobile/mlm_view.aln plan,fmt,size
 tests/ml_mobile/rt_view.aln plan,fmt,size
 tests/ml_mobile/test_kernels_bitexact.aln kernels,w7_kernels,fmt,size
 tests/ml_mobile/test_kernel_builds.aln builds,fmt,size
+tests/ml_mobile/test_kernel_asm.aln builds,fmt,size
+tests/ml_mobile/test_fp_symbols.aln builds,fmt,size
 tests/ml_mobile/kernels_bridge.c kernels,size
 tests/ml_mobile/rt_kernels_core.aln kernels,fmt,size
 tests/ml_mobile/rt_kernels_harness.aln kernels,fmt,size
@@ -75,7 +77,9 @@ tests/ml_mobile/rt_mini_diff.aln speech,vision,fmt,size
 tests/ml_mobile/rt_speech_diff.aln speech,fmt,size
 tests/ml_mobile/rt_speech_e2e.aln speech,fmt,size
 tests/ml_mobile/test_speech_host.aln speech,fmt,size
+tests/ml_mobile/test_speech_vectors.aln speech,fmt,size
 tests/ml_mobile/test_vision.aln vision,fmt,size
+tests/ml_mobile/test_vision_vectors.aln vision,fmt,size
 tests/ml_mobile/test_bench_protocol.aln bench_protocol,fmt,size
 tests/ml_mobile/mlm_bench_fx_base.aln bench_protocol,fmt,size
 tests/ml_mobile/mlm_bench_fx_pairing.aln bench_protocol,fmt,size

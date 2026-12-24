@@ -181,7 +181,8 @@
            (body (gen-q-bytes 208 s1 nil)))
       (gen-q6k-blocks (fx- nblk 1) (cdr body) (cons (cat (car body) (ad/le16 hd)) acc)))))
 
-;; ---- Package A: 1-layer Llama-style synthetic transformer (F16 KV, layout-1 or layout-2 Q4_0/Q8_0, fused RoPE, SWIGLU) ----
+;; ---- Package A: 1-layer Llama-style synthetic transformer (F16 KV, layout-1 or layout-2 Q4_0/Q8_0, fused RoPE,
+;; SWIGLU) ----
 (def- build-llama-pkg ((lay i64)) -> str
   (let* ((emb-p (gen-q8-blocks 256 101 nil))
          (norm1 (const-f32-bytes 32 1.0 nil))
@@ -277,7 +278,8 @@
          (pkg (af/pack-ampk-full (af/make-ampkspec "test-llama-w1" meta tspecs plan mp tok-sec extras))))
     (if (car pkg) (cdr pkg) (error (cat "failed to pack llama pkg: " (cdr pkg))))))
 
-;; ---- Package D: 1-layer K-quant Llama transformer (emb=256, ffn=256, Q6_K emb/logits, Q4_K proj, A8_256, L0 or L3) ----
+;; ---- Package D: 1-layer K-quant Llama transformer (emb=256, ffn=256, Q6_K emb/logits, Q4_K proj, A8_256, L0 or L3)
+;; ----
 (def- build-kquant-pkg ((lay i64)) -> str
   (let* ((emb0 (gen-q6k-blocks 256 401 nil))
          (emb3 (rl/pack-layout3-q6-k (car emb0) 256 1))
@@ -677,14 +679,17 @@
          (wlog (const-f32-bytes (fx* 256 32) 0.01 nil))
          (tspecs (cons (af/make-ampktensor 0 0 (list 32 256) 0 emb "")
                        (if norm
-                         (list (af/make-ampktensor 0 0 (list 32) 0 nw "") (af/make-ampktensor 0 0 (list 32 256) 0 wlog ""))
+                         (list (af/make-ampktensor 0 0 (list 32) 0 nw "") (af/make-ampktensor 0 0 (list 32 256) 0 wlog
+                             ""))
                          (list (af/make-ampktensor 0 0 (list 32 256) 0 wlog "")))))
          (bufs (small-text-buffers tok))
          (roles (small-text-roles tok))
          (reg-sz (if tok 1578432 5568))
-         (views (if norm (list (tview 0 128 128 256) (tview 1 128 128 1) (tview 2 128 128 256) (bview 0 4) (bview 4 128))
+         (views (if norm (list (tview 0 128 128 256) (tview 1 128 128 1) (tview 2 128 128 256) (bview 0 4) (bview 4
+             128))
                           (list (tview 0 128 128 256) (tview 1 128 128 256) (bview 0 4) (bview (if tok 5 4) 128))))
-         ;; The activation fixtures evaluate epsilon before building their plans; the other fixtures use it only in META.
+         ;; The activation fixtures evaluate epsilon before building their plans; the other fixtures use it only in
+         ;; META.
          (early-eps (if (or norm gelu) (rn/f32-bits 1.0e-5) 0))
          (sc-bits (rn/f32-bits 0.17677669529663687))
          (embed-op (af/make-ampkop 1 0 (list 0 (if norm 3 2) hidden) nil 0 0))
@@ -699,7 +704,8 @@
          (eps-bits (if (or norm gelu) early-eps (rn/f32-bits 1.0e-5)))
          ;; count=1, entry (key, off=16, len=4), payload u32(val).
          (tail (if (null bad-meta) ""
-                 (bytes-concat (list (ad/le32 1) (ad/le32 (car bad-meta)) (ad/le32 16) (ad/le32 4) (ad/le32 (cdr bad-meta))))))
+                 (bytes-concat (list (ad/le32 1) (ad/le32 (car bad-meta)) (ad/le32 16) (ad/le32 4) (ad/le32 (cdr
+                     bad-meta))))))
          (arch (if tok 2 1))
          (meta (af/meta-section
                  (list (cons 0 1) (cons 4 arch) (cons 16 (len bufs)) (cons 20 (len roles))
@@ -769,7 +775,9 @@
 (def- check-tail-mirror ((tail-p str) (wkey-p str)) -> i64 (!io !fs-ro)
   (let ((e1 (af/meta-tail-error (meta-bytes-of tail-p))) (e2 (af/meta-tail-error (meta-bytes-of wkey-p))))
     (if (and (not (null e1)) (not (null e2)) (s/contains e2 "non-Whisper"))
-      (progn (print "[PASS] runtime META tail mirror: af/meta-tail-error refuses the EOS id >= vocab and the Whisper key in a text package, as ampk_open does") 0)
+      (progn (print
+          (cat "[PASS] runtime META tail mirror: af/meta-tail-error refuses the EOS id >="
+               " vocab and the Whisper key in a text package, as ampk_open does")) 0)
       (progn (print-err "[FAIL] runtime META tail mirror: af/meta-tail-error accepted a tail ampk_open refuses") 1))))
 
 ;; Package triggering RMSNORM var+eps overflow to +inf (row 0 holds finite 2^64 = 0x5F800000).
@@ -847,10 +855,12 @@
          (half-mask (list nil t nil t t nil nil t))
          (fixed
           (list
-            ;; Non-finite eligible logits -> AMPK_ERR_NONFINITE (5), masked non-finite ignored, and large-vocab O(1)-stack sort
+            ;; Non-finite eligible logits -> AMPK_ERR_NONFINITE (5), masked non-finite ignored, post-heap fast-skip NaN,
+            ;; and large-vocab O(1)-stack sort
             (fmt-sample-case (list 1.0 nan-v 2.0) nil nil 0.8 0 0.9 0.1 1.0 1 0 0 0)
             (fmt-sample-case (list 1.0 pinf-v 2.0) nil nil 0.8 0 0.9 0.1 1.0 1 0 0 0)
             (fmt-sample-case (list 1.0 ninf-v 2.0) nil nil 0.0 0 1.0 0.0 1.0 1 0 0 0)
+            (fmt-sample-case (list 3.0 2.0 1.0 0.0 nan-v 0.5) nil nil 0.8 2 1.0 0.0 1.0 1 0 0 0)
             (fmt-sample-case (list nan-v 1.0 pinf-v 2.0) (list nil t nil t) nil 0.8 0 0.9 0.05 1.0 7 3 1 0)
             (fmt-sample-case (car r4) nil nil 0.8 64 0.9 0.05 1.1 19 23 5 0)
             ;; Greedy + ties favoring lowest id + repetition penalty on positive/negative/duplicate history
@@ -884,7 +894,8 @@
             (fmt-sample-case tie nil nil 1.0 0 1.0 1.1 1.0 1 0 0 0)
             (fmt-sample-case tie nil nil 1.0 0 1.0 0.0 0.9 1 0 0 0)
             (fmt-sample-case tie nil nil 1.0 0 1.0 0.0 10.1 1 0 0 0)))
-         (swept (append (sweep-sample (car r1) 0 15) (append (sweep-sample (car r2) 15 15) (sweep-sample (car r3) 30 15))))
+         (swept (append (sweep-sample (car r1) 0 15) (append (sweep-sample (car r2) 15 15) (sweep-sample (car r3) 30
+             15))))
          (all (append fixed swept))
          (body (cat "COUNT " (cat (str (len all)) (cat "\n" (cat (string-join all "\n") "\n"))))))
     (write-file path body)
@@ -943,7 +954,8 @@
       obj
       (progn (print-err (cat "[FAIL] " (cat label (cat " object build: " (cat (at r 1) (at r 2)))))) ""))))
 
-;; Build a pure-Alien runtime harness binary linked against runtime C units, extra C bridges, and optional --wrap interposer.
+;; Build a pure-Alien runtime harness binary linked against runtime C units, extra C bridges, and optional --wrap
+;; interposer.
 (def- build-alien-rt-harness ((cc str) (opt str) (extra (list str)) (extra-srcs (list str)) (wrap bool)
                               (aobj str) (dir str) (tag str))
   -> (pair bool str) (!io !fs-ro !exec)
@@ -952,9 +964,11 @@
          (dp-o (cat dir (cat "/adp_" (cat tag ".o"))))
          (i8-o (cat dir (cat "/ai8_" (cat tag ".o"))))
          (bin (cat dir (cat "/rt_al_" tag)))
-         (c1 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv-o))) ""))
+         (c1 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv-o)))
+             ""))
          (c2 (if (fx= (at c1 0) 0)
-               (sh/exec-cmd (cons cc (append (tc/prod-flags) (cons opt (append (tc/host-isa-feat "dotprod") (append extra
+               (sh/exec-cmd (cons cc (append (tc/prod-flags) (cons opt (append (tc/host-isa-feat "dotprod") (append
+                   extra
                                              (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp-o)))))) "")
                c1))
          (c2b (if (fx= (at c2 0) 0)
@@ -972,7 +986,8 @@
          (srcs (if wrap (append base-srcs (inputs-of "interpose")) base-srcs))
          (c3 (if (fx= (at c2b 0) 0)
                (sh/exec-cmd (cons cc (append base (append wrap-flags (append srcs
-                                    (append (cons aobj (append (tc/open-native-objs dir) (list dp-o i8-o fenv-o))) (append (tc/host-link-libs) (list "-o" bin))))))) "")
+                                  (append (cons aobj (append (tc/open-native-objs dir) (list dp-o i8-o fenv-o))) (append
+                                      (tc/host-link-libs) (list "-o" bin))))))) "")
                c2b)))
     (if (fx= (at c3 0) 0)
       (cons t bin)
@@ -1058,7 +1073,8 @@
       (t (print-err (cat "[FAIL] evidence: unexpected output " out)) 1))))
 
 ;; Compile runtime C units to object files under dir with precomputed `flags` for direct linking with rt_ffi_e2e.o.
-(def- compile-rt-objs ((cc str) (flags (list str)) (srcs (list str)) (dir str) (acc (list str))) -> (? (list str)) (!io !fs-ro !exec)
+(def- compile-rt-objs ((cc str) (flags (list str)) (srcs (list str)) (dir str) (acc (list str))) -> (? (list str)) (!io
+    !fs-ro !exec)
   (if (null srcs)
     (reverse acc)
     (let* ((o (cat dir (cat "/rtlib_" (cat (sh/basename (car srcs)) ".o"))))
@@ -1073,7 +1089,8 @@
   (let* ((a (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" caps
                                "--target" tgt "--file" src "--out-obj" obj) ""))
          (l (if (fx= (at a 0) 0)
-              (sh/exec-cmd (cons cc (append (cons obj (append objs aux)) (append (tc/host-link-libs) (list "-o" bin)))) "")
+              (sh/exec-cmd (cons cc (append (cons obj (append objs aux)) (append (tc/host-link-libs) (list "-o" bin))))
+                  "")
               a)))
     (if (fx= (at l 0) 0)
       bin
@@ -1118,7 +1135,8 @@
                      (tc/skip "l2-pad: unsupported host target for Alien native object link"))))
       (let* ((flags (append (tc/prod-flags) (tc/host-isa nil)))
              (objs (compile-rt-objs cc flags (runtime-c-units) dir nil))
-             (aux (append (tc/open-native-objs dir) (list (cat dir "/adp_clang_o2.o") (cat dir "/ai8_clang_o2.o") (cat dir "/afenv_clang_o2.o")))))
+             (aux (append (tc/open-native-objs dir) (list (cat dir "/adp_clang_o2.o") (cat dir "/ai8_clang_o2.o") (cat
+                 dir "/afenv_clang_o2.o")))))
         (if (or (null objs) (fx= (len (input-of "rt-mod")) 0))
           (progn (print-err "[FAIL] runtime shared C object build failed") 1)
           (let* ((fbin (build-one-alien-bin "rt_ffi_e2e" cc tgt "ffi,io" (input-of "rt-e2e")
@@ -1131,20 +1149,21 @@
                      (let* ((rw (run-expect-marker "w2-oracles" "[PASS] w2-oracles:"
                                                    (list fbin "--w2-oracles" q4e-p q6e-p p0-p p2-p)))
                             (rn (run-expect-marker "runtime negatives" "[PASS] runtime negatives:"
-                                                   (list fbin "--runtime-negatives" btok-p btail-p novf-p govf-p bwkey-p))))
+                                  (list fbin "--runtime-negatives" btok-p btail-p novf-p govf-p bwkey-p))))
                        (if (car rw) (print (cdr rw)) nil)
                        (if (car rn) (print (cdr rn)) nil)
                        (count-failed-runs (list rw rn) 0))))
                  (f2
                    (if (equal ubin "")
                      1
-                     (let* ((samp-want (cat "[PASS] sampler oracle: " (cat (str nv) " vectors bit-exact with ref_sample.aln")))
+                     (let* ((samp-want (cat "[PASS] sampler oracle: " (cat (str nv)
+                         " vectors bit-exact with ref_sample.aln")))
                             (rs (run-expect-marker "sampler oracle" samp-want (list ubin "--sample" samp-p)))
                             (rl1 (run-expect-marker "layout1 parity"
-                                                    "[PASS] layout1 parity: 104 Q4_0 and Q8_0 rows bit-exact with layout0"
+                                  "[PASS] layout1 parity: 104 Q4_0 and Q8_0 rows bit-exact with layout0"
                                                     (list ubin "--layout1")))
                             (rl2 (run-expect-marker "l2-pad"
-                                                    "[PASS] l2-pad: Layout-2 padding rows (1..17, poisoned pad lanes) exact vs Layout-0"
+                                  "[PASS] l2-pad: Layout-2 padding rows (1..17, poisoned pad lanes) exact vs Layout-0"
                                                     (list ubin "--l2-pad")))
                             (fneg (check-unit-negatives ubin dir)))
                        (if (car rs) (print (cdr rs)) nil)
@@ -1172,7 +1191,8 @@
          (out (s/trim (at r 1))))
     (if (and (fx= (at r 0) 0) (s/starts-with out marker) (not (s/contains out "[FAIL]")))
       (cons t out)
-      (progn (print-err (cat "[FAIL] " (cat label (cat " (rc=" (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r 2))))))))
+      (progn (print-err (cat "[FAIL] " (cat label (cat " (rc=" (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r
+          2))))))))
              (cons nil "")))))
 
 ;; Run one command and verify exit 0 + `[PASS]` output; returns (ok . stdout).
@@ -1187,7 +1207,8 @@
       (let ((sig (extract-sig (cdr r))))
         (if (equal sig ref-sig)
           0
-          (progn (print-err (cat "[FAIL] " (cat label (cat ": signature mismatch (" (cat sig (cat " != " (cat ref-sig ")")))))))
+          (progn (print-err (cat "[FAIL] " (cat label (cat ": signature mismatch (" (cat sig (cat " != " (cat ref-sig
+              ")")))))))
                  1))))))
 
 ;; Extract the 16-hex `hash=...` field from an E2E signature string.
@@ -1197,7 +1218,8 @@
     ""))
 
 ;; Verify multi-chunk GQA (qpk=5, heads=10, kv_heads=2, vis=68..71 across 2 tiles) for BOTH F16 and Q8_0 KV
-;; bit-exact against the pure Alien reference and across x86-64 (t=1/2/4, gcc, UBSan). Returns (fails . (sig-f16 . sig-q8)).
+;; bit-exact against the pure Alien reference and across x86-64 (t=1/2/4, gcc, UBSan). Returns (fails . (sig-f16 .
+;; sig-q8)).
 (def- run-gqa5-native ((bin str) (ubin str) (gcc-bin str) (g5f-p str) (g5q-p str) (ref-f16 str) (ref-q8 str))
   -> (pair i64 (pair str str)) (!io !exec)
   (let* ((rf (run-expect-pass "e2e gqa5 f16 t=1" (list bin "--e2e" g5f-p "1" "0" "path")))
@@ -1208,10 +1230,12 @@
          (hq (extract-hash-hex sq))
          (f-ref (fx+ (if (and (car rf) (equal hf ref-f16))
                        0
-                       (progn (print-err (cat "[FAIL] gqa5 F16 KV logits hash " (cat hf (cat " != pure Alien ref " ref-f16)))) 1))
+                       (progn (print-err (cat "[FAIL] gqa5 F16 KV logits hash " (cat hf (cat " != pure Alien ref "
+                           ref-f16)))) 1))
                      (if (and (car rq) (equal hq ref-q8))
                        0
-                       (progn (print-err (cat "[FAIL] gqa5 Q8_0 KV logits hash " (cat hq (cat " != pure Alien ref " ref-q8)))) 1))))
+                       (progn (print-err (cat "[FAIL] gqa5 Q8_0 KV logits hash " (cat hq (cat " != pure Alien ref "
+                           ref-q8)))) 1))))
          (f-mt (fx+ (fx+ (check-e2e-sig "gqa5 f16 t=2" (list bin "--e2e" g5f-p "2" "0" "path") sf)
                          (check-e2e-sig "gqa5 f16 t=4" (list bin "--e2e" g5f-p "4" "0" "path") sf))
                     (fx+ (check-e2e-sig "gqa5 q8 t=2" (list bin "--e2e" g5q-p "2" "0" "path") sq)
@@ -1224,7 +1248,8 @@
                       (check-e2e-sig "gqa5 q8 gcc-O2" (list gcc-bin "--e2e" g5q-p "4" "0" "path") sq))))
          (tot (fx+ f-ref (fx+ f-mt (fx+ f-ub f-gc)))))
     (if (fx= tot 0)
-      (print (cat "[PASS] gqa5 (qpk=5, vis=68..71) pure-Alien ref + MT parity: F16=" (cat hf (cat " Q8_0=" (cat hq " (t=1/2/4, clang/gcc/UBSan)")))))
+      (print (cat "[PASS] gqa5 (qpk=5, vis=68..71) pure-Alien ref + MT parity: F16=" (cat hf (cat " Q8_0=" (cat hq
+          " (t=1/2/4, clang/gcc/UBSan)")))))
       nil)
     (cons tot (cons sf sq))))
 
@@ -1238,19 +1263,23 @@
       ((null lld) (tc/skip "runtime AArch64 E2E parity: ld.lld not found (set LLD)"))
       ((null qemu) (tc/skip "runtime AArch64 E2E parity: qemu-aarch64 not found"))
       (t
-       (let* ((tgt (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-nostdlibinc" "-fno-stack-protector" "-O2"))
+       (let* ((tgt (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-nostdlibinc"
+           "-fno-stack-protector" "-O2"))
               (fenv (cat dir "/a64_rt_fenv.o"))
               (dp (cat dir "/a64_rt_dp.o"))
               (i8 (cat dir "/a64_rt_i8.o"))
               (bin (cat dir "/a64_rt_test"))
-              (c1 (sh/exec-cmd (cons cl (append (tc/prod-flags) (append tgt (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv)))) ""))
+              (c1 (sh/exec-cmd (cons cl (append (tc/prod-flags) (append tgt (list "-frounding-math" "-c"
+                  "ext/ml_mobile/ampk_fenv.c" "-o" fenv)))) ""))
               (c2 (if (fx= (at c1 0) 0)
-                    (sh/exec-cmd (cons cl (append (tc/prod-flags) (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod"
+                    (sh/exec-cmd (cons cl (append (tc/prod-flags) (list "--target=aarch64-linux-gnu"
+                        "-march=armv8.2-a+dotprod"
                                                   "-ffreestanding" "-nostdlibinc" "-fno-stack-protector" "-O2"
                                                   "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))) "")
                     c1))
               (c2b (if (fx= (at c2 0) 0)
-                     (sh/exec-cmd (cons cl (append (tc/prod-flags) (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod+i8mm"
+                     (sh/exec-cmd (cons cl (append (tc/prod-flags) (list "--target=aarch64-linux-gnu"
+                         "-march=armv8.2-a+dotprod+i8mm"
                                                    "-ffreestanding" "-nostdlibinc" "-fno-stack-protector" "-O2"
                                                    "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))) "")
                      c2))
@@ -1266,43 +1295,60 @@
                      (tc/build-metal-native-obj (input-of "metal-native") "aarch64-linux" mobj)
                      c2c))
               (c2e (if (fx= (at c2d 0) 0) (tc/build-metal-e3-obj "aarch64-linux" m3obj) c2d))
-              (c3 (if (fx= (at c2e 0) 0)
-                    (sh/exec-cmd (cons cl (append (tc/prod-flags)
-                                                  (append tgt (list "-DAMPK_A64_BRIDGE_RUNTIME" "-nostdlib" "-static"
-                                                                    (cat "--ld-path=" lld))
-                                                          (append (a64-c-units)
-                                                                  (list (input-of "a64-bridge") (input-of "nolibc")
-                                                                        alno mobj m3obj
-                                                                        (tc/view-obj "aarch64-linux" dir)
-                                                                        (tc/layout-obj (input-of "open-native")
-                                                                                       "aarch64-linux" dir)
-                                                                        dp i8 fenv "-o" bin))))) "")
-                    c2e)))
+              (e10d (cat dir "/rt_e10a")) (_em (sh/mkdir-p e10d))
+              (e10r (if (fx= (at c2e 0) 0) (tc/build-e10-leaves "aarch64-none" "all" e10d) (cons c2e nil)))
+              (c3 (if (fx= (at (car e10r) 0) 0)
+                    (let ((tail (append (cdr e10r)
+                                        (list (input-of "a64-bridge") (input-of "nolibc")
+                                              alno mobj m3obj (tc/view-obj "aarch64-linux" dir)
+                                              (tc/layout-obj (input-of "open-native") "aarch64-linux" dir)
+                                              dp i8 fenv "-o" bin))))
+                      (sh/exec-cmd (cons cl (append (tc/prod-flags)
+                                                    (append tgt (list "-DAMPK_A64_BRIDGE_RUNTIME"
+                                                                      "-nostdlib" "-static" (cat "--ld-path=" lld))
+                                                            (append (a64-c-units) tail)))) ""))
+                    (car e10r))))
          (if (not (fx= (at c3 0) 0))
            (progn (print-err (cat "[FAIL] runtime AArch64 build: " (at c3 2))) 1)
            (let* ((fg (if (car (run-expect-pass "a64 guards" (list qemu "-cpu" "max" bin "--check-guards"))) 0 1))
                   (f1 (fx+ fg
-                           (fx+ (fx+ (check-e2e-sig "a64 llama scalar" (list qemu "-cpu" "max" bin llama-p "scalar") ref-a)
+                           (fx+ (fx+ (check-e2e-sig "a64 llama scalar" (list qemu "-cpu" "max" bin llama-p "scalar")
+                               ref-a)
                                      (check-e2e-sig "a64 llama neon" (list qemu "-cpu" "max" bin llama-p "neon") ref-a))
-                                (fx+ (check-e2e-sig "a64 llama dotprod" (list qemu "-cpu" "max" bin llama-p "dotprod") ref-a)
-                                     (fx+ (check-e2e-sig "a64 llama-l2 i8mm" (list qemu "-cpu" "max" bin llama2-p "i8mm") ref-a)
-                                          (fx+ (check-e2e-sig "a64 q8kv scalar" (list qemu "-cpu" "max" bin q8kv-p "scalar") ref-b)
-                                               (fx+ (check-e2e-sig "a64 q8kv dotprod" (list qemu "-cpu" "max" bin q8kv-p "dotprod") ref-b)
-                                                    (fx+ (check-e2e-sig "a64 kquant-l3 neon" (list qemu "-cpu" "max" bin kq3-p "neon") ref-k)
-                                                         (check-e2e-sig "a64 kquant-l3 i8mm" (list qemu "-cpu" "max" bin kq3-p "i8mm") ref-k)))))))))
-                  (f2 (fx+ (fx+ (check-e2e-sig "a64 gqa5 f16 scalar" (list qemu "-cpu" "max" bin g5f-p "scalar") ref-g5f)
+                                (fx+ (check-e2e-sig "a64 llama dotprod" (list qemu "-cpu" "max" bin llama-p "dotprod")
+                                    ref-a)
+                                  (fx+ (check-e2e-sig "a64 llama-l2 i8mm" (list qemu "-cpu" "max" bin llama2-p "i8mm")
+                                      ref-a)
+                                  (fx+ (check-e2e-sig "a64 q8kv scalar" (list qemu "-cpu" "max" bin q8kv-p "scalar")
+                                      ref-b)
+                                  (fx+ (check-e2e-sig "a64 q8kv dotprod" (list qemu "-cpu" "max" bin q8kv-p "dotprod")
+                                      ref-b)
+                                  (fx+ (check-e2e-sig "a64 kquant-l3 neon" (list qemu "-cpu" "max" bin kq3-p "neon")
+                                      ref-k)
+                                  (check-e2e-sig "a64 kquant-l3 i8mm" (list qemu "-cpu" "max" bin kq3-p "i8mm")
+                                      ref-k)))))))))
+                  (f2 (fx+ (fx+ (check-e2e-sig "a64 gqa5 f16 scalar" (list qemu "-cpu" "max" bin g5f-p "scalar")
+                      ref-g5f)
                                 (check-e2e-sig "a64 gqa5 f16 neon" (list qemu "-cpu" "max" bin g5f-p "neon") ref-g5f))
-                           (fx+ (check-e2e-sig "a64 gqa5 f16 dotprod" (list qemu "-cpu" "max" bin g5f-p "dotprod") ref-g5f)
-                                (fx+ (check-e2e-sig "a64 gqa5 q8 scalar" (list qemu "-cpu" "max" bin g5q-p "scalar") ref-g5q)
-                                     (fx+ (check-e2e-sig "a64 gqa5 q8 neon" (list qemu "-cpu" "max" bin g5q-p "neon") ref-g5q)
-                                          (fx+ (check-e2e-sig "a64 gqa5 q8 dotprod" (list qemu "-cpu" "max" bin g5q-p "dotprod") ref-g5q)
-                                               (check-e2e-sig "a64 gqa5 q8 i8mm" (list qemu "-cpu" "max" bin g5q-p "i8mm") ref-g5q)))))))
+                           (fx+ (check-e2e-sig "a64 gqa5 f16 dotprod" (list qemu "-cpu" "max" bin g5f-p "dotprod")
+                               ref-g5f)
+                                (fx+ (check-e2e-sig "a64 gqa5 q8 scalar" (list qemu "-cpu" "max" bin g5q-p "scalar")
+                                    ref-g5q)
+                                  (fx+ (check-e2e-sig "a64 gqa5 q8 neon" (list qemu "-cpu" "max" bin g5q-p "neon")
+                                      ref-g5q)
+                                  (fx+ (check-e2e-sig "a64 gqa5 q8 dotprod" (list qemu "-cpu" "max" bin g5q-p "dotprod")
+                                      ref-g5q)
+                                  (check-e2e-sig "a64 gqa5 q8 i8mm" (list qemu "-cpu" "max" bin g5q-p "i8mm")
+                                      ref-g5q)))))))
                   (rm (run-expect-marker "a64 merges" "[PASS] a64-merges"
                                          (list qemu "-cpu" "max" bin "--check-merges" merge-p)))
                   (_pm (if (car rm) (print (cdr rm)) nil))
                   (f (fx+ (fx+ f1 f2) (if (car rm) 0 1))))
              (if (fx= f 0)
-               (print "[PASS] runtime AArch64 E2E parity: scalar, neon, dotprod and i8mm match x86-64 bit for bit on Llama L1/L2 (smmla prefill + sdot decode), Q8_0 KV, Q4_K/Q6_K L3, and GQA5 (qpk=5) F16/Q8_0 models")
+               (print
+                   (cat "[PASS] runtime AArch64 E2E parity: scalar, neon, dotprod and i8mm match"
+                        " x86-64 bit for bit on Llama L1/L2 (smmla prefill + sdot decode), Q8_0"
+                        " KV, Q4_K/Q6_K L3, and GQA5 (qpk=5) F16/Q8_0 models"))
                nil)
              f)))))))
 
@@ -1311,12 +1357,16 @@
   (let ((sr (sh/sys-which "systemd-run")))
     (if (null sr)
       (tc/skip "Linux cgroup v2 constrained scope: systemd-run not found")
-      (let ((probe (sh/exec-cmd (list sr "--user" "--scope" "-p" "MemoryMax=64M" "-p" "MemorySwapMax=0" "/bin/true") "")))
+      (let ((probe (sh/exec-cmd (list sr "--user" "--scope" "-p" "MemoryMax=64M" "-p" "MemorySwapMax=0" "/bin/true")
+          "")))
         (if (not (fx= (at probe 0) 0))
-          (tc/skip "Linux cgroup v2 constrained scope: unprivileged systemd-run --user --scope unavailable on this host")
+          (tc/skip
+              "Linux cgroup v2 constrained scope: unprivileged systemd-run --user --scope unavailable on this host")
           (let ((r (run-expect-pass "cgroup v2 scope"
-                                    (list sr "--user" "--scope" "-p" "MemoryMax=64M" "-p" "MemorySwapMax=0" bin "--evidence" pkg))))
-            (if (car r) (progn (print (cat "[PASS] Linux cgroup v2 constrained scope (MemoryMax=64M, MemorySwapMax=0): " (cdr r))) 0) 1)))))))
+                                  (list sr "--user" "--scope" "-p" "MemoryMax=64M" "-p" "MemorySwapMax=0" bin
+                                      "--evidence" pkg))))
+            (if (car r) (progn (print (cat "[PASS] Linux cgroup v2 constrained scope (MemoryMax=64M, MemorySwapMax=0): "
+                (cdr r))) 0) 1)))))))
 
 ;; Emit all synthetic runtime fixture packages and sampler vectors into dir; returns (ok . n-vectors).
 (def- emit-runtime-fixtures ((dir str)) -> (pair bool i64) (!io !fs !fs-ro)
@@ -1434,6 +1484,156 @@
         fo)
       1)))
 
+;; Build all host variants and compare their outputs on the validated fixture set.
+(def- run-runtime-checks ((dir str) (nv i64) (full bool)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((is-linux (equal (car (tc/host-os-arch)) "Linux"))
+         (llama-p (cat dir "/synth_llama.ampk")) (llama2-p (cat dir "/synth_llama_l2.ampk"))
+         (q8kv-p (cat dir "/synth_q8kv.ampk")) (kq0-p (cat dir "/synth_kquant_l0.ampk"))
+         (kq3-p (cat dir "/synth_kquant_l3.ampk")) (q4e-p (cat dir "/oracle_q4k_emb.ampk"))
+         (q6e-p (cat dir "/oracle_q6k_emb.ampk")) (p0-p (cat dir "/pad261_l0.ampk"))
+         (p2-p (cat dir "/pad261_l2.ampk")) (nan-p (cat dir "/synth_nan.ampk"))
+         (merge-p (cat dir "/synth_merges.ampk")) (btok-p (cat dir "/bad_tok.ampk"))
+         (btail-p (cat dir "/bad_tail.ampk")) (bwkey-p (cat dir "/bad_tail_wkey.ampk"))
+         (novf-p (cat dir "/norm_ovf.ampk")) (govf-p (cat dir "/gelu_ovf.ampk"))
+         (samp-p (cat dir "/sampler_vectors.txt"))
+         (tgt (tc/host-alien-target))
+         (cl-opt (or (sh/sys-which "clang") (sh/sys-which "cc")))
+         (gcc-opt (sh/sys-which "gcc"))
+         (cl (if (null cl-opt) "" cl-opt))
+         (ub-extra (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined"))
+         (op-r (if (or (equal cl "") (equal tgt "")) (vec 0 "" "")
+                 (tc/build-open-native-pair (input-of "open-native") (input-of "metal-native") tgt dir)))
+         (op-ok (fx= (at op-r 0) 0))
+         (_op-e (if op-ok nil (print-err (cat "[FAIL] open_native_{fits,proc}.o build: " (at op-r 2)))))
+         (aobj (if (or (equal cl "") (equal tgt "") (not op-ok)) ""
+                 (compile-alien-obj "rt_runtime_alien" "ffi,io,fs-ro,actors" (input-of "rt-al") (cat dir
+                     "/rt_runtime_alien.o") tgt)))
+         (sobj (if (or (equal cl "") (equal tgt "") (not op-ok)) ""
+                 (compile-alien-obj "rt_runtime_state" "ffi,io,fs" (input-of "rt-st") (cat dir
+                     "/rt_runtime_state.o") tgt)))
+         (hobj (if (or (not is-linux) (equal cl "") (equal tgt "") (not op-ok)) ""
+                 (compile-alien-obj "rt_hot_alloc" "ffi,io,fs-ro" (input-of "rt-hot") (cat dir "/rt_hot_alloc.o")
+                     tgt)))
+         (pa-srcs (inputs-of "harness"))
+         (ba-cl (if (equal aobj "") (cons nil "") (build-alien-rt-harness cl "-O2" nil nil nil aobj dir
+             "clang_o2")))
+         (ba-ub (if (equal aobj "") (cons nil "") (build-alien-rt-harness cl "-O2" ub-extra nil nil aobj dir
+             "clang_ubsan")))
+         (ba-gcc (if (or (null gcc-opt) (equal aobj "")) (cons nil "") (build-alien-rt-harness gcc-opt "-O2" nil
+             nil nil aobj dir "gcc_o2")))
+         (bs-cl (if (equal sobj "") (cons nil "") (build-alien-rt-harness cl "-O2" nil pa-srcs nil sobj dir
+             "st_clang_o2")))
+         (bs-ub (if (equal sobj "") (cons nil "") (build-alien-rt-harness cl "-O2" ub-extra pa-srcs nil sobj dir
+             "st_clang_ubsan")))
+         (bh-cl (if (equal hobj "") (cons nil "") (build-alien-rt-harness cl "-O2" nil nil t hobj dir
+             "hot_clang_o2"))))
+    (if (or (equal cl "")
+            (and (not (equal tgt ""))
+                 (or (not (car ba-cl)) (not (car ba-ub)) (not (car bs-cl)) (not (car bs-ub))
+                     (and is-linux (not (car bh-cl))))))
+      1
+      (let* ((abin (cdr ba-cl)) (aubin (cdr ba-ub))
+             (sbin (cdr bs-cl)) (subin (cdr bs-ub)) (hbin (cdr bh-cl))
+             (has-al (not (equal abin "")))
+             (has-hot (and is-linux (not (equal hbin ""))))
+             (fw2 (run-rt-ffi-checks cl dir nv q4e-p q6e-p p0-p p2-p btok-p btail-p novf-p govf-p bwkey-p samp-p))
+             (r-st (if has-al (run-expect-marker "state machine" "[PASS] state machine:" (list sbin "--state"
+                 llama-p nan-p)) (cons t "")))
+             (r-st-ub (if has-al (run-expect-marker "state machine ubsan" "[PASS] state machine:" (list subin
+                 "--state" llama-p nan-p)) (cons t "")))
+             (f-tail (fx+ (check-tail-mirror btail-p bwkey-p) (check-sampler-hostile)))
+             (r-adm (if has-al (run-expect-marker "admission" "[PASS] admission:" (list sbin "--admission"
+                 llama-p)) (cons t "")))
+             (r-adm-ub (if has-al (run-expect-marker "admission ubsan" "[PASS] admission:" (list subin
+                 "--admission" llama-p)) (cons t "")))
+             (r-hot (if has-hot (run-expect-marker "hot-alloc" "[PASS] hot-interval zero-alloc:" (list hbin
+                 "--hot-alloc" llama-p)) (cons t "")))
+             (f-hot-skip (cond
+                           (has-hot 0)
+                           ((not is-linux) (tc/skip
+                               "hot-interval zero-alloc: GNU ld --wrap not available on this OS"))
+                           (t (tc/skip
+                               "hot-interval zero-alloc: unsupported host target for Alien native object link"))))
+             (f-al-skip (if has-al 0 (tc/skip
+                 (cat "state machine, admission, pool-audit, runtime E2E, opt-level, gqa5,"
+                      " AArch64, evidence, cgroup & negatives: unsupported host target for Alien"
+                      " native object link"))))
+             (rt-hdr (read-file "ext/ml_mobile/ampk_rt_internal.h"))
+             (fmt-hdr (read-file "ext/ml_mobile/ampk_format.h"))
+             (f-touch (fx+ (tc/check-header-constants "runtime stack touch" rt-hdr
+                                                      (list (cons "AMPK_STACK_TOUCH_BYTES" 16384)
+                                                            (cons "AMPK_MIN_WORKER_STACK" 65536)) nil)
+                           (fx+ (tc/check-header-constants "runtime prefix" fmt-hdr
+                                                           (list (cons "AMPK_PREFIX_BYTES" 1152)) nil)
+                             (if (s/contains (cat "\n" rt-hdr)
+                                 "\n#define AMPK_MARGIN_FLOOR (32ull * 1024ull * 1024ull)\n")
+                                  0
+                             (progn (print-err "[FAIL] AMPK_MARGIN_FLOOR != 32 MiB in ampk_rt_internal.h") 1)))))
+             (f-ev (if has-al (run-evidence-check abin llama-p) 0))
+             (f-aneg (if has-al
+                       (fx+ (check-alien-rt-negatives abin llama-p dir)
+                            (check-state-hot-negatives sbin hbin llama-p dir))
+                       0))
+             (r-pa (if has-al (run-expect-marker "pool-audit" "[PASS] pool-audit:" (list sbin "--pool-audit"))
+                 (cons t "")))
+             (r-pa-ub (if has-al (run-expect-marker "pool-audit ubsan" "[PASS] pool-audit:" (list subin
+                 "--pool-audit")) (cons t "")))
+             (_p3 (if (and has-al (car r-st)) (print (cdr r-st)) nil))
+             (_p4 (if (and has-al (car r-adm)) (print (cdr r-adm)) nil))
+             (_p5 (if (and has-hot (car r-hot)) (print (cdr r-hot)) nil))
+             (_p6b (if (and has-al (car r-pa)) (print (cdr r-pa)) nil))
+             (r-ea (if has-al (run-expect-pass "e2e llama ref" (list abin "--e2e" llama-p "1" "0" "path")) (cons t
+                 "")))
+             (r-eb (if has-al (run-expect-pass "e2e q8kv ref" (list abin "--e2e" q8kv-p "1" "0" "path")) (cons t
+                 "")))
+             (r-ek (if has-al (run-expect-pass "e2e kquant l0 ref" (list abin "--e2e" kq0-p "1" "0" "path")) (cons
+                 t "")))
+             (sig-a (if (car r-ea) (extract-sig (cdr r-ea)) ""))
+             (sig-b (if (car r-eb) (extract-sig (cdr r-eb)) ""))
+             (sig-k (if (car r-ek) (extract-sig (cdr r-ek)) ""))
+             (f-gcc-skip (if (null gcc-opt) (tc/skip "runtime GCC-O2 parity: gcc not found") 0))
+             (fe (if has-al
+                   (run-e2e-parity-matrix abin aubin (if (car ba-gcc) (cdr ba-gcc) "") (not (null gcc-opt))
+                                          llama-p llama2-p q8kv-p kq3-p sig-a sig-b sig-k)
+                   0))
+             (_pe (if (and has-al (car r-ea) (car r-eb) (fx= fe 0))
+                    (print (cat "[PASS] runtime E2E bit-exact parity: Llama (" (cat sig-a (cat ") and Q8_0 KV ("
+                        (cat sig-b
+                        (cat ") identical across logits + KV, threads 1/2/4/8, COPY/MAP,"
+                             " path/fd/forward-reader, prefill/append/reset, clang/gcc and trapping"
+                             " UBSan"))))))
+                    nil))
+             (fopt (if (and full has-al) (run-opt-level-parity cl aobj dir llama-p sig-a) 0))
+             (g5-refs (s/split-lines (read-file (cat dir "/gqa5_ref.txt"))))
+             (g5f-p (cat dir "/synth_gqa5_f16.ampk"))
+             (g5q-p (cat dir "/synth_gqa5_q8.ampk"))
+             (rg5 (if has-al
+                    (run-gqa5-native abin aubin (if (car ba-gcc) (cdr ba-gcc) "") g5f-p g5q-p (car g5-refs) (cadr
+                        g5-refs))
+                    (cons 0 (cons "" ""))))
+             (fa64 (if has-al
+                     (run-a64-e2e llama-p llama2-p q8kv-p kq3-p g5f-p g5q-p merge-p
+                                  sig-a sig-b sig-k (car (cdr rg5)) (cdr (cdr rg5)) dir)
+                     0))
+             (fcg (if has-al (run-cgroup-evidence abin llama-p) 0))
+             (base-fails
+               (fx+ (fx+ (car rg5) (fx+ f-aneg (fx+ f-touch (tc/fails-of f-ev))))
+                    (count-failed-runs
+                      (list r-st r-st-ub r-adm r-adm-ub r-hot r-pa r-pa-ub r-ea r-eb r-ek) 0)))
+             (tot-f (fx+ (fx+ base-fails f-tail)
+                         (fx+ (tc/fails-of fw2) (fx+ fe (fx+ fopt (fx+ (tc/fails-of fa64) (tc/fails-of fcg)))))))
+             (tot-s (fx+ (fx+ (tc/skips-of fw2) (fx+ (tc/skips-of f-al-skip) (tc/skips-of f-ev)))
+                         (fx+ (tc/skips-of f-hot-skip)
+                              (fx+ (tc/skips-of f-gcc-skip) (fx+ (tc/skips-of fa64) (tc/skips-of fcg)))))))
+        (if (fx= tot-f 0)
+          (if (fx> tot-s 0)
+            (progn (print (cat "[PASS-WITH-SKIPS] runtime: all executed checks passed (" (cat (str nv) (cat
+                " sampler vectors, synthetic E2E, state, admission, zero-alloc, stack; " (cat (str tot-s)
+                " skipped checks above are NOT verified)"))))) 0)
+            (progn (print (cat "[PASS] runtime: all checks passed (" (cat (str nv)
+                " sampler vectors, synthetic E2E, state, admission, zero-alloc, stack, AArch64 parity)"))) 0))
+          (progn (print-err (cat "[FAIL] runtime: " (cat (str tot-f) " check(s) failed"))) 1))))))
+
 ;; Main test suite runner (supports `--emit DIR` for tests/tooling/run_sanitizers_test.aln).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
@@ -1442,135 +1642,10 @@
          (dir (if (and (pairp args) (s/starts-with (car args) "--")) (cadr args) (car args)))
          (_mk (sh/mkdir-p dir))
          (em (emit-runtime-fixtures dir))
-         (nv (cdr em))
-         (llama-p (cat dir "/synth_llama.ampk"))
-         (llama2-p (cat dir "/synth_llama_l2.ampk"))
-         (q8kv-p (cat dir "/synth_q8kv.ampk"))
-         (kq0-p (cat dir "/synth_kquant_l0.ampk"))
-         (kq3-p (cat dir "/synth_kquant_l3.ampk"))
-         (q4e-p (cat dir "/oracle_q4k_emb.ampk"))
-         (q6e-p (cat dir "/oracle_q6k_emb.ampk"))
-         (p0-p (cat dir "/pad261_l0.ampk"))
-         (p2-p (cat dir "/pad261_l2.ampk"))
-         (nan-p (cat dir "/synth_nan.ampk"))
-         (merge-p (cat dir "/synth_merges.ampk"))
-         (btok-p (cat dir "/bad_tok.ampk"))
-         (btail-p (cat dir "/bad_tail.ampk"))
-         (bwkey-p (cat dir "/bad_tail_wkey.ampk"))
-         (novf-p (cat dir "/norm_ovf.ampk"))
-         (govf-p (cat dir "/gelu_ovf.ampk"))
-         (samp-p (cat dir "/sampler_vectors.txt")))
+         (nv (cdr em)))
     (cond
       ((not (car em))
        (print-err "[FAIL] runtime fixtures: synthetic packages did not pass Alien container + plan-full checks") 1)
       (emit-only
        (print (cat "[PASS] runtime fixtures written (" (cat (str nv) " sampler vectors + 3 synthetic packages)"))) 0)
-      (t
-       (let* ((is-linux (equal (car (tc/host-os-arch)) "Linux"))
-              (tgt (tc/host-alien-target))
-              (cl-opt (or (sh/sys-which "clang") (sh/sys-which "cc")))
-              (gcc-opt (sh/sys-which "gcc"))
-              (cl (if (null cl-opt) "" cl-opt))
-              (ub-extra (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined"))
-              (op-r (if (or (equal cl "") (equal tgt "")) (vec 0 "" "")
-                      (tc/build-open-native-pair (input-of "open-native") (input-of "metal-native") tgt dir)))
-              (op-ok (fx= (at op-r 0) 0))
-              (_op-e (if op-ok nil (print-err (cat "[FAIL] open_native_{fits,proc}.o build: " (at op-r 2)))))
-              (aobj (if (or (equal cl "") (equal tgt "") (not op-ok)) ""
-                      (compile-alien-obj "rt_runtime_alien" "ffi,io,fs-ro,actors" (input-of "rt-al") (cat dir "/rt_runtime_alien.o") tgt)))
-              (sobj (if (or (equal cl "") (equal tgt "") (not op-ok)) ""
-                      (compile-alien-obj "rt_runtime_state" "ffi,io,fs" (input-of "rt-st") (cat dir "/rt_runtime_state.o") tgt)))
-              (hobj (if (or (not is-linux) (equal cl "") (equal tgt "") (not op-ok)) ""
-                      (compile-alien-obj "rt_hot_alloc" "ffi,io,fs-ro" (input-of "rt-hot") (cat dir "/rt_hot_alloc.o") tgt)))
-              (pa-srcs (inputs-of "harness"))
-              (ba-cl (if (equal aobj "") (cons nil "") (build-alien-rt-harness cl "-O2" nil nil nil aobj dir "clang_o2")))
-              (ba-ub (if (equal aobj "") (cons nil "") (build-alien-rt-harness cl "-O2" ub-extra nil nil aobj dir "clang_ubsan")))
-              (ba-gcc (if (or (null gcc-opt) (equal aobj "")) (cons nil "") (build-alien-rt-harness gcc-opt "-O2" nil nil nil aobj dir "gcc_o2")))
-              (bs-cl (if (equal sobj "") (cons nil "") (build-alien-rt-harness cl "-O2" nil pa-srcs nil sobj dir "st_clang_o2")))
-              (bs-ub (if (equal sobj "") (cons nil "") (build-alien-rt-harness cl "-O2" ub-extra pa-srcs nil sobj dir "st_clang_ubsan")))
-              (bh-cl (if (equal hobj "") (cons nil "") (build-alien-rt-harness cl "-O2" nil nil t hobj dir "hot_clang_o2"))))
-         (if (or (equal cl "")
-                 (and (not (equal tgt ""))
-                      (or (not (car ba-cl)) (not (car ba-ub)) (not (car bs-cl)) (not (car bs-ub))
-                          (and is-linux (not (car bh-cl))))))
-           1
-           (let* ((abin (cdr ba-cl))
-                  (aubin (cdr ba-ub))
-                  (sbin (cdr bs-cl))
-                  (subin (cdr bs-ub))
-                  (hbin (cdr bh-cl))
-                  (has-al (not (equal abin "")))
-                  (has-hot (and is-linux (not (equal hbin ""))))
-                  (fw2 (run-rt-ffi-checks cl dir nv q4e-p q6e-p p0-p p2-p btok-p btail-p novf-p govf-p bwkey-p samp-p))
-                  (r-st (if has-al (run-expect-marker "state machine" "[PASS] state machine:" (list sbin "--state" llama-p nan-p)) (cons t "")))
-                  (r-st-ub (if has-al (run-expect-marker "state machine ubsan" "[PASS] state machine:" (list subin "--state" llama-p nan-p)) (cons t "")))
-                  (f-tail (fx+ (check-tail-mirror btail-p bwkey-p) (check-sampler-hostile)))
-                  (r-adm (if has-al (run-expect-marker "admission" "[PASS] admission:" (list sbin "--admission" llama-p)) (cons t "")))
-                  (r-adm-ub (if has-al (run-expect-marker "admission ubsan" "[PASS] admission:" (list subin "--admission" llama-p)) (cons t "")))
-                  (r-hot (if has-hot (run-expect-marker "hot-alloc" "[PASS] hot-interval zero-alloc:" (list hbin "--hot-alloc" llama-p)) (cons t "")))
-                  (f-hot-skip (cond
-                                (has-hot 0)
-                                ((not is-linux) (tc/skip "hot-interval zero-alloc: GNU ld --wrap not available on this OS"))
-                                (t (tc/skip "hot-interval zero-alloc: unsupported host target for Alien native object link"))))
-                  (f-al-skip (if has-al 0 (tc/skip "state machine, admission, pool-audit, runtime E2E, opt-level, gqa5, AArch64, evidence, cgroup & negatives: unsupported host target for Alien native object link")))
-                  (rt-hdr (read-file "ext/ml_mobile/ampk_rt_internal.h"))
-                  (fmt-hdr (read-file "ext/ml_mobile/ampk_format.h"))
-                  (f-touch (fx+ (tc/check-header-constants "runtime stack touch" rt-hdr
-                                                           (list (cons "AMPK_STACK_TOUCH_BYTES" 16384)
-                                                                 (cons "AMPK_MIN_WORKER_STACK" 65536)) nil)
-                                (fx+ (tc/check-header-constants "runtime prefix" fmt-hdr
-                                                                (list (cons "AMPK_PREFIX_BYTES" 1152)) nil)
-                                     (if (s/contains (cat "\n" rt-hdr) "\n#define AMPK_MARGIN_FLOOR (32ull * 1024ull * 1024ull)\n")
-                                       0
-                                       (progn (print-err "[FAIL] AMPK_MARGIN_FLOOR != 32 MiB in ampk_rt_internal.h") 1)))))
-                  (f-ev (if has-al (run-evidence-check abin llama-p) 0))
-                  (f-aneg (if has-al
-                            (fx+ (check-alien-rt-negatives abin llama-p dir)
-                                 (check-state-hot-negatives sbin hbin llama-p dir))
-                            0))
-                  (r-pa (if has-al (run-expect-marker "pool-audit" "[PASS] pool-audit:" (list sbin "--pool-audit")) (cons t "")))
-                  (r-pa-ub (if has-al (run-expect-marker "pool-audit ubsan" "[PASS] pool-audit:" (list subin "--pool-audit")) (cons t "")))
-                  (_p3 (if (and has-al (car r-st)) (print (cdr r-st)) nil))
-                  (_p4 (if (and has-al (car r-adm)) (print (cdr r-adm)) nil))
-                  (_p5 (if (and has-hot (car r-hot)) (print (cdr r-hot)) nil))
-                  (_p6b (if (and has-al (car r-pa)) (print (cdr r-pa)) nil))
-                  (r-ea (if has-al (run-expect-pass "e2e llama ref" (list abin "--e2e" llama-p "1" "0" "path")) (cons t "")))
-                  (r-eb (if has-al (run-expect-pass "e2e q8kv ref" (list abin "--e2e" q8kv-p "1" "0" "path")) (cons t "")))
-                  (r-ek (if has-al (run-expect-pass "e2e kquant l0 ref" (list abin "--e2e" kq0-p "1" "0" "path")) (cons t "")))
-                  (sig-a (if (car r-ea) (extract-sig (cdr r-ea)) ""))
-                  (sig-b (if (car r-eb) (extract-sig (cdr r-eb)) ""))
-                  (sig-k (if (car r-ek) (extract-sig (cdr r-ek)) ""))
-                  (f-gcc-skip (if (null gcc-opt) (tc/skip "runtime GCC-O2 parity: gcc not found") 0))
-                  (fe (if has-al
-                        (run-e2e-parity-matrix abin aubin (if (car ba-gcc) (cdr ba-gcc) "") (not (null gcc-opt))
-                                               llama-p llama2-p q8kv-p kq3-p sig-a sig-b sig-k)
-                        0))
-                  (_pe (if (and has-al (car r-ea) (car r-eb) (fx= fe 0))
-                         (print (cat "[PASS] runtime E2E bit-exact parity: Llama (" (cat sig-a (cat ") and Q8_0 KV (" (cat sig-b ") identical across logits + KV, threads 1/2/4/8, COPY/MAP, path/fd/forward-reader, prefill/append/reset, clang/gcc and trapping UBSan")))))
-                         nil))
-                  (fopt (if (and full has-al) (run-opt-level-parity cl aobj dir llama-p sig-a) 0))
-                  (g5-refs (s/split-lines (read-file (cat dir "/gqa5_ref.txt"))))
-                  (g5f-p (cat dir "/synth_gqa5_f16.ampk"))
-                  (g5q-p (cat dir "/synth_gqa5_q8.ampk"))
-                  (rg5 (if has-al
-                         (run-gqa5-native abin aubin (if (car ba-gcc) (cdr ba-gcc) "") g5f-p g5q-p (car g5-refs) (cadr g5-refs))
-                         (cons 0 (cons "" ""))))
-                  (fa64 (if has-al
-                          (run-a64-e2e llama-p llama2-p q8kv-p kq3-p g5f-p g5q-p merge-p
-                                       sig-a sig-b sig-k (car (cdr rg5)) (cdr (cdr rg5)) dir)
-                          0))
-                  (fcg (if has-al (run-cgroup-evidence abin llama-p) 0))
-                  (base-fails
-                    (fx+ (fx+ (car rg5) (fx+ f-aneg (fx+ f-touch (tc/fails-of f-ev))))
-                         (count-failed-runs
-                           (list r-st r-st-ub r-adm r-adm-ub r-hot r-pa r-pa-ub r-ea r-eb r-ek) 0)))
-                  (tot-f (fx+ (fx+ base-fails f-tail)
-                              (fx+ (tc/fails-of fw2) (fx+ fe (fx+ fopt (fx+ (tc/fails-of fa64) (tc/fails-of fcg)))))))
-                  (tot-s (fx+ (fx+ (tc/skips-of fw2) (fx+ (tc/skips-of f-al-skip) (tc/skips-of f-ev)))
-                              (fx+ (tc/skips-of f-hot-skip)
-                                   (fx+ (tc/skips-of f-gcc-skip) (fx+ (tc/skips-of fa64) (tc/skips-of fcg)))))))
-             (if (fx= tot-f 0)
-               (if (fx> tot-s 0)
-                 (progn (print (cat "[PASS-WITH-SKIPS] runtime: all executed checks passed (" (cat (str nv) (cat " sampler vectors, synthetic E2E, state, admission, zero-alloc, stack; " (cat (str tot-s) " skipped checks above are NOT verified)"))))) 0)
-                 (progn (print (cat "[PASS] runtime: all checks passed (" (cat (str nv) " sampler vectors, synthetic E2E, state, admission, zero-alloc, stack, AArch64 parity)"))) 0))
-               (progn (print-err (cat "[FAIL] runtime: " (cat (str tot-f) " check(s) failed"))) 1)))))))))
+      (t (run-runtime-checks dir nv full)))))

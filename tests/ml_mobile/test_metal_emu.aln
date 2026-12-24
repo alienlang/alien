@@ -34,7 +34,8 @@
         "ext/ml_mobile/ampk_metal_meta.c"))
 
 ;; Compile a list of C11 sources into object files; returns (ok . objs).
-(def- compile-c-list ((cc str) (srcs (list str)) (dir str) (pfx str) (idx i64) (acc (list str))) -> (pair bool (list str)) (!io !exec)
+(def- compile-c-list ((cc str) (srcs (list str)) (dir str) (pfx str) (idx i64) (acc (list str))) -> (pair bool (list
+    str)) (!io !exec)
   (if (null srcs)
     (cons t (reverse acc))
     (let* ((src (car srcs))
@@ -150,7 +151,8 @@
                    (lex-msl-loop src 0 n nil)))
        (print-err (cat "[FAIL] metal msl freshness: ampk_metal_msl.h is stale relative to " orig-path)) 1)
       (t
-       (print (cat "[PASS] metal msl freshness: len=" (cat (str n) (cat " B (<=20000), xxh64=0x" (cat h-hex ", token-exact, fma/sqrt isolated")))))
+       (print (cat "[PASS] metal msl freshness: len=" (cat (str n) (cat " B (<=20000), xxh64=0x" (cat h-hex
+           ", token-exact, fma/sqrt isolated")))))
        0))))
 
 ;; Dump verbatim ampk_metal_msl_source() to k.metal and run Pure-Alien freshness/hash/fma/sqrt audits.
@@ -162,15 +164,16 @@
                 (tc/build-metal-native-obj (input-of "metal-native") (tc/host-alien-target) mobj)
                 (vec 1 "" "c compile failed")))
          (mfs3 (if (fx= (at mfs 0) 0) (tc/build-metal-e3-obj (tc/host-alien-target) m3obj) mfs))
+         (e10r (if (fx= (at mfs3 0) 0) (tc/build-e10-leaves (tc/host-alien-target) "text" dir) (cons mfs3 nil)))
          (dump-bin (cat dir "/emu_dump"))
-         (b (if (and (car co) (fx= (at mfs3 0) 0))
+         (b (if (and (car co) (fx= (at (car e10r) 0) 0))
               (sh/exec-cmd (cons cxx (append (list "-std=c++17" "-O2" "-DAMPK_EMU_DUMP" "-Wall" "-Wextra"
                                                    "-Werror" "-Iext/ml_mobile" (input-of "emu") mobj m3obj
                                                    (tc/view-obj (tc/host-alien-target) dir)
                                                    (tc/layout-obj (input-of "open-native")
                                                                   (tc/host-alien-target) dir))
-                                             (append (cdr co) (list "-o" dump-bin)))) "")
-              (vec 1 "" (at mfs3 2)))))
+                                             (append (cdr e10r) (append (cdr co) (list "-o" dump-bin))))) "")
+              (vec 1 "" (at (car e10r) 2)))))
     (if (not (fx= (at b 0) 0))
       (progn (print-err (cat "[FAIL] metal msl freshness build: " (at b 2))) 1)
       (let ((r (sh/exec-cmd (list dump-bin kpath) "")))
@@ -195,15 +198,17 @@
                                 "-c" "ext/ml_mobile/ampk_tier_scalar.c" "-o" sc-obj) ""))
          (ap-obj (cat dir "/metal_apple_e3_native.o"))
          (c2 (if (fx= (at c1 0) 0) (tc/build-metal-apple-e3-obj (tc/host-alien-target) ap-obj) c1))
+         (e10r (if (fx= (at c2 0) 0) (tc/build-e10-leaves (tc/host-alien-target) "scalar" dir) (cons c2 nil)))
          (bin (cat dir (cat "/bin_" tag)))
          (def-k (cat "-DMSL_FILE=\"" (cat kpath "\"")))
-         (tail (append (list bridge sc-obj aln-o ap-obj) (append (tc/host-link-libs) (list "-lm" "-o" bin)))))
-    (if (fx= (at c2 0) 0)
+         (tail (append (list bridge sc-obj aln-o ap-obj) (cdr e10r)
+                       (append (tc/host-link-libs) (list "-lm" "-o" bin)))))
+    (if (fx= (at (car e10r) 0) 0)
       (sh/exec-cmd (cons cxx (append (list "-std=c++17" "-ffp-contract=off" "-fno-fast-math"
                                            "-fno-lto" "-Wall" "-Wextra" "-Werror" "-Wno-attributes"
                                            "-pthread" "-Iext/ml_mobile" "-Itests/ml_mobile" def-k)
                                      (append extra tail))) "")
-      c2)))
+      (car e10r))))
 
 ;; Build and run a Pure-Alien + thin C++17 MSL bridge binary with one C++ compiler; returns (fails . skips).
 (def- run-msl-harness ((label str) (cxx (? str)) (cc (? str)) (bridge str) (aln-c (vec any)) (aln-o str)
@@ -237,8 +242,10 @@
     (if (or (null cxx) (null cc))
       (progn (print-err "[FAIL] valgrind msl_cpu_emu: no C/C++ compiler found") 1)
       (let* ((f0 (run-dump-audit cxx cc dir kpath))
-             (ac (if (fx= f0 0) (compile-alien-msl (tc/host-alien-target) (input-of "emu-aln") emu-o) (vec 1 "" "msl dump failed")))
-             (b (if (fx= (at ac 0) 0) (build-msl-bin cxx cc (input-of "emu") emu-o (list "-O1" "-g") kpath dir "vg") ac))
+             (ac (if (fx= f0 0) (compile-alien-msl (tc/host-alien-target) (input-of "emu-aln") emu-o) (vec 1 ""
+                 "msl dump failed")))
+             (b (if (fx= (at ac 0) 0) (build-msl-bin cxx cc (input-of "emu") emu-o (list "-O1" "-g") kpath dir "vg")
+                 ac))
              (bin (cat dir "/bin_vg"))
              (vgp (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"))
              (r1 (if (fx= (at b 0) 0) (sh/exec-cmd (append vgp (list bin "--smoke")) "") b))
@@ -324,5 +331,8 @@
                               (fx+ (fx+ (cdr r4) (cdr r5)) (fx+ (cdr r6) (cdr r7))))))
              (cond
                ((fx> fails 0) (print-err (cat "[FAIL] metal emu: " (cat (str fails) " check(s) failed"))) 1)
-               ((fx> skips 0) (print (cat "[PASS-WITH-SKIPS] metal emu: all executed checks passed (" (cat (str skips) " skipped)"))) 0)
-               (t (print "[PASS] metal emu: MSL freshness, strict emu, 36-config fl_ftz oracle, and HW MXCSR smoke passed") 0)))))))))
+               ((fx> skips 0) (print (cat "[PASS-WITH-SKIPS] metal emu: all executed checks passed (" (cat (str skips)
+                   " skipped)"))) 0)
+               (t (print
+                   "[PASS] metal emu: MSL freshness, strict emu, 36-config fl_ftz oracle, and HW MXCSR smoke passed")
+                   0)))))))))

@@ -1,4 +1,4 @@
-/* AMPK elementary math, bit-exact IEEE-754 binary32 sqrt, binary64 sampler exp and Philox-4x32-10
+/* AMPK elementary math and SIMD row operations. Sampling math lives in ml_mobile_sample_native.aln.
  * (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5.1, 5.2, 7.7). Zero libm, zero inline asm, 0-ULP across tiers. */
 #ifndef AMPK_MATH_H
 #define AMPK_MATH_H
@@ -10,6 +10,7 @@
 #define AMPK_EXP_INV_LN2 1.4426950216293335f   /* 0x3FB8AA3B */
 #define AMPK_EXP_LN2_HI  0.693145751953125f    /* 0x3F317200 */
 #define AMPK_EXP_LN2_LO  1.428606765330187e-6f /* 0x35BFBE8E */
+#include "ampk_internal.h"
 #if defined(__GNUC__) || defined(__clang__)
 #define AMPK_FINLINE static inline __attribute__((always_inline))
 #else
@@ -156,36 +157,8 @@ static inline void ampk_v4f_store8_rescale(float *dst, ampk_v4f c0, ampk_v4f c1,
 #endif
 
 static inline uint64_t ampk_f64_bits(double d) { uint64_t u; AMPK_MEMCPY(&u, &d, 8); return u; }
-static inline double ampk_bits_f64(uint64_t u) { double d; AMPK_MEMCPY(&d, &u, 8); return d; }
 static inline int ampk_f64_is_finite(double d) { return (ampk_f64_bits(d) & 0x7FF0000000000000ull) != 0x7FF0000000000000ull; }
-static inline uint32_t ampk_f32_frexp_norm(uint32_t ux, int32_t *out_e) {
-    int32_t e = (int32_t)((ux >> 23) & 0xFFu) - 127; uint32_t m = ux & 0x7FFFFFu;
-    if (e == -127) { uint32_t s = (uint32_t)__builtin_clz(m) - 8u; m <<= s; e = -126 - (int32_t)s; } else m |= 0x800000u;
-    *out_e = e; return m;
-}
-
-/* Exact 0-ULP IEEE-754 binary32 RNE sqrt (preserves -0.0f, canonical qNaN for negative/NaN). */
-static inline float ampk_sqrt_f32(float f) {
-    uint32_t x = ampk_f32_bits(f);
-    if ((x & 0x7FFFFFFFu) == 0u || x == 0x7F800000u) return f;
-    if ((x & 0x80000000u) != 0u || x > 0x7F800000u) return ampk_bits_f32(0x7FC00000u);
-    int32_t e; uint32_t m = ampk_f32_frexp_norm(x, &e); if ((e & 1) != 0) { m <<= 1; e--; }
-    int32_t out_e = (e / 2) + 127; uint64_t rem = (uint64_t)m << 25, q = 0u;
-    for (int bit = 24; bit >= 0; bit--) { uint64_t tr = ((q << 1) | (1ull << bit)) << bit; if (rem >= tr) { rem -= tr; q |= (1ull << bit); } }
-    uint32_t sig = (uint32_t)(q >> 1);
-    if ((q & 1u) != 0u && (rem != 0u || (sig & 1u) != 0u) && ++sig == 0x1000000u) { sig >>= 1; out_e++; }
-    return ampk_bits_f32(((uint32_t)out_e << 23) | (sig & 0x7FFFFFu));
-}
-
-#define AMPK_DEF_SCALE_POW2(fn, T, U, FROM_BITS, BIAS, MIN_E, STEP, SH) static inline T fn(T p, int32_t k) { \
-    if (k > (BIAS)) return (p * FROM_BITS((U)((BIAS) + (STEP)) << (SH))) * FROM_BITS((U)((BIAS) + (k - (STEP))) << (SH)); \
-    if (k < (MIN_E)) { T s1 = FROM_BITS((U)((BIAS) - (STEP)) << (SH)); k += (STEP); p *= s1; if (k < (MIN_E)) { k += (STEP); p *= s1; } } \
-    return p * FROM_BITS((U)((BIAS) + k) << (SH)); }
-AMPK_DEF_SCALE_POW2(ampk_scale_pow2_f32, float, uint32_t, ampk_bits_f32, 127, -126, 64, 23)
-AMPK_DEF_SCALE_POW2(ampk_scale_pow2_f64, double, uint64_t, ampk_bits_f64, 1023, -1022, 512, 52)
-#undef AMPK_DEF_SCALE_POW2
-
-/* Parameterized sigmoid/tanh & binary32 elementary functions (Section 5.2, zero FMA). */
+/* Parameterized scalar tails for the text and speech SIMD kernels. */
 #define AMPK_SIGMOID_WITH(x, EXP_FN) do { uint32_t _ux = ampk_f32_bits(x); \
     if ((_ux & 0x7FFFFFFFu) > 0x7F800000u) return ampk_bits_f32(0x7FC00000u); \
     float _e = EXP_FN(ampk_bits_f32(_ux | 0x80000000u)); return ((x) >= 0.0f ? 1.0f : _e) / (1.0f + _e); } while (0)
@@ -195,65 +168,46 @@ AMPK_DEF_SCALE_POW2(ampk_scale_pow2_f64, double, uint64_t, ampk_bits_f64, 1023, 
     if (_ax == 0.0f) return (x); \
     float _e2 = EXP_FN(-2.0f * _ax), _r = (1.0f - _e2) / (1.0f + _e2); return (_ux & 0x80000000u) ? -_r : _r; } while (0)
 #define AMPK_ERF_POLY_SC(t) ((((1.061405429f * (t) - 1.453152027f) * (t) + 1.421413741f) * (t) - 0.284496736f) * (t) + 0.254829592f)
-
-static inline float ampk_exp_f32(float x) {
-    if ((ampk_f32_bits(x) & 0x7FFFFFFFu) > 0x7F800000u) return ampk_bits_f32(0x7FC00000u);
-    if (x == 0.0f) return 1.0f; else if (x <= -103.972076f) return 0.0f; else if (x >= 88.722839f) return ampk_bits_f32(0x7F800000u);
-    float kf = ampk_rne_small(x * AMPK_EXP_INV_LN2), r = (x - kf * AMPK_EXP_LN2_HI) - kf * AMPK_EXP_LN2_LO;
-    float p = (((((0.001388888922520f * r + 0.008333333767951f) * r + 0.041666667908430f) * r + 0.166666671633720f) * r + 0.5f) * r + 1.0f) * r + 1.0f;
-    return ampk_scale_pow2_f32(p, (int32_t)kf);
-}
-static inline float ampk_expdiff_f32(float a, float b) {
-    if (a == b) return 1.0f; else { float d = a - b; return (!ampk_is_finite(d) || d <= -103.972076f) ? 0.0f : ampk_exp_f32(d); }
+static inline float ampk_reduce8_f32(const float p[8]) {
+    return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
 }
 static inline float ampk_relu_f32(float x) { return ampk_relu(x); }
-static inline float ampk_log_f32(float x) {
-    uint32_t ux = ampk_f32_bits(x);
-    if ((ux & 0x7FFFFFFFu) == 0u) return ampk_bits_f32(0xFF800000u);
-    if ((ux & 0x80000000u) != 0u || ux > 0x7F800000u) return ampk_bits_f32(0x7FC00000u);
-    if (ux == 0x7F800000u) return x;
-    int32_t e; uint32_t m = ampk_f32_frexp_norm(ux, &e), fexp = 127u; if (m >= AMPK_LOG_SQRT2_MANT) { e++; fexp = 126u; }
-    float f = ampk_bits_f32((fexp << 23) | (m & 0x7FFFFFu)), t = (f - 1.0f) / (f + 1.0f), t2 = t * t, ef = (float)e;
-    float poly = 1.0f + t2 * (ampk_bits_f32(AMPK_LOG_C3_BITS) + t2 * (ampk_bits_f32(AMPK_LOG_C5_BITS) + t2 * (ampk_bits_f32(AMPK_LOG_C7_BITS) + t2 * ampk_bits_f32(AMPK_LOG_C9_BITS))));
-    return ((ef * ampk_bits_f32(AMPK_LOG_LN2_HI_BITS)) + (2.0f * t) * poly) + (ef * ampk_bits_f32(AMPK_LOG_LN2_LO_BITS));
-}
-static inline float ampk_log10_f32(float x) { float r = ampk_log_f32(x); return ampk_is_finite(r) ? (r * ampk_bits_f32(AMPK_LOG10_E_BITS)) : r; }
-static inline float ampk_sigmoid_f32(float x) { AMPK_SIGMOID_WITH(x, ampk_exp_f32); }
-static inline float ampk_silu_f32(float x) { return x * ampk_sigmoid_f32(x); }
-static inline float ampk_tanh_f32(float x) { AMPK_TANH_WITH(x, ampk_exp_f32); }
-static inline float ampk_erf_f32(float x) {
-    uint32_t ux = ampk_f32_bits(x), au = ux & 0x7FFFFFFFu; if (au > 0x7F800000u) return ampk_bits_f32(0x7FC00000u);
-    float ax = ampk_bits_f32(au); if (ax >= 4.0f) return (ux & 0x80000000u) ? -1.0f : 1.0f;
-    float t = 1.0f / (1.0f + 0.3275911f * ax), y = 1.0f - (AMPK_ERF_POLY_SC(t) * t) * ampk_exp_f32(-(ax * ax));
-    return (ux & 0x80000000u) ? -y : y;
-}
-static inline float ampk_gelu_f32(float x, uint32_t variant) {
-    if (variant == 1u) return 0.5f * x * (1.0f + ampk_tanh_f32(0.7978845608f * (x + 0.044715f * ((x * x) * x))));
-    return (variant == 2u) ? (x * ampk_sigmoid_f32(1.702f * x)) : (0.5f * x * (1.0f + ampk_erf_f32(x * 0.7071067811865475f)));
-}
 
-/* Sampler binary64 RNE, exp, and Philox-4x32-10 PRNG (Section 7.7, bit-exact with ref_sample.aln). */
-static inline double ampk_rne_f64(double v) { const double magic = 6755399441055744.0; return (v + magic) - magic; }
-static inline double ampk_exp_f64(double x) {
-    if ((ampk_f64_bits(x) & 0x7FFFFFFFFFFFFFFFull) > 0x7FF0000000000000ull) return ampk_bits_f64(0x7FF8000000000000ull);
-    if (x == 0.0) return 1.0; else if (x <= -745.1332191019412) return 0.0; else if (x >= 709.782712893384) return ampk_bits_f64(0x7FF0000000000000ull);
-    static const double c[14] = {1.6059043836821614599e-10, 2.0876756987868098979e-9, 2.5052108385441718775e-8, 2.7557319223985890653e-7,
-        2.7557319223985890653e-6, 2.4801587301587301587e-5, 1.9841269841269841270e-4, 1.3888888888888888889e-3,
-        8.3333333333333333333e-3, 4.1666666666666666667e-2, 1.6666666666666666667e-1, 0.5, 1.0, 1.0};
-    double kf = ampk_rne_f64(x * 1.44269504088896340736), p = c[0], r = (x - kf * 0.69314718036912381649) - kf * 1.90821492927058770002e-10;
-    for (int i = 1; i < 14; i++) { p = p * r + c[i]; } return ampk_scale_pow2_f64(p, (int32_t)kf);
-}
-static inline void ampk_philox4x32_10(uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3, uint32_t k0, uint32_t k1, uint32_t out[4]) {
-    for (int r = 0; r < 10; r++) {
-        uint64_t p0 = (uint64_t)0xD2511F53u * c0, p1 = (uint64_t)0xCD9E8D57u * c2;
-        c0 = ((uint32_t)(p1 >> 32) ^ c1) ^ k0; c1 = (uint32_t)p1; c2 = ((uint32_t)(p0 >> 32) ^ c3) ^ k1; c3 = (uint32_t)p0;
-        k0 += 0x9E3779B9u; k1 += 0xBB67AE85u;
-    }
-    out[0] = c0; out[1] = c1; out[2] = c2; out[3] = c3;
-}
+/* External freestanding Typed Alien-S FP/SIMD math leaves (lib/ml_mobile_math_native.aln -> math_e10_native.o). */
+AMPK_INTERNAL float ampk_math_e10_sqrt_f32(float f);
+AMPK_INTERNAL float ampk_math_e10_exp_f32(float x);
+AMPK_INTERNAL float ampk_math_e10_expdiff_f32(float a, float b);
+AMPK_INTERNAL float ampk_math_e10_log_f32(float x);
+AMPK_INTERNAL float ampk_math_e10_log10_f32(float x);
+AMPK_INTERNAL float ampk_math_e10_silu_f32(float x);
+AMPK_INTERNAL float ampk_math_e10_gelu_f32(float x, int64_t variant);
+AMPK_INTERNAL int64_t ampk_math_e10_silu_swiglu_row_f32(AMPK_RO, AMPK_RO, AMPK_RW, int64_t has_up);
 
-/* Pairwise 8-partial reduction, F16xF32 dot, and sum/sum_sq/sum_sq_diff (Section 5.5). */
-static inline float ampk_reduce8_f32(const float p[8]) { return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7])); }
+/* Thin target-uniform static inline wrappers forwarding to Typed Alien-S math leaves. */
+static inline float ampk_sqrt_f32(float f) { return ampk_math_e10_sqrt_f32(f); }
+#if defined(AMPK_X64_SIMD)
+/* Share the SIMD polynomial on the normal interval; preserve the leaf's exceptional cases. */
+static inline ampk_v4f ampk_exp_f32x4_fast(ampk_v4f x);
+static inline float ampk_exp_f32(float x) {
+    if ((ampk_f32_bits(x) & 0x7fffffffu) < 0x42ae0000u) return ampk_exp_f32x4_fast(ampk_v4f_splat(x))[0];
+    return ampk_math_e10_exp_f32(x);
+}
+#else
+static inline float ampk_exp_f32(float x) { return ampk_math_e10_exp_f32(x); }
+#endif
+#if defined(AMPK_X64_SIMD) || defined(__wasm_simd128__)
+static inline float ampk_silu_f32(float x) {
+    float e = ampk_exp_f32(ampk_bits_f32(ampk_f32_bits(x) | 0x80000000u));
+    return x * ((x < 0.0f ? e : 1.0f) / (1.0f + e));
+}
+#else
+static inline float ampk_silu_f32(float x) { return ampk_math_e10_silu_f32(x); }
+#endif
+static inline float ampk_expdiff_f32(float a, float b) { return ampk_math_e10_expdiff_f32(a, b); }
+static inline float ampk_log_f32(float x) { return ampk_math_e10_log_f32(x); }
+static inline float ampk_log10_f32(float x) { return ampk_math_e10_log10_f32(x); }
+static inline float ampk_gelu_f32(float x, uint32_t variant) { return ampk_math_e10_gelu_f32(x, variant); }
+/* Keep lane conversion, division and interleave intrinsics until v128 supports them. */
 static inline float ampk_dot_f16_f32(const uint8_t *w_f16, const float *x, size_t n) {
     AMPK_REDUCE8_LOOP(n, (void)0, { ampk_v4f w0; ampk_v4f w1; ampk_v4f_f16x8_arith(w_f16 + 2u * e, &w0, &w1);
         p03 = ampk_v4f_add(p03, ampk_v4f_mul(w0, ampk_v4f_ld(x + e))); p47 = ampk_v4f_add(p47, ampk_v4f_mul(w1, ampk_v4f_ld(x + e + 4u)));
@@ -349,13 +303,9 @@ AMPK_DEF_V4_TOTAL(ampk_silu_f32x4, ampk_silu_f32x4_fast, ampk_silu_f32)
 #undef AMPK_V4_ROW_LOOP
 #undef AMPK_REDUCE8_LOOP
 
-/* Cold scalar fallback & 4-wide vectorized SiLU (up == NULL) / SwiGLU (up != NULL), rejecting non-finite lanes. */
-__attribute__((noinline, unused)) static int ampk_silu_swiglu_scalar_n(const float *gate, const float *up, float *dst, uint32_t count) {
-    for (uint32_t k = 0u; k < count; k++) {
-        if (!ampk_is_finite(gate[k]) || (up && !ampk_is_finite(up[k]))) return AMPK_ERR_NONFINITE;
-        dst[k] = up ? (ampk_silu_f32(gate[k]) * up[k]) : ampk_silu_f32(gate[k]);
-    }
-    return AMPK_OK;
+static inline int ampk_silu_swiglu_scalar_n(const float *gate, const float *up, float *dst, uint32_t n) {
+    return (int)ampk_math_e10_silu_swiglu_row_f32(gate, (int64_t)n, up ? up : gate, up ? (int64_t)n : 0,
+                                                  dst, (int64_t)n, up ? 1 : 0);
 }
 static inline int ampk_silu_swiglu_row_f32(const float *gate, const float *up, float *dst, uint32_t n) {
     uint32_t j = 0u;

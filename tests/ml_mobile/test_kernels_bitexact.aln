@@ -185,7 +185,8 @@
 (def- dq-line ((q4 bool) (nb i64) (w (list i64)) (a (list i64))) -> str
   (let ((r (if q4 (rn/dot-q4-0-a8-32 w a nb) (rn/dot-q8-0-a8-32 w a nb))))
     (cat (if q4 "DQ4 " "DQ8 ")
-         (cat (str nb) (cat " " (cat (hex-bytes w) (cat " " (cat (hex-bytes a) (cat " " (hexn (rn/f32-bits r) 8))))))))))
+         (cat (str nb) (cat " " (cat (hex-bytes w) (cat " " (cat (hex-bytes a) (cat " " (hexn (rn/f32-bits r)
+             8))))))))))
 
 ;; n copies of byte b.
 (def- rep-b ((n i64) (b i64) (acc (list i64))) -> (list i64)
@@ -222,8 +223,10 @@
     (list (list t 1 (cons 0 (cons 60 (rep-b 16 15 nil))) (hand-ablock 15360 16 ones16) 1121976320)
           (list nil 3
                 (append (cons 0 (cons 120 (cons 1 (rep-b 31 0 nil))))
-                        (append (cons 0 (cons 60 (cons 1 (rep-b 31 0 nil)))) (cons 0 (cons 120 (cons 255 (rep-b 31 0 nil))))))
-                (append (hand-ablock 24576 1 (list 1)) (append (hand-ablock 15360 1 (list 1)) (hand-ablock 24576 1 (list 1))))
+                        (append (cons 0 (cons 60 (cons 1 (rep-b 31 0 nil)))) (cons 0 (cons 120 (cons 255 (rep-b 31 0
+                            nil))))))
+                (append (hand-ablock 24576 1 (list 1)) (append (hand-ablock 15360 1 (list 1)) (hand-ablock 24576 1 (list
+                    1))))
                 1065353216))))
 
 ;; The hand-written dot records, after checking the reference against each expectation (a mismatch is fatal
@@ -239,11 +242,13 @@
   (if (null items)
     0
     (let* ((it (car items))
-           (r (if (at it 0) (rn/dot-q4-0-a8-32 (at it 2) (at it 3) (at it 1)) (rn/dot-q8-0-a8-32 (at it 2) (at it 3) (at it 1))))
+           (r (if (at it 0) (rn/dot-q4-0-a8-32 (at it 2) (at it 3) (at it 1)) (rn/dot-q8-0-a8-32 (at it 2) (at it 3) (at
+               it 1))))
            (ok (fx= (rn/f32-bits r) (at it 4))))
       (if ok
         (check-hand-dq (cdr items))
-        (progn (print-err (cat "[FAIL] reference dot " (cat (hexn (rn/f32-bits r) 8) (cat " differs from the hand-written "
+        (progn (print-err (cat "[FAIL] reference dot " (cat (hexn (rn/f32-bits r) 8) (cat
+            " differs from the hand-written "
                                (hexn (at it 4) 8)))))
                (fx+ 1 (check-hand-dq (cdr items))))))))
 
@@ -276,7 +281,8 @@
   (if (null xs)
     nil
     (let ((x (car (car xs))) (y (cdr (car xs))))
-      (cons (cat "DF32 " (cat (str (len x)) (cat (hex-floats x) (cat (hex-floats y) (cat " " (hexn (rn/f32-bits (rn/dot-f32 x y)) 8))))))
+      (cons (cat "DF32 " (cat (str (len x)) (cat (hex-floats x) (cat (hex-floats y) (cat " " (hexn (rn/f32-bits
+          (rn/dot-f32 x y)) 8))))))
             (df32-fixed (cdr xs))))))
 
 ;; The +0 accumulator start of Section 5.5, written out independently: every plus-zero input must give +0
@@ -482,7 +488,8 @@
                     ((fx= cls 1) (rand-bits k s 1 45))
                     ((fx= cls 2) (rand-bits k s 47 65))
                     ((fx= cls 3) (rand-bits k s 170 190))
-                    ((fx= cls 4) (let ((t0 (rand-bits (fx- k 1) s 110 130))) (cons (append (car t0) (list 2141192193)) (cdr t0))))
+                    ((fx= cls 4) (let ((t0 (rand-bits (fx- k 1) s 110 130))) (cons (append (car t0) (list 2141192193))
+                        (cdr t0))))
                     (t (rand-bits k s 80 120)))))
       (qa256-lines (fx- n 1) (xs32 (cdr r)) (cons (qa256-line (car r)) acc)))))
 
@@ -516,7 +523,8 @@
            (s2 (xs32 s1)) (hm (rand-scale s2))
            (body (rand-bytes 140 s2 nil)))
       (rand-q4k-blocks (fx- nb 1) (cdr body)
-                       (append acc (append (list (fxand hd 255) (fxshr hd 8) (fxand hm 255) (fxshr hm 8)) (car body)))))))
+                       (append acc (append (list (fxand hd 255) (fxshr hd 8) (fxand hm 255) (fxshr hm 8)) (car
+                           body)))))))
 
 ;; nb random Q6_K super-blocks (210 B each: u8 ql[128], u8 qh[64], i8 scales[16], f16 d).
 (def- rand-q6k-blocks ((nb i64) (s i64) (acc (list i64))) -> (pair (list i64) i64)
@@ -531,7 +539,8 @@
 (def- dqk-line ((q6 bool) (nb i64) (w (list i64)) (a (list i64))) -> str
   (let ((r (if q6 (rn/dot-q6-k-a8-256 w a nb) (rn/dot-q4-k-a8-256 w a nb))))
     (cat (if q6 "DQ6K " "DQ4K ")
-         (cat (str nb) (cat " " (cat (hex-bytes w) (cat " " (cat (hex-bytes a) (cat " " (hexn (rn/f32-bits r) 8))))))))))
+         (cat (str nb) (cat " " (cat (hex-bytes w) (cat " " (cat (hex-bytes a) (cat " " (hexn (rn/f32-bits r)
+             8))))))))))
 
 ;; Random DQ4K / DQ6K records across super-block counts 1..4.
 (def- dqk-lines ((n i64) (s i64) (q6 bool) (acc (list str))) -> (list str)
@@ -561,7 +570,8 @@
 
 ;; Build an A8_256 block by hand: f32 d bits, 8 i16 bsums, 256 quants.
 (def- hand-a256 ((dbits i64) (bsum0 i64) (q0 i64) (n0 i64)) -> (list i64)
-  (let* ((d (list (fxand dbits 255) (fxand (fxshr dbits 8) 255) (fxand (fxshr dbits 16) 255) (fxand (fxshr dbits 24) 255)))
+  (let* ((d (list (fxand dbits 255) (fxand (fxshr dbits 8) 255) (fxand (fxshr dbits 16) 255) (fxand (fxshr dbits 24)
+      255)))
          (bs (append (list (fxand bsum0 255) (fxand (fxshr bsum0 8) 255)) (rep-b 14 0 nil)))
          (qs (append (rep-b n0 (fxand q0 255) nil) (rep-b (fx- 256 n0) 0 nil))))
     (append d (append bs qs))))
@@ -595,7 +605,8 @@
       (rand-a-rows (fx- m 1) nb (xs32 (cdr r)) (cons (car r) acc)))))
 
 ;; Compute `nr` reference dot products for activation row `a` against `nr` layout-0 rows `raw-rows`.
-(def- ref-nrows ((q4 bool) (raw-rows (list i64)) (a (list i64)) (nb i64) (r i64) (nr i64) (acc (list str))) -> (list str)
+(def- ref-nrows ((q4 bool) (raw-rows (list i64)) (a (list i64)) (nb i64) (r i64) (nr i64) (acc (list str))) -> (list
+    str)
   (if (fx>= r nr)
     (reverse acc)
     (let* ((rb (fx* nb (if q4 18 34)))
@@ -842,7 +853,8 @@
 (def- math-edge-lines () -> (list str)
   (let* ((c25 (list 16777216.0 1.0 16777216.0 1.0 16777216.0 1.0 16777216.0 1.0
                     1.0 16777216.0 1.0 16777216.0 1.0 16777216.0 1.0 16777216.0
-                    -16777216.0 -16777216.0 -16777216.0 -16777216.0 -16777216.0 -16777216.0 -16777216.0 -16777216.0 1.0))
+                    -16777216.0 -16777216.0 -16777216.0 -16777216.0 -16777216.0 -16777216.0 -16777216.0 -16777216.0
+                        1.0))
          (h17 (list 15360 0 32768 1 1023 32769 15360 48128
                     15360 15360 15360 15360 15360 15360 15360 15360 32768))
          (b17 (f16-hs->bytes h17 nil))
@@ -850,7 +862,8 @@
                     -16777216.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 -1.0))
          (nz9 (rep-f 9 -0.0 nil))
          (nz17 (rep-f 17 -0.0 nil))
-         (sub9 (list (mkf 0 1 17) (mkf 1 1 31) (mkf 0 0 1) (mkf 1 0 1) (mkf 0 2 5) (mkf 1 3 9) (mkf 0 10 3) (mkf 1 15 7) (mkf 0 0 123)))
+         (sub9 (list (mkf 0 1 17) (mkf 1 1 31) (mkf 0 0 1) (mkf 1 0 1) (mkf 0 2 5) (mkf 1 3 9) (mkf 0 10 3) (mkf 1 15 7)
+             (mkf 0 0 123)))
          (hinfp (list 15360 1 1023 31744 1024 31743 0 32768 31743))
          (hinfn (list 15360 1 1023 1024 31743 0 32768 64512 64512))
          (xinf (list 1.0 2.0 -1.5 1.0 0.5 0.25 1.0 1.0 0.5)))
@@ -1012,7 +1025,8 @@
            (r (rand-bits n s 106 141)))
       (f2h4-tail-loop (cdr ns) (xs32 (cdr r)) (fx+ idx 1) (cons (f2h4-line (fxand idx 3) (car r)) acc)))))
 
-;; All F2H4 records: RNE ties, subnormals, -0.0, 65504 vs 65520 overflow, NaN/Inf at every lane, and alignment/tail sweep.
+;; All F2H4 records: RNE ties, subnormals, -0.0, 65504 vs 65520 overflow, NaN/Inf at every lane, and alignment/tail
+;; sweep.
 (def- f2h4-all-lines () -> (list str)
   (let* ((finite-edges (list 0 2147483648 855638016 864026623 864026624 864026625
                              3011510272 3011510273 939524095 939524096 947912704
@@ -1032,6 +1046,32 @@
                   (f2h4-line 0 ov-l0) (f2h4-line 1 ov-l2) (f2h4-line 2 ov-tail)
                   (f2h4-line 3 inf-l1) (f2h4-line 0 nan-l3))
             (f2h4-tail-loop (list 0 1 2 3 4 5 6 7 8 9 13 16 17 32 64) 246801357 0 nil))))
+
+;; One unary math record (LOGF, LOG10, SQRT, or EXPF) for binary32 input bits u and expected bits w.
+(def- umath-line ((kind str) (u i64) (w i64)) -> str
+  (cat kind (cat " " (cat (hexn u 8) (cat " " (hexn w 8))))))
+
+;; Build unary math records for each bit pattern in us using reference evaluator fn.
+(def- umath-lines ((kind str) (us (list i64)) (fn (fn (f64) f64)) (acc (list str))) -> (list str)
+  (if (null us)
+    (reverse acc)
+    (let* ((u (car us))
+           (r (funcall fn (rn/f32-from-bits u)))
+           (rb (rn/f32-bits r))
+           (wb (if (fx> (fxand rb 2147483647) 2139095040) 2143289344 rb)))
+      (umath-lines kind (cdr us) fn (cons (umath-line kind u wb) acc)))))
+
+;; Subnormal, threshold, zero, negative, infinity, and NaN vectors for ampk_math_e10_{log,log10,sqrt,exp}_f32.
+(def- e10-unary-math-lines () -> (list str)
+  (let ((log-us (list 1 2 256 2097152 4194304 8388607 8388608 1060439283 1065353216 1068827890 1068827891
+                      1073741824 2139095039 0 2147483648 2147483649 3212836864 2139095040 4286578688 2143289344))
+        (exp-us (list 0 2147483648 1 4194304 8388607 8388608 (fb -104.0) (fb -88.722839) (fb -87.5) (fb -0.5)
+                      (fb 0.5) (fb 88.722839) (fb 100.0) 2139095040 4286578688 2143289344)))
+    (concat-all
+      (list (umath-lines "LOGF" log-us rs/log32 nil)
+            (umath-lines "LOG10" log-us rs/log10-32 nil)
+            (umath-lines "SQRT" log-us rs/sqrt32 nil)
+            (umath-lines "EXPF" exp-us rs/exp32 nil)))))
 
 ;; Every vector record, in a fixed order with fixed seeds.
 (def- all-lines () -> (list str)
@@ -1053,6 +1093,7 @@
           (rope-all-lines)
           (silu-all-lines)
           (f2h4-all-lines)
+          (e10-unary-math-lines)
           (cmp-pairs (cmp-values) (cmp-values) (cmp-values) nil) (relu-lines (cmp-values))
           (list (cat "DF32 1 80000000 3f800000 " (hexn (rn/f32-bits (rn/dot-f32 (list -0.0) (list 1.0))) 8))))))
 
@@ -1104,7 +1145,8 @@
          (ca (ensure-kh-aln-obj (tc/host-alien-target) al-o))
          (flags (tc/base-flags))
          (base (append flags (append (tc/host-isa nil) extra)))
-         (c1 (if (fx= (at ca 0) 0) (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" obj))) "") ca))
+         (c1 (if (fx= (at ca 0) 0) (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c"
+             "ext/ml_mobile/ampk_fenv.c" "-o" obj))) "") ca))
          (c2 (if (fx= (at c1 0) 0)
                (sh/exec-cmd (cons cc (append flags (append (tc/host-isa-feat "dotprod") (append extra (list "-c"
                                              "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))))) "")
@@ -1113,15 +1155,17 @@
                (sh/exec-cmd (cons cc (append flags (append (tc/host-isa-feat "i8mm") (append extra (list "-c"
                                              "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) "")
                c2))
-         (tail (append (list dp i8 obj al-o) (append (tc/host-link-libs) (list "-lm" "-o" bin)))))
-    (if (fx= (at c3 0) 0)
+         (e10r (if (fx= (at c3 0) 0) (tc/build-e10-leaves (tc/host-alien-target) "scalar" dir) (cons c3 nil)))
+         (tail (append (append (cdr e10r) (list dp i8 obj al-o)) (append (tc/host-link-libs) (list "-lm" "-o" bin)))))
+    (if (fx= (at (car e10r) 0) 0)
       (sh/exec-cmd (cons cc (append base (append (harness-srcs) tail))) "")
-      c3)))
+      (car e10r))))
 
 ;; Run a built harness binary (argv prefix pre, then the vector file, then post) and report it under label.
 ;; vec-path is (vector file . success marker): the run passes only with exit 0, the marker (which names
 ;; the expected record count) on stdout and no [FAIL] line on either stream. 0 on success.
-(def- run-built ((label str) (c (vec any)) (pre (list str)) (vec-path (pair str str)) (post (list str))) -> i64 (!io !exec)
+(def- run-built ((label str) (c (vec any)) (pre (list str)) (vec-path (pair str str)) (post (list str))) -> i64 (!io
+    !exec)
   (if (not (fx= (at c 0) 0))
     (progn (print-err (cat "[FAIL] compile " (cat label (cat ": " (at c 2))))) 1)
     (let* ((r (sh/exec-cmd (append pre (cons (car vec-path) post)) ""))
@@ -1129,7 +1173,8 @@
                     (not (s/contains (at r 1) "[FAIL]")) (not (s/contains (at r 2) "[FAIL]")))))
       (if ok
         (progn (print (cat "[PASS] " (cat label (cat ": " (s-trim (at r 1)))))) 0)
-        (progn (print-err (cat "[FAIL] " (cat label (cat " (rc=" (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r 2))))))))
+        (progn (print-err (cat "[FAIL] " (cat label (cat " (rc=" (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r
+            2))))))))
                1)))))
 
 ;; The optimization levels of a tier: all four with --full, -O2 alone with --fast.
@@ -1156,7 +1201,8 @@
       (fx+ (run-native-tiers tag c bin vec-path (tc/native-tiers)) (run-opts cc name (cdr opts) dir vec-path)))))
 
 ;; Run one native harness for each tier.
-(def- run-native-tiers ((tag str) (c (vec any)) (bin str) (vec-path (pair str str)) (tiers (list str))) -> i64 (!io !exec)
+(def- run-native-tiers ((tag str) (c (vec any)) (bin str) (vec-path (pair str str)) (tiers (list str))) -> i64 (!io
+    !exec)
   (if (null tiers)
     0
     (fx+ (run-built (cat (car tiers) (cat " tier " tag)) c (list bin) vec-path (list (car tiers)))
@@ -1169,7 +1215,8 @@
       (tc/skip (cat "bit-exact kernels ASan+UBSan: " (str (cdr san))))
       (let ((bin (cat dir "/harness-asan-ubsan")))
         (run-native-tiers "ASan+UBSan"
-                          (build-harness (cdr san) (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-omit-frame-pointer"
+                          (build-harness (cdr san) (list "-O1" "-g" "-fsanitize=address,undefined"
+                              "-fno-omit-frame-pointer"
                                                          "-fno-sanitize-recover=all") dir bin)
                           bin vec-path (tc/native-tiers))))))
 
@@ -1180,7 +1227,8 @@
       (tc/skip "bit-exact kernels trapping UBSan: clang not found")
       (let ((bin (cat dir "/harness-ubsan-trap")))
         (run-native-tiers "trapping UBSan"
-                          (build-harness cl (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") dir bin)
+                          (build-harness cl (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") dir
+                              bin)
                           bin vec-path (tc/native-tiers))))))
 
 ;; Run the KHV1 binary harness (argv prefix + path + tail) on each malformed KHV1 file; must exit 2
@@ -1203,12 +1251,15 @@
                           (cases (list (pair str (pair str str))))) -> i64 (!io !exec)
   (let ((f (run-khv1-negatives-loop prefix tail tag cases)))
     (if (fx= f 0)
-      (progn (print (cat "[PASS] " (cat tag (cat " rejects all " (cat (str (len cases)) " malformed KHV1 canaries (rc=2, exact stderr)"))))) 0)
+      (progn (print (cat "[PASS] " (cat tag (cat " rejects all " (cat (str (len cases))
+          " malformed KHV1 canaries (rc=2, exact stderr)"))))) 0)
       f)))
 
 ;; Compile one AArch64 unit with its own architecture flag into obj: the result #(rc out err).
-(def- a64-obj ((cl str) (march str) (extra (list str)) (flags (list str)) (src str) (obj str)) -> (vec any) (!io !fs-ro !exec)
-  (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "--target=aarch64-linux-gnu" march "-ffreestanding" "-fno-stack-protector")
+(def- a64-obj ((cl str) (march str) (extra (list str)) (flags (list str)) (src str) (obj str)) -> (vec any) (!io !fs-ro
+    !exec)
+  (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "--target=aarch64-linux-gnu" march "-ffreestanding"
+      "-fno-stack-protector")
                                                         (append flags (append extra (list "-c" src "-o" obj)))))) ""))
 
 ;; Build the freestanding AArch64 harness at opt (static, no libc; qemu runs it): the compile result. The
@@ -1223,24 +1274,32 @@
          (i8 (cat bin "-i8mm.o"))
          (al-o (cat (sh/dirname bin) "/rt-kh-a64.o"))
          (ca (ensure-kh-aln-obj "aarch64-linux" al-o))
-         (c1 (if (fx= (at ca 0) 0) (a64-obj cl "-march=armv8-a" (list "-frounding-math") flags "ext/ml_mobile/ampk_fenv.c" fenv) ca))
-         (c2 (if (fx= (at c1 0) 0) (a64-obj cl "-march=armv8.2-a+dotprod" nil flags "ext/ml_mobile/ampk_tier_dotprod.c" dp) c1))
-         (c3 (if (fx= (at c2 0) 0) (a64-obj cl "-march=armv8.2-a+dotprod+i8mm" nil flags "ext/ml_mobile/ampk_tier_i8mm.c" i8) c2)))
-    (if (not (fx= (at c3 0) 0))
-      c3
-      (sh/exec-cmd (cons cl (append (tc/base-flags)
-                                    (append (append (list "--target=aarch64-linux-gnu" "-march=armv8-a"
-                                                          "-ffreestanding" "-fno-stack-protector")
-                                                    (append flags (list "-nostdlib" "-static" (cat "--ld-path=" lld))))
-                                    (append (kernel-srcs) (append (inputs-of "harness-nolibc") (list al-o dp i8 fenv "-o" bin))))))
-                   ""))))
+         (c1 (if (fx= (at ca 0) 0) (a64-obj cl "-march=armv8-a" (list "-frounding-math") flags
+             "ext/ml_mobile/ampk_fenv.c" fenv) ca))
+         (c2 (if (fx= (at c1 0) 0) (a64-obj cl "-march=armv8.2-a+dotprod" nil flags "ext/ml_mobile/ampk_tier_dotprod.c"
+             dp) c1))
+         (c3 (if (fx= (at c2 0) 0)
+               (a64-obj cl "-march=armv8.2-a+dotprod+i8mm" nil flags "ext/ml_mobile/ampk_tier_i8mm.c" i8) c2))
+         (e10r (if (fx= (at c3 0) 0)
+                 (tc/build-e10-leaves-pfx "aarch64-none" "scalar" (sh/dirname bin) "kha64_")
+                 (cons c3 nil))))
+    (if (not (fx= (at (car e10r) 0) 0))
+      (car e10r)
+      (let ((tail (append (cdr e10r) (list al-o dp i8 fenv "-o" bin)))
+            (ldfl (append flags (list "-nostdlib" "-static" (cat "--ld-path=" lld)))))
+        (sh/exec-cmd (cons cl (append (tc/base-flags)
+                                      (append (append (list "--target=aarch64-linux-gnu" "-march=armv8-a"
+                                                            "-ffreestanding" "-fno-stack-protector") ldfl)
+                                              (append (kernel-srcs) (append (inputs-of "harness-nolibc") tail)))))
+                     "")))))
 
 ;; The AArch64 tiers every harness run covers.
 (def- a64-tiers () -> (list str)
   (list "scalar" "neon" "dotprod" "i8mm"))
 
 ;; Run one built AArch64 harness for each tier, with post arguments after the tier name.
-(def- run-a64-tiers ((label str) (c (vec any)) (pre (list str)) (vec-path (pair str str)) (tiers (list str)) (post (list str))) -> i64 (!io !exec)
+(def- run-a64-tiers ((label str) (c (vec any)) (pre (list str)) (vec-path (pair str str)) (tiers (list str)) (post (list
+    str))) -> i64 (!io !exec)
   (if (null tiers)
     0
     (fx+ (run-built (cat (car tiers) (cat " tier aarch64 " label)) c pre vec-path (cons (car tiers) post))
@@ -1258,24 +1317,30 @@
       ((null qemu) (tc/skip "bit-exact kernels AArch64: qemu-aarch64 not found"))
       (t (let ((bin (cat dir "/harness-a64-O2")))
            (fx+ (fx+ (run-a64-opts cl lld qemu opts dir vec-path)
-                     (fx+ (run-a64-tiers "clang-O2, hostile caller environment" (vec 0 "" "") (list qemu "-cpu" "max" bin) vec-path
+                     (fx+ (run-a64-tiers "clang-O2, hostile caller environment" (vec 0 "" "") (list qemu "-cpu" "max"
+                         bin) vec-path
                                          (a64-tiers) (list "--hostile"))
                           (run-khv1-negatives (list qemu "-cpu" "max" bin) nil "aarch64 qemu harness" bad-cases)))
-                (fx+ (fx+ (run-a64-tiers "clang-O2 on cortex-a53 (no DotProd)" (vec 0 "" "") (list qemu "-cpu" "cortex-a53" bin)
+                (fx+ (fx+ (run-a64-tiers "clang-O2 on cortex-a53 (no DotProd)" (vec 0 "" "") (list qemu "-cpu"
+                    "cortex-a53" bin)
                                          vec-path (list "scalar" "neon") nil)
                           (let ((ub (cat dir "/harness-a64-ubsan")))
-                            (run-a64-tiers "clang trapping UBSan" (build-a64-with cl lld (list "-O1" "-fsanitize=undefined"
-                                                                                               "-fsanitize-trap=undefined") ub)
+                            (run-a64-tiers "clang trapping UBSan" (build-a64-with cl lld (list "-O1"
+                                "-fsanitize=undefined"
+                                  "-fsanitize-trap=undefined") ub)
                                            (list qemu "-cpu" "max" ub) vec-path (a64-tiers) nil)))
-                     (run-a64-tiers "clang-O2 on cortex-a76 (DotProd, no I8MM)" (vec 0 "" "") (list qemu "-cpu" "cortex-a76" bin)
+                     (run-a64-tiers "clang-O2 on cortex-a76 (DotProd, no I8MM)" (vec 0 "" "") (list qemu "-cpu"
+                         "cortex-a76" bin)
                                     vec-path (list "dotprod") nil))))))))
 
 ;; One AArch64 build and qemu run per optimization level.
-(def- run-a64-opts ((cl str) (lld str) (qemu str) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs-ro !exec)
+(def- run-a64-opts ((cl str) (lld str) (qemu str) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io
+    !fs-ro !exec)
   (if (null opts)
     0
     (let ((bin (cat dir (cat "/harness-a64" (car opts)))))
-      (fx+ (run-a64-tiers (cat "clang" (car opts)) (build-a64 cl lld (car opts) bin) (list qemu "-cpu" "max" bin) vec-path
+      (fx+ (run-a64-tiers (cat "clang" (car opts)) (build-a64 cl lld (car opts) bin) (list qemu "-cpu" "max" bin)
+          vec-path
                           (a64-tiers) nil)
            (run-a64-opts cl lld qemu (cdr opts) dir vec-path)))))
 
@@ -1291,26 +1356,31 @@
 (def- run-archive-vectors ((dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
   (let ((mk (sh/which "make")) (cc (resolve-cc)) (cl (or (sh/sys-which "clang") (sh/sys-which "gcc"))))
     (cond
-      ((or (null mk) (null cc) (null cl)) (tc/skip "bit-exact kernels through libampk.a: make or a C compiler not found"))
+      ((or (null mk) (null cc) (null cl)) (tc/skip
+          "bit-exact kernels through libampk.a: make or a C compiler not found"))
       (t (let* ((lib-dir (cat dir "/archive"))
                 (al-o (cat dir "/rt-kh-host.o"))
                 (ca (ensure-kh-aln-obj (tc/host-alien-target) al-o))
-                (b (if (fx= (at ca 0) 0) (sh/exec-cmd (list mk "-s" (cat "MLM_BUILD=" lib-dir) "ml-mobile-runtime") "") ca))
+                (b (if (fx= (at ca 0) 0) (sh/exec-cmd (list mk "-s" (cat "MLM_BUILD=" lib-dir) "ml-mobile-runtime") "")
+                    ca))
                 (bin (cat dir "/harness-archive"))
-                (tail (append (list al-o (cat lib-dir "/libampk.a")) (append (tc/host-link-libs) (list "-lm" "-o" bin))))
+                (tail (append (list al-o (cat lib-dir "/libampk.a")) (append (tc/host-link-libs) (list "-lm" "-o"
+                    bin))))
                 (c (if (fx= (at b 0) 0)
                      (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "-O2")
-                                                   (append (tc/host-isa nil) (append (inputs-of "harness-hosted") tail))))) "")
+                                  (append (tc/host-isa nil) (append (inputs-of "harness-hosted") tail))))) "")
                      b)))
            (run-native-tiers "through libampk.a" c bin vec-path (tc/native-tiers)))))))
 
 ;; The sources of the wasm32 harness: every executor unit (no -frounding-math, which wasm32 rejects).
 (def- wasm-srcs () -> (list str)
-  (append (kernel-srcs) (append (list "ext/ml_mobile/ampk_tier_dotprod.c" "ext/ml_mobile/ampk_tier_i8mm.c" "ext/ml_mobile/ampk_fenv.c")
+  (append (kernel-srcs) (append (list "ext/ml_mobile/ampk_tier_dotprod.c" "ext/ml_mobile/ampk_tier_i8mm.c"
+      "ext/ml_mobile/ampk_fenv.c")
                                 (inputs-of "harness-wasm"))))
 
 ;; Compile each source for wasm32 at opt with extra ISA flags into dir; returns (objects . first failing result or nil).
-(def- wasm-objs-ext ((cl str) (opt str) (tag str) (extra (list str)) (relaxed bool) (srcs (list str)) (dir str) (acc (list str)))
+(def- wasm-objs-ext ((cl str) (opt str) (tag str) (extra (list str)) (relaxed bool) (srcs (list str)) (dir str) (acc
+    (list str)))
   -> (pair (list str) (? (vec any))) (!io !fs-ro !exec)
   (if (null srcs)
     (cons (reverse acc) nil)
@@ -1323,7 +1393,8 @@
                       (append extra (list "-DAMPK_WASM_RELAXED_BUILD")))
                      (t extra)))
            (c (sh/exec-cmd (cons cl (append (tc/base-flags)
-                                            (append (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-ffunction-sections" "-fdata-sections" opt)
+                                  (append (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-ffunction-sections"
+                                      "-fdata-sections" opt)
                                                     (append uflags (list "-c" src "-o" o))))) "")))
       (if (fx= (at c 0) 0) (wasm-objs-ext cl opt tag extra relaxed (cdr srcs) dir (cons o acc)) (cons nil c)))))
 
@@ -1333,6 +1404,7 @@
   (let* ((srcs (append (wasm-srcs) (list "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_tier_wasm_relaxed.c")))
          (objs (wasm-objs-ext cl opt tag extra relaxed srcs dir nil))
          (err (cdr objs))
+         (e10r (if (null err) (tc/build-e10-leaves-pfx "wasm32-none" "scalar" dir "khw32_") (cons err nil)))
          (lexp
            (s/split-ws
              (bytes-concat
@@ -1348,10 +1420,12 @@
                      " --export=kh_dot_f16 --export=kh_sum_op --export=kh_arsc --export=kh_rope"
                      " --export=kh_silu_row --export=kh_simd4_quad --export=kh_store_f16"
                      " --export=ampk_quant_a8_32_scalar --export=ampk_dot_q8_0_a8_32_scalar"
-                     " --export=ampk_dot_q4_0_a8_32_scalar --export=ampk_dot_f32_scalar")))))
-    (if (not (null err))
-      err
-      (sh/exec-cmd (cons ld (append lexp (cons "-o" (cons wasm (car objs))))) ""))))
+                     " --export=ampk_dot_q4_0_a8_32_scalar --export=ampk_dot_f32_scalar"
+                     " --export=ampk_math_e10_log_f32 --export=ampk_math_e10_log10_f32"
+                     " --export=ampk_math_e10_sqrt_f32 --export=ampk_math_e10_exp_f32")))))
+    (if (not (fx= (at (car e10r) 0) 0))
+      (car e10r)
+      (sh/exec-cmd (cons ld (append lexp (cons "-o" (cons wasm (append (car objs) (cdr e10r)))))) ""))))
 
 ;; Probe whether JS engine supports WebAssembly relaxed SIMD using a dedicated known-good 37-byte probe
 ;; (never probes the test artifact itself, so a malformed artifact on a relaxed-capable engine always fails).
@@ -1402,7 +1476,8 @@
                (fx+ (fx+ f-sk f-op) (fx+ f-rp f-ng)))))))))
 
 ;; One wasm32 build per level across scalar, wasm_simd128 and wasm_relaxed, run under available engines.
-(def- run-wasm-opts ((cl str) (ld str) (engines (list str)) (aw str) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs-ro !exec)
+(def- run-wasm-opts ((cl str) (ld str) (engines (list str)) (aw str) (opts (list str)) (dir str) (vec-path (pair str
+    str))) -> i64 (!io !fs-ro !exec)
   (if (null opts)
     0
     (let* ((opt (car opts))
@@ -1414,9 +1489,11 @@
            (cr (build-wasm-var cl ld opt "rx" (list "-msimd128") t dir wr))
            (fs (if (fx= (at cs 0) 0) (run-engines "scalar" (cat "clang" opt) cs engines aw ws vec-path nil nil)
                  (progn (print-err (cat "[FAIL] wasm32 scalar build clang" (cat opt (cat ": " (at cs 2))))) 1)))
-           (fv (if (fx= (at cv 0) 0) (run-engines "wasm_simd128" (cat "clang" opt) cv engines aw wv vec-path (list "wasm_simd128") nil)
+           (fv (if (fx= (at cv 0) 0) (run-engines "wasm_simd128" (cat "clang" opt) cv engines aw wv vec-path (list
+               "wasm_simd128") nil)
                  (progn (print-err (cat "[FAIL] wasm32 simd128 build clang" (cat opt (cat ": " (at cv 2))))) 1)))
-           (fr (if (fx= (at cr 0) 0) (run-engines "wasm_relaxed" (cat "clang" opt) cr engines aw wr vec-path (list "wasm_relaxed") t)
+           (fr (if (fx= (at cr 0) 0) (run-engines "wasm_relaxed" (cat "clang" opt) cr engines aw wr vec-path (list
+               "wasm_relaxed") t)
                  (progn (print-err (cat "[FAIL] wasm32 relaxed build clang" (cat opt (cat ": " (at cr 2))))) 1))))
       (fx+ (fx+ fs (fx+ fv fr)) (run-wasm-opts cl ld engines aw (cdr opts) dir vec-path)))))
 
@@ -1431,7 +1508,8 @@
            (r0 (if (and relaxed (not (engine-supports-relaxed eng)))
                  (let ((chk (sh/exec-cmd (list eng (input-of "wasm-driver") "--expect-invalid" wasm) "")))
                    (if (fx= (at chk 0) 0)
-                     (tc/skip (cat full-lbl ": engine lacks WebAssembly relaxed SIMD (probe + artifact cleanly rejected)"))
+                     (tc/skip (cat full-lbl
+                         ": engine lacks WebAssembly relaxed SIMD (probe + artifact cleanly rejected)"))
                      (progn (print-err (cat "[FAIL] " (cat full-lbl ": expected WebAssembly.validate rejection"))) 1)))
                  (run-built full-lbl c (list eng (input-of "wasm-driver") "--dual" wasm aw) vec-path tail))))
       (fx+ r0 (run-engines tier label c (cdr engines) aw wasm vec-path tail relaxed)))))
@@ -1443,12 +1521,15 @@
         (tiers (tc/native-tiers)))
     (fx+ (cond
            ((not (has-tier tiers "neon")) 0)
-           ((fx= (tc/host-dotprod) -1) (tc/skip "bit-exact kernels, dotprod tier natively: the DotProd probe is unavailable"))
-           ((fx= (tc/host-dotprod) 0) (tc/skip "bit-exact kernels, dotprod tier natively: this CPU lacks DotProd (qemu-aarch64 covers it)"))
+           ((fx= (tc/host-dotprod) -1) (tc/skip
+               "bit-exact kernels, dotprod tier natively: the DotProd probe is unavailable"))
+           ((fx= (tc/host-dotprod) 0) (tc/skip
+               "bit-exact kernels, dotprod tier natively: this CPU lacks DotProd (qemu-aarch64 covers it)"))
            (t 0))
          (if (null cc)
            (tc/skip "bit-exact kernels, hostile caller environment: no C compiler (clang, gcc) found")
-           (run-hostile-tiers (sh/basename cc) (cat dir (cat "/harness-" (cat (sh/basename cc) "-O2"))) vec-path tiers)))))
+           (run-hostile-tiers (sh/basename cc) (cat dir (cat "/harness-" (cat (sh/basename cc) "-O2"))) vec-path
+               tiers)))))
 
 ;; True when tier t is in the list.
 (def- has-tier ((ts (list str)) (t0 str)) -> bool
@@ -1510,7 +1591,8 @@
                   (eq (at e7 0) 'err) (s/contains (str (at e7 1)) "ref_layout")
                   (eq (at e8 0) 'err) (s/contains (str (at e8 1)) "ref_layout"))))
     (if ok
-      (progn (print "[PASS] ref_numerics & ref_layout hostile guards: O(N) quant-a8, truncated dot & layout OOB/wrap rejected") 0)
+      (progn (print
+          "[PASS] ref_numerics & ref_layout hostile guards: O(N) quant-a8, truncated dot & layout OOB/wrap rejected") 0)
       (progn (print-err "[FAIL] ref_numerics & ref_layout hostile guards") 1))))
 
 ;; A fresh private mktemp child of base for this invocation only, so the Alien .o compiled once per target
@@ -1535,10 +1617,13 @@
       (t (let* ((bin (cat dir "/harness-vg"))
                 (c (build-harness cc (list "-O1" "-g") dir bin))
                 (vec-path (cons vfile (cat "[PASS] " (cat (str (len lines)) " kernel records bit-exact"))))
-                (f1 (run-built "valgrind kernels harness (valid KHV1 vectors)" c (append vgp (list bin)) vec-path (list "scalar")))
-                (f2 (if (fx= f1 0) (run-khv1-negatives (append vgp (list bin)) nil "valgrind kernels harness" (kp/emit-bad-khv1 dir)) 0)))
+                (f1 (run-built "valgrind kernels harness (valid KHV1 vectors)" c (append vgp (list bin)) vec-path (list
+                    "scalar")))
+                (f2 (if (fx= f1 0) (run-khv1-negatives (append vgp (list bin)) nil "valgrind kernels harness"
+                    (kp/emit-bad-khv1 dir)) 0)))
            (if (fx= (fx+ f1 f2) 0)
-             (progn (print "[PASS] valgrind kernels harness: valid vectors and malformed KHV1 canaries memcheck-clean") 0)
+             (progn (print "[PASS] valgrind kernels harness: valid vectors and malformed KHV1 canaries memcheck-clean")
+                 0)
              (fx+ f1 f2)))))))
 
 ;; Write the vectors, check the reference's independent expectations, then run every build.
@@ -1567,10 +1652,12 @@
                                   (fx+ (check-zero-rules) (check-plus-zero-start)))))
              (lines (all-lines))
              (p-rc (kp/pack-kernel-lines lines vfile))
-             (_ (if (fx= p-rc 0) (print (cat "[INFO] wrote " (cat (str (len lines)) (cat " KHV1 vector records to " vfile)))) nil))
+             (_ (if (fx= p-rc 0) (print (cat "[INFO] wrote " (cat (str (len lines)) (cat " KHV1 vector records to "
+                 vfile)))) nil))
              (bad-cases (if (fx= p-rc 0) (kp/emit-bad-khv1 dir) nil))
              (vec-path (cons vfile (cat "[PASS] " (cat (str (len lines)) " kernel records bit-exact"))))
-             (native (if (fx= p-rc 0) (fx+ (run-matrix "clang" opts dir vec-path) (run-matrix "gcc" opts dir vec-path)) 0))
+             (native (if (fx= p-rc 0) (fx+ (run-matrix "clang" opts dir vec-path) (run-matrix "gcc" opts dir vec-path))
+                 0))
              (cc (or (sh/sys-which "clang") (sh/sys-which "gcc")))
              (neg (cond
                     ((not (fx= p-rc 0)) 0)

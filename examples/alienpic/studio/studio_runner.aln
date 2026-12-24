@@ -50,7 +50,8 @@
         "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"))
 
-;; Compile lib/touch/{am_ios,am_core,am_core_aot,am_core_reload}_leaf_s.aln once per scratch dir and return iOS adapter link list.
+;; Compile lib/touch/{am_ios,am_core,am_core_aot,am_core_reload}_leaf_s.aln once per scratch dir and return iOS adapter
+;; link list.
 (def- ios-adapter ((dir str)) -> (list str) (!io !exec !fs-ro)
   (let ((o (cat dir "/am_ios_leaf_s.o")) (co (cat dir "/am_core_leaf_s.o"))
         (ao (cat dir "/am_core_aot_leaf_s.o")) (ro (cat dir "/am_core_reload_leaf_s.o")))
@@ -92,7 +93,8 @@
 
 ;; Build ampk_text_simd128.wasm and verify 3-family C11 vs Wasm32 SIMD128 bit-exact parity.
 (def- studio-ml-wasm-gate ((dir str) (clang (? str)) (node (? str))
-                           (ml-golden str) (cap-ampk str) (qwen3-ampk str) (smol-ampk str)) -> i64 (!io !exec !fs-ro !fs)
+                           (ml-golden str) (cap-ampk str) (qwen3-ampk str) (smol-ampk str)) -> i64 (!io !exec !fs-ro
+                               !fs)
   (cond
     ((null clang)
      (progn (print "[SKIP] AlienPic Studio v9 ml_mobile Wasm32 parity: clang not found") 0))
@@ -113,6 +115,17 @@
                             "ext/ml_mobile/ampk_wasm.c"))
                 (r1 (compile-ml-wasm-objs clang "-O2" hot odir nil))
                 (r2 (if (= (car r1) 0) (compile-ml-wasm-objs clang "-Os" cold odir nil) (cons 1 nil)))
+                (e10w-objs (list (cat odir "/e10_scalar_w32.o") (cat odir "/e10_math_w32.o")
+                                 (cat odir "/e10_sample_w32.o")))
+                (r3 (if (= (+ (car r1) (car r2)) 0)
+                      (build-mlm-e10-leaves "wasm32-none"
+                        (list (list "scalar.o" "lib/ml_mobile_scalar_native.aln"
+                                    "xa-mlm-scalar-e10-src" (nth 0 e10w-objs))
+                              (list "math.o" "lib/ml_mobile_math_native.aln"
+                                    "xa-mlm-math-e10-src" (nth 1 e10w-objs))
+                              (list "sample.o" "lib/ml_mobile_sample_native.aln"
+                                    "xa-mlm-sample-e10-src" (nth 2 e10w-objs))))
+                      1))
                 (out-w (cat dir "/ampk_text_simd128.wasm"))
                 (view (cat odir "/ampk_view_s.o"))
                 (vr (run "Build Wasm32 PLAN geometry"
@@ -124,7 +137,7 @@
                       (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "--verify-ir" "-Os"
                             "--file" "lib/ml_mobile/open_native.aln" "--quoted-def" "xa-mlm-wasm-src"
                             "--out-obj" layout)))
-                (lrc (if (= (+ vr lr (car r1) (car r2)) 0)
+                (lrc (if (= (+ vr lr (car r1) (car r2) r3) 0)
                        (run "Link ml_mobile Wave 3 ampk_text_simd128.wasm"
                          (append (list wld "--no-entry" "--gc-sections" "--initial-memory=10485760" view layout
                                        "--export=ampk_wasm_open_begin" "--export=ampk_wasm_stage"
@@ -137,7 +150,7 @@
                                        "--export=ampk_decode" "--export=ampk_reset" "--export=ampk_logits"
                                        "--export=ampk_tokenize" "--export=ampk_token_bytes" "--export=ampk_verify_hash"
                                        "-o" out-w)
-                                 (append (cdr r1) (cdr r2))))
+                                 (append (cdr r1) (append (cdr r2) e10w-objs))))
                        1))
                 (nrc (if (= lrc 0)
                        (run "AlienPic Studio v9 ml_mobile Wave 3 Wasm32 SIMD128 vs C11 parity (Pure Alien + Node)"
@@ -154,7 +167,8 @@
                            (dfb-a64 str) (dfb-c11-hex str)) -> (pair i64 bool) (!io !exec !fs-ro)
   (cond
     ((null qemu)
-     (progn (print "[SKIP] AlienPic Studio v9 audio_rt Direct AArch64 NEON oracle: qemu-aarch64 not found") (cons 0 nil)))
+     (progn (print "[SKIP] AlienPic Studio v9 audio_rt Direct AArch64 NEON oracle: qemu-aarch64 not found") (cons 0
+         nil)))
     ((null clang)
      (progn (print "[SKIP] AlienPic Studio v9 audio_rt Direct AArch64 NEON oracle: clang not found") (cons 0 nil)))
     (t
@@ -193,7 +207,9 @@
                 (q1 (if (= all-ok 0)
                       (let ((qr (sh/exec-cmd (list qemu or-bin) "")))
                         (if (and (= (at qr 0) 0) (equal (at qr 1) (read-file dfb-c11-hex)))
-                          (progn (print "[PASS] studio audio_rt Direct AArch64 NEON vs C11: 64/64 frames 0-ULP bit-exact + real adsp_fp_a64.h + L=8 xfade (qemu-aarch64)") 0)
+                          (progn (print
+                              (cat "[PASS] studio audio_rt Direct AArch64 NEON vs C11: 64/64 frames 0-ULP"
+                                   " bit-exact + real adsp_fp_a64.h + L=8 xfade (qemu-aarch64)")) 0)
                           (progn (print-err (cat "[FAIL] studio Direct AArch64 NEON oracle rc=" (str (at qr 0)))) 1)))
                       1)))
            (cons (+ all-ok q1) (= (+ all-ok q1) 0))))))))
@@ -270,7 +286,8 @@
                           (let ((rr (sh/exec-cmd (list bin db-root) "")))
                             (if (= (at rr 0) 0)
                               (progn (sh/write-atomic out-txt (at rr 1) 420) 0)
-                              (progn (print-err (cat "[FAIL] studio_db_v10_parity rc=" (str (at rr 0)) ": " (at rr 2))) 1)))
+                              (progn (print-err (cat "[FAIL] studio_db_v10_parity rc=" (str (at rr 0)) ": " (at rr 2)))
+                                  1)))
                           1)))
                (+ c0 (+ c0b (+ c0c (+ c0w (+ c0e (+ c0d (+ c1 r1))))))))))
          (node-rc
@@ -278,7 +295,9 @@
              ((null node)
               (progn (print "[SKIP] AlienPic Studio v10 db_mobile Web OPFS SDK checks: node not found") 0))
              ((and (not (null clang)) (= nat-rc 0))
-              (run "AlienPic Studio v10 db_mobile Native/Web CRC32C+ADMF wire parity & JS ADMQ/ADMR codec (Pure Alien + Node)"
+              (run
+                  (cat "AlienPic Studio v10 db_mobile Native/Web CRC32C+ADMF wire parity & JS"
+                       " ADMQ/ADMR codec (Pure Alien + Node)")
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
                       "examples/alienpic/studio/studio_db_opfs_parity.aln"
                       node "ext/db_mobile/web/admp_codec.mjs" out-txt)))
@@ -288,6 +307,24 @@
                       "examples/alienpic/studio/studio_db_opfs_parity.aln"
                       node "ext/db_mobile/web/admp_codec.mjs"))))))
     (+ nat-rc node-rc)))
+
+;; Build Wave E10 freestanding FP/SIMD Alien-S leaf objects for tgt (no --lib-dir on wasm32-none).
+(def- build-mlm-e10-leaves ((tgt str) (specs (list (list str)))) -> i64 (!io !exec !fs-ro)
+  (if (null specs)
+    0
+    (let* ((s (car specs))
+           (rc (run (cat "Build ml_mobile E10 " (nth 0 s))
+                 (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" tgt "--hidden" "-Os"
+                               "--verify-ir" "--file" (nth 1 s) "--quoted-def" (nth 2 s) "--out-obj" (nth 3 s))
+                         (if (equal tgt "aarch64-apple-darwin") (list "--minos" "14.0") nil)))))
+      (if (= rc 0) (build-mlm-e10-leaves tgt (cdr specs)) rc))))
+
+;; Detect host Wave E10 Alien-S target string.
+(def- host-e10-target () -> str (!exec)
+  (let ((host (host-alien-target)))
+    (cond ((equal host "aarch64-apple-darwin") host)
+          ((equal host "aarch64-linux") "aarch64-none")
+          (t "x86-64-none"))))
 
 ;; Build freestanding ml_mobile Typed Alien-S leaf objects for studio_ml_host link.
 (def- build-mlm-fs-leaves ((specs (list (list str))) (minos (list str))) -> i64 (!io !exec !fs-ro)
@@ -329,7 +366,9 @@
                 "const u32=new Uint32Array(ex.memory.buffer,ex.io_out_offset(0),64);"
                 "inp.fill(0);inp[0]=1;out.fill(NaN);"
                 "if(ex.process(64)!==0)process.exit(4);"
-                "for(let i=0;i<64;i++){const h=u32[i].toString(16).padStart(8,'0');if(h!==c11[i]){console.error('bit mismatch frame',i,h,c11[i]);process.exit(5);}}"
+                (cat "for(let i=0;i<64;i++){const"
+                     " h=u32[i].toString(16).padStart(8,'0');if(h!==c11[i]){console.error('bit"
+                     " mismatch frame',i,h,c11[i]);process.exit(5);}}")
                 "console.log('[PASS] studio audio_rt Wasm32 vs C11 64/64 frames bit-exact IEEE-754 parity');});")
            "--" dfb-wasm dfb-c11-hex)))))
 
@@ -353,8 +392,11 @@
                 "const u32=new Uint32Array(ex.memory.buffer,ex.io_out_offset(0),480);"
                 "for(let i=0;i<480;i++){in0[i]=(i&3)===0?0.25:-0.125;in1[i]=1.0;}"
                 "if(ex.process(480)!==0||ex.process(480)!==0)process.exit(4);"
-                "for(let i=0;i<480;i++){const h=u32[i].toString(16).padStart(8,'0');if(h!==c11[i]){console.error('agc2 bit mismatch',i,h,c11[i]);process.exit(5);}}"
-                "console.log('[PASS] studio audio_rt v11 AGC2 48 kHz Wasm32 vs C11 480/480 frames 0-ULP bit-exact parity');});")
+                (cat "for(let i=0;i<480;i++){const"
+                     " h=u32[i].toString(16).padStart(8,'0');if(h!==c11[i]){console.error('agc2"
+                     " bit mismatch',i,h,c11[i]);process.exit(5);}}")
+                (cat "console.log('[PASS] studio audio_rt v11 AGC2 48 kHz Wasm32 vs C11 480/480"
+                     " frames 0-ULP bit-exact parity');});"))
            "--" agc2-wasm agc2-c11-hex)))))
 
 ;; Resolve macOS --platform/--minos flags when building freestanding leaves on Darwin.
@@ -388,7 +430,11 @@
          (agc2-c11-hex (cat dir "/studio_agc2_c11.hex"))
          (dfb-c11-hex (cat dir "/studio_delay_fb_c11.hex"))
          (ml-golden (cat dir "/studio_ml_c11.json"))
-         (a-ok (run "AlienPic Studio v11: all 4 companion pillars (ml_mobile Llama3+Qwen3+SmolLM2 + db_mobile CompactSeg-CSR+ADGP/ADSM+ADMF/ADMD/ADMV+HNSW/RRF + audio_rt LICM+Wasm32+Direct-AArch64-NEON+AGC2-48k + mobile_media VP8L-p0/p4+crop)"
+         (a-ok (run
+             (cat "AlienPic Studio v11: all 4 companion pillars (ml_mobile"
+                  " Llama3+Qwen3+SmolLM2 + db_mobile"
+                  " CompactSeg-CSR+ADGP/ADSM+ADMF/ADMD/ADMV+HNSW/RRF + audio_rt"
+                  " LICM+Wasm32+Direct-AArch64-NEON+AGC2-48k + mobile_media VP8L-p0/p4+crop)")
                  (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib"
                        "examples/alienpic/studio/studio_bridges.aln"
                        "--emit-ampk" ampk "--emit-captioner-ampk" cap-ampk
@@ -410,18 +456,24 @@
              (op-f (cat dir "/mlm_open_native_fits.o")) (op-p (cat dir "/mlm_open_native_proc.o"))
              (op-m (cat dir "/mlm_metal_meta_native.o")) (op-m3 (cat dir "/mlm_metal_e3_native.o"))
              (op-h3 (cat dir "/mlm_host_e3_native.o")) (view (cat dir "/ampk_view_s.o"))
+             (e10-sc (cat dir "/mlm_e10_scalar.o")) (e10-ma (cat dir "/mlm_e10_math.o"))
+             (e10-sm (cat dir "/mlm_e10_sample.o"))
              (emit (run "Emit AlienPic Studio app AMBC"
                      (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
                            "examples/touch/emit_bytecode.aln"
                            "examples/alienpic/studio/studio_app.aln" bc)))
-             (op-rc (+ (build-mlm-fs-leaves
-                         (list (list "open_fits.o" "lib/ml_mobile/open_native.aln" "xa-mlm-open-fits-src" op-f)
-                               (list "open_proc.o" "lib/ml_mobile/open_native.aln" "xa-mlm-open-proc-src" op-p)
-                               (list "metal_meta.o" "lib/ml_mobile/metal_native.aln" "xa-mlm-metal-meta-src" op-m)
-                               (list "metal_e3.o" "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" op-m3)
-                               (list "host_e3.o" "lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" op-h3)
-                               (list "ampk_view_s.o" "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-view-src" view))
-                         (darwin-minos-flags))
+             (op-rc (+ (+ (build-mlm-fs-leaves
+                            (list (list "open_fits.o" "lib/ml_mobile/open_native.aln" "xa-mlm-open-fits-src" op-f)
+                                  (list "open_proc.o" "lib/ml_mobile/open_native.aln" "xa-mlm-open-proc-src" op-p)
+                                  (list "metal_meta.o" "lib/ml_mobile/metal_native.aln" "xa-mlm-metal-meta-src" op-m)
+                                  (list "metal_e3.o" "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" op-m3)
+                                  (list "host_e3.o" "lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" op-h3)
+                                  (list "ampk_view_s.o" "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-view-src" view))
+                            (darwin-minos-flags))
+                          (build-mlm-e10-leaves (host-e10-target)
+                            (list (list "scalar.o" "lib/ml_mobile_scalar_native.aln" "xa-mlm-scalar-e10-src" e10-sc)
+                                  (list "math.o" "lib/ml_mobile_math_native.aln" "xa-mlm-math-e10-src" e10-ma)
+                                  (list "sample.o" "lib/ml_mobile_sample_native.aln" "xa-mlm-sample-e10-src" e10-sm))))
                        (build-studio-ml-host-objs (cat dir "/studio_ml_abi_shim.c") (cat dir "/studio_ml_host.o"))))
              (srcs (append (touch-core-srcs)
                            (append (ios-adapter dir)
@@ -433,6 +485,7 @@
                                          "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c"
                                          "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_ffi.c"
                                          "ext/ml_mobile/ampk_metal_meta.c" op-f op-p op-m op-m3 op-h3 view
+                                         e10-sc e10-ma e10-sm
                                          aud-c lim-c bq-c dfb-c agc2-c
                                          (cat dir "/studio_ml_abi_shim.c") (cat dir "/studio_ml_host.o")))))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
@@ -454,7 +507,9 @@
              (a64-res (if (= prev 0) (studio-a64-dsp-gate dir clang qemu dfb-a64 dfb-c11-hex) (cons 1 nil)))
              (a64-ok (car a64-res))
              (_ (if (and w-ran (= w-ok 0) (cdr a64-res))
-                  (print "[PASS] studio audio_rt 3-way parity certified (C11 == Wasm32 SIMD128 == Direct AArch64 NEON, 64/64 frames 0 ULP)")
+                  (print
+                      (cat "[PASS] studio audio_rt 3-way parity certified (C11 == Wasm32 SIMD128 =="
+                           " Direct AArch64 NEON, 64/64 frames 0 ULP)"))
                   0))
              (mlw-ok (if (= prev 0) (studio-ml-wasm-gate dir clang node ml-golden cap-ampk qwen3-ampk smol-ampk) 1))
              (agc2-w-ok (studio-agc2-wasm-gate node prev agc2-wasm agc2-c11-hex))

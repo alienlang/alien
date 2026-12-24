@@ -1,0 +1,225 @@
+;; Decode compiler assembly for the mobile kernel instruction audits.
+(module test_kernel_asm
+  (export a64-banned count-insns count-raw-in-text count-x64-fma has-prefix-in has-word split-asm-semi starts-with-any
+      strip-arch strip-asm-comment)
+
+  (import str :as s)
+
+  ;; True when w is one of the words.
+  (def has-word ((words (list str)) (w str)) -> bool
+    (cond ((null words) nil) ((equal (car words) w) t) (t (has-word (cdr words) w))))
+
+  ;; Strip a line comment (// on AArch64, # when x64) outside double quotes.
+  (def strip-asm-comment ((ln str) (x64 bool) (i i64) (n i64) (in-q bool)) -> str
+    (cond
+      ((fx>= i n) ln)
+      (in-q
+       (let ((c (byte ln i)))
+         (cond ((fx= c 92) (strip-asm-comment ln x64 (fx+ i 2) n t))
+               ((fx= c 34) (strip-asm-comment ln x64 (fx+ i 1) n nil))
+               (t (strip-asm-comment ln x64 (fx+ i 1) n t)))))
+      ((fx= (byte ln i) 34) (strip-asm-comment ln x64 (fx+ i 1) n t))
+      ((and x64 (fx= (byte ln i) 35)) (sub ln 0 i))
+      ((and (not x64) (fx= (byte ln i) 47) (fx< (fx+ i 1) n) (fx= (byte ln (fx+ i 1)) 47)) (sub ln 0 i))
+      (t (strip-asm-comment ln x64 (fx+ i 1) n nil))))
+
+  ;; Split one comment-stripped assembly line on `;` separators outside double quotes.
+  (def split-asm-semi ((ln str) (i i64) (n i64) (from i64) (in-q bool) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse (cons (s/trim (sub ln from n)) acc)))
+      (in-q
+       (let ((c (byte ln i)))
+         (cond ((fx= c 92) (split-asm-semi ln (fx+ i 2) n from t acc))
+               ((fx= c 34) (split-asm-semi ln (fx+ i 1) n from nil acc))
+               (t (split-asm-semi ln (fx+ i 1) n from t acc)))))
+      ((fx= (byte ln i) 34) (split-asm-semi ln (fx+ i 1) n from t acc))
+      ((fx= (byte ln i) 59) (split-asm-semi ln (fx+ i 1) n (fx+ i 1) nil (cons (s/trim (sub ln from i)) acc)))
+      (t (split-asm-semi ln (fx+ i 1) n from nil acc))))
+
+  ;; Drop any leading `label:` prefixes from one assembly statement.
+  (def- strip-asm-labels ((st str)) -> str
+    (let* ((t1 (s/trim st))
+           (ws (s/split-ws t1)))
+      (if (and (pairp ws) (s/ends-with (car ws) ":"))
+        (strip-asm-labels (sub t1 (len (car ws)) (len t1)))
+        t1)))
+
+  ;; Individual label-stripped statements of an assembly line (non-empty only).
+  (def- asm-stmts ((ln str) (x64 bool)) -> (list str)
+    (asm-nonempty (split-asm-semi (strip-asm-comment ln x64 0 (len ln) nil) 0 (len (strip-asm-comment ln x64 0 (len ln)
+        nil)) 0 nil nil)))
+
+  ;; Filter empty statements after stripping leading labels.
+  (def- asm-nonempty ((ss (list str))) -> (list str)
+    (if (null ss)
+      nil
+      (let ((st (strip-asm-labels (car ss))))
+        (if (equal st "") (asm-nonempty (cdr ss)) (cons st (asm-nonempty (cdr ss)))))))
+
+  ;; True when one label-stripped statement is an .arch or .cpu feature directive.
+  (def- arch-stmt-p ((st str)) -> bool
+    (let ((d (string-downcase st)))
+      (or (s/starts-with d ".arch") (s/starts-with d ".cpu"))))
+
+  ;; Filter .arch/.cpu directives from one line's `;`-separated statements, keeping labels and other statements.
+  (def- drop-arch-stmts ((ss (list str))) -> (list str)
+    (cond
+      ((null ss) nil)
+      ((arch-stmt-p (strip-asm-labels (car ss))) (drop-arch-stmts (cdr ss)))
+      (t (cons (car ss) (drop-arch-stmts (cdr ss))))))
+
+  ;; The text without assembler directives that could re-enable features (.arch, .arch_extension, .cpu).
+  (def strip-arch ((lines (list str))) -> (list str)
+    (if (null lines)
+      nil
+      (let* ((raw (strip-asm-comment (car lines) nil 0 (len (car lines)) nil))
+             (ss (split-asm-semi raw 0 (len raw) 0 nil nil))
+             (kept (drop-arch-stmts ss)))
+        (cond
+          ((fx= (len kept) (len ss))
+           (cons (car lines) (strip-arch (cdr lines))))
+          ((null kept) (strip-arch (cdr lines)))
+          (t (cons (string-join kept " ; ") (strip-arch (cdr lines))))))))
+
+  ;; True when any statement on an assembly line holds one of the mnemonics as its instruction.
+  (def- insn-in-p ((ln str) (mnems (list str))) -> bool
+    (any-stmt-in-p (asm-stmts ln nil) mnems))
+
+  ;; True when any label-stripped statement starts with one of the mnemonics.
+  (def- any-stmt-in-p ((ss (list str)) (mnems (list str))) -> bool
+    (cond
+      ((null ss) nil)
+      ((let ((f (s/split-ws (car ss)))) (and (pairp f) (has-prefix-in (string-downcase (car f)) mnems))) t)
+      (t (any-stmt-in-p (cdr ss) mnems))))
+
+  ;; True when the instruction word w is one of the mnemonics or one of them with a "." suffix.
+  (def has-prefix-in ((w str) (mnems (list str))) -> bool
+    (cond
+      ((null mnems) nil)
+      ((or (equal w (car mnems)) (s/starts-with w (cat (car mnems) "."))) t)
+      (t (has-prefix-in w (cdr mnems)))))
+
+  ;; Split s on commas outside double quotes (an ELF section name may be quoted and hold commas).
+  (def- split-commas-q ((s str) (i i64) (n i64) (from i64) (in-q bool) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse (cons (sub s from n) acc)))
+      (in-q
+       (let ((c (byte s i)))
+         (cond ((fx= c 92) (split-commas-q s (fx+ i 2) n from t acc))
+               ((fx= c 34) (split-commas-q s (fx+ i 1) n from nil acc))
+               (t (split-commas-q s (fx+ i 1) n from t acc)))))
+      ((fx= (byte s i) 34) (split-commas-q s (fx+ i 1) n from t acc))
+      ((fx= (byte s i) 44) (split-commas-q s (fx+ i 1) n (fx+ i 1) nil (cons (sub s from i) acc)))
+      (t (split-commas-q s (fx+ i 1) n from nil acc))))
+
+  ;; True when a section directive selects code: .text (with optional subsection); an ELF .section whose flags
+  ;; string contains x or #execinstr, or a .text*/.init/.fini section; a Mach-O __TEXT section with
+  ;; pure_instructions, some_instructions, or __text; and, conservatively, .previous and .popsection.
+  (def- exec-section-p ((ln str)) -> bool
+    (let* ((t1 (s/trim ln))
+           (f (s/split-ws t1))
+           (head (if (pairp f) (string-downcase (car f)) "")))
+      (cond
+        ((equal head ".text") t)
+        ((or (equal head ".previous") (equal head ".popsection")) t)
+        ((not (or (equal head ".section") (equal head ".pushsection"))) nil)
+        ((s/contains t1 "__TEXT,")
+         (let* ((rest (s/trim (sub t1 (len head) (len t1))))
+                (fields (s/split-char rest ","))
+                (sect (if (pairp (cdr fields)) (s/trim (car (cdr fields))) "")))
+           (or (equal sect "__text") (s/starts-with sect "__text ") (s/starts-with sect "__text\t")
+               (s/contains t1 "pure_instructions") (s/contains t1 "some_instructions"))))
+        (t (let* ((rest (s/trim (sub t1 (len head) (len t1))))
+                  (fields (split-commas-q rest 0 (len rest) 0 nil nil))
+                  (name (s/trim (car fields)))
+                  (flags (if (pairp (cdr fields)) (s/trim (car (cdr fields))) "")))
+             (or (and (s/starts-with flags "\"") (s/contains flags "x"))
+                 (s/contains t1 "#execinstr")
+                 (s/starts-with name ".text") (s/starts-with name "\".text")
+                 (has-word (list ".init" ".fini" "\".init\"" "\".fini\"") name)))))))
+
+  ;; True when a statement switches to any section (an executable one or data such as .rodata or __TEXT,__const).
+  (def- section-switch-p ((ln str)) -> bool
+    (let* ((f (s/split-ws (s/trim ln)))
+           (head (if (pairp f) (string-downcase (car f)) "")))
+      (or (has-word (list ".text" ".data" ".bss" ".rodata" ".section" ".pushsection" ".popsection" ".previous") head)
+          (s/starts-with head ".cstring") (s/starts-with head ".const"))))
+
+  ;; Data directives that emit raw bytes or words into a section.
+  (def- raw-data-dirs () -> (list str)
+    (list ".word" ".inst" ".long" ".int" ".4byte" ".hword" ".2byte" ".short" ".byte" ".quad" ".8byte" ".xword" ".dc"
+        ".dcb"
+          ".ascii" ".asciz" ".string" ".fill" ".zero" ".skip" ".space" ".incbin" ".base64" ".float" ".single" ".double"
+          ".octa" ".uleb128" ".sleb128" ".org"))
+
+  ;; True when an alignment directive (.p2align, .balign, .align and their w/l forms) names an explicit fill value,
+  ;; which places raw words in code; an empty fill operand (.p2align 5,,16, as compilers emit in code) pads with nops.
+  (def- align-fill-p ((st str)) -> bool
+    (let* ((f (s/split-ws st))
+           (head (if (pairp f) (string-downcase (car f)) ""))
+           (ops (s/split-char (s/trim (sub st (len head) (len st))) ",")))
+      (and (or (s/starts-with head ".p2align") (s/starts-with head ".balign") (equal head ".align"))
+           (pairp ops) (pairp (cdr ops)) (not (equal (s/trim (car (cdr ops))) "")))))
+
+  ;; Walk the statements of one line, updating in-text and counting raw encodings: (count . new-in-text).
+  (def- count-raw-stmts ((ss (list str)) (in-text bool) (acc i64)) -> (pair i64 bool)
+    (if (null ss)
+      (cons acc in-text)
+      (let ((st (car ss)))
+        (cond
+          ((section-switch-p st) (count-raw-stmts (cdr ss) (exec-section-p st) acc))
+          ((let ((f (s/split-ws st))) (and (pairp f) (equal (string-downcase (car f)) ".reloc")))
+           (count-raw-stmts (cdr ss) in-text (fx+ acc 1)))
+          ((and in-text (or (align-fill-p st) (let ((f (s/split-ws st))) (and (pairp f) (has-prefix-in (string-downcase
+              (car f)) (raw-data-dirs))))))
+           (count-raw-stmts (cdr ss) in-text (fx+ acc 1)))
+          (t (count-raw-stmts (cdr ss) in-text acc))))))
+
+  ;; Count raw encodings in executable sections: data directives (.word, .inst, .long, .int and the like) emitted
+  ;; where code runs, which no assembler audit can vet. Data sections may hold them.
+  (def count-raw-in-text ((lines (list str)) (in-text bool)) -> i64
+    (if (null lines)
+      0
+      (let ((r (count-raw-stmts (asm-stmts (car lines) nil) in-text 0)))
+        (fx+ (car r) (count-raw-in-text (cdr lines) (cdr r))))))
+
+  ;; Count the statements whose instruction is one of the mnemonics.
+  (def count-insns ((lines (list str)) (mnems (list str))) -> i64
+    (if (null lines)
+      0
+      (fx+ (count-stmt-insns (asm-stmts (car lines) nil) mnems) (count-insns (cdr lines) mnems))))
+
+  ;; Count statements in ss matching mnems.
+  (def- count-stmt-insns ((ss (list str)) (mnems (list str))) -> i64
+    (cond
+      ((null ss) 0)
+      ((let ((f (s/split-ws (car ss)))) (and (pairp f) (has-prefix-in (string-downcase (car f)) mnems)))
+       (fx+ 1 (count-stmt-insns (cdr ss) mnems)))
+      (t (count-stmt-insns (cdr ss) mnems))))
+
+  ;; AArch64 instructions the contract forbids in every unit: fused multiply-adds and estimates (Section 5.1).
+  (def a64-banned () -> (list str)
+    (list "fmadd" "fmsub" "fnmadd" "fnmsub" "fmla" "fmls" "fmlal" "fmlal2" "fmlsl" "fmlsl2" "bfmlalb" "bfmlalt"
+          "frecpe" "frsqrte" "frecps" "frsqrts" "frecpx"))
+
+  ;; True when any statement on an x86-64 assembly line is an FMA3 or FMA4 mnemonic.
+  (def- x64-fma-p ((ln str)) -> bool
+    (x64-fma-stmts (asm-stmts ln t)))
+
+  ;; True when any label-stripped statement starts with an x86-64 FMA prefix.
+  (def- x64-fma-stmts ((ss (list str))) -> bool
+    (cond
+      ((null ss) nil)
+      ((let ((f (s/split-ws (car ss))))
+         (and (pairp f) (starts-with-any (car f) (list "vfmadd" "vfmsub" "vfnmadd" "vfnmsub"))))
+       t)
+      (t (x64-fma-stmts (cdr ss)))))
+
+  ;; Count x86-64 fused multiply-add instructions.
+  (def count-x64-fma ((lines (list str))) -> i64
+    (cond ((null lines) 0) ((x64-fma-p (car lines)) (fx+ 1 (count-x64-fma (cdr lines)))) (t (count-x64-fma (cdr
+        lines)))))
+
+  ;; True when the word starts with one of the prefixes.
+  (def starts-with-any ((w str) (ps (list str))) -> bool
+    (cond ((null ps) nil) ((s/starts-with w (car ps)) t) (t (starts-with-any w (cdr ps))))))

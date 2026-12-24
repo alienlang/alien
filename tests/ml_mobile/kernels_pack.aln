@@ -11,7 +11,7 @@
 (module kernels_pack
   (export pack-kernel-lines pack-kernel-text self-test-kernels-pack emit-bad-khv1)
 
-  ;; KHV1 record tags (1..24), pinned in lockstep with tests/ml_mobile/kernels_harness.c.
+  ;; KHV1 record tags (1..28), pinned in lockstep with tests/ml_mobile/rt_kernels_core.aln.
   (def- khv-tag ((kind str)) -> i64
     (cond
       ((equal kind "H2F") 1) ((equal kind "F2H") 2) ((equal kind "QA8") 3) ((equal kind "QA256") 4)
@@ -20,6 +20,7 @@
       ((equal kind "DF32") 13) ((equal kind "DF16") 14) ((equal kind "SF32") 15) ((equal kind "SSQ") 16)
       ((equal kind "SSQD") 17) ((equal kind "ARSC") 18) ((equal kind "ROPE") 19) ((equal kind "SILU") 20)
       ((equal kind "F2H4") 21) ((equal kind "MAX") 22) ((equal kind "MIN") 23) ((equal kind "RELU") 24)
+      ((equal kind "LOGF") 25) ((equal kind "LOG10") 26) ((equal kind "SQRT") 27) ((equal kind "EXPF") 28)
       (t -1)))
 
   ;; True when ASCII byte c is whitespace (space, LF, CR, or TAB).
@@ -339,12 +340,12 @@
                  (cons (cdr tp) (bytes-concat (list (rec-hdr 21 off cnt) (cdr xs) (le32 st)))))
                 (t (bad-rec)))))))))
 
-  ;; Encode MAX (22), MIN (23), or RELU (24): 3 or 2 hex u32 tokens.
+  ;; Encode MAX (22), MIN (23), or unary RELU/LOGF/LOG10/SQRT/EXPF (24..28): 3 or 2 hex u32 tokens.
   (def- enc-cmp ((tag i64) (buf str) (pos i64) (n i64)) -> (pair i64 str)
-    (let ((ws (read-u32s buf pos n (if (fx= tag 24) 2 3) nil)))
+    (let ((ws (read-u32s buf pos n (if (fx>= tag 24) 2 3) nil)))
       (if (fx< (car ws) 0) (bad-rec) (cons (car ws) (bytes-concat (list (rec-hdr tag 0 0) (cdr ws)))))))
 
-  ;; Dispatch one text record by KHV1 tag 1..24.
+  ;; Dispatch one text record by KHV1 tag 1..28.
   (def- enc-one ((tag i64) (buf str) (pos i64) (n i64)) -> (pair i64 str)
     (cond
       ((or (fx= tag 1) (fx= tag 2)) (enc-h2f-f2h tag buf pos n))
@@ -365,7 +366,7 @@
       ((fx= tag 19) (enc-rope buf pos n))
       ((fx= tag 20) (enc-silu buf pos n))
       ((fx= tag 21) (enc-f2h4 buf pos n))
-      ((or (fx= tag 22) (fx= tag 23) (fx= tag 24)) (enc-cmp tag buf pos n))
+      ((and (fx>= tag 22) (fx<= tag 28)) (enc-cmp tag buf pos n))
       (t (bad-rec))))
 
   ;; Parse and encode all records from buf starting at pos; returns (cons count rev-chunks) or (cons -1 err).

@@ -2,12 +2,10 @@
 ;;; tests/tooling/run_sanitizers_test.aln -- Sanitizer gate for the shipped C sources: the Stage-0 bootstrap VM, the
 ;;; standalone AlienTouch C11 core harnesses and the ml_mobile executor units (driven by their FP-environment
 ;;; test, and the structural validator by the container fixtures), built with -Wall -Wextra -Werror and run under
-;;; ASan+UBSan and under
-;;; runtime-free trapping UBSan (plus Valgrind Memcheck on Stage-0 and pure-Alien ml_mobile FFI harnesses when valgrind is installed).
-;;; Usage (from the repo root): ./tests/tooling/run_sanitizers_test.aln [--strict]
-;;;   A tier whose sanitizer runtime is unavailable prints [SKIP] and the run still exits 0; --strict requires working
-;;;   ASan+UBSan and Valgrind toolchains (or no usable tier at all fails). The ML C harnesses are not built here: they include the
-;;;   whole ext/ml/alien_ml_rt.c (a minute or more per sanitized compile) and run under tests/ml/run_ml_tests.aln.
+;;; ASan+UBSan and runtime-free trapping UBSan (plus Valgrind on Stage-0 and ml_mobile FFI harnesses if installed).
+;;; Usage (from the repo root): ./tests/tooling/run_sanitizers_test.aln [--strict] [--jobs N]
+;;; A missing sanitizer tier prints [SKIP]; --strict requires working ASan+UBSan and Valgrind toolchains.
+;;; The large ext/ml/alien_ml_rt.c harnesses run separately under tests/ml/run_ml_tests.aln.
 
 (import sh :as sh)
 (import str :as s)
@@ -103,7 +101,8 @@
 (def- mlm-fenv-checks ((wd str) (t0 Tier) (tiers (list str))) -> (list Check)
   (if (null tiers)
     nil
-    (cons (make-check (vec (cat (tier-name t0) (cat " ml_mobile fenv_test " (car tiers))) (list (art wd t0 "ampk_fenv_test") (car tiers))
+    (cons (make-check (vec (cat (tier-name t0) (cat " ml_mobile fenv_test " (car tiers))) (list (art wd t0
+        "ampk_fenv_test") (car tiers))
                            (san-env) nil 120)
                       "[PASS] fenv")
           (mlm-fenv-checks wd t0 (cdr tiers)))))
@@ -144,7 +143,8 @@
 
 ;; The ml_mobile tokenizer bridge sources (Section 7.8 & Section 10.2).
 (def- mlm-tok-srcs () -> (list str)
-  (list "-DAMPK_HOSTED_NO_MAIN" "ext/ml_mobile/ampk_tok.c" "tests/ml_mobile/tok_bridge.c" "tests/ml_mobile/harness_hosted.c"))
+  (list "-DAMPK_HOSTED_NO_MAIN" "ext/ml_mobile/ampk_tok.c" "tests/ml_mobile/tok_bridge.c"
+      "tests/ml_mobile/harness_hosted.c"))
 
 ;; Resolve the Alien --target triple for the current host OS and architecture.
 (def- dbm-host-target () -> str !exec
@@ -182,6 +182,29 @@
                      "--src" src "--quoted-def" qdef "--visibility" "hidden" "--out" (sh/path-join wd out-name))
                (if (equal qdef "xa-mlm-view-src") (list "--optimize-size") nil))
        nil nil 300))
+
+;; Share verified FP/SIMD objects between sanitizer tiers, including the full math ABI for unit tests.
+(def- mlm-fp-jobs ((wd str) (host str) (names (list str))) -> (list any) !exec
+  (if (null names) nil
+    (let* ((name (car names)) (src (cat "lib/ml_mobile_" name "_native.aln"))
+           (qdef (cat "xa-mlm-" name "-e10-src"))
+           (target (cond ((equal host "aarch64-apple-darwin") (list host "--minos" "14.0"))
+                         ((equal host "aarch64-linux") (list "aarch64-none")) (t (list "x86-64-none"))))
+           (job (vec (cat "ml_mobile " name " FP/SIMD build")
+                     (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--verify-ir"
+                                   "--file" src "--quoted-def" qdef "--out-obj"
+                                   (sh/path-join wd (cat "mlm_fp_" name ".o")) "--target") target)
+                     nil nil 300)))
+      (cons job (mlm-fp-jobs wd host (cdr names))))))
+
+;; Include only the FP leaves required by each harness.
+(def- mlm-fp-objs ((wd str) (names (list str))) -> (list str)
+  (if (null names) nil
+    (cons (sh/path-join wd (cat "mlm_fp_" (car names) ".o")) (mlm-fp-objs wd (cdr names)))))
+
+;; Runtime harnesses include all four FP/SIMD leaves.
+(def- mlm-fp-names () -> (list str)
+  (list "scalar" "math" "sample" "vision"))
 
 ;; The pure-Alien ml_mobile tests/ml_mobile/<stem>.aln harness objects as (stem flags caps), in build order.
 (def- mlm-rt-rows () -> (list (list any))
@@ -250,24 +273,33 @@
 ;; wd/mlm-{format,plan,runtime,tok,speech,vision};
 ;; returns 0, or non-zero after [FAIL] lines when any emission fails.
 (def- mlm-format-emit ((wd str)) -> i64 (!io !exec)
-  (let* ((r1 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_format.aln" "--emit" (cat wd "/mlm-format")) ""))
+  (let* ((r1 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_format.aln" "--emit" (cat wd
+      "/mlm-format")) ""))
          (ok1 (and (fx= (at r1 0) 0) (s/contains (at r1 1) "[PASS] format fixtures written")))
-         (r2 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_plan.aln" "--emit" (cat wd "/mlm-plan")) ""))
+         (r2 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_plan.aln" "--emit" (cat wd
+             "/mlm-plan")) ""))
          (ok2 (and (fx= (at r2 0) 0) (s/contains (at r2 1) "[PASS] plan fixtures written")))
-         (r3 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_runtime.aln" "--emit" (cat wd "/mlm-runtime")) ""))
+         (r3 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_runtime.aln" "--emit" (cat wd
+             "/mlm-runtime")) ""))
          (ok3 (and (fx= (at r3 0) 0) (s/contains (at r3 1) "[PASS] runtime fixtures written")))
-         (r4 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_tokenizer.aln" "--emit" (cat wd "/mlm-tok")) ""))
+         (r4 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_tokenizer.aln" "--emit" (cat
+             wd "/mlm-tok")) ""))
          (ok4 (and (fx= (at r4 0) 0) (s/contains (at r4 1) "[PASS] tokenizer fixtures written")))
-         (r5 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_speech.aln" "--emit" (cat wd "/mlm-speech")) ""))
+         (r5 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_speech.aln" "--emit" (cat wd
+             "/mlm-speech")) ""))
          (ok5 (and (fx= (at r5 0) 0) (s/contains (at r5 1) "[PASS] speech fixtures written")))
-         (r6 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_vision.aln" "--emit" (cat wd "/mlm-vision")) ""))
+         (r6 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_vision.aln" "--emit" (cat wd
+             "/mlm-vision")) ""))
          (ok6 (and (fx= (at r6 0) 0) (s/contains (at r6 1) "[PASS] vision fixtures written"))))
     (fx+ (if ok1 0 (progn (print (cat "[FAIL] ml_mobile format fixtures: " (cat (at r1 1) (at r1 2)))) 1))
          (fx+ (if ok2 0 (progn (print (cat "[FAIL] ml_mobile plan fixtures: " (cat (at r2 1) (at r2 2)))) 1))
               (fx+ (if ok3 0 (progn (print (cat "[FAIL] ml_mobile runtime fixtures: " (cat (at r3 1) (at r3 2)))) 1))
-                   (fx+ (if ok4 0 (progn (print (cat "[FAIL] ml_mobile tokenizer fixtures: " (cat (at r4 1) (at r4 2)))) 1))
-                        (fx+ (if ok5 0 (progn (print (cat "[FAIL] ml_mobile speech fixtures: " (cat (at r5 1) (at r5 2)))) 1))
-                             (if ok6 0 (progn (print (cat "[FAIL] ml_mobile vision fixtures: " (cat (at r6 1) (at r6 2)))) 1)))))))))
+                   (fx+ (if ok4 0 (progn (print (cat "[FAIL] ml_mobile tokenizer fixtures: " (cat (at r4 1) (at r4 2))))
+                       1))
+                        (fx+ (if ok5 0 (progn (print (cat "[FAIL] ml_mobile speech fixtures: " (cat (at r5 1) (at r5
+                            2)))) 1))
+                             (if ok6 0 (progn (print (cat "[FAIL] ml_mobile vision fixtures: " (cat (at r6 1) (at r6
+                                 2)))) 1)))))))))
 
 ;; One 120 s sanitized run check "<tier> ml_mobile <what>" of argv on tier t0, requiring want on stdout.
 (def- mlm-check ((t0 Tier) (what str) (argv (list str)) (want str)) -> Check
@@ -281,11 +313,13 @@
                      "[PASS] speech diff-ops")
           (mlm-check t0 "rt_speech_e2e (whisper en 2t)" (list se "whisper-e2e" (cat sdir "/whisper_en_f16kv.ampk") "2")
                      "[PASS] whisper-e2e")
-          (mlm-check t0 "rt_speech_e2e (whisper multi 2t)" (list se "whisper-e2e" (cat sdir "/whisper_multi_q8kv.ampk") "2")
+          (mlm-check t0 "rt_speech_e2e (whisper multi 2t)" (list se "whisper-e2e" (cat sdir "/whisper_multi_q8kv.ampk")
+              "2")
                      "[PASS] whisper-e2e")
           (mlm-check t0 "rt_speech_e2e (whisper state)"
                      (list se "whisper-state" (cat sdir "/whisper_en_f16kv.ampk") (cat sdir "/whisper_multi_q8kv.ampk")
-                           (cat sdir "/whisper_30s.ampk") (cat sdir "/whisper_enc_fault.ampk") (cat sdir "/bad_wmeta_1.ampk")
+                           (cat sdir "/whisper_30s.ampk") (cat sdir "/whisper_enc_fault.ampk") (cat sdir
+                               "/bad_wmeta_1.ampk")
                            (cat sdir "/bad_wmeta_2.ampk") (cat sdir "/bad_wmeta_3.ampk") (cat sdir "/bad_wmeta_4.ampk")
                            (cat sdir "/bad_wmeta_5.ampk") (cat sdir "/bad_wmeta_6.ampk") (cat sdir "/bad_wmeta_7.ampk"))
                      "[PASS] whisper-state")
@@ -301,7 +335,8 @@
     (list (mlm-check t0 "rt_vision_e2e (diff-ops)" (list ve "diff-ops" (cat vdir "/vision_diff.txt"))
                      "[PASS] vision diff-ops")
           (mlm-check t0 "rt_vision_e2e (siglip f16 2t)"
-                     (list ve "vision-e2e" (cat vdir "/vis_sig_f16.ampk") "2" (cat vdir "/vis_vad.ampk")) "[PASS] vision-e2e")
+                     (list ve "vision-e2e" (cat vdir "/vis_sig_f16.ampk") "2" (cat vdir "/vis_vad.ampk"))
+                         "[PASS] vision-e2e")
           (mlm-check t0 "rt_vision_e2e (clip q8_0 l2 4t)" (list ve "vision-e2e" (cat vdir "/vis_clip_q8l2.ampk") "4")
                      "[PASS] vision-e2e")
           (mlm-check t0 "rt_vision_e2e (fault)"
@@ -326,7 +361,7 @@
                        "[PASS] l2-pad: Layout-2 padding rows (1..17, poisoned pad lanes) exact vs Layout-0")
             (mlm-check t0 "rt_kernel_unit (sample)"
                        (list (art wd t0 "ampk_rt_kernel_unit") "--sample" (cat rdir "/sampler_vectors.txt"))
-                       "[PASS] sampler oracle: 75 vectors bit-exact with ref_sample.aln")
+                       "[PASS] sampler oracle: 76 vectors bit-exact with ref_sample.aln")
             (mlm-check t0 "rt_runtime_alien (e2e llama 4t)"
                        (list (art wd t0 "ampk_rt_runtime_alien") "--e2e" (cat rdir "/synth_llama.ampk") "4" "0" "path")
                        "[PASS] e2e")
@@ -411,12 +446,14 @@
                (append (tier-base t0) (list "-o" (art wd t0 "stage0_vm") "tools/bootstrap/stage0_vm.c" "-lm"))
                nil nil 300)
           (vec (cat (tier-name t0) " ml_mobile ampk_fenv.o")
-               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c"
+               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (list "-frounding-math" "-c"
+                   "ext/ml_mobile/ampk_fenv.c"
                                                                                       "-o" (art wd t0 "ampk_fenv.o")))))
                nil nil 300)
           (vec (cat (tier-name t0) " ml_mobile ampk_tier_dotprod.o")
-               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "dotprod") (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c"
-                                                                                          "-o" (art wd t0 "ampk_tier_dotprod.o")))))
+               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "dotprod") (list "-c"
+                   "ext/ml_mobile/ampk_tier_dotprod.c"
+                                  "-o" (art wd t0 "ampk_tier_dotprod.o")))))
                nil nil 300)
           (alien-s-leaf-job (cat (tier-name t0) " touch am_core_leaf_s.o") "lib/touch/am_core_leaf_s.aln"
                             (art wd t0 "am_core_leaf_s.o"))
@@ -425,8 +462,9 @@
           (alien-s-leaf-job (cat (tier-name t0) " touch am_core_reload_leaf_s.o") "lib/touch/am_core_reload_leaf_s.aln"
                             (art wd t0 "am_core_reload_leaf_s.o"))
           (vec (cat (tier-name t0) " ml_mobile ampk_tier_i8mm.o")
-               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "i8mm") (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c"
-                                                                                          "-o" (art wd t0 "ampk_tier_i8mm.o")))))
+               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "i8mm") (list "-c"
+                   "ext/ml_mobile/ampk_tier_i8mm.c"
+                                  "-o" (art wd t0 "ampk_tier_i8mm.o")))))
                nil nil 300))))
 
 ;; Paths of one tier's prebuilt Touch core objects.
@@ -491,7 +529,7 @@
                            (append (cons "-Iext/touch/core" (cons "-pthread" extra))
                                    (append srcs
                                            (append (core-objs wd t0 (touch-core) nil)
-                                                   (list (art wd t0 "am_core_leaf_s.o") (art wd t0 "am_core_aot_leaf_s.o")
+                                  (list (art wd t0 "am_core_leaf_s.o") (art wd t0 "am_core_aot_leaf_s.o")
                                                          (art wd t0 "am_core_reload_leaf_s.o")
                                                          "-lm" "-o" (art wd t0 h))))))
                    nil nil 300)
@@ -533,7 +571,7 @@
                       (append (append (mlm-format-checks wd t0) (mlm-fenv-checks wd t0 (mlm-tiers)))
                               (append (smoke-checks vm nm (stage0-smokes) nil)
                                       (cons (make-check (vec (cat nm " touch test_r79_aot_str_pool_c")
-                                                             (list (art wd t0 "test_r79_aot_str_pool_c") (cat wd "/touch-str-pool"))
+                                  (list (art wd t0 "test_r79_aot_str_pool_c") (cat wd "/touch-str-pool"))
                                                              (san-env) nil 120)
                                                         "[PASS] big10")
                                             (touch-checks wd t0 (touch-harnesses) nil)))))))))
@@ -545,7 +583,8 @@
 ;; One Valgrind Memcheck check of argv (exit 99 on any error) treating the leak kinds in kinds as errors.
 (def- vg-check-kinds ((vg str) (kinds str) (what str) (timeout i64) (want str) (argv (list str))) -> Check
   (make-check (vec (cat "Valgrind " what)
-                   (append (list vg "-q" "--leak-check=full" (cat "--errors-for-leak-kinds=" kinds) "--error-exitcode=99") argv)
+                   (append (list vg "-q" "--leak-check=full" (cat "--errors-for-leak-kinds=" kinds)
+                       "--error-exitcode=99") argv)
                    nil nil timeout)
               want))
 
@@ -570,22 +609,26 @@
         nil
         (let ((fh (art wd trap "ampk_format_harness")) (th (art wd trap "ampk_tok_harness")))
           (list (vg-check vg "ml_mobile rt_format_harness (format fixtures)" 600 "[PASS] format harness"
-                          (list fh (cat wd "/mlm-format/format_fixtures.bin") (cat wd "/mlm-format/format_expected.txt")))
+                          (list fh (cat wd "/mlm-format/format_fixtures.bin") (cat wd
+                              "/mlm-format/format_expected.txt")))
                 (vg-check vg "ml_mobile rt_format_harness (plan fixtures)" 600 "[PASS] format harness"
                           (list fh (cat wd "/mlm-plan/plan_fixtures.bin") (cat wd "/mlm-plan/plan_expected.txt")))
-                (vg-check vg "ml_mobile rt_format_harness (malformed fixture)" 300 "rc=2:[FAIL] truncated fixture record"
+                (vg-check vg "ml_mobile rt_format_harness (malformed fixture)" 300
+                    "rc=2:[FAIL] truncated fixture record"
                           (list fh (cat wd "/mlm-format/malformed_fixtures.bin")))
                 (vg-check vg "ml_mobile rt_tok_harness (tokenizer cases)" 600 "[PASS] tok_harness"
                           (list th (cat wd "/mlm-tok/tok_cases.bin")))
                 (vg-check vg "ml_mobile rt_tok_harness (malformed cases)" 300 "rc=2:[FAIL] tok_harness truncated model"
                           (list th (cat wd "/mlm-tok/malformed_cases.bin"))))))
       (list (make-check (vec "Valgrind ml_mobile rt_kernels_harness (valid + malformed KHV1)"
-                             (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_kernels_bitexact.aln" "--valgrind" vg
+                             (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_kernels_bitexact.aln"
+                                 "--valgrind" vg
                                    (cat wd "/vg-kernels"))
                              nil nil 1200)
                         "[PASS] valgrind kernels harness: valid vectors and malformed KHV1 canaries memcheck-clean")
             (make-check (vec "Valgrind ml_mobile rt_msl_cpu_emu (smoke + malformed argument)"
-                             (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_metal_emu.aln" "--valgrind" vg
+                             (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_metal_emu.aln" "--valgrind"
+                                 vg
                                    (cat wd "/vg-msl"))
                              nil nil 1200)
                         "[PASS] valgrind msl_cpu_emu: smoke run and malformed-argument rejection memcheck-clean")))))
@@ -604,17 +647,21 @@
                     (list (art wd trap "test_r60_view_order_regress_c")))
           (vg-check vg "touch test_r79_vnode_admission_c" 300 "0 mismatches"
                     (list (art wd trap "test_r79_vnode_admission_c")))
-          (vg-check vg "touch test_wave3_amev_validation_c" 300 "[PASS]" (list (art wd trap "test_wave3_amev_validation_c")))
+          (vg-check vg "touch test_wave3_amev_validation_c" 300 "[PASS]" (list (art wd trap
+              "test_wave3_amev_validation_c")))
           (vg-check vg "touch test_r79_aot_str_pool_c" 300 "[PASS] big10"
                     (list (art wd trap "test_r79_aot_str_pool_c") (cat wd "/touch-str-pool")))
           (vg-check vg "ml_mobile rt_speech_e2e (diff-ops)" 300 "[PASS] speech diff-ops"
                     (list (art wd trap "ampk_rt_speech_e2e") "diff-ops" (cat wd "/mlm-speech/diff_vectors.txt")))
           (vg-check vg "ml_mobile rt_speech_e2e (whisper en 2t)" 300 "[PASS] whisper-e2e"
-                    (list (art wd trap "ampk_rt_speech_e2e") "whisper-e2e" (cat wd "/mlm-speech/whisper_en_f16kv.ampk") "2"))
+                    (list (art wd trap "ampk_rt_speech_e2e") "whisper-e2e" (cat wd "/mlm-speech/whisper_en_f16kv.ampk")
+                        "2"))
           (vg-check vg "ml_mobile rt_speech_e2e (whisper multi 2t)" 300 "[PASS] whisper-e2e"
-                    (list (art wd trap "ampk_rt_speech_e2e") "whisper-e2e" (cat wd "/mlm-speech/whisper_multi_q8kv.ampk") "2"))
+                    (list (art wd trap "ampk_rt_speech_e2e") "whisper-e2e" (cat wd
+                        "/mlm-speech/whisper_multi_q8kv.ampk") "2"))
           (vg-check vg "ml_mobile rt_speech_e2e (whisper state)" 300 "[PASS] whisper-state"
-                    (list (art wd trap "ampk_rt_speech_e2e") "whisper-state" (cat wd "/mlm-speech/whisper_en_f16kv.ampk")
+                    (list (art wd trap "ampk_rt_speech_e2e") "whisper-state" (cat wd
+                        "/mlm-speech/whisper_en_f16kv.ampk")
                           (cat wd "/mlm-speech/whisper_multi_q8kv.ampk") (cat wd "/mlm-speech/whisper_30s.ampk")
                           (cat wd "/mlm-speech/whisper_enc_fault.ampk") (cat wd "/mlm-speech/bad_wmeta_1.ampk")
                           (cat wd "/mlm-speech/bad_wmeta_2.ampk") (cat wd "/mlm-speech/bad_wmeta_3.ampk")
@@ -628,7 +675,8 @@
           (vg-check vg "ml_mobile rt_vision_e2e (siglip q8_0 l1 1t)" 600 "[PASS] vision-e2e"
                     (list (art wd trap "ampk_rt_vision_e2e") "vision-e2e" (cat wd "/mlm-vision/vis_sig_q8l1.ampk") "1"))
           (vg-check vg "ml_mobile rt_vision_e2e (clip q8_0 l2 4t)" 600 "[PASS] vision-e2e"
-                    (list (art wd trap "ampk_rt_vision_e2e") "vision-e2e" (cat wd "/mlm-vision/vis_clip_q8l2.ampk") "4"))
+                    (list (art wd trap "ampk_rt_vision_e2e") "vision-e2e" (cat wd "/mlm-vision/vis_clip_q8l2.ampk")
+                        "4"))
           (vg-check vg "ml_mobile rt_vision_e2e (fault)" 300 "[PASS] vision-fault"
                     (list (art wd trap "ampk_rt_vision_e2e") "vision-fault" (cat wd "/mlm-vision/vis_sig_fault.ampk")
                           (cat wd "/mlm-vision/vis_sig_q8l1.ampk")))
@@ -639,20 +687,26 @@
                     "[PASS] l2-pad: Layout-2 padding rows (1..17, poisoned pad lanes) exact vs Layout-0"
                     (list (art wd trap "ampk_rt_kernel_unit") "--l2-pad"))
           (vg-check vg "ml_mobile rt_kernel_unit (sample)" 300
-                    "[PASS] sampler oracle: 75 vectors bit-exact with ref_sample.aln"
+                    "[PASS] sampler oracle: 76 vectors bit-exact with ref_sample.aln"
                     (list (art wd trap "ampk_rt_kernel_unit") "--sample" (cat wd "/mlm-runtime/sampler_vectors.txt")))
           (vg-check-kinds vg "definite,indirect,possible" "ml_mobile rt_runtime_alien (e2e llama reader)" 300
                           "[PASS] e2e reader t=2 w=0"
-                          (list (art wd trap "ampk_rt_runtime_alien") "--e2e" (cat wd "/mlm-runtime/synth_llama.ampk") "2"
+                          (list (art wd trap "ampk_rt_runtime_alien") "--e2e" (cat wd "/mlm-runtime/synth_llama.ampk")
+                              "2"
                                 "0" "reader"))
-          (vg-check-kinds vg "definite,indirect,possible" "ml_mobile rt_runtime_alien (ffi)" 300 "[PASS] ffi handle-table"
+          (vg-check-kinds vg "definite,indirect,possible" "ml_mobile rt_runtime_alien (ffi)" 300
+              "[PASS] ffi handle-table"
                           (list (art wd trap "ampk_rt_runtime_alien") "--ffi" (cat wd "/mlm-runtime/synth_llama.ampk")))
-          (vg-check-kinds vg "definite,indirect,possible" "ml_mobile rt_runtime_state (state)" 300 "[PASS] state machine"
+          (vg-check-kinds vg "definite,indirect,possible" "ml_mobile rt_runtime_state (state)" 300
+              "[PASS] state machine"
                           (list (art wd trap "ampk_rt_runtime_state") "--state" (cat wd "/mlm-runtime/synth_llama.ampk")
                                 (cat wd "/mlm-runtime/synth_nan.ampk")))
-          (vg-check-kinds vg "definite,indirect,possible" "ml_mobile rt_runtime_state (admission)" 300 "[PASS] admission"
-                          (list (art wd trap "ampk_rt_runtime_state") "--admission" (cat wd "/mlm-runtime/synth_llama.ampk")))
-          (vg-check-kinds vg "definite,indirect,possible" "ml_mobile rt_runtime_state (pool-audit)" 300 "[PASS] pool-audit"
+          (vg-check-kinds vg "definite,indirect,possible" "ml_mobile rt_runtime_state (admission)" 300
+              "[PASS] admission"
+                          (list (art wd trap "ampk_rt_runtime_state") "--admission" (cat wd
+                              "/mlm-runtime/synth_llama.ampk")))
+          (vg-check-kinds vg "definite,indirect,possible" "ml_mobile rt_runtime_state (pool-audit)" 300
+              "[PASS] pool-audit"
                           (list (art wd trap "ampk_rt_runtime_state") "--pool-audit")))))
 
 ;; Print the last 12 lines of a failing job's output so the diagnostic stays readable.
@@ -700,9 +754,17 @@
 
 ;; Run a job list on up to 16 parallel workers and report it by exit status; returns the failure count.
 (def- run-phase ((specs (list any))) -> i64 (!io !fs-ro !exec !actors !try)
-  (report (sh/run-parallel 16 specs) (no-wants specs nil) 0))
+  (report (sh/run-parallel (san-jobs (cdr (sys-argv))) specs) (no-wants specs nil) 0))
 
-;; Link job of one tier's ml_mobile harness ampk_<stem> from defs, srcs, the five freestanding native leaf objects,
+;; Bound both compilation and execution on shared hosts without increasing the existing default.
+(def- san-jobs ((args (list str))) -> i64
+  (cond
+    ((null args) 16)
+    ((not (equal (car args) "--jobs")) (san-jobs (cdr args)))
+    (t (let ((n (if (null (cdr args)) nil (s/parse-pos-int (cadr args)))))
+         (cond ((null n) (error "--jobs needs a positive integer")) ((fx> n 16) 16) (t n))))))
+
+;; Link each runtime harness with the core and FP/SIMD leaves shared across sanitizer tiers,
 ;; mlm_<stem>.o and the tier's FP-environment, DotProd and I8MM objects.
 (def- mlm-native-link-job ((wd str) (t0 Tier) (stem str) (defs (list str)) (srcs (list str))) -> any (!io !exec)
   (vec (cat (tier-name t0) " ml_mobile " stem " build")
@@ -710,7 +772,7 @@
                (append (mlm-flags)
                        (append defs
                                (append (mlm-isa "")
-                                       (append srcs
+                                       (append srcs (mlm-fp-objs wd (mlm-fp-names))
                                                (list (sh/path-join wd "mlm_open_native_fits.o")
                                                      (sh/path-join wd "mlm_open_native_proc.o")
                                                      (sh/path-join wd "mlm_metal_meta_native.o")
@@ -742,7 +804,7 @@
                                       (cons "-DADM_NO_NATIVE_ENGINE"
                                             (cons "-Iext/db_mobile/core"
                                                   (append (dbm-core-srcs wd)
-                                                          (list "-pthread" "-lm" "-o" (art wd t0 "dbm_c_store_conformance"))))))
+                                  (list "-pthread" "-lm" "-o" (art wd t0 "dbm_c_store_conformance"))))))
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile format_harness build")
                               (append (tier-base t0) (append (mlm-flags)
@@ -751,25 +813,35 @@
                                     "-pthread" "-lm" "-o" (art wd t0 "ampk_format_harness"))))))
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile tok_harness build")
-                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-tok-srcs) (list (sh/path-join wd "mlm_rt_tok_harness.o") "-pthread" "-lm" "-o" (art wd t0 "ampk_tok_harness"))))))
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-tok-srcs)
+                                  (list (sh/path-join wd "mlm_rt_tok_harness.o") "-pthread" "-lm" "-o" (art wd t0
+                                  "ampk_tok_harness"))))))
                               nil nil 300)
-                   (cons (mlm-native-link-job wd t0 "rt_ffi_e2e" (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1") (mlm-rt-common-srcs wd))
+                   (cons (mlm-native-link-job wd t0 "rt_ffi_e2e" (list "-DAMPK_SPEECH_STRONG=1"
+                       "-DAMPK_VISION_STRONG=1") (mlm-rt-common-srcs wd))
                    (cons (vec (cat (tier-name t0) " ml_mobile rt_kernel_unit build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "")
+                                      (mlm-fp-objs wd (list "scalar" "math" "sample"))
                                       (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_sample.c"
                                             (sh/path-join wd "mlm_rt_kernel_unit.o") (art wd t0 "ampk_fenv.o")
                                             "-pthread" "-lm" "-o" (art wd t0 "ampk_rt_kernel_unit")))))
                               nil nil 300)
-                   (cons (mlm-native-link-job wd t0 "rt_runtime_alien" (list "-DAMPK_SPEECH_STRONG=1") (mlm-rt-common-srcs wd))
-                   (cons (mlm-native-link-job wd t0 "rt_runtime_state" (list "-DAMPK_SPEECH_STRONG=1") (mlm-rt-state-srcs wd))
-                   (cons (mlm-native-link-job wd t0 "rt_speech_e2e" (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_SPEECH_WB_BRIDGE") (mlm-speech-srcs wd))
-                   (cons (mlm-native-link-job wd t0 "rt_vision_e2e" (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1" "-DAMPK_VISION_WB_BRIDGE") (mlm-vision-srcs wd))
+                   (cons (mlm-native-link-job wd t0 "rt_runtime_alien" (list "-DAMPK_SPEECH_STRONG=1")
+                       (mlm-rt-common-srcs wd))
+                   (cons (mlm-native-link-job wd t0 "rt_runtime_state" (list "-DAMPK_SPEECH_STRONG=1")
+                       (mlm-rt-state-srcs wd))
+                   (cons (mlm-native-link-job wd t0 "rt_speech_e2e" (list "-DAMPK_SPEECH_STRONG=1"
+                       "-DAMPK_SPEECH_WB_BRIDGE") (mlm-speech-srcs wd))
+                   (cons (mlm-native-link-job wd t0 "rt_vision_e2e" (list "-DAMPK_SPEECH_STRONG=1"
+                       "-DAMPK_VISION_STRONG=1" "-DAMPK_VISION_WB_BRIDGE") (mlm-vision-srcs wd))
                    (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
-                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-srcs) (list (sh/path-join wd "mlm_rt_fenv_test.o")
-                                                                                                  (art wd t0 "ampk_fenv.o")
-                                                                                                  (art wd t0 "ampk_tier_dotprod.o")
-                                                                                                  (art wd t0 "ampk_tier_i8mm.o")
-                                                                                                  "-pthread" "-lm" "-o" (art wd t0 "ampk_fenv_test"))))))
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-srcs)
+                                  (mlm-fp-objs wd (list "scalar" "math"))
+                                        (list (sh/path-join wd "mlm_rt_fenv_test.o")
+                                  (art wd t0 "ampk_fenv.o")
+                                  (art wd t0 "ampk_tier_dotprod.o")
+                                  (art wd t0 "ampk_tier_i8mm.o")
+                                  "-pthread" "-lm" "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)
                          (cons (touch-str-pool-link-spec wd t0)
                                (link-specs wd t0 (touch-harnesses) nil))))))))))))))
@@ -790,7 +862,8 @@
                                (cons (dbm-host-codec-spec wd)
                                (cons (dbm-alien-s-spec wd "adm_core_leaf_s" "lib/db_mobile/adm_core_leaf_s.aln")
                                (cons (dbm-alien-s-spec wd "adm_store_leaf_s" "lib/db_mobile/adm_store_leaf_s.aln")
-                               (cons (dbm-alien-s-spec wd "adm_store_posix_leaf_s" "ext/db_mobile/core/adm_store_posix_leaf_s.aln")
+                               (cons (dbm-alien-s-spec wd "adm_store_posix_leaf_s"
+                                   "ext/db_mobile/core/adm_store_posix_leaf_s.aln")
                                (cons (dbm-alien-s-spec wd "adm_core_s" "ext/db_mobile/core/adm_core_s.aln")
                                (cons (dbm-conf-spec wd)
                                (cons (mlm-fs-leaf-spec wd "ml_mobile open_native_fits.o build"
@@ -812,7 +885,8 @@
                                                        "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-view-src"
                                                        "mlm_ampk_view_s.o")
                                (mlm-rt-specs wd (mlm-rt-rows)
-                               (cons (touch-str-pool-emit-spec wd)
+                               (append (mlm-fp-jobs wd (dbm-host-target) (mlm-fp-names))
+                                       (list (touch-str-pool-emit-spec wd))
                                (cons (touch-str-pool-aln-spec wd)
                                (touch-aln-specs wd (touch-harnesses)
                                      (tier-jobs wd tiers 'compile nil))))))))))))))))))))))
@@ -823,9 +897,10 @@
           lbad
           (let* ((fbad (fx+ (mlm-format-emit wd) (mlm-malformed-emit wd)))
                  (checks (drop-format-checks (append (tier-jobs wd tiers 'run nil)
-                                                     (append (valgrind-checks wd trap vg) (valgrind-migrated-checks wd trap vg)))
+                                  (append (valgrind-checks wd trap vg) (valgrind-migrated-checks wd trap vg)))
                                              (fx> fbad 0))))
-            (fx+ fbad (report (sh/run-parallel 16 (check-specs checks nil)) (check-wants checks nil) 0))))))))
+            (fx+ fbad (report (sh/run-parallel (san-jobs (cdr (sys-argv))) (check-specs checks nil))
+                              (check-wants checks nil) 0))))))))
 
 ;; The checks without the container fixture replays when their fixtures could not be written (that failure is
 ;; already counted).
@@ -858,11 +933,13 @@
 (def- print-ccs ((ccs (list str))) -> bool !io
   (if (null ccs) t (progn (print (cat "  compiler: " (car ccs))) (print-ccs (cdr ccs)))))
 
-;; Final verdict: failures (or a --strict missing ASan+UBSan or Valgrind toolchain) exit 1; skips are reported, never PASS-counted.
+;; Final verdict: failures (or a --strict missing ASan+UBSan or Valgrind toolchain) exit 1; skips are reported, never
+;; PASS-counted.
 (def- verdict ((bad i64) (strict-bad bool) (nskip i64)) -> i64 !io
   (cond
     ((fx> bad 0) (progn (print "[FAIL] run_sanitizers_test") 1))
-    (strict-bad (progn (print "[FAIL] run_sanitizers_test: --strict requires working ASan+UBSan and Valgrind toolchains") 1))
+    (strict-bad (progn (print
+        "[FAIL] run_sanitizers_test: --strict requires working ASan+UBSan and Valgrind toolchains") 1))
     ((fx> nskip 0) (progn (print (cat "[PASS] run_sanitizers_test PASSED WITH " (str nskip) " SKIP(S)")) 0))
     (t (progn (print "[PASS] run_sanitizers_test ALL PASSED") 0))))
 
@@ -881,12 +958,20 @@
              (vg (sh/which "valgrind"))
              (vg-run (and (not (null vg)) (not (null trap))))
              (_v (cond
-                   ((null vg) (print "[SKIP] Valgrind leak & memory checks (stage0_vm, ml_mobile rt_speech_e2e/rt_vision_e2e/rt_runtime_alien/rt_runtime_state/rt_kernel_unit/rt_format_harness/rt_tok_harness/rt_kernels_harness/rt_msl_cpu_emu): valgrind not found"))
-                   ((null trap) (print "[SKIP] Valgrind leak & memory checks (stage0_vm, ml_mobile rt_speech_e2e/rt_vision_e2e/rt_runtime_alien/rt_runtime_state/rt_kernel_unit/rt_format_harness/rt_tok_harness): UBSan-trap tier unavailable"))
+                   ((null vg) (print
+                       (cat "[SKIP] Valgrind leak & memory checks (stage0_vm, ml_mobile"
+                            " rt_speech_e2e/rt_vision_e2e/rt_runtime_alien/rt_runtime_state/rt_kernel"
+                            "_unit/rt_format_harness/rt_tok_harness/rt_kernels_harness/rt_msl_cpu_emu"
+                            "): valgrind not found")))
+                   ((null trap) (print
+                       (cat "[SKIP] Valgrind leak & memory checks (stage0_vm, ml_mobile"
+                            " rt_speech_e2e/rt_vision_e2e/rt_runtime_alien/rt_runtime_state/rt_kernel"
+                            "_unit/rt_format_harness/rt_tok_harness): UBSan-trap tier unavailable")))
                    (t (print (cat "  valgrind: " vg)))))
              (tiers (tiers-of (list asan trap) nil))
              (dp-unknown (mlm-dotprod-unknown))
-             (_d (if dp-unknown (print "[SKIP] ml_mobile fenv_test dotprod: the host DotProd probe is unavailable") nil))
+             (_d (if dp-unknown (print "[SKIP] ml_mobile fenv_test dotprod: the host DotProd probe is unavailable")
+                 nil))
              (nskip (fx+ (fx+ (if (null asan) 1 0) (if dp-unknown 1 0)) (fx+ (if (null trap) 1 0) (if vg-run 0 1))))
              (bad (if (null tiers)
                     0

@@ -28,6 +28,10 @@
   (extern-c x-silu-row "kh_silu_row" ((x c-ptr) (y c-ptr) (out c-ptr) (n u32)) -> i32)
   (extern-c x-simd4-quad "kh_simd4_quad" ((x c-ptr) (ev4 c-ptr) (sv4 c-ptr)) -> i32)
   (extern-c x-store-f16 "kh_store_f16" ((x c-ptr) (dst c-ptr) (n u32)) -> i32)
+  (extern-c x-math-log "ampk_math_e10_log_f32" ((x f32)) -> f32)
+  (extern-c x-math-log10 "ampk_math_e10_log10_f32" ((x f32)) -> f32)
+  (extern-c x-math-sqrt "ampk_math_e10_sqrt_f32" ((x f32)) -> f32)
+  (extern-c x-math-exp "ampk_math_e10_exp_f32" ((x f32)) -> f32)
 
   ;; Guarded input buffers and individually allocated C-facing scratch buffers.
   (struct KhBufs
@@ -436,6 +440,18 @@
                       (g (x-scalar-op (fx- tag 20) a b))
                       (nm (cond ((fx= tag 22) "MAX") ((fx= tag 23) "MIN") (t "RELU"))))
                  (cons (fx+ p need) (if (fx= g w) nf (report nf nm idx g w)))))))
+          ((and (fx>= tag 25) (fx<= tag 28))
+           (if (or (not (fx= aux 0)) (not (fx= n 0)) (fx< (fx- nlen p) 8)) (cons -1 nf)
+             (let* ((a (ffi-read-u32 buf p))
+                    (w (ffi-read-u32 buf (fx+ p 4)))
+                    (af (f32-bits->f64 a))
+                    (gf (cond ((fx= tag 25) (x-math-log af))
+                              ((fx= tag 26) (x-math-log10 af))
+                              ((fx= tag 27) (x-math-sqrt af))
+                              (t (x-math-exp af))))
+                    (g (f64->f32-bits gf))
+                    (nm (cond ((fx= tag 25) "LOGF") ((fx= tag 26) "LOG10") ((fx= tag 27) "SQRT") (t "EXPF"))))
+               (cons (fx+ p 8) (if (fx= g w) nf (report nf nm idx g w))))))
           (t (cons -1 nf))))))
 
   ;; Replay all KHV1 records from pos..nlen; returns #(rec-count malformed-flag nfail).

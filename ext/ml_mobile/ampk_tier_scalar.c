@@ -1,6 +1,6 @@
-/* AMPK scalar tier: portable C11 reference kernels every other tier must match bit-for-bit
- * (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 4.3, 5.3, 5.4 and 5.5). Compiled minsize on AArch64/Wasm32. */
+/* Keep packed dot and quantization here until portable SIMD supports widening and narrowing. */
 #include "ampk_kernels.h"
+#include "ampk_internal.h"
 
 #if (defined(__aarch64__) || defined(__wasm__)) && defined(__clang__)
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
@@ -155,11 +155,9 @@ AMPK_SCALAR_QK_WRAP(q6_k, 1, dot_q6_k_strided_scalar, AMPK_Q6_K_BYTES, 192u, 0u,
 #undef AMPK_SCALAR_Q_WRAP
 #undef AMPK_SCALAR_QK_WRAP
 
-/* Eight interleaved partial sums, element e into p[e mod 8], combined pairwise (Section 5.5). */
+AMPK_INTERNAL float ampk_scalar_e10_dot_f32(AMPK_RO, AMPK_RO);
 float ampk_dot_f32_scalar(const float *x, const float *y, size_t n) {
-    float p[8] = {0.0f};
-    for (size_t e = 0u; e < n; e++) p[e & 7u] += x[e] * y[e];
-    return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+    return n ? ampk_scalar_e10_dot_f32(x, (int64_t)n, y, (int64_t)n) : 0.0f;
 }
 
 const ampk_tier ampk_tier_scalar = AMPK_TIER_INIT(
