@@ -374,11 +374,14 @@
   ;; An index with no series.
   (def index-empty () -> Index (make-index (map) 0))
 
-  ;; Adds series id (the next id: index-count) with label set xs.
+  ;; Adds series id (the next id: index-count) with label set xs, deduplicating exact postings on duplicate labels.
   (def- index-add-loop ((pm (map str (map str (pvec i64)))) (xs (list Label)) (id i64)) -> (map str (map str (pvec i64)))
     (if (null xs) pm
-      (let* ((l (car xs)) (vm (get-or pm (label-name l) (map))) (ids (get-or vm (label-value l) (pvec-empty))))
-        (index-add-loop (put pm (label-name l) (put vm (label-value l) (pvec-push ids id))) (cdr xs) id))))
+      (let* ((l (car xs)) (nm (label-name l)) (val (label-value l))
+             (vm (get-or pm nm (map))) (ids (get-or vm val (pvec-empty)))
+             (ni (pvec-len ids))
+             (ids2 (if (and (fx> ni 0) (fx= (pvec-ref ids (fx- ni 1)) id)) ids (pvec-push ids id))))
+        (index-add-loop (put pm nm (put vm val ids2)) (cdr xs) id))))
 
   ;; The index with series (index-count ix) added under label set xs.
   (def index-add ((ix Index) (xs (list Label))) -> Index
@@ -512,11 +515,13 @@
         ((fx> na (fxshl nb 2)) (intersect-two-gallop b 0 nb a 0 na nil 0))
         (t (intersect-two-merge a (fx- na 1) b (fx- nb 1) nil 0)))))
 
-  ;; Intersects ascending id list ids (length nids) with each posting pvec in pvs.
-  (def- intersect-all-pvecs ((ids (list i64)) (nids i64) (pvs (list (pair i64 (pvec i64))))) -> (list i64)
-    (if (or (fx= nids 0) (null pvs)) ids
-      (bind ((ids2 (list i64)) (n2 i64)) (intersect-list-pvec ids nids (cdr (car pvs)))
-        (intersect-all-pvecs ids2 n2 (cdr pvs)))))
+  ;; Intersects ascending id list ids (length nids) with each posting pvec in pvs, skipping universal postings (len == cnt).
+  (def- intersect-all-pvecs ((ids (list i64)) (nids i64) (pvs (list (pair i64 (pvec i64)))) (cnt i64)) -> (list i64)
+    (cond
+      ((or (fx= nids 0) (null pvs)) ids)
+      ((fx= (car (car pvs)) cnt) (intersect-all-pvecs ids nids (cdr pvs) cnt))
+      (t (bind ((ids2 (list i64)) (n2 i64)) (intersect-list-pvec ids nids (cdr (car pvs)))
+           (intersect-all-pvecs ids2 n2 (cdr pvs) cnt)))))
 
   ;; Merges two ascending-length lists of (len . pvec) pairs in O(|a| + |b|) time, O(1) stack.
   (def- merge-pv-two ((a (list (pair i64 (pvec i64)))) (b (list (pair i64 (pvec i64))))
@@ -556,8 +561,8 @@
          (if (fx<= (car a) (car b)) pvs (list b a))))
       (t (merge-pv-all (wrap-pv-runs pvs nil)))))
 
-  ;; Partitions ms into deduplicated exact non-empty MEq (len . pvec) pairs and non-MEq/empty-MEq residuals;
-  ;; tracks empty-string MEq in seen to drop duplicate (name "") matchers and reject contradictions in O(1).
+  ;; Partitions ms into deduplicated exact non-empty MEq (len . pvec) pairs and residual matchers;
+  ;; returns (values ok sorted-pvs rem) where ok is nil when contradictory or empty MEq matchers exist.
   (def- split-eq-postings ((ix Index) (ms (list Matcher)) (seen (!map str str))
                            (pvs (list (pair i64 (pvec i64)))) (rem (list Matcher))) -> (values bool (list (pair i64 (pvec i64))) (list Matcher))
     (if (null ms)
@@ -588,11 +593,11 @@
       (cond
         ((not ok) (values nil nil))
         ((pairp pvs)
-         (let ((p0 (cdr (car pvs))) (rest (cdr pvs)))
-           (if (null rest)
+         (let ((p0 (cdr (car pvs))) (rest (cdr pvs)) (cnt (index-count ix)))
+           (if (or (null rest) (fx= (car (car rest)) cnt))
              (values (pvec-list p0 (fx- (pvec-len p0) 1) nil) rem)
              (bind ((ids0 (list i64)) (n0 i64)) (intersect-two-pvecs p0 (cdr (car rest)))
-               (values (intersect-all-pvecs ids0 n0 (cdr rest)) rem)))))
+               (values (intersect-all-pvecs ids0 n0 (cdr rest) cnt) rem)))))
         (t (let ((other (first-narrowing rem nil)))
              (if (null other)
                (values (_cu/all-ids (fx- (index-count ix) 1) nil) rem)

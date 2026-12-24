@@ -48,13 +48,19 @@
   ;; An immutable Gorilla chunk and its pruning metadata (min and max ignore NaN; sum is sequential).
   (struct Chunk (start int) (end int) (count i64) (vmin f64) (vmax f64) (vsum f64) (data str))
 
-  ;; A head sample awaiting the next chunk cut: timestamp, f64 value, and raw 64-bit bits (-1 when from f64).
-  (struct Pending (ts int) (val f64) (raw-bits int))
+  ;; Constructs a pair-encoded pending head sample (ts . (val . raw-bits)).
+  (defmacro make-pending (ts val rb) `(cons ,ts (cons ,val ,rb)))
+  ;; Timestamp of a pending head sample.
+  (defmacro pending-ts (p) `(car ,p))
+  ;; f64 value of a pending head sample.
+  (defmacro pending-val (p) `(car (cdr ,p)))
+  ;; Raw 64-bit IEEE value bits of a pending head sample (-1 when from f64).
+  (defmacro pending-raw-bits (p) `(cdr (cdr ,p)))
 
   ;; A series: id, canonical labels, sealed chunks oldest first, head samples newest first, head size, the
   ;; oldest head timestamp (meaningful when head-n > 0), total sample count and last timestamp (meaningful when
   ;; nsamples > 0).
-  (struct Series (id i64) (labels (list ix/Label)) (chunks (pvec Chunk)) (head (list Pending)) (head-n i64) (head-t0 int)
+  (struct Series (id i64) (labels (list ix/Label)) (chunks (pvec Chunk)) (head (list (pair int (pair f64 int)))) (head-n i64) (head-t0 int)
     (nsamples i64) (last-ts int))
 
   ;; The store: options, series by id, ids by label key, the inverted index and sample and chunk totals.
@@ -169,7 +175,7 @@
                (fx+ (tsdb-total db) dt) (fx+ (tsdb-nchunks db) dc)))
 
   ;; Fills ts (fixnum path) and vs directly from newest-first head list without reversing.
-  (def- fill-head-fx ((ps (list Pending)) (i i64) (ts !i64-vec) (vs !f64-vec) (has-raw bool))
+  (def- fill-head-fx ((ps (list (pair int (pair f64 int)))) (i i64) (ts !i64-vec) (vs !f64-vec) (has-raw bool))
     -> (values i64-vec f64-vec bool)
     (if (null ps)
       (values ts vs has-raw)
@@ -180,14 +186,13 @@
                       (or has-raw (>= rb 0))))))
 
   ;; Fills vs directly and collects timestamps into a list (BigInt path) from newest-first head list.
-  (def- fill-head-big ((ps (list Pending)) (i i64) (tacc (list int)) (vs !f64-vec) (has-raw bool))
+  (def- fill-head-big ((ps (list (pair int (pair f64 int)))) (i i64) (tacc (list int)) (vs !f64-vec) (has-raw bool))
     -> (values i64-vec f64-vec bool)
     (if (null ps)
       (values (i64-vec-from-list tacc) vs has-raw)
-      (let* ((p (car ps)) (rb (pending-raw-bits p)))
-        (fill-head-big (cdr ps) (fx- i 1) (cons (pending-ts p) tacc)
-                       (f64-vec-set vs i (pending-val p))
-                       (or has-raw (>= rb 0))))))
+      (let* ((p (car ps)) (rb (pending-raw-bits p))
+             ((vs2 !f64-vec) (f64-vec-set vs i (pending-val p))))
+        (fill-head-big (cdr ps) (fx- i 1) (cons (pending-ts p) tacc) vs2 (or has-raw (>= rb 0))))))
 
   ;; Materializes head of s into time-ordered (ts, vs, has-raw); uses zero-list fixnum path whenever endpoints are fixnums.
   (def- head-vecs ((s Series)) -> (values i64-vec f64-vec bool)
@@ -197,7 +202,7 @@
         (fill-head-big hd (fx- n 1) nil (f64-vec-make n 0.0) nil))))
 
   ;; Appends exact little-endian value bits of oldest-first pending list ps (preserving NaN payloads).
-  (def- pending-raw-bits-loop ((ps (list Pending)) (sb !strbuf)) -> str
+  (def- pending-raw-bits-loop ((ps (list (pair int (pair f64 int)))) (sb !strbuf)) -> str
     (if (null ps) (strbuf-to-str sb)
       (let* ((p (car ps)) (rb (pending-raw-bits p)))
         (pending-raw-bits-loop (cdr ps)
@@ -406,12 +411,17 @@
       ((r/Err e) (r/Err e))
       ((r/Ok sm) (r/Ok (if (and (<= lo (chunk-start c)) (>= hi (chunk-end c))) sm (q/slice-range sm lo hi))))))
 
-  ;; A decoded run of samples and the index range [a, b) of it that a query keeps (slicing is deferred to the one
-  ;; copy that joins the parts).
-  (struct Part (sm g/Samples) (a i64) (b i64))
+  ;; Constructs a pair-encoded sample slice part (sm . (a . b)).
+  (defmacro make-part (sm a b) `(cons ,sm (cons ,a ,b)))
+  ;; Underlying Samples of a slice part.
+  (defmacro part-sm (pt) `(car ,pt))
+  ;; Inclusive start index of a slice part.
+  (defmacro part-a (pt) `(car (cdr ,pt)))
+  ;; Exclusive end index of a slice part.
+  (defmacro part-b (pt) `(cdr (cdr ,pt)))
 
   ;; The part of samples sm with lo <= ts <= hi (whole when the run lies inside the range).
-  (def- part-of ((sm g/Samples) (lo int) (hi int) (whole bool)) -> Part
+  (def- part-of ((sm g/Samples) (lo int) (hi int) (whole bool)) -> (pair g/Samples (pair i64 i64))
     (let* ((ts (g/samples-ts sm)) (n (i64-vec-len ts)))
       (if whole (make-part sm 0 n)
         (let ((a (q/lower-bound ts lo 0 n))) (make-part sm a (q/upper-bound ts hi a n))))))
@@ -425,7 +435,8 @@
           (chunk-first-ge cs lo lo-i mid)))))
 
   ;; Decoded parts of the chunks i.. of cs that overlap [lo, hi] (chunks are in time order), reversed.
-  (def- chunks-range ((cs (pvec Chunk)) (i i64) (n i64) (lo int) (hi int) (lim g/TsdbLimits) (acc (list Part))) -> (r/Result (list Part) str)
+  (def- chunks-range ((cs (pvec Chunk)) (i i64) (n i64) (lo int) (hi int) (lim g/TsdbLimits) (acc (list (pair g/Samples (pair i64 i64)))))
+      -> (r/Result (list (pair g/Samples (pair i64 i64))) str)
     (if (fx>= i n) (r/Ok acc)
       (let ((c (pvec-ref cs i)))
         (if (> (chunk-start c) hi)
@@ -436,7 +447,7 @@
                                      (cons (part-of sm lo hi (and (<= lo (chunk-start c)) (>= hi (chunk-end c)))) acc))))))))
 
   ;; The head samples of s within [lo, hi], as a part (zero reverse, zero bits/pow-table).
-  (def- head-range ((s Series) (lo int) (hi int)) -> Part
+  (def- head-range ((s Series) (lo int) (hi int)) -> (pair g/Samples (pair i64 i64))
     (bind ((ts i64-vec) (vs f64-vec) (_raw bool)) (head-vecs s)
       (part-of (g/make-samples ts vs) lo hi nil)))
 
@@ -449,31 +460,23 @@
                         (q/fv-slice (g/samples-vals (part-sm pt)) (part-a pt) (part-b pt))))))
 
   ;; Total kept samples of parts.
-  (def- parts-len ((ps (list Part)) (acc i64)) -> i64
+  (def- parts-len ((ps (list (pair g/Samples (pair i64 i64)))) (acc i64)) -> i64
     (if (null ps) acc (parts-len (cdr ps) (fx+ acc (fx- (part-b (car ps)) (part-a (car ps)))))))
 
   ;; Copies the kept timestamps of parts into one vector from offset o (unit-step vectorizable copy).
-  (def- concat-ts ((ps (list Part)) (o i64) (out !i64-vec)) -> i64-vec
+  (def- concat-ts ((ps (list (pair g/Samples (pair i64 i64)))) (o i64) (out !i64-vec)) -> i64-vec
     (if (null ps) out
       (let* ((pt (car ps)) (a (part-a pt)) (m (fx- (part-b pt) a)))
         (concat-ts (cdr ps) (fx+ o m) (copy-ts (g/samples-ts (part-sm pt)) a o 0 m out)))))
 
-  ;; 4x-unrolled unit-step copy of fixnum v[a..a+m) into out[o..o+m) (cuts loop overhead 4x!).
+  ;; Unit-step copy of fixnum v[a..a+m) into out[o..o+m) (compact cold fallback for series-range-slow).
   (def- copy-ts ((v i64-vec) (a i64) (o i64) (k i64) (m i64) (out !i64-vec)) -> !i64-vec
-    (cond
-      ((fx<= (fx+ k 4) m)
-       (let* ((ak (fx+ a k)) (ok (fx+ o k))
-              (x0 (i64-vec-ref v ak)) (x1 (i64-vec-ref v (fx+ ak 1)))
-              (x2 (i64-vec-ref v (fx+ ak 2))) (x3 (i64-vec-ref v (fx+ ak 3)))
-              ((o1 !i64-vec) (i64-vec-set (i64-vec-set out ok (if (fixnump x0) x0 0)) (fx+ ok 1) (if (fixnump x1) x1 0)))
-              ((o2 !i64-vec) (i64-vec-set (i64-vec-set o1 (fx+ ok 2) (if (fixnump x2) x2 0)) (fx+ ok 3) (if (fixnump x3) x3 0))))
-         (copy-ts v a o (fx+ k 4) m o2)))
-      ((fx< k m)
-       (let ((x (i64-vec-ref v (fx+ a k)))) (copy-ts v a o (fx+ k 1) m (i64-vec-set out (fx+ o k) (if (fixnump x) x 0)))))
-      (t out)))
+    (if (fx>= k m) out
+      (let ((x (i64-vec-ref v (fx+ a k))))
+        (copy-ts v a o (fx+ k 1) m (i64-vec-set out (fx+ o k) (if (fixnump x) x 0))))))
 
   ;; True when every kept timestamp of parts is a fixnum (checking endpoints suffices since timestamps increase).
-  (def- parts-fix-p ((ps (list Part))) -> bool
+  (def- parts-fix-p ((ps (list (pair g/Samples (pair i64 i64))))) -> bool
     (cond
       ((null ps) t)
       ((let* ((pt (car ps)) (v (g/samples-ts (part-sm pt))))
@@ -486,12 +489,12 @@
     (if (fx>= i b) acc (iv-rev v (fx+ i 1) b (cons (i64-vec-ref v i) acc))))
 
   ;; Every kept timestamp of parts as one list (BigInt fallback path).
-  (def- parts-ts-list ((ps (list Part)) (acc (list int))) -> (list int)
+  (def- parts-ts-list ((ps (list (pair g/Samples (pair i64 i64)))) (acc (list int))) -> (list int)
     (if (null ps) (reverse acc)
       (let ((pt (car ps))) (parts-ts-list (cdr ps) (iv-rev (g/samples-ts (part-sm pt)) (part-a pt) (part-b pt) acc)))))
 
   ;; Copies the kept values of parts into one vector from offset o (unit-step %zmm vectorizable copy!).
-  (def- concat-vals ((ps (list Part)) (o i64) (out !f64-vec)) -> f64-vec
+  (def- concat-vals ((ps (list (pair g/Samples (pair i64 i64)))) (o i64) (out !f64-vec)) -> f64-vec
     (if (null ps) out
       (let* ((pt (car ps)) (a (part-a pt)) (m (fx- (part-b pt) a)))
         (concat-vals (cdr ps) (fx+ o m) (copy-vals (g/samples-vals (part-sm pt)) a o 0 m out)))))
@@ -501,7 +504,7 @@
     (if (fx>= k m) out (copy-vals v a o (fx+ k 1) m (f64-vec-set out (fx+ o k) (f64-vec-ref v (fx+ a k))))))
 
   ;; Copies kept timestamps of parts into one byte builder via bulk AVX2 bytes-from-tvec (caps at 64 MiB).
-  (def- concat-ts-bytes ((ps (list Part)) (sb !strbuf)) -> str
+  (def- concat-ts-bytes ((ps (list (pair g/Samples (pair i64 i64)))) (sb !strbuf)) -> str
     (if (null ps) (strbuf-to-str sb)
       (let* ((pt (car ps)) (a (part-a pt)) (m (fx- (part-b pt) a)))
         (concat-ts-bytes (cdr ps)
@@ -509,7 +512,7 @@
 
   ;; One Samples from parts in order: single whole part zero-copy, single sliced part via iv-slice/fv-slice,
   ;; multi-part timestamps via bulk AVX2 bytes-from-tvec + bytes-to-i64-vec up to 64 MiB (handles fixnum & BigInt).
-  (def- concat-parts ((ps (list Part))) -> g/Samples
+  (def- concat-parts ((ps (list (pair g/Samples (pair i64 i64))))) -> g/Samples
     (cond
       ((null ps) (g/make-samples (i64-vec-make 0 0) (f64-vec-make 0 0.0)))
       ((null (cdr ps))
@@ -564,7 +567,7 @@
   ;; Decodes sealed fixnum chunks cs[i0..i1) directly into one exact-size (tso, vso):
   ;; 2-chunk and 3-chunk direct fast paths avoid overlap-scan-fx + duplicate pvec-ref calls on standard series;
   ;; whole ranges decode with 0 copy; trailing-boundary ranges decode directly via gorilla-dec-one + ub-tail-fx + dec-*-tail!
-  (def- series-range-fast ((s Series) (cs (pvec Chunk)) (i0 i64) (nc i64) (lo i64) (hi i64)
+  (def- series-range-fast ((s Series) (cs (pvec Chunk)) (c0 Chunk) (i0 i64) (nc i64) (lo i64) (hi i64)
                           (lim g/TsdbLimits)) -> (r/Result SeriesData str)
     (let* ((ms0 (g/tsdblimits-max-samples lim))
            (vc (g/vec-cap))
@@ -574,7 +577,7 @@
            (mb (if (fx< mb0 bc) mb0 bc)))
       (cond
         ((and (fx= i0 0) (fx= nc 2))
-         (let* ((c0 (pvec-ref cs 0)) (c1 (pvec-ref cs 1))
+         (let* ((c1 (pvec-ref cs 1))
                 (st0 (chunk-start c0)) (en0 (chunk-end c0))
                 (st1 (chunk-start c1)) (en1 (chunk-end c1)))
            (if (and (fixnump st0) (fixnump en0) (fixnump st1) (fixnump en1)
@@ -605,7 +608,7 @@
                              (series-range-slow s cs i0 nc lo hi lim)))))))))
              (series-range-fast-gen s cs i0 nc lo hi ms mb lim))))
         ((and (fx= i0 0) (fx= nc 3))
-         (let* ((c0 (pvec-ref cs 0)) (c1 (pvec-ref cs 1)) (c2 (pvec-ref cs 2))
+         (let* ((c1 (pvec-ref cs 1)) (c2 (pvec-ref cs 2))
                 (st0 (chunk-start c0)) (en0 (chunk-end c0))
                 (st1 (chunk-start c1)) (en1 (chunk-end c1))
                 (st2 (chunk-start c2)) (en2 (chunk-end c2)))
@@ -715,11 +718,19 @@
   ;; The samples of series s within [lo, hi]: zero-copy exact-size multi-chunk direct decode when sealed fixnum chunks
   ;; suffice, falling back seamlessly to per-chunk chunks-range + concat-parts for open heads or BigInt timestamps.
   (def- series-range ((s Series) (lo int) (hi int) (lim g/TsdbLimits)) -> (r/Result SeriesData str)
-    (let* ((cs (series-chunks s)) (nc (pvec-len cs))
-           (i0 (if (fixnump lo) (chunk-first-ge-fx cs (fx+ lo 0) 0 nc) (chunk-first-ge cs lo 0 nc))))
-      (if (and (fx= (series-head-n s) 0) (fx< i0 nc) (fixnump lo) (fixnump hi) (g/limits-raw-ok? lim))
-        (series-range-fast s cs i0 nc (fx+ lo 0) (fx+ hi 0) lim)
-        (series-range-slow s cs i0 nc lo hi lim))))
+    (let* ((cs (series-chunks s))
+           (nc (pvec-len cs)))
+      (if (and (fx= (series-head-n s) 0) (fx> nc 0) (fixnump lo) (fixnump hi) (g/limits-raw-ok? lim))
+        (let* ((lf (fx+ lo 0)) (hf (fx+ hi 0))
+               (c0 (pvec-ref cs 0)) (e0 (chunk-end c0))
+               (i0 (if (fixnump e0)
+                     (if (fx>= (fx+ e0 0) lf) 0 (chunk-first-ge-fx cs lf 1 nc))
+                     (chunk-first-ge-fx cs lf 0 nc))))
+          (if (fx< i0 nc)
+            (series-range-fast s cs c0 i0 nc lf hf lim)
+            (series-range-slow s cs i0 nc lo hi lim)))
+        (let ((i0 (if (fixnump lo) (chunk-first-ge-fx cs (fx+ lo 0) 0 nc) (chunk-first-ge cs lo 0 nc))))
+          (series-range-slow s cs i0 nc lo hi lim)))))
 
   ;; Fills affine vector out[i..] from list xs of Series.
   (def- series-list-to-vec ((xs (list Series)) (i i64) (out (!vec Series))) -> (vec Series)
@@ -764,26 +775,35 @@
     (if (fx>= i n) (r/Ok (reverse acc))
       (match (vec-ref v i) ((r/Err e) (r/Err e)) ((r/Ok x) (scan-collect-vec v (fx+ i 1) n (cons x acc))))))
 
-  ;; Applies w to each series sequentially, stopping on the first Err.
-  (def- (scan-map-seq a) ((w (fn (Series) (r/Result a str))) (ss (list Series)) (acc (list a))) -> (r/Result (list a) str)
-    (if (null ss) (r/Ok (reverse acc))
-      (match (funcall w (car ss)) ((r/Err e) (r/Err e)) ((r/Ok x) (scan-map-seq w (cdr ss) (cons x acc))))))
+  ;; Single-series range-decode + f application without any hidden arena scope around f.
+  (def- (scan-one-series a) ((s Series) (x int) (y int) (lim g/TsdbLimits) (f (fn (SeriesData) a))) -> (r/Result a str)
+    (match (series-range s x y lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok d) (r/Ok (funcall f d)))))
 
-  ;; Fused sequential candidate-select + range-decode + f application (skips intermediate (list Series) + reverse!).
+  ;; Fused sequential candidate-select + range-decode + f application (zero intermediate Series list).
   (def- (scan-cands-seq a) ((ss (pvec Series)) (rem (list ix/Matcher)) (cands (list i64))
-                            (x int) (y int) (lim g/TsdbLimits) (f (fn (SeriesData) a)) (acc (list a)))
-      -> (r/Result (list a) str)
+                            (x int) (y int) (lim g/TsdbLimits) (f (fn (SeriesData) a))
+                            (acc (list a))) -> (r/Result (list a) str)
     (if (null cands) (r/Ok (reverse acc))
       (let ((s (pvec-ref ss (car cands))))
         (if (or (null rem) (ix/matchers-match-p rem (series-labels s)))
-          (match (series-range s x y lim)
+          (match (scan-one-series s x y lim f)
             ((r/Err e) (r/Err e))
-            ((r/Ok d) (scan-cands-seq ss rem (cdr cands) x y lim f (cons (funcall f d) acc))))
+            ((r/Ok v) (scan-cands-seq ss rem (cdr cands) x y lim f (cons v acc))))
           (scan-cands-seq ss rem (cdr cands) x y lim f acc)))))
 
+  ;; Sequential range-decode + f application over pre-selected series (used when 0 < n < par-min).
+  (def- (scan-series-seq a) ((ss (list Series)) (x int) (y int) (lim g/TsdbLimits) (f (fn (SeriesData) a))
+                             (acc (list a))) -> (r/Result (list a) str)
+    (if (null ss) (r/Ok (reverse acc))
+      (match (scan-one-series (car ss) x y lim f)
+        ((r/Err e) (r/Err e))
+        ((r/Ok v) (scan-series-seq (cdr ss) x y lim f (cons v acc))))))
+
   ;; Reads the samples with lo <= ts <= hi of every series matching ms (decoding only overlapping chunks) and
-  ;; applies the pure f to each, all inside one pmap-vec fan-out when at least par-min series match, so
-  ;; per-series analytics run in parallel with the decode: Ok results in series order, or the first Err.
+  ;; applies the pure f to each, fanning out all matching series in one pmap-vec when at least par-min match:
+  ;; Ok results in series order, or the first Err.
   (def (tsdb-scan a) ((db Tsdb) (ms (list ix/Matcher)) (lo num) (hi num) (f (fn (SeriesData) a))) -> (r/Result (list a) str)
     (if (not (range-ok-p lo hi)) (r/Err "tsdb: invalid range")
       (let* ((lim (lim-of db)) (x (if (numberp lo) lo 0)) (y (if (numberp hi) hi 0))
@@ -791,16 +811,14 @@
         (if (fx= pm 0)
           (bind ((cands (list i64)) (rem (list ix/Matcher))) (ix/index-candidates-rem (tsdb-index db) ms)
             (scan-cands-seq (tsdb-ss db) rem cands x y lim f nil))
-          (let* ((ss (tsdb-select db ms))
-                 (w (lambda ((s Series)) -> (r/Result a str)
-                      (match (series-range s x y lim) ((r/Err e) (r/Err e)) ((r/Ok d) (r/Ok (funcall f d)))))))
-            (if (pairp ss)
+          (let ((ss (tsdb-select db ms)))
+            (if (null ss) (r/Ok nil)
               (let ((n (length ss)))
                 (if (fx>= n pm)
-                  (let ((res (pmap-vec w (series-list-to-vec ss 0 (vec-make n (car ss))))))
-                    (scan-collect-vec res 0 (len res) nil))
-                  (scan-map-seq w ss nil)))
-              (scan-map-seq w ss nil)))))))
+                  (let* ((w (lambda ((s Series)) -> (r/Result a str) (scan-one-series s x y lim f)))
+                         (res (pmap-vec w (series-list-to-vec ss 0 (vec-make n (car ss))))))
+                    (scan-collect-vec res 0 n nil))
+                  (scan-series-seq ss x y lim f nil)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; PromQL-style functions

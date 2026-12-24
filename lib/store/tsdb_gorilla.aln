@@ -443,55 +443,40 @@
            (bind ((xh i64) (xl i64) (u i64)) (payload-read s (fx+ p 2) pl pt) (values xh xl pl pt (fx+ 2 u)))))
         (t (xor-open s p w pl pt)))))
 
-  ;; Decoder state shared by both output forms: the padded stream, its bit budget and the sample count.
-  (struct Dec (s str) (lim i64) (n i64) (tab str))
+  ;; Constructs a pair-encoded decoder state (s . (lim . n)).
+  (defmacro make-dc (s lim n) `(cons ,s (cons ,lim ,n)))
+  ;; Padded stream string of a decoder state.
+  (defmacro dc-s (dc) `(car ,dc))
+  ;; Bit budget of a decoder state.
+  (defmacro dc-lim (dc) `(car (cdr ,dc)))
+  ;; Sample count of a decoder state.
+  (defmacro dc-n (dc) `(cdr (cdr ,dc)))
 
-  ;; Reads sample i's codes from bit p, binding t2 d2 h2 l2 pl2 pt2 p2 (Err on a bad code or overrun).
+  ;; Reads sample i's codes from bit p of dc, binding t2 d2 h2 l2 pl2 pt2 p2 (Err on a bad code or overrun).
   (defmacro dec-step (dc p tv d vh vl pl pt t2 d2 h2 l2 pl2 pt2 p2 body)
-    `(let ((s# (dec-s ,dc)))
+    `(let ((s# (dc-s ,dc)))
        (bind ((dd# int) (u1# i64)) (dod-read s# ,p)
          (let ((p1# (fx+ ,p u1#)))
            (bind ((xh# i64) (xl# i64) (,pl2 i64) (,pt2 i64) (u2# i64)) (xor-read s# p1# ,pl ,pt)
              (if (fx< u2# 0) (r/Err "tsdb: corrupt value code")
                (let* ((,p2 (fx+ (fx+ ,p u1#) u2#)))
-                 (if (fx> ,p2 (dec-lim ,dc)) (r/Err "tsdb: truncated chunk")
+                 (if (fx> ,p2 (dc-lim ,dc)) (r/Err "tsdb: truncated chunk")
                    (let* ((,d2 (w64 (+ ,d dd#))) (,t2 (w64 (+ ,tv ,d2))) (,h2 (fxxor ,vh xh#)) (,l2 (fxxor ,vl xl#)))
                      ,body)))))))))
 
-  ;; True when bit p ends the stream exactly: no whole byte after it and zero padding bits.
-  (def- dec-end-ok ((dc Dec) (p i64)) -> bool
-    (let ((nbytes (fxshr (dec-lim dc) 3)) (used (fxshr (fx+ p 7) 3)))
-      (and (fx= used nbytes) (or (fx= (fxand p 7) 0) (fx= (fxshr (byte (dec-s dc) (fxshr p 3)) (fxand p 7)) 0)))))
+  ;; True when bit p ends dc's stream exactly: no whole byte after it and zero padding bits.
+  (def- dec-end-ok ((dc (pair str (pair i64 i64))) (p i64)) -> bool
+    (let ((nbytes (fxshr (dc-lim dc) 3)) (used (fxshr (fx+ p 7) 3)))
+      (and (fx= used nbytes) (or (fx= (fxand p 7) 0) (fx= (fxshr (byte (dc-s dc) (fxshr p 3)) (fxand p 7)) 0)))))
 
   ;; Reversed list of v[i..n), consed onto acc: the switch from vector to list accumulation.
   (def- vec-rev ((v i64-vec) (i i64) (n i64) (acc (list int))) -> (list int)
     (if (fx>= i n) acc (vec-rev v (fx+ i 1) n (cons (i64-vec-ref v i) acc))))
 
-  ;; Decode loop writing f64 values while every timestamp is a fixnum (the first wider one moves to dec-vec-big).
-  (def- dec-vec ((dc Dec) (i i64) (p i64) (tv int) (d int) (vh i64) (vl i64) (pl i64) (pt i64)
-                 (tso !i64-vec) (vso !f64-vec)) -> (r/Result Samples str)
-    (if (fx>= i (dec-n dc))
-      (if (dec-end-ok dc p) (r/Ok (make-samples tso vso)) (r/Err "tsdb: trailing chunk data"))
-      (dec-step dc p tv d vh vl pl pt t2 d2 h2 l2 pl2 pt2 p2
-        (let (((vs2 !f64-vec) (f64-vec-set vso i (fjoin "" h2 l2))))
-          (if (fixnump t2)
-            (dec-vec dc (fx+ i 1) p2 t2 d2 h2 l2 pl2 pt2 (i64-vec-set tso i t2) vs2)
-            (dec-vec-big dc (fx+ i 1) p2 t2 d2 h2 l2 pl2 pt2 (cons t2 (vec-rev tso 0 i nil)) vs2))))))
-
-  ;; Decode loop writing f64 values with the timestamps (some beyond the fixnum range) in a reversed list.
-  (def- dec-vec-big ((dc Dec) (i i64) (p i64) (tv int) (d int) (vh i64) (vl i64) (pl i64) (pt i64)
-                     (tsl (list int)) (vso !f64-vec)) -> (r/Result Samples str)
-    (if (fx>= i (dec-n dc))
-      (if (dec-end-ok dc p) (r/Ok (make-samples (i64-vec-from-list (reverse tsl)) vso)) (r/Err "tsdb: trailing chunk data"))
-      (dec-step dc p tv d vh vl pl pt t2 d2 h2 l2 pl2 pt2 p2
-        (let* (((vso2 !f64-vec) (f64-vec-set vso i (tb/raw-hi-lo-f64 h2 l2)))
-               (tsl2 (cons t2 tsl)))
-          (dec-vec-big dc (fx+ i 1) p2 t2 d2 h2 l2 pl2 pt2 tsl2 vso2)))))
-
   ;; Decode loop writing raw value bits while every timestamp is a fixnum.
-  (def- dec-raw ((dc Dec) (i i64) (p i64) (tv int) (d int) (vh i64) (vl i64) (pl i64) (pt i64)
+  (def- dec-raw ((dc (pair str (pair i64 i64))) (i i64) (p i64) (tv int) (d int) (vh i64) (vl i64) (pl i64) (pt i64)
                  (tso !i64-vec) (out !strbuf)) -> (r/Result BitSamples str)
-    (if (fx>= i (dec-n dc))
+    (if (fx>= i (dc-n dc))
       (if (dec-end-ok dc p) (r/Ok (make-bitsamples tso (strbuf-to-str out))) (r/Err "tsdb: trailing chunk data"))
       (dec-step dc p tv d vh vl pl pt t2 d2 h2 l2 pl2 pt2 p2
         (let (((o2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! out l2) h2)))
@@ -500,9 +485,9 @@
             (dec-raw-big dc (fx+ i 1) p2 t2 d2 h2 l2 pl2 pt2 (cons t2 (vec-rev tso 0 i nil)) o2))))))
 
   ;; Decode loop writing raw value bits with the timestamps in a reversed list.
-  (def- dec-raw-big ((dc Dec) (i i64) (p i64) (tv int) (d int) (vh i64) (vl i64) (pl i64) (pt i64)
+  (def- dec-raw-big ((dc (pair str (pair i64 i64))) (i i64) (p i64) (tv int) (d int) (vh i64) (vl i64) (pl i64) (pt i64)
                      (tsl (list int)) (out !strbuf)) -> (r/Result BitSamples str)
-    (if (fx>= i (dec-n dc))
+    (if (fx>= i (dc-n dc))
       (if (dec-end-ok dc p) (r/Ok (make-bitsamples (i64-vec-from-list (reverse tsl)) (strbuf-to-str out)))
         (r/Err "tsdb: trailing chunk data"))
       (dec-step dc p tv d vh vl pl pt t2 d2 h2 l2 pl2 pt2 p2
@@ -536,12 +521,18 @@
   (def- zero-words ((sb !strbuf) (k i64)) -> !strbuf
     (if (fx<= k 0) sb (zero-words (strbuf-push-u64! sb 0) (fx- k 1))))
 
-  ;; Decoder state for a checked chunk with n >= 1 samples: the stream padded by 64 zero bytes, built in one
-  ;; string builder (chunks up to byte-cap, past the 64 MiB ceiling of cat).
-  (def- dec-state ((chunk str) (n i64)) -> Dec
+  ;; Decoder state for a checked chunk with n >= 1 samples: chunk[24..sz) plus 64 zero bytes, bit budget, and count.
+  (def- dec-state ((chunk str) (n i64)) -> (pair str (pair i64 i64))
     (let ((sz (len chunk)))
-      (make-dec (strbuf-to-str (zero-words (strbuf-push-slice! (strbuf-new (fx+ (fx- sz 24) 64)) chunk 24 sz) 8))
-                (fx* (fx- sz 24) 8) n (pow-table))))
+      (make-dc (strbuf-to-str (zero-words (strbuf-push-slice! (strbuf-new (fx+ (fx- sz 24) 64)) chunk 24 sz) 8))
+               (fx* (fx- sz 24) 8) n)))
+
+  ;; Maps gorilla-dec-{fast,tail} status codes onto a Samples Result (caller retries status 0 before calling).
+  (def- dec-status-res ((st i64) (ts i64-vec) (vs f64-vec)) -> (r/Result Samples str)
+    (cond ((fx= st 1) (r/Ok (make-samples ts vs)))
+          ((fx= st -1) (r/Err "tsdb: corrupt value code"))
+          ((fx= st -2) (r/Err "tsdb: truncated chunk"))
+          (t (r/Err "tsdb: trailing chunk data"))))
 
   ;; Decodes a Gorilla chunk into exact timestamps and bit-exact f64 values (NaN payloads included).
   (def gorilla-decode ((chunk str) (lim TsdbLimits)) -> (r/Result Samples str)
@@ -556,14 +547,14 @@
              (bind ((st i64) (ts i64-vec) (vs f64-vec))
                (tb/gorilla-dec-fast vso (i64-vec-set (i64-vec-make n 0) 0 t0) chunk
                                     (fx- (fxshl (fx- (len chunk) 24) 3) 64) n 1 0 t0 0 -1)
-               (cond ((fx= st 1) (r/Ok (make-samples ts vs)))
-                     ((fx= st -1) (r/Err "tsdb: corrupt value code"))
-                     ((fx= st -2) (r/Err "tsdb: truncated chunk"))
-                     (t (r/Err "tsdb: trailing chunk data"))))
-             (let ((dc (dec-state chunk n)) (lo (bytes-u32-at chunk 16)) (hi (bytes-u32-at chunk 20)))
-               (if (fixnump t0)
-                 (dec-vec dc 1 0 t0 0 hi lo -1 0 (i64-vec-set (i64-vec-make n 0) 0 t0) vso)
-                 (dec-vec-big dc 1 0 t0 0 hi lo -1 0 (list t0) vso)))))))))
+               (if (fx= st 0)
+                 (bind ((st1 i64) (ts1 i64-vec) (vs1 f64-vec))
+                   (tb/gorilla-dec-tail (f64-vec-set (f64-vec-make n 0.0) 0 v0) chunk n t0)
+                   (dec-status-res st1 ts1 vs1))
+                 (dec-status-res st ts vs)))
+             (bind ((st i64) (ts i64-vec) (vs f64-vec))
+               (tb/gorilla-dec-tail vso chunk n t0)
+               (dec-status-res st ts vs))))))))
 
   ;; Decodes a Gorilla chunk into exact timestamps and the raw value bits (8 little-endian bytes per sample).
   ;; Uses zero-copy 64-bit gorilla-dec-fast + AVX2 bytes-from-tvec (preserving all 64-bit NaN payloads) up to 64 MiB.

@@ -1,4 +1,5 @@
 ;;; Dedicated Wasm32 --wasm-compact --wasm-no-tail-call O(1)-stack singleton & 2-growth TSDB regression suite.
+(import store.tsdb :as db)
 (import store.tsdb_bits :as tb)
 (import store.tsdb_gorilla :as tg)
 (import result :as r)
@@ -91,7 +92,48 @@
      (check-singletons (fx+ i 1) k ts vs))
     (t nil)))
 
-;; Runs all Wasm32 --wasm-compact --wasm-no-tail-call O(1)-stack singleton, real >=2-growth, and sig=64 held-noisy checks.
+;; Builds n timestamps stepped by (i << sh) to exercise multi-chunk O(1)-stack tsdb-range (100-bit & unit DoD).
+(def- fill-shifted-ts ((i i64) (n i64) (sh i64) (ts !i64-vec)) -> i64-vec
+  (if (fx>= i n) ts (fill-shifted-ts (fx+ i 1) n sh (i64-vec-set ts i (fxshl i sh)))))
+
+;; Verifies O(1) Wasm32 --wasm-no-tail-call stack depth across 128 sealed 2-sample chunks (both 100-bit DoD & unit DoD).
+(def- check-multichunk-o1-stack ((sh i64) (tag str)) -> bool
+  (let* ((n 256)
+         (span 17592186044416)
+         (o (db/make-tsdboptions 2 span (tg/default-limits) 0))
+         (ts (fill-shifted-ts 0 n sh (i64-vec-make n 0)))
+         (vs (f64-vec-make n 1.0))
+         (d1 (match (db/tsdb-ingest-series (db/tsdb-new-with o) (list (cons "__name__" "m")) ts vs)
+               ((r/Ok x) x) ((r/Err e) (error (cat tag ": ingest " e))))))
+    (match (db/tsdb-range d1 nil 0 span)
+      ((r/Err e) (error (cat tag ": range " e)))
+      ((r/Ok xs)
+       (check (and (fx= (length xs) 1)
+                   (let ((sm (db/seriesdata-samples (car xs))))
+                     (and (fx= (i64-vec-len (tg/samples-ts sm)) n)
+                          (check-vecs 0 n ts vs (tg/samples-ts sm) (tg/samples-vals sm)))))
+              tag)))))
+
+;; Verifies O(1) Wasm32 --wasm-no-tail-call stack across 100 sealed 120-sample chunks (crossing depth=48 -> dec-go-cold).
+(def- check-100x120-o1-stack () -> bool
+  (let* ((n 12000)
+         (span 999999999)
+         (o (db/make-tsdboptions 120 span (tg/default-limits) 0))
+         (ts (fill-shifted-ts 0 n 0 (i64-vec-make n 0)))
+         (vs (f64-vec-make n 2.5))
+         (d1 (match (db/tsdb-ingest-series (db/tsdb-new-with o) (list (cons "__name__" "m")) ts vs)
+               ((r/Ok x) x) ((r/Err e) (error (cat "100x120: ingest " e))))))
+    (match (db/tsdb-range d1 nil 0 span)
+      ((r/Err e) (error (cat "100x120: range " e)))
+      ((r/Ok xs)
+       (check (and (fx= (length xs) 1)
+                   (let ((sm (db/seriesdata-samples (car xs))))
+                     (and (fx= (i64-vec-len (tg/samples-ts sm)) n)
+                          (fx= (i64-vec-ref (tg/samples-ts sm) 0) 0)
+                          (fx= (i64-vec-ref (tg/samples-ts sm) (fx- n 1)) (fx- n 1)))))
+              "multichunk-100x120-o1-stack")))))
+
+;; Runs all Wasm32 --wasm-compact --wasm-no-tail-call O(1)-stack singleton, multi-chunk, >=2-growth, and sig=64 checks.
 (def main () -> str
   (let* ((k 320)
          (chunks (build-singletons 0 k nil)))
@@ -100,6 +142,9 @@
     (let ((bad (list (cat (car chunks) "X"))))
       (bind ((st i64) (_ts i64-vec) (_vs f64-vec)) (tb/gorilla-dec-many bad 1)
         (check (fx= st -3) "singleton trailing-byte -3")))
+    (check-multichunk-o1-stack 32 "multichunk-256-100bit-dod")
+    (check-multichunk-o1-stack 0 "multichunk-256-unit-dod")
+    (check-100x120-o1-stack)
     (bind ((ts i64-vec) (vs f64-vec)) (fill-late-grow2 0 2400 1000000 17 (i64-vec-make 2400 0) (f64-vec-make 2400 0.0))
       (check-pair-roundtrip ts vs 2400 14561 "late-grow2-raw-vec"))
     (check-noisy-roundtrip 256 2 1000 "held-noisy-zmod2")
