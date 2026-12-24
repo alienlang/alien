@@ -13,14 +13,15 @@
  * byte-for-byte identical traces for every workload tested here.
  *
  * Build:
- *   Compile lib/touch/{am_ios,am_core,am_core_aot,am_core_reload}_leaf_s.aln and ext/touch/core/am_anim_leaf_s.aln
- *   with `build/alien --alien-s --hidden --target x86-64-linux -O2 --verify-ir`
+ *   Compile the am_ios, am_core, am_core_aot, am_core_reload, am_anim and am_layout leaves
+ *   with `build/alien --alien-s --hidden --target x86-64-linux -O2 --verify-ir`.
  *   clang -std=c11 -O2 -Wall -Wextra -Werror \
  *     -Iext/touch/core -Iext/touch/ios \
  *     bench/touch/bench_engine.c \
  *     ext/touch/core/am_*.c \
  *     ext/touch/ios/am_ios_reconciler.c ext/touch/ios/AMUIKitMockRuntime.c \
- *     am_ios_leaf_s.o am_core_leaf_s.o am_core_aot_leaf_s.o am_core_reload_leaf_s.o am_anim_leaf_s.o -o bench-engine
+ *     am_ios_leaf_s.o am_core_leaf_s.o am_core_aot_leaf_s.o am_core_reload_leaf_s.o \
+ *     am_anim_leaf_s.o am_layout_leaf_s.o -o bench-engine
  *
  *   (add -DALIEN_TOUCH_RELEASE to compile the Alien AOT arm's release build;
  *    AMBC loading + am_vm execution still remain the lowering path for the

@@ -20,6 +20,8 @@ This source-only iOS 17 scaffold runs the full C11 host adapter with native UIKi
      `lib/touch/{am_ios_leaf_s,am_core_leaf_s,am_core_aot_leaf_s,am_core_reload_leaf_s}.aln` via
      `build/alien --alien-s --hidden --target aarch64-apple-ios --minos 17.0 -O2 --verify-ir
      --file lib/touch/<leaf>.aln --out-obj /tmp/<leaf>.o` (use `--target aarch64-apple-ios-sim` for iOS Simulator)
+   - Link `am_layout_leaf_s.o` whenever you compile `am_layout.c`. Use the same target and flags as above with
+     `--file ext/touch/core/am_layout_leaf_s.aln --out-obj /tmp/am_layout_leaf_s.o`.
    - `am_uikit_leaf_s.o` for the UIKit host and SDK measurements. Use the same target and flags as above, adding
      `--allow-fp-simd` and using `--file ext/touch/ios/am_uikit_leaf_s.aln --out-obj /tmp/am_uikit_leaf_s.o`.
      Keep `am_ios_leaf_s.h` in sync with both iOS objects.
@@ -30,7 +32,7 @@ This source-only iOS 17 scaffold runs the full C11 host adapter with native UIKi
 Alternatively, run `./ext/touch/ios/build_leaf_xcframework.aln` on macOS once to produce `ext/touch/ios/build/AlienTouchIosLeafS.xcframework` and `ext/touch/ios/build/AlienTouchCoreLeafS.xcframework`, then add `ext/touch` as a local Swift package and link its `AlienTouchUIKit` product instead of compiling the adapter and C sources in the app target. The package links `AlienTouchCore`, `AlienTouchCoreLeafS`, and `AlienTouchIosLeafS` transitively. When using the package, replace the relative `AMUIKitHost.h` include in `main.m` with `@import AlienTouchUIKit;`.
 Keep `main.m` in its original directory so `../am_ios_leaf_s.h` resolves. If you copy it into the app, add
 `ext/touch/ios` to Header Search Paths and change that include to `#include "am_ios_leaf_s.h"`.
-Rebuild the XCFramework after pulling source updates that change `am_ios_leaf_s.h` or either iOS leaf module.
+Rebuild the XCFrameworks after changes to `am_ios_leaf_s.h` or any iOS or core leaf module.
 
 ## Simulator smoke and measurement
 

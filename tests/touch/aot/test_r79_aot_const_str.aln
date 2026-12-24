@@ -92,6 +92,7 @@
                        (core-o (cat dir "/am_core_leaf_s.o"))
                        (aot-o (cat dir "/am_core_aot_leaf_s.o"))
                        (rl-o (cat dir "/am_core_reload_leaf_s.o"))
+                       (lay-o (cat dir "/am_layout_leaf_s.o"))
                        (f0 (+ (run "R79 const-str intern Alien .o compile"
                                 (list "build/alien" "--target" (host-alien-target) "--strict-types" "--caps" "ffi,io,fs-ro,try" "-O2"
                                       "--file" "tests/touch/c11/test_r79_aot_const_str_c.aln" "--out-obj" obj))
@@ -101,10 +102,17 @@
                                  (+ (run "am_core_aot_leaf_s compile"
                                       (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2" "--verify-ir"
                                             "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o))
-                                    (run "am_core_reload_leaf_s compile"
-                                      (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2" "--verify-ir"
-                                            "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o))))))
-                       (srcs (append (list obj "tests/touch/touch_test_abi.c" c-path core-o aot-o rl-o) (core-srcs)))
+                                    (+ (run "am_core_reload_leaf_s compile"
+                                         (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2"
+                                           "--verify-ir"
+                                               "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o))
+                                       (run "am_layout_leaf_s compile"
+                                         (list "build/alien" "--alien-s" "--hidden" "--target"
+                                           (host-alien-target)
+                                               "-O2" "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln"
+                                                 "--out-obj" lay-o)))))))
+                       (srcs (append (list obj "tests/touch/touch_test_abi.c" c-path core-o aot-o rl-o lay-o)
+                         (core-srcs)))
                        (f1 (if (= f0 0)
                              (run "R79 const-str intern UBSan-trap compile"
                                (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"

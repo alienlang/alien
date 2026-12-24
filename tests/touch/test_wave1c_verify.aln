@@ -285,6 +285,7 @@
          (core-o (cat dir "/am_core_leaf_s.o"))
          (aot-o (cat dir "/am_core_aot_leaf_s.o"))
          (rl-o (cat dir "/am_core_reload_leaf_s.o"))
+         (lay-o (cat dir "/am_layout_leaf_s.o"))
          (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
          (m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
          (tgt (cond ((equal os "Darwin") "aarch64-apple-darwin")
@@ -299,10 +300,13 @@
          (rf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                 "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o) ""))
          (_ (check (= (at rf 0) 0) (cat "Wave 1C am_core_reload_leaf_s compile failed: " (at rf 2))))
+         (yf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2"
+                                "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" lay-o) ""))
+         (_ (check (= (at yf 0) 0) (cat "Wave 1C am_layout_leaf_s compile failed: " (at yf 2))))
          (common (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
                        "ext/touch/core/am_layout.c" "ext/touch/core/am_layout_v2.c"
                        "ext/touch/core/am_primitives.c" "ext/touch/core/am_reconcile.c"
-                       "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c" core-o aot-o rl-o))
+                       "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c" core-o aot-o rl-o lay-o))
          (_ (write-file c-p (c11-amdp-tape-probe-src)))
          (comp (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Iext/touch/core" c-p "ext/touch/core/am_reload.c")
                                     (append common (list "-o" bin-p))) ""))

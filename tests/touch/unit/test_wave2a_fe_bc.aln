@@ -662,6 +662,7 @@
          (core-o (cat dir "/am_core_leaf_s.o"))
          (aot-o (cat dir "/am_core_aot_leaf_s.o"))
          (rl-o (cat dir "/am_core_reload_leaf_s.o"))
+         (lay-o (cat dir "/am_layout_leaf_s.o"))
          (os (car (cdr (sys-exec (list "uname" "-s") ""))))
          (m (car (cdr (sys-exec (list "uname" "-m") ""))))
          (tgt (cond ((>= (string-find os "Darwin" 0) 0) "aarch64-apple-darwin")
@@ -673,8 +674,11 @@
                                  "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o) ""))
          (rf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                  "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o) ""))
+         (yf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2"
+                                 "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" lay-o) ""))
          (fails (+ fails (check "c-driver-core-leaf-compile"
-                                (and (= (car lf-res) 0) (= (car af-res) 0) (= (car rf-res) 0)))))
+                                (and (= (car lf-res) 0) (= (car af-res) 0) (= (car rf-res) 0)
+                                     (= (car yf-res) 0)))))
          (_ (write-file c-path (c-driver-src)))
          (cc-res (sys-exec (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                  "-Iext/touch/core"
@@ -688,6 +692,7 @@
                                  core-o
                                  aot-o
                                  rl-o
+                                 lay-o
                                  "-o" bin-path)
                            ""))
          (fails (+ fails (check "c-driver-compile" (= (car cc-res) 0))))

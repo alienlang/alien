@@ -418,6 +418,7 @@
                        (core-o (cat dir "/am_core_leaf_s.o"))
                        (aot-o (cat dir "/am_core_aot_leaf_s.o"))
                        (rl-o (cat dir "/am_core_reload_leaf_s.o"))
+                       (lay-o (cat dir "/am_layout_leaf_s.o"))
                        (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
                        (m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
                        (tgt (cond ((equal os "Darwin") "aarch64-apple-darwin")
@@ -429,13 +430,17 @@
                                                "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o) ""))
                        (_rf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                                "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o) ""))
+                       (_yf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt
+                         "-O2"
+                                               "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj"
+                                                 lay-o) ""))
                        (cc (sh/exec-cmd
                              (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" c-p
                                    "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
                                    "ext/touch/core/am_layout.c" "ext/touch/core/am_layout_v2.c"
                                    "ext/touch/core/am_primitives.c" "ext/touch/core/am_reconcile.c"
                                    "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
-                                   "ext/touch/core/am_vm.c" core-o aot-o rl-o "-o" bin) ""))
+                                   "ext/touch/core/am_vm.c" core-o aot-o rl-o lay-o "-o" bin) ""))
                        (ex (if (fx= (at cc 0) 0)
                              (sh/exec-cmd (list bin bc-p) "")
                              (vec 1 "" (at cc 2))))

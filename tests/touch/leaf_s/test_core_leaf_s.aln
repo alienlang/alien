@@ -250,8 +250,19 @@
 (def- join-paths ((root str) (ps (list str))) -> (list str)
   (if (null ps) nil (cons (sh/path-join root (car ps)) (join-paths root (cdr ps)))))
 
+;; Path of the host am_layout.c Typed Alien-S leaf object that every am_layout.c link in `wd` shares.
+(def- layout-obj ((wd str)) -> str
+  (sh/path-join wd "am_layout_leaf_s_host.o"))
+
+;; Compile ext/touch/core/am_layout_leaf_s.aln for host target `htgt` into (layout-obj wd); 0 on success, else -1.
+(def- build-layout-leaf ((root str) (wd str) (htgt str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" htgt
+                              "-O2" "--verify-ir" "--file" (sh/path-join root "ext/touch/core/am_layout_leaf_s.aln")
+                              "--out-obj" (layout-obj wd)) "")))
+    (if (fx= (at r 0) 0) 0 (progn (print-err (cat "[FAIL] layout leaf build:\n" (at r 1) (at r 2))) -1))))
+
 ;; Build -shared -fPIC .so in one core build mode (plus the am_anim.c slot-pool leaf) and verify 0 JUMP_SLOT
-;; & 0 exported am_core_s_* / am_anim_s_*.
+;; & 0 exported am_core_s_* / am_anim_s_* / am_layout_s_*.
 (def- check-one-so ((cc str) (re str) (root str) (wd str) (leaf-os (list str))
                     (label str) (with-reload bool) (extra (list str))) -> i64 (!io !exec)
   (let* ((so (sh/path-join wd (cat "libam_core_" label ".so")))
@@ -269,18 +280,22 @@
          (cmd (append (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-fvisibility=hidden"
                             "-Wall" "-Wextra" "-Werror"
                             (cat "-I" (sh/path-join root "ext/touch/core")))
-                      (append extra (append cpaths (append leaf-os (list anim-o "-o" so))))))
+                      (append extra (append cpaths (append leaf-os (list anim-o (layout-obj wd) "-o" so))))))
          (cr (if (fx= (at ar 0) 0) (sh/exec-cmd cmd "") ar))
          (rr (if (fx= (at cr 0) 0) (sh/exec-cmd (list re "-rW" so) "") (list 1 "" (at cr 2))))
          (sr (if (fx= (at rr 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") (list 1 "" (at rr 2)))))
     (cond
       ((not (fx= (at cr 0) 0)) (progn (print-err (cat "[FAIL] shared .so " label " build:\n" (at cr 2))) -1))
       ((not (fx= (at rr 0) 0)) (progn (print-err (cat "[FAIL] readelf -rW " label ":\n" (at rr 2))) -1))
-      ((or (s/contains (at rr 1) "am_core_s_") (s/contains (at rr 1) "am_anim_s_"))
-       (progn (print-err (cat "[FAIL] shared .so " label " relocates am_core_s_*/am_anim_s_*:\n" (at rr 1))) -1))
+      ((or (s/contains (at rr 1) "am_core_s_") (s/contains (at rr 1) "am_anim_s_") (s/contains (at rr 1)
+        "am_layout_s_"))
+       (progn (print-err (cat "[FAIL] shared .so " label " relocates am_core_s_*/am_anim_s_*/am_layout_s_*:\n" (at rr
+         1))) -1))
       ((not (fx= (at sr 0) 0)) (progn (print-err (cat "[FAIL] readelf --dyn-syms " label ":\n" (at sr 2))) -1))
-      ((or (s/contains (at sr 1) "am_core_s_") (s/contains (at sr 1) "am_anim_s_"))
-       (progn (print-err (cat "[FAIL] shared .so " label " exports am_core_s_*/am_anim_s_*:\n" (at sr 1))) -1))
+      ((or (s/contains (at sr 1) "am_core_s_") (s/contains (at sr 1) "am_anim_s_") (s/contains (at sr 1)
+        "am_layout_s_"))
+       (progn (print-err (cat "[FAIL] shared .so " label " exports am_core_s_*/am_anim_s_*/am_layout_s_*:\n" (at sr 1)))
+         -1))
       (t 0))))
 
 ;; Verify 0 JUMP_SLOT & 0 exported am_core_s_* across DEV (with reload), RELEASE, and AOT_ONLY (no reload) shared links.
@@ -311,7 +326,7 @@
                  (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
                                             "-Wl,--gc-sections" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
                                             "-DAM_ORACLE_MODE_AOT" (cat "-I" inc-core) app-c)
-                                      (append srcs (list obj aot-obj "-o" bin))) "")
+                                      (append srcs (list obj aot-obj (layout-obj wd) "-o" bin))) "")
                  r-em))
          (r-nm (if (fx= (at r-cc 0) 0) (sh/exec-cmd (list nm "--defined-only" bin) "") r-cc))
          (syms (at r-nm 1)))
@@ -344,7 +359,7 @@
                        "  AmVal bad = am_rt_i59_op(&ctx, 18U, am_val_from_i59(5), am_val_from_i59(0), &err);\n"
                        "  if (err != AM_ERR_INVALID || bad != AM_NIL) return 3;\n"
                        "  return 0;\n}\n")))
-             (r-ar (sh/exec-cmd (list ar "rcs" lib-a obj aot-obj rl-obj) ""))
+             (r-ar (sh/exec-cmd (list ar "rcs" lib-a obj aot-obj rl-obj (layout-obj wd)) ""))
              (r-cc (if (fx= (at r-ar 0) 0)
                      (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
                                         "-Wl,--gc-sections" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
@@ -365,7 +380,8 @@
           ((not (s/contains syms "am_core_s_i59_op"))
            (progn (print-err "[FAIL] AOT-only ELF missing expected am_core_s_i59_op") -1))
           ((or (s/contains syms "am_core_s_reload_auth_op") (s/contains syms "am_core_s_ambp_next_op")
-               (s/contains syms "am_core_s_wire_op") (s/contains syms "am_core_s_prim_sticky"))
+               (s/contains syms "am_core_s_wire_op") (s/contains syms "am_core_s_prim_sticky")
+               (s/contains syms "am_layout_s_"))
            (progn (print-err "[FAIL] AOT-only ELF retained codec/reload/layout/primitives leaves") -1))
           (t (progn (print "[OK] test_core_leaf_s (AOT-only release ELF: am_core_s_i59_op present, 0 codec/reload leaves retained, op18/shr-l verified)")
                     (check-pulsefeed-aot-oracle cc nm root wd obj aot-obj))))))))
@@ -521,7 +537,8 @@
                (c99c (if (fx= (at c99b 0) 0)
                        (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c" rl-hdr) "")
                        c99b))
-               (r-xh (if (fx= (at c99c 0) 0) (check-standalone-xcf-hdr cc wd hdr aot-hdr rl-hdr) -1))
+               (r-ly (if (fx= (at c99c 0) 0) (build-layout-leaf root wd htgt) -1))
+               (r-xh (if (fx= r-ly 0) (check-standalone-xcf-hdr cc wd hdr aot-hdr rl-hdr) -1))
                (r-so (if (fx>= r-xh 0) (check-shared-visibility cc root wd obj aot-obj rl-obj) -1))
                (r-iso (if (fx>= r-so 0) (check-aot-only-isolation cc root wd obj aot-obj rl-obj) -1))
                (src (sh/path-join wd "am_core_leaf_unit.c"))
@@ -530,7 +547,7 @@
                (c-o2 (if (fx>= r-iso 0)
                        (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                                   (cat "-I" inc-core) src)
-                                            (append core-cs (list obj aot-obj rl-obj "-o" b-o2))) "")
+                                            (append core-cs (list obj aot-obj rl-obj (layout-obj wd) "-o" b-o2))) "")
                        (list 1 "" "")))
                (e-o2 (if (fx= (at c-o2 0) 0) (sh/exec-cmd (list b-o2) "") (list 1 "" (at c-o2 2))))
                (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
@@ -539,7 +556,8 @@
                           (let* ((b-s (sh/path-join wd "am_core_leaf_unit_asan"))
                                  (cs (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                                                 (cat "-I" inc-core))
-                                                          (append san-fl (cons src (append core-cs (list obj aot-obj rl-obj "-o" b-s))))) ""))
+                                                          (append san-fl (cons src (append core-cs (list obj aot-obj
+                                                            rl-obj (layout-obj wd) "-o" b-s))))) ""))
                                  (es (if (fx= (at cs 0) 0) (sh/exec-cmd (list b-s) "") (list 1 "" (at cs 2)))))
                             (if (fx= (at es 0) 0)
                               (progn (print "[OK] test_core_leaf_s (ASan+UBSan: 0 errors)") 0)

@@ -3,7 +3,7 @@
 ;;; Targets: aarch64-apple-ios and aarch64-apple-ios-sim (both with --alien-s --hidden -O2 --verify-ir; only the
 ;;; FP am_uikit_leaf_s.aln adds --allow-fp-simd, the integer-only leaves stay GPR-only).
 ;;; AlienTouchIosLeafS bundles am_ios_s_* (reconciler) and am_uikit_s_* (AMUIKitHost.m FP/chrome) leaves;
-;;; AlienTouchCoreLeafS bundles am_core_s_* plus the am_anim.c slot-pool leaves (am_anim_s_*).
+;;; AlienTouchCoreLeafS bundles am_core_s_*, am_anim_s_* and am_layout_s_*.
 ;;; Prints [SKIP] and exits 0 when run off macOS or when Xcode tools are absent.
 
 (import sh :as sh)
@@ -62,7 +62,7 @@
            (o (cat tmp-dir "/hdr_probe_" (str idx) ".o"))
            (h (cat tmp-dir "/hdr_probe_" (str idx) ".h"))
            (r (sh/exec-cmd (append (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-apple-ios")
-                                   (append (list "--minos" "17.0" "-O2") (append (fp-flags src)
+                                   (append (list "--minos" "17.0" "-O2" "--verify-ir") (append (fp-flags src)
                                            (list "--file" src "--out-obj" o "--emit-header" h))))
                            "")))
       (if (= (at r 0) 0)
@@ -123,5 +123,6 @@
            rc1
            (build-xcf alien-bin out-dir
                       (list "lib/touch/am_core_leaf_s.aln" "lib/touch/am_core_aot_leaf_s.aln"
-                            "lib/touch/am_core_reload_leaf_s.aln" "ext/touch/core/am_anim_leaf_s.aln")
+                            "lib/touch/am_core_reload_leaf_s.aln" "ext/touch/core/am_anim_leaf_s.aln"
+                            "ext/touch/core/am_layout_leaf_s.aln")
                       "" "am_core_leaf_s" "AlienTouchCoreLeafS")))))))
