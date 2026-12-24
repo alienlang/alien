@@ -60,7 +60,8 @@
         "am_sdk_s_sat_sub" "am_sdk_s_scroll_host_op" "am_sdk_s_list_window_op" "am_sdk_s_asset_op"
         "am_sdk_s_alpha_plan" "am_sdk_s_text_rev_op" "am_sdk_s_surface_op" "am_sdk_s_gesture_classify"
         "am_sdk_s_gesture_op" "am_sdk_s_image_commit_op" "am_sdk_s_m3_tint_plan" "am_sdk_s_prop_int_raw"
-        "am_sdk_s_text_prop_plan" "am_sdk_s_bind_op" "am_sdk_s_chrome_walk" "am_sdk_s_anim_frame"))
+        "am_sdk_s_text_prop_plan" "am_sdk_s_bind_op" "am_sdk_s_chrome_walk" "am_sdk_s_anim_frame"
+        "am_sdk_s_gesture_sample"))
 
 ;; Leaf name -> audit bit index, built once per object so the symbol walk is O(L), not O(L^2).
 (def- leaf-bits ((names (list str)) (idx i64) (m any)) -> any
@@ -96,7 +97,7 @@
                 (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) nseen bits)))
             (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) seen bits)))))))
 
-;; Locate ELF64 SHT_SYMTAB (type=2) and require the exact 55-bit mask of hidden leaves.
+;; Locate ELF64 SHT_SYMTAB (type=2) and require the exact 56-bit mask of hidden leaves.
 (def- audit-elf-symtab ((bs str) (shoff i64) (shent i64) (shnum i64) (i i64) (bits any)) -> i64
   (if (fx>= i shnum)
     -1
@@ -118,7 +119,7 @@
               (cond
                 ((or (fx< stroff 0) (fx< strsz 0) (fx> stroff blen) (fx> strsz (fx- blen stroff))) -1)
                 ((fx= (scan-elf-syms bs symoff entsz (fx/ symsz entsz)
-                        stroff (fx+ stroff strsz) 1 0 bits) (fx- (fxshl 1 55) 1)) 0)
+                        stroff (fx+ stroff strsz) 1 0 bits) (fx- (fxshl 1 56) 1)) 0)
                 (t -1)))))))))
 
 ;; Verify ELF64 relocatable object magic, e_machine, 0 UND and exact hidden leaves (0=ok, 1=skip, -1=fail).
@@ -161,7 +162,7 @@
         (progn (print-err (cat "[FAIL] test_android_sdk_leaf_s target " tgt ":\n" (at rc 1) (at rc 2))) -1)
         (progn
           (print (cat "[OK] test_android_sdk_leaf_s target " tgt
-                      " (" (str (len (read-file obj))) " B, 0 UND, 55 hidden)"))
+                      " (" (str (len (read-file obj))) " B, 0 UND, 56 hidden)"))
           (run-target-specs alien src wd hdr nm irv (cdr xs) nil (fx+ skips vr)))))))
 
 ;; Return true iff `text` contains register token `reg` bounded by non-identifier characters.
@@ -653,7 +654,7 @@
     (sfx2/c11-unit-src-13)
     (sfx2/c11-style)
     "  printf(\"[OK] test_android_sdk_leaf_s (C11 caller ASan/UBSan + header parity\"\n"
-    "         \" + ABI boundary checks: all 55 leaves verified%s)\\n\",\n"
+    "         \" + ABI boundary checks: all 56 leaves verified%s)\\n\",\n"
     "         full ? \", exhaustive 2^32 f32_round sweep\" : \"\");\n"
     "  return 0;\n"
     "}\n"))
@@ -845,7 +846,7 @@
               (progn (print "[SKIP] test_android_sdk_leaf_s (Valgrind): valgrind not found") 1)
               (let ((rv (sh/exec-cmd (list vg "-q" "--error-exitcode=97" "--leak-check=full" pbin) "")))
                 (if (fx= (at rv 0) 0)
-                  (progn (print "[OK] test_android_sdk_leaf_s (Valgrind memcheck: 0 errors, 0 leaks, 55 leaves)") 0)
+                  (progn (print "[OK] test_android_sdk_leaf_s (Valgrind memcheck: 0 errors, 0 leaks, 56 leaves)") 0)
                   (progn (print-err (cat "[FAIL] test_android_sdk_leaf_s (Valgrind):\n" (at rv 1) (at rv 2)))
                          -1))))))))))
 
@@ -1305,7 +1306,10 @@
            "  public void setPadding(int l, int t, int r, int b) {}\n  public void setMinimumWidth(int w) {}\n "
            " public void setMinimumHeight(int h) {}\n"
            "  public Drawable getBackground() { return bg; }\n  public void setBackground(Drawable d) { bg = d; }\n"
-           "  public void setBackgroundColor(int c) { bg = new ColorDrawable(c); }\n  public void invalidate() {}\n"
+           "  public void setBackgroundColor(int c) {\n"
+           "    if (bg instanceof ColorDrawable) ((ColorDrawable) bg).setColor(c);\n"
+           "    else bg = new ColorDrawable(c);\n"
+           "  }\n  public void invalidate() {}\n"
            "  public ViewOutlineProvider getOutlineProvider() { return outline; }\n  public void "
            "setOutlineProvider(ViewOutlineProvider "
            "o) { outline = o; }\n"
@@ -1506,11 +1510,7 @@
            "setOnEditorActionListener(OnEditorActionListener "
            "l) { editorL = l; }\n  public OnEditorActionListener editorL;\n"
            "  public void setHint(CharSequence h) {}\n}\n"))
-    (emit-java dir "android/widget/Button.java"
-      (cat "package android.widget;\nimport android.content.Context; import android.content.res.ColorStateList;\n"
-           "import android.graphics.drawable.Drawable;\npublic class Button extends TextView {\n"
-           "  public Button(Context c) { super(c); clickable = true; bg = new Drawable(); colors = new "
-           "ColorStateList(0xFF111111, true); }\n}\n"))
+    (emit-java dir "android/widget/Button.java" (sfx2/button-stub))
     (emit-java dir "android/widget/EditText.java"
       (cat "package android.widget;\nimport android.content.Context; import android.text.Editable;\npublic class "
            "EditText extends TextView {\n"
@@ -2485,7 +2485,7 @@
                   1
                   (let ((tot (fx+ s0 (fx+ s1 (fx+ android (fx+ s2 (fx+ s3 s4)))))))
                     (if (fx= tot 0)
-                      (print (cat "[PASS] test_android_sdk_leaf_s (4 ELF64 targets, 55 hidden, 0 UND, "
+                      (print (cat "[PASS] test_android_sdk_leaf_s (4 ELF64 targets, 56 hidden, 0 UND, "
                                   "C11 caller ASan/UBSan, live JVM -Xcheck:jni BackendReuseTest + Wave3Loader)"))
                       (print "[PASS-WITH-SKIPS] test_android_sdk_leaf_s (verified; see [SKIP] lines above)"))
                     0))))))))))

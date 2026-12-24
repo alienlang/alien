@@ -185,7 +185,7 @@ final class TextMeasureCache {
         return stateOp(6, buf, op, idx, a0, a1, 0, 0, null);
     }
 
-    /** Ops: 0 reset, 1 raw bind, 2 DOWN, 3 POINTER_DOWN/CANCEL, 4 MOVE/UP (out[0..3]), 5 LP timer, 6 bind v1. */
+    /** Live: op 0 reset, tagged 4 (raw floats), 5 timer, 6 bind v1. Raw/test ABI: ops 1..3, untagged 4 (q4). */
     static int gestureOp(long[] g, int op, long a0, long a1, long a2, long a3, long a4, long[] out) {
         return stateOp(7, g, op, a0, a1, a2, a3, a4, out);
     }
