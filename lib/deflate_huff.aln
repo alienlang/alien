@@ -226,22 +226,35 @@
                     (fx+ (i32-vec-ref w (fx+ 2240 j)) (i32-vec-ref w (fx+ 2528 j))))))
         (merge-raw-banks! (i32-vec-set w (fx+ 16 j) s) (fx+ j 1)))))
 
-  ;; 4-bank 8-byte unrolled raw-byte frequency tally over s[i..end) using BCE-friendly u32 loads.
+  ;; Zero-BCE, zero-range-trap 4-bank 8-byte unrolled raw-byte frequency tally (caller proves 0<=i<=lim8<=len(s)-8 and w.len>=2784).
+  (def- tally-raw-banks-go! ((s str) (i i64) (lim8 i64) (w !i32-vec)) -> !i32-vec
+    (if (or (fx< (i32-vec-len w) 2784) (fx< i 0) (fx> i lim8))
+      w
+      (let* ((x0 (bytes-u32-at s i)) (x1 (bytes-u32-at s (fx+ i 4)))
+             (p0 (fx+ 16 (fxand x0 255))) ((w1 !i32-vec) (i32-vec-set w p0 (fxand (fx+ (i32-vec-ref w p0) 1) 2147483647)))
+             (p1 (fx+ 1952 (fxand (fxshr x0 8) 255))) ((w2 !i32-vec) (i32-vec-set w1 p1 (fxand (fx+ (i32-vec-ref w1 p1) 1) 2147483647)))
+             (p2 (fx+ 2240 (fxand (fxshr x0 16) 255))) ((w3 !i32-vec) (i32-vec-set w2 p2 (fxand (fx+ (i32-vec-ref w2 p2) 1) 2147483647)))
+             (p3 (fx+ 2528 (fxand (fxshr x0 24) 255))) ((w4 !i32-vec) (i32-vec-set w3 p3 (fxand (fx+ (i32-vec-ref w3 p3) 1) 2147483647)))
+             (p4 (fx+ 16 (fxand x1 255))) ((w5 !i32-vec) (i32-vec-set w4 p4 (fxand (fx+ (i32-vec-ref w4 p4) 1) 2147483647)))
+             (p5 (fx+ 1952 (fxand (fxshr x1 8) 255))) ((w6 !i32-vec) (i32-vec-set w5 p5 (fxand (fx+ (i32-vec-ref w5 p5) 1) 2147483647)))
+             (p6 (fx+ 2240 (fxand (fxshr x1 16) 255))) ((w7 !i32-vec) (i32-vec-set w6 p6 (fxand (fx+ (i32-vec-ref w6 p6) 1) 2147483647)))
+             (p7 (fx+ 2528 (fxand (fxshr x1 24) 255))))
+        (tally-raw-banks-go! s (fx+ i 8) lim8 (i32-vec-set w7 p7 (fxand (fx+ (i32-vec-ref w7 p7) 1) 2147483647))))))
+
+  ;; Finishes remaining < 8 raw bytes into w[16..271].
+  (def- tally-raw-tail! ((s str) (i i64) (end i64) (w !i32-vec)) -> !i32-vec
+    (if (fx>= i end) w
+      (tally-raw-tail! s (fx+ i 1) end (lit-f-inc! w (byte s i)))))
+
+  ;; 4-bank 8-byte unrolled raw-byte frequency tally over s[i..end) with non-recursive entry proof for 0-BCE inner loop.
   (def- tally-raw-banks! ((s str) (i i64) (end i64) (w !i32-vec)) -> !i32-vec
-    (cond
-      ((fx<= (fx+ i 8) end)
-       (let* ((x0 (bytes-u32-at s i)) (x1 (bytes-u32-at s (fx+ i 4)))
-              (p0 (fx+ 16 (fxand x0 255))) ((w1 !i32-vec) (i32-vec-set w p0 (fx+ (i32-vec-ref w p0) 1)))
-              (p1 (fx+ 1952 (fxand (fxshr x0 8) 255))) ((w2 !i32-vec) (i32-vec-set w1 p1 (fx+ (i32-vec-ref w1 p1) 1)))
-              (p2 (fx+ 2240 (fxand (fxshr x0 16) 255))) ((w3 !i32-vec) (i32-vec-set w2 p2 (fx+ (i32-vec-ref w2 p2) 1)))
-              (p3 (fx+ 2528 (fxshr x0 24))) ((w4 !i32-vec) (i32-vec-set w3 p3 (fx+ (i32-vec-ref w3 p3) 1)))
-              (p4 (fx+ 16 (fxand x1 255))) ((w5 !i32-vec) (i32-vec-set w4 p4 (fx+ (i32-vec-ref w4 p4) 1)))
-              (p5 (fx+ 1952 (fxand (fxshr x1 8) 255))) ((w6 !i32-vec) (i32-vec-set w5 p5 (fx+ (i32-vec-ref w5 p5) 1)))
-              (p6 (fx+ 2240 (fxand (fxshr x1 16) 255))) ((w7 !i32-vec) (i32-vec-set w6 p6 (fx+ (i32-vec-ref w6 p6) 1)))
-              (p7 (fx+ 2528 (fxshr x1 24))))
-         (tally-raw-banks! s (fx+ i 8) end (i32-vec-set w7 p7 (fx+ (i32-vec-ref w7 p7) 1)))))
-      ((fx>= i end) w)
-      (t (tally-raw-banks! s (fx+ i 1) end (lit-f-inc! w (byte s i))))))
+    (let* ((sn (len s)) (e1 (imin end sn)) (lim8 (fx- e1 8)))
+      (if (and (fx>= (i32-vec-len w) 2784) (fx>= i 0) (fx<= i lim8) (fx<= lim8 (fx- sn 8)))
+        (let* ((cnt (fx+ (fxshr (fx- lim8 i) 3) 1))
+               (i-next (fx+ i (fxshl cnt 3)))
+               ((w1 !i32-vec) (tally-raw-banks-go! s i lim8 w)))
+          (tally-raw-tail! s i-next e1 w1))
+        (tally-raw-tail! s i e1 w))))
 
   ;; Seeds w[16..271] with floor frequency 1 so a sampled histogram guarantees nonzero code lengths for all 256 byte values.
   (def- fill-ones-256! ((w !i32-vec) (j i64)) -> !i32-vec
@@ -252,14 +265,14 @@
 
   ;; Coprime-stride (4 bytes every 39 bytes, 40/39 = 1.026x slight overestimate so random noise always picks STORED).
   (def- tally-raw-sample4! ((s str) (i i64) (end i64) (w !i32-vec)) -> !i32-vec
-    (if (fx<= (fx+ i 4) end)
+    (if (or (fx< (i32-vec-len w) 2784) (fx< i 0) (fx> (fx+ i 4) end))
+      w
       (let* ((x0 (bytes-u32-at s i))
-             (p0 (fx+ 16 (fxand x0 255))) ((w1 !i32-vec) (i32-vec-set w p0 (fx+ (i32-vec-ref w p0) 10)))
-             (p1 (fx+ 1952 (fxand (fxshr x0 8) 255))) ((w2 !i32-vec) (i32-vec-set w1 p1 (fx+ (i32-vec-ref w1 p1) 10)))
-             (p2 (fx+ 2240 (fxand (fxshr x0 16) 255))) ((w3 !i32-vec) (i32-vec-set w2 p2 (fx+ (i32-vec-ref w2 p2) 10)))
-             (p3 (fx+ 2528 (fxshr x0 24))))
-        (tally-raw-sample4! s (fx+ i 39) end (i32-vec-set w3 p3 (fx+ (i32-vec-ref w3 p3) 10))))
-      w))
+             (p0 (fx+ 16 (fxand x0 255))) ((w1 !i32-vec) (i32-vec-set w p0 (fxand (fx+ (i32-vec-ref w p0) 10) 2147483647)))
+             (p1 (fx+ 1952 (fxand (fxshr x0 8) 255))) ((w2 !i32-vec) (i32-vec-set w1 p1 (fxand (fx+ (i32-vec-ref w1 p1) 10) 2147483647)))
+             (p2 (fx+ 2240 (fxand (fxshr x0 16) 255))) ((w3 !i32-vec) (i32-vec-set w2 p2 (fxand (fx+ (i32-vec-ref w2 p2) 10) 2147483647)))
+             (p3 (fx+ 2528 (fxand (fxshr x0 24) 255))))
+        (tally-raw-sample4! s (fx+ i 39) end (i32-vec-set w3 p3 (fxand (fx+ (i32-vec-ref w3 p3) 10) 2147483647))))))
 
   ;; Exact raw-byte frequency tally over s[i..end) into w[16..271] (4-bank when span >= 2 KiB, exact bit count for legacy huff-plan!).
   (def- tally-raw-exact! ((s str) (i i64) (end i64) (w !i32-vec)) -> !i32-vec
@@ -681,7 +694,7 @@
 
   ;; Plans block [bs, be) with ns unified signed 32-bit tokens in w[4608..] (or raw bytes when all-lits=t).
   (def huff-plan-u8! ((s str) (w !i32-vec) (ns i64) (bs i64) (be i64) (all-lits bool) (fin bool)) -> !i32-vec
-    (if (and all-lits (fx>= (fx- be bs) 32768))
+    (if (and all-lits (fx>= (fx- be bs) 16384))
       (let* (((w0 !i32-vec) (i32-vec-set (zero-range! (zero-range! (zero-range! (fill-ones-256! w 16) 1952 2208) 2240 2496) 2528 2784) 272 1))
              ((w1 !i32-vec) (merge-raw-banks! (tally-raw-sample4! s bs be w0) 0)))
         (huff-plan-core! w1 ns bs be t fin))
