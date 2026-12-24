@@ -142,9 +142,11 @@
               (mk (print-all "missing required kernel theorem " (cert/cert-missing-kernel-required text) 0))
               (n (len (cert/cert-theorem-names text)))
               (typed-check-p (and (equal mode "--check") (s/contains hcur "\nimport AlienTypedPrelude\n")))
-              (extracted (if (fx> mk 0) nil (extract-voice-alloc root typed-check-p))))
+              (typed-p (or (equal mode "--write") typed-check-p))
+              (extracted (if (fx> mk 0) nil (extract-voice-alloc root typed-p))))
          (cond
            ((fx> mk 0) 1)
+           ((not typed-p) (progn (print-err "[FAIL] AdspHelpers.lean must import AlienTypedPrelude") 1))
            ((null extracted) 1)
            ((equal mode "--write")
             (let ((hnew (splice-helpers hcur extracted)))

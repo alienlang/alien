@@ -428,21 +428,21 @@
       (list "bench/verify/privacy/AlienPicPrivacyCert.lean")
       "make verify-mvc (regenerate bench/verify/privacy/AlienPicPrivacyCert.lean via ap-emit-privacy-lean-cert)"
       "" "")
-    (direct-entry "ml-mobile-quant" "lib/ml_mobile/verify_quant.aln" "MlMobileQuantContracts"
-      "bench/verify/ml_mobile/MlMobileQuantContracts.lean" t
-      (list "bench/verify/ml_mobile/check-ml-mobile-extraction.aln")
+    (rv-entry "ml-mobile-quant" "MlMobileQuantContracts" "bench/verify/ml_mobile/MlMobileQuantContracts.lean"
+      (list "lib/ml_mobile/verify_quant.aln" "bench/verify/ml_mobile/check-ml-mobile-extraction.aln"
+            "bench/verify/ml_mobile/check_manifest.aln")
       (list "bench/verify/ml_mobile/MlMobileQuantProofs.lean")
-      "./build/alien-lean --file lib/ml_mobile/verify_quant.aln --module MlMobileQuantContracts --import-prelude --out bench/verify/ml_mobile/MlMobileQuantContracts.lean")
-    (direct-entry "ml-mobile-layout" "lib/ml_mobile/verify_layout.aln" "MlMobileLayoutContracts"
-      "bench/verify/ml_mobile/MlMobileLayoutContracts.lean" t
-      (list "bench/verify/ml_mobile/check-ml-mobile-extraction.aln")
+      "./build/alien-lean --file lib/ml_mobile/verify_quant.aln --module MlMobileQuantContracts --typed --import-prelude --out bench/verify/ml_mobile/MlMobileQuantContracts.lean")
+    (rv-entry "ml-mobile-layout" "MlMobileLayoutContracts" "bench/verify/ml_mobile/MlMobileLayoutContracts.lean"
+      (list "lib/ml_mobile/verify_layout.aln" "bench/verify/ml_mobile/check-ml-mobile-extraction.aln"
+            "bench/verify/ml_mobile/check_manifest.aln")
       (list "bench/verify/ml_mobile/MlMobileLayoutProofs.lean")
-      "./build/alien-lean --file lib/ml_mobile/verify_layout.aln --module MlMobileLayoutContracts --import-prelude --out bench/verify/ml_mobile/MlMobileLayoutContracts.lean")
-    (direct-entry "ml-mobile-plan" "lib/ml_mobile/verify_plan.aln" "MlMobilePlanContracts"
-      "bench/verify/ml_mobile/MlMobilePlanContracts.lean" t
-      (list "bench/verify/ml_mobile/check-ml-mobile-extraction.aln")
+      "./build/alien-lean --file lib/ml_mobile/verify_layout.aln --module MlMobileLayoutContracts --typed --import-prelude --out bench/verify/ml_mobile/MlMobileLayoutContracts.lean")
+    (rv-entry "ml-mobile-plan" "MlMobilePlanContracts" "bench/verify/ml_mobile/MlMobilePlanContracts.lean"
+      (list "lib/ml_mobile/verify_plan.aln" "bench/verify/ml_mobile/check-ml-mobile-extraction.aln"
+            "bench/verify/ml_mobile/check_manifest.aln")
       (list "bench/verify/ml_mobile/MlMobilePlanProofs.lean")
-      "./build/alien-lean --file lib/ml_mobile/verify_plan.aln --module MlMobilePlanContracts --import-prelude --out bench/verify/ml_mobile/MlMobilePlanContracts.lean")
+      "./build/alien-lean --file lib/ml_mobile/verify_plan.aln --module MlMobilePlanContracts --typed --import-prelude --out bench/verify/ml_mobile/MlMobilePlanContracts.lean")
     (script-entry "recsys-serving" "bench/verify/ml/check-recsys-serving-extraction.aln" (list "--check")
       (list "bench/verify/ml/RecSysServingKernelExtracted.lean")
       (list "lib/ml/recsys_serving_contracts.aln")
@@ -2403,12 +2403,15 @@
                    (cons "bench/verify/os/extract/UnifiedRefinementProofs.lean" "UnifiedRefinementProofs"))))
     ((equal p "bench/verify/ml_mobile/MlMobileQuantProofs.lean")
      (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
+                   (cons "bench/verify/AlienTypedPrelude.lean" "AlienTypedPrelude")
                    (cons "bench/verify/ml_mobile/MlMobileQuantContracts.lean" "MlMobileQuantContracts"))))
     ((equal p "bench/verify/ml_mobile/MlMobileLayoutProofs.lean")
      (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
+                   (cons "bench/verify/AlienTypedPrelude.lean" "AlienTypedPrelude")
                    (cons "bench/verify/ml_mobile/MlMobileLayoutContracts.lean" "MlMobileLayoutContracts"))))
     ((equal p "bench/verify/ml_mobile/MlMobilePlanProofs.lean")
      (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
+                   (cons "bench/verify/AlienTypedPrelude.lean" "AlienTypedPrelude")
                    (cons "bench/verify/ml_mobile/MlMobilePlanContracts.lean" "MlMobilePlanContracts"))))
     ((equal p "bench/verify/vault/OsVaultStateSafety.lean")
      (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")

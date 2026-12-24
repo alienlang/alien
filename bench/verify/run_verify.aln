@@ -3619,9 +3619,9 @@
   (list
     (vec "AlienPrelude" 'prelude "bench/verify/AlienPrelude.lean" nil nil)
     ;; Optional paired imports in mobile proofs must also pass the isolated --verify-acr-file gate.
-    (vec "MlMobileQuantContracts" 'extracted "bench/verify/ml_mobile/MlMobileQuantContracts.lean" "lib/ml_mobile/verify_quant.aln" nil)
-    (vec "MlMobileLayoutContracts" 'extracted "bench/verify/ml_mobile/MlMobileLayoutContracts.lean" "lib/ml_mobile/verify_layout.aln" nil)
-    (vec "MlMobilePlanContracts" 'extracted "bench/verify/ml_mobile/MlMobilePlanContracts.lean" "lib/ml_mobile/verify_plan.aln" nil)
+    (vec "MlMobileQuantContracts" 'extracted-typed "bench/verify/ml_mobile/MlMobileQuantContracts.lean" "lib/ml_mobile/verify_quant.aln" nil)
+    (vec "MlMobileLayoutContracts" 'extracted-typed "bench/verify/ml_mobile/MlMobileLayoutContracts.lean" "lib/ml_mobile/verify_layout.aln" nil)
+    (vec "MlMobilePlanContracts" 'extracted-typed "bench/verify/ml_mobile/MlMobilePlanContracts.lean" "lib/ml_mobile/verify_plan.aln" nil)
     (vec "RecSysServingKernelExtracted" 'extracted-typed "bench/verify/ml/RecSysServingKernelExtracted.lean"
          "lib/ml/recsys_serving_contracts.aln" nil)
     (vec "OcpMxfpCdna4Extracted" 'extracted-typed "bench/verify/ml/OcpMxfpCdna4Extracted.lean"
@@ -3828,7 +3828,7 @@
                "  (def- power-high " "  (def- power-low " "  (def power2-round " "  (def- raw-high " "  (def- high-modulus "
                "  (def high-bits " "  (def low-bits " "  (def decompose " "  (def make-hint " "  (def use-hint "
                "  (def- norm-step " "  (def- reject-combine "))
-    (vec "PrivacyPolicyExtracted" 'extracted "bench/verify/privacy/PrivacyPolicyExtracted.lean" "lib/privacy/policy.aln"
+    (vec "PrivacyPolicyExtracted" 'extracted-typed "bench/verify/privacy/PrivacyPolicyExtracted.lean" "lib/privacy/policy.aln"
          (rv-privacy-roots))
     (vec "PrivacySafety" 'proof "bench/verify/privacy/PrivacySafety.lean" nil nil)
     (vec "P256Extracted" 'extracted "bench/verify/crypto/P256Extracted.lean" "lib/crypto_p256.aln"
@@ -4881,7 +4881,7 @@
 ;; Extract pure AlienTouch protocol admission, ARM64 machine-code encoders, and Layout v2 geometry directly
 ;; from lib/touch/proto_ids.aln, lib/touch/aot_arm64_enc.aln, and lib/touch/layout_v2.aln.
 (def rv-touch-extraction ()
-  (vec "TouchExtracted" 'extracted "bench/verify/touch/TouchExtracted.lean"
+  (vec "TouchExtracted" 'extracted-typed "bench/verify/touch/TouchExtracted.lean"
        "lib/touch/proto_ids.aln,lib/touch/aot_arm64_enc.aln,lib/touch/layout_v2.aln"
        (rv-touch-roots)))
 
@@ -4899,7 +4899,7 @@
 
 ;; Extract pure AlienTouch Kit verified leaf kernel directly from lib/touch/proto_ids.aln and lib/touch_kit/kernel.aln.
 (def rv-touch-kit-extraction ()
-  (vec "TouchKitExtracted" 'extracted "bench/verify/touch_kit/TouchKitExtracted.lean"
+  (vec "TouchKitExtracted" 'extracted-typed "bench/verify/touch_kit/TouchKitExtracted.lean"
        "lib/touch/proto_ids.aln,lib/touch_kit/kernel.aln"
        (rv-touch-kit-roots)))
 

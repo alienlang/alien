@@ -620,7 +620,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**410** Lean 4 proof files prove **15,302 public / 21,953 total deduplicated theorems** with
+**410** Lean 4 proof files prove **15,353 public / 22,004 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -1052,8 +1052,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **AlienPrivacy:**
   - **Directory / Files:** [`bench/verify/privacy/`](../bench/verify/privacy/) (`AlienPicPrivacyCert`, `PrivacyPolicyExtracted`, `PrivacySafety`)
   - **Files:** 3
-  - **Public Theorems:** 69
-  - **Total Theorems:** 95
+  - **Public Theorems:** 73
+  - **Total Theorems:** 99
   - **Make Target / Notes:** `make verify-mvc` (also run by `make verify`; imports `AlienPrelude.lean`; see [Verified Privacy Guide](privacy.md))
 - **AlienGames:**
   - **Directory / Files:** [`bench/verify/game/`](../bench/verify/game/) (`GameExtracted`, `GameProofs`)
@@ -1090,8 +1090,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **AlienTouch (Extracted):**
   - **Directory / Files:** [`bench/verify/touch/`](../bench/verify/touch/) (`TouchExtracted`, `TouchExtractedProof`)
   - **Files:** 2
-  - **Public Theorems:** 35
-  - **Total Theorems:** 83
+  - **Public Theorems:** 63
+  - **Total Theorems:** 111
   - **Make Target / Notes:** `make verify-touch` (fresh `alien-lean` extraction check over AlienTouch guards)
 - **AlienPic Playground:**
   - **Directory / Files:** [`bench/verify/playground/`](../bench/verify/playground/) (`PlaygroundGuardProofs`)
@@ -1196,8 +1196,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **AlienTouch Kit Extracted Safety Proofs (`touch_kit.kernel`):**
   - **Directory / Files:** [`bench/verify/touch_kit/`](../bench/verify/touch_kit/) (`TouchKitExtracted`, `TouchKitExtractedProof`)
   - **Files:** 2
-  - **Public Theorems:** 22
-  - **Total Theorems:** 101
+  - **Public Theorems:** 41
+  - **Total Theorems:** 120
   - **Make Target / Notes:** `make verify-touch-kit` (invoked by `make verify-touch` and `make verify-domains`; Init-only Lean 4 proofs directly over 18 mechanically `alien-lean`-extracted production roots from [`lib/touch_kit/kernel.aln`](../lib/touch_kit/kernel.aln) and [`lib/touch/proto_ids.aln`](../lib/touch/proto_ids.aln) covering `TK-SCROLL-1..8` single-consumer collapsing header conservation/bounds/exclusivity including `AM_I_MOB_MIN` and `2^40`, `TK-NAV-1..6` unified `PresentStack` z-order/depth/deep-link overflow safety, `TK-CAP-1..3` cooperative `KitCapSet` monotonicity, and `TK-CTRL-1..5` nearest-tick slider optimality, `tk_ctrl_3_wcag_contrast_exact_formula` certifying all 256 sRGB LUT entries in Init-only Lean 4 via exact integer arithmetic [`c <= 10` linear `6425*c/323`, `c >= 11` 5th/12th-power integer inequality `((40*c+561)/10761)^(12/5)`] using pure kernel `decide` with zero reals and zero `Lean.ofReduceBool`, proving non-vacuousness via discrete IVT, and discharging the `±1.5 Q16` luminance premise inside the public contract to prove `< 4 Q8` contrast error directly from the exact WCAG 2.1 transfer function, virtual grid counts, and one-shot pagination terminal consumption; frozen statement contract `TouchKitExtractedContract.txt`, `0 sorry`, `0 axiom`, 22/22 `#print axioms` audited; see [AlienTouch Kit Guide](touch-kit.md))
 - **AlienTrain-GPU Static Arena, LoRA/GRPO & Planner Parity (`bench/verify/train/`):**
   - **Directory / Files:** [`bench/verify/train/`](../bench/verify/train/) (`TrainArenaProofs`, `TrainLoraGrpoProofs`, `diff_planner_check`)
@@ -3776,8 +3776,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **410**
-  - **Public Theorems:** **15,302**
-  - **Total Theorems:** **21,953**
+  - **Public Theorems:** **15,353**
+  - **Total Theorems:** **22,004**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
