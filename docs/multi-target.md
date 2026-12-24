@@ -1,5 +1,7 @@
 # Alien Multi-Target & C-ABI Embedding Guide
 
+For supported compiler hosts and prebuilt tools, see [Install Alien](install.md).
+
 [Docs Index](README.md) · [Language Guide](language-guide.md) · [CLI & Tooling](cli-and-tooling.md) · [AIR Spec](air.md) · [Compiler Internals](internals.md) · [Multi-Target Design](designs/compiler/multi-target-design.md)
 
 Alien emits standalone, static Linux ELF64 executables by default (on a [native macOS Apple Silicon host](#native-macos-apple-silicon-host-build), the default is an arm64 Mach-O executable linked by `clang`).

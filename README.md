@@ -17,6 +17,16 @@ Alien's immutable defaults make it amenable for formal verification by pairing c
 
 For updates, follow [@yarivs](https://x.com/yarivs) and see the [daily changelog](docs/CHANGELOG.md).
 
+### Quick Install
+
+On Linux (x86-64 or ARM64) or Apple Silicon (macOS 14+ with Xcode Command Line Tools), choose one:
+
+- **Installer:** `curl -fsSL https://alienlang.github.io/alien/install.sh | sh`
+- **Homebrew:** `brew install alienlang/tap/alien`
+- **npm:** `npm install -g @alienlang/cli` or try `npx @alienlang/cli --version`
+
+See the [installation guide](docs/install.md) for prerequisites, checksum verification, source builds and uninstall instructions.
+
 ### The 9 Pillars at a Glance
 
 Explore the Alien Stack at a glance: click any pillar icon or link below to jump straight to its code sample, benchmarks, and docs.
