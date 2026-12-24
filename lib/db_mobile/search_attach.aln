@@ -376,11 +376,11 @@
               (values delta p3 tok)))))))
 
   ;; Chunked inline-string verifier (<= 64 KiB window) for one term's postings raw[base..raw-end); st at param #0,
-  ;; prev starts at -1, single-body inline 3-byte fast path (compact Wasm32 + zero calls on 95%+ postings!).
+  ;; prev starts at -1, single-body 32-bit 0x808080 3-byte fast path (zero struct allocs, compact Wasm32!).
   (def- verify-term-postings-str ((st !i32-vec) (raw ext-bytes) (base i64) (raw-end i64) (s str) (pos i64) (end i64)
                                   (i i64) (df i64) (nd i64) (nf i64) (max-mask i64) (has-p2 bool)
                                   (prev-ord i64) (g1 i64) (c1 i64) (g2 i64) (c2 i64)) -> !i32-vec
-    (let ((b2 (fx* nd 2)))
+    (let ((b2 (fxshl nd 1)))
       (cond
         ((fx>= i df)
          (let* (((s0 !i32-vec) (i32-vec-set st b2 (if (fx= (fx+ base pos) raw-end) 1 0)))
@@ -392,12 +392,12 @@
                                      i df nd nf max-mask has-p2 prev-ord g1 c1 g2 c2)))
         (t
          (bind (delta p3 tok)
-           (if (and (fx<= (fx+ pos 3) end) (fx< (byte s pos) 128)
-                    (let ((fm (byte s (fx+ pos 1))))
-                      (and (fx> fm 0) (fx< fm 128) (fx<= fm max-mask) (fx= (fxand fm (fx- fm 1)) 0)))
-                    (fx< (byte s (fx+ pos 2)) 128))
-             (values (byte s pos) (fx+ pos 3) t)
-             (decode-posting-slow s pos end nf max-mask))
+           (let ((w3 (if (fx<= (fx+ pos 4) end) (bytes-u32-at s pos) -1)))
+             (if (and (fx>= w3 0) (fx= (fxand w3 8421504) 0)
+                      (let ((fm (fxand (fxshr w3 8) 127)))
+                        (and (fx> fm 0) (fx<= fm max-mask) (fx= (fxand fm (fx- fm 1)) 0))))
+               (values (fxand w3 127) (fx+ pos 3) t)
+               (decode-posting-slow s pos end nf max-mask)))
            (let ((ord (fx+ (fx+ prev-ord 1) delta)))
              (if (or (not tok) (fx< ord 0) (fx>= ord nd))
                (i32-vec-set st b2 0)
@@ -598,6 +598,31 @@
                                                      pd-base pd-end np12 p5 (fx+ poff plen) (fx+ j 1) ecnt t tm
                                                      exp-len0 exp-hdr0 p1 ng1 c1b p2s ng2 c2b seen2 s3)))))))))))))))
 
+  ;; Fast single-chunk delta-ords verifier using hoisted DocKeys arrays + worst-top keys (zero cmp-raw-docs, zero struct allocs!).
+  (def- verify-delta-ords-dk ((tst !i32-vec) (ds str) (dkey i64-vec) (dpk i64-vec) (dhr u8-vec) (pos i64) (end i64)
+                              (i i64) (cnt i64) (nd i64) (mode i64) (w-pk i64) (w-key i64) (tgen i64) (prev i64) (hits i64))
+                              -> !i32-vec
+    (if (fx>= i cnt)
+      (let* (((s0 !i32-vec) (i32-vec-set tst nd (if (fx= pos end) 1 0)))
+             ((s1 !i32-vec) (i32-vec-set s0 (fx+ nd 1) pos)))
+        (i32-vec-set s1 (fx+ nd 2) hits))
+      (bind (d nxt ok) (if (and (fx< pos end) (fx< (byte ds pos) 128))
+                         (values (byte ds pos) (fx+ pos 1) t)
+                         (read-uvarint-str ds pos end))
+        (let ((o (fx+ (fx+ prev 1) d)))
+          (if (or (not ok) (fx< o 0) (fx>= o nd))
+            (i32-vec-set tst nd 0)
+            (let ((in-top (fx= (i32-vec-ref tst o) tgen)))
+              (if (and (not in-top)
+                       (cond
+                         ((fx= mode 0) (let ((ka (i64-vec-ref dkey o))) (if (fx= ka w-key) (fx<= (i64-vec-ref dpk o) w-pk) (fx< ka w-key))))
+                         ((fx= mode 1) (if (fx= (u8-vec-ref dhr o) 1) (let ((ka (i64-vec-ref dkey o))) (if (fx= ka w-key) (fx<= (i64-vec-ref dpk o) w-pk) (fx> ka w-key))) nil))
+                         ((fx= mode 2) (if (fx= (u8-vec-ref dhr o) 1) (let ((ka (i64-vec-ref dkey o))) (if (fx= ka w-key) (fx<= (i64-vec-ref dpk o) w-pk) (fx< ka w-key))) nil))
+                         (t (if (fx= (u8-vec-ref dhr o) 1) t (fx<= (i64-vec-ref dpk o) w-pk)))))
+                (i32-vec-set tst nd 0)
+                (verify-delta-ords-dk tst ds dkey dpk dhr nxt end (fx+ i 1) cnt nd mode w-pk w-key tgen o
+                                      (if in-top (fx+ hits 1) hits)))))))))
+
   ;; Chunked inline-string delta-ords verifier (<= 64 KiB windows): tst at #0, prev=-1, single-body inline < 128!
   (def- verify-delta-ords-str ((tst !i32-vec) (raw ext-bytes) (dk DocKeys) (base i64) (raw-end i64) (ds str) (pos i64) (end i64)
                                (i i64) (cnt i64) (nd i64) (doc-base i64) (stride i64) (rk-has bool)
@@ -670,15 +695,21 @@
                      (worst-top (i32-vec-ref t1 (fx+ nd 2))))
                 (if (not tok)
                   nil
-                  (let* ((start (fx+ pd-base poff))
-                         (rend (fx+ pd-base toff))
-                         (rem (fx- rend start))
-                         (clen (if (fx< rem 65536) rem 65536))
+                  (let* ((start (fx+ pd-base poff)) (rend (fx+ pd-base toff))
+                         (rem (fx- rend start)) (clen (if (fx< rem 65536) rem 65536))
+                         (dkey (dockeys-key dk)) (dpk (dockeys-pk dk)) (dhr (dockeys-hr dk))
+                         (use-dk (and (fx<= rem 65536) (fx>= (i64-vec-len dkey) nd) (fx>= (i64-vec-len dpk) nd)
+                                      (or (not rk-has) (fx>= (u8-vec-len dhr) nd))
+                                      (fx>= worst-top 0) (fx< worst-top nd)))
+                         (mode (cond ((or (not use-dk) (not rk-has)) 0) ((not (fx= (u8-vec-ref dhr worst-top) 1)) 3) (rk-desc 1) (t 2)))
                          ((t2 !i32-vec)
-                          (verify-delta-ords-str t1 raw dk start rend (ext-bytes-to-str raw start clen) 0 clen 0 pcnt nd
-                                                 doc-base stride rk-has rk-desc worst-top tgen -1 0))
+                          (if use-dk
+                            (verify-delta-ords-dk t1 (ext-bytes-to-str raw start rem) dkey dpk dhr 0 rem 0 pcnt nd mode
+                                                  (i64-vec-ref dpk worst-top) (i64-vec-ref dkey worst-top) tgen -1 0)
+                            (verify-delta-ords-str t1 raw dk start rend (ext-bytes-to-str raw start clen) 0 clen 0 pcnt nd
+                                                   doc-base stride rk-has rk-desc worst-top tgen -1 0)))
                          (pok (fx= (i32-vec-ref t2 nd) 1))
-                         (p1 (i32-vec-ref t2 (fx+ nd 1)))
+                         (p1 (if use-dk (fx+ start (i32-vec-ref t2 (fx+ nd 1))) (i32-vec-ref t2 (fx+ nd 1))))
                          (thits (i32-vec-ref t2 (fx+ nd 2))))
                     (if (or (not pok) (not (fx= (fx- p1 pd-base) toff)) (not (fx= thits tcnt)))
                       nil

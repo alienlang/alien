@@ -608,13 +608,14 @@
   ;; Pass 3: Bitset Streaming `pref12-postings` & Single-Pass `pref12-top200`
   ;; ---------------------------------------------------------------------------
 
-  ;; Branchless 6-GP-param bitset marker (tn in reg, 0 bt[2*nw] traffic inside loop, writes bt[2*nw]=tn once at exit).
+  ;; Branchless 6-GP-param bitset marker (unboxed 64-bit word load avoids rt_b_i64_vec_ref + PWF kill, writes bt[2*nw]=tn once at exit).
   (def- mark-post-ords-go! ((bt !i64-vec) (pords &i32-vec) (i i64) (hi i64) (nw i64) (tn i64)) -> !i64-vec
     (if (fx>= i hi) (i64-vec-set bt (fxshl nw 1) tn)
       (let* ((ord (i32-vec-ref pords i)) (wi (fxshr ord 5))
-             (old (i64-vec-ref bt wi)) (nv (fxor old (fxshl 1 (fxand ord 31))))
-             ((b1 !i64-vec) (i64-vec-set (i64-vec-set bt wi nv) (fx+ nw tn) wi)))
-        (mark-post-ords-go! b1 pords (fx+ i 1) hi nw (fx+ tn (if (fx= old 0) 1 0))))))
+             (old (u64-or 0 (i64-vec-ref bt wi))) (nv (u64-or old (u64-shl 1 (fxand ord 31))))
+             (nvi (let ((m (u64-and nv 4294967295))) (if (fixnump m) m 0)))
+             ((b1 !i64-vec) (i64-vec-set (i64-vec-set bt wi nvi) (fx+ nw tn) wi)))
+        (mark-post-ords-go! b1 pords (fx+ i 1) hi nw (fx+ tn (if (u64= old 0) 1 0))))))
 
   ;; Mark posting ordinals `pords[i..hi)` into single `!i64-vec` `bt` (delegates to branchless 6-GP-param leaf).
   (def- mark-post-ords1! ((bt !i64-vec) (pords i32-vec) (i i64) (hi i64) (nw i64)) -> !i64-vec
@@ -653,9 +654,11 @@
              ((bt1f !i64-vec) (if (null cp2) bt1 (bs-or-tw! bt1 bt2 nw 0 tn2)))
              (acc1 (if (null cp1) acc (cons (cons cp1 (bs-count-tw bt1f nw 0 (i64-vec-ref bt1f (fxshl nw 1)) 0)) acc))))
         (if (null cp2) acc1 (cons (cons cp2 (bs-count-tw bt2 nw 0 tn2 0)) acc1)))
-      (let* ((tm (vec-ref terms ti)) (p1 (su/prefix-cps tm 1)) (p2 (su/prefix-cps tm 2))
-             (do1 (and (not (null cp1)) (not (and (not (null p1)) (equal cp1 p1)))))
-             (do2 (and (not (null cp2)) (not (and (not (null p2)) (equal cp2 p2)))))
+      (let* ((tm (vec-ref terms ti))
+             (same1 (and (not (null cp1)) (string-eq-at tm 0 cp1)))
+             (same2 (and same1 (not (null cp2)) (string-eq-at tm 0 cp2)))
+             (p1 (if same1 cp1 (su/prefix-cps tm 1))) (p2 (if same2 cp2 (su/prefix-cps tm 2)))
+             (do1 (and (not (null cp1)) (not same1))) (do2 (and (not (null cp2)) (not same2)))
              (lo (i32-vec-ref poff ti)) (hi (i32-vec-ref poff (fx+ ti 1)))
              (tn2 (i64-vec-ref bt2 (fxshl nw 1)))
              ((bt1m !i64-vec) (if do2 (bs-or-tw! bt1 bt2 nw 0 tn2) bt1))
@@ -734,9 +737,11 @@
              ((bt1s !i64-vec) (if (null cp1) bt1m (tw-prep! bt1m nw tn1)))
              ((bt2s !i64-vec) (if (null cp2) bt2 (tw-prep! bt2 nw tn2))))
         (drain-if-p! cp2 bt2s nw tn2 omap (drain-if-p! cp1 bt1s nw tn1 omap out)))
-      (let* ((tm (vec-ref terms ti)) (p1 (su/prefix-cps tm 1)) (p2 (su/prefix-cps tm 2))
-             (do1 (and (not (null cp1)) (not (and (not (null p1)) (equal cp1 p1)))))
-             (do2 (and (not (null cp2)) (not (and (not (null p2)) (equal cp2 p2)))))
+      (let* ((tm (vec-ref terms ti))
+             (same1 (and (not (null cp1)) (string-eq-at tm 0 cp1)))
+             (same2 (and same1 (not (null cp2)) (string-eq-at tm 0 cp2)))
+             (p1 (if same1 cp1 (su/prefix-cps tm 1))) (p2 (if same2 cp2 (su/prefix-cps tm 2)))
+             (do1 (and (not (null cp1)) (not same1))) (do2 (and (not (null cp2)) (not same2)))
              (lo (i32-vec-ref poff ti)) (hi (i32-vec-ref poff (fx+ ti 1)))
              (tn2 (i64-vec-ref bt2 (fxshl nw 1)))
              ((bt1m !i64-vec) (if do2 (bs-or-tw! bt1 bt2 nw 0 tn2) bt1))
