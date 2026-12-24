@@ -12,7 +12,8 @@
           err-ok err-arg err-nonfinite err-range fmax32 fmin32 relu32
           all-finite-p sum8-f32
           quant-a8-32 quant-a8-256 dot-q8-0-a8-32 dot-q4-0-a8-32
-          dot-q4-k-a8-256 dot-q6-k-a8-256 dot-f32)
+          dot-q4-k-a8-256 dot-q6-k-a8-256 dot-f32
+          dot8-f32v list->f32v-at mat->f32v)
 
   ;; Success status, shared with ext/ml_mobile/ampk_numerics.h (AMPK_OK).
   (def err-ok () -> i64 0)
@@ -426,4 +427,45 @@
                                                 (r32-add p7 (r32-mul (car x7) (car y7))))))))))))))))))))
 
   ;; Eight-partial dot product of two binary32 vectors (Section 5.5).
-  (def dot-f32 ((xs (list f64)) (ys (list f64))) -> f64 (dot-f32-loop xs ys 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+  (def dot-f32 ((xs (list f64)) (ys (list f64))) -> f64 (dot-f32-loop xs ys 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+
+  ;; Tail 0..7 lanes of flat f32-vec 8-partial dot product, finishing in exact AMPK pairwise tree order.
+  (def- dot8-f32v-tail ((a &f32-vec) (ia i64) (b &f32-vec) (ib i64) (k i64) (rem i64)
+                        (p0 f64) (p1 f64) (p2 f64) (p3 f64) (p4 f64) (p5 f64) (p6 f64) (p7 f64)) -> f64
+    (if (fx>= k rem) (reduce8 p0 p1 p2 p3 p4 p5 p6 p7)
+      (let ((pr (f32-round (f64* (f32-vec-ref a (fx+ ia k)) (f32-vec-ref b (fx+ ib k))))))
+        (dot8-f32v-tail a ia b ib (fx+ k 1) rem
+                        (if (fx= k 0) (f32-round (f64+ p0 pr)) p0) (if (fx= k 1) (f32-round (f64+ p1 pr)) p1)
+                        (if (fx= k 2) (f32-round (f64+ p2 pr)) p2) (if (fx= k 3) (f32-round (f64+ p3 pr)) p3)
+                        (if (fx= k 4) (f32-round (f64+ p4 pr)) p4) (if (fx= k 5) (f32-round (f64+ p5 pr)) p5)
+                        (if (fx= k 6) (f32-round (f64+ p6 pr)) p6) p7))))
+
+  ;; Flat f32-vec 8-partial binary32 dot loop (8 independent FP lanes per iter, 0 ULP diff vs dot-f32).
+  (def- dot8-f32v-go ((a &f32-vec) (ao i64) (b &f32-vec) (bo i64) (j i64) (n i64)
+                      (p0 f64) (p1 f64) (p2 f64) (p3 f64) (p4 f64) (p5 f64) (p6 f64) (p7 f64)) -> f64
+    (if (fx<= (fx+ j 8) n)
+      (let ((ia (fx+ ao j)) (ib (fx+ bo j)))
+        (dot8-f32v-go a ao b bo (fx+ j 8) n
+          (f32-round (f64+ p0 (f32-round (f64* (f32-vec-ref a ia) (f32-vec-ref b ib)))))
+          (f32-round (f64+ p1 (f32-round (f64* (f32-vec-ref a (fx+ ia 1)) (f32-vec-ref b (fx+ ib 1))))))
+          (f32-round (f64+ p2 (f32-round (f64* (f32-vec-ref a (fx+ ia 2)) (f32-vec-ref b (fx+ ib 2))))))
+          (f32-round (f64+ p3 (f32-round (f64* (f32-vec-ref a (fx+ ia 3)) (f32-vec-ref b (fx+ ib 3))))))
+          (f32-round (f64+ p4 (f32-round (f64* (f32-vec-ref a (fx+ ia 4)) (f32-vec-ref b (fx+ ib 4))))))
+          (f32-round (f64+ p5 (f32-round (f64* (f32-vec-ref a (fx+ ia 5)) (f32-vec-ref b (fx+ ib 5))))))
+          (f32-round (f64+ p6 (f32-round (f64* (f32-vec-ref a (fx+ ia 6)) (f32-vec-ref b (fx+ ib 6))))))
+          (f32-round (f64+ p7 (f32-round (f64* (f32-vec-ref a (fx+ ia 7)) (f32-vec-ref b (fx+ ib 7))))))))
+      (dot8-f32v-tail a (fx+ ao j) b (fx+ bo j) 0 (fx- n j) p0 p1 p2 p3 p4 p5 p6 p7)))
+
+  ;; Exact 8-partial binary32 dot product over flat f32-vec slices a[ao..ao+n) and b[bo..bo+n).
+  (def dot8-f32v ((a &f32-vec) (ao i64) (b &f32-vec) (bo i64) (n i64)) -> f64
+    (dot8-f32v-go a ao b bo 0 n 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+
+  ;; Copies up to lim elements of xs into affine !f32-vec dst starting at index i (binary32 rounded).
+  (def list->f32v-at ((xs (list f64)) (i i64) (lim i64) (dst !f32-vec)) -> !f32-vec
+    (if (or (fx<= lim 0) (null xs)) dst
+      (list->f32v-at (cdr xs) (fx+ i 1) (fx- lim 1) (f32-vec-set dst i (car xs)))))
+
+  ;; Packs a 2D list of rows (first cols elements per row) into flat !f32-vec dst starting at off.
+  (def mat->f32v ((rows (list (list f64))) (cols i64) (off i64) (dst !f32-vec)) -> !f32-vec
+    (if (null rows) dst
+      (mat->f32v (cdr rows) cols (fx+ off cols) (list->f32v-at (car rows) off cols dst)))))

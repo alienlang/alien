@@ -318,6 +318,185 @@
   ;; Returns the id of row i (ids vector or the row index itself).
   (def- row-id ((ids (? i64-vec)) (i i64)) -> i64 (if (null ids) i (i64-vec-ref ids i)))
 
+  ;; Transposes cnt rows of src starting at row r0 into flat [d, cnt] f32-vec tb (single loop, 4x unrolled on j).
+  (def- tb-transpose ((src f32-vec) (r0 i64) (k i64) (cnt i64) (j i64) (d i64) (tb !f32-vec)) -> !f32-vec
+    (cond
+      ((fx>= k cnt) tb)
+      ((fx<= (fx+ j 4) d)
+       (let* ((so (fx+ (fx* (fx+ r0 k) d) j))
+              (t0 (fx+ (fx* j cnt) k)) (t1 (fx+ t0 cnt)) (t2 (fx+ t1 cnt)) (t3 (fx+ t2 cnt))
+              ((b1 !f32-vec) (f32-vec-set tb t0 (f32-vec-ref src so)))
+              ((b2 !f32-vec) (f32-vec-set b1 t1 (f32-vec-ref src (fx+ so 1))))
+              ((b3 !f32-vec) (f32-vec-set b2 t2 (f32-vec-ref src (fx+ so 2))))
+              ((b4 !f32-vec) (f32-vec-set b3 t3 (f32-vec-ref src (fx+ so 3)))))
+         (tb-transpose src r0 k cnt (fx+ j 4) d b4)))
+      ((fx< j d)
+       (tb-transpose src r0 k cnt (fx+ j 1) d
+                     (f32-vec-set tb (fx+ (fx* j cnt) k) (f32-vec-ref src (fx+ (fx* (fx+ r0 k) d) j)))))
+      (t (tb-transpose src r0 (fx+ k 1) cnt 0 d tb))))
+
+  ;; Initializes acc[0..cnt) with the first 4 exact binary32 L2 dimensions in 8-wide AVX2 (eliminates zero pass).
+  (def- tb-l2-init4 ((tb &f32-vec) (cnt i64) (q0 f64) (q1 f64) (q2 f64) (q3 f64)
+                     (k i64) (acc !f32-vec)) -> !f32-vec
+    (if (fx>= k cnt) acc
+      (let* ((t1 cnt) (t2 (fxshl cnt 1)) (t3 (fx+ t2 cnt))
+             (d0 (f32-round (f64- q0 (f32-vec-ref tb k))))
+             (d1 (f32-round (f64- q1 (f32-vec-ref tb (fx+ t1 k)))))
+             (d2 (f32-round (f64- q2 (f32-vec-ref tb (fx+ t2 k)))))
+             (d3 (f32-round (f64- q3 (f32-vec-ref tb (fx+ t3 k)))))
+             (s0 (f32-round (f64* d0 d0)))
+             (s1 (f32-round (f64+ s0 (f32-round (f64* d1 d1)))))
+             (s2 (f32-round (f64+ s1 (f32-round (f64* d2 d2)))))
+             (s3 (f32-round (f64+ s2 (f32-round (f64* d3 d3))))))
+        (tb-l2-init4 tb cnt q0 q1 q2 q3 (fx+ k 1) (f32-vec-set acc k s3)))))
+
+  ;; Accumulates 8 exact binary32 L2 dimensions across cnt transposed rows in 8-wide AVX2 (0 ULP diff).
+  (def- tb-l2-step8 ((tb &f32-vec) (t0 i64) (cnt i64)
+                     (q0 f64) (q1 f64) (q2 f64) (q3 f64) (q4 f64) (q5 f64) (q6 f64) (q7 f64)
+                     (k i64) (acc !f32-vec)) -> !f32-vec
+    (if (fx>= k cnt) acc
+      (let* ((t1 (fx+ t0 cnt)) (t2 (fx+ t1 cnt)) (t3 (fx+ t2 cnt))
+             (t4 (fx+ t3 cnt)) (t5 (fx+ t4 cnt)) (t6 (fx+ t5 cnt)) (t7 (fx+ t6 cnt))
+             (d0 (f32-round (f64- q0 (f32-vec-ref tb (fx+ t0 k)))))
+             (d1 (f32-round (f64- q1 (f32-vec-ref tb (fx+ t1 k)))))
+             (d2 (f32-round (f64- q2 (f32-vec-ref tb (fx+ t2 k)))))
+             (d3 (f32-round (f64- q3 (f32-vec-ref tb (fx+ t3 k)))))
+             (d4 (f32-round (f64- q4 (f32-vec-ref tb (fx+ t4 k)))))
+             (d5 (f32-round (f64- q5 (f32-vec-ref tb (fx+ t5 k)))))
+             (d6 (f32-round (f64- q6 (f32-vec-ref tb (fx+ t6 k)))))
+             (d7 (f32-round (f64- q7 (f32-vec-ref tb (fx+ t7 k)))))
+             (s0 (f32-round (f64+ (f32-vec-ref acc k) (f32-round (f64* d0 d0)))))
+             (s1 (f32-round (f64+ s0 (f32-round (f64* d1 d1)))))
+             (s2 (f32-round (f64+ s1 (f32-round (f64* d2 d2)))))
+             (s3 (f32-round (f64+ s2 (f32-round (f64* d3 d3)))))
+             (s4 (f32-round (f64+ s3 (f32-round (f64* d4 d4)))))
+             (s5 (f32-round (f64+ s4 (f32-round (f64* d5 d5)))))
+             (s6 (f32-round (f64+ s5 (f32-round (f64* d6 d6)))))
+             (s7 (f32-round (f64+ s6 (f32-round (f64* d7 d7))))))
+        (tb-l2-step8 tb t0 cnt q0 q1 q2 q3 q4 q5 q6 q7 (fx+ k 1) (f32-vec-set acc k s7)))))
+
+  ;; Accumulates 4 exact binary32 L2 dimensions across cnt transposed rows in 8-wide AVX2 (0 ULP diff).
+  (def- tb-l2-step4 ((tb &f32-vec) (t0 i64) (cnt i64) (q0 f64) (q1 f64) (q2 f64) (q3 f64)
+                     (k i64) (acc !f32-vec)) -> !f32-vec
+    (if (fx>= k cnt) acc
+      (let* ((t1 (fx+ t0 cnt)) (t2 (fx+ t1 cnt)) (t3 (fx+ t2 cnt))
+             (d0 (f32-round (f64- q0 (f32-vec-ref tb (fx+ t0 k)))))
+             (d1 (f32-round (f64- q1 (f32-vec-ref tb (fx+ t1 k)))))
+             (d2 (f32-round (f64- q2 (f32-vec-ref tb (fx+ t2 k)))))
+             (d3 (f32-round (f64- q3 (f32-vec-ref tb (fx+ t3 k)))))
+             (s0 (f32-round (f64+ (f32-vec-ref acc k) (f32-round (f64* d0 d0)))))
+             (s1 (f32-round (f64+ s0 (f32-round (f64* d1 d1)))))
+             (s2 (f32-round (f64+ s1 (f32-round (f64* d2 d2)))))
+             (s3 (f32-round (f64+ s2 (f32-round (f64* d3 d3))))))
+        (tb-l2-step4 tb t0 cnt q0 q1 q2 q3 (fx+ k 1) (f32-vec-set acc k s3)))))
+
+  ;; Accumulates 1 exact binary32 L2 dimension across cnt transposed rows in 8-wide AVX2 (0 ULP diff).
+  (def- tb-l2-step1 ((tb &f32-vec) (t0 i64) (cnt i64) (q0 f64) (k i64) (acc !f32-vec)) -> !f32-vec
+    (if (fx>= k cnt) acc
+      (let ((d0 (f32-round (f64- q0 (f32-vec-ref tb (fx+ t0 k))))))
+        (tb-l2-step1 tb t0 cnt q0 (fx+ k 1)
+                     (f32-vec-set acc k (f64+ (f32-vec-ref acc k) (f32-round (f64* d0 d0))))))))
+
+  ;; Initializes acc[0..cnt) with the first 4 exact binary32 IP dimensions in 8-wide AVX2 (exact 0.0 + q0*x0 signed-zero parity).
+  (def- tb-ip-init4 ((tb &f32-vec) (cnt i64) (q0 f64) (q1 f64) (q2 f64) (q3 f64)
+                     (k i64) (acc !f32-vec)) -> !f32-vec
+    (if (fx>= k cnt) acc
+      (let* ((t1 cnt) (t2 (fxshl cnt 1)) (t3 (fx+ t2 cnt))
+             (s0 (f32-round (f64+ 0.0 (f32-round (f64* q0 (f32-vec-ref tb k))))))
+             (s1 (f32-round (f64+ s0 (f32-round (f64* q1 (f32-vec-ref tb (fx+ t1 k)))))))
+             (s2 (f32-round (f64+ s1 (f32-round (f64* q2 (f32-vec-ref tb (fx+ t2 k)))))))
+             (s3 (f32-round (f64+ s2 (f32-round (f64* q3 (f32-vec-ref tb (fx+ t3 k))))))))
+        (tb-ip-init4 tb cnt q0 q1 q2 q3 (fx+ k 1) (f32-vec-set acc k s3)))))
+
+  ;; Accumulates 8 exact binary32 IP dimensions across cnt transposed rows in 8-wide AVX2 (0 ULP diff).
+  (def- tb-ip-step8 ((tb &f32-vec) (t0 i64) (cnt i64)
+                     (q0 f64) (q1 f64) (q2 f64) (q3 f64) (q4 f64) (q5 f64) (q6 f64) (q7 f64)
+                     (k i64) (acc !f32-vec)) -> !f32-vec
+    (if (fx>= k cnt) acc
+      (let* ((t1 (fx+ t0 cnt)) (t2 (fx+ t1 cnt)) (t3 (fx+ t2 cnt))
+             (t4 (fx+ t3 cnt)) (t5 (fx+ t4 cnt)) (t6 (fx+ t5 cnt)) (t7 (fx+ t6 cnt))
+             (s0 (f32-round (f64+ (f32-vec-ref acc k) (f32-round (f64* q0 (f32-vec-ref tb (fx+ t0 k)))))))
+             (s1 (f32-round (f64+ s0 (f32-round (f64* q1 (f32-vec-ref tb (fx+ t1 k)))))))
+             (s2 (f32-round (f64+ s1 (f32-round (f64* q2 (f32-vec-ref tb (fx+ t2 k)))))))
+             (s3 (f32-round (f64+ s2 (f32-round (f64* q3 (f32-vec-ref tb (fx+ t3 k)))))))
+             (s4 (f32-round (f64+ s3 (f32-round (f64* q4 (f32-vec-ref tb (fx+ t4 k)))))))
+             (s5 (f32-round (f64+ s4 (f32-round (f64* q5 (f32-vec-ref tb (fx+ t5 k)))))))
+             (s6 (f32-round (f64+ s5 (f32-round (f64* q6 (f32-vec-ref tb (fx+ t6 k)))))))
+             (s7 (f32-round (f64+ s6 (f32-round (f64* q7 (f32-vec-ref tb (fx+ t7 k))))))))
+        (tb-ip-step8 tb t0 cnt q0 q1 q2 q3 q4 q5 q6 q7 (fx+ k 1) (f32-vec-set acc k s7)))))
+
+  ;; Accumulates 4 exact binary32 IP dimensions across cnt transposed rows in 8-wide AVX2 (0 ULP diff).
+  (def- tb-ip-step4 ((tb &f32-vec) (t0 i64) (cnt i64) (q0 f64) (q1 f64) (q2 f64) (q3 f64)
+                     (k i64) (acc !f32-vec)) -> !f32-vec
+    (if (fx>= k cnt) acc
+      (let* ((t1 (fx+ t0 cnt)) (t2 (fx+ t1 cnt)) (t3 (fx+ t2 cnt))
+             (s0 (f32-round (f64+ (f32-vec-ref acc k) (f32-round (f64* q0 (f32-vec-ref tb (fx+ t0 k)))))))
+             (s1 (f32-round (f64+ s0 (f32-round (f64* q1 (f32-vec-ref tb (fx+ t1 k)))))))
+             (s2 (f32-round (f64+ s1 (f32-round (f64* q2 (f32-vec-ref tb (fx+ t2 k)))))))
+             (s3 (f32-round (f64+ s2 (f32-round (f64* q3 (f32-vec-ref tb (fx+ t3 k))))))))
+        (tb-ip-step4 tb t0 cnt q0 q1 q2 q3 (fx+ k 1) (f32-vec-set acc k s3)))))
+
+  ;; Accumulates 1 exact binary32 IP dimension across cnt transposed rows in 8-wide AVX2 (0 ULP diff).
+  (def- tb-ip-step1 ((tb &f32-vec) (t0 i64) (cnt i64) (q0 f64) (k i64) (acc !f32-vec)) -> !f32-vec
+    (if (fx>= k cnt) acc
+      (tb-ip-step1 tb t0 cnt q0 (fx+ k 1)
+                   (f32-vec-set acc k (f64+ (f32-vec-ref acc k) (f32-round (f64* q0 (f32-vec-ref tb (fx+ t0 k)))))))))
+
+  ;; Scores query q[qo..qo+d) (d >= 4) against cnt transposed rows in tb[0..d*cnt), writing exact binary32 raw distances into acc.
+  (def- tb-score-loop ((tb &f32-vec) (q f32-vec) (qo i64) (j i64) (d i64) (cnt i64) (l2-p bool) (acc !f32-vec)) -> !f32-vec
+    (cond
+      ((fx= j 0)
+       (let* ((q0 (f32-vec-ref q qo)) (q1 (f32-vec-ref q (fx+ qo 1)))
+              (q2 (f32-vec-ref q (fx+ qo 2))) (q3 (f32-vec-ref q (fx+ qo 3)))
+              ((a1 !f32-vec) (if l2-p
+                               (tb-l2-init4 tb cnt q0 q1 q2 q3 0 acc)
+                               (tb-ip-init4 tb cnt q0 q1 q2 q3 0 acc))))
+         (tb-score-loop tb q qo 4 d cnt l2-p a1)))
+      ((fx<= (fx+ j 8) d)
+       (let* ((qj (fx+ qo j))
+              (q0 (f32-vec-ref q qj)) (q1 (f32-vec-ref q (fx+ qj 1)))
+              (q2 (f32-vec-ref q (fx+ qj 2))) (q3 (f32-vec-ref q (fx+ qj 3)))
+              (q4 (f32-vec-ref q (fx+ qj 4))) (q5 (f32-vec-ref q (fx+ qj 5)))
+              (q6 (f32-vec-ref q (fx+ qj 6))) (q7 (f32-vec-ref q (fx+ qj 7)))
+              ((a1 !f32-vec) (if l2-p
+                               (tb-l2-step8 tb (fx* j cnt) cnt q0 q1 q2 q3 q4 q5 q6 q7 0 acc)
+                               (tb-ip-step8 tb (fx* j cnt) cnt q0 q1 q2 q3 q4 q5 q6 q7 0 acc))))
+         (tb-score-loop tb q qo (fx+ j 8) d cnt l2-p a1)))
+      ((fx<= (fx+ j 4) d)
+       (let* ((qj (fx+ qo j))
+              (q0 (f32-vec-ref q qj)) (q1 (f32-vec-ref q (fx+ qj 1)))
+              (q2 (f32-vec-ref q (fx+ qj 2))) (q3 (f32-vec-ref q (fx+ qj 3)))
+              ((a1 !f32-vec) (if l2-p
+                               (tb-l2-step4 tb (fx* j cnt) cnt q0 q1 q2 q3 0 acc)
+                               (tb-ip-step4 tb (fx* j cnt) cnt q0 q1 q2 q3 0 acc))))
+         (tb-score-loop tb q qo (fx+ j 4) d cnt l2-p a1)))
+      ((fx< j d)
+       (let* ((q0 (f32-vec-ref q (fx+ qo j)))
+              ((a1 !f32-vec) (if l2-p
+                               (tb-l2-step1 tb (fx* j cnt) cnt q0 0 acc)
+                               (tb-ip-step1 tb (fx* j cnt) cnt q0 0 acc))))
+         (tb-score-loop tb q qo (fx+ j 1) d cnt l2-p a1)))
+      (t acc)))
+
+  ;; Finds argmin over acc[0..cnt) with exact NaN->+inf and IP negation parity and stores it into out[oi].
+  (def- tb-argmin-set ((acc &f32-vec) (k i64) (cnt i64) (l2-p bool) (best i64) (bs f64)
+                       (out !i64-vec) (oi i64)) -> !i64-vec
+    (if (fx>= k cnt) (i64-vec-set out oi best)
+      (let* ((raw (f32-vec-ref acc k))
+             (r (if l2-p raw (f64* -1.0 raw)))
+             (s (if (f64= r r) r (num/f64-inf))))
+        (if (or (fx< best 0) (f64< s bs))
+          (tb-argmin-set acc (fx+ k 1) cnt l2-p k s out oi)
+          (tb-argmin-set acc (fx+ k 1) cnt l2-p best bs out oi)))))
+
+  ;; Assigns rows [i, n) against pre-transposed centroid block ctb[0..d*k) reusing one L1-resident acc vector.
+  (def- assign-tb-loop ((x f32-vec) (n i64) (d i64) (ctb f32-vec) (k i64) (l2-p bool) (i i64)
+                        (acc !f32-vec) (out !i64-vec)) -> !i64-vec
+    (if (fx>= i n) out
+      (let* (((a1 !f32-vec) (tb-score-loop ctb x (fx* i d) 0 d k l2-p acc))
+             ((o1 !i64-vec) (tb-argmin-set a1 0 k l2-p -1 0.0 out i)))
+        (assign-tb-loop x n d ctb k l2-p (fx+ i 1) a1 o1))))
+
   ;; Scans centroids [c, k) under L2 with running offset co (no per-centroid mul or metric branch).
   (def- best-centroid-l2 ((x f32-vec) (xo i64) (cent f32-vec) (co i64) (c i64) (k i64) (d i64) (best i64) (bs f64)) -> i64
     (if (fx>= c k) best
@@ -387,7 +566,10 @@
       (progn
         (check-f32-rows "ann-assign" "x" x n d)
         (check-f32-rows "ann-assign" "cent" cent k d)
-        (assign-loop x n d cent k metric 0 (i64-vec-make n 0)))))
+        (if (and (fx>= n 8) (fx>= k 8) (fx>= d 4) (fx<= k (fx/ 262144 d)))
+          (let ((ctb (tb-transpose cent 0 0 k 0 d (f32-vec-make (fx* k d) 0.0))))
+            (assign-tb-loop x n d ctb k (eq metric 'l2) 0 (f32-vec-make k 0.0) (i64-vec-make n 0)))
+          (assign-loop x n d cent k metric 0 (i64-vec-make n 0))))))
 
   ;; Builds the identity permutation 0..n-1.
   (def- iota-loop ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
@@ -640,6 +822,135 @@
                                 (hp-dn-f64 hs 0 dp rm s) (hp-dn-i64 hi 0 dp rm id) (hp-dn-i64 hr 0 dp rm i) sz)))
               (t (scan-ivf-cell x ids rows (fx+ p 1) hi-p probes ends cidx q qo d k metric bm hs hi hr sz))))))))
 
+  ;; Traces sift-up destination slot for (s, id, row) inserted at pos inside slice [base..base+sz) of flat multi-query heap.
+  (def- hp-plan-up-b ((hs &f64-vec) (hi &i64-vec) (hr &i64-vec) (base i64) (pos i64) (s f64) (id i64) (row i64)) -> i64
+    (if (fx<= pos 0) 0
+      (let* ((p (fxshr (fx- pos 1) 1)) (bp (fx+ base p)))
+        (if (worse-p s id row (f64-vec-ref hs bp) (i64-vec-ref hi bp) (i64-vec-ref hr bp))
+          (hp-plan-up-b hs hi hr base p s id row)
+          pos))))
+
+  ;; Traces sift-down path for (s, id, row) from pos inside slice [base..base+sz) of flat multi-query heap.
+  (def- hp-plan-dn-b ((hs &f64-vec) (hi &i64-vec) (hr &i64-vec) (base i64) (pos i64) (sz i64)
+                      (s f64) (id i64) (row i64) (dep i64) (rm i64)) -> i64
+    (let ((l (fx+ (fxshl pos 1) 1)))
+      (if (fx>= l sz) (fxor (fxshl dep 30) rm)
+        (let* ((r (fx+ l 1)) (bl (fx+ base l)) (br (fx+ base r))
+               (use-r (and (fx< r sz)
+                           (worse-p (f64-vec-ref hs br) (i64-vec-ref hi br) (i64-vec-ref hr br)
+                                    (f64-vec-ref hs bl) (i64-vec-ref hi bl) (i64-vec-ref hr bl))))
+               (ch (if use-r r l)) (bc (if use-r br bl)))
+          (if (worse-p (f64-vec-ref hs bc) (i64-vec-ref hi bc) (i64-vec-ref hr bc) s id row)
+            (hp-plan-dn-b hs hi hr base ch sz s id row (fx+ dep 1) (if use-r (fxor rm (fxshl 1 dep)) rm))
+            (fxor (fxshl dep 30) rm))))))
+
+  ;; Replays planned sift-up from pos to dst inside slice [base..) on affine !f64-vec v.
+  (def- hp-up-f64-b ((v !f64-vec) (base i64) (pos i64) (dst i64) (val f64)) -> !f64-vec
+    (if (fx<= pos dst) (f64-vec-set v (fx+ base dst) val)
+      (let ((p (fxshr (fx- pos 1) 1)))
+        (hp-up-f64-b (f64-vec-set v (fx+ base pos) (f64-vec-ref v (fx+ base p))) base p dst val))))
+
+  ;; Replays planned sift-up from pos to dst inside slice [base..) on affine !i64-vec v.
+  (def- hp-up-i64-b ((v !i64-vec) (base i64) (pos i64) (dst i64) (val i64)) -> !i64-vec
+    (if (fx<= pos dst) (i64-vec-set v (fx+ base dst) val)
+      (let ((p (fxshr (fx- pos 1) 1)))
+        (hp-up-i64-b (i64-vec-set v (fx+ base pos) (i64-vec-ref v (fx+ base p))) base p dst val))))
+
+  ;; Replays planned sift-down inside slice [base..) on affine !f64-vec v.
+  (def- hp-dn-f64-b ((v !f64-vec) (base i64) (pos i64) (dep i64) (rm i64) (val f64)) -> !f64-vec
+    (if (fx<= dep 0) (f64-vec-set v (fx+ base pos) val)
+      (let ((c (fx+ (fx+ (fxshl pos 1) 1) (fxand rm 1))))
+        (hp-dn-f64-b (f64-vec-set v (fx+ base pos) (f64-vec-ref v (fx+ base c))) base c (fx- dep 1) (fxshr rm 1) val))))
+
+  ;; Replays planned sift-down inside slice [base..) on affine !i64-vec v.
+  (def- hp-dn-i64-b ((v !i64-vec) (base i64) (pos i64) (dep i64) (rm i64) (val i64)) -> !i64-vec
+    (if (fx<= dep 0) (i64-vec-set v (fx+ base pos) val)
+      (let ((c (fx+ (fx+ (fxshl pos 1) 1) (fxand rm 1))))
+        (hp-dn-i64-b (i64-vec-set v (fx+ base pos) (i64-vec-ref v (fx+ base c))) base c (fx- dep 1) (fxshr rm 1) val))))
+
+  ;; Self-tail loop draining all nq flat max-heap slices in place into final (distances f64-vec . labels i64-vec).
+  (def- tb-drain-all ((hs !f64-vec) (hi !i64-vec) (hr !i64-vec) (szs &i64-vec)
+                      (qi i64) (nq i64) (k i64) (l2-p bool) (phase i64) (j i64)) -> (pair f64-vec i64-vec)
+    (cond
+      ((fx>= qi nq) (cons hs hi))
+      ((fx= phase 0)
+       (let ((sz (i64-vec-ref szs qi)) (base (fx* qi k)))
+         (if (fx>= j k)
+           (tb-drain-all hs hi hr szs qi nq k l2-p 1 sz)
+           (let ((pad-d (if l2-p (num/f64-inf) (num/f64-ninf))))
+             (tb-drain-all (f64-vec-set hs (fx+ base j) pad-d) (i64-vec-set hi (fx+ base j) -1) hr
+                           szs qi nq k l2-p 0 (fx+ j 1))))))
+      ((fx<= j 0)
+       (let ((nq1 (fx+ qi 1)))
+         (tb-drain-all hs hi hr szs nq1 nq k l2-p 0 (if (fx< nq1 nq) (i64-vec-ref szs nq1) 0))))
+      (t
+       (let* ((base (fx* qi k)) (j1 (fx- j 1)) (bj1 (fx+ base j1))
+              (s0 (f64-vec-ref hs base)) (i0 (i64-vec-ref hi base))
+              (out-s (if l2-p s0 (num/f64-neg s0))))
+         (if (fx= j1 0)
+           (let ((nq1 (fx+ qi 1)))
+             (tb-drain-all (f64-vec-set hs base out-s) (i64-vec-set hi base i0) hr
+                           szs nq1 nq k l2-p 0 (if (fx< nq1 nq) (i64-vec-ref szs nq1) 0)))
+           (let* ((ls (f64-vec-ref hs bj1)) (li (i64-vec-ref hi bj1)) (lr (i64-vec-ref hr bj1))
+                  (pl (hp-plan-dn-b hs hi hr base 0 j1 ls li lr 0 0)) (dp (fxshr pl 30)) (rm (fxand pl 1073741823))
+                  ((hs1 !f64-vec) (f64-vec-set (hp-dn-f64-b hs base 0 dp rm ls) bj1 out-s))
+                  ((hi1 !i64-vec) (i64-vec-set (hp-dn-i64-b hi base 0 dp rm li) bj1 i0))
+                  ((hr1 !i64-vec) (hp-dn-i64-b hr base 0 dp rm lr)))
+             (tb-drain-all hs1 hi1 hr1 szs qi nq k l2-p 1 j1)))))))
+
+  ;; Register-only fast scanner skipping rows in acc[j..cnt) strictly worse than full-heap root.
+  (def- tb-next-cand ((acc &f32-vec) (j i64) (cnt i64) (l2-p bool) (root f64)) -> i64
+    (if (fx>= j cnt) cnt
+      (let* ((raw (f32-vec-ref acc j))
+             (r1 (if l2-p raw (f64* -1.0 raw)))
+             (s (if (f64= r1 r1) r1 (num/f64-inf))))
+        (if (f64> s root) (tb-next-cand acc (fx+ j 1) cnt l2-p root) j))))
+
+  ;; Self-tail block-transposed exact top-k driver: transposes each bsz-row tile of x once into L1d-resident tb,
+  ;; scores all nq queries in 8-wide AVX2, and updates flat per-query heaps in place with zero per-block allocation.
+  (def- tb-exact-go ((x f32-vec) (q f32-vec) (ids (? i64-vec)) (bm (? u8-vec)) (n i64) (d i64) (bsz i64)
+                     (nq i64) (k i64) (l2-p bool) (r0 i64) (cnt i64) (qi i64) (j i64) (sz i64) (root f64)
+                     (tb !f32-vec) (acc !f32-vec) (hs !f64-vec) (hi !i64-vec) (hr !i64-vec) (szs !i64-vec))
+    -> (pair f64-vec i64-vec)
+    (let ((j0 (if (and (fx< j cnt) (fx>= sz k)) (tb-next-cand acc j cnt l2-p root) j)))
+      (if (fx< j0 cnt)
+        (let* ((row (fx+ r0 j0)) (id (row-id ids row)) (base (fx* qi k)))
+          (if (not (allowed-p bm id))
+            (tb-exact-go x q ids bm n d bsz nq k l2-p r0 cnt qi (fx+ j0 1) sz root tb acc hs hi hr szs)
+            (let* ((raw (f32-vec-ref acc j0))
+                   (r1 (if l2-p raw (f64* -1.0 raw)))
+                   (s (if (f64= r1 r1) r1 (num/f64-inf))))
+              (cond
+                ((fx< sz k)
+                 (let* ((dst (hp-plan-up-b hs hi hr base sz s id row))
+                        ((hs1 !f64-vec) (hp-up-f64-b hs base sz dst s))
+                        (nroot (f64-vec-ref hs1 base)))
+                   (tb-exact-go x q ids bm n d bsz nq k l2-p r0 cnt qi (fx+ j0 1) (fx+ sz 1) nroot tb acc
+                                hs1 (hp-up-i64-b hi base sz dst id) (hp-up-i64-b hr base sz dst row) szs)))
+                ((worse-p root (i64-vec-ref hi base) (i64-vec-ref hr base) s id row)
+                 (let* ((pl (hp-plan-dn-b hs hi hr base 0 k s id row 0 0)) (dp (fxshr pl 30)) (rm (fxand pl 1073741823))
+                        ((hs1 !f64-vec) (hp-dn-f64-b hs base 0 dp rm s))
+                        (nroot (f64-vec-ref hs1 base)))
+                   (tb-exact-go x q ids bm n d bsz nq k l2-p r0 cnt qi (fx+ j0 1) sz nroot tb acc
+                                hs1 (hp-dn-i64-b hi base 0 dp rm id) (hp-dn-i64-b hr base 0 dp rm row) szs)))
+                (t (tb-exact-go x q ids bm n d bsz nq k l2-p r0 cnt qi (fx+ j0 1) sz root tb acc hs hi hr szs))))))
+        (let (((szs1 !i64-vec) (if (fx>= qi 0) (i64-vec-set szs qi sz) szs))
+              (nqi (fx+ qi 1)))
+          (if (and (fx> cnt 0) (fx< nqi nq))
+            (let* (((a1 !f32-vec) (tb-score-loop tb q (fx* nqi d) 0 d cnt l2-p acc))
+                   (nsz (i64-vec-ref szs1 nqi))
+                   (nrt (if (fx> nsz 0) (f64-vec-ref hs (fx* nqi k)) (num/f64-inf))))
+              (tb-exact-go x q ids bm n d bsz nq k l2-p r0 cnt nqi 0 nsz nrt tb a1 hs hi hr szs1))
+            (let ((nr0 (fx+ r0 cnt)))
+              (if (fx>= nr0 n)
+                (tb-drain-all hs hi hr szs1 0 nq k l2-p 0 (i64-vec-ref szs1 0))
+                (let* ((rem (fx- n nr0)) (ncnt (if (fx< rem bsz) rem bsz))
+                       ((tb1 !f32-vec) (tb-transpose x nr0 0 ncnt 0 d tb))
+                       ((a1 !f32-vec) (tb-score-loop tb1 q 0 0 d ncnt l2-p acc))
+                       (nsz (i64-vec-ref szs1 0))
+                       (nrt (if (fx> nsz 0) (f64-vec-ref hs 0) (num/f64-inf))))
+                  (tb-exact-go x q ids bm n d bsz nq k l2-p nr0 ncnt 0 0 nsz nrt tb1 a1 hs hi hr szs1)))))))))
+
   ;; Exact query loop over qi in [0, nq).
   (def- exact-query-loop ((x f32-vec) (n i64) (d i64) (ids (? i64-vec)) (q f32-vec) (nq i64) (k i64)
                           (metric sym) (bm (? u8-vec)) (qi i64) (acc (list (list ScoreId)))) -> (list (list ScoreId))
@@ -655,8 +966,15 @@
     (check-f32-rows "ann-exact-topk" "x" x n d)
     (check-f32-rows "ann-exact-topk" "q" q nq d)
     (check-ids-len "ann-exact-topk" ids n)
-    (if (or (fx= nq 0) (fx= k 0)) (cons (f64-vec-make 0 0.0) (i64-vec-make 0 0))
-      (pack-rows (exact-query-loop x n d ids q nq k metric bm 0 nil) nq k metric)))
+    (cond
+      ((or (fx= nq 0) (fx= k 0)) (cons (f64-vec-make 0 0.0) (i64-vec-make 0 0)))
+      ((and (fx>= n 8) (fx>= d 4) (fx<= d 4096))
+       (let* ((bsz (cond ((fx<= d 64) 112) ((fx<= d 256) 96) ((fx<= d 512) 48) ((fx<= d 1024) 32) (t 24)))
+              (tot (fx* nq k)))
+         (tb-exact-go x q ids bm n d bsz nq k (eq metric 'l2) 0 0 -1 0 0 (num/f64-inf)
+                      (f32-vec-make (fx* bsz d) 0.0) (f32-vec-make bsz 0.0)
+                      (f64-vec-make tot 0.0) (i64-vec-make tot 0) (i64-vec-make tot 0) (i64-vec-make nq 0))))
+      (t (pack-rows (exact-query-loop x n d ids q nq k metric bm 0 nil) nq k metric))))
 
   ;; Top-nprobe coarse cells of query qo using a bounded O(nlist log nprobe) max-heap.
   (def- coarse-heap-loop ((q f32-vec) (qo i64) (cent f32-vec) (c i64) (nlist i64) (d i64) (cap i64) (metric sym)

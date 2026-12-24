@@ -31,6 +31,10 @@
           erf
           sigmoid
           silu
+          softmax-row-f32v
+          softmax-inplace-f32v
+          silu-f32v-into
+          silu-f64v-into
           gelu-exact
           gelu-tanh
           Activation
@@ -1107,6 +1111,81 @@
       ((f64> x -700.0) (f64* x (sigmoid-k x)))
       ((f64< x -760.0) (f64* x 0.0))
       (t (f64* -1.0 (mul-exp (f64* -1.0 x) x 0.0)))))
+
+  ;; Inline exp(x) using compile-time constant (exp-tab) literal so bytes-f64-at/exp-c fold to raw loads (0 ULP diff, zero f64-fma).
+  (defmacro exp-inline-const (x)
+    `(let* ((ks# (f64+ (f64* 184.6649652337873 ,x) 6755399441055744.0))
+            (ki# (f64->bits ks#)))
+       (if (u64>= (u64- ki# 4843621399236844698) 247500)
+         (exp-slow ,x)
+         (exp-fast-from ,x ks# ki# none))))
+
+  ;; Divides dst[base..base+d) by binary32 row sum in place (16-wide AVX-512 / 8-wide AVX2 vdivps).
+  (def- sm-div-f32v ((base i64) (denom f64) (j i64) (d i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= j d) dst
+      (let ((idx (fx+ base j)))
+        (sm-div-f32v base denom (fx+ j 1) d (f32-vec-set dst idx (f64/ (f32-vec-ref dst idx) denom))))))
+
+  ;; 2x-unrolled inline exp(x - mx) loop writing dst[base+j] and tail-calling 16-wide AVX-512 sm-div-f32v.
+  (def- sm-exp-f32v-go ((xv f32-vec) (base i64) (mx f64) (j i64) (d i64)
+                        (acc f64) (dst !f32-vec)) -> !f32-vec
+    (cond
+      ((fx<= (fx+ j 2) d)
+       (let* ((s0 (fx+ base j))
+              (x0 (f32-round (f64- (f32-vec-ref xv s0) mx)))
+              (x1 (f32-round (f64- (f32-vec-ref xv (fx+ s0 1)) mx)))
+              (e0 (f32-round (exp-inline-const x0)))
+              (e1 (f32-round (exp-inline-const x1)))
+              ((dst1 !f32-vec) (f32-vec-set dst s0 e0))
+              ((dst2 !f32-vec) (f32-vec-set dst1 (fx+ s0 1) e1)))
+         (sm-exp-f32v-go xv base mx (fx+ j 2) d (f64+ (f64+ acc e0) e1) dst2)))
+      ((fx< j d)
+       (let* ((s0 (fx+ base j))
+              (e0 (f32-round (exp-inline-const (f32-round (f64- (f32-vec-ref xv s0) mx))))))
+         (sm-exp-f32v-go xv base mx (fx+ j 1) d (f64+ acc e0) (f32-vec-set dst s0 e0))))
+      (t (sm-div-f32v base (f32-round acc) 0 d dst))))
+
+  ;; Evaluates bit-exact binary32 softmax row from xv[base..base+d) into dst[base..base+d) (inline exp-fast-from, zero alloc).
+  (def softmax-row-f32v ((xv f32-vec) (base i64) (mx f64) (d i64) (dst !f32-vec)) -> !f32-vec
+    (sm-exp-f32v-go xv base mx 0 d 0.0 dst))
+
+  ;; 2x-unrolled inline in-place exp(sc[j] - mx) loop tail-calling 16-wide AVX-512 sm-div-f32v.
+  (def- sm-exp-inplace-go ((sc !f32-vec) (mx f64) (j i64) (lim i64) (acc f64)) -> !f32-vec
+    (cond
+      ((fx<= (fx+ j 2) lim)
+       (let* ((x0 (f32-round (f64- (f32-vec-ref sc j) mx)))
+              (x1 (f32-round (f64- (f32-vec-ref sc (fx+ j 1)) mx)))
+              (e0 (f32-round (exp-inline-const x0)))
+              (e1 (f32-round (exp-inline-const x1)))
+              ((s1 !f32-vec) (f32-vec-set sc j e0))
+              ((s2 !f32-vec) (f32-vec-set s1 (fx+ j 1) e1)))
+         (sm-exp-inplace-go s2 mx (fx+ j 2) lim (f64+ (f64+ acc e0) e1))))
+      ((fx< j lim)
+       (let ((e0 (f32-round (exp-inline-const (f32-round (f64- (f32-vec-ref sc j) mx))))))
+         (sm-exp-inplace-go (f32-vec-set sc j e0) mx (fx+ j 1) lim (f64+ acc e0))))
+      (t (sm-div-f32v 0 (f32-round acc) 0 lim sc))))
+
+  ;; Evaluates bit-exact binary32 softmax in place over sc[0..lim) (inline exp-fast-from, zero alloc).
+  (def softmax-inplace-f32v ((sc !f32-vec) (mx f64) (lim i64)) -> !f32-vec
+    (sm-exp-inplace-go sc mx 0 lim 0.0))
+
+  ;; Computes exact SiLU over flat f32-vec src[0..n) directly into dst (zero cross-module wrapper call).
+  (def- silu-f32v-loop ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst
+      (silu-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (silu-k (f32-vec-ref src i))))))
+
+  ;; Computes exact SiLU over flat f32-vec src[0..n) returning a flat f32-vec (bit-exact to round(silu(x))).
+  (def silu-f32v-into ((src f32-vec) (n i64) (dst !f32-vec)) -> f32-vec
+    (silu-f32v-loop src 0 n dst))
+
+  ;; Computes exact SiLU over flat f64-vec src[0..n) directly into dst (zero cross-module wrapper call).
+  (def- silu-f64v-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst
+      (silu-f64v-loop src (fx+ i 1) n (f64-vec-set dst i (silu-k (f64-vec-ref src i))))))
+
+  ;; Computes exact SiLU over flat f64-vec src[0..n) returning a flat f64-vec (bit-exact to silu(x)).
+  (def silu-f64v-into ((src f64-vec) (n i64) (dst !f64-vec)) -> f64-vec
+    (silu-f64v-loop src 0 n dst))
 
   ;; Computes SiLU (Swish-1) activation x * sigmoid(x) to <= 1.5 ULP, handling +/-inf without NaN.
   (def silu ((x f64)) -> f64

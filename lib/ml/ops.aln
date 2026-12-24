@@ -62,9 +62,9 @@
   (def- with-pure-cb ((x ten/Tensor) (cb any) (inputs (list ten/Tensor)) (args (list any))) -> ten/Tensor
     (with-node-meta x nil (list 'pure-fuse cb inputs args) ""))
 
-  ;; Attaches both CpuFusion and tagged pure-eval fusion metadata for t-softmax / t-rmsnorm.
-  (def- with-pure-fusion ((x ten/Tensor) (verb sym) (inputs (list (? ten/Tensor))) (args (list any))) -> ten/Tensor
-    (with-node-meta x (make-cpufusion verb inputs args) (list 'pure-fuse verb inputs args) ""))
+  ;; Attaches both CpuFusion (symbol verb) and DCE-friendly pure-eval callback (cb) for t-softmax / t-rmsnorm.
+  (def- with-pure-fusion ((x ten/Tensor) (verb sym) (cb any) (inputs (list (? ten/Tensor))) (args (list any))) -> ten/Tensor
+    (with-node-meta x (make-cpufusion verb inputs args) (list 'pure-fuse cb inputs args) ""))
 
   ;; Annotates a validated primitive graph without changing its portable content address.
   ;; Callers must establish that the opcode implements the supplied expression.
@@ -143,33 +143,51 @@
             (ten/make-op-tensor-raw op out-dt sa (list a b) '())
             (let ((out-shape (broadcast-shape fn-name sa sb)))
               (ten/make-op-tensor-raw op out-dt out-shape (list (maybe-expand a out-shape) (maybe-expand b out-shape)) '())))))))
+  ;; Attaches a DCE-friendly pure-eval unary callback for f32/f64 tensors within the packed-vector cap.
+  (def- with-flat-unary-cb ((out ten/Tensor) (x ten/Tensor) (cb any) (args (list any))) -> ten/Tensor
+    (let ((dt (ten/tensor-dtype x)))
+      (if (and (or (eq dt 'f32) (eq dt 'f64)) (fx<= (ten/tensor-numel x) 33554432))
+        (with-pure-cb out cb (list x) args)
+        out)))
   ;; Unary ops
   ;; Elementwise negation (-x).
-  (def t-neg ((x ten/Tensor)) -> ten/Tensor (make-unary 'neg x))
+  (def t-neg ((x ten/Tensor)) -> ten/Tensor
+    (with-flat-unary-cb (make-unary 'neg x) x kern/eval-unary-flat-cb (list 'neg (ten/tensor-dtype x))))
   ;; Elementwise absolute value (|x|).
-  (def t-abs ((x ten/Tensor)) -> ten/Tensor (make-unary 'abs x))
+  (def t-abs ((x ten/Tensor)) -> ten/Tensor
+    (with-flat-unary-cb (make-unary 'abs x) x kern/eval-unary-flat-cb (list 'abs (ten/tensor-dtype x))))
   ;; Elementwise exponential (exp(x)).
-  (def t-exp ((x ten/Tensor)) -> ten/Tensor (make-float-unary "t-exp" 'exp x))
+  (def t-exp ((x ten/Tensor)) -> ten/Tensor
+    (with-flat-unary-cb (make-float-unary "t-exp" 'exp x) x kern/eval-unary-flat-cb (list 'exp (ten/tensor-dtype x))))
   ;; Elementwise natural logarithm (log(x)).
-  (def t-log ((x ten/Tensor)) -> ten/Tensor (make-float-unary "t-log" 'log x))
+  (def t-log ((x ten/Tensor)) -> ten/Tensor
+    (with-flat-unary-cb (make-float-unary "t-log" 'log x) x kern/eval-unary-flat-cb (list 'log (ten/tensor-dtype x))))
   ;; Elementwise square root (sqrt(x)).
   (def t-sqrt ((x ten/Tensor)) -> ten/Tensor (make-float-unary "t-sqrt" 'sqrt x))
   ;; Elementwise reciprocal square root (1 / sqrt(x)).
-  (def t-rsqrt ((x ten/Tensor)) -> ten/Tensor (make-float-unary "t-rsqrt" 'rsqrt x))
+  (def t-rsqrt ((x ten/Tensor)) -> ten/Tensor
+    (with-flat-unary-cb (make-float-unary "t-rsqrt" 'rsqrt x) x kern/eval-unary-flat-cb (list 'rsqrt (ten/tensor-dtype x))))
   ;; Elementwise hyperbolic tangent (tanh(x)).
-  (def t-tanh ((x ten/Tensor)) -> ten/Tensor (make-float-unary "t-tanh" 'tanh x))
+  (def t-tanh ((x ten/Tensor)) -> ten/Tensor
+    (with-flat-unary-cb (make-float-unary "t-tanh" 'tanh x) x kern/eval-unary-flat-cb (list 'tanh (ten/tensor-dtype x))))
   ;; Elementwise logistic sigmoid (1 / (1 + exp(-x))).
-  (def t-sigmoid ((x ten/Tensor)) -> ten/Tensor (make-float-unary "t-sigmoid" 'sigmoid x))
+  (def t-sigmoid ((x ten/Tensor)) -> ten/Tensor
+    (with-flat-unary-cb (make-float-unary "t-sigmoid" 'sigmoid x) x kern/eval-unary-flat-cb (list 'sigmoid (ten/tensor-dtype x))))
   ;; Elementwise rectified linear unit (max(x, 0), NaN-propagating).
-  (def t-relu ((x ten/Tensor)) -> ten/Tensor (make-unary 'relu x))
+  (def t-relu ((x ten/Tensor)) -> ten/Tensor
+    (with-flat-unary-cb (make-unary 'relu x) x kern/eval-relu-cb (list (ten/tensor-dtype x))))
   ;; Elementwise SiLU / Swish activation (x * sigmoid(x)).
-  (def t-silu ((x ten/Tensor)) -> ten/Tensor (make-float-unary "t-silu" 'silu x))
+  (def t-silu ((x ten/Tensor)) -> ten/Tensor
+    (with-flat-unary-cb (make-float-unary "t-silu" 'silu x) x kern/eval-silu-cb (list (ten/tensor-dtype x))))
   ;; Elementwise exact GELU activation.
-  (def t-gelu ((x ten/Tensor)) -> ten/Tensor (make-float-unary "t-gelu" 'gelu x))
+  (def t-gelu ((x ten/Tensor)) -> ten/Tensor
+    (with-flat-unary-cb (make-float-unary "t-gelu" 'gelu x) x kern/eval-unary-flat-cb (list 'gelu (ten/tensor-dtype x))))
   ;; Elementwise sine (sin(x)).
-  (def t-sin ((x ten/Tensor)) -> ten/Tensor (make-float-unary "t-sin" 'sin x))
+  (def t-sin ((x ten/Tensor)) -> ten/Tensor
+    (with-flat-unary-cb (make-float-unary "t-sin" 'sin x) x kern/eval-unary-flat-cb (list 'sin (ten/tensor-dtype x))))
   ;; Elementwise cosine (cos(x)).
-  (def t-cos ((x ten/Tensor)) -> ten/Tensor (make-float-unary "t-cos" 'cos x))
+  (def t-cos ((x ten/Tensor)) -> ten/Tensor
+    (with-flat-unary-cb (make-float-unary "t-cos" 'cos x) x kern/eval-unary-flat-cb (list 'cos (ten/tensor-dtype x))))
   ;; Casts a Tensor elementwise to target-dtype.
   (def t-cast ((x ten/Tensor) (target-dtype sym)) -> ten/Tensor
     (cond
@@ -400,9 +418,17 @@
   ;; @opt-hot
   (def- singleton-shape ((shape (list i64)) (acc (list i64))) -> (list i64)
     (if (null shape) acc (singleton-shape (cdr shape) (cons 1 acc))))
+  ;; Attaches a DCE-friendly flat reduction callback for f32/f64 tensors when input & output fit packed-vector cap.
+  (def- with-flat-reduce-cb ((out ten/Tensor) (op sym) (x ten/Tensor) (outer i64) (alen i64) (inner i64)) -> ten/Tensor
+    (let ((dt (ten/tensor-dtype x)))
+      (if (and (or (eq dt 'f32) (eq dt 'f64)) (fx<= (ten/tensor-numel x) 33554432)
+               (fx<= (fx* outer inner) 33554432) (or (eq op 'sum) (fx> alen 0)))
+        (with-pure-cb out (if (eq op 'sum) kern/eval-sum-cb kern/eval-rmax-cb) (list x) (list dt outer alen inner))
+        out)))
   ;; Builds a reduction from validated single-axis shape information.
   (def- reduce-axis ((op sym) (x ten/Tensor) (info any) (keepdim bool)) -> ten/Tensor
-    (ten/make-op-tensor-raw op (ten/tensor-dtype x) (car info) (list x) (list (cadr info) keepdim)))
+    (let ((out (ten/make-op-tensor-raw op (ten/tensor-dtype x) (car info) (list x) (list (cadr info) keepdim))))
+      (with-flat-reduce-cb out op x (at info 2) (at info 3) (at info 4))))
   ;; Fast last-axis keepdim=t shape info (out-shape norm-axis outer axis-len 1) for rank 1..4; nil defers.
   (def- fast-reduce-last-keepdim ((sh (list i64))) -> any
     (if (or (null sh) (not (shf/fast-shape-valid-p sh)))
@@ -437,8 +463,9 @@
   ;; Builds a sum or reduce-max reduction Tensor along axis (or all axes when axis is nil).
   (def- make-reduce ((fn-name str) (op sym) (x ten/Tensor) (axis any) (keepdim bool)) -> ten/Tensor
     (if (null axis)
-      (let ((shape (if keepdim (singleton-shape (ten/tensor-shape x) nil) nil)))
-        (ten/make-op-tensor-raw op (ten/tensor-dtype x) shape (list x) (list nil keepdim)))
+      (let* ((shape (if keepdim (singleton-shape (ten/tensor-shape x) nil) nil))
+             (out (ten/make-op-tensor-raw op (ten/tensor-dtype x) shape (list x) (list nil keepdim))))
+        (with-flat-reduce-cb out op x 1 (ten/tensor-numel x) 1))
       (let ((fast (if (and keepdim (equal axis -1)) (fast-reduce-last-keepdim (ten/tensor-shape x)) nil)))
         (reduce-axis op x
                      (if (null fast) (unwrap-shape fn-name (sh/shape-reduce (ten/tensor-shape x) axis keepdim)) fast)
@@ -583,7 +610,7 @@
                       (let ((e (t-exp (t-sub x m))))
                         (t-div e (reduce-axis 'sum e info t))))))
           (if (and (eq dt 'f32) (fx= inner 1))
-            (with-pure-fusion out 'softmax-fwd (list x) (list (at info 2) (at info 3)))
+            (with-pure-fusion out 'softmax-fwd kern/eval-softmax-fwd-cb (list x) (list (at info 2) (at info 3)))
             out)))))
   ;; Widens half-precision normalization and casts back once, preserving an empty input's shape.
   (def t-log-softmax ((x ten/Tensor) (axis i64)) -> ten/Tensor
@@ -636,7 +663,7 @@
       (if (and (eq dt 'f32) (fx> (ten/tensor-numel x) 0) (num/f64-finite-p eps) (f64> eps 0.0))
         (let ((cols (norm-cpu-cols x w nil)))
           (if (fx> cols 0)
-            (with-pure-fusion out 'rmsnorm-fwd (list x w) (list (fx/ (ten/tensor-numel x) cols) cols eps))
+            (with-pure-fusion out 'rmsnorm-fwd kern/eval-rmsnorm-fwd-cb (list x w) (list (fx/ (ten/tensor-numel x) cols) cols eps))
             out))
         out)))
   ;; Layer Normalization over the last dimension with optional bias and widened statistics.

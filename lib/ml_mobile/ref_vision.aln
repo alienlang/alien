@@ -199,44 +199,51 @@
                (p1 (norm-plane-lut rgb l1 (fx+ last3 1) p2)))
           (norm-plane-lut rgb l0 last3 p1)))))
 
-  ;; Push xs onto a pvec.
-  (def- push-all ((v (pvec f64)) (xs (list f64))) -> (pvec f64)
-    (if (null xs) v (push-all (pvec-push v (car xs)) (cdr xs))))
+  ;; Gathers one patch (channel, ky, kx) from flat CHW f32-vec img into !f32-vec g (0 fx/, 0 fxmod, 0 cons).
+  (def- gather-f32v ((img f32-vec) (s i64) (ss i64) (ps i64) (y0 i64) (x0 i64)
+                      (c i64) (ky i64) (kx i64) (e i64) (g !f32-vec)) -> !f32-vec
+    (cond
+      ((fx>= c 3) g)
+      ((fx>= ky ps) (gather-f32v img s ss ps y0 x0 (fx+ c 1) 0 0 e g))
+      ((fx>= kx ps) (gather-f32v img s ss ps y0 x0 c (fx+ ky 1) 0 e g))
+      (t
+       (let ((idx (fx+ (fx* c ss) (fx+ (fx* (fx+ y0 ky) s) (fx+ x0 kx)))))
+         (gather-f32v img s ss ps y0 x0 c ky (fx+ kx 1) (fx+ e 1) (f32-vec-set g e (f32-vec-ref img idx)))))))
 
-  ;; Gather of one patch (channel, row, column order) from the CHW image pvec.
-  (def- gather ((img (pvec f64)) (s i64) (ps i64) (py i64) (px i64) (e i64) (acc (list f64))) -> (list f64)
-    (if (fx>= e (fx* 3 (fx* ps ps)))
-      (reverse acc)
-      (let* ((c (fx/ e (fx* ps ps))) (r (fxmod e (fx* ps ps))) (ky (fx/ r ps)) (kx (fxmod r ps))
-             (idx (fx+ (fx* c (fx* s s)) (fx+ (fx* (fx+ (fx* py ps) ky) s) (fx+ (fx* px ps) kx)))))
-        (gather img s ps py px (fx+ e 1) (cons (pvec-ref img idx) acc)))))
+  ;; Projects flat f32-vec g[0..plen) against weight matrix wv[0..nout, plen] + optional bv, descending (0 reverse).
+  (def- proj-row-f32v ((wv f32-vec) (bv (? f32-vec)) (g &f32-vec) (plen i64) (o i64)
+                       (acc (list f64))) -> (pair bool (list f64))
+    (if (fx< o 0) (cons t acc)
+      (let* ((d (rn/dot8-f32v wv (fx* o plen) g 0 plen))
+             (y (if (null bv) d (rn/r32-add d (f32-vec-ref bv o)))))
+        (if (num/f64-finite-p y) (proj-row-f32v wv bv g plen (fx- o 1) (cons y acc)) (cons nil nil)))))
 
-  ;; Outputs of one projected row: dot(w_o, g) (+ bias), nil when any output is not finite.
-  (def- proj-row ((ws (list (list f64))) (bs (? (list f64))) (g (list f64)) (acc (list f64))) -> (? (list f64))
-    (if (null ws)
-      (reverse acc)
-      (let* ((d (rn/dot-f32 (car ws) g)) (y (if (null bs) d (rn/r32-add d (car bs)))))
-        (if (num/f64-finite-p y) (proj-row (cdr ws) (if (null bs) nil (cdr bs)) g (cons y acc)) nil))))
+  ;; Patch rows p .. n - 1 over flat f32-vec img & wv reusing one !f32-vec patch buffer g.
+  (def- patch-rows-f32v ((img f32-vec) (s i64) (ss i64) (ps i64) (side i64) (plen i64)
+                         (p i64) (n i64) (wv f32-vec) (bv (? f32-vec)) (nout i64) (g !f32-vec)
+                         (acc (list (list f64)))) -> (pair i64 (list (list f64)))
+    (if (fx>= p n) (cons (rn/err-ok) (reverse acc))
+      (let* (((g1 !f32-vec) (gather-f32v img s ss ps (fx* (fx/ p side) ps) (fx* (fxmod p side) ps) 0 0 0 0 g))
+             (row (proj-row-f32v wv bv g1 plen (fx- nout 1) nil)))
+        (if (not (car row)) (cons (rn/err-nonfinite) nil)
+          (patch-rows-f32v img s ss ps side plen (fx+ p 1) n wv bv nout g1 (cons (cdr row) acc))))))
 
-  ;; Patch rows p .. n - 1.
-  (def- patch-rows ((img (pvec f64)) (s i64) (ps i64) (p i64) (n i64) (ws (list (list f64))) (bs (? (list f64)))
-                    (acc (list (list f64)))) -> (pair i64 (list (list f64)))
-    (if (fx>= p n)
-      (cons (rn/err-ok) (reverse acc))
-      (let* ((side (fx/ s ps)) (g (gather img s ps (fx/ p side) (fxmod p side) 0 nil)) (row (proj-row ws bs g nil)))
-        (if (null row) (cons (rn/err-nonfinite) nil) (patch-rows img s ps (fx+ p 1) n ws bs (cons row acc))))))
-
-  ;; PATCH_EMBED: n patch rows projected by weight rows ws ([3 ps ps] each) plus optional bias.
+  ;; PATCH_EMBED: n patch rows projected by weight rows ws ([3 ps ps] each) plus optional bias (flat f32-vec).
   (def ref-patch-embed ((img (list f64)) (s i64) (ps i64) (n i64) (ws (list (list f64))) (bs (? (list f64))))
     -> (pair i64 (list (list f64)))
     (let* ((side (if (and (fx> s 0) (fx> ps 0)) (fx/ s ps) 0))
            (grid (ad/mul48 side side))
-           (need-img (ad/mul48 3 (ad/mul48 s s))))
+           (ss (if (fx> s 0) (ad/mul48 s s) -1))
+           (need-img (if (fx> ss 0) (ad/mul48 3 ss) -1)))
       (if (or (fx<= s 0) (fx<= ps 0) (fx<= side 0) (fx< n 0) (fx< grid 0) (fx> n grid)
               (fx< need-img 0) (fx< (len img) need-img)
               (and (not (null bs)) (fx< (len bs) (len ws))))
         (cons (rn/err-arg) nil)
-        (patch-rows (push-all (pvec-empty) img) s ps 0 n ws bs nil))))
+        (let* ((plen (fx* 3 (fx* ps ps))) (nout (len ws))
+               (iv (rn/list->f32v-at img 0 need-img (f32-vec-make need-img 0.0)))
+               (wv (rn/mat->f32v ws plen 0 (f32-vec-make (fx* nout plen) 0.0)))
+               (bv (if (null bs) nil (rn/list->f32v-at bs 0 nout (f32-vec-make nout 0.0)))))
+          (patch-rows-f32v iv s ss ps side plen 0 n wv bv nout (f32-vec-make plen 0.0) nil)))))
 
   ;; CLS_PREPEND: the class token followed by the input rows.
   (def ref-cls-prepend ((rows (list (list f64))) (cls (list f64))) -> (list (list f64)) (cons cls rows))
