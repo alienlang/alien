@@ -17,7 +17,7 @@
 
 ;; Reads a rank-zero numerical result for comparison.
 (def- scalar ((x ten/Tensor)) -> f64
-  (car (ten/tensor-to-list x)))
+  (car (ops/tensor-to-list x)))
 
 ;; Verifies non-finite ignored logits do not affect either the loss or its derivatives.
 (def- test-cross-entropy () -> bool
@@ -27,9 +27,9 @@
          (ignored (ten/tensor-from-i64-list '(2) '(-100 -100)))
          (valid (ten/tensor-from-i64-list '(2) '(0 0)))
          (vg (ag/value-and-grad (lambda (x) (ops/t-cross-entropy x targets -100)) logits))
-         (grad (ten/tensor-to-list (cdr vg)))
+         (grad (ops/tensor-to-list (cdr vg)))
          (mixed (ten/tensor-from-f32-list '(2 2) (list ninf 0.0 1000.0 999.0)))
-         (sm (ten/tensor-to-list (ops/t-softmax mixed -1))))
+         (sm (ops/tensor-to-list (ops/t-softmax mixed -1))))
     (check "ignore -Inf rows in mean loss" (close-p (scalar (car vg)) 0.3132616875 1e-6))
     (check "ignore -Inf rows in gradient" (and (f64= (at grad 0) 0.0) (f64= (at grad 1) 0.0)))
     (check "retain valid-row gradients" (and (close-p (at grad 2) -0.2689414214 1e-6)
@@ -63,11 +63,11 @@
     (check "f16 norm does not overflow" (f64= (scalar (cdr half-clip)) 500.0))
     (check "f16 clipped gradients preserve dtype and values"
       (and (eq (ten/tensor-dtype (car half-clip)) 'f16)
-           (equal (ten/tensor-to-list (car half-clip)) '(3.0 4.0))))
+           (equal (ops/tensor-to-list (car half-clip)) '(3.0 4.0))))
     (check "f16 clip coefficient is not prematurely rounded to zero"
-      (close-p (car (ten/tensor-to-list (car tiny-clip))) 6e-6 1e-7))
+      (close-p (car (ops/tensor-to-list (car tiny-clip))) 6e-6 1e-7))
     (check "f32 large gradients clip to finite nonzero values"
-      (close-p (car (ten/tensor-to-list (car large32-clip))) 3.0 1e-6))
+      (close-p (car (ops/tensor-to-list (car large32-clip))) 3.0 1e-6))
     (check "f64 scaled L2 does not overflow"
       (close-p (f64/ (scalar (opt/global-grad-norm large64)) 5e199) 1.0 1e-14))
     (check "f64 scaled L2 does not underflow"
@@ -82,8 +82,8 @@
                                      (num/f64-nan-p (scalar (car nan-clip)))))
     (check "infinite norm yields zero coefficient"
       (and (num/f64-inf-p (scalar (cdr inf-clip)))
-           (num/f64-nan-p (at (ten/tensor-to-list (car inf-clip)) 0))
-           (f64= (at (ten/tensor-to-list (car inf-clip)) 1) 0.0)))))
+           (num/f64-nan-p (at (ops/tensor-to-list (car inf-clip)) 0))
+           (f64= (at (ops/tensor-to-list (car inf-clip)) 1) 0.0)))))
 
 ;; Checks that zero-element leaves contribute zero without losing the tree shape or norm dtype.
 (def- test-empty-clipping () -> bool
@@ -95,19 +95,19 @@
          (mixed-norm (opt/global-grad-norm (list empty32 nonempty)))
          (mixed-clip (opt/clip-grad-norm (list empty32 nonempty) 2.5))
          (clipped-empty (car (car mixed-clip)))
-         (clipped-values (ten/tensor-to-list (nth 1 (car mixed-clip)))))
+         (clipped-values (ops/tensor-to-list (nth 1 (car mixed-clip)))))
     (check "empty f64 leaf has zero f64 norm"
       (and (eq (ten/tensor-dtype only-norm) 'f64) (f64= (scalar only-norm) 0.0)))
     (check "clipping a lone empty f64 leaf preserves it"
       (and (equal (ten/tensor-shape (car only-clip)) '(0))
-           (null (ten/tensor-to-list (car only-clip)))
+           (null (ops/tensor-to-list (car only-clip)))
            (f64= (scalar (cdr only-clip)) 0.0)))
     (check "empty f32 leaf does not change mixed f64 norm"
       (and (eq (ten/tensor-dtype mixed-norm) 'f64) (f64= (scalar mixed-norm) 5.0)))
     (check "mixed clipping preserves the empty leaf and scales the other leaf"
       (and (eq (ten/tensor-dtype clipped-empty) 'f32)
            (equal (ten/tensor-shape clipped-empty) '(2 0))
-           (null (ten/tensor-to-list clipped-empty))
+           (null (ops/tensor-to-list clipped-empty))
            (f64= (scalar (cdr mixed-clip)) 5.0)
            (close-p (at clipped-values 0) 1.5 1e-6)
            (close-p (at clipped-values 1) 2.0 1e-6)))))
@@ -131,9 +131,9 @@
     (check "SGD and AdamW initialize at step zero with zero buffers"
       (and (fx= (opt/sgdstate-step sgd0) 0)
            (fx= (opt/adamstate-step adam0) 0)
-           (equal (ten/tensor-to-list (opt/sgdstate-bufs sgd0)) '(0.0))
-           (equal (ten/tensor-to-list (opt/adamstate-m adam0)) '(0.0))
-           (equal (ten/tensor-to-list (opt/adamstate-v adam0)) '(0.0))))
+           (equal (ops/tensor-to-list (opt/sgdstate-bufs sgd0)) '(0.0))
+           (equal (ops/tensor-to-list (opt/adamstate-m adam0)) '(0.0))
+           (equal (ops/tensor-to-list (opt/adamstate-v adam0)) '(0.0))))
     (check "SGD L2 decay is in the momentum gradient" (close-p (scalar (car sgd)) 1.66 1e-12))
     (check "AdamW first-step bias correction and decoupled decay"
       (and (fx= (opt/adamstate-step (cdr a1)) 1) (close-p (scalar (car a1)) 1.8600000003333332 1e-12)))
@@ -141,11 +141,11 @@
       (and (fx= (opt/adamstate-step (cdr a2)) 100001) (close-p (scalar (car a2)) 1.8600000003333332 1e-12)))
     (check "singleton LayerNorm yields the bias" (f64= (scalar (nn/layernorm-fwd gain nil 1e-5 x)) 0.0))
     (check "singleton RMSNorm uses epsilon" (close-p (scalar (nn/rmsnorm-fwd gain 1e-5 x)) 1.0 1e-6))
-    (check "single-token RoPE is identity" (equal (ten/tensor-to-list (ops/t-rope qk1 10000.0)) '(3.0 4.0)))
+    (check "single-token RoPE is identity" (equal (ops/tensor-to-list (ops/t-rope qk1 10000.0)) '(3.0 4.0)))
     (check "single-token attention selects the sole value"
-      (equal (ten/tensor-to-list (ops/t-causal-sdpa qk1 qk1 v1)) '(2.0)))
+      (equal (ops/tensor-to-list (ops/t-causal-sdpa qk1 qk1 v1)) '(2.0)))
     (check "causal mask excludes future token"
-      (equal (ten/tensor-to-list (ops/t-causal-sdpa qk qk v)) '(2.0 4.0)))))
+      (equal (ops/tensor-to-list (ops/t-causal-sdpa qk qk v)) '(2.0 4.0)))))
 
 ;; Checks that narrow activation dtypes do not narrow the normalization statistics or epsilon.
 (def- test-narrow-normalization () -> bool
@@ -191,15 +191,15 @@
 
 ;; Verifies signed 64-bit i64 tensors beyond 61-bit fixnum range work in fill, argsort, and bucketize.
 (def- test-i64-bigint-ops () -> bool
-  (let* ((filled (ten/ml-eval-pure (ten/tensor-full '(2) 'i64 2000000000000000000)))
-         (fvals (ten/tensor-to-list filled))
+  (let* ((filled (ops/ml-eval-pure (ten/tensor-full '(2) 'i64 2000000000000000000)))
+         (fvals (ops/tensor-to-list filled))
          (a (ten/tensor-from-i64-list '(2) '(1000000000000000000 500000000000000000)))
-         (sum (ten/ml-eval-pure (ops/t-add a a)))
-         (ord-asc (ten/tensor-to-list (ten/ml-eval-pure (ops/t-argsort sum -1 nil))))
-         (ord-desc (ten/tensor-to-list (ten/ml-eval-pure (ops/t-argsort sum -1 t))))
+         (sum (ops/ml-eval-pure (ops/t-add a a)))
+         (ord-asc (ops/tensor-to-list (ops/ml-eval-pure (ops/t-argsort sum -1 nil))))
+         (ord-desc (ops/tensor-to-list (ops/ml-eval-pure (ops/t-argsort sum -1 t))))
          (bds (ten/tensor-from-i64-list '(2) '(0 1000000000000000000)))
-         (b-left (ten/tensor-to-list (ten/ml-eval-pure (ops/t-bucketize sum bds nil))))
-         (b-right (ten/tensor-to-list (ten/ml-eval-pure (ops/t-bucketize sum bds t)))))
+         (b-left (ops/tensor-to-list (ops/ml-eval-pure (ops/t-bucketize sum bds nil))))
+         (b-right (ops/tensor-to-list (ops/ml-eval-pure (ops/t-bucketize sum bds t)))))
     (check "tensor-full i64 BigInt" (equal fvals '(2000000000000000000 2000000000000000000)))
     (check "t-argsort i64 BigInt asc" (equal ord-asc '(1 0)))
     (check "t-argsort i64 BigInt desc" (equal ord-desc '(0 1)))
@@ -220,11 +220,11 @@
          (sgd-res (opt/sgd-step p500 g500 (opt/sgd-init p500) 0.1 0.9 0.0))
          (adam-res (opt/adamw-step p500 g500 (opt/adamw-init p500) 0.01 0.9 0.999 1e-8 0.01)))
     (check "deep tree-leaves-with-paths" (fx= (length lwp) 1))
-    (check "deep tree-map" (equal (ten/tensor-to-list (ten/ml-eval-pure (car (ag/tree-leaves m1)))) '(2.0 4.0)))
+    (check "deep tree-map" (equal (ops/tensor-to-list (ops/ml-eval-pure (car (ag/tree-leaves m1)))) '(2.0 4.0)))
     (check "deep tree-map-with-path" (fx= (length (ag/tree-leaves mp1)) 1))
-    (check "deep tree-map2" (close-p (car (ten/tensor-to-list (ten/ml-eval-pure (car (ag/tree-leaves m2))))) 1.1 1e-5))
-    (check "deep value-and-grad" (equal (ten/tensor-to-list (ten/ml-eval-pure (car (ag/tree-leaves (cdr vg))))) '(1.0 1.0)))
-    (check "deep sgd-step" (close-p (car (ten/tensor-to-list (ten/ml-eval-pure (car (ag/tree-leaves (car sgd-res)))))) 0.99 1e-5))
+    (check "deep tree-map2" (close-p (car (ops/tensor-to-list (ops/ml-eval-pure (car (ag/tree-leaves m2))))) 1.1 1e-5))
+    (check "deep value-and-grad" (equal (ops/tensor-to-list (ops/ml-eval-pure (car (ag/tree-leaves (cdr vg))))) '(1.0 1.0)))
+    (check "deep sgd-step" (close-p (car (ops/tensor-to-list (ops/ml-eval-pure (car (ag/tree-leaves (car sgd-res)))))) 0.99 1e-5))
     (check "deep adamw-step" (fx= (length (ag/tree-leaves (car adam-res))) 1))))
 
 ;; Runs the pure numerical contracts under the same backends as the other ML tests.

@@ -69,7 +69,7 @@
 
 ;; Evaluates a tensor in pure mode and returns its flat list of f64 values.
 (def eval-list ((t ten/Tensor)) -> (list any)
-  (ten/tensor-to-list (ten/ml-eval-pure t)))
+  (ops/tensor-to-list (ops/ml-eval-pure t)))
 
 ;; Evaluates a scalar tensor in pure mode and returns its f64 value.
 (def eval-scalar ((t ten/Tensor)) -> f64
@@ -387,9 +387,9 @@
   (if (null ks)
     acc
     (let* ((k (car ks))
-           (p (ten/ml-eval-pure (get params k)))
-           (g (ten/ml-eval-pure (get grads k)))
-           (p1 (ten/ml-eval-pure (ops/t-sub p (ops/t-mul (ten/tensor-full '() 'f32 lr) g)))))
+           (p (ops/ml-eval-pure (get params k)))
+           (g (ops/ml-eval-pure (get grads k)))
+           (p1 (ops/ml-eval-pure (ops/t-sub p (ops/t-mul (ten/tensor-full '() 'f32 lr) g)))))
       (sgd-update-map params grads (cdr ks) lr (put acc k p1)))))
 
 ;; Runs n-steps of Two-Tower InfoNCE SGD and returns the final scalar loss.
@@ -525,7 +525,7 @@
                          (ks (list str))) -> (list ten/Tensor) (!io !fs !fs-ro !net !try)
   (if (null ks)
     nil
-    (let ((ut (assert-ok "up-p" (xrt/ml-upload-tensor! sess (ten/ml-eval-pure (get params (car ks)))))))
+    (let ((ut (assert-ok "up-p" (xrt/ml-upload-tensor! sess (ops/ml-eval-pure (get params (car ks)))))))
       (cons ut (upload-param-list! sess params (cdr ks))))))
 
 ;; Reconstructs a parameter map from a key list and a matching input tensor list.
@@ -686,7 +686,7 @@
 (def test-argsort-large-pure () -> i64 !io
   (let* ((n 2500)
          (t0 (ten/tensor-from-f32-list (list n) (desc-f64-list 1 n nil)))
-         (idx (ten/tensor-to-list (ten/ml-eval-pure (ops/t-argsort t0 0 nil)))))
+         (idx (ops/tensor-to-list (ops/ml-eval-pure (ops/t-argsort t0 0 nil)))))
     (assert-true "argsort-2500-len" (fx= (length idx) n))
     (assert-true "argsort-2500-first" (fx= (car idx) (fx- n 1)))
     (assert-true "argsort-2500-last" (fx= (nth (fx- n 1) idx) 0))

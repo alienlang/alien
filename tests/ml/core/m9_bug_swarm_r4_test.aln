@@ -803,50 +803,50 @@
     ;; 4a. EmbeddingBag: all-empty bags (fwd + AD), mixed empty/non-empty bags, OOB negative & >= V indices.
     (let* ((tbl (ten/tensor-from-f32-list '(3 2) (list 1.0 2.0 3.0 4.0 5.0 6.0)))
            (empty-bag (rec/jagged-bag-from-offsets '(0 0 0) '() nil))
-           (y-esum (ten/ml-eval-pure (rec/embedding-bag-fwd tbl empty-bag 'sum)))
-           (y-emean (ten/ml-eval-pure (rec/embedding-bag-fwd tbl empty-bag 'mean)))
-           (g-empty (ten/ml-eval-pure
+           (y-esum (ops/ml-eval-pure (rec/embedding-bag-fwd tbl empty-bag 'sum)))
+           (y-emean (ops/ml-eval-pure (rec/embedding-bag-fwd tbl empty-bag 'mean)))
+           (g-empty (ops/ml-eval-pure
                       (ag/grad (lambda ((t0 ten/Tensor)) -> ten/Tensor
                                  (ops/t-sum (rec/embedding-bag-fwd t0 empty-bag 'mean) nil nil))
                                tbl)))
            (mix-bag (rec/jagged-bag-from-offsets '(0 0 2 2) '(0 2) nil))
-           (y-mmean (ten/ml-eval-pure (rec/embedding-bag-fwd tbl mix-bag 'mean)))
+           (y-mmean (ops/ml-eval-pure (rec/embedding-bag-fwd tbl mix-bag 'mean)))
            (oob-neg (rec/jagged-bag-from-offsets '(0 1) '(-1) nil))
            (oob-hi (rec/jagged-bag-from-offsets '(0 1) '(3) nil)))
-      (assert-eq "all-empty sum zeros" (list 0.0 0.0 0.0 0.0) (ten/tensor-to-list y-esum))
-      (assert-eq "all-empty mean zeros" (list 0.0 0.0 0.0 0.0) (ten/tensor-to-list y-emean))
-      (assert-eq "all-empty AD zero grad" (list 0.0 0.0 0.0 0.0 0.0 0.0) (ten/tensor-to-list g-empty))
+      (assert-eq "all-empty sum zeros" (list 0.0 0.0 0.0 0.0) (ops/tensor-to-list y-esum))
+      (assert-eq "all-empty mean zeros" (list 0.0 0.0 0.0 0.0) (ops/tensor-to-list y-emean))
+      (assert-eq "all-empty AD zero grad" (list 0.0 0.0 0.0 0.0 0.0 0.0) (ops/tensor-to-list g-empty))
       ;; Bag 0 empty -> [0,0], Bag 1 mean([1,2],[5,6]) -> [3,4], Bag 2 empty -> [0,0].
-      (assert-near "mix bag0[0]" 0.0 (list-nth (ten/tensor-to-list y-mmean) 0) 1e-6)
-      (assert-near "mix bag1[0]" 3.0 (list-nth (ten/tensor-to-list y-mmean) 2) 1e-6)
-      (assert-near "mix bag1[1]" 4.0 (list-nth (ten/tensor-to-list y-mmean) 3) 1e-6)
-      (assert-near "mix bag2[1]" 0.0 (list-nth (ten/tensor-to-list y-mmean) 5) 1e-6)
-      (assert-raises! "OOB negative index" (lambda () (ten/ml-eval-pure (rec/embedding-bag-fwd tbl oob-neg 'sum))))
-      (assert-raises! "OOB >= V index" (lambda () (ten/ml-eval-pure (rec/embedding-bag-fwd tbl oob-hi 'sum)))))
+      (assert-near "mix bag0[0]" 0.0 (list-nth (ops/tensor-to-list y-mmean) 0) 1e-6)
+      (assert-near "mix bag1[0]" 3.0 (list-nth (ops/tensor-to-list y-mmean) 2) 1e-6)
+      (assert-near "mix bag1[1]" 4.0 (list-nth (ops/tensor-to-list y-mmean) 3) 1e-6)
+      (assert-near "mix bag2[1]" 0.0 (list-nth (ops/tensor-to-list y-mmean) 5) 1e-6)
+      (assert-raises! "OOB negative index" (lambda () (ops/ml-eval-pure (rec/embedding-bag-fwd tbl oob-neg 'sum))))
+      (assert-raises! "OOB >= V index" (lambda () (ops/ml-eval-pure (rec/embedding-bag-fwd tbl oob-hi 'sum)))))
 
     ;; 4b. REGRESSION Bug #6: BCEWithLogits +/-Inf, 0.0, NaN, extreme finite logits (forward AND reverse AD!).
     (let* ((x-inf (ten/tensor-from-f64-list '(4) (list pinf ninf pinf ninf)))
            (y-inf (ten/tensor-from-f64-list '(4) (list 1.0 0.0 0.0 1.0)))
-           (l-inf (ten/tensor-to-list (ten/ml-eval-pure (rec/bce-with-logits x-inf y-inf nil 'none))))
-           (g-inf (ten/tensor-to-list
-                    (ten/ml-eval-pure
+           (l-inf (ops/tensor-to-list (ops/ml-eval-pure (rec/bce-with-logits x-inf y-inf nil 'none))))
+           (g-inf (ops/tensor-to-list
+                    (ops/ml-eval-pure
                       (ag/grad (lambda ((x ten/Tensor)) -> ten/Tensor
                                  (rec/bce-with-logits x y-inf nil 'sum))
                                x-inf))))
            (x-zero (ten/tensor-from-f64-list '(3) (list 0.0 0.0 0.0)))
            (y-zero (ten/tensor-from-f64-list '(3) (list 0.0 1.0 0.3)))
-           (l-zero (ten/tensor-to-list (ten/ml-eval-pure (rec/bce-with-logits x-zero y-zero nil 'none))))
-           (g-zero (ten/tensor-to-list
-                     (ten/ml-eval-pure
+           (l-zero (ops/tensor-to-list (ops/ml-eval-pure (rec/bce-with-logits x-zero y-zero nil 'none))))
+           (g-zero (ops/tensor-to-list
+                     (ops/ml-eval-pure
                        (ag/grad (lambda ((x ten/Tensor)) -> ten/Tensor
                                   (rec/bce-with-logits x y-zero nil 'sum))
                                 x-zero))))
            (x-ext (ten/tensor-from-f64-list '(2) (list 500.0 -500.0)))
            (y-ext (ten/tensor-from-f64-list '(2) (list 1.0 0.0)))
-           (l-ext (ten/tensor-to-list (ten/ml-eval-pure (rec/bce-with-logits x-ext y-ext nil 'none))))
+           (l-ext (ops/tensor-to-list (ops/ml-eval-pure (rec/bce-with-logits x-ext y-ext nil 'none))))
            (x-nan (ten/tensor-from-f64-list '(1) (list nan)))
            (y-nan (ten/tensor-from-f64-list '(1) (list 1.0)))
-           (l-nan (ten/tensor-to-list (ten/ml-eval-pure (rec/bce-with-logits x-nan y-nan nil 'none)))))
+           (l-nan (ops/tensor-to-list (ops/ml-eval-pure (rec/bce-with-logits x-nan y-nan nil 'none)))))
       ;; Forward on +/-Inf: (+Inf,1)->0, (-Inf,0)->0, (+Inf,0)->+Inf, (-Inf,1)->+Inf!
       (assert-near "Bug#6 BCE(+Inf, 1.0) == 0.0" 0.0 (list-nth l-inf 0) 1e-12)
       (assert-near "Bug#6 BCE(-Inf, 0.0) == 0.0" 0.0 (list-nth l-inf 1) 1e-12)
@@ -870,7 +870,7 @@
       ;; f32 +/-Inf parity check as well.
       (let* ((xf32 (ten/tensor-from-f32-list '(2) (list pinf ninf)))
              (yf32 (ten/tensor-from-f32-list '(2) (list 1.0 0.0)))
-             (lf32 (ten/tensor-to-list (ten/ml-eval-pure (rec/bce-with-logits xf32 yf32 nil 'none)))))
+             (lf32 (ops/tensor-to-list (ops/ml-eval-pure (rec/bce-with-logits xf32 yf32 nil 'none)))))
         (assert-near "Bug#6 f32 BCE(+Inf, 1) == 0" 0.0 (list-nth lf32 0) 1e-6)
         (assert-near "Bug#6 f32 BCE(-Inf, 0) == 0" 0.0 (list-nth lf32 1) 1e-6)))
 
@@ -879,20 +879,20 @@
            (g2 (ten/tensor-from-f32-list '(2 3) (list 0.0 0.0 0.0 1.0 -1.0 2.0)))
            (st0 (rec/rowwise-adagrad-init p2 0.0))
            (step1 (rec/rowwise-adagrad-step p2 g2 st0 0.1 0.0 0.0 1e-10))
-           (p2-new (ten/tensor-to-list (ten/ml-eval-pure (car step1))))
-           (s2-new (ten/tensor-to-list (ten/ml-eval-pure (rec/adagradstate-sums (cdr step1)))))
+           (p2-new (ops/tensor-to-list (ops/ml-eval-pure (car step1))))
+           (s2-new (ops/tensor-to-list (ops/ml-eval-pure (rec/adagradstate-sums (cdr step1)))))
            ;; Rank-3 parameter (2, 2, 2) must work cleanly in RowWiseAdagrad (Bug #7a)!
            (p3 (ten/tensor-from-f32-list '(2 2 2) (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
            (g3 (ten/tensor-from-f32-list '(2 2 2) (list 0.0 0.0 1.0 1.0 0.0 0.0 2.0 0.0)))
            (st3 (rec/rowwise-adagrad-init p3 0.0))
            (step3 (rec/rowwise-adagrad-step p3 g3 st3 0.1 0.0 0.0 1e-8))
-           (p3-new (ten/tensor-to-list (ten/ml-eval-pure (car step3))))
+           (p3-new (ops/tensor-to-list (ops/ml-eval-pure (car step3))))
            ;; f64 with tiny eps=1e-50 and zero-grad succeeds cleanly without NaN!
            (p64 (ten/tensor-from-f64-list '(2 2) (list 1.0 2.0 3.0 4.0)))
            (g64 (ten/tensor-from-f64-list '(2 2) (list 0.0 0.0 0.0 0.0)))
            (st64 (rec/rowwise-adagrad-init p64 0.0))
            (step64 (rec/rowwise-adagrad-step p64 g64 st64 0.1 0.0 0.0 1e-50))
-           (p64-new (ten/tensor-to-list (ten/ml-eval-pure (car step64)))))
+           (p64-new (ops/tensor-to-list (ops/ml-eval-pure (car step64)))))
       ;; Row 0 had zero grad -> exact unchanged values [1.0, 2.0, 3.0] and accumulator 0.0!
       (assert-near "zero-grad row0[0]" 1.0 (list-nth p2-new 0) 1e-12)
       (assert-near "zero-grad row0[2]" 3.0 (list-nth p2-new 2) 1e-12)

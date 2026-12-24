@@ -6,10 +6,11 @@
 (module ml.tensor_pr1_kernels
   (import ml.num :as num)
   (import ml.math_pure :as mp)
+  (import ml.tensor_kernels :as kern)
+  (import ml.tensor :as ten)
+  (import ml.shape_fast :as shf)
   (export eval-istft-f64-pv eval-conv-transpose2d-pv eval-conv-transpose2d-pv-cap
-          eval-istft-f64-node eval-conv-transpose2d-node
-          eval-matmul-r4-cb eval-bmm-cb eval-gather-cb eval-scatter-add-cb eval-concat-cb
-          eval-where-cb eval-cmp-cb eval-where-cmp-cb)
+          deferred-attrs-p deferred-inputs-p check-conv eval-istft-f64-node eval-conv-transpose2d-node eval-flat)
 
   ;; Coerces a numeric buffer element (i64, f64, or bool) to f64.
   (def- to-f64 ((v any)) -> f64
@@ -592,14 +593,60 @@
                                  (cout i64) (khs i64) (kws i64) (ph i64) (pw i64) (dt sym)) -> any
     (eval-conv-transpose2d-pv-cap xpv wpv bpv has-b bsz cin hin win cout khs kws ph pw dt 33554432))
 
-  ;; Node-level pure evaluator attached to ops/t-istft op nodes.
-  (def eval-istft-f64-node ((vecs any) (attrs any) (_dt sym)) -> any
-    (eval-istft-f64-pv (car vecs) (car (cdr vecs)) (car (cdr (cdr vecs)))
-                       (car attrs) (car (cdr attrs)) (car (cdr (cdr attrs)))
-                       (car (cdr (cdr (cdr attrs))))))
+  ;; Bound the walk even for malformed tails; only the ISTFT center field may be boolean.
+  (def- fields-p ((xs any) (left i64) (audio bool)) -> bool
+    (if (fx= left 0) (null xs)
+      (and (pairp xs)
+           (if (and audio (fx= left 2)) (or (null (car xs)) (eq (car xs) t))
+             (and (fixnump (car xs)) (fx>= (car xs) 0) (or audio (fx<= (car xs) 1073741824))))
+           (fields-p (cdr xs) (fx- left 1) audio))))
 
-  ;; Node-level pure evaluator attached to ops/t-conv-transpose2d op nodes.
+  ;; Checks the wire layout before indexing attrs; ml.ops checks shapes and semantic ranges.
+  (def deferred-attrs-p ((attrs any) (audio bool)) -> bool (fields-p attrs (if audio 4 9) audio))
+
+  ;; Accept exactly two or three tensors (ISTFT always requires all three), including a proper tail.
+  (def deferred-inputs-p ((xs any) (audio bool)) -> bool
+    (and (pairp xs) (ten/tensor-p (car xs)) (pairp (cdr xs)) (ten/tensor-p (cadr xs))
+         (or (and (not audio) (null (cddr xs)))
+             (and (pairp (cddr xs)) (ten/tensor-p (at xs 2)) (null (cdr (cddr xs)))))))
+
+  ;; Raw conv1d/conv2d nodes obey their constructors' rules, because expansion assumes all of them: f32
+  ;; inputs and bias, exact attrs layout, channels, kernel fit, and only the supported stride/group shapes.
+  (def check-conv ((op sym) (ins any) (a any) (dt sym)) -> bool
+    (let* ((n (if (eq op 'conv2d-f32) 4 3)) (good (deferred-inputs-p ins nil))
+           (xs (if good (ten/tensor-shape (car ins)) nil)) (ws (if good (ten/tensor-shape (cadr ins)) nil))
+           (ok (and good (eq dt 'f32) (pairp a) (or (eq op 'conv1d-f32) (eq op 'conv2d-f32))
+                    (fx= (length xs) n) (fx= (length ws) n) (shf/fast-shape-valid-p xs) (shf/fast-shape-valid-p ws)
+                    (fx> (shf/fast-shape-numel xs) 0) (fx> (shf/fast-shape-numel ws) 0)
+                    (eq (ten/tensor-dtype (car ins)) 'f32) (eq (ten/tensor-dtype (cadr ins)) 'f32)
+                    (or (null (cddr ins)) (and (eq (ten/tensor-dtype (at ins 2)) 'f32)
+                                               (equal (ten/tensor-shape (at ins 2)) (list (car ws)))))))
+           (pre (if ok (append xs (cons (car ws) (cddr ws))) nil)) (k (length pre))
+           (tl (if ok (list (at a k) (at a (fx+ k 1)) (at a (fx+ k 2)) (at a (fx+ k 3))) '(0 0 0 0))))
+      (if (not (and ok (equal a (append pre (if (fx= n 4) tl (list (car tl) (cadr tl) (at tl 2)))))
+                    (fixnump (car tl)) (fixnump (cadr tl)) (fixnump (at tl 2)) (or (fx= n 3) (fixnump (at tl 3)))))
+        (error "deferred op: invalid attrs or inputs")
+        (let* ((cin (cadr xs)) (cout (car ws)) (wcin (cadr ws))
+               (s (car tl)) (u (cadr tl)) (v (at tl 2)) (z (at tl 3))
+               (rules (if (fx= n 3)
+                        (let ((lp (fx+ (at xs 2) (fx* 2 u))))
+                          (and (fx>= s 1) (fx>= u 0) (fx>= v 1) (fx= (fx* wcin v) cin) (fx= (fxmod cout v) 0)
+                               (fx>= lp (at xs 2)) (fx>= lp (at ws 2))
+                               (or (fx= v 1) (and (fx= v cin) (fx= cout cin) (fx= s 1)))))
+                        (let ((hp (fx+ (at xs 2) (fx* 2 v))) (wp (fx+ (at xs 3) (fx* 2 z))))
+                          (and (fx>= s 1) (fx>= u 1) (fx>= v 0) (fx>= z 0) (fx= wcin cin)
+                               (fx>= hp (at xs 2)) (fx>= wp (at xs 3)) (fx>= hp (at ws 2)) (fx>= wp (at ws 3))
+                               (or (and (fx= s 1) (fx= u 1)) (and (fx= v 0) (fx= z 0) (fx= s (at ws 2)) (fx= u (at ws 3)))))))))
+          (if rules t (error "deferred op: invalid attrs or inputs"))))))
+
+  ;; Node-level pure evaluator for ops/t-istft nodes, called directly by ml.ops.
+  (def eval-istft-f64-node ((vecs any) (attrs any) (_dt sym)) -> any
+    (if (not (deferred-attrs-p attrs t)) (error "istft-f64: malformed attrs")
+      (eval-istft-f64-pv (car vecs) (cadr vecs) (at vecs 2) (car attrs) (cadr attrs) (at attrs 2) (at attrs 3))))
+
+  ;; Node-level pure evaluator for ops/t-conv-transpose2d nodes, called directly by ml.ops.
   (def eval-conv-transpose2d-node ((vecs any) (attrs any) (dt sym)) -> any
+    (if (not (deferred-attrs-p attrs nil)) (error "conv-transpose2d: malformed attrs") nil)
     (let* ((has-b (not (null (cdr (cdr vecs)))))
            (bpv (if has-b (car (cdr (cdr vecs))) (p1k-empty-pv ""))))
       (eval-conv-transpose2d-pv (car vecs) (car (cdr vecs)) bpv has-b
@@ -759,6 +806,10 @@
          (mm-drv-f64 apv bpv b bsz j0 (fx+ i 1) m k n mk kn mn a1 d1)))
       (t (mm-drv-f64 apv bpv b bsz (fx+ j0 256) 0 m k n mk kn mn acc dst))))
 
+  ;; Keep the padded stride unless padding alone would exceed the packed-vector limit.
+  (def- mm-panel-stride ((tc i64) (k i64)) -> i64
+    (if (and (fx= (fxand tc 15) 0) (fx<= (fx* k (fx+ tc 8)) 33554432)) (fx+ tc 8) tc))
+
   ;; Unified N-paneled (bn=256) 4-row x 2-K f32 matmul/BMM driver (widens only 1 N-panel of B at a time; zero A copy!).
   (def- mm-drv-f32 ((apv f32-vec) (bpv f32-vec) (b i64) (bsz i64) (j0 i64) (i i64) (packed i64)
                     (m i64) (k i64) (n i64) (mk i64) (kn i64) (mn i64)
@@ -768,12 +819,12 @@
       ((fx>= j0 n) (mm-drv-f32 apv bpv (fx+ b 1) bsz 0 0 0 m k n mk kn mn bpan acc dst))
       ((fx= packed 0)
        (let* ((rem (fx- n j0)) (tc (if (fx> rem 256) 256 rem))
-              (ld (if (fx= (fxand tc 15) 0) (fx+ tc 8) tc))
+              (ld (mm-panel-stride tc k))
               ((bp1 !f64-vec) (mm-pack-b-f32 bpv (fx* b kn) j0 0 0 k n tc ld bpan)))
          (mm-drv-f32 apv bpv b bsz j0 0 1 m k n mk kn mn bp1 acc dst)))
       ((fx<= (fx+ i 4) m)
        (let* ((rem (fx- n j0)) (tc (if (fx> rem 256) 256 rem))
-              (ld (if (fx= (fxand tc 15) 0) (fx+ tc 8) tc))
+              (ld (mm-panel-stride tc k))
               (ab (fx+ (fx* b mk) (fx* i k)))
               (c0 (fx+ (fx* b mn) (fx+ (fx* i n) j0)))
               ((a1 !f64-vec) (mm-k4-f32 apv bpan ab k 0 0 k ld tc (mm-zero4 acc tc)))
@@ -784,7 +835,7 @@
          (mm-drv-f32 apv bpv b bsz j0 (fx+ i 4) 1 m k n mk kn mn bpan a1 d1)))
       ((fx< i m)
        (let* ((rem (fx- n j0)) (tc (if (fx> rem 256) 256 rem))
-              (ld (if (fx= (fxand tc 15) 0) (fx+ tc 8) tc))
+              (ld (mm-panel-stride tc k))
               (ab (fx+ (fx* b mk) (fx* i k)))
               (c0 (fx+ (fx* b mn) (fx+ (fx* i n) j0)))
               ((a1 !f64-vec) (mm-k1-f32 apv bpan ab 0 0 k ld tc (mm-zero-acc acc 0 tc)))
@@ -792,35 +843,25 @@
          (mm-drv-f32 apv bpv b bsz j0 (fx+ i 1) 1 m k n mk kn mn bpan a1 d1)))
       (t (mm-drv-f32 apv bpv b bsz (fx+ j0 256) 0 0 m k n mk kn mn bpan acc dst))))
 
-  ;; DCE-friendly 4-row x 2-K 2D f32/f64 matmul callback attached by ml.ops/t-matmul (0 Wasm32 bytes when unused).
-  (def eval-matmul-r4-cb ((pvs (list any)) (args (list any))) -> any
-    (let* ((dt (car args)) (m (cadr args)) (k (at args 2)) (n (at args 3))
-           (tc0 (if (fx< n 256) n 256))
-           (ld0 (if (fx= (fxand tc0 15) 0) (fx+ tc0 8) tc0)))
-      (if (eq dt 'f32)
-        (mm-drv-f32 (p1k-to-f32v (car pvs)) (p1k-to-f32v (cadr pvs)) 0 1 0 0 0 m k n (fx* m k) (fx* k n) (fx* m n)
-                    (f64-vec-make (fx* k ld0) 0.0) (f64-vec-make 1024 0.0) (f32-vec-make (fx* m n) 0.0))
-        (mm-drv-f64 (mm-to-f64v (car pvs)) (mm-to-f64v (cadr pvs)) 0 1 0 0 m k n (fx* m k) (fx* k n) (fx* m n)
-                    (f64-vec-make 1024 0.0) (f64-vec-make (fx* m n) 0.0)))))
-
-  ;; DCE-friendly 4-row x 2-K 3D f32/f64 BMM callback attached by ml.ops/t-bmm (0 Wasm32 bytes when unused).
-  (def eval-bmm-cb ((pvs (list any)) (args (list any))) -> any
-    (let* ((dt (car args)) (bsz (cadr args)) (m (at args 2)) (k (at args 3)) (n (at args 4))
-           (tc0 (if (fx< n 256) n 256))
-           (ld0 (if (fx= (fxand tc0 15) 0) (fx+ tc0 8) tc0)))
+  ;; Both validated matrix hints use the same four-row drivers; rank two has a single batch.
+  (def- eval-mm ((pvs (list any)) (dt sym) (bsz i64) (dims (list i64))) -> any
+    (let* ((m (car dims)) (k (cadr dims)) (n (at dims 2))
+           (ld0 (mm-panel-stride (fxmin n 256) k)))
       (if (eq dt 'f32)
         (mm-drv-f32 (p1k-to-f32v (car pvs)) (p1k-to-f32v (cadr pvs)) 0 bsz 0 0 0 m k n (fx* m k) (fx* k n) (fx* m n)
                     (f64-vec-make (fx* k ld0) 0.0) (f64-vec-make 1024 0.0) (f32-vec-make (fx* bsz (fx* m n)) 0.0))
         (mm-drv-f64 (mm-to-f64v (car pvs)) (mm-to-f64v (cadr pvs)) 0 bsz 0 0 m k n (fx* m k) (fx* k n) (fx* m n)
                     (f64-vec-make 1024 0.0) (f64-vec-make (fx* bsz (fx* m n)) 0.0)))))
 
-  ;; Converts any pure-buf to flat f32-vec (zero copy when already f32-vec).
+  ;; Narrow a packed f64 input directly into the target vector.
   (def- p1k-f64v->f32v ((src f64-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst (p1k-f64v->f32v src (fx+ i 1) n (f32-vec-set dst i (f64-vec-ref src i)))))
 
+  ;; Pack materialized view elements in logical order.
   (def- p1k-pvec->f32v ((src any) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst (p1k-pvec->f32v src (fx+ i 1) n (f32-vec-set dst i (to-f64 (pvec-ref src i))))))
 
+  ;; Reuse packed f32 buffers without a copy.
   (def- p1k-to-f32v ((buf any)) -> f32-vec
     (cond
       ((f32-vecp buf) buf)
@@ -835,14 +876,17 @@
   (def- p1k-f32v-copy ((src f32-vec) (so i64) (do i64) (j i64) (d i64) (dst !f32-vec)) -> !f32-vec
     (if (fx>= j d) dst (p1k-f32v-copy src so do (fx+ j 1) d (f32-vec-set dst (fx+ do j) (f32-vec-ref src (fx+ so j))))))
 
+  ;; Copy one packed f64 row without boxing.
   (def- p1k-f64v-copy ((src f64-vec) (so i64) (do i64) (j i64) (d i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= j d) dst (p1k-f64v-copy src so do (fx+ j 1) d (f64-vec-set dst (fx+ do j) (f64-vec-ref src (fx+ so j))))))
 
+  ;; Accumulate a scattered row with one f32 rounding per update.
   (def- p1k-f32v-add ((src f32-vec) (so i64) (do i64) (j i64) (d i64) (dst !f32-vec)) -> !f32-vec
     (if (fx>= j d) dst
       (let ((di (fx+ do j)))
         (p1k-f32v-add src so do (fx+ j 1) d (f32-vec-set dst di (f64+ (f32-vec-ref dst di) (f32-vec-ref src (fx+ so j))))))))
 
+  ;; Accumulate one row in input order for duplicate indices.
   (def- p1k-f64v-add ((src f64-vec) (so i64) (do i64) (j i64) (d i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= j d) dst
       (let ((di (fx+ do j)))
@@ -870,6 +914,7 @@
   (def- p1k-pv-copy-f32 ((tbl any) (so i64) (do i64) (j i64) (d i64) (dst !f32-vec)) -> !f32-vec
     (if (fx>= j d) dst (p1k-pv-copy-f32 tbl so do (fx+ j 1) d (f32-vec-set dst (fx+ do j) (to-f64 (pvec-ref tbl (fx+ so j)))))))
 
+  ;; Pack only the selected row from a persistent table.
   (def- p1k-pv-copy-f64 ((tbl any) (so i64) (do i64) (j i64) (d i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= j d) dst (p1k-pv-copy-f64 tbl so do (fx+ j 1) d (f64-vec-set dst (fx+ do j) (to-f64 (pvec-ref tbl (fx+ so j)))))))
 
@@ -891,8 +936,8 @@
           (gather-pv-f64-loop tbl idx-pv v-rows row-len (fx+ i 1) n-idx
                               (p1k-pv-copy-f64 tbl (fx* r row-len) (fx* i row-len) 0 row-len dst))))))
 
-  ;; DCE-friendly flat gather callback attached by ml.ops/t-embedding for f32/f64 tables.
-  (def eval-gather-cb ((pvs (list any)) (args (list any))) -> any
+  ;; Flat gather kernel that the ml.ops evaluators select from a hint on f32/f64 tables.
+  (def- eval-gather-flat ((pvs (list any)) (args (list any))) -> any
     (let* ((tpv (car pvs)) (ipv (cadr pvs)) (dt (car args))
            (v-rows (cadr args)) (row-len (at args 2)) (n-idx (at args 3)) (out-n (fx* n-idx row-len)))
       (cond
@@ -919,8 +964,8 @@
           (scatter-f64v-loop idx-pv src rows cols (fx+ i 1) n
                              (p1k-f64v-add src (fx* i cols) (fx* r cols) 0 cols dst))))))
 
-  ;; DCE-friendly flat scatter-add callback attached by ml.ops/t-scatter-add for f32/f64 tensors.
-  (def eval-scatter-add-cb ((pvs (list any)) (args (list any))) -> any
+  ;; Flat scatter-add kernel that the ml.ops evaluators select from a hint on f32/f64 tensors.
+  (def- eval-scatter-add-flat ((pvs (list any)) (args (list any))) -> any
     (let* ((ipv (car pvs)) (spv (cadr pvs)) (dt (car args))
            (rows (cadr args)) (cols (at args 2)) (n (at args 3)) (out-n (fx* rows cols)))
       (if (eq dt 'f32)
@@ -931,6 +976,7 @@
   (def- pvs->f32vs ((pvs (list any)) (acc (list f32-vec))) -> (list f32-vec)
     (if (null pvs) (reverse acc) (pvs->f32vs (cdr pvs) (cons (p1k-to-f32v (car pvs)) acc))))
 
+  ;; Prepare packed f64 concat operands once, preserving their order.
   (def- pvs->f64vs ((pvs (list any)) (acc (list f64-vec))) -> (list f64-vec)
     (if (null pvs) (reverse acc) (pvs->f64vs (cdr pvs) (cons (mm-to-f64v (car pvs)) acc))))
 
@@ -962,8 +1008,8 @@
       (concat-f64-outer vs lens (fx+ o 1) outer inner row-stride
                         (concat-f64-ins vs lens o inner (fx* o row-stride) dst))))
 
-  ;; DCE-friendly flat concat callback attached by ml.ops/t-concat for f32/f64 tensors.
-  (def eval-concat-cb ((pvs (list any)) (args (list any))) -> any
+  ;; Flat concat kernel that the ml.ops evaluators select from a hint on f32/f64 tensors.
+  (def- eval-concat-flat ((pvs (list any)) (args (list any))) -> any
     (let* ((dt (car args)) (outer (cadr args)) (inner (at args 2))
            (lens (at args 3)) (out-n (at args 4))
            (row-stride (if (fx> outer 0) (fx/ out-n outer) 0)))
@@ -1003,8 +1049,8 @@
       (let ((v (if (pvec-bool-nz-p (pvec-ref cpv i)) (f64-vec-ref xv i) (f64-vec-ref yv i))))
         (where-f64v-loop cpv xv yv (fx+ i 1) n (f64-vec-set dst i v)))))
 
-  ;; DCE-friendly flat SIMD where callback attached by ml.ops/t-where for f32/f64 tensors.
-  (def eval-where-cb ((pvs (list any)) (args (list any))) -> any
+  ;; Flat SIMD where kernel that the ml.ops evaluators select from a hint on f32/f64 tensors.
+  (def- eval-where-flat ((pvs (list any)) (args (list any))) -> any
     (let ((cpv (car pvs)) (xpv (cadr pvs)) (ypv (at pvs 2)) (dt (car args)) (n (cadr args)))
       (if (eq dt 'f32)
         (let ((xv (p1k-to-f32v xpv)) (yv (p1k-to-f32v ypv)))
@@ -1021,16 +1067,21 @@
   ;; 8-wide AVX2 f32 comparison kernels writing packed 0.0/1.0 into !f32-vec (exact IEEE-754 NaN semantics).
   (def- cmp-f32-eq ((a f32-vec) (b f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
     (if (fx>= i n) d (cmp-f32-eq a b (fx+ i 1) n (f32-vec-set d i (if (f64= (f32-vec-ref a i) (f32-vec-ref b i)) 1.0 0.0)))))
+  ;; Negate equality so unordered pairs count as unequal.
   (def- cmp-f32-ne ((a f32-vec) (b f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
     (if (fx>= i n) d (cmp-f32-ne a b (fx+ i 1) n (f32-vec-set d i (if (f64= (f32-vec-ref a i) (f32-vec-ref b i)) 0.0 1.0)))))
+  ;; Pack ordered less-than results into the mask.
   (def- cmp-f32-lt ((a f32-vec) (b f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
     (if (fx>= i n) d (cmp-f32-lt a b (fx+ i 1) n (f32-vec-set d i (if (f64< (f32-vec-ref a i) (f32-vec-ref b i)) 1.0 0.0)))))
+  ;; Test less or equal explicitly to exclude NaNs.
   (def- cmp-f32-le ((a f32-vec) (b f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
     (if (fx>= i n) d
       (let ((x (f32-vec-ref a i)) (y (f32-vec-ref b i)))
         (cmp-f32-le a b (fx+ i 1) n (f32-vec-set d i (if (or (f64< x y) (f64= x y)) 1.0 0.0))))))
+  ;; Write one for greater lanes and zero for unordered lanes.
   (def- cmp-f32-gt ((a f32-vec) (b f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
     (if (fx>= i n) d (cmp-f32-gt a b (fx+ i 1) n (f32-vec-set d i (if (f64> (f32-vec-ref a i) (f32-vec-ref b i)) 1.0 0.0)))))
+  ;; Combine greater and equal without inverting an unordered predicate.
   (def- cmp-f32-ge ((a f32-vec) (b f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
     (if (fx>= i n) d
       (let ((x (f32-vec-ref a i)) (y (f32-vec-ref b i)))
@@ -1039,49 +1090,61 @@
   ;; 4-wide AVX2 f64 comparison kernels writing packed 0.0/1.0 into !f64-vec (exact IEEE-754 NaN semantics).
   (def- cmp-f64-eq ((a f64-vec) (b f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
     (if (fx>= i n) d (cmp-f64-eq a b (fx+ i 1) n (f64-vec-set d i (if (f64= (f64-vec-ref a i) (f64-vec-ref b i)) 1.0 0.0)))))
+  ;; Include unordered pairs in the packed inequality mask.
   (def- cmp-f64-ne ((a f64-vec) (b f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
     (if (fx>= i n) d (cmp-f64-ne a b (fx+ i 1) n (f64-vec-set d i (if (f64= (f64-vec-ref a i) (f64-vec-ref b i)) 0.0 1.0)))))
+  ;; Compare f64 lanes without narrowing for the bool result.
   (def- cmp-f64-lt ((a f64-vec) (b f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
     (if (fx>= i n) d (cmp-f64-lt a b (fx+ i 1) n (f64-vec-set d i (if (f64< (f64-vec-ref a i) (f64-vec-ref b i)) 1.0 0.0)))))
+  ;; Include equal signed zeros but not NaNs in the mask.
   (def- cmp-f64-le ((a f64-vec) (b f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
     (if (fx>= i n) d
       (let ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)))
         (cmp-f64-le a b (fx+ i 1) n (f64-vec-set d i (if (or (f64< x y) (f64= x y)) 1.0 0.0))))))
+  ;; Pack strict greater-than results at input precision.
   (def- cmp-f64-gt ((a f64-vec) (b f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
     (if (fx>= i n) d (cmp-f64-gt a b (fx+ i 1) n (f64-vec-set d i (if (f64> (f64-vec-ref a i) (f64-vec-ref b i)) 1.0 0.0)))))
+  ;; Keep unordered lanes false for greater-or-equal.
   (def- cmp-f64-ge ((a f64-vec) (b f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
     (if (fx>= i n) d
       (let ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)))
         (cmp-f64-ge a b (fx+ i 1) n (f64-vec-set d i (if (or (f64> x y) (f64= x y)) 1.0 0.0))))))
 
-  ;; DCE-friendly flat SIMD comparison callback attached by ml.ops for same-shape f32/f64 comparisons.
-  (def eval-cmp-cb ((pvs (list any)) (args (list any))) -> any
+  ;; Flat SIMD comparison kernel that the ml.ops evaluators select from a cmp hint.
+  (def- eval-cmp-flat ((pvs (list any)) (args (list any))) -> any
     (let ((op (car args)) (dt (cadr args)) (n (at args 2)))
       (if (eq dt 'f32)
         (let ((a (p1k-to-f32v (car pvs))) (b (p1k-to-f32v (cadr pvs))))
           (case op
             (eq (cmp-f32-eq a b 0 n (f32-vec-make n 0.0))) (ne (cmp-f32-ne a b 0 n (f32-vec-make n 0.0)))
             (lt (cmp-f32-lt a b 0 n (f32-vec-make n 0.0))) (le (cmp-f32-le a b 0 n (f32-vec-make n 0.0)))
-            (gt (cmp-f32-gt a b 0 n (f32-vec-make n 0.0))) (else (cmp-f32-ge a b 0 n (f32-vec-make n 0.0)))))
+            (gt (cmp-f32-gt a b 0 n (f32-vec-make n 0.0))) (ge (cmp-f32-ge a b 0 n (f32-vec-make n 0.0)))
+            (else (error "ml-eval-pure: invalid flat hint"))))
         (let ((a (mm-to-f64v (car pvs))) (b (mm-to-f64v (cadr pvs))))
           (case op
             (eq (cmp-f64-eq a b 0 n (f64-vec-make n 0.0))) (ne (cmp-f64-ne a b 0 n (f64-vec-make n 0.0)))
             (lt (cmp-f64-lt a b 0 n (f64-vec-make n 0.0))) (le (cmp-f64-le a b 0 n (f64-vec-make n 0.0)))
-            (gt (cmp-f64-gt a b 0 n (f64-vec-make n 0.0))) (else (cmp-f64-ge a b 0 n (f64-vec-make n 0.0))))))))
+            (gt (cmp-f64-gt a b 0 n (f64-vec-make n 0.0))) (ge (cmp-f64-ge a b 0 n (f64-vec-make n 0.0)))
+            (else (error "ml-eval-pure: invalid flat hint")))))))
 
   ;; Fused single-pass 8-wide AVX2 where(cmp(a, b), x, y) kernels over f32-vec (zero intermediate mask allocation).
   (def- wcmp-f32-eq ((a f32-vec) (b f32-vec) (x f32-vec) (y f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
     (if (fx>= i n) d (wcmp-f32-eq a b x y (fx+ i 1) n (f32-vec-set d i (if (f64= (f32-vec-ref a i) (f32-vec-ref b i)) (f32-vec-ref x i) (f32-vec-ref y i))))))
+  ;; Select the true branch for unequal or unordered lanes.
   (def- wcmp-f32-ne ((a f32-vec) (b f32-vec) (x f32-vec) (y f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
     (if (fx>= i n) d (wcmp-f32-ne a b x y (fx+ i 1) n (f32-vec-set d i (if (f64= (f32-vec-ref a i) (f32-vec-ref b i)) (f32-vec-ref y i) (f32-vec-ref x i))))))
+  ;; Select on ordered less-than without a temporary mask.
   (def- wcmp-f32-lt ((a f32-vec) (b f32-vec) (x f32-vec) (y f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
     (if (fx>= i n) d (wcmp-f32-lt a b x y (fx+ i 1) n (f32-vec-set d i (if (f64< (f32-vec-ref a i) (f32-vec-ref b i)) (f32-vec-ref x i) (f32-vec-ref y i))))))
+  ;; Fuse ordered less-or-equal with packed selection.
   (def- wcmp-f32-le ((a f32-vec) (b f32-vec) (x f32-vec) (y f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
     (if (fx>= i n) d
       (let ((av (f32-vec-ref a i)) (bv (f32-vec-ref b i)))
         (wcmp-f32-le a b x y (fx+ i 1) n (f32-vec-set d i (if (or (f64< av bv) (f64= av bv)) (f32-vec-ref x i) (f32-vec-ref y i)))))))
+  ;; Select the false branch on ties and unordered inputs.
   (def- wcmp-f32-gt ((a f32-vec) (b f32-vec) (x f32-vec) (y f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
     (if (fx>= i n) d (wcmp-f32-gt a b x y (fx+ i 1) n (f32-vec-set d i (if (f64> (f32-vec-ref a i) (f32-vec-ref b i)) (f32-vec-ref x i) (f32-vec-ref y i))))))
+  ;; Select on greater or equal while excluding NaNs.
   (def- wcmp-f32-ge ((a f32-vec) (b f32-vec) (x f32-vec) (y f32-vec) (i i64) (n i64) (d !f32-vec)) -> f32-vec
     (if (fx>= i n) d
       (let ((av (f32-vec-ref a i)) (bv (f32-vec-ref b i)))
@@ -1090,23 +1153,28 @@
   ;; Fused single-pass 4-wide AVX2 where(cmp(a, b), x, y) kernels over f64-vec (zero intermediate mask allocation).
   (def- wcmp-f64-eq ((a f64-vec) (b f64-vec) (x f64-vec) (y f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
     (if (fx>= i n) d (wcmp-f64-eq a b x y (fx+ i 1) n (f64-vec-set d i (if (f64= (f64-vec-ref a i) (f64-vec-ref b i)) (f64-vec-ref x i) (f64-vec-ref y i))))))
+  ;; Invert equality for IEEE inequality, including NaNs.
   (def- wcmp-f64-ne ((a f64-vec) (b f64-vec) (x f64-vec) (y f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
     (if (fx>= i n) d (wcmp-f64-ne a b x y (fx+ i 1) n (f64-vec-set d i (if (f64= (f64-vec-ref a i) (f64-vec-ref b i)) (f64-vec-ref y i) (f64-vec-ref x i))))))
+  ;; Fuse strict less-than with f64 branch loads.
   (def- wcmp-f64-lt ((a f64-vec) (b f64-vec) (x f64-vec) (y f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
     (if (fx>= i n) d (wcmp-f64-lt a b x y (fx+ i 1) n (f64-vec-set d i (if (f64< (f64-vec-ref a i) (f64-vec-ref b i)) (f64-vec-ref x i) (f64-vec-ref y i))))))
+  ;; Use ordered predicates so NaNs select the false branch.
   (def- wcmp-f64-le ((a f64-vec) (b f64-vec) (x f64-vec) (y f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
     (if (fx>= i n) d
       (let ((av (f64-vec-ref a i)) (bv (f64-vec-ref b i)))
         (wcmp-f64-le a b x y (fx+ i 1) n (f64-vec-set d i (if (or (f64< av bv) (f64= av bv)) (f64-vec-ref x i) (f64-vec-ref y i)))))))
+  ;; Select packed values directly on a strict greater-than test.
   (def- wcmp-f64-gt ((a f64-vec) (b f64-vec) (x f64-vec) (y f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
     (if (fx>= i n) d (wcmp-f64-gt a b x y (fx+ i 1) n (f64-vec-set d i (if (f64> (f64-vec-ref a i) (f64-vec-ref b i)) (f64-vec-ref x i) (f64-vec-ref y i))))))
+  ;; Include ties without treating unordered values as greater.
   (def- wcmp-f64-ge ((a f64-vec) (b f64-vec) (x f64-vec) (y f64-vec) (i i64) (n i64) (d !f64-vec)) -> f64-vec
     (if (fx>= i n) d
       (let ((av (f64-vec-ref a i)) (bv (f64-vec-ref b i)))
         (wcmp-f64-ge a b x y (fx+ i 1) n (f64-vec-set d i (if (or (f64> av bv) (f64= av bv)) (f64-vec-ref x i) (f64-vec-ref y i)))))))
 
-  ;; DCE-friendly fused where(cmp(a, b), x, y) callback attached by ml.ops/t-where.
-  (def eval-where-cmp-cb ((pvs (list any)) (args (list any))) -> any
+  ;; Fused where(cmp(a, b), x, y) kernel that the ml.ops evaluators select from a where-cmp hint.
+  (def- eval-where-cmp-flat ((pvs (list any)) (args (list any))) -> any
     (let ((op (car args)) (dt (cadr args)) (n (at args 2)))
       (if (eq dt 'f32)
         (let ((a (p1k-to-f32v (car pvs))) (b (p1k-to-f32v (cadr pvs)))
@@ -1114,10 +1182,208 @@
           (case op
             (eq (wcmp-f32-eq a b x y 0 n (f32-vec-make n 0.0))) (ne (wcmp-f32-ne a b x y 0 n (f32-vec-make n 0.0)))
             (lt (wcmp-f32-lt a b x y 0 n (f32-vec-make n 0.0))) (le (wcmp-f32-le a b x y 0 n (f32-vec-make n 0.0)))
-            (gt (wcmp-f32-gt a b x y 0 n (f32-vec-make n 0.0))) (else (wcmp-f32-ge a b x y 0 n (f32-vec-make n 0.0)))))
+            (gt (wcmp-f32-gt a b x y 0 n (f32-vec-make n 0.0))) (ge (wcmp-f32-ge a b x y 0 n (f32-vec-make n 0.0)))
+            (else (error "ml-eval-pure: invalid flat hint"))))
         (let ((a (mm-to-f64v (car pvs))) (b (mm-to-f64v (cadr pvs)))
               (x (mm-to-f64v (at pvs 2))) (y (mm-to-f64v (at pvs 3))))
           (case op
             (eq (wcmp-f64-eq a b x y 0 n (f64-vec-make n 0.0))) (ne (wcmp-f64-ne a b x y 0 n (f64-vec-make n 0.0)))
             (lt (wcmp-f64-lt a b x y 0 n (f64-vec-make n 0.0))) (le (wcmp-f64-le a b x y 0 n (f64-vec-make n 0.0)))
-            (gt (wcmp-f64-gt a b x y 0 n (f64-vec-make n 0.0))) (else (wcmp-f64-ge a b x y 0 n (f64-vec-make n 0.0)))))))))
+            (gt (wcmp-f64-gt a b x y 0 n (f64-vec-make n 0.0))) (ge (wcmp-f64-ge a b x y 0 n (f64-vec-make n 0.0)))
+            (else (error "ml-eval-pure: invalid flat hint")))))))
+
+  ;; 4-row parallel AVX2 lv3 widened f64 sum over 4 consecutive f32-vec rows (0 ULP diff vs sequential f64+).
+  (def- sum4-f32v-lv3 ((xv f32-vec) (j i64) (end i64) (d i64) (d2 i64) (d3 i64)
+                       (s0 f64) (s1 f64) (s2 f64) (s3 f64) (dst !f32-vec) (oi i64)) -> !f32-vec
+    (if (fx>= j end)
+      (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set dst oi s0) (fx+ oi 1) s1) (fx+ oi 2) s2) (fx+ oi 3) s3)
+      (sum4-f32v-lv3 xv (fx+ j 1) end d d2 d3
+                     (f64+ s0 (f32-vec-ref xv j)) (f64+ s1 (f32-vec-ref xv (fx+ j d)))
+                     (f64+ s2 (f32-vec-ref xv (fx+ j d2))) (f64+ s3 (f32-vec-ref xv (fx+ j d3)))
+                     dst oi)))
+
+  ;; 1-row sequential f64 sum over f32-vec row xv[j..end).
+  (def- sum1-f32v ((xv f32-vec) (j i64) (end i64) (acc f64)) -> f64
+    (if (fx>= j end) acc (sum1-f32v xv (fx+ j 1) end (f64+ acc (f32-vec-ref xv j)))))
+
+  ;; Last-axis (inner == 1) sum over f32-vec [outer, alen] using 4-row lv3 AVX2.
+  (def- sum-last-f32v ((xv f32-vec) (o i64) (outer i64) (alen i64) (dst !f32-vec)) -> f32-vec
+    (cond
+      ((fx<= (fx+ o 4) outer)
+       (let ((b (fx* o alen)))
+         (sum-last-f32v xv (fx+ o 4) outer alen
+                        (sum4-f32v-lv3 xv b (fx+ b alen) alen (fxshl alen 1) (fx* alen 3) 0.0 0.0 0.0 0.0 dst o))))
+      ((fx< o outer)
+       (let ((b (fx* o alen)))
+         (sum-last-f32v xv (fx+ o 1) outer alen (f32-vec-set dst o (sum1-f32v xv b (fx+ b alen) 0.0)))))
+      (t dst)))
+
+  ;; 4-row parallel AVX2 lv3 f64 sum over 4 consecutive f64-vec rows (0 ULP diff).
+  (def- sum4-f64v-lv3 ((xv f64-vec) (j i64) (end i64) (d i64) (d2 i64) (d3 i64)
+                       (s0 f64) (s1 f64) (s2 f64) (s3 f64) (dst !f64-vec) (oi i64)) -> !f64-vec
+    (if (fx>= j end)
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst oi s0) (fx+ oi 1) s1) (fx+ oi 2) s2) (fx+ oi 3) s3)
+      (sum4-f64v-lv3 xv (fx+ j 1) end d d2 d3
+                     (f64+ s0 (f64-vec-ref xv j)) (f64+ s1 (f64-vec-ref xv (fx+ j d)))
+                     (f64+ s2 (f64-vec-ref xv (fx+ j d2))) (f64+ s3 (f64-vec-ref xv (fx+ j d3)))
+                     dst oi)))
+
+  ;; 1-row sequential f64 sum over f64-vec row xv[j..end).
+  (def- sum1-f64v ((xv f64-vec) (j i64) (end i64) (acc f64)) -> f64
+    (if (fx>= j end) acc (sum1-f64v xv (fx+ j 1) end (f64+ acc (f64-vec-ref xv j)))))
+
+  ;; Last-axis (inner == 1) sum over f64-vec [outer, alen] using 4-row lv3 AVX2.
+  (def- sum-last-f64v ((xv f64-vec) (o i64) (outer i64) (alen i64) (dst !f64-vec)) -> f64-vec
+    (cond
+      ((fx<= (fx+ o 4) outer)
+       (let ((b (fx* o alen)))
+         (sum-last-f64v xv (fx+ o 4) outer alen
+                        (sum4-f64v-lv3 xv b (fx+ b alen) alen (fxshl alen 1) (fx* alen 3) 0.0 0.0 0.0 0.0 dst o))))
+      ((fx< o outer)
+       (let ((b (fx* o alen)))
+         (sum-last-f64v xv (fx+ o 1) outer alen (f64-vec-set dst o (sum1-f64v xv b (fx+ b alen) 0.0)))))
+      (t dst)))
+
+  ;; Non-last-axis f64 sum: dst[db+c] += xv[sb+c] (8-wide AVX-512 / 4-wide AVX2).
+  (def- sum-inner-add-f64 ((xv f64-vec) (sb i64) (db i64) (c i64) (inner i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= c inner) dst
+      (let ((di (fx+ db c)))
+        (sum-inner-add-f64 xv sb db (fx+ c 1) inner (f64-vec-set dst di (f64+ (f64-vec-ref dst di) (f64-vec-ref xv (fx+ sb c))))))))
+
+  ;; Non-last-axis f64 reduction over j in [0..alen) for outer slice o.
+  (def- sum-inner-f64-slices ((xv f64-vec) (o i64) (outer i64) (j i64) (alen i64) (inner i64) (dst !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= o outer) dst)
+      ((fx>= j alen) (sum-inner-f64-slices xv (fx+ o 1) outer 0 alen inner dst))
+      (t (sum-inner-f64-slices xv o outer (fx+ j 1) alen inner
+                               (sum-inner-add-f64 xv (fx* (fx+ (fx* o alen) j) inner) (fx* o inner) 0 inner dst)))))
+
+  ;; Non-last-axis f32 sum into f64 accumulator: acc[c] += xv[sb+c].
+  (def- sum-inner-add-f32 ((xv f32-vec) (sb i64) (c i64) (inner i64) (acc !f64-vec)) -> !f64-vec
+    (if (fx>= c inner) acc
+      (sum-inner-add-f32 xv sb (fx+ c 1) inner (f64-vec-set acc c (f64+ (f64-vec-ref acc c) (f32-vec-ref xv (fx+ sb c)))))))
+
+  ;; Copies f64 acc[0..inner) into f32-vec dst[db..db+inner).
+  (def- copy-f64->f32 ((acc &f64-vec) (db i64) (c i64) (inner i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= c inner) dst
+      (copy-f64->f32 acc db (fx+ c 1) inner (f32-vec-set dst (fx+ db c) (f64-vec-ref acc c)))))
+
+  ;; Zeroes !f64-vec acc[c..inner).
+  (def- zero-f64-acc ((acc !f64-vec) (c i64) (inner i64)) -> !f64-vec
+    (if (fx>= c inner) acc (zero-f64-acc (f64-vec-set acc c 0.0) (fx+ c 1) inner)))
+
+  ;; Non-last-axis f32 reduction over outer slices using exact f64 accumulation.
+  (def- sum-inner-f32-slices ((xv f32-vec) (o i64) (outer i64) (j i64) (alen i64) (inner i64)
+                              (acc !f64-vec) (dst !f32-vec)) -> f32-vec
+    (cond
+      ((fx>= o outer) dst)
+      ((fx>= j alen)
+       (let* (((d1 !f32-vec) (copy-f64->f32 acc (fx* o inner) 0 inner dst))
+              ((a1 !f64-vec) (if (fx< (fx+ o 1) outer) (zero-f64-acc acc 0 inner) acc)))
+         (sum-inner-f32-slices xv (fx+ o 1) outer 0 alen inner a1 d1)))
+      (t (sum-inner-f32-slices xv o outer (fx+ j 1) alen inner
+                               (sum-inner-add-f32 xv (fx* (fx+ (fx* o alen) j) inner) 0 inner acc) dst))))
+
+  ;; Flat sum kernel that the ml.ops evaluators select for f32/f64 tensors.
+  (def- eval-sum-flat ((pvs (list any)) (args (list any))) -> any
+    (let* ((pv (car pvs)) (dt (car args)) (outer (cadr args)) (alen (at args 2)) (inner (at args 3))
+           (out-n (fx* outer inner)))
+      (if (eq dt 'f32)
+        (cond
+          ((or (fx<= out-n 0) (fx<= alen 0)) (f32-vec-make out-n 0.0))
+          ((fx= inner 1) (sum-last-f32v (kern/pure-buf->f32-vec pv) 0 outer alen (f32-vec-make out-n 0.0)))
+          (t (sum-inner-f32-slices (kern/pure-buf->f32-vec pv) 0 outer 0 alen inner (f64-vec-make inner 0.0) (f32-vec-make out-n 0.0))))
+        (let ((v (if (f64-vecp pv) pv (kern/pvec->f64-vec pv))))
+          (cond
+            ((or (fx<= out-n 0) (fx<= alen 0)) (f64-vec-make out-n 0.0))
+            ((fx= inner 1) (sum-last-f64v v 0 outer alen (f64-vec-make out-n 0.0)))
+            (t (sum-inner-f64-slices v 0 outer 0 alen inner (f64-vec-make out-n 0.0))))))))
+
+  ;; Exact NaN-propagating last-axis reduce-max over f32-vec row xv[j..end), storing directly into dst[oi] (0 boxing).
+  (def- rmax1-f32v-set ((xv f32-vec) (j i64) (end i64) (acc f64) (dst !f32-vec) (oi i64)) -> !f32-vec
+    (if (fx>= j end) (f32-vec-set dst oi acc)
+      (rmax1-f32v-set xv (fx+ j 1) end (num/f64-max-nan acc (f32-vec-ref xv j)) dst oi)))
+
+  ;; Strided NaN-propagating reduce-max over f32-vec, storing directly into dst[oi] (0 boxing).
+  (def- rmax-strided-f32v-set ((xv f32-vec) (base i64) (step i64) (j i64) (alen i64) (acc f64)
+                               (dst !f32-vec) (oi i64)) -> !f32-vec
+    (if (fx>= j alen) (f32-vec-set dst oi acc)
+      (rmax-strided-f32v-set xv base step (fx+ j 1) alen (num/f64-max-nan acc (f32-vec-ref xv (fx+ base (fx* j step)))) dst oi)))
+
+  ;; Exact NaN-propagating reduce-max over f32-vec [outer, alen, inner].
+  (def- rmax-f32v-loop ((xv f32-vec) (o i64) (outer i64) (c i64) (inner i64) (alen i64) (dst !f32-vec)) -> f32-vec
+    (cond
+      ((fx>= o outer) dst)
+      ((fx>= c inner) (rmax-f32v-loop xv (fx+ o 1) outer 0 inner alen dst))
+      ((fx= inner 1)
+       (let ((b (fx* o alen)))
+         (rmax-f32v-loop xv (fx+ o 1) outer 0 1 alen (rmax1-f32v-set xv (fx+ b 1) (fx+ b alen) (f32-vec-ref xv b) dst o))))
+      (t
+       (let ((b (fx+ (fx* o (fx* alen inner)) c)))
+         (rmax-f32v-loop xv o outer (fx+ c 1) inner alen
+                         (rmax-strided-f32v-set xv b inner 1 alen (f32-vec-ref xv b) dst (fx+ (fx* o inner) c)))))))
+
+  ;; Strided NaN-propagating reduce-max over f64-vec, storing directly into dst[oi] (0 boxing).
+  (def- rmax-strided-f64v-set ((xv f64-vec) (base i64) (step i64) (j i64) (alen i64) (acc f64)
+                               (dst !f64-vec) (oi i64)) -> !f64-vec
+    (if (fx>= j alen) (f64-vec-set dst oi acc)
+      (rmax-strided-f64v-set xv base step (fx+ j 1) alen (num/f64-max-nan acc (f64-vec-ref xv (fx+ base (fx* j step)))) dst oi)))
+
+  ;; Exact NaN-propagating reduce-max over f64-vec [outer, alen, inner].
+  (def- rmax-f64v-loop ((xv f64-vec) (o i64) (outer i64) (c i64) (inner i64) (alen i64) (dst !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= o outer) dst)
+      ((fx>= c inner) (rmax-f64v-loop xv (fx+ o 1) outer 0 inner alen dst))
+      (t
+       (let ((b (fx+ (fx* o (fx* alen inner)) c)))
+         (rmax-f64v-loop xv o outer (fx+ c 1) inner alen
+                         (rmax-strided-f64v-set xv b inner 1 alen (f64-vec-ref xv b) dst (fx+ (fx* o inner) c)))))))
+
+  ;; Flat reduce-max kernel that the ml.ops evaluators select for f32/f64 tensors.
+  (def- eval-rmax-flat ((pvs (list any)) (args (list any))) -> any
+    (let* ((pv (car pvs))
+           (dt (car args))
+           (outer (cadr args))
+           (alen (at args 2))
+           (inner (at args 3))
+           (out-n (fx* outer inner)))
+      (cond
+        ((eq dt 'f32)
+         (if (fx<= out-n 0) (f32-vec-make 0 0.0)
+           (rmax-f32v-loop (kern/pure-buf->f32-vec pv) 0 outer 0 inner alen (f32-vec-make out-n 0.0))))
+        ((fx<= out-n 0) (f64-vec-make 0 0.0))
+        (t
+         (rmax-f64v-loop (if (f64-vecp pv) pv (kern/pvec->f64-vec pv)) 0 outer 0 inner alen (f64-vec-make out-n 0.0))))))
+
+  ;; Compare each actual contiguous buffer against the corresponding checked input descriptor.
+  (def- flat-bufs-p ((bufs any) (ts any)) -> bool
+    (if (null ts) (null bufs)
+      (and (pairp bufs) (kern/flat-buf-p (car bufs) (ten/tensor-dtype (car ts)))
+           (fx= (kern/pure-buf-len (car bufs)) (ten/tensor-numel (car ts)))
+           (flat-bufs-p (cdr bufs) (cdr ts)))))
+
+  ;; Share the primitive evaluator's schema and identity checks, then check the materialized
+  ;; buffers before entering a packed kernel. A memo hit only needs the first step.
+  (def eval-flat ((x ten/Tensor) (spec any) (ins any)) -> any
+    (ten/check-flat-hint x spec)
+    (let ((args (at spec 2)) (bufs (if (eq ins 'validate) nil (ten/ml-eval-bufs ins nil))))
+      (cond
+        ((eq ins 'validate) t)
+        ((not (flat-bufs-p bufs (cadr spec))) (error "ml-eval-pure: invalid flat buffer"))
+        (t
+         (case (car args)
+           (unary (kern/eval-unary-flat bufs (cdr args)))
+           (relu (kern/eval-relu-flat bufs (cdr args)))
+           (silu (kern/eval-silu-flat bufs (cdr args)))
+           (sum (eval-sum-flat bufs (cdr args)))
+           (reduce-max (eval-rmax-flat bufs (cdr args)))
+           (where (eval-where-flat bufs (cdr args)))
+           (cmp (eval-cmp-flat bufs (list (cadr args) (at args 2) (kern/pure-buf-len (car bufs)))))
+           (where-cmp (eval-where-cmp-flat bufs (list (cadr args) (at args 2) (kern/pure-buf-len (car bufs)))))
+           (matmul (eval-mm bufs (cadr args) 1 (cddr args)))
+           (bmm (eval-mm bufs (cadr args) (at args 2) (cdr (cddr args))))
+           (gather (eval-gather-flat bufs (cdr args)))
+           (scatter-add (eval-scatter-add-flat bufs (cdr args)))
+           (concat (eval-concat-flat bufs (cdr args)))
+           (else (error "ml-eval-pure: invalid flat hint")))))))
+)

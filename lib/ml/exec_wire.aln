@@ -11,6 +11,7 @@
   (import ml.bin_codec :as bc)
   (import ml.shape :as sh)
   (import ml.tensor :as ten)
+  (import ml.ops :as ops)
   (export to-f64 format-fill-scalar fmt-f64-hex cpu-fused-line cpu-fused-arg-kinds dtype-token-str
           list-take-i64 list-drop-i64 list-nth-i64 fmt-copy-strided unwrap-sh-res memo-chain-ref
           is-view-op-node-p cpu-ew-binary-p concat2-collect-items gather-strided-list download-result->list
@@ -482,7 +483,7 @@
       (let* ((dt (ten/tensor-dtype tn))
              (pv0 (fast-pure-pvec tn))
              (pv (if (or (eq dt 'f32) (eq dt 'f64) (eq dt 'i32) (eq dt 'i64)) pv0 nil))
-             (vals (if (null pv) (ten/tensor-to-list tn) nil))
+             (vals (if (null pv) (ops/tensor-to-list tn) nil))
              (n (if (null pv) (length vals) (ten/tensor-numel tn)))
              (rh
                (cond

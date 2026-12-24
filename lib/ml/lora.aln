@@ -166,7 +166,7 @@
   ;; Keeps runtime-backed weights deferred and realizes host weights when merging.
   (def- maybe-materialize-weight ((w ten/Tensor) (materialize-p bool) (has-rt bool)) -> ten/Tensor
     (if (and materialize-p (not has-rt) (not (ten/tensor-is-pure-p w)))
-      (ten/ml-eval-pure w)
+      (ops/ml-eval-pure w)
       w))
 
   ;; Materializes fused f32 W + scale * (A @ B) in one pass when inputs are pure/fill f32, else falls back.
@@ -195,7 +195,7 @@
          (ten/make-tensor (ten/tensor-id-lo combined) (ten/tensor-id-hi combined)
                           'f32 wsh (ten/tensor-strides combined) 0
                           (list 'pure-buf out-pv) (ten/tensor-node combined))))
-      (t (ten/ml-eval-pure combined))))
+      (t (ops/ml-eval-pure combined))))
 
   ;; Builds effective or materialized merged parameters from base-params and adapters using affine !map.
   (def- apply-or-merge-loop ((ks (list str)) (base-params (map str ten/Tensor))

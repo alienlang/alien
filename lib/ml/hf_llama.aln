@@ -170,9 +170,9 @@
          (cond
            ((not (or (eq dt 'i32) (eq dt 'i64)))
             (error "llama-generate: prompt tensor must have integer dtype"))
-           ((fx= r 1) (ten/tensor-to-list prompt-ids))
+           ((fx= r 1) (ops/tensor-to-list prompt-ids))
            ((and (fx= r 2) (fx= (_cu/nth-i64 (ten/tensor-shape prompt-ids) 0) 1))
-            (ten/tensor-to-list prompt-ids))
+            (ops/tensor-to-list prompt-ids))
            (t (error "llama-generate: prompt tensor must have shape (T,) or (1, T)")))))
       (t (error "llama-generate: prompt-ids must be a non-empty list of i64 or Tensor"))))
 
@@ -302,7 +302,7 @@
       acc
       (let* ((k (car ks))
              (w (get params k))
-             (w-out (if (ten/tensor-is-pure-p w) w (ten/ml-eval-pure w))))
+             (w-out (if (ten/tensor-is-pure-p w) w (ops/ml-eval-pure w))))
         (prepare-save-loop (cdr ks) params (put acc k w-out)))))
 
   ;; Saves Llama parameters to a canonical HuggingFace .safetensors file with architecture metadata.
@@ -796,7 +796,7 @@
   ;; Materializes all tensors in kv-cache purely via ml-eval-pure to bound lazy DAG depth.
   (def llama-kvcache-eval-pure ((kv-cache LlamaKvCache)) -> LlamaKvCache
     (let* ((flat (flatten-kv-layers (llamakvcache-layers kv-cache) nil))
-           (real-flat (if (null flat) nil (ten/ml-eval-pure flat))))
+           (real-flat (if (null flat) nil (ops/ml-eval-pure flat))))
       (make-llamakvcache (unflatten-kv-layers real-flat nil)
                          (llamakvcache-seq-len kv-cache)
                          (llamakvcache-max-seq kv-cache)
@@ -806,7 +806,7 @@
   (def- eval-logits-and-cache ((logits ten/Tensor) (cache LlamaKvCache))
     -> (pair ten/Tensor LlamaKvCache)
     (let* ((flat (flatten-kv-layers (llamakvcache-layers cache) nil))
-           (real-all (ten/ml-eval-pure (cons logits flat)))
+           (real-all (ops/ml-eval-pure (cons logits flat)))
            (real-logits (car real-all))
            (real-cache (make-llamakvcache (unflatten-kv-layers (cdr real-all) nil)
                                           (llamakvcache-seq-len cache)
@@ -838,7 +838,7 @@
         (t
          (let* ((tlen (_cu/nth-i64 sh 1))
                 (last-slice (ten/t-slice logits 1 (fx- tlen 1) tlen))
-                (vals (ten/tensor-to-list last-slice))
+                (vals (ops/tensor-to-list last-slice))
                 (first-v (car vals)))
            (if (num/f64-nan-p first-v)
              (error "llama-logits-argmax: NaN in logits")

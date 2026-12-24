@@ -31,7 +31,7 @@
 
 ;; Evaluates a lazy Tensor purely into a flat list.
 (def- pure-list ((x ten/Tensor)) -> (list any)
-  (ten/tensor-to-list (ten/ml-eval-pure x)))
+  (ops/tensor-to-list (ops/ml-eval-pure x)))
 
 ;; True when two flat f64 lists agree to a relative tolerance.
 (def- close-p ((a (list f64)) (b (list f64)) (tol f64)) -> bool

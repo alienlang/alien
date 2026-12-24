@@ -406,7 +406,7 @@
        (let ((r (materialize-f32-handle! sess x)))
          (if (ok-p r) (ok (cons (cdr r) t)) r)))
       (t
-       (let* ((realized (if (ten/tensor-is-pure-p x) x (ten/ml-eval-pure x)))
+       (let* ((realized (if (ten/tensor-is-pure-p x) x (ops/ml-eval-pure x)))
               (vals (ten/tensor-to-list realized))
               (fv (f32-vec-from-list vals))
               (r (rt/rt-upload-f32 sess fv)))
@@ -419,7 +419,7 @@
   ;; Evaluates a host tensor now, but leaves one over daemon-resident inputs lazy (ml-eval-pure cannot
   ;; read a resident buffer), so ensure-f32-handle! copies exactly its elements on the daemon.
   (def- realize-host ((x ten/Tensor)) -> ten/Tensor
-    (if (reaches-rt-leaf-p (list x) (map)) x (ten/ml-eval-pure x)))
+    (if (reaches-rt-leaf-p (list x) (map)) x (ops/ml-eval-pure x)))
 
   ;; Transposes a 2D tensor [in, out] to [out, in] (realized when host-backed).
   (def- transpose-2d ((x ten/Tensor)) -> ten/Tensor
@@ -820,7 +820,7 @@
            ((eq (ten/tensor-dtype x) 'f32) (ok (cons (cdr r) t)))
            (t (check-cast-finite! sess k (cdr r))))))
       (t
-       (let* ((realized (if (ten/tensor-is-pure-p x) x (ten/ml-eval-pure x)))
+       (let* ((realized (if (ten/tensor-is-pure-p x) x (ops/ml-eval-pure x)))
               (vals (ten/tensor-to-list realized)))
          (if (not (all-f32-finite-p vals))
            (err (cat "infer-bind-lora!: non-finite or f32-overflowing weight in " k))

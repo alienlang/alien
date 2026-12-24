@@ -4,6 +4,7 @@
     at-keys full handles host-values merge-into mk-sym-list pick refs-of rep-ten zip-into)
 
   (import ml.tensor :as ten)
+  (import ml.ops :as ops)
 
   ;; Values of m at ks.
   (def at-keys ((m (map str ten/Tensor)) (ks (list str))) -> (list ten/Tensor)
@@ -20,7 +21,7 @@
   ;; Evaluates the pure oracle once per input batch.
   (def host-values ((xs (list ten/Tensor))) -> (list (list f64))
     (if (null xs) nil
-      (cons (ten/tensor-to-list (ten/ml-eval-pure (car xs))) (host-values (cdr xs)))))
+      (cons (ten/tensor-to-list (ops/ml-eval-pure (car xs))) (host-values (cdr xs)))))
 
   ;; m with the keys ks taken from q.
   (def merge-into ((m (map str ten/Tensor)) (q (map str ten/Tensor)) (ks (list str))) -> (map str ten/Tensor)

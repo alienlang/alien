@@ -124,7 +124,7 @@
 (def- drop-n ((xs (list any)) (n i64)) -> (list any) (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
 
 ;; Evaluates a tensor to a value list.
-(def- eval-list ((tn ten/Tensor)) -> (list any) (ten/tensor-to-list (ten/ml-eval-pure tn)))
+(def- eval-list ((tn ten/Tensor)) -> (list any) (ops/tensor-to-list (ops/ml-eval-pure tn)))
 
 ;; Verified GirKernel of ast.
 (def- kern ((label str) (ast any)) -> ir/GirKernel (assert-ok label (sln/swish-ln-verify-gir ast)))
@@ -733,10 +733,10 @@
          (chk-bnd
            (lambda ((tag str) (wv2 (list f64)) (bv2 (list f64)) (eps f64) (want-f4-y0 i64)) -> bool
              (let* ((xv2 '(1.0 -1.0)) (dyv2 '(1.0 1.0))
-                    (xt (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 2) xv2) 'bf16)))
-                    (wt (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2) wv2) 'bf16)))
-                    (bt (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2) bv2) 'bf16)))
-                    (dyt (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 2) dyv2) 'bf16)))
+                    (xt (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 2) xv2) 'bf16)))
+                    (wt (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2) wv2) 'bf16)))
+                    (bt (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2) bv2) 'bf16)))
+                    (dyt (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 2) dyv2) 'bf16)))
                     (x32 (ops/t-cast xt 'f32)) (w32 (ops/t-cast wt 'f32)) (b32 (ops/t-cast bt 'f32))
                     (ref-ln-amp (vals-to-bf16-bits (eval-list (ops/t-cast (ops/t-layer-norm x32 w32 b32 eps) 'bf16))))
                     (ref-f2 (vals-to-bf16-bits (eval-list (ops/t-cast (ops/t-mul x32 (ops/t-sigmoid (ops/t-layer-norm x32 w32 b32 eps))) 'bf16))))
@@ -788,10 +788,10 @@
          ;;    AMP B2 (f64->f32->bf16): warp-row, 128t opt-out (S2 & 1k, nat=nil), and pure autograd ALL return dW[0]=0x3ec2 (16066).
          ;;    Native B4 (single-rounded f64->bf16, nat=t): 128t S2_nat & pure autograd BOTH return dW[0]=0x3ec1 (16065).
          (sxv '(1.5 -1.5)) (sdy '(1.0078125 0.0)) (swv '(0.0 0.0)) (sbv '(0.0 0.0)) (seps 1e-8)
-         (sxt (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 2) sxv) 'bf16)))
-         (swt (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2) swv) 'bf16)))
-         (sbt (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2) sbv) 'bf16)))
-         (sdyt (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 2) sdy) 'bf16)))
+         (sxt (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 2) sxv) 'bf16)))
+         (swt (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2) swv) 'bf16)))
+         (sbt (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2) sbv) 'bf16)))
+         (sdyt (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 2) sdy) 'bf16)))
          (gs-b2 (ag/grad (lambda (p)
                            (let* ((px (ops/t-cast (get p "x") 'f32))
                                   (y (ops/t-cast (ops/t-mul px (ops/t-sigmoid (ops/t-layer-norm px (ops/t-cast (get p "w") 'f32)

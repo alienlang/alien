@@ -256,7 +256,7 @@
            (lp (run-both! sess "dup ordering" (list (ops/t-mul (ops/t-add dn y) (ops/t-sub dn xd-like-y))))))
       (assert-eq "dup ordering fuses into exactly one launch" 1 (cdr lp)))
     (let* ((hp (ten/tensor-from-f32-list '(5 3) (det-vals 15 0 21 nil)))
-           (pr (ten/ml-eval-pure (ten/t-contiguous (ten/t-transpose (ops/t-exp hp) 0 1)))))
+           (pr (ops/ml-eval-pure (ten/t-contiguous (ten/t-transpose (ops/t-exp hp) 0 1)))))
       (run-both! sess "ml-eval-pure contiguous leaf" (list (ops/t-add pr (ops/t-mul (ten/t-transpose a2 0 1) b2)))))
     (run-both! sess "x - (-0.0) not folded" (list (ops/t-sum (ops/t-sub x (ten/tensor-full '() 'f32 -0.0)) -1 nil)))
     (free-all! sess (list x y b w a2 b2 q4 r4 xd xi yi big big2 xd-like-y))

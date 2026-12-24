@@ -68,13 +68,13 @@
   (def eval-hstu-attn-fwd ((q ten/Tensor) (k ten/Tensor) (v ten/Tensor)
                            (seq-offsets ten/Tensor) (rel-bias-opt (? ten/Tensor))
                            (scale f64) (norm-mode i64) (causal-p bool) (max-s i64)) -> ten/Tensor
-    (ten/ml-eval-pure (ops/t-hstu-attn q k v seq-offsets rel-bias-opt scale norm-mode causal-p max-s)))
+    (ops/ml-eval-pure (ops/t-hstu-attn q k v seq-offsets rel-bias-opt scale norm-mode causal-p max-s)))
 
   ;; Evaluates jagged Flash-HSTU backward purely and unpacks (dQ dK dV) or (dQ dK dV d_rel_bias).
   (def eval-hstu-attn-bwd ((dout ten/Tensor) (q ten/Tensor) (k ten/Tensor) (v ten/Tensor)
                            (seq-offsets ten/Tensor) (rel-bias-opt (? ten/Tensor))
                            (scale f64) (norm-mode i64) (causal-p bool) (max-s i64)) -> (list ten/Tensor)
-    (let* ((packed (ten/ml-eval-pure
+    (let* ((packed (ops/ml-eval-pure
                      (ops/t-hstu-attn-bwd dout q k v seq-offsets rel-bias-opt
                                           scale norm-mode causal-p max-s)))
            (qsh (ten/tensor-shape q))

@@ -18,7 +18,7 @@
 
 ;; Evaluates a lazy pure tensor graph and returns its flattened host list.
 (def- eval-list ((t ten/Tensor)) -> (list any)
-  (ten/tensor-to-list (ten/ml-eval-pure t)))
+  (ops/tensor-to-list (ops/ml-eval-pure t)))
 
 ;; Evaluates a scalar tensor to f64.
 (def- eval-scalar ((t ten/Tensor)) -> f64

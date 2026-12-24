@@ -808,7 +808,7 @@
 ;; Lowers expr on sess and compares it to the pure evaluator within tol.
 (def- check-vs-pure! ((sess rt/RtSession) (name str) (expr ten/Tensor) (tol f64)) -> bool
   (!io !fs !fs-ro !net !exec !try)
-  (let* ((ref (ten/tensor-to-list (ten/ml-eval-pure expr)))
+  (let* ((ref (ops/tensor-to-list (ops/ml-eval-pure expr)))
          (outs (assert-ok (cat "ml-run! " name) (xrt/ml-run! sess (list expr) nil)))
          (got (assert-ok (cat "download " name) (xrt/ml-to-host-list! sess (car outs)))))
     (assert-close-list name ref got tol)))
@@ -852,7 +852,7 @@
                        (xrt/ml-run! sess (list (ops/t-reduce-max (ten/tensor-from-f32-list '(0 0) nil) 1 nil)) nil)
                        "reduce max requires axis_len > 0")
     (assert-true "pure reduce-max on (0, 0) axis 1 errs too"
-                 (eq 'err (at (xa-try (lambda () (ten/ml-eval-pure (ops/t-reduce-max (ten/tensor-from-f32-list '(0 0) nil) 1 nil)))) 0)))
+                 (eq 'err (at (xa-try (lambda () (ops/ml-eval-pure (ops/t-reduce-max (ten/tensor-from-f32-list '(0 0) nil) 1 nil)))) 0)))
     (stop-clean! "reduce" sess san)))
 
 ;; Transpose-folded cuBLAS GEMM/BMM, flattened 3D x 2D GEMM and dW batch-sum folding match

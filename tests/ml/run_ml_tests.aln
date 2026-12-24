@@ -303,7 +303,11 @@
       (run-modes repo-dir alien "m65_cpu_opt_hot_batch19_test" "tests/ml/cpu/m65_cpu_opt_hot_batch19_test.aln"
         nil (vec 'strict-tail "M65_CPU_OPT_HOT_BATCH19_OK" "0") (ml-modes))
       (run-modes repo-dir alien "m66_cpu_opt_hot_batch20_test" "tests/ml/cpu/m66_cpu_opt_hot_batch20_test.aln"
-        nil (vec 'strict-tail "M66_CPU_OPT_HOT_BATCH20_OK" "0") (ml-modes)))))
+        nil (vec 'strict-tail "M66_CPU_OPT_HOT_BATCH20_OK" "0") (ml-modes))
+      (run-modes repo-dir alien "m43_deferred_ops_test" "tests/ml/cpu/m43_deferred_ops_test.aln"
+        nil (vec 'strict-tail "M43_DEFERRED_OPS_PASSED" "0") (ml-modes))
+      (run-modes repo-dir alien "ml_deferred_ops --caps none" "tests/ml/cpu/ml_deferred_ops.aln"
+        (list "--caps" "none") "ML_DEFERRED_OPS_CAPS_NONE_OK" (list 'o1)))))
 
 ;; Build a pure --caps none probe source importing all 5 M1a modules.
 (def m1a-pure-probe-src () -> str
@@ -708,6 +712,7 @@
 (def m9-pure-probe-src () -> str
   (cat "(import ml.philox :as ph)\n"
        "(import ml.tensor :as ten)\n"
+       "(import ml.ops :as ops)\n"
        "(import ml.recsys :as rec)\n"
        "(def main () -> str\n"
        "  (let* ((cfg (rec/make-dlrmcfg 4 4 '(\"t0\" \"t1\") '(8 6) '(4) '(8 1) 'sum))\n"
@@ -716,7 +721,7 @@
        "         (b0 (rec/jagged-bag-from-offsets '(0 1 3) '(0 2 5) nil))\n"
        "         (b1 (rec/jagged-bag-from-offsets '(0 2 2) '(1 4) nil))\n"
        "         (bags (put (put (make-map) \"t0\" b0) \"t1\" b1))\n"
-       "         (y (ten/ml-eval-pure (rec/dlrm-forward cfg p dx bags))))\n"
+       "         (y (ops/ml-eval-pure (rec/dlrm-forward cfg p dx bags))))\n"
        "    (if (equal (ten/tensor-shape y) '(2 1))\n"
        "      \"M9_PURE_CAPS_NONE_OK\"\n"
        "      (error \"m9 pure probe failed\"))))\n"))

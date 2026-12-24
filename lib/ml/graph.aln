@@ -5,13 +5,13 @@
 ;;; canonical cache keys, and IEEE-/trap-sound algebraic rewrites + DCE.
 
 (module ml.graph
-  (import str :as s)
   (import common_util :as _cu)
   (import ml.num :as num)
   (import ml.shape :as sh)
   (import ml.tensor :as ten)
   (import ml.tensor_kernels :as kern)
   (import ml.autograd :as ag)
+  (import ml.ops :as ops)
   (export MlNode make-mlnode mlnode-p
           mlnode-idx mlnode-id-lo mlnode-id-hi mlnode-kind mlnode-op
           mlnode-dtype mlnode-shape mlnode-strides mlnode-offset
@@ -22,6 +22,7 @@
           ml-capture graph-optimize graph-cache-key graph-op-count graph-node-count
           op-topk topk-values topk-indices topk-eval-pure)
 
+  ;; Both halves of a tensor ID participate in capture deduplication.
   (type Id120 (pair i64 i64))
 
   ;; Single topological node in a captured ML computation graph.
@@ -49,9 +50,7 @@
     (fast-math bool)
     (cache-key str))
 
-  ;; ---------------------------------------------------------------------------
   ;; Small list, string, and metadata helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Formats a list of i64 dimensions as a comma-separated string.
   (def- format-shape-loop ((dims (list i64)) (first-p bool) (acc str)) -> str
@@ -101,24 +100,23 @@
         (eq op-sym 'broadcast)
         (eq op-sym 'all-to-all)))
 
-  ;; Recursively unwraps any nested 'tag-leaf autograd wrappers around a Tensor.
+  ;; Recursively unwraps any nested 'tag-leaf autograd wrappers around a Tensor. A wrapper
+  ;; carrying an rt handle stops the unwrap, so the DFS rejects the handle instead of losing it.
   (def- unwrap-tag-leaf ((t ten/Tensor)) -> ten/Tensor
     (let ((nd (ten/tensor-node t)))
-      (if (and (pairp nd) (eq (car nd) 'tag-leaf))
+      (if (and (not (ten/tensor-is-rt-p t)) (pairp nd) (eq (car nd) 'tag-leaf))
         (unwrap-tag-leaf (car (cdr nd)))
         t)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Graph capture with 120-bit ID CSE
-  ;; ---------------------------------------------------------------------------
 
-  ;; Builds symbolic input Tensors, initial 'input MlNodes, and id->idx map from input-specs.
+  ;; Builds symbolic input Tensors, initial 'input MlNodes, and id->entry map from input-specs.
   ;; Symbolic IDs hash (name, dtype, shape), so a repeated spec would alias an earlier input;
   ;; it returns (dup <name>) instead of silently dropping that input from the graph.
   (def- init-inputs-loop ((specs (list any)) (i i64) (syms-rev (list ten/Tensor))
-                          (nodes-rev (list MlNode)) (id->idx any)) -> (list any)
+                          (nodes-rev (list MlNode)) (id->entry any)) -> (list any)
     (if (null specs)
-      (list (reverse syms-rev) nodes-rev id->idx i)
+      (list (reverse syms-rev) nodes-rev id->entry i)
       (let* ((sp (car specs))
              (nm (spec-name-str (car sp)))
              (dt (car (cdr sp)))
@@ -128,12 +126,12 @@
              (node (make-mlnode i (car tid) (cdr tid) 'input 'input dt shape
                                 (ten/tensor-strides sym-t) (ten/tensor-offset sym-t)
                                 '() i nil)))
-        (if (has id->idx tid)
+        (if (has id->entry tid)
           (list 'dup nm)
           (init-inputs-loop (cdr specs) (fx+ i 1)
                             (cons sym-t syms-rev)
                             (cons node nodes-rev)
-                            (put id->idx tid i))))))
+                            (put id->entry tid (list i sym-t nil)))))))
 
   ;; Prepends ('enter . t) frames onto stk from reversed rev-ts so elements visit left-to-right.
   (def- push-enter-frames ((rev-ts (list ten/Tensor)) (stk (list any))) -> (list any)
@@ -147,16 +145,178 @@
       (cons acc vals)
       (pop-n-idxs (cdr vals) (fx- n 1) (cons (car vals) acc))))
 
+  ;; Rejects a node whose flat hint isn't exactly what the node re-derives. Capture keeps only the
+  ;; primitive node, so without this a forged cmp or where-cmp hint would sail through unread.
+  (def- check-flat-node ((x ten/Tensor) (nd any)) -> bool
+    (let ((t4 (cddr (cddr nd))))
+      (if (and (pairp t4) (pairp (cdr t4)) (pairp (cadr t4)) (eq (car (cadr t4)) 'pure-fuse)
+               (pairp (cdr (cadr t4))) (eq (cadr (cadr t4)) 'flat))
+        (ten/check-flat-hint x (cdr (cadr t4)))
+        t)))
+
+  ;; True iff xs is a proper list of Tensors, so a dotted input list can't lose its tail.
+  (def- tensor-list-p ((xs any)) -> bool
+    (cond ((null xs) t) ((pairp xs) (and (ten/tensor-p (car xs)) (tensor-list-p (cdr xs)))) (t nil)))
+
+  ;; Validates an op or collective node the way capture first meets it (input list, flat hint,
+  ;; deferred declaration, conv expansion), returning (expansion . inputs). Cold capture and twin
+  ;; capture both come through here, so a dotted list fails on first sight just as it does later.
+  (def- check-capture-op ((x ten/Tensor) (nd any)) -> any
+    (let ((in-ts (car (cdr (cdr nd)))))
+      (if (tensor-list-p in-ts) t (error "ml-capture: malformed input list"))
+      (if (eq (car nd) 'op) (check-flat-node x nd) t)
+      (if (eq (car (cdr nd)) 'istft-f64) (ops/check-deferred x in-ts) t)
+      (cons (ops/expand-conv-op x) in-ts)))
+
+  ;; True iff node is in twins by identity. Identity matters: equal would deep-compare whole DAGs.
+  (def- node-seen-p ((node any) (twins any)) -> bool
+    (and (pairp twins) (or (eq node (car twins)) (node-seen-p node (cdr twins)))))
+
+  ;; Structural equality for attrs and hint arguments. Tensors compare by ID and descriptor, pairs
+  ;; recurse, and NaN equals NaN, so nothing here ever deep-compares a DAG the way equal would.
+  (def- data-eq-p ((a any) (b any)) -> bool
+    (cond ((eq a b) t)
+          ((and (pairp a) (pairp b)) (and (data-eq-p (car a) (car b)) (data-eq-p (cdr a) (cdr b))))
+          ((or (pairp a) (pairp b)) nil)
+          ((and (ten/tensor-p a) (ten/tensor-p b))
+           (and (equal (ten/tensor-id a) (ten/tensor-id b)) (eq (ten/tensor-dtype a) (ten/tensor-dtype b))
+                (equal (ten/tensor-shape a) (ten/tensor-shape b))))
+          ((or (ten/tensor-p a) (ten/tensor-p b)) nil)
+          ((and (f64p a) (f64p b)) (or (f64= a b) (and (not (f64= a a)) (not (f64= b b)))))
+          (t (equal a b))))
+
+  ;; True iff shape and strides address only indices inside a buffer of n elements. A -1 n records
+  ;; a zero dimension, which addresses nothing but still has to carry well-formed lists.
+  (def- buf-span-ok-p ((sh any) (st any) (lo i64) (hi i64) (n i64)) -> bool
+    (cond ((null sh) (and (null st) (or (fx< n 0) (and (fx>= lo 0) (fx< hi n)))))
+          ((not (and (pairp sh) (pairp st) (fixnump (car sh)) (fixnump (car st)) (fx>= (car sh) 0))) nil)
+          (t (let* ((d (car sh)) (s (car st)) (e (fx* (fx- d 1) s)))
+               (buf-span-ok-p (cdr sh) (cdr st) (if (and (fx> d 0) (fx< s 0)) (fx+ lo e) lo)
+                              (if (and (fx> d 0) (fx>= s 0)) (fx+ hi e) hi) (if (fx= d 0) -1 n))))))
+
+  ;; True iff a realized Tensor carries exactly one real buffer that covers every addressed element.
+  ;; Views may share a longer buffer, so this checks the addressed span rather than an exact length.
+  (def- pure-buf-ok-p ((t ten/Tensor)) -> bool
+    (let ((st (ten/tensor-storage t)))
+      (and (pairp st) (eq (car st) 'pure-buf) (pairp (cdr st)) (null (cddr st))
+           (let ((buf (cadr st)))
+             (and (or (f32-vecp buf) (f64-vecp buf) (pvecp buf))
+                  (buf-span-ok-p (ten/tensor-shape t) (ten/tensor-strides t) (ten/tensor-offset t)
+                                 (ten/tensor-offset t) (kern/pure-buf-len buf)))))))
+
+  ;; True iff nd has an 'op symbol, an input slot, and an attrs slot.
+  (def- op-node-p ((nd any)) -> bool
+    (and (pairp nd) (eq (car nd) 'op) (pairp (cdr nd)) (symbolp (cadr nd))
+         (pairp (cddr nd)) (pairp (cdr (cddr nd)))))
+
+  ;; Reads an optional tagged ('pure-fuse verb ins args) spec from index 5 of an 'op node.
+  (def- node-pure-fuse ((nd any)) -> any
+    (let ((t4 (cddr (cddr nd))))
+      (if (and (pairp t4) (pairp (cdr t4)) (pairp (cadr t4)) (eq (car (cadr t4)) 'pure-fuse))
+        (cdr (cadr t4))
+        nil)))
+
+  ;; True iff f is a proper three-element (verb ins args) fusion spec.
+  (def- fuse-spec-p ((f any)) -> bool
+    (and (pairp f) (symbolp (car f)) (pairp (cdr f)) (pairp (cddr f)) (null (cdr (cddr f)))))
+
+  ;; Pairwise shallow check of at most four inputs, so a wide child never costs more than O(1) here.
+  (def- shallow-ins-p ((ins any) (cins any) (id->entry any) (depth i64) (n i64)) -> bool
+    (cond ((null ins) (null cins))
+          ((not (and (fx< n 4) (pairp ins) (pairp cins) (ten/tensor-p (car ins)) (ten/tensor-p (car cins)))) nil)
+          (t (and (shallow-ok-p (car ins) (car cins) id->entry depth)
+                  (shallow-ins-p (cdr ins) (cdr cins) id->entry depth (fx+ n 1))))))
+
+  ;; Sound O(1) proof that c is the captured canonical node rebuilt, at most two distinct levels
+  ;; deep. Capture already validated the canonical node, and that validation only transfers when
+  ;; operation, attrs, descriptor, and any hint match exactly (a hint must name the node's own
+  ;; inputs, so a forged flat hint can't hide here) and every input is either the canonical tensor
+  ;; itself or the same proof one level down, ending in identity. Collectives and realized op
+  ;; nodes never qualify, since capture captures those nodes themselves. Short of identity, the
+  ;; raw tensor must also be lazy and declare exactly what the raw canonical tensor declares:
+  ;; unwrapping first would lose a tag leaf's junk buffer or wrong shape, and it would let a
+  ;; junk-buffer tensor vouch for itself against a lazy wrapper around it. Anything else walks.
+  (def- shallow-ok-p ((raw ten/Tensor) (raw-canon ten/Tensor) (id->entry any) (depth i64)) -> bool
+    (let ((c (unwrap-tag-leaf raw)) (canon (unwrap-tag-leaf raw-canon)))
+      (and (not (ten/tensor-is-rt-p raw)) (not (ten/tensor-is-rt-p c))
+           (or (eq raw raw-canon)
+               (and (null (ten/tensor-storage raw))
+                    (eq (ten/tensor-dtype raw) (ten/tensor-dtype raw-canon))
+                    (equal (ten/tensor-shape raw) (ten/tensor-shape raw-canon))))
+           (or (eq c canon)
+               ;; Inputs come first, so a dense child that can't end in identity within the depth
+               ;; fails down one spine without paying for a CSE lookup or descriptor check.
+               (and (fx> depth 0) (null (ten/tensor-storage c))
+                    (let ((nd (ten/tensor-node c)) (pnd (ten/tensor-node canon)))
+                      (and (op-node-p nd) (op-node-p pnd) (eq (cadr nd) (cadr pnd))
+                           (not (collective-op-p (cadr nd)))
+                           (shallow-ins-p (at nd 2) (at pnd 2) id->entry (fx- depth 1) 0)
+                           (has id->entry (ten/tensor-id c))
+                           (fx= (ten/tensor-id-lo c) (ten/tensor-id-lo canon))
+                           (fx= (ten/tensor-id-hi c) (ten/tensor-id-hi canon))
+                           (eq (ten/tensor-dtype c) (ten/tensor-dtype canon))
+                           (equal (ten/tensor-shape c) (ten/tensor-shape canon))
+                           (equal (ten/tensor-strides c) (ten/tensor-strides canon))
+                           (fx= (ten/tensor-offset c) (ten/tensor-offset canon))
+                           (data-eq-p (at nd 3) (at pnd 3))
+                           (let ((f (node-pure-fuse nd)) (g (node-pure-fuse pnd)))
+                             (or (and (null f) (null g))
+                                 (and (fuse-spec-p f) (fuse-spec-p g) (eq (car f) (car g))
+                                      (eq (cadr f) (at nd 2)) (eq (cadr g) (at pnd 2))
+                                      (data-eq-p (at f 2) (at g 2))))))))))))
+
+  ;; Returns, reversed, inputs a twin still has to check, with tag leaves unwrapped the way the DFS
+  ;; unwraps them. Only a CSE hit the DFS would pass in silence is known: same descriptor, no rt
+  ;; handle, and either the canonical op or collective node itself, that node rebuilt shallowly
+  ;; (storage doesn't excuse an op node here, since capture captures the node, not the buffer), a
+  ;; pure leaf with a sound buffer, or the symbolic input the entry binds under the same name.
+  ;; Seen twins are pushed and silenced by the DFS itself. Narrow fan-in dedupes; wide nodes skip that scan.
+  (def- twin-kids ((ins any) (id->entry any) (wide bool) (acc any)) -> any
+    (if (null ins) acc
+      (let* ((c (unwrap-tag-leaf (car ins))) (k (ten/tensor-id c))
+             (e (get-or id->entry k nil)) (nd (ten/tensor-node c))
+             (op-p (and (pairp nd) (or (eq (car nd) 'op) (eq (car nd) 'collective))))
+             (known (and (pairp e) (or (eq c (cadr e))
+                         (and (not (ten/tensor-is-rt-p c))
+                         (eq (ten/tensor-dtype c) (ten/tensor-dtype (cadr e)))
+                         (equal (ten/tensor-shape c) (ten/tensor-shape (cadr e)))
+                         (if op-p (or (eq nd (ten/tensor-node (cadr e))) (shallow-ok-p c (cadr e) id->entry 2))
+                           (or (and (ten/tensor-is-pure-p c) (pure-buf-ok-p c))
+                               (and (ten/tensor-is-symbolic-p c) (ten/tensor-is-symbolic-p (cadr e))
+                                    (equal (cadr nd) (cadr (ten/tensor-node (cadr e))))))))))))
+        (twin-kids (cdr ins) id->entry wide (if (or known (and (not wide) (node-seen-p c acc))) acc (cons c acc))))))
+
+  ;; True iff a lone child expands again, which makes its parent a deep chain worth remembering.
+  ;; Wide children count too, since forgetting a chain of five-input concats re-walked it on
+  ;; every repeat, even though the scan can repeat work on a wide child reached again later.
+  (def- kid-expands-p ((c ten/Tensor) (id->entry any)) -> bool
+    (let ((nd (ten/tensor-node c)))
+      (and (pairp nd) (or (eq (car nd) 'op) (eq (car nd) 'collective)) (pairp (cddr nd))
+           (tensor-list-p (at nd 2)) (pairp (twin-kids (at nd 2) id->entry t nil)))))
+
   ;; Self-tail-recursive explicit-stack DFS capturing Tensors into topological MlNodes with 120-bit ID CSE.
+  ;; Each CSE entry is (idx captured-tensor validated-twin-nodes). A new same-ID node gets validated as if
+  ;; it came first and its non-canonical children walk the same stack (a 'drop frame discards their
+  ;; indices), and every CSE hit still checks its kind and descriptor. Branching and deep twins are
+  ;; always remembered, since dropping one re-walks dense DAGs exponentially; a wide twin is
+  ;; remembered while scanning its twins still beats rechecking its inputs.
   (def- capture-dfs-loop ((stk (list any)) (vals (list i64)) (nodes-rev (list MlNode))
-                          (id->idx any) (next-idx i64)) -> (pair sym any)
+                          (id->entry any) (next-idx i64)) -> (pair sym any)
     (if (null stk)
-      (cons 'ok (list (reverse vals) nodes-rev id->idx next-idx))
+      (cons 'ok (list (reverse vals) nodes-rev id->entry next-idx))
       (let ((frame (car stk))
             (rest (cdr stk)))
         (cond
           ((eq (car frame) 'alias)
-           (capture-dfs-loop rest vals nodes-rev (put id->idx (cdr frame) (car vals)) next-idx))
+           (if (and (has id->entry (nth 1 frame))
+                    (let ((prev (cadr (get id->entry (nth 1 frame)))))
+                      (not (and (eq (ten/tensor-dtype (nth 2 frame)) (ten/tensor-dtype prev))
+                                (equal (ten/tensor-shape (nth 2 frame)) (ten/tensor-shape prev))))))
+             (error "ml-capture: tensor descriptor mismatch")
+             (capture-dfs-loop rest vals nodes-rev
+                               (put id->entry (nth 1 frame) (list (car vals) (nth 2 frame) nil)) next-idx)))
+          ((eq (car frame) 'drop)
+           (capture-dfs-loop rest (cdr (pop-n-idxs vals (cdr frame) nil)) nodes-rev id->entry next-idx))
           ((eq (car frame) 'finish)
            (let* ((x (nth 1 frame))
                   (tid (nth 2 frame))
@@ -166,47 +326,81 @@
                   (popped (pop-n-idxs vals (nth 6 frame) nil))
                   (in-idxs (car popped))
                   (vals2 (cdr popped)))
-             (if (has id->idx tid)
-               (capture-dfs-loop rest (cons (get id->idx tid) vals2) nodes-rev id->idx next-idx)
+             (if (has id->entry tid)
+               ;; Only a descendant can have taken this ID while x was open. Capture already
+               ;; checked x itself before descending, so a matching descriptor is the same hit
+               ;; the reverse order produces, and a different one fails in both orders.
+               (let ((prev (cadr (get id->entry tid))))
+                 (if (and (eq (ten/tensor-dtype x) (ten/tensor-dtype prev))
+                          (equal (ten/tensor-shape x) (ten/tensor-shape prev)))
+                   (capture-dfs-loop rest (cons (car (get id->entry tid)) vals2) nodes-rev id->entry next-idx)
+                   (error "ml-capture: tensor descriptor mismatch")))
                (let ((node (make-mlnode next-idx (car tid) (cdr tid) kind op-sym
                                         (ten/tensor-dtype x) (ten/tensor-shape x)
                                         (ten/tensor-strides x) (ten/tensor-offset x)
                                         in-idxs attrs nil)))
                  (capture-dfs-loop rest (cons next-idx vals2) (cons node nodes-rev)
-                                   (put id->idx tid next-idx) (fx+ next-idx 1))))))
+                                   (put id->entry tid (list next-idx x nil)) (fx+ next-idx 1))))))
           (t
            (let ((x (unwrap-tag-leaf (cdr frame))))
              (if (ten/tensor-is-rt-p x)
                (cons 'err "ml-compile: captured realized handle must be passed as explicit input")
                (let* ((nd (ten/tensor-node x))
                       (tid (ten/tensor-id x))
+                      (entry (if (has id->entry tid) (get id->entry tid) nil))
+                      (op-p (and (pairp nd) (or (eq (car nd) 'op) (eq (car nd) 'collective))))
                       (is-coll (and (pairp nd)
                                     (or (eq (car nd) 'collective)
                                         (and (eq (car nd) 'op) (collective-op-p (car (cdr nd))))))))
                  (cond
-                   ((has id->idx tid)
-                    (capture-dfs-loop rest (cons (get id->idx tid) vals) nodes-rev id->idx next-idx))
-                   ((and (pairp nd) (or (eq (car nd) 'op) (eq (car nd) 'collective)))
+                   ((not (null entry))
+                    (let ((prev (cadr entry)) (twins (at entry 2)))
+                      (cond
+                        ((not (and (eq (ten/tensor-dtype x) (ten/tensor-dtype prev))
+                                   (equal (ten/tensor-shape x) (ten/tensor-shape prev))))
+                         (error "ml-capture: tensor descriptor mismatch"))
+                        ((and op-p (not (or (eq nd (ten/tensor-node prev)) (node-seen-p nd twins))))
+                         (let* ((in-ts (cdr (check-capture-op x nd))) (n (length in-ts))
+                                (kids (twin-kids in-ts id->entry (fx> n 4) nil))
+                                (branching (and (pairp kids) (pairp (cdr kids))))
+                                (deep (and (pairp kids) (null (cdr kids)) (kid-expands-p (car kids) id->entry)))
+                                (keep (or branching deep
+                                          (and (fx> n 4) (fx< (length twins) (if (fx> n 64) n 64))))))
+                           (capture-dfs-loop (push-enter-frames kids (cons (cons 'drop (length kids)) rest))
+                                             (cons (car entry) vals) nodes-rev
+                                             (if keep (put id->entry tid (list (car entry) prev (cons nd twins))) id->entry)
+                                             next-idx)))
+                        ((and (ten/tensor-is-symbolic-p x)
+                              (not (and (ten/tensor-is-symbolic-p prev)
+                                        (equal (cadr nd) (cadr (ten/tensor-node prev))))))
+                         (cons 'err "ml-capture: unbound symbolic tensor"))
+                        ((and (not op-p) (ten/tensor-is-pure-p x) (not (pure-buf-ok-p x)))
+                         (cons 'err "ml-capture: malformed pure buffer"))
+                        ((not (or op-p (ten/tensor-is-pure-p x) (ten/tensor-is-symbolic-p x)))
+                         (cons 'err "ml-capture: unsupported tensor node"))
+                        (t (capture-dfs-loop rest (cons (car entry) vals) nodes-rev id->entry next-idx)))))
+                   (op-p
                     (let* ((op-sym (car (cdr nd)))
-                           (in-ts (car (cdr (cdr nd))))
+                           (checked (check-capture-op x nd))
+                           (in-ts (cdr checked))
                            (attrs (car (cdr (cdr (cdr nd)))))
-                           (exp (if (or (eq op-sym 'conv1d-f32) (eq op-sym 'conv2d-f32) (eq op-sym 'conv-transpose2d))
-                                  (funcall (cdr (car (reverse attrs))) op-sym in-ts attrs (ten/tensor-dtype x))
-                                  nil)))
+                           (exp (car checked)))
                       (if (not (null exp))
-                        (capture-dfs-loop (cons (cons 'enter exp) (cons (cons 'alias tid) rest))
-                                          vals nodes-rev id->idx next-idx)
+                        (capture-dfs-loop (cons (cons 'enter exp) (cons (list 'alias tid x) rest))
+                                          vals nodes-rev id->entry next-idx)
                         (let* ((kind (if is-coll 'collective 'op))
                                (fin (list 'finish x tid kind op-sym attrs (length in-ts)))
                                (stk2 (push-enter-frames (reverse in-ts) (cons fin rest))))
-                          (capture-dfs-loop stk2 vals nodes-rev id->idx next-idx)))))
+                          (capture-dfs-loop stk2 vals nodes-rev id->entry next-idx)))))
+                   ((and (ten/tensor-is-pure-p x) (not (pure-buf-ok-p x)))
+                    (cons 'err "ml-capture: malformed pure buffer"))
                    ((ten/tensor-is-pure-p x)
                     (let ((node (make-mlnode next-idx (car tid) (cdr tid) 'const 'const
                                              (ten/tensor-dtype x) (ten/tensor-shape x)
                                              (ten/tensor-strides x) (ten/tensor-offset x)
                                              '() '() x)))
                       (capture-dfs-loop rest (cons next-idx vals) (cons node nodes-rev)
-                                        (put id->idx tid next-idx) (fx+ next-idx 1))))
+                                        (put id->entry tid (list next-idx x nil)) (fx+ next-idx 1))))
                    ((ten/tensor-is-symbolic-p x)
                     (cons 'err "ml-capture: unbound symbolic tensor"))
                    (t
@@ -214,8 +408,8 @@
 
   ;; Visits a list of input Tensors during capture DFS in O(1) call stack, collecting their node indices.
   (def- capture-visit-list ((ts (list ten/Tensor)) (nodes-rev (list MlNode))
-                            (id->idx any) (next-idx i64) (idxs-rev (list i64))) -> (pair sym any)
-    (capture-dfs-loop (push-enter-frames (reverse ts) nil) idxs-rev nodes-rev id->idx next-idx))
+                            (id->entry any) (next-idx i64) (idxs-rev (list i64))) -> (pair sym any)
+    (capture-dfs-loop (push-enter-frames (reverse ts) nil) idxs-rev nodes-rev id->entry next-idx))
 
   ;; Captures a function over symbolic input specs into an MlGraph, propagating its effects.
   (def (ml-capture !e) ((name str) (version i64) (f (fn (any) any !e)) (input-specs (list any)) (fast-math-p bool)) -> (pair sym any) !e
@@ -229,11 +423,11 @@
                                 (fast-math-p bool) (init-res (list any))) -> (pair sym any) !e
     (let* ((sym-tensors (car init-res))
            (nodes-rev0 (car (cdr init-res)))
-           (id->idx0 (car (cdr (cdr init-res))))
+           (id->entry0 (car (cdr (cdr init-res))))
            (next-idx0 (car (cdr (cdr (cdr init-res)))))
            (raw-out (f sym-tensors))
            (out-tensors (ag/tree-leaves raw-out))
-           (cap-res (capture-visit-list out-tensors nodes-rev0 id->idx0 next-idx0 '())))
+           (cap-res (capture-visit-list out-tensors nodes-rev0 id->entry0 next-idx0 '())))
       (if (eq (car cap-res) 'err)
         cap-res
         (let* ((st (cdr cap-res))
@@ -243,9 +437,7 @@
           (cons 'ok (make-mlgraph name version input-specs (reverse nodes-rev)
                                   out-idxs fast-math-p ckey))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Sound algebraic rewrites and dead-node pruning
-  ;; ---------------------------------------------------------------------------
 
   ;; Tail-recursively remaps a list of node indices through remap map.
   (def- remap-idxs-loop ((idxs (list i64)) (remap any) (acc (list i64))) -> (list i64)
@@ -560,9 +752,7 @@
       (make-mlgraph (mlgraph-name g) (mlgraph-version g) (mlgraph-input-specs g)
                     final-nodes final-outs (mlgraph-fast-math g) (mlgraph-cache-key g))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Graph inspection helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns the canonical cache key string of an MlGraph.
   (def graph-cache-key ((g MlGraph)) -> str
@@ -583,9 +773,7 @@
   (def graph-node-count ((g MlGraph)) -> i64
     (length (mlgraph-nodes g)))
 
-  ;; ---------------------------------------------------------------------------
   ;; First-class graph-level Top-K (pure IR + reference eager evaluator)
-  ;; ---------------------------------------------------------------------------
 
   ;; Replaces the last dimension of a non-empty shape with k.
   (def- replace-last-dim ((dims (list i64)) (k i64)) -> (list i64)
@@ -755,7 +943,7 @@
   ;; Pure eager evaluator for Top-K matching TOPK_F32 ordering, tie-breaking, and NaN precedence in O(n log k).
   ;; Values round-trip through f64 lists, so raw f32 NaN sign/payload bits are not preserved bit-for-bit.
   (def topk-eval-pure ((scores ten/Tensor) (k i64)) -> (pair ten/Tensor ten/Tensor)
-    (let* ((ev (ten/ml-eval-pure scores))
+    (let* ((ev (ops/ml-eval-pure scores))
            (sh (ten/tensor-shape ev)))
       (cond
         ((not (eq (ten/tensor-dtype ev) 'f32))

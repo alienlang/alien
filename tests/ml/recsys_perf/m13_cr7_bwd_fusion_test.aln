@@ -421,8 +421,8 @@
 (def- leaf-value ((n gr/MlNode) (feeds (list ten/Tensor))) -> (list f64)
   (let ((k (gr/mlnode-kind n)))
     (cond
-      ((eq k 'input) (num-list (ten/tensor-to-list (nth (gr/mlnode-attrs n) feeds))))
-      ((eq k 'const) (ten/tensor-to-list (ten/ml-eval-pure (gr/mlnode-const-tensor n))))
+      ((eq k 'input) (num-list (ops/tensor-to-list (nth (gr/mlnode-attrs n) feeds))))
+      ((eq k 'const) (ops/tensor-to-list (ops/ml-eval-pure (gr/mlnode-const-tensor n))))
       ((eq (gr/mlnode-op n) 'fill)
        (rep (num-of (gr/mlnode-shape n) 1) (num/f32-round (f64 (car (gr/mlnode-attrs n)))) nil))
       (t (error (cat "CR7-W1: SIMT plan has an unsupported rt-op " (str (gr/mlnode-op n))))))))
@@ -510,7 +510,7 @@
 
 ;; Pure evaluation of the case's outputs.
 (def- pure ((c Case)) -> (list (list f64))
-  (map-list (lambda (t) (num-list (ten/tensor-to-list (ten/ml-eval-pure t)))) (funcall (case-f c) (case-feeds c))))
+  (map-list (lambda (t) (num-list (ops/tensor-to-list (ops/ml-eval-pure t)))) (funcall (case-f c) (case-feeds c))))
 
 ;; Maps f over xs in order.
 (def- (map-list a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
@@ -536,7 +536,7 @@
 ;; Uploads tensors in order (pure-evaluated first).
 (def- upload-list! ((sess rt/RtSession) (xs (list ten/Tensor))) -> (list ten/Tensor) (!io !fs !net !try)
   (if (null xs) nil
-    (cons (ok "upload" (xrt/ml-upload-tensor! sess (ten/ml-eval-pure (car xs)))) (upload-list! sess (cdr xs)))))
+    (cons (ok "upload" (xrt/ml-upload-tensor! sess (ops/ml-eval-pure (car xs)))) (upload-list! sess (cdr xs)))))
 
 ;; Downloads outputs as f64 lists.
 (def- download! ((sess rt/RtSession) (xs (list ten/Tensor))) -> (list (list f64)) (!io !fs-ro !net !try)
@@ -574,7 +574,7 @@
 ;; A transposed (non-contiguous) device input feeding the view case.
 (def- noncontig-case! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((c (view-case))
-         (yt (ok "upload" (xrt/ml-upload-tensor! sess (ten/ml-eval-pure (tf '(12 20) 17 t)))))
+         (yt (ok "upload" (xrt/ml-upload-tensor! sess (ops/ml-eval-pure (tf '(12 20) 17 t)))))
          (y (ten/t-transpose yt 0 1))
          (ins (append (upload-list! sess (list (car (case-feeds c)) (cadr (case-feeds c)))) (list y)))
          (a (run-plan! sess c ins nil)) (b (run-plan! sess c ins t)))

@@ -320,9 +320,9 @@
          (sh (ok! "cuda state" (opt/optim-state-new! sess 1.0 2.0 0.5 2000)))
          ;; BF16 AMP weight (5-tuple) + F32 bias (4-tuple) hybrid training plan.
          (w-f32 (ten/tensor-from-f32-list '(4 4) (f32-to-list (det-f32 16 91 0.3))))
-         (w-bf (ten/ml-eval-pure (ops/t-cast w-f32 'bf16)))
+         (w-bf (ops/ml-eval-pure (ops/t-cast w-f32 'bf16)))
          (b-f32 (ten/tensor-from-f32-list '(4) (f32-to-list (det-f32 4 92 0.1))))
-         (x-bf (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 4) (f32-to-list (det-f32 8 93 0.5))) 'bf16)))
+         (x-bf (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 4) (f32-to-list (det-f32 8 93 0.5))) 'bf16)))
          (z16 (f32-vec-make 16 0.0)) (z4 (f32-vec-make 4 0.0))
          (hw-m (ok! "up wm" (rt/rt-upload-f32 sess (det-f32 16 91 0.3))))
          (hm-w (ok! "up mw" (rt/rt-upload-f32 sess z16))) (hv-w (ok! "up vw" (rt/rt-upload-f32 sess z16)))
@@ -428,14 +428,14 @@
          (xv (f32-to-list (det-f32 (fx* rows cols) 201 1.5)))
          (wv (f32-to-list (det-f32 cols 202 1.2)))
          (bv (f32-to-list (det-f32 cols 203 0.4)))
-         (xt (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list (list rows cols) xv) 'bf16)))
+         (xt (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list (list rows cols) xv) 'bf16)))
          (x32 (ops/t-cast xt 'f32))
          (wt0 (ten/tensor-from-f32-list (list cols) wv))
-         (wt (if (eq wdt 'bf16) (ten/ml-eval-pure (ops/t-cast wt0 'bf16)) wt0))
+         (wt (if (eq wdt 'bf16) (ops/ml-eval-pure (ops/t-cast wt0 'bf16)) wt0))
          (bt0 (ten/tensor-from-f32-list (list cols) bv))
-         (bt (if biased (if (eq wdt 'bf16) (ten/ml-eval-pure (ops/t-cast bt0 'bf16)) bt0) nil))
-         (ref (ten/tensor-to-list
-                (ten/ml-eval-pure
+         (bt (if biased (if (eq wdt 'bf16) (ops/ml-eval-pure (ops/t-cast bt0 'bf16)) bt0) nil))
+         (ref (ops/tensor-to-list
+                (ops/ml-eval-pure
                   (ops/t-cast (ops/t-mul x32 (ops/t-sigmoid
                                 (ops/t-layer-norm x32 (ops/t-cast wt 'f32)
                                                   (if biased (ops/t-cast bt 'f32) nil) eps))) 'bf16))))
@@ -460,12 +460,12 @@
   (let* ((eps 1e-5) (md (fx* rows cols)) (splits 2) (rps (fx/ (fx+ rows 1) 2))
          (xv (f32-to-list (det-f32 md 301 1.4))) (dyv (f32-to-list (det-f32 md 302 1.1)))
          (wv (f32-to-list (det-f32 cols 303 1.2))) (bv (f32-to-list (det-f32 cols 304 0.3)))
-         (xt (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list (list rows cols) xv) 'bf16)))
-         (dyt (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list (list rows cols) dyv) 'bf16)))
+         (xt (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list (list rows cols) xv) 'bf16)))
+         (dyt (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list (list rows cols) dyv) 'bf16)))
          (wt0 (ten/tensor-from-f32-list (list cols) wv))
-         (wt (if (eq wdt 'bf16) (ten/ml-eval-pure (ops/t-cast wt0 'bf16)) wt0))
+         (wt (if (eq wdt 'bf16) (ops/ml-eval-pure (ops/t-cast wt0 'bf16)) wt0))
          (bt0 (ten/tensor-from-f32-list (list cols) bv))
-         (bt (if (eq wdt 'bf16) (ten/ml-eval-pure (ops/t-cast bt0 'bf16)) bt0))
+         (bt (if (eq wdt 'bf16) (ops/ml-eval-pure (ops/t-cast bt0 'bf16)) bt0))
          (p0 (put (put (map) "x" xt) "w" wt))
          (ps (if biased (put p0 "b" bt) p0))
          (gs (ag/grad (lambda (p)
@@ -475,9 +475,9 @@
                                (y (ops/t-cast (ops/t-mul x32 (ops/t-sigmoid (ops/t-layer-norm x32 w32 b32 eps))) 'bf16)))
                           (ops/t-sum (ops/t-mul (ops/t-cast dyt 'f32) (ops/t-cast y 'f32)) nil nil)))
                       ps))
-         (ref-dx (ten/tensor-to-list (ten/ml-eval-pure (get gs "x"))))
-         (ref-dw (ten/tensor-to-list (ten/ml-eval-pure (get gs "w"))))
-         (ref-db (if biased (ten/tensor-to-list (ten/ml-eval-pure (get gs "b"))) nil))
+         (ref-dx (ops/tensor-to-list (ops/ml-eval-pure (get gs "x"))))
+         (ref-dw (ops/tensor-to-list (ops/ml-eval-pure (get gs "w"))))
+         (ref-db (if biased (ops/tensor-to-list (ops/ml-eval-pure (get gs "b"))) nil))
          (k-dx (ok! "kdx" (sln/swish-ln-verify-gir (sln/swish-ln-bwd-dx-ast-dt 'bf16 wdt biased nil nil))))
          (k-dxa (ok! "kdxa" (sln/swish-ln-verify-gir (sln/swish-ln-bwd-dx-ast-dt 'bf16 wdt biased t nil))))
          (k-s1 (ok! "ks1" (sln/swish-ln-verify-gir (sln/swish-ln-bwd-dwdb-s1-ast-dt 'bf16 wdt biased nil))))
@@ -542,7 +542,7 @@
 
 ;; Realized bf16 tensor of shape sh filled with v.
 (def- bf16-full ((sh (list i64)) (v f64)) -> ten/Tensor
-  (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list sh (rep-f64 v (prod-i64 sh 1) nil)) 'bf16)))
+  (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list sh (rep-f64 v (prod-i64 sh 1) nil)) 'bf16)))
 
 ;; RNE bf16 bit patterns of a list of values (exact comparisons).
 (def- bf16-bits-lp ((xs (list any)) (acc (list i64))) -> (list i64)
@@ -555,8 +555,8 @@
          (x32 (ops/t-cast xb 'f32))
          (f4 (ops/t-mul xb (ops/t-sigmoid (ops/t-layernorm xb wb bb 1e-5))))
          (f3 (ops/t-mul xb (ops/t-cast (ops/t-sigmoid (ops/t-layer-norm x32 (ops/t-cast wb 'f32) (ops/t-cast bb 'f32) 1e-5)) 'bf16)))
-         (ref4 (bf16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure f4)) nil))
-         (ref3 (bf16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure f3)) nil))
+         (ref4 (bf16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure f4)) nil))
+         (ref3 (bf16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure f3)) nil))
          (run (lambda ((rnd i64)) -> (list i64)
                 (let* ((k (ok! "cex fwd k" (sln/swish-ln-verify-gir (sln/swish-ln-fwd-ast-dt 'bf16 'bf16 t rnd))))
                        (m (run-sim! (cat "cex fwd rnd" (str rnd)) k '(1 1 1)
@@ -584,8 +584,8 @@
                         (let ((px (get p "x")))
                           (ops/t-sum (ops/t-cast (ops/t-mul dyb (ops/t-mul px (ops/t-sigmoid (ops/t-layernorm px (get p "w") (get p "b") 1e-5)))) 'f32) nil nil)))
                       (put (put (put (map) "x" xb) "w" wb) "b" bb)))
-         (ref-dx (bf16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure (get gs "x"))) nil))
-         (ref-db (bf16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure (get gs "b"))) nil))
+         (ref-dx (bf16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure (get gs "x"))) nil))
+         (ref-db (bf16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure (get gs "b"))) nil))
          (ins (list (sim/sim-arg-slice 'u16 (buf-bf16-read (rep-f64 1.0 cols nil)))
                     (sim/sim-arg-slice 'u16 (buf-bf16-read (rep-f64 1.0234375 cols nil)))
                     (sim/sim-arg-slice 'u16 (buf-bf16-read (rep-f64 0.0 cols nil)))
@@ -609,7 +609,7 @@
 ;; H1: an F2 bias whose source cannot be unwrapped (cast f32 of an f16 tensor) blocks the fusion instead of being dropped.
 (def- check-bias-never-dropped! () -> bool
   (let* ((xb (bf16-full '(2 8) 0.5)) (x32 (ops/t-cast xb 'f32)) (w32 (ten/tensor-ones '(8) 'f32))
-         (b16 (ten/ml-eval-pure (ops/t-cast (ten/tensor-zeros '(8) 'f32) 'f16)))
+         (b16 (ops/ml-eval-pure (ops/t-cast (ten/tensor-zeros '(8) 'f32) 'f16)))
          (mk (lambda ((b ten/Tensor)) -> ten/Tensor (ops/t-cast (ops/t-mul x32 (ops/t-sigmoid (ops/t-layer-norm x32 w32 b 1e-5))) 'bf16)))
          (bad (funcall mk (ops/t-cast b16 'f32))) (good (funcall mk (ten/tensor-zeros '(8) 'f32)))
          (mg (sln/swish-ln-fwd-match good (fz/fz-use-counts (list good)) (map))))
@@ -639,17 +639,17 @@
 ;;   2) eps = 1e-46 on constant [1, 1, 1, 1] row does not underflow to 0 -> NaN (exact 0.5).
 (def- sim-bf16-sln-f64-stats! () -> bool
   (let* ((p65 36893488147419103232.0) (m65 (f64- 0.0 p65))
-         (x-big (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 2) (list p65 m65)) 'bf16)))
+         (x-big (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 2) (list p65 m65)) 'bf16)))
          (w2 (bf16-full '(2) 1.0)) (b2 (bf16-full '(2) 0.0)) (dy2 (bf16-full '(1 2) 1.0))
          (f4-big (ops/t-mul x-big (ops/t-sigmoid (ops/t-layernorm x-big w2 b2 1e-5))))
-         (ref-big-fwd (bf16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure f4-big)) nil))
+         (ref-big-fwd (bf16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure f4-big)) nil))
          (gs-big (ag/grad (lambda (p)
                             (let ((px (get p "x")))
                               (ops/t-sum (ops/t-cast (ops/t-mul dy2 (ops/t-mul px (ops/t-sigmoid (ops/t-layernorm px (get p "w") (get p "b") 1e-5)))) 'f32) nil nil)))
                           (put (put (put (map) "x" x-big) "w" w2) "b" b2)))
-         (ref-big-dx (bf16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure (get gs-big "x"))) nil))
-         (ref-big-dw (bf16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure (get gs-big "w"))) nil))
-         (ref-big-db (bf16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure (get gs-big "b"))) nil))
+         (ref-big-dx (bf16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure (get gs-big "x"))) nil))
+         (ref-big-dw (bf16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure (get gs-big "w"))) nil))
+         (ref-big-db (bf16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure (get gs-big "b"))) nil))
          (kf2 (ok! "big kf" (sln/swish-ln-verify-gir (sln/swish-ln-fwd-ast-dt 'bf16 'bf16 t 2))))
          (kdx (ok! "big kdx" (sln/swish-ln-verify-gir (sln/swish-ln-bwd-dx-ast-dt 'bf16 'bf16 t nil t))))
          (k1k (ok! "big k1k" (sln/swish-ln-verify-gir (sln/swish-ln-bwd-dwdb-1k-ast-dt 'bf16 'bf16 t t))))
@@ -679,7 +679,7 @@
          ;; Sub-f32 eps = 1e-46 on constant [1, 1, 1, 1] row -> exact 0.5 (no NaN).
          (x1 (bf16-full '(1 4) 1.0)) (w4 (bf16-full '(4) 1.0)) (b4 (bf16-full '(4) 0.0))
          (f4-eps (ops/t-mul x1 (ops/t-sigmoid (ops/t-layernorm x1 w4 b4 1e-46))))
-         (ref-eps (bf16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure f4-eps)) nil))
+         (ref-eps (bf16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure f4-eps)) nil))
          (me (run-sim! "eps1e-46 fwd" kf2 '(1 1 1)
                (list (sim/sim-arg-slice 'u16 (buf-bf16-read '(1.0 1.0 1.0 1.0)))
                      (sim/sim-arg-slice 'u16 (buf-bf16-read '(1.0 1.0 1.0 1.0)))
@@ -698,7 +698,7 @@
                             (let ((px (get p "x")))
                               (ops/t-sum (ops/t-cast (ops/t-mul x1 (ops/t-mul px (ops/t-sigmoid (ops/t-layernorm px (get p "w") (get p "b") 1e-46)))) 'f32) nil nil)))
                           (put (put (put (map) "x" x1) "w" w4) "b" b4)))
-         (ref-eps-dx (bf16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure (get gs-eps "x"))) nil)))
+         (ref-eps-dx (bf16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure (get gs-eps "x"))) nil)))
     (assert-eq "[2^65, -2^65] F4 fwd == ml-eval-pure bits" ref-big-fwd (bf16-bits-lp (buf-bf16-to-list (get mf "y")) nil))
     (assert-eq "[2^65, -2^65] B3/B4 dx == ml-eval-pure bits" ref-big-dx (bf16-bits-lp (buf-bf16-to-list (get md "dx")) nil))
     (assert-eq "[2^65, -2^65] B3/B4 dw == ml-eval-pure bits" ref-big-dw (bf16-bits-lp (buf-bf16-to-list (get mw "dw")) nil))
@@ -715,19 +715,19 @@
   (let* ((chk-one
            (lambda ((tag str) (wv (list f64)) (bv (list f64)) (eps f64) (want-y0-bits i64)) -> bool
              (let* ((xv '(1.0 -1.0)) (dyv '(1.0 1.0))
-                    (xt (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 2) xv) 'bf16)))
-                    (wt (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2) wv) 'bf16)))
-                    (bt (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2) bv) 'bf16)))
-                    (dyt (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 2) dyv) 'bf16)))
+                    (xt (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 2) xv) 'bf16)))
+                    (wt (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2) wv) 'bf16)))
+                    (bt (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2) bv) 'bf16)))
+                    (dyt (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 2) dyv) 'bf16)))
                     (f4 (ops/t-mul xt (ops/t-sigmoid (ops/t-layernorm xt wt bt eps))))
-                    (ref-y (bf16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure f4)) nil))
+                    (ref-y (bf16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure f4)) nil))
                     (gs (ag/grad (lambda (p)
                                    (let ((px (get p "x")))
                                      (ops/t-sum (ops/t-cast (ops/t-mul dyt (ops/t-mul px (ops/t-sigmoid (ops/t-layernorm px (get p "w") (get p "b") eps)))) 'f32) nil nil)))
                                  (put (put (put (map) "x" xt) "w" wt) "b" bt)))
-                    (ref-dx (bf16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure (get gs "x"))) nil))
-                    (ref-dw (bf16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure (get gs "w"))) nil))
-                    (ref-db (bf16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure (get gs "b"))) nil))
+                    (ref-dx (bf16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure (get gs "x"))) nil))
+                    (ref-dw (bf16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure (get gs "w"))) nil))
+                    (ref-db (bf16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure (get gs "b"))) nil))
                     (kf (ok! (cat tag ":kf") (sln/swish-ln-verify-gir (sln/swish-ln-fwd-ast-dt 'bf16 'bf16 t 2))))
                     (kdx (ok! (cat tag ":kdx") (sln/swish-ln-verify-gir (sln/swish-ln-bwd-dx-ast-dt 'bf16 'bf16 t nil t))))
                     (ks1 (ok! (cat tag ":ks1") (sln/swish-ln-verify-gir (sln/swish-ln-bwd-dwdb-s1-ast-dt 'bf16 'bf16 t t))))
@@ -789,7 +789,7 @@
 ;; true u16 test (bias has exactly 3 u16 elements = 6 bytes, zero OOB/alignment errors, 0 ld/st.global.u32/u64).
 (def- sim-dcn-native-cex! () -> bool
   (let* ((one (bf16-full '(1 4) 1.0)) (mm (bf16-full '(1 4) -1.0)) (bias (bf16-full '(4) 0.001953125))
-         (ref (ten/tensor-to-list (ten/ml-eval-pure (ops/t-add (ops/t-mul one (ops/t-add mm bias)) one))))
+         (ref (ops/tensor-to-list (ops/ml-eval-pure (ops/t-add (ops/t-mul one (ops/t-add mm bias)) one))))
          (run4 (lambda ((ast any)) -> f64
                  (let* ((k (ok! "dcn cex gir" (prw/wired-gir ast)))
                         (m (run-sim! "dcn cex" k '(1 1 1)
@@ -825,11 +825,11 @@
          (y-3 '(-1.0 0.75 0.5 -0.5 2.0 0.25))
          (b-3 '(0.001953125 -0.25 0.125))
          (x-3 '(1.0 0.5 -0.25 0.75 -1.0 0.5))
-         (tx0 (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 3) x0-3) 'bf16)))
-         (ty (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 3) y-3) 'bf16)))
-         (tb (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(3) b-3) 'bf16)))
-         (tx (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 3) x-3) 'bf16)))
-         (ref-odd (bf16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure (ops/t-add (ops/t-mul tx0 (ops/t-add ty tb)) tx))) nil))
+         (tx0 (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 3) x0-3) 'bf16)))
+         (ty (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 3) y-3) 'bf16)))
+         (tb (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(3) b-3) 'bf16)))
+         (tx (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 3) x-3) 'bf16)))
+         (ref-odd (bf16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure (ops/t-add (ops/t-mul tx0 (ops/t-add ty tb)) tx))) nil))
          (k-odd (ok! "dcn odd gir" (prw/wired-gir (dcn/dcn-cross-fwd-nat-ast 'bf16 3))))
          (m-odd (run-sim! "dcn odd 2x3" k-odd (dcn/dcn-cross-fwd-grid 'bf16 2 3)
                   (list (sim/sim-arg-slice 'u16 (buf-bf16-read x0-3))
@@ -843,11 +843,11 @@
          (y-4 '(-1.0 0.75 0.5 -0.5 2.0 0.25 -0.75 1.25))
          (b-4f '(0.001953125 -0.25 0.125 0.375))
          (x-4 '(1.0 0.5 -0.25 0.75 -1.0 0.5 0.25 -0.5))
-         (tx04 (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 4) x0-4) 'bf16)))
-         (ty4 (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 4) y-4) 'bf16)))
+         (tx04 (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 4) x0-4) 'bf16)))
+         (ty4 (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 4) y-4) 'bf16)))
          (tb4f (ten/tensor-from-f32-list '(4) b-4f))
-         (tx4 (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 4) x-4) 'bf16)))
-         (ref-4f (bf16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure
+         (tx4 (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 4) x-4) 'bf16)))
+         (ref-4f (bf16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure
                    (ops/t-cast (ops/t-add (ops/t-mul (ops/t-cast tx04 'f32) (ops/t-add (ops/t-cast ty4 'f32) tb4f))
                                           (ops/t-cast tx4 'f32)) 'bf16))) nil))
          (k-f32b (ok! "dcn f32b gir" (prw/wired-gir (pdf/dcn-fwd-kernel-ast 'bf16 'f32 4))))
@@ -859,7 +859,7 @@
                        (sim/sim-arg-slice 'u16 (buf-bf16-write 8))
                        (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'i32 4))))
          (tb3f (ten/tensor-from-f32-list '(3) b-3))
-         (ref-3f (bf16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure
+         (ref-3f (bf16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure
                    (ops/t-cast (ops/t-add (ops/t-mul (ops/t-cast tx0 'f32) (ops/t-add (ops/t-cast ty 'f32) tb3f))
                                           (ops/t-cast tx 'f32)) 'bf16))) nil))
          (m-3f (run-sim! "dcn f32b 2x3" k-f32b (dcn/dcn-cross-fwd-grid 'bf16 2 3)
@@ -886,11 +886,11 @@
          (_nf1 (funcall chk-f32b-nofma "dcn_f32b_bf16_nofma" 'bf16))
          (_nf2 (funcall chk-f32b-nofma "dcn_f32b_f16_nofma" 'f16))
          (cex-b (f64/ 1.0 8388608.0))
-         (cex-x0 (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 1) '(1.0078125)) 'bf16)))
-         (cex-y (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 1) '(1.0)) 'bf16)))
+         (cex-x0 (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 1) '(1.0078125)) 'bf16)))
+         (cex-y (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 1) '(1.0)) 'bf16)))
          (cex-bf (ten/tensor-from-f32-list '(1) (list cex-b)))
-         (cex-x (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 1) '(-1.0078125)) 'bf16)))
-         (cex-ref (bf16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure
+         (cex-x (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 1) '(-1.0078125)) 'bf16)))
+         (cex-ref (bf16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure
                     (ops/t-cast (ops/t-add (ops/t-mul (ops/t-cast cex-x0 'f32) (ops/t-add (ops/t-cast cex-y 'f32) cex-bf))
                                            (ops/t-cast cex-x 'f32)) 'bf16))) nil))
          (cex-args (list (sim/sim-arg-slice 'u16 (sim/sim-buf-with-id (buf-bf16-read '(1.0078125)) 1))
@@ -952,9 +952,9 @@
          (_x3c (sim-bf16-sln-single-round-cex!))
          (_x4 (check-bias-never-dropped!))
          ;; 2c. Real autograd DAG pattern matching across F2/B2 (AMP f32 & bf16 w/b), F3/B3, and F4/B4 (t-layernorm).
-         (xb (ten/ml-eval-pure (ops/t-cast (ten/tensor-ones '(4 16) 'f32) 'bf16)))
-         (wb (ten/ml-eval-pure (ops/t-cast (ten/tensor-ones '(16) 'f32) 'bf16)))
-         (bb (ten/ml-eval-pure (ops/t-cast (ten/tensor-zeros '(16) 'f32) 'bf16)))
+         (xb (ops/ml-eval-pure (ops/t-cast (ten/tensor-ones '(4 16) 'f32) 'bf16)))
+         (wb (ops/ml-eval-pure (ops/t-cast (ten/tensor-ones '(16) 'f32) 'bf16)))
+         (bb (ops/ml-eval-pure (ops/t-cast (ten/tensor-zeros '(16) 'f32) 'bf16)))
          (wf (ten/tensor-ones '(16) 'f32)) (bf (ten/tensor-zeros '(16) 'f32))
          ;; Form F2/B2 with f32 gamma/beta
          (p2 (put (put (put (map) "x" xb) "w" wf) "b" bf))
@@ -997,8 +997,8 @@
          (_m4v (check-b4-var-term! v4))
          (_m4s (check-b4-shape-keepdim! v4))
          ;; 2d. DCN multi-consumer x0/Q training fusion (f32 + bf16 widened + native bf16) + Mock-CUDA mm memoization.
-         (dw0 (ten/ml-eval-pure (ops/t-cast (ten/tensor-ones '(16 16) 'f32) 'bf16)))
-         (dw1 (ten/ml-eval-pure (ops/t-cast (ten/tensor-ones '(16 16) 'f32) 'bf16)))
+         (dw0 (ops/ml-eval-pure (ops/t-cast (ten/tensor-ones '(16 16) 'f32) 'bf16)))
+         (dw1 (ops/ml-eval-pure (ops/t-cast (ten/tensor-ones '(16 16) 'f32) 'bf16)))
          (dp (put (put (put (put (put (map) "x" xb) "w0" dw0) "b0" bb) "w1" dw1) "b1" bb))
          (dcn-vg (ag/value-and-grad
                    (lambda (p)
@@ -1073,7 +1073,7 @@
 ;; Runs one valid CPU EmbeddingBag case on both eager and compiled plan, asserting bit-exact parity vs ml-eval-pure.
 (def- cpu-eb-both-ok! ((sess rt/RtSession) (dt sym) (lbl str) (tbl ten/Tensor) (vals ten/Tensor)
                        (offs ten/Tensor) (w any) (mode sym)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((ref (half-bits dt (ten/tensor-to-list (ten/ml-eval-pure (ops/t-embedding-bag tbl vals offs w mode)))))
+  (let* ((ref (half-bits dt (ops/tensor-to-list (ops/ml-eval-pure (ops/t-embedding-bag tbl vals offs w mode)))))
          (ut (ok! "up tbl" (xrt/ml-upload-tensor! sess tbl)))
          (uv (ok! "up val" (xrt/ml-upload-tensor! sess vals)))
          (uo (ok! "up off" (xrt/ml-upload-tensor! sess offs)))
@@ -1110,9 +1110,9 @@
 ;; empty-bags/L=0/i32/i64 match ml-eval-pure bit-for-bit).
 (def- check-cpu-eb-csr-dt! ((sess rt/RtSession) (dt sym)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((tag (cat "cpu-eb-" (str dt)))
-         (t1 (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 1) '(1.0)) dt)))
-         (t4 (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(4 2) '(1.0 -0.5 0.25 2.0 -1.5 0.75 3.0 0.125)) dt)))
-         (w3 (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(3) '(0.5 -1.25 2.0)) dt))))
+         (t1 (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 1) '(1.0)) dt)))
+         (t4 (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(4 2) '(1.0 -0.5 0.25 2.0 -1.5 0.75 3.0 0.125)) dt)))
+         (w3 (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(3) '(0.5 -1.25 2.0)) dt))))
     ;; 1. Unused OOB index outside bags: table=[[1.0]], values=[-1, 0], offsets=[1, 2] -> [[1.0]] on BOTH eager & plan!
     (cpu-eb-both-ok! sess dt (cat tag " unused-oob-outside-bags") t1
                      (ten/tensor-from-i32-list '(2) '(-1 0)) (ten/tensor-from-i32-list '(2) '(1 2)) nil 'sum)
@@ -1216,29 +1216,29 @@
 (def- check-emb-half-pure-cpu! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((vals2 (ten/tensor-from-i32-list '(2) '(0 1)))
          (offs1 (ten/tensor-from-i32-list '(2) '(0 2)))
-         (tbl-bf (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 2) '(1.0 50000.0 0.001953125 50000.0)) 'bf16)))
-         (tbl-f16 (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 2) '(1.0 50000.0 0.000244140625 50000.0)) 'f16)))
+         (tbl-bf (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 2) '(1.0 50000.0 0.001953125 50000.0)) 'bf16)))
+         (tbl-f16 (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 2) '(1.0 50000.0 0.000244140625 50000.0)) 'f16)))
          (eb-bf (ops/t-embedding-bag tbl-bf vals2 offs1 nil 'sum))
          (eb-f16 (ops/t-embedding-bag tbl-f16 vals2 offs1 nil 'sum))
-         (p-bf (ten/tensor-to-list (ten/ml-eval-pure eb-bf)))
-         (p-f16 (ten/tensor-to-list (ten/ml-eval-pure eb-f16)))
+         (p-bf (ops/tensor-to-list (ops/ml-eval-pure eb-bf)))
+         (p-f16 (ops/tensor-to-list (ops/ml-eval-pure eb-f16)))
          ;; [2^25, 1.0, -2^25] bf16 cancellation: f32 accumulation gives 0.0 (not f64's 1.0) in both fwd and bwd!
          (p25 33554432.0) (m25 (f64- 0.0 p25))
-         (tbl-c (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(3 1) (list p25 1.0 m25)) 'bf16)))
+         (tbl-c (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(3 1) (list p25 1.0 m25)) 'bf16)))
          (vc (ten/tensor-from-i32-list '(3) '(0 1 2))) (oc (ten/tensor-from-i32-list '(2) '(0 3)))
          (eb-c (ops/t-embedding-bag tbl-c vc oc nil 'sum))
-         (p-c (ten/tensor-to-list (ten/ml-eval-pure eb-c)))
-         (g-c (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(3 1) (list p25 1.0 m25)) 'bf16)))
+         (p-c (ops/tensor-to-list (ops/ml-eval-pure eb-c)))
+         (g-c (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(3 1) (list p25 1.0 m25)) 'bf16)))
          (vc0 (ten/tensor-from-i32-list '(3) '(0 0 0))) (oc3 (ten/tensor-from-i32-list '(4) '(0 1 2 3)))
          (bwd-c (ops/t-embedding-bag-bwd g-c vc0 oc3 nil 2 'sum))
-         (p-bc (ten/tensor-to-list (ten/ml-eval-pure bwd-c)))
+         (p-bc (ops/tensor-to-list (ops/ml-eval-pure bwd-c)))
          ;; Weighted sum & mean f16/bf16 backward parity.
-         (w-bf (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2) '(0.5 1.5)) 'bf16)))
-         (w-f16 (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2) '(0.5 1.5)) 'f16)))
+         (w-bf (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2) '(0.5 1.5)) 'bf16)))
+         (w-f16 (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2) '(0.5 1.5)) 'f16)))
          (eb-bfw (ops/t-embedding-bag tbl-bf vals2 offs1 w-bf 'sum))
          (eb-f16m (ops/t-embedding-bag tbl-f16 vals2 offs1 nil 'mean))
-         (g2-bf (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 2) '(1.25 -0.75)) 'bf16)))
-         (g2-f16 (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 2) '(1.25 -0.75)) 'f16)))
+         (g2-bf (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 2) '(1.25 -0.75)) 'bf16)))
+         (g2-f16 (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(1 2) '(1.25 -0.75)) 'f16)))
          (bwd-bf (ops/t-embedding-bag-bwd g2-bf vals2 offs1 w-bf 2 'sum))
          (bwd-f16 (ops/t-embedding-bag-bwd g2-f16 vals2 offs1 nil 2 'mean))
          ;; CPU eager ml-run! execution of all half-precision embedding-bag fwd & bwd graphs.
@@ -1255,7 +1255,7 @@
          (co (ok! "cpu half eb plan run" (xrt/ml-plan-run! sess cpl (list ut uv uo ug) nil)))
          (c0 (ok! "dl cpu plan fwd" (xrt/ml-to-host-list! sess (at co 0))))
          (c1 (ok! "dl cpu plan bwd" (xrt/ml-to-host-list! sess (at co 1))))
-         (p-pm (ten/tensor-to-list (ten/ml-eval-pure (ops/t-embedding-bag-bwd g2-bf vals2 offs1 nil 2 'mean)))))
+         (p-pm (ops/tensor-to-list (ops/ml-eval-pure (ops/t-embedding-bag-bwd g2-bf vals2 offs1 nil 2 'mean)))))
     (assert-eq "bf16 pure [1,50000]+[1/512,50000] == (1.0 99840.0)" '(1.0 99840.0) p-bf)
     (assert-eq "f16 pure [1,50000]+[1/4096,50000] == (1.0 +inf)" (list 15360 31744) (f16-bits-lp p-f16 nil))
     (assert-eq "bf16 pure [2^25,1,-2^25] fwd == 0.0" '(0.0) p-c)
@@ -1265,13 +1265,13 @@
     (assert-eq "cpu bf16 cancel fwd == pure bits" (bf16-bits-lp p-c nil) (bf16-bits-lp (dl-out! sess outs 2) nil))
     (assert-eq "cpu bf16 cancel bwd == pure bits" (bf16-bits-lp p-bc nil) (bf16-bits-lp (dl-out! sess outs 3) nil))
     (assert-eq "cpu bf16 weighted fwd == pure bits"
-               (bf16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure eb-bfw)) nil) (bf16-bits-lp (dl-out! sess outs 4) nil))
+               (bf16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure eb-bfw)) nil) (bf16-bits-lp (dl-out! sess outs 4) nil))
     (assert-eq "cpu f16 mean fwd == pure bits"
-               (f16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure eb-f16m)) nil) (f16-bits-lp (dl-out! sess outs 5) nil))
+               (f16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure eb-f16m)) nil) (f16-bits-lp (dl-out! sess outs 5) nil))
     (assert-eq "cpu bf16 weighted bwd == pure bits"
-               (bf16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure bwd-bf)) nil) (bf16-bits-lp (dl-out! sess outs 6) nil))
+               (bf16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure bwd-bf)) nil) (bf16-bits-lp (dl-out! sess outs 6) nil))
     (assert-eq "cpu f16 mean bwd == pure bits"
-               (f16-bits-lp (ten/tensor-to-list (ten/ml-eval-pure bwd-f16)) nil) (f16-bits-lp (dl-out! sess outs 7) nil))
+               (f16-bits-lp (ops/tensor-to-list (ops/ml-eval-pure bwd-f16)) nil) (f16-bits-lp (dl-out! sess outs 7) nil))
     (assert-eq "cpu plan bf16 fwd == pure bits" (bf16-bits-lp p-bf nil) (bf16-bits-lp c0 nil))
     (assert-eq "cpu plan bf16 bwd == pure bits" (bf16-bits-lp p-pm nil) (bf16-bits-lp c1 nil))
     ;; Opus M1: O(L*D) CPU plan & CPU eager on large V=100000, D=4, L=2 (bf16 & f16) + empty L=0 edge case.
@@ -1395,7 +1395,7 @@
          ;; High-level ops/t-embedding-bag on 3 f16 tables coalesces into 1 EMB_BAG_MULTI 3 + 1 EMB_BAG_BWD_MULTI 3!
          (ms (ok! "start mock g3" (rt/rt-start mock-bin "cuda")))
          (mh0 (live-handles! ms))
-         (f16t (ten/ml-eval-pure (ops/t-cast (ten/tensor-ones '(4 8) 'f32) 'f16)))
+         (f16t (ops/ml-eval-pure (ops/t-cast (ten/tensor-ones '(4 8) 'f32) 'f16)))
          (mt0 (ok! "m t0" (xrt/ml-upload-tensor! ms f16t)))
          (mt1 (ok! "m t1" (xrt/ml-upload-tensor! ms f16t)))
          (mt2 (ok! "m t2" (xrt/ml-upload-tensor! ms f16t)))
@@ -1425,7 +1425,7 @@
                      (xrt/ml-run! ms (list (ops/t-embedding-bag mt0 mv0 mo nil 'sum)) nil)))
          (_ej2 (err! "cuda eager rejects bf16 embedding-bag-bwd"
                      (xrt/ml-run! ms (list (ops/t-embedding-bag-bwd
-                                            (ten/ml-eval-pure (ops/t-cast (ten/tensor-ones '(2 4) 'f32) 'bf16))
+                                            (ops/ml-eval-pure (ops/t-cast (ten/tensor-ones '(2 4) 'f32) 'bf16))
                                             mv0 mo nil 16384 'sum)) nil)))
          ;; Sol H1 + Neon L1 + Opus Nit #4: runtime dynamic SET_DETERMINISTIC + CUDA Graph invalidation on ONE compiled
          ;; large (V=9000, bf16) embedding-bag-bwd plan (never recompiled!).

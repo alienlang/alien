@@ -373,7 +373,7 @@
       (assert-err "cpu_emit fast-pw rejects float rem cleanly" (ce/emit-c11 bad-frem-k)))
 
     ;; 3a. fuse_rt f16 & bf16 compiled graph support (fill + tril-mask + add).
-    (let* ((x16 (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 2) '(1.0 2.0 3.0 4.0)) 'f16)))
+    (let* ((x16 (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 2) '(1.0 2.0 3.0 4.0)) 'f16)))
            (cg16 (assert-ok "compile f16 graph"
                    (frt/ml-compile-plan sess "r3_f16" 1
                      (lambda ((ins any)) -> any
@@ -385,7 +385,7 @@
                      nil)))
            (o16 (assert-ok "exec f16 graph" (frt/ml-exec-compiled! sess cg16 (list x16) nil)))
            (v16 (assert-ok "dl f16 graph" (xrt/ml-to-host-list! sess (car o16))))
-           (xbf (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 2) '(1.0 2.0 3.0 4.0)) 'bf16)))
+           (xbf (ops/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(2 2) '(1.0 2.0 3.0 4.0)) 'bf16)))
            (cgbf (assert-ok "compile bf16 graph"
                    (frt/ml-compile-plan sess "r3_bf16" 1
                      (lambda ((ins any)) -> any
@@ -469,8 +469,8 @@
     (reverse acc)
     (let* ((xp (replace-nth-f64 xs i (f64+ (nth i xs) eps)))
            (xm (replace-nth-f64 xs i (f64- (nth i xs) eps)))
-           (lp (car (ten/tensor-to-list (ten/ml-eval-pure (f (ten/tensor-from-f64-list (list n) xp))))))
-           (lm (car (ten/tensor-to-list (ten/ml-eval-pure (f (ten/tensor-from-f64-list (list n) xm))))))
+           (lp (car (ops/tensor-to-list (ops/ml-eval-pure (f (ten/tensor-from-f64-list (list n) xp))))))
+           (lm (car (ops/tensor-to-list (ops/ml-eval-pure (f (ten/tensor-from-f64-list (list n) xm))))))
            (g (f64/ (f64- lp lm) (f64* 2.0 eps))))
       (fd-grad-1d-loop f xs (fx+ i 1) n eps (cons g acc)))))
 
@@ -481,9 +481,9 @@
          (pinf (num/f64-inf))
          (nanv (f64/ 0.0 0.0))
          (x (ten/tensor-from-f64-list '(4) (list ninf 0.0 pinf nanv)))
-         (gs (ten/tensor-to-list (ten/ml-eval-pure
+         (gs (ops/tensor-to-list (ops/ml-eval-pure
                (ag/grad (lambda ((p ten/Tensor)) -> ten/Tensor (ops/t-sum (ops/t-silu p) nil nil)) x))))
-         (gg (ten/tensor-to-list (ten/ml-eval-pure
+         (gg (ops/tensor-to-list (ops/ml-eval-pure
                (ag/grad (lambda ((p ten/Tensor)) -> ten/Tensor (ops/t-sum (ops/t-gelu p) nil nil)) x)))))
     (assert-close "silu grad(-Inf) == 0.0" 0.0 (nth 0 gs) 0.0)
     (assert-close "silu grad(0.0) == 0.5" 0.5 (nth 1 gs) 1.0e-12)
@@ -508,7 +508,7 @@
                     (cat3 (ops/t-concat (list act act act) -1)))
                (ops/t-add (ops/t-sum (ops/t-mul cat2 cat2) nil nil)
                           (ops/t-sum cat3 nil nil)))))
-         (g-ad (ten/tensor-to-list (ten/ml-eval-pure (ag/grad loss-fn (ten/tensor-from-f64-list '(8) xs)))))
+         (g-ad (ops/tensor-to-list (ops/ml-eval-pure (ag/grad loss-fn (ten/tensor-from-f64-list '(8) xs)))))
          (g-fd (fd-grad-1d-loop loss-fn xs 0 8 1.0e-6 nil))
          (diff (max-abs-diff g-ad g-fd 0.0)))
     (assert-true "autograd rope-offset/rmsnorm/silu/concat gradcheck <= 1e-6" (f64< diff 1.0e-6)))
@@ -526,7 +526,7 @@
     acc
     (let ((k (car ks)))
       (cast-param-map (cdr ks) params dt
-                      (put acc k (ten/ml-eval-pure (ops/t-cast (get params k) dt)))))))
+                      (put acc k (ops/ml-eval-pure (ops/t-cast (get params k) dt)))))))
 
 ;; Tests Llama-3 f16/bf16 RoPE with rope-theta=500000, flash_attn dim guards, and bpe edge-cache cases.
 (def- test-llama-flash-bpe! () -> any (!io !try)
@@ -536,14 +536,14 @@
          (p16 (cast-param-map (map-keys p32) p32 'f16 (map)))
          (pbf (cast-param-map (map-keys p32) p32 'bf16 (map)))
          (prompt '(1 5 9 3))
-         (l32 (ten/tensor-to-list (ten/ml-eval-pure (llama/llama-forward cfg p32 prompt))))
-         (l16 (ten/tensor-to-list (ten/ml-eval-pure (llama/llama-forward cfg p16 prompt))))
+         (l32 (ops/tensor-to-list (ops/ml-eval-pure (llama/llama-forward cfg p32 prompt))))
+         (l16 (ops/tensor-to-list (ops/ml-eval-pure (llama/llama-forward cfg p16 prompt))))
          (diff16 (max-abs-diff l32 l16 0.0))
          ;; Also test prefill + decode-step in f16 matches full f16 forward!
          (pre16 (llama/llama-prefill cfg p16 '(1 5 9)))
          (st16 (llama/llama-decode-step cfg p16 3 (cdr pre16)))
-         (dec16 (ten/tensor-to-list (ten/ml-eval-pure (car st16))))
-         (full16-last (ten/tensor-to-list (ten/ml-eval-pure (ten/t-slice (llama/llama-forward cfg p16 prompt) 1 3 4))))
+         (dec16 (ops/tensor-to-list (ops/ml-eval-pure (car st16))))
+         (full16-last (ops/tensor-to-list (ops/ml-eval-pure (ten/t-slice (llama/llama-forward cfg p16 prompt) 1 3 4))))
          (dec-diff16 (max-abs-diff full16-last dec16 0.0))
          ;; Test bf16 decode at pos 256 vs 257 (previously collapsed to identical bf16 angle!).
          (kv0 (llama/llama-kvcache-init cfg 1 512 'bf16))
@@ -551,8 +551,8 @@
          (kv257 (llama/make-llamakvcache (llama/llamakvcache-layers kv0) 257 512 1))
          (s256 (llama/llama-decode-step cfg pbf 7 kv256))
          (s257 (llama/llama-decode-step cfg pbf 7 kv257))
-         (k256 (ten/tensor-to-list (ten/ml-eval-pure (ten/t-slice (car (car (llama/llamakvcache-layers (cdr s256)))) 1 256 257))))
-         (k257 (ten/tensor-to-list (ten/ml-eval-pure (ten/t-slice (car (car (llama/llamakvcache-layers (cdr s257)))) 1 257 258))))
+         (k256 (ops/tensor-to-list (ops/ml-eval-pure (ten/t-slice (car (car (llama/llamakvcache-layers (cdr s256)))) 1 256 257))))
+         (k257 (ops/tensor-to-list (ops/ml-eval-pure (ten/t-slice (car (car (llama/llamakvcache-layers (cdr s257)))) 1 257 258))))
          (pos-diff (max-abs-diff k256 k257 0.0)))
     (assert-true "f16 Llama-3 rope-theta=500k matches f32 within 5e-3" (f64< diff16 5.0e-3))
     (assert-true "f16 Llama-3 decode-step matches full forward" (f64< dec-diff16 2.0e-3))

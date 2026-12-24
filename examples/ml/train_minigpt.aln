@@ -105,7 +105,7 @@
            (_dt (assert-true (cat "reloaded dtype " k)
                              (equal (ten/tensor-dtype t1) (ten/tensor-dtype t2))))
            (_vs (assert-true (cat "reloaded values " k)
-                             (equal (ten/tensor-to-list t1) (ten/tensor-to-list t2)))))
+                             (equal (ops/tensor-to-list t1) (ops/tensor-to-list t2)))))
       (verify-reloaded-params expected actual (cdr ks)))))
 
 ;; Runs the end-to-end 2-layer MiniGPT training demo and saves/reloads a .safetensors checkpoint.

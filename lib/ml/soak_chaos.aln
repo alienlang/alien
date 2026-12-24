@@ -9,7 +9,6 @@
   (import str :as s)
   (import common_util :as _cu)
   (import sjson :as sjson)
-  (import ml.num :as num)
   (import ml.bin_codec :as bc)
   (import ml.tensor :as ten)
   (import ml.ops :as ops)
@@ -274,7 +273,7 @@
 
   ;; Extracts the scalar float value from a 1-element tensor.
   (def- tensor-scalar-item ((x ten/Tensor)) -> f64
-    (to-f64 (car (ten/tensor-to-list x))))
+    (to-f64 (car (ten/tensor-to-list (ops/ml-eval-pure x)))))
 
   ;; Runs one DLRM reverse-mode AD training step, returning (list params' opt-state' loss-f64).
   (def- dlrm-train-one-step ((cfg rec/DlrmCfg) (params (map str (map str ten/Tensor)))
@@ -391,7 +390,7 @@
                          (batch SyntheticBatch)) -> (list f64)
     (let ((logits (rec/dlrm-forward-csr cfg params (syntheticbatch-dense-x batch)
                                         (syntheticbatch-csr-bags batch) nil)))
-      (ten/tensor-to-list logits)))
+      (ten/tensor-to-list (ops/ml-eval-pure logits))))
 
   ;; Computes the maximum absolute difference between two equal-length f64 lists.
   (def- max-abs-diff-loop ((xs (list f64)) (ys (list f64)) (acc f64)) -> f64
@@ -426,7 +425,7 @@
         (if (or (null tb)
                 (not (eq (ten/tensor-dtype ta) (ten/tensor-dtype tb)))
                 (not (equal (ten/tensor-shape ta) (ten/tensor-shape tb)))
-                (not (f32-lists-exact-p (ten/tensor-to-list ta) (ten/tensor-to-list tb))))
+                (not (f32-lists-exact-p (ops/tensor-to-list ta) (ops/tensor-to-list tb))))
           nil
           (params-exact-loop (cdr ks) a b)))))
 

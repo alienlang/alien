@@ -116,13 +116,15 @@
   (def- (map-strs a !e) ((f (fn (a) str !e)) (xs (list a))) -> (list str) !e
     (if (null xs) nil (cons (f (car xs)) (map-strs f (cdr xs)))))
 
+  ;; A named pure predicate keeps the ISA scan statically callable in effectful serving programs.
+  (def- flag-line-p ((l str)) -> bool (or (s/starts-with l "flags") (s/starts-with l "Features")))
+
   ;; Fingerprints the host's ISA extensions, from the first cpuinfo line listing CPU flags (x86 "flags", AArch64 "Features"),
   ;; to avoid reusing a native daemon that could SIGILL.
   (def- host-isa-tag () -> str !fs-ro
     (if (not (sh/file-p "/proc/cpuinfo"))
       "isa=unknown"
-      (let* ((flag-line-p (lambda ((l str)) -> bool (or (s/starts-with l "flags") (s/starts-with l "Features"))))
-             (line (list-head-or (keep-if flag-line-p (s/split-lines (read-file "/proc/cpuinfo")) nil) ""))
+      (let* ((line (list-head-or (keep-if flag-line-p (s/split-lines (read-file "/proc/cpuinfo")) nil) ""))
              (isa (s/sort-strings (keep-if isa-flag-p (s/split-ws line) nil))))
         (cat "isa=" (string-join isa ",")))))
 

@@ -82,7 +82,7 @@
 
 ;; Evaluates a tensor with the pure reference evaluator into a list of f64.
 (def- tl ((t ten/Tensor)) -> (list any)
-  (ten/tensor-to-list t))
+  (ops/tensor-to-list t))
 
 ;; Formats an f64 as a round-trippable decimal token.
 (def- fs ((x f64)) -> str

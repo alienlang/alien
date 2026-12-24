@@ -17,6 +17,7 @@
 (import cli :as cli)
 (import ml.math_pure :as mp)
 (import ml.tensor :as ten)
+(import ml.ops :as ops)
 (import ml.runtime :as rt)
 (import ml.cuda_graph :as cg)
 (import ml.cuda_optim :as co)
@@ -491,7 +492,7 @@
            (xt (f32v->tensor (list bs din) xv))
            (bags (ctr-batch-bags-loop sp bi 0 (make-map)))
            (zt (rec/dlrm-forward-csr cfg params xt bags nil))
-           (zl (ten/tensor-to-list zt))
+           (zl (ops/tensor-to-list zt))
            ((dst1 !f64-vec) (write-list-f64v dst zl (fx* bi bs))))
       (eval-dlrm-batches-cpu cfg params sp (fx+ bi 1) dst1))))
 

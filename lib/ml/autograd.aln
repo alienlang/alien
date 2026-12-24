@@ -12,14 +12,13 @@
   (import ml.ops :as ops)
   (export tree-leaves tree-leaves-with-paths tree-map tree-map-with-path
           tree-map2 tree-fold tree-count-params
-          make-tag-leaf value-and-grad value-and-grad-tagged value-and-vjp grad grad-tagged)
+          make-tag-leaf value-and-grad value-and-grad-tagged value-and-vjp grad grad-tagged
+          value-and-grad-core grad-core grad-core-tagged)
 
   ;; 120-bit content-addressed tensor ID pair (lo60 . hi60).
   (type Id120 (pair i64 i64))
 
-  ;; ---------------------------------------------------------------------------
   ;; Small list, shape, and path helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff xs is a proper nil-terminated list.
   (def- proper-list-p ((xs any)) -> bool
@@ -72,9 +71,7 @@
   (def- float-dtype-p ((dt sym)) -> bool
     (or (eq dt 'f32) (eq dt 'f64) (eq dt 'bf16) (eq dt 'f16)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Canonical PyTree combinators
-  ;; ---------------------------------------------------------------------------
 
   ;; Pops n values from vals into left-to-right order, returning (elems . rest-vals).
   (def- pop-n-vals ((vals (list any)) (n i64) (acc any)) -> (pair any (list any))
@@ -373,9 +370,7 @@
   (def tree-count-params ((tree any)) -> i64
     (count-params-work (list tree) 0))
 
-  ;; ---------------------------------------------------------------------------
   ;; 120-bit ID set helpers keyed by fixnum id-lo with exact id-hi verification
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff target occurs in a collision bucket of id-hi values.
   ;; @opt-hot
@@ -411,9 +406,7 @@
         ((numberp v) (fx= v (ten/tensor-id-hi x)))
         (t (i64-member-p v (ten/tensor-id-hi x))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; TagLeaf identity and invocation trace-tag hashing
-  ;; ---------------------------------------------------------------------------
 
   ;; Wraps primal in a TagLeaf using a pre-mixed (leaf, trace-tag) hash state.
   (def- make-tag-leaf-with-base ((primal ten/Tensor) (path str) (leaf-base-h Id120) (trace-tag Id120)) -> ten/Tensor
@@ -436,9 +429,7 @@
       (let ((lf (car leaves)))
         (build-leaf-id-set (cdr leaves) (id-set-put acc (ten/tensor-id-lo lf) (ten/tensor-id-hi lf))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shallow structural collision check and fused iterative topological sort
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff two lists of Tensors have identical 120-bit IDs in order.
   (def- tensor-ids-eq-p ((as (list ten/Tensor)) (bs (list ten/Tensor))) -> bool
@@ -649,9 +640,7 @@
         (t
          (vec nil act nil)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; VJP shape, accumulation, and primitive helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Sums out prepended leading axes from x until its rank equals target-rank.
   (def- sum-leading-axes ((x ten/Tensor) (extra i64)) -> ten/Tensor
@@ -1132,45 +1121,28 @@
                              (da-raw (fast-bop 'mul dt sh dout (fast-bop 'mul dt sh b (fast-bop 'pow dt sh a (fast-bop 'sub dt sh b-safe one))))))
                         (fast-where dt sh b-is-zero zero da-raw)))))))
 
-  ;; Accumulates CSR bag cotangents for the table and any active sample weights.
-  (def- vjp-embedding-bag ((inputs (list ten/Tensor)) (attrs any) (dout ten/Tensor) (active any)
-                          (coll-p bool) (grads (!map any ten/Tensor))) -> (!map any ten/Tensor)
-    (let* ((table (car inputs))
-           (vals (car (cdr inputs)))
-           (offs (car (cdr (cdr inputs))))
-           (w-opt (if (pairp (cdr (cdr (cdr inputs)))) (car (cdr (cdr (cdr inputs)))) nil))
-           ((g1 (!map any ten/Tensor))
-            (if (active-has active coll-p table)
-              (let* ((v (car (ten/tensor-shape table)))
-                     (mode (if (fx= (car attrs) 0) 'sum 'mean)))
-                (accum-grad-known grads coll-p table (ops/t-embedding-bag-bwd dout vals offs w-opt v mode)))
-              grads)))
-      (if (and (not (null w-opt)) (active-has active coll-p w-opt))
-        (accum-grad-known g1 coll-p w-opt (index/embedding-bag-weight-cotangent table dout vals offs))
-        g1)))
+  ;; Optional rules emit at most four pairs; only the caller owns the mutable gradient map.
+  (type Cotangents (list (pair ten/Tensor ten/Tensor)))
 
-  ;; Adjoints the linear-in-dout bag backward and differentiates its optional sample weights.
-  (def- vjp-embedding-bag-bwd ((inputs (list ten/Tensor)) (attrs any) (dout ten/Tensor) (active any)
-                              (coll-p bool) (grads (!map any ten/Tensor))) -> (!map any ten/Tensor)
-    (let* ((gout (car inputs))
-           (vals (car (cdr inputs)))
-           (offs (car (cdr (cdr inputs))))
-           (w-opt (if (pairp (cdr (cdr (cdr inputs)))) (car (cdr (cdr (cdr inputs)))) nil))
-           ((g1 (!map any ten/Tensor))
-            (if (active-has active coll-p gout)
-              (accum-grad-known grads coll-p gout
-                                (if (fx= (car (ten/tensor-shape gout)) 0)
-                                  (ten/tensor-zeros (ten/tensor-shape gout) (ten/tensor-dtype gout))
-                                  (ops/t-embedding-bag dout vals offs w-opt
-                                                       (if (fx= (car (cdr attrs)) 0) 'sum 'mean))))
-              grads)))
-      (if (and (not (null w-opt)) (active-has active coll-p w-opt))
-        (accum-grad-known g1 coll-p w-opt (index/embedding-bag-weight-cotangent dout gout vals offs))
-        g1)))
+  ;; Defer constructing the cotangent until its input is known active.
+  (defmacro emit-when (flag pairs x d) `(if ,flag (cons (cons ,x ,d) ,pairs) ,pairs))
+
+  ;; Adjoint both directions of CSR bag pooling, including optional sample weights.
+  (def- vjp-embedding-bag ((inputs (list ten/Tensor)) (attrs any) (dout ten/Tensor) (active any)
+                          (coll-p bool) (bwd bool)) -> Cotangents
+    (let* ((x (car inputs)) (vals (cadr inputs)) (offs (at inputs 2))
+           (w (if (pairp (cdr (cddr inputs))) (at inputs 3) nil))
+           (n (car (ten/tensor-shape x)))
+           (mode (if (fx= (if bwd (cadr attrs) (car attrs)) 0) 'sum 'mean))
+           (dw (emit-when (and (not (null w)) (active-has active coll-p w)) nil w
+                          (index/embedding-bag-weight-cotangent (if bwd dout x) (if bwd x dout) vals offs))))
+      (emit-when (active-has active coll-p x) dw x
+                 (cond ((not bwd) (ops/t-embedding-bag-bwd dout vals offs w n mode))
+                       ((fx= n 0) (ten/tensor-zeros (ten/tensor-shape x) (ten/tensor-dtype x)))
+                       (t (ops/t-embedding-bag dout vals offs w mode))))))
 
   ;; Slices the packed HSTU backward result only for inputs with active cotangents.
-  (def- vjp-hstu-attn-fwd ((inputs (list ten/Tensor)) (attrs any) (dout ten/Tensor) (active any)
-                          (coll-p bool) (grads (!map any ten/Tensor))) -> (!map any ten/Tensor)
+  (def- vjp-hstu-attn-fwd ((inputs (list ten/Tensor)) (attrs any) (dout ten/Tensor) (active any) (coll-p bool)) -> Cotangents
     (let* ((q (car inputs))
            (k (car (cdr inputs)))
            (v (car (cdr (cdr inputs))))
@@ -1183,7 +1155,7 @@
            (v-act (active-has active coll-p v))
            (b-act (and (not (null b-opt)) (active-has active coll-p b-opt))))
       (if (not (or q-act k-act v-act b-act))
-        grads
+        nil
         (let* ((scale (car attrs))
                (norm-mode (car (cdr attrs)))
                (causal-p (car (cdr (cdr attrs))))
@@ -1191,33 +1163,28 @@
                (packed (ops/t-hstu-attn-bwd dout q k v offs b-opt scale norm-mode causal-p max-s))
                (qsh (ten/tensor-shape q))
                (n-qkv (ten/tensor-numel q))
-               ((g1 (!map any ten/Tensor))
-                (accum-when q-act grads q (ten/t-reshape (ten/t-slice packed 0 0 n-qkv) qsh)))
-               ((g2 (!map any ten/Tensor))
-                (accum-when k-act g1 k (ten/t-reshape (ten/t-slice packed 0 n-qkv (fx* 2 n-qkv)) qsh)))
-               ((g3 (!map any ten/Tensor))
-                (accum-when v-act g2 v (ten/t-reshape (ten/t-slice packed 0 (fx* 2 n-qkv) (fx* 3 n-qkv)) qsh))))
-          (accum-when b-act g3 b-opt
-                      (ten/t-reshape (ten/t-slice packed 0 (fx* 3 n-qkv) (fx+ (fx* 3 n-qkv) (ten/tensor-numel b-opt)))
-                                     (ten/tensor-shape b-opt)))))))
+               (end (fx* 3 n-qkv))
+               (db (emit-when b-act nil b-opt (ten/t-reshape (ten/t-slice packed 0 end (fx+ end (ten/tensor-numel b-opt)))
+                                                              (ten/tensor-shape b-opt))))
+               (dv (emit-when v-act db v (ten/t-reshape (ten/t-slice packed 0 (fx* 2 n-qkv) end) qsh)))
+               (dk (emit-when k-act dv k (ten/t-reshape (ten/t-slice packed 0 n-qkv (fx* 2 n-qkv)) qsh))))
+          (emit-when q-act dk q (ten/t-reshape (ten/t-slice packed 0 0 n-qkv) qsh))))))
 
   ;; Splits the packed dot-interaction backward result into dense and sparse cotangents.
-  (def- vjp-dot-interact-fwd ((inputs (list ten/Tensor)) (dout ten/Tensor) (active any) (coll-p bool)
-                             (grads (!map any ten/Tensor))) -> (!map any ten/Tensor)
+  (def- vjp-dot-interact-fwd ((inputs (list ten/Tensor)) (dout ten/Tensor) (active any) (coll-p bool)) -> Cotangents
     (let* ((dense (car inputs))
            (sparse (car (cdr inputs)))
            (d-act (active-has active coll-p dense))
            (s-act (active-has active coll-p sparse)))
       (if (not (or d-act s-act))
-        grads
+        nil
         (let* ((dsh (ten/tensor-shape dense))
                (ssh (ten/tensor-shape sparse))
                (n-dense (ten/tensor-numel dense))
                (n-sparse (ten/tensor-numel sparse))
                (packed (ops/t-dot-interact-bwd dout dense sparse))
-               ((g1 (!map any ten/Tensor))
-                (accum-when d-act grads dense (ten/t-reshape (ten/t-slice packed 0 0 n-dense) dsh))))
-          (accum-when s-act g1 sparse (ten/t-reshape (ten/t-slice packed 0 n-dense (fx+ n-dense n-sparse)) ssh))))))
+               (ds (emit-when s-act nil sparse (ten/t-reshape (ten/t-slice packed 0 n-dense (fx+ n-dense n-sparse)) ssh))))
+          (emit-when d-act ds dense (ten/t-reshape (ten/t-slice packed 0 0 n-dense) dsh))))))
 
   ;; Uses one packed LayerNorm backward for the active input, scale and optional bias.
   (def- vjp-layer-norm ((inputs (list ten/Tensor)) (attrs any) (dout ten/Tensor) (active any)
@@ -1254,32 +1221,58 @@
                  (sin (fast-uop 'cos dt sh (car inputs)))
                  (else (fast-uop 'neg dt sh (fast-uop 'sin dt sh (car inputs)))))))
 
-  ;; Computes VJP for deferred conv ops ('conv1d-f32, 'conv2d-f32, 'conv-transpose2d) via the op-attached expander
-  ;; so backward stays O(Kh * Kw) without linking conv lowering into ML apps that never build conv nodes.
-  (def- vjp-conv-deferred ((op sym) (out ten/Tensor) (inputs (list ten/Tensor)) (attrs any)
-                           (dout ten/Tensor) (active any) (coll-p bool)
-                           (grads (!map any ten/Tensor))) -> (!map any ten/Tensor)
-    (let* ((dt (ten/tensor-dtype out))
-           (x (car inputs))
-           (w (cadr inputs))
+  ;; Expansion produces only primitive nodes between the stamped inputs and output.
+  (def- backward-expanded ((out ten/Tensor) (tt Id120) (ids any) (dout ten/Tensor)) -> vec
+    (backward out tt ids (validate-loss-and-seed out dout) no-domain-vjp))
+
+  ;; Pulls dout back through the primitive expansion using the same plan and trace tag as value-and-vjp.
+  (def- conv-expansion-grads ((node ten/Tensor) (inputs (list ten/Tensor)) (dout ten/Tensor)) -> any
+    (let* ((pr (plan-and-hash-tree inputs "" (ten/h120-mix-str-pair '(819475278795290384 . 240303678491830418) "vjp")))
+           (tt (car pr))
+           (sr (stamp-from-plan (cdr pr) (ten/h120-mix-id-pair '(1042281423985958998 . 563887440075852148) (car tt) (cdr tt)) tt nil))
+           ((lid0 (!map i64 any)) (make-map))
+           (ids (build-leaf-id-set (at sr 2) lid0))
+           (out (ops/expand-conv-with node (at sr 0)))
+           (bw (backward-expanded out tt ids dout)))
+      (extract-grads-from-plan (at sr 1) (at bw 0) (at bw 1) (at bw 2))))
+
+  ;; Accumulates only active convolution gradients without capturing the op in a closure.
+  (def- vjp-conv-deferred ((out ten/Tensor) (inputs (list ten/Tensor))
+                           (dout ten/Tensor) (active any) (coll-p bool)) -> Cotangents
+    (let* ((x (car inputs)) (w (cadr inputs))
            (has-b (pairp (cddr inputs)))
            (b-opt (if has-b (car (cddr inputs)) nil))
            (x-act (active-has active coll-p x))
            (w-act (active-has active coll-p w))
            (b-act (and has-b (active-has active coll-p b-opt))))
-      (if (not (or x-act w-act b-act))
-        grads
-        (let* ((exp-fn (cdr (car (reverse attrs))))
-               (gs (cdr (value-and-vjp (lambda (ps) (funcall exp-fn op ps attrs dt)) inputs dout)))
-               ((g1 (!map any ten/Tensor)) (accum-when x-act grads x (car gs)))
-               ((g2 (!map any ten/Tensor)) (accum-when w-act g1 w (cadr gs))))
-          (accum-when b-act g2 b-opt (car (cddr gs)))))))
+      (if (not (or x-act w-act b-act)) nil
+        (let* ((gs (conv-expansion-grads out inputs dout))
+               (db (emit-when b-act nil b-opt (at gs 2))) (dw (emit-when w-act db w (cadr gs))))
+          (emit-when x-act dw x (car gs))))))
+
+  ;; Select the optional VJP rules at the AD entry point, not through metadata on untrusted nodes.
+  (type (DomainVjp !e) (fn (ten/Tensor ten/Tensor any bool) Cotangents !e))
+
+  ;; Core-only AD fails closed rather than silently dropping an unsupported cotangent.
+  (def- no-domain-vjp ((out ten/Tensor) (_d ten/Tensor) (_a any) (_c bool)) -> Cotangents
+    (error (cat "autograd: unsupported op in VJP: " (str (cadr (ten/tensor-node out))))))
+
+  ;; Recommendation and convolution rules are reachable only through full AD.
+  (def- domain-vjp ((out ten/Tensor) (dout ten/Tensor) (active any) (coll-p bool)) -> Cotangents
+    (let* ((nd (ten/tensor-node out)) (inputs (at nd 2)) (attrs (at nd 3)) (x (car inputs)))
+      (case (cadr nd)
+        ((embedding-bag embedding-bag-bwd) (vjp-embedding-bag inputs attrs dout active coll-p (eq (cadr nd) 'embedding-bag-bwd)))
+        (jagged-to-padded (emit-when (active-has active coll-p x) nil x (index/jagged-to-padded-cotangent x (cadr inputs) dout)))
+        (padded-to-jagged (emit-when (active-has active coll-p x) nil x (index/padded-to-jagged-cotangent x (cadr inputs) dout)))
+        (hstu-attn-fwd (vjp-hstu-attn-fwd inputs attrs dout active coll-p))
+        (dot-interact-fwd (vjp-dot-interact-fwd inputs dout active coll-p))
+        ((conv1d-f32 conv2d-f32 conv-transpose2d) (vjp-conv-deferred out inputs dout active coll-p))
+        (else (no-domain-vjp out dout active coll-p)))))
 
   ;; Computes VJP for a single active op node and accumulates directly into grads, pruning inactive inputs.
-  (def- vjp-op-accum ((op sym) (out ten/Tensor) (inputs (list ten/Tensor)) (attrs any)
-                      (dout ten/Tensor) (active any) (coll-p bool)
-                      (dt0 sym) (cpool (? vec))
-                      (grads (!map any ten/Tensor))) -> (!map any ten/Tensor)
+  (def- (vjp-op-accum !e) ((op sym) (out ten/Tensor) (inputs (list ten/Tensor)) (attrs any)
+                            (dout ten/Tensor) (active any) (coll-p bool) (dt0 sym) (cpool (? vec))
+                            (domain (DomainVjp !e)) (grads (!map any ten/Tensor))) -> (!map any ten/Tensor) !e
     (case op
       ;; Hottest binary & matmul ops first
       (add
@@ -1344,34 +1337,15 @@
       (pow
        (vjp-pow out inputs dout active coll-p dt0 cpool grads))
       ((max min) (minmax-vjp (if (eq op 'max) 'gt 'lt)))
-      (embedding-bag
-       (vjp-embedding-bag inputs attrs dout active coll-p grads))
-      (embedding-bag-bwd
-       (vjp-embedding-bag-bwd inputs attrs dout active coll-p grads))
-      (jagged-to-padded
-       (let ((vals (car inputs)))
-         (accum-active grads vals (index/jagged-to-padded-cotangent vals (cadr inputs) dout))))
-      (padded-to-jagged
-       (let ((dense (car inputs)))
-         (accum-active grads dense (index/padded-to-jagged-cotangent dense (cadr inputs) dout))))
-      (hstu-attn-fwd
-       (vjp-hstu-attn-fwd inputs attrs dout active coll-p grads))
-      (dot-interact-fwd
-       (vjp-dot-interact-fwd inputs dout active coll-p grads))
       (layer-norm
        (vjp-layer-norm inputs attrs dout active coll-p grads))
       (layer-norm-bwd
        (layer-norm-bwd-vjp inputs attrs dout active coll-p grads))
-      ((conv1d-f32 conv2d-f32 conv-transpose2d)
-       (vjp-conv-deferred op out inputs attrs dout active coll-p grads))
       ;; No-grad ops (comparisons, generators, non-differentiable indexing)
       ((eq ne lt le gt ge fill arange tril-mask argsort bucketize) grads)
-      (else
-       (error (cat "autograd: unsupported op in VJP: " (str op))))))
+      (else (accum-pairs grads coll-p (domain out dout active coll-p)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Fused CPU backward hints for annotated composite forward ops
-  ;; ---------------------------------------------------------------------------
   ;;
   ;; ops.aln annotates f32 composites (rmsnorm, layernorm, softmax, swiglu, rope, sdpa,
   ;; cross-entropy) with a CpuFusion forward hint. Their portable primitive VJP is still
@@ -1545,8 +1519,8 @@
   ;; cotangent with its CPU_*_BWD verb. Returns (ok . pairs), or nil to use the ordinary primitive VJP
   ;; (no backward verb, mismatched cotangent, aliased hint inputs, an interior node sharing a hint input's
   ;; ID, or an interior the hint does not cover).
-  (def- fused-vjp-plan ((cur ten/Tensor) (dout ten/Tensor) (active any) (coll-p bool)
-                        (dt0 sym) (cpool (? vec))) -> any
+  (def- (fused-vjp-plan !e) ((cur ten/Tensor) (dout ten/Tensor) (active any) (coll-p bool)
+                             (dt0 sym) (cpool (? vec)) (domain (DomainVjp !e))) -> any !e
     (let ((hint (ops/tensor-cpu-fusion cur)))
       (if (or (null hint) (not (fused-bwd-verb-p (ops/cpufusion-verb hint))))
         nil
@@ -1562,7 +1536,7 @@
                 nil
                 (let* (((g0 (!map any ten/Tensor)) (make-map))
                        (k (if coll-p (ten/tensor-id cur) (ten/tensor-id-lo cur)))
-                       (local (backward-loop (car walk) active coll-p dt0 cpool nil (put g0 k dout))))
+                       (local (backward-loop (car walk) active coll-p dt0 cpool nil domain (put g0 k dout))))
                   (cons 'ok (fused-collect ins 0 (ops/cpufusion-verb hint) ins (ops/cpufusion-args hint)
                                            cur dout local active coll-p nil))))))))))
 
@@ -1572,38 +1546,36 @@
       grads
       (accum-pairs (accum-grad-known grads coll-p (car (car pairs)) (cdr (car pairs))) coll-p (cdr pairs))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Phase 3: Reverse cotangent accumulation
-  ;; ---------------------------------------------------------------------------
 
   ;; Walks active reverse topological order to accumulate cotangents into active nodes. With fuse
   ;; set, fused composites take fused-vjp-plan; the local interior walk passes nil (primitive VJPs only).
-  (def- backward-loop ((topo-rev (list ten/Tensor)) (active any) (coll-p bool)
-                       (dt0 sym) (cpool (? vec)) (fuse bool)
-                       (grads (!map any ten/Tensor))) -> (!map any ten/Tensor)
+  (def- (backward-loop !e) ((topo-rev (list ten/Tensor)) (active any) (coll-p bool)
+                            (dt0 sym) (cpool (? vec)) (fuse bool) (domain (DomainVjp !e))
+                            (grads (!map any ten/Tensor))) -> (!map any ten/Tensor) !e
     (if (null topo-rev)
       grads
       (let* ((cur (car topo-rev))
              (k (if coll-p (ten/tensor-id cur) (ten/tensor-id-lo cur)))
              (dout (get grads k)))
         (if (null dout)
-          (backward-loop (cdr topo-rev) active coll-p dt0 cpool fuse grads)
+          (backward-loop (cdr topo-rev) active coll-p dt0 cpool fuse domain grads)
           (let ((node (ten/tensor-node cur)))
             (if (eq (car node) 'op)
-              (let ((plan (if (and fuse (pairp (cddr (cddr node)))) (fused-vjp-plan cur dout active coll-p dt0 cpool) nil)))
+              (let ((plan (if (and fuse (pairp (cddr (cddr node)))) (fused-vjp-plan cur dout active coll-p dt0 cpool domain) nil)))
                 (if (null plan)
                   (let* ((op (car (cdr node)))
                          (inputs (car (cdr (cdr node))))
                          (attrs (car (cdr (cdr (cdr node)))))
-                         ((grads1 (!map any ten/Tensor)) (vjp-op-accum op cur inputs attrs dout active coll-p dt0 cpool grads)))
-                    (backward-loop (cdr topo-rev) active coll-p dt0 cpool fuse grads1))
-                  (backward-loop (cdr topo-rev) active coll-p dt0 cpool fuse (accum-pairs grads coll-p (cdr plan)))))
+                         ((grads1 (!map any ten/Tensor)) (vjp-op-accum op cur inputs attrs dout active coll-p dt0 cpool domain grads)))
+                    (backward-loop (cdr topo-rev) active coll-p dt0 cpool fuse domain grads1))
+                  (backward-loop (cdr topo-rev) active coll-p dt0 cpool fuse domain (accum-pairs grads coll-p (cdr plan)))))
               ;; Only active foreign TagLeafs appear in topo-rev (own TagLeafs are omitted).
-              (backward-loop (cdr topo-rev) active coll-p dt0 cpool fuse
+              (backward-loop (cdr topo-rev) active coll-p dt0 cpool fuse domain
                              (accum-grad-known grads coll-p (car (cdr node)) dout))))))))
 
   ;; Runs fused O(V+E) reverse-mode AD and returns #(grad-map active coll-p).
-  (def- backward ((loss ten/Tensor) (trace-tag Id120) (leaf-id-set any) (seed ten/Tensor)) -> vec
+  (def- (backward !e) ((loss ten/Tensor) (trace-tag Id120) (leaf-id-set any) (seed ten/Tensor) (domain (DomainVjp !e))) -> vec !e
     (let* ((tm (topo-sort-and-mark loss trace-tag leaf-id-set))
            (active-topo-rev (at tm 0))
            (active (at tm 1))
@@ -1620,7 +1592,7 @@
                         nil))
                (lk (if coll-p (ten/tensor-id loss) (ten/tensor-id-lo loss)))
                ((grads1 (!map any ten/Tensor))
-                (backward-loop active-topo-rev active coll-p dt0 cpool t (put grads0 lk seed))))
+                (backward-loop active-topo-rev active coll-p dt0 cpool t domain (put grads0 lk seed))))
           (vec grads1 active coll-p)))))
 
   ;; Looks up the cotangent for a stamped leaf, returning shaped zeros if unused or inactive.
@@ -1634,9 +1606,7 @@
             g))
         (ten/tensor-zeros (ten/tensor-shape stamped-leaf) (ten/tensor-dtype stamped-leaf)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Single-pass leaf tree planning, stamping, and gradient extraction
-  ;; ---------------------------------------------------------------------------
 
   ;; Hashes a flat string-keyed tensor map in one pass, returning (trace-tag . rev-k-p-v) or nil if non-flat.
   (def- try-flat-map-hash-loop ((m any) (ks (list any)) (h Id120) (acc (list vec))) -> (? (pair Id120 (list vec)))
@@ -1862,22 +1832,20 @@
   ;; Stamps the leaves of a hashed PyTree plan pr = (trace-tag . plan), runs loss-fn and the backward pass,
   ;; and returns (loss . grad-tree) shaped like the params.
   (def- (reverse-via-plan !e) ((loss-fn (fn (any) ten/Tensor !e)) (pr (pair Id120 any)) (h-leaf-pfx Id120)
-                                (seed (? ten/Tensor))) -> (pair ten/Tensor any) !e
+                                (seed (? ten/Tensor)) (domain (DomainVjp !e))) -> (pair ten/Tensor any) !e
     (let* ((trace-tag (car pr))
            (sr (stamp-from-plan (cdr pr) (ten/h120-mix-id-pair h-leaf-pfx (car trace-tag) (cdr trace-tag)) trace-tag nil))
            ((lid0 (!map i64 any)) (make-map))
            (leaf-id-set (build-leaf-id-set (at sr 2) lid0))
            (loss (loss-fn (at sr 0)))
-           (bw (backward loss trace-tag leaf-id-set (validate-loss-and-seed loss seed))))
+           (bw (backward loss trace-tag leaf-id-set (validate-loss-and-seed loss seed) domain)))
       (cons loss (extract-grads-from-plan (at sr 1) (at bw 0) (at bw 1) (at bw 2)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Public reverse-mode AD API
-  ;; ---------------------------------------------------------------------------
 
   ;; Shares leaf stamping and cotangent collection between scalar gradients and VJPs.
   (def- (value-and-reverse-tagged !e) ((loss-fn (fn (any) ten/Tensor !e)) (params any)
-                                        (tag-str str) (seed (? ten/Tensor))) -> (pair ten/Tensor any) !e
+                                        (tag-str str) (seed (? ten/Tensor)) (domain (DomainVjp !e))) -> (pair ten/Tensor any) !e
     (let* ((h-vag (if (equal tag-str "default")
                     '(826822756175986419 . 1117709588171631658)
                     (ten/h120-mix-str-pair '(819475278795290384 . 240303678491830418) tag-str)))
@@ -1893,7 +1861,7 @@
                 ((lid0 (!map i64 any)) (make-map))
                 (leaf-id-set (id-set-put lid0 (ten/tensor-id-lo stamped) (ten/tensor-id-hi stamped)))
                 (loss (loss-fn stamped))
-                (bw (backward loss trace-tag leaf-id-set (validate-loss-and-seed loss seed))))
+                (bw (backward loss trace-tag leaf-id-set (validate-loss-and-seed loss seed) domain)))
            (cons loss (lookup-leaf-grad stamped (at bw 0) (at bw 1) (at bw 2)))))
         ;; Fast path 2: flat string-keyed map of Tensors (single map-keys call total).
         ((mapp params)
@@ -1906,20 +1874,35 @@
                     (sr (flat-map-stamp-loop (cdr hr) (ten/h120-mix-id-pair h-leaf-pfx (car trace-tag) (cdr trace-tag))
                                              trace-tag sm0 lid0 nil))
                     (loss (loss-fn (at sr 0)))
-                    (bw (backward loss trace-tag (at sr 1) (validate-loss-and-seed loss seed)))
+                    (bw (backward loss trace-tag (at sr 1) (validate-loss-and-seed loss seed) domain))
                     ((gm0 (!map any any)) (make-map)))
                (cons loss (flat-map-grads-loop (at sr 2) (at bw 0) (at bw 1) (at bw 2) gm0)))
-             (reverse-via-plan loss-fn (plan-and-hash-tree params "" h-vag) h-leaf-pfx seed))))
+             (reverse-via-plan loss-fn (plan-and-hash-tree params "" h-vag) h-leaf-pfx seed domain))))
         ;; General path: arbitrary nested PyTree using single-sort plan.
-        (t (reverse-via-plan loss-fn (plan-and-hash-tree params "" h-vag) h-leaf-pfx seed)))))
+        (t (reverse-via-plan loss-fn (plan-and-hash-tree params "" h-vag) h-leaf-pfx seed domain)))))
+
+  ;; Select the core rule set once for both tagged and default traces.
+  (def- (reverse-core !e) ((f (fn (any) ten/Tensor !e)) (params any) (tag str)) -> (pair ten/Tensor any) !e
+    (value-and-reverse-tagged f params tag nil no-domain-vjp))
+
+  ;; Core-only reverse mode omits convolution and recommendation rules from dense models.
+  (def (value-and-grad-core !e) ((f (fn (any) ten/Tensor !e)) (params any)) -> (pair ten/Tensor any) !e
+    (reverse-core f params "default"))
+
+  ;; Computes just the core gradient tree, using an explicit tag for nested differentiation.
+  (def (grad-core-tagged !e) ((f (fn (any) ten/Tensor !e)) (params any) (tag str)) -> any !e
+    (cdr (reverse-core f params tag)))
+
+  ;; Computes a core-only gradient with the default trace tag.
+  (def (grad-core !e) ((f (fn (any) ten/Tensor !e)) (params any)) -> any !e (cdr (value-and-grad-core f params)))
 
   ;; Evaluates (loss-fn params) and computes gradients wrt params using an explicit tag string.
   (def (value-and-grad-tagged !e) ((loss-fn (fn (any) ten/Tensor !e)) (params any) (tag-str str)) -> (pair ten/Tensor any) !e
-    (value-and-reverse-tagged loss-fn params tag-str nil))
+    (value-and-reverse-tagged loss-fn params tag-str nil domain-vjp))
 
   ;; Computes the output and pulls its supplied cotangent back to the parameter PyTree.
   (def (value-and-vjp !e) ((f (fn (any) ten/Tensor !e)) (params any) (dout ten/Tensor)) -> (pair ten/Tensor any) !e
-    (value-and-reverse-tagged f params "vjp" dout))
+    (value-and-reverse-tagged f params "vjp" dout domain-vjp))
 
   ;; Evaluates (loss-fn params) and computes gradients wrt params using the default tag.
   (def (value-and-grad !e) ((loss-fn (fn (any) ten/Tensor !e)) (params any)) -> (pair ten/Tensor any) !e

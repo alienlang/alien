@@ -12,7 +12,7 @@
   (import ml.bin_codec :as bc)
   (import ml.shape :as sh_m)
   (import ml.tensor :as ten)
-  (import ml.autograd :as ag)
+  (import ml.ops :as ops)
   (import ml.optim :as opt)
   (export safetensors-encode
           safetensors-decode
@@ -615,7 +615,7 @@
 
   ;; Streams a contiguous tensor view (f32-vec or pvec) directly into the output !strbuf (zero per-tensor string copies).
   (def- pack-tensor-into! ((dt sym) (tval ten/Tensor) (sb !strbuf)) -> !strbuf
-    (let* ((real0 (if (ten/tensor-is-pure-p tval) tval (ten/ml-eval-pure tval)))
+    (let* ((real0 (if (ten/tensor-is-pure-p tval) tval (ops/ml-eval-pure tval)))
            (real (if (and (ten/tensor-is-pure-p real0) (not (ten/tensor-contiguous-p real0)))
                    (ten/ml-eval-pure (ten/t-contiguous real0))
                    real0)))

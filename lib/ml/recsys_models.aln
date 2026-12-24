@@ -8,7 +8,6 @@
   (import ml.num :as num)
   (import ml.math_pure :as mp)
   (import ml.philox :as ph)
-  (import ml.shape :as sh)
   (import ml.tensor :as ten)
   (import ml.tensor_kernels :as kern)
   (import ml.ops :as ops)
@@ -1163,7 +1162,7 @@
 
   ;; Materializes a pure Tensor as a contiguous offset-0 Tensor.
   (def- ensure-pure-contig ((tn ten/Tensor)) -> ten/Tensor
-    (let ((r (ten/ml-eval-pure tn)))
+    (let ((r (ops/ml-eval-pure tn)))
       (if (and (ten/tensor-contiguous-p r) (fx= (ten/tensor-offset r) 0))
         r
         (ten/ml-eval-pure (ten/t-contiguous r)))))

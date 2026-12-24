@@ -7,18 +7,34 @@
   (import ml.math_pure :as mp)
   (import ml.shape :as sh)
   (export fill-pvec-loop to-f64 float-dtype-p pvec->f64-vec
-          pure-buf-len pure-buf-ref pure-buf->pvec pure-buf->f32-vec
+          pure-buf-len pure-buf-ref flat-buf-p pure-buf->pvec pure-buf->f32-vec
           eval-cast-flt eval-check-first-offset eval-eb-bags-loop
           eval-eb-bwd-bags-loop eval-rwa-state-loop eval-rwa-param-loop
           eval-j2p-loop eval-p2j-loop eval-argsort-loop
           eval-bucketize-loop eval-hstu-bias-numel eval-hstu-fwd-bh
           eval-hstu-bwd-bh eval-dot-interact-fwd-pv
           eval-dot-interact-bwd-pv eval-tbe-fwd-pv eval-ln-fwd-rows
-          eval-pure-fused-op eval-fused-op-node eval-sdpa-pure-cb
-          eval-ln-fwd-cb eval-ln-bwd-cb eval-eb-fwd-cb eval-eb-bwd-cb
-          eval-hstu-fwd-cb eval-hstu-bwd-cb eval-di-fwd-cb eval-di-bwd-cb eval-tbe-fwd-cb
-          eval-softmax-fwd-cb eval-rmsnorm-fwd-cb eval-relu-cb eval-silu-cb
-          eval-unary-flat-cb eval-sum-cb eval-rmax-cb)
+          eval-pure-fused-op eval-fused-op-node eval-sdpa-pure
+          eval-ln-fwd eval-ln-bwd eval-eb-fwd eval-eb-bwd
+          eval-hstu-fwd eval-hstu-bwd eval-di-fwd eval-di-bwd eval-tbe-fwd
+          eval-relu-flat eval-silu-flat eval-unary-flat flat-mm-args
+          to-int normalize-scalar eval-gather-loop concat-outer-loop eval-tril-mask-loop)
+
+  ;; Constructors, capture and both validation paths derive the same hint from checked shapes.
+  ;; Bound each factor before multiplying and divide the vector budget across batches first.
+  (def flat-mm-args ((op sym) (odt sym) (sa any) (sb any) (osh any)) -> any
+    (let* ((batched (eq op 'bmm)) (rank (if batched 3 2)))
+      (if (and (or batched (eq op 'matmul)) (or (eq odt 'f32) (eq odt 'f64))
+               (fx= (length sa) rank) (fx= (length sb) rank))
+        (let* ((bsz (if batched (car sa) 1)) (a (if batched (cdr sa) sa)) (b (if batched (cdr sb) sb))
+               (m (car a)) (k (cadr a)) (n (cadr b)) (cap (if (fx> bsz 0) (fx/ 33554432 bsz) 0)))
+          (if (and (fx= k (car b)) (fx>= m 4) (fx>= k 4) (fx>= n 8)
+                   (or (not batched) (and (fx> bsz 0) (fx= bsz (car sb)) (or (fx>= m 16) (fx>= k 16) (fx>= n 16))))
+                   (fx<= m cap) (fx<= k cap) (fx<= n cap)
+                   (fx<= (fx* m n) cap) (fx<= (fx* m k) cap) (fx<= (fx* k n) cap)
+                   (equal osh (if batched (list bsz m n) (list m n))))
+            (if batched (list 'bmm odt bsz m k n) (list 'matmul odt m k n)) nil))
+        nil)))
 
   ;; Non-acyclic empty persistent vector constructor so callers never inline 32-slot pvec allocations.
   (def- empty-pv ((tag str)) -> any
@@ -441,6 +457,16 @@
           ((f64-vecp buf) (f64-vec-ref buf idx))
           (t (pvec-ref buf idx))))
 
+  ;; True iff buf is a storage type dtype dt may carry into a flat kernel. A pvec is legal for
+  ;; every dtype, because a non-contiguous input materializes as one. Bool also takes the packed
+  ;; f32-vec constructors write and the f64-vec an f64 comparison writes, so where can select
+  ;; f32 branches by an f64 mask (and the reverse) without rejecting a legitimate graph.
+  (def flat-buf-p ((buf any) (dt sym)) -> bool
+    (cond ((eq dt 'f32) (or (f32-vecp buf) (pvecp buf)))
+          ((eq dt 'f64) (or (f64-vecp buf) (pvecp buf)))
+          ((eq dt 'bool) (or (f32-vecp buf) (f64-vecp buf) (pvecp buf)))
+          (t (pvecp buf))))
+
   ;; Copies pure-buf [i, n) into a pvec for legacy reference kernels.
   (def- buf->pvec-loop ((src any) (i i64) (n i64) (dst any)) -> any
     (if (fx>= i n) dst (buf->pvec-loop src (fx+ i 1) n (pvec-push dst (pure-buf-ref src i)))))
@@ -451,6 +477,117 @@
       ((and (f32-vecp buf) (fx< (f32-vec-len buf) 0)) (pure-buf->pvec buf))
       ((or (f32-vecp buf) (f64-vecp buf)) (buf->pvec-loop buf 0 (pure-buf-len buf) (empty-pv "")))
       (t buf)))
+
+  ;; Non-acyclic integer converter so pure elementwise loops never inline the 5-way dispatch.
+  (def to-int ((v any)) -> any
+    (cond
+      ((and (f32-vecp v) (fx< (f32-vec-len v) 0)) (to-int v))
+      ((numberp v) v)
+      ((f64p v) (f64->int (num/f64-trunc v)))
+      ((eq v t) 1)
+      ((null v) 0)
+      (t (error "tensor: cannot convert value to integer"))))
+
+  ;; Wraps an exact integer (fixnum or BigInt) into unsigned 8-bit [0, 255].
+  (def- wrap-u8 ((v any)) -> i64
+    (if (fixnump v)
+      (fxand v 255)
+      (let ((m (mod v 256)))
+        (if (< m 0) (fx+ 0 (+ m 256)) (fx+ 0 m)))))
+
+  ;; Wraps an exact integer (fixnum or BigInt) into signed 32-bit two's complement [-2^31, 2^31 - 1].
+  (def- wrap-i32 ((v any)) -> i64
+    (if (fixnump v)
+      (num/u32-to-i32 (num/i32-to-u32 v))
+      (let* ((m (mod v 4294967296))
+             (u (if (< m 0) (+ m 4294967296) m)))
+        (fx+ 0 (if (>= u 2147483648) (- u 4294967296) u)))))
+
+  ;; Wraps an exact integer (fixnum or BigInt) into signed 64-bit two's complement [-2^63, 2^63 - 1].
+  (def- wrap-i64 ((v any)) -> any
+    (if (and (>= v -9223372036854775808) (<= v 9223372036854775807))
+      v
+      (let* ((m (mod v 18446744073709551616))
+             (u (if (< m 0) (+ m 18446744073709551616) m)))
+        (if (>= u 9223372036854775808) (- u 18446744073709551616) u))))
+
+  ;; Truncates a float toward zero and saturates it into [lo, hi], mapping NaN to 0.
+  ;; Matches the runtime CAST's float-to-integer saturation and PTX cvt.rzi saturation.
+  (def- f64-to-int-sat ((x f64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((num/f64-nan-p x) 0)
+      ((num/f64-le x (f64 lo)) lo)
+      ((num/f64-ge x (f64 hi)) hi)
+      (t (f64->int (num/f64-trunc x)))))
+
+  ;; Saturates to the full signed 64-bit tensor range, using boxed integers outside fixnum range.
+  (def- f64-to-tensor-i64 ((x f64)) -> any
+    (cond
+      ((num/f64-nan-p x) 0)
+      ((num/f64-le x -9223372036854775808.0) -9223372036854775808)
+      ((num/f64-ge x 9223372036854775808.0) 9223372036854775807)
+      (t (f64->int x))))
+
+  ;; Non-acyclic scalar dtype normalization (integer sources wrap mod 2^w; float sources truncate & saturate).
+  (def normalize-scalar ((dt sym) (v any)) -> any
+    (cond
+      ((and (f32-vecp v) (fx< (f32-vec-len v) 0)) (normalize-scalar dt v))
+      ((eq dt 'f32) (num/f32-round (to-f64 v)))
+      ((eq dt 'f64) (to-f64 v))
+      ((eq dt 'bf16) (bc/bits-to-bf16 (bc/bf16-to-bits (to-f64 v))))
+      ((eq dt 'f16) (bc/bits-to-f16 (bc/f16-to-bits (to-f64 v))))
+      ((eq dt 'i32)
+       (if (f64p v)
+         (f64-to-int-sat v -2147483648 2147483647)
+         (wrap-i32 (to-int v))))
+      ((eq dt 'i64) (if (f64p v) (f64-to-tensor-i64 v) (wrap-i64 (to-int v))))
+      ((eq dt 'u8) (if (f64p v) (f64-to-int-sat v 0 255) (wrap-u8 (to-int v))))
+      ((eq dt 'bool) (if (or (null v) (and (numberp v) (= v 0)) (and (f64p v) (f64= v 0.0))) 0 1))
+      (t (error "tensor: unsupported dtype"))))
+
+  ;; Copies row_len elements from table starting at row * row_len into dst.
+  (def- copy-row-loop ((tbl-pv any) (row-off i64) (c i64) (row-len i64) (dst any)) -> any
+    (if (fx>= c row-len)
+      dst
+      (copy-row-loop tbl-pv row-off (fx+ c 1) row-len (pvec-push dst (pure-buf-ref tbl-pv (fx+ row-off c))))))
+
+  ;; Loops over all index positions for gather (supports arbitrary leading index dims).
+  (def eval-gather-loop ((tbl-pv any) (idx-pv any) (v-rows i64) (row-len i64) (i i64) (n-idx i64) (dst any)) -> any
+    (if (fx>= i n-idx)
+      dst
+      (let* ((r (to-int (pure-buf-ref idx-pv i))))
+        (if (or (not (fixnump r)) (fx< r 0) (fx>= r v-rows))
+          (error "ml-eval-pure: gather index out of bounds")
+          (eval-gather-loop tbl-pv idx-pv v-rows row-len (fx+ i 1) n-idx
+                            (copy-row-loop tbl-pv (fx* r row-len) 0 row-len dst))))))
+
+  ;; Copies count contiguous elements from src-pv starting at off into dst.
+  (def- copy-chunk-loop ((src-pv any) (off i64) (i i64) (count i64) (dst any)) -> any
+    (if (fx>= i count)
+      dst
+      (copy-chunk-loop src-pv off (fx+ i 1) count (pvec-push dst (pure-buf-ref src-pv (fx+ off i))))))
+
+  ;; Copies the o-th outer slice of every input tensor for concat.
+  (def- concat-inputs-loop ((pvs (list any)) (lens (list i64)) (o i64) (inner i64) (dst any)) -> any
+    (if (null pvs)
+      dst
+      (let* ((chunk (fx* (car lens) inner))
+             (dst2 (copy-chunk-loop (car pvs) (fx* o chunk) 0 chunk dst)))
+        (concat-inputs-loop (cdr pvs) (cdr lens) o inner dst2))))
+
+  ;; Loops over outer slices for concat.
+  (def concat-outer-loop ((pvs (list any)) (lens (list i64)) (o i64) (outer i64) (inner i64) (dst any)) -> any
+    (if (fx>= o outer)
+      dst
+      (let* ((dst2 (concat-inputs-loop pvs lens o inner dst)))
+        (concat-outer-loop pvs lens (fx+ o 1) outer inner dst2))))
+
+  ;; Builds an (s, s) causal tril-mask pvec with -inf above diagonal and 0.0 on/below.
+  (def eval-tril-mask-loop ((r i64) (c i64) (s i64) (ninf f64) (dst any)) -> any
+    (cond
+      ((fx>= r s) dst)
+      ((fx>= c s) (eval-tril-mask-loop (fx+ r 1) 0 s ninf dst))
+      (t (eval-tril-mask-loop r (fx+ c 1) s ninf (pvec-push dst (if (fx> c r) ninf 0.0))))))
 
   ;; Non-acyclic f64-vec store helper for cold polymorphic pvec conversion (avoids pwf proof_killed fallback).
   (def- f64v-set-at ((dst !f64-vec) (idx i64) (v f64) (tag str)) -> !f64-vec
@@ -1284,6 +1421,7 @@
       (sdpa-tr-k-row kv k-base j (fx+ p 1) d ld
                      (f64-vec-set kt (fx+ (fx* p ld) j) (f32-vec-ref kv (fx+ k-base (fx+ (fx* j d) p)))))))
 
+  ;; Transpose one head's keys into the shared padded panel.
   (def- sdpa-tr-k-slice ((kv f32-vec) (k-base i64) (j i64) (sk i64) (d i64) (ld i64) (kt !f64-vec)) -> !f64-vec
     (if (fx>= j sk) kt
       (sdpa-tr-k-slice kv k-base (fx+ j 1) sk d ld (sdpa-tr-k-row kv k-base j 0 d ld kt))))
@@ -1589,8 +1727,8 @@
              (sdpa-bh-rows qv kv vv kt v64 use-kt kld vld bh bh-cnt (fx+ i 1) sq sk d dv causal-p scale32 zero-neginf v-finite
                            s64-1 sc2 a1 dst1)))))))
 
-  ;; DCE-friendly callback for fused f32 SDPA forward (causal, decode, or general), zero Wasm32 cost when unused.
-  (def eval-sdpa-pure-cb ((pvs (list any)) (args (list any))) -> any
+  ;; Opt-in kernel for fused f32 SDPA forward (causal, decode, or general), zero Wasm32 cost when unused.
+  (def eval-sdpa-pure ((pvs (list any)) (args (list any))) -> any
     (let* ((bh-cnt (car args)) (sq (cadr args)) (sk (at args 2)) (d (at args 3)) (dv (at args 4))
            (causal-p (at args 5)) (scale32 (at args 6)) (zero-neginf (at args 7)))
       (if (or (fx<= bh-cnt 0) (fx<= sq 0) (fx<= sk 0) (fx<= d 0) (fx<= dv 0))
@@ -1606,18 +1744,6 @@
                         (f64-vec-make (if use-kt sk 1) 0.0) (f32-vec-make (if use-kt (fxshl sk 2) sk) 0.0)
                         (f64-vec-make (if (and use-kt (fx< dv 1024)) 1024 dv) 0.0) (f32-vec-make (fx* (fx* bh-cnt sq) dv) 0.0))))))
 
-  ;; DCE-friendly Softmax forward callback attached by ml.ops (0 Wasm32 bytes when unused).
-  (def eval-softmax-fwd-cb ((pvs (list any)) (args (list any))) -> any
-    (let ((m (car args)) (d (cadr args)))
-      (if (or (fx<= m 0) (fx<= d 0)) (f32-vec-make 0 0.0)
-        (sm-rows-f32v (pure-buf->f32-vec (car pvs)) 0 m d (f32-vec-make (fx* m d) 0.0)))))
-
-  ;; DCE-friendly RMSNorm forward callback attached by ml.ops (0 Wasm32 bytes when unused).
-  (def eval-rmsnorm-fwd-cb ((pvs (list any)) (args (list any))) -> any
-    (let ((m (car args)) (d (cadr args)))
-      (if (or (fx<= m 0) (fx<= d 0)) (f32-vec-make 0 0.0)
-        (norm-fwd-go (car pvs) (cadr pvs) nil 0 m d (car (cddr args)) t nil ""))))
-
   ;; Vectorized 8-wide AVX2 flat f32-vec ReLU (exact NaN propagation & -0.0 -> +0.0 parity).
   (def- relu-f32v-go ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst
@@ -1630,8 +1756,8 @@
       (let ((x (f64-vec-ref src i)))
         (relu-f64v-go src (fx+ i 1) n (f64-vec-set dst i (if (f64> x 0.0) x (if (f64= x x) 0.0 x)))))))
 
-  ;; DCE-friendly ReLU callback attached by ml.ops for f32/f64 tensors (0 Wasm32 bytes when unused).
-  (def eval-relu-cb ((pvs (list any)) (args (list any))) -> any
+  ;; Flat ReLU kernel that the ml.ops evaluators select for f32/f64 tensors.
+  (def eval-relu-flat ((pvs (list any)) (args (list any))) -> any
     (let ((pv (car pvs)) (dt (car args)))
       (if (eq dt 'f32)
         (let* ((v (pure-buf->f32-vec pv)) (n (f32-vec-len v)))
@@ -1639,8 +1765,8 @@
         (let* ((v (if (f64-vecp pv) pv (pvec->f64-vec pv))) (n (f64-vec-len v)))
           (relu-f64v-go v 0 n (f64-vec-make n 0.0))))))
 
-  ;; DCE-friendly SiLU callback attached by ml.ops for f32/f64 tensors (in-module math_pure loop, 0 Wasm32 bytes when unused).
-  (def eval-silu-cb ((pvs (list any)) (args (list any))) -> any
+  ;; Flat SiLU kernel that the ml.ops evaluators select for f32/f64 tensors.
+  (def eval-silu-flat ((pvs (list any)) (args (list any))) -> any
     (let ((pv (car pvs)) (dt (car args)))
       (if (eq dt 'f32)
         (let* ((v (pure-buf->f32-vec pv)) (n (f32-vec-len v)))
@@ -1651,31 +1777,36 @@
   ;; Vectorized flat f32-vec neg/abs/rsqrt loops (16-wide AVX-512 / 8-wide AVX2, 0 ULP bit-exact).
   (def- un-f32-neg ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst (un-f32-neg src (fx+ i 1) n (f32-vec-set dst i (f64* -1.0 (f32-vec-ref src i))))))
+  ;; Normalizes negative zero while preserving NaNs in the packed absolute value.
   (def- un-f32-abs ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst
       (let ((x (f32-vec-ref src i)))
         (un-f32-abs src (fx+ i 1) n (f32-vec-set dst i (if (f64< x 0.0) (f64* -1.0 x) (f64+ x 0.0)))))))
+  ;; Rounds the reciprocal square root once on store.
   (def- un-f32-rsqrt ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst (un-f32-rsqrt src (fx+ i 1) n (f32-vec-set dst i (f64/ 1.0 (f64sqrt (f32-vec-ref src i)))))))
 
   ;; Vectorized flat f64-vec neg/abs/rsqrt loops (8-wide AVX-512 / 4-wide AVX2, 0 ULP bit-exact).
   (def- un-f64-neg ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst (un-f64-neg src (fx+ i 1) n (f64-vec-set dst i (f64* -1.0 (f64-vec-ref src i))))))
+  ;; Keeps NaNs intact while selecting the nonnegative sign.
   (def- un-f64-abs ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst
       (let* ((x (f64-vec-ref src i))
              (r (if (f64= x x) (let ((nx (f64- 0.0 x)) (px (f64+ x 0.0))) (if (f64> px nx) px nx)) x)))
         (un-f64-abs src (fx+ i 1) n (f64-vec-set dst i r)))))
+  ;; Computes reciprocal square roots directly into the packed destination.
   (def- un-f64-rsqrt ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst (un-f64-rsqrt src (fx+ i 1) n (f64-vec-set dst i (f64/ 1.0 (f64sqrt (f64-vec-ref src i)))))))
 
-  ;; Maps unary transcendental op symbol to ml.math_pure/unary-*-into op-id (0=exp..6=cos).
+  ;; Maps the checked transcendental op to its ml.math_pure kernel ID.
   (def- unary-mp-id ((op sym)) -> i64
-    (case op (exp 0) (log 1) (tanh 2) (sigmoid 3) (gelu 4) (sin 5) (else 6)))
+    (case op (exp 0) (log 1) (tanh 2) (sigmoid 3) (gelu 4) (sin 5) (cos 6)
+      (else (error "ml-eval-pure: invalid flat hint"))))
 
-  ;; DCE-friendly flat unary callback for neg/abs/rsqrt/exp/log/tanh/sigmoid/gelu/sin/cos (0 Wasm32 bytes when unused).
-  (def eval-unary-flat-cb ((pvs (list any)) (args (list any))) -> any
-    (let ((pv (car pvs)) (op (car args)) (dt (cadr args)))
+  ;; Applies the flat unary kernel selected by the validated (dtype op) arguments.
+  (def eval-unary-flat ((pvs (list any)) (args (list any))) -> any
+    (let ((pv (car pvs)) (dt (car args)) (op (cadr args)))
       (if (eq dt 'f32)
         (let* ((v (pure-buf->f32-vec pv)) (n (f32-vec-len v)) ((d !f32-vec) (f32-vec-make n 0.0)))
           (case op
@@ -1685,169 +1816,6 @@
           (case op
             (neg (un-f64-neg v 0 n d)) (abs (un-f64-abs v 0 n d)) (rsqrt (un-f64-rsqrt v 0 n d))
             (else (mp/unary-f64v-into (unary-mp-id op) v n d)))))))
-
-  ;; 4-row parallel AVX2 lv3 widened f64 sum over 4 consecutive f32-vec rows (0 ULP diff vs sequential f64+).
-  (def- sum4-f32v-lv3 ((xv f32-vec) (j i64) (end i64) (d i64) (d2 i64) (d3 i64)
-                       (s0 f64) (s1 f64) (s2 f64) (s3 f64) (dst !f32-vec) (oi i64)) -> !f32-vec
-    (if (fx>= j end)
-      (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set dst oi s0) (fx+ oi 1) s1) (fx+ oi 2) s2) (fx+ oi 3) s3)
-      (sum4-f32v-lv3 xv (fx+ j 1) end d d2 d3
-                     (f64+ s0 (f32-vec-ref xv j)) (f64+ s1 (f32-vec-ref xv (fx+ j d)))
-                     (f64+ s2 (f32-vec-ref xv (fx+ j d2))) (f64+ s3 (f32-vec-ref xv (fx+ j d3)))
-                     dst oi)))
-
-  ;; 1-row sequential f64 sum over f32-vec row xv[j..end).
-  (def- sum1-f32v ((xv f32-vec) (j i64) (end i64) (acc f64)) -> f64
-    (if (fx>= j end) acc (sum1-f32v xv (fx+ j 1) end (f64+ acc (f32-vec-ref xv j)))))
-
-  ;; Last-axis (inner == 1) sum over f32-vec [outer, alen] using 4-row lv3 AVX2.
-  (def- sum-last-f32v ((xv f32-vec) (o i64) (outer i64) (alen i64) (dst !f32-vec)) -> f32-vec
-    (cond
-      ((fx<= (fx+ o 4) outer)
-       (let ((b (fx* o alen)))
-         (sum-last-f32v xv (fx+ o 4) outer alen
-                        (sum4-f32v-lv3 xv b (fx+ b alen) alen (fxshl alen 1) (fx* alen 3) 0.0 0.0 0.0 0.0 dst o))))
-      ((fx< o outer)
-       (let ((b (fx* o alen)))
-         (sum-last-f32v xv (fx+ o 1) outer alen (f32-vec-set dst o (sum1-f32v xv b (fx+ b alen) 0.0)))))
-      (t dst)))
-
-  ;; 4-row parallel AVX2 lv3 f64 sum over 4 consecutive f64-vec rows (0 ULP diff).
-  (def- sum4-f64v-lv3 ((xv f64-vec) (j i64) (end i64) (d i64) (d2 i64) (d3 i64)
-                       (s0 f64) (s1 f64) (s2 f64) (s3 f64) (dst !f64-vec) (oi i64)) -> !f64-vec
-    (if (fx>= j end)
-      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst oi s0) (fx+ oi 1) s1) (fx+ oi 2) s2) (fx+ oi 3) s3)
-      (sum4-f64v-lv3 xv (fx+ j 1) end d d2 d3
-                     (f64+ s0 (f64-vec-ref xv j)) (f64+ s1 (f64-vec-ref xv (fx+ j d)))
-                     (f64+ s2 (f64-vec-ref xv (fx+ j d2))) (f64+ s3 (f64-vec-ref xv (fx+ j d3)))
-                     dst oi)))
-
-  ;; 1-row sequential f64 sum over f64-vec row xv[j..end).
-  (def- sum1-f64v ((xv f64-vec) (j i64) (end i64) (acc f64)) -> f64
-    (if (fx>= j end) acc (sum1-f64v xv (fx+ j 1) end (f64+ acc (f64-vec-ref xv j)))))
-
-  ;; Last-axis (inner == 1) sum over f64-vec [outer, alen] using 4-row lv3 AVX2.
-  (def- sum-last-f64v ((xv f64-vec) (o i64) (outer i64) (alen i64) (dst !f64-vec)) -> f64-vec
-    (cond
-      ((fx<= (fx+ o 4) outer)
-       (let ((b (fx* o alen)))
-         (sum-last-f64v xv (fx+ o 4) outer alen
-                        (sum4-f64v-lv3 xv b (fx+ b alen) alen (fxshl alen 1) (fx* alen 3) 0.0 0.0 0.0 0.0 dst o))))
-      ((fx< o outer)
-       (let ((b (fx* o alen)))
-         (sum-last-f64v xv (fx+ o 1) outer alen (f64-vec-set dst o (sum1-f64v xv b (fx+ b alen) 0.0)))))
-      (t dst)))
-
-  ;; Non-last-axis f64 sum: dst[db+c] += xv[sb+c] (8-wide AVX-512 / 4-wide AVX2).
-  (def- sum-inner-add-f64 ((xv f64-vec) (sb i64) (db i64) (c i64) (inner i64) (dst !f64-vec)) -> !f64-vec
-    (if (fx>= c inner) dst
-      (let ((di (fx+ db c)))
-        (sum-inner-add-f64 xv sb db (fx+ c 1) inner (f64-vec-set dst di (f64+ (f64-vec-ref dst di) (f64-vec-ref xv (fx+ sb c))))))))
-
-  ;; Non-last-axis f64 reduction over j in [0..alen) for outer slice o.
-  (def- sum-inner-f64-slices ((xv f64-vec) (o i64) (outer i64) (j i64) (alen i64) (inner i64) (dst !f64-vec)) -> f64-vec
-    (cond
-      ((fx>= o outer) dst)
-      ((fx>= j alen) (sum-inner-f64-slices xv (fx+ o 1) outer 0 alen inner dst))
-      (t (sum-inner-f64-slices xv o outer (fx+ j 1) alen inner
-                               (sum-inner-add-f64 xv (fx* (fx+ (fx* o alen) j) inner) (fx* o inner) 0 inner dst)))))
-
-  ;; Non-last-axis f32 sum into f64 accumulator: acc[c] += xv[sb+c].
-  (def- sum-inner-add-f32 ((xv f32-vec) (sb i64) (c i64) (inner i64) (acc !f64-vec)) -> !f64-vec
-    (if (fx>= c inner) acc
-      (sum-inner-add-f32 xv sb (fx+ c 1) inner (f64-vec-set acc c (f64+ (f64-vec-ref acc c) (f32-vec-ref xv (fx+ sb c)))))))
-
-  ;; Copies f64 acc[0..inner) into f32-vec dst[db..db+inner).
-  (def- copy-f64->f32 ((acc &f64-vec) (db i64) (c i64) (inner i64) (dst !f32-vec)) -> !f32-vec
-    (if (fx>= c inner) dst
-      (copy-f64->f32 acc db (fx+ c 1) inner (f32-vec-set dst (fx+ db c) (f64-vec-ref acc c)))))
-
-  ;; Zeroes !f64-vec acc[c..inner).
-  (def- zero-f64-acc ((acc !f64-vec) (c i64) (inner i64)) -> !f64-vec
-    (if (fx>= c inner) acc (zero-f64-acc (f64-vec-set acc c 0.0) (fx+ c 1) inner)))
-
-  ;; Non-last-axis f32 reduction over outer slices using exact f64 accumulation.
-  (def- sum-inner-f32-slices ((xv f32-vec) (o i64) (outer i64) (j i64) (alen i64) (inner i64)
-                              (acc !f64-vec) (dst !f32-vec)) -> f32-vec
-    (cond
-      ((fx>= o outer) dst)
-      ((fx>= j alen)
-       (let* (((d1 !f32-vec) (copy-f64->f32 acc (fx* o inner) 0 inner dst))
-              ((a1 !f64-vec) (if (fx< (fx+ o 1) outer) (zero-f64-acc acc 0 inner) acc)))
-         (sum-inner-f32-slices xv (fx+ o 1) outer 0 alen inner a1 d1)))
-      (t (sum-inner-f32-slices xv o outer (fx+ j 1) alen inner
-                               (sum-inner-add-f32 xv (fx* (fx+ (fx* o alen) j) inner) 0 inner acc) dst))))
-
-  ;; DCE-friendly sum callback attached by ml.ops for f32/f64 tensors (0 Wasm32 bytes when unused).
-  (def eval-sum-cb ((pvs (list any)) (args (list any))) -> any
-    (let* ((pv (car pvs)) (dt (car args)) (outer (cadr args)) (alen (at args 2)) (inner (at args 3))
-           (out-n (fx* outer inner)))
-      (if (eq dt 'f32)
-        (cond
-          ((or (fx<= out-n 0) (fx<= alen 0)) (f32-vec-make out-n 0.0))
-          ((fx= inner 1) (sum-last-f32v (pure-buf->f32-vec pv) 0 outer alen (f32-vec-make out-n 0.0)))
-          (t (sum-inner-f32-slices (pure-buf->f32-vec pv) 0 outer 0 alen inner (f64-vec-make inner 0.0) (f32-vec-make out-n 0.0))))
-        (let ((v (if (f64-vecp pv) pv (pvec->f64-vec pv))))
-          (cond
-            ((or (fx<= out-n 0) (fx<= alen 0)) (f64-vec-make out-n 0.0))
-            ((fx= inner 1) (sum-last-f64v v 0 outer alen (f64-vec-make out-n 0.0)))
-            (t (sum-inner-f64-slices v 0 outer 0 alen inner (f64-vec-make out-n 0.0))))))))
-
-  ;; Exact NaN-propagating last-axis reduce-max over f32-vec row xv[j..end), storing directly into dst[oi] (0 boxing).
-  (def- rmax1-f32v-set ((xv f32-vec) (j i64) (end i64) (acc f64) (dst !f32-vec) (oi i64)) -> !f32-vec
-    (if (fx>= j end) (f32-vec-set dst oi acc)
-      (rmax1-f32v-set xv (fx+ j 1) end (num/f64-max-nan acc (f32-vec-ref xv j)) dst oi)))
-
-  ;; Strided NaN-propagating reduce-max over f32-vec, storing directly into dst[oi] (0 boxing).
-  (def- rmax-strided-f32v-set ((xv f32-vec) (base i64) (step i64) (j i64) (alen i64) (acc f64)
-                               (dst !f32-vec) (oi i64)) -> !f32-vec
-    (if (fx>= j alen) (f32-vec-set dst oi acc)
-      (rmax-strided-f32v-set xv base step (fx+ j 1) alen (num/f64-max-nan acc (f32-vec-ref xv (fx+ base (fx* j step)))) dst oi)))
-
-  ;; Exact NaN-propagating reduce-max over f32-vec [outer, alen, inner].
-  (def- rmax-f32v-loop ((xv f32-vec) (o i64) (outer i64) (c i64) (inner i64) (alen i64) (dst !f32-vec)) -> f32-vec
-    (cond
-      ((fx>= o outer) dst)
-      ((fx>= c inner) (rmax-f32v-loop xv (fx+ o 1) outer 0 inner alen dst))
-      ((fx= inner 1)
-       (let ((b (fx* o alen)))
-         (rmax-f32v-loop xv (fx+ o 1) outer 0 1 alen (rmax1-f32v-set xv (fx+ b 1) (fx+ b alen) (f32-vec-ref xv b) dst o))))
-      (t
-       (let ((b (fx+ (fx* o (fx* alen inner)) c)))
-         (rmax-f32v-loop xv o outer (fx+ c 1) inner alen
-                         (rmax-strided-f32v-set xv b inner 1 alen (f32-vec-ref xv b) dst (fx+ (fx* o inner) c)))))))
-
-  ;; Strided NaN-propagating reduce-max over f64-vec, storing directly into dst[oi] (0 boxing).
-  (def- rmax-strided-f64v-set ((xv f64-vec) (base i64) (step i64) (j i64) (alen i64) (acc f64)
-                               (dst !f64-vec) (oi i64)) -> !f64-vec
-    (if (fx>= j alen) (f64-vec-set dst oi acc)
-      (rmax-strided-f64v-set xv base step (fx+ j 1) alen (num/f64-max-nan acc (f64-vec-ref xv (fx+ base (fx* j step)))) dst oi)))
-
-  ;; Exact NaN-propagating reduce-max over f64-vec [outer, alen, inner].
-  (def- rmax-f64v-loop ((xv f64-vec) (o i64) (outer i64) (c i64) (inner i64) (alen i64) (dst !f64-vec)) -> f64-vec
-    (cond
-      ((fx>= o outer) dst)
-      ((fx>= c inner) (rmax-f64v-loop xv (fx+ o 1) outer 0 inner alen dst))
-      (t
-       (let ((b (fx+ (fx* o (fx* alen inner)) c)))
-         (rmax-f64v-loop xv o outer (fx+ c 1) inner alen
-                         (rmax-strided-f64v-set xv b inner 1 alen (f64-vec-ref xv b) dst (fx+ (fx* o inner) c)))))))
-
-  ;; DCE-friendly reduce-max callback attached by ml.ops for f32/f64 tensors (0 Wasm32 bytes when unused).
-  (def eval-rmax-cb ((pvs (list any)) (args (list any))) -> any
-    (let* ((pv (car pvs))
-           (dt (car args))
-           (outer (cadr args))
-           (alen (at args 2))
-           (inner (at args 3))
-           (out-n (fx* outer inner)))
-      (cond
-        ((eq dt 'f32)
-         (if (fx<= out-n 0) (f32-vec-make 0 0.0)
-           (rmax-f32v-loop (pure-buf->f32-vec pv) 0 outer 0 inner alen (f32-vec-make out-n 0.0))))
-        ((fx<= out-n 0) (f64-vec-make 0 0.0))
-        (t
-         (rmax-f64v-loop (if (f64-vecp pv) pv (pvec->f64-vec pv)) 0 outer 0 inner alen (f64-vec-make out-n 0.0))))))
 
   ;; Evaluates validated pure-fusion specs (softmax-fwd / rmsnorm-fwd) returning flat f32-vec with bit-exact semantics.
   (def eval-pure-fused-op ((verb sym) (pvs (list any)) (args (list any))) -> any
@@ -1892,18 +1860,18 @@
     (if (fx< (fx+ bsz (fx+ t-cnt (fx+ d mode-code))) -999999) nil
       (error "ml-eval-pure: unsupported raw tbe-fwd node")))
 
-  ;; DCE-friendly LayerNorm forward callback attached by ml.ops (0 Wasm32 bytes in binaries not calling LayerNorm).
-  (def eval-ln-fwd-cb ((pvs (list any)) (args (list any))) -> any
+  ;; Opt-in LayerNorm forward kernel dispatched by verb from ml.ops.
+  (def eval-ln-fwd ((pvs (list any)) (args (list any))) -> any
     (let ((m (car args)) (d (cadr args)))
       (if (or (fx<= m 0) (fx<= d 0)) (f32-vec-make 0 0.0)
         (eval-ln-fwd-rows (car pvs) (cadr pvs) (if (pairp (cddr pvs)) (at pvs 2) nil) 0 m d (to-f64 (at args 2)) nil))))
 
-  ;; DCE-friendly LayerNorm backward callback attached by ml.ops.
-  (def eval-ln-bwd-cb ((pvs (list any)) (args (list any))) -> any
+  ;; Opt-in LayerNorm backward kernel dispatched by verb from ml.ops.
+  (def eval-ln-bwd ((pvs (list any)) (args (list any))) -> any
     (eval-ln-bwd-rows (car pvs) (cadr pvs) (at pvs 2) 0 (car args) (cadr args) (at args 2) (to-f64 (at args 3)) (at args 4) nil))
 
-  ;; Shared DCE-friendly EmbeddingBag forward/backward callback core.
-  (def- eval-eb-cb-core ((bwd-p bool) (pvs (list any)) (args (list any))) -> any
+  ;; Shared opt-in EmbeddingBag forward/backward kernel core.
+  (def- eval-eb-core ((bwd-p bool) (pvs (list any)) (args (list any))) -> any
     (let* ((dt (car args)) (v (cadr args)) (bsz (at args 2)) (d (at args 3)) (mode (at args 4))
            (wpv (if (pairp (cdr (cddr pvs))) (at pvs 3) nil))
            (tag (if bwd-p "embedding-bag-bwd" "embedding-bag")))
@@ -1923,14 +1891,14 @@
                           (eval-eb-bags-loop p0 vpv opv wpv v 0 bsz d mode acc-dt init))))
               (if half-p (eval-round-pvec-loop dt acc 0 n-out (empty-pv "")) acc)))))))
 
-  ;; DCE-friendly EmbeddingBag forward callback attached by ml.ops.
-  (def eval-eb-fwd-cb ((pvs (list any)) (args (list any))) -> any (eval-eb-cb-core nil pvs args))
+  ;; Opt-in EmbeddingBag forward kernel dispatched by verb from ml.ops.
+  (def eval-eb-fwd ((pvs (list any)) (args (list any))) -> any (eval-eb-core nil pvs args))
 
-  ;; DCE-friendly EmbeddingBag backward callback attached by ml.ops.
-  (def eval-eb-bwd-cb ((pvs (list any)) (args (list any))) -> any (eval-eb-cb-core t pvs args))
+  ;; Opt-in EmbeddingBag backward kernel dispatched by verb from ml.ops.
+  (def eval-eb-bwd ((pvs (list any)) (args (list any))) -> any (eval-eb-core t pvs args))
 
-  ;; Shared DCE-friendly HSTU attention forward/backward callback core.
-  (def- eval-hstu-cb-core ((bwd-p bool) (pvs (list any)) (args (list any))) -> any
+  ;; Shared opt-in HSTU attention forward/backward kernel core.
+  (def- eval-hstu-core ((bwd-p bool) (pvs (list any)) (args (list any))) -> any
     (let* ((total-l (car args)) (nh (cadr args)) (d (at args 2)) (bsz (at args 3))
            (scale (to-f64 (at args 4))) (norm-mode (at args 5)) (causal-p (at args 6))
            (max-s (at args 7)) (bias-h (at args 8))
@@ -1943,26 +1911,26 @@
                 opv bpv 0 bsz 0 nh d total-l n-qkv max-s bias-h scale norm-mode causal-p
                 nil total-out t (fx<= total-out 33554432) "")))
 
-  ;; DCE-friendly HSTU forward callback attached by ml.ops.
-  (def eval-hstu-fwd-cb ((pvs (list any)) (args (list any))) -> any (eval-hstu-cb-core nil pvs args))
+  ;; Opt-in HSTU forward kernel dispatched by verb from ml.ops.
+  (def eval-hstu-fwd ((pvs (list any)) (args (list any))) -> any (eval-hstu-core nil pvs args))
 
-  ;; DCE-friendly HSTU backward callback attached by ml.ops.
-  (def eval-hstu-bwd-cb ((pvs (list any)) (args (list any))) -> any (eval-hstu-cb-core t pvs args))
+  ;; Opt-in HSTU backward kernel dispatched by verb from ml.ops.
+  (def eval-hstu-bwd ((pvs (list any)) (args (list any))) -> any (eval-hstu-core t pvs args))
 
-  ;; DCE-friendly dot-interaction forward callback attached by ml.ops.
-  (def eval-di-fwd-cb ((pvs (list any)) (args (list any))) -> any
+  ;; Opt-in dot-interaction forward kernel dispatched by verb from ml.ops.
+  (def eval-di-fwd ((pvs (list any)) (args (list any))) -> any
     (eval-dot-interact-fwd-pv (car pvs) (cadr pvs) (car args) (cadr args) (at args 2)))
 
-  ;; DCE-friendly dot-interaction backward callback attached by ml.ops.
-  (def eval-di-bwd-cb ((pvs (list any)) (args (list any))) -> any
+  ;; Opt-in dot-interaction backward kernel dispatched by verb from ml.ops.
+  (def eval-di-bwd ((pvs (list any)) (args (list any))) -> any
     (eval-dot-interact-bwd-pv (car pvs) (cadr pvs) (at pvs 2) (car args) (cadr args) (at args 2)))
 
-  ;; DCE-friendly TBE forward callback attached by ml.ops.
-  (def eval-tbe-fwd-cb ((pvs (list any)) (args (list any))) -> any
+  ;; Opt-in TBE forward kernel dispatched by verb from ml.ops.
+  (def eval-tbe-fwd ((pvs (list any)) (args (list any))) -> any
     (let ((psw (k-at pvs -4)))
       (eval-tbe-fwd-pv (car pvs) (cadr pvs) (at pvs 2) (at pvs 3) psw (car args) (cadr args) (at args 2) (at args 3))))
 
-  ;; Non-acyclic op-name dispatcher for remaining reference ops (heavy fused ops dispatch via DCE-friendly callbacks,
+  ;; Non-acyclic op-name dispatcher for remaining reference ops (heavy fused ops dispatch via opt-in kernels,
   ;; preserving exact malformed-attrs & dotted-tail validation parity for raw make-op-tensor-raw nodes).
   (def eval-fused-op-node ((op sym) (pvs (list any)) (shapes (list (list i64))) (dtypes (list sym))
                            (attrs any) (dt sym) (tag str)) -> any
@@ -1994,4 +1962,6 @@
         (tbe-fwd
          (let ((_psw (k-at pvs -4)))
            (check-tbe-raw-attrs (k-at attrs 0) (k-at attrs 1) (k-at attrs 2) (k-at attrs 3))))
-        (else (error "ml-eval-pure: unsupported op"))))))
+        (else (error "ml-eval-pure: unsupported op")))))
+
+)

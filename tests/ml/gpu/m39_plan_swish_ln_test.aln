@@ -87,7 +87,7 @@
 
 ;; Evaluates a lazy Tensor to a flat f64 list via pure CPU evaluator.
 (def- eval-list ((tn ten/Tensor)) -> (list any)
-  (ten/tensor-to-list (ten/ml-eval-pure tn)))
+  (ops/tensor-to-list (ops/ml-eval-pure tn)))
 
 ;; Drops first n elements of xs.
 (def- drop-n ((xs (list any)) (n i64)) -> (list any)

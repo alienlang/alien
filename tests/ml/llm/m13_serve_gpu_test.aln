@@ -33,6 +33,7 @@
 (import sh :as sh)
 (import sjson :as sjson)
 (import ml.tensor :as ten)
+(import ml.ops :as ops)
 (import ml.recsys :as rec)
 (import ml.recsys_models :as rm)
 (import ml.data :as mdata)
@@ -212,7 +213,7 @@
   (let* ((cb (rs/coalesce-predict-requests (list (req-of (list it))) 4 3))
          (dn (ten/tensor-from-f32-list (list 1 4) (rs/predictitem-dense it)))
          (bags (pair-bags (tnames) (rs/coalescedbatch-csr-bags cb) (map))))
-    (car (ten/tensor-to-list (rec/dlrm-forward-csr cfg tree dn bags nil)))))
+    (car (ops/tensor-to-list (rec/dlrm-forward-csr cfg tree dn bags nil)))))
 
 ;; Pairs table names with CsrBags.
 (def- pair-bags ((names (list str)) (bags (list rec/CsrBag)) (acc (map str rec/CsrBag))) -> (map str rec/CsrBag)
@@ -230,7 +231,7 @@
 (def- pool-tables ((tables (map str ten/Tensor)) (names (list str)) (bags (list (list i64)))) -> (list f64)
   (if (null names)
     nil
-    (append (pool-bag (apply vec (ten/tensor-to-list (get tables (car names)))) (car bags) (zero-row 8))
+    (append (pool-bag (apply vec (ops/tensor-to-list (get tables (car names)))) (car bags) (zero-row 8))
             (pool-tables tables (cdr names) (cdr bags)))))
 
 ;; d zeros.
@@ -253,7 +254,7 @@
 (def- mmoe-ref ((mm (list any)) (items (list rs/PredictItem))) -> (list f64)
   (let* ((x (ten/tensor-from-f32-list (list (len items) 28) (emb-rows (nth 1 mm) items)))
          (outs (rm/mmoe-forward (nth 0 mm) (nth 2 mm) x)))
-    (zip2 (ten/tensor-to-list (car outs)) (ten/tensor-to-list (car (cdr outs))))))
+    (zip2 (ops/tensor-to-list (car outs)) (ops/tensor-to-list (car (cdr outs))))))
 
 ;; [a0 b0 a1 b1 ...].
 (def- zip2 ((a (list any)) (b (list any))) -> (list f64)
@@ -262,7 +263,7 @@
 ;; Offline DCNv2 logits.
 (def- dcn-ref ((dc (list any)) (items (list rs/PredictItem))) -> (list f64)
   (let ((x (ten/tensor-from-f32-list (list (len items) 28) (emb-rows (nth 1 dc) items))))
-    (ten/tensor-to-list (rm/dcnv2-forward (nth 0 dc) (nth 2 dc) x))))
+    (ops/tensor-to-list (rm/dcnv2-forward (nth 0 dc) (nth 2 dc) x))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 0: pure checks

@@ -27,6 +27,7 @@
 (import sh :as sh)
 (import sjson :as sjson)
 (import ml.tensor :as ten)
+(import ml.ops :as ops)
 (import ml.recsys :as rec)
 (import ml.recsys_models :as rm)
 (import ml.data :as mdata)
@@ -370,7 +371,7 @@
          (dn-t (ten/tensor-from-f32-list (list 1 (rec/dlrmcfg-num-dense-features cfg)) (car samp)))
          (bags-m (bags-to-map-loop (rec/dlrmcfg-table-names cfg) (rs/coalescedbatch-csr-bags cb) (map)))
          (out-t (rec/dlrm-forward-csr cfg tree dn-t bags-m nil)))
-    (car (ten/tensor-to-list out-t))))
+    (car (ops/tensor-to-list out-t))))
 
 ;; Polls port-file until the server writes its bound TCP port (timeout ~15s).
 (def- wait-port-file! ((pfile str) (tries i64)) -> i64 (!fs-ro !exec !try)
@@ -1500,7 +1501,7 @@
 
 ;; Returns the f32 rows of a [rows, d] tensor as a vec for O(1) row access.
 (def- table-vec ((t ten/Tensor)) -> (vec any)
-  (list-to-vec (ten/tensor-to-list t)))
+  (list-to-vec (ops/tensor-to-list t)))
 
 ;; Adds row r of a flat table (width d) into acc element-wise.
 (def- add-row-loop ((tv (vec any)) (r i64) (d i64) (j i64) (acc (list f64)) (out (list f64))) -> (list f64)
@@ -1570,8 +1571,8 @@
   (let* ((tvs (table-vecs tables (list "user" "item" "ctx") nil))
          (x (ten/tensor-from-f32-list (list (len items) 28) (emb-input-rows tvs items 8 nil)))
          (outs (rm/mmoe-forward mcfg params x))
-         (t0 (ten/tensor-to-list (car outs)))
-         (t1 (ten/tensor-to-list (car (cdr outs)))))
+         (t0 (ops/tensor-to-list (car outs)))
+         (t1 (ops/tensor-to-list (car (cdr outs)))))
     (interleave-2 t0 t1 nil)))
 
 ;; Interleaves two equal-length lists [a0 b0 a1 b1 ...].
@@ -1597,7 +1598,7 @@
                (items (list (pair (list f64) (list (list i64)))))) -> (list f64)
   (let* ((tvs (table-vecs tables (list "user" "item" "ctx") nil))
          (x (ten/tensor-from-f32-list (list (len items) 28) (emb-input-rows tvs items 8 nil))))
-    (ten/tensor-to-list (rm/dcnv2-forward dcfg params x))))
+    (ops/tensor-to-list (rm/dcnv2-forward dcfg params x))))
 
 ;; Builds HSTU layers l..n-1 under "hstu.<l>".
 (def- init-hstu-layers ((hcfg rec/HstuCfg) (l i64) (n i64) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
@@ -1638,12 +1639,12 @@
          (l (len hist))
          (x0 (ten/tensor-from-f32-list (list l 8) (gather-rows tv hist 8 nil)))
          (offs (ten/tensor-from-i64-list (list 2) (list 0 l)))
-         (enc (ten/tensor-to-list (ten/ml-eval-pure (fh/hstu-flash-stack-fwd hcfg params "hstu" x0 offs nil 0))))
+         (enc (ops/tensor-to-list (ops/ml-eval-pure (fh/hstu-flash-stack-fwd hcfg params "hstu" x0 offs nil 0))))
          (user (last-row enc 8))
          (cv (add-row-loop tv cand 8 0 (f64-zero-list 8 nil) nil))
          (xin (ten/tensor-from-f32-list (list 1 18) (append user (append cv (car it)))))
          (out (rec/mlp-fwd params "head" 2 'relu nil xin)))
-    (car (ten/tensor-to-list (ten/ml-eval-pure out)))))
+    (car (ops/tensor-to-list (ops/ml-eval-pure out)))))
 
 ;; Offline HSTU reference logits for items.
 (def- hstu-ref ((hcfg rec/HstuCfg) (tables (map str ten/Tensor)) (params (map str ten/Tensor))

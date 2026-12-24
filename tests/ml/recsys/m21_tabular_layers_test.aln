@@ -3,11 +3,12 @@
 ;;; (PLE quantile embeddings, NODE differentiable oblivious trees, Dense Bilinear FM).
 
 (import ml.num :as num)
-(import ml.math_pure :as mp)
 (import ml.tensor :as ten)
 (import ml.ops :as ops)
 (import ml.autograd :as ag)
 (import ml.tabular_layers :as tab)
+(import ml.recsys :as rec)
+(import ml.recsys_serve :as serve)
 (import ml.cuda_ple :as cple)
 (import ml.cuda_node_tree :as cnode)
 (import ml_recsys_try_helpers :only (fails-p))
@@ -405,7 +406,20 @@
                "ple-encode-tensor rejects bin-lo-only dtype mismatch")))
     0))
 
+;; Lazy integer columns and CSR values/offsets may be views and casts over a fused graph.
+(def- test-lazy-columns () -> i64
+  (let* ((sm (ops/t-softmax (ten/tensor-from-f32-list '(1 2) '(-1000.0 0.0)) -1))
+         (ids (ops/t-cast (ten/t-reshape sm '(2)) 'i64))
+         (bag (rec/make-csrbag 1 (ten/t-slice ids 0 1 2) ids nil))
+         (batch (serve/make-coalescedbatch 1 (f32-vec-make 1 0.0) (list bag) '(1)))
+         (spec (tab/make-plespec 2 2 ids (ten/tensor-zeros '(2) 'f32) (ten/tensor-full '(2) 'f32 1.0)))
+         (cols (tab/ple-spec-col-idx-i32 spec)))
+    (assert-true (equal (serve/coalesce-batch-to-tbe-csr batch 1 1) (cons '(1) '(0 1))) "lazy CSR")
+    (assert-true (and (fx= (i32-vec-ref cols 0) 0) (fx= (i32-vec-ref cols 1) 1)) "lazy PLE")))
+
+;; Run portable and bridge parity checks together.
 (def main () -> str !try
+  (test-lazy-columns)
   (let* ((_1 (test-ple))
          (_2 (test-sparse-gate))
          (_3 (test-node-autograd))

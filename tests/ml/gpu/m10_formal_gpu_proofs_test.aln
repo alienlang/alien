@@ -169,7 +169,7 @@
     (assert-eq "checkpoint replay shape matches ref" (ten/tensor-shape ref-out) (ten/tensor-shape y1))
     (assert-eq "checkpoint replay dtype matches ref" (ten/tensor-dtype ref-out) (ten/tensor-dtype y1))
     (assert-eq "checkpoint replay values match ref"
-               (ten/tensor-to-list ref-out) (ten/tensor-to-list y1))
+               (ops/tensor-to-list ref-out) (ops/tensor-to-list y1))
     t))
 
 ;; ---------------------------------------------------------------------------

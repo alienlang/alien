@@ -7,10 +7,10 @@
 
 (module ml.recsys_serve
   (import ml.tensor :as ten)
+  (import ml.ops :as ops)
   (import common_util :as _cu)
   (import ml.recsys_cfg :as rec)
   (import ml.featprep :as fp)
-  (import ml.recsys_serve_codec :as codec)
   (import ml.recsys_serve_bundle :as bnd)
   (import ml.recsys_serve_core :as core)
   (export PredictItem make-predictitem predictitem-p predictitem-dense predictitem-sparse
@@ -489,8 +489,8 @@
             (offs (reverse off-rev)))
         (cons (if (null idxs) (list 0) idxs) offs))
       (let* ((bag (car bags))
-             (vals (ten/tensor-to-list (rec/csrbag-values bag)))
-             (raw-offs (ten/tensor-to-list (rec/csrbag-offsets bag)))
+             (vals (ops/tensor-to-list (rec/csrbag-values bag)))
+             (raw-offs (ops/tensor-to-list (rec/csrbag-offsets bag)))
              (offs (core/pad-csr-offsets raw-offs actual-b actual-b))
              (off-rev1 (append-shifted-offs offs cur-off (if (fx> bucket-b actual-b) (fx- bucket-b actual-b) 0) off-rev))
              (next-off (fx+ cur-off (len vals))))

@@ -8,6 +8,7 @@
 (import sh :as sh)
 (import ml.num :as num)
 (import ml.tensor :as ten)
+(import ml.ops :as ops)
 (import ml.autograd :as ag)
 (import ml.optim :as opt)
 (import ml.runtime :as rt)
@@ -36,8 +37,8 @@
 (def tensor-max-abs-diff (a b)
   (let* ((_sh (assert-true "tensor-max-abs-diff shape match"
                            (equal (ten/tensor-shape a) (ten/tensor-shape b))))
-         (va (ten/tensor-to-list a))
-         (vb (ten/tensor-to-list b)))
+         (va (ops/tensor-to-list a))
+         (vb (ops/tensor-to-list b)))
     (max-abs-diff-loop va vb 0.0)))
 
 ;; Verifies two parameter maps have identical keys, shapes, dtypes, and bit-exact values.
@@ -53,7 +54,7 @@
            (_dt (assert-true (cat label ": dtype " k)
                              (equal (ten/tensor-dtype t1) (ten/tensor-dtype t2))))
            (_vs (assert-true (cat label ": values " k)
-                             (equal (ten/tensor-to-list t1) (ten/tensor-to-list t2)))))
+                             (equal (ops/tensor-to-list t1) (ops/tensor-to-list t2)))))
       (verify-params-exact label expected actual (cdr ks)))))
 
 ;; Verifies KV-cached decode steps match full-sequence gpt2-forward logits within tol.
@@ -62,7 +63,7 @@
     max-err
     (let* ((tok (car rem-tokens))
            (step-res (gpt2/gpt2-decode-step cfg params tok cache))
-           (step-logits (ten/ml-eval-pure (car step-res)))
+           (step-logits (ops/ml-eval-pure (car step-res)))
            (next-cache (gpt2/gpt2-kvcache-eval-pure (cdr step-res)))
            (ref-slice (ten/t-slice full-logits 1 pos (fx+ pos 1)))
            (err (tensor-max-abs-diff step-logits ref-slice))
@@ -165,13 +166,13 @@
          (seq-tokens (list-take 9 enc-corpus))
          (prompt-tokens (list-take 5 seq-tokens))
          (cont-tokens (list-drop 5 seq-tokens))
-         (full-logits (ten/ml-eval-pure (gpt2/gpt2-forward cfg reloaded-params seq-tokens)))
-         (linear-logits (ten/ml-eval-pure (gpt2/gpt2-forward cfg-linear linear-params seq-tokens)))
+         (full-logits (ops/ml-eval-pure (gpt2/gpt2-forward cfg reloaded-params seq-tokens)))
+         (linear-logits (ops/ml-eval-pure (gpt2/gpt2-forward cfg-linear linear-params seq-tokens)))
          (layout-diff (tensor-max-abs-diff full-logits linear-logits))
          (_chk-lay (assert-true "conv1d vs linear layout logits <= 1e-5"
                                 (num/f64-le layout-diff 1e-5)))
          (pre-res (gpt2/gpt2-prefill cfg reloaded-params prompt-tokens))
-         (pre-logits (ten/ml-eval-pure (car pre-res)))
+         (pre-logits (ops/ml-eval-pure (car pre-res)))
          (pre-cache (gpt2/gpt2-kvcache-eval-pure (cdr pre-res)))
          (pre-ref (ten/t-slice full-logits 1 0 5))
          (pre-err (tensor-max-abs-diff pre-logits pre-ref))
@@ -198,7 +199,7 @@
          (_p4c (print (cat "   base_params=" (str base-cnt)
                            " lora_params=" (str lora-cnt))))
          (init-lora-params (lora/lora-apply-params reloaded-params init-adapters lora-cfg))
-         (init-lora-logits (ten/ml-eval-pure (gpt2/gpt2-forward cfg init-lora-params seq-tokens)))
+         (init-lora-logits (ops/ml-eval-pure (gpt2/gpt2-forward cfg init-lora-params seq-tokens)))
          (zero-pert-err (tensor-max-abs-diff full-logits init-lora-logits))
          (_chk-zp (assert-true "exact zero-perturbation at LoRA init"
                                (f64= zero-pert-err 0.0)))
@@ -237,9 +238,9 @@
 
          (_p5 (print "5. Merging LoRA weights into base and verifying zero-overhead parity..."))
          (eff-trained (lora/lora-apply-params reloaded-params trained-adapters lora-cfg))
-         (lora-logits (ten/ml-eval-pure (gpt2/gpt2-forward cfg eff-trained seq-tokens)))
+         (lora-logits (ops/ml-eval-pure (gpt2/gpt2-forward cfg eff-trained seq-tokens)))
          (merged-params (lora/lora-merge-into-base reloaded-params trained-adapters lora-cfg))
-         (merged-logits (ten/ml-eval-pure (gpt2/gpt2-forward cfg merged-params seq-tokens)))
+         (merged-logits (ops/ml-eval-pure (gpt2/gpt2-forward cfg merged-params seq-tokens)))
          (merge-err (tensor-max-abs-diff merged-logits lora-logits))
          (_chk-mrg (assert-true "merged_logits == lora_logits <= 1e-5"
                                 (num/f64-le merge-err 1e-5)))

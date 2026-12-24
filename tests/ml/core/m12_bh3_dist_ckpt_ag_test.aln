@@ -124,7 +124,7 @@
          (res (opt/clip-grad-norm g-inf (num/f64-inf)))
          (clipped (eval-list! sess (car res)))
          (norm (eval-scalar! sess (cdr res)))
-         (res-pure (ten/tensor-to-list (ten/ml-eval-pure (car res)))))
+         (res-pure (ops/tensor-to-list (ops/ml-eval-pure (car res)))))
     (and (num/f64-inf-p norm)
          (f64= (at clipped 0) 1.5)
          (num/f64-inf-p (at clipped 1))

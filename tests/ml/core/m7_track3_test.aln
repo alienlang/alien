@@ -398,12 +398,12 @@
          (rebuilt (pu/pytree-unflatten! tdef leaves))
          (flat2 (pu/pytree-flatten rebuilt)))
     (assert-true "treedef round-trip equal" (pu/pytree-treedef-eq-p tdef (cdr flat2)))
-    (assert-allclose "rebuilt encoder.w" '(1.0 2.0) (ten/tensor-to-list (get (get rebuilt "encoder") "w")) 1e-6)
+    (assert-allclose "rebuilt encoder.w" '(1.0 2.0) (ops/tensor-to-list (get (get rebuilt "encoder") "w")) 1e-6)
     (assert-eq "rebuilt encoder.meta" "gelu" (get (get rebuilt "encoder") "meta"))
     (assert-eq "rebuilt encoder.empty" nil (get (get rebuilt "encoder") "empty"))
-    (assert-allclose "rebuilt head[0][0]" '(3.0 4.0 5.0) (ten/tensor-to-list (at (nth 0 (get rebuilt 'head)) 0)) 1e-6)
-    (assert-allclose "rebuilt head[0][1]" '(6.0) (ten/tensor-to-list (at (nth 0 (get rebuilt 'head)) 1)) 1e-6)
-    (assert-allclose "rebuilt head[1].car" '(7.0 8.0) (ten/tensor-to-list (car (nth 1 (get rebuilt 'head)))) 1e-6)
+    (assert-allclose "rebuilt head[0][0]" '(3.0 4.0 5.0) (ops/tensor-to-list (at (nth 0 (get rebuilt 'head)) 0)) 1e-6)
+    (assert-allclose "rebuilt head[0][1]" '(6.0) (ops/tensor-to-list (at (nth 0 (get rebuilt 'head)) 1)) 1e-6)
+    (assert-allclose "rebuilt head[1].car" '(7.0 8.0) (ops/tensor-to-list (car (nth 1 (get rebuilt 'head)))) 1e-6)
     (assert-eq "rebuilt head[1].cdr" 42 (cdr (nth 1 (get rebuilt 'head)))))
 
   ;; 3b. Valid linear donation plan on real alien-ml-rt daemon (0 leaked handles!)
@@ -567,9 +567,9 @@
          (bad (gpt/make-kvcache (gpt/kvcache-layers cache) 0 1))
          (bad-result (xa-try (lambda () (gpt/gpt2-decode-step cfg params 0 bad)))))
     (assert-allclose "HuggingFace gelu_new prefill logits" expected
-      (ten/tensor-to-list (ten/ml-eval-pure (car prefill))) 1.0e-6)
+      (ops/tensor-to-list (ops/ml-eval-pure (car prefill))) 1.0e-6)
     (assert-allclose "HuggingFace gelu_new cached logits" expected
-      (ten/tensor-to-list (ten/ml-eval-pure (car decode))) 1.0e-6)
+      (ops/tensor-to-list (ops/ml-eval-pure (car decode))) 1.0e-6)
     (assert-eq "cache seq-len grows by one" 2 (gpt/kvcache-seq-len (cdr decode)))
     (assert-eq "cache layer tensors grow by one" '(1 1 2 2)
       (ten/tensor-shape (caar (gpt/kvcache-layers (cdr decode)))))
@@ -591,9 +591,9 @@
                   (lr/lora-merge-into-base base (map "weight.lora_A" (ten/tensor-ones '(2 1) 'f32)
                                                  "weight.lora_B" (ten/tensor-ones '(1 2) 'f32)) cfg)))))
     (assert-allclose "effective LoRA weights" '(7.0 10.0 23.0 28.0)
-      (ten/tensor-to-list (ten/ml-eval-pure effective)) 0.0)
-    (assert-allclose "merged LoRA weights" '(7.0 10.0 23.0 28.0) (ten/tensor-to-list merged) 0.0)
-    (assert-allclose "LoRA merge leaves base immutable" '(1.0 2.0 3.0 4.0) (ten/tensor-to-list w) 0.0)
+      (ops/tensor-to-list (ops/ml-eval-pure effective)) 0.0)
+    (assert-allclose "merged LoRA weights" '(7.0 10.0 23.0 28.0) (ops/tensor-to-list merged) 0.0)
+    (assert-allclose "LoRA merge leaves base immutable" '(1.0 2.0 3.0 4.0) (ops/tensor-to-list w) 0.0)
     (assert-true "missing B adapter rejected" (and (not (eq (at missing 0) 'ok))
                                                 (strx/contains (str (at missing 1)) "missing A or B")))
     (assert-true "rank mismatch rejected" (and (not (eq (at wrong 0) 'ok))
@@ -635,7 +635,7 @@
     (let ((step (gpt/gpt2-decode-step cfg params (car ids) cache)))
       (assert-eq "cached sequence length" (fx+ i 1) (gpt/kvcache-seq-len (cdr step)))
       (assert-allclose (cat "cached logits at position " (str i))
-        (ten/tensor-to-list (ten/t-slice full 1 i (fx+ i 1))) (ten/tensor-to-list (car step)) 1.0e-6)
+        (ops/tensor-to-list (ten/t-slice full 1 i (fx+ i 1))) (ops/tensor-to-list (car step)) 1.0e-6)
       (check-cached-logits cfg params full (cdr ids) (fx+ i 1) (gpt/gpt2-kvcache-eval-pure (cdr step))))))
 
 ;; Checks causal prefix invariance and cache parity at lengths 1 through the configured limit.
@@ -645,14 +645,14 @@
          (ids '(1 6 2 7 3 8 4 9))
          (prefill (gpt/gpt2-prefill cfg params '(1)))
          (full (gpt/gpt2-prefill cfg params ids))
-         (logits (ten/ml-eval-pure (car full)))
+         (logits (ops/ml-eval-pure (car full)))
          (prefix (gpt/gpt2-forward cfg params '(1 6 2 7 3 8 4)))
          (empty (ten/tensor-from-i64-list '(1 0) nil))
          (zero-batch (ten/tensor-from-i64-list '(0 1) nil)))
     (assert-allclose "one-token prefill masks future tokens"
-      (ten/tensor-to-list (ten/t-slice logits 1 0 1)) (ten/tensor-to-list (car prefill)) 1.0e-6)
+      (ops/tensor-to-list (ten/t-slice logits 1 0 1)) (ops/tensor-to-list (car prefill)) 1.0e-6)
     (assert-allclose "length-seven prefix masks the final position"
-      (ten/tensor-to-list (ten/t-slice logits 1 0 7)) (ten/tensor-to-list prefix) 1.0e-6)
+      (ops/tensor-to-list (ten/t-slice logits 1 0 7)) (ops/tensor-to-list prefix) 1.0e-6)
     (check-cached-logits cfg params logits (cdr ids) 1 (gpt/gpt2-kvcache-eval-pure (cdr prefill)))
     (assert-trapped "max-position decode rejected" "seq-len out of range"
       (xa-try (lambda () (gpt/gpt2-decode-step cfg params 1 (cdr full)))))
@@ -661,7 +661,7 @@
     (assert-trapped "position outside the loaded embedding table rejected" "gather index out of bounds"
       (xa-try (lambda ()
         (let ((short-wpe (ten/t-slice (get params "transformer.wpe.weight") 0 0 7)))
-          (ten/tensor-to-list (gpt/gpt2-forward cfg (put params "transformer.wpe.weight" short-wpe) ids))))))
+          (ops/tensor-to-list (gpt/gpt2-forward cfg (put params "transformer.wpe.weight" short-wpe) ids))))))
     (assert-trapped "empty list prompt rejected" "non-empty"
       (xa-try (lambda () (gpt/gpt2-prefill cfg params nil))))
     (assert-trapped "empty sequence rejected" "sequence length must be positive"
@@ -680,11 +680,11 @@
          (large (ten/tensor-from-f32-list '(1 1) '(1.0e30)))
          (adapters (map "w.lora_A" large "w.lora_B" large))
          (initial (lr/lora-init-adapters base cfg 38)))
-    (assert-eq "initial LoRA B is exactly zero" '(0.0) (ten/tensor-to-list (get initial "w.lora_B")))
+    (assert-eq "initial LoRA B is exactly zero" '(0.0) (ops/tensor-to-list (get initial "w.lora_B")))
     (assert-eq "disabled LoRA leaves weights unchanged" '(7.0)
-      (ten/tensor-to-list (get (lr/lora-apply-params base adapters cfg) "w")))
+      (ops/tensor-to-list (get (lr/lora-apply-params base adapters cfg) "w")))
     (assert-eq "disabled LoRA merge leaves weights unchanged" '(7.0)
-      (ten/tensor-to-list (get (lr/lora-merge-into-base base adapters cfg) "w")))
+      (ops/tensor-to-list (get (lr/lora-merge-into-base base adapters cfg) "w")))
     (assert-trapped "rank zero is rejected" "rank must be positive"
       (xa-try (lambda () (lr/lora-init-adapters base (lr/make-loraconfig 0 1.0 '("w")) 38))))
     (assert-trapped "negative rank is rejected" "rank must be positive"
