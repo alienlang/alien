@@ -1129,19 +1129,32 @@ Measured with `bench/db/bench_dist_aql_w13.aln` ([`results_dist_aql_w13.json`](.
 
 ### Cost-Based Optimizer, Copy-on-Write Branching & Agent Memory
 
-Measured with `bench/db/bench_opt_stream_branch.aln` ([`results_opt_stream_w11.json`](../bench/db/results_opt_stream_w11.json)) and `bench/db/bench_aimem_htap.aln` ([`results_aimem_htap_w12.json`](../bench/db/results_aimem_htap_w12.json)), comparing against unoptimized/exhaustive paths on the same engine:
+Both result files report measurements from [commit `b2eb3a29`](https://github.com/alienlang/alien/commit/b2eb3a2956) (December 11, 2026), not the latest code. Where a baseline is shown, it is an alternative path on the same engine, not another database or an earlier release.
 
-- **Cost-based `aql_opt`:**
-  - Prepared PK plan: **94.2 ns** vs residual-filtered 100k-row full scan `26,678,208 ns` (**283,228x**).
-  - Optimized 3-way join: **39,687 ns** vs fixed bad join order `20,463,873 ns` (**515.6x**).
-- **`branch` O(1) forks:** **7.43 ns** at 100 rows and **7.36 ns** at 100k rows (zero-copy root sharing).
-- **`ai_memory` (20k rows, 8-d, 128 queries, pool 128):**
-  - **100%** Recall@10 at **3,294 QPS**, p50 **302 µs**, p99 `370 µs` (vs exhaustive `1,471 µs`).
-  - `mem-fork-episode` **12.89 ns**; index build `335 ms`.
-- **`dw_live_bridge` (100k base rows, 2 contiguous PK ranges, median of 5):**
-  - 100 mutations: **0.300 ms** (**548.7x** full ingest).
-  - 1,000 mutations: **0.675 ms** (**239.0x** full ingest, **45.2x** layout rebuild).
-  - 5,000 mutations: **2.461 ms** (**71.8x** full ingest).
+- **Cost-based optimizer** ([benchmark](../bench/db/bench_opt_stream_branch.aln), [recorded timings](../bench/db/results_opt_stream_w11.json)):
+  - A prepared primary-key lookup took **104.3 ns** per query. Scanning 100,000 rows and applying the same filter took **35.72 ms**.
+  - The optimized three-way join took **47.11 us** per query. A deliberately poor join order that builds a large intermediate result took **27.43 ms**.
+- **Copy-on-write forks:** `branch-fork` shares the root rather than copying rows. The benchmark checks root identity on every fork. The timings are averages over 100,000 forks, not a scaling curve.
+  - 100 rows: **82.04 ns** per fork.
+  - 100,000 rows: **8.26 ns** per fork.
+- **Agent memory** ([benchmark](../bench/db/bench_aimem_htap.aln), [recorded run](../bench/db/results_aimem_htap_w12.json), 20,000 rows, eight dimensions, 128 queries, candidate pool of 128):
+  - Recall@10: **100%**.
+  - Throughput: **2,754 queries/s**.
+  - Median latency: **360 us**.
+  - 99th percentile latency: **412 us**.
+  - Exhaustive search: **1,691 us** on average.
+  - `mem-fork-episode`: **15.20 ns** on average.
+  - Index build: **400 ms**.
+- **Incremental updates with `dw_live_bridge`** (100,000 base rows, mixed puts and deletes in two contiguous primary-key ranges, median of five):
+  - 100 mutations: **0.336 ms**.
+    - `673.4x` the speed of a full snapshot rebuild.
+    - `99.2x` the speed of a layout rebuild.
+  - 1,000 mutations: **0.812 ms**.
+    - `270.9x` the speed of a full snapshot rebuild.
+    - `39.75x` the speed of a layout rebuild.
+  - 5,000 mutations: **2.147 ms**.
+    - `94.5x` the speed of a full snapshot rebuild.
+    - `15.3x` the speed of a layout rebuild.
 
 ### Live Zero-ETL HTAP (`DwDeltaTable`, Multi-Shard CDC) & Encrypted Backups
 
