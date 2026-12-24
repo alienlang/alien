@@ -1,0 +1,296 @@
+;;; Discovered by run_db_mobile_tests.aln on native and Wasm. All fixtures are pure.
+(import result :as res)
+(import db_mobile.registers :as reg)
+(import db_mobile.log :as adml)
+(import offline_outbox :as mo)
+
+;; Produce large control-character fixtures without allocating a list of individual bytes.
+(def- copies ((b i64) (n i64)) -> str
+  (strbuf-to-str (strbuf-push-backref! (strbuf-push-byte! (strbuf-new n) b) 1 (fx- n 1))))
+
+;; Unexpected errors are test failures; negative fixtures check their exact error class separately.
+(def- (ok a b) ((r (res/Result a b))) -> a
+  (match r ((res/Ok x) x) ((res/Err _) (error "unexpected Err in outbox test"))))
+;; Shared fixture identity.
+(def- fresh () -> mo/MobileOutbox (ok (mo/mo-init "d" 1 "ADML0001")))
+;; Replay a complete generation.
+(def- restart ((st mo/MobileOutbox) (salt str)) -> mo/MobileOutbox
+  (ok (mo/mo-recover-from-wal "d" 1 salt (mo/mo-wal-bytes st))))
+;; Valid packed version of another replica.
+(def- stamp ((ms i64)) -> reg/RegVer (reg/make-regver (ok (reg/hlc-pack (reg/make-hlc ms 0))) 2))
+;; Test fixtures use short, printable IDs.
+(def- push ((st mo/MobileOutbox) (id str)) -> mo/MobileOutbox
+  (car (ok (mo/mo-enqueue-op st id "k" "g" -8 "p"))))
+;; Apply a push response with a single ID.
+(def- ack ((st mo/MobileOutbox) (id str) (q i64)) -> mo/MobileOutbox
+  (ok (mo/mo-apply-push-ack st (list id) nil q)))
+
+;; Quarantine freezes the local clock, not the winning register. The next local write supersedes it.
+(def- clocks () -> bool
+  (let* ((st (ok (mo/mo-put-lww (fresh) "k" "a" 100)))
+         (a (mo/make-lwwentry (stamp 101) "a")) (b (mo/make-lwwentry (stamp 101) "b"))
+         (c (mo/make-lwwentry (stamp 102) "c"))
+         (stale (ok (mo/mo-merge-remote-lww st "k" (stamp 1) "x" 200 10)))
+         (far (car (ok (mo/mo-merge-remote-lww st "k" (stamp 9999999) "far" 101 10))))
+         (local (ok (mo/mo-put-lww far "k" "back" 102)))
+         (again (restart local "ADML0001")))
+    (and (equal (mo/lww-entry-join a b) (mo/lww-entry-join b a)) (equal (mo/lww-entry-join a a) a)
+         (equal (mo/lww-entry-join (mo/lww-entry-join a b) c) (mo/lww-entry-join a (mo/lww-entry-join b c)))
+         (not (cdr stale)) (equal (mo/mo-wal-bytes st) (mo/mo-wal-bytes (car stale)))
+         (equal (mo/mobileoutbox-hlc st) (mo/mobileoutbox-hlc (car stale)))
+         (mo/mobileoutbox-quarantined far) (equal (mo/mobileoutbox-hlc far) (mo/mobileoutbox-hlc st))
+         (fx= (mo/mobileoutbox-hlc-merges again) 1) (equal (mo/mo-get-lww again "k") (mo/mo-get-lww local "k"))
+         (res/err-p (mo/mo-merge-remote-lww st "k" (stamp (fx- (reg/HLC-CEILING-MS) 1)) "bad" 1 1))
+         (res/err-p (mo/mo-merge-remote-lww st "k" (reg/make-regver 1 0) "bad" 1 1)))))
+
+;; Both orientations of the smaller-map fold preserve absent negative counters and larger levels.
+(def- levels () -> bool
+  (let* ((a (put (mo/max-crdt-empty) "a" 5)) (b (put (put (mo/max-crdt-empty) "a" 2) "b" -3))
+         (ab (mo/max-crdt-merge a b)) (one (car (ok (mo/mo-bump-max (fresh) "k" 7))))
+         (old (ok (mo/mo-merge-remote-max one "k" 6))) (new (car (ok (mo/mo-merge-remote-max one "k" 9)))))
+    (and (equal ab (mo/max-crdt-merge b a)) (equal ab (mo/max-crdt-merge ab ab))
+         (fx= (mo/max-crdt-get ab "a" 0) 5) (fx= (mo/max-crdt-get ab "b" 0) -3)
+         (not (cdr old)) (fx= (mo/mo-wal-byte-len one) (mo/mo-wal-byte-len (car old)))
+         (fx= (mo/mo-get-max (restart new "ADML0001") "k" 0) 9))))
+
+;; Explicit IDs reserve the next two automatic candidates, one pending and one acknowledged.
+(def- collisions () -> bool
+  (let* ((a (push (push (fresh) "d:3:k:9") "d:4:k:9")) (b (ack a "d:4:k:9" 8))
+         (auto (ok (mo/mo-enqueue-auto b "k" 9 "g" 1 "p"))) (st (car auto))
+         (r (restart st "ADML0001")) (ops (mo/mo-pending-ops r))
+         (dup (ok (mo/mo-apply-push-ack r (list "d:4:k:9" "unknown") (list "d:4:k:9") 7)))
+         (advanced (ack dup "unknown" 9)) (r2 (restart advanced "ADML0001")))
+    (and (equal (cdr auto) "d:5:k:9") (fx= (len ops) 2) (fx= (mo/queuedop-seq (car (cdr ops))) 5)
+         (equal (mo/queuedop-op-id (car ops)) "d:3:k:9") (fx= (mo/mobileoutbox-next-client-seq r) 6)
+         (not (cdr (ok (mo/mo-enqueue-op r "d:3:k:9" "k" "" 1 ""))))
+         (not (cdr (ok (mo/mo-enqueue-op r "d:4:k:9" "k" "" 1 ""))))
+         (fx= (mo/mo-wal-byte-len dup) (mo/mo-wal-byte-len r)) (fx= (mo/mo-acked-count r2) 1)
+         (not (mo/mo-is-acked? r2 "unknown")) (mo/mo-has-pending? (push r2 "unknown") "unknown")
+         (fx= (mo/mobileoutbox-server-seq r2) 9) (res/err-p (mo/mo-apply-push-ack r nil (list "") 10)))))
+
+;; Lost optional bytes are observable and never re-flushed. A committed torn frame is fatal.
+(def- durability () -> bool
+  (let* ((a (mo/mo-take-unflushed (fresh))) (st (push (car a) "one")) (b (mo/mo-take-unflushed st))
+         (raw (cat (cdr a) (cdr b))) (cut (sub raw 0 (fx- (len raw) 1)))
+         (r (ok (mo/mo-recover-from-wal-at "d" 1 "ADML0001" cut 0 9)))
+         (p (ok (mo/mo-enqueue-auto r "k" 2 "" 0 ""))) (full (restart (car p) "ADML0001")))
+    (and (equal raw (mo/mo-wal-bytes st)) (fx= (len raw) (mo/mo-wal-byte-len st))
+         (equal (cdr (mo/mo-take-unflushed (car b))) "") (equal (cdr (mo/mo-take-unflushed r)) "")
+         (fx= (mo/mobileoutbox-lost-bytes r) (fx- (len cut) 36)) (equal (mo/mo-wal-bytes r) (cdr a))
+         (equal (cdr p) "d:9:k:2") (fx= (mo/mobileoutbox-next-client-seq full) 10)
+         (fx= (mo/mobileoutbox-next-client-seq (ok (mo/mo-recover-from-wal-at "d" 1 "ADML0001" raw 1 1))) 2)
+         (res/err-p (mo/mo-recover-from-wal-at "d" 1 "ADML0001" cut 1 2))
+         (res/err-p (mo/mo-recover-from-wal-at "d" 1 "ADML0001" raw 2 1))
+         (res/err-p (mo/mo-recover-from-wal "d" 1 "WRONGSAL" raw))
+         (res/err-p (mo/mo-recover-from-wal "d" 1 "ADML0001" (cat "X" (sub raw 1 (len raw)))))
+         (res/err-p (mo/mo-enqueue-auto
+                      (ok (mo/mo-recover-from-wal-at "d" 1 "ADML0001" raw 1 1152921504606846975)) "k" 9 "" 0 ""))
+         (fx> (len (mo/mo-status-json full)) 20))))
+
+;; Construct valid CRCs around intentionally malformed payloads; a torn-tail result would be a false pass.
+(def- corrupt? ((st mo/MobileOutbox) (opcode i64) (body str)) -> bool
+  (let ((f (ok (adml/adml-frame-encode "ADML0001" opcode (mo/mobileoutbox-next-lsn st) body))))
+    (match (mo/mo-recover-from-wal "d" 1 "ADML0001" (cat (mo/mo-wal-bytes st) f))
+      ((res/Err e) (match e ((mo/MoCorruptFrame _) t) (_ nil))) ((res/Ok _) nil))))
+;; All cases must fail semantic replay, not just JSON syntax.
+(def- reject-all ((st mo/MobileOutbox) (bodies (list str))) -> bool
+  (if (null bodies) t (and (corrupt? st 1 (car bodies)) (reject-all st (cdr bodies)))))
+;; One invalid byte.
+(def- bad () -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 255)))
+;; Fill the FIFO exactly to its public bound.
+(def- fill ((st mo/MobileOutbox) (i i64)) -> mo/MobileOutbox
+  (if (fx= i (mo/MO-MAX-PENDING)) st (fill (push st (str i)) (fx+ i 1))))
+;; Sequence, ID, required field type, opcode, UTF-8 and clock checks all apply on restart.
+(def- malformed () -> bool
+  (let* ((st (push (ok (mo/mo-put-lww (fresh) "k" "v" 5)) "x")) (full (fill (fresh) 0))
+         (prefix "{\"t\":\"enq\",\"s\":2,\"id\":\"z\",\"k\":\"a\",")
+         (suffix "\"g\":\"\",\"v\":0,\"p\":\"\"}"))
+    (and (corrupt? st 3 (cat prefix suffix)) (corrupt? st 1 "{\"t\":\"seq\",\"q\":1}")
+         (corrupt? st 3 "{\"t\":\"ack\",\"q\":1}") (res/err-p (mo/mo-enqueue-auto full "k" 1 "" 0 ""))
+         (corrupt? full 1 (cat "{\"t\":\"enq\",\"s\":257,\"id\":\"z\",\"k\":\"a\"," suffix))
+         (corrupt? st 3 "{\"t\":\"seq\",\"q\":1.5}")
+         (corrupt? st 3 "{\"t\":\"mlww\",\"k\":\"a\",\"v\":\"b\",\"h\":1,\"r\":2,\"lh\":0}")
+         (reject-all st
+           (list "{\"t\":\"max\",\"k\":\"k\"}" "{\"t\":\"max\",\"v\":1}" "{\"t\":\"max\",\"k\":\"k\",\"v\":1.2}"
+                 "{\"t\":\"lww\",\"k\":\"k\",\"v\":\"\",\"h\":400000,\"r\":1}"
+                 "{\"t\":\"lww\",\"k\":\"k\",\"v\":\"\",\"h\":400000,\"r\":1,\"lh\":1}"
+                 "{\"t\":\"lww\",\"k\":\"k\",\"h\":400000,\"r\":1,\"lh\":400000}"
+                 (cat "{\"t\":\"enq\",\"s\":1,\"id\":\"z\",\"k\":\"a\"," suffix)
+                 (cat "{\"t\":\"enq\",\"s\":2.5,\"id\":\"z\",\"k\":\"a\"," suffix)
+                 (cat "{\"t\":\"enq\",\"s\":1152921504606846975,\"id\":\"z\",\"k\":\"a\"," suffix)
+                 (cat "{\"t\":\"enq\",\"s\":2,\"id\":\"x\",\"k\":\"a\"," suffix)
+                 (cat "{\"t\":\"enq\",\"s\":2,\"id\":\"z\",\"k\":\"\"," suffix)
+                 (cat "{\"t\":\"enq\",\"id\":\"z\",\"k\":\"a\"," suffix)
+                 (cat "{\"t\":\"enq\",\"s\":2,\"k\":\"a\"," suffix)
+                 (cat prefix "\"v\":0,\"p\":\"\"}") (cat prefix "\"g\":\"\",\"v\":0}")
+                 (cat prefix "\"g\":0,\"v\":0,\"p\":\"\"}") (cat prefix "\"g\":\"\",\"v\":0,\"p\":false}")
+                 (cat prefix "\"g\":\"" (bad) "\",\"v\":0,\"p\":\"\"}"))))))
+
+;; Typed failure, not the JSON builder's 64 MiB exception.
+(def- bounded? ((r (res/Result mo/MobileOutbox mo/MoErr))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (match e ((mo/MoBadArg _) t) ((mo/MoWalErr _) t) (_ nil)))))
+;; Oversized raw inputs and smaller but over-escaped inputs exercise different limits.
+(def- bounds () -> bool
+  (let* ((st (fresh)) (huge (copies 0 11534336)) (long (copies 100 41)))
+    (and (bounded? (mo/mo-put-lww st "k" huge 1)) (bounded? (mo/mo-put-lww st "k" (sub huge 0 700000) 1))
+         (res/err-p (mo/mo-enqueue-auto st "k" 1 "g" 0 huge)) (res/err-p (mo/mo-bump-max st huge 1))
+         (res/err-p (mo/mo-merge-remote-lww st "k" (stamp 1) huge 1 1))
+         (res/err-p (mo/mo-init (bad) 1 "ADML0001")) (res/err-p (mo/mo-init long 1 "ADML0001"))
+         (not (res/err-p (mo/mo-init (sub long 0 40) 1 "ADML0001")))
+         (res/err-p (mo/mo-recover-from-wal (bad) 1 "ADML0001" (mo/mo-wal-bytes st)))
+         (res/err-p (mo/mo-recover-from-wal long 1 "ADML0001" (mo/mo-wal-bytes st)))
+         (res/err-p (mo/mo-put-lww st (bad) "v" 1)) (res/err-p (mo/mo-put-lww st "k" (bad) 1))
+         (res/err-p (mo/mo-bump-max st (bad) 1)) (res/err-p (mo/mo-merge-remote-max st (bad) 1))
+         (res/err-p (mo/mo-enqueue-op st (bad) "k" "g" 1 "")) (res/err-p (mo/mo-enqueue-op st "a" (bad) "g" 1 ""))
+         (res/err-p (mo/mo-enqueue-op st "a" "k" (bad) 1 "")) (res/err-p (mo/mo-enqueue-op st "a" "k" "g" 1 (bad)))
+         (res/err-p (mo/mo-merge-remote-lww st (bad) (stamp 1) "v" 1 1))
+         (res/err-p (mo/mo-merge-remote-lww st "k" (stamp 1) (bad) 1 1)))))
+
+;; Use the real incremental writer, not an artificial scan fixture. Every delta is one constant-size frame.
+(def- write-to-limit ((st mo/MobileOutbox) (size i64)) -> mo/MobileOutbox
+  (let ((i (mo/mobileoutbox-next-lsn st)))
+    (if (fx> i (mo/MO-MAX-WAL-FRAMES)) st
+      (let* ((out (car (ok (mo/mo-bump-max st "level" (fx+ 100000 i))))) (delta (mo/mo-take-unflushed out))
+             (n (len (cdr delta))))
+        (if (or (and (fx> size 0) (not (fx= n size)))
+                (not (fx= (fx+ (mo/mo-wal-byte-len st) n) (mo/mo-wal-byte-len out))))
+          (error "incorrect delta size") (write-to-limit (car delta) n))))))
+;; Rotate through the retry ring once, then checkpoint and verify the next eviction.
+(def- rotate ((st mo/MobileOutbox) (n i64)) -> mo/MobileOutbox
+  (if (fx> n (mo/MO-MAX-DEDUP)) st (rotate (ack (push st (str n)) (str n) n) (fx+ n 1))))
+;; At the frame limit even an ack fails until a fresh, replayable checkpoint replaces the log.
+(def- ceiling () -> bool
+  (let* ((a (rotate (fresh) 0)) (b (car (ok (mo/mo-merge-remote-lww a "name" (stamp 20) "Ada" 20 5))))
+         (c (ack (push (push (push b "one") "two") "three") "three" 2000))
+         (full (write-to-limit (car (mo/mo-take-unflushed c)) 0)) (recovered (restart full "ADML0001"))
+         (slim (ok (mo/mo-compact recovered "ADML0002"))) (r (restart slim "ADML0002"))
+         (done (restart (ack r "one" 2001) "ADML0002")))
+    (and (fx= (mo/mobileoutbox-next-lsn recovered) 65537) (res/err-p (mo/mo-bump-max full "k" 5))
+         (res/err-p (mo/mo-put-lww full "k" "v" 1)) (res/err-p (mo/mo-apply-push-ack full (list "one") nil 2001))
+         (res/err-p (mo/mo-compact full "ADML0001")) (fx< (mo/mo-wal-byte-len slim) (mo/mo-wal-byte-len full))
+         (equal (cdr (mo/mo-take-unflushed slim)) (mo/mo-wal-bytes slim))
+         (equal (mo/mo-pending-ops r) (mo/mo-pending-ops c)) (equal (mo/mo-get-lww r "name") (mo/mo-get-lww c "name"))
+         (equal (mo/mobileoutbox-hlc r) (mo/mobileoutbox-hlc c)) (fx= (mo/mobileoutbox-hlc-merges r) 1)
+         (fx= (mo/mobileoutbox-server-seq r) 2000) (fx= (mo/mo-get-max r "level" 0) 165536)
+         (fx= (mo/mobileoutbox-next-client-seq r) (mo/mobileoutbox-next-client-seq c))
+         (mo/mo-is-acked? r "2") (not (mo/mo-is-acked? done "2")) (mo/mo-is-acked? done "three")
+         (fx= (mo/mo-pending-count done) 1) (mo/mo-has-pending? done "two"))))
+
+;; Fill a generation to the user-write ceiling, the log limit minus the 96 KiB reserve.
+;; Two live large values require separate checkpoint frames.
+(def- byte-ceiling () -> bool
+  (let* ((start (push (fresh) "one")) (value (copies 65 3000000))
+         (a (ok (mo/mo-put-lww start "a" value 100))) (b (ok (mo/mo-put-lww a "b" value 100)))
+         (c (ok (mo/mo-put-lww b "b" value 100))) (d (ok (mo/mo-put-lww c "b" value 100)))
+         (e (ok (mo/mo-put-lww d "b" value 100)))
+         (overhead (fx- (fx- (mo/mo-wal-byte-len b) (mo/mo-wal-byte-len a)) (len value)))
+         (left (fx- (fx- 16678912 (mo/mo-wal-byte-len e)) overhead))
+         (full (ok (mo/mo-put-lww e "b" (sub value 0 left) 100))) (slim (ok (mo/mo-compact full "ADML0002")))
+         (raw (mo/mo-wal-bytes slim)) (r (restart slim "ADML0002")))
+    (and (fx= (mo/mo-wal-byte-len full) 16678912) (res/err-p (mo/mo-put-lww full "k" "v" 101))
+         (not (res/err-p (mo/mo-apply-push-ack full (list "one") nil 1)))
+         (fx> (mo/mobileoutbox-next-lsn slim) 2) (equal (mo/mobileoutbox-lww r) (mo/mobileoutbox-lww full))
+         (res/err-p (mo/mo-recover-from-wal "d" 1 "ADML0002" (sub raw 0 (fx- (len raw) 1))))
+         (fx= (mo/mo-pending-count (ack r "one" 1)) 0))))
+
+;; U+00E9 as its two UTF-8 bytes, keeping this source ASCII.
+(def- accent () -> str (cat (copies 195 1) (copies 169 1)))
+;; Device IDs and kinds are 1..40 printable ASCII without ':'; operation IDs are at most 128.
+(def- names () -> bool
+  (let* ((st (fresh)) (long (copies 100 41)) (id (copies 105 129))
+         (name (cat "t" (accent) "l" (accent) "phone")))
+    (and (res/err-p (mo/mo-init name 1 "ADML0001")) (res/err-p (mo/mo-init "\n" 1 "ADML0001"))
+         (res/err-p (mo/mo-init "a\tb" 1 "ADML0001")) (res/err-p (mo/mo-init (copies 127 1) 1 "ADML0001"))
+         (res/err-p (mo/mo-init "" 1 "ADML0001"))
+         (not (res/err-p (mo/mo-init " ~\"\\" 1 "ADML0001")))
+         (res/err-p (mo/mo-recover-from-wal name 1 "ADML0001" (mo/mo-wal-bytes st)))
+         (res/err-p (mo/mo-enqueue-auto st long 1 "" 0 "")) (res/err-p (mo/mo-enqueue-auto st (accent) 1 "" 0 ""))
+         (res/err-p (mo/mo-enqueue-auto st "" 1 "" 0 "")) (res/err-p (mo/mo-enqueue-op st "a" long "g" 1 ""))
+         (res/err-p (mo/mo-enqueue-op st "a" "\n" "g" 1 ""))
+         (not (res/err-p (mo/mo-enqueue-op st (sub id 0 128) "k" "g" 1 "")))
+         (res/err-p (mo/mo-enqueue-op st id "k" "g" 1 "")))))
+;; Generate an ID at a restored sequence floor, then replay and acknowledge it.
+(def- auto-at ((device str) (kind str) (seq i64) (target-id i64)) -> bool
+  (let* ((base (ok (mo/mo-init device 1 "ADML0001")))
+         (st (ok (mo/mo-recover-from-wal-at device 1 "ADML0001" (mo/mo-wal-bytes base) 0 seq)))
+         (p (ok (mo/mo-enqueue-auto st kind target-id "g" 1 "p")))
+         (id (cdr p))
+         (r (ok (mo/mo-recover-from-wal device 1 "ADML0001" (mo/mo-wal-bytes (car p)))))
+         (done (ok (mo/mo-apply-push-ack r (list id) nil 1))))
+    (and (equal id (cat device ":" (str seq) ":" kind ":" (str target-id))) (fx<= (len id) 128)
+         (mo/mo-has-pending? r id)
+         (mo/mo-is-acked? (ok (mo/mo-recover-from-wal device 1 "ADML0001" (mo/mo-wal-bytes done))) id))))
+;; The longest names never exhaust the ID budget as sequences and targets grow.
+(def- generated () -> bool
+  (let ((device (copies 100 40)) (kind (copies 107 40)))
+    (and (auto-at device kind 100000 2147483647) (auto-at device kind 1000000000 9999999999)
+         (auto-at device kind 1152921504606846974 -1152921504606846976))))
+
+;; Replay refuses records the writer never emits: acks of unknown operations and extra fields.
+(def- strict () -> bool
+  (let ((st (push (fresh) "x")))
+    (and (corrupt? st 3 "{\"t\":\"ack\",\"id\":\"nope\",\"q\":1}")
+         (corrupt? (ack st "x" 1) 3 "{\"t\":\"ack\",\"id\":\"x\",\"q\":1}")
+         (corrupt? st 3 "{\"t\":\"ack\",\"id\":\"x\",\"q\":1,\"z\":0}")
+         (corrupt? st 3 "{\"t\":\"seq\",\"q\":1,\"z\":0}")
+         (corrupt? st 1 "{\"t\":\"max\",\"k\":\"k\",\"v\":1,\"z\":0}")
+         (corrupt? st 1 "{\"t\":\"lww\",\"k\":\"k\",\"v\":\"\",\"h\":400000,\"r\":1,\"lh\":400000,\"z\":0}")
+         (corrupt? st 1 (cat "{\"t\":\"enq\",\"s\":2,\"id\":\"z\",\"k\":\"a\",\"g\":\"\","
+                             "\"v\":0,\"p\":\"\",\"z\":0}"))
+         (corrupt? st 1 (cat "{\"t\":\"enq\",\"s\":2,\"id\":\"z\",\"k\":\"" (copies 107 41)
+                             "\",\"g\":\"\",\"v\":0,\"p\":\"\"}")))))
+
+;; Without the ':' rule, device "d:1" with kind "k" and device "d" with kind "1:k" both generate
+;; "d:1:1:k:7" at sequence 1. Both spellings are refused, leaving one parse for every generated ID.
+(def- injective () -> bool
+  (let* ((st (fresh)) (p (ok (mo/mo-enqueue-auto st "k" 7 "g" 1 "p"))))
+    (and (equal (cdr p) "d:1:k:7")
+         (res/err-p (mo/mo-init "d:1" 1 "ADML0001")) (res/err-p (mo/mo-enqueue-auto st "1:k" 7 "g" 1 "p"))
+         (res/err-p (mo/mo-enqueue-op st "a" "1:k" "g" 1 ""))
+         (res/err-p (mo/mo-recover-from-wal "d:1" 1 "ADML0001" (mo/mo-wal-bytes st)))
+         (corrupt? st 1 "{\"t\":\"enq\",\"s\":1,\"id\":\"z\",\"k\":\"1:k\",\"g\":\"\",\"v\":0,\"p\":\"\"}")
+         (not (res/err-p (mo/mo-enqueue-op st "d:1:1:k:7" "k" "g" 1 ""))))))
+
+;; Counter and register keys in bytewise order: upper case, shorter prefix, then non-ASCII.
+(def- sorted-keys () -> (list str) (list "B" "a" "aa" "b" "c" "d" "e" (accent)))
+;; Value sizes depend only on the key. Alternating large sizes make greedy packing order sensitive.
+(def- value-for ((k str)) -> str
+  (cond
+    ((or (equal k "a") (equal k "b")) (copies 1 360000))
+    ((or (equal k "aa") (equal k "c")) (copies 1 200000))
+    (t k)))
+;; Remote stamps below `now` make the clock and merge count independent of delivery order.
+(def- insert-all ((st mo/MobileOutbox) (ks (list str))) -> mo/MobileOutbox
+  (if (null ks) st
+    (let* ((k (car ks))
+           (a (car (ok (mo/mo-merge-remote-lww st k (stamp 5) (value-for k) 1000 10))))
+           (name (if (equal k "d") (cat k (copies 1 100000)) k))
+           (b (car (ok (mo/mo-bump-max a name 7)))))
+      (insert-all b (cdr ks)))))
+;; Each needle must start after the previous one.
+(def- in-order? ((raw str) (needles (list str)) (from i64)) -> bool
+  (or (null needles)
+      (let ((i (string-find raw (car needles) from)))
+        (and (fx>= i 0) (in-order? raw (cdr needles) (fx+ i 1))))))
+;; The record prefix for each key. Closing quotes are omitted so the long counter key also matches.
+(def- prefixes ((tag str) (ks (list str))) -> (list str)
+  (if (null ks) nil (cons (cat "{\"t\":\"" tag "\",\"k\":\"" (car ks)) (prefixes tag (cdr ks)))))
+;; Equal content gives equal checkpoint bytes and LSN, whatever the history. The order and LSN checks
+;; are absolute, so a process with another hash seed must produce the same result.
+(def- deterministic () -> bool
+  (let* ((x (ok (mo/mo-compact (insert-all (fresh) (sorted-keys)) "ADML0002")))
+         (y (ok (mo/mo-compact (insert-all (fresh) (reverse (sorted-keys))) "ADML0002")))
+         (again (ok (mo/mo-compact (ok (mo/mo-compact (restart y "ADML0002") "ADML0003")) "ADML0002")))
+         (raw (mo/mo-wal-bytes x)))
+    (and (equal raw (mo/mo-wal-bytes y)) (equal raw (mo/mo-wal-bytes again))
+         (fx= (mo/mobileoutbox-next-lsn x) 4) (fx= (mo/mobileoutbox-next-lsn y) 4)
+         (fx= (mo/mobileoutbox-next-lsn again) 4)
+         (in-order? raw (append (prefixes "ctr" (sorted-keys)) (prefixes "reg" (sorted-keys))) 0))))
+
+;; The runner checks the printed result, not just the process exit code.
+(def main () -> i64
+  (cond
+    ((not (clocks)) 1) ((not (levels)) 2) ((not (collisions)) 3) ((not (durability)) 4)
+    ((not (malformed)) 5) ((not (bounds)) 6) ((not (ceiling)) 7) ((not (byte-ceiling)) 8)
+    ((not (names)) 9) ((not (generated)) 10) ((not (strict)) 11) ((not (injective)) 12)
+    ((not (deterministic)) 13) (t 0)))

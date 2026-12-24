@@ -1,0 +1,275 @@
+;;; Opt-in game HUD widgets using the unmodified AlienTouch Kit theme.
+;;; Reserve keys base-key through base-key + 11 for each widget.
+(module game.hud
+  (import touch.proto_ids :as p)
+  (import touch.ui :as ui)
+  (import touch_kit.theme :as th)
+  (export
+    HUD-MIN-TOUCH-Q4 HUD-BAR-HEIGHT-Q4
+    HudBarProps make-hudbarprops hudbarprops-p
+    BossGaugeProps make-bossgaugeprops bossgaugeprops-p
+    UpgradeCardProps make-upgradecardprops upgradecardprops-p
+    LeaderboardRowProps make-leaderboardrowprops leaderboardrowprops-p
+    SyncPillProps make-syncpillprops syncpillprops-p
+    hud-permille hud-bar-fill-q4 hud-format-bytes hud-touch-target-ok?
+    game-hud-bar game-boss-gauge game-upgrade-card game-leaderboard-row game-sync-pill)
+
+  ;; Minimum interactive button dimension in Q4 (44 pt = 704 Q4, strictly >= 40 px).
+  (def HUD-MIN-TOUCH-Q4 () -> i64 704)
+  ;; Standard progress-bar track height in Q4 (10 pt = 160 Q4).
+  (def HUD-BAR-HEIGHT-Q4 () -> i64 160)
+
+  ;; Properties for the top arcade HUD bar.
+  (struct HudBarProps
+    (score i64)
+    (wave i64)
+    (combo i64)
+    (hp i64)
+    (max-hp i64)
+    (shield i64)
+    (currency-label str)
+    (currency-val i64))
+
+  ;; Properties for a multi-phase boss health gauge.
+  (struct BossGaugeProps
+    (title str)
+    (phase i64)
+    (max-phases i64)
+    (hp i64)
+    (max-hp i64)
+    (bar-width-q4 i64))
+
+  ;; Properties for an interactive shop upgrade card.
+  (struct UpgradeCardProps
+    (item-key str)
+    (title str)
+    (subtitle str)
+    (level i64)
+    (max-level i64)
+    (cost i64)
+    (currency-label str)
+    (affordable bool)
+    (tap-hid i64))
+
+  ;; Properties for one ranked leaderboard row with optional replay/ghost action button.
+  (struct LeaderboardRowProps
+    (rank i64)
+    (handle str)
+    (tag str)
+    (score i64)
+    (detail str)
+    (verified bool)
+    (action-label str)
+    (action-hid i64))
+
+  ;; Properties for an interactive offline-first sync status pill.
+  (struct SyncPillProps
+    (online bool)
+    (pending-ops i64)
+    (wal-bytes i64)
+    (server-seq i64)
+    (tap-hid i64))
+
+  ;; Compute clamped ratio in permille [0, 1000] safely without division by zero.
+  (def hud-permille ((cur i64) (hi i64)) -> i64
+    (cond
+      ((fx<= hi 0) 0)
+      ((fx<= cur 0) 0)
+      ((fx>= cur hi) 1000)
+      ((fx<= cur 1000000000000000) (fx/ (fx* cur 1000) hi))
+      ;; hi = 1000*d + r. The estimate q overshoots by at most one since d > 10^12.
+      ;; Compare the remainders only when rem*1000 is small enough to matter.
+      (t (let* ((d (fx/ hi 1000)) (r (fx- hi (fx* d 1000)))
+                (q (fx/ cur d)) (rem (fx- cur (fx* q d))))
+           (if (and (fx< rem 1000) (fx> (fx* q r) (fx* rem 1000))) (fx- q 1) q)))))
+
+  ;; Compute clamped progress fill width in Q4 for a bar of width track-w-q4.
+  (def hud-bar-fill-q4 ((cur i64) (hi i64) (track-w-q4 i64)) -> i64
+    (let ((tw (p/am-clamp-i64 track-w-q4 0 (p/AM-Q4-COORD-MAX)))
+          (pm (hud-permille cur hi)))
+      (fx/ (fx* tw pm) 1000)))
+
+  ;; Format byte count compactly (e.g., "512 B", "14 KB") without float formatting.
+  (def hud-format-bytes ((n i64)) -> str
+    (let ((b (if (fx< n 0) 0 n)))
+      (cond
+        ((fx< b 1024) (cat (str b) " B"))
+        ((fx< b 1048576) (cat (str (fx/ b 1024)) " KB"))
+        (t (cat (str (fx/ b 1048576)) " MB")))))
+
+  ;; Verify that a VNode's style meets the >= 44 pt (704 Q4) touch-target rule on both axes.
+  (def hud-touch-target-ok? ((vn ui/VNode)) -> bool
+    (let* ((st (ui/vnode-style vn))
+           (h (ui/style-h-q4 st))
+           (mh (ui/style-min-h-q4 st))
+           (w (ui/style-w-q4 st))
+           (mw (ui/style-min-w-q4 st)))
+      (and (fx>= (ui/style-max-h-q4 st) (HUD-MIN-TOUCH-Q4))
+           (fx>= (ui/style-max-w-q4 st) (HUD-MIN-TOUCH-Q4))
+           (or (fx>= h (HUD-MIN-TOUCH-Q4)) (fx>= mh (HUD-MIN-TOUCH-Q4)))
+           (or (fx>= w (HUD-MIN-TOUCH-Q4)) (fx>= mw (HUD-MIN-TOUCH-Q4))))))
+
+  ;; Attach semantic test-id and accessibility label to any VNode.
+  (def- with-a11y ((vn ui/VNode) (tid str) (label str)) -> ui/VNode
+    (ui/vnode-set-str (ui/vnode-set-str vn (p/AM-PROP-TEST-ID) tid) (p/AM-PROP-A11Y-LABEL) label))
+
+  ;; Build a themed accessible button guaranteed >= 44 pt (704 Q4) tall and wide.
+  (def- hud-action-button ((key i64) (tok th/ThemeTokens) (label str) (tap-hid i64)
+                           (allowed bool) (danger bool) (tid str) (a11y str)) -> ui/VNode
+    (let* ((enabled (and allowed (fx> tap-hid 0)))
+           (st0 (ui/style-with-min (ui/style-with-pad (ui/default-style) 128 224 128 224)
+                                   (HUD-MIN-TOUCH-Q4) (HUD-MIN-TOUCH-Q4)))
+           (st1 (ui/style-with-align (ui/style-with-justify st0 (p/AM-JUSTIFY-CENTER)) (p/AM-ALIGN-CENTER)))
+           (bg (cond
+                 ((not enabled) (th/themetokens-chip tok))
+                 (danger (th/themetokens-danger tok))
+                 (t (th/themetokens-accent tok))))
+           (fg (cond
+                 ((not enabled) (th/themetokens-fg-muted tok))
+                 (danger (th/themetokens-danger-fg tok))
+                 (t (th/themetokens-accent-fg tok))))
+           (btn (ui/v-button key (ui/style-with-flex st1 0 0 -1) label (if enabled tap-hid 0))))
+      (with-a11y
+        (ui/vnode-set-i32
+          (ui/vnode-set-i32
+            (ui/vnode-set-i32
+              (ui/vnode-set-i32 btn (p/AM-PROP-BG-RGBA) bg)
+              (p/AM-PROP-FG-RGBA) fg)
+            (p/AM-PROP-RADIUS-Q4) (th/themetokens-radius-sm-q4 tok))
+          (p/AM-PROP-ENABLED) (if enabled 1 0))
+        tid a11y)))
+
+  ;; The requested width is a cap, not a minimum. Split the actual inner width by permille weights.
+  (def- progress-bar ((base-key i64) (rest-key i64) (tok th/ThemeTokens) (pm i64)
+                      (track-w-q4 i64) (danger bool)) -> ui/VNode
+    (let* ((tw (p/am-clamp-i64 track-w-q4 160 (p/AM-Q4-COORD-MAX)))
+           (seg (ui/style-with-size (ui/default-style) 0 (HUD-BAR-HEIGHT-Q4)))
+           (rest (ui/v-box rest-key (ui/style-with-flex seg (fx- 1000 pm) 0 0) nil))
+           (fill-rgba (if danger (th/themetokens-danger tok) (th/themetokens-accent tok)))
+           (fill (ui/vnode-set-i32
+                   (ui/vnode-set-i32 (ui/v-box (fx+ base-key 1)
+                                               (ui/style-with-flex seg pm 0 0)
+                                               nil)
+                                     (p/AM-PROP-BG-RGBA) fill-rgba)
+                   (p/AM-PROP-RADIUS-Q4) 80))
+           (auto (ui/style-with-size (ui/default-style) -1 (HUD-BAR-HEIGHT-Q4)))
+           (track-st (ui/style-with-max auto tw (HUD-BAR-HEIGHT-Q4))))
+      (ui/vnode-set-i32
+        (ui/vnode-set-i32
+          (ui/vnode-set-i32 (ui/v-hstack base-key track-st (list fill rest))
+                            (p/AM-PROP-BG-RGBA) (th/themetokens-chip tok))
+          (p/AM-PROP-RADIUS-Q4) 80)
+        (p/AM-PROP-CLIP) 1)))
+
+  ;; Stack independent rows inside a glass pill instead of shrinking badges to fit one long line.
+  (def- pill-rows ((key i64) (tok th/ThemeTokens) (rows (list ui/VNode))) -> ui/VNode
+    (let ((st (ui/style-with-flex (ui/style-with-gap (ui/default-style) 64) 1 1 0)))
+      (th/kit-glass-pill key tok (list (ui/v-vstack (fx+ key 10) st rows)))))
+  ;; Align short badges and actions to the same baseline with room for the flexible text.
+  (def- row-style () -> ui/Style
+    (ui/style-with-align (ui/style-with-justify (ui/style-with-gap (ui/default-style) 128)
+                                               (p/AM-JUSTIFY-BETWEEN)) (p/AM-ALIGN-CENTER)))
+
+  ;; Build the top arcade HUD bar showing score, wave, combo, HP/shield, and currency.
+  (def game-hud-bar ((base-key i64) (tok th/ThemeTokens) (pr HudBarProps)) -> ui/VNode
+    (let* ((score-txt (cat "SCORE " (str (hudbarprops-score pr))))
+           (wave-txt (cat "W" (str (hudbarprops-wave pr))))
+           (combo-n (hudbarprops-combo pr))
+           (hp-txt (cat "HP " (str (hudbarprops-hp pr)) "/" (str (hudbarprops-max-hp pr))
+                        " SH " (str (hudbarprops-shield pr))))
+           (cur-txt (cat (hudbarprops-currency-label pr) " " (str (hudbarprops-currency-val pr))))
+           (top (ui/v-hstack (fx+ base-key 1) (row-style)
+                              (list (th/kit-text-title (fx+ base-key 2) tok score-txt)
+                                    (th/kit-badge (fx+ base-key 3) tok wave-txt nil)
+                                    (th/kit-badge (fx+ base-key 5) tok (cat "x" (str combo-n)) (fx>= combo-n 5)))))
+           (bottom (ui/v-hstack (fx+ base-key 7) (row-style)
+                               (list (th/kit-text-caption (fx+ base-key 8) tok hp-txt)
+                                     (th/kit-text-body (fx+ base-key 9) tok cur-txt)))))
+      (with-a11y
+        (pill-rows base-key tok (list top bottom))
+        "hud-bar" (cat score-txt " " wave-txt " x" (str combo-n) " " hp-txt " " cur-txt))))
+
+  ;; Build a multi-phase boss health gauge that shifts to danger color below 30% HP.
+  (def game-boss-gauge ((base-key i64) (tok th/ThemeTokens) (pr BossGaugeProps)) -> ui/VNode
+    (let* ((hp (bossgaugeprops-hp pr))
+           (mhp (bossgaugeprops-max-hp pr))
+           (pm (hud-permille hp mhp))
+           (low? (fx< pm 300))
+           (ph-txt (cat "P" (str (bossgaugeprops-phase pr)) "/" (str (bossgaugeprops-max-phases pr))))
+           (hdr (ui/v-hstack (fx+ base-key 1) (row-style)
+                             (list (th/kit-text-title (fx+ base-key 2) tok (bossgaugeprops-title pr))
+                                   (th/kit-badge (fx+ base-key 3) tok ph-txt low?))))
+           (bar (progress-bar (fx+ base-key 5) (fx+ base-key 8) tok pm (bossgaugeprops-bar-width-q4 pr) low?))
+           (cap (th/kit-text-caption (fx+ base-key 7) tok (cat (str hp) " / " (str mhp) " HP"))))
+      (with-a11y (th/kit-card base-key tok (list hdr bar cap))
+                 "boss-gauge" (cat (bossgaugeprops-title pr) " " ph-txt))))
+
+  ;; Build an accessible upgrade card with level indicator and >= 44 pt Buy/Maxed button.
+  (def game-upgrade-card ((base-key i64) (tok th/ThemeTokens) (pr UpgradeCardProps)) -> ui/VNode
+    (let* ((lv (upgradecardprops-level pr))
+           (mlv (upgradecardprops-max-level pr))
+           (maxed? (fx>= lv mlv))
+           (enabled? (and (not maxed?) (upgradecardprops-affordable pr)))
+           (lv-txt (cat "Lv." (str lv) "/" (str mlv)))
+           (btn-lbl (if maxed?
+                      "MAXED"
+                      (cat "Upgrade " (str (upgradecardprops-cost pr)) " " (upgradecardprops-currency-label pr))))
+           (tid (cat "upgrade-" (upgradecardprops-item-key pr)))
+           (info (ui/v-vstack (fx+ base-key 1) (ui/style-with-gap (ui/default-style) 64)
+                              (list (th/kit-text-title (fx+ base-key 2) tok
+                                                       (cat (upgradecardprops-title pr) " " lv-txt))
+                                    (th/kit-text-caption (fx+ base-key 3) tok (upgradecardprops-subtitle pr)))))
+           (bar (progress-bar (fx+ base-key 4) (fx+ base-key 8) tok (hud-permille lv mlv) 2240 nil))
+           (btn (hud-action-button (fx+ base-key 6) tok btn-lbl (upgradecardprops-tap-hid pr)
+                                   enabled? nil tid (cat (upgradecardprops-title pr) " " btn-lbl)))
+           (row (ui/v-hstack (fx+ base-key 7) (row-style) (list info btn))))
+      (with-a11y (th/kit-card base-key tok (list row bar))
+                 (cat "card-" tid) (cat (upgradecardprops-title pr) " " lv-txt))))
+
+  ;; Build a ranked leaderboard row with verified badge and optional >= 44 pt action button.
+  (def game-leaderboard-row ((base-key i64) (tok th/ThemeTokens) (pr LeaderboardRowProps)) -> ui/VNode
+    (let* ((rk (cat "#" (str (leaderboardrowprops-rank pr))))
+           (name-txt (if (fx> (len (leaderboardrowprops-tag pr)) 0)
+                       (cat (leaderboardrowprops-handle pr) " [" (leaderboardrowprops-tag pr) "]")
+                       (leaderboardrowprops-handle pr)))
+           (sc-txt (cat (str (leaderboardrowprops-score pr))
+                        (if (fx> (len (leaderboardrowprops-detail pr)) 0)
+                          (cat "  " (leaderboardrowprops-detail pr))
+                          "")))
+           (meta (ui/v-vstack (fx+ base-key 1) (ui/style-with-gap (ui/default-style) 48)
+                              (list (th/kit-text-body (fx+ base-key 2) tok name-txt)
+                                    (th/kit-text-caption (fx+ base-key 3) tok sc-txt))))
+           (left (ui/v-hstack (fx+ base-key 4)
+                              (ui/style-with-align (ui/style-with-gap (ui/default-style) 128) (p/AM-ALIGN-CENTER))
+                              (list (th/kit-badge (fx+ base-key 5) tok rk nil) meta)))
+           (has-act (and (fx> (len (leaderboardrowprops-action-label pr)) 0)
+                         (fx> (leaderboardrowprops-action-hid pr) 0)))
+           (status (if (leaderboardrowprops-verified pr) "VERIFIED" "LOCAL"))
+           (badge (th/kit-badge (fx+ base-key 7) tok status nil))
+           (right (if has-act
+                    (let ((btn (hud-action-button (fx+ base-key 10) tok (leaderboardrowprops-action-label pr)
+                                                  (leaderboardrowprops-action-hid pr) t nil
+                                                  (cat "leaderboard-action-" (str (leaderboardrowprops-rank pr)))
+                                                  (cat (leaderboardrowprops-action-label pr) " " name-txt))))
+                      (ui/v-vstack (fx+ base-key 11) (ui/style-with-gap (ui/default-style) 64) (list badge btn)))
+                    badge)))
+      (with-a11y (th/kit-card base-key tok (list (ui/v-hstack (fx+ base-key 9) (row-style) (list left right))))
+                 (cat "leaderboard-row-" (str (leaderboardrowprops-rank pr)))
+                 (cat rk " " name-txt " " sc-txt " " status))))
+
+  ;; Build an interactive offline-first sync status pill (>= 44 pt touch target).
+  (def game-sync-pill ((base-key i64) (tok th/ThemeTokens) (pr SyncPillProps)) -> ui/VNode
+    (let* ((on? (syncpillprops-online pr))
+           (pend (syncpillprops-pending-ops pr))
+           (mode-txt (if on? "ONLINE" "OFFLINE"))
+           (meta-txt (cat "Pending: " (str pend)
+                          " | WAL: " (hud-format-bytes (syncpillprops-wal-bytes pr))
+                          " | Seq: " (str (syncpillprops-server-seq pr))))
+           (btn-lbl (if on? "Sync Now" "Offline"))
+           (label (if on? "Sync now" "Sync unavailable while offline"))
+           (btn (hud-action-button (fx+ base-key 1) tok btn-lbl (syncpillprops-tap-hid pr)
+                                   on? nil "btn-sync-now" label))
+           (badge (th/kit-badge (fx+ base-key 3) tok mode-txt (not on?)))
+           (row (ui/v-hstack (fx+ base-key 2) (row-style) (list badge btn)))
+           (info (th/kit-text-caption (fx+ base-key 5) tok meta-txt)))
+      (with-a11y (pill-rows base-key tok (list row info)) "sync-pill" (cat mode-txt " " meta-txt)))))

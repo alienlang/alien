@@ -1,0 +1,76 @@
+;;; Full-ceiling acknowledgement batches with worst-case escaped IDs. Discovered by run_db_mobile_tests.aln
+;;; on native and Wasm. Separate from the other outbox suites so that its 16 MiB generations get their own
+;;; wasm32 heap.
+(import result :as res)
+(import db_mobile.registers :as reg)
+(import db_mobile.log :as adml)
+(import offline_outbox :as mo)
+
+;; Produce large control-character fixtures without allocating a list of individual bytes.
+(def- copies ((b i64) (n i64)) -> str
+  (strbuf-to-str (strbuf-push-backref! (strbuf-push-byte! (strbuf-new n) b) 1 (fx- n 1))))
+
+;; Unexpected errors are test failures; negative fixtures check their exact error class separately.
+(def- (ok a b) ((r (res/Result a b))) -> a
+  (match r ((res/Ok x) x) ((res/Err _) (error "unexpected Err in outbox test"))))
+;; Shared fixture identity.
+(def- fresh () -> mo/MobileOutbox (ok (mo/mo-init "d" 1 "ADML0001")))
+;; The public log limit minus the 96 KiB acknowledgement reserve.
+(def- user-ceiling () -> i64 16678912)
+;; Byte and frame backpressure use the WAL error class.
+(def- (wal-full? a) ((r (res/Result a mo/MoErr))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (match e ((mo/MoWalErr _) t) (_ nil)))))
+
+;; n bytes of `"` and `\`, spelling the low bits of i. Every byte doubles under JSON escaping.
+(def- escapes ((i i64) (n i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out)
+    (escapes (fx/ i 2) (fx- n 1) (strbuf-push-byte! out (if (fx= (fxmod i 2) 0) 34 92)))))
+;; Longest device ID and kind, made only of escaped bytes.
+(def- wide-device () -> str (escapes 0 40 (strbuf-new 40)))
+;; The same worst case for the kind.
+(def- wide-kind () -> str (escapes 1099511627775 40 (strbuf-new 40)))
+;; A high sequence floor gives every generated ID a 19-digit sequence.
+(def- seq-floor () -> i64 1152921504606846000)
+;; Start a queue on the wide device at that floor.
+(def- wide-fresh () -> mo/MobileOutbox
+  (let ((base (ok (mo/mo-init (wide-device) 1 "ADML0001"))))
+    (ok (mo/mo-recover-from-wal-at (wide-device) 1 "ADML0001" (mo/mo-wal-bytes base) 0 (seq-floor)))))
+;; Queue one operation, explicit (128 escaped bytes) or generated (122 bytes), and return its ID.
+(def- add ((st mo/MobileOutbox) (gen bool) (i i64) (p str)) -> (pair mo/MobileOutbox str)
+  (if gen (ok (mo/mo-enqueue-auto st (wide-kind) -1152921504606846976 "g" 1 p))
+    (let ((id (escapes i 128 (strbuf-new 128))))
+      (cons (car (ok (mo/mo-enqueue-op st id "k" "g" 1 p))) id))))
+;; Operation 255 is sized to end the log exactly on the user-write ceiling.
+(def- last-payload ((st mo/MobileOutbox) (gen bool)) -> str
+  (let ((room (fx- (user-ceiling) (mo/mo-wal-byte-len (car (add st gen 255 ""))))))
+    (cat (copies 1 (fx- (fx/ room 6) 1)) (copies 65 (fx+ 6 (fxmod room 6))))))
+;; Fill all 256 slots. Four operations share one large payload to fit the wasm32 heap; the sized last
+;; operation takes the remaining bytes.
+(def- fill-wide ((st mo/MobileOutbox) (gen bool) (i i64) (ids (list str)) (big str))
+    -> (pair mo/MobileOutbox (list str))
+  (if (fx= i (mo/MO-MAX-PENDING)) (cons st ids)
+    (let* ((p (cond ((fx< i 4) big) ((fx= i 255) (last-payload st gen)) (t "")))
+           (r (add st gen i p)))
+      (fill-wide (car r) gen (fx+ i 1) (cons (cdr r) ids) big))))
+;; Every ID has the expected worst-case length.
+(def- all-len? ((ids (list str)) (n i64)) -> bool
+  (or (null ids) (and (fx= (len (car ids)) n) (all-len? (cdr ids) n))))
+;; One call drains a full queue at the exact ceiling. The batch is larger than 64 KiB, and replays.
+(def- wide-batch ((gen bool) (device str) (st0 mo/MobileOutbox) (width i64)) -> bool
+  (let* ((filled (fill-wide st0 gen 0 nil (copies 1 557000))) (full (car filled)) (ids (cdr filled))
+         (acked (ok (mo/mo-apply-push-ack full ids nil 1152921504606846975)))
+         (grown (fx- (mo/mo-wal-byte-len acked) (mo/mo-wal-byte-len full)))
+         (r (ok (mo/mo-recover-from-wal device 1 "ADML0001" (mo/mo-wal-bytes acked)))))
+    (and (all-len? ids width) (fx= (mo/mo-wal-byte-len full) (user-ceiling))
+         (fx= (mo/mo-pending-count full) (mo/MO-MAX-PENDING)) (wal-full? (mo/mo-bump-max full "k" 1))
+         (fx> grown 65536) (fx<= grown 98304) (fx<= (mo/mo-wal-byte-len acked) (adml/ADML-MAX-LOG-BYTES))
+         (fx= (mo/mo-pending-count acked) 0) (fx= (mo/mo-pending-count r) 0)
+         (fx= (mo/mo-acked-count r) (mo/MO-MAX-PENDING)))))
+;; 256 explicit IDs of 128 escaped bytes.
+(def- explicit-batch () -> bool (wide-batch nil "d" (fresh) 128))
+;; 256 generated IDs of 122 bytes with both names escaped.
+(def- generated-batch () -> bool (wide-batch t (wide-device) (wide-fresh) 122))
+
+;; The runner checks the printed result, not just the process exit code.
+(def main () -> i64
+  (cond ((not (explicit-batch)) 1) ((not (generated-batch)) 2) (t 0)))

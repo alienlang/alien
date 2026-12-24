@@ -1,0 +1,191 @@
+;;; Pure game HUD regressions, including real integer Flexbox layout on phone-sized viewports.
+(import result :as res)
+(import touch.layout :as lay)
+
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import touch_kit.theme :as th)
+(import game.hud :as gh)
+
+;; Recursively verify that all sibling VNode keys are unique and every AM_VIEW_BUTTON meets >= 44 pt.
+(def- check-tree-loop ((nodes (list ui/VNode)) (seen (map i64 bool))) -> (pair bool (map i64 bool))
+  (if (null nodes)
+    (cons t seen)
+    (let* ((vn (car nodes))
+           (k (ui/vnode-key vn)))
+      (cond
+        ((has seen k) (cons nil seen))
+        ((and (fx= (ui/vnode-kind vn) (p/AM-VIEW-BUTTON)) (not (gh/hud-touch-target-ok? vn)))
+         (cons nil seen))
+        ((and (fx= (ui/vnode-kind vn) (p/AM-VIEW-BUTTON))
+              (or (null (ui/vnode-get-str vn (p/AM-PROP-TEST-ID)))
+                  (null (ui/vnode-get-str vn (p/AM-PROP-A11Y-LABEL)))))
+         (cons nil seen))
+        (t
+         (let ((sub-res (check-tree-loop (ui/vnode-children vn) (put seen k t))))
+           (if (not (car sub-res))
+             sub-res
+             (check-tree-loop (cdr nodes) (cdr sub-res)))))))))
+
+;; Check full VNode subtree for unique keys and button touch-target/a11y invariants.
+(def- tree-valid? ((root ui/VNode)) -> bool
+  (car (check-tree-loop (list root) (map))))
+
+;; Recursively search a VNode subtree for the first node matching test-id.
+(def- find-by-tid-list ((nodes (list ui/VNode)) (tid str)) -> (? ui/VNode)
+  (if (null nodes)
+    nil
+    (let ((hit (find-by-tid (car nodes) tid)))
+      (if (not (null hit)) hit (find-by-tid-list (cdr nodes) tid)))))
+
+;; Search VNode vn and its children for AM-PROP-TEST-ID == tid.
+(def- find-by-tid ((vn ui/VNode) (tid str)) -> (? ui/VNode)
+  (let ((cur (ui/vnode-get-str vn (p/AM-PROP-TEST-ID))))
+    (if (and (not (null cur)) (equal cur tid))
+      vn
+      (find-by-tid-list (ui/vnode-children vn) tid))))
+
+;; Test 1: Pure math, formatting clamping, and 2D touch-target invariants.
+(def- test-math-helpers () -> bool
+  (let ((sliver (ui/v-button 99 (ui/style-with-size (ui/default-style) 4800 160) "Thin" 1))
+        (valid-btn (ui/v-button 98 (ui/style-with-min (ui/default-style) 704 704) "Ok" 2)))
+    (and (fx= (gh/hud-permille -5 100) 0)
+         (fx= (gh/hud-permille 50 0) 0)
+         (fx= (gh/hud-permille 250 1000) 250)
+         (fx= (gh/hud-permille 2000 1000) 1000)
+         (fx= (gh/hud-permille 1000000000000000000 1100000000000000000) 909)
+         (fx= (gh/hud-permille 1099999999999999999 1100000000000000000) 999)
+         (fx= (gh/hud-permille 999999999999999 1000000000000000) 999)
+         (fx= (gh/hud-permille 1000000000000000 1000000000000001) 999)
+         (fx= (gh/hud-permille 1000000000000001 1000000000000002) 999)
+         (fx= (gh/hud-permille 1000000000000001 2000000000000002) 500)
+         (fx= (gh/hud-permille 1000000000000001 2000000000000003) 499)
+         (fx= (gh/hud-permille 1152921504606846974 1152921504606846975) 999)
+         (fx= (gh/hud-permille 1000000000000000001 1152921504606846975) 867)
+         (fx= (gh/hud-bar-fill-q4 50 100 1600) 800)
+         (equal (gh/hud-format-bytes 512) "512 B")
+         (equal (gh/hud-format-bytes 4096) "4 KB")
+         (equal (gh/hud-format-bytes 2097152) "2 MB")
+         (not (gh/hud-touch-target-ok? sliver))
+         (not (gh/hud-touch-target-ok? (ui/v-button 1 (ui/style-with-max (ui/vnode-style valid-btn) 704 703) "a" 1)))
+         (not (gh/hud-touch-target-ok? (ui/v-button 2 (ui/style-with-max (ui/vnode-style valid-btn) 703 704) "b" 2)))
+         (gh/hud-touch-target-ok? valid-btn))))
+
+;; Test 2: HUD bar and multi-phase boss gauge build cleanly with unique keys across themes.
+(def- test-hud-and-boss () -> bool
+  (let* ((dark (th/theme-dark))
+         (light (th/theme-light))
+         (hud (gh/game-hud-bar 100 dark (gh/make-hudbarprops 12500 4 7 85 100 2 "Credits" 340)))
+         (boss-hi (gh/game-boss-gauge 200 dark (gh/make-bossgaugeprops "Guardian" 1 3 900 1000 3200)))
+         (boss-lo (gh/game-boss-gauge 300 light (gh/make-bossgaugeprops "Guardian" 3 3 150 1000 3200))))
+    (and (th/theme-contrast-ok? dark)
+         (th/theme-contrast-ok? light)
+         (tree-valid? hud)
+         (tree-valid? boss-hi)
+         (tree-valid? boss-lo)
+         (not (null (find-by-tid hud "hud-bar")))
+         (not (null (find-by-tid boss-hi "boss-gauge"))))))
+
+;; Test 3: Upgrade card touch target (>= 44 pt), enabled vs maxed/unaffordable disabled state.
+(def- test-upgrade-card () -> bool
+  (let* ((tok (th/theme-dark))
+         (c-ok (gh/game-upgrade-card 400 tok
+                 (gh/make-upgradecardprops "armor" "Hull Armor" "+25 HP" 2 5 160 "Pts" t 11)))
+         (c-max (gh/game-upgrade-card 500 tok
+                 (gh/make-upgradecardprops "armor" "Hull Armor" "+25 HP" 5 5 0 "Pts" t 11)))
+         (c-no (gh/game-upgrade-card 600 tok
+                 (gh/make-upgradecardprops "cannon" "Cannon" "+20% DPS" 1 5 500 "Pts" nil 12)))
+         (b-ok (find-by-tid c-ok "upgrade-armor"))
+         (b-max (find-by-tid c-max "upgrade-armor"))
+         (b-no (find-by-tid c-no "upgrade-cannon")))
+    (and (tree-valid? c-ok)
+         (tree-valid? c-max)
+         (tree-valid? c-no)
+         (not (null b-ok))
+         (not (null b-max))
+         (not (null b-no))
+         (fx= (len (ui/vnode-binds b-ok)) 1) (null (ui/vnode-binds b-max)) (null (ui/vnode-binds b-no))
+         (equal (ui/vnode-get-i32 b-ok (p/AM-PROP-ENABLED)) 1)
+         (equal (ui/vnode-get-i32 b-max (p/AM-PROP-ENABLED)) 0)
+         (equal (ui/vnode-get-i32 b-no (p/AM-PROP-ENABLED)) 0))))
+
+;; Test 4: Leaderboard row and offline/online sync pill invariants.
+(def- test-leaderboard-and-sync-pill () -> bool
+  (let* ((tok (th/theme-high-contrast-dark))
+         (row-act (gh/game-leaderboard-row 700 tok
+                 (gh/make-leaderboardrowprops 1 "Ada" "AAA" 48200 "W9" t "Replay" 21)))
+         (row-no (gh/game-leaderboard-row 800 tok (gh/make-leaderboardrowprops 2 "Grace" "" 39100 "W7" t "" 0)))
+         (pill-on (gh/game-sync-pill 900 tok (gh/make-syncpillprops t 0 2048 15 31)))
+         (pill-off (gh/game-sync-pill 1000 tok (gh/make-syncpillprops nil 3 4096 15 31)))
+         (off (find-by-tid pill-off "btn-sync-now"))
+         (unbound (find-by-tid (gh/game-sync-pill 1100 tok (gh/make-syncpillprops t 0 0 0 -1)) "btn-sync-now")))
+    (and (th/theme-contrast-ok? tok)
+         (tree-valid? row-act)
+         (tree-valid? row-no)
+         (tree-valid? pill-on)
+         (tree-valid? pill-off)
+         (not (null (find-by-tid row-act "leaderboard-action-1")))
+         (null (find-by-tid row-no "leaderboard-action-2"))
+         (not (null (find-by-tid pill-on "btn-sync-now")))
+         (not (null (find-by-tid pill-off "sync-pill")))
+         (not (null off)) (null (ui/vnode-binds off)) (equal (ui/vnode-get-i32 off (p/AM-PROP-ENABLED)) 0)
+         (equal (ui/vnode-get-str off (p/AM-PROP-A11Y-LABEL)) "Sync unavailable while offline")
+         (not (null unbound)) (null (ui/vnode-binds unbound)))))
+
+;; Check translated children against their own parents, not merely the outer viewport.
+(def- contained? ((nodes (list lay/LayoutNode)) (width i64)) -> bool
+  (if (null nodes) t
+    (let* ((node (car nodes)) (rect (lay/layoutnode-frame node)) (w (lay/frame-w-q4 rect))
+           (x (lay/frame-x-q4 rect)) (vn (lay/layoutnode-vnode node)))
+      (and (fx>= x 0) (fx<= (fx+ x w) width)
+           (or (not (fx= (ui/vnode-kind vn) (p/AM-VIEW-BUTTON)))
+               (and (fx>= w 704) (fx>= (lay/frame-h-q4 rect) 704)))
+           (contained? (lay/layoutnode-children node) w) (contained? (cdr nodes) width)))))
+
+;; Locate an actual layout node by its unique key.
+(def- lookup ((nodes (list lay/LayoutNode)) (key i64)) -> (? lay/LayoutNode)
+  (cond
+    ((null nodes) nil)
+    ((fx= (ui/vnode-key (lay/layoutnode-vnode (car nodes))) key) (car nodes))
+    (t (let ((hit (lookup (lay/layoutnode-children (car nodes)) key)))
+         (if (null hit) (lookup (cdr nodes) key) hit)))))
+
+;; A badge is intact only when its text occupies at least its intrinsic single-line width.
+(def- intact? ((nodes (list lay/LayoutNode)) (key i64) (label str)) -> bool
+  (let ((hit (lookup nodes key)))
+    (and (not (null hit))
+         (let* ((vn (lay/layoutnode-vnode hit)) (rect (lay/layoutnode-frame hit))
+                (size (ui/vnode-get-i32 vn (p/AM-PROP-FONT-SIZE-Q4))))
+           (and (equal (ui/vnode-get-str vn (p/AM-PROP-TEXT)) label) (not (null size))
+                (fx>= (lay/frame-w-q4 rect) (car (lay/default-measure-text label 0 700 size 0))))))))
+
+;; Use one column of widgets so a forced root width cannot mask a child's fixed width.
+(def- viewport ((pt i64)) -> bool
+  (let* ((tok (th/theme-dark)) (width (fx* pt 16))
+         (hud (gh/game-hud-bar 100 tok (gh/make-hudbarprops 12500 4 7 85 100 2 "Credits" 340)))
+         (boss (gh/game-boss-gauge 200 tok (gh/make-bossgaugeprops "Guardian" 2 3 50 100 1000000)))
+         (row (gh/game-leaderboard-row 300 tok (gh/make-leaderboardrowprops 1 "Ada" "AAA" 48200 "W9" t "Replay" 21)))
+         (pill (gh/game-sync-pill 400 tok (gh/make-syncpillprops nil 3 4096 15 31)))
+         (card (gh/game-upgrade-card 500 tok (gh/make-upgradecardprops "arm" "Hull Armor" "+25 HP" 2 5 160 "Pts" t 11)))
+         (root (th/kit-root-box 1 tok (list hud boss row pill card)))
+         (inner (fx- width (fx* 2 (th/themetokens-space-md-q4 tok)))))
+    (match (lay/layout-tree root width 13504 (lay/make-default-layout-ctx 16 t (res/None)))
+      ((res/Err _) nil)
+      ((res/Ok tree)
+       (let* ((nodes (lay/layoutnode-children tree)) (track (lookup nodes 205)) (fill (lookup nodes 206)))
+         (and (tree-valid? root) (contained? nodes width) (not (null track)) (not (null fill))
+              (fx= (lay/frame-w-q4 (lay/layoutnode-frame track)) inner)
+              (fx= (lay/frame-w-q4 (lay/layoutnode-frame fill)) (fx/ inner 2))
+              (intact? nodes 104 "W4") (intact? nodes 106 "x7") (intact? nodes 308 "VERIFIED")
+              (intact? nodes 404 "OFFLINE")))))))
+
+;; Return the index of the first failed group.
+(def main () -> i64
+  (cond
+    ((not (test-math-helpers)) 1)
+    ((not (test-hud-and-boss)) 2)
+    ((not (test-upgrade-card)) 3)
+    ((not (test-leaderboard-and-sync-pill)) 4)
+    ((not (viewport 358)) 5)
+    ((not (viewport 390)) 6)
+    (t 0)))
