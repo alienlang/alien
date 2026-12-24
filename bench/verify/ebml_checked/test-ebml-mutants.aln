@@ -1,0 +1,1843 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing + 500,000 structured + 10,000 raw random +
+;;; 10,000 valid-prefix randomized fuzzing + bidirectional host ffmpeg/ffprobe
+;;; interop for lib/ebml_checked.aln (EBML v1 RFC 8794 + Matroska/WebM container
+;;; anti-CVE validator and canonical single-track encoder).
+;;;
+;;; 1. Runs 500,000 structured decorrelated property fuzz iterations across 6
+;;;    suites (39 scenario buckets) PLUS a 10,000-iteration raw random-byte
+;;;    robustness sweep PLUS a 10,000-iteration valid-EBML-prefix randomized-
+;;;    body sweep (41/41 buckets total), reporting exact parser-stage
+;;;    reachability (`passed_magic`, `reached_segment`, `reached_cluster`,
+;;;    `accepted`).
+;;; 2. Runs real host `ffmpeg`/`ffprobe` bidirectional interop when both tools
+;;;    exist on the host (6 FFmpeg->Alien validations including live, piped,
+;;;    DASH and AV1 + 2 Alien->FFprobe/FFmpeg verifications including VP9
+;;;    32x24 and a decoded Opus frame of 648 samples per channel).
+;;; 3. Reads bench/verify/ebml_checked/ebml_roots.txt, precompiles
+;;;    AlienPrelude.olean, AlienTypedPrelude.olean, and EbmlCheckedExtracted.olean
+;;;    once per run, verifies positive control on Lean 4.36.0, indexes all
+;;;    top-level public `theorem` declarations in one O(lines) scan, validates
+;;;    the 100-mutant catalog across all 33 public theorems, and requires
+;;;    rc=1, no infrastructure failure in either stream and a substantive
+;;;    proof error in the exact public theorem span (never placeholder text).
+;;;
+;;; Clean-room pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import sh :as sh)
+(import str :as s)
+(import ebml_checked :as eb)
+
+;; ============================================================================
+;; 1. Shared Utilities, O(N) Public-Theorem Indexer & Diagnostic Matcher
+;; ============================================================================
+
+;; Replace the unique occurrence of `needle` in `haystack`; returns `(nil . haystack)` if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for `mod-name` in `bench/verify/ebml_checked/ebml_roots.txt`.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; Return true when `t0` starts a new top-level Lean declaration or boundary ending the previous theorem.
+(def- thm-boundary-line? ((t0 str)) -> bool
+  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
+      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
+      (s/starts-with t0 "private def ") (s/starts-with t0 "end ")))
+
+;; Scan exact Lean identifier end index starting at `i`.
+(def- scan-ident-end ((st str) (i i64)) -> i64
+  (if (fx>= i (len st))
+    i
+    (let ((c (byte st i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
+        i
+        (scan-ident-end st (fx+ i 1))))))
+
+;; Single-pass O(lines) indexer for top-level public `theorem <name>` spans, stopping at `#print axioms `.
+(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
+                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+  (if (null lines)
+    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
+    (let* ((t0 (car lines))
+           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
+                   (put acc cur-name (cons cur-start (fx- ln 1)))
+                   acc)))
+      (cond
+        ((s/starts-with t0 "#print axioms ") acc1)
+        ((s/starts-with t0 "theorem ")
+         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
+           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
+        ((thm-boundary-line? t0)
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
+        (t
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
+
+;; Build O(lines) map from top-level public theorem name to 1-indexed `[start . end]` span.
+(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
+  (index-thm-spans-loop lines 1 "" -1 (make-map)))
+
+;; O(1) lookup of 1-indexed `[start . end]` line span for an exact public theorem name.
+(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
+  (let ((sp (get idx target-thm)))
+    (if (null sp) (cons -1 -1) sp)))
+
+;; Only the severity immediately following a decimal column can authorize a kill.
+(def- error-column? ((ln str) (i i64) (start i64)) -> bool
+  (and (fx< i (len ln))
+       (let ((c (byte ln i)))
+         (if (and (fx>= c 48) (fx<= c 57))
+           (error-column? ln (fx+ i 1) start)
+           (and (fx> i start) (fx<= (fx+ i 8) (len ln))
+                (or (string-eq-at ln i ": error:") (string-eq-at ln i ": error(")))))))
+
+;; Parse <decimal line>:<decimal column>: error, bounding the accumulator by the target span.
+(def- target-error? ((ln str) (i i64) (acc i64) (lo i64) (hi i64)) -> bool
+  (and (fx< i (len ln)) (fx<= acc hi)
+       (let ((c (byte ln i)))
+         (if (and (fx>= c 48) (fx<= c 57))
+           (target-error? ln (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) lo hi)
+           (and (fx= c 58) (fx>= acc lo) (error-column? ln (fx+ i 1) (fx+ i 1)))))))
+
+;; Reject resource and process failures globally, including diagnostics outside the target span.
+(def- infrastructure? ((diag str)) -> bool
+  (let ((s0 (bytes-ascii-downcase diag)))
+    (or (s/contains s0 "deep recursion") (s/contains s0 "maxrecdepth")
+        (s/contains s0 "maximum recursion") (s/contains s0 "heartbeat")
+        (s/contains s0 "timeout") (s/contains s0 "excessive memory")
+        (s/contains s0 "stack overflow") (s/contains s0 "out of memory")
+        (s/contains s0 "std::bad_alloc") (s/contains s0 "interrupted") (s/contains s0 "aborting")
+        (s/contains s0 "aborted") (s/contains s0 "segfault") (s/contains s0 "segmentation fault")
+        (s/contains s0 "killed") (s/contains s0 "maximum number of steps") (s/contains s0 "timed out")
+        (s/contains s0 "cannot allocate memory") (s/contains s0 "memory limit exceeded")
+        (s/contains s0 "not enough memory"))))
+
+;; Return true when diagnostic line `ln` contains no disallowed timeout/sorry/linter/infra marker.
+(def- diag-line-substantive? ((ln str)) -> bool
+  (and (fx< (string-find ln "linter." 0) 0)
+       (fx< (string-find ln "unused" 0) 0)
+       (fx< (string-find ln "sorry" 0) 0)
+       (fx< (string-find ln "unknown constant" 0) 0)
+       (fx< (string-find ln "unknown identifier" 0) 0)
+       (fx< (string-find ln "unknown module" 0) 0)
+       (fx< (string-find ln "no such file" 0) 0)))
+
+;; Return true when `ln` starts a new Lean diagnostic header or `#print axioms` output line.
+(def- diag-block-boundary? ((ln str) (pfx str)) -> bool
+  (or (s/starts-with ln pfx)
+      (fx>= (string-find ln "depends on axioms:" 0) 0)
+      (fx>= (string-find ln ": error:" 0) 0)
+      (fx>= (string-find ln ": warning:" 0) 0)
+      (fx>= (string-find ln ": info:" 0) 0)))
+
+;; Classify continuation lines of one diagnostic block in zero-alloc O(k) time until the next boundary.
+(def- diag-cont-substantive? ((lines (list str)) (pfx str)) -> bool
+  (if (null lines)
+    t
+    (let ((ln (car lines)))
+      (if (diag-block-boundary? ln pfx)
+        t
+        (and (diag-line-substantive? ln)
+             (diag-cont-substantive? (cdr lines) pfx))))))
+
+;; Return true when Lean reports a direct substantive proof error inside `[lo, hi]` of `proof-file`.
+(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (or (and (s/starts-with ln pfx) (target-error? ln (len pfx) 0 lo hi)
+               (diag-line-substantive? ln) (diag-cont-substantive? (cdr lines) pfx))
+          (diag-hits-target-error? (cdr lines) pfx lo hi)))))
+
+;; Only the exact proof-failure status can earn credit. Keep stream boundaries intact.
+(def- direct-kill? ((rc i64) (out str) (err str) (pfx str) (lo i64) (hi i64)) -> bool
+  (and (fx= rc 1) (fx> lo 0) (fx>= hi lo)
+       (not (infrastructure? out)) (not (infrastructure? err))
+       (or (diag-hits-target-error? (s/split-lines out) pfx lo hi)
+           (diag-hits-target-error? (s/split-lines err) pfx lo hi))))
+
+;; Reject abnormal exits even when stdout includes a genuine target error.
+(def- reject-statuses? ((rs (list i64)) (hit str)) -> bool
+  (or (null rs) (and (not (direct-kill? (car rs) hit "" "P:" 5 5)) (reject-statuses? (cdr rs) hit))))
+
+;; Exercise unrelated diagnostics in both streams, before and after a valid target hit.
+(def- reject-infrastructure? ((xs (list str)) (hit str)) -> bool
+  (or (null xs)
+      (let ((other (cat "P:93:1: error: " (car xs) "\n")))
+        (and (not (direct-kill? 1 hit other "P:" 5 5)) (not (direct-kill? 1 other hit "P:" 5 5))
+             (not (direct-kill? 1 (cat hit other) "" "P:" 5 5)) (reject-infrastructure? (cdr xs) hit)))))
+
+;; Neither an error header nor its continuation may use a placeholder as evidence.
+(def- reject-placeholders? ((xs (list str))) -> bool
+  (or (null xs)
+      (and (not (direct-kill? 1 (cat "P:5:1: error: declaration uses " (car xs)) "" "P:" 5 5))
+           (not (direct-kill? 1 "" (cat "P:5:1: error: unsolved goals\n  " (car xs)) "P:" 5 5))
+           (reject-placeholders? (cdr xs)))))
+
+;; Run positive and negative controls against the same classifier used for real mutants.
+(def- classifier-controls? () -> bool
+  (let ((hit "P:5:1: error: unsolved goals\n"))
+    (and (direct-kill? 1 hit "" "P:" 5 5) (direct-kill? 1 "" hit "P:" 5 5)
+         (not (direct-kill? 1 hit "" "P:" 6 8))
+         (reject-statuses? (list -1 0 2 124 134 137 139 255) hit)
+         (reject-infrastructure? (list "deep recursion" "maxRecDepth" "maximum recursion" "heartbeat"
+                                       "maxHeartbeats" "TIMEOUT" "excessive memory" "Stack overflow" "stack overflow"
+                                       "out of memory" "std::bad_alloc" "Interrupted" "Aborting" "Aborted" "Segfault"
+                                       "Segmentation fault (core dumped)" "Killed" "maximum number of steps"
+                                       "Cannot allocate memory" "Memory limit exceeded" "Not enough memory" "Timed out") hit)
+         (direct-kill? 1 "Diag.lean:13:20: error(lean.typeMismatch): mismatch" "" "Diag.lean:" 13 13)
+         (not (direct-kill? 1 "Diag.lean:3:0: warning: example: error: text" "" "Diag.lean:" 3 3))
+         (not (direct-kill? 1 "" "P:5:1: info: example: error: text" "P:" 5 5))
+         (not (direct-kill? 1 "P:5:: error: text" "" "P:" 5 5))
+         (not (direct-kill? 1 "P:5:1x: error: text" "" "P:" 5 5))
+         (reject-placeholders? (list "'sorry'" "`sorry`" "sorryAx")))))
+
+;; Copy required production `lib/*.aln` modules into a scratch directory.
+(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
+        nil
+        (copy-lib-files (cdr files) dst-dir)))))
+
+;; ============================================================================
+;; 2. Decorrelated 500K Structured + 10K Raw + 10K Prefix-Seeded Fuzzer
+;; ============================================================================
+
+;; Advance xorshift32 PRNG state (unsigned 32-bit inside 61-bit fixnums, period 2^32 - 1).
+(def- rng-step ((st i64)) -> i64
+  (let* ((x (if (fx= st 0) 2463534242 st))
+         (x1 (fxxor x (fxand (fxshl x 13) 4294967295)))
+         (x2 (fxxor x1 (fxshr x1 17)))
+         (x3 (fxxor x2 (fxand (fxshl x2 5) 4294967295))))
+    (if (fx= x3 0) 2463534242 x3)))
+
+;; Apply full-avalanche 32-bit splitmix bijection to PRNG output `x`.
+(def- rng-mix ((x i64)) -> i64
+  (let* ((a (fxand (fx* (fxxor x (fxshr x 16)) 73244475) 4294967295))
+         (b (fxand (fx* (fxxor a (fxshr a 16)) 73244475) 4294967295)))
+    (fxxor b (fxshr b 16))))
+
+;; Advance PRNG state `k` steps to decorrelate past variable-length byte-fill loops.
+(def- rng-advance ((st i64) (k i64)) -> i64
+  (if (fx<= k 0) st (rng-advance (rng-step st) (fx- k 1))))
+
+;; Set scenario coverage bit `bit` in bitmask `cov`.
+(def- cov-set ((cov i64) (bit i64)) -> i64
+  (fxor cov (fxshl 1 bit)))
+
+;; Accumulate popcount of `x` into `acc`.
+(def- popcount-loop ((x i64) (acc i64)) -> i64
+  (if (fx<= x 0) acc (popcount-loop (fxshr x 1) (fx+ acc (fxand x 1)))))
+
+;; Return the number of set bits in non-negative bitmask `x`.
+(def- popcount ((x i64)) -> i64
+  (popcount-loop x 0))
+
+;; Fill `b[o..o+k)` with constant byte `v`.
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+;; Fill `b[o..o+k)` with independent splitmix-mixed random bytes from PRNG state `st`.
+(def- fill-rand-u8 ((b !u8-vec) (o i64) (k i64) (st i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let ((s1 (rng-step st)))
+      (fill-rand-u8 (u8-vec-set b o (fxand (rng-mix s1) 255)) (fx+ o 1) (fx- k 1) s1))))
+
+;; Return true iff all bytes in `b[i..n)` equal `v`.
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+;; Return true iff `a[ao..ao+k)` equals `b[bo..bo+k)`.
+(def- span-u8-eq? ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (k i64)) -> bool
+  (cond
+    ((fx<= k 0) t)
+    ((not (fx= (u8-vec-ref a ao) (u8-vec-ref b bo))) nil)
+    (t (span-u8-eq? a (fx+ ao 1) b (fx+ bo 1) (fx- k 1)))))
+
+;; Fill metadata vector `v[i..n)` with sentinel value `val` to verify dirty-reuse overwrite hygiene.
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+;; Return true iff all slots in `v[i..n)` equal `val`.
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+;; Write byte list `xs` sequentially into `b` starting at offset `p`.
+(def- w-bytes-loop ((b !u8-vec) (p i64) (xs (list i64))) -> !u8-vec
+  (if (null xs) b (w-bytes-loop (u8-vec-set b p (car xs)) (fx+ p 1) (cdr xs))))
+
+;; Write minimal valid WebM header + empty Segment (17 bytes) at `b[p..p+17)`.
+(def- w-webm-min ((b !u8-vec) (p i64)) -> !u8-vec
+  (w-bytes-loop b p (list 26 69 223 163 135 66 130 132 119 101 98 109 24 83 128 103 128)))
+
+;; Write minimal valid Matroska header + empty Segment (21 bytes) at `b[p..p+21)`.
+(def- w-mkv-min ((b !u8-vec) (p i64)) -> !u8-vec
+  (w-bytes-loop b p (list 26 69 223 163 139 66 130 136 109 97 116 114 111 115 107 97 24 83 128 103 128)))
+
+;; Write WebM header (12 bytes) at `b[p..p+12)`.
+(def- w-webm-hdr ((b !u8-vec) (p i64)) -> !u8-vec
+  (w-bytes-loop b p (list 26 69 223 163 135 66 130 132 119 101 98 109)))
+
+;; Suite 1 (bits 0..5): short meta clearing, MAX_FIXNUM caps, bad args (-1), magic (-2), flags/err-msg, meta-new.
+(def- fuzz-suite1-loop ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec) (cov i64))
+    -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st cov)
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 6)))
+      (cond
+        ((fx= mode 0)
+         (let* ((s2 (rng-step s1))
+                (sk (fxmod (rng-mix s2) 10))
+                ((sm0 !i64-vec) (i64-vec-make sk 888))
+                ((sm1 !i64-vec) (eb/ebml-validate-into buf 0 17 0 64 4 8 1024 sm0)))
+           (if (and (fx= (i64-vec-len sm1) sk) (fx= (eb/ebml-meta-rc sm1) -1) (all-i64-eq? sm1 0 sk -1))
+             (fuzz-suite1-loop (fx- rem 1) s2 buf meta (cov-set cov 0))
+             (values 101 s2 cov))))
+        ((fx= mode 1)
+         (let* ((s2 (rng-step s1))
+                (pos (fxmod (rng-mix s2) 6))
+                ((b0 !u8-vec) (w-webm-min buf pos))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 999))
+                ((m1 !i64-vec) (eb/ebml-validate-into b0 pos (fx+ pos 17) 23 1152921504606846975
+                                                      1152921504606846975 1152921504606846975
+                                                      1152921504606846975 m0)))
+           (if (and (fx= (eb/ebml-meta-rc m1) 0) (eb/ebml-has-magic? b0 pos (fx+ pos 17))
+                    (fx= (i64-vec-ref m1 1) 1) (fx= (i64-vec-ref m1 4) (fx+ pos 17))
+                    (fx= (i64-vec-ref m1 5) (fx+ pos 17)))
+             (fuzz-suite1-loop (fx- rem 1) s2 b0 m1 (cov-set cov 1))
+             (values 102 s2 cov))))
+        ((fx= mode 2)
+         (let* ((s2 (rng-step s1))
+                (which (fxmod (rng-mix s2) 6))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 777))
+                ((m1 !i64-vec)
+                 (case which
+                   (0 (eb/ebml-validate-into buf -1 17 0 64 4 8 1024 m0))
+                   (1 (eb/ebml-validate-into buf 0 17 32 64 4 8 1024 m0))
+                   (2 (eb/ebml-validate-into buf 0 17 0 0 4 8 1024 m0))
+                   (3 (eb/ebml-validate-into buf 0 17 0 64 0 8 1024 m0))
+                   (4 (eb/ebml-validate-into buf 0 17 0 64 4 0 1024 m0))
+                   (else (eb/ebml-validate-into buf 0 17 0 64 4 8 0 m0)))))
+           (if (and (fx= (eb/ebml-meta-rc m1) -1) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite1-loop (fx- rem 1) s2 buf m1 (cov-set cov 2))
+             (values 103 s2 cov))))
+        ((fx= mode 3)
+         (let* ((s2 (rng-step s1))
+                (s3 (rng-step s2))
+                (pos (fxmod (rng-mix s2) 6))
+                (idx (fxmod (rng-mix s3) 4))
+                ((b0 !u8-vec) (w-webm-min buf pos))
+                ((b1 !u8-vec) (u8-vec-set b0 (fx+ pos idx) (fxxor (u8-vec-ref b0 (fx+ pos idx)) 1)))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+                ((m1 !i64-vec) (eb/ebml-validate-into b1 pos (fx+ pos 17) 0 64 4 8 1024 m0)))
+           (if (and (not (eb/ebml-has-magic? b1 pos (fx+ pos 17)))
+                    (fx= (eb/ebml-meta-rc m1) -2) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite1-loop (fx- rem 1) s3 b1 m1 (cov-set cov 3))
+             (values 104 s3 cov))))
+        ((fx= mode 4)
+         (let* ((s2 (rng-step s1))
+                (s3 (rng-step s2))
+                (fl (fx- (fxmod (rng-mix s2) 40) 4))
+                (ec (fx- (fxmod (rng-mix s3) 16) 13))
+                (ok-fl (if (eb/ebml-flags-valid? fl)
+                         (and (fx>= fl 0) (fx<= fl 31))
+                         (or (fx< fl 0) (fx> fl 31)))))
+           (if (and ok-fl (fx> (len (eb/ebml-err-msg ec)) 0))
+             (fuzz-suite1-loop (fx- rem 1) s3 buf meta (cov-set cov 4))
+             (values 105 s3 cov))))
+        (t
+         (let (((nm !i64-vec) (eb/ebml-meta-new)))
+           (if (and (fx= (i64-vec-len nm) 10) (fx= (eb/ebml-meta-rc nm) -1) (all-i64-eq? nm 0 10 -1))
+             (fuzz-suite1-loop (fx- rem 1) s1 buf meta (cov-set cov 5))
+             (values 106 s1 cov))))))))
+
+;; Reference RFC 8794 VINT width oracle for `b0` in -2..257.
+(def- exp-vint-width ((b0 i64)) -> i64
+  (cond
+    ((or (fx<= b0 0) (fx> b0 255)) 0) ((fx>= b0 128) 1) ((fx>= b0 64) 2)
+    ((fx>= b0 32) 3) ((fx>= b0 16) 4) ((fx>= b0 8) 5) ((fx>= b0 4) 6)
+    ((fx>= b0 2) 7) (t 8)))
+
+;; Write an all-ones unknown-size VINT of width `w` (1..8) at `b[p..p+w)`.
+(def- w-unk-vint ((b !u8-vec) (p i64) (w i64)) -> !u8-vec
+  (let* ((b0 (case w (1 255) (2 127) (3 63) (4 31) (5 15) (6 7) (7 3) (else 1)))
+         ((d0 !u8-vec) (u8-vec-set b p b0)))
+    (fill-u8 d0 (fx+ p 1) (fx- w 1) 255)))
+
+;; Suite 2 (bits 6..11): VINT width 0..8, ID 1..4 (incl. 0x80 ChapterDisplay, bad/trunc), size 1..8.
+(def- fuzz-suite2-loop ((rem i64) (st i64) (buf !u8-vec) (cov i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st cov)
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 6)))
+      (cond
+        ((fx= mode 0)
+         (let* ((s2 (rng-step s1))
+                (b0 (fx- (fxmod (rng-mix s2) 260) 2)))
+           (if (fx= (eb/ebml-vint-width b0) (exp-vint-width b0))
+             (fuzz-suite2-loop (fx- rem 1) s2 buf (cov-set cov 6))
+             (values 201 s2 cov))))
+        ((fx= mode 1)
+         (let* ((s2 (rng-step s1))
+                (s3 (rng-step s2))
+                (w (fx+ 1 (fxmod (rng-mix s2) 4)))
+                (v (fxmod (rng-mix s3) 127))
+                ((b0 !u8-vec)
+                 (case w
+                   (1 (u8-vec-set buf 2 (fx+ 128 v)))
+                   (2 (u8-vec-set (u8-vec-set buf 2 66) 3 (fx+ 128 (fxmod v 120))))
+                   (3 (w-bytes-loop buf 2 (list 33 1 (fx+ 1 (fxmod v 200)))))
+                   (else (w-bytes-loop buf 2 (list 26 69 223 (fx+ 1 (fxmod v 200)))))))
+                (r (eb/ebml-read-vint-id-at b0 2 (fx+ 2 w))))
+           (if (and (fx> r 0) (fx= (fxand r 7) w))
+             (fuzz-suite2-loop (fx- rem 1) s3 b0 (cov-set cov 7))
+             (values 202 s3 cov))))
+        ((fx= mode 2)
+         (let* ((s2 (rng-step s1))
+                (subm (fxmod (rng-mix s2) 5))
+                ((b0 !u8-vec)
+                 (case subm
+                   (0 (u8-vec-set buf 0 0))
+                   (1 (u8-vec-set buf 0 8))
+                   (2 (w-bytes-loop buf 0 (list 64 0)))
+                   (3 (u8-vec-set buf 0 255))
+                   (else (u8-vec-set buf 0 66))))
+                (end (if (fx= subm 2) 2 1))
+                (exp (if (fx= subm 4) -2 -3)))
+           (if (fx= (eb/ebml-read-vint-id-at b0 0 end) exp)
+             (fuzz-suite2-loop (fx- rem 1) s2 b0 (cov-set cov 8))
+             (values 203 s2 cov))))
+        ((fx= mode 3)
+         (let* ((s2 (rng-step s1))
+                (s3 (rng-step s2))
+                (wp (fx+ 1 (fxmod (rng-mix s2) 6)))
+                (subw (fxmod (rng-mix s3) 8))
+                (val (case subw
+                       (0 (fxmod (rng-mix (rng-step s3)) 127))
+                       (1 (fx+ 127 (fxmod (rng-mix (rng-step s3)) 16000)))
+                       (2 (fx+ 16383 (fxmod (rng-mix (rng-step s3)) 200000)))
+                       (3 (fx+ 2097151 (fxmod (rng-mix (rng-step s3)) 500000)))
+                       (4 34359738366)
+                       (5 4398046511102)
+                       (6 562949953421310)
+                       (else 72057594037927934)))
+                (s4 (rng-step s3))
+                (w (eb/ebml-vint-size-len val))
+                ((b0 !u8-vec) (fill-u8 buf 0 24 170))
+                ((b1 !u8-vec) (eb/ebml-write-vint-size b0 wp val)))
+           (if (and (fx>= w 1) (fx<= w 8)
+                    (all-u8-eq? b1 0 wp 170) (all-u8-eq? b1 (fx+ wp w) 24 170)
+                    (fx= (eb/ebml-read-vint-size-at b1 wp (fx+ wp w) 8) val))
+             (fuzz-suite2-loop (fx- rem 1) s4 b1 (cov-set cov 9))
+             (values 204 s4 cov))))
+        ((fx= mode 4)
+         (let* ((s2 (rng-step s1))
+                (w (fx+ 1 (fxmod (rng-mix s2) 8)))
+                ((b0 !u8-vec) (w-unk-vint buf 2 w)))
+           (if (fx= (eb/ebml-read-vint-size-at b0 2 (fx+ 2 w) 8) -100)
+             (fuzz-suite2-loop (fx- rem 1) s2 b0 (cov-set cov 10))
+             (values 205 s2 cov))))
+        (t
+         (let* ((s2 (rng-step s1))
+                (subm (fxmod (rng-mix s2) 4))
+                ((b0 !u8-vec) (u8-vec-set buf 0 (if (fx= subm 0) 0 64)))
+                (r (case subm
+                     (0 (eb/ebml-read-vint-size-at b0 0 1 8))
+                     (1 (eb/ebml-read-vint-size-at b0 0 2 1))
+                     (2 (eb/ebml-read-vint-size-at b0 0 1 8))
+                     (else (eb/ebml-read-vint-size-at b0 0 2 9)))))
+           (if (fx= r -4)
+             (fuzz-suite2-loop (fx- rem 1) s2 b0 (cov-set cov 11))
+             (values 206 s2 cov))))))))
+
+;; Suite 3 (bits 12..17): Header/DocType (incl. NUL-padded & empty uint defaults) + errors -5..-10.
+(def- fuzz-suite3-loop ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec) (cov i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st cov)
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 6)))
+      (cond
+        ((fx= mode 0)
+         (let* ((s2 (rng-step s1))
+                (kind (fxmod (rng-mix s2) 4))
+                ((b0 !u8-vec)
+                 (case kind
+                   (0 (w-webm-min buf 0))
+                   (1 (w-mkv-min buf 0))
+                   (2 (w-bytes-loop buf 0 (list 26 69 223 163 132 66 130 129 88 24 83 128 103 128)))
+                   (else (w-bytes-loop buf 0 (list 26 69 223 163 136 66 130 133 119 101 98 109 0 24 83 128 103 128)))))
+                (end (case kind (0 17) (1 21) (2 14) (else 18)))
+                (exp-dk (case kind (0 1) (1 2) (2 3) (else 1)))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 444))
+                ((m1 !i64-vec) (eb/ebml-validate-into b0 0 end 16 64 4 8 1024 m0)))
+           (if (and (fx= (eb/ebml-meta-rc m1) 0) (fx= (i64-vec-ref m1 1) exp-dk))
+             (fuzz-suite3-loop (fx- rem 1) s2 b0 m1 (cov-set cov 12))
+             (values 301 s2 cov))))
+        ((fx= mode 1)
+         (let (((b0 !u8-vec) (w-bytes-loop buf 0 (list 26 69 223 163 255))))
+           (if (fx= (eb/ebml-validate b0 0 5 0 64 4 8 1024) -5)
+             (fuzz-suite3-loop (fx- rem 1) s1 b0 meta (cov-set cov 13))
+             (values 302 s1 cov))))
+        ((fx= mode 2)
+         (let* ((s2 (rng-step s1))
+                (subm (fxmod (rng-mix s2) 4))
+                ((b0 !u8-vec)
+                 (case subm
+                   (0 (w-bytes-loop buf 0 (list 26 69 223 163 128)))
+                   (1 (w-bytes-loop buf 0 (list 26 69 223 163 132 66 130 129 10)))
+                   (2 (w-bytes-loop buf 0 (list 26 69 223 163 132 66 134 129 2)))
+                   (else (w-bytes-loop buf 0 (list 26 69 223 163 136 66 130 129 88 66 133 129 2)))))
+                (end (case subm (0 5) (3 13) (else 9))))
+           (if (fx= (eb/ebml-validate b0 0 end 0 64 4 8 1024) -6)
+             (fuzz-suite3-loop (fx- rem 1) s2 b0 meta (cov-set cov 14))
+             (values 303 s2 cov))))
+        ((fx= mode 3)
+         (let* ((s2 (rng-step s1))
+                (trunc? (fx= (fxand (rng-mix s2) 1) 0))
+                ((b0 !u8-vec) (if trunc?
+                                (w-webm-hdr buf 0)
+                                (w-bytes-loop (w-webm-hdr buf 0) 12 (list 236 128))))
+                (end (if trunc? 12 14)))
+           (if (fx= (eb/ebml-validate b0 0 end 0 64 4 8 1024) -7)
+             (fuzz-suite3-loop (fx- rem 1) s2 b0 meta (cov-set cov 15))
+             (values 304 s2 cov))))
+        ((fx= mode 4)
+         (let* ((s2 (rng-step s1))
+                (mkv? (fx= (fxand (rng-mix s2) 1) 0))
+                ((b0 !u8-vec) (if mkv?
+                                (w-mkv-min buf 0)
+                                (w-bytes-loop buf 0 (list 26 69 223 163 132 66 130 129 88 24 83 128 103 128))))
+                (end (if mkv? 21 14))
+                (fl (if mkv? 1 2)))
+           (if (fx= (eb/ebml-validate b0 0 end fl 64 4 8 1024) -8)
+             (fuzz-suite3-loop (fx- rem 1) s2 b0 meta (cov-set cov 16))
+             (values 305 s2 cov))))
+        (t
+         (let* ((s2 (rng-step s1))
+                (subm (fxmod (rng-mix s2) 3))
+                ((b0 !u8-vec)
+                 (case subm
+                   (0 (u8-vec-set (w-webm-min buf 0) 17 0))
+                   (1 (w-webm-min buf 0))
+                   ;; H3: Unknown-sized Segment followed by chained EBML Header -> -10 under flag 16
+                   (else (w-bytes-loop (w-webm-hdr buf 0) 12
+                           (list 24 83 128 103 255 26 69 223 163 128))))))
+           (cond
+             ((fx= subm 0)
+              (if (fx= (eb/ebml-validate b0 0 18 16 64 4 8 1024) -10)
+                (fuzz-suite3-loop (fx- rem 1) s2 b0 meta (cov-set cov 17))
+                (values 306 s2 cov)))
+             ((fx= subm 1)
+              (if (fx= (eb/ebml-validate b0 0 17 8 64 4 8 1024) -9)
+                (fuzz-suite3-loop (fx- rem 1) s2 b0 meta (cov-set cov 17))
+                (values 307 s2 cov)))
+             ((and (fx= (eb/ebml-validate b0 0 22 16 64 4 8 1024) -10)
+                   (fx= (eb/ebml-validate b0 0 22 0 64 4 8 1024) 0))
+              (fuzz-suite3-loop (fx- rem 1) s2 b0 meta (cov-set cov 17)))
+             (t (values 308 s2 cov)))))))))
+
+;; Wrap a SimpleBlock body inside WebM hdr + Segment + Cluster(Timestamp=0) at `b[0..)`.
+(def- w-webm-with-sb ((b !u8-vec) (body (list i64))) -> !u8-vec
+  (let* ((blen (length body))
+         (cl-body (fx+ 5 blen))
+         (seg-body (fx+ 5 cl-body))
+         ((b0 !u8-vec) (w-webm-hdr b 0))
+         ((b1 !u8-vec) (w-bytes-loop b0 12 (list 24 83 128 103 (fx+ 128 seg-body)
+                                                 31 67 182 117 (fx+ 128 cl-body)
+                                                 231 129 0 163 (fx+ 128 blen)))))
+    (w-bytes-loop b1 27 body)))
+
+;; Write WebM header + Segment containing Info(10) + Tracks(27 with 64-bit TrackUID) + Cluster(16 with Timestamp) = 70B total.
+(def- w-webm-full ((b !u8-vec) (pay i64)) -> !u8-vec
+  (w-bytes-loop (w-webm-hdr b 0) 12
+    (list 24 83 128 103 181 21 73 169 102 133 42 215 177 129 1
+          22 84 174 107 150 174 148 215 129 1 115 197 136 175 166 212 249 190 9 239 246
+          131 129 1 134 129 86
+          31 67 182 117 139 231 129 0 163 134 129 0 0 128 pay 1)))
+
+;; Suite 4 (bits 18..24): Info/Tracks/TrackEntry (64-bit TrackUID), lacing 0/1/2/3, BlockGroup, unknown-size Cluster.
+(def- fuzz-suite4-loop ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec) (cov i64))
+    -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st cov)
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 7)))
+      (cond
+        ((fx= mode 0)
+         (let* ((s2 (rng-step s1))
+                (pay (fxand (rng-mix s2) 255))
+                ((b1 !u8-vec) (w-webm-full buf pay))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 333))
+                ((m1 !i64-vec) (eb/ebml-validate-into b1 0 70 31 64 4 8 1024 m0)))
+           (if (and (fx= (eb/ebml-meta-rc m1) 0) (fx= (i64-vec-ref m1 6) 1)
+                    (fx= (i64-vec-ref m1 7) 1) (fx= (i64-vec-ref m1 8) 1))
+             (fuzz-suite4-loop (fx- rem 1) s2 b1 m1 (cov-set cov 18))
+             (values 401 s2 cov))))
+        ((fx= mode 1)
+         (let* ((s2 (rng-step s1))
+                (ok? (fx= (fxand (rng-mix s2) 1) 0))
+                (body (if ok? (list 129 0 0 2 1 2 10 11 12 13) (list 129 0 0 2 1 99 10 11)))
+                (end (fx+ 27 (length body)))
+                ((b0 !u8-vec) (w-webm-with-sb buf body)))
+           (if (fx= (eb/ebml-validate b0 0 end 1 64 4 8 1024) (if ok? 0 -8))
+             (fuzz-suite4-loop (fx- rem 1) s2 b0 meta (cov-set cov 19))
+             (values 402 s2 cov))))
+        ((fx= mode 2)
+         (let* ((s2 (rng-step s1))
+                (ok? (fx= (fxand (rng-mix s2) 1) 0))
+                (body (if ok? (list 129 0 0 4 1 10 11 12 13) (list 129 0 0 4 1 10 11 12)))
+                (end (fx+ 27 (length body)))
+                ((b0 !u8-vec) (w-webm-with-sb buf body)))
+           (if (fx= (eb/ebml-validate b0 0 end 1 64 4 8 1024) (if ok? 0 -8))
+             (fuzz-suite4-loop (fx- rem 1) s2 b0 meta (cov-set cov 20))
+             (values 403 s2 cov))))
+        ((fx= mode 3)
+         (let* ((s2 (rng-step s1))
+                (ok? (fx= (fxand (rng-mix s2) 1) 0))
+                (body (if ok? (list 255 0 0 6 2 130 190 1 2 3) (list 129 0 0 6 2 129 128 1 2 3)))
+                (end (fx+ 27 (length body)))
+                ((b0 !u8-vec) (w-webm-with-sb buf body)))
+           (if (fx= (eb/ebml-validate b0 0 end 1 64 4 8 1024) (if ok? 0 -8))
+             (fuzz-suite4-loop (fx- rem 1) s2 b0 meta (cov-set cov 21))
+             (values 404 s2 cov))))
+        ((fx= mode 4)
+         (let* ((s2 (rng-step s1))
+                (ok? (fx= (fxand (rng-mix s2) 1) 0))
+                ((b0 !u8-vec) (w-webm-hdr buf 0))
+                ((b1 !u8-vec)
+                 (if ok?
+                   (w-bytes-loop b0 12 (list 24 83 128 103 144 31 67 182 117 139 231 129 0 160 134 161 132 129 0 0 0))
+                   (w-bytes-loop b0 12 (list 24 83 128 103 149 31 67 182 117 144 231 129 0 160 139 251 137 0 0 0 0 0 0 0 0 0))))
+                (end (if ok? 33 38))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 333))
+                ((m1 !i64-vec) (eb/ebml-validate-into b1 0 end 1 64 4 8 1024 m0)))
+           (if (if ok? (and (fx= (eb/ebml-meta-rc m1) 0) (fx= (i64-vec-ref m1 8) 1))
+                 (fx= (eb/ebml-meta-rc m1) -11))
+             (fuzz-suite4-loop (fx- rem 1) s2 b1 m1 (cov-set cov 22))
+             (values 405 s2 cov))))
+        ((fx= mode 5)
+         (let* ((s2 (rng-step s1))
+                (forbid? (fx= (fxand (rng-mix s2) 1) 1))
+                ((b0 !u8-vec) (w-webm-hdr buf 0))
+                ((b1 !u8-vec) (w-bytes-loop b0 12 (list 24 83 128 103 255
+                                                        31 67 182 117 255 231 129 0
+                                                        31 67 182 117 255 231 129 1)))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 333))
+                ((m1 !i64-vec) (eb/ebml-validate-into b1 0 33 (if forbid? 5 1) 64 4 8 1024 m0)))
+           (if (if forbid?
+                 (fx= (eb/ebml-meta-rc m1) -5)
+                 (and (fx= (eb/ebml-meta-rc m1) 0) (fx= (i64-vec-ref m1 7) 2)))
+             (fuzz-suite4-loop (fx- rem 1) s2 b1 m1 (cov-set cov 23))
+             (values 406 s2 cov))))
+        (t
+         (let* ((s2 (rng-step s1))
+                (subm (fxmod (rng-mix s2) 3))
+                ((b0 !u8-vec) (w-webm-hdr buf 0))
+                ((b1 !u8-vec)
+                 (case subm
+                   (0 (w-bytes-loop b0 12 (list 24 83 128 103 138 21 73 169 102 133 42 215 177 129 0)))
+                   (1 (w-bytes-loop b0 12 (list 24 83 128 103 144 31 67 182 117 139 231 137 0 0 0 0 0 0 0 0 0)))
+                   (else (w-bytes-loop b0 12
+                           (list 24 83 128 103 163 22 84 174 107 158
+                                 174 141 215 129 1 115 197 129 1 131 129 1 134 129 86
+                                 174 141 215 129 2 115 197 129 2 131 129 2 134 129 65)))))
+                (end (case subm (0 27) (1 33) (else 52)))
+                (r (eb/ebml-validate b1 0 end 1 64 (if (fx= subm 2) 1 4) 8 1024))
+                (exp (case subm (0 -7) (1 -11) (else -9))))
+           (if (fx= r exp)
+             (fuzz-suite4-loop (fx- rem 1) s2 b1 meta (cov-set cov 24))
+             (values 407 s2 cov))))))))
+
+;; Suite 5 (bits 25..29): Encoder roundtrip at non-zero `wp` and non-zero `pay-off` with 0xAA canaries.
+(def- fuzz-suite5-loop ((rem i64) (st i64) (pay !u8-vec) (dst !u8-vec) (meta !i64-vec) (cov i64))
+    -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st cov)
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 5)))
+      (cond
+        ((fx= mode 0)
+         (let* ((s2 (rng-step s1))
+                (s3 (rng-step s2))
+                (s4 (rng-step s3))
+                (wp (fx+ 1 (fxmod (rng-mix s2) 6)))
+                (poff (fx+ 1 (fxmod (rng-mix s3) 6)))
+                (plen (fx+ 1 (fxmod (rng-mix s4) 24)))
+                ((p0 !u8-vec) (fill-rand-u8 pay poff plen s4))
+                (s5 (rng-advance s4 plen))
+                (need (eb/ebml-encode-webm-single-block-size 1 1 plen))
+                ((d0 !u8-vec) (fill-u8 dst 0 220 170))
+                ((d1 !u8-vec) (eb/ebml-encode-webm-single-block-into d0 wp 1 1 p0 poff plen))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 333))
+                ((m1 !i64-vec) (eb/ebml-validate-into d1 wp (fx+ wp need) 31 64 4 8 1024 m0)))
+           (if (and (fx= (eb/ebml-encode-webm-single-block-check 220 wp 1 1 40 poff plen) need)
+                    (all-u8-eq? d1 0 wp 170) (all-u8-eq? d1 (fx+ wp need) 220 170)
+                    (span-u8-eq? d1 (fx+ wp (fx- need plen)) p0 poff plen)
+                    (fx= (eb/ebml-meta-rc m1) 0) (fx= (i64-vec-ref m1 1) 1)
+                    (fx= (i64-vec-ref m1 6) 1) (fx= (i64-vec-ref m1 7) 1)
+                    (fx= (i64-vec-ref m1 8) 1) (eb/ebml-valid? d1 wp (fx+ wp need) 31 64 4 8 1024))
+             (fuzz-suite5-loop (fx- rem 1) s5 p0 d1 m1 (cov-set cov 25))
+             (values 501 s5 cov))))
+        ((fx= mode 1)
+         (let* ((s2 (rng-step s1))
+                (s3 (rng-step s2))
+                (s4 (rng-step s3))
+                (wp (fx+ 1 (fxmod (rng-mix s2) 6)))
+                (poff (fx+ 1 (fxmod (rng-mix s3) 6)))
+                (plen (fxmod (rng-mix s4) 24))
+                ((p0 !u8-vec) (fill-rand-u8 pay poff plen s4))
+                (s5 (rng-advance s4 plen))
+                (need (eb/ebml-encode-webm-single-block-size 2 2 plen))
+                ((d0 !u8-vec) (fill-u8 dst 0 220 170))
+                ((d1 !u8-vec) (eb/ebml-encode-webm-single-block-into d0 wp 2 2 p0 poff plen))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 333))
+                ((m1 !i64-vec) (eb/ebml-validate-into d1 wp (fx+ wp need) 30 64 4 8 1024 m0)))
+           (if (and (all-u8-eq? d1 0 wp 170) (all-u8-eq? d1 (fx+ wp need) 220 170)
+                    (span-u8-eq? d1 (fx+ wp (fx- need plen)) p0 poff plen)
+                    (fx= (eb/ebml-meta-rc m1) 0) (fx= (i64-vec-ref m1 1) 2)
+                    (fx= (i64-vec-ref m1 6) 1) (fx= (i64-vec-ref m1 7) 1) (fx= (i64-vec-ref m1 8) 1))
+             (fuzz-suite5-loop (fx- rem 1) s5 p0 d1 m1 (cov-set cov 26))
+             (values 502 s5 cov))))
+        ((fx= mode 2)
+         (let* ((s2 (rng-step s1))
+                (which (fxmod (rng-mix s2) 4))
+                ((d0 !u8-vec) (fill-u8 dst 0 220 170))
+                (chk (case which
+                       (0 (eb/ebml-encode-webm-single-block-check 220 2 3 1 40 0 3))
+                       (1 (eb/ebml-encode-webm-single-block-check 220 2 1 3 40 0 3))
+                       (2 (eb/ebml-encode-webm-single-block-check 220 2 1 1 40 0 -1))
+                       (else (eb/ebml-encode-webm-single-block-check 220 2 1 1 40 38 4))))
+                ((d1 !u8-vec)
+                 (case which
+                   (0 (eb/ebml-encode-webm-single-block-into d0 2 3 1 pay 0 3))
+                   (1 (eb/ebml-encode-webm-single-block-into d0 2 1 3 pay 0 3))
+                   (2 (eb/ebml-encode-webm-single-block-into d0 2 1 1 pay 0 -1))
+                   (else (eb/ebml-encode-webm-single-block-into d0 2 1 1 pay 38 4)))))
+           (if (and (fx= chk -1) (all-u8-eq? d1 0 220 170))
+             (fuzz-suite5-loop (fx- rem 1) s2 pay d1 meta (cov-set cov 27))
+             (values 503 s2 cov))))
+        ((fx= mode 3)
+         (let* ((s2 (rng-step s1))
+                (wp-hi (fx+ 140 (fxmod (rng-mix s2) 40)))
+                ((d0 !u8-vec) (fill-u8 dst 0 220 170))
+                ((d1 !u8-vec) (eb/ebml-encode-webm-single-block-into d0 wp-hi 1 1 pay 0 3)))
+           (if (and (fx= (eb/ebml-encode-webm-single-block-check 220 wp-hi 1 1 40 0 3) -12)
+                    (all-u8-eq? d1 0 220 170))
+             (fuzz-suite5-loop (fx- rem 1) s2 pay d1 meta (cov-set cov 28))
+             (values 504 s2 cov))))
+        (t
+         (let* ((s2 (rng-step s1))
+                (n (fxmod (rng-mix s2) 200000))
+                (s-w (eb/ebml-encode-webm-single-block-size 1 1 n))
+                (s-m (eb/ebml-encode-webm-single-block-size 2 2 n)))
+           (if (and (fx= (eb/ebml-encode-webm-single-block-size 1 1 -1) -1)
+                    (fx= (eb/ebml-encode-webm-single-block-size 1 1 67108865) -1)
+                    (fx> (eb/ebml-encode-webm-single-block-size 1 1 67108864) 67108864)
+                    (fx> s-w n) (fx> s-m s-w))
+             (fuzz-suite5-loop (fx- rem 1) s2 pay dst meta (cov-set cov 29))
+             (values 505 s2 cov))))))))
+
+;; Suite 6 (bits 30..38): RFC 9559 framing, TrackRef/FlagLacing, duplicate checks, 5/6/7B deltas, and VINT preflight.
+(def- fuzz-suite6-loop ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec) (cov i64))
+    -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st cov)
+    (let* ((s1 (rng-step st))
+           (mode (fxmod (rng-mix s1) 9)))
+      (cond
+        ((fx= mode 0)
+         (let* ((s2 (rng-step s1))
+                (ok? (fx= (fxand (rng-mix s2) 1) 0))
+                ((b0 !u8-vec) (w-webm-hdr buf 0))
+                ((b1 !u8-vec)
+                 (if ok?
+                   (w-bytes-loop b0 12 (list 24 83 128 103 149 31 67 182 117 144 231 129 0
+                                             160 139 161 137 129 0 0 4 1 10 11 12 13))
+                   (w-bytes-loop b0 12 (list 24 83 128 103 148 31 67 182 117 143 231 129 0
+                                             160 138 161 136 129 0 0 4 1 10 11 12))))
+                (end (if ok? 38 37))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 333))
+                ((m1 !i64-vec) (eb/ebml-validate-into b1 0 end 1 64 4 8 1024 m0)))
+           (if (if ok? (and (fx= (eb/ebml-meta-rc m1) 0) (fx= (i64-vec-ref m1 8) 1))
+                 (fx= (eb/ebml-meta-rc m1) -8))
+             (fuzz-suite6-loop (fx- rem 1) s2 b1 m1 (cov-set cov 30))
+             (values 601 s2 cov))))
+        ((fx= mode 1)
+         (let* ((s2 (rng-step s1))
+                (subm (fxmod (rng-mix s2) 3))
+                ((b0 !u8-vec) (w-webm-hdr buf 0))
+                ((b1 !u8-vec)
+                 (case subm
+                   (0 (w-bytes-loop b0 12 (list 24 83 128 103 135 21 73 169 102 133 42 215)))
+                   (1 (w-bytes-loop b0 12 (list 24 83 128 103 138 21 73 169 102 133 42 215 177 132 1)))
+                   ;; Missing Cluster Timestamp -> -11
+                   (else (w-bytes-loop b0 12 (list 24 83 128 103 139 31 67 182 117 134 163 132 129 0 0 128)))))
+                (end (case subm (0 24) (1 27) (else 28))))
+           (if (fx= (eb/ebml-validate b1 0 end 1 64 4 8 1024) -11)
+             (fuzz-suite6-loop (fx- rem 1) s2 b1 meta (cov-set cov 31))
+             (values 602 s2 cov))))
+        ((fx= mode 2)
+         (let* ((s2 (rng-step s1))
+                (ok? (fx= (fxand (rng-mix s2) 1) 0))
+                ((b0 !u8-vec) (w-webm-hdr buf 0))
+                ((b1 !u8-vec)
+                 (if ok?
+                   (let* (((h1 !u8-vec) (w-bytes-loop b0 12
+                                          (list 24 83 128 103 65 20 31 67 182 117 65 14
+                                                231 129 0 163 65 8 129 0 0 2 1 255 1))))
+                     (fill-u8 h1 37 257 7))
+                   (let* (((h1 !u8-vec) (w-bytes-loop b0 12
+                                          (list 24 83 128 103 65 20 31 67 182 117 65 14
+                                                231 129 0 163 65 8 129 0 0 2 1 255 255))))
+                     (fill-u8 h1 37 257 7))))
+                (end 294))
+           (if (fx= (eb/ebml-validate b1 0 end 1 64 4 8 1024) (if ok? 0 -8))
+             (fuzz-suite6-loop (fx- rem 1) s2 b1 meta (cov-set cov 32))
+             (values 603 s2 cov))))
+        ((fx= mode 3)
+         (let* ((s2 (rng-step s1))
+                (subm (fxmod (rng-mix s2) 2))
+                ((b0 !u8-vec) (w-webm-hdr buf 0))
+                ((b2 !u8-vec)
+                 (if (fx= subm 0)
+                   (fill-u8 (w-bytes-loop b0 12
+                              (list 24 83 128 103 211 31 67 182 117 206 231 129 0
+                                    163 201 129 0 0 6 2 129 255)) 34 66 9)
+                   ;; M2: first EBML lace size = 0xFF (127) + 2 frames = 254 bytes
+                   (fill-u8 (w-bytes-loop b0 12
+                              (list 24 83 128 103 65 16 31 67 182 117 65 10 231 129 0
+                                    163 65 4 129 0 0 6 1 255)) 36 254 9)))
+                (end (if (fx= subm 0) 100 290)))
+           (if (fx= (eb/ebml-validate b2 0 end 1 64 4 8 1024) 0)
+             (fuzz-suite6-loop (fx- rem 1) s2 b2 meta (cov-set cov 33))
+             (values 604 s2 cov))))
+        ((fx= mode 4)
+         (let* ((s2 (rng-step s1))
+                (subm (fxmod (rng-mix s2) 4))
+                ((b0 !u8-vec) (w-webm-hdr buf 0))
+                ((b1 !u8-vec)
+                 (case subm
+                   (0 (w-webm-with-sb b0 (list 129 0 0 16 1 2)))
+                   (1 (w-webm-with-sb b0 (list 129 0 0 4 0 1 2)))
+                   ;; TrackEntry 57 with FlagLacing=0 + fixed-laced block -> -8
+                   (2 (w-bytes-loop b0 12
+                        (list 24 83 128 103 170 22 84 174 107 146 174 144 215 129 57 115 197 129 1
+                              131 129 1 156 129 0 134 129 86 31 67 182 117 142 231 129 0
+                              163 137 185 0 0 4 1 10 11 12 13)))
+                   ;; TrackEntry 57 + Block referencing undeclared track 58 -> -8
+                   (else (w-bytes-loop b0 12
+                           (list 24 83 128 103 164 22 84 174 107 143 174 141 215 129 57 115 197 129 1
+                                 131 129 1 134 129 86 31 67 182 117 139 231 129 0 163 134 186 0 0 128 1 2)))))
+                (end (case subm (0 33) (1 34) (2 59) (else 53))))
+           (if (fx= (eb/ebml-validate b1 0 end 1 64 4 8 1024) -8)
+             (fuzz-suite6-loop (fx- rem 1) s2 b1 meta (cov-set cov 34))
+             (values 605 s2 cov))))
+        ((fx= mode 5)
+         (let* ((s2 (rng-step s1))
+                (subm (fxmod (rng-mix s2) 4))
+                ((b0 !u8-vec) (w-webm-hdr buf 0))
+                ((b1 !u8-vec)
+                 (case subm
+                   (0 (w-bytes-loop b0 12 (list 24 83 128 103 138 21 73 169 102 128 21 73 169 102 128)))
+                   (1 (w-bytes-loop b0 12 (list 24 83 128 103 138 22 84 174 107 128 22 84 174 107 128)))
+                   ;; Missing TrackUID -> -7
+                   (2 (w-bytes-loop b0 12 (list 24 83 128 103 144 22 84 174 107 139 174 137
+                                                215 129 1 131 129 1 134 129 86)))
+                   ;; TrackTimestampScale 5B -> -7
+                   (else (w-bytes-loop b0 12 (list 24 83 128 103 157 22 84 174 107 152 174 150
+                                                   215 129 1 115 197 129 1 131 129 1 134 129 86
+                                                   35 49 79 133 0 0 0 0 0)))))
+                (end (case subm (0 27) (1 27) (2 33) (else 46))))
+           (if (fx= (eb/ebml-validate b1 0 end 1 64 4 8 1024) -7)
+             (fuzz-suite6-loop (fx- rem 1) s2 b1 meta (cov-set cov 35))
+             (values 606 s2 cov))))
+        ((fx= mode 6)
+         (let* (((b0 !u8-vec) (w-webm-hdr buf 0))
+                ((b1 !u8-vec) (w-bytes-loop b0 12
+                                (list 24 83 128 103 143 21 73 169 102 138
+                                      42 215 177 129 1 42 215 177 129 1))))
+           (if (fx= (eb/ebml-validate b1 0 32 1 64 4 8 1024) -7)
+             (fuzz-suite6-loop (fx- rem 1) s1 b1 meta (cov-set cov 36))
+             (values 607 s1 cov))))
+        ((fx= mode 7)
+         (let* ((s2 (rng-step s1))
+                (empty? (fx= (fxand (rng-mix s2) 1) 0))
+                ((b0 !u8-vec) (w-webm-hdr buf 0))
+                ((b1 !u8-vec)
+                 (if empty?
+                   (w-bytes-loop b0 12 (list 24 83 128 103 138 31 67 182 117 133 231 129 0 160 128))
+                   (w-bytes-loop b0 12 (list 24 83 128 103 150 31 67 182 117 145 231 129 0
+                                             160 140 161 132 129 0 0 0 161 132 129 0 0 0))))
+                (end (if empty? 27 39)))
+           (if (fx= (eb/ebml-validate b1 0 end 1 64 4 8 1024) -8)
+             (fuzz-suite6-loop (fx- rem 1) s2 b1 meta (cov-set cov 37))
+             (values 608 s2 cov))))
+        (t
+         (let* ((s2 (rng-step s1))
+                (subm (fxmod (rng-mix s2) 3))
+                ((d0 !u8-vec) (fill-u8 buf 312 8 170))
+                ((d1 !u8-vec)
+                 (case subm
+                   (0 (eb/ebml-write-vint-size d0 319 200))
+                   (1 (eb/ebml-write-vint-size d0 -1 5))
+                   (else (eb/ebml-write-vint-size d0 320 5)))))
+           (if (all-u8-eq? d1 312 320 170)
+             (fuzz-suite6-loop (fx- rem 1) s2 d1 meta (cov-set cov 38))
+             (values 609 s2 cov))))))))
+
+;; Suite 7 (bit 39): 10,000-iteration raw random-byte robustness sweep (0 traps, rc in -11..0).
+(def- fuzz-random-sweep-loop ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec)
+                              (pm i64) (rs i64) (cov i64))
+    -> (values i64 i64 i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st cov pm rs)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (n (fxmod (rng-mix s1) 65))
+           (fl (fxmod (rng-mix s2) 32))
+           ((b0 !u8-vec) (fill-rand-u8 buf 0 n s2))
+           (s3 (rng-advance s2 n))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 999))
+           ((m1 !i64-vec) (eb/ebml-validate-into b0 0 n fl 64 8 8 1024 m0))
+           (rc (eb/ebml-meta-rc m1))
+           (pm1 (if (not (fx= rc -2)) (fx+ pm 1) pm))
+           (rs1 (if (or (fx= rc 0) (fx= rc -7) (fx= rc -8) (fx= rc -9) (fx= rc -10) (fx= rc -11))
+                  (fx+ rs 1) rs)))
+      (if (and (fx>= rc -11) (fx<= rc 0))
+        (fuzz-random-sweep-loop (fx- rem 1) s3 b0 m1 pm1 rs1 (cov-set cov 39))
+        (values 701 s3 cov pm1 rs1)))))
+
+;; Suite 8 (bit 40): 10,000-iteration valid-EBML-prefix randomized-body sweep penetrating Segment/Tracks/Cluster/Block.
+(def- fuzz-prefix-sweep-loop ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec)
+                              (ps i64) (pc i64) (pa i64) (cov i64))
+    -> (values i64 i64 i64 i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st cov ps pc pa)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (s3 (rng-step s2))
+           (kind (fxmod (rng-mix s1) 3))
+           (tail-n (fxmod (rng-mix s2) 49))
+           (fl (fxand (rng-mix s3) 27))
+           (plen (case kind (0 17) (1 45) (else 47)))
+           ((b0 !u8-vec) (w-webm-hdr buf 0))
+           ((b1 !u8-vec)
+            (case kind
+              (0 (w-bytes-loop b0 12 (list 24 83 128 103 255)))
+              (1 (w-bytes-loop b0 12 (list 24 83 128 103 255
+                                           22 84 174 107 143 174 141 215 129 1 115 197 129 1 131 129 1 134 129 86
+                                           31 67 182 117 255 231 129 0)))
+              (else (w-bytes-loop b0 12 (list 24 83 128 103 255
+                                              22 84 174 107 143 174 141 215 129 1 115 197 129 1 131 129 1 134 129 86
+                                              31 67 182 117 255 231 129 0 163 (fx+ 128 tail-n))))))
+           ((b2 !u8-vec) (fill-rand-u8 b1 plen tail-n s3))
+           (s4 (rng-advance s3 tail-n))
+           (tot (fx+ plen tail-n))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 999))
+           ((m1 !i64-vec) (eb/ebml-validate-into b2 0 tot fl 64 8 8 1024 m0))
+           (rc (eb/ebml-meta-rc m1))
+           (ps1 (fx+ ps 1))
+           (pc1 (if (fx>= kind 1) (fx+ pc 1) pc))
+           (pa1 (if (fx= rc 0) (fx+ pa 1) pa)))
+      (if (and (fx>= rc -11) (fx<= rc 0))
+        (fuzz-prefix-sweep-loop (fx- rem 1) s4 b2 m1 ps1 pc1 pa1 (cov-set cov 40))
+        (values 801 s4 cov ps1 pc1 pa1)))))
+
+;; Execute 500K structured + 10K raw random + 10K valid-prefix randomized fuzz suites and print stage reachability.
+(def- run-fuzz-suite ((structured-iters i64)) -> i64 !io
+  (let* ((raw-n (if (fx>= structured-iters 10000) 10000 (fx/ structured-iters 2)))
+         (pfx-n (if (fx>= structured-iters 10000) 10000 (fx/ structured-iters 2)))
+         (per (fx/ structured-iters 6))
+         (n6 (fx- structured-iters (fx* per 5)))
+         (chk-cov (fx>= structured-iters 1000)))
+    (bind ((r1 i64) (st1 i64) (c1 i64))
+          (fuzz-suite1-loop per 314159265 (u8-vec-make 32 0) (eb/ebml-meta-new) 0)
+      (if (not (fx= r1 0))
+        (progn (print-err (cat "[FAIL] ebml fuzz suite 1 failed code=" (str r1))) 1)
+        (bind ((r2 i64) (st2 i64) (c2 i64))
+              (fuzz-suite2-loop per st1 (u8-vec-make 24 0) c1)
+          (if (not (fx= r2 0))
+            (progn (print-err (cat "[FAIL] ebml fuzz suite 2 failed code=" (str r2))) 1)
+            (bind ((r3 i64) (st3 i64) (c3 i64))
+                  (fuzz-suite3-loop per st2 (u8-vec-make 32 0) (eb/ebml-meta-new) c2)
+              (if (not (fx= r3 0))
+                (progn (print-err (cat "[FAIL] ebml fuzz suite 3 failed code=" (str r3))) 1)
+                (bind ((r4 i64) (st4 i64) (c4 i64))
+                      (fuzz-suite4-loop per st3 (u8-vec-make 80 0) (eb/ebml-meta-new) c3)
+                  (if (not (fx= r4 0))
+                    (progn (print-err (cat "[FAIL] ebml fuzz suite 4 failed code=" (str r4))) 1)
+                    (bind ((r5 i64) (st5 i64) (c5 i64))
+                          (fuzz-suite5-loop per st4 (u8-vec-make 40 0) (u8-vec-make 220 170) (eb/ebml-meta-new) c4)
+                      (if (not (fx= r5 0))
+                        (progn (print-err (cat "[FAIL] ebml fuzz suite 5 failed code=" (str r5))) 1)
+                        (bind ((r6 i64) (st6 i64) (c6 i64))
+                              (fuzz-suite6-loop n6 st5 (u8-vec-make 320 0) (eb/ebml-meta-new) c5)
+                          (if (not (fx= r6 0))
+                            (progn (print-err (cat "[FAIL] ebml fuzz suite 6 failed code=" (str r6))) 1)
+                            (bind ((r7 i64) (st7 i64) (c7 i64) (raw-pm i64) (raw-rs i64))
+                                  (fuzz-random-sweep-loop raw-n st6 (u8-vec-make 64 0) (eb/ebml-meta-new) 0 0 c6)
+                              (if (not (fx= r7 0))
+                                (progn (print-err (cat "[FAIL] ebml fuzz raw random sweep failed code=" (str r7))) 1)
+                                (bind ((r8 i64) (_st8 i64) (c8 i64) (pfx-rs i64) (pfx-rc i64) (pfx-ac i64))
+                                      (fuzz-prefix-sweep-loop pfx-n st7 (u8-vec-make 96 0) (eb/ebml-meta-new) 0 0 0 c7)
+                                  (let ((hits (popcount c8)))
+                                    (cond
+                                      ((not (fx= r8 0))
+                                       (progn (print-err (cat "[FAIL] ebml fuzz prefix sweep failed code=" (str r8))) 1))
+                                      ((and chk-cov (not (fx= hits 41)))
+                                       (progn (print-err (cat "[FAIL] ebml fuzz scenario bucket coverage " (str hits) "/41 < 41/41")) 1))
+                                      (else
+                                       (progn
+                                         (print (cat "[PASS] ebml decorrelated fuzzer: " (str structured-iters)
+                                                     " structured + " (str raw-n) " raw + " (str pfx-n)
+                                                     " prefix-seeded iterations (" (str hits)
+                                                     "/41 buckets, 0 violations; reachability: raw_passed_magic="
+                                                     (str raw-pm) " raw_reached_segment=" (str raw-rs)
+                                                     " pfx_passed_magic=" (str pfx-rs)
+                                                     " pfx_reached_segment=" (str pfx-rs)
+                                                     " pfx_reached_cluster=" (str pfx-rc)
+                                                     " pfx_accepted=" (str pfx-ac) ")"))
+                                         0)))))))))))))))))))))
+
+;; ============================================================================
+;; 3. Real Host FFmpeg / FFprobe Bidirectional Interop Gate
+;; ============================================================================
+
+;; Locate executable `name` via PATH, `/usr/local/bin`, `/usr/bin`, or `$HOME/.local/bin`.
+(def- find-host-bin ((name str)) -> str (!fs-ro !exec !try)
+  (let ((w (sh/which name)))
+    (if (and (stringp w) (fx> (len w) 0))
+      w
+      (let* ((home (sh/getenv "HOME"))
+             (p1 (cat "/usr/local/bin/" name))
+             (p2 (cat "/usr/bin/" name))
+             (p3 (if (and (stringp home) (fx> (len home) 0)) (cat home "/.local/bin/" name) "")))
+        (cond
+          ((sh/exec-p p1) p1)
+          ((sh/exec-p p2) p2)
+          ((and (fx> (len p3) 0) (sh/exec-p p3)) p3)
+          (t ""))))))
+
+;; Convert raw byte string `raw` into a `u8-vec`.
+(def- str->u8-loop ((raw str) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (str->u8-loop raw (u8-vec-set out i (byte raw i)) (fx+ i 1) n)))
+
+;; Allocate and populate a `u8-vec` from raw binary string `raw`.
+(def- str->u8 ((raw str)) -> u8-vec
+  (let ((n (len raw))) (str->u8-loop raw (u8-vec-make n 0) 0 n)))
+
+;; Append `v[i..n)` bytes into `!strbuf`.
+(def- u8->str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (u8->str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Convert `u8-vec` slice `[0, n)` into a raw binary `str` for file writing.
+(def- u8->str ((v &u8-vec) (n i64)) -> str
+  (u8->str-loop v 0 n (strbuf-new n)))
+
+;; Build a `u8-vec` from a list of byte values.
+(def- list->u8 ((xs (list i64))) -> u8-vec
+  (w-bytes-loop (u8-vec-make (length xs) 0) 0 xs))
+
+;; Validate a host-generated media file at `path` via `ebml-validate-into` under `flags` and expected `dk`.
+(def- check-ffmpeg-file ((path str) (flags i64) (exp-dk i64) (label str)) -> bool (!io !fs-ro !try)
+  (let* ((raw (sh/read-file-or path ""))
+         (n (len raw)))
+    (if (fx<= n 0)
+      (progn (print-err (cat "[FAIL] ffmpeg interop " label ": missing or empty file " path)) nil)
+      (let* ((buf (str->u8 raw))
+             ((m !i64-vec) (eb/ebml-validate-into buf 0 n flags 4096 16 8 1048576 (eb/ebml-meta-new)))
+             (rc (eb/ebml-meta-rc m)))
+        (if (and (fx= rc 0) (fx= (i64-vec-ref m 1) exp-dk) (fx>= (i64-vec-ref m 6) 1)
+                 (fx>= (i64-vec-ref m 7) 1) (fx>= (i64-vec-ref m 8) 1))
+          t
+          (progn
+            (print-err (cat "[FAIL] ffmpeg interop " label ": ebml-validate-into rc=" (str rc)
+                            " dk=" (str (i64-vec-ref m 1)) " tracks=" (str (i64-vec-ref m 6))
+                            " clusters=" (str (i64-vec-ref m 7)) " blocks=" (str (i64-vec-ref m 8))))
+            nil))))))
+
+;; Run real bidirectional host `ffmpeg`/`ffprobe` interop checks when both binaries are present.
+(def- run-ffmpeg-interop () -> i64 (!io !fs !exec !try)
+  (let ((ffmpeg (find-host-bin "ffmpeg"))
+        (ffprobe (find-host-bin "ffprobe")))
+    (if (or (fx= (len ffmpeg) 0) (fx= (len ffprobe) 0))
+      (progn (print "[SKIP] ebml_checked ffmpeg interop: ffmpeg/ffprobe not found") 0)
+      (sh/with-temp-dir "ebml-ffinterop"
+        (lambda ((dir str))
+          (let* ((f-vp9 (sh/path-join dir "ff_vp9.webm"))
+                 (f-opus (sh/path-join dir "ff_opus.mkv"))
+                 (f-live (sh/path-join dir "ff_live.webm"))
+                 (f-pipe (sh/path-join dir "ff_pipe.mkv"))
+                 (f-dash (sh/path-join dir "ff_dash.webm"))
+                 (f-av1 (sh/path-join dir "ff_av1.webm"))
+                 (a-vp9 (sh/path-join dir "alien_vp9.webm"))
+                 (a-opus (sh/path-join dir "alien_opus.mkv"))
+                 ;; Direction A: FFmpeg -> Alien validator (VP9 WebM, Opus MKV, live unknown-sized WebM)
+                 (g1 (sh/exec-cmd (list ffmpeg "-v" "error" "-f" "lavfi" "-i" "color=c=blue:s=32x24:d=0.04"
+                                        "-frames:v" "1" "-c:v" "libvpx-vp9" "-b:v" "20k" "-f" "webm" f-vp9) ""))
+                 (g2 (sh/exec-cmd (list ffmpeg "-v" "error" "-f" "lavfi" "-i" "sine=frequency=440:sample_rate=48000:duration=0.02"
+                                        "-ac" "2" "-c:a" "libopus" "-b:a" "32k" "-f" "matroska" f-opus) ""))
+                 (g3 (sh/exec-cmd (list ffmpeg "-v" "error" "-f" "lavfi" "-i" "color=c=red:s=32x24:d=0.04"
+                                        "-frames:v" "1" "-c:v" "libvpx-vp9" "-b:v" "20k" "-live" "1" "-f" "webm" f-live) ""))
+                 (g4 (sh/exec-cmd (list ffmpeg "-v" "error" "-fflags" "+noparse+nofillin" "-i" f-opus
+                                        "-c" "copy" "-f" "matroska" "pipe:1") ""))
+                 (pipe-ok (sh/write-atomic f-pipe (at g4 1) 420))
+                 (g5 (sh/exec-cmd (list ffmpeg "-v" "error" "-i" f-vp9 "-c" "copy" "-dash" "1" "-f" "webm" f-dash) ""))
+                 (g6 (sh/exec-cmd (list ffmpeg "-v" "error" "-i" f-vp9 "-frames:v" "1" "-c:v" "libaom-av1"
+                                        "-threads" "1" "-cpu-used" "8" "-f" "webm" f-av1) ""))
+                 ;; Direction B: Alien encoder -> FFprobe + FFmpeg
+                 (vp9-pkt (list->u8 (list 130 73 131 66 0 1 240 1 118 0 56 36 28 24 66 0 0 48
+                                          96 0 0 16 223 255 252 212 205 255 255 255 255 177 76 31 255 255
+                                          255 142 128 0)))
+                 (opus-pkt (list->u8 (list 124 135 252 180 181 99 123 131 245 176 0 41 170 48 34 221
+                                           66 118 45 143 230 201 246 53 6 240 186 49 39 248 23 140
+                                           31 252 144 79 191 128 112 167 71 9 99 73 233 62 145 49
+                                           59 151 168 41 145 206 214 16 221 148 237 194 162 240 142 38
+                                           193 153 136 171 17 158 76 231 142 211 120 147 208 243 70 114
+                                           180 102 14 208)))
+                 (vp9-sz (eb/ebml-encode-webm-single-block-size 1 1 40))
+                 (opus-sz (eb/ebml-encode-webm-single-block-size 2 2 84))
+                 ((enc-vp9 !u8-vec) (eb/ebml-encode-webm-single-block-into (u8-vec-make vp9-sz 0) 0 1 1 vp9-pkt 0 40))
+                 ((enc-opus !u8-vec) (eb/ebml-encode-webm-single-block-into (u8-vec-make opus-sz 0) 0 2 2 opus-pkt 0 84))
+                 (w-vp9 (sh/write-atomic a-vp9 (u8->str enc-vp9 vp9-sz) 420))
+                 (w-opus (sh/write-atomic a-opus (u8->str enc-opus opus-sz) 420))
+                 (p-vp9 (sh/exec-cmd (list ffprobe "-v" "error" "-show_entries" "stream=codec_name,width,height"
+                                           "-show_entries" "packet=size,flags" "-of" "default=noprint_wrappers=1" a-vp9) ""))
+                 (d-vp9 (sh/exec-cmd (list ffmpeg "-v" "error" "-i" a-vp9 "-f" "null" "-") ""))
+                 ;; The demuxer already supplies complete packets. Disable the redundant Opus parser
+                 ;; and its EOF flush, not decoding. Require one frame and exactly 648 stereo samples.
+                 (p-opus (sh/exec-cmd (list ffprobe "-v" "error" "-fflags" "+noparse+nofillin"
+                                            "-show_entries" "frame=nb_samples"
+                                            "-show_entries" "stream=codec_name,channels,sample_rate"
+                                            "-show_entries" "packet=size,flags" "-of" "default=noprint_wrappers=1" a-opus) ""))
+                 (d-opus (sh/exec-cmd (list ffmpeg "-v" "error" "-fflags" "+noparse+nofillin" "-i" a-opus
+                                            "-f" "s16le" "pipe:1") ""))
+                 (pv-out (at p-vp9 1))
+                 (po-out (at p-opus 1))
+                 (ok-gen (and (fx= (at g1 0) 0) (fx= (at g2 0) 0) (fx= (at g3 0) 0) w-vp9 w-opus
+                              (fx= (at g4 0) 0) (fx= (at g5 0) 0) (fx= (at g6 0) 0) pipe-ok
+                              (equal (cat (at g1 2) (at g2 2) (at g3 2) (at g4 2) (at g5 2) (at g6 2)) "")))
+                 (ok-a (and (check-ffmpeg-file f-vp9 29 1 "ff_vp9.webm")
+                            (check-ffmpeg-file f-opus 30 2 "ff_opus.mkv")
+                            (check-ffmpeg-file f-live 25 1 "ff_live.webm")
+                            (check-ffmpeg-file f-pipe 26 2 "ff_pipe.mkv")
+                            (check-ffmpeg-file f-dash 29 1 "ff_dash.webm")
+                            (check-ffmpeg-file f-av1 29 1 "ff_av1.webm")))
+                 (ok-b-vp9 (and (fx= (at p-vp9 0) 0) (fx= (at d-vp9 0) 0)
+                                (equal (at p-vp9 2) "") (equal (at d-vp9 2) "")
+                                (s/contains pv-out "codec_name=vp9")
+                                (s/contains pv-out "width=32")
+                                (s/contains pv-out "height=24")
+                                (s/contains pv-out "size=40")
+                                (s/contains pv-out "flags=K__")))
+                 (ok-b-opus (and (fx= (at p-opus 0) 0) (fx= (at d-opus 0) 0)
+                                 (equal (at p-opus 2) "") (equal (at d-opus 2) "")
+                                 (fx= (len (at d-opus 1)) 2592) (s/contains po-out "nb_samples=648\n")
+                                 (s/contains po-out "codec_name=opus")
+                                 (s/contains po-out "sample_rate=48000")
+                                 (s/contains po-out "channels=2")
+                                 (s/contains po-out "size=84")
+                                 (s/contains po-out "flags=K__"))))
+            (if (and ok-gen ok-a ok-b-vp9 ok-b-opus)
+              (progn
+                (print "[PASS] ebml_checked host ffmpeg/ffprobe bidirectional interop (6 FFmpeg->Alien + 2 Alien->FFprobe/FFmpeg VP9+Opus decode, 648 samples, empty stderr)")
+                0)
+              (progn
+                (print-err (cat "[FAIL] ebml_checked host ffmpeg/ffprobe interop: gen=" (str ok-gen)
+                                " dirA=" (str ok-a) " vp9=" (str ok-b-vp9) " opus=" (str ok-b-opus)
+                                "\n  gen=" (at g1 2) (at g2 2) (at g3 2) (at g4 2) (at g5 2) (at g6 2)
+                                "\n  vp9_probe=" pv-out (at p-vp9 2) (at d-vp9 2)
+                                "\n  opus_probe=" po-out (at p-opus 2) (at d-opus 2)))
+                1))))))))
+
+;; ============================================================================
+;; 4. 100 Real-Production Mutants Spanning ALL 33 Public Theorems
+;; ============================================================================
+
+;; Mutant catalog group 1 (E01..E25): bounds, flags, meta, VINT tables (incl. widths 5..7), uint/TrackUID, magic, IDs.
+(def- ebml-mutants-g1 () -> (list (list str))
+  (list
+    (list "E01_bounds_lt_end" "ebml_checked.aln" "ebml_bounds_span_and_arith_universal"
+          "(and (>= n 0) (>= pos 0) (<= pos end) (<= end n))"
+          "(and (>= n 0) (>= pos 0) (<= pos end) (< end n))")
+    (list "E02_span_lt_rem" "ebml_checked.aln" "ebml_bounds_span_and_arith_universal"
+          "(and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos)))"
+          "(and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (< k (- n pos)))")
+    (list "E03_mod_pos_plus1" "ebml_checked.aln" "ebml_bounds_span_and_arith_universal"
+          "(if (<= den 0) 0 (mod num den))"
+          "(if (<= den 0) 0 (+ (mod num den) 1))")
+    (list "E04_div_pos_plus1" "ebml_checked.aln" "ebml_bounds_span_and_arith_universal"
+          "(if (<= den 0) 0 (/ num den))"
+          "(if (<= den 0) 0 (+ (/ num den) 1))")
+    (list "E05_flags_allow_32" "ebml_checked.aln" "ebml_flags_and_meta_hygiene_universal"
+          "(and (>= flags 0) (<= flags 31))"
+          "(and (>= flags 0) (<= flags 32))")
+    (list "E06_meta_new_init0" "ebml_checked.aln" "ebml_flags_and_meta_hygiene_universal"
+          "(i64-vec-make 10 -1)" "(i64-vec-make 10 0)")
+    (list "E07_meta_rc_short_0" "ebml_checked.aln" "ebml_flags_and_meta_hygiene_universal"
+          "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
+          "(if (< (i64-vec-len meta) 10) 0 (get-i64 meta 0))")
+    (list "E08_meta_fail_slot1_0" "ebml_checked.aln" "ebml_flags_and_meta_hygiene_universal"
+          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
+          "(meta-write meta err 0 -1 -1 -1 -1 -1 -1 -1 -1)")
+    (list "E09_vint_width_129" "ebml_checked.aln" "ebml_vint_tables_and_width_universal"
+          "((>= b0 128) 1)" "((>= b0 129) 1)")
+    (list "E10_vint_id_min_forbid_80" "ebml_checked.aln" "ebml_vint_tables_and_width_universal"
+          "(case w (1 0) (2 127) (3 16383) (4 2097151) (else 0))"
+          "(case w (1 1) (2 127) (3 16383) (4 2097151) (else 0))")
+    (list "E11_X2_band3" "ebml_checked.aln" "ebml_segment_masks_universal"
+          "(nl2 (get-i64 m2 7))" "(nl2 0)")
+    (list "E12_OOC1_read_be_w6" "ebml_checked.aln" "ebml_read_be_and_uint_universal"
+          "(6 (+ (* (+ (* (read-be4 buf p acc) 256) (get-u8 buf (+ p 4))) 256) (get-u8 buf (+ p 5))))"
+          "(6 (+ (* (+ (* (read-be4 buf p acc) 256) (get-u8 buf (+ p 4))) 256) (get-u8 buf (+ p 4))))")
+    (list "E13_OOC1_read_be_w2" "ebml_checked.aln" "ebml_read_be_and_uint_universal"
+          "(2 (+ (* (+ (* acc 256) (get-u8 buf p)) 256) (get-u8 buf (+ p 1))))"
+          "(2 (+ (* (+ (* acc 256) (get-u8 buf p)) 256) (get-u8 buf p)))")
+    (list "E14_vint_signed_bias_w1" "ebml_checked.aln" "ebml_vint_tables_and_width_universal"
+          "(1 63) (2 8191)" "(1 62) (2 8191)")
+    (list "E15_R5_nl0" "ebml_checked.aln" "ebml_segment_masks_universal"
+          "(nl0 (get-i64 m2 4))" "(nl0 0)")
+    (list "E16_read_uint_def_zero" "ebml_checked.aln" "ebml_read_be_and_uint_universal"
+          "(if (= slen 0) def-val (read-ebml-uint buf pos slen))"
+          "(if (= slen 0) 0 (read-ebml-uint buf pos slen))")
+    (list "E17_bytes_nonzero_8b_drop_hi" "ebml_checked.aln" "ebml_read_be_and_uint_universal"
+          "(8 (or (not (= (read-be4 buf pos 0) 0)) (not (= (read-be4 buf (+ pos 4) 0) 0))))"
+          "(8 (not (= (read-be4 buf (+ pos 4) 0) 0)))")
+    (list "E18_R5_overflow" "ebml_checked.aln" "ebml_track_number_policy_universal"
+          "((and (= id 215) (= sz 8) (< v 0)) -9)" "((and (= id 215) (= sz 8) (< v 0)) -7)")
+    (list "E19_magic_min_5" "ebml_checked.aln" "ebml_has_magic_iff_universal"
+          "(>= (- end pos) 4)" "(>= (- end pos) 5)")
+    (list "E20_R5_nd1" "ebml_checked.aln" "ebml_segment_masks_universal"
+          "(nd1 (get-i64 m2 2))" "(nd1 0)")
+    (list "E21_R5_tracks_second" "ebml_checked.aln" "ebml_tracks_resume_universal"
+          "(get-i64 m2 1) (get-i64 m2 2) (get-i64 m2 3)" "(get-i64 m2 1) 0 (get-i64 m2 3)")
+    (list "E22_R5_cluster_resume" "ebml_checked.aln" "ebml_unknown_cluster_resume_universal"
+          "(cn (if unk (get-i64 m2 5) nxt))" "(cn nxt)")
+    (list "E23_vint_id_allow_w5" "ebml_checked.aln" "ebml_read_vint_id_at_universal"
+          "((or (<= w 0) (> w 4)) -3)" "((or (<= w 0) (> w 5)) -3)")
+    (list "E24_vint_id_trunc_neg3" "ebml_checked.aln" "ebml_read_vint_id_at_universal"
+          "((< (- end pos) w) -2)" "((< (- end pos) w) -3)")
+    (list "E25_vint_id_allow_noncanon" "ebml_checked.aln" "ebml_read_vint_id_at_universal"
+          "(if (or (< data (vint-id-min w)) (>= data (vint-all1 w))) -3 (+ (* raw 8) w))"
+          "(if (>= data (vint-all1 w)) -3 (+ (* raw 8) w))")))
+
+;; Mutant catalog group 2 (E26..E50): ID/size VINTs, NUL-terminated DocType, Header scanner, Xiph & EBML lacing.
+(def- ebml-mutants-g2 () -> (list (list str))
+  (list
+    (list "E26_vint_id_allow_all1" "ebml_checked.aln" "ebml_read_vint_id_at_universal"
+          "(if (or (< data (vint-id-min w)) (>= data (vint-all1 w))) -3 (+ (* raw 8) w))"
+          "(if (< data (vint-id-min w)) -3 (+ (* raw 8) w))")
+    (list "E27_vint_id_pack_w_plus1" "ebml_checked.aln" "ebml_read_vint_id_at_universal"
+          "(if (or (< data (vint-id-min w)) (>= data (vint-all1 w))) -3 (+ (* raw 8) w))"
+          "(if (or (< data (vint-id-min w)) (>= data (vint-all1 w))) -3 (+ (* raw 8) (+ w 1)))")
+    (list "E28_vint_size_msl_lt2" "ebml_checked.aln" "ebml_read_vint_size_at_universal"
+          "(>= pos end) (< max-size-len 1) (> max-size-len 8))"
+          "(>= pos end) (< max-size-len 2) (> max-size-len 8))")
+    (list "E29_vint_size_msl_gt7" "ebml_checked.aln" "ebml_read_vint_size_at_universal"
+          "(>= pos end) (< max-size-len 1) (> max-size-len 8))"
+          "(>= pos end) (< max-size-len 1) (> max-size-len 7))")
+    (list "E30_vint_size_all1_normal" "ebml_checked.aln" "ebml_read_vint_size_at_universal"
+          "(if (= val (vint-all1 w)) (- -100 w) (+ (* val 16) w))"
+          "(+ (* val 16) w)")
+    (list "E31_R4_te_tts_width" "ebml_checked.aln" "ebml_track_entry_scanner_universal"
+          "(2306383 (and (not (= sz 0)) (not (= sz 4)) (not (= sz 8))))"
+          "(2306383 (and (not (= sz 0)) (not (= sz 4)) (not (= sz 8)) (not (= sz 5))))")
+    (list "E32_R4_bg_refblock_gt8" "ebml_checked.aln" "ebml_blockgroup_scanner_universal"
+          "((and (or (= id 155) (= id 251)) (> sz 8)) (meta-fail m1 -11))"
+          "((and (= id 155) (> sz 8)) (meta-fail m1 -11))")
+    (list "E33_ascii_reject_nul" "ebml_checked.aln" "ebml_doctype_and_ascii_printable_universal"
+          "((= c 0) i)" "((= c 0) -1)")
+    (list "E34_ascii_reject_tilde" "ebml_checked.aln" "ebml_doctype_and_ascii_printable_universal"
+          "((or (< c 32) (> c 126)) -1)" "((or (< c 32) (> c 125)) -1)")
+    (list "E35_doctype_allow_empty" "ebml_checked.aln" "ebml_doctype_and_ascii_printable_universal"
+          "((<= llen 0) -6)" "((< llen 0) -6)")
+    (list "E36_doctype_webm_as_other" "ebml_checked.aln" "ebml_doctype_and_ascii_printable_universal"
+          "((and (= llen 4) (= (read-be buf pos 4 0) 2003133037)) 1)"
+          "((and (= llen 4) (= (read-be buf pos 4 0) 2003133037)) 3)")
+    (list "E37_hdr_bit_doctype_0" "ebml_checked.aln" "ebml_header_child_predicates_universal"
+          "(17026 16)" "(17026 0)")
+    (list "E38_R5_group_tracks" "ebml_checked.aln" "ebml_opaque_resume_universal"
+          "tracks-seen d0 d1 d2 l0 l1 l2\n                                                 block-cnt m1"
+          "nil d0 d1 d2 l0 l1 l2\n                                                 block-cnt m1")
+    (list "E39_hdr_max_id_ne3" "ebml_checked.aln" "ebml_header_child_predicates_universal"
+          "(17138 (not (= v 4)))" "(17138 (not (= v 3)))")
+    (list "E40_R5_cluster_tracks" "ebml_checked.aln" "ebml_opaque_resume_universal"
+          "unk-size seen-ts tracks-seen d0 d1 d2 l0 l1 l2\n                                                   m1"
+          "unk-size seen-ts nil d0 d1 d2 l0 l1 l2\n                                                   m1")
+    (list "E41_hdr_child_overrun" "ebml_checked.aln" "ebml_scan_header_loop_universal"
+          "(if (> sz (- hend dp))\n                    (meta-fail meta -6)"
+          "(if nil\n                    (meta-fail meta -6)")
+    (list "E42_hdr_child_unk_neg4" "ebml_checked.aln" "ebml_scan_header_loop_universal"
+          "((< szr -100) (meta-fail meta -5))\n               ((< szr 0) (meta-fail meta -4))\n               (t\n                (let ((dp (+ sp (fxand szr 15)))\n                      (sz (div-pos szr 16)))\n                  (if (> sz (- hend dp))"
+          "((< szr -100) (meta-fail meta -4))\n               ((< szr 0) (meta-fail meta -4))\n               (t\n                (let ((dp (+ sp (fxand szr 15)))\n                      (sz (div-pos szr 16)))\n                  (if (> sz (- hend dp))")
+    (list "E43_hdr_ok_no_msl" "ebml_checked.aln" "ebml_scan_header_loop_universal"
+          "(meta-write meta 0 dt-kind erv dtrv msl hend 0 0 0 ec)"
+          "(put-i64 (put-i64 meta 0 0) 1 dt-kind)")
+    (list "E44_N11_cl_bg_no_cont" "ebml_checked.aln" "ebml_cluster_scanner_universal"
+          "(if (< (get-i64 m2 0) 0) m2\n                                  (scan-cluster-loop buf nxt cl-end msl max-elems max-depth max-block-bytes\n                                                     unk-size seen-ts tracks-seen d0 d1 d2 l0 l1 l2\n                                                     m2 (- rem 1)))"
+          "m2")
+    (list "E45_xiph_255_dec_left" "ebml_checked.aln" "ebml_xiph_lacing_universal"
+          "(scan-xiph-lacing buf (+ cur 1) bend (if (= b 255) left (- left 1))"
+          "(scan-xiph-lacing buf (+ cur 1) bend (- left 1)")
+    (list "E46_N06_cl_crc32_ne4" "ebml_checked.aln" "ebml_cluster_scanner_universal"
+          "((and (= id 191) (not (= sz 4))) (meta-fail m1 -11))\n                             ((late-crc? id cur cl-end rem)"
+          "((and (= id 191) (not (= sz 5))) (meta-fail m1 -11))\n                             ((late-crc? id cur cl-end rem)")
+    (list "E47_xiph_byte_ge" "ebml_checked.aln" "ebml_xiph_lacing_universal"
+          "(if (> b (- (- bend (+ cur 1)) sum)) -8"
+          "(if (>= b (- (- bend (+ cur 1)) sum)) -8")
+    (list "E48_M2_ebml_first_no_raw" "ebml_checked.aln" "ebml_ebml_lacing_universal"
+          "(let ((szr (read-vint-raw-packed buf cur bend)))"
+          "(let ((szr (read-size-packed buf cur bend 8)))")
+    (list "E49_ebml_lace_cum_ge" "ebml_checked.aln" "ebml_ebml_lacing_universal"
+          "(if (> fsize (- (- bend nxt) sum)) -8\n               (scan-ebml-lacing"
+          "(if (>= fsize (- (- bend nxt) sum)) -8\n               (scan-ebml-lacing")
+    (list "E50_ebml_lace_bias_plus1" "ebml_checked.aln" "ebml_ebml_lacing_universal"
+          "(fsize (if first val (+ prev (- val (vint-signed-bias w)))))"
+          "(fsize (if first val (+ prev (- val (+ (vint-signed-bias w) 1)))))")))
+
+;; Mutant catalog group 3 (E51..E75): Block/TrackRef/FlagLacing, Info, TrackEntry dup/UID, Tracks, BlockGroup, Cluster, Segment.
+(def- ebml-mutants-g3 () -> (list (list str))
+  (list
+    (list "E51_N04_cl_max_elems" "ebml_checked.aln" "ebml_cluster_scanner_universal"
+          "((or (< max-depth 3) (>= (get-i64 meta 9) max-elems)) (meta-fail meta -9))\n               (t\n                (let ((szr (read-size-packed buf sp cl-end msl)))"
+          "((or (< max-depth 3) (> (get-i64 meta 9) max-elems)) (meta-fail meta -9))\n               (t\n                (let ((szr (read-size-packed buf sp cl-end msl)))")
+    (list "E52_M4_block_track_always_ok" "ebml_checked.aln" "ebml_validate_block_payload_universal"
+          "((not (block-track-ok? tracks-seen d0 d1 d2 l0 l1 l2 tn lace)) -8)"
+          "(nil -8)")
+    (list "E53_M4_block_ignore_flag_lacing" "ebml_checked.aln" "ebml_validate_block_payload_universal"
+          "(or (= lace 0) (= (fxand l0 bit) 0))"
+          "t")
+    (list "E54_block_res_flags_112" "ebml_checked.aln" "ebml_validate_block_payload_universal"
+          "(res-mask (if is-simple 112 241))"
+          "(res-mask 112)")
+    (list "E55_allow_single_frame_lace" "ebml_checked.aln" "ebml_validate_block_payload_universal"
+          "((= (get-u8 buf he) 0) -8)"
+          "((= (get-u8 buf he) -1) -8)")
+    (list "E56_info_child_overrun" "ebml_checked.aln" "ebml_info_scanner_universal"
+          "((> sz (- iend dp)) (meta-fail meta -11))"
+          "(nil (meta-fail meta -11))")
+    (list "E57_info_allow_dup_ts" "ebml_checked.aln" "ebml_info_scanner_universal"
+          "((or (and (= id 2807729) seen-ts) (info-child-bad? buf id dp sz)) (meta-fail meta -7))"
+          "((info-child-bad? buf id dp sz) (meta-fail meta -7))")
+    (list "E58_info_allow_ts0" "ebml_checked.aln" "ebml_info_scanner_universal"
+          "(2807729 (and (not (= sz 0)) (not (bytes-any-nonzero? buf dp sz))))"
+          "(2807729 nil)")
+    (list "E59_M3_te_allow_dup_type" "ebml_checked.aln" "ebml_track_entry_scanner_universal"
+          "(131 (or (flag-set? seen 2) (= sz 0) (< v 1) (> v 254)))"
+          "(131 (or (= sz 0) (< v 1) (> v 254)))")
+    (list "E60_M3_te_allow_dup_codec" "ebml_checked.aln" "ebml_track_entry_scanner_universal"
+          "(134 (or (flag-set? seen 4) (<= v 0)))"
+          "(134 (<= v 0))")
+    (list "E61_M3_te_allow_dup_uid" "ebml_checked.aln" "ebml_track_entry_scanner_universal"
+          "(29637 (or (flag-set? seen 8) (= v 0)))"
+          "(29637 (= v 0))")
+    (list "E62_M4_te_allow_dup_dd" "ebml_checked.aln" "ebml_track_entry_scanner_universal"
+          "(2352003 (or (flag-set? seen 32) (= v 0)))"
+          "(2352003 (= v 0))")
+    (list "E63_tracks_child_overrun" "ebml_checked.aln" "ebml_tracks_scanner_universal"
+          "(if (> sz (- tend dp))\n                    (meta-fail meta -11)\n                    (let* ((nxt"
+          "(if nil\n                    (meta-fail meta -11)\n                    (let* ((nxt")
+    (list "E64_tracks_max_gt" "ebml_checked.aln" "ebml_tracks_scanner_universal"
+          "(if (or (>= (get-i64 m1 6) max-tracks) (< sz 0))"
+          "(if (or (> (get-i64 m1 6) max-tracks) (< sz 0))")
+    (list "E65_N08_cl_max_depth" "ebml_checked.aln" "ebml_cluster_scanner_universal"
+          "((or (< max-depth 3) (>= (get-i64 meta 9) max-elems)) (meta-fail meta -9))\n               (t\n                (let ((szr (read-size-packed buf sp cl-end msl)))"
+          "((or (< max-depth 2) (>= (get-i64 meta 9) max-elems)) (meta-fail meta -9))\n               (t\n                (let ((szr (read-size-packed buf sp cl-end msl)))")
+    (list "E66_bg_skip_block_val" "ebml_checked.aln" "ebml_blockgroup_scanner_universal"
+          "(let ((br (validate-block-payload buf dp nxt max-block-bytes nil\n                                                             tracks-seen d0 d1 d2 l0 l1 l2)))"
+          "(let ((br 0))")
+    (list "E67_bg_allow_empty" "ebml_checked.aln" "ebml_blockgroup_scanner_universal"
+          "((>= cur bg-end) (if (= block-cnt 1) meta (meta-fail meta -8)))"
+          "((>= cur bg-end) meta)")
+    (list "E68_bg_allow_dup_block" "ebml_checked.aln" "ebml_blockgroup_scanner_universal"
+          "(if (>= block-cnt 1)\n                           (meta-fail m1 -8)"
+          "(if nil\n                           (meta-fail m1 -8)")
+    (list "E69_cl_skip_sb_val" "ebml_checked.aln" "ebml_cluster_scanner_universal"
+          "(let ((br (validate-block-payload buf dp nxt max-block-bytes t\n                                                                tracks-seen d0 d1 d2 l0 l1 l2)))"
+          "(let ((br 0))")
+    (list "E70_H3_cl_no_top_level_stop" "ebml_checked.aln" "ebml_cluster_scanner_universal"
+          "((and unk-size (or (seg-level-id? id) (top-level-id? id)))"
+          "((and unk-size (seg-level-id? id))")
+    (list "E71_H3_top_level_id_no_ebml" "ebml_checked.aln" "ebml_cluster_scanner_universal"
+          "(or (= id 440786851) (= id 408125543))"
+          "(= id 408125543)")
+    (list "E72_H3_seg_no_unk_stop" "ebml_checked.aln" "ebml_segment_scanner_universal"
+          "((and seg-unk (top-level-id? id)) (finish-segment meta flags seen-seg sdata cur total-end))"
+          "(nil (finish-segment meta flags seen-seg sdata cur total-end))")
+    (list "E73_seg_unk_non_cluster" "ebml_checked.aln" "ebml_segment_scanner_universal"
+          "((and (< szr -100) (or (not (= id 524531317)) (flag-set? flags 4))) (meta-fail meta -5))"
+          "((and (< szr -100) (flag-set? flags 4)) (meta-fail meta -5))")
+    (list "E74_seg_allow_dup_info" "ebml_checked.aln" "ebml_segment_scanner_universal"
+          "((or (and (= id 357149030) (flag-set? seen-seg 1))\n                         (and (= id 374648427) (flag-set? seen-seg 2))) (meta-fail meta -7))"
+          "((and (= id 374648427) (flag-set? seen-seg 2)) (meta-fail meta -7))")
+    (list "E75_seg_child_overrun" "ebml_checked.aln" "ebml_segment_scanner_universal"
+          "(if (and (not unk) (> sz (- seg-end dp)))\n                         (meta-fail meta -11)"
+          "(if nil\n                         (meta-fail meta -11)")))
+
+;; Mutant catalog group 4 (E76..E100): validate-into guards, VINT size widths 5..8, encoder VP9/Opus, err-msg, witnesses.
+(def- ebml-mutants-g4 () -> (list (list str))
+  (list
+    (list "E76_val_short_meta_keep" "ebml_checked.aln" "ebml_validate_into_guards_and_policy_universal"
+          "((< (i64-vec-len meta) 10) (clear-short-meta meta))"
+          "((< (i64-vec-len meta) 10) meta)")
+    (list "E77_val_allow_mbb0" "ebml_checked.aln" "ebml_validate_into_guards_and_policy_universal"
+          "(<= max-elements 0) (<= max-tracks 0) (<= max-depth 0) (<= max-block-bytes 0))"
+          "(<= max-elements 0) (<= max-tracks 0) (<= max-depth 0) (< max-block-bytes 0))")
+    (list "E78_R5_cluster_ts" "ebml_checked.aln" "ebml_opaque_resume_universal"
+          "unk-size seen-ts tracks-seen d0 d1 d2 l0 l1 l2\n                                                   m1"
+          "unk-size nil tracks-seen d0 d1 d2 l0 l1 l2\n                                                   m1")
+    (list "E79_R5_segment_id" "ebml_checked.aln" "ebml_segment_errors_universal"
+          "(if (< sidr 0) (meta-fail m1 sidr)" "(if (< sidr 0) (meta-fail m1 -7)")
+    (list "E80_R5_segment_size" "ebml_checked.aln" "ebml_segment_errors_universal"
+          "((= ssr -4) (meta-fail m1 -4))" "((= ssr -4) (meta-fail m1 -7))")
+    (list "E81_vint_len_w5" "ebml_checked.aln" "ebml_vint_size_len_and_write_vint_universal"
+          "((<= val 34359738366) 5)" "((<= val 34359738367) 5)")
+    (list "E82_N02_tracks_decl_or" "ebml_checked.aln" "ebml_tracks_scanner_universal"
+          "(put-tracks-masks (inc-i64 m2 6) (fxor d0 bit) d1 d2"
+          "(put-tracks-masks (inc-i64 m2 6) bit d1 d2")
+    (list "E83_N03_tracks_loff_or" "ebml_checked.aln" "ebml_tracks_scanner_universal"
+          "(if (= loff 1) (fxor l0 bit) l0) l1 l2))))"
+          "(if (= loff 1) bit l0) l1 l2))))")
+    (list "E84_vint_write_no_preflight" "ebml_checked.aln" "ebml_vint_size_len_and_write_vint_universal"
+          "(if (or (<= w 0) (not (check-span (u8-vec-len dst) wp w))) dst"
+          "(if (<= w 0) dst")
+    (list "E85_F5_tracks_gt150_neg9" "ebml_checked.aln" "ebml_tracks_scanner_universal"
+          "((> tn 150) (meta-fail m2 -9))"
+          "((> tn 151) (meta-fail m2 -9))")
+    (list "E86_enc_check_ge_dst" "ebml_checked.aln" "ebml_encode_webm_single_block_size_check_and_untouched_universal"
+          "((> need (- dst-len wp)) -12)" "((>= need (- dst-len wp)) -12)")
+    (list "E87_OOC5_tracks_dup_band2" "ebml_checked.aln" "ebml_tracks_scanner_universal"
+          "(if (not (= (fxand d1 bit) 0))\n                      (meta-fail m2 -7)"
+          "(if nil\n                      (meta-fail m2 -7)")
+    (list "E88_enc_err_clobber" "ebml_checked.aln" "ebml_encode_webm_single_block_size_check_and_untouched_universal"
+          "(u8-vec-len pay) pay-off pay-len) 0)\n      dst"
+          "(u8-vec-len pay) pay-off pay-len) 0)\n      (put-u8 dst 0 0)")
+    (list "E89_enc_pay_off_shift" "ebml_checked.aln" "ebml_encode_webm_single_block_payload_and_canary_universal"
+          "(copy-u8-loop (put-be32 d3 bhp 2164260992) (+ bhp 4) pay pay-off 0 pay-len prem)"
+          "(copy-u8-loop (put-be32 d3 bhp 2164260992) (+ bhp 4) pay (+ pay-off 1) 0 pay-len prem)")
+    (list "E90_R4_te_req_trackuid" "ebml_checked.aln" "ebml_track_entry_scanner_universal"
+          "(if (or (<= tn 0) (not (flag-set? seen 2)) (not (flag-set? seen 4)) (not (flag-set? seen 8)))"
+          "(if (or (<= tn 0) (not (flag-set? seen 2)) (not (flag-set? seen 4)))")
+    (list "E91_enc_clobber_canary0" "ebml_checked.aln" "ebml_encode_webm_single_block_payload_and_canary_universal"
+          "(copy-u8-loop (put-be32 d3 bhp 2164260992) (+ bhp 4) pay pay-off 0 pay-len prem)"
+          "(put-u8 (copy-u8-loop (put-be32 d3 bhp 2164260992) (+ bhp 4) pay pay-off 0 pay-len prem) 0 0)")
+    (list "E92_err_msg_0_eq_neg1" "ebml_checked.aln" "ebml_err_msg_and_wrappers_universal"
+          "(0 \"ok\")" "(0 \"invalid policy flags, caps, bounds, or short metadata\")")
+    (list "E93_R4_seg_flag8_req_info" "ebml_checked.aln" "ebml_segment_scanner_universal"
+          "(or (not (flag-set? seen-seg 1)) (= (get-i64 meta 6) 0))"
+          "(= (get-i64 meta 6) 0)")
+    (list "E94_valid_ge_neg1" "ebml_checked.aln" "ebml_err_msg_and_wrappers_universal"
+          "(= (ebml-validate buf pos end flags max-elements max-tracks max-depth max-block-bytes) 0)"
+          "(>= (ebml-validate buf pos end flags max-elements max-tracks max-depth max-block-bytes) -1)")
+    (list "E95_H1_enc_vp9_size_33" "ebml_checked.aln" "witness_ebml_encode_roundtrip_webm_and_matroska"
+          "(tracks-total (if (= codec-kind 1) 32 75))\n             (sb-body (+ 4 pay-len))\n             (cl-body"
+          "(tracks-total (if (= codec-kind 1) 33 75))\n             (sb-body (+ 4 pay-len))\n             (cl-body")
+    (list "E96_R4_cl_req_timestamp" "ebml_checked.aln" "ebml_cluster_scanner_universal"
+          "((>= cur cl-end) (if seen-ts (put-i64 meta 5 cur) (meta-fail meta -11)))"
+          "((>= cur cl-end) (put-i64 meta 5 cur))")
+    (list "E97_sb_reject_xiph" "ebml_checked.aln" "witness_ebml_lacing_modes_and_blockgroup"
+          "((= lace 1)\n                          (scan-xiph-lacing buf (+ he 1) bend (get-u8 buf he) 0 (- bend (+ he 1))))"
+          "((= lace 1) -8)")
+    (list "E98_M2_sb_no_raw_tn" "ebml_checked.aln" "witness_ebml_lacing_modes_and_blockgroup"
+          "(let ((tnr (read-vint-raw-packed buf bstart bend)))"
+          "(let ((tnr (read-size-packed buf bstart bend 8)))")
+    (list "E99_val_hdr_unk_neg4" "ebml_checked.aln" "witness_ebml_anti_cve_error_codes"
+          "((< hsr -100) (meta-fail meta -5))\n           ((< hsr 0) (meta-fail meta -4))"
+          "((< hsr -100) (meta-fail meta -4))\n           ((< hsr 0) (meta-fail meta -4))")
+    (list "E100_cluster_ts_neg7" "ebml_checked.aln" "witness_ebml_anti_cve_error_codes"
+          "(if (or seen-ts (> sz 8))\n                                (meta-fail m1 -11)"
+          "(if (or seen-ts (> sz 8))\n                                (meta-fail m1 -7)")))
+
+;; Return the full 100-mutant catalog across `lib/ebml_checked.aln`.
+(def- ebml-mutants () -> (list (list str))
+  (append (ebml-mutants-g1)
+          (append (ebml-mutants-g2)
+                  (append (ebml-mutants-g3) (ebml-mutants-g4)))))
+
+;; Return the pinned expected mutant catalog size (100).
+(def- expected-mutant-count () -> i64 100)
+
+;; Return the pinned expected public proof theorem count (33).
+(def- expected-theorem-count () -> i64 33)
+
+;; Check for duplicate mutant IDs in O(M) via `(map str bool)`.
+(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let ((id (car (car ms))))
+      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
+
+;; Check for duplicate `(file, needle, repl)` edit pairs in O(M) via `(map str bool)`.
+(def- find-dup-edit ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let* ((m (car ms))
+           (key (cat (nth 1 m) (cat "\n<<<\n" (cat (nth 3 m) (cat "\n>>>\n" (nth 4 m)))))))
+      (if (not (null (get seen key))) (car m) (find-dup-edit (cdr ms) (put seen key t))))))
+
+;; Count unique targeted public theorems across `ms` in O(M) via `(map str bool)`.
+(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
+  (if (null ms)
+    n
+    (let ((thm (nth 2 (car ms))))
+      (if (not (null (get seen thm)))
+        (count-unique-targets (cdr ms) seen n)
+        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
+
+;; Return the first target theorem missing from the public theorem index, or `""` if all exist.
+(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
+  (if (null ms)
+    ""
+    (let ((thm (nth 2 (car ms))))
+      (if (fx< (car (find-thm-span thm-idx thm)) 0)
+        thm
+        (find-missing-target (cdr ms) thm-idx)))))
+
+;; Return the first mutant ID whose edit needle fails to match uniquely in `src`, or `""` if all match.
+(def- find-bad-needle ((ms (list (list str))) (src str)) -> str
+  (if (null ms)
+    ""
+    (let* ((m (car ms))
+           (needle (nth 3 m))
+           (repl (nth 4 m)))
+      (bind ((ok bool) (_out str)) (replace-unique src needle repl)
+        (if ok (find-bad-needle (cdr ms) src) (car m))))))
+
+;; Validate mutant catalog cardinality, uniqueness, public theorem coverage, and unique edit needles.
+(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))
+                               (src str)) -> bool !io
+  (let ((cnt (length ms))
+        (exp (expected-mutant-count))
+        (ut (count-unique-targets ms (make-map) 0))
+        (exp-t (expected-theorem-count))
+        (dup (find-dup-id ms (make-map)))
+        (dup-e (find-dup-edit ms (make-map)))
+        (miss (find-missing-target ms thm-idx))
+        (bad-n (find-bad-needle ms src)))
+    (cond
+      ((not (fx= cnt exp))
+       (progn (print-err (cat "[FAIL] ebml mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
+      ((not (fx= ut exp-t))
+       (progn (print-err (cat "[FAIL] ebml mutants: expected " (str exp-t) " unique public theorems, found " (str ut))) nil))
+      ((fx> (len dup) 0)
+       (progn (print-err (cat "[FAIL] ebml mutants: duplicate mutant id " dup)) nil))
+      ((fx> (len dup-e) 0)
+       (progn (print-err (cat "[FAIL] ebml mutants: duplicate mutant edit on " dup-e)) nil))
+      ((fx> (len miss) 0)
+       (progn (print-err (cat "[FAIL] ebml mutants: target theorem not public in proof file: " miss)) nil))
+      ((fx> (len bad-n) 0)
+       (progn (print-err (cat "[FAIL] ebml mutants: needle not unique in lib/ebml_checked.aln: " bad-n)) nil))
+      (t t))))
+
+;; ============================================================================
+;; 5. Batched Streaming Parallel Lean 4.36.0 Mutation Runner & CLI
+;; ============================================================================
+
+;; Parse `--lean <path>` CLI argument or fall back to `sh/find-lean`.
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+;; Clamp parallel job count to `1..32`.
+(def- clamp-jobs ((j i64)) -> i64
+  (cond ((fx< j 1) 1) ((fx> j 32) 32) (t j)))
+
+;; Parse `--jobs <N>` CLI argument or `EBML_MUTANT_JOBS` env var (default 16).
+(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
+  (cond
+    ((null args)
+     (let ((ev (sh/getenv "EBML_MUTANT_JOBS")))
+       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 16)))
+    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
+    (else (parse-jobs-arg (cdr args)))))
+
+;; Parse `--fuzz-iters <N>` CLI argument (default 500,000 structured iterations).
+(def- parse-fuzz-iters-arg ((args (list str))) -> i64
+  (cond
+    ((null args) 500000)
+    ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
+     (let ((n (int (cadr args)))) (if (fx< n 6) 6 n)))
+    (else (parse-fuzz-iters-arg (cdr args)))))
+
+;; Return true iff `flag` appears in CLI `args`.
+(def- has-flag? ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag? (cdr args) flag))))
+
+;; Precompile shared `.olean` files once and verify unmutated `EbmlCheckedProof.lean` compiles cleanly.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((lp (cat "LEAN_PATH=" base-dir))
+         (r0 (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean")
+                                "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "AlienTypedPrelude.olean")
+                                  "bench/verify/AlienTypedPrelude.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "EbmlCheckedExtracted.olean")
+                                  "bench/verify/ebml_checked/EbmlCheckedExtracted.lean") "")
+               r1))
+         (r3 (if (fx= (at r2 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true" proof-file) "")
+               r2)))
+    (if (fx= (at r3 0) 0)
+      (progn (print "[PASS] positive control: unmutated EbmlCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r3 1) (at r3 2))) nil))))
+
+;; Prepare one mutant scratch workspace by copying `lib/ebml_checked.aln` and applying its unique edit.
+(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
+  (let* ((label (car m))
+         (lib-file (nth 1 m))
+         (needle (nth 3 m))
+         (repl (nth 4 m))
+         (mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean")))
+    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "ebml_checked.aln") mlib)))
+      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
+      (let* ((target (sh/path-join mlib lib-file))
+             (orig (sh/read-file-or target "")))
+        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+          (if (and matched (sh/write-atomic target mutated 420))
+            t
+            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
+
+;; Prepare scratch workspaces for all mutants in `ms`, returning failure count.
+(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+  (if (null ms)
+    0
+    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+
+;; Build `sh/run-parallel` job specs for macro expansion, extraction, extract compile, or proof check.
+(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
+                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms)
+    nil
+    (let* ((m (car ms))
+           (label (car m))
+           (mdir (sh/path-join dir label))
+           (mlib (sh/path-join mdir "lib"))
+           (moln (sh/path-join mdir "olean"))
+           (entry (sh/path-join mlib "ebml_checked.aln"))
+           (expanded (sh/path-join mdir "EbmlCheckedExtracted.expanded.aln"))
+           (ext-lean (sh/path-join mdir "EbmlCheckedExtracted.lean"))
+           (ext-oln (sh/path-join moln "EbmlCheckedExtracted.olean"))
+           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
+           (spec (cond
+                   ((fx= phase 0)
+                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
+                   ((fx= phase 1)
+                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "EbmlCheckedExtracted"
+                                     "--typed" "--import-prelude" "--out" ext-lean) nil nil 120))
+                   ((fx= phase 2)
+                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 420))
+                   (else
+                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 420)))))
+      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+
+;; Verify every parallel job result exited with rc == 0.
+(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (null rs)
+    0
+    (let ((r (car rs)))
+      (if (fx= (at r 1) 0)
+        (check-all-rc0-loop phase-name (cdr rs))
+        (progn
+          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
+                          (at r 2) (at r 3)))
+          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
+
+;; Assert parallel phase result count matches `expected-n` and every job returned rc == 0.
+(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) expected-n))
+    (progn
+      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
+      1)
+    (check-all-rc0-loop phase-name rs)))
+
+;; Verify every mutant failed substantively inside its pinned public theorem (rejecting timeouts and sorryAx-only).
+(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (or (null ms) (null rs))
+    0
+    (let* ((m (car ms))
+           (r (car rs))
+           (label (car m))
+           (lib-file (nth 1 m))
+           (target-thm (nth 2 m))
+           (span (find-thm-span thm-idx target-thm))
+           (rc (at r 1))
+           (diag (cat (at r 2) "\n" (at r 3)))
+           (hit (direct-kill? rc (at r 2) (at r 3) (cat proof-file ":") (car span) (cdr span))))
+      (fx+
+        (cond
+          ((fx< (car span) 0)
+           (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
+          ((fx= rc 0)
+           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
+          ((not (equal label (at r 0)))
+           (progn (print-err (cat "[FAIL] mutant result label mismatch: " label)) 1))
+          ((not (fx= rc 1))
+           (progn (print-err (cat "[FAIL] mutant " label " abnormal status rc=" (str rc) ": " diag)) 1))
+          ((not hit)
+           (progn (print-err (cat "[FAIL] mutant " label " did not fail substantively inside public theorem " target-thm
+                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+          (else
+           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
+                              " (" lib-file " -> re-extracted -> proof rejected, rc=1)")) 0)))
+        (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs))))))
+
+;; Assert proof-phase result count matches mutant count and verify substantive kills for every entry.
+(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) (length ms)))
+    (progn
+      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
+      1)
+    (check-proof-kills-loop proof-file thm-idx ms rs)))
+
+;; Take up to `n` elements from the front of `xs`, returning `(batch . rest)`.
+(def- split-batch-loop ((xs (list (list str))) (n i64) (acc (list (list str))))
+    -> (pair (list (list str)) (list (list str)))
+  (if (or (fx<= n 0) (null xs))
+    (cons (reverse acc) xs)
+    (split-batch-loop (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Run all 4 parallel phases on one mutant batch and print streaming `[BATCH k/N]` progress.
+(def- run-mutant-batch ((k i64) (n-batches i64) (done-before i64) (total-ms i64)
+                        (dir str) (base-dir str) (alien str) (alien-lean str)
+                        (lean-bin str) (roots str) (proof-file str) (jobs i64)
+                        (thm-idx (map str (pair i64 i64))) (batch (list (list str)))) -> i64 (!io !fs !exec !actors !try)
+  (let* ((bn (length batch))
+         (f-prep (prep-all-mutants dir batch)))
+    (print-err (cat "[BATCH " (str k) "/" (str n-batches) "] running " (str bn) " mutants ("
+                    (str (fx+ done-before 1)) ".." (str (fx+ done-before bn)) "/" (str total-ms) ")..."))
+    (if (fx> f-prep 0)
+      f-prep
+      (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file batch)))
+             (f-exp (check-all-rc0 "expand" bn r-exp)))
+        (if (fx> f-exp 0)
+          f-exp
+          (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file batch)))
+                 (f-ext (check-all-rc0 "alien-lean extract" bn r-ext)))
+            (if (fx> f-ext 0)
+              f-ext
+              (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file batch)))
+                     (f-oln (check-all-rc0 "compile mutated EbmlCheckedExtracted" bn r-oln)))
+                (if (fx> f-oln 0)
+                  f-oln
+                  (let* ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file batch)))
+                         (f-prf (check-proof-kills proof-file thm-idx batch r-prf)))
+                    (print-err (cat "[BATCH " (str k) "/" (str n-batches) "] complete ("
+                                    (str (fx- bn f-prf)) "/" (str bn) " killed in batch)"))
+                    f-prf))))))))))
+
+;; Iterate through all mutant batches sequentially with streaming progress, returning total failures.
+(def- run-mutant-batches-loop ((k i64) (n-batches i64) (batch-sz i64) (done-before i64) (total-ms i64)
+                               (dir str) (base-dir str) (alien str) (alien-lean str)
+                               (lean-bin str) (roots str) (proof-file str) (jobs i64)
+                               (thm-idx (map str (pair i64 i64))) (rem-ms (list (list str)))) -> i64
+                               (!io !fs !exec !actors !try)
+  (if (null rem-ms)
+    0
+    (let* ((sp (split-batch-loop rem-ms batch-sz nil))
+           (batch (car sp))
+           (rest (cdr sp))
+           (f1 (run-mutant-batch k n-batches done-before total-ms dir base-dir alien alien-lean
+                                 lean-bin roots proof-file jobs thm-idx batch)))
+      (fx+ f1 (run-mutant-batches-loop (fx+ k 1) n-batches batch-sz (fx+ done-before (length batch)) total-ms
+                                       dir base-dir alien alien-lean lean-bin roots proof-file jobs thm-idx rest)))))
+
+;; Execute the batched streaming 100-mutant suite inside a temp workspace and return total failures.
+(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
+                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((ms (ebml-mutants))
+         (n-ms (length ms))
+         (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file ""))))
+         (lib-src (sh/read-file-or "lib/ebml_checked.aln" ""))
+         (batch-sz jobs)
+         (n-batches (fx/ (fx+ n-ms (fx- batch-sz 1)) batch-sz)))
+    (if (not (validate-mutant-catalog ms thm-idx lib-src))
+      1
+      (sh/with-temp-dir "ebml-mutants"
+        (lambda ((dir str))
+          (let ((base-dir (sh/path-join dir "base")))
+            (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
+              1
+              (run-mutant-batches-loop 1 n-batches batch-sz 0 n-ms dir base-dir alien alien-lean
+                                       lean-bin roots proof-file jobs thm-idx ms))))))))
+
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (fuzz-only (has-flag? args "--fuzz-only"))
+         (mutants-only (has-flag? args "--mutants-only"))
+         (fuzz-iters (parse-fuzz-iters-arg args))
+         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters)))
+         (ff-rc (if (or mutants-only (not (fx= fuzz-rc 0))) 0 (run-ffmpeg-interop))))
+    (cond
+      ((not (classifier-controls?)) (progn (print-err "[FAIL] ebml classifier controls") 1))
+      ((not (fx= fuzz-rc 0)) fuzz-rc)
+      ((not (fx= ff-rc 0)) ff-rc)
+      (fuzz-only 0)
+      (else
+       (let* ((alien (sh/abs-path "build/alien"))
+              (alien-lean (sh/abs-path "build/alien-lean"))
+              (lean-bin (parse-lean-arg args))
+              (jobs (parse-jobs-arg args))
+              (r-ver (if (fx> (len lean-bin) 0)
+                       (sh/exec-cmd (list lean-bin "--version") "")
+                       (vec 1 "" "lean not found")))
+              (mraw (sh/read-file-or "bench/verify/ebml_checked/ebml_roots.txt" ""))
+              (roots (if (fx> (len mraw) 0)
+                       (find-manifest-roots (s/split-lines mraw) "EbmlCheckedExtracted")
+                       ""))
+              (proof-file "bench/verify/ebml_checked/EbmlCheckedProof.lean")
+              (ms (ebml-mutants)))
+         (cond
+           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] ebml mutants: build/alien not found") 1))
+           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] ebml mutants: build/alien-lean not found") 1))
+           ((fx= (len roots) 0)
+            (progn (print-err "[FAIL] ebml mutants: missing EbmlCheckedExtracted in ebml_roots.txt") 1))
+           ((not (fx= (at r-ver 0) 0))
+            (progn (print-err (cat "[FAIL] ebml mutants: lean not usable: " (at r-ver 2))) 1))
+           (else
+            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+              (if (fx= fails 0)
+                (progn
+                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
+                              " target-pinned real-production ebml mutants KILLED across "
+                              (str (count-unique-targets ms (make-map) 0)) " public theorems on "
+                              (s/trim (at r-ver 1))))
+                  0)
+                1)))))))))
