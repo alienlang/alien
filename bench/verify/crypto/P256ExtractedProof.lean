@@ -948,17 +948,99 @@ private theorem columns_spec (xs ys : List Int) (square : Bool)
         sumColumn (· + ·) (termZ xs ys square) (columnPairs square k) < 2 ^ 58
       exact ⟨by omega, by omega⟩
   exact hb _ (fun _ hmem => hmem)
-set_option maxRecDepth 4096 in
-set_option maxHeartbeats 2500000 in
 private theorem columns_value (x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 y0 y1 y2 y3 y4 y5 y6 y7 y8 y9 : Int) :
     let xs := [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9]
     let ys := [y0, y1, y2, y3, y4, y5, y6, y7, y8, y9]
     eval26 (columns (· + ·) (termZ xs ys false) false) = eval26 xs * eval26 ys ∧
       eval26 (columns (· + ·) (termZ xs xs true) true) = eval26 xs * eval26 xs := by
   dsimp only
-  constructor <;>
-    simp [columns, List.range, List.range.loop, List.range', columnPairs, sumColumn, termZ,
-      eval26, B] <;> grobner
+  let add0 : List Int -> List Int -> List Int :=
+    List.rec (fun cs => cs) (fun r _ ih cs =>
+      match cs with
+      | [] => r :: ih []
+      | c :: cs => (r + c) :: ih cs)
+  let shiftAdd : Nat -> List Int -> List Int -> List Int :=
+    Nat.rec add0 (fun _ ih rs cs =>
+      match cs with
+      | [] => 0 :: ih rs []
+      | c :: cs => c :: ih rs cs)
+  have hadd0 : forall rs cs, eval26 (add0 rs cs) = eval26 rs + eval26 cs := by
+    intro rs
+    induction rs with
+    | nil => intro cs; simp [add0, eval26]
+    | cons r rs ih =>
+      intro cs
+      cases cs with
+      | nil => simp [add0, eval26, ih []]
+      | cons c cs =>
+        simp only [add0, eval26, ih cs, Int.mul_add]
+        ac_rfl
+  have hshift : forall k rs cs, eval26 (shiftAdd k rs cs) = B ^ k * eval26 rs + eval26 cs := by
+    intro k
+    induction k with
+    | zero =>
+      intro rs cs
+      change eval26 (add0 rs cs) = _
+      simp [hadd0]
+    | succ k ih =>
+      intro rs cs
+      cases cs with
+      | nil =>
+        simp only [shiftAdd, eval26, ih rs [], Int.add_zero, Int.zero_add, Int.pow_succ]
+        rw [Int.mul_comm (B ^ k) B, Int.mul_assoc]
+      | cons c cs =>
+        simp only [shiftAdd, eval26, ih rs cs, Int.mul_add, Int.pow_succ]
+        rw [Int.mul_comm (B ^ k) B, Int.mul_assoc]
+        ac_rfl
+  have hscale (c : Int) : forall zs, eval26 (zs.map (fun z => c * z)) = c * eval26 zs := by
+    intro zs
+    induction zs with
+    | nil => simp [eval26]
+    | cons z zs ih =>
+      simp only [List.map_cons, eval26, ih, Int.mul_add]
+      congr 1; ac_rfl
+  have hsnoc : forall zs, eval26 (zs ++ [0]) = eval26 zs := by
+    intro zs
+    induction zs with
+    | nil => simp [eval26]
+    | cons z zs ih => simp [eval26, ih]
+  have hmul (a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 : Int) :
+      eval26 (columns (fun u v => u + v) (termZ [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9]
+        [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9] false) false) =
+      eval26 [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9] *
+        eval26 [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9] := by
+    let bs := [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9]
+    have hdef : columns (fun u v => u + v)
+        (termZ [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9] bs false) false =
+        (shiftAdd 9 (bs.map (fun z => a9 * z))
+          (shiftAdd 8 (bs.map (fun z => a8 * z))
+            (shiftAdd 7 (bs.map (fun z => a7 * z))
+              (shiftAdd 6 (bs.map (fun z => a6 * z))
+                (shiftAdd 5 (bs.map (fun z => a5 * z))
+                  (shiftAdd 4 (bs.map (fun z => a4 * z))
+                    (shiftAdd 3 (bs.map (fun z => a3 * z))
+                      (shiftAdd 2 (bs.map (fun z => a2 * z))
+                        (shiftAdd 1 (bs.map (fun z => a1 * z))
+                          (bs.map (fun z => a0 * z))))))))))) ++ [0] := rfl
+    rw [hdef, hsnoc]
+    simp only [hshift, hscale]
+    generalize eval26 bs = Y
+    simp only [eval26, Int.mul_zero, Int.add_zero, Int.add_mul, Int.mul_add,
+      Int.pow_succ, Int.pow_zero, Int.one_mul, Int.mul_assoc, Int.mul_left_comm]
+    ac_rfl
+  refine And.intro (hmul x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 y0 y1 y2 y3 y4 y5 y6 y7 y8 y9) ?_
+  have hsq : columns (fun u v => u + v) (termZ [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9]
+      [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9] true) true =
+      columns (fun u v => u + v) (termZ [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9]
+      [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9] false) false := by
+    have h2 (u v : Int) : u * 2 * v = v * u + u * v := by
+      rw [Int.mul_assoc, Int.mul_comm 2 v, <- Int.mul_assoc, show (2 : Int) = 1 + 1 from rfl,
+        Int.mul_add, Int.mul_one, Int.mul_comm v u]
+    simp [columns, List.range, List.range.loop, List.range', columnPairs, sumColumn, termZ, h2]
+    repeat (refine And.intro (by ac_rfl) ?_)
+    ac_rfl
+  rw [hsq]
+  exact hmul x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x0 x1 x2 x3 x4 x5 x6 x7 x8 x9
 
 private def mulColumns (a b : Xalmv1) : List Int :=
   columns aFxAddInt (termFx (split26 a) (split26 b) false) false
@@ -966,17 +1048,83 @@ private def mulColumns (a b : Xalmv1) : List Int :=
 private def sqrColumns (a : Xalmv1) : List Int :=
   columns aFxAddInt (termFx (split26 a) (split26 a) true) true
 
-set_option maxRecDepth 4096 in
-set_option maxHeartbeats 2500000 in
 private theorem fe_mul_body (a b : Xalmv1) :
     fe_mul_typed a.v0 a.v1 a.v2 a.v3 a.v4 b.v0 b.v1 b.v2 b.v3 b.v4 =
       fieldFinish (mulColumns a b) := by
+  unfold fe_mul_typed
+  extract_lets x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 y0 y1 y2 y3 y4 y5 y6 y7 y8 y9
+    cc0 cc1 cc2 cc3 cc4 cc5 cc6 cc7 cc8 cc9 cc10 cc11 cc12 cc13 cc14 cc15 cc16 cc17 cc18
+    tt0 qq0 tt1 qq1 tt2 qq2 tt3 qq3 tt4 qq4 tt5 qq5 tt6 qq6 tt7 qq7 tt8 qq8 tt9 qq9
+    uu0 uu1 uu2 uu3 uu4 uu5 uu6 uu7 uu8 uu9
+  have hcols : mulColumns a b =
+      [cc0, cc1, cc2, cc3, cc4, cc5, cc6, cc7, cc8, cc9,
+        cc10, cc11, cc12, cc13, cc14, cc15, cc16, cc17, cc18, 0] := rfl
+  have hround (t c1 c2 c3 c4 c5 c6 c7 c8 c9 : Int) (cs : List Int) (n : Nat)
+      (q t1 : Int) (hq : q = aFxAndInt t 67108863)
+      (ht1 : t1 = aFxAddInt c1 (aFxShrInt (aFxSubInt t q) 26)) :
+      fieldReduce (n + 1) (t :: c1 :: c2 :: c3 :: c4 :: c5 :: c6 :: c7 :: c8 :: c9 :: cs) =
+      fieldReduce n (t1 :: c2 :: aFxAddInt c3 (aFxShlInt q 18) :: c4 :: c5 :: c6 ::
+        aFxAddInt c7 (aFxShlInt q 10) :: aFxSubInt c8 (aFxShlInt q 16) ::
+        aFxAddInt c9 (aFxShlInt q 22) :: cs) := by
+    subst hq; subst ht1; rfl
+  have hcarry (x y u : Int) (ys : List Int) (hu : u = aFxAddInt y (aFxShrInt x 26)) :
+      carry26 x (y :: ys) = aFxAndInt x 67108863 :: carry26 u ys := by
+    subst hu; rfl
+  rw [hcols]
+  unfold fieldFinish
+  rw [hround tt0 _ _ _ _ _ _ _ _ _ _ 9 qq0 tt1 rfl rfl]
+  rw [hround tt1 _ _ _ _ _ _ _ _ _ _ 8 qq1 tt2 rfl rfl]
+  rw [hround tt2 _ _ _ _ _ _ _ _ _ _ 7 qq2 tt3 rfl rfl]
+  rw [hround tt3 _ _ _ _ _ _ _ _ _ _ 6 qq3 tt4 rfl rfl]
+  rw [hround tt4 _ _ _ _ _ _ _ _ _ _ 5 qq4 tt5 rfl rfl]
+  rw [hround tt5 _ _ _ _ _ _ _ _ _ _ 4 qq5 tt6 rfl rfl]
+  rw [hround tt6 _ _ _ _ _ _ _ _ _ _ 3 qq6 tt7 rfl rfl]
+  rw [hround tt7 _ _ _ _ _ _ _ _ _ _ 2 qq7 tt8 rfl rfl]
+  rw [hround tt8 _ _ _ _ _ _ _ _ _ _ 1 qq8 tt9 rfl rfl]
+  rw [hround tt9 _ _ _ _ _ _ _ _ _ _ 0 qq9 uu0 rfl rfl]
+  change _ = pack26 (carry26 uu0 _)
+  rw [hcarry uu0 _ uu1 _ rfl, hcarry uu1 _ uu2 _ rfl, hcarry uu2 _ uu3 _ rfl,
+    hcarry uu3 _ uu4 _ rfl, hcarry uu4 _ uu5 _ rfl, hcarry uu5 _ uu6 _ rfl,
+    hcarry uu6 _ uu7 _ rfl, hcarry uu7 _ uu8 _ rfl, hcarry uu8 _ uu9 _ rfl]
   rfl
 
-set_option maxRecDepth 4096 in
-set_option maxHeartbeats 2500000 in
 private theorem fe_sqr_body (a : Xalmv1) :
     fe_sqr_typed a.v0 a.v1 a.v2 a.v3 a.v4 = fieldFinish (sqrColumns a) := by
+  unfold fe_sqr_typed
+  extract_lets x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 dd0 dd1 dd2 dd3 dd4 dd5 dd6 dd7 dd8 dd9
+    cc0 cc1 cc2 cc3 cc4 cc5 cc6 cc7 cc8 cc9 cc10 cc11 cc12 cc13 cc14 cc15 cc16 cc17 cc18
+    tt0 qq0 tt1 qq1 tt2 qq2 tt3 qq3 tt4 qq4 tt5 qq5 tt6 qq6 tt7 qq7 tt8 qq8 tt9 qq9
+    uu0 uu1 uu2 uu3 uu4 uu5 uu6 uu7 uu8 uu9
+  have hcols : sqrColumns a =
+      [cc0, cc1, cc2, cc3, cc4, cc5, cc6, cc7, cc8, cc9,
+        cc10, cc11, cc12, cc13, cc14, cc15, cc16, cc17, cc18, 0] := rfl
+  have hround (t c1 c2 c3 c4 c5 c6 c7 c8 c9 : Int) (cs : List Int) (n : Nat)
+      (q t1 : Int) (hq : q = aFxAndInt t 67108863)
+      (ht1 : t1 = aFxAddInt c1 (aFxShrInt (aFxSubInt t q) 26)) :
+      fieldReduce (n + 1) (t :: c1 :: c2 :: c3 :: c4 :: c5 :: c6 :: c7 :: c8 :: c9 :: cs) =
+      fieldReduce n (t1 :: c2 :: aFxAddInt c3 (aFxShlInt q 18) :: c4 :: c5 :: c6 ::
+        aFxAddInt c7 (aFxShlInt q 10) :: aFxSubInt c8 (aFxShlInt q 16) ::
+        aFxAddInt c9 (aFxShlInt q 22) :: cs) := by
+    subst hq; subst ht1; rfl
+  have hcarry (x y u : Int) (ys : List Int) (hu : u = aFxAddInt y (aFxShrInt x 26)) :
+      carry26 x (y :: ys) = aFxAndInt x 67108863 :: carry26 u ys := by
+    subst hu; rfl
+  rw [hcols]
+  unfold fieldFinish
+  rw [hround tt0 _ _ _ _ _ _ _ _ _ _ 9 qq0 tt1 rfl rfl]
+  rw [hround tt1 _ _ _ _ _ _ _ _ _ _ 8 qq1 tt2 rfl rfl]
+  rw [hround tt2 _ _ _ _ _ _ _ _ _ _ 7 qq2 tt3 rfl rfl]
+  rw [hround tt3 _ _ _ _ _ _ _ _ _ _ 6 qq3 tt4 rfl rfl]
+  rw [hround tt4 _ _ _ _ _ _ _ _ _ _ 5 qq4 tt5 rfl rfl]
+  rw [hround tt5 _ _ _ _ _ _ _ _ _ _ 4 qq5 tt6 rfl rfl]
+  rw [hround tt6 _ _ _ _ _ _ _ _ _ _ 3 qq6 tt7 rfl rfl]
+  rw [hround tt7 _ _ _ _ _ _ _ _ _ _ 2 qq7 tt8 rfl rfl]
+  rw [hround tt8 _ _ _ _ _ _ _ _ _ _ 1 qq8 tt9 rfl rfl]
+  rw [hround tt9 _ _ _ _ _ _ _ _ _ _ 0 qq9 uu0 rfl rfl]
+  change _ = pack26 (carry26 uu0 _)
+  rw [hcarry uu0 _ uu1 _ rfl, hcarry uu1 _ uu2 _ rfl, hcarry uu2 _ uu3 _ rfl,
+    hcarry uu3 _ uu4 _ rfl, hcarry uu4 _ uu5 _ rfl, hcarry uu5 _ uu6 _ rfl,
+    hcarry uu6 _ uu7 _ rfl, hcarry uu7 _ uu8 _ rfl, hcarry uu8 _ uu9 _ rfl]
   rfl
 
 private theorem product_bound (a b : Xalmv1) (ha : lazyLimbs a) (hb : lazyLimbs b)
