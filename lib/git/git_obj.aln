@@ -199,11 +199,37 @@
           -1
           (fxor (fxshl hi 32) lo)))))
 
-  ;; Encode bytes s[i..n) as lowercase hex into sb.
+  ;; Local inline lowercase hex nibble encoder (avoids cross-module calls in tight OID loops).
+  (def- hex-nib-fast ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Local inline ASCII hex digit decoder (-1 on invalid byte; 2-branch case fold).
+  (def- hex-val-fast ((b i64)) -> i64
+    (let ((lo (fxor b 32)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+        ((and (fx>= lo 97) (fx<= lo 102)) (fx- lo 87))
+        (t -1))))
+
+  ;; Encode bytes s[i..n) as lowercase hex into sb, emitting 4 ASCII bytes per 2 raw bytes.
   (def- oid-hex-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n) sb
-      (let* ((b (byte s i)) (hi (_cu/hex-nib (fxshr b 4))) (lo (_cu/hex-nib (fxand b 15))))
-        (oid-hex-loop (strbuf-push-u16! sb (fxor hi (fxshl lo 8))) s (fx+ i 1) n))))
+    (cond
+      ((fx<= (fx+ i 2) n)
+       (let* ((w (bytes-u16-at s i))
+              (b0 (fxand w 255))
+              (b1 (fxshr w 8))
+              (c0 (hex-nib-fast (fxshr b0 4)))
+              (c1 (hex-nib-fast (fxand b0 15)))
+              (c2 (hex-nib-fast (fxshr b1 4)))
+              (c3 (hex-nib-fast (fxand b1 15)))
+              (u (fxor (fxor c0 (fxshl c1 8)) (fxor (fxshl c2 16) (fxshl c3 24)))))
+         (oid-hex-loop (strbuf-push-u32! sb u) s (fx+ i 2) n)))
+      ((fx< i n)
+       (let* ((b (byte s i))
+              (hi (hex-nib-fast (fxshr b 4)))
+              (lo (hex-nib-fast (fxand b 15))))
+         (strbuf-push-u16! sb (fxor hi (fxshl lo 8)))))
+      (t sb)))
 
   ;; Append raw binary OID bytes encoded as lowercase hex directly into affine strbuf sb.
   (def oid-push-hex! ((sb !strbuf) (oid str)) -> !strbuf
@@ -214,23 +240,29 @@
     (let ((n (len oid)))
       (if (fx> n 33554432) "" (strbuf-to-str (oid-hex-loop (strbuf-new (fxshl n 1)) oid 0 n)))))
 
-  ;; Decode 20 raw bytes from 40 ASCII hex characters at s[pos..pos+40) into sb.
-  (def- hex-span-loop ((s str) (pos i64) (i i64) (sb !strbuf)) -> (res/Result str str)
-    (if (fx= i 20)
+  ;; Decode 20 raw bytes from 40 ASCII hex characters at s[pos..pos+40) into sb, 4 raw bytes (8 hex chars) per step.
+  (def- hex-span-loop ((sb !strbuf) (s str) (pos i64) (end i64)) -> (res/Result str str)
+    (if (fx>= pos end)
       (res/Ok (strbuf-to-str sb))
-      (let* ((p (fx+ pos (fxshl i 1)))
-             (hi (_cu/hexv (byte s p)))
-             (lo (_cu/hexv (byte s (fx+ p 1)))))
-        (if (or (fx< hi 0) (fx< lo 0))
+      (let* ((h0 (hex-val-fast (byte s pos))) (l0 (hex-val-fast (byte s (fx+ pos 1))))
+             (h1 (hex-val-fast (byte s (fx+ pos 2)))) (l1 (hex-val-fast (byte s (fx+ pos 3))))
+             (h2 (hex-val-fast (byte s (fx+ pos 4)))) (l2 (hex-val-fast (byte s (fx+ pos 5))))
+             (h3 (hex-val-fast (byte s (fx+ pos 6)))) (l3 (hex-val-fast (byte s (fx+ pos 7)))))
+        (if (fx< (fxor (fxor (fxor h0 l0) (fxor h1 l1)) (fxor (fxor h2 l2) (fxor h3 l3))) 0)
           (res/Err "git: invalid hex oid")
-          (hex-span-loop s pos (fx+ i 1) (strbuf-push-byte! sb (fxor (fxshl hi 4) lo)))))))
+          (let* ((b0 (fxor (fxshl h0 4) l0))
+                 (b1 (fxor (fxshl h1 4) l1))
+                 (b2 (fxor (fxshl h2 4) l2))
+                 (b3 (fxor (fxshl h3 4) l3))
+                 (w (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24)))))
+            (hex-span-loop (strbuf-push-u32! sb w) s (fx+ pos 8) end))))))
 
   ;; Decode a 40-character ASCII hex SHA-1 OID starting at s[start..start+40) without slicing s.
   (def oid-from-hex-span ((s str) (start i64)) -> (res/Result str str)
     (let ((n (len s)))
       (if (or (fx< start 0) (fx> start (fx- n 40)))
         (res/Err "git: truncated hex oid")
-        (hex-span-loop s start 0 (strbuf-new 20)))))
+        (hex-span-loop (strbuf-new 20) s start (fx+ start 40)))))
 
   ;; Decode a 40-character hexadecimal SHA-1 OID string into its 20-byte raw binary form.
   (def oid-from-hex ((hex str)) -> (res/Result str str)
@@ -242,24 +274,30 @@
   (def- hex-valid-loop ((hex str) (i i64)) -> bool
     (cond
       ((fx= i 40) t)
-      ((fx< (_cu/hexv (byte hex i)) 0) nil)
+      ((fx< (hex-val-fast (byte hex i)) 0) nil)
       (t (hex-valid-loop hex (fx+ i 1)))))
 
   ;; Return true iff hex is a valid 40-character ASCII hexadecimal SHA-1 string.
   (def oid-hex-valid? ((hex str)) -> bool
     (and (fx= (len hex) 40) (hex-valid-loop hex 0)))
 
-  ;; Compare two 20-byte raw OIDs word-by-word from word index w (0..4), returning -1, 0, or 1.
-  (def- oid-cmp-words ((buf str) (off i64) (oid str) (w i64)) -> i64
-    (if (fx= w 5)
-      0
-      (let* ((d (fxshl w 2))
-             (a (be32-at buf (fx+ off d)))
-             (b (be32-at oid d)))
-        (cond
-          ((fx< a b) -1)
-          ((fx> a b) 1)
-          (t (oid-cmp-words buf off oid (fx+ w 1)))))))
+  ;; Compare two 20-byte raw OIDs at validated offsets using 2 big-endian u64 compares + 1 u32be compare (-1, 0, 1).
+  (def- oid-cmp-words ((buf str) (off i64) (oid str)) -> i64
+    (let ((a0 (u64-bswap (bytes-u64-at buf off)))
+          (b0 (u64-bswap (bytes-u64-at oid 0))))
+      (cond
+        ((u64< a0 b0) -1)
+        ((u64> a0 b0) 1)
+        (t
+         (let ((a1 (u64-bswap (bytes-u64-at buf (fx+ off 8))))
+               (b1 (u64-bswap (bytes-u64-at oid 8))))
+           (cond
+             ((u64< a1 b1) -1)
+             ((u64> a1 b1) 1)
+             (t
+              (let ((a2 (bytes-u32be-at buf (fx+ off 16)))
+                    (b2 (bytes-u32be-at oid 16)))
+                (cond ((fx< a2 b2) -1) ((fx> a2 b2) 1) (t 0))))))))))
 
   ;; Safe byte-by-byte lexicographical comparison of arbitrary byte spans a[ao..ao+la) and b[bo..bo+lb).
   (def- bytes-cmp-safe ((a str) (ao i64) (la i64) (b str) (bo i64) (lb i64) (i i64)) -> i64
@@ -280,7 +318,7 @@
     (let ((nb (len buf))
           (no (len oid)))
       (if (and (fx>= off 0) (fx<= off (fx- nb 20)) (fx= no 20))
-        (oid-cmp-words buf off oid 0)
+        (oid-cmp-words buf off oid)
         (let* ((s0 (cond ((fx< off 0) 0) ((fx> off nb) nb) (t off)))
                (rem (fx- nb s0))
                (la (if (fx< rem 20) rem 20)))
@@ -289,7 +327,7 @@
   ;; Compare two raw OIDs lexicographically (-1, 0, or 1), safely handling non-20-byte inputs.
   (def oid-compare ((a str) (b str)) -> i64
     (if (and (fx= (len a) 20) (fx= (len b) 20))
-      (oid-cmp-words a 0 b 0)
+      (oid-cmp-words a 0 b)
       (bytes-cmp-safe a 0 (len a) b 0 (len b) 0)))
 
   ;; Build the canonical Git object header "<type> <size>\0" for kind and payload byte length n.
@@ -646,45 +684,63 @@
   (def parse-commit-meta ((oid str) (data str)) -> (res/Result GitCommitMeta str)
     (commit-meta-loop oid data 0 (len data) "" nil nil 0))
 
-  ;; Parse octal mode digits in data[i..end) until a space byte (0x20), returning (mode . space-pos).
-  (def- parse-octal-mode ((data str) (i i64) (end i64) (digits i64) (acc i64)) -> (res/Result (pair i64 i64) str)
+  ;; Zero-alloc octal mode parser in data[i..end) until space (0x20), returning (values mode space-pos) or (values err-code -1).
+  ;; Error codes: -1 = truncated, -2 = empty, -3 = invalid.
+  (def- parse-octal-mode-v ((data str) (i i64) (end i64) (digits i64) (acc i64)) -> (values i64 i64)
     (if (fx>= i end)
-      (res/Err "git: truncated tree entry mode")
+      (values -1 -1)
       (let ((c (byte data i)))
         (cond
-          ((fx= c 32)
-           (if (fx= digits 0) (res/Err "git: empty tree entry mode") (res/Ok (cons acc i))))
+          ((fx= c 32) (if (fx= digits 0) (values -2 -1) (values acc i)))
           ((and (fx>= c 48) (fx<= c 55) (fx< digits 7))
-           (parse-octal-mode data (fx+ i 1) end (fx+ digits 1) (fxor (fxshl acc 3) (fx- c 48))))
-          (t (res/Err "git: invalid tree entry mode"))))))
+           (parse-octal-mode-v data (fx+ i 1) end (fx+ digits 1) (fxor (fxshl acc 3) (fx- c 48))))
+          (t (values -3 -1))))))
 
-  ;; Parse binary tree entries sequentially from pos while enforcing max-entries.
+  ;; Fast-path common Git tree modes ("100644 ", "40000 ", "100755 "), falling back to parse-octal-mode-v.
+  (def- parse-tree-mode-fast ((data str) (pos i64) (n i64)) -> (values i64 i64)
+    (cond
+      ((and (fx<= (fx+ pos 7) n) (fx= (bytes-u32-at data pos) 909127729)
+            (fx= (bytes-u16-at data (fx+ pos 4)) 13364) (fx= (byte data (fx+ pos 6)) 32))
+       (values 33188 (fx+ pos 6)))
+      ((and (fx<= (fx+ pos 6) n) (fx= (bytes-u32-at data pos) 808464436)
+            (fx= (bytes-u16-at data (fx+ pos 4)) 8240))
+       (values 16384 (fx+ pos 5)))
+      ((and (fx<= (fx+ pos 7) n) (fx= (bytes-u32-at data pos) 925904945)
+            (fx= (bytes-u16-at data (fx+ pos 4)) 13621) (fx= (byte data (fx+ pos 6)) 32))
+       (values 33261 (fx+ pos 6)))
+      (t (parse-octal-mode-v data pos n 0 0))))
+
+  ;; Parse binary tree entries sequentially from pos while enforcing max-entries (zero per-entry Result/pair alloc!).
   (def- tree-loop ((data str) (pos i64) (n i64) (cnt i64) (max-ents i64)
                    (acc (list GitTreeEntry))) -> (res/Result (list GitTreeEntry) str)
     (cond
       ((fx>= pos n) (res/Ok (reverse acc)))
       ((fx>= cnt max-ents) (res/Err "git: tree exceeds max-tree-entries"))
       (t
-       (match (parse-octal-mode data pos n 0 0)
-         ((res/Err m) (res/Err m))
-         ((res/Ok mp)
-          (let* ((mode (car mp))
-                 (name-start (fx+ (cdr mp) 1))
-                 (nul (bytes-find-byte-in data name-start n 0)))
-            (cond
-              ((fx< nul 0) (res/Err "git: unterminated tree entry name"))
-              ((fx= nul name-start) (res/Err "git: empty tree entry name"))
-              ((fx>= (bytes-find-byte-in data name-start nul 47) 0)
-               (res/Err "git: slash in tree entry name"))
-              ((fx> nul (fx- n 21)) (res/Err "git: truncated tree entry oid"))
-              (t
-               (let ((nm (sub data name-start nul)))
-                 (if (or (equal nm ".") (equal nm ".."))
-                   (res/Err "git: dot segment in tree entry name")
-                   (let* ((cmode (canon-tree-mode mode))
-                          (oid (sub data (fx+ nul 1) (fx+ nul 21)))
-                          (ent (make-gittreeentry cmode (tree-mode-format cmode) nm oid)))
-                     (tree-loop data (fx+ nul 21) n (fx+ cnt 1) max-ents (cons ent acc)))))))))))))
+       (mv-let (mode sp) (parse-tree-mode-fast data pos n)
+         (if (fx< sp 0)
+           (cond
+             ((fx= mode -1) (res/Err "git: truncated tree entry mode"))
+             ((fx= mode -2) (res/Err "git: empty tree entry mode"))
+             (t (res/Err "git: invalid tree entry mode")))
+           (let* ((name-start (fx+ sp 1))
+                  (nul (bytes-find-byte-in data name-start n 0))
+                  (nlen (fx- nul name-start)))
+             (cond
+               ((fx< nul 0) (res/Err "git: unterminated tree entry name"))
+               ((fx= nlen 0) (res/Err "git: empty tree entry name"))
+               ((fx>= (bytes-find-byte-in data name-start nul 47) 0)
+                (res/Err "git: slash in tree entry name"))
+               ((fx> nul (fx- n 21)) (res/Err "git: truncated tree entry oid"))
+               ((and (fx<= nlen 2) (fx= (byte data name-start) 46)
+                     (or (fx= nlen 1) (fx= (byte data (fx+ name-start 1)) 46)))
+                (res/Err "git: dot segment in tree entry name"))
+               (t
+                (let* ((cmode (canon-tree-mode mode))
+                       (nm (sub data name-start nul))
+                       (oid (sub data (fx+ nul 1) (fx+ nul 21)))
+                       (ent (make-gittreeentry cmode (tree-mode-format cmode) nm oid)))
+                  (tree-loop data (fx+ nul 21) n (fx+ cnt 1) max-ents (cons ent acc)))))))))))
 
   ;; Parse a raw Git tree payload under lim, returning entries in exact on-disk order.
   (def parse-tree-with ((data str) (lim GitLimits)) -> (res/Result (list GitTreeEntry) str)
