@@ -1,0 +1,110 @@
+;;; Differential oracle for worker exit, handle admission and the internal and public read protocols.
+
+(extern-c alloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+(extern-c trap "adm_s_exit_trap" ((r i64) (rc i64) (e i64) (s i64) (q i64)) -> i64)
+(extern-c live "adm_s_live" ((st i64) (run i64) (h i64) (api i64) (deny i64)) -> i64)
+(extern-c plan "adm_s_exec_plan" ((ph i64) (rc i64) (cap i64) (scratch i64)) -> i64)
+(extern-c read-rc "adm_s_read_rc" ((rc i64) (bias i64) (cut i64) (cap i64) (minlen i64) (out c-ptr)) -> i64)
+
+;; Keep the ABI error oracle independent of the production status mapper.
+(def- abi ((rc int)) -> i64
+  (cond ((or (= rc -1) (= rc -2) (= rc -4)) -1)
+        ((= rc -5) -2)
+        ((or (= rc -6) (= rc -8)) -5)
+        ((or (= rc -7) (= rc -11)) -13)
+        ((or (= rc -9) (= rc -12) (= rc -13)) -11)
+        ((= rc -10) -3)
+        ((= rc -14) -6)
+        (t -16)))
+
+;; Only the first fused execution can negotiate a larger destination. READ never re-executes.
+(def- expected ((ph int) (rc int) (cap int) (scratch int)) -> int
+  (cond ((= ph 0) (cond ((= scratch 0) 4096) ((or (< rc 8192) (> rc 4194304)) 8192) (t rc)))
+        ((or (< ph 1) (> ph 3)) -2)
+        ((and (= ph 2) (<= rc -65)) (if (< rc -4194368) -2 (- -64 rc)))
+        ((< rc 0) (abi rc))
+        ((or (> rc 4194304) (< rc 16)) -2)
+        ((= ph 1) (if (and (= scratch 1) (< rc 4096)) 4096 rc))
+        ((and (>= cap 0) (< cap rc)) -2)
+        (t 0)))
+
+;; Check both the return status and the length write, including no write on a plain ABI error.
+(def- read-ok ((p int) (rc int) (bias int) (cut int) (cap int) (mn int)) -> bool !ffi
+  (if (= p 0)
+    (= (read-rc rc bias cut cap mn p) -16)
+    (let* ((short (and (< rc 0) (< rc cut)))
+           (n (if short (- (- 0 bias) rc) 0))
+           (want (cond (short -11) ((< rc 0) (abi rc))
+                       ((and (> mn 0) (or (> rc cap) (< rc mn))) -2) (t 0)))
+           (size (cond (short (if (or (< n 1) (> n 4194304)) 0 n)) ((= want 0) rc) (t -99))))
+      (ffi-write-i64 p 0 -99)
+      (and (= (read-rc rc bias cut cap mn p) want) (= (ffi-read-i64 p 0) size)))))
+
+;; Rows pin the first divergent edge of each mutant: worker, live, internal, then public read.
+(def- edges () -> (list (vec int))
+  (list (vec 0 1 0 0 0 1) (vec 0 1 0 1 1 1) (vec 0 0 0 1 1 1) (vec 0 0 1 1 1 0)
+        (vec 0 0 0 0 1 0) (vec 0 0 0 1 1 0) (vec 0 1 0 0 1 0)
+        (vec 1 1 0 0 0 1) (vec 1 0 0 1 1 1) (vec 1 0 1 0 1 0) (vec 1 0 1 1 0 0)
+        (vec 1 0 1 1 1 1) (vec 1 0 1 1 1 0)
+        (vec 2 0 8193 0 0) (vec 2 0 8191 0 1) (vec 2 0 8193 0 1) (vec 2 0 4194304 0 1)
+        (vec 2 0 4194305 0 1) (vec 2 -1 16 16 0) (vec 2 4 16 16 0) (vec 2 2 -65 0 0)
+        (vec 2 2 -64 0 0) (vec 2 2 -4194368 0 1) (vec 2 2 -4194369 0 1) (vec 2 3 -65 0 1)
+        (vec 2 1 -10 0 0) (vec 2 1 15 0 0) (vec 2 1 16 0 0) (vec 2 1 16 0 1)
+        (vec 2 1 4095 0 1) (vec 2 1 4097 0 1) (vec 2 3 4194305 4194305 0) (vec 2 2 4194304 4194304 0)
+        (vec 2 3 17 16 0) (vec 2 3 16 -1 0)
+        (vec 3 1 0 0 1 0 0) (vec 3 0 64 -64 0 0) (vec 3 15 64 -64 16 16) (vec 3 16 64 -64 16 16)
+        (vec 3 17 64 -64 16 16) (vec 3 17 64 -64 16 0) (vec 3 -64 64 -64 16 0) (vec 3 -65 64 -64 16 0)
+        (vec 3 -4194368 64 -64 16 16) (vec 3 -4194369 64 -64 16 16) (vec 3 -21 0 -20 0 16)
+        (vec 3 -20 0 -20 0 16) (vec 3 -10 0 -20 0 16) (vec 3 -63 64 -60 0 0)
+        (vec 0 1 0 2 1 0) (vec 0 1 0 -1 1 0)))
+
+;; Enumerate both shutdown protocols and every combination of state, transport and seal flags.
+(def- state-ok ((kind int) (a int) (b int) (c int) (d int) (e int)) -> bool !ffi
+  (if (= kind 0)
+    (= (trap a b c d e) (if (or (= d 0) (and (not (= c 0)) (or (= a 1) (and (= b 0) (= e 0))))) 1 0))
+    (= (live a b c d e) (cond ((not (= a 0)) -13) ((or (= b 0) (<= c 0) (= d 0)) -12) ((= e 1) -1) (t 0)))))
+
+;; Walk once, with no repeated list indexing.
+(def- check-edges ((p int) (xs (list (vec int))) (i i64)) -> bool (!io !ffi)
+  (if (null xs)
+    t
+    (let* ((x (car xs)) (k (at x 0)) (a (at x 1)) (b (at x 2)) (c (at x 3)) (d (at x 4))
+           (ok (cond ((= k 2) (= (plan a b c d) (expected a b c d)))
+                     ((= k 3) (read-ok (if (= (len x) 7) 0 p) a b c d (at x 5)))
+                     (t (state-ok k a b c d (at x 5))))))
+      (if ok (check-edges p (cdr xs) (fx+ i 1))
+        (progn (print (cat "[FAIL] core_s reply edge " (str i))) nil)))))
+
+;; 48 exit cases and eight states x four handles x eight flag combinations.
+(def- states ((i i64)) -> bool (!io !ffi)
+  (if (fx= i 304)
+    t
+    (let* ((j (fx- i 48))
+           (ok (if (fx< i 48)
+                 (state-ok 0 (fx/ i 24) (fx- (fxmod (fx/ i 8) 3) 1) (fxmod (fx/ i 4) 2)
+                           (fxmod (fx/ i 2) 2) (fxmod i 2))
+                 (state-ok 1 (fx- (fx/ j 32) 1) (fxmod (fx/ j 4) 2) (fx- (fxmod (fx/ j 8) 4) 1)
+                           (fxmod (fx/ j 2) 2) (fxmod j 2)))))
+      (if ok (states (fx+ i 1)) (progn (print (cat "[FAIL] core_s reply state " (str i))) nil)))))
+
+;; Cross every ABI code -66..21 plus size boundaries with each cap, phase, ownership and public reply format.
+(def- sweep ((p int) (sizes (vec int)) (i i64)) -> bool (!io !ffi)
+  (let ((n (len sizes)))
+    (if (fx= i (fx* (fx+ n 88) (fx* n 15)))
+      t
+      (let* ((idx (fx/ (fx/ i 15) n)) (rc (if (fx< idx 88) (fx- idx 66) (at sizes (fx- idx 88))))
+             (cap (at sizes (fxmod (fx/ i 15) n))) (k (fxmod i 15)) (ph (fx- (fx/ k 2) 1)) (s (fxmod k 2))
+             (ok (cond ((fx< k 12) (= (plan ph rc cap s) (expected ph rc cap s)))
+                       ((fx= k 12) (read-ok p rc 0 -20 cap 16))
+                       (t (read-ok p rc 64 -64 cap (if (fx= k 13) 16 0))))))
+        (if ok (sweep p sizes (fx+ i 1)) (progn (print (cat "[FAIL] core_s reply case " (str i))) nil))))))
+
+;; Reuse one aligned output word across all public calls, resetting it before each check.
+(def main () -> i64 (!io !ffi)
+  (let* ((p (alloc 1 8))
+         (sizes (vec -9223372036854775808 -4194369 -4194368 -4194305 -4194304 -1 0 1 15 16 17 4095 4096 4097
+                     8191 8192 8193 4194303 4194304 4194305 9223372036854775807))
+         (ok (and (not (= p 0)) (check-edges p (edges) 1) (states 0) (sweep p sizes 0))))
+    (release p)
+    (if ok (progn (print "[PASS] adm_core_s reply differential (304 states, 34335 reply cases, 51 edges)") 0) 1)))

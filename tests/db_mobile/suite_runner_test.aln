@@ -173,6 +173,17 @@
       (and (write-file (sh/path-join dir (car (car fs))) (cdr (car fs)))
            (write-all dir (cdr fs)))))
 
+;; Build once in the physical fixture directory. A symlinked TMPDIR must reach the runner, not the compiler's
+;; output path guard when ALIEN_SCRIPT_NO_CACHE=1.
+(def- build-driver ((root str) (drv str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                              "--file" drv "--bin" (cat drv ".bin")) nil)))
+    (if (fx= (at r 0) 0) t (progn (print-err (at r 2)) nil))))
+
+;; Exercise the runner with the original, noncanonical TMPDIR spelling.
+(def- drive-link ((tmp str) (link str) (drv str) (args (list str))) -> (vec any) !exec
+  (sh/exec-in-dir tmp (list (cons "TMPDIR" link) (cons "ALIEN_SCRIPT_PATH" drv)) (cons (cat drv ".bin") args) nil))
+
 ;; Run the driver script in directory cwd with args and extra environment pairs; returns #(rc stdout stderr).
 (def- drive-env ((root str) (cwd str) (env (list (pair str str))) (drv str) (args (list str))) -> (vec any) !exec
   (sh/exec-in-dir cwd env (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") drv)
@@ -254,7 +265,7 @@
                         (sh/mkdir-p (sh/path-join odd "z_dir_test.aln"))))
              (linked (and made (not (null ln))
                           (fx= (at (sh/exec-cmd (list ln "-s" (sh/path-join tmp "tmp-real") link) nil) 0) 0)))
-             (escapes (and linked (not (null ln)) (symlink-cases root tmp (or ln "ln") drv)))
+             (escapes (and linked (not (null ln)) (build-driver root drv) (symlink-cases root tmp (or ln "ln") drv)))
              (rel (relative-to root fix))
              (deep (sh/path-join tmp (per-part (s/split-str root "/") "x/" "d")))
              (made-deep (sh/mkdir-p deep)))
@@ -267,8 +278,7 @@
                ((null ln) (progn (print "[SKIP] suite_runner symlinked paths: ln not found") t))
                ((not linked) (chk "symlink fixture created" nil))
                (t (and (chk "symlinked TMPDIR"
-                            (check-full fix (drive-env root tmp (list (cons "TMPDIR" link)) drv
-                                                       (list root fix "" "4" "ok"))))
+                            (check-full fix (drive-link tmp link drv (list root fix "" "4" "ok"))))
                        escapes)))
              (let ((rel-root (drive root root drv (list "." fix "k_which" "2" "ok"))))
                (chk "relative root"
@@ -339,8 +349,7 @@
                 (and (fx= (at phys 0) 1) (contains-p (at phys 1) "/link/../cases/a_test.aln (main returned 1"))))
          (let ((miss (drive root tmp drv (list root (j tmp "missing/../cases") "" "2" "ok"))))
            (chk "missing/.. fails" (and (fx= (at miss 0) 1) (contains-p (at miss 2) "no such directory"))))
-         (let ((r (drive-env root tmp (list (cons "TMPDIR" (j tmp "lex/link/.."))) drv
-                             (list root (j tmp "cases") "" "2" "ok"))))
+         (let ((r (drive-link tmp (j tmp "lex/link/..") drv (list root (j tmp "cases") "" "2" "ok"))))
            (and (chk "TMPDIR through link/.." (fx= (at r 0) 0))
                 (chk "no job directory escapes" (fx= (len (sys-readdir (j tmp "lex"))) 1))
                 (chk "temporary directory removed" (fx= (len (sys-readdir (j tmp "actual"))) 3)))))))

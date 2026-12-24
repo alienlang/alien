@@ -341,21 +341,6 @@ int32_t adm_host_post_reply(void *vctx, int64_t rc) {
     return 0;
 }
 
-static void *db_thread_main(void *arg) {
-    AdmShell *sh = (AdmShell *)arg;
-    int64_t ret = sh->ops.serve_loop(sh);
-    const char *err = (sh->ops.last_error != NULL) ? sh->ops.last_error() : NULL;
-    worker_cleanup_all_seal_keyrings(sh);
-    if (sh->seal_lib_inited && sh->seal_ops.thread_detach != NULL) (void)sh->seal_ops.thread_detach();
-    if (sh->ops.thread_detach != NULL) (void)sh->ops.thread_detach();
-    pthread_mutex_lock(&sh->q_mu);
-    if (!sh->shutdown_requested || (ret == 0 && err != NULL && !sh->q_has_rep)) sh->trapped = true;
-    sh->thread_running = false;
-    pthread_cond_broadcast(&sh->q_cv_rep);
-    pthread_mutex_unlock(&sh->q_mu);
-    return NULL;
-}
-
 /* Call the native ABI on the owning thread. PK arguments live through the synchronous handoff. */
 static int64_t shell_dispatch_r1_op(AdmShell *sh, const AdmRpc *q) {
     switch (q->op) {
@@ -384,47 +369,58 @@ static bool shell_r1_trap(AdmShell *sh, const AdmRpc *q, int64_t *rc) {
     return adm_s_classify_abi_reply(4, tv, &unused) != 0;
 }
 
-static void shell_r1_signal_reply(AdmShell *sh) {
-    if (atomic_exchange_explicit(&sh->r1_rep, 1u, memory_order_acq_rel) == 2u) {
-        pthread_mutex_lock(&sh->q_mu); pthread_cond_signal(&sh->q_cv_rep); pthread_mutex_unlock(&sh->q_mu);
+/* A sleeping peer advertises 2 before parking under q_mu. */
+static void shell_r1_signal(AdmShell *sh, _Atomic uint32_t *word, pthread_cond_t *cv) {
+    if (atomic_exchange_explicit(word, 1u, memory_order_acq_rel) != 2u) return;
+    pthread_mutex_lock(&sh->q_mu);
+    pthread_cond_signal(cv);
+    pthread_mutex_unlock(&sh->q_mu);
+}
+
+/* Spin then park on either side of the single outstanding RPC. Only reply waits can stop on a trap. */
+static void shell_r1_wait(AdmShell *sh, _Atomic uint32_t *word, pthread_cond_t *cv, bool interruptible) {
+    for (int spin = 0; spin < ADM_R1_SPIN_ITERS; spin++) {
+        if (atomic_load_explicit(word, memory_order_acquire) == 1u) return;
+        adm_cpu_pause();
+    }
+    pthread_mutex_lock(&sh->q_mu);
+    uint32_t expected = 0u;
+    if (atomic_compare_exchange_strong_explicit(word, &expected, 2u, memory_order_acq_rel, memory_order_acquire)) {
+        while (atomic_load_explicit(word, memory_order_acquire) == 2u &&
+               (!interruptible || (!sh->trapped && sh->thread_running))) pthread_cond_wait(cv, &sh->q_mu);
+    }
+    pthread_mutex_unlock(&sh->q_mu);
+}
+
+/* call_mu excludes the next producer until this request has been consumed and answered. */
+static bool db_r1_loop(AdmShell *sh) {
+    for (;;) {
+        shell_r1_wait(sh, &sh->r1_req, &sh->q_cv_req, false);
+        atomic_store_explicit(&sh->r1_req, 0u, memory_order_relaxed);
+        bool shut = sh->q.op == ADM_CMD_SHUTDOWN;
+        sh->q_rc = 0;
+        if (!shut && shell_r1_trap(sh, &sh->q, &sh->q_rc)) return true;
+        shell_r1_signal(sh, &sh->r1_rep, &sh->q_cv_rep);
+        if (shut) return false;
     }
 }
 
-/* Dedicated R1 direct per-thread handle worker loop with adaptive spin-wait + condvar idle sleep. */
-static void *db_thread_r1_main(void *arg) {
-    AdmShell *sh = (AdmShell *)arg;
-    bool trapped = false;
-    for (;;) {
-        bool got = false;
-        for (int spin = 0; spin < ADM_R1_SPIN_ITERS; spin++) {
-            if (atomic_load_explicit(&sh->r1_req, memory_order_acquire) == 1u) {
-                atomic_store_explicit(&sh->r1_req, 0u, memory_order_relaxed); got = true; break;
-            }
-            adm_cpu_pause();
-        }
-        if (!got) {
-            pthread_mutex_lock(&sh->q_mu);
-            uint32_t expected = 0u;
-            if (atomic_compare_exchange_strong_explicit(&sh->r1_req, &expected, 2u, memory_order_acq_rel, memory_order_acquire)) {
-                while (atomic_load_explicit(&sh->r1_req, memory_order_acquire) == 2u) pthread_cond_wait(&sh->q_cv_req, &sh->q_mu);
-            }
-            atomic_store_explicit(&sh->r1_req, 0u, memory_order_relaxed);
-            pthread_mutex_unlock(&sh->q_mu);
-        }
-        bool shut = sh->q.op == ADM_CMD_SHUTDOWN;
-        sh->q_rc = 0;
-        if (!shut && (trapped = shell_r1_trap(sh, &sh->q, &sh->q_rc))) break;
-        shell_r1_signal_reply(sh);
-        if (shut) break;
-    }
+/* Read the error channel before detach, but inspect serve-loop reply ownership only under q_mu. */
+static void *db_thread_main(void *arg) {
+    AdmShell *sh = arg;
+    bool native = sh->use_r1_direct;
+    int64_t rc = native ? 0 : sh->ops.serve_loop(sh);
+    bool failed = native ? db_r1_loop(sh) : sh->ops.last_error && sh->ops.last_error();
     worker_cleanup_all_seal_keyrings(sh);
     if (sh->seal_lib_inited && sh->seal_ops.thread_detach != NULL) (void)sh->seal_ops.thread_detach();
     if (sh->ops.thread_detach != NULL) (void)sh->ops.thread_detach();
     pthread_mutex_lock(&sh->q_mu);
-    if (trapped || !sh->shutdown_requested) sh->trapped = true;
+    if (adm_s_exit_trap(native, rc, failed, sh->shutdown_requested, sh->q_has_rep)) sh->trapped = true;
     sh->thread_running = false;
-    atomic_store_explicit(&sh->r1_dead, 1u, memory_order_release);
-    atomic_store_explicit(&sh->r1_rep, 1u, memory_order_release);
+    if (native) {
+        atomic_store_explicit(&sh->r1_dead, 1u, memory_order_release);
+        atomic_store_explicit(&sh->r1_rep, 1u, memory_order_release);
+    }
     pthread_cond_broadcast(&sh->q_cv_rep);
     pthread_mutex_unlock(&sh->q_mu);
     return NULL;
@@ -508,31 +504,6 @@ int32_t adm_host_vec_consume_pending_bind(int64_t slot_tok, int64_t inc_id,
 
 static void drain_all_live_dbs(AdmShell *sh);
 
-/* Shared R1 atomic-exchange + spin + CAS-sleep wait under call_mu. */
-static inline void shell_r1_dispatch_and_wait_locked(AdmShell *sh, bool stop_on_trap) {
-    atomic_store_explicit(&sh->r1_rep, 0u, memory_order_relaxed);
-    uint32_t prev = atomic_exchange_explicit(&sh->r1_req, 1u, memory_order_acq_rel);
-    if (prev == 2u) {
-        pthread_mutex_lock(&sh->q_mu);
-        pthread_cond_signal(&sh->q_cv_req);
-        pthread_mutex_unlock(&sh->q_mu);
-    }
-    for (int spin = 0; spin < ADM_R1_SPIN_ITERS; spin++) {
-        if (atomic_load_explicit(&sh->r1_rep, memory_order_acquire) == 1u) return;
-        adm_cpu_pause();
-    }
-    pthread_mutex_lock(&sh->q_mu);
-    uint32_t expected = 0u;
-    if (atomic_compare_exchange_strong_explicit(&sh->r1_rep, &expected, 2u,
-                                                memory_order_acq_rel, memory_order_acquire)) {
-        while (atomic_load_explicit(&sh->r1_rep, memory_order_acquire) == 2u &&
-               (!stop_on_trap || (!sh->trapped && sh->thread_running))) {
-            pthread_cond_wait(&sh->q_cv_rep, &sh->q_mu);
-        }
-    }
-    pthread_mutex_unlock(&sh->q_mu);
-}
-
 /* Shared serve-loop mutex/condvar send-and-wait under call_mu + q_mu. */
 static void shell_q_dispatch_and_wait_locked(AdmShell *sh) {
     sh->q_has_rep = false;
@@ -568,7 +539,9 @@ static int32_t shell_rpc(AdmShell *sh, const AdmRpc *q, pthread_mutex_t *release
         sh->q = *q;
         if (q->op == ADM_CMD_SHUTDOWN) sh->shutdown_requested = true;
         if (worker) {
-            shell_r1_dispatch_and_wait_locked(sh, st != 0);
+            atomic_store_explicit(&sh->r1_rep, 0u, memory_order_relaxed);
+            shell_r1_signal(sh, &sh->r1_req, &sh->q_cv_req);
+            shell_r1_wait(sh, &sh->r1_rep, &sh->q_cv_rep, st != 0);
             pthread_mutex_lock(&sh->q_mu);
         } else shell_q_dispatch_and_wait_locked(sh);
         down = worker ? atomic_load_explicit(&sh->r1_dead, memory_order_acquire) != 0 : !sh->q_has_rep;
@@ -1042,56 +1015,44 @@ static int32_t db_ensure_scratch_cap(AdmDbHandle *db, size_t need) {
     return ADM_OK;
 }
 
-static int32_t engine_buf_ensure(AdmDbHandle *db_scr, uint8_t **buf, size_t *cap, size_t need) {
-    if (db_scr != NULL) {
-        int32_t st = db_ensure_scratch_cap(db_scr, need);
-        if (st == ADM_OK) { *buf = db_scr->scratch_buf; *cap = db_scr->scratch_cap; }
-        return st;
-    }
-    uint8_t *nb = (uint8_t *)realloc(*buf, need);
-    if (nb == NULL) return ADM_ERR_CAPACITY_EXCEEDED;
-    *buf = nb; *cap = need;
-    return ADM_OK;
+/* Owned replies may grow in place. Never let realloc discard sensitive scratch without wiping. */
+static uint8_t *engine_buf(AdmDbHandle *db, uint8_t *owned, size_t need) {
+    if (!db) return realloc(owned, need);
+    return db_ensure_scratch_cap(db, need) == ADM_OK ? db->scratch_buf : NULL;
 }
 
-/* Unified ADMQ execute + ADMR read into either an allocated buffer (db_scr == NULL) or db_scr->scratch_buf. */
-static int32_t engine_exec_and_read_impl(AdmShell *sh, AdmDbHandle *db_scr, int64_t eh,
-                                         const uint8_t *req, size_t req_len,
-                                         uint8_t **out_buf, size_t *out_len) {
-    *out_buf = NULL; *out_len = 0u;
-    uint8_t *buf = NULL; size_t cap = 0u; int64_t got = 0; int32_t st = ADM_OK;
-    size_t read_cap = 0u;
-    if (sh->use_r1_direct && (db_scr != NULL || sh->r1_exec_into != NULL)) {
-        size_t want = (db_scr != NULL) ? ((req_len > 8192u && req_len <= ADM_ADMR_MAX_BYTES) ? req_len : 8192u) : 4096u;
-        if ((st = engine_buf_ensure(db_scr, &buf, &cap, want)) != ADM_OK) return st;
-        read_cap = cap;
-        st = shell_exec_read(sh, eh, req, req_len, buf, read_cap, &got);
-        if (st != ADM_OK) goto fail;
-        if (got < -ADM_ABI_SHORT_BUF_BIAS) {
-            int64_t need64 = adm_s_abi_short_buf_need(got, ADM_ABI_SHORT_BUF_BIAS, (int64_t)ADM_ADMR_MAX_BYTES);
-            if (need64 <= 0) { st = ADM_ERR_BAD_RECORD; goto fail; }
-            if ((st = engine_buf_ensure(db_scr, &buf, &cap, (size_t)need64)) != ADM_OK) goto fail;
-            read_cap = (size_t)need64; got = 0;
-            if ((st = shell_call_cmd(sh, ADM_CMD_READ, eh, buf, need64, &got)) != ADM_OK) goto fail;
+/* One EXEC per request. Only a fused short reply or a serve-loop hint needs a separate READ. */
+static int32_t engine_exec_and_read_impl(AdmShell *sh, AdmDbHandle *db, int64_t eh, const uint8_t *req,
+                                         size_t n, uint8_t **out_buf, size_t *out_len) {
+    *out_buf = NULL;
+    *out_len = 0;
+    uint8_t *buf = NULL;
+    bool fused = sh->use_r1_direct && (db || sh->r1_exec_into);
+    int64_t got = 0, cap = 0, st;
+    if (fused) {
+        cap = adm_s_exec_plan(0, n, 0, db != NULL);
+        buf = engine_buf(db, NULL, cap);
+        if (!buf) return ADM_ERR_CAPACITY_EXCEEDED;
+        if (db) cap = (int64_t)db->scratch_cap;
+        st = shell_exec_read(sh, eh, req, n, buf, cap, &got);
+    } else st = shell_call_cmd(sh, ADM_CMD_EXEC, eh, (void *)(uintptr_t)req, n, &got);
+    if (!st) st = adm_s_exec_plan(fused ? 2 : 1, got, cap, db != NULL);
+    if (st > 0) {
+        cap = fused ? st : got;
+        uint8_t *next = engine_buf(db, buf, st);
+        if (!next) st = ADM_ERR_CAPACITY_EXCEEDED;
+        else {
+            buf = next;
+            st = shell_call_cmd(sh, ADM_CMD_READ, eh, buf, cap, &got);
+            if (!st) st = adm_s_exec_plan(3, got, cap, 0);
         }
-    } else {
-        int64_t rlen = 0;
-        st = shell_call_cmd(sh, ADM_CMD_EXEC, eh, (void *)(uintptr_t)req, (int64_t)req_len, &rlen);
-        if (st != ADM_OK) return st;
-        if (rlen < 0) return map_abi_error(rlen);
-        if (rlen < 16 || rlen > (int64_t)ADM_ADMR_MAX_BYTES) return ADM_ERR_BAD_RECORD;
-        size_t need = (db_scr != NULL && (size_t)rlen < 4096u) ? 4096u : (size_t)rlen;
-        if ((st = engine_buf_ensure(db_scr, &buf, &cap, need)) != ADM_OK) return st;
-        read_cap = (size_t)rlen;
-        if ((st = shell_call_cmd(sh, ADM_CMD_READ, eh, buf, rlen, &got)) != ADM_OK) goto fail;
     }
-    if (got < 0) { st = map_abi_error(got); goto fail; }
-    if (got < 16 || (size_t)got > read_cap || got > (int64_t)ADM_ADMR_MAX_BYTES) { st = ADM_ERR_BAD_RECORD; goto fail; }
-    *out_buf = buf; *out_len = (size_t)got;
-    return ADM_OK;
-fail:
-    if (db_scr == NULL) free(buf);
-    return st;
+    if (st && !db) free(buf);
+    if (!st) {
+        *out_buf = buf;
+        *out_len = (size_t)got;
+    }
+    return (int32_t)st;
 }
 
 static int32_t engine_send_admq_raw(AdmShell *sh, int64_t engine_handle, const uint8_t *msg_data, size_t msg_len,
@@ -1204,7 +1165,7 @@ static int32_t shell_create_internal(const AdmConfig *cfg, const AdmEngineOps *o
             sh->thread_running = true;
         } else {
             pthread_mutex_lock(&sh->q_mu); sh->thread_running = true; pthread_mutex_unlock(&sh->q_mu);
-            if (pthread_create(&sh->db_thread, NULL, sh->use_r1_direct ? db_thread_r1_main : db_thread_main, sh) != 0) {
+            if (pthread_create(&sh->db_thread, NULL, db_thread_main, sh) != 0) {
                 pthread_mutex_lock(&sh->q_mu); sh->thread_running = false; atomic_store_explicit(&sh->r1_dead, 1u, memory_order_release);
                 pthread_mutex_unlock(&sh->q_mu); (void)adm_shell_destroy(sh); return ADM_ERR_IO;
             }
@@ -2499,36 +2460,34 @@ static int32_t deliver_admr_status_locked(AdmDbHandle *h, uint32_t status, uint8
     return deliver_pump_resp(h, msg, 21u, resp_buf, resp_cap, out_resp_len);
 }
 
-static int32_t decode_r1_read_rc(int64_t got, int64_t bias, int64_t short_thresh,
-                                 size_t eff_cap, size_t min_len, size_t *out_len) {
-    int64_t rv[5] = { got, bias, short_thresh, (int64_t)eff_cap, (int64_t)min_len }, olen = 0;
-    int32_t st = (int32_t)adm_s_classify_abi_reply(0, rv, &olen);
-    if (st == ADM_OK || st == ADM_ERR_CAPACITY_EXCEEDED) *out_len = (size_t)olen;
+/* size_t and int64_t are distinct types on Apple LP64. Callers initialize *len, preserved on plain errors. */
+static int32_t db_read_rc(int64_t got, int64_t bias, int64_t cut, size_t cap, int64_t minlen, size_t *len) {
+    int64_t olen = (int64_t)*len;
+    int32_t st = (int32_t)adm_s_read_rc(got, bias, cut, (int64_t)cap, minlen, &olen);
+    *len = (size_t)olen;
     return st;
 }
 
-/* Consume a saved response first, otherwise read the engine reply. */
-static int32_t db_read_response_locked(AdmDbHandle *h, uint8_t *resp_buf, size_t resp_cap,
-                                       size_t *out_resp_len) {
-    AdmShell *sh = h->shell;
-    if (atomic_load_explicit(&h->state, memory_order_acquire) != (int32_t)ADM_DB_LIVE) return ADM_ERR_POISONED;
-    if (!sh->thread_started || h->engine_handle < 1) return ADM_ERR_UNSUPPORTED_PLATFORM;
-    if (h->pending_pump_resp != NULL) {
-        *out_resp_len = h->pending_pump_len;
-        if (h->pending_pump_len > resp_cap) return ADM_ERR_CAPACITY_EXCEEDED;
-        if (resp_buf == NULL && h->pending_pump_len > 0u) return ADM_ERR_BAD_ARG;
-        if (h->pending_pump_len > 0u) memcpy(resp_buf, h->pending_pump_resp, h->pending_pump_len);
+/* READ uses an unbiased short count. Fused EXEC and PK reads reserve the first 64 ABI errors. */
+static int32_t db_read_response_locked(AdmDbHandle *h, uint8_t *buf, size_t cap, size_t *len) {
+    int32_t st = db_check_live(h);
+    if (st != ADM_OK) return st;
+    if (h->pending_pump_resp) {
+        *len = h->pending_pump_len;
+        if (*len > cap) return ADM_ERR_CAPACITY_EXCEEDED;
+        if (*len) memcpy(buf, h->pending_pump_resp, *len);
         clear_pending_pump_resp(h);
         return ADM_OK;
     }
-    size_t eff_cap = (resp_cap > ADM_ADMR_MAX_BYTES) ? ADM_ADMR_MAX_BYTES : resp_cap;
+    if (cap > ADM_ADMR_MAX_BYTES) cap = ADM_ADMR_MAX_BYTES;
     int64_t got = 0;
-    int32_t st = shell_call_cmd(sh, ADM_CMD_READ, h->engine_handle, resp_buf, (int64_t)eff_cap, &got);
-    return (st != ADM_OK) ? st : decode_r1_read_rc(got, 0, -(int64_t)ADM_ADMP_MIN_BYTES + 1, eff_cap, 16u, out_resp_len);
+    st = shell_call_cmd(h->shell, ADM_CMD_READ, h->engine_handle, buf, cap, &got);
+    return st ? st : db_read_rc(got, 0, 1 - (int64_t)ADM_ADMP_MIN_BYTES, cap, 16, len);
 }
 
-static int32_t db_req_precheck(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len, bool need_req,
-                               uint8_t *resp_buf, size_t resp_cap, size_t *out_len) {
+static __attribute__((noinline)) int32_t db_req_precheck(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len,
+                                                         bool need_req, uint8_t *resp_buf, size_t resp_cap,
+                                                         size_t *out_len) {
     int64_t v[8] = { (h != NULL && h->shell != NULL), need_req ? (req_buf != NULL) : 0, (int64_t)req_len,
                      (int64_t)ADM_ADMP_MIN_BYTES, (int64_t)ADM_ADMQ_MAX_BYTES, out_len != NULL,
                      resp_buf != NULL, (int64_t)resp_cap };
@@ -2578,68 +2537,59 @@ int32_t adm_db_exec_raw(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len, 
         if (st != ADM_OK || wrote_admr) { pthread_mutex_unlock(&h->op_mu); return st; }
     }
 
+    int64_t got = 0;
     if (sh->use_r1_direct) {
         clear_pending_pump_resp(h);
-        size_t eff_cap = (resp_cap > ADM_ADMR_MAX_BYTES) ? ADM_ADMR_MAX_BYTES : resp_cap;
-        int64_t got = 0;
-        st = shell_exec_read(sh, h->engine_handle, req_buf, req_len, resp_buf, eff_cap, &got);
+        if (resp_cap > ADM_ADMR_MAX_BYTES) resp_cap = ADM_ADMR_MAX_BYTES;
+        st = shell_exec_read(sh, h->engine_handle, req_buf, req_len, resp_buf, resp_cap, &got);
         pthread_mutex_unlock(&h->op_mu);
-        return (st != ADM_OK) ? st : decode_r1_read_rc(got, ADM_ABI_SHORT_BUF_BIAS, -ADM_ABI_SHORT_BUF_BIAS, eff_cap, 16u, out_resp_len);
+        return st ? st : db_read_rc(got, 64, -64, resp_cap, 16, out_resp_len);
     }
-
-    int64_t rlen = 0;
-    st = shell_call_cmd(sh, ADM_CMD_EXEC, h->engine_handle, (void *)(uintptr_t)req_buf, (int64_t)req_len, &rlen);
-    if (st == ADM_OK) {
-        if (rlen < 0) st = map_abi_error(rlen);
-        else if (rlen < 16 || rlen > (int64_t)ADM_ADMR_MAX_BYTES) st = ADM_ERR_BAD_RECORD;
-        else { clear_pending_pump_resp(h); st = db_read_response_locked(h, resp_buf, resp_cap, out_resp_len); }
+    st = shell_call_cmd(sh, ADM_CMD_EXEC, h->engine_handle, (void *)(uintptr_t)req_buf, req_len, &got);
+    if (!st) st = (int32_t)adm_s_exec_plan(1, got, 0, 0);
+    if (st > 0) {
+        clear_pending_pump_resp(h);
+        st = db_read_response_locked(h, resp_buf, resp_cap, out_resp_len);
     }
     pthread_mutex_unlock(&h->op_mu);
     return st;
 }
 
-/* Shared direct R1 read dispatch for adm_db_get_pk and adm_db_range_pk (inlined at -O2). */
-static inline int32_t db_r1_direct_read(AdmDbHandle *h, int32_t cmd, int64_t a0, int64_t a1, int64_t a2,
-                                        int64_t a3, bool immediate_promote, uint8_t *out_buf, size_t out_cap,
-                                        size_t *out_len) {
+/* Both PK operations borrow args until the synchronous RPC returns. */
+static int32_t db_r1_direct_read(AdmDbHandle *h, bool range, int64_t args[4], uint8_t *buf, size_t cap, size_t *len) {
+    if (!h || !h->shell || !len || (!buf && cap) ||
+        !adm_s_pk_args_ok(args[0], args[1], args[2], args[3], range)) return ADM_ERR_BAD_ARG;
+    *len = 0;
     AdmShell *sh = h->shell;
-    size_t eff_cap = (out_cap > ADM_ADMR_MAX_BYTES) ? ADM_ADMR_MAX_BYTES : out_cap;
-    int64_t got = 0;
+    if (!shell_check_direct_owner(sh)) return ADM_ERR_LOCKED;
     pthread_mutex_t *mu = sh->direct_caller_mode ? NULL : &h->op_mu;
     if (mu) pthread_mutex_lock(mu);
-    int32_t st = db_check_live(h);
-    bool available = cmd == ADM_CMD_GET_PK ? sh->r1_get_pk != NULL : sh->r1_range_pk != NULL;
-    if (st == ADM_OK && (!sh->use_r1_direct || !available)) st = ADM_ERR_UNSUPPORTED_PLATFORM;
-    if (st != ADM_OK) {
+    bool available = sh->use_r1_direct && (range ? sh->r1_range_pk != NULL : sh->r1_get_pk != NULL);
+    int32_t st = (int32_t)adm_s_live(atomic_load_explicit(&h->state, memory_order_acquire), sh->thread_started,
+                                     h->engine_handle, available, 0);
+    if (st) {
         if (mu) pthread_mutex_unlock(mu);
         return st;
     }
-    db_maybe_promote_lazy_readahead(h, immediate_promote);
-    int64_t args[] = { a0, a1, a2, a3 };
-    AdmRpc q = { .op = cmd, .h = h->engine_handle, .ptr = args, .dst = out_buf, .cap = (int64_t)eff_cap };
+    db_maybe_promote_lazy_readahead(h, range);
+    if (cap > ADM_ADMR_MAX_BYTES) cap = ADM_ADMR_MAX_BYTES;
+    int64_t got = 0;
+    AdmRpc q = { .op = range ? ADM_CMD_RANGE_PK : ADM_CMD_GET_PK, .h = h->engine_handle,
+                 .ptr = args, .dst = buf, .cap = (int64_t)cap };
     st = shell_rpc(sh, &q, mu, &got);
-    if (st != ADM_OK) return st;
-    return decode_r1_read_rc(got, ADM_ABI_SHORT_BUF_BIAS, -ADM_ABI_SHORT_BUF_BIAS, eff_cap, 0u, out_len);
+    return st ? st : db_read_rc(got, 64, -64, cap, 0, len);
 }
 
 /* Direct in-process point PK lookup (writes raw Mv [found, row-or-null] into out_buf[0..out_cap)). */
 int32_t adm_db_get_pk(AdmDbHandle *h, int64_t tid, int64_t pk, uint8_t *out_buf, size_t out_cap,
                       size_t *out_len) {
-    if (h == NULL || h->shell == NULL || out_len == NULL || (out_buf == NULL && out_cap > 0u) ||
-        adm_s_pk_args_ok(tid, pk, 0, 0, 0) == 0) return ADM_ERR_BAD_ARG;
-    *out_len = 0u;
-    if (!shell_check_direct_owner(h->shell)) return ADM_ERR_LOCKED;
-    return db_r1_direct_read(h, ADM_CMD_GET_PK, tid, pk, 0, 0, false, out_buf, out_cap, out_len);
+    return db_r1_direct_read(h, false, (int64_t[4]){ tid, pk }, out_buf, out_cap, out_len);
 }
 
 /* Direct in-process PK range scan (writes raw Mv [rows...] into out_buf[0..out_cap)). */
 int32_t adm_db_range_pk(AdmDbHandle *h, int64_t tid, int64_t lo, int64_t hi, int64_t limit,
                         uint8_t *out_buf, size_t out_cap, size_t *out_len) {
-    if (h == NULL || h->shell == NULL || out_len == NULL || (out_buf == NULL && out_cap > 0u) ||
-        adm_s_pk_args_ok(tid, lo, hi, limit, 1) == 0) return ADM_ERR_BAD_ARG;
-    *out_len = 0u;
-    if (!shell_check_direct_owner(h->shell)) return ADM_ERR_LOCKED;
-    return db_r1_direct_read(h, ADM_CMD_RANGE_PK, tid, lo, hi, limit, true, out_buf, out_cap, out_len);
+    return db_r1_direct_read(h, true, (int64_t[4]){ tid, lo, hi, limit }, out_buf, out_cap, out_len);
 }
 
 /* --------------------------------------------------------------------------
@@ -2648,8 +2598,8 @@ int32_t adm_db_range_pk(AdmDbHandle *h, int64_t tid, int64_t lo, int64_t hi, int
 
 static int32_t db_check_live(AdmDbHandle *h) {
     if (h == NULL || h->shell == NULL) return ADM_ERR_BAD_ARG;
-    int64_t lv[7] = { 0, atomic_load_explicit(&h->state, memory_order_acquire), h->shell->thread_started, h->engine_handle, 1, 0, 0 };
-    return (int32_t)adm_s_core_op_plan(5, NULL, 0, lv, NULL);
+    return (int32_t)adm_s_live(atomic_load_explicit(&h->state, memory_order_acquire),
+                               h->shell->thread_started, h->engine_handle, 1, 0);
 }
 
 static void clear_pending_pump_resp(AdmDbHandle *h) {
@@ -3953,9 +3903,8 @@ static int32_t db_vec_lock_preflight(AdmDbHandle *h, bool materialize, bool reje
     if (!shell_check_direct_owner(sh)) return ADM_ERR_LOCKED;
     if (sh->ops.profile_level == NULL || sh->ops.profile_level() < 3) return ADM_ERR_UNSUPPORTED_PROFILE;
     pthread_mutex_lock(&h->op_mu);
-    int64_t lv[7] = { 0, atomic_load_explicit(&h->state, memory_order_acquire), sh->thread_started,
-                      h->engine_handle, h->vec_api_supported, reject_sealed, h->sealed };
-    int32_t st = (int32_t)adm_s_core_op_plan(5, NULL, 0, lv, NULL);
+    int32_t st = (int32_t)adm_s_live(atomic_load_explicit(&h->state, memory_order_acquire), sh->thread_started,
+                                     h->engine_handle, h->vec_api_supported, reject_sealed && h->sealed);
     if (st == ADM_OK && materialize && h->open_end_deferred) st = db_ensure_writable_materialized_locked(h, NULL);
     if (st != ADM_OK) pthread_mutex_unlock(&h->op_mu);
     return st;
