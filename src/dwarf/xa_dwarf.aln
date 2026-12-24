@@ -325,22 +325,32 @@
         (cons (substring l 0 (fx+ us 1)) (substring l (fx+ us 1) (string-length l)))
         (cons "" l)))
     (cons "" l)))
+;; Record `(lam-key -> owner-fid)` into `m` when label `l` is `[_c<k>_]xclo_lam_t_<idx>` or `[_c<k>_]xclo_lam_f<fid>_<idx>`.
+(def- xa-dw-lam-owner-one (l m)
+  (let* ((cs (if (stringp l) (xa-dw-chunk-split l) (cons "" ""))) (r (cdr cs)))
+    (cond
+      ((xa-dw-prefix-p r "xclo_lam_t_")
+       (let ((idx (xa-dw-digits r 11)))
+         (if (null idx) m (put m (xa-dw-lam-key (car cs) idx) -1))))
+      ((xa-dw-prefix-p r "xclo_lam_f")
+       (let* ((us (string-find r "_" 10))
+              (fid (if (fx< us 0) nil (xa-dw-digits (substring r 0 us) 10)))
+              (idx (if (fx< us 0) nil (xa-dw-digits r (fx+ us 1)))))
+         (if (or (null fid) (null idx)) m (put m (xa-dw-lam-key (car cs) idx) fid))))
+      (t m))))
 ;; Lambda key (chunk prefix and index) -> owner fid map (-1 for a top-level lambda) from the `xclo_lam_f<fid>_<idx>` /
 ;; `xclo_lam_t_<idx>` closure labels of the label table, chunk-prefixed or not.
 (def xa-dw-lam-owners (lbls m)
-  (if (null lbls)
+  (if (null lbls) m (xa-dw-lam-owners (cdr lbls) (xa-dw-lam-owner-one (car lbls) m))))
+;; Extract `(lam-key -> owner-fid)` from raw `xcmdata` label directives (`(0 xclo_lam_*)`) so `-g` ELF DWARF keeps
+;; exact `<owner>.lambda<idx>` names even after unreferenced 40-byte `xclo_lam_*` closure records are shaken from `.data`.
+(def xa-dw-xcmdata-lam-owners (xs m)
+  (if (null xs)
     m
-    (let* ((l (car lbls)) (cs (if (stringp l) (xa-dw-chunk-split l) (cons "" ""))) (r (cdr cs)))
-      (cond
-        ((xa-dw-prefix-p r "xclo_lam_t_")
-         (let ((idx (xa-dw-digits r 11)))
-           (xa-dw-lam-owners (cdr lbls) (if (null idx) m (put m (xa-dw-lam-key (car cs) idx) -1)))))
-        ((xa-dw-prefix-p r "xclo_lam_f")
-         (let* ((us (string-find r "_" 10))
-                (fid (if (fx< us 0) nil (xa-dw-digits (substring r 0 us) 10)))
-                (idx (if (fx< us 0) nil (xa-dw-digits r (fx+ us 1)))))
-           (xa-dw-lam-owners (cdr lbls) (if (or (null fid) (null idx)) m (put m (xa-dw-lam-key (car cs) idx) fid)))))
-        (t (xa-dw-lam-owners (cdr lbls) m))))))
+    (let ((it (car xs)))
+      (if (and (pairp it) (equal (car it) 0) (pairp (cdr it)) (stringp (nth 1 it)))
+        (xa-dw-xcmdata-lam-owners (cdr xs) (xa-dw-lam-owner-one (nth 1 it) m))
+        (xa-dw-xcmdata-lam-owners (cdr xs) m)))))
 ;; Key of lambda `idx` of the lowering chunk with label prefix `pfx`.
 (def- xa-dw-lam-key (pfx idx) (string-append pfx (number-to-string idx)))
 ;; Source name of a user-code label (`xfn_<fid>`, `[_c<k>_]xfn_lam_<idx>`, the top-level init, `xfn:<name>`), or nil
@@ -1676,14 +1686,15 @@
 ;; ---------------------------------------------------------------------------
 
 ;; ELF finisher of every M4b x86-64 codegen path: an ordinary build gets `xa-stream-finish-elf-opts` unchanged; a
-;; module flagged `:dbg` gets `#(xa-dwarf-capture layout funs ftypes dbg-ctx)` instead, carrying the finisher's
-;; layout, function table, type table, and `:dbg` metadata up to `xa-compile-air-m4b-elf-dbg`.
+;; module flagged `:dbg` gets `#(xa-dwarf-capture layout funs ftypes dbg-ctx lam-owners)` instead, carrying the
+;; finisher's layout, function table, type table, `:dbg` metadata, and pre-shake `xcmdata` lambda-owner map up to
+;; `xa-compile-air-m4b-elf-dbg`.
 (def xa-dwarf-finish-elf (cmod sst rtdata udata note-desc)
   (let ((out (if (null (xa-cmod-xcmdbg cmod))
                (xa-stream-finish-elf-opts sst rtdata udata 0 note-desc)
                (vec 'xa-dwarf-capture (xa-stream-finish-elf-parts sst rtdata udata 0 note-desc) (xa-cmod-xcmfuns cmod)
                     (let ((tt (xa-cmod-typtbl cmod))) (if (pairp tt) (car tt) nil))
-                    (xa-cmod-xcmdbg cmod)))))
+                    (xa-cmod-xcmdbg cmod) (xa-dw-xcmdata-lam-owners (xa-cmod-xcmdata cmod) (map))))))
     (if (xa-on-cmod-on-p cmod)
       (vec 'xa-on-elf out (xa-on-cmod-get-fns cmod) (xa-on-cmod-get-ev cmod))
       out)))
@@ -2062,7 +2073,7 @@
          (lmap (xa-dw-code-labels (map-keys tbl) tbl lo hi (map)))
          (sc (xa-dw-scan-sources usrcs))
          (ctx (vec lmap (xa-dw-fid-names (if (null funs) nil (map-keys funs)) funs (map))
-                   (xa-dw-lam-owners (map-keys tbl) (map)) (at sc 0) (at sc 1)
+                   (xa-dw-lam-owners (map-keys tbl) (if (and (fx> (vec-len cap) 5) (mapp (at cap 5))) (at cap 5) (map))) (at sc 0) (at sc 1)
                    (xa-dw-scan-rt-sources rsrcs 1 (map) a64) (fx+ (length rsrcs) 1)))
          (fs (xa-dw-fill-lines (xa-dw-fn-records (xa-dwc-isort (map-keys lmap)) hi ctx nil) (at sc 2)))
          (frames (xa-dw-debug-frame (substring img codeoff (at parts 2)) lo (xa-dw-cfi-funcs fs lo nil) a64))

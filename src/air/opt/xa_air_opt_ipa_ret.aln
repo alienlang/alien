@@ -1474,13 +1474,13 @@
 (def xa-air-r3ip-cands (fns ptw-m bad-m cnts hot-p acc)
   (if (null fns) acc
     (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (at (xa-air-fn-attrs fn)) (blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (big-p (eq hot-p 'big))
-           (st (if big-p (get cnts nm) nil)) (one1 (and big-p (pairp st) (fx= (car st) 1) (fx<= (cdr st) 2)))
+           (st (if big-p (get cnts nm) nil)) (one1 (and big-p (pairp st) (fx= (car st) 1) (fx= (cdr st) 1)))
            (ok0 (and (has ptw-m nm) (not (has bad-m nm)) (xa-air-opt-licm-tag-p at "loop-opt")
                      (not (xa-air-v-has-attr-p at "opt-size")) (not (xa-air-v-has-attr-p at "wproof-body"))
                      (not (xa-air-v-has-attr-p at "acr-preempt")) (not (xa-air-v-has-attr-p at "ffi-export"))
                      (not (xa-air-opt-h-inline-fn-forbidden-attr-p fn)) (fx= (xa-list-len (xa-air-fn-rets fn)) 1) (fx>= nb 1)
                      (cond (big-p
-                            (and (not (xa-air-v-has-attr-p at "wasm-compact")) (not (xa-air-v-has-attr-p at "wasm-compact-mod")) (or (not (xa-air-v-has-attr-p at "tgt-wasm")) (and one1 (fx= (cdr st) 1)))
+                            (and (not (xa-air-v-has-attr-p at "wasm-compact")) (not (xa-air-v-has-attr-p at "wasm-compact-mod")) (or (not (xa-air-v-has-attr-p at "tgt-wasm")) one1)
                                  (fx> nb 36) (fx<= nb (if one1 220 128)) (pairp st) (fx= (car st) 1) (fx<= (cdr st) 4) (xa-air-r2-has-lh-p blocks 0 nb)))
                            (hot-p (and (not (xa-air-v-has-attr-p at "tgt-wasm")) (fx> nb 24) (fx<= nb 36))) (t (fx<= nb 24)))
                      (fx= (xa-list-len (xa-air-blk-params (vec-ref blocks 0))) (xa-list-len (xa-air-fn-params fn)))))
