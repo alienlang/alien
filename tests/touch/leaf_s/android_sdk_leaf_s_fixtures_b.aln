@@ -4,7 +4,60 @@
   (import sh :as sh)
   (import str :as s)
   (export c11-unit-src-13 jvm-runner-part-26 jvm-runner-part-27 jvm-runner-part-28 jvm-runner-part-29
-          jvm-runner-part-30 jvm-runner-part-31 c11-style jvm-style check-style-mutants)
+          jvm-runner-part-30 jvm-runner-part-31 c11-style jvm-style check-style-mutants button-stub)
+
+  ;; Give the button a mutable theme background, as on Android's in-place solid color path.
+  (def button-stub () -> str
+    (cat
+      "package android.widget;\n"
+      "import android.content.Context;\n"
+      "import android.content.res.ColorStateList;\n"
+      "import android.graphics.drawable.ColorDrawable;\n"
+      "public class Button extends TextView {\n"
+      "  public Button(Context c) {\n"
+      "    super(c);\n"
+      "    clickable = true;\n"
+      "    bg = new ColorDrawable(0xFF010203);\n"
+      "    colors = new ColorStateList(0xFF111111, true);\n"
+      "  }\n"
+      "}\n"))
+
+  ;; Exercise the tagged adapter and the shared raw MOVE/UP boundary under both memory checkers.
+  (def- c11-motion () -> str
+    (cat
+      "  {\n"
+      "    int64_t g[13] = {-1}, out[4] = {0}, saved[13];\n"
+      "    const int64_t d = (int64_t)fbits(2.0f) << 32;\n"
+      "    const int64_t down = d | 0x1f0092;\n"
+      "    assert(am_sdk_s_gesture_sample(NULL, 13, 0, 0, 0, 0, 0, out) == -1);\n"
+      "    assert(am_sdk_s_gesture_sample(g, 12, 0, 0, 0, 0, 0, out) == -1);\n"
+      "    assert(am_sdk_s_gesture_sample(g, 13, 0, 0, 0, 0, 0, NULL) == -1);\n"
+      "    assert(am_sdk_s_gesture_sample(g, 13, 0, 0, 0, 16, 0, out) == -1);\n"
+      "    g[5] = 77;\n"
+      "    g[7] = 78;\n"
+      "    memcpy(saved, g, sizeof g);\n"
+      "    int64_t bad[] = {128, d, down | 1, down | 32, down | 64, down | 0x200000, INT64_MAX,\n"
+      "        INT64_C(0x7f80000100000080), INT64_C(0x7fc0000000000080), INT64_MIN | down,\n"
+      "        (int64_t)UINT64_C(0xff80000000000080), (int64_t)UINT64_C(0xc000000000000080)};\n"
+      "    for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) {\n"
+      "      assert(am_sdk_s_gesture_op(g, 13, 4, 5, 0, 0, bad[i], 0, out) == -1);\n"
+      "    }\n"
+      "    assert(am_sdk_s_gesture_op(g, 13, 4, 5, INT64_MAX, 0, down, 0, out) == -1);\n"
+      "    assert(am_sdk_s_gesture_op(g, 13, 4, 5, 0, INT64_MIN, down, 0, out) == -1);\n"
+      "    assert(!memcmp(g, saved, sizeof g));\n"
+      "    int32_t x = (int32_t)fbits(-1.5f), y = (int32_t)fbits(0.5f);\n"
+      "    assert(am_sdk_s_gesture_op(g, 13, 4, 5, x, y, down, 0, out) == 259);\n"
+      "    assert(g[0] == 31 && g[1] == 5 && g[2] == -8 && g[3] == 8);\n"
+      "    assert(am_sdk_s_gesture_op(g, 13, 4, 9, 0, 0, d | 0x192, 0, out) == 256 && g[0] == 31);\n"
+      "    assert(am_sdk_s_gesture_op(g, 13, 4, 9, fbits(94.5f), y, d | 0x193, 0, out) == 273);\n"
+      "    assert(g[0] == -1 && out[0] == 2 && out[1] == 768 && out[2] == 0 && out[3] == 4);\n"
+      "    assert(!memcmp(g + 5, saved + 5, 8 * sizeof *g));\n"
+      "    const int64_t inf = INT64_C(0x7f80000000000000);\n"
+      "    assert(am_sdk_s_gesture_op(g, 13, 4, 5, x, y, inf | 0x1f0092, 0, out) == 259);\n"
+      "    assert(g[0] == 31 && g[1] == 5 && g[2] == 0 && g[3] == 0 && g[4] == 0);\n"
+      "    assert(am_sdk_s_gesture_op(g, 13, 4, 9, fbits(94.5f), y, inf | 0x193, 0, out) == 257);\n"
+      "    assert(g[0] == -1 && g[4] == 0);\n"
+      "  }\n"))
 
   ;; Check text plan packing independently, including rejected IDs and the unchanged raw IME state ABI.
   (def- c11-text-plan () -> str
@@ -191,6 +244,7 @@
   ;; Compare tagged plans to the old raw writes with independent Java rounding, including invalid IDs and buffers.
   (def c11-style () -> str
     (cat
+      (c11-motion)
       (c11-anim-frame)
       (c11-pool-reset)
       (c11-chrome-walk)
@@ -775,6 +829,242 @@
       "    return r.state[19] == 112 && outerApplied(v) ? 0 : 134;\n"
       "  }\n"))
 
+  ;; Drive the old physical-coordinate path against the real JNI plan, including non-finite coordinates.
+  (def- jvm-motion-parity () -> str
+    (cat
+      "  private static void motionParity() {\n"
+      "    RefGesture ref = new RefGesture();\n"
+      "    ref.bind(3, 10, 1);\n"
+      "    ref.bind(11, 11, 2);\n"
+      "    ref.bind(12, 12, 3);\n"
+      "    long[] g = ref.pack(), got = new long[4], want = new long[4];\n"
+      "    long down = 0x4000000000000092L;\n"
+      "    chk(TextMeasureCache.gestureOp(g, 4, 0, 0, 0, down, 0, g) == -1\n"
+      "        && TextMeasureCache.gestureOp(g, 4, 0, 0, 0, down, 0, new long[3]) == -1\n"
+      "        && TextMeasureCache.gestureOp(g, 4, 0, 0, 0, down | 32, 0, got) == -1\n"
+      "        && java.util.Arrays.equals(g, ref.pack()), \"motion rejects alias, short output and flags\");\n"
+      "    java.util.Random r = new java.util.Random(140061);\n"
+      "    float[] densities = {0.75f, 1f, 1.125f, 2f, 2.625f, 4f, Float.POSITIVE_INFINITY};\n"
+      "    int[] actions = {0, 1, 0, 2, 1, 0, 3, 0, 5, 1, 6, 0, 1};\n"
+      "    for (int i = 0; i < 100000; i++) {\n"
+      "      int action = actions[i % actions.length], pid = r.nextInt(32);\n"
+      "      float d = densities[r.nextInt(densities.length)];\n"
+      "      float x = i % 7 == 0 ? Float.intBitsToFloat(r.nextInt()) : r.nextInt(500) - 250.5f;\n"
+      "      float y = i % 9 == 0 ? Float.intBitsToFloat(r.nextInt()) : r.nextFloat() * 500f;\n"
+      "      int qx = Math.round(Math.round(x) / d * 16f), qy = Math.round(Math.round(y) / d * 16f);\n"
+      "      int f = r.nextInt(32) & (ref.ts[0] < 0 ? 30 : 31);\n"
+      "      long sy = r.nextInt(2), t = 120L * i;\n"
+      "      long facts = (long) Float.floatToRawIntBits(d) << 32 | pid << 16 | action << 8 | 128 | f;\n"
+      "      java.util.Arrays.fill(want, 0);\n"
+      "      int expected = 0;\n"
+      "      if (action == 0) expected = ref.fsm(0, pid, t, qx, qy, (f & 2) != 0);\n"
+      "      else if (action == 3 || action == 5) expected = ref.fsm(1, 0, 0, 0, 0, false);\n"
+      "      else if ((f & 1) != 0) {\n"
+      "        int flags = (action == 1 ? 1 : 0) | ((f & 18) == 18 ? 2 : 0) | (f & 12);\n"
+      "        expected = ref.moveUp(t, qx, qy, flags, sy, want);\n"
+      "      }\n"
+      "      int actual = TextMeasureCache.gestureOp(g, 4, t, Float.floatToRawIntBits(x),\n"
+      "          Float.floatToRawIntBits(y), facts, sy, got);\n"
+      "      chk(actual == 256 + expected && java.util.Arrays.equals(g, ref.pack())\n"
+      "          && java.util.Arrays.equals(got, want), \"motion parity \" + i);\n"
+      "    }\n"
+      "    System.out.println(\"[OK] SDK physical MotionEvent routing and q4: 100000 samples\");\n"
+      "  }\n"))
+
+  ;; Random streams through the installed listener and timer: every legal reply must pass the adapter checks.
+  (def- jvm-listener-parity () -> str
+    (cat
+      "  private static void listenerParity() {\n"
+      "    Context ctx = new Context();\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    b.setProfile(AmProtocol.PROFILE_WAVE3_V1);\n"
+      "    b.createView(9, AmProtocol.VIEW_BOX);\n"
+      "    RefGesture ref = new RefGesture();\n"
+      "    int[] events = {AmProtocol.EV_LONG_PRESS, AmProtocol.EV_SWIPE, AmProtocol.EV_REFRESH};\n"
+      "    for (int i = 0; i < 3; i++) b.bindEvent(9, events[i], i + 1, 1);\n"
+      "    ref.bind(3, 1, 1);\n"
+      "    ref.bind(11, 2, 1);\n"
+      "    ref.bind(12, 3, 1);\n"
+      "    b.setLongPressListener((n, h, ep) -> {});\n"
+      "    b.setSwipeListener((n, h, dir, dx, dy, ms, ep) -> {});\n"
+      "    b.setRefreshListener((n, h, dy, ep) -> {});\n"
+      "    AndroidViewTypes.NodeRecord rec = recOf(b, 9);\n"
+      "    java.util.Random r = new java.util.Random(140062);\n"
+      "    int queued = android.os.Handler.DELAYED.size();\n"
+      "    int[] actions = {0, 0, 0, 1, 1, 1, 2, 2, 3, 5, 6};\n"
+      "    long[] out = new long[4];\n"
+      "    int seen = 0, t = 0;\n"
+      "    float x = 0, y = 0;\n"
+      "    for (int i = 0; i < 40000; i++) {\n"
+      "      if (i == 30000) {\n"
+      "        ctx.getResources().getDisplayMetrics().density = Float.POSITIVE_INFINITY;\n"
+      "        b.refreshConfiguration(null);\n"
+      "      }\n"
+      "      float d = b.getDensity();\n"
+      "      if (rec.pendingLongPressRunnable != null && r.nextInt(4) == 0) {\n"
+      "        chk(android.os.Handler.DELAYED.remove(rec.pendingLongPressRunnable), \"timer not queued\");\n"
+      "        rec.pendingLongPressRunnable.run();\n"
+      "        ref.fsm(3, 0, 0, 0, 0, false);\n"
+      "      }\n"
+      "      int action = actions[r.nextInt(actions.length)], move = r.nextInt(4);\n"
+      "      t += r.nextInt(400);\n"
+      "      x += move == 0 ? r.nextInt(400) - 200 : move == 1 ? r.nextInt(5) - 2 : 0;\n"
+      "      y += move == 2 ? r.nextInt(400) - 100 : move == 1 ? r.nextInt(5) - 2 : 0;\n"
+      "      int qx = Math.round(Math.round(x) / d * 16f), qy = Math.round(Math.round(y) / d * 16f);\n"
+      "      int want = 0;\n"
+      "      if (action == 0) want = ref.fsm(0, 0, t, qx, qy, true);\n"
+      "      else if (action == 3 || action == 5) want = ref.fsm(1, 0, 0, 0, 0, false);\n"
+      "      else if (ref.ts[0] >= 0) want = ref.moveUp(t, qx, qy, (action == 1 ? 1 : 0) | 2, 0, out);\n"
+      "      boolean handled = motion(rec.view, action, t, x, y);\n"
+      "      chk(handled == (want >= 5) && java.util.Arrays.equals(java.util.Arrays.copyOf(rec.binds, 5), ref.ts),\n"
+      "          \"listener parity \" + i + \" reply \" + want);\n"
+      "      seen |= 1 << want;\n"
+      "    }\n"
+      "    int all = 1 | 1 << 1 | 1 << 3 | 1 << 5 | 1 << 9 | 1 << 17 | 1 << 25;\n"
+      "    chk(seen == all, \"listener parity reply coverage \" + seen);\n"
+      "    b.destroy();\n"
+      "    chk(android.os.Handler.DELAYED.size() == queued, \"stale timers after destroy\");\n"
+      "    System.out.println(\"[OK] SDK MotionEvent listener and timer: 40000 events, every legal reply\");\n"
+      "  }\n"))
+
+  ;; Pin setter identity and use a live timer as a canary for any write before malformed UP rejection.
+  (def- jvm-motion-probe () -> str
+    (cat
+      "  private static boolean motion(android.view.View v, int a, int t, float x, float y) {\n"
+      "    return v.dispatchTouchEvent(android.view.MotionEvent.obtain(0, t, a, x, y, 0));\n"
+      "  }\n"
+      "  // 1 handled, 0 not handled, -1 rejected with bindings and timer intact, -2 rejected after a write.\n"
+      "  private static int guarded(AndroidViewTypes.NodeRecord rec, int a, int t, float x, float y) {\n"
+      "    long[] save = rec.binds.clone();\n"
+      "    Runnable timer = rec.pendingLongPressRunnable;\n"
+      "    try {\n"
+      "      return motion(AndroidViewTypes.semanticView(rec), a, t, x, y) ? 1 : 0;\n"
+      "    } catch (UnsatisfiedLinkError e) {\n"
+      "      if (!\"Invalid SDK motion plan\".equals(e.getMessage())) throw e;\n"
+      "      return java.util.Arrays.equals(save, rec.binds) && rec.pendingLongPressRunnable == timer\n"
+      "          && (timer == null || android.os.Handler.DELAYED.contains(timer)) ? -1 : -2;\n"
+      "    }\n"
+      "  }\n"
+      "  private static int motionProbe(Context ctx, AndroidViewBackend b) {\n"
+      "    AndroidViewTypes.PooledButton button = (AndroidViewTypes.PooledButton) b.getMountedView(5);\n"
+      "    android.graphics.drawable.ColorDrawable theme =\n"
+      "        (android.graphics.drawable.ColorDrawable) button.defaultBackground;\n"
+      "    b.setPropInt(5, AmProtocol.PROP_BG_RGBA, 0x112233FF);\n"
+      "    android.graphics.drawable.Drawable solid = button.getBackground();\n"
+      "    if (solid == theme || theme.getColor() != 0xFF010203) return 135;\n"
+      "    b.setPropInt(5, AmProtocol.PROP_BG_RGBA, 0x443322FF);\n"
+      "    if (button.getBackground() != solid || theme.getColor() != 0xFF010203) return 136;\n"
+      "    b.createView(607, AmProtocol.VIEW_BOX);\n"
+      "    b.bindEvent(607, AmProtocol.EV_LONG_PRESS, 71, 21);\n"
+      "    b.bindEvent(607, AmProtocol.EV_SWIPE, 72, 22);\n"
+      "    b.bindEvent(607, AmProtocol.EV_REFRESH, 73, 23);\n"
+      "    AndroidViewTypes.NodeRecord rec = recOf(b, 607);\n"
+      "    android.view.View v = rec.view;\n"
+      "    long[] seen = new long[3];\n"
+      "    b.setLongPressListener((n, h, ep) -> seen[0]++);\n"
+      "    b.setSwipeListener((n, h, dir, dx, dy, ms, ep) -> {\n"
+      "      seen[0]++;\n"
+      "      if (n == 607 && h == 72 && dir == 2 && dx == 768 && dy == 8 && ms == 100 && ep == 22) {\n"
+      "        seen[1]++;\n"
+      "      }\n"
+      "      motion(v, 0, 200, 4, 8);\n"
+      "    });\n"
+      "    b.setRefreshListener((n, h, dy, ep) -> seen[2] = h == 73 && ep == 23 ? dy : -1);\n"
+      "    long calls = SdkLeafJniProbe.calls();\n"
+      "    int r = guarded(rec, 0, 10, -1.5f, 0.5f);\n"
+      "    if (r != 0 || rec.pendingLongPressRunnable == null) return r == -2 ? 152 : 137;\n"
+      "    if (rec.binds[2] != -8 || rec.binds[3] != 8 || SdkLeafJniProbe.calls() != calls + 1) return 138;\n"
+      "    Runnable timer = rec.pendingLongPressRunnable;\n"
+      "    r = guarded(rec, 1, 110, 94.5f, 1.5f);\n"
+      "    if (r == -1) return seen[0] == 0 && seen[2] == 0 ? 141 : 140;\n"
+      "    if (r != 1) return r == -2 ? 140 : 139;\n"
+      "    timer.run();\n"
+      "    if (seen[0] != 1 || seen[1] != 1 || rec.binds[1] != 200 || rec.binds[2] != 32\n"
+      "        || rec.pendingLongPressRunnable == null) return 142;\n"
+      "    if (!motion(v, 1, 550, 4, 136) || seen[2] != 1024) return 143;\n"
+      "    for (int cancel : new int[]{3, 5}) {\n"
+      "      motion(v, 0, 700, 1, 1);\n"
+      "      Runnable old = rec.pendingLongPressRunnable;\n"
+      "      r = guarded(rec, cancel, 720, 1, 1);\n"
+      "      if (r != 0) return r == -2 ? 152 : 144;\n"
+      "      old.run();\n"
+      "      if (rec.binds[0] != -1 || rec.pendingLongPressRunnable != null || seen[0] != 1) return 144;\n"
+      "      r = guarded(rec, 1, 760, 120, 1);\n"
+      "      if (r != 0 || seen[0] != 1 || rec.binds[4] != 4) return r == -2 ? 152 : 145;\n"
+      "    }\n"
+      "    motion(v, 0, 800, 5, 5);\n"
+      "    motion(v, 2, 830, 21.49f, 5);\n"
+      "    if (rec.pendingLongPressRunnable == null) return 146;\n"
+      "    r = guarded(rec, 2, 840, 21.5f, 5);\n"
+      "    if (r != 0 || rec.pendingLongPressRunnable != null) return r == -1 ? 155 : 147;\n"
+      "    motion(v, 0, 900, 5, 5);\n"
+      "    if (!motion(v, 1, 1400, 5, 5) || seen[0] != 2) return 148;\n"
+      "    motion(v, 0, 1500, 5, 5);\n"
+      "    long[] save = rec.binds.clone();\n"
+      "    Runnable pending = rec.pendingLongPressRunnable;\n"
+      "    try {\n"
+      "      pending.run();\n"
+      "    } catch (UnsatisfiedLinkError e) {\n"
+      "      if (!\"Invalid SDK timer plan\".equals(e.getMessage())) throw e;\n"
+      "      return seen[0] == 2 && java.util.Arrays.equals(rec.binds, save)\n"
+      "          && rec.pendingLongPressRunnable == pending ? 149 : 150;\n"
+      "    }\n"
+      "    r = guarded(rec, 1, 2050, 5, 5);\n"
+      "    if (r != 1 || seen[0] != 3) return r == -1 ? 154 : 151;\n"
+      "    // +Inf density maps every finite pixel to 0, so DOWN and UP still complete as before.\n"
+      "    android.util.DisplayMetrics dm = ctx.getResources().getDisplayMetrics();\n"
+      "    float density = dm.density;\n"
+      "    dm.density = Float.POSITIVE_INFINITY;\n"
+      "    b.refreshConfiguration(null);\n"
+      "    if (b.getDensity() != Float.POSITIVE_INFINITY) return 157;\n"
+      "    r = guarded(rec, 0, 2100, 40, 50);\n"
+      "    if (r != 0 || rec.binds[2] != 0 || rec.binds[3] != 0 || rec.pendingLongPressRunnable == null) return 156;\n"
+      "    r = guarded(rec, 1, 2600, 400, 500);\n"
+      "    if (r != 1 || seen[0] != 4 || rec.binds[0] != -1) return 156;\n"
+      "    dm.density = density;\n"
+      "    b.refreshConfiguration(null);\n"
+      "    b.destroyView(607);\n"
+      "    return scrollProbe(b);\n"
+      "  }\n"))
+
+  ;; A vertical scroll owner, an outstanding refresh and a scrolled list each forbid a dispatch the leaf could emit.
+  (def- jvm-scroll-probe () -> str
+    (cat
+      "  private static int scrollProbe(AndroidViewBackend b) {\n"
+      "    b.createView(608, AmProtocol.VIEW_SCROLL_VIEW);\n"
+      "    b.bindEvent(608, AmProtocol.EV_LONG_PRESS, 81, 31);\n"
+      "    b.bindEvent(608, AmProtocol.EV_SWIPE, 82, 32);\n"
+      "    b.bindEvent(608, AmProtocol.EV_REFRESH, 83, 33);\n"
+      "    AndroidViewTypes.NodeRecord rec = recOf(b, 608);\n"
+      "    int[] seen = new int[3];\n"
+      "    b.setLongPressListener((n, h, ep) -> seen[0]++);\n"
+      "    b.setSwipeListener((n, h, dir, dx, dy, ms, ep) -> seen[dir == 2 ? 1 : 0]++);\n"
+      "    b.setRefreshListener((n, h, dy, ep) -> seen[2]++);\n"
+      "    // Horizontal swipes stay legal on a vertical scroll owner.\n"
+      "    int r = guarded(rec, 0, 3000, 0, 0);\n"
+      "    if (r != 0 || guarded(rec, 1, 3100, 100, 0) != 1 || seen[1] != 1) return 161;\n"
+      "    int code = scrollRejects(rec, seen, 3200, 200, 0, 158);\n"
+      "    if (code != 0) return code;\n"
+      "    b.setPropInt(608, AmProtocol.PROP_REFRESHING, 1);\n"
+      "    code = scrollRejects(rec, seen, 3400, 0, 136, 159);\n"
+      "    if (code != 0) return code;\n"
+      "    b.setPropInt(608, AmProtocol.PROP_REFRESHING, 0);\n"
+      "    rec.scrollView.ss[TextMeasureCache.SS_COMMITTED_Y] = 16;\n"
+      "    code = scrollRejects(rec, seen, 3600, 0, 136, 160);\n"
+      "    if (code != 0) return code;\n"
+      "    b.destroyView(608);\n"
+      "    return 0;\n"
+      "  }\n"
+      "  // 0 when UP is inert, `rejected` when the adapter refuses the reply before any write, else 161.\n"
+      "  private static int scrollRejects(AndroidViewTypes.NodeRecord rec, int[] seen, int t, float y0, float y1,\n"
+      "      int rejected) {\n"
+      "    int[] before = seen.clone();\n"
+      "    if (guarded(rec, 0, t, 0, y0) != 0 || rec.pendingLongPressRunnable == null) return 161;\n"
+      "    int r = guarded(rec, 1, t + 100, 0, y1);\n"
+      "    if (!java.util.Arrays.equals(before, seen)) return 161;\n"
+      "    return r == 0 ? 0 : r == -1 ? rejected : 161;\n"
+      "  }\n"))
+
   ;; Exercise the same real JNI and backend paths in the baseline and mutants. Only the exact probe error counts.
   (def jvm-style () -> str
     (cat
@@ -860,9 +1150,14 @@
       "    if (et.getInputType() != 2 || !field.textField.suppressCallback) return 55;\n"
       "    int code = textProbe(b, et);\n"
       "    if (code == 0) code = bindProbe(b);\n"
+      "    if (code == 0) code = motionProbe(ctx, b);\n"
       "    b.destroy();\n"
       "    return code;\n"
       "  }\n"
+      (jvm-motion-probe)
+      (jvm-scroll-probe)
+      (jvm-motion-parity)
+      (jvm-listener-parity)
       (jvm-frame-probe)
       (jvm-rest-probe)
       (jvm-frame-parity)
@@ -1040,6 +1335,8 @@
   (def- jvm-style-parity () -> str
     (cat
       "  private static void styleParity() {\n"
+      "    motionParity();\n"
+      "    listenerParity();\n"
       "    frameParity();\n"
       "    textParity();\n"
       "    bindParity();\n"
@@ -1103,6 +1400,47 @@
       (vec "chrome" "frame == null && rec.transformAnimator == a" "false" "122")
       (vec "types" "animator == null || !zChanged(v)" "true" "126")
       (vec "chrome" "if (appZ) v.setZ" "if (false) v.setZ" "127")))
+
+  ;; A malformed UP must fail before writeback, callback delivery or removal of a pending long press.
+  (def- motion-specs () -> (list (vec str))
+    (list
+      (vec "chrome" "defBg instanceof ColorDrawable" "false" "135")
+      (vec "chrome" " && rec.view.getBackground() == defBg" "" "136")
+      (vec "leaf" "0 pid a0 x y arm out" "0 pid a0 x y 0 out" "137")
+      (vec "leaf" "am_sdk_s_f32_round a1) 0 db" "am_sdk_s_f32_round a2) 0 db" "138")
+      (vec "leaf" "(= (bit-and a3 18) 18)" "(= (bit-and a3 18) 16)" "139")
+      (vec "leaf" "(+ 256 (call-leaf am_sdk_s_gesture_sample" "(+ 0 (call-leaf am_sdk_s_gesture_sample" "141")
+      (vec "leaf" "(return (bit-or (bit-and r 7) (shl k 3)))" "(return 19)" "141")
+      (vec "leaf" "(ptr-put-i64! ts 4 bits)" "(ptr-put-i64! ts 4 16)" "141")
+      (vec "leaf" "(ptr-put-i64! ts 4 bits)" "(ptr-put-i64! ts 1 99)" "141")
+      (vec "leaf" "(ptr-put-i64! out 0 dir)" "(ptr-put-i64! out 0 4294967298)" "141")
+      (vec "leaf" "(ptr-put-i64! out 1 dx)" "(ptr-put-i64! out 1 4294968064)" "141")
+      (vec "leaf" "(ptr-put-i64! out 3 el)" "(ptr-put-i64! out 3 501)" "141")
+      (vec "leaf" "(ptr-put-i64! out 2 dy)" "(ptr-put-i64! out 2 -536870913)" "141")
+      (vec "chrome" "(int) out[3], g[B_SWIPE + 1]" "(int) out[3], g[B_SWIPE]" "142")
+      (vec "chrome" "(int) out[1], g[B_REFRESH + 1]" "(int) out[2], g[B_REFRESH + 1]" "143")
+      (vec "leaf" "(or (= action 3) (= action 5))" "(= action 3)" "144")
+      (vec "leaf" "(or (= action 3) (= action 5))" "(= action 5)" "144")
+      (vec "leaf" "(!= action 0) (= (bit-and a3 1) 0)" "(!= action 0) (= (bit-and a3 1) -1)" "145")
+      (vec "leaf" "(> dist 128)" "(>= dist 128)" "146")
+      (vec "leaf" "(> dist 128)" "(> dist 136)" "147")
+      (vec "leaf" "(>= el 500)" "(> el 500)" "148")
+      (vec "leaf" "(ptr-put-i64! ts 4 (bit-or bits 2))" "(ptr-put-i64! ts 4 10)" "149")
+      (vec "chrome" "g[4] = work[4];" "g[4] = 0;" "151")
+      (vec "leaf" "(ptr-put-i64! ts 4 bits)" "(ptr-put-i64! ts 4 3)" "141")
+      (vec "leaf" "(and (!= action 0) (= (bit-and a3 1) 0)) (return 256)"
+           "(or (= action 1) (and (!= action 0) (= (bit-and a3 1) 0))) (return 256)" "141")
+      (vec "leaf" "(+ 256 (call-leaf am_sdk_s_touch_fsm_op g g_len 1"
+           "(+ 255 (call-leaf am_sdk_s_touch_fsm_op g g_len 1" "144")
+      (vec "leaf" "(bit-or (ptr-load-i64 ts 4) 4)" "(ptr-load-i64 ts 4)" "144")
+      (vec "leaf" "(bit-or act 4) act)))" "act act)))" "154")
+      (vec "leaf" "(return r)))" "(return 0)))" "155")
+      (vec "leaf" "(ptr-put-i64! ts 4 (bit-or bits 2)) (return 1)"
+           "(ptr-put-i64! ts 4 (bit-or bits 2)) (return 0)" "149")
+      (vec "leaf" "(> db 2139095040)" "(>= db 2139095040)" "156")
+      (vec "leaf" "(bit-and a3 12)" "(bit-and a3 8)" "158")
+      (vec "leaf" "(bit-and a3 12)" "(bit-and a3 4)" "159")
+      (vec "leaf" "x y flags a4 out" "x y flags 0 out" "160")))
 
   ;; Missing ops fail at class load. Corrupt only non-probe results to exercise both live i64 guards.
   (def- pool-specs () -> (list (vec str))
@@ -1193,7 +1531,7 @@
       (vec "host" "target.setOnClickListener(act" "v.setOnClickListener(act" "71")
       (vec "host" "DIRTY_TAP, act != 7" "DIRTY_TAP, act != 8" "72")
       (vec "host" "rec.toggle.viewEpoch = viewEpoch;" "rec.toggle.viewEpoch = handlerId;" "73")
-      (vec "host" "act == 2, gestureHost" "act == 1, gestureHost" "75")
+      (vec "host" "act == 2, this" "act == 1, this" "75")
       (vec "host" "ts.handlerId == 0L ||" "" "74")
       (vec "host" "rec.incarnation != incarnation ||" "" "78")
       (vec "host" "startFeedbackScale(rec, 0.94f" "startFeedbackScale(rec, 0.95f" "79")
@@ -1269,7 +1607,7 @@
                           target "-O2")))
       (if (style-run java cls so "0")
         (style-loop java javac wd cls so leaf hosts compile link
-          (append (frame-specs) (append (pool-specs) (append (walk-specs) (style-specs)))) 0)
+          (append (motion-specs) (append (frame-specs) (append (pool-specs) (append (walk-specs) (style-specs))))) 0)
         -1)))
 
   ;; Emit the C11 exhaustive sweep of am_sdk_s_m3_tint_plan against the replaced Java branch shapes.

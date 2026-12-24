@@ -33,20 +33,12 @@ final class AndroidViewModalPresenter {
 
     private static final PresentationEntry[] EMPTY_PRESENTATIONS = new PresentationEntry[0];
 
-    interface Host {
-        int q4ToPx(int q4);
-        int profile();
-        long activeRootId();
-        AmProtocol.LongObjMap<NodeRecord> nodes();
-        AlienViewBackend.DismissModalListener dismissModalListener();
-    }
-
     private final Context context;
     private final FrameLayout rootContainer;
     private final FrameLayout mainLayer;
     private final FrameLayout modalLayer;
     private final FrameLayout transitionOverlayLayer;
-    private final Host host;
+    private final AndroidViewBackend host;
 
     private final List<Dialog> activeSheetDialogs = new ArrayList<>();
     private PresentationEntry[] activePresentations = EMPTY_PRESENTATIONS;
@@ -58,7 +50,7 @@ final class AndroidViewModalPresenter {
 
     AndroidViewModalPresenter(Context context, FrameLayout rootContainer,
                               FrameLayout mainLayer, FrameLayout modalLayer,
-                              FrameLayout transitionOverlayLayer, Host host) {
+                              FrameLayout transitionOverlayLayer, AndroidViewBackend host) {
         this.context = context;
         this.rootContainer = rootContainer;
         this.mainLayer = mainLayer;
@@ -105,7 +97,7 @@ final class AndroidViewModalPresenter {
     private void dispatchDismiss(long rootNodeId, int depth) {
         AlienViewBackend.DismissModalListener l = host.dismissModalListener();
         if (l == null) return;
-        NodeRecord rec = host.nodes().get(rootNodeId);
+        NodeRecord rec = host.node(rootNodeId);
         l.onDismissModal(rootNodeId, rec != null ? rec.binds[TextMeasureCache.B_DISMISS] : 0L, depth,
             rec != null ? rec.binds[TextMeasureCache.B_DISMISS + 1] : 1L);
     }
@@ -165,9 +157,9 @@ final class AndroidViewModalPresenter {
         }
         long[] out = new long[2];
         int kind = TextMeasureCache.modalDiff(
-            packEntries(prev), prev.length, packEntries(entries), entries.length, 0, host.activeRootId(), out);
+            packEntries(prev), prev.length, packEntries(entries), entries.length, 0, host.getActiveRootId(), out);
         /* The pushed (out[1]) or popped (out[0]) screen root opts out with its own nav transition prop. */
-        NodeRecord rec = (kind != 0) ? host.nodes().get(kind == 1 ? out[1] : out[0]) : null;
+        NodeRecord rec = (kind != 0) ? host.node(kind == 1 ? out[1] : out[0]) : null;
         if (kind == 0 || (rec != null && rec.hasFlag(TextMeasureCache.NF_HAS_NAV_TRANS))) {
             return transition;
         }
@@ -182,7 +174,7 @@ final class AndroidViewModalPresenter {
         boolean animated = (effective != null && effective.isAnimated()
             && ValueAnimator.areAnimatorsEnabled());
         if (animated) {
-            NodeRecord outRec = (effective.outgoingRootId != 0L) ? host.nodes().get(effective.outgoingRootId) : null;
+            NodeRecord outRec = (effective.outgoingRootId != 0L) ? host.node(effective.outgoingRootId) : null;
             View outgoing = (outRec != null) ? outRec.view : null;
             if (outgoing != null) {
                 int w = outgoing.getWidth();
@@ -206,7 +198,7 @@ final class AndroidViewModalPresenter {
         if (entries != null && entries.length > 0) {
             pendingFocusRootId = entries[entries.length - 1].rootNodeId;
         } else {
-            pendingFocusRootId = host.activeRootId();
+            pendingFocusRootId = host.getActiveRootId();
         }
     }
 
@@ -236,7 +228,6 @@ final class AndroidViewModalPresenter {
         }
         activePresentations = entries.clone();
         modalLayer.setVisibility(View.VISIBLE);
-        final AmProtocol.LongObjMap<NodeRecord> nodes = host.nodes();
         for (int i = 0; i < entries.length; i++) {
             final PresentationEntry entry = entries[i];
             final int resultingDepth = i;
@@ -247,7 +238,7 @@ final class AndroidViewModalPresenter {
             scrim.setOnClickListener(v -> {
                 if (entry.presKind != AmProtocol.PRES_NAV) dispatchDismiss(entry.rootNodeId, resultingDepth);
             });
-            NodeRecord screenRec = nodes.get(entry.rootNodeId);
+            NodeRecord screenRec = host.node(entry.rootNodeId);
             if (entry.presKind == AmProtocol.PRES_SHEET && screenRec != null) {
                 /* Pure-View bottom-sheet Dialog (zero Material dep, ALIEN-UI-DESIGN s2.2.G):
                  * wraps sheet root in ScrollView for 100% reachability at medium & large detents

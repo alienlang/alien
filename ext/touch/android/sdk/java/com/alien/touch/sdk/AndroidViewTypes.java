@@ -73,18 +73,13 @@ final class AndroidViewTypes {
     static final int DIRTY_IMAGE_TINT = 1 << 16;
     static final int DIRTY_IMAGE_DRAWABLE = 1 << 17;
 
-    interface ScrollHost {
-        float density();
-        AlienViewBackend.ScrollListener scrollListener();
-    }
-
     /**
      * ScrollView wrapper hosting a bounded rebased AlienLayoutViewGroup surface. Its scroll host state (jump/gen
      * watermarks, LazyList window, deferred physical offset, velocity sampling) lives in {@link #ss} and runs in
      * Typed Alien-S (am_sdk_s_scroll_host_op / am_sdk_s_list_window_op); Java only moves the View.
      */
     static final class AlienScrollView extends ScrollView {
-        final ScrollHost host;
+        final AndroidViewBackend host;
         final long nodeId;
         final AlienLayoutViewGroup surface;
         boolean suppressScrollCallback;
@@ -94,7 +89,7 @@ final class AndroidViewTypes {
         final long[] ss = new long[TextMeasureCache.SCROLL_WORDS];
         final long[] scrollOut = new long[4];
 
-        AlienScrollView(Context ctx, ScrollHost host, long nodeId, boolean isLazyList, long bindIncarnation) {
+        AlienScrollView(Context ctx, AndroidViewBackend host, long nodeId, boolean isLazyList, long bindIncarnation) {
             super(ctx);
             this.host = host;
             this.nodeId = nodeId;
@@ -138,7 +133,7 @@ final class AndroidViewTypes {
 
         /** am_sdk_s_scroll_host_op `op` (0..4, 6, 7) over {@link #ss}; outputs land in {@link #scrollOut}. */
         int hostOp(int op, long a0, long a1, long a2) {
-            return TextMeasureCache.scrollHostOp(ss, op, a0, a1, a2, 0L, 0L, 0L, 0L, 0L, 0L, host.density(), scrollOut);
+            return TextMeasureCache.scrollHostOp(ss, op, a0, a1, a2, 0, 0, 0, 0, 0, 0, host.getDensity(), scrollOut);
         }
 
         /** Install planned surface bounds: scrollOut[0..3] = width px, height px, logical base q4, origin q4. */

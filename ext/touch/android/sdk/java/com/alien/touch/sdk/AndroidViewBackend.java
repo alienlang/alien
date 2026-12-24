@@ -202,34 +202,14 @@ public final class AndroidViewBackend implements AlienViewBackend {
     private final AmProtocol.LongObjMap<NodeRecord> nodes = new AmProtocol.LongObjMap<>(32);
     private long activeRootId;
 
-    private final AndroidViewTypes.ScrollHost scrollHost = new AndroidViewTypes.ScrollHost() {
-        @Override
-        public float density() { return density; }
-        @Override
-        public ScrollListener scrollListener() { return scrollListener; }
-    };
-
-    private final AndroidViewChromeStyle.ThemeSyncCallback themeSyncCallback =
-        new AndroidViewChromeStyle.ThemeSyncCallback() {
-            @Override
-            public void onRootTheme(boolean dark) { syncSystemBarsForTheme(dark); }
-        };
-
-    private final AndroidViewChromeStyle.GestureHost gestureHost =
-        new AndroidViewChromeStyle.GestureHost() {
-            @Override
-            public int pxToQ4(int px) { return AndroidViewBackend.this.pxToQ4(px); }
-            @Override
-            public Handler uiHandler() { return uiHandler; }
-            @Override
-            public AmProtocol.LongObjMap<NodeRecord> nodes() { return nodes; }
-            @Override
-            public LongPressListener longPressListener() { return longPressListener; }
-            @Override
-            public SwipeListener swipeListener() { return swipeListener; }
-            @Override
-            public RefreshListener refreshListener() { return refreshListener; }
-        };
+    int profile() { return profile; }
+    Handler uiHandler() { return uiHandler; }
+    NodeRecord node(long id) { return nodes.get(id); }
+    ScrollListener scrollListener() { return scrollListener; }
+    LongPressListener longPressListener() { return longPressListener; }
+    SwipeListener swipeListener() { return swipeListener; }
+    RefreshListener refreshListener() { return refreshListener; }
+    DismissModalListener dismissModalListener() { return dismissModalListener; }
 
     private void checkUiThread() {
         if (Thread.currentThread() != uiThread) {
@@ -269,19 +249,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         this.modalPresenter = new AndroidViewModalPresenter(
-            context, rootContainer, mainLayer, modalLayer, transitionOverlayLayer,
-            new AndroidViewModalPresenter.Host() {
-                @Override
-                public int q4ToPx(int q4) { return AndroidViewBackend.this.q4ToPx(q4); }
-                @Override
-                public int profile() { return profile; }
-                @Override
-                public long activeRootId() { return activeRootId; }
-                @Override
-                public AmProtocol.LongObjMap<NodeRecord> nodes() { return nodes; }
-                @Override
-                public DismissModalListener dismissModalListener() { return dismissModalListener; }
-            });
+            context, rootContainer, mainLayer, modalLayer, transitionOverlayLayer, this);
     }
 
     /** Refresh density and Configuration.fontScale / scaledDensity; returns true if changed. */
@@ -592,7 +560,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         boolean flush = (tr & 32) != 0;
         if ((tr & 64) != 0) {
             flush |= AndroidViewChromeStyle.applyChromeRole(
-                rec, newId, isDarkSurface, density, themeSyncCallback, viewToNode, visited);
+                rec, newId, isDarkSurface, density, this, viewToNode, visited);
         } else {
             rec.state[TextMeasureCache.NS_CHROME_ROLE] = 0L;
         }
@@ -601,7 +569,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
     }
 
-    private void syncSystemBarsForTheme(boolean dark) {
+    void syncSystemBarsForTheme(boolean dark) {
         boolean changed = (!hasThemeInit || isDarkSurface != dark);
         hasThemeInit = true;
         isDarkSurface = dark;
@@ -706,7 +674,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 host.setClipToPadding(true);
                 host.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
                 AlienScrollView sv = new AlienScrollView(
-                    context, scrollHost, id, kind == AmProtocol.VIEW_LAZY_LIST, ++nextScrollBindIncarnation);
+                    context, this, id, kind == AmProtocol.VIEW_LAZY_LIST, ++nextScrollBindIncarnation);
                 host.addView(sv, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                 svRef = sv;
@@ -1934,7 +1902,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             throw new UnsatisfiedLinkError("Invalid SDK bind plan");
         }
         if (act == 1 || act == 2) {
-            AndroidViewChromeStyle.updateWave3GestureTouchListener(id, rec, act == 2, gestureHost);
+            AndroidViewChromeStyle.updateWave3GestureTouchListener(id, rec, act == 2, this);
         } else if (act == 3) {
             sv.scrollHandlerId = handlerId;
             sv.scrollViewEpoch = viewEpoch;
