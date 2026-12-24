@@ -3,6 +3,7 @@
 ;;; with unsigned 32-bit tick preservation across the i32 Wasm ABI boundary.
 
 (import game.web_core :as wc)
+(import game.rollback_session) ;; export-c ag_wc_rbs_* (rollback frame-sync kernel)
 
 ;; Encode unsigned 32-bit value [0, 2^32) as signed 32-bit two's complement for Wasm32 i32 ABI.
 (def- u32-to-i32 ((u i64)) -> i64

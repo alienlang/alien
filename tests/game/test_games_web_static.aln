@@ -171,14 +171,14 @@
     (chk (and (eq (car man-dec) 'ok) (equal (j/jget-str (cdr man-dec) "display" "") "standalone"))
          "PWA manifest display=standalone")
     (chk (and (s/contains sw "const CACHE_PREFIX = 'alien-games-pwa-';")
-              (s/contains sw "CACHE_SCOPE") (s/contains sw "v8::${CACHE_SCOPE}")
-              (s/contains sw "c.addAll(CORE_URLS)")
+              (s/contains sw "CACHE_SCOPE") (s/contains sw "v9::${CACHE_SCOPE}")
+              (s/contains sw "c.addAll(CORE_URLS.map(") (s/contains sw "{ cache: 'reload' }")
               (not (s/contains sw "Promise.allSettled"))
               (s/contains sw "const sep = k.indexOf('::');")
               (s/contains sw "sep < 0 || k.slice(sep + 2) === CACHE_SCOPE")
               (s/contains sw "void_sentinel_3d.wasm") (s/contains sw "aether_drift_3d.wasm")
               (s/contains sw "self.location.origin"))
-         "sw.js v7 atomic cache.addAll + exact scope-namespaced & legacy activate + all 9 games")))
+         "sw.js v9 atomic no-HTTP-cache addAll + exact scope-namespaced & legacy activate + all 9 games")))
 
 ;; Extract identifier immediately preceding '(' on lines containing "static native ".
 (def- extract-java-natives ((lines (list str)) (acc (list str))) -> (list str)

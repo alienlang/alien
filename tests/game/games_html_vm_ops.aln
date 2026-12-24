@@ -653,7 +653,8 @@
         (write-file (cat tmp "/assets/game_rollback_net.mjs")
           (read-file "build/games-site/assets/game_rollback_net.mjs"))
         (write-file (cat tmp "/assets/alien_game_host.mjs")
-          (cat "const st = globalThis.__w9lab; export function encodeAgin() { return new Uint8Array(16); }\n"
+          (cat "export { webCore } from '" (or (sh/cwd) ".") "/build/games-site/assets/game_share.mjs';\n"
+               "const st = globalThis.__w9lab; export function encodeAgin() { return new Uint8Array(16); }\n"
                "export class AlienGameHost { constructor() { this.state = 7; this.tick = 0; }\n"
                "  async boot() { await new Promise((r) => setTimeout(r, 2)); this.state = 7; this.tick = 0; st.boots++; return true; }\n"
                "  snapshot() { const b = new Uint8Array(68), d = new DataView(b.buffer); d.setUint32(0, this.state); d.setUint32(4, this.tick); return b; }\n"

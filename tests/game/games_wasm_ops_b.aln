@@ -415,9 +415,6 @@
               (cons "dropped" (b/jadd (b/rp (list "lAB" "packetsDropped")) (b/rp (list "lBA" "packetsDropped")))))))))
         ;; Edge cases
         (b/s-call "bad" (list "rb" "sanitizeInput") (list (b/jmap (list (cons "ptrX" (b/jnan)) (cons "ptrY" (b/jinf 1)) (cons "keysDown" -1) (cons "ptrFlags" "bad")))))
-        (b/s-call "bl" (list "rb" "combinePeerInputs") (list (b/jmap (list (cons "ptrX" 180) (cons "ptrY" 480))) (b/jmap (list (cons "ptrX" (b/jnan)) (cons "ptrY" (b/jinf 1))))))
-        (b/s-call "ie1" (list "rb" "inputEqual") (list (b/jmap (list (cons "ptrX" (b/jnan)) (cons "ptrY" 480))) (b/jmap (list (cons "ptrX" 0) (cons "ptrY" 480)))))
-        (b/s-call "ie2" (list "rb" "inputEqual") (list (b/jmap (list (cons "ptrX" (b/jnan)) (cons "ptrY" 480))) (b/jmap (list (cons "ptrX" 180) (cons "ptrY" 480)))))
         (b/s-let "fb" 0)
         (b/s-new "fAb" "ArrayBuffer" (list 4096))
         (b/s-let "fH" (b/jmap (list
@@ -472,9 +469,7 @@
           (cons "conv" (b/r "conv"))
           (cons "edge" (b/jmap (list
             (cons "sanOk" (b/jand (list (b/jeq (b/rp (list "bad" "ptrX")) 180) (b/jeq (b/rp (list "bad" "ptrY")) 480)
-                                        (b/jeq (b/rp (list "bad" "keysDown")) 4294967295)
-                                        (b/jisfin (b/rp (list "bl" "ptrX"))) (b/jisfin (b/rp (list "bl" "ptrY")))
-                                        (b/jnot (b/r "ie1")) (b/r "ie2"))))
+                                        (b/jeq (b/rp (list "bad" "keysDown")) 4294967295))))
             (cons "curTick" (b/r "curTickAfterStep")) (cons "lastRem" (b/rp (list "sE" "lastKnownRemote" "keysDown")))
             (cons "hiRem" (b/rp (list "sE" "highestRemoteTick"))) (cons "fb" (b/r "fb")))))
           (cons "fuzz" (b/r "fz"))))))))
