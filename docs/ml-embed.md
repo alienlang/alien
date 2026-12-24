@@ -54,6 +54,21 @@
 - Start the online HTTP/1.1 + `AE01` binary server on port 8081:
   - `AE_MODE=serve AE_PORT=8081 AE_MODEL_DIR=./models/qwen3-embed-0.6b AE_TOK_FILE=./models/qwen3-embed-0.6b/qwen3.tiktoken ALIEN_ACR_WORKERS=16 ./ext/ml/embed/alien-embed-serve`
 
+### Request Deadlines and Coalescing
+
+The server reads `AE_REQ_TIMEOUT_MS` and `AE_COALESCE_MS` once at startup, in `serve` mode only. A value that is empty or is not a plain decimal integer (for example `5ms` or a value with spaces) silently takes the default rather than failing startup, so check the spelling if a setting seems to have no effect. A well-formed decimal outside the 61-bit `i64` range (`[-1152921504606846976, 1152921504606846975]`) is the exception: the typed `env-int` return raises `i64 overflow` at startup, before any clamping gets a chance to run.
+
+- **`AE_REQ_TIMEOUT_MS` (default `30000`, clamped to `[10, 2147483647]`):** One monotonic deadline per request, shared by the waiting caller and the queued work itself.
+  - The clock starts after the request has been validated and tokenized, at the moment it joins the batcher. Parsing, tokenization, and response formatting sit outside it.
+  - The deadline covers everything in between: queueing and coalescing, batch packing, waiting for a free slot, GPU execution, and the reply.
+  - A request that runs out of time gets `504` with `{"error":"inference timeout"}` on both `POST /v1/embeddings` and `POST /v1/embed/bin`.
+  - Expired requests leave the batch instead of consuming GPU time, and the survivors are repacked without gaps. Work already submitted to the GPU is not cancelled; the completer retires its slot normally and simply has no caller left to answer.
+- **`AE_COALESCE_MS` (default `-1`, clamped above at `5000`):** How long the submitter collects requests after taking the first one of a batch.
+  - Any negative value means adaptive. When a batch is already in flight, the submitter waits up to `2 ms` for each next request; when the GPU is idle, it does not wait at all, which keeps interactive traffic off the batching clock. Note that the `2 ms` is an idle gap rather than a total, so a steady trickle of arrivals can hold a batch open for longer than `2 ms` overall.
+  - `0` disables waiting entirely: the batch takes whatever is already queued and goes.
+  - A positive value is one total window that arrivals do not restart. The window is capped at the first request's deadline, so a value at or near `AE_REQ_TIMEOUT_MS` can spend the whole timeout and return `504`. Keep it well below `AE_REQ_TIMEOUT_MS`. Expiry stops the waiting rather than cutting the batch off mid-mailbox: the submitter switches to a non-blocking drain and still takes requests that were already queued, until the mailbox empties or a budget closes the batch.
+  - Budgets close the batch in every mode. Collection stops once `AE_BATCH_SEQS` or `AE_BATCH_TOKENS` is full, and a request that would overflow either budget starts the next batch whole rather than being split. Requests that expired while queued get their `504` and do not count against either budget.
+
 ## 4. Verification and Benchmark Results (`1x NVIDIA A100 80GB SXM4`, BF16)
 
 All parity and throughput checks were executed on the same `1x NVIDIA A100 80GB SXM4` GPU (`CUDA 12.8`)

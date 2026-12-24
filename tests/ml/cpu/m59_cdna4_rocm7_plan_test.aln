@@ -1,0 +1,468 @@
+;;; CPU-only exhaustive tests for the CDNA4 (gfx950) / ROCm 7.0 kernel and HIP graph
+;;; planner, including a bank-partition proof and a fail-closed @opt-hot compiler gate.
+(import sh :as sh)
+(import sjson :as j)
+(import ml.num :as num)
+(import ml.cdna4_plan :as p)
+
+;; Keep failure labels visible when launched by the package runner.
+(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "M59: " label))))
+
+;; Unwrap an ok result, showing the whole error when a case unexpectedly fails closed.
+(def- val (r) (if (eq (car r) 'ok) (cadr r) (error (cat "M59: expected ok, got " (format-sexp r)))))
+
+;; Match a fail-closed result by its exact error code.
+(def- bad (r code) (and (eq (car r) 'err) (eq (cadr r) code)))
+
+;; Compare one value exactly, floats and maps included.
+(def- ck (label got want) (check label (equal got want)))
+
+;; Match the expected @opt-hot names one-to-one; missing or inlined-only is not active.
+(def- active (xs ts st i)
+  (if (null xs) (and (fx= i (len ts)) (fx= i (len st)))
+    (and (fx< i (len ts)) (fx< i (len st)) (equal (at ts i) (car xs))
+         (equal (get (at st i) "function") (car xs))
+         (equal (get (at st i) "status") "active")
+         (active (cdr xs) ts st (fx+ i 1)))))
+
+;; Run the compiler gate inside its scratch directory, returning the directory.
+(def- opt-in-dir ((dir str)) -> str (!io !fs-ro !exec !actors !try)
+  (let* ((before (sys-readdir dir))
+         (args (list "./build/alien" "--lib-dir" "lib" "--file"
+                     "lib/ml/cdna4_plan.aln" "-O2" "--check-only"
+                     "--opt-notes" "--json" "--fail-on-opt-fallback"))
+         (rs (sh/run-parallel 1 (list (vec "cdna4_plan" args
+                                           (list (cons "TMPDIR" dir)) nil 180))))
+         (r (car rs)))
+    (check (cat "opt compiler: " (at r 3)) (and (fx= (len rs) 1) (fx= (at r 1) 0)))
+    (let* ((doc (j/decode (at r 2))) (_ (check "opt json" (eq (car doc) 'ok)))
+           (on (get (cdr doc) "opt_notes")) (ts (get on "targets"))
+           (st (get on "target_status")))
+      (check "opt bailouts" (fx= (get on "target_bailout_count") 0))
+      (check "opt targets"
+             (active '("ml.cdna4_plan/bank-loop" "ml.cdna4_plan/dedup-loop"
+                       "ml.cdna4_plan/stream-loop") ts st 0)))
+    (check "compiler TMPDIR leak" (equal before (sys-readdir dir)))
+    dir))
+
+;; Compiler gate: all three planner loops must stay @opt-hot active with zero bailouts.
+;; The scratch directory is explicit because with-temp-dir's inlined thunk closure
+;; rolls back under --fail-on-opt-fallback on this file itself.
+(def- opt-gate () -> bool (!io !fs-ro !exec !actors !try)
+  (let* ((dir (sh/mktemp-dir "m59_opt"))
+         (_ (check "scratch dir" (stringp dir)))
+         (r (xa-try (lambda () (opt-in-dir dir))))
+         (_rm (sh/rm-rf dir)))
+    (check "scratch removal" (not (sh/exists-p dir)))
+    (if (eq (at r 0) 'ok) t (error (str (at r 1))))))
+
+;; Every FP8 field for both archs, checked against the runtime's codes and codecs.
+(def- fp8-cases ()
+  (list (list 'gfx950 'e4m3 'ocp-e4m3 'ocp 4 3 7 448.0 28 126 127 nil t)
+        (list 'gfx950 'e5m2 'ocp-e5m2 'ocp 5 2 15 57344.0 29 123 127 t t)
+        (list 'gfx942 'e4m3 'fnuz-e4m3 'fnuz 4 3 8 240.0 1000 127 128 nil nil)
+        (list 'gfx942 'e5m2 'fnuz-e5m2 'fnuz 5 2 16 57344.0 1001 127 128 nil nil)))
+
+;; Check each FP8 row field by field so a swapped bias or code cannot hide.
+(def- fp8-rows (xs)
+  (if (null xs) t
+    (let* ((c (car xs)) (s (val (p/rocm-fp8-spec-for-arch (nth 0 c) (nth 1 c))))
+           (got (list (get s ':arch) (get s ':format) (get s ':family) (get s ':exp-bits)
+                      (get s ':mant-bits) (get s ':bias) (get s ':max-finite)
+                      (get s ':hip-dtype) (get s ':max-code) (get s ':nan-code)
+                      (get s ':has-inf) (get s ':has-neg-zero) (get s ':wave-size))))
+      (ck (cat "fp8 " (str (nth 0 c)) " " (str (nth 1 c))) got
+          (append (list (nth 0 c)) (cdr (cdr c)) (list 64)))
+      (fp8-rows (cdr xs)))))
+
+;; FP8 selection, spelling canonicalization, scales, and every refusal.
+(def- fp8 () -> bool
+  (fp8-rows (fp8-cases))
+  ;; gcnArchName features and strings mean the same arch; near-misses do not.
+  (ck "arch string" (val (p/rocm-fp8-spec-for-arch "gfx950" "e4m3"))
+      (val (p/rocm-fp8-spec-for-arch 'gfx950 'e4m3)))
+  (ck "arch features" (val (p/rocm-fp8-spec-for-arch "gfx942:sramecc+:xnack-" 'e5m2))
+      (val (p/rocm-fp8-spec-for-arch 'gfx942 'e5m2)))
+  (check "gfx90a" (bad (p/rocm-fp8-spec-for-arch 'gfx90a 'e4m3) 'unknown-arch))
+  (check "gfx9500" (bad (p/rocm-fp8-spec-for-arch "gfx9500" 'e4m3) 'unknown-arch))
+  (check "gfx950x" (bad (p/rocm-fp8-spec-for-arch "gfx950x" 'e4m3) 'unknown-arch))
+  (check "arch nil" (bad (p/rocm-fp8-spec-for-arch nil 'e4m3) 'unknown-arch))
+  (check "arch int" (bad (p/rocm-fp8-spec-for-arch 950 'e4m3) 'unknown-arch))
+  (check "dtype bf16" (bad (p/rocm-fp8-spec-for-arch 'gfx950 'bf16) 'unknown-fp8-dtype))
+  (check "dtype nil" (bad (p/rocm-fp8-spec-for-arch 'gfx950 nil) 'unknown-fp8-dtype))
+  ;; The format max is the whole point: 448 scales OCP to 1 but FNUZ past its 240 max.
+  (ck "scale ocp e4m3" (val (p/rocm-fp8-scale-clamp 'gfx950 'e4m3 448.0)) 1.0)
+  (ck "scale ocp half" (val (p/rocm-fp8-scale-clamp 'gfx950 'e4m3 224.0)) 0.5)
+  (ck "scale fnuz e4m3" (val (p/rocm-fp8-scale-clamp 'gfx942 'e4m3 480.0)) 2.0)
+  (ck "scale e5m2" (val (p/rocm-fp8-scale-clamp 'gfx950 'e5m2 114688.0)) 2.0)
+  (ck "scale fnuz e5m2" (val (p/rocm-fp8-scale-clamp 'gfx942 'e5m2 28672.0)) 0.5)
+  (ck "scale huge" (val (p/rocm-fp8-scale-clamp 'gfx950 'e4m3 4.48e30)) 1.0e28)
+  (check "scale zero" (bad (p/rocm-fp8-scale-clamp 'gfx950 'e4m3 0.0) 'nonpositive-max-abs))
+  (check "scale neg zero" (bad (p/rocm-fp8-scale-clamp 'gfx950 'e4m3 -0.0) 'nonpositive-max-abs))
+  (check "scale negative" (bad (p/rocm-fp8-scale-clamp 'gfx950 'e4m3 -1.0) 'nonpositive-max-abs))
+  (check "scale nan" (bad (p/rocm-fp8-scale-clamp 'gfx950 'e4m3 (num/f64-nan)) 'nonfinite-max-abs))
+  (check "scale inf" (bad (p/rocm-fp8-scale-clamp 'gfx950 'e4m3 (num/f64-inf)) 'nonfinite-max-abs))
+  (check "scale -inf" (bad (p/rocm-fp8-scale-clamp 'gfx950 'e4m3 (num/f64-ninf)) 'nonfinite-max-abs))
+  (check "scale int" (bad (p/rocm-fp8-scale-clamp 'gfx950 'e4m3 448) 'invalid-max-abs))
+  (check "scale underflow" (bad (p/rocm-fp8-scale-clamp 'gfx950 'e4m3 5.0e-324) 'scale-underflow))
+  ;; 3.54146e-319 / 57344 rounds to 5.0e-324, whose reciprocal is Inf and which
+  ;; puts max-abs at 71680, well past the format. Ordinary few-ulp rounding passes.
+  (check "scale subnormal e5m2" (bad (p/rocm-fp8-scale-clamp 'gfx950 'e5m2 3.54146e-319)
+                                     'scale-underflow))
+  (check "scale subnormal fnuz" (bad (p/rocm-fp8-scale-clamp 'gfx942 'e5m2 3.54146e-319)
+                                     'scale-underflow))
+  (check "scale subnormal e4m3" (bad (p/rocm-fp8-scale-clamp 'gfx950 'e4m3 3.54146e-319)
+                                     'scale-underflow))
+  (ck "scale ulp" (val (p/rocm-fp8-scale-clamp 'gfx950 'e4m3 8.670908926505962))
+      0.019354707425236522)
+  (check "scale arch" (bad (p/rocm-fp8-scale-clamp 'gfx1100 'e4m3 1.0) 'unknown-arch)))
+
+;; One key with default options, plus a variant that passes options through.
+(def- key (m n k a b o ta tb e) (p/lt-plan-key 'gfx950 m n k a b o ta tb e nil))
+
+;; The same BF16 GEMM with caller options, for identity-field cases.
+(def- keyo (opts) (p/lt-plan-key 'gfx950 128 256 64 'bf16 'bf16 'bf16 'n 't 'none opts))
+
+;; Check that each epilogue spelling carries its hipblasLtEpilogue_t code.
+(def- epi-rows (xs)
+  (if (null xs) t
+    (progn (ck (cat "epi " (str (caar xs)))
+               (nth 11 (val (key 64 64 64 'bf16 'bf16 'bf16 'n 't (caar xs)))) (cdar xs))
+           (epi-rows (cdr xs)))))
+
+;; Every option must move the key, since each one is part of the shipped identity.
+(def- distinct-opts (base xs)
+  (if (null xs) t
+    (progn (check (cat "distinct " (format-sexp (car xs)))
+                  (not (equal base (val (keyo (car xs))))))
+           (distinct-opts base (cdr xs)))))
+
+;; Canonical keys and the documented dtype, transpose, and epilogue admission.
+(def- keys () -> bool
+  (let ((base '(128 256 64 111 112 14 14 14 14 14 2 36 1 64 64 256 256 950)))
+    (ck "key bf16" (val (key 128 256 64 'bf16 'bf16 'bf16 'n 't 'gelu-bias)) base)
+    (ck "key spelled" (val (p/lt-plan-key "gfx950:sramecc+" 128 256 64 "bf16" "bf16" "bf16"
+                                          "n" "t" "gelu-bias" nil)) base)
+    (check "token case" (bad (key 8 8 8 "BF16" 'bf16 'bf16 'n 'n 'none) 'unsupported-dtype))
+    (check "token space" (bad (key 8 8 8 "bf16 " 'bf16 'bf16 'n 'n 'none) 'unsupported-dtype))
+    (distinct-opts (val (keyo nil))
+                   (list (map ':ld-a 128) (map ':ld-b 128) (map ':ld-c 512)
+                         (map ':ld-d 512) (map ':batch-count 2) (map ':bias-dtype 'f32))))
+  (ck "key explicit" (val (keyo (map ':ld-a 192 ':batch-count 3 ':bias-dtype 'f32)))
+      '(128 256 64 111 112 14 14 14 14 0 2 1 3 192 64 256 256 950))
+  (ck "key fp16 alias" (val (key 8 8 8 'fp16 'f16 'f16 't 't 'none))
+      (val (key 8 8 8 'f16 'f16 'f16 't 't 'none)))
+  ;; Half inputs may widen, with C and D both f32 as the header requires.
+  (ck "key f16 to f32" (val (key 8 16 8 'f16 'f16 'f32 'n 'n 'none))
+      '(8 16 8 111 111 2 2 0 0 0 2 1 1 8 16 16 16 950))
+  (check "f16 mixed c" (bad (p/lt-plan-key 'gfx950 8 16 8 'f16 'f16 'f32 'n 'n 'none
+                                           (map ':dtype-c 'f16))
+                            'unsupported-matmul-dtypes))
+  ;; The documented OCP FP8 bias rows, which FNUZ doesn't get.
+  (ck "fp8 f16 bias" (nth 9 (val (p/lt-plan-key 'gfx950 64 64 128 'e4m3 'e4m3 'e4m3
+                                                'n 't 'bias (map ':bias-dtype 'f16)))) 2)
+  (ck "fp8 bf16 bias" (nth 9 (val (p/lt-plan-key 'gfx950 64 64 128 'e4m3 'e4m3 'f32
+                                                 'n 't 'bias (map ':bias-dtype 'bf16)))) 14)
+  (check "fnuz bias row" (bad (p/lt-plan-key 'gfx942 64 64 128 'e4m3 'e4m3 'e4m3
+                                             'n 't 'bias (map ':bias-dtype 'f16))
+                              'unsupported-matmul-dtypes))
+  (ck "fp8 out f32" (nth 8 (val (key 64 64 128 'e4m3 'e5m2 'f32 'n 't 'none))) 0)
+  (ck "fp8 out f16" (nth 8 (val (key 64 64 128 'e4m3 'e5m2 'f16 'n 't 'none))) 2)
+  (check "fp8 c not d" (bad (p/lt-plan-key 'gfx950 64 64 128 'e4m3 'e4m3 'bf16
+                                           'n 't 'none (map ':dtype-c 'f32))
+                            'unsupported-matmul-dtypes))
+  (ck "i8 i32 bias" (nth 9 (val (p/lt-plan-key 'gfx950 8 8 8 'i8 'i8 'i8 'n 'n 'bias
+                                               (map ':bias-dtype 'i32)))) 10)
+  (ck "key i8" (val (key 8 8 8 'i8 'i8 'i8 'n 'n 'none))
+      '(8 8 8 111 111 3 3 3 3 3 9 1 1 8 8 8 8 950))
+  (ck "key tf32" (nth 10 (val (p/lt-plan-key 'gfx950 8 8 8 'f32 'f32 'f32 'n 'n 'none
+                                             (map ':compute-type 'f32-fast-tf32)))) 6)
+  ;; The same FP8 GEMM must not share a plan across the OCP/FNUZ boundary.
+  (ck "key ocp" (val (key 64 64 128 'e4m3 'e5m2 'bf16 'n 't 'relu))
+      '(64 64 128 111 112 28 29 14 14 14 2 2 1 128 128 64 64 950))
+  (ck "key fnuz" (val (p/lt-plan-key 'gfx942 64 64 128 'e4m3 'e5m2 'bf16 'n 't 'relu nil))
+      '(64 64 128 111 112 1000 1001 14 14 14 2 2 1 128 128 64 64 942))
+  ;; FP8 output is documented, with f32 bias because the runtime refuses FP8 bias.
+  (ck "key fp8 out" (val (key 64 64 128 'e4m3 'e4m3 'e4m3 'n 't 'none))
+      '(64 64 128 111 112 28 28 28 28 0 2 1 1 128 128 64 64 950))
+  (epi-rows (list (cons 'none 1) (cons 'relu 2) (cons 'bias 4) (cons 'relu-bias 6)
+                  (cons 'gelu 32) (cons 'gelu-bias 36)))
+  (check "dim m0" (bad (key 0 8 8 'bf16 'bf16 'bf16 'n 'n 'none) 'invalid-dim))
+  (check "dim n-" (bad (key 8 -1 8 'bf16 'bf16 'bf16 'n 'n 'none) 'invalid-dim))
+  (check "dim huge" (bad (key 2147483648 8 8 'bf16 'bf16 'bf16 'n 'n 'none) 'invalid-dim))
+  (check "dim float" (bad (key 8.0 8 8 'bf16 'bf16 'bf16 'n 'n 'none) 'invalid-dim))
+  (check "dtype i4" (bad (key 8 8 8 'i4 'i4 'f32 'n 'n 'none) 'unsupported-dtype))
+  (check "trans c" (bad (key 8 8 8 'bf16 'bf16 'bf16 'c 'n 'none) 'unsupported-trans))
+  (check "epi silu" (bad (key 8 8 8 'bf16 'bf16 'bf16 'n 'n 'silu) 'unsupported-epilogue))
+  (check "all f64" (bad (key 8 8 8 'f64 'f64 'f64 'n 'n 'none) 'unsupported-matmul-dtypes))
+  (check "bf16 to f32" (bad (key 8 8 8 'bf16 'bf16 'f32 'n 'n 'none)
+                            'unsupported-matmul-dtypes))
+  (check "e5m2 pair" (bad (key 8 8 8 'e5m2 'e5m2 'bf16 'n 'n 'none)
+                          'unsupported-matmul-dtypes))
+  (check "fp8 mixed" (bad (key 8 8 8 'e4m3 'bf16 'bf16 'n 'n 'none)
+                          'unsupported-matmul-dtypes))
+  (check "bf16 f16" (bad (key 8 8 8 'bf16 'f16 'bf16 'n 'n 'none)
+                         'unsupported-matmul-dtypes))
+  (check "c mismatch" (bad (keyo (map ':dtype-c 'f32)) 'unsupported-matmul-dtypes))
+  (check "bias fp8" (bad (keyo (map ':bias-dtype 'e4m3)) 'unsupported-matmul-dtypes))
+  (check "fast 16f" (bad (p/lt-plan-key 'gfx950 8 8 8 'f32 'f32 'f32 'n 'n 'none
+                                         (map ':compute-type 'f32-fast-f16))
+                          'unsupported-matmul-dtypes))
+  (check "fast 16bf" (bad (p/lt-plan-key 'gfx950 8 8 8 'f32 'f32 'f32 'n 'n 'none
+                                          (map ':compute-type 'f32-fast-bf16))
+                           'unsupported-matmul-dtypes))
+  (check "ld-b small" (bad (keyo (map ':ld-b 63)) 'invalid-leading-dim))
+  (check "ld-c small" (bad (keyo (map ':ld-c 255)) 'invalid-leading-dim))
+  (check "batch huge" (bad (keyo (map ':batch-count 2147483648)) 'invalid-batch-count))
+  (ck "batch max" (nth 12 (val (keyo (map ':batch-count 2147483647)))) 2147483647)
+  (check "compute f64" (bad (keyo (map ':compute-type 'f64)) 'unsupported-matmul-dtypes))
+  (check "ld small" (bad (keyo (map ':ld-a 63)) 'invalid-leading-dim))
+  (check "ld huge" (bad (keyo (map ':ld-d 1152921504606846975)) 'invalid-leading-dim))
+  (check "batch 0" (bad (keyo (map ':batch-count 0)) 'invalid-batch-count))
+  (check "unknown opt" (bad (keyo (map ':order 'row)) 'invalid-opts))
+  (check "opts list" (bad (keyo '(1 2)) 'invalid-opts))
+  (check "bad arch" (bad (p/lt-plan-key 'gfx90a 8 8 8 'bf16 'bf16 'bf16 'n 'n 'none nil)
+                         'unknown-arch)))
+
+;; A descriptor for the batch cases, with workspace appended to the key fields.
+(def- gemm (arch m ws) (list arch m 256 64 'bf16 'bf16 'bf16 'n 't 'none nil ws))
+
+;; Descriptors for plan ids lo..hi, which differ only in m.
+(def- ids ((lo i64) (hi i64) (acc (list any))) -> (list any)
+  (if (fx< hi lo) acc (ids lo (fx- hi 1) (cons (gemm 'gfx950 hi 0) acc))))
+
+;; Many descriptors cycling ten distinct GEMMs, so hits are known without a model.
+(def- many ((i i64) (acc (list any))) -> (list any)
+  (if (fx<= i 0) acc
+    (many (fx- i 1) (cons (gemm 'gfx950 (fx* 16 (fx+ 1 (fxmod i 10))) (fx* 1024 (fxmod i 10))) acc))))
+
+;; The cache counters of one plan, in a fixed order.
+(def- counts (r)
+  (list (get r ':total) (get r ':unique-plans) (get r ':cache-hits) (get r ':cache-misses)
+        (get r ':lru-evictions) (get r ':resident)))
+
+;; Deduplication, exact LRU behaviour, shared workspace, and cap refusals.
+(def- dedup () -> bool
+  (let* ((empty (val (p/lt-cache-dedup-plan nil 0)))
+         (batch (list (gemm 'gfx950 128 1000) (gemm "gfx950:xnack-" 128 5000)
+                      (gemm 'gfx950 64 3000) (gemm 'gfx942 128 2000)
+                      (gemm 'gfx950 64 3000) (gemm 'gfx950 128 1000)))
+         (r (val (p/lt-cache-dedup-plan batch 5000)))
+         (big (val (p/lt-cache-dedup-plan (list (gemm 'gfx950 128 41943041)) 41943041)))
+         (m (val (p/lt-cache-dedup-plan (many 2000 nil) 100000))))
+    (ck "empty plan" (append (counts empty)
+                             (list (get empty ':lru-cap) (get empty ':peak-ws-bytes)
+                                   (get empty ':alloc-ws-bytes) (get empty ':keys)))
+        '(0 0 0 0 0 0 256 0 0 nil))
+    (ck "dedup counts" (counts r) '(6 3 3 3 0 3))
+    (ck "dedup peak" (get r ':peak-ws-bytes) 5000)
+    (ck "dedup order" (get r ':keys)
+        (list (val (keyo nil))
+              (val (p/lt-plan-key 'gfx950 64 256 64 'bf16 'bf16 'bf16 'n 't 'none nil))
+              (val (p/lt-plan-key 'gfx942 128 256 64 'bf16 'bf16 'bf16 'n 't 'none nil))))
+    ;; 260 distinct plans evict four, matching the shipped cache's own test. Touching
+    ;; plan 1 first saves it and evicts plan 2 instead, which is what makes this LRU
+    ;; rather than FIFO; cycling 257 plans thrashes with no hits at all.
+    (ck "lru 260" (counts (val (p/lt-cache-dedup-plan (ids 1 260 nil) 0))) '(260 260 0 260 4 256))
+    (ck "lru refresh"
+        (counts (val (p/lt-cache-dedup-plan
+                      (append (ids 1 256 nil) (list (gemm 'gfx950 1 0) (gemm 'gfx950 257 0)
+                                                    (gemm 'gfx950 1 0) (gemm 'gfx950 2 0))) 0)))
+        '(260 257 2 258 2 256))
+    (ck "lru evicted misses"
+        (counts (val (p/lt-cache-dedup-plan
+                      (append (ids 1 257 nil) (list (gemm 'gfx950 1 0) (gemm 'gfx950 1 0)
+                                                    (gemm 'gfx950 2 0) (gemm 'gfx950 257 0))) 0)))
+        '(261 257 2 259 3 256))
+    (ck "lru thrash"
+        (counts (val (p/lt-cache-dedup-plan
+                      (append (ids 1 257 nil) (ids 1 257 nil) (ids 1 257 nil)) 0)))
+        '(771 257 0 771 515 256))
+    (ck "ws floor" (get r ':alloc-ws-bytes) 33554432)
+    (ck "ws aligned" (get big ':alloc-ws-bytes) 41943296)
+    (ck "many" (append (counts m) (list (get m ':peak-ws-bytes))) '(2000 10 1990 10 0 10 9216))
+    (ck "cap breach" (p/lt-cache-dedup-plan batch 4999)
+        '(err workspace-exceeds-cap (1 5000 4999)))
+    (check "zero ws ok" (eq (car (p/lt-cache-dedup-plan (list (gemm 'gfx950 8 0)) 0)) 'ok))
+    (check "cap negative" (bad (p/lt-cache-dedup-plan nil -1) 'invalid-workspace-cap))
+    (check "ws negative" (bad (p/lt-cache-dedup-plan (list (gemm 'gfx950 8 -1)) 9)
+                              'invalid-workspace))
+    (check "short desc" (bad (p/lt-cache-dedup-plan '((gfx950 8)) 9) 'invalid-descriptor))
+    (check "improper desc" (bad (p/lt-cache-dedup-plan (list (cons 'gfx950 1)) 9)
+                                'invalid-descriptor))
+    (check "bad batch" (bad (p/lt-cache-dedup-plan 'x 9) 'invalid-descriptors))
+    (ck "bad arch idx" (p/lt-cache-dedup-plan (list (gemm 'gfx950 8 0) (gemm 'gfx90a 8 0)) 9)
+        '(err unknown-arch (1 gfx90a)))))
+
+;; Uniform capture priorities and each way a stream set can be refused.
+(def- streams () -> bool
+  (ck "uniform" (val (p/hip-graph-check-stream-priorities
+                      (list (cons 1 -2) (cons 2 -2) (cons 7 -2)) -5 0)) -2)
+  (ck "single" (val (p/hip-graph-check-stream-priorities (list (cons 0 3)) -5 5)) 3)
+  (ck "at min" (val (p/hip-graph-check-stream-priorities (list (cons 1 -5)) -5 5)) -5)
+  (ck "at max" (val (p/hip-graph-check-stream-priorities (list (cons 1 5)) -5 5)) 5)
+  (ck "mixed" (p/hip-graph-check-stream-priorities
+               (list (cons 1 -2) (cons 2 -2) (cons 9 1)) -5 5)
+      '(err mixed-stream-priorities ((1 . -2) (9 . 1))))
+  (ck "too low" (p/hip-graph-check-stream-priorities (list (cons 4 -6)) -5 5)
+      '(err priority-out-of-range (4 -6 -5 5)))
+  (check "too high" (bad (p/hip-graph-check-stream-priorities
+                          (list (cons 1 0) (cons 2 6)) -5 5) 'priority-out-of-range))
+  (check "empty streams" (bad (p/hip-graph-check-stream-priorities nil -5 5) 'empty-streams))
+  (check "dup stream" (bad (p/hip-graph-check-stream-priorities
+                            (list (cons 1 0) (cons 1 0)) -5 5) 'duplicate-stream))
+  (check "reversed bounds" (bad (p/hip-graph-check-stream-priorities
+                                 (list (cons 1 0)) 5 -5) 'invalid-priority-bounds))
+  (check "list not pair" (bad (p/hip-graph-check-stream-priorities '((1 0)) -5 5)
+                              'invalid-stream))
+  (check "neg id" (bad (p/hip-graph-check-stream-priorities
+                        (list (cons 1 0) (cons -1 0)) -5 5) 'invalid-stream))
+  (ck "i32 edges" (val (p/hip-graph-check-stream-priorities (list (cons 1 -2147483648))
+                                                             -2147483648 2147483647))
+      -2147483648)
+  (check "bound low" (bad (p/hip-graph-check-stream-priorities
+                           (list (cons 1 0)) -2147483649 5) 'invalid-priority-bounds))
+  (check "bound high" (bad (p/hip-graph-check-stream-priorities
+                            (list (cons 1 0)) -5 2147483648) 'invalid-priority-bounds))
+  (check "bound fixnum" (bad (p/hip-graph-check-stream-priorities
+                              (list (cons 1 0)) -1152921504606846976 1152921504606846975)
+                             'invalid-priority-bounds))
+  (check "prio i32" (bad (p/hip-graph-check-stream-priorities
+                          (list (cons 1 0) (cons 2 2147483648)) -5 5) 'invalid-stream))
+  (check "bad tail" (bad (p/hip-graph-check-stream-priorities
+                          (cons (cons 1 0) 'x) -5 5) 'invalid-streams)))
+
+;; MFMA geometry per arch, ceiling arithmetic at ragged edges, and overflow.
+(def- mfma () -> bool
+  (let ((a (val (p/cdna4-bf16-mfma-tile 'gfx950 17 16 33)))
+        (b (val (p/cdna4-bf16-mfma-tile 'gfx950 128 64 64)))
+        (c (val (p/cdna4-bf16-mfma-tile 'gfx942 17 16 33)))
+        (d (val (p/cdna4-bf16-mfma-tile 'gfx942 128 64 64)))
+        (e (val (p/cdna4-bf16-mfma-tile "gfx950" 31 4096 32))))
+    (ck "950 16" (list (get a ':mfma-m) (get a ':mfma-n) (get a ':mfma-k) (get a ':tiles-m)
+                       (get a ':tiles-n) (get a ':k-iterations) (get a ':mfma-count)
+                       (get a ':a-elems-per-lane) (get a ':accum-regs-per-lane)
+                       (get a ':padded-m) (get a ':padded-k) (get a ':wave-size))
+        '(16 16 32 2 1 2 4 8 4 32 64 64))
+    (ck "950 32" (list (get b ':mfma-m) (get b ':mfma-k) (get b ':tiles-m) (get b ':tiles-n)
+                       (get b ':k-iterations) (get b ':mfma-count)
+                       (get b ':b-elems-per-lane) (get b ':accum-regs-per-lane))
+        '(32 16 4 2 4 32 8 16))
+    ;; CDNA3 steps half as far in K, so it needs twice the iterations and fragments.
+    (ck "942 16" (list (get c ':mfma-m) (get c ':mfma-k) (get c ':k-iterations)
+                       (get c ':mfma-count) (get c ':a-elems-per-lane)) '(16 16 3 6 4))
+    (ck "942 32" (list (get d ':mfma-m) (get d ':mfma-k) (get d ':k-iterations)
+                       (get d ':mfma-count)) '(32 8 8 64))
+    (ck "n31 stays 16" (list (get (val (p/cdna4-bf16-mfma-tile 'gfx950 4096 31 32)) ':mfma-m)
+                             (get (val (p/cdna4-bf16-mfma-tile 'gfx950 4096 32 32)) ':mfma-m))
+        '(16 32))
+    (ck "31 stays 16" (list (get e ':mfma-m) (get e ':tiles-m) (get e ':tiles-n)) '(16 2 256))
+    (check "mfma m0" (bad (p/cdna4-bf16-mfma-tile 'gfx950 0 16 16) 'invalid-dim))
+    (check "mfma k-" (bad (p/cdna4-bf16-mfma-tile 'gfx950 16 16 -8) 'invalid-dim))
+    (check "mfma huge" (bad (p/cdna4-bf16-mfma-tile 'gfx950 2147483648 16 16) 'invalid-dim))
+    (check "mfma overflow" (bad (p/cdna4-bf16-mfma-tile 'gfx950 2147483647 2147483647
+                                                          2147483647) 'dim-overflow))
+    (check "mfma arch" (bad (p/cdna4-bf16-mfma-tile 'gfx90a 16 16 16) 'unknown-arch))))
+
+;; Independent oracle: the banks a 16-byte fragment touches, from byte addresses.
+(def- banks-of ((banks i64) (stride i64) (col i64) (lane i64) (i i64) (acc (list i64)))
+  -> (list i64)
+  (if (fx>= i 4) acc
+    (banks-of banks stride col lane (fx+ i 1)
+              (cons (fxmod (fx+ (fx/ (fx* (fx+ (fx* lane stride) col) 2) 4) i) banks) acc))))
+
+;; Collect every bank one phase touches, without reusing the planner's masks.
+(def- phase-banks ((banks i64) (stride i64) (col i64) (lane i64) (end i64) (acc (list i64)))
+  -> (list i64)
+  (if (fx>= lane end) acc
+    (phase-banks banks stride col (fx+ lane 1) end
+                 (append (banks-of banks stride col lane 0 nil) acc))))
+
+;; Count distinct banks by set membership.
+(def- distinct (xs seen)
+  (cond ((null xs) (len seen))
+        ((has seen (car xs)) (distinct (cdr xs) seen))
+        (t (distinct (cdr xs) (put seen (car xs) t)))))
+
+;; Prove one tile at every column; the oracle must see every bank exactly once.
+(def- skew-cols ((arch any) (banks i64) (phase i64) (tk i64) (col i64)) -> bool
+  (if (fx>= col tk) t
+    (progn
+      (check (cat "oracle " (str arch) " k" (str tk) " c" (str col))
+             (and (fx= (distinct (phase-banks banks (fx+ tk 8) col 0 phase nil) (map)) banks)
+                  (fx= (distinct (phase-banks banks (fx+ tk 8) col phase
+                                              (fx* phase 2) nil) (map)) banks)
+                  (fx= (len (phase-banks banks (fx+ tk 8) col 0 phase nil)) banks)))
+      (check (cat "zero " (str arch) " k" (str tk) " c" (str col))
+             (and (fx= (val (p/cdna4-lds-col-bank-conflicts arch (fx+ tk 8) col phase)) 0)
+                  (fx= (val (p/cdna4-lds-col-bank-conflicts arch (fx+ tk 8) col 16)) 0)
+                  (fx= (val (p/cdna4-lds-col-bank-conflicts arch (fx+ tk 8) col 32)) 0)
+                  (fx= (val (p/cdna4-lds-col-bank-conflicts arch (fx+ tk 8) col 64)) 0)))
+      (skew-cols arch banks phase tk (fx+ col 8)))))
+
+;; Sweep every admitted K tile up to 512 rather than sampling the headline sizes.
+(def- skew-tiles ((arch any) (banks i64) (phase i64) (tk i64)) -> bool
+  (if (fx> tk 512) t
+    (progn (skew-cols arch banks phase tk 0) (skew-tiles arch banks phase (fx+ tk 16)))))
+
+;; LDS layout arithmetic, per-CU capacity, and the severe-to-zero proof on both archs.
+(def- lds () -> bool
+  (let ((a (val (p/cdna4-lds-skew-layout 'gfx950 16 32)))
+        (b (val (p/cdna4-lds-skew-layout 'gfx950 32 64)))
+        (c (val (p/cdna4-lds-skew-layout 'gfx942 32 64))))
+    (ck "lds 950" (list (get a ':arch) (get a ':stride-elems) (get a ':stride-bytes)
+                        (get a ':total-bytes) (get a ':pad-bytes) (get a ':banks)
+                        (get a ':phase-rows) (get a ':lds-cap-bytes) (get a ':conflicts)
+                        (get a ':unskewed-conflicts))
+        '(gfx950 40 80 1280 256 64 16 163840 0 48))
+    (ck "lds 950 32x64" (list (get b ':stride-elems) (get b ':total-bytes)
+                              (get b ':conflicts) (get b ':unskewed-conflicts))
+        '(72 4608 0 112))
+    (ck "lds 942" (list (get c ':banks) (get c ':phase-rows) (get c ':lds-cap-bytes)
+                        (get c ':conflicts) (get c ':unskewed-conflicts))
+        '(32 8 65536 0 112))
+    ;; Wider rows separate the models: CDNA4's phase sees 60 extra hits, CDNA3's 56.
+    (ck "unskewed wide" (list (distinct (phase-banks 64 128 0 0 16 nil) (map))
+                              (distinct (phase-banks 32 128 0 0 8 nil) (map))
+                              (val (p/cdna4-lds-col-bank-conflicts 'gfx950 128 0 16))
+                              (val (p/cdna4-lds-col-bank-conflicts 'gfx942 128 0 16))
+                              (val (p/cdna4-lds-col-bank-conflicts 'gfx950 32 0 32))
+                              (val (p/cdna4-lds-col-bank-conflicts 'gfx942 64 0 32)))
+        '(4 4 60 56 96 112))
+    (ck "partial phase" (list (val (p/cdna4-lds-col-bank-conflicts 'gfx950 40 0 17))
+                              (val (p/cdna4-lds-col-bank-conflicts 'gfx942 40 0 17))) '(0 0))
+    (skew-tiles 'gfx950 64 16 16)
+    (skew-tiles 'gfx942 32 8 16)
+    ;; CDNA4's cap is reachable exactly; on CDNA3 the nearest tile below it passes
+    ;; and one more row doesn't. A tile only CDNA4 can hold fails on CDNA3.
+    (ck "cap edges" (list (get (val (p/cdna4-lds-skew-layout 'gfx950 2048 32)) ':total-bytes)
+                          (get (val (p/cdna4-lds-skew-layout 'gfx942 455 64)) ':total-bytes))
+        '(163840 65520))
+    (check "cap 942 row" (bad (p/cdna4-lds-skew-layout 'gfx942 456 64)
+                              'lds-capacity-exceeded))
+    (check "cap 950 only" (eq (car (p/cdna4-lds-skew-layout 'gfx950 1024 64)) 'ok))
+    (check "cap 942" (bad (p/cdna4-lds-skew-layout 'gfx942 1024 64) 'lds-capacity-exceeded))
+    (ck "cap huge" (p/cdna4-lds-skew-layout 'gfx950 4096 4096)
+        '(err lds-capacity-exceeded (gfx950 33619968 163840)))
+    (check "lds rows0" (bad (p/cdna4-lds-skew-layout 'gfx950 0 32) 'invalid-lds-tile))
+    (check "lds k24" (bad (p/cdna4-lds-skew-layout 'gfx950 16 24) 'invalid-lds-tile))
+    (check "lds arch" (bad (p/cdna4-lds-skew-layout 'gfx90a 16 32) 'unknown-arch))
+    (check "access odd" (bad (p/cdna4-lds-col-bank-conflicts 'gfx950 41 0 16)
+                             'invalid-lds-access))
+    (check "access col" (bad (p/cdna4-lds-col-bank-conflicts 'gfx942 40 4 16)
+                             'invalid-lds-access))
+    (check "access lanes" (bad (p/cdna4-lds-col-bank-conflicts 'gfx950 40 0 0)
+                               'invalid-lds-access))
+    (check "access arch" (bad (p/cdna4-lds-col-bank-conflicts 'gfx90a 40 0 16) 'unknown-arch))))
+
+;; The runner checks both this marker and the returned zero.
+(def main () -> i64 (!io !fs-ro !exec !actors !try)
+  (fp8)
+  (keys)
+  (dedup)
+  (streams)
+  (mfma)
+  (lds)
+  (opt-gate)
+  (print "M59_CDNA4_ROCM7_PLAN_OK")
+  0)
