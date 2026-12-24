@@ -298,14 +298,16 @@
 ;; Loop context: (vec body hoist-overrides param-subst valtbl blocks sp mem jump-p merged blkidx call hot-call), where
 ;; `merged` maps every hoisted duplicate merged so far (section 6b) to the operand of the copy that replaced it, `call`
 ;; marks a loop with any call and `hot-call` one with a call outside its `cold` blocks.
-;; Loop context with immutable-string `cstr-cx`, raw-header-safe `vl-ok` (13: 0 off, 1 `-Os`, 2 `-O2`), `wmask` (14), `tcfg` (15).
-;; Loop context: (vec body hoist-overrides param-subst valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask tcfg fpu-bar)
+;; Loop context: (vec body hoist-overrides param-subst valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask tcfg fpu-bar o2-only)
+;; `cstr-cx` (12), raw-header-safe `vl-ok` (13: 0 off, 1 `-Os`, 2 `-O2`), `wmask` (14), `tcfg` (15), `fpu-bar` (16), `o2-only` (17).
 (def- xa-air-opt-licm-mk-cx-ex (body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask tcfg)
-  (vec body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask tcfg nil))
-(def- xa-air-opt-licm-mk-cx-fpu (body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask tcfg fpu-bar)
-  (vec body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask tcfg fpu-bar))
+  (vec body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask tcfg nil nil))
+(def- xa-air-opt-licm-mk-cx-fpu (body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask tcfg fpu-bar o2-only)
+  (vec body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask tcfg fpu-bar o2-only))
 (def- xa-air-opt-licm-cx-fpu-bar-p ((cx vec)) -> bool
   (and (fx> (vec-len cx) 16) (not (null (vec-ref cx 16)))))
+(def- xa-air-opt-licm-cx-o2-only-p ((cx vec)) -> bool
+  (and (fx> (vec-len cx) 17) (not (null (vec-ref cx 17)))))
 ;; Target register-model tag from function attributes and effects: `'wasm`, `'a64`, `'x64-sp` (counted frame), or `'x64`.
 (def- xa-air-opt-licm-fn-tgt (fn)
   (let ((at (xa-air-fn-attrs fn))
@@ -426,9 +428,13 @@
   (let* ((dsts (xa-air-inst-dsts ins))
          (d0 (if (and (pairp dsts) (null (cdr dsts))) (car dsts) nil))
          (dty (if (pairp d0) (nth 1 d0) nil))
-         (op (if (stringp dty) (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "")))
-    (if (or (not (stringp dty)) (equal dty "b1") (and (equal dty "ptr") (vec-ref cx 5))
-            (and (xa-air-opt-licm-cx-fpu-bar-p cx) (xa-fs-s3-licm-fp-op-p op dty)))
+         (fpu-bar (xa-air-opt-licm-cx-fpu-bar-p cx))
+         (vb16 (and (not fpu-bar) (xa-air-opt-licm-cx-o2-only-p cx)
+                    (not (vec-ref cx 5)) (not (vec-ref cx 10))
+                    (xa-air-sbce-wl-inst-pure-p ins) (xa-air-opt-licm-vbcast16-p ins)))
+         (op (if (or (stringp dty) vb16) (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "")))
+    (if (or (and (not (stringp dty)) (not vb16)) (equal dty "b1") (and (equal dty "ptr") (vec-ref cx 5))
+            (and fpu-bar (xa-fs-s3-licm-fp-op-p op dty)))
       nil
       (xa-air-opt-licm-cand-op ins dsts dty op cx sel prefix-ok))))
 ;; Second half of xa-air-opt-licm-cand for a single-result, non-`b1` instruction with opcode string `op`.
@@ -451,9 +457,10 @@
          (clx-p (and (equal op "l.loadx") (equal dty "i8")
                      (not (xa-air-opt-licm-tag-p (xa-air-inst-attrs ins) "volatile"))
                      (xa-air-opt-licm-cstr-loadx-ok-p args cx)))
-         (dld-p (xa-air-licm-disj-load-ok-p ins op args dty cx)))
-    (if (or (and (null cls) (not hs-p) (not clx-p))
-            (and (not hs-p) (not sb-p) (not vl-p) (not clx-p) (not dld-p) (not (xa-air-opt-licm-class-ok-p cls args dty cx prefix-ok)))
+         (dld-p (xa-air-licm-disj-load-ok-p ins op args dty cx))
+         (vb-p (and (not (stringp dty)) (xa-air-opt-licm-vbcast16-p ins))))
+    (if (or (and (null cls) (not hs-p) (not clx-p) (not vb-p))
+            (and (not hs-p) (not sb-p) (not vl-p) (not clx-p) (not dld-p) (not vb-p) (not (xa-air-opt-licm-class-ok-p cls args dty cx prefix-ok)))
             (not (xa-air-opt-licm-facts-ok-p (xa-air-inst-facts ins) cx sel)))
       nil
       (let* ((nargs (xa-air-opt-licm-map-args args cx sel nil))
@@ -620,7 +627,7 @@
       (xa-air-opt-licm-vec-append pv 0 (fx- n 1) (xa-append-fast kept (list last)) nil)
       (xa-air-opt-licm-vec-append pv 0 n kept nil))))
 ;; Processes one loop. State `gs` is (vec bm overrides entry-hoisted count merged sv-nomv raw-call-p); returns updated state.
-(def- xa-air-opt-licm-one (h hm preds-m rn rpo idom blocks blkidx valtbl gs tcfg sz-p fpu-info)
+(def- xa-air-opt-licm-one (h hm preds-m rn rpo idom blocks blkidx valtbl gs tcfg (o2-m i64) fpu-info)
   (let* ((bm (vec-ref gs 0))
          (dm (vec-ref gs 1))
          (li (xa-air-opt-licm-loop-info-dom h hm preds-m rn rpo idom bm blocks blkidx valtbl))
@@ -630,11 +637,11 @@
         (xa-on-licm-gs-add gs (xa-on-ev-n (vec-ref gs 7) "licm" "info" "no_preheader" (xa-air-blk-name (vec-ref blocks h)) "" nil))
         gs)
       (let* ((cstr-cx (xa-air-opt-licm-cstr-ctx pre (nth 1 li) preds-m blocks bm))
-             (vl-ok (if (xa-air-opt-licm-vl-ok-p (nth 1 li) bm (and (fx> (vec-len gs) 6) (vec-ref gs 6))) (if sz-p 1 2) 0))
+             (vl-ok (if (xa-air-opt-licm-vl-ok-p (nth 1 li) bm (and (fx> (vec-len gs) 6) (vec-ref gs 6))) (if (fx= o2-m 1) 1 2) 0))
              (wmask (if (or (nth 4 li) (nth 6 li) (not (nth 5 li))) -1 (xa-air-licm-wmask-blks (nth 1 li) bm blocks valtbl 0)))
              (fpu-bar (xa-fs-s3-licm-loop-fpu-bar-p (nth 1 li) bm (cdr fpu-info) (car fpu-info)))
              (cx (xa-air-opt-licm-mk-cx-fpu (nth 0 li) dm (nth 3 li) valtbl blocks (nth 4 li) (nth 5 li)
-                   (xa-air-opt-licm-pre-jump-p pre blocks) (vec-ref gs 4) blkidx (nth 6 li) (nth 7 li) cstr-cx vl-ok wmask tcfg fpu-bar))
+                   (xa-air-opt-licm-pre-jump-p pre blocks) (vec-ref gs 4) blkidx (nth 6 li) (nth 7 li) cstr-cx vl-ok wmask tcfg fpu-bar (fx= o2-m 2)))
              (st (xa-air-opt-licm-sel-blks (nth 1 li) h bm blocks cx (list nil (map) (map) (map))))
              (kept (xa-air-opt-licm-keep (nth 0 st) (map) nil (nth 2 st))))
         (if (null kept)
@@ -712,11 +719,11 @@
                    (xa-air-sroa-clo-alias-ps names pre (vec-ref gs1 1))
                    (vec-ref gs1 2) cnt merged sv rc))))))))
 ;; Runs xa-air-opt-licm-one over the headers (inner loops first, the entry loop last).
-(def- xa-air-opt-licm-loops (hdrs hm preds-m rn rpo idom blocks blkidx valtbl gs tcfg sz-p fpu-info)
+(def- xa-air-opt-licm-loops (hdrs hm preds-m rn rpo idom blocks blkidx valtbl gs tcfg (o2-m i64) fpu-info)
   (if (null hdrs)
     gs
     (xa-air-opt-licm-loops (cdr hdrs) hm preds-m rn rpo idom blocks blkidx valtbl
-      (xa-air-opt-licm-one (car hdrs) hm preds-m rn rpo idom blocks blkidx valtbl gs tcfg sz-p fpu-info) tcfg sz-p fpu-info)))
+      (xa-air-opt-licm-one (car hdrs) hm preds-m rn rpo idom blocks blkidx valtbl gs tcfg o2-m fpu-info) tcfg o2-m fpu-info)))
 ;; Initial block -> instructions map.
 (def xa-air-opt-licm-bm-init (blocks (b i64) (nb i64) (bm !map)) -> !map
   (if (fx>= b nb)
@@ -760,10 +767,14 @@
 ;; Full LICM analysis and rewrite of a multi-block function with optional opt-notes (`on-p`), skipping acyclic CFGs before `idom`;
 ;; backedge discovery reads the checked Euler dominance of the function's revision-0 `'normal` `cfg-ctx` (O(1) queries).
 (def- xa-air-opt-licm-run-on (fn blocks blkidx valtbl on-p)
-  (let* ((nb (vec-len blocks)) (pri (xa-air-opt-pri-if-cyclic blocks blkidx)))
+  (let* ((nb (vec-len blocks))
+         (pri (xa-air-opt-pri-if-cyclic blocks blkidx)))
     (if (null pri)
       (xa-on-ret fn nil on-p)
-      (let* ((pv (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri)) (rn (nth 3 pri))
+      (let* ((pv (nth 0 pri))
+             (rpo (nth 1 pri))
+             (idom (nth 2 pri))
+             (rn (nth 3 pri))
              (cx (xa-dense-cfg-ctx-with-dom (xa-dense-cfg-ctx-new (xa-air-fn-name fn) 'normal (cons rpo rn))
                    (xa-air-dense-dom-euler idom nb 0)))
              (hm (xa-air-opt-licm-backedges rpo blocks blkidx (cdr (xa-dense-cfg-ctx-dom cx blocks blkidx)) (map))))
@@ -782,14 +793,15 @@
                  (gs0 (if on-p
                         (vec (xa-air-opt-licm-bm-init blocks 0 nb (map)) (map) nil 0 (map) sv rc (xa-air-fn-name fn) nil)
                         (vec (xa-air-opt-licm-bm-init blocks 0 nb (map)) (map) nil 0 (map) sv rc)))
-                 (gs (xa-air-opt-licm-loops (xa-air-opt-licm-headers rpo hm nil) hm preds-m rn rpo idom blocks blkidx valtbl gs0 tcfg (xa-air-v-has-attr-p at "opt-size") (cons fpu-trans fpu-cals)))
+                 (o2-m (cond ((xa-air-v-has-attr-p at "opt-size") 1) ((xa-air-sbce-o2-noncompact-p fn) 2) (t 0)))
+                 (gs (xa-air-opt-licm-loops (xa-air-opt-licm-headers rpo hm nil) hm preds-m rn rpo idom blocks blkidx valtbl gs0 tcfg o2-m (cons fpu-trans fpu-cals)))
                  (ev (if on-p (vec-ref gs 8) nil)))
-        (if (fx= (vec-ref gs 3) 0) (xa-on-ret fn ev on-p)
-          (let* ((blks (xa-air-opt-licm-blks-from-bm blocks 0 nb (vec-ref gs 0) nil))
-                 (blks2 (if (null (vec-ref gs 2)) blks (xa-air-opt-licm-entry-pre blks (vec-ref gs 2) blkidx valtbl)))
-                 (bv (xa-air-list-to-vec blks2)) (merged (vec-ref gs 4))
-                 (out (xa-air-opt-rebuild-fn fn (if (fx= (map-len merged) 0) bv (xa-air-opt-apply-subst-blks bv 0 (vec-len bv) merged nil)))))
-            (xa-on-ret out ev on-p)))))))))
+            (if (fx= (vec-ref gs 3) 0) (xa-on-ret fn ev on-p)
+              (let* ((blks (xa-air-opt-licm-blks-from-bm blocks 0 nb (vec-ref gs 0) nil))
+                     (blks2 (if (null (vec-ref gs 2)) blks (xa-air-opt-licm-entry-pre blks (vec-ref gs 2) blkidx valtbl)))
+                     (bv (xa-air-list-to-vec blks2)) (merged (vec-ref gs 4))
+                     (out (xa-air-opt-rebuild-fn fn (if (fx= (map-len merged) 0) bv (xa-air-opt-apply-subst-blks bv 0 (vec-len bv) merged nil)))))
+                (xa-on-ret out ev on-p)))))))))
 ;; Zero-alloc scan for `h.case` across blocks `b..nb-1`.
 (def xa-air-opt-licm-blks-hcase-p ((blocks vec) (b i64) (nb i64)) -> bool
   (cond

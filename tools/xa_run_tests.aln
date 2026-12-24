@@ -198,7 +198,7 @@
 ;; List sorted repo-relative `.aln` modules recursively under `repo-root/src` (fail-closed on unreadable dirs/symlinks).
 (def xrt-src-files (repo-root) (!fs-ro !try)
   (let ((abs-dir (sh/path-join repo-root "src")))
-    (if (not (xrt-lstat-kind-p abs-dir 16384)) (error (cat "xrt-src-files: missing, symlink, or non-dir: " abs-dir))
+    (if (not (exp-manifest/xrt-lstat-kind-p abs-dir 16384)) (error (cat "xrt-src-files: missing, symlink, or non-dir: " abs-dir))
       (xrt-src-files-work (list (cons abs-dir "src")) "xa_compiler_all.aln" nil))))
 
 ;; List sorted repo-relative regular files under rel-dir matching optional prefix, suffix, and exclusion.
@@ -2065,6 +2065,7 @@
       #("o2-raw-i64vec-unbox" "o2rawi64u" "tests/multi_target/o2_raw_i64vec_unbox_test.aln")
       #("o2-multi-latch-iv-bce" "o2mlivbce" "tests/multi_target/o2_multi_latch_iv_bce_test.aln")
       #("o2-simd-slab-bce-parity" "o2sbcepar" "tests/multi_target/o2_simd_slab_bce_parity_test.aln")
+      #("o2-simd-scan-licm-bce" "o2simdscan" "tests/multi_target/o2_simd_scan_licm_bce_test.aln")
       #("x64-uarch-codegen" "x64uarch" "tests/multi_target/x64_uarch_codegen_test.aln")
       #("zero-gap-codegen" "zerogapcg" "tests/multi_target/zero_gap_codegen_test.aln")
       #("x64-avx2-u64-loop-vec" "x64avx2u64" "tests/multi_target/x64_avx2_u64_loop_vec_test.aln")
@@ -2100,30 +2101,9 @@
       #("lean-typed-loop-wf" "leantlwf" "tests/lean_typed/loop_wf_test.aln"))
     repo need-cd env-s nil))
 
-;; True iff `sys-lstat` of `p` succeeds with exact file-type mode bits `want` (16384 dir, 32768 regular file).
-(def- xrt-lstat-kind-p (p want) (!fs-ro !try)
-  (let ((st (xa-try (lambda () (sys-lstat p)))))
-    (and (eq (at st 0) 'ok) (pairp (at st 1)) (fx= (fxand (nth 2 (at st 1)) 61440) want))))
-
-;; Resolve unique regular non-symlink regression fixture `fname` under `repo/tests/regress` (verifies `tests` and `tests/regress` non-symlink dirs).
-(def- xrt-resolve-regress-fixture (repo fname) (!io !fs-ro !exec !try)
-  (let* ((tdir (sh/path-join repo "tests")) (rdir (sh/path-join tdir "regress"))
-         (darg (if (or (s/starts-with rdir "/") (s/starts-with rdir "./")) rdir (cat "./" rdir))))
-    (if (not (and (xrt-lstat-kind-p tdir 16384) (xrt-lstat-kind-p rdir 16384)))
-      (cons nil (cat "regress dir missing/symlink: " rdir))
-      (let ((fr (sh/exec-cmd (list "find" "-P" darg "-mindepth" "1" "-name" fname "-print0") "")))
-        (if (not (fx= (at fr 0) 0)) (cons nil (cat "failed to scan " rdir " for " fname))
-          (let* ((out (at fr 1)) (n (len out)) (z1 (bytes-find-byte out 0 0)))
-            (cond
-              ((or (fx= n 0) (fx< z1 0)) (cons nil (cat "missing regress fixture: " fname)))
-              ((fx< (fx+ z1 1) n) (cons nil (cat "ambiguous regress fixture (" fname "): multiple matches")))
-              (t (let* ((hit (sub out 0 z1))
-                        (rel (if (s/starts-with hit (cat darg "/")) (cat "tests/regress/" (sub hit (fx+ (len darg) 1) (len hit))) hit)))
-                   (if (xrt-lstat-kind-p hit 32768) (cons t rel) (cons nil (cat "non-regular/symlink regress fixture: " rel))))))))))))
-
 ;; Build Wave 1 tool self-test, stage0, sanitizer, fuzz, format, hygiene, and doc-link check jobs.
 (def- xrt-wave1-tool-jobs (cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files) (!io !fs-ro !exec !try)
-  (let* ((ct-fix (xrt-resolve-regress-fixture repo "loop_bce_eq_ct_o2.aln"))
+  (let* ((ct-fix (exp-manifest/xrt-resolve-regress-fixture repo "loop_bce_eq_ct_o2.aln"))
          (ct-err (list "/bin/sh" "-c" "printf '%s\\n' \"$1\" >&2; exit 1" "_" (cdr ct-fix)))
          (ct-tail (list "--file" (cdr ct-fix) "--ct-check" "ct-load-fold:0s" "--ct-check" "ct-load-fold-ne:0s" "--ct-check" "ct-load-fold-swap:0s"))
          (ct-x64-cmd (if (car ct-fix) (append (list "build/alien-ir-verify" "--compiler" "build/alien-compiler") ct-tail) ct-err))

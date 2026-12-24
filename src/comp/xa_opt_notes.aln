@@ -607,9 +607,9 @@
                   (let* ((f2p (xa-air-opt-l-o2-pre f2)) (rl (if cyc (xa-air-opt-loop-fn-on f2p on-p) (xa-on-ret f2p nil on-p))) (f2l (xa-on-v rl on-p)))
                     (xa-on-ret (if (eq f2l f2p) f2p (xa-air-opt-r8-fold-idx-mem-fn f2l)) (xa-on-e rl on-p) on-p))))
                (cyc
-                (let* ((rl (xa-air-opt-loop-fn-on (xa-air-opt-l-o2-pre (xa-air-opt-l-unroll-scan-fn (xa-air-opt-r8-sink-extract-fn f2m))) on-p))
+                (let* ((rl (xa-air-opt-loop-fn-on (xa-air-sbce-win-loop-fn (xa-air-opt-l-o2-pre (xa-air-opt-l-unroll-scan-fn (xa-air-opt-r8-sink-extract-fn f2m))) t) on-p))
                        (rb (xa-air-opt-bw-fn-on (xa-on-v rl on-p) on-p)))
-                  (xa-on-ret (xa-air-opt-r8-fold-idx-mem-fn (xa-air-opt-r8-ifconv-inc-fn (xa-air-opt-r8-cold-ret-fn (xa-on-v rb on-p))))
+                  (xa-on-ret (xa-air-sbce-vmask-fold-fn (xa-air-opt-r8-fold-idx-mem-fn (xa-air-opt-r8-ifconv-inc-fn (xa-air-opt-r8-cold-ret-fn (xa-on-v rb on-p)))))
                     (xa-on-cat (xa-on-e rl on-p) (xa-on-e rb on-p)) on-p)))
                (t
                 (let* ((f2s (xa-air-opt-r8-sink-extract-fn f2m))
@@ -683,7 +683,7 @@
            (m3 (if (eq f3u f2) m2u (xa-air-r2p-fn-mask f3u))) (f4 (if (fx= (fxand m3 128) 0) f3u (xa-air-opt-r2-unroll2-strided-fn f3u)))
            (f5b (xa-air-opt-r4-post-fn (let ((f4s (if (eq f4 f3u) f4 (xa-air-opt-r1-sar3-fn-ex f4 t)))) (if sz-p f4s (xa-air-opt-r3-ml-loop-fn f4s)))))
            (m5 (if (eq f5b f3u) m3 (xa-air-r2p-fn-mask f5b))) (f6 (xa-air-r8-sink-call-addk-fn (let* ((l (if (or sz-p (fx= (fxand m5 16) 0)) f5b (xa-air-opt-dom-load-fwd-fn f5b))) (s (if (or sz-p (fx= (fxand m5 2) 0)) l (xa-air-opt-dom-stride-bce-fn l)))) (if (fx= (fxand m5 128) 0) s (xa-air-opt-r3-order-latch-fn s))))))
-      (list (xa-air-opt-hoist-fp0-sar3-fn (xa-air-sbce-outer-hoist-fn (xa-air-opt-kb-drop-red-and-fn (if (eq f6 fn) fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn f6)))))) ev2 (cdr u2)))))
+      (list (xa-air-opt-hoist-fp0-sar3-fn (xa-air-sbce-wide-scan-fn (xa-air-sbce-vmask-fold-fn (xa-air-sbce-outer-hoist-fn (xa-air-sbce-win-loop-fn (xa-air-opt-kb-drop-red-and-fn (if (eq f6 fn) fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn f6)))) nil))))) ev2 (cdr u2)))))
 ;; Unbudgeted single implementation of `xa-air-opt-r2-post-fn` (delegates to `xa-air-opt-r2-post-fn-gw-on`).
 (def xa-air-opt-r2-post-fn-on (fn on-p) (let ((r (xa-air-opt-r2-post-fn-gw-on fn nil on-p))) (xa-on-ret (nth 0 r) (nth 1 r) on-p)))
 ;; Parallel `-Os` worker for `xa-air-opt-r2-post-mod-data-on` (`on-p = t`).

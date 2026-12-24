@@ -1,0 +1,1140 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/o2_simd_scan_licm_bce_test.aln -- -O2 SIMD Byte-Scanner LICM, 64B BCE & Widening parity gate.
+;;; Verifies:
+;;;   1) Strict -O2-only non-compact gating (-O0/-O1/-Os/-O2 --wasm-compact emit zero sbce-wl / sbce-ws / sbv_o_ markers).
+;;;   2) Exact semantic parity across x86-64 (-O0/-O1/-O2 AVX512/AVX2/SSE2/-Os/GC64K),
+;;;      AArch64 (-O0/-O1/-O2/-Os/GC64K via QEMU), and Wasm32 (-O0/-O1/-O2/-Os/GC64K/-O2 --wasm-compact/-Os --wasm-compact via Node).
+;;;   3) Soundness edge cases & regression pins (header side effects & volatile loads, `i+16` CSE key collision,
+;;;      barrier clearing across stores & `v.zeroupper`, multi-loop / wide-param / descending-guard O(V + E + P + G + U) scaling,
+;;;      module `wasm-compact-mod` gating, `(eff sync)` preservation, `l.fix.word` non-identity, soundness mutants & live-YMM bailout).
+;;;   4) Target-specific IR & disassembly pins + alien-ir-verify across x86-64 and AArch64.
+
+(import str :as s)
+(import sh :as sh)
+(import runner_fixtures :only (safe-home-bin wasi-buffered-runner-js))
+
+;; Return env var value when non-empty, else fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name))) (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Join directory and file name.
+(def- jp ((dir str) (name str)) -> str (cat dir (cat "/" name)))
+
+;; Print one PASS/FAIL line and return 0 on pass or 1 on failure.
+(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
+    (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 400 "..."))))
+    (if ok 0 1)))
+
+;; Count non-overlapping occurrences of `sub` in `txt` starting at `pos`.
+(def- count-sub ((txt str) (sub str) (pos i64) (acc i64)) -> i64
+  (let ((idx (string-find txt sub pos)))
+    (if (fx< idx 0) acc (count-sub txt sub (fx+ idx (len sub)) (fx+ acc 1)))))
+
+;; Validate an explicit override path (absolute via sh/safe-exe-p, or bare name via sh/which).
+(def- safe-override ((ov (? str))) -> (? str) (!fs-ro !exec)
+  (cond
+    ((or (null ov) (not (stringp ov)) (fx= (len ov) 0)) nil)
+    ((fx= (byte ov 0) 47) (if (sh/safe-exe-p ov) ov nil))
+    (t (sh/which ov))))
+
+;; Locate an external tool via env override, sh/which, or safe $HOME/{bin,.local/bin}.
+(def- find-tool ((env-name str) (bin-name str)) -> (? str) (!fs-ro !exec)
+  (let ((ov (safe-override (sh/getenv env-name))))
+    (if (not (null ov)) ov (let ((w (sh/which bin-name))) (if (not (null w)) w (safe-home-bin bin-name))))))
+
+;; Build part 1 of the multi-pattern SIMD byte-scanner fixture (core scanners).
+(def- fixture-part-1 () -> str
+  (string-join
+    (list
+      "(def scan64-rt ((raw &u8-vec) (i i64) (n i64) (needle i64)) -> i64"
+      "  (cond"
+      "    ((fx<= (fx+ i 64) n)"
+      "     (let ((m0 (u8-vec-eq16-mask raw i needle))"
+      "           (m1 (u8-vec-eq16-mask raw (fx+ i 16) needle))"
+      "           (m2 (u8-vec-eq16-mask raw (fx+ i 32) needle))"
+      "           (m3 (u8-vec-eq16-mask raw (fx+ i 48) needle)))"
+      "       (if (fx= (fxor (fxor m0 m1) (fxor m2 m3)) 0)"
+      "         (scan64-rt raw (fx+ i 64) n needle) i)))"
+      "    ((fx<= (fx+ i 16) n)"
+      "     (if (fx= (u8-vec-eq16-mask raw i needle) 0) (scan64-rt raw (fx+ i 16) n needle) i))"
+      "    ((fx>= i n) n)"
+      "    ((fx= (u8-vec-ref raw i) needle) i)"
+      "    (t (scan64-rt raw (fx+ i 1) n needle))))"
+      "(def scan64-len ((raw &u8-vec) (i i64) (needle i64)) -> i64"
+      "  (let ((n (u8-vec-len raw)))"
+      "    (if (fx<= (fx+ i 64) n)"
+      "      (let ((m0 (u8-vec-eq16-mask raw i needle))"
+      "            (m1 (u8-vec-eq16-mask raw (fx+ i 16) needle))"
+      "            (m2 (u8-vec-eq16-mask raw (fx+ i 32) needle))"
+      "            (m3 (u8-vec-eq16-mask raw (fx+ i 48) needle)))"
+      "        (if (fx= (fxor (fxor m0 m1) (fxor m2 m3)) 0)"
+      "          (scan64-len raw (fx+ i 64) needle) i))"
+      "      i)))"
+      "(def scan64-two ((raw &u8-vec) (i i64)) -> i64"
+      "  (let ((n (u8-vec-len raw)))"
+      "    (if (fx<= (fx+ i 64) n)"
+      "      (let ((m0 (fxor (u8-vec-eq16-mask raw i 34) (u8-vec-eq16-mask raw i 92)))"
+      "            (m1 (fxor (u8-vec-eq16-mask raw (fx+ i 16) 34) (u8-vec-eq16-mask raw (fx+ i 16) 92)))"
+      "            (m2 (fxor (u8-vec-eq16-mask raw (fx+ i 32) 34) (u8-vec-eq16-mask raw (fx+ i 32) 92)))"
+      "            (m3 (fxor (u8-vec-eq16-mask raw (fx+ i 48) 34) (u8-vec-eq16-mask raw (fx+ i 48) 92))))"
+      "        (if (fx= (fxor (fxor m0 m1) (fxor m2 m3)) 0)"
+      "          (scan64-two raw (fx+ i 64)) i))"
+      "      i)))"
+      "(def scan64-csv3 ((raw &u8-vec) (i i64)) -> i64"
+      "  (let ((n (u8-vec-len raw)))"
+      "    (if (fx<= (fx+ i 64) n)"
+      "      (let ((m0 (fxor (fxor (u8-vec-eq16-mask raw i 44) (u8-vec-eq16-mask raw i 10)) (u8-vec-eq16-mask raw i 34)))"
+      "            (m1 (fxor (fxor (u8-vec-eq16-mask raw (fx+ i 16) 44) (u8-vec-eq16-mask raw (fx+ i 16) 10)) (u8-vec-eq16-mask raw (fx+ i 16) 34)))"
+      "            (m2 (fxor (fxor (u8-vec-eq16-mask raw (fx+ i 32) 44) (u8-vec-eq16-mask raw (fx+ i 32) 10)) (u8-vec-eq16-mask raw (fx+ i 32) 34)))"
+      "            (m3 (fxor (fxor (u8-vec-eq16-mask raw (fx+ i 48) 44) (u8-vec-eq16-mask raw (fx+ i 48) 10)) (u8-vec-eq16-mask raw (fx+ i 48) 34))))"
+      "        (if (fx= (fxor (fxor m0 m1) (fxor m2 m3)) 0)"
+      "          (scan64-csv3 raw (fx+ i 64)) i))"
+      "      i)))"
+      "(def scan64-msb ((raw &u8-vec) (i i64)) -> i64"
+      "  (let ((n (u8-vec-len raw)))"
+      "    (if (fx<= (fx+ i 64) n)"
+      "      (let ((m0 (u8-vec-msb16-mask raw i))"
+      "            (m1 (u8-vec-msb16-mask raw (fx+ i 16)))"
+      "            (m2 (u8-vec-msb16-mask raw (fx+ i 32)))"
+      "            (m3 (u8-vec-msb16-mask raw (fx+ i 48))))"
+      "        (if (fx= (fxor (fxor m0 m1) (fxor m2 m3)) 0)"
+      "          (scan64-msb raw (fx+ i 64)) i))"
+      "      i)))"
+      "(def outer-bcast ((raw &u8-vec) (rows i64) (stride i64) (needle i64) (r i64) (acc i64)) -> i64"
+      "  (if (fx>= r rows) acc"
+      "    (let* ((st (fx* r stride)) (en (fx+ st stride)))"
+      "      (outer-bcast raw rows stride needle (fx+ r 1) (fx+ acc (scan64-rt raw st en needle))))))"
+      "(def gc-resize-scan ((k i64) (needle i64) (acc i64)) -> i64"
+      "  (if (fx<= k 0) acc"
+      "    (let* ((sz (fx+ 64 (fxand (fx* k 37) 255)))"
+      "           (v (u8-vec-set (u8-vec-make sz 65) (fx- sz 3) needle))"
+      "           (p (scan64-rt v 0 sz needle)))"
+      "      (gc-resize-scan (fx- k 1) needle (fx+ (fx* acc 3) p)))))")
+    "\n"))
+
+;; Build part 1b of the fixture: negative regressions & 12-guard mutant pins.
+(def- fixture-part-1b () -> str
+  (string-join
+    (list
+      ";; C1: Header side effect `(print i)` before 4x16B msb16 scan MUST execute on every iteration."
+      "(def hdr-eff-msb ((raw &u8-vec) (i i64)) -> i64 !io"
+      "  (let ((_p (print i)))"
+      "    (if (fx<= (fx+ i 64) (u8-vec-len raw))"
+      "      (let ((m0 (u8-vec-msb16-mask raw i))"
+      "            (m1 (u8-vec-msb16-mask raw (fx+ i 16)))"
+      "            (m2 (u8-vec-msb16-mask raw (fx+ i 32)))"
+      "            (m3 (u8-vec-msb16-mask raw (fx+ i 48))))"
+      "        (if (fx= (fxor (fxor m0 m1) (fxor m2 m3)) 0)"
+      "          (hdr-eff-msb raw (fx+ i 64)) i))"
+      "      i)))"
+      ";; H1: Param literally named `i+16` vs `(fx+ i 16)` in same block MUST NOT collide in v.load CSE."
+      "(def h1-name-collide ((raw &u8-vec) (i i64) (i+16 i64) (nd i64)) -> i64"
+      "  (if (and (fx>= i 0) (fx>= i+16 0) (fx<= (fx+ i 32) (u8-vec-len raw)) (fx<= (fx+ i+16 16) (u8-vec-len raw)))"
+      "    (let ((m0 (u8-vec-eq16-mask raw i+16 nd))"
+      "          (m1 (u8-vec-eq16-mask raw (fx+ i 16) nd)))"
+      "      (fx+ (fx* m0 65536) m1))"
+      "    -1))"
+      ";; M1: In-place `!u8-vec` store between two identical u8-vec-msb16-mask v.loads MUST clear v.load CSE."
+      "(def store-bar-vload ((raw !u8-vec) (i i64)) -> i64"
+      "  (let* ((m0 (u8-vec-msb16-mask raw i))"
+      "         (raw1 (u8-vec-set raw (fx+ i 3) 200))"
+      "         (m1 (u8-vec-msb16-mask raw1 i)))"
+      "    (fx+ (fx* m0 65536) m1)))"
+      ";; M4: Single-use mask & shl3 escape pin + bitwise fxand/fxxor movemask combine."
+      "(def single-use-pin ((raw &u8-vec) (i i64) (nd i64)) -> i64"
+      "  (let* ((m0 (u8-vec-eq16-mask raw i nd))"
+      "         (m1 (u8-vec-eq16-mask raw (fx+ i 16) nd))"
+      "         (sh (fxshl m0 3))"
+      "         (z0 (if (fx= (fxor m0 m1) 0) 0 (fx+ m0 (fx* m1 256))))"
+      "         (z1 (if (fx= sh 0) 0 sh)))"
+      "    (fx+ z0 z1)))"
+      "(def scan-and-xor ((raw &u8-vec) (i i64) (n1 i64) (n2 i64)) -> i64"
+      "  (let* ((a0 (u8-vec-eq16-mask raw i n1)) (a1 (u8-vec-eq16-mask raw (fx+ i 16) n2))"
+      "         (b0 (u8-vec-eq16-mask raw i n1)) (b1 (u8-vec-eq16-mask raw (fx+ i 16) n2))"
+      "         (r-and (if (fx= (fxand a0 a1) 0) 0 1))"
+      "         (r-xor (if (fx= (fxxor b0 b1) 0) 0 2)))"
+      "    (fx+ r-and r-xor)))"
+      ";; M4: Window off-by-one guards (win-oob-48 & win-strict-62 MUST trap on n=63; win-strict-63 succeeds on n=64)."
+      "(def win-oob-48 ((raw &u8-vec) (i i64) (n i64) (nd i64)) -> i64"
+      "  (if (fx<= (fx+ i 48) n)"
+      "    (if (fx= (u8-vec-eq16-mask raw (fx+ i 48) nd) 0) (win-oob-48 raw (fx+ i 48) n nd) i) i))"
+      "(def win-strict-62 ((raw &u8-vec) (i i64) (n i64) (nd i64)) -> i64"
+      "  (if (fx< (fx+ i 62) n)"
+      "    (if (fx= (u8-vec-eq16-mask raw (fx+ i 48) nd) 0) (win-strict-62 raw (fx+ i 64) n nd) i) i))"
+      "(def win-strict-63 ((raw &u8-vec) (i i64) (n i64) (nd i64)) -> i64"
+      "  (if (fx< (fx+ i 63) n)"
+      "    (if (fx= (u8-vec-eq16-mask raw (fx+ i 48) nd) 0) (win-strict-63 raw (fx+ i 64) n nd) i) i))"
+      ";; M4: Step != 64 (step-32), backward step, escaping masks (no-esc-p), 2-buffer, asym needles, gap offsets, variant needle."
+      "(def scan-step32 ((raw &u8-vec) (i i64) (n i64) (nd i64)) -> i64"
+      "  (if (fx<= (fx+ i 64) n)"
+      "    (let ((m0 (u8-vec-eq16-mask raw i nd)) (m1 (u8-vec-eq16-mask raw (fx+ i 16) nd))"
+      "          (m2 (u8-vec-eq16-mask raw (fx+ i 32) nd)) (m3 (u8-vec-eq16-mask raw (fx+ i 48) nd)))"
+      "      (if (fx= (fxor (fxor m0 m1) (fxor m2 m3)) 0) (scan-step32 raw (fx+ i 32) n nd) i)) i))"
+      "(def scan-backstep ((raw &u8-vec) (i i64) (n i64) (nd i64)) -> i64"
+      "  (if (fx<= (fx+ i 64) n)"
+      "    (let ((m0 (u8-vec-eq16-mask raw i nd)) (m1 (u8-vec-eq16-mask raw (fx+ i 16) nd))"
+      "          (m2 (u8-vec-eq16-mask raw (fx+ i 32) nd)) (m3 (u8-vec-eq16-mask raw (fx+ i 48) nd)))"
+      "      (if (fx= (fxor (fxor m0 m1) (fxor m2 m3)) 0) (scan-backstep raw (fx- i 16) n nd) i)) i))"
+      "(def scan-esc-mask ((raw &u8-vec) (i i64) (n i64) (nd i64)) -> i64"
+      "  (if (fx<= (fx+ i 64) n)"
+      "    (let ((m0 (u8-vec-eq16-mask raw i nd)) (m1 (u8-vec-eq16-mask raw (fx+ i 16) nd))"
+      "          (m2 (u8-vec-eq16-mask raw (fx+ i 32) nd)) (m3 (u8-vec-eq16-mask raw (fx+ i 48) nd)))"
+      "      (if (fx= (fxor (fxor m0 m1) (fxor m2 m3)) 0) (scan-esc-mask raw (fx+ i 64) n nd)"
+      "        (cond ((not (fx= m0 0)) (fx+ i 1)) ((not (fx= m1 0)) (fx+ i 17))"
+      "              ((not (fx= m2 0)) (fx+ i 33)) (t (fx+ i 49))))) i))"
+      "(def scan-two-buf ((r0 &u8-vec) (r1 &u8-vec) (i i64) (n i64) (nd i64)) -> i64"
+      "  (if (fx<= (fx+ i 64) n)"
+      "    (let ((m0 (u8-vec-eq16-mask r0 i nd)) (m1 (u8-vec-eq16-mask r0 (fx+ i 16) nd))"
+      "          (m2 (u8-vec-eq16-mask r1 (fx+ i 32) nd)) (m3 (u8-vec-eq16-mask r1 (fx+ i 48) nd)))"
+      "      (if (fx= (fxor (fxor m0 m1) (fxor m2 m3)) 0) (scan-two-buf r0 r1 (fx+ i 64) n nd) i)) i))"
+      "(def scan-asym-needles ((raw &u8-vec) (i i64) (n i64)) -> i64"
+      "  (if (fx<= (fx+ i 64) n)"
+      "    (let ((m0 (u8-vec-eq16-mask raw i 10)) (m1 (u8-vec-eq16-mask raw (fx+ i 16) 10))"
+      "          (m2 (u8-vec-eq16-mask raw (fx+ i 32) 10)) (m3 (u8-vec-eq16-mask raw (fx+ i 48) 44)))"
+      "      (if (fx= (fxor (fxor m0 m1) (fxor m2 m3)) 0) (scan-asym-needles raw (fx+ i 64) n) i)) i))"
+      "(def scan-gap-off ((raw &u8-vec) (i i64) (n i64) (nd i64)) -> i64"
+      "  (if (fx<= (fx+ i 80) n)"
+      "    (let ((m0 (u8-vec-eq16-mask raw i nd)) (m1 (u8-vec-eq16-mask raw (fx+ i 16) nd))"
+      "          (m2 (u8-vec-eq16-mask raw (fx+ i 32) nd)) (m3 (u8-vec-eq16-mask raw (fx+ i 64) nd)))"
+      "      (if (fx= (fxor (fxor m0 m1) (fxor m2 m3)) 0) (scan-gap-off raw (fx+ i 64) n nd) i)) i))")
+    "\n"))
+
+;; Build part 2 of the fixture: exhaustive lengths, lane hits, OOB/overflow traps, mutant pins, and checksum print.
+(def- fixture-part-2 () -> str
+  (string-join
+    (list
+      "(def- try-i64 (f) -> i64 !try"
+      "  (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (at r 1) -777)))"
+      "(def- try-rt ((v u8-vec) (i i64) (n i64) (b i64)) -> i64 !try"
+      "  (try-i64 (lambda () (scan64-rt v i n b))))"
+      "(def- try-len ((v u8-vec) (i i64) (b i64)) -> i64 !try"
+      "  (let ((r (xa-try (lambda () (scan64-len v i b)))))"
+      "    (if (eq (at r 0) 'ok) (at r 1) -666)))"
+      "(def- sweep-pos ((v &u8-vec) (n i64) (pos i64) (acc i64)) -> i64"
+      "  (if (fx>= pos n) acc"
+      "    (let* ((v1 (u8-vec-set (u8-vec-make n 65) pos 10))"
+      "           (r0 (scan64-rt v1 0 n 10)) (r1 (scan64-len v1 0 10))"
+      "           (v2 (u8-vec-set (u8-vec-make n 65) pos (if (fx= (fxand pos 1) 0) 34 92)))"
+      "           (r2 (scan64-two v2 0))"
+      "           (v3 (u8-vec-set (u8-vec-make n 65) pos (cond ((fx= (fxmod pos 3) 0) 44) ((fx= (fxmod pos 3) 1) 10) (t 34))))"
+      "           (r3 (scan64-csv3 v3 0))"
+      "           (v4 (u8-vec-set (u8-vec-make n 65) pos (fxor 128 (fxand pos 127))))"
+      "           (r4 (scan64-msb v4 0)))"
+      "      (sweep-pos v n (fx+ pos 1) (fx+ (fx* acc 5) (fx+ r0 (fx+ r1 (fx+ r2 (fx+ r3 r4)))))))))"
+      "(def- test-lens ((ls (list i64)) (acc i64)) -> i64"
+      "  (if (null ls) acc"
+      "    (let* ((n (car ls)) (v (u8-vec-make n 65))"
+      "           (m0 (scan64-rt v 0 n 10)) (m1 (scan64-len v 0 10)) (m2 (scan64-two v 0))"
+      "           (m3 (scan64-csv3 v 0)) (m4 (scan64-msb v 0))"
+      "           (h0 (if (fx> n 0) (scan64-rt (u8-vec-set (u8-vec-make n 65) (fx- n 1) 10) 0 n 10) -1))"
+      "           (h1 (if (fx> n 16) (scan64-rt (u8-vec-set (u8-vec-make n 65) 16 10) 0 n 10) -1)))"
+      "      (test-lens (cdr ls) (fx+ (fx* acc 7) (fx+ m0 (fx+ m1 (fx+ m2 (fx+ m3 (fx+ m4 (fx+ h0 h1)))))))))))"
+      "(let* ((lens (list 0 1 15 16 17 31 32 33 63 64 65 127 128 129 191 192 255 256 257 513))"
+      "       (c-lens (test-lens lens 0))"
+      "       (c-pos (sweep-pos (u8-vec-make 131 65) 131 0 0))"
+      "       (b256 (u8-vec-make 256 65))"
+      "       (b256h (u8-vec-set (u8-vec-make 256 65) 200 10))"
+      "       (c-nz (fx+ (scan64-rt b256h 7 256 10) (fx+ (scan64-rt b256h 64 256 10)"
+      "                  (fx+ (scan64-rt b256h 192 256 10) (fx+ (scan64-rt b256h 256 256 10)"
+      "                       (fx+ (scan64-rt b256h 260 256 10) (scan64-rt b256 100 50 10)))))))"
+      "       (c-out (outer-bcast (u8-vec-set (u8-vec-set (u8-vec-make 512 65) 111 42) 400 42) 4 128 42 0 0))"
+      "       (c-gc (gc-resize-scan 120 99 0))"
+      "       ;; C1 header side-effect repro (opaque raw via nth; must print 0..640 across 11 header trips)."
+      "       (c1-ls (list (u8-vec-make 640 65) (u8-vec-make 64 65)))"
+      "       (c1-res (hdr-eff-msb (nth 0 c1-ls) 0))"
+      "       ;; H1 i+16 vs i+16 CSE collision repro + M1 store barrier + single-use + and/xor."
+      "       (h1-buf (u8-vec-set (u8-vec-make 64 65) 2 10))"
+      "       (h1-res (h1-name-collide h1-buf 0 0 10))"
+      "       (m1-res (store-bar-vload (u8-vec-make 32 65) 0))"
+      "       (su-buf (u8-vec-set (u8-vec-set (u8-vec-make 32 65) 1 10) 18 10))"
+      "       (su-res (single-use-pin su-buf 0 10))"
+      "       (ax-b1 (u8-vec-set (u8-vec-set (u8-vec-make 32 65) 2 10) 18 10))"
+      "       (ax-b2 (u8-vec-set (u8-vec-set (u8-vec-make 32 65) 2 10) 19 10))"
+      "       (ax-res (fx+ (fx* (scan-and-xor ax-b1 0 10 10) 10) (scan-and-xor ax-b2 0 10 10)))"
+      "       ;; M4 mutant-killing pins: step32, esc-mask, two-buf, asym-needles, gap-off, var-needle, strict63."
+      "       (st32-res (scan-step32 (u8-vec-set (u8-vec-make 128 65) 80 10) 0 128 10))"
+      "       (esc-res (fx+ (scan-esc-mask (u8-vec-set (u8-vec-make 128 65) 70 10) 0 128 10)"
+      "                     (scan-esc-mask (u8-vec-set (u8-vec-make 128 65) 115 10) 0 128 10)))"
+      "       (tb-res (scan-two-buf (u8-vec-make 128 65) (u8-vec-set (u8-vec-make 128 65) 110 10) 0 128 10))"
+      "       (as-buf (u8-vec-set (u8-vec-set (u8-vec-make 128 65) 50 10) 115 44))"
+      "       (as-res (scan-asym-needles as-buf 0 128))"
+      "       (gp-buf (u8-vec-set (u8-vec-set (u8-vec-make 160 65) 50 10) 130 10))"
+      "       (gp-res (scan-gap-off gp-buf 0 160 10))"
+      "       (s63-res (win-strict-63 (u8-vec-make 64 65) 0 64 10))"
+      "       ;; Soundness traps: OOB, neg, overflow, 2^58, window off-by-one, backstep."
+      "       (t-oob1 (try-rt b256 0 320 10))"
+      "       (t-oob2 (try-rt (u8-vec-make 63 65) 0 64 10))"
+      "       (t-neg1 (try-rt b256 -1 256 10))"
+      "       (t-neg2 (try-rt b256 -64 256 10))"
+      "       (t-neg3 (try-len b256 -64 10))"
+      "       (t-neg4 (try-rt b256 0 -1 10))"
+      "       (t-ovf1 (try-rt b256 0 576460752303423488 10))"
+      "       (t-ovf2 (try-rt b256 576460752303423400 576460752303423488 10))"
+      "       (t-ovf3 (try-rt b256 0 288230376151711744 10))"
+      "       (t-w48 (try-i64 (lambda () (win-oob-48 (u8-vec-make 63 65) 0 63 10))))"
+      "       (t-w62 (try-i64 (lambda () (win-strict-62 (u8-vec-make 63 65) 0 63 10))))"
+      "       (t-bk (try-i64 (lambda () (scan-backstep b256 16 256 10)))))"
+      "  (print (cat (str c-lens) \",\" (str c-pos) \",\" (str c-nz) \",\" (str c-out) \",\" (str c-gc)"
+      "              \",C1=\" (str c1-res)"
+      "              \",H1=\" (str h1-res) \",M1=\" (str m1-res) \",SU=\" (str su-res) \",AX=\" (str ax-res)"
+      "              \",P=\" (str st32-res) \":\" (str esc-res) \":\" (str tb-res) \":\" (str as-res)"
+      "              \":\" (str gp-res) \":\" (str s63-res)"
+      "              \",T=\" (str t-oob1) \",\" (str t-oob2) \",\" (str t-neg1) \",\" (str t-neg2)"
+      "              \",\" (str t-neg3) \",\" (str t-neg4) \",\" (str t-ovf1) \",\" (str t-ovf2)"
+      "              \",\" (str t-ovf3) \",\" (str t-w48) \",\" (str t-w62) \",\" (str t-bk))))")
+    "\n"))
+
+;; Build an N-function synthetic scanner module to verify O(V + E) linear compile-time scaling.
+(def- build-scale-fns ((i i64) (n i64) acc) -> str
+  (if (fx>= i n)
+    (string-join (reverse (cons "(print (sc_0 (u8-vec-make 256 65) 0 256 10))" acc)) "\n")
+    (let ((nm (cat "sc_" (str i))) (b (fx+ 10 (fxand i 63))))
+      (build-scale-fns (fx+ i 1) n
+        (cons (cat "(def " nm " ((raw &u8-vec) (i i64) (n i64) (nd i64)) -> i64 "
+                   "(if (fx<= (fx+ i 64) n) "
+                   "(let ((m0 (u8-vec-eq16-mask raw i nd)) (m1 (u8-vec-eq16-mask raw (fx+ i 16) nd)) "
+                   "(m2 (u8-vec-eq16-mask raw (fx+ i 32) nd)) (m3 (u8-vec-eq16-mask raw (fx+ i 48) nd))) "
+                   "(if (fx= (fxor (fxor m0 m1) (fxor m2 m3)) 0) (" nm " raw (fx+ i 64) n nd) i)) "
+                   "(fx+ i " (str b) ")))")
+              acc)))))
+
+;; Build N sequential AIR-L loops inside one function sharing a packed-vector param (multi-loop O(B + I) pin).
+(def- build-multiloop-air-blks ((i i64) (n i64) acc) -> str
+  (if (fx>= i n)
+    (string-join (reverse (cons (cat "(block e" (str n) " () (ret (i 0)))") acc)) " ")
+    (let* ((si (str i)) (sn (str (fx+ i 1)))
+           (blks (cat "(block e" si " () (jump h" si " raw (i 0))) "
+                      "(block h" si " ((v" si " val ((kind u8-vec))) (k" si " i64)) (attrs loop-header) "
+                      "(= (kn" si " i64) (l.add k" si " (i 16))) (= (c" si " b1) (l.le kn" si " ln0)) (br c" si " b" si " e" sn ")) "
+                      "(block b" si " () (= (u" si " b1) (l.ult k" si " ln0)) (br u" si " l" si " trp)) "
+                      "(block l" si " () (= (x" si " (vec i8 16)) (v.load (type (vec i8 16)) v" si " k" si ")) (jump h" si " v" si " kn" si "))")))
+      (build-multiloop-air-blks (fx+ i 1) n (cons blks acc)))))
+
+;; Wrap N sequential AIR-L loops into a complete single-function AIR-L module.
+(def- build-multiloop-air ((n i64)) -> str
+  (cat "(air-module m (func ml ((raw val ((kind u8-vec)))) -> (i64) (attrs (effects read trap) loop-opt) "
+       "(block b0 ((raw val ((kind u8-vec)))) (= (ln0 i64) (l.load (type i64) raw (i 3))) (jump e0)) "
+       (build-multiloop-air-blks 0 n nil)
+       " (block trp () (attrs cold) (trap (sym bounds)))))"))
+
+;; Build wide-param AIR-L lists `(params . (zero-args . pass-args))` for N header params (wide-param O(P) pin).
+(def- build-wide-params-acc ((i i64) (n i64) ps a0 ab)
+  (if (fx>= i n) (list (string-join (reverse ps) " ") (string-join (reverse a0) " ") (string-join (reverse ab) " "))
+    (let ((si (str i)))
+      (build-wide-params-acc (fx+ i 1) n (cons (cat "(k" si " i64)") ps) (cons "(i 0)" a0) (cons (cat "k" si) ab)))))
+
+;; Build a single-loop AIR-L module with N header params to verify O(P) scaling in `xa-air-sbce-win-loop-fn`.
+(def- build-wide-param-air ((n i64)) -> str
+  (let* ((ls (build-wide-params-acc 0 n nil nil nil))
+         (ps (nth 0 ls)) (a0 (nth 1 ls)) (ab (nth 2 ls)))
+    (cat "(air-module m (func wp ((raw val ((kind u8-vec)))) -> (i64) (attrs (effects read trap) loop-opt) "
+         "(block pre ((raw val ((kind u8-vec)))) (= (ln0 i64) (l.load (type i64) raw (i 3))) (jump hdr " a0 ")) "
+         "(block hdr (" ps ") (attrs loop-header) (= (c b1) (l.eq k0 (i 0))) (br c body exit)) "
+         "(block body () (= (u b1) (l.ult k0 ln0)) (br u latch trp)) "
+         "(block latch () (jump hdr " ab ")) "
+         "(block trp () (attrs cold) (trap (sym bounds))) "
+         "(block exit () (ret k0))))")))
+
+;; Build N guarded header-param blocks `g0 -> ... -> g{N-1} -> latch` + `N` dominated `l.ult`s (guarded-param O(P) pin).
+(def- build-guarded-param-blks ((i i64) (n i64) bs us)
+  (if (fx>= i n) (cons (string-join (reverse bs) " ") (string-join (reverse us) " "))
+    (let ((si (str i)) (nx (if (fx= (fx+ i 1) n) "latch" (cat "g" (str (fx+ i 1))))))
+      (build-guarded-param-blks (fx+ i 1) n
+        (cons (cat "(block g" si " () (= (p" si " i64) (l.add k" si " (i 16))) (= (c" si " b1) (l.le p" si " ln0)) (br c" si " " nx " exit))") bs)
+        (cons (cat "(= (u" si " b1) (l.ult p" si " ln0))") us)))))
+
+;; Build a single-loop AIR-L module with N guarded header params to verify strictly linear O(P) scaling.
+(def- build-guarded-param-air ((n i64)) -> str
+  (let* ((ls (build-wide-params-acc 0 n nil nil nil))
+         (ps (nth 0 ls)) (a0 (nth 1 ls)) (ab (nth 2 ls))
+         (bu (build-guarded-param-blks 0 n nil nil)))
+    (cat "(air-module m (func gp ((raw val ((kind u8-vec)))) -> (i64) (attrs (effects read trap) loop-opt) "
+         "(block pre ((raw val ((kind u8-vec)))) (= (ln0 i64) (l.load (type i64) raw (i 3))) (jump hdr " a0 ")) "
+         "(block hdr (" ps ") (attrs loop-header) (jump g0)) "
+         (car bu)
+         " (block latch () " (cdr bu) " (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw k0)) (jump hdr " ab ")) "
+         "(block exit () (ret k0))))")))
+
+;; Build N guarded header-param blocks `g0 -> ... -> g{N-1} -> latch` + `N` dominated `l.ult`s with separate invariant `n`.
+(def- build-guarded-param-sep-n-blks ((i i64) (n i64) bs us)
+  (if (fx>= i n) (cons (string-join (reverse bs) " ") (string-join (reverse us) " "))
+    (let ((si (str i)) (nx (if (fx= (fx+ i 1) n) "latch" (cat "g" (str (fx+ i 1))))))
+      (build-guarded-param-sep-n-blks (fx+ i 1) n
+        (cons (cat "(block g" si " () (= (p" si " i64) (l.add k" si " (i 16))) (= (c" si " b1) (l.le p" si " n)) (br c" si " " nx " exit))") bs)
+        (cons (cat "(= (u" si " b1) (l.ult k" si " ln0))") us)))))
+
+;; Build a single-loop AIR-L module with N guarded header params and separate `n != ln0` (rejects `dom-sub` > 64 blks; O(P) pin).
+(def- build-guarded-param-sep-n-air ((n i64)) -> str
+  (let* ((ls (build-wide-params-acc 0 n nil nil nil))
+         (ps (nth 0 ls)) (a0 (nth 1 ls)) (ab (nth 2 ls))
+         (bu (build-guarded-param-sep-n-blks 0 n nil nil)))
+    (cat "(air-module m (func gp_sepn ((raw val ((kind u8-vec))) (n i64)) -> (i64) (attrs (effects read trap) loop-opt) "
+         "(block pre ((raw val ((kind u8-vec))) (n i64)) (= (ln0 i64) (l.load (type i64) raw (i 3))) (jump hdr " a0 ")) "
+         "(block hdr (" ps ") (attrs loop-header) (jump g0)) "
+         (car bu)
+         " (block latch () " (cdr bu) " (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw k0)) (jump hdr " ab ")) "
+         "(block exit () (ret k0))))")))
+
+;; Build `n` blocks where the first `ng` carry descending guards and the rest carry unfoldable `(l.ult i bad)` (sparse-guard O(|body|) pin).
+(def- build-sparse-guard-blks ((i i64) (ng i64) (n i64) acc) -> str
+  (if (fx>= i n) (string-join (reverse acc) " ")
+    (let* ((si (str i)) (nx (if (fx= (fx+ i 1) n) "latch" (cat "g" (str (fx+ i 1)))))
+           (blk (if (fx< i ng)
+                  (cat "(block g" si " () (= (u" si " b1) (l.ult i bad)) (= (p" si " i64) (l.add i (i " (str (fx- ng i)) "))) (= (c" si " b1) (l.le p" si " n)) (br c" si " " nx " exit))")
+                  (cat "(block g" si " () (= (u" si " b1) (l.ult i bad)) (jump " nx "))"))))
+      (build-sparse-guard-blks (fx+ i 1) ng n (cons blk acc)))))
+
+;; Build a single-loop AIR-L module with `ng` sparse guards across `n` blocks (`ng < n/16`, `ng * n > 256`; O(|body|) pin).
+(def- build-sparse-guards-air ((ng i64) (n i64)) -> str
+  (cat "(air-module m (func sg ((raw val ((kind u8-vec))) (n i64) (bad i64)) -> (i64) (attrs (effects read trap) loop-opt) "
+       "(block pre ((raw val ((kind u8-vec))) (n i64) (bad i64)) (= (ln0 i64) (l.load (type i64) raw (i 3))) (jump hdr (i 0))) "
+       "(block hdr ((i i64)) (attrs loop-header) (jump g0)) "
+       (build-sparse-guard-blks 0 ng n nil)
+       " (block latch () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw i)) (= (inxt i64) (l.add i (i 1))) (jump hdr inxt)) "
+       "(block exit () (ret i))))"))
+
+;; Build N descending-width guard blocks `g0 -> ... -> g{N-1} -> latch` with one unfoldable `(l.ult i bad)` per block.
+(def- build-desc-guard-blks ((i i64) (n i64) acc) -> str
+  (if (fx>= i n) (string-join (reverse acc) " ")
+    (let ((si (str i)) (w (str (fx- n i))) (nx (if (fx= (fx+ i 1) n) "latch" (cat "g" (str (fx+ i 1))))))
+      (build-desc-guard-blks (fx+ i 1) n
+        (cons (cat "(block g" si " () (= (u" si " b1) (l.ult i bad)) (= (p" si " i64) (l.add i (i " w "))) (= (c" si " b1) (l.le p" si " n)) (br c" si " " nx " exit))") acc)))))
+
+;; Build a single-loop AIR-L module with N descending-width guards + N unfoldable `l.ult` checks (O(G + U) scaling pin).
+(def- build-desc-guards-air ((n i64)) -> str
+  (cat "(air-module m (func dg ((raw val ((kind u8-vec))) (n i64) (bad i64)) -> (i64) (attrs (effects read trap) loop-opt) "
+       "(block pre ((raw val ((kind u8-vec))) (n i64) (bad i64)) (= (ln0 i64) (l.load (type i64) raw (i 3))) (jump hdr (i 0))) "
+       "(block hdr ((i i64)) (attrs loop-header) (jump g0)) "
+       (build-desc-guard-blks 0 n nil)
+       " (block latch () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw i)) (= (inxt i64) (l.add i (i 1))) (jump hdr inxt)) "
+       "(block exit () (ret i))))"))
+
+;; Build `ng` shrinking-window guard blocks `g0 -> ... -> g{ng-1} -> latch` without per-block `l.ult`s.
+(def- build-shrink-guard-blks ((i i64) (ng i64) acc) -> str
+  (if (fx>= i ng) (string-join (reverse acc) " ")
+    (let ((si (str i)) (w (str (fx+ 1 (fx- ng i)))) (nx (if (fx= (fx+ i 1) ng) "latch" (cat "g" (str (fx+ i 1))))))
+      (build-shrink-guard-blks (fx+ i 1) ng
+        (cons (cat "(block g" si " () (= (p" si " i64) (l.add i (i " w "))) (= (c" si " b1) (l.le p" si " n)) (br c" si " " nx " exit))") acc)))))
+
+;; Build `nu` unfoldable `(l.ult i bad)` instructions in the latch block.
+(def- build-latch-ults ((i i64) (nu i64) acc) -> str
+  (if (fx>= i nu) (string-join (reverse acc) " ")
+    (build-latch-ults (fx+ i 1) nu (cons (cat "(= (u" (str i) " b1) (l.ult i bad))") acc))))
+
+;; Build a single-loop AIR-L module with `ng` shrinking guards + `nu` latch `l.ult`s (e.g., 700 x 2200 O(G + U) pin).
+(def- build-shrink-latch-ults-air ((ng i64) (nu i64)) -> str
+  (cat "(air-module m (func sl ((raw val ((kind u8-vec))) (n i64) (bad i64)) -> (i64) (attrs (effects read trap) loop-opt) "
+       "(block pre ((raw val ((kind u8-vec))) (n i64) (bad i64)) (= (ln0 i64) (l.load (type i64) raw (i 3))) (jump hdr (i 0))) "
+       "(block hdr ((i i64)) (attrs loop-header) (jump g0)) "
+       (build-shrink-guard-blks 0 ng nil)
+       " (block latch () " (build-latch-ults 0 nu nil)
+       " (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw i)) (= (inxt i64) (l.add i (i 1))) (jump hdr inxt)) "
+       "(block exit () (ret i))))"))
+
+;; Build `k` chained shared tail blocks `t0 -> ... -> t{k-1} -> (jump hdr i)` for the forked-header RPO pin.
+(def- build-fork-tail-blks ((j i64) (k i64) acc) -> str
+  (if (fx>= j k) (string-join (reverse acc) " ")
+    (let ((sj (str j)) (nx (if (fx= (fx+ j 1) k) "(jump hdr i)" (cat "(jump t" (str (fx+ j 1)) ")"))))
+      (build-fork-tail-blks (fx+ j 1) k (cons (cat "(block t" sj " () " nx ")") acc)))))
+
+;; Build forked-header reproducer (`arm1: i+16<=n`, `arm2: i+16<=ln` + `l.ult i ln`, 64-block shared tail) in either branch polarity.
+(def- build-forked-hdr-air ((flip bool)) -> str
+  (let ((hbr (if flip "(br fl arm2 arm1)" "(br fl arm1 arm2)")))
+    (cat "(air-module m (func fh ((raw val ((kind u8-vec))) (n i64) (flg i64)) -> (i64) (attrs (effects read trap) loop-opt) "
+         "(block pre ((raw val ((kind u8-vec))) (n i64) (flg i64)) (= (ln i64) (l.load (type i64) raw (i 3))) (jump hdr (i 0))) "
+         "(block hdr ((i i64)) (attrs loop-header) (= (fl b1) (l.eq flg (i 0))) " hbr ") "
+         "(block arm1 () (= (i16a i64) (l.add i (i 16))) (= (c1 b1) (l.le i16a n)) (br c1 a1_in exit)) "
+         "(block a1_in () (jump t0)) "
+         "(block arm2 () (= (i16b i64) (l.add i (i 16))) (= (c2 b1) (l.le i16b ln)) (br c2 a2_in exit)) "
+         "(block a2_in () (= (ok b1) (l.ult i ln)) (br ok a2_ok trp)) "
+         "(block a2_ok () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw i)) (jump t0)) "
+         (build-fork-tail-blks 0 64 nil)
+         " (block trp () (attrs cold) (trap (sym bounds))) (block exit () (ret i))))")))
+
+;; Build 17 guard blocks for parameter `p` (`gp_0 -> ... -> gp_16 -> nxt-blk`) for sparse-param scaling pin.
+(def- build-m2-param-guards ((p i64) (g i64) (ng i64) (bnd str) (nxt-blk str) acc) -> str
+  (if (fx>= g ng) (string-join (reverse acc) " ")
+    (let* ((sp (str p)) (sg (str g)) (id (cat sp "_" sg))
+           (nx (if (fx= (fx+ g 1) ng) nxt-blk (cat "g" sp "_" (str (fx+ g 1))))))
+      (build-m2-param-guards p (fx+ g 1) ng bnd nxt-blk
+        (cons (cat "(block g" id " () (= (p" id " i64) (l.add k" sp " (i 16))) (= (c" id " b1) (l.le p" id " " bnd ")) (br c" id " " nx " exit))") acc)))))
+
+;; Build all `np` parameters' 17-guard chains (`g0_0 -> ... -> g{np-1}_16 -> q0`).
+(def- build-m2-all-guards ((p i64) (np i64) (bnd str) acc) -> str
+  (if (fx>= p np) (string-join (reverse acc) " ")
+    (let ((nx (if (fx= (fx+ p 1) np) "q0" (cat "g" (str (fx+ p 1)) "_0"))))
+      (build-m2-all-guards (fx+ p 1) np bnd (cons (build-m2-param-guards p 0 17 bnd nx nil) acc)))))
+
+;; Build `l.ult k_p rhs` queries for `p = 0..np-1` inside shared query block `q`.
+(def- build-m2-q-insts ((q i64) (p i64) (np i64) (rhs str) acc) -> str
+  (if (fx>= p np) (string-join (reverse acc) " ")
+    (build-m2-q-insts q (fx+ p 1) np rhs
+      (cons (cat "(= (uq" (str q) "_" (str p) " b1) (l.ult k" (str p) " " rhs "))") acc))))
+
+;; Build `nq` shared query blocks `q0 -> ... -> q{nq-1} -> latch`.
+(def- build-m2-q-blks ((q i64) (nq i64) (np i64) (rhs str) acc) -> str
+  (if (fx>= q nq) (string-join (reverse acc) " ")
+    (let ((nx (if (fx= (fx+ q 1) nq) "latch" (cat "q" (str (fx+ q 1))))))
+      (build-m2-q-blks (fx+ q 1) nq np rhs
+        (cons (cat "(block q" (str q) " () " (build-m2-q-insts q 0 np rhs nil) " (jump " nx "))") acc)))))
+
+;; Build latch step insts `kn_p = k_p + 17` and arg list for the hard-mode M2 scaling pin (every param enters `build-ws`).
+(def- build-m2-latch-step ((p i64) (np i64) is as)
+  (if (fx>= p np) (cons (string-join (reverse is) " ") (string-join (reverse as) " "))
+    (let ((sp (str p)))
+      (build-m2-latch-step (fx+ p 1) np
+        (cons (cat "(= (kn" sp " i64) (l.add k" sp " (i 17)))") is)
+        (cons (cat "kn" sp) as)))))
+
+;; Build sparse-param scaling reproducer (`np` header params, 17 guards/param + 16 shared `l.ult k rhs` query blocks + 1 latch).
+(def- build-sparse-param-m2-air ((np i64) (bnd str) (rhs str) (step17 bool)) -> str
+  (let* ((ls (build-wide-params-acc 0 np nil nil nil))
+         (ps (nth 0 ls)) (a0 (nth 1 ls)) (ab0 (nth 2 ls))
+         (st (if step17 (build-m2-latch-step 0 np nil nil) (cons "" ab0))))
+    (cat "(air-module m (func m2 ((raw val ((kind u8-vec))) (n i64) (bad i64)) -> (i64) (attrs (effects read trap) loop-opt) "
+         "(block pre ((raw val ((kind u8-vec))) (n i64) (bad i64)) (= (ln0 i64) (l.load (type i64) raw (i 3))) (jump hdr " a0 ")) "
+         "(block hdr (" ps ") (attrs loop-header) (jump g0_0)) "
+         (build-m2-all-guards 0 np bnd nil) " "
+         (build-m2-q-blks 0 16 np rhs nil)
+         " (block latch () " (car st) " (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw k0)) (jump hdr " (cdr st) ")) "
+         "(block exit () (ret k0))))")))
+
+;; Build one x86-64 executable with `flags`.
+(def- build-bin ((alien str) (src str) (out str) (flags (list str))) -> (pair bool str) !exec
+  (let ((r (sys-exec (append (list alien "--file" src) (append flags (list "--out-elf" out))) "")))
+    (cons (fx= (nth 0 r) 0) (cat (nth 1 r) (nth 2 r)))))
+
+;; Run executable `cmd` and return `(ok . trimmed-stdout)`.
+(def- run-cmd ((cmd (list str))) -> (pair bool str) !exec
+  (let ((r (sys-exec cmd "")))
+    (cons (fx= (nth 0 r) 0) (s/trim (nth 1 r)))))
+
+;; Run `xa-air-sbce-run-air-str` directly on synthetic AIR-L module `sexp` via `compiler`.
+(def- run-air-pass ((compiler str) (mode str) (sexp str)) -> (pair bool str) !exec
+  (let ((rr (sys-exec (list compiler "--call" "xa-air-sbce-run-air-str" "--arg" mode "--arg" sexp "--raw") "")))
+    (if (and (fx= (nth 0 rr) 0) (not (equal (s/trim (nth 1 rr)) "ERR")))
+      (cons t (s/trim (nth 1 rr)))
+      (cons nil (cat mode " failed: " (cat (nth 1 rr) (nth 2 rr)))))))
+
+;; Direct AIR-L unit tests pinning header store + volatile v.load, `i+16` CSE, `v.zeroupper` mm-m/sh3-mm,
+;; `wasm-compact-mod`, 64-lane `u56-m` + volatile `v.load` CSE, `sync` effect bit 128, and `ptr` base rejection.
+(def- check-air-unit-tests ((compiler str)) -> i64 (!io !exec)
+  (let* ((ws-body " (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw i)) (= (i16 i64) (l.add i (i 16))) (= (v1 (vec i8 16)) (v.load (type (vec i8 16)) raw i16)) (= (i32 i64) (l.add i (i 32))) (= (v2 (vec i8 16)) (v.load (type (vec i8 16)) raw i32)) (= (i48 i64) (l.add i (i 48))) (= (v3 (vec i8 16)) (v.load (type (vec i8 16)) raw i48)) (= (o0 (vec i8 16)) (v.or v0 v1)) (= (o1 (vec i8 16)) (v.or v2 v3)) (= (oa (vec i8 16)) (v.or o0 o1)) (= (mk i64) (v.movemask (type (vec i8 16)) oa)) (= (c1 b1) (l.eq mk (i 0))) (= (inxt i64) (l.add i (i 64))) (br c1 (hdr inxt) exit)) (block exit () (ret i))))")
+         (ws-pure (cat "(air-module m (func ws_ok ((raw val ((kind u8-vec))) (n i64)) -> (i64) (attrs (effects read) loop-opt) (block pre ((raw val ((kind u8-vec))) (n i64)) (jump hdr (i 0))) (block hdr ((i i64)) (attrs loop-header) (= (i64p i64) (l.add i (i 64))) (= (c0 b1) (l.le i64p n)) (br c0 body exit)) (block body ()" ws-body))
+         (ws-hdr-st (cat "(air-module m (func ws_hst ((raw val ((kind u8-vec))) (n i64) (p ptr)) -> (i64) (attrs (effects read write) loop-opt) (block pre ((raw val ((kind u8-vec))) (n i64) (p ptr)) (jump hdr (i 0))) (block hdr ((i i64)) (attrs loop-header) (l.store (type i64) p (i 0) i) (= (i64p i64) (l.add i (i 64))) (= (c0 b1) (l.le i64p n)) (br c0 body exit)) (block body ()" ws-body))
+         (ws-vol "(air-module m (func ws_vol ((raw val ((kind u8-vec))) (n i64)) -> (i64) (attrs (effects read) loop-opt) (block pre ((raw val ((kind u8-vec))) (n i64)) (jump hdr (i 0))) (block hdr ((i i64)) (attrs loop-header) (= (i64p i64) (l.add i (i 64))) (= (c0 b1) (l.le i64p n)) (br c0 body exit)) (block body () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw i) (attr volatile t)) (= (i16 i64) (l.add i (i 16))) (= (v1 (vec i8 16)) (v.load (type (vec i8 16)) raw i16)) (= (i32 i64) (l.add i (i 32))) (= (v2 (vec i8 16)) (v.load (type (vec i8 16)) raw i32)) (= (i48 i64) (l.add i (i 48))) (= (v3 (vec i8 16)) (v.load (type (vec i8 16)) raw i48)) (= (o0 (vec i8 16)) (v.or v0 v1)) (= (o1 (vec i8 16)) (v.or v2 v3)) (= (oa (vec i8 16)) (v.or o0 o1)) (= (mk i64) (v.movemask (type (vec i8 16)) oa)) (= (c1 b1) (l.eq mk (i 0))) (= (inxt i64) (l.add i (i 64))) (br c1 (hdr inxt) exit)) (block exit () (ret i))))")
+         (ws-wc (cat "(air-module m (func ws_wc ((raw val ((kind u8-vec))) (n i64)) -> (i64) (attrs (effects read) loop-opt wasm-compact-mod) (block pre ((raw val ((kind u8-vec))) (n i64)) (jump hdr (i 0))) (block hdr ((i i64)) (attrs loop-header) (= (i64p i64) (l.add i (i 64))) (= (c0 b1) (l.le i64p n)) (br c0 body exit)) (block body ()" ws-body))
+         (h1-ir "(air-module m (func h1 ((raw val ((kind u8-vec))) (i i64) (i+16 i64) (nd i64)) -> (i64) (attrs (effects read) loop-opt) (block b0 ((raw val ((kind u8-vec))) (i i64) (i+16 i64) (nd i64)) (= (bc (vec i8 16)) (v.broadcast (type (vec i8 16)) nd)) (= (t1 i64) (l.add i (i 16))) (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw i+16)) (= (v1 (vec i8 16)) (v.load (type (vec i8 16)) raw t1)) (= (c0 (vec i8 16)) (v.cmpeq v0 bc)) (= (c1 (vec i8 16)) (v.cmpeq v1 bc)) (= (m0 i64) (v.movemask (type (vec i8 16)) c0)) (= (m1 i64) (v.movemask (type (vec i8 16)) c1)) (= (r i64) (l.add m0 m1)) (ret r))))")
+         (m1-zu "(air-module m (func m1_zu ((v0 (vec i8 32)) (v1 (vec i8 32))) -> (i64) (attrs (effects sync) loop-opt) (block b0 ((v0 (vec i8 32)) (v1 (vec i8 32))) (= (m0 i64) (v.movemask (type (vec i8 32)) v0)) (v.zeroupper) (= (m1 i64) (v.movemask (type (vec i8 32)) v1)) (= (r i64) (l.or m0 m1)) (ret r))))")
+         (m1-ok "(air-module m (func m1_ok ((v0 (vec i8 32)) (v1 (vec i8 32))) -> (i64) (attrs (effects) loop-opt) (block b0 ((v0 (vec i8 32)) (v1 (vec i8 32))) (= (m0 i64) (v.movemask (type (vec i8 32)) v0)) (= (m1 i64) (v.movemask (type (vec i8 32)) v1)) (= (r i64) (l.or m0 m1)) (ret r))))")
+         (m1-sz "(air-module m (func m1_sz ((v0 (vec i8 32)) (v1 (vec i8 32))) -> (i64) (attrs (effects sync) loop-opt) (block b0 ((v0 (vec i8 32)) (v1 (vec i8 32))) (= (m0 i64) (v.movemask (type (vec i8 32)) v0)) (= (s0 i64) (l.shl m0 (i 3))) (v.zeroupper) (= (m1 i64) (v.movemask (type (vec i8 32)) v1)) (= (s1 i64) (l.shl m1 (i 3))) (= (r i64) (l.or s0 s1)) (ret r))))")
+         (m1-wc "(air-module m (func m1_wc ((v0 (vec i8 32)) (v1 (vec i8 32))) -> (i64) (attrs (effects) loop-opt wasm-compact-mod) (block b0 ((v0 (vec i8 32)) (v1 (vec i8 32))) (= (m0 i64) (v.movemask (type (vec i8 32)) v0)) (= (m1 i64) (v.movemask (type (vec i8 32)) v1)) (= (r i64) (l.or m0 m1)) (ret r))))")
+         (m4-64 "(air-module m (func m4_64 ((v0 (vec i8 64))) -> (i64) (attrs (effects) loop-opt) (block b0 ((v0 (vec i8 64))) (= (m0 i64) (v.movemask (type (vec i8 64)) v0)) (= (s i64) (l.shl m0 (i 3))) (= (c b1) (l.eq s (i 0))) (= (r i64) (l.zext (type i64) c)) (ret r))))")
+         (m4-vv "(air-module m (func m4_vv ((raw val ((kind u8-vec))) (i i64) (nd i64)) -> (i64) (attrs (effects read) loop-opt) (block b0 ((raw val ((kind u8-vec))) (i i64) (nd i64)) (= (bc (vec i8 16)) (v.broadcast (type (vec i8 16)) nd)) (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw i) (attr volatile t)) (= (v1 (vec i8 16)) (v.load (type (vec i8 16)) raw i) (attr volatile t)) (= (o0 (vec i8 16)) (v.or v0 v1)) (= (c0 (vec i8 16)) (v.cmpeq o0 bc)) (= (m0 i64) (v.movemask (type (vec i8 16)) c0)) (ret m0))))")
+         (wl-tail " (block hdr ((i i64)) (attrs loop-header) (= (i16 i64) (l.add i (i 16))) (= (c0 b1) (l.le i16 n)) (br c0 body exit)) (block body () (= (ln i64) (l.load (type i64) p (i 3))) (= (ok b1) (l.ult i ln)) (br ok okb trp)) (block okb () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) p i)) (= (inxt i64) (l.add i (i 16))) (jump hdr inxt)) (block trp () (attrs cold) (trap (sym bounds))) (block exit () (ret i))))")
+         (wl-ptr (cat "(air-module m (func wl_ptr ((p ptr ((kind u8-vec))) (n i64)) -> (i64) (attrs (effects read trap) loop-opt) (block pre ((p ptr ((kind u8-vec))) (n i64)) (jump hdr (i 10)))" wl-tail))
+         (wl-val (cat "(air-module m (func wl_val ((p val ((kind u8-vec))) (n i64)) -> (i64) (attrs (effects read trap) loop-opt) (block pre ((p val ((kind u8-vec))) (n i64)) (jump hdr (i 10)))" wl-tail))
+         (wl-wc (cat "(air-module m (func wl_wc ((p val ((kind u8-vec))) (n i64)) -> (i64) (attrs (effects read trap) loop-opt wasm-compact-mod) (block pre ((p val ((kind u8-vec))) (n i64)) (jump hdr (i 10)))" wl-tail))
+         (wl-call "(air-module m (func wl_call ((p val ((kind u8-vec))) (n i64)) -> (i64) (attrs (effects read write alloc trap) loop-opt) (block pre ((p val ((kind u8-vec))) (n i64)) (jump hdr (i 10))) (block hdr ((i i64)) (attrs loop-header) (= (i16 i64) (l.add i (i 16))) (= (c0 b1) (l.le i16 n)) (br c0 body exit)) (block body () (= (ln i64) (l.load (type i64) p (i 3))) (= (ok b1) (l.ult i ln)) (br ok okb trp)) (block okb () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) p i)) (= (u i64) (call.u side_eff p)) (= (inxt i64) (l.add i (i 16))) (jump hdr inxt)) (block trp () (attrs cold) (trap (sym bounds))) (block exit () (ret i))))")
+         (wl-2pre (cat "(air-module m (func wl_2pre ((p val ((kind u8-vec))) (n i64) (fl i64)) -> (i64) (attrs (effects read trap) loop-opt) (block b0 ((p val ((kind u8-vec))) (n i64) (fl i64)) (= (c b1) (l.eq fl (i 0))) (br c p1 p2)) (block p1 () (jump hdr (i 0))) (block p2 () (jump hdr (i 16)))" wl-tail))
+         (r-wp (run-air-pass compiler "wide-eff" ws-pure))
+         (r-wh (run-air-pass compiler "wide" ws-hdr-st))
+         (r-wv (run-air-pass compiler "wide" ws-vol))
+         (r-ww (run-air-pass compiler "wide" ws-wc))
+         (r-h1 (run-air-pass compiler "vmask" h1-ir))
+         (r-m1 (run-air-pass compiler "vmask" m1-zu))
+         (r-m1o (run-air-pass compiler "vmask" m1-ok))
+         (r-m1s (run-air-pass compiler "vmask" m1-sz))
+         (r-m1w (run-air-pass compiler "vmask" m1-wc))
+         (r-m64 (run-air-pass compiler "vmask" m4-64))
+         (r-mvv (run-air-pass compiler "vmask" m4-vv))
+         (r-lp (run-air-pass compiler "win" wl-ptr))
+         (r-lv (run-air-pass compiler "win" wl-val))
+         (r-lw (run-air-pass compiler "win" wl-wc))
+         (r-lc (run-air-pass compiler "win" wl-call))
+         (r-l2 (run-air-pass compiler "win" wl-2pre)))
+    (fx+ (ck (and (car r-wp) (fx>= (string-find (cdr r-wp) "EFF=129" 0) 0) (fx> (count-sub (cdr r-wp) "sbce-ws" 0 0) 0) (fx> (count-sub (cdr r-wp) "lv-avx512" 0 0) 0))
+             "AIR-L C1/L1 positive: pure wide-scan emits sbce-ws + lv-avx512 + sync eff (129)" (cdr r-wp))
+         (fx+ (ck (and (car r-wh) (fx= (count-sub (cdr r-wh) "sbce-ws" 0 0) 0)) "AIR-L C1a: header l.store blocks wide-scan" (cdr r-wh))
+              (fx+ (ck (and (car r-wv) (fx= (count-sub (cdr r-wv) "sbce-ws" 0 0) 0)) "AIR-L C1b: volatile body v.load blocks wide-scan" (cdr r-wv))
+                   (fx+ (ck (and (car r-ww) (fx= (count-sub (cdr r-ww) "sbce-ws" 0 0) 0)) "AIR-L M3: wasm-compact-mod blocks wide-scan" (cdr r-ww))
+                        (fx+ (ck (and (car r-h1) (fx= (count-sub (cdr r-h1) "v.load" 0 0) 2)) "AIR-L H1: SSA `i+16` vs `(l.add i 16)` preserves 2 v.load" (cdr r-h1))
+                             (fx+ (ck (and (car r-m1) (fx= (count-sub (cdr r-m1) "sbv_o_" 0 0) 0) (fx= (count-sub (cdr r-m1) "v.movemask" 0 0) 2))
+                                      "AIR-L M1: v.zeroupper clears mm-m (no cross-barrier combine)" (cdr r-m1))
+                                  (fx+ (ck (and (car r-m1o) (fx> (count-sub (cdr r-m1o) "sbv_o_" 0 0) 0) (fx= (count-sub (cdr r-m1o) "v.movemask" 0 0) 1))
+                                           "AIR-L M1b positive: 32B movemask combines without barrier" (cdr r-m1o))
+                                       (fx+ (ck (and (car r-m1s) (fx= (count-sub (cdr r-m1s) "sbv_o_" 0 0) 0))
+                                                "AIR-L M1c: v.zeroupper clears sh3-mm" (cdr r-m1s))
+                                            (fx+ (ck (and (car r-m1w) (fx= (count-sub (cdr r-m1w) "sbv_o_" 0 0) 0))
+                                                     "AIR-L M3: wasm-compact-mod blocks vmask-fold" (cdr r-m1w))
+                                                 (fx+ (ck (and (car r-m64) (fx> (count-sub (cdr r-m64) "l.shl" 0 0) 0))
+                                                          "AIR-L M4: 64-lane v.movemask preserves l.shl 3" (cdr r-m64))
+                                                      (fx+ (ck (and (car r-mvv) (fx= (count-sub (cdr r-mvv) "v.load" 0 0) 2))
+                                                               "AIR-L M4: volatile v.load never CSE'd" (cdr r-mvv))
+                                                           (fx+ (ck (and (car r-lp) (fx= (count-sub (cdr r-lp) "sbce-wl" 0 0) 0))
+                                                                    "AIR-L L2: ptr base rejected for win-loop length hoist" (cdr r-lp))
+                                                                (fx+ (ck (and (car r-lv) (fx> (count-sub (cdr r-lv) "sbce-wl" 0 0) 0) (fx> (count-sub (cdr r-lv) "wlg_hl_" 0 0) 0))
+                                                                         "AIR-L L2b positive: val base hoists length cleanly" (cdr r-lv))
+                                                                     (fx+ (ck (and (car r-lw) (fx= (count-sub (cdr r-lw) "sbce-wl" 0 0) 0))
+                                                                              "AIR-L M3: wasm-compact-mod blocks win-loop" (cdr r-lw))
+                                                                          (fx+ (ck (and (car r-lc) (fx= (count-sub (cdr r-lc) "sbce-wl" 0 0) 0))
+                                                                                   "AIR-L M4: call in loop blocks win-loop" (cdr r-lc))
+                                                                               (ck (and (car r-l2) (fx= (count-sub (cdr r-l2) "sbce-wl" 0 0) 0))
+                                                                                   "AIR-L M4: multi-preheader blocks win-loop" (cdr r-l2)))))))))))))))))))
+
+;; Run `alien-air-eval` on an AIR-L module string calling `fn-nm` and return `(ok . trimmed-stdout)`.
+(def- eval-air-fn ((aireval str) (mod-str str) (fn-nm str)) -> (pair bool str) !exec
+  (let ((r (sys-exec (list aireval "--eval" mod-str "--call" fn-nm) "")))
+    (cons (fx= (nth 0 r) 0) (s/trim (cat (nth 1 r) (nth 2 r))))))
+
+;; AIR-L soundness & mutant unit pins: 2-edge preheader, `both-fix-p`, header-param N remap, `ptrguard`/`valguard` + `alien-air-eval` parity,
+;; `(eff sync)` barriers, and soundness guard mutants (backstep, store barrier, hdr volatile, w16 off-by-one, step-32, asym needles, live YMM).
+(def- check-r3-air-pins ((compiler str) (aireval str)) -> i64 (!io !exec)
+  (let* ((wl-2edge "(air-module m (func wl_2edge ((c b1) (v1 val) (v2 val) (n i64)) -> (i64) (attrs (effects read trap) loop-opt) (block pre ((c b1) (v1 val) (v2 val) (n i64)) (br c (hdr v1 (i 10)) (hdr v2 (i 10)))) (block hdr ((p val ((kind u8-vec))) (i i64)) (attrs loop-header) (= (i16 i64) (l.add i (i 16))) (= (c0 b1) (l.le i16 n)) (br c0 body exit)) (block body () (= (ln i64) (l.load (type i64) v2 (i 3))) (= (ok b1) (l.ult i ln)) (br ok okb trp)) (block okb () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) p i)) (= (inxt i64) (l.add i (i 16))) (jump hdr p inxt)) (block trp () (attrs cold) (trap (sym bounds))) (block exit () (ret i))))")
+         (wl-badk "(air-module m (func wl_badk ((p val ((kind u8-vec))) (n i64)) -> (i64) (attrs (effects read trap) loop-opt) (block pre ((p val ((kind u8-vec))) (n i64)) (= (ln i64) (l.load (type i64) p (i 3))) (jump hdr (i 0))) (block hdr ((i i64)) (attrs loop-header) (= (i16 i64) (l.add i (i 128))) (= (c0 b1) (l.le i16 n) (attr k0 \"f64\") (attr k1 \"f64\")) (br c0 body exit)) (block body () (= (r i64) (l.sar i (i 3))) (= (ok b1) (l.ult r ln)) (br ok okb trp)) (block okb () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) p r)) (= (inxt i64) (l.add i (i 128))) (jump hdr inxt)) (block trp () (attrs cold) (trap (sym bounds))) (block exit () (ret i))))")
+         (wl-fixk "(air-module m (func wl_fixk ((p val ((kind u8-vec))) (n i64)) -> (i64) (attrs (effects read trap) loop-opt) (block pre ((p val ((kind u8-vec))) (n i64)) (= (ln i64) (l.load (type i64) p (i 3))) (jump hdr (i 0))) (block hdr ((i i64)) (attrs loop-header) (= (i16 i64) (l.add i (i 128))) (= (c0 b1) (l.le i16 n) (attr k0 \"fix\") (attr k1 \"fix\")) (br c0 body exit)) (block body () (= (r i64) (l.sar i (i 3))) (= (ok b1) (l.ult r ln)) (br ok okb trp)) (block okb () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) p r)) (= (inxt i64) (l.add i (i 128))) (jump hdr inxt)) (block trp () (attrs cold) (trap (sym bounds))) (block exit () (ret i))))")
+         (ws-nparam "(air-module m (func ws_nparam ((raw val ((kind u8-vec))) (n0 i64)) -> (i64) (attrs (effects read) loop-opt) (block pre ((raw val ((kind u8-vec))) (n0 i64)) (jump hdr (i 0) n0)) (block hdr ((i i64) (n i64)) (attrs loop-header) (= (i64p i64) (l.add i (i 64))) (= (c0 b1) (l.le i64p n)) (br c0 body exit)) (block body () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw i)) (= (i16 i64) (l.add i (i 16))) (= (v1 (vec i8 16)) (v.load (type (vec i8 16)) raw i16)) (= (i32 i64) (l.add i (i 32))) (= (v2 (vec i8 16)) (v.load (type (vec i8 16)) raw i32)) (= (i48 i64) (l.add i (i 48))) (= (v3 (vec i8 16)) (v.load (type (vec i8 16)) raw i48)) (= (o0 (vec i8 16)) (v.or v0 v1)) (= (o1 (vec i8 16)) (v.or v2 v3)) (= (oa (vec i8 16)) (v.or o0 o1)) (= (mk i64) (v.movemask (type (vec i8 16)) oa)) (= (c1 b1) (l.eq mk (i 0))) (= (inxt i64) (l.add i (i 64))) (br c1 (hdr inxt n) exit)) (block exit () (ret i))))")
+         (ptrguard-fn "(func ptrguard ((p ptr ((kind u8-vec)))) -> (i64) (attrs (effects read div) loop-opt) (block pre ((p ptr ((kind u8-vec)))) (= (len i64) (l.load (type i64) p (i 3))) (= (n8 i64) (l.shl len (i 3))) (jump hdr (i 0))) (block hdr ((i i64)) (attrs loop-header) (= (next i64) (l.add i (i 1))) (= (scaled i64) (l.shl next (i 3))) (= (go b1) (l.le scaled n8)) (br go body exit)) (block body () (= (ok b1) (l.ult i len)) (br ok step exit)) (block step () (= (first b1) (l.eq i (i 0))) (br first (hdr next) exit)) (block exit () (ret i)))")
+         (valguard-fn "(func valguard ((p val ((kind u8-vec))) (n i64)) -> (i64) (attrs (effects read div) loop-opt) (block pre ((p val ((kind u8-vec))) (n i64)) (= (len i64) (l.load (type i64) p (i 3))) (= (n8 i64) (l.shl n (i 3))) (jump hdr (i 0))) (block hdr ((i i64)) (attrs loop-header) (= (next i64) (l.add i (i 1))) (= (scaled i64) (l.shl next (i 3))) (= (go b1) (l.le scaled n8)) (br go body exit)) (block body () (= (ok b1) (l.ult i len)) (br ok step exit)) (block step () (= (first b1) (l.eq i (i 0))) (br first (hdr next) exit)) (block exit () (ret i)))")
+         (pg-drv "(func drv () -> (i64) (attrs (effects read write alloc div)) (block b0 () (= (m ptr) (l.alloca (i 32))) (l.store (type i64) m (i 3) (i 1152921504606846976)) (= (r i64) (call.u ptrguard m)) (ret r)))")
+         (vg-drv "(func drv () -> (i64) (attrs (effects read write alloc div)) (block b0 () (= (m ptr) (l.alloca (i 32))) (l.store (type i64) m (i 8) (i 32)) (= (mv val) (l.tag m (i 5))) (= (r0 i64) (call.u valguard mv (i 1152921504606846976))) (= (r1 i64) (call.u valguard mv (i 16))) (= (s0 i64) (l.shl r0 (i 4))) (= (r2 i64) (l.add s0 r1)) (ret r2)))")
+         (es-vm "(air-module m (func es_vm ((v0 (vec i8 32)) (v1 (vec i8 32)) (a i64)) -> (i64) (attrs (effects sync) loop-opt) (block b0 ((v0 (vec i8 32)) (v1 (vec i8 32)) (a i64)) (= (m0 i64) (v.movemask (type (vec i8 32)) v0)) (= (t1 i64) (l.add a (i 1)) (eff sync)) (= (m1 i64) (v.movemask (type (vec i8 32)) v1)) (= (r i64) (l.or m0 m1)) (ret r))))")
+         (es-vl "(air-module m (func es_vl ((raw val ((kind u8-vec))) (i i64) (nd i64)) -> (i64) (attrs (effects read sync) loop-opt) (block b0 ((raw val ((kind u8-vec))) (i i64) (nd i64)) (= (bc (vec i8 16)) (v.broadcast (type (vec i8 16)) nd)) (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw i) (eff sync)) (= (v1 (vec i8 16)) (v.load (type (vec i8 16)) raw i)) (= (o0 (vec i8 16)) (v.or v0 v1)) (= (c0 (vec i8 16)) (v.cmpeq o0 bc)) (= (m0 i64) (v.movemask (type (vec i8 16)) c0)) (ret m0))))")
+         (es-ws "(air-module m (func es_ws ((raw val ((kind u8-vec))) (n i64)) -> (i64) (attrs (effects read sync) loop-opt) (block pre ((raw val ((kind u8-vec))) (n i64)) (jump hdr (i 0))) (block hdr ((i i64)) (attrs loop-header) (= (i64p i64) (l.add i (i 64)) (eff sync)) (= (c0 b1) (l.le i64p n)) (br c0 body exit)) (block body () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw i)) (= (i16 i64) (l.add i (i 16))) (= (v1 (vec i8 16)) (v.load (type (vec i8 16)) raw i16)) (= (i32 i64) (l.add i (i 32))) (= (v2 (vec i8 16)) (v.load (type (vec i8 16)) raw i32)) (= (i48 i64) (l.add i (i 48))) (= (v3 (vec i8 16)) (v.load (type (vec i8 16)) raw i48)) (= (o0 (vec i8 16)) (v.or v0 v1)) (= (o1 (vec i8 16)) (v.or v2 v3)) (= (oa (vec i8 16)) (v.or o0 o1)) (= (mk i64) (v.movemask (type (vec i8 16)) oa)) (= (c1 b1) (l.eq mk (i 0))) (= (inxt i64) (l.add i (i 64))) (br c1 (hdr inxt) exit)) (block exit () (ret i))))")
+         (wl-bstep "(air-module m (func wl_bstep ((p val ((kind u8-vec))) (n i64)) -> (i64) (attrs (effects read trap) loop-opt) (block pre ((p val ((kind u8-vec))) (n i64)) (= (ln i64) (l.load (type i64) p (i 3))) (jump hdr (i 16))) (block hdr ((i i64)) (attrs loop-header) (= (i16 i64) (l.add i (i 16))) (= (c0 b1) (l.le i16 n)) (br c0 body exit)) (block body () (= (ok b1) (l.ult i ln)) (br ok okb trp)) (block okb () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) p i)) (= (inxt i64) (l.add i (i -16))) (jump hdr inxt)) (block trp () (attrs cold) (trap (sym bounds))) (block exit () (ret i))))")
+         (vl-stbar "(air-module m (func vl_stbar ((raw ptr) (i i64) (nd i64)) -> (i64) (attrs (effects read write) loop-opt) (block b0 ((raw ptr) (i i64) (nd i64)) (= (bc (vec i8 16)) (v.broadcast (type (vec i8 16)) nd)) (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw i)) (v.store (type (vec i8 16)) raw i bc) (= (v1 (vec i8 16)) (v.load (type (vec i8 16)) raw i)) (= (o0 (vec i8 16)) (v.or v0 v1)) (= (m0 i64) (v.movemask (type (vec i8 16)) o0)) (ret m0))))")
+         (ws-hvol "(air-module m (func ws_hvol ((raw val ((kind u8-vec))) (n i64) (p ptr)) -> (i64) (attrs (effects read) loop-opt) (block pre ((raw val ((kind u8-vec))) (n i64) (p ptr)) (jump hdr (i 0))) (block hdr ((i i64)) (attrs loop-header) (= (vl i64) (l.load (type i64) p (i 0)) (attr volatile t)) (= (i64p i64) (l.add i (i 64))) (= (c0 b1) (l.le i64p n)) (br c0 body exit)) (block body () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw i)) (= (i16 i64) (l.add i (i 16))) (= (v1 (vec i8 16)) (v.load (type (vec i8 16)) raw i16)) (= (i32 i64) (l.add i (i 32))) (= (v2 (vec i8 16)) (v.load (type (vec i8 16)) raw i32)) (= (i48 i64) (l.add i (i 48))) (= (v3 (vec i8 16)) (v.load (type (vec i8 16)) raw i48)) (= (o0 (vec i8 16)) (v.or v0 v1)) (= (o1 (vec i8 16)) (v.or v2 v3)) (= (oa (vec i8 16)) (v.or o0 o1)) (= (mk i64) (v.movemask (type (vec i8 16)) oa)) (= (c1 b1) (l.eq mk (i 0))) (= (inxt i64) (l.add i (i 64))) (br c1 (hdr inxt) exit)) (block exit () (ret i))))")
+         (wl-w16-ok "(air-module m (func wl_w16_ok ((p val ((kind u8-vec))) (n i64)) -> (i64) (attrs (effects read trap) loop-opt) (block pre ((p val ((kind u8-vec))) (n i64)) (= (ln i64) (l.load (type i64) p (i 3))) (jump hdr (i 0))) (block hdr ((i i64)) (attrs loop-header) (= (i16 i64) (l.add i (i 16))) (= (c0 b1) (l.le i16 n)) (br c0 body exit)) (block body () (= (i15 i64) (l.add i (i 15))) (= (ok b1) (l.ult i15 ln)) (br ok okb trp)) (block okb () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) p i)) (jump hdr i16)) (block trp () (attrs cold) (trap (sym bounds))) (block exit () (ret i))))")
+         (wl-w16-oob "(air-module m (func wl_w16_oob ((p val ((kind u8-vec))) (n i64)) -> (i64) (attrs (effects read trap) loop-opt) (block pre ((p val ((kind u8-vec))) (n i64)) (= (ln i64) (l.load (type i64) p (i 3))) (jump hdr (i 0))) (block hdr ((i i64)) (attrs loop-header) (= (i16 i64) (l.add i (i 16))) (= (c0 b1) (l.le i16 n)) (br c0 body exit)) (block body () (= (ok b1) (l.ult i16 ln)) (br ok okb trp)) (block okb () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) p i)) (jump hdr i16)) (block trp () (attrs cold) (trap (sym bounds))) (block exit () (ret i))))")
+         (ws-st32 "(air-module m (func ws_st32 ((raw val ((kind u8-vec))) (n i64)) -> (i64) (attrs (effects read) loop-opt) (block pre ((raw val ((kind u8-vec))) (n i64)) (jump hdr (i 0))) (block hdr ((i i64)) (attrs loop-header) (= (i64p i64) (l.add i (i 64))) (= (c0 b1) (l.le i64p n)) (br c0 body exit)) (block body () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw i)) (= (i16 i64) (l.add i (i 16))) (= (v1 (vec i8 16)) (v.load (type (vec i8 16)) raw i16)) (= (i32 i64) (l.add i (i 32))) (= (v2 (vec i8 16)) (v.load (type (vec i8 16)) raw i32)) (= (i48 i64) (l.add i (i 48))) (= (v3 (vec i8 16)) (v.load (type (vec i8 16)) raw i48)) (= (o0 (vec i8 16)) (v.or v0 v1)) (= (o1 (vec i8 16)) (v.or v2 v3)) (= (oa (vec i8 16)) (v.or o0 o1)) (= (mk i64) (v.movemask (type (vec i8 16)) oa)) (= (c1 b1) (l.eq mk (i 0))) (br c1 (hdr i32) exit)) (block exit () (ret i))))")
+         (ws-asym "(air-module m (func ws_asym ((raw val ((kind u8-vec))) (n i64)) -> (i64) (attrs (effects read) loop-opt) (block pre ((raw val ((kind u8-vec))) (n i64)) (= (b10 (vec i8 16)) (v.broadcast (type (vec i8 16)) (i 10))) (= (b44 (vec i8 16)) (v.broadcast (type (vec i8 16)) (i 44))) (jump hdr (i 0))) (block hdr ((i i64)) (attrs loop-header) (= (i64p i64) (l.add i (i 64))) (= (c0 b1) (l.le i64p n)) (br c0 body exit)) (block body () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw i)) (= (e0 (vec i8 16)) (v.cmpeq v0 b10)) (= (i16 i64) (l.add i (i 16))) (= (v1 (vec i8 16)) (v.load (type (vec i8 16)) raw i16)) (= (e1 (vec i8 16)) (v.cmpeq v1 b10)) (= (i32 i64) (l.add i (i 32))) (= (v2 (vec i8 16)) (v.load (type (vec i8 16)) raw i32)) (= (e2 (vec i8 16)) (v.cmpeq v2 b10)) (= (i48 i64) (l.add i (i 48))) (= (v3 (vec i8 16)) (v.load (type (vec i8 16)) raw i48)) (= (e3 (vec i8 16)) (v.cmpeq v3 b44)) (= (o0 (vec i8 16)) (v.or e0 e1)) (= (o1 (vec i8 16)) (v.or e2 e3)) (= (oa (vec i8 16)) (v.or o0 o1)) (= (mk i64) (v.movemask (type (vec i8 16)) oa)) (= (c1 b1) (l.eq mk (i 0))) (= (inxt i64) (l.add i (i 64))) (br c1 (hdr inxt) exit)) (block exit () (ret i))))")
+         (ws-ymm "(air-module m (func ws_ymm ((raw val ((kind u8-vec))) (n i64) (yv (vec i8 32))) -> (i64) (attrs (effects read) loop-opt) (block pre ((raw val ((kind u8-vec))) (n i64) (yv (vec i8 32))) (jump hdr (i 0))) (block hdr ((i i64)) (attrs loop-header) (= (i64p i64) (l.add i (i 64))) (= (c0 b1) (l.le i64p n)) (br c0 body exit)) (block body () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw i)) (= (i16 i64) (l.add i (i 16))) (= (v1 (vec i8 16)) (v.load (type (vec i8 16)) raw i16)) (= (i32 i64) (l.add i (i 32))) (= (v2 (vec i8 16)) (v.load (type (vec i8 16)) raw i32)) (= (i48 i64) (l.add i (i 48))) (= (v3 (vec i8 16)) (v.load (type (vec i8 16)) raw i48)) (= (o0 (vec i8 16)) (v.or v0 v1)) (= (o1 (vec i8 16)) (v.or v2 v3)) (= (oa (vec i8 16)) (v.or o0 o1)) (= (mk i64) (v.movemask (type (vec i8 16)) oa)) (= (c1 b1) (l.eq mk (i 0))) (= (inxt i64) (l.add i (i 64))) (br c1 (hdr inxt) exit)) (block exit () (= (ym i64) (v.movemask (type (vec i8 32)) yv)) (= (r i64) (l.add i ym)) (ret r))))")
+         (r-2e (run-air-pass compiler "win" wl-2edge))
+         (r-bk (run-air-pass compiler "win" wl-badk))
+         (r-fk (run-air-pass compiler "win" wl-fixk))
+         (r-np (run-air-pass compiler "wide" ws-nparam))
+         (r-pg (run-air-pass compiler "win" (cat "(air-module m " ptrguard-fn ")")))
+         (r-vg (run-air-pass compiler "win" (cat "(air-module m " valguard-fn ")")))
+         (ep-b (eval-air-fn aireval (cat "(air-module m " ptrguard-fn " " pg-drv ")") "drv"))
+         (ep-a (eval-air-fn aireval (cat "(air-module m " (cdr r-pg) " " pg-drv ")") "drv"))
+         (ev-b (eval-air-fn aireval (cat "(air-module m " valguard-fn " " vg-drv ")") "drv"))
+         (ev-a (eval-air-fn aireval (cat "(air-module m " (cdr r-vg) " " vg-drv ")") "drv"))
+         (r-evm (run-air-pass compiler "vmask" es-vm))
+         (r-evl (run-air-pass compiler "vmask" es-vl))
+         (r-ews (run-air-pass compiler "wide" es-ws))
+         (r-bs (run-air-pass compiler "win" wl-bstep))
+         (r-sb (run-air-pass compiler "vmask" vl-stbar))
+         (r-hv (run-air-pass compiler "wide" ws-hvol))
+         (r-wok (run-air-pass compiler "win" wl-w16-ok))
+         (r-woob (run-air-pass compiler "win" wl-w16-oob))
+         (r-s32 (run-air-pass compiler "wide" ws-st32))
+         (r-asy (run-air-pass compiler "wide" ws-asym))
+         (r-ymm (run-air-pass compiler "wide" ws-ymm)))
+    (fx+ (ck (and (car r-2e) (fx= (count-sub (cdr r-2e) "sbce-wl" 0 0) 0)) "wl-2edge-neg: 2-edge br preheader blocks pvb length hoist" (cdr r-2e))
+         (fx+ (ck (and (car r-bk) (fx= (count-sub (cdr r-bk) "sbce-wl" 0 0) 0) (car r-fk) (fx> (count-sub (cdr r-fk) "sbce-wl" 0 0) 0))
+                  "wl-both-fix: both-fix-p rejects k0/k1=f64 and accepts k0/k1=fix" (cat (cdr r-bk) " / " (cdr r-fk)))
+              (fx+ (ck (and (car r-np) (fx> (count-sub (cdr r-np) "sbce-ws" 0 0) 0) (fx> (count-sub (cdr r-np) "lv-avx512" 0 0) 0))
+                       "ws-nparam-pos: ws_nparam remaps invariant header-param N cleanly" (cdr r-np))
+                   (fx+ (ck (and (car r-pg) (fx= (count-sub (cdr r-pg) "sbce-wl" 0 0) 0) (car ep-b) (car ep-a) (equal (cdr ep-b) (cdr ep-a)))
+                            "wl-ptrguard-neg: ptrguard rejected (0 sbce-wl) + alien-air-eval exact match on len=1<<60" (cat (cdr ep-b) " vs " (cdr ep-a)))
+                        (fx+ (ck (and (car r-vg) (fx> (count-sub (cdr r-vg) "sbce-wl" 0 0) 0) (fx> (count-sub (cdr r-vg) "l.ule n len" 0 0) 0)
+                                      (car ev-b) (car ev-a) (equal (cdr ev-b) "1") (equal (cdr ev-b) (cdr ev-a)))
+                                 "wl-valguard-pos: valguard guards unshifted (l.ule n len) + alien-air-eval exact match (n=1<<60 -> 0, n=16 -> 1)" (cat (cdr ev-b) " vs " (cdr ev-a)))
+                             (fx+ (ck (and (car r-evm) (fx= (count-sub (cdr r-evm) "sbv_o_" 0 0) 0) (fx= (count-sub (cdr r-evm) "v.movemask" 0 0) 2))
+                                      "vmask-sync-bar: (eff sync) on l.add clears vmask combine barrier" (cdr r-evm))
+                                  (fx+ (ck (and (car r-evl) (fx= (count-sub (cdr r-evl) "v.load" 0 0) 2))
+                                           "vload-sync-neg: (eff sync) on v.load prevents CSE" (cdr r-evl))
+                                       (fx+ (ck (and (car r-ews) (fx= (count-sub (cdr r-ews) "sbce-ws" 0 0) 0))
+                                                "ws-hdr-sync-neg: (eff sync) on header l.add blocks wide-scan" (cdr r-ews))
+                                            (fx+ (ck (and (car r-bs) (fx= (count-sub (cdr r-bs) "sbce-wl" 0 0) 0))
+                                                     "wl-backstep-neg: backward step -16 blocks win-loop" (cdr r-bs))
+                                                 (fx+ (ck (and (car r-sb) (fx= (count-sub (cdr r-sb) "v.load" 0 0) 2))
+                                                          "vload-store-bar: same-raw v.store barrier preserves 2 v.load" (cdr r-sb))
+                                                      (fx+ (ck (and (car r-hv) (fx= (count-sub (cdr r-hv) "sbce-ws" 0 0) 0))
+                                                               "ws-hdr-vol-neg: volatile header l.load blocks wide-scan" (cdr r-hv))
+                                                           (fx+ (ck (and (car r-wok) (fx> (count-sub (cdr r-wok) "sbce-wl" 0 0) 0)
+                                                                         (car r-woob) (fx= (count-sub (cdr r-woob) "sbce-wl" 0 0) 0))
+                                                                    "wl-win-oob: window off-by-one (i+15<len folds, i+16<len rejected)" (cdr r-woob))
+                                                                (fx+ (ck (and (car r-s32) (fx= (count-sub (cdr r-s32) "sbce-ws" 0 0) 0))
+                                                                         "ws-step32-neg: wide-scan step 32 != 64 rejected" (cdr r-s32))
+                                                                     (fx+ (ck (and (car r-asy) (fx= (count-sub (cdr r-asy) "sbce-ws" 0 0) 0))
+                                                                              "ws-asym-neg: asymmetric needles across 4x16B slices rejected" (cdr r-asy))
+                                                                          (ck (and (car r-ymm) (fx= (count-sub (cdr r-ymm) "sbce-ws" 0 0) 0))
+                                                                              "ws-live-ymm-neg: live-across 32B vector blocks wide-scan v.zeroupper" (cdr r-ymm))))))))))))))))))
+
+;; AIR-L `l.fix.word` non-identity + `(eff sync)` preservation pins (`v.movemask`, `l.shl`, and Window BCE `l.ult` on both paths).
+(def- check-r4-air-pins ((compiler str) (aireval str)) -> i64 (!io !exec)
+  (let* ((wl-fw-fn "(func wl_fw ((p val ((kind u8-vec)))) -> (i64) (attrs (effects read trap) loop-opt) (block pre ((p val ((kind u8-vec)))) (= (ln i64) (l.load (type i64) p (i 3))) (jump hdr (i 1))) (block hdr ((i i64)) (attrs loop-header) (= (fw val) (l.fix.word i)) (= (ib i64) (l.val.bits fw)) (= (i8 i64) (l.add ib (i 8))) (= (c0 b1) (l.le i8 ln)) (br c0 body exit)) (block body () (= (i7 i64) (l.add i (i 7))) (= (ok b1) (l.ult i7 ln)) (br ok okb exit)) (block okb () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) p ib)) (jump hdr i8)) (block exit () (ret i)))")
+         (wl-fw-drv "(func drv () -> (i64) (attrs (effects read write alloc trap)) (block b0 () (= (m ptr) (l.alloca (i 64))) (l.store (type i64) m (i 8) (i 8)) (= (mv val) (l.tag m (i 5))) (= (r i64) (call.u wl_fw mv)) (ret r)))")
+         (ws-fw-fn "(func ws_fw ((raw val ((kind u8-vec))) (n i64)) -> (i64) (attrs (effects read) loop-opt) (block pre ((raw val ((kind u8-vec))) (n i64)) (jump hdr (i 1))) (block hdr ((i i64)) (attrs loop-header) (= (i64p i64) (l.add i (i 64))) (= (c0 b1) (l.le i64p n)) (br c0 body exit)) (block body () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw i)) (= (i16 i64) (l.add i (i 16))) (= (v1 (vec i8 16)) (v.load (type (vec i8 16)) raw i16)) (= (i32 i64) (l.add i (i 32))) (= (v2 (vec i8 16)) (v.load (type (vec i8 16)) raw i32)) (= (i48 i64) (l.add i (i 48))) (= (v3 (vec i8 16)) (v.load (type (vec i8 16)) raw i48)) (= (o0 (vec i8 16)) (v.or v0 v1)) (= (o1 (vec i8 16)) (v.or v2 v3)) (= (oa (vec i8 16)) (v.or o0 o1)) (= (mk i64) (v.movemask (type (vec i8 16)) oa)) (= (c1 b1) (l.eq mk (i 0))) (= (fw val) (l.fix.word i64p)) (= (inxt i64) (l.val.bits fw)) (br c1 (hdr inxt) exit)) (block exit () (ret i)))")
+         (ws-fw-drv "(func drv () -> (i64) (attrs (effects read write alloc)) (block b0 () (= (m ptr) (l.alloca (i 160))) (= (z (vec i8 16)) (v.broadcast (type (vec i8 16)) (i 0))) (v.store (type (vec i8 16)) m (i 0) z) (v.store (type (vec i8 16)) m (i 16) z) (v.store (type (vec i8 16)) m (i 32) z) (v.store (type (vec i8 16)) m (i 48) z) (v.store (type (vec i8 16)) m (i 64) z) (v.store (type (vec i8 16)) m (i 80) z) (v.store (type (vec i8 16)) m (i 96) z) (v.store (type (vec i8 16)) m (i 112) z) (v.store (type (vec i8 16)) m (i 128) z) (= (mv val) (l.tag m (i 5))) (= (r i64) (call.u ws_fw mv (i 100))) (ret r)))")
+         (ws-tag0-fn "(air-module m (func ws_t0 ((raw val ((kind u8-vec))) (n val (fix))) -> (val) (attrs (effects read) loop-opt) (block pre ((raw val ((kind u8-vec))) (n val (fix))) (= (z val) (l.fix.word (i 0))) (jump hdr z)) (block hdr ((iv val (fix))) (attrs loop-header) (= (ib i64) (l.val.bits iv)) (= (nb i64) (l.val.bits n)) (= (i64b i64) (l.add ib (i 512))) (= (c0 b1) (l.le i64b nb)) (br c0 body exit)) (block body () (= (ir i64) (l.sar ib (i 3))) (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw ir)) (= (i16 i64) (l.add ir (i 16))) (= (v1 (vec i8 16)) (v.load (type (vec i8 16)) raw i16)) (= (i32 i64) (l.add ir (i 32))) (= (v2 (vec i8 16)) (v.load (type (vec i8 16)) raw i32)) (= (i48 i64) (l.add ir (i 48))) (= (v3 (vec i8 16)) (v.load (type (vec i8 16)) raw i48)) (= (o0 (vec i8 16)) (v.or v0 v1)) (= (o1 (vec i8 16)) (v.or v2 v3)) (= (oa (vec i8 16)) (v.or o0 o1)) (= (mk i64) (v.movemask (type (vec i8 16)) oa)) (= (c1 b1) (l.eq mk (i 0))) (= (fw val) (l.fix.word i64b)) (br c1 (hdr fw) exit)) (block exit () (ret iv))))")
+         (l1-mm "(air-module m (func l1_mm ((v0 (vec i8 32)) (v1 (vec i8 32))) -> (i64) (attrs (effects sync) loop-opt) (block b0 ((v0 (vec i8 32)) (v1 (vec i8 32))) (= (m0 i64) (v.movemask (type (vec i8 32)) v0) (eff sync)) (= (m1 i64) (v.movemask (type (vec i8 32)) v1)) (= (r i64) (l.or m0 m1)) (ret r))))")
+         (l1-sh "(air-module m (func l1_sh ((v0 (vec i8 16))) -> (i64) (attrs (effects sync) loop-opt) (block b0 ((v0 (vec i8 16))) (= (m0 i64) (v.movemask (type (vec i8 16)) v0)) (= (s0 i64) (l.shl m0 (i 3)) (eff sync)) (= (c b1) (l.eq s0 (i 0))) (= (r i64) (l.zext (type i64) c)) (ret r))))")
+         (wl-us1 "(air-module m (func wl_us1 ((p val ((kind u8-vec))) (n i64)) -> (i64) (attrs (effects read trap sync) loop-opt) (block pre ((p val ((kind u8-vec))) (n i64)) (= (ln i64) (l.load (type i64) p (i 3))) (jump hdr (i 0))) (block hdr ((i i64)) (attrs loop-header) (= (i16 i64) (l.add i (i 16))) (= (c0 b1) (l.le i16 n)) (br c0 body exit)) (block body () (= (ok b1) (l.ult i ln) (eff sync)) (br ok okb trp)) (block okb () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) p i)) (jump hdr i16)) (block trp () (attrs cold) (trap (sym bounds))) (block exit () (ret i))))")
+         (wl-us2 "(air-module m (func wl_us2 ((p val ((kind u8-vec))) (n i64)) -> (i64) (attrs (effects read trap sync) loop-opt) (block pre ((p val ((kind u8-vec))) (n i64)) (= (ln i64) (l.load (type i64) p (i 3))) (jump hdr (i 0))) (block hdr ((i i64)) (attrs loop-header) (= (i16 i64) (l.add i (i 16))) (= (c0 b1) (l.le i16 n)) (br c0 body exit)) (block body () (= (ok0 b1) (l.ult i ln)) (= (ok b1) (l.ult i ln) (eff sync)) (= (ok2 b1) (l.and ok0 ok)) (br ok2 okb trp)) (block okb () (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) p i)) (jump hdr i16)) (block trp () (attrs cold) (trap (sym bounds))) (block exit () (ret i))))")
+         (r-wl (run-air-pass compiler "win" (cat "(air-module m " wl-fw-fn ")")))
+         (r-ws (run-air-pass compiler "wide" (cat "(air-module m " ws-fw-fn ")")))
+         (r-t0 (run-air-pass compiler "wide" ws-tag0-fn))
+         (ewl-b (eval-air-fn aireval (cat "(air-module m " wl-fw-fn " " wl-fw-drv ")") "drv"))
+         (ewl-a (eval-air-fn aireval (cat "(air-module m " (cdr r-wl) " " wl-fw-drv ")") "drv"))
+         (ews-b (eval-air-fn aireval (cat "(air-module m " ws-fw-fn " " ws-fw-drv ")") "drv"))
+         (ews-a (eval-air-fn aireval (cat "(air-module m " (cdr r-ws) " " ws-fw-drv ")") "drv"))
+         (r-l1m (run-air-pass compiler "vmask" l1-mm))
+         (r-l1s (run-air-pass compiler "vmask" l1-sh))
+         (r-us1 (run-air-pass compiler "win" wl-us1))
+         (r-us2 (run-air-pass compiler "win" wl-us2)))
+    (fx+ (ck (and (car r-wl) (fx= (count-sub (cdr r-wl) "sbce-wl" 0 0) 0)
+                  (car ewl-b) (car ewl-a) (equal (cdr ewl-b) "1") (equal (cdr ewl-a) "1"))
+             "fixword-wl-neg: l.fix.word non-identity rejects win-loop + alien-air-eval returns 1 before/after"
+             (cat (cdr ewl-b) " vs " (cdr ewl-a)))
+         (fx+ (ck (and (car r-ws) (fx= (count-sub (cdr r-ws) "sbce-ws" 0 0) 0)
+                       (car ews-b) (car ews-a) (equal (cdr ews-b) "64") (equal (cdr ews-a) "64"))
+                  "fixword-ws-neg: l.fix.word non-identity rejects wide-scan + alien-air-eval returns 64 before/after"
+                  (cat (cdr ews-b) " vs " (cdr ews-a)))
+              (fx+ (ck (and (car r-t0) (fx> (count-sub (cdr r-t0) "sbce-ws" 0 0) 0) (fx> (count-sub (cdr r-t0) "lv-avx512" 0 0) 0))
+                       "fixword-tag0-pos: tag0 fix-val l.fix.word scanner still widens at 100%" (cdr r-t0))
+                   (fx+ (ck (and (car r-l1m) (fx= (count-sub (cdr r-l1m) "sbv_o_" 0 0) 0) (fx= (count-sub (cdr r-l1m) "v.movemask" 0 0) 2))
+                            "vmask-sync-neg: v.movemask carrying (eff sync) is never folded/dropped" (cdr r-l1m))
+                        (fx+ (ck (and (car r-l1s) (fx> (count-sub (cdr r-l1s) "l.shl" 0 0) 0))
+                                 "shl-sync-neg: l.shl carrying (eff sync) is never dropped" (cdr r-l1s))
+                             (fx+ (ck (and (car r-us1) (fx= (count-sub (cdr r-us1) "sbce-wl" 0 0) 0)
+                                           (fx= (count-sub (cdr r-us1) "l.ult" 0 0) 1))
+                                      "wl-ult-sync-neg: lone (eff sync) l.ult never triggers or drops in win-loop" (cdr r-us1))
+                                  (ck (and (car r-us2) (fx> (count-sub (cdr r-us2) "sbce-wl" 0 0) 0)
+                                           (fx>= (count-sub (cdr r-us2) "l.ult" 0 0) 3))
+                                      "wl-ult-sync-both-paths: (eff sync) l.ult is retained on BOTH slow and fast paths" (cdr r-us2))))))))))
+
+;; AIR-L `vmask` effect-purity pins: `v.movemask`/`l.or`/`l.shl`/`l.eq` with `(eff trap|write|div|noreturn)` are never folded/dropped,
+;; while pure `v.broadcast` CSE remains intact across ordinary `l.store`.
+(def- check-vmask-eff-pins ((compiler str)) -> i64 (!io !exec)
+  (let* ((mm-trap "(air-module m (func mm_trap ((v0 (vec i8 32)) (v1 (vec i8 32))) -> (i64) (attrs (effects trap) loop-opt) (block b0 ((v0 (vec i8 32)) (v1 (vec i8 32))) (= (m0 i64) (v.movemask (type (vec i8 32)) v0) (eff trap)) (= (m1 i64) (v.movemask (type (vec i8 32)) v1)) (= (r i64) (l.or m0 m1)) (ret r))))")
+         (mm-wr-a64 "(air-module m (func mm_wra64 ((v0 (vec i8 16))) -> (i64) (attrs (effects write) loop-opt tgt-a64) (block b0 ((v0 (vec i8 16))) (= (m0 i64) (v.movemask (type (vec i8 16)) v0) (eff write)) (= (c b1) (l.eq m0 (i 0))) (= (r i64) (l.zext (type i64) c)) (ret r))))")
+         (or-wr "(air-module m (func or_wr ((v0 (vec i8 32)) (v1 (vec i8 32))) -> (i64) (attrs (effects write) loop-opt) (block b0 ((v0 (vec i8 32)) (v1 (vec i8 32))) (= (m0 i64) (v.movemask (type (vec i8 32)) v0)) (= (m1 i64) (v.movemask (type (vec i8 32)) v1)) (= (r i64) (l.or m0 m1) (eff write)) (ret r))))")
+         (or-nr "(air-module m (func or_nr ((v0 (vec i8 32)) (v1 (vec i8 32))) -> (i64) (attrs (effects noreturn) loop-opt) (block b0 ((v0 (vec i8 32)) (v1 (vec i8 32))) (= (m0 i64) (v.movemask (type (vec i8 32)) v0)) (= (m1 i64) (v.movemask (type (vec i8 32)) v1)) (= (r i64) (l.or m0 m1) (eff noreturn)) (ret r))))")
+         (shl-div "(air-module m (func shl_div ((v0 (vec i8 16))) -> (i64) (attrs (effects div) loop-opt) (block b0 ((v0 (vec i8 16))) (= (m0 i64) (v.movemask (type (vec i8 16)) v0)) (= (s0 i64) (l.shl m0 (i 3)) (eff div)) (= (c b1) (l.eq s0 (i 0))) (= (r i64) (l.zext (type i64) c)) (ret r))))")
+         (shl-trp "(air-module m (func shl_trp ((v0 (vec i8 32)) (v1 (vec i8 32))) -> (i64) (attrs (effects trap) loop-opt) (block b0 ((v0 (vec i8 32)) (v1 (vec i8 32))) (= (m0 i64) (v.movemask (type (vec i8 32)) v0)) (= (s0 i64) (l.shl m0 (i 3)) (eff trap)) (= (m1 i64) (v.movemask (type (vec i8 32)) v1)) (= (s1 i64) (l.shl m1 (i 3))) (= (r i64) (l.or s0 s1)) (ret r))))")
+         (eq-nr "(air-module m (func eq_nr ((v0 (vec i8 16))) -> (i64) (attrs (effects noreturn) loop-opt) (block b0 ((v0 (vec i8 16))) (= (m0 i64) (v.movemask (type (vec i8 16)) v0)) (= (s0 i64) (l.shl m0 (i 3))) (= (c b1) (l.eq s0 (i 0)) (eff noreturn)) (= (r i64) (l.zext (type i64) c)) (ret r))))")
+         (eq-div "(air-module m (func eq_div ((v0 (vec i8 16))) -> (i64) (attrs (effects div) loop-opt tgt-a64) (block b0 ((v0 (vec i8 16))) (= (m0 i64) (v.movemask (type (vec i8 16)) v0)) (= (c b1) (l.eq m0 (i 0)) (eff div)) (= (r i64) (l.zext (type i64) c)) (ret r))))")
+         (bc-st "(air-module m (func bc_st ((p ptr) (nd i64) (v0 (vec i8 16))) -> (i64) (attrs (effects write) loop-opt) (block b0 ((p ptr) (nd i64) (v0 (vec i8 16))) (= (b0 (vec i8 16)) (v.broadcast (type (vec i8 16)) nd)) (l.store (type i64) p (i 0) nd) (= (b1 (vec i8 16)) (v.broadcast (type (vec i8 16)) nd)) (= (c0 (vec i8 16)) (v.cmpeq v0 b0)) (= (c1 (vec i8 16)) (v.cmpeq v0 b1)) (= (o0 (vec i8 16)) (v.or c0 c1)) (= (m0 i64) (v.movemask (type (vec i8 16)) o0)) (ret m0))))")
+         (r-mt (run-air-pass compiler "vmask" mm-trap))
+         (r-ma (run-air-pass compiler "vmask" mm-wr-a64))
+         (r-ow (run-air-pass compiler "vmask" or-wr))
+         (r-on (run-air-pass compiler "vmask" or-nr))
+         (r-sd (run-air-pass compiler "vmask" shl-div))
+         (r-st (run-air-pass compiler "vmask" shl-trp))
+         (r-en (run-air-pass compiler "vmask" eq-nr))
+         (r-ed (run-air-pass compiler "vmask" eq-div))
+         (r-bc (run-air-pass compiler "vmask" bc-st)))
+    (fx+ (ck (and (car r-mt) (fx= (count-sub (cdr r-mt) "sbv_o_" 0 0) 0) (fx= (count-sub (cdr r-mt) "v.movemask" 0 0) 2))
+             "vmask-eff-mm-trap: v.movemask (eff trap) never combined/dropped" (cdr r-mt))
+         (fx+ (ck (and (car r-ma) (fx= (count-sub (cdr r-ma) "v.reduce" 0 0) 0) (fx= (count-sub (cdr r-ma) "v.movemask" 0 0) 1))
+                  "vmask-eff-mm-write-a64: v.movemask (eff write) never folded to v.reduce" (cdr r-ma))
+              (fx+ (ck (and (car r-ow) (fx= (count-sub (cdr r-ow) "sbv_o_" 0 0) 0) (fx= (count-sub (cdr r-ow) "v.movemask" 0 0) 2) (fx= (count-sub (cdr r-ow) "l.or" 0 0) 1))
+                       "vmask-eff-or-write: l.or (eff write) never folded/dropped" (cdr r-ow))
+                   (fx+ (ck (and (car r-on) (fx= (count-sub (cdr r-on) "sbv_o_" 0 0) 0) (fx= (count-sub (cdr r-on) "v.movemask" 0 0) 2))
+                            "vmask-eff-or-noreturn: l.or (eff noreturn) never folded/dropped" (cdr r-on))
+                        (fx+ (ck (and (car r-sd) (fx= (count-sub (cdr r-sd) "l.shl" 0 0) 1))
+                                 "vmask-eff-shl-div: l.shl (eff div) before l.eq 0 never dropped" (cdr r-sd))
+                             (fx+ (ck (and (car r-st) (fx= (count-sub (cdr r-st) "sbv_o_" 0 0) 0) (fx= (count-sub (cdr r-st) "l.shl" 0 0) 2))
+                                      "vmask-eff-shl-trap: l.shl (eff trap) before l.or never combined/dropped" (cdr r-st))
+                                  (fx+ (ck (and (car r-en) (fx= (count-sub (cdr r-en) "l.shl" 0 0) 1) (fx= (count-sub (cdr r-en) "noreturn" 0 0) 2))
+                                           "vmask-eff-eq-noreturn: l.eq (eff noreturn) never folded/dropped" (cdr r-en))
+                                       (fx+ (ck (and (car r-ed) (fx= (count-sub (cdr r-ed) "v.reduce" 0 0) 0) (fx= (count-sub (cdr r-ed) "v.movemask" 0 0) 1))
+                                                "vmask-eff-eq-div-a64: l.eq (eff div) never folded to v.reduce" (cdr r-ed))
+                                            (ck (and (car r-bc) (fx= (count-sub (cdr r-bc) "v.broadcast" 0 0) 1))
+                                                "vmask-bcast-across-store: pure v.broadcast CSE intact across ordinary l.store" (cdr r-bc))))))))))))
+
+;; Check strict -O2-only gating + x86-64 / AArch64 AIR-L & disassembly pins.
+(def- check-gating-and-pins ((alien str) (irv str) (src str) (dir str) (objd (? str))) -> i64 (!io !fs !exec)
+  (let* ((a1 (jp dir "o1.airl")) (a2 (jp dir "o2.airl")) (as (jp dir "os.airl"))
+         (x0 (jp dir "x64_o0.o")) (xo (jp dir "x64_o2.o")) (aa (jp dir "a64_o2.o"))
+         (r0 (sys-exec (list alien "--file" src "-O0" "--out-obj" x0) ""))
+         (r1 (sys-exec (list alien "--file" src "-O1" "--emit-air-l" "--out" a1) ""))
+         (r2 (sys-exec (list alien "--file" src "-O2" "--emit-air-l" "--out" a2) ""))
+         (rs (sys-exec (list alien "--file" src "-Os" "--emit-air-l" "--out" as) ""))
+         (rx (sys-exec (list alien "--file" src "-O2" "--verify-ir" "--out-obj" xo) ""))
+         (ra (sys-exec (list alien "--target" "aarch64-linux" "--file" src "-O2" "--verify-ir" "--out-obj" aa) ""))
+         (vx (sys-exec (list irv "--file" src) ""))
+         (va (sys-exec (list irv "--file" src "--arch" "aarch64") ""))
+         (t1 (if (fx= (nth 0 r1) 0) (read-file a1) ""))
+         (t2 (if (fx= (nth 0 r2) 0) (read-file a2) ""))
+         (ts (if (fx= (nth 0 rs) 0) (read-file as) ""))
+         (d0 (if (and (not (null objd)) (fx= (nth 0 r0) 0)) (nth 1 (sys-exec (list objd "-d" x0) "")) ""))
+         (dx (if (and (not (null objd)) (fx= (nth 0 rx) 0)) (nth 1 (sys-exec (list objd "-d" xo) "")) ""))
+         (da (if (and (not (null objd)) (fx= (nth 0 ra) 0)) (nth 1 (sys-exec (list objd "-d" aa) "")) ""))
+         (iso-ok (lambda ((txt str)) -> bool
+                   (and (fx= (count-sub txt "sbce-wl" 0 0) 0)
+                        (fx= (count-sub txt "sbce-ws" 0 0) 0)
+                        (fx= (count-sub txt "sbv_o_" 0 0) 0)))))
+    (fx+ (ck (and (fx= (nth 0 r0) 0) (fx= (count-sub d0 "vpcmpeqb" 0 0) 0) (fx= (count-sub d0 "vpmovmskb" 0 0) 0))
+             "-O0 isolation: 0 user vpcmpeqb / vpmovmskb wide-scan emissions" (nth 2 r0))
+         (fx+ (ck (and (fx= (nth 0 r1) 0) (iso-ok t1)) "-O1 isolation: 0 sbce-wl / sbce-ws / sbv_o_ markers" (nth 2 r1))
+              (fx+ (ck (and (fx= (nth 0 rs) 0) (iso-ok ts)) "-Os isolation: 0 sbce-wl / sbce-ws / sbv_o_ markers" (nth 2 rs))
+                   (fx+ (ck (and (fx= (nth 0 r2) 0)
+                                 (fx> (count-sub t2 "sbce-wl" 0 0) 0)
+                                 (fx> (count-sub t2 "sbce-ws" 0 0) 0)
+                                 (fx> (count-sub t2 "sbv_o_" 0 0) 0)
+                                 (fx> (count-sub t2 "lv-avx512" 0 0) 0)
+                                 (fx> (count-sub t2 "lv-avx2" 0 0) 0))
+                            "-O2 AIR-L pins: sbce-wl + sbce-ws + sbv_o_ + lv-avx512 + lv-avx2 emitted" (nth 2 r2))
+                        (fx+ (ck (fx= (nth 0 vx) 0) "alien-ir-verify x86-64 on SIMD scanner fixture" (cat (nth 1 vx) (nth 2 vx)))
+                             (fx+ (ck (fx= (nth 0 va) 0) "alien-ir-verify aarch64 on SIMD scanner fixture" (cat (nth 1 va) (nth 2 va)))
+                                  (fx+ (ck (and (fx= (nth 0 rx) 0) (fx> (count-sub dx "vmovdqu64" 0 0) 0)
+                                                (fx> (count-sub dx "vpcmpeqb" 0 0) 0)
+                                                (fx> (count-sub dx "kmovq" 0 0) 0)
+                                                (fx> (count-sub dx "vpmovmskb" 0 0) 0)
+                                                (fx> (count-sub dx "vzeroupper" 0 0) 0))
+                                           "x86-64 -O2 disasm pins: vmovdqu64 + vpcmpeqb + kmovq + vpmovmskb + vzeroupper" (nth 2 rx))
+                                       (ck (and (fx= (nth 0 ra) 0)
+                                                (fx> (count-sub da "sminv" 0 0) 0)
+                                                (fx> (count-sub da "cmeq" 0 0) 0)
+                                                (fx> (count-sub da "orr" 0 0) 0))
+                                           "AArch64 -O2 disasm pins: NEON cmeq + orr combine + sminv zero-test fold" (nth 2 ra)))))))))))
+
+;; Check AArch64 compilation & QEMU parity across -O0/-O1/-O2/-Os/GC64K.
+(def- run-a64-parity ((alien str) (src str) (dir str) (base-out str) (qemu (? str))) -> (pair i64 i64) (!io !exec)
+  (let* ((b0 (jp dir "a64_o0")) (b1 (jp dir "a64_o1")) (b2 (jp dir "a64_o2"))
+         (bs (jp dir "a64_os")) (bg (jp dir "a64_gc"))
+         (c0 (sys-exec (list alien "--target" "aarch64-linux" "-O0" "--file" src "--out-elf" b0) ""))
+         (c1 (sys-exec (list alien "--target" "aarch64-linux" "-O1" "--verify-ir" "--file" src "--out-elf" b1) ""))
+         (c2 (sys-exec (list alien "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" src "--out-elf" b2) ""))
+         (cs (sys-exec (list alien "--target" "aarch64-linux" "-Os" "--verify-ir" "--file" src "--out-elf" bs) ""))
+         (cg (sys-exec (list alien "--target" "aarch64-linux" "-O2" "--gc-size" "65536" "--verify-ir" "--file" src "--out-elf" bg) ""))
+         (f0 (fx+ (ck (fx= (nth 0 c0) 0) "compile aarch64 -O0" (nth 2 c0))
+                  (fx+ (ck (fx= (nth 0 c1) 0) "compile aarch64 -O1 --verify-ir" (nth 2 c1))
+                       (fx+ (ck (fx= (nth 0 c2) 0) "compile aarch64 -O2 --verify-ir" (nth 2 c2))
+                            (fx+ (ck (fx= (nth 0 cs) 0) "compile aarch64 -Os --verify-ir" (nth 2 cs))
+                                 (ck (fx= (nth 0 cg) 0) "compile aarch64 -O2 GC64K --verify-ir" (nth 2 cg))))))))
+    (cond
+      ((fx> f0 0) (cons f0 0))
+      ((null qemu) (progn (print "[SKIP] AArch64 QEMU parity: qemu-aarch64 not found") (cons f0 1)))
+      (t
+       (let* ((r0 (run-cmd (list qemu b0))) (r1 (run-cmd (list qemu b1)))
+              (r2 (run-cmd (list qemu b2))) (rs (run-cmd (list qemu bs)))
+              (rg (run-cmd (list qemu bg))))
+         (cons (fx+ f0
+                 (fx+ (ck (and (car r0) (equal (cdr r0) base-out)) "AArch64 -O0 (QEMU) == x86-64 -O0" (cdr r0))
+                      (fx+ (ck (and (car r1) (equal (cdr r1) base-out)) "AArch64 -O1 (QEMU) == x86-64 -O0" (cdr r1))
+                           (fx+ (ck (and (car r2) (equal (cdr r2) base-out)) "AArch64 -O2 (QEMU) == x86-64 -O0" (cdr r2))
+                                (fx+ (ck (and (car rs) (equal (cdr rs) base-out)) "AArch64 -Os (QEMU) == x86-64 -O0" (cdr rs))
+                                     (ck (and (car rg) (equal (cdr rg) base-out)) "AArch64 -O2 GC64K (QEMU) == x86-64 -O0" (cdr rg))))))) 0))))))
+
+;; Check Wasm32 compilation & Node execution parity across -O0/-O1/-O2/-Os/GC64K/-O2 --wasm-compact/-Os --wasm-compact.
+(def- run-wasm-parity ((alien str) (src str) (dir str) (base-out str) (node (? str))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((w0 (jp dir "w_o0.wasm")) (w1 (jp dir "w_o1.wasm")) (w2 (jp dir "w_o2.wasm"))
+         (ws (jp dir "w_os.wasm")) (wg (jp dir "w_gc.wasm")) (wc (jp dir "w_wc.wasm")) (wc2 (jp dir "w_wc2.wasm"))
+         (runner (jp dir "run_wasi.mjs"))
+         (_w (write-file runner (wasi-buffered-runner-js)))
+         (c0 (sys-exec (list alien "--target" "wasm32-wasi" "-O0" "--file" src "--out-obj" w0) ""))
+         (c1 (sys-exec (list alien "--target" "wasm32-wasi" "-O1" "--verify-ir" "--file" src "--out-obj" w1) ""))
+         (c2 (sys-exec (list alien "--target" "wasm32-wasi" "-O2" "--verify-ir" "--file" src "--out-obj" w2) ""))
+         (cs (sys-exec (list alien "--target" "wasm32-wasi" "-Os" "--verify-ir" "--file" src "--out-obj" ws) ""))
+         (cg (sys-exec (list alien "--target" "wasm32-wasi" "-O2" "--gc-size" "65536" "--verify-ir" "--file" src "--out-obj" wg) ""))
+         (cc (sys-exec (list alien "--target" "wasm32-wasi" "-Os" "--wasm-compact" "--verify-ir" "--file" src "--out-obj" wc) ""))
+         (cc2 (sys-exec (list alien "--target" "wasm32-wasi" "-O2" "--wasm-compact" "--verify-ir" "--file" src "--out-obj" wc2) ""))
+         (f0 (fx+ (ck (fx= (nth 0 c0) 0) "compile wasm32 -O0" (nth 2 c0))
+                  (fx+ (ck (fx= (nth 0 c1) 0) "compile wasm32 -O1 --verify-ir" (nth 2 c1))
+                       (fx+ (ck (fx= (nth 0 c2) 0) "compile wasm32 -O2 --verify-ir" (nth 2 c2))
+                            (fx+ (ck (fx= (nth 0 cs) 0) "compile wasm32 -Os --verify-ir" (nth 2 cs))
+                                 (fx+ (ck (fx= (nth 0 cg) 0) "compile wasm32 -O2 GC64K --verify-ir" (nth 2 cg))
+                                      (fx+ (ck (fx= (nth 0 cc) 0) "compile wasm32 -Os --wasm-compact --verify-ir" (nth 2 cc))
+                                           (ck (fx= (nth 0 cc2) 0) "compile wasm32 -O2 --wasm-compact --verify-ir" (nth 2 cc2))))))))))
+    (cond
+      ((fx> f0 0) (cons f0 0))
+      ((null node) (progn (print "[SKIP] Wasm32 Node parity: node not found") (cons f0 1)))
+      (t
+       (let* ((r0 (run-cmd (list node runner w0))) (r1 (run-cmd (list node runner w1)))
+              (r2 (run-cmd (list node runner w2))) (rs (run-cmd (list node runner ws)))
+              (rg (run-cmd (list node runner wg))) (rc (run-cmd (list node runner wc)))
+              (rc2 (run-cmd (list node runner wc2))))
+         (cons (fx+ f0
+                 (fx+ (ck (and (car r0) (equal (cdr r0) base-out)) "Wasm32 -O0 (Node) == x86-64 -O0" (cdr r0))
+                      (fx+ (ck (and (car r1) (equal (cdr r1) base-out)) "Wasm32 -O1 (Node) == x86-64 -O0" (cdr r1))
+                           (fx+ (ck (and (car r2) (equal (cdr r2) base-out)) "Wasm32 -O2 (Node) == x86-64 -O0" (cdr r2))
+                                (fx+ (ck (and (car rs) (equal (cdr rs) base-out)) "Wasm32 -Os (Node) == x86-64 -O0" (cdr rs))
+                                     (fx+ (ck (and (car rg) (equal (cdr rg) base-out)) "Wasm32 -O2 GC64K (Node) == x86-64 -O0" (cdr rg))
+                                          (fx+ (ck (and (car rc) (equal (cdr rc) base-out)) "Wasm32 -Os --wasm-compact (Node) == x86-64 -O0" (cdr rc))
+                                               (ck (and (car rc2) (equal (cdr rc2) base-out)) "Wasm32 -O2 --wasm-compact (Node) == x86-64 -O0" (cdr rc2))))))))) 0))))))
+
+;; Two preheader edges. Every column has a guard and query, but only the last query fits its window.
+;; Changing just the final incoming operand must block the static fold (too many blocks to version).
+(def- build-edge-air ((n i64) differ) -> str
+  (let* ((last (fx- n 1)) (k (cat "k" (str last))) (ls (build-wide-params-acc 0 last nil nil nil))
+         (a (nth 1 ls)) (bu (build-guarded-param-blks 0 n nil nil)))
+    (cat "(air-module m (func edge ((raw val ((kind u8-vec))) (fl b1)) -> (i64) (attrs (effects read div) loop-opt) "
+         "(block pre ((raw val ((kind u8-vec))) (fl b1)) (= (ln0 i64) (l.load (type i64) raw (i 3))) "
+         "(br fl (hdr " a " (i 0)) (hdr " a (if differ " (i 1)" " (i 0)") "))) "
+         "(block hdr (" (nth 0 ls) " (" k " i64)) (attrs loop-header) (jump g0)) " (car bu)
+         " (block latch () " (cdr bu) " (= (q b1) (l.ult " k " ln0)) (jump hdr " (nth 2 ls) " " k ")) "
+         "(block exit () (ret k0))))")))
+
+;; Each enclosing loop adds one header and one latch. All bodies overlap at the innermost query.
+(def- build-nested-air ((i i64) (n i64) hs ls) -> str
+  (if (fx= i n)
+    (cat "(air-module m (func deep ((raw val ((kind u8-vec))) (c b1)) -> (i64) (attrs (effects read div) loop-opt) "
+         "(block pre ((raw val ((kind u8-vec))) (c b1)) (= (ln i64) (l.load (type i64) raw (i 3))) (jump h0 (i 0))) "
+         (string-join (reverse hs) " ") " (block body () (= (q b1) (l.ult k0 ln)) (jump l" (str (fx- n 1)) ")) "
+         (string-join ls " ") " (block exit () (ret k0))))")
+    (let* ((s (str i)) (next (if (fx= (fx+ i 1) n) "body" (cat "h" (str (fx+ i 1)) " (i 0)")))
+           (out (if (fx= i 0) "exit" (cat "l" (str (fx- i 1))))))
+      (build-nested-air (fx+ i 1) n
+        (cons (cat "(block h" s " ((k" s " i64)) (attrs loop-header) (jump " next "))") hs)
+        (cons (cat "(block l" s " () (br c (h" s " k" s ") " out "))") ls)))))
+
+;; Time only the pass command. Use the best of three to exclude scheduling stalls, but validate every run.
+(def- win-best-us ((compiler str) (air str) (marker str) (want i64) (runs i64) (best i64)) -> i64 (!io !exec)
+  (if (fx= runs 0) best
+    (let* ((start (sys-time-ns)) (r (run-air-pass compiler "win" air)) (us (fx/ (fx- (sys-time-ns) start) 1000)))
+      (if (or (not (car r)) (not (fx= (count-sub (cdr r) marker 0 0) want))) -1
+        (win-best-us compiler air marker want (fx- runs 1) (if (or (fx= best 0) (fx< us best)) us best))))))
+
+;; Doubling params must stay below 3x; quadrupling nested depth must stay below 8x (quadratic: 16x).
+(def- check-window-work ((compiler str)) -> i64 (!io !exec)
+  (let* ((a (win-best-us compiler (build-edge-air 400 nil) "sbce-wl" 1 3 0))
+         (b (win-best-us compiler (build-edge-air 800 nil) "sbce-wl" 1 3 0))
+         (miss (run-air-pass compiler "win" (build-edge-air 800 t)))
+         (x (win-best-us compiler (build-nested-air 0 128 nil nil) "loop-header" 128 3 0))
+         (y (win-best-us compiler (build-nested-air 0 256 nil nil) "loop-header" 256 3 0))
+         (z (win-best-us compiler (build-nested-air 0 512 nil nil) "loop-header" 512 3 0)))
+    (fx+ (ck (and (fx> a 0) (fx> b 0) (fx< b (fx* 3 a)))
+             (cat "preheader edges: 400->800 params, late fold (us): " (str a) " -> " (str b)) "missing fold or nonlinear scan")
+         (fx+ (ck (and (car miss) (fx= (count-sub (cdr miss) "sbce-wl" 0 0) 0) (fx= (count-sub (cdr miss) "l.ult" 0 0) 801))
+                  "preheader edges: disagreeing final argument blocks fold" (cdr miss))
+              (ck (and (fx> x 0) (fx> y 0) (fx> z 0) (fx< z (fx* 8 x)))
+                  (cat "nested loops: 128->256->512 (us): " (str x) " -> " (str y) " -> " (str z)) "missing loops or nonlinear scan")))))
+
+;; Verify O(V + E + P + G + U) linear compile-time scaling across multi-fn, multi-loop, wide/guarded params, and descending/shrinking guards + ults.
+(def- check-linear-scaling ((alien str) (compiler str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((s20 (jp dir "scale20.aln")) (s80 (jp dir "scale80.aln"))
+         (o20 (jp dir "scale20.elf")) (o80 (jp dir "scale80.elf"))
+         (_w1 (write-file s20 (build-scale-fns 0 20 nil)))
+         (_w2 (write-file s80 (build-scale-fns 0 80 nil)))
+         (a40 (build-multiloop-air 40)) (a160 (build-multiloop-air 160))
+         (wp256 (build-wide-param-air 256)) (wp2048 (build-wide-param-air 2048))
+         (gp400 (build-guarded-param-air 400)) (gp800 (build-guarded-param-air 800))
+         (gs400 (build-guarded-param-sep-n-air 400)) (gs800 (build-guarded-param-sep-n-air 800))
+         (dg400 (build-desc-guards-air 400)) (dg800 (build-desc-guards-air 800))
+         (sg400 (build-sparse-guards-air 20 400)) (sg800 (build-sparse-guards-air 40 800))
+         (sl700 (build-shrink-latch-ults-air 700 2200))
+         (m2b16 (build-sparse-param-m2-air 16 "n" "bad" nil)) (m2b32 (build-sparse-param-m2-air 32 "n" "bad" nil))
+         (m2l16 (build-sparse-param-m2-air 16 "ln0" "ln0" t)) (m2l32 (build-sparse-param-m2-air 32 "ln0" "ln0" t))
+         (t0 (fx/ (sys-time-ns) 1000000))
+         (r20 (sys-exec (list alien "--file" s20 "-O2" "--out-elf" o20) ""))
+         (t1 (fx/ (sys-time-ns) 1000000))
+         (r80 (sys-exec (list alien "--file" s80 "-O2" "--out-elf" o80) ""))
+         (t2 (fx/ (sys-time-ns) 1000000))
+         (rm40 (run-air-pass compiler "win" a40))
+         (t3 (fx/ (sys-time-ns) 1000000))
+         (rm160 (run-air-pass compiler "win" a160))
+         (t4 (fx/ (sys-time-ns) 1000000))
+         (rw256 (run-air-pass compiler "win" wp256))
+         (t5 (fx/ (sys-time-ns) 1000000))
+         (rw2048 (run-air-pass compiler "win" wp2048))
+         (t6 (fx/ (sys-time-ns) 1000000))
+         (rg400 (run-air-pass compiler "win" gp400))
+         (t7 (fx/ (sys-time-ns) 1000000))
+         (rg800 (run-air-pass compiler "win" gp800))
+         (t8 (fx/ (sys-time-ns) 1000000))
+         (rgs400 (run-air-pass compiler "win" gs400))
+         (t9 (fx/ (sys-time-ns) 1000000))
+         (rgs800 (run-air-pass compiler "win" gs800))
+         (t10 (fx/ (sys-time-ns) 1000000))
+         (rd400 (run-air-pass compiler "win" dg400))
+         (t11 (fx/ (sys-time-ns) 1000000))
+         (rd800 (run-air-pass compiler "win" dg800))
+         (t12 (fx/ (sys-time-ns) 1000000))
+         (rsg400 (run-air-pass compiler "win" sg400))
+         (t13 (fx/ (sys-time-ns) 1000000))
+         (rsg800 (run-air-pass compiler "win" sg800))
+         (t14 (fx/ (sys-time-ns) 1000000))
+         (rsl (run-air-pass compiler "win" sl700))
+         (t15 (fx/ (sys-time-ns) 1000000))
+         (rm2b16 (run-air-pass compiler "win" m2b16))
+         (t16 (fx/ (sys-time-ns) 1000000))
+         (rm2b32 (run-air-pass compiler "win" m2b32))
+         (t17 (fx/ (sys-time-ns) 1000000))
+         (rm2l16 (run-air-pass compiler "win" m2l16))
+         (t18 (fx/ (sys-time-ns) 1000000))
+         (rm2l32 (run-air-pass compiler "win" m2l32))
+         (t19 (fx/ (sys-time-ns) 1000000))
+         (d20 (fx- t1 t0)) (d80 (fx- t2 t1)) (dm40 (fx- t3 t2)) (dm160 (fx- t4 t3))
+         (dw256 (fx- t5 t4)) (dw2048 (fx- t6 t5)) (dg400-ms (fx- t7 t6)) (dg800-ms (fx- t8 t7))
+         (dgs400 (fx- t9 t8)) (dgs800 (fx- t10 t9))
+         (dd400 (fx- t11 t10)) (dd800 (fx- t12 t11))
+         (dsg400 (fx- t13 t12)) (dsg800 (fx- t14 t13)) (dsl (fx- t15 t14))
+         (dm2b16 (fx- t16 t15)) (dm2b32 (fx- t17 t16))
+         (dm2l16 (fx- t18 t17)) (dm2l32 (fx- t19 t18))
+         (b1 (if (fx> d20 250) d20 250)) (b2 (if (fx> dm40 150) dm40 150))
+         (b3 (if (fx> dw256 40) dw256 40)) (b4 (if (fx> dg400-ms 80) dg400-ms 80))
+         (b4s (if (fx> dgs400 80) dgs400 80)) (b5 (if (fx> dd400 80) dd400 80))
+         (b5s (if (fx> dsg400 80) dsg400 80))
+         (bm2b (if (fx> dm2b16 60) dm2b16 60)) (bm2l (if (fx> dm2l16 60) dm2l16 60))
+         (ok1 (and (fx= (nth 0 r20) 0) (fx= (nth 0 r80) 0) (fx<= d80 (fx* b1 8))))
+         (ok2 (and (car rm40) (car rm160) (fx> (count-sub (cdr rm160) "sbce-wl" 0 0) 0) (fx<= dm160 (fx* b2 8))))
+         (ok3 (and (car rw256) (car rw2048) (fx<= dw2048 (fx* b3 16))))
+         (ok4 (and (car rg400) (car rg800) (fx<= dg800-ms (fx* b4 3))))
+         (ok4s (and (car rgs400) (car rgs800) (fx<= dgs800 (fx* b4s 3))))
+         (ok5 (and (car rd400) (car rd800) (fx<= dd800 (fx* b5 3))))
+         (ok5s (and (car rsg400) (car rsg800) (fx<= dsg800 (fx* b5s 3))))
+         (ok6 (and (car rsl) (fx<= dsl 2000)))
+         (ok7b (and (car rm2b16) (car rm2b32) (fx<= dm2b32 (fx* bm2b 3))))
+         (ok7l (and (car rm2l16) (car rm2l32) (fx<= dm2l32 (fx* bm2l 3)))))
+    (fx+ (ck ok1 (cat "O(V + E) multi-fn scaling (20 fns=" (str d20) "ms vs 80 fns=" (str d80) "ms)")
+             (cat (nth 2 r20) " " (nth 2 r80)))
+         (fx+ (ck ok2 (cat "O(B + I) single-fn multi-loop scaling (40 loops=" (str dm40) "ms vs 160 loops=" (str dm160) "ms)")
+                  (cat (cdr rm40) " " (cdr rm160)))
+              (fx+ (ck ok3 (cat "wide-param: O(P) wide header param scaling (256=" (str dw256) "ms vs 2048=" (str dw2048) "ms)")
+                       (cat (cdr rw256) " " (cdr rw2048)))
+                   (fx+ (ck ok4 (cat "guarded-param: O(P) guarded header param scaling (400=" (str dg400-ms) "ms vs 800=" (str dg800-ms) "ms)")
+                            (cat (cdr rg400) " " (cdr rg800)))
+                        (fx+ (ck ok4s (cat "guarded-param-sep-n: O(P) separate-n rejected dom-sub scaling (400=" (str dgs400) "ms vs 800=" (str dgs800) "ms)")
+                                 (cat (cdr rgs400) " " (cdr rgs800)))
+                             (fx+ (ck ok5 (cat "desc-guards: O(G + U) descending-width guards + ults (400=" (str dd400) "ms vs 800=" (str dd800) "ms)")
+                                      (cat (cdr rd400) " " (cdr rd800)))
+                                  (fx+ (ck ok5s (cat "sparse-guards: O(|body|) sparse guards + ults (20/400=" (str dsg400) "ms vs 40/800=" (str dsg800) "ms)")
+                                           (cat (cdr rsg400) " " (cdr rsg800)))
+                                       (fx+ (ck ok6 (cat "shrink-latch-ults: O(G + U) 700 guards x 2200 latch ults (" (str dsl) "ms)")
+                                                (cdr rsl))
+                                            (fx+ (ck ok7b (cat "sparse-param-ws: 16->32 params x 17 guards + 16 shared bad ults (" (str dm2b16) "ms vs " (str dm2b32) "ms)")
+                                                     (cat (cdr rm2b16) " " (cdr rm2b32)))
+                                                 (ck ok7l (cat "sparse-param-ws-hard: 16->32 params x 17 guards + 16 shared ln0 ults (" (str dm2l16) "ms vs " (str dm2l32) "ms)")
+                                                     (cat (cdr rm2l16) " " (cdr rm2l32))))))))))))))
+
+;; Verify loop-variant needle (`inv-params` mutant pin) + Typed Alien-S `i+16` CSE collision pin.
+(def- check-var-needle-and-as ((alien str) (dir str) (objd (? str))) -> i64 (!io !fs !exec)
+  (let* ((vns (jp dir "var_needle.aln")) (vn0 (jp dir "vn_o0")) (vn2 (jp dir "vn_o2"))
+         (ass (jp dir "h1_as.aln")) (aso (jp dir "h1_as.o"))
+         (_w1 (write-file vns
+                (cat "(def scan-var-needle ((raw &u8-vec) (i i64) (n i64) (nd i64)) -> i64\n"
+                     "  (if (fx<= (fx+ i 64) n)\n"
+                     "    (let ((m0 (u8-vec-eq16-mask raw i nd)) (m1 (u8-vec-eq16-mask raw (fx+ i 16) nd))\n"
+                     "          (m2 (u8-vec-eq16-mask raw (fx+ i 32) nd)) (m3 (u8-vec-eq16-mask raw (fx+ i 48) nd)))\n"
+                     "      (if (fx= (fxor (fxor m0 m1) (fxor m2 m3)) 0) (scan-var-needle raw (fx+ i 64) n (fx+ nd 1)) i)) i))\n"
+                     "(print (scan-var-needle (u8-vec-set (u8-vec-make 128 65) 70 11) 0 128 10))\n")))
+         (_w2 (write-file ass
+                (cat "(def h1_as ((src (slice u8)) (dst (ptr u8 mut)) (i i64) (i+16 i64) (n i64)) -> i64\n"
+                     "  (if (or (< i 0) (< i+16 0) (> (+ i 32) (len src)) (> (+ i+16 16) (len src))) (return -1))\n"
+                     "  (let* ((va v128 (load-v128-u8 src i+16)) (vb v128 (load-v128-u8 src (+ i 16)))\n"
+                     "         (sp v128 (v128-splat-u8 n)) (acc v128 (v128-u8x16-xor (v128-u8x16-xor va vb) sp)))\n"
+                     "    (put-v128! dst 0 acc) (return 0)))\n")))
+         (c0 (build-bin alien vns vn0 (list "-O0")))
+         (c2 (build-bin alien vns vn2 (list "-O2" "--verify-ir")))
+         (r0 (if (car c0) (run-cmd (list vn0)) (cons nil (cdr c0))))
+         (r2 (if (car c2) (run-cmd (list vn2)) (cons nil (cdr c2))))
+         (r2a (if (car c2) (run-cmd (list "env" "ALIEN_NO_AVX512=1" vn2)) (cons nil (cdr c2))))
+         (ca (sys-exec (list alien "--file" ass "--alien-s" "--allow-fp-simd" "-O2" "--out-obj" aso) ""))
+         (da (if (and (not (null objd)) (fx= (nth 0 ca) 0)) (nth 1 (sys-exec (list objd "-d" aso) "")) "")))
+    (fx+ (ck (and (car r0) (equal (cdr r0) "64") (car r2) (equal (cdr r2) "64") (car r2a) (equal (cdr r2a) "64"))
+             "M4 inv-params pin: loop-variant needle returns 64 across -O0/-O2 AVX512/AVX2" (cat (cdr r0) "/" (cdr r2)))
+         (ck (and (fx= (nth 0 ca) 0) (or (null objd) (fx>= (count-sub da "movdqu" 0 0) 3)))
+             "H1 Typed Alien-S pin: param `i+16` vs `(+ i 16)` preserves both v128 loads + store" (nth 2 ca)))))
+
+;; Check the verifier's result, not just the exit status of the compiler CLI.
+(def- check-pin-air ((compiler str) (verifier str) (air str) (name str)) -> i64 (!io !exec)
+  (let ((r (run-cmd (list compiler "--call" verifier "--arg" air "--raw"))))
+    (ck (and (car r) (equal (cdr r) "(t nil)")) (cat name " passes " verifier) (cdr r))))
+
+;; Both effectful broadcasts must remain in the loop even when a pure broadcast enables candidate collection.
+(def- trap-broadcasts-p (r) -> bool
+  (let* ((out (cdr r)) (body (string-find out "(block body" 0)))
+    (and (car r) (fx>= body 0) (fx= (count-sub out "v.broadcast" 0 0) 3)
+         (fx= (count-sub out "(eff trap)" body 0) 2) (fx> (string-find out "(= (b0 " 0) body)
+         (fx> (string-find out "(= (b1 " 0) body))))
+
+;; Regression pins: FPU-barrier v.broadcast non-hoist, forked-header both branch polarities,
+;; and two-(v.broadcast ...)(eff trap) zero-trip loop non-hoist.
+(def- check-r7-air-pins ((compiler str)) -> i64 (!io !exec)
+  (let* ((vb-ctl "(air-module m (func vb_ctl ((raw val ((kind u8-vec))) (n i64) (nd i64)) -> (i64) (attrs (effects read div) loop-opt) (block pre ((raw val ((kind u8-vec))) (n i64) (nd i64)) (jump hdr (i 0))) (block hdr ((i i64)) (attrs loop-header) (= (c0 b1) (l.lt i n)) (br c0 body exit)) (block body () (= (bc (vec i8 16)) (v.broadcast (type (vec i8 16)) nd)) (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw i)) (= (e0 (vec i8 16)) (v.cmpeq v0 bc)) (= (m0 i64) (v.movemask (type (vec i8 16)) e0)) (= (inxt i64) (l.add i (i 16))) (= (c1 b1) (l.eq m0 (i 0))) (br c1 (hdr inxt) exit)) (block exit () (ret i))))")
+         (vb-fpu "(air-module m (attrs privileged) (func vb_fpu ((raw val ((kind u8-vec))) (buf i64) (n i64) (nd i64)) -> (i64) (attrs (effects read write sync div) loop-opt fpu-state-transfer) (block pre ((raw val ((kind u8-vec))) (buf i64) (n i64) (nd i64)) (jump hdr (i 0))) (block hdr ((i i64)) (attrs loop-header) (= (c0 b1) (l.lt i n)) (br c0 body exit)) (block body () (l.isa buf (i 512) (attr isa \"x64-fxsave64\")) (= (bc (vec i8 16)) (v.broadcast (type (vec i8 16)) nd)) (= (v0 (vec i8 16)) (v.load (type (vec i8 16)) raw i)) (= (e0 (vec i8 16)) (v.cmpeq v0 bc)) (= (m0 i64) (v.movemask (type (vec i8 16)) e0)) (= (inxt i64) (l.add i (i 16))) (= (c1 b1) (l.eq m0 (i 0))) (br c1 (hdr inxt) exit)) (block exit () (ret i))))")
+         (oh-trap "(air-module m (func oh_trap ((c b1) (x i64)) -> (i64) (attrs (effects trap div) loop-opt) (block pre ((c b1) (x i64)) (br c (hdr (i 0)) exit)) (block hdr ((i i64)) (attrs loop-header) (= (ok b1) (l.lt i (i 10))) (br ok body exit)) (block body () (= (p0 (vec i8 16)) (v.broadcast (type (vec i8 16)) (i 7))) (= (b0 (vec i8 16)) (v.broadcast (type (vec i8 16)) x) (eff trap)) (= (b1 (vec i8 16)) (v.broadcast (type (vec i8 16)) x) (eff trap)) (= (o0 (vec i8 16)) (v.or b0 b1)) (= (m0 i64) (v.movemask (type (vec i8 16)) o0)) (= (inxt i64) (l.add i (i 1))) (= (c1 b1) (l.eq m0 (i 0))) (br c1 (hdr inxt) exit)) (block exit () (ret (i 42)))))")
+         (oh-pure "(air-module m (func oh_pure ((c b1) (x i64)) -> (i64) (attrs (effects div) loop-opt) (block pre ((c b1) (x i64)) (br c (hdr (i 0)) exit)) (block hdr ((i i64)) (attrs loop-header) (= (ok b1) (l.lt i (i 10))) (br ok body exit)) (block body () (= (b0 (vec i8 16)) (v.broadcast (type (vec i8 16)) x)) (= (b1 (vec i8 16)) (v.broadcast (type (vec i8 16)) x)) (= (o0 (vec i8 16)) (v.or b0 b1)) (= (m0 i64) (v.movemask (type (vec i8 16)) o0)) (= (inxt i64) (l.add i (i 1))) (= (c1 b1) (l.eq m0 (i 0))) (br c1 (hdr inxt) exit)) (block exit () (ret (i 42)))))")
+         (r-ctl (run-air-pass compiler "licm" vb-ctl))
+         (r-fpu (run-air-pass compiler "licm" vb-fpu))
+         (r-fpu-oh (run-air-pass compiler "outer" vb-fpu))
+         (r-fh0 (run-air-pass compiler "win" (build-forked-hdr-air nil)))
+         (r-fh1 (run-air-pass compiler "win" (build-forked-hdr-air t)))
+         (r-ot-oh (run-air-pass compiler "outer" oh-trap))
+         (r-ot-lc (run-air-pass compiler "licm" oh-trap))
+         (r-op-oh (run-air-pass compiler "outer" oh-pure))
+         (ctl-h (string-find (cdr r-ctl) "(block hdr" 0))
+         (ctl-b (string-find (cdr r-ctl) "v.broadcast" 0))
+         (fpu-h (string-find (cdr r-fpu) "(block hdr" 0))
+         (fpu-b (string-find (cdr r-fpu) "v.broadcast" 0))
+         (foh-h (string-find (cdr r-fpu-oh) "(block hdr" 0))
+         (foh-b (string-find (cdr r-fpu-oh) "v.broadcast" 0))
+         (vf (fx+ (check-pin-air compiler "xa-air-verify-str-priv" vb-fpu "vb_fpu")
+                  (check-pin-air compiler "xa-air-verify-str" vb-ctl "vb_ctl")))
+         (vt (fx+ (check-pin-air compiler "xa-air-verify-str" oh-trap "oh_trap")
+                  (check-pin-air compiler "xa-air-verify-str" oh-pure "oh_pure")))
+         (opo-h (string-find (cdr r-op-oh) "(block hdr" 0))
+         (opo-b (string-find (cdr r-op-oh) "v.broadcast" 0)))
+    (fx+ (fx+ (fx+ vf vt) (ck (and (car r-ctl) (fx>= ctl-b 0) (fx< ctl-b ctl-h))
+                              "R7-1a control: pure -O2 LICM hoists v.broadcast into preheader" (cdr r-ctl)))
+         (fx+ (ck (and (car r-fpu) (fx>= fpu-b 0) (fx> fpu-b fpu-h) (car r-fpu-oh) (fx>= foh-b 0) (fx> foh-b foh-h))
+                  "R7-1b fpu-bar: LICM and outer-hoist NEVER hoist v.broadcast across fpu-bar (x64-fxsave64)" (cdr r-fpu))
+              (fx+ (ck (and (car r-fh0) (fx> (count-sub (cdr r-fh0) "sbce-wl" 0 0) 0) (fx= (count-sub (cdr r-fh0) "l.ult" 0 0) 0))
+                       "R7-2a forked-hdr polarity 0 (arm1, arm2): l.ult i ln folded in-place over 64-block tail" (cdr r-fh0))
+                   (fx+ (ck (and (car r-fh1) (fx> (count-sub (cdr r-fh1) "sbce-wl" 0 0) 0) (fx= (count-sub (cdr r-fh1) "l.ult" 0 0) 0))
+                            "R7-2b forked-hdr polarity 1 (arm2, arm1): l.ult i ln folded in-place over 64-block tail" (cdr r-fh1))
+                        (fx+ (ck (and (trap-broadcasts-p r-ot-oh) (trap-broadcasts-p r-ot-lc)
+                                      (fx= (count-sub (cdr r-ot-oh) "v.broadcast" (string-find (cdr r-ot-oh) "(block body" 0) 0) 2))
+                                 "R7-4a eff-trap: two (v.broadcast ...)(eff trap) stay inside zero-trip loop (outer + LICM)" (cdr r-ot-oh))
+                             (ck (and (car r-op-oh) (fx>= opo-b 0) (fx< opo-b opo-h))
+                                 "R7-4b control: pure v.broadcast hoists out of zero-trip loop in outer-hoist" (cdr r-op-oh)))))))))
+
+;; Entry point: run full -O2 SIMD Byte-Scanner LICM, 64B BCE & Widening verification suite.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien (env-or "ALIEN" "build/alien"))
+         (compiler (env-or "ALIEN_COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (aireval (env-or "AIR_EVAL" "build/alien-air-eval"))
+         (qemu (find-tool "QEMU_AARCH64" "qemu-aarch64"))
+         (node (find-tool "NODE" "node"))
+         (objd0 (find-tool "LLVM_OBJDUMP" "llvm-objdump"))
+         (objd (if (not (null objd0)) objd0 (find-tool "OBJDUMP" "objdump"))))
+    (sh/with-temp-dir "alien-o2-simd-scan"
+      (lambda ((dir str))
+        (let* ((src (jp dir "simd_scan_fixture.aln"))
+               (_w (write-file src (cat (fixture-part-1) "\n" (fixture-part-1b) "\n" (fixture-part-2))))
+               (b0 (jp dir "x64_o0")) (b1 (jp dir "x64_o1")) (b2 (jp dir "x64_o2"))
+               (bs (jp dir "x64_os")) (bg (jp dir "x64_gc"))
+               (c0 (build-bin alien src b0 (list "-O0")))
+               (c1 (build-bin alien src b1 (list "-O1" "--verify-ir")))
+               (c2 (build-bin alien src b2 (list "-O2" "--verify-ir")))
+               (cs (build-bin alien src bs (list "-Os" "--verify-ir")))
+               (cg (build-bin alien src bg (list "-O2" "--gc-size" "65536" "--verify-ir")))
+               (r0 (if (car c0) (run-cmd (list b0)) (cons nil (cdr c0))))
+               (r1 (if (car c1) (run-cmd (list b1)) (cons nil (cdr c1))))
+               (r2 (if (car c2) (run-cmd (list b2)) (cons nil (cdr c2))))
+               (r2a (if (car c2) (run-cmd (list "env" "ALIEN_NO_AVX512=1" b2)) (cons nil (cdr c2))))
+               (r2s (if (car c2) (run-cmd (list "env" "ALIEN_NO_AVX512=1" "ALIEN_NO_AVX2=1" b2)) (cons nil (cdr c2))))
+               (rs (if (car cs) (run-cmd (list bs)) (cons nil (cdr cs))))
+               (rg (if (car cg) (run-cmd (list bg)) (cons nil (cdr cg))))
+               (base-out (cdr r0))
+               (want-tail ",C1=640,H1=262144,M1=8,SU=1042,AX=12,P=32:178:64:64:64:64,T=-777,-777,-777,-777,-666,-1,-777,-777,-777,-777,-777,-777")
+               (want-c1 "0\n64\n128\n192\n256\n320\n384\n448\n512\n576\n640\n")
+               (fx0 (fx+ (ck (and (car r0) (fx>= (string-find base-out want-c1 0) 0) (fx>= (string-find base-out want-tail 0) 0))
+                             "x86-64 -O0 baseline + C1(11 prints)/H1/M1/M4 traps & mutant pins verified" base-out)
+                         (fx+ (ck (and (car r1) (equal (cdr r1) base-out)) "x86-64 -O1 == -O0" (cdr r1))
+                              (fx+ (ck (and (car r2) (equal (cdr r2) base-out)) "x86-64 -O2 (AVX-512) == -O0" (cdr r2))
+                                   (fx+ (ck (and (car r2a) (equal (cdr r2a) base-out)) "x86-64 -O2 (AVX2) == -O0" (cdr r2a))
+                                        (fx+ (ck (and (car r2s) (equal (cdr r2s) base-out)) "x86-64 -O2 (SSE2) == -O0" (cdr r2s))
+                                             (fx+ (ck (and (car rs) (equal (cdr rs) base-out)) "x86-64 -Os == -O0" (cdr rs))
+                                                  (ck (and (car rg) (equal (cdr rg) base-out)) "x86-64 -O2 GC64K == -O0" (cdr rg)))))))))
+               (fu (check-air-unit-tests compiler))
+               (fr3 (check-r3-air-pins compiler aireval))
+               (fr4 (check-r4-air-pins compiler aireval))
+               (fve (check-vmask-eff-pins compiler))
+               (fr7 (check-r7-air-pins compiler))
+               (fv (check-var-needle-and-as alien dir objd))
+               (fg (check-gating-and-pins alien irv src dir objd))
+               (ar (run-a64-parity alien src dir base-out qemu))
+               (wr (run-wasm-parity alien src dir base-out node))
+               (fs (fx+ (check-linear-scaling alien compiler dir) (check-window-work compiler)))
+               (tot-f (fx+ fx0 (fx+ fu (fx+ fr3 (fx+ fr4 (fx+ fve (fx+ fr7 (fx+ fv (fx+ fg (fx+ (car ar) (fx+ (car wr) fs)))))))))))
+               (tot-sk (fx+ (cdr ar) (cdr wr))))
+          (print (cat "o2_simd_scan_licm_bce_test: out=" base-out " fails=" (str tot-f) " skips=" (str tot-sk)))
+          (if (and (fx= tot-f 0) (or (fx= tot-sk 0) (not (equal (env-or "ALIEN_NO_SKIP" "") "1")))) 0 1))))))
