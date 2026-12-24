@@ -490,7 +490,7 @@
       (1 100000000) (2 10000000) (3 1000000) (4 100000)
       (5 10000) (6 1000) (7 100) (8 10) (else 1)))
 
-  ;; Requires one through nine digits so no fractional precision is silently lost.
+  ;; Requires one through nine digits so no fractional precision is silently lost (3/6/9-digit SWAR fast paths).
   (def- read-nanos ((s str) (start i64) (end i64)) -> i64
     (let ((width (fx- end start)))
       (cond
@@ -498,6 +498,20 @@
          (let ((d01 (parse-d2-m s start)) (d2 (fx- (byte s (fx+ start 2)) 48)))
            (if (and (fx>= d01 0) (fx>= d2 0) (fx<= d2 9))
              (fx* (fx+ (fx* d01 10) d2) 1000000)
+             -1)))
+        ((fx= width 6)
+         (let ((d4 (parse-d4-m s start)) (d2 (parse-d2-m s (fx+ start 4))))
+           (if (and (fx>= d4 0) (fx>= d2 0)) (fx* (fx+ (fx* d4 100) d2) 1000) -1)))
+        ((fx= width 9)
+         (let* ((w (bytes-u64-at s start))
+                (dw (u64- w 3472328296227680304))
+                (d8 (fx- (byte s (fx+ start 8)) 48)))
+           (if (and (fx>= d8 0) (fx<= d8 9)
+                    (u64= (u64-and (u64-or w (u64-xor dw (u64+ w 5063812098665367110))) 9259542123273814144) 0))
+             (let* ((m1 (u64-shr (u64+ (u64* (u64-and dw 71777214294589695) 2560) (u64-and dw 18374966859414961920)) 8))
+                    (m2 (u64-shr (u64+ (u64* (u64-and m1 281470681808895) 6553600) (u64-and m1 18446462603027742720)) 16))
+                    (v8 (u64->i64 (u64-and (u64+ (u64* (u64-and m2 4294967295) 10000) (u64-shr m2 32)) 134217727))))
+               (fx+ (fx* (if (fixnump v8) v8 0) 10) d8))
              -1)))
         ((and (fx> width 0) (fx<= width 9))
          (let ((n (fast-digits s start end 0)))
@@ -545,8 +559,8 @@
             -1))
         -1)))
 
-  ;; Parses a fixed offset timestamp from s[start..end) without allocating a line substring.
-  (def datetime-parse-span ((s str) (start i64) (end i64)) -> (res/Result (DateTime i64 i64 i64) str)
+  ;; Slow error-reporting path for datetime-parse-span (preserves exact diagnostic messages on malformed inputs).
+  (def- datetime-parse-span-err ((s str) (start i64) (end i64)) -> (res/Result (DateTime i64 i64 i64) str)
     (let ((slen (len s)))
       (if (and (fx>= start 0) (fx<= start end) (fx<= end slen)
                (let ((n (fx- end start))) (and (fx>= n 20) (fx<= n 35)))
@@ -574,6 +588,82 @@
                           (res/Ok (make-datetime (make-civildate y m d) (make-civiltime hr mi sc ns) off))
                           (res/Err "datetime: invalid civil time")))))))))
         (res/Err "datetime: invalid timestamp syntax"))))
+
+  ;; 64-bit SWAR RFC 3339 decoder returning (values pd pt ns off) with pd = -1 on any syntax/domain error (zero heap alloc).
+  (def- parse-rfc3339-swar ((s str) (start i64) (end i64)) -> (values i64 i64 i64 i64)
+    (let ((slen (len s)))
+      (if (and (fx>= start 0) (fx<= start end) (fx<= end slen)
+               (let ((n (fx- end start))) (and (fx>= n 20) (fx<= n 35))))
+        (let* ((tbase (fx+ start 19))
+               (ow (bytes-u64-at s (fx- end 8)))
+               (z? (u64= (u64-and (u64-shr ow 56) 223) 90))
+               (tend (if z? (fx- end 1) (fx- end 6)))
+               (off
+                 (cond
+                   (z? 0)
+                   ((fx< tend tbase) -1)
+                   (t
+                    (let* ((sgn (u64-and (u64-shr ow 16) 255))
+                           (do0 (u64-xor (u64-shr ow 24) 206967550000))
+                           (bo (u64-and (u64-or do0 (u64+ do0 25870468614)) 1034835456240)))
+                      (if (u64= (u64-or bo (u64-and (u64- sgn 43) 1021)) 0)
+                        (let* ((po (u64* do0 2561))
+                               (oh0 (u64-and (u64-shr po 8) 255))
+                               (om0 (u64-and (u64-shr po 32) 255)))
+                          (if (and (u64<= oh0 23) (u64<= om0 59))
+                            (let* ((ov0 (u64-and (u64+ (u64* oh0 3600) (u64* om0 60)) 131071))
+                                   (ov (if (fixnump ov0) ov0 0)))
+                              (cond ((u64= sgn 43) ov) ((fx= ov 0) -1) (t (fx- 0 ov))))
+                            -1))
+                        -1)))))
+               (v0 (bytes-u64-at s start))
+               (v1 (bytes-u64-at s (fx+ start 8)))
+               (v2 (u64-or (bytes-u32-at s (fx+ start 16)) 0))
+               (d0 (u64-xor v0 3256155501228994608))
+               (b0 (u64-and (u64-or d0 (u64+ d0 1695447031088646)) 18442505456131830000))
+               (d1 (u64-xor (u64-and v1 18446744073692839935) 3472339291340812336))
+               (b1 (u64-and (u64-or d1 (u64+ d1 434034439958300166)) 17361657973797089520))
+               (d2 (u64-xor (u64-and v2 16777215) 3158074))
+               (b2 (u64-and (u64-or d2 (u64+ d2 394752)) 15790335))
+               (sep (u64-and (u64-shr v1 16) 255)))
+          (if (and (not (fx= off -1)) (fx>= tend tbase)
+                   (u64= (u64-or (u64-or b0 b1) b2) 0)
+                   (or (u64= (u64-and sep 223) 84) (u64= sep 32)))
+            (let* ((p0 (u64* d0 2561))
+                   (yhi (u64-and (u64-shr p0 8) 255))
+                   (ylo (u64-and (u64-shr p0 24) 255))
+                   (y0 (u64-and (u64+ (u64* yhi 100) ylo) 16383))
+                   (m0 (u64-and (u64-shr p0 48) 255))
+                   (p1 (u64* d1 2561))
+                   (dv0 (u64-and (u64-shr p1 8) 255))
+                   (hr0 (u64-and (u64-shr p1 32) 255))
+                   (mi0 (u64-and (u64-shr p1 56) 255))
+                   (sc0 (u64-and (u64-shr (u64* (u64-shr d2 8) 2561) 8) 255))
+                   (y (let ((u (u64->i64 y0))) (if (fixnump u) u 0)))
+                   (m (let ((u (u64->i64 m0))) (if (fixnump u) u 0)))
+                   (d (let ((u (u64->i64 dv0))) (if (fixnump u) u 0)))
+                   (hr (let ((u (u64->i64 hr0))) (if (fixnump u) u 0)))
+                   (mi (let ((u (u64->i64 mi0))) (if (fixnump u) u 0)))
+                   (sc (let ((u (u64->i64 sc0))) (if (fixnump u) u 0)))
+                   (ns (cond ((fx= tend tbase) 0)
+                             ((fx= (byte s tbase) 46) (read-nanos s (fx+ tbase 1) tend))
+                             (t -1))))
+              (if (and (date-ok-m y m d) (time-ok-m hr mi sc ns))
+                (values (fxor (fxshl y 9) (fxor (fxshl m 5) d))
+                        (fxor (fxshl hr 12) (fxor (fxshl mi 6) sc))
+                        ns off)
+                (values -1 0 0 0)))
+            (values -1 0 0 0)))
+        (values -1 0 0 0))))
+
+  ;; Parses a fixed offset timestamp from s[start..end) via 64-bit SWAR (compact wrapper preserves caller res/Ok SROA).
+  (def datetime-parse-span ((s str) (start i64) (end i64)) -> (res/Result (DateTime i64 i64 i64) str)
+    (bind ((pd i64) (pt i64) (ns i64) (off i64)) (parse-rfc3339-swar s start end)
+      (if (fx< pd 0)
+        (datetime-parse-span-err s start end)
+        (res/Ok (make-datetime (make-civildate (fxshr pd 9) (fxand (fxshr pd 5) 15) (fxand pd 31))
+                               (make-civiltime (fxshr pt 12) (fxand (fxshr pt 6) 63) (fxand pt 63) ns)
+                               off)))))
 
   ;; Add civil days to a packed 23-bit date without heap allocation; returns -1 on invalid date or overflow.
   (def date-packed-add-days ((pd i64) (delta i64)) -> i64
@@ -629,48 +719,6 @@
   (def days-to-civil-packed ((days i64)) -> i64
     (if (and (fx>= days -719528) (fx<= days 2932896)) (civil-raw-packed-m days) -1))
 
-  ;; Parses an RFC 3339 timestamp span with zero heap allocations and inline offset/nanos/days-raw.
-  ;; Returns (epoch-secs, days, packed-date); packed-date is -1 on any syntax or domain error.
-  (def datetime-parse-span-packed ((s str) (start i64) (end i64)) -> (values i64 i64 i64)
-    (let ((slen (len s)))
-      (if (and (fx>= start 0) (fx<= start end) (fx<= end slen)
-               (let ((n (fx- end start))) (and (fx>= n 20) (fx<= n 35)))
-               (let ((sep (byte s (fx+ start 10)))) (or (fx= sep 84) (fx= sep 116) (fx= sep 32))))
-        (let* ((tail (byte s (fx- end 1)))
-               (z? (or (fx= tail 90) (fx= tail 122)))
-               (tend (fx- end (if z? 1 6)))
-               (off (if z? 0
-                      (let ((sgn (byte s tend)))
-                        (if (and (or (fx= sgn 43) (fx= sgn 45)) (fx= (byte s (fx+ tend 3)) 58))
-                          (let ((oh (parse-d2-m s (fx+ tend 1))) (om (parse-d2-m s (fx+ tend 4))))
-                            (if (and (fx>= oh 0) (fx<= oh 23) (fx>= om 0) (fx<= om 59))
-                              (let ((ov (fx+ (fx* oh 3600) (fx* om 60))))
-                                (cond ((fx= sgn 43) ov) ((fx= ov 0) -1) (t (fx- ov))))
-                              -1))
-                          -1))))
-               (tbase (fx+ start 19)))
-          (if (or (fx= off -1) (not (fx= (byte s (fx+ start 4)) 45)) (not (fx= (byte s (fx+ start 7)) 45))
-                  (fx< tend tbase) (not (fx= (byte s (fx+ start 13)) 58)) (not (fx= (byte s (fx+ start 16)) 58)))
-            (values 0 0 -1)
-            (let ((y (parse-d4-m s start)) (m (parse-d2-m s (fx+ start 5))) (d (parse-d2-m s (fx+ start 8)))
-                  (hr (parse-d2-m s (fx+ start 11))) (mi (parse-d2-m s (fx+ start 14)))
-                  (sc (parse-d2-m s (fx+ start 17)))
-                  (ns (cond ((fx= tend tbase) 0)
-                            ((not (fx= (byte s tbase) 46)) -1)
-                            ((fx= (fx- tend tbase) 4)
-                             (let ((d01 (parse-d2-m s (fx+ tbase 1))) (d2 (fx- (byte s (fx+ tbase 3)) 48)))
-                               (if (and (fx>= d01 0) (fx>= d2 0) (fx<= d2 9))
-                                 (fx* (fx+ (fx* d01 10) d2) 1000000) -1)))
-                            (t (read-nanos s (fx+ tbase 1) tend)))))
-              (if (and (date-ok-m y m d) (time-ok-m hr mi sc ns))
-                (let* ((days (days-raw-m y m d))
-                       (epoch (fx- (fx+ (fx* days 86400)
-                                        (fx+ (fx* hr 3600) (fx+ (fx* mi 60) sc))) off))
-                       (pd (fxor (fxshl y 9) (fxor (fxshl m 5) d))))
-                  (values epoch days pd))
-                (values 0 0 -1)))))
-        (values 0 0 -1))))
-
   ;; Public slow-path helper for fractional second parsing (1..9 digits) used by inline datetime macros.
   (def datetime-read-nanos-span ((s str) (start i64) (end i64)) -> i64
     (if (and (fx>= start 0) (fx<= start end) (fx<= end (len s))) (read-nanos s start end) -1))
@@ -681,11 +729,21 @@
       (let ((d (fx- (byte s i) 48)))
         (and (fx>= d 0) (fx<= d 9) (valid-digits-loop s (fx+ i 1) end)))))
 
-  ;; Public slow-path validator for fractional seconds (1..9 digits) when nanoseconds value is not needed.
+  ;; Public validator for fractional seconds (1..9 digits) with 6/9-digit SWAR fast paths.
   (def datetime-valid-frac-span? ((s str) (start i64) (end i64)) -> bool
     (if (and (fx>= start 0) (fx<= start end) (fx<= end (len s)))
       (let ((w (fx- end start)))
-        (and (fx> w 0) (fx<= w 9) (valid-digits-loop s start end)))
+        (cond
+          ((fx= w 6)
+           (let ((w4 (bytes-u32-at s start)) (w2 (bytes-u16-at s (fx+ start 4))))
+             (and (fx= (fxand w4 4042322160) 808464432) (fx= (fxand (fx+ w4 101058054) 4042322160) 808464432)
+                  (fx= (fxand w2 61680) 12336) (fx= (fxand (fx+ w2 1542) 61680) 12336))))
+          ((fx= w 9)
+           (let* ((w8 (bytes-u64-at s start)) (dw (u64- w8 3472328296227680304)) (d8 (fx- (byte s (fx+ start 8)) 48)))
+             (and (fx>= d8 0) (fx<= d8 9)
+                  (u64= (u64-and (u64-or w8 (u64-xor dw (u64+ w8 5063812098665367110))) 9259542123273814144) 0))))
+          ((and (fx> w 0) (fx<= w 9)) (valid-digits-loop s start end))
+          (t nil)))
       nil))
 
   ;; Inline zero-alloc RFC 3339 span parser using unboxed 64-bit SWAR (single tail u64 load, fused d0v 1..28 check, 0-mul q100).
@@ -787,6 +845,10 @@
                        (values 0 0 -1)))
                    (values 0 0 -1)))))
            (values 0 0 -1)))))
+
+  ;; Parses an RFC 3339 timestamp span with zero heap allocations via 64-bit SWAR (returns epoch-secs, days, packed-date).
+  (def datetime-parse-span-packed ((s str) (start i64) (end i64)) -> (values i64 i64 i64)
+    (datetime-parse-span-packed-m s start end))
 
   ;; Inline days-to-civil-packed expanding directly in the caller's loop (returns -1 on out-of-range days).
   (defmacro days-to-civil-packed-m (days)
@@ -1031,21 +1093,54 @@
   (def datetime-parse ((s str)) -> (res/Result (DateTime i64 i64 i64) str)
     (datetime-parse-span s 0 (len s)))
 
-  ;; Emits decimal digits of v starting at power-of-10 place p directly into out.
-  (def- push-frac-digits! ((out !strbuf) (v i64) (p i64)) -> !strbuf
-    (if (fx<= p 0) out
-      (let* ((q (fx/ v p)) (rem (fx- v (fx* q p))))
-        (push-frac-digits! (strbuf-push-byte! out (fx+ q 48)) rem (fx/ p 10)))))
+  ;; Emits exact 3 digits (000..999) into out in 2 stores using d2-lut-256 (zero idiv).
+  (def- push-d3! ((out !strbuf) (v i64)) -> !strbuf
+    (let* ((lut (d2-lut-256)) (h (fxshr (fx* v 5243) 19)) (r (fx- v (fx* h 100))))
+      (strbuf-push-u16! (strbuf-push-byte! out (fx+ h 48)) (d2-m lut r))))
 
-  ;; Strips trailing decimal zeros from a 9-digit nanosecond value and writes .digits into out.
+  ;; Emits exact w (1..9) zero-padded digits of v into out with zero hardware idiv via d2-lut-256 word stores.
+  (def- push-frac-w! ((out !strbuf) (v i64) (w i64)) -> !strbuf
+    (let ((lut (d2-lut-256)))
+      (cond
+        ((fx= w 3)
+         (let* ((h (fxshr (fx* v 5243) 19)) (r (fx- v (fx* h 100))))
+           (strbuf-push-u32! out (fxor 46 (fxor (fxshl (fx+ h 48) 8) (fxshl (d2-m lut r) 16))))))
+        ((fx= w 6)
+         (let* ((hi (fxshr (fx* v 274877907) 38)) (lo (fx- v (fx* hi 1000)))
+                (h0 (fxshr (fx* hi 5243) 19)) (hr (fx- hi (fx* h0 100)))
+                (l0 (fxshr (fx* lo 5243) 19)) (lr (fx- lo (fx* l0 100)))
+                (w7 (fxor 46 (fxor (fxshl (fx+ h0 48) 8)
+                      (fxor (fxshl (d2-m lut hr) 16)
+                        (fxor (fxshl (fx+ l0 48) 32) (fxshl (d2-m lut lr) 40)))))))
+           (strbuf-push-u56! out w7)))
+        ((fx= w 9)
+         (let* ((hi6 (fxshr (fx* v 274877907) 38)) (lo3 (fx- v (fx* hi6 1000)))
+                ((o1 !strbuf) (push-frac-w! out hi6 6)))
+           (push-d3! o1 lo3)))
+        ((fx= w 1) (strbuf-push-u16! out (fxor 46 (fxshl (fx+ v 48) 8))))
+        ((fx= w 2) (strbuf-push-u16! (strbuf-push-byte! out 46) (d2-m lut v)))
+        ((fx= w 4)
+         (let* ((hi (fxshr (fx* v 335545) 25)) (lo (fx- v (fx* hi 100))))
+           (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-byte! out 46) (d2-m lut hi)) (d2-m lut lo))))
+        ((fx= w 5)
+         (let* ((hi (fxshr (fx* v 274877907) 38)) (lo (fx- v (fx* hi 1000))))
+           (push-d3! (strbuf-push-u16! (strbuf-push-byte! out 46) (d2-m lut hi)) lo)))
+        ((fx= w 7)
+         (let* ((hi (fxshr (fx* v 274877907) 38)) (lo (fx- v (fx* hi 1000))))
+           (push-d3! (push-frac-w! out hi 4) lo)))
+        (t
+         (let* ((hi (fxshr (fx* v 274877907) 38)) (lo (fx- v (fx* hi 1000))))
+           (push-d3! (push-frac-w! out hi 5) lo))))))
+
+  ;; Strips trailing decimal zeros from a 9-digit nanosecond value without idiv and writes .digits into out.
   (def- push-frac-trim! ((out !strbuf) (v i64) (w i64)) -> !strbuf
-    (let ((q3 (fx/ v 1000)))
+    (let ((q3 (fxshr (fx* v 274877907) 38)))
       (if (and (fx> w 3) (fx= (fx* q3 1000) v))
         (push-frac-trim! out q3 (fx- w 3))
-        (let ((q1 (fx/ v 10)))
+        (let ((q1 (fxshr (fx* v 429496730) 32)))
           (if (fx= (fx* q1 10) v)
             (push-frac-trim! out q1 (fx- w 1))
-            (push-frac-digits! (strbuf-push-byte! out 46) v (nanos-scale (fx- 10 w))))))))
+            (push-frac-w! out v w))))))
 
   ;; Omits the fractional suffix at zero and otherwise prints significant nanoseconds (used by duration-format).
   (def- fraction-text ((nanos i64)) -> str
@@ -1490,19 +1585,15 @@
                       (has-bit? (cron-days cron (int (civildate-year d)) m) (int (civildate-day d)))))))
       (t (res/Err "datetime: invalid cron timestamp or offset"))))
 
-  ;; Locates the least or greatest set bit in six bisections, never scanning unset slots.
-  (def- bit-end ((mask i64) (dir i64) (half i64) (base i64)) -> i64
-    (if (fx= half 0) base
-      (let* ((high (fxshr mask half)) (low (fx- mask (fxshl high half)))
-             (take-low (if (fx> dir 0) (not (fx= low 0)) (fx= high 0))))
-        (if take-low (bit-end low dir (fxshr half 1) base)
-          (bit-end high dir (fxshr half 1) (fx+ base half))))))
-
-  ;; Finds the nearest set bit inclusive in the search direction, or -1 if exhausted.
+  ;; Finds the nearest set bit inclusive in the search direction via 1-cycle hardware ctz/clz, or -1 if exhausted.
   (def- seek-bit ((mask i64) (start i64) (dir i64)) -> i64
-    (if (or (fx< start 0) (fx>= start 60)) -1
+    (if (or (fx< start 0) (fx>= start 60))
+      -1
       (let ((eligible (if (fx> dir 0) (fxshr mask start) (fxand mask (range-bits 0 start)))))
-        (if (fx= eligible 0) -1 (bit-end eligible dir 32 (if (fx> dir 0) start 0))))))
+        (cond
+          ((fx= eligible 0) -1)
+          ((fx> dir 0) (fx+ start (i64-ctz eligible)))
+          (t (fx- 63 (i64-clz eligible)))))))
 
   ;; Gives the first minute of a newly entered day in either search direction.
   (def- day-edge ((dir i64)) -> i64
@@ -1512,8 +1603,8 @@
   ;; Jumps to the next eligible hour only if the starting hour has no eligible minute.
   (def- seek-clock ((cron CronExpr) (minute i64) (dir i64)) -> i64
     (if (not (in-range? minute 0 1439)) -1
-      (let* ((hr (fx/ minute 60)) (mins (cronexpr-minutes cron)) (hours (cronexpr-hours cron))
-             (same (if (has-bit? hours hr) (seek-bit mins (fxmod minute 60) dir) -1)))
+      (let* ((hr (fxshr (fx* minute 34953) 21)) (mins (cronexpr-minutes cron)) (hours (cronexpr-hours cron))
+             (same (if (has-bit? hours hr) (seek-bit mins (fx- minute (fx* hr 60)) dir) -1)))
         (if (fx>= same 0) (fx+ (fx* hr 60) same)
           (let ((h (seek-bit hours (fx+ hr dir) dir)))
             (if (fx< h 0) -1 (fx+ (fx* h 60) (seek-bit mins (if (fx> dir 0) 0 59) dir))))))))
