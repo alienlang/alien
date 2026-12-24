@@ -322,32 +322,32 @@
   (struct StagedEdit (form-patches (list (pair i64 CachedForm))) (fn-patches (list (pair i64 bc/CompiledFn)))
     (pools bc/BcPools) (changed (list i64)))
 
-  ;; Clone non-empty vector src and apply deferred (idx . val) patches in place (zero work when empty).
-  (def- (vec-clone-loop a) ((src (vec a)) (i i64) (n i64) (dst (!vec a))) -> (!vec a)
-    (if (fx>= i n) dst (vec-clone-loop src (fx+ i 1) n (put dst i (vec-ref src i)))))
+  ;; Clone non-empty vector src in place (dst FIRST -> PWF!).
+  (def- (vec-clone-loop a) ((dst (!vec a)) (src (vec a)) (i i64) (n i64)) -> (!vec a)
+    (if (fx>= i n) dst (vec-clone-loop (put dst i (vec-ref src i)) src (fx+ i 1) n)))
 
-  ;; Apply deferred (idx . val) patches in place onto a freshly cloned affine vector.
-  (def- (vec-patch-loop a) ((ps (list (pair i64 a))) (dst (!vec a))) -> (vec a)
+  ;; Apply deferred (idx . val) patches in place onto a freshly cloned affine vector (dst FIRST -> PWF!).
+  (def- (vec-patch-loop a) ((dst (!vec a)) (ps (list (pair i64 a)))) -> (vec a)
     (if (null ps) dst
-      (let ((p (car ps))) (vec-patch-loop (cdr ps) (put dst (car p) (cdr p))))))
+      (let ((p (car ps))) (vec-patch-loop (put dst (car p) (cdr p)) (cdr ps)))))
 
   ;; Clone non-empty vector src and apply deferred (idx . val) patches in place (zero work when empty).
   (def- (vec-clone-patch a) ((src (vec a)) (ps (list (pair i64 a)))) -> (vec a)
     (let ((n (vec-len src)))
-      (if (or (fx= n 0) (null ps)) src (vec-patch-loop ps (vec-clone-loop src 0 n (vec-make n (vec-ref src 0)))))))
+      (if (or (fx= n 0) (null ps)) src (vec-patch-loop (vec-clone-loop (vec-make n (vec-ref src 0)) src 0 n) ps))))
 
-  ;; Invalidate any 8-form chunk containing a patched form position.
-  (def- invalidate-chunks ((ps (list (pair i64 CachedForm))) (nc i64) (dst (!vec str))) -> (vec str)
+  ;; Invalidate any 8-form chunk containing a patched form position (dst FIRST -> PWF!).
+  (def- invalidate-chunks ((dst (!vec str)) (ps (list (pair i64 CachedForm))) (nc i64)) -> (vec str)
     (if (null ps) dst
       (let ((ci (fxshr (car (car ps)) 3)))
-        (invalidate-chunks (cdr ps) nc (if (fx< ci nc) (put dst ci "") dst)))))
+        (invalidate-chunks (if (fx< ci nc) (put dst ci "") dst) (cdr ps) nc))))
 
   ;; Return updated chunks vector with touched chunks cleared (shares old vector when no chunk was touched).
   (def- update-chunks ((old (vec str)) (ps (list (pair i64 CachedForm)))) -> (vec str)
     (let ((nc (vec-len old)))
       (if (or (fx= nc 0) (null ps))
         old
-        (invalidate-chunks ps nc (vec-clone-loop old 0 nc (vec-make nc ""))))))
+        (invalidate-chunks (vec-clone-loop (vec-make nc "") old 0 nc) ps nc))))
 
   ;; Lower/emit only a slot whose source changed and whose declaration still matches.
   (def- stage-one ((sess IncSession) (new TopForm) (old CachedForm) (pos i64)
@@ -395,24 +395,24 @@
                         ((res/None) (res/None))
                         ((res/Some e) (stage-edits sess forms chunks nc src end n (fx+ i 1) nf e))))))))))))))
 
-  ;; Encode only newly appended strings as AMDP (len:u32, raw bytes) records.
-  (def- delta-strings! ((off-tbl str) (raw str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+  ;; Encode only newly appended strings as AMDP (len:u32, raw bytes) records (sb FIRST -> PWF!).
+  (def- delta-strings! ((sb !strbuf) (off-tbl str) (raw str) (i i64) (n i64)) -> !strbuf
     (if (fx= i n) sb
       (let* ((p (fx* i 8))
-             (off (bytes-u32-at off-tbl p))
-             (len1 (bytes-u32-at off-tbl (fx+ p 4))))
-        (delta-strings! off-tbl raw (fx+ i 1) n
-          (strbuf-push-slice! (strbuf-push-u32! sb len1) raw off (fx+ off len1))))))
+             (len1 (bytes-u32-at off-tbl (fx+ p 4)))
+             (off (bytes-u32-at off-tbl p)))
+        (delta-strings! (strbuf-push-slice! (strbuf-push-u32! sb len1) raw off (fx+ off len1))
+          off-tbl raw (fx+ i 1) n))))
 
-  ;; Each patched function has a 12-byte header followed by its exact cached code.
-  (def- delta-fns ((ids (list i64)) (fns (vec bc/CompiledFn)) (sb !strbuf)) -> str
+  ;; Each patched function has a 12-byte header followed by its exact cached code (sb FIRST -> PWF!).
+  (def- delta-fns ((sb !strbuf) (ids (list i64)) (fns (vec bc/CompiledFn))) -> str
     (if (null ids) (strbuf-to-str sb)
       (let* ((idx (car ids))
              (fn (vec-ref fns idx))
              ((s1 !strbuf) (strbuf-push-u32! sb (fxor idx (fxshl (bc/compiledfn-arity fn) 16))))
              ((s2 !strbuf) (strbuf-push-u32! s1 (bc/compiledfn-locals fn)))
              ((s3 !strbuf) (strbuf-push-u32! s2 (bc/compiledfn-words fn))))
-        (delta-fns (cdr ids) fns (strbuf-push-str! s3 (bc/compiledfn-code fn))))))
+        (delta-fns (strbuf-push-str! s3 (bc/compiledfn-code fn)) (cdr ids) fns))))
 
   ;; Compute the exact delta record size without a pass over code bytes.
   (def- delta-fn-size ((ids (list i64)) (fns (vec bc/CompiledFn)) (n i64)) -> i64
@@ -441,8 +441,8 @@
            ((s6 !strbuf) (strbuf-push-u32! s5 ns))
            ((s7 !strbuf) (strbuf-push-u32! s6 (len ids)))
            ((s8 !strbuf) (strbuf-push-slice! s7 consts old-cb (len consts))))
-      (delta-fns ids fns
-        (delta-strings! (bc/bcpoolbytes-str-offs packed) raw old-sc (bc/bcpools-str-count pools) s8))))
+      (delta-fns (delta-strings! s8 (bc/bcpoolbytes-str-offs packed) raw old-sc (bc/bcpools-str-count pools))
+        ids fns)))
 
   ;; Rebuild instead of retaining indefinitely the literals removed by source edits.
   (def- compact? ((sess IncSession) (pools bc/BcPools)) -> bool
