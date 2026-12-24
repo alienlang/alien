@@ -358,11 +358,12 @@
     (cond ((fx>= i n) t) ((lower-tchar-p (byte s i)) (lower-token-tail s (fx+ i 1) n)) (t nil)))
 
   ;; Carry-free 8-byte SWAR bad-mask: non-zero iff any byte in u64 word w is not lowercase [a-z] or '-'.
+  ;; Carry-free 8-byte SWAR bad-mask: non-zero iff any byte in u64 word w is outside [a-z] and '-'.
   (defmacro h3-ltok-bad-u64 (w)
-    `(let* ((ht--w ,w) (ht--ds (u64-xor ht--w (u64* 72340172838076673 45))))
-       (u64-and (u64-or ht--w (u64-and (u64-or (u64+ ht--w 361700864190383365) (u64-not (u64+ ht--w (u64* 72340172838076673 31))))
-                                       (u64+ ht--ds (u64* 72340172838076673 127))))
-                (u64-shl 72340172838076673 7))))
+    `(let* ((ht--w ,w) (ht--ds (u64-xor ht--w 3255307777713450285)))
+       (u64-and (u64-or ht--w (u64-and (u64-or (u64+ ht--w 361700864190383365) (u64-not (u64+ ht--w 2242545357980376863)))
+                                       (u64+ ht--ds 9187201950435737471)))
+                9259542123273814144)))
 
   ;; 8-byte carry-free SWAR check for lowercase RFC 9110 HTTP token over s[st..n) (unboxed u64 + overlapping tail).
   (def- lower-token-loop ((s str) (st i64) (i i64) (n i64)) -> bool
@@ -409,8 +410,13 @@
   (defmacro h3-val-bad-u64 (w)
     `(let ((hv--w ,w))
        (u64-and (u64-or (u64-or hv--w (u64+ hv--w 72340172838076673))
-                        (u64-not (u64+ hv--w (u64* 72340172838076673 96))))
-                (u64-shl 72340172838076673 7))))
+                        (u64-not (u64+ hv--w 6944656592455360608)))
+                9259542123273814144)))
+
+  ;; Carry-free 4-byte SWAR bad-mask: non-zero iff any byte in u32 word w is outside printable ASCII 32..126.
+  (defmacro h3-val-bad-u32 (w)
+    `(let ((hv--w ,w))
+       (fxand (fxor (fxor hv--w (fx+ hv--w 16843009)) (fxxor (fx+ hv--w 1616928864) -1)) 2155905152)))
 
   ;; 8-byte carry-free SWAR loop validating printable ASCII (32..126) over s[st..en) (unboxed u64 + overlapping tail).
   (def- h3-val-swar-loop ((s str) (st i64) (i i64) (en i64)) -> bool
@@ -426,7 +432,7 @@
         ((fx>= lim8 st) (if (u64= (h3-val-bad-u64 (bytes-u64-at s lim8)) 0) t (h3-val-tail s i en)))
         (t (h3-val-tail s i en)))))
 
-  ;; Closed-world RFC 9110 ASCII field-value predicate over s[st..en) with straight-line 8..16 B overlapping u64 SWAR fast path.
+  ;; Closed-world RFC 9110 ASCII field-value predicate over s[st..en) with straight-line 4..32 B overlapping SWAR fast paths.
   (def- h3-field-val-range-p ((s str) (st i64) (en i64)) -> bool
     (if (fx>= st en)
       t
@@ -434,22 +440,38 @@
         (if (or (fx= b0 32) (fx= b0 9) (fx= bl 32) (fx= bl 9))
           nil
           (let ((slen (fx- en st)))
-            (if (and (fx>= slen 8) (fx<= slen 16)
-                     (u64= (u64-or (h3-val-bad-u64 (bytes-u64-at s st)) (h3-val-bad-u64 (bytes-u64-at s (fx- en 8)))) 0))
-              t
-              (h3-val-swar-loop s st st en)))))))
+            (cond
+              ((and (fx>= slen 8) (fx<= slen 16))
+               (if (u64= (u64-or (h3-val-bad-u64 (bytes-u64-at s st)) (h3-val-bad-u64 (bytes-u64-at s (fx- en 8)))) 0)
+                 t (h3-val-swar-loop s st st en)))
+              ((and (fx> slen 16) (fx<= slen 32))
+               (if (u64= (u64-or (u64-or (h3-val-bad-u64 (bytes-u64-at s st)) (h3-val-bad-u64 (bytes-u64-at s (fx+ st 8))))
+                                 (u64-or (h3-val-bad-u64 (bytes-u64-at s (fx- en 16))) (h3-val-bad-u64 (bytes-u64-at s (fx- en 8))))) 0)
+                 t (h3-val-swar-loop s st st en)))
+              ((and (fx>= slen 4) (fx< slen 8))
+               (if (fx= (fxor (h3-val-bad-u32 (bytes-u32-at s st)) (h3-val-bad-u32 (bytes-u32-at s (fx- en 4)))) 0)
+                 t (h3-val-tail s st en)))
+              (t (h3-val-swar-loop s st st en))))))))
 
   ;; Validate an HTTP/3 header name (pseudo-header or lowercase RFC 9110 token) and field value.
   (def- h3-header-valid-p ((name str) (val str)) -> bool
-    (let* ((nlen (len name))
-           (n-ok
-             (cond
-               ((fx= nlen 0) nil)
-               ((fx= (byte name 0) 58)
-                (or (equal name ":status") (equal name ":method") (equal name ":scheme")
-                    (equal name ":authority") (equal name ":path")))
-               (t (lower-token-range-p name 0 nlen)))))
-      (and n-ok (not (h3-conn-hdr-forbidden-p name val)) (h3-field-val-range-p val 0 (len val)))))
+    (let ((nlen (len name)))
+      (if (fx= nlen 0)
+        nil
+        (let* ((nb0 (byte name 0))
+               (n-ok (if (fx= nb0 58)
+                       (or (equal name ":status") (equal name ":method") (equal name ":scheme")
+                           (equal name ":authority") (equal name ":path"))
+                       (lower-token-range-p name 0 nlen))))
+          (and n-ok
+               (not (and (fx>= nb0 99) (fx<= nb0 117) (h3-conn-hdr-forbidden-p name val)))
+               (h3-field-val-range-p val 0 (len val)))))))
+
+  ;; 99-byte ASCII LUTs (+48) for RFC 9204 QPACK static table name lengths and value lengths (zero rt_b_len/rt_b_string_length!).
+  (defmacro qpack-static-nlens ()
+    ":53C>644A==487:7777777777777766?=LLK======@@<<<<<<<<<<<5III44F@777777777?PPLLLLMNMM7=G:998676CI:???")
+  (defmacro qpack-static-vlens ()
+    "011010000000000763474345333333GA5=<19?>88H24GF@Q9:98H:H8@S\\?67=33333333305413B7><3450e100008011004:")
 
   ;; Decode a QPACK string literal (raw or RFC 7541 Huffman; non-acyclic cold path).
   (def- decode-qpack-str ((s str) (off i64) (h-bit i64) (mask i64) (max-out i64))
@@ -499,7 +521,7 @@
                     (res/Err (abi/net-err-proto))
                     (let* ((nm (at names idx))
                            (vl (at vals idx))
-                           (nb (fx+ dec-bytes (fx+ 32 (fx+ (len nm) (len vl))))))
+                           (nb (fx+ dec-bytes (fx- (fx+ (byte (qpack-static-nlens) idx) (byte (qpack-static-vlens) idx)) 64))))
                       (if (fx> nb (H3-MAX-HEADER-BLOCK-BYTES))
                         (res/Err (abi/net-err-proto))
                         (qpack-decode-loop names vals block nxt (fxor n-hi (fxor (fxshl nb 8) (fx+ cnt 1)))
@@ -517,21 +539,22 @@
                   (if (or (fx< idx 0) (fx> idx 98))
                     (res/Err (abi/net-err-proto))
                     (let* ((nm (at names idx))
-                           (vcap (fx- rem-b (len nm)))
+                           (nml (fx- (byte (qpack-static-nlens) idx) 48))
+                           (vcap (fx- rem-b nml))
                            (vb (if (fx< voff n) (byte block voff) -1)))
                       ;; Zero-alloc fast path for non-Huffman literal values < 127 B (in-place SWAR check before sub).
                       (if (and (fx>= vb 0) (fx< vb 127))
                         (let ((vst (fx+ voff 1)) (ven (fx+ (fx+ voff 1) vb)))
                           (if (or (fx> ven n) (fx> vb vcap) (not (h3-field-val-range-p block vst ven)))
                             (res/Err (abi/net-err-proto))
-                            (let ((nb (fx+ dec-bytes (fx+ 32 (fx+ (len nm) vb)))))
+                            (let ((nb (fx+ dec-bytes (fx+ 32 (fx+ nml vb)))))
                               (qpack-decode-loop names vals block ven (fxor n-hi (fxor (fxshl nb 8) (fx+ cnt 1)))
                                                  (cons (cons nm (sub block vst ven)) acc)))))
                         (match (decode-qpack-str block voff 128 127 vcap)
                           ((res/Err e) (res/Err e))
                           ((res/Ok vp)
                            (let* ((vl (car vp))
-                                  (nb (fx+ dec-bytes (fx+ 32 (fx+ (len nm) (len vl))))))
+                                  (nb (fx+ dec-bytes (fx+ 32 (fx+ nml (len vl))))))
                              (if (or (not (h3-field-val-range-p vl 0 (len vl)))
                                      (fx> nb (H3-MAX-HEADER-BLOCK-BYTES)))
                                (res/Err (abi/net-err-proto))
@@ -735,7 +758,7 @@
           ((fx<= b0 114) (find-static-c-to-r name val b0))
           (t (find-static-s-to-x name val b0))))))
 
-  ;; Validate and encode HTTP/3 header lines incrementally into !strbuf with fused static lookup & inline 1-byte pref-int.
+  ;; Validate and encode HTTP/3 header lines incrementally into !strbuf (stringp narrowing kills rt_b_len & unlocks pwf + inline 2B u16 pref-int!).
   (def- qpack-encode-loop ((hs (list (pair str str))) (cnt i64) (dec-bytes i64) (sb !strbuf)) -> (res/Result str str)
     (cond
       ((null hs) (res/Ok (strbuf-to-str sb)))
@@ -743,36 +766,45 @@
       (t
        (let* ((h (car hs))
               (k (car h))
-              (v (cdr h))
-              (kl (len k))
-              (vl (len v))
-              (cur (strbuf-len sb))
-              (cap (H3-MAX-HEADER-BLOCK-BYTES))
-              (ndec (fx+ dec-bytes (fx+ 32 (fx+ kl vl))))
-              (sm (find-static-match k v)))
-         (cond
-           ((fx>= sm 0)
-            (if (or (fx> ndec cap) (fx> (fx+ cur 2) cap))
-              (res/Err "ERR_SIZE")
-              (qpack-encode-loop (cdr hs) (fx+ cnt 1) ndec
-                                 (if (fx< sm 63) (strbuf-push-byte! sb (fxor 192 sm)) (push-pref-int sb 192 63 sm)))))
-           ((fx<= sm -2)
-            (let ((ni (fx- -2 sm)))
-              (cond
-                ((not (h3-field-val-range-p v 0 vl)) (res/Err "ERR_ARG"))
-                ((or (fx> ndec cap) (fx> vl cap) (fx> (fx+ cur (fx+ vl 6)) cap)) (res/Err "ERR_SIZE"))
-                (t
-                 (let* (((s1 !strbuf) (if (fx< ni 15) (strbuf-push-byte! sb (fxor 80 ni)) (push-pref-int sb 80 15 ni)))
-                        ((s2 !strbuf) (if (fx< vl 127) (strbuf-push-byte! s1 vl) (push-pref-int s1 0 127 vl))))
-                   (qpack-encode-loop (cdr hs) (fx+ cnt 1) ndec (strbuf-push-str! s2 v)))))))
-           ((not (h3-header-valid-p k v)) (res/Err "ERR_ARG"))
-           ((or (fx> ndec cap) (fx> kl cap) (fx> vl cap) (fx> (fx+ cur (fx+ kl (fx+ vl 12))) cap))
-            (res/Err "ERR_SIZE"))
-           (t
-            (let* (((s1 !strbuf) (if (fx< kl 7) (strbuf-push-byte! sb (fxor 32 kl)) (push-pref-int sb 32 7 kl)))
-                   ((s2 !strbuf) (strbuf-push-str! s1 k))
-                   ((s3 !strbuf) (if (fx< vl 127) (strbuf-push-byte! s2 vl) (push-pref-int s2 0 127 vl))))
-              (qpack-encode-loop (cdr hs) (fx+ cnt 1) ndec (strbuf-push-str! s3 v)))))))))
+              (v (cdr h)))
+         (if (not (and (stringp k) (stringp v)))
+           (res/Err "ERR_ARG")
+           (let* ((kl (len k))
+                  (vl (len v))
+                  (cur (strbuf-len sb))
+                  (cap (H3-MAX-HEADER-BLOCK-BYTES))
+                  (ndec (fx+ dec-bytes (fx+ 32 (fx+ kl vl))))
+                  (sm (find-static-match k v)))
+             (cond
+               ((fx>= sm 0)
+                (if (or (fx> ndec cap) (fx> (fx+ cur 2) cap))
+                  (res/Err "ERR_SIZE")
+                  (qpack-encode-loop (cdr hs) (fx+ cnt 1) ndec
+                                     (if (fx< sm 63)
+                                       (strbuf-push-byte! sb (fxor 192 sm))
+                                       (strbuf-push-u16! sb (fxor 255 (fxshl (fx- sm 63) 8)))))))
+               ((fx<= sm -2)
+                (let ((ni (fx- -2 sm)))
+                  (cond
+                    ((not (h3-field-val-range-p v 0 vl)) (res/Err "ERR_ARG"))
+                    ((or (fx> ndec cap) (fx> vl cap) (fx> (fx+ cur (fx+ vl 6)) cap)) (res/Err "ERR_SIZE"))
+                    (t
+                     (let* (((s1 !strbuf) (if (fx< ni 15)
+                                            (strbuf-push-byte! sb (fxor 80 ni))
+                                            (strbuf-push-u16! sb (fxor 95 (fxshl (fx- ni 15) 8)))))
+                            ((s2 !strbuf) (if (fx< vl 127) (strbuf-push-byte! s1 vl) (push-pref-int s1 0 127 vl))))
+                       (qpack-encode-loop (cdr hs) (fx+ cnt 1) ndec (strbuf-push-str! s2 v)))))))
+               ((not (h3-header-valid-p k v)) (res/Err "ERR_ARG"))
+               ((or (fx> ndec cap) (fx> kl cap) (fx> vl cap) (fx> (fx+ cur (fx+ kl (fx+ vl 12))) cap))
+                (res/Err "ERR_SIZE"))
+               (t
+                (let* (((s1 !strbuf) (cond
+                                       ((fx< kl 7) (strbuf-push-byte! sb (fxor 32 kl)))
+                                       ((fx< kl 135) (strbuf-push-u16! sb (fxor 39 (fxshl (fx- kl 7) 8))))
+                                       (t (push-pref-int sb 32 7 kl))))
+                       ((s2 !strbuf) (strbuf-push-str! s1 k))
+                       ((s3 !strbuf) (if (fx< vl 127) (strbuf-push-byte! s2 vl) (push-pref-int s2 0 127 vl))))
+                  (qpack-encode-loop (cdr hs) (fx+ cnt 1) ndec (strbuf-push-str! s3 v)))))))))))
 
   ;; Encode a list of validated HTTP/3 headers using static-only QPACK (RIC=0, Delta Base=0).
   (def os-net-h3-qpack-encode-static ((hs (list (pair str str)))) -> (res/Result str str)
