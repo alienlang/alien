@@ -28,7 +28,6 @@ open OsWholeSystemExtracted
 
 set_option linter.unusedVariables false
 set_option linter.unusedSimpArgs false
-set_option maxHeartbeats 4000000
 
 -- ===========================================================================
 -- 1. The 61-bit range, wraps and Bool shapes
@@ -524,13 +523,19 @@ theorem transfer_elim
     h_cur_hwm h_cur_fhwm h_cur_sinks h_conf_cls h_obj_foreign (and_fix obj_sinks r_sinks) h_caller_dom h_obj_owner
   have hsf := path_sink_fix path h_path; unfold os_whole_access_os_wc_flow_transfer_ok_typed at h
   rw [bridge_os_access_os_acc_hwm_next, bridge_os_access_os_acc_entry_visible_core,
-      bridge_os_access_os_acc_egress_allowed_core, bridge_os_net_access_os_net_prov_ok] at h; dsimp only at h
+      bridge_os_access_os_acc_egress_allowed_core, bridge_os_net_access_os_net_prov_ok] at h
+  have hpost : OsAccessExtracted.os_acc_hwm_next_typed cur_hwm cur_fhwm cur_sinks conf_cls obj_foreign
+      (aFxAndInt obj_sinks r_sinks) caller_dom obj_owner =
+      post cur_hwm cur_fhwm cur_sinks conf_cls obj_foreign obj_sinks r_sinks caller_dom obj_owner := rfl
+  rw [hpost] at h hpf
+  generalize post cur_hwm cur_fhwm cur_sinks conf_cls obj_foreign obj_sinks r_sinks caller_dom obj_owner = p at h hpf |-
+  dsimp only at h
   simp only [wrap h_path, wrap h_conf_cls, wrap h_r_sinks, wrap h_obj_sinks, wrap hpf, wrap hsf,
     w0, w2, w3, w5, w8, w16, w63, w16384] at h; have a1 := dite_peel h; have a2 := dite_peel a1.2
   have a3 := dite_peel a2.2; have a4 := dite_peel a3.2; have a5 := dite_peel a4.2; have a6 := dite_peel a5.2
   have a7 := dite_peel a6.2; have a8 := dite_peel a7.2; have a9 := dite_peel a8.2; have a10 := dite_peel a9.2
   have a11 := dite_peel a10.2; have a12 := dite_peel a11.2
-  refine And.intro a1.1 (And.intro a2.1 (And.intro a3.1 (And.intro a4.1 (And.intro a5.1 (And.intro a6.1
+  with_reducible refine And.intro a1.1 (And.intro a2.1 (And.intro a3.1 (And.intro a4.1 (And.intro a5.1 (And.intro a6.1
     (And.intro a7.1 (And.intro a8.1 (And.intro a9.1 (And.intro a10.1 (And.intro a11.1 (And.intro a12.1 ?_)))))))))))
   intro hs; have l := a12.2; by_cases c : (!(decide (os_whole_access_os_wc_path_sink_typed path = 8) ||
       decide (os_whole_access_os_wc_path_sink_typed path = 16))) = true
@@ -538,7 +543,7 @@ theorem transfer_elim
     cases hs with
     | inl e => exact absurd e c.1
     | inr e => exact absurd e c.2
-  simp only [c] at l; exact l
+  simp only [c, Bool.false_eq_true, dite_false] at l; with_reducible exact l
 
 -- The semantic facts of an admitting Root 2: the sink of the path, every mask that must carry it, and the
 -- post-read provenance bounds AlienFS egress imposes.
@@ -2441,7 +2446,23 @@ theorem ui_within_iff
     Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not]; try simp only [ite_then_true_eq_true]
   try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not]
   try simp only [and_true, Classical.not_not]
-  omega
+  simp only [wr_cap_kind, wr_cap_rights, wr_ceil_kinds, wr_ceil_surf_rights, wr_ceil_in_mask, wr_ceil_cam_rights,
+    wl_0, wl_1, wl_2, wl_3, wl_5, wl_15, wl_31, wl_63, kb, ak,
+    s_cap_rights_ceil_surf_rights, s_cap_rights_ceil_in_mask, s_cap_rights_ceil_cam_rights]
+  by_cases h1 : cap_kind = 1
+  . subst h1; simp only [eq_self_iff_true, ite_true, true_implies, true_and, and_true,
+      show Not ((1 : Int) = 2) by decide, show Not ((1 : Int) = 3) by decide,
+      ite_false, false_implies, false_and, false_or, or_false, not_true_eq_false, not_false_eq_true]; omega
+  by_cases h2 : cap_kind = 2
+  . subst h2; simp only [eq_self_iff_true, ite_true, true_implies, true_and, and_true,
+      show Not ((2 : Int) = 1) by decide, show Not ((2 : Int) = 3) by decide,
+      ite_false, false_implies, false_and, false_or, or_false, not_true_eq_false, not_false_eq_true]; omega
+  by_cases h3 : cap_kind = 3
+  . subst h3; simp only [eq_self_iff_true, ite_true, true_implies, true_and, and_true,
+      show Not ((3 : Int) = 1) by decide, show Not ((3 : Int) = 2) by decide,
+      ite_false, false_implies, false_and, false_or, or_false, not_true_eq_false, not_false_eq_true]; omega
+  simp only [h1, h2, h3, ite_false, false_implies, false_and, false_or, or_false,
+    true_and, and_true, not_false_eq_true, true_implies]; omega
 
 theorem dev_within_iff
     (cap_kind cap_class cap_ops cap_off cap_len cap_irqs ceil_kinds ceil_class ceil_ops ceil_off ceil_len
@@ -2548,28 +2569,61 @@ theorem W4b_fs_derive_preserves_ceiling
   have o7 : 0 <= c_kind /\ c_kind <= 2 /\ c_kind >= p_kind := And.intro a7.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
     (And.intro a7.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 a7.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)
   have c0 : 0 <= c_max_cls := by
-    have := a7.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
-    unfold OsAccessExtracted.os_acc_derive_allowed_core_typed at hd; split at hd <;> try contradiction
-    split at hd <;> try contradiction
-    split at hd <;> try contradiction
-    split at hd <;> try contradiction
-    rename_i _ _ _ hm
+    unfold OsAccessExtracted.os_acc_derive_allowed_core_typed at hd
+    have d1 := dite_peel hd
+    have d2 := dite_peel d1.2
+    have d3 := dite_peel d2.2
+    have d4 := dite_peel d3.2
     have dm := OsAccessSafety.derive_masks_ok_elim h_p_ops h_p_types h_p_sinks h_p_meta h_p_max_cls h_c_ops h_c_types
-      h_c_sinks h_c_meta h_c_max_cls h_p_kind h_c_kind hm; omega
-  have b_c_ops := sub_bound (c := c_ops) (p := p_ops) (by omega) (by omega) (by omega)
-  have b_c_types := sub_bound (c := c_types) (p := p_types) (by omega) (by omega) (by omega)
-  have b_c_sinks := sub_bound (c := c_sinks) (p := p_sinks) (by omega) (by omega) (by omega)
-  have b_c_meta := sub_bound (c := c_meta) (p := p_meta) (by omega) (by omega) (by omega)
-  have t_c_ops := mask_subset_trans (c := c_ops) (p := p_ops) (k := ceil_ops) (by omega) (by omega) (by omega) (by omega)
-    (by omega) (by omega) (by omega) (by omega)
-  have t_c_types := mask_subset_trans (c := c_types) (p := p_types) (k := ceil_types) (by omega) (by omega) (by omega) (by omega)
-    (by omega) (by omega) (by omega) (by omega)
-  have t_c_sinks := mask_subset_trans (c := c_sinks) (p := p_sinks) (k := ceil_sinks) (by omega) (by omega) (by omega) (by omega)
-    (by omega) (by omega) (by omega) (by omega)
-  have t_c_meta := mask_subset_trans (c := c_meta) (p := p_meta) (k := ceil_meta) (by omega) (by omega) (by omega) (by omega)
-    (by omega) (by omega) (by omega) (by omega)
+      h_c_sinks h_c_meta h_c_max_cls h_p_kind h_c_kind d4.1
+    omega
+  clear a7 hd
+  have b_c_ops := sub_bound (c := c_ops) (p := p_ops) hp.2.2.2.2.2.2.2.2.1 (by omega) o1
+  have b_c_types := sub_bound (c := c_types) (p := p_types) hp.2.2.2.2.2.2.2.2.2.2.1 (by omega) o2
+  have b_c_sinks := sub_bound (c := c_sinks) (p := p_sinks) hp.2.2.2.2.2.2.2.2.2.2.2.2.1 (by omega) o3
+  have b_c_meta := sub_bound (c := c_meta) (p := p_meta) hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 (by omega) o4
+  have t_c_ops := mask_subset_trans (c := c_ops) (p := p_ops) (k := ceil_ops)
+    b_c_ops.1 (by omega) hp.2.2.2.2.2.2.2.2.1 (by omega)
+    hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 (by omega) o1
+    hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  have t_c_types := mask_subset_trans (c := c_types) (p := p_types) (k := ceil_types)
+    b_c_types.1 (by omega) hp.2.2.2.2.2.2.2.2.2.2.1 (by omega)
+    hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 (by omega) o2
+    hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  have t_c_sinks := mask_subset_trans (c := c_sinks) (p := p_sinks) (k := ceil_sinks)
+    b_c_sinks.1 (by omega) hp.2.2.2.2.2.2.2.2.2.2.2.2.1 (by omega)
+    hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 (by omega) o3
+    hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  have t_c_meta := mask_subset_trans (c := c_meta) (p := p_meta) (k := ceil_meta)
+    b_c_meta.1 (by omega) hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 (by omega)
+    hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 (by omega) o4
+    hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
   apply (fs_within_iff c_kind c_space c_ops c_types c_sinks c_meta c_max_cls ceil_space ceil_kinds ceil_ops ceil_types ceil_sinks ceil_meta ceil_max_cls h_c_kind h_c_space h_c_ops h_c_types h_c_sinks h_c_meta h_c_max_cls h_ceil_space h_ceil_kinds h_ceil_ops h_ceil_types h_ceil_sinks h_ceil_meta h_ceil_max_cls).mpr
-  unfold fsWR; omega
+  unfold fsWR
+  exact And.intro o7.1 (And.intro o7.2.1 (And.intro (by omega) (And.intro (by omega)
+    (And.intro hp.2.2.2.2.1 (And.intro hp.2.2.2.2.2.1
+    (And.intro hp.2.2.2.2.2.2.1 (And.intro hp.2.2.2.2.2.2.2.1
+    (And.intro b_c_ops.1 (And.intro (by omega) (And.intro b_c_types.1 (And.intro (by omega)
+    (And.intro b_c_sinks.1 (And.intro (by omega) (And.intro b_c_meta.1 (And.intro (by omega)
+    (And.intro c0 (And.intro (by omega)
+    (And.intro hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+    (And.intro hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+    (And.intro hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+    (And.intro hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+    (And.intro hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+    (And.intro hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+    (And.intro hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+    (And.intro hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+    (And.intro hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+    (And.intro hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+    (And.intro (by omega)
+    (And.intro (by cases hp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 with
+      | inl h => exact Or.inl h
+      | inr h => cases h with
+        | inl h => exact Or.inr (Or.inl (And.intro h.1 (by omega)))
+        | inr h => exact Or.inr (Or.inr (And.intro h.1 (by omega))))
+    (And.intro t_c_ops (And.intro t_c_types
+      (And.intro t_c_sinks (And.intro t_c_meta (by omega))))))))))))))))))))))))))))))))))
 
 -- AlienNet derivation (AlienNet Root 21 equivalent) unpacked to the attenuation facts W4c uses.
 theorem net_derive_facts
@@ -3538,7 +3592,30 @@ theorem W6a_deny_by_default :
   . intro subs caller_dom caller_gen live_boot launch_boot launch_gen fs_boot fs_owner fs_gen fs_ep fs_slot_ep live_fs_boot live_fs_ep live_fs_slot_ep net_boot net_owner net_gen net_ep net_slot_ep live_net_boot live_net_ep live_net_slot_ep ui_boot ui_owner ui_gen ui_ep ui_slot_ep live_ui_boot live_ui_ep live_ui_slot_ep dev_boot dev_owner dev_gen dev_ep dev_slot_ep live_dev_boot live_dev_ep live_dev_slot_ep h_subs h_caller_dom h_caller_gen h_live_boot h_launch_boot h_launch_gen h_fs_boot h_fs_owner h_fs_gen h_fs_ep h_fs_slot_ep h_live_fs_boot h_live_fs_ep h_live_fs_slot_ep h_net_boot h_net_owner h_net_gen h_net_ep h_net_slot_ep h_live_net_boot h_live_net_ep h_live_net_slot_ep h_ui_boot h_ui_owner h_ui_gen h_ui_ep h_ui_slot_ep h_live_ui_boot h_live_ui_ep h_live_ui_slot_ep h_dev_boot h_dev_owner h_dev_gen h_dev_ep h_dev_slot_ep h_live_dev_boot h_live_dev_ep h_live_dev_slot_ep hb
     exact Bool.eq_false_iff.mpr fun hr => by
       have c := (coherent_iff subs caller_dom caller_gen live_boot launch_boot launch_gen fs_boot fs_owner fs_gen fs_ep fs_slot_ep live_fs_boot live_fs_ep live_fs_slot_ep net_boot net_owner net_gen net_ep net_slot_ep live_net_boot live_net_ep live_net_slot_ep ui_boot ui_owner ui_gen ui_ep ui_slot_ep live_ui_boot live_ui_ep live_ui_slot_ep dev_boot dev_owner dev_gen dev_ep dev_slot_ep live_dev_boot live_dev_ep live_dev_slot_ep h_subs h_caller_dom h_caller_gen h_live_boot h_launch_boot h_launch_gen h_fs_boot h_fs_owner h_fs_gen h_fs_ep h_fs_slot_ep h_live_fs_boot h_live_fs_ep h_live_fs_slot_ep h_net_boot h_net_owner h_net_gen h_net_ep h_net_slot_ep h_live_net_boot h_live_net_ep h_live_net_slot_ep h_ui_boot h_ui_owner h_ui_gen h_ui_ep h_ui_slot_ep h_live_ui_boot h_live_ui_ep h_live_ui_slot_ep h_dev_boot h_dev_owner h_dev_gen h_dev_ep h_dev_slot_ep h_live_dev_boot h_live_dev_ep h_live_dev_slot_ep).mp hr
-      unfold cohR partR at c; unfold vid at hb; omega
+      unfold cohR at c
+      have hpart : forall {bit s b o g e sl lb le ls cd cg : Int},
+          partR bit s b o g e sl lb le ls cd cg -> Not (aFxAndInt s bit = bit) ->
+          Not (Not (b = 0) \/ Not (o = 0) \/ Not (g = 0) \/ Not (e = 0) \/ Not (sl = 0) \/
+               Not (vid lb) \/ Not (vid le) \/ Not (vid ls)) := by
+        intro bit s b o g e sl lb le ls cd cg hp hn hbad
+        cases hp with
+        | inl h => exact hn h.1
+        | inr h => unfold vid at hbad; omega
+      have p1 := c.2.2.2.2.2.2.2.2.2.2.1
+      have p2 := c.2.2.2.2.2.2.2.2.2.2.2.1
+      have p3 := c.2.2.2.2.2.2.2.2.2.2.2.2.1
+      have p4 := c.2.2.2.2.2.2.2.2.2.2.2.2.2
+      cases hb with
+      | inl h => exact absurd h (by have h0 := c.1; omega)
+      | inr hb => cases hb with
+        | inl h => exact absurd h (by have h15 := c.2.1; omega)
+        | inr hb => cases hb with
+          | inl h => exact hpart p1 h.1 h.2
+          | inr hb => cases hb with
+            | inl h => exact hpart p2 h.1 h.2
+            | inr hb => cases hb with
+              | inl h => exact hpart p3 h.1 h.2
+              | inr h => exact hpart p4 h.1 h.2
   . intro boot gen fb fe fs nb ne ns ub ue us db de ds boot2 gen2 fb2 fe2 fs2 nb2 ne2 ns2 ub2 ue2 us2 db2 de2 ds2 h_boot h_gen h_fb h_fe h_fs h_nb h_ne h_ns h_ub h_ue h_us h_db h_de h_ds h_boot2 h_gen2 h_fb2 h_fe2 h_fs2 h_nb2 h_ne2 h_ns2 h_ub2 h_ue2 h_us2 h_db2 h_de2 h_ds2 hb
     exact Bool.eq_false_iff.mpr fun hr => by
       have c := (step_iff boot gen fb fe fs nb ne ns ub ue us db de ds boot2 gen2 fb2 fe2 fs2 nb2 ne2 ns2 ub2 ue2 us2 db2 de2 ds2 h_boot h_gen h_fb h_fe h_fs h_nb h_ne h_ns h_ub h_ue h_us h_db h_de h_ds h_boot2 h_gen2 h_fb2 h_fe2 h_fs2 h_nb2 h_ne2 h_ns2 h_ub2 h_ue2 h_us2 h_db2 h_de2 h_ds2).mp hr

@@ -619,7 +619,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **406** Lean 4 proof files prove **15,138 public / 21,714 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **406** Lean 4 proof files prove **15,138 public / 21,729 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
 ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 138
@@ -1229,7 +1229,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Directory / Files:** [`bench/verify/tv/`](../bench/verify/tv/) (`TvSemantics`, `TvStage1`, `TvStage2`, `TvWasmDecode`, `TvStage3Wasm`, `TvElfObj`, `TvCompose`, `TvMutantsNeg`)
   - **Files:** 8
   - **Public Theorems:** 178
-  - **Total Theorems:** 480
+  - **Total Theorems:** 495
   - **Make Target / Notes:** `make verify-tv` (also run by `make verify` and `make check`; Init-only Lean
     4.36.0 unconditional cutpoint `SymTree` soundness kernel for per-compile `--verify-compile` Translation
     Validation across AIR-H -> AIR-L -> x86-64/AArch64 MIR, AIR-L -> exact Wasm32 `ByteTree` with full
@@ -3664,7 +3664,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **406**
   - **Public Theorems:** **15,138**
-  - **Total Theorems:** **21,714**
+  - **Total Theorems:** **21,729**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

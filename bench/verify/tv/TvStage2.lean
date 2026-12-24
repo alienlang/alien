@@ -1999,7 +1999,6 @@ private theorem mergeMirRegs_sound (slots effEnv : Nat → Option Int64) (nextEf
                   simp only [hur, Bool.false_eq_true, ite_false] at hu
                   exact hbase u e hu (by simp only [List.contains_cons, hur, hnot, Bool.or_self])
 
-set_option maxHeartbeats 1600000 in
 /-- Two-way soundness of `symExecMirTree` (0 sorry!). -/
 theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
     ∀ (fn : MirFn) (cuts : List Stage2CutSpec)
