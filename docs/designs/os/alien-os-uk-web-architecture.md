@@ -152,11 +152,13 @@ EL1/EL0 AArch64 capstone design see
   - **Async TAP bring-up:** `setup_tap_queues` and per-queue `vhost_prepare` threads run
     asynchronously across all topologies, overlapping kernel validation, `vcpu_init`, and boot
     prefault.
-  - **Mode-gated bulk-padded KV init:** router setup and `build-kv-table-pure` (run only when
+  - **Mode-gated zero-copy KV init:** router setup and `build-kv-table-pure` (run only when
     `K-BP-APPMODE == 1`, so W1/W4 pay `0` KV init) complete before `aos-ready` (reported as
     `guest_app_init_us` in `UK_BOOT`, while `guest_net_us` in both `UK_READY` and `UK_BOOT` ends at
-    the pre-app barrier timestamp `K-T-BAR`) and pad each 32-byte slot with one bulk slice copy
-    instead of per-byte appends (byte-identical 320,000-byte table).
+    the pre-app barrier timestamp `K-T-BAR`). `build-kv-table-pure` writes 1..5-digit slots via
+    direct LE carry-counter stores (plus a zero-alloc scalar writer above 99,999, valid for
+    `0 <= n <= 2,097,152`) into a single pre-zeroed `!u8-vec` and freezes it in-place via
+    zero-copy FBIP `bytes-from-tvec` (byte-identical 320,000-byte table at `n = 10,000`).
 
 ## 5. Live `aarch64-alienos` AlienWeb & Full AArch64 KVM Bring-Up Checklist
 
