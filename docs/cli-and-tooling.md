@@ -1578,7 +1578,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--verify-native`:** Verify pure compilation + zero-dependency native certifying verifier (`alien-verify`).
 - **`--native`:** Use native verifier backend with `--verify` (alias for `--verify-native`).
 - **`--lean`:** Extract pure Alien `--file` to Lean 4 via `alien-lean`.
-- **`--render <alien-h\|py\|js\|ts\|rust\|go\|erl\|cpp\|swift\|kotlin\|compact>`:** Render `--file` to human-readable Alien-H (`.al`), Python, JS, TS, Rust, Go, Erlang, C++20, Swift, or Kotlin (with `;;` docblocks preserved) or compact 1-token Alien via `alien-render`.
+- **`--render <alien-h\|py\|js\|ts\|rust\|go\|erl\|cpp\|swift\|kotlin\|compact>`:** Render `--file` to human-readable Alien-H (`.alh`), Python, JS, TS, Rust, Go, Erlang, C++20, Swift, or Kotlin (with `;;` docblocks preserved) or compact 1-token Alien via `alien-render`.
 - **`--fmt`:** Format/flatten `--file` (`let`->`let*`, `->>`, `cond`, `and`/`or`) via `alien-fmt`.
 - **`--fmt-in-place`, `-i`:** Format `--file` in place (implies `--fmt`; requires a regular file).
 - **`--fmt-check`:** Check if `--file` needs formatting (implies `--fmt`; exits non-zero on diff).
@@ -2289,7 +2289,7 @@ build/alien --file examples/hello_pure.aln --render ts
 build/alien --file your_app.aln --render compact --render-out app_compact.aln  # --out also works
 
 # Standalone alien-render (10 human targets starting with alien-h + compact)
-build/alien-render --file app.aln --lang alien-h --out app_review.al
+build/alien-render --file app.aln --lang alien-h --out app_review.alh
 build/alien-render --file app.aln --lang rust --annotate --out app_review.rs --stats
 build/alien-render --file app.aln --lang cpp --out app_review.cpp
 build/alien-render --lang swift examples/touch/counter.aln
@@ -2299,7 +2299,7 @@ build/alien-render --lang kotlin examples/touch/counter.aln
 ### Supported Targets & Options
 
 - **Targets (`--render` / `--lang`)**:
-  - `alien-h` (`alien_h`, `al`): Writeable, lossless **Alien-H (`.al`)** braces syntax delegated directly to [`lib/surface/`](../lib/surface/) (`surface.alien_h/from-aln`)
+  - `alien-h` (`alien_h`, `alh`, `al`): Writeable, lossless **Alien-H (`.alh`)** braces syntax delegated directly to [`lib/surface/`](../lib/surface/) (`surface.alien_h/from-aln`)
   - `py` (`python`): PEP 484 typed Python
   - `js` (`javascript`): JSDoc JavaScript
   - `ts` (`typescript`): TypeScript
@@ -2488,7 +2488,7 @@ All 17 native tools are written in pure-by-default Alien, compile to zero-libc s
   - **Source:** [`tools/xa_render.aln`](../tools/xa_render.aln)
   - **Purpose & Key Flags:** Code-review & compact Alien renderer (with `;;` docblock preservation):
     `--file <in.aln>` (or positional),
-    `--lang alien-h\|alien_h\|al\|py\|python\|js\|javascript\|ts\|typescript\|rust\|rs\|go\|golang\|erl\|erlang\|cpp\|c++\|cxx\|swift\|kotlin\|kt\|compact\|alien`,
+    `--lang alien-h\|alien_h\|alh\|al\|py\|python\|js\|javascript\|ts\|typescript\|rust\|rs\|go\|golang\|erl\|erlang\|cpp\|c++\|cxx\|swift\|kotlin\|kt\|compact\|alien`,
     `--out <file>`, `--annotate`, `--stats`, `--self-test` (all 10 human syntaxes starting with `alien-h`
     plus `compact`, 11 targets total, including singleton symbol types, length-variable vectors, refinement
     types, multi-parameter traits, associated types, and structural records).

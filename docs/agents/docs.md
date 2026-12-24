@@ -32,7 +32,7 @@ Keep `README.md` concise and human-friendly (highlights, verified runnable examp
   Use the [design index](../designs/README.md) to choose a domain. Verification designs, including Lean extraction
   and proof provenance, belong in `docs/designs/compiler/`.
 - **One Data Point Per Sub-Bullet:** Always split lines packing multiple benchmark comparisons or metrics into separate sub-bullets (one comparison/metric per sub-bullet).
-- **Default Alien-H (`.al`) `<details>` Toggles on `.aln` Examples:** Whenever adding or updating real `.aln` code examples in `README.md` or canonical `docs/*.md` guides, include a collapsible `<details><summary>View in Alien-H (<code>.al</code>)</summary>` block right below the `.aln` code fence, generated and round-trip verified via `build/alien-surface from-aln --verify` (skipping S-expression data/DSL fragments that fall back to `sexp("...")`).
+- **Default Alien-H (`.alh`) `<details>` Toggles on `.aln` Examples:** Whenever adding or updating real `.aln` code examples in `README.md` or canonical `docs/*.md` guides, include a collapsible `<details><summary>View in Alien-H (<code>.alh</code>)</summary>` block right below the `.aln` code fence, generated and round-trip verified via `build/alien-surface from-aln --verify` (skipping S-expression data/DSL fragments that fall back to `sexp("...")`).
 
 ## 2. `README.md` Single-Owner, Style & Same-Commit Sync Rules
 

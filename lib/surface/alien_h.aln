@@ -1,5 +1,5 @@
 ;;; lib/surface/alien_h.aln -- Pure (--caps none) Alien-H string-in/string-out API (native + Wasm32)
-;;; Single-import facade for bidirectional Alien-H (.al) <-> canonical Alien (.aln) transpilation
+;;; Single-import facade for bidirectional Alien-H (.alh) <-> canonical Alien (.aln) transpilation
 ;;; and ALMAP1 source-mapped diagnostic remapping with zero I/O or FFI dependencies.
 
 (module surface.alien_h
@@ -10,14 +10,14 @@
   (import surface.print :as spr)
   (import surface.smap :as sm)
 
-  ;; Transpiles Alien-H (.al) source string into canonical .aln, returning #(ok aln) or #(err msg).
+  ;; Transpiles Alien-H (.alh) source string into canonical .aln, returning #(ok aln) or #(err msg).
   (def to-aln ((src str)) -> (vec any)
     (let ((pr (sp/parse-al src)))
       (if (eq (at pr 0) 'ok)
         (vec 'ok (em/emit-doc-str (at pr 1)))
         pr)))
 
-  ;; Transpiles Alien-H (.al) source into canonical .aln + serialized ALMAP1 string, returning #(ok #(aln map)) or #(err msg).
+  ;; Transpiles Alien-H (.alh) source into canonical .aln + serialized ALMAP1 string, returning #(ok #(aln map)) or #(err msg).
   (def to-aln-with-map ((src str) (src-path str) (gen-path str)) -> (vec any)
     (let ((tr (sp/transpile-al src src-path gen-path)))
       (if (eq (at tr 0) 'ok)
@@ -25,7 +25,7 @@
           (vec 'ok (vec (at pair 0) (sm/serialize-map (at pair 1)))))
         tr)))
 
-  ;; Pretty-prints canonical Alien (.aln) source into Alien-H (.al), returning #(ok al) or #(err msg).
+  ;; Pretty-prints canonical Alien (.aln) source into Alien-H (.alh), returning #(ok al) or #(err msg).
   (def from-aln ((src str)) -> (vec any)
     (spr/from-aln src))
 

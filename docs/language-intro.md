@@ -186,7 +186,7 @@ Contracts are checked statically by the [native verifier](verification-and-secur
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 enum option<a> { none(), some(val: a) }
@@ -251,7 +251,7 @@ theorem unwrap_positive_spec (__xal_var_opt : OptionVal Int) (__xal_var_fallback
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 pub fn `debit-safe`(balance: i64 where balance >= 0, spend: i64 where spend >= 0) -> (i64 where result >= 0 && result <= balance) { if spend > balance { 0 } else { balance - spend } } // dropping the `if` fails --verify / --verify-native
@@ -292,7 +292,7 @@ Pair them with pure [`Option`](../lib/result.aln#L19)/[`Result`](../lib/result.a
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import result;

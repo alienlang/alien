@@ -1019,7 +1019,7 @@
                    (pass0 (cdr (cdr pr)))
                    (pass (if (has opts "caps") pass0 (append (list "--caps" "none") pass0)))
                    (file-p (get opts "file")))
-              (if (and (stringp file-p) (fx>= (len file-p) 3) (string-eq-at file-p (fx- (len file-p) 3) ".al"))
+              (if (and (stringp file-p) (fx>= (len file-p) 4) (string-eq-at file-p (fx- (len file-p) 4) ".alh"))
                 (progn (print-err "ERROR: --verify-compile requires .aln input; run alien-surface to-aln first") 2)
                 (let* ((out-p (get opts "out"))
                        (out-kind (get opts "out-kind"))

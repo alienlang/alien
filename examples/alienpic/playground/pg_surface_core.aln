@@ -1,6 +1,6 @@
-;;; examples/alienpic/playground/pg_surface_core.aln -- Pure-Alien Alien-H (.al) editor syntax toggle model.
+;;; examples/alienpic/playground/pg_surface_core.aln -- Pure-Alien Alien-H (.alh) editor syntax toggle model.
 ;;; Decides which editor tabs render as Alien-H, rewrites live-compiler errors into the stock form the
-;;; lib/surface ALMAP1 remapper understands, and formats remapped `.al` line:col diagnostics and status lines.
+;;; lib/surface ALMAP1 remapper understands, and formats remapped `.alh` line:col diagnostics and status lines.
 
 (module pg_surface_core
   (export ah-tab-p ah-file ah-stock ah-fmt ah-msg)
@@ -10,11 +10,11 @@
   (import pg_share_codec :as shc)
   (import pg_view_tree :as vt)
 
-  ;; True when tab holds Alien (.aln) program source that can be shown losslessly as Alien-H (.al).
+  ;; True when tab holds Alien (.aln) program source that can be shown losslessly as Alien-H (.alh).
   (def ah-tab-p ((tab str)) -> bool
     (or (equal tab "ui") (equal tab "backend") (equal tab "ml")))
 
-  ;; Display file name of tab with extension ext (".al" or ".aln").
+  ;; Display file name of tab with extension ext (".alh" or ".aln").
   (def ah-file ((tab str) (ext str)) -> str
     (cat (cond ((equal tab "backend") "backend") ((equal tab "ml") "model") (t "alienpic")) ext))
 
@@ -66,11 +66,11 @@
           (sub nt (len prefix) (len nt))
           (note-loc notes prefix (fx+ i 1))))))
 
-  ;; Swap the transpiler's `<playground.al>` source path for tab's display file name.
+  ;; Swap the transpiler's `<playground.alh>` source path for tab's display file name.
   (def- disp-loc ((tab str) (loc str)) -> str
-    (s/replace-all loc "<playground.al>" (ah-file tab ".al")))
+    (s/replace-all loc "<playground.alh>" (ah-file tab ".alh")))
 
-  ;; Format `prefix file.al:L:C: body` from alien_h_map_errors json-diag output (msg unchanged when unmapped).
+  ;; Format `prefix file.alh:L:C: body` from alien_h_map_errors json-diag output (msg unchanged when unmapped).
   (def ah-fmt ((tab str) (msg str) (json str)) -> str
     (let* ((dec (j/decode json))
            (notes (if (and (eq (car dec) 'ok) (mapp (cdr dec))) (j/jget-vec (cdr dec) "notes" (vec)) (vec)))
@@ -83,10 +83,10 @@
         (cat (err-prefix tab) (disp-loc tab loc) ": " body
              (if (or (equal use "") (equal decl "")) "" (cat " (fn declared at " (disp-loc tab decl) ")"))))))
 
-  ;; Status line for a failed .al -> .aln transpile (the editor buffer is always kept).
+  ;; Status line for a failed .alh -> .aln transpile (the editor buffer is always kept).
   (def- syntax-msg ((tab str) (err0 str)) -> str
     (let ((err (s/trim err0)))
-      (cat "Alien-H syntax error: " (ah-file tab ".al")
+      (cat "Alien-H syntax error: " (ah-file tab ".alh")
            (if (and (fx> (len err) 0) (sk/digit-p (byte err 0))) ":" ": ") err
            " (editor buffer kept; last valid S-expr unchanged)")))
 
@@ -95,9 +95,9 @@
     (cond
       ((not (equal syn "al")) (cat "Editor syntax: S-expr (.aln) for " (ah-file tab ".aln")))
       ((ah-tab-p tab)
-       (cat "Editor syntax: Alien-H (.al) view of " (ah-file tab ".aln")
+       (cat "Editor syntax: Alien-H (.alh) view of " (ah-file tab ".aln")
             " (lossless Pure-Alien Wasm32 transpiler; Run & Share stay canonical .aln)"))
-      (t "Editor syntax: Alien-H (.al) for Alien tabs (AlienQL tabs stay S-expr)")))
+      (t "Editor syntax: Alien-H (.alh) for Alien tabs (AlienQL tabs stay S-expr)")))
 
   ;; Little-endian u32 as 4 bytes.
   (def- u32le ((v i64)) -> str
@@ -127,7 +127,7 @@
         ((equal kind "tab") (put base "al" (j/json-bool (ah-tab-p tab))))
         ((equal kind "toggle")
          (let ((syn (j/jget-str req "syn" "aln")))
-           (put base "kids" (vec (syn-btn "aln" "S-expr (.aln)" syn) (syn-btn "al" "Alien-H (.al)" syn)))))
+           (put base "kids" (vec (syn-btn "aln" "S-expr (.aln)" syn) (syn-btn "al" "Alien-H (.alh)" syn)))))
         ((equal kind "stock") (ah-stock tab msg))
         ((equal kind "pack")
          (put base "b64u" (pack-map-errors (j/jget-str req "map" "") (j/jget-str req "gen" "") (j/jget-str req "src" "")
@@ -135,10 +135,10 @@
         ((equal kind "fmt") (put base "text" (ah-fmt tab msg (j/jget-str req "json" ""))))
         ((equal kind "syntax") (put base "text" (syntax-msg tab err)))
         ((equal kind "from_fail")
-         (put base "text" (cat "Cannot show " (ah-file tab ".aln") " as Alien-H (.al): " (s/trim err)
+         (put base "text" (cat "Cannot show " (ah-file tab ".aln") " as Alien-H (.alh): " (s/trim err)
                                "; kept S-expr (.aln) buffer")))
         ((equal kind "ok") (put base "text" (ok-msg tab (j/jget-str req "syn" "aln"))))
         ((equal kind "load_fail")
          (put base "text" (cat "Alien-H transpiler (alien_h_surface.wasm) failed to load: " (s/trim err)
-                               "; staying in S-expr (.aln), click Alien-H (.al) to retry")))
+                               "; staying in S-expr (.aln), click Alien-H (.alh) to retry")))
         (t (sk/err-map (cat "Unknown ah_msg kind: " kind)))))))

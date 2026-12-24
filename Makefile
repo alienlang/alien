@@ -741,7 +741,7 @@ build/alien-tv: $(TV_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
 	@$(call cached-tool,alien-tv,$(TV_CLI_SRCS) build/alien Makefile,\
 		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --no-macro-cache --lib-dir lib --compiler "$(COMPILER)" --file "$<" --bin "$$staging/tool")
 
-# Native compiled Alien Surface Syntax (.al <-> .aln) transpiler CLI.
+# Native compiled Alien Surface Syntax (.alh <-> .aln) transpiler CLI.
 SURFACE_SRCS := tools/xa_surface.aln $(filter-out lib/surface/alien_h.aln,$(RENDER_SURFACE_MODULES)) \
 	lib/str.aln lib/sh.aln lib/fs_safe.aln lib/path.aln lib/result.aln lib/crypto_hash.aln
 build/alien-surface: $(SURFACE_SRCS) build/alien $(compiler-prereq) Makefile | build
@@ -2286,7 +2286,7 @@ test-mvc: build/alien-compiler build/alien build/alien-run build/alien-link buil
 test-mvc-fast: build/alien-compiler build/alien build/alien-run build/alien-link build/alien-mvc
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/mvc/run_mvc_tests.aln --fast --jobs $(MVC_TEST_JOBS) $(MVC_TEST_ARGS)
 
-# Run Alien Surface Syntax (.al <-> .aln) tests (One-Reader oracle, grammar, corpus round-trip, E2E CLI & ALMAP1).
+# Run Alien Surface Syntax (.alh <-> .aln) tests (One-Reader oracle, grammar, corpus round-trip, E2E CLI & ALMAP1).
 test-surface: build/alien-compiler build/alien build/alien-run build/alien-tv build/alien-surface
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/surface/run_surface_tests.aln
 

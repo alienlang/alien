@@ -299,7 +299,7 @@
     (make-OpSpec "render" "review" "Render .aln into alien-h, ts, js, py, rust, go, cpp, kotlin, swift, erlang, or compact."
       "{\"lang\":\"str\",\"file_path\":\"str?\",\"code\":\"str?\",\"timeout\":\"int=90\"}"
       "alien --render <lang>" "alien")
-    (make-OpSpec "fmt" "review" "Check canonical formatting or format in place via alien-fmt."
+    (make-OpSpec "fmt" "review" "Check canonical formatting or format .aln files in place via alien-fmt."
       "{\"file_path\":\"str\",\"in_place\":\"bool=false\",\"timeout\":\"int=90\"}"
       "alien-fmt --check|-i -- <file>" "alien-fmt")
     (make-OpSpec "mutate" "verify" "Run Lean mutation testing in trusted local mode (opt-in ALIEN_MCP_ALLOW_RUN=1; Lean & transitive imports run with local user perms)."
@@ -665,7 +665,7 @@
                   ((= (fxand (nth 2 (at st-r 1)) 61440) 16384) (cons t cand))
                   (t (cons nil "daemon_dir exists and is not a directory")))))))))))
 
-;; Validates fmt --in-place targets: existing regular .aln/.al file outside .git/.githooks/.github/build.
+;; Only rewrite regular .aln files: the S-expression formatter can change string data in Alien-H (.alh).
 (def- check-fmt-inplace-allowed ((env Env) (raw-p str) (cand str)) -> (? str) (!fs-ro !exec !try)
   (let* ((rc (resolve-candidate env raw-p))
          (lex (if (car rc) (cdr rc) raw-p))
@@ -677,8 +677,8 @@
            (and (> (len repo) 0)
                 (or (under-protected-dir-p lex repo vcs-dirs) (under-protected-dir-p cand repo vcs-dirs))))
        "fmt in_place refuses VCS or build paths")
-      ((and (not (s/ends-with lc ".aln")) (not (s/ends-with lc ".al")))
-       "fmt in_place requires a .aln or .al source file")
+      ((not (s/ends-with lc ".aln"))
+       "fmt in_place requires a canonical .aln source file")
       (t
        (let ((st-r (xa-try (lambda () (sys-lstat cand)))))
          (cond

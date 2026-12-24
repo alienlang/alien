@@ -1,5 +1,5 @@
-;;; lib/surface/parse_expr.aln -- Pure Pratt 11-level expression, control-flow, and block parser (.al -> PNode)
-;;; Part of the Alien surface syntax (.al) pure transpiler library (--caps none).
+;;; lib/surface/parse_expr.aln -- Pure Pratt 11-level expression, control-flow, and block parser (.alh -> PNode)
+;;; Part of the Alien surface syntax (.alh) pure transpiler library (--caps none).
 
 (module surface.parse_expr
   (export

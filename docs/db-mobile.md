@@ -352,7 +352,7 @@ Inside Alien programs, import [`db_mobile.search`](../lib/db_mobile/search.aln),
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import db_mobile.search as srch;

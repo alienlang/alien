@@ -92,7 +92,7 @@ Suppose an engineer or AI agent maintains a billing helper whose contract guaran
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 /// Contract (spec): balance >= 0 and spend >= 0 implies 0 <= result <= balance
@@ -113,7 +113,7 @@ Now suppose an agent simplifies or refactors the body and accidentally drops the
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 /// Same contract on the signature, buggy body:

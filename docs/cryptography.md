@@ -188,7 +188,7 @@ Most real-world AEAD and signature compromises are API misuse rather than broken
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import crypto_safe as cs;
@@ -237,7 +237,7 @@ pub fn main() -> str {
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import crypto_safe as cs;

@@ -196,7 +196,7 @@ Save as `builder.aln`:
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import web.html as html;
@@ -422,7 +422,7 @@ Start from `h3-default-cfg` (loopback host, ephemeral port, fresh Ed25519 identi
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import result as res;
@@ -567,7 +567,7 @@ Save as `batteries.aln` to try the three modules together:
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import result as res;
@@ -764,7 +764,7 @@ The module imports the ACR WebSocket wire helpers, so compile programs that use 
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import result as res;
@@ -829,7 +829,7 @@ Use [`web.live`](../lib/web/live.aln) to validate events and serialize revisione
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import result as res;
@@ -931,7 +931,7 @@ Save as `snapshot.aln` to see an in-process read at a previous commit. This exam
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import web.data as data;
@@ -999,7 +999,7 @@ Three strictly opt-in production batteries provide compression, bounded caching,
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import result as res;

@@ -1,5 +1,5 @@
 ;;; lib/surface/print_helpers.aln -- Pure identifier, literal, comment, type, effect, pattern, and datum printers
-;;; Part of the Alien surface syntax (.al) pure bidirectional transpiler library (--caps none).
+;;; Part of the Alien surface syntax (.alh) pure bidirectional transpiler library (--caps none).
 
 (module surface.print_helpers
   (export
@@ -185,7 +185,7 @@
       ((ident-cont-p (byte s i)) (ident-rest-p s (fx+ i 1) n))
       (t nil)))
 
-  ;; Returns t iff s is a plain non-keyword .al identifier matching [A-Za-z_][A-Za-z0-9_]*.
+  ;; Returns t iff s is a plain non-keyword .alh identifier matching [A-Za-z_][A-Za-z0-9_]*.
   (def is-plain-ident-p ((s str)) -> bool
     (let ((n (len s)))
       (and (fx> n 0)
@@ -219,7 +219,7 @@
   (def print-ident-no-qual ((name str)) -> str
     (if (is-plain-ident-p name) name (encode-backtick name)))
 
-  ;; Checks whether s[i..n) is one or more non-empty '.'-separated plain .al identifiers.
+  ;; Checks whether s[i..n) is one or more non-empty '.'-separated plain .alh identifiers.
   (def- dotted-plain-mod-loop ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       nil
@@ -230,7 +230,7 @@
                (is-plain-ident-p (sub s i dot))
                (dotted-plain-mod-loop s (fx+ dot 1) n))))))
 
-  ;; Returns t iff s is one or more non-empty '.'-separated plain .al identifiers (no leading/trailing/double dots).
+  ;; Returns t iff s is one or more non-empty '.'-separated plain .alh identifiers (no leading/trailing/double dots).
   (def- is-dotted-plain-mod-p ((s str)) -> bool
     (let ((n (len s)))
       (and (fx> n 0) (dotted-plain-mod-loop s 0 n))))
@@ -272,7 +272,7 @@
 
   ;; ---- Comment & trivia printers ----
 
-  ;; Maps a surface.sexpr comment kind to its bijective .al prefix.
+  ;; Maps a surface.sexpr comment kind to its bijective .alh prefix.
   (def- al-comment-prefix ((kind sym) (is-def-lead bool)) -> str
     (cond
       ((eq kind 'c4) "//!;")
@@ -341,7 +341,7 @@
       (let ((cc (char-code-at s i)))
         (if (and (fx>= cc 48) (fx<= cc 57)) (scan-digs s (fx+ i 1) n) i))))
 
-  ;; Returns t iff raw is a valid .al float literal (optional '-', digits, '.' or 'e'/'E'; rejects '+1.25' and '.5').
+  ;; Returns t iff raw is a valid .alh float literal (optional '-', digits, '.' or 'e'/'E'; rejects '+1.25' and '.5').
   (def is-valid-al-float-p ((raw str)) -> bool
     (let ((n (len raw)))
       (if (fx= n 0)

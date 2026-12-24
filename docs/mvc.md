@@ -278,7 +278,7 @@ System table IDs `1..9` are reserved (`1` `_mvc_migrations`, `2` `_mvc_seq`, `3`
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 /// Render a CSRF-bound form with inline Changeset validation errors (safe for 200 and 422 re-renders).

@@ -61,7 +61,7 @@
 ;; Normalizes a language token or alias to its canonical directory name, or nil if unsupported.
 (def rs-lang-canon (tok)
   (cond
-    ((or (equal tok "alien-h") (equal tok "alien_h") (equal tok "al")) "alien-h")
+    ((or (equal tok "alien-h") (equal tok "alien_h") (equal tok "alh") (equal tok "al")) "alien-h")
     ((or (equal tok "py") (equal tok "python")) "py")
     ((or (equal tok "js") (equal tok "javascript")) "js")
     ((or (equal tok "ts") (equal tok "typescript")) "ts")
@@ -79,7 +79,7 @@
 
 ;; Maps a canonical language name to its rendered output file extension without leading dot.
 (def rs-lang-ext (lang)
-  (map-get-or (map "alien-h" "al" "py" "py" "js" "js" "ts" "ts" "rust" "rs" "go" "go" "erlang" "erl" "cpp" "cpp" "swift" "swift" "kotlin" "kt") lang nil))
+  (map-get-or (map "alien-h" "alh" "py" "py" "js" "js" "ts" "ts" "rust" "rs" "go" "go" "erlang" "erl" "cpp" "cpp" "swift" "swift" "kotlin" "kt") lang nil))
 
 ;; Tests whether an ASCII byte code is a valid --langs delimiter (space, comma, or tab).
 (def rs-lang-sep-p (b)

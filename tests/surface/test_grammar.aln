@@ -8,9 +8,9 @@
 (def- chk ((ok bool) (label str) (fails i64)) -> i64 !io
   (if ok fails (progn (print-err (cat "[FAIL] test_grammar: " label)) (fx+ fails 1))))
 
-;; Transpile `.al` string `src` via `sp/transpile-al` and verify `build/alien --check-only` succeeds.
+;; Transpile `.alh` string `src` via `sp/transpile-al` and verify `build/alien --check-only` succeeds.
 (def- check-al-ok ((td str) (name str) (src str) (extra (list str)) (fails i64)) -> i64 (!io !fs !exec !try)
-  (let* ((al-p (sh/path-join td (cat name ".al")))
+  (let* ((al-p (sh/path-join td (cat name ".alh")))
          (aln-p (sh/path-join td (cat name ".aln")))
          (tr (sp/transpile-al src al-p aln-p)))
     (if (not (eq (at tr 0) 'ok))
@@ -28,9 +28,9 @@
       (if (fx>= nl 0) (s/trim (sub out (fx+ nl 1) (len out))) (s/trim out)))
     (s/trim out)))
 
-;; Transpile `.al` string `src`, run via `build/alien --run main`, and assert BOTH exit code 0 AND exact printed output.
+;; Transpile `.alh` string `src`, run via `build/alien --run main`, and assert BOTH exit code 0 AND exact printed output.
 (def- run-al-expect ((td str) (name str) (src str) (extra (list str)) (want str) (fails i64)) -> i64 (!io !fs !exec !try)
-  (let* ((al-p (sh/path-join td (cat name ".al")))
+  (let* ((al-p (sh/path-join td (cat name ".alh")))
          (aln-p (sh/path-join td (cat name ".aln")))
          (tr (sp/transpile-al src al-p aln-p)))
     (if (not (eq (at tr 0) 'ok))
@@ -44,16 +44,16 @@
                (cat name " expected rc=0 & '" want "', got rc=" (str (at r 0)) " out='" got "' err='" (at r 2) "'")
                fails))))))
 
-;; Assert that transpiling invalid `.al` source `src` fails closed with `(vec 'err msg)` containing `want`.
+;; Assert that transpiling invalid `.alh` source `src` fails closed with `(vec 'err msg)` containing `want`.
 (def- reject-al-msg ((name str) (src str) (want str) (fails i64)) -> i64 !io
-  (let ((tr (sp/transpile-al src (cat name ".al") (cat name ".aln"))))
+  (let ((tr (sp/transpile-al src (cat name ".alh") (cat name ".aln"))))
     (chk (and (eq (at tr 0) 'err) (stringp (at tr 1)) (s/contains (at tr 1) want))
          (cat name " expected error containing '" want "', got " (str (at tr 0)) " '" (str (at tr 1)) "'")
          fails)))
 
-;; Assert that transpiling invalid `.al` source `src` fails closed with `(vec 'err <non-empty-msg>)`.
+;; Assert that transpiling invalid `.alh` source `src` fails closed with `(vec 'err <non-empty-msg>)`.
 (def- reject-al ((name str) (src str) (fails i64)) -> i64 !io
-  (let ((tr (sp/transpile-al src (cat name ".al") (cat name ".aln"))))
+  (let ((tr (sp/transpile-al src (cat name ".alh") (cat name ".aln"))))
     (chk (and (eq (at tr 0) 'err) (stringp (at tr 1)) (fx> (len (s/trim (at tr 1))) 0))
          (cat name " must be rejected by sp/transpile-al with non-empty diagnostic") fails)))
 
@@ -198,7 +198,7 @@
          (f8 (reject-al "reject_hex_over_4096" huge-hex f7)))
     f8))
 
-;; Build a `.al` loop program with `n` captured i64 parameters to test the 64-capture cap.
+;; Build a `.alh` loop program with `n` captured i64 parameters to test the 64-capture cap.
 (def- build-cap-loop ((i i64) (n i64) (ps (list str)) (bs (list str))) -> str
   (if (fx>= i n)
     (cat "pub fn main(" (string-join (reverse ps) ", ") ") -> i64 {\n"
@@ -216,7 +216,7 @@
                 "  }\n"
                 "}\n"
                 "pub fn main() -> i64 { sum_to(100000) }\n"))
-         (al-p (sh/path-join td "loop_100k.al"))
+         (al-p (sh/path-join td "loop_100k.alh"))
          (aln-p (sh/path-join td "loop_100k.aln"))
          (tr (sp/transpile-al sum-prog al-p aln-p))
          (f1 (chk (eq (at tr 0) 'ok) "loop_100k transpile ok" fails))
@@ -264,7 +264,7 @@
           (progn (print "[SKIP] surface-ffi-llabs: C linker/libc preflight failed") fails)
           (let* ((src (cat "extern \"C\" \"llabs\" fn `c-llabs`(x: i64) -> i64;\n"
                            "pub fn main() -> i64 (!io !ffi) { print(`c-llabs`(-5000000000)); 0 }\n"))
-                 (al-p (sh/path-join td "ffi_llabs.al"))
+                 (al-p (sh/path-join td "ffi_llabs.alh"))
                  (aln-p (sh/path-join td "ffi_llabs.aln"))
                  (exe-p (sh/path-join td "ffi_llabs"))
                  (tr (sp/transpile-al src al-p aln-p)))
@@ -299,12 +299,12 @@
 
 ;; Verify all nesting depth-cap and Big-O stress probes under strict timeout 15s + ulimit -v 524288 child caps.
 (def- test-stress-and-depth-capped ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
-  (let* ((deep-p (sh/path-join td "deep600.al"))
-         (dag-p (sh/path-join td "dag26.al"))
-         (ch400-p (sh/path-join td "ch400.al"))
-         (ch600-p (sh/path-join td "ch600.al"))
-         (do600-p (sh/path-join td "do600.al"))
-         (el600-p (sh/path-join td "el600.al"))
+  (let* ((deep-p (sh/path-join td "deep600.alh"))
+         (dag-p (sh/path-join td "dag26.alh"))
+         (ch400-p (sh/path-join td "ch400.alh"))
+         (ch600-p (sh/path-join td "ch600.alh"))
+         (do600-p (sh/path-join td "do600.alh"))
+         (el600-p (sh/path-join td "el600.alh"))
          (_w1 (write-file deep-p (cat "pub fn main() -> i64 { " (s/repeat "(" 600) "1" (s/repeat ")" 600) " }\n")))
          (_w2 (write-file dag-p (build-alias-dag 1 26 (list "type A0 = i64;"))))
          (_w3 (write-file ch400-p (build-plus-chain 400)))
@@ -357,11 +357,11 @@
                 "fn return_val(x: i64) -> i64 { x }\n"
                 "pub fn main() -> i64 { let v = 1; BASE + return_val(get(#{ :a:v }, :a)) + `sx-one`() }\n"))
          (f8 (run-al-expect td "tight_map_ret_const" misc-src nil "42" f7))
-         (wtr (sp/transpile-al "fn f<c>(x: c) -> i64 where Elem<c> == i64 { 0 }\n" "w.al" "w.aln"))
+         (wtr (sp/transpile-al "fn f<c>(x: c) -> i64 where Elem<c> == i64 { 0 }\n" "w.alh" "w.aln"))
          (f9 (chk (and (eq (at wtr 0) 'ok) (s/contains (at (at wtr 1) 0) "(= (elem c) i64)"))
                   "where Elem<c> == i64 lowers to (= (elem c) i64)" f8))
          ;; 5. Control-byte string literal `"a\x01b"` decodes to exact byte 1 via stock parse-lisp!
-         (str-tr (sp/transpile-al "pub fn main() -> i64 { byte(\"a\\x01b\", 1) }\n" "s.al" "s.aln"))
+         (str-tr (sp/transpile-al "pub fn main() -> i64 { byte(\"a\\x01b\", 1) }\n" "s.alh" "s.aln"))
          (f10 (chk (eq (at str-tr 0) 'ok) "control-byte string transpiles ok" f9))
          (f11 (run-al-expect td "ctrl_byte_str" "pub fn main() -> i64 { byte(\"a\\x01b\", 1) }\n" nil "1" f10))
          ;; 6. R2->R3 regressions: bar-quoted shadowed capture, quote call reject, accessor freshness, prescan, unique generic args, par_let pure worker, const tuple, a::b capture, loop sexp/refinement reject!
@@ -388,14 +388,14 @@
                 "import m as m;\n"
                 "pub fn main() -> i64 { m::BASE }\n"))
          (f15 (run-al-expect td "prescan_record_map_export" presc-src (list "--strict-types") "42" f14))
-         (u-tr (sp/transpile-al "fn f(xs: list<!vec<i64>>, m: map<str, !vec<i64>>) -> i64 { len(xs) }\n" "u.al" "u.aln"))
+         (u-tr (sp/transpile-al "fn f(xs: list<!vec<i64>>, m: map<str, !vec<i64>>) -> i64 { len(xs) }\n" "u.alh" "u.aln"))
          (f16 (chk (eq (at u-tr 0) 'ok) "list<!vec<i64>> and map<str, !vec<i64>> parse cleanly" f15))
          (f17 (reject-al-msg "loop_ret_sexp" "pub fn main() -> i64 { loop go(i: i64 = 0) -> sexp(\"i64\") { i } }\n" "sexp" f16))
          (f18 (reject-al-msg "loop_local_refine" "fn f(x: i64) -> i64 { loop go(i: i64 = 0) -> i64 { let y: (i64 as v where v > x) = 1; y } }\n" "refinement" f17))
          (f19 (reject-al-msg "local_tuple_const" "pub fn main() -> i64 { const (a, b) = 1; 0 }\n" "tuple" f18))
          (ab-src "fn f(`a/b`: i64) -> i64 { loop go(i: i64 = 0) -> i64 { if i == 0 { a::b } else { go(0) } } }\npub fn main() -> i64 { f(42) }\n")
          (f20 (run-al-expect td "qual_lexical_cap" ab-src (list "--strict-types") "42" f19))
-         (pl-tr (sp/transpile-al "pub fn main() -> i64 !io { par_let { a = loop g(i: i64 = 0) -> i64 { i } } { a } }\n" "pl.al" "pl.aln")))
+         (pl-tr (sp/transpile-al "pub fn main() -> i64 !io { par_let { a = loop g(i: i64 = 0) -> i64 { i } } { a } }\n" "pl.alh" "pl.aln")))
     (chk (and (eq (at pl-tr 0) 'ok)
               (s/contains (at (at pl-tr 1) 0) "(def- __al_loop_main_g_0 ((i i64)) -> i64")
               (not (s/contains (at (at pl-tr 1) 0) "(def- __al_loop_main_g_0 ((i i64)) -> i64 !io")))
@@ -434,7 +434,7 @@
          (f3 (run-al-expect td "r3_h2_cond_quote" cqt-src (list "--strict-types") "42" f2))
          (h3-tr (sp/transpile-al
                   (cat "fn f() -> i64 { loop go(i: i64 = 0) -> i64 { if i == 0 { 42 } else { go(i - 1) } } }\n"
-                       "pub fn main() -> i64 { __al_loop_f_go_0(0) }\n") "h3.al" "h3.aln"))
+                       "pub fn main() -> i64 { __al_loop_f_go_0(0) }\n") "h3.alh" "h3.aln"))
          (f4 (chk (and (eq (at h3-tr 0) 'ok) (s/contains (at (at h3-tr 1) 0) "__al_loop_f_go_1"))
                   "R3 H3: authored __al_loop_f_go_0 ref in main forces fresh __al_loop_f_go_1" f3))
          (h4-src
@@ -459,7 +459,7 @@
          (f10 (reject-al-msg "r3_l1_redef_num" "type num = !vec<i64>;\npub fn f(c: num) -> i64 { loop go(i: i64 = 0) -> i64 { len(c) } }\n" "non-affine" f9))
          (f11 (reject-al-msg "r3_l2_const_pipe" "const C: i64 = 42;\npub fn main() -> i64 { 1 |> C }\n" "constant 'C'" f10))
          (f12 (reject-al-msg "r3_l2_const_paren" "const C: i64 = 42;\npub fn main() -> i64 { (C)() }\n" "constant 'C'" f11))
-         (fut-tr (sp/transpile-al "pub fn f(n: i64) -> any !io { force(future(loop go(i: i64 = 0) -> i64 { i })) }\n" "fu.al" "fu.aln"))
+         (fut-tr (sp/transpile-al "pub fn f(n: i64) -> any !io { force(future(loop go(i: i64 = 0) -> i64 { i })) }\n" "fu.alh" "fu.aln"))
          (f13 (chk (and (eq (at fut-tr 0) 'ok) (not (s/contains (at (at fut-tr 1) 0) "__al_loop_f_go_0 ((i i64)) -> i64 !io")))
                    "R3 M3: future(...) worker loop defaults to pure effects" f12))
          (c-tr (sp/transpile-al
@@ -467,13 +467,13 @@
                       "  let x = n; // c2\n"
                       "  if x > 0 { /* c3 */ x /* c4 */ } else { 0 }\n"
                       "} // @opt-hot\n"
-                      "fn z(/* ep */) -> i64 { g(/* ea */); 0 }\n") "cm.al" "cm.aln"))
+                      "fn z(/* ep */) -> i64 { g(/* ea */); 0 }\n") "cm.alh" "cm.aln"))
          (ct (if (eq (at c-tr 0) 'ok) (at (at c-tr 1) 0) ""))
          (f14 (chk (and (s/contains ct "c1") (s/contains ct "c2") (s/contains ct "c3") (s/contains ct "c4")
                         (s/contains ct "ep") (s/contains ct "ea")
                         (fx= (string-find ct "@opt-hot" (fx+ (string-find ct "@opt-hot" 0) 1)) -1))
                    "R3 M-B/L1: delimiter/empty/singleton comments preserved & post-} @opt-hot not duplicated" f13))
-         (comp-p (sh/path-join td "comp600.al"))
+         (comp-p (sh/path-join td "comp600.alh"))
          (_wc (write-file comp-p (cat "fn g(x: i64) -> i64 { x }\npub fn f(x: i64) -> i64 { (x" (s/repeat " + x" 299) ")" (s/repeat " |> g" 300) " }\n")))
          (rc600 (run-surface-capped (list "to-aln" comp-p))))
     (chk (and (not (fx= (at rc600 0) 0)) (s/contains (cat (at rc600 1) (at rc600 2)) "512"))
@@ -493,7 +493,7 @@
          (f2 (run-al-expect td "r4_gpt_h1_pat_sem" gh1-src nil "427" f1))
          (gh2-tr (sp/transpile-al
                    (cat "fn f() -> i64 { loop go(i: i64 = 0) -> i64 { if i == 0 { 42 } else { go(i - 1) } } }\n"
-                        "pub fn main() -> i64 { sexp(\"(funcall `,__al_loop_f_go_0 0)\") }\n") "gh2.al" "gh2.aln"))
+                        "pub fn main() -> i64 { sexp(\"(funcall `,__al_loop_f_go_0 0)\") }\n") "gh2.alh" "gh2.aln"))
          (f3 (chk (and (eq (at gh2-tr 0) 'ok) (s/contains (at (at gh2-tr 1) 0) "__al_loop_f_go_1"))
                   "R4 H2/M1: One-Reader sexp symbol reservation handles `,__al_loop_f_go_0" f2))
          (nm2-src
@@ -516,7 +516,7 @@
                 "module m1 { export { MY_VAL }; const MY_VAL: i64 = 42; }\nmodule m2 { import m1 { MY_VAL }; pub fn f() -> i64 { let my_val = 1; MY_VAL } }\n"
                 "case-folding collision" f10))
          (f12 (reject-al-msg "r4_opus_l1_lex_lc" "pub fn main() -> str { \"\\q\" }\n" "1:" f11))
-         (raw-p (sh/path-join td "raw_depth_530.al"))
+         (raw-p (sh/path-join td "raw_depth_530.alh"))
          (_wr (write-file raw-p (cat "fn g(x: any) -> any { x }\npub fn main() -> any { sexp(\""
                                      (s/repeat "(not " 510) "nil" (s/repeat ")" 510) "\")" (s/repeat " |> g" 20) " }\n")))
          (r-raw (run-surface-capped (list "to-aln" raw-p))))
@@ -557,7 +557,7 @@
          (f7 (reject-al-msg "r6_bs_eof_open_quote" "const X: str = \"abc\\" "1:16:" f6))
          (op-tr (sp/transpile-al
                   "fn sum_to(n: /* cap_cmt */ i64) -> i64 { loop go(i: i64 = 1, acc: i64 = 0) -> i64 { if i > n { acc } else { go(i + 1, acc + i) } } }\n"
-                  "op_l1.al" "op_l1.aln"))
+                  "op_l1.alh" "op_l1.aln"))
          (op-out (if (eq (at op-tr 0) 'ok) (at (at op-tr 1) 0) "")))
     (chk (and (eq (at op-tr 0) 'ok) (s/contains op-out "cap_cmt")
               (fx= (string-find op-out "cap_cmt" (fx+ (string-find op-out "cap_cmt" 0) 1)) -1))
@@ -584,7 +584,7 @@
                       "pub fn main() -> i64 {\n"
                       (build-rep-stmts 0 64 "  let _x" ": i64 = probe;\n" nil)
                       "  probe\n}\n"))
-         (rr-tr (sp/transpile-al rr-src "r7_rr.al" "r7_rr.aln"))
+         (rr-tr (sp/transpile-al rr-src "r7_rr.alh" "r7_rr.aln"))
          ;; 2. Disjoint-set multi-scope: N modules export shared_0..k, N modules export u_i, N consumers import g2_* & read shared_0..k
          (g1-exp (cat "export { " (build-rep-stmts 0 16 "shared_" ", " nil) "shared_16 }; "
                       (build-rep-stmts 0 17 "const shared_" ": i64 = 1; " nil)))
@@ -596,7 +596,7 @@
                       (build-rep-stmts 0 16 "module g2_" " { export { u_0 }; const u_0: i64 = 9; }\n" nil)
                       (build-wild-mods 0 16 "c_" c-body nil)
                       "pub fn main() -> i64 { 0 }\n"))
-         (ds-tr (sp/transpile-al ds-src "r7_ds.al" "r7_ds.aln")))
+         (ds-tr (sp/transpile-al ds-src "r7_ds.alh" "r7_ds.aln")))
     (chk (and (eq (at rr-tr 0) 'ok) (s/contains (at (at rr-tr 1) 0) "(probe)")
               (eq (at ds-tr 0) 'ok) (not (s/contains (at (at ds-tr 1) 0) "(shared_0)")))
          "R7 M1: wildcard prescan handles repeated-read and disjoint-set multi-scope cleanly in O(min(wexp, ref-cost))" fails)))

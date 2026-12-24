@@ -1675,10 +1675,10 @@
          (let ((prev (map-get-or opts key nil)))
            (xac-parse-args-loop (cdr rest) (put opts key (cons val prev)))))))))
 
-;; Validate a --render target language alias (alien-h/al, py, js, ts, rust, go, erl, cpp, swift, kotlin, compact).
+;; Validate a --render target language alias (alien-h/alh/al, py, js, ts, rust, go, erl, cpp, swift, kotlin, compact).
 (def xac-valid-render-lang-p ((raw str)) -> bool
   (let ((low (string-downcase raw)))
-    (or (equal low "alien-h") (equal low "alien_h") (equal low "al")
+    (or (equal low "alien-h") (equal low "alien_h") (equal low "alh") (equal low "al")
         (equal low "py") (equal low "python") (equal low "js") (equal low "javascript")
         (equal low "ts") (equal low "typescript") (equal low "rust") (equal low "rs")
         (equal low "go") (equal low "golang") (equal low "erl") (equal low "erlang")
@@ -1699,7 +1699,7 @@
 (def xac-normalize-git-diff-lang ((raw str)) -> any
   (let ((low (string-downcase raw)))
     (cond
-      ((or (equal low "alien-h") (equal low "alien_h") (equal low "al")) "alien-h")
+      ((or (equal low "alien-h") (equal low "alien_h") (equal low "alh") (equal low "al")) "alien-h")
       ((or (equal low "py") (equal low "python")) "py")
       ((or (equal low "js") (equal low "javascript")) "js")
       ((or (equal low "ts") (equal low "typescript")) "ts")

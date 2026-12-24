@@ -917,11 +917,11 @@
         (t opts)))
     opts))
 
-;; True when path p is a string ending in ".al" (zero heap allocations).
-(def- xac-has-al-ext-p ((p any)) -> bool
-  (and (stringp p) (fx>= (len p) 3) (string-eq-at p (fx- (len p) 3) ".al")))
+;; True when path p is a string ending in ".alh" (zero heap allocations).
+(def- xac-has-alh-ext-p ((p any)) -> bool
+  (and (stringp p) (fx>= (len p) 4) (string-eq-at p (fx- (len p) 4) ".alh")))
 
-;; Strict v1 allowlist of option keys permitted for integrated `.al` CLI dispatch.
+;; Strict v1 allowlist of option keys permitted for integrated `.alh` CLI dispatch.
 (def- xac-surface-allowed-key-p ((k str)) -> bool
   (or (equal k "file") (equal k "check-only") (equal k "run") (equal k "bin") (equal k "out-obj") (equal k "link-exe")
       (equal k "link-shared") (equal k "link-staticlib") (equal k "o0") (equal k "o1-set") (equal k "o2") (equal k "opt-size")
@@ -929,7 +929,7 @@
       (equal k "lib-dir") (equal k "diag-format") (equal k "target") (equal k "target-set") (equal k "caps")
       (equal k "args") (equal k "compiler") (equal k "darwin-tmp-link")))
 
-;; Return the first raw CLI flag not in the v1 `.al` allowlist, or nil when all flags are allowed.
+;; Return the first raw CLI flag not in the v1 `.alh` allowlist, or nil when all flags are allowed.
 (def- xac-surface-check-raw-args ((xs xac-StrList)) -> any
   (if (null xs) nil
     (let ((a (car xs)))
@@ -966,17 +966,17 @@
         1)
       (progn (xac-write-stderr (cat "xa_cli: error: " msg "\n")) 1))))
 
-;; Enforce strict `.al` allowlist, verify sibling `alien-surface` via `/proc/self/exe`, stage, and dispatch.
+;; Enforce strict `.alh` allowlist, verify sibling `alien-surface` via `/proc/self/exe`, stage, and dispatch.
 (def- xac-run-surface-al ((args xac-StrList) (opts0 xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
   (let* ((badf (xac-surface-check-raw-args args))
          (badk (if (null badf) (xac-find-bad-opt-key (map-keys opts0) opts0 xac-surface-allowed-key-p) nil))
          (in-p (get opts0 "file"))
          (pre-err
            (cond
-             ((not (null badf)) (cons "cli" (cat badf " is not supported on .al inputs (run alien-surface to-aln first)")))
-             ((not (null badk)) (cons "cli" (cat (xac-flag-for-key opts0 badk) " is not supported on .al inputs (run alien-surface to-aln first)")))
-             ((not (xac-has-al-ext-p in-p)) (cons "cli" ".al dispatch requires --file <path.al> (run alien-surface to-aln first)"))
-             ((xac-freestanding-target-p opts0) (cons "cli" "freestanding targets are not supported on .al inputs (run alien-surface to-aln first)"))
+             ((not (null badf)) (cons "cli" (cat badf " is not supported on .alh inputs (run alien-surface to-aln first)")))
+             ((not (null badk)) (cons "cli" (cat (xac-flag-for-key opts0 badk) " is not supported on .alh inputs (run alien-surface to-aln first)")))
+             ((not (xac-has-alh-ext-p in-p)) (cons "cli" ".alh dispatch requires --file <path.alh> (run alien-surface to-aln first)"))
+             ((xac-freestanding-target-p opts0) (cons "cli" "freestanding targets are not supported on .alh inputs (run alien-surface to-aln first)"))
              ((and (get opts0 "strict-types") (get opts0 "no-typecheck")) (cons "cli" "--strict-types cannot be combined with --no-typecheck"))
              ((not (null (xac-check-only-conflict-err opts0))) (cons "cli" (xac-check-only-conflict-err opts0)))
              ((not (null (xac-o0-mode-err opts0))) (xac-o0-mode-err opts0))
@@ -987,7 +987,7 @@
       (let* ((rl (xa-try (lambda () (sys-readlink "/proc/self/exe"))))
              (self-exe (if (and (eq (at rl 0) 'ok) (stringp (at rl 1)) (xac-abs-path-p (at rl 1))) (at rl 1) nil)))
         (if (null self-exe)
-          (xac-surface-infra-err opts0 "integrated .al dispatch requires verified /proc/self/exe (Linux); use build/alien-surface to-aln directly on this host" t0)
+          (xac-surface-infra-err opts0 "integrated .alh dispatch requires verified /proc/self/exe (Linux); use build/alien-surface to-aln directly on this host" t0)
           (let* ((sbin (xac-path-join (xac-dirname self-exe) "alien-surface"))
                  (lst (xac-try-lstat sbin)) (exr (xa-try (lambda () (sys-eaccess-x sbin)))))
             (if (not (and (null (xac-path-symlink-hit sbin)) (not (null lst)) (fx= (fxand (nth 2 lst) 61440) 32768) (eq (at exr 0) 'ok) (at exr 1)))
@@ -995,7 +995,7 @@
               (let ((mk (xac-mktemp-dir "xa_surface")))
                 (if (null (car mk))
                   (xac-surface-infra-err opts0 (cdr mk) t0)
-                  (let* ((td (cdr mk)) (saln (xac-path-join td "surface.aln")) (smap (xac-path-join td "surface.al.map"))
+                  (let* ((td (cdr mk)) (saln (xac-path-join td "surface.aln")) (smap (xac-path-join td "surface.alh.map"))
                          (ex (sys-exec (list sbin "to-aln" "--out" saln "--sourcemap" smap "--" in-p) "")))
                     (if (not (fx= (nth 0 ex) 0))
                       (let ((rc (xac-surface-transpile-err opts0 in-p (xac-pick-err-msg (nth 1 ex) (nth 2 ex) "alien-surface to-aln failed") t0)))
@@ -1076,7 +1076,7 @@
           (_args (xac-validate-args (get opts0 "args"))))
          (cond
            ((get opts0 "help") (xac-print-help))
-           ((or (xac-has-al-ext-p (get opts0 "file")) (xac-has-al-ext-p (get opts0 "jit-aln")))
+           ((or (xac-has-alh-ext-p (get opts0 "file")) (xac-has-alh-ext-p (get opts0 "jit-aln")))
             (xac-run-surface-al args opts0 self-dir t0))
            (t
             (let* ((source-output-err (xac-source-output-conflict-err opts0))

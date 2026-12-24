@@ -642,7 +642,7 @@
           (bsearch-first-line rows ql lo (fx- mid 1) mid)
           (bsearch-first-line rows ql (fx+ mid 1) hi ans)))))
 
-  ;; Looks up a consistent mapped .al line number for a columnless generated line aln-l, or nil.
+  ;; Looks up a consistent mapped .alh line number for a columnless generated line aln-l, or nil.
   (def lookup-line-only ((sm any) (aln-l i64)) -> any
     (let* ((rows (at sm 5))
            (n (len rows)))
@@ -853,7 +853,7 @@
              (parse-gen-coord line hit after n t)
              nil))))))
 
-  ;; Appends the 2-line .al source snippet and caret (plus optional "  --> ..." header) into out using eol.
+  ;; Appends the 2-line .alh source snippet and caret (plus optional "  --> ..." header) into out using eol.
   (def- push-al-snippet ((src-bytes str) (src-idx any) (src-path str) (row any)
                          (with-arrow bool) (eol str) (out !strbuf)) -> !strbuf
     (let* ((l0 (at row 5))
@@ -1585,7 +1585,7 @@
                             lmap ltrie has-loops eol nil t nil nil nil (make-map)
                             (strbuf-new (len diag-text)))))))
 
-  ;; Rewrites compiler diagnostics from generated .aln coordinates back to original .al coordinates.
+  ;; Rewrites compiler diagnostics from generated .aln coordinates back to original .alh coordinates.
   (def remap-diagnostics ((bundle any) (src-bytes str) (diag-text str) (plain-p bool)) -> str
     (bind ((mapped str) (_ any) (_2 (list str))) (remap-diag-core bundle src-bytes diag-text plain-p)
       mapped))

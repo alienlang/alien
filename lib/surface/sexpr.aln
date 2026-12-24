@@ -242,7 +242,7 @@
   (def encode-sym ((s str)) -> str
     (encode-sym-folded (sym-ascii-fold s)))
 
-  ;; Pushes one .al-encoded byte into sb, using \xHH for control bytes < 32 or 127.
+  ;; Pushes one .alh-encoded byte into sb, using \xHH for control bytes < 32 or 127.
   (def- push-al-str-byte! ((sb !strbuf) (cc i64)) -> !strbuf
     (cond
       ((fx= cc 92) (strbuf-push-str! sb "\\\\"))
@@ -265,7 +265,7 @@
           i
           (al-str-run s (fx+ i 1) n)))))
 
-  ;; Tail-recursively pushes .al-escaped string bytes into sb.
+  ;; Tail-recursively pushes .alh-escaped string bytes into sb.
   (def- push-al-str! ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
     (let* ((e (al-str-run s i n))
            ((sb1 !strbuf) (if (fx> e i) (strbuf-push-slice! sb s i e) sb)))

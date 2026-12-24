@@ -181,7 +181,7 @@ Three type-position forms that carry a value-level obligation rather than only a
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 type method = 'get | 'post | 'put | 'delete;
@@ -2909,7 +2909,7 @@ Standard typed error-handling modules imported with `--lib-dir lib`. Effectful w
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import result; // pure: Option, None, Some, Result, Ok, Err, combinators, *-get-opt, from-try, parse-lisp-result

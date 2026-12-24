@@ -25,7 +25,7 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
    - [Exact `f64` Text Round-Tripping (Ryu & Eisel-Lemire)](#exact-f64-text-round-tripping-ryu--eisel-lemire)
    - [Escaped Symbols (`|...|`)](#escaped-symbols)
    - [One-Reader Parity Across the Toolchain](#one-reader-parity-across-the-toolchain)
-   - [Optional Surface Syntax: Alien-H (`.al` and `.aln`)](#optional-surface-syntax-alien-h-al-and-aln)
+   - [Optional Surface Syntax: Alien-H (`.alh` and `.aln`)](#optional-surface-syntax-alien-h-alh-and-aln)
 3. [Definitions, Bindings & Control Flow](#definitions-bindings--control-flow)
    - [Functions, Local Bindings & Pipelines](#functions-local-bindings--pipelines)
    - [Conditionals, Branching & Non-Local Return (`catch-return`)](#conditionals-branching--non-local-return-catch-return)
@@ -181,7 +181,7 @@ Parenthesized lists `(a b c)` form proper lists terminated by `nil`. A **bare, u
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 pub fn `demo-vec`() {
@@ -273,21 +273,21 @@ Every reader in the Alien ecosystem implements the exact same lexical and gramma
 - `alien-verify` (native certifying formal verifier)
 - `alien-link` (incremental XAO linker & CLI pre-scanner)
 - `alien-lean` (agrees on all constructs except float literals, which fail closed as unmodeled)
-- `alien-surface` ([`lib/surface/sexpr.aln`](../lib/surface/sexpr.aln), Alien-H bidirectional `.al` <-> `.aln` transpiler)
+- `alien-surface` ([`lib/surface/sexpr.aln`](../lib/surface/sexpr.aln), Alien-H bidirectional `.alh` <-> `.aln` transpiler)
 
-### Optional Surface Syntax: Alien-H (`.al` and `.aln`)
+### Optional Surface Syntax: Alien-H (`.alh` and `.aln`)
 
 Canonical S-expressions (`.aln`) remain Alien's primary syntax. If you prefer curly braces, infix
-expressions, and Rust/Swift-style blocks while authoring or reviewing code, **Alien-H** (for humans, `.al`)
+expressions, and Rust/Swift-style blocks while authoring or reviewing code, **Alien-H** (for humans, `.alh`)
 provides an optional, 100% Pure-Alien bidirectional surface syntax ([`lib/surface/`](../lib/surface/),
 [`tools/xa_surface.aln`](../tools/xa_surface.aln),
 [design spec](designs/compiler/alien-surface-syntax-design.md)) with zero edits to `src/` and zero extra
 syscalls or allocations on `.aln` compile paths.
 
-- **Lossless round-trip:** Every `.aln` program converts to `.al` and back with exact AST equivalence (`--verify`).
-  - Hyphenated identifiers use backticks in `.al` (for example `` `format-cents` ``, `` `i64-vec` ``).
+- **Lossless round-trip:** Every `.aln` program converts to `.alh` and back with exact AST equivalence (`--verify`).
+  - Hyphenated identifiers use backticks in `.alh` (for example `` `format-cents` ``, `` `i64-vec` ``).
   - Doc comments and pragmas round-trip (`;;;;` <-> `//!;`, `;;;` <-> `//!`, `;;` <-> `///`).
-  - Macros or special forms without dedicated `.al` sugar (such as `recv-match`) fall back cleanly to verbatim `sexp("...")`, preserving bit-exact round-trips.
+  - Macros or special forms without dedicated `.alh` sugar (such as `recv-match`) fall back cleanly to verbatim `sexp("...")`, preserving bit-exact round-trips.
 - **Side-by-side example:**
 
   Canonical `.aln`:
@@ -301,7 +301,7 @@ syscalls or allocations on `.aln` compile paths.
           (t spend)))
   ```
 
-  Equivalent Alien-H `.al` (output of `build/alien-surface from-aln --verify`):
+  Equivalent Alien-H `.alh` (output of `build/alien-surface from-aln --verify`):
 
   ```rust
   pub fn `clamp-spend`(spend: i64, cap: i64) -> i64 {
@@ -317,16 +317,16 @@ syscalls or allocations on `.aln` compile paths.
 
 - **CLI & `ALMAP1` source-map workflow:**
   - Build once: `make build/alien-surface` (tests: `make test-surface`).
-  - Convert `.aln` -> `.al` with round-trip verification: `build/alien-surface from-aln app.aln --verify --out app.al`
-  - Convert `.al` -> `.aln` with an `ALMAP1` source map: `build/alien-surface to-aln app.al --out app.aln --sourcemap app.al.map`
-  - Validate `.al` syntax or remap compiler diagnostics piped on stdin back to `.al` line/column spans: `build/alien-surface check app.al` and `build/alien --file app.aln --check-only 2>&1 | build/alien-surface map-errors --map app.al.map`
-  - Integrated Linux `.al` hook (runs via sibling `build/alien-surface` with source-mapped compile errors; standalone `build/alien-surface` works identically on Linux and macOS): `build/alien --file app.al --run main`, `build/alien --file app.al --bin app`, `build/alien --file app.al --check-only`
+  - Convert `.aln` -> `.alh` with round-trip verification: `build/alien-surface from-aln app.aln --verify --out app.alh`
+  - Convert `.alh` -> `.aln` with an `ALMAP1` source map: `build/alien-surface to-aln app.alh --out app.aln --sourcemap app.alh.map`
+  - Validate `.alh` syntax or remap compiler diagnostics piped on stdin back to `.alh` line/column spans: `build/alien-surface check app.alh` and `build/alien --file app.aln --check-only 2>&1 | build/alien-surface map-errors --map app.alh.map`
+  - Integrated Linux `.alh` hook (runs via sibling `build/alien-surface` with source-mapped compile errors; standalone `build/alien-surface` works identically on Linux and macOS): `build/alien --file app.alh --run main`, `build/alien --file app.alh --bin app`, `build/alien --file app.alh --check-only`
 - **Browser / Wasm32 embedding:** The pure [`lib/surface/alien_h.aln`](../lib/surface/alien_h.aln) facade
   targets `--target wasm32 --caps none`, while
   [`lib/surface/alien_h_wasm.aln`](../lib/surface/alien_h_wasm.aln) targets `--target wasm32-web` and
   exports four C-ABI functions (`alien_h_to_aln`, `alien_h_to_aln_with_map`, `alien_h_from_aln`, and
   `alien_h_map_errors`) verified in [`tests/surface/test_wasm32.aln`](../tests/surface/test_wasm32.aln),
-  powering the live `S-expr (.aln)` / `Alien-H (.al)` syntax toggle in the
+  powering the live `S-expr (.aln)` / `Alien-H (.alh)` syntax toggle in the
   [Live Browser Playground](https://alienlang.github.io/alien/playground/).
 
 ---
@@ -358,7 +358,7 @@ syscalls or allocations on `.aln` compile paths.
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 fn stats(m: map, key: str) {
@@ -490,7 +490,7 @@ Alien has three integer-or-number annotations. They share one runtime representa
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 pub fn fact(n: int) -> int { if n <= 1 { 1 } else { n * fact(n - 1) } }
@@ -681,7 +681,7 @@ The following single `.aln` module exercises `(? T)`, `(tuple ...)`, `(future T)
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 enum option<a> { none(), some(val: a) }
@@ -826,7 +826,7 @@ Built-in containers support static type parameters:
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 pub fn `sum-vec`(v: vec<i64>) -> i64 { `vec-ref`(v, 0) + v[1] }
@@ -880,7 +880,7 @@ export function bumpFirst(v: readonly bigint[]): readonly bigint[] {
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 pub fn `make-record`() -> (i64, str, bool) { [40, "ok", t] }
@@ -927,7 +927,7 @@ pub fn `demo-tuple`() -> list<i64> {
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 pub fn `find-name`(id: i64) -> ?str { if `=`(id, 1) { "alice" } else { nil } }
@@ -986,7 +986,7 @@ A quoted symbol in type position is a **singleton type**: `'ok` is inhabited by 
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 type method = 'get | 'post | 'put | 'delete;
@@ -1056,7 +1056,7 @@ Functions returning multiple values can declare `-> (values T1 T2 ...)`, and cal
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 pub fn divmod(a: i64, b: i64) -> values(i64, i64) { `values`(a / b, a % b) }
@@ -1103,7 +1103,7 @@ Closures accept optional per-parameter type annotations and an optional `-> RetT
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 pub fn `apply-i64`(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }
@@ -1133,7 +1133,7 @@ pub fn `demo-lambda`() -> i64 {
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 pub fn id<a>(x: a) -> a { x }
@@ -1206,7 +1206,7 @@ Function values can be annotated with parameter types, return type, and an optio
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 enum option<a> { none(), some(val: a) }
@@ -1255,7 +1255,7 @@ Then append the following definitions to the same file. Declaring `!io` anywhere
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 pub fn `run-io`(f: fn(i64) !io -> i64, x: i64) -> i64 !io { f(x) }
@@ -1305,7 +1305,7 @@ Asynchronous pure computations carry their result type directly in `(future T)`:
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 pub fn `make-fut`(n: i64) -> future<i64> { future(n + 10) }
@@ -1361,7 +1361,7 @@ A declaration header may end with one or more `!`-prefixed **effect parameters**
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 struct router<!e> { handle: fn(str) !e -> i64 }
@@ -1408,7 +1408,7 @@ A vector annotation may carry a literal, non-negative **length index** `N` after
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 type cells = `f64-vec`<4>;
@@ -1451,7 +1451,7 @@ A length does not have to be known when the function is written. Declare a name 
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 pub fn dot<n>(a: `f64-vec`<n>, b: `f64-vec`<n>) -> f64 { `f64-vec-dot`(a, b) }
@@ -1602,7 +1602,7 @@ Traits generalize to `N >= 1` distinct type parameters (`(trait (Convert a b) (c
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 trait convert<a, b> {
@@ -1644,7 +1644,7 @@ A trait may declare associated types with `(:type Elem)` or `(:type Elem Show ..
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 trait seq<c> {
@@ -2054,7 +2054,7 @@ When `--strict-types` is passed, the compiler enforces complete static annotatio
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 type score = i64;
@@ -2246,7 +2246,7 @@ predicate into contracts on the generated helpers:
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 struct endpoint { host: nonemptystr, port: port }
@@ -2277,7 +2277,7 @@ enum bounds { range(lo: nonneg, hi: nonneg), empty() }
   ```
 
   <details>
-  <summary>View in Alien-H (<code>.al</code>)</summary>
+  <summary>View in Alien-H (<code>.alh</code>)</summary>
 
   ```rust
   type port = (i64 as p where p >= 1 && p <= 65535);
@@ -2324,7 +2324,7 @@ and on AArch64.
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 struct pt { x: i64, y: str }
@@ -2391,7 +2391,7 @@ Defining `(struct Point (x f64) (y f64))` generates:
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 enum option<a> { none(), some(val: a) }
@@ -2528,7 +2528,7 @@ Concrete (non-generic) `struct` and `data` declarations may hold instantiated ge
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 struct maybeid { val: option<i64> }
@@ -2611,7 +2611,7 @@ Field types are checked statically across constructors (`make-maybeid`, `Nums`),
   ```
 
   <details>
-  <summary>View in Alien-H (<code>.al</code>)</summary>
+  <summary>View in Alien-H (<code>.alh</code>)</summary>
 
   ```rust
   import macros;
@@ -2654,7 +2654,7 @@ When the compiler proves a value is unique, functional updates such as `(put v i
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 /// Increments each slot in the supplied range while retaining the unique handle.
@@ -2802,7 +2802,7 @@ Alien organizes multi-file programs using `(module ...)` / `(export ...)` / `(im
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 module adt.core {
@@ -2891,7 +2891,7 @@ Higher-order functions that thread a callback's effects cleanly can declare an e
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 /// Pure core: zero capability tags
@@ -2924,7 +2924,7 @@ When compiling to relocatable object files (`--out-obj`) or libraries (`--lib`),
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 extern "C" "hypot" fn `c-hypot`(x: f64, y: f64) -> f64;
@@ -3018,7 +3018,7 @@ For typed, composable error handling, import the standard modules with `--lib-di
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import result;
@@ -3350,7 +3350,7 @@ Keep contract-bearing pure core logic in its own zero-capability file (`billing_
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 /// billing_core.aln -- pure, contract-verified domain rule (`--caps none`)
@@ -3402,7 +3402,7 @@ Then wire parsing (`lib/result.aln` + `lib/macros.aln`) and `!io` printing in a 
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import result;

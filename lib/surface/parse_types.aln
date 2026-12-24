@@ -1,5 +1,5 @@
 ;;; lib/surface/parse_types.aln -- Pure parser stream, types, effects, refinements, patterns, datums, and case keys
-;;; Part of the Alien surface syntax (.al) pure transpiler library (--caps none).
+;;; Part of the Alien surface syntax (.alh) pure transpiler library (--caps none).
 
 (module surface.parse_types
   (export

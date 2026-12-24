@@ -654,7 +654,7 @@
               ((fx>= ub 0) "")
               (t (xac-extract-err-fn line)))))))))
 
-;; Report a compile-stage failure via structured JSON or forwarded child stdout/stderr (with rich carets/hints or .al remapping).
+;; Report a compile-stage failure via structured JSON or forwarded child stdout/stderr (with rich carets/hints or .alh remapping).
 (def xac-emit-build-fail ((opts xac-Opts) (out str) (err str) (rc i64) (fallback str) (t0 i64)) -> i64 (!io !fs !exec !try)
   (let ((nrc (if (xac-on-active-p opts) 1 (xac-norm-rc rc))))
     (cond

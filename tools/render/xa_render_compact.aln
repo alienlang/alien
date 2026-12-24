@@ -1917,14 +1917,14 @@
                  (bind (nsx njt nsp npm nio) (xar-prescan-expr-loop (list f) sx jt sp pm io)
                    (xar-alien-h-stats-loop rem stbl mod-ctx df st ef nsx njt nsp npm nio)))))))))))
 
-;; Render plain Alien-H (`.al`) directly via `surface.alien_h/from-aln` with zero pre-scan or duplicate parse.
+;; Render plain Alien-H (`.alh`) directly via `surface.alien_h/from-aln` with zero pre-scan or duplicate parse.
 (def xar-render-alien-h-plain ((src str)) -> str
   (let ((ar (ah/from-aln src)))
     (if (not (eq (at ar 0) 'ok))
       (error (cat "alien-h render failed: " (str (at ar 1))))
       (at ar 1))))
 
-;; Render canonical Alien-H (`.al`) via the pure `surface.alien_h` pretty-printer, using an O(N) stats
+;; Render canonical Alien-H (`.alh`) via the pure `surface.alien_h` pretty-printer, using an O(N) stats
 ;; counter for `--annotate`/`--stats` and preserving any leading `#!` shebang on line 1.
 (def xar-render-alien-h-src ((src str) forms annotate)
   (let ((ar (ah/from-aln src)))
