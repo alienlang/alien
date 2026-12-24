@@ -452,31 +452,71 @@
           (if (not (at tr 1))
             (res/Err (str (at tr 2)))
             (res/Ok (with-kst bs (at tr 0))))))))
-  ;; One map-fold pass answering find-cap-slot (rights bit 16) for all 5 DRAIN_SLOT lookups:
-  ;; filters by "obj" once per cap (rejecting ~97% in 1 map lookup) and dispatches "owner" in O(1).
-  (def- find-drain-slots ((kst (map str any)) (csvc str) (ccomp str) (has-svc bool) (has-comp bool)) -> (vec str)
-    (let ((g0 (y/principal-gen (r/ref-principal-of kst "chrome"))) (g1 (y/principal-gen (r/ref-principal-of kst "net")))
-          (g2 (y/principal-gen (r/ref-principal-of kst "storage"))) (g3 (y/principal-gen (r/ref-principal-of kst "decode")))
-          (g4 (y/principal-gen (r/ref-principal-of kst "compositor"))))
-      (map-fold (lambda ((best (vec str)) (cid any) (c any)) -> (vec str)
-                  (if (not (and (stringp cid) (mapp c))) best
-                    (let* ((obj (get-or c "obj" nil)) (is-svc (and has-svc (equal obj csvc)))
-                           (is-comp (and (not is-svc) has-comp (equal obj ccomp))))
-                      (if (not (or is-svc is-comp)) best
-                        (let* ((own (get-or c "owner" nil))
-                               (idx (cond (is-comp (if (equal own "compositor") 4 -1)) ((equal own "chrome") 0)
-                                          ((equal own "net") 1) ((equal own "storage") 2) ((equal own "decode") 3) (t -1))))
-                          (if (fx< idx 0) best
-                            (let ((want-g (case idx ((0) g0) ((1) g1) ((2) g2) ((3) g3) (else g4)))
-                                  (og (get-or c "owner_gen" -1)) (rt (get-or c "rights" 0)))
-                              (if (and (eq (get-or c "active" nil) t) (not (eq (get-or c "slot_retired" nil) t))
-                                       (fixnump og) (fx= og want-g) (fixnump rt) (not (fx= (fxand rt 16) 0))
-                                       (let ((b (at best idx))) (or (fx= (len b) 0) (cid-lt? cid b 0 (len cid) (len b)))))
-                                (put best idx cid) best))))))))
-                (vec "" "" "" "" "") (get kst "caps"))))
+  ;; Pool slot index 0..11 for tab-0..tab-7 and embed-0..embed-3, or -1 otherwise.
+  (def- pool-slot-idx ((slot str)) -> i64
+    (let ((n (len slot)))
+      (cond
+        ((and (fx= n 5) (fx= (byte slot 0) 116) (fx= (byte slot 3) 45))
+         (let ((d (fx- (byte slot 4) 48))) (if (and (fx>= d 0) (fx<= d 7)) d -1)))
+        ((and (fx= n 7) (fx= (byte slot 0) 101) (fx= (byte slot 5) 45))
+         (let ((d (fx- (byte slot 6) 48))) (if (and (fx>= d 0) (fx<= d 3)) (fx+ 8 d) -1)))
+        (t -1))))
+  ;; O(1) verified probe for standard boot-manifest drain caps c(base+0..3, base+5); falls back to full cap-table scan on any miss.
+  (def- try-fast-drain-slots ((caps (map str any)) (b i64) (csvc str) (ccomp str) (has-svc bool) (has-comp bool)
+                              (g0 i64) (g1 i64) (g2 i64) (g3 i64) (g4 i64)) -> (? (vec str))
+    (let* ((c0 (if has-svc (cat "c" (lim/lim-i64->str (fx+ b 3))) ""))
+           (c1 (if has-svc (cat "c" (lim/lim-i64->str (fx+ b 2))) ""))
+           (c2 (if has-svc (cat "c" (lim/lim-i64->str (fx+ b 1))) ""))
+           (c3 (if has-svc (cat "c" (lim/lim-i64->str b)) ""))
+           (c4 (if has-comp (cat "c" (lim/lim-i64->str (fx+ b 5))) ""))
+           (ok-s (or (not has-svc)
+                     (and (cap-matches? (get caps c0) "chrome" g0 csvc 16)
+                          (cap-matches? (get caps c1) "net" g1 csvc 16)
+                          (cap-matches? (get caps c2) "storage" g2 csvc 16)
+                          (cap-matches? (get caps c3) "decode" g3 csvc 16))))
+           (ok-c (or (not has-comp)
+                     (cap-matches? (get caps c4) "compositor" g4 ccomp 16))))
+      (if (and ok-s ok-c) (vec c0 c1 c2 c3 c4) nil)))
+  ;; Answers find-cap-slot (rights bit 16) for all 5 DRAIN_SLOT lookups: O(1) verified boot-slot probe with full map-fold fallback.
+  (def- find-drain-slots ((kst (map str any)) (slot str) (csvc str) (ccomp str) (has-svc bool) (has-comp bool)) -> (vec str)
+    (let* ((g0 (y/principal-gen (r/ref-principal-of kst "chrome"))) (g1 (y/principal-gen (r/ref-principal-of kst "net")))
+           (g2 (y/principal-gen (r/ref-principal-of kst "storage"))) (g3 (y/principal-gen (r/ref-principal-of kst "decode")))
+           (g4 (y/principal-gen (r/ref-principal-of kst "compositor")))
+           (caps (get kst "caps"))
+           (si (pool-slot-idx slot))
+           (fast (if (fx>= si 0) (try-fast-drain-slots caps (fx+ 25 (fx* si 14)) csvc ccomp has-svc has-comp g0 g1 g2 g3 g4) nil)))
+      (if (not (null fast))
+        fast
+        (let ((lsvc (len csvc)) (lcomp (len ccomp)))
+          (map-fold (lambda ((best (vec str)) (cid any) (c any)) -> (vec str)
+                      (if (not (and (stringp cid) (mapp c))) best
+                        (let ((obj (get c "obj")))
+                          (if (not (stringp obj)) best
+                            (let* ((lo (len obj))
+                                   (is-svc (and has-svc (fx= lo lsvc) (lim/lim-se? obj csvc)))
+                                   (is-comp (and (not is-svc) has-comp (fx= lo lcomp) (lim/lim-se? obj ccomp))))
+                              (if (not (or is-svc is-comp)) best
+                                (let ((own (get c "owner")))
+                                  (if (not (stringp own)) best
+                                    (let ((idx (cond (is-comp (if (lim/lim-se? own "compositor") 4 -1))
+                                                     ((lim/lim-se? own "chrome") 0) ((lim/lim-se? own "net") 1)
+                                                     ((lim/lim-se? own "storage") 2) ((lim/lim-se? own "decode") 3) (t -1))))
+                                      (if (fx< idx 0) best
+                                        (let ((want-g (case idx ((0) g0) ((1) g1) ((2) g2) ((3) g3) (else g4)))
+                                              (og (get c "owner_gen")) (rt (get c "rights")))
+                                          (if (and (eq (get c "active") t) (not (eq (get c "slot_retired") t))
+                                                   (fixnump og) (fx= og want-g) (fixnump rt) (not (fx= (fxand rt 16) 0))
+                                                   (let ((b (at best idx))) (or (fx= (len b) 0) (cid-lt? cid b 0 (len cid) (len b)))))
+                                            (put best idx cid) best))))))))))))
+                    (vec "" "" "" "" "") caps)))))
+  ;; Verifies a cached drain cap-id in O(1) (ipc_recv/mem_unmap never mint channel caps); falls back to full scan if revoked.
+  (def- reuse-or-find-cap ((kst (map str any)) (svc-dom str) (chan-obj str) (cand str)) -> str
+    (if (and (fx> (len cand) 0)
+             (cap-matches? (get (get kst "caps") cand) svc-dom (y/principal-gen (r/ref-principal-of kst svc-dom)) chan-obj 16))
+      cand
+      (find-cap-slot kst svc-dom chan-obj 16)))
   ;; Drain all pending frames addressed to `svc-dom` on `chan-obj`, releasing every frame immediately.
-  ;; `slot` is precomputed by the caller; reuses `slot` whenever `"caps"` map identity is unchanged,
-  ;; and exits immediately once `chan-obj`'s queue is empty (zero redundant 192-cap scans).
+  ;; Exits immediately once `chan-obj`'s queue becomes empty (eliminates wasted 192-cap scans after the final frame!).
   (def- drain-chan-slot ((kst (map str any)) (svc-dom str) (chan-obj str) (guard i64) (slot str)) -> (map str any)
     (let ((qs (get kst "queues")))
       (if (or (fx<= guard 0) (fx= (len slot) 0) (not (mapp qs)) (not (chan-has-queued? qs chan-obj)))
@@ -490,45 +530,50 @@
                    (tr2 (life/ref-trap kst1 p "mem_unmap" (vec h)))
                    (kst2 (if (at tr2 1) (at tr2 0) kst1))
                    (g1 (fx- guard 1))
-                   (next-slot (cond ((fx<= g1 0) "")
-                                    ((and (eq (get kst2 "caps") (get kst "caps"))
-                                          (eq (get kst2 "domains") (get kst "domains"))) slot)
-                                    (t (find-cap-slot kst2 svc-dom chan-obj 16)))))
-              (drain-chan-slot kst2 svc-dom chan-obj g1 next-slot)))))))
-  ;; Drain one service channel, reusing the fused-pass slot whenever both `"caps"` and `"domains"` are unchanged,
-  ;; and skipping immediately if `chan-obj` is already empty.
+                   (qs2 (get kst2 "queues")))
+              (if (or (fx<= g1 0) (not (mapp qs2)) (not (chan-has-queued? qs2 chan-obj)))
+                kst2
+                (let ((next-slot (if (and (eq (get kst2 "caps") (get kst "caps"))
+                                          (eq (get kst2 "domains") (get kst "domains")))
+                                   slot
+                                   (reuse-or-find-cap kst2 svc-dom chan-obj slot))))
+                  (drain-chan-slot kst2 svc-dom chan-obj g1 next-slot)))))))))
+  ;; Drain one service channel, reusing the fused-pass slot via O(1) liveness check whenever caps changed.
   (def- drain-next ((kprev (map str any)) (kcur (map str any)) (slots (vec str)) (i i64) (svc-dom str) (chan-obj str))
       -> (map str any)
     (let ((qs (get kcur "queues")))
       (if (or (not (mapp qs)) (not (chan-has-queued? qs chan-obj)))
         kcur
-        (drain-chan-slot kcur svc-dom chan-obj 65
-          (if (and (eq (get kprev "caps") (get kcur "caps")) (eq (get kprev "domains") (get kcur "domains")))
-            (at slots i)
-            (find-cap-slot kcur svc-dom chan-obj 16))))))
+        (let ((cand (at slots i)))
+          (drain-chan-slot kcur svc-dom chan-obj 65
+            (if (and (eq (get kprev "caps") (get kcur "caps")) (eq (get kprev "domains") (get kcur "domains")))
+              cand
+              (reuse-or-find-cap kcur svc-dom chan-obj cand)))))))
   ;; True when channel object `oid` currently has at least one queued IPC frame in `queues`.
   (def- chan-has-queued? ((qs (map str any)) (oid str)) -> bool
     (let ((q (get-or qs oid nil)))
       (and (vecp q) (fx> (len q) 0))))
-  ;; Drain outbound service/compositor channels for `slot` directly on kernel state `k0`.
-  ;; Fast path: when queues are empty for both ch-slot-svc and ch-slot-comp, returns `k0` immediately
-  ;; with zero cap-table scans and zero ipc_recv traps.
-  (def- drain-slot-kst ((k0 (map str any)) (slot str)) -> (map str any)
+  ;; Drain outbound service/compositor channels for `slot` directly on kernel state `k0` (precomputed csvc/ccomp).
+  (def- drain-slot-kst-ch ((k0 (map str any)) (slot str) (csvc str) (ccomp str)) -> (map str any)
     (let ((qs (get k0 "queues")))
       (if (or (not (mapp qs)) (fx= (len qs) 0))
         k0
-        (let* ((csvc (cat (cat "ch-" slot) "-svc"))
-               (ccomp (cat (cat "ch-" slot) "-comp"))
-               (has-svc (chan-has-queued? qs csvc))
-               (has-comp (chan-has-queued? qs ccomp)))
+        (let ((has-svc (chan-has-queued? qs csvc))
+              (has-comp (chan-has-queued? qs ccomp)))
           (if (not (or has-svc has-comp))
             k0
-            (let* ((slots (find-drain-slots k0 csvc ccomp has-svc has-comp))
+            (let* ((slots (find-drain-slots k0 slot csvc ccomp has-svc has-comp))
                    (k1 (if has-svc (drain-chan-slot k0 "chrome" csvc 65 (at slots 0)) k0))
                    (k2 (if has-svc (drain-next k0 k1 slots 1 "net" csvc) k1))
                    (k3 (if has-svc (drain-next k0 k2 slots 2 "storage" csvc) k2))
                    (k4 (if has-svc (drain-next k0 k3 slots 3 "decode" csvc) k3)))
               (if has-comp (drain-next k0 k4 slots 4 "compositor" ccomp) k4)))))))
+  ;; Drain outbound service/compositor channels for `slot` directly on kernel state `k0`.
+  (def- drain-slot-kst ((k0 (map str any)) (slot str)) -> (map str any)
+    (let ((qs (get k0 "queues")))
+      (if (or (not (mapp qs)) (fx= (len qs) 0))
+        k0
+        (drain-slot-kst-ch k0 slot (cat (cat "ch-" slot) "-svc") (cat (cat "ch-" slot) "-comp")))))
   ;; Synchronous DRAIN_SLOT(u): chrome itself AND net/storage/decode/compositor drain all outbound channels
   ;; (ch-u-svc, ch-u-comp) and release frames; resets per-slot inflight quota and purges TabPolicy.
   (def os-browser-drain-slot ((bs BrowserOsState) (slot str)) -> BrowserOsState
@@ -560,10 +605,10 @@
               (tr1 (life/ref-trap k0 pc "domain_begin_crash" sarg)))
          (if (not (at tr1 1))
            (res/Err (str (at tr1 2)))
-           (let* ((k1 (drain-slot-kst (at tr1 0) slot))
-                  (qs1 (get k1 "queues"))
-                  (csvc (cat (cat "ch-" slot) "-svc"))
-                  (ccomp (cat (cat "ch-" slot) "-comp")))
+           (let* ((csvc (cat (cat "ch-" slot) "-svc"))
+                  (ccomp (cat (cat "ch-" slot) "-comp"))
+                  (k1 (drain-slot-kst-ch (at tr1 0) slot csvc ccomp))
+                  (qs1 (get k1 "queues")))
              (if (and (mapp qs1) (or (chan-has-queued? qs1 csvc) (chan-has-queued? qs1 ccomp)))
                (res/Err "ERR_DRAIN_INCOMPLETE: outbound IPC queue non-empty")
                (let* ((inf0 (browserosstate-inflight bs))

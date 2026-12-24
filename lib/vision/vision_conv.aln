@@ -337,33 +337,12 @@
              (v (f64+ (f64-vec-ref dst d) (f64* kj (f64+ (f64-vec-ref hbuf (fx+ mj x)) (f64-vec-ref hbuf (fx+ pj x)))))))
         (vconv-acc1 (f64-vec-set dst d v) hbuf doff (fx+ x 1) cw mj pj kj))))
 
-  ;; Private 8-wide ZMM 4-pair symmetric vertical accumulator (final pass of r=9 Gaussian, dst param 0 PWF).
-  (def- vconv-acc4 ((dst !f64-vec) (hbuf &f64-vec) (doff i64) (x i64) (cw i64)
-                    (m0 i64) (p0 i64) (w0 f64) (m1 i64) (p1 i64) (w1 f64)
-                    (m2 i64) (p2 i64) (w2 f64) (m3 i64) (p3 i64) (w3 f64)) -> !f64-vec
-    (if (fx>= x cw) dst
-      (let* ((d (fx+ doff x))
-             (a0 (f64-vec-ref dst d))
-             (b0 (f64* w0 (f64+ (f64-vec-ref hbuf (fx+ m0 x)) (f64-vec-ref hbuf (fx+ p0 x)))))
-             (a1 (f64+ a0 (f64* w1 (f64+ (f64-vec-ref hbuf (fx+ m1 x)) (f64-vec-ref hbuf (fx+ p1 x))))))
-             (b1 (f64+ b0 (f64* w2 (f64+ (f64-vec-ref hbuf (fx+ m2 x)) (f64-vec-ref hbuf (fx+ p2 x))))))
-             (a2 (f64+ a1 (f64* w3 (f64+ (f64-vec-ref hbuf (fx+ m3 x)) (f64-vec-ref hbuf (fx+ p3 x)))))))
-        (vconv-acc4 (f64-vec-set dst d (f64+ a2 b1)) hbuf doff (fx+ x 1) cw
-                    m0 p0 w0 m1 p1 w1 m2 p2 w2 m3 p3 w3))))
-
-  ;; Accumulates remaining symmetric vertical taps j..r in zero-spill 3-pair (or 4-pair exact tail) ZMM batches.
+  ;; Accumulates remaining symmetric vertical taps j..r in zero-spill 3-pair ZMM batches.
   (def- vconv-sym-rest ((hbuf &f64-vec) (dst !f64-vec) (doff i64) (cw i64) (rst i64) (y i64) (h i64) (slots i64)
                         (zoff i64) (border BorderMode) (kh f64-vec) (j i64) (r i64)) -> !f64-vec
     (let ((rem (fx+ (fx- r j) 1)))
       (cond
         ((fx<= rem 0) dst)
-        ((fx= rem 4)
-         (let ((j1 (fx+ j 1)) (j2 (fx+ j 2)) (j3 (fx+ j 3)))
-           (vconv-acc4 dst hbuf doff 0 cw
-             (ring-row-off (fx- y j) h rst slots zoff border) (ring-row-off (fx+ y j) h rst slots zoff border) (f64-vec-ref kh j)
-             (ring-row-off (fx- y j1) h rst slots zoff border) (ring-row-off (fx+ y j1) h rst slots zoff border) (f64-vec-ref kh j1)
-             (ring-row-off (fx- y j2) h rst slots zoff border) (ring-row-off (fx+ y j2) h rst slots zoff border) (f64-vec-ref kh j2)
-             (ring-row-off (fx- y j3) h rst slots zoff border) (ring-row-off (fx+ y j3) h rst slots zoff border) (f64-vec-ref kh j3))))
         ((fx>= rem 3)
          (let* ((j1 (fx+ j 1)) (j2 (fx+ j 2))
                 ((d1 !f64-vec) (c/vconv-acc3 hbuf dst doff 0 cw
