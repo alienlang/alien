@@ -306,6 +306,23 @@ void adm_store_handle_close(AdmStoreHandle *h);
 #define ADM_ADMH_MIN_FILE_BYTES     84u
 #define ADM_ADMH_MAX_FILE_BYTES     67108864u
 
+/* Both C11 adapters call the same Typed Alien-S store leaves. Pin their shared wire and status values once. */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(ADM_QUAR_CAP == 64u && ADM_EARLY_FLUSH_CAP == 448u && ADM_MAX_LOGS == 16u &&
+               ADM_ADMN_SLOT_BYTES == 65536u && ADM_ADME_LOG_HEADER_BYTES == 100u && ADM_MMAP_FLAG_V2_CAP == 0x0100 &&
+               ADM_ADMS_MIN_BYTES == 84u && ADM_ADMS_MAX_FILE_BYTES == 67108948u &&
+               ADM_ADMS_V2_MAX_FILE_BYTES == 67113060u && ADM_U60_MAX == UINT64_C(1152921504606846975) &&
+               ADM_ADMH_MIN_FILE_BYTES == 84u && ADM_ADMH_MAX_FILE_BYTES == 67108864u, "store leaf limits");
+_Static_assert(ADM_OK == 0 && ADM_ERR_BAD_ARG == -1 && ADM_ERR_NOT_FOUND == -3 && ADM_ERR_EXISTS == -4 &&
+               ADM_ERR_LOCKED == -5 && ADM_ERR_CORRUPT == -6 && ADM_ERR_PERSIST_FAILED == -7 &&
+               ADM_ERR_DURABILITY_DEGRADED == -9 && ADM_ERR_QUOTA_FULL == -10 && ADM_ERR_CAPACITY_EXCEEDED == -11 &&
+               ADM_ERR_UNSUPPORTED_PLATFORM == -12 && ADM_ERR_POISONED == -13 && ADM_ERR_IO == -16, "store status");
+_Static_assert(ADM_ADML_HEADER_BYTES == 36u && ADM_ADMP_VERSION == 1u && ADM_ADME_ROLE_LOG == 2u &&
+               ADM_MAX_ENC_NAME_BYTES == 240u && ADM_EDITION_ID_BYTES == 16u && ADM_EDITION_DIR_BYTES == 19u &&
+               ADM_DUR_MODE_NONE == 0u && ADM_DUR_MODE_NORMAL == 1u && ADM_DUR_MODE_FULL == 2u &&
+               ADM_DUR_CLASS_NONE == 0u && ADM_DUR_CLASS_TERM == 1u && ADM_DUR_CLASS_POWER == 2u, "store protocol");
+#endif
+
 AdmStatus adm_store_vec_split_and_check_parent(const AdmStoreHandle *h, const char *path,
                                                bool allow_opath_fallback, uint32_t reserve_fds,
                                                int *out_parent_fd, char *out_leaf, size_t leaf_cap);
