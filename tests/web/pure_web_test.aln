@@ -1439,6 +1439,43 @@
          (chk "json-valid-p i4300 ok" (jscan/json-valid-p i4300))
          (chk "json-valid-p i4301 rejected" (not (jscan/json-valid-p i4301))))))
 
+;; Verify IdTablePlan XSS escaping, URL allowlist enforcement, decimal-width cross-boundary parity, and fail-closed bounds.
+(def- id-plan-eq-p ((label str) (tpre str) (tid (? i64)) (base i64) (cnt i64) (npre str) (npost str)
+                    (upfx str) (astr i64) (aurl str) (ltxt str)) -> bool
+  (let* ((p (wh/html-compile-id-table-plan tpre npre npost upfx astr aurl ltxt))
+         (d1 (wh/html-render-id-table-safe tpre tid base cnt npre npost upfx astr aurl ltxt))
+         (d2 (wh/html-render-id-table-plan-safe p tid base cnt)))
+    (chk (cat "id-plan-" label) (and (equal (wh/safehtml-bytes d2) (wh/safehtml-bytes d1))
+                                     (fx= (wh/safehtml-byte-len d2) (wh/safehtml-byte-len d1))))))
+
+(def- test-id-table-plan-security-and-parity () -> bool
+  (let* ((xss-p (wh/html-compile-id-table-plan "T<>&\"'" "N<\"" "'>&" "https://e.test/?x=1&id=" 2 "javascript:alert(1)" "L<>\"'&"))
+         (xss-b (wh/safehtml-bytes (wh/html-render-id-table-plan-safe xss-p 9 998 5)))
+         (bs-p (wh/html-compile-id-table-plan "P" "a" "b" "http://x\\y" 3 (cat "/ok" (bytes-byte 9)) "go"))
+         (bs-b (wh/safehtml-bytes (wh/html-render-id-table-plan-safe bs-p nil -2 5))))
+    (and (chk "id-plan-ok-valid" (wh/id-table-plan-ok-p xss-p))
+         (chk "id-plan-ok-unsafe-url-blocked" (wh/id-table-plan-ok-p bs-p))
+         (chk "id-plan-xss-escaped"
+           (and (fx>= (string-find xss-b "<title>T&lt;&gt;&amp;&quot;&#x27;9</title>" 0) 0)
+                (fx>= (string-find xss-b "N&lt;&quot;998&#x27;&gt;&amp;" 0) 0)
+                (fx>= (string-find xss-b "href=\"#blocked-url\"" 0) 0)
+                (fx>= (string-find xss-b "href=\"https://e.test/?x=1&amp;id=999\"" 0) 0)
+                (fx>= (string-find xss-b ">L&lt;&gt;&quot;&#x27;&amp;</a>" 0) 0)
+                (fx< (string-find xss-b "javascript:" 0) 0)))
+         (chk "id-plan-backslash-and-ctl-blocked"
+           (and (fx>= (string-find bs-b "href=\"#blocked-url\"" 0) 0)
+                (fx< (string-find bs-b "http://x" 0) 0)))
+         (id-plan-eq-p "cross-neg-1d" "P" nil -5 15 "a" "b" "/u/" 0 "" "x")
+         (id-plan-eq-p "cross-1d-2d" "P" 0 8 10 "a" "b" "/u/" 3 "/alt" "x")
+         (id-plan-eq-p "cross-2d-3d" "P" -42 95 10 "a" "b" "/u/" 8 "/alt" "x")
+         (id-plan-eq-p "cross-3d-4d" "P" 999 995 10 "a" "b" "/u/" 3 "/alt" "x")
+         (id-plan-eq-p "cross-4d-5d" "P" 999999 9995 10 "a" "b" "/u/" 8 "/alt" "x")
+         (id-plan-eq-p "5d-stride-129" "P" 10 100000 17 "a" "b" "/u/" 129 "/alt" "x")
+         (id-plan-eq-p "fx-max-edge" "P" 1 1152921504606846970 6 "a" "b" "/u/" 2 "/alt" "x")
+         (id-plan-eq-p "rows-0" "P" nil 0 0 "a" "b" "javascript:x" 8 "javascript:y" "x")
+         (id-plan-eq-p "rows-neg" "P" 1 0 -1 "a" "b" "/u/" 1 "/alt" "x")
+         (id-plan-eq-p "rows-1-alt" "P" 1 100 1 "a" "b" "javascript:x" 8 "/alt" "x"))))
+
 ;; Run pure web primitives and immutable batch transaction regressions.
 (def main () -> i64
   (if (and (test-batch-overwrites nil)
@@ -1453,6 +1490,7 @@
            (test-html-never-sentinels)
            (test-json-valid-p-parity)
            (test-html-fast-escape-urls)
+           (test-id-table-plan-security-and-parity)
            (test-html-dx-embed-stack)
            (test-html-depth-128-o1-stack)
            (test-early-hints-o1-stack)

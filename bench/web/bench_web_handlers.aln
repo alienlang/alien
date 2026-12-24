@@ -4,9 +4,9 @@
 
 (module bench_web_handlers
   (export
-    make-bench-router build-kv-table-pure
+    make-bench-router build-kv-table-pure make-w4-table-plan
     w1-sec-hdrs json-hdrs html-hdrs kv-get
-    bench-http-handler w1-json-resp w4-page-resp w8-kv-resp)
+    bench-http-handler bench-http-handler-plan w1-json-resp w4-page-resp w4-page-resp-plan w8-kv-resp)
 
   (import result :as res)
   (import web.types :as wt)
@@ -295,12 +295,24 @@
         (wt/RespBytes (cat "{\"id\":" id-canon ",\"slug\":\"" slug "\",\"fmt\":\"" fmt "\",\"ok\":true}"))
         nil)))
 
+  ;; Compile the W4 100-row SSR HTML table plan once at startup (zero per-request static escaping or URL checks).
+  (def make-w4-table-plan () -> wh/IdTablePlan
+    (wh/html-compile-id-table-plan "Page " "User <" "> & \"quote\" 'x'"
+      "https://example.com/u/" 8 "java\tscript:alert(1)" "profile"))
+
   ;; W4: auto-escaped 100-row SafeHtml table page for the :page capture (zero closures, zero raw-HTML bypass).
   (def w4-page-resp ((hh (list (pair str str))) (ps (vec (pair str str)))) -> wt/WebResp
     (let* ((pg0 (parse-nonneg-i64-unboxed (cdr (at ps 0))))
            (pg (if (fx< pg0 0) 0 pg0))
            (doc (wh/html-render-id-table-safe "Page " pg (fx* pg 100) 100
                   "User <" "> & \"quote\" 'x'" "https://example.com/u/" 8 "java\tscript:alert(1)" "profile")))
+      (wt/make-webresp 200 hh nil (wt/RespHtml doc) nil)))
+
+  ;; W4: auto-escaped 100-row SafeHtml table page using a pre-compiled startup IdTablePlan.
+  (def w4-page-resp-plan ((plan wh/IdTablePlan) (hh (list (pair str str))) (ps (vec (pair str str)))) -> wt/WebResp
+    (let* ((pg0 (parse-nonneg-i64-unboxed (cdr (at ps 0))))
+           (pg (if (fx< pg0 0) 0 pg0))
+           (doc (wh/html-render-id-table-plan-safe plan pg (fx* pg 100) 100)))
       (wt/make-webresp 200 hh nil (wt/RespHtml doc) nil)))
 
   ;; Append KV value bytes kv[off..off+vlen) when hit, else "missing" (zero intermediate strings).
@@ -335,6 +347,25 @@
                 34)
               125)))
         nil)))
+
+  ;; Unified routed handler serving W1 (JSON API), W4 (pre-compiled IdTablePlan SSR HTML), and W8a (in-mem KV).
+  (def bench-http-handler-plan ((r wr/Router) (kv str) (w1h (list (pair str str))) (jh (list (pair str str)))
+                                (hh (list (pair str str))) (w4p wh/IdTablePlan)
+                                (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+    (match req
+      ((wt/WebReq _ method path _ _ _ _ _ _ _ _ _)
+       (match (wr/router-match-with-head r method path)
+         ((wr/RouteNotFound) (wt/resp-text 404 "Not Found"))
+         ((wr/RouteMethodNotAllowed a) (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" a))
+         ((wr/RouteHit m)
+          (match m
+            ((wr/RouteMatch rid ps)
+             (cond
+               ((fx= rid 1) (w1-json-resp w1h req ps))
+               ((fx= rid 2) (w4-page-resp-plan w4p hh ps))
+               (t (w8-kv-resp kv jh ps))))
+            (_ (wt/resp-text 500 "Internal Server Error"))))))
+      (_ (wt/resp-text 500 "Internal Server Error"))))
 
   ;; Unified routed handler serving W1 (JSON API), W4 (auto-escaped 100-row SSR HTML), and W8a (in-mem KV).
   (def bench-http-handler ((r wr/Router) (kv str) (w1h (list (pair str str))) (jh (list (pair str str)))
