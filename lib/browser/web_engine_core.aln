@@ -1155,7 +1155,7 @@
                          (wgt/keys-to-clk js-click-keys (map)) scripts-ran 0 (wgt/count-ignored (lh/legacynode-children root) 0) js-logs pstate pgen)))
   ;; True when (x, y) lies inside box b (honoring exact Q16 circular border-radius SDF on rounded surfaces).
   (def- inside? ((b WebBox) (x i64) (y i64)) -> bool (let ((bx (webbox-x b)) (by (webbox-y b)) (bw (webbox-w b)) (bh (webbox-h b)) (r (webbox-rad-px b)))
-      (and (fx>= x bx) (fx< x (fx+ bx bw)) (fx>= y by) (fx< y (fx+ by bh)) (or (fx<= r 1) (fx= (webbox-kind b) 3) (p18/v18-point-in-rrect-p-q16? (p18/v18-norm-radii-p bx by bw bh r r r r) (fx+ (fxshl x 16) 32768) (fx+ (fxshl y 16) 32768))))))
+      (and (fx>= x bx) (fx< x (fx+ bx bw)) (fx>= y by) (fx< y (fx+ by bh)) (or (fx<= r 1) (fx= (webbox-kind b) 3) (p18/v18-point-in-rrect-u? bx by bw bh r x y)))))
   ;; True when display box `b` is interactive (link, clickable DOM id, button, input, or control).
   (def- interactive? ((b WebBox)) -> bool (or (fx> (len (webbox-href b)) 0) (fx> (len (webbox-dom-id b)) 0) (fx= (webbox-kind b) 3) (fx= (webbox-kind b) 4)))
   ;; Classify one `WebBox` at document point `(x, y)` for click or hover hit-testing.
