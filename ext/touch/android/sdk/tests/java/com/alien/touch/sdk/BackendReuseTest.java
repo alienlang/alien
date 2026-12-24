@@ -290,7 +290,8 @@ public final class BackendReuseTest extends Instrumentation {
         ImageView untracked = new ImageView(context);
         group.addView(untracked);
 
-        AndroidViewChromeStyle.walkChrome(group, 0xFF1D192B, AndroidViewTypes.M3_TINT_LIGHT, map, null, 1, null, 0L);
+        AndroidViewChromeStyle.walkChrome(group, 0xFF1D192B, AndroidViewTypes.M3_TINT_LIGHT, map, null, 1,
+            null, 0L, null, 0L, false);
         check(iconNoFg.getImageTintList() == AndroidViewTypes.M3_TINT_LIGHT
             && (recNoFg.dirtyFlags & AndroidViewTypes.DIRTY_IMAGE_TINT) != 0,
             "M3 tint sets M3_TINT_LIGHT and DIRTY_IMAGE_TINT on tracked icon");

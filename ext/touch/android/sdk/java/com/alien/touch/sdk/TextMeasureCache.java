@@ -6,10 +6,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
 /**
- * Bounded four-way cache keyed by the original text and primitive font/constraint fields,
- * plus the package-private JNI bridge to freestanding Typed Alien-S SDK leaves
- * ({@code ext/touch/android/sdk/am_sdk_leaf_s.aln}). The SDK is intentionally native-only (zero Java
- * fallbacks, unlike the pure-Java fallbacks in {@code ext/touch/android/src/main/java/com/alien/touch/}).
+ * Bounded four-way cache keyed by the original text and primitive font/constraint fields, plus the package-private JNI
+ * bridge to freestanding Typed Alien-S SDK leaves ({@code ext/touch/android/sdk/am_sdk_leaf_s.aln}). The SDK is
+ * native-only (zero Java fallbacks, unlike {@code ext/touch/android/src/main/java/com/alien/touch/}).
  */
 final class TextMeasureCache {
     private static final int WAYS = 4;
@@ -75,8 +74,9 @@ final class TextMeasureCache {
         if (scalarOp(6, 9, 30, 0, 131072, 0) != (272L << 32 | 131073L)) {
             throw new UnsatisfiedLinkError("Incompatible SDK text plan");
         }
-        // Bind v1 must return valid (256) plus install-touch (2) for a lone swipe.
-        if (gestureOp(new long[BIND_WORDS], 6, 11, 1, 1, 0, 1, null) != 258) {
+        // A lone swipe installs touch; the checked timer must tag even an unarmed reply.
+        long[] binds = new long[BIND_WORDS];
+        if (gestureOp(binds, 6, 11, 1, 1, 0, 1, null) != 258 || gestureOp(binds, 8, 0, 0, 0, 0, 0, null) != 256) {
             throw new UnsatisfiedLinkError("Incompatible SDK bind plan");
         }
         // A nested active tab must prune its subtree, not restore it or return an untagged zero.
@@ -188,7 +188,7 @@ final class TextMeasureCache {
         return stateOp(6, buf, op, idx, a0, a1, 0, 0, null);
     }
 
-    /** Live: op 0 reset, tagged 4 (raw floats), 5 timer, 6 bind v1. Raw/test ABI: ops 1..3, untagged 4 (q4). */
+    /** Live: reset 0, bind 6, checked motion 7 and timer 8. Raw FSM ops 1..5 keep their original ABI. */
     static int gestureOp(long[] g, int op, long a0, long a1, long a2, long a3, long a4, long[] out) {
         return stateOp(7, g, op, a0, a1, a2, a3, a4, out);
     }
@@ -234,13 +234,8 @@ final class TextMeasureCache {
     private final String[] texts = new String[CAPACITY];
     private final MeasuredSize[] sizes = new MeasuredSize[CAPACITY];
 
-    /**
-     * Fast-path gate for single-line {@code paint.measureText}: admits printable ASCII
-     * ({@code 0x20..0x7E}), precomposed Latin-1 / Extended-A/B ({@code 0xA0..0x024F}, excluding
-     * soft hyphen {@code 0x00AD}), and General Punctuation dashes/quotes/bullets/ellipsis
-     * ({@code 0x2010..0x2027}, stopping strictly before U+2028/U+2029 line/paragraph separators
-     * and U+202A..U+202E bidi controls). Returns {@code false} for {@code null} input.
-     */
+    /** One-line {@code measureText} gate: printable ASCII, {@code 0xA0..0x024F} but not soft hyphen {@code 0x00AD}, and
+     * punctuation {@code 0x2010..0x2027} (stops before U+2028/U+2029 and bidi U+202A..U+202E). Null is not simple. */
     static boolean isSimpleSingleLineLtr(String s) {
         return (s != null) && isSimpleLtr(s);
     }

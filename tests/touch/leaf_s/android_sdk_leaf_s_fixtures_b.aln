@@ -47,6 +47,23 @@
       "    assert(am_sdk_s_gesture_op(g, 13, 4, 5, 0, INT64_MIN, down, 0, out) == -1);\n"
       "    assert(!memcmp(g, saved, sizeof g));\n"
       "    int32_t x = (int32_t)fbits(-1.5f), y = (int32_t)fbits(0.5f);\n"
+      "    int64_t work[13];\n"
+      "    assert(am_sdk_s_motion_plan(NULL, 13, 7, 5, x, y, down, 0, out, work, 13) == -1);\n"
+      "    assert(am_sdk_s_motion_plan(g, 12, 7, 5, x, y, down, 0, out, work, 13) == -1);\n"
+      "    assert(am_sdk_s_motion_plan(g, 13, 7, 5, x, y, down, 0, NULL, work, 13) == -1);\n"
+      "    assert(am_sdk_s_motion_plan(g, 13, 7, 5, x, y, down, 0, out, NULL, 13) == -1);\n"
+      "    assert(am_sdk_s_motion_plan(g, 13, 7, 5, x, y, down, 0, out, work, 12) == -1);\n"
+      "    assert(am_sdk_s_motion_plan(g, 13, 4, 5, x, y, down, 0, out, work, 13) == -1);\n"
+      "    assert(am_sdk_s_motion_plan(g, 13, 8, 5, x, y, down, 0, out, work, 13) == -1);\n"
+      "    for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) {\n"
+      "      assert(am_sdk_s_motion_plan(g, 13, 7, 5, x, y, bad[i], 0, out, work, 13) == -1);\n"
+      "    }\n"
+      "    assert(!memcmp(g, saved, sizeof g));\n"
+      "    assert(am_sdk_s_motion_plan(g, 13, 7, 5, x, y, down, 0, out, work, 13) == 259);\n"
+      "    assert(am_sdk_s_motion_plan(g, 13, 8, 0, 0, 0, 0, 0, out, work, 13) == 257 && g[4] == 2);\n"
+      "    assert(am_sdk_s_motion_plan(g, 13, 8, 0, 0, 0, 0, 0, out, work, 13) == 256 && g[4] == 2);\n"
+      "    assert(am_sdk_s_motion_plan(g, 13, 7, 9, x, y, d | 0x193, 0, out, work, 13) == 261);\n"
+      "    assert(g[0] == -1 && !memcmp(g + 5, saved + 5, 8 * sizeof *g));\n"
       "    assert(am_sdk_s_gesture_op(g, 13, 4, 5, x, y, down, 0, out) == 259);\n"
       "    assert(g[0] == 31 && g[1] == 5 && g[2] == -8 && g[3] == 8);\n"
       "    assert(am_sdk_s_gesture_op(g, 13, 4, 9, 0, 0, d | 0x192, 0, out) == 256 && g[0] == 31);\n"
@@ -349,7 +366,7 @@
       "      int code = 95 + i;\n"
       "      try {\n"
       "        texts[i].setTextColor(42);\n"
-      "        AndroidViewChromeStyle.walkChrome(tops[i], 7, null, null, null, 1, null, 0L);\n"
+      "        AndroidViewChromeStyle.walkChrome(tops[i], 7, null, null, null, 1, null, 0L, null, 0L, false);\n"
       "        if (texts[i].getCurrentTextColor() != 7) {\n"
       "          return code;\n"
       "        }\n"
@@ -414,7 +431,7 @@
       "      return 89;\n"
       "    }\n"
       "    seen.put(text, true);\n"
-      "    AndroidViewChromeStyle.walkChrome(root, 12, null, index, seen, 1, null, 0L);\n"
+      "    AndroidViewChromeStyle.walkChrome(root, 12, null, index, seen, 1, null, 0L, null, 0L, false);\n"
       "    if (!seen.containsKey(root) || text.getCurrentTextColor() != rec.fgColorArgb) {\n"
       "      return 90;\n"
       "    }\n"
@@ -429,7 +446,7 @@
       "        box.addView(late);\n"
       "      }\n"
       "    });\n"
-      "    AndroidViewChromeStyle.walkChrome(box, 7, null, index, null, 1, null, 0L);\n"
+      "    AndroidViewChromeStyle.walkChrome(box, 7, null, index, null, 1, null, 0L, null, 0L, false);\n"
       "    if (late.getCurrentTextColor() != 42 || box.getChildCount() != 2) {\n"
       "      return 91;\n"
       "    }\n"
@@ -440,7 +457,8 @@
       "    }\n"
       "    android.widget.ImageView image = new android.widget.ImageView(ctx);\n"
       "    root.addView(image);\n"
-      "    AndroidViewChromeStyle.walkChrome(root, 7, AndroidViewTypes.M3_TINT_DARK, index, null, 1, null, 0L);\n"
+      "    AndroidViewChromeStyle.walkChrome(root, 7, AndroidViewTypes.M3_TINT_DARK, index, null, 1,\n"
+      "        null, 0L, null, 0L, false);\n"
       "    if (text.getCurrentTextColor() != 7) {\n"
       "      return 93;\n"
       "    }\n"
@@ -840,7 +858,12 @@
       "    ref.bind(12, 12, 3);\n"
       "    long[] g = ref.pack(), got = new long[4], want = new long[4];\n"
       "    long down = 0x4000000000000092L;\n"
-      "    chk(TextMeasureCache.gestureOp(g, 4, 0, 0, 0, down, 0, g) == -1\n"
+      "    chk(TextMeasureCache.gestureOp(g, 7, 0, 0, 0, down, 0, g) == -1\n"
+      "        && TextMeasureCache.gestureOp(g, 7, 0, 0, 0, down, 0, new long[3]) == -1\n"
+      "        && TextMeasureCache.gestureOp(new long[12], 7, 0, 0, 0, down, 0, got) == -1\n"
+      "        && TextMeasureCache.gestureOp(g, 7, 0, 0, 0, 0, 0, got) == -1\n"
+      "        && TextMeasureCache.gestureOp(g, 8, 0, 0, 0, 0, 1, null) == -1\n"
+      "        && TextMeasureCache.gestureOp(g, 4, 0, 0, 0, down, 0, g) == -1\n"
       "        && TextMeasureCache.gestureOp(g, 4, 0, 0, 0, down, 0, new long[3]) == -1\n"
       "        && TextMeasureCache.gestureOp(g, 4, 0, 0, 0, down | 32, 0, got) == -1\n"
       "        && java.util.Arrays.equals(g, ref.pack()), \"motion rejects alias, short output and flags\");\n"
@@ -1439,7 +1462,12 @@
       (vec "leaf" "(> dist 128)" "(> dist 136)" "147")
       (vec "leaf" "(>= el 500)" "(> el 500)" "148")
       (vec "leaf" "(ptr-put-i64! ts 4 (bit-or bits 2))" "(ptr-put-i64! ts 4 10)" "149")
-      (vec "chrome" "g[4] = work[4];" "g[4] = 0;" "151")
+      (vec "leaf" "(ptr-put-i64! g i (ptr-load-i64 work i))"
+           "(ptr-put-i64! g i (if (and (= event -1) (= i 4)) 0 (ptr-load-i64 work i)))" "151")
+      (vec "leaf" "(if (= op 8) reply (- reply 256))" "(if (= op 8) reply (- reply 255))" "137")
+      (vec "leaf" "(and (!= op 7) (!= op 8))" "(!= op 7)" "67")
+      (vec "leaf" "(ptr-put-i64! out 3 el)" "(ptr-put-i64! out 3 4294967396)" "141")
+      (vec "leaf" "(ptr-put-i64! ts 2 x_q4)" "(ptr-put-i64! ts 2 4294967288)" "137")
       (vec "leaf" "(ptr-put-i64! ts 4 bits)" "(ptr-put-i64! ts 4 3)" "141")
       (vec "leaf" "(and (!= action 0) (= (bit-and a3 1) 0)) (return 256)"
            "(or (= action 1) (and (!= action 0) (= (bit-and a3 1) 0))) (return 256)" "141")
@@ -1829,7 +1857,7 @@
       "        rb.fgColorArgb = fg;\n"
       "        oldFg(vb, rb, fg);\n"
       "      } else {\n"
-      "        AndroidViewChromeStyle.m3ViewColor(va, ra, ccol, tl, mode);\n"
+      "        AndroidViewChromeStyle.m3ViewColor(va, ra, ccol, tl, mode, null, 0L, null, 0L, false);\n"
       "        if (mode == 0) oldTint(vb, ccol, tl, rb);\n"
       "        else oldRestore(vb, rb);\n"
       "      }\n"

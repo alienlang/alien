@@ -46,10 +46,7 @@ import java.util.Arrays;
 
 import static com.alien.touch.sdk.TextMeasureCache.poolTypoOp;
 
-/**
- * Package-private state records, pooled views, dirty-flag masks, pure helpers, and the sample-Activity
- * host base shared across AndroidViewBackend, its presentation/chrome helpers, and the SDK Activities.
- */
+/** State records, pooled views, dirty flags, helpers and sample-Activity host shared by the backend and SDK apps. */
 final class AndroidViewTypes {
 
     private AndroidViewTypes() {}
@@ -73,11 +70,8 @@ final class AndroidViewTypes {
     static final int DIRTY_IMAGE_TINT = 1 << 16;
     static final int DIRTY_IMAGE_DRAWABLE = 1 << 17;
 
-    /**
-     * ScrollView wrapper hosting a bounded rebased AlienLayoutViewGroup surface. Its scroll host state (jump/gen
-     * watermarks, LazyList window, deferred physical offset, velocity sampling) lives in {@link #ss} and runs in
-     * Typed Alien-S (am_sdk_s_scroll_host_op / am_sdk_s_list_window_op); Java only moves the View.
-     */
+    /** ScrollView wrapper over a bounded rebased surface. Its scroll host state ({@link #ss}: watermarks, LazyList
+     * window, deferred offset, velocity) runs in am_sdk_s_scroll_host_op / list_window_op; Java moves the View. */
     static final class AlienScrollView extends ScrollView {
         final AndroidViewBackend host;
         final long nodeId;
@@ -366,11 +360,14 @@ final class AndroidViewTypes {
         return tf;
     }
 
-    /**
-     * Single typography write path for TextView nodes: op 11=size q4, 12=color, 13=weight, 14=max lines,
-     * 15=gravity. Pooled views dedup against their applied style in Typed Alien-S (am_sdk_s_pool_typo_op);
-     * other TextViews skip only a color already applied as a single non-stateful list.
-     */
+    /** Already a single non-stateful list of value; custom getters may reenter. */
+    static boolean showsColor(TextView tv, int value) {
+        ColorStateList cur = tv.getTextColors();
+        return cur != null && !cur.isStateful() && cur.getDefaultColor() == value;
+    }
+
+    /** TextView typography writes: op 11=size q4, 12=color, 13=weight, 14=max lines, 15=gravity. Pooled views dedup in
+     * am_sdk_s_pool_typo_op; other TextViews skip only a color they already show. */
     static void applyTypo(View v, int op, int value, float scaledDensity) {
         if (!(v instanceof TextView)) return;
         TextView tv = (TextView) v;
@@ -380,9 +377,8 @@ final class AndroidViewTypes {
             int extra = (op == 11) ? Float.floatToRawIntBits(scaledDensity)
                 : ((op == 12 && v instanceof PooledButton) ? 1 : 0);
             if (poolTypoOp(typo, op, 0, value, extra) == 0) return;
-        } else if (op == 12) {
-            ColorStateList cur = tv.getTextColors();
-            if (cur != null && !cur.isStateful() && cur.getDefaultColor() == value) return;
+        } else if (op == 12 && showsColor(tv, value)) {
+            return;
         }
         if (op == 11) tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(value, scaledDensity));
         else if (op == 12) tv.setTextColor(value);
@@ -760,12 +756,8 @@ final class AndroidViewTypes {
         }
     }
 
-    /**
-     * Shared lifecycle of the sample Activities: root container, backend/host wiring, Back dispatch,
-     * configuration changes, teardown, and the coalesced viewport/insets pipeline. Its state machine
-     * (pending layout size, post coalescing, env-invalidate latch, inset clamping, change detection and
-     * px -> q4) runs in Typed Alien-S (am_sdk_s_viewport_op); Java only reads platform values and sends.
-     */
+    /** Sample Activity lifecycle: root, backend/host wiring, Back, config changes, teardown and coalesced insets. The
+     * viewport state machine runs in Typed Alien-S (am_sdk_s_viewport_op); Java only reads platform values. */
     abstract static class HostActivity extends Activity {
         /* am_sdk_s_viewport_op state: [0..4] pending safe top/bot/left/right/ime px, [5..11] last committed
          * w/h/top/bot/left/right/ime px (-1 = never sent), [12..18] candidate, [19..20] pending layout w/h

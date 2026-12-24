@@ -2106,6 +2106,66 @@
       (let ((flags i64 (bit-or (bit-and a3 12) (bit-or (if (= action 1) 1 0) (if (= (bit-and a3 18) 18) 2 0)))))
         (return (+ 256 (call-leaf am_sdk_s_gesture_sample g g_len a0 x y flags a4 out)))))))
 
+;; Checked listener transaction: 7 = tagged MotionEvent, 8 = timer. Work (13 words) and out (4 words) are
+;; disjoint native scratch, never published on rejection. Only the five FSM words can change on success.
+(def am_sdk_s_motion_plan ((g (ptr i64 mut)) (n i64) (op i64) (ms i64) (x i64) (y i64) (facts i64) (sy i64)
+                           (out (ptr i64 mut)) (work (ptr i64 mut)) (wn i64)) -> i64
+  (if (or (ptr-null? g) (!= n 13) (ptr-null? work) (!= wn 13) (ptr-null? out)
+          (and (!= op 7) (!= op 8)) (and (= op 7) (= (bit-and facts 128) 0))
+          (and (= op 8) (or (!= facts 0) (!= ms 0) (!= x 0) (!= y 0) (!= sy 0)))) (return -1))
+  (let ((i i64 0))
+    (while (< i 13)
+      (ptr-put-i64! work i (ptr-load-i64 g i))
+      (set! i (+ i 1))))
+  (let* ((reply i64 (call-leaf am_sdk_s_gesture_op work wn (- op 3) ms x y facts sy out))
+         (act i64 (if (= op 8) reply (- reply 256)))
+         (event i64 (if (= op 8) -1 (bit-and (shr facts 8) 255)))
+         (pid i64 (ptr-load-i64 g 0)) (next i64 (ptr-load-i64 work 0))
+         (bits i64 (ptr-load-i64 g 4)) (flags i64 (ptr-load-i64 work 4))
+         (lp i64 (ptr-load-i64 g 5)))
+    ;; Check the full-width reply and staged state independently of the FSM before narrowing for JNI.
+    (if (or (< act 0) (> act 25)) (return -1))
+    (if (and (!= event 0) (or (!= (ptr-load-i64 work 1) (ptr-load-i64 g 1))
+                              (!= (ptr-load-i64 work 2) (ptr-load-i64 g 2))
+                              (!= (ptr-load-i64 work 3) (ptr-load-i64 g 3)))) (return -1))
+    (cond
+      ((= event -1)
+       (let ((armed i64 (if (and (!= lp 0) (= (bit-and bits 7) 0) (!= pid -1)) 1 0)))
+         (if (or (!= act armed) (!= next pid) (!= flags (if (= armed 1) 2 bits))) (return -1))))
+      ((= event 0)
+       (if (or (!= act (if (and (!= (bit-and facts 2) 0) (!= lp 0)) 3 1))
+               (!= next (bit-and (shr facts 16) 31)) (!= (ptr-load-i64 work 1) ms) (!= flags 0)
+               (< (ptr-load-i64 work 2) -2147483648) (> (ptr-load-i64 work 2) 2147483647)
+               (< (ptr-load-i64 work 3) -2147483648) (> (ptr-load-i64 work 3) 2147483647)) (return -1)))
+      ((or (= event 3) (= event 5))
+       (if (or (!= act 1) (!= next -1) (!= flags (bit-or bits 4))) (return -1)))
+      ((= (bit-and facts 1) 0)
+       (if (or (!= act 0) (!= next pid) (!= flags bits)) (return -1)))
+      ((!= event 1)
+       (if (or (> act 1) (!= next pid) (!= flags (bit-or bits act))) (return -1)))
+      (t
+       ;; UP releases the pointer. A fired timer consumes UP, and a second pointer suppresses classification.
+       (if (or (!= next -1) (and (!= flags bits) (!= flags (bit-or bits 1)))) (return -1))
+       (cond
+         ((!= (bit-and bits 2) 0) (if (!= act 5) (return -1)))
+         ((or (!= (bit-and bits 4) 0) (!= (bit-and facts 19) 19)) (if (!= act 1) (return -1)))
+         ((= act 9) (if (or (!= flags 0) (= lp 0)) (return -1)))
+         ((= act 25)
+          (if (or (!= flags 1) (= (ptr-load-i64 g 9) 0) (!= (bit-and facts 8) 0) (!= sy 0)
+                  (< (ptr-load-i64 out 1) 1024) (> (ptr-load-i64 out 1) 536870911)) (return -1)))
+         ((= act 17)
+          (if (or (!= flags 1) (= (ptr-load-i64 g 7) 0) (< (ptr-load-i64 out 0) 1)
+                  (> (ptr-load-i64 out 0) (if (!= (bit-and facts 4) 0) 2 4))
+                  (< (ptr-load-i64 out 3) 1) (> (ptr-load-i64 out 3) 500)
+                  (< (ptr-load-i64 out 1) -536870912) (> (ptr-load-i64 out 1) 536870911)
+                  (< (ptr-load-i64 out 2) -536870912) (> (ptr-load-i64 out 2) 536870911)) (return -1)))
+         (t (if (!= act 1) (return -1))))))
+    (let ((i i64 0))
+      (while (< i 5)
+        (ptr-put-i64! g i (ptr-load-i64 work i))
+        (set! i (+ i 1))))
+    (return (+ 256 act))))
+
 ;; Shared MOVE/UP transition for q4 callers and the physical MotionEvent adapter. Only UP can dispatch.
 (def am_sdk_s_gesture_sample ((g (ptr i64 mut)) (g_len i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
                               (out (ptr i64 mut))) -> i64
