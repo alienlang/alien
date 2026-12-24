@@ -122,7 +122,9 @@
   ;; Flattens a list of line lists in order.
   (def cat-lines ((xs (list (list str)))) -> (list str) (_cu/cat-acc (reverse xs) nil))
 
-  ;; Tail loop for for-n.
+  ;; Return blocks in callback order. Direct cat-acc shifts nursery collections into wide batches,
+  ;; promoting partial results; the private accumulator can be reversed in place.
+  ;; @opt-hot
   (def- for-acc ((i i64) (n i64) (gen (fn (i64) (list str))) (acc (list (list str)))) -> (list (list str))
     (if (fx>= i n) (reverse acc) (for-acc (fx+ i 1) n gen (cons (funcall gen i) acc))))
 
