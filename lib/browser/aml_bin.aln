@@ -28,7 +28,7 @@
       (crc32-ieee-str (crc32-ieee-str 0 buf 0 16) buf 20 (fx- n 20))))
   ;; Fast local unsigned byte-order less-than comparison (avoids cross-module calls in hot STRS loop).
   (def- bytes-lt-go? ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool (cond ((and (fx>= i na) (fx>= i nb)) nil)
-      ((fx>= i na) t) ((fx>= i nb) nil) (t (let ((ba (lim/lim-b-at a i)) (bb (lim/lim-b-at b i))) (cond ((fx< ba bb) t)
+      ((fx>= i na) t) ((fx>= i nb) nil) (t (let ((ba (byte a i)) (bb (byte b i))) (cond ((fx< ba bb) t)
            ((fx> ba bb) nil) (t (bytes-lt-go? a b (fx+ i 1) na nb)))))))
   ;; Skip the common prefix 4 bytes at a time with big-endian word compares, then finish byte-wise.
   (def- bytes-lt-w4? ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool (if (or (fx> (fx+ i 4) na) (fx> (fx+ i 4) nb))
@@ -40,9 +40,13 @@
     (if (fx>= pos end) -1 (let ((b (byte buf pos))) (cond ((or (fx= sh 28) (fx< b 128))
       (if (or (and (fx= sh 28) (or (fx>= b 128) (fx> b 15) (fx= b 0))) (and (fx> sh 0) (fx= b 0))) -1 (fxor (fxshl (fx+ pos 1) 32) (fxor acc (fxshl b sh)))))
       (t (read-uv-pk-go buf (fx+ pos 1) end (fx+ sh 7) (fxor acc (fxshl (fxand b 127) sh))))))))
+  ;; Inline 1-byte (< 128) fast-path macro for zero-alloc packed uvarint decoding (avoids call overhead on 99% of IDs/counts).
+  (defmacro read-uv-pk-m (buf pos end)
+    `(let ((uv--b ,buf) (uv--p ,pos) (uv--e ,end))
+       (if (fx>= uv--p uv--e) -1 (let ((uv--c (byte uv--b uv--p)))
+         (if (fx< uv--c 128) (fxor (fxshl (fx+ uv--p 1) 32) uv--c) (read-uv-pk-go uv--b (fx+ uv--p 1) uv--e 7 (fxand uv--c 127)))))))
   ;; Zero-alloc packed canonical LEB128 uvarint entrypoint: 1-byte fast path returning `(next-pos << 32) | val` or -1.
-  (def- read-uv-pk ((buf str) (pos i64) (end i64)) -> i64
-    (if (fx>= pos end) -1 (let ((b (byte buf pos))) (if (fx< b 128) (fxor (fxshl (fx+ pos 1) 32) b) (read-uv-pk-go buf (fx+ pos 1) end 7 (fxand b 127))))))
+  (def- read-uv-pk ((buf str) (pos i64) (end i64)) -> i64 (read-uv-pk-m buf pos end))
   ;; Canonical LEB128 uvarint reader returning `Result (val . next-pos)` for STRS/EXT/section headers.
   (def- read-uvarint ((buf str) (pos i64) (end i64)) -> (res/Result (pair i64 i64) str)
     (let ((pk (read-uv-pk buf pos end))) (if (fx< pk 0) (res/Err "ERR_BINARY:") (res/Ok (cons (fxand pk 4294967295) (fxshr pk 32))))))
@@ -50,25 +54,21 @@
   ;; Uses the word/SIMD scanners: a NUL strictly before the first high-bit byte reports 1, any high-bit byte 2.
   (def- ascii-scan-code ((s str) (i i64) (n i64)) -> i64 (let* ((na (bytes-find-non-ascii s i)) (nul (bytes-find-byte s i 0)))
       (cond ((and (fx>= nul 0) (fx< nul n) (fx< nul na)) 1) ((fx< na n) 2) (t 0))))
-  ;; Unified STRS section decoder (v2: uvarint length + optional clean-ASCII fast path; v1: u32 length).
+  ;; Unified STRS section decoder (v2: zero-alloc read-uv-pk-m + clean-ASCII fast path; v1: u32 length).
   (def- decode-strs-any-loop ((buf str) (pos i64) (end i64) (rem i64) (prev str) (has-prev bool)
                               (v2? bool) (clean bool) (cum-bytes i64) (max-bytes i64) (acc (list str))) -> (res/Result (vec str) str)
     (if (fx= rem 0)
       (if (not (fx= pos end)) (res/Err "ERR_BINARY:") (res/Ok (apply vec (reverse acc))))
-      (let ((rlp
-              (cond
-                (v2? (read-uvarint buf pos end))
-                ((fx> (fx+ pos 4) end) (res/Err "ERR_BINARY:"))
-                (t (res/Ok (cons (enc/aml-u32-le-str buf pos) (fx+ pos 4)))))))
-        (match rlp ((res/Err e) (res/Err e))
-          ((res/Ok lp)
-           (let* ((sl (car lp)) (p1 (cdr lp)) (p2 (fx+ p1 sl)))
-             (if (or (and v2? (fx> sl 65536)) (fx> p2 end) (fx> sl (fx- max-bytes cum-bytes))) (res/Err "ERR_LIMIT:")
-               (let* ((s (ss buf p1 p2)) (sc (if clean 0 (ascii-scan-code s 0 sl))))
-                 (cond
-                   ((and (fx= sc 2) (not (utf8-ok? s))) (res/Err "ERR_UTF8:"))
-                   ((or (fx= sc 1) (and (fx= sc 2) (str-has-nul? s 0 sl)) (and has-prev (not (bytes-lt? prev s)))) (res/Err "ERR_BINARY:"))
-                   (t (decode-strs-any-loop buf p2 end (fx- rem 1) s t v2? clean (fx+ cum-bytes sl) max-bytes (cons s acc))))))))))))
+      (let ((pk (cond (v2? (read-uv-pk-m buf pos end)) ((fx> (fx+ pos 4) end) -1)
+                      (t (fxor (fxshl (fx+ pos 4) 32) (bytes-u32-at buf pos))))))
+        (if (fx< pk 0) (res/Err "ERR_BINARY:")
+          (let* ((sl (fxand pk 4294967295)) (p1 (fxshr pk 32)) (p2 (fx+ p1 sl)))
+            (if (or (and v2? (fx> sl 65536)) (fx> p2 end) (fx> sl (fx- max-bytes cum-bytes))) (res/Err "ERR_LIMIT:")
+              (let* ((s (ss buf p1 p2)) (sc (if clean 0 (ascii-scan-code s 0 sl))))
+                (cond
+                  ((and (fx= sc 2) (not (utf8-ok? s))) (res/Err "ERR_UTF8:"))
+                  ((or (fx= sc 1) (and (fx= sc 2) (str-has-nul? s 0 sl)) (and has-prev (not (bytes-lt? prev s)))) (res/Err "ERR_BINARY:"))
+                  (t (decode-strs-any-loop buf p2 end (fx- rem 1) s t v2? clean (fx+ cum-bytes sl) max-bytes (cons s acc)))))))))))
   ;; Decode STRS v1 or v2 section.
   (def- decode-strs-sec-any ((buf str) (off i64) (slen i64) (v2? bool) (lims lim/BrowserLimits)) -> (res/Result (vec str) str)
     (let* ((end (fx+ off slen))
@@ -146,11 +146,8 @@
                                           (and (not (fx= (fxand em 32) 0)) (or (fx>= (car isp) (len strs)) (fx= (len (at strs (car isp))) 0))))
                                     (res/Err "ERR_BINARY:")
                                     (res/Ok (vec (vec (car flp) aid aa ab) (at pr 0) (at pr 1) (car isp) (cdr isp)))))))))))))))))))))))
-  ;; Strict allowlist of node kinds guaranteed audit-free in sec_validate/audit-node
-  ;; (excludes NK-LINK, NK-IMG, NK-SVG, NK-EMBED; includes reactive bindings whose expr_id is already verified).
-  (def- kind-audit-free? ((k i64)) -> bool (or (and (fx>= k (ast/NK-PAGE)) (fx<= k (ast/NK-BR))) (fx= k (ast/NK-TEXT))
-        (and (fx>= k (ast/NK-FLOW)) (fx<= k (ast/NK-SELECT))) (and (fx>= k (ast/NK-BIND-TEXT)) (fx<= k (ast/NK-FOR-EACH)))))
-  (def- kind-needs-audit? ((k i64)) -> bool (not (kind-audit-free? k)))
+  ;; Bitmask of node kinds needing sec_validate/audit-node: NK-LINK(31), NK-IMG(32), NK-SVG(33), NK-EMBED(47).
+  (def- kind-needs-audit? ((k i64)) -> bool (not (fx= (fxand (fxshr 140752520740864 k) 1) 0)))
   ;; Flat 1-level parent frame for O(1)-stack iterative NODE v2 decoding (eliminates nested vec-set copy on every child!).
   (struct V2Frame (k i64) (fl i64) (sid i64) (aid i64) (aa i64) (ab i64) (rem i64) (depth i64)
     (txt str) (ps (list ast/AmlProp)) (acc (list ast/AmlNode)))
@@ -205,8 +202,8 @@
   (def- v2-push-stk ((stk (list V2Frame)) (rem i64) (depth i64) (acc (list ast/AmlNode)) (nfr V2Frame)) -> (list V2Frame)
     (let ((p (car stk)))
       (cons nfr (cons (make-v2frame (v2frame-k p) (v2frame-fl p) (v2frame-sid p) (v2frame-aid p) (v2frame-aa p) (v2frame-ab p) rem depth (v2frame-txt p) (v2frame-ps p) acc) (cdr stk)))))
-  ;; Single-function self-tail-recursive NODE v2 decoder: keeps top rem/acc in loop params (zero sibling V2Frame alloc)
-  ;; and inlines !has-ext leaf/push fast path (zero res/Ok & V2Leaf/V2Push heap allocs on common nodes!).
+  ;; Single-function self-tail-recursive NODE v2 decoder: keeps top rem/acc in loop params, uses 1-instruction NK bitmasks
+  ;; on !has-ext fast path (0..50: uses-str-no-input = 149565793632256, needs-audit = 140752520740864), and skips extra leaf hops.
   (def- decode-v2-loop ((cx V2Ctx) (cur (? ast/AmlNode)) (stk (list V2Frame)) (rem i64) (acc (list ast/AmlNode))
                         (pos i64) (cnt i64) (umask i64) (umap (map i64 bool)) (hs bool))
       -> (res/Result (tuple ast/AmlNode i64 i64 i64 (map i64 bool) bool) str)
@@ -219,22 +216,29 @@
                 (let ((pfr (car rst))) (decode-v2-loop cx done rst (v2frame-rem pfr) (v2frame-acc pfr) pos cnt umask umap hs)))))))
       (let* ((depth (v2frame-depth (car stk))) (buf (v2ctx-buf cx)) (end (v2ctx-end cx)) (nc-max (v2ctx-nc-max cx))) (cond
           ((or (fx> depth (v2ctx-max-d cx)) (fx>= cnt nc-max)) (res/Err "ERR_LIMIT:"))
-          ((or (fx>= pos end) (fx>= (fxand (byte buf pos) 63) (ast/NK-COUNT))) (res/Err "ERR_BINARY:"))
+          ((or (fx>= pos end) (fx>= (fxand (byte buf pos) 63) 51)) (res/Err "ERR_BINARY:"))
           ((fx= (fxand (byte buf pos) 128) 0)
-           (let* ((tag (byte buf pos)) (k (fxand tag 63)) (scnt (v2ctx-styl-cnt cx)) (strs (v2ctx-strs cx)) (spk (read-uv-pk buf (fx+ pos 1) end)))
+           (let* ((tag (byte buf pos)) (k (fxand tag 63)) (scnt (v2ctx-styl-cnt cx)) (strs (v2ctx-strs cx)) (spk (read-uv-pk-m buf (fx+ pos 1) end)))
              (if (or (fx< spk 0) (fx>= (fxand spk 4294967295) scnt)) (res/Err "ERR_BINARY:")
                (let* ((sid (fxand spk 4294967295)) (p1 (fxshr spk 32))
-                      (stpk (if (and (ast/node-kind-uses-str? k) (not (fx= k (ast/NK-INPUT))))
-                              (read-uv-pk buf p1 end) (fxor (fxshl p1 32) (ast/SENTINEL-STR-NONE)))))
-                 (if (fx< stpk 0) (res/Err "ERR_BINARY:") (let ((str-id0 (fxand stpk 4294967295)) (p2 (fxshr stpk 32)))
-                     (if (not (node-kind-ok? k 0 sid (ast/SENTINEL-ACTION-NONE) str-id0 0 0 scnt (v2ctx-ep-cnt cx) (v2ctx-h-cnt cx) (v2ctx-e-cnt cx) (len strs))) (res/Err "ERR_BINARY:")
-                       (let* ((txt (if (fx= str-id0 (ast/SENTINEL-STR-NONE)) "" (vec-ref strs str-id0))) (um1 (if (fx<= scnt 60) (fxor umask (fxshl 1 sid)) umask))
-                              (mp1 (if (fx<= scnt 60) umap (put umap sid t))) (cnt1 (fx+ cnt 1)) (hs1 (or hs (kind-needs-audit? k))))
-                         (if (fx= (fxand tag 64) 0) (decode-v2-loop cx (ast/make-amlnode k 0 sid (ast/SENTINEL-ACTION-NONE) txt 0 0 nil nil) stk rem acc p2 cnt1 um1 mp1 hs1)
-                           (let ((cpk (read-uv-pk buf p2 end)))
+                      (uses-s? (not (fx= (fxand (fxshr 149565793632256 k) 1) 0)))
+                      (stpk (if uses-s? (read-uv-pk-m buf p1 end) (fxor (fxshl p1 32) 4294967295))))
+                 (if (fx< stpk 0) (res/Err "ERR_BINARY:")
+                   (let ((str-id0 (fxand stpk 4294967295)) (p2 (fxshr stpk 32)))
+                     (if (or (and uses-s? (fx>= str-id0 (len strs)))
+                             (and (fx>= k 47) (if (fx= k 47) (fx<= (v2ctx-ep-cnt cx) 0) (fx<= (v2ctx-e-cnt cx) 0))))
+                       (res/Err "ERR_BINARY:")
+                       (let* ((txt (if uses-s? (vec-ref strs str-id0) "")) (um1 (if (fx<= scnt 60) (fxor umask (fxshl 1 sid)) umask))
+                              (mp1 (if (fx<= scnt 60) umap (put umap sid t))) (cnt1 (fx+ cnt 1))
+                              (hs1 (or hs (not (fx= (fxand (fxshr 140752520740864 k) 1) 0)))))
+                         (if (fx= (fxand tag 64) 0)
+                           (let ((nd (ast/make-amlnode k 0 sid 65535 txt 0 0 nil nil)))
+                             (if (fx> rem 1) (decode-v2-loop cx nil stk (fx- rem 1) (cons nd acc) p2 cnt1 um1 mp1 hs1)
+                               (decode-v2-loop cx nd stk rem acc p2 cnt1 um1 mp1 hs1)))
+                           (let ((cpk (read-uv-pk-m buf p2 end)))
                              (if (or (fx< cpk 0) (fx= (fxand cpk 4294967295) 0) (fx> (fxand cpk 4294967295) (fx- nc-max cnt1))) (res/Err "ERR_BINARY:")
                                (let ((cc (fxand cpk 4294967295)))
-                                 (decode-v2-loop cx nil (v2-push-stk stk rem depth acc (make-v2frame k 0 sid (ast/SENTINEL-ACTION-NONE) 0 0 cc (fx+ depth 1) txt nil nil))
+                                 (decode-v2-loop cx nil (v2-push-stk stk rem depth acc (make-v2frame k 0 sid 65535 0 0 cc (fx+ depth 1) txt nil nil))
                                    cc nil (fxshr cpk 32) cnt1 um1 mp1 hs1)))))))))))))
           (t (match (decode-v2-general-step cx pos depth cnt umask umap hs) ((res/Err e) (res/Err e))
                ((res/Ok stp) (match stp ((V2Leaf nd p1 c1 u1 m1 h1) (decode-v2-loop cx nd stk rem acc p1 c1 u1 m1 h1))
@@ -263,7 +267,7 @@
                     (res/Err "ERR_BINARY:") (res/Ok (cons (at nr 0) (at nr 5)))))))))))))
   ;; Check that s[i..end) contains only zero bytes (canonical alignment padding).
   (def- all-zero-bytes? ((s str) (i i64) (end i64)) -> bool (cond ((fx>= i end) t)
-      ((fx= (lim/lim-b-at s i) 0) (all-zero-bytes? s (fx+ i 1) end)) (t nil)))
+      ((fx= (byte s i) 0) (all-zero-bytes? s (fx+ i 1) end)) (t nil)))
   ;; Align length up to 4-byte boundary.
   (def- align4 ((n i64)) -> i64 (fxand (fx+ n 3) -4))
   ;; Verify section directory tags, alignment, contiguity, and zero pad bytes; returns vec of (pair off len).
@@ -318,7 +322,7 @@
                   (if (not (fx= (cdr r4) end)) (res/Err "ERR_BINARY:")
                     (res/Ok (ast/make-capmanifest cm sq (at o3 0) (at o3 1) (at o3 2) (car r4)))))))))))))
   ;; Check NUL byte presence in string slice.
-  (def- str-has-nul? ((s str) (i i64) (n i64)) -> bool (cond ((fx>= i n) nil) ((fx= (lim/lim-b-at s i) 0) t)
+  (def- str-has-nul? ((s str) (i i64) (n i64)) -> bool (cond ((fx>= i n) nil) ((fx= (byte s i) 0) t)
       (t (str-has-nul? s (fx+ i 1) n))))
   ;; Decode META section (exact 12 bytes).
   (def- decode-meta-sec ((buf str) (off i64) (slen i64) (strs (vec str))) -> (res/Result ast/AmlMeta str)
