@@ -742,7 +742,7 @@
        "--emit-modulemap path aliases the --emit-header path")
       (t nil))))
 
-;; Run opt-in static warnings (`--warn=...`) on `file-p`, emitting stderr/JSON output (remapped for .al) and failing under `-Werror`.
+;; Run opt-in static warnings (`--warn=...`) on `file-p`, emitting stderr/JSON output (remapped for .alh) and failing under `-Werror`.
 (def- xac-run-static-warnings ((opts xac-Opts) (file-p str) (t0 i64)) -> (xac-Result any) (!io !fs !exec !try)
   (let* ((mask (map-get-or opts "warn-mask" 0))
          (is-json (not (null (get opts "json"))))

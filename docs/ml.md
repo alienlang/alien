@@ -524,7 +524,7 @@ Here is the core training step from [`examples/ml/guide/guide_01_minigpt.aln`](.
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 /// Compact Alien S-expr (from examples/ml/guide/guide_01_minigpt.aln)

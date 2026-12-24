@@ -26,11 +26,11 @@
   (let* ((proj (sh/path-join td "proj"))
          (_mk (sh/mkdir-p proj))
          (h-p (sh/path-join proj "helper.aln"))
-         (app-p (sh/path-join proj "app.al"))
-         (wrong-p (sh/path-join proj "wrong.al"))
-         (rt-err-p (sh/path-join proj "rt_err.al"))
+         (app-p (sh/path-join proj "app.alh"))
+         (wrong-p (sh/path-join proj "wrong.alh"))
+         (rt-err-p (sh/path-join proj "rt_err.alh"))
          (bad-h-p (sh/path-join proj "bad_helper.aln"))
-         (bad-app-p (sh/path-join proj "bad_app.al"))
+         (bad-app-p (sh/path-join proj "bad_app.alh"))
          (_w1 (write-file h-p "(module helper (export dbl) (def dbl ((x i64)) -> i64 (* x 2)))\n"))
          (_w2 (write-file app-p "import helper as h;\npub fn main() -> i64 { h::dbl(21) }\n"))
          (_w3 (write-file wrong-p "pub fn main() -> i64 { 99 }\n"))
@@ -38,18 +38,18 @@
          (_w5 (write-file bad-h-p "(module bad_helper (export broken) (def broken ((x i64)) -> i64 (+ x \"nope\")))\n"))
          (_w6 (write-file bad-app-p "import bad_helper as bh;\npub fn main() -> i64 { bh::broken(1) }\n"))
          (f1 (chk (alien-run-expect-p (list "--lib-dir" "lib" "--file" app-p "--run" "main") "42")
-                  "sibling .aln import from proj/app.al returns exact 42" fails))
-         ;; Planted wrong-return-value negative test: first prove wrong.al exits 0 printing "99", THEN prove expecting "42" fails closed!
+                  "sibling .aln import from proj/app.alh returns exact 42" fails))
+         ;; Planted wrong-return-value negative test: first prove wrong.alh exits 0 printing "99", THEN prove expecting "42" fails closed!
          (f2a (chk (alien-run-expect-p (list "--file" wrong-p "--run" "main") "99")
                    "planted wrong-return-value fixture actually exits 0 and prints 99" f1))
          (f2 (chk (not (alien-run-expect-p (list "--file" wrong-p "--run" "main") "42"))
                   "planted wrong-return-value test (rc=0, val=99 != 42) fails closed" f2a))
-         ;; Imported-module error MUST report real compile error without fabricating .al carets into bad_app.al!
+         ;; Imported-module error MUST report real compile error without fabricating .alh carets into bad_app.alh!
          (ri (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" bad-app-p "--check-only") ""))
          (f3 (chk (and (not (fx= (at ri 0) 0))
                        (s/contains (at ri 2) "Type error")
                        (not (s/contains (at ri 2) (cat bad-app-p ":"))))
-                  "imported .aln module Type error does not fabricate .al line:col carets" f2))
+                  "imported .aln module Type error does not fabricate .alh line:col carets" f2))
          ;; Runtime stderr pass-through untouched under --run!
          (rr (sh/exec-cmd (list "build/alien" "--file" rt-err-p "--run" "main") "")))
     (chk (and (not (fx= (at rr 0) 0)) (s/contains (at rr 2) "fail-now"))
@@ -57,10 +57,10 @@
 
 ;; Test ALMAP1 provenance: stock spanless compiler errors (`location: null` + labeled notes), `--warn` exact spans, and malformed map rejection.
 (def- test-almap1-provenance ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
-  (let* ((type-p (sh/path-join td "type_err.al"))
-         (cap-p (sh/path-join td "cap_err.al"))
-         (unb-p (sh/path-join td "unbound.al"))
-         (warn-p (sh/path-join td "warn_me.al"))
+  (let* ((type-p (sh/path-join td "type_err.alh"))
+         (cap-p (sh/path-join td "cap_err.alh"))
+         (unb-p (sh/path-join td "unbound.alh"))
+         (warn-p (sh/path-join td "warn_me.alh"))
          (_w1 (write-file type-p "fn bad_ty(x: i64) -> i64 { x + \"oops\" }\npub fn main() -> i64 { bad_ty(1) }\n"))
          (_w2 (write-file cap-p "fn bad_cap() -> i64 { print(\"no-io\"); 0 }\npub fn main() -> i64 { bad_cap() }\n"))
          (_w3 (write-file unb-p "pub fn main() -> i64 { missing_var + 1 }\n"))
@@ -85,10 +85,10 @@
                        (s/contains (at rw1 1) (cat "\"file\":\"" warn-p "\""))
                        (s/contains (at rw1 1) "\"warnings\":[{")
                        (s/contains (at rw1 1) "\"line\":1"))
-                  "--check-only --warn=unused --json emits non-empty warnings with exact remapped .al file & line 1" f3))
+                  "--check-only --warn=unused --json emits non-empty warnings with exact remapped .alh file & line 1" f3))
          (rw2 (sh/exec-cmd (list "build/alien" "--file" warn-p "--check-only" "--warn=unused" "-Werror" "--json") ""))
          (f5 (chk (and (not (fx= (at rw2 0) 0)) (s/contains (at rw2 1) warn-p))
-                  "--warn=unused -Werror --json fails closed with remapped .al path" f4))
+                  "--warn=unused -Werror --json fails closed with remapped .alh path" f4))
          (rw3 (sh/exec-cmd (list "build/alien" "--file" warn-p "--check-only" "--warn=unused" "--diag-format" "plain") ""))
          (f6 (chk (and (fx= (at rw3 0) 0) (s/contains (at rw3 2) (cat warn-p ":")) (not (s/contains (at rw3 2) "-->")))
                   "--diag-format plain remaps locations without caret snippets" f5))
@@ -97,24 +97,24 @@
          (gen-s "(def main () -> i64 1)\n")
          (sh-s (sm/sha256-hex src-s))
          (sh-g (sm/sha256-hex gen-s))
-         (good-map (cat "ALMAP1\nsrc \"a.al\"\ngen \"a.aln\"\ngen_sha256 " sh-g "\nsrc_sha256 " sh-s
+         (good-map (cat "ALMAP1\nsrc \"a.alh\"\ngen \"a.aln\"\ngen_sha256 " sh-g "\nsrc_sha256 " sh-s
                         "\nM -1 1 1 1 20 1 1 1 20 D \"main\"\n"))
-         (bad-magic (cat "ALMAP9\nsrc \"a.al\"\ngen \"a.aln\"\ngen_sha256 " sh-g "\nsrc_sha256 " sh-s "\n"))
-         (dup-hdr (cat "ALMAP1\nsrc \"a.al\"\nsrc \"b.al\"\ngen \"a.aln\"\ngen_sha256 " sh-g "\nsrc_sha256 " sh-s "\n"))
-         (bad-sha (cat "ALMAP1\nsrc \"a.al\"\ngen \"a.aln\"\ngen_sha256 " (s/repeat "0" 64) "\nsrc_sha256 " sh-s "\n"))
-         (oob-line (cat "ALMAP1\nsrc \"a.al\"\ngen \"a.aln\"\ngen_sha256 " sh-g "\nsrc_sha256 " sh-s
+         (bad-magic (cat "ALMAP9\nsrc \"a.alh\"\ngen \"a.aln\"\ngen_sha256 " sh-g "\nsrc_sha256 " sh-s "\n"))
+         (dup-hdr (cat "ALMAP1\nsrc \"a.alh\"\nsrc \"b.alh\"\ngen \"a.aln\"\ngen_sha256 " sh-g "\nsrc_sha256 " sh-s "\n"))
+         (bad-sha (cat "ALMAP1\nsrc \"a.alh\"\ngen \"a.aln\"\ngen_sha256 " (s/repeat "0" 64) "\nsrc_sha256 " sh-s "\n"))
+         (oob-line (cat "ALMAP1\nsrc \"a.alh\"\ngen \"a.aln\"\ngen_sha256 " sh-g "\nsrc_sha256 " sh-s
                         "\nM -1 1 1 1 5 9 1 9 5 D \"main\"\n"))
-         (oob-col (cat "ALMAP1\nsrc \"a.al\"\ngen \"a.aln\"\ngen_sha256 " sh-g "\nsrc_sha256 " sh-s
+         (oob-col (cat "ALMAP1\nsrc \"a.alh\"\ngen \"a.aln\"\ngen_sha256 " sh-g "\nsrc_sha256 " sh-s
                        "\nM -1 1 1 1 5 1 1 1 999 D \"main\"\n"))
-         (zero-w (cat "ALMAP1\nsrc \"a.al\"\ngen \"a.aln\"\ngen_sha256 " sh-g "\nsrc_sha256 " sh-s
+         (zero-w (cat "ALMAP1\nsrc \"a.alh\"\ngen \"a.aln\"\ngen_sha256 " sh-g "\nsrc_sha256 " sh-s
                       "\nM -1 1 5 1 5 1 1 1 5 U \"x\"\n"))
-         (rev-col (cat "ALMAP1\nsrc \"a.al\"\ngen \"a.aln\"\ngen_sha256 " sh-g "\nsrc_sha256 " sh-s
+         (rev-col (cat "ALMAP1\nsrc \"a.alh\"\ngen \"a.aln\"\ngen_sha256 " sh-g "\nsrc_sha256 " sh-s
                        "\nM -1 1 5 1 2 1 1 1 5 U \"x\"\n"))
-         (ovl-sib (cat "ALMAP1\nsrc \"a.al\"\ngen \"a.aln\"\ngen_sha256 " sh-g "\nsrc_sha256 " sh-s
+         (ovl-sib (cat "ALMAP1\nsrc \"a.alh\"\ngen \"a.aln\"\ngen_sha256 " sh-g "\nsrc_sha256 " sh-s
                        "\nM -1 1 1 1 10 1 1 1 10 D \"a\"\nM -1 1 5 1 12 1 5 1 12 D \"b\"\n"))
-         (bad-par (cat "ALMAP1\nsrc \"a.al\"\ngen \"a.aln\"\ngen_sha256 " sh-g "\nsrc_sha256 " sh-s
+         (bad-par (cat "ALMAP1\nsrc \"a.alh\"\ngen \"a.aln\"\ngen_sha256 " sh-g "\nsrc_sha256 " sh-s
                        "\nM -1 1 1 1 5 1 1 1 5 D \"a\"\nM 0 1 3 1 10 1 3 1 10 U \"b\"\n"))
-         (bad-loop (cat "ALMAP1\nsrc \"a.al\"\ngen \"a.aln\"\ngen_sha256 " sh-g "\nsrc_sha256 " sh-s
+         (bad-loop (cat "ALMAP1\nsrc \"a.alh\"\ngen \"a.aln\"\ngen_sha256 " sh-g "\nsrc_sha256 " sh-s
                         "\nloop \"__al_loop_f_go_0\" \"f\" \"go\" 65 1 1 1 5\n"))
          (r-bpar (sm/parse-and-validate-map bad-par gen-s src-s))
          (f7 (chk (and (eq (at (sm/parse-and-validate-map good-map gen-s src-s) 0) 'ok)
@@ -130,7 +130,7 @@
                        (eq (at (sm/parse-and-validate-map bad-loop gen-s src-s) 0) 'err))
                   "valid ALMAP1 passes and all 10 malformed/out-of-bounds ALMAP1 fixtures (incl. parent containment) rejected fail-closed" f6))
          ;; CLI map-errors fail-safe passthrough on corrupted map (bad magic caught BEFORE touching src/gen snapshots!) + invalid UTF-8 JSON safety!
-         (bad-mp (sh/path-join td "bad.al.map"))
+         (bad-mp (sh/path-join td "bad.alh.map"))
          (_wb (write-file bad-mp bad-magic))
          (rmp (sh/exec-cmd (list "build/alien-surface" "map-errors" "--map" bad-mp) "raw-err-line\n"))
          (rmj (sh/exec-cmd (list "build/alien-surface" "map-errors" "--map" bad-mp "--json-diag")
@@ -140,31 +140,31 @@
               (s/contains (at rmj 2) "missing or invalid ALMAP1 magic"))
          "map-errors magic-first fail-safe passthrough & strict RFC 8259 UTF-8 --json-diag envelope on bad map" f7)))
 
-;; Verify every non-allowlisted CLI flag fails closed on `.al` inputs with `"not supported on .al"` and zero `--surface-bin` leak.
+;; Verify every non-allowlisted CLI flag fails closed on `.alh` inputs with `"not supported on .alh"` and zero `--surface-bin` leak.
 (def- check-disallowed-flags ((al-p str) (cases (list (list str))) (fails i64)) -> i64 (!io !exec)
   (if (null cases)
     fails
     (let* ((flags (car cases))
            (r (sh/exec-cmd (cons "build/alien" (append flags (list "--file" al-p))) ""))
            (ok (and (not (fx= (at r 0) 0))
-                    (s/contains (at r 2) "not supported on .al")
+                    (s/contains (at r 2) "not supported on .alh")
                     (not (s/contains (at r 2) "--surface-bin"))))
-           (f1 (chk ok (cat "disallowed flag rejected cleanly on .al: " (string-join flags " ") " -> " (at r 2)) fails)))
+           (f1 (chk ok (cat "disallowed flag rejected cleanly on .alh: " (string-join flags " ") " -> " (at r 2)) fails)))
       (check-disallowed-flags al-p (cdr cases) f1))))
 
-;; Test build/alien CLI integration: --help FIFO, FIFO p.al, spoofed argv0, TV routing, allowlist, security & concurrency.
+;; Test build/alien CLI integration: --help FIFO, FIFO p.alh, spoofed argv0, TV routing, allowlist, security & concurrency.
 (def- test-cli-security-and-routing ((td str) (fails i64)) -> i64 (!io !fs !exec !actors !try)
-  (let* ((app-p (sh/path-join td "ok.al"))
+  (let* ((app-p (sh/path-join td "ok.alh"))
          (_w1 (write-file app-p "pub fn main() -> i64 { 42 }\n"))
-         (fifo-p (sh/path-join td "p.al"))
+         (fifo-p (sh/path-join td "p.alh"))
          (_mkf (sh/exec-cmd (list "mkfifo" fifo-p) ""))
-         ;; 1. --help --file <FIFO.al> exits 0 immediately without opening FIFO!
+         ;; 1. --help --file <FIFO.alh> exits 0 immediately without opening FIFO!
          (rh (sh/exec-timeout 5 nil (list "build/alien" "--help" "--file" fifo-p) ""))
-         (f1 (chk (fx= (at rh 0) 0) "--help --file <FIFO.al> exits 0 without hanging" fails))
-         ;; 2. FIFO p.al classified as .al and rejected fail-closed with rc==1 and "not a regular file" (NOT timeout)!
+         (f1 (chk (fx= (at rh 0) 0) "--help --file <FIFO.alh> exits 0 without hanging" fails))
+         ;; 2. FIFO p.alh classified as .alh and rejected fail-closed with rc==1 and "not a regular file" (NOT timeout)!
          (rf (sh/exec-timeout 5 nil (list "build/alien" "--file" fifo-p "--check-only") ""))
          (f2 (chk (and (fx= (at rf 0) 1) (s/contains (at rf 2) "not a regular file"))
-                  (cat "FIFO p.al rejected with rc=1 & 'not a regular file', got rc=" (str (at rf 0)) " err=" (at rf 2)) f1))
+                  (cat "FIFO p.alh rejected with rc=1 & 'not a regular file', got rc=" (str (at rf 0)) " err=" (at rf 2)) f1))
          ;; 3. Spoofed argv0 ignores argv0 via verified /proc/self/exe (using bash for portable `exec -a`)!
          (bash-p (sh/which "bash"))
          (f3 (if (null bash-p)
@@ -172,34 +172,39 @@
                (let ((rs (sh/exec-cmd (list bash-p "-c" "exec -a /tmp/fake_dir/alien ./build/alien --file \"$1\" --run main" "_" app-p) "")))
                  (chk (and (fx= (at rs 0) 0) (equal (strip-built-banner (at rs 1)) "42"))
                       "spoofed argv0 resolves real sibling alien-surface via /proc/self/exe" f2))))
-         ;; 4. TV routing: --verify-compile rejects .al (exit 2) before Lean lookup; --opt-notes-out --verify-compile on .aln NOT mis-routed!
+         ;; 4. TV routing: --verify-compile rejects .alh (exit 2) before Lean lookup; --opt-notes-out --verify-compile on .aln NOT mis-routed!
          (rtv (sh/exec-cmd (list "build/alien" "--verify-compile" "--file" app-p "--out-elf" (sh/path-join td "x")) ""))
          (f4 (chk (and (fx= (at rtv 0) 2) (s/contains (at rtv 2) "--verify-compile requires .aln input"))
-                  "--verify-compile on .al exits 2 with clear diagnostic" f3))
+                  "--verify-compile on .alh exits 2 with clear diagnostic" f3))
          (on-dir (sh/path-join td "on_test"))
          (_mko (sh/mkdir-p on-dir))
          (ron (sh/exec-in-dir on-dir nil (list (sh/path-join (sh/cwd) "build/alien") "--opt-notes-out" "--verify-compile"
                                                "--file" (sh/path-join (sh/cwd) "examples/hello_pure.aln") "--check-only") ""))
          (f5 (chk (fx= (at ron 0) 0) "--opt-notes-out --verify-compile not mis-routed to alien-tv" f4))
-         ;; 5. Strict raw+key allowlist rejects non-allowlisted flags (including --no-otel & freestanding targets) on .al!
+         ;; The retired suffix must no longer divert ordinary S-expressions to alien-surface.
+         (legacy-p (sh/path-join td "legacy.al"))
+         (_legacy (write-file legacy-p "(def main () 37)\n"))
+         (f5a (chk (alien-run-expect-p (list "--file" legacy-p "--run" "main") "37")
+                   "only the exact .alh suffix selects the surface parser" f5))
+         ;; 5. Strict raw+key allowlist rejects non-allowlisted flags (including --no-otel & freestanding targets) on .alh!
          (bad-flags (list (list "--mod-cache") (list "--emit-air") (list "--expand-macros") (list "--opt-notes")
                           (list "--alien-s") (list "--fmt-in-place") (list "--debug-info") (list "--lib")
                           (list "--auto-xao") (list "--check-contracts") (list "--no-shake")
                           (list "--no-otel") (list "--otel" "--no-otel") (list "--target" "x86-64-none")))
-         (f6 (check-disallowed-flags app-p bad-flags f5))
+         (f6 (check-disallowed-flags app-p bad-flags f5a))
          (rj (sh/exec-cmd (list "build/alien" "--jit-aln" app-p) ""))
-         (f7 (chk (and (not (fx= (at rj 0) 0)) (s/contains (at rj 2) "not supported on .al"))
-                  "--jit-aln on .al rejected fail-closed with clean diagnostic" f6))
+         (f7 (chk (and (not (fx= (at rj 0) 0)) (s/contains (at rj 2) "not supported on .alh"))
+                  "--jit-aln on .alh rejected fail-closed with clean diagnostic" f6))
          ;; 6. Filesystem security: exact diagnostic assertions on sourcemap/alias/symlink/hardlink + leading-`-` path via `--`!
          (rsm (sh/exec-cmd (list "build/alien-surface" "to-aln" app-p "--sourcemap" (sh/path-join td "m.map")) ""))
          (same-new (sh/path-join td "same_new"))
          (rsame (sh/exec-cmd (list "build/alien-surface" "to-aln" app-p "--out" same-new "--sourcemap" same-new) ""))
          (rbin (sh/exec-cmd (list "build/alien" "--file" app-p "--bin" app-p) ""))
-         (sym-in (sh/path-join td "sym_in.al"))
+         (sym-in (sh/path-join td "sym_in.alh"))
          (sym-out (sh/path-join td "sym_out.aln"))
          (real-t (sh/path-join td "real_t.aln"))
-         (hl-p (sh/path-join td "hl.al"))
-         (dash-p (sh/path-join td "-dash.al"))
+         (hl-p (sh/path-join td "hl.alh"))
+         (dash-p (sh/path-join td "-dash.alh"))
          (_l1 (sh/exec-cmd (list "ln" "-s" app-p sym-in) ""))
          (_l2 (write-file real-t ""))
          (_l3 (sh/exec-cmd (list "ln" "-s" real-t sym-out) ""))
@@ -208,8 +213,8 @@
          (rsin (sh/exec-cmd (list "build/alien-surface" "to-aln" sym-in "--check") ""))
          (rsout (sh/exec-cmd (list "build/alien-surface" "to-aln" app-p "--out" sym-out) ""))
          (rhl (sh/exec-cmd (list "build/alien-surface" "to-aln" app-p "--out" hl-p) ""))
-         (rdash1 (sh/exec-in-dir td nil (list (sh/path-join (sh/cwd) "build/alien-surface") "check" "--" "-dash.al") ""))
-         (rdash2 (sh/exec-in-dir td nil (list (sh/path-join (sh/cwd) "build/alien") "--file" "-dash.al" "--check-only") ""))
+         (rdash1 (sh/exec-in-dir td nil (list (sh/path-join (sh/cwd) "build/alien-surface") "check" "--" "-dash.alh") ""))
+         (rdash2 (sh/exec-in-dir td nil (list (sh/path-join (sh/cwd) "build/alien") "--file" "-dash.alh" "--check-only") ""))
          (f8 (chk (and (not (fx= (at rsm 0) 0)) (s/contains (at rsm 2) "--sourcemap requires --out")
                        (not (fx= (at rsame 0) 0)) (s/contains (at rsame 2) "alias")
                        (not (fx= (at rbin 0) 0)) (s/contains (at rbin 2) "input")
@@ -227,13 +232,13 @@
          (rmiss (sh/exec-cmd (list iso-alien "--file" app-p "--check-only") ""))
          (f9 (chk (and (fx= (at rmiss 0) 3) (s/contains (at rmiss 2) "alien-surface binary not found or untrusted"))
                   "missing sibling alien-surface fails closed with exit code 3" f8))
-         ;; 8. Concurrent parallel invocations on identical filename `app.al` in separate directories!
+         ;; 8. Concurrent parallel invocations on identical filename `app.alh` in separate directories!
          (d1 (sh/path-join td "par1"))
          (d2 (sh/path-join td "par2"))
          (_md1 (sh/mkdir-p d1))
          (_md2 (sh/mkdir-p d2))
-         (a1 (sh/path-join d1 "app.al"))
-         (a2 (sh/path-join d2 "app.al"))
+         (a1 (sh/path-join d1 "app.alh"))
+         (a2 (sh/path-join d2 "app.alh"))
          (_wa1 (write-file a1 "pub fn main() -> i64 { 101 }\n"))
          (_wa2 (write-file a2 "pub fn main() -> i64 { 202 }\n"))
          (pr (sh/run-parallel 2
@@ -243,9 +248,9 @@
          (p2r (cadr pr))
          (f10 (chk (and (fx= (at p1r 1) 0) (equal (strip-built-banner (at p1r 2)) "101")
                         (fx= (at p2r 1) 0) (equal (strip-built-banner (at p2r 2)) "202"))
-                   "concurrent parallel .al invocations on identical filename succeed independently" f9))
+                   "concurrent parallel .alh invocations on identical filename succeed independently" f9))
          ;; 9. Standalone `from-aln --verify` + .aln -O0/-O1 compile smoke!
-         (rt-al (sh/path-join td "hello.al"))
+         (rt-al (sh/path-join td "hello.alh"))
          (rfa (sh/exec-cmd (list "build/alien-surface" "from-aln" "examples/hello_pure.aln" "--out" rt-al "--verify") ""))
          (ro0 (sh/exec-cmd (list "build/alien" "-O0" "--file" "examples/hello_pure.aln" "--check-only") ""))
          (ro1 (sh/exec-cmd (list "build/alien" "-O1" "--file" "examples/hello_pure.aln" "--check-only") "")))
@@ -255,12 +260,12 @@
 ;; Verify R1->R2 ALMAP1 hardening: trailing CR, strict coord parsing, scope isolation, CRLF, RFC 8259 UTF-8/JSON, dup loops.
 (def- test-almap1-hardening ((fails i64)) -> i64 !io
   (let* ((cr-src "pub fn main() -> i64 { print(1); sexp(\"42 ; c\\r\") }\n")
-         (cr-tr (sp/transpile-al cr-src "cr.al" "cr.aln"))
+         (cr-tr (sp/transpile-al cr-src "cr.alh" "cr.aln"))
          (cr-ok (and (eq (at cr-tr 0) 'ok)
                      (eq (at (sm/parse-and-validate-map (sm/serialize-map (at (at cr-tr 1) 1)) (at (at cr-tr 1) 0) cr-src) 0) 'ok)))
          (f1 (chk cr-ok "trailing CR in sexp(\"42 ; c\\r\") generates valid ALMAP1" fails))
          (src2 "fn f() -> i64 { 1 }\nfn g() -> i64 { z }\n")
-         (tr2 (sp/transpile-al src2 "m.al" "m.aln"))
+         (tr2 (sp/transpile-al src2 "m.alh" "m.aln"))
          (b2 (at (sm/parse-and-validate-map (sm/serialize-map (at (at tr2 1) 1)) (at (at tr2 1) 0) src2) 1))
          ;; Embedded path in message text & malformed suffix `1:2x:` MUST NOT produce exact locations!
          (j-emb (sm/remap-json-diag b2 src2 "Error: expected \"m.aln:1:2\"\n"))
@@ -269,7 +274,7 @@
                   "embedded message path & malformed coord token stay location:null" f1))
          ;; Known-scope Unbound variable in f MUST NOT leak g's use of z!
          (j-iso (sm/remap-json-diag b2 src2 "LispError: Unbound variable: z in f\n"))
-         (f3 (chk (not (s/contains j-iso "m.al:2:")) "known-scope miss never falls back to unrelated fn scope" f2))
+         (f3 (chk (not (s/contains j-iso "m.alh:2:")) "known-scope miss never falls back to unrelated fn scope" f2))
          ;; Untouched CRLF line preserved verbatim + invalid 0xff byte escaped as \ufffd in JSON!
          (crlf-out (sm/remap-diagnostics b2 src2 "plain line\r\n" t))
          (f4 (chk (equal crlf-out "plain line\r\n") "unmapped CRLF line preserved verbatim" f3))
@@ -292,10 +297,10 @@
          (f7 (chk (and (equal t-badx "m.aln:1:x: weird\n")
                        (s/contains t-bad3 "\"location\":null")
                        (s/contains t-bad0 "\"location\":null")
-                       (s/contains t-tab "m.al:1:1\r\n")
+                       (s/contains t-tab "m.alh:1:1\r\n")
                        (not (s/contains t-prose "declared at")))
                   "strict coord grammar (:1:x:/:1:2:3:/:1:0:), tab-arrow CRLF, and prose header gating hold" f6))
-         (dup-loop (cat "ALMAP1\nsrc \"m.al\"\ngen \"m.aln\"\ngen_sha256 " (sm/sha256-hex (at (at tr2 1) 0))
+         (dup-loop (cat "ALMAP1\nsrc \"m.alh\"\ngen \"m.aln\"\ngen_sha256 " (sm/sha256-hex (at (at tr2 1) 0))
                         "\nsrc_sha256 " (sm/sha256-hex src2)
                         "\nloop \"__al_loop_f_go_0\" \"f\" \"go\" 0 1 1 1 5\nloop \"__AL_LOOP_F_GO_0\" \"f\" \"go\" 0 1 1 1 5\n")))
     (chk (eq (at (sm/parse-and-validate-map dup-loop (at (at tr2 1) 0) src2) 0) 'err)
@@ -305,12 +310,12 @@
 (def- run-surface-capped ((args (list str)) (stdin str)) -> (vec any) !exec
   (sh/exec-cmd (append (list "timeout" "15s" "bash" "-c" "ulimit -v 524288; exec \"$@\"" "_" "build/alien-surface") args) stdin))
 
-;; Verify bounded-memory DoS protection under timeout 15s + ulimit -v 524288 on depth-10000 .aln and .al inputs + JSON fn/kind fixes.
+;; Verify bounded-memory DoS protection under timeout 15s + ulimit -v 524288 on depth-10000 .aln and .alh inputs + JSON fn/kind fixes.
 (def- test-dos-depth-ulimit ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
   (let* ((d-aln (sh/path-join td "deep10000.aln"))
-         (d-al (sh/path-join td "deep10000.al"))
-         (bl-al (sh/path-join td "bad_loop.al"))
-         (sy-al (sh/path-join td "syn_err.al"))
+         (d-al (sh/path-join td "deep10000.alh"))
+         (bl-al (sh/path-join td "bad_loop.alh"))
+         (sy-al (sh/path-join td "syn_err.alh"))
          (w1 (write-file d-aln (cat "(def- d () " (s/repeat "(g " 10000) "1" (s/repeat ")" 10000) ")\n")))
          (w2 (write-file d-al (cat "pub fn main() -> i64 { " (s/repeat "(" 10000) "1" (s/repeat ")" 10000) " }\n")))
          (w3 (write-file bl-al "pub fn bad() -> i64 { loop go(i: i64 = 0) -> i64 { i + \"s\" } }\n"))
@@ -320,7 +325,7 @@
                   "from-aln deep10000.aln fails closed under timeout 15s + ulimit -v 512M" fails))
          (r2 (run-surface-capped (list "to-aln" d-al) ""))
          (f2 (chk (and w1 w2 w3 w4 (fx= (at r2 0) 1) (s/contains (cat (at r2 1) (at r2 2)) "nesting depth"))
-                  "to-aln deep10000.al fails closed under timeout 15s + ulimit -v 512M" f1))
+                  "to-aln deep10000.alh fails closed under timeout 15s + ulimit -v 512M" f1))
          (rbl (sh/exec-cmd (list "build/alien" "--file" bl-al "--check-only" "--json") ""))
          (f3 (chk (and (not (fx= (at rbl 0) 0)) (not (s/contains (at rbl 1) "__al_loop_")))
                   "loop compile error --json remaps fn field (zero __al_loop_* leak)" f2))
@@ -330,7 +335,7 @@
 
 ;; Verify 200k-element flat vector emits > 8 MiB (<= 16 MiB) ALMAP1 sidecar that map-errors remaps to a non-null location.
 (def- test-sidecar-budget-200k ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
-  (let* ((al-p (sh/path-join td "vec200k.al"))
+  (let* ((al-p (sh/path-join td "vec200k.alh"))
          (aln-p (sh/path-join td "vec200k.aln"))
          (mp-p (sh/path-join td "vec200k.almap"))
          (src (cat "pub fn main(x: i64) -> i64 { len([x" (s/repeat ", x" 199999) "]) }\n"))
@@ -355,7 +360,7 @@
 ;; Verify Round 3 smap/CLI regressions (strict coord separators, prose/gutter gating, space/bar scopes, CRLF notes, JSON fn decoding).
 (def- test-r3-smap-and-cli ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
   (let* ((src "fn f() -> i64 { z }\nfn `f x`() -> i64 { z }\n")
-         (tr (sp/transpile-al src "s.al" "s.aln"))
+         (tr (sp/transpile-al src "s.alh" "s.aln"))
          (gen (at (at tr 1) 0))
          (mstr (sm/serialize-map (at (at tr 1) 1)))
          (b (at (sm/parse-and-validate-map mstr gen src) 1))
@@ -370,12 +375,12 @@
                        (s/contains j-neg "\"location\":null")
                        (s/contains j-cc "\"location\":null")
                        (not (s/contains j-prose "declared at"))
-                       (s/contains j-fx "first use at s.al:2:")
-                       (s/contains j-bfx "first use at s.al:2:")
+                       (s/contains j-fx "first use at s.alh:2:")
+                       (s/contains j-bfx "first use at s.alh:2:")
                        (not (s/contains j-miss "first use at")))
                   "R3 M6/M7/M8: strict coord separators, anchored prose gating, space/bar scopes & no global fallback" fails))
-         (sp-al (sh/path-join td "fn_space.al"))
-         (ct-al (sh/path-join td "fn_ctrl.al"))
+         (sp-al (sh/path-join td "fn_space.alh"))
+         (ct-al (sh/path-join td "fn_ctrl.alh"))
          (_w1 (write-file sp-al "fn `f x`(a: i64) -> i64 { a + \"bad\" }\npub fn main() -> i64 { `f x`(1) }\n"))
          (_w2 (write-file ct-al "fn `a\\x02b`(a: i64) -> i64 { a + \"bad\" }\npub fn main() -> i64 { `a\\x02b`(1) }\n"))
          (r-sp (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" sp-al "--check-only" "--json") ""))
@@ -387,7 +392,7 @@
 ;; Verify Round 4 smap/CLI/budget regressions (strict arrow/header, f:x colon names, f x arity, no global fallback, from-aln 8 MiB output cap).
 (def- test-r4-smap-and-budget ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
   (let* ((src "fn `f:x`(a: i64) -> i64 { a }\nfn `f x`(a: i64, b: i64) -> i64 { a + b }\nfn outer() -> i64 { loop g(i: i64 = 0) -> i64 { i } }\npub fn main() -> i64 { `f x`(1, 2) + z }\n")
-         (tr (sp/transpile-al src "r4.al" "r4.aln"))
+         (tr (sp/transpile-al src "r4.alh" "r4.aln"))
          (gen (at (at tr 1) 0))
          (mstr (sm/serialize-map (at (at tr 1) 1)))
          (b (at (sm/parse-and-validate-map mstr gen src) 1))
@@ -399,18 +404,18 @@
          (f1 (chk (and (s/contains j-arr "\"location\":null")
                        (s/contains t-prose "__al_loop_outer_g_0")
                        (not (s/contains t-prose "note:"))
-                       (s/contains t-col "declared at r4.al:1:")
-                       (s/contains t-ar "first call at r4.al:4:")
+                       (s/contains t-col "declared at r4.alh:1:")
+                       (s/contains t-ar "first call at r4.alh:4:")
                        (not (s/contains t-tr "first use at")))
                   "R4 M8/M9: strict arrow/header, f:x colon name, arity f x first call, no |missing| trailing fallback" fails))
-         (fx-al (sh/path-join td "fn_colon.al"))
+         (fx-al (sh/path-join td "fn_colon.alh"))
          (_wf (write-file fx-al "fn `f:x`(a: i64) -> i64 { a + \"bad\" }\npub fn main() -> i64 { `f:x`(1) }\n"))
          (r-fx (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" fx-al "--check-only" "--json") ""))
          (f2 (chk (and (not (fx= (at r-fx 0) 0)) (s/contains (at r-fx 1) "\"fn\":\"f:x\""))
                   "R4 M9 CLI: --json preserves colon-bearing fn name f:x" f1))
-         ;; R4 Low: from-aln rejects > 8 MiB expanded .al output before publishing --out
+         ;; R4 Low: from-aln rejects > 8 MiB expanded .alh output before publishing --out
          (big-aln (sh/path-join td "expands_gt8m.aln"))
-         (big-al (sh/path-join td "expands_gt8m.al"))
+         (big-al (sh/path-join td "expands_gt8m.alh"))
          (c02 (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 2)))
          (_wb (write-file big-aln (cat "(def main () -> str \"" (s/repeat c02 2200000) "\")\n")))
          (r-bg (sh/exec-cmd (list "build/alien-surface" "from-aln" big-aln "--out" big-al) "")))
@@ -422,7 +427,7 @@
 ;; Verify Round 5 smap/CLI regressions (`f expects x`, `f: x`, ambiguous suppression, Unbound `a in b`, CR-junk arrow, empty `in \n`).
 (def- test-r5-smap-and-cli ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
   (let* ((src "fn `f: x`(a: i64) -> i64 { a + \"bad\" }\nfn `f expects x`(a: i64, b: i64) -> i64 { a + b }\npub fn main() -> i64 { `f expects x`(1, 2) + `f: x`(3) + z }\n")
-         (tr (sp/transpile-al src "r5.al" "r5.aln"))
+         (tr (sp/transpile-al src "r5.alh" "r5.aln"))
          (gen (at (at tr 1) 0))
          (mstr (sm/serialize-map (at (at tr 1) 1)))
          (b (at (sm/parse-and-validate-map mstr gen src) 1))
@@ -430,18 +435,18 @@
          (t-fx (sm/remap-diagnostics b src "LispError: Type error in f: x: expected i64, got str\n" nil))
          (j-cr (sm/remap-json-diag b src "  --> r5.aln:1:2\rjunk\n"))
          (t-emp (sm/remap-diagnostics b src "LispError: Unbound variable: z in \n" nil))
-         (f1 (chk (and (s/contains t-ar "first call at r5.al:3:")
-                       (s/contains t-fx "declared at r5.al:1:")
+         (f1 (chk (and (s/contains t-ar "first call at r5.alh:3:")
+                       (s/contains t-fx "declared at r5.alh:1:")
                        (s/contains j-cr "\"location\":null")
                        (not (s/contains t-emp "first use at")))
                   "R5 M5/M6: f expects x arity, f: x decl, CR-junk arrow rejected, empty `in \\n` no global fallback" fails))
-         (p-fx (sh/path-join td "r5_fx.al"))
+         (p-fx (sh/path-join td "r5_fx.alh"))
          (_wf1 (write-file p-fx src))
          (r-fx (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" p-fx "--check-only" "--json") ""))
-         (p-amb (sh/path-join td "r5_amb.al"))
+         (p-amb (sh/path-join td "r5_amb.alh"))
          (_wf2 (write-file p-amb "fn f(a: i64) -> i64 { a }\nfn `f: x`(a: i64) -> i64 { a + \"bad\" }\npub fn main() -> i64 { f(1) }\n"))
          (r-amb (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" p-amb "--check-only" "--json") ""))
-         (p-ub (sh/path-join td "r5_ub.al"))
+         (p-ub (sh/path-join td "r5_ub.alh"))
          (_wf3 (write-file p-ub "fn `my fn`(x: i64) -> i64 { `a in b` }\npub fn main() -> i64 { `my fn`(1) }\n"))
          (r-ub (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" p-ub "--check-only" "--json") ""))
          (f2 (chk (and (s/contains (at r-fx 1) "\"fn\":\"f: x\"")
@@ -449,27 +454,27 @@
                        (s/contains (at r-ub 1) "\"fn\":\"\""))
                   "R5 M5/L1 CLI: --json attributes f: x uniquely, suppresses ambiguous fn, and avoids Unbound `a in b` mis-attribution" f1))
          ;; R6 Neon M1 + GPT M4: loop Type/Unbound fn attribution & arity `x in f: y` no bogus scope
-         (p-lp (sh/path-join td "r6_loop_ty.al"))
+         (p-lp (sh/path-join td "r6_loop_ty.alh"))
          (_wf4 (write-file p-lp "fn sum_ty_bad(n: i64) -> i64 { loop lp(i: i64 = 0) -> i64 { if i == n { \"bad\" } else { lp(i + 1) } } }\npub fn main() -> i64 { sum_ty_bad(3) }\n"))
          (r-lp (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" p-lp "--check-only" "--json") ""))
          (lpub-src "fn sum_bad(n: i64) -> i64 {\n  loop lp(i: i64 = 0) -> i64 {\n    if i == n { oops } else { lp(i + 1) }\n  }\n}\npub fn main() -> i64 { sum_bad(3) }\n")
-         (lpub-tr (sp/transpile-al lpub-src "lpub.al" "lpub.aln"))
+         (lpub-tr (sp/transpile-al lpub-src "lpub.alh" "lpub.aln"))
          (lpub-b (at (sm/parse-and-validate-map (sm/serialize-map (at (at lpub-tr 1) 1)) (at (at lpub-tr 1) 0) lpub-src) 1))
          (j-lpub (sm/remap-json-diag lpub-b lpub-src "LispError: Unbound variable: oops in __al_loop_sum_bad_lp_0\n"))
-         (p-ar (sh/path-join td "r6_arity_in.al"))
+         (p-ar (sh/path-join td "r6_arity_in.alh"))
          (_wf5 (write-file p-ar "fn f() -> i64 { 1 }\nfn `x in f: y`(a: i64, b: i64) -> i64 { a + b }\npub fn main() -> i64 { `x in f: y`(1) }\n"))
          (r-ar (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" p-ar "--check-only" "--json") ""))
          ;; R7/R8 GPT L1: "Arity mismatch: " inside Type error body keeps fn="f: x", & space/colon gen-path matches top-level Arity
          (j-tyar1 (sm/remap-json-diag b src "LispError: Type error in f: x: Arity mismatch: details\n"))
          (j-tyar2 (sm/remap-json-diag b src "LispError: Type error in f: x: Arity mismatch: f expects x expects 2 arguments, got 1\n"))
          (sp-src "fn f() -> i64 { 1 }\nfn `x in f: y`(a: i64, b: i64) -> i64 { a + b }\npub fn main() -> i64 { `x in f: y`(1, 2) }\n")
-         (sp-tr (sp/transpile-al sp-src "sp.al" "dir:1/diag path.aln"))
+         (sp-tr (sp/transpile-al sp-src "sp.alh" "dir:1/diag path.aln"))
          (sp-b (at (sm/parse-and-validate-map (sm/serialize-map (at (at sp-tr 1) 1)) (at (at sp-tr 1) 0) sp-src) 1))
          (j-spar (sm/remap-json-diag sp-b sp-src "dir:1/diag path.aln:1: Arity mismatch: x in f: y expects 2 arguments, got 1\n"))
          (j-spty (sm/remap-json-diag sp-b sp-src "dir:1/diag path.aln:1: Type error in f: Arity mismatch: x in f: y expects 2 arguments, got 1\n")))
     (chk (and (s/contains (at r-lp 1) "\"fn\":\"sum_ty_bad (loop lp)\"")
               (s/contains j-lpub "\"fn\":\"sum_bad (loop lp)\"")
-              (s/contains j-lpub "first use at lpub.al:3:")
+              (s/contains j-lpub "first use at lpub.alh:3:")
               (not (s/contains j-lpub "declared at"))
               (s/contains (at r-ar 1) "\"fn\":\"\"")
               (s/contains (at r-ar 1) "first call at")
@@ -481,10 +486,10 @@
               (s/contains j-tyar2 "declared at")
               (not (s/contains j-tyar2 "first call at"))
               (s/contains j-spar "\"fn\":\"\"")
-              (s/contains j-spar "first call at sp.al:3:")
+              (s/contains j-spar "first call at sp.alh:3:")
               (not (s/contains j-spar "declared at"))
               (s/contains j-spty "\"fn\":\"f\"")
-              (s/contains j-spty "declared at sp.al:1:")
+              (s/contains j-spty "declared at sp.alh:1:")
               (not (s/contains j-spty "first call at")))
          "R6/R7/R8 smap: loop fn/first-use, top-level/space+colon gen-path arity, & embedded Arity text preserves Type error fn" f2)))
 

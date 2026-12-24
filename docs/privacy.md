@@ -31,7 +31,7 @@ In Alien, you declare **one `PrivacyPolicy` per table** in `lib/privacy/policy.a
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import result as res;

@@ -1,6 +1,6 @@
 ;;; examples/alienpic/playground/playground_core_wasm.aln -- Pure-Alien Wasm32 core library
 ;;; Consolidates all non-DOM Playground logic (share permalink codec, Alien/AQL syntax tokenizer,
-;;; presets, Alien-H (.al) editor syntax toggle model, agent tool allowlist, read-only AQL classifier, confirmation token verification,
+;;; presets, Alien-H (.alh) editor syntax toggle model, agent tool allowlist, read-only AQL classifier, confirmation token verification,
 ;;; feed item packing, RFC 7578 binary multipart builder, SVG chart specs, AlienOS boot manifest,
 ;;; snapshot normalizer, shell parser/formatter, 5-tab inspector view-models, Warehouse delta
 ;;; state machine, and Workbench formatting/ranking) into one zero-import Wasm32 module.

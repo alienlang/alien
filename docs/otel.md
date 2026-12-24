@@ -48,7 +48,7 @@ Instrument any function with `with-span` and `otel-kv-*`. Compile normally for z
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 pub fn `compute-order`(id: i64, region: str) -> i64 !trace {
@@ -102,7 +102,7 @@ Import `otel.core` (or `otel.context`) for 100% pure W3C `traceparent`, `tracest
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import result as res;
@@ -166,7 +166,7 @@ Use `otel.otel` to activate the Layer A ring buffer, configure sampling, drain b
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import result as res;
@@ -229,7 +229,7 @@ Each adapter is thin and opt-in, compiling cleanly under both `--otel` and `--no
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import otel.adapt_db as odb;

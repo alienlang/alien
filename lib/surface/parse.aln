@@ -1,5 +1,5 @@
-;;; lib/surface/parse.aln -- Pure top-level and module declaration parser for Alien Surface Syntax (.al -> .aln)
-;;; Part of the Alien surface syntax (.al) pure transpiler library (--caps none).
+;;; lib/surface/parse.aln -- Pure top-level and module declaration parser for Alien Surface Syntax (.alh -> .aln)
+;;; Part of the Alien surface syntax (.alh) pure transpiler library (--caps none).
 
 (module surface.parse
   (export parse-al transpile-al)
@@ -801,7 +801,7 @@
 
   ;; ---- Public API ----
 
-  ;; Parses .al source text into #(ok EmitDoc) or #(err msg), hoisting any unattached interior comments safely.
+  ;; Parses .alh source text into #(ok EmitDoc) or #(err msg), hoisting any unattached interior comments safely.
   (def parse-al ((src str)) -> any
     (let ((lr (lx/tokenize-vec src)))
       (if (not (eq (at lr 0) 'ok))
@@ -821,7 +821,7 @@
                    (lrecs (reverse (at rd 1))))
             (vec 'ok (em/mk-emit-doc shebang (at hoisted 0) (at hoisted 1) lrecs)))))))
 
-  ;; Transpiles .al source text into #(ok #(aln-text smap)) or #(err msg).
+  ;; Transpiles .alh source text into #(ok #(aln-text smap)) or #(err msg).
   (def transpile-al ((src str) (src-path str) (gen-path str)) -> any
     (let ((pr (parse-al src)))
       (if (not (eq (at pr 0) 'ok))

@@ -489,7 +489,7 @@
       (t (done-err "ERR_AI_LOAD: malformed continuation"))))
 
   ;; Share link restore of a decoded snapshot (null: not a share fragment): adopt the string tab sources, then the
-  ;; workspace, tab + inspector, and .al syntax (the success line only once the syntax switch succeeded).
+  ;; workspace, tab + inspector, and .alh syntax (the success line only once the syntax switch succeeded).
   (def- sc-share-restore ((pc i64) (v (map str any)) (res any)) -> (map str any)
     (let* ((p (j/jget-map v "p" (map)))
            (ws (j/jget-str p "ws" ""))

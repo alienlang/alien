@@ -1152,7 +1152,7 @@
              (list mini runner script rbin out10 st10)))
          (_1 (r13-assert (and (fx= (nth 0 r-all) 0)
                               (r13-contains (nth 1 r-all) "updated=1 skipped=0 total=1 (10 langs)")
-                              (not (null (sys-lstat (cat out10 "/alien-h/src/xa_mini.al"))))
+                              (not (null (sys-lstat (cat out10 "/alien-h/src/xa_mini.alh"))))
                               (not (null (sys-lstat (cat out10 "/py/src/xa_mini.py"))))
                               (not (null (sys-lstat (cat out10 "/js/src/xa_mini.js"))))
                               (not (null (sys-lstat (cat out10 "/ts/src/xa_mini.ts"))))

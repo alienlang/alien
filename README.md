@@ -11,7 +11,7 @@
 **Our mission is to unlock unparalleled performance and efficiency across the software ecosystem while improving verifiability and trust.**
 
 Alien is a pure, native, formally verifiable language across systems, databases, web, mobile, games, browser, ML, analytics, and operating systems.
-Its simple syntax lets AI agents write succinct, fast-compiling code without sacrificing readability for human reviewers, who can render Alien's syntax in [`10 syntaxes`](docs/rendered/README.md) (including Python, JavaScript, TypeScript, Rust, and Go) or edit Alien code directly in intuitive [`Alien-H`](docs/language-guide.md#optional-surface-syntax-alien-h-al-and-aln) syntax. 
+Its simple syntax lets AI agents write succinct, fast-compiling code without sacrificing readability for human reviewers, who can render Alien's syntax in [`10 syntaxes`](docs/rendered/README.md) (including Python, JavaScript, TypeScript, Rust, and Go) or edit Alien code directly in intuitive [`Alien-H`](docs/language-guide.md#optional-surface-syntax-alien-h-alh-and-aln) syntax.
 Alien's immutable defaults make it amenable for formal verification by pairing compiler-extracted [Lean 4](https://lean-lang.org/) contracts directly from pure Alien code with hand-written Lean 4 abstract protocol and state-machine models.
 > Learn **[Why Formal Verification?](docs/verification-and-security.md#why-formal-verification-and-why-lean-4)** and inspect **[real bugs caught in this repo](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)**.
 
@@ -386,7 +386,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 enum option<a> { none(), some(val: a) }
@@ -550,7 +550,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import ml.ops as f;
@@ -699,7 +699,7 @@ def loss_and_grads(params, x, target):
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 //! Run through touch's checked frontend, not the general Alien CLI.
@@ -856,7 +856,7 @@ It ships with zero external toolchains, off-thread `AudioWorklet` synthesis, zer
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 pub fn `ag-step-count`(accum: i64, `dt-us`: i64, `fixed-dt`: i64, `max-sub`: i64) -> i64 {
@@ -1009,7 +1009,7 @@ export function agNextAccum(accum: bigint, dtUs: bigint, fixedDt: bigint, maxSub
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import result as res;
@@ -1480,7 +1480,7 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import os as os;

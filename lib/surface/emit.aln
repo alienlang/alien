@@ -317,7 +317,7 @@
         ((eq k 'raw) (let ((rs (at p 0))) (has-non-nl-p rs 0 (len rs))))
         (t t))))
 
-  ;; True iff node has a valid map-kind, valid positive .al span in src-idx, and positive emitted width.
+  ;; True iff node has a valid map-kind, valid positive .alh span in src-idx, and positive emitted width.
   (def- want-row-p ((node any) (src-idx any)) -> bool
     (and (not (null src-idx))
          (valid-kind-p (at node 6))

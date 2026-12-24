@@ -1,5 +1,5 @@
 ;;; examples/alienpic/playground/pg_editor_core.aln -- Pure-Alien syntax tokenizer & presets.
-;;; Provides zero-regex Alien (.aln) / Alien-H (.al) / AlienQL (.aql) tokenization and canonical Web/DB/DW/ML presets.
+;;; Provides zero-regex Alien (.aln) / Alien-H (.alh) / AlienQL (.aql) tokenization and canonical Web/DB/DW/ML presets.
 
 (module pg_editor_core
   (export tokenize-aln tokenize-src tokenize-tree warehouse-presets-map db-presets-map build-presets-map)
@@ -127,7 +127,7 @@
            (lines (fx+ 1 (count-newlines text 0 (len text) 0))))
       (put (sk/ok1 "tokens" toks) "lines" lines)))
 
-  ;; Alien-H (.al) reserved keyword set (the 41 keywords of lib/surface/lex.aln) for syntax highlighting.
+  ;; Alien-H (.alh) reserved keyword set (the 41 keywords of lib/surface/lex.aln) for syntax highlighting.
   (def- al-kw-map () -> (map str bool)
     (kw-fill (list "as" "const" "cond" "case" "catch_return" "do" "dyn" "enum" "export" "extern" "else"
                    "fn" "false" "impl" "import" "if" "if_some" "if_match" "let" "let_par" "loop" "module"
@@ -207,7 +207,7 @@
         ((and (fx< end n) (fx= (byte text end) 40)) "tok-fn")
         (t ""))))
 
-  ;; Tokenize Alien-H (.al) source into an ordered vector of [cls, slice] pairs.
+  ;; Tokenize Alien-H (.alh) source into an ordered vector of [cls, slice] pairs.
   (def- al-tok-loop ((text str) (i i64) (n i64) (kws (map str bool)) (acc (list any)) (cnt i64)) -> (vec any)
     (if (fx>= i n)
       (sk/rev-vec acc cnt)
@@ -218,7 +218,7 @@
   (def- gutter-lp ((i i64) (n i64) (sb !strbuf)) -> str
     (if (fx> i n) (strbuf-to-str sb) (gutter-lp (fx+ i 1) n (strbuf-push-byte! (strbuf-push-str! sb (str i)) 10))))
 
-  ;; Tokenize editor text as Alien-H (.al) when lang is "al", else Alien (.aln) / AlienQL, plus line gutter text.
+  ;; Tokenize editor text as Alien-H (.alh) when lang is "al", else Alien (.aln) / AlienQL, plus line gutter text.
   (def tokenize-src ((text str) (lang str)) -> (map str any)
     (let* ((base (if (equal lang "al")
                    (sk/ok1 "tokens" (al-tok-loop text 0 (len text) (al-kw-map) nil 0))

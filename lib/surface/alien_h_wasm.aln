@@ -1,4 +1,4 @@
-;;; lib/surface/alien_h_wasm.aln -- Browser wasm32-web Alien-H (.al <-> .aln) transpiler & ALMAP1 remapper
+;;; lib/surface/alien_h_wasm.aln -- Browser wasm32-web Alien-H (.alh <-> .aln) transpiler & ALMAP1 remapper
 ;;; Matches the stateless playground wasm32-web C-ABI buffer protocol used by touch_compiler_wasm.aln:
 ;;;   returns >= 0 output byte len, <= -2 & > -1000000 required capacity (-1 - len), <= -1000000 JSON error (-1000000 - len).
 ;;; Build: build/alien --target wasm32-web -O2 --lib-dir lib --file lib/surface/alien_h_wasm.aln --out-obj alien_h_surface.wasm
@@ -122,7 +122,7 @@
     (ahw-emit-result (at tr 1) out-buf out-cap)
     (ahw-write-err (str (at tr 1)) out-buf out-cap)))
 
-;; Transpile Alien-H (.al) UTF-8 buffer to canonical .aln bytes.
+;; Transpile Alien-H (.alh) UTF-8 buffer to canonical .aln bytes.
 (def alien-h-to-aln ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 (!ffi !try)
   (if (or (fx< in-len 0) (fx> in-len (ahw-max-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
     -1
@@ -130,7 +130,7 @@
            (tr (xa-try (lambda () (ah/to-aln src)))))
       (ahw-finish-try tr out-buf out-cap))))
 
-;; Transpile Alien-H (.al) UTF-8 buffer to JSON `{"ok":true,"aln":"...","map":"..."}` with ALMAP1 source map.
+;; Transpile Alien-H (.alh) UTF-8 buffer to JSON `{"ok":true,"aln":"...","map":"..."}` with ALMAP1 source map.
 (def alien-h-to-aln-with-map ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 (!ffi !try)
   (if (or (fx< in-len 0) (fx> in-len (ahw-max-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
     -1
@@ -138,7 +138,7 @@
            (tr (xa-try (lambda ()
                  (if (not (ahw-valid-utf8-p src))
                    (vec 'err "source or generated .aln contains non-UTF-8 bytes incompatible with JSON ALMAP1 envelope")
-                   (let ((r (ah/to-aln-with-map src "<playground.al>" "<playground.aln>")))
+                   (let ((r (ah/to-aln-with-map src "<playground.alh>" "<playground.aln>")))
                      (if (eq (at r 0) 'ok)
                        (let* ((pair (at r 1))
                               (aln (at pair 0))
@@ -150,7 +150,7 @@
                        r)))))))
       (ahw-finish-try tr out-buf out-cap))))
 
-;; Pretty-print canonical Alien (.aln) UTF-8 buffer into Alien-H (.al) bytes.
+;; Pretty-print canonical Alien (.aln) UTF-8 buffer into Alien-H (.alh) bytes.
 (def alien-h-from-aln ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 (!ffi !try)
   (if (or (fx< in-len 0) (fx> in-len (ahw-max-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
     -1

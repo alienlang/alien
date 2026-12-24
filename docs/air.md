@@ -96,7 +96,7 @@ Given
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 pub fn `sum-list`(xs, acc) { if null(xs) { acc } else { `sum-list`(cdr(xs), acc + car(xs)) } }

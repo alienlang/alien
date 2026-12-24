@@ -56,9 +56,9 @@ Save this as `hello.aln`:
 (def xa-cli-main () -> i64 !io (print "Hello, Alien!") 0)
 ```
 
-<details><summary>View in Alien-H (<code>.al</code>)</summary>
+<details><summary>View in Alien-H (<code>.alh</code>)</summary>
 
-```al
+```rust
 pub fn `xa-cli-main`() -> i64 !io {
   print("Hello, Alien!");
   0

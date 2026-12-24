@@ -18,7 +18,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - Added freestanding Wasm32 verification and shared Lean test runners. See the [full contributor credits](changelog/2026-12-23.md#community-and-project-credits).
 
 - **[2026-12-22](changelog/2026-12-22.md)** (390 commits):
-  - Launched **Alien-H (`.al`)** bidirectional Pure-Alien surface syntax, live Wasm32 Playground toggle, and first-listed 10th rendered syntax across `alien-render`, [Tutorial](tutorial.md), and [Language Guide](language-guide.md).
+  - Launched **Alien-H** (now `.alh`) bidirectional Pure-Alien surface syntax, live Wasm32 Playground toggle, and first-listed 10th rendered syntax across `alien-render`, [Tutorial](tutorial.md), and [Language Guide](language-guide.md).
   - Closed [Issue #7](https://github.com/alienlang/alien/issues/7) with Wave 2 ACR overload and supervision guarantees (thanks to [@nshkrdotcom](https://github.com/nshkrdotcom)).
   - Swept C `libzstd`:
     - **9/9 `#1`** across workloads (`1.13x` geomean)

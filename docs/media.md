@@ -105,7 +105,7 @@ The runnable script below encodes a 64x64 RGB image to Baseline JPEG, decodes it
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import result as res;

@@ -262,7 +262,7 @@ For parallel list processing over large inputs (such as parsing dozens of files)
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 fn `summarize-blob`(blob: str) -> i64 {
@@ -644,7 +644,7 @@ This example serves one SSE event over loopback and decodes the chunked response
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 import acr_http as http;
@@ -781,7 +781,7 @@ All of these run on the dirty I/O pool so peer actors keep running on the same s
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 /// Feed one line from stdin to a child process and collect its output.

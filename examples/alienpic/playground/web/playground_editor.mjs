@@ -13,7 +13,7 @@ const staticPresets = pgCoreCall("presets_static");
 export const WAREHOUSE_PRESETS = staticPresets.wh;
 export const DB_PRESETS = staticPresets.db;
 
-/** Tokenize .aln, Alien-H (.al) or AlienQL into safe DOM nodes via Pure-Alien Wasm; returns gutter text. */
+/** Tokenize .aln, Alien-H (.alh) or AlienQL into safe DOM nodes via Pure-Alien Wasm; returns gutter text. */
 export function highlightInto(doc, codeEl, text, lang = "aln") {
   const s = String(text ?? "");
   const r = pgCoreCall("tokenize", { text: s, lang, tree: true }, Math.max(65536, s.length * 8));
@@ -36,18 +36,18 @@ export function alienH(fn, bytes) {
   } catch (e) { return { ok: false, error: String(e?.message || e) }; }
 }
 
-/** Wire the code editor, highlight overlay, gutter, hotkeys and lossless .aln / Alien-H (.al) toggle. */
+/** Wire editor, highlight overlay, gutter, hotkeys and lossless .aln / Alien-H (.alh) toggle. */
 export function createCodeEditor({
   doc, textarea, highlightEl, highlightCodeEl, gutterEl, readOnly = false, getContext = null,
   onInput = null, onRun, onChange, onStatus = null,
 }) {
   let lang = "aln", timer = null, isReadOnly = Boolean(readOnly), syn = "aln", view = "aln", orig = null, pair = null;
   let good = "", bufTab = null, synSeq = 0;
-  const drafts = new Map(); // invalid .al tab drafts kept across tab navigation
+  const drafts = new Map(); // keep invalid .alh drafts across tabs
   const ah = (kind, p = {}) => pgCoreCall("ah_msg", { kind, tab: getContext?.() || "ui", ...p });
   const applyRo = () => { textarea.readOnly = isReadOnly; textarea.setAttribute?.("aria-readonly", isReadOnly ? "true" : "false"); };
   applyRo();
-  const conv = (al) => { // cached .al -> { al, aln, map } (ALMAP1) or { err }; malformed success output fails closed
+  const conv = (al) => { // cached .alh -> { al, aln, map } (ALMAP1) or { err }; malformed success output fails closed
     if (pair?.al === al) return pair;
     const r = alienH("to_aln_with_map", TE.encode(al));
     try {
@@ -56,7 +56,7 @@ export function createCodeEditor({
     } catch {}
     return { err: r.ok ? "malformed Alien-H transpiler output" : r.error };
   };
-  const toAln = (al) => { // .al -> .aln (byte-exact when unedited); on error reports and throws, buffer untouched
+  const toAln = (al) => { // .alh -> .aln (byte-exact when unedited); on error reports and throws, buffer untouched
     const c = orig?.al === al ? orig : conv(al), m = c.aln === undefined ? ah("syntax", { err: c.err }).text : "";
     if (m) { onStatus?.("err", m); throw new Error(m); }
     return (good = c.aln);
@@ -109,7 +109,7 @@ export function createCodeEditor({
     const old = textarea.value;
     if (view === "al" && old !== orig?.al && conv(old).err !== undefined) drafts.set(bufTab, { al: old, aln: good });
   }
-  /** Show canonical .aln text (as .al in Alien-H); nav marks tab navigation, else an explicit file replacement. */
+  /** Show canonical .aln text (as .alh in Alien-H); nav marks tab navigation, else an explicit file replacement. */
   function setValue(text, newLang = lang, { nav = false } = {}) {
     const next = getContext?.() || "ui";
     cancelPending();
@@ -126,7 +126,7 @@ export function createCodeEditor({
   }
   const synHost = doc.getElementById?.("pg-syntax-toggle"), onSyn = (n) => setSyntax(n.arg).catch(() => {});
   const syncSyn = () => synHost?.replaceChildren(...ah("toggle", { syn }).kids.map((n) => buildTree(doc, n, onSyn)));
-  async function setSyntax(next, quiet = false) { // invalid .al stays put; unconvertible .aln stays S-expr
+  async function setSyntax(next, quiet = false) { // invalid .alh stays put; unconvertible .aln stays S-expr
     const seq = ++synSeq; next = next === "al" ? "al" : "aln";
     if (next === syn) { syncSyn(); return true; }
     if (next === "al") {

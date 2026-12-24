@@ -1,6 +1,6 @@
 # Rendered Alien Example Views (`docs/rendered/`)
 
-This directory holds **auto-generated, read-only views** of **17 curated Alien examples** (10 showcase examples in `examples/*.aln` plus 7 step-by-step [Beginner Tutorial](../tutorial.md) lessons in `examples/tutorial/*.aln`), rendered across all 10 human-readable target syntaxes by `build/alien-render` (`1.43 MiB` total across 170 files), with **Alien-H (`.al`)** listed first.
+This directory holds **auto-generated, read-only views** of **17 curated Alien examples** (10 showcase examples in `examples/*.aln` plus 7 step-by-step [Beginner Tutorial](../tutorial.md) lessons in `examples/tutorial/*.aln`), rendered across all 10 human-readable target syntaxes by `build/alien-render` (`1.43 MiB` total across 170 files), with **Alien-H (`.alh`)** listed first.
 
 > **Do not edit files in `docs/rendered/` by hand.** Edit the canonical `.aln` sources under `examples/` and regenerate with `make render-src`.
 
@@ -26,7 +26,7 @@ Below is a single self-contained snippet from [`examples/hello_pure.aln`](../../
     ((Some _) fallback)))
 ```
 
-### Alien-H ([`alien-h/examples/hello_pure.al`](alien-h/examples/hello_pure.al))
+### Alien-H ([`alien-h/examples/hello_pure.alh`](alien-h/examples/hello_pure.alh))
 
 ```rust
 /// Optional value ADT representing absence (`None`) or a present payload (`Some`).
@@ -398,7 +398,7 @@ fun unwrapOr(opt: Option<Long>, fallback: Long): Long {
 
 ## Supported Target Syntax Directories
 
-- **`alien-h/`:** Alien-H (`.al`, Rust/Swift-inspired human surface syntax, exact AST round-trip via `lib/surface/`, directly compilable with `build/alien --file <file.al>`).
+- **`alien-h/`:** Alien-H (`.alh`, Rust/Swift-inspired human surface syntax, exact AST round-trip via `lib/surface/`, directly compilable with `build/alien --file <file.alh>`).
 - **`py/`:** Python 3 (PEP 484, `.py`, `dataclass` structs/ADTs, `match`, `ast.parse`-validated).
 - **`js/`:** JavaScript (JSDoc, `.js`, `node --check`-validated).
 - **`ts/`:** TypeScript (JSDoc, `.ts`, typed interfaces and namespaces).

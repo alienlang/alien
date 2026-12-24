@@ -204,7 +204,7 @@
       (check "id31 compile into Makefile blocked" (and (has-text r31 "protected repo directory") (has-text r31 "\\\"executed\\\":false")) (cut r31))
       (check "id32 compile into .githooks/ blocked" (and (has-text r32 "protected repo directory") (has-text r32 "\\\"executed\\\":false")) (cut r32))
       (check "id33 daemon_start into build blocked" (and (has-text r33 "protected repo directory") (has-text r33 "\\\"executed\\\":false")) (cut r33))
-      (check "id34 fmt in_place on Makefile blocked" (and (has-text r34 ".aln or .al") (has-text r34 "\\\"executed\\\":false")) (cut r34))
+      (check "id34 fmt in_place on Makefile blocked" (and (has-text r34 "requires a canonical .aln source file") (has-text r34 "\\\"executed\\\":false")) (cut r34))
       (check "id35 mutate disabled by default" (and (has-text r35 "disabled by default") (has-text r35 "\\\"executed\\\":false")) (cut r35))
       (check "id38 caps '*' accepted matching CLI" (has-text r38 "\\\"status\\\":\\\"PASS\\\"") (cut r38))
       (check "id39 caps 'IO' case-insensitive accepted" (has-text r39 "\\\"status\\\":\\\"PASS\\\"") (cut r39))
@@ -248,6 +248,13 @@
          (_mf (sh/exec-cmd (list "mkfifo" fifo) ""))
          (sym-lib (sh/path-join td "secret_link.aln"))
          (_sl (sh/exec-cmd (list "ln" "-s" "/etc/passwd" sym-lib) ""))
+         ;; The two spaces on line two are string data, not S-expression indentation.
+         (surface (sh/path-join td "example.alh"))
+         (src "pub fn main() -> str { let x = 1; \"a\n  b;c\" }\n")
+         (_ws (sh/write-atomic surface src 420))
+         (r-fmt (sh/exec-timeout 30 (list (cons "ALIEN_MCP_ALLOWED_ROOTS" td))
+                  (list bin "--execute" "fmt"
+                        (cat "{\"file_path\":" (json/quote-str surface) ",\"in_place\":true}")) ""))
          (mini (sh/path-join td "mini.aln"))
          (_wm (sh/write-atomic mini "(module mini (export f) (def f ((x i64)) -> i64 x))\n" 420))
          (man (sh/path-join td "bad_clib.sexp"))
@@ -298,6 +305,10 @@
                    (list bin "--execute" "run"
                          "{\"file_path\":\"tools/scripts/alien-prop.aln\",\"args\":[\"--list\"]}") "")))
     (and
+      (check "fmt in_place refuses Alien-H without changing the file"
+        (and (not (= (at r-fmt 0) 0)) (has-text (at r-fmt 1) "requires a canonical .aln source file")
+             (has-text (at r-fmt 1) "\"executed\":false") (equal (read-file surface) src))
+        (cut (at r-fmt 1)))
       (check "dangling symlink rejected fail-closed"
         (and (not (= (at r-dang 0) 0)) (has-text (str (at r-dang 1)) "\"executed\":false"))
         (cut (str (at r-dang 1))))

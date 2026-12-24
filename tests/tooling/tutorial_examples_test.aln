@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
-;;; tests/tooling/tutorial_examples_test.aln -- Executable CI gate for all 7 beginner tutorial lessons & 63 rendered views
+;;; tests/tooling/tutorial_examples_test.aln -- Executable CI gate for all 7 beginner tutorial lessons & 70 rendered views
 ;;; Verifies every examples/tutorial/01..07*.aln lesson compiles & emits EXACT expected stdout lines in order under --strict-types,
 ;;; Lesson 1 runs directly under alien-run, Lesson 4 passes --caps none while Lesson 1's !io fails --caps none on stderr,
-;;; Lesson 6 passes --verify-native --caps none, and all 63 checked-in rendered views under docs/rendered/<lang>/examples/tutorial/
+;;; Lesson 6 passes --verify-native --caps none, and all 70 checked-in rendered views under docs/rendered/<lang>/examples/tutorial/
 ;;; are regular non-symlink files matching fresh live `build/alien-render` output byte-for-byte.
 
 (import sh)
@@ -133,7 +133,7 @@
          (ok7b (check-stdout-lines "Lesson 7 ACR green actors (--acr 07_actors.aln)"
                  (list alien "--acr" "--strict-types" "--file" "examples/tutorial/07_actors.aln" "--run" "main")
                  (list "Actor ledger total: 4035" "0")))
-         (langs (list (cons "alien-h" ".al") (cons "py" ".py") (cons "js" ".js") (cons "ts" ".ts")
+         (langs (list (cons "alien-h" ".alh") (cons "py" ".py") (cons "js" ".js") (cons "ts" ".ts")
                       (cons "rust" ".rs") (cons "go" ".go") (cons "erlang" ".erl")
                       (cons "cpp" ".cpp") (cons "swift" ".swift") (cons "kotlin" ".kt")))
          (stems (list "01_hello_ledger" "02_data_and_match" "03_types_and_result"

@@ -111,7 +111,7 @@ Each guarantee below is normative, specified in the section named, and pinned by
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 enum osprog { osdone(code: i64, msg: str), osstep(req: osreq, k: fn(osres) -> osprog) }

@@ -1,4 +1,4 @@
-;;; lib/surface/print.aln -- Exact-shape .aln -> .al pretty-printer with single-fallback self-verification
+;;; lib/surface/print.aln -- Exact-shape .aln -> .alh pretty-printer with single-fallback self-verification
 ;;; Pure (--caps none) bidirectional surface-syntax printer preserving comments, shebangs, pragmas,
 ;;; verbatim float lexemes, and bit-exact AST round-tripping via sexp("...") fallback.
 
@@ -1121,7 +1121,7 @@
                   (print-expr node ind 0))))
         (if r (ph/rope-to-str r) (ph/print-sexp-escape (sx/node-to-raw-aln node))))))
 
-  ;; Self-verifies a printed top-level .al chunk via parse-al -> emit-doc-str -> valid-sexpr-p -> ast-exact-eq.
+  ;; Self-verifies a printed top-level .alh chunk via parse-al -> emit-doc-str -> valid-sexpr-p -> ast-exact-eq.
   (def- verify-top-chunk ((orig-slice str) (al-body str)) -> bool
     (let ((pr (sp/parse-al al-body)))
       (if (not (eq (at pr 0) 'ok))
@@ -1159,7 +1159,7 @@
              ((sb2 !strbuf) (strbuf-push-str! sb1 (print-verified-top nd orig-src))))
         (print-top-loop (cdr nodes) orig-src nil sb2))))
 
-  ;; Converts an Alien .aln source string to idiomatic .al text with single-fallback round-trip verification.
+  ;; Converts an Alien .aln source string to idiomatic .alh text with single-fallback round-trip verification.
   (def from-aln ((src str)) -> (tuple sym any)
     (let ((pr (sx/parse-file src)))
       (if (not (eq (at pr 0) 'ok))

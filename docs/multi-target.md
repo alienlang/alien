@@ -298,7 +298,7 @@ For Android, use the NDK target linker or set `ANDROID_NDK_HOME` (or `ANDROID_ND
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 /// Import a C function from libc / libm / host code (callers require !ffi)
@@ -984,7 +984,7 @@ Save the Alien library as `calc.aln`:
 ```
 
 <details>
-<summary>View in Alien-H (<code>.al</code>)</summary>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
 pub fn `add-scaled`(a: i64, b: f64) -> f64 { `int->f64`(a) * 10.0 + b }

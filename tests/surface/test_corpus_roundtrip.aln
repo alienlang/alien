@@ -16,7 +16,7 @@
     (if (not (eq (at pr 0) 'ok))
       (chk nil (cat label " from-aln failed: " (str (at pr 1))) fails)
       (let* ((al (at pr 1))
-             (tr (sp/transpile-al al (cat label ".al") (cat label ".aln"))))
+             (tr (sp/transpile-al al (cat label ".alh") (cat label ".aln"))))
         (if (not (eq (at tr 0) 'ok))
           (chk nil (cat label " to-aln failed: " (str (at tr 1))) fails)
           (let* ((aln2 (at (at tr 1) 0))
@@ -79,7 +79,7 @@
 (def- test-diff-exec-one ((td str) (path str) (entry str) (extra (list str)) (fails i64)) -> i64 (!io !fs !exec !try)
   (let* ((src (read-file path))
          (pr (spr/from-aln src))
-         (tr (if (eq (at pr 0) 'ok) (sp/transpile-al (at pr 1) (cat path ".al") (cat path ".rt.aln")) (vec 'err "from-aln failed"))))
+         (tr (if (eq (at pr 0) 'ok) (sp/transpile-al (at pr 1) (cat path ".alh") (cat path ".rt.aln")) (vec 'err "from-aln failed"))))
     (if (not (eq (at tr 0) 'ok))
       (chk nil (cat "diff-exec roundtrip failed for " path) fails)
       (let* ((rt-p (sh/path-join td (cat (sh/basename path) ".rt.aln")))
@@ -110,7 +110,7 @@
          (pr (spr/from-aln src))
          (f1 (chk (eq (at pr 0) 'ok) "trivia/pragma from-aln succeeds" fails))
          (al (if (eq (at pr 0) 'ok) (at pr 1) ""))
-         (tr (if (eq (at pr 0) 'ok) (sp/transpile-al al "trivia.al" "trivia.aln") (vec 'err "")))
+         (tr (if (eq (at pr 0) 'ok) (sp/transpile-al al "trivia.alh" "trivia.aln") (vec 'err "")))
          (f2 (chk (eq (at tr 0) 'ok) "trivia/pragma to-aln succeeds" f1))
          (aln2 (if (eq (at tr 0) 'ok) (at (at tr 1) 0) ""))
          (f3 (chk (s/starts-with aln2 "#!/usr/bin/env alien-run\n") "byte-0 shebang preserved" f2))
@@ -215,7 +215,7 @@
 
 ;; Verify Round 4 pragma-safe comment hoisting: inert trailing/inline @opt-hot never activates and zero interior comments drop/dup.
 (def- test-r4-pragma-and-comment-hoist ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
-  (let* ((hot-al (sh/path-join td "r4_opt_hot.al"))
+  (let* ((hot-al (sh/path-join td "r4_opt_hot.alh"))
          (hot-aln (sh/path-join td "r4_opt_hot.aln"))
          (_wh (write-file hot-al
                 (cat "/// @opt-hot\npub fn a(n: i64) -> i64 { n + 2 }\n"
@@ -242,7 +242,7 @@
                 "  a + b + r1 + r2 + r3\n}\n"
                 "module m { export { fa, // mc14\n fb /* mc15 */ }; pub fn fa() -> i64 { 1 } pub fn fb() -> i64 { 2 } }\n"
                 "trait Tr<a, /* mc16 */ b> { fn tm(x: a, y: b) -> i64; }\n"))
-         (tr (sp/transpile-al m2-src "m2.al" "m2.aln"))
+         (tr (sp/transpile-al m2-src "m2.alh" "m2.aln"))
          (out (if (eq (at tr 0) 'ok) (at (at tr 1) 0) ""))
          (all-once
            (and (eq (at tr 0) 'ok)
@@ -255,14 +255,14 @@
 
 ;; Verify Round 5 regressions: hoist decl-order, multiline/trailing pragma safety, zero union/or-pat dups, and vector/trait round-trip.
 (def- test-r5-hoist-pragma-and-nodup ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
-  (let* ((ord-al (sh/path-join td "r5_order.al"))
+  (let* ((ord-al (sh/path-join td "r5_order.alh"))
          (_wo (write-file ord-al
                 (cat "sexp(\"(print \\\"FIRST\\\")\");\nsexp(\"(print \\\"SECOND\\\")\");\n"
                      "fn f() -> i64 { let x = 1 /* interior */; x }\npub fn main() -> i64 { f() }\n")))
          (ro (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" ord-al "--run" "main") ""))
          (f1 (chk (and (fx= (at ro 0) 0) (s/contains (at ro 1) "FIRST\nSECOND\n1"))
                   "R5 H1: hoist-node-list preserves exact top-level declaration order" fails))
-         (pr-al (sh/path-join td "r5_pragma.al"))
+         (pr-al (sh/path-join td "r5_pragma.alh"))
          (pr-aln (sh/path-join td "r5_pragma.aln"))
          (_wp (write-file pr-al
                 (cat "/// @opt-hot\nfn sentinel() -> i64 { 99 }\n"
@@ -283,7 +283,7 @@
          (nd-tr (sp/transpile-al
                   (cat "type T = /* uh1 */ i64 | str;\n"
                        "pub fn g(x: any) -> i64 { match x { /* op1 */ 1 | 2 => 10, /* tp1 */ y: i64 => y, _ => 0 } }\n")
-                  "r5_nodup.al" "r5_nodup.aln"))
+                  "r5_nodup.alh" "r5_nodup.aln"))
          (nd-out (if (eq (at nd-tr 0) 'ok) (at (at nd-tr 1) 0) "")))
     (->>
       (chk (and (eq (at nd-tr 0) 'ok)

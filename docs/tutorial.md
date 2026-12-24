@@ -4,24 +4,24 @@
 
 This hands-on tutorial builds one small, real program (an expense ledger analyzer) across seven runnable
 files under [`examples/tutorial/`](../examples/tutorial/). Canonical S-expression `.aln` stays primary
-throughout; each step pairs the `.aln` source with a writeable, lossless **Alien-H (`.al`)** braces-style
+throughout; each step pairs the `.aln` source with a writeable, lossless **Alien-H (`.alh`)** braces-style
 view (`build/alien-surface`) plus read-only rendered views in familiar languages (Python, TypeScript, Rust,
 and six more via `alien-render`), and links straight to the [Language Guide](language-guide.md) instead of
 duplicating the reference manual.
 
 ## Prerequisites
 
-- **[Build the toolchain from source](install.md#build-from-source)** for the repository examples below, or try Alien with zero install in the [Live Browser Playground](https://alienlang.github.io/alien/playground/) (includes a live `S-expr (.aln)` / `Alien-H (.al)` syntax toggle powered by Pure-Alien Wasm32).
+- **[Build the toolchain from source](install.md#build-from-source)** for the repository examples below, or try Alien with zero install in the [Live Browser Playground](https://alienlang.github.io/alien/playground/) (includes a live `S-expr (.aln)` / `Alien-H (.alh)` syntax toggle powered by Pure-Alien Wasm32).
 - **Run every lesson automatically:** `make test-tutorial` (executes [`tests/tooling/tutorial_examples_test.aln`](../tests/tooling/tutorial_examples_test.aln), also wired into `make examples`).
-- **Optional writeable braces syntax (Alien-H, `.al`):** Prefer curly braces and infix operators over
+- **Optional writeable braces syntax (Alien-H, `.alh`):** Prefer curly braces and infix operators over
   S-expressions? Build the Pure-Alien bidirectional transpiler once (`make build/alien-surface`), convert
   any lesson losslessly
-  (`build/alien-surface from-aln examples/tutorial/01_hello_ledger.aln --verify --out /tmp/01.al`), convert
+  (`build/alien-surface from-aln examples/tutorial/01_hello_ledger.aln --verify --out /tmp/01.alh`), convert
   back with `ALMAP1` source maps
-  (`build/alien-surface to-aln /tmp/01.al --out /tmp/01.aln --sourcemap /tmp/01.al.map`), or compile/run
-  `.al` directly on Linux via `build/alien --file /tmp/01.al --run xa-cli-main` (zero extra syscalls or heap
+  (`build/alien-surface to-aln /tmp/01.alh --out /tmp/01.aln --sourcemap /tmp/01.alh.map`), or compile/run
+  `.alh` directly on Linux via `build/alien --file /tmp/01.alh --run xa-cli-main` (zero extra syscalls or heap
   allocations on `.aln` compile paths). See
-  [Alien-H in the Language Guide](language-guide.md#optional-surface-syntax-alien-h-al-and-aln), the
+  [Alien-H in the Language Guide](language-guide.md#optional-surface-syntax-alien-h-alh-and-aln), the
   [Alien-H Design Spec](designs/compiler/alien-surface-syntax-design.md), and the Wasm32 browser bridge
   [`lib/surface/alien_h_wasm.aln`](../lib/surface/alien_h_wasm.aln).
 - **Rendered views in 10 syntaxes (Alien-H first):** run `build/alien-render --lang <alien-h|py|js|ts|rust|go|erlang|cpp|swift|kotlin> <file.aln>` at any time.
@@ -66,7 +66,7 @@ build/alien --strict-types --file examples/tutorial/01_hello_ledger.aln --run xa
 ```
 
 <details>
-<summary>Writeable Alien-H (<code>.al</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
+<summary>Writeable Alien-H (<code>.alh</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
 
 ```rust
 //! examples/tutorial/01_hello_ledger.aln -- Lesson 1: First program, pure functions & --render
@@ -152,7 +152,7 @@ export function xaCliMain(): bigint {
 
 </details>
 
-- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/01_hello_ledger.al) |
+- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/01_hello_ledger.alh) |
   [Python](rendered/py/examples/tutorial/01_hello_ledger.py) |
   [JS](rendered/js/examples/tutorial/01_hello_ledger.js) |
   [TS](rendered/ts/examples/tutorial/01_hello_ledger.ts) |
@@ -233,7 +233,7 @@ build/alien --strict-types --file examples/tutorial/02_data_and_match.aln --run 
 ```
 
 <details>
-<summary>Writeable Alien-H (<code>.al</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
+<summary>Writeable Alien-H (<code>.alh</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
 
 ```rust
 //! examples/tutorial/02_data_and_match.aln -- Lesson 2: Structs, ADTs & exhaustive match
@@ -383,7 +383,7 @@ pub fn main() -> i64 {
 
 </details>
 
-- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/02_data_and_match.al) |
+- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/02_data_and_match.alh) |
   [Python](rendered/py/examples/tutorial/02_data_and_match.py) |
   [JS](rendered/js/examples/tutorial/02_data_and_match.js) |
   [TS](rendered/ts/examples/tutorial/02_data_and_match.ts) |
@@ -457,7 +457,7 @@ build/alien --strict-types --lib-dir lib --file examples/tutorial/03_types_and_r
 ```
 
 <details>
-<summary>Writeable Alien-H (<code>.al</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
+<summary>Writeable Alien-H (<code>.alh</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
 
 ```rust
 //! examples/tutorial/03_types_and_result.aln -- Lesson 3: --strict-types & pure Result error handling
@@ -563,7 +563,7 @@ def main() -> int:
 
 </details>
 
-- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/03_types_and_result.al) |
+- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/03_types_and_result.alh) |
   [Python](rendered/py/examples/tutorial/03_types_and_result.py) |
   [JS](rendered/js/examples/tutorial/03_types_and_result.js) |
   [TS](rendered/ts/examples/tutorial/03_types_and_result.ts) |
@@ -616,7 +616,7 @@ build/alien --strict-types --caps none --file examples/tutorial/01_hello_ledger.
 ```
 
 <details>
-<summary>Writeable Alien-H (<code>.al</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
+<summary>Writeable Alien-H (<code>.alh</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
 
 ```rust
 //! examples/tutorial/04_effects_and_caps.aln -- Lesson 4: Explicit effects & zero ambient authority
@@ -677,7 +677,7 @@ export function main(): bigint {
 
 </details>
 
-- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/04_effects_and_caps.al) |
+- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/04_effects_and_caps.alh) |
   [Python](rendered/py/examples/tutorial/04_effects_and_caps.py) |
   [JS](rendered/js/examples/tutorial/04_effects_and_caps.js) |
   [TS](rendered/ts/examples/tutorial/04_effects_and_caps.ts) |
@@ -745,7 +745,7 @@ build/alien --strict-types --file examples/tutorial/05_parallel_and_unique.aln -
 ```
 
 <details>
-<summary>Writeable Alien-H (<code>.al</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
+<summary>Writeable Alien-H (<code>.alh</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
 
 ```rust
 //! examples/tutorial/05_parallel_and_unique.aln -- Lesson 5: Pure parallelism (par-let) & affine !T
@@ -853,7 +853,7 @@ pub fn main() -> i64 {
 
 </details>
 
-- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/05_parallel_and_unique.al) |
+- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/05_parallel_and_unique.alh) |
   [Python](rendered/py/examples/tutorial/05_parallel_and_unique.py) |
   [JS](rendered/js/examples/tutorial/05_parallel_and_unique.js) |
   [TS](rendered/ts/examples/tutorial/05_parallel_and_unique.ts) |
@@ -916,7 +916,7 @@ build/alien --verify-native --caps none --file examples/tutorial/06_prove_it.aln
 ```
 
 <details>
-<summary>Writeable Alien-H (<code>.al</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
+<summary>Writeable Alien-H (<code>.alh</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
 
 ```rust
 //! examples/tutorial/06_prove_it.aln -- Lesson 6: Zero-install formal verification (--verify-native)
@@ -1000,7 +1000,7 @@ def demo() -> tuple[int, int, int]:
 
 </details>
 
-- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/06_prove_it.al) |
+- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/06_prove_it.alh) |
   [Python](rendered/py/examples/tutorial/06_prove_it.py) |
   [JS](rendered/js/examples/tutorial/06_prove_it.js) | [TS](rendered/ts/examples/tutorial/06_prove_it.ts) |
   [Rust](rendered/rust/examples/tutorial/06_prove_it.rs) |
@@ -1088,9 +1088,9 @@ build/alien --acr --strict-types --file examples/tutorial/07_actors.aln --run ma
 ```
 
 <details>
-<summary>Writeable Alien-H (<code>.al</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
+<summary>Writeable Alien-H (<code>.alh</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
 
-Note: `recv-match` has no dedicated v1 `.al` sugar yet, so Alien-H preserves it verbatim via `sexp("...")` to guarantee a bit-exact `.aln <-> .al` round-trip.
+Note: `recv-match` has no dedicated v1 `.alh` sugar yet, so Alien-H preserves it verbatim via `sexp("...")` to guarantee a bit-exact `.aln <-> .alh` round-trip.
 
 ```rust
 //! examples/tutorial/07_actors.aln -- Lesson 7: Stateful concurrency with typed actors & selective receive
@@ -1303,7 +1303,7 @@ def main() -> int:
 
 </details>
 
-- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/07_actors.al) |
+- **All 10 rendered views:** [Alien-H](rendered/alien-h/examples/tutorial/07_actors.alh) |
   [Python](rendered/py/examples/tutorial/07_actors.py) | [JS](rendered/js/examples/tutorial/07_actors.js) |
   [TS](rendered/ts/examples/tutorial/07_actors.ts) | [Rust](rendered/rust/examples/tutorial/07_actors.rs) |
   [Go](rendered/go/examples/tutorial/07_actors.go) |
@@ -1318,6 +1318,6 @@ def main() -> int:
 
 - **Build real multi-platform apps (Web, iOS/Android, Desktop, DB, ML):** [App Builder Guide](app-builder.md)
 - **Look up full language rules, macros, and semantics:** [Language Guide](language-guide.md)
-- **Write Alien in braces syntax (Alien-H `.al` <-> `.aln`):** [Alien-H Guide](language-guide.md#optional-surface-syntax-alien-h-al-and-aln) | [Alien-H Design Spec](designs/compiler/alien-surface-syntax-design.md) | [`lib/surface/`](../lib/surface/)
+- **Write Alien in braces syntax (Alien-H `.alh` <-> `.aln`):** [Alien-H Guide](language-guide.md#optional-surface-syntax-alien-h-alh-and-aln) | [Alien-H Design Spec](designs/compiler/alien-surface-syntax-design.md) | [`lib/surface/`](../lib/surface/)
 - **Browse every builtin, collection, and `lib/` package:** [API & Builtins Reference](api-reference.md) | [`lib/README.md`](../lib/README.md)
 - **Explore tooling (LSP, formatter, cross-compilation, `--render`):** [CLI & Tooling Reference](cli-and-tooling.md) | [Rendered Example Views](rendered/README.md)

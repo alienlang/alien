@@ -1,7 +1,7 @@
 ;;; xa_render.aln -- 100% Pure-by-Default Native Alien Code-Review Syntax Renderer
 ;;;
 ;;; Projects any Alien .aln file into clean, idiomatic, human-readable:
-;;;   - Alien-H (alien-h / al)
+;;;   - Alien-H (alien-h / alh / al)
 ;;;   - Python 3 (py)
 ;;;   - JavaScript (js)
 ;;;   - TypeScript (ts)
@@ -31,7 +31,7 @@
     (print "")
     (print "Usage: alien-render [options] [<in.aln>]")
     (print "  --file <in.aln>     Input Alien source file (or pass positional <in.aln>)")
-    (print "  --lang <L>           Target: alien-h|alien_h|al|py|python|js|javascript|ts|typescript|rust|rs|go|golang|erl|erlang|cpp|c++|cxx|swift|kotlin|kt|compact|alien (default: py)")
+    (print "  --lang <L>           Target: alien-h|alien_h|alh|al|py|python|js|javascript|ts|typescript|rust|rs|go|golang|erl|erlang|cpp|c++|cxx|swift|kotlin|kt|compact|alien (default: py)")
     (print "  --out <out-file>     Output file path (default: stdout)")
     (print "  --annotate           Emit summary banner and # Alien: / // Alien: / % Alien: / ; Alien: annotations (banner-only for alien-h)")
     (print "  --stats              Emit RENDER stats line (stderr if stdout, stdout if --out)")
@@ -39,12 +39,12 @@
     (print "  --help, -h           Show this help message")
     0))
 
-;; Normalize CLI `--lang` target aliases (`alien_h`/`al`->`alien-h`, `python`->`py`, `javascript`->`js`,
+;; Normalize CLI `--lang` target aliases (`alien_h`/`alh`/`al`->`alien-h`, `python`->`py`, `javascript`->`js`,
 ;; `typescript`->`ts`, `rs`->`rust`, `c++`/`cxx`->`cpp`, `kt`->`kotlin`, `alien`->`compact`).
 (def xar-norm-lang (raw)
   (let ((low (string-downcase raw)))
     (cond
-      ((or (equal low "alien-h") (equal low "alien_h") (equal low "al")) "alien-h")
+      ((or (equal low "alien-h") (equal low "alien_h") (equal low "alh") (equal low "al")) "alien-h")
       ((xar-str-eq2 low "py" "python") "py")
       ((xar-str-eq2 low "js" "javascript") "js")
       ((xar-str-eq2 low "ts" "typescript") "ts")

@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/surface/run_surface_tests.aln -- Parallel runner for the Alien Surface Syntax (.al <-> .aln) test suites
+;;; tests/surface/run_surface_tests.aln -- Parallel runner for the Alien Surface Syntax (.alh <-> .aln) test suites
 ;;; Usage: build/alien-run --lib-dir lib tests/surface/run_surface_tests.aln [--jobs N]
 
 (import cli :as cli)

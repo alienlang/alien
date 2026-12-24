@@ -553,7 +553,7 @@
              (nl (string-find txt "\n" s)))
         (if (fx< nl 0) (sub txt s (len txt)) (sub txt s nl))))))
 
-;; Self-test case 53: Alien-H renderer (`--lang alien-h` / `alien_h` / `al`) canonical delegation,
+;; Self-test case 53: Alien-H renderer (`--lang alien-h` / `alien_h` / `alh` / `al`) canonical delegation,
 ;; determinism, exact AST round-trip via `surface.alien_h/to-aln`, LF/CRLF `#!` `--annotate`, dotted safety,
 ;; exact impl/`!e`/refinement/type-alias stats & banner parity against Python, and alias norm.
 (def xar-st-alien-h (td) (!io !fs !exec !try)
@@ -597,6 +597,7 @@
                                        (det (equal ah1 ah2))
                                        (norm-ok (and (equal (xar-norm-lang "alien-h") "alien-h")
                                                      (equal (xar-norm-lang "alien_h") "alien-h")
+                                                     (equal (xar-norm-lang "alh") "alien-h")
                                                      (equal (xar-norm-lang "al") "alien-h")
                                                      (equal (xar-norm-lang "ALIEN-H") "alien-h")))
                                        (core-ok (xar-has-all ah1

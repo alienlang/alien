@@ -1,4 +1,4 @@
-;;; lib/surface/lex.aln -- Single-pass O(N) maximal-munch lexer for Alien Surface Syntax (.al)
+;;; lib/surface/lex.aln -- Single-pass O(N) maximal-munch lexer for Alien Surface Syntax (.alh)
 ;;; Pure (--caps none) tokenizer with byte offsets, 1-based line/col tracking, nested /* */
 ;;; comments, docblock/trivia capture, backtick raw-ident decoding, and 4096-digit BigInt hex/bin.
 
@@ -27,13 +27,13 @@
   (def- is-digit ((cc i64)) -> bool
     (and (fx>= cc 48) (fx<= cc 57)))
 
-  ;; Tests whether cc can start a plain .al identifier ([a-z_A-Z], lowercase-first fast path).
+  ;; Tests whether cc can start a plain .alh identifier ([a-z_A-Z], lowercase-first fast path).
   (def- is-ident-start ((cc i64)) -> bool
     (or (and (fx>= cc 97) (fx<= cc 122))
         (fx= cc 95)
         (and (fx>= cc 65) (fx<= cc 90))))
 
-  ;; Tests whether cc can continue a plain .al identifier ([a-z0-9_A-Z], 2-step range tree).
+  ;; Tests whether cc can continue a plain .alh identifier ([a-z0-9_A-Z], 2-step range tree).
   (def- is-ident-cont ((cc i64)) -> bool
     (cond
       ((fx>= cc 97) (fx<= cc 122))
@@ -48,7 +48,7 @@
       ((and (fx>= cc 97) (fx<= cc 102)) (fx- cc 87))
       (t -1)))
 
-  ;; Tests whether s is one of the 41 reserved .al keywords in O(1) time with zero allocation.
+  ;; Tests whether s is one of the 41 reserved .alh keywords in O(1) time with zero allocation.
   (def is-keyword-p ((s str)) -> bool
     (let ((n (len s)))
       (if (or (fx< n 2) (fx> n 12))
@@ -672,7 +672,7 @@
            ((dst (!vec Tok)) (vec-make n eof-tok)))
       (fill-tok-vec! (cdr rtoks) (fx- n 2) dst)))
 
-  ;; Tokenizes a complete .al source string into #(ok #(shebang tokens-list eof-comments)) or #(err msg).
+  ;; Tokenizes a complete .alh source string into #(ok #(shebang tokens-list eof-comments)) or #(err msg).
   (def tokenize ((src str)) -> (tuple sym any)
     (let ((r (tokenize-raw src)))
       (if (not (eq (at r 0) 'ok))
@@ -680,7 +680,7 @@
         (let ((v (at r 1)))
           (vec 'ok (vec (at v 0) (reverse (at v 1)) (at v 2)))))))
 
-  ;; Tokenizes a complete .al source string directly into #(ok #(shebang typed-tok-vec eof-comments)) or #(err msg).
+  ;; Tokenizes a complete .alh source string directly into #(ok #(shebang typed-tok-vec eof-comments)) or #(err msg).
   (def tokenize-vec ((src str)) -> (tuple sym any)
     (let ((r (tokenize-raw src)))
       (if (not (eq (at r 0) 'ok))

@@ -1,4 +1,4 @@
-;;; tools/xa_surface.aln -- Standalone bidirectional CLI for Alien Surface Syntax (.al <-> .aln)
+;;; tools/xa_surface.aln -- Standalone bidirectional CLI for Alien Surface Syntax (.alh <-> .aln)
 
 (import str :as s)
 (import sh :as sh)
@@ -12,7 +12,7 @@
 ;; Print CLI usage summary and return exit code 0.
 (def- surf-help () -> i64 !io
   (progn
-    (print "Alien-H (for humans) bidirectional surface syntax CLI (.al <-> .aln)\nUsage: alien-surface <to-aln|from-aln|check|map-errors> [options]\n  to-aln <in.al> [--out <out.aln>] [--sourcemap <out.al.map>] [--check]\n  from-aln <in.aln> [--out <out.al>] [--verify]\n  check <in.al>\n  map-errors --map <file.al.map> [--plain] [--json-diag] [--json-warnings]")
+    (print "Alien-H (for humans) bidirectional surface syntax CLI (.alh <-> .aln)\nUsage: alien-surface <to-aln|from-aln|check|map-errors> [options]\n  to-aln <in.alh> [--out <out.aln>] [--sourcemap <out.alh.map>] [--check]\n  from-aln <in.aln> [--out <out.alh>] [--verify]\n  check <in.alh>\n  map-errors --map <file.alh.map> [--plain] [--json-diag] [--json-warnings]")
     0))
 
 ;; Print an error message to stderr and return exit code 1.
@@ -47,7 +47,7 @@
           ((fx> (fx+ tot n) cap) (vec 'err lim))
           (t (surf-read-fd-cap fd cap (fx+ tot n) (strbuf-push-str! sb (bytes-from-tvec bv 0 n)) lim)))))))
 
-;; Maximum `.al` / `.aln` source and snapshot byte size (8 MiB).
+;; Maximum `.alh` / `.aln` source and snapshot byte size (8 MiB).
 (def- surf-max-src-bytes () -> i64 8388608)
 
 ;; Maximum ALMAP1 sidecar and stdin diagnostic byte size (16 MiB).
@@ -155,7 +155,7 @@
              (mp (get o "--sourcemap"))
              (chk (get o "--check"))
              (err (cond
-                    ((null in-p) "to-aln requires <in.al>")
+                    ((null in-p) "to-aln requires <in.alh>")
                     ((and (not (null mp)) (null op)) "--sourcemap requires --out <out.aln>")
                     ((and chk (or (not (null op)) (not (null mp)))) "--check cannot be combined with --out or --sourcemap")
                     ((and (null op) (null mp)) nil)
@@ -213,7 +213,7 @@
                 (if (not (eq (at pr 0) 'ok)) (surf-fail (at pr 1))
                   (let ((al (at pr 1)))
                     (if (fx> (len al) (surf-max-src-bytes))
-                      (surf-fail "generated .al exceeds 8 MiB limit")
+                      (surf-fail "generated .alh exceeds 8 MiB limit")
                       (let ((ve (if ver (verify-rt (at rd 1) al) nil)))
                         (cond
                           ((not (null ve)) (surf-fail ve))
@@ -281,7 +281,7 @@
       (let* ((o (at pa 1)) (mp (get o "--map")) (pl (not (null (get o "--plain"))))
              (jd (not (null (get o "--json-diag")))) (jw (not (null (get o "--json-warnings")))))
         (cond
-          ((null mp) (surf-fail "map-errors requires --map <file.al.map>"))
+          ((null mp) (surf-fail "map-errors requires --map <file.alh.map>"))
           ((and jd jw) (surf-fail "--json-diag and --json-warnings are mutually exclusive"))
           (t (let ((rraw (surf-read-stdin)))
                (if (not (eq (at rraw 0) 'ok)) (surf-fail (at rraw 1))
@@ -316,6 +316,6 @@
            (cond
              ((and (pairp rest) (null (cdr rest)) (not (s/starts-with (car rest) "-"))) (cmd-to-aln (list "--check" "--" (car rest))))
              ((and (pairp rest) (equal (car rest) "--") (pairp (cdr rest)) (null (cdr (cdr rest)))) (cmd-to-aln (list "--check" "--" (cadr rest))))
-             (t (surf-fail "check expects exactly one <in.al> argument"))))
+             (t (surf-fail "check expects exactly one <in.alh> argument"))))
           ((equal cmd "map-errors") (cmd-map-errors rest))
           (t (surf-fail (cat "unknown subcommand: " cmd " (try --help)"))))))))

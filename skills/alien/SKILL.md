@@ -5,7 +5,7 @@ description: Write, format, optimize, benchmark, and formally verify production 
 
 # Alien Programming Playbook for Coding Agents
 
-Alien (`.aln`) is a pure-by-default, statically checkable S-expression language that compiles directly through AIR/MIR across 16 canonical targets (12 hosted Linux, macOS, iOS, Android, Windows x64, `wasm32`, and `x86-64-alienos`/`aarch64-alienos` targets plus 4 freestanding bare-metal targets: `x86-64-none`, `aarch64-none`, `aarch64-apple-none`, and `wasm32-none`). Linux and freestanding ELF targets default to static zero-libc ELF64 binaries; Apple, Android, and Windows emit relocatable `.o`/`.obj` objects, and `wasm32` emits `.wasm` (or relocatable `.o` via `--target wasm32 --lib --wasm-embedded --wasm-reloc` for ordinary Alien, or `--alien-s --target wasm32-none --out-obj` for Typed Alien-S). Alien includes optional bidirectional Alien-H (`.al`) braces syntax (`alien-surface`), 10-syntax rendering with Alien-H first (`alien-render`), affine FBIP mutation (`!T`), green actors (`--acr`), Typed Alien-S no-GC systems leaves (`--alien-s`), and machine-checked verification (`--verify-native`, `--verify`, `alien-lean --typed`, `--verify-compile`).
+Alien (`.aln`) is a pure-by-default, statically checkable S-expression language that compiles directly through AIR/MIR across 16 canonical targets (12 hosted Linux, macOS, iOS, Android, Windows x64, `wasm32`, and `x86-64-alienos`/`aarch64-alienos` targets plus 4 freestanding bare-metal targets: `x86-64-none`, `aarch64-none`, `aarch64-apple-none`, and `wasm32-none`). Linux and freestanding ELF targets default to static zero-libc ELF64 binaries; Apple, Android, and Windows emit relocatable `.o`/`.obj` objects, and `wasm32` emits `.wasm` (or relocatable `.o` via `--target wasm32 --lib --wasm-embedded --wasm-reloc` for ordinary Alien, or `--alien-s --target wasm32-none --out-obj` for Typed Alien-S). Alien includes optional bidirectional Alien-H (`.alh`) braces syntax (`alien-surface`), 10-syntax rendering with Alien-H first (`alien-render`), affine FBIP mutation (`!T`), green actors (`--acr`), Typed Alien-S no-GC systems leaves (`--alien-s`), and machine-checked verification (`--verify-native`, `--verify`, `alien-lean --typed`, `--verify-compile`).
 
 Use this playbook to write idiomatic, fast, verifiable Alien code on the first pass.
 
@@ -43,7 +43,7 @@ build/alien --acr --strict-types -O2 --lib-dir lib \
   --file examples/web/starter_api.aln --out-elf "$tmp_api"
 "$tmp_api" -- --self-test && rm -f "$tmp_api"
 
-# 7. Render any .aln file into familiar syntax (Alien-H .al first among 10 syntaxes) or convert .aln <-> .al
+# 7. Render any .aln file into familiar syntax (Alien-H .alh first among 10 syntaxes) or convert .aln <-> .alh
 build/alien --render alien-h --lib-dir lib --file path/to/file.aln
 build/alien --render rust --lib-dir lib --file path/to/file.aln
 build/alien-surface from-aln path/to/file.aln --verify

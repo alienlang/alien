@@ -103,7 +103,7 @@
          (f2 (chk (and (not (lx/is-keyword-p "foo")) (not (lx/is-keyword-p "main")) (not (lx/is-keyword-p "t")))
                   "non-keywords rejected" f1))
          (toks (lx/tokenize "pub fn add(x: i64, y: i64) -> i64 { x + y }")))
-    (chk (eq (at toks 0) 'ok) "lx/tokenize accepts valid .al source" f2)))
+    (chk (eq (at toks 0) 'ok) "lx/tokenize accepts valid .alh source" f2)))
 
 ;; Entrypoint returning 0 iff all sexpr/lex oracle checks pass.
 (def main () -> i64 (!io !fs-ro !try)
