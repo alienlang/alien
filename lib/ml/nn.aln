@@ -199,9 +199,10 @@
                        (n-heads i64) (rope-base f64) (x ten/Tensor)) -> ten/Tensor
     (linear-fwd wo nil (causal-mha-merged wq wk wv n-heads rope-base x)))
 
-  ;; Computes the merged (B, S, D) attention heads of causal-mha-fwd before the output projection.
-  (def- causal-mha-merged ((wq ten/Tensor) (wk ten/Tensor) (wv ten/Tensor)
-                           (n-heads i64) (rope-base f64) (x ten/Tensor)) -> ten/Tensor
+  ;; Computes the merged (B, S, D) attention heads, optionally reusing (rope-cache . sdpa-cache) across stacked layers.
+  (def- causal-mha-merged-cached ((wq ten/Tensor) (wk ten/Tensor) (wv ten/Tensor)
+                                  (n-heads i64) (rope-base f64) (x ten/Tensor) (caches any))
+    -> (pair ten/Tensor any)
     (let* ((xsh (ten/tensor-shape x)))
       (cond
         ((not (fx= (ten/tensor-rank x) 3))
@@ -227,11 +228,41 @@
                      (q (ten/t-transpose (ten/t-reshape q-proj (list b s n-heads dh)) 1 2))
                      (k (ten/t-transpose (ten/t-reshape k-proj (list b s n-heads dh)) 1 2))
                      (v (ten/t-transpose (ten/t-reshape v-proj (list b s n-heads dh)) 1 2))
-                     (rotated (ops/t-rope-pair-offset q k rope-base 0))
-                     (attn (ops/t-causal-sdpa (car rotated) (cdr rotated) v))
-                     (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose attn 1 2))
+                     (rr (ops/t-rope-pair-offset-cached q k rope-base 0 (if (pairp caches) (car caches) nil)))
+                     (rot (car rr))
+                     (ar (ops/t-causal-sdpa-cached (car rot) (cdr rot) v (if (pairp caches) (cdr caches) nil)))
+                     (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose (car ar) 1 2))
                                             (list b s d))))
-                merged))))))))
+                (cons merged (cons (cdr rr) (cdr ar)))))))))))
+
+  ;; Computes the merged (B, S, D) attention heads of causal-mha-fwd before the output projection.
+  (def- causal-mha-merged ((wq ten/Tensor) (wk ten/Tensor) (wv ten/Tensor)
+                           (n-heads i64) (rope-base f64) (x ten/Tensor)) -> ten/Tensor
+    (car (causal-mha-merged-cached wq wk wv n-heads rope-base x nil)))
+
+  ;; Compile-time key list for one Mini-GPT block (zero per-step string cat allocations for layers 0..7).
+  (def- minigpt-block-keys ((li i64)) -> (list str)
+    (case li
+      (0 '("blocks.0.norm1.w" "blocks.0.attn.wq" "blocks.0.attn.wk" "blocks.0.attn.wv" "blocks.0.attn.wo"
+           "blocks.0.norm2.w" "blocks.0.mlp.w_gate" "blocks.0.mlp.w_up" "blocks.0.mlp.w_down"))
+      (1 '("blocks.1.norm1.w" "blocks.1.attn.wq" "blocks.1.attn.wk" "blocks.1.attn.wv" "blocks.1.attn.wo"
+           "blocks.1.norm2.w" "blocks.1.mlp.w_gate" "blocks.1.mlp.w_up" "blocks.1.mlp.w_down"))
+      (2 '("blocks.2.norm1.w" "blocks.2.attn.wq" "blocks.2.attn.wk" "blocks.2.attn.wv" "blocks.2.attn.wo"
+           "blocks.2.norm2.w" "blocks.2.mlp.w_gate" "blocks.2.mlp.w_up" "blocks.2.mlp.w_down"))
+      (3 '("blocks.3.norm1.w" "blocks.3.attn.wq" "blocks.3.attn.wk" "blocks.3.attn.wv" "blocks.3.attn.wo"
+           "blocks.3.norm2.w" "blocks.3.mlp.w_gate" "blocks.3.mlp.w_up" "blocks.3.mlp.w_down"))
+      (4 '("blocks.4.norm1.w" "blocks.4.attn.wq" "blocks.4.attn.wk" "blocks.4.attn.wv" "blocks.4.attn.wo"
+           "blocks.4.norm2.w" "blocks.4.mlp.w_gate" "blocks.4.mlp.w_up" "blocks.4.mlp.w_down"))
+      (5 '("blocks.5.norm1.w" "blocks.5.attn.wq" "blocks.5.attn.wk" "blocks.5.attn.wv" "blocks.5.attn.wo"
+           "blocks.5.norm2.w" "blocks.5.mlp.w_gate" "blocks.5.mlp.w_up" "blocks.5.mlp.w_down"))
+      (6 '("blocks.6.norm1.w" "blocks.6.attn.wq" "blocks.6.attn.wk" "blocks.6.attn.wv" "blocks.6.attn.wo"
+           "blocks.6.norm2.w" "blocks.6.mlp.w_gate" "blocks.6.mlp.w_up" "blocks.6.mlp.w_down"))
+      (7 '("blocks.7.norm1.w" "blocks.7.attn.wq" "blocks.7.attn.wk" "blocks.7.attn.wv" "blocks.7.attn.wo"
+           "blocks.7.norm2.w" "blocks.7.mlp.w_gate" "blocks.7.mlp.w_up" "blocks.7.mlp.w_down"))
+      (else
+       (let ((p (cat "blocks." (str li))))
+         (list (cat p ".norm1.w") (cat p ".attn.wq") (cat p ".attn.wk") (cat p ".attn.wv") (cat p ".attn.wo")
+               (cat p ".norm2.w") (cat p ".mlp.w_gate") (cat p ".mlp.w_up") (cat p ".mlp.w_down"))))))
 
   ;; Applies one pre-norm Transformer block (RMSNorm + CausalMHA + RMSNorm + SwiGLU).
   (def transformer-block-fwd ((params (map str ten/Tensor)) (prefix str)
@@ -252,18 +283,28 @@
            (h2 (rmsnorm-fwd norm2-w eps x1)))
       (ops/t-proj (swiglu-hidden w-gate w-up h2) w-down nil x1 t)))
 
-  ;; Applies transformer blocks li .. n-layers - 1 sequentially to hidden state x.
+  ;; Applies transformer blocks li .. n-layers - 1 sequentially, sharing static keys and RoPE/SDPA caches across layers.
   (def- minigpt-blocks-fwd-loop ((cfg MiniGptCfg) (params (map str ten/Tensor))
-                                 (li i64) (n-layers i64) (x ten/Tensor)) -> ten/Tensor
+                                 (li i64) (n-layers i64) (x ten/Tensor) (caches any)) -> ten/Tensor
     (if (fx>= li n-layers)
       x
-      (let* ((prefix (cat "blocks." (str li)))
-             (nx (transformer-block-fwd params prefix
-                                        (minigptcfg-n-heads cfg)
-                                        (minigptcfg-rope-base cfg)
-                                        (minigptcfg-eps cfg)
-                                        x)))
-        (minigpt-blocks-fwd-loop cfg params (fx+ li 1) n-layers nx))))
+      (let* ((ks (minigpt-block-keys li))
+             (norm1-w (param-get params (car ks))) (ks (cdr ks))
+             (wq (param-get params (car ks))) (ks (cdr ks))
+             (wk (param-get params (car ks))) (ks (cdr ks))
+             (wv (param-get params (car ks))) (ks (cdr ks))
+             (wo (param-get params (car ks))) (ks (cdr ks))
+             (norm2-w (param-get params (car ks))) (ks (cdr ks))
+             (w-gate (param-get params (car ks))) (ks (cdr ks))
+             (w-up (param-get params (car ks))) (ks (cdr ks))
+             (w-down (param-get params (car ks)))
+             (eps (minigptcfg-eps cfg))
+             (h1 (rmsnorm-fwd norm1-w eps x))
+             (mr (causal-mha-merged-cached wq wk wv (minigptcfg-n-heads cfg) (minigptcfg-rope-base cfg) h1 caches))
+             (x1 (ops/t-proj (car mr) wo nil x t))
+             (h2 (rmsnorm-fwd norm2-w eps x1))
+             (nx (ops/t-proj (swiglu-hidden w-gate w-up h2) w-down nil x1 t)))
+        (minigpt-blocks-fwd-loop cfg params (fx+ li 1) n-layers nx (cdr mr)))))
 
   ;; Runs Mini-GPT forward pass on input-ids (B, S) returning logits (B, S, V).
   (def minigpt-forward ((cfg MiniGptCfg) (params (map str ten/Tensor))
@@ -279,7 +320,7 @@
                 (ln-f-w (param-get params "ln_f.w"))
                 (lm-head-w (param-get params "lm_head.w"))
                 (x0 (embedding-fwd tok-emb input-ids))
-                (x-out (minigpt-blocks-fwd-loop cfg params 0 (minigptcfg-n-layers cfg) x0))
+                (x-out (minigpt-blocks-fwd-loop cfg params 0 (minigptcfg-n-layers cfg) x0 nil))
                 (h (rmsnorm-fwd ln-f-w (minigptcfg-eps cfg) x-out)))
            (linear-fwd lm-head-w nil h))))))
 

@@ -605,9 +605,13 @@
   ;; Packs a contiguous u8 pvec range [i, end) directly into affine !strbuf.
   (def- pack-u8-pvec ((pv any) (i i64) (end i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i end) sb (pack-u8-pvec pv (fx+ i 1) end (sb-push-byte-val sb (fxand (val-to-i64 (pvec-ref pv i)) 255)))))
-  ;; Packs a contiguous bool pvec range [i, end) directly into affine !strbuf.
+  ;; Packs a contiguous bool pure-buf range [i, end) (f32-vec 0.0/1.0 or pvec) directly into affine !strbuf.
   (def- pack-bool-pvec ((pv any) (i i64) (end i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i end) sb (pack-bool-pvec pv (fx+ i 1) end (sb-push-byte-val sb (val-to-bool-byte (pvec-ref pv i))))))
+    (if (fx>= i end) sb
+      (let ((b (cond ((f32-vecp pv) (if (f64= (f32-vec-ref pv i) 0.0) 0 1))
+                     ((f64-vecp pv) (if (f64= (f64-vec-ref pv i) 0.0) 0 1))
+                     (t (val-to-bool-byte (pvec-ref pv i))))))
+        (pack-bool-pvec pv (fx+ i 1) end (sb-push-byte-val sb b)))))
 
   ;; Streams a contiguous tensor view (f32-vec or pvec) directly into the output !strbuf (zero per-tensor string copies).
   (def- pack-tensor-into! ((dt sym) (tval ten/Tensor) (sb !strbuf)) -> !strbuf
