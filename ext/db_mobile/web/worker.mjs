@@ -24,17 +24,16 @@ const snapB = (x) => (x instanceof Uint8Array ? toOwnedBytes(x) : x);
 const valSc = (v) => (typeof v === 'bigint' ? i61(v, 'val') : snapB(v));
 const mapPairs = (xs) => xs.map(([pk, score]) => ({ pk, score }));
 export const checkWorkerSyncHandleSupport = (env = globalThis) => C.hasSyncAccessHandle(env);
+const needList = (v, msg) => C.need(Array.isArray(v) ? v : null, 'bad-argument', msg);
 // Wasm op 30 validates every schema/column field type (enum strings too) and derives maxBytes/range flags/defaults.
 const optCol = (v) => (v === undefined ? null : (v ?? 0n));
 const encodeTableSchema = (t) => {
   const cm = C.mapCap(t?.columns, null, 256, 'invalid table schema');
-  const out = C.wcCtlIn(30, [
+  return needList(C.wcCtlIn(30, [
     t.id ?? null, t.name ?? null, t.version ?? null, t.pkColumn ?? null, t.syncGranularity ?? 'local',
     t.extraLocalStructs ?? 0n, cm((c) => [c?.id ?? null, c?.name ?? null, c?.type ?? null, Boolean(c?.nullable),
       c?.maxBytes ?? null, optCol(c?.min), optCol(c?.max)]),
-  ]);
-  if (!Array.isArray(out)) throw dbErr('bad-argument', 'invalid table schema');
-  return out;
+  ]), 'invalid table schema');
 };
 function encodeWriteOp(op) {
   if (!op || typeof op !== 'object') throw dbErr('bad-argument', 'write op');
@@ -49,27 +48,24 @@ function encodeQuerySpec(spec) {
   const { access: a, page: p, tableId, predicate, sorts, projection, budget, aggMode: amO, aggOps, groupCol } = spec;
   const ak = a ? (a.kind ?? '') : null, pk = p ? (p.kind ?? '') : null, am = amO ?? 0n;
   const sm = sorts == null ? null : C.mapCap(sorts, null, 256, 'invalid query spec');
-  const out = C.wcCtlIn(32, [
+  const out = needList(C.wcCtlIn(32, [
     tableId, ak, !a ? null : ak === 'pk' ? [a.pk] : ak === 'pk-range' ? [a.lo, a.hi] : [], null,
     sm && sm((s) => [s.col, !!s.desc, !!s.nullsLast]), pk,
     !p ? null : pk === 'all' ? [p.limit] : pk === 'pk-cursor' ? [Boolean(p.hasAfter), p.afterPk, p.limit]
       : pk === 'offset' ? [p.handleId, p.lsn, p.offset, p.limit] : [],
     projection || null, budget ? [budget.maxWork, budget.maxHeap, budget.maxRows] : null, am, null,
     am === 2n ? groupCol : 0n,
-  ]);
-  if (!Array.isArray(out)) throw dbErr('bad-argument', 'invalid query spec');
+  ]), 'invalid query spec');
   if (predicate != null) out[2] = C.snapshotMv(predicate);
   if (am === 1n || am === 2n) out[8] = aggOps ? C.snapshotMv(aggOps) : [];
   return out;
 }
 function decodeQueryBody(b) {
   if (!Array.isArray(b)) throw dbErr('protocol-error', 'bad query body');
-  const is7 = b.length === 7;
-  return {
-    handleId: b[0], lsn: b[1], hasMore: is7 ? b[3] : false, nextPk: is7 ? b[4] : 0n, rawBody: b,
-    rows: is7 && Array.isArray(b[2]) ? b[2].map(([pk, values]) => ({ pk, values })) : [],
-    workCharged: is7 ? b[5] : (b[3] ?? 0n), heapCharged: is7 ? b[6] : (b[4] ?? 0n),
-  };
+  const [handleId, lsn, rs, hasMore, nextPk, workCharged, heapCharged] = b.length === 7 ? b
+    : [b[0], b[1], null, false, 0n, b[3] ?? 0n, b[4] ?? 0n];
+  const rows = Array.isArray(rs) ? rs.map(([pk, values]) => ({ pk, values })) : [];
+  return { handleId, lsn, hasMore, nextPk, rawBody: b, rows, workCharged, heapCharged };
 }
 // OPEN_DEFS body budget b: 5 B per list + 34 B per def + 23 B per field, so shared fields fail before expansion.
 const encodeSearchDefs = (defs, b = { r: C.ADMQ_MAX_BYTES - 20 }) => C.mapCap(defs, (sd) => {
@@ -111,8 +107,7 @@ export class WorkerAdmission {
     };
   }
 }
-for (const k of ['maxSlots', 'usedSlots', 'reservedBytes'])
-  Object.defineProperty(WorkerAdmission.prototype, k, { get() { return this[`_${k}`]; } });
+C.roProps(WorkerAdmission, 'maxSlots usedSlots reservedBytes');
 
 export class AlienDBWorkerHost {
   constructor(options = {}) {
@@ -186,8 +181,7 @@ export class AlienDBWorkerHost {
     if (cache) store.set(key, mod); return mod;
   }
   async _resolveWasm(p = 'core', bytes, urlOpt) {
-    if (bytes) return toWasmMod(bytes);
-    if (this._compiledModules.has(p)) return this._compiledModules.get(p);
+    if (bytes || this._compiledModules.has(p)) return await this._resolveMod(p, bytes);
     const u = urlOpt ?? (typeof fetch === 'function' ? new URL(`./dist/profile_${p}.wasm`, import.meta.url).href : '');
     return await this._resolveMod(String(u), null, u, 'unsupported-platform', `profile_${p}.wasm`, `no wasm for ${p}`,
       true, this._fetchedModules);
@@ -258,8 +252,8 @@ export class AlienDBWorkerHost {
         replicaId: rid = randomU60(this._randomBytes), structs, profile = 'core', wasmUrl, sealWasmUrl,
       } = o;
       i61(sv, 'sv');
-      const expLvl = profileLevelFromName(profile), cr = C.wcCtlIn(33, [profile, dm, hb, gc, rid]);
-      if (!Array.isArray(cr)) throw dbErr('bad-argument', 'invalid create options');
+      const expLvl = profileLevelFromName(profile);
+      const cr = needList(C.wcCtlIn(33, [profile, dm, hb, gc, rid]), 'invalid create options');
       const mode = Number(cr[1]), cls = this._probeCls(mode);
       const rsv = this.admission.reserve(this._runtimeOverhead + BOOTSTRAP_ALLOWANCE + Number(hb));
       let br = null, sb = null, kr = 0n;
@@ -1001,8 +995,7 @@ export class AlienDBWorkerHost {
     return () => { if (ev) port.removeEventListener?.('message', onMsg); else port.onmessage = null; };
   }
 }
-for (const k of ['persisted', 'droppedLateReports', 'classProbeCount'])
-  Object.defineProperty(AlienDBWorkerHost.prototype, k, { get() { return this[`_${k}`]; } });
+C.roProps(AlienDBWorkerHost, 'persisted droppedLateReports classProbeCount');
 const isDedicatedWorker = typeof self !== 'undefined' && typeof self.postMessage === 'function'
   && typeof globalThis.document === 'undefined' && typeof process === 'undefined';
 if (isDedicatedWorker) new AlienDBWorkerHost().attachPort(self);
