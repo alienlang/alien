@@ -5,7 +5,7 @@
 ;; when carrying no attribute overrides, dispatching by 1st and 3rd character (zero `xa-set-has` / `sfind` scan).
 (def xa-air-opt-gvn-nonbarrier-fast-p (op)
   (if (or (not (stringp op)) (fx< (len op) 4)) nil
-    (let ((c0 (char-code-at op 0)) (c2 (char-code-at op 2)))
+    (let ((c0 (byte op 0)) (c2 (byte op 2)))
       (cond
         ((fx= c0 108)
          (case c2
@@ -26,7 +26,7 @@
 ;; raw l.val.bits (and raw loads from heap memory) must not be kept live across a safepoint.
 (def xa-air-opt-gvn-barrier-p (op attrs)
   (cond
-    ((and (stringp op) (fx> (len op) 0) (fx= (char-code-at op 0) 99)) t)
+    ((and (stringp op) (fx> (len op) 0) (fx= (byte op 0) 99)) t)
     ((and (null attrs) (xa-air-opt-gvn-nonbarrier-fast-p op)) nil)
     (t (let ((info (xa-air-op-info op)))
          (or (null info) (not (fx= (fxand (nth 4 info) 158) 0)) (not (fx= (fxand (nth 5 info) 193) 0))
@@ -56,9 +56,9 @@
         (t (if (equal (str it) key) t (xa-air-opt-tags-has-p (cdr items) key)))))))
 ;; True for AIR-H numeric comparison opcodes that are total, NaN-free, and trap-free when both operands carry fix facts.
 (def- xa-air-opt-h-fix2-cmp-p (op)
-  (if (or (fx< (len op) 4) (not (fx= (char-code-at op 0) 104)))
+  (if (or (fx< (len op) 4) (not (fx= (byte op 0) 104)))
     nil
-    (let ((c2 (char-code-at op 2)))
+    (let ((c2 (byte op 2)))
       (cond
         ((fx= c2 108) (or (equal op "h.lt") (equal op "h.le")))
         ((fx= c2 103) (or (equal op "h.gt") (equal op "h.ge")))
@@ -87,7 +87,7 @@
 (def- xa-air-opt-gvn-neg-key (key)
   (cond
     ((or (not (stringp key)) (fx< (len key) 5)) nil)
-    ((and (fx= (char-code-at key 0) 104) (fx>= (len key) 11) (fx= (char-code-at key 2) 102))
+    ((and (fx= (byte key 0) 104) (fx>= (len key) 11) (fx= (byte key 2) 102))
      (let ((p (substring key 0 11)))
        (cond
          ((equal p "h.fxcmp.lt:") (cat "h.fxcmp.ge:" (substring key 11 (len key))))
@@ -95,7 +95,7 @@
          ((equal p "h.fxcmp.le:") (cat "h.fxcmp.gt:" (substring key 11 (len key))))
          ((equal p "h.fxcmp.gt:") (cat "h.fxcmp.le:" (substring key 11 (len key))))
          (t nil))))
-    ((and (fx= (char-code-at key 0) 108) (fx= (char-code-at key 1) 46)) (xa-air-opt-gvn-neg-l-key key))
+    ((and (fx= (byte key 0) 108) (fx= (byte key 1) 46)) (xa-air-opt-gvn-neg-l-key key))
     (t nil)))
 ;; Selects only single-result expressions whose reuse never creates an effect or hoists a trap,
 ;; dispatching by prefix character to avoid scanning all op names on every instruction.
@@ -1012,36 +1012,37 @@
 ;; Evaluates a join block's instructions along one edge: exact infos where computable, else GVN predicate truths and
 ;; available equivalent values from the predecessor's exit state `st`. `sig` and `kap` are association lists.
 ;; Returns (sig . kap).
-(def- xa-air-opt-jt-eval-insts (insts i n sig kap st bname hi valtbl cst)
+(def- xa-air-opt-jt-eval-insts ((insts vec) (i i64) (n i64) sig kap st bname hi valtbl cst st-av-ne st-has-p)
   (if (fx>= i n)
     (cons sig kap)
-    (let* ((ins (vec-ref insts i))
-           (op0 (xa-air-inst-op ins))
-           (op (if (stringp op0) op0 (str op0)))
-           (dsts (xa-air-inst-dsts ins))
-           (d0 (if (and (pairp dsts) (null (cdr dsts))) (xa-air-v-dst-name (car dsts)) nil))
-           (args0 (xa-air-inst-args ins))
-           (args (xa-air-opt-jt-subst-args args0 sig))
-           (raw-p (and (fx> (len op) 1) (fx= (char-code-at op 0) 108)))
-           (info (if (null d0)
-                   nil
-                   (xa-air-opt-jt-eval-op op args kap cst
-                     (if raw-p (xa-air-v-param-type (car dsts)) nil)
-                     (if raw-p (xa-air-opt-jt-opnd-ty args0 valtbl) nil))))
-           (key (if (and (stringp d0) (or (fx> (vec-ref (car st) 2) 0) (pairp (cdr st))) (xa-air-opt-gvn-op-p op hi))
-                  (xa-air-opt-gvn-key op args (xa-air-inst-attrs ins) hi valtbl)
-                  nil))
-           (tr (if (or (not (null info)) (null key)) nil (xa-air-opt-jt-key-truth st bname key)))
-           (hit (if (or (null key) (fx= (vec-ref (car st) 2) 0)) nil (get (vec-ref (car st) 0) key))))
-      (xa-air-opt-jt-eval-insts insts (fx+ i 1) n
-        (if (pairp hit) (cons (cons d0 (list 'var (car hit))) sig) sig)
-        (cond
-          ((and (not (null info)) (pairp hit)) (cons (cons d0 info) (cons (cons (car hit) info) kap)))
-          ((not (null info)) (cons (cons d0 info) kap))
-          ((eq tr 'true) (cons (cons d0 (xa-air-opt-jt-b1 t)) kap))
-          ((eq tr 'false) (cons (cons d0 (xa-air-opt-jt-b1 nil)) kap))
-          (t kap))
-        st bname hi valtbl cst))))
+    (let* ((ins (vec-ref insts i)) (dsts (vec-ref ins 1)))
+      (if (not (and (pairp dsts) (null (cdr dsts))))
+        (xa-air-opt-jt-eval-insts insts (fx+ i 1) n sig kap st bname hi valtbl cst st-av-ne st-has-p)
+        (let* ((d0 (xa-air-v-dst-name (car dsts)))
+               (op0 (vec-ref ins 2)) (op (if (stringp op0) op0 (str op0)))
+               (args0 (vec-ref ins 3))
+               (args (if (null sig) args0 (xa-air-opt-jt-subst-args args0 sig)))
+               (raw-p (and (fx> (len op) 1) (fx= (byte op 0) 108)))
+               (info (xa-air-opt-jt-eval-op op args kap cst
+                       (if raw-p (xa-air-v-param-type (car dsts)) nil)
+                       (if raw-p (xa-air-opt-jt-opnd-ty args0 valtbl) nil)))
+               (key (if (and (or st-av-ne st-has-p) (stringp d0) (xa-air-opt-gvn-op-p op hi))
+                      (xa-air-opt-gvn-key op args (vec-ref ins 6) hi valtbl)
+                      nil))
+               (tr (if (and (null info) (not (null key)) st-has-p
+                            (if hi (or (equal op "h.is") (equal op "h.null?") (xa-air-opt-h-fix2-cmp-p op))
+                              (xa-air-opt-l-cmp-op-p op)))
+                     (xa-air-opt-jt-key-truth st bname key) nil))
+               (hit (if (and (not (null key)) st-av-ne) (get (vec-ref (car st) 0) key) nil)))
+          (xa-air-opt-jt-eval-insts insts (fx+ i 1) n
+            (if (pairp hit) (cons (cons d0 (list 'var (car hit))) sig) sig)
+            (cond
+              ((and (not (null info)) (pairp hit)) (cons (cons d0 info) (cons (cons (car hit) info) kap)))
+              ((not (null info)) (cons (cons d0 info) kap))
+              ((eq tr 'true) (cons (cons d0 (xa-air-opt-jt-b1 t)) kap))
+              ((eq tr 'false) (cons (cons d0 (xa-air-opt-jt-b1 nil)) kap))
+              (t kap))
+            st bname hi valtbl cst st-av-ne st-has-p))))))
 
 ;; Decides a join's branch condition on one edge: exact evaluated info, else the GVN predicate truth of the
 ;; (substituted) condition on the edge. Returns 'true, 'false or nil.
@@ -1062,19 +1063,18 @@
 
 ;; Returns a predecessor terminator's single blk-ref to block `bname` (jump or br only), or nil.
 (def- xa-air-opt-jt-edge-ref (pblk bname)
-  (let ((term (xa-air-blk-term pblk)))
-    (if (null term)
-      nil
-      (let ((top (str (xa-air-term-op term))))
-        (if (not (or (equal top "jump") (equal top "br")))
-          nil
-          (xa-air-opt-jt-edge-ref-loop (xa-air-term-args term) bname nil 0))))))
+  (let ((term (vec-ref pblk 5)))
+    (if (null term) nil
+      (let* ((op0 (vec-ref term 1)) (top (if (stringp op0) op0 (str op0))))
+        (if (or (equal top "jump") (equal top "br"))
+          (xa-air-opt-jt-edge-ref-loop (vec-ref term 2) bname nil 0)
+          nil)))))
 
 ;; Scans terminator operands for blk-refs to `bname`, returning the ref only when there is exactly one.
 (def- xa-air-opt-jt-edge-ref-loop (args bname found (cnt i64))
   (cond
     ((null args) (if (fx= cnt 1) found nil))
-    ((and (eq (xa-air-v-op-tag (car args)) 'blk-ref) (equal (xa-air-v-op-arg1 (car args)) bname))
+    ((and (pairp (car args)) (eq (car (car args)) 'blk-ref) (equal (cadr (car args)) bname))
      (xa-air-opt-jt-edge-ref-loop (cdr args) bname (car args) (fx+ cnt 1)))
     (t (xa-air-opt-jt-edge-ref-loop (cdr args) bname found cnt))))
 
@@ -1092,7 +1092,10 @@
     (if (not (fx= npar (xa-list-len pargs)))
       nil
       (let* ((sig0 (xa-air-opt-jt-bind-params bparams pargs nil))
-             (ev (xa-air-opt-jt-eval-insts insts 0 ni sig0 nil st bname hi valtbl cst))
+             (av (car st))
+             (st-av-ne (fx> (vec-ref av 2) 0))
+             (st-has-p (or (pairp (cdr st)) (and st-av-ne (or (fx<= (vec-len av) 4) (vec-ref av 4)))))
+             (ev (xa-air-opt-jt-eval-insts insts 0 ni sig0 nil st bname hi valtbl cst st-av-ne st-has-p))
              (truth (xa-air-opt-jt-cond-truth (nth 1 cand) (car ev) (cdr ev) tests st bname cst))
              (tref (nth 2 cand))
              (fref (nth 3 cand)))
@@ -1101,7 +1104,7 @@
           ((eq truth 'false) (list p (car cand) fref (xa-air-v-op-arg1 tref) sig0))
           (t nil))))))
 
-;; Collects the decided predecessor edges of one candidate join.
+;; Collects the decided predecessor edges of one candidate join (with hoisted `bname`, `bparams`, `npar`, `insts`, `ni`).
 (def- xa-air-opt-jt-decide-preds (preds cand bname bparams (npar i64) (insts vec) (ni i64) blocks exit-m tests cst hi valtbl acc)
   (if (null preds)
     acc

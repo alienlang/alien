@@ -418,23 +418,14 @@
     nil
     (let ((eff (if (not (equal (fxand allowed 4) 0)) (fxor allowed 2) allowed)))
       (equal (fxand req eff) req))))
-;; Named target capability-deny bitmasks derived directly from canonical capability bits (io=1..ffi=512).
-(def- xa-tgt-cap-deny-ios () -> int (fxor (xa-air-cap-bit "exec") (xa-air-cap-bit "jit")))
-;; Return the Windows x64 denied capability bitmask (!jit until W^X JIT support is added).
-(def- xa-tgt-cap-deny-win64 () -> int (xa-air-cap-bit "jit"))
-;; Return the Android NDK denied capability bitmask (!exec | !jit): app sandboxes forbid exec and W^X JIT pages, while
-;; actors run on Bionic pthreads (stock OS-thread actors and the --acr epoll green-actor runtime).
-(def- xa-tgt-cap-deny-android () -> int (fxor (xa-air-cap-bit "exec") (xa-air-cap-bit "jit")))
-;; Reject capabilities without a runtime implementation on browser wasm32.
+;; Named target capability-deny bitmask for mobile targets (`ios`, `ios-sim`, `android`: !exec | !jit).
+(def- xa-tgt-cap-deny-mobile () -> int (fxor (xa-air-cap-bit "exec") (xa-air-cap-bit "jit")))
+;; Reject capabilities without a runtime implementation on browser wasm32, WASI, and AlienOS.
 (def- xa-tgt-cap-deny-wasm-unknown () -> int
   (fxor (xa-air-cap-bit "fs-ro")
     (fxor (xa-air-cap-bit "fs-rw")
       (fxor (xa-air-cap-bit "net")
         (fxor (xa-air-cap-bit "exec") (fxor (xa-air-cap-bit "actors") (xa-air-cap-bit "jit")))))))
-;; WASI implements stdio, clocks, and xa-try, but not filesystem/network/exec/actors/jit.
-(def- xa-tgt-cap-deny-wasm-wasi () -> int (xa-tgt-cap-deny-wasm-unknown))
-;; Return the freestanding denied capability bitmask covering bits 0..9 (io=1..ffi=512), permitting erased !trace under --no-otel.
-(def- xa-tgt-cap-deny-freestanding () -> int 1023)
 ;; Construct a target descriptor tuple when caps-deny is computed dynamically.
 (def- xa-tgt-mk (nm isa os fmt pfx plat deny ch) (list nm isa os fmt pfx plat deny ch))
 ;; Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
@@ -450,19 +441,19 @@
         ((or (equal s "aarch64-apple-darwin") (equal s "arm64-apple-darwin") (equal s "arm64-macos") (equal s "aarch64-darwin"))
          '("aarch64-apple-darwin" "aarch64" "darwin" "macho64" "_" 1 0 ("aarch64-apple-darwin" "darwin" "apple" "aarch64" "portable")))
         ((or (equal s "aarch64-apple-ios") (equal s "arm64-apple-ios") (equal s "arm64-ios"))
-         (xa-tgt-mk "aarch64-apple-ios" "aarch64" "ios" "macho64" "_" 2 (xa-tgt-cap-deny-ios) '("aarch64-apple-ios" "ios" "apple" "aarch64" "portable")))
+         (xa-tgt-mk "aarch64-apple-ios" "aarch64" "ios" "macho64" "_" 2 (xa-tgt-cap-deny-mobile) '("aarch64-apple-ios" "ios" "apple" "aarch64" "portable")))
         ((or (equal s "aarch64-apple-ios-sim") (equal s "arm64-apple-ios-sim") (equal s "arm64-ios-sim"))
-         (xa-tgt-mk "aarch64-apple-ios-sim" "aarch64" "ios-sim" "macho64" "_" 7 (xa-tgt-cap-deny-ios) '("aarch64-apple-ios-sim" "ios-sim" "ios" "apple" "aarch64" "portable")))
+         (xa-tgt-mk "aarch64-apple-ios-sim" "aarch64" "ios-sim" "macho64" "_" 7 (xa-tgt-cap-deny-mobile) '("aarch64-apple-ios-sim" "ios-sim" "ios" "apple" "aarch64" "portable")))
         ((or (equal s "aarch64-linux-android") (equal s "aarch64-android") (equal s "arm64-android") (equal s "android-arm64"))
-         (xa-tgt-mk "aarch64-linux-android" "aarch64" "android" "elf64" "" 0 (xa-tgt-cap-deny-android) '("aarch64-linux-android" "android" "linux-kernel" "aarch64" "portable")))
+         (xa-tgt-mk "aarch64-linux-android" "aarch64" "android" "elf64" "" 0 (xa-tgt-cap-deny-mobile) '("aarch64-linux-android" "android" "linux-kernel" "aarch64" "portable")))
         ((or (equal s "x86-64-linux-android") (equal s "x86_64-linux-android") (equal s "android-x64"))
-         (xa-tgt-mk "x86-64-linux-android" "x86-64" "android" "elf64" "" 0 (xa-tgt-cap-deny-android) '("x86-64-linux-android" "android" "linux-kernel" "x86-64" "portable")))
+         (xa-tgt-mk "x86-64-linux-android" "x86-64" "android" "elf64" "" 0 (xa-tgt-cap-deny-mobile) '("x86-64-linux-android" "android" "linux-kernel" "x86-64" "portable")))
         ((or (equal s "x86-64-pc-windows-msvc") (equal s "x86_64-pc-windows-msvc") (equal s "x86-64-windows") (equal s "win64"))
-         (xa-tgt-mk "x86-64-pc-windows-msvc" "x86-64" "windows" "coff64" "" 0 (xa-tgt-cap-deny-win64) '("x86-64-pc-windows-msvc" "windows" "x86-64" "portable")))
+         (xa-tgt-mk "x86-64-pc-windows-msvc" "x86-64" "windows" "coff64" "" 0 (xa-air-cap-bit "jit") '("x86-64-pc-windows-msvc" "windows" "x86-64" "portable")))
         ((or (equal s "wasm32-unknown-unknown") (equal s "wasm32") (equal s "wasm32-web"))
          (xa-tgt-mk "wasm32-unknown-unknown" "wasm32" "wasm" "wasm32" "" 0 (xa-tgt-cap-deny-wasm-unknown) '("wasm32-unknown-unknown" "wasm32" "portable")))
         ((or (equal s "wasm32-wasi") (equal s "wasm32-wasip1"))
-         (xa-tgt-mk "wasm32-wasi" "wasm32" "wasi" "wasm32" "" 0 (xa-tgt-cap-deny-wasm-wasi) '("wasm32-wasi" "wasi" "wasm32" "portable")))
+         (xa-tgt-mk "wasm32-wasi" "wasm32" "wasi" "wasm32" "" 0 (xa-tgt-cap-deny-wasm-unknown) '("wasm32-wasi" "wasi" "wasm32" "portable")))
         ((or (equal s "x86-64-none") (equal s "x86_64-none") (equal s "x86-64-unknown-none") (equal s "x86_64-unknown-none") (equal s "x86_64-none-elf"))
          '("x86-64-none" "x86-64" "none" "elf64" "" 0 1023 ("x86-64-none" "freestanding" "x86-64" "portable")))
         ((or (equal s "aarch64-none") (equal s "arm64-none") (equal s "aarch64-unknown-none") (equal s "aarch64-none-elf"))
@@ -1049,14 +1040,14 @@
     (let* ((it (car items)) (p (pairp it)) (h (if p (car it) it)))
       (if (or (eq h key)
               (if (stringp h)
-                (and (fx= (len h) klen) (or (fx= klen 0) (fx= (char-code-at h 0) k0)) (equal h key))
+                (and (fx= (len h) klen) (or (fx= klen 0) (fx= (byte h 0) k0)) (equal h key))
                 (equal (str h) key))
               (and p (or (fx= k0 40) (fx= k0 39)) (equal (str it) key)))
         t
         (xa-air-v-has-tag-go (cdr items) key klen k0)))))
 ;; Tests bare tags and pair heads without formatting the whole pair for a normal tag key.
 (def- xa-air-v-has-tag-p (items (key str)) -> bool
-  (let ((kl (len key))) (xa-air-v-has-tag-go items key kl (if (fx> kl 0) (char-code-at key 0) -1))))
+  (let ((kl (len key))) (xa-air-v-has-tag-go items key kl (if (fx> kl 0) (byte key 0) -1))))
 ;; Loop worker for `xa-air-v-get-tag-val` with pointer-identity and precomputed first-byte fast paths.
 (def- xa-air-v-get-tag-go (items (key str) (klen i64) (k0 i64))
   (if (null items)
@@ -1066,7 +1057,7 @@
                (let ((h (car it)))
                  (or (eq h key)
                      (if (stringp h)
-                       (and (fx= (len h) klen) (or (fx= klen 0) (fx= (char-code-at h 0) k0)) (equal h key))
+                       (and (fx= (len h) klen) (or (fx= klen 0) (fx= (byte h 0) k0)) (equal h key))
                        (equal (str h) key)))))
         (cons t (car tail))
         (xa-air-v-get-tag-go (cdr items) key klen k0)))))
@@ -1318,36 +1309,18 @@
         (xa-air-v-count-mv-dsts (cdr dsts) (fx+ gcnt 1) fcnt)))))
 ;; Counts overflow qwords spilled into TC extra-args beyond 6 GPR and 8 XMM parameter registers.
 (def xa-air-v-extra-qwords-params (params gidx fidx eidx)
-  (if (null params)
-    eidx
-    (let ((ty (xa-air-v-param-type (car params))))
-      (cond
-        ((xa-air-v-vec-type-p ty)
-         (if (fx< fidx 8)
-           (xa-air-v-extra-qwords-params (cdr params) gidx (fx+ fidx 1) eidx)
-           (xa-air-v-extra-qwords-params (cdr params) gidx (fx+ fidx 1) (fx+ eidx 2))))
-        ((xa-air-v-float-type-p ty)
-         (if (fx< fidx 8)
-           (xa-air-v-extra-qwords-params (cdr params) gidx (fx+ fidx 1) eidx)
-           (xa-air-v-extra-qwords-params (cdr params) gidx (fx+ fidx 1) (fx+ eidx 1))))
-        ((fx< gidx 6) (xa-air-v-extra-qwords-params (cdr params) (fx+ gidx 1) fidx eidx))
-        (t (xa-air-v-extra-qwords-params (cdr params) (fx+ gidx 1) fidx (fx+ eidx 1)))))))
-;; Counts overflow qwords needed in TC extra-args for a call site's argument operands.
+  (xa-air-v-extra-qwords-ops params 'params gidx fidx eidx))
+;; Counts overflow qwords needed in TC extra-args for a call site's argument operands (or param list when `valtbl == 'params`).
 (def xa-air-v-extra-qwords-ops (ops valtbl gidx fidx eidx)
   (if (null ops)
     eidx
-    (let ((ty (xa-air-v-op-type (car ops) valtbl)))
+    (let ((ty (if (eq valtbl 'params) (xa-air-v-param-type (car ops)) (xa-air-v-op-type (car ops) valtbl))))
       (cond
         ((xa-air-v-vec-type-p ty)
-         (if (fx< fidx 8)
-           (xa-air-v-extra-qwords-ops (cdr ops) valtbl gidx (fx+ fidx 1) eidx)
-           (xa-air-v-extra-qwords-ops (cdr ops) valtbl gidx (fx+ fidx 1) (fx+ eidx 2))))
+         (xa-air-v-extra-qwords-ops (cdr ops) valtbl gidx (fx+ fidx 1) (if (fx< fidx 8) eidx (fx+ eidx 2))))
         ((xa-air-v-float-type-p ty)
-         (if (fx< fidx 8)
-           (xa-air-v-extra-qwords-ops (cdr ops) valtbl gidx (fx+ fidx 1) eidx)
-           (xa-air-v-extra-qwords-ops (cdr ops) valtbl gidx (fx+ fidx 1) (fx+ eidx 1))))
-        ((fx< gidx 6) (xa-air-v-extra-qwords-ops (cdr ops) valtbl (fx+ gidx 1) fidx eidx))
-        (t (xa-air-v-extra-qwords-ops (cdr ops) valtbl (fx+ gidx 1) fidx (fx+ eidx 1)))))))
+         (xa-air-v-extra-qwords-ops (cdr ops) valtbl gidx (fx+ fidx 1) (if (fx< fidx 8) eidx (fx+ eidx 1))))
+        (t (xa-air-v-extra-qwords-ops (cdr ops) valtbl (fx+ gidx 1) fidx (if (fx< gidx 6) eidx (fx+ eidx 1))))))))
 ;; Verifies that overflow call arguments fit within the 1024-qword TC extra-args buffer.
 (def xa-air-v-check-extra-args (eidx ctx fn-name blk-name src errs)
   (if (fx> eidx 1024)
@@ -1422,19 +1395,17 @@
 ;; True when `nm` is a compiler-generated `(dyn Trait)` vtable thunk (`__xat_dyn_*`): user source cannot name it,
 ;; and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
 (def xa-air-v-dyn-thunk-p (nm) (and (stringp nm) (> (len nm) 10) (equal (sub nm 0 10) "__xat_dyn_")))
-;; True for a capability mask, a fixnum in 0..2047.
-(def- xa-air-v-cap-mask-p (m) (and (numberp m) (>= m 0) (<= m 2047)))
 ;; Declared caps of the module function an h.clo.new charges at its effective mask (xa-air-v-eff-dep): the lowering
 ;; copies them onto the op's (cap ...) / (caps ...) attrs, so those attrs may name them too; 0 for any other op.
 (def xa-air-v-clo-decl-mask (opstr args fn-map)
   (let* ((dep (if (equal opstr "h.clo.new") (xa-air-v-eff-dep opstr args fn-map) nil))
          (d (if (null dep) nil (xa-air-fn-caps (xa-sb-get-val dep fn-map)))))
-    (if (xa-air-v-cap-mask-p d) d 0)))
+    (if (and (numberp d) (>= d 0) (<= d 2047)) d 0)))
 ;; Capabilities an op's (cap ...) / (caps ...) attrs may name: the function's own, plus, once the module's effective
 ;; masks are attached to `fn-map`, the declared caps of the module function an h.clo.new packs (xa-air-v-clo-decl-mask).
 ;; Unknown names and bits beyond both still fail, and the target's effective mask is charged separately.
 (def xa-air-v-attr-allowed (opstr args fn-caps fn-map)
-  (if (and (equal opstr "h.clo.new") (xa-air-v-cap-mask-p fn-caps)
+  (if (and (equal opstr "h.clo.new") (numberp fn-caps) (>= fn-caps 0) (<= fn-caps 2047)
            (not (null (xa-sb-get-val 'xa-verify-eff-caps fn-map))))
     (fxor fn-caps (xa-air-v-clo-decl-mask opstr args fn-map))
     fn-caps))
@@ -1582,36 +1553,32 @@
                  (rfact (if (eq (xa-air-v-op-tag f-op) 'imm-fact) (xa-air-v-op-arg1 f-op) nil)))
             (cons pname rfact))
           nil)))))
-;; Walks an SSA value's h.refine chain (up to 64 steps, cycle-guarded) to fetch a structured fact by key.
-(def xa-air-v-chain-get-fact-loop (vname key valtbl blocks visited steps)
+;; Walks an SSA value's h.refine chain (up to 64 steps, cycle-guarded) to test (`has-p = t`) or fetch (`has-p = nil`) fact `key`.
+(def- xa-air-v-chain-fact-loop (vname key valtbl blocks visited steps has-p)
   (if (or (null vname) (fx>= steps 64) (xa-sb-has-p vname visited))
     nil
-    (let* ((vf (xa-air-v-val-facts vname valtbl)) (h0 (xa-air-v-get-fact vf key)))
+    (let* ((vf (xa-air-v-val-facts vname valtbl))
+           (h0 (if has-p (xa-air-v-has-fact-p vf key) (xa-air-v-get-fact vf key))))
       (if (not (null h0))
         h0
         (let ((ri (xa-air-v-refine-info vname valtbl blocks)))
           (if (null ri)
             nil
-            (let* ((rf (cdr ri)) (h1 (if (null rf) nil (xa-air-v-get-fact (list rf) key))))
+            (let* ((rf (cdr ri))
+                   (h1
+                     (cond
+                       ((null rf) nil)
+                       (has-p (xa-air-v-has-fact-p (list rf) key))
+                       (t (xa-air-v-get-fact (list rf) key)))))
               (if (not (null h1))
                 h1
-                (xa-air-v-chain-get-fact-loop (car ri) key valtbl blocks
-                  (xa-sb-put vname t visited) (fx+ steps 1))))))))))
+                (xa-air-v-chain-fact-loop (car ri) key valtbl blocks (xa-sb-put vname t visited) (fx+ steps 1) has-p)))))))))
+;; Walks an SSA value's h.refine chain (up to 64 steps, cycle-guarded) to fetch a structured fact by key.
+(def xa-air-v-chain-get-fact-loop (vname key valtbl blocks visited steps)
+  (xa-air-v-chain-fact-loop vname key valtbl blocks visited steps nil))
 ;; Walks an SSA value's h.refine chain to test whether a named refinement fact holds on it or an ancestor.
 (def xa-air-v-chain-has-fact-loop (vname key valtbl blocks visited steps)
-  (if (or (null vname) (fx>= steps 64) (xa-sb-has-p vname visited))
-    nil
-    (let ((vf (xa-air-v-val-facts vname valtbl)))
-      (if (xa-air-v-has-fact-p vf key)
-        t
-        (let ((ri (xa-air-v-refine-info vname valtbl blocks)))
-          (if (null ri)
-            nil
-            (let ((rf (cdr ri)))
-              (if (and (not (null rf)) (xa-air-v-has-fact-p (list rf) key))
-                t
-                (xa-air-v-chain-has-fact-loop (car ri) key valtbl blocks
-                  (xa-sb-put vname t visited) (fx+ steps 1))))))))))
+  (xa-air-v-chain-fact-loop vname key valtbl blocks visited steps t))
 ;; Follows h.refine parents to test whether an SSA value originates from h.const or static imm-data.
 (def xa-air-v-val-const-origin-loop (vname valtbl blocks visited steps)
   (if (or (null vname) (fx>= steps 64) (xa-sb-has-p vname visited))
@@ -1733,7 +1700,7 @@
 ;; Projects an edge list to unique successors in first-seen order, without a map for ordinary branches.
 (def xa-air-v-edges-to-succs (edges acc)
   (cond
-    ((null edges) (xa-air-v-dedup-ints (reverse acc)))
+    ((null edges) (xa-air-v-dedup-ints-loop (reverse acc) nil nil))
     ((and (null acc) (null (cdr edges))) (list (car (car edges))))
     ((and (null acc) (null (cddr edges)))
      (let ((first (car (car edges))) (second (car (cadr edges))))
@@ -1805,10 +1772,8 @@
            (alledges (if (null cres) tedges (xa-append-fast tedges (car cres))))
            (succs (xa-air-v-edges-to-succs alledges nil)))
       (xa-air-v-build-cfg-opts blocks (fx+ b 1) nb blkidx
-        (xa-sb-put b alledges edges-m)
-        (xa-sb-put b succs succs-m)
-        (xa-air-v-add-preds b succs preds-m)
-        (xa-air-v-add-in-edges b alledges in-edges-m)
+        (xa-sb-put b alledges edges-m) (xa-sb-put b succs succs-m)
+        (xa-air-v-add-preds b succs preds-m) (xa-air-v-add-in-edges b alledges in-edges-m)
         (if (null cres) htargets-m (cdr cres)) catch-p))))
 ;; Iterative DFS computing reverse postorder (RPO) over reachable CFG blocks from the entry block.
 (def xa-air-v-dfs-rpo-loop (stk visited post succs-m)
@@ -1887,8 +1852,6 @@
     (t (let ((p (xa-air-v-idom-raw idom k)))
          (xa-air-v-dom-kids idom (fx+ k 1) nn root
            (if (and (numberp p) (fx>= p 0) (fx< p nn) (not (fx= p k))) (vec-set kids p (cons k (vec-ref kids p))) kids))))))
-;; Prepends dominator-tree child block IDs `cs` onto explicit DFS stack `stk`.
-(def- xa-air-v-dom-dfs-push (cs stk) (if (null cs) stk (xa-air-v-dom-dfs-push (cdr cs) (cons (car cs) stk))))
 ;; Iterative Euler-tour DFS over dominator tree `kids`, filling flat `!i64-vec` entry/exit timestamps `(tin . tout)`.
 (def- xa-air-v-dom-dfs (stk (kids vec) (tin !i64-vec) (tout !i64-vec) (tm i64))
   (if (null stk)
@@ -1899,7 +1862,7 @@
         ((fx>= (i64-vec-ref tin x) 0) (xa-air-v-dom-dfs rest kids tin tout tm))
         (t
          (xa-air-v-dom-dfs
-           (xa-air-v-dom-dfs-push (vec-ref kids x) (cons (fx- -1 x) rest))
+           (xa-rev-prepend (vec-ref kids x) (cons (fx- -1 x) rest))
            kids (i64-vec-set tin x tm) tout (fx+ tm 1)))))))
 ;; Map twin of `xa-air-v-dom-kids` (identical child order) for node counts above the mutable flat-table cap.
 (def- xa-air-v-dom-kids-m (idom (k i64) (nn i64) (root i64) (kids !map)) -> !map
@@ -1917,7 +1880,7 @@
       (cond
         ((fx< x 0) (xa-air-v-dom-dfs-m rest kids tin (put tout (fx- -1 x) tm) tm))
         ((has tin x) (xa-air-v-dom-dfs-m rest kids tin tout tm))
-        (t (xa-air-v-dom-dfs-m (xa-air-v-dom-dfs-push (get kids x) (cons (fx- -1 x) rest)) kids (put tin x tm) tout (fx+ tm 1)))))))
+        (t (xa-air-v-dom-dfs-m (xa-rev-prepend (get kids x) (cons (fx- -1 x) rest)) kids (put tin x tm) tout (fx+ tm 1)))))))
 ;; Euler tour of the dominator tree rooted at `root` over `nn` nodes: flat `i64-vec` timestamps when `alloc_len = nn`
 ;; fits the mutable cap (Stage-0 256, native 32768), else identical `!map` timestamps (O(nn log nn) build, O(1) queries).
 (def xa-air-v-dom-tour (idom (nn i64) (root i64))
@@ -2564,7 +2527,7 @@
           (xa-air-opt-l-sbpos-prescan-u rpo blocks insts i1 ni has-cand has-sb
             zero-m vb-m a7-m fix-m nfix-m gt0-m bg-m))
          (t
-          (case (char-code-at op 2)
+          (case (byte op 2)
             (118
              (let* ((dsts (if (and (fx= olen 10) (equal op "l.val.bits")) (vec-ref ins 1) nil))
                     (args (if (and (pairp dsts) (null (cdr dsts))) (vec-ref ins 3) nil))

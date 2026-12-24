@@ -113,36 +113,36 @@
         (xa-be-x64-peep-collect-data-lbls (cdr d-new) d-old ref-m)))))
 
 ;; Scan a block's instructions for direct user calls and record `flbl -> declared-arity` (0..5) in `m`.
-(def- xa-be-x64-collect-blk-arities (insts i n fn-lbl-map (m !map)) -> !map
-  (if (fx>= i n)
-    m
-    (let* ((ins (xa-air-v-inst-at insts i))
-           (op0 (xa-air-inst-op ins))
-           (op (cond ((stringp op0) op0) ((symbolp op0) (symbol-to-string op0)) (t (str op0)))))
-      (if (and (fx> (len op) 0) (fx= (at op 0) 99) (or (equal op "call") (equal op "call.u")))
-        (let* ((cname (xa-air-v-callee-name (xa-air-inst-args ins)))
-               (h (if (or (null cname) (null fn-lbl-map)) nil (get fn-lbl-map cname))))
-          (if (and (not (null h)) (numberp (nth 2 h)) (fx>= (nth 2 h) 0) (fx<= (nth 2 h) 5))
+(def- xa-be-x64-collect-blk-arities (insts (i i64) (n i64) fn-lbl-map (m !map)) -> !map
+  (if (fx>= i n) m
+    (let* ((ins (if (vecp insts) (vec-ref insts i) (xa-air-v-inst-at insts i)))
+           (ivp (vecp ins)) (op0 (if ivp (vec-ref ins 2) (xa-air-inst-op ins)))
+           (op (cond ((stringp op0) op0) ((symbolp op0) (symbol-to-string op0)) (t (str op0))))
+           (ol (len op)))
+      (if (and (or (fx= ol 4) (fx= ol 6)) (fx= (byte op 0) 99) (or (equal op "call") (equal op "call.u")))
+        (let* ((cname (xa-air-v-callee-name (if ivp (vec-ref ins 3) (xa-air-inst-args ins))))
+               (h (if (null cname) nil (get fn-lbl-map cname))))
+          (if (and (not (null h)) (not (has m (nth 0 h))) (numberp (nth 2 h)) (fx>= (nth 2 h) 0) (fx<= (nth 2 h) 5))
             (xa-be-x64-collect-blk-arities insts (fx+ i 1) n fn-lbl-map (put m (nth 0 h) (nth 2 h)))
             (xa-be-x64-collect-blk-arities insts (fx+ i 1) n fn-lbl-map m)))
         (xa-be-x64-collect-blk-arities insts (fx+ i 1) n fn-lbl-map m)))))
 
-;; Collect declared fixed arities (0..5) of direct user callees/tailcallees referenced by one function.
-(def xa-be-x64-collect-fn-arities (blks i n fn-lbl-map (m !map)) -> !map
-  (if (or (fx>= i n) (null fn-lbl-map))
-    m
-    (let* ((blk (xa-air-v-blk-at blks i))
-           (insts (xa-air-blk-insts blk))
-           ((m1 !map) (xa-be-x64-collect-blk-arities insts 0 (xa-air-v-ninsts insts) fn-lbl-map m))
-           (tm (xa-air-blk-term blk)))
+;; Collect declared fixed arities (0..5) of direct user callees/tailcallees referenced by one function into `!map` `m`.
+(def xa-be-x64-collect-fn-arities (blks (i i64) (n i64) fn-lbl-map (m !map)) -> !map
+  (if (or (fx>= i n) (null fn-lbl-map)) m
+    (let* ((blk (if (vecp blks) (vec-ref blks i) (xa-air-v-blk-at blks i)))
+           (bvp (vecp blk)) (insts (if bvp (vec-ref blk 4) (xa-air-blk-insts blk)))
+           (ni (if (vecp insts) (vec-len insts) (xa-air-v-ninsts insts)))
+           ((m1 !map) (xa-be-x64-collect-blk-arities insts 0 ni fn-lbl-map m))
+           (tm (if bvp (vec-ref blk 5) (xa-air-blk-term blk))))
       (if (null tm)
         (xa-be-x64-collect-fn-arities blks (fx+ i 1) n fn-lbl-map m1)
-        (let* ((top0 (xa-air-term-op tm))
-               (top (cond ((stringp top0) top0) ((symbolp top0) (symbol-to-string top0)) (t (str top0)))))
-          (if (and (fx> (len top) 0) (fx= (at top 0) 116) (or (equal top "tailcall") (equal top "tailcall.u")))
-            (let* ((cname (xa-air-v-callee-name (xa-air-term-args tm)))
+        (let* ((tvp (vecp tm)) (top0 (if tvp (vec-ref tm 1) (xa-air-term-op tm)))
+               (top (if (stringp top0) top0 (str top0))) (tl (len top)))
+          (if (and (or (fx= tl 8) (fx= tl 10)) (fx= (byte top 0) 116) (or (equal top "tailcall") (equal top "tailcall.u")))
+            (let* ((cname (xa-air-v-callee-name (if tvp (vec-ref tm 2) (xa-air-term-args tm))))
                    (h (if (null cname) nil (get fn-lbl-map cname))))
-              (if (and (not (null h)) (numberp (nth 2 h)) (fx>= (nth 2 h) 0) (fx<= (nth 2 h) 5))
+              (if (and (not (null h)) (not (has m1 (nth 0 h))) (numberp (nth 2 h)) (fx>= (nth 2 h) 0) (fx<= (nth 2 h) 5))
                 (xa-be-x64-collect-fn-arities blks (fx+ i 1) n fn-lbl-map (put m1 (nth 0 h) (nth 2 h)))
                 (xa-be-x64-collect-fn-arities blks (fx+ i 1) n fn-lbl-map m1)))
             (xa-be-x64-collect-fn-arities blks (fx+ i 1) n fn-lbl-map m1)))))))
