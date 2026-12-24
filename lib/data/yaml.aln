@@ -775,11 +775,13 @@
   (def- ch-with-kc ((ch KCache) (kc (vec str))) -> KCache
     (if (eq kc (kcache-kc ch)) ch (make-kcache kc (kcache-sv ch) (kcache-tv ch) (kcache-aent ch) (kcache-sh ch))))
 
-  ;; Fast 4-param / 1-return read-only YStr lookup (zero %gs spills, zero stack args, vecp-refined zero rt_b_vec_ref).
+  ;; Fast 4-param / 1-return read-only YStr lookup (inlined 7-bit hash, zero %gs spills, vecp-refined zero rt_b_vec_ref).
   (def- fast-str-ro ((s str) (lo i64) (hi i64) (ch KCache)) -> YVal
     (let ((slen (fx- hi lo)) (sv (kcache-sv ch)) (tv (kcache-tv ch)))
       (if (and (fx> slen 0) (fx<= slen 24) (vecp sv) (vecp tv))
-        (let* ((h (codec/hash-slice-128 s lo hi)) (cached (at sv h)))
+        (let* ((h (fxand (fxxor (fx+ (fxshl (byte s lo) 5) (byte s (fx- hi 1)))
+                                (fx+ (fxshl (byte s (fxshr (fx+ lo hi) 1)) 2) slen)) 127))
+               (cached (at sv h)))
           (if (and (stringp cached) (fx= (len cached) slen) (codec/slice-eq-fast? s lo hi cached slen)) (at tv h) (YStr (sub s lo hi))))
         (YStr (sub s lo hi)))))
 
@@ -870,14 +872,15 @@
                                  ((fx= rb 44) (fast-flow-map cfg (fx+ p2 1) eol (fx+ rn 2) (fx+ en 2) (fx+ eb (fx+ kb vb)) ch2 kvs1 (fx+ cnt 1)))
                                  (t (values nil -1 rn en eb ch2)))))))))))))))
 
-  ;; Forward-building 6-param / 3-return READ-ONLY on-shape block-map parser (strict LF after ':' & bounded 12-bit counters).
-  (def- fast-shape-map ((cfg YFastCfg) (sh codec/YShape) (ls i64) (id i64) (anc (lex/PAnc AnchorEntry)) (ch KCache)) -> (values (list (pair str YVal)) i64 i64)
+  ;; Self-tail-recursive 8-param / 3-return READ-ONLY on-shape block-map parser (zero per-field stack frames; strict LF after ':').
+  (def- fast-shape-map ((cfg YFastCfg) (sh codec/YShape) (ls i64) (id i64) (anc (lex/PAnc AnchorEntry)) (ch KCache)
+                        (acc (list (pair str YVal))) (dp i64)) -> (values (list (pair str YVal)) i64 i64)
     (let ((s (yfastcfg-src cfg)) (n (yfastcfg-n cfg)) (mi (codec/yshape-mi sh)) (idx (fxand id 63)) (slen (codec/yshape-slen sh)))
       (if (fx>= idx slen)
         (if (or (fx>= ls n) (codec/indent-lt-mi? s ls n mi 0))
-          (values nil ls 0)
+          (values (codec/rev-small acc) ls dp)
           (bind (np nls) (codec/fast-skip-lines s ls n)
-            (if (and (fx>= np 0) (or (fx>= np n) (fx< (fx- np nls) mi))) (values nil nls 0) (values nil -1 0))))
+            (if (and (fx>= np 0) (or (fx>= np n) (fx< (fx- np nls) mi))) (values (codec/rev-small acc) nls dp) (values nil -1 0))))
         (let ((pv (codec/yshape-pfx sh)) (kv (codec/yshape-ks sh)))
           (if (and (vecp pv) (vecp kv))
             (let ((pp (at pv idx)))
@@ -910,18 +913,14 @@
                                (if (fx< nx0 0) (values nil 0 -1) (values (YStr txt) (len txt) nx0))))
                            (if (or (null v) (fx< nxt 0) (fx> (fx+ kb vb) 1024))
                              (values nil -1 0)
-                             (bind (rest els dp) (fast-shape-map cfg sh nxt (fx+ id 1) anc ch)
-                               (if (fx< els 0) (values nil -1 0)
-                                 (values (cons (cons kstr v) rest) els
-                                         (fx+ dp (fxor 4097 (fxshl (fx+ kb vb) 24)))))))))
+                             (fast-shape-map cfg sh nxt (fx+ id 1) anc ch (cons (cons kstr v) acc)
+                               (fx+ dp (fxor 4097 (fxshl (fx+ kb vb) 24)))))))
                         (t
                          (bind (cv cls rn1 en1 eb1 anc1 _ch1) (fast-bmap-value cfg mi (fxshr id 6) p1 kb 0 0 anc ch)
                            (if (or (null cv) (not (eq anc1 anc)) (fx> rn1 20) (fx> en1 40) (fx> eb1 1024))
                              (values nil -1 0)
-                             (bind (rest els dp) (fast-shape-map cfg sh cls (fx+ id 1) anc ch)
-                               (if (fx< els 0) (values nil -1 0)
-                                 (values (cons (cons kstr cv) rest) els
-                                         (fx+ dp (fxor rn1 (fxor (fxshl en1 12) (fxshl eb1 24))))))))))))
+                             (fast-shape-map cfg sh cls (fx+ id 1) anc ch (cons (cons kstr cv) acc)
+                               (fx+ dp (fxor rn1 (fxor (fxshl en1 12) (fxshl eb1 24))))))))))
                     (values nil -1 0)))
                 (values nil -1 0)))
             (values nil -1 0))))))
@@ -964,7 +963,7 @@
       (if (and (fx< ls n) (fx<= (fx+ rn 512) (yfastcfg-max-n cfg)) (fx<= (fx+ en 1024) (yfastcfg-max-e cfg)) (fx<= (fx+ eb 24576) (yfastcfg-max-b cfg)))
         (let ((bh (if (fx< depth 512) (seq-cache-hit cfg sh ls ch) -1)))
           (if (fx< bh 0)
-            (bind (kvs els dp) (fast-shape-map cfg sh ls (fxshl (fx+ d 1) 6) anc ch)
+            (bind (kvs els dp) (fast-shape-map cfg sh ls (fxshl (fx+ d 1) 6) anc ch nil 0)
               (if (fx< els 0) (values acc ls rn en eb)
                 (let ((drn (fx+ 1 (fxand dp 4095))) (den (fx+ 1 (fxand (fxshr dp 12) 4095))) (deb (fxshr dp 24)))
                   (fast-shape-seq cfg sh (if (fx< depth 512) (fx+ depth 256) depth) els
@@ -1030,7 +1029,7 @@
                                    (and (fx<= (fx+ rn (fx+ 1 (fx* sl2 20))) (yfastcfg-max-n cfg))
                                         (fx<= (fx+ en (fx+ 1 (fx* sl2 40))) (yfastcfg-max-e cfg))
                                         (fx<= (fx+ eb0 (fx* sl2 1024)) (yfastcfg-max-b cfg)))))
-                          (fast-shape-map cfg sh2 nls (fxshl (fx+ depth 1) 6) anc ch)
+                          (fast-shape-map cfg sh2 nls (fxshl (fx+ depth 1) 6) anc ch nil 0)
                           (values nil -1 0))
                         (if (fx>= els0 0)
                           (values (YMap mv0) els0 (fx+ rn (fx+ 1 (fxand dp0 4095)))
