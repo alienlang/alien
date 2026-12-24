@@ -65,8 +65,88 @@
   ;; bc packs: bd(0..15) | bl(16..24) | ch(25..37) | stop(38..46)
   ;; ---------------------------------------------------------------------------
 
-  ;; Walks hash chain in w[20992..53759] with 2x-unrolled tail-u32 rejection, returning (best_len<<16)|best_dist.
-  (def- l6-search-tail32 ((s str) (w &i32-vec) (cand i64) (i i64) (bc i64) (t32 i64)) -> i64
+  ;; Compact 7-param single-caller 0-BCE uiv2 chain search (wn>=53760 & i+274<=len(s), zero PWF kill on caller w).
+  ;; When cand < 0: extends match for p = -cand - 1 starting at ml = off (36..258) in 16B/iter with zero user calls!
+  (def- l6-search-fast ((s str) (w &i32-vec) (cand i64) (i i64) (bc i64) (off i64) (t32 i64)) -> i64
+    (if (fx< cand 0)
+      (let* ((p (fx- (fx- 0 cand) 1))
+             (ml off)
+             (done (cond
+                     ((or (fx< ml 0) (fx>= ml 258) (fx< p 0) (fx>= p i)) (if (fx> ml 258) 258 ml))
+                     (t (let ((x0 (u64-xor (bytes-u64-at s (fx+ p ml)) (bytes-u64-at s (fx+ i ml)))))
+                          (if (not (u64= x0 0)) (fx+ ml (fxshr (i64-ctz x0) 3))
+                            (let ((x1 (u64-xor (bytes-u64-at s (fx+ p (fx+ ml 8))) (bytes-u64-at s (fx+ i (fx+ ml 8))))))
+                              (if (not (u64= x1 0)) (fx+ (fx+ ml 8) (fxshr (i64-ctz x1) 3)) -1))))))))
+        (if (fx< done 0)
+          (l6-search-fast s w cand i bc (fx+ ml 16) t32)
+          (let* ((mlc (if (fx> done 258) 258 done))
+                 (d (fx- i p))
+                 (bl (fxand (fxshr bc 16) 511))
+                 (bd (fxand bc 65535))
+                 (ch (fxand (fxshr bc 25) 8191))
+                 (stop (fxshr bc 38))
+                 (win (or (fx> mlc bl) (and (fx= mlc bl) (fx> mlc 3) (fx< d bd))))
+                 (bl1 (if win mlc bl)) (bd1 (if win d bd)))
+            (if (or (fx>= bl1 stop) (fx>= bl1 258) (fx<= ch 1)) (fxor (fxshl bl1 16) bd1)
+              (let ((nxt (i32-vec-ref w (fx+ 20992 (fxand p 32767)))))
+                (if (fx<= nxt 0) (fxor (fxshl bl1 16) bd1)
+                  (let ((o1 (fx- bl1 3)))
+                    (l6-search-fast s w nxt i
+                                    (fxor bd1 (fxor (fxshl bl1 16) (fxor (fxshl (fx- ch 1) 25) (fxshl stop 38))))
+                                    o1 (if win (bytes-u32-at s (fx+ i o1)) t32)))))))))
+      (let* ((p (fx- cand 1))
+             (d (fx- i p)))
+        (cond
+          ((or (fx<= cand 0) (fx> d 32768) (fx<= d 0) (fx< off 0) (fx> off 255))
+           (fxand bc 33554431))
+          ((not (fx= (bytes-u32-at s (fx+ p off)) t32))
+           (let ((ch (fxand (fxshr bc 25) 8191)))
+             (if (fx<= ch 1) (fxand bc 33554431)
+               (let* ((c2 (i32-vec-ref w (fx+ 20992 (fxand p 32767))))
+                      (p2 (fx- c2 1)) (d2 (fx- i p2)))
+                 (cond
+                   ((or (fx<= c2 0) (fx> d2 32768) (fx<= d2 0)) (fxand bc 33554431))
+                   ((not (fx= (bytes-u32-at s (fx+ p2 off)) t32))
+                    (if (fx<= ch 2) (fxand bc 33554431)
+                      (let* ((c3 (i32-vec-ref w (fx+ 20992 (fxand p2 32767))))
+                             (p3 (fx- c3 1)) (d3 (fx- i p3)))
+                        (cond
+                          ((or (fx<= c3 0) (fx> d3 32768) (fx<= d3 0)) (fxand bc 33554431))
+                          ((not (fx= (bytes-u32-at s (fx+ p3 off)) t32))
+                           (if (fx<= ch 3) (fxand bc 33554431)
+                             (l6-search-fast s w (i32-vec-ref w (fx+ 20992 (fxand p3 32767))) i (fx- bc 100663296) off t32)))
+                          (t (l6-search-fast s w c3 i (fx- bc 67108864) off t32))))))
+                   (t (l6-search-fast s w c2 i (fx- bc 33554432) off t32)))))))
+          ((and (not (fx= off 0)) (not (fx= (bytes-u32-at s p) (bytes-u32-at s i))))
+           (if (fx<= (fxand (fxshr bc 25) 8191) 1) (fxand bc 33554431)
+             (l6-search-fast s w (i32-vec-ref w (fx+ 20992 (fxand p 32767))) i (fx- bc 33554432) off t32)))
+          (t
+           (let* ((x0 (u64-xor (bytes-u64-at s (fx+ p 4)) (bytes-u64-at s (fx+ i 4))))
+                  (ml (if (not (u64= x0 0)) (fx+ 4 (fxshr (i64-ctz x0) 3))
+                        (let ((x1 (u64-xor (bytes-u64-at s (fx+ p 12)) (bytes-u64-at s (fx+ i 12)))))
+                          (if (not (u64= x1 0)) (fx+ 12 (fxshr (i64-ctz x1) 3))
+                            (let ((x2 (u64-xor (bytes-u64-at s (fx+ p 20)) (bytes-u64-at s (fx+ i 20)))))
+                              (if (not (u64= x2 0)) (fx+ 20 (fxshr (i64-ctz x2) 3))
+                                (let ((x3 (u64-xor (bytes-u64-at s (fx+ p 28)) (bytes-u64-at s (fx+ i 28)))))
+                                  (if (not (u64= x3 0)) (fx+ 28 (fxshr (i64-ctz x3) 3)) -1)))))))))
+             (if (fx< ml 0)
+               (l6-search-fast s w (fx- 0 cand) i bc 36 t32)
+               (let* ((bl (fxand (fxshr bc 16) 511))
+                      (bd (fxand bc 65535))
+                      (ch (fxand (fxshr bc 25) 8191))
+                      (stop (fxshr bc 38))
+                      (win (or (fx> ml bl) (and (fx= ml bl) (fx> ml 3) (fx< d bd))))
+                      (bl1 (if win ml bl)) (bd1 (if win d bd)))
+                 (if (or (fx>= bl1 stop) (fx>= bl1 258) (fx<= ch 1)) (fxor (fxshl bl1 16) bd1)
+                   (let ((nxt (i32-vec-ref w (fx+ 20992 (fxand p 32767)))))
+                     (if (fx<= nxt 0) (fxor (fxshl bl1 16) bd1)
+                       (let ((o1 (fx- bl1 3)))
+                         (l6-search-fast s w nxt i
+                                         (fxor bd1 (fxor (fxshl bl1 16) (fxor (fxshl (fx- ch 1) 25) (fxshl stop 38))))
+                                         o1 (if win (bytes-u32-at s (fx+ i o1)) t32))))))))))))))
+
+  ;; Boundary fallback chain search for the last 274 bytes of s.
+  (def- l6-search-slow ((s str) (w &i32-vec) (cand i64) (i i64) (bc i64) (t32 i64)) -> i64
     (let* ((p (fx- cand 1))
            (d (fx- i p)))
       (if (or (fx<= cand 0) (fx> d 32768) (fx<= d 0))
@@ -77,16 +157,7 @@
             (let ((ch (fxand (fxshr bc 25) 8191)))
               (if (fx<= ch 1)
                 (fxand bc 33554431)
-                (let* ((c2 (i32-vec-ref w (fx+ 20992 (fxand p 32767))))
-                       (p2 (fx- c2 1))
-                       (d2 (fx- i p2)))
-                  (cond
-                    ((or (fx<= c2 0) (fx> d2 32768) (fx<= d2 0))
-                     (fxand bc 33554431))
-                    ((not (fx= (bytes-u32-at s (fx+ p2 off)) t32))
-                     (if (fx<= ch 2) (fxand bc 33554431)
-                       (l6-search-tail32 s w (i32-vec-ref w (fx+ 20992 (fxand p2 32767))) i (fx- bc 67108864) t32)))
-                    (t (l6-search-tail32 s w c2 i (fx- bc 33554432) t32))))))
+                (l6-search-slow s w (i32-vec-ref w (fx+ 20992 (fxand p 32767))) i (fx- bc 33554432) t32)))
             (let* ((ok (or (fx= off 0) (fx= (bytes-u32-at s p) (bytes-u32-at s i))))
                    (n (len s))
                    (rm (fx- n i))
@@ -103,7 +174,14 @@
                   (if (fx<= nxt 0) (fxor (fxshl bl1 16) bd1)
                     (let* ((t1 (if win (bytes-u32-at s (fx+ i (fx- bl1 3))) t32))
                            (bc1 (fxor bd1 (fxor (fxshl bl1 16) (fxor (fxshl (fx- ch 1) 25) (fxshl stop 38))))))
-                      (l6-search-tail32 s w nxt i bc1 t1)))))))))))
+                      (l6-search-slow s w nxt i bc1 t1)))))))))))
+
+  ;; Non-recursive entry wrapper dispatching 3x-unrolled call-free l6-search-fast when i+274<=len(s).
+  (def- l6-search-tail32 ((s str) (w &i32-vec) (cand i64) (i i64) (bc i64) (t32 i64)) -> i64
+    (let ((sn (len s)) (wn (i32-vec-len w)) (bl (fxand (fxshr bc 16) 511)))
+      (if (and (fx>= wn 53760) (fx>= i 0) (fx<= (fx+ i 274) sn) (fx>= bl 3) (fx<= bl 258))
+        (l6-search-fast s w cand i bc (fx- bl 3) t32)
+        (l6-search-slow s w cand i bc t32))))
 
   ;; ---------------------------------------------------------------------------
   ;; Dense high-repeat L6 fast lazy encoder (4-byte chain ch=96/24, stop=128 + 8K direct 3-byte table).
