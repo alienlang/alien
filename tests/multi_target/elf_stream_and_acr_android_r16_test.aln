@@ -244,6 +244,7 @@
                 "(def xa-air-rt-clone-umap (src) -> !map (if (or (null src) (fx= (map-len src) 0)) (map) (xa-air-rt-put-pairs-u (map-fold (lambda (acc k v) (cons (cons k v) acc)) nil src) (map))))\n"
                 "(def xa-set-has (k tbl) (and (stringp k) (fx> (len k) 0) (fx< (string-find k \" \" 0) 0) (fx>= (string-find tbl (cat \" \" k \" \") 0) 0)))\n"))
          (base-src (cat dws-stubs (read-file "src/ir/xa_ir_asm.aln") "\n" (read-file "src/ir/xa_ir_asm_enc.aln") "\n"
+                        (read-file "src/ir/xa_ir_asm_enc_p3.aln") "\n"
                         (read-file "src/obj/xa_obj_elf.aln")))
          (_w (write-file unit-src
                (cat base-src "\n" (elf-unit-script-body)
@@ -291,6 +292,7 @@
     (let* ((out (sh/path-join tdir "xa_cli_all.aln"))
            (src (cat (read-file "tools/common/xa_make_scan.aln") "\n"
                      (read-file "tools/alien_cli/xa_cli_core.aln") "\n"
+                     (read-file "tools/alien_cli/xa_cli_freestanding.aln") "\n"
                      (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n"
                      (read-file "tools/alien_cli/xa_cli_opt_notes.aln") "\n"
                      (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n"
