@@ -918,19 +918,25 @@
              path
              (xar-check-abs-symlink-hit (xar-path-join lcwd clean)))))))))
 
-;; Return the canonical absolute path of the running executable via sys-readlink on /proc/self/exe; without /proc
-;; (macOS) fall back to argv0 when absolute or containing '/' (`build/alien-run`, canonicalized against the CWD).
-(def xar-real-self-exe ((argv0 str)) -> str (!fs-ro !try)
+;; For a bare macOS argv[0], follow the invoking shell's absolute PATH entries, never an implicit CWD.
+(def- xar-path-self ((name str) (path str) (start i64)) -> any (!fs-ro !exec !try)
+  (let* ((end (string-find path ":" start))
+         (dir (sub path start (if (fx< end 0) (len path) end)))
+         (p (xar-path-join dir name)))
+    (cond
+      ((and (xar-abs-path-p dir) (fx< (string-find p "/./" 0) 0) (fx< (string-find p "/../" 0) 0)
+            (xar-exec-ok-p p nil)) (xar-realpath p))
+      ((fx< end 0) nil)
+      (t (xar-path-self name path (fx+ end 1))))))
+
+;; Linux never trusts argv[0]. Resolve both absolute and relative macOS symlinks before sibling discovery.
+(def xar-real-self-exe ((argv0 str)) -> str (!fs-ro !exec !try)
   (let ((lnk (sys-readlink "/proc/self/exe")))
     (cond
-      ((and (not (null lnk)) (fx> (len lnk) 1) (xar-abs-path-p lnk)) lnk)
-      ((xar-abs-path-p argv0)
-       (let ((rp (xar-realpath argv0)))
-         (if (not (null rp)) rp argv0)))
-      ((and (fx> (len argv0) 0) (fx>= (string-find argv0 "/" 0) 0))
-       (let ((rp (xar-realpath argv0)))
-         (if (and (stringp rp) (xar-abs-path-p rp)) rp "")))
-      (t ""))))
+      ((xar-abs-path-p lnk) lnk)
+      ((or (equal argv0 "") (not (xar-host-is-macos-p))) "")
+      ((fx>= (string-find argv0 "/" 0) 0) (or (and (xar-exec-ok-p argv0 nil) (xar-realpath argv0)) ""))
+      (t (or (xar-path-self argv0 (or (xar-getenv nil "PATH") "") 0) "")))))
 
 ;; Zero-fork macOS host probe for the BSD userland and Apple OS symlink rules: no /proc and the SystemVersion.plist
 ;; every macOS install ships is a regular file, so every Linux code path stays unchanged.
@@ -961,12 +967,12 @@
 (def xar-sh-portable-fns () -> str
   "xp_bsd() { [ ! -e /proc/self ] && [ -f /System/Library/CoreServices/SystemVersion.plist ]; }; st() { _sf=$1; shift; if ! xp_bsd; then stat -c \"$_sf\" \"$@\"; return; fi; _so=; _sa=0; while [ -n \"$_sf\" ]; do case $_sf in %a*) _so=\"$_so@%Mp%Lp\"; _sa=1;; %h*) _so=\"$_so%l\";; %i*) _so=\"$_so%i\";; %Y*) _so=\"$_so%m\";; %Z*) _so=\"$_so%c\";; %s*) _so=\"$_so%z\";; %f*) _so=\"$_so%Xp\";; %A*) _so=\"$_so%Sp\";; %?*) _so=\"$_so${_sf%\"${_sf#??}\"}\";; *) _so=\"$_so${_sf%\"${_sf#?}\"}\"; _sf=${_sf#?}; continue;; esac; _sf=${_sf#??}; done; if [ \"$_sa\" = 0 ]; then stat -f \"$_so\" \"$@\"; return; fi; _sr=$(stat -f \"$_so\" \"$@\") || return 1; printf '%s\\n' \"$_sr\" | sed 's/@0*\\([0-7]\\)/\\1/g'; }; cm_d() { chmod -- \"0$1\" \"$2\" 2>/dev/null || chmod -- \"$1\" \"$2\"; }; mv_t() { if xp_bsd; then if [ -d \"$2\" ] && [ ! -L \"$2\" ]; then return 1; fi; mv -fh -- \"$1\" \"$2\"; else mv -fT -- \"$1\" \"$2\"; fi; }; cp_mode() { if xp_bsd; then _cm=$(stat -f %Mp%Lp -- \"$1\") && chmod -- \"$_cm\" \"$2\"; else chmod --reference=\"$1\" -- \"$2\"; fi; }; os_lnk() { case $1 in /tmp|/var) ;; *) return 1;; esac; xp_bsd || return 1; _ot=$(readlink -- \"$1\" 2>/dev/null) || return 1; case $_ot in \"private$1\"|\"/private$1\") ;; *) return 1;; esac; [ ! -L /private ] && [ -d \"/private$1\" ] && [ ! -L \"/private$1\" ]; }; sha256_() { if xp_bsd; then shasum -a 256; else sha256sum; fi; }; ")
 
-;; Return the canonical directory containing the running executable, or "" when unknown.
-(def xar-real-self-dir ((argv0 str)) -> str (!fs-ro !try)
-  (let ((exe (xar-real-self-exe argv0)))
-    (if (xar-abs-path-p exe)
-      (xar-dirname exe)
-      "")))
+;; Only a physical bin/ with a regular VERSION marker identifies an installed runner.
+(def- xar-package-prefix ((dir str)) -> any (!fs-ro !try)
+  (if (and (xar-abs-path-p dir) (equal (xar-basename dir) "bin"))
+    (let ((root (xar-dirname dir)))
+      (if (xar-reg-stat-p (xar-try-lstat (xar-path-join root "VERSION"))) root nil))
+    nil))
 
 ;; POSIX shell trust predicates for PATH tool discovery (matching tools/xa_cli.aln plus non-UPG group-write and
 ;; intermediate symlink-hop checks): unsets shadow functions incl. '['/true, skips empty/relative/dot PATH entries,
@@ -1036,6 +1042,14 @@
       (if (not (null hit))
         hit
         (xar-which-first (cdr names))))))
+
+;; Pin missing overrides to package siblings so an incomplete install never borrows a PATH tool.
+(def- xar-package-tools ((opts xar-Opts) (dir str) (prefix any)) -> xar-Opts
+  (if (null prefix)
+    opts
+    (let ((cli (get-or opts "cli" (xar-path-join dir "alien")))
+          (compiler (get-or opts "compiler" (xar-path-join dir "alien-compiler"))))
+      (put (put opts "cli" cli) "compiler" compiler))))
 
 ;; Resolve an explicit or auto-discovered helper binary (sibling of self or trusted PATH; never untrusted CWD).
 (def xar-resolve-tool ((explicit any) (self-dir str) (names xar-StrList) (label str) (flag str) (mnts any)) -> xar-Result (!fs-ro !exec !try)

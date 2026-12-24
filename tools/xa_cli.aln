@@ -1025,13 +1025,31 @@
      (if (pairp (cdr xs)) (xac-has-tv-flag-p (cdr (cdr xs))) nil))
     (t (xac-has-tv-flag-p (cdr xs)))))
 
+;; Apply host defaults only after explicit options have been parsed successfully.
+(def- xac-parse-host-opts ((args xac-StrList) (dir str)) -> (xac-Result any) (!fs-ro !exec !try)
+  (let ((r (xac-parse-args-loop args (xac-default-opts))))
+    (if (car r) (cons t (xac-host-opts (cdr r) dir)) r)))
+
+;; Read just the package's single-line tag; a checkout does not consult VERSION in the current directory.
+(def- xac-print-version ((dir str)) -> i64 (!io !fs !try)
+  (let ((prefix (xac-package-prefix dir)))
+    (if (null prefix)
+      (progn (print "alien dev") 0)
+      (let* ((r (xac-try-read-file (xac-path-join prefix "VERSION")))
+             (tag (if (car r) (xac-trim (cdr r)) "")))
+        (if (or (equal tag "") (xac-has-bad-ctrl-p tag) (not (equal (cat tag "\n") (cdr r)))
+                (fx>= (string-find tag "\n" 0) 0) (fx>= (string-find tag "\r" 0) 0))
+          (xac-err "invalid package VERSION")
+          (progn (print (cat "alien " tag)) 0))))))
+
 ;; Exported standalone xa_cli entrypoint: handle internal daemon RPC worker, parse/validate args, snapshot streams, and dispatch.
 (def xa-cli-main () -> i64 (!io !fs !net !exec !try)
   (let* ((t0 (sys-time-ns))
          (argv (sys-argv))
          (argv0 (list-head-or argv ""))
          (args (if (null argv) nil (cdr argv)))
-         (self-dir argv0))
+         (exe (xac-real-self-exe argv0))
+         (self-dir (if exe (xac-dirname exe) "")))
     (cond
       ((equal (car args) "--internal-daemon-rpc")
        (let ((ms (xac-parse-uint (nth 2 args))))
@@ -1039,9 +1057,10 @@
            (xac-ux-rpc-worker (cadr args) ms (equal (list-head-or (cdr (cdr (cdr args))) nil) "pipe"))
            1)))
       ((null args) (xac-err "no arguments given (use --help for usage)"))
+      ((null exe) (xac-err "cannot resolve the running alien executable"))
+      ((and (null (cdr args)) (equal (car args) "--version")) (xac-print-version self-dir))
       ((xac-has-tv-flag-p args)
-       (let* ((dir (xac-real-self-dir argv0))
-              (tv-bin (xac-path-join dir "alien-tv")))
+       (let ((tv-bin (xac-path-join self-dir "alien-tv")))
          (if (null (sys-stat tv-bin))
            (progn (print-err (cat "ERROR: alien-tv binary not found at " tv-bin " (run make tools)")) 3)
            (let ((res (sys-exec (cons tv-bin args) "")))
@@ -1053,7 +1072,7 @@
          (e (if (xac-list-contains-p args "--json")
               (xac-emit-json-err "cli" e 1 t0)
               (xac-err e)))
-         ((opts0 (xac-host-darwin-result (xac-parse-args-loop args (xac-default-opts))))
+         ((opts0 (xac-parse-host-opts args self-dir))
           (_args (xac-validate-args (get opts0 "args"))))
          (cond
            ((get opts0 "help") (xac-print-help))
