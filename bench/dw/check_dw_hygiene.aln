@@ -515,7 +515,7 @@
          (flag-args (normalize-args raw-args))
          (flags (parse-flags flag-args (map)))
          (repo (let ((v (get flags "--repo"))) (if (null v) "." (str v))))
-         (base (let ((v (get flags "--base"))) (if (null v) "3df374e3" (str v))))
+         (base (let ((v (get flags "--base"))) (if (null v) "89aefcac" (str v))))
          (exp-sha (let ((v (get flags "--denylist-sha256"))) (if (null v) "" (str v))))
          (manifest (let ((v (get flags "--staging-manifest"))) (if (null v) "" (str v))))
          (sdir (let ((v (get flags "--staging-dir"))) (if (null v) "" (str v))))
