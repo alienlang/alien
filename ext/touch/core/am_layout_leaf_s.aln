@@ -101,6 +101,77 @@
   (let ((upper i64 (if (< v mx) v mx)))
     (return (if (> upper mn) upper mn))))
 
+;; Read the hypothetical size shared by line breaking and the first resolution pass.
+(def- flex-basis ((items (ptr i64)) (off i64)) -> i64
+  (return (call-leaf flex-cap (ptr-load-i64 items off)
+                     (ptr-load-i64 items (+ off 1)) (ptr-load-i64 items (+ off 2)))))
+
+;; Greedily consume one line of validated Q4 items. The first always fits, even
+;; when oversized. Subsequent sums are bounded by three Q4 maxima before the break.
+(def am_layout_s_line ((items (ptr i64)) (n i64) (inner i64) (gap i64)) -> i64
+  (if (or (u>= (- n 1) 0xffffffff) (ptr-null? items)) (return 0))
+  (let ((used i64 (call-leaf flex-basis items 0)) (i i64 1))
+    (while (< i n)
+      (set! used (+ (+ used gap) (call-leaf flex-basis items (shl i 2))))
+      (if (> used inner) (break))
+      (set! i (+ i 1)))
+    (return i)))
+
+;; Sign-extend a Q4 field from the C record before doing any arithmetic.
+(def- signed-q4 ((word i64)) -> i64
+  (return (sar (shl word 32) 32)))
+
+;; Style words 0..9 are width/height, min/max pairs and TRBL padding; vn_parse_style keeps them in
+;; [0, 2^29-1], except auto width/height (-1). Intrinsic mode returns base/size or -2 overflow.
+(def am_layout_s_size ((style (ptr u32)) (height i64) (content i64) (inner i64) (align i64)) -> i64
+  (let* ((base i64 (if (= height 0) (ptr-load-u32 style 0) (ptr-load-u32 style 1)))
+         (mn i64 (if (= height 0) (ptr-load-u32 style 2) (ptr-load-u32 style 4)))
+         (mx i64 (if (= height 0) (ptr-load-u32 style 3) (ptr-load-u32 style 5))))
+    ;; Bit 31 is the C sign bit: a negative word is auto, and its value is replaced below.
+    (if (!= (shr base 31) 0)
+      (if (< inner 0)
+        (let ((a i64 (if (= height 0) (ptr-load-u32 style 9) (ptr-load-u32 style 6)))
+              (b i64 (if (= height 0) (ptr-load-u32 style 7) (ptr-load-u32 style 8))))
+          (set! base (+ content (+ a b))))
+        (set! base (if (or (= align 3) (< inner content)) inner content))))
+    ;; Inline flex-cap on this per-node path; the minimum still wins over a lower maximum.
+    (let* ((top i64 (if (< base mx) base mx))
+           (size i64 (if (> top mn) top mn)))
+      (if (>= inner 0) (return size))
+      (if (u> base 536870911) (return -2))
+      (return (bit-or (shl base 32) (bit-and size 0xffffffff))))))
+
+;; Center rounds negative odd slack down. An axis already positioned by flex or scroll has zero slack.
+(def- cross-shift ((align i64) (slack i64)) -> i64
+  (return (cond ((= align 1) (sar slack 1)) ((= align 2) slack) (else 0))))
+
+;; Commit AmTNode.x/y together only if both final coordinates are in the signed Q4 envelope.
+(def am_layout_s_position ((node (ptr u32 mut)) (align i64) (x i64) (y i64) (dx i64) (dy i64)) -> i64
+  (let ((px i64 (+ x (call-leaf cross-shift align dx))) (py i64 (+ y (call-leaf cross-shift align dy))))
+    (if (or (u> (+ px 536870912) 1073741823) (u> (+ py 536870912) 1073741823)) (return -2))
+    ;; Checked u32 stores require the bit pattern, not a sign-extended negative coordinate.
+    (ptr-put-u32! node 11 (bit-and px 0xffffffff))
+    (ptr-put-u32! node 12 (bit-and py 0xffffffff)))
+  (return 0))
+
+;; Reflect each child in the parent after placement, clipping to a nonnegative Q4 origin.
+;; The validated tree supplies n consecutive 144-byte nodes starting at the first child.
+(def am_layout_s_mirror ((nodes (ptr u32 mut)) (n i64) (width i64)) -> i64
+  (if (or (u> n 0xffffffff) (ptr-null? nodes)) (return -1))
+  (let ((i i64 11) (end i64 (* n 36)))
+    (while (< i end)
+      (let ((x i64 (call-leaf signed-q4 (ptr-load-u32 nodes i)))
+            (w i64 (call-leaf signed-q4 (ptr-load-u32 nodes (+ i 2)))))
+        (ptr-put-u32! nodes i (call-leaf flex-cap (- (- width x) w) 0 536870911)))
+      (set! i (+ i 36))))
+  (return 0))
+
+;; Scroll extents include padding even for empty lists. Check logical and scaled limits in order.
+(def am_layout_s_scroll ((top i64) (bottom i64) (extent i64) (scale i64)) -> i64
+  (let ((h i64 (+ (if (> extent top) extent top) bottom)))
+    (if (or (u> h 536870911) (> (* h scale) 1073741824)) (return -2))
+    (return h)))
+
 ;; AmFlexItem is four 64-bit words; word 3 packs signed grow and shrink, low to high.
 (def- flex-factor ((items (ptr i64)) (off i64) (positive i64)) -> i64
   (let ((pair i64 (ptr-load-i64 items (+ off 3))))
@@ -194,9 +265,7 @@
   (let ((i i64 0) (hyp i64 0) (un i64 0) (iter i64 0))
     (while (< i n)
       (ptr-put-u8! flags i 0)
-      (let* ((off i64 (shl i 2))
-             (v i64 (call-leaf flex-cap (ptr-load-i64 items off)
-                              (ptr-load-i64 items (+ off 1)) (ptr-load-i64 items (+ off 2)))))
+      (let ((v i64 (call-leaf flex-basis items (shl i 2))))
         (ptr-put-i64! sizes i v)
         (set! hyp (call-leaf sat-add hyp v)))
       (set! i (+ i 1)))
@@ -247,8 +316,7 @@
     (let ((k i64 0))
       (while (< k un)
         (let* ((j i64 (ptr-load-u32 indices k)) (off i64 (shl j 2)))
-          (ptr-put-i64! sizes j (call-leaf flex-cap (ptr-load-i64 items off)
-                                          (ptr-load-i64 items (+ off 1)) (ptr-load-i64 items (+ off 2))))
+          (ptr-put-i64! sizes j (call-leaf flex-basis items off))
           (ptr-put-u8! flags j 1))
         (set! k (+ k 1)))))
   (return 0))
