@@ -65,7 +65,36 @@
                      ",\"data_offsets\":[" (str off) "," (str (fx+ off nb)) "]}")))
       (build-st-entries (cdr specs) (fx+ off nb) nil (cons ent acc)))))
 
-;; Writes a valid tiny Qwen3 model directory (config.json, model.safetensors, tokenizer.json).
+;; Writes a valid tiny 2-head Qwen3 model directory suitable for --tp 2 E2E smoke (L=1, H=256, FFN=256, Q=2, KV=2, V=256).
+(def- write-synth-tp2-model ((mdir str)) -> i64 (!io !fs !exec)
+  (let* ((cfg (cat "{\"model_type\":\"qwen3\",\"hidden_size\":256,\"intermediate_size\":256,"
+                   "\"num_hidden_layers\":1,\"num_attention_heads\":2,\"num_key_value_heads\":2,"
+                   "\"head_dim\":128,\"vocab_size\":256,\"max_position_embeddings\":16384,"
+                   "\"rope_theta\":1000000,\"eos_token_id\":[201,204]}\n"))
+         (specs (list (vec "model.embed_tokens.weight" 256 256)
+                      (vec "model.norm.weight" 256 0)
+                      (vec "lm_head.weight" 256 256)
+                      (vec "model.layers.0.input_layernorm.weight" 256 0)
+                      (vec "model.layers.0.post_attention_layernorm.weight" 256 0)
+                      (vec "model.layers.0.self_attn.q_norm.weight" 128 0)
+                      (vec "model.layers.0.self_attn.k_norm.weight" 128 0)
+                      (vec "model.layers.0.self_attn.q_proj.weight" 256 256)
+                      (vec "model.layers.0.self_attn.k_proj.weight" 256 256)
+                      (vec "model.layers.0.self_attn.v_proj.weight" 256 256)
+                      (vec "model.layers.0.self_attn.o_proj.weight" 256 256)
+                      (vec "model.layers.0.mlp.gate_proj.weight" 256 256)
+                      (vec "model.layers.0.mlp.up_proj.weight" 256 256)
+                      (vec "model.layers.0.mlp.down_proj.weight" 256 256)))
+         (hdr-p (build-st-entries specs 0 t nil))
+         (hdr (car hdr-p))
+         (dbytes (cdr hdr-p)))
+    (sh/exec-timeout 10 nil (list "mkdir" "-p" mdir) "")
+    (write-file (cat mdir "/config.json") cfg)
+    (write-file (cat mdir "/tokenizer.json") (synth-tokenizer-json))
+    (write-file (cat mdir "/model.safetensors") (cat (u64-le-bytes (len hdr) 0 nil) hdr (repeat-str (bytes-byte 0) dbytes nil)))
+    0))
+
+;; Builds a valid tiny Qwen3 model directory (config.json, model.safetensors, tokenizer.json).
 (def- write-synth-model ((mdir str)) -> i64 (!io !fs !exec)
   (let* ((cfg (cat "{\"model_type\":\"qwen3\",\"hidden_size\":128,\"intermediate_size\":128,"
                    "\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,"
@@ -389,13 +418,15 @@
     (cli-expect-rc bin (cat "--model " mdir " --max-num-batched-tokens 4097") 2)
     (cli-expect-rc bin (cat "--model " mdir " --max-model-len 0") 2)
     (cli-expect-rc bin (cat "--model " mdir " --max-model-len 2147483648") 2)
-    ;; The Pure-Alien engine fails closed on tp_size != 1: --tp 2 (and 0 / 4) is a clear startup usage error (exit 2), never an
-    ;; opaque "CUDA engine init failed"; --tp 1 is accepted.
-    (cli-expect-rc bin (cat "--model " mdir " --tp 2") 2)
+    ;; Pure-Alien TP admits strictly --tp 1 or --tp 2 (0 / 3 / 4 exit 2); --max-mixed-prefill-tokens and --decode-interleave-steps bounds enforced!
     (cli-expect-rc bin (cat "--model " mdir " --tp 0") 2)
+    (cli-expect-rc bin (cat "--model " mdir " --tp 3") 2)
+    (cli-expect-rc bin (cat "--model " mdir " --tp 2 --spec-ngram-k 2") 2)
     (cli-expect-rc bin (cat "--model " mdir " --tp 4 --tp-devices 0,1,2,3") 2)
-    (cli-expect-out bin (cat "--model " mdir " --tp 2") "the Pure-Alien engine currently supports --tp 1 only")
+    (cli-expect-rc bin (cat "--model " mdir " --max-mixed-prefill-tokens 32") 2)
+    (cli-expect-rc bin (cat "--model " mdir " --decode-interleave-steps 99") 2)
     (cli-expect-rc bin (cat "--model " nomod " --tp 1") 1)
+    (cli-expect-rc bin (cat "--model " nomod " --tp 2 --tp-devices 0,1 --max-mixed-prefill-tokens 256 --decode-interleave-steps 2") 1)
     ;; Inner range boundaries and 0/9 digit acceptance (valid CLI proceeds past parsing and returns rc=1 on missing model)
     (cli-expect-rc bin (cat "--model " nomod " --port 1 --gpu-mem-util-milli 1 --max-kv-blocks 0 --max-num-seqs 1 --max-num-batched-tokens 64 --max-model-len 1") 1)
     (cli-expect-rc bin (cat "--model " nomod " --port 65535 --gpu-mem-util-milli 1000 --max-kv-blocks 2147483647 --max-num-seqs 256 --max-num-batched-tokens 4096 --max-model-len 2147483647") 1)
@@ -496,7 +527,7 @@
 (def- check-multi-config-runs ((bin str) (mdir str) (pidf str) (logf str)) -> bool (!io !fs-ro !exec !actors)
   (let* ((port (pick-free-port))
          (_ (start-server (cat "AS_MOCK_MEM_TOTAL=1073741824 MOCK_LOG_FILE=" logf) bin
-                          (cat "--model " mdir " --port " (str port)) pidf))
+                          (cat "--model " mdir " --port " (str port) " --enable-graphs") pidf))
          (up (wait-ready port pidf 30))
          ;; Single max_tokens=1 request must finish in 1 prefill step with 0 decode steps (pins final-prefill my-out!)
          (ok-m1 (if up
@@ -522,7 +553,7 @@
          (_ (stop-pidfile pidf))
          (ltxt (if ok-mc (read-file logf) ""))
          (ok-log (and ok-mc
-                      (fx>= (s/index-of ltxt "CREATE util_milli=900 max_kv=0 graphs=0") 0)
+                      (fx>= (s/index-of ltxt "CREATE util_milli=900 max_kv=0 graphs=1") 0)
                       (fx>= (s/index-of ltxt "STEP tokens=4096 dec=0 pref=1") 0)
                       (fx>= (s/index-of ltxt "CHUNKED_PREFILL") 0)
                       (fx< (s/index-of ltxt "BADPOS") 0)
@@ -547,6 +578,7 @@
          (_ (stop-pidfile pidf))
          (ltxt2 (if ok-cfg2 (read-file logf2) ""))
          (ok-log2 (and ok-cfg2
+                       (fx>= (s/index-of ltxt2 "CREATE util_milli=900 max_kv=64 graphs=0") 0)
                        (fx>= (s/index-of ltxt2 "CHUNKED_PREFILL") 0)
                        (fx< (s/index-of ltxt2 "BADPOS") 0)
                        (fx< (s/index-of ltxt2 "BADLOGIT") 0)
@@ -740,6 +772,12 @@
        "                      (not (f64-finite-p (f64/ -1.0 0.0))) (not (f64-finite-p (f64/ 0.0 0.0)))\n"
        "                      (not (is-num-val (+ 9000000000000000000 9000000000000000000)))))\n"
        "         (cli-ok (and (car (parse-cli-i64 \"0\")) (fx= (cdr (parse-cli-i64 \"0\")) 0)\n"
+       "                      (equal (rotate-rids (list 10 20 30 40) 2) (list 30 40 10 20))\n"
+       "                      (equal (rotate-rids (list 10 20 30 40) 0) (list 10 20 30 40))\n"
+       "                      (fx= (mixed-prefill-cap 512 63) 512) (fx= (mixed-prefill-cap 512 64) 256)\n"
+       "                      (fx= (mixed-prefill-cap 64 64) 64) (fx= (mixed-prefill-cap 192 64) 128)\n"
+       "                      (has-decode-work (map 1 r1 2 r2) (list 1 2))\n"
+       "                      (not (has-decode-work (map 1 p1 2 p2) (list 1 2)))\n"
        "                      (car (parse-cli-i64 \"9\")) (fx= (cdr (parse-cli-i64 \"9\")) 9)\n"
        "                      (car (parse-cli-i64 \"-5\")) (fx= (cdr (parse-cli-i64 \"-5\")) -5)\n"
        "                      (car (parse-cli-i64 \"-42\")) (fx= (cdr (parse-cli-i64 \"-42\")) -42)\n"
@@ -1049,7 +1087,7 @@
        "      ((equal mode \"broker-pq-and-ack\") (if (wb-check-broker-pq-and-ack) 0 1))\n"
        "      (t 2))))\n"))
 
-;; Sixth whitebox probe tail: engine-side schema cache / compile queue / leases, launch poison classes, and the compile RPC.
+;; Probe the engine-side schema cache, compile queue and leases.
 (def- whitebox-probe-tail-f () -> str
   (cat ";; Waits up to ms for the next `(fsm-compiled tag res)` answer and returns (tag res), or (-1 (none)) on a timeout.\n"
        "(def- wb-fsm-ans-ms ((ms i64)) -> (list any) !actors\n"
@@ -1157,8 +1195,11 @@
        "                    (fx= (wb-lq s9) 0) (fx= (wb-lq s10) 1) (fx= (wb-lq s11) 0))))\n"
        "    (c-as-destroy eng)\n"
        "    (if (and ok-d ok-x ok-s ok-c ok-q) t\n"
-       "      (progn (print (cat \"WB_FSM_LEASES d=\" (str ok-d) \" x=\" (str ok-x) \" s=\" (str ok-s) \" c=\" (str ok-c) \" q=\" (str ok-q))) nil))))\n"
-       ";; Worker respawn under queued compiles (Sol R3 M2): the dead worker old and its respawned successor (me) both send RPC tag\n"
+       "      (progn (print (cat \"WB_FSM_LEASES d=\" (str ok-d) \" x=\" (str ok-x) \" s=\" (str ok-s) \" c=\" (str ok-c) \" q=\" (str ok-q))) nil))))\n"))
+
+;; Probe worker respawn, idle pacing and lease ownership across handoffs.
+(def- whitebox-worker-probes () -> str
+  (cat ";; Worker respawn under queued compiles (Sol R3 M2): the dead worker old and its respawned successor (me) both send RPC tag\n"
        ";; (fsm-rpc-tag 1 1), seq 1 of worker 1. Different schemas: 2 pending jobs keep 2 (pid . tag) index entries; owner-down\n"
        ";; cancels the job of old (never compiled) and keeps the successor's. Identical schema (the successor's RPC may reach the\n"
        ";; engine before the broker's owner-down): the coalesced job keeps only the successor as waiter. Either way the successor\n"
@@ -1273,8 +1314,11 @@
        "                    \"\\\"schema\\\":{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{\\\"k2\\\":{\\\"type\\\":\\\"string\\\"}},\\\"required\\\":[\\\"k2\\\"]}}}}\"))\n"
        "         (ok-s (wb-ack-round w (list 'tok-s me 300 30 body nil (fx+ (now-ms) 60000)) 93 'tok-res 3))\n"
        "         (ok-d (wb-ack-round w (list 'tok me 31 body nil (fx+ (now-ms) 60000)) 94 'tok-result 2)))\n"
-       "    (if (and ok-s ok-d) t (progn (print (cat \"WB_ACK_ORDER s=\" (str ok-s) \" d=\" (str ok-d))) nil))))\n"
-       ";; Launch poison classification (only tp_info.poisoned, rc <= -300, -23 / -22 / -12, -91 / -92) and the compile error classes.\n"
+       "    (if (and ok-s ok-d) t (progn (print (cat \"WB_ACK_ORDER s=\" (str ok-s) \" d=\" (str ok-d))) nil))))\n"))
+
+;; Probe launch poisoning, compile pacing and FIFO behavior while waiting for RPC answers.
+(def- whitebox-rpc-probes () -> str
+  (cat ";; Launch poison classification (only tp_info.poisoned, rc <= -300, -23 / -22 / -12, -91 / -92) and the compile error classes.\n"
        "(def- wb-check-launch-poison ((mdir str)) -> bool (!io !ffi !actors)\n"
        "  (let* ((eng (c-as-create mdir 800 64 0))\n"
        "         (ok (and (not (launch-rc-poisons? eng -1)) (not (launch-rc-poisons? eng -11)) (not (launch-rc-poisons? eng -13))\n"
@@ -1430,9 +1474,11 @@
          (pobj (cat wdir "/wb_probe.o"))
          (pbin (cat wdir "/wb_probe")))
     (write-file psrc (cat renamed (whitebox-probe-tail-a) (whitebox-probe-tail-b) (whitebox-probe-tail-c)
-                          (whitebox-probe-tail-d) (whitebox-probe-tail-f) (whitebox-probe-tail-e)))
-    (let ((brc (sh-rc (cat "./build/alien --acr --lib-dir lib --file " psrc " -O2 --out-obj " pobj
-                           " && cc -O2 " pobj " " link-tail " -o " pbin))))
+                          (whitebox-probe-tail-d) (whitebox-probe-tail-f)
+                          (whitebox-worker-probes) (whitebox-rpc-probes) (whitebox-probe-tail-e)))
+    (let* ((alien-bin (sh/getenv-or "ALIEN" "./build/alien"))
+           (brc (sh-rc (cat alien-bin " --acr --lib-dir lib --file " psrc " -O2 --out-obj " pobj
+                            " && cc -O2 " pobj " " link-tail " -o " pbin))))
       (if (not (fx= brc 0))
         (progn (print "[FAIL] failed to compile whitebox probe") nil)
         (let* ((ok-sf (fx= (sh-rc (cat "timeout 10 env MOCK_FAIL_LAUNCH_AT=1 " pbin " sweep-fence " mdir)) 0))
@@ -1637,6 +1683,8 @@
 ;; interposed E2E server binary; returns "" on success or a failure description.
 (def- build-e2e! ((wdir str) (bin str) (link-tail str)) -> str (!io !fs !exec)
   (let* ((ldir (cat wdir "/lib"))
+         (alien-bin (sh/getenv-or "ALIEN" ""))
+         (alien-mk (if (fx> (len alien-bin) 0) (cat " ALIEN=" alien-bin) ""))
          (mock-c (cat wdir "/libcuda_mock.c"))
          (icpt-c (cat wdir "/e2e_icpt.c")))
     (write-file mock-c (mlc/mock-libcuda-src))
@@ -1644,7 +1692,7 @@
     (if (not (fx= (sh-rc (cat "make -C ext/ml/serve BUILD_DIR=" ldir " CUDA_LIBS= lib > " wdir "/make_lib.log 2>&1"
                               " && cc -shared -fPIC -O2 -Wall -Wextra -Werror -Wl,-soname,libcuda.so.1 " mock-c " -lm -lpthread -ldl -o " wdir "/libcuda.so.1"
                               " && ln -sf libcuda.so.1 " wdir "/libcuda.so"
-                              " && make -C ext/ml/serve BUILD_DIR=" ldir " CUDA_STUBS=" wdir " server > " wdir "/make_server.log 2>&1"
+                              " && make -C ext/ml/serve BUILD_DIR=" ldir alien-mk " CUDA_STUBS=" wdir " server > " wdir "/make_server.log 2>&1"
                               " && cc -std=c11 -O2 -Wall -Wextra -Werror -Iext/ml/serve -c " icpt-c " -o " wdir "/e2e_icpt.o"
                               " && cc -O2 " ldir "/alien_serve.o " link-tail " -o " bin)) 0))
       (cat "failed to build the Pure-Alien libraries / server / interposed E2E binary (see " wdir "/make_*.log)")
@@ -1699,6 +1747,24 @@
                      400 "invalid, unsupported, or oversized response_format schema" "unsupported schema returns 400")
          (rf-sequential port 100 140)
          (check-metrics-conserved port 128))))
+
+;; HTTP/SSE smoke against the PRODUCTION alien-serve binary running with --tp 2 --tp-devices 0,1 (and CUDA graphs on!).
+(def- check-production-tp2-smoke ((wdir str) (mdir2 str) (pidf str)) -> bool (!io !exec !actors)
+  (let* ((port (pick-free-port))
+         (_ (start-server (cat "LD_LIBRARY_PATH=" wdir) (cat wdir "/lib/alien-serve-stripped")
+                          (cat "--model " mdir2 " --port " (str port) " --max-kv-blocks 128 --tp 2 --tp-devices 0,1 --max-mixed-prefill-tokens 256 --decode-interleave-steps 1") pidf))
+         (up (wait-ready port pidf 30))
+         (ok (if up
+               (let ((hr (http/acr-http-get "127.0.0.1" port "/health")))
+                 (and (not (null hr))
+                      (fx= (get hr ':status) 200)
+                      (fx>= (s/index-of (get hr ':body) "\"tp_size\":2") 0)
+                      (check-post port "/v1/completions" "{\"prompt\":\"hello tp2\",\"max_tokens\":3}" 200 "\"text\"" "production TP=2 completion")
+                      (check-post port "/v1/completions" "{\"prompt\":\"stream tp2\",\"max_tokens\":2,\"stream\":true}" 200 "data: [DONE]" "production TP=2 SSE")))
+               nil))
+         (_ (stop-pidfile pidf)))
+    (if (not up) (print "[FAIL] production alien-serve --tp 2 did not become healthy") nil)
+    (and up ok)))
 
 ;; HTTP smoke against the PRODUCTION alien-serve binary from `make server` (no interposer): health, one completion and the
 ;; live structured-output checks of check-rf-production.
@@ -1935,6 +2001,7 @@
          (pidf7 (cat wdir "/srv7.pid"))
          (pidf8 (cat wdir "/srv8.pid"))
          (bmdir (cat wdir "/model_big"))
+         (mdir2 (cat wdir "/model_tp2"))
          (all-pids (list pidf pidf2 pidf3 pidf4 pidf5 pidf6 pidf7 pidf8))
          (logf (cat wdir "/e2e.log"))
          (logf2 (cat wdir "/e2e_oob.log"))
@@ -1944,12 +2011,14 @@
          (tr (xa-try
                (lambda () -> (pair bool str)
                  (write-synth-model mdir)
+                 (write-synth-tp2-model mdir2)
                  (write-big-vocab-model bmdir)
                  (let ((berr (build-e2e! wdir bin link-tail)))
                    (if (fx> (len berr) 0)
                      (cons nil berr)
                      (let* ((prod-ok (check-production-smoke wdir mdir pidf7))
-                            (share-ok (if prod-ok
+                            (tp2-ok (if prod-ok (check-production-tp2-smoke wdir mdir2 pidf7) nil))
+                            (share-ok (if tp2-ok
                                         (run-rf-decode-share (cat "LD_LIBRARY_PATH=" wdir) (cat wdir "/lib/alien-serve-stripped")
                                                              bmdir pidf8 6000 10 10 "production binary, mock-speed steps")
                                         nil))
@@ -1969,7 +2038,7 @@
                             (lrs-ok (if lrc-ok (and (check-launch-rcs-e2e bin mdir pidf3 logf5 1 (list -12 -22 -23 -20))
                                                     (check-launch-rcs-e2e bin mdir pidf3 logf5 2 (list -5))) nil))
                             (wb-ok (if lrs-ok (run-whitebox-probes wdir mdir link-tail) nil)))
-                       (if (and prod-ok share-ok share20-ok cli-ok ctrl-ok main-ok cfg-ok db-ok lf1-ok lf2-ok oob-ok lrc-ok lrs-ok wb-ok)
+                       (if (and prod-ok tp2-ok share-ok share20-ok cli-ok ctrl-ok main-ok cfg-ok db-ok lf1-ok lf2-ok oob-ok lrc-ok lrs-ok wb-ok)
                          (cons t "")
                          (cons nil "alien_serve_e2e_test failed")))))))))
     (cleanup-e2e wdir all-pids)

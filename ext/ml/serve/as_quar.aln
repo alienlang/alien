@@ -68,16 +68,18 @@
 (module as_quar
   (import as_cuda_ffi :as cu)
   (export alloc! host-alloc! stream-new! event-new! unreserve! free-q! free-host! stream-del! event-del!
-          graph-reserve! graph-exec-del! graph-del! l2-acquire! l2-rollback! l2-release!
+          CU_OOM graph-reserve! graph-exec-new! graph-exec-del! graph-del! l2-acquire! l2-rollback! l2-release! l2-defer-release!
           drain! drain-no-l2! release-ref! reserve-dev! release-dev! retained-bytes)
 
   ;; Registry offset of the 512 device buckets (8 B chain heads each) and the bucket mask (ordinal & 511).
   (def- R_BUCKETS () -> i64 0)
+  ;; Select the low nine ordinal bits for registry lookup.
   (def- BUCKET_MASK () -> i64 511)
   ;; Registry offset of the total retained bytes.
   (def- R_BYTES () -> i64 4096)
   ;; Registry offsets of the free lists of the emergency header / entry pools.
   (def- R_FREE_HDR () -> i64 4104)
+  ;; Locate the head of the spare entry list.
   (def- R_FREE_NODE () -> i64 4112)
   ;; Registry offset of the pool-initialised flag.
   (def- R_INIT () -> i64 4120)
@@ -86,26 +88,38 @@
   ;; +24 count(i32), +28 held_owners(u32: low16 held, hi16 owners), +32 bytes(i64),
   ;; +40 l2_prev_limit(u64), +48 l2_cur_limit(u64), +56 spares(u64).
   (def- R_HDR_POOL () -> i64 4160)
+  ;; Locate the first emergency entry after the headers.
   (def- R_NODE_POOL () -> i64 4672)
+  ;; Advance by one device header.
   (def- HDR_BYTES () -> i64 64)
+  ;; Advance by one quarantine record.
   (def- NODE_BYTES () -> i64 32)
+  ;; Bound the allocation-free device header pool.
   (def- HDR_SLOTS () -> i64 8)
+  ;; Bound the allocation-free release record pool.
   (def- NODE_SLOTS () -> i64 110)
+  ;; Match the shared shim's registry capacity.
   (def- REG_BYTES () -> i64 8192)
   ;; cuda.h error codes meaning "not (or no longer) an allocation", and the CUDA_ERROR_OUT_OF_MEMORY alloc! reports.
   (def- CU_INVALID_VALUE () -> i64 1)
+  ;; Recognize a handle the driver has already discarded.
   (def- CU_INVALID_HANDLE () -> i64 400)
+  ;; Recognize a missing device address range.
   (def- CU_NOT_FOUND () -> i64 500)
   ;; Entry kinds: device memory, pinned host memory, stream, event, graph exec, graph template.
   (def- K_DEV () -> i64 0)
+  ;; Route pinned allocations to the host release path.
   (def- K_HOST () -> i64 1)
+  ;; Route failed stream destroys to the matching retry operation.
   (def- K_STREAM () -> i64 2)
+  ;; Distinguish pending event destroys from stream releases.
   (def- K_EVENT () -> i64 3)
   ;; Entry kind tag for quarantined CUgraphExec handles.
   (def- K_GRAPH_EXEC () -> i64 4)
   ;; Entry kind tag for quarantined CUgraph template handles.
   (def- K_GRAPH () -> i64 5)
-  (def- CU_OOM () -> i64 2)
+  ;; Report host reservation failures with the same CUDA_ERROR_OUT_OF_MEMORY as the driver.
+  (def CU_OOM () -> i64 2)
 
   ;; Takes the registry mutex with cancellation masked first; returns the old cancel state for unlock!.
   (def- lock! () -> i64 !ffi
@@ -247,11 +261,16 @@
                   (if need-reset (L2_RESET_BIT) 0))))
     0)
 
+  ;; Never apply a deferred context limit or reset to a different device after a failed switch.
+  (def- current-device? ((scr int) (h int)) -> bool !ffi
+    (let ((dev (cu/cu-ctx-dev scr)))
+      (and (fx= (car dev) 0) (fx= (cdr dev) (ffi-read-i32 h 8)))))
+
   ;; Retries pending L2 limit restore (bit 29) and/or cache reset (bit 30) when refs == 0 and dev's primary context is
   ;; current. If bit 29 is set and live != applied (external caller mutated limit), IMMEDIATELY clears bit 29 and zeros
   ;; saved limits even if a subsequent cache reset fails, so future drains never clobber a later caller limit.
   (def- l2-try-restore! ((scr int) (h int)) -> i64 !ffi
-    (if (and (fx= (hdr-l2-refs h) 0) (hdr-l2-pending? h))
+    (if (and (fx= (hdr-l2-refs h) 0) (hdr-l2-pending? h) (current-device? scr h))
       (let* ((nr (hdr-l2-restore? h))
              (nz (hdr-l2-reset? h))
              (gr (if nr (cu/cu-ctx-get-limit scr (cu/CU_LIMIT_PERSISTING_L2_CACHE_SIZE)) (cons 0 0)))
@@ -471,6 +490,16 @@
   ;; Checked cuGraphExecDestroy of pre-reserved ge on device dev; returns its spare on success or quarantines zero-alloc.
   (def graph-exec-del! ((scr int) (dev i64) (ge int)) -> i64 !ffi (release-h! scr dev (K_GRAPH_EXEC) ge 0))
 
+  ;; Reserve before instantiating so even a partial driver failure can retire its handle without allocating.
+  ;; Both reservation and instantiation OOM leave no live executable for the caller.
+  (def graph-exec-new! ((g int) (scr int) (dev i64)) -> (pair i64 int) !ffi
+    (if (not (fx= (graph-reserve! dev) 0)) (cons (CU_OOM) 0)
+      (let* ((ir (cu/cu-graph-instantiate scr g 0)) (ge (cdr ir)))
+        (if (and (fx= (car ir) 0) (not (= ge 0))) ir
+          (progn
+            (if (= ge 0) (unreserve! dev) (graph-exec-del! scr dev ge))
+            (cons (if (fx= (car ir) 0) -1 (car ir)) 0))))))
+
   ;; Checked cuGraphDestroy of pre-reserved g on device dev; returns its spare on success or quarantines zero-alloc.
   (def graph-del! ((scr int) (dev i64) (g int)) -> i64 !ffi (release-h! scr dev (K_GRAPH) g 0))
 
@@ -592,7 +621,7 @@
                (if (or nr nz2)
                  (progn
                    (hdr-set-l2! h 0 nr nz2)
-                   (l2-try-restore! scr h)
+                   (if (= scr 0) nil (l2-try-restore! scr h))
                    (reap! buf h))
                  (progn
                    (hdr-set-l2! h 0 nil nil)
@@ -606,6 +635,10 @@
   ;; Rolls back a failed stream-window setup after l2-acquire! succeeded: creates no new cache-reset obligation and never
   ;; lowers below live siblings; dropping the final ref (1 -> 0) still honors any reset previously owed by a released sibling.
   (def l2-rollback! ((scr int) (dev i64)) -> i64 !ffi (l2-drop-ref! scr dev nil))
+
+  ;; Drop ownership under the mutex even without a context. Coalesce deferred releases into the
+  ;; header's restore/reset bits; only the next current-context drain or final owner touches CUDA.
+  (def l2-defer-release! ((dev i64)) -> i64 !ffi (l2-drop-ref! 0 dev t))
 
   ;; Refcounted per-device persisting L2 limit release on engine teardown.
   (def l2-release! ((scr int) (dev i64)) -> i64 !ffi (l2-drop-ref! scr dev t))

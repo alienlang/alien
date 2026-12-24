@@ -432,6 +432,7 @@
       (hh/as-ffi-destroy h)
       0)))
 
+;; Identify the norm dtype field for checkpoint mutation tests.
 (def- st-norm-bf16 () -> str "\"model.norm.weight\":{\"dtype\":\"BF16\"")
 
 ;; A model whose final-norm weight has dtype dt (a 2-byte dtype keeps every offset), extended by the extra entries ex over
@@ -649,6 +650,8 @@
          (_g1 (hh/chk! (not (= eg1 0)) "enable_graphs=1 creates cleanly"))
          (_d1 (hh/as-engine-destroy eg1))
          (_g1f (hh/chk! (hh/mock-leak-free?) "enable_graphs=1 destroy leaks nothing"))
+         (eg-bad (hh/as-engine-create d 1.0 64 -1 ib))
+         (_gb (hh/chk! (and (= eg-bad 0) (hh/mock-leak-free?)) "enable_graphs=-1 fails closed before any resource is touched"))
          (eng (hh/as-engine-create d 1.0 64 0 ib))
          (bpb 49152))
     (hh/chk! (not (= eng 0)) "Llama-3.1 shaped config must load")
@@ -721,6 +724,7 @@
     (t (cat (bytes-byte (fxor 224 (fxshr cp 12)))
             (cat (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63))) (bytes-byte (fxor 128 (fxand cp 63))))))))
 
+;; Quote fixture text without changing non-ASCII bytes.
 (def- json-esc ((u8 str)) -> str
   (let ((n (len u8)))
     (cat "\"" (json-esc-loop u8 0 n nil) "\"")))
@@ -910,6 +914,27 @@
           (hh/chk! (fx= (hh/desc-field-off fd) off) (cat "AsStepDesc field " (str fd) " offset " (str off)))
           (check-desc-offsets (cdr lines) (fx+ n 1)))))))
 
+;; TP=2 + enable_graphs=1 public-ABI validation (runs under Valgrind Memcheck 0 errors / 0 leaks).
+(def- test-tp2-and-graphs ((base str)) -> i64 (!io !ffi)
+  (let* ((d (cat base "/m_llama31_pos"))
+         (h (hh/as-ffi-create-tp d 900 32 1 2 0 -1 "0,1"))
+         (mm (hh/c-calloc 1 8))
+         (nf (hh/c-calloc 1 8)))
+    (hh/chk! (not (= h 0)) "TP=2 graphs=1 create succeeds")
+    (hh/chk! (and (fx= (hh/as-ffi-get-tp-info h 0) 2) (fx= (hh/as-ffi-get-tp-info h 6) 1)) "TP=2 info + p2p")
+    (hh/as-ffi-reset-step h 0 1)
+    (hh/chk! (fx= (hh/as-ffi-add-block-delta h 0 0 0 0) 0) "TP=2 delta")
+    (hh/chk! (fx= (hh/as-ffi-add-token h 0 1 0 0 -1) 0) "TP=2 tok")
+    (hh/chk! (fx= (hh/as-ffi-add-decode-row h 0 0 1) 0) "TP=2 dec row")
+    (hh/chk! (fx= (hh/as-ffi-add-logits-row h 0 0 0 1000 0 1 0) 0) "TP=2 logits row")
+    (hh/chk! (and (fx= (hh/as-ffi-launch h 0) 0) (fx= (hh/as-ffi-wait h 0) 0)) "TP=2 launch+wait")
+    (hh/chk! (fx= (hh/as-engine-last-step-used-graph h) 1) "TP=2 pure decode used CUDA graph")
+    (hh/chk! (and (fx= (hh/as-engine-verify-tp-parity h 1 1 mm nf) 0)
+                  (fx= (ffi-read-i32 mm 0) 0) (fx= (ffi-read-i32 nf 0) 0)) "TP=2 parity 0 mismatch / 0 nonfinite")
+    (hh/c-free mm) (hh/c-free nf)
+    (hh/as-ffi-destroy h)
+    (hh/chk! (hh/mock-leak-free?) "TP=2 graphs=1 destroy leaks nothing")))
+
 ;; Entrypoint: alien_serve_host_core <tmp-base-dir> <desc-offsets-file>
 (def main () -> i64 (!io !ffi !fs-ro)
   (let* ((av (sys-argv))
@@ -925,6 +950,7 @@
     (test-config-and-st-regressions base ok-cfg)
     (test-st-header-contract base ok-cfg)
     (test-real-llama31 base)
+    (test-tp2-and-graphs base)
     (test-real-qwen3 base)
     (test-real-kv-bounds base)
     (test-wave3-fsm-and-spec base)

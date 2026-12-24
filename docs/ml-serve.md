@@ -21,7 +21,7 @@ C4 Phase 2 cutover: zero `nvcc`, zero `libcudart` / `libcublasLt`, zero `.cu` / 
   queued body bytes, exact top-level `response_format` lane isolation on workers `0..1` and plain traffic
   on workers `2..7`, monotonic collision-free integer tags, per-request nonce matching, hang-free FIFO
   abort cleanup, and built-in `--selftest-broker` verification), strict fixnum/f64 HTTP `400` and CLI
-  validation (`--tp` other than `1` is a startup usage error: the Pure-Alien engine supports `--tp 1`),
+  validation (`--tp` accepts only `1` or `2`),
   structured outputs (`response_format` `json_object` and `json_schema`) through an engine-side schema
   cache (`O(1)` hits, refcounted idle LRU, at most one compile per engine-loop tick, paced while decoding
   so compiles take at most about half of the engine loop, leased schema references reclaimed on expiry or
@@ -30,20 +30,26 @@ C4 Phase 2 cutover: zero `nvcc`, zero `libcudart` / `libcublasLt`, zero `.cu` / 
   indexed binary min-heap LRU eviction, non-head-of-line-blocking cross-iteration cold shared-prefix
   coalescing, exact post-scheduling cascade selection, linear `O(B)` batch completion compaction, UTF-8
   character-boundary cross-token stop withholding, fail-closed CUDA error handling, and `O(1)` incremental
-  suffix n-gram speculative drafting (`--spec-ngram-k`).
-- Pure-Alien CUDA engine `libalien_serve_cuda` (Wave C4): 92 emitted PTX kernels on `sm_90a` (`89` on
-  `sm_80`) via `emit_serve_ptx.aln` (`76` currently pinned at runtime in `as-pin-all-modules` + `16`
-  staged/verified FQ4 g=256, NVFP4 E2M1/E4M3FN, and Hybrid-GQA SWA/Q4_1 kernels), emitted by Pure-Alien
+  suffix n-gram speculative drafting (`--spec-ngram-k`, TP=1 only).
+- Pure-Alien CUDA engine `libalien_serve_cuda`: `99` emitted PTX kernels on `sm_90a` and `95` on
+  `sm_80` via [`emit_serve_ptx.aln`](../ext/ml/serve/emit_serve_ptx.aln), including FQ4 g=256,
+  NVFP4 E2M1/E4M3FN, and Hybrid-GQA SWA/Q4_1 kernels, emitted by Pure-Alien
   GIR emitters (`as_ptx_*.aln`, `--caps none`) and statically verified by `ptx_emit_cabi_verify`,
   `ml.ptx_verify_o2`, `gpu_verify_sm90a`, `ml.ptx_verify_isa`, and `ml.ptx_parse` (with a `ptxas`
   0-stack/0-spill gate when the CUDA toolkit is present); a Pure-Alien host engine with the exact 48 C11
   ABI exports (real `config.json` + safetensors loading, memory-budgeted paged KV, transactional step
   launches with exact KV delta rollback, process-level quarantine of failed frees and graph handles,
   checked caller-context restore); and the tokenizer-aware Pure-Alien AlienFSM compiler (`as_fsm_*.aln`).
-  Creation accepts `enable_graphs=0` (raw stream launches, default), `1` (CUDA Graph capture/replay,
-  opt-in experimental), or `2` (CUDA Graphs + persisting L2 window, opt-in experimental), rejecting values
-  outside `{0, 1, 2}` and `tp_size != 1` fail closed; the server defaults to `enable_graphs=0` pending
-  live A100/H100 GPU replay certification.
+  The C API accepts `enable_graphs=0` (eager launches), `1` (CUDA Graph capture and replay), or `2`
+  (graphs with a persisting L2 window). Other values are rejected.
+- **One GPU (`--tp 1`, default):** The server runs eagerly unless you pass `--enable-graphs`.
+  Speculative decoding is off by default. Set `--spec-ngram-k` to `1` through `8` to enable it.
+- **Two GPUs (`--tp 2`):** The server enables per-rank graphs for eligible decode steps by default.
+  Pass `--disable-graphs` to run eagerly. TP=2 rejects `spec_k > 0`, including positive `--spec-ngram-k` values.
+  - `--tp-transport auto` (default) tests peer access and transfers, falling back to host staging if needed.
+  - Select `p2p` for peer access, `host` for host staging, or `dma` to require peer DMA.
+- **Verification scope:** CUDA graph replay (default for TP=2, opt-in for TP=1) and Hopper serving paths
+  pass PTX, `ptxas`, mock-driver, UBSan and Helgrind checks. Live replay certification on A100 and H100 is pending.
 - The library's exports run on the library's own Alien runtime, which attaches only on native OS-thread stacks. The server therefore keeps every runtime-backed engine call on its native main thread (the engine loop): HTTP actors read a server-owned engine status cell (poison flag, TP fields, GPU bytes) and tokenizer actors reach the FSM compiler through compile / release RPCs to the engine loop.
 
 ## Build and Run
@@ -52,7 +58,7 @@ Build from the repository root (requires a built `build/alien` compiler; no `nvc
 
 - Libraries: `make -C ext/ml/serve` (C11 header check, `build/libalien_serve_cuda.so` with SONAME `libalien_serve_cuda.so` + `DF_1_NODELETE`, and `build/libalien_serve_cuda.a`); add `CUDA_LIBS=` to leave the CUDA Driver symbols unresolved for a runtime-supplied driver or a mock.
 - Server: `make -C ext/ml/serve server` (links `-lcuda`; set `CUDA_STUBS` or `CUDA_HOME` to where a linkable `libcuda.so` lives).
-- GPU-free tests: `make test-ml-serve` (public-ABI host suite natively and under Valgrind Memcheck, then the HTTP / SSE E2E suite) and `make -C ext/ml/serve test-pure` (M40: all 92 emitted PTX kernels -- 89 `sm_80` + 92 `sm_90a` -- + the strict mock-libcuda C11 suite).
+- GPU-free tests: `make test-ml-serve` (public-ABI host suite natively and under Valgrind Memcheck, then the HTTP / SSE E2E suite) and `make -C ext/ml/serve test-pure` (M40: emitted PTX for both targets and the strict mock-libcuda C11 suite).
 - Run broker boundary self-test: `./ext/ml/serve/build/alien-serve-stripped --selftest-broker`
 - Run OpenAI-compatible server: `./ext/ml/serve/build/alien-serve-stripped --model /path/to/model --port 8000 --gpu-mem-util-milli 900 --max-num-seqs 256 --max-num-batched-tokens 4096 --max-model-len 8192 [--spec-ngram-k 5]`
 
@@ -180,8 +186,7 @@ verify rows, and confirms every single divergence on the 3 diverging cases (`cod
 - **Executable Invariants ([`bench/ml/serve/verify_invariants.py`](../bench/ml/serve/verify_invariants.py), `2/2 PASS`):** 50,000-op randomized Radix KV 5-state conservation (`0` violations) and the point-mass Leviathan/Chen acceptance identity (analytic L1 + Monte Carlo). Its former direct C++ checks of the retired `as_fsm.h` / `as_kernels.cuh` are replaced by the Pure-Alien suites below.
 - **GPU-free Pure-Alien suites (`make test-ml-serve`, `make -C ext/ml/serve test-pure`):** M40
   ([`tests/ml/llm/m40_serve_cuda_pure_aln_test.aln`](../tests/ml/llm/m40_serve_cuda_pure_aln_test.aln))
-  verifies all 92 emitted PTX kernels (`89` `sm_80` + `92` `sm_90a`; `76` runtime-pinned + `16` staged
-  FQ4/NVFP4/Hybrid-GQA), the nullable-pointer CFG gate over a strict line whitelist, and the full C11 ABI
+  verifies all emitted PTX kernels on both targets, the nullable-pointer CFG gate over a strict line whitelist, and the full C11 ABI
   through the real driver shim and the strict mock `libcuda.so.1`
   ([`tests/ml/llm/alien_serve_mock_libcuda.aln`](../tests/ml/llm/alien_serve_mock_libcuda.aln)); the
   public-ABI host suite
@@ -193,7 +198,7 @@ verify rows, and confirms every single divergence on the 3 diverging cases (`cod
 
 ## Deployment Scope and Security Boundaries
 
-- AlienServe is intended for single-GPU trusted-network or reverse-proxy-fronted inference deployments.
+- Run AlienServe on one or two GPUs in a trusted network or behind a reverse proxy.
 - HTTP ingress enforces per-connection body caps (`:max-body-bytes 655360`) and read timeouts (`15 s`), plus a bounded 2-phase tokenizer admission broker (`<= 256` concurrent jobs, `<= 64 MiB` queued bytes, exact top-level `response_format` lane isolation on workers `0..1`, hang-free FIFO abort cleanup). Pre-read aggregate TCP connection limits and TLS termination belong at an edge reverse proxy / load balancer.
 - Structured JSON schemas exceeding the bounded DFA/cost envelope (`<= 512` DFA states, `maxLength <= 32`, `<= 128` properties, supported subset of JSON Schema keywords) fail closed with HTTP `400`.
 - Because CUDA's `cuCtxGetLimit` / `cuCtxSetLimit` pair is non-atomic, callers that externally mutate `CU_LIMIT_PERSISTING_L2_CACHE_SIZE` while using opt-in `enable_graphs=2` must synchronize those mutations with `as_engine_create` / `as_engine_destroy` (and `as_engine_*` calls) on the same device; standalone diagnostics (`as_engine_verify_fused_epilogues`) use `drain-no-l2!` and never touch L2 limits.

@@ -1,11 +1,19 @@
-;;; ext/ml/serve/as_ptx_hopper.aln -- Pure-Alien (--caps none) Hopper sm_90a RS-mode WGMMA + TMA
-;;; AWQ W4A16 GEMM kernels for AlienServe (matching the retired CUDA reference as_awq_hopper.cuh).
+;;; ext/ml/serve/as_ptx_hopper.aln -- Pure-Alien (--caps none) Hopper sm_90a RS-mode BF16 WGMMA + TMA
+;;; AWQ W4A16 GEMM kernels for AlienServe (100% Pure-Alien GIR -> lib/ptx_emit_sm90a.aln).
 ;;;
-;;; Emits all 3 Hopper sm_90a RS-mode WGMMA + 2D-TMA kernels via lib/ptx_emit_sm90a.aln
-;;; (zero raw PTX strings, zero textual post-patching, zero .local, zero bra.uni):
-;;;   - k_awq_hopper_wgmma_bn64_32   (BM=32,  BN=64,  1 warpgroup = 128T, m64n32k16  RS)
-;;;   - k_awq_hopper_wgmma_bn64_64   (BM=64,  BN=64,  1 warpgroup = 128T, m64n64k16  RS)
-;;;   - k_awq_hopper_wgmma_bn128_128 (BM=128, BN=128, 2 warpgroups = 256T, m64n128k16 RS)
+;;; Emits all 4 Hopper sm_90a RS-mode BF16 WGMMA + 2D-TMA kernels:
+;;;   - k_awq_hopper_wgmma_bn64_16   (BM=16,  BN=64,  1 warpgroup = 128T, m64n16k16  RS BF16)
+;;;   - k_awq_hopper_wgmma_bn64_32   (BM=32,  BN=64,  1 warpgroup = 128T, m64n32k16  RS BF16)
+;;;   - k_awq_hopper_wgmma_bn64_64   (BM=64,  BN=64,  1 warpgroup = 128T, m64n64k16  RS BF16)
+;;;   - k_awq_hopper_wgmma_bn128_128 (BM=128, BN=128, 2 warpgroups = 256T, m64n128k16 RS BF16)
+;;;
+;;; Key Hopper microarchitectural optimizations (0 stack, 0 spills, 0 warnings on CUDA 12.8 & 13.3):
+;;;   - BF16-native WGMMA (.f32.bf16.bf16) + 2D TMA BFLOAT16 sw128 (zero BF16->FP16 conversion pass)
+;;;   - 4x 128-bit ld.global.v4.u32 weight loads with running i64 stride pointers (zero inner-loop mul)
+;;;   - BF16-aligned magic-bias 0x43000000 FMA dequant + round-to-nearest-even BF16x2 packing
+;;;   - AWQ group-aligned split-K (sz_col loaded once per 128-K group, reused across 2 K=64 tiles)
+;;;   - Two-stage TMA ring with next-tile weight prefetch before wgmma.wait_group 0
+;;;   - SMEM-staged 128-bit coalesced vector epilogue (st.global.v4.u32 for BF16, st.global.v4.f32 for split-K)
 
 (module as_ptx_hopper
   (import ml.gpu_ir :as ir)
@@ -21,27 +29,35 @@
   (def- cat-ss ((xs (list (list any))) (acc (list any))) -> (list any)
     (if (null xs) (reverse acc) (cat-ss (cdr xs) (push-ss (car xs) acc))))
 
-  ;; Literal and variable shortcuts for ml.gpu_ir.
+  ;; Typed GIR literal and variable constructors.
   (def- i32 ((v i64)) -> any (ir/e-lit 'i32 v))
-  ;; Constructs typed GIR literal u32.
+  ;; Encode an unsigned word constant for packed arithmetic.
   (def- u32 ((v i64)) -> any (ir/e-lit 'u32 v))
-  ;; Constructs typed GIR literal u64.
+  ;; Keep address strides in signed 64-bit arithmetic.
+  (def- i64l ((v i64)) -> any (ir/e-lit 'i64 v))
+  ;; Encode a full-width unsigned address literal.
   (def- u64 ((v i64)) -> any (ir/e-lit 'u64 v))
-  ;; Constructs typed GIR literal f32.
+  ;; Encode a single-precision constant for dequantization.
   (def- f32 ((v f64)) -> any (ir/e-lit 'f32 v))
-  ;; Constructs typed GIR variable reference vi.
+  ;; Reference a signed tile index.
   (def- vi ((s str)) -> any (ir/e-var 'i32 s))
-  ;; Constructs typed GIR variable reference vu.
+  ;; Reference an unsigned word of packed weights.
   (def- vu ((s str)) -> any (ir/e-var 'u32 s))
-  ;; Constructs typed GIR variable reference vd.
+  ;; Reference a signed running offset without narrowing it.
+  (def- vl ((s str)) -> any (ir/e-var 'i64 s))
+  ;; Reference a full-width device address.
   (def- vd ((s str)) -> any (ir/e-var 'u64 s))
-  ;; Constructs typed GIR variable reference vf.
+  ;; Reference a floating-point accumulator.
   (def- vf ((s str)) -> any (ir/e-var 'f32 s))
-  ;; Constructs typed GIR variable reference vb.
+  ;; Reference a control predicate.
   (def- vb ((s str)) -> any (ir/e-var 'bool s))
 
-  ;; Casts an i32 expression to u64 for overflow-free 64-bit global addressing.
+  ;; Casts i32 -> i64 / u64 and performs zero-cost u32 <-> f32 bitcasts via b32.
+  (def- to-i64 ((e any)) -> any (ir/e-cast 'i64 'i32 e))
+  ;; Widen a tile offset for address arithmetic.
   (def- to-u64 ((e any)) -> any (ir/e-cast 'u64 'i32 e))
+  ;; Reinterpret packed bits without a numeric conversion.
+  (def- u32-to-f32-bits ((e any)) -> any (ir/e-cast 'f32 'b32 (ir/e-cast 'b32 'u32 e)))
 
   ;; Builds canonical reg-array slot names ("pfx_0" ... "pfx_(n-1)").
   (def- ra-names ((pfx str) (i i64) (n i64) (acc (list str))) -> (list str)
@@ -55,162 +71,293 @@
   ;; Wraps statements in an elected thread-0 guard.
   (def- if-t0 ((ss (list any))) -> any (ir/s-if (vb "is_t0") ss nil nil))
 
-  ;; Emits 2D TMA load of X_f16 tile for K-step kstep-e into SMEM buffer sm-name with mbar mb-off.
-  ;; For 2-WG BM=128, issues two distinct 64x64 TMA loads for WG0 (m_blk) and WG1 (m_blk+64).
+  ;; Emits a single 2D TMA load of the entire BM x 64 X_bf16 tile (128B swizzle, boxDim={64, BM})
+  ;; into SMEM buffer sm-name with mbarrier mb-off (1 TMA issue per stage even for BM=128!).
   (def- emit-tma-x-stage ((bm i64) (sm-name str) (mb-off i64) (kstep-e any)) -> (list any)
-    (let* ((two-wg (fx= bm 128))
-           (tx-bytes (if two-wg 16384 (fx* bm 128)))
+    (let* ((tx-bytes (fx* bm 128))
            (k-coord (ir/e-binop 'i32 'shl kstep-e (i32 6))))
       (list
         (if-t0
-          (append
-            (list
-              (ir/s-mbar-expect-tx "mb" (u32 mb-off) tx-bytes)
-              (ir/s-tma-load 2 sm-name (u32 0) "tmap_x" (list k-coord (vi "m_blk"))
-                             "mb" (u32 mb-off) (if two-wg 8192 tx-bytes) nil))
-            (if two-wg
-              (list (ir/s-tma-load 2 sm-name (u32 8192) "tmap_x"
-                                   (list k-coord (ir/e-binop 'i32 'add (vi "m_blk") (i32 64)))
-                                   "mb" (u32 mb-off) 8192 nil))
-              nil))))))
+          (list
+            (ir/s-mbar-expect-tx "mb" (u32 mb-off) tx-bytes)
+            (ir/s-tma-load 2 sm-name (u32 0) "tmap_x" (list k-coord (vi "m_blk"))
+                           "mb" (u32 mb-off) tx-bytes nil))))))
 
-  ;; Dequantizes two adjacent 4-bit AWQ nibbles from u32 word w-var at bit shift sh into b32 f16x2 dst.
-  (def- dequant-pair ((dst str) (w-var str) (sc-var str) (zp-var str)) -> (list any)
-    (let* ((lo-n (ir/e-binop 'u32 'bit-and (ir/e-binop 'u32 'shr (vu w-var) (vu "sh")) (u32 15)))
-           (hi-n (ir/e-binop 'u32 'bit-and (ir/e-binop 'u32 'shr (vu w-var) (ir/e-binop 'u32 'add (vu "sh") (u32 4))) (u32 15)))
-           (lo-f (ir/e-binop 'f32 'mul (ir/e-binop 'f32 'sub (ir/e-cast 'f32 'u32 lo-n) (vf zp-var)) (vf sc-var)))
-           (hi-f (ir/e-binop 'f32 'mul (ir/e-binop 'f32 'sub (ir/e-cast 'f32 'u32 hi-n) (vf zp-var)) (vf sc-var)))
-           (lo-h (ir/e-unop 'u32 'f32-to-f16-u32 lo-f))
-           (hi-h (ir/e-unop 'u32 'f32-to-f16-u32 hi-f))
-           (pk (ir/e-binop 'u32 'bit-or lo-h (ir/e-binop 'u32 'shl hi-h (u32 16)))))
-      (list (ir/s-set dst 'b32 (ir/e-cast 'b32 'u32 pk)))))
-
-  ;; Loads packed Marlin u32 weight words and group scale/zero for K-step kstep-e (64 K elements).
-  (def- emit-load-awq-k64 ((kstep-e any)) -> (list any)
-    (let* ((grp (ir/e-binop 'i32 'shr kstep-e (i32 1)))
-           (kb0 (ir/e-binop 'i32 'shl kstep-e (i32 1)))
-           (kb1 (ir/e-binop 'i32 'add kb0 (i32 1)))
-           (n64 (vd "n_u64"))
-           (sz-row (ir/e-binop 'u64 'mul (to-u64 grp) n64))
-           (m0-row (ir/e-binop 'u64 'mul (to-u64 kb0) n64))
-           (m1-row (ir/e-binop 'u64 'mul (to-u64 kb1) n64)))
+  ;; Dequantizes two adjacent 4-bit AWQ nibbles from u32 word w-var at bit shift sh into b32 bf16x2 dst.
+  ;; Uses LOP3+LEA magic bias 0x43000000 (128.0f -> ULP=1.0 at bit 16, exact nzs = -(128+zp)*sc)
+  ;; and native round-to-nearest-even BF16 conversion for each WGMMA operand.
+  (def- dequant-pair ((dst str) (w-var str) (sc-var str) (nzs-var str)) -> (list any)
+    (let* ((lo-b (ir/e-binop 'u32 'add
+                   (ir/e-binop 'u32 'shl (ir/e-binop 'u32 'bit-and (vu "ws") (u32 15)) (u32 16))
+                   (u32 1124073472)))
+           (hi-b (ir/e-binop 'u32 'add
+                   (ir/e-binop 'u32 'shl (ir/e-binop 'u32 'bit-and (vu "ws") (u32 240)) (u32 12))
+                   (u32 1124073472)))
+           (lo-f (ir/e-fma 'f32 (u32-to-f32-bits lo-b) (vf sc-var) (vf nzs-var)))
+           (hi-f (ir/e-fma 'f32 (u32-to-f32-bits hi-b) (vf sc-var) (vf nzs-var)))
+           (pk (pack-bf16x2-u32 (ir/e-cast 'bf16 'f32 lo-f) (ir/e-cast 'bf16 'f32 hi-f))))
       (list
-        (ir/s-set "sz0" 'u32 (u32 0)) (ir/s-set "sz1" 'u32 (u32 0))
-        (ir/s-set "w00" 'u32 (u32 0)) (ir/s-set "w01" 'u32 (u32 0))
-        (ir/s-set "w02" 'u32 (u32 0)) (ir/s-set "w03" 'u32 (u32 0))
-        (ir/s-set "w10" 'u32 (u32 0)) (ir/s-set "w11" 'u32 (u32 0))
-        (ir/s-set "w12" 'u32 (u32 0)) (ir/s-set "w13" 'u32 (u32 0))
-        (ir/s-set "u00" 'u32 (u32 0)) (ir/s-set "u01" 'u32 (u32 0))
-        (ir/s-set "u02" 'u32 (u32 0)) (ir/s-set "u03" 'u32 (u32 0))
-        (ir/s-set "u10" 'u32 (u32 0)) (ir/s-set "u11" 'u32 (u32 0))
-        (ir/s-set "u12" 'u32 (u32 0)) (ir/s-set "u13" 'u32 (u32 0))
-        (ir/s-if (vb "c0_ok")
-          (list
-            (ir/s-set "sz0" 'u32 (ir/e-load-global 'u32 "sz_col" (ir/e-binop 'u64 'add sz-row (vd "gn0_u64"))))
-            (ir/s-let "b00" 'u64 (ir/e-binop 'u64 'shl (ir/e-binop 'u64 'add m0-row (vd "gn0_u64")) (u64 2)))
-            (ir/s-let "b01" 'u64 (ir/e-binop 'u64 'shl (ir/e-binop 'u64 'add m1-row (vd "gn0_u64")) (u64 2)))
-            (ir/s-set "w00" 'u32 (ir/e-load-global 'u32 "qw_marlin" (vd "b00")))
-            (ir/s-set "w01" 'u32 (ir/e-load-global 'u32 "qw_marlin" (ir/e-binop 'u64 'add (vd "b00") (u64 1))))
-            (ir/s-set "w02" 'u32 (ir/e-load-global 'u32 "qw_marlin" (ir/e-binop 'u64 'add (vd "b00") (u64 2))))
-            (ir/s-set "w03" 'u32 (ir/e-load-global 'u32 "qw_marlin" (ir/e-binop 'u64 'add (vd "b00") (u64 3))))
-            (ir/s-set "u00" 'u32 (ir/e-load-global 'u32 "qw_marlin" (vd "b01")))
-            (ir/s-set "u01" 'u32 (ir/e-load-global 'u32 "qw_marlin" (ir/e-binop 'u64 'add (vd "b01") (u64 1))))
-            (ir/s-set "u02" 'u32 (ir/e-load-global 'u32 "qw_marlin" (ir/e-binop 'u64 'add (vd "b01") (u64 2))))
-            (ir/s-set "u03" 'u32 (ir/e-load-global 'u32 "qw_marlin" (ir/e-binop 'u64 'add (vd "b01") (u64 3)))))
-          nil nil)
-        (ir/s-if (vb "c1_ok")
-          (list
-            (ir/s-set "sz1" 'u32 (ir/e-load-global 'u32 "sz_col" (ir/e-binop 'u64 'add sz-row (vd "gn1_u64"))))
-            (ir/s-let "b10" 'u64 (ir/e-binop 'u64 'shl (ir/e-binop 'u64 'add m0-row (vd "gn1_u64")) (u64 2)))
-            (ir/s-let "b11" 'u64 (ir/e-binop 'u64 'shl (ir/e-binop 'u64 'add m1-row (vd "gn1_u64")) (u64 2)))
-            (ir/s-set "w10" 'u32 (ir/e-load-global 'u32 "qw_marlin" (vd "b10")))
-            (ir/s-set "w11" 'u32 (ir/e-load-global 'u32 "qw_marlin" (ir/e-binop 'u64 'add (vd "b10") (u64 1))))
-            (ir/s-set "w12" 'u32 (ir/e-load-global 'u32 "qw_marlin" (ir/e-binop 'u64 'add (vd "b10") (u64 2))))
-            (ir/s-set "w13" 'u32 (ir/e-load-global 'u32 "qw_marlin" (ir/e-binop 'u64 'add (vd "b10") (u64 3))))
-            (ir/s-set "u10" 'u32 (ir/e-load-global 'u32 "qw_marlin" (vd "b11")))
-            (ir/s-set "u11" 'u32 (ir/e-load-global 'u32 "qw_marlin" (ir/e-binop 'u64 'add (vd "b11") (u64 1))))
-            (ir/s-set "u12" 'u32 (ir/e-load-global 'u32 "qw_marlin" (ir/e-binop 'u64 'add (vd "b11") (u64 2))))
-            (ir/s-set "u13" 'u32 (ir/e-load-global 'u32 "qw_marlin" (ir/e-binop 'u64 'add (vd "b11") (u64 3)))))
-          nil nil)
-        (ir/s-set "sc0" 'f32 (ir/e-unop 'f32 'f16-u32-to-f32 (ir/e-binop 'u32 'shr (vu "sz0") (u32 16))))
-        (ir/s-set "zp0" 'f32 (ir/e-binop 'f32 'sub
-          (ir/e-unop 'f32 'neg (ir/e-unop 'f32 'f16-u32-to-f32 (ir/e-binop 'u32 'bit-and (vu "sz0") (u32 65535)))) (f32 1024.0)))
-        (ir/s-set "sc1" 'f32 (ir/e-unop 'f32 'f16-u32-to-f32 (ir/e-binop 'u32 'shr (vu "sz1") (u32 16))))
-        (ir/s-set "zp1" 'f32 (ir/e-binop 'f32 'sub
-          (ir/e-unop 'f32 'neg (ir/e-unop 'f32 'f16-u32-to-f32 (ir/e-binop 'u32 'bit-and (vu "sz1") (u32 65535)))) (f32 1024.0))))))
+        (ir/s-set "ws" 'u32 (ir/e-binop 'u32 'shr (vu w-var) (vu "sh")))
+        (ir/s-set dst 'b32 (ir/e-cast 'b32 'u32 pk)))))
 
-  ;; Emits pipelined RS-mode WGMMA K=64 dequant+MMA overlapping k32..63 ALU with k0..31 WGMMA.
-  (def- emit-rs-wgmma-dequant-and-mma ((shape sym) (acc-n i64) (sm-name str)) -> (list any)
+  ;; Loads packed Marlin u32 weight words via 4x 128-bit ld.global.v4.u32 using running i64 offsets
+  ;; q_off0/q_off1 (advancing by q_stride = 8*N); when load-sz? is true (even K-steps), also loads
+  ;; sz_col via sz_off0/sz_off1 (advancing by N) and computes magic-biased nzs = (bias+896)*sc.
+  (def- emit-load-awq-step ((load-sz? bool)) -> (list any)
+    (append
+      (list
+        (ir/s-if (vb "c0_ok")
+          (append
+            (if load-sz?
+              (list (ir/s-set "sz0" 'u32 (ir/e-load-global 'u32 "sz_col" (vd "sz_off0"))))
+              nil)
+            (list
+              (ir/s-load-global-vec "qw_marlin" 'u32 4 (vl "q_off0") '("w00" "w01" "w02" "w03"))
+              (ir/s-load-global-vec "qw_marlin" 'u32 4
+                (ir/e-binop 'i64 'add (vl "q_off0") (vl "q_half")) '("u00" "u01" "u02" "u03"))))
+          (append
+            (if load-sz? (list (ir/s-set "sz0" 'u32 (u32 0))) nil)
+            (list
+              (ir/s-set "w00" 'u32 (u32 0)) (ir/s-set "w01" 'u32 (u32 0))
+              (ir/s-set "w02" 'u32 (u32 0)) (ir/s-set "w03" 'u32 (u32 0))
+              (ir/s-set "u00" 'u32 (u32 0)) (ir/s-set "u01" 'u32 (u32 0))
+              (ir/s-set "u02" 'u32 (u32 0)) (ir/s-set "u03" 'u32 (u32 0))))
+          nil)
+        (ir/s-if (vb "c1_ok")
+          (append
+            (if load-sz?
+              (list (ir/s-set "sz1" 'u32 (ir/e-load-global 'u32 "sz_col" (vd "sz_off1"))))
+              nil)
+            (list
+              (ir/s-load-global-vec "qw_marlin" 'u32 4 (vl "q_off1") '("w10" "w11" "w12" "w13"))
+              (ir/s-load-global-vec "qw_marlin" 'u32 4
+                (ir/e-binop 'i64 'add (vl "q_off1") (vl "q_half")) '("u10" "u11" "u12" "u13"))))
+          (append
+            (if load-sz? (list (ir/s-set "sz1" 'u32 (u32 0))) nil)
+            (list
+              (ir/s-set "w10" 'u32 (u32 0)) (ir/s-set "w11" 'u32 (u32 0))
+              (ir/s-set "w12" 'u32 (u32 0)) (ir/s-set "w13" 'u32 (u32 0))
+              (ir/s-set "u10" 'u32 (u32 0)) (ir/s-set "u11" 'u32 (u32 0))
+              (ir/s-set "u12" 'u32 (u32 0)) (ir/s-set "u13" 'u32 (u32 0))))
+          nil)
+        (ir/s-set "q_off0" 'i64 (ir/e-binop 'i64 'add (vl "q_off0") (vl "q_stride")))
+        (ir/s-set "q_off1" 'i64 (ir/e-binop 'i64 'add (vl "q_off1") (vl "q_stride"))))
+      (if load-sz?
+        (list
+          (ir/s-set "sz_off0" 'u64 (ir/e-binop 'u64 'add (vd "sz_off0") (vd "n_u64")))
+          (ir/s-set "sz_off1" 'u64 (ir/e-binop 'u64 'add (vd "sz_off1") (vd "n_u64")))
+          (ir/s-set "sc0" 'f32 (ir/e-unop 'f32 'f16-u32-to-f32 (ir/e-binop 'u32 'shr (vu "sz0") (u32 16))))
+          (ir/s-set "nzs0" 'f32 (ir/e-binop 'f32 'mul
+            (ir/e-binop 'f32 'add (ir/e-unop 'f32 'f16-u32-to-f32 (ir/e-binop 'u32 'bit-and (vu "sz0") (u32 65535))) (f32 896.0))
+            (vf "sc0")))
+          (ir/s-set "sc1" 'f32 (ir/e-unop 'f32 'f16-u32-to-f32 (ir/e-binop 'u32 'shr (vu "sz1") (u32 16))))
+          (ir/s-set "nzs1" 'f32 (ir/e-binop 'f32 'mul
+            (ir/e-binop 'f32 'add (ir/e-unop 'f32 'f16-u32-to-f32 (ir/e-binop 'u32 'bit-and (vu "sz1") (u32 65535))) (f32 896.0))
+            (vf "sc1"))))
+        nil)))
+
+  ;; Dequantizes k0..31 into RS-mode registers a0..a3, b0..b3 (run before mbar.try_wait to hide TMA latency).
+  (def- emit-deq-lo () -> (list any)
+    (cat-ss
+      (list (dequant-pair "a0" "w00" "sc0" "nzs0") (dequant-pair "a1" "w10" "sc1" "nzs1")
+            (dequant-pair "a2" "w01" "sc0" "nzs0") (dequant-pair "a3" "w11" "sc1" "nzs1")
+            (dequant-pair "b0" "w02" "sc0" "nzs0") (dequant-pair "b1" "w12" "sc1" "nzs1")
+            (dequant-pair "b2" "w03" "sc0" "nzs0") (dequant-pair "b3" "w13" "sc1" "nzs1"))
+      nil))
+
+  ;; Dequantizes k32..63 into RS-mode registers c0..c3, d0..d3 (overlapped directly behind WGMMA k0..31).
+  (def- emit-deq-hi () -> (list any)
+    (cat-ss
+      (list (dequant-pair "c0" "u00" "sc0" "nzs0") (dequant-pair "c1" "u10" "sc1" "nzs1")
+            (dequant-pair "c2" "u01" "sc0" "nzs0") (dequant-pair "c3" "u11" "sc1" "nzs1")
+            (dequant-pair "d0" "u02" "sc0" "nzs0") (dequant-pair "d1" "u12" "sc1" "nzs1")
+            (dequant-pair "d2" "u03" "sc0" "nzs0") (dequant-pair "d3" "u13" "sc1" "nzs1"))
+      nil))
+
+  ;; Issue both halves of one K=64 tile without a mid-tile wait, dequantizing the high half after
+  ;; issuing the low half. Prefetch the next weights before draining all committed groups.
+  (def- emit-rs-wgmma-tile ((shape sym) (acc-n i64) (sm-name str) (has-next? bool) (next-sz? bool)) -> (list any)
     (let ((accs (ra-names "acc" 0 acc-n nil)))
       (cat-ss
         (list
-          (dequant-pair "a0" "w00" "sc0" "zp0") (dequant-pair "a1" "w10" "sc1" "zp1")
-          (dequant-pair "a2" "w01" "sc0" "zp0") (dequant-pair "a3" "w11" "sc1" "zp1")
-          (dequant-pair "b0" "w02" "sc0" "zp0") (dequant-pair "b1" "w12" "sc1" "zp1")
-          (dequant-pair "b2" "w03" "sc0" "zp0") (dequant-pair "b3" "w13" "sc1" "zp1")
           (list
             (ir/s-wgmma-fence)
-            (ir/s-wgmma-mma-async 'rs shape 'f32 'f16 'f16 accs '("a0" "a1" "a2" "a3")
+            (ir/s-wgmma-mma-async 'rs shape 'f32 'bf16 'bf16 accs '("a0" "a1" "a2" "a3")
                                   (ir/e-wgmma-desc sm-name (u32 0) 0 1024 'sw128) 1 1 1 0 0)
-            (ir/s-wgmma-mma-async 'rs shape 'f32 'f16 'f16 accs '("b0" "b1" "b2" "b3")
+            (ir/s-wgmma-mma-async 'rs shape 'f32 'bf16 'bf16 accs '("b0" "b1" "b2" "b3")
                                   (ir/e-wgmma-desc sm-name (u32 32) 0 1024 'sw128) 1 1 1 0 0)
             (ir/s-wgmma-commit))
-          (dequant-pair "c0" "u00" "sc0" "zp0") (dequant-pair "c1" "u10" "sc1" "zp1")
-          (dequant-pair "c2" "u01" "sc0" "zp0") (dequant-pair "c3" "u11" "sc1" "zp1")
-          (dequant-pair "d0" "u02" "sc0" "zp0") (dequant-pair "d1" "u12" "sc1" "zp1")
-          (dequant-pair "d2" "u03" "sc0" "zp0") (dequant-pair "d3" "u13" "sc1" "zp1")
+          (emit-deq-hi)
           (list
-            (ir/s-wgmma-wait 0)
             (ir/s-wgmma-fence)
-            (ir/s-wgmma-mma-async 'rs shape 'f32 'f16 'f16 accs '("c0" "c1" "c2" "c3")
+            (ir/s-wgmma-mma-async 'rs shape 'f32 'bf16 'bf16 accs '("c0" "c1" "c2" "c3")
                                   (ir/e-wgmma-desc sm-name (u32 64) 0 1024 'sw128) 1 1 1 0 0)
-            (ir/s-wgmma-mma-async 'rs shape 'f32 'f16 'f16 accs '("d0" "d1" "d2" "d3")
+            (ir/s-wgmma-mma-async 'rs shape 'f32 'bf16 'bf16 accs '("d0" "d1" "d2" "d3")
                                   (ir/e-wgmma-desc sm-name (u32 96) 0 1024 'sw128) 1 1 1 0 0)
-            (ir/s-wgmma-commit)
-            (ir/s-wgmma-wait 0)))
+            (ir/s-wgmma-commit))
+          (if has-next? (emit-load-awq-step next-sz?) nil)
+          (list (ir/s-wgmma-wait 0)))
         nil)))
 
-  ;; Stores one accumulator element (reg-slot) at global 64-bit index (row-e * N + col-u64).
-  (def- emit-one-store ((row-e any) (col-u64 any) (col-ok any) (slot i64)) -> any
-    (ir/s-if (ir/e-binop 'bool 'bit-and (ir/e-binop 'bool 'lt row-e (vi "m_lim")) col-ok)
-      (list
-        (ir/s-let "gidx" 'u64 (ir/e-binop 'u64 'add (ir/e-binop 'u64 'mul (to-u64 row-e) (vd "n_u64")) col-u64))
-        (ir/s-if (ir/e-binop 'bool 'gt (vi "split_k") (i32 1))
-          (list (ir/s-store-global "partial" 'f32 (ir/e-binop 'u64 'add (vd "p_base") (vd "gidx"))
-                                   (ir/e-reg-array-get 'f32 "acc" (i32 slot))))
-          (list (ir/s-store-global "Y" 'bf16 (vd "gidx")
-                                   (ir/e-cast 'bf16 'f32 (ir/e-reg-array-get 'f32 "acc" (i32 slot)))))
-          nil))
-      nil nil))
+  ;; Packs two f32 SMEM values (loaded as bf16 from ring0) or f32 accumulators into u32 bf16x2.
+  (def- pack-bf16x2-u32 ((lo-bf any) (hi-bf any)) -> any
+    (let* ((lo-u (ir/e-cast 'u32 'u16 (ir/e-cast 'u16 'b16 (ir/e-cast 'b16 'bf16 lo-bf))))
+           (hi-u (ir/e-cast 'u32 'u16 (ir/e-cast 'u16 'b16 (ir/e-cast 'b16 'bf16 hi-bf)))))
+      (ir/e-binop 'u32 'bit-or lo-u (ir/e-binop 'u32 'shl hi-u (u32 16)))))
 
-  ;; Emits RS-mode WGMMA epilogue with strict row < bm, gm < m_lim, col < N, and u64 global math.
-  (def- emit-epi-stores ((j i64) (n-grp i64) (bm i64)) -> (list any)
-    (if (fx>= j n-grp) nil
-      (let ((b (fx* j 4)))
+  ;; Stages groups [j0..j1) of BF16 accumulators into ring0[local_row * bn + col].
+  (def- stage-bf16-groups ((j i64) (j1 i64) (row-base i64) (bn i64)) -> (list any)
+    (if (fx>= j j1) nil
+      (let* ((b (fx* j 4))
+             (lr0 (ir/e-binop 'i32 'add (i32 (fx- (fx* j 8) row-base)) (ir/e-binop 'i32 'shl (vi "tg") (i32 1))))
+             (lr1 (ir/e-binop 'i32 'add lr0 (i32 1)))
+             (sh-bn (if (fx= bn 128) 7 6))
+             (idx00 (ir/e-binop 'i32 'add (ir/e-binop 'i32 'shl lr0 (i32 sh-bn)) (vi "col0")))
+             (idx01 (ir/e-binop 'i32 'add idx00 (i32 8)))
+             (idx10 (ir/e-binop 'i32 'add (ir/e-binop 'i32 'shl lr1 (i32 sh-bn)) (vi "col0")))
+             (idx11 (ir/e-binop 'i32 'add idx10 (i32 8))))
         (append
           (list
-            (ir/s-let "rm0" 'i32 (ir/e-binop 'i32 'add (i32 (fx* j 8)) (ir/e-binop 'i32 'shl (vi "tg") (i32 1))))
-            (ir/s-let "rm1" 'i32 (ir/e-binop 'i32 'add (vi "rm0") (i32 1)))
-            (ir/s-if (ir/e-binop 'bool 'lt (vi "rm0") (i32 bm))
+            (ir/s-store-shared "ring0" 'bf16 idx00 (ir/e-cast 'bf16 'f32 (ir/e-reg-array-get 'f32 "acc" (i32 b))))
+            (ir/s-store-shared "ring0" 'bf16 idx01 (ir/e-cast 'bf16 'f32 (ir/e-reg-array-get 'f32 "acc" (i32 (fx+ b 2)))))
+            (ir/s-store-shared "ring0" 'bf16 idx10 (ir/e-cast 'bf16 'f32 (ir/e-reg-array-get 'f32 "acc" (i32 (fx+ b 1)))))
+            (ir/s-store-shared "ring0" 'bf16 idx11 (ir/e-cast 'bf16 'f32 (ir/e-reg-array-get 'f32 "acc" (i32 (fx+ b 3))))))
+          (stage-bf16-groups (fx+ j 1) j1 row-base bn)))))
+
+  ;; Emits 128-bit coalesced st.global.v4.u32 flush of rows [row-base .. row-base + rows-chunk) x bn from ring0 -> Y.
+  (def- emit-bf16-smem-flush ((row-base i64) (rows-chunk i64) (bn i64) (ntid i64)) -> (list any)
+    (let* ((vecs-per-row (fx/ bn 8))
+           (total-vecs (fx* rows-chunk vecs-per-row))
+           (sh-vpr (if (fx= bn 128) 4 3))
+           (mask-vpr (fx- vecs-per-row 1))
+           (sh-bn (if (fx= bn 128) 7 6)))
+      (list
+        (ir/s-sync)
+        (ir/s-set "ei" 'i32 (vi "tid"))
+        (ir/s-while (ir/e-binop 'bool 'lt (vi "ei") (i32 total-vecs))
+          (list
+            (ir/s-let "er" 'i32 (ir/e-binop 'i32 'shr (vi "ei") (i32 sh-vpr)))
+            (ir/s-let "ec" 'i32 (ir/e-binop 'i32 'shl (ir/e-binop 'i32 'bit-and (vi "ei") (i32 mask-vpr)) (i32 3)))
+            (ir/s-let "gm" 'i32 (ir/e-binop 'i32 'add (vi "m_blk") (ir/e-binop 'i32 'add (i32 row-base) (vi "er"))))
+            (ir/s-let "gn" 'i32 (ir/e-binop 'i32 'add (vi "n_blk") (vi "ec")))
+            (ir/s-if (ir/e-binop 'bool 'bit-and
+                       (ir/e-binop 'bool 'lt (vi "gm") (vi "m_lim"))
+                       (ir/e-binop 'bool 'lt (ir/e-binop 'i32 'add (vi "gn") (i32 7)) (vi "N")))
               (list
-                (ir/s-let "gm0" 'i32 (ir/e-binop 'i32 'add (vi "m_blk") (vi "rm0")))
-                (emit-one-store (vi "gm0") (vd "gn0_u64") (vb "c0_ok") b)
-                (emit-one-store (vi "gm0") (vd "gn1_u64") (vb "c1_ok") (fx+ b 2)))
+                (ir/s-let "s0" 'i32 (ir/e-binop 'i32 'add (ir/e-binop 'i32 'shl (vi "er") (i32 sh-bn)) (vi "ec")))
+                (ir/s-let "gidx" 'i64 (ir/e-binop 'i64 'add (ir/e-binop 'i64 'mul (to-i64 (vi "gm")) (vl "n_i64")) (to-i64 (vi "gn"))))
+                (ir/s-store-global-vec "Y" 'u32 4 (vl "gidx")
+                  (list
+                    (pack-bf16x2-u32 (ir/e-load-shared 'bf16 "ring0" (vi "s0"))
+                                     (ir/e-load-shared 'bf16 "ring0" (ir/e-binop 'i32 'add (vi "s0") (i32 1))))
+                    (pack-bf16x2-u32 (ir/e-load-shared 'bf16 "ring0" (ir/e-binop 'i32 'add (vi "s0") (i32 2)))
+                                     (ir/e-load-shared 'bf16 "ring0" (ir/e-binop 'i32 'add (vi "s0") (i32 3))))
+                    (pack-bf16x2-u32 (ir/e-load-shared 'bf16 "ring0" (ir/e-binop 'i32 'add (vi "s0") (i32 4)))
+                                     (ir/e-load-shared 'bf16 "ring0" (ir/e-binop 'i32 'add (vi "s0") (i32 5))))
+                    (pack-bf16x2-u32 (ir/e-load-shared 'bf16 "ring0" (ir/e-binop 'i32 'add (vi "s0") (i32 6)))
+                                     (ir/e-load-shared 'bf16 "ring0" (ir/e-binop 'i32 'add (vi "s0") (i32 7)))))))
               nil nil)
-            (ir/s-if (ir/e-binop 'bool 'lt (vi "rm1") (i32 bm))
+            (ir/s-set "ei" 'i32 (ir/e-binop 'i32 'add (vi "ei") (i32 ntid))))
+          nil))))
+
+  ;; Stages groups [j0..j1) of FP32 accumulators into sm_epi[local_row * bn + col].
+  (def- stage-f32-groups ((j i64) (j1 i64) (row-base i64) (bn i64)) -> (list any)
+    (if (fx>= j j1) nil
+      (let* ((b (fx* j 4))
+             (lr0 (ir/e-binop 'i32 'add (i32 (fx- (fx* j 8) row-base)) (ir/e-binop 'i32 'shl (vi "tg") (i32 1))))
+             (lr1 (ir/e-binop 'i32 'add lr0 (i32 1)))
+             (sh-bn (if (fx= bn 128) 7 6))
+             (idx00 (ir/e-binop 'i32 'add (ir/e-binop 'i32 'shl lr0 (i32 sh-bn)) (vi "col0")))
+             (idx01 (ir/e-binop 'i32 'add idx00 (i32 8)))
+             (idx10 (ir/e-binop 'i32 'add (ir/e-binop 'i32 'shl lr1 (i32 sh-bn)) (vi "col0")))
+             (idx11 (ir/e-binop 'i32 'add idx10 (i32 8))))
+        (append
+          (list
+            (ir/s-store-shared "sm_epi" 'f32 idx00 (ir/e-reg-array-get 'f32 "acc" (i32 b)))
+            (ir/s-store-shared "sm_epi" 'f32 idx01 (ir/e-reg-array-get 'f32 "acc" (i32 (fx+ b 2))))
+            (ir/s-store-shared "sm_epi" 'f32 idx10 (ir/e-reg-array-get 'f32 "acc" (i32 (fx+ b 1))))
+            (ir/s-store-shared "sm_epi" 'f32 idx11 (ir/e-reg-array-get 'f32 "acc" (i32 (fx+ b 3)))))
+          (stage-f32-groups (fx+ j 1) j1 row-base bn)))))
+
+  ;; Emits 128-bit coalesced st.global.v4.f32 flush of rows [row-base .. row-base + rows-chunk) x bn from sm_epi -> partial.
+  (def- emit-f32-smem-flush ((row-base i64) (rows-chunk i64) (bn i64) (ntid i64)) -> (list any)
+    (let* ((vecs-per-row (fx/ bn 4))
+           (total-vecs (fx* rows-chunk vecs-per-row))
+           (sh-vpr (if (fx= bn 128) 5 4))
+           (mask-vpr (fx- vecs-per-row 1))
+           (sh-bn (if (fx= bn 128) 7 6)))
+      (list
+        (ir/s-sync)
+        (ir/s-set "ei" 'i32 (vi "tid"))
+        (ir/s-while (ir/e-binop 'bool 'lt (vi "ei") (i32 total-vecs))
+          (list
+            (ir/s-let "er" 'i32 (ir/e-binop 'i32 'shr (vi "ei") (i32 sh-vpr)))
+            (ir/s-let "ec" 'i32 (ir/e-binop 'i32 'shl (ir/e-binop 'i32 'bit-and (vi "ei") (i32 mask-vpr)) (i32 2)))
+            (ir/s-let "gm" 'i32 (ir/e-binop 'i32 'add (vi "m_blk") (ir/e-binop 'i32 'add (i32 row-base) (vi "er"))))
+            (ir/s-let "gn" 'i32 (ir/e-binop 'i32 'add (vi "n_blk") (vi "ec")))
+            (ir/s-if (ir/e-binop 'bool 'bit-and
+                       (ir/e-binop 'bool 'lt (vi "gm") (vi "m_lim"))
+                       (ir/e-binop 'bool 'lt (ir/e-binop 'i32 'add (vi "gn") (i32 3)) (vi "N")))
               (list
-                (ir/s-let "gm1" 'i32 (ir/e-binop 'i32 'add (vi "m_blk") (vi "rm1")))
-                (emit-one-store (vi "gm1") (vd "gn0_u64") (vb "c0_ok") (fx+ b 1))
-                (emit-one-store (vi "gm1") (vd "gn1_u64") (vb "c1_ok") (fx+ b 3)))
-              nil nil))
-          (emit-epi-stores (fx+ j 1) n-grp bm)))))
+                (ir/s-let "s0" 'i32 (ir/e-binop 'i32 'add (ir/e-binop 'i32 'shl (vi "er") (i32 sh-bn)) (vi "ec")))
+                (ir/s-let "gidx" 'i64 (ir/e-binop 'i64 'add (vl "p_base")
+                  (ir/e-binop 'i64 'add (ir/e-binop 'i64 'mul (to-i64 (vi "gm")) (vl "n_i64")) (to-i64 (vi "gn")))))
+                (ir/s-store-global-vec "partial" 'f32 4 (vl "gidx")
+                  (list
+                    (ir/e-load-shared 'f32 "sm_epi" (vi "s0"))
+                    (ir/e-load-shared 'f32 "sm_epi" (ir/e-binop 'i32 'add (vi "s0") (i32 1)))
+                    (ir/e-load-shared 'f32 "sm_epi" (ir/e-binop 'i32 'add (vi "s0") (i32 2)))
+                    (ir/e-load-shared 'f32 "sm_epi" (ir/e-binop 'i32 'add (vi "s0") (i32 3))))))
+              nil nil)
+            (ir/s-set "ei" 'i32 (ir/e-binop 'i32 'add (vi "ei") (i32 ntid))))
+          nil))))
+
+  ;; Emits chunked BF16 SMEM-staged coalesced epilogue passes over [0..bm).
+  (def- emit-bf16-epi-passes ((r0 i64) (bm i64) (chunk i64) (bn i64) (ntid i64)) -> (list any)
+    (if (fx>= r0 bm) nil
+      (let* ((rc (if (fx< (fx- bm r0) chunk) (fx- bm r0) chunk))
+             (j0 (fx/ r0 8))
+             (j1 (fx/ (fx+ r0 rc) 8)))
+        (cat-ss
+          (list
+            (if (fx> r0 0) (list (ir/s-sync)) nil)
+            (stage-bf16-groups j0 j1 r0 bn)
+            (emit-bf16-smem-flush r0 rc bn ntid)
+            (emit-bf16-epi-passes (fx+ r0 rc) bm chunk bn ntid))
+          nil))))
+
+  ;; Emits chunked FP32 SMEM-staged coalesced epilogue passes over [0..bm).
+  (def- emit-f32-epi-passes ((r0 i64) (bm i64) (chunk i64) (bn i64) (ntid i64)) -> (list any)
+    (if (fx>= r0 bm) nil
+      (let* ((rc (if (fx< (fx- bm r0) chunk) (fx- bm r0) chunk))
+             (j0 (fx/ r0 8))
+             (j1 (fx/ (fx+ r0 rc) 8)))
+        (cat-ss
+          (list
+            (if (fx> r0 0) (list (ir/s-sync)) nil)
+            (stage-f32-groups j0 j1 r0 bn)
+            (emit-f32-smem-flush r0 rc bn ntid)
+            (emit-f32-epi-passes (fx+ r0 rc) bm chunk bn ntid))
+          nil))))
+
+  ;; Emits full SMEM-staged coalesced epilogue selecting BF16 Y (split_k == 1) vs FP32 partial (split_k > 1).
+  (def- emit-coalesced-epilogue ((bm i64) (bn i64) (ntid i64)) -> (list any)
+    (let ((bf16-chunk (if (fx= bm 128) 64 bm))
+          (f32-chunk (if (fx> bm 16) 16 bm)))
+      (list
+        (ir/s-let "ei" 'i32 (i32 0))
+        (ir/s-if (ir/e-binop 'bool 'gt (vi "split_k") (i32 1))
+          (emit-f32-epi-passes 0 bm f32-chunk bn ntid)
+          (emit-bf16-epi-passes 0 bm bf16-chunk bn ntid)
+          nil))))
 
   ;; Declares reusable scalar registers for AWQ weight words, scales/zeros, and RS-mode A fragments.
   (def- awq-reg-decls () -> (list any)
     (list
+      (ir/s-let "ws" 'u32 (u32 0))
       (ir/s-let "sz0" 'u32 (u32 0)) (ir/s-let "sz1" 'u32 (u32 0))
-      (ir/s-let "sc0" 'f32 (f32 0.0)) (ir/s-let "zp0" 'f32 (f32 0.0))
-      (ir/s-let "sc1" 'f32 (f32 0.0)) (ir/s-let "zp1" 'f32 (f32 0.0))
+      (ir/s-let "sc0" 'f32 (f32 0.0)) (ir/s-let "nzs0" 'f32 (f32 0.0))
+      (ir/s-let "sc1" 'f32 (f32 0.0)) (ir/s-let "nzs1" 'f32 (f32 0.0))
       (ir/s-let "w00" 'u32 (u32 0)) (ir/s-let "w01" 'u32 (u32 0))
       (ir/s-let "w02" 'u32 (u32 0)) (ir/s-let "w03" 'u32 (u32 0))
       (ir/s-let "w10" 'u32 (u32 0)) (ir/s-let "w11" 'u32 (u32 0))
@@ -228,55 +375,88 @@
       (ir/s-let "d0" 'b32 (ir/e-lit 'b32 0)) (ir/s-let "d1" 'b32 (ir/e-lit 'b32 0))
       (ir/s-let "d2" 'b32 (ir/e-lit 'b32 0)) (ir/s-let "d3" 'b32 (ir/e-lit 'b32 0))))
 
-  ;; Resets an mbarrier from phase 1 back to phase 0 via an instant zero-tx CTA arrival so
-  ;; loop/branch joins preserve exact static phase parity under gpu_verify_sm90a.
+  ;; Resets an mbarrier from phase 1 back to phase 0 via an instant zero-tx CTA arrival (epilogue branch match).
   (def- emit-mbar-reset-p0 ((mb-off i64)) -> (list any)
     (list
       (if-t0 (list (ir/s-mbar-arrive "mb" (u32 mb-off))))
       (ir/s-mbar-try-wait "mb" (u32 mb-off) (u32 1))))
 
-  ;; Builds the 2-stage overlapping TMA + RS-WGMMA K-loop (exact for both odd and even ks1 - ks0).
+  ;; Alternate the two TMA stages over group-aligned [ks0, ks1). Each tile waits for group 0
+  ;; before the next tile's low-half dequantization reuses the operand registers.
   (def- emit-pipelined-kloop ((bm i64) (shape sym) (acc-n i64)) -> (list any)
-    (let ((ks-next (ir/e-binop 'i32 'add (vi "ks") (i32 1)))
-          (ks-next2 (ir/e-binop 'i32 'add (vi "ks") (i32 2))))
+    (let ((ks1 (ir/e-binop 'i32 'add (vi "ks") (i32 1)))
+          (ks2 (ir/e-binop 'i32 'add (vi "ks") (i32 2)))
+          (ks3 (ir/e-binop 'i32 'add (vi "ks") (i32 3)))
+          (ks4 (ir/e-binop 'i32 'add (vi "ks") (i32 4)))
+          (ks5 (ir/e-binop 'i32 'add (vi "ks") (i32 5))))
       (list
         (ir/s-let "ks" 'i32 (vi "ks0"))
-        (ir/s-while (ir/e-binop 'bool 'lt ks-next (vi "ks1"))
-          (cat-ss
-            (list
-              (emit-tma-x-stage bm "ring0" 0 (vi "ks"))
-              (emit-tma-x-stage bm "ring1" 8 ks-next)
-              (emit-load-awq-k64 (vi "ks"))
-              (list (ir/s-mbar-try-wait "mb" (u32 0) (u32 0)))
-              (emit-rs-wgmma-dequant-and-mma shape acc-n "ring0")
-              (emit-load-awq-k64 ks-next)
-              (list (ir/s-mbar-try-wait "mb" (u32 8) (u32 0)))
-              (emit-rs-wgmma-dequant-and-mma shape acc-n "ring1")
-              (list (ir/s-sync))
-              (emit-mbar-reset-p0 0)
-              (emit-mbar-reset-p0 8)
-              ;; Every warp must finish try_wait.parity 1 on both barriers before thread 0 can
-              ;; enqueue the next stage's TMA (phase-wrap safety), so close the iteration with bar.sync.
-              (list (ir/s-sync))
-              (list (ir/s-set "ks" 'i32 ks-next2)))
-            nil)
-          t)
         (ir/s-if (ir/e-binop 'bool 'lt (vi "ks") (vi "ks1"))
           (cat-ss
             (list
               (emit-tma-x-stage bm "ring0" 0 (vi "ks"))
-              (emit-load-awq-k64 (vi "ks"))
+              (emit-tma-x-stage bm "ring1" 8 ks1)
+              (emit-load-awq-step t)
+              (emit-deq-lo)
+              (list
+                (ir/s-while (ir/e-binop 'bool 'lt ks5 (vi "ks1"))
+                  (cat-ss
+                    (list
+                      (list (ir/s-mbar-try-wait "mb" (u32 0) (u32 0)))
+                      (emit-rs-wgmma-tile shape acc-n "ring0" t nil)
+                      (list (ir/s-sync))
+                      (emit-tma-x-stage bm "ring0" 0 ks2)
+                      (emit-deq-lo)
+                      (list (ir/s-mbar-try-wait "mb" (u32 8) (u32 0)))
+                      (emit-rs-wgmma-tile shape acc-n "ring1" t t)
+                      (list (ir/s-sync))
+                      (emit-tma-x-stage bm "ring1" 8 ks3)
+                      (emit-deq-lo)
+                      (list (ir/s-mbar-try-wait "mb" (u32 0) (u32 1)))
+                      (emit-rs-wgmma-tile shape acc-n "ring0" t nil)
+                      (list (ir/s-sync))
+                      (emit-tma-x-stage bm "ring0" 0 ks4)
+                      (emit-deq-lo)
+                      (list (ir/s-mbar-try-wait "mb" (u32 8) (u32 1)))
+                      (emit-rs-wgmma-tile shape acc-n "ring1" t t)
+                      (list (ir/s-sync))
+                      (emit-tma-x-stage bm "ring1" 8 ks5)
+                      (emit-deq-lo)
+                      (list (ir/s-set "ks" 'i32 ks4)))
+                    nil)
+                  t))
+              ;; Drain the 2 in-flight tiles (ks in ring0 p0, ks+1 in ring1 p0); both barriers advance to p1.
               (list (ir/s-mbar-try-wait "mb" (u32 0) (u32 0)))
-              (emit-rs-wgmma-dequant-and-mma shape acc-n "ring0")
-              (list (ir/s-sync))
-              (emit-mbar-reset-p0 0))
+              (emit-rs-wgmma-tile shape acc-n "ring0" t nil)
+              (emit-deq-lo)
+              (list (ir/s-mbar-try-wait "mb" (u32 8) (u32 0)))
+              (emit-rs-wgmma-tile shape acc-n "ring1" nil nil)
+              (list (ir/s-sync) (ir/s-set "ks" 'i32 ks2))
+              ;; Optional final 2-tile group when (ks1 - ks0) is a multiple of 4 (uses p1 -> p0 directly).
+              (list
+                (ir/s-if (ir/e-binop 'bool 'lt (vi "ks") (vi "ks1"))
+                  (cat-ss
+                    (list
+                      (emit-tma-x-stage bm "ring0" 0 (vi "ks"))
+                      (emit-tma-x-stage bm "ring1" 8 ks1)
+                      (emit-load-awq-step t)
+                      (emit-deq-lo)
+                      (list (ir/s-mbar-try-wait "mb" (u32 0) (u32 1)))
+                      (emit-rs-wgmma-tile shape acc-n "ring0" t nil)
+                      (emit-deq-lo)
+                      (list (ir/s-mbar-try-wait "mb" (u32 8) (u32 1)))
+                      (emit-rs-wgmma-tile shape acc-n "ring1" nil nil)
+                      (list (ir/s-sync)))
+                    nil)
+                  (append (emit-mbar-reset-p0 0) (emit-mbar-reset-p0 8))
+                  nil)))
             nil)
           nil nil))))
 
-  ;; Builds prologue coordinate, bounds, and 64-bit stride setup for one Hopper AWQ WGMMA kernel.
+  ;; Builds prologue coordinate, bounds, and running 64-bit stride setup for one Hopper AWQ WGMMA kernel.
   (def- hopper-prologue ((bm i64) (bn i64) (two-wg bool) (acc-n i64)) -> (list any)
     (list
-      (ir/s-sm90a-hints 1 0)
+      (ir/s-sm90a-hints 2 0)
       (ir/s-tma-param "tmap_x")
       (ir/s-reg-array "acc" 'f32 acc-n)
       (ir/s-let "is_t0" 'bool (ir/e-binop 'bool 'eq (ir/e-coord 'tid-x) (i32 0)))
@@ -302,27 +482,35 @@
       (ir/s-let "gn1" 'i32 (ir/e-binop 'i32 'add (vi "gn0") (i32 8)))
       (ir/s-let "c0_ok" 'bool (ir/e-binop 'bool 'lt (vi "gn0") (vi "N")))
       (ir/s-let "c1_ok" 'bool (ir/e-binop 'bool 'lt (vi "gn1") (vi "N")))
+      (ir/s-let "n_i64" 'i64 (to-i64 (vi "N")))
       (ir/s-let "n_u64" 'u64 (to-u64 (vi "N")))
-      (ir/s-let "gn0_u64" 'u64 (to-u64 (vi "gn0")))
-      (ir/s-let "gn1_u64" 'u64 (to-u64 (vi "gn1")))
-      (ir/s-let "p_base" 'u64 (ir/e-binop 'u64 'mul (to-u64 (vi "sk"))
-                                (ir/e-binop 'u64 'mul (to-u64 (vi "M_bucket")) (vd "n_u64"))))
-      (ir/s-let "k_steps" 'i32 (ir/e-binop 'i32 'shr (vi "K") (i32 6)))
-      (ir/s-let "k_ch" 'i32 (ir/e-binop 'i32 'div
-        (ir/e-binop 'i32 'sub (ir/e-binop 'i32 'add (vi "k_steps") (vi "split_k")) (i32 1)) (vi "split_k")))
-      (ir/s-let "ks0" 'i32 (ir/e-binop 'i32 'mul (vi "sk") (vi "k_ch")))
-      (ir/s-let "ks1" 'i32 (ir/e-binop 'i32 'min (ir/e-binop 'i32 'add (vi "ks0") (vi "k_ch")) (vi "k_steps")))))
+      (ir/s-let "p_base" 'i64 (ir/e-binop 'i64 'mul (to-i64 (vi "sk"))
+                                (ir/e-binop 'i64 'mul (to-i64 (vi "M_bucket")) (vl "n_i64"))))
+      (ir/s-let "num_g" 'i32 (ir/e-binop 'i32 'shr (vi "K") (i32 7)))
+      (ir/s-let "ks0" 'i32 (ir/e-binop 'i32 'shl
+        (ir/e-binop 'i32 'div (ir/e-binop 'i32 'mul (vi "sk") (vi "num_g")) (vi "split_k")) (i32 1)))
+      (ir/s-let "ks1" 'i32 (ir/e-binop 'i32 'shl
+        (ir/e-binop 'i32 'div (ir/e-binop 'i32 'mul (ir/e-binop 'i32 'add (vi "sk") (i32 1)) (vi "num_g")) (vi "split_k")) (i32 1)))
+      (ir/s-let "q_half" 'i64 (ir/e-binop 'i64 'shl (vl "n_i64") (i64l 2)))
+      (ir/s-let "q_stride" 'i64 (ir/e-binop 'i64 'shl (vl "n_i64") (i64l 3)))
+      (ir/s-let "q_base" 'i64 (ir/e-binop 'i64 'mul (to-i64 (ir/e-binop 'i32 'shl (vi "ks0") (i32 1))) (vl "n_i64")))
+      (ir/s-let "q_off0" 'i64 (ir/e-binop 'i64 'shl (ir/e-binop 'i64 'add (vl "q_base") (to-i64 (vi "gn0"))) (i64l 2)))
+      (ir/s-let "q_off1" 'i64 (ir/e-binop 'i64 'shl (ir/e-binop 'i64 'add (vl "q_base") (to-i64 (vi "gn1"))) (i64l 2)))
+      (ir/s-let "sz_base" 'u64 (ir/e-binop 'u64 'mul (to-u64 (ir/e-binop 'i32 'shr (vi "ks0") (i32 1))) (vd "n_u64")))
+      (ir/s-let "sz_off0" 'u64 (ir/e-binop 'u64 'add (vd "sz_base") (to-u64 (vi "gn0"))))
+      (ir/s-let "sz_off1" 'u64 (ir/e-binop 'u64 'add (vd "sz_base") (to-u64 (vi "gn1"))))))
 
-  ;; Emits one Hopper sm_90a RS-mode AWQ WGMMA + 2D-TMA kernel.
+  ;; Emits one Hopper sm_90a RS-mode BF16 AWQ WGMMA + 2D-TMA kernel.
   (def- mk-awq-hopper ((name str) (bm i64) (bn i64)) -> ir/GirKernel
     (let* ((two-wg (fx= bn 128))
            (ntid (if two-wg 256 128))
-           (shape (cond ((fx= bm 32) 'm64n32k16) ((fx= bm 64) 'm64n64k16) (t 'm64n128k16)))
+           (shape (cond ((fx= bm 16) 'm64n16k16) ((fx= bm 32) 'm64n32k16) ((fx= bm 64) 'm64n64k16) (t 'm64n128k16)))
            (acc-n (fx/ bm 2))
-           (n-grp (fx/ bm 8))
-           (stg-f16 (fx+ (fx* bm 64) 64)))
+           (stg-bf16 (fx+ (fx* bm 64) 64))
+           (epi-rows (if (fx> bm 16) 16 bm))
+           (epi-f32 (fx* epi-rows bn)))
       (ir/make-girkernel name
-        (list (ir/make-girparam "Y" 'slice-mut 'bf16)
+        (list (ir/make-girparam "Y" 'slice-mut 'u16)
               (ir/make-girparam "partial" 'slice-mut 'f32)
               (ir/make-girparam "qw_marlin" 'slice-ro 'u32)
               (ir/make-girparam "sz_col" 'slice-ro 'u32)
@@ -332,8 +520,9 @@
               (ir/make-girparam "K" 'scalar 'i32)
               (ir/make-girparam "split_k" 'scalar 'i32))
         ntid 1 1
-        (list (ir/make-girsmem "ring0" 'f16 stg-f16)
-              (ir/make-girsmem "ring1" 'f16 stg-f16)
+        (list (ir/make-girsmem "ring0" 'bf16 stg-bf16)
+              (ir/make-girsmem "ring1" 'bf16 stg-bf16)
+              (ir/make-girsmem "sm_epi" 'f32 epi-f32)
               (ir/make-girsmem "mb" 'u64 2))
         nil nil
         (cat-ss
@@ -342,15 +531,16 @@
             (awq-reg-decls)
             (zero-ra "acc" 0 acc-n)
             (emit-pipelined-kloop bm shape acc-n)
-            (emit-epi-stores 0 n-grp bm)
+            (emit-coalesced-epilogue bm bn ntid)
             (list
               (ir/s-sync)
               (if-t0 (list (ir/s-mbar-inval "mb" (u32 0)) (ir/s-mbar-inval "mb" (u32 8))))))
           nil))))
 
-  ;; Returns all 3 Hopper sm_90a RS-mode AWQ WGMMA + TMA GirKernel specifications.
+  ;; Returns all 4 Hopper sm_90a RS-mode AWQ WGMMA + TMA GirKernel specifications.
   (def hopper-kernel-specs () -> (list ir/GirKernel)
     (list
+      (mk-awq-hopper "k_awq_hopper_wgmma_bn64_16" 16 64)
       (mk-awq-hopper "k_awq_hopper_wgmma_bn64_32" 32 64)
       (mk-awq-hopper "k_awq_hopper_wgmma_bn64_64" 64 64)
       (mk-awq-hopper "k_awq_hopper_wgmma_bn128_128" 128 128)))
@@ -360,7 +550,7 @@
     (let ((idx (string-find ptx "\n\n" 0)))
       (if (fx< idx 0) ptx (sub ptx (fx+ idx 2) (len ptx)))))
 
-  ;; Emits and individually verifies all 3 sm_90a kernels into one merged PTX 8.5 module.
+  ;; Emits and individually verifies all 4 sm_90a kernels into one merged PTX 8.5 module.
   (def- emit-loop ((ks (list ir/GirKernel)) (first bool) (acc (list str))) -> (pair sym any)
     (if (null ks)
       (cons 'ok (string-join (reverse acc) "\n\n"))
@@ -370,7 +560,7 @@
           (let ((ptx (cdr r)))
             (emit-loop (cdr ks) nil (cons (if first ptx (strip-sm90-hdr ptx)) acc)))))))
 
-  ;; Emits the complete 3-kernel Hopper sm_90a RS-mode WGMMA+TMA AWQ PTX 8.5 module.
+  ;; Emits the complete 4-kernel Hopper sm_90a RS-mode WGMMA+TMA AWQ PTX 8.5 module.
   (def emit-sm90-serve-module () -> (pair sym any)
     (emit-loop (hopper-kernel-specs) t nil))
 
