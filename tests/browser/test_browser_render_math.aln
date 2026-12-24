@@ -1,0 +1,653 @@
+;;; tests/browser/test_browser_render_math.aln -- Differential checks tying every mirrored Lean-proved kernel of
+;;; lib/browser/render_math.aln to the real exported production AlienBrowser entry points.
+;;; Compile & run:
+;;;   build/alien --lib-dir lib -O2 --strict-types \
+;;;     --file tests/browser/test_browser_render_math.aln --bin /tmp/trm && /tmp/trm --call main
+
+(import browser.render_math :as rm)
+(import browser.paint_fx :as fx)
+(import browser.paint_band :as pb)
+(import browser.web_v15 :as w15)
+(import browser.web_v17 :as w17)
+(import browser.web_v18 :as w18)
+(import browser.render_rich :as rr)
+(import browser.web_paint_v11 :as wp11)
+(import browser.web_style :as ws)
+(import browser.web_grid_table :as gt)
+(import browser.glyph_atlas :as ga)
+(import browser.paint :as pt)
+(import browser.layout :as lay)
+(import browser.limits :as lim)
+(import raster_scan :as rs)
+(import result :as res)
+
+;; Record a passing check or print the failing check name and poison the running tally.
+(def check ((ok bool) (name str) (passed i64)) -> i64 !io
+  (if ok (fx+ passed 1) (progn (print (cat "[FAIL] " name "\n")) -1000000)))
+
+;; Next state of a 48-bit linear congruential generator.
+(def lcg ((s i64)) -> i64 (fxand (fx+ (fx* (fxand s 4294967295) 1103515245) 12345) 281474976710655))
+;; Signed sample in `[-m, m]` from generator state `s` (for `m <= 2^38`).
+(def pick ((s i64) (m i64)) -> i64 (fx- (fxmod (fxshr s 8) (fx+ (fx* 2 m) 1)) m))
+;; Full-width signed sample in `[-m, m]` using two LCG states (covers large positive, negative, and mixed magnitudes up to `2^57`).
+(def pick-wide ((s1 i64) (s2 i64) (m i64)) -> i64
+  (let* ((hi (fxand (fxshr s1 8) 268435455))
+         (lo (fxand (fxshr s2 8) 1073741823))
+         (u (fxor (fxshl hi 30) lo))
+         (mag (fxmod u (fx+ m 1))))
+    (if (fx= (fxand (fxshr s1 36) 1) 1) (fx- 0 mag) mag)))
+
+;; Count mismatches of `q4c` and `q4-end` over `n` wide random Q4 pairs of magnitude up to `m`, tracking sign quadrants in `qmask`.
+(def q4-diff-go ((n i64) (s i64) (m i64) (bad i64) (qmask i64)) -> (pair i64 i64)
+  (if (fx<= n 0) (cons bad qmask)
+    (let* ((s1 (lcg s)) (s2 (lcg s1)) (s3 (lcg s2)) (s4 (lcg s3))
+           (v (pick-wide s1 s2 m)) (d (pick-wide s3 s4 m))
+           (ok (and (fx= (rm/q4c v) (fx/q4c v)) (fx= (rm/q4-end v d) (fx/q4-end v d))))
+           (bit (cond ((and (fx> v 0) (fx> d 0)) 1) ((and (fx> v 0) (fx< d 0)) 2)
+                      ((and (fx< v 0) (fx> d 0)) 4) ((and (fx< v 0) (fx< d 0)) 8) (t 0))))
+      (q4-diff-go (fx- n 1) s4 m (if ok bad (fx+ bad 1)) (fxor qmask bit)))))
+
+;; True when `q4c` and `q4-end` match production over boundary pairs and 3 wide random sweeps hitting all 4 sign quadrants.
+(def q4-parity-ok? () -> bool
+  (let* ((r1 (q4-diff-go 50000 12345 1000 0 0))
+         (r2 (q4-diff-go 50000 777 1073741824 0 0))
+         (r3 (q4-diff-go 50000 99 140737488355328 0 0))
+         (b-ok (and (fx= (rm/q4-end 536870911 1) (fx/q4-end 536870911 1))
+                    (fx= (rm/q4-end -536870912 -1) (fx/q4-end -536870912 -1))
+                    (fx= (rm/q4-end 1000000000000000 -1000000000000000) (fx/q4-end 1000000000000000 -1000000000000000))
+                    (fx= (rm/q4-end 536870911 536870911) (fx/q4-end 536870911 536870911))
+                    (fx= (rm/q4-end -536870912 536870911) (fx/q4-end -536870912 536870911)))))
+    (and b-ok (fx= (car r1) 0) (fx= (car r2) 0) (fx= (car r3) 0)
+         (fx= (cdr r1) 15) (fx= (cdr r2) 15) (fx= (cdr r3) 15))))
+
+;; Count mismatches of `div255-exact` over `[x, hi]` against live `v15-div255-exact`,
+;; plus exhaustive `[0..65025]` oracle checks for rounded division `(x + 127) / 255`,
+;; shift-form equivalence `((x + 128) + ((x + 128) >> 8)) >> 8`, and rounding-error bounds `|255*got - x| <= 127`.
+(def div-diff ((x i64) (hi i64) (bad i64)) -> i64
+  (if (fx> x hi) bad
+    (let* ((got (w15/v15-div255-exact x))
+           (ok0 (fx= (rm/div255-exact x) got))
+           (ok1 (if (and (fx>= x 0) (fx<= x 65025))
+                  (let* ((t0 (fx+ x 128))
+                         (sh (fxshr (fx+ t0 (fxshr t0 8)) 8))
+                         (err (fx- (fx* 255 got) x)))
+                    (and (fx= got (fx/ (fx+ x 127) 255))
+                         (fx= got sh)
+                         (fx>= err -127) (fx<= err 127)))
+                  t)))
+      (div-diff (fx+ x 1) hi (if (and ok0 ok1) bad (fx+ bad 1))))))
+
+;; Exhaustive 16,777,216-triple Pure-Alien oracle over all `(s, d, a) in [0..255]^3` against live `v15-blend-channel`:
+;; checks parity with `rm/blend-chan`, exact rounded blending `(s*a + d*(255 - a) + 127) / 255`,
+;; containment between `min(s, d)` and `max(s, d)`, and both `a=0 -> d` and `a=255 -> s` endpoints.
+(def blend-channel-all-go ((s i64) (d i64) (a i64) (checked i64) (bad i64)) -> (pair i64 i64)
+  (cond ((fx> s 255) (cons checked bad))
+        ((fx> d 255) (blend-channel-all-go (fx+ s 1) 0 0 checked bad))
+        ((fx> a 255) (blend-channel-all-go s (fx+ d 1) 0 checked bad))
+        (t (let* ((got (w15/v15-blend-channel s d a))
+                  (exp (fx/ (fx+ (fx+ (fx* s a) (fx* d (fx- 255 a))) 127) 255))
+                  (lo (if (fx< s d) s d))
+                  (hi (if (fx> s d) s d))
+                  (ok (and (fx= got exp)
+                           (fx= got (rm/blend-chan s d a))
+                           (fx>= got lo) (fx<= got hi)
+                           (or (not (fx= a 0)) (fx= got d))
+                           (or (not (fx= a 255)) (fx= got s)))))
+             (blend-channel-all-go s d (fx+ a 1) (fx+ checked 1) (if ok bad (fx+ bad 1)))))))
+
+;; True iff all 16,777,216/16,777,216 byte triples pass the exhaustive `v15-blend-channel` oracle.
+(def blend-channel-exhaustive-ok? () -> bool
+  (let ((r (blend-channel-all-go 0 0 0 0 0)))
+    (and (fx= (car r) 16777216) (fx= (cdr r) 0))))
+
+;; Exhaustive 65,536/65,536 byte-pair oracle over all `(a, b) in [0..255] x [0..255]` against live `v15-eff-opacity`:
+;; checks exact rounded division `(a * b + 127) / 255`, `div255-exact`, range `[0, 255]`, `<= a`, `<= b`, and `0`/`255` endpoints.
+(def eff-opacity-all-go ((a i64) (b i64) (checked i64) (bad i64)) -> (pair i64 i64)
+  (cond ((fx> a 255) (cons checked bad))
+        ((fx> b 255) (eff-opacity-all-go (fx+ a 1) 0 checked bad))
+        (t (let* ((got (w15/v15-eff-opacity a b))
+                  (exp (fx/ (fx+ (fx* a b) 127) 255))
+                  (ok (and (fx= got exp)
+                           (fx= got (rm/div255-exact (fx* a b)))
+                           (fx>= got 0) (fx<= got 255) (fx<= got a) (fx<= got b)
+                           (or (not (fx= b 0)) (fx= got 0))
+                           (or (not (fx= b 255)) (fx= got a))
+                           (or (not (fx= a 0)) (fx= got 0))
+                           (or (not (fx= a 255)) (fx= got b)))))
+             (eff-opacity-all-go a (fx+ b 1) (fx+ checked 1) (if ok bad (fx+ bad 1)))))))
+
+;; True iff all 65,536/65,536 byte pairs pass the exhaustive `v15-eff-opacity` oracle.
+(def eff-opacity-exhaustive-ok? () -> bool
+  (let ((r (eff-opacity-all-go 0 0 0 0)))
+    (and (fx= (car r) 65536) (fx= (cdr r) 0))))
+
+;; Out-of-byte-range fixnum witnesses for `_cu/clampi` in `v15-blend-channel`, `v15-div255-exact`, and `v15-eff-opacity`
+;; (kills `(fx> v hi)` -> `(fx> (fxshr (fxshl v 16) 16) hi)` at `lib/common_util.aln:69`!).
+(def blend-wide-ok? () -> bool
+  (and (fx= (w15/v15-blend-channel 35184372088832 0 255) 255)
+       (fx= (w15/v15-blend-channel 35184372088832 0 255) (rm/blend-chan 35184372088832 0 255))
+       (fx= (w15/v15-blend-channel 0 35184372088832 0) 255)
+       (fx= (w15/v15-blend-channel 0 35184372088832 0) (rm/blend-chan 0 35184372088832 0))
+       (fx= (w15/v15-blend-channel 100 50 35184372088832) 100)
+       (fx= (w15/v15-blend-channel 100 50 35184372088832) (rm/blend-chan 100 50 35184372088832))
+       (fx= (w15/v15-blend-channel -35184372088832 100 255) 0)
+       (fx= (w15/v15-blend-channel -35184372088832 100 255) (rm/blend-chan -35184372088832 100 255))
+       (fx= (w15/v15-blend-channel -1 300 128) (rm/blend-chan -1 300 128))
+       (fx= (w15/v15-blend-channel 1152921504606846975 -1152921504606846976 255) 255)
+       (fx= (w15/v15-div255-exact 35184372088832) 255)
+       (fx= (w15/v15-div255-exact 35184372088832) (rm/div255-exact 35184372088832))
+       (fx= (w15/v15-div255-exact -35184372088832) 0)
+       (fx= (w15/v15-div255-exact -35184372088832) (rm/div255-exact -35184372088832))
+       (fx= (w15/v15-eff-opacity 35184372088832 255) 255)
+       (fx= (w15/v15-eff-opacity -35184372088832 255) 0)))
+
+;; Style with a box and the given `box-sizing`, `min-width` and `max-width` fields.
+(def mk-style ((bb i64) (mnw i64) (mnp i64) (mxw i64) (mxp i64)) -> ws/Sty
+  (let ((st (ws/make-sty (map) t (map) "" "" 0 (map) (map) 0 0 16 20 1 0 0 0 255 "")))
+    (ws/sp (ws/sp (ws/sp (ws/sp (ws/sp st "bbox" bb) "minw" mnw) "minwp" mnp) "maxw" mxw) "maxwp" mxp)))
+
+;; Count mismatches of `clamp-content` against production `clamp-content-w` over `n` random styles.
+(def clamp-diff ((n i64) (s i64) (bad i64)) -> i64
+  (if (fx<= n 0) bad
+    (let* ((s1 (lcg s)) (s2 (lcg s1)) (s3 (lcg s2)) (s4 (lcg s3)) (s5 (lcg s4)) (s6 (lcg s5))
+           (bb (fxand (fxshr s1 9) 1)) (padh (fxand (fxshr s1 12) 63)) (w (fxand (fxshr s1 20) 1023))
+           (mnw (pick s2 600)) (mxw (pick s3 600)) (mnp (pick s4 120)) (mxp (pick s5 120)) (cap (fxand (fxshr s6 8) 2047))
+           (st (mk-style bb mnw mnp mxw mxp))
+           (ok (fx= (rm/clamp-content (fx= bb 1) padh cap mnw mnp mxw mxp w) (gt/clamp-content-w st cap padh w))))
+      (clamp-diff (fx- n 1) s6 (if ok bad (fx+ bad 1))))))
+
+;; Count mismatches of `add-box` against production `web_grid_table/resolve-block-h` over `n` random styles.
+(def add-box-diff ((n i64) (s i64) (bad i64)) -> i64
+  (if (fx<= n 0) bad
+    (let* ((s1 (lcg s)) (s2 (lcg s1))
+           (bb (fxand (fxshr s1 9) 1)) (h (fxand (fxshr s1 12) 1023)) (padv (fxand (fxshr s2 12) 127))
+           (st0 (ws/make-sty (map) t (map) "" "" 0 (map) (map) 0 0 16 20 1 0 0 0 255 ""))
+           (st (ws/sp (ws/sp (ws/sp (ws/sp st0 "bbox" bb) "h" h) "minh" -1) "maxh" -1))
+           (ok (fx= (rm/add-box (fx= bb 1) h padv) (gt/resolve-block-h st 0 0 padv 0 -1))))
+      (add-box-diff (fx- n 1) s2 (if ok bad (fx+ bad 1))))))
+
+;; Boundary witnesses for `add-box` / `resolve-block-h` above 4095 (kills local `(def- max2 ... (fxand ... 4095))` at `web_grid_table.aln:227`!).
+(def add-box-boundary-ok? () -> bool
+  (let* ((st0 (ws/make-sty (map) t (map) "" "" 0 (map) (map) 0 0 16 20 1 0 0 0 255 ""))
+         (st-bb64 (ws/sp (ws/sp (ws/sp (ws/sp st0 "bbox" 1) "h" 64) "minh" -1) "maxh" -1))
+         (st-bb4096 (ws/sp (ws/sp (ws/sp (ws/sp st0 "bbox" 1) "h" 4096) "minh" -1) "maxh" -1))
+         (st-bb5000 (ws/sp (ws/sp (ws/sp (ws/sp st0 "bbox" 1) "h" 5000) "minh" -1) "maxh" -1))
+         (st-cb64 (ws/sp (ws/sp (ws/sp (ws/sp st0 "bbox" 0) "h" 64) "minh" -1) "maxh" -1)))
+    (and (fx= (gt/resolve-block-h st-bb64 0 0 4096 0 -1) 4096)
+         (fx= (rm/add-box t 64 4096) 4096)
+         (fx= (gt/resolve-block-h st-bb4096 0 0 64 0 -1) 4096)
+         (fx= (rm/add-box t 4096 64) 4096)
+         (fx= (gt/resolve-block-h st-bb5000 0 0 64 0 -1) 5000)
+         (fx= (rm/add-box t 5000 64) 5000)
+         (fx= (gt/resolve-block-h st-cb64 0 0 4096 0 -1) 4160)
+         (fx= (rm/add-box nil 64 4096) 4160))))
+
+;; Production CSS length evaluation of `s` in a 1280x720 viewport.
+(def css-px ((s str)) -> i64 (w17/v17-eval-css-len-px s 1280 720 1280 16 16 nil -65536 65536))
+
+;; Reference scan of a CSS decimal literal via `render_math` scanner and `pn17-pack`/`pn17-*` kernels.
+(def scan-ref-go ((s str) (i i64) (n i64) (iv i64) (fv i64) (sc i64) (ovf bool) (neg bool)) -> i64
+  (if (fx>= i n) (rm/pn17-pack iv fv neg ovf i)
+    (let ((b (byte s i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (let ((d (fx- b 48)))
+           (if (fx< sc 0)
+             (scan-ref-go s (fx+ i 1) n (rm/num-iv-next iv d ovf) 0 -1 (rm/num-ovf-next iv d ovf) neg)
+             (scan-ref-go s (fx+ i 1) n iv (rm/num-fv-next fv d sc) (rm/num-sc-next sc) ovf neg))))
+        ((and (fx< sc 0) (fx= b 46)) (scan-ref-go s (fx+ i 1) n iv 0 1000 ovf neg))
+        (t (rm/pn17-pack iv fv neg ovf i))))))
+
+;; Compute expected Q16 pixel value for a decimal `px` literal using `scan-ref-go` and `pe-pack`/`pe-*` kernels.
+(def ref-px-q16 ((lit str)) -> i64
+  (let* ((n (len lit)) (neg (and (fx> n 0) (fx= (byte lit 0) 45))) (i0 (if neg 1 0))
+         (pn (scan-ref-go lit i0 n 0 0 -1 nil neg))
+         (iv (rm/pn17-iv pn)) (fv (rm/pn17-fv pn))
+         (mag (fx+ (fx* iv 65536) (fx/ (fx* fv 65536) 10000)))
+         (q16 (if (fx= (rm/pn17-neg pn) 1) (fx- 0 mag) mag)))
+    (rm/pe-q16 (rm/pe-pack q16 1 0 (rm/pn17-pos pn)))))
+
+;; Build a string of `k` ASCII space bytes.
+(def mk-spaces ((k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (mk-spaces (fx- k 1) (strbuf-push-byte! sb 32))))
+
+;; Build `"calc(1px + 1px + ...)"` containing exactly `k` addition operations (`k + 1` terms).
+(def mk-add-calc ((k i64) (acc str)) -> str
+  (if (fx<= k 0) (cat acc ")") (mk-add-calc (fx- k 1) (cat acc " + 1px"))))
+
+;; True when `v17-eval-css-math` matches `(ok q16 dim)` on `expr` with `ref-px`.
+(def math-eq? ((expr str) (ref-px i64) (exp-ok bool) (exp-q16 i64) (exp-dim i64)) -> bool
+  (let ((mv (w17/v17-eval-css-math expr 1280 720 ref-px 16 16)))
+    (if (not exp-ok) (not (w17/cssmathval-ok mv))
+      (and (w17/cssmathval-ok mv) (fx= (w17/cssmathval-q16 mv) exp-q16) (fx= (w17/cssmathval-dim mv) exp-dim)))))
+
+;; Differential parity for `browser.web_v17` (`pk-pn`, `pk-pe`, `pe-*`, `scan-num-go`, ops/pos masks, and `10^8` overflow).
+(def web-v17-parity-ok? () -> bool
+  (let* ((c32 (mk-add-calc 32 "calc(1px"))
+         (c33 (mk-add-calc 33 "calc(1px"))
+         (c8 (mk-add-calc 8 "calc(1px"))
+         (c512 (cat "calc(" (mk-spaces 503 (strbuf-new 503)) "1px)")))
+    (and
+      ;; Ordinary unsaturated values & high fractions (kills `fxshl iv 28 -> 27`, weight `1000 -> 10000`, and `16383 -> 8191`!)
+      (math-eq? "2px" 1280 t (ref-px-q16 "2px") 1)
+      (math-eq? "12.345px" 1280 t (ref-px-q16 "12.345px") 1)
+      (math-eq? "-2px" 1280 t (ref-px-q16 "-2px") 1)
+      (math-eq? "-12.345px" 1280 t (ref-px-q16 "-12.345px") 1)
+      (math-eq? "0.5px" 1280 t (ref-px-q16 "0.5px") 1)
+      (math-eq? "0.9px" 1280 t 58982 1)
+      (math-eq? "0.9px" 1280 t (ref-px-q16 "0.9px") 1)
+      (math-eq? "0.9999px" 1280 t (ref-px-q16 "0.9999px") 1)
+      (math-eq? "-0.9px" 1280 t -58982 1)
+      (math-eq? "-0.9px" 1280 t (ref-px-q16 "-0.9px") 1)
+      (math-eq? "0.0001px" 1280 t (ref-px-q16 "0.0001px") 1)
+      (math-eq? "0.12349px" 1280 t (ref-px-q16 "0.12349px") 1)
+      (math-eq? "524288px" 1280 t 34359738368 1)
+      (math-eq? "-524288px" 1280 t -34359738368 1)
+      (math-eq? "524289px" 1280 nil 0 0)
+      ;; 512-byte expression boundary (kills `pe-pos` mask `1023 -> 511` at `web_v17.aln:37`!)
+      (fx= (len c512) 512)
+      (math-eq? c512 1280 t 65536 1)
+      (fx= (css-px c512) 1)
+      ;; Dimensions and arithmetic
+      (math-eq? "calc(2px + 3px)" 1280 t 327680 1)
+      (math-eq? "calc(2 + 3)" 1280 t 327680 0)
+      (math-eq? "calc(-10px + 3.25px)" 1280 t -442368 1)
+      (math-eq? "calc(10px * 2.5)" 1280 t 1638400 1)
+      (math-eq? "calc(10px / 2)" 1280 t 327680 1)
+      (math-eq? "calc(10px + 2)" 1280 nil 0 0)
+      (math-eq? "calc(10px / 2px)" 1280 nil 0 0)
+      (math-eq? "calc(10px / 0)" 1280 nil 0 0)
+      ;; Ops counter boundary (32 passes, 33 fails; kills `pe-ops` mask `63 -> 7`)
+      (math-eq? c8 1280 t (fx* 9 65536) 1)
+      (math-eq? c32 1280 t (fx* 33 65536) 1)
+      (math-eq? c33 1280 nil 0 0)
+      ;; `10^8` / `10^9` scanner overflow threshold and plain-length saturation (kills `10^8 -> 10^9` at `web_v17.aln:48`!)
+      (math-eq? "50000000%" 1 t (fx* 500000 65536) 1)
+      (math-eq? "52428800%" 1 t (fx* 524288 65536) 1)
+      (math-eq? "1000000000%" 1 nil 0 0)
+      (math-eq? "1000000001%" 1 nil 0 0)
+      (math-eq? "calc(100000010px / 10000)" 1280 nil 0 0)
+      (math-eq? "calc(100000000px / 10000)" 1280 nil 0 0)
+      (math-eq? "calc(1000000001px / 100000)" 1280 nil 0 0)
+      (not (rm/num-ovf-next 10000001 0 nil))
+      (fx= (rm/num-iv-next 10000001 0 nil) 100000010)
+      (not (rm/num-ovf-next 100000000 0 nil))
+      (fx= (rm/num-iv-next 100000000 0 nil) 1000000000)
+      (rm/num-ovf-next 100000000 1 nil)
+      (fx= (rm/num-iv-next 100000000 1 nil) 1000000000)
+      (rm/num-ovf-next 100000001 0 nil)
+      (fx= (css-px "536870911px") 65536)
+      (fx= (css-px "536870912px") 65536)
+      (fx= (css-px "1000000000px") 65536)
+      (fx= (css-px "1000000001px") 65536)
+      (fx= (css-px "-1000000001px") -65536)
+      (fx= (css-px "5000000000px") 65536)
+      (fx= (css-px "-5000000000px") -65536))))
+
+;; True when every byte of `buf[i, n)` outside the admitted 24-byte glyph cells is zero.
+(def outside-clean? ((buf &u8-vec) (i i64) (n i64) (w i64) (x i64) (y i64) (cnt i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((px (fx/ i 4)) (py (fx/ px w)) (dx (fx- (fxmod px w) x))
+           (in (and (fx>= py y) (fx< py (fx+ y 10)) (fx>= dx 0) (fx< dx (fx- (fx* cnt 8) 2)) (fx< (fxmod dx 8) 6))))
+      (if (or in (fx= (u8-vec-ref buf i) 0)) (outside-clean? buf (fx+ i 1) n w x y cnt) nil))))
+
+;; True when every byte of `buf[i, n)` is zero.
+(def all-zero? ((buf &u8-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((fx= (u8-vec-ref buf i) 0) (all-zero? buf (fx+ i 1) n)) (t nil)))
+
+;; Count positions where the production sc=2 blitter disagrees with the verdict of `pat-range-base`.
+(def text-diff ((x i64) (y i64) (w i64) (h i64) (pat (vec str)) (lut i64-vec) (bad i64)) -> i64
+  (cond ((fx> y h) bad)
+        ((fx> x w) (text-diff -1 (fx+ y 1) w h pat lut bad))
+        (t (let* ((n (fx* (fx* w h) 4)) (base (rm/pat-range-base n w (len pat) 8 2 0 2 x y))
+                  (buf (ga/draw-text-pat8-sc2-range! (u8-vec-make n 0) w lut pat "A8" 0 2 x y))
+                  (ok (if (fx< base 0) (all-zero? buf 0 n)
+                        (and (fx= base (rm/px-off x y w)) (not (all-zero? buf 0 n)) (outside-clean? buf 0 n w x y 2)))))
+             (text-diff (fx+ x 1) y w h pat lut (if ok bad (fx+ bad 1)))))))
+
+;; Copy prefix of length `k` from valid 8-entry pattern vector `pat`.
+(def take-pat-go ((pat (vec str)) (i i64) (k i64) (acc (list str))) -> (vec str)
+  (if (fx>= i k) (lim/lim-rev->vec acc) (take-pat-go pat (fx+ i 1) k (cons (vec-ref pat i) acc))))
+
+;; Verify undersized pattern vectors of lengths `k..7` are all rejected (kills `(min-p i64) (tlen i64)` swap at `glyph_atlas.aln:156`!).
+(def short-pat-loop? ((pat (vec str)) (lut i64-vec) (n i64) (k i64)) -> bool
+  (if (fx>= k 8) t
+    (let* ((sp (take-pat-go pat 0 k nil))
+           (b1 (rm/pat-range-base n 24 (len sp) 8 2 0 2 0 0))
+           (buf1 (ga/draw-text-pat8-sc2-range! (u8-vec-make n 0) 24 lut sp "!!" 0 2 0 0))
+           (b2 (rm/pat-range-base n 24 (len sp) 8 1 0 1 0 0))
+           (buf2 (ga/draw-text-pat8-sc2-range! (u8-vec-make n 0) 24 lut sp "!" 0 1 0 0)))
+      (if (and (fx= b1 -1) (all-zero? buf1 0 n) (fx= b2 -1) (all-zero? buf2 0 n))
+        (short-pat-loop? pat lut n (fx+ k 1))
+        nil))))
+
+;; True when the production sc=2 blitter matches `pat-range-base` across all `(x, y)` AND rejects undersized patterns (len 1..7) and `i1 > tlen`.
+(def text-blit-parity-ok? () -> bool
+  (let* ((pat (ga/make-text-pat8-sc2 4294967295 255))
+         (lut (ga/make-glyph3x5-lut))
+         (n (fx* (fx* 24 14) 4))
+         (oob-base (rm/pat-range-base n 24 (len pat) 8 2 0 3 0 0))
+         (oob-buf (ga/draw-text-pat8-sc2-range! (u8-vec-make n 0) 24 lut pat "A8" 0 3 0 0)))
+    (and (fx= (text-diff -1 -1 24 14 pat lut 0) 0)
+         (short-pat-loop? pat lut n 1)
+         (fx= oob-base -1)
+         (all-zero? oob-buf 0 n))))
+
+;; True when `buf[i, n)` has solid RGBA `(r, g, b, 255)` strictly inside `[cx0, cx1) x [ay0, ay1)` and 0 everywhere else.
+(def band-rect-exact? ((buf &u8-vec) (i i64) (n i64) (w i64) (cx0 i64) (cx1 i64) (ay0 i64) (ay1 i64)
+                       (r i64) (g i64) (b i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((px (fx/ i 4)) (py (fx/ px w)) (x (fxmod px w)) (ch (fxand i 3))
+           (in (and (fx>= py ay0) (fx< py ay1) (fx>= x cx0) (fx< x cx1)))
+           (want (if in (cond ((fx= ch 0) r) ((fx= ch 1) g) ((fx= ch 2) b) (t 255)) 0)))
+      (if (fx= (u8-vec-ref buf i) want)
+        (band-rect-exact? buf (fx+ i 1) n w cx0 cx1 ay0 ay1 r g b)
+        nil))))
+
+;; Check one `blit-band-template!` case against `band-lo`, `band-hi`, and `band-guard?`.
+(def band-case-ok? ((blen i64) (w i64) (tw i64) (cx0 i64) (cx1 i64) (cy0 i64) (cy1 i64)
+                    (y0 i64) (y1 i64) (body1 str)) -> bool
+  (let* ((ay0 (rm/band-lo y0 cy0)) (ay1 (rm/band-hi y1 cy1))
+         (admit (rm/band-guard? blen w tw cx0 cx1 ay0 ay1 (len body1)))
+         (tpl (pb/make-bandtemplate cx0 cx1 tw 0 287454207 287454207 nil 0 nil (vec) body1 "" (u8-vec-make 0 0) (u8-vec-make 0 0)))
+         (buf (pb/blit-band-template! (u8-vec-make blen 0) w cy0 cy1 y0 y1 tpl)))
+    (if (not admit)
+      (all-zero? buf 0 blen)
+      (band-rect-exact? buf 0 blen w cx0 cx1 ay0 ay1 17 34 51))))
+
+;; Differential parity for `browser.paint_band/blit-band-template!` against `band-lo`, `band-hi`, and `band-guard?`.
+(def paint-band-parity-ok? () -> bool
+  (let* ((sp1 (pb/make-solid-span 1 287454207))
+         (sp2 (pb/make-solid-span 2 287454207))
+         (sp4 (pb/make-solid-span 4 287454207))
+         (sp6 (pb/make-solid-span 6 287454207))
+         ;; Large ay1 (> 65536) branch: w = 1, ay1 = 65537 -> exact fit 262148 vs short 262144
+         (big-ok (band-case-ok? 262148 1 1 0 1 65535 65537 65535 65537 sp1))
+         (big-short (band-case-ok? 262144 1 1 0 1 65535 65537 65535 65537 sp1))
+         ;; Width-boundary (> 65536) row-bytes check: w = 65538, cx0 = 0, cx1 = 65537 (kills `(fxshl (fxand cw 65535) 2)` at `paint_band.aln:333`!)
+         (wide-bad (band-case-ok? 262152 65538 65538 0 65537 0 1 0 1 sp1))
+         (wide-ok (band-case-ok? 262152 65538 65538 0 65537 0 1 0 1 (pb/make-solid-span 65537 287454207)))
+         ;; Nonempty rounded-cap template (`w=8, r=2`): clipped top/bottom cap (`y0=0, cy0=1`) AND negative `y0=-1, cy0=0`
+         ;; (kills `ay0 -> y0` destination-offset mutant at `paint_band.aln:362`!).
+         (cap-tpl (pb/build-band-template 8 0 8 2 287454207 287454207 nil 0 (list (pb/make-bandspan 0 8))))
+         (cap-clip-buf (pb/blit-band-template! (u8-vec-make 192 0) 8 1 5 0 6 cap-tpl))
+         (cap-neg-buf (pb/blit-band-template! (u8-vec-make 160 0) 8 0 4 -1 5 cap-tpl))
+         (cap-clip-ok (and (fx= (len (pb/bandtemplate-caps cap-tpl)) 2)
+                           (fx= (u8-vec-ref cap-clip-buf 0) 0)
+                           (fx= (u8-vec-ref cap-clip-buf 32) 17)
+                           (fx= (u8-vec-ref cap-clip-buf 160) 0)
+                           (band-rect-exact? cap-clip-buf 0 192 8 0 8 1 5 17 34 51)))
+         (cap-neg-ok (and (fx= (u8-vec-ref cap-neg-buf 0) 17)
+                          (fx= (u8-vec-ref cap-neg-buf 128) 0)
+                          (band-rect-exact? cap-neg-buf 0 160 8 0 8 0 4 17 34 51))))
+    (and
+      ;; Edge widths: cw = 1, cw = 2, sub-slice, full width
+      (band-case-ok? 96 6 6 0 1 0 4 0 4 sp1)
+      (band-case-ok? 96 6 6 5 6 0 4 1 3 sp1)
+      (band-case-ok? 96 6 6 2 4 0 4 1 4 sp2)
+      (band-case-ok? 96 6 6 0 6 0 4 0 4 sp6)
+      ;; Negative-row clamps (`band-lo` clamps to 0; negative/empty `band-hi` rejects)
+      (band-case-ok? 96 6 6 1 5 -2 3 -5 4 sp4)
+      (band-case-ok? 96 6 6 1 5 1 3 -5 4 sp4)
+      (band-case-ok? 96 6 6 1 5 -2 3 -5 0 sp4)
+      (band-case-ok? 96 6 6 1 5 0 -1 2 5 sp4)
+      ;; Exact buffer capacity boundary (96 admitted, 92 rejected) and partial-width/row guards (kills `:338`, `:340`, `:341`, `:342`!)
+      (band-case-ok? 92 6 6 0 6 0 4 0 4 sp6)
+      (band-case-ok? 92 6 6 0 4 0 4 0 4 sp4)
+      (band-case-ok? 92 6 6 0 5 0 4 0 4 (pb/make-solid-span 5 287454207))
+      (band-case-ok? 16 6 6 0 2 0 1 0 1 sp2)
+      ;; Guard rejections: `cx1 > w`, `cx0 < 0` (at y=0 and y=1), `cx1 <= cx0`, `w <= 0`, `w != tw`, bad body1 len (full & partial width)
+      (band-case-ok? 128 4 4 1 5 0 4 0 4 sp4)
+      (band-case-ok? 128 4 4 -1 3 0 4 0 4 sp4)
+      (band-case-ok? 128 4 4 -1 3 1 4 1 4 sp4)
+      (band-case-ok? 128 4 4 3 3 0 4 0 4 "")
+      (band-case-ok? 128 0 0 0 1 0 4 0 4 sp1)
+      (band-case-ok? 128 4 6 0 4 0 4 0 4 sp4)
+      (band-case-ok? 128 4 4 0 4 0 4 0 4 sp2)
+      (band-case-ok? 128 4 4 1 3 0 4 0 4 sp4)
+      (band-case-ok? 128 4 4 1 4 0 4 0 4 sp2)
+      (band-case-ok? 524292 2 2 0 1 65535 65537 65535 65537 sp1)
+      big-ok big-short wide-bad wide-ok cap-clip-ok cap-neg-ok
+      (band-rect-exact? (pb/blit-band-template! (u8-vec-make 192 0) 8 0 1 0 6 cap-tpl) 0 192 8 0 8 0 1 17 34 51))))
+
+;; Fill a `w x 1` RGBA buffer with deterministic non-zero destination channels for blend testing.
+(def fill-dst-row! ((buf !u8-vec) (x i64) (w i64)) -> !u8-vec
+  (if (fx>= x w) buf
+    (let* ((off (fxshl x 2))
+           (r (fxand x 255)) (g (fxand (fx- 255 x) 255)) (b (fxand (fx* x 7) 255))
+           (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl 255 24))))))
+      (fill-dst-row! (u8-vec-set-u32 buf off px) (fx+ x 1) w))))
+
+;; Verify 256-pixel `web_v18` horizontal gradient matches `grad-frac`, `lerp-q16`, and `div255-exact` bit-for-bit.
+(def v18-row-ok? ((buf &u8-vec) (dst &u8-vec) (x i64) (p0 i64) (p1 i64)
+                  (r0 i64) (g0 i64) (b0 i64) (a0 i64) (r1 i64) (g1 i64) (b1 i64) (a1 i64) (eff-op i64)) -> bool
+  (if (fx>= x 256) t
+    (let* ((tq (fxshl x 8))
+           (sr (cond ((fx<= tq p0) r0) ((fx>= tq p1) r1) (t (rm/lerp-q16 r0 r1 (rm/grad-frac tq p0 p1)))))
+           (sg (cond ((fx<= tq p0) g0) ((fx>= tq p1) g1) (t (rm/lerp-q16 g0 g1 (rm/grad-frac tq p0 p1)))))
+           (sb (cond ((fx<= tq p0) b0) ((fx>= tq p1) b1) (t (rm/lerp-q16 b0 b1 (rm/grad-frac tq p0 p1)))))
+           (sa0 (cond ((fx<= tq p0) a0) ((fx>= tq p1) a1) (t (rm/lerp-q16 a0 a1 (rm/grad-frac tq p0 p1)))))
+           (sa (rm/div255-exact (fx* sa0 eff-op)))
+           (off (fxshl x 2))
+           (er (rm/blend-chan sr (u8-vec-ref dst off) sa))
+           (eg (rm/blend-chan sg (u8-vec-ref dst (fx+ off 1)) sa))
+           (eb (rm/blend-chan sb (u8-vec-ref dst (fx+ off 2)) sa)))
+      (if (and (fx= (u8-vec-ref buf off) er)
+               (fx= (u8-vec-ref buf (fx+ off 1)) eg)
+               (fx= (u8-vec-ref buf (fx+ off 2)) eb))
+        (v18-row-ok? buf dst (fx+ x 1) p0 p1 r0 g0 b0 a0 r1 g1 b1 a1 eff-op)
+        nil))))
+
+;; Pack `(r g b a)` into big-endian `0xRRGGBBAA`.
+(def pk-rgba ((r i64) (g i64) (b i64) (a i64)) -> i64
+  (fxor (fxshl r 24) (fxor (fxshl g 16) (fxor (fxshl b 8) a))))
+
+;; Differential parity for `browser.web_v18` (`grad-frac`, zero-span guard, `lerp-q16`, and `div255-fast` bias).
+(def web-v18-parity-ok? () -> bool
+  (let* ((c0 (pk-rgba 10 40 200 200)) (c1 (pk-rgba 250 120 20 255))
+         (g1 (w18/make-gradv18 1 90 (list (w18/make-gradstopv18 16384 c0) (w18/make-gradstopv18 49152 c1))))
+         (dst-ref (fill-dst-row! (u8-vec-make 1024 0) 0 256))
+         (b-op (w18/v18-paint-gradient-box-clip! (fill-dst-row! (u8-vec-make 1024 0) 0 256) 256 1 0 0 256 1 g1 255 0 0 256 1))
+         (b-a1 (w18/v18-paint-gradient-box-clip! (fill-dst-row! (u8-vec-make 1024 0) 0 256) 256 1 0 0 256 1 g1 127 0 0 256 1))
+         (b-a2 (w18/v18-paint-gradient-box-clip! (fill-dst-row! (u8-vec-make 1024 0) 0 256) 256 1 0 0 256 1 g1 63 0 0 256 1))
+         ;; Zero-span (collapsed) and reversed stops: guard selects far stop `c1` with zero divide-by-zero
+         (gz (w18/make-gradv18 1 90 (list (w18/make-gradstopv18 32768 (pk-rgba 10 20 30 255))
+                                          (w18/make-gradstopv18 32768 (pk-rgba 200 180 160 255)))))
+         (gr (w18/make-gradv18 1 90 (list (w18/make-gradstopv18 40000 (pk-rgba 10 20 30 255))
+                                          (w18/make-gradstopv18 20000 (pk-rgba 200 180 160 255)))))
+         (bz (w18/v18-paint-gradient-box-clip! (u8-vec-make 1024 0) 256 1 0 0 256 1 gz 255 0 0 256 1))
+         (br (w18/v18-paint-gradient-box-clip! (u8-vec-make 1024 0) 256 1 0 0 256 1 gr 255 0 0 256 1)))
+    (and (v18-row-ok? b-op dst-ref 0 16384 49152 10 40 200 200 250 120 20 255 255)
+         (v18-row-ok? b-a1 dst-ref 0 16384 49152 10 40 200 200 250 120 20 255 127)
+         (v18-row-ok? b-a2 dst-ref 0 16384 49152 10 40 200 200 250 120 20 255 63)
+         ;; At x = 128 (tq = 32768): zero-span selects c0 (`<= p0`), at x = 129 (tq = 33024 > p0) selects c1 (200,180,160)
+         (fx= (u8-vec-ref bz (fxshl 128 2)) 10)
+         (fx= (u8-vec-ref bz (fxshl 129 2)) 200)
+         (fx= (u8-vec-ref bz (fx+ (fxshl 129 2) 1)) 180)
+         (fx= (u8-vec-ref bz (fx+ (fxshl 129 2) 2)) 160)
+         (fx= (u8-vec-ref br (fxshl 200 2)) 200)
+         (fx= (rm/grad-frac 33024 32768 32768) 65536)
+         (fx= (rm/grad-frac 33024 40000 20000) 65536))))
+
+;; Verify Canvas2D `C2LinearGrad` pixels match `rm/lerp-chan` along rows (vertical) or cols (horizontal).
+(def rr-grad-ok? ((buf &u8-vec) (w i64) (i i64) (n i64) (horiz bool)
+                  (r0 i64) (g0 i64) (b0 i64) (r1 i64) (g1 i64) (b1 i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((den (if (fx> n 1) (fx- n 1) 1))
+           (off (if horiz (fxshl i 2) (fxshl (fx* i w) 2)))
+           (er (rm/lerp-chan r0 r1 i den))
+           (eg (rm/lerp-chan g0 g1 i den))
+           (eb (rm/lerp-chan b0 b1 i den)))
+      (if (and (fx= (u8-vec-ref buf off) er)
+               (fx= (u8-vec-ref buf (fx+ off 1)) eg)
+               (fx= (u8-vec-ref buf (fx+ off 2)) eb))
+        (rr-grad-ok? buf w (fx+ i 1) n horiz r0 g0 b0 r1 g1 b1)
+        nil))))
+
+;; Verify a `canvas2d-render-to-bitmap` result succeeded and matches `rm/lerp-chan` along rows or columns.
+(def rr-res-ok? ((r (res/Result pt/BitmapAsset str)) (w i64) (n i64) (horiz bool)
+                 (r0 i64) (g0 i64) (b0 i64) (r1 i64) (g1 i64) (b1 i64)) -> bool
+  (match r
+    ((res/Ok bm) (rr-grad-ok? (pt/bitmapasset-rgba bm) w 0 n horiz r0 g0 b0 r1 g1 b1))
+    ((res/Err _) nil)))
+
+;; Differential parity for `browser.render_rich/lerp-chan` via `canvas2d-render-to-bitmap` (`C2LinearGrad`).
+(def render-rich-parity-ok? () -> bool
+  (let* ((c0 (pk-rgba 13 240 77 255)) (c1 (pk-rgba 219 17 193 255))
+         (l (lim/browser-default-limits))
+         (rv (rr/canvas2d-render-to-bitmap (list (rr/C2LinearGrad 0 0 2 37 c0 c1 nil)) 2 37 1 "test" 1 l))
+         (rh (rr/canvas2d-render-to-bitmap (list (rr/C2LinearGrad 0 0 41 2 c1 c0 t)) 41 2 2 "test" 1 l))
+         (r1 (rr/canvas2d-render-to-bitmap (list (rr/C2LinearGrad 0 0 1 1 c0 c1 nil)) 1 1 3 "test" 1 l)))
+    (and (rr-res-ok? rv 2 37 nil 13 240 77 219 17 193)
+         (rr-res-ok? rh 41 41 t 219 17 193 13 240 77)
+         (rr-res-ok? r1 1 1 nil 13 240 77 219 17 193)
+         (fx= (rm/lerp-chan 13 219 5 0) 13)
+         (fx= (rm/lerp-chan 13 219 5 -3) 13))))
+
+;; Verify `web_paint_v11/fill-rect!` blended pixels over `dst-ref` match `rm/div255-raw` bit-for-bit across all 256 columns.
+(def wp11-blend-row-ok? ((buf &u8-vec) (dst &u8-vec) (x i64) (sr i64) (sg i64) (sb i64) (a i64)) -> bool
+  (if (fx>= x 256) t
+    (let* ((off (fxshl x 2)) (inv (fx- 255 a))
+           (er (rm/div255-raw (fx+ (fx* sr a) (fx* (u8-vec-ref dst off) inv))))
+           (eg (rm/div255-raw (fx+ (fx* sg a) (fx* (u8-vec-ref dst (fx+ off 1)) inv))))
+           (eb (rm/div255-raw (fx+ (fx* sb a) (fx* (u8-vec-ref dst (fx+ off 2)) inv)))))
+      (if (and (fx= (u8-vec-ref buf off) er)
+               (fx= (u8-vec-ref buf (fx+ off 1)) eg)
+               (fx= (u8-vec-ref buf (fx+ off 2)) eb))
+        (wp11-blend-row-ok? buf dst (fx+ x 1) sr sg sb a)
+        nil))))
+
+;; Differential parity for `browser.web_paint_v11/fill-rect!` (`div255` bias and clipped bounds).
+(def web-paint-v11-parity-ok? () -> bool
+  (let* ((dst-ref (fill-dst-row! (u8-vec-make 1024 0) 0 256))
+         (b1 (wp11/fill-rect! (fill-dst-row! (u8-vec-make 1024 0) 0 256) 256 1 0 0 256 1 (pk-rgba 255 128 1 1)))
+         (b2 (wp11/fill-rect! (fill-dst-row! (u8-vec-make 1024 0) 0 256) 256 1 0 0 256 1 (pk-rgba 197 73 241 127)))
+         (b3 (wp11/fill-rect! (fill-dst-row! (u8-vec-make 1024 0) 0 256) 256 1 0 0 256 1 (pk-rgba 44 211 99 128)))
+         (b4 (wp11/fill-rect! (fill-dst-row! (u8-vec-make 1024 0) 0 256) 256 1 0 0 256 1 (pk-rgba 13 250 177 254)))
+         ;; Out-of-bounds opaque clip check against `clip-lo`/`clip-hi`
+         (bc (wp11/fill-rect! (u8-vec-make 96 0) 6 4 -3 1 4 9 (pk-rgba 17 34 51 255)))
+         (lx (rm/clip-lo -3 0 6)) (hx (rm/clip-hi -3 7 0 6))
+         (ly (rm/clip-lo 1 0 4)) (hy (rm/clip-hi 1 8 0 4)))
+    (and (wp11-blend-row-ok? b1 dst-ref 0 255 128 1 1)
+         (wp11-blend-row-ok? b2 dst-ref 0 197 73 241 127)
+         (wp11-blend-row-ok? b3 dst-ref 0 44 211 99 128)
+         (wp11-blend-row-ok? b4 dst-ref 0 13 250 177 254)
+         (band-rect-exact? bc 0 96 6 lx hx ly hy 17 34 51))))
+
+;; Count 8-byte lanes admitted by `rm/u64-lane?` from `off` up to `end`.
+(def count-u64-lanes ((off i64) (end i64) (acc i64)) -> i64
+  (if (rm/u64-lane? off end) (count-u64-lanes (fx+ off 8) end (fx+ acc 1)) acc))
+
+;; Verify `v15-paint-gradient-clip!` (`blend-row!` + `fill-u32-1!`) writes exact `[off0, fill-end off0 rem)` bytes for `rem = 1..33`
+;; (explicitly testing widths 31, 32, and 33; kills `(fxshl (fxand cnt 31) 2)` at `web_v15f.aln:670`!).
+(def v15-fill-u32-loop? ((g w15/CssGradient) (x0 i64) (rem i64)) -> bool
+  (if (fx> rem 33) t
+    (let* ((w 64) (h 4) (y 2) (n (fx* (fx* w h) 4))
+           (buf (w15/v15-paint-gradient-clip! (u8-vec-make n 0) w h x0 y rem 1 g 255 nil 0 0 w h))
+           (off0 (rm/px-off x0 y w))
+           (end0 (rm/fill-end off0 rem))
+           (lanes (count-u64-lanes off0 end0 0)))
+      (if (and (fx= end0 (fx+ off0 (fx* rem 4)))
+               (fx= lanes (fx/ rem 2))
+               (band-rect-exact? buf 0 n w x0 (fx+ x0 rem) y (fx+ y 1) 18 52 86))
+        (v15-fill-u32-loop? g x0 (fx+ rem 1))
+        nil))))
+
+;; Differential parity for `browser.web_v15f/blend-row!` and `fill-u32-1!` (`u64-lane?` and `fill-end`) across aligned, unaligned, and 31/32/33-pixel spans.
+(def web-v15f-fill-u32-ok? () -> bool
+  (let ((mg (w15/v15-parse-gradient "linear-gradient(180deg, #123456, #123456)")))
+    (if (null mg) nil
+      (let* ((b32a (w15/v15-paint-gradient-clip! (u8-vec-make 160 0) 40 1 0 0 32 1 mg 128 nil 0 0 40 1))
+             (r32 (rm/blend-chan 18 0 128)) (g32 (rm/blend-chan 52 0 128)) (bl32 (rm/blend-chan 86 0 128))
+             ;; Wide stride `bw = 4096` row 1 witness (`blend-span!` starting offset = `16384`; kills `bw -> (fxand bw 4095)` at `web_v15f.aln:776`!).
+             (b4k (w15/v15-paint-gradient-clip! (u8-vec-make 32768 0) 4096 2 0 1 2 1 mg 255 nil 0 0 4096 2))
+             (off4k (rm/px-off 0 1 4096)))
+        (and (v15-fill-u32-loop? mg 0 1)
+             (v15-fill-u32-loop? mg 1 1)
+             (v15-fill-u32-loop? mg 3 1)
+             (v15-fill-u32-loop? mg 5 1)
+             (band-rect-exact? b32a 0 160 40 0 32 0 1 r32 g32 bl32)
+             (fx= off4k 16384)
+             (fx= (u8-vec-ref b4k 0) 0)
+             (fx= (u8-vec-ref b4k 3) 0)
+             (fx= (u8-vec-ref b4k 16384) 18)
+             (fx= (u8-vec-ref b4k 16385) 52)
+             (fx= (u8-vec-ref b4k 16386) 86)
+             (fx= (u8-vec-ref b4k 16387) 255)
+             (fx= (u8-vec-ref b4k 16388) 18)
+             (fx= (u8-vec-ref b4k 16392) 0)
+             (fx= (rm/fill-end 16 0) 16))))))
+
+;; Differential parity for `browser.paint_fx/clamp-px` via `paint-alpha-rect!` (kills both `< lo` and `> hi` mutants at `paint_fx.aln:22`!).
+(def paint-fx-clamp-px-ok? () -> bool
+  (let* ((buf (fx/paint-alpha-rect! (u8-vec-make 8 0) 2 1 (rs/clip-rect -1 0 3 1) -1 0 3 1 (pk-rgba 17 34 51 255) 255))
+         (lx (rm/clamp-px -1 0 2)) (hx (rm/clamp-px 3 0 2)))
+    (and (fx= lx 0) (fx= hx 2)
+         (band-rect-exact? buf 0 8 2 lx hx 0 1 17 34 51))))
+
+;; Differential parity for `browser.paint_fx/blit-bitmap-raw!` Q4 floor shift (`px-floor`) on a 2x1 bitmap at Q4 (16,0,16,16)
+;; verifying pixel red/alpha `[0, 255]` (kills `4 -> 5` mutant at `paint_fx.aln:319`!).
+(def paint-fx-px-floor-ok? () -> bool
+  (let* ((src (u8-vec-make 4 255))
+         (buf (fx/blit-bitmap-raw! (u8-vec-make 8 0) 2 1 (rs/clip-rect 0 0 2 1) (lay/make-rectq4 16 0 16 16) src 1 1))
+         (rx0 (rm/px-floor 16)) (rx1 (rm/px-floor (rm/q4-end 16 16))))
+    (and (fx= rx0 1) (fx= rx1 2)
+         (fx= (rm/px-floor -1) -1) (fx= (rm/px-floor -16) -1) (fx= (rm/px-floor -17) -2)
+         (fx= (u8-vec-ref buf 0) 0) (fx= (u8-vec-ref buf 3) 0)
+         (fx= (u8-vec-ref buf 4) 255) (fx= (u8-vec-ref buf 7) 255)
+         (band-rect-exact? buf 0 8 2 rx0 rx1 0 1 255 255 255))))
+
+;; Differential parity for `browser.web_v15f/clip-box` (`clip-lo`/`clip-hi`) on 2x1 solid gradients clipped to `[0, 1)` and `[1, 2)`
+;; verifying left/right clip edges (including nonzero `rx0 = 1` keeping pixel 0 untouched; kills `+1` mutants at `web_v15f.aln:791`!).
+(def web-v15f-clip-box-ok? () -> bool
+  (let ((mg (w15/v15-parse-gradient "linear-gradient(180deg, #123456, #123456)")))
+    (if (null mg) nil
+      (let* ((b1 (w15/v15-paint-gradient-clip! (u8-vec-make 8 0) 2 1 0 0 2 1 mg 255 nil 0 0 1 1))
+             (b2 (w15/v15-paint-gradient-clip! (u8-vec-make 8 0) 2 1 0 0 1 1 mg 255 nil 0 0 2 1))
+             (b3 (w15/v15-paint-gradient-clip! (u8-vec-make 8 0) 2 1 0 0 2 1 mg 255 nil 1 0 2 1))
+             (lx (rm/clip-lo 0 0 1)) (hx (rm/clip-hi 0 2 0 1))
+             (lx3 (rm/clip-lo 0 1 2)) (hx3 (rm/clip-hi 0 2 1 2)))
+        (and (fx= lx 0) (fx= hx 1) (fx= lx3 1) (fx= hx3 2)
+             (fx= (u8-vec-ref b1 0) 18) (fx= (u8-vec-ref b1 4) 0)
+             (fx= (u8-vec-ref b2 0) 18) (fx= (u8-vec-ref b2 4) 0)
+             (fx= (u8-vec-ref b3 0) 0) (fx= (u8-vec-ref b3 3) 0)
+             (fx= (u8-vec-ref b3 4) 18) (fx= (u8-vec-ref b3 7) 255)
+             (band-rect-exact? b1 0 8 2 lx hx 0 1 18 52 86)
+             (band-rect-exact? b2 0 8 2 0 (rm/clip-hi 0 1 0 2) 0 1 18 52 86)
+             (band-rect-exact? b3 0 8 2 lx3 hx3 0 1 18 52 86))))))
+
+;; True when packing and unpacking `(iv fv neg ovf pos)` returns every field in the shipped `web_v17/pk-pn` layout.
+(def pn17-ok? ((iv i64) (fv i64) (neg bool) (ovf bool) (pos i64)) -> bool
+  (let ((p (rm/pn17-pack iv fv neg ovf pos)))
+    (and (fx>= p 0) (fx= (rm/pn17-iv p) iv) (fx= (rm/pn17-fv p) fv) (fx= (rm/pn17-neg p) (if neg 1 0))
+         (fx= (rm/pn17-ovf p) (if ovf 1 0)) (fx= (rm/pn17-pos p) pos))))
+
+;; True when packing and unpacking `(q16 dim ops pos)` returns every field.
+(def pe-ok? ((q16 i64) (dim i64) (ops i64) (pos i64)) -> bool
+  (let ((e (rm/pe-pack q16 dim ops pos)))
+    (and (fx>= e 0) (fx= (rm/pe-q16 e) q16) (fx= (rm/pe-dim e) dim) (fx= (rm/pe-ops e) ops) (fx= (rm/pe-pos e) pos))))
+
+;; Run every differential check and print the PASS line.
+(def main () -> i64 !io
+  (let* ((p0 (check (and (pn17-ok? 1000000000 9999 t t 4095) (pn17-ok? 536870912 0 nil nil 1) (pn17-ok? 0 16383 t nil 1)) "pn17-pack-roundtrip" 0))
+         (p1 (check (and (pe-ok? 34359738368 1 63 1023) (pe-ok? -34359738368 0 0 0) (pe-ok? -1 1 32 512)) "pe-pack-roundtrip" p0))
+         (p2 (check (fx= (rm/pn17-pack 0 16384 nil nil 7) (rm/pn17-pack 1 0 nil nil 7)) "pn17-five-digit-fraction-collides" p1))
+         (p3 (check (web-v17-parity-ok?) "web-v17-css-math-production-parity" p2))
+         (p4 (check (q4-parity-ok?) "q4-end-production-parity" p3))
+         (p5 (check (fx= (div-diff -300 66000 0) 0) "div255-production-parity" p4))
+         (p6 (check (and (blend-channel-exhaustive-ok?) (blend-wide-ok?)) "blend-channel-exhaustive-16777216-oracle" p5))
+         (p7 (check (eff-opacity-exhaustive-ok?) "v15-eff-opacity-exhaustive-65536-oracle" p6))
+         (p8 (check (fx= (clamp-diff 100000 4242 0) 0) "clamp-content-production-parity" p7))
+         (p9 (check (and (fx= (add-box-diff 10000 9191 0) 0) (add-box-boundary-ok?)) "web-grid-table-add-box-production-parity" p8))
+         (p10 (check (text-blit-parity-ok?) "text-blit-production-parity" p9))
+         (p11 (check (paint-band-parity-ok?) "paint-band-production-parity" p10))
+         (p12 (check (web-v18-parity-ok?) "web-v18-gradient-production-parity" p11))
+         (p13 (check (render-rich-parity-ok?) "render-rich-lerp-production-parity" p12))
+         (p14 (check (web-paint-v11-parity-ok?) "web-paint-v11-production-parity" p13))
+         (p15 (check (web-v15f-fill-u32-ok?) "web-v15f-fill-u32-production-parity" p14))
+         (p16 (check (paint-fx-clamp-px-ok?) "paint-fx-clamp-px-production-parity" p15))
+         (p17 (check (paint-fx-px-floor-ok?) "paint-fx-px-floor-production-parity" p16))
+         (p18 (check (web-v15f-clip-box-ok?) "web-v15f-clip-box-production-parity" p17)))
+    (if (fx< p18 0)
+      (error "FAIL: test_browser_render_math failed")
+      (progn (print (cat "[PASS] test_browser_render_math: " (str p18) "/19 checks PASSED\nALL_TESTS_PASSED\n")) 0))))

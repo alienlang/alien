@@ -1,0 +1,652 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/browser/check-browser-render-extraction.aln -- Mechanical full-signature AST pinning
+;;; and byte-exact alien-lean extraction gate for AlienBrowser Wave 9A rendering math proofs.
+;;; Verifies:
+;;;   (1) Strict closed-world 42-export bijection on lib/browser/render_math.aln (unique exports == defs == pinned,
+;;;       0 duplicates, 0 unpinned/standalone exports): 21 direct 1-to-1 full-definition mirrors + 21 structurally
+;;;       pinned compound/sub-AST kernels;
+;;;   (2) 35 production function pins across 10 lib/browser/*.aln modules (21 direct full-def with per-file exact
+;;;       qualified helper verification and anti-shadowing checks + 11 compound full-def including blend-row! and
+;;;       blend-span! + 3 structured guard/sub-AST pins including the full blit-band-template! guard chain and
+;;;       cap/body destination offsets, blit-bitmap-raw! Q4 shifts, and eval-atom-num);
+;;;   (3) 7 resolved-import pins and 5 exact transitive helper full-def pins (lib/common_util.aln and
+;;;       lib/browser/limits.aln);
+;;;   (4) O(N) structural AST comparison (ast-eq? / ast-contains?) with zero quadratic tail serialization;
+;;;   (5) Byte-exact build/alien-lean extraction of bench/verify/browser/BrowserRenderMathExtracted.lean.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Parsed module metadata: export list, alias->module imports, and name->full-def-tail map.
+(struct ModInfo
+  (ok bool)
+  (exports (list str))
+  (imports (map str str))
+  (defs (map str any)))
+
+;; Return the final element of a non-empty list.
+(def- last-elem ((xs (list any))) -> any
+  (if (null (cdr xs)) (car xs) (last-elem (cdr xs))))
+
+;; Parse a single canonical S-expression string into its AST node.
+(def- parse-one ((raw str)) -> any
+  (let ((forms (parse-lisp raw)))
+    (if (null forms) nil (car forms))))
+
+;; O(|a|+|b|) structural S-expression equality without string serialization.
+(def- ast-eq? ((a any) (b any)) -> bool
+  (cond
+    ((and (pairp a) (pairp b))
+     (and (ast-eq? (car a) (car b)) (ast-eq? (cdr a) (cdr b))))
+    ((or (pairp a) (pairp b)) nil)
+    ((and (symbolp a) (symbolp b)) (equal (str a) (str b)))
+    ((or (symbolp a) (symbolp b)) nil)
+    (t (equal a b))))
+
+;; Visit elements of list xs without checking cdr tails as standalone sub-expressions (strictly O(N)).
+(def- ast-list-contains? ((xs any) (needle any)) -> bool
+  (cond
+    ((null xs) nil)
+    ((pairp xs) (or (ast-contains? (car xs) needle) (ast-list-contains? (cdr xs) needle)))
+    (t (ast-eq? xs needle))))
+
+;; True iff S-expression node x or any proper sub-expression inside x structurally equals needle (O(N * |needle|)).
+(def- ast-contains? ((x any) (needle any)) -> bool
+  (cond
+    ((ast-eq? x needle) t)
+    ((pairp x) (ast-list-contains? x needle))
+    (t nil)))
+
+;; Extract (params -> ret-type) header from a full def tail (params -> ret-type [contracts...] body).
+(def- def-sig ((d any)) -> any
+  (if (and (pairp d) (pairp (cdr d)) (pairp (cdr (cdr d))))
+    (list (car d) (car (cdr d)) (car (cdr (cdr d))))
+    nil))
+
+;; Extract final body expression from a full def tail.
+(def- def-body ((d any)) -> any
+  (if (pairp d) (last-elem d) nil))
+
+;; Convert list of parsed symbols to list of lowercase symbol name strings.
+(def- syms->strs ((xs (list any)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (syms->strs (cdr xs) (cons (str (car xs)) acc))))
+
+;; Collect all exported symbol names across every (export ...) form in the module.
+(def- collect-mod-exports ((body (list any))) -> (list str)
+  (if (null body)
+    nil
+    (let ((f (car body)))
+      (if (and (pairp f) (equal (str (car f)) "export"))
+        (append (syms->strs (cdr f) nil) (collect-mod-exports (cdr body)))
+        (collect-mod-exports (cdr body))))))
+
+;; Collect (import <mod> :as <alias>) entries into an alias -> module map.
+(def- collect-mod-imports ((body (list any)) (acc (map str str))) -> (map str str)
+  (if (null body)
+    acc
+    (let ((f (car body)))
+      (if (and (pairp f) (equal (str (car f)) "import")
+               (pairp (cdr f)) (pairp (cdr (cdr f))) (pairp (cdr (cdr (cdr f))))
+               (equal (str (nth 2 f)) ":as"))
+        (collect-mod-imports (cdr body) (put acc (str (nth 3 f)) (str (nth 1 f))))
+        (collect-mod-imports (cdr body) acc)))))
+
+;; Index every (def ...) / (def- ...) full tail (ordered params, types, contracts, body) by symbol name.
+(def- collect-mod-defs ((body (list any)) (acc (map str any))) -> (pair bool (map str any))
+  (if (null body)
+    (cons t acc)
+    (let ((f (car body)))
+      (if (and (pairp f) (pairp (cdr f)) (pairp (cdr (cdr f)))
+               (or (equal (str (car f)) "def") (equal (str (car f)) "def-")))
+        (let ((nm (str (car (cdr f)))))
+          (if (has acc nm)
+            (cons nil acc)
+            (collect-mod-defs (cdr body) (put acc nm (cdr (cdr f))))))
+        (collect-mod-defs (cdr body) acc)))))
+
+;; Locate the (module ...) form inside parsed top-level forms.
+(def- load-mod-forms ((forms (list any))) -> ModInfo
+  (if (null forms)
+    (make-modinfo nil nil (map) (map))
+    (let ((f (car forms)))
+      (if (and (pairp f) (equal (str (car f)) "module") (pairp (cdr f)))
+        (let* ((body (cdr (cdr f)))
+               (dr (collect-mod-defs body (map))))
+          (make-modinfo (car dr) (collect-mod-exports body) (collect-mod-imports body (map)) (cdr dr)))
+        (load-mod-forms (cdr forms))))))
+
+;; Parse one Alien module file into ModInfo.
+(def- load-mod ((path str)) -> ModInfo (!fs-ro !try)
+  (let ((raw (sh/read-file-or path "")))
+    (if (fx= (len raw) 0)
+      (make-modinfo nil nil (map) (map))
+      (load-mod-forms (parse-lisp raw)))))
+
+;; Load and cache parsed ModInfo for path in cache map.
+(def- get-mod ((path str) (cache (map str ModInfo))) -> (pair ModInfo (map str ModInfo)) (!fs-ro !try)
+  (if (has cache path)
+    (cons (get cache path) cache)
+    (let ((m (load-mod path)))
+      (cons m (put cache path m)))))
+
+;; Per-file bijective mirror-symbol -> expected exact production helper symbol map.
+;; Never conflates qualified imports with bare local symbols: every mirror helper name maps to the exact
+;; production symbol expected in that specific module, and bare mirror names are rejected in production ASTs.
+(def- file-helper-rules ((path str)) -> (map str str)
+  (cond
+    ((equal path "lib/browser/web_grid_table.aln")
+     (put (put (put (put (map) "pos0" "ws/pos0") "min2" "ws/imin") "max2" "ws/imax") "fx/" "lim/lim-fxd"))
+    ((equal path "lib/browser/glyph_atlas.aln")
+     (put (map) "fx/" "lim/lim-fxd"))
+    ((equal path "lib/browser/web_v15f.aln")
+     (put (put (map) "clamp-px" "_cu/clampi") "div255-exact" "div255-go"))
+    ((equal path "lib/browser/web_v18.aln")
+     (put (map) "clamp-px" "_cu/clampi"))
+    ((equal path "lib/browser/web_v17.aln")
+     (put (map) "fx/" "lim/lim-fxd"))
+    (t (map))))
+
+;; Rewrite mirror AST symbols to the exact expected production symbols using per-file rules.
+;; Because every mapped key differs from its target value, matching a production AST against (subst-ast rm rules)
+;; requires the exact qualified helper at every call site and rejects any bare mirror helper name.
+(def- subst-ast ((x any) (rules (map str str))) -> any
+  (cond
+    ((pairp x) (cons (subst-ast (car x) rules) (subst-ast (cdr x) rules)))
+    ((symbolp x)
+     (let ((nm (str x)))
+       (if (has rules nm) (sym (get rules nm)) x)))
+    (t x)))
+
+;; True iff none of the mirror helper names in ks are shadowed by a local def/def- in pdefs.
+(def- no-shadow-defs? ((ks (list str)) (pdefs (map str any))) -> bool
+  (cond
+    ((null ks) t)
+    ((has pdefs (car ks)) nil)
+    (t (no-shadow-defs? (cdr ks) pdefs))))
+
+;; 21 direct 1-to-1 full-definition mirrored (prod-path prod-fn rm-fn) pairs.
+(def- direct-mirror-specs () -> (list (list str))
+  (list
+    (list "lib/browser/paint_fx.aln" "q4c" "q4c")
+    (list "lib/browser/paint_fx.aln" "q4-end" "q4-end")
+    (list "lib/browser/paint_fx.aln" "clamp-px" "clamp-px")
+    (list "lib/browser/web_style.aln" "pos0" "pos0")
+    (list "lib/browser/web_style.aln" "imin" "min2")
+    (list "lib/browser/web_style.aln" "imax" "max2")
+    (list "lib/browser/web_grid_table.aln" "pct" "pct")
+    (list "lib/browser/web_grid_table.aln" "adj-box" "adj-box")
+    (list "lib/browser/web_grid_table.aln" "add-box" "add-box")
+    (list "lib/browser/web_grid_table.aln" "clamp-b" "clamp-b")
+    (list "lib/browser/web_v17.aln" "pk-pn" "pn17-pack")
+    (list "lib/browser/web_v17.aln" "pk-pe" "pe-pack")
+    (list "lib/browser/web_v17.aln" "pe-pos" "pe-pos")
+    (list "lib/browser/web_v17.aln" "pe-ops" "pe-ops")
+    (list "lib/browser/web_v17.aln" "pe-dim" "pe-dim")
+    (list "lib/browser/web_v17.aln" "pe-q16" "pe-q16")
+    (list "lib/browser/glyph_atlas.aln" "pat-range-base" "pat-range-base")
+    (list "lib/browser/web_paint_v11.aln" "div255" "div255-raw")
+    (list "lib/browser/web_v15f.aln" "v15-blend-channel" "blend-chan")
+    (list "lib/browser/render_rich.aln" "lerp-chan" "lerp-chan")
+    (list "lib/browser/web_v18.aln" "lerp-ch" "lerp-q16")))
+
+;; 21 compound/sub-AST kernel full-definition pins inside lib/browser/render_math.aln.
+;; Together with the 21 direct mirrors, this covers 42/42 exported kernels with zero unpinned exports.
+(def- rm-compound-pins () -> (list (list str))
+  (list
+    (list "pn17-pos" "(((pn i64)) -> i64 (fxand pn 4095))")
+    (list "pn17-ovf" "(((pn i64)) -> i64 (fxand (fxshr pn 12) 1))")
+    (list "pn17-neg" "(((pn i64)) -> i64 (fxand (fxshr pn 13) 1))")
+    (list "pn17-fv" "(((pn i64)) -> i64 (fxand (fxshr pn 14) 16383))")
+    (list "pn17-iv" "(((pn i64)) -> i64 (fxshr pn 28))")
+    (list "num-ovf-next"
+      "(((iv i64) (d i64) (ovf bool)) -> bool (cond (ovf t) ((fx> iv 100000000) t) ((fx= iv 100000000) (fx> d 0)) (t nil)))")
+    (list "num-iv-next"
+      "(((iv i64) (d i64) (ovf bool)) -> i64 (if (num-ovf-next iv d ovf) 1000000000 (fx+ (fx* iv 10) d)))")
+    (list "num-fv-next"
+      "(((fv i64) (d i64) (sc i64)) -> i64 (if (fx> sc 0) (fx+ fv (fx* d sc)) fv))")
+    (list "num-sc-next"
+      "(((sc i64)) -> i64 (if (fx> sc 0) (fx/ sc 10) 0))")
+    (list "clamp-content"
+      (cat "(((bb bool) (padh i64) (cap i64) (mnw i64) (mnp i64) (mxw i64) (mxp i64) (w i64)) -> i64 "
+           "(clamp-b bb padh cap mnw mnp nil (clamp-b bb padh cap mxw mxp t w)))"))
+    (list "px-floor" "(((v i64)) -> i64 (fxshr v 4))")
+    (list "clip-lo" "(((x i64) (c0 i64) (c1 i64)) -> i64 (clamp-px x c0 c1))")
+    (list "clip-hi" "(((x i64) (d i64) (c0 i64) (c1 i64)) -> i64 (clamp-px (q4-end x d) (clip-lo x c0 c1) c1))")
+    (list "px-off" "(((x i64) (y i64) (w i64)) -> i64 (fxshl (fx+ (fx* y w) x) 2))")
+    (list "u64-lane?" "(((off i64) (end i64)) -> bool (fx<= (fx+ off 8) end))")
+    (list "fill-end"
+      (cat "(((off i64) (rem i64)) -> i64 "
+           "(requires (and (>= off -1152921504606846976) (>= rem 0) (<= rem 1152921504606846975) "
+           "(<= (+ off (* rem 4)) 1152921504606846967))) "
+           "(ensures (= result (+ off (* rem 4)))) "
+           "(decreases rem) "
+           "(cond ((>= rem 2) (fill-end (+ off 8) (- rem 2))) ((>= rem 1) (+ off 4)) (t off)))"))
+    (list "band-lo" "(((y0 i64) (cy0 i64)) -> i64 (let ((v (if (fx> y0 cy0) y0 cy0))) (if (fx< v 0) 0 v)))")
+    (list "band-hi" "(((y1 i64) (cy1 i64)) -> i64 (if (fx< y1 cy1) y1 cy1))")
+    (list "band-guard?"
+      (cat "(((blen i64) (w i64) (tw i64) (cx0 i64) (cx1 i64) (ay0 i64) (ay1 i64) (body-len i64)) -> bool "
+           "(cond ((or (fx>= ay0 ay1) (fx<= cx1 cx0) (fx<= w 0) (not (fx= w tw)) "
+           "(fx< cx0 0) (fx> cx1 w) (fx> w (fxshr blen 2)) "
+           "(not (fx= body-len (fxshl (fx- cx1 cx0) 2)))) nil) "
+           "((and (fx<= w 65536) (fx<= ay1 65536)) (fx<= (fxshl (fx* ay1 w) 2) blen)) "
+           "(t (let ((stride (fxshl w 2))) (if (fx<= stride 0) nil (fx<= ay1 (fx/ blen stride)))))))"))
+    (list "div255-exact" "(((x i64)) -> i64 (div255-raw (clamp-px x 0 65025)))")
+    (list "grad-frac"
+      (cat "(((x i64) (p0 i64) (p1 i64)) -> i64 "
+           "(let ((span (fx- p1 p0))) "
+           "(if (fx<= span 0) 65536 (clamp-px (fx/ (fxshl (fx- x p0) 16) span) 0 65536))))"))))
+
+;; 11 exact full-definition production pins (ordered params, return type, and body) for compound kernels.
+(def- exact-def-pins () -> (list (list str))
+  (list
+    (list "lib/browser/web_v17.aln" "scan-num-go"
+      (cat "(((s str) (i i64) (n i64) (iv i64) (fv i64) (sc i64) (ovf bool) (cnt i64) (neg bool)) -> i64 "
+           "(cond ((and (fx< i n) (_cu/digit? (lim/lim-b-at s i))) (let ((d (fx- (lim/lim-b-at s i) 48))) "
+           "(if (fx< sc 0) (let ((novf (or ovf (fx> iv 100000000) (and (fx= iv 100000000) (fx> d 0))))) "
+           "(scan-num-go s (fx+ i 1) n (if novf 1000000000 (fx+ (fx* iv 10) d)) 0 -1 novf (fx+ cnt 1) neg)) "
+           "(scan-num-go s (fx+ i 1) n iv (if (fx> sc 0) (fx+ fv (fx* d sc)) fv) "
+           "(if (fx> sc 0) (lim/lim-fxd sc 10) 0) ovf (fx+ cnt 1) neg)))) "
+           "((and (fx< sc 0) (fx< i n) (fx= (lim/lim-b-at s i) 46)) (scan-num-go s (fx+ i 1) n iv 0 1000 ovf 0 neg)) "
+           "((fx= cnt 0) -1) (t (pk-pn iv fv neg ovf i))))"))
+    (list "lib/browser/web_v17.aln" "scale-num-expr"
+      (cat "(((pn i64) (num i64) (den i64) (dim i64) (plain? bool) (min-px i64) (max-px i64) (u1 i64)) -> i64 "
+           "(let ((sf (if (and plain? (fx>= min-px -65536) (fx<= max-px 65536) (fx<= min-px max-px)) "
+           "(pk-pe (fx* (if (fx> (fxand pn 8192) 0) min-px max-px) 65536) dim 0 u1) -1))) "
+           "(cond ((fx< num 0) -1) ((fx= num 0) (pk-pe 0 dim 0 u1)) ((fx> (fxand pn 4096) 0) sf) "
+           "(t (let* ((iv (fxshr pn 28)) (fv (fxand (fxshr pn 14) 16383)) (bound (dim-bnd dim)) "
+           "(lim-iv-num (fx+ (fx* (lim/lim-fxd bound 65536) den) den))) "
+           "(if (and (fx> iv 0) (fx> num (lim/lim-fxd lim-iv-num iv))) sf "
+           "(let* ((prod-i (fx* iv num)) (qi (lim/lim-fxd prod-i den)) (ri (lim/lim-fxmod prod-i den)) "
+           "(rem-q16 (lim/lim-fxd (fx* (fx+ (fx* ri 10000) (fx* fv num)) 65536) (fx* den 10000))) "
+           "(mag (fx+ (fx* qi 65536) rem-q16))) "
+           "(if (or (fx< mag 0) (fx> mag bound)) sf "
+           "(pk-pe (if (fx> (fxand pn 8192) 0) (fx- 0 mag) mag) dim 0 u1)))))))))"))
+    (list "lib/browser/web_grid_table.aln" "clamp-content-w"
+      (cat "(((st ws/Sty) (cap i64) (padh i64) (w i64)) -> i64 "
+           "(if (not (ws/sty-has-box st)) w (let ((bb (bb? st))) "
+           "(clamp-b bb padh cap (ws/sg1 st \"minw\") (ws/sg0 st \"minwp\") nil "
+           "(clamp-b bb padh cap (ws/sg1 st \"maxw\") (ws/sg0 st \"maxwp\") t w)))))"))
+    (list "lib/browser/web_v15f.aln" "div255-go"
+      "(((x i64)) -> i64 (let* ((xc (_cu/clampi x 0 65025)) (t0 (fx+ xc 128))) (fxshr (fx+ t0 (fxshr t0 8)) 8)))")
+    (list "lib/browser/web_v15f.aln" "v15-eff-opacity"
+      "(((parent-op i64) (elem-op i64)) -> i64 (div255-go (fx* (_cu/clampi parent-op 0 255) (_cu/clampi elem-op 0 255))))")
+    (list "lib/browser/web_v15f.aln" "fill-u32-1!"
+      (cat "(((buf !u8-vec) (off i64) (end i64) (px i64)) -> !u8-vec "
+           "(cond ((fx<= (fx+ off 8) end) (fill-u32-1! (u8-vec-set-u64 buf off "
+           "(u64-or (u64-and px 4294967295) (u64-shl px 32))) (fx+ off 8) end px)) "
+           "((fx< off end) (u8-vec-set-u32 buf off px)) (t buf)))"))
+    (list "lib/browser/web_v15f.aln" "blend-row!"
+      (cat "(((buf !u8-vec) (off i64) (cnt i64) (ent i64)) -> !u8-vec "
+           "(let ((sa (fxshr ent 32))) "
+           "(cond ((or (fx<= cnt 0) (fx<= sa 0)) buf) "
+           "((fx>= sa 255) (fill-u32-1! buf off (fx+ off (fxshl cnt 2)) (fxand ent 4294967295))) "
+           "(t (let ((rs (fx+ (fx* (fxand ent 255) sa) 128)) "
+           "(gs (fx+ (fx* (fxand (fxshr ent 8) 255) sa) 128)) "
+           "(bs (fx+ (fx* (fxand (fxshr ent 16) 255) sa) 128))) "
+           "(blend-row-alpha-tail! buf off (fx+ off (fxshl cnt 2)) (fxor rs (fxshl bs 16)) gs (fx- 255 sa)))))))"))
+    (list "lib/browser/web_v15f.aln" "blend-span!"
+      (cat "(((buf !u8-vec) (bw i64) (y i64) (x0 i64) (x1 i64) (ent i64)) -> !u8-vec "
+           "(if (fx< x0 x1) (blend-row! buf (fxshl (fx+ (fx* y bw) x0) 2) (fx- x1 x0) ent) buf))"))
+    (list "lib/browser/web_v15f.aln" "clip-box"
+      (cat "(((x i64) (y i64) (w i64) (h i64) (c01 i64)) -> i64 "
+           "(let* ((cx0 (fxand c01 8191)) (cy0 (fxand (fxshr c01 13) 8191)) "
+           "(cx1 (fxand (fxshr c01 26) 8191)) (cy1 (fxshr c01 39)) "
+           "(x0 (_cu/clampi x cx0 cx1)) (y0 (_cu/clampi y cy0 cy1)) "
+           "(x1 (_cu/clampi (fx+ x w) cx0 cx1)) (y1 (_cu/clampi (fx+ y h) cy0 cy1))) "
+           "(if (or (fx<= x1 x0) (fx<= y1 y0)) -1 "
+           "(fxor x0 (fxor (fxshl y0 13) (fxor (fxshl x1 26) (fxshl y1 39)))))))"))
+    (list "lib/browser/web_v18.aln" "div255-fast"
+      "(((x i64)) -> i64 (let ((t0 (fx+ (_cu/clampi x 0 65025) 128))) (fxshr (fx+ t0 (fxshr t0 8)) 8)))")
+    (list "lib/browser/web_v18.aln" "sample-stops-go"
+      (cat "(((st (list GradStopV18)) (prev GradStopV18) (t-q16 i64)) -> i64 "
+           "(if (null st) (gradstopv18-rgba prev) (let ((cur (car st))) "
+           "(if (fx<= t-q16 (gradstopv18-pos-q16 cur)) "
+           "(let* ((p0 (gradstopv18-pos-q16 prev)) (p1 (gradstopv18-pos-q16 cur)) (span (fx- p1 p0)) "
+           "(c0 (gradstopv18-rgba prev)) (c1 (gradstopv18-rgba cur))) "
+           "(if (fx<= span 0) c1 (let ((f (_cu/clampi (fx/ (fxshl (fx- t-q16 p0) 16) span) 0 65536))) "
+           "(pack-rgba (lerp-ch (rgba-r c0) (rgba-r c1) f) (lerp-ch (rgba-g c0) (rgba-g c1) f) "
+           "(lerp-ch (rgba-b c0) (rgba-b c1) f) (lerp-ch (rgba-a c0) (rgba-a c1) f))))) "
+           "(sample-stops-go (cdr st) cur t-q16)))))"))))
+
+;; 7 resolved-import pins (prod-path alias expected-module) covering every helper alias normalized above.
+(def- import-pins () -> (list (list str))
+  (list
+    (list "lib/browser/web_grid_table.aln" "ws" "browser.web_style")
+    (list "lib/browser/web_grid_table.aln" "lim" "browser.limits")
+    (list "lib/browser/glyph_atlas.aln" "lim" "browser.limits")
+    (list "lib/browser/web_v15f.aln" "_cu" "common_util")
+    (list "lib/browser/web_v18.aln" "_cu" "common_util")
+    (list "lib/browser/web_v17.aln" "_cu" "common_util")
+    (list "lib/browser/web_v17.aln" "lim" "browser.limits")))
+
+;; 5 exact transitive helper full-definition pins in lib/common_util.aln and lib/browser/limits.aln.
+(def- transitive-helper-pins () -> (list (list str))
+  (list
+    (list "lib/common_util.aln" "clampi"
+      "(((v i64) (lo i64) (hi i64)) -> i64 (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))")
+    (list "lib/common_util.aln" "digit?"
+      "(((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))")
+    (list "lib/browser/limits.aln" "lim-fxd"
+      "(((a i64) (b i64)) -> i64 (if (and (fx= b -2) (fx= a 0)) (lim-fxd 0 1) (fx/ a b)))")
+    (list "lib/browser/limits.aln" "lim-fxmod"
+      "(((a i64) (b i64)) -> i64 (if (and (fx= b -2) (fx= a 0)) (lim-fxmod 0 1) (fxmod a b)))")
+    (list "lib/browser/limits.aln" "lim-b-at"
+      "(((s str) (i i64)) -> i64 (if (fx< (len s) 0) (lim-b-at s i) (byte s i)))")))
+
+;; Build a unique membership map of all pinned render_math.aln kernel names (direct + compound), flagging duplicates.
+(def- pinned-rm-set ((direct (list (list str))) (comp (list (list str))) (acc (map str bool)) (ok bool))
+                    -> (pair bool (map str bool))
+  (cond
+    ((not (null direct))
+     (let ((nm (nth 2 (car direct))))
+       (pinned-rm-set (cdr direct) comp (put acc nm t) (and ok (not (has acc nm))))))
+    ((not (null comp))
+     (let ((nm (nth 0 (car comp))))
+       (pinned-rm-set nil (cdr comp) (put acc nm t) (and ok (not (has acc nm))))))
+    (t (cons ok acc))))
+
+;; Build a unique membership map of exported symbol names, failing on any duplicate export.
+(def- build-unique-exports ((exps (list str)) (acc (map str bool)) (fails i64)) -> (pair i64 (map str bool)) !io
+  (if (null exps)
+    (cons fails acc)
+    (let ((nm (car exps)))
+      (if (has acc nm)
+        (progn
+          (print-err (cat "[FAIL] browser-render duplicate export in render_math.aln: " nm))
+          (build-unique-exports (cdr exps) acc (fx+ fails 1)))
+        (build-unique-exports (cdr exps) (put acc nm t) fails)))))
+
+;; Verify every key in xs is present in both map a and map b.
+(def- check-subset2 ((kind str) (xs (list str)) (a (map str any)) (b (map str bool)) (fails i64)) -> i64 !io
+  (if (null xs)
+    fails
+    (let ((nm (car xs)))
+      (if (and (has a nm) (has b nm))
+        (check-subset2 kind (cdr xs) a b fails)
+        (progn
+          (print-err (cat "[FAIL] browser-render " kind " set mismatch in render_math.aln: " nm))
+          (check-subset2 kind (cdr xs) a b (fx+ fails 1)))))))
+
+;; Verify every key in xs is present in both bool maps a and b.
+(def- check-subset-bool2 ((kind str) (xs (list str)) (a (map str bool)) (b (map str bool)) (fails i64)) -> i64 !io
+  (if (null xs)
+    fails
+    (let ((nm (car xs)))
+      (if (and (has a nm) (has b nm))
+        (check-subset-bool2 kind (cdr xs) a b fails)
+        (progn
+          (print-err (cat "[FAIL] browser-render " kind " set mismatch in render_math.aln: " nm))
+          (check-subset-bool2 kind (cdr xs) a b (fx+ fails 1)))))))
+
+;; Verify strict closed-world 42-export bijection on lib/browser/render_math.aln:
+;; strict export uniqueness + exact bidirectional set equality (unique_exports == unique_defs == unique_pinned_kernels == 42).
+(def- check-rm-bijection ((rm ModInfo) (direct (list (list str))) (comp (list (list str)))) -> i64 !io
+  (let* ((exps (modinfo-exports rm))
+         (rm-defs (modinfo-defs rm))
+         (pr (pinned-rm-set direct comp (map) t))
+         (pin-ok (car pr))
+         (pinned (cdr pr))
+         (er (build-unique-exports exps (map) 0))
+         (exp-set (cdr er))
+         (f0 (if (and (modinfo-ok rm) pin-ok (fx= (len exps) 42) (fx= (len exp-set) 42)
+                      (fx= (len rm-defs) 42) (fx= (len pinned) 42))
+               (car er)
+               (progn
+                 (print-err (cat "[FAIL] render_math.aln closed-world mismatch (ok=" (str (modinfo-ok rm))
+                                 " pin-ok=" (str pin-ok) " exports=" (str (len exps))
+                                 " unique-exports=" (str (len exp-set)) " defs=" (str (len rm-defs))
+                                 " pinned=" (str (len pinned)) ", expected 42/42/42/42)"))
+                 (fx+ (car er) 1))))
+         (f1 (check-subset2 "export" exps rm-defs pinned f0))
+         (f2 (check-subset-bool2 "def" (map-keys rm-defs) exp-set pinned f1)))
+    (check-subset2 "pinned" (map-keys pinned) rm-defs exp-set f2)))
+
+;; Verify all 21 direct 1-to-1 full-definition (ordered params, types, contracts, body) AST mirror pairs
+;; with strict per-file qualified helper verification and local shadowing rejection.
+(def- check-direct-mirrors ((specs (list (list str))) (rm-defs (map str any))
+                            (cache (map str ModInfo)) (fails i64)) -> (pair i64 (map str ModInfo))
+                           (!io !fs-ro !try)
+  (if (null specs)
+    (cons fails cache)
+    (let* ((sp (car specs)) (p (nth 0 sp)) (pf (nth 1 sp)) (rf (nth 2 sp))
+           (r (get-mod p cache)) (m (car r)) (c1 (cdr r)) (pdefs (modinfo-defs m))
+           (rules (file-helper-rules p))
+           (no-shadow (no-shadow-defs? (map-keys rules) pdefs))
+           (ok (and (modinfo-ok m) no-shadow (has pdefs pf) (has rm-defs rf)
+                    (ast-eq? (get pdefs pf) (subst-ast (get rm-defs rf) rules)))))
+      (if ok
+        (check-direct-mirrors (cdr specs) rm-defs c1 fails)
+        (progn
+          (print-err (cat "[FAIL] browser-render direct full-def pin drift: " p "::" pf
+                          " != lib/browser/render_math.aln::" rf
+                          (if no-shadow "" " (shadowing local helper def)")))
+          (check-direct-mirrors (cdr specs) rm-defs c1 (fx+ fails 1)))))))
+
+;; Verify all 21 compound/sub-AST kernel full definitions inside lib/browser/render_math.aln.
+(def- check-rm-compound-pins ((pins (list (list str))) (rm-defs (map str any)) (fails i64)) -> i64 !io
+  (if (null pins)
+    fails
+    (let* ((sp (car pins)) (rf (nth 0 sp)) (want (parse-one (nth 1 sp)))
+           (ok (and (has rm-defs rf) (ast-eq? (get rm-defs rf) want))))
+      (if ok
+        (check-rm-compound-pins (cdr pins) rm-defs fails)
+        (progn
+          (print-err (cat "[FAIL] browser-render render_math.aln compound full-def drift: " rf))
+          (check-rm-compound-pins (cdr pins) rm-defs (fx+ fails 1)))))))
+
+;; Verify exact full-definition (ordered params, types, body) pins on production or transitive helper modules.
+(def- check-def-pins ((kind str) (pins (list (list str))) (cache (map str ModInfo)) (fails i64))
+                     -> (pair i64 (map str ModInfo)) (!io !fs-ro !try)
+  (if (null pins)
+    (cons fails cache)
+    (let* ((sp (car pins)) (p (nth 0 sp)) (pf (nth 1 sp)) (want (parse-one (nth 2 sp)))
+           (r (get-mod p cache)) (m (car r)) (c1 (cdr r)) (pdefs (modinfo-defs m))
+           (ok (and (modinfo-ok m) (has pdefs pf) (ast-eq? (get pdefs pf) want))))
+      (if ok
+        (check-def-pins kind (cdr pins) c1 fails)
+        (progn
+          (print-err (cat "[FAIL] browser-render " kind " full-def pin drift: " p "::" pf))
+          (check-def-pins kind (cdr pins) c1 (fx+ fails 1)))))))
+
+;; Verify all 7 resolved-import pins.
+(def- check-import-pins ((pins (list (list str))) (cache (map str ModInfo)) (fails i64))
+                        -> (pair i64 (map str ModInfo)) (!io !fs-ro !try)
+  (if (null pins)
+    (cons fails cache)
+    (let* ((sp (car pins)) (p (nth 0 sp)) (alias (nth 1 sp)) (want-mod (nth 2 sp))
+           (r (get-mod p cache)) (m (car r)) (c1 (cdr r)) (imps (modinfo-imports m))
+           (ok (and (modinfo-ok m) (has imps alias) (equal (get imps alias) want-mod))))
+      (if ok
+        (check-import-pins (cdr pins) c1 fails)
+        (progn
+          (print-err (cat "[FAIL] browser-render import pin drift: " p " alias " alias " != " want-mod))
+          (check-import-pins (cdr pins) c1 (fx+ fails 1)))))))
+
+;; Check that the first N elements of list xs structurally equal the elements of want.
+(def- list-prefix-eq? ((xs any) (want any)) -> bool
+  (cond
+    ((null want) t)
+    ((and (pairp xs) (pairp want))
+     (and (ast-eq? (car xs) (car want)) (list-prefix-eq? (cdr xs) (cdr want))))
+    (t nil)))
+
+;; Verify structured guard/sub-AST pins on the 3 large production functions:
+;;   1) web_v17.aln::eval-atom-num (signature + pn17-pos mask sub-AST)
+;;   2) paint_fx.aln::blit-bitmap-raw! (signature + 4 Q4-to-pixel px-floor bindings)
+;;   3) paint_band.aln::blit-band-template! (signature + complete 7-binding guard dependency chain + outer if guard)
+;; Plus dynamic cross-checks coupling sub-expression kernels to their pinned production bodies.
+(def- check-structured-pins ((rm-defs (map str any)) (cache (map str ModInfo)) (fails i64))
+                            -> (pair i64 (map str ModInfo)) (!io !fs-ro !try)
+  (let* ((r1 (get-mod "lib/browser/web_v17.aln" cache)) (m17 (car r1)) (c1 (cdr r1))
+         (r2 (get-mod "lib/browser/paint_fx.aln" c1)) (mfx (car r2)) (c2 (cdr r2))
+         (r3 (get-mod "lib/browser/paint_band.aln" c2)) (mpb (car r3)) (c3 (cdr r3))
+         (r4 (get-mod "lib/common_util.aln" c3)) (mcu (car r4)) (c4 (cdr r4))
+         (r5 (get-mod "lib/browser/web_v15f.aln" c4)) (m15 (car r5)) (c5 (cdr r5))
+         (r6 (get-mod "lib/browser/glyph_atlas.aln" c5)) (mga (car r6)) (c6 (cdr r6))
+         ;; 1) web_v17.aln::eval-atom-num
+         (d-ean (if (has (modinfo-defs m17) "eval-atom-num") (get (modinfo-defs m17) "eval-atom-num") nil))
+         (ok-ean (and (modinfo-ok m17) (not (null d-ean)) (has rm-defs "pn17-pos")
+                      (ast-eq? (def-sig d-ean)
+                        (parse-one "(((s str) (i0 i64) (n i64) (ctx i64-vec) (plain? bool) (min-px i64) (max-px i64)) -> i64)"))
+                      (ast-contains? (def-body d-ean) (list (sym "u0") (def-body (get rm-defs "pn17-pos"))))))
+         ;; 2) paint_fx.aln::blit-bitmap-raw! (signature + 4 Q4 px-floor shift bindings)
+         (d-bbr (if (has (modinfo-defs mfx) "blit-bitmap-raw!") (get (modinfo-defs mfx) "blit-bitmap-raw!") nil))
+         (b-bbr (def-body d-bbr))
+         (want-bbr-prefix
+           (parse-one (cat "((rx0 (fxshr (q4c (lay/rectq4-x rc)) 4)) "
+                           "(ry0 (fxshr (q4c (lay/rectq4-y rc)) 4)) "
+                           "(rx1 (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4)) "
+                           "(ry1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4)))")))
+         (ok-bbr (and (modinfo-ok mfx) (not (null d-bbr))
+                      (ast-eq? (def-sig d-bbr)
+                        (parse-one "(((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (rc lay/RectQ4) (src u8-vec) (sw i64) (sh i64)) -> !u8-vec)"))
+                      (pairp b-bbr) (equal (str (car b-bbr)) "let*") (pairp (cdr b-bbr))
+                      (list-prefix-eq? (nth 1 b-bbr) want-bbr-prefix)))
+         ;; 3) paint_band.aln::blit-band-template! (signature + complete 7-binding guard chain + outer if guard)
+         (d-bbt (if (has (modinfo-defs mpb) "blit-band-template!") (get (modinfo-defs mpb) "blit-band-template!") nil))
+         (b-bbt (def-body d-bbt))
+         (want-bbt-binds
+           (if (and (has rm-defs "band-lo") (has rm-defs "band-hi"))
+             (list
+               (parse-one "(cx0 (bandtemplate-cx0 tpl))")
+               (parse-one "(cx1 (bandtemplate-cx1 tpl))")
+               (parse-one "(cw (fx- cx1 cx0))")
+               (parse-one "(row-bytes (fxshl cw 2))")
+               (list (sym "ay0") (def-body (get rm-defs "band-lo")))
+               (list (sym "ay1") (def-body (get rm-defs "band-hi")))
+               (parse-one "(blen (u8-vec-len buf))"))
+             nil))
+         (want-bbt-guard
+           (parse-one (cat "(or (fx>= ay0 ay1) (fx<= cx1 cx0) (fx<= w 0) (not (fx= w (bandtemplate-w tpl))) "
+                           "(fx< cx0 0) (fx> cx1 w) (fx> w (fxshr blen 2)) "
+                           "(if (and (fx<= w 65536) (fx<= ay1 65536)) "
+                           "(fx> (fxshl (fx* ay1 w) 2) blen) "
+                           "(fx> ay1 (fx/ blen (fxshl w 2)))) "
+                           "(not (fx= (len (bandtemplate-body1 tpl)) row-bytes)))")))
+         (bbt-inner (if (and (pairp b-bbt) (pairp (cdr b-bbt)) (pairp (cdr (cdr b-bbt)))) (nth 2 b-bbt) nil))
+         (bbt-else (if (and (pairp bbt-inner) (pairp (cdr bbt-inner)) (pairp (cdr (cdr bbt-inner)))
+                            (pairp (cdr (cdr (cdr bbt-inner))))) (nth 3 bbt-inner) nil))
+         (want-bbt-top
+           (parse-one (cat "((b1 !u8-vec) (if (fx< ay0 top-cap-end) "
+                           "(let ((off (fxshl (fx+ (fx* ay0 w) cx0) 2))) "
+                           "(if (fx= (u8-vec-len ctop) cap-need) "
+                           "(u8-vec-blit-2d buf off stride ctop (fx* (fx- ay0 y0) row-bytes) row-bytes row-bytes (fx- top-cap-end ay0)) "
+                           "(blit-cap-range! buf off stride row-bytes ay0 top-cap-end y0 y1 t caps))) buf))")))
+         (want-bbt-body
+           (parse-one (cat "((b2 !u8-vec) (if (fx< body-y0 body-y1) "
+                           "(let ((off (fxshl (fx+ (fx* body-y0 w) cx0) 2)) (rem (fx- body-y1 body-y0))) "
+                           "(if (and (fx= cx0 0) (fx= cx1 w)) "
+                           "(copy-contig-rows! b1 off rem stride (bandtemplate-body4 tpl) (bandtemplate-body1 tpl)) "
+                           "(copy-strided-rows! b1 off stride rem (bandtemplate-body1 tpl)))) b1))")))
+         (want-bbt-bot
+           (parse-one (cat "(if (fx< bot-y0 ay1) "
+                           "(let ((off (fxshl (fx+ (fx* bot-y0 w) cx0) 2))) "
+                           "(if (fx= (u8-vec-len cbot) cap-need) "
+                           "(u8-vec-blit-2d b2 off stride cbot (fx* (fx- bot-y0 bot-start0) row-bytes) row-bytes row-bytes (fx- ay1 bot-y0)) "
+                           "(blit-cap-range! b2 off stride row-bytes bot-y0 ay1 y0 y1 nil caps))) b2)")))
+         (ok-bbt (and (modinfo-ok mpb) (not (null d-bbt)) (not (null want-bbt-binds))
+                      (ast-eq? (def-sig d-bbt)
+                        (parse-one "(((buf !u8-vec) (w i64) (cy0 i64) (cy1 i64) (y0 i64) (y1 i64) (tpl BandTemplate)) -> !u8-vec)"))
+                      (pairp b-bbt) (equal (str (car b-bbt)) "let*")
+                      (ast-eq? (nth 1 b-bbt) want-bbt-binds)
+                      (pairp bbt-inner) (equal (str (car bbt-inner)) "if")
+                      (pairp (cdr bbt-inner)) (pairp (cdr (cdr bbt-inner)))
+                      (ast-eq? (nth 1 bbt-inner) want-bbt-guard)
+                      (ast-eq? (nth 2 bbt-inner) (sym "buf"))
+                      (not (null bbt-else))
+                      (ast-contains? bbt-else
+                        (parse-one (cat "(top-cap-end (let* ((m (fx+ (fx+ (fxshr y0 1) (fxshr y1 1)) "
+                                        "(fxshr (fx+ (fxand y0 1) (fx+ (fxand y1 1) 1)) 1))) "
+                                        "(t0 (if (fx< top-end0 m) top-end0 m))) (if (fx< t0 ay1) t0 ay1)))")))
+                      (ast-contains? bbt-else (parse-one "(body-y0 (if (fx> top-end0 ay0) top-end0 ay0))"))
+                      (ast-contains? bbt-else (parse-one "(body-y1 (if (fx< bot-start0 ay1) bot-start0 ay1))"))
+                      (ast-contains? bbt-else
+                        (parse-one "(bot-y0 (let ((b0 (if (fx> bot-start0 top-cap-end) bot-start0 top-cap-end))) (if (fx> b0 ay0) b0 ay0)))"))
+                      (ast-contains? bbt-else (parse-one "(stride (fxshl w 2))"))
+                      (ast-contains? bbt-else want-bbt-top)
+                      (ast-contains? bbt-else want-bbt-body)
+                      (ast-contains? bbt-else want-bbt-bot)))
+         ;; 4) Dynamic structural cross-checks coupling sub-expression kernels directly to production bodies.
+         (ok-cross
+           (and (has (modinfo-defs mcu) "clampi") (has rm-defs "clamp-px")
+                (ast-eq? (get (modinfo-defs mcu) "clampi") (get rm-defs "clamp-px"))
+                (has (modinfo-defs m15) "fill-u32-1!") (has rm-defs "u64-lane?")
+                (ast-contains? (def-body (get (modinfo-defs m15) "fill-u32-1!")) (def-body (get rm-defs "u64-lane?")))
+                (has (modinfo-defs m15) "blend-row!")
+                (ast-contains? (def-body (get (modinfo-defs m15) "blend-row!"))
+                  (parse-one "(fill-u32-1! buf off (fx+ off (fxshl cnt 2)) (fxand ent 4294967295))"))
+                (has (modinfo-defs m15) "blend-span!")
+                (ast-contains? (def-body (get (modinfo-defs m15) "blend-span!"))
+                  (parse-one "(blend-row! buf (fxshl (fx+ (fx* y bw) x0) 2) (fx- x1 x0) ent)"))
+                (has (modinfo-defs mga) "pat-range-base") (has rm-defs "px-off")
+                (ast-contains? (def-body (get (modinfo-defs mga) "pat-range-base")) (def-body (get rm-defs "px-off")))
+                (has (modinfo-defs m17) "scale-num-expr") (has rm-defs "pn17-fv") (has rm-defs "pn17-iv")
+                (ast-contains? (def-body (get (modinfo-defs m17) "scale-num-expr")) (def-body (get rm-defs "pn17-fv")))
+                (ast-contains? (def-body (get (modinfo-defs m17) "scale-num-expr")) (def-body (get rm-defs "pn17-iv")))
+                (has (modinfo-defs m17) "scan-num-go") (has rm-defs "num-fv-next") (has rm-defs "num-sc-next")
+                (ast-contains? (def-body (get (modinfo-defs m17) "scan-num-go")) (def-body (get rm-defs "num-fv-next")))
+                (ast-contains? (def-body (get (modinfo-defs m17) "scan-num-go"))
+                  (subst-ast (def-body (get rm-defs "num-sc-next")) (file-helper-rules "lib/browser/web_v17.aln")))))
+         (f1 (if ok-ean fails (progn (print-err "[FAIL] browser-render structured pin drift: lib/browser/web_v17.aln::eval-atom-num") (fx+ fails 1))))
+         (f2 (if ok-bbr f1 (progn (print-err "[FAIL] browser-render structured pin drift: lib/browser/paint_fx.aln::blit-bitmap-raw!") (fx+ f1 1))))
+         (f3 (if ok-bbt f2 (progn (print-err "[FAIL] browser-render structured guard-chain drift: lib/browser/paint_band.aln::blit-band-template!") (fx+ f2 1))))
+         (f4 (if ok-cross f3 (progn (print-err "[FAIL] browser-render sub-expression cross-check drift") (fx+ f3 1)))))
+    (cons f4 c6)))
+
+;; Locate build/alien-lean in cwd or on PATH (for isolated snapshot directories).
+(def- find-alien-lean () -> str (!exec !fs-ro)
+  (let ((local (sh/abs-path "build/alien-lean")))
+    (if (sh/exec-p local)
+      local
+      (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v alien-lean 2>/dev/null || true") "")))
+        (s/trim (at r 1))))))
+
+;; Run fresh alien-lean extraction on lib/browser/render_math.aln and compare (or update).
+(def- check-lean-extract ((lean-bin str) (update bool)) -> i64 (!io !fs !exec !try)
+  (sh/with-temp-dir "browser-render-ext"
+    (lambda ((dir str))
+      (let* ((out (sh/path-join dir "BrowserRenderMathExtracted.lean"))
+             (target "bench/verify/browser/BrowserRenderMathExtracted.lean")
+             (r (sh/exec-cmd (list lean-bin "--file" "lib/browser/render_math.aln"
+                                   "--module" "BrowserRenderMathExtracted"
+                                   "--import-prelude" "--out" out) "")))
+        (if (not (fx= (at r 0) 0))
+          (progn (print-err (cat "[FAIL] alien-lean BrowserRenderMathExtracted: " (at r 1) (at r 2))) 1)
+          (let ((fresh (sh/read-file-or out "")) (old (sh/read-file-or target "")))
+            (cond
+              ((and (fx> (len fresh) 0) (equal fresh old)) 0)
+              ((and update (fx> (len fresh) 0) (sh/write-atomic target fresh 420))
+               (progn (print (cat "Updated " target)) 0))
+              (update (progn (print-err (cat "[FAIL] cannot write " target)) 1))
+              (t (progn (print-err (cat "[FAIL] " target " drifted from lib/browser/render_math.aln (rerun with --update)")) 1)))))))))
+
+;; Entry point: verify 42-export closed-world bijection, 35 production pins, 7 import + 5 transitive pins, and extraction.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (update (equal args (list "--update")))
+         (lean-bin (find-alien-lean)))
+    (cond
+      ((and (not update) (not (null args)) (not (equal args (list "--check"))))
+       (progn (print-err "usage: check-browser-render-extraction.aln [--check|--update]") 2))
+      ((fx= (len lean-bin) 0)
+       (progn (print-err "[FAIL] browser-render extraction: build/alien-lean not found") 1))
+      (t
+       (let* ((rm (load-mod "lib/browser/render_math.aln"))
+              (rm-defs (modinfo-defs rm))
+              (direct (direct-mirror-specs))
+              (comp (rm-compound-pins))
+              (f0 (check-rm-bijection rm direct comp))
+              (r1 (check-direct-mirrors direct rm-defs (map) f0))
+              (f2 (check-rm-compound-pins comp rm-defs (car r1)))
+              (r3 (check-def-pins "compound" (exact-def-pins) (cdr r1) f2))
+              (r4 (check-import-pins (import-pins) (cdr r3) (car r3)))
+              (r5 (check-def-pins "transitive helper" (transitive-helper-pins) (cdr r4) (car r4)))
+              (r6 (check-structured-pins rm-defs (cdr r5) (car r5)))
+              (f7 (fx+ (car r6) (check-lean-extract lean-bin update))))
+         (if (fx= f7 0)
+           (progn
+             (print "[PASS] browser-render-math: 42/42 mirrored kernels (21 direct + 21 compound), 35/35 production pins (10 files), 7/7 imports + 5/5 transitive helpers (common_util, limits), and BrowserRenderMathExtracted.lean byte-exact")
+             0)
+           1))))))
