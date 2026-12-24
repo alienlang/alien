@@ -84,6 +84,18 @@ AM_OUT_LINK void *am_arena_alloc_raw(AmArena *a, size_t bytes) {
 }
 #endif
 
+/* Reserve a header and aligned payload without touching payload bytes. */
+static inline AmObjHdr *am_arena_alloc_obj_header(AmArena *a, uint8_t kind_tag, uint32_t payload_len) {
+    size_t total = 8U + (size_t)payload_len;
+    if (total < (size_t)payload_len) return NULL;
+    AmObjHdr *h = (AmObjHdr *)am_arena_alloc_raw(a, total);
+    if (h != NULL) {
+        AmObjHdr hdr = {kind_tag, a->arena_id, 0, payload_len};
+        *h = hdr;
+    }
+    return h;
+}
+
 /* Allocates a headered object with payload_len payload bytes (zero-filled). */
 #if defined(AM_WASM_AOT_ONLY) && defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
 AmObjHdr *am_arena_alloc_obj(AmArena *a, uint8_t kind_tag, uint32_t payload_len);
@@ -94,21 +106,8 @@ AM_OUT_LINK
 static inline
 #endif
 AmObjHdr *am_arena_alloc_obj(AmArena *a, uint8_t kind_tag, uint32_t payload_len) {
-    if (a == NULL || a->base == NULL || a->used > a->cap) {
-        return NULL;
-    }
-    size_t aligned = am_align8((size_t)payload_len);
-    size_t total = 8U + aligned;
-    if (aligned < (size_t)payload_len || total < aligned || total > a->cap - a->used) {
-        return NULL;
-    }
-    AmObjHdr *h = (AmObjHdr *)(void *)(a->base + a->used);
-    a->used += total;
-    h->kind_tag = kind_tag;
-    h->arena_id = a->arena_id;
-    h->flags = 0;
-    h->payload_len = payload_len;
-    am_memset((uint8_t *)h + 8, 0, aligned);
+    AmObjHdr *h = am_arena_alloc_obj_header(a, kind_tag, payload_len);
+    if (h != NULL) am_memset((uint8_t *)h + 8U, 0, am_align8((size_t)payload_len));
     return h;
 }
 #endif
@@ -125,23 +124,10 @@ AM_OUT_LINK
 static inline
 #endif
 AmObjHdr *am_arena_alloc_obj_uninit(AmArena *a, uint8_t kind_tag, uint32_t payload_len) {
-    if (a == NULL || a->base == NULL || a->used > a->cap) {
-        return NULL;
-    }
-    size_t aligned = am_align8((size_t)payload_len);
-    size_t total = 8U + aligned;
-    if (aligned < (size_t)payload_len || total < aligned || total > a->cap - a->used) {
-        return NULL;
-    }
-    AmObjHdr *h = (AmObjHdr *)(void *)(a->base + a->used);
-    a->used += total;
-    h->kind_tag = kind_tag;
-    h->arena_id = a->arena_id;
-    h->flags = 0;
-    h->payload_len = payload_len;
-    size_t pad = aligned - (size_t)payload_len;
-    if (pad != 0U) {
-        am_memset((uint8_t *)h + 8U + payload_len, 0, pad);
+    AmObjHdr *h = am_arena_alloc_obj_header(a, kind_tag, payload_len);
+    if (h != NULL) {
+        size_t pad = am_align8((size_t)payload_len) - (size_t)payload_len;
+        if (pad != 0U) am_memset((uint8_t *)h + 8U + payload_len, 0, pad);
     }
     return h;
 }

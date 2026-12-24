@@ -429,7 +429,8 @@
                        "n++; "
                        "} else { bad++; sym = line; } "
                        "if (sym ~ /^_?(am_vm_|am_bc_|am_reload_|am_app_load_bytecode|am_app_hot_reload|am_dev_tape_|am_ios_host_load_bytecode|am_ios_host_hot_reload|am_ios_host_tape_)/ || "
-                       "sym ~ /(loadBytecodeData:|hotReload|GestureTape|gestureTapeCount|DevErrorHud)/) print line } "
+                       "sym ~ /(loadBytecodeData:|hotReload|GestureTape|gestureTapeCount|[Dd]evErrorHud)/) "
+                       "print line } "
                        "END { if (n == 0 || bad > 0) exit 2 }"))
          (hits (must-exec-input (list "awk" program) symbols (cat "scan nonempty nm output " label))))
     (if (equal hits "")
@@ -1555,7 +1556,7 @@
     (print (cat "[PASS] wrote " (cliopts-out-path opts)))
     0))
 
-;; Build prebuilt iphoneos ARM64 UIKit host static libraries (-O1 debug and -Os AOT-only release).
+;; Build prebuilt iPhoneOS ARM64 UIKit host static libraries (-O1 debug and -Oz AOT-only release).
 (def- build-macos-ios-dbg-c-objs ((srcs (list str)) (d-dbg str) (idx i64)) -> i64 (!exec !io)
   (if (null srcs)
     0
@@ -1566,16 +1567,20 @@
                  (cat "ios clang -O1 " s))
       (build-macos-ios-dbg-c-objs (cdr srcs) d-dbg (+ idx 1)))))
 
+;; Favor total Mach-O size: on ARM64, outlined thunks trade text for relocations and unwind records.
+(def- ios-size-flags () -> (list str)
+  (list "-Oz" "-mno-outline"))
+
 ;; Compile the VM-free iOS runtime objects used by AOT-only release links.
 (def- build-macos-ios-rel-c-objs ((srcs (list str)) (d-rel str) (idx i64)) -> i64 (!exec !io)
   (if (null srcs)
     0
     (let ((s (car srcs)))
-      (must-exec (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
-                       "-std=c11" "-Os" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
-                       "-Iext/touch/core" "-Iext/touch/ios"
-                       "-c" s "-o" (cat d-rel "/c_" (str idx) ".o"))
-                 (cat "ios clang -Os AOT-only " s))
+      (must-exec (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
+                              "-std=c11" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY")
+                         (ios-size-flags)
+                         (list "-Iext/touch/core" "-Iext/touch/ios" "-c" s "-o" (cat d-rel "/c_" (str idx) ".o")))
+                 (cat "ios clang -Oz AOT-only " s))
       (build-macos-ios-rel-c-objs (cdr srcs) d-rel (+ idx 1)))))
 
 ;; Build both UIKit archives before timing the per-app links.
@@ -1585,7 +1590,7 @@
          (_ (must-exec (list "mkdir" "-p" d-dbg d-rel) "mkdir ios rt libs")))
     (build-macos-ios-dbg-c-objs (core-ios-uikit-dbg-srcs) d-dbg 0)
     (build-macos-ios-rel-c-objs (core-ios-uikit-aot-srcs) d-rel 0)
-    ;; Compile AMUIKitHost.m and minimal UIKit AOT main.m for debug (-O1) and AOT-only release (-Os)
+    ;; Compile AMUIKitHost.m and minimal UIKit AOT main.m for debug (-O1) and AOT-only size release.
     (must-exec (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
                      "-fobjc-arc" "-O1" "-Iext/touch/core" "-Iext/touch/ios"
                      "-c" "ext/touch/ios/AMUIKitHost.m" "-o" (cat d-dbg "/AMUIKitHost.o"))
@@ -1594,16 +1599,14 @@
                      "-fobjc-arc" "-O1" "-Iext/touch/core" "-Iext/touch/ios"
                      "-c" main-m "-o" (cat d-dbg "/main.o"))
                "ios clang -O1 main.m")
-    (must-exec (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
-                     "-fobjc-arc" "-Os" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
-                     "-Iext/touch/core" "-Iext/touch/ios"
-                     "-c" "ext/touch/ios/AMUIKitHost.m" "-o" (cat d-rel "/AMUIKitHost.o"))
-               "ios clang -Os AOT-only AMUIKitHost.m")
-    (must-exec (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
-                     "-fobjc-arc" "-Os" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
-                     "-Iext/touch/core" "-Iext/touch/ios"
-                     "-c" main-m "-o" (cat d-rel "/main.o"))
-               "ios clang -Os AOT-only main.m")
+    (let ((cmd (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
+                             "-fobjc-arc" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
+                             "-Iext/touch/core" "-Iext/touch/ios")
+                       (ios-size-flags))))
+      (must-exec (append cmd (list "-c" "ext/touch/ios/AMUIKitHost.m" "-o" (cat d-rel "/AMUIKitHost.o")))
+                 "ios clang -Oz AOT-only AMUIKitHost.m")
+      (must-exec (append cmd (list "-c" main-m "-o" (cat d-rel "/main.o")))
+                 "ios clang -Oz AOT-only main.m"))
     (let ((leaf-o (cat work-dir "/am_ios_leaf_s_ios_arm64.o"))
           (core-o (cat work-dir "/am_core_leaf_s_ios_arm64.o"))
           (aot-o (cat work-dir "/am_core_aot_leaf_s_ios_arm64.o"))
@@ -1644,12 +1647,13 @@
 ;; Build the full UIKit engine and app in one Clang invocation without shell parsing.
 (def- ios-full-link ((opt str) (input str) (main-m str) (out str) (release bool)
                      (leaf-objs (list str))) -> (list str)
-  (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
-                "-fobjc-arc" opt "-Iext/touch/core" "-Iext/touch/ios" input)
-    (append (if release
-              (append (list "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY" "-Wl,-dead_strip") (core-ios-uikit-aot-srcs))
-              (core-ios-uikit-dbg-srcs))
-      (append leaf-objs (append (list "ext/touch/ios/AMUIKitHost.m" main-m) (append (ios-frameworks) (list "-o" out)))))))
+  (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0" "-fobjc-arc")
+    (if (equal opt "-Os") (ios-size-flags) (list opt))
+    (list "-Iext/touch/core" "-Iext/touch/ios" input)
+    (if release
+      (append (list "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY" "-Wl,-dead_strip") (core-ios-uikit-aot-srcs))
+      (core-ios-uikit-dbg-srcs))
+    leaf-objs (list "ext/touch/ios/AMUIKitHost.m" main-m) (ios-frameworks) (list "-o" out)))
 
 ;; Benchmark full from-scratch engine + app build on Apple Silicon macOS (AlienPic & PulseFeed).
 (def- bench-macos-from-scratch ((id str) (src str) (d str) (bdir str) (main-m str)
@@ -1749,7 +1753,7 @@
                                     (append (ios-frameworks) (list "-o" bin-o1))))
                       bin-o1 fast-w fast-n (cat id " arm64 link -O1")))
          ;; Note: _linked_release_o2 and _linked_release_os link the same Direct ARM64 .o against
-         ;; the same -Os UIKit archive (kept as separate v1 schema keys; link-time -O2/-Os is equivalent).
+         ;; the same size-optimized UIKit archive (separate v1 schema keys; link-time -O2/-Os is equivalent).
          (st-arm-o2 (measure-macho-release (list ios-o bin-o2)
                       (list (list emit-arm64 src ios-o "app" "ios" "wave3")
                             (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64"
@@ -1983,6 +1987,8 @@
          (dirty-unparsed (xa-try (lambda () -> i64 (verify-nm-symbols "not-a-valid-nm-row\n" "fixture"))))
          (dirty-tape (xa-try (lambda () -> i64 (verify-nm-symbols "00000010 T _am_dev_tape_init\n" "fixture"))))
          (dirty-objc (xa-try (lambda () -> i64 (verify-nm-symbols "00000010 t -[AMUIKitHost hotReloadDiffWithBytecodeData:]\n" "fixture"))))
+         (hud-symbol "00000010 s _OBJC_IVAR_$_AMUIKitViewController._devErrorHudLabel\n")
+         (dirty-hud (xa-try (lambda () -> i64 (verify-nm-symbols hud-symbol "fixture"))))
          (valid-dex (make-dex-fixture "035" 0 1 2 111 107))
          (valid-mutf8-nul (make-dex-fixture "035" 0 1 1 192 128))
          (valid-swapped (make-dex-fixture-2str 159 156 (list 1 66 0 1 65 0)))
@@ -2022,7 +2028,7 @@
              (eq (at absent 0) 'err) (eq (at dirty-nameless 0) 'err)
              (eq (at dirty-vm 0) 'err) (eq (at dirty-delta 0) 'err)
              (eq (at dirty-leadsp 0) 'err) (eq (at dirty-unparsed 0) 'err)
-             (eq (at dirty-tape 0) 'err) (eq (at dirty-objc 0) 'err)
+             (eq (at dirty-tape 0) 'err) (eq (at dirty-objc 0) 'err) (eq (at dirty-hud 0) 'err)
              (eq (at dex-bad-ver 0) 'err) (eq (at dex-bad-041 0) 'err)
              (eq (at dex-bad-map 0) 'err) (eq (at dex-bad-cnt 0) 'err)
              (eq (at dex-bad-ovl 0) 'err) (eq (at dex-bad-str 0) 'err)

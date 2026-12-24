@@ -211,7 +211,9 @@ static UIFontWeight weight(int32_t w) {
  * contentSizeCategoryDidChange: flushes both. */
 @property(nonatomic, strong) NSCache<NSNumber *, NSDictionary<NSAttributedStringKey, id> *> *measureAttrCache;
 @property(nonatomic, strong) NSCache<NSString *, NSNumber *> *measureSizeCache;
+#if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
 @property(nonatomic, strong) UILabel *devErrorHudLabel;
+#endif
 - (void)sampleScroll:(AMUIKitNode *)node retry:(BOOL)retry;
 - (void)stopAnimDisplayLink;
 - (void)onAnimDisplayLink:(CADisplayLink *)link;

@@ -19,7 +19,16 @@ These measurements use public repository apps: the multi-screen [AlienPic](../..
 
 The ejected AlienPic projects contain 10,078 SwiftUI source lines and 10,594 Compose source lines versus 737 shared Alien source lines. For PulseFeed those counts are 52 SwiftUI, 3,964 Compose, and 16 Alien (standalone SwiftUI eject uses sound direct-native lowering in `aot_direct_native.aln`; Compose eject emits `PulseFeedDirectView` using Compose Foundation `BasicText` + lazy `PulseFeedKernel` so R8 strips unused runtime to 772,299 B APK and 1,255,764 B `classes.dex` while preserving the full `StateHolder`/oracle API). These are physical lines, including generated runtime and entry points. They exclude build manifests and do not estimate how much handwritten Swift or Kotlin a developer would need.
 
-Object-only builds do less work than executable and APK builds. Do not interpret ratios between them as end-to-end build speedups. Likewise, C11 and direct ARM64 UIKit binaries include a statically linked Touch engine, whereas the handwritten SwiftUI binary links OS frameworks. In the iOS schema, `alien_direct_arm64_linked_release_o2` and `alien_direct_arm64_linked_release_os` link the same Direct ARM64 object against the same `-Os` UIKit archive (link-time `-O2`/`-Os` is equivalent; small timing differences are measurement noise). The linked PulseFeed build is larger than handwritten SwiftUI, and generated SwiftUI and Compose compile-time and footprint reductions are `Active WIP`.
+Object-only builds do less work than executable and APK builds. Do not interpret ratios between them as end-to-end
+build speedups. C11 and Direct ARM64 UIKit binaries include a statically linked Touch engine, whereas the handwritten
+SwiftUI binary links OS frameworks. In the iOS schema, `alien_direct_arm64_linked_release_o2` and
+`alien_direct_arm64_linked_release_os` link the same Direct ARM64 object against the same UIKit archive.
+Link-time `-O2` and `-Os` are equivalent here; small timing differences are measurement noise.
+
+Fresh builds compile the archive's C and Objective-C with `-Oz -mno-outline`. The Direct ARM64 full size build uses the
+same flags. The full C11 `-O2` build remains an all-`-O2` comparison. The archived executable sizes were captured before
+this flag change. The linked PulseFeed build is larger than handwritten SwiftUI, and generated SwiftUI and Compose
+compile-time and footprint reductions remain `Active WIP`.
 
 ## Reproduce
 
