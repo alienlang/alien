@@ -2,7 +2,7 @@
 
 Status: **Shipped / Archived Historical Design Record** (v3 unanimously approved and fully merged on `main` across `T18A..T18F2` plus `Wave-T19` codebase porting; see live language docs in [`docs/language-guide.md`](../../language-guide.md)).
 
-- **Landed commits:** `T18A` (`e38088135`, `dac8797f8`), `T18B` (`0b7ba1365`), `T18C` (`9c5b29928`), `T18D` (`6046ba522`), `T18E` (`031d5590b`), `T18F1` (`2efdda55b`), `T18F2` (`9a1899d2a`), and `T19` Tracks 1-3 (`e8bc9f371`, `6f128fd07`).
+- **Landed commits:** `T18A` (`5a3b66452`, `e7cf4c0ca`), `T18B` (`84e7d6e2c`), `T18C` (`9e1575f97`), `T18D` (`31ed7a39a`), `T18E` (`473d0e2fa`), `T18F1` (`e18cb91b3`), `T18F2` (`1bfc44658`), and `T19` Tracks 1-3 (`79bec042a`, `f2b7834de`).
 - **Landed compiler modules:** `src/comp/xa_comp_mpat.aln`, `src/comp/xa_comp_mty.aln`, `src/comp/xa_comp_tref.aln`, `src/comp/xa_comp_trdyn.aln`, and `src/comp/xa_comp_borrow.aln` (plus `_t18b` tool shards).
 
 ## Table of Contents
@@ -38,7 +38,7 @@ Status: **Shipped / Archived Historical Design Record** (v3 unanimously approved
 
 ## 1. Ground Truth: What Exists Today
 
-Audited against baseline `5b491e922` / `bce5cd48b` (168 `COMPILER_MODULES`) across `src/comp/xa_comp_mac_match.aln`, trait lowering, uniqueness/FBIP, and heterogeneous list typing.
+Audited against baseline `3640ca5ac` / `e1a8e5607` (168 `COMPILER_MODULES`) across `src/comp/xa_comp_mac_match.aln`, trait lowering, uniqueness/FBIP, and heterogeneous list typing.
 
 ---
 
@@ -68,7 +68,7 @@ Adds `(&T)` parameter annotations preventing mutation, consumption, or escape pa
 
 ## 6. Pillar C2: Branch-Merge FBIP
 
-Extends `xa-air-l-uniq-walk` (`18db3f48c` / `bc87b4c2d`) so affine uniqueness joins cleanly across `if`/`cond`/`match` branches where each branch consumes or preserves uniqueness consistently.
+Extends `xa-air-l-uniq-walk` (`18db3f48c` / `be8736c87`) so affine uniqueness joins cleanly across `if`/`cond`/`match` branches where each branch consumes or preserves uniqueness consistently.
 
 ---
 
@@ -112,7 +112,7 @@ Verified by `tests/regress/` (`t18a_*`, `t18b_*`, `t18c_*`), tool self-tests (`x
 
 ### 13.1 Porting Status
 
-Completed across Wave-T19 Tracks 1-3 (`e8bc9f371`, `6f128fd07`): adopted record patterns, `if-some`/`when-some`, `&T` read-only borrows, branch-merge FBIP, and effect-trait/`dyn` showcases across `lib/` and `examples/`.
+Completed across Wave-T19 Tracks 1-3 (`79bec042a`, `f2b7834de`): adopted record patterns, `if-some`/`when-some`, `&T` read-only borrows, branch-merge FBIP, and effect-trait/`dyn` showcases across `lib/` and `examples/`.
 
 ---
 

@@ -269,11 +269,11 @@ Each gate runs and reports separately:
 
 ### 6.2 Real-World Perf-Guard First & Ablated Benchmark Protocol
 
-- **Baseline:** SHA `9a0d9531fa` (`origin/main`), identical `-O2` flags, pinned dedicated x86-64 host (report CPU, OS, SSE2/AVX2/AVX-512), quiet window, warm steady state (separate Node `wasm32` JIT warmup), paired interleaved ABBA reporting median, IQR/spread, ratio (never min), out-of-tree temporary harness.
+- **Baseline:** SHA `59fda34fd3` (`origin/main`), identical `-O2` flags, pinned dedicated x86-64 host (report CPU, OS, SSE2/AVX2/AVX-512), quiet window, warm steady state (separate Node `wasm32` JIT warmup), paired interleaved ABBA reporting median, IQR/spread, ratio (never min), out-of-tree temporary harness.
 - **Row Group 1 (Real-World Perf-Guard & Compiler Health, Reported FIRST):** `make check-perf-guard`: `0` FAIL, `0` budget raises (`compile_insns` within 5% ceiling, `runtime_insns`, `size.compiler.bytes`, `size.compiler.text`, `size.src.loc`, stripped binary bytes, compile RSS).
 - **Row Group 2 (Ablation Matrix: Baseline vs Pillar 1 Only vs Pillar 2 Only vs Pillar 1+2 Combined):** maps and Path 1B copy/fill at `N = 0, 1, 3, 5, 7, 15, 17, 31, 33, 63, 65, 127, 255, 1000` on `u8-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `i64-vec`, incl. worst-case lap traffic (`N = W + 1`, e.g. `N = 65` on `W = 64`), short-trip/aliased fallback (`N = 0, 1, 3`), and `N = 65536`.
   - `cell-accum` and `ro-coeff` on fast and aliased paths; per-function `.text` (x86-64, AArch64) and `.wasm` (raw, gzipped) bytes; `qemu-aarch64` numbers are instruction counts, never native wall-clock.
-  - **Phase-2 Follow-Up Baseline (`ce30a53955`) & Documented Microarchitectural Tradeoff** (Zen 4):
+  - **Phase-2 Follow-Up Baseline (`a393474d2b`) & Documented Microarchitectural Tradeoff** (Zen 4):
     - Real-world apps Pareto-positive or neutral (`dom_jpeg` `-0.140%` insns / `-0.179%` branches, `dom_png` `-0.013%` / `-0.049%`, `dom_fft`/`dom_html5`/`pg_sci` within `+/-0.013%`, `-Os`/Wasm32 `+0 B`); constant-`n` non-aligned `f64 (fx>=)` loops win (`n = 15`: `-29.1%` insns, `-17%` to `-25%` cycles; `n = 31`: `-27.1%`, `-13.6%`), as do runtime-`n` calls without immediate tail readback (`d[0]` readback at `n = 15`: `-22%` cycles).
   - **Documented Non-Pareto Cases:** runtime-`n` non-aligned calls immediately reading `d[n-1]` (`n = 15`: `+13%` to `+20%` cycles, store-to-load forwarding stalls `ls_bad_status2.stli_other` `0.62M -> 2.47M`).
     - Synthetic `+1` ramp `sweep128` (`n = 1..128`): cycles up on `AVX-512` (`-11.29%` insns / `-12.57%` branches, `+14%` to `+20%` cycles), `AVX2` (`-1.84%` / `+3.13%`, `+9%` to `+12%`), `SSE2` (`-1.05%` / `-1.79%`, `+9%` to `+12%`), correlating with `ex_ret_brn_misp`.

@@ -1,6 +1,6 @@
 # Alien Translation Validation (`--verify-compile`) Design
 
-**Status:** Approved v19 (unanimous 3-LLM adversarial design review: `0C/0H/0M/0L`; target baseline `origin/main` `38e4b50611`).
+**Status:** Approved v19 (unanimous 3-LLM adversarial design review: `0C/0H/0M/0L`; target baseline `origin/main` `aee6a94967`).
 **Proof Checker:** Lean 4.36.0 (`Init`-only, `0 sorry`, standard Lean core axioms `propext`/`Classical.choice`/`Quot.sound` only, zero `native_decide` / `Lean.ofReduceBool` / `Lean.trustCompiler`).
 **Scope:** Per-compilation, fail-closed translation validation across Stage 1 (Unoptimized AIR-H -> Optimized AIR-H -> AIR-L), Stage 2 (AIR-L -> Native MIR + RA), and Stage 3 (End-to-End Wasm32 `.wasm` Binary Certificate) across `x86_64-linux`, `aarch64-linux`, and `wasm32-unknown-unknown`.
 

@@ -1,11 +1,11 @@
 # Alien Codebase Weight, Growth Velocity, and Low-Value LOC Audit
 
 Point-in-time read-only codebase weight, growth velocity, and signal-density audit of
-`github.com/alienlang/alien` at baseline commit `b59960a9b940783ac7fa2c06599cfe90f9733f57` (2026-12-23 UTC).
+`github.com/alienlang/alien` at baseline commit `eb628a9e109b7636b74826758164c1373586a4df` (2026-12-23 UTC).
 Subsequent follow-through commits on `main` already implemented several top recommendations from this audit,
-including untracking `src/xa_compiler_all.aln` (`d4eff865`), compacting `bench/**/*.json` (`59477a46`),
-adding `tools/scripts/loc_hygiene.aln` (`f058441d`), and extracting niche scientific packages to
-`alienlang/alien-sci` (`61159249`).
+including untracking `src/xa_compiler_all.aln` (`8a4cc214`), compacting `bench/**/*.json` (`59ac5a98`),
+adding `tools/scripts/loc_hygiene.aln` (`d0c255bd`), and extracting niche scientific packages to
+`alienlang/alien-sci` (`fab6e91b`).
 
 ## 1. Executive Summary
 
@@ -13,7 +13,7 @@ The Alien repository currently totals 8,192,763 text LOC (521.3 MB of text plus 
 
 1. Raw LOC overstates hand-written code by roughly 1.05 million LOC (12.8 percent). Checked-in build artifacts, pretty-printed benchmark JSON dumps, mechanically extracted Lean mirrors, curated rendered examples, and external conformance test vectors account for 1,047,067 LOC. The single largest artifact is src/xa_compiler_all.aln (577,949 LOC, 7.05 percent of the entire repo), which is a 1:1 concatenation of the 261 modular src/*.aln files and double-counts every compiler diff.
 2. Underlying organic growth is roughly 280k LOC per day and accelerating, temporarily masked by one-time
-   PTX deletions. Over the recent 72-hour window (893 commits from a90cdb2b74 to b59960a9b9), headline repo
+   PTX deletions. Over the recent 72-hour window (893 commits from a4a4b0b2af to eb628a9e10), headline repo
    LOC appeared to fall by 102,629 LOC ONLY because Pure-Alien GPU burn-down waves retired 1,015,049 LOC of
    checked-in PTX header monoliths in ext/ml/. Excluding ext/ deletions and src/xa_compiler_all.aln
    double-counting, organic growth across the rest of the repository was +841,624 LOC in ~72 hours and
@@ -30,7 +30,7 @@ The Alien repository currently totals 8,192,763 text LOC (521.3 MB of text plus 
 
 ## 2. Repo-Wide Weight Distribution and Effective Source LOC
 
-### Top-Level Directory Breakdown (origin/main at b59960a9b9)
+### Top-Level Directory Breakdown (origin/main at eb628a9e10)
 
 - tests/: 1,963,989 LOC (23.97 percent), 11,707 text files, 227 binary files, 127.39 MB text. Primarily Pure Alien .aln (1,888,848 LOC across 7,086 files), plus .txt test vectors (27,442 LOC), C-ABI interop tests (14,224 LOC), and 4,336 tiny .expected files (11,714 LOC).
 - lib/: 1,868,987 LOC (22.81 percent), 2,432 text files, 0 binary files, 118.18 MB text. Contains 1,847,000 LOC of .aln across 2,416 modules, plus 17,650 LOC across two misplaced Lean 4 proof files (lib/browser/verify_sec_theorems.lean and lib/touch/verify_touch_theorems.lean) and 3,255 LOC of Markdown docs.
@@ -71,10 +71,10 @@ Separating hand-written engineering code from derived or data artifacts clarifie
 
 Measuring net git deltas on origin/main reveals a striking divergence between headline LOC (which looks flat or negative due to giant cleanups) and true organic authoring velocity:
 
-- Last 30 days (74db74d495 to b59960a9b9, 6,457 commits): +7,741,146 raw net LOC (+7,312,584 excluding src/xa_compiler_all.aln; +6,724,907 excluding both xa_compiler_all.aln and ext/). Virtually the entire 8.19M-LOC repository was built at a sustained average of roughly 258k LOC per day.
-- Last 14 days (18798f1ee6 to b59960a9b9, 4,718 commits): raw net -9,835,236 LOC only because docs/ shed -12,730,840 LOC (pruning full-repo docs/rendered/) and ext/ shed -521,035 LOC. Meanwhile, tests/ grew +1,019,124 LOC, lib/ grew +849,692 LOC, bench/ grew +797,324 LOC, modular src/ grew +206,487 LOC (+410,445 raw with xa_compiler_all.aln), examples/ grew +193,195 LOC, and tools/ grew +142,557 LOC.
-- Last 7 days (0eb1e56be7 to b59960a9b9, 2,075 commits): raw net -16,759,810 LOC due to -17,269,647 LOC pruned in docs/ and -881,344 LOC retired in ext/. Organic growth across the remaining directories was +1,391,181 LOC (~199k LOC/day): tests/ +482,511, bench/ +482,022, lib/ +173,383, modular src/ +68,605 (+137,232 raw), tools/ +61,044, examples/ +51,835.
-- Last ~72 hours (a90cdb2b74 to b59960a9b9, 893 commits): raw net -102,629 LOC ONLY because ext/ml/ deleted -1,015,049 LOC of checked-in PTX .h monoliths across pure-Alien GPU header retirement passes. Excluding ext/ and src/xa_compiler_all.aln (+70,796), organic growth surged to +841,624 LOC (~280k LOC/day):
+- Last 30 days (a3674b8ed3 to eb628a9e10, 6,457 commits): +7,741,146 raw net LOC (+7,312,584 excluding src/xa_compiler_all.aln; +6,724,907 excluding both xa_compiler_all.aln and ext/). Virtually the entire 8.19M-LOC repository was built at a sustained average of roughly 258k LOC per day.
+- Last 14 days (21b17e22eb to eb628a9e10, 4,718 commits): raw net -9,835,236 LOC only because docs/ shed -12,730,840 LOC (pruning full-repo docs/rendered/) and ext/ shed -521,035 LOC. Meanwhile, tests/ grew +1,019,124 LOC, lib/ grew +849,692 LOC, bench/ grew +797,324 LOC, modular src/ grew +206,487 LOC (+410,445 raw with xa_compiler_all.aln), examples/ grew +193,195 LOC, and tools/ grew +142,557 LOC.
+- Last 7 days (c3aafb1013 to eb628a9e10, 2,075 commits): raw net -16,759,810 LOC due to -17,269,647 LOC pruned in docs/ and -881,344 LOC retired in ext/. Organic growth across the remaining directories was +1,391,181 LOC (~199k LOC/day): tests/ +482,511, bench/ +482,022, lib/ +173,383, modular src/ +68,605 (+137,232 raw), tools/ +61,044, examples/ +51,835.
+- Last ~72 hours (a4a4b0b2af to eb628a9e10, 893 commits): raw net -102,629 LOC ONLY because ext/ml/ deleted -1,015,049 LOC of checked-in PTX .h monoliths across pure-Alien GPU header retirement passes. Excluding ext/ and src/xa_compiler_all.aln (+70,796), organic growth surged to +841,624 LOC (~280k LOC/day):
   - tests/: +281,884 LOC (+91.4k in tests/ml/, +53.3k in tests/<flat>, +50.9k in tests/multi_target/, +14.9k in tests/compiler/, +13.3k in tests/ml_mobile/)
   - bench/: +266,389 LOC (+199.6k in bench/verify/ alone, +18.6k in bench/ml/, +15.5k in bench/alien_os/, +14.9k from one commit adding bench/pgo/results.json)
   - lib/: +143,262 LOC (+109.3k in lib/<flat>, +16.5k in lib/ml/, +11.9k in newly added lib/surface/ Alien-H transpiler)
@@ -82,7 +82,7 @@ Measuring net git deltas on origin/main reveals a striking divergence between he
   - examples/: +50,602 LOC (+46.1k in examples/alien_os/)
   - docs/: +15,283 LOC
   - tools/: +11,197 LOC net (+17.7k in tools/scripts/ and +7.3k in tools/tv/, partially offset by -18.8k retired in tools/py/)
-- Last 24 hours (fbb6732032 to b59960a9b9, 362 commits): raw net +196,168 LOC despite -214,630 LOC deleted in ext/. Excluding ext/ and xa_compiler_all.aln (+27,213), single-day organic growth hit +383,585 LOC: tests/ +174,185, bench/ +82,370 (+67.8k in bench/verify/), lib/ +57,190, modular src/ +27,199, tools/ +21,777, examples/ +12,412, docs/ +7,151.
+- Last 24 hours (696686076e to eb628a9e10, 362 commits): raw net +196,168 LOC despite -214,630 LOC deleted in ext/. Excluding ext/ and xa_compiler_all.aln (+27,213), single-day organic growth hit +383,585 LOC: tests/ +174,185, bench/ +82,370 (+67.8k in bench/verify/), lib/ +57,190, modular src/ +27,199, tools/ +21,777, examples/ +12,412, docs/ +7,151.
 
 Key velocity takeaway: Nearly 65 percent of all organic LOC growth over the last 72 hours came from just two buckets: tests/ (+282k) and bench/ (+266k, dominated by new Lean proof files and multi-thousand-line JSON dumps). Without visibility and soft guardrails, the repository is on pace to add roughly 2.0M to 2.5M organic LOC per week once the remaining 184k LOC of ext/ml/ headers finishes retiring.
 
@@ -180,7 +180,7 @@ Three massive, concrete bloat and compression centers sit inside bench/:
    - Giant snapshots print raw numeric measurement arrays with one scalar per line:
      bench/ml/moe/results_h100_alien_moe.json (18,129 LOC, 15,225 array items),
      bench/ml/moe/results_a100_alien_moe.json (17,547 LOC, 15,158 array items), bench/pgo/results.json
-     (14,940 LOC added in a single commit 059ea53489, 5,534 array items),
+     (14,940 LOC added in a single commit a1f0670482, 5,534 array items),
      bench/ml/results/results_a100_infer.json (11,227 LOC), bench/rattle/results.json (8,179 LOC),
      bench/db/results_pager_w11.json (8,158 LOC), bench/ml/results_a100_train.json (7,188 LOC),
      bench/ml/results_a100_vit.json (6,397 LOC), and bench/alien_os/uk_web/results.json (5,188 LOC).

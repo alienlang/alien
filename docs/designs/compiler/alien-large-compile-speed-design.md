@@ -1,7 +1,7 @@
 # Alien Large Cold `-O2` & Self-Compile Speed Design
 
 **Status:** approved final (v6; 3-way adversarial design review Rounds 1-5 completed across `gemini-4-neon`, `claude-opus-5-5`, and `gpt-6.2-sol`).
-**Reviewed Baseline Commit:** `ff36c3cd1e` (`origin/main`; stored `bench/rattle/results.json` records Alien `a372248bc0` vs Rattle `3237c1496b`).
+**Reviewed Baseline Commit:** `f43b0f7d83` (`origin/main`; stored `bench/rattle/results.json` records Alien `6f3e8b9672` vs Rattle `3237c1496b`).
 **Attribution:** 100% clean-room pure-Alien (`.aln`) compiler and native-linker architecture. Lane C prebuilt stdlib artifacts are inspired by [`anthropics/rattle`](https://github.com/anthropics/rattle) `-O3` `.rti`/`.rts` crates.
 **Scope:** Strictly general-purpose compiler and linker engineering targeting large cold `-O2` compiles (`compile_awfy_all14`, `compile_json_xlang`) and `-O1` compiler self-hosting (`stage2_self`):
 
@@ -16,7 +16,7 @@ Alien already beats Rattle (`-O3 --whole-program`) on small cold `-O2` compiles 
 ### 1.1 Published Baselines (`bench/rattle/results.json`) & Live AWFY Profiles
 
 - **Published baselines:** `compile_awfy_all14` `14,481.97 ms` (14 standalone ELFs sequentially on 1 core) vs Rattle 1T `697.10 ms` (`20.78x`) / parallel `233.11 ms` (`62.13x`); `compile_json_xlang` `1,003.17 ms` vs Rattle 1T `436.02 ms` (`2.30x`) and C `-O3` `25x ms`; `bootstrap.self_compile_fixed_point` `17.59 s` wall (~4.07x CPU, `1,872,752 KiB` RSS; 1-core `70.42 s` vs `48.0 s` target).
-- **Live pinned 1-core `-O2` spot-check (`ff36c3cd1e`, after Wave 4 `1313ef394a` & `sched_getaffinity` clamp in [`src/air/rt/xa_air_rt_w2_par_pool.aln`](../../../src/air/rt/xa_air_rt_w2_par_pool.aln) ):** Total across all 14 `bench/awfy/aln/*.aln` ELFs is `11,646.5 ms`. **93.6% (`10,904.0 ms`)** lives in 5 files: `Havlak.aln` (`3,364.7 ms`, 25 `__pwf`, 4,440 blks), `DeltaBlue.aln` (`2,189.9 ms`, 23 `__pwf`, 5,365 blks), `Richards.aln` (`1,970.5
+- **Live pinned 1-core `-O2` spot-check (`f43b0f7d83`, after Wave 4 `337373f36f` & `sched_getaffinity` clamp in [`src/air/rt/xa_air_rt_w2_par_pool.aln`](../../../src/air/rt/xa_air_rt_w2_par_pool.aln) ):** Total across all 14 `bench/awfy/aln/*.aln` ELFs is `11,646.5 ms`. **93.6% (`10,904.0 ms`)** lives in 5 files: `Havlak.aln` (`3,364.7 ms`, 25 `__pwf`, 4,440 blks), `DeltaBlue.aln` (`2,189.9 ms`, 23 `__pwf`, 5,365 blks), `Richards.aln` (`1,970.5
   ms`, 8 `__pwf`, 2,597 blks, `~2.79 GB` alloc), `CD.aln` (`1,909.2 ms`, 17 `__pwf`, 9,120 blks, routed to `>= 64` -fn parallel M4b), and `Json.aln` (`1,469.7 ms`, 35 `__pwf`, 4,900 blks).
 - **Driver routing distinction:** Production x86-64 `-O2` in [`src/xa_comp_mod_m4b_b.aln`](../../../src/xa_comp_mod_m4b_b.aln) routes `< 64`-fn modules (4 of the 5 heavy AWFY files) through whole-module AIR-L with paired late collapse, whereas `>= 64`-fn modules (`CD`) route to parallel chunked `finish-hmod-par`. Single-run `perf` on `Richards -O2` shows `29%-53%` of cycles in GC/alloc (`2.39 GB` in `src/xa_air_opt_*.aln`).
 
@@ -130,7 +130,7 @@ Cold from-source (`alien -O2 --no-stdlib-cache`) remains the primary cold-compil
 
 - `src/air/opt/xa_air_opt_twin.aln` (~450-600 LOC, Lane A), `src/air/opt/xa_air_opt_dense.aln` (~500-650 LOC, Lane B), `src/comp/xa_comp_mod_xis.aln` (~450-650 LOC, Lane C), `tools/xao_linker/xa_xao_checked.aln` (~350-500 LOC + `bench/verify/xaoa_checked_proof.lean`), and `tools/xao_linker/xa_xao_shake.aln` (~650-900 LOC, Lane C).
 
-### 6.2 Complete Capped-File Watchlist (`2,990-3,000` / `3,000` LOC on `ff36c3cd1e`)
+### 6.2 Complete Capped-File Watchlist (`2,990-3,000` / `3,000` LOC on `f43b0f7d83`)
 
 - **Pre-split via `tools/scripts/split-file.aln` before edits:** `src/air/opt/xa_air_opt_r3.aln` (`2,999`), `r4` (`3,000`), `r8` (`3,000`), `lsr` (`3,000`), `airl_b` (`2,999`), `be_x64_tramp` (`2,999`), `comp_vecn` (`2,990`).
 - **Strict net `<= 0` LOC (delegate helpers out):** `src/comp/xa_opt_notes.aln` (`3,000`), `loop_bw` (`2,999`), `licm` (`2,998`), `pwf` (`2,998`).
