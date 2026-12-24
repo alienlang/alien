@@ -60,6 +60,7 @@ result
 str
 uri
 x509
+x509_checked
 x509_crypto
 x509_ext
 x509_pqc
