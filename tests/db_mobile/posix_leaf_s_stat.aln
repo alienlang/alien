@@ -1,0 +1,217 @@
+;;; POSIX vector and regular-file stat fixtures for the hosted, freestanding and whitebox drivers.
+(module posix_leaf_s_stat
+  (export vec-stat-bridge vec-stat-wb vec-stat-mutants vec-stat-c-mutants reg-bridge reg-wb reg-mutants reg-c-mutants)
+
+  ;; Differential over all op/kind combinations, all staging prerequisites and each signed/unsigned boundary.
+  ;; Compare import against the retired store_policy vector, and verify/export against the POSIX predicates.
+  (def vec-stat-bridge () -> str
+    (cat "static int vec_stat_run(void) {\n"
+         "  static const int64_t edges[] = { -9223372036854775807LL-1, -1, 0, 1, 63, 64, 65, 83, 84, 85,\n"
+         "    67108863, 67108864, 67108865, 9223372036854775807LL };\n"
+         "  static const int64_t fixed[][5] = {\n"
+         "    {-1,1,84,64,-1}, {4,1,84,64,-1}, {2,1,84,84,0}, {2,1,84,85,-6}, {2,0,84,84,-6},\n"
+         "    {3,-2,0,0,0}, {3,-1,0,0,-16}, {3,0,0,0,-1}, {3,1,0,0,0}, {0,1,83,0,-6},\n"
+         "    {0,1,84,0,0}, {1,1,67108864,64,1}, {1,1,67108865,64,-6}, {1,1,84,63,-1}, {1,1,84,-1,1} };\n"
+         "  for (int i = 0; i < W_N(fixed); i++) {\n"
+         "    const int64_t *v = fixed[i];\n"
+         "    W_EQ(\"w16k stat\", i, adm_sp_s_vec_stat(v[0], v[1], v[2], v[3]), v[4]);\n"
+         "  }\n"
+         "  int i = 0;\n"
+         "  for (int op = -1; op <= 4; op++) for (int k = -2; k <= 2; k++)\n"
+         "    for (int s = 0; s < W_N(edges); s++) for (int a = 0; a < W_N(edges); a++)\n"
+         "      for (int f = 0; f < 8; f++, i++) {\n"
+         "        int64_t sz = edges[s], cap = edges[a], want = -1;\n"
+         "        int64_t v[] = {k == 1, sz, op, f & 1, f & 2, f & 4, cap};\n"
+         "        if (op == 0 || op == 1) want = k < 0 ? -16 : adm_s_store_policy(4, v, NULL);\n"
+         "        if (op == 2) want = k == 1 && sz == cap ? 0 : -6;\n"
+         "        if (op == 3) want = k == -2 || k == 1 ? 0 : k == -1 ? -16 : -1;\n"
+         "        int64_t arg = op == 1 && f != 7 ? 0 : cap;\n"
+         "        W_EQ(\"w16k matrix\", i, adm_sp_s_vec_stat(op, k, sz, arg), want);\n"
+         "      }\n"
+         "  return 0;\n}\n"))
+
+  ;; Exercise all three adapter calls. A hook acknowledges the whole write without extending the staged file.
+  (def vec-stat-wb () -> str
+    (cat "static ssize_t k_short(int fd, const char *name, const uint8_t *b, size_t n, uint64_t off, int *err) {\n"
+         "  (void)e_error(fd, name, b, n, off, err);\n"
+         "  return (ssize_t)n;\n}\n"
+         "static int wb_w16k(AdmStore *st, const char *tree) {\n"
+         "  AdmStoreHandle h;\n"
+         "  char path[768], name[64];\n"
+         "  int fd = -1, ed = z_dir(tree, \"k-ed\");\n"
+         "  uint64_t size = 0;\n"
+         "  if (ed < 0) return 850;\n"
+         "  adm_store_reset_faults(st);\n"
+         "  st->faults.override_free_space = 84;\n"
+         "  z_handle(&h, st, ed, 1);\n"
+         "  close(ed);\n"
+         "  int nf = z_nfds();\n"
+         "  snprintf(path, sizeof(path), \"%s/k-ed\", tree);\n"
+         "  if (adm_store_vec_export_preflight(&h, path, &fd, name, sizeof(name)) != ADM_ERR_BAD_ARG ||\n"
+         "      name[0] || fd != -1 || nf < 0 || z_nfds() != nf) return 851;\n"
+         "  snprintf(path, sizeof(path), \"%s/k-src\", tree);\n"
+         "  if (adm_store_vec_export_preflight(&h, path, &fd, name, sizeof(name)) || strcmp(name, \"k-src\"))\n"
+         "    return 852;\n"
+         "  int src = openat(fd, name, O_RDWR | O_CREAT | O_EXCL, 0600);\n"
+         "  close(fd);\n"
+         "  if (src < 0 || ftruncate(src, 83)) return 853;\n"
+         "  if (adm_store_vec_open_and_stage(&h, path, true, 7, -2, &size, &fd, name, 63) != ADM_ERR_CORRUPT ||\n"
+         "      size || fd != -1 || name[0]) return 854;\n"
+         "  if (pwrite(src, \"K\", 1, 83) != 1) return 855;\n"
+         "  close(src);\n"
+         "  if (adm_store_vec_export_preflight(&h, path, &fd, name, sizeof(name))) return 856;\n"
+         "  close(fd);\n"
+         "  h.writable = false;\n"
+         "  if (adm_store_vec_open_and_stage(&h, path, false, 7, -2, &size, &fd, NULL, 0) || size != 84) return 857;\n"
+         "  close(fd);\n"
+         "  for (int k = 0; k < 4; k++) {\n"
+         "    h.writable = k != 0;\n"
+         "    h.store = k == 1 ? NULL : st;\n"
+         "    if (adm_store_vec_open_and_stage(&h, path, true, 7, -2, &size, &fd, k == 2 ? NULL : name,\n"
+         "                                  k == 3 ? 63 : 64) != ADM_ERR_BAD_ARG || size || fd != -1) return 858+k;\n"
+         "  }\n"
+         "  for (int k = 0; k < 3; k++) {\n"
+         "    g_adm_test_pwrite_hook = k == 0 ? k_short : k == 1 ? e_error : NULL;\n"
+         "    AdmStatus rc = adm_store_vec_open_and_stage(&h, path, true, 7, -2, &size, &fd, name, sizeof(name));\n"
+         "    g_adm_test_pwrite_hook = NULL;\n"
+         "    if (k < 2 && (rc != (k ? ADM_ERR_IO : ADM_ERR_CORRUPT) || size || fd != -1 || name[0] ||\n"
+         "                  z_nfds() != nf)) return 862+k;\n"
+         "    if (k == 2 && (rc || size != 84 || strcmp(name, \"imp-7--2.admh\"))) return 864;\n"
+         "  }\n"
+         "  char b;\n"
+         "  struct stat sb;\n"
+         "  if (fstat(fd, &sb) || (sb.st_mode & 0777) != 0400 || pread(fd, &b, 1, 83) != 1 || b != 'K') return 865;\n"
+         "  close(fd);\n"
+         "  adm_store_vec_unlink_staged(&h, name);\n"
+         "  adm_store_handle_close(&h);\n"
+         "  adm_store_reset_faults(st);\n"
+         "  return z_nfds() == nf - 1 ? 0 : 866;\n}\n"))
+
+  ;; Exact first mismatch for each vector stat boundary in the native and freestanding bridge.
+  (def vec-stat-mutants () -> (list (vec any))
+    (list (vec "negative op" "(u>= op 4)" "(>= op 4)" "w16k matrix case 0 got -16 want -1")
+          (vec "unknown op" "(u>= op 4)" "(u>= op 5)" "w16k stat case 1 got 4 want -1")
+          (vec "staged mismatch" "(= sz arg)" "(!= sz arg)" "w16k stat case 2 got -6 want 0")
+          (vec "short copy" "(= sz arg)" "(<= sz arg)" "w16k stat case 3 got 0 want -6")
+          (vec "nonregular copy" "(and (= kind 1) (= sz arg))" "(= sz arg)" "w16k stat case 4 got 0 want -6")
+          (vec "missing export" "(= kind -2)" "(= kind -1)" "w16k stat case 5 got -16 want 0")
+          (vec "export stat error" "(= kind -2)" "(< kind 0)" "w16k stat case 6 got 0 want -16")
+          (vec "export directory" "(!= kind 1) (return -1)" "(> kind 1) (return -1)" "w16k stat case 7 got 0 want -1")
+          (vec "existing export" "(= op 3) (return 0)" "(= op 3) (return -1)" "w16k stat case 8 got -1 want 0")
+          (vec "undersized source" "(< sz 84)" "(< sz 83)" "w16k stat case 9 got 0 want -6")
+          (vec "minimum size" "(< sz 84)" "(<= sz 84)" "w16k stat case 10 got -6 want 0")
+          (vec "maximum size" "(> sz 67108864)" "(>= sz 67108864)" "w16k stat case 11 got -6 want 1")
+          (vec "oversize" "(> sz 67108864)" "(> sz 67108865)" "w16k stat case 12 got 1 want -6")
+          (vec "short name" "(u< arg 64)" "(u< arg 63)" "w16k stat case 13 got 1 want -1")
+          (vec "signed capacity" "(u< arg 64)" "(< arg 64)" "w16k stat case 14 got -1 want 1")))
+
+  ;; Verify the import, staged reopen and preflight call sites and their descriptor ownership transitions.
+  (def vec-stat-c-mutants () -> (list (vec any))
+    (list (vec "export uses import policy" "adm_sp_s_vec_stat(3," "adm_sp_s_vec_stat(0," "852")
+          (vec "export stat ignored" "!!S_ISREG(lst.st_mode), 0, 0" "1, 0, 0" "851")
+          (vec "export leaf not cleared" "if (st) out_leaf[0]" "if (st) out_leaf[1]" "851")
+          (vec "import bypass" "copy_to_staging, kind, fsz" "3, kind, fsz" "854")
+          (vec "copy bypass" "copy_to_staging, kind, fsz" "0, kind, fsz" "858")
+          (vec "write permission ignored" "h->writable && h->ed_fd >= 0" "h->ed_fd >= 0" "858")
+          (vec "store ignored" "h->store && out_stage_name" "out_stage_name" "859")
+          (vec "staging capacity ignored" "kind, fsz, cap" "kind, fsz, 64" "858")
+          (vec "unverified reopen" "adm_sp_s_vec_stat(2," "adm_sp_s_vec_stat(3," "862")
+          (vec "self comparison" "sb.st_size, fsz)" "sb.st_size, sb.st_size)" "862")
+          (vec "orphan after short copy" "if (st) unlinkat(dir, leaf, 0);" "" "864")
+          (vec "reopen fd leaked" "if (st) return close_result(sfd, st);" "if (st) return st;" "862")
+          (vec "staging remains writable" "fchmod(dst, 0400)" "fchmod(dst, 0600)" "865")))
+
+  ;; Compare with the retired fstat predicates, including untouched output on rejection and optional size.
+  (def reg-bridge () -> str
+    (cat "static int reg_case(int i, int site, int k, int64_t links, int64_t sz) {\n"
+         "  int want = 0;\n"
+         "  int64_t expected = 99;\n"
+         "  if (k == -1 && site == 7) want = -16;\n"
+         "  else if (k != 1 || (site == -1 && links != 1)) want = -6;\n"
+         "  else expected = sz > 0 || site == -2 || site == 17 ? sz : 0;\n"
+         "  uint64_t out[] = {42, 99, 43};\n"
+         "  int64_t rc = adm_sp_s_reg_stat(site, k, links, sz, out + 1);\n"
+         "  W_EQ(\"w16r rc\", i, rc, want);\n"
+         "  W_EQ(\"w16r size\", i, (int64_t)out[1], expected);\n"
+         "  W_EQ(\"w16r bounds\", i, out[0] == 42 && out[2] == 43, 1);\n"
+         "  W_EQ(\"w16r null\", i, adm_sp_s_reg_stat(site, k, links, sz, NULL), want);\n"
+         "  return 0;\n}\n"
+         "static int reg_stat_run(void) {\n"
+         "  static const int first[][4] = { {7,-1,0,0}, {10,-1,0,0}, {7,0,1,9}, {-1,1,2,9},\n"
+         "    {-1,1,1,9}, {-2,1,2,-3}, {17,1,2,-4}, {10,1,2,-5}, {7,1,1,1}, {-1,1,0,9} };\n"
+         "  static const int sites[] = {-2,-1,7,10,11,14,16,17};\n"
+         "  static const int64_t edges[] = {-9223372036854775807LL-1,-1,0,1,2,4294967297LL,9223372036854775807LL};\n"
+         "  int i = 0;\n"
+         "  for (; i < W_N(first); i++) {\n"
+         "    const int *p = first[i];\n"
+         "    if (reg_case(i, p[0], p[1], p[2], p[3])) return W_MISMATCH;\n"
+         "  }\n"
+         "  for (int s = 0; s < W_N(sites); s++) for (int k = -2; k <= 2; k++)\n"
+         "    for (int n = 0; n < W_N(edges); n++) for (int z = 0; z < W_N(edges); z++, i++)\n"
+         "      if (reg_case(i, sites[s], k, edges[n], edges[z])) return W_MISMATCH;\n"
+         "  return 0;\n}\n"))
+
+  ;; Fault the descriptor stat after creation. Check dirty latching, close ownership and raw size at both APIs.
+  (def reg-wb () -> str
+    (cat "static int wb_w16r(const char *tree) {\n"
+         "  int dir = z_dir(tree, \"reg\");\n"
+         "  const char *file = \"log-3.adml\", *sub = \"seg-3-0.adms\";\n"
+         "  if (dir < 0 || mkdirat(dir, sub, 0700)) return 870;\n"
+         "  int before = z_nfds();\n"
+         "  bool dirty = false;\n"
+         "  uint64_t sz = 99;\n"
+         "  fail_stat = 1;\n"
+         "  int fd = open_reg_in_ed(dir, file, O_CREAT | O_RDWR, 10, &sz, &dirty);\n"
+         "  if (fd != ADM_ERR_CORRUPT || !dirty || sz != 99 || fail_stat || before < 0) return 871;\n"
+         "  fail_stat = 1;\n"
+         "  fd = open_reg_in_ed(dir, file, O_RDONLY, 7, &sz, NULL);\n"
+         "  if (fd != ADM_ERR_IO || sz != 99 || fail_stat || z_nfds() != before) return 872;\n"
+         "  if (open_reg_in_ed(dir, sub, O_RDONLY, PIN_LOG, &sz, NULL) != ADM_ERR_CORRUPT || sz != 99) return 873;\n"
+         "  AdmStoreHandle h = { .ed_fd = dir };\n"
+         "  if (adm_store_handle_file_size(&h, sub, &sz) != ADM_ERR_CORRUPT || sz != 99) return 874;\n"
+         "  if (adm_store_handle_file_size(&h, file, &sz) || sz) return 875;\n"
+         "  negative_size = 1;\n"
+         "  if (adm_store_handle_file_size(&h, file, &sz) || sz != UINT64_MAX - 1) return 876;\n"
+         "  fd = open_reg_in_ed(dir, file, O_RDONLY, 7, &sz, NULL);\n"
+         "  if (fd < 0 || sz || close(fd)) return 877;\n"
+         "  fd = open_reg_in_ed(dir, file, O_RDWR, PIN_LOG, &sz, NULL);\n"
+         "  if (fd < 0 || sz != UINT64_MAX - 1 || close(fd)) return 878;\n"
+         "  negative_size = 0;\n"
+         "  return z_nfds() == before && !close(dir) ? 0 : 879;\n}\n"))
+
+  ;; Pin error precedence, one-link admission, signed size handling and optional output independently.
+  (def reg-mutants () -> (list (vec any))
+    (list (vec "map stat as corrupt" "(= site 7)" "(= site 8)" "w16r rc case 0 got -6 want -16")
+          (vec "all stat failures IO" "(and (= kind -1) (= site 7))" "(= kind -1)" "w16r rc case 1 got -16 want -6")
+          (vec "map directory IO" "(= kind -1)" "(<= kind 0)" "w16r rc case 2 got -16 want -6")
+          (vec "accept directory" "(!= kind 1) (and (= site -1)" "(< kind 0) (and (= site -1)"
+               "w16r rc case 2 got 0 want -6")
+          (vec "allow two links" "(!= links 1)" "(> links 2)" "w16r rc case 3 got 0 want -6")
+          (vec "reject one link" "(!= links 1)" "(>= links 1)" "w16r rc case 4 got -6 want 0")
+          (vec "allow unlinked pin" "(!= links 1)" "(> links 1)" "w16r rc case 9 got 0 want -6")
+          (vec "log requires one link" "(= site -1)" "(< site 0)" "w16r rc case 5 got -6 want 0")
+          (vec "clamp log" "(= site -2)" "(= site -3)" "w16r size case 5 got 0 want -3")
+          (vec "clamp file_size" "(= site 17) (> sz 0)" "(> sz 0)" "w16r size case 6 got 0 want -4")
+          (vec "unsigned size" "(> sz 0)" "(u> sz 0)" "w16r size case 7 got -5 want 0")
+          (vec "drop one byte" "(> sz 0)" "(> sz 1)" "w16r size case 8 got 0 want 1")
+          (vec "no publication" "(not (ptr-null? out))" "(= site 0)" "w16r size case 4 got 99 want 9")
+          (vec "write past size" "(ptr-put-u64! out 0" "(ptr-put-u64! out 1" "w16r size case 4 got 99 want 9")
+          (vec "clear failed output" "(if (and (= kind -1)"
+               "(if (and (= kind -1) (not (ptr-null? out))) (ptr-put-u64! out 0 0))\n  (if (and (= kind -1)"
+               "w16r size case 0 got 0 want 99")))
+
+  ;; The real adapter must forward the site, file kind, size and optional output on each path.
+  (def reg-c-mutants () -> (list (vec any))
+    (list (vec "lose creation on stat failure" "    return rc ? close_result(fd, rc) : fd;"
+               "    if (rc && missed) *dirty = false;\n    return rc ? close_result(fd, rc) : fd;" "871")
+          (vec "IO on cache stat failure" "adm_sp_s_reg_stat(site, -1," "adm_sp_s_reg_stat(7, -1," "871")
+          (vec "map stat as nonregular" "adm_sp_s_reg_stat(site, -1," "adm_sp_s_reg_stat(site, 0," "872")
+          (vec "raw log accepts directory" "site, !!S_ISREG(st.st_mode)" "site, site == PIN_LOG || S_ISREG(st.st_mode)"
+               "873")
+          (vec "file_size ignores type" "17, !!S_ISREG(st.st_mode)" "17, 1" "874")
+          (vec "file_size loses output" "st.st_size, out_size);" "st.st_size, NULL);" "875")
+          (vec "file_size clamps" "adm_sp_s_reg_stat(17," "adm_sp_s_reg_stat(7," "876")
+          (vec "map keeps negative size" "site, !!S_ISREG(st.st_mode)" "site == 7 ? 17 : site, !!S_ISREG(st.st_mode)"
+               "877")
+          (vec "log pin clamps" "site, !!S_ISREG(st.st_mode)" "site == PIN_LOG ? 10 : site, !!S_ISREG(st.st_mode)"
+               "878"))))
