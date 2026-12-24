@@ -13,7 +13,7 @@
   (import sh :as sh)
   (import str :as s)
   (import san_probe :as sp)
-  (export run-core-s-diff-check run-core-s-name-check run-core-s-walk-checks durable-mock durable-retries
+  (export run-core-s-diff-check run-core-s-name-check run-core-s-walk-checks run-rpc-checks durable-mock durable-retries
           vec-export-probe vec-oom-prelude)
 
   ;; Build drv-c plus objs with strict C11 (ASan/UBSan when available), run it with args, and return its stdout when
@@ -972,13 +972,14 @@
               (t (run-core-s-walk-mutants alien tgt wd cc objs src lbl (cdr ms) (fx+ idx 1)))))))))
 
   ;; Compile one Pure-Alien walker driver spec {label, file stem, suite path, shim source, extra objs, pass tag,
-  ;; section, mutants}, link it with its C shim and adm_core_s.o, run it under ASan/UBSan, then run its mutant check
-  ;; (tgt is the host Alien --target triple).
+  ;; section, mutants, optional object and source}, link with its shim, then run ASan/UBSan and exact-exit mutants.
   (def- run-core-s-walk-check ((root str) (wd str) (cc str) (tgt str) (spec (vec any))) -> i64
         (!io !fs !fs-ro !exec)
     (let* ((alien (sh/path-join root "build/alien"))
            (core-dir (sh/path-join root "ext/db_mobile/core"))
            (stem (at spec 1))
+           (obj (if (fx= (len spec) 10) (at spec 8) "adm_core_s.o"))
+           (src (if (fx= (len spec) 10) (sh/path-join root (at spec 9)) (sh/path-join core-dir "adm_core_s.aln")))
            (shim-c (sh/path-join wd (cat stem "_shim.c")))
            (drv-obj (sh/path-join wd (cat stem "_suite.o")))
            (extra (at spec 4))
@@ -988,15 +989,14 @@
       (if (not (fx= (at rc 0) 0))
         (progn (print-err (cat "[FAIL] " (at spec 2) " compile: " (at rc 2))) 1)
         (let ((out (run-asan-drv cc core-dir (cat stem "_drv") shim-c
-                                 (append (list drv-obj (sh/path-join wd "adm_core_s.o"))
+                                 (append (list drv-obj (sh/path-join wd obj))
                                          (append extra (list "-pthread" "-lm")))
                                  (sh/path-join wd (cat stem "_drv")) nil (at spec 5))))
           (if (null out)
             1
             (let* ((ms (at spec 7))
                    (objs (append (list "-std=c11" "-O1" (cat "-I" core-dir) shim-c drv-obj) extra))
-                   (rm (run-core-s-walk-mutants alien tgt wd cc objs
-                                                (read-file (sh/path-join core-dir "adm_core_s.aln")) (at spec 0) ms 1)))
+                   (rm (run-core-s-walk-mutants alien tgt wd cc objs (read-file src) (at spec 0) ms 1)))
               (if (fx= rm 0)
                 (progn (print (cat out " + " (str (len ms)) "/" (str (len ms)) " " (at spec 6) " mutants killed")) 0)
                 1)))))))
@@ -1149,6 +1149,79 @@
           (rpc-mut "(u> op 26)" "(u>= op 26)" 26)
           (rpc-mut "(or (= op 6) (= op 7) (= op 20))" "(or (<= 5 op) (= op 20))" 25)))
 
+  ;; Require the first divergent edge as well as exit 1, even for mutations in error handling.
+  (def- reply-mut ((before str) (after str) (id i64)) -> (vec str)
+    (vec before after (cat "[FAIL] core_s reply edge " (str id))))
+
+  ;; Worker exits, admission precedence, retry limits and public length publication.
+  (def- reply-mutants () -> (list (vec str))
+    (list (reply-mut "(= shut 0) (return 1)" "(= shut 0) (return 0)" 1)
+          (reply-mut "(return (if (!= err 0) 1 0))" "(return 0)" 2)
+          (reply-mut "(return (if (!= err 0) 1 0))" "(return 1)" 7)
+          (reply-mut "(!= err 0) (= reply 0)" "(!= err 0) (= reply 1)" 3)
+          (reply-mut "(= rc 0) (!= err 0)" "(>= rc 0) (!= err 0)" 4)
+          (reply-mut "(!= err 0) (= reply 0)" "(= reply 0)" 5)
+          (reply-mut "(= reply 0)) 1 0" "(= reply 0)) 0 0" 6)
+          (reply-mut "(!= state 0) (return -13)" "(!= state 0) (return -12)" 8)
+          (reply-mut "(= started 0) (< eh 1)" "(< eh 1)" 9)
+          (reply-mut "(< eh 1) (= api 0)" "(< eh 0) (= api 0)" 10)
+          (reply-mut "(< eh 1) (= api 0)" "(< eh 1) (= api 2)" 11)
+          (reply-mut "(!= blocked 0) -1 0" "(!= blocked 0) 0 0" 12)
+          (reply-mut "(!= blocked 0) -1 0" "(!= blocked 0) -1 -1" 13)
+          (reply-mut "(= scratch 0) (return 4096)" "(= scratch 0) (return 8192)" 14)
+          (reply-mut "(> rc 8192)" "(> rc 8190)" 15)
+          (reply-mut "(> rc 8192)" "(> rc 8193)" 16)
+          (reply-mut "(<= rc 4194304)) rc 8192" "(< rc 4194304)) rc 8192" 17)
+          (reply-mut "(<= rc 4194304)) rc 8192" "(<= rc 4194305)) rc 8192" 18)
+          (reply-mut "(u> phase 3)" "(> phase 3)" 19)
+          (reply-mut "(u> phase 3)" "(u> phase 4)" 20)
+          (reply-mut "(= phase 2) (< rc -64)" "(= phase 2) (< rc -65)" 21)
+          (reply-mut "(= phase 2) (< rc -64)" "(= phase 2) (<= rc -64)" 22)
+          (reply-mut "(<= need 4194304) need -2" "(< need 4194304) need -2" 23)
+          (reply-mut "(<= need 4194304) need -2" "(<= need 4194305) need -2" 24)
+          (reply-mut "(= phase 2) (< rc -64)" "(>= phase 2) (< rc -64)" 25)
+          (reply-mut "(call-leaf adm_s_map_status 2 rc)))\n  (if (or (< rc 16)" "-16))\n  (if (or (< rc 16)" 26)
+          (reply-mut "(< rc 16) (> rc 4194304)" "(< rc 15) (> rc 4194304)" 27)
+          (reply-mut "(< rc 16) (> rc 4194304)" "(<= rc 16) (> rc 4194304)" 28)
+          (reply-mut "(!= scratch 0) (< rc 4096)" "(< rc 4096)" 28)
+          (reply-mut "(!= scratch 0) (< rc 4096)" "(!= scratch 0) (< rc 16)" 29)
+          (reply-mut "(< rc 4096)) 4096 rc" "(< rc 4095)) 4096 rc" 30)
+          (reply-mut "(< rc 4096)) 4096 rc" "(< rc 4098)) 4096 rc" 31)
+          (reply-mut "(< rc 16) (> rc 4194304)" "(< rc 16) (> rc 4194305)" 32)
+          (reply-mut "(u> rc cap) -2 0" "(u>= rc cap) -2 0" 33)
+          (reply-mut "(u> rc cap) -2 0" "(u> rc cap) 0 0" 34)
+          (reply-mut "(u> rc cap) -2 0" "(> rc cap) -2 0" 35)
+          (reply-mut "(ptr-null? out) (return -16)" "(ptr-null? out) (return -1)" 36)
+          (reply-mut "(>= got 0)" "(> got 0)" 37)
+          (reply-mut "(< got minlen)" "(< got 15)" 38)
+          (reply-mut "(< got minlen)" "(<= got minlen)" 39)
+          (reply-mut "(> got cap))) (return -2)" "(> got 17))) (return -2)" 40)
+          (reply-mut "(> minlen 0)" "(>= minlen 0)" 41)
+          (reply-mut "(< got cut)" "(<= got cut)" 42)
+          (reply-mut "(- (- 0 bias) got)" "(- 0 got)" 43)
+          (reply-mut "(>= need 1) (<= need 4194304)" "(>= need 1) (< need 4194304)" 44)
+          (reply-mut "(>= need 1) (<= need 4194304)" "(>= need 1) (<= need 4194305)" 45)
+          (reply-mut "(< got cut)" "(< got -64)" 46)
+          (reply-mut "(< got cut)" "(< got (- cut (if (= bias 0) -1 0)))" 47)
+          (reply-mut "(call-leaf adm_s_map_status 2 got)" "-16" 48)
+          (reply-mut "(>= need 1) (<= need 4194304)" "(>= need -1) (<= need 4194304)" 49)
+          (reply-mut "(return (if (!= err 0) 1 0))" "(return err)" 50)
+          (reply-mut "(return (if (!= err 0) 1 0))" "(return (if (> err 0) 1 0))" 51)))
+
+  ;; The standalone RPC gate and the full core runner share both linked drivers and their mutants.
+  (def run-rpc-checks ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((rc (run-core-s-walk-check root wd cc tgt
+                                     (vec "rpc" "core_s_rpc" "tests/db_mobile/c_core_rpc_driver.aln"
+                                          "#include \"adm_leaf_s.h\"\n#include \"adm_core_s.h\"\n" nil
+                                          "[PASS] adm_core_s rpc differential" "Section 13" (rpc-mutants)))))
+      (if (fx= rc 0)
+        (run-core-s-walk-check root wd cc tgt
+                               (vec "reply" "core_s_reply" "tests/db_mobile/c_core_reply_driver.aln"
+                                    "#include \"adm_leaf_s.h\"\n#include \"adm_store_leaf_s.h\"\n" nil
+                                    "[PASS] adm_core_s reply differential" "reply" (reply-mutants)
+                                    "adm_store_leaf_s.o" "lib/db_mobile/adm_store_leaf_s.aln"))
+        rc)))
+
   ;; Run the core plans before the checkpoint heap wipe check.
   (def run-core-s-walk-checks ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((r (run-core-s-walk-check root wd cc tgt
@@ -1192,12 +1265,7 @@
                                              "[PASS] adm_core_s vector differential" "Section 12"
                                              (append (commit-mutants) (vec-mutants))))
                  r5))
-           (r7 (if (fx= r6 0)
-                 (run-core-s-walk-check root wd cc tgt
-                                        (vec "rpc" "core_s_rpc" "tests/db_mobile/c_core_rpc_suite.aln"
-                                             "#include \"adm_leaf_s.h\"\n#include \"adm_core_s.h\"\n" nil
-                                             "[PASS] adm_core_s rpc differential" "Section 13" (rpc-mutants)))
-                 r6)))
+           (r7 (if (fx= r6 0) (run-rpc-checks root wd cc tgt) r6)))
       (if (fx= r7 0) (run-core-s-persist-wipe-check root wd cc) r7)))
 
   ;; Compile and run the ASan/UBSan C11 differential driver for ext/db_mobile/core/adm_core_s.aln against adm_leaf_s.h.
@@ -1700,8 +1768,12 @@
          "  return 0;\n"
          "}\n"
          "int main(void) {\n"
-         "  int r = names(); if (r == 0) r = ckpt(); if (r == 0) r = edges();\n"
-         "  if (r == 0) r = obs0(); if (r == 0) r = obs1(); if (r == 0) r = obs_edges();\n"
+         "  int r = names();\n"
+         "  if (r == 0) r = ckpt();\n"
+         "  if (r == 0) r = edges();\n"
+         "  if (r == 0) r = obs0();\n"
+         "  if (r == 0) r = obs1();\n"
+         "  if (r == 0) r = obs_edges();\n"
          "  if (r != 0) { printf(\"[FAIL] core_s name check %d\\n\", r); return r; }\n"
          "  printf(\"[PASS] adm_core_s engine-name differential (400000 names: %ld valid, %ld log-seq, \"\n"
          "         \"%ld canonical logs, %ld segs; 60000 ckpt name sets: %ld valid, %ld with new log, \"\n"

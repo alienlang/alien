@@ -133,6 +133,10 @@ int64_t adm_s_destroy_plan_editions(const uint8_t *classes_base, int64_t classes
 int64_t adm_s_store_handle_guard(int64_t mode, const uint8_t *a_base, int64_t a_len, const uint8_t *b_base, int64_t b_len, const int64_t *vals);
 int64_t adm_s_map_status(int64_t kind, int64_t c);
 int64_t adm_s_admr_verify_hdr(const uint8_t *resp_base, int64_t resp_len, int64_t calc_crc, int64_t *out_st);
+int64_t adm_s_exit_trap(int64_t native, int64_t rc, int64_t err, int64_t shut, int64_t reply);
+int64_t adm_s_live(int64_t state, int64_t started, int64_t eh, int64_t api, int64_t blocked);
+int64_t adm_s_exec_plan(int64_t phase, int64_t rc, int64_t cap, int64_t scratch);
+int64_t adm_s_read_rc(int64_t got, int64_t bias, int64_t cut, int64_t cap, int64_t minlen, int64_t *out);
 int64_t adm_s_classify_abi_reply(int64_t mode, const int64_t *vals, int64_t *out);
 int64_t adm_s_serve_pack_cmd(uint8_t *cmd24_base, int64_t cmd24_len, uint8_t *scratch_base, int64_t scratch_len, const int64_t *vals, const uint8_t *meta);
 int64_t adm_s_ptr_table_op(uint8_t *tab_base, int64_t tab_len, int64_t val, int64_t mode);
