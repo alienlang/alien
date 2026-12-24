@@ -483,13 +483,14 @@
       ((equal arm "node-4") (list (pin-arg cl) (sh/which "node") "bench/web/bench_web_node.mjs" "http" p))
       (t (error (cat "unknown arm " arm))))))
 
-;; Default Wave 4 arms, grouped by reserved host cores (1, 2, 4, 8).
+;; Default Wave 5B+6 arms, grouped by reserved host cores (1, 2, 4, 8).
 (def- default-arms () -> (list str)
   (list "aw-1v-halt-1c" "aw-1v-halt-1c-nopf" "uk-1v-halt-1c" "alienweb-1" "alienweb-veth-1" "c-1" "c-veth-1"
         "aw-2v-halt-2c" "aw-1v-poll-2c" "uk-2v-halt-2c" "alienweb-2" "alienweb-veth-2" "c-2" "c-veth-2"
-        "aw-2v-poll-4c" "aw-4v-halt-4c" "aw-1v3q-poll-4c" "aw-3v1h-poll-4c" "uk-2v-poll" "uk-4v-halt"
+        "aw-2v-poll-4c" "aw-4v-halt-4c" "aw-1v3q-poll-4c" "aw-3v1h-poll-4c" "aw-3v1q-spsc-4c" "uk-2v-poll" "uk-4v-halt"
         "alienweb-4" "alienweb-veth-4" "c-4" "c-veth-4" "go-4" "node-4"
-        "aw-4v-poll-8c" "aw-8v-halt-8c" "aw-2v6q-poll-8c" "aw-6v2h-poll-8c" "aw-7v1h-poll-8c" "uk-4v-poll" "uk-8v-halt-8c"
+        "aw-4v-poll-8c" "aw-8v-halt-8c" "aw-2v6q-poll-8c" "aw-6v2h-poll-8c" "aw-7v1h-poll-8c" "aw-5v3q-spsc-8c"
+        "aw-6v2q-spsc-8c" "uk-4v-poll" "uk-8v-halt-8c"
         "alienweb-8" "alienweb-veth-8" "c-8" "c-veth-8"))
 
 ;; Workload request budget: (clients reqs-per-client ready-path).
