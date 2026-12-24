@@ -658,7 +658,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       - [Graph analytics](../bench/graph_analytics/README.md): `1.715x`.
       - [JSON and web formats](../bench/json_web/README.md): `2.998x`.
       - [PEG parsing](../bench/peg/README.md): `1.663x`.
-      - [Queries and diffs](../bench/query/README.md): `1.918x`.
+      - [Queries and diffs](../bench/query/README.md): `2.105x`.
       - [Regex, CSV and templates](../bench/regcsv/README.md): `2.310x`.
       - [Wire formats](../bench/wire/README.md): `1.463x`.
     - **[Hashes and sketches](../bench/hash_sketch/README.md):** Alien has the lowest median on all six workloads in the recorded run. XXH32 and SHA-256 are near-ties.
