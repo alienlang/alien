@@ -1,0 +1,106 @@
+;;; tests/game/game_lean_mutants_suite.aln -- Reviewed live semantic mutants of the 21 lib/game guard modules behind GameExtracted.
+;;; Run through game_lean_mutants_test.aln. Each script receives `h : TargetClaim`, the statement frozen in
+;;; bench/verify/game/GameContract.txt, over definitions regenerated from the edited production source.
+
+(import lean_mutant_harness :as lm)
+
+;; One mutant of lib/game/<file>.aln whose generated definition is game_<file>_<root>_typed.
+(def- mut ((id str) (file str) (root str) (thm str) (needle str) (repl str) (args str)) -> lm/Case
+  (lm/make-Case id (cat "lib/game/" file ".aln") thm (cat "game_" file "_" root "_typed") needle repl nil
+                (cat "refute_by h" args)))
+
+;; Fixed-step, frame codec, rollback and first-generation 3D guards.
+(def- cases-a () -> (list lm/Case)
+  (list
+    (mut "m01_core_step_max_dt_us" "core_step" "ag_max_dt_us" "gp1_clamp_dt_bounds"
+      "(def ag-max-dt-us () -> i64 100000)" "(def ag-max-dt-us () -> i64 200000)" " 0 ..")
+    (mut "m02_core_step_clamp_dt_cap" "core_step" "ag_clamp_dt" "gp1_clamp_dt_bounds"
+      "((fx> dt-us 100000) 100000)" "((fx> dt-us 50000) 50000)" " 75000 ..")
+    (mut "m03_agin_expected_bytes" "agin_frame" "agin_expected_bytes" "gp2_agin_expected_bytes_valid"
+      "(fx+ 64 (fx* touch-count 16))" "(fx+ 64 (fx* touch-count 18))" " 1 ..")
+    (mut "m04_agdl_op_fixed_bytes" "agdl_frame" "agdl_op_fixed_bytes" "gp2_agdl_fixed_op_bounds"
+      "((fx= op 1) 8)" "((fx= op 1) 6)" " 1 ..")
+    (mut "m05_agst_body_offset" "agst_frame" "agst_body_offset" "gp4_agst_expected_bytes_exact"
+      "((fx= has-agov 0) 68)" "((fx= has-agov 0) 69)" " 0 0 ..")
+    (mut "m06_agmp_fuel_step_eq" "agmp_guard" "agmp_fuel_step" "gp3_fuel_exhaustion_traps"
+      "((fx<= (fx- fuel w) 0) -10)" "((fx< (fx- fuel w) 0) -10)" " 10 10 ..")
+    (lm/make-Case "m07_rollback_window" "lib/game/rollback.aln" "gp5_rb_window_positive" "game_rollback_rb_window_typed"
+      "(def rb-window () -> i64 16)" "(def rb-window () -> i64 17)" nil "exact absurd h (by unfold TargetClaim; decide)")
+    (mut "m08_math3d_z_visible" "math3d_guard" "m3g_z_visible_p" "gp6_m3g_z_visible_positive_denom"
+      "(and (fx>= z-mm 500) (fx<= z-mm 120000))" "(and (fx>= z-mm 499) (fx<= z-mm 120000))" " 499 ..")
+    (mut "m09_net_frame_payload_ok" "net_frame_guard" "nf_payload_ok_p" "gp7_nf_payload_ok_bounds"
+      "(and (fx> n 0) (fx<= n 16384))" "(and (fx> n 0) (fx<= n 16385))" " 16385 ..")
+    (mut "m10_audio_voice_valid" "audio_guard" "au_voice_valid_p" "gp8_au_voice_valid_range"
+      "(and (fx>= v 0) (fx< v 64))" "(and (fx>= v 0) (fx<= v 64))" " 64 ..")
+    (mut "m11_cam3d_clamp_bank" "cam3d_guard" "g9_clamp_bank_mrad" "gp9_clamp_bank_mrad_bounds"
+      "(if (fx< b -620) -620 (if (fx> b 620) 620 b))" "(if (fx< b -620) -620 (if (fx> b 621) 621 b))" " 621 ..")))
+
+;; Lockstep, second-generation, platform and compiler guards.
+(def- cases-b () -> (list lm/Case)
+  (list
+    (mut "m12_lockstep_clamp_dt" "lockstep_guard" "g10_clamp_dt_us" "gp10_clamp_dt_us_bounds"
+      "(if (fx< dt 1000) 1000 (if (fx> dt 50000) 50000 dt))" "(if (fx< dt 1000) 1000 (if (fx> dt 50001) 50001 dt))" " 50001 ..")
+    (mut "m13_agmp_v2_tel_alias" "agmp_v2_guard" "g11_tel_alias_valid_p" "gp11_tel_alias_valid_bounds"
+      "(and (fx>= idx 0) (fx<= idx 6))" "(and (fx>= idx 0) (fx<= idx 7))" " 7 ..")
+    (mut "m14_depth3d_clamp_z16" "depth3d_guard" "g12_clamp_z16" "gp12_clamp_z16_bounds"
+      "(if (fx< z 1) 1 (if (fx> z 65535) 65535 z))" "(if (fx< z 0) 0 (if (fx> z 65535) 65535 z))" " 0 ..")
+    (mut "m15_metal_depth_u16_valid" "metal_depth_guard" "g13_depth32_u16_valid" "gp13_depth32_u16_valid_iff"
+      "(if (and (fx>= z16 1) (fx<= z16 65535)) 1 0)" "(if (and (fx>= z16 0) (fx<= z16 65535)) 1 0)" " 0 ..")
+    (mut "m16_remote_agmp_sig_len" "remote_agmp_guard" "g14_remote_sig_len" "gp14_remote_sig_len_exact"
+      "(if (fx= sig-bytes 64) 1 0)" "(if (fx>= sig-bytes 64) 1 0)" " 65 ..")
+    (mut "m17_studio_replay_snap_cap" "studio_replay_guard" "g15_snap_ring_cap_ok" "gp15_snap_ring_cap_ok_iff"
+      "(if (and (fx>= n 1) (fx<= n 30)) 1 0)" "(if (and (fx>= n 1) (fx<= n 31)) 1 0)" " 31 ..")
+    (mut "m18_wasm_iv32_slot_limit" "wasm_iv32_guard" "g16_b32_slot_limit" "gp16_b32_slot_limit_bounds"
+      "(if (fx< k 0) 0 (if (fx> k 2) 2 k))" "(if (fx< k 0) 0 (if (fx> k 3) 3 k))" " 3 ..")
+    (mut "m19_wasm_frame_elision_ok" "wasm_frame_elision_guard" "g17_frame_elide_ok_p" "gp17_frame_elide_ok_iff"
+      "(if (and (fx= k 0) (fx= s 0) (fx= r 0) (fx= nat 0) (fx= has-eh 0) (fx= nogc-callees 1)) 1 0)"
+      "(if (and (fx= k 0) (fx= s 0) (fx= r 0) (fx= nat 0) (fx= nogc-callees 1)) 1 0)" " 0 0 0 0 1 1 ..")
+    (mut "m20_android_jni_agin_ok" "android_jni_guard" "g18_jni_agin_ok_p" "gp18_jni_agin_and_agov_bounds"
+      "(if (and (fx>= n 64) (fx<= n 128)) 1 0)" "(if (and (fx>= n 64) (fx<= n 129)) 1 0)" " 129 0 ..")
+    (mut "m21_wasm_f64x2_bitmask_hit" "wasm_f64x2_guard" "g19_bitmask_hit_offset" "gp19_bitmask_hit_offset_exact"
+      "(if (fx= (fxmod m 2) 1) tiv (fx+ tiv 8))" "(if (fx= (fxmod m 2) 1) tiv (fx+ tiv 16))" " 0 2 ..")
+    (mut "m22_ptw_ipa_ro_callee" "ptw_ipa_guard" "g20_ro_callee_preserves_pwf_p" "gp20_ro_callee_preserves_pwf_iff"
+      "(if (and (fx= writes 0) (fx= allocs 0) (fx= calls 0) (fx= handlers 0)) 1 0)"
+      "(if (and (fx= allocs 0) (fx= calls 0) (fx= handlers 0)) 1 0)" " 1 0 0 0 ..")))
+
+;; Reviewed coverage in extraction order: every guard module and the definitions probed in it.
+(def- inventory () -> (list lm/Slot)
+  (let ((slot (lambda ((file str) (roots (list str))) -> lm/Slot (lm/make-Slot (cat "lib/game/" file ".aln") roots))))
+    (list
+      (funcall slot "core_step" (list "game_core_step_ag_max_dt_us_typed" "game_core_step_ag_clamp_dt_typed"))
+      (funcall slot "agin_frame" (list "game_agin_frame_agin_expected_bytes_typed"))
+      (funcall slot "agdl_frame" (list "game_agdl_frame_agdl_op_fixed_bytes_typed"))
+      (funcall slot "agst_frame" (list "game_agst_frame_agst_body_offset_typed"))
+      (funcall slot "agmp_guard" (list "game_agmp_guard_agmp_fuel_step_typed"))
+      (funcall slot "rollback" (list "game_rollback_rb_window_typed"))
+      (funcall slot "math3d_guard" (list "game_math3d_guard_m3g_z_visible_p_typed"))
+      (funcall slot "net_frame_guard" (list "game_net_frame_guard_nf_payload_ok_p_typed"))
+      (funcall slot "audio_guard" (list "game_audio_guard_au_voice_valid_p_typed"))
+      (funcall slot "cam3d_guard" (list "game_cam3d_guard_g9_clamp_bank_mrad_typed"))
+      (funcall slot "lockstep_guard" (list "game_lockstep_guard_g10_clamp_dt_us_typed"))
+      (funcall slot "agmp_v2_guard" (list "game_agmp_v2_guard_g11_tel_alias_valid_p_typed"))
+      (funcall slot "depth3d_guard" (list "game_depth3d_guard_g12_clamp_z16_typed"))
+      (funcall slot "metal_depth_guard" (list "game_metal_depth_guard_g13_depth32_u16_valid_typed"))
+      (funcall slot "remote_agmp_guard" (list "game_remote_agmp_guard_g14_remote_sig_len_typed"))
+      (funcall slot "studio_replay_guard" (list "game_studio_replay_guard_g15_snap_ring_cap_ok_typed"))
+      (funcall slot "wasm_iv32_guard" (list "game_wasm_iv32_guard_g16_b32_slot_limit_typed"))
+      (funcall slot "wasm_frame_elision_guard" (list "game_wasm_frame_elision_guard_g17_frame_elide_ok_p_typed"))
+      (funcall slot "android_jni_guard" (list "game_android_jni_guard_g18_jni_agin_ok_p_typed"))
+      (funcall slot "wasm_f64x2_guard" (list "game_wasm_f64x2_guard_g19_bitmask_hit_offset_typed"))
+      (funcall slot "ptw_ipa_guard" (list "game_ptw_ipa_guard_g20_ro_callee_preserves_pwf_p_typed")))))
+
+;; Adding zero keeps the payload bound but changes the extraction; m09's counterexample must not refute it.
+(def- refactor () -> lm/Control
+  (lm/make-Control
+    (mut "refactor_net_frame_add_zero" "net_frame_guard" "nf_payload_ok_p" "gp7_nf_payload_ok_bounds"
+      "(and (fx> n 0) (fx<= n 16384))" "(and (fx> (fx+ n 0) 0) (fx<= n 16384))" " 16385 ..")
+    (cat "intro n hn0 hn1\n"
+         "  simp only [game_net_frame_guard_nf_payload_ok_p_typed, fix_add_zero (n := n) (by omega), fix_wrap (n := n) (by omega),\n"
+         "    show aFxWrap 0 = 0 from rfl, show aFxWrap 16384 = 16384 from rfl, Bool.and_eq_true, decide_eq_true_eq]")))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (lm/run-suite
+    (lm/make-Suite "GAME" "game" "GameExtracted" "GameProofs" "GameContract.txt" "--game-extract" "" 21 22
+                   (inventory) (append (cases-a) (cases-b)) (refactor))
+    (cdr (sys-argv))))

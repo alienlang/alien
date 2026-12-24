@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/touch_kit/run_touch_kit_tests.aln -- Consolidated parallel verification runner for AlienTouch Kit.
-;;; Runs all 10 Pure-Alien AlienTouch Kit verification suites (including Web adapter & Standing UI Regression)
+;;; Runs all 11 Pure-Alien AlienTouch Kit verification suites (Web adapter, UI regression and Lean mutants included)
 ;;; in parallel via sh/run-parallel with isolated per-suite temporary directories, fail-closed missing-file
 ;;; checks, and exact passed / passed_with_skips / skipped / failed accounting.
 
@@ -12,7 +12,7 @@
 (type tk-job (tuple str (list str) (? tk-env) (? str) i64))
 (type tk-result (tuple str i64 str str i64))
 
-;; Return the ordered list of all 10 required AlienTouch Kit Pure-Alien verification suites.
+;; Return the ordered list of all 11 required AlienTouch Kit Pure-Alien verification suites.
 (def- aln-suites () -> (list str)
   (list
     "tests/touch_kit/test_constants_assets.aln"
@@ -24,13 +24,17 @@
     "tests/touch_kit/test_parity.aln"
     "tests/touch_kit/test_zero_bloat.aln"
     "tests/touch_kit/test_web_adapter.aln"
-    "tests/touch_kit/test_ui_regression.aln"))
+    "tests/touch_kit/test_ui_regression.aln"
+    "tests/touch_kit/touch_kit_lean_mutants_test.aln"))
 
 ;; Create an isolated 0700 per-suite temp dir under tmp via mktemp -d, returning its path or "".
 (def- make-suite-tmp ((tmp str) (idx i64)) -> str (!exec)
   (let* ((tpl (sh/path-join tmp (cat "suite_" (str idx) ".XXXXXX")))
          (r (sh/exec-cmd (list "mktemp" "-d" "--" tpl) "")))
     (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; Seconds a suite may run: the Lean mutant gate checks proofs, every other suite stays under 300.
+(def- suite-timeout ((path str)) -> i64 (if (s/ends-with path "_lean_mutants_test.aln") 600 300))
 
 ;; Build parallel job specs for all required .aln suites, failing closed on missing files or temp dirs.
 (def- build-aln-jobs ((suites (list str)) (tmp str) (idx i64) (acc (list tk-job)) (fails i64))
@@ -48,7 +52,7 @@
               (print-err (cat "[FAIL] " path ": mktemp -d failed"))
               (build-aln-jobs (cdr suites) tmp (fx+ idx 1) acc (fx+ fails 1)))
             (let* ((env (list (cons "TMPDIR" sdir)))
-                   (job (vec path (list "build/alien-run" "--lib-dir" "lib" path) env nil 300)))
+                   (job (vec path (list "build/alien-run" "--lib-dir" "lib" path) env nil (suite-timeout path))))
               (build-aln-jobs (cdr suites) tmp (fx+ idx 1) (cons job acc) fails))))))))
 
 ;; Echo every child [SKIP] line with its suite label so optional-tool skips are never hidden.

@@ -1,0 +1,15 @@
+#!/usr/bin/env alien-run
+;;; tests/touch_kit/touch_kit_lean_mutants_test.aln -- Runs the live semantic mutants of TouchKitExtractedProof.
+;;; Usage: build/alien-run --lib-dir lib tests/touch_kit/touch_kit_lean_mutants_test.aln [--require-lean] [--jobs N] [--lean FILE]
+;;; The cases live in touch_kit_lean_mutants_suite.aln; this launcher puts tests/media on the module path so all four suites share
+;;; one gate (tests/media/lean_mutant_harness.aln).
+
+(import sh :as sh)
+
+;; Forward options to the suite under a 600-second limit and end with its report and status.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let* ((suite (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/media" "tests/touch_kit/touch_kit_lean_mutants_suite.aln"))
+         (r (sh/exec-timeout 600 nil (append suite (cdr (sys-argv))) "")))
+    (write-stdout (at r 1))
+    (if (equal (at r 2) "") nil (print-err (at r 2)))
+    (at r 0)))

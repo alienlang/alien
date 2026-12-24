@@ -1,0 +1,102 @@
+#!/usr/bin/env alien-run
+;;; tests/media/media_lean_mutants_test.aln -- Reviewed live semantic mutants of the 13 geometry modules behind MediaExtracted.
+;;; Usage: build/alien-run --lib-dir lib tests/media/media_lean_mutants_test.aln [--require-lean] [--jobs N] [--lean FILE]
+;;; See lean_mutant_harness.aln for the gate. Each script receives `h : TargetClaim`, the statement frozen in
+;;; bench/verify/media/MediaContract.txt, over definitions regenerated from the edited production source.
+
+(import lean_mutant_harness :as lm)
+
+;; One mutant of lib/<file>.aln whose generated definition is <file>_<root>_typed.
+(def- mut ((id str) (file str) (root str) (thm str) (needle str) (repl str) (helpers (list str)) (args str)) -> lm/Case
+  (lm/make-Case id (cat "lib/" file ".aln") thm (cat file "_" root "_typed") needle repl helpers (cat "refute_by h " args " ..")))
+
+;; Dimension, PNG, JPEG, EXIF, WebP encoder and metadata mutants.
+(def- cases-a () -> (list lm/Case)
+  (list
+    (mut "m01_media_geom_dim_cap" "media_geom" "max_dim_cap" "p4_check_dims_code_exact"
+      "(def- max-dim-cap () -> i64 1048576)"
+      "(def- max-dim-cap () -> i64 1048577)" (list "dims_code_raw") "1048577 1 1 8 2000000 2000000 1073741824 8589934592")
+    (mut "m02_media_geom_check_dims_err" "media_geom" "check_dims_code" "p4_check_dims_code_exact"
+      "((and (not (fx= depth 8)) (not (fx= depth 16))) -3)\n        ((fx> w cw) -4)"
+      "((and (not (fx= depth 8)) (not (fx= depth 16))) -3)\n        ((fx> w cw) -5)" (list "dims_code_raw") "100 1 1 8 50 50 1000 4000")
+    (lm/make-Case "m03_png_geom_valid_ct_bd" "lib/png_geom.aln" "p1_valid_ct_bd_iff" "png_geom_valid_ct_bd_p_typed"
+      "((fx= ct 3) (or (fx= bd 1) (fx= bd 2) (fx= bd 4) (fx= bd 8)))"
+      "((fx= ct 3) (or (fx= bd 1) (fx= bd 2) (fx= bd 4) (fx= bd 8) (fx= bd 16)))" nil
+      "exact absurd (h 3 16 (by decide) (by decide) (by decide) (by decide)) (by unfold validCtBdSpec; decide)")
+    (lm/make-Case "m04_jpeg_enc_qscale_cap" "lib/jpeg_enc_geom.aln" "p14_jpeg_enc_qscale_bounds" "jpeg_enc_geom_jpeg_enc_qscale"
+      "((fx> v 255) 255)" "((fx> v 256) 256)" (list "qscale_eval")
+      (cat "cases (h 100 1 (by decide) (by decide) (by decide) (by decide)).1 with\n"
+           "  | intro r hr =>\n"
+           "    have e : jpeg_enc_geom_jpeg_enc_qscale (AVal.int 100) (AVal.int 1) = AVal.int 256 := by decide\n"
+           "    have hv : AVal.int 256 = AVal.int r := e.symm.trans hr.1\n"
+           "    injection hv with hv\n"
+           "    have hb := hr.2.2\n"
+           "    omega"))
+    (mut "m05_media_exif_tiff_slice" "media_exif_geom" "exif_tiff_slice_ok" "p15_exif_tiff_slice_safe"
+      "(fx>= len 8)\n         (fx<= len (fx- buf-len off))"
+      "(fx>= len 7)\n         (fx<= len (fx- buf-len off))" nil "100 0 7")
+    (mut "m06_webp_vp8_enc_dims" "webp_vp8_enc_geom" "vp8_enc_dims_ok" "p16_vp8_enc_dims_ok"
+      "(and (fx>= w 1) (fx<= w 16383) (fx>= h 1) (fx<= h 16383))"
+      "(and (fx>= w 1) (fx<= w 16384) (fx>= h 1) (fx<= h 16383))" nil "16384 1")
+    (mut "m07_webp_anim_enc_dur" "webp_anim_enc_geom" "anim_duration_ok_p" "p17_anim_duration_u24"
+      "(and (fx>= dur 0) (fx<= dur 16777215))"
+      "(and (fx>= dur 0) (fx<= dur 16777216))" nil "16777216")
+    (mut "m08_media_meta_icc_seq" "media_meta_geom" "meta_icc_seq_ok_p" "p18_icc_seq_range"
+      "(fx<= cnt 255)\n         (fx>= seq 1)"
+      "(fx<= cnt 256)\n         (fx>= seq 1)" nil "1 256")))
+
+;; Tile, thumbnail, GIF, BMP and WebP decoder mutants.
+(def- cases-b () -> (list lm/Case)
+  (list
+    (mut "m09_media_tile_roi_valid" "media_tile_geom" "roi_valid_p" "p19_roi_contained"
+      "(fx>= rw 1) (fx<= rw (fx- iw rx))"
+      "(fx>= rw 1) (fx<= rw iw)" nil "10 10 5 0 6 1")
+    (mut "m10_jpeg_thumb_scale_ok" "jpeg_thumb_geom" "jpeg_scale_ok_p" "p20_scale_valid"
+      "(or (fx= scale 1) (fx= scale 2) (fx= scale 4) (fx= scale 8))"
+      "(or (fx= scale 1) (fx= scale 2) (fx= scale 4) (fx= scale 8) (fx= scale 16))" nil "16")
+    (mut "m11_gif_geom_palette_size" "gif_geom" "gif_palette_size" "p22_gif_palette_size_bounds"
+      "(if (fx= (fxand flags 128) 0) 0 (fxshl 2 (fxand flags 7)))"
+      "(if (fx= (fxand flags 128) 0) 0 (fxshl 4 (fxand flags 7)))" nil "255")
+    (mut "m12_bmp_geom_dib_size" "bmp_geom" "bmp_dib_size_ok_p" "p23_bmp_dib_and_supported_valid"
+      "(or (fx= dib 12) (fx= dib 40) (fx= dib 52) (fx= dib 56) (fx= dib 108) (fx= dib 124))"
+      "(or (fx= dib 12) (fx= dib 40) (fx= dib 52) (fx= dib 56) (fx= dib 108) (fx= dib 124) (fx= dib 16))" nil "16 1 0 false")
+    (mut "m13_webp_riff_chunk_next" "webp_riff_geom" "riff_chunk_next" "p24_riff_chunk_next_exact"
+      "(fx+ (fx+ pos 8) (fx+ payload (fxand payload 1)))"
+      "(fx+ (fx+ pos 8) payload)" nil "12 5")
+    (mut "m14_webp_lossless_dims_ok" "webp_lossless_geom" "vp8l_dims_ok_p" "p25_vp8l_dims_ok_iff"
+      "(if (or (fx< raw-w 0) (fx> raw-w 16383)\n            (fx< raw-h 0) (fx> raw-h 16383))"
+      "(if (or (fx< raw-w 0) (fx> raw-w 16384)\n            (fx< raw-h 0) (fx> raw-h 16383))" nil "16384 0 32768 32768 8388608 33554432")))
+
+;; Reviewed coverage in extraction order: every production module and the definitions probed in it.
+(def- inventory () -> (list lm/Slot)
+  (list
+    (lm/make-Slot "lib/png_geom.aln" (list "png_geom_valid_ct_bd_p_typed"))
+    (lm/make-Slot "lib/media_geom.aln" (list "media_geom_max_dim_cap_typed" "media_geom_check_dims_code_typed"))
+    (lm/make-Slot "lib/jpeg_enc_geom.aln" (list "jpeg_enc_geom_jpeg_enc_qscale"))
+    (lm/make-Slot "lib/media_exif_geom.aln" (list "media_exif_geom_exif_tiff_slice_ok_typed"))
+    (lm/make-Slot "lib/webp_vp8_enc_geom.aln" (list "webp_vp8_enc_geom_vp8_enc_dims_ok_typed"))
+    (lm/make-Slot "lib/webp_anim_enc_geom.aln" (list "webp_anim_enc_geom_anim_duration_ok_p_typed"))
+    (lm/make-Slot "lib/media_meta_geom.aln" (list "media_meta_geom_meta_icc_seq_ok_p_typed"))
+    (lm/make-Slot "lib/media_tile_geom.aln" (list "media_tile_geom_roi_valid_p_typed"))
+    (lm/make-Slot "lib/jpeg_thumb_geom.aln" (list "jpeg_thumb_geom_jpeg_scale_ok_p_typed"))
+    (lm/make-Slot "lib/gif_geom.aln" (list "gif_geom_gif_palette_size_typed"))
+    (lm/make-Slot "lib/bmp_geom.aln" (list "bmp_geom_bmp_dib_size_ok_p_typed"))
+    (lm/make-Slot "lib/webp_riff_geom.aln" (list "webp_riff_geom_riff_chunk_next_typed"))
+    (lm/make-Slot "lib/webp_lossless_geom.aln" (list "webp_lossless_geom_vp8l_dims_ok_p_typed"))))
+
+;; Adding zero to a duration changes the extraction but not the claim; m07's counterexample must not refute it.
+(def- refactor () -> lm/Control
+  (lm/make-Control
+    (mut "refactor_anim_duration_add_zero" "webp_anim_enc_geom" "anim_duration_ok_p" "p17_anim_duration_u24"
+      "(and (fx>= dur 0) (fx<= dur 16777215))" "(and (fx>= (fx+ dur 0) 0) (fx<= dur 16777215))" nil "16777216")
+    (cat "intro n hn0 hn1 hok\n"
+         "  simp only [webp_anim_enc_geom_anim_duration_ok_p_typed, fix_add_zero (n := n) (by omega), fix_wrap (n := n) (by omega),\n"
+         "    show aFxWrap 0 = 0 from rfl, show aFxWrap 16777215 = 16777215 from rfl, Bool.and_eq_true, decide_eq_true_eq] at hok\n"
+         "  omega")))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (lm/run-suite
+    (lm/make-Suite "MEDIA" "media" "MediaExtracted" "MediaProofs" "MediaContract.txt" "--media-extract" "" 13 14
+                   (inventory) (append (cases-a) (cases-b)) (refactor))
+    (cdr (sys-argv))))

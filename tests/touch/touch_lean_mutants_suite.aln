@@ -1,0 +1,94 @@
+;;; tests/touch/touch_lean_mutants_suite.aln -- Reviewed live semantic mutants of the three production modules behind TouchExtracted.
+;;; Run through touch_lean_mutants_test.aln. Each script receives `h : TargetClaim`, the statement frozen in
+;;; bench/verify/touch/TouchExtractedContract.txt, over definitions regenerated from the edited production source.
+
+(import lean_mutant_harness :as lm)
+
+;; One mutant of lib/touch/<file>.aln whose generated definition is touch_<file>_<root>_typed.
+(def- mut ((id str) (file str) (root str) (thm str) (needle str) (repl str) (args str)) -> lm/Case
+  (lm/make-Case id (cat "lib/touch/" file ".aln") thm (cat "touch_" file "_" root "_typed") needle repl nil
+                (cat "refute_by h " args " ..")))
+
+;; Layout geometry and protocol admission mutants.
+(def- cases-a () -> (list lm/Case)
+  (list
+    (mut "m01_layout_mirror_omit_width" "layout_v2" "layout_mirror_rtl_x" "t30_layout_mirror_rtl_x_involutive"
+      "(fx- (fx- container-w x) w)" "(fx- container-w x)" "100 10 20")
+    (mut "m02_layout_mirror_identity" "layout_v2" "layout_mirror_rtl_x" "t30_layout_mirror_rtl_x_involutive"
+      "(fx- (fx- container-w x) w)" "x" "100 10 20")
+    (mut "m03_varlist_clamp_drop_lo" "layout_v2" "varlist_clamp_height" "t29_varlist_clamp_height_and_lv2_len_bounds"
+      "(p/am-clamp-i64 h-q4 (p/AM-LAZY-ITEM-H-MIN) (p/AM-LAZY-ITEM-H-MAX))"
+      "(p/am-clamp-i64 h-q4 (fx- (p/AM-LAZY-ITEM-H-MIN) 1) (p/AM-LAZY-ITEM-H-MAX))" "0 0")
+    (mut "m04_lv2_len_mask_shift" "layout_v2" "lv2_len" "t29_varlist_clamp_height_and_lv2_len_bounds"
+      "(if (= (fxand v -536870912) 0) v (p/am-clamp-i64 v 0 (p/AM-Q4-COORD-MAX)))"
+      "(if (= (fxand v -1073741824) 0) v (p/am-clamp-i64 v 0 (p/AM-Q4-COORD-MAX)))" "16 536870912")
+    (mut "m05_proto_profile_admit_3" "proto_ids" "am_profile_valid_p" "t1_profile_valid_exact"
+      "(or (= profile 0) (= profile 1) (= profile 2))" "(or (= profile 0) (= profile 1) (= profile 2) (= profile 3))" "3")
+    (mut "m06_proto_event_hole10_admit" "proto_ids" "am_profile_event_admitted_p" "t9_event_hole10_permanently_rejected"
+      "(let ((legacy (and (>= ev-kind 1) (<= ev-kind 9))))" "(let ((legacy (and (>= ev-kind 1) (<= ev-kind 10))))" "0 0")
+    (mut "m07_proto_cap_mask_ui_v1" "proto_ids" "am_profile_cap_mask" "t15_effect_and_cap_mask_monotone"
+      "((or (= profile 0) (= profile 1)) 31)\n      ((= profile 2) 63)"
+      "((or (= profile 0) (= profile 1)) 31)\n      ((= profile 2) 31)" "0 0")))
+
+;; ARM64 instruction encoder mutants.
+(def- cases-b () -> (list lm/Case)
+  (list
+    (mut "m08_arm64_add_imm_opcode" "aot_arm64_enc" "ins_add_imm" "t23_ins_add_sub_imm_u32_and_distinct"
+      "(fxor 2432696320 (fxor (fxshl (fxand imm12 4095) 10) (fxor (fxshl rn 5) rd)))"
+      "(fxor 2432696321 (fxor (fxshl (fxand imm12 4095) 10) (fxor (fxshl rn 5) rd)))" "0 0 0 0 0 0")
+    (mut "m09_arm64_movz_hw_shift" "aot_arm64_enc" "ins_movz" "t25_ins_movz_movn_movk_u32_and_disjoint"
+      "(fxor 3531603968 (fxor (fxshl hw 21) (fxor (fxshl (fxand imm16 65535) 5) rd)))"
+      "(fxor 3531603968 (fxor (fxshl hw 20) (fxor (fxshl (fxand imm16 65535) 5) rd)))" "0 0 1 0 0 1")
+    (mut "m10_arm64_bcond_cc_mask" "aot_arm64_enc" "ins_bcond" "t26_ins_b_bl_bcond_u32_and_disjoint"
+      "(fxor 1409286144 (fxor (fxshl (fxand simm19 524287) 5) (fxand cond-code 15)))"
+      "(fxor 1409286144 (fxor (fxshl (fxand simm19 524287) 5) (fxand cond-code 31)))" "0 0 16")
+    (mut "m11_arm64_cc_invert_noop" "aot_arm64_enc" "cc_invert" "t22_cc_invert_involutive"
+      "(def cc-invert ((cc i64)) -> i64 (fxxor cc 1))" "(def cc-invert ((cc i64)) -> i64 cc)" "0")))
+
+;; Reviewed coverage: every production module and the definitions probed in it.
+(def- inventory () -> (list lm/Slot)
+  (list
+    (lm/make-Slot "lib/touch/proto_ids.aln"
+      (list "touch_proto_ids_am_profile_valid_p_typed" "touch_proto_ids_am_profile_event_admitted_p_typed"
+            "touch_proto_ids_am_profile_cap_mask_typed"))
+    (lm/make-Slot "lib/touch/aot_arm64_enc.aln"
+      (list "touch_aot_arm64_enc_ins_add_imm_typed" "touch_aot_arm64_enc_ins_movz_typed" "touch_aot_arm64_enc_ins_bcond_typed"
+            "touch_aot_arm64_enc_cc_invert_typed"))
+    (lm/make-Slot "lib/touch/layout_v2.aln"
+      (list "touch_layout_v2_layout_mirror_rtl_x_typed" "touch_layout_v2_varlist_clamp_height_typed" "touch_layout_v2_lv2_len_typed"))))
+
+;; Adding zero to the mirrored coordinate changes the extraction but not the claim; m02's counterexample must not refute it.
+(def- refactor () -> lm/Control
+  (lm/make-Control
+    (mut "refactor_layout_mirror_add_zero" "layout_v2" "layout_mirror_rtl_x" "t30_layout_mirror_rtl_x_involutive"
+      "(fx- (fx- container-w x) w)" "(fx+ (fx- (fx- container-w x) w) 0)" "100 10 20")
+    (cat "intro cw x w hcw hx hw hm\n"
+         "  have ht : forall y : Int, inFix61 y -> inFix61 ((cw - y) - w) ->\n"
+         "      touch_layout_v2_layout_mirror_rtl_x_typed cw y w = (cw - y) - w := by\n"
+         "    intro y hy hz\n"
+         "    have hs : aFxSubInt (aFxSubInt cw y) w = (cw - y) - w := by\n"
+         "      unfold inFix61 aFxHalf at hcw hy hw hz\n"
+         "      simp only [aFxSubInt, aFxWrap, aFxModVal, aFxHalf, show forall a b : Int, Int.emod a b = a % b from fun _ _ => rfl]\n"
+         "      split <;> split <;> (try split) <;> omega\n"
+         "    rw [touch_layout_v2_layout_mirror_rtl_x_typed, hs, fix_add_zero hz]\n"
+         "  have ha : forall y : Int, inFix61 y -> inFix61 ((cw - y) - w) ->\n"
+         "      touch_layout_v2_layout_mirror_rtl_x (AVal.int cw) (AVal.int y) (AVal.int w) = AVal.int ((cw - y) - w) := by\n"
+         "    intro y hy hz\n"
+         "    have hb : forall a b : Int, inFix61 (aFxSubInt a b) := fun a b => alien_fxWrap_bounds _\n"
+         "    have e := ht y hy hz\n"
+         "    rw [touch_layout_v2_layout_mirror_rtl_x_typed] at e\n"
+         "    simp only [touch_layout_v2_layout_mirror_rtl_x, alien_in61_of_bounds hcw, alien_in61_of_bounds hy,\n"
+         "      alien_in61_of_bounds hw, aGuard, reduceIte, aFxSub, aFxAdd, alien_isFix_of_bounds hcw, alien_isFix_of_bounds hy,\n"
+         "      alien_isFix_of_bounds hw, alien_isFix_of_bounds (hb _ _), show aIsFix 0 = true from rfl, Bool.and_self, e,\n"
+         "      alien_ret61_of_bounds hz]\n"
+         "  have hback : (cw - (cw - x - w)) - w = x := by omega\n"
+         "  have hz : inFix61 ((cw - (cw - x - w)) - w) := by rw [hback]; exact hx\n"
+         "  rw [ht x hx hm, ha x hx hm, ht _ hm hz, ha _ hm hz, hback]\n"
+         "  exact And.intro rfl (And.intro rfl (And.intro rfl (And.intro (by omega) rfl)))")))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (lm/run-suite
+    (lm/make-Suite "TOUCH" "touch" "TouchExtracted" "TouchExtractedProof" "TouchExtractedContract.txt" "--touch-extract" "" 3 11
+                   (inventory) (append (cases-a) (cases-b)) (refactor))
+    (cdr (sys-argv))))

@@ -1,5 +1,9 @@
 theorem gp1_clamp_dt_bounds (dt : Int)
     (hlo : -1152921504606846976 <= dt) (hhi : dt < 1152921504606846976) :
+    game_core_step_ag_max_dt_us_typed = 100000 /\
+    (dt < 0 -> game_core_step_ag_clamp_dt_typed dt = 0) /\
+    (0 <= dt /\ dt <= 100000 -> game_core_step_ag_clamp_dt_typed dt = dt) /\
+    (dt > 100000 -> game_core_step_ag_clamp_dt_typed dt = 100000) /\
     0 <= game_core_step_ag_clamp_dt_typed dt /\
     game_core_step_ag_clamp_dt_typed dt <= 100000
 

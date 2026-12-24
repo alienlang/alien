@@ -842,7 +842,8 @@ private theorem dl_parse_loop_safe (s : List UInt8) :
   rename_i r hr; rw [hr.1]; exact dl_fin r hr.2.1
 
 /-- TK-NAV-6: `deep-link-parse-pos-id` and `dl-parse-loop` return `-1` or an integer in `[1, 2^58 - 1]`
-    with zero `I_MOB` / fix61 overflow on every input byte string. -/
+    with zero `I_MOB` / fix61 overflow on every input byte string, and strictly reject empty, overlong
+    (`> 18` bytes), and leading-zero (`'0'` = byte 48) inputs with `-1`. -/
 theorem tk_nav_6_deep_link_pos_id_no_overflow (s : List UInt8) (fuel : Nat)
     (hslen : inFix61 (Int.ofNat s.length)) (hfuel : 19 <= fuel) :
     (exists r : Int,
@@ -855,27 +856,59 @@ theorem tk_nav_6_deep_link_pos_id_no_overflow (s : List UInt8) (fuel : Nat)
         touch_kit_kernel_dl_parse_loop fuel (AVal.str s) (AVal.int i) (AVal.int (Int.ofNat s.length)) (AVal.int acc) =
           AVal.int r /\
         (r = -1 \/ (1 <= r /\ r <= 288230376151711743)) /\
-        inIMob r) := by
-  refine And.intro ?_ (fun i acc hi0 hin hn18 hacc0 haccMax =>
-    dl_parse_loop_safe s fuel i acc hi0 hin hn18 hacc0 haccMax (by omega))
-  unfold touch_kit_kernel_deep_link_parse_pos_id
-  rw [show aIsStr (AVal.str s) = true from rfl, alien_aGuardTy_true]
+        inIMob r) /\
+    (s.length = 0 \/ s.length > 18 \/ s.head? = some (48 : UInt8) ->
+      touch_kit_kernel_deep_link_parse_pos_id fuel (AVal.str s) = AVal.int (-1)) := by
   have hl : Int.ofNat s.length = (s.length : Int) := rfl
   have e1 := fxLt_aval hslen (f61 (n := 1) (by omega) (by omega))
   have e2 := fxGt_aval hslen (f61 (n := 18) (by omega) (by omega))
-  rcases (show Int.ofNat s.length < 1 \/ Int.ofNat s.length > 18 \/
-    (1 <= Int.ofNat s.length /\ Int.ofNat s.length <= 18) by omega) with h | h | h
-  . simp only [aLen, e1, aTruth_aBool, decide_eq_true h, reduceIte]; exact dl_fin _ (Or.inl rfl)
-  . simp only [aLen, e1, e2, aTruth_aBool, decide_eq_false (show Not (Int.ofNat s.length < 1) by omega),
-      decide_eq_true h, Bool.false_eq_true, reduceIte]; exact dl_fin _ (Or.inl rfl)
-  cases dl_byte s 0 (by omega) (by omega) (f61 (by omega) (by omega)); rename_i b0 hb
-  simp only [aLen, e1, e2, hb.2.2,
-    fxEq_aval (f61 (n := b0) (by omega) (by omega)) (f61 (n := 48) (by omega) (by omega)),
-    aTruth_aBool, decide_eq_false (show Not (Int.ofNat s.length < 1) by omega),
-    decide_eq_false (show Not (Int.ofNat s.length > 18) by omega), Bool.false_eq_true, reduceIte]
-  split; . exact dl_fin _ (Or.inl rfl)
-  cases dl_parse_loop_safe s fuel 0 0 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
-  rename_i r hr; rw [hr.1]; exact dl_fin r hr.2.1
+  refine And.intro ?_ (And.intro (fun i acc hi0 hin hn18 hacc0 haccMax =>
+    dl_parse_loop_safe s fuel i acc hi0 hin hn18 hacc0 haccMax (by omega)) ?_)
+  . unfold touch_kit_kernel_deep_link_parse_pos_id
+    rw [show aIsStr (AVal.str s) = true from rfl, alien_aGuardTy_true]
+    rcases (show Int.ofNat s.length < 1 \/ Int.ofNat s.length > 18 \/
+      (1 <= Int.ofNat s.length /\ Int.ofNat s.length <= 18) by omega) with h | h | h
+    . simp only [aLen, e1, aTruth_aBool, decide_eq_true h, reduceIte]; exact dl_fin _ (Or.inl rfl)
+    . simp only [aLen, e1, e2, aTruth_aBool, decide_eq_false (show Not (Int.ofNat s.length < 1) by omega),
+        decide_eq_true h, Bool.false_eq_true, reduceIte]; exact dl_fin _ (Or.inl rfl)
+    cases dl_byte s 0 (by omega) (by omega) (f61 (by omega) (by omega)); rename_i b0 hb
+    simp only [aLen, e1, e2, hb.2.2,
+      fxEq_aval (f61 (n := b0) (by omega) (by omega)) (f61 (n := 48) (by omega) (by omega)),
+      aTruth_aBool, decide_eq_false (show Not (Int.ofNat s.length < 1) by omega),
+      decide_eq_false (show Not (Int.ofNat s.length > 18) by omega), Bool.false_eq_true, reduceIte]
+    split; . exact dl_fin _ (Or.inl rfl)
+    cases dl_parse_loop_safe s fuel 0 0 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    rename_i r hr; rw [hr.1]; exact dl_fin r hr.2.1
+  . intro hrej
+    have hret : aRet61 (AVal.int (-1)) = AVal.int (-1) := ret61 (f61 (n := -1) (by omega) (by omega))
+    unfold touch_kit_kernel_deep_link_parse_pos_id
+    rw [show aIsStr (AVal.str s) = true from rfl, alien_aGuardTy_true]
+    rcases hrej with h0 | h18 | hz
+    . have hlt : Int.ofNat s.length < 1 := by omega
+      simp only [aLen, e1, aTruth_aBool, decide_eq_true hlt, reduceIte, hret]
+    . have hgt : Int.ofNat s.length > 18 := by omega
+      simp only [aLen, e1, e2, aTruth_aBool, decide_eq_false (show Not (Int.ofNat s.length < 1) by omega),
+        decide_eq_true hgt, Bool.false_eq_true, reduceIte, hret]
+    . cases s with
+      | nil => simp at hz
+      | cons b tl =>
+        simp only [List.head?_cons, Option.some.injEq] at hz
+        subst hz
+        have hn1 : Not (Int.ofNat ((48 : UInt8) :: tl).length < 1) := by
+          simp only [List.length_cons, Int.ofNat_eq_natCast]; omega
+        rcases (show Int.ofNat ((48 : UInt8) :: tl).length > 18 \/
+          Int.ofNat ((48 : UInt8) :: tl).length <= 18 by omega) with hgt | hle
+        . simp only [aLen, e1, e2, aTruth_aBool, decide_eq_false hn1,
+            decide_eq_true hgt, Bool.false_eq_true, reduceIte, hret]
+        . have hchar : aCharCodeAt (AVal.str ((48 : UInt8) :: tl)) (AVal.int 0) = AVal.int 48 := by
+            simp only [aCharCodeAt, alien_isFix_of_bounds (f61 (n := 0) (by omega) (by omega)),
+              Bool.not_true, Bool.false_eq_true, reduceIte, show Not ((0 : Int) < 0) by omega,
+              Int.toNat_zero, List.getElem?_cons_zero]; rfl
+          simp only [aLen, e1, e2, hchar,
+            fxEq_aval (f61 (n := 48) (by omega) (by omega)) (f61 (n := 48) (by omega) (by omega)),
+            aTruth_aBool, decide_eq_false hn1,
+            decide_eq_false (show Not (Int.ofNat ((48 : UInt8) :: tl).length > 18) by omega),
+            decide_true, Bool.false_eq_true, reduceIte, hret]
 
 -- ===========================================================================
 -- Suite 3: Cooperative Capability Guard (TK-CAP-1..3)

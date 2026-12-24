@@ -61,8 +61,13 @@ private theorem A4 {n : Int} (h0 : 0 <= n) (h1 : n <= 131) : aFxAndInt n 1073741
 
 theorem gp1_clamp_dt_bounds (dt : Int)
     (hlo : -1152921504606846976 <= dt) (hhi : dt < 1152921504606846976) :
+    game_core_step_ag_max_dt_us_typed = 100000 /\
+    (dt < 0 -> game_core_step_ag_clamp_dt_typed dt = 0) /\
+    (0 <= dt /\ dt <= 100000 -> game_core_step_ag_clamp_dt_typed dt = dt) /\
+    (dt > 100000 -> game_core_step_ag_clamp_dt_typed dt = 100000) /\
     0 <= game_core_step_ag_clamp_dt_typed dt /\
     game_core_step_ag_clamp_dt_typed dt <= 100000 := by
+  refine And.intro rfl ?_
   simp (disch := omega) only [game_core_step_ag_clamp_dt_typed, W] <;> (repeat' split) <;> omega
 
 theorem gp1_step_count_bounded (accum dt fixedDt maxSub : Int)
