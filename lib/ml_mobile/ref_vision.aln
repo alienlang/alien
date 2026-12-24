@@ -102,16 +102,15 @@
   (def- tap-sum ((src str) (p i64) (ks (list i64)) (acc i64)) -> i64
     (if (null ks) acc (tap-sum src (fx+ p 3) (cdr ks) (fx+ acc (fx* (byte src p) (car ks))))))
 
-  ;; Horizontal pass of the source row at byte base into one byte string of 3 s values.
-  (def- hrow ((src str) (base i64) (cs (list (pair i64 (list i64)))) (acc (list str))) -> str
+  ;; Horizontal pass of the source row at byte base into one flat !u8-vec of 3*s bytes (zero per-pixel string alloc).
+  (def- hrow-u8! ((src str) (base i64) (cs (list (pair i64 (list i64)))) (off i64) (dst !u8-vec)) -> str
     (if (null cs)
-      (bytes-concat (reverse acc))
-      (let ((p (fx+ base (fx* 3 (car (car cs))))) (ks (cdr (car cs))))
-        (hrow src base (cdr cs)
-              (cons (bytes-concat (list (bytes-byte (clip8 (tap-sum src p ks 2097152)))
-                                        (bytes-byte (clip8 (tap-sum src (fx+ p 1) ks 2097152)))
-                                        (bytes-byte (clip8 (tap-sum src (fx+ p 2) ks 2097152)))))
-                    acc)))))
+      (bytes-from-tvec dst 0 off)
+      (let* ((p (fx+ base (fx* 3 (car (car cs))))) (ks (cdr (car cs)))
+             ((d1 !u8-vec) (u8-vec-set dst off (clip8 (tap-sum src p ks 2097152))))
+             ((d2 !u8-vec) (u8-vec-set d1 (fx+ off 1) (clip8 (tap-sum src (fx+ p 1) ks 2097152))))
+             ((d3 !u8-vec) (u8-vec-set d2 (fx+ off 2) (clip8 (tap-sum src (fx+ p 2) ks 2097152)))))
+        (hrow-u8! src base (cdr cs) (fx+ off 3) d3))))
 
   ;; Column coefficient lists for crop columns j .. s - 1.
   (def- col-coefs ((w i64) (fw i64) (x0 i64) (j i64) (s i64) (km i64) (acc (list (pair i64 (list i64)))))
@@ -123,39 +122,40 @@
     (cond ((null cs) nil) ((null (cdr (car cs))) t) (t (any-empty-p (cdr cs)))))
 
   ;; The horizontally resampled row y, cached in hm.
-  (def- hrow-of ((hm (map i64 str)) (y i64) (rgb str) (stride i64) (cs (list (pair i64 (list i64))))) -> (pair str (map i64 str))
+  (def- hrow-of ((hm (map i64 str)) (y i64) (s i64) (rgb str) (stride i64) (cs (list (pair i64 (list i64))))) -> (pair str (map i64 str))
     (let ((c (get hm y)))
-      (if (null c) (let ((r (hrow rgb (fx* y stride) cs nil))) (cons r (put hm y r))) (cons c hm))))
+      (if (null c)
+        (let ((r (hrow-u8! rgb (fx* y stride) cs 0 (u8-vec-make (fx* 3 s) 0)))) (cons r (put hm y r)))
+        (cons c hm))))
 
   ;; Gather the rows ymin .. ymin + n - 1 (computing missing ones): (rows . cache).
-  (def- vrows ((hm (map i64 str)) (y i64) (n i64) (rgb str) (stride i64) (cs (list (pair i64 (list i64))))
+  (def- vrows ((hm (map i64 str)) (y i64) (n i64) (s i64) (rgb str) (stride i64) (cs (list (pair i64 (list i64))))
                (acc (list str))) -> (pair (list str) (map i64 str))
     (if (fx<= n 0)
       (cons (reverse acc) hm)
-      (let ((r (hrow-of hm y rgb stride cs))) (vrows (cdr r) (fx+ y 1) (fx- n 1) rgb stride cs (cons (car r) acc)))))
+      (let ((r (hrow-of hm y s rgb stride cs))) (vrows (cdr r) (fx+ y 1) (fx- n 1) s rgb stride cs (cons (car r) acc)))))
 
   ;; Vertical tap sum at byte b of the gathered rows.
   (def- vsum ((rows (list str)) (b i64) (ks (list i64)) (acc i64)) -> i64
     (if (null ks) acc (vsum (cdr rows) b (cdr ks) (fx+ acc (fx* (byte (car rows) b) (car ks))))))
 
-  ;; One output row: clip8 of every vertical sum into pre-allocated strbuf.
-  (def- vrow-out ((rows (list str)) (ks (list i64)) (b i64) (nb i64) (sb !strbuf)) -> str
-    (if (fx>= b nb)
-      (strbuf-to-str sb)
-      (vrow-out rows ks (fx+ b 1) nb (strbuf-push-byte! sb (clip8 (vsum rows b ks 2097152))))))
+  ;; Writes one vertical output row directly into final !u8-vec dst at [doff..doff+nb) (zero string/cons alloc).
+  (def- vrow-out-u8! ((rows (list str)) (ks (list i64)) (b i64) (nb i64) (doff i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= b nb) dst
+      (vrow-out-u8! rows ks (fx+ b 1) nb doff (u8-vec-set dst (fx+ doff b) (clip8 (vsum rows b ks 2097152))))))
 
-  ;; Output rows r .. s - 1 of the resize.
+  ;; Output rows r .. s - 1 of the resize written directly into one pre-sized !u8-vec dst.
   (def- resize-rows ((r i64) (s i64) (h i64) (fh i64) (y0 i64) (km i64) (rgb str) (stride i64)
-                     (cs (list (pair i64 (list i64)))) (hm (map i64 str)) (acc (list str))) -> (? str)
-    (if (fx>= r s)
-      (bytes-concat (reverse acc))
-      (let ((yc (vis-axis-coefs h fh (fx+ y0 r) km)))
-        (if (null (cdr yc))
-          nil
-          (let ((g (vrows hm (car yc) (len (cdr yc)) rgb stride cs nil))
-                (nb (fx* 3 s)))
-            (resize-rows (fx+ r 1) s h fh y0 km rgb stride cs (cdr g)
-                         (cons (vrow-out (car g) (cdr yc) 0 nb (strbuf-new nb)) acc)))))))
+                     (cs (list (pair i64 (list i64)))) (hm (map i64 str)) (dst !u8-vec)) -> (? str)
+    (let ((nb (fx* 3 s)))
+      (if (fx>= r s)
+        (bytes-from-tvec dst 0 (fx* s nb))
+        (let ((yc (vis-axis-coefs h fh (fx+ y0 r) km)))
+          (if (null (cdr yc))
+            nil
+            (let ((g (vrows hm (car yc) (len (cdr yc)) s rgb stride cs nil)))
+              (resize-rows (fx+ r 1) s h fh y0 km rgb stride cs (cdr g)
+                           (vrow-out-u8! (car g) (cdr yc) 0 nb (fx* r nb) dst))))))))
 
   ;; AMPK-RS1 resize and crop of a w x h RGB8 image (rows stride bytes apart) for architecture arch and image_size
   ;; s: the 3 s s bytes of RGB_IN (HWC), or nil when inputs are invalid, truncated, or a tap bound is violated.
@@ -169,16 +169,21 @@
                (cs (col-coefs w (car g) (car (cdr (cdr g))) 0 s km nil)))
           (if (any-empty-p cs)
             nil
-            (resize-rows 0 s h (cadr g) (car (cdr (cdr (cdr g)))) km rgb stride cs (map) nil))))))
+            (resize-rows 0 s h (cadr g) (car (cdr (cdr (cdr g)))) km rgb stride cs (map)
+                         (u8-vec-make (fx* 3 (fx* s s)) 0)))))))
 
   ;; ---- Vision ops ----
 
-  ;; Normalized values of one channel stepping pos += 3 until pos >= end (fits GP reg budget cleanly).
-  (def- norm-plane ((rgb str) (pos i64) (end i64) (mean f64) (sd f64) (acc (list f64))) -> (list f64)
-    (if (fx>= pos end)
-      (reverse acc)
-      (let ((v (rn/r32-div (rn/r32-sub (rn/r32-div (f64 (byte rgb pos)) 255.0) mean) sd)))
-        (norm-plane rgb (fx+ pos 3) end mean sd (cons v acc)))))
+  ;; Builds exact 256-entry binary32 normalization LUT for one channel (256 divisions instead of s*s).
+  (def- norm-lut-fill ((b i64) (mean f64) (sd f64) (lut !f64-vec)) -> f64-vec
+    (if (fx>= b 256) lut
+      (norm-lut-fill (fx+ b 1) mean sd
+                     (f64-vec-set lut b (rn/r32-div (rn/r32-sub (rn/r32-div (f64 b) 255.0) mean) sd)))))
+
+  ;; Prepends normalized values of channel c over pixels [0..i] onto tail via 256-entry LUT (0 reverse, 0 append).
+  (def- norm-plane-lut ((rgb str) (lut f64-vec) (pos i64) (acc (list f64))) -> (list f64)
+    (if (fx< pos 0) acc
+      (norm-plane-lut rgb lut (fx- pos 3) (cons (f64-vec-ref lut (byte rgb pos)) acc))))
 
   ;; IMAGE_NORM: RGB_IN (HWC u8) to CHW planar binary32 with the architecture's mean and std.
   (def ref-image-norm ((arch i64) (s i64) (rgb str)) -> (list f64)
@@ -186,9 +191,13 @@
            (need (if (fx> n 0) (ad/mul48 3 n) -1)))
       (if (or (fx<= s 0) (fx< need 0) (fx< (len rgb) need))
         nil
-        (append (norm-plane rgb 0 need (norm-mean arch 0) (norm-std arch 0) nil)
-                (append (norm-plane rgb 1 (fx+ need 1) (norm-mean arch 1) (norm-std arch 1) nil)
-                        (norm-plane rgb 2 (fx+ need 2) (norm-mean arch 2) (norm-std arch 2) nil))))))
+        (let* ((last3 (fx* 3 (fx- n 1)))
+               (l2 (norm-lut-fill 0 (norm-mean arch 2) (norm-std arch 2) (f64-vec-make 256 0.0)))
+               (l1 (norm-lut-fill 0 (norm-mean arch 1) (norm-std arch 1) (f64-vec-make 256 0.0)))
+               (l0 (norm-lut-fill 0 (norm-mean arch 0) (norm-std arch 0) (f64-vec-make 256 0.0)))
+               (p2 (norm-plane-lut rgb l2 (fx+ last3 2) nil))
+               (p1 (norm-plane-lut rgb l1 (fx+ last3 1) p2)))
+          (norm-plane-lut rgb l0 last3 p1)))))
 
   ;; Push xs onto a pvec.
   (def- push-all ((v (pvec f64)) (xs (list f64))) -> (pvec f64)

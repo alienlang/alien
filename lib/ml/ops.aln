@@ -8,6 +8,7 @@
   (import common_util :as _cu)
   (import ml.shape :as sh)
   (import ml.tensor :as ten)
+  (import ml.tensor_kernels :as kern)
   (import ml.shape_fast :as shf)
   (import ml.ops_cpu_fuse :as ocf)
   (import ml.tensor_pr1_kernels :as p1k)
@@ -56,6 +57,10 @@
         (ten/make-tensor (ten/tensor-id-lo x) (ten/tensor-id-hi x) (ten/tensor-dtype x) (ten/tensor-shape x)
                          (ten/tensor-strides x) (ten/tensor-offset x) (ten/tensor-storage x)
                          (cons 'op (cons (cadr n) (cons (at n 2) (cons (at n 3) tail))))))))
+
+  ;; Attaches a DCE-friendly pure-eval callback spec at index 5 without changing op node fields or 120-bit ID.
+  (def- with-pure-cb ((x ten/Tensor) (cb any) (inputs (list ten/Tensor)) (args (list any))) -> ten/Tensor
+    (with-node-meta x nil (list 'pure-fuse cb inputs args) ""))
 
   ;; Attaches both CpuFusion and tagged pure-eval fusion metadata for t-softmax / t-rmsnorm.
   (def- with-pure-fusion ((x ten/Tensor) (verb sym) (inputs (list (? ten/Tensor))) (args (list any))) -> ten/Tensor
@@ -723,8 +728,11 @@
                        (not (shape-1d-eq-p (ten/tensor-shape b) d))))
               (error "t-layer-norm: bias b must be f32 of shape (D,)"))
              (t
-              (let ((ins (if (null b) (list x w) (list x w b))))
-                (ten/make-op-tensor-raw 'layer-norm 'f32 xsh ins (list eps))))))))))
+              (let* ((ins (if (null b) (list x w) (list x w b)))
+                     (n (ten/tensor-numel x))
+                     (m (if (fx> d 0) (fx/ n d) 0)))
+                (with-pure-cb (ten/make-op-tensor-raw 'layer-norm 'f32 xsh ins (list eps))
+                              kern/eval-ln-fwd-cb ins (list m d eps))))))))))
   ;; Fused LayerNorm backward op returning packed [dx (M*D), dw (D), optional db (D)].
   (def t-layer-norm-bwd ((dy ten/Tensor) (x ten/Tensor) (w ten/Tensor)
                          (eps f64) (has-bias bool)) -> ten/Tensor
@@ -743,10 +751,13 @@
         (t
          (let* ((d (_cu/nth-i64 xsh (fx- xr 1)))
                 (md (ten/tensor-numel x))
-                (total (fx+ md (if has-bias (fx* 2 d) d))))
+                (m (if (fx> d 0) (fx/ md d) 0))
+                (total (fx+ md (if has-bias (fx* 2 d) d)))
+                (ins (list dy x w)))
            (if (or (fx< d 1) (not (fx= (ten/tensor-rank w) 1)) (not (fx= (car (ten/tensor-shape w)) d)))
              (error "t-layer-norm-bwd: weight w must be f32 of shape (D,)")
-             (ten/make-op-tensor 'layer-norm-bwd 'f32 (list total) (list dy x w) (list eps (if has-bias 1 0)))))))))
+             (with-pure-cb (ten/make-op-tensor 'layer-norm-bwd 'f32 (list total) ins (list eps (if has-bias 1 0)))
+                           kern/eval-ln-bwd-cb ins (list m d md eps has-bias))))))))
   ;; CR1-W3 end
   ;; Averages only valid targets, masking ignored logits before log-softmax and widening half logits.
   (def t-cross-entropy ((logits ten/Tensor) (targets ten/Tensor) (ignore-index i64)) -> ten/Tensor
@@ -925,9 +936,12 @@
                (fx= (_cu/nth-i64 qs 3) (_cu/nth-i64 ks 3)) (fx> (_cu/nth-i64 ks 2) 0))
         (let ((scale32 (num/f32-round scale)))
           (if (and (num/f64-finite-p scale32) (f64> scale32 0.0))
-            (with-cpu-fusion out 'sdpa-fwd (list q k v)
-                             (list (fx* (car qs) (cadr qs)) (_cu/nth-i64 qs 2) (_cu/nth-i64 ks 2)
-                                   (_cu/nth-i64 qs 3) causal scale32))
+            (let* ((bh (fx* (car qs) (cadr qs))) (sq (_cu/nth-i64 qs 2))
+                   (sk (_cu/nth-i64 ks 2)) (d (_cu/nth-i64 qs 3)))
+              (with-node-meta out
+                (make-cpufusion 'sdpa-fwd (list q k v) (list bh sq sk d causal scale32))
+                (list 'pure-fuse kern/eval-sdpa-pure-cb (list q k v) (list bh sq sk d d causal scale32 nil))
+                ""))
             out))
         out)))
   ;; Scores a decode query against the entire supplied KV cache, with no causal mask.
@@ -1031,7 +1045,8 @@
                 (ins (if (null weights-opt)
                        (list table values offsets)
                        (list table values offsets weights-opt))))
-           (ten/make-op-tensor 'embedding-bag dt (list b d) ins (list mode-code)))))))
+           (with-pure-cb (ten/make-op-tensor 'embedding-bag dt (list b d) ins (list mode-code))
+                         kern/eval-eb-fwd-cb ins (list dt (car tsh) b d mode-code)))))))
   ;; Fused CSR EmbeddingBag backward into (vocab-size, D).
   (def t-embedding-bag-bwd ((grad-out ten/Tensor) (values ten/Tensor) (offsets ten/Tensor)
                             (weights-opt (? ten/Tensor)) (vocab-size i64) (mode sym)) -> ten/Tensor
@@ -1067,7 +1082,8 @@
                 (ins (if (null weights-opt)
                        (list grad-out values offsets)
                        (list grad-out values offsets weights-opt))))
-           (ten/make-op-tensor 'embedding-bag-bwd dt (list vocab-size d) ins (list vocab-size mode-code)))))))
+           (with-pure-cb (ten/make-op-tensor 'embedding-bag-bwd dt (list vocab-size d) ins (list vocab-size mode-code))
+                         kern/eval-eb-bwd-cb ins (list dt vocab-size (car gsh) d mode-code)))))))
   ;; Fused RowWiseAdagrad state update: new_sum_sq[v, 0] = sum_sq[v, 0] + mean_d((g[v,d] + wd*w[v,d])^2).
   (def t-rowwise-adagrad-state ((weight ten/Tensor) (grad ten/Tensor) (sum-sq ten/Tensor) (wd f64)) -> ten/Tensor
     (let* ((wsh (ten/tensor-shape weight))
@@ -1256,7 +1272,10 @@
                 (ins (if (null rel-bias-opt)
                        (list q k v seq-offsets)
                        (list q k v seq-offsets rel-bias-opt))))
-           (ten/make-op-tensor 'hstu-attn-fwd 'f32 qsh ins (list scale norm-mode causal-p max-s bias-h)))))))
+           (with-pure-cb (ten/make-op-tensor 'hstu-attn-fwd 'f32 qsh ins (list scale norm-mode causal-p max-s bias-h))
+                         kern/eval-hstu-fwd-cb ins
+                         (list (car qsh) (_cu/nth-i64 qsh 1) (_cu/nth-i64 qsh 2) (fx- (car osh) 1)
+                               scale norm-mode causal-p max-s bias-h)))))))
   ;; Fused tiled jagged Flash-HSTU backward returning packed 1D f32 [dQ | dK | dV | d_rel_bias].
   ;; For a dense bias the d_bias tail has its (Bb, Hb, max_S, max_S) numel, reduced deterministically (CR1-W7).
   (def t-hstu-attn-bwd ((dout ten/Tensor) (q ten/Tensor) (k ten/Tensor) (v ten/Tensor)
@@ -1300,7 +1319,10 @@
                 (ins (if (null rel-bias-opt)
                        (list dout q k v seq-offsets)
                        (list dout q k v seq-offsets rel-bias-opt))))
-           (ten/make-op-tensor 'hstu-attn-bwd 'f32 (list total-out) ins (list scale norm-mode causal-p max-s bias-h)))))))
+           (with-pure-cb (ten/make-op-tensor 'hstu-attn-bwd 'f32 (list total-out) ins (list scale norm-mode causal-p max-s bias-h))
+                         kern/eval-hstu-bwd-cb ins
+                         (list (car qsh) (_cu/nth-i64 qsh 1) (_cu/nth-i64 qsh 2) (fx- (car osh) 1)
+                               scale norm-mode causal-p max-s bias-h)))))))
   ;; CR1-W2 begin
   ;; Computes D + T*(T+1)/2 with 61-bit fixnum overflow checks, aborting with ctx on overflow.
   (def- interact-dot-out-dim ((t-cnt i64) (d i64) (ctx str)) -> i64
@@ -1357,8 +1379,9 @@
                 (t-cnt (_cu/nth-i64 ssh 1))
                 (d (_cu/nth-i64 dsh 1))
                 (out-dim (interact-dot-out-dim t-cnt d "t-dot-interact")))
-           (ten/make-op-tensor 'dot-interact-fwd 'f32 (interact-dot-checked-shape (list b out-dim) "t-dot-interact")
-                               (list dense sparse) '()))))))
+           (with-pure-cb (ten/make-op-tensor 'dot-interact-fwd 'f32 (interact-dot-checked-shape (list b out-dim) "t-dot-interact")
+                                             (list dense sparse) '())
+                         kern/eval-di-fwd-cb (list dense sparse) (list b t-cnt d)))))))
   ;; Fused DLRM dot-interaction backward returning packed 1D f32 [d_dense (B*D) | d_sparse (B*T*D)].
   (def t-dot-interact-bwd ((dout ten/Tensor) (dense ten/Tensor) (sparse ten/Tensor)) -> ten/Tensor
     (let* ((dsh (ten/tensor-shape dense))
@@ -1385,8 +1408,9 @@
            (if (not (fx= (_cu/nth-i64 gsh 1) exp-out))
              (error "t-dot-interact-bwd: dout width must equal D + T*(T+1)/2")
              (let ((total-out (interact-dot-packed-numel b t-cnt d "t-dot-interact-bwd")))
-               (ten/make-op-tensor 'dot-interact-bwd 'f32 (interact-dot-checked-shape (list total-out) "t-dot-interact-bwd")
-                                   (list dout dense sparse) '()))))))))
+               (with-pure-cb (ten/make-op-tensor 'dot-interact-bwd 'f32 (interact-dot-checked-shape (list total-out) "t-dot-interact-bwd")
+                                                 (list dout dense sparse) '())
+                             kern/eval-di-bwd-cb (list dout dense sparse) (list b t-cnt d)))))))))
   ;; Fused multi-table batched embedding forward (f32/bf16/f16 weights -> [B, T, D] f32).
   (def t-tbe-fwd ((weights ten/Tensor) (row-offs ten/Tensor) (indices ten/Tensor)
                   (bag-offs ten/Tensor) (psw-opt (? ten/Tensor))
@@ -1413,7 +1437,8 @@
                 (ins (if (null psw-opt)
                        (list weights row-offs indices bag-offs)
                        (list weights row-offs indices bag-offs psw-opt))))
-           (ten/make-op-tensor 'tbe-fwd 'f32 (list batch num-tables dim) ins (list batch num-tables dim mode-code)))))))
+           (with-pure-cb (ten/make-op-tensor 'tbe-fwd 'f32 (list batch num-tables dim) ins (list batch num-tables dim mode-code))
+                         kern/eval-tbe-fwd-cb ins (list batch num-tables dim mode-code)))))))
   ;; Interleaved-pair rotary embedding rotating (x_{2k}, x_{2k+1}) by (cos, sin) [..., L, D/2].
   (def t-rope-interleaved ((x ten/Tensor) (cos ten/Tensor) (sin ten/Tensor)) -> ten/Tensor
     (let* ((dt (ten/tensor-dtype x))
@@ -1527,7 +1552,16 @@
                                       (safe-in (t-where valid-row masked zero))
                                       (probs (t-where valid-row (t-softmax safe-in -1) zero)))
                                  (t-where valid-row (t-matmul probs vw) zero))))
-                     (out-w (apply-cpu-fuse-spec out-w0 (ocf/sdpa-general-fuse-spec qw kw vw bias-w causal-p scale))))
+                     (cspec (ocf/sdpa-general-fuse-spec qw kw vw bias-w causal-p scale))
+                     (cmeta (if (null cspec) nil (make-cpufusion (car cspec) (cadr cspec) (car (cddr cspec)))))
+                     (dv (_cu/nth-i64 vsh (fx- rk 1)))
+                     (bh-cnt (if (fx> (fx* sq d) 0) (fx/ (ten/tensor-numel qw) (fx* sq d)) 0))
+                     (pmeta (if (and (eq wdt 'f32) (null bias-w) (fx> (ten/tensor-numel out-w0) 0)
+                                     (fx> bh-cnt 0) (fx> sq 0) (fx> sk 0) (fx> dv 0))
+                              (list 'pure-fuse kern/eval-sdpa-pure-cb (list qw kw vw)
+                                    (list bh-cnt sq sk d dv causal-p (num/f32-round scale) t))
+                              nil))
+                     (out-w (if (and (null cmeta) (null pmeta)) out-w0 (with-node-meta out-w0 cmeta pmeta ""))))
                 (if (eq wdt dt) out-w (t-cast out-w dt))))))))))
   ;; Gathers along the last axis of x using 1D integer index tensor ids (works for any rank >= 1).
   (def- gather-last-axis ((x ten/Tensor) (ids ten/Tensor)) -> ten/Tensor

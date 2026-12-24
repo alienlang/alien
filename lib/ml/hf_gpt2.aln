@@ -672,7 +672,7 @@
     (if (fx>= i n)
       best-idx
       (let* ((idx (fx+ off (fx* i st)))
-             (x (if (f32-vecp pv) (f32-vec-ref pv idx) (pvec-ref pv idx))))
+             (x (cond ((f32-vecp pv) (f32-vec-ref pv idx)) ((f64-vecp pv) (f64-vec-ref pv idx)) (t (pvec-ref pv idx)))))
         (cond
           ((not (f64= x x)) i)
           ((f64> x best-val) (argmax-pvec-loop pv off st (fx+ i 1) n i x))
@@ -686,7 +686,7 @@
       (let* ((pv (car (cdr (ten/tensor-storage row))))
              (off (ten/tensor-offset row))
              (st (_cu/nth-i64 (ten/tensor-strides row) 2))
-             (x0 (if (f32-vecp pv) (f32-vec-ref pv off) (pvec-ref pv off))))
+             (x0 (cond ((f32-vecp pv) (f32-vec-ref pv off)) ((f64-vecp pv) (f64-vec-ref pv off)) (t (pvec-ref pv off)))))
         (if (f64= x0 x0) (argmax-pvec-loop pv off st 1 vlen 0 x0) 0))
       (let ((vals (ten/tensor-to-list row)))
         (if (f64= (car vals) (car vals)) (argmax-f64-loop (cdr vals) 1 0 (car vals)) 0))))
