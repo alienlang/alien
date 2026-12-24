@@ -8,7 +8,8 @@
 (module posix_leaf_s_fixtures_b
   (import posix_leaf_s_fixtures :as pf)
   (export h-tables h-bridge h-guard h-wb h-leaf-mutants h-c-mutants n-tables n-bridge n-guard n-wb n-leaf-mutants
-          n-c-mutants f-leaf-mutants f-c-mutants io-leaf-mutants pick-hooks pick-mutants pick-c-mutants)
+          n-c-mutants f-leaf-mutants f-c-mutants io-leaf-mutants pick-hooks pick-mutants pick-c-mutants
+          path-mutants path-c-mutants)
 
   ;; ---------------------------------------------------------------------------
   ;; Wave 13H: the edition evidence + verdict table (each expectation from an Alien model of the retired
@@ -1162,9 +1163,44 @@
          "  return 0;\n"
          "}\n"))
 
-  ;; The W13S through W14W C bridges and their common runner.
+  ;; Check both halves of each identity, root priority, depth and every written word. High bits are significant.
+  (def- path-bridge () -> str
+    (cat "static int path_run(void) {\n"
+         "  static const int64_t walk[][6] = { /* bytes, stage, depth, dev, ino, step */\n"
+         "    {47,1,0,4,5,-1}, {-1,1,0,4,5,-1}, {48,1,-1,4,5,-1}, {48,1,4097,4,5,-1},\n"
+         "    {48,1,0,4,5,1}, {48,1,1,4,5,0}, {48,1,4096,4,5,0}, {48,1,4096,4,6,-1},\n"
+         "    {48,1,4095,4,6,1}, {48,1,2,6,5,1}, {48,1,1,-2,3,-1}, {48,1,1,2,-3,-1},\n"
+         "    {48,0,1,2,-3,1}, {48,1,1,-2,2,1}, {48,1,1,2,3,1}, {48,1,1,-2,-3,1},\n"
+         "    {48,1,1,4294967300LL,5,1}, {48,1,1,4,4294967301LL,1} };\n"
+         "  W_EQ(\"w15d null\", 0, adm_sp_s_ascend(NULL, 48, 1, 0, 0, 0), -1);\n"
+         "  for (int i = 0; i < W_N(walk); i++) {\n"
+         "    const int64_t *v = walk[i];\n"
+         "    int64_t a[] = {-2,3,2,-3,4,5,77};\n"
+         "    int64_t got = adm_sp_s_ascend((uint8_t *)a, v[0], v[1], v[2], v[3], v[4]);\n"
+         "    W_EQ(\"w15d walk\", i, got, v[5]);\n"
+         "    W_EQ(\"w15d dev\", i, a[4], v[5] == 1 ? v[3] : 4);\n"
+         "    W_EQ(\"w15d ino\", i, a[5], v[5] == 1 ? v[4] : 5);\n"
+         "    W_EQ(\"w15d fixed\", i, a[0] == -2 && a[1] == 3 && a[2] == 2 && a[3] == -3 && a[6] == 77, 1);\n"
+         "  }\n"
+         "  int64_t root[] = {1,2,3,4,1,2};\n"
+         "  W_EQ(\"w15d managed\", 0, adm_sp_s_ascend((uint8_t *)root, 48, 0, 1, 1, 2), -1);\n"
+         "  W_EQ(\"w15d null\", 1, adm_sp_s_ascend(NULL, 48, 0, 0, 0, 0), -1);\n"
+         "  static const int64_t sizes[][6] = { /* marker, regular, size, max, capacity, status */\n"
+         "    {1,0,0,0,0,-6}, {0,0,0,0,0,-6}, {1,1,64,0,64,0}, {1,1,65,0,64,1}, {1,1,-1,0,64,1},\n"
+         "    {0,1,-1,-1,-1,-6}, {0,1,65,64,60,-6}, {0,1,64,64,64,0}, {0,1,65,65,64,-11},\n"
+         "    {0,1,64,-1,-1,0}, {0,1,64,64,-1,0}, {0,1,0,0,0,0}, {1,1,0,0,0,0} };\n"
+         "  for (int i = 0; i < W_N(sizes); i++) {\n"
+         "    const int64_t *v = sizes[i];\n"
+         "    int64_t args[] = {5,v[1],0,0,v[2],v[3],v[4]};\n"
+         "    int64_t got = adm_sp_s_read_stat(v[0], v[1], v[2], v[3], v[4]);\n"
+         "    W_EQ(\"w15d read\", i, got, v[5]);\n"
+         "    if (!v[0]) W_EQ(\"w15d legacy\", i, got, adm_s_store_handle_guard(3, NULL, 0, NULL, 0, args));\n"
+         "  }\n"
+         "  return 0;\n}\n"))
+
+  ;; The W13S through W15D C bridges and their common runner.
   (def n-bridge () -> str
-    (cat (n-bridge-a) (n-bridge-b) (f-bridge) (io-bridge) (pick-bridge)
+    (cat (n-bridge-a) (n-bridge-b) (f-bridge) (io-bridge) (pick-bridge) (path-bridge)
          "static int n_run(void) {\n"
          "  int rc = n_run_man();\n"
          "  if (rc == 0) rc = n_run_row();\n"
@@ -1175,6 +1211,7 @@
          "  if (rc == 0) rc = io_names();\n"
          "  if (rc == 0) rc = io_logs();\n"
          "  if (rc == 0) rc = pick_run();\n"
+         "  if (rc == 0) rc = path_run();\n"
          "  return rc;\n"
          "}\n"))
 
@@ -1771,17 +1808,29 @@
 
   ;; Intercept only adapter calls. Counting EBADF as well as live fds catches a second close of the same number.
   (def pick-hooks () -> str
-    (cat "#include <unistd.h>\n#include <errno.h>\n"
+    (cat "#include <unistd.h>\n#include <errno.h>\n#include <sys/statvfs.h>\n"
          "static unsigned n_stats, bad_closes;\n"
+         "static int fail_stat, fail_read, fail_close, space_calls, space_fail;\n"
+         "static ssize_t wb_pread(int fd, void *p, size_t n, off_t pos) {\n"
+         "  if (fail_read && !--fail_read) { errno = EIO; return -1; }\n"
+         "  return pread(fd, p, n, pos);\n}\n"
+         "static int wb_vfs(int fd, struct statvfs *v) {\n"
+         "  if (!space_fail) return fstatvfs(fd, v);\n"
+         "  if (++space_calls <= space_fail) { errno = EIO; return -1; }\n"
+         "  v->f_frsize = 512;\n"
+         "  v->f_bavail = 7;\n"
+         "  return 0;\n}\n"
          "static ino_t pick_ino;\n"
          "static int pick_fault, pick_stats;\n"
          "static int wb_close(int fd) {\n"
          "  int r = close(fd);\n"
          "  if (r && errno == EBADF) bad_closes++;\n"
+         "  if (fail_close && !--fail_close) { errno = EIO; return -1; }\n"
          "  return r;\n"
          "}\n"
          "static int wb_stat(int fd, struct stat *st) {\n"
          "  n_stats++;\n"
+         "  if (fail_stat && !--fail_stat) { errno = EIO; return -1; }\n"
          "  int r = fstat(fd, st);\n"
          "  if (!r && pick_fault && st->st_ino == pick_ino && ++pick_stats == 1 && pick_fault == 1) {\n"
          "    errno = EIO;\n"
@@ -1794,7 +1843,8 @@
          "  if (!r && pick_fault == 2 && st->st_ino == pick_ino) st->st_ino ^= 1;\n"
          "  return r;\n"
          "}\n"
-         "#define fstat wb_stat\n#define fstatat wb_statat\n#define close wb_close\n"))
+         "#define fstat wb_stat\n#define fstatat wb_statat\n#define close wb_close\n"
+         "#define pread wb_pread\n#define fstatvfs wb_vfs\n"))
 
   ;; Fail writes and transient syncs separately so one poison latch cannot satisfy both tests.
   (def- io-faults () -> str
@@ -1869,9 +1919,55 @@
          "  return 0;\n"
          "}\n"))
 
-  ;; W13S through W14W whitebox C and their shared runner.
+  ;; Fail the parent stat, a later ascent and each read, alone or with a reported close error.
+  (def- path-wb () -> str
+    (cat "static int path_wb(AdmStore *s, const char *tree) {\n"
+         "  int fd = z_dir(tree, \"walk-ed\"), parent = z_dir(tree, \"walk-out\");\n"
+         "  const char *name = \"seg-2-0.adms\";\n"
+         "  if (fd < 0 || parent < 0 || mkdirat(fd, \"vec_staging\", 0700) || z_put(fd, name, 64)) return 810;\n"
+         "  AdmStoreHandle h;\n"
+         "  handle_init(&h, s);\n"
+         "  h.ed_fd = fd;\n"
+         "  unsigned bad = bad_closes;\n"
+         "  int count = z_nfds();\n"
+         "  if (count < 0) return 811;\n"
+         "  for (int k = 0; k < 2; k++) {\n"
+         "    for (int i = 1; i <= 4; i++) {\n"
+         "      fail_close = k && i > 2;\n"
+         "      fail_stat = i;\n"
+         "      if (vec_check_parent_outside_managed(&h, parent) != ADM_ERR_BAD_ARG) return 812;\n"
+         "      if (fail_stat || fail_close || fcntl(parent, F_GETFD) < 0 || z_nfds() != count) return 813;\n"
+         "    }\n"
+         "    uint8_t buf[64];\n"
+         "    size_t got;\n"
+         "    uint64_t size;\n"
+         "    for (int i = 1; i <= 3; i++) {\n"
+         "      fail_close = k;\n"
+         "      fail_read = i;\n"
+         "      if (read_file_bounded(s, fd, name, buf, 64, &got) != READ_UNREADABLE || got) return 814;\n"
+         "      if (fail_read || fail_close || z_nfds() != count) return 815;\n"
+         "    }\n"
+         "    fail_close = k;\n"
+         "    fail_read = 2;\n"
+         "    if (adm_store_handle_read_small_ro(&h, name, 64, buf, 64, &size, &got) != ADM_ERR_IO ||\n"
+         "        got || size != 64 || fail_read || fail_close || z_nfds() != count) return 816;\n"
+         "    space_calls = 0;\n"
+         "    space_fail = k + 1;\n"
+         "    if (adm_store_handle_free_space(&h) != (k ? 0 : 3584) || space_calls != 2) return 817;\n"
+         "    space_fail = 0;\n"
+         "    if (fcntl(fd, F_GETFD) < 0 || z_nfds() != count || bad_closes != bad) return 818;\n"
+         "  }\n"
+         "  int stage = open_dir_nf(fd, \"vec_staging\");\n"
+         "  h.ed_stat_valid = true; /* Deliberately distinct cached identity isolates the staging check. */\n"
+         "  if (stage < 0 || vec_check_parent_outside_managed(&h, stage) != ADM_ERR_BAD_ARG) return 819;\n"
+         "  close(stage);\n"
+         "  close(parent);\n"
+         "  close(fd);\n"
+         "  return z_nfds() == count - 2 && bad_closes == bad ? 0 : 820;\n}\n"))
+
+  ;; W13S through W15D whitebox C and their shared runner.
   (def n-wb () -> str
-    (cat (n-wb-plan) (n-wb-pick) (n-wb-log) (n-wb-near) (n-wb-del) (f-wb) (io-faults) (io-wb) (pick-wb)
+    (cat (n-wb-plan) (n-wb-pick) (n-wb-log) (n-wb-near) (n-wb-del) (f-wb) (io-faults) (io-wb) (pick-wb) (path-wb)
          "/* Every W13S whitebox part, in order. */\n"
          "static int wb_w13s(AdmStore *st, const char *tree) {\n"
          "  int rc = wb_w13s_plan(tree);\n"
@@ -1884,8 +1980,47 @@
          "  if (rc == 0) rc = wb_w14f(st, tree);\n"
          "  if (rc == 0) rc = io_wb(st, tree);\n"
          "  if (rc == 0) rc = pick_wb(st);\n"
+         "  if (rc == 0) rc = path_wb(st, tree);\n"
          "  return rc;\n"
          "}\n"))
+
+  ;; First divergent transition or state byte, not a trap, timeout or failed link.
+  (def path-mutants () -> (list (vec any))
+    (list (vec "null reads as root" "(u> d 4096)) (return -1)" "(u> d 4096)) (return 0)"
+               "w15d null case 0 got 0 want -1")
+          (vec "reject exact identities" "(< (len ids) 48)" "(<= (len ids) 48)" "w15d walk case 4 got -1 want 1")
+          (vec "signed depth" "(u> d 4096)" "(> d 4096)" "w15d walk case 2 got 0 want -1")
+          (vec "extra hop" "(u> d 4096)" "(u> d 4097)" "w15d walk case 3 got 0 want -1")
+          (vec "initial pair is root" "(!= d 0) (= dev" "(= dev" "w15d walk case 4 got 0 want 1")
+          (vec "reject root at limit" "(u> d 4096)" "(u>= d 4096)" "w15d walk case 6 got -1 want 0")
+          (vec "no depth stop" "(if (= d 4096) (return -1))" "" "w15d walk case 7 got 1 want -1")
+          (vec "root ignores inode" "(= ino (load-u64 ids 40))" "(= ino ino)" "w15d walk case 7 got 0 want -1")
+          (vec "root ignores device" "(= dev (load-u64 ids 32))" "(= dev dev)" "w15d walk case 9 got 0 want 1")
+          (vec "edition accepted" "(= ino (load-u64 ids 8))" "(= ino 55)" "w15d walk case 10 got 1 want -1")
+          (vec "staging accepted" "(!= stage 0)" "(= stage 0)" "w15d walk case 11 got 1 want -1")
+          (vec "stale staging" "(!= stage 0)" "(= stage stage)" "w15d walk case 12 got -1 want 1")
+          (vec "lost previous device" "(put-u64! ids 32 dev)" "(put-u64! ids 32 ino)" "w15d dev case 4 got 5 want 4")
+          (vec "lost previous inode" "(put-u64! ids 40 ino)" "(put-u64! ids 40 dev)" "w15d ino case 4 got 4 want 5")
+          (vec "not regular" "(if (= reg 0) (return -6))" "" "w15d read case 0 got 0 want -6")
+          (vec "marker treated as engine" "(!= marker 0)" "(= marker 0)" "w15d read case 2 got -6 want 0")
+          (vec "exact marker overflows" "(u> sz cap) 1 0" "(u>= sz cap) 1 0" "w15d read case 2 got 1 want 0")
+          (vec "signed marker" "(u> sz cap) 1 0" "(> sz cap) 1 0" "w15d read case 4 got 0 want 1")
+          (vec "negative engine" "(or (< sz 0) (u> sz max))" "(u> sz max)" "w15d read case 5 got 0 want -6")
+          (vec "ignore maximum" "(u> sz max)" "(u> sz -1)" "w15d read case 6 got -11 want -6")
+          (vec "full buffer" "(u> sz cap) -11 0" "(u>= sz cap) -11 0" "w15d read case 7 got -11 want 0")
+          (vec "signed maximum" "(u> sz max)" "(> sz max)" "w15d read case 9 got -6 want 0")
+          (vec "signed capacity" "(u> sz cap) -11 0" "(> sz cap) -11 0" "w15d read case 9 got -11 want 0")))
+
+  ;; Adapter arguments and cleanup under injected stat, read, close and free-space failures.
+  (def path-c-mutants () -> (list (vec any))
+    (list (vec "stage absent" "sizeof(ids), stage, d" "sizeof(ids), false, d" "819")
+          (vec "short walk input" "sizeof(ids), stage, d" "sizeof(ids) - 1, stage, d" "334")
+          (vec "leak ancestor" "if (cur != pfd) close(cur);" "" "337")
+          (vec "unknown edition allowed" "if (!known) return ADM_ERR_BAD_ARG;" "if (!known) return ADM_OK;" "336")
+          (vec "engine has no space" "st.st_size, max, cap);" "st.st_size, max, size ? 0 : cap);" "724")
+          (vec "marker as engine" "adm_sp_s_read_stat(!size," "adm_sp_s_read_stat(false," "592")
+          (vec "lost extra probe" "rc = pread_all(fd, &extra, 1, cap, &more, NULL);" "rc = (int)sizeof(extra);" "814")
+          (vec "lost fallback" "fstatvfs(fd, &v) == 0 && v.f_frsize" "fstatvfs(fd, &v) == 0 && !v.f_frsize" "817")))
 
   ;; Exact first divergent row for bounds, garbage, duplicates and each descriptor action.
   (def pick-mutants () -> (list (vec any))
@@ -2077,8 +2212,8 @@
           (vec "marker file flush failure ignored" "if (failed || (st == ADM_OK && sync" "if ((st == ADM_OK && sync"
                "735")
           (vec "short reads report full" "return done != len;" "return 0;" "684")
-          (vec "over-cap markers truncated" "got = max_len + 1;" "got = max_len;" "722")
-          (vec "short probe skips size" "        *size = n;\n        *got = n;" "        *got = n;" "725")
+          (vec "over-cap markers truncated" "n = cap + 1;" "n = cap;" "722")
+          (vec "short probe skips size" "if (rc && n && size) *size = n;" "" "725")
           (vec "fresh intent swaps mode and class" "mc[2 * i], mc[2 * i + 1]" "mc[2 * i + 1], mc[2 * i]" "749")
           (vec "replacement unlink sync failure reads as done"
                "flush_dir_fd(s, fd, tag, NULL) < 0) return ADM_ERR_PERSIST_FAILED;"

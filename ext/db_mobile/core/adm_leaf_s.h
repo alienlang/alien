@@ -122,6 +122,8 @@ int64_t adm_sp_s_man_plan(const uint8_t *rows_base, int64_t rows_len);
 int64_t adm_sp_s_log_step(uint8_t *logs_base, int64_t logs_len, int64_t idx, int64_t op, int64_t flen, int64_t lsn);
 int64_t adm_sp_s_log_plan(int64_t seq, int64_t pin, int64_t app, int64_t lsn, int64_t n, int64_t pois, int64_t wr);
 int64_t adm_sp_s_pick(int64_t prev, int64_t i, int64_t n, int64_t state, int64_t fd, int64_t known);
+int64_t adm_sp_s_ascend(uint8_t *ids_base, int64_t ids_len, int64_t stage, int64_t d, int64_t dev, int64_t ino);
+int64_t adm_sp_s_read_stat(int64_t marker, int64_t reg, int64_t sz, int64_t max, int64_t cap);
 int64_t adm_s_root_dir_plan(const uint8_t *root_base, int64_t root_len, const uint8_t *cont_base, int64_t cont_len, int64_t *out);
 int64_t adm_s_core_policy(int64_t mode, const int64_t *vals, int64_t *out);
 int64_t adm_s_boot_id_op(uint8_t *dst_base, int64_t dst_len, const uint8_t *src_base, int64_t src_len, int64_t mode, int64_t flag);

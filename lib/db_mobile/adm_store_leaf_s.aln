@@ -258,7 +258,7 @@
     (if (!= any_unr 0) (return -7))
     (return 0)))
 
-;; Store handle guards: mode 0=open_fd_count, 1=premmap_match, 2=stat_managed, 3=io_op_guard.
+;; Store handle guards: mode 0=open_fd_count, 1=premmap_match, 3=io_op_guard (other modes return -1).
 (def adm_s_store_handle_guard ((mode i64) (a (slice u8)) (b (slice u8)) (vals (ptr i64))) -> i64
   (if (ptr-null? vals) (return -1))
   (if (= mode 0)
@@ -282,12 +282,6 @@
       (let ((i i64 0))
         (while (< i na) (if (!= (at a i) (at b i)) (return 0)) (set! i (+ i 1)))
         (return 1))))
-  (if (= mode 2)
-    (let ((he i64 (ptr-load-i64 vals 0)) (ed i64 (ptr-load-i64 vals 1)) (ei i64 (ptr-load-i64 vals 2))
-          (hv i64 (ptr-load-i64 vals 3)) (vd i64 (ptr-load-i64 vals 4)) (vi i64 (ptr-load-i64 vals 5))
-          (cd i64 (ptr-load-i64 vals 6)) (ci i64 (ptr-load-i64 vals 7)))
-      (if (or (and (!= he 0) (= cd ed) (= ci ei)) (and (!= hv 0) (= cd vd) (= ci vi))) (return 1))
-      (return 0)))
   (if (= mode 3)
     (let ((sub i64 (ptr-load-i64 vals 0)) (pois i64 (ptr-load-i64 vals 1)) (wr i64 (ptr-load-i64 vals 2))
           (mp i64 (ptr-load-i64 vals 3)) (a0 i64 (ptr-load-i64 vals 4))
