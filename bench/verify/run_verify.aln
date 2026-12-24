@@ -14174,8 +14174,8 @@
         (if (sh/file-p p) p nil)))))
 
 ;; Regenerates an 'extracted, 'prelude, 'alien-s-prelude, or 'alien-s-extracted bridge module in work-dir.
-;; Returns ('ok . lean-bytes) or ('err . msg).
-(def rv-crypto-regen (root entry work-dir) (!fs !exec !try)
+;; Only freshness checks pass checked bytes; emit and rewrite use the registered mode alone.
+(def rv-crypto-regen (root entry work-dir checked) (!fs !exec !try)
   (let* ((mod (at entry 0))
          (kind (at entry 1))
          (alien (rv-tool-path root "alien"))
@@ -14258,7 +14258,9 @@
                      (if (not (eq (car in-r) 'ok))
                        in-r
                        (let* ((in-file (cdr in-r))
-                              (typed-p (eq (at entry 1) 'extracted-typed))
+                              (typed-p (or (eq (at entry 1) 'extracted-typed)
+                                           (and (eq (at entry 1) 'extracted) checked
+                                                (s/contains checked "\nimport AlienTypedPrelude\n"))))
                               (lcmd (cond
                                       ((and (null roots-s) typed-p)
                                        (list alien-lean "--file" in-file "--module" mod "--import-prelude" "--typed" "--out" regen))
@@ -14308,7 +14310,7 @@
 
 ;; Fails closed unless raw (the checked-in bytes of an 'extracted or 'prelude module) equals a fresh regeneration exactly.
 (def rv-crypto-regen-check (root entry raw work-dir) (!fs !exec !try)
-  (let ((r (rv-crypto-regen root entry work-dir)))
+  (let ((r (rv-crypto-regen root entry work-dir raw)))
     (cond
       ((not (eq (car r) 'ok)) r)
       ((not (equal (cdr r) raw))
@@ -14342,7 +14344,7 @@
               (r (cond
                    ((not (car rd)) (cons 'err (cdr rd)))
                    ((null work) (cons 'err "failed to create a temporary directory"))
-                   (emit (rv-crypto-regen root entry work))
+                   (emit (rv-crypto-regen root entry work nil))
                    (t (rv-crypto-regen-check root entry (cdr rd) work)))))
          (if (not (null work)) (sh/rm-rf work) nil)
          (if (eq (car r) 'ok)
@@ -14354,7 +14356,8 @@
   (if (null entries)
     0
     (let ((e (car entries)))
-      (if (and (eq (at e 1) 'extracted) (s/starts-with (at e 2) "bench/verify/crypto/"))
+      (if (and (or (eq (at e 1) 'extracted) (eq (at e 1) 'extracted-typed))
+               (s/starts-with (at e 2) "bench/verify/crypto/"))
         (print (cat (at e 0) "|" (at e 3) "|" (at e 4)))
         nil)
       (rv-describe-crypto-loop (cdr entries)))))
@@ -14387,7 +14390,7 @@
     (t
      (let* ((entry (car entries))
             (work (sh/mktemp-dir "alien_crypto_extract"))
-            (r (if (null work) (cons 'err "failed to create a temporary directory") (rv-crypto-regen root entry work)))
+            (r (if (null work) (cons 'err "failed to create a temporary directory") (rv-crypto-regen root entry work nil)))
             (dst (sh/path-join root (at entry 2)))
             (w (if (eq (car r) 'ok) (rv-try-write-file dst (cdr r)) (cons nil (cdr r)))))
        (if (not (null work)) (sh/rm-rf work) nil)

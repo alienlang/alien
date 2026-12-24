@@ -85,10 +85,7 @@
 
   ;; True when (mode, flags) is a legal extraction_manifest.txt combination.
   (def suite-mode-flags-ok-p ((mode str) (flags str)) -> bool
-    (cond
-      ((or (equal mode "roots") (equal mode "imports")) (or (equal flags "-") (equal flags "typed")))
-      ((equal mode "slice-roots") (equal flags "-"))
-      (t nil)))
+    (and (member mode (list "roots" "imports" "slice-roots")) (or (equal flags "-") (equal flags "typed"))))
 
   ;; Byte allowlists: Lean module names, Alien import tokens, and qualified root symbols.
   (def token-bytes-p ((x str) (i i64) (kind sym)) -> bool
@@ -236,7 +233,9 @@
            (if (and (car er) (car wr) (car pr))
              (cons t (vec (cdr er) (cons (nth 2 f) (cdr wr)) (cdr pr) nil))
              (cons nil nil))))
-        ((and (eq tag 'direct-entry) (fx= n 9) (stringp (nth 2 f)) (stringp (nth 4 f)))
+        ((and (eq tag 'direct-entry)
+              (or (fx= n 9) (and (fx= n 10) (eq (nth 5 f) 't) (equal (nth 9 f) "typed")))
+              (stringp (nth 2 f)) (stringp (nth 4 f)))
          (let ((wr (resolve-path-list (nth 6 f) sdefs)) (pr (resolve-path-list (nth 7 f) sdefs)))
            (if (and (car wr) (car pr))
              (cons t (vec (list (nth 4 f)) (cons (nth 2 f) (cdr wr)) (cdr pr) nil))

@@ -48,11 +48,11 @@
   (make-checkentry id 'script (list (runner-rel) "--suite" id) extracted watched proofs
     (cat "./" (runner-rel) " --suite " id " --update") mode flags))
 
-;; Construct one CheckEntry for direct build/alien-lean byte-exact comparison with optional extra watched paths.
+;; An optional trailing "typed" pins direct checks even when the candidate removes the typed import.
 (def- direct-entry ((id str) (src str) (mod str) (ext-file str) (imp-pre bool)
-                    (extra-watched (list str)) (proofs (list str)) (regen str)) -> CheckEntry
+                    (extra-watched (list str)) (proofs (list str)) (regen str) &rest (flags (list str))) -> CheckEntry
   (make-checkentry id 'direct-lean
-    (list src mod ext-file (if imp-pre "1" "0"))
+    (append (list src mod ext-file (if imp-pre "1" "0")) flags)
     (list ext-file) (cons src extra-watched) proofs regen "" ""))
 
 ;; Construct one CheckEntry for direct build/alien-lean prefix comparison up to a marker line.
@@ -1451,16 +1451,22 @@
   (let* ((id (car f)) (mode (nth 1 f)) (spec (nth 2 f)) (flags (nth 3 f))
          (imports (equal mode "imports"))
          (lines (lma/data-lines (s/split-lines (read-repo-regular-file-or root spec "")) nil))
-         (strict (registered-base-roots lines mode flags spec base seen))
+         (base-flags (if base (checkentry-suite-flags base) flags))
+         (changed (not (equal flags base-flags)))
+         ;; Only the flag may change. Still validate the mode, watched inputs and outputs against the base.
+         (upgrade (and cand-mf cand (equal base-flags "-") (equal flags "typed")))
+         (strict (registered-base-roots lines mode (if upgrade "-" flags) spec base seen))
          (parsed (if cand-mf (registered-cand-roots lines mode flags spec cand seen) strict)))
-    (if (not (car parsed))
-      (cons nil (cat spec ": " (cdr parsed)))
-      (let ((next (car (cdr parsed))) (rows (cdr (cdr parsed))))
-        (cond
-          ((not (safe-rows-p root rows imports)) (cons nil (cat spec ": unsafe input or output path")))
-          ((car strict) (cons t (cons next (cons (make-suite id mode flags rows) acc))))
-          (t (print (cat "[TRUST-DEFER] " id ": registration changed in candidate runner (" (cdr strict) ")"))
-             (cons t (cons next acc))))))))
+    (cond
+      ((not (car parsed)) (cons nil (cat spec ": " (cdr parsed))))
+      ((and changed (not (car strict))) (cons nil (cat spec ": " (cdr strict))))
+      (t
+       (let ((next (car (cdr parsed))) (rows (cdr (cdr parsed))))
+         (cond
+           ((not (safe-rows-p root rows imports)) (cons nil (cat spec ": unsafe input or output path")))
+           ((car strict) (cons t (cons next (cons (make-suite id mode flags rows) acc))))
+           (t (print (cat "[TRUST-DEFER] " id ": registration changed in candidate runner (" (cdr strict) ")"))
+              (cons t (cons next acc)))))))))
 
 ;; Track seen IDs, base remaining suites, and candidate-only remaining suites separately so duplicates,
 ;; orphaned rows, and candidate-only suites missing a manifest row all fail closed.
@@ -1637,7 +1643,10 @@
 (def- run-suite-cli ((opts any) (root str) (scripts-root str) (mf (list CheckEntry)))
   -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((name (get opts "suite")) (trusted (get opts "trusted-mode"))
-         (cand-res (edited-candidate root scripts-root trusted))
+         ;; A direct --suite --root check can also run a base script against a separate candidate.
+         (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (base-root (if (and script (not trusted) (not (get opts "update"))) (find-root (sh/dirname script)) nil))
+         (cand-res (edited-candidate root (or base-root scripts-root) (or trusted (and base-root (not (equal base-root root))))))
          (cand-mf (cdr cand-res))
          (idx (index-suite-entries-checked mf (map) (map))))
     (cond
@@ -1670,11 +1679,14 @@
   -> (pair bool any)
   (if (null entries)
     (cons t m)
-    (let* ((e (car entries)) (id (checkentry-id e)))
-      (if (has seen id)
-        (cons nil (cat "duplicate manifest check id: " id))
-        (index-suite-entries-checked (cdr entries) (put seen id t)
-          (if (suite-entry-p e) (put m id e) m))))))
+    (let* ((e (car entries)) (id (checkentry-id e)) (cs (checkentry-cmd-spec e)))
+      (cond
+        ((has seen id) (cons nil (cat "duplicate manifest check id: " id)))
+        ((and (eq (checkentry-kind e) 'direct-lean) (not (fx= (len cs) 4))
+              (not (and (fx= (len cs) 5) (equal (nth 3 cs) "1") (equal (nth 4 cs) "typed"))))
+         (cons nil (cat "invalid direct extraction flags: " id)))
+        (t (index-suite-entries-checked (cdr entries) (put seen id t)
+             (if (suite-entry-p e) (put m id e) m)))))))
 
 ;; Only the edited runner's parsed registrations can differ. All data must still pass preflight.
 (def- check-suite-manifest ((root str) (entries (list CheckEntry)) (sym-trie any) (cand-mf (? lma/Candidate)) (errs (list str)))
@@ -1695,7 +1707,8 @@
       ((eq k 'script) (s/join-nonempty cs " "))
       ((eq k 'direct-lean)
        (cat "build/alien-lean --file " (nth 0 cs) " --module " (nth 1 cs)
-            (if (equal (nth 3 cs) "1") " --import-prelude" "") " (cmp " (nth 2 cs) ")"))
+            (if (equal (nth 3 cs) "1") " --import-prelude" "")
+            (if (fx> (len cs) 4) " --typed" "") " (cmp " (nth 2 cs) ")"))
       ((eq k 'direct-lean-prefix)
        (cat "build/alien-lean --file " (nth 0 cs) " (prefix cmp " (nth 2 cs) ")"))
       ((eq k 'mvc-privacy-cert)
@@ -2198,10 +2211,13 @@
       (equal id "os-whole-cert")
       (equal id "audio-rt")))
 
-;; The manifest fixes the only accepted prelude mode for each direct extraction.
-(def- direct-lean-argv ((tool str) (root str) (cs (list str)) (out-p str)) -> (list str)
-  (append (list tool "--file" (sh/path-join root (car cs)) "--module" (nth 1 cs))
-          (if (equal (nth 3 cs) "1") (list "--import-prelude") nil) (list "--out" out-p)))
+;; Direct jobs only check. A typed pin is mandatory; an import may upgrade an unpinned prelude job.
+(def- direct-lean-argv ((tool str) (root str) (cs (list str)) (out-p str)) -> (list str) (!fs-ro !try)
+  (let* ((prelude (equal (nth 3 cs) "1"))
+         (typed (or (and (fx> (len cs) 4) (equal (nth 4 cs) "typed"))
+                    (and prelude (s/contains (read-repo-regular-file-or root (nth 2 cs) "") "\nimport AlienTypedPrelude\n")))))
+    (append (list tool "--file" (sh/path-join root (car cs)) "--module" (nth 1 cs))
+            (if prelude (list "--import-prelude") nil) (if typed (list "--typed") nil) (list "--out" out-p))))
 
 ;; Build sh/run-parallel JobSpec list for all selected entries (runs validators strictly from scripts-root).
 (def- build-job-specs ((entries (list CheckEntry)) (root str) (scripts-root str) (lib-dir str)
@@ -2509,6 +2525,17 @@
     (progn (print (cat "  [PASS] " msg)) fails)
     (progn (print-err (cat "  [FAIL] " msg)) (fx+ fails 1))))
 
+;; Use real roots with synthetic registrations, independent of which suites have already migrated.
+(def- test-suite-flags ((root str) (base str) (candidate str) (flags str)) -> sym (!io !fs-ro !try)
+  (let* ((spec "bench/verify/codec/codec_roots.txt") (out (list "bench/verify/codec/CodecEmitExtracted.lean"))
+         (watch (list spec "lib/codec_emit.aln")) (e (suite-entry "codec" "roots" base out watch nil))
+         (c (lma/make-candsuite "codec" "roots" candidate out watch)) (cs (put (map) "codec" c))
+         (mf (lma/make-candidate cs (map) (map) (map)))
+         (r (parse-suites root (list (cat "codec|roots|" spec "|" flags)) (put (map) "codec" e) mf cs (map) nil)))
+    (cond ((not (car r)) 'rejected)
+          ((and (pairp (cdr r)) (equal (suite-flags (car (cdr r))) flags)) 'selected)
+          (t 'deferred))))
+
 ;; Exercise the shared preflight without invoking a compiler or writing candidate files.
 (def- suite-self-test ((root str)) -> i64 (!io !fs-ro !try)
   (let* ((src "lib/codec_emit.aln")
@@ -2521,6 +2548,7 @@
          (zstd "zstd|roots|bench/verify/zstd/zstd_roots.txt|-")
          (idx (index-suite-entries-checked (full-manifest) (map) (map)))
          (entries (if (car idx) (cdr idx) (map)))
+         (direct (direct-entry "test" src "Test" "absent.lean" t nil nil "" "typed"))
          (suite (put (map) "suite" "codec"))
          (all (put (map) "all" t)))
     (->>
@@ -2531,6 +2559,14 @@
                       (not (lma/token-bytes-p "a) (defmacro x () 0) (import b" 0 'import))
                       (not (lma/tokens-ok-p (list "codec_emit" "") 'import watched)))
         "module traversal and import source injection rejected" 0)
+      (st-assert (and (car (index-suite-entries-checked (list direct) (map) (map)))
+                      (member "--typed" (direct-lean-argv "tool" root (checkentry-cmd-spec direct) "out"))
+                      (not (member "--typed" (direct-lean-argv "tool" root (list src "Test" "absent.lean" "1") "out"))))
+        "direct typed pin holds without a typed import; unpinned defaults stay untyped")
+      (st-assert (eq (test-suite-flags root "-" "typed" "typed") 'selected) "matching typed upgrade selected for extraction")
+      (st-assert (eq (test-suite-flags root "typed" "-" "-") 'rejected) "typed suite downgrade rejected")
+      (st-assert (and (eq (test-suite-flags root "-" "typed" "-") 'rejected)
+                      (eq (test-suite-flags root "-" "-" "typed") 'rejected)) "candidate runner and manifest flags must agree")
       (st-assert
         (and (not (car (lma/parse-roots (list "A|A.lean") t watched out (map) nil nil)))
              (not (car (lma/parse-roots (list row row) t watched out (map) nil nil)))

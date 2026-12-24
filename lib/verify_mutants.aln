@@ -145,12 +145,11 @@
   ;; Strict allowlist for alien-lean extraction flags (Sol H4/M3/M7).
   (def validate-extract-args ((args (list str))) -> str
     (cond ((null args) "")
-          ((member (car args) (list "--import-prelude" "--aval-partial-vecs")) (validate-extract-args (cdr args)))
+          ((member (car args) (list "--import-prelude" "--aval-partial-vecs" "--typed" "--untyped")) (validate-extract-args (cdr args)))
           (t (cat "disallowed extract-arg (not in allowlist): " (car args)))))
   ;; True iff CLI value operand is missing or looks like another flag (`-*`) (Sol M4).
   (def- bad-flag-val? ((tail (list str))) -> bool
     (or (null tail) (fx= (len (car tail)) 0) (s/starts-with (car tail) "-")))
-
   ;; Parse standard CLI flags (`--lean`, `--jobs`, `--json`, `--only`, `--quiet`) in O(n), rejecting flag-shaped values.
   (def- parse-cli-loop ((args (list str)) (lb str) (jobs i64) (only-rev (list str)) (jp bool) (qp bool))
       -> (values bool RunOpts str)
@@ -175,7 +174,6 @@
           ((equal a "--json") (parse-cli-loop (cdr args) lb jobs only-rev t qp))
           ((equal a "--quiet") (parse-cli-loop (cdr args) lb jobs only-rev jp t))
           (t (values nil (default-run-opts) (cat "unknown argument: " a)))))))
-
   ;; Parse standard mutant-harness CLI options with caller-chosen default worker count.
   (def parse-cli-opts ((args (list str)) (default-jobs i64)) -> (values bool RunOpts str)
     (parse-cli-loop args "" default-jobs nil nil nil))
@@ -1326,14 +1324,13 @@
   ;; Pair copy-libs with is-source=nil after (source . t).
   (def- tag-copy-files ((src str) (libs (list str)) (acc (list (pair str bool)))) -> (list (pair str bool))
     (if (null libs) (cons (cons src t) (reverse acc)) (tag-copy-files src (cdr libs) (cons (cons (car libs) nil) acc))))
-
   ;; Validate top-level suite configuration invariants (IDs, module names, flag allowlists, paths, mode).
   (def- validate-suite-config ((suite MutantSuite)) -> str
-    (let ((ms (MutantSuite-mutants suite)) (emod (MutantSuite-extracted-mod suite))
+    (let* ((ms (MutantSuite-mutants suite)) (emod (MutantSuite-extracted-mod suite))
           (rmod (MutantSuite-roots-module suite)) (lver (MutantSuite-lean-version suite))
           (larg-err (validate-lean-args (MutantSuite-lean-args suite)))
           (earg-err (validate-expand-args (MutantSuite-expand-args suite)))
-          (xarg-err (validate-extract-args (MutantSuite-extract-args suite)))
+          (xargs (MutantSuite-extract-args suite)) (xarg-err (validate-extract-args xargs))
           (perr (validate-stage-paths (tag-copy-files (MutantSuite-source suite) (MutantSuite-copy-libs suite) nil) (make-map))))
       (cond
         ((fx= (len (MutantSuite-name suite)) 0) "suite name must be non-empty")
@@ -1343,11 +1340,11 @@
         ((not (valid-lean-version? lver)) (cat "invalid lean-version: " lver))
         ((fx> (len larg-err) 0) larg-err) ((fx> (len earg-err) 0) earg-err)
         ((fx> (len xarg-err) 0) xarg-err) ((fx> (len perr) 0) perr)
+        ((and (member "--typed" xargs) (member "--untyped" xargs)) "conflicting extraction modes")
         ((null ms) "suite has zero mutants")
         (t (let ((ora-p (fx> (len (MutantSpec-oracle (car ms))) 0)))
              (if (and (not ora-p) (fx= (len (MutantSuite-proof-file suite)) 0))
                "proof-file mode requires non-empty proof-file" (validate-suite-mutants ms ora-p (make-map))))))))
-
   ;; Parse a declarative S-expression mutation manifest string into a validated MutantSuite (Opus L4: no dead extracted-file).
   (def parse-manifest ((text str)) -> (values bool (? MutantSuite) str)
     (let ((parsed (try-parse-lisp text)))
@@ -1372,8 +1369,7 @@
                                 (str (get-or st "proof-file" "")) (str (get-or st "oracle-prefix" ""))
                                 (get-or st "expand-args" (list "--no-macro-cache"))
                                 (get-or st "extract-args" (list "--import-prelude"))
-                                (get-or st "lean-args" (list "-DwarningAsError=true"))
-                                (get-or st "mutants" nil)))
+                                (get-or st "lean-args" (list "-DwarningAsError=true")) (get-or st "mutants" nil)))
                        (verr (validate-suite-config suite)))
                   (if (fx> (len verr) 0) (values nil nil verr) (values t suite ""))))))))))
 
@@ -1582,6 +1578,10 @@
           (collect-distinct-roots (cdr ms) def-roots seen acc)
           (collect-distinct-roots (cdr ms) def-roots (put seen r t) (cons r acc))))))
 
+  ;; Explicit --untyped means the extractor's default, not a literal alien-lean switch.
+  (def- extract-cli-args ((args (list str)) (acc (list str))) -> (list str)
+    (if (null args) (reverse acc)
+      (extract-cli-args (cdr args) (if (equal (car args) "--untyped") acc (cons (car args) acc)))))
   ;; Build exact control expand -> extract -> .olean with bounded timeouts and strict-lean-args (Sol H2/M6/Opus M2).
   (def- build-control-extractions ((ctx RunCtx) (clib str) (entry str) (rlist (list str)) (idx i64)
                                    (csigs (map str (map str str))) (rdirs (map str str)))
@@ -1596,7 +1596,7 @@
           (let* ((r1 (sh/exec-timeout 120 nil (append (list (RunCtx-alien ctx) "--expand-macros")
                        (append (MutantSuite-expand-args suite) (list "--file" entry "--lib-dir" clib "--out" cexp))) ""))
                  (r2 (if (fx= (at r1 0) 0) (sh/exec-timeout 120 nil (append (list (RunCtx-alen ctx) "--file" cexp "--roots" r
-                       "--module" emod) (append (MutantSuite-extract-args suite) (list "--out" cext))) "") r1))
+                       "--module" emod) (append (extract-cli-args (MutantSuite-extract-args suite) nil) (list "--out" cext))) "") r1))
                  (r3 (if (fx= (at r2 0) 0) (sh/exec-timeout 300 (list (cons "LEAN_PATH" (cat rdir ":" base)))
                        (append (list (RunCtx-lean ctx) "-R" rdir) (append largs (list "-o" cole cext))) "") r2))
                  (out3 (cat (at r3 1) (at r3 2))))
@@ -1711,7 +1711,7 @@
            (pdir (sh/dirname (MutantSuite-prelude suite)))
            (imp-txt (cat "\n" (if (RunCtx-oracle-p ctx) (MutantSuite-oracle-prefix suite) (sh/read-file-or (MutantSuite-proof-file suite) ""))))
            (need-s (s/contains imp-txt "\nimport AlienSimp"))
-           (need-t (or need-s (s/contains imp-txt "\nimport AlienTypedPrelude")))
+           (need-t (or need-s (member "--typed" (MutantSuite-extract-args suite)) (s/contains imp-txt "\nimport AlienTypedPrelude")))
            (pmods (cons (cons "AlienPrelude" (MutantSuite-prelude suite))
                     (append (if need-t (list (cons "AlienTypedPrelude" (sh/path-join pdir "AlienTypedPrelude.lean"))) nil)
                             (if need-s (list (cons "AlienSimp" (sh/path-join pdir "AlienSimp.lean"))) nil)))))
@@ -1805,7 +1805,7 @@
                     ((eq kind 'expand) (vec id (append (list (RunCtx-alien ctx) "--expand-macros") (append (MutantSuite-expand-args suite)
                       (list "--file" (PrepItem-entry p) "--lib-dir" (PrepItem-mlib p) "--out" exp))) nil nil 120))
                     ((eq kind 'extract) (vec id (append (list (RunCtx-alen ctx) "--file" exp "--roots" (PrepItem-roots p) "--module" emod)
-                      (append (MutantSuite-extract-args suite) (list "--out" ext))) nil nil 120))
+                      (append (extract-cli-args (MutantSuite-extract-args suite) nil) (list "--out" ext))) nil nil 120))
                     ((eq kind 'olean) (vec id (append (list lb "-R" mdir) (append slargs (list "-o" oln ext))) lp nil 300))
                     ((eq kind 'proof) (vec id (append (list lb) (append slargs (list (PrepItem-proof-path p)))) lp nil 300))
                     (t (vec id (append (list lb) (append slargs (list (sh/path-join mdir "Refute.lean")))) lp nil 300)))))

@@ -111,10 +111,15 @@
              (if (equal body "") (cat "missing or linked import: " path)
                (check-imports (append (vm/extract-aln-imports body) (cdr todo)) dir (put seen file t)))))))))
 
+;; Keep the mandatory shared prelude and allow at most one explicit extraction mode.
+(def- suite-extract-args-p ((args (list str))) -> bool
+  (and (equal (vm/validate-extract-args args) "") (member "--import-prelude" args)
+       (or (fx= (len args) 1) (and (fx= (len args) 2) (or (member "--typed" args) (member "--untyped" args))))))
+
 ;; Check the implicit prelude modules compiled by the positive control and all source imports.
-(def- check-dependencies ((e Entry) (raw str) (src str) (body str)) -> str (!fs-ro !try)
+(def- check-dependencies ((e Entry) (raw str) (src str) (body str) (args (list str))) -> str (!fs-ro !try)
   (let* ((proof (cat "\n" raw)) (simp (s/contains proof "\nimport AlienSimp"))
-         (typed (or simp (s/contains proof "\nimport AlienTypedPrelude")))
+         (typed (or simp (member "--typed" args) (s/contains proof "\nimport AlienTypedPrelude")))
          (gate (Entry-gate e)) (companion (if (eq gate 'corpus) "kernel-corpus.aln" "fuzz.aln"))
          (extra (if (eq gate 'plain) nil (vm/extract-aln-imports (read-input (cat (directory e) companion))))))
     (cond
@@ -162,7 +167,7 @@
            (not (equal (vm/MutantSuite-prelude suite) "bench/verify/AlienPrelude.lean"))
            (not (equal (vm/MutantSuite-oracle-prefix suite) ""))
            (not (equal (vm/MutantSuite-expand-args suite) (list "--no-macro-cache")))
-           (not (equal (vm/MutantSuite-extract-args suite) (list "--import-prelude")))
+           (not (suite-extract-args-p (vm/MutantSuite-extract-args suite)))
            (not (equal (vm/MutantSuite-lean-args suite) (list "-DwarningAsError=true")))) "unexpected tool settings")
       ((or (not (equal src (vm/MutantSuite-source suite))) (not (equal roots (vm/MutantSuite-roots-file suite)))
            (not (equal mod (vm/MutantSuite-roots-module suite))) (not (equal "" (vm/MutantSuite-roots suite)))
@@ -177,7 +182,7 @@
       (t
        (let* ((raw (read-input proof)) (body (read-input src))
               (files (sources libs (sh/dirname src) (put (make-map) "" body)))
-              (dep-err (check-dependencies e raw src body)))
+              (dep-err (check-dependencies e raw src body (vm/MutantSuite-extract-args suite))))
          (bind ((err str) (pairs (list (pair str str))))
            (check-rows ms files (vm/index-thm-col-spans (s/split-lines raw)) (make-map) nil)
            (cond
@@ -359,6 +364,12 @@
         ((not ok) (fail err))
         ((or (not (null bad)) (not (null (lookup-suite (entries) "no-such-suite"))))
          (fail "malformed data or missing suite accepted"))
+        ((not (and (suite-extract-args-p (list "--typed" "--import-prelude"))
+                   (suite-extract-args-p (list "--import-prelude" "--untyped"))
+                   (not (suite-extract-args-p (list "--import-prelude" "--typed" "--untyped")))
+                   (not (suite-extract-args-p (list "--typed")))
+                   (not (equal (vm/validate-extract-args (list "--import-prelude" "--unknown")) ""))))
+         (fail "extraction flag allowlist"))
         ((not (sh/with-temp-dir "mutant-paths" (lambda ((root str)) -> bool (test-paths root))))
          (fail "manifest or companion path checks"))
         ((not (test-budgets (list "bmp" "flac" "gif" "gzip" "lz4" "png" "tar" "wav" "webp" "zip" "zstd") 0))
@@ -366,6 +377,7 @@
         (t (bind ((found bool) (lean str) (detail str)) (vm/discover-lean (vm/RunOpts-lean-bin opts) "4.36.0")
              (if (not found) (fail detail)
                (progn
+                 (print "[PASS] --typed and --untyped accepted; unknown and conflicting extraction flags rejected")
                  (print "[PASS] missing suite and malformed manifest rejected")
                  (print "[PASS] missing manifest and symlinked manifest, companion and ancestor rejected (exit 2)")
                  (print "[PASS] linked implicit Lean prelude and Alien import rejected (exit 2)")
