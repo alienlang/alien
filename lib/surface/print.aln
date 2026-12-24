@@ -1111,15 +1111,14 @@
                   (print-expr node ind 0))))
         (if r (ph/rope-to-str r) (ph/print-sexp-escape (sx/node-to-raw-aln node))))))
 
-  ;; Self-verifies a printed top-level .al chunk via parse-al -> emit-doc-str -> parse-file -> ast-exact-eq.
+  ;; Self-verifies a printed top-level .al chunk via parse-al -> emit-doc-str -> valid-sexpr-p -> ast-exact-eq.
   (def- verify-top-chunk ((orig-slice str) (al-body str)) -> bool
     (let ((pr (sp/parse-al al-body)))
       (if (not (eq (at pr 0) 'ok))
         nil
         (let* ((doc (at pr 1))
-               (emitted-aln (em/emit-doc-str doc))
-               (chk2 (sx/parse-file emitted-aln)))
-          (if (eq (at chk2 0) 'ok)
+               (emitted-aln (em/emit-doc-str doc)))
+          (if (sx/valid-sexpr-p emitted-aln)
             (sx/ast-exact-eq (parse-lisp orig-slice) (parse-lisp emitted-aln))
             nil)))))
 

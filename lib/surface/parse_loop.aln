@@ -40,57 +40,82 @@
   (def- max-i64 ((a i64) (b i64)) -> i64
     (if (fx> a b) a b))
 
-  ;; Returns the cached O(1) S-expression nesting depth of a PNode (inline vec-len, zero rt_b_len).
-  (def pnode-depth ((pn any)) -> i64
+  ;; Returns packed slot-10 metadata word: depth[0..19] | dirty[20] | has-cmt[21].
+  (def- pnode-meta ((pn any)) -> i64
     (if (fx> (vec-len pn) 10) (vec-ref pn 10) 1))
 
-  ;; Tail-recursively computes the maximum pnode-depth across a list of child PNodes.
-  (def- max-pnode-depth ((items (list any)) (acc i64)) -> i64
-    (if (null items)
-      acc
-      (max-pnode-depth (cdr items) (max-i64 acc (pnode-depth (car items))))))
+  ;; Returns the cached O(1) S-expression nesting depth of a PNode (masks out metadata flag bits).
+  (def pnode-depth ((pn any)) -> i64
+    (fxand (pnode-meta pn) 1048575))
 
-  ;; Builds an atom PNode from pre-encoded .aln text.
+  ;; Tail-recursively computes packed (max-depth[0..19] | or-dirty[20] | or-has-cmt[21]) across child PNodes.
+  (def- max-pnode-meta ((items (list any)) (md i64) (fl i64)) -> i64
+    (if (null items)
+      (fxor md fl)
+      (let ((m (pnode-meta (car items))))
+        (max-pnode-meta (cdr items) (max-i64 md (fxand m 1048575)) (fxor fl (fxand m 3145728))))))
+
+  ;; Builds an atom PNode from pre-encoded .aln text (clean bit 20=0, has-cmt bit 21 iff lead/trail present).
   (def p-atom ((s str) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
-    (vec 'atom s l0 c0 l1 c1 mk ms lead trail 1 nil nil))
+    (let ((meta (if (or (not (null lead)) (not (null trail))) 2097153 1)))
+      (vec 'atom s l0 c0 l1 c1 mk ms lead trail meta nil nil)))
 
   ;; Builds an atom PNode encoding raw-name as a bar-safe folded .aln symbol.
   (def p-sym ((raw-name str) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
-    (vec 'atom (sx/encode-sym raw-name) l0 c0 l1 c1 mk ms lead trail 1 nil nil))
+    (let ((meta (if (or (not (null lead)) (not (null trail))) 2097153 1)))
+      (vec 'atom (sx/encode-sym raw-name) l0 c0 l1 c1 mk ms lead trail meta nil nil)))
 
-  ;; Builds a list PNode with O(direct children) cached depth and nil form tag.
+  ;; Builds a list PNode with O(direct children) cached depth + dirty + has-cmt metadata and nil form tag.
   (def p-list ((items any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
-    (vec 'list items l0 c0 l1 c1 mk ms lead trail (fx+ 1 (max-pnode-depth items 0)) nil nil))
+    (let* ((cm (max-pnode-meta items 0 0))
+           (sc (if (or (not (null lead)) (not (null trail))) 2097152 0))
+           (meta (fxor (fx+ 1 (fxand cm 1048575)) (fxor sc (fxand cm 3145728)))))
+      (vec 'list items l0 c0 l1 c1 mk ms lead trail meta nil nil)))
 
   ;; Builds a tagged special-form list PNode carrying ftag and parser-supplied fmeta.
   (def p-form ((ftag sym) (fmeta any) (items any) (l0 i64) (c0 i64) (l1 i64) (c1 i64)
                (mk str) (ms str) (lead any) (trail any)) -> any
-    (vec 'list items l0 c0 l1 c1 mk ms lead trail (fx+ 1 (max-pnode-depth items 0)) ftag fmeta))
+    (let* ((cm (max-pnode-meta items 0 0))
+           (sc (if (or (not (null lead)) (not (null trail))) 2097152 0))
+           (meta (fxor (fx+ 1 (fxand cm 1048575)) (fxor sc (fxand cm 3145728)))))
+      (vec 'list items l0 c0 l1 c1 mk ms lead trail meta ftag fmeta)))
 
-  ;; Builds a comment-only PNode emitted without atoms or parentheses.
+  ;; Builds a comment-only PNode emitted without atoms or parentheses (clean bit 20=0, has-cmt bit 21=1).
   (def p-cmt ((cmts any) (l0 i64) (c0 i64)) -> any
-    (vec 'cmt cmts l0 c0 l0 c0 "" "" nil nil 1 nil nil))
+    (vec 'cmt cmts l0 c0 l0 c0 "" "" nil nil 2097153 nil nil))
 
   ;; Builds a datum vector PNode.
   (def p-vec ((items any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
-    (vec 'vec items l0 c0 l1 c1 mk ms lead trail (fx+ 1 (max-pnode-depth items 0)) nil nil))
+    (let* ((cm (max-pnode-meta items 0 0))
+           (sc (if (or (not (null lead)) (not (null trail))) 2097152 0))
+           (meta (fxor (fx+ 1 (fxand cm 1048575)) (fxor sc (fxand cm 3145728)))))
+      (vec 'vec items l0 c0 l1 c1 mk ms lead trail meta nil nil)))
 
   ;; Builds a quoted PNode tagged 'quote-lit automatically.
   (def p-quote ((inner any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
-    (vec 'quote inner l0 c0 l1 c1 mk ms lead trail (fx+ 1 (pnode-depth inner)) 'quote-lit nil))
+    (let* ((im (pnode-meta inner))
+           (sc (if (or (not (null lead)) (not (null trail))) 2097152 0))
+           (meta (fxor (fx+ 1 (fxand im 1048575)) (fxor sc (fxand im 3145728)))))
+      (vec 'quote inner l0 c0 l1 c1 mk ms lead trail meta 'quote-lit nil)))
 
   ;; Builds a raw sexp("...") PNode.
   (def p-raw ((raw-str str) (ends-cmt bool) (starts-hb bool) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
-    (vec 'raw (vec raw-str ends-cmt starts-hb) l0 c0 l1 c1 mk ms lead trail 1 nil nil))
+    (let ((meta (if (or (not (null lead)) (not (null trail))) 2097153 1)))
+      (vec 'raw (vec raw-str ends-cmt starts-hb) l0 c0 l1 c1 mk ms lead trail meta nil nil)))
 
-  ;; Wraps an already-constructed EmitNode (from parse_types) as a 13-slot pass-through PNode.
+  ;; Wraps an already-constructed EmitNode (from parse_types) as a 13-slot pass-through PNode (sets dirty bit 20).
   (def p-emit ((en any)) -> any
-    (vec 'emit en (at en 2) (at en 3) (at en 4) (at en 5) (at en 6) (at en 7) (at en 8) (at en 9)
-         (em/emit-node-depth en) (if (eq (at en 0) 'quote) 'quote-lit nil) nil))
+    (let* ((em (if (fx> (vec-len en) 10) (vec-ref en 10) 1))
+           (meta (fxor (fxor (fxand em 1048575) 1048576) (fxand em 2097152))))
+      (vec 'emit en (at en 2) (at en 3) (at en 4) (at en 5) (at en 6) (at en 7) (at en 8) (at en 9)
+           meta (if (eq (at en 0) 'quote) 'quote-lit nil) nil)))
 
-  ;; Builds a placeholder tail-call PNode for an enclosing loop binder.
+  ;; Builds a placeholder tail-call PNode for an enclosing loop binder (sets dirty bit 20).
   (def p-lcall ((loop-folded str) (args any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (lead any) (trail any)) -> any
-    (vec 'lcall loop-folded args l0 c0 l1 c1 lead trail nil (fx+ 1 (max-pnode-depth args 0)) nil nil))
+    (let* ((am (max-pnode-meta args 0 0))
+           (sc (if (or (not (null lead)) (not (null trail))) 2097152 0))
+           (meta (fxor (fx+ 1 (fxand am 1048575)) (fxor 1048576 (fxor sc (fxand am 2097152))))))
+      (vec 'lcall loop-folded args l0 c0 l1 c1 lead trail nil meta nil nil)))
 
   ;; Inline 1..4 element list reversal before falling back to reverse (cuts rt_b_reverse on small AST lists).
   (def- rev-emit-list ((xs (list any))) -> (list any)
@@ -128,34 +153,35 @@
             (pnodes->emits-clean orig (cdr xs) (fx+ k 1))
             (pnodes->emits-dirty (cdr xs) (cons h (take-rev-pnodes orig k nil))))))))
 
-  ;; Converts a PNode tree into an EmitNode tree reusing unchanged subtrees directly in one pass, enforcing depth <= 512.
+  ;; Converts a PNode tree into an EmitNode tree in O(1) on clean subtrees (bit 20 == 0), enforcing depth <= 512.
   (def pnode->emit ((pn any)) -> any
-    (let ((tag (vec-ref pn 0)))
+    (let* ((meta (pnode-meta pn))
+           (d (fxand meta 1048575)))
       (cond
-        ((or (eq tag 'atom) (eq tag 'raw) (eq tag 'cmt)) pn)
-        ((eq tag 'emit)
-         (if (fx> (pnode-depth pn) 512)
-           (pt/p-fail-at (at pn 2) (at pn 3) "nesting depth exceeds maximum (512)")
-           (vec-ref pn 1)))
+        ((fx> d 512)
+         (pt/p-fail-at (at pn 2) (at pn 3) "nesting depth exceeds maximum (512)"))
+        ((fx= (fxand meta 1048576) 0) pn)
         (t
-         (let ((d (pnode-depth pn)))
+         (let ((tag (vec-ref pn 0)))
            (cond
-             ((fx> d 512)
-              (pt/p-fail-at (at pn 2) (at pn 3) "nesting depth exceeds maximum (512)"))
+             ((eq tag 'emit) (vec-ref pn 1))
              ((or (eq tag 'list) (eq tag 'vec))
               (let ((raw-items (vec-ref pn 1)))
                 (p-let* ((items (pnodes->emits-clean raw-items raw-items 0)))
                   (if (eq items raw-items)
                     pn
                     (em/mk-emit-node-depth tag items (vec-ref pn 2) (vec-ref pn 3) (vec-ref pn 4) (vec-ref pn 5)
-                                           (vec-ref pn 6) (vec-ref pn 7) (vec-ref pn 8) (vec-ref pn 9) d)))))
+                                           (vec-ref pn 6) (vec-ref pn 7) (vec-ref pn 8) (vec-ref pn 9)
+                                           (fxor d (fxand meta 2097152)))))))
              ((eq tag 'quote)
               (let ((sub (vec-ref pn 1)))
                 (p-let* ((inner (pnode->emit sub)))
                   (if (eq inner sub)
                     pn
                     (em/mk-emit-node-depth 'quote inner (vec-ref pn 2) (vec-ref pn 3) (vec-ref pn 4) (vec-ref pn 5)
-                                           (vec-ref pn 6) (vec-ref pn 7) (vec-ref pn 8) (vec-ref pn 9) d)))))
+                                           (vec-ref pn 6) (vec-ref pn 7) (vec-ref pn 8) (vec-ref pn 9)
+                                           (fxor d (fxand meta 2097152)))))))
+             ((or (eq tag 'atom) (eq tag 'raw) (eq tag 'cmt)) pn)
              (t (pt/p-fail-at (at pn 3) (at pn 4) "internal error: unresolved loop call placeholder"))))))))
 
   ;; Converts a list of PNodes to EmitNodes preserving order in O(1) stack, propagating any error.
@@ -983,6 +1009,30 @@
                                   (if is-new (cons fnm refs) refs))))
         (t (collect-authored-refs (pt/ps-next ps) stop-rbrace bdepth adecls rseen refs)))))
 
+  ;; Zero-alloc linear check for loop/for/while keywords in toks[i..n); skips authored-ref HAMT pass when no loops or wildcards exist.
+  (def- has-loop-kw-vec ((toks (vec any)) (i i64) (n i64) (stop-rbrace bool) (bdepth i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let* ((tok (vec-ref toks i))
+             (k (lx/tok-kind tok)))
+        (cond
+          ((eq k 'eof) nil)
+          ((and stop-rbrace (fx= bdepth 0) (eq k 'rbrace)) nil)
+          ((eq k 'ident)
+           (let* ((txt (lx/tok-text tok)) (tl (len txt)))
+             (if (and (fx>= tl 3) (fx<= tl 5)
+                      (let ((b0 (byte txt 0)))
+                        (or (and (fx= b0 108) (fx= tl 4) (equal txt "loop"))
+                            (and (fx= b0 102) (fx= tl 3) (equal txt "for"))
+                            (and (fx= b0 119) (fx= tl 5) (equal txt "while")))))
+               t
+               (has-loop-kw-vec toks (fx+ i 1) n stop-rbrace bdepth))))
+          ((or (eq k 'lbrace) (eq k 'hash-lbrace))
+           (has-loop-kw-vec toks (fx+ i 1) n stop-rbrace (fx+ bdepth 1)))
+          ((eq k 'rbrace)
+           (has-loop-kw-vec toks (fx+ i 1) n stop-rbrace (if (fx> bdepth 0) (fx- bdepth 1) 0)))
+          (t (has-loop-kw-vec toks (fx+ i 1) n stop-rbrace bdepth))))))
+
   ;; Zero-alloc index scan over toks[i..n) reserving authored ident/raw-ident/sexp symbols (skips rseen/refs when no wildcards).
   (def- collect-authored-refs-vec ((toks (vec any)) (i i64) (n i64) (stop-rbrace bool) (bdepth i64)
                                    (need-refs bool) (adecls any) (rseen any) (refs (list str))) -> any
@@ -1024,7 +1074,7 @@
            (collect-authored-refs-vec toks (fx+ i 1) n stop-rbrace (if (fx> bdepth 0) (fx- bdepth 1) 0) need-refs adecls rseen refs))
           (t (collect-authored-refs-vec toks (fx+ i 1) n stop-rbrace bdepth need-refs adecls rseen refs))))))
 
-  ;; Runs the O(N) scope pre-pass, pre-resolving wildcard imports in <= 2*min(actual-ref-probes, wexp) for strict O(1) lookups.
+  ;; Runs the O(N) scope pre-pass, skipping authored-ref HAMT collection when neither wildcards nor loops appear in scope.
   (def prescan-scope ((ps any) (stop-rbrace bool) (inherit-forbid bool) (ext-mod-info any)) -> any
     (let ((mm0 (if (null ext-mod-info) (map) (at ext-mod-info 0)))
           (ow0 (if (null ext-mod-info) (map) (at ext-mod-info 1))))
@@ -1032,8 +1082,10 @@
         (let* ((wctx (at r 8))
                (need-refs (fx> (at wctx 0) 0))
                (cr (if (not (pt/ps-has-pend ps))
-                     (collect-authored-refs-vec (pt/ps-toks ps) (pt/ps-idx ps) (pt/ps-len ps)
-                                                stop-rbrace 0 need-refs (at r 3) (map) nil)
+                     (let ((toks (pt/ps-toks ps)) (i0 (pt/ps-idx ps)) (n0 (pt/ps-len ps)))
+                       (if (or need-refs (has-loop-kw-vec toks i0 n0 stop-rbrace 0))
+                         (collect-authored-refs-vec toks i0 n0 stop-rbrace 0 need-refs (at r 3) (map) nil)
+                         (vec (at r 3) nil (map))))
                      (collect-authored-refs ps stop-rbrace 0 (at r 3) (map) nil)))
                (pr (if need-refs
                      (pre-resolve-wild-refs (at cr 1) (at cr 2) wctx (at r 0) (at r 2) (at wctx 4))
@@ -1303,7 +1355,7 @@
                     (not (has sh ms)))
              (let ((cnm (get rmap ms)))
                (vec 'atom (sx/encode-sym cnm) (at pn 2) (at pn 3) (at pn 4) (at pn 5) mk (sx/sym-ascii-fold cnm)
-                    (at pn 8) (at pn 9) 1 nil nil))
+                    (at pn 8) (at pn 9) (at pn 10) nil nil))
              pn)))
         ((eq tag 'lcall)
          (if (equal (at pn 1) target)

@@ -266,7 +266,7 @@
       ((pairp tr) tr)
       (t (list tr))))
 
-  ;; Prepends extra leading comments (lead + optional trail) onto PNode pn's lead slot, preserving depth/ftag/fmeta.
+  ;; Prepends extra leading comments (lead + optional trail) onto PNode pn's lead slot, setting has-cmt bit 21.
   (def- pn-prepend-lead ((pn any) (extra-lead any) (extra-trail any)) -> any
     (let ((extra (append-cmts (trivia->list extra-lead) (trivia->list extra-trail))))
       (if (null extra)
@@ -277,17 +277,17 @@
              (let ((en (at pn 1)))
                (pl/p-emit (vec (at en 0) (at en 1) (at en 2) (at en 3) (at en 4) (at en 5)
                                (at en 6) (at en 7) (append-cmts extra (trivia->list (at en 8))) (at en 9)
-                               (if (fx> (len en) 10) (at en 10) 1)))))
+                               (fxor (if (fx> (len en) 10) (at en 10) 1) 2097152)))))
             ((eq tag 'lcall)
              (vec 'lcall (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6)
                   (append-cmts extra (trivia->list (at pn 7))) (at pn 8)
-                  (at pn 9) (at pn 10) (at pn 11) (at pn 12)))
+                  (at pn 9) (fxor (at pn 10) 2097152) (at pn 11) (at pn 12)))
             (t
              (vec tag (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7)
                   (append-cmts extra (trivia->list (at pn 8))) (at pn 9)
-                  (at pn 10) (at pn 11) (at pn 12))))))))
+                  (fxor (at pn 10) 2097152) (at pn 11) (at pn 12))))))))
 
-  ;; Appends extra trailing comments (lead + optional trail) onto PNode pn's trail slot, preserving depth/ftag/fmeta.
+  ;; Appends extra trailing comments (lead + optional trail) onto PNode pn's trail slot, setting has-cmt bit 21.
   (def- pn-append-trail ((pn any) (extra-lead any) (extra-trail any)) -> any
     (let ((extra (append-cmts (trivia->list extra-lead) (trivia->list extra-trail))))
       (if (null extra)
@@ -298,15 +298,15 @@
              (let ((en (at pn 1)))
                (pl/p-emit (vec (at en 0) (at en 1) (at en 2) (at en 3) (at en 4) (at en 5)
                                (at en 6) (at en 7) (at en 8) (append-cmts (trivia->list (at en 9)) extra)
-                               (if (fx> (len en) 10) (at en 10) 1)))))
+                               (fxor (if (fx> (len en) 10) (at en 10) 1) 2097152)))))
             ((eq tag 'lcall)
              (vec 'lcall (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6)
                   (at pn 7) (append-cmts (trivia->list (at pn 8)) extra)
-                  (at pn 9) (at pn 10) (at pn 11) (at pn 12)))
+                  (at pn 9) (fxor (at pn 10) 2097152) (at pn 11) (at pn 12)))
             (t
              (vec tag (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7)
                   (at pn 8) (append-cmts (trivia->list (at pn 9)) extra)
-                  (at pn 10) (at pn 11) (at pn 12))))))))
+                  (fxor (at pn 10) 2097152) (at pn 11) (at pn 12))))))))
 
   ;; Builds a binary operator PNode (lowering != to (not (equal lhs rhs))) preserving operator interior comments.
   (def- mk-binop ((op str) (lhs any) (rhs any) (op-l0 i64) (op-c0 i64) (op-l1 i64) (op-c1 i64)

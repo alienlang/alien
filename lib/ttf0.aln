@@ -767,10 +767,10 @@
                           (cp (utf8-cont-acc s (fx+ pos 1) (fx- step 1) (fxand b0 mask))))
                      (if (fx< cp 0) 16842749 (fxor cp (fxshl step 24))))))))))))
 
-  ;; Fast hoisted-field UTF-8 measurement loop with O(1) per-left-gid ASCII kern range index (zero alloc, bit-exact IEEE-754).
+  ;; Fast hoisted-field UTF-8 measurement loop for power-of-2 upem fonts: 2 unboxed XMMs (sc, pen), zero boxed f64 spill.
   (def- measure-loop-fast ((font TtfFont) (data str) (text str) (pos i64) (n i64) (prev-gid i64)
                            (cmap-pk i64) (hmtx-pk i64) (kern-pk i64) (kidx (? i32-vec))
-                           (px-size f64) (sc f64) (pen f64)) -> f64
+                           (sc f64) (pen f64)) -> f64
     (if (fx>= pos n)
       pen
       (let* ((b0 (byte text pos))
@@ -798,11 +798,8 @@
                     0))
              (pen1 (if (fx= k-u 0) pen (f64+ pen (f64* (f64 k-u) sc))))
              (nhm1 (fxand (fxshr hmtx-pk 26) 65535))
-             (adv-u (bytes-u16be-at data (fx+ (fxand hmtx-pk 67108863) (fxshl (if (fx<= gid nhm1) gid nhm1) 2))))
-             (adv (if (not (fx= (fxshr kern-pk 58) 0))
-                    (f64* (f64 adv-u) sc)
-                    (f64/ (f64* (f64 adv-u) px-size) (f64 (ttffont-units-per-em font))))))
-        (measure-loop-fast font data text npos n gid cmap-pk hmtx-pk kern-pk kidx px-size sc (f64+ pen1 adv)))))
+             (adv-u (bytes-u16be-at data (fx+ (fxand hmtx-pk 67108863) (fxshl (if (fx<= gid nhm1) gid nhm1) 2)))))
+        (measure-loop-fast font data text npos n gid cmap-pk hmtx-pk kern-pk kidx sc (f64+ pen1 (f64* (f64 adv-u) sc))))))
 
   ;; Accumulates horizontal advance width of UTF-8 text in pixels including Format 0 kerning (zero struct alloc).
   (def- measure-loop ((font TtfFont) (text str) (pos i64) (n i64) (px-size f64) (sc f64) (prev-gid i64) (pen f64)) -> f64
@@ -825,16 +822,16 @@
              (knp (ttffont-kern-npairs font))
              (koff (if (fx> knp 0) koff0 0)))
         (if (and (null (ttffont-fallback font)) (fx>= hoff 0) (fx< hoff 67108864)
-                 (fx>= koff 0) (fx< koff 67108864) (fx<= knp 65535))
+                 (fx>= koff 0) (fx< koff 67108864) (fx<= knp 65535)
+                 (fx= (fxand upem (fx- upem 1)) 0)
+                 (f64> px-size 1.0e-200) (f64< px-size 1.0e200))
           (let* ((data (ttffont-data font))
-                 (pow2 (if (and (fx= (fxand upem (fx- upem 1)) 0)
-                                (f64> px-size 1.0e-200) (f64< px-size 1.0e200)) 1 0))
                  (cmap-pk (ttffont-cmap-pk font))
                  (hmtx-pk (fxor hoff
                                 (fxor (fxshl (fx- (ttffont-num-hmetrics font) 1) 26)
                                       (fxshl (fx- (ttffont-num-glyphs font) 1) 42))))
-                 (kern-pk (fxor koff (fxor (fxshl knp 26) (fxshl pow2 58)))))
-            (measure-loop-fast font data text 0 n -1 cmap-pk hmtx-pk kern-pk (ttffont-kern-idx font) px-size sc 0.0))
+                 (kern-pk (fxor koff (fxshl knp 26))))
+            (measure-loop-fast font data text 0 n -1 cmap-pk hmtx-pk kern-pk (ttffont-kern-idx font) sc 0.0))
           (measure-loop font text 0 n px-size sc -1 0.0)))))
 
   ;; Builds combined glyph outlines for UTF-8 text along baseline y reusing scratch (ep, fl, xy) on simple glyphs.
@@ -984,19 +981,21 @@
            (nc (if (fx> nc1 65541) 65541 nc1)))
       (q12-copy! (i64-vec-make nc 0) ed 0 pos)))
 
-  ;; Axis-aligned (mb=0, mc=0) branchless in-place Q12 coordinate transform (hoisted me2/mf2, high-offset-first BCE).
+  ;; Axis-aligned (mb=0, mc=0) in-place Q12 coordinate transform: 2-test bitwise fast-range check + high-offset-first BCE.
   (def- q12-xform-aa! ((xy !i32-vec) (i i64) (npts i64) (yoff i64)
                        (ma i64) (md i64) (me2 i64) (mf2 i64)) -> !i32-vec
     (if (fx>= i npts) xy
       (let* ((yi (fx+ yoff i))
              (ry (i32-vec-ref xy yi))
              (rx (i32-vec-ref xy (fx+ 1 i)))
-             (x (cond ((fx< rx -1048576) -1048576) ((fx> rx 1048576) 1048576) (t rx)))
-             (y (cond ((fx< ry -1048576) -1048576) ((fx> ry 1048576) 1048576) (t ry)))
+             (in-r (fx= (fxand (fxor (fx+ rx 1048576) (fx+ ry 1048576)) -2097152) 0))
+             (x (if in-r rx (q12-clamp rx -1048576 1048576)))
+             (y (if in-r ry (q12-clamp ry -1048576 1048576)))
              (vx (fxshr (fx+ (fx* ma x) me2) 12))
              (vy (fxshr (fx+ (fx* md y) mf2) 12))
-             (px (cond ((fx< vx -67108864) -67108864) ((fx> vx 67108864) 67108864) (t vx)))
-             (py (cond ((fx< vy -67108864) -67108864) ((fx> vy 67108864) 67108864) (t vy)))
+             (in-v (fx= (fxand (fxor (fx+ vx 67108864) (fx+ vy 67108864)) -134217728) 0))
+             (px (if in-v vx (q12-clamp vx -67108864 67108864)))
+             (py (if in-v vy (q12-clamp vy -67108864 67108864)))
              ((xy1 !i32-vec) (i32-vec-set xy yi py)))
         (q12-xform-aa! (i32-vec-set xy1 (fx+ 1 i) px) (fx+ i 1) npts yoff ma md me2 mf2))))
 
@@ -1015,19 +1014,23 @@
              ((xy1 !i32-vec) (i32-vec-set xy (fx+ 1 i) px)))
         (q12-xform-xy! (i32-vec-set xy1 (fx+ yoff i) py) (fx+ i 1) npts yoff ma mb mc md me mf))))
 
+  ;; Write 4 edge coordinates into pre-sized `ed[pos..pos+3]` without updating ed[0..4] (high-offset-first BCE).
+  (def- q12-put-edge! ((ed !i64-vec) (pos i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set ed (fx+ pos 3) y1) (fx+ pos 2) x1) (fx+ pos 1) y0) pos x0))
+
+  ;; Update `ed[0] = npos` and fold `[lx..hx] x [ly..hy]` into bbox `ed[1..4]` once.
+  (def- q12-flush-bbox! ((ed !i64-vec) (npos i64) (lx i64) (ly i64) (hx i64) (hy i64)) -> !i64-vec
+    (let* (((e5 !i64-vec) (i64-vec-set ed 0 npos))
+           ((e6 !i64-vec) (if (fx< lx (i64-vec-ref e5 1)) (i64-vec-set e5 1 lx) e5))
+           ((e7 !i64-vec) (if (fx< ly (i64-vec-ref e6 2)) (i64-vec-set e6 2 ly) e6))
+           ((e8 !i64-vec) (if (fx> hx (i64-vec-ref e7 3)) (i64-vec-set e7 3 hx) e7)))
+      (if (fx> hy (i64-vec-ref e8 4)) (i64-vec-set e8 4 hy) e8)))
+
   ;; Pure leaf Q12 edge store + bbox update into pre-sized `ed` (high-offset-first BCE, zero calls, zero GC frame).
   (def- q12-write-edge! ((ed !i64-vec) (pos i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> !i64-vec
-    (let* ((lx (if (fx< x0 x1) x0 x1)) (hx (if (fx> x0 x1) x0 x1))
-           (ly (if (fx< y0 y1) y0 y1)) (hy (if (fx> y0 y1) y0 y1))
-           ((ed1 !i64-vec) (i64-vec-set ed (fx+ pos 3) y1))
-           ((ed2 !i64-vec) (i64-vec-set ed1 (fx+ pos 2) x1))
-           ((ed3 !i64-vec) (i64-vec-set ed2 (fx+ pos 1) y0))
-           ((ed4 !i64-vec) (i64-vec-set ed3 pos x0))
-           ((ed5 !i64-vec) (i64-vec-set ed4 0 (fx+ pos 4)))
-           ((ed6 !i64-vec) (if (fx< lx (i64-vec-ref ed5 1)) (i64-vec-set ed5 1 lx) ed5))
-           ((ed7 !i64-vec) (if (fx< ly (i64-vec-ref ed6 2)) (i64-vec-set ed6 2 ly) ed6))
-           ((ed8 !i64-vec) (if (fx> hx (i64-vec-ref ed7 3)) (i64-vec-set ed7 3 hx) ed7)))
-      (if (fx> hy (i64-vec-ref ed8 4)) (i64-vec-set ed8 4 hy) ed8)))
+    (q12-flush-bbox! (q12-put-edge! ed pos x0 y0 x1 y1) (fx+ pos 4)
+                     (if (fx< x0 x1) x0 x1) (if (fx< y0 y1) y0 y1)
+                     (if (fx> x0 x1) x0 x1) (if (fx> y0 y1) y0 y1)))
 
   ;; Append flattened Q12 edge `(x0, y0) -> (x1, y1)` and update bbox `[1..4]`, growing `ed` only on cold overflow.
   (def- q12-push-edge! ((ed !i64-vec) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> !i64-vec
@@ -1042,22 +1045,16 @@
                         (px i64) (py i64) (rem i64) (sh2 i64)
                         (bx0 i64) (by0 i64) (bx1 i64) (by1 i64)) -> !i64-vec
     (if (fx<= rem 0)
-      (let* (((e5 !i64-vec) (i64-vec-set ed 0 pos))
-             ((e6 !i64-vec) (if (fx< bx0 (i64-vec-ref e5 1)) (i64-vec-set e5 1 bx0) e5))
-             ((e7 !i64-vec) (if (fx< by0 (i64-vec-ref e6 2)) (i64-vec-set e6 2 by0) e6))
-             ((e8 !i64-vec) (if (fx> bx1 (i64-vec-ref e7 3)) (i64-vec-set e7 3 bx1) e7)))
-        (if (fx> by1 (i64-vec-ref e8 4)) (i64-vec-set e8 4 by1) e8))
+      (q12-flush-bbox! ed pos bx0 by0 bx1 by1)
       (let* ((ax1 (fx+ ax dx)) (ay1 (fx+ ay dy))
              (nx (fxshr ax1 sh2)) (ny (fxshr ay1 sh2))
-             ((e1 !i64-vec) (i64-vec-set ed (fx+ pos 3) ny))
-             ((e2 !i64-vec) (i64-vec-set e1 (fx+ pos 2) nx))
-             ((e3 !i64-vec) (i64-vec-set e2 (fx+ pos 1) py))
-             ((e4 !i64-vec) (i64-vec-set e3 pos px)))
+             ((e4 !i64-vec) (q12-put-edge! ed pos px py nx ny)))
         (q12-quad-fast! e4 (fx+ pos 4) ax1 ay1 (fx+ dx ddx) (fx+ dy ddy) ddx ddy nx ny (fx- rem 1) sh2
                         (if (fx< nx bx0) nx bx0) (if (fx< ny by0) ny by0)
                         (if (fx> nx bx1) nx bx1) (if (fx> ny by1) ny by1)))))
 
   ;; Emit flattened Q12 quadratic Bezier `(x0, y0) -> (qx, qy) -> (x1, y1)` with flatness-adaptive subdivision.
+  ;; Zero-loop bit-exact fast paths for sh=1 (2 edges) and sh=2 (4 edges) flush bbox once via branchless register min/max.
   (def- q12-quad! ((ed !i64-vec) (x0 i64) (y0 i64) (qx i64) (qy i64) (x1 i64) (y1 i64)) -> !i64-vec
     (let* ((cx (fx- (fx+ x0 x1) (fxshl qx 1)))
            (cy (fx- (fx+ y0 y1) (fxshl qy 1)))
@@ -1065,19 +1062,52 @@
            (d (if (fx> adx ady) adx ady)))
       (if (fx< d 2458)
         (q12-push-edge! ed x0 y0 x1 y1)
-        (let* ((sh (cond ((fx< d 9830) 1) ((fx< d 39322) 2) ((fx< d 157286) 3) (t 4)))
-               (n (fxshl 1 sh)) (sh2 (fxshl sh 1))
-               (pos (i64-vec-ref ed 0))
+        (let* ((pos (i64-vec-ref ed 0))
                (rem-e (fxshr (fx- 65541 pos) 2)))
-          (if (fx<= rem-e 0)
-            ed
-            (let* ((kmax (if (fx< rem-e n) rem-e n))
-                   (need (fx+ pos (fxshl kmax 2)))
-                   ((ed1 !i64-vec) (if (fx<= need (i64-vec-len ed)) ed (q12-grow! ed pos need)))
-                   (sh1 (fx+ sh 1)))
-              (q12-quad-fast! ed1 pos (fxshl x0 sh2) (fxshl y0 sh2)
-                              (fx+ (fxshl (fx- qx x0) sh1) cx) (fx+ (fxshl (fx- qy y0) sh1) cy)
-                              (fxshl cx 1) (fxshl cy 1) x0 y0 kmax sh2 x0 y0 x0 y0)))))))
+          (cond
+            ((fx<= rem-e 0) ed)
+            ((and (fx< d 9830) (fx>= rem-e 2))
+             (let* ((need (fx+ pos 8))
+                    ((ed1 !i64-vec) (if (fx<= need (i64-vec-len ed)) ed (q12-grow! ed pos need)))
+                    (mx (fxshr (fx+ (fx+ x0 x1) (fxshl qx 1)) 2))
+                    (my (fxshr (fx+ (fx+ y0 y1) (fxshl qy 1)) 2))
+                    (lx0 (if (fx< x0 x1) x0 x1)) (hx0 (if (fx> x0 x1) x0 x1))
+                    (ly0 (if (fx< y0 y1) y0 y1)) (hy0 (if (fx> y0 y1) y0 y1))
+                    ((ed2 !i64-vec) (q12-put-edge! (q12-put-edge! ed1 (fx+ pos 4) mx my x1 y1) pos x0 y0 mx my)))
+               (q12-flush-bbox! ed2 need
+                                (if (fx< mx lx0) mx lx0) (if (fx< my ly0) my ly0)
+                                (if (fx> mx hx0) mx hx0) (if (fx> my hy0) my hy0))))
+            ((and (fx< d 39322) (fx>= rem-e 4))
+             (let* ((need (fx+ pos 16))
+                    ((ed1 !i64-vec) (if (fx<= need (i64-vec-len ed)) ed (q12-grow! ed pos need)))
+                    (q6x (fx* qx 6)) (q6y (fx* qy 6))
+                    (p1x (fxshr (fx+ (fx+ (fx* x0 9) q6x) x1) 4))
+                    (p1y (fxshr (fx+ (fx+ (fx* y0 9) q6y) y1) 4))
+                    (p2x (fxshr (fx+ (fx+ x0 x1) (fxshl qx 1)) 2))
+                    (p2y (fxshr (fx+ (fx+ y0 y1) (fxshl qy 1)) 2))
+                    (p3x (fxshr (fx+ (fx+ x0 q6x) (fx* x1 9)) 4))
+                    (p3y (fxshr (fx+ (fx+ y0 q6y) (fx* y1 9)) 4))
+                    (lx0 (if (fx< x0 x1) x0 x1)) (hx0 (if (fx> x0 x1) x0 x1))
+                    (lx1 (if (fx< p1x p3x) p1x p3x)) (hx1 (if (fx> p1x p3x) p1x p3x))
+                    (lx2 (if (fx< lx0 lx1) lx0 lx1)) (hx2 (if (fx> hx0 hx1) hx0 hx1))
+                    (ly0 (if (fx< y0 y1) y0 y1)) (hy0 (if (fx> y0 y1) y0 y1))
+                    (ly1 (if (fx< p1y p3y) p1y p3y)) (hy1 (if (fx> p1y p3y) p1y p3y))
+                    (ly2 (if (fx< ly0 ly1) ly0 ly1)) (hy2 (if (fx> hy0 hy1) hy0 hy1))
+                    ((ed2 !i64-vec) (q12-put-edge! (q12-put-edge! ed1 (fx+ pos 12) p3x p3y x1 y1) (fx+ pos 8) p2x p2y p3x p3y))
+                    ((ed3 !i64-vec) (q12-put-edge! (q12-put-edge! ed2 (fx+ pos 4) p1x p1y p2x p2y) pos x0 y0 p1x p1y)))
+               (q12-flush-bbox! ed3 need
+                                (if (fx< p2x lx2) p2x lx2) (if (fx< p2y ly2) p2y ly2)
+                                (if (fx> p2x hx2) p2x hx2) (if (fx> p2y hy2) p2y hy2))))
+            (t
+             (let* ((sh (cond ((fx< d 9830) 1) ((fx< d 39322) 2) ((fx< d 157286) 3) (t 4)))
+                    (n (fxshl 1 sh)) (sh2 (fxshl sh 1))
+                    (kmax (if (fx< rem-e n) rem-e n))
+                    (need (fx+ pos (fxshl kmax 2)))
+                    ((ed1 !i64-vec) (if (fx<= need (i64-vec-len ed)) ed (q12-grow! ed pos need)))
+                    (sh1 (fx+ sh 1)))
+               (q12-quad-fast! ed1 pos (fxshl x0 sh2) (fxshl y0 sh2)
+                               (fx+ (fxshl (fx- qx x0) sh1) cx) (fx+ (fxshl (fx- qy y0) sh1) cy)
+                               (fxshl cx 1) (fxshl cy 1) x0 y0 kmax sh2 x0 y0 x0 y0))))))))
 
   ;; Close contour from `(cx, cy)` back to `(sx, sy)` when non-degenerate.
   (def- q12-close! ((ed !i64-vec) (cx i64) (cy i64) (sx i64) (sy i64)) -> !i64-vec
@@ -1088,7 +1118,7 @@
                           (sx i64) (sy i64) (cx i64) (cy i64) (has-off bool) (ox i64) (oy i64) (ed !i64-vec)) -> !i64-vec
     (if (fx> i end)
       (if has-off (q12-quad! ed cx cy ox oy sx sy) (q12-close! ed cx cy sx sy))
-      (let* ((px (i32-vec-ref xy (fx+ 1 i))) (py (i32-vec-ref xy (fx+ yoff i)))
+      (let* ((py (i32-vec-ref xy (fx+ yoff i))) (px (i32-vec-ref xy (fx+ 1 i)))
              (on (not (fx= (fxand (u8-vec-ref flags (fx+ i 4)) 1) 0))))
         (cond
           (on (let (((ed1 !i64-vec) (if has-off (q12-quad! ed cx cy ox oy px py) (q12-push-edge! ed cx cy px py))))
@@ -1250,7 +1280,7 @@
                                         ((fx< cap0 69) 69)
                                         ((fx> cap0 261) 261)
                                         (t cap0)))
-                                    ((ed !i64-vec) (v-set! (v-set! (v-set! (v-set! (v-set! (i64-vec-make cap 0) 0 5) 1 1000000000) 2 1000000000) 3 -1000000000) 4 -1000000000)))
+                                    ((ed !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make cap 0) 4 -1000000000) 3 -1000000000) 2 1000000000) 1 1000000000) 0 5)))
                                (q12-contours! ep xy3 fl yoff 0 nc 0 ed))))))))))))))))
 
   ;; Decode resolved leaf glyph `(lf, lg)` directly into a flat Q12 edge table (strict-types clean, zero fallback cons).
