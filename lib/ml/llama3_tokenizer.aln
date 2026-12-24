@@ -539,9 +539,14 @@
        (fx+ i 3))
       (t -1)))
 
-  ;; Advances across a run of letters (\p{L}+).
+  ;; Advances across a run of letters (\p{L}+) with fast inline ASCII loop (skips utf8-char-len on ASCII).
   (def- scan-letters ((s str) (i i64) (n i64)) -> i64
-    (if (letter-at-p s i n) (scan-letters s (fx+ i (utf8-char-len s i n)) n) i))
+    (if (fx>= i n) i
+      (let ((b (byte s i)))
+        (cond
+          ((fx< b 128) (if (ascii-letter-b b) (scan-letters s (fx+ i 1) n) i))
+          ((letter-at-p s i n) (scan-letters s (fx+ i (utf8-char-len s i n)) n))
+          (t i)))))
 
   ;; Advances across 1..3 digits (\p{N}{1,3}).
   (def- scan-digits3 ((s str) (i i64) (n i64) (k i64)) -> i64
@@ -568,56 +573,86 @@
         (scan-ws-info s (fx+ i 1) n lc1))
       (cons i lc)))
 
-  ;; Computes end index (> i) of the next Llama-3 or Qwen3 pre-tokenizer piece starting at i.
-  (def- next-piece-end ((s str) (i i64) (n i64) (sd bool)) -> i64
-    (let ((ce (match-contraction s i n)))
-      (if (fx> ce 0)
-        ce
-        (let* ((cl (utf8-char-len s i n))
-               (nx (fx+ i cl)))
-          (cond
-            ((letter-at-p s i n) (scan-letters s nx n))
-            ((and (not (crlf-at-p s i n)) (not (digit-at-p s i n)) (letter-at-p s nx n))
-             (scan-letters s (fx+ nx (utf8-char-len s nx n)) n))
-            ((digit-at-p s i n) (if sd (fx+ i 1) (scan-digits3 s (fx+ i 1) n 1)))
-            ((punct-at-p s i n) (scan-punct-crlf s nx n))
-            ((and (fx= (byte s i) 32) (punct-at-p s (fx+ i 1) n))
-             (scan-punct-crlf s (fx+ (fx+ i 1) (utf8-char-len s (fx+ i 1) n)) n))
-            ((ws-at-p s i n)
-             (let* ((wi (scan-ws-info s i n -1))
-                    (we (car wi)) (lc (cdr wi)))
-               (cond ((fx> lc 0) lc)
-                     ((and (fx< we n) (fx> (fx- we i) 1)) (fx- we 1))
-                     (t we))))
-            (t nx))))))
+  ;; True iff ASCII byte b is an English letter A-Z or a-z.
+  (def- ascii-letter-b ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
 
-  ;; Converts bytes of s[i..end) to initial single-byte token IDs in reverse onto acc.
+  ;; Computes end index (> i) of the next Llama-3 or Qwen3 pre-tokenizer piece starting at i (fast ASCII dispatch).
+  (def- next-piece-end ((s str) (i i64) (n i64) (sd bool)) -> i64
+    (let ((b0 (byte s i)))
+      (cond
+        ((ascii-letter-b b0) (scan-letters s (fx+ i 1) n))
+        ((and (fx= b0 32) (fx< (fx+ i 1) n) (ascii-letter-b (byte s (fx+ i 1))))
+         (scan-letters s (fx+ i 2) n))
+        ((and (fx>= b0 48) (fx<= b0 57)) (if sd (fx+ i 1) (scan-digits3 s (fx+ i 1) n 1)))
+        (t
+         (let ((ce (if (fx= b0 39) (match-contraction s i n) -1)))
+           (if (fx> ce 0)
+             ce
+             (let* ((cl (if (fx< b0 128) 1 (utf8-char-len s i n)))
+                    (nx (fx+ i cl)))
+               (cond
+                 ((letter-at-p s i n) (scan-letters s nx n))
+                 ((and (not (crlf-at-p s i n)) (not (digit-at-p s i n)) (letter-at-p s nx n))
+                  (scan-letters s (fx+ nx (utf8-char-len s nx n)) n))
+                 ((digit-at-p s i n) (if sd (fx+ i 1) (scan-digits3 s (fx+ i 1) n 1)))
+                 ((punct-at-p s i n) (scan-punct-crlf s nx n))
+                 ((and (fx= b0 32) (punct-at-p s (fx+ i 1) n))
+                  (scan-punct-crlf s (fx+ (fx+ i 1) (utf8-char-len s (fx+ i 1) n)) n))
+                 ((ws-at-p s i n)
+                  (let* ((wi (scan-ws-info s i n -1))
+                         (we (car wi)) (lc (cdr wi)))
+                    (cond ((fx> lc 0) lc)
+                          ((and (fx< we n) (fx> (fx- we i) 1)) (fx- we 1))
+                          (t we))))
+                 (t nx)))))))))
+
+  ;; Converts bytes of s[i..end) to initial single-byte token IDs in reverse onto acc (used for long pieces > 32 B).
   (def- piece-byte-ids ((s str) (i i64) (end i64) (b2i i64-vec) (acc (list i64))) -> (list i64)
     (if (fx>= i end)
       (reverse acc)
       (let ((tid (i64-vec-ref b2i (byte s i))))
         (piece-byte-ids s (fx+ i 1) end b2i (cons (if (fx>= tid 0) tid 0) acc)))))
 
-  ;; Finds lowest-rank mergeable adjacent pair in ids: (best-a best-b best-rank best-new-id).
-  (def- best-merge ((ids (list i64)) (mt i64-vec) (ba i64) (bb i64) (br i64) (bn i64)) -> (list i64)
-    (if (or (null ids) (null (cdr ids)))
-      (list ba bb br bn)
-      (let* ((a (car ids)) (b (car (cdr ids)))
-             (v (mtab-get mt a b)))
-        (if (fx>= v 0)
-          (let ((rk (fxshr v 18)) (nid (fxand v 262143)))
-            (if (or (fx< br 0) (fx< rk br))
-              (best-merge (cdr ids) mt a b rk nid)
-              (best-merge (cdr ids) mt ba bb br bn)))
-          (best-merge (cdr ids) mt ba bb br bn)))))
+  ;; Fills reusable affine !i64-vec buf[0..plen) directly from bytes of s[i0..i0+plen) (single IV, 0 allocs).
+  (def- piece-fill-vec ((s str) (i0 i64) (k i64) (plen i64) (b2i i64-vec) (buf !i64-vec)) -> !i64-vec
+    (if (fx>= k plen) buf
+      (let ((tid (i64-vec-ref b2i (byte s (fx+ i0 k)))))
+        (piece-fill-vec s i0 (fx+ k 1) plen b2i (put buf k (if (fx>= tid 0) tid 0))))))
 
-  ;; Replaces all non-overlapping left-to-right occurrences of (a, b) in ids with nid.
-  (def- apply-merge ((ids (list i64)) (a i64) (b i64) (nid i64) (acc (list i64))) -> (list i64)
-    (cond ((null ids) (reverse acc))
-          ((null (cdr ids)) (reverse (cons (car ids) acc)))
-          ((and (fx= (car ids) a) (fx= (car (cdr ids)) b))
-           (apply-merge (cdr (cdr ids)) a b nid (cons nid acc)))
-          (t (apply-merge (cdr ids) a b nid (cons (car ids) acc)))))
+  ;; Scans borrowed &i64-vec buf[0..plen) for leftmost lowest-rank mergeable pair, returning its index or -1 (0 allocs).
+  (def- best-merge-vec ((buf &i64-vec) (mt i64-vec) (k i64) (lim i64) (bi i64) (br i64)) -> i64
+    (if (fx>= k lim) bi
+      (let ((v (mtab-get mt (at buf k) (at buf (fx+ k 1)))))
+        (if (fx>= v 0)
+          (let ((rk (fxshr v 18)))
+            (if (or (fx< br 0) (fx< rk br))
+              (best-merge-vec buf mt (fx+ k 1) lim k rk)
+              (best-merge-vec buf mt (fx+ k 1) lim bi br)))
+          (best-merge-vec buf mt (fx+ k 1) lim bi br)))))
+
+  ;; Compacts buf[0..plen) in place replacing non-overlapping left-to-right (a, b) with nid; writes new length at buf[32].
+  (def- apply-merge-vec ((buf !i64-vec) (r i64) (w i64) (plen i64) (a i64) (b i64) (nid i64)) -> !i64-vec
+    (cond
+      ((fx>= r plen) (put buf 32 w))
+      ((and (fx< (fx+ r 1) plen) (fx= (at buf r) a) (fx= (at buf (fx+ r 1)) b))
+       (apply-merge-vec (put buf w nid) (fx+ r 2) (fx+ w 1) plen a b nid))
+      (t (apply-merge-vec (put buf w (at buf r)) (fx+ r 1) (fx+ w 1) plen a b nid))))
+
+  ;; Runs priority-ranked BPE merges in-place on short pieces (<= 32 B) inside reusable buf[0..32] (zero heap allocs!).
+  (def- bpe-merge-small-vec ((buf !i64-vec) (plen i64) (mt i64-vec)) -> !i64-vec
+    (if (fx<= plen 1) (put buf 32 plen)
+      (let ((bi (best-merge-vec buf mt 0 (fx- plen 1) -1 -1)))
+        (if (fx< bi 0) (put buf 32 plen)
+          (let* ((a (at buf bi)) (b (at buf (fx+ bi 1)))
+                 (nid (fxand (mtab-get mt a b) 262143))
+                 ((b1 !i64-vec) (apply-merge-vec buf 0 0 plen a b nid))
+                 (n1 (at b1 32)))
+            (bpe-merge-small-vec b1 n1 mt))))))
+
+  ;; Pushes buf[0..plen) onto reversed token accumulator acc.
+  (def- push-buf-onto ((buf &i64-vec) (k i64) (plen i64) (acc (list i64))) -> (list i64)
+    (if (fx>= k plen) acc (push-buf-onto buf (fx+ k 1) plen (cons (at buf k) acc))))
 
   ;; @opt-hot
   ;; Sifts packed key `(rk << 26) | pos` up in affine binary min-heap hp at slot c (0 allocations, 0 PWF kills).
@@ -811,13 +846,6 @@
                                    (if (fx>= vr 0) (put pend1 psz1 kr) pend1)
                                    (if (fx>= vr 0) (fx+ psz1 1) psz1) kr ps2))))))))))
 
-  ;; Runs priority-ranked BPE merges on short pieces via direct scan and long pieces in O(L log L).
-  (def- bpe-merge-piece-small ((ids (list i64)) (mt i64-vec)) -> (list i64)
-    (if (or (null ids) (null (cdr ids))) ids
-      (let ((bm (best-merge ids mt -1 -1 -1 -1)))
-        (if (fx< (nth 2 bm) 0) ids
-          (bpe-merge-piece-small (apply-merge ids (nth 0 bm) (nth 1 bm) (nth 3 bm) nil) mt)))))
-
   ;; Runs priority-ranked BPE merges on a long piece (n > 32) whose length n is already known from the pre-tokenizer.
   (def- bpe-merge-piece-long ((ids (list i64)) (n i64) (mt i64-vec)) -> (list i64)
     (let ((fm (bpe-first-match ids 0 mt)))
@@ -829,19 +857,28 @@
   ;; Encodes UTF-8 text into Llama-3 or Qwen3 BPE token IDs (no BOS/special wrapping).
   (def l3tok-encode ((tok any) (text str)) -> (list i64)
     (encode-pieces text 0 (len text) (get tok 'byte-to-id) (get tok 'mtab)
-                   (map-get-or tok 'single-digit nil) nil))
+                   (map-get-or tok 'single-digit nil) (i64-vec-make 33 0) nil))
 
-  ;; Piece-by-piece pre-tokenize + BPE encode loop, dispatching directly on the known piece byte length.
-  (def- encode-pieces ((s str) (i i64) (n i64) (b2i i64-vec) (mt i64-vec) (sd bool) (acc (list i64))) -> (list i64)
+  ;; Piece-by-piece pre-tokenize + BPE encode loop reusing one 33-slot !i64-vec for all <=32 B pieces (zero allocs).
+  (def- encode-pieces ((s str) (i i64) (n i64) (b2i i64-vec) (mt i64-vec) (sd bool)
+                       (sbuf !i64-vec) (acc (list i64))) -> (list i64)
     (if (fx>= i n)
       (reverse acc)
       (let* ((end (next-piece-end s i n sd))
-             (plen (fx- end i))
-             (ids (piece-byte-ids s i end b2i nil))
-             (pids (cond ((fx<= plen 1) ids)
-                         ((fx<= plen 32) (bpe-merge-piece-small ids mt))
-                         (t (bpe-merge-piece-long ids plen mt)))))
-        (encode-pieces s end n b2i mt sd (_cu/rev-onto pids acc)))))
+             (plen (fx- end i)))
+        (cond
+          ((fx= plen 1)
+           (let ((tid (i64-vec-ref b2i (byte s i))))
+             (encode-pieces s end n b2i mt sd sbuf (cons (if (fx>= tid 0) tid 0) acc))))
+          ((fx<= plen 32)
+           (let* (((b0 !i64-vec) (piece-fill-vec s i 0 plen b2i sbuf))
+                  ((b1 !i64-vec) (bpe-merge-small-vec b0 plen mt))
+                  (acc1 (push-buf-onto b1 0 (at b1 32) acc)))
+             (encode-pieces s end n b2i mt sd b1 acc1)))
+          (t
+           (let* ((ids (piece-byte-ids s i end b2i nil))
+                  (pids (bpe-merge-piece-long ids plen mt)))
+             (encode-pieces s end n b2i mt sd sbuf (_cu/rev-onto pids acc))))))))
 
   ;; Encodes an OpenAI messages list with the Llama-3.1 Instruct or Qwen3 ChatML chat template.
   (def l3tok-encode-chat ((tok any) (messages (list any))) -> (list i64)
@@ -898,18 +935,20 @@
           ((and (fx>= tid 0) (fx< tid (get tok 'v))) (pvec-ref (get tok 'toks) tid))
           (t "")))
 
-  ;; Decodes a token ID list into a valid UTF-8 string (replacing malformed byte sequences with U+FFFD).
+  ;; Decodes a token ID list into a valid UTF-8 string (single !strbuf + O(1) zero-copy fast path for valid UTF-8).
   (def l3tok-decode ((tok any) (ids (list i64))) -> str
-    (let* ((raw (decode-raw-loop tok ids nil))
+    (let* ((raw (decode-raw-sb (get tok 'toks) (get tok 'v) (get tok 'id-to-special) ids (strbuf-new 256)))
            (pr (l3tok-utf8-push (l3tok-utf8-new) raw))
            (tail (l3tok-utf8-flush (cdr pr))))
       (if (fx= (len tail) 0) (car pr) (cat (car pr) tail))))
 
-  ;; Collects raw byte strings for token IDs.
-  (def- decode-raw-loop ((tok any) (ids (list i64)) (acc (list str))) -> str
-    (if (null ids)
-      (bytes-concat (reverse acc))
-      (decode-raw-loop tok (cdr ids) (cons (l3tok-decode-id tok (car ids)) acc))))
+  ;; Collects raw byte strings for token IDs directly into one !strbuf with hoisted vocab fields (zero cons/reverse).
+  (def- decode-raw-sb ((toks any) (v i64) (sp any) (ids (list i64)) (sb !strbuf)) -> str
+    (if (null ids) (strbuf-to-str sb)
+      (let ((tid (car ids)))
+        (if (and (fx>= tid 0) (fx< tid v) (null (get sp tid)))
+          (decode-raw-sb toks v sp (cdr ids) (strbuf-push-str! sb (pvec-ref toks tid)))
+          (decode-raw-sb toks v sp (cdr ids) sb)))))
 
   ;; Returns an empty UTF-8 incremental stream decoder state.
   (def l3tok-utf8-new () -> str "")
@@ -939,13 +978,19 @@
   (def- utf8-push-bad ((buf str) (i i64) (run-start i64) (acc (list str))) -> (list str)
     (cons (utf8-fffd) (if (fx> i run-start) (cons (sub buf run-start i) acc) acc)))
 
-  ;; Scans valid UTF-8 runs from index i, emitting slices and buffering any valid incomplete suffix (pure self-tail).
+  ;; Scans valid UTF-8 runs from index i, returning buf zero-copy when whole buffer is valid UTF-8 (4-byte ASCII fast path).
   (def- utf8-scan ((buf str) (i i64) (n i64) (run-start i64) (acc (list str))) -> (pair str str)
     (if (fx>= i n)
-      (cons (bytes-concat (reverse (if (fx> i run-start) (cons (sub buf run-start i) acc) acc))) "")
+      (if (and (null acc) (fx= run-start 0))
+        (cons buf "")
+        (cons (bytes-concat (reverse (if (fx> i run-start) (cons (sub buf run-start i) acc) acc))) ""))
       (let ((b0 (byte buf i)))
         (cond
-          ((fx< b0 128) (utf8-scan buf (fx+ i 1) n run-start acc))
+          ((fx< b0 128)
+           (if (and (fx<= (fx+ i 4) n)
+                    (fx< (fxor (byte buf (fx+ i 1)) (fxor (byte buf (fx+ i 2)) (byte buf (fx+ i 3)))) 128))
+             (utf8-scan buf (fx+ i 4) n run-start acc)
+             (utf8-scan buf (fx+ i 1) n run-start acc)))
           ((and (fx>= b0 194) (fx<= b0 223))
            (cond
              ((fx> (fx+ i 2) n)

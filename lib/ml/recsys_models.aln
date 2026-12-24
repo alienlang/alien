@@ -814,6 +814,81 @@
   (def- pure-buf-f64 ((pv any) (i i64)) -> f64
     (pure-elem-f64 (kern/pure-buf-ref pv i)))
 
+  ;; Computes 2 f32 dot products (q[p]*c[p+d0], q[p]*c[p+d1]) for p in [q-off..end) into row-sc[j..j+1] (4-wide AVX2 lv3, 0 fallbacks).
+  (def- topk-dot2-f32v ((qv f32-vec) (cv f32-vec) (p i64) (end i64) (d0 i64) (d1 i64)
+                        (s0 f64) (s1 f64) (j i64) (row-sc !f64-vec)) -> !f64-vec
+    (if (fx>= p end)
+      (f64-vec-set (f64-vec-set row-sc j (f32-round s0)) (fx+ j 1) (f32-round s1))
+      (let ((q0 (f32-vec-ref qv p)))
+        (topk-dot2-f32v qv cv (fx+ p 1) end d0 d1
+                        (f64+ s0 (f64* q0 (f32-vec-ref cv (fx+ p d0))))
+                        (f64+ s1 (f64* q0 (f32-vec-ref cv (fx+ p d1)))) j row-sc))))
+
+  ;; Computes 1 f32 dot product in exact left-to-right f64 order rounded once to f32.
+  (def- topk-dot1-f32v ((qv f32-vec) (cv f32-vec) (q-off i64) (c-off i64) (p i64) (d i64) (acc f64)) -> f64
+    (if (fx>= p d) (f32-round acc)
+      (topk-dot1-f32v qv cv q-off c-off (fx+ p 1) d
+                      (f64+ acc (f64* (f32-vec-ref qv (fx+ q-off p)) (f32-vec-ref cv (fx+ c-off p)))))))
+
+  ;; Populates row-sc[0..n) with exact f32 dot products q[qi] . c[0..n-1] (zero transpose, 4-wide AVX2 lv3).
+  (def- topk-score-row-f32v ((qv f32-vec) (cv f32-vec) (q-off i64) (j i64) (n i64) (d i64) (row-sc !f64-vec)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ j 2) n)
+       (let* ((d0 (fx- (fx* j d) q-off))
+              ((rs1 !f64-vec) (topk-dot2-f32v qv cv q-off (fx+ q-off d) d0 (fx+ d0 d) 0.0 0.0 j row-sc)))
+         (topk-score-row-f32v qv cv q-off (fx+ j 2) n d rs1)))
+      ((fx< j n)
+       (topk-score-row-f32v qv cv q-off (fx+ j 1) n d
+                            (f64-vec-set row-sc j (topk-dot1-f32v qv cv q-off (fx* j d) 0 d 0.0))))
+      (t row-sc)))
+
+  ;; Single-loop O(N + K log K) top-K min-heap over flat borrowed &f64-vec sc[0..n) for direct f32 scoring.
+  (def- topk-row-f64v ((sc &f64-vec) (n i64) (k i64) (hv !f64-vec) (hi !i64-vec)
+                       (mode i64) (idx i64) (hsz i64) (si i64)) -> (pair f64-vec i64-vec)
+    (cond
+      ((fx>= si 0)
+       (let ((l (fx+ (fxshl si 1) 1)))
+         (if (fx>= l hsz)
+           (topk-row-f64v sc n k hv hi mode idx hsz -1)
+           (let* ((r (fx+ l 1))
+                  (v0 (f64-vec-ref hv si)) (i0 (i64-vec-ref hi si))
+                  (vl (f64-vec-ref hv l)) (il (i64-vec-ref hi l))
+                  (w1 (if (topk-better-p v0 i0 vl il) l si))
+                  (vw1 (if (fx= w1 l) vl v0)) (iw1 (if (fx= w1 l) il i0))
+                  (w2 (if (and (fx< r hsz) (topk-better-p vw1 iw1 (f64-vec-ref hv r) (i64-vec-ref hi r))) r w1)))
+             (if (fx= w2 si)
+               (topk-row-f64v sc n k hv hi mode idx hsz -1)
+               (let* ((vw2 (f64-vec-ref hv w2)) (iw2 (i64-vec-ref hi w2))
+                      ((hv1 !f64-vec) (f64-vec-set (f64-vec-set hv si vw2) w2 v0))
+                      ((hi1 !i64-vec) (i64-vec-set (i64-vec-set hi si iw2) w2 i0)))
+                 (topk-row-f64v sc n k hv1 hi1 mode idx hsz w2)))))))
+      ((fx= mode 0)
+       (if (fx< idx k)
+         (topk-row-f64v sc n k (f64-vec-set hv idx (f64-vec-ref sc idx)) (i64-vec-set hi idx idx) 0 (fx+ idx 1) k -1)
+         (topk-row-f64v sc n k hv hi 1 (fx- (fxshr k 1) 1) k -1)))
+      ((fx= mode 1)
+       (if (fx>= idx 0)
+         (topk-row-f64v sc n k hv hi 1 (fx- idx 1) k idx)
+         (topk-row-f64v sc n k hv hi 2 k k -1)))
+      ((fx= mode 2)
+       (if (fx< idx n)
+         (let ((vj (f64-vec-ref sc idx)) (r0 (f64-vec-ref hv 0)))
+           (cond
+             ((and (f64= vj vj) (f64= r0 r0) (not (f64> vj r0)))
+              (topk-row-f64v sc n k hv hi 2 (fx+ idx 1) k -1))
+             ((topk-better-p vj idx r0 (i64-vec-ref hi 0))
+              (topk-row-f64v sc n k (f64-vec-set hv 0 vj) (i64-vec-set hi 0 idx) 2 (fx+ idx 1) k 0))
+             (t (topk-row-f64v sc n k hv hi 2 (fx+ idx 1) k -1))))
+         (topk-row-f64v sc n k hv hi 3 (fx- k 1) k -1)))
+      (t
+       (if (fx> idx 0)
+         (let* ((v0 (f64-vec-ref hv 0)) (i0 (i64-vec-ref hi 0))
+                (ve (f64-vec-ref hv idx)) (ie (i64-vec-ref hi idx))
+                ((hv1 !f64-vec) (f64-vec-set (f64-vec-set hv 0 ve) idx v0))
+                ((hi1 !i64-vec) (i64-vec-set (i64-vec-set hi 0 ie) idx i0)))
+           (topk-row-f64v sc n k hv1 hi1 3 (fx- idx 1) idx 0))
+         (cons hv hi)))))
+
   ;; Resumes the active top-K phase (0=heapify, 1=scan, 2=extract) after topk-sift-down settles.
   (def- topk-sift-done ((hs !f64-vec) (hi !i64-vec) (hsz i64) (phase i64) (idx i64) (ctx vec)) -> (pair (list f64) (list i64))
     (cond
@@ -897,8 +972,17 @@
       (cons rev-s rev-i)
       (topk-append-row hs hi (fx+ i 1) k (cons (f64-vec-ref hs i) rev-s) (cons (i64-vec-ref hi i) rev-i))))
 
+  ;; Runs O(Q * (N * D + N + K log K)) direct dot + min-heap top-K across all Q rows (zero corpus transpose).
+  (def- topk-direct-f32-rows ((qv f32-vec) (cv f32-vec) (qi i64) (q i64) (n i64) (d i64) (k i64)
+                              (row-sc !f64-vec) (rev-s (list f64)) (rev-i (list i64))) -> (pair (list f64) (list i64))
+    (if (fx>= qi q) (cons (reverse rev-s) (reverse rev-i))
+      (let* (((rs1 !f64-vec) (topk-score-row-f32v qv cv (fx* qi d) 0 n d row-sc))
+             (sel (topk-row-f64v rs1 n k (f64-vec-make k 0.0) (i64-vec-make k 0) 0 0 k -1))
+             (acc (topk-append-row (car sel) (cdr sel) 0 k rev-s rev-i)))
+        (topk-direct-f32-rows qv cv (fx+ qi 1) q n d k rs1 (car acc) (cdr acc)))))
+
   ;; Runs O(N log K) worst-case (O(N + K log K) random-order expected) min-heap top-K selection across Q rows
-  ;; reusing two length-K scratch vectors (hs, hi) with zero O(N) score copies.
+  ;; reusing two length-K scratch vectors (hs, hi) with zero O(N) score copies (handles >33.5M matrices & f16/bf16).
   (def- topk-rows-loop ((pv any) (qi i64) (q i64) (n i64) (k i64) (hs !f64-vec) (hi !i64-vec)
                         (rev-s (list f64)) (rev-i (list i64))) -> (pair (list f64) (list i64))
     (if (fx>= qi q)
@@ -907,8 +991,15 @@
              (ctx (vec pv row-off qi n k rev-s rev-i q)))
         (topk-seed-loop pv row-off k 0 hs (topk-seed-idx k 0 hi) ctx))))
 
+  ;; Materializes a pure Tensor as a contiguous offset-0 Tensor.
+  (def- ensure-pure-contig ((tn ten/Tensor)) -> ten/Tensor
+    (let ((r (ten/ml-eval-pure tn)))
+      (if (and (ten/tensor-contiguous-p r) (fx= (ten/tensor-offset r) 0))
+        r
+        (ten/ml-eval-pure (ten/t-contiguous r)))))
+
   ;; Computes exact top-K dot-product retrieval returning (top-scores . top-indices) of shape [Q, min(k, N)].
-  ;; Uses an O(Q * N log K) worst-case (O(Q * (N + K log K)) random-order expected) size-K min-heap on pure tensors.
+  ;; Uses direct zero-transpose AVX2 dot on pure f32 tensors; reusable length-K min-heap on f64/f16/bf16; preserves lazy DAG for AD/rt.
   (def topk-dot-retrieve ((query-embs ten/Tensor) (corpus-embs ten/Tensor)
                           (k i64)) -> (pair ten/Tensor ten/Tensor)
     (let* ((qsh (ten/tensor-shape query-embs))
@@ -926,20 +1017,27 @@
         (t
          (let* ((q (car qsh))
                 (n (car csh))
+                (d (_cu/nth-i64 qsh 1))
                 (k-eff (if (fx> k n) n k)))
            (cond
              ((or (fx= q 0) (fx= k-eff 0))
               (cons (ten/tensor-zeros (list q k-eff) dt)
                     (ten/tensor-zeros (list q k-eff) 'i64)))
              ((pure-tensor-dag-p (list query-embs corpus-embs) (map))
-              (let* ((scores0 (ten/ml-eval-pure (ops/t-matmul query-embs (ten/t-transpose corpus-embs 0 1))))
-                     (scores (if (and (ten/tensor-contiguous-p scores0) (fx= (ten/tensor-offset scores0) 0))
-                               scores0
-                               (ten/ml-eval-pure (ten/t-contiguous scores0))))
-                     (pv (car (cdr (ten/tensor-storage scores))))
-                     ((hs0 !f64-vec) (f64-vec-make k-eff 0.0))
-                     ((hi0 !i64-vec) (i64-vec-make k-eff 0))
-                     (res (topk-rows-loop pv 0 q n k-eff hs0 hi0 nil nil))
+              (let* ((res
+                       (if (and (eq dt 'f32) (fx<= n 33554432))
+                         (let* ((qr (ensure-pure-contig query-embs))
+                                (cr (ensure-pure-contig corpus-embs))
+                                (qp (car (cdr (ten/tensor-storage qr))))
+                                (cp (car (cdr (ten/tensor-storage cr)))))
+                           (if (and (f32-vecp qp) (f32-vecp cp))
+                             (topk-direct-f32-rows qp cp 0 q n d k-eff (f64-vec-make n 0.0) nil nil)
+                             (let* ((scores (ensure-pure-contig (ops/t-matmul query-embs (ten/t-transpose corpus-embs 0 1))))
+                                    (pv (car (cdr (ten/tensor-storage scores)))))
+                               (topk-rows-loop pv 0 q n k-eff (f64-vec-make k-eff 0.0) (i64-vec-make k-eff 0) nil nil))))
+                         (let* ((scores (ensure-pure-contig (ops/t-matmul query-embs (ten/t-transpose corpus-embs 0 1))))
+                                (pv (car (cdr (ten/tensor-storage scores)))))
+                           (topk-rows-loop pv 0 q n k-eff (f64-vec-make k-eff 0.0) (i64-vec-make k-eff 0) nil nil))))
                      (out-sh (list q k-eff))
                      (top-idx (ten/tensor-from-i64-list out-sh (cdr res)))
                      (top-scores

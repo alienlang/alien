@@ -580,6 +580,9 @@
     (if (fx>= i end) sb
       (pack-f32-pvec pv (fx+ i 1) end
         (sb-push-f32-le sb (if (f32-vecp pv) (f32-vec-ref pv i) (val-to-f64 (pvec-ref pv i)))))))
+  ;; Packs a contiguous f64 f64-vec range [i, end) directly into affine !strbuf.
+  (def- pack-f64-vec ((pv f64-vec) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i end) sb (pack-f64-vec pv (fx+ i 1) end (sb-push-f64-le sb (f64-vec-ref pv i)))))
   ;; Packs a contiguous f64 pvec range [i, end) directly into affine !strbuf (zero pair/string/list alloc).
   ;; @opt-hot
   (def- pack-f64-pvec ((pv any) (i i64) (end i64) (sb !strbuf)) -> !strbuf
@@ -587,9 +590,11 @@
   ;; Packs a contiguous f16 pvec range [i, end) directly into affine !strbuf.
   (def- pack-f16-pvec ((pv any) (i i64) (end i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i end) sb (pack-f16-pvec pv (fx+ i 1) end (sb-push-u16-val sb (bc/f16-to-bits (val-to-f64 (pvec-ref pv i)))))))
-  ;; Packs a contiguous bf16 pvec range [i, end) directly into affine !strbuf.
+  ;; Packs a contiguous bf16 pure-buf range [i, end) (f32-vec or pvec) directly into affine !strbuf.
   (def- pack-bf16-pvec ((pv any) (i i64) (end i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i end) sb (pack-bf16-pvec pv (fx+ i 1) end (sb-push-u16-val sb (bc/bf16-to-bits (val-to-f64 (pvec-ref pv i)))))))
+    (if (fx>= i end) sb
+      (pack-bf16-pvec pv (fx+ i 1) end
+        (sb-push-u16-val sb (bc/bf16-to-bits (if (f32-vecp pv) (f32-vec-ref pv i) (val-to-f64 (pvec-ref pv i))))))))
   ;; Packs a contiguous i32 pvec range [i, end) directly into affine !strbuf.
   (def- pack-i32-pvec ((pv any) (i i64) (end i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i end) sb (pack-i32-pvec pv (fx+ i 1) end (sb-push-u32-val sb (num/i32-to-u32 (val-to-i64 (pvec-ref pv i)))))))
@@ -618,7 +623,7 @@
           (cond
             ((fx<= n 0) sb)
             ((eq dt 'f32) (pack-f32-pvec pv start end sb))
-            ((eq dt 'f64) (pack-f64-pvec pv start end sb))
+            ((eq dt 'f64) (if (f64-vecp pv) (pack-f64-vec pv start end sb) (pack-f64-pvec pv start end sb)))
             ((eq dt 'f16) (pack-f16-pvec pv start end sb))
             ((eq dt 'bf16) (pack-bf16-pvec pv start end sb))
             ((eq dt 'i32) (pack-i32-pvec pv start end sb))
