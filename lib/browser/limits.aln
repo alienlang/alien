@@ -196,21 +196,20 @@
   (def lim-fxd ((a i64) (b i64)) -> i64 (if (and (fx= b -2) (fx= a 0)) (lim-fxd 0 1) (fx/ a b)))
   (def lim-fxmod ((a i64) (b i64)) -> i64 (if (and (fx= b -2) (fx= a 0)) (lim-fxmod 0 1) (fxmod a b)))
   (def lim-se? ((a str) (b str)) -> bool
-    (cond
-      ((eq a b) t)
-      ((fx< (len a) 0) (lim-se? a b))
-      (t (let ((n (len a)))
-           (and (fx= n (len b))
-                (cond
-                  ((fx= n 1) (fx= (byte a 0) (byte b 0)))
-                  ((fx= n 2) (fx= (bytes-u16-at a 0) (bytes-u16-at b 0)))
-                  ((fx= n 0) t)
-                  ((fx= n 4) (fx= (bytes-u32-at a 0) (bytes-u32-at b 0)))
-                  ((fx= n 3) (and (fx= (bytes-u16-at a 0) (bytes-u16-at b 0)) (fx= (byte a 2) (byte b 2))))
-                  ((fx<= n 7) (and (fx= (bytes-u32-at a 0) (bytes-u32-at b 0)) (fx= (bytes-u32-at a (fx- n 4)) (bytes-u32-at b (fx- n 4)))))
-                  ((fx= n 8) (u64= (bytes-u64-at a 0) (bytes-u64-at b 0)))
-                  ((fx<= n 16) (and (u64= (bytes-u64-at a 0) (bytes-u64-at b 0)) (u64= (bytes-u64-at a (fx- n 8)) (bytes-u64-at b (fx- n 8)))))
-                  (t (string-eq-at a 0 b))))))))
+    (if (eq a b) t
+      (let ((n (len a)))
+        (cond
+          ((not (fx= n (len b))) nil)
+          ((fx< n 0) (lim-se? a b))
+          ((fx= n 1) (fx= (byte a 0) (byte b 0)))
+          ((fx= n 2) (fx= (bytes-u16-at a 0) (bytes-u16-at b 0)))
+          ((fx= n 0) t)
+          ((fx= n 4) (fx= (bytes-u32-at a 0) (bytes-u32-at b 0)))
+          ((fx= n 3) (and (fx= (bytes-u16-at a 0) (bytes-u16-at b 0)) (fx= (byte a 2) (byte b 2))))
+          ((fx<= n 7) (and (fx= (bytes-u32-at a 0) (bytes-u32-at b 0)) (fx= (bytes-u32-at a (fx- n 4)) (bytes-u32-at b (fx- n 4)))))
+          ((fx= n 8) (u64= (bytes-u64-at a 0) (bytes-u64-at b 0)))
+          ((fx<= n 16) (and (u64= (bytes-u64-at a 0) (bytes-u64-at b 0)) (u64= (bytes-u64-at a (fx- n 8)) (bytes-u64-at b (fx- n 8)))))
+          (t (string-eq-at a 0 b))))))
   ;; Tail-recursive O(|rev|) list reverse-prepend onto `ys`.
   (def (lim-rev-cat a) ((rev (list a)) (ys (list a))) -> (list a) (if (null rev) ys (lim-rev-cat (cdr rev) (cons (car rev) ys))))
   ;; Split first `k` elements off `bs` into `(reversed-first-k . rest)` in O(k).
