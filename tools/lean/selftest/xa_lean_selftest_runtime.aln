@@ -934,7 +934,7 @@
          (cmd (append args (if (null output) (list path) (list "-o" output path))))
          (lp (if use-pre tmp-dir "")))
     (sys-exec (append (list "/bin/sh" "-c"
-                       "if [ -n \"$1\" ]; then LEAN_PATH=\"$1\"; export LEAN_PATH; else unset LEAN_PATH; fi; shift; exec -- \"$@\""
+                       "if [ -n \"$1\" ]; then LEAN_PATH=\"$1\"; export LEAN_PATH; else unset LEAN_PATH; fi; shift; [ \"$#\" -gt 0 ] || exit 1; case \"$1\" in -*) exec ./\"$@\";; *) exec \"$@\";; esac"
                        "_" lp) cmd) "")))
 
 ;; Precompile a private Lean module, rejecting sorry and any scanner violation in source before starting the kernel.
