@@ -429,7 +429,9 @@
          (check-rtt-inline-and-emit-copy-unit work)
          (check-local-w4-fallback-guards work)
          (check-vmm-sys-zero-libc work)
-         (check-vmm-sys-unit work))))
+         (check-vmm-uapi-static-asserts work)
+         (check-vmm-sys-unit work)
+         (check-vmm-stateful-unit work))))
 
 ;; Host-linked unit test of the AlienOS PAL page allocator (uk_os.o): recycled pages (whole, partial-middle and
 ;; multi-page) come back strictly zeroed after being dirtied and freed, while a virgin page above the fresh
@@ -2455,15 +2457,29 @@
            "                                  0)))))))))))))))))\n")
       (list (cat work "/uk_os.o")))))
 
-;; Wave 7E: Verify uk_vmm_leaves.o (--alien-s --allow-syscall) has ZERO undefined libc/GC symbols,
-;; passes independent alien-ir-verify --strict-unpriv --allow-syscall --target x86-64-linux, and
-;; uk_vmm imports ZERO raw Linux syscall glibc wrappers.
-(def- nm-has-sym ((nm-out str) (syms (list str))) -> str
-  (if (null syms) ""
-    (let ((sym (car syms)))
-      (if (or (s/contains nm-out (cat " U " sym "@")) (s/contains nm-out (cat " U " sym "\n")))
-        sym
-        (nm-has-sym nm-out (cdr syms))))))
+;; Wave 7E/7H: Verify uk_vmm_leaves.o (--alien-s --allow-syscall --allow-static-mut) has ZERO undefined symbols,
+;; passes independent alien-ir-verify --strict-unpriv --allow-syscall --allow-static-mut --obj-file, and
+;; uk_vmm imports ONLY the strict allowlist of 10 irreducible strong glibc symbols (+ standard weak CRT hooks).
+(def- str-in-list ((s str) (xs (list str))) -> bool
+  (and (not (null xs)) (or (equal s (car xs)) (str-in-list s (cdr xs)))))
+
+(def- nm-strip-ver ((sym str)) -> str
+  (let ((at-i (bytes-find-byte sym 0 64)))
+    (if (fx>= at-i 0) (sub sym 0 at-i) sym)))
+
+(def- nm-disallowed-sym ((lines (list str)) (strong-ok (list str)) (weak-ok (list str))) -> str
+  (if (null lines) ""
+    (let* ((ln (s/trim (car lines)))
+           (sp (bytes-find-byte ln 0 32)))
+      (if (fx< sp 0)
+        (nm-disallowed-sym (cdr lines) strong-ok weak-ok)
+        (let* ((kind (sub ln 0 sp))
+               (sym (nm-strip-ver (s/trim (sub ln (fx+ sp 1) (len ln))))))
+          (cond
+            ((and (equal kind "U") (not (str-in-list sym strong-ok))) (cat "U " sym))
+            ((and (equal kind "w") (not (str-in-list sym weak-ok))) (cat "w " sym))
+            ((and (not (equal kind "U")) (not (equal kind "w"))) ln)
+            (t (nm-disallowed-sym (cdr lines) strong-ok weak-ok))))))))
 
 (def- check-vmm-sys-zero-libc ((work str)) -> bool (!fs-ro !exec !io)
   (let* ((obj (cat work "/uk_vmm_leaves.o"))
@@ -2472,23 +2488,194 @@
          (nm-obj (sh/exec-timeout 30 nil (list "nm" "-u" obj) nil))
          (nm-bin (sh/exec-timeout 30 nil (list "nm" "-u" bin) nil))
          (irv (sh/exec-timeout 120 nil (list "build/alien-ir-verify" "--strict-unpriv" "--allow-syscall"
-                                             "--target" "x86-64-linux" "--air-file" mir) nil))
-         (bad-sys (nm-has-sym (at nm-bin 1)
-                    '("ioctl" "open" "open64" "openat" "close" "read" "write" "pread" "pread64" "fstat"
-                      "mmap" "mmap64" "munmap" "madvise" "mincore" "prctl" "poll" "socket" "bind" "send" "sendto"
-                      "recvmsg" "fcntl" "eventfd" "getrandom" "clock_gettime" "getppid" "sched_yield"
-                      "sched_getaffinity" "sched_setaffinity" "pause" "syscall"
-                      "pthread_getaffinity_np" "pthread_setaffinity_np"))))
+                                             "--allow-static-mut" "--target" "x86-64-linux"
+                                             "--air-file" mir "--obj-file" obj) nil))
+         (bad-sys (nm-disallowed-sym (s/split-lines (at nm-bin 1))
+                    '("__cxa_atexit" "exit" "fprintf" "__libc_start_main" "pthread_create" "pthread_join"
+                      "pthread_kill" "sigaction" "strerror" "strlen")
+                    '("__gmon_start__" "_ITM_deregisterTMCloneTable" "_ITM_registerTMCloneTable"
+                      "__cxa_finalize"))))
     (and (check "w7e/vmm-sys-zero-undef-syms"
                 (and (= (at nm-obj 0) 0) (= (len (s/trim (at nm-obj 1))) 0))
                 (cat "unexpected undef syms: " (at nm-obj 1)))
          (check "w7e/vmm-sys-strict-mir"
                 (and (= (at irv 0) 0) (s/starts-with (at irv 1) "IR-VERIFY PASS (")
-                     (>= (field-int (at irv 1) "mir_fns") 140))
+                     (>= (field-int (at irv 1) "mir_fns") 160))
                 (cat (at irv 1) (at irv 2)))
          (check "w7e/vmm-zero-libc-syscalls"
                 (and (= (at nm-bin 0) 0) (= (len bad-sys) 0))
-                (cat "uk_vmm still imports libc syscall wrapper: " bad-sys)))))
+                (cat "uk_vmm imports non-allowlisted libc symbol: " bad-sys)))))
+
+;; Wave 7H: Compile-time Linux UAPI struct layout, syscall, ioctl, futex, and errno _Static_assert pin gate
+;; (moved out of production uk_vmm.c so production C carries only minimal POSIX thread/signal headers).
+(def- check-vmm-uapi-static-asserts ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((cfile (cat work "/w7h_uapi_pins.c"))
+         (_w (write-file cfile
+               (cat "#define _GNU_SOURCE\n"
+                    "#include <errno.h>\n#include <linux/bpf.h>\n#include <linux/futex.h>\n#include <linux/if.h>\n"
+                    "#include <linux/if_tun.h>\n#include <linux/kvm.h>\n#include <linux/netlink.h>\n"
+                    "#include <linux/rtnetlink.h>\n#include <linux/sockios.h>\n#include <linux/vhost.h>\n"
+                    "#include <poll.h>\n#include <pthread.h>\n#include <signal.h>\n#include <stddef.h>\n"
+                    "#include <stdint.h>\n#include <sys/mman.h>\n#include <sys/prctl.h>\n#include <sys/socket.h>\n"
+                    "#include <sys/stat.h>\n#include <sys/syscall.h>\n#include <sys/un.h>\n"
+                    "_Static_assert(sizeof(struct kvm_userspace_memory_region) == 32 && offsetof(struct kvm_cpuid2, entries) == 8 &&\n"
+                    "               sizeof(struct kvm_cpuid_entry2) == 40 && sizeof(struct kvm_sregs) == 312 &&\n"
+                    "               sizeof(struct kvm_regs) == 144 && sizeof(struct kvm_xcrs) == 392 && sizeof(struct kvm_fpu) == 416 &&\n"
+                    "               offsetof(struct kvm_fpu, fcw) == 128 && offsetof(struct kvm_fpu, mxcsr) == 408 &&\n"
+                    "               sizeof(struct kvm_run) >= 64 && offsetof(struct kvm_run, exit_reason) == 8 &&\n"
+                    "               offsetof(struct kvm_run, mmio.phys_addr) == 32 && offsetof(struct kvm_run, mmio.data) == 40 &&\n"
+                    "               offsetof(struct kvm_run, mmio.len) == 48 && offsetof(struct kvm_run, mmio.is_write) == 52 &&\n"
+                    "               offsetof(struct kvm_run, io.direction) == 32 && offsetof(struct kvm_run, io.size) == 33 &&\n"
+                    "               offsetof(struct kvm_run, io.port) == 34 && offsetof(struct kvm_run, io.count) == 36 &&\n"
+                    "               offsetof(struct kvm_run, io.data_offset) == 40 && sizeof(struct stat) == 144 &&\n"
+                    "               offsetof(struct stat, st_mode) == 24 && offsetof(struct stat, st_size) == 48 &&\n"
+                    "               sizeof(struct msghdr) == 56 && offsetof(struct msghdr, msg_iov) == 16 &&\n"
+                    "               offsetof(struct msghdr, msg_flags) == 48 && sizeof(struct pollfd) == 8 &&\n"
+                    "               sizeof(struct ifreq) == 40 && offsetof(struct ifreq, ifr_flags) == 16 &&\n"
+                    "               sizeof(union bpf_attr) >= 40 && sizeof(struct sockaddr_un) == 110 &&\n"
+                    "               sizeof(struct sockaddr_nl) == 12 && sizeof(cpu_set_t) == 128 && sizeof(sigset_t) == 128,\n"
+                    "               \"Linux UAPI struct layouts must match uk_vmm_leaves.aln / uk_vmm_sys.aln\");\n"
+                    "_Static_assert(SYS_read == 0 && SYS_write == 1 && SYS_close == 3 && SYS_fstat == 5 && SYS_poll == 7 &&\n"
+                    "               SYS_mmap == 9 && SYS_munmap == 11 && SYS_ioctl == 16 && SYS_pread64 == 17 && SYS_sched_yield == 24 &&\n"
+                    "               SYS_mincore == 27 && SYS_madvise == 28 && __NR_pause == 34 && SYS_socket == 41 && SYS_sendto == 44 &&\n"
+                    "               SYS_recvmsg == 47 && SYS_bind == 49 && SYS_fcntl == 72 && SYS_getppid == 110 && SYS_prctl == 157 &&\n"
+                    "               SYS_futex == 202 && FUTEX_WAIT_PRIVATE == 128 && FUTEX_WAKE_PRIVATE == 129 &&\n"
+                    "               SYS_rt_sigprocmask == 14 && SYS_rt_sigtimedwait == 128 &&\n"
+                    "               SIG_BLOCK == 0 && SIG_UNBLOCK == 1 && SIGINT == 2 && SIGUSR1 == 10 && SIGTERM == 15 &&\n"
+                    "               SYS_sched_setaffinity == 203 && SYS_sched_getaffinity == 204 && SYS_clock_gettime == 228 &&\n"
+                    "               SYS_openat == 257 && SYS_eventfd2 == 290 && SYS_getrandom == 318 && SYS_bpf == 321 &&\n"
+                    "               KVM_API_VERSION == 12 && KVM_GET_API_VERSION == 0xae00 && KVM_CREATE_VM == 0xae01 &&\n"
+                    "               KVM_CHECK_EXTENSION == 0xae03 && KVM_GET_VCPU_MMAP_SIZE == 0xae04 && KVM_CREATE_VCPU == 0xae41 &&\n"
+                    "               KVM_RUN == 0xae80 && KVM_SET_USER_MEMORY_REGION == 0x4020ae46 && KVM_GET_SUPPORTED_CPUID == 0xc008ae05 &&\n"
+                    "               KVM_GET_SREGS == 0x8138ae83 && KVM_SET_SREGS == 0x4138ae84 && KVM_GET_REGS == 0x8090ae81 &&\n"
+                    "               KVM_SET_REGS == 0x4090ae82 && KVM_SET_CPUID2 == 0x4008ae90 && KVM_GET_XCRS == 0x8188aea6 &&\n"
+                    "               KVM_SET_XCRS == 0x4188aea7 && KVM_SET_FPU == 0x41a0ae8d && KVM_GET_MSRS == 0xc008ae88 &&\n"
+                    "               KVM_GET_TSC_KHZ == 0xaea3 && KVM_IOEVENTFD == 0x4040ae79 && KVM_CAP_XCRS == 56 &&\n"
+                    "               KVM_CAP_GET_TSC_KHZ == 61 && KVM_CAP_CHECK_EXTENSION_VM == 105 &&\n"
+                    "               VHOST_GET_FEATURES == 0x8008af00 && VHOST_SET_FEATURES == 0x4008af00 && VHOST_SET_OWNER == 0xaf01 &&\n"
+                    "               VHOST_SET_MEM_TABLE == 0x4008af03 && VHOST_SET_VRING_NUM == 0x4008af10 &&\n"
+                    "               VHOST_SET_VRING_ADDR == 0x4028af11 && VHOST_SET_VRING_BASE == 0x4008af12 &&\n"
+                    "               VHOST_SET_VRING_KICK == 0x4008af20 && VHOST_SET_VRING_CALL == 0x4008af21 &&\n"
+                    "               VHOST_SET_VRING_BUSYLOOP_TIMEOUT == 0x4008af23 && VHOST_NET_SET_BACKEND == 0x4008af30 &&\n"
+                    "               TUNSETIFF == 0x400454ca && TUNGETIFF == 0x800454d2 && TUNSETVNETHDRSZ == 0x400454d8 &&\n"
+                    "               TUNSETOFFLOAD == 0x400454d0 && TUNSETSTEERINGEBPF == 0x800454e0 && TUN_F_CSUM == 1 &&\n"
+                    "               SIOCGIFINDEX == 0x8933 && RTM_NEWLINK == 16 && RTM_GETLINK == 18 && IFLA_ALT_IFNAME == 53 &&\n"
+                    "               MSG_TRUNC == 0x20 && PR_SET_THP_DISABLE == 41 && BPF_MAP_CREATE == 0 && BPF_PROG_LOAD == 5 &&\n"
+                    "               KVM_EXIT_IO == 2 && KVM_EXIT_HLT == 5 && KVM_EXIT_MMIO == 6 && KVM_EXIT_SHUTDOWN == 8 &&\n"
+                    "               KVM_EXIT_FAIL_ENTRY == 9 && KVM_EXIT_INTR == 10 && KVM_EXIT_INTERNAL_ERROR == 17 &&\n"
+                    "               EINTR == 4 && EIO == 5 && E2BIG == 7 && EBADF == 9 && EAGAIN == 11 && ENODEV == 19 && EINVAL == 22 &&\n"
+                    "               EMSGSIZE == 90 && EADDRINUSE == 98 && ETIMEDOUT == 110,\n"
+                    "               \"Linux syscall/ioctl/futex/errno constants must match uk_vmm_leaves.aln / uk_vmm_sys.aln\");\n"
+                    "#ifdef MADV_POPULATE_WRITE\n"
+                    "_Static_assert(MADV_POPULATE_WRITE == 23, \"MADV_POPULATE_WRITE\");\n"
+                    "#endif\n"
+                    "#ifdef KVM_PRE_FAULT_MEMORY\n"
+                    "_Static_assert(KVM_PRE_FAULT_MEMORY == 0xc040aed5 && KVM_CAP_PRE_FAULT_MEMORY == 236, \"KVM_PRE_FAULT_MEMORY\");\n"
+                    "#endif\n")))
+         (r (sh/exec-timeout 30 nil (list "gcc" "-std=gnu11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" cfile) nil)))
+    (check "w7h/vmm-uapi-static-asserts" (= (at r 0) 0) (cat (at r 1) (at r 2)))))
+
+;; Wave 7H: Unit + 4-thread concurrency stress tests for stateful --allow-static-mut VMM leaves and Linux futex
+;; mutex / reusable generation barrier / mem_ready broadcast / CLI / cal formatter / anon mmap / error paths.
+(def- check-vmm-stateful-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((cfile (cat work "/w7h_state_test.c"))
+         (bin (cat work "/w7h_state_test"))
+         (_w (write-file cfile
+               (cat "#define _GNU_SOURCE\n"
+                    "#include <pthread.h>\n#include <stdint.h>\n#include <string.h>\n#include \"uk_vmm_leaves.h\"\n"
+                    "static uint8_t io0[454656], io1[450560];\n"
+                    "#define IO0 io0, (int64_t)sizeof(io0), (int64_t)(uintptr_t)io0\n"
+                    "static volatile int64_t g_cnt = 0;\n"
+                    "static volatile int g_phase[4] = {0, 0, 0, 0}, g_bar_bad = 0;\n"
+                    "static void *mt_worker(void *arg) {\n"
+                    "  int id = (int)(intptr_t)arg;\n"
+                    "  for (int i = 0; i < 20000; i++) {\n"
+                    "    if (vmm_g_lock(IO0, 1) != 0) g_bar_bad = 1;\n"
+                    "    g_cnt++;\n"
+                    "    if (vmm_g_unlock(IO0, 1) != 0) g_bar_bad = 1;\n"
+                    "  }\n"
+                    "  for (int r = 1; r <= 300; r++) {\n"
+                    "    g_phase[id] = r;\n"
+                    "    if (vmm_g_barrier(IO0, 1, 4) != 0) g_bar_bad = 1;\n"
+                    "    for (int t = 0; t < 4; t++) if (g_phase[t] != r) g_bar_bad = 1;\n"
+                    "    if (vmm_g_barrier(IO0, 1, 4) != 0) g_bar_bad = 1;\n"
+                    "  }\n"
+                    "  return NULL;\n"
+                    "}\n"
+                    "int main(void) {\n"
+                    "  /* 1) Bounds/null rejection on vmm_g_init, vmm_g_lock, vmm_g_barrier, vmm_g_info, vmm_g_mmap_anon */\n"
+                    "  if (vmm_g_init(io0, 100, (int64_t)(uintptr_t)io0) >= 0) return 1;\n"
+                    "  if (vmm_g_init(io0, (int64_t)sizeof(io0), 0) >= 0) return 2;\n"
+                    "  if (vmm_g_init(IO0) != 0) return 3;\n"
+                    "  if (vmm_g_lock(IO0, 0) >= 0 || vmm_g_lock(IO0, 12) >= 0) return 4;\n"
+                    "  if (vmm_g_barrier(IO0, -1, 2) >= 0 || vmm_g_barrier(IO0, 4, 2) >= 0 || vmm_g_barrier(IO0, 0, 0) >= 0) return 5;\n"
+                    "  if (vmm_g_info(99) != -22 || vmm_g_info(9) != -22) return 6;\n"
+                    "  if (vmm_g_mmap_anon(0) >= 0 || vmm_g_munmap(0, 4096) >= 0) return 7;\n"
+                    "  /* 2) Anon mmap/munmap live write/read round-trip */\n"
+                    "  int64_t ma = vmm_g_mmap_anon(8192);\n"
+                    "  if (ma <= 0) return 8;\n"
+                    "  ((volatile uint64_t *)(uintptr_t)ma)[1023] = 0x123456789abcdef0ULL;\n"
+                    "  if (((volatile uint64_t *)(uintptr_t)ma)[1023] != 0x123456789abcdef0ULL) return 9;\n"
+                    "  if (vmm_g_munmap(ma, 8192) != 0) return 10;\n"
+                    "  /* 3) vmm_g_fmt_cal exact half-up 0.1 ns rounding */\n"
+                    "  char cb[64];\n"
+                    "  int64_t n0 = vmm_g_fmt_cal((uint8_t *)cb, 64, 0);\n"
+                    "  if (n0 != 23 || memcmp(cb, \"UK_HOST syscall_ns=0.0\\n\", 23) != 0) return 11;\n"
+                    "  int64_t n1 = vmm_g_fmt_cal((uint8_t *)cb, 64, 11480000);\n"
+                    "  if (n1 != 24 || memcmp(cb, \"UK_HOST syscall_ns=57.4\\n\", 24) != 0) return 12;\n"
+                    "  int64_t n2 = vmm_g_fmt_cal((uint8_t *)cb, 64, 11490000);\n"
+                    "  if (n2 != 24 || memcmp(cb, \"UK_HOST syscall_ns=57.5\\n\", 24) != 0) return 13;\n"
+                    "  int64_t n3 = vmm_g_fmt_cal((uint8_t *)cb, 64, -50);\n"
+                    "  if (n3 != 23 || memcmp(cb, \"UK_HOST syscall_ns=0.0\\n\", 23) != 0) return 14;\n"
+                    "  /* 4) CLI parse round-trip + invalid/overlong --tap rejection */\n"
+                    "  char longtap[130]; memset(longtap, 'a', 129); longtap[129] = 0;\n"
+                    "  if (vmm_g_cli_opt((const uint8_t *)\"--tap\", 5, (const uint8_t *)longtap, 129, (int64_t)(uintptr_t)longtap) >= 0) return 15;\n"
+                    "  if (vmm_g_cli_opt((const uint8_t *)\"--kernel\", 8, (const uint8_t *)\"/nonexistent\", 12, 0) >= 0) return 16;\n"
+                    "  if (vmm_g_init(IO0) != 0) return 17;\n"
+                    "  const char *kpath = \"/nonexistent_w7h_kern\";\n"
+                    "  if (vmm_g_cli_opt((const uint8_t *)\"--kernel\", 8, (const uint8_t *)kpath, (int64_t)strlen(kpath), (int64_t)(uintptr_t)kpath) != 0) return 18;\n"
+                    "  if (vmm_g_cli_opt((const uint8_t *)\"--tap\", 5, (const uint8_t *)\"tap0\", 4, (int64_t)(uintptr_t)\"tap0\") != 0) return 19;\n"
+                    "  if (vmm_g_cli_opt((const uint8_t *)\"--cpus\", 6, (const uint8_t *)\"2\", 1, (int64_t)(uintptr_t)\"2\") != 0) return 20;\n"
+                    "  if (vmm_g_cli_opt((const uint8_t *)\"--queues\", 8, (const uint8_t *)\"2\", 1, (int64_t)(uintptr_t)\"2\") != 0) return 21;\n"
+                    "  if (vmm_g_cli_opt((const uint8_t *)\"--ip\", 4, (const uint8_t *)\"10.0.0.22\", 9, (int64_t)(uintptr_t)\"10.0.0.22\") != 0) return 33;\n"
+                    "  if (vmm_g_cli_opt((const uint8_t *)\"--mode\", 6, (const uint8_t *)\"poll\", 4, (int64_t)(uintptr_t)\"poll\") != 0) return 34;\n"
+                    "  if (vmm_g_cli_finish(IO0) != 0) return 22;\n"
+                    "  if (vmm_g_info(0) != 2 || vmm_g_info(1) != 2) return 23;\n"
+                    "  /* 5) Error paths: elf_open bad path returns encoded open error (id=1), restore_link no-op, plan_err -1 */\n"
+                    "  uint8_t hdr[4096];\n"
+                    "  int64_t er = vmm_g_elf_open(IO0, io1, (int64_t)sizeof(io1), (int64_t)(uintptr_t)io1, hdr, 4096, (int64_t)(uintptr_t)hdr);\n"
+                    "  if (er >= 0 || (((uint64_t)-er) >> 12) != 1) return 24;\n"
+                    "  if (vmm_g_restore_link(IO0) != 0) return 25;\n"
+                    "  /* vmm_g_restore_link must hold link_lock (slot 3 @ 452800) through _exit() to prevent tap_th race */\n"
+                    "  if (*(uint32_t *)(io0 + 452800) == 0) return 39;\n"
+                    "  if (vmm_g_init(IO0) != 0) return 40;\n"
+                    "  if (vmm_g_plan_err_msg(-1, (uint8_t *)cb, 64) != -1 || vmm_g_plan_err_msg(8, (uint8_t *)cb, 64) != -1) return 26;\n"
+                    "  if (vmm_g_request_stop() != 0 || vmm_g_mem_ready_broadcast(IO0) != 0) return 27;\n"
+                    "  /* 5b) Signal mask control + error decoding (incl. plan -ENOENT, uninit err_op=-1, short buffer truncation) */\n"
+                    "  if (vmm_g_sigctl(IO0, 99) >= 0 || vmm_g_sigctl(IO0, 0) != 0 || vmm_g_sigctl(IO0, 1) != 0 || vmm_g_sigctl(IO0, 10) != 0) return 35;\n"
+                    "  if (vmm_g_err_decode(-2, -1, (uint8_t *)cb, 64) != -1) return 36;\n"
+                    "  if (vmm_g_err_decode(-((1LL << 12) | 2), -1, (uint8_t *)cb, 64) != 2 || strcmp(cb, \"open kernel\") != 0) return 37;\n"
+                    "  if (vmm_g_err_decode(-22, 0, (uint8_t *)cb, 64) != 22 || strcmp(cb, \"vmm_plan failed\") != 0) return 38;\n"
+                    "  if (vmm_g_err_decode(-2, 0, (uint8_t *)cb, 64) != 2 || strcmp(cb, \"vmm_plan failed\") != 0) return 41;\n"
+                    "  char tiny[8];\n"
+                    "  if (vmm_g_err_decode(-22, 99, (uint8_t *)tiny, 8) != 22 || strcmp(tiny, \"vmm_pla\") != 0) return 42;\n"
+                    "  if (vmm_g_err_decode(-22, 0, (uint8_t *)tiny, 1) != -1) return 43;\n"
+                    "  /* 6) 4-thread futex mutex + 300-round reusable 2-phase futex barrier stress test */\n"
+                    "  if (vmm_g_init(IO0) != 0) return 28;\n"
+                    "  pthread_t th[4];\n"
+                    "  for (int i = 0; i < 4; i++) if (pthread_create(&th[i], NULL, mt_worker, (void *)(intptr_t)i) != 0) return 29;\n"
+                    "  for (int i = 0; i < 4; i++) if (pthread_join(th[i], NULL) != 0) return 30;\n"
+                    "  if (g_cnt != 80000 || g_bar_bad != 0) return 31;\n"
+                    "  /* 7) Atomic claim_exit first call succeeds */\n"
+                    "  if (vmm_g_claim_exit() != 0) return 32;\n"
+                    "  return 0;\n"
+                    "}\n")))
+         (cc (sh/exec-timeout 60 nil (list "gcc" "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread"
+                                           "-I" work cfile (cat work "/uk_vmm_leaves.o") "-o" bin) nil))
+         (rr (if (= (at cc 0) 0) (sh/exec-timeout 60 nil (list bin) nil) (list 1 "" "cc failed"))))
+    (check "w7h/vmm-stateful-and-futex-unit"
+           (and (= (at cc 0) 0) (= (at rr 0) 0))
+           (cat "cc=" (str (at cc 0)) " run=" (str (at rr 0)) " " (at cc 2) (at rr 2)))))
 
 ;; Wave 7E: Host-linked unit tests of uk_vmm_sys.aln (--allow-syscall) routines: clock_gettime, getrandom,
 ;; pread/write/check_eof_close/close_fds, err_msg table, /proc reader, ioctl/mincore/sched_yield,
@@ -3610,6 +3797,56 @@
          (spsc-ok "w6/spsc-3v1q-halt-w4-latency" ls "3v1qh" 3 1 "lin3h" 30 1000)
          (check "w6/spsc-suite-rc" (= (at r 1) 0) (cat "rc=" (str (at r 1)) " " (at r 3))))))
 
+;; Wave 7H live KVM regression gate:
+;; (1) TAP restore_link on failed multi-queue boot: UP 2-queue TAP is taken DOWN by tap_th before a 22-byte flat
+;;     guest triggers 32-bit OUT to K-EVPORT (0xea) with K-EV-FATAL (0x200 -> rc=3, "guest fatal event 0x200")
+;;     after a ~30 ms pause loop; atexit(restore_link) MUST restore tap0 back to UP.
+;; (2) >16 KiB ELF tail mmap fallback (work/w7e_bigtail.elf) + clean multi-vCPU SIGINT exit 0 + per-vCPU UK_STATS.
+(def- w7h-live-script () -> str
+  (cat "set -u; ip link set lo up && ip tuntap add dev tap0 mode tap multi_queue vnet_hdr && "
+       "ip addr add 10.0.0.1/24 dev tap0 && ip link set tap0 up || exit 9; "
+       "VMM=$1; BIGELF=$2; PFX=$3; "
+       "printf '\\xb9\\x40\\x42\\x0f\\x00\\xf3\\x90\\xff\\xc9\\x75\\xfa\\x66\\xba\\xea\\x00\\xb8\\x00\\x02\\x00\\x00\\xef\\xf4' > \"$PFX.flat\"; "
+       "timeout 15 \"$VMM\" --kernel \"$PFX.flat\" --entry-off 0 --cpus 2 --queues 2 --tap tap0 "
+       "  --ip 10.0.0.22 --port 18080 --mode poll > \"$PFX.fail\" 2>&1; FRC=$?; "
+       "FEV=0; grep -q 'guest fatal event 0x200' \"$PFX.fail\" && FEV=1; "
+       "FUP=0; ip -o link show tap0 | grep -qE '<([^>]*,)?UP(,|>)' && FUP=1; "
+       "echo \"W7H_RESTORE rc=$FRC fev=$FEV up=$FUP\"; "
+       "\"$VMM\" --kernel \"$BIGELF\" --cpus 2 --queues 2 --tap tap0 --ip 10.0.0.22 --port 18080 "
+       "  --mode poll --app-mode http > \"$PFX.big\" 2>&1 & VP=$!; i=0; "
+       "while [ $(grep -o 'UK_READY vcpu=[0-9]*' \"$PFX.big\" 2>/dev/null | sort -u | wc -l) -lt 2 ]; do "
+       "  i=$((i+1)); [ $i -gt 400 ] && { kill -9 $VP 2>/dev/null; echo W7H_BIG_TIMEOUT; exit 8; }; sleep 0.025; done; "
+       "BUP1=0; ip -o link show tap0 | grep -qE '<([^>]*,)?UP(,|>)' && BUP1=1; "
+       "kill -INT $VP; wait $VP; BRC=$?; "
+       "BUP2=0; ip -o link show tap0 | grep -qE '<([^>]*,)?UP(,|>)' && BUP2=1; "
+       "S0=$(grep -c 'UK_STATS vcpu=0 ' \"$PFX.big\" || true); "
+       "S1=$(grep -c 'UK_STATS vcpu=1 ' \"$PFX.big\" || true); "
+       "echo \"W7H_BIGINT rc=$BRC up1=$BUP1 up2=$BUP2 s0=$S0 s1=$S1\"; exit 0"))
+
+(def- check-w7h-vmm-live ((work str)) -> bool (!fs-ro !exec !io)
+  (let* ((r (sh/exec-timeout 120 nil (list "unshare" "-n" "/bin/sh" "-c" (w7h-live-script) "sh"
+                                           (cat work "/uk_vmm") (cat work "/w7e_bigtail.elf")
+                                           (cat work "/w7h_live")) nil))
+         (out (cat (at r 1) (at r 2)))
+         (ls (s/split-lines out))
+         (rl (filter-s ls "W7H_RESTORE " "up="))
+         (bl (filter-s ls "W7H_BIGINT " "rc="))
+         (frc (if (null rl) -1 (field-int (car rl) "rc")))
+         (fev (if (null rl) 0 (field-int (car rl) "fev")))
+         (fup (if (null rl) 0 (field-int (car rl) "up")))
+         (brc (if (null bl) -1 (field-int (car bl) "rc")))
+         (bu1 (if (null bl) 0 (field-int (car bl) "up1")))
+         (bu2 (if (null bl) 0 (field-int (car bl) "up2")))
+         (s0 (if (null bl) 0 (field-int (car bl) "s0")))
+         (s1 (if (null bl) 0 (field-int (car bl) "s1"))))
+    (and (check "w7h/tap-restore-link-on-failed-boot"
+                (and (not (null rl)) (= frc 3) (= fev 1) (= fup 1))
+                (cat "rc=" (str frc) " fev=" (str fev) " up=" (str fup) " " out))
+         (check "w7h/bigtail-elf-mmap-and-sigint-stats"
+                (and (= (at r 0) 0) (= brc 0) (= bu1 1) (= bu2 1) (= s0 1) (= s1 1))
+                (cat "brc=" (str brc) " up1=" (str bu1) " up2=" (str bu2)
+                     " s0=" (str s0) " s1=" (str s1) " " out)))))
+
 ;; Build everything, run static & unit gates, then run all 10 isolated KVM suites in parallel.
 ;; Hex `--cpu-mask` the bench script's pure-Alien converter prints for CPU list cl: (rc stdout stderr).
 (def- mask-of ((cl str)) -> any (!fs-ro !exec)
@@ -3742,7 +3979,8 @@
            (and (suites-ok (list (nth 0 rs) (nth 1 rs) (nth 2 rs) (nth 3 rs) (nth 4 rs)) specs)
                 (check-w3-live (nth 5 rs) (nth 6 rs) (nth 7 rs))
                 (check-w4-burst (nth 8 rs))
-                (check-w6-spsc (nth 9 rs)))))))
+                (check-w6-spsc (nth 9 rs))
+                (check-w7h-vmm-live work))))))
 
 ;; Replace the first numeric literal after `key` (starting at `from`) in JSON text `raw` with `val-s`.
 (def- patch-json-num ((raw str) (from i64) (key str) (val-s str)) -> str
