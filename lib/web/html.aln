@@ -44,34 +44,17 @@
 
   ;; Deferred auto-escaped table page: the escaped link-text row tails are computed once at mint time, and rows are
   ;; rendered from the pure cell functions only when the document is serialized (see safehtml-push-part!).
-  (struct (TablePage !e)
-    (title str)
-    (base i64)
-    (rows i64)
-    (name-fn (fn (i64) str !e))
-    (url-fn (fn (i64) str !e))
-    (tail-mid str)
-    (tail-last str)
-    (room i64))
+  (struct (TablePage !e) (title str) (base i64) (rows i64) (name-fn (fn (i64) str !e))
+    (url-fn (fn (i64) str !e)) (tail-mid str) (tail-last str) (room i64))
 
   ;; Opaque sealed HTML document minted ONLY by the closed HtmlNode/auto-escaped renderers in this module: either
   ;; finished bytes (page nil) or a deferred table page whose parts are streamed by the serializer, plus private
   ;; composition metadata: deepest element nesting, doctype/html/head/body at any depth, <form> and <a>/<button>
   ;; presence, emitted aw-* JSON script ids (and whether one repeats) and the trusted #aw-live-root container.
   ;; make-safehtml and every accessor are intentionally unexported so no external module can forge HTML bytes.
-  (struct SafeHtml
-    (raw str)
-    (chunks (list str))
-    (nbytes i64)
-    (page (? (TablePage !pure)))
-    (parts i64)
-    (max-depth i64)
-    (has-doc-root bool)
-    (contains-form bool)
-    (contains-interactive bool)
-    (script-ids (list str))
-    (has-dup-script-id bool)
-    (has-live-root bool))
+  (struct SafeHtml (raw str) (chunks (list str)) (nbytes i64) (page (? (TablePage !pure))) (parts i64)
+    (max-depth i64) (has-doc-root bool) (contains-form bool) (contains-interactive bool)
+    (script-ids (list str)) (has-dup-script-id bool) (has-live-root bool))
 
   ;; Materialize a non-deferred SafeHtml's raw bytes (zero-copy when already a single string).
   (def- doc-raw-str ((doc SafeHtml)) -> str
@@ -90,11 +73,7 @@
 
   ;; Opaque materialized stream patch: finished bytes only (zero closures, so ACR send-safe), minted exclusively by
   ;; safehtml-to-fragment from a doc-root-free, live-root-free, duplicate-free SafeHtml of depth <= 128, <= 256 KiB.
-  (struct SafeHtmlFragment
-    (raw str)
-    (max-depth i64)
-    (contains-form bool)
-    (contains-interactive bool)
+  (struct SafeHtmlFragment (raw str) (max-depth i64) (contains-form bool) (contains-interactive bool)
     (script-ids (list str)))
 
   ;; ---------------------------------------------------------------------------
@@ -102,24 +81,15 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Typed HTML attribute variants enforcing strict context classification at serialization time.
-  (data HtmlAttr
-    (AAttr (name sym) (val str))
-    (AUrl  (name sym) (url str))
-    (AData (suffix str) (val str))
-    (AAria (suffix str) (val str))
-    (ABool (name sym) (on bool)))
+  (data HtmlAttr (AAttr (name sym) (val str)) (AUrl (name sym) (url str)) (AData (suffix str) (val str))
+    (AAria (suffix str) (val str)) (ABool (name sym) (on bool)))
 
   ;; Closed immutable HTML AST: no unescaped raw-HTML constructor exists in this module.
-  (data HtmlNode
-    (HText (text str))
-    (HElem (tag sym) (attrs (list HtmlAttr)) (kids (list HtmlNode)))
-    (HFrag (kids (list HtmlNode)))
-    (HJsonScript (id str) (json-str str))
-    (HScriptBootstrap (asset-id sym)))
+  (data HtmlNode (HText (text str)) (HElem (tag sym) (attrs (list HtmlAttr)) (kids (list HtmlNode)))
+    (HFrag (kids (list HtmlNode))) (HJsonScript (id str) (json-str str)) (HScriptBootstrap (asset-id sym)))
 
   ;; Closed operator manifest mapping approved static script asset symbols to local single-slash URLs.
-  (struct ScriptManifest
-    (entries (map sym str)))
+  (struct ScriptManifest (entries (map sym str)))
 
   ;; Convenience node constructors.
   (def h-text ((s str)) -> HtmlNode (HText s))
@@ -485,10 +455,7 @@
 
   ;; One segment of a compiled builder program (see html-sb-run): static markup derived from the allowlist tables,
   ;; an operand to escape as text, or an attribute operation on a tag the program itself opened.
-  (data ProgSeg
-    (SegLit (s str))
-    (SegText (h i64))
-    (SegAttr (op i64) (tag sym) (nm (? sym)) (x i64) (y i64)))
+  (data ProgSeg (SegLit (s str)) (SegText (h i64)) (SegAttr (op i64) (tag sym) (nm (? sym)) (x i64) (y i64)))
 
   ;; Builder program compiled from a sealed start outside RCDATA, valid only for runs that never close an element
   ;; they did not open: its segments, the tags it leaves open (innermost first), whether it ends pending, its depth
@@ -496,42 +463,25 @@
   ;; interactive counts it adds, its largest operand index, and whether its first operation is an attribute. state
   ;; is 0 for a program seen once (compiled on its next run), 1 for a compiled plan and 2 for one that never caches;
   ;; lit-bytes is the total size of its static segments.
-  (struct ProgPlan
-    (prog str) (state i64) (lit-bytes i64) (segs (list ProgSeg)) (opened (list sym)) (pend bool) (dd i64) (maxrel i64) (dres i64)
-    (root bool) (form bool) (inter bool) (dform i64) (dinter i64) (maxh i64) (attr-first bool))
+  (struct ProgPlan (prog str) (state i64) (lit-bytes i64) (segs (list ProgSeg)) (opened (list sym)) (pend bool)
+    (dd i64) (maxrel i64) (dres i64) (root bool) (form bool) (inter bool) (dform i64) (dinter i64) (maxh i64)
+    (attr-first bool))
 
   ;; Builder metadata that changes only rarely (kept out of the per-operation builder record): byte cap, sticky
   ;; byte-cap overflow flag, deepest nesting reached, doc root and live root flags, open <form> and <a>/<button>
   ;; counts on the stack, sticky contains-form/contains-interactive flags, emitted aw-* script ids (newest first) and
   ;; the document's compiled builder programs (most recent first, at most 16).
-  (struct ShbMeta
-    (max-bytes i64)
-    (overflowed bool)
-    (max-depth i64)
-    (has-doc-root bool)
-    (form-depth i64)
-    (interactive-depth i64)
-    (contains-form bool)
-    (contains-interactive bool)
-    (script-ids (list str))
-    (has-live-root bool)
-    (plans (list ProgPlan)))
+  (struct ShbMeta (max-bytes i64) (overflowed bool) (max-depth i64) (has-doc-root bool) (form-depth i64)
+    (interactive-depth i64) (contains-form bool) (contains-interactive bool) (script-ids (list str))
+    (has-live-root bool) (plans (list ProgPlan)))
 
   ;; Opaque streaming builder: reversed list of already-escaped chunks, open-element stack (innermost first), whether
   ;; the innermost start tag still accepts attributes, nesting depth, the depth of a dropped (disallowed) subtree, a
   ;; suppressed void tag awaiting its seal, emitted bytes, bytes reserved for the pending ">" plus every open non-void
   ;; element's close tag, and the ShbMeta metadata.
   ;; Its constructor is unexported, so every chunk comes from this module's escapers and validated markup.
-  (struct SafeHtmlBuilder
-    (chunks (list str))
-    (stack (list sym))
-    (pending bool)
-    (depth i64)
-    (drop i64)
-    (ignored-void bool)
-    (total-bytes i64)
-    (reserved-close-bytes i64)
-    (meta ShbMeta))
+  (struct SafeHtmlBuilder (chunks (list str)) (stack (list sym)) (pending bool) (depth i64) (drop i64)
+    (ignored-void bool) (total-bytes i64) (reserved-close-bytes i64) (meta ShbMeta))
 
   ;; Fresh empty builder whose byte cap is max-bytes clamped to 0..HTML-MAX-BUILDER-BYTES (small caps exercise the
   ;; exact-cap behavior deterministically without 16 MiB documents).

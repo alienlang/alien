@@ -5,6 +5,7 @@
 
 (module web.ratelimit_core
   (import result :as res)
+  (import macros :only (let-result))
   (import web.types :as wt)
   (import cidr :as cidr)
   (import crypto :as crypto)
@@ -76,105 +77,51 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Rate-limit policy defining rate, burst, default request cost, and per-policy resident cap.
-  (struct RatePolicy
-    (id str)
-    (limit i64)
-    (period-ms i64)
-    (burst i64)
-    (cost i64)
-    (max-keys i64))
+  (struct RatePolicy (id str) (limit i64) (period-ms i64) (burst i64) (cost i64) (max-keys i64))
 
   ;; Table-wide partitioning, per-tenant cap, idle eviction scan bound, and keyed overflow settings.
-  (struct RateTableCfg
-    (principal-pct i64)
-    (max-keys-per-tenant i64)
-    (evict-scan i64)
-    (overflow-buckets i64)
-    (overflow-salt str))
+  (struct RateTableCfg (principal-pct i64) (max-keys-per-tenant i64) (evict-scan i64)
+    (overflow-buckets i64) (overflow-salt str))
 
   ;; Validated exact-integer GCRA parameters (opaque: constructor is private to this module).
-  (struct GcraParams
-    (t-ns i64)
-    (burst i64)
-    (tau-ns i64)
-    (default-cost i64))
+  (struct GcraParams (t-ns i64) (burst i64) (tau-ns i64) (default-cost i64))
 
   ;; Validated policy record pairing policy metadata with its derived GcraParams.
-  (struct ValidPolicy
-    (idx i64)
-    (policy RatePolicy)
-    (params GcraParams))
+  (struct ValidPolicy (idx i64) (policy RatePolicy) (params GcraParams))
 
   ;; Validated immutable set of rate policies and table configuration (opaque).
-  (struct RatePolicySet
-    (policies (list ValidPolicy))
-    (by-id (map str ValidPolicy))
-    (tcfg RateTableCfg))
+  (struct RatePolicySet (policies (list ValidPolicy)) (by-id (map str ValidPolicy)) (tcfg RateTableCfg))
 
   ;; Opaque validated reference to a policy id present in a RatePolicySet.
-  (struct RatePolicyId
-    (id str)
-    (idx i64))
+  (struct RatePolicyId (id str) (idx i64))
 
   ;; Outcome of one exact-integer GCRA evaluation.
-  (struct GcraDecision
-    (allowed bool)
-    (new-tat i64)
-    (limit i64)
-    (remaining i64)
-    (reset-s i64)
-    (retry-after-s i64))
+  (struct GcraDecision (allowed bool) (new-tat i64) (limit i64) (remaining i64) (reset-s i64) (retry-after-s i64))
 
   ;; Wrapper distinguishing a decided GCRA check from an out-of-domain input refusal.
-  (data GcraOutcome
-    (GcraDecided (d GcraDecision))
-    (GcraInvalid (why str)))
+  (data GcraOutcome (GcraDecided (d GcraDecision)) (GcraInvalid (why str)))
 
   ;; Untrusted request identity inputs fed to rate-key-derive.
-  (struct RateSubject
-    (tenant str)
-    (principal str)
-    (principal-verified bool)
-    (peer-addr str)
-    (client-ip str)
-    (client-trusted bool))
+  (struct RateSubject (tenant str) (principal str) (principal-verified bool)
+    (peer-addr str) (client-ip str) (client-trusted bool))
 
   ;; Precedence between verified principal identity and network identity.
-  (data RateKeyMode
-    (KeyPrincipalFirst)
-    (KeyNetworkFirst))
+  (data RateKeyMode (KeyPrincipalFirst) (KeyNetworkFirst))
 
   ;; Key derivation mode and IPv4/IPv6 aggregation prefix lengths.
-  (struct RateKeyCfg
-    (mode RateKeyMode)
-    (v4-prefix i64)
-    (v6-prefix i64))
+  (struct RateKeyCfg (mode RateKeyMode) (v4-prefix i64) (v6-prefix i64))
 
   ;; Validated key derivation plan (opaque: constructor is private).
-  (struct RateKeyPlan
-    (mode RateKeyMode)
-    (v4-prefix i64)
-    (v6-prefix i64))
+  (struct RateKeyPlan (mode RateKeyMode) (v4-prefix i64) (v6-prefix i64))
 
   ;; Typed failure causes for RateKey construction, derivation, and policy lookup.
-  (data RateErr
-    (RateErrTenant)
-    (RateErrPolicyId)
-    (RateErrId)
-    (RateErrUnknownPolicy))
+  (data RateErr (RateErrTenant) (RateErrPolicyId) (RateErrId) (RateErrUnknownPolicy))
 
   ;; Partition class of a validated rate-limit key.
-  (data RateKeyClass
-    (KeyPrincipal)
-    (KeyNetwork)
-    (KeyAnonymous))
+  (data RateKeyClass (KeyPrincipal) (KeyNetwork) (KeyAnonymous))
 
   ;; Canonical validated rate-limit key (opaque: only built via rate-key-make or rate-key-derive).
-  (struct RateKey
-    (cls RateKeyClass)
-    (tenant str)
-    (id str)
-    (policy-id str))
+  (struct RateKey (cls RateKeyClass) (tenant str) (id str) (policy-id str))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Validation Helpers & Exact-Integer GCRA
@@ -417,28 +364,21 @@
         ((and (fx= n 66) (string-eq-at id 0 "h:") (lower-hex-loop id 2 66)) t)
         (t nil))))
 
+  ;; True iff rest is a strictly formatted CIDR of bit-width w (32 or 128) with prefix in 1..w.
+  (def- valid-cidr-family-p ((rest str) (w i64)) -> bool
+    (match (cidr/cidr-parse-strict rest)
+      ((res/Err _) nil)
+      ((res/Ok c)
+       (and (fx= (cidr/ipaddr-width (cidr/cidr-network c)) w)
+            (fx>= (cidr/cidr-prefix c) 1) (fx<= (cidr/cidr-prefix c) w)
+            (equal rest (cidr/cidr-format c))))))
+
   ;; True iff id is canonical for KeyNetwork ("n4:<masked v4>/<1..32>" or "n6:<masked v6>/<1..128>").
   (def- valid-network-id-p ((id str)) -> bool
     (let ((n (len id)))
       (cond
-        ((and (fx>= n 4) (string-eq-at id 0 "n4:"))
-         (let ((rest (sub id 3 n)))
-           (match (cidr/cidr-parse-strict rest)
-             ((res/Err _) nil)
-             ((res/Ok c)
-              (and (fx= (cidr/ipaddr-width (cidr/cidr-network c)) 32)
-                   (fx>= (cidr/cidr-prefix c) 1)
-                   (fx<= (cidr/cidr-prefix c) 32)
-                   (equal rest (cidr/cidr-format c)))))))
-        ((and (fx>= n 4) (string-eq-at id 0 "n6:"))
-         (let ((rest (sub id 3 n)))
-           (match (cidr/cidr-parse-strict rest)
-             ((res/Err _) nil)
-             ((res/Ok c)
-              (and (fx= (cidr/ipaddr-width (cidr/cidr-network c)) 128)
-                   (fx>= (cidr/cidr-prefix c) 1)
-                   (fx<= (cidr/cidr-prefix c) 128)
-                   (equal rest (cidr/cidr-format c)))))))
+        ((and (fx>= n 4) (string-eq-at id 0 "n4:")) (valid-cidr-family-p (sub id 3 n) 32))
+        ((and (fx>= n 4) (string-eq-at id 0 "n6:")) (valid-cidr-family-p (sub id 3 n) 128))
         (t nil))))
 
   ;; Construct a validated canonical RateKey, rejecting oversized tenants, bad policy ids, or non-canonical ids.
@@ -528,61 +468,30 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Resident entry in a policy partition table.
-  (struct RateEntry
-    (tat i64)
-    (tenant str)
-    (pol-idx i64))
+  (struct RateEntry (tat i64) (tenant str) (pol-idx i64))
 
   ;; Amortized O(1) two-list banker's FIFO queue of encoded keys for idle eviction scans.
-  (struct KeyQueue
-    (front (list str))
-    (back (list str))
-    (size i64))
+  (struct KeyQueue (front (list str)) (back (list str)) (size i64))
 
   ;; One partition (principal or network+anonymous) within a single policy table.
-  (struct PartState
-    (cap i64)
-    (entries (map str RateEntry))
-    (fifo KeyQueue)
-    (size i64)
-    (tenant-counts (map str i64))
-    (overflow (pvec i64)))
+  (struct PartState (cap i64) (entries (map str RateEntry)) (fifo KeyQueue)
+    (size i64) (tenant-counts (map str i64)) (overflow (pvec i64)))
 
   ;; Per-policy isolated state with separate principal and network partitions.
-  (struct PolicyState
-    (pol-idx i64)
-    (params GcraParams)
-    (p-part PartState)
-    (n-part PartState)
-    (tenant-cap i64))
+  (struct PolicyState (pol-idx i64) (params GcraParams) (p-part PartState) (n-part PartState) (tenant-cap i64))
 
   ;; Aggregate counters across a RateTable instance.
-  (struct RateTableStats
-    (resident i64)
-    (allowed i64)
-    (denied i64)
-    (overflowed i64)
-    (evicted i64))
+  (struct RateTableStats (resident i64) (allowed i64) (denied i64) (overflowed i64) (evicted i64))
 
   ;; Outcome of rate-table-check.
-  (data RateCheckRes
-    (RateDecided (d GcraDecision) (overflowed bool))
-    (RateInvalid (why str)))
+  (data RateCheckRes (RateDecided (d GcraDecision) (overflowed bool)) (RateInvalid (why str)))
 
   ;; Per-shard rate-limit table holding isolated per-policy states and a monotone clock high-water mark.
-  (struct RateTable
-    (tcfg RateTableCfg)
-    (policies (map str PolicyState))
-    (hw-now i64)
-    (resident i64)
-    (allowed i64)
-    (denied i64)
-    (overflowed i64)
-    (evicted i64))
+  (struct RateTable (tcfg RateTableCfg) (policies (map str PolicyState)) (hw-now i64)
+    (resident i64) (allowed i64) (denied i64) (overflowed i64) (evicted i64))
 
   ;; Construct an empty KeyQueue.
-  (def- kq-empty () -> KeyQueue
-    (make-keyqueue nil nil 0))
+  (def- kq-empty () -> KeyQueue (make-keyqueue nil nil 0))
 
   ;; Enqueue k at the rear of q.
   (def- kq-push ((q KeyQueue) (k str)) -> KeyQueue
@@ -590,14 +499,10 @@
 
   ;; Dequeue the front key of q, returning nil when empty.
   (def- kq-pop ((q KeyQueue)) -> (? (pair str KeyQueue))
-    (let ((fr (keyqueue-front q))
-          (bk (keyqueue-back q))
-          (sz (keyqueue-size q)))
+    (let ((fr (keyqueue-front q)) (bk (keyqueue-back q)) (sz (keyqueue-size q)))
       (cond
         ((not (null fr)) (cons (car fr) (make-keyqueue (cdr fr) bk (fx- sz 1))))
-        ((not (null bk))
-         (let ((rev (reverse bk)))
-           (cons (car rev) (make-keyqueue (cdr rev) nil (fx- sz 1)))))
+        ((not (null bk)) (let ((rev (reverse bk))) (cons (car rev) (make-keyqueue (cdr rev) nil (fx- sz 1)))))
         (t nil))))
 
   ;; Build a zero-initialized overflow bucket persistent vector of length n.
@@ -612,34 +517,24 @@
   (def- split-part-caps ((m i64) (pct i64)) -> (pair i64 i64)
     (if (fx< m 2)
       (if (fx>= pct 50) (cons m 0) (cons 0 m))
-      (let* ((raw (fx/ (fx* m pct) 100))
-             (p0 (if (fx< raw 1) 1 raw))
-             (p (if (fx> p0 (fx- m 1)) (fx- m 1) p0)))
+      (let* ((raw (fx/ (fx* m pct) 100)) (p0 (if (fx< raw 1) 1 raw)) (p (if (fx> p0 (fx- m 1)) (fx- m 1) p0)))
         (cons p (fx- m p)))))
 
   ;; Populate per-policy states map for shards (requiring max-keys >= 2*shards when enforce-min is t).
   (def- build-pol-states ((vps (list ValidPolicy)) (tcfg RateTableCfg) (shards i64) (enforce-min bool)
                           (acc (map str PolicyState))) -> (res/Result (map str PolicyState) str)
-    (if (null vps)
-      (res/Ok acc)
-      (let* ((vp (car vps))
-             (pol (validpolicy-policy vp))
-             (mk (ratepolicy-max-keys pol))
-             (pid (ratepolicy-id pol))
-             (t-cap (fx/ (ratetablecfg-max-keys-per-tenant tcfg) shards)))
+    (if (null vps) (res/Ok acc)
+      (let* ((vp (car vps)) (pol (validpolicy-policy vp)) (mk (ratepolicy-max-keys pol))
+             (pid (ratepolicy-id pol)) (t-cap (fx/ (ratetablecfg-max-keys-per-tenant tcfg) shards)))
         (cond
           ((and enforce-min (fx< mk (fx* 2 shards)))
            (res/Err (cat "ratelimit_core: policy " pid " max-keys must be >= 2 * shards")))
-          ((and enforce-min (fx< t-cap 1))
-           (res/Err "ratelimit_core: max-keys-per-tenant must be >= shards"))
+          ((and enforce-min (fx< t-cap 1)) (res/Err "ratelimit_core: max-keys-per-tenant must be >= shards"))
           (t
-           (let* ((m (fx/ mk shards))
-                  (caps (split-part-caps m (ratetablecfg-principal-pct tcfg)))
+           (let* ((caps (split-part-caps (fx/ mk shards) (ratetablecfg-principal-pct tcfg)))
                   (ob (ratetablecfg-overflow-buckets tcfg))
                   (ps (make-policystate (validpolicy-idx vp) (validpolicy-params vp)
-                                        (make-empty-part (car caps) ob)
-                                        (make-empty-part (cdr caps) ob)
-                                        (if (fx< t-cap 1) 1 t-cap))))
+                        (make-empty-part (car caps) ob) (make-empty-part (cdr caps) ob) (if (fx< t-cap 1) 1 t-cap))))
              (build-pol-states (cdr vps) tcfg shards enforce-min (put acc pid ps))))))))
 
   ;; Construct a single-shard RateTable from a validated RatePolicySet.
@@ -653,83 +548,60 @@
   (def rate-table-new-sharded ((ps RatePolicySet) (shards i64)) -> (res/Result RateTable str)
     (let ((tcfg (ratepolicyset-tcfg ps)))
       (cond
-        ((or (fx< shards 1) (fx> shards 16))
-         (res/Err "ratelimit_core: shards must be in 1..16"))
-        ((fx< (ratetablecfg-max-keys-per-tenant tcfg) shards)
-         (res/Err "ratelimit_core: max-keys-per-tenant must be >= shards"))
-        (t
-         (match (build-pol-states (ratepolicyset-policies ps) tcfg shards t (map))
-           ((res/Err e) (res/Err e))
-           ((res/Ok pm) (res/Ok (make-ratetable tcfg pm 0 0 0 0 0 0))))))))
+        ((or (fx< shards 1) (fx> shards 16)) (res/Err "ratelimit_core: shards must be in 1..16"))
+        ((fx< (ratetablecfg-max-keys-per-tenant tcfg) shards) (res/Err "ratelimit_core: max-keys-per-tenant must be >= shards"))
+        (t (let-result ((pm (build-pol-states (ratepolicyset-policies ps) tcfg shards t (map))))
+             (res/Ok (make-ratetable tcfg pm 0 0 0 0 0 0)))))))
 
   ;; True iff partition ps has capacity and (for principal keys with non-empty tenant) tenant is below cap.
   (def- can-store-p ((ps PartState) (is-p bool) (ten str) (t-cap i64)) -> bool
     (and (fx< (partstate-size ps) (partstate-cap ps))
-         (or (not is-p)
-             (equal ten "")
-             (fx< (get-or (partstate-tenant-counts ps) ten 0) t-cap))))
+         (or (not is-p) (equal ten "") (fx< (get-or (partstate-tenant-counts ps) ten 0) t-cap))))
 
   ;; Decrement non-empty tenant count in tc map, deleting the key when count reaches zero.
   (def- dec-tenant-count ((tc (map str i64)) (ten str)) -> (map str i64)
-    (if (equal ten "")
-      tc
-      (let ((c (fx- (get-or tc ten 0) 1)))
-        (if (fx<= c 0) (del tc ten) (put tc ten c)))))
+    (if (equal ten "") tc (let ((c (fx- (get-or tc ten 0) 1))) (if (fx<= c 0) (del tc ten) (put tc ten c)))))
 
   ;; Examine up to rem FIFO entries in ps, evicting idle ones (tat <= now) and rotating live ones to the rear.
   (def- reclaim-part-loop ((ps PartState) (is-p bool) (ten str) (t-cap i64) (now i64)
                            (rem i64) (evicted i64)) -> (pair PartState i64)
-    (if (or (fx<= rem 0) (can-store-p ps is-p ten t-cap))
-      (cons ps evicted)
+    (if (or (fx<= rem 0) (can-store-p ps is-p ten t-cap)) (cons ps evicted)
       (let ((popped (kq-pop (partstate-fifo ps))))
-        (if (null popped)
-          (cons ps evicted)
-          (let* ((ck (car popped))
-                 (fq1 (cdr popped))
-                 (ce (get (partstate-entries ps) ck)))
+        (if (null popped) (cons ps evicted)
+          (let* ((ck (car popped)) (fq1 (cdr popped)) (ce (get (partstate-entries ps) ck)))
             (cond
               ((null ce)
-               (reclaim-part-loop (make-partstate (partstate-cap ps) (partstate-entries ps) fq1
-                                                  (partstate-size ps) (partstate-tenant-counts ps)
-                                                  (partstate-overflow ps))
-                                  is-p ten t-cap now (fx- rem 1) evicted))
+               (reclaim-part-loop (make-partstate (partstate-cap ps) (partstate-entries ps) fq1 (partstate-size ps)
+                                    (partstate-tenant-counts ps) (partstate-overflow ps))
+                 is-p ten t-cap now (fx- rem 1) evicted))
               ((fx<= (rateentry-tat ce) now)
-               (let* ((es1 (del (partstate-entries ps) ck))
-                      (tc1 (if is-p (dec-tenant-count (partstate-tenant-counts ps) (rateentry-tenant ce))
-                             (partstate-tenant-counts ps)))
-                      (ps1 (make-partstate (partstate-cap ps) es1 fq1 (fx- (partstate-size ps) 1)
-                                           tc1 (partstate-overflow ps))))
-                 (reclaim-part-loop ps1 is-p ten t-cap now (fx- rem 1) (fx+ evicted 1))))
+               (let ((tc1 (if is-p (dec-tenant-count (partstate-tenant-counts ps) (rateentry-tenant ce))
+                            (partstate-tenant-counts ps))))
+                 (reclaim-part-loop (make-partstate (partstate-cap ps) (del (partstate-entries ps) ck) fq1
+                                      (fx- (partstate-size ps) 1) tc1 (partstate-overflow ps))
+                   is-p ten t-cap now (fx- rem 1) (fx+ evicted 1))))
               (t
-               (let ((ps1 (make-partstate (partstate-cap ps) (partstate-entries ps) (kq-push fq1 ck)
-                                          (partstate-size ps) (partstate-tenant-counts ps)
-                                          (partstate-overflow ps))))
-                 (reclaim-part-loop ps1 is-p ten t-cap now (fx- rem 1) evicted)))))))))
+               (reclaim-part-loop (make-partstate (partstate-cap ps) (partstate-entries ps) (kq-push fq1 ck)
+                                    (partstate-size ps) (partstate-tenant-counts ps) (partstate-overflow ps))
+                 is-p ten t-cap now (fx- rem 1) evicted))))))))
 
   ;; Insert a new resident entry into ps, updating FIFO and non-empty principal tenant count.
   (def- store-resident ((ps PartState) (is-p bool) (ekey str) (ten str) (pol-idx i64) (new-tat i64)) -> PartState
-    (let* ((es1 (put (partstate-entries ps) ekey (make-rateentry new-tat ten pol-idx)))
-           (fq1 (kq-push (partstate-fifo ps) ekey))
-           (tc1 (if (and is-p (not (equal ten "")))
-                  (put (partstate-tenant-counts ps) ten (fx+ (get-or (partstate-tenant-counts ps) ten 0) 1))
-                  (partstate-tenant-counts ps))))
-      (make-partstate (partstate-cap ps) es1 fq1 (fx+ (partstate-size ps) 1) tc1 (partstate-overflow ps))))
+    (let ((tc1 (if (and is-p (not (equal ten "")))
+                 (put (partstate-tenant-counts ps) ten (fx+ (get-or (partstate-tenant-counts ps) ten 0) 1))
+                 (partstate-tenant-counts ps))))
+      (make-partstate (partstate-cap ps) (put (partstate-entries ps) ekey (make-rateentry new-tat ten pol-idx))
+        (kq-push (partstate-fifo ps) ekey) (fx+ (partstate-size ps) 1) tc1 (partstate-overflow ps))))
 
   ;; Replace the updated partition inside pol and return the updated RateTable.
   (def- update-table ((t0 RateTable) (pid str) (pol PolicyState) (is-p bool) (ps1 PartState)
                       (now i64) (d-res i64) (d-all i64) (d-den i64) (d-ovf i64) (d-ev i64)) -> RateTable
-    (let* ((pol1 (if is-p
-                   (make-policystate (policystate-pol-idx pol) (policystate-params pol) ps1
-                                     (policystate-n-part pol) (policystate-tenant-cap pol))
-                   (make-policystate (policystate-pol-idx pol) (policystate-params pol)
-                                     (policystate-p-part pol) ps1 (policystate-tenant-cap pol))))
-           (pm1 (put (ratetable-policies t0) pid pol1)))
-      (make-ratetable (ratetable-tcfg t0) pm1 now
-                      (fx+ (ratetable-resident t0) d-res)
-                      (fx+ (ratetable-allowed t0) d-all)
-                      (fx+ (ratetable-denied t0) d-den)
-                      (fx+ (ratetable-overflowed t0) d-ovf)
-                      (fx+ (ratetable-evicted t0) d-ev))))
+    (let ((pol1 (make-policystate (policystate-pol-idx pol) (policystate-params pol)
+                  (if is-p ps1 (policystate-p-part pol)) (if is-p (policystate-n-part pol) ps1)
+                  (policystate-tenant-cap pol))))
+      (make-ratetable (ratetable-tcfg t0) (put (ratetable-policies t0) pid pol1) now
+        (fx+ (ratetable-resident t0) d-res) (fx+ (ratetable-allowed t0) d-all) (fx+ (ratetable-denied t0) d-den)
+        (fx+ (ratetable-overflowed t0) d-ovf) (fx+ (ratetable-evicted t0) d-ev))))
 
   ;; Handle a check for a key already resident in ps.
   (def- check-resident ((t0 RateTable) (pid str) (pol PolicyState) (is-p bool) (ps PartState)
@@ -741,11 +613,9 @@
           ((GcraInvalid why) (cons (RateInvalid why) t0))
           ((GcraDecided d)
            (if (gcradecision-allowed d)
-             (let* ((e1 (make-rateentry (gcradecision-new-tat d) (rateentry-tenant entry)
-                                        (rateentry-pol-idx entry)))
-                    (ps1 (make-partstate (partstate-cap ps) (put (partstate-entries ps) ekey e1)
-                                         (partstate-fifo ps) (partstate-size ps)
-                                         (partstate-tenant-counts ps) (partstate-overflow ps))))
+             (let* ((e1 (make-rateentry (gcradecision-new-tat d) (rateentry-tenant entry) (rateentry-pol-idx entry)))
+                    (ps1 (make-partstate (partstate-cap ps) (put (partstate-entries ps) ekey e1) (partstate-fifo ps)
+                           (partstate-size ps) (partstate-tenant-counts ps) (partstate-overflow ps))))
                (cons (RateDecided d nil) (update-table t0 pid pol is-p ps1 now 0 1 0 0 0)))
              (cons (RateDecided d nil) (update-table t0 pid pol is-p ps now 0 0 1 0 0))))))))
 
@@ -753,34 +623,26 @@
   (def- check-absent ((t0 RateTable) (pid str) (pol PolicyState) (is-p bool) (ps PartState)
                       (ekey str) (ten str) (now i64)) -> (pair RateCheckRes RateTable)
     (let* ((tcfg (ratetable-tcfg t0))
-           (bidx (fxmod (rate-hmac-u56 (ratetablecfg-overflow-salt tcfg) ekey)
-                        (ratetablecfg-overflow-buckets tcfg)))
-           (btat (pvec-ref (partstate-overflow ps) bidx))
-           (params (policystate-params pol)))
+           (bidx (fxmod (rate-hmac-u56 (ratetablecfg-overflow-salt tcfg) ekey) (ratetablecfg-overflow-buckets tcfg)))
+           (btat (pvec-ref (partstate-overflow ps) bidx)) (params (policystate-params pol)))
       (match (gcra-decide params btat now (gcraparams-default-cost params))
         ((GcraInvalid why) (cons (RateInvalid why) t0))
         ((GcraDecided d)
          (if (not (gcradecision-allowed d))
            (cons (RateDecided d nil) (update-table t0 pid pol is-p ps now 0 0 1 0 0))
            (let* ((t-cap (policystate-tenant-cap pol))
-                  (rec (if (can-store-p ps is-p ten t-cap)
-                         (cons ps 0)
+                  (rec (if (can-store-p ps is-p ten t-cap) (cons ps 0)
                          (reclaim-part-loop ps is-p ten t-cap now (ratetablecfg-evict-scan tcfg) 0)))
-                  (ps-r (car rec))
-                  (ev (cdr rec))
-                  (nt (gcradecision-new-tat d)))
+                  (ps-r (car rec)) (ev (cdr rec)) (nt (gcradecision-new-tat d)))
              (if (can-store-p ps-r is-p ten t-cap)
-               (let ((ps2 (store-resident ps-r is-p ekey ten (policystate-pol-idx pol) nt)))
-                 (cons (RateDecided d nil)
-                       (update-table t0 pid pol is-p ps2 now (fx- 1 ev) 1 0 0 ev)))
+               (cons (RateDecided d nil)
+                 (update-table t0 pid pol is-p (store-resident ps-r is-p ekey ten (policystate-pol-idx pol) nt)
+                   now (fx- 1 ev) 1 0 0 ev))
                (let* ((cur-b (pvec-ref (partstate-overflow ps-r) bidx))
-                      (next-b (if (fx> nt cur-b) nt cur-b))
-                      (ovf1 (pvec-set (partstate-overflow ps-r) bidx next-b))
-                      (ps2 (make-partstate (partstate-cap ps-r) (partstate-entries ps-r)
-                                           (partstate-fifo ps-r) (partstate-size ps-r)
-                                           (partstate-tenant-counts ps-r) ovf1)))
-                 (cons (RateDecided d t)
-                       (update-table t0 pid pol is-p ps2 now (fx- 0 ev) 1 0 1 ev))))))))))
+                      (ovf1 (pvec-set (partstate-overflow ps-r) bidx (if (fx> nt cur-b) nt cur-b)))
+                      (ps1 (make-partstate (partstate-cap ps-r) (partstate-entries ps-r) (partstate-fifo ps-r)
+                             (partstate-size ps-r) (partstate-tenant-counts ps-r) ovf1)))
+                 (cons (RateDecided d t) (update-table t0 pid pol is-p ps1 now (fx- 0 ev) 1 0 1 ev))))))))))
 
   ;; Evaluate rate-limit key k against table t0 at monotonic clock now-ns.
   ;; Validates clock and policy before mutating hw-now or any table state.

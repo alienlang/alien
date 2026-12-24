@@ -26,6 +26,7 @@
     response-sensitive-p mw-gzip)
 
   (import result :as res)
+  (import macros :only (let-result))
   (import crypto :as crypto)
   (import json :as json)
   (import json_scan :as scan)
@@ -49,13 +50,10 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Explicit CSP profile configuration; allow-wasm-eval defaults to nil to preserve legacy CSP byte-for-byte.
-  (struct CspCfg
-    (allow-wasm-eval bool)
-    (dev-ws-port i64))
+  (struct CspCfg (allow-wasm-eval bool) (dev-ws-port i64))
 
   ;; Construct the default CspCfg (allow-wasm-eval = nil, dev-ws-port = 0).
-  (def default-csp-cfg () -> CspCfg
-    (make-cspcfg nil 0))
+  (def default-csp-cfg () -> CspCfg (make-cspcfg nil 0))
 
   ;; Construct an opt-in Profile A Wasm CspCfg with optional loopback dev WebSocket port (0 disables dev WS).
   (def wasm-csp-cfg ((dev-ws-port i64)) -> CspCfg
@@ -181,26 +179,15 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Validated CORS policy with explicit origin allowlist.
-  (struct CorsCfg
-    (origins (list str))
-    (methods str)
-    (headers str)
-    (credentials bool)
-    (max-age i64))
+  (struct CorsCfg (origins (list str)) (methods str) (headers str) (credentials bool) (max-age i64))
 
   ;; True iff s appears in list xs.
   (def- str-member-p ((s str) (xs (list str))) -> bool
-    (cond
-      ((null xs) nil)
-      ((equal (car xs) s) t)
-      (t (str-member-p s (cdr xs)))))
+    (cond ((null xs) nil) ((equal (car xs) s) t) (t (str-member-p s (cdr xs)))))
 
   ;; True iff every origin in xs is a non-empty valid HTTP header value (anti-CRLF/NUL/CTL).
   (def- origins-valid-p ((xs (list str))) -> bool
-    (cond
-      ((null xs) t)
-      ((or (fx= (len (car xs)) 0) (not (wt/valid-header-val-p (car xs)))) nil)
-      (t (origins-valid-p (cdr xs)))))
+    (cond ((null xs) t) ((or (fx= (len (car xs)) 0) (not (wt/valid-header-val-p (car xs)))) nil) (t (origins-valid-p (cdr xs)))))
 
   ;; Construct a checked CorsCfg, failing closed on wildcard+credentials, negative max-age, or header injection.
   (def cors-cfg-build ((origins (list str)) (methods str) (headers str) (credentials bool) (max-age i64))
@@ -216,18 +203,13 @@
 
   ;; Strip any downstream Access-Control-Allow-* headers so denied origins never inherit CORS permissions.
   (def- strip-cors-hdrs ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
-    (if (null hs)
-      (reverse acc)
+    (if (null hs) (reverse acc)
       (let ((lk (wt/ascii-lower (car (car hs)))))
-        (if (and (fx>= (len lk) 21) (string-eq-at lk 0 "access-control-allow-"))
-          (strip-cors-hdrs (cdr hs) acc)
-          (strip-cors-hdrs (cdr hs) (cons (car hs) acc))))))
+        (strip-cors-hdrs (cdr hs) (if (and (fx>= (len lk) 21) (string-eq-at lk 0 "access-control-allow-")) acc (cons (car hs) acc))))))
 
   ;; Strip downstream CORS headers from resp cleanly.
   (def- resp-strip-cors ((resp wt/WebResp)) -> wt/WebResp
-    (wt/make-webresp (wt/webresp-status resp)
-      (strip-cors-hdrs (wt/webresp-headers resp) nil)
-      (wt/webresp-trailers resp) (wt/webresp-body resp) (wt/webresp-raw-html-unsafe resp)))
+    (wt/webresp-with-headers resp (strip-cors-hdrs (wt/webresp-headers resp) nil)))
 
   ;; Enforce CORS policy; denied origins receive zero Access-Control-Allow-* headers (stripping any downstream ones).
   (def- cors-apply-non-preflight ((r0 wt/WebResp) (allowed bool) (wild bool) (cred bool) (origin-s str)) -> wt/WebResp
@@ -280,18 +262,10 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Pinned signature algorithm (untrusted JWT header alg is ignored against confusion attacks).
-  (data JwtAlgPin
-    (PinHs256)
-    (PinHs512)
-    (PinEd25519))
+  (data JwtAlgPin (PinHs256) (PinHs512) (PinEd25519))
 
   ;; Route-level JWT verification profile requiring exp, iss, and aud checks.
-  (struct JwtProfile
-    (alg JwtAlgPin)
-    (key str)
-    (iss str)
-    (aud str)
-    (max-age i64))
+  (struct JwtProfile (alg JwtAlgPin) (key str) (iss str) (aud str) (max-age i64))
 
   ;; Verify a compact JWT strictly against a pinned JwtProfile, failing closed when now-unix <= 0!
   ;; Skip ASCII JSON whitespace starting at i.
@@ -452,16 +426,8 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Configuration for AEAD-sealed session cookies bound to name, key-id, and host via AAD.
-  (struct CookieCfgCached
-    (name str)
-    (key-id str)
-    (keys (map str str))
-    (host str)
-    (tls bool)
-    (max-age i64)
-    (same-site str)
-    (wire-name str)
-    (seal-keys (map str (pair str str))))
+  (struct CookieCfgCached (name str) (key-id str) (keys (map str str)) (host str) (tls bool)
+    (max-age i64) (same-site str) (wire-name str) (seal-keys (map str (pair str str))))
 
   ;; Public cookie configuration type; its generated constructor is private to keep the key cache consistent.
   (type CookieCfg CookieCfgCached)
@@ -538,119 +504,74 @@
          (res/Err "cookie: max-age does not yield a representable future expiry"))
         ((fx> (len payload) 2000) (res/Err "cookie: payload exceeds 2000 B cap"))
         (t
-         (let* ((exp-u (fx+ now-unix ma))
-                (framed (cat (str exp-u) "|" payload))
+         (let* ((exp-u (fx+ now-unix ma)) (framed (cat (str exp-u) "|" payload))
                 (cname (cookiecfgcached-wire-name cfg)))
-           (match (crypto/chacha20-poly1305-seal (car ka) nonce12 (cdr ka) framed)
-             ((res/Err e) (res/Err e))
-             ((res/Ok ct)
-              (let ((val (cat kid "." (crypto/base64url-nopad-encode (cat nonce12 ct)))))
-                (if (fx> (len val) 3800)
-                  (res/Err "cookie: encoded value exceeds 4096 B browser cap")
-                  (res/Ok (cat cname "=" val "; Path=/; HttpOnly"
-                               (if (cookiecfg-tls cfg) "; Secure" "")
-                               "; SameSite=" ss
-                               "; Max-Age=" (str ma))))))))))))
+           (let-result ((ct (crypto/chacha20-poly1305-seal (car ka) nonce12 (cdr ka) framed)))
+             (let ((val (cat kid "." (crypto/base64url-nopad-encode (cat nonce12 ct)))))
+               (if (fx> (len val) 3800)
+                 (res/Err "cookie: encoded value exceeds 4096 B browser cap")
+                 (res/Ok (cat cname "=" val "; Path=/; HttpOnly" (if (cookiecfg-tls cfg) "; Secure" "")
+                              "; SameSite=" ss "; Max-Age=" (str ma)))))))))))
 
   ;; Open and authenticate a sealed cookie value, returning (exp-unix . payload) on success.
   (def cookie-open-with-exp ((cfg CookieCfg) (val str) (now-unix i64)) -> (res/Result (pair i64 str) str)
-    (if (fx<= now-unix 0)
-      (res/Err "cookie: trusted wall-clock time unavailable (fail-closed)")
+    (if (fx<= now-unix 0) (res/Err "cookie: trusted wall-clock time unavailable (fail-closed)")
       (let ((dot (bytes-find-byte val 0 46)))
         (if (or (fx<= dot 0) (fx>= (fx+ dot 1) (len val)) (fx> (len val) 4096))
           (res/Err "cookie: malformed sealed token")
           (let ((ka (if (fx<= dot 64) (get (cookiecfgcached-seal-keys cfg) (sub val 0 dot)) nil)))
-            (if (null ka)
-              (res/Err "cookie: invalid or unknown key-id")
-              (match (crypto/base64url-nopad-decode (sub val (fx+ dot 1) (len val)))
-                ((res/Err e) (res/Err e))
-                ((res/Ok raw)
-                 (if (fx< (len raw) 28)
-                   (res/Err "cookie: truncated AEAD frame")
-                   ;; Keep native AEAD rather than switch to the portable span API to avoid a copy.
-                   (let ((nonce12 (sub raw 0 12)) (ct (sub raw 12 (len raw))))
-                     (match (crypto/chacha20-poly1305-open (car ka) nonce12 (cdr ka) ct)
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok framed)
-                        (let ((bar (bytes-find-byte framed 0 124)))
-                          (if (fx<= bar 0)
-                            (res/Err "cookie: missing expiry field")
-                            (let ((exp-u (wt/parse-nonneg-i64-strict (sub framed 0 bar))))
-                              (cond
-                                ((null exp-u) (res/Err "cookie: malformed expiry"))
-                                ((fx>= now-unix exp-u) (res/Err "cookie: expired"))
-                                (t (res/Ok (cons exp-u (sub framed (fx+ bar 1) (len framed)))))))))))))))))))))
+            (if (null ka) (res/Err "cookie: invalid or unknown key-id")
+              (let-result ((raw (crypto/base64url-nopad-decode (sub val (fx+ dot 1) (len val)))))
+                (if (fx< (len raw) 28) (res/Err "cookie: truncated AEAD frame")
+                  ;; Keep native AEAD rather than switch to the portable span API to avoid a copy.
+                  (let-result ((framed (crypto/chacha20-poly1305-open (car ka) (sub raw 0 12) (cdr ka) (sub raw 12 (len raw)))))
+                    (let ((bar (bytes-find-byte framed 0 124)))
+                      (if (fx<= bar 0) (res/Err "cookie: missing expiry field")
+                        (let ((exp-u (wt/parse-nonneg-i64-strict (sub framed 0 bar))))
+                          (cond
+                            ((null exp-u) (res/Err "cookie: malformed expiry"))
+                            ((fx>= now-unix exp-u) (res/Err "cookie: expired"))
+                            (t (res/Ok (cons exp-u (sub framed (fx+ bar 1) (len framed))))))))))))))))))
 
   ;; Open and authenticate a sealed cookie value, failing closed when now-unix <= 0 and verifying exp in AEAD plaintext.
   (def cookie-open ((cfg CookieCfg) (val str) (now-unix i64)) -> (res/Result str str)
-    (match (cookie-open-with-exp cfg val now-unix)
-      ((res/Err e) (res/Err e))
-      ((res/Ok pr) (res/Ok (cdr pr)))))
+    (let-result ((pr (cookie-open-with-exp cfg val now-unix))) (res/Ok (cdr pr))))
 
   ;; Scan Cookie header string for name=value pairs separated by ';'.
   (def- cookie-scan ((s str) (pos i64) (n i64) (want str)) -> (? str)
-    (if (fx>= pos n)
-      nil
-      (let* ((semi0 (bytes-find-byte s pos 59))
-             (end (if (fx< semi0 0) n semi0))
-             (eq0 (bytes-find-byte-in s pos end 61)))
-        (if (fx>= eq0 pos)
-          (let* ((k (trim-ows (sub s pos eq0)))
-                 (v (trim-ows (sub s (fx+ eq0 1) end))))
-            (if (equal k want) v (cookie-scan s (fx+ end 1) n want)))
+    (if (fx>= pos n) nil
+      (let* ((semi0 (bytes-find-byte s pos 59)) (end (if (fx< semi0 0) n semi0)) (eq0 (bytes-find-byte-in s pos end 61)))
+        (if (and (fx>= eq0 pos) (equal (wt/trim-ows (sub s pos eq0)) want))
+          (wt/trim-ows (sub s (fx+ eq0 1) end))
           (cookie-scan s (fx+ end 1) n want)))))
-
-  ;; Trim leading and trailing spaces/tabs from a cookie component.
-  (def- trim-ows ((s str)) -> str
-    (let* ((n (len s))
-           (a (trim-l s 0 n))
-           (b (trim-r s n)))
-      (if (fx>= a b) "" (sub s a b))))
-
-  ;; Advance past leading spaces and tabs.
-  (def- trim-l ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (trim-l s (fx+ i 1) n) i))
-
-  ;; Retreat past trailing spaces and tabs.
-  (def- trim-r ((s str) (j i64)) -> i64
-    (if (and (fx> j 0) (or (fx= (byte s (fx- j 1)) 32) (fx= (byte s (fx- j 1)) 9))) (trim-r s (fx- j 1)) j))
 
   ;; Scan across all repeated Cookie headers (handles HTTP/2 split cookie header frames).
   (def- cookie-hdrs-scan ((hs (list str)) (want str)) -> (? str)
-    (if (null hs)
-      nil
-      (let* ((h (car hs))
-             (hit (cookie-scan h 0 (len h) want)))
+    (if (null hs) nil
+      (let* ((h (car hs)) (hit (cookie-scan h 0 (len h) want)))
         (if (not (null hit)) hit (cookie-hdrs-scan (cdr hs) want)))))
 
   ;; Lookup cookie value by exact name across all Cookie headers on req.
-  (def req-cookie-get ((req wt/WebReq) (name str)) -> (? str)
-    (cookie-hdrs-scan (wt/req-headers-all req "cookie") name))
+  (def req-cookie-get ((req wt/WebReq) (name str)) -> (? str) (cookie-hdrs-scan (wt/req-headers-all req "cookie") name))
 
   ;; Scan one Cookie header value for name=value pairs matching want, rejecting duplicate cookies (cookie tossing).
   (def- cookie-scan-unique ((s str) (pos i64) (n i64) (want str) (found (? str))) -> (res/Result (? str) str)
-    (if (fx>= pos n)
-      (res/Ok found)
-      (let* ((semi (bytes-find-byte s pos 59))
-             (end (if (fx< semi 0) n semi))
-             (eq0 (bytes-find-byte-in s pos end 61)))
-        (if (and (fx>= eq0 pos) (equal (trim-ows (sub s pos eq0)) want))
-          (if (not (null found))
-            (res/Err "cookie: duplicate session cookie")
-            (cookie-scan-unique s (fx+ end 1) n want (trim-ows (sub s (fx+ eq0 1) end))))
+    (if (fx>= pos n) (res/Ok found)
+      (let* ((semi (bytes-find-byte s pos 59)) (end (if (fx< semi 0) n semi)) (eq0 (bytes-find-byte-in s pos end 61)))
+        (if (and (fx>= eq0 pos) (equal (wt/trim-ows (sub s pos eq0)) want))
+          (if (not (null found)) (res/Err "cookie: duplicate session cookie")
+            (cookie-scan-unique s (fx+ end 1) n want (wt/trim-ows (sub s (fx+ eq0 1) end))))
           (cookie-scan-unique s (fx+ end 1) n want found)))))
 
   ;; Single-pass scan over request headers for Cookie headers matching want (zero intermediate list allocation).
   (def- cookie-req-hdrs-unique ((hs (list (pair str str))) (want str) (found (? str))) -> (res/Result (? str) str)
-    (if (null hs)
-      (res/Ok found)
+    (if (null hs) (res/Ok found)
       (let ((k (car (car hs))))
         (if (and (fx= (len k) 6)
                  (or (equal k "cookie")
                      (and (not (equal k "origin")) (not (equal k "accept")) (equal (wt/ascii-lower k) "cookie"))))
-          (match (cookie-scan-unique (cdr (car hs)) 0 (len (cdr (car hs))) want found)
-            ((res/Err e) (res/Err e))
-            ((res/Ok next) (cookie-req-hdrs-unique (cdr hs) want next)))
+          (let-result ((next (cookie-scan-unique (cdr (car hs)) 0 (len (cdr (car hs))) want found)))
+            (cookie-req-hdrs-unique (cdr hs) want next))
           (cookie-req-hdrs-unique (cdr hs) want found)))))
 
   ;; Lookup cookie value by exact name across all Cookie headers, failing closed if the cookie name is duplicated.
@@ -658,11 +579,7 @@
     (cookie-req-hdrs-unique (wt/webreq-headers req) name nil))
 
   ;; Compact single-block AEAD session payload (sid, uid, epoch, absolute expiry).
-  (struct SessionPayload
-    (sid str)
-    (uid i64)
-    (epoch i64)
-    (abs-exp i64))
+  (struct SessionPayload (sid str) (uid i64) (epoch i64) (abs-exp i64))
 
   ;; True iff byte b is in the RFC 4648 Section 5 base64url alphabet ([A-Za-z0-9_-]).
   (def- b64u-char-p ((b i64)) -> bool
@@ -912,25 +829,22 @@
                        (form-parse-loop s (fx+ end 1) n strip-u reject-dups clean (fx+ cnt 1)
                          (put acc k raw-v) sp1)))))))))))))
 
-  ;; Parse a bounded application/x-www-form-urlencoded body with 7-byte SWAR ASCII fast path and optional u- stripping.
-  (def web-parse-form ((body str) (strip-u-prefix bool)) -> (res/Result (map str str) str)
+  ;; Shared bounded form decoder handling optional u- stripping and strict duplicate-scalar rejection.
+  (def- parse-form-impl ((body str) (strip-u-prefix bool) (reject-dups bool)) -> (res/Result (map str str) str)
     (let ((n (len body)))
       (cond
         ((fx= n 0) (res/Ok (map)))
         ((fx> n (wt/WEB-DEFAULT-BODY-BYTES)) (res/Err "form: body too large"))
-        (t
-         (let ((clean (and (fx< (bytes-find-byte body 0 37) 0) (form-ascii-clean-p body 0 n))))
-           (form-parse-loop body 0 n strip-u-prefix nil clean 0 (map) nil))))))
+        (t (let ((clean (and (fx< (bytes-find-byte body 0 37) 0) (form-ascii-clean-p body 0 n))))
+             (form-parse-loop body 0 n strip-u-prefix reject-dups clean 0 (map) nil))))))
+
+  ;; Parse a bounded application/x-www-form-urlencoded body with 7-byte SWAR ASCII fast path and optional u- stripping.
+  (def web-parse-form ((body str) (strip-u-prefix bool)) -> (res/Result (map str str) str)
+    (parse-form-impl body strip-u-prefix nil))
 
   ;; Parse a bounded application/x-www-form-urlencoded body rejecting any duplicate scalar key (strict MVC parity).
   (def web-parse-form-unique ((body str) (strip-u-prefix bool)) -> (res/Result (map str str) str)
-    (let ((n (len body)))
-      (cond
-        ((fx= n 0) (res/Ok (map)))
-        ((fx> n (wt/WEB-DEFAULT-BODY-BYTES)) (res/Err "form: body too large"))
-        (t
-         (let ((clean (and (fx< (bytes-find-byte body 0 37) 0) (form-ascii-clean-p body 0 n))))
-           (form-parse-loop body 0 n strip-u-prefix t clean 0 (map) nil))))))
+    (parse-form-impl body strip-u-prefix t))
 
   ;; Single-pass header scan for a singleton header name (lowercase): Ok nil, Ok val, or Err on duplicates.
   (def- hdr-unique-loop ((hs (list (pair str str))) (name str) (nlen i64) (found (? str))) -> (res/Result (? str) str)
@@ -1062,12 +976,12 @@
   ;; Classify one Accept-Encoding member: 1 = gzip with q > 0, 0 = gzip refused (q=0 or malformed weight), -1 = other coding.
   (def- ae-token-gzip-class ((tok str)) -> i64
     (let* ((semi (bytes-find-byte tok 0 59))
-           (name (wt/ascii-lower (trim-ows (if (fx< semi 0) tok (sub tok 0 semi))))))
+           (name (wt/ascii-lower (wt/trim-ows (if (fx< semi 0) tok (sub tok 0 semi))))))
       (cond
         ((not (equal name "gzip")) -1)
         ((fx< semi 0) 1)
         (t
-         (let ((wpart (trim-ows (sub tok (fx+ semi 1) (len tok)))))
+         (let ((wpart (wt/trim-ows (sub tok (fx+ semi 1) (len tok)))))
            (cond
              ((or (fx< (len wpart) 2)
                   (fx>= (bytes-find-byte wpart 0 59) 0)

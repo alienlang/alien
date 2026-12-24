@@ -114,27 +114,27 @@
   ;; Sleep ms milliseconds without consuming mailbox messages.
   (def- sleep-ms ((ms i64)) -> bool !actors (if (fx<= ms 0) t (recv-match ((:after ms) t))))
 
-  ;; Decode 7 CSPRNG bytes into a positive 56-bit integer (in [1, 2^56 - 1]).
-  (def- bytes->u56 ((s str) (i i64) (acc i64)) -> i64
-    (if (fx>= i 7) (if (fx= acc 0) 1 acc)
-      (bytes->u56 s (fx+ i 1) (fxor (fxshl acc 8) (byte s i)))))
+  ;; Return next bounded 0..50 ms polling slice until dl-ms.
+  (def- poll-slice ((dl-ms i64)) -> i64 !io
+    (let ((rem (fx- dl-ms (now-ms)))) (cond ((fx<= rem 0) 0) ((fx> rem 50) 50) (t rem))))
+
+  ;; Fold n big-endian bytes of s into an integer starting from index i.
+  (def- bytes->be ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (bytes->be s (fx+ i 1) n (fxor (fxshl acc 8) (byte s i)))))
+
+  ;; Draw n CSPRNG bytes folded big-endian and masked to [0, 2^60), returning -1 only on RNG failure.
+  (def- draw-be ((n i64)) -> i64 (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () (sys-random-bytes n))))
+      ((res/Ok bs) (if (and (stringp bs) (fx>= (len bs) n)) (fxand (bytes->be bs 0 n 0) (cc/CLIENT-I61-MAX)) -1))
+      (_ -1)))
 
   ;; Draw a positive 56-bit call ref from OS CSPRNG (fails closed returning 0 if RNG raises).
   (def- draw-u56 () -> i64 (!fs-ro !try)
-    (match (res/from-try (xa-try (lambda () (sys-random-bytes 7))))
-      ((res/Ok bs) (if (and (stringp bs) (fx>= (len bs) 7)) (bytes->u56 bs 0 0) 0))
-      (_ 0)))
+    (let ((v (draw-be 7))) (cond ((fx< v 0) 0) ((fx= v 0) 1) (t v))))
 
-  ;; Draw a uniform 60-bit integer in [0, 2^60) for full-jitter retry backoff.
-  (def- bytes->u60 ((s str) (i i64) (acc i64)) -> i64
-    (if (fx>= i 8) (fxand acc (cc/CLIENT-I61-MAX))
-      (bytes->u60 s (fx+ i 1) (fxor (fxshl acc 8) (byte s i)))))
-
-  ;; Draw uniform jitter seed in [0, 2^60); returns 0 on RNG failure.
+  ;; Draw uniform jitter seed in [0, 2^60); returns 0 only on RNG failure.
   (def- draw-u60 () -> i64 (!fs-ro !try)
-    (match (res/from-try (xa-try (lambda () (sys-random-bytes 8))))
-      ((res/Ok bs) (if (and (stringp bs) (fx>= (len bs) 8)) (bytes->u60 bs 0 0) 0))
-      (_ 0)))
+    (let ((v (draw-be 8))) (if (fx< v 0) 0 v)))
 
   ;; Match an exact NUL-delimited ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1 entry in /proc/self/environ.
   (def- env-gate-entry-p ((env str) (i i64)) -> bool
@@ -224,16 +224,15 @@
   ;; Wait for gate's WkHopOk or WkHopDenied for (lease, hop-seq) up to dl-ms, returning (br-gen . is-probe).
   (def- worker-await-hop ((gate (pid GateMsg)) (lease cc/ClientLease) (hop-seq i64)
                           (dl-ms i64)) -> (res/Result (pair i64 bool) cc/ClientErr) (!io !actors)
-    (let* ((rem (fx- dl-ms (now-ms))) (w (cond ((fx<= rem 0) 0) ((fx> rem 50) 50) (t rem))))
-      (recv-match
-        ((WkHopOk l hs g pr) :when (and (cc/lease-eq-p l lease) (fx= hs hop-seq)) (res/Ok (cons g pr)))
-        ((WkHopDenied l hs e) :when (and (cc/lease-eq-p l lease) (fx= hs hop-seq)) (res/Err e))
-        ((WkHopOk _ _ _ _) (worker-await-hop gate lease hop-seq dl-ms))
-        ((WkHopDenied _ _ _) (worker-await-hop gate lease hop-seq dl-ms))
-        ((:after w)
-         (cond ((not (__acr_rt_pid_alive gate)) (res/Err (cc/ClientErrStopped)))
-               ((fx>= (now-ms) dl-ms) (res/Err (cc/ClientErrTimeout)))
-               (t (worker-await-hop gate lease hop-seq dl-ms)))))))
+    (recv-match
+      ((WkHopOk l hs g pr) :when (and (cc/lease-eq-p l lease) (fx= hs hop-seq)) (res/Ok (cons g pr)))
+      ((WkHopDenied l hs e) :when (and (cc/lease-eq-p l lease) (fx= hs hop-seq)) (res/Err e))
+      ((WkHopOk _ _ _ _) (worker-await-hop gate lease hop-seq dl-ms))
+      ((WkHopDenied _ _ _) (worker-await-hop gate lease hop-seq dl-ms))
+      ((:after (poll-slice dl-ms))
+       (cond ((not (__acr_rt_pid_alive gate)) (res/Err (cc/ClientErrStopped)))
+             ((fx>= (now-ms) dl-ms) (res/Err (cc/ClientErrTimeout)))
+             (t (worker-await-hop gate lease hop-seq dl-ms))))))
 
   ;; Execute one pinned HTTP/1.1+TLS exchange against dial-ip under absolute deadline dl-ms.
   (def- worker-dial-pool ((hp pool/HttpPool) (plan cc/ClientPlan) (ca str) (hop cc/ClientHopReq)
@@ -362,12 +361,18 @@
   ;; 5. Gate Actor (Accounting, Maintenance, Wedged Workers & Shutdown)
   ;; ---------------------------------------------------------------------------
 
-  ;; Rebuild GateRt with updated accounting state, pid maps, queues and next tick while preserving immutable config and drop flags.
+  ;; Rebuild GateRt in a single allocation, updating the mutable runtime maps/queues/tick fields.
   (def- rt-set ((rt GateRt) (g cc/GateState) (wp (map i64 (pid WorkerMsg))) (wdp (map i64 (pid WorkerMsg)))
                 (rp (map i64 (pid CallerReply))) (ar (map i64 (pid CallerReply)))
-                (wq (list QueuedCall)) (tm (list RetryTimer)) (nt i64)) -> GateRt
-    (make-gatert g (gatert-hp rt) (gatert-ca rt) (gatert-marker rt) (gatert-hooks rt) wp wdp rp ar wq tm nt
-      (gatert-drop-resv rt) (gatert-drop-free-ack rt) (gatert-drop-retire-ack rt) (gatert-drop-hop-ack rt)))
+                (wq (list QueuedCall)) (rts (list RetryTimer)) (nt i64)) -> GateRt
+    (make-gatert g (gatert-hp rt) (gatert-ca rt) (gatert-marker rt) (gatert-hooks rt)
+      wp wdp rp ar wq rts nt (gatert-drop-resv rt) (gatert-drop-free-ack rt)
+      (gatert-drop-retire-ack rt) (gatert-drop-hop-ack rt)))
+
+  ;; Update GateRt.g and remove ref from resv-pids in a single allocation.
+  (def- rt-drop-resv ((rt GateRt) (g cc/GateState) (ref i64)) -> GateRt
+    (rt-set rt g (gatert-worker-pids rt) (gatert-wedged-pids rt) (del (gatert-resv-pids rt) ref)
+      (gatert-active-replies rt) (gatert-wait-queue rt) (gatert-retry-timers rt) (gatert-next-tick-ms rt)))
 
   ;; Build a ClientStats snapshot from the gate runtime state.
   (def- rt-stats ((rt GateRt) (stopped bool)) -> ClientStats
@@ -388,45 +393,31 @@
       (let* ((ref (car ks)) (pid (get (gatert-resv-pids rt) ref)))
         (if (and (not (null pid)) (__acr_rt_pid_alive pid))
           (reap-dead-resvs (cdr ks) rt now)
-          (match (scan-dead-resv-mbox ref)
-            ((CgCall r _ b _ rep)
-             (let* ((h (cc/gate-handoff-call (gatert-g rt) r b))
-                    (g1 (if (car h) (cc/gate-release-call-bytes (cdr h) b) (cc/gate-release-dead-resv (gatert-g rt) r))))
-               (safe-send rep (CgDone r (cc/ClientFail (cc/ClientErrTimeout) 0)))
-               (reap-dead-resvs (cdr ks)
-                 (rt-set rt g1 (gatert-worker-pids rt) (gatert-wedged-pids rt) (del (gatert-resv-pids rt) ref)
-                   (gatert-active-replies rt) (gatert-wait-queue rt) (gatert-retry-timers rt) (gatert-next-tick-ms rt)) now)))
-            ((CgCancel r dl rep)
-             (let* ((cr (cc/gate-cancel (gatert-g rt) r dl now)))
-               (safe-send rep (CgCancelAck r))
-               (reap-dead-resvs (cdr ks)
-                 (rt-set rt (cdr cr) (gatert-worker-pids rt) (gatert-wedged-pids rt) (del (gatert-resv-pids rt) ref)
-                   (gatert-active-replies rt) (gatert-wait-queue rt) (gatert-retry-timers rt) (gatert-next-tick-ms rt)) now)))
-            (_ (reap-dead-resvs (cdr ks)
-                 (rt-set rt (cc/gate-release-dead-resv (gatert-g rt) ref) (gatert-worker-pids rt) (gatert-wedged-pids rt)
-                   (del (gatert-resv-pids rt) ref) (gatert-active-replies rt) (gatert-wait-queue rt)
-                   (gatert-retry-timers rt) (gatert-next-tick-ms rt)) now)))))))
+          (let ((g1 (match (scan-dead-resv-mbox ref)
+                      ((CgCall r _ b _ rep)
+                       (let ((h (cc/gate-handoff-call (gatert-g rt) r b)))
+                         (safe-send rep (CgDone r (cc/ClientFail (cc/ClientErrTimeout) 0)))
+                         (if (car h) (cc/gate-release-call-bytes (cdr h) b) (cc/gate-release-dead-resv (gatert-g rt) r))))
+                      ((CgCancel r dl rep)
+                       (let ((cr (cc/gate-cancel (gatert-g rt) r dl now))) (safe-send rep (CgCancelAck r)) (cdr cr)))
+                      (_ (cc/gate-release-dead-resv (gatert-g rt) ref)))))
+            (reap-dead-resvs (cdr ks) (rt-drop-resv rt g1 ref) now))))))
+
+  ;; Update GateRt.g and active-replies in a single allocation.
+  (def- rt-set-ar ((rt GateRt) (g cc/GateState) (ar (map i64 (pid CallerReply)))) -> GateRt
+    (rt-set rt g (gatert-worker-pids rt) (gatert-wedged-pids rt) (gatert-resv-pids rt) ar
+      (gatert-wait-queue rt) (gatert-retry-timers rt) (gatert-next-tick-ms rt)))
 
   ;; Reap confirmed-dead wedged workers so their slots under the K cap and residual permits are released.
   (def- reap-dead-wedged ((ws (list cc/WedgedEntry)) (rt GateRt)) -> GateRt !actors
     (if (null ws) rt
-      (let* ((we (car ws)) (id (cc/wedgedentry-id we)) (wp (get (gatert-wedged-pids rt) id)))
+      (let* ((id (cc/wedgedentry-id (car ws))) (wp (get (gatert-wedged-pids rt) id)))
         (if (and (not (null wp)) (__acr_rt_pid_alive wp))
           (reap-dead-wedged (cdr ws) rt)
           (reap-dead-wedged (cdr ws)
             (rt-set rt (cc/gate-reap-dead-wedged (gatert-g rt) id) (gatert-worker-pids rt)
               (del (gatert-wedged-pids rt) id) (gatert-resv-pids rt) (gatert-active-replies rt)
               (gatert-wait-queue rt) (gatert-retry-timers rt) (gatert-next-tick-ms rt)))))))
-
-  ;; Return hooks with one-shot crash-on-probe-once cleared for replacement workers after a crash.
-  (def- hooks-clear-probe-crash ((h ClientTestHooks)) -> ClientTestHooks
-    (if (not (clienttesthooks-crash-on-probe-once h)) h
-      (make-clienttesthooks (clienttesthooks-dns-overrides h) (clienttesthooks-drop-reserved-once h)
-        (clienttesthooks-drop-free-ack-once h) (clienttesthooks-drop-retire-ack-once h)
-        (clienttesthooks-drop-hop-done-ack-once h) (clienttesthooks-caller-delay-before-call-ms h)
-        (clienttesthooks-fail-call-send h) (clienttesthooks-wedge-after-ms h)
-        (clienttesthooks-worker-ack-retry-ms h) (clienttesthooks-worker-hang-gen1-ms h)
-        nil (clienttesthooks-send-stale-free-once h) (clienttesthooks-crash-after-reserve h))))
 
   ;; Detect dead or wedged busy workers (past deadline + wedge-grace-ms), replacing live wedged slots up to cap K.
   (def- scan-busy-workers ((ks (list i64)) (rt GateRt) (now i64) (grace i64)) -> GateRt (!io !actors !fs-ro !try)
@@ -436,32 +427,28 @@
           (scan-busy-workers (cdr ks) rt now grace)
           (let* ((wp (get (gatert-worker-pids rt) sid)) (alive (and (not (null wp)) (__acr_rt_pid_alive wp)))
                  (rep (get (gatert-active-replies rt) sid)) (cref (cc/workerslot-call-ref slot))
-                 (lease (cc/make-clientlease sid (cc/workerslot-gen slot)))
-                 ((me (pid GateMsg)) (self)))
+                 (lease (cc/make-clientlease sid (cc/workerslot-gen slot))) ((me (pid GateMsg)) (self)))
             (cond
               ((not alive)
                (if (not (null rep)) (safe-send rep (CgDone cref (cc/ClientFail (cc/ClientErrNetwork) 0))) nil)
                (let* ((fr (cc/gate-free (gatert-g rt) lease (fx+ (cc/workerslot-last-op-seq slot) 1) t))
-                      (hk1 (hooks-clear-probe-crash (gatert-hooks rt)))
+                      (hk1 (clienttesthooks-with-crash-on-probe-once (gatert-hooks rt) nil))
                       (nw (spawn-worker me (gatert-hp rt) (cc/gatestate-plan (gatert-g rt)) (gatert-ca rt) hk1)))
                  (scan-busy-workers (cdr ks)
-                   (rt-set rt (cdr fr) (put (gatert-worker-pids rt) sid nw) (gatert-wedged-pids rt) (gatert-resv-pids rt)
-                     (del (gatert-active-replies rt) sid) (gatert-wait-queue rt) (gatert-retry-timers rt) (gatert-next-tick-ms rt))
+                   (rt-set rt (cdr fr) (put (gatert-worker-pids rt) sid nw) (gatert-wedged-pids rt)
+                     (gatert-resv-pids rt) (del (gatert-active-replies rt) sid) (gatert-wait-queue rt)
+                     (gatert-retry-timers rt) (gatert-next-tick-ms rt))
                    now grace)))
               ((fx>= now (cc/client-safe-add (cc/workerslot-deadline-ms slot) grace))
                (if (not (null rep)) (safe-send rep (CgDone cref (cc/ClientFail (cc/ClientErrTimeout) 0))) nil)
-               (let* ((wr (cc/gate-wedge-worker (gatert-g rt) sid)) (we (car wr)))
+               (let* ((wr (cc/gate-wedge-worker (gatert-g rt) sid)) (we (car wr)) (ar1 (del (gatert-active-replies rt) sid)))
                  (if (null we)
-                   (scan-busy-workers (cdr ks)
-                     (rt-set rt (cdr wr) (gatert-worker-pids rt) (gatert-wedged-pids rt) (gatert-resv-pids rt)
-                       (del (gatert-active-replies rt) sid) (gatert-wait-queue rt) (gatert-retry-timers rt) (gatert-next-tick-ms rt))
-                     now grace)
-                   (let ((nw (spawn-worker me (gatert-hp rt) (cc/gatestate-plan (cdr wr)) (gatert-ca rt) (gatert-hooks rt))))
+                   (scan-busy-workers (cdr ks) (rt-set-ar rt (cdr wr) ar1) now grace)
+                   (let ((nw (spawn-worker me (gatert-hp rt) (cc/gatestate-plan (cdr wr)) (gatert-ca rt) (gatert-hooks rt)))
+                         (wdp1 (if (null wp) (gatert-wedged-pids rt) (put (gatert-wedged-pids rt) (cc/wedgedentry-id we) wp))))
                      (scan-busy-workers (cdr ks)
-                       (rt-set rt (cdr wr) (put (gatert-worker-pids rt) sid nw)
-                         (if (null wp) (gatert-wedged-pids rt) (put (gatert-wedged-pids rt) (cc/wedgedentry-id we) wp))
-                         (gatert-resv-pids rt) (del (gatert-active-replies rt) sid) (gatert-wait-queue rt)
-                         (gatert-retry-timers rt) (gatert-next-tick-ms rt))
+                       (rt-set rt (cdr wr) (put (gatert-worker-pids rt) sid nw) wdp1 (gatert-resv-pids rt) ar1
+                         (gatert-wait-queue rt) (gatert-retry-timers rt) (gatert-next-tick-ms rt))
                        now grace)))))
               (t (scan-busy-workers (cdr ks) rt now grace))))))))
 
@@ -504,21 +491,23 @@
                   (dispatch-queued
                     (rt-set rt g1 (put (gatert-worker-pids rt) sid wp) (gatert-wedged-pids rt) (gatert-resv-pids rt)
                       (put (gatert-active-replies rt) sid (queuedcall-reply q)) (cdr wq)
-                      (gatert-retry-timers rt) (gatert-next-tick-ms rt)) now)))))))))
+                      (gatert-retry-timers rt) (gatert-next-tick-ms rt))
+                    now)))))))))
 
   ;; Run periodic maintenance if now >= next-tick-ms (cannot be starved by continuous traffic).
   (def- maybe-tick ((rt GateRt) (now i64)) -> GateRt (!io !actors !fs-ro !try)
     (if (fx< now (gatert-next-tick-ms rt)) rt
-      (let* ((g1 (cc/gate-tick (gatert-g rt) now))
-             (rt1 (rt-set rt g1 (gatert-worker-pids rt) (gatert-wedged-pids rt) (gatert-resv-pids rt)
-                    (gatert-active-replies rt) (gatert-wait-queue rt) (gatert-retry-timers rt) (cc/client-safe-add now 50)))
+      (let* ((rt1 (rt-set rt (cc/gate-tick (gatert-g rt) now) (gatert-worker-pids rt) (gatert-wedged-pids rt)
+                    (gatert-resv-pids rt) (gatert-active-replies rt) (gatert-wait-queue rt)
+                    (gatert-retry-timers rt) (cc/client-safe-add now 50)))
              (rt2 (reap-dead-resvs (map-keys (cc/gatestate-resvs (gatert-g rt1))) rt1 now))
              (rt3 (reap-dead-wedged (cc/gatestate-wedged (gatert-g rt2)) rt2))
              (grace (let ((v (clienttesthooks-wedge-after-ms (gatert-hooks rt3)))) (if (fx> v 0) v 1000)))
              (rt4 (scan-busy-workers (map-keys (cc/gatestate-slots (gatert-g rt3))) rt3 now grace))
              (wt (wake-retry-timers (gatert-retry-timers rt4) now nil nil (gatert-g rt4)))
              (rt5 (rt-set rt4 (at wt 2) (gatert-worker-pids rt4) (gatert-wedged-pids rt4) (gatert-resv-pids rt4)
-                    (gatert-active-replies rt4) (append (gatert-wait-queue rt4) (at wt 1)) (at wt 0) (gatert-next-tick-ms rt4))))
+                    (gatert-active-replies rt4) (append (gatert-wait-queue rt4) (at wt 1))
+                    (at wt 0) (gatert-next-tick-ms rt4))))
         (dispatch-queued rt5 now))))
 
   ;; Emit a GateEmit acknowledgement to worker wpid, applying one-shot test drop hooks when configured.
@@ -528,49 +517,28 @@
       ((cc/GateEmitCancelAck _) rt)
       ((cc/GateEmitAck l q)
        (cond
-         ((and is-hop (gatert-drop-hop-ack rt))
-          (make-gatert (gatert-g rt) (gatert-hp rt) (gatert-ca rt) (gatert-marker rt) (gatert-hooks rt) (gatert-worker-pids rt)
-            (gatert-wedged-pids rt) (gatert-resv-pids rt) (gatert-active-replies rt) (gatert-wait-queue rt)
-            (gatert-retry-timers rt) (gatert-next-tick-ms rt) (gatert-drop-resv rt) (gatert-drop-free-ack rt)
-            (gatert-drop-retire-ack rt) nil))
-         ((and (not is-hop) (gatert-drop-free-ack rt))
-          (make-gatert (gatert-g rt) (gatert-hp rt) (gatert-ca rt) (gatert-marker rt) (gatert-hooks rt) (gatert-worker-pids rt)
-            (gatert-wedged-pids rt) (gatert-resv-pids rt) (gatert-active-replies rt) (gatert-wait-queue rt)
-            (gatert-retry-timers rt) (gatert-next-tick-ms rt) (gatert-drop-resv rt) nil
-            (gatert-drop-retire-ack rt) (gatert-drop-hop-ack rt)))
+         ((and is-hop (gatert-drop-hop-ack rt)) (gatert-with-drop-hop-ack rt nil))
+         ((and (not is-hop) (gatert-drop-free-ack rt)) (gatert-with-drop-free-ack rt nil))
          (t (safe-send wpid (WkAck l q)) rt)))
       ((cc/GateEmitAckRetire l q)
-       (if (gatert-drop-retire-ack rt)
-         (make-gatert (gatert-g rt) (gatert-hp rt) (gatert-ca rt) (gatert-marker rt) (gatert-hooks rt) (gatert-worker-pids rt)
-           (gatert-wedged-pids rt) (gatert-resv-pids rt) (gatert-active-replies rt) (gatert-wait-queue rt)
-           (gatert-retry-timers rt) (gatert-next-tick-ms rt) (gatert-drop-resv rt) (gatert-drop-free-ack rt)
-           nil (gatert-drop-hop-ack rt))
+       (if (gatert-drop-retire-ack rt) (gatert-with-drop-retire-ack rt nil)
          (progn (safe-send wpid (WkAckRetire l q)) rt)))))
 
   ;; Handle an incoming CgCall: hand off reservation, drop if expired/full/wedged-full, else queue and dispatch.
   (def- handle-cg-call ((rt GateRt) (ref i64) (hop cc/ClientHopReq) (bytes i64) (dl-ms i64)
                         (reply (pid CallerReply)) (now i64)) -> GateRt (!io !actors !fs-ro !try)
     (let* ((ho (cc/gate-handoff-call (gatert-g rt) ref bytes)) (ok (car ho)) (g1 (cdr ho))
-           (rp1 (del (gatert-resv-pids rt) ref))
            (cfg (cc/clientplan-cfg (cc/gatestate-plan g1))))
       (cond
         ((not ok) (safe-send reply (CgDone ref (cc/ClientFail (cc/ClientErrBusy) 0))) rt)
-        ((fx>= now dl-ms)
-         (safe-send reply (CgDone ref (cc/ClientFail (cc/ClientErrTimeout) 0)))
-         (rt-set rt (cc/gate-release-call-bytes g1 bytes) (gatert-worker-pids rt) (gatert-wedged-pids rt)
-           rp1 (gatert-active-replies rt) (gatert-wait-queue rt) (gatert-retry-timers rt) (gatert-next-tick-ms rt)))
-        ((cc/gate-wedged-full-p g1)
-         (safe-send reply (CgDone ref (cc/ClientFail (cc/ClientErrBusy) 0)))
-         (rt-set rt (cc/gate-release-call-bytes g1 bytes) (gatert-worker-pids rt) (gatert-wedged-pids rt)
-           rp1 (gatert-active-replies rt) (gatert-wait-queue rt) (gatert-retry-timers rt) (gatert-next-tick-ms rt)))
-        ((and (null (cc/gate-free-slot-id g1)) (fx>= (len (gatert-wait-queue rt)) (cc/clientcfg-queue cfg)))
-         (safe-send reply (CgDone ref (cc/ClientFail (cc/ClientErrBusy) 0)))
-         (rt-set rt (cc/gate-release-call-bytes g1 bytes) (gatert-worker-pids rt) (gatert-wedged-pids rt)
-           rp1 (gatert-active-replies rt) (gatert-wait-queue rt) (gatert-retry-timers rt) (gatert-next-tick-ms rt)))
-        (t (let ((q (make-queuedcall ref hop bytes 0 0 dl-ms reply)))
-             (dispatch-queued
-               (rt-set rt g1 (gatert-worker-pids rt) (gatert-wedged-pids rt) rp1 (gatert-active-replies rt)
-                 (append (gatert-wait-queue rt) (list q)) (gatert-retry-timers rt) (gatert-next-tick-ms rt)) now))))))
+        ((or (fx>= now dl-ms) (cc/gate-wedged-full-p g1)
+             (and (null (cc/gate-free-slot-id g1)) (fx>= (len (gatert-wait-queue rt)) (cc/clientcfg-queue cfg))))
+         (safe-send reply (CgDone ref (cc/ClientFail (if (fx>= now dl-ms) (cc/ClientErrTimeout) (cc/ClientErrBusy)) 0)))
+         (rt-drop-resv rt (cc/gate-release-call-bytes g1 bytes) ref))
+        (t (dispatch-queued
+             (rt-set rt g1 (gatert-worker-pids rt) (gatert-wedged-pids rt) (del (gatert-resv-pids rt) ref)
+               (gatert-active-replies rt) (append (gatert-wait-queue rt) (list (make-queuedcall ref hop bytes 0 0 dl-ms reply)))
+               (gatert-retry-timers rt) (gatert-next-tick-ms rt)) now)))))
 
   ;; True iff lease matches the current active busy assignment of its worker slot.
   (def- active-lease-p ((g cc/GateState) (l cc/ClientLease)) -> bool
@@ -585,10 +553,7 @@
            (cur-p (and (not (null slot)) (cc/workerslot-busy slot)
                        (fx= (cc/workerslot-gen slot) (cc/clientlease-assign-gen lease)))))
       (if (not cur-p)
-        (let ((fr (cc/gate-free g lease op-seq t)))
-          (emit-worker-ack (rt-set rt (cdr fr) (gatert-worker-pids rt) (gatert-wedged-pids rt) (gatert-resv-pids rt)
-                             (gatert-active-replies rt) (gatert-wait-queue rt) (gatert-retry-timers rt) (gatert-next-tick-ms rt))
-            (car fr) wpid nil))
+        (let ((fr (cc/gate-free g lease op-seq t))) (emit-worker-ack (gatert-with-g rt (cdr fr)) (car fr) wpid nil))
         (let* ((cfg (cc/clientplan-cfg (cc/gatestate-plan g)))
                (cbytes (if (null slot) 0 (cc/workerslot-call-bytes slot)))
                (can-q (and (fx< now dl-ms) (fx< (len (gatert-retry-timers rt)) (cc/clientcfg-queue cfg)))))
@@ -598,16 +563,14 @@
                               ((cc/ClientOk _ _ _ _ _) fallback)
                               (_ (cc/ClientFail (if (fx>= now dl-ms) (cc/ClientErrTimeout) (cc/ClientErrBusy)) attempts)))))
               (safe-send reply (CgDone ref term-res))
-              (dispatch-queued
-                (emit-worker-ack (rt-set rt (cdr fr) (gatert-worker-pids rt) (gatert-wedged-pids rt) (gatert-resv-pids rt)
-                                   (del (gatert-active-replies rt) sid) (gatert-wait-queue rt) (gatert-retry-timers rt) (gatert-next-tick-ms rt))
-                  (car fr) wpid nil) now))
+              (dispatch-queued (emit-worker-ack (rt-set-ar rt (cdr fr) (del (gatert-active-replies rt) sid)) (car fr) wpid nil) now))
             (let* ((fr (cc/gate-free g lease op-seq nil))
                    (tm (make-retrytimer ref hop cbytes retries attempts dl-ms wake-ms reply)))
               (dispatch-queued
-                (emit-worker-ack (rt-set rt (cdr fr) (gatert-worker-pids rt) (gatert-wedged-pids rt) (gatert-resv-pids rt)
-                                   (del (gatert-active-replies rt) sid) (gatert-wait-queue rt)
-                                   (cons tm (gatert-retry-timers rt)) (gatert-next-tick-ms rt))
+                (emit-worker-ack
+                  (rt-set rt (cdr fr) (gatert-worker-pids rt) (gatert-wedged-pids rt) (gatert-resv-pids rt)
+                    (del (gatert-active-replies rt) sid) (gatert-wait-queue rt) (cons tm (gatert-retry-timers rt))
+                    (gatert-next-tick-ms rt))
                   (car fr) wpid nil) now)))))))
 
   ;; Fail all queued calls and retry timers with ClientErrStopped during shutdown.
@@ -681,40 +644,34 @@
                   nil)
                 (reap-dead-busy-drain (cdr ks)
                   (rt-set rt (cdr fr) (del (gatert-worker-pids rt) sid) (gatert-wedged-pids rt) (gatert-resv-pids rt)
-                    (del (gatert-active-replies rt) sid) nil nil (gatert-next-tick-ms rt))))))))))
+                    (del (gatert-active-replies rt) sid) (gatert-wait-queue rt) (gatert-retry-timers rt)
+                    (gatert-next-tick-ms rt))))))))))
 
-  ;; Drain any already-queued messages before gate exits after a clean stop (ok = t).
+  ;; Selective receive over only the 9 GateMsg constructors while stopped (leaves any unrelated messages in mailbox).
+  (defmacro recv-stopped-gate (rt-expr clean-expr after-ms on-after on-loop)
+    `(recv-match
+       ((CgStop r _ rep) (safe-send rep (CgStopped r ,clean-expr)) ,on-loop)
+       ((CgStats r rep) (safe-send rep (CgStatsRes r ,(if clean-expr '(make-clientstats 0 0 0 0 0 t) `(rt-stats ,rt-expr t)))) ,on-loop)
+       ((CgReserve r _ _ rep) (safe-send rep (CgReserveStopped r)) ,on-loop)
+       ((CgCancel r _ rep) (safe-send rep (CgCancelAck r)) ,on-loop)
+       ((CgCall r _ _ _ rep) (safe-send rep (CgDone r (cc/ClientFail (cc/ClientErrStopped) 0))) ,on-loop)
+       ((CgHop l hs _ _ _ _ wp) (safe-send wp (WkHopDenied l hs (cc/ClientErrStopped))) ,on-loop)
+       ((CgHopDone l _ q _ _ wp) (safe-send wp (WkAck l q)) ,on-loop)
+       ((CgRetryAt l q r _ _ a _ _ _ rep wp)
+        (safe-send rep (CgDone r (cc/ClientFail (cc/ClientErrStopped) a))) (safe-send wp (WkAckRetire l q)) ,on-loop)
+       ((CgFree l q wp) (safe-send wp (WkAckRetire l q)) ,on-loop)
+       ((:after ,after-ms) ,on-after)))
+
+  ;; Drain any already-queued GateMsg messages before gate exits after a clean stop (ok = t).
   (def- gate-exit-drain-clean () -> bool (!actors !try)
-    (recv-match
-      ((CgStop r _ rep) (safe-send rep (CgStopped r t)) (gate-exit-drain-clean))
-      ((CgStats r rep) (safe-send rep (CgStatsRes r (make-clientstats 0 0 0 0 0 t))) (gate-exit-drain-clean))
-      ((CgReserve r _ _ rep) (safe-send rep (CgReserveStopped r)) (gate-exit-drain-clean))
-      ((CgCancel r _ rep) (safe-send rep (CgCancelAck r)) (gate-exit-drain-clean))
-      ((CgCall r _ _ _ rep) (safe-send rep (CgDone r (cc/ClientFail (cc/ClientErrStopped) 0))) (gate-exit-drain-clean))
-      ((CgHop l hs _ _ _ _ wp) (safe-send wp (WkHopDenied l hs (cc/ClientErrStopped))) (gate-exit-drain-clean))
-      ((CgHopDone l _ q _ _ wp) (safe-send wp (WkAck l q)) (gate-exit-drain-clean))
-      ((CgRetryAt l q r _ _ a _ _ _ rep wp)
-       (safe-send rep (CgDone r (cc/ClientFail (cc/ClientErrStopped) a))) (safe-send wp (WkAckRetire l q)) (gate-exit-drain-clean))
-      ((CgFree l q wp) (safe-send wp (WkAckRetire l q)) (gate-exit-drain-clean))
-      ((:after 0) t)))
+    (recv-stopped-gate nil t 0 t (gate-exit-drain-clean)))
 
   ;; Post-timeout stopped state when client-stop timed out: replies nil without re-closing pool; marker stays alive after exit.
   (def- gate-stopped-loop ((rt GateRt)) -> bool (!io !actors !try)
     (if (and (all-pids-dead-p (map-keys (gatert-worker-pids rt)) (gatert-worker-pids rt))
              (all-pids-dead-p (map-keys (gatert-wedged-pids rt)) (gatert-wedged-pids rt)))
       t
-      (recv-match
-        ((CgStop r _ rep) (safe-send rep (CgStopped r nil)) (gate-stopped-loop rt))
-        ((CgStats r rep) (safe-send rep (CgStatsRes r (rt-stats rt t))) (gate-stopped-loop rt))
-        ((CgReserve r _ _ rep) (safe-send rep (CgReserveStopped r)) (gate-stopped-loop rt))
-        ((CgCancel r _ rep) (safe-send rep (CgCancelAck r)) (gate-stopped-loop rt))
-        ((CgCall r _ _ _ rep) (safe-send rep (CgDone r (cc/ClientFail (cc/ClientErrStopped) 0))) (gate-stopped-loop rt))
-        ((CgHop l hs _ _ _ _ wp) (safe-send wp (WkHopDenied l hs (cc/ClientErrStopped))) (gate-stopped-loop rt))
-        ((CgHopDone l _ q _ _ wp) (safe-send wp (WkAck l q)) (gate-stopped-loop rt))
-        ((CgRetryAt l q r _ _ a _ _ _ rep wp)
-         (safe-send rep (CgDone r (cc/ClientFail (cc/ClientErrStopped) a))) (safe-send wp (WkAckRetire l q)) (gate-stopped-loop rt))
-        ((CgFree l q wp) (safe-send wp (WkAckRetire l q)) (gate-stopped-loop rt))
-        ((:after 50) (gate-stopped-loop rt)))))
+      (recv-stopped-gate rt nil 50 (gate-stopped-loop rt) (gate-stopped-loop rt))))
 
   ;; Drain active workers until dl-ms (probing worker liveness), then stop workers and close pool once.
   (def- gate-drain-loop ((rt GateRt) (dl-ms i64) (waiters (list (pair i64 (pid CallerReply))))) -> bool (!io !actors !try)
@@ -731,9 +688,7 @@
                  (ok (if ok0 (stop-marker-sync (gatert-marker rt1)) nil)))
             (reply-stop-waiters waiters ok)
             (if ok (gate-exit-drain-clean) (gate-stopped-loop rt1))))
-        (let ((w
-                (let ((r (fx- dl-ms now)))
-                  (cond ((fx> r 25) 25) ((fx< r 1) 1) (t r)))))
+        (let ((w (let ((r (fx- dl-ms now))) (cond ((fx> r 25) 25) ((fx< r 1) 1) (t r)))))
           (recv-match
             ((CgStop r _ rep) (gate-drain-loop rt1 dl-ms (cons (cons r rep) waiters)))
             ((CgStats r rep) (safe-send rep (CgStatsRes r (rt-stats rt1 t))) (gate-drain-loop rt1 dl-ms waiters))
@@ -741,35 +696,25 @@
             ((CgCancel r dl rep)
              (let ((cr (cc/gate-cancel (gatert-g rt1) r dl (now-ms))))
                (safe-send rep (CgCancelAck r))
-               (gate-drain-loop (rt-set rt1 (cdr cr) (gatert-worker-pids rt1) (gatert-wedged-pids rt1)
-                                  (del (gatert-resv-pids rt1) r) (gatert-active-replies rt1) nil nil (gatert-next-tick-ms rt1))
-                 dl-ms waiters)))
+               (gate-drain-loop (rt-drop-resv rt1 (cdr cr) r) dl-ms waiters)))
             ((CgCall r _ b _ rep)
              (let* ((ho (cc/gate-handoff-call (gatert-g rt1) r b))
                     (g2 (if (car ho) (cc/gate-release-call-bytes (cdr ho) b) (gatert-g rt1))))
                (safe-send rep (CgDone r (cc/ClientFail (cc/ClientErrStopped) 0)))
-               (gate-drain-loop (rt-set rt1 g2 (gatert-worker-pids rt1) (gatert-wedged-pids rt1)
-                                  (del (gatert-resv-pids rt1) r) (gatert-active-replies rt1) nil nil (gatert-next-tick-ms rt1))
-                 dl-ms waiters)))
+               (gate-drain-loop (rt-drop-resv rt1 g2 r) dl-ms waiters)))
             ((CgHop l hs _ _ _ _ wp) (safe-send wp (WkHopDenied l hs (cc/ClientErrStopped))) (gate-drain-loop rt1 dl-ms waiters))
             ((CgHopDone l hs q bg out wp)
              (let ((hd (cc/gate-hop-done (gatert-g rt1) l hs q bg out (now-ms))))
-               (gate-drain-loop (emit-worker-ack (rt-set rt1 (cdr hd) (gatert-worker-pids rt1) (gatert-wedged-pids rt1)
-                                                   (gatert-resv-pids rt1) (gatert-active-replies rt1) nil nil (gatert-next-tick-ms rt1))
-                                  (car hd) wp t) dl-ms waiters)))
+               (gate-drain-loop (emit-worker-ack (gatert-with-g rt1 (cdr hd)) (car hd) wp t) dl-ms waiters)))
             ((CgRetryAt l q r _ _ a _ _ _ rep wp)
              (let* ((cur (active-lease-p (gatert-g rt1) l)) (fr (cc/gate-free (gatert-g rt1) l q t))
                     (ar1 (if cur (del (gatert-active-replies rt1) (cc/clientlease-worker-id l)) (gatert-active-replies rt1))))
                (if cur (safe-send rep (CgDone r (cc/ClientFail (cc/ClientErrStopped) a))) nil)
-               (gate-drain-loop (emit-worker-ack (rt-set rt1 (cdr fr) (gatert-worker-pids rt1) (gatert-wedged-pids rt1)
-                                                   (gatert-resv-pids rt1) ar1 nil nil (gatert-next-tick-ms rt1))
-                                  (car fr) wp nil) dl-ms waiters)))
+               (gate-drain-loop (emit-worker-ack (rt-set-ar rt1 (cdr fr) ar1) (car fr) wp nil) dl-ms waiters)))
             ((CgFree l q wp)
              (let* ((cur (active-lease-p (gatert-g rt1) l)) (fr (cc/gate-free (gatert-g rt1) l q t))
                     (ar1 (if cur (del (gatert-active-replies rt1) (cc/clientlease-worker-id l)) (gatert-active-replies rt1))))
-               (gate-drain-loop (emit-worker-ack (rt-set rt1 (cdr fr) (gatert-worker-pids rt1) (gatert-wedged-pids rt1)
-                                                   (gatert-resv-pids rt1) ar1 nil nil (gatert-next-tick-ms rt1))
-                                  (car fr) wp nil) dl-ms waiters)))
+               (gate-drain-loop (emit-worker-ack (rt-set-ar rt1 (cdr fr) ar1) (car fr) wp nil) dl-ms waiters)))
             ((:after w) (gate-drain-loop rt1 dl-ms waiters)))))))
 
   ;; Main gate actor event loop; runs maintenance on absolute next-tick-ms after every message.
@@ -779,58 +724,36 @@
            (wait (cond ((fx<= rem 0) 1) ((fx> rem 50) 50) (t rem))))
       (recv-match
         ((CgReserve ref bytes dl rep)
-         (let* ((now (now-ms)) (rr (cc/gate-reserve (gatert-g rt0) ref bytes dl now)))
+         (let ((rr (cc/gate-reserve (gatert-g rt0) ref bytes dl (now-ms))))
            (if (not (car rr))
-             (progn (safe-send rep (CgReserveBusy ref))
-                    (gate-loop (rt-set rt0 (cdr rr) (gatert-worker-pids rt0) (gatert-wedged-pids rt0)
-                                 (gatert-resv-pids rt0) (gatert-active-replies rt0) (gatert-wait-queue rt0)
-                                 (gatert-retry-timers rt0) (gatert-next-tick-ms rt0))))
+             (progn (safe-send rep (CgReserveBusy ref)) (gate-loop (gatert-with-g rt0 (cdr rr))))
              (let ((rt1 (rt-set rt0 (cdr rr) (gatert-worker-pids rt0) (gatert-wedged-pids rt0)
-                          (put (gatert-resv-pids rt0) ref rep) (gatert-active-replies rt0) (gatert-wait-queue rt0)
-                          (gatert-retry-timers rt0) (gatert-next-tick-ms rt0))))
+                          (put (gatert-resv-pids rt0) ref rep) (gatert-active-replies rt0)
+                          (gatert-wait-queue rt0) (gatert-retry-timers rt0) (gatert-next-tick-ms rt0))))
                (if (gatert-drop-resv rt1)
-                 (gate-loop (make-gatert (gatert-g rt1) (gatert-hp rt1) (gatert-ca rt1) (gatert-marker rt1) (gatert-hooks rt1)
-                              (gatert-worker-pids rt1) (gatert-wedged-pids rt1) (gatert-resv-pids rt1)
-                              (gatert-active-replies rt1) (gatert-wait-queue rt1) (gatert-retry-timers rt1)
-                              (gatert-next-tick-ms rt1) nil (gatert-drop-free-ack rt1)
-                              (gatert-drop-retire-ack rt1) (gatert-drop-hop-ack rt1)))
+                 (gate-loop (gatert-with-drop-resv rt1 nil))
                  (progn (safe-send rep (CgReserved ref)) (gate-loop rt1)))))))
         ((CgCancel ref dl rep)
          (let ((cr (cc/gate-cancel (gatert-g rt0) ref dl (now-ms))))
            (safe-send rep (CgCancelAck ref))
-           (gate-loop (rt-set rt0 (cdr cr) (gatert-worker-pids rt0) (gatert-wedged-pids rt0)
-                        (del (gatert-resv-pids rt0) ref) (gatert-active-replies rt0) (gatert-wait-queue rt0)
-                        (gatert-retry-timers rt0) (gatert-next-tick-ms rt0)))))
-        ((CgCall ref hop bytes dl rep)
-         (gate-loop (handle-cg-call rt0 ref hop bytes dl rep (now-ms))))
+           (gate-loop (rt-drop-resv rt0 (cdr cr) ref))))
+        ((CgCall ref hop bytes dl rep) (gate-loop (handle-cg-call rt0 ref hop bytes dl rep (now-ms))))
         ((CgHop lease hs origin pkey scope dl wp)
          (let ((now (now-ms)))
            (if (fx>= now dl)
              (progn (safe-send wp (WkHopDenied lease hs (cc/ClientErrTimeout))) (gate-loop rt0))
              (match (cc/gate-hop-admit (gatert-g rt0) lease hs origin pkey scope now)
-               ((cc/GateHopDenied g1 err)
-                (safe-send wp (WkHopDenied lease hs err))
-                (gate-loop (rt-set rt0 g1 (gatert-worker-pids rt0) (gatert-wedged-pids rt0) (gatert-resv-pids rt0)
-                             (gatert-active-replies rt0) (gatert-wait-queue rt0) (gatert-retry-timers rt0) (gatert-next-tick-ms rt0))))
-               ((cc/GateHopOk g1 bg pr)
-                (safe-send wp (WkHopOk lease hs bg pr))
-                (gate-loop (rt-set rt0 g1 (gatert-worker-pids rt0) (gatert-wedged-pids rt0) (gatert-resv-pids rt0)
-                             (gatert-active-replies rt0) (gatert-wait-queue rt0) (gatert-retry-timers rt0) (gatert-next-tick-ms rt0))))))))
+               ((cc/GateHopDenied g1 err) (safe-send wp (WkHopDenied lease hs err)) (gate-loop (gatert-with-g rt0 g1)))
+               ((cc/GateHopOk g1 bg pr) (safe-send wp (WkHopOk lease hs bg pr)) (gate-loop (gatert-with-g rt0 g1)))))))
         ((CgHopDone lease hs q bg out wp)
          (let ((hd (cc/gate-hop-done (gatert-g rt0) lease hs q bg out (now-ms))))
-           (gate-loop (emit-worker-ack (rt-set rt0 (cdr hd) (gatert-worker-pids rt0) (gatert-wedged-pids rt0)
-                                         (gatert-resv-pids rt0) (gatert-active-replies rt0) (gatert-wait-queue rt0)
-                                         (gatert-retry-timers rt0) (gatert-next-tick-ms rt0))
-                        (car hd) wp t))))
+           (gate-loop (emit-worker-ack (gatert-with-g rt0 (cdr hd)) (car hd) wp t))))
         ((CgRetryAt lease q ref hop retries attempts dl wake fb rep wp)
          (gate-loop (handle-cg-retry rt0 lease q ref hop retries attempts dl wake fb rep wp (now-ms))))
         ((CgFree lease q wp)
          (let* ((cur (active-lease-p (gatert-g rt0) lease)) (fr (cc/gate-free (gatert-g rt0) lease q t))
                 (ar1 (if cur (del (gatert-active-replies rt0) (cc/clientlease-worker-id lease)) (gatert-active-replies rt0)))
-                (rt1 (emit-worker-ack (rt-set rt0 (cdr fr) (gatert-worker-pids rt0) (gatert-wedged-pids rt0)
-                                        (gatert-resv-pids rt0) ar1
-                                        (gatert-wait-queue rt0) (gatert-retry-timers rt0) (gatert-next-tick-ms rt0))
-                       (car fr) wp nil)))
+                (rt1 (emit-worker-ack (rt-set-ar rt0 (cdr fr) ar1) (car fr) wp nil)))
            (gate-loop (dispatch-queued rt1 (now-ms)))))
         ((CgStats ref rep) (safe-send rep (CgStatsRes ref (rt-stats rt0 nil))) (gate-loop rt0))
         ((CgStop ref dl rep)

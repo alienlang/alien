@@ -16,7 +16,8 @@
     RangeSpec RangeFromTo RangeFrom RangeSuffix range-spec-parse range-spec-render
     RangeOutcome RangeOk RangeNotSatisfiable RangeNone range-resolve range-select
     if-range-permits-p content-range-value content-range-unsatisfied content-range-parse range-field
-    content-range-unsatisfied-parse)
+    content-range-unsatisfied-parse
+    valid-port-suffix-p valid-http-authority-p)
   (import result :as res)
   (import web.types :as wt)
 
@@ -486,4 +487,46 @@
   ;; Parse an unsatisfied Content-Range value "bytes */T" (unit matched case-insensitively) into T, or nil.
   (def content-range-unsatisfied-parse ((v str)) -> (? i64)
     (let ((s (wt/trim-ows v)))
-      (if (unit-prefix-p s "bytes */") (range-num (sub s 8 (len s))) nil))))
+      (if (unit-prefix-p s "bytes */") (range-num (sub s 8 (len s))) nil)))
+
+  ;; True iff byte b is an ASCII hexadecimal digit [0-9A-Fa-f].
+  (def- hex-digit-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))))
+
+  ;; Accumulate decimal digits of s[lo..hi) verifying port in 1..65535.
+  (def- port-digits-ok-p ((s str) (lo i64) (hi i64) (acc i64)) -> bool
+    (if (fx>= lo hi) (and (fx>= acc 1) (fx<= acc 65535))
+      (let ((b (byte s lo)))
+        (and (fx>= b 48) (fx<= b 57) (port-digits-ok-p s (fx+ lo 1) hi (fx+ (fx* acc 10) (fx- b 48)))))))
+
+  ;; True iff s[lo..len(s)) is a strict non-zero decimal port 1..65535 (1..5 ASCII digits, no leading zero).
+  (def valid-port-suffix-p ((s str) (lo i64)) -> bool
+    (let* ((hi (len s)) (n (fx- hi lo)))
+      (and (fx>= lo 0) (fx>= n 1) (fx<= n 5) (not (fx= (byte s lo) 48)) (port-digits-ok-p s lo hi 0))))
+
+  ;; True iff s[i..end) contains only valid HTTP reg-name host bytes (alnum, '.', '-', '_', or %HH).
+  (def- reg-host-ok-p ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end) t
+      (let* ((b (byte s i)) (lc (fxor b 32)))
+        (cond
+          ((or (and (fx>= b 48) (fx<= b 57)) (and (fx>= lc 97) (fx<= lc 122)) (fx= b 46) (fx= b 45) (fx= b 95))
+           (reg-host-ok-p s (fx+ i 1) end))
+          ((and (fx= b 37) (fx<= (fx+ i 3) end) (hex-digit-p (byte s (fx+ i 1))) (hex-digit-p (byte s (fx+ i 2))))
+           (reg-host-ok-p s (fx+ i 3) end))
+          (t nil)))))
+
+  ;; True iff non-empty au (length <= max-len) is a valid RFC 9110/9114 authority (host[:port] or [ipv6][:port]).
+  (def valid-http-authority-p ((au str) (max-len i64)) -> bool
+    (let ((n (len au)))
+      (cond
+        ((or (fx<= n 0) (fx> n max-len)) nil)
+        ((fx= (byte au 0) 91)
+         (let ((rb (bytes-find-byte au 1 93)))
+           (and (fx> rb 1) (wt/valid-ipv6-lit-p au 1 rb)
+                (or (fx= (fx+ rb 1) n)
+                    (and (fx= (byte au (fx+ rb 1)) 58) (valid-port-suffix-p au (fx+ rb 2)))))))
+        (t
+         (let ((col (bytes-find-byte au 0 58)))
+           (if (fx< col 0) (reg-host-ok-p au 0 n)
+             (and (fx> col 0) (fx< (bytes-find-byte au (fx+ col 1) 58) 0)
+                  (reg-host-ok-p au 0 col) (valid-port-suffix-p au (fx+ col 1))))))))))

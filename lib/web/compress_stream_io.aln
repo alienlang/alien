@@ -13,6 +13,7 @@
     compress-stream-register-sidecar-ex sidecar-server-assets)
 
   (import result :as res)
+  (import macros :only (let-result))
   (import common_util :as _cu)
   (import deflate :as df)
   (import inflate_stream :as is)
@@ -23,18 +24,11 @@
   (import web.compress_stream :as cs)
 
   ;; Result metadata returned after atomically publishing a generated offline sidecar.
-  (struct SidecarInfo
-    (path str)
-    (rel-path str)
-    (identity-digest str)
-    (identity-size i64)
-    (sidecar-size i64)
-    (coding cs/StreamCoding))
+  (struct SidecarInfo (path str) (rel-path str) (identity-digest str)
+    (identity-size i64) (sidecar-size i64) (coding cs/StreamCoding))
 
   ;; Operator-declared admission policy: explicit public URL prefixes and identity size cap.
-  (struct SidecarPolicy
-    (public-prefixes (list str))
-    (max-identity-bytes i64))
+  (struct SidecarPolicy (public-prefixes (list str)) (max-identity-bytes i64))
 
   ;; Construct a SidecarPolicy with the default 64 MiB identity size limit.
   (def sidecar-policy-default ((public-prefixes (list str))) -> SidecarPolicy
@@ -158,24 +152,19 @@
         (match (cs/cstream-out s-fin)
           ((res/Err msg) (res/Err (cat "sidecar: finish failed: " msg)))
           ((res/Ok final-bytes)
-           (match (pwrite-all out-fd final-bytes out-off)
-             ((res/Err msg) (res/Err msg))
-             ((res/Ok end-off) (res/Ok (cons end-off (cs/sidecar-digest-hex dig))))))))
+           (let-result ((end-off (pwrite-all out-fd final-bytes out-off)))
+             (res/Ok (cons end-off (cs/sidecar-digest-hex dig)))))))
       (let ((want (let ((rem (fx- in-size in-off))) (if (fx< rem 65535) rem 65535))))
-        (match (pread-exact in-fd want in-off)
-          ((res/Err msg) (res/Err msg))
-          ((res/Ok piece)
-           (if (not (fx= (len piece) want))
-             (res/Err "sidecar: unexpected EOF while reading identity")
-             (let (((s1 cs/CStream) (cs/cstream-push! stream piece)))
-               (match (cs/cstream-out s1)
-                 ((res/Err msg) (res/Err (cat "sidecar: push failed: " msg)))
-                 ((res/Ok comp-bytes)
-                  (match (pwrite-all out-fd comp-bytes out-off)
-                    ((res/Err msg) (res/Err msg))
-                    ((res/Ok next-off)
-                     (gen-stream-loop in-fd out-fd (fx+ in-off want) in-size next-off s1
-                                      (cs/sidecar-digest-update dig piece)))))))))))))
+        (let-result ((piece (pread-exact in-fd want in-off)))
+          (if (not (fx= (len piece) want))
+            (res/Err "sidecar: unexpected EOF while reading identity")
+            (let (((s1 cs/CStream) (cs/cstream-push! stream piece)))
+              (match (cs/cstream-out s1)
+                ((res/Err msg) (res/Err (cat "sidecar: push failed: " msg)))
+                ((res/Ok comp-bytes)
+                 (let-result ((next-off (pwrite-all out-fd comp-bytes out-off)))
+                   (gen-stream-loop in-fd out-fd (fx+ in-off want) in-size next-off s1
+                     (cs/sidecar-digest-update dig piece)))))))))))
 
   ;; Atomically generate a content-addressed gzip or zlib sidecar from root+rel in bounded O(1) memory (§6.5).
   (def compress-stream-file ((root str) (rel str) (c cs/StreamCoding) (level i64) (max-in i64)) -> (res/Result SidecarInfo str) (!fs-ro !fs !try)
@@ -421,15 +410,11 @@
                                                               (cs/sidecar-digest-new) inf exp-dig))))))))
                              (fd-close sc-fd)
                              (fd-close id-fd)
-                             (match v-res
-                               ((res/Err msg) (res/Err msg))
-                               ((res/Ok _)
-                                (let ((wtag (sb/static-bundle-weak-variant-tag (wt/verifiedasset-etag va) "gzip")))
-                                  (match (wt/verified-asset-create root-dir sc-rel (wt/verifiedasset-content-type va)
-                                           sc-size wtag (wt/verifiedasset-allow-html va))
-                                    ((res/Err msg) (res/Err msg))
-                                    ((res/Ok v-va)
-                                     (sb/static-bundle-add-manifest-variant b url-path exp-dig v-va)))))))))))))))))))))
+                             (let-result ((_v v-res)
+                                          (v-va (wt/verified-asset-create root-dir sc-rel (wt/verifiedasset-content-type va)
+                                                  sc-size (sb/static-bundle-weak-variant-tag (wt/verifiedasset-etag va) "gzip")
+                                                  (wt/verifiedasset-allow-html va))))
+                               (sb/static-bundle-add-manifest-variant b url-path exp-dig v-va)))))))))))))))))
 
   ;; Boot-time sidecar admission entrypoint (§6.5): enforces explicit public-prefixes AND real route CompressPolicy.
   (def compress-stream-register-sidecar ((b sb/StaticBundle) (pol SidecarPolicy) (route-pol cmpc/CompressPolicy)

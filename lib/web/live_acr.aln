@@ -36,43 +36,29 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Active reserved/bound live-view concurrency slot tracked by LiveAdmissionController.
-  (struct SlotLease
-    (id i64)
-    (principal str)
-    (tenant str)
-    (owner (pid sym))
-    (worker (? (pid sym))))
+  (struct SlotLease (id i64) (principal str) (tenant str) (owner (pid sym)) (worker (? (pid sym))))
 
   ;; Tagged reply ADT carrying request ID ref so late timed-out replies NEVER satisfy subsequent calls!
-  (data AdmReply
-    (AdmRepBool (ref i64) (v bool))
-    (AdmRepLease (ref i64) (v (res/Result SlotLease str)))
+  (data AdmReply (AdmRepBool (ref i64) (v bool)) (AdmRepLease (ref i64) (v (res/Result SlotLease str)))
     (AdmRepInt (ref i64) (v i64)))
 
   ;; Opaque command ADT for LiveAdmissionController (constructors intentionally unexported).
-  (data AdmCmd
-    (AdmMintGrant (ref i64) (grant live/AttachGrant) (now-u i64) (reply (pid AdmReply)))
+  (data AdmCmd (AdmMintGrant (ref i64) (grant live/AttachGrant) (now-u i64) (reply (pid AdmReply)))
     (AdmConsumeAndReserve (ref i64) (tok str) (princ str) (sid str) (vid str) (orig str)
       (tenant str) (now-u i64) (caller (pid sym)) (reply (pid AdmReply)))
     (AdmBindWorker (ref i64) (lid i64) (caller (pid sym)) (wpid (pid sym)) (reply (pid AdmReply)))
     (AdmReleaseSlot (ref i64) (lid i64) (caller (pid sym)) (reply (pid AdmReply)))
-    (AdmStats (ref i64) (reply (pid AdmReply)))
-    (AdmStop))
+    (AdmStats (ref i64) (reply (pid AdmReply))) (AdmStop))
 
   ;; Decrement a map counter by 1, deleting the key when it reaches 0.
   (def- dec-cnt ((m (map str i64)) (k str)) -> (map str i64)
-    (let ((v (get-or m k 0)))
-      (if (fx<= v 1) (del m k) (put m k (fx- v 1)))))
+    (let ((v (get-or m k 0))) (if (fx<= v 1) (del m k) (put m k (fx- v 1)))))
 
   ;; Persistent binary min-heap keyed by ascending exp-unix for O(1)-peek / O(log G)-pop grant expiry.
-  (struct GrantHeap
-    (exps (pvec i64))
-    (gids (pvec str))
-    (size i64))
+  (struct GrantHeap (exps (pvec i64)) (gids (pvec str)) (size i64))
 
   ;; Construct an empty GrantHeap.
-  (def- grant-heap-empty () -> GrantHeap
-    (make-grantheap (pvec-empty) (pvec-empty) 0))
+  (def- grant-heap-empty () -> GrantHeap (make-grantheap (pvec-empty) (pvec-empty) 0))
 
   ;; Hole-sift (exp, gid) upward from index i in a pvec binary min-heap (tail-recursive).
   (def- gheap-sift-up ((exps (pvec i64)) (gids (pvec str)) (i i64) (exp i64) (gid str))
@@ -318,59 +304,39 @@
           (mg (cond ((fx< max-global 1) 1) ((fx> max-global 268435456) 268435456) (t max-global))))
       (spawn (lambda () (adm-loop (map) (grant-heap-empty) (map) (map) (map) 0 (map) 1 mp mg)) nil)))
 
+  ;; Send one request-ID correlated AdmCmd expecting an AdmRepBool reply within 5 s.
+  (def- adm-rpc-bool ((adm (pid AdmCmd)) (mk (fn (i64 (pid sym) (pid AdmReply)) AdmCmd !pure))) -> bool (!io !actors)
+    (let ((ref (net/acr-monotonic-ns)) ((me (pid sym)) (self)) ((rep (pid AdmReply)) (self)))
+      (send adm (funcall mk ref me rep))
+      (recv-match ((AdmRepBool r v) :when (fx= r ref) v) ((:after 5000) nil))))
+
   ;; Mint an AttachGrant into the controller, purging grants expired at now-u first (req-ID matched reply).
   (def live-admission-mint ((adm (pid AdmCmd)) (g live/AttachGrant) (now-u i64)) -> bool (!io !actors)
-    (let ((ref (net/acr-monotonic-ns))
-          ((rep (pid AdmReply)) (self)))
-      (send adm (AdmMintGrant ref g now-u rep))
-      (recv-match
-        ((AdmRepBool r v) :when (fx= r ref) v)
-        ((:after 5000) nil))))
+    (adm-rpc-bool adm (lambda ((ref i64) (_me (pid sym)) (rep (pid AdmReply))) -> AdmCmd (AdmMintGrant ref g now-u rep))))
 
   ;; Atomically validate & consume tok and reserve a SlotLease owned by (self) (req-ID matched reply).
   (def live-admission-consume ((adm (pid AdmCmd)) (tok str) (princ str) (sid str) (vid str)
                                (orig str) (tenant str) (now-u i64)) -> (res/Result SlotLease str) (!io !actors)
-    (let ((ref (net/acr-monotonic-ns))
-          ((me (pid sym)) (self))
-          ((rep (pid AdmReply)) (self)))
+    (let ((ref (net/acr-monotonic-ns)) ((me (pid sym)) (self)) ((rep (pid AdmReply)) (self)))
       (send adm (AdmConsumeAndReserve ref tok princ sid vid orig tenant now-u me rep))
-      (recv-match
-        ((AdmRepLease r v) :when (fx= r ref) v)
-        ((:after 5000) (res/Err "adm: controller timeout")))))
+      (recv-match ((AdmRepLease r v) :when (fx= r ref) v) ((:after 5000) (res/Err "adm: controller timeout")))))
 
   ;; Transfer ownership of a reserved SlotLease from caller (self) to the live-view worker PID.
   (def live-admission-bind ((adm (pid AdmCmd)) (lid i64) (wpid (pid sym))) -> bool (!io !actors)
-    (let ((ref (net/acr-monotonic-ns))
-          ((me (pid sym)) (self))
-          ((rep (pid AdmReply)) (self)))
-      (send adm (AdmBindWorker ref lid me wpid rep))
-      (recv-match
-        ((AdmRepBool r v) :when (fx= r ref) v)
-        ((:after 5000) nil))))
+    (adm-rpc-bool adm (lambda ((ref i64) (me (pid sym)) (rep (pid AdmReply))) -> AdmCmd (AdmBindWorker ref lid me wpid rep))))
 
   ;; Release an owned SlotLease (authorized: only current lease owner may release).
   (def live-admission-release ((adm (pid AdmCmd)) (lid i64)) -> bool (!io !actors)
-    (let ((ref (net/acr-monotonic-ns))
-          ((me (pid sym)) (self))
-          ((rep (pid AdmReply)) (self)))
-      (send adm (AdmReleaseSlot ref lid me rep))
-      (recv-match
-        ((AdmRepBool r v) :when (fx= r ref) v)
-        ((:after 5000) nil))))
+    (adm-rpc-bool adm (lambda ((ref i64) (me (pid sym)) (rep (pid AdmReply))) -> AdmCmd (AdmReleaseSlot ref lid me rep))))
 
   ;; Return the total currently active SlotLeases.
   (def live-admission-stats ((adm (pid AdmCmd))) -> i64 (!io !actors)
-    (let ((ref (net/acr-monotonic-ns))
-          ((rep (pid AdmReply)) (self)))
+    (let ((ref (net/acr-monotonic-ns)) ((rep (pid AdmReply)) (self)))
       (send adm (AdmStats ref rep))
-      (recv-match
-        ((AdmRepInt r v) :when (fx= r ref) v)
-        ((:after 5000) -1))))
+      (recv-match ((AdmRepInt r v) :when (fx= r ref) v) ((:after 5000) -1))))
 
   ;; Stop the LiveAdmissionController actor.
-  (def live-admission-stop ((adm (pid AdmCmd))) -> bool !actors
-    (send adm (AdmStop))
-    t)
+  (def live-admission-stop ((adm (pid AdmCmd))) -> bool !actors (send adm (AdmStop)) t)
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Commit-Atomic CDC Broker (prev-tx Contiguity + Separate gap-adv/gap-target + Stall Isolation)
@@ -390,52 +356,29 @@
   ;; subscriber is sent (a pending gap survives it, and a stale resync ack meanwhile is still re-gapped).
 
   ;; Commit-atomic CDC batch emitted once per committed database transaction on a shard.
-  (struct DbCommitBatch
-    (shard i64)
-    (tx i64)
-    (prev-tx i64)
-    (rows (list str)))
+  (struct DbCommitBatch (shard i64) (tx i64) (prev-tx i64) (rows (list str)))
 
   ;; Typed events delivered to subscribed live-view actors.
-  (data CdcEvent
-    (CdcBatch (batch DbCommitBatch))
-    (CdcGap (shard i64) (last-sent i64) (target-tx i64)))
+  (data CdcEvent (CdcBatch (batch DbCommitBatch)) (CdcGap (shard i64) (last-sent i64) (target-tx i64)))
 
   ;; Tagged reply ADT carrying request ID ref for CdcBroker subscribe calls.
-  (data CdcReply
-    (CdcRepBool (ref i64) (v bool)))
+  (data CdcReply (CdcRepBool (ref i64) (v bool)))
 
   ;; Opaque command ADT for CdcBroker (constructors intentionally unexported, caller-authenticated acks).
-  (data CdcCmd
-    (CdcSubscribe (ref i64) (sid i64) (spid (pid CdcEvent)) (init-cr i64) (reply (pid CdcReply)))
+  (data CdcCmd (CdcSubscribe (ref i64) (sid i64) (spid (pid CdcEvent)) (init-cr i64) (reply (pid CdcReply)))
     (CdcAckCredits (sid i64) (caller (pid sym)) (add-c i64))
     (CdcAckResync (sid i64) (caller (pid sym)) (shard i64) (snap-tx i64))
-    (CdcPublish (batch DbCommitBatch))
-    (CdcSweep (shard i64) (head-tx i64))
-    (CdcStop))
+    (CdcPublish (batch DbCommitBatch)) (CdcSweep (shard i64) (head-tx i64)) (CdcStop))
 
   ;; One subscriber's cell of a shard column, as saved while the shard has no column: last-sent, gap-pending (0 or 1),
   ;; gap-target and gap-adv. The zero cell is a subscriber that has seen nothing of the shard.
-  (struct CdcCell
-    (ls i64)
-    (gp i64)
-    (gt i64)
-    (ga i64))
+  (struct CdcCell (ls i64) (gp i64) (gt i64) (ga i64))
 
   ;; Immutable broker index rebuilt only on membership or shard-set changes, never on the per-commit hot path: nk
   ;; columns in use out of kc allocated, cols maps column -> shard, nxt is the next column to evict, saved maps
   ;; shard -> sid -> cell for shards without a column, and saved-of maps sid -> the shards holding a cell for it.
-  (struct CdcIx
-    (idx (map i64 i64))
-    (shs (map i64 i64))
-    (saved (map i64 (map i64 CdcCell)))
-    (saved-of (map i64 (map i64 bool)))
-    (n i64)
-    (cap i64)
-    (nk i64)
-    (kc i64)
-    (cols (map i64 i64))
-    (nxt i64))
+  (struct CdcIx (idx (map i64 i64)) (shs (map i64 i64)) (saved (map i64 (map i64 CdcCell)))
+    (saved-of (map i64 (map i64 bool))) (n i64) (cap i64) (nk i64) (kc i64) (cols (map i64 i64)) (nxt i64))
 
   ;; Index of field f of shard column k for slot s in a table of capacity cap.
   (def- col-at ((cap i64) (k i64) (f i64) (s i64)) -> i64
@@ -826,115 +769,78 @@
       (cdc-loop (make-cdcix (map) (map) (map) (map) 0 16 0 0 (map) 0) st sp)))
 
   ;; Start the CdcBroker actor.
-  (def cdc-broker-start () -> (pid CdcCmd) (!actors !try)
-    (spawn (lambda () (cdc-init)) nil))
+  (def cdc-broker-start () -> (pid CdcCmd) (!actors !try) (spawn (lambda () (cdc-init)) nil))
 
   ;; Subscribe spid under unique sid with bounded initial item credits (monitors spid directly, req-ID matched reply!).
   (def cdc-subscribe ((brk (pid CdcCmd)) (sid i64) (spid (pid CdcEvent)) (init-credits i64)) -> bool (!io !actors)
-    (let ((ref (net/acr-monotonic-ns))
-          ((rep (pid CdcReply)) (self)))
+    (let ((ref (net/acr-monotonic-ns)) ((rep (pid CdcReply)) (self)))
       (send brk (CdcSubscribe ref sid spid init-credits rep))
-      (recv-match
-        ((CdcRepBool r v) :when (fx= r ref) v)
-        ((:after 5000) nil))))
+      (recv-match ((CdcRepBool r v) :when (fx= r ref) v) ((:after 5000) nil))))
 
   ;; Replenish bounded item credits for subscriber sid (caller-authenticated against spid, clamped <= 1024 before adding).
   (def cdc-ack-credits ((brk (pid CdcCmd)) (sid i64) (add-c i64)) -> bool !actors
-    (let (((me (pid sym)) (self)))
-      (send brk (CdcAckCredits sid me add-c))
-      t))
+    (let (((me (pid sym)) (self))) (send brk (CdcAckCredits sid me add-c)) t))
 
   ;; Acknowledge completion of a snapshot resync at snap-tx (caller-authenticated; re-advertises CdcGap if snap-tx < target).
   (def cdc-ack-resync ((brk (pid CdcCmd)) (sid i64) (shard i64) (snap-tx i64)) -> bool !actors
-    (let (((me (pid sym)) (self)))
-      (send brk (CdcAckResync sid me shard snap-tx))
-      t))
+    (let (((me (pid sym)) (self))) (send brk (CdcAckResync sid me shard snap-tx)) t))
 
   ;; Publish a commit-atomic DbCommitBatch from the database commit path.
-  (def cdc-publish-commit ((brk (pid CdcCmd)) (b DbCommitBatch)) -> bool !actors
-    (send brk (CdcPublish b))
-    t)
+  (def cdc-publish-commit ((brk (pid CdcCmd)) (b DbCommitBatch)) -> bool !actors (send brk (CdcPublish b)) t)
 
   ;; Run an authoritative ShardHeadTx watermark sweep to catch silent lost-final commits.
   (def cdc-watermark-sweep ((brk (pid CdcCmd)) (shard i64) (head-tx i64)) -> bool !actors
-    (send brk (CdcSweep shard head-tx))
-    t)
+    (send brk (CdcSweep shard head-tx)) t)
 
   ;; Stop the CdcBroker cleanly.
-  (def cdc-stop ((brk (pid CdcCmd))) -> bool !actors
-    (send brk (CdcStop))
-    t)
+  (def cdc-stop ((brk (pid CdcCmd))) -> bool !actors (send brk (CdcStop)) t)
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Sharded CDC Broker (Parallel Multi-Worker Fanout Across K Relay Shards)
   ;; ---------------------------------------------------------------------------
 
   ;; Sharded CDC broker handle partitioning subscribers across nshards independent CdcBroker relay actors.
-  (struct CdcShardedBroker
-    (nshards i64)
-    (shards (pvec (pid CdcCmd))))
+  (struct CdcShardedBroker (nshards i64) (shards (pvec (pid CdcCmd))))
 
   ;; Spawn relay shard actors into dst[0..k) so publishes fan out in parallel across scheduler workers.
   (def- spawn-shards-loop ((i i64) (k i64) (dst (pvec (pid CdcCmd)))) -> (pvec (pid CdcCmd)) (!actors !try)
-    (if (fx>= i k)
-      dst
-      (spawn-shards-loop (fx+ i 1) k (pvec-push dst (cdc-broker-start)))))
+    (if (fx>= i k) dst (spawn-shards-loop (fx+ i 1) k (pvec-push dst (cdc-broker-start)))))
 
   ;; Start a sharded CDC broker with nshards relay actors (clamped to [1, 64]).
   (def cdc-broker-start-sharded ((nshards i64)) -> CdcShardedBroker (!actors !try)
     (let* ((k (cond ((fx< nshards 1) 1) ((fx> nshards 64) 64) (t nshards)))
-           ((empty (pvec (pid CdcCmd))) (pvec-empty))
-           (vs (spawn-shards-loop 0 k empty)))
-      (make-cdcshardedbroker k vs)))
+           ((empty (pvec (pid CdcCmd))) (pvec-empty)))
+      (make-cdcshardedbroker k (spawn-shards-loop 0 k empty))))
+
+  ;; Return the relay shard actor assigned to subscriber sid.
+  (def- sharded-brk-of ((sb CdcShardedBroker) (sid i64)) -> (pid CdcCmd)
+    (pvec-ref (cdcshardedbroker-shards sb) (_cu/swt-mod sid (cdcshardedbroker-nshards sb))))
 
   ;; Subscribe spid under unique sid on its assigned relay shard (preserves exact CdcBroker invariants).
   (def cdc-sharded-subscribe ((sb CdcShardedBroker) (sid i64) (spid (pid CdcEvent)) (init-credits i64))
     -> bool (!io !actors)
-    (let ((brk (pvec-ref (cdcshardedbroker-shards sb) (_cu/swt-mod sid (cdcshardedbroker-nshards sb)))))
-      (cdc-subscribe brk sid spid init-credits)))
+    (cdc-subscribe (sharded-brk-of sb sid) sid spid init-credits))
 
   ;; Replenish bounded item credits for subscriber sid on its assigned relay shard (caller-authenticated).
   (def cdc-sharded-ack-credits ((sb CdcShardedBroker) (sid i64) (add-c i64)) -> bool !actors
-    (let ((brk (pvec-ref (cdcshardedbroker-shards sb) (_cu/swt-mod sid (cdcshardedbroker-nshards sb)))))
-      (cdc-ack-credits brk sid add-c)))
+    (cdc-ack-credits (sharded-brk-of sb sid) sid add-c))
 
   ;; Acknowledge snapshot resync at snap-tx for subscriber sid on its assigned relay shard (caller-authenticated).
   (def cdc-sharded-ack-resync ((sb CdcShardedBroker) (sid i64) (shard i64) (snap-tx i64)) -> bool !actors
-    (let ((brk (pvec-ref (cdcshardedbroker-shards sb) (_cu/swt-mod sid (cdcshardedbroker-nshards sb)))))
-      (cdc-ack-resync brk sid shard snap-tx)))
+    (cdc-ack-resync (sharded-brk-of sb sid) sid shard snap-tx))
 
-  ;; Send one CdcPublish message to each relay shard i..k so all shards fan out in parallel.
-  (def- sharded-pub-loop ((shards (pvec (pid CdcCmd))) (i i64) (k i64) (b DbCommitBatch)) -> bool !actors
-    (if (fx>= i k)
-      t
-      (progn
-        (send (pvec-ref shards i) (CdcPublish b))
-        (sharded-pub-loop shards (fx+ i 1) k b))))
+  ;; Broadcast one CdcCmd message to every relay shard actor i..k in parallel.
+  (def- sharded-send-all ((shards (pvec (pid CdcCmd))) (i i64) (k i64) (msg CdcCmd)) -> bool !actors
+    (if (fx>= i k) t (progn (send (pvec-ref shards i) msg) (sharded-send-all shards (fx+ i 1) k msg))))
 
   ;; Publish one commit-atomic DbCommitBatch across all relay shards in parallel.
   (def cdc-sharded-publish-commit ((sb CdcShardedBroker) (b DbCommitBatch)) -> bool !actors
-    (sharded-pub-loop (cdcshardedbroker-shards sb) 0 (cdcshardedbroker-nshards sb) b))
-
-  ;; Broadcast a watermark sweep to every relay shard i..k.
-  (def- sharded-sweep-loop ((shards (pvec (pid CdcCmd))) (i i64) (k i64) (sh i64) (head-tx i64)) -> bool !actors
-    (if (fx>= i k)
-      t
-      (progn
-        (send (pvec-ref shards i) (CdcSweep sh head-tx))
-        (sharded-sweep-loop shards (fx+ i 1) k sh head-tx))))
+    (sharded-send-all (cdcshardedbroker-shards sb) 0 (cdcshardedbroker-nshards sb) (CdcPublish b)))
 
   ;; Run an authoritative ShardHeadTx watermark sweep across all relay shards.
   (def cdc-sharded-watermark-sweep ((sb CdcShardedBroker) (shard i64) (head-tx i64)) -> bool !actors
-    (sharded-sweep-loop (cdcshardedbroker-shards sb) 0 (cdcshardedbroker-nshards sb) shard head-tx))
-
-  ;; Stop every relay shard actor i..k cleanly.
-  (def- sharded-stop-loop ((shards (pvec (pid CdcCmd))) (i i64) (k i64)) -> bool !actors
-    (if (fx>= i k)
-      t
-      (progn
-        (send (pvec-ref shards i) (CdcStop))
-        (sharded-stop-loop shards (fx+ i 1) k))))
+    (sharded-send-all (cdcshardedbroker-shards sb) 0 (cdcshardedbroker-nshards sb) (CdcSweep shard head-tx)))
 
   ;; Stop all relay shards of a sharded CDC broker cleanly.
   (def cdc-sharded-stop ((sb CdcShardedBroker)) -> bool !actors
-    (sharded-stop-loop (cdcshardedbroker-shards sb) 0 (cdcshardedbroker-nshards sb))))
+    (sharded-send-all (cdcshardedbroker-shards sb) 0 (cdcshardedbroker-nshards sb) (CdcStop))))

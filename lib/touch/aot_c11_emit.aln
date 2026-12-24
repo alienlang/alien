@@ -466,44 +466,25 @@
                           (if (= desc-len 0) "1" (d desc-len)) "] = {"
                           (emit-byte-array desc) "};"))
            (void-fns (emit-void-fns (fe/mirmod-fns m) sym-prefix nil))
+           (vt-fields
+             (list "    .abi_version = 1U,"
+                   (cat "    .cap_mask = " (cu32 cap-mask) ",")
+                   (cat "    .schema_hash = " schema-hash-c ",")
+                   (cat "    .schema_desc = " sym-prefix "_schema_desc,")
+                   (cat "    .schema_desc_len = " (cu32 desc-len) ",")
+                   "    ._pad = 0U,"
+                   (cat "    .fn_init = " sym-prefix "_init,")
+                   (cat "    .fn_update = " sym-prefix "_update,")
+                   (cat "    .fn_view = " sym-prefix "_view,")
+                   (cat "    .fn_render_row = " (if has-rrow (cat sym-prefix "_render_row") "NULL") ",")
+                   (cat "    .fn_migrate = " (if has-mig (cat sym-prefix "_migrate") "NULL") "")
+                   "};" ""))
            (vtable-lines
-             (append
-               (list
-                 (cat "static const AmAotVTable " sym-prefix "_vtable_s = {")
-                 "    .abi_version = 1U,"
-                 (cat "    .cap_mask = " (cu32 cap-mask) ",")
-                 (cat "    .schema_hash = " schema-hash-c ",")
-                 (cat "    .schema_desc = " sym-prefix "_schema_desc,")
-                 (cat "    .schema_desc_len = " (cu32 desc-len) ",")
-                 "    ._pad = 0U,"
-                 (cat "    .fn_init = " sym-prefix "_init,")
-                 (cat "    .fn_update = " sym-prefix "_update,")
-                 (cat "    .fn_view = " sym-prefix "_view,")
-                 (cat "    .fn_render_row = " (if has-rrow (cat sym-prefix "_render_row") "NULL") ",")
-                 (cat "    .fn_migrate = " (if has-mig (cat sym-prefix "_migrate") "NULL") "")
-                 "};"
-                 ""
-                 (cat "const AmAotVTable " sym-prefix "_vtable = {")
-                 "    .abi_version = 1U,"
-                 (cat "    .cap_mask = " (cu32 cap-mask) ",")
-                 (cat "    .schema_hash = " schema-hash-c ",")
-                 (cat "    .schema_desc = " sym-prefix "_schema_desc,")
-                 (cat "    .schema_desc_len = " (cu32 desc-len) ",")
-                 "    ._pad = 0U,"
-                 (cat "    .fn_init = " sym-prefix "_init,")
-                 (cat "    .fn_update = " sym-prefix "_update,")
-                 (cat "    .fn_view = " sym-prefix "_view,")
-                 (cat "    .fn_render_row = " (if has-rrow (cat sym-prefix "_render_row") "NULL") ",")
-                 (cat "    .fn_migrate = " (if has-mig (cat sym-prefix "_migrate") "NULL") "")
-                 "};"
-                 ""
-                 (cat "const AmAotVTable *" sym-prefix "_get_vtable(void) {")
-                 (cat "    (void)" sym-prefix "_vtable_s;"))
-               (append void-fns
-                 (list
-                   (cat "    return &" sym-prefix "_vtable;")
-                   "}"
-                   "")))))
+             (append (cons (cat "static const AmAotVTable " sym-prefix "_vtable_s = {") vt-fields)
+               (append (cons (cat "const AmAotVTable " sym-prefix "_vtable = {") vt-fields)
+                 (append (list (cat "const AmAotVTable *" sym-prefix "_get_vtable(void) {")
+                               (cat "    (void)" sym-prefix "_vtable_s;"))
+                   (append void-fns (list (cat "    return &" sym-prefix "_vtable;") "}" "")))))))
       (append (list desc-arr "") vtable-lines)))
 
   ;; ---------------------------------------------------------------------------

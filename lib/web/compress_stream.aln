@@ -21,21 +21,11 @@
   (import web.compress_core :as cmpc)
 
   ;; Streaming container coding supported in Wave 8 (gzip for offline sidecars, zlib for future transport).
-  (data StreamCoding
-    (StreamGzip)
-    (StreamZlib))
+  (data StreamCoding (StreamGzip) (StreamZlib))
 
   ;; Opaque running state of one streaming compression handle (O(1) memory between pushes).
-  (struct CStreamSt
-    (coding StreamCoding)
-    (level i64)
-    (crc i64)
-    (adler i64)
-    (total i64)
-    (pbits i64)
-    (pcnt i64)
-    (started bool)
-    (finished bool))
+  (struct CStreamSt (coding StreamCoding) (level i64) (crc i64) (adler i64) (total i64)
+    (pbits i64) (pcnt i64) (started bool) (finished bool))
 
   ;; Affine streaming compression handle (:out holds the last push/finish result).
   (type CStream (!record (:st CStreamSt) (:out (res/Result str str))))
@@ -166,11 +156,7 @@
   ;; ===========================================================================
 
   ;; O(1)-memory running state for E4 chained 64 KiB SHA-256 digest (32 B hash + <=64 KiB reassembly buffer).
-  (struct SidecarDigest
-    (h str)
-    (buf str)
-    (chunks i64)
-    (total i64))
+  (struct SidecarDigest (h str) (buf str) (chunks i64) (total i64))
 
   ;; Initialize E4 digest with h_0 = SHA-256("aw8/sidecar-digest/v1").
   (def sidecar-digest-new () -> SidecarDigest
