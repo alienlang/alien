@@ -14,9 +14,12 @@ Runnable examples demonstrating **AlienBrowser**: the live zero-import Retina Hi
 
 Try it live at **[https://alienlang.github.io/alien/browser/](https://alienlang.github.io/alien/browser/)**!
 Compiled to `wasm32-web` with **0 Wasm imports** (universal `--wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call`):
-- Lean Split Live Web (`alien_browser_web.wasm`): **`751.0 KiB` raw / `307.5 KiB` gz9** (`0` polymorphic runtime fns, `-70.8%` cold gz / `-72.5%` raw smaller than Full, `0/52` banned cold modules, HTTP-200 exact-byte cold Wasm + `0` cold ImgDec/JS/Media/AI/Full Wasm fetches + `0` HTTP errors + cold `aml://home` boot + deep-link `?url=aml://html-js-demo` lazy `alien_browser_js.wasm` boot with JS-executed `.ready` RGB pixel diff verified live on iPhone 17 Pro iOS 26.5 Simulator Mobile Safari `?v=18.1`).
-- Dedicated **64 MiB** stateless image/SVG/GIF decode sandbox (`alien_browser_imgdec.wasm`, `--wasm-max-pages 1024 --wasm-no-eh`): **`681.3 KiB` raw / `276.3 KiB` gz9**.
-- Lazy On-Demand JS worker (`alien_browser_js.wasm`): **`754.0 KiB` raw / `292.4 KiB` gz9**; Lazy On-Demand Media & Tools (`alien_browser_media.wasm`): **`1.32 MiB` raw / `512.2 KiB` gz9**; Unified Full (`alien_browser.wasm`, 66 Wasm fn exports (+ memory): 50 `browser_*` C-ABI + 16 runtime functions, plus memory): **`2.66 MiB` raw / `1.03 MiB` gz9**.
+- [Recorded Wasm sizes](../../bench/browser/results.json), gzip level 9, excluding fonts and demo content:
+  - Lean Web (`alien_browser_web.wasm`): `312.9 KiB`.
+  - Separate image decoder (`alien_browser_imgdec.wasm`, 64 MiB sandbox): `274.5 KiB`.
+  - Lazy JS worker (`alien_browser_js.wasm`): `274.7 KiB`.
+  - Lazy media and tools (`alien_browser_media.wasm`): `517.5 KiB`.
+  - Unified full build (`alien_browser.wasm`): `1,069.7 KiB`.
 - **Real URL loading & forgiving HTML5/CSS4/JS-DOM engine (`browser.web_engine`):** Enter real `https://` URLs (`example.com`, `info.cern.ch`, `lite.cnn.com`, `text.npr.org`, `en.wikipedia.org/wiki/...`) or `aml://home`, with `sec_url` SSRF auditing, sleek top loading progress indicator, clickable links with hover preview, smooth wheel/touch scroll, and graceful ignore of unknown tags/CSS/ES2024 syntax.
 - **Crisp Retina HiDPI TrueType typography:** Pure-Alien `lib/ttf.aln` + `browser.glyph_atlas` rendering SIL OFL 1.1 subsetted `sans.ttf`, `bold.ttf`, and `mono.ttf` (`51 KiB` gz total) at exact `devicePixelRatio` physical pixels (`8.3 ms` 1600x1000 scroll repaint), plus opt-in slot 3 fallback chaining via `ttf/ttf-with-fallback`.
 - **Live Markup (`</>`) & DevTools (`⚙`) drawers:** Edit HTML, CSS, JS, or AML live with immediate keystroke rerendering, plus read-only DevTools security/DOM inspection (**850** public / **871** total Lean 4.36.0 `0 sorry` proofs, **1,729/1,729** security assertions, **25.0M** fuzz trials, **180** offline corpus pages covering authored fixtures and real-world layouts, **285/285** Gate 25 WPT/html5lib/Acid2/layout-snapshot checks).

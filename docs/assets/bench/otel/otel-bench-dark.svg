@@ -73,6 +73,6 @@
   <rect x="60" y="442" width="192" height="14" rx="4" fill="#21262d"/>
   <rect x="60" y="442" width="95" height="14" rx="4" fill="#d29922"/>
   <text x="372" y="454" text-anchor="end" class="v" fill="#8b949e">191.9k req/s</text>
-  <text x="14" y="484" class="n" fill="#8b949e">Source: bench/otel/results.json (lower=better</text>
-  <text x="14" y="502" class="n" fill="#8b949e">for W1-W3b; higher=better for W6; W5 #1; W4/W7 WIP)</text>
+  <text x="14" y="484" class="n" fill="#8b949e">bench/otel/results.json: lower W1-W3b, higher W6</text>
+  <text x="14" y="502" class="n" fill="#8b949e">Not shown: W4 vs C++ and W7a vs Go trail.</text>
 </svg>

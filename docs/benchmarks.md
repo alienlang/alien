@@ -256,18 +256,18 @@ Full methodology, per-row hardware counters, and disassembly-grounded root cause
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang/rattle-toolchain-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang/rattle-toolchain-light.svg"><img src="assets/bench/lang/rattle-toolchain-light.svg" alt="Alien vs Rattle: Toolchain, Binary Size, Self-Compile and Core Systems" width="390"></picture>
 </p>
 
-- **Current Canonical Tally (`63` canonical rows across 5 categories; sweep-or-ceiling policy; `zlib` rows refreshed on `origin/main` `b3227febad`):** **39 `#1 vs Rattle`**, **2 `Tie (hardware ceiling)`**, and **22 `Active WIP (optimization in progress)`**.
+- **Current Canonical Tally (`63` canonical rows across 5 categories; sweep-or-ceiling policy; `zlib` Alien rows refreshed on `51d2c3c6fd` against recorded Rattle reference medians on the same host/protocol and live `c_libz`):** **39 `#1 vs Rattle`**, **2 `Tie (hardware ceiling)`**, and **22 `Active WIP (optimization in progress)`**.
 - **Category 1: AWFY 14/14 (`11 #1`, `3 Active WIP`, `1.603x` faster geomean vs Rattle best; `1.647x` GCC, `1.812x` Clang, `2.056x` Rust):**
-  - **Wins (`#1 vs Rattle`):** `Richards`, `DeltaBlue`, `NBody`, `Mandelbrot`, `Sieve`, `Queens`, `Permute`, `PermuteNoFold`, `Towers`, `Bounce`, `List`, `Storage`.
+  - **Wins (`#1 vs Rattle`):** `Richards`, `DeltaBlue`, `NBody`, `Mandelbrot`, `Sieve`, `Queens`, `Permute`, `Towers`, `Bounce`, `List`, `Storage` (plus anti-constant-folding control variant `PermuteNoFold`, excluded from canonical 14/63 totals).
   - **Trailing (`Active WIP (optimization in progress)`):** `CD`, `Havlak`, `Json`.
-- **Category 2: Alien Mesh Ray Tracer (`3/3 = 100% #1 vs Rattle and C`):** `bvh_torus_1t`, `mesh_render_640x480_1t`, and `mesh_render_640x480_8t` (`7.60x` 8-core scaling).
+- **Category 2: Alien Mesh Ray Tracer (`3/3 = 100% #1 vs Rattle and C`):** `bvh_torus_1t`, `mesh_render_640x480_1t`, and `mesh_render_640x480_8t` (`7.18x` 8-core scaling).
 - **Category 3: Core Systems & Stdlib Micros (`8 #1`, `0 Tie`, `3 Active WIP`):**
   - **Wins (`#1 vs Rattle`):** `fib42`, `int_loop`, `vec_i32`, `sort_i64`, `text_i64`, `sha256_2m`, `json_xlang`, `sexp_audit`.
   - **Trailing (`Active WIP (optimization in progress)`):** `vec_f64_scalar`, `vec_f64_simd`, `hashmap_u64`.
 - **Category 4: Rattle Flagship Examples (`10 #1`, `1 Tie`, `14 Active WIP`):**
   - `exprc` (**`2/2 #1`**), `rounding` (`Tie`), `zlib` (`8/18 #1` vs Rattle; side by side **`11/18 #1`** vs pure Rattle `rattle_faster` and **`8/18 #1`** vs AVX-512 `asm fn` `rattle_asm`, `18/18` faster than `c_libz`; Alien uses **2.9x-7.0x** lower peak RSS), and `ray_tracer` (`4` `Active WIP` vs 8-wide AVX2 ray-packet BVH8).
 - **Category 5: Compiler, Binary Size, Startup & Self-Compile (`7 #1`, `1 Tie`, `2 Active WIP`):**
-  - **Wins & Tie:** Stripped `empty`/`hello` binaries (**5.52x** / **6.86x** smaller: `9.8` / `9.9 KB` vs `54.3` / `67.8 KB`), cold release compile `hello` (**3.51x-3.84x** faster) & `fib42` (**4.39x** faster), Stage-3 self-compile fixed point (**16.1 s** 1T vs **48.0 s** 24T = **2.98x** faster; **3.22x** smaller compiler binary), `startup_hello`, and `startup_empty` (`Tie`).
+  - **Wins & Tie:** Stripped `empty`/`hello` binaries (**5.54x** / **6.88x** smaller: `9.8` / `9.9 KB` vs `54.3` / `67.8 KB`), cold release compile `hello` (**3.97x** 8T / **4.27x** 1T faster) & `fib42` (**4.39x** faster), Stage-3 self-compile fixed point (**17.59 s** wall under default ~4-core parallel M4b vs Rattle 24-thread **48.0 s** = **2.73x** faster wall time; **70.42 s** 1-core pinned CPU time; **3.14x** smaller compiler binary), `startup_hello`, and `startup_empty` (`Tie`).
   - **Trailing (`Active WIP (optimization in progress)`):** `compile_json_xlang` and `compile_awfy_all14`.
 
 ## 4. Concurrency Comparison (`--acr`, 6 Languages)
@@ -375,7 +375,7 @@ Measured CPU training, fused kernel, and quantized LLM inference benchmarks for 
 - **Training & KV decode:** Runs MiniGPT training step **2.73x faster** (**1.40 ms** vs 3.84 ms) and GPT-2 KV decode **2.35x faster** (**0.097 ms/tok** vs 0.227 ms/tok).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 
-- **Graph-compile endpoints (`bench/ml/results.json`):** median plan **0.032 ms** vs `50.7 ms` (**1,562x**), cold-first plan **0.087 ms** vs `55.1 ms` (**632x**), and fused block **0.155 ms** vs `2,207 ms` (**14,264x**).
+- **Graph-compile endpoints (`bench/ml/results.json`):** median plan **0.032 ms** vs `55.6 ms` (**1,715x**), cold-first plan **0.087 ms** vs `834.8 ms` (**9,634x**), and fused block **0.142 ms** vs `3,344 ms` (**23,612x**).
 
 <details>
 <summary>Full Alien-ML CPU & quantized inference tables</summary>
@@ -1097,8 +1097,8 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
     - Explicit `ALIEN_ML_CP_AC=1` selective checkpointing cuts VRAM further (`110.8/62.3/68.0/47.4 GiB`) at `166.1 ms` DP4 (`1.65x`), `318.5 ms` `32K` (`1.16x`), `761.0 ms` `64K` (`1.03x`), and `1,118.0 ms` `128K` (`0.962x`).
     - Standalone FA4 diagnostic wins (same-run diagnostic vs cuDNN `9.12`, outside committed 39-cell JSON): `S=4096/8192/16384` causal bwd (`873` vs `867 TF` `1.007x`, `1,150` vs `1,116 TF` `1.031x` at `B=2`, `1,142` vs `1,086 TF` `1.051x` at `B=1`, `1,258` vs `1,216 TF` `1.034x`) and `S=2048/4096/8192 c=1` fwd (`1.09x-1.46x`).
     - Chunk-weighted CP4 ZigZag bwd estimates (same-run diagnostic vs cuDNN `9.12`, outside committed JSON, Active WIP; CP4 training beats PyTorch): `64K` `16L` `243.99` vs `236.64 ms` (`+7.36 ms`), `128K` `8L` `475.19` vs `455.42 ms` (`+19.77 ms`).
-    - Standalone FA4 diagnostic deficits (Active WIP): `B=4 S=2048 c=1` bwd (`0.943x`), `S=8192 c=0` fwd/bwd (`0.998x`/`0.955x`), `S=16384 c=1` fwd (`0.959x`), `S=16384 c=0` fwd/bwd (`0.928x`/`0.945x`), and `S=32768 c=1` fwd (`0.954x`).
-  - PyTorch DP4 step breakdown (untimed probe, GPU ms): forward **32.0 ms**, backward + DDP AR **112.8 ms**, clip **19.4 ms**, AdamW **109.7 ms** (`foreach` chosen over fused: `3.85` vs `11.77 ms` on `0.252B` fp32 params; timed loops have no per-step host sync or extra loss collective).
+    - Standalone FA4 diagnostic deficits (same-run log-only diagnostic outside committed 39-cell JSON, Active WIP): `B=4 S=2048 c=1` bwd (`0.943x`), `S=8192 c=0` fwd/bwd (`0.998x`/`0.955x`), `S=16384 c=1` fwd (`0.959x`), `S=16384 c=0` fwd/bwd (`0.928x`/`0.945x`), and `S=32768 c=1` fwd (`0.954x`).
+  - PyTorch DP4 step breakdown (untimed probe outside committed 39-cell JSON, GPU ms): forward **32.0 ms**, backward + DDP AR **112.8 ms**, clip **19.4 ms**, AdamW **109.7 ms** (`foreach` chosen over fused: `3.85` vs `11.77 ms` on `0.252B` fp32 params; timed loops have no per-step host sync or extra loss collective).
   - Verification (3 evidence tiers; all 5 GPU/ML source SHA-256s match verbatim across Tier 2 live GPU runs):
     - Tier 1 (4xB300 benchmark JSON, `AC=1`, 2L CP4 parity): captured before the final comment, `qk_scale >= 1e-37f`, and SHM post-reply `clock_gettime` patches (not re-timed on 4xB300); the JSON M15 verifier `script_sha256` was updated post-capture when adding the `1e-40` G2c check (run live in Tier 2).
     - Tier 2 (live GPU verification, matching all 5 GPU/ML source SHA-256s, predating the host SHM deadline patch): 4xB300 (`14/14` `ptxas 13.0` 0-spill, Checks A-H incl. `1e-40`/`1e8` G2c, `DET_PARITY`, 4/4 `compute-sanitizer 13.0`) + 2xA100-80GB (0-skip Check H, `initcheck`, CP2/OOM-guard, M11 PP2, verbatim `nvcc 13.0` PTX).
@@ -1223,35 +1223,25 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
     - `Qwen3-8B` BF16 (**6/6**: 4 clear wins + 2 parity): `W1` **89.5 tok/s** (`+4.2%`), `W2_c16` **939.0** (`+1.1%`), `W2_c64` **1,874.2** (`+0.1%` parity), `W2_c128` **2,117.7** (`+1.3%`), `W3` **2,679.0 tok/s** (`+6.9%` vs SGLang `2,505.9`), `W4` **1,324.9** (`+0.0%` parity, TPOT p99 **28.54 ms**).
     - `Llama-3.1-8B` AWQ W4A16 (**6/6**: 5 clear wins + 1 arrival-capped parity, True A-B-B-A vs vLLM): `W1` **192.1 tok/s** (`+7.2%`), `W2_c16` **1,402.4** (`+7.3%`), `W2_c64` **1,963.5** (`+10.9%`), `W2_c128` **2,100.6** (`+13.9%`), `W3` **2,867.4 tok/s** (`+18.7%` vs vLLM `2,415.1`), `W4` **1,417.7 tok/s** vs vLLM `1,421.8` (`-0.29%` arrival-capped parity, TTFT p99 `419.2` vs `441.3 ms`, `-5.0%`).
     - `Qwen3-8B` AWQ W4A16 (**6/6**: 5 clear wins + 1 arrival-capped parity vs vLLM): `W1` **180.8 tok/s** (`+9.0%`), `W2_c16` **1,366.3** (`+8.4%`), `W2_c64` **1,930.6** (`+11.5%`), `W2_c128` **2,073.3** (`+13.9%`), `W3` **2,772.3 tok/s** (`+22.4%` vs vLLM `2,264.5`), `W4` **1,406.6 tok/s** vs vLLM `1,411.0` (`-0.31%` arrival-capped parity).
-  - **Hopper H100 `sm_90a` Inference Kernels (`43` core zero-spill Pure-Alien `.aln -> PTX 8.5` kernels in
-    [`lib/ml/`](../lib/ml/) + [`ext/ml/hopper/`](../ext/ml/hopper/), `0/0/0/0` `compute-sanitizer`):**
-    [`fused_qkv_rope`](../bench/ml/results_h100_fused_qkv_rope.json) (`10/10W` vs PT & `torch.compile` CG),
-    [`kv_quant_decode`](../bench/ml/results_h100_kv_quant_decode.json) (`9/9W` INT8, `9/9W` FP8, BF16
-    `5W/2T/2L`), [`fp8_quant_fused`](../bench/ml/results_h100_fp8_quant_fused.json) (`8/8W` vs PT CG;
-    `6W/2L` vs `torch.compile`), [`fused_swiglu`](../bench/ml/results_h100_fused_swiglu.json) (`8/8W` vs PT
-    CG; `3W/3T/2L` vs `torch.compile`), and
-    [`m41_flash_decode`](../bench/ml/results_h100_m41_flash_decode.json) (`7W/3T/1L`), plus [Hopper
-    microkernels](../bench/ml/results_hopper_soc_dual_arch_oss.json) (FP8 Grouped GEMM **1,335.7 TF**
-    `1.086x`, Persistent FA3 FP8 **615.4 TF** `S=2048` / **725.9 TF** `S=16384` `jag_attn_fwd`
-    `1.899x-2.287x` SDPA, BF16 Dense `1.099x`, `residual_rmsnorm` **2.160 TB/s** `88.3%` peak), plus
-    extended Pure-Alien Hopper suites (`30/30` `.aln -> PTX 8.5` zero-spill, `30/30` kernels `0/0/0/0`
-    `compute-sanitizer` on live H100:
-    [`m40_moe_gate_dispatch`](../bench/ml/results_h100_m40_moe_gate_dispatch.json) **4/4** `5.36x-7.27x` PT
-    CG / `1.42x-2.41x` compile; [`w4a16_llama3_8b`](../bench/ml/results_h100_w4a16_llama3_8b_oss.json) **7/7
-    WIN** (`0 Active WIP`, Pure-Alien `.aln -> PTX`, `1.34x-11.00x` vs `int4pack` CG and `1.03x-1.65x` vs
-    strongest compiled/dequant CG, `0/0/0/0` H100 unfiltered `compute-sanitizer`);
-    [`embed`](../bench/ml/embed/results_h100.json) `5W/1T/0L` padded CG, `1W/1T/4L` sorted compile;
-    [`oss_frameworks`](../bench/ml/results_h100_oss_frameworks.json) **45W/0T/0L** vs PT native CG
-    (`1.10x-1.38x` BF16; up to `370.9x` on 8B W8A16 `s512` where native PT uses decode-oriented
-    `_weight_int8pack_mm` vs Alien W8 dequant + cuBLASLt), **24W/9T/12L** vs strongest
-    compiled/dequant/gptfast/int4pack CG across all `114` required arms under 3 alternating matched subpairs
-    (`PyTorch 2.11.0+cu128` / `Triton 3.6.0` vs prior `2.17.0a0` / `3.8`; Pure-Alien `.aln -> PTX` `29`
-    `sm_80` / `40` `sm_90a` zero-spill kernels: `16/45` cells `pure_alien` GEMMs, `16/45`
-    `pure_alien_dequant_cublaslt`, `13/45` `cublaslt_bf16`, `45/45` Pure-Alien attention/epilogues with `0`
-    PyTorch SDPA fallback on `llama3_1b`; `51/51` H100 & `39/39` A100 op-oracles; `0/0/0/0` dual-arch
-    unfiltered `compute-sanitizer` [`24/24` A100 Pure-Alien; `28/28` H100 Pure-Alien 4-tool + `4/4` mixed
-    cuBLASLt `memcheck`/`racecheck`, closed-source `libcublasLt` `initcheck`/`synccheck` excluded]; `17/17`
-    H100 & `11/11` A100 live traps; all `21` non-WIN cells marked `Active WIP (optimization in progress)`)).
+  - **Hopper H100 `sm_90a` Inference Kernels (`43` core zero-spill Pure-Alien `.aln -> PTX 8.5` kernels in [`lib/ml/`](../lib/ml/) + [`ext/ml/hopper/`](../ext/ml/hopper/), `0/0/0/0` `compute-sanitizer`):**
+    - Core matched kernel suites (wins, ties and losses):
+      - [Fused QKV and RoPE](../bench/ml/results_h100_fused_qkv_rope.json): 10 wins against both PyTorch and compiled CUDA Graphs.
+      - [Quantized KV decode](../bench/ml/results_h100_kv_quant_decode.json): nine wins each for INT8 and FP8. BF16 has five wins, two ties and two losses.
+      - [Fused FP8 quantization](../bench/ml/results_h100_fp8_quant_fused.json): eight wins against PyTorch CUDA Graphs, six wins and two losses against `torch.compile`.
+      - [Fused SwiGLU](../bench/ml/results_h100_fused_swiglu.json): eight wins against PyTorch CUDA Graphs, three wins, three ties and two losses against `torch.compile`.
+      - [Flash decode](../bench/ml/results_h100_m41_flash_decode.json): seven wins, three ties and one loss.
+      - [MoE dispatch](../bench/ml/results_h100_m40_moe_gate_dispatch.json): four wins. See also the [Hopper microkernel results](../bench/ml/results_hopper_soc_dual_arch_oss.json).
+      - The trailing kernels remain Active WIP.
+    - Extended Pure-Alien Hopper synthetic-scope harnesses (`30/30` `.aln -> PTX 8.5` zero-spill, `30/30` kernels `0/0/0/0` `compute-sanitizer` on live H100; synthetic fixed-KV / block-stack scopes, distinct from full end-to-end live serving):
+      - [`w4a16_llama3_8b`](../bench/ml/results_h100_w4a16_llama3_8b_oss.json) (`benchmark_scope: "synthetic_fixed_kv_forward_pass"`): **7/7 WIN** (`0 Active WIP`, Pure-Alien `.aln -> PTX`, `1.34x-11.00x` vs `int4pack` CG and `1.03x-1.65x` vs strongest compiled/dequant CG, `0/0/0/0` H100 unfiltered `compute-sanitizer`).
+      - [`embed`](../bench/ml/embed/results_h100.json) (`benchmark_scope: "synthetic_block_stack_matched_seq_dist"`, vLLM not installed on capture host): **6W/0T/0L** across all three baselines (`1.20x-2.42x` padded CG, `1.19x-1.47x` sorted CG, `1.079x-1.303x` `pytorch_sorted_compile_cg`; `0 Active WIP`).
+      - [Framework comparisons](../bench/ml/results_h100_oss_frameworks.json) use a shared layer and fixed KV cache, not a full serving workload.
+        - Native PyTorch CUDA Graphs: Alien leads on all 45 cells. The native INT8 path uses a decode-oriented operator.
+        - Strongest compiled or alternative baseline: 24 wins, nine ties and 12 losses. All 21 non-wins remain Active WIP under this suite's rule.
+        - Of the 45 GEMMs, 16 use pure Alien, 16 use Alien dequantization with cuBLASLt and 13 use cuBLASLt BF16. All attention and epilogue kernels use Alien.
+    - Provisional offline-host PyTorch captures (`benchmark_status: "provisional_offline_host_pytorch"`, quarantined pending rerun against a pinned public PyPI PyTorch wheel on an internet-connected GPU host):
+      - Hopper RecSys ([`results_h100_recsys.json`](../bench/ml/results/results_h100_recsys.json)): **43/43 WIN (100.0%)**, `0` ties, `0` Active WIP (`32` cells `>= 1.03x`, `11` cells `1.00x-1.03x`).
+      - Pure-Alien A100 core ML kernels ([`results_a100_p1b_pure_aln.json`](../bench/ml/results/results_a100_p1b_pure_aln.json)): **51/54 WIN**, `3` ties, `0` Active WIP; Hopper PR1 ops ([`results_h100_pr1_ops.json`](../bench/ml/results_h100_pr1_ops.json)): **23/24 WIN**, `1` tie, `0` Active WIP.
   - **[`AlienDW-GPU`](designs/ml/alien-dw-gpu-design.md) (`sm_80`+`sm_90a`, `0` `.cu`/`.cuh` files, `76/76`
     0-spill PTX 7.8/8.5, `16/16` Gate-M split-alloc `compute-sanitizer` runs clean, `0/0/0/0` Layer-1+CUPTI
     Gate-Z in unified 3/3 cold-process passing runs per GPU, `78` public / `157` total Lean 4 proofs in
@@ -1279,7 +1269,7 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
     **5.7x-10.2x** faster), **7/7 `#1`** `Qwen3-32B-AWQ` (`12.59 s` boot, **7.9x-14.3x** faster), and **4/7
     `#1`** + `2` tie `Llama-3.1-70B-AWQ` (`19.63 s` boot, **9.2x-15.4x** faster; `W1` `Active WIP`) vs
     `vLLM 0.35.0` and `SGLang 1.0.0`.
-  - **[`AlienMoE`](designs/ml/alien-moe-design.md) (`0`-spill `sm_80`+`sm_90a`, `0/0/0/0` `compute-sanitizer`, `113` Lean 4 proofs, [`A100`](../bench/ml/moe/results_a100_alien_moe.json) · [`H100`](../bench/ml/moe/results_h100_alien_moe.json)):** Dual-arch Mixture-of-Experts grouped-GEMM & dispatch engine sweeping **`86/86` (`100.0% #1`)** across both A100 and H100 (**23/23** uniform eager + **8/8** Zipf + **12/12** matched CUDA Graph decode on both CUDA-event and host wall-clock on each GPU).
+  - **[`AlienMoE`](designs/ml/alien-moe-design.md) (historical pre-port CUDA C++ baseline; `0`-spill `sm_80`+`sm_90a`, `0/0/0/0` `compute-sanitizer`, `113` Lean 4 proofs, [`A100`](../bench/ml/moe/results_a100_alien_moe.json) / [`H100`](../bench/ml/moe/results_h100_alien_moe.json)):** Dual-arch Mixture-of-Experts grouped-GEMM & dispatch engine sweeping **`86/86` (`100.0% #1`)** across both A100 and H100 (**23/23** uniform eager + **8/8** Zipf + **12/12** matched CUDA Graph decode on both CUDA-event and host wall-clock on each GPU).
     - **Status of these numbers:** the `86/86` sweep, `0/0/0/0` `compute-sanitizer`, and A100/H100 JSON
       artifacts were measured on the pre-port nvcc-built CUDA engine and are a **historical pre-C3 baseline
       pending live GPU re-certification** of the current Pure-Alien GIR PTX engine (62/62 kernels statically
@@ -1322,13 +1312,13 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
       - Kernel-bearing footprints: **48.9 KB** (`48,945 B`) stripped `w7_lib.wasm` (`0` imports), **151.0 KB** (`151,008 B`) x86-64 `--lib`, **125.9 KB** (`125,880 B`) AArch64 `--a64-dotprod --lib`, and **90.9 KB** (`90,896 B`, `61.2 KB` `.text`) compiled `kernels_q8.aln` object (empty zero-`export-c` `--lib` runtime stubs: `3,312 B` x86-64, `3,720 B` AArch64, `2,794 B` Wasm32).
       - x86-64 native resident `Q8_0` dot (`K=2048`): **412 ns** vs Clang `-O2` C11 `365 ns` (`Active WIP`); resident `64x2048` GEMV **25.4 us** vs `23.1 us` (`Active WIP`).
       - Wasm32 Node resident `Q8_0` dot (`K=2048`): **843 ns** vs C11 SIMD128 `804 ns` (`Active WIP`, `O(1)` memory); resident `64x2048` GEMV **50.7 us** vs `33.3 us` (`Active WIP`).
-    - Beats `llama.cpp` across all `Qwen2.5-0.5B Q8_0` decode threads (`t=1/4/8`: `+2.4% / +18.6% / +30.7%`)
+    - Single-trial VM CPU captures compared against `prior_baseline_not_remeasured_this_run` `llama.cpp` and `whisper.cpp` baselines: beats `llama.cpp` across all `Qwen2.5-0.5B Q8_0` decode threads (`t=1/4/8`: `+2.4% / +18.6% / +30.7%`)
       and `t=8` prefill (`+1.2%`), sweeps `#1` across all `Llama-3.2-1B Q4_K_M` prefill threads
       (`t=1/4/8`) + `t=4/8` decode (`+0.8% / +9.5%`) and Metal across all models, and sweeps `#1` on
       `Whisper tiny.en` vs portable NEON `whisper.cpp` (`-16.3% / -24.9% / -37.0%`) while beating Apple AMX
       at `t=8` (`-30.0%`). Live same-host `-ffp-contract=off` vs `fast` counter proofs verify the exact
       contract/hardware ceilings on the 5 remaining CPU cells (`0-ULP` no-FMA contract, frozen Layout-3 zero
-      load-time repacking on single-core DRAM prefetcher, and `62` pinned Lean 4 obligations).
+      load-time repacking on single-core DRAM prefetcher, and `62` pinned Lean 4 obligations); `Qwen2.5-0.5B` `t=1/4` prefill and `Llama-3.2-1B` `t=1` decode remain `Active WIP`.
 - **Single-GPU A100-80GB Multimodal Inference (`BF16` vs PyTorch `2.6.0+cu124` `torch.compile`; [`results_a100_multimodal_oss.json`](../bench/ml/results_a100_multimodal_oss.json)):**
   - Whisper Large v3 (`1.55B`): **22.21x** (`B=1`, `195.9` vs `4,351.7 ms`), **14.59x** (`B=4`), **11.76x** (`B=8`).
   - Qwen3-VL-8B ViT: **1.82x** (`224x224`), **1.41x** (`448x448`), **1.34x** (`768x512`), **1.13x** (`1024x1024`).
@@ -1347,7 +1337,7 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
 - **Single-GPU A100-40GB Multi-Task Vector-Leaf GPU GBDT (missing-value routing, 1 CUDA Graph vs PyTorch `2.8.0+cu128`; [`results_a100_gbdt_multitask.json`](../bench/ml/results/results_a100_gbdt_multitask.json)):**
   - Depth-6 multi-task training (`F=64`): `100k T=4` **11.81 ms** (**20.36x** CG, **20.78x** eager), `500k T=4` **48.67 ms** (**26.77x** CG), `500k T=8` **93.65 ms** (**24.58x** CG), `1M T=4` **100.27 ms** (**39.47x** CG, **40.27x** eager), and `1M T=8` **195.57 ms** (**36.03x** CG, **36.76x** eager).
   - 100-tree 8-task single-traversal inference (`F=64`): `100k` **262.8 us** (**26.81x** CG `7.05 ms`, **160.89x** eager; `3.04B` task-preds/s) and `1M` **2,697.0 us** (**11.60x** CG `31.27 ms`, **15.74x** eager; **0** PyTorch wins across all 7 cells).
-- **Single-GPU A100 Real-World CTR & Sequential RecSys E2E Training (`CUDA` vs PyTorch `2.17.0a0`;
+- **Single-GPU A100 Real-World CTR & Sequential RecSys E2E Training (`CUDA` vs offline-host PyTorch `2.17.0a0`, `provisional_offline_host_pytorch`;
   [`results_a100_recsys_realworld_e2e.json`](../bench/ml/results/results_a100_recsys_realworld_e2e.json)):**
   DLRM-v2 CTR (3 epochs, `logloss_diff = 2.02e-09`, `auc_diff = 0.0`) runs in **40.26 ms/epoch** vs PyTorch
   `218.58 ms` (**5.43x** faster); jagged HSTU sequential training (8 epochs, `logloss_diff = 3.05e-09`,
@@ -1492,20 +1482,27 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   [AlienDB Internals](db-internals.md#11-head-to-head-benchmarks-7-databases--mobile-hardware),
   [AlienDB Mobile results](../bench/db_mobile/results.json),
   [R2 mmap JSON](../bench/db_mobile/results_r2_mmap.json),
+  [R2 vector JSON](../bench/db_mobile/results_r2_vector.json),
   [W3/W4 JSON](../bench/db_mobile/results_w3w4.json),
   [W7 vector JSON](../bench/db_mobile/results_w7_vector.json),
   [sizes JSON](../bench/db_mobile/results_sizes.json), [seal JSON](../bench/db_mobile/results_seal.json),
   [AlienDB Mobile Guide](db-mobile.md)):
   - **AlienDB Mobile (`-O1` profile gz9 footprints, `0` dead runtime leaks):** `local` **144.3 KiB** Wasm32 / **344.5 KiB** AArch64; `core` **184.1 KiB** Wasm32 / **436.9 KiB** AArch64; `search` **242.0 KiB** Wasm32 / **557.5 KiB** AArch64; `full` **301.0 KiB** Wasm32 / **680.2 KiB** AArch64.
   - **AlienDB Mobile vs SQLite3 `3.34.1` WAL+FTS5 (`100k` docs, `8,000` keystrokes, exact parity):**
-    - Search, bulk load & batch leads: bulk load **6.21 s** (**1.66x** vs `10.32 s`), 1-2 char prefix **3.50 / 22.08 us** p50/p99 (**35.0x / 121.2x**), 3+ char prefix **2.29 / 33.13 us** p50/p99 (**40.8x / 75.2x**), static-rank 1-2 char **1.07 / 2.18 us** p50/p99 (**18,799x / 18,462x**), BM25 **9.88 / 127.10 us** p50/p99 (**48.3x / 589.5x**), 50-row range **5.57 us** (**2.42x**), 1k-row update **0.90 ms** (**59.3x**), and zero-copy reopen **3.76 ms**.
-    - POSIX `mmap` zero-copy reopen, `ADMS v2` block-CRC lazy open & O(1) dirty RAM (`results_r2_mmap.json`,
-      isolated reopen): `100k` warm lazy block-CRC reopen **0.485 ms** (**#1**, **1.15x** faster than
-      SQLite3 `mmap=512M` `0.559 ms`, `open+q1` **0.518 ms** = **1.12x** vs `0.581 ms`, **64** minor faults
-      matching SQLite3, **800 KiB** anon RAM, **4.87 MiB** VmHWM, warm `q100` **0.122 ms** = **5.05x** vs
-      `0.616 ms`), evicted `q1` **1.048 ms** (**1.82x** vs `mmap=512M` `1.905 ms`), evicted `q100` **1.327
-      ms** (**1.75x** vs `mmap=512M` `2.325 ms`, **13.8x** vs `mmap=0` `18.38 ms`), and evicted
-      `open+q1+q100` **6.061 ms** (**3.37x** faster than SQLite3 `mmap=0` `20.41 ms`).
+    - Matched search, bulk load & batch (`results.json`):
+      - Bulk load **1.29 s** (`1,294.36 ms`, **6.34x** vs `8.21 s`), 1-2 char match-set **4.03 / 41.49 us** p50/p99 (**19.5x / 4.8x**), 3+ char match-set **1.82 / 31.42 us** (**29.8x / 5.2x**), static-rank 1-2 char **0.75 / 1.27 us** (**18,324x / 16,048x**), 50-row range **2.88 us** (**2.67x**), 1k-row update **0.43 ms** (**63.2x**), and zero-copy `search-seg-open-view` **1.24 ms** (vs SQLite3 `0.738 ms`, full ADMF CRC32C vs unverified page-1 read).
+      - Separately ranked product BM25 arm (different ranking semantics, no "faster than" claim): Alien **8.80 / 113.86 us** p50/p99 vs SQLite3 FTS5 `309.12 / 54,778.21 us`.
+    - POSIX `mmap` zero-copy reopen & `ADMS v2` block-CRC lazy open (`results_r2_mmap.json`, 7 interleaved trials/arm, isolated reopen):
+      - Warm cache, 100k rows: Alien opens in `0.597 ms` vs SQLite3 `0.614-0.621 ms`. Including reads changes the ranking (Active WIP):
+        - Open and first query: `0.657 ms` vs `0.635-0.638 ms`.
+        - First 100 queries: `1.241 ms` vs `0.420-0.524 ms`. Repeating after block verification takes `0.150 ms` in Alien.
+        - Total: `1.901 ms` vs `1.028-1.156 ms`.
+      - Evicted cache, 100k rows (`mincore_res=0`). SQLite3 times below use `mmap=0` and `mmap=512m`, respectively:
+        - Open: `1.173 ms` vs `1.014 ms` and `1.001 ms` (Active WIP).
+        - Open and first query: `1.835 ms` vs `1.868 ms` and `2.840 ms`.
+        - First 100 queries: `4.055 ms` vs `16.589 ms` and `1.843 ms` (Active WIP vs mapped SQLite3).
+        - Total: `5.813 ms` vs `18.403 ms` and `4.683 ms` (Active WIP vs mapped SQLite3).
+      - `100k` search `mmap` reopen (cross-semantics per `ranking_note`: Alien reads precomputed static-rank `ADMF`; SQLite3 FTS5 joins docs and sorts by `score DESC`): warm `open` **2.677 ms** / `q100` **1.370 ms** (`996 KiB` anon); evicted `open` **9.090 ms** / `q100` **1.346 ms**.
     - Durable POSIX WAL, sync & encryption (`results_w3w4.json` `durability=full` `mmap=64M`,
       `results_seal.json`): leads SQLite3 WAL on all 4 steady-state OLTP workloads (W3 PK read **0.39 us**
       p50 / `1.73M ops/s` = **3.97x** faster p50 and **3.07x** throughput vs SQLite3 `1.55 us` /
@@ -1517,20 +1514,18 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
       (`154.5k diff-rows/s`), `16.6 MiB` W3 VmHWM, and `ADME v1` **1,466.1 / 1,505.1 / 3,988.2 MB/s**
       seal/open/64 KiB chunk.
     - Persistent HNSW vector & hybrid RRF (`results_w7_vector.json`, `ADMH-v1`, 10k vectors, bit-identical
-      reopen): `dim=128` **0.102 ms** p50 (`99.4%` Recall@10, **1.59x** C11+SQLite3 exact `0.162 ms`;
-      Alien exact brute-force **0.131 ms** / `7,114 QPS` also beats C11+SQLite3 exact `0.162 ms` /
-      `5,964 QPS`, **2.816 ms** reopen = **3.51x** vs `9.885 ms`, **0.157 ms** hybrid RRF); `dim=384`
-      **0.203 ms** (`4.8k QPS`, `99.0%` Recall@10, **2.91x** C11+SQLite3 exact `0.590 ms`, **5.275 ms**
-      reopen = **3.35x** vs `17.684 ms`, **0.221 ms** hybrid RRF).
+      reopen; exact brute-force and approximate HNSW ANN reported separately):
+      - `dim=128`: HNSW ANN **0.102 ms** p50 (`6,172 QPS`, `99.4%` Recall@10); Alien exact brute-force **0.131 ms** / `7,114 QPS` beats C11+SQLite3 exact `0.162 ms` / `5,964 QPS` (`1.24x`); file reopen **2.816 ms** (**3.51x** vs `9.885 ms`, `183.2x` vs rebuild); hybrid RRF **0.157 ms**.
+      - `dim=384`: HNSW ANN **0.203 ms** p50 (`4,784 QPS`, `99.0%` Recall@10); Alien exact brute-force `0.628 ms` / `1,618 QPS` vs C11+SQLite3 exact `0.590 ms` / `1,697 QPS`; file reopen **5.275 ms** (**3.35x** vs `17.684 ms`, `193.6x` vs rebuild); hybrid RRF **0.221 ms**.
     - Zero-copy POSIX `mmap` `VectorSegView` (`results_r2_vector.json`, `16.6 MB` `ADMH v1`, exact parity
-      `35255dbef3a849b2`): warm reopen **2.036 ms** (**10.5x** faster than `21.301 ms` `admv_heap`) at
+      `35255dbef3a849b2`): warm reopen **2.036 ms** (**10.5x** faster than `21.301 ms` `admv_heap`; certified arm open `3.402 ms`) at
       **2,200 KiB** open dirty anon RAM (**28.7x** lower than `63,040 KiB` `admv_heap` open anon), and
       certified SIMD mode (`ADM_VEC_IMPORT_CERTIFY_LANES`, 4-row AVX2+FMA / NEON `ext-bytes-f32-dot-batch` +
       exact scalar `f64` top-k rescore) hits **0.097 ms** p50 / **0.141 ms** p99 ANN (`99.2%` Recall@10,
       `2,732 KiB` anon RAM, **7.52x** faster than uncertified scalar `0.729 ms`, matching in-process
       `admv_heap` `0.096 ms` p50 / `0.151 ms` p99 across the C-host pthread RPC boundary).
-    - Proven hardware/language-design ceilings (measured via `/proc/self/smaps`, `perf stat`, `objdump -d`): isolated lazy reopen VmHWM (`4.87 MiB` vs SQLite3 `3.64 MiB`, exact `+1,276 KiB` VMA breakdown: `+684 KiB` static AOT `.text`, `+364 KiB` Alien runtime perm/symtab+TC, `+36 KiB` nursery, `+156 KiB` Block-0+ADMB CRC, `+36 KiB` heap/stack) and cold-block CRC32C verification (`vpclmulqdq` `21.1 GB/s` hardware floor vs SQLite3 zero-CRC open).
-    - Active WIP (optimization in progress): evicted multi-file open (`3.74` vs SQLite3 `1.14 ms` across `.created`/`.stable`/`manifest.{0,1}`/Block-0+ADMB) and writable durable reopen (`7.94` vs `0.45 ms`, 4 `fsync`/`fdatasync` barriers during open).
+    - Proven hardware/language-design ceilings: isolated lazy reopen `VmHWM` (`5.04 MiB` / `5,156 KiB` warm and `4.99 MiB` / `5,108 KiB` evicted vs SQLite3 `3.59-3.61 MiB` / `3,676-3,696 KiB` from static AOT `.text`, Alien runtime/nursery, and Block-0+ADMB CRC buffers) and cold-block CRC32C verification (`vpclmulqdq` hardware floor vs SQLite3 zero-CRC open).
+    - Durable write gaps (Active WIP): the 10k-row seed takes `18.608 ms` vs SQLite3 `14.944 ms`. Writable warm reopen takes `0.573 ms` vs `0.418 ms`, and the first post-reopen commit takes `2.853 ms` vs `1.266 ms`.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db/db-mobile-sizes-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db/db-mobile-sizes-light.svg"><img src="assets/bench/db/db-mobile-sizes-light.svg" alt="AlienDB Mobile profile binary sizes (Wasm32 vs AArch64 gzip-9 KiB)" width="390"></picture>
@@ -1750,7 +1745,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
     - `os-net-policy-validate` (matched S2/C11/Rust wire validator on 364 B `t2h` host-mode `AOSN1` v3 fixture with DoH resolver `/dns-query`, `/v1/photos`, and empty interface/host-map tables; pure `-O2` struct validator `278.48 ns`): **81.44 ns** p50 (`100.29 ns` p99) vs C11 `106.00 ns` (**1.30x**) and Rust `145.78 ns` (**1.79x**).
     - `os-net-http1-resp-feed` (200 OK 3-header head + body, `-O2`): **105.12 ns** p50 (`188.51 ns` p99) vs C11 `152.99 ns` (**1.46x**) and Rust `303.76 ns` (**2.89x**).
     - `net-broker-admit` (`S0..S1` O(1) hash-map request and name-gate admission, `-O2`): **440.27 ns** p50 (`535.01 ns` p99) vs C11 `620.64 ns` (**1.41x**) and structural-sharing `Rc<HashMap>` Rust `984.48 ns` (**2.24x**).
-    - Comparative AlienNet v3 suites (fail-closed 3-round median pinned runs; [`bench/os_net/results.json`](../bench/os_net/results.json), [Suite README](../bench/os_net/README.md)):
+    - Comparative AlienNet v3 suites (fail-closed 3-round median pinned runs; [`bench/os_net/results.json`](../bench/os_net/results.json), [Suite README](../bench/os_net/README.md); 12 optional rival baselines unavailable on capture host, including `lwIP`, `smoltcp`, `rust_httparse`, `rust_h2`, `go_x_net_http2`, `rust_h3`, `mbedTLS`, and `rustls`):
       - Userspace IPv4/TCP ring on pre-accepted `WireRing` slot (`64 / 1,220 B`, live authority refresh, RFC 5961 + RX copy + 40 B ACK): **8.99M / 8.00M seg/s** (`0.080 / 0.090 us` p50, **9,303.4 MiB/s** at 1,220 B; optional `lwIP` / `smoltcp` unavailable on capture host).
       - In-broker provenance loopback (`SINK=8`, identical general `key56` + `qb + plen <= 65536` steady-state fast path + payload copy across Alien, C11, and Rust, `20,000` ops = 2,000 x 10 batched): **48.72M msg/s** at 1,220 B (**56,681.0 MiB/s**, `0.016 us` p50, **#1** over C11 `-O3` `45.92M` [**1.06x**] and Rust `-O3` `45.40M` [**1.07x**]) and **82.81M msg/s** at 64 B (`0.009 us` p50, **1.24x** Rust `-O3` `66.71M`; trails C11 `-O3` `92.08M`, `0.90x`, `Active WIP (optimization in progress)`).
       - Matched HTTP/1.1 12-header codec **417.6k ops/s** (`2.303 us` p50, **3.47x** faster than Go `net/http` `120.5k ops/s`, **#1**).
@@ -1832,22 +1827,19 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
       [alienlang.github.io/alien/desktop/](https://alienlang.github.io/alien/desktop/)).
   - **Verified boot, packages & keystore ([`bpk_results.json`](../bench/alien_os/bpk_results.json), [Design Spec](designs/os/alien-os-boot-pkg-keystore-design.md), [Post-v1 Spec](designs/os/alien-os-boot-pkg-postv1-design.md), [Wasm32 Inspector](../examples/alien_os/bpk_lab/README.md)):**
     - **12/12 recorded software/Wasm/KVM targets green** and **5/5 matched-contract #1** vs C11 `-O3` + OpenSSL `3.5.9` (`targets_status` all `true`; physical discrete TPM/SPI-NOR and freestanding XIP targets await target hardware):
-    - Native x86-64 `-O2` vs C11 `-O3` + OpenSSL `3.5.9`: `HKDF-SHA256` subkey **0.51 us** (**5.90x** faster
-      than C11+OpenSSL `3.01 us`), hybrid `SIG-HYBRID-1` verify **178.24 us** (`416.40 us` p99, **2.32x**
-      faster than C11+OpenSSL `414.04 us`), arena-scoped `AOSA1` decode **0.29 us** (`0.36 us` p99,
-      **1.45x** faster than C11+OpenSSL `0.42 us`), arena-scoped single-pass 64-service Kahn plan **1.41
-      us** (`1.70 us` p99, **1.39x** faster than C11 `1.96 us` / `2.82 us` p99), zero-copy
-      `bytes-sha256-slice` 1 MiB `BlobRef` verify **0.75 ms** (`745.27 us` vs C11+OpenSSL SHA-NI `0.81 ms` =
-      `813.62 us`, **1.09x** faster), inlined 5-root check **5.21 ns** (each root `0.85-1.69 ns <= 80 ns`;
-      different call contract from `bpk_c_ref.c`, which marks all 5 roots `noinline,noipa` -> `17.09 ns`,
-      while inlined C with an opaque `b` barrier folds constant args to `0.76 ns`), `Stage-1` 2 MiB RAM E2E
-      **2.45 ms**, and `os.init` launch **10.54 us**.
+    - Native x86-64 `-O2` vs C11 `-O3` + OpenSSL `3.5.9`:
+      - `HKDF-SHA256` subkey: **0.56 us** (`0.60 us` p99, **4.32x** faster than C11+OpenSSL `2.42 us` / `3.10 us` p99).
+      - Hybrid `SIG-HYBRID-1` verify: **170.40 us** (`178.06 us` p99, **2.02x** faster than C11+OpenSSL `344.34 us` / `353.29 us` p99).
+      - Arena-scoped `AOSA1` decode: **0.26 us** (`0.33 us` p99, **1.50x** faster than C11+OpenSSL `0.39 us` / `0.46 us` p99).
+      - Arena-scoped single-pass 64-service Kahn plan: **1.05 us** (`1.32 us` p99, **1.34x** faster than C11 `1.41 us` / `1.95 us` p99).
+      - Zero-copy `bytes-sha256-slice` 1 MiB `BlobRef` verify: **0.73 ms** (`734.54 us` vs C11+OpenSSL SHA-NI `0.74 ms` = `742.84 us`, **1.01x** faster).
+      - Inlined 5-root check: **4.48 ns** (`5.18 ns` p99; each root `0.68-1.58 ns <= 80 ns`; different call contract from `bpk_c_ref.c`, which marks all 5 roots `noinline,noipa` -> `14.13 ns`, while inlined C with an opaque `b` barrier folds constant args to `0.76 ns`), `Stage-1` 2 MiB RAM E2E **2.39 ms**, and `os.init` launch **9.54 us**.
     - Post-v1 hot paths & live hardware legs: combined 16-root post-v1 state-machine iteration
-      (`os.boot_m5_sm`, runtime-salted multi-state) **12.86 ns** p50, warm 1-of-1-per-role tri-signed
-      `AOSPR1` publisher rotation verify **672.05 us** p50, bare-metal `/dev/kvm` Stage-1 + `libtpms` CRB
+      (`os.boot_m5_sm`, runtime-salted multi-state) **12.57 ns** p50, warm 1-of-1-per-role tri-signed
+      `AOSPR1` publisher rotation verify **658.07 us** p50, bare-metal `/dev/kvm` Stage-1 + `libtpms` CRB
       MMIO baseline timed runs (`--bench 15`, `guest_exec_only`, where the guest unconditionally runs
       `TPM2_NV_ReadPublic` + `TPM2_NV_Read` over CRB MMIO against the `CTR-BOOT` `0x01400001` fixture
-      counter; production Stage 1 also reads `BE-CTR-SVN`) **86.90 ms** p50 (`76.08 ms` min, `101.88 ms`
+      counter; production Stage 1 also reads `BE-CTR-SVN`) **70.53 ms** p50 (`70.15 ms` min, `71.19 ms`
       p95) in **146.1 KiB** (`149,632 B <= 448 KiB` budget), plus separate `K8` (`MODE-RECOVERY=3`), `K9`
       (`AOSPV2`), `K10` (zero-libc freestanding `x86_64-none`/`aarch64-none` ELFs + `--strict-unpriv`), and
       `K11` (5-reboot callback-backed persistent `libtpms` `CTR-BOOT` NV power-cut soak) verification modes,
@@ -1856,53 +1848,57 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
       execution, 5-protocol BFS crash model checker, 12-decoder seeded wire fuzzer + `build/alien-pkg` CLI
       fuzzer (`4,056` hostile inputs incl. non-blocking FIFO check) + C11 wire parity, and core TCB MIR
       audit in `make verify-alienboot` (physical SPI-NOR & discrete TPM2 hardware pending).
-    - `T3-Wasm` (Node `v24.19.0`, also live-verified on iPhone 17 Pro iOS 26.2 Mobile Safari): **103.7 KiB**
-      (`106,152 B` gz9 / `251,392 B` raw) verified boot kernel, streamed `BlobRef` verify **5.14 ms/MiB**
-      (`<= 12 ms/MiB` target **PASS**), hybrid signature verify **1.22 ms**, boot+init E2E **2.64 ms**,
-      `AOSA1`+SHA-256 **5.95 us**, 5-root check **334.7 ns**, **0 B** defined crypto symbols in `T0`/`T1`
-      (`0` post-v1 symbols leaked into v1 profiles), and tree-shaken native `build/alien-pkg` **1.75 MiB**
-      (`1,833,024 B`).
+    - `T3-Wasm` (Node `v24.19.0`, also live-verified on iPhone 17 Pro iOS 26.2 Mobile Safari): **92.4 KiB**
+      (`94,597 B` gz9 / `207,063 B` raw) verified boot kernel, streamed `BlobRef` verify **5.02 ms/MiB**
+      (`<= 12 ms/MiB` target **PASS**), hybrid signature verify **0.94 ms**, boot+init E2E **2.32 ms**,
+      `AOSA1`+SHA-256 **5.68 us**, 5-root check **113.7 ns**, **0 B** defined crypto symbols in `T0`/`T1`
+      (`0` post-v1 symbols leaked into v1 profiles), and tree-shaken native `build/alien-pkg` **1.61 MiB**
+      (`1,687,480 B`).
   - **AlienFS (`-O2` native, Typed Alien-S S2 vs GCC `-O3`, Wasm32 & SQLite3 `3.34.1` rival bench; [`alienfs_results.json`](../bench/alien_os/alienfs_results.json)):**
-    - Typed Alien-S S2 leaves vs GCC `-O3` (`noipa`, **3/5 `>= 1.00x` `C11 / S2`**, i.e. 3/5
-      `S2 / C11 <= 1.00x`, `60` probes / `39` negatives / `7/7` x64+a64 `--strict-unpriv` MIR, **40** Lean
-      4.36.0 proofs in [`AlienFsS2Proofs.lean`](../bench/verify/alien_s/AlienFsS2Proofs.lean)):
-      `aoslog_frame_verify` **78.27 vs 85.21 ns** (**1.09x**), `hot_log_read_4k` **667.13 vs 672.89 ns**
-      (**1.01x**), `hot_log_append` **7.47 vs 7.50 ns** (**1.00x**), `os_acc_fs_allowed` **9.43 vs 9.09 ns**
-      (`0.96x`, `Active WIP (optimization in progress)`), and `cow_snapshot_pin` **4.18 vs 4.00 ns**
-      (`0.96x`, `Active WIP (optimization in progress)`).
+    - Typed Alien-S S2 leaves vs GCC `-O3` (`noipa`, **5/5 `#1`**, `s2_le_1x_c11: true` on all 5 leaves,
+      `60` probes / `39` negatives / `7/7` x64+a64 `--strict-unpriv` MIR, **40** Lean 4.36.0 proofs in
+      [`AlienFsS2Proofs.lean`](../bench/verify/alien_s/AlienFsS2Proofs.lean)):
+      - `cow_snapshot_pin`: **3.49 vs 4.02 ns** (`0.87x` S2/C11, **1.15x** faster).
+      - `aoslog_frame_verify`: **80.04 vs 87.26 ns** (`0.92x` S2/C11, **1.09x** faster).
+      - `hot_log_append`: **7.19 vs 7.68 ns** (`0.94x` S2/C11, **1.07x** faster).
+      - `os_acc_fs_allowed`: **8.71 vs 9.18 ns** (`0.95x` S2/C11, **1.05x** faster).
+      - `hot_log_read_4k`: **670.80 vs 673.75 ns** (`1.00x` S2/C11).
     - Access, reads, O(1) snapshots, replay & Wasm32 footprint (`-O2` native / Wasm32 speed;
-      `-O1 --wasm-compact` hosted Wasm32 footprint): **10/10 Native p50 & p99**, **10/10 Wasm32 p50 & p99**,
-      and **3/3 hosted Wasm32 gz9 footprint targets met**: `op1` scalar **7.41 ns** / **8.47 ns**;
-      `op2` wrapper **148.07 ns** / **223.31 ns**; `op3` hot 4 KiB read **47.20 ns** / **142.50 ns** (`op6`
-      cold **3.19 us** / **70.38 us**); `op4` 128 B append **251.0 ns** / **1.40 us**; `op5` 4 KiB read
-      **229.4 ns** / **1.25 us**; `op7` 1 KiB put **2.78 us** / **34.61 us** (`-34%` native via fused
-      single-pass wire/AOSB encoding, single-record fast publish, and O(1) fresh-`oid` `SnapCache` advance);
-      O(1) `op8` snapshot **1.31 / 1.41 us** (10/100 obj) native (**7.86 / 7.69 us** Wasm32, **`-44%`**
-      native vs `2.50 us`); `op9` 100x1 KiB replay **0.84 ms** (`843.6 us`) / **12.01 ms**; hosted Wasm32
-      gz9 footprint `T0` **+11.5 KiB** (`11,730 B <= 12 KiB`), `T1` **+118.6 KiB** (`121,421 B <= 128 KiB`),
-      `T1-Enc` **+148.4 KiB** (`151,968 B <= 384 KiB`), `T3-Wasm`
-      [`fs_wasm.aln`](../examples/alien_os/fs_wasm.aln) **213.0 KiB** (`218,065 B` gz9, `0` imports);
-      hosted native ELF `.text` deltas slashed to `81.3 KiB` (`T0`), `980.7 KiB` (`T1`), and `1,526.9 KiB`
-      (`T1-Enc`; `target_text_met: false`, `Active WIP (optimization in progress)`); separate
-      `make test-alienfs-footprint` Layer-1 T0 4-root leaf ELF audit measures `256 B` (`x86_64-none`) and
-      `244 B` (`aarch64-none`) `.text` (`footprint.{x86_64_none,aarch64_none}` remain `"skipped"` in
-      `alienfs_results.json` pending Layer-2 full 4-profile bare-metal TCG execution).
-    - SQLite3 `3.34.1` rival bench ([`alienfs_rivals_c.c`](../bench/alien_os/alienfs_rivals_c.c), **4/6
+      `-O1 --wasm-compact` hosted Wasm32 footprint): **10/10 Native p50 & p99** and **10/10 Wasm32 p50 & p99**
+      speed targets met; **2/3 hosted Wasm32 gz9 footprint targets met** (`T0` regressed above `12 KiB`,
+      `target_gz_met: false`, `Active WIP (optimization in progress)`):
+      - Native / Wasm32 p50: `op1` scalar **7.89 ns** / **8.49 ns**; `op2` wrapper **149.70 ns** / **221.03 ns**;
+        `op3` hot 4 KiB read **47.18 ns** / **141.97 ns** (`op6` cold **3.17 us** / **71.33 us**); `op4` 128 B
+        append **241.81 ns** / **1.54 us**; `op5` 4 KiB read **250.43 ns** / **1.33 us**; `op7` 1 KiB put
+        **2.74 us** / **34.23 us**; O(1) `op8` snapshot **1.12 / 1.11 us** (10/100 obj) native (**7.58 / 7.38 us**
+        Wasm32); `op9` 100x1 KiB replay **0.86 ms** (`855.46 us`) / **11.97 ms**.
+      - Hosted Wasm32 gz9 footprint deltas: `T0` **+12.37 KiB** (`12,664 B` > `12,288 B` / `12 KiB` target,
+        `target_gz_met: false`, `Active WIP (optimization in progress)`), `T1` **+122.0 KiB**
+        (`124,922 B <= 128 KiB`, `target_gz_met: true`), `T1-Enc` **+150.1 KiB** (`153,665 B <= 384 KiB`,
+        `target_gz_met: true`), `T3-Wasm` [`fs_wasm.aln`](../examples/alien_os/fs_wasm.aln) **217.9 KiB**
+        (`223,158 B` gz9 / `553,987 B` raw, `0` imports).
+      - Hosted native ELF `.text` deltas (`text_all_delta`): `78.0 KiB` (`79,851 B`, `T0`), `1,011.7 KiB`
+        (`1,035,963 B`, `T1`), and `1,535.7 KiB` (`1,572,554 B`, `T1-Enc`; `target_text_met: false`,
+        `Active WIP (optimization in progress)`); separate `make test-alienfs-footprint` Layer-1 T0 4-root leaf
+        ELF audit measures `256 B` (`x86_64-none`) and `244 B` (`aarch64-none`) `.text`
+        (`footprint.{x86_64_none,aarch64_none,cortex_m33}` remain `"skipped"` in `alienfs_results.json` pending
+        Layer-2 full 4-profile bare-metal TCG / Cortex-M33 execution).
+    - SQLite3 `3.34.1` rival bench ([`alienfs_rivals_c.c`](../bench/alien_os/alienfs_rivals_c.c), **5/6
       `speedup_vs_sqlite3` wins**; AlienFS runs on sparse RAM with no-op flush + 3x SHA-256 + Radix-16
       Merkle + CRC-32C + dual-mirror `AOSB` + Proven Access vs SQLite3 `:memory:` unhashed in-RAM and
-      SQLite3 tmpfs WAL `synchronous=NORMAL` without per-commit `fsync`): AlienFS hot 4 KiB read **47.20
-      ns** beats SQLite3 `:memory:` `491.86 ns` by **10.42x**, opaque O(1) metadata `ReadView` pin **189.84
-      ns** beats SQLite3 WAL read-mark `1.17 us` by **6.15x**, authorized `query_tag_100obj` **1.20 us**
-      beats SQLite3 `:memory:` B-tree `1.39 us` by **1.17x**, and inline 1 KiB put **2.78 us** (with 3x
-      SHA-256 + Radix-16 Merkle + CRC-32C + dual-mirror `AOSB` + Proven Access on sparse RAM) beats SQLite3
-      tmpfs WAL `synchronous=NORMAL` `4.55 us` by **1.63x**. SQLite3 leads the two cross-semantics ratios in
-      `speedup_vs_sqlite3`: hashed CoW put **2.78 us** vs unhashed `:memory:` insert `1.73 us` (`0.62x`,
-      where AlienFS performs 3x SHA-256 + CRC-32C + 3x 4 KiB CoW page splices + dual-mirror `AOSB`
-      readback), and dual-mirror `AOSB`-encoded snapshot on sparse RAM **1.41 us** vs volatile zero-write
-      WAL read-mark `1.17 us` (`0.83x`, `Active WIP (optimization in progress)`, vs **6.15x** win on
-      matched-semantics volatile `ReadView` pin `189.84 ns`). Under `different_semantics_comparisons`, O(1)
-      CoW snapshot **1.41 us** is **24.93x** faster than SQLite3 100-row table copy (`35.20 us`), while
-      unhashed reopen runs `0.14 ms` vs `0.84 ms` 100x SHA-256 replay.
+      SQLite3 tmpfs WAL `synchronous=NORMAL` without per-commit `fsync`):
+      - Wins (5/6): hot 4 KiB read **47.18 ns** vs SQLite3 `:memory:` `487.05 ns` (**10.32x**), opaque O(1)
+        metadata `ReadView` pin **185.81 ns** vs SQLite3 WAL read-mark `1.23 us` (**6.63x**), inline 1 KiB put
+        **2.74 us** vs SQLite3 tmpfs WAL `synchronous=NORMAL` `4.83 us` (**1.76x**), authorized
+        `query_tag_100obj` **1.19 us** vs SQLite3 `:memory:` B-tree `1.42 us` (**1.19x**), and dual-mirror
+        `AOSB`-encoded CoW snapshot (`snapshot_100obj` on sparse RAM) **1.11 us** vs volatile zero-write WAL
+        read-mark `1.23 us` (**1.11x**, closed as `#1`).
+      - Remaining cross-semantics deficit (1/6): hashed CoW put **2.74 us** vs unhashed `:memory:` insert
+        `1.78 us` (`0.65x`, `Active WIP (optimization in progress)`, where AlienFS performs 3x SHA-256 + CRC-32C
+        + 3x 4 KiB CoW page splices + dual-mirror `AOSB` readback).
+      - Under `different_semantics_comparisons`: O(1) CoW snapshot **1.11 us** is **33.14x** faster than
+        SQLite3 100-row table copy (`36.82 us`), while unhashed reopen runs `0.14 ms` (`144.65 us`) vs
+        `0.86 ms` (`855.46 us`) 100x SHA-256 replay.
   - **AlienKey Credential Vault & Blind Agent Auth ([`alienvault_results.json`](../bench/alien_os/alienvault_results.json), [Design Spec](designs/os/alien-os-vault-design.md), [chart](../bench/alien_os/charts/alienvault_bench_light.svg)):**
     - Native x86-64 pure-Alien true interleaved ABBA vs C11 `-O3` + OpenSSL `3.5.9` (**4/4 checksum-parity
       matched workloads #1** plus **5/5 paired OpenSSL crypto/ceremony comparisons faster**):
@@ -2012,14 +2008,15 @@ the 112 scientific and engineering suites live in
 </p>
 
 - **Language baselines (equal-suite geometric mean):**
-  - Fastest eligible native rival per workload: **2.049x** suite geomean (**2.046x** workload geomean). Alien leads on `34/34` suite averages and `159/161` workloads. See [the two trailing workloads and the mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
-  - C and native command-line tools: **2.096x** (`34/34` suites, `147/149` workloads, `2.091x` workload geomean).
+  - Fastest eligible native rival per workload: **2.050x** suite geomean (**2.048x** workload geomean). Alien leads on `34/34` suite averages and `159/161` workloads. See [the two trailing workloads and the mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
+    - [Network and archive round trips](../bench/netarch/README.md): Alien leads on five of six medians. TAR leads `libarchive` (`1.261x`); DNS trails C (`0.955x`, Active WIP).
+  - C and native command-line tools: **2.097x** (`34/34` suites, `147/149` workloads, `2.092x` workload geomean).
     - The C group includes the [Bzip2 and XZ command-line tools](../bench/bzip2_xz/README.md). The [query suite](../bench/query/README.md) scores `2.105x` with exact hashes and `2.058x` when the faster valid GNU diff patch on `diff-20pct` is included.
   - Rust `-O`: **2.157x** (`20/20` suites, `87/87` workloads, `2.235x` workload geomean).
-  - Go: **3.884x** (`32/32` suites, `140/140` workloads, `3.991x` workload geomean).
-  - Node V8: **11.876x** (`30/30` suites, `126/126` workloads, `12.260x` workload geomean).
+  - Go: **3.881x** (`32/32` suites, `140/140` workloads, `3.986x` workload geomean).
+  - Node V8: **11.853x** (`30/30` suites, `126/126` workloads, `12.243x` workload geomean).
     - The Wasm component uses wall time, including Node startup. It does not measure steady-state execution alone.
-  - Python and its libraries: **20.164x** (`34/35` suites, `153/159` workloads, `14.843x` workload geomean; [FFT and linear algebra](../bench/linalg_fft/README.md) remain Active WIP against NumPy).
+  - Python and its libraries: **20.030x** (`34/35` suites, `153/159` workloads, `14.713x` workload geomean; [FFT and linear algebra](../bench/linalg_fft/README.md) remain Active WIP against NumPy).
 - **Production library baselines:**
   - OpenSSL `3.5.9`: **1.56x** across 27 workloads.
   - Image codecs: **1.43x** in the [stdlib summary](../bench/stdlib_summary.json) across 23 [exploratory rows](../bench/media/results.json). The [media guide](../bench/media/README.md) reports its matched-arm comparison separately.
@@ -2034,9 +2031,12 @@ the 112 scientific and engineering suites live in
   1.99.1, Go 1.27.3, Node.js v24.19.0, Python 3.14.10; pinned CPU 59, 9 interleaved rounds, every model and
   UNSAT DRAT proof certified): **93.47 ms** total (**1.08x** faster than C `-O3` `100.72 ms`, **1.22x** Rust
   `113.64 ms`, **1.48x** Go `138.27 ms`, **2.77x** Node.js `259.11 ms`, **47.06x** Python `4,399.12 ms`).
-- **[Pure-Alien WebAssembly interpreter](../bench/wasm/README.md) vs Node V8 JIT and wazero:** These [seven workloads](../bench/wasm/results.json) exercise step-preserving specialized loop and recursion paths (`88ea3d251e7` / `72235f0d6bf`, CPU 104, 11 rotated rounds).
-  - In process vs Node V8: **4.093x** geometric mean (`7/7 #1`, including `float` at `1.803x` and `tail-recursive` at `9.931x`). Against wazero v1.10.1 (`6/6 #1`; `tail-recursive` unsupported): **2.900x** in process and **3.535x** wall time. Native C runs six kernels faster without a Wasm engine.
-  - Wall time vs Node V8 including process startup: **34.100x** geometric mean (`7/7 #1`).
+- **[Pure-Alien WebAssembly interpreter](../bench/wasm/README.md):** These [seven workloads](../bench/wasm/results.json) exercise specialized loop and recursion paths on CPU 104 over 11 rotated rounds.
+  - Node V8: Alien leads on all seven medians, including `float` (`1.803x` in process).
+    - In process: **4.093x** geometric mean.
+    - Wall time including startup: **34.100x** geometric mean.
+  - wazero v1.10.1: Alien leads on all six supported workloads (`2.900x` in process, `3.535x` wall). The engine does not support `return_call`.
+  - Native C runs six kernels faster in process without a Wasm engine.
 - **Pure-Alien Zstd ([methodology](../bench/zstd/README.md), [results](../bench/zstd/results.json)):** The reusable `ZCtx` workspace allocates `0.00 B/iter` in steady state. Alien leads on all nine of nine workloads (`9/9 #1`) against `libzstd 1.5.5`.
   - Fastest C implementation per workload: **1.118x** geometric mean.
   - Reused output buffer (`dctx`): **1.120x** geometric mean.
@@ -2479,47 +2479,35 @@ Measured across 12 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-car
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-4-light.svg"><img src="assets/browser/browser-4-light.svg" alt="AlienBrowser: Sandboxed Reactivity" width="390"></picture>
 </p>
 
-- **Full-Fidelity 720p Paint** (200 cards, rounded corners + glyphs):
-  - **AlienBrowser (`-O2`):** **101 us** (`9,901 FPS`; fresh+tiles `214 us`)
-  - **C11 (`-O3`):** 225 us | **Rust (`-O3`):** 276 us | **Bun (JSC):** 1,302 us | **Node.js (V8):** 1,669 us
-  - **Result:** **#1** (**2.23x** C11, **2.73x** Rust, **12.9x** Bun, **16.5x** Node)
-- **Dirty-Tile Repaint** (1/15 tile, full fidelity):
-  - **AlienBrowser (`-O2`):** **7 us** (`142,857 FPS`)
-  - **C11 (`-O3`):** 29 us (`11 us` flat) | **Rust (`-O3`):** 34 us (`11 us` flat) | **Bun (JSC):** 104 us | **Node.js (V8):** 202 us
-  - **Result:** **#1** (**4.14x** C11, **4.86x** Rust, **14.9x** Bun, **28.9x** Node; **1.57x** faster than flat `11 us`)
-- **20-Domain Tab Recycle** (AlienOS `os.ref` reference-model `DRAIN_SLOT` vs OS proc/VM ctx):
-  - **AlienBrowser (`-O2`):** **8 us** idle-slot `os.ref` recycle (0 queued frames) | **74 us** loaded-queue drained recycle (2 queued outbound IPC frames on `ch-tab-0-svc` and `ch-tab-0-comp`, improved from `184 -> 91 -> 74 us` while exercising full `ipc_recv`, `mem_unmap`, and crash/recovery/respawn)
-  - **Reference OS process / VM context baselines:** Bun (JSC) `118 us` (`vm`) | C11 (`-O3`) `120 us` (`fork`) | Node.js (V8) `484 us` (`vm`) | Rust (`-O3`) `494 us` (`Command`)
-  - **Scope note:** C11/Rust/Bun/Node baselines measure OS process or VM teardown rather than in-process reference-kernel slots, so no cross-paradigm speedup ratio is claimed
-- **Sandboxed Reactive Update** (`AMLV1` / Legacy JS `JBC`):
-  - **AlienBrowser (`-O2`):** **53 ns** (`AMLV1`) / **68 ns** (`JBC`, compile+run `4 us`)
-  - **C11 (`-O3`):** 40 ns (unsandboxed) | **Rust (`-O3`):** 32 ns (unsandboxed) | **Node.js (V8):** 274 ns | **Bun (JSC):** 512 ns
-  - **Result:** **#1 vs VMs** (`AMLV1` **5.17x** V8 & **9.66x** JSC; `JBC` **4.03x** V8 & **7.53x** JSC; **3,235x** over `220 us` AST)
-- **Cold 720p First Frame** (`.amlb` v2 vs Legacy HTML5+CSS4):
-  - **AlienBrowser (`-O2`):** **192 us** (`58 us` parse, `31 us` layout, `101 us` paint) vs Legacy `232 us`
-    (`102 us` parse, `26 us` layout, `107 us` paint); on Apple M4 Pro native ARM64 beats Apple `WKWebView`
-    by **21.1x-23.2x** cold TTFR and **1.80x-2.24x** warm TTFR (`4.55-5.14 ms` vs `8.60-10.53 ms`, **72/72**
-    cold + **72/72** warm paired wins across all 6 V18 pages; earlier V16 3-page macOS 27.0 shootout:
-    **3.27x-3.34x** cold `65.6-68.3 ms` vs `215.7-223.4 ms`, **1.91x-2.13x** warm `3.99-4.20 ms` vs
-    `7.79-8.96 ms`, **72/72** paired wins)
-  - **Result:** **`.amlb` v2 is 1.21x faster** cold frame & **1.76x faster** parse vs Legacy (with chunked SIMD Legacy HTML5+CSS4 parse at `102 us`); **21.1x-23.2x** cold / **1.80x-2.24x** warm TTFR vs Apple `WKWebView` on M4 Pro (**0.369-0.930 ms** 720p render on physical Galaxy S23)
+- **[Five-engine Linux medians](../bench/browser/results.json):** Alien paints the 720p page in **108 us** with a reused buffer or `245 us` with fresh allocation. A full-fidelity dirty tile takes **7 us**. Comparable full-page and tile timings:
+  - C11: `232 us` and `29 us`.
+  - Rust: `242 us` and `32 us`.
+  - Bun JSC: `1,341 us` and `106 us`.
+  - Node V8: `1,720 us` and `207 us`.
+- **Binary AML vs legacy HTML in AlienBrowser:** Binary AML parses faster, but layout, paint and first-frame latency remain **Active WIP (optimization in progress)**. Phases are measured separately.
+  - Parse and audit: `22 us` vs `50 us`.
+  - Layout: `39 us` vs `19 us`.
+  - Paint: `108 us` vs `90 us`.
+  - Cold first frame: `212 us` vs `180 us`.
+- **Tab recycle:** The 20-domain AlienOS reference model recycles an idle slot in `9 us` and drains a loaded slot in `15 us`. Process and VM teardown are different operations.
+- **Sandboxed reactive updates:** `AMLV1` takes `54 ns` and `JBC` takes `86 ns`. Node V8 takes `289 ns` and Bun JSC takes `488 ns`. The native C and Rust loops are not sandboxed.
+- **Earlier device tests:** The [virtual Apple M4 Pro comparison](../bench/browser/README.md) measures time to first render against `WKWebView`, not the Linux AML-vs-HTML workload.
 - **Live Loopback QUIC HTTP/3 -> First Pixel** (`.amlb` v2 5.7 KB):
   - **AlienBrowser (`-O2`):** **3.27 ms** (`3,083 us` H3 + `191 us` frame = `3,274 us`, H3 loopback snapshot)
   - **Result:** Full fresh Ed25519 QUIC/TLS 1.3 handshake + pinned key + 720p frame
 - **Live `AMLP1` Patch** (`30 B` CRC-32 diff + dirty tile):
   - **AlienBrowser (`-O2`):** **1 us** layout / **8 us** E2E (**125,000 live DOM+pixel updates/sec**)
 - **7 Stripped Zero-Import Wasm32 Profiles & Native Mobile AOT:**
-  - **Wasm32 Sizes (`gzip -9 -n`, `0` imports each):** **751.0 KiB** (**`307.5 KiB`** gz9, `0` polymorphic
-    runtime fns, `-70.8%` cold gz / `-72.5%` raw vs Full, `0/52` banned cold modules, 0 cold
-    ImgDec/JS/Media/AI/Full Wasm fetches & 0 HTTP errors verified live on iPhone 17 Pro iOS 26.5 Simulator
-    Mobile Safari `?v=18.1` with exact-byte HTTP-200 Wasm & cold `aml://home` boot + deep-link
-    `?url=aml://html-js-demo` lazy `alien_browser_js.wasm` boot with JS-executed `.ready` RGB pixel diff)
-    Lean Web (+**681.3 KiB** / `276.3 KiB` gz9 dedicated 64 MiB `alien_browser_imgdec.wasm` sandbox +
-    **754.0 KiB** / `292.4 KiB` gz9 Lazy JS + **1.32 MiB** / `512.2 KiB` gz9 Lazy Media & Tools) / **2.66
-    MiB** (`1.03 MiB` gz9, 66 Wasm fn exports (+ memory): 50 `browser_*` C-ABI + 16 runtime functions, plus
-    memory) Full / **358.8 KiB** (`146.3 KiB` gz9) Slim / **180.9 KiB** (`73.3 KiB` gz9) Core
-  - **Native Mobile AOT (`--release --aot-only --a11y-strict`, `lint-a11y = 0`):** Direct iOS `arm64` Mach-O **37,454 B** (`14,390 B` gz9, **-19.4%** raw / **-21.9%** gz9 smaller than `46,464 B` / `18,417 B` gz9 Apple Clang `-O2`), Android `AArch64` ELF64 **43,320 B** (`14,913 B` gz9), Wasm32 AOT **14,386 B** (`6,306 B` gz9), `app.c` **179,571 B** (`17,750 B` gz9); portable bytecode `app.ambc` (`--release --a11y-strict`) **11,659 B** (`5,740 B` gz9)
-  - **Runtime:** `0` Wasm imports (`66` Full exports; `51 KiB` gz SIL OFL 1.1 TTFs; `8.5 ms` cold 3-TTF boot; `689.0 ms` hosted cold Wasm32 FCP in Apple M4 Pro `WKWebView`; `0.00 MB` soak drift, `49.25 MB` peak)
+  - **[Wasm32 modules](../bench/browser/results.json)** (`gzip -9 -n`, zero imports, excluding fonts and demo content):
+    - Lean Web: `312.9 KiB`.
+    - Image decoder: `274.5 KiB`.
+    - JavaScript worker: `274.7 KiB`.
+    - Media and tools: `517.5 KiB`.
+    - Full: `1,069.7 KiB`.
+    - Slim: `134.3 KiB`.
+    - Core: `68.5 KiB`.
+  - **Earlier Native Mobile AOT (`--release --aot-only --a11y-strict`, `lint-a11y = 0`):** Direct iOS `arm64` Mach-O **37,454 B** (`14,390 B` gz9, **-19.4%** raw / **-21.9%** gz9 smaller than `46,464 B` / `18,417 B` gz9 Apple Clang `-O2`), Android `AArch64` ELF64 **43,320 B** (`14,913 B` gz9), Wasm32 AOT **14,386 B** (`6,306 B` gz9), `app.c` **179,571 B** (`17,750 B` gz9); portable bytecode `app.ambc` (`--release --a11y-strict`) **11,659 B** (`5,740 B` gz9)
+  - The [earlier simulator smoke test](../bench/browser/README.md) checked cold boot and lazy loading on a different build. Its transfer sizes are not the module sizes above.
 
 
 ## 9. Additional A/B Harnesses
@@ -2538,24 +2526,17 @@ Measured across 12 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-car
   - **Verification:** **34** Lean 4.36.0 proofs and iOS 27.0 Mobile Safari / Apple WebKit zero-error checks
 - **Are We Fast Yet (11 of 14 AWFY Benchmarks, 8 Runtimes + Reproducible 14/14 Fairness Audit; [`bench/awfy/results.json`](../bench/awfy/results.json), [`bench/awfy/fairness_results.json`](../bench/awfy/fairness_results.json), [`bench/awfy/run_fairness.aln`](../bench/awfy/run_fairness.aln), [`bench/awfy/README.md`](../bench/awfy/README.md)):**
   - **Overall 11-benchmark geometric mean (#1 across all 8 runtimes, 9 rotated CPU-44 rounds on `136f3d5da`, `dirty: false`, bit-exact; schema stores medians only):** **1.46x** (`1.459x`) C (`clang 23.1 -O3`), **1.53x** (`1.527x`) C++ (`clang++ 23.1 -O3`), **1.86x** (`1.862x`) Rust (`rustc 1.100 -O`), **2.21x** (`2.210x`) Go, **2.54x** (`2.542x`) OCaml (`ocamlopt 5.5.2 +flambda -O3`), **3.11x** (`3.113x`) Node V8, and **3.39x** (`3.387x`) Bun JSC.
-  - **Fresh 14/14 Genoa Fairness Audit (`bench/awfy/fairness_results.json`, CPU 140, 15 rotated rounds on `00ee9b00`):**
-    - **14/14 AWFY Geomean:** **1.762x** vs `clang 23.1.3 -O3` (**12/14 `#1`**) and **1.664x** vs `gcc 15.2.1 -O3` (**12/14 `#1`**); **1.537x** vs Clang (**11/13 `#1`**) and **1.557x** vs GCC (**11/13 `#1`**) on 13/14 excluding `Permute` with zeroed bump-arena C `Storage`.
-    - **11/14 & Scalar-7 Geomean:** **1.956x** vs Clang (`10/11`) and **1.811x** vs GCC (`10/11`); **1.549x** vs Clang (`6/7`) and **1.455x** vs GCC (`6/7`) on the 7 scalar non-SIMD non-allocating kernels.
-    - **Allocator, `Json`, `PermuteNoFold` & Microbenchmark `#1` Wins:** `Json` **3.938 ms** (**#1** vs all
-      4 C arms: **1.781x** Clang `7.014`, **1.553x** GCC `6.116`, **1.730x** Clang-nat `6.812`, **1.563x**
-      GCC-nat `6.154`); `Storage` with `with-arena` **15.917 ms** (beats all 4 C arenas including unzeroed
-      bump-arena Clang `19.745 ms` by **1.24x** and GCC `19.618 ms` by **1.23x**); `Queens` **5.127 ms**
-      (**#1** vs all 4 C arms: `1.202x` Clang `6.161`, `1.756x` GCC `9.002`, `1.276x` Clang-nat `6.540`,
-      `1.576x` GCC-nat `8.082`); `Richards` **3.046 ms** (**#1** vs all 4 C arms, `1.173x-1.203x`);
-      `Bounce` **4.922 ms** (**#1** vs all 4 C arms, `2.787x` Clang / `2.407x` GCC / `6.910x` Clang-nat /
-      `1.383x` GCC-nat); `CD` **16.722 ms** (**#1** vs all 4 C arms, `1.071x-1.232x`); `PermuteNoFold`
-      **7.442 ms** (**#1**: **2.39x** Clang `17.800` / **1.12x** GCC `8.360`); `int_loop_50m` (`fx`)
-      **45.449 ms** (**1.72x** Clang / **1.90x** GCC); `arr_xform_1m_x100` (`!i32-vec`) **8.588 ms**
-      (**1.89x** Clang `-O3` / **2.57x** GCC `-O3`; trails `-march=native` `6.535 / 7.891 ms`,
-      `Active WIP`).
-    - **Remaining `Active WIP` gaps:** `Havlak` (`7.561 ms` vs unchecked Clang `6.354 ms` [`0.840x`] / GCC `7.200 ms` [`0.952x`] / Clang-nat `6.168 ms` [`0.816x`] / GCC-nat `7.051 ms` [`0.933x`]; beats bounds-checked GCC `7.838 ms` at **1.031x** under `perf stat`) and Genoa `DeltaBlue` (`6.385 ms`, `-0.9%` near-tie vs Clang `6.330 ms` [`0.991x`], trails GCC `5.894 ms` [`0.923x`] / Clang-nat `6.242 ms` [`0.978x`] / GCC-nat `5.879 ms` [`0.921x`]).
+  - **14/14 Genoa Fairness Audit (`bench/awfy/fairness_results.json`, CPU 6, 15 rotated rounds on `f7ce41626a`):**
+    - **14/14 AWFY Geomean:** **1.744x** vs `clang 23.1.3 -O3` (**13/14 `#1`**) and **1.663x** vs `gcc 15.2.1 -O3` (**13/14 `#1`**); **1.483x** vs Clang (**12/13 `#1`**) and **1.529x** vs GCC (**12/13 `#1`**) on 13/14 excluding `Permute` with zeroed bump-arena C `Storage`.
+    - **11/14 Classic & Scalar-7 Geomean:** **1.975x** vs Clang (**11/11 `#1`**) and **1.884x** vs GCC (**11/11 `#1`**); **1.535x** vs Clang (**7/7 `#1`**) and **1.487x** vs GCC (**7/7 `#1`**) on the 7 scalar non-SIMD non-allocating kernels.
+    - **Per-kernel highlights & controls (full table in [`fairness_results.json`](../bench/awfy/fairness_results.json)):**
+      - `DeltaBlue` (closed as `#1` vs all 4 C arms): **4.954 ms** (`1.043x` Clang `5.168`, `1.021x` GCC `5.060`, `1.052x` Clang-nat `5.211`, `1.014x` GCC-nat `5.023`).
+      - `#1` vs all 4 C arms: `Json` **3.828 ms** (`1.471x` Clang / `1.277x` GCC), `Queens` **4.048 ms** (`1.298x` / `1.339x`), `Richards` **2.895 ms** (`1.118x` / `1.109x`), `Bounce` **4.243 ms** (`1.891x` / `2.646x`), `CD` **14.099 ms** (`1.254x` / `1.121x`), `PermuteNoFold` **5.173 ms** (**3.15x** Clang `16.307` / **1.44x** GCC `7.458`).
+      - `Storage` allocator fairness: `with-arena` **11.834 ms** (**#1** vs all 4 C arenas: **1.24x** unzeroed Clang `14.712 ms`, **1.29x** unzeroed GCC `15.275 ms`); default nursery **15.024 ms** (**1.23x** zeroed Clang `18.448 ms`, **5.53x** `malloc` Clang `83.082 ms`).
+      - Microbenchmarks: `int_loop_50m` explicit 61-bit `fx` **36.794 ms** (**2.10x** Clang `77.235` / **2.31x** GCC `85.115`; default BigInt-checked `+`/`*` **85.294 ms** trails both due to overflow checks, distinct semantics); `arr_xform_1m_x100` (`!i32-vec`) **5.834 ms** (**2.76x** portable Clang `16.097` / **3.75x** portable GCC `21.896`; trails `-march=native` `5.748` / `5.190 ms`, `Active WIP`).
+    - **Sole AWFY `Active WIP`:** `Havlak` (`6.779 ms` vs unchecked Clang `4.943 ms` [`0.729x`], GCC `5.517 ms` [`0.814x`], Clang-nat `4.790 ms` [`0.707x`], GCC-nat `6.122 ms` [`0.903x`]; under `perf stat`, Alien `6.781 ms` also trails bounds-checked Clang `5.570 ms` and bounds-checked GCC `5.950 ms`).
   - **11 of 11 `#1` across the checked-in 8-runtime Clang matrix (`bench/awfy/results.json`; `clang 23.1 -O3`, C++, Rust, OCaml 5.5.2 Flambda, Go, Node V8, and Bun JSC):**
-    - `Storage`: **36.05 ms** (**2.90x** C `104.42 ms`, **5.39x** C++ `194.38 ms`, **9.87x** Rust `356.00 ms`, **4.73x** OCaml `170.37 ms`, **11.63x** Go `419.13 ms`; fresh Genoa fairness audit: Alien `with-arena` **15.917 ms** beats unzeroed C bump-arena `19.618-19.745 ms` by **1.23x-1.24x** and default nursery **18.840 ms** beats zeroed C bump-arena `23.418 ms` by **1.24x**)
+    - `Storage`: **36.05 ms** (**2.90x** C `104.42 ms`, **5.39x** C++ `194.38 ms`, **9.87x** Rust `356.00 ms`, **4.73x** OCaml `170.37 ms`, **11.63x** Go `419.13 ms`; Genoa fairness audit: Alien `with-arena` **11.834 ms** beats unzeroed C bump-arena `14.712-15.275 ms` by **1.24x-1.29x** and default nursery **15.024 ms** beats zeroed C bump-arena Clang `18.448 ms` by **1.23x**)
     - `Mandelbrot`: **14.04 ms** (**3.33x** C `46.70 ms`, **3.37x** C++ `47.24 ms`, **3.34x** Rust `46.89 ms`, **3.32x** OCaml `46.60 ms`, **3.34x** Go `46.90 ms`)
     - `NBody`: **11.92 ms** (**1.64x** C `19.61 ms`, **1.63x** C++ `19.39 ms`, **1.21x** Rust `14.43 ms`, **1.71x** OCaml `20.42 ms`, **1.72x** Go `20.56 ms`)
     - `Sieve`: **17.91 ms** (**1.80x** C `32.23 ms`, **1.15x** C++ `20.61 ms`, **1.17x** Rust `20.88 ms`, **3.12x** OCaml `55.78 ms`, **2.08x** Go `37.32 ms`)
@@ -2604,13 +2585,13 @@ Measured across 12 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-car
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/embedded/embedded-wasm-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/embedded/embedded-wasm-light.svg"><img src="assets/bench/embedded/embedded-wasm-light.svg" alt="Embedded Wasm32 MCU Benchmarks" width="390"></picture>
 </p>
 
-- **Native Unboxed 64-Bit Wrapping `u64` ALU (`-O2 --verify-ir` vs GCC 15.2.1 / Clang 23.1.3 `-O3 -march=x86-64-v3`, 11 interleaved pinned-core trials on AMD EPYC Genoa, exact checksum parity, sweeps **6/6 #1** over both GCC 15.2.1 and Clang 23.1.3; [`results.json`](../bench/u64/results.json), [Design](designs/compiler/alien-u64-design.md)):**
-  - `xxHash64` (64 MiB): **#1** at **4.62 ms** (`0.022 ms` IQR; **38.1x** vs pre-`u64`, **1.28x** faster than GCC `5.92 ms` and **1.28x** faster than Clang `5.91 ms` via CPUID-gated EVEX `vpmullq`/`vprolq`).
-  - `SplitMix64` (100M iters): **#1** at **51.10 ms** (`0.443 ms` IQR; **41.3x** vs pre-`u64`, **1.29x** GCC `65.83 ms`, **1.13x** Clang `57.86 ms`).
-  - Two-accumulator `pair` loop (20M iters): **#1** at **2.22 ms** (`0.054 ms` IQR; **1.54x** GCC `3.40 ms`, **1.09x** Clang `2.42 ms`).
-  - `TwangMix64` (100M iters): **#1** at **483.70 ms** (`0.430 ms` IQR; **3.54x** vs pre-`u64`, **1.21x** GCC `587.41 ms`, **1.14x** Clang `552.64 ms`).
-  - `128-bit mul-accumulate` (100M iters): **#1** at **69.10 ms** (`0.078 ms` IQR; **26.0x** vs pre-`u64`, **1.19x** GCC `82.24 ms`, **1.03x** Clang `71.46 ms`).
-  - `MurmurHash64A` (64 MiB): **#1** by median (statistical near-tie) at **11.717 ms** (`0.031 ms` IQR; **17.0x** vs pre-`u64`, edges GCC `11.723 ms` and Clang `11.724 ms` by `0.05%`).
+- **Native Unboxed 64-Bit Wrapping `u64` ALU (`-O2 --verify-ir` portable binary with runtime CPUID-gated EVEX `vpmullq`/`vprolq` vs GCC 15.2.1 / Clang 23.1.3 `-std=c++20 -O3 -march=x86-64-v3`, 7 forward/reverse interleaved trials on AMD EPYC Genoa pinned core 172, `loadavg_start: 62.1`, pre-`u64` baseline run separately with 3 trials, exact checksum parity, **6/6 #1**; [`results.json`](../bench/u64/results.json), [Design](designs/compiler/alien-u64-design.md)):**
+  - `SplitMix64` (100M iters): **23.873 ms** (`0.259 ms` IQR; `42.53x` vs pre-`u64`, **2.86x** GCC `68.283 ms`, **2.56x** Clang `61.122 ms`).
+  - `TwangMix64` (100M iters): **478.435 ms** (`1.216 ms` IQR; `2.60x` vs pre-`u64`, **1.21x** GCC `579.678 ms`, **1.14x** Clang `545.586 ms`).
+  - `MurmurHash64A` (64 MiB): **11.549 ms** (`0.196 ms` IQR; `8.57x` vs pre-`u64`, **1.04x** GCC `12.004 ms`, **1.03x** Clang `11.919 ms`).
+  - `xxHash64` (64 MiB): **4.013 ms** (`0.472 ms` IQR; `24.74x` vs pre-`u64`, **1.07x** GCC `4.278 ms`, **1.07x** Clang `4.275 ms`; built-in `bytes-xxh64` `3.913 ms`).
+  - `128-bit mul-accumulate` (100M iters): **44.353 ms** (`0.116 ms` IQR; `29.29x` vs pre-`u64`, **1.38x** GCC `61.100 ms`, **1.08x** Clang `47.835 ms`).
+  - Two-accumulator `pair` loop (20M iters): **1.386 ms** (`0.096 ms` IQR; **3.24x** GCC `4.489 ms`, **1.73x** Clang `2.393 ms`).
 
 Interleaved harnesses compare two compiler builds, or Alien against other languages, on focused workloads; each benchmark prints a checksum, digest prefix or certified answer so the results can be compared:
 
