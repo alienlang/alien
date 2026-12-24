@@ -725,9 +725,12 @@
                                  "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta-o) ""))
          (vf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                  "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vm-o) ""))
+         (codec-o (cat dir "/am_codec_leaf_s.o"))
+         (cf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+                                 "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec-o) ""))
          (fails (+ fails (check "c-driver-core-leaf-compile"
                                 (and (= (car lf-res) 0) (= (car af-res) 0) (= (car rf-res) 0)
-                                     (= (car yf-res) 0) (= (car df-res) 0) (= (car rec) 0)))))
+                                     (= (car yf-res) 0) (= (car df-res) 0) (= (car rec) 0) (= (car cf-res) 0)))))
          (fails (+ fails (check "c-driver-vm-leaf-compile" (= (car vf-res) 0))))
          (_ (write-file c-path (c-driver-src)))
          (cc-res (sys-exec (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror"
@@ -743,6 +746,7 @@
                                  aot-o
                                  rl-o
                                  lay-o rec-o delta-o
+                                 codec-o
                                  vm-o
                                  "-o" bin-path)
                            ""))

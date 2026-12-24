@@ -113,6 +113,7 @@
          (lay-o (cat dir "/am_layout_leaf_s.o"))
          (rec-o (cat dir "/am_reconcile_leaf_s.o"))
          (delta-o (cat dir "/am_reload_leaf_s.o"))
+         (codec-o (cat dir "/am_codec_leaf_s.o"))
          (f0 (+ fv (run "R79 AOT literal pool Alien .o compile"
                   (list "build/alien" "--target" (host-alien-target) "--strict-types" "--caps" "ffi,io,fs-ro,try" "-O2"
                         "--file" "tests/touch/c11/test_r79_aot_str_pool_c.aln" "--out-obj" obj))
@@ -136,19 +137,23 @@
          (fd (run "am_reload_leaf_s compile"
                (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-Os" "--verify-ir"
                      "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta-o)))
-         (srcs (append (list obj "tests/touch/touch_test_abi.c" core-o aot-o rl-o lay-o rec-o vm-o (cat dir "/pool601.c")
+         (fc (run "am_codec_leaf_s compile"
+               (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-Os" "--verify-ir"
+                     "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec-o)))
+         (srcs (append (list obj "tests/touch/touch_test_abi.c" core-o aot-o rl-o lay-o rec-o codec-o vm-o
+                             (cat dir "/pool601.c")
                              (cat dir "/bytes10.c") (cat dir "/big10.c"))
                        (core-srcs)))
          (ubsan (cat dir "/r79-str-pool-ubsan"))
          (rel (cat dir "/r79-str-pool-rel"))
-         (f1 (if (= (+ f0 fd) 0)
+         (f1 (if (= (+ f0 fd fc) 0)
                (run "R79 AOT literal pool UBSan-trap compile"
                  (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O1" "-g" "-fsanitize=undefined"
                                "-fsanitize-trap=undefined" "-DAM_TEST_VTABLES_R79_POOL" "-Iext/touch/core")
                          (append srcs (list delta-o "-o" ubsan))))
                1))
          (f2 (if (= f1 0) (run "R79 AOT literal pool UBSan-trap run" (list ubsan dir)) 1))
-         (f3 (if (= f0 0)
+         (f3 (if (= (+ f0 fc) 0)
                (run "R79 AOT literal pool release compile"
                  (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-DALIEN_TOUCH_RELEASE"
                                "-DAM_TEST_VTABLES_R79_POOL" "-Iext/touch/core")

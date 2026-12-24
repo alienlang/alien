@@ -316,6 +316,7 @@
          (layout-o (cat dir "/am_layout_leaf_s.o"))
          (rec-o (cat dir "/am_reconcile_leaf_s.o"))
          (vm-o (cat dir "/am_vm_leaf_s.o"))
+         (codec-o (cat dir "/am_codec_leaf_s.o"))
          (rl-o (cat dir "/am_core_reload_leaf_s.o"))
          (delta-o (cat dir "/am_reload_leaf_s.o"))
          (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
@@ -345,7 +346,7 @@
                          "-Wl,--no-undefined" (cat "-I" dir))
                    (cflags release) (pack-core-sources)
                    (list "ext/touch/android/am_jni_bridge.c" sdk-c host-c
-                         leaf-o sdk-o host-o core-o aot-o anim-o layout-o rec-o vm-o "-o" lib))))
+                         leaf-o sdk-o host-o core-o aot-o anim-o layout-o rec-o codec-o vm-o "-o" lib))))
     (cond
       ((not ok-leaf) nil)
       ((not release) (run (append args (list "ext/touch/core/am_reload.c" rl-o delta-o))))
@@ -1254,7 +1255,6 @@
                  (aot-o (cat dir "/am_core_aot_leaf_s.o"))
                  (anim-o (cat dir "/am_anim_leaf_s.o"))
                  (layout-o (cat dir "/am_layout_leaf_s.o"))
-                 (rec-o (cat dir "/am_reconcile_leaf_s.o"))
                  (vm-o (cat dir "/am_vm_leaf_s.o"))
                  (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
                  (host-os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
@@ -1271,7 +1271,9 @@
                                          (list (vec "ext/touch/core/am_vm_leaf_s.aln" "am_vm_leaf_s" nil)))))
                (fail "replay: runtime leaf build failed"))
               ((not (run (append (list cc "-std=c11" "-O2" "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" c-file)
-                                 (replay-core-srcs) (list core-o aot-o anim-o layout-o rec-o vm-o "-o" bin-file))))
+                                 (replay-core-srcs)
+                                 (pack-leaf-paths dir ".o" (pack-common-leaves))
+                                 (list vm-o "-o" bin-file))))
                (fail "replay: harness build failed"))
               ((run (if (equal expect "") (list bin-file bc-file tape-path)
                       (list bin-file bc-file tape-path expect)))
@@ -1548,13 +1550,19 @@
                   (list "-O2" "--verify-ir" "--file" (at spec 0) "--out-obj" out)))
            (pack-leaves alien out-dir suffix platform (cdr specs))))))
 
+;; Use the same object naming in the linker and the leaf build.
+(def- pack-leaf-paths ((dir str) (suffix str) (specs (list (tuple str str bool)))) -> (list str)
+  (if (null specs) nil
+    (cons (cat dir "/" (at (car specs) 1) suffix) (pack-leaf-paths dir suffix (cdr specs)))))
+
 ;; Shared runtime leaves, prefixed by the native host leaves at each call site.
 (def- pack-common-leaves () -> (list (tuple str str bool))
   (list (vec "lib/touch/am_core_leaf_s.aln" "am_core_leaf_s" nil)
         (vec "lib/touch/am_core_aot_leaf_s.aln" "am_core_aot_leaf_s" nil)
         (vec "ext/touch/core/am_anim_leaf_s.aln" "am_anim_leaf_s" nil)
         (vec "ext/touch/core/am_layout_leaf_s.aln" "am_layout_leaf_s" nil)
-        (vec "ext/touch/core/am_reconcile_leaf_s.aln" "am_reconcile_leaf_s" nil)))
+        (vec "ext/touch/core/am_reconcile_leaf_s.aln" "am_reconcile_leaf_s" nil)
+        (vec "ext/touch/core/am_codec_leaf_s.aln" "am_codec_leaf_s" nil)))
 
 ;; Emit a drop-in iOS SwiftPM package (AlienTouchCore + AlienTouchSwiftUI + zero-VM ARM64 Mach-O object).
 (def- pack-ios ((source-path str) (src str) (app-name str) (dir str) (out-root str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -1608,12 +1616,14 @@
                              "`Artifacts/alien_touch_runtime/am_core_leaf_s_ios_arm64.o`, "
                              "`Artifacts/alien_touch_runtime/am_core_aot_leaf_s_ios_arm64.o`, "
                              "`Artifacts/alien_touch_runtime/am_anim_leaf_s_ios_arm64.o`, "
-                             "`Artifacts/alien_touch_runtime/am_reconcile_leaf_s_ios_arm64.o`, and "
-                             "`Artifacts/alien_touch_runtime/am_layout_leaf_s_ios_arm64.o` "
+                             "`Artifacts/alien_touch_runtime/am_reconcile_leaf_s_ios_arm64.o`, "
+                             "`Artifacts/alien_touch_runtime/am_layout_leaf_s_ios_arm64.o`, and "
+                             "`Artifacts/alien_touch_runtime/am_codec_leaf_s_ios_arm64.o` "
                              "(Typed Alien-S leaves; use "
                              "`ld -r -arch arm64 -unexported_symbol _am_ios_s_* -unexported_symbol _am_uikit_s_* "
                              "-unexported_symbol _am_core_s_* -unexported_symbol _am_anim_s_* "
-                             "-unexported_symbol _am_layout_s_* -unexported_symbol _am_rec_s_*` "
+                             "-unexported_symbol _am_layout_s_* -unexported_symbol _am_rec_s_* "
+                             "-unexported_symbol _am_codec_s_*` "
                              "when archiving into a static framework) "
                              "in Other Linker Flags. For non-AOT-only AMBC builds (removing `ALIEN_TOUCH_AOT_ONLY`), "
                              "also compile `ext/touch/core/am_vm_leaf_s.aln` (`--alien-s --hidden --target "
@@ -1729,6 +1739,7 @@
                           "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_anim_leaf_s_android_arm64.o "
                           "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_layout_leaf_s_android_arm64.o "
                           "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_reconcile_leaf_s_android_arm64.o "
+                          "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_codec_leaf_s_android_arm64.o "
                           "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_core_aot_leaf_s_android_arm64.o log)\n"))
                  (final-o (cat art-dir "/" slug "_android_arm64.o")))
              (cond

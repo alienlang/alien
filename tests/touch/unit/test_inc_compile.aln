@@ -580,12 +580,16 @@
          (vf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
                                 "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vm-o) ""))
          (_ (require (at vf 2) (= (at vf 0) 0)))
+         (codec-o (cat dir "/am_codec_leaf_s.o"))
+         (cf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-Os" "--verify-ir"
+                                "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec-o) ""))
+         (_ (require (at cf 2) (= (at cf 0) 0)))
          (_ (write-file driver (vm-driver)))
          (compile (sh/exec-cmd
                     (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" driver
                       "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
                       "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"
-                      core-o aot-o rl-o lay-o rec-o delta-o vm-o "-o" bin) "")))
+                      core-o aot-o rl-o lay-o rec-o delta-o codec-o vm-o "-o" bin) "")))
     (progn
       (require (at compile 2) (= (at compile 0) 0))
       (let ((run (sh/exec-cmd (cons bin pairs) "")))

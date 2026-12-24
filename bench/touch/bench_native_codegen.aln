@@ -188,7 +188,8 @@
   (let ((base (list "build/alien" "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2" "--verify-ir"))
         (core (cat dir "/am_core_leaf_s.o")) (aot (cat dir "/am_core_aot_leaf_s.o"))
         (reload (cat dir "/am_core_reload_leaf_s.o")) (layout (cat dir "/am_layout_leaf_s.o"))
-        (delta (cat dir "/am_reload_leaf_s.o")) (rec (cat dir "/am_reconcile_leaf_s.o")) (vm (cat dir "/am_vm_leaf_s.o")))
+        (delta (cat dir "/am_reload_leaf_s.o")) (rec (cat dir "/am_reconcile_leaf_s.o"))
+        (vm (cat dir "/am_vm_leaf_s.o")) (codec (cat dir "/am_codec_leaf_s.o")))
     (time-cmd-us (append base (list "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core))
                  (cat label " am_core_leaf_s"))
     (time-cmd-us (append base (list "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot))
@@ -205,7 +206,10 @@
                  (cat label " am_reconcile_leaf_s"))
     (time-cmd-us (append base (list "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vm))
                  (cat label " am_vm_leaf_s"))
-    (list core aot reload layout rec delta vm)))
+    (time-cmd-us (list "build/alien" "--alien-s" "--hidden" "--target" "x86-64-linux" "-Os" "--verify-ir"
+                       "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec)
+                 (cat label " am_codec_leaf_s"))
+    (list core aot reload layout rec delta vm codec)))
 
 ;; Core C11 sources for oracle compilation.
 (def- core-srcs () -> (list str)

@@ -192,6 +192,7 @@
              (lo (cat out-dir "/am_layout_leaf_s.o"))
              (delta (cat out-dir "/am_reload_leaf_s.o"))
              (vo (cat out-dir "/am_vm_leaf_s.o"))
+             (codec (cat out-dir "/am_codec_leaf_s.o"))
              (res (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                      "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" o) ""))
              (rc2 (if (= (at res 0) 0)
@@ -222,9 +223,13 @@
              (rc8 (if (= (at rc7 0) 0)
                     (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                        "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vo) "")
-                    rc7)))
-        (if (= (at rc8 0) 0) o
-          (progn (print-err (cat "[ios-leaf] FAILED (rc=" (str (at rc8 0)) "): " (at rc8 2))) nil))))))
+                    rc7))
+             (rc9 (if (= (at rc8 0) 0)
+                    (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+                                       "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec) "")
+                    rc8)))
+        (if (= (at rc9 0) 0) o
+          (progn (print-err (cat "[ios-leaf] FAILED (rc=" (str (at rc9 0)) "): " (at rc9 2))) nil))))))
 
 ;; Helper `core-c-srcs`.
 (def- core-c-srcs ((leaf-o str)) -> (list str)
@@ -243,7 +248,8 @@
         (cat (sh/dirname leaf-o) "/am_reconcile_leaf_s.o")
         (cat (sh/dirname leaf-o) "/am_core_leaf_s.o")
         (cat (sh/dirname leaf-o) "/am_core_aot_leaf_s.o")
-        (cat (sh/dirname leaf-o) "/am_vm_leaf_s.o")))
+        (cat (sh/dirname leaf-o) "/am_vm_leaf_s.o")
+        (cat (sh/dirname leaf-o) "/am_codec_leaf_s.o")))
 
 ;; Core C sources plus the hot-reload helper (NOT linked in release builds).
 (def- core-c-srcs-dev ((leaf-o str)) -> (list str)

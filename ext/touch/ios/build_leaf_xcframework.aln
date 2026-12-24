@@ -4,7 +4,8 @@
 ;;; FP am_uikit_leaf_s.aln adds --allow-fp-simd, the integer-only leaves stay GPR-only).
 ;;; AlienTouchIosLeafS bundles am_ios_s_* (reconciler) and am_uikit_s_* (AMUIKitHost.m FP/chrome) leaves;
 ;;; AlienTouchCoreLeafS bundles am_core_s_*, am_anim_s_*, am_layout_s_*, am_rec_s_*, am_reload_s_*
-;;; (AMDP validation) and am_vm_s_* (am_vm.c).
+;;; (AMDP validation), am_vm_s_* (am_vm.c) and the am_codec.c AMEV admission and byte-grammar leaves
+;;; (am_codec_s_*).
 ;;; Prints [SKIP] and exits 0 when run off macOS or when Xcode tools are absent.
 
 (import sh :as sh)
@@ -127,5 +128,6 @@
                             "lib/touch/am_core_reload_leaf_s.aln" "ext/touch/core/am_reload_leaf_s.aln"
                             "ext/touch/core/am_anim_leaf_s.aln" "ext/touch/core/am_layout_leaf_s.aln"
                             "ext/touch/core/am_reconcile_leaf_s.aln"
-                            "ext/touch/core/am_vm_leaf_s.aln")
+                            "ext/touch/core/am_vm_leaf_s.aln"
+                            "ext/touch/core/am_codec_leaf_s.aln")
                       "" "am_core_leaf_s" "AlienTouchCoreLeafS")))))))

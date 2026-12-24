@@ -861,7 +861,8 @@
                                                "lib/touch/am_core_reload_leaf_s.aln"
                                                "ext/touch/core/am_reload_leaf_s.aln"
                                                "ext/touch/core/am_layout_leaf_s.aln"
-                                               "ext/touch/core/am_reconcile_leaf_s.aln") nil))
+                                               "ext/touch/core/am_reconcile_leaf_s.aln"
+                                               "ext/touch/core/am_codec_leaf_s.aln") nil))
          (san (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
          (vm (sh/path-join root "ext/touch/core/am_vm.c")))
     (if (or (oa/not= (at er 0) 0) (oa/not= (at lv 0) 0)) (fail (cat "loader inputs:\n" (at er 1) (at er 2)))

@@ -201,7 +201,8 @@
         (ro (cat dir "/am_core_reload_leaf_s_" tgt ".o"))
         (lo (cat dir "/am_layout_leaf_s_" tgt ".o")) (rec (cat dir "/am_reconcile_leaf_s_" tgt ".o"))
         (delta (cat dir "/am_reload_leaf_s_" tgt ".o"))
-        (vo (cat dir "/am_vm_leaf_s_" tgt ".o")))
+        (vo (cat dir "/am_vm_leaf_s_" tgt ".o"))
+        (codec (cat dir "/am_codec_leaf_s_" tgt ".o")))
     (if (sh/file-p o) nil
       (run-ok (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                     "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" o)
@@ -230,7 +231,11 @@
       (run-ok (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                     "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vo)
               (cat "compile am_vm_leaf_s (" tgt ")")))
-    (list o ao ro lo rec delta vo)))
+    (if (sh/file-p codec) nil
+      (run-ok (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+                    "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec)
+              (cat "compile am_codec_leaf_s (" tgt ")")))
+    (list o ao ro lo rec delta vo codec)))
 
 ;; Resolve host --target triple for am_core_leaf_s.aln.
 (def- core-host-target () -> str !exec
