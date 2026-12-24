@@ -1,0 +1,598 @@
+;;; lib/text/peg_lrc.aln -- Internal to text.peg_vm: stack-scoped active-LR inner-call
+;;; cache (LRC) with O(1) chained lookup, 2x rehashing, LIFO unlinking, amortized O(1)
+;;; priority half-compaction, plus pure i32-vec growth/blit and LR-stack scan helpers.
+;;;
+;;; 100% pure (`--caps none --strict-types`). Imports only `text.peg_syntax`.
+
+(module text.peg_lrc
+  (import text.peg_syntax :as syn)
+  (export grow-cap grow-i32 blit-i32 ensure-stk ensure-cap ensure-mcap ensure-lr
+          push-frame6-grow! push-cap2-grow! blit-cap-loop apply-patches pack-sets
+          fill-code-rev has-lr-rules? expand-bsets lr-scan-active lr-pop-pep
+          lr-push-st! lr-grow-st! lr-grow-lrc! replay-max-w calc-memo-buckets
+          record-fail check-cap-budget make-lrc lrc-probe lrc-insert! lrc-pop-to!
+          lrc-reset0! lrc-spill-victim! memo-probe-cold memo-pick-off lrc-spill-off!
+          memo-put-at! memo-put-only!)
+
+  ;; Header layout (6 lanes): [0:mask, 1:llen, 2:lmax, 3:gb, 4:max-pos, 5:m1].
+  ;; Followed by nb=(mask+1) bucket heads at [6..6+nb) and nb*7 entry lanes at [6+nb..).
+
+  ;; ---------------------------------------------------------------------------
+  ;; Buffer growth, blit, and active-LR frame scan helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Copies the first n lanes of src into dst (4x unrolled).
+  (def- copy-i32-loop ((dst !i32-vec) (src i32-vec) (i i64) (n i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* (((d1 !i32-vec) (i32-vec-set dst i (i32-vec-ref src i)))
+              ((d2 !i32-vec) (i32-vec-set d1 (fx+ i 1) (i32-vec-ref src (fx+ i 1))))
+              ((d3 !i32-vec) (i32-vec-set d2 (fx+ i 2) (i32-vec-ref src (fx+ i 2))))
+              ((d4 !i32-vec) (i32-vec-set d3 (fx+ i 3) (i32-vec-ref src (fx+ i 3)))))
+         (copy-i32-loop d4 src (fx+ i 4) n)))
+      ((fx< i n) (copy-i32-loop (i32-vec-set dst i (i32-vec-ref src i)) src (fx+ i 1) n))
+      (t dst)))
+
+  ;; Doubles capacity >= need clamped to hard-max.
+  (def grow-cap ((cur i64) (need i64) (hard-max i64)) -> i64
+    (syn/min-i64 (syn/max-i64 (if (fx> cur 0) (fxshl cur 1) 64) need) hard-max))
+
+  ;; Allocates a grown unique !i32-vec preserving copy-n lanes from src.
+  (def grow-i32 ((src i32-vec) (copy-n i64) (new-len i64) (fill i64)) -> !i32-vec
+    (copy-i32-loop (i32-vec-make new-len fill) src 0
+      (syn/min-i64 copy-n (syn/min-i64 (i32-vec-len src) new-len))))
+
+  ;; Copies n lanes from src[src-off..] into unique dst[dst-off..].
+  (def blit-i32 ((dst !i32-vec) (dst-off i64) (src i32-vec) (src-off i64)
+                 (n i64)) -> !i32-vec
+    (if (fx<= n 0)
+      dst
+      (blit-i32 (i32-vec-set dst dst-off (i32-vec-ref src src-off))
+        (fx+ dst-off 1) src (fx+ src-off 1) (fx- n 1))))
+
+  ;; Ensures stk has room for sp + 6 lanes, growing up to max-stk, and writes 6-lane frame.
+  (def push-frame6-grow! ((stk !i32-vec) (sp i64) (max-stk i64) (f0 i64) (f1 i64)
+                          (f2 i64) (f3 i64) (f4 i64) (f5 i64)) -> !i32-vec
+    (let* (((s0 !i32-vec) (ensure-stk stk sp max-stk))
+           ((s1 !i32-vec) (i32-vec-set (i32-vec-set s0 sp f0) (fx+ sp 1) f1))
+           ((s2 !i32-vec) (i32-vec-set (i32-vec-set s1 (fx+ sp 2) f2) (fx+ sp 3) f3)))
+      (i32-vec-set (i32-vec-set s2 (fx+ sp 4) f4) (fx+ sp 5) f5)))
+
+  ;; Ensures cap has room for clen + 2 lanes, growing up to max-cap, and writes 2 lanes.
+  (def push-cap2-grow! ((cap !i32-vec) (clen i64) (max-cap i64) (a i64)
+                        (b i64)) -> !i32-vec
+    (let (((c0 !i32-vec) (ensure-cap cap clen max-cap)))
+      (i32-vec-set (i32-vec-set c0 clen a) (fx+ clen 1) b)))
+
+  ;; Ensures stk has room for sp + 6 lanes, growing up to max-stk.
+  (def ensure-stk ((stk !i32-vec) (sp i64) (max-stk i64)) -> !i32-vec
+    (let ((cur (i32-vec-len stk)))
+      (if (fx<= (fx+ sp 6) cur) stk (grow-i32 stk sp (grow-cap cur (fx+ sp 6) max-stk) 0))))
+
+  ;; Ensures cap has room for clen + 2 lanes, growing up to max-cap.
+  (def ensure-cap ((cap !i32-vec) (clen i64) (max-cap i64)) -> !i32-vec
+    (let ((cur (i32-vec-len cap)))
+      (if (fx<= (fx+ clen 2) cur) cap
+        (grow-i32 cap clen (grow-cap cur (fx+ clen 2) max-cap) 0))))
+
+  ;; Ensures mcap has room for mlen + need lanes, growing up to max-mcap.
+  (def ensure-mcap ((mcap !i32-vec) (mlen i64) (need i64) (max-mcap i64)) -> !i32-vec
+    (let ((cur (i32-vec-len mcap)))
+      (if (fx<= (fx+ mlen need) cur) mcap
+        (grow-i32 mcap mlen (grow-cap cur (fx+ mlen need) max-mcap) 0))))
+
+  ;; Ensures st (with embedded LR stack at [35..]) has room for lr-sp + 8 lanes.
+  (def ensure-lr ((lr !i32-vec) (lr-sp i64) (max-lr i64)) -> !i32-vec
+    (let ((cur (i32-vec-len lr)))
+      (if (fx<= (fx+ lr-sp 8) cur) lr
+        (grow-i32 lr lr-sp (grow-cap cur (fx+ lr-sp 8) max-lr) 0))))
+
+  ;; Leaf 4x-unrolled blit copying rem even capture lanes from cap[src-off..] into mcap.
+  (def blit-cap-loop ((mcap !i32-vec) (dst-off i64) (cap &i32-vec) (src-off i64)
+                      (rem i64)) -> !i32-vec
+    (cond
+      ((fx>= rem 4)
+       (let* ((v0 (i32-vec-ref cap src-off)) (v1 (i32-vec-ref cap (fx+ src-off 1)))
+              (v2 (i32-vec-ref cap (fx+ src-off 2))) (v3 (i32-vec-ref cap (fx+ src-off 3)))
+              ((m1 !i32-vec) (i32-vec-set mcap dst-off v0))
+              ((m2 !i32-vec) (i32-vec-set m1 (fx+ dst-off 1) v1))
+              ((m3 !i32-vec) (i32-vec-set m2 (fx+ dst-off 2) v2))
+              ((m4 !i32-vec) (i32-vec-set m3 (fx+ dst-off 3) v3)))
+         (blit-cap-loop m4 (fx+ dst-off 4) cap (fx+ src-off 4) (fx- rem 4))))
+      ((fx> rem 0)
+       (let* ((v0 (i32-vec-ref cap src-off)) (v1 (i32-vec-ref cap (fx+ src-off 1)))
+              ((m1 !i32-vec) (i32-vec-set mcap dst-off v0))
+              ((m2 !i32-vec) (i32-vec-set m1 (fx+ dst-off 1) v1)))
+         (blit-cap-loop m2 (fx+ dst-off 2) cap (fx+ src-off 2) (fx- rem 2))))
+      (t mcap)))
+
+  ;; Applies deferred (lane . val) patches in-place on unique bytecode buffer in O(P).
+  (def apply-patches ((code !i32-vec) (ps (list (pair i64 i64)))) -> !i32-vec
+    (if (null ps) code
+      (let ((p (car ps))) (apply-patches (i32-vec-set code (car p) (cdr p)) (cdr ps)))))
+
+  ;; Materializes reversed 8-word bitmaps into one contiguous flat i32-vec in O(S).
+  (def pack-sets ((rev-sets (list i32-vec)) (idx i64) (dst !i32-vec)) -> i32-vec
+    (if (null rev-sets) dst
+      (pack-sets (cdr rev-sets) (fx- idx 1)
+        (blit-i32 dst (fxshl idx 3) (car rev-sets) 0 8))))
+
+  ;; Materializes reversed instruction list into a unique !i32-vec in O(I).
+  (def fill-code-rev ((rev-words (list i64)) (i i64) (dst !i32-vec)) -> !i32-vec
+    (if (null rev-words) dst
+      (fill-code-rev (cdr rev-words) (fx- i 1) (i32-vec-set dst i (car rev-words)))))
+
+  ;; True iff rule-lr vector contains any left-recursive rule.
+  (def has-lr-rules? ((rlr i32-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((not (fx= (i32-vec-ref rlr i) 0)) t)
+      (t (has-lr-rules? rlr (fx+ i 1) n))))
+
+  ;; Expands one 256-bit set at sets[sbase..sbase+7] into 256 u8 bytes at out[dbase..].
+  (def- expand-one-bset ((sets i32-vec) (sbase i64) (dbase i64) (b i64)
+                         (out !u8-vec)) -> !u8-vec
+    (if (fx>= b 256) out
+      (let ((on (if (fx= (fxand (i32-vec-ref sets (fx+ sbase (fxshr b 5)))
+                           (fxshl 1 (fxand b 31))) 0) 0 1)))
+        (expand-one-bset sets sbase dbase (fx+ b 1) (u8-vec-set out (fx+ dbase b) on)))))
+
+  ;; Expands all ns 256-bit sets into a flat ns*256 u8-vec for single-load class tests.
+  (def expand-bsets ((sets i32-vec) (sid i64) (ns i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= sid ns) out
+      (expand-bsets sets (fx+ sid 1) ns
+        (expand-one-bset sets (fxshl sid 3) (fxshl sid 8) 0 out))))
+
+  ;; Leaf scan at pos for active LR cycle (rid, pos) and topmost same-SCC ancestor epoch.
+  (def lr-scan-active ((lr &i32-vec) (rlr i32-vec) (rid i64) (pos i64) (scc i64)
+                       (idx i64) (anc-ep i64)) -> (values i64 i64)
+    (if (fx< idx 35)
+      (values -1 (if (fx> anc-ep 0) anc-ep 0))
+      (let ((p (i32-vec-ref lr (fx+ idx 1))))
+        (if (fx< p pos)
+          (values -1 (if (fx> anc-ep 0) anc-ep 0))
+          (let ((r (i32-vec-ref lr idx)))
+            (if (and (fx= p pos) (fx= r rid))
+              (values idx 0)
+              (let ((ep2 (if (and (fx< anc-ep 0) (fx= p pos)
+                                  (fx= (i32-vec-ref rlr r) scc))
+                           (i32-vec-ref lr (fx+ idx 6)) anc-ep)))
+                (lr-scan-active lr rlr rid pos scc (fx- idx 8) ep2))))))))
+
+  ;; Leaf scan for topmost active same-SCC ancestor epoch below lidx at spos (0 outermost).
+  (def lr-pop-pep ((lr &i32-vec) (rlr i32-vec) (spos i64) (scc i64) (idx i64)) -> i64
+    (cond
+      ((or (fx< idx 35) (fx< (i32-vec-ref lr (fx+ idx 1)) spos)) 0)
+      ((and (fx= (i32-vec-ref lr (fx+ idx 1)) spos)
+            (fx= (i32-vec-ref rlr (i32-vec-ref lr idx)) scc))
+       (i32-vec-ref lr (fx+ idx 6)))
+      (t (lr-pop-pep lr rlr spos scc (fx- idx 8)))))
+
+  ;; Pushes one 8-lane LR frame into st[lsp..lsp+7], updating epoch, lr-sp, and cold mask.
+  (def lr-push-st! ((st !i32-vec) (lsp i64) (max-lr i64) (rid i64) (pos i64)
+                    (fl i64) (bpc i64)) -> !i32-vec
+    (let* ((cep (fx+ (i32-vec-ref st 4) 1))
+           ((s0 !i32-vec) (ensure-lr st lsp max-lr))
+           ((s1 !i32-vec) (i32-vec-set (i32-vec-set s0 lsp rid) (fx+ lsp 1) pos))
+           ((s2 !i32-vec) (i32-vec-set (i32-vec-set s1 (fx+ lsp 2) fl) (fx+ lsp 3) -1))
+           ((s3 !i32-vec) (i32-vec-set (i32-vec-set s2 (fx+ lsp 4) 0) (fx+ lsp 5) 0))
+           ((s4 !i32-vec) (i32-vec-set (i32-vec-set s3 (fx+ lsp 6) cep) (fx+ lsp 7) bpc))
+           ((s5 !i32-vec) (i32-vec-set (i32-vec-set s4 4 cep) 3 (fx+ lsp 8)))
+           (m (i32-vec-ref s5 6)))
+      (if (and (fx= lsp 35) (fx>= m 0)) (i32-vec-set s5 6 (fx- -2 m)) s5)))
+
+  ;; Updates LR frame seed & epoch in st[li..li+6] during Warth seed growth.
+  (def lr-grow-st! ((st !i32-vec) (li i64) (pos i64) (rs i64) (r2 i64)) -> !i32-vec
+    (let* ((e (fx+ (i32-vec-ref st 4) 1))
+           ((s1 !i32-vec) (i32-vec-set (i32-vec-set st 4 e) (fx+ li 3) pos))
+           ((s2 !i32-vec) (i32-vec-set (i32-vec-set s1 (fx+ li 4) rs) (fx+ li 5) r2)))
+      (i32-vec-set s2 (fx+ li 6) e)))
+
+  ;; True iff LRC entry at offset so is epoch-0 reusable (pos==spos0 or work-tier>=6).
+  (def- lrc-keepable? ((lrc &i32-vec) (so i64) (spos0 i64)) -> bool
+    (let ((ep (i32-vec-ref lrc so))
+          (pep (i32-vec-ref lrc (fx+ so 2)))
+          (cc (i32-vec-ref lrc (fx+ so 5))))
+      (and (or (fx= ep spos0) (fx>= (fxshr cc 24) 6))
+           (or (fx= pep 0) (fx= pep -1)))))
+
+  ;; Counts reusable epoch-0 entries in [e..end).
+  (def- lrc-count-keep ((lrc &i32-vec) (eb i64) (spos0 i64) (e i64) (end i64)
+                        (acc i64)) -> i64
+    (if (fx>= e end) acc
+      (lrc-count-keep lrc eb spos0 (fx+ e 7) end
+        (if (lrc-keepable? lrc (fx+ eb e) spos0) (fx+ acc 1) acc))))
+
+  ;; Forward-compacts newest reusable epoch-0 entries from [e..end) into [dlen..),
+  ;; skipping the oldest skip reusable entries so outermost/newest entries survive.
+  (def- lrc-keep-loop ((lrc !i32-vec) (eb i64) (mask i64) (spos0 i64) (skip i64)
+                       (e i64) (end i64) (dlen i64)) -> !i32-vec
+    (if (fx>= e end)
+      (let (((l1 !i32-vec) (i32-vec-set (i32-vec-set lrc 1 dlen) 3 dlen)))
+        (if (fx= dlen 0) (i32-vec-set l1 4 -1) l1))
+      (let ((so (fx+ eb e)))
+        (if (lrc-keepable? lrc so spos0)
+          (if (fx> skip 0)
+            (lrc-keep-loop lrc eb mask spos0 (fx- skip 1) (fx+ e 7) end dlen)
+            (let ((ep (i32-vec-ref lrc so))
+                  (er (i32-vec-ref lrc (fx+ so 1)))
+                  (pep (i32-vec-ref lrc (fx+ so 2)))
+                  (epos (i32-vec-ref lrc (fx+ so 3)))
+                  (cs (i32-vec-ref lrc (fx+ so 4)))
+                  (cc (i32-vec-ref lrc (fx+ so 5))))
+              (lrc-keep-loop (lrc-write! lrc eb mask dlen ep er pep epos cs cc)
+                eb mask spos0 0 (fx+ e 7) end (fx+ dlen 7))))
+          (lrc-keep-loop lrc eb mask spos0 skip (fx+ e 7) end dlen)))))
+
+  ;; Pops [0..llen) and retains at most max-n newest reusable entries from offset 0.
+  (def- lrc-keep-from0! ((lrc !i32-vec) (spos0 i64) (llen i64) (max-n i64)) -> !i32-vec
+    (let* ((mask (i32-vec-ref lrc 0)) (eb (fx+ 7 mask))
+           ((l1 !i32-vec) (lrc-pop-loop lrc eb mask (fx- llen 7) 0))
+           (cnt (lrc-count-keep l1 eb spos0 0 llen 0))
+           (sk (if (fx> cnt max-n) (fx- cnt max-n) 0)))
+      (lrc-keep-loop l1 eb mask spos0 sk 0 llen 0)))
+
+  ;; Updates outermost LRC checkpoints (m1 on memo=t, gb on memo=nil) during seed growth.
+  ;; Preserves newest reusable epoch-0 entries across growth up to lmax/4.
+  (def lr-grow-lrc! ((lrc !i32-vec) (st &i32-vec) (li i64) (os i64)
+                     (pos i64)) -> !i32-vec
+    (if (not (fx= li 35))
+      lrc
+      (let* ((rm (i32-vec-ref st 6))
+             (msk (if (fx<= rm -2) (fx- -2 rm) rm)))
+        (cond
+          ((fx>= msk 0) (if (fx< os 0) (i32-vec-set lrc 5 pos) lrc))
+          ((fx< os 0) (let ((n (i32-vec-ref lrc 1))) (i32-vec-set lrc 3 n)))
+          (t (let ((b (i32-vec-ref lrc 3)) (llen (i32-vec-ref lrc 1)))
+               (if (or (fx< b 0) (fx>= b llen))
+                 lrc
+                 (let* ((mask (i32-vec-ref lrc 0)) (eb (fx+ 7 mask))
+                        (spos0 (i32-vec-ref st 36))
+                        (cap (fxshr (i32-vec-ref lrc 2) 2))
+                        (cnt (lrc-count-keep lrc eb spos0 b llen 0))
+                        (room (if (fx> cap b) (fx/ (fx- cap b) 7) 0)))
+                   (if (and (fx> b 0) (fx> cnt room))
+                     (lrc-keep-from0! lrc spos0 llen (fx/ (fxshr cap 1) 7))
+                     (let* (((l1 !i32-vec) (lrc-pop-loop lrc eb mask (fx- llen 7) b))
+                            (sk (if (fx> cnt room) (fx- cnt room) 0)))
+                       (lrc-keep-loop l1 eb mask spos0 sk b llen b)))))))))))
+
+  ;; Computes dynamic AST replay workstack budget from actual mcap lanes used.
+  (def replay-max-w ((mlen i64)) -> i64
+    (syn/max-i64 192 (fx* (fx+ (fxshr mlen 2) 1) 3)))
+
+  ;; Rounds n up to a power of two >= 4, bounded by hi.
+  (def- next-pow2 ((v i64) (n i64) (hi i64)) -> i64
+    (let ((lim (syn/min-i64 n hi)))
+      (if (fx>= v lim) (syn/min-i64 v hi)
+        (syn/min-i64 (fxshl 1 (fx- 64 (i64-clz (fx- lim 1)))) hi))))
+
+  ;; Computes 2-way memo bucket count (power of 2) sized to input length & max-entries.
+  (def calc-memo-buckets ((inp-len i64) (max-entries i64) (memo-on bool)) -> i64
+    (if (or (not memo-on) (fx< max-entries 2))
+      0
+      (let* ((max-b (fxshr max-entries 1))
+             (want (syn/max-i64 16 (fxshr inp-len 2))))
+        (next-pow2 4 (syn/min-i64 want max-b) max-b))))
+
+  ;; Scans st[16..16+cnt) for lbl and appends it at 16+cnt if absent.
+  (def- record-fail-add ((st !i32-vec) (lbl i64) (i i64) (cnt i64)) -> !i32-vec
+    (cond
+      ((fx>= i cnt)
+       (let (((s1 !i32-vec) (i32-vec-set st (fx+ 16 cnt) lbl)))
+         (i32-vec-set s1 1 (fx+ cnt 1))))
+      ((fx= (i32-vec-ref st (fx+ 16 i)) lbl) st)
+      (t (record-fail-add st lbl (fx+ i 1) cnt))))
+
+  ;; Records furthest-failure offset/label outside negative lookahead (diag modes 1 & 2).
+  (def record-fail ((st !i32-vec) (pos i64) (lbl i64)) -> !i32-vec
+    (let ((sup (i32-vec-ref st 2)))
+      (if (not (fx= (fxand sup 536870911) 0))
+        st
+        (let ((fp (i32-vec-ref st 0)))
+          (cond
+            ((fx> pos fp)
+             (let (((s1 !i32-vec) (i32-vec-set st 0 pos)))
+               (if (fx= lbl -1)
+                 (i32-vec-set s1 1 0)
+                 (i32-vec-set (i32-vec-set s1 1 1) 16 lbl))))
+            ((and (fx= pos fp) (not (fx= lbl -1)))
+             (let ((cnt (i32-vec-ref st 1)))
+               (if (fx>= cnt 16) st (record-fail-add st lbl 0 cnt))))
+            (t st))))))
+
+  ;; Zero-allocation pre-pass checking max-nodes and max-ast-depth across capture DAG.
+  (def check-cap-budget ((cap i32-vec) (mcap i32-vec) (wbuf i64) (widx i64) (wend i64)
+                         (wsp i64) (wstk !i32-vec) (max-w i64) (depth i64) (ncnt i64)
+                         (max-nodes i64) (max-depth i64) (skip-id i64)) -> (? str)
+    (if (fx>= widx wend)
+      (if (fx< wsp 3)
+        nil
+        (let ((nw (fx- wsp 3)))
+          (check-cap-budget cap mcap (i32-vec-ref wstk nw)
+            (i32-vec-ref wstk (fx+ nw 1)) (i32-vec-ref wstk (fx+ nw 2))
+            nw wstk max-w depth ncnt max-nodes max-depth skip-id)))
+      (let* ((src (if (fx= wbuf 0) cap mcap)) (a (i32-vec-ref src widx))
+             (b (i32-vec-ref src (fx+ widx 1))) (nx (fx+ widx 2)))
+        (cond
+          ((fx<= b -1000000001)
+           (let ((rlanes (fxshl (fx- -1000000001 b) 1)))
+             (cond
+               ((fx>= nx wend)
+                (check-cap-budget cap mcap 1 a (fx+ a rlanes) wsp wstk max-w
+                  depth ncnt max-nodes max-depth skip-id))
+               ((fx> (fx+ wsp 3) max-w) "limit: max-ast-depth exceeded")
+               (t (let* ((wcur (i32-vec-len wstk))
+                         ((w1 !i32-vec)
+                          (if (fx> (fx+ wsp 3) wcur)
+                            (grow-i32 wstk wsp (grow-cap wcur (fx+ wsp 3) max-w) 0)
+                            wstk))
+                         ((w2 !i32-vec) (i32-vec-set w1 wsp wbuf))
+                         ((w3 !i32-vec) (i32-vec-set w2 (fx+ wsp 1) nx))
+                         ((w4 !i32-vec) (i32-vec-set w3 (fx+ wsp 2) wend)))
+                    (check-cap-budget cap mcap 1 a (fx+ a rlanes) (fx+ wsp 3) w4 max-w
+                      depth ncnt max-nodes max-depth skip-id))))))
+          ((fx>= b 0)
+           (let ((is-skip (fx= b skip-id))
+                 (dlim (if (fx>= skip-id 0) (fx+ max-depth 1) max-depth)))
+             (cond
+               ((and (not is-skip) (fx>= ncnt max-nodes)) "limit: max-nodes exceeded")
+               ((fx>= depth dlim) "limit: max-ast-depth exceeded")
+               (t (check-cap-budget cap mcap wbuf nx wend wsp wstk max-w (fx+ depth 1)
+                    (if is-skip ncnt (fx+ ncnt 1)) max-nodes max-depth skip-id)))))
+          (t (check-cap-budget cap mcap wbuf nx wend wsp wstk max-w
+               (if (fx> depth 0) (fx- depth 1) 0) ncnt max-nodes max-depth skip-id))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Active-LR inner-call cache (LRC)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Overflow-free hash bucket index in [0..mask] for (rule, pos, epoch).
+  (defmacro lrc-bucket (rule pos epoch mask)
+    `(let ((lb-h (fxxor (fx* (fxand ,pos 67108863) 1315423)
+                   (fxxor (fx* (fxand ,rule 65535) 65599)
+                     (fx* (fxand ,epoch 1048575) 265443)))))
+       (fxand (fxxor lb-h (fxshr lb-h 11)) ,mask)))
+
+  ;; Allocates LRC: 0 lanes on non-LR grammars, else 6-lane header + 64 buckets + 64*7.
+  (def make-lrc ((has-lr bool) (max-memo i64)) -> !i32-vec
+    (if (not has-lr)
+      (i32-vec-make 0 0)
+      (let* ((lmax (fx* (syn/max-i64 2048 (syn/min-i64 max-memo 524288)) 7))
+             ((v0 !i32-vec) (i32-vec-set (i32-vec-make 518 -1) 0 63)))
+        (i32-vec-set (i32-vec-set v0 1 0) 2 lmax))))
+
+  ;; Walks one chained bucket in LRC for exact (pos, rid, pep); returns entry off or -1.
+  (def- lrc-probe-chain ((lrc &i32-vec) (eb i64) (e i64) (pos i64) (rid i64)
+                         (pep i64)) -> i64
+    (if (fx< e 0) -1
+      (let ((off (fx+ eb e)))
+        (if (and (fx= (i32-vec-ref lrc off) pos)
+                 (fx= (i32-vec-ref lrc (fx+ off 1)) rid)
+                 (fx= (i32-vec-ref lrc (fx+ off 2)) pep))
+          off
+          (lrc-probe-chain lrc eb (i32-vec-ref lrc (fx+ off 6)) pos rid pep)))))
+
+  ;; O(1) lookup in stack-scoped active-LR inner-call cache; returns entry off or -1.
+  (def lrc-probe ((lrc &i32-vec) (pos i64) (rid i64) (pep i64)) -> i64
+    (let* ((mask (i32-vec-ref lrc 0))
+           (e (i32-vec-ref lrc (fx+ 6 (lrc-bucket rid pos pep mask)))))
+      (if (fx< e 0) -1 (lrc-probe-chain lrc (fx+ 7 mask) e pos rid pep))))
+
+  ;; Appends entry at eb + dlen, links at bucket head, and updates llen and max-pos.
+  (def- lrc-write! ((lrc !i32-vec) (eb i64) (mask i64) (dlen i64) (pos i64) (rid i64)
+                    (pep i64) (epos i64) (cs i64) (cc i64)) -> !i32-vec
+    (let* ((bh (fx+ 6 (lrc-bucket rid pos pep mask)))
+           (prev (i32-vec-ref lrc bh))
+           (off (fx+ eb dlen))
+           (mp (i32-vec-ref lrc 4))
+           ((l1 !i32-vec) (i32-vec-set (i32-vec-set lrc off pos) (fx+ off 1) rid))
+           ((l2 !i32-vec) (i32-vec-set (i32-vec-set l1 (fx+ off 2) pep) (fx+ off 3) epos))
+           ((l3 !i32-vec) (i32-vec-set (i32-vec-set l2 (fx+ off 4) cs) (fx+ off 5) cc))
+           ((l4 !i32-vec) (i32-vec-set (i32-vec-set l3 (fx+ off 6) prev) bh dlen))
+           ((l5 !i32-vec) (if (fx> pos mp) (i32-vec-set l4 4 pos) l4)))
+      (i32-vec-set l5 1 (fx+ dlen 7))))
+
+  ;; Forward rehash copying entries [e..end) into dst starting at dlen preserving order.
+  (def- lrc-rehash ((dst !i32-vec) (old &i32-vec) (ob i64) (nb i64) (nmask i64)
+                    (e i64) (end i64) (dlen i64)) -> !i32-vec
+    (if (fx>= e end) dst
+      (let ((so (fx+ ob e)))
+        (lrc-rehash
+          (lrc-write! dst nb nmask dlen (i32-vec-ref old so)
+            (i32-vec-ref old (fx+ so 1)) (i32-vec-ref old (fx+ so 2))
+            (i32-vec-ref old (fx+ so 3)) (i32-vec-ref old (fx+ so 4))
+            (i32-vec-ref old (fx+ so 5)))
+          old ob nb nmask (fx+ e 7) end (fx+ dlen 7)))))
+
+  ;; Priority tier: 33=(pos==spos0), 0..31=non-LR log2(work), 1..32=LR log2(work)+1.
+  ;; Bounded work-prioritized compaction preserves highest-work entries up to lmax/7.
+  (def- lrc-entry-tier ((ep i64) (er i64) (ccw i64) (rlr i32-vec) (spos0 i64)) -> i64
+    (if (fx= ep spos0) 33
+      (let ((lw (fxshr ccw 24)))
+        (if (fx= (i32-vec-ref rlr er) 0) lw (fx+ lw 1)))))
+
+  ;; Counts entries per priority tier [0..33] in old[cur..stop).
+  (def- lrc-count-tiers ((old &i32-vec) (rlr i32-vec) (spos0 i64) (cur i64) (stop i64)
+                         (cnt !i32-vec)) -> !i32-vec
+    (if (fx>= cur stop) cnt
+      (let ((t0 (lrc-entry-tier (i32-vec-ref old cur) (i32-vec-ref old (fx+ cur 1))
+                  (i32-vec-ref old (fx+ cur 5)) rlr spos0)))
+        (lrc-count-tiers old rlr spos0 (fx+ cur 7) stop
+          (i32-vec-set cnt t0 (fx+ (i32-vec-ref cnt t0) 1))))))
+
+  ;; Converts tier counts [b..0] into skip counts in-place, preserving highest work first.
+  (def- lrc-plan-skips ((cnt !i32-vec) (b i64) (rem i64)) -> !i32-vec
+    (if (fx< b 0) cnt
+      (let* ((cb (i32-vec-ref cnt b)) (kb (syn/min-i64 cb rem)))
+        (lrc-plan-skips (i32-vec-set cnt b (fx- cb kb)) (fx- b 1) (fx- rem kb)))))
+
+  ;; Copies prioritized newest entries from [e..end), skipping oldest skips[tier] each.
+  (def- lrc-compact-copy ((dst !i32-vec) (old &i32-vec) (rlr i32-vec) (spos0 i64)
+                          (eb i64) (mask i64) (e i64) (end i64) (dlen i64)
+                          (skips !i32-vec)) -> !i32-vec
+    (if (fx>= e end) dst
+      (let* ((so (fx+ eb e)) (ep (i32-vec-ref old so))
+             (er (i32-vec-ref old (fx+ so 1))) (ccw (i32-vec-ref old (fx+ so 5)))
+             (t0 (lrc-entry-tier ep er ccw rlr spos0))
+             (sk (i32-vec-ref skips t0)))
+        (if (fx> sk 0)
+          (lrc-compact-copy dst old rlr spos0 eb mask (fx+ e 7) end dlen
+            (i32-vec-set skips t0 (fx- sk 1)))
+          (lrc-compact-copy
+            (lrc-write! dst eb mask dlen ep er (i32-vec-ref old (fx+ so 2))
+              (i32-vec-ref old (fx+ so 3)) (i32-vec-ref old (fx+ so 4)) ccw)
+            old rlr spos0 eb mask (fx+ e 7) end (fx+ dlen 7) skips)))))
+
+  ;; Amortized O(1) work-prioritized half-compaction freeing >= 3/8 of lmax (up to lmax/7).
+  (def- lrc-compact ((lrc &i32-vec) (rlr i32-vec) (spos0 i64) (mask i64) (llen i64)
+                     (lmax i64)) -> !i32-vec
+    (let* ((nb (fx+ mask 1)) (eb (fx+ 6 nb)) (gb (i32-vec-ref lrc 3))
+           (m1 (i32-vec-ref lrc 5))
+           (keep-gb (and (fx>= gb 0) (fx<= gb (fxshr lmax 2))))
+           (pref (if keep-gb gb 0))
+           ((d0 !i32-vec) (i32-vec-set (i32-vec-make (fx+ 6 (fxshl nb 3)) -1) 0 mask))
+           ((d1 !i32-vec) (i32-vec-set (i32-vec-set d0 1 0) 2 lmax))
+           ((d2 !i32-vec) (i32-vec-set (i32-vec-set d1 3 (if keep-gb gb -1)) 5 m1))
+           ((d3 !i32-vec) (if (fx> pref 0) (lrc-rehash d2 lrc eb eb mask 0 pref 0) d2))
+           (nrem (fx/ (fx- llen pref) 7))
+           (budget (fxshr nrem 1))
+           ((c0 !i32-vec) (lrc-count-tiers lrc rlr spos0 (fx+ eb pref) (fx+ eb llen)
+                            (i32-vec-make 34 0)))
+           (n33 (i32-vec-ref c0 33))
+           (k33 (syn/min-i64 n33 (fxshr budget 2)))
+           ((c1 !i32-vec) (i32-vec-set c0 33 (fx- n33 k33)))
+           ((sk !i32-vec) (lrc-plan-skips c1 32 (fx- budget k33))))
+      (lrc-compact-copy d3 lrc rlr spos0 eb mask pref llen pref sk)))
+
+  ;; Amortized O(1) insert into LRC (2x growth up to lmax, priority compaction at lmax).
+  (def lrc-insert! ((lrc !i32-vec) (rlr i32-vec) (spos0 i64) (pos i64) (rid i64)
+                    (pep i64) (epos i64) (cs i64) (cc i64)) -> !i32-vec
+    (let ((mask (i32-vec-ref lrc 0))
+          (llen (i32-vec-ref lrc 1))
+          (lmax (i32-vec-ref lrc 2)))
+      (if (fx> (fx+ llen 7) lmax)
+        (let* (((dc !i32-vec) (lrc-compact lrc rlr spos0 mask llen lmax))
+               (clen (i32-vec-ref dc 1)))
+          (lrc-write! dc (fx+ 7 mask) mask clen pos rid pep epos cs cc))
+        (let ((nb (fx+ mask 1)))
+          (if (fx> (fx+ llen 7) (fx* nb 7))
+            (let* ((nnb (fxshl nb 1)) (nm (fx- nnb 1)) (oeb (fx+ 6 nb)) (neb (fx+ 6 nnb))
+                   (gb (i32-vec-ref lrc 3)) (m1 (i32-vec-ref lrc 5))
+                   ((d0 !i32-vec) (i32-vec-set (i32-vec-make (fx+ 6 (fxshl nnb 3)) -1) 0 nm))
+                   ((d1 !i32-vec) (i32-vec-set (i32-vec-set d0 1 0) 2 lmax))
+                   ((d2 !i32-vec) (i32-vec-set (i32-vec-set d1 3 gb) 5 m1))
+                   ((d3 !i32-vec) (lrc-rehash d2 lrc oeb neb nm 0 llen 0)))
+              (lrc-write! d3 neb nm llen pos rid pep epos cs cc))
+            (lrc-write! lrc (fx+ 6 nb) mask llen pos rid pep epos cs cc))))))
+
+  ;; Unlinks entries from e down to base in exact reverse LIFO order.
+  (def- lrc-pop-loop ((lrc !i32-vec) (eb i64) (mask i64) (e i64) (base i64)) -> !i32-vec
+    (if (fx< e base) lrc
+      (let* ((off (fx+ eb e))
+             (bh (fx+ 6 (lrc-bucket (i32-vec-ref lrc (fx+ off 1)) (i32-vec-ref lrc off)
+                          (i32-vec-ref lrc (fx+ off 2)) mask))))
+        (lrc-pop-loop (i32-vec-set lrc bh (i32-vec-ref lrc (fx+ off 6)))
+          eb mask (fx- e 7) base))))
+
+  ;; Pops LRC entries back to saved scope base (clears max-pos on base=0; preserves gb).
+  (def lrc-pop-to! ((lrc !i32-vec) (base i64)) -> !i32-vec
+    (let* ((mask (i32-vec-ref lrc 0))
+           (llen (i32-vec-ref lrc 1))
+           ((l1 !i32-vec)
+            (if (or (fx< base 0) (fx>= base llen)) lrc
+              (i32-vec-set (lrc-pop-loop lrc (fx+ 7 mask) mask (fx- llen 7) base) 1 base))))
+      (if (fx= base 0) (i32-vec-set l1 4 -1) l1)))
+
+  ;; Resets LRC cleanly on outermost LR exit (clearing gb/max-pos/m1).
+  (def lrc-reset0! ((lrc !i32-vec)) -> !i32-vec
+    (let (((lr0 !i32-vec) (if (fx> (i32-vec-ref lrc 1) 0) (lrc-pop-to! lrc 0) lrc)))
+      (i32-vec-set (i32-vec-set (i32-vec-set lr0 3 -1) 4 -1) 5 -1)))
+
+  ;; Spills an evicted 2-way memo victim into LRC; clears dead-zone m1 if pos in (m1, os0).
+  (def lrc-spill-victim! ((lrc !i32-vec) (memo &i32-vec) (rlr i32-vec)
+                          (st &i32-vec) (off i64) (pos i64) (rid i64)
+                          (pep i64)) -> !i32-vec
+    (let* ((vp (i32-vec-ref memo off)) (spos0 (i32-vec-ref st 36))
+           (m1 (i32-vec-ref lrc 5)) (os0 (i32-vec-ref st 38))
+           (dz-brk (and (fx>= m1 0) (fx> pos m1) (fx< pos os0)))
+           ((l1 !i32-vec) (if dz-brk (i32-vec-set lrc 5 -1) lrc)))
+      (if (or (fx< vp spos0)
+              (and (not dz-brk) (fx>= m1 0) (fx> vp m1) (fx< vp os0))
+              (and (fx= vp pos) (fx= (i32-vec-ref memo (fx+ off 1)) rid)
+                   (fx= (i32-vec-ref memo (fx+ off 2)) pep)))
+        l1
+        (lrc-insert! l1 rlr spos0 vp (i32-vec-ref memo (fx+ off 1))
+          (i32-vec-ref memo (fx+ off 2)) (i32-vec-ref memo (fx+ off 3))
+          (i32-vec-ref memo (fx+ off 4)) (i32-vec-ref memo (fx+ off 5))))))
+
+  ;; Probes 2-way memo then LRC for cold/LR/diag calls; returns (values hit epos cs cc).
+  (def memo-probe-cold ((memo &i32-vec) (lrc &i32-vec) (st &i32-vec) (pos i64) (rid i64)
+                        (pep i64)) -> (values i64 i64 i64 i64)
+    (let* ((rm (i32-vec-ref st 6))
+           (msk (if (fx<= rm -2) (fx- -2 rm) rm))
+           (kp (if (fx> (i32-vec-ref st 2) 0) (fx- -1 pep) pep))
+           (mh (if (fx< msk 0) -1
+                 (let* ((h0 (fxxor (fx* (fxand pos 67108863) 1315423)
+                              (fx* (fxand rid 65535) 65599)))
+                        (h (if (fx= kp 0) h0 (fxxor h0 (fx* (fxand kp 1048575) 265443))))
+                        (b (fx* (fxand (fxxor h (fxshr h 11)) msk) 12)))
+                   (cond
+                     ((and (fx= (i32-vec-ref memo b) pos)
+                           (fx= (i32-vec-ref memo (fx+ b 1)) rid)
+                           (fx= (i32-vec-ref memo (fx+ b 2)) kp)) b)
+                     ((and (fx= (i32-vec-ref memo (fx+ b 6)) pos)
+                           (fx= (i32-vec-ref memo (fx+ b 7)) rid)
+                           (fx= (i32-vec-ref memo (fx+ b 8)) kp)) (fx+ b 6))
+                     (t -1))))))
+      (if (fx>= mh 0)
+        (values 1 (i32-vec-ref memo (fx+ mh 3)) (i32-vec-ref memo (fx+ mh 4))
+          (i32-vec-ref memo (fx+ mh 5)))
+        (let ((lh (if (and (fx> (i32-vec-ref st 3) 35) (fx<= pos (i32-vec-ref lrc 4)))
+                    (lrc-probe lrc pos rid kp) -1)))
+          (if (fx>= lh 0)
+            (values 1 (i32-vec-ref lrc (fx+ lh 3)) (i32-vec-ref lrc (fx+ lh 4))
+              (i32-vec-ref lrc (fx+ lh 5)))
+            (values 0 0 0 0))))))
+
+  ;; Computes 2-way memo target slot offset for (pos, rid, pep) given bucket mask >= 0.
+  (def memo-pick-off ((memo &i32-vec) (mask i64) (pos i64) (rid i64) (pep i64)) -> i64
+    (let* ((h0 (fxxor (fx* (fxand pos 67108863) 1315423)
+                 (fx* (fxand rid 65535) 65599)))
+           (h (if (fx= pep 0) h0 (fxxor h0 (fx* (fxand pep 1048575) 265443))))
+           (b (fx* (fxand (fxxor h (fxshr h 11)) mask) 12))
+           (p0 (i32-vec-ref memo b))
+           (p1 (i32-vec-ref memo (fx+ b 6))))
+      (cond
+        ((and (fx= p0 pos) (fx= (i32-vec-ref memo (fx+ b 1)) rid)
+              (fx= (i32-vec-ref memo (fx+ b 2)) pep)) b)
+        ((and (fx= p1 pos) (fx= (i32-vec-ref memo (fx+ b 7)) rid)
+              (fx= (i32-vec-ref memo (fx+ b 8)) pep)) (fx+ b 6))
+        ((fx< p0 0) b)
+        ((or (fx< p1 0) (fx< p1 p0)) (fx+ b 6))
+        (t b))))
+
+  ;; Spills to LRC (direct insert when off < 0, else victim spill from memo slot off).
+  (def lrc-spill-off! ((lrc !i32-vec) (memo &i32-vec) (rlr i32-vec) (st &i32-vec)
+                       (off i64) (pos i64) (rid i64) (pep i64) (epos i64)
+                       (cs i64) (ccw i64)) -> !i32-vec
+    (cond
+      ((fx< off 0)
+       (lrc-insert! lrc rlr (i32-vec-ref st 36) pos rid pep epos cs ccw))
+      ((or (fx>= (i32-vec-ref memo off) (i32-vec-ref st 36))
+           (fx< pos (i32-vec-ref st 38)))
+       (lrc-spill-victim! lrc memo rlr st off pos rid pep))
+      (t lrc)))
+
+  ;; Writes one 2-way memo slot at precomputed offset off >= 0.
+  (def memo-put-at! ((memo !i32-vec) (off i64) (pos i64) (rid i64) (pep i64)
+                     (epos i64) (cs i64) (ccw i64)) -> !i32-vec
+    (let* (((m1 !i32-vec) (i32-vec-set (i32-vec-set memo off pos) (fx+ off 1) rid))
+           ((m2 !i32-vec) (i32-vec-set (i32-vec-set m1 (fx+ off 2) pep) (fx+ off 3) epos)))
+      (i32-vec-set (i32-vec-set m2 (fx+ off 4) cs) (fx+ off 5) ccw)))
+
+  ;; Writes one 2-way memo slot for (pos, rid, pep) given bucket mask >= 0.
+  (def memo-put-only! ((memo !i32-vec) (mask i64) (pos i64) (rid i64) (pep i64)
+                       (epos i64) (cs i64) (ccw i64)) -> !i32-vec
+    (let ((off (memo-pick-off memo mask pos rid pep)))
+      (memo-put-at! memo off pos rid pep epos cs ccw))))
