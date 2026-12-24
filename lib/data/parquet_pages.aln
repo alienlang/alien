@@ -10,6 +10,7 @@
   (import compress.snappy :as snappy)
   (import deflate :as deflate)
   (import zstd :as zstd)
+  (import zstd_wksp :as zw)
   (import lz4 :as lz4)
   (import data.arrow_ipc_lz4 :as z4)
   (export Budget make-budget budget-raw budget-pages budget-values max-entries charge
@@ -109,6 +110,26 @@
                   ((r/Err e) (r/Err e))
                   ((r/Ok pr) (lz4-hadoop s (car pr) end n (cdr pr) (fx+ total raw))))))))))
 
+  ;; Self-tail-recursive ZSTD page inflater backed by zstd_wksp (shares one ZSTD decoder across all of data.parquet
+  ;; so Wasm32 avoids linking duplicate legacy decode-frames bytecode; initial dst is capped at 64 KiB against bombs).
+  (def- zstd-inflate-loop ((s str) (p i64) (end i64) (n i64) (dc zstd/Dictionary)
+                           (dst !u8-vec) (ftab (!i64-vec 1280)) (fscr (!i32-vec 320))
+                           (htab (!i32-vec 2048)) (htab2 (!i32-vec 2048))) -> (r/Result str str)
+    (zw/zctx-wksp-step! (s dc dst ftab fscr htab htab2) (d1 ft1 fs1 ht1 ht21)
+      (if (zw/wksp-active? fs1)
+        (zstd-inflate-loop s p end n dc d1 ft1 fs1 ht1 ht21)
+        (if (and (fx= (i32-vec-ref fs1 288) -1) (fx= (i32-vec-ref fs1 315) 0))
+          (r/Ok (bytes-from-tvec d1 0 (i32-vec-ref fs1 291)))
+          (r/Err (cat "zstd: decode error " (str (i32-vec-ref fs1 315))))))))
+
+  ;; Inflates ZSTD extent s[p..end) into at most n bytes via zstd-inflate-loop (O(1) stack on Wasm32 --wasm-no-tail-call).
+  (def- zstd-inflate-range ((s str) (p i64) (end i64) (n i64)) -> (r/Result str str)
+    (let* ((dc (zstd/empty-dictionary))
+           (hint (if (fx< n 65536) n 65536))
+           ((fs0 (!i32-vec 320)) (zw/wksp-open-dict-range! (zstd/make-zctx-fscr) s p end dc n 134217728)))
+      (zstd-inflate-loop s p end n dc (zstd/make-dctx hint) (zstd/make-zctx-ftab) fs0
+                         (zstd/make-zctx-htab) (zstd/make-zctx-htab))))
+
   ;; Decompresses an extent into exactly n bytes; uncompressed data is borrowed, never copied.
   (def- inflate ((s str) (p i64) (end i64) (n i64) (codec i64)) -> (r/Result Span str)
     (cond
@@ -118,7 +139,7 @@
       ((fx= codec 1) (expect-size (snappy/decompress-range s p end n) n))
       ((fx= codec 2) (expect-size (gunzip (sub s p end) n) n))
       ((fx= codec 5) (expect-size (match (lz4-hadoop s p end n nil 0) ((r/Ok x) (r/Ok x)) (_ (lz4/block-decompress-limit (sub s p end) n))) n))
-      ((fx= codec 6) (expect-size (zstd/decompress-range s p end n 134217728) n))
+      ((fx= codec 6) (expect-size (zstd-inflate-range s p end n) n))
       ((fx= codec 7) (expect-size (z4/block-decompress-range s p end n) n))
       (t (r/Err (cat "parquet: compression codec not supported: " (codec-name codec))))))
 
