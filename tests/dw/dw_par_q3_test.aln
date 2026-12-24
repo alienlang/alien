@@ -1,0 +1,156 @@
+;;; tests/dw/dw_par_q3_test.aln -- Focused parity & edge tests for dw-par-q3-topn
+;;; Covers empty table, dense positive paths (small and medium spans <= 131072, odd-row chunks,
+;;; few and many rows per key, base-k 0, positive and negative), 1/2/3/4/8/16 worker counts,
+;;; large k (> 64, 4096, full span), non-positive dense path (including unseen-slot seen bitmap),
+;;; forward-looking strict-float-det on vs off parity, Tier-2 parallel non-fallback,
+;;; and both Tier-2 Phase-1 and Phase-2 overflow fallbacks.
+;;; Values are multiples of 0.25 so every f64 sum is exact and results compare with exact f64=.
+
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.exec_agg :as ea)
+(import dw.exec_par :as ep)
+(import dw_test_helpers :as th)
+
+;; Build schema (uid i64, amt f64) for Q3 tests.
+(def- q3-schema () -> s/DwSchema
+  (th/schema-or-die "q3"
+    (list (s/make-dwcoldef "uid" (s/DwI64) nil)
+          (s/make-dwcoldef "amt" (s/DwF64) nil))
+    "q3 schema"))
+
+;; Fill one chunk with deterministic keys in [base .. base + span) and dyadic exact f64 values.
+(def- fill-dense-chunk ((g0 i64) (i i64) (n i64) (base i64) (span i64) (neg bool)
+                        (kv !i64-vec) (av !f64-vec)) -> c/DwChunk
+  (if (fx>= i n)
+    (c/make-dwchunk n (s/dw-pvec-from-list (list (c/ChunkI64 kv nil) (c/ChunkF64 av nil))))
+    (let* ((g (fx+ g0 i))
+           (k (fx+ base (fxmod (fx* g 2654435761) span)))
+           (raw (f64* (f64 (fx+ 1 (fxmod g 16))) 0.25))
+           (v
+             (cond
+               ((and neg (fx= (fxmod g 3) 0)) (f64- 0.0 raw))
+               ((and neg (fx= (fxmod g 5) 0)) 0.0)
+               (t raw))))
+      (fill-dense-chunk g0 (fx+ i 1) n base span neg (i64-vec-set kv i k) (f64-vec-set av i v)))))
+
+;; Build a single-stripe table with nch chunks of ch-rows rows each.
+(def- make-dense-tbl ((sc s/DwSchema) (nch i64) (ch-rows i64) (base i64) (span i64) (neg bool)
+                      (ci i64) (acc (pvec c/DwChunk))) -> c/DwTable
+  (if (fx>= ci nch)
+    (c/dw-table-from-stripes sc
+      (pvec-push (pvec-empty) (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc acc 0)))
+    (let ((ch (fill-dense-chunk (fx* ci ch-rows) 0 ch-rows base span neg
+                                (i64-vec-make ch-rows 0) (s/dw-make-f64-vec-mut ch-rows 0.0))))
+      (make-dense-tbl sc nch ch-rows base span neg (fx+ ci 1) (pvec-push acc ch)))))
+
+;; Fill one chunk with sparse keys (stride * (g0 + i)) mod (stride * mod-n).
+(def- fill-sparse-chunk ((g0 i64) (i i64) (n i64) (stride i64) (mod-n i64)
+                         (kv !i64-vec) (av !f64-vec)) -> c/DwChunk
+  (if (fx>= i n)
+    (c/make-dwchunk n (s/dw-pvec-from-list (list (c/ChunkI64 kv nil) (c/ChunkF64 av nil))))
+    (let* ((g (fx+ g0 i))
+           (k (fx* (fxmod g mod-n) stride))
+           (v (f64* (f64 (fx+ 1 (fxmod g 32))) 0.5)))
+      (fill-sparse-chunk g0 (fx+ i 1) n stride mod-n (i64-vec-set kv i k) (f64-vec-set av i v)))))
+
+;; Build a sparse single-stripe table forcing span > 131072 (Tier-2 path).
+(def- make-sparse-tbl ((sc s/DwSchema) (nch i64) (ch-rows i64) (stride i64) (mod-n i64)
+                       (ci i64) (acc (pvec c/DwChunk))) -> c/DwTable
+  (if (fx>= ci nch)
+    (c/dw-table-from-stripes sc
+      (pvec-push (pvec-empty) (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc acc 0)))
+    (let ((ch (fill-sparse-chunk (fx* ci ch-rows) 0 ch-rows stride mod-n
+                                 (i64-vec-make ch-rows 0) (s/dw-make-f64-vec-mut ch-rows 0.0))))
+      (make-sparse-tbl sc nch ch-rows stride mod-n (fx+ ci 1) (pvec-push acc ch)))))
+
+;; Check exact key order and exact f64= sum equality between two Top-K lists.
+(def- topk-eq ((a (list (pair i64 f64))) (b (list (pair i64 f64)))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    (t (let ((pa (car a)) (pb (car b)))
+         (and (fx= (car pa) (car pb))
+              (f64= (cdr pa) (cdr pb))
+              (topk-eq (cdr a) (cdr b)))))))
+
+;; Assert non-empty reference (for k > 0) and dw-par-q3-topn parity across 1, 2, 3, 4, 8, and 16 workers.
+(def- parity-ok ((sbbf i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable) (k i64)) -> bool (!actors)
+  (let ((ref (ea/dw-exec-radix-group-topn sbbf cfg tbl 0 1 k)))
+    (and (if (fx> k 0) (not (null ref)) (null ref))
+         (topk-eq ref (ep/dw-par-q3-topn sbbf cfg tbl 0 1 k 1))
+         (topk-eq ref (ep/dw-par-q3-topn sbbf cfg tbl 0 1 k 2))
+         (topk-eq ref (ep/dw-par-q3-topn sbbf cfg tbl 0 1 k 3))
+         (topk-eq ref (ep/dw-par-q3-topn sbbf cfg tbl 0 1 k 4))
+         (topk-eq ref (ep/dw-par-q3-topn sbbf cfg tbl 0 1 k 8))
+         (topk-eq ref (ep/dw-par-q3-topn sbbf cfg tbl 0 1 k 16)))))
+
+;; Assert non-strict serial and parallel results match the default strict serial reference.
+(def- cross-cfg-ok ((sbbf i64-vec) (cfg s/DwExecConfig) (cfg-ns s/DwExecConfig)
+                    (tbl c/DwTable) (k i64)) -> bool (!actors)
+  (and (topk-eq (ea/dw-exec-radix-group-topn sbbf cfg tbl 0 1 k)
+                (ea/dw-exec-radix-group-topn sbbf cfg-ns tbl 0 1 k))
+       (parity-ok sbbf cfg-ns tbl k)))
+
+;; Run all Q3 parallel edge and parity tests.
+(def main () -> i64 (!io !actors)
+  (let* ((sc (q3-schema))
+         (sbbf (s/dw-sbbf-make-table))
+         (cfg (s/dw-default-config))
+         ;; 1. Empty table
+         (empty-tbl (c/dw-table-from-stripes sc (pvec-empty)))
+         (ok-empty (and (null (ep/dw-par-q3-topn sbbf cfg empty-tbl 0 1 10 1))
+                        (null (ep/dw-par-q3-topn sbbf cfg empty-tbl 0 1 10 2))
+                        (null (ep/dw-par-q3-topn sbbf cfg empty-tbl 0 1 10 4))
+                        (null (ep/dw-par-q3-topn sbbf cfg empty-tbl 0 1 10 8))))
+         ;; 2. Dense positive small spans (base-k == 0 and offset, odd-row tail, k == 0, k > span)
+         (tbl-sm0 (make-dense-tbl sc 16 1024 0 1024 nil 0 (pvec-empty)))
+         (tbl-sm5 (make-dense-tbl sc 16 1024 500 512 nil 0 (pvec-empty)))
+         (tbl-odd (make-dense-tbl sc 4 1023 0 1024 nil 0 (pvec-empty)))
+         (ok-sm (and (parity-ok sbbf cfg tbl-sm0 15)
+                     (parity-ok sbbf cfg tbl-sm0 0)
+                     (parity-ok sbbf cfg tbl-sm5 15)
+                     (parity-ok sbbf cfg tbl-sm5 600)
+                     (parity-ok sbbf cfg tbl-odd 1024)))
+         ;; 3. Dense positive medium spans (16 chunks of 2048 rows, span = 16384 <= 131072)
+         (tbl-md (make-dense-tbl sc 16 2048 0 16384 nil 0 (pvec-empty)))
+         (tbl-md-off (make-dense-tbl sc 16 2048 100 16384 nil 0 (pvec-empty)))
+         (ok-md (and (parity-ok sbbf cfg tbl-md 20)
+                     (parity-ok sbbf cfg tbl-md-off 20)))
+         ;; 4. Dense positive medium span with fewer chunks than workers
+         (tbl-few (make-dense-tbl sc 2 2048 0 16384 nil 0 (pvec-empty)))
+         (ok-few (parity-ok sbbf cfg tbl-few 10))
+         ;; 5. Dense non-positive values (including full-span k = 16384 to verify zero/neg sums and seen bitmap)
+         (tbl-neg-sm (make-dense-tbl sc 8 1024 0 512 t 0 (pvec-empty)))
+         (tbl-neg-md (make-dense-tbl sc 8 1024 0 16384 t 0 (pvec-empty)))
+         (ok-neg (and (parity-ok sbbf cfg tbl-neg-sm 15)
+                      (parity-ok sbbf cfg tbl-neg-md 15)
+                      (parity-ok sbbf cfg tbl-neg-md 16384)))
+         ;; 6. High-cardinality Tier-2 non-fallback (span > 131072, 2000 distinct keys)
+         (tbl-t2-ok (make-sparse-tbl sc 8 2048 10000 2000 0 (pvec-empty)))
+         (ok-t2 (parity-ok sbbf cfg tbl-t2-ok 20))
+         ;; 7. High-cardinality Tier-2 Phase-1 overflow (50000 keys/worker at T=3 > ml1=45875, P2 fits)
+         ;;    and Phase-2 overflow fallback (100000 distinct keys, > ml2=22937 at T=3/4)
+         (tbl-t2-p1 (make-sparse-tbl sc 75 2000 -4 50000 0 (pvec-empty)))
+         (tbl-t2-ovf (make-sparse-tbl sc 50 2000 4 100000 0 (pvec-empty)))
+         (ok-t2-ovf (and (parity-ok sbbf cfg tbl-t2-p1 20)
+                         (parity-ok sbbf cfg tbl-t2-ovf 20)))
+         ;; 8. Many rows per key (128 chunks, 8 workers, rows = 16x span), negative base-k, and large k (> 64, 4096, k = span)
+         (tbl-hi (make-dense-tbl sc 128 2048 0 16384 nil 0 (pvec-empty)))
+         (tbl-negk (make-dense-tbl sc 16 1024 -500 512 nil 0 (pvec-empty)))
+         (ok-hi (and (parity-ok sbbf cfg tbl-hi 20) (parity-ok sbbf cfg tbl-hi 4096)))
+         (ok-negk (and (parity-ok sbbf cfg tbl-negk 15) (parity-ok sbbf cfg tbl-negk 512)))
+         (ok-bigk (and (parity-ok sbbf cfg tbl-md 65) (parity-ok sbbf cfg tbl-md 4096)
+                       (parity-ok sbbf cfg tbl-md 16384)))
+         ;; 9. Forward-looking guard: strict-float-det off must match default strict serial and parallel results
+         (cfg-ns (s/make-dwexecconfig 2097152 268435456 50000000 10000000 305419896 nil nil 1))
+         (ok-ns (and (cross-cfg-ok sbbf cfg cfg-ns tbl-md 20)
+                     (cross-cfg-ok sbbf cfg cfg-ns tbl-hi 20)
+                     (cross-cfg-ok sbbf cfg cfg-ns tbl-neg-md 15)))
+         (all-ok (and ok-empty ok-sm ok-md ok-few ok-neg ok-t2 ok-t2-ovf ok-hi ok-negk ok-bigk ok-ns)))
+    (print "empty=" ok-empty " sm=" ok-sm " md=" ok-md " few=" ok-few
+           " neg=" ok-neg " t2=" ok-t2 " t2_ovf=" ok-t2-ovf " hi=" ok-hi " negk=" ok-negk
+           " bigk=" ok-bigk " nostrict=" ok-ns)
+    (if all-ok
+      (progn (print "DW_PAR_Q3_OK ALL_TESTS_PASSED") 0)
+      (error "DW_PAR_Q3_FAIL"))))
