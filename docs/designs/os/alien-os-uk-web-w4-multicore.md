@@ -126,8 +126,8 @@ that own none, so most of the core budget renders HTML while only the I/O queues
   `w6/prefault-per-vcpu-partition` checks the full `1..8 x 1..8` per-vCPU prefault split, and production-linked
   `w6/spsc-stale-slot-and-ring-full` and `w6/multidev-fairness-and-bounded-chain` exercise `uk_alienweb.aln` +
   `uk_os.o` directly, all in [`tests/os/run_os_uk_web_test.aln`](../../../tests/os/run_os_uk_web_test.aln).
-- Measured 5-round Wave 5B+6 Genoa throughput (published in [`bench/alien_os/uk_web/README.md`](../../../bench/alien_os/uk_web/README.md)
-  and [`results.json`](../../../bench/alien_os/uk_web/results.json); pinned CPUs `0-47`, THP `madvise`, host loadavg
+- Historical 5-round Wave 5B+6 Genoa throughput (pinned to prior snapshot commit `39e30422d0` of
+  `bench/alien_os/uk_web/results.json`; pinned CPUs `0-47`, THP `madvise`, host loadavg
   `75.80 -> 56.36`; `0` checksum mismatches across all 40 arms on W1/W8a and all 39 non-Go arms on W4, with `go-4` W4
   verified round-to-round against its own digest because Go `html/template` encodes `"` as `&#34;` rather than
   `&quot;`; median `0` drops/retx, max `0` `tx_full`):
@@ -153,3 +153,12 @@ that own none, so most of the core budget renders HTML while only the I/O queues
     `0.67x` lo / `0.67x` veth for `aw-4v-halt-4c`; `8c`: `0.76x` lo / `0.94x` veth for `aw-2v6q-poll-8c` and `0.73x` lo
     / `0.90x` veth for `aw-5v3q-spsc-8c`). Closing these remaining W4 gaps in Wave 7 points to vhost queue-sharing,
     64 KiB TAP MTU, and in-kernel irqchip halt polling.
+  - **Wave 7 update (current [`README.md`](../../../bench/alien_os/uk_web/README.md) and
+    [`results.json`](../../../bench/alien_os/uk_web/results.json)):** Stacking Waves 7A-7D (`IdTablePlan` + `DIGITS2`
+    partitioned loops + zero-copy `sb-freeze-id-table`, multi-vCPU THP bulk prefault, depth-2 SPSC render rings with
+    direct pinned-TXB writes, ZC TSO header templates, and single-parse `try-local-w4-fast-fn` fallback on the I/O vCPU)
+    lifted 8-core `aw-5v3q-spsc-8c` W4 to `272,210 req/s` (`+48.4%` vs Wave 5B+6, `1.12x` Linux `alienweb-8` `244,094`,
+    `1.18x` `alienweb-veth-8` `230,378`, `2.56x` `c-8` `106,280`) and `aw-4v-poll-8c` to `267,324 req/s` (`+77.9%`).
+    AlienWeb-on-AlienOS now leads Linux `alienweb` on W4 at 1 core (`73,555` vs `72,132`, `1.02x`) and 8 cores
+    (`272,210` vs `244,094`, `1.12x`; both with overlapping IQRs under ~50% host load `101.30 -> 102.02`), while 2-core
+    (`0.87x`) and 4-core (`0.80x`) W4 remain Active WIP.
