@@ -142,7 +142,7 @@
                  (src (sh/path-join root "ext/db_mobile/web/web_host_wasm.aln"))
                  (dst (sh/path-join tmp-dir "web_codec.wasm"))
                  (r (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-Os" "--lib"
-                                       "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "2"
+                                       "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "17"
                                        "--lib-dir" lib-dir "--file" src "--out-obj" dst) "")))
             (if (fx= (at r 0) 0)
               dst

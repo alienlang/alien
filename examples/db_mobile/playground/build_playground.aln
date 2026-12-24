@@ -334,7 +334,7 @@
                                                              "ext/db_mobile/web/web_host_wasm.aln"
                                                              "web_codec.wasm"
                                                              "-Os"
-                                                             "2"
+                                                             "17"
                                                              gz-bin)))
                                 (if (not (fx= (at r4 0) 0))
                                   1

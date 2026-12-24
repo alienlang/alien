@@ -276,7 +276,7 @@
                                      "--out-obj" seal-wasm) ""))
              (wcrc (if (fx= (at wrc 0) 0)
                      (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-Os"
-                                        "--lib" "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "2"
+                                        "--lib" "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "17"
                                         "--lib-dir" lib-dir
                                         "--file" (sh/path-join root "ext/db_mobile/web/web_host_wasm.aln")
                                         "--out-obj" wc-wasm) "")

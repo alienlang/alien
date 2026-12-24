@@ -2265,7 +2265,7 @@
                          (wc-dir (sh/mktemp-dir "dbm-smoke-wc"))
                          (wc-out (sh/path-join wc-dir "web_codec.wasm"))
                          (br (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-Os" "--lib"
-                                                "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "2"
+                                                "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "17"
                                                 "--lib-dir" lib-dir "--file" wc-src "--out-obj" wc-out) ""))
                          (js (cat "import { pathToFileURL } from 'node:url';\n"
                                   "const { OP, admqEncode } = await import(pathToFileURL(process.argv[1]).href);\n"

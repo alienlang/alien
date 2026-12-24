@@ -1368,9 +1368,9 @@
     "  WebAssembly.Instance = injectCtl(ret, target);\n"
     "  try { C.initWebCodec(wcB); return 'ok'; } catch (e) { return e.code; } finally { WebAssembly.Instance = RealInst; }\n"
     "};\n"
-    "chk([6, 7, 8, 9, 10, 11, 12, 13, 15].every((v) =>\n"
-    "  initAs(() => v) === 'unsupported-platform' && C.wcCtl(0, []) === 14)\n"
-    "  && initAs((x) => x.adm_web_ctl_i(4, 13, 0)) === 'unsupported-platform', 'mutual ABI mismatch');\n"
+    "chk([6, 7, 8, 9, 10, 11, 12, 13, 14, 16].every((v) =>\n"
+    "  initAs(() => v) === 'unsupported-platform' && C.wcCtl(0, []) === 15)\n"
+    "  && initAs((x) => x.adm_web_ctl_i(4, 14, 0)) === 'unsupported-platform', 'mutual ABI mismatch');\n"
     "C.initWebCodec(wcB);\n"
     "chk(initAs(() => -1) === 'unsupported-platform' && initAs(() => 1) === 'unsupported-platform' && C.hasWebCodec()\n"
     "  && C.wcCtl(44, [1n, 2n, 0n, 0n, false, true]).poisoned === true, 'W10N: old ABI keeps prior codec');\n"
@@ -1412,7 +1412,7 @@
     "chk(C.checkSyncPolicy(false, 'x', 1, 7, null).ok && C.checkSyncPolicy(true, 'x', 1n).inDir === 2\n"
     "  && C.checkSyncPolicy(true, undefined, 0, 2, 1).outDir === 1 && C.checkSyncPolicy(true, null, 0n, 7).rc === -3\n"
     "  && C.checkSyncPolicy(false, null, 0n, {}, null).rc === -1 && C.checkSyncPolicy(true, 1, 1n, NaN).rc === -1,\n"
-    "  'W11T: op 36 raw reqSealed/direction args (non-bool reqSealed unset, unserializable dirs rejected)');\n"
+    "  'W11T: op 54 raw reqSealed/direction args (non-bool reqSealed unset, unserializable dirs rejected)');\n"
     "const insp = (f) => C.wcCtl(19, ['0000000000000001', 'db', 1, 1, ...Array(8).fill(null), f]);\n"
     "chk(insp(true).stateId !== insp(false).stateId && insp(['log-2.adml']).stateId === insp(false).stateId\n"
     "  && insp(1).stateId === insp(false).stateId, 'W11T: op 19 takes a postCreate MvBool (file lists ignored)');\n"
@@ -1429,7 +1429,7 @@
     "chk(codes.every((c) => c === 'bad-argument:true') && h.admission.usedSlots === 0\n"
     "  && C.webCodecMemoryBytes() === m0 && C.checkAdmission(4, 4.5, 0, NaN, 0) === -2\n"
     "  && C.checkSyncPolicy(true, {}, 0n).ok === true,\n"
-    "  `W11T: op 33/26/36 fail closed with bounded msgs (${codes})`);\n"
+    "  `W11T: op 33/26/54 fail closed with bounded msgs (${codes})`);\n"
     "await mk({});\n"
     "let gcE = '';\n"
     "try { await h.open({ name: 'w11t', profile: 'core', wasmBytes: coreBytes, gcHeadroom: 4096 }); }\n"
@@ -1449,13 +1449,13 @@
     "const logs = Array.from({ length: 16 }, (_, i) => [BigInt(i), salt]).flat();\n"
     "const frame = [1n, salt, 2n, 3n, 0xffffffff], wal = [1n, salt, 1n, 0n, 0n, 0n, 2, 0];\n"
     "const reject = (op, bytes, cap, n) => {\n"
-    "  chk(ctl(op, bytes, cap, n) === -1 && scWiped(op === 40 ? 540 : 96)\n"
+    "  chk(ctl(op, bytes, cap, n) === -1 && scWiped(({40: 540, 50: 72})[op] ?? 96)\n"
     "    && wm().subarray(outP, outP + 8192).every(x => x === 0xaa), `seal ${op}: atomic reject`);\n"
     "};\n"
     "for (const [op, xs, size] of [[40, [salt, 16, ...logs], 540], [41, [0, 65536], 8],\n"
-    "  [42, [salt, 65536, name], 96], [43, [name], 68], [45, frame, 52], [46, wal, 72], [47, [salt], 24]]) {\n"
+    "  [42, [salt, 65536, name], 96], [43, [name], 68], [45, frame, 52], [50, wal, 72], [47, [salt], 24]]) {\n"
     "  const bytes = body(xs);\n"
-    "  chk(ctl(op, bytes) === size + 5 && scWiped(op === 40 ? 540 : 96) && wm()[outP] === 6\n"
+    "  chk(ctl(op, bytes) === size + 5 && scWiped(({40: 540, 50: 72})[op] ?? 96) && wm()[outP] === 6\n"
     "    && C.readU32LE(wm(), outP + 1) === size && wm()[outP + size + 5] === 0xaa, `seal ${op}: prefix`);\n"
     "  for (const n of [-1, 0, 4, bytes.length - 1]) reject(op, bytes, 8192, n);\n"
     "  reject(op, bytes, size + 4);\n"
@@ -1464,7 +1464,7 @@
     "for (const [op, xs] of [[40, [salt, -1]], [40, [salt, 1]], [40, [salt, 17, ...logs, 1n, salt]],\n"
     "  [40, [salt, 1, -1n, salt]], [41, [-1, 0]], [41, [0, 65537]], [42, [short, 0, name]],\n"
     "  [42, [salt, 1.5, name]], [43, [name + 'x']], [43, [salt]], [45, [1n, salt, 0n, -1n, 1]],\n"
-    "  [45, [1n, salt, 0n, 0n, 2 ** 32]], [46, [...wal.slice(0, 6), 3, 0]], [46, [...wal.slice(0, 7), -1]],\n"
+    "  [45, [1n, salt, 0n, 0n, 2 ** 32]], [50, [...wal.slice(0, 6), 3, 0]], [50, [...wal.slice(0, 7), -1]],\n"
     "  [47, [short]], [47, ['x'.repeat(24)]]]) reject(op, body(xs));\n"
     "for (const v of [-1n, -(1n << 60n), 1n << 60n, 1n << 63n]) {\n"
     "  const bytes = body(frame);\n"
@@ -1513,12 +1513,12 @@
     "    const req = mvL(rawLsn(cut), rawLsn(dur), mvL(...ring.map((p) => mvL(...p.map(rawLsn)))));\n"
     "    chk(ctl(39, req) === -1 && scWiped(20) && wm().subarray(outP, outP + 99).every((v) => v === 0xaa),\n"
     "      `bad replay LSN emitted output or left scratch: ${cut}/${dur}/${ring}`);\n"
-    "    if (bad < 0n) chk(C.wcCtl(39, [cut, dur, ring]) === undefined && C.wcCtl(0, []) === 14,\n"
+    "    if (bad < 0n) chk(C.wcCtl(39, [cut, dur, ring]) === undefined && C.wcCtl(0, []) === 15,\n"
     "      `bad replay LSN poisoned codec: ${cut}/${dur}/${ring}`);\n"
     "  }\n"
     "}\n"
     "const r0 = ctl(0, mvL()), v0 = wm().slice(outP, outP + 5).join();\n"
-    "const r3 = ctl(3, mvL([2], mvI(5), mvI(9), mvI(7))), w3 = scWiped(24);\n"
+    (seal/seal-window-probe-js)
     "const r20 = ctl(20, mvL(mvI(2), mvI(1), mvL(ed(2, 0, 0, 1, 0, 0, 0, 1, 0, 0)), [0], mvI(1))), w20 = scWiped(32);\n"
     "const r20e = ctl(20, mvL(mvI(0), mvI(1), mvL(ed(2, 0, 0, 0, 0, 0, 0, 0, 0, 0)))), w20e = scWiped(64);\n"
     "const ed2 = (dc) => mvL(ed(2, 0, 0, 1, 0, 0, 0, 1, 0, 0), ed(2, 0, 0, 1, 0, 0, 0, 1, 0, dc));\n"
@@ -1527,9 +1527,9 @@
     "const r37 = ctl(37, mvL(mvI(30))), w37 = scWiped(0);\n"
     "const r19 = ctl(19, mvL([5, 0, 0, 0, 0], [5, 0, 0, 0, 0])), w19 = scWiped(136320);\n"
     "const r19e = ctl(19, mvL([5, ...u32(17), ...new Array(17).fill(48)], [5, 0, 0, 0, 0])), w19e = scWiped(136320);\n"
-    "chk(r0 === 5 && v0 === '9,14,0,0,0' && r3 > 0 && w3 && r20 > 0 && w20 && r20e > 0 && w20e && r37 === 1 && w37\n"
+    "chk(r0 === 5 && v0 === '9,15,0,0,0' && r20 > 0 && w20 && r20e > 0 && w20e && r37 === 1 && w37\n"
     "  && r19 > 0 && w19 && r19e === -1 && w19e && r20m === -1 && w20m,\n"
-    "  `W13B: Wasm-owned bounded scratch wipes (${[r0, r3, r20, r20e, r37, r19, r19e, r20m]})`);\n"
+    "  `W13B: Wasm-owned bounded scratch wipes (${[r0, r20, r20e, r37, r19, r19e, r20m]})`);\n"
     "for (let n = 1; n <= 4; n++) { const p = wm().length - n; wm().set([7, 0, 0, 0].slice(0, n), p);\n"
     "  chk(wx.adm_web_ctl(19, p, n, scP, outP, 8192) === -1, `op 19 ${n}-byte span at memory end`); }\n"
     "}\n"))
@@ -1952,7 +1952,7 @@
     (w16m-plan-seal-js)
     (w16m-view-bounds-js)))
 
-;; JS for Suite 37 part H (cont.): op 51 rejects non-list and misshapen error replies (dropping the codec), accepts
+;; JS for Suite 37 part H (cont.): op 84 rejects non-list and misshapen error replies (dropping the codec), accepts
 ;; BigInt/MvNull nine-argument requests, and a patched TypedArray subarray cannot rename STABILIZE/DESTROY removals.
 (def- w16m-plan-seal-js () -> str
   (cat
@@ -1970,10 +1970,10 @@
     "};\n"
     "const forgedOut = forged.map(direct), errOut = direct(errR);\n"
     "chk(forgedOut.every((o) => o === 'protocol-error:false') && errOut === 'ok:true',\n"
-    "  `W16M: op 51 rejects non-list or misshapen error replies and drops the codec (${forgedOut}; ${errOut})`);\n"
+    "  `W16M: op 84 rejects non-list or misshapen error replies and drops the codec (${forgedOut}; ${errOut})`);\n"
     "const nine = [[2n, 1n, one, null, null, null, null, true, 1n], [2, 1, one, null, 0n, 0n, 0n, true, 1n]]\n"
     "  .map((a) => C.wcCtl(20, a));\n"
-    "chk(nine.every((r) => r[0] === 0n && r[2] === 1n), 'W16M: op 51 reads BigInt/MvNull args as op 20 does');\n"
+    "chk(nine.every((r) => r[0] === 0n && r[2] === 1n), 'W16M: op 84 accepts op 20 BigInt/MvNull requests');\n"
     "const TA = Object.getPrototypeOf(Uint8Array.prototype), realSub = TA.subarray;\n"
     "const evil = new TextEncoder().encode('manifest.0');\n"
     "let subCalls = 0;\n"
@@ -2444,7 +2444,7 @@
                  "import { AlienDBWorkerHost } from '" url "worker.mjs';\n"
                  "import { AlienDBMobile } from '" url "index.mjs';\n"
                  "import { profileLevelFromName, WasmBridge, WasmSealBridge } from '" url "wasm_bridge.mjs';\n"
-                 "const wd = process.argv[1], chk = (ok, m) => { if (!ok) throw new Error(m); };\n"
+                 "const wd = process.argv[2], chk = (ok, m) => { if (!ok) throw new Error(m); };\n"
                  "const coreBytes = new Uint8Array(fs.readFileSync(wd + '/profile_core.wasm'));\n"
                  "C.initWebCodec(new Uint8Array(fs.readFileSync(wd + '/web_codec.wasm')));\n"
                  (mk-mem-js) (ed-sum-js) (w10n-probe-codec-js) (w10n-probe-abi-js) (w10n-probe-live-js) (w11t-probe-js)
@@ -2452,7 +2452,7 @@
                  (w13b-plan-probe-js) (w13q-walk-probe-js) (w13q-charge-probe-js) (w13q-sum-probe-js)
                  (seal/probes) (recovery-probe-js) (recovery-worker-js) (utf8-probe-js) (queue-open-probe-js)
                  "console.log('W10N_OK');\n"))
-         (res (sh/exec-cmd (list js-bin "--input-type=module" "-e" code wasm-dir) "")))
+         (res (sh/exec-cmd (list js-bin "--input-type=module" "-" wasm-dir) code)))
     (chk (and (fx= (at res 0) 0) (equal (s/rstrip-nl (at res 1)) "W10N_OK"))
          (cat "Suite 37 Wave 10N regression probe failed (rc=" (str (at res 0)) "): " (at res 2)))
     0))

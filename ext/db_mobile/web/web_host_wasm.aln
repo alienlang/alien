@@ -16,5 +16,5 @@
           ((st c-ptr) (buf c-ptr) (blen i32) (out-req c-ptr)) -> i32)
 (export-c "adm_web_ctl_i" ctl/web-ctl-i ((kind i32) (a i32) (b i32)) -> i32)
 (export-c "adm_web_clamp_free" ws/web-clamp-free-space ((quota i64) (usage i64) (written i64)) -> i64)
-(export-c "adm_web_ctl" ctl/web-ctl
+(export-c "adm_web_ctl" ctl/web-ctl-wasm
           ((op i32) (in-ptr c-ptr) (in-len i32) (scratch c-ptr) (out c-ptr) (out-cap i32)) -> i32)

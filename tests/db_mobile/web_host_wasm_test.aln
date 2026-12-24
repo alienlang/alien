@@ -36,11 +36,11 @@
         ((fx= id 7) (and (fx= (car (read-uleb b body 0 0)) 25) (check-wasm-sections b next n t)))
         (t (check-wasm-sections b next n exports-ok))))))
 
-;; Shipped web_codec.wasm size budgets: raw bytes and `gzip -9n` bytes (the transfer size browsers fetch).
-(def- web-codec-raw-max () -> i64 95771)
+;; Shipped web_codec.wasm raw size budget in bytes.
+(def- web-codec-raw-max () -> i64 94939)
 
-;; Shipped web_codec.wasm gz9 budget, strictly below 39,395 bytes.
-(def- web-codec-gz9-max () -> i64 39394)
+;; Shipped web_codec.wasm transfer size budget in gzip -9n bytes.
+(def- web-codec-gz9-max () -> i64 39174)
 
 ;; Enforce the raw budget, then the gz9 budget: gzip -9n writes dst into a temp file (paths passed as positional sh
 ;; arguments, never interpolated into shell source), whose zero exit status and positive byte size are checked
@@ -69,7 +69,7 @@
          (src (sh/path-join root "ext/db_mobile/web/web_host_wasm.aln"))
          (dst (sh/path-join wd "web_codec.wasm"))
          (r (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-Os" "--lib"
-                               "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "2"
+                               "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "17"
                                "--lib-dir" lib-dir "--file" src "--out-obj" dst) "")))
     (if (not (fx= (at r 0) 0))
       (progn (print-err (cat "[FAIL] web_host_wasm_test wasm compile: " (cat (at r 1) (at r 2)))) 1)
@@ -221,7 +221,7 @@
     "    (chk (fx= (wctl/web-ctl 18 buf 21 st out 128) 1) \"ctl op18 short span false\")\n"
     "    (chk (fx= (ffi-read-u8 out 0) 1) \"ctl op18 false tag\")\n"
     "    (chk (fx= (wctl/web-ctl-i 1 16 0) 1) \"ctl-i op write\")\n"
-    "    (chk (and (fx= (wctl/web-ctl-i 4 13 0) -1) (fx= (wctl/web-ctl-i 4 14 0) 14)\n"
+    "    (chk (and (fx= (wctl/web-ctl-i 4 14 0) -1) (fx= (wctl/web-ctl-i 4 15 0) 15)\n"
     "              (fx= (wctl/web-ctl-i 5 30 1024) 4096) (fx= (wctl/web-ctl-i 6 1 0) -1))\n"
     "         \"ctl-i kind 4 ABI negotiation, kind 5 I/O plan, kind 6 retired\")\n"
     "    (chk (fx= (wctl/web-ctl-i 7 1 34) -1) \"ctl-i kind 7 retired (sync policy is ctl op 54)\")\n"
@@ -253,11 +253,11 @@
     "    (chk (fx= (wctl/web-ctl 34 buf 7 st out 128) -1) \"ctl trunc list op34\")\n"
     "    (ffi-write-u8 buf 0 7) (wc/write-u32-le! buf 1 0)\n"
     "    (chk (and (fx= (wctl/web-ctl 0 buf 5 st out 128) 5) (fx= (ffi-read-u8 out 0) 9)\n"
-    "              (fx= (ffi-read-u32 out 1) 14)) \"ctl op0 ABI probe MvU32 14\")\n"
+    "              (fx= (ffi-read-u32 out 1) 15)) \"ctl op0 ABI probe MvU32 15\")\n"
     "    (ffi-write-u8 buf 0 6)\n"
     "    (wc/write-u32-le! buf 1 4)\n"
     "    (wc/write-u32-le! buf 5 0)\n"
-    "    (chk (and (fx= (wctl/web-ctl 107 buf 9 st out 43) 5) (fx= (ffi-read-u32 out 1) 14)\n"
+    "    (chk (and (fx= (wctl/web-ctl 107 buf 9 st out 43) 5) (fx= (ffi-read-u32 out 1) 15)\n"
     "              (fx= (wctl/web-ctl 107 buf 8 st out 43) -1) (fx= (wctl/web-ctl 105 buf 9 st out 43) -1))\n"
     "         \"op 43 reply check: exact name prefix, read-only, rejects truncation and another origin\")\n"
     "    (wc/write-u32-le! buf 5 4294967295)\n"
