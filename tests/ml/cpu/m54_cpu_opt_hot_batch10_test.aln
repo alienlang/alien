@@ -1,0 +1,117 @@
+;;; CPU-only checks for serving metadata, epilogue folding and PTX line generation.
+(import sh :as sh)
+(import sjson :as json)
+(import ml.num :as num)
+(import ml.recsys_serve_util :as ru)
+(import ml.recsys_serve_recommend :as rank)
+(import ml.serve_plan_fuse :as fuse)
+(import ml.qwen3_vl_serve :as vl)
+(import ml.qwen3_omni_enc :as oe)
+(import ml.cuda_ptx_util :as pu)
+(import ml.cuda_attn_util :as au)
+(import ml.ae_ptx_common :as ae)
+
+;; Keep the failing fixture visible in the package runner.
+(def- check ((name str) (ok bool)) -> bool (if ok t (error (cat "M54: " name))))
+
+;; An empty block between multi-line blocks exposes both kinds of order reversal.
+(def- block ((i i64)) -> (list str) (if (fx= i 1) nil (list (str i) "end")))
+
+;; Preserve generator indices, empty ranges and chunk order across all three entry points.
+(def- ranges () -> bool
+  (check "zero" (null (pu/for-n 0 block)))
+  (check "inverted" (null (ae/emit-range 3 2 block)))
+  (check "single" (equal (au/for-range 4 5 block) '("4" "end")))
+  (check "ptx" (equal (pu/for-n 3 block) '("0" "end" "2" "end")))
+  (check "attention" (equal (au/for-range -1 3 block) '("-1" "end" "0" "end" "2" "end")))
+  (check "embed" (equal (ae/emit-range 1 4 block) '("2" "end" "3" "end"))))
+
+;; Check first-error precedence and stable retrieval order, including NaNs and ties.
+(def- serving () -> bool
+  (check "dense slice" (equal (ru/parse-dense-loop (vec nil 1 -2.5) 1 3 '(0.0)) '(ok 0.0 1.0 -2.5)))
+  (check "dense retains f64" (equal (ru/parse-dense-loop (vec 16777217.0) 0 1 nil) '(ok 16777217.0)))
+  (check "bad field" (equal (ru/parse-dense-loop (vec 2 "x" (num/f64-inf)) 0 3 nil)
+                            (cons 'err "dense[1]: expected finite number")))
+  (check "overflow" (equal (ru/parse-dense-loop (vec 1e99) 0 1 nil)
+                           (cons 'err "dense[0]: float value overflows finite f32 range")))
+  (check "non-finite" (equal (ru/parse-dense-loop (vec (num/f64-inf)) 0 1 nil)
+                             (cons 'err "dense[0]: non-finite float value")))
+  (check "integer overflow" (equal (ru/parse-dense-loop (vec 1000000000000000000000000000000000000000) 0 1 nil)
+                                   (cons 'err "dense[0]: integer overflows finite f32 range")))
+  (check "empty" (null (rank/rank-loop nil nil nil)))
+  (let* ((nan (num/f64-nan)) (rows (rank/rank-loop '(5 9 3 7 6) '(0.1 0.2 0.3 0.4 0.5) (list nan 1.0 1.0 nan 3.0))))
+    (check "stable rank" (equal (list (nth 1 (nth 0 rows)) (nth 1 (nth 1 rows)) (nth 1 (nth 2 rows))
+                                      (nth 1 (nth 3 rows)) (nth 1 (nth 4 rows))) '(6 9 3 5 7)))))
+
+;; A register may be read more than once on one line, or be live as the output itself.
+(def- plans () -> bool
+  (let* ((g "GEMM a b 2 3 4 0 0") (act "EW_UNARY relu r:0") (dup (cons 1 (list g "EW_BINARY add r:0 r:0")))
+         (multi (cons 2 (list g act "OTHER r:0"))) (out (cons 0 (list g act))) (bad (cons 1 (list g "EW_UNARY relu r:00"))))
+    (check "empty plan" (equal (fuse/fuse-epilogues (cons -1 nil)) '(-1)))
+    (check "duplicate" (equal (fuse/fuse-epilogues dup) dup))
+    (check "final residual add" (equal (fuse/fuse-epilogues (cons 2 (list g g "EW_BINARY add r:0 r:1")))
+                                       (cons 1 (list g "GEMM_EPI none a b none r:0 2 3 4 0 0"))))
+    (check "multiple readers" (equal (fuse/fuse-epilogues multi) multi))
+    (check "live out" (equal (fuse/fuse-epilogues out) out))
+    (check "noncanonical" (equal (fuse/fuse-epilogues bad) bad))
+    (let ((done (cons 2 (list "GEMM_EPI relu a b none none 2 3 4 0 0" "" "EW_UNARY silu r:0"))))
+      (check "already activated" (equal (fuse/fuse-epilogues done) done)))
+    (let ((before (cons 2 (list "EW_UNARY relu r:1" g "OTHER"))))
+      (check "reader before producer" (equal (fuse/fuse-epilogues before) before)))
+    (let* ((bias "COPY_STRIDED w 2 0 2,3 0,1 6 0 3,1") (epi "GEMM_EPI none a b none r:0 2 3 4 0 0")
+           (live (cons 0 (list bias epi))) (lines (list g bias "EW_BINARY add r:0 r:1" "EW_UNARY relu r:2")))
+      (check "live bias broadcast" (equal (fuse/fuse-epilogues live) live))
+      (check "bias only" (equal (fuse/fuse-epilogues (cons 1 (list bias epi))) '(0 "GEMM_EPI none a b w none 2 3 4 0 0")))
+      (check "bias then activation" (equal (fuse/fuse-epilogues (cons 3 lines)) '(0 "GEMM_EPI relu a b w none 2 3 4 0 0"))))))
+
+;; Verify temporal, height and width axes on a non-square image with text on both sides.
+(def- positions () -> bool
+  (let* ((c (vl/vlm-config-tiny 2 2)) (i (vl/vlmconfig-img-tok c)))
+    (check "empty prompt" (equal (vl/vlm-compute-rope-index c nil 0 0) '(nil nil 0)))
+    (check "text" (equal (vl/vlm-compute-rope-index c '(1 2) 0 0) '((0 1 0 1 0 1) nil 0)))
+    (check "short prompt" (equal (vl/vlm-compute-rope-index c (list i) 2 4) '((0 0 0 0 0 1) (0) 1)))
+    (check "image" (equal (vl/vlm-compute-rope-index c (list 9 i i i i i i 7) 4 6)
+                          '((0 1 1 1 1 1 1 4 0 1 1 1 2 2 2 4 0 1 2 3 1 2 3 4) (1 2 3 4 5 6) -3)))))
+
+;; Pin tower and merger boundaries: list order determines the synthetic checkpoint seed per tensor.
+(def- specs () -> bool
+  (let ((xs (oe/omni-enc-param-specs (oe/omni-config-tiny))))
+    (check "spec count" (fx= (len xs) 120))
+    (check "audio" (equal (nth 23 xs) '("thinker.audio_tower.layers.1.self_attn_layer_norm.weight" (128) 1.0 0.05)))
+    (check "qkv output first" (equal (nth 50 xs) '("thinker.visual.blocks.0.attn.qkv.weight" (384 128) 0.0 0.02)))
+    (check "qkv bias" (equal (nth 51 xs) '("thinker.visual.blocks.0.attn.qkv.bias" (384) 0.0 0.01)))
+    (check "vision" (equal (nth 95 xs) '("thinker.visual.blocks.3.mlp.linear_fc2.bias" (128) 0.0 0.01)))
+    (check "merger" (equal (nth 119 xs) '("thinker.visual.merger_list.2.mlp.2.bias" (256) 0.0 0.01)))))
+
+;; Exact standalone target sets, sorted as in the compiler report.
+(def- targets () -> (list any)
+  (list '("recsys_serve_util" "parse-dense-loop") '("recsys_serve_recommend" "merge-ranked" "rank-entries")
+        '("serve_plan_fuse" "drop-loop" "join-lines" "read-tokens" "sole-reader") '("qwen3_vl_serve" "arange" "grid-h-coords" "grid-w-coords")
+        '("qwen3_omni_enc" "audio-layer-specs" "ds-merger-specs" "vit-block-specs")
+        '("cuda_ptx_util" "for-acc") '("cuda_attn_util" "for-range-go") '("ae_ptx_common" "range-go")))
+
+;; Missing, inlined-only, additional or inactive targets must fail the gate.
+(def- active ((prefix str) (xs (list str)) names states (i i64)) -> bool
+  (if (null xs) (and (fx= i (len states)) (fx= i (len names)))
+    (let ((fn (cat prefix (car xs))))
+      (and (fx< i (len names)) (fx< i (len states)) (equal fn (at names i))
+           (equal fn (get (at states i) "function")) (equal "active" (get (at states i) "status"))
+           (active prefix (cdr xs) names states (fx+ i 1))))))
+
+;; Check the original modules, not just the functions retained in this test binary.
+(def- gate ((xs (list any))) -> bool (!io !exec)
+  (if (null xs) t
+    (let* ((m (car (car xs))) (path (cat "lib/ml/" m ".aln"))
+           (r (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" path "-O2" "--check-only"
+                                  "--opt-notes" "--json" "--fail-on-opt-fallback") ""))
+           (_ (check (cat m ": " (at r 2)) (fx= (at r 0) 0))) (doc (json/decode (at r 1)))
+           (_ (check m (eq (car doc) 'ok))) (on (get (cdr doc) "opt_notes")))
+      (check m (and (fx= (get on "target_bailout_count") 0)
+                    (active (cat "ml." m "/") (cdr (car xs)) (get on "targets") (get on "target_status") 0)))
+      (gate (cdr xs)))))
+
+;; Print the success marker only after all value and optimizer checks pass.
+(def main () -> i64 (!io !exec)
+  (ranges) (serving) (plans) (positions) (specs) (gate (targets))
+  (print "M54_CPU_OPT_HOT_BATCH10_OK")
+  0)

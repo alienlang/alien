@@ -51,10 +51,11 @@
   (def cat-lines ((xs (list (list str)))) -> (list str)
     (reverse (cat-lines-go xs nil)))
 
-  ;; Tail-recursive helper for for-range.
-  (def- for-range-go ((i i64) (hi i64) (gen (fn (i64) (list str))) (acc (list (list str)))) -> (list str)
-    (if (fx>= i hi) (cat-lines (reverse acc))
-      (for-range-go (fx+ i 1) hi gen (cons (funcall gen i) acc))))
+  ;; Accumulate lines directly instead of materializing and reversing a list of blocks.
+  ;; @opt-hot
+  (def- for-range-go ((i i64) (hi i64) (gen (fn (i64) (list str))) (acc (list str))) -> (list str)
+    (if (fx>= i hi) (reverse acc)
+      (for-range-go (fx+ i 1) hi gen (_cu/rev-prepend (funcall gen i) acc))))
 
   ;; Collects and flattens (gen i) for i in [lo, hi).
   (def for-range ((lo i64) (hi i64) (gen (fn (i64) (list str)))) -> (list str)
