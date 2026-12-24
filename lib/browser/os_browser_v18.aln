@@ -54,8 +54,9 @@
            (sanitize-title-go s (fx+ i 3) n sb))
           (t (sanitize-title-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
 
+  ;; ASCII has no Bidi_Control code points. Still filter C0/DEL and enforce the same 256-byte output limit.
   (def- sanitize-title ((raw str)) -> str
-    (let ((s1 (bd18/v18-strip-chrome-bidi raw)))
+    (let ((s1 (if (fx= (bytes-find-non-ascii raw 0) (len raw)) raw (bd18/v18-strip-chrome-bidi raw))))
       (sanitize-title-go s1 0 (len s1) (strbuf-new (if (fx> (len s1) 256) 256 (len s1))))))
 
   ;; Verify Desktop V2 operation against Contract #88 (`sec-os-desktop-v18-ok`) using real window/tab/caller state.

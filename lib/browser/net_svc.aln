@@ -705,7 +705,7 @@
   ;; Build canonical owner-qualified receipt map key.
   (def- receipt-key ((auth-slot str) (auth-gen i64) (tab-slot str) (tab-gen i64)
                      (dispatch-id i64)) -> str
-    (cat (cat (cat (cat (cat (cat (cat (cat auth-slot "#") (str auth-gen)) "#") tab-slot) "#") (str tab-gen)) "#") (str dispatch-id)))
+    (cat auth-slot "#" (str auth-gen) "#" tab-slot "#" (str tab-gen) "#" (str dispatch-id)))
 
   ;; Reserve bounded owner-qualified receipt custody entry at V2 admission.
   (def net-svc-receipt-reserve ((svc BrowserNetSvcState) (caller AuthTabCaller)
@@ -1142,12 +1142,14 @@
   ;; 6. Per-Resource-Kind Delivery Confinement & 4 KiB IPC Framing
   ;; ---------------------------------------------------------------------------
 
-  ;; Serialize filtered response headers into bounded wire head string for REC-KIND-HEAD-PART.
-  (def- serialize-resp-head-loop ((hs (list (pair str str))) (acc str)) -> str
+  ;; Append each filtered header once, including the terminating blank line even for an empty list.
+  (def- serialize-resp-head-loop ((hs (list (pair str str))) (sb !strbuf)) -> str
     (if (null hs)
-      acc
-      (let ((p (car hs)))
-        (serialize-resp-head-loop (cdr hs) (cat (cat (cat (cat acc (car p)) ": ") (cdr p)) "\r\n")))))
+      (strbuf-to-str (strbuf-push-str! sb "\r\n"))
+      (let* ((p (car hs))
+             ((key !strbuf) (strbuf-push-str! (strbuf-push-str! sb (car p)) ": "))
+             ((line !strbuf) (strbuf-push-str! (strbuf-push-str! key (cdr p)) "\r\n")))
+        (serialize-resp-head-loop (cdr hs) line))))
 
   ;; Append delivered framed records to staged-deliveries map for slot.
   (def- append-staged-deliveries ((svc BrowserNetSvcState) (slot str) (frames (list str)))
@@ -1273,7 +1275,8 @@
                         (res/Ok (cons svc-d (close-req-if-bound tkt deadline-ms)))))
                      ((res/Ok _)
                       (let* ((fhdrs (nt/tab-filter-response-headers tkt same? is-redirect-hop resp-hdrs))
-                             (head-str (cat (cat (cat (cat "HTTP/1.1 " (str status)) "\r\n") (serialize-resp-head-loop fhdrs "")) "\r\n"))
+                             (head-str (serialize-resp-head-loop fhdrs
+                                         (strbuf-push-str! (strbuf-new 256) (cat "HTTP/1.1 " (str status) "\r\n"))))
                              (staged-tot (fx+ (nt/tabfetchticket-staged-bytes tkt)
                                               (fx+ (len head-str) (len body)))))
                         (if (fx> staged-tot (nt/MAX-TAB-STAGED-BACKLOG))
