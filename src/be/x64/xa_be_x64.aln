@@ -2681,37 +2681,21 @@
   (if (fx>= i n) vsub
     (xa-be-x64-bmi2-collect-iv iv (fx+ i 1) n sfx (cdr (xa-be-x64-bmi2-rn-ds (xa-air-inst-dsts (vec-ref iv i)) sfx vsub nil)))))
 
-;; Substitute var operands in a flat arg list `ops` using `vsub` (tail-recursive, Stage-0 compliant).
-(def- xa-be-x64-bmi2-rw-vars (ops vsub acc)
-  (if (null ops) (reverse acc)
-    (let ((o (car ops)))
-      (xa-be-x64-bmi2-rw-vars (cdr ops) vsub
-        (cons (if (eq (xa-air-v-op-tag o) 'var)
-                (let ((r (get vsub (xa-air-v-op-arg1 o)))) (if (null r) o r)) o) acc)))))
-
-;; Rewrite a single `blk-ref` operand using `vsub` and `bsub`.
+;; Rename the control-flow target and substitute all edge operands, including fact peers.
 (def- xa-be-x64-bmi2-rw-bref (o vsub bsub)
   (let* ((bn (str (xa-air-v-op-arg1 o))) (nbn (get bsub bn)))
-    (list 'blk-ref (if (null nbn) (xa-air-v-op-arg1 o) nbn) (xa-be-x64-bmi2-rw-vars (nth 2 o) vsub nil))))
+    (list 'blk-ref (if (null nbn) (xa-air-v-op-arg1 o) nbn) (xa-air-opt-subst-ops (nth 2 o) vsub nil))))
 
-;; Substitute block target names in operand list `ops` using `bsub` and vars using `vsub` (strictly tail-recursive).
-(def- xa-be-x64-bmi2-rw-ops (ops vsub bsub acc)
+;; Both BMI2 versioners share the same block renaming and SSA substitution, including `imm-fact` peers.
+(def xa-be-x64-bmi2-rw-ops (ops vsub bsub acc)
   (if (null ops) (reverse acc)
     (let* ((o (car ops)) (tg (xa-air-v-op-tag o)))
       (xa-be-x64-bmi2-rw-ops (cdr ops) vsub bsub
         (cons (cond
-                ((eq tg 'var) (let ((r (get vsub (xa-air-v-op-arg1 o)))) (if (null r) o r)))
                 ((eq tg 'blk-ref) (xa-be-x64-bmi2-rw-bref o vsub bsub))
                 ((eq tg 'sw-arm) (list 'sw-arm (nth 1 o) (xa-be-x64-bmi2-rw-bref (nth 2 o) vsub bsub)))
-                (t o))
+                (t (xa-air-opt-subst-op o vsub)))
           acc)))))
-
-;; Substitute `vsub` inside a param list's facts (tail-recursive).
-(def- xa-be-x64-bmi2-rw-pfacts (ps vsub acc)
-  (if (null ps) (reverse acc)
-    (let* ((p (car ps)) (fs (xa-air-v-param-facts p))
-           (nfs (if (and (pairp fs) (xa-air-opt-subst-facts-need-p fs vsub)) (xa-air-opt-subst-facts fs vsub nil) fs)))
-      (xa-be-x64-bmi2-rw-pfacts (cdr ps) vsub (cons (if (eq nfs fs) p (list (nth 0 p) (nth 1 p) nfs)) acc)))))
 
 ;; True when no renamed key in `ks` (`k + sfx`) collides with `tbl` or `other`.
 (def- xa-be-x64-bmi2-sfx-ok-p (ks sfx tbl other) -> bool
@@ -2747,7 +2731,7 @@
 (def- xa-be-x64-bmi2-clone-blks (blks (b i64) (nb i64) (base i64) sfx vsub bsub tag-bmi2 acc)
   (if (fx>= b nb) (reverse acc)
     (let* ((blk (vec-ref blks b)) (bn (get bsub (str (xa-air-blk-name blk))))
-           (nps (xa-be-x64-bmi2-rw-pfacts (car (xa-be-x64-bmi2-rn-ps (xa-air-blk-params blk) sfx (map) nil)) vsub nil))
+           (nps (xa-air-opt-subst-params (car (xa-be-x64-bmi2-rn-ps (xa-air-blk-params blk) sfx (map) nil)) vsub))
            (niv (xa-be-x64-bmi2-clone-iv (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) sfx vsub bsub tag-bmi2 nil))
            (tm (xa-air-blk-term blk))
            (ntm (if (null tm) nil (xa-air-mk-term (xa-air-term-op tm) (xa-be-x64-bmi2-rw-ops (xa-air-term-args tm) vsub bsub nil) (xa-air-term-src tm) (xa-air-term-attrs tm)))))
@@ -2762,7 +2746,7 @@
 (def- xa-be-x64-bmi2-fuse-bzhi (cln)
   (let* ((bv (xa-air-list-to-vec cln)) (nb (vec-len bv)))
     (if (not (xa-be-x64-bm2x-has-shl1-p bv 0 nb)) cln
-      (let* ((u63 (xa-be-x64-bmi2-u63-blks-mx bv 0 nb (map)))
+      (let* ((u63 (xa-be-x64-bmi2-u63-blks-mx bv 0 nb (xa-be-x64-u63-seed-blks bv 0 nb (map))))
              (em (xa-be-x64-bm2x-build-em bv nb u63)))
         (if (and (fx= (map-len u63) 0) (fx= (map-len em) 0)) cln
           (xa-be-x64-bzhi-drop-masks (xa-be-x64-bzhi-fuse-bv cln bv nb u63 em t) u63 em))))))
@@ -2772,7 +2756,7 @@
   (if (fx>= b nb) (reverse acc)
     (let* ((blk (vec-ref blks b))
            (ps0 (if (fx= b 0) (car (xa-be-x64-bmi2-rn-ps (xa-air-blk-params blk) sfx (map) nil)) (xa-air-blk-params blk)))
-           (nps (xa-be-x64-bmi2-rw-pfacts ps0 vsub nil))
+           (nps (xa-air-opt-subst-params ps0 vsub))
            (niv (xa-air-opt-subst-insts-if-changed (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) vsub))
            (ntm (xa-air-opt-subst-term (xa-air-blk-term blk) vsub)))
       (xa-be-x64-bmi2-orig-blks blks (fx+ b 1) nb base sfx vsub
