@@ -23,11 +23,11 @@ pending explicit contributor confirmation to also license them under
 Apache-2.0:
 
 - Mouhamadou Tidiane El Bachir Diop (`@diopisemou`):
-  - PR `#6` (commit `5c087c4193`; file: `tests/run_alienfs_extensions_test.aln`)
-  - PR `#8` (commit `31d0b79545`; files: `docs/designs/media/alien-mobile-media-w6-addendum.md`,
+  - PR `#6` (commit `2c08862e28`; file: `tests/run_alienfs_extensions_test.aln`)
+  - PR `#8` (commit `c7b5392d18`; files: `docs/designs/media/alien-mobile-media-w6-addendum.md`,
     `src/{xa_be_a64_prog_b.aln,xa_be_x64_api_b.aln,xa_comp_mod_b.aln}`,
     `tools/self_test/xa_st_phases18plus.aln`)
-  - PR `#9` (commit `f61364a0af`; files: `lib/data/csv.aln`, `tests/stdlib/formats/csv_test.aln`)
+  - PR `#9` (commit `819e3bbdb7`; files: `lib/data/csv.aln`, `tests/stdlib/formats/csv_test.aln`)
 
 ### Third-Party Notices
 

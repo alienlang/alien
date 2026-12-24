@@ -1,7 +1,7 @@
 # AlienAudio-GPU Deep Hopper (`sm_90a`) Pure-Alien Upgrade & Dual-Arch Re-Certification
 
 - Status: Approved
-- Target Branch: `alien-audio-pure-aln` (local snapshot `b9c0c1f21b07591c4b493448f21b5f50c49ed2f6` of `origin/main` `662aae8aaa6e822cf7ce2954bf89368ea444cf03`)
+- Target Branch: `alien-audio-pure-aln` (local snapshot `b9c0c1f21b07591c4b493448f21b5f50c49ed2f6` of `origin/main` `eb9336f42a805a651a471f4e0223cb1ed8be753a`)
 - Scope: 100% Pure-Alien (`.aln -> PTX`) upgrades limited to:
   - `lib/audio_gpu_ptx_*.aln` and `ext/ml/audio_gpu/{audio_drv.aln,audio_layout.aln,audio_lt_cache.aln,audio_pipeline.aln,audio_engine.aln,audio_ptx_mod.aln}`.
   - Pure-Alien certification/differential tests in `bench/ml/audio_gpu/` and `tests/ml/llm/m34_audio_gpu_ptx_test.aln`.

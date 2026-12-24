@@ -1,7 +1,7 @@
 # AlienDW (`exp.dw`) -- Complete Roadmap Delivery & Benchmark Report
 
 **Status:** ALL 4 WAVES COMPLETE & LANDED ON `origin/main`  
-**Final Commit (Wave 4 / M3):** `383f362b2b2dd842aa48315613027ab97dd08ef6`  
+**Final Commit (Wave 4 / M3):** `2c89332d8875177cd91e71741d6666a4702b4743`  
 **Rival Engines Compared (pinned cores `0-7`, bit-exact checksum parity):** DuckDB 2.0.1, Polars 2.2.0, Apache DataFusion 55.0.0, PyArrow 26.0.1, NumPy, SQLite 3.36.0  
 **Overall Score:** **44 / 44 benchmark cells won (100% undefeated across every wave)**
 
@@ -9,13 +9,13 @@
 
 ## 1. Landed Milestones on `origin/main`
 
-- **Design:** Milestone: `docs/ALIEN-DW-DESIGN.md` v2.24; Commit SHA: `e68ded44`; Key Capabilities Delivered: Two-tier architecture (`ALNDW1`/`ALNDWC1`/`ALNDVD1`), 3VL/MVCC/ASOF/CDC formal specs, unanimous 3/3 sign-off
-- **Wave 1a:** Milestone: **M1a** Pure-Alien Core; Commit SHA: `d6bd4f15`; Key Capabilities Delivered: `--caps none --strict-types`, `0 !dyn`, columnar engine, 3VL/joins/ASOF, ALNDW1/C1/D1, SQL/CSV, **43/43 Lean 4 theorems**
-- **Wave 1b:** Milestone: **M1b** Packed-Vector Lowering & DSL; Commit SHA: `27e0404e2`; Key Capabilities Delivered: `src/air/xa_air_lower_tvec.aln`, `(deftable)` / `(defquery)` macro DSL, 12/12 Q1--Q10 in-memory sweep
-- **Wave 1c:** Milestone: **M1c** AVX2 Codegen, LZ4/CRC32C & Hotfix; Commit SHA: `7b93e6b5c` + `c0541ad9c`; Key Capabilities Delivered: AVX2 `vcmppd`/`vpcmpgtd`/`vmovmsk`, vectorized runtime builtins, slicing-by-8 CRC32C, `CODEC-LZ4`, **30/30 undefeated sweep** (Q1--Q10, Q7 cold-file, TPC-H SF1 6M, ClickBench 2M)
-- **Wave 2:** Milestone: **M2a** Multi-Writer Storage, Out-of-Core Streaming & Live HTAP; Commit SHA: `a6ecd6738`; Key Capabilities Delivered: Crash-safe `ALNDWC1` `LOCK-MODE-M2` (`dw-upgrade-lock-mode!`, linearizable `leases/.gate.flock` online vacuum, `dw-commit-cdc-compact!`), 20M-row out-of-core streaming (`exec_stream.aln`: mmap/pread/`io_uring`), live Zero-ETL AlienDB HTAP CDC actor (`db_cdc_actor.aln`)
-- **Wave 3:** Milestone: **M2b** Arrow/Parquet Interop, ACR Wire Server, Hybrid ANN & UDF JIT; Commit SHA: `6f0903b1c`; Key Capabilities Delivered: Pure `--caps none` Arrow IPC (`codec_arrow.aln`) & Parquet (`codec_parquet.aln`) with PyArrow/DuckDB/Polars binary interop, hardened ACR multi-protocol server (`server_wire.aln`: ALNR/HTTP/PG v3), Hybrid SIMD Exact + IVF-Flat `ANN_TOPK` (`ml_bridge.aln`), hygienic NULL-safe UDF JIT macro `(defquery-udf-filter-agg)` (`query_dsl.aln`)
-- **Wave 4:** Milestone: **M3** Distributed Cloud Lakehouse; Commit SHA: `383f362b2b`; Key Capabilities
+- **Design:** Milestone: `docs/ALIEN-DW-DESIGN.md` v2.24; Commit SHA: `39e3517d`; Key Capabilities Delivered: Two-tier architecture (`ALNDW1`/`ALNDWC1`/`ALNDVD1`), 3VL/MVCC/ASOF/CDC formal specs, unanimous 3/3 sign-off
+- **Wave 1a:** Milestone: **M1a** Pure-Alien Core; Commit SHA: `d380c8d0`; Key Capabilities Delivered: `--caps none --strict-types`, `0 !dyn`, columnar engine, 3VL/joins/ASOF, ALNDW1/C1/D1, SQL/CSV, **43/43 Lean 4 theorems**
+- **Wave 1b:** Milestone: **M1b** Packed-Vector Lowering & DSL; Commit SHA: `22ba0388e`; Key Capabilities Delivered: `src/air/xa_air_lower_tvec.aln`, `(deftable)` / `(defquery)` macro DSL, 12/12 Q1--Q10 in-memory sweep
+- **Wave 1c:** Milestone: **M1c** AVX2 Codegen, LZ4/CRC32C & Hotfix; Commit SHA: `75cd1ddb0` + `85cad9229`; Key Capabilities Delivered: AVX2 `vcmppd`/`vpcmpgtd`/`vmovmsk`, vectorized runtime builtins, slicing-by-8 CRC32C, `CODEC-LZ4`, **30/30 undefeated sweep** (Q1--Q10, Q7 cold-file, TPC-H SF1 6M, ClickBench 2M)
+- **Wave 2:** Milestone: **M2a** Multi-Writer Storage, Out-of-Core Streaming & Live HTAP; Commit SHA: `e90269583`; Key Capabilities Delivered: Crash-safe `ALNDWC1` `LOCK-MODE-M2` (`dw-upgrade-lock-mode!`, linearizable `leases/.gate.flock` online vacuum, `dw-commit-cdc-compact!`), 20M-row out-of-core streaming (`exec_stream.aln`: mmap/pread/`io_uring`), live Zero-ETL AlienDB HTAP CDC actor (`db_cdc_actor.aln`)
+- **Wave 3:** Milestone: **M2b** Arrow/Parquet Interop, ACR Wire Server, Hybrid ANN & UDF JIT; Commit SHA: `429ce8b88`; Key Capabilities Delivered: Pure `--caps none` Arrow IPC (`codec_arrow.aln`) & Parquet (`codec_parquet.aln`) with PyArrow/DuckDB/Polars binary interop, hardened ACR multi-protocol server (`server_wire.aln`: ALNR/HTTP/PG v3), Hybrid SIMD Exact + IVF-Flat `ANN_TOPK` (`ml_bridge.aln`), hygienic NULL-safe UDF JIT macro `(defquery-udf-filter-agg)` (`query_dsl.aln`)
+- **Wave 4:** Milestone: **M3** Distributed Cloud Lakehouse; Commit SHA: `2c89332d88`; Key Capabilities
   Delivered: 3-node `acr_raft` linearizable catalog (`lakehouse.aln`, single-CAS `dw/catalog/index`, leader
   failover), pure-Alien AWS SigV4 S3/HTTP client + embedded SigV4 mock S3 (Howard Hinnant UTC conversion,
   +/-15 min replay window, Content-Length & 206/200 range verification), persistent multi-node ACR worker

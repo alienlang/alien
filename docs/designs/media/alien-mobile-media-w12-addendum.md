@@ -206,7 +206,7 @@ All three `_geom` modules are extraction roots in `bench/verify/run_verify.aln`,
 ### 6.2 Pinned Wasm32 Build Recipe & Numeric Size Ratchets
 
 - **Build (`ext/media_mobile/web/build_web.aln`):** `--target wasm32-web --lib --strict-types --strict-c-abi --wasm-min-pages 16 --wasm-max-pages 4096 --wasm-strip`; missing `gzip` prints `[SKIP]` for the gzip line instead of failing.
-- **Baseline (`f928ed965`, `gzip 1.12 -9nc`):** `alien_media_decode.wasm` `1,184,162 B` raw / `470,273 B` `gzip -9n`; `alien_media_full.wasm` `1,843,121 B` raw / `729,362 B` `gzip -9n`.
+- **Baseline (`49ad3f62a`, `gzip 1.12 -9nc`):** `alien_media_decode.wasm` `1,184,162 B` raw / `470,273 B` `gzip -9n`; `alien_media_full.wasm` `1,843,121 B` raw / `729,362 B` `gzip -9n`.
 - **Absolute ratchets (`tests/media/wasm_parity_test.aln`, strictly downward as reductions land):** `alien_media_decode.wasm <= 1,200,000 B` raw and `<= 485,000 B` `gzip -9n`; `alien_media_full.wasm <= 2,250,000 B` raw and `<= 860,000 B` `gzip -9n`. Without `gzip`, raw checks still fail closed and gzip prints `[SKIP]`.
 - **One-time W12-C decode-only delta:** same-toolchain rebuild of `alien_media_decode.wasm` across the `jpeg`/`jpeg_scan` helpers `<= +2,048 B` raw (`0` new imports, exact `20` exports).
 - **Parity promotion:** 6 modules (`webp_anim_enc_geom`, `webp_anim_enc`, `media_meta_geom`, `media_meta`, `media_tile_geom`, `media_tile`) raise `MEDIA_WASM_PARITY_ALL_OK` from `40 -> 46` (updating the stale header comment in `tests/media/wasm_parity_test.aln`).

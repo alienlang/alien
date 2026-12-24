@@ -1,6 +1,6 @@
 # K1: AlienOS `/dev/kvm` Ring-3/Ring-0 syscall & microkernel benchmark
 
-Branch `os-swarm/k1-os-bench-kvm` (base `d4eed4911`), 2 local commits, not pushed:
+Branch `os-swarm/k1-os-bench-kvm` (base `ed63592d9`), 2 local commits, not pushed:
 
 - `db71f8b11` bench(os): /dev/kvm Ring-3/Ring-0 SYSCALL/SYSRET microkernel benchmark (AlienOS Alien-S vs bare-metal C vs host Linux)
 - `1bf78f8db` perf(os): KVM bench call-leaf inlining + AIR-L opt for the Layer-0 kernel image, 4K-alias-free stub, trap probes, differential fuzz, pooled processes

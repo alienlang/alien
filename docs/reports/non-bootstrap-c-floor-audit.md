@@ -1,6 +1,6 @@
 # Non-Bootstrap C-Floor & Typed Alien-S Blocker Audit
 
-Point-in-time file-by-file inventory of all non-`.aln` source files outside `bench/`, `docs/`, `proofs/`, and `fuzz/` in `github.com/alienlang/alien` at commit `5aeb3d2b26dd224ac5b45c1236de23fbf811c95b` (2026-12-23 UTC). Tracks progress toward the bootstrap-only C North Star (`tools/bootstrap/stage0_vm.c`, 13,556 LOC) and ranks Typed Alien-S Phase 3 compiler feature unlockers by exact LOC unlocked.
+Point-in-time file-by-file inventory of all non-`.aln` source files outside `bench/`, `docs/`, `proofs/`, and `fuzz/` in `github.com/alienlang/alien` at commit `88f101dc010dde273bcf12ec9557567ca14a8083` (2026-12-23 UTC). Tracks progress toward the bootstrap-only C North Star (`tools/bootstrap/stage0_vm.c`, 13,556 LOC) and ranks Typed Alien-S Phase 3 compiler feature unlockers by exact LOC unlocked.
 
 ```text
 REPO-WIDE NON-.ALN FLOOR INVENTORY AT LIVE HEAD (excl. bench/, docs/, proofs/, fuzz/)

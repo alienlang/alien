@@ -6,9 +6,9 @@ Status: approved (unanimous 3-LLM design review, 0C/0H/0M/0L).
 
 ## 1. Problem & Motivation
 
-`alien-lean` (`tools/lean/**/*.aln`, `45,478` lines in `36` shards at `c249ae5756`) translates pure Alien into dynamically-typed `AVal` definitions with `(fuel : Nat)` threading and runtime guards (`aGuard`, `aGuardTy`, `aRet61`), plus partial `_typed` companions over `Int` and `List Int`.
+`alien-lean` (`tools/lean/**/*.aln`, `45,478` lines in `36` shards at `8c9cb79212`) translates pure Alien into dynamically-typed `AVal` definitions with `(fuel : Nat)` threading and runtime guards (`aGuard`, `aGuardTy`, `aRet61`), plus partial `_typed` companions over `Int` and `List Int`.
 
-Three baseline suites under `bench/verify/` (`F32MathProof.lean` `1,037` LOC, `ZstdFseHuffProof.lean` `1,779` LOC, `AlienDbExtractedProof.lean` `1,643` LOC; `4,459` LOC total, `616` `AVal.` and `261` wrapping-helper occurrences) show heavy boilerplate. An audit at `c249ae5756` finds five root causes:
+Three baseline suites under `bench/verify/` (`F32MathProof.lean` `1,037` LOC, `ZstdFseHuffProof.lean` `1,779` LOC, `AlienDbExtractedProof.lean` `1,643` LOC; `4,459` LOC total, `616` `AVal.` and `261` wrapping-helper occurrences) show heavy boilerplate. An audit at `8c9cb79212` finds five root causes:
 
 - **1. Missing native Lean 4 storage types for packed vectors and refined narrow scalars:** `u8-vec`, `i32-vec`, `i64-vec` become `List Int` in legacy `_typed` (forcing `BytesInRange` predicates and `aU8Wrap` / `aI32Wrap` elimination) instead of `Array UInt8`, `Array Int32`, `Array Int64`; refined contracts (e.g. `(type U32 (i64 x (and (>= x 0) (< x 4294967296))))`) and `u64*` subexpressions erase to `Int` instead of `UInt8`, `Int32`, `UInt32`, `UInt64`, `Int64`.
 - **2. Missing typed lowering for core stdlib, wire, LUT, and bitmath primitives:** all `25` `u64*` builtins (`aU64*` in `tools/lean/prelude/xa_lean_prelude_bytes.aln`), `i64-popcnt`/`i64-ctz`/`i64-clz`, `(fixnump e)`, byte-word ops (`u8-vec-u16-at`, `u8-vec-u32-at`, `u8-vec-u56-at`, `u8-vec-set-u16`, `u8-vec-set-u32`, `u8-vec-set-u56`, `u8-vec-set-u64`, `u8-vec-copy`, `u8-vec-fill`), and literal LUTs `#(k0 k1 ...)` have no `_typed` emission.
@@ -42,7 +42,7 @@ Three baseline suites under `bench/verify/` (`F32MathProof.lean` `1,037` LOC, `Z
 ### Mechanical Resource & Policy Guardrails
 
 - **Pure `.aln` + `.lean` only:** `size.tools_non_aln.loc` (`18,780`, `+0`) and `size.tests_non_aln.loc` (`+0`).
-- **`size.tools.loc` hard ceiling (`520,009`, zero budget raises):** live at `c249ae5756` (`tools/scripts/perf_guard/bloat.aln` rules): `518,077` LOC (`499,297` `.aln` + `18,780` non-`.aln`), `1,932` LOC headroom. The two `.lean` modules add `0` LOC to `tools/`, so the `tools/` delta is `<= 1,380` net LOC:
+- **`size.tools.loc` hard ceiling (`520,009`, zero budget raises):** live at `8c9cb79212` (`tools/scripts/perf_guard/bloat.aln` rules): `518,077` LOC (`499,297` `.aln` + `18,780` non-`.aln`), `1,932` LOC headroom. The two `.lean` modules add `0` LOC to `tools/`, so the `tools/` delta is `<= 1,380` net LOC:
   - `tools/lean/typed/xa_lean_typed_native.aln` (new): `<= 780` LOC (reusing `xa_lean_typed.aln` / `xa_lean_values.aln`). **Scope-cut rule if Lane B nears `780` LOC:** first defer refinement-contract parameter narrowing (`U8`/`I32`/`U32`/`U64` aliases), keeping packed `Array UInt8`/`Int32`/`Int64`, boxed `Array`/LUTs, `Int64`/`Int`/`UInt64`/`Bool`/`f64`, structs/ADTs, all 25 `u64*` ops, `popcnt`/`ctz`/`clz`, and bridges.
   - `tools/lean/typed/xa_lean_loop_wf.aln` (new): `<= 420` LOC (reusing SCC / fuel-closure maps in `xa_lean_pipeline.aln`).
   - Hooks + topo-sort (`<= 180` LOC): `tools/xa_lean.aln` (`<= 30`), `tools/lean/prelude/xa_lean_prelude.aln` (`<= 45`, min-heap Kahn replacing `xal-topo-sort-loop`), `tools/lean/boxed/xa_lean_pipeline.aln` (`<= 35`, below `3,000` from `2,764`), `tools/lean/typed/xa_lean_contracts.aln` (`<= 35`), `tools/lean/selftest/xa_lean_selftest_runtime.aln` (`<= 20`), `tools/xa_run_tests.aln` (`<= 15`).
@@ -79,7 +79,7 @@ Under `--typed --import-prelude`, for module `M`:
 
 ### 4.1 Sound Alien Type to Native Lean 4 Type Mapping
 
-Ordinary `--strict-types` (checked against `build/alien --strict-types` at `c249ae5756`) has scalars `i64`, `int`, `bool`, `f64`, `str`, `sym`, packed vectors `u8-vec`, `i32-vec`, `i64-vec` (and length-indexed `(T N)`), boxed `(vec T)`, `(list T)`, `(? T)`, `(struct S ...)`, `(data E ...)`, and refinement aliases `(type Name (Base x Pred))`.
+Ordinary `--strict-types` (checked against `build/alien --strict-types` at `8c9cb79212`) has scalars `i64`, `int`, `bool`, `f64`, `str`, `sym`, packed vectors `u8-vec`, `i32-vec`, `i64-vec` (and length-indexed `(T N)`), boxed `(vec T)`, `(list T)`, `(? T)`, `(struct S ...)`, `(data E ...)`, and refinement aliases `(type Name (Base x Pred))`.
 
 Bare `i32`/`u32`/`u8`/`u64` are not built-in, unrefined `(type u32 i64)` / `(newtype u32 i64)` carry no range check, and refinement predicates are **static contract pre/postconditions** (desugared by `xal-t21-refine-desugar` at `tools/lean/boxed/xa_lean_pipeline.aln:769`, NOT runtime traps). `M.AlienNative` therefore takes types from the runtime layout plus (optionally) static parameter contracts captured in a side map **before** `xal-t21-refine-desugar` (`xa_lean_pipeline.aln:769`):
 

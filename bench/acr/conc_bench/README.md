@@ -59,7 +59,7 @@ All six implementations build and run with **zero external packages** (language 
   - **Verified Checksum:** `39129600`
   - **Primary Metric:** `req/sec` (secondary: `p50_us`, `p99_us`)
 
-## Current results (median of 7, `W=4`, `8247cacde1`)
+## Current results (median of 7, `W=4`, `8a452c781c`)
 
 Linux x86-64, AMD EPYC Genoa, 166 logical CPUs (GCC 15.2.1, Go 1.27.3, Erlang OTP-26, Node.js 24.19.0, Rust 1.99.1). The stock runner, all six arms and the shared Go load generator inherit one 16-CPU sibling-clean `taskset` mask (`142,66,54,146,148,92,62,130,150,144,134,122,116,64,60,40`). This is the count recorded as `host_cpus` in [results.json](results.json).
 
@@ -126,49 +126,49 @@ All **252 samples** across **36 cells** (median of 7 runs, pinned 16-CPU mask) m
 
 ### Historical same-host comparison: Wave 11 vs Wave 12F (166-CPU Genoa)
 
-The baseline is the [published Wave 11 `b429e9642` scorecard](https://github.com/alienlang/alien/blob/1c997c01c/bench/acr/conc_bench/results.json), also on 166-logical-CPU Genoa (superseding the intermediate 192-CPU Wave 12B snapshot, which ran on a different host class and is not directly comparable). These are separate runs, not isolated effects of a single change. Percentages use elapsed time or RSS before rounding, and the recorded `req_per_sec` for HTTP.
+The baseline is the [published Wave 11 `c4958b481` scorecard](https://github.com/alienlang/alien/blob/6dba1ea2c/bench/acr/conc_bench/results.json), also on 166-logical-CPU Genoa (superseding the intermediate 192-CPU Wave 12B snapshot, which ran on a different host class and is not directly comparable). These are separate runs, not isolated effects of a single change. Percentages use elapsed time or RSS before rounding, and the recorded `req_per_sec` for HTTP.
 
 <details>
 <summary>Wave 11 and Wave 12F comparison</summary>
 
 - **`pingpong` ns/hop:**
-  - **Wave 11 (`b429e9642`):** 61.42
-  - **Wave 12F (`d8a53c549`):** 61.91
+  - **Wave 11 (`c4958b481`):** 61.42
+  - **Wave 12F (`2c4ddd06a`):** 61.91
   - **Change vs Wave 11:** +0.79%
 - **`ring` ns/hop:**
-  - **Wave 11 (`b429e9642`):** 130.91
-  - **Wave 12F (`d8a53c549`):** 126.24
+  - **Wave 11 (`c4958b481`):** 130.91
+  - **Wave 12F (`2c4ddd06a`):** 126.24
   - **Change vs Wave 11:** -3.56%
 - **`ring` VmHWM KiB:**
-  - **Wave 11 (`b429e9642`):** 17,264
-  - **Wave 12F (`d8a53c549`):** 14,608
+  - **Wave 11 (`c4958b481`):** 17,264
+  - **Wave 12F (`2c4ddd06a`):** 14,608
   - **Change vs Wave 11:** -15.38%
 - **`fanout` ms (50k live):**
-  - **Wave 11 (`b429e9642`):** 84.06
-  - **Wave 12F (`d8a53c549`):** 87.66
+  - **Wave 11 (`c4958b481`):** 84.06
+  - **Wave 12F (`2c4ddd06a`):** 87.66
   - **Change vs Wave 11:** +4.28%
 - **`fanout` KiB/actor:**
-  - **Wave 11 (`b429e9642`):** 1.59
-  - **Wave 12F (`d8a53c549`):** 0.88
+  - **Wave 11 (`c4958b481`):** 1.59
+  - **Wave 12F (`2c4ddd06a`):** 0.88
   - **Change vs Wave 11:** -45.00%
 - **`churn` µs/actor:**
-  - **Wave 11 (`b429e9642`):** 0.51
-  - **Wave 12F (`d8a53c549`):** 0.47
+  - **Wave 11 (`c4958b481`):** 0.51
+  - **Wave 12F (`2c4ddd06a`):** 0.47
   - **Change vs Wave 11:** -7.71%
 - **`http_ka` req/s:**
-  - **Wave 11 (`b429e9642`):** 469,619.2
-  - **Wave 12F (`d8a53c549`):** 499,207.7
+  - **Wave 11 (`c4958b481`):** 469,619.2
+  - **Wave 12F (`2c4ddd06a`):** 499,207.7
   - **Change vs Wave 11:** +6.30%
 - **`http_ka_varied` req/s:**
-  - **Wave 11 (`b429e9642`):** 427,213.5
-  - **Wave 12F (`d8a53c549`):** 464,270.3
+  - **Wave 11 (`c4958b481`):** 427,213.5
+  - **Wave 12F (`2c4ddd06a`):** 464,270.3
   - **Change vs Wave 11:** +8.67%
 
 </details>
 
 ## How to Reproduce
 
-Use a clean checkout of `8247cacde1` with the [native bootstrap compiler](../../../docs/language-intro.md#quickstart) installed. Rebuild the compiler and tools in that checkout rather than reusing another revision's `build/alien`.
+Use a clean checkout of `8a452c781c` with the [native bootstrap compiler](../../../docs/language-intro.md#quickstart) installed. Rebuild the compiler and tools in that checkout rather than reusing another revision's `build/alien`.
 
 ```bash
 make -j4 compiler NO_CACHE=1 && make -j4 tools
