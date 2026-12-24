@@ -124,7 +124,7 @@
     (start-rule i64)
     (limits syn/PegLimits)
     (capture-mode sym)
-    (fast (? opt/FastPlan)))
+    (fast (? fast/SealedFastPlan)))
 
   ;; O(1)-cons compilation builder accumulating reversed instruction words, deferred patches, and intern tables.
   (struct EmitState
@@ -691,8 +691,7 @@
                (ns (emitstate-nsets esf))
                (sets (pack-sets (emitstate-sets esf) (fx- ns 1) (i32-vec-make (fxshl ns 3) 0)))
                (bsets (expand-bsets sets 0 ns (u8-vec-make (fxshl ns 8) 0)))
-               (fp0 (if opt (opt/compile-fast-plan vg cap-mode (syn/peglimits-max-instructions lim) inl) nil))
-               (fp (if (null fp0) nil (fast/optimize-fastplan fp0))))
+               (fp (if opt (fast/compile-and-seal-fastplan vg cap-mode (syn/peglimits-max-instructions lim) inl) nil)))
           (r/Ok (make-peggrammar
                   code sets bsets
                   (apply vec (reverse (emitstate-lits esf)))
@@ -1673,7 +1672,7 @@
                     ((r/Ok ft) (cons (r/Ok (vec-ref ft 0)) used))))))))))))
 
   ;; Executes the memo-free FastPlan path for vm-parse-stepped, falling back to canonical VM on non-leaf/MARK/limit cases.
-  (def- vm-parse-fast ((g PegGrammar) (fp opt/FastPlan) (inp str) (start-pos i64) (sidx i64)
+  (def- vm-parse-fast ((g PegGrammar) (sfp fast/SealedFastPlan) (inp str) (start-pos i64) (sidx i64)
                        (lim syn/PegLimits) (opts syn/PegParseOpts)) -> (pair (r/Result syn/PegNode syn/PegError) i64)
     (let* ((n (len inp))
            (tmode (syn/pegparseopts-text-mode opts))
@@ -1682,7 +1681,8 @@
            (max-tb (syn/peglimits-max-text-bytes lim)))
       (if (or (not (eq tmode 'leaf)) (fx> n max-tb) (fx> max-d 262144) (fx> max-n 16777216))
         (vm-parse-canon g inp start-pos sidx lim opts)
-        (let* ((fout (fast/run-fast-vm fp inp start-pos sidx lim))
+        (let* ((fp (fast/sealed-fastplan-plan sfp))
+               (fout (fast/run-sealed-fast-vm sfp inp start-pos sidx lim))
                (epos (fast/fastout-end-pos fout))
                (used (fast/fastout-steps-used fout))
                (memo-on (syn/pegparseopts-memo opts)))
@@ -1721,20 +1721,13 @@
            (nr (vec-len rnames))
            (sr (peggrammar-start-rule g))
            (sets (peggrammar-sets g))
-           (bsets (peggrammar-bsets g))
-           (fp (peggrammar-fast g)))
+           (bsets (peggrammar-bsets g)))
       (and (fx>= clen 6) (fx= (fxmod clen 3) 0) (fx<= clen 1572864)
            (fx> nr 0) (fx= (i32-vec-len rpcs) nr) (fx= (i32-vec-len rlr) nr)
            (fx>= sr 0) (fx< sr nr) (fx>= sidx 0) (fx< sidx nr)
            (let ((spc (i32-vec-ref rpcs sidx))) (and (fx>= spc 0) (fx< spc clen) (fx= (fxmod spc 3) 0)))
            (fx= (fxand (i32-vec-len sets) 7) 0)
-           (fx= (u8-vec-len bsets) (fxshl (fxshr (i32-vec-len sets) 3) 8))
-           (or (null fp)
-               (and (opt/fastplan-p fp)
-                    (let* ((fc (opt/fastplan-code fp)) (fl (i32-vec-len fc))
-                           (frp (opt/fastplan-rule-pcs fp)))
-                      (and (fx>= fl 4) (fx= (fxand fl 3) 0) (fx< sidx (i32-vec-len frp))
-                           (let ((fpc (i32-vec-ref frp sidx))) (and (fx>= fpc 0) (fx< fpc fl) (fx= (fxand fpc 3) 0))))))))))
+           (fx= (u8-vec-len bsets) (fxshl (fxshr (i32-vec-len sets) 3) 8)))))
 
   ;; Runs a full or prefix parse returning (result . steps-used).
   (def vm-parse-stepped ((g PegGrammar) (inp str) (start-pos i64)
@@ -1813,6 +1806,6 @@
         -1
         (let* ((fp (peggrammar-fast g))
                (epos (if (not (null fp))
-                       (fast/fastout-end-pos (fast/run-fast-vm fp inp start-pos sidx lim))
+                       (fast/fastout-end-pos (fast/run-sealed-fast-vm fp inp start-pos sidx lim))
                        (vmout-end-pos (run-vm-core g inp start-pos sidx lim (syn/pegparseopts-memo opts) nil nil)))))
           (if (and (syn/pegparseopts-full-match opts) (not (fx= epos n))) -1 epos))))))
