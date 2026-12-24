@@ -1,14 +1,8 @@
-/* Shared host ELF64/PVH loader backed by boot-warm-vmm.bin (boot_warm_leaves.aln +
- * boot_warm_emit.aln); formal-anchored PT_LOAD checks remain live below. */
+/* Shared host ELF64/PVH loader. boot_elf_s.aln validates all spans before staging. */
 #ifndef ALIEN_OS_KVM_BOOT_ELF_H
 #define ALIEN_OS_KVM_BOOT_ELF_H
-
 #define MAX_ELF_PHDRS 64u
 
-typedef struct {
-  uint64_t start, end, pg_start, pg_end;
-  uint32_t flags;
-} MemSpan;
 typedef struct {
   uint64_t addr, filesz;
   uint8_t *data;
@@ -21,121 +15,87 @@ typedef struct {
 } ElfImage;
 
 _Static_assert(sizeof(ElfSeg) == 24u && sizeof(ElfImage) == 1576u &&
-                   offsetof(ElfImage, segs) == 8u && offsetof(ElfImage, nsegs) == 1544u,
+                   offsetof(ElfImage, segs) == 8u && offsetof(ElfImage, nsegs) == 1544u &&
+                   offsetof(ElfImage, rw_segments) == 1552u &&
+                   offsetof(ElfImage, rw_start) == 1560u && offsetof(ElfImage, rw_end) == 1568u &&
+                   offsetof(ElfSeg, addr) == 0u && offsetof(ElfSeg, filesz) == 8u &&
+                   offsetof(ElfSeg, data) == 16u,
                "ElfImage/ElfSeg ABI layout must match boot_warm_emit.aln");
+_Static_assert(sizeof(Elf64_Phdr) == 56u && PT_LOAD == 1 && PF_X == 1 && PF_W == 2 && PF_R == 4 &&
+                   GUEST_PAGE_SIZE == 4096 && PVH_INFO_ADDR == 0x6000 && PVH_LOW_END == 0x7000 &&
+                   WARM_GUEST_LOW_GPA == 0x7000 && WARM_GUEST_HIGH_GPA == 0x7fe000,
+               "ELF and guest layout must match boot_elf_s.aln");
 
-static void elf64_image_destroy(ElfImage *img) { ((void (*)(ElfImage *))boot_warm_fn(13u))(img); }
+extern int bw_elf_prep_hdr(const char *, Elf64_Ehdr *, Elf64_Phdr *, uint64_t *, int *, uint64_t *);
+extern int bw_elf_stage_segs(int, const Elf64_Phdr *, uint16_t, ElfImage *);
+extern void bw_elf_destroy(ElfImage *);
+extern void bw_elf_copy_to_ram(const ElfImage *, uint8_t *);
+extern int64_t boot_elf_validate(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                 int64_t, uint8_t *, int64_t);
+
+static void elf64_image_destroy(ElfImage *img) { bw_elf_destroy(img); }
 static void elf64_image_copy_to_ram(const ElfImage *img, uint8_t *ram) {
-  ((void (*)(const ElfImage *, uint8_t *))boot_warm_fn(14u))(img, ram);
+  bw_elf_copy_to_ram(img, ram);
 }
-static int elf64_fail(int fd, ElfImage *img, const char *msg, const char *path) {
-  if (msg)
+
+static int elf64_load_image(const char *path, uint64_t ram_size, ElfImage *img) {
+  static const char *const errors[] = {
+      [1] = "e_entry disagrees with the Xen PVH entry",
+      [2] = "program header file range out of bounds",
+      [3] = "PT_LOAD is both writable and executable",
+      [4] = "PT_LOAD missing PF_R",
+      [5] = "PT_LOAD is not identity-linked",
+      [6] = "PT_LOAD alignment is not a power of two",
+      [7] = "PT_LOAD alignment below 4 KiB",
+      [8] = "PT_LOAD alignment mismatch",
+      [9] = "PT_LOAD overlaps the PVH start_info area",
+      [10] = "PT_LOAD overlaps a benchmark witness page",
+      [11] = "overlapping ELF64 PT_LOAD segments",
+      [12] = "PT_LOAD segments with conflicting W/X share a 4 KiB page",
+  };
+  elf64_image_destroy(img);
+  int fd = -1;
+  uint64_t file_size = 0, entry = 0, rw[3];
+  Elf64_Ehdr eh;
+  Elf64_Phdr phdrs[MAX_ELF_PHDRS];
+  int prep_rc = bw_elf_prep_hdr(path, &eh, phdrs, &entry, &fd, &file_size);
+  if (prep_rc > 0)
+    fprintf(stderr, "kvm_boot: open kernel '%s': %s\n", path, strerror(prep_rc));
+  if (prep_rc != 0)
+    return -1;
+
+  int64_t rc = boot_elf_validate((const uint8_t *)phdrs, sizeof phdrs, eh.e_phnum, file_size,
+                                 ram_size, entry, eh.e_entry, (uint8_t *)rw, sizeof rw);
+  if (rc == 0) {
+    img->rw_segments = rw[0];
+    img->rw_start = rw[1];
+    img->rw_end = rw[2];
+    if (bw_elf_stage_segs(fd, phdrs, eh.e_phnum, img) == 0) {
+      close(fd);
+      img->entry = entry;
+      return 0;
+    }
+    fprintf(stderr, "kvm_boot: ELF64 cannot stage PT_LOAD data in '%s'\n", path);
+  } else if (rc == -1) {
+    fprintf(stderr, "kvm_boot: PVH entry %#" PRIx64 " outside 8 MiB guest RAM\n", entry);
+  } else if (rc == -2) {
+    fprintf(stderr,
+            "kvm_boot: ELF64 PT_LOAD [%#" PRIx64 ", +%#" PRIx64 ") outside usable 8 MiB RAM\n",
+            rw[1], rw[2]);
+  } else if (rc == -3) {
+    fprintf(stderr,
+            "kvm_boot: ELF64 '%s' missing executable PT_LOAD covering PVH entry %#" PRIx64 "\n",
+            path, entry);
+  } else {
+    const char *msg = rc > 0 && (uint64_t)rc < sizeof errors / sizeof *errors
+                          ? errors[rc]
+                          : "invalid program headers";
     fprintf(stderr, "kvm_boot: ELF64 %s in '%s'\n", msg, path);
+  }
   if (fd >= 0)
     close(fd);
   elf64_image_destroy(img);
   return -1;
-}
-
-/* Validate every span before reading any payload into a private staging image. */
-static int elf64_load_image(const char *path, uint64_t ram_size, ElfImage *img) {
-  elf64_image_destroy(img);
-  int fd = -1;
-  uint64_t file_size = 0, entry = 0;
-  Elf64_Ehdr eh;
-  Elf64_Phdr phdrs[MAX_ELF_PHDRS];
-  int prep_rc = ((int (*)(const char *, Elf64_Ehdr *, Elf64_Phdr *, uint64_t *, int *,
-                          uint64_t *))boot_warm_fn(10u))(path, &eh, phdrs, &entry, &fd, &file_size);
-  if (prep_rc > 0) {
-    fprintf(stderr, "kvm_boot: open kernel '%s': %s\n", path, strerror(prep_rc));
-    return -1;
-  }
-  if (prep_rc != 0)
-    return -1;
-  if (entry != eh.e_entry)
-    return elf64_fail(fd, img, "e_entry disagrees with the Xen PVH entry", path);
-  if (entry >= ram_size) {
-    fprintf(stderr, "kvm_boot: PVH entry %#" PRIx64 " outside 8 MiB guest RAM\n", entry);
-    goto fail;
-  }
-
-  MemSpan spans[MAX_ELF_PHDRS];
-  size_t nspans = 0;
-  int entry_covered = 0;
-
-  for (uint16_t i = 0; i < eh.e_phnum; ++i) {
-    const Elf64_Phdr *ph = &phdrs[i];
-    if (ph->p_offset > file_size || ph->p_filesz > file_size - ph->p_offset)
-      return elf64_fail(fd, img, "program header file range out of bounds", path);
-    if (ph->p_type != PT_LOAD)
-      continue;
-    if ((ph->p_flags & (PF_W | PF_X)) == (PF_W | PF_X))
-      return elf64_fail(fd, img, "PT_LOAD is both writable and executable", path);
-    if ((ph->p_flags & PF_R) == 0u)
-      return elf64_fail(fd, img, "PT_LOAD missing PF_R", path);
-    uint64_t addr = ph->p_paddr;
-    if (addr != ph->p_vaddr)
-      return elf64_fail(fd, img, "PT_LOAD is not identity-linked", path);
-    if (ph->p_align == 0u || (ph->p_align & (ph->p_align - 1u)) != 0u) {
-      fprintf(stderr, "kvm_boot: ELF64 PT_LOAD alignment is not a power of two in '%s'\n", path);
-      goto fail;
-    }
-    if (ph->p_align < GUEST_PAGE_SIZE) {
-      fprintf(stderr, "kvm_boot: ELF64 PT_LOAD alignment below 4 KiB in '%s'\n", path);
-      goto fail;
-    }
-    if (((ph->p_offset ^ addr) & (ph->p_align - 1u)) != 0u)
-      return elf64_fail(fd, img, "PT_LOAD alignment mismatch", path);
-    if (ph->p_memsz == 0u)
-      continue;
-    if (addr < GUEST_PAGE_SIZE || addr >= ram_size || ph->p_memsz > ram_size - addr) {
-      fprintf(stderr,
-              "kvm_boot: ELF64 PT_LOAD [%#" PRIx64 ", +%#" PRIx64 ") outside usable 8 MiB RAM\n",
-              addr, (uint64_t)ph->p_memsz);
-      goto fail;
-    }
-    uint64_t end = addr + ph->p_memsz;
-    uint64_t pg_start = addr & ~(GUEST_PAGE_SIZE - 1u);
-    uint64_t pg_end = (end + GUEST_PAGE_SIZE - 1u) & ~(GUEST_PAGE_SIZE - 1u);
-    if (addr < PVH_LOW_END && PVH_INFO_ADDR < end)
-      return elf64_fail(fd, img, "PT_LOAD overlaps the PVH start_info area", path);
-    if (vblk_ranges_overlap(addr, ph->p_memsz, WARM_GUEST_LOW_GPA, GUEST_PAGE_SIZE) ||
-        vblk_ranges_overlap(addr, ph->p_memsz, WARM_GUEST_HIGH_GPA, 2u * GUEST_PAGE_SIZE))
-      return elf64_fail(fd, img, "PT_LOAD overlaps a benchmark witness page", path);
-    for (size_t j = 0; j < nspans; ++j) {
-      if (addr < spans[j].end && spans[j].start < end)
-        return elf64_fail(fd, img, "overlapping ELF64 PT_LOAD segments", path);
-      if (pg_start < spans[j].pg_end && spans[j].pg_start < pg_end &&
-          ((ph->p_flags ^ spans[j].flags) & (PF_W | PF_X)) != 0u)
-        return elf64_fail(fd, img, "PT_LOAD segments with conflicting W/X share a 4 KiB page",
-                          path);
-    }
-    spans[nspans++] = (MemSpan){addr, end, pg_start, pg_end, ph->p_flags};
-    if ((ph->p_flags & PF_W) != 0u && ph->p_filesz > 0u) {
-      ++img->rw_segments;
-      img->rw_start = pg_start;
-      img->rw_end = pg_end;
-    }
-    if ((ph->p_flags & PF_X) != 0u && entry >= addr && entry < addr + ph->p_filesz) {
-      entry_covered = 1;
-    }
-  }
-
-  if (!entry_covered) {
-    fprintf(stderr,
-            "kvm_boot: ELF64 '%s' missing executable PT_LOAD covering PVH entry %#" PRIx64 "\n",
-            path, entry);
-    goto fail;
-  }
-  if (((int (*)(int, const Elf64_Phdr *, uint16_t, ElfImage *))boot_warm_fn(11u))(
-          fd, phdrs, eh.e_phnum, img) != 0)
-    return elf64_fail(fd, img, "cannot stage PT_LOAD data", path);
-  close(fd);
-  img->entry = entry;
-  return 0;
-
-fail:
-  return elf64_fail(fd, img, NULL, path);
 }
 
 #endif /* ALIEN_OS_KVM_BOOT_ELF_H */

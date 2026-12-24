@@ -1,4 +1,4 @@
-/* Initial RDI is the kernel-assigned role. Align the stack for freestanding C. */
+/* Preserve the kernel-assigned role in RDI. CALL supplies the SysV return slot. */
 .section .text.start,"ax",@progbits
 .global user_entry
 user_entry:

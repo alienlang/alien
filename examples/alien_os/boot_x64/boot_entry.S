@@ -139,27 +139,7 @@ enter_probe:
     push %r14
     push %r15
     mov %rsp, probe_resume_sp(%rip)
-    pushq $0x2b              /* User SS */
-    pushq $0x40001000        /* Probe uses no stack memory. */
-    pushq $2                 /* Interrupts off; no IOPL. */
-    pushq $0x33              /* User CS */
-    pushq $0x40000000
-    xor %eax, %eax
-    xor %ebx, %ebx
-    xor %ecx, %ecx
-    xor %edx, %edx
-    xor %ebp, %ebp
-    xor %esi, %esi
-    xor %edi, %edi
-    xor %r8d, %r8d
-    xor %r9d, %r9d
-    xor %r10d, %r10d
-    xor %r11d, %r11d
-    xor %r12d, %r12d
-    xor %r13d, %r13d
-    xor %r14d, %r14d
-    xor %r15d, %r15d
-    iretq
+    jmp boot_probe_enter     /* Six saves preserve SysV alignment for this noreturn tail jump. */
 
 /* Loads an unusable kernel stack and pushes, so `kfault` can exercise the IST paths. */
 .global kernel_stack_fault
@@ -186,49 +166,50 @@ isr_\vector:
 .global boot_exception_vectors
 boot_exception_vectors:
 .popsection
-.irp v,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+/* Keep trap within short-jump range of all stubs, in IDT order. */
+.irp v,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+boot_isr \v
+.endr
+trap:
+    mov %rsp, %rbx           /* Preserve frame and early CR2 snapshot across boot_entry_clac. */
+    mov %cr2, %rbp
+    jmp trap_dispatch
+.irp v,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
 boot_isr \v
 .endr
 
-/* Hardware exception dispatcher. This path never resumes the interrupted context:
- * CPL0 traps panic via _Noreturn kernel_trap, while user ELF and probe faults retire
- * via os_leave_user or probe_resume_sp (restoring kernel callee-saved registers).
- * Clobbering %rax before calling kernel_fault(%rdi..%r9) therefore affects no live register. */
+/* Unlike a returning hw-isr, this path never resumes the interrupted context.
+ * CPL0 traps panic; user and probe faults restore the saved kernel registers. */
 .global isr_bad
 isr_bad:
+    xor %ebx, %ebx           /* No vector frame, including unexpected return from kernel_main. */
+trap_dispatch:
     mov $0x10, %ax
     mov %ax, %ds
     mov %ax, %es
     mov %ax, %ss
-    mov $-1, %rdi
+    pushfq                   /* Clear access override without requiring CPUID.SMAP/STAC. */
+    andq $~(1 << 18), (%rsp)
+    popfq
+    cld
+    and $-16, %rsp
+    call boot_entry_clac
+    test %rbx, %rbx
+    jz 1f
+    mov 0(%rbx), %rdi        /* vector */
+    mov 8(%rbx), %rsi        /* hardware error word, or zero */
+    mov 24(%rbx), %rdx       /* saved CS (RPL indicates origin) */
+    mov %rbp, %rcx
+    mov 16(%rbx), %r8        /* saved RIP */
+    mov 32(%rbx), %r9        /* saved RFLAGS (for live Ring-3 AC/DF witness) */
+    jmp 2f
+1:  mov $-1, %rdi
     xor %esi, %esi
     xor %edx, %edx
     xor %ecx, %ecx
     xor %r8d, %r8d
     xor %r9d, %r9d
-    jmp trap_dispatch
-trap:
-    mov $0x10, %ax
-    mov %ax, %ds
-    mov %ax, %es
-    mov %ax, %ss
-    mov 0(%rsp), %rdi        /* vector */
-    mov 8(%rsp), %rsi        /* hardware error word, or zero */
-    mov 24(%rsp), %rdx       /* saved CS (RPL indicates origin) */
-    mov %cr2, %rcx
-    mov 16(%rsp), %r8        /* saved RIP */
-    mov 32(%rsp), %r9        /* saved RFLAGS (for live Ring-3 AC/DF witness) */
-trap_dispatch:
-    pushfq                   /* Clear access override without requiring CPUID.SMAP/STAC. */
-    andq $~(1 << 18), (%rsp)
-    popfq
-    cld
-    mov %cr4, %rax
-    bt $21, %rax             /* CLAC is only defined on CPUs with SMAP. */
-    jnc 1f
-    clac
-1:  and $-16, %rsp
-    call kernel_fault
+2:  call kernel_fault
     test %eax, %eax
     jnz os_leave_user
     xor %eax, %eax
@@ -243,17 +224,7 @@ trap_dispatch:
     pop %rbx
     ret
 
-/* These position-independent instruction sequences are copied into a slot's physical frame. */
-.global probe_pf, probe_gp, probe_ud, probe_end
-probe_pf:
-    mov 0x100000, %rax       /* Real U/S protection fault on present kernel memory. */
-    ud2
-probe_gp:
-    cli                      /* A privileged instruction from CPL 3, with IOPL=0. */
-    ud2
-probe_ud:
-    ud2
-probe_end:
+#include "user_images.S"
 
 .section .data,"aw",@progbits
 .balign 8

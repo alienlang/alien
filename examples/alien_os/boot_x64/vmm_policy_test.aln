@@ -1,36 +1,19 @@
-;;; Pure-Alien host-side policy and COM1 state-machine checks exercising kvm_boot_policy.h
-;;; and kvm_boot_com1.aln via extern-c. No guest instructions or KVM ioctls are needed.
+;;; Host-side policy, COM1 and user-domain checks against the linked production objects.
+;;; No guest execution or live KVM device is needed.
 
 (import kvm_boot_com1 :as com1)
 
-(extern-c c-policy-test "boot_policy_test"
-  ((op i32) (a u64) (b u64) (c u64) (d u64)) -> u64)
+;; Link directly to the production symbols. The Linux header assertions pin the
+;; exact size of struct kvm_run and every field used by the decoder.
+(extern-c c-io-allowed "boot_port_allowed"
+  ((port i64) (dir i64) (sz i64) (cnt i64) (packed i64) (dlab i64)) -> i64)
+(extern-c c-io-payload-valid "boot_payload_ok" ((sz i64) (cnt i64) (off u64) (map-size u64)) -> i64)
+(extern-c c-hybrid-span-valid "boot_hybrid_span_valid" ((start u64) (end u64)) -> i64)
+(extern-c c-dirty-bitmap-valid "bw_dirty_bitmap_valid" ((base u64) (pages u64) (bits c-ptr) (words u64)) -> i32)
+(extern-c c-snapshot-ram-valid "bw_snapshot_ram_valid" ((g u64) (c u64) (n u64)) -> i32)
+(extern-c c-path-ok "bw_path_arg_valid" ((buf c-ptr)) -> i32)
 
-;; Dispatch boot_policy_test(0..5) for I/O, payload, hybrid-span, bitmap, and snapshot-RAM checks.
-(def- c-io-allowed ((port i64) (dir i64) (sz i64) (cnt i64) (packed i64) (dlab i64)) -> i64 !ffi
-  (let ((a (fx+ port (fx+ (if (fx= packed 0) 0 65536) (if (fx= dlab 0) 0 16777216)))))
-    (if (= (c-policy-test 0 a dir sz cnt) 0) 0 1)))
-
-;; Return sizeof(struct kvm_run) from C UAPI.
-(def- c-kvm-run-size () -> int !ffi (c-policy-test 1 0 0 0 0))
-
-;; Check boot_io_payload_valid via boot_policy_test(2).
-(def- c-io-payload-valid ((sz i64) (cnt int) (off int) (map-size int)) -> i64 !ffi
-  (if (= (c-policy-test 2 sz cnt off map-size) 0) 0 1))
-
-;; Check boot_hybrid_span_valid via boot_policy_test(3).
-(def- c-hybrid-span-valid ((start int) (end int)) -> i64 !ffi
-  (if (= (c-policy-test 3 start end 0 0) 0) 0 1))
-
-;; Check boot_dirty_bitmap_valid via boot_policy_test(4).
-(def- c-dirty-bitmap-valid ((base int) (pages int) (bits int) (words i64)) -> i64 !ffi
-  (if (= (c-policy-test 4 base pages bits words) 0) 0 1))
-
-;; Check boot_snapshot_ram_valid via boot_policy_test(5).
-(def- c-snapshot-ram-valid ((g int) (c int) (n i64)) -> i64 !ffi
-  (if (= (c-policy-test 5 g c n 0) 0) 0 1))
-
-;; Check boot_path_arg_valid via boot_policy_test(6) using a NUL-terminated FFI buffer.
+;; Check boot_path_arg_valid using a NUL-terminated FFI buffer.
 (def- c-path-arg-valid ((path str)) -> i64 !ffi
   (let* ((n (len path))
          (buf (ffi-alloc-buf (fx+ n 1))))
@@ -38,7 +21,7 @@
       0
       (let* ((_ (if (fx> n 0) (ffi-write-bytes buf n path) nil))
              (_ (ffi-write-u8 buf n 0))
-             (r (if (= (c-policy-test 6 buf 0 0 0) 0) 0 1)))
+             (r (if (= (c-path-ok buf) 0) 0 1)))
         (ffi-free-buf buf (fx+ n 1))
         r))))
 
@@ -106,7 +89,7 @@
 (def- check-io-com1-and-payload () -> bool (!io !ffi)
   (let ((c0 (com1-base))
         (c1 (com1-end))
-        (rsz (c-kvm-run-size)))
+        (rsz 2352))
     (and (check! (not (io-ok? c0 2 1 1 0 0)) "COM1 invalid dir=2")
          (check! (not (io-ok? c0 1 1 0 0 0)) "COM1 count=0")
          (check! (not (io-ok? c0 1 1 17 0 0)) "COM1 count=17 rejected")
@@ -276,8 +259,111 @@
     (ffi-free-buf buf 256)
     ok))
 
+(extern-c decode-event "boot_io_event"
+  ((run c-ptr) (size i64) (base u64) (packed i64) (lcr i64) (evt c-ptr) (n i64) (seen i64)) -> i64)
+(extern-c register-ram "boot_register_ram"
+  ((region c-ptr) (fd i64) (ram i64) (hybrid i64) (lo i64) (hi i64)) -> i64)
+(extern-c validate-elf "boot_elf_validate"
+  ((ph c-ptr) (n i64) (count i64) (file i64) (ram i64) (entry i64) (start i64) (out c-ptr) (cap i64)) -> i64)
+
+;; Run the production decoder against a synthetic stopped KVM_EXIT_IO. On
+;; rejection it must not publish any event, even when only the last byte is bad.
+(def- check-event ((buf int) (out int)) -> bool (!ffi !io)
+  (ffi-write-u8 buf 32 1)
+  (ffi-write-u8 buf 33 4)
+  (ffi-write-u16 buf 34 1016)
+  (ffi-write-i32 buf 36 1)
+  (ffi-write-u64 buf 40 2352)
+  (ffi-memset out 0 48)
+  (and (check! (= (decode-event buf 2356 buf 1 128 out 48 1) -1) "packed THR with DLAB")
+       (check! (= (decode-event buf 2355 buf 1 0 out 48 1) -2) "truncated packed THR")
+       (check! (= (decode-event buf 2356 buf 1 0 out 47 1) -2) "truncated event")
+       (check! (and (= (ffi-read-u64 out 0) 0) (= (ffi-read-u64 out 32) 0)) "rejected event published")
+       (check! (and (= (decode-event buf 2356 buf 1 0 out 48 1) 0)
+                    (= (ffi-read-u64 out 0) 1016) (= (ffi-read-u64 out 8) 1) (= (ffi-read-u64 out 16) 4)
+                    (= (ffi-read-u64 out 24) 1) (= (ffi-read-u64 out 32) (+ buf 2352)) (= (ffi-read-u64 out 40) 1))
+               "exact-fit KVM payload")
+       ;; An invalid hybrid layout must fail before ioctl. A valid one reaches EBADF.
+       (check! (= (register-ram out -1 buf 1 28672 65536) -22) "witness slot rejected before ioctl")
+       (check! (and (= (register-ram out -1 buf 1 32768 65536) -9)
+                    (= (ffi-read-u64 out 0) 0) (= (ffi-read-u64 out 8) 32768)
+                    (= (ffi-read-u64 out 16) 32768) (= (ffi-read-u64 out 24) (+ buf 32768)))
+               "first slot and ioctl error propagation")))
+
+;; Exercise the high end of the overlap bitmap: two nonempty loads in the last
+;; two positions after 62 non-loads, first a valid image then a collision.
+(def- check-last-load ((buf int) (out int)) -> bool (!ffi !io)
+  (ffi-memset buf 0 3584)
+  (ffi-write-i32 buf 3472 1)
+  (ffi-write-i32 buf 3476 5)
+  (ffi-write-u64 buf 3488 65536)
+  (ffi-write-u64 buf 3496 65536)
+  (ffi-write-u64 buf 3504 1)
+  (ffi-write-u64 buf 3512 4096)
+  (ffi-write-u64 buf 3520 4096)
+  (ffi-write-i32 buf 3528 1)
+  (ffi-write-i32 buf 3532 6)
+  (ffi-write-u64 buf 3544 69632)
+  (ffi-write-u64 buf 3552 69632)
+  (ffi-write-u64 buf 3560 1)
+  (ffi-write-u64 buf 3568 4096)
+  (ffi-write-u64 buf 3576 4096)
+  (and (check! (= (validate-elf buf 3583 64 1 8388608 65536 65536 out 24) 13) "short phdr array")
+       (check! (and (= (validate-elf buf 3584 64 1 8388608 65536 65536 out 24) 0)
+                    (= (ffi-read-u64 out 0) 1) (= (ffi-read-u64 out 8) 69632) (= (ffi-read-u64 out 16) 73728))
+               "last writable load lost")
+       (progn (ffi-write-u64 buf 3544 65536) (ffi-write-u64 buf 3552 65536)
+              (check! (= (validate-elf buf 3584 64 1 8388608 65536 65536 out 24) 11) "last load overlaps"))))
+
+;; The invalid descriptor never reaches a live VM, so these tests run without KVM.
+(def- check-linked-guards () -> bool (!ffi !io)
+  (let* ((buf (ffi-alloc-buf 3584)) (out (ffi-alloc-buf 48))
+         (ok (and (not (= buf 0)) (not (= out 0)) (check-event buf out) (check-last-load buf out))))
+    (ffi-free-buf buf 3584)
+    (ffi-free-buf out 48)
+    ok))
+
+;; Test the exact unprivileged object linked by the kernel, not a duplicate predicate.
+(extern-c test-table "test_ud_table" () -> c-ptr)
+(extern-c test-owners "test_ud_owners" () -> c-ptr)
+(extern-c user-span "user_span" ((pid i64) (va i64) (n i64) (required i64) (pages i64)) -> i64)
+(extern-c valid-return "valid_return" ((pid i64) (rip i64) (rsp i64) (pages i64)) -> i64)
+
+;; PID 3, user page 16. Use a nonzero byte offset so a PA-zero mapping cannot
+;; accidentally look like the zero failure sentinel. Include a valid alias as control.
+(def- check-user-span ((pt int) (owners int)) -> bool (!io !ffi)
+  (let ((va 1073807377) (pages 2097152) (pte 61568))
+    (ffi-write-u64 pt pte 7)
+    (and (check! (and (= (user-span 3 va 1 0 pages) 0) (= (user-span 3 va 1 2 pages) 0)) "PA zero")
+         (progn (ffi-write-u64 pt pte 1048583)
+                (check! (= (user-span 3 va 1 0 pages) 0) "kernel frame"))
+         (progn (ffi-write-u64 pt pte (+ pages 7)) (ffi-write-u8 owners 0 0)
+                (check! (= (user-span 3 va 1 0 pages) 0) "unowned frame"))
+         (progn (ffi-write-u8 owners 0 3)
+                (check! (= (user-span 3 va 1 2 pages) 0) "another process's frame"))
+         (progn (ffi-write-u8 owners 0 4)
+                (check! (= (user-span 3 va 4079 2 pages) (+ pages 17)) "owned page tail"))
+         (check! (and (= (user-span 3 va 4080 2 pages) 0) (= (user-span 4 va 1 0 pages) 0))
+                 "cross-page or invalid PID")
+         (progn (ffi-write-u64 pt pte (+ pages 5))
+                (check! (= (user-span 3 va 1 2 pages) 0) "read-only frame accepted for write"))
+         ;; The last frame backs the top stack page. SYSRET needs both owners.
+         (progn (ffi-write-u64 pt 61688 (+ pages 258055)) (ffi-write-u8 owners 63 4)
+                (check! (= (valid-return 3 va 1073872896 pages) 1) "owned RX text and writable stack"))
+         (progn (ffi-write-u8 owners 63 1)
+                (check! (= (valid-return 3 va 1073872896 pages) 0) "foreign SYSRET stack"))
+         (progn (ffi-write-u8 owners 63 4) (ffi-write-u8 owners 0 2)
+                (check! (= (valid-return 3 va 1073872896 pages) 0) "foreign SYSRET text")))))
+
+;; Resolve both exported static buffers before touching the isolated test process's BSS.
+(def- check-domain () -> bool (!io !ffi)
+  (let ((pt (test-table)) (owners (test-owners)))
+    (and (check! (and (not (= pt 0)) (not (= owners 0))) "user-domain buffers missing")
+         (check-user-span pt owners))))
+
 ;; Entry point executing all VMM I/O, warm-restore policy, and COM1 state-machine assertions.
 (def main () -> i64 (!io !ffi)
-  (if (and (check-io-ports-and-acpi) (check-io-com1-and-payload) (check-restore) (check-com1-exchange-eof))
+  (if (and (check-io-ports-and-acpi) (check-io-com1-and-payload) (check-linked-guards) (check-domain)
+           (check-restore) (check-com1-exchange-eof))
     (progn (print "VMM-POLICY PASS") 0)
     1))

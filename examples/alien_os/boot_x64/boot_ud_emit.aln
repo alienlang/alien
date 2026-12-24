@@ -4,14 +4,30 @@
 
 (module boot_ud_emit
   (import boot_x64_asm :as a)
-  (export emit-ud-core-obj)
+  (import user_abi :as abi)
+  (export emit-ud-core-obj emit-user-images-obj)
+
+  ;; Keep padding outside each [start,end) pair. The linker checks all three image addresses.
+  (def emit-user-images-obj ((work str)) -> bool (!fs-ro !fs)
+    (let* ((kv (read-file (cat work "/kv-svc.elf")))
+           (mv (read-file (cat work "/mover-worker.elf")))
+           (rg (read-file (cat work "/rogue-fault.elf")))
+           (m0 (a/align-up (len kv) 16)) (m1 (fx+ m0 (len mv)))
+           (r0 (a/align-up m1 16)) (r1 (fx+ r0 (len rg)))
+           (ro (bytes-concat (list kv (a/zero-bytes (fx- m0 (len kv))) mv (a/zero-bytes (fx- r0 m1)) rg)))
+           (syms (list (vec "" 0 0 0 0 0)
+                       (vec "elf_kv" 1 1 2 0 (len kv)) (vec "elf_kv_end" 1 0 2 (len kv) 0)
+                       (vec "elf_mover" 1 1 2 m0 (len mv)) (vec "elf_mover_end" 1 0 2 m1 0)
+                       (vec "elf_rogue" 1 1 2 r0 (len rg)) (vec "elf_rogue_end" 1 0 2 r1 0))))
+      (and (fx>= (len kv) 64) (fx>= (len mv) 64) (fx>= (len rg) 64)
+           (a/write-elf-obj (cat work "/user-images.o") "" ro 0 1 ".bss.cold" 0 1 "" syms 1))))
 
   ;; Emit lea rodata+off(%rip), reg (sym 1 = .rodata).
   (def- lea-ro ((rex i64) (modrm i64) (rm (map str i64)) (s str)) -> any
     (a/x-lea-rip-sym-off rex modrm 1 (get rm s)))
 
-  ;; Emit lea bss+off(%rip), reg (sym 2 = .bss: ud_kernel_pt=0, ud_owners=16384,
-  ;; ud_running=16448, amd_syscall=16456, sep=16464).
+  ;; Emit lea bss+off(%rip), reg (sym 2 = .bss: ud_kernel_pt=0,
+  ;; ud_running=16384, amd_syscall=16392, sep=16400).
   (def- lea-bss ((rex i64) (modrm i64) (off i64)) -> any
     (a/x-lea-rip-sym-off rex modrm 2 off))
 
@@ -20,27 +36,26 @@
   (def- lea-cold ((rex i64) (modrm i64) (off i64)) -> any
     (a/x-lea-rip-sym-off rex modrm 3 off))
 
-  ;; External symbols imported by ud_core.o from user_domain.c, guest_core.o, and leaves.
+  ;; Cross-object calls and linker addresses cannot be expressed by call-leaf.
   (def- ud-ext-names () -> (list str)
-    (list "ud_table" "ud_proc"
+    (list "ud_table" "ud_proc" "ud_owners" "ud_pid" "ud_syscall_meta"
+          "ud_fmask" "ud_activate" "ud_read_ctrl" "ud_entry_leak" "ud_switch_in" "ud_switch_out"
+          "ud_move_result" "ud_invalidate" "ud_unmap" "ud_scrub" "ud_aln_release_scan"
           "pml4" "pd_low" "pd_mmio"
           "__kernel_text_start" "__kernel_text_end" "__kernel_ro_end" "__bss_end"
           "__alien_leaves_vma" "__alien_leaves_end" "os_syscall_entry"
           "elf_kv" "elf_kv_end" "elf_mover" "elf_mover_end" "elf_rogue" "elf_rogue_end"
-          "memset" "memcpy" "os_strlen" "os_write" "os_print" "os_panic"
+          "memcpy" "os_strlen" "os_write" "os_print" "os_panic"
           "os_rsp0" "os_rsp0_reset" "os_fs_ensure" "os_debug_gate_ok" "alienfs_exec_req"
-          "os_enter_user" "boot_wrmsr" "hal_cpuid_decode" "hal_init_msrs" "hal_read_arch_msrs"
+          "os_enter_user" "hal_cpuid_decode" "hal_init_msrs" "hal_read_arch_msrs"
           "ud5_buf_op" "ud5_note_flags" "ud5_fs_copy"
           "ud5_syscall_step" "ud5_cmd_init" "ud5_cmd_step"
           "user_span" "valid_return"))
 
-  ;; Emit ud_cr3, ud_invlpg, ud_init_phase1, ud_init_phase2, ud_arch_probe.
+  ;; Link the HAL and domain ISA leaves in initialization order. Only the segment
+  ;; selector snapshot lacks a Typed Alien-S instruction.
   (def- ud-hw-insns ((rm (map str i64)) (sm (map str i64))) -> (list any)
-    (list ;; ud_cr3(val=rdi) / ud_invlpg(va=rdi)
-          (a/lbl "ud_cr3") (a/bs (list 15 34 223 195))
-          (a/lbl "ud_invlpg") (a/bs (list 15 1 63 195))
-          ;; ud_init_phase1()
-          (a/lbl "ud_init_phase1")
+    (list (a/lbl "os_user_init")
           (a/bs (list 72 131 236 8))
           (lea-cold 72 61 313512) (a/x-mov-imm32 190 24)      ;; ud_uctx + 168
           (a/x-call-sym (get sm "hal_cpuid_decode"))
@@ -52,7 +67,7 @@
           (a/lbl "ui1_ok")
           (lea-cold 72 5 313512)
           (a/bs (list 72 139 48 72 139 80 8))                 ;; rsi=amd, rdx=sep
-          (lea-bss 72 13 16456) (a/bs (list 72 137 49 72 137 81 8)) ;; bss[amd]=rsi, bss[sep]=rdx
+          (lea-bss 72 13 16392) (a/bs (list 72 137 49 72 137 81 8)) ;; bss[amd]=rsi, bss[sep]=rdx
           (lea-cold 72 13 313568)                             ;; rcx = &ud_uctx.args[0] (313344+224)
           (a/x-lea-rip-sym 72 5 (get sm "__kernel_text_start")) (a/bs (list 72 137 1))
           (a/x-lea-rip-sym 72 5 (get sm "__kernel_text_end")) (a/bs (list 72 137 65 8))
@@ -64,10 +79,7 @@
           (a/x-lea-rip-sym 72 5 (get sm "__alien_leaves_end")) (a/bs (list 72 137 65 56))
           (a/x-lea-rip-sym 72 61 (get sm "os_syscall_entry"))
           (a/x-call-sym (get sm "hal_init_msrs"))
-          (a/bs (list 72 131 196 8 195))
-          ;; ud_init_phase2()
-          (a/lbl "ud_init_phase2")
-          (a/bs (list 72 131 236 8))
+          (a/x-call-sym (get sm "ud_fmask"))
           (lea-cold 72 5 314616) (a/bs (list 72 199 0 0 0 0 0)) ;; ud_uctx+1272 op=0
           (lea-bss 72 61 0) (a/x-mov-imm32 190 16384)         ;; ud_kernel_pt
           (a/x-lea-rip-sym 72 21 (get sm "pd_mmio")) (a/x-mov-imm32 185 4096)
@@ -76,34 +88,28 @@
           (a/bs (list 72 133 192)) (a/x-je "ui2_pd")
           (lea-ro 72 61 rm "protect_kernel") (a/x-jmp-sym (get sm "os_panic"))
           (a/lbl "ui2_pd")
-          (lea-bss 72 5 0)                                    ;; ud_kernel_pt
-          (a/x-lea-rip-sym 72 13 (get sm "pd_low"))
-          (a/bs (list 72 131 200 3 72 137 1 72 5 0 16 0 0 72 137 65 8
-                      72 5 0 16 0 0 72 137 65 16 72 5 0 16 0 0 72 137 65 24))
-          (a/x-lea-rip-sym 72 61 (get sm "pml4")) (a/bs (list 15 34 223)) ;; cr3(pml4)
-          (lea-cold 72 5 314568) (a/bs (list 72 139 0 72 133 192))        ;; ud_uctx+1224
-          (a/x-je "ui2_cr0")
-          (a/bs (list 15 32 225 72 9 193 15 34 225))          ;; cr4 |= uctx.cr4_prot
-          (a/lbl "ui2_cr0")
-          (a/bs (list 15 32 192 72 131 200 10 15 34 192 72 131 196 8 195)) ;; cr0 |= 10; ret
+          (a/x-lea-rip-sym 72 61 (get sm "pd_low")) (a/x-mov-imm32 190 4096)
+          (lea-bss 72 21 0) (a/x-lea-rip-sym 72 13 (get sm "pml4"))
+          (lea-cold 72 5 314568) (a/bs (list 76 139 0))       ;; r8=uctx.cr4_prot
+          (a/bs (list 72 131 196 8)) (a/x-jmp-sym (get sm "ud_activate"))
           ;; ud_arch_probe()
           (a/lbl "ud_arch_probe")
           (a/bs (list 83))                                    ;; push rbx -> rsp%16==0
           (lea-cold 72 29 313568)                             ;; rbx = &ud_uctx.args[0]
-          (a/bs (list 140 91 64 140 67 72 140 83 80 140 99 88 140 107 96 ;; mov ds,es,ss,fs,gs -> args[8..12]
-                      15 32 192 72 137 67 104                 ;; args[13]=cr0
-                      15 32 224 72 137 67 112))               ;; args[14]=cr4
+          (a/bs (list 140 91 64 140 67 72 140 83 80 140 99 88 140 107 96)) ;; ds,es,ss,fs,gs -> args[8..12]
+          (a/bs (list 72 137 223)) (a/x-mov-imm32 190 288)
+          (a/x-call-sym (get sm "ud_read_ctrl"))
           (cat (a/bs (list 72 131 187)) (a/u32le 280) (a/bs (list 0))) (a/x-je "uap_1")
           (a/x-call-sym (get sm "os_debug_gate_ok")) (a/bs (list 72 99 192)) (a/x-jmp "uap_s")
           (a/lbl "uap_1") (a/x-mov-imm32 184 1)
           (a/lbl "uap_s")
           (cat (a/bs (list 72 137 131)) (a/u32le 280))        ;; args[35] = gate
           (a/bs (list 72 137 223)) (a/x-mov-imm32 190 288)
-          (lea-bss 72 5 16456) (a/bs (list 72 139 80 0 72 139 72 8)) ;; rdx=amd, rcx=sep
+          (lea-bss 72 5 16392) (a/bs (list 72 139 80 0 72 139 72 8)) ;; rdx=amd, rcx=sep
           (a/x-call-sym (get sm "hal_read_arch_msrs"))
           (a/bs (list 91 195))))
 
-  ;; Emit os_note_*, ud_buf_op, ud_user_span_tail, ud_release_pages, os_user_fault, os_user_debug_entry_fault.
+  ;; Bridge diagnostics and the three verified teardown stages: unmap, release ownership, wipe.
   (def- ud-prim-insns ((rm (map str i64)) (sm (map str i64))) -> (list any)
     (list ;; os_note_entry_flag_leak()
           (a/lbl "os_note_entry_flag_leak")
@@ -116,77 +122,35 @@
           (lea-cold 72 61 313344)                             ;; ud_uctx
           (a/x-mov-imm32 190 1280) (a/bs (list 49 201))
           (a/x-jmp-sym (get sm "ud5_note_flags"))
-          ;; ud_buf_op(b1=rdi, n1=rsi, b2=rdx, n2=rcx, b3=r8, n3=r9, op=[rsp+8])
-          (a/lbl "ud_buf_op")
-          (a/bs (list 72 139 68 36 8 79 141 84 8 248 73 137 2)) ;; rax=[rsp+8]; [r8+r9-8]=rax
-          (a/x-jmp-sym (get sm "ud5_buf_op"))
-          ;; ud_user_span_tail(pid=rdi, va=rsi, n=rdx, req=rcx) -> void *
-          (a/lbl "ud_user_span_tail")
-          (a/bs (list 72 131 236 72                           ;; sub $72, %rsp -> rsp%16==0
-                      72 137 52 36 72 137 84 36 8 72 137 76 36 16)) ;; args[0..2]={va,n,req}
-          (lea-cold 72 5 0) (a/bs (list 72 137 68 36 24))     ;; args[3]=ud_pages
-          (a/bs (list 72 141 71 1 72 137 68 36 32             ;; args[4]=pid+1
-                      72 199 68 36 40 0 0 0 0                 ;; args[5]=0
-                      72 199 68 36 48 10 0 0 0                ;; args[6]=10
-                      72 193 231 14))                         ;; rdi = pid << 14
-          (a/x-lea-rip-sym-off 72 5 (get sm "ud_table") 12288)
-          (a/bs (list 72 1 199)) (a/x-mov-imm32 190 4096)     ;; rdi=&ud_table[pid][3], rsi=4096
-          (lea-bss 72 21 16384) (a/x-mov-imm32 185 64)        ;; rdx=ud_owners, rcx=64
-          (a/bs (list 73 137 224 65 185 56 0 0 0))            ;; r8=args, r9=56
-          (a/x-call-sym (get sm "ud5_buf_op"))
-          (a/bs (list 72 131 196 72 195))
-          ;; ud_release_pages(pid=edi)
+          ;; ud_release_pages(pid=edi). The scan writes exactly count entries before ud_scrub reads them.
           (a/lbl "ud_release_pages")
-          (a/bs (list 83 85 65 84 65 85 72 129 236 24 2 0 0))   ;; 4 pushes + sub $536 -> rsp%16==0; rbuf[65]=520 B
-          (a/bs (list 137 251 72 137 216 72 193 224 14))       ;; rbx=pid; rax=pid*16384
-          (a/x-lea-rip-sym-off 72 61 (get sm "ud_table") 12288)
-          (a/bs (list 72 1 199 49 246)) (a/x-mov-imm32 186 4096)
-          (a/x-call-sym (get sm "memset"))                     ;; memset(table[pid][3], 0, 4096)
-          (lea-cold 72 5 314560)                               ;; ud_uctx+1216
-          (a/bs (list 72 131 56 0)) (a/x-je "rp_nopcid")
-          (a/bs (list 72 137 216 72 193 224 14))
-          (a/x-lea-rip-sym 72 61 (get sm "ud_table"))
-          (a/bs (list 72 1 199 72 141 67 1 72 9 199))          ;; rdi = table[pid][0] | (pid+1)
-          (a/rel32 (list 232) "ud_cr3")
-          (a/x-lea-rip-sym 72 61 (get sm "pml4"))
-          (a/rel32 (list 232) "ud_cr3")
-          (a/lbl "rp_nopcid")
-          (a/bs (list 72 137 231 49 246)) (a/x-mov-imm32 186 520)
-          (a/x-call-sym (get sm "memset"))                     ;; zero rbuf[65]
-          (lea-cold 72 5 0)                                    ;; ud_pages
-          (a/bs (list 72 137 4 36 72 141 67 1 72 137 68 36 8)) ;; rbuf[0]=pages; rbuf[1]=pid+1
-          (a/bs (list 72 199 132 36 0 2 0 0 8 0 0 0))          ;; rbuf[64]=8 (at offset 512)
-          (lea-bss 72 61 16384) (a/x-mov-imm32 190 64)         ;; ud_owners
-          (lea-bss 72 21 0) (a/x-mov-imm32 185 16384)          ;; ud_kernel_pt
-          (a/bs (list 73 137 224 65 185 8 2 0 0))              ;; r8=rbuf; r9=520
-          (a/x-call-sym (get sm "ud5_buf_op"))
-          (a/bs (list 73 137 196 69 49 237))                   ;; r12=cnt; r13=0
-          (a/lbl "rp_lp")
-          (a/bs (list 77 57 229)) (a/x-jge "rp_dn")
-          (a/bs (list 74 139 4 236 72 137 197 72 129 229 255 0 0 0 ;; rbp=rbuf[r13]&255
-                      72 193 232 8 72 133 192)) (a/x-je "rp_clr")
-          (a/bs (list 72 137 232 72 193 224 12))
-          (lea-cold 72 61 0) (a/bs (list 72 1 199))            ;; ud_pages
-          (a/rel32 (list 232) "ud_invlpg")
-          (a/lbl "rp_clr")
-          (a/bs (list 72 137 232 72 193 224 12))
-          (lea-cold 72 61 0) (a/bs (list 72 1 199 49 246))     ;; ud_pages
-          (a/x-mov-imm32 186 4096) (a/x-call-sym (get sm "memset"))
-          (a/bs (list 73 255 197)) (a/x-jmp "rp_lp")
-          (a/lbl "rp_dn")
-          (a/bs (list 72 129 196 24 2 0 0 65 93 65 92 93 91 195))
+          (a/bs (list 83 72 129 236 0 2 0 0 137 251 137 249)) ;; save rbx; scan[64]; ebx=ecx=pid
+          (a/x-lea-rip-sym 72 61 (get sm "ud_table")) (a/x-mov-imm32 190 65536)
+          (a/bs (list 72 137 250)) (lea-cold 72 5 314560) (a/bs (list 76 139 0)) ;; rdx=tables; r8=pcid
+          (a/x-lea-rip-sym 76 13 (get sm "pml4"))
+          (a/x-call-sym (get sm "ud_unmap"))
+          (lea-cold 72 5 0)
+          (a/bs (list 72 137 4 36 72 141 67 1 72 137 68 36 8)) ;; scan[0]=pages; scan[1]=pid+1
+          (a/x-lea-rip-sym 72 61 (get sm "ud_owners")) (a/x-mov-imm32 190 64)
+          (lea-bss 72 21 0) (a/x-mov-imm32 185 16384)
+          (a/bs (list 73 137 224 65 185 0 2 0 0))              ;; r8=scan; r9=512
+          (a/x-call-sym (get sm "ud_aln_release_scan"))
+          (lea-cold 72 61 0) (a/x-mov-imm32 190 262144)
+          (a/bs (list 72 137 250 72 137 225 65 184 0 2 0 0 73 137 193)) ;; rdx=pages; rcx=scan; r8=512; r9=count
+          (a/x-call-sym (get sm "ud_scrub"))
+          (a/bs (list 72 129 196 0 2 0 0 91 195))
           ;; os_user_fault(vec=rdi, err=rsi, addr=rdx, cs=rcx)
           (a/lbl "os_user_fault")
           (a/bs (list 72 131 225 3 72 131 249 3)) (a/x-jne "uf_0")
-          (lea-bss 72 5 16448)                                 ;; ud_running
+          (lea-bss 72 5 16384)                                 ;; ud_running
           (a/bs (list 72 139 0 72 133 192)) (a/x-je "uf_0")
           (a/bs (list 72 129 236 168 0 0 0 73 137 248 73 137 193 ;; r8=vec; r9=running
                       72 137 231 49 192 185 20 0 0 0 243 72 171  ;; zero out[20] via rep stosq
                       76 137 68 36 8 72 137 116 36 16 72 137 84 36 24 76 137 200))
-          (a/x-lea-rip-sym 72 13 (get sm "ud_proc"))
-          (a/bs (list 72 41 200))                              ;; rax = running - proc (bytes)
-          (a/bs (list 72 193 232 5 49 210 185 15 0 0 0 72 247 241 ;; id = (diff/32)/15 = diff/480
-                      72 137 4 36 72 199 132 36 152 0 0 0 6 0 0 0)) ;; out[0]=id; out[19]=6
+          (a/bs (list 72 137 199)) (a/x-lea-rip-sym 72 53 (get sm "ud_proc"))
+          (a/x-call-sym (get sm "ud_pid"))
+          (a/x-cmp-r64-i8 72 248 4) (a/x-jae "use_bad")
+          (a/bs (list 72 137 4 36 72 199 132 36 152 0 0 0 6 0 0 0)) ;; out[0]=id; out[19]=6
           (a/x-lea-rip-sym 72 61 (get sm "ud_proc")) (a/x-mov-imm32 190 1920)
           (a/x-lea-rip-sym 72 21 (get sm "ud_table")) (a/x-mov-imm32 185 65536)
           (a/bs (list 73 137 224 65 185 160 0 0 0))
@@ -199,7 +163,7 @@
           (a/bs (list 49 192 195))
           ;; os_user_debug_entry_fault()
           (a/lbl "os_user_debug_entry_fault")
-          (lea-bss 72 5 16448)                                 ;; ud_running
+          (lea-bss 72 5 16384)                                 ;; ud_running
           (a/bs (list 72 139 0 72 133 192)) (a/x-jne "udef_ok")
           (lea-ro 72 61 rm "debug boundary outside user dispatch")
           (a/x-jmp-sym (get sm "os_panic"))
@@ -207,34 +171,29 @@
           (a/x-mov-imm32 191 1) (a/bs (list 49 246 49 210)) (a/x-mov-imm32 185 3)
           (a/x-jmp "os_user_fault")))
 
-  ;; Emit ud_syscall_enter(r=rdi) -> struct process * and ud_syscall_tail(p, r, pid) -> int.
+  ;; Bridge the entry stub to the validated metadata and service leaves.
   (def- ud-syscall-insns ((rm (map str i64)) (sm (map str i64))) -> (list any)
-    ;; Stack (sub $392, %rsp after 6 pushes -> rsp%16==0): [0..56)=args[7], [64..384)=kr(320 B)
-    ;; rbx=p, rbp=r, r12=op, r13=smeta, r14=id(p), r15=u
-    (list ;; ud_syscall_enter(r=rdi): check supervisor AC/DF, check ud_running != NULL, note dirty trap.
-          (a/lbl "ud_syscall_enter")
-          (a/bs (list 83 72 137 251                           ;; push rbx (rsp%16==0); rbx=r
-                      156 88 72 169 0 4 4 0))                 ;; pushfq; pop rax; test $0x40400, rax
-          (a/x-je "use_p")
+    ;; Five pushes + 384 bytes: args[0..56), private request[64..384), rsp%16=0.
+    ;; rbp=regs, r12=op, r13=smeta, r14=pid, r15=user alias
+    (list (a/lbl "os_user_syscall")
+          (a/bs (list 85 65 84 65 85 65 86 65 87 72 129 236 128 1 0 0 72 137 253))
+          (a/x-call-sym (get sm "ud_entry_leak")) (a/bs (list 72 133 192)) (a/x-je "use_p")
           (a/rel32 (list 232) "os_note_entry_flag_leak")
-          (lea-ro 72 61 rm "syscall entry flags") (a/x-jmp-sym (get sm "os_panic"))
+          (lea-ro 72 61 rm "syscall entry flags") (a/x-call-sym (get sm "os_panic"))
           (a/lbl "use_p")
-          (lea-bss 72 5 16448)                                ;; ud_running
-          (a/bs (list 72 139 0 72 133 192)) (a/x-jne "use_dt")
-          (lea-ro 72 61 rm "syscall outside user dispatch") (a/x-jmp-sym (get sm "os_panic"))
+          (lea-bss 72 5 16384) (a/bs (list 72 139 56))        ;; ud_running
+          (a/x-lea-rip-sym 72 53 (get sm "ud_proc")) (a/x-call-sym (get sm "ud_pid"))
+          (a/x-cmp-r64-i8 72 248 4) (a/x-jb "use_dt")
+          (a/lbl "use_bad")
+          (lea-ro 72 61 rm "syscall outside user dispatch") (a/x-call-sym (get sm "os_panic"))
+          (a/bs (list 15 11))
           (a/lbl "use_dt")
-          (a/bs (list 72 139 123 112 72 137 195))             ;; rdi=r->flags(112), rbx=ud_running
+          (a/bs (list 73 137 198 72 139 125 112))             ;; r14=pid; rdi=original flags
           (a/rel32 (list 232) "os_note_dirty_trap")
-          (a/bs (list 72 137 216 91 195))                     ;; return ud_running
-          (a/lbl "ud_syscall_tail")
-          (a/bs (list 83 85 65 84 65 85 65 86 65 87 72 129 236 136 1 0 0))
-          (a/bs (list 72 137 251 72 137 245 73 137 214        ;; rbx=p, rbp=r, r14=pid
-                      76 139 101 0                            ;; r12 = r->rax (op)
-                      77 137 229 73 193 229 8 77 9 245        ;; r13 = (op << 8) | pid (smeta)
-                      72 137 223 72 139 117 104 72 139 85 120)) ;; valid_return(p, r->rip, r->rsp)
-          (a/x-call-sym (get sm "valid_return"))
-          (a/bs (list 133 192 65 184 0 0 0 0 184 0 0 0 1      ;; r8=0, eax=1<<24
-                      76 15 68 192 77 9 232))                 ;; if (eax==0) r8=1<<24; r8 |= smeta
+          (a/bs (list 76 139 101 0 72 137 239)) (a/x-mov-imm32 190 128)
+          (a/bs (list 76 137 242)) (lea-cold 72 13 0)         ;; rdx=pid; rcx=pages
+          (a/x-call-sym (get sm "ud_syscall_meta"))
+          (a/bs (list 73 137 197 73 137 192))                 ;; r13=r8=smeta
           (a/x-lea-rip-sym 72 61 (get sm "ud_proc")) (a/x-mov-imm32 190 1920)
           (a/bs (list 72 137 234)) (a/x-mov-imm32 185 128)
           (a/x-call-sym (get sm "ud5_syscall_step"))
@@ -248,7 +207,8 @@
           (a/x-cmp-r64-i8 72 248 10) (a/x-jge "sc_ret1")
           (a/x-cmp-r64-i8 72 248 1) (a/x-jne "sc_a2")
           ;; act == 1: console write
-          (a/bs (list 72 137 223 72 139 117 24 72 139 85 16 49 201)) ;; user_span(p, r->rsi, r->rdx, 0)
+          (a/bs (list 76 137 247 72 139 117 24 72 139 85 16 49 201)) ;; pid, rsi, rdx, 0, pages
+          (lea-cold 76 5 0)
           (a/x-call-sym (get sm "user_span"))
           (a/bs (list 72 133 192)) (a/x-je "sc_a1e")
           (a/bs (list 72 137 199 72 139 117 16)) (a/x-call-sym (get sm "os_write"))
@@ -266,21 +226,19 @@
           (a/bs (list 72 137 68 36 32 72 199 68 36 40 0 0 0 0
                       72 199 68 36 48 11 0 0 0))              ;; args[4]=pages, args[5]=0, args[6]=11
           (a/x-lea-rip-sym 72 61 (get sm "ud_table")) (a/x-mov-imm32 190 65536)
-          (lea-bss 72 21 16384) (a/x-mov-imm32 185 64)        ;; ud_owners
+          (a/x-lea-rip-sym 72 21 (get sm "ud_owners")) (a/x-mov-imm32 185 64)
           (a/bs (list 73 137 224 65 185 56 0 0 0))
           (a/x-call-sym (get sm "ud5_buf_op"))
-          (a/bs (list 73 137 199))
           (a/x-cmp-r64-i32 72 248 -999) (a/x-jne "sc_a2ok")
-          (lea-ro 72 61 rm "move ownership") (a/x-jmp-sym (get sm "os_panic"))
+          (lea-ro 72 61 rm "move ownership") (a/x-call-sym (get sm "os_panic"))
           (a/lbl "sc_a2ok")
-          (a/bs (list 77 133 255)) (a/x-jne "sc_a2s")
-          (a/bs (list 72 139 125 24)) (a/rel32 (list 232) "ud_invlpg")
-          (a/lbl "sc_a2s")
-          (a/bs (list 76 137 125 0)) (a/x-jmp "sc_fin")
+          (a/bs (list 72 137 199 72 139 117 24)) (a/x-call-sym (get sm "ud_move_result"))
+          (a/bs (list 72 137 69 0)) (a/x-jmp "sc_fin")
           ;; act == 3: AlienFS syscall
           (a/lbl "sc_a3")
           (a/x-cmp-r64-i8 72 248 3) (a/x-jne "sc_fin")
-          (a/bs (list 72 137 223 72 139 117 24)) (a/x-mov-imm32 186 320) (a/x-mov-imm32 185 2)
+          (a/bs (list 76 137 247 72 139 117 24)) (a/x-mov-imm32 186 320) (a/x-mov-imm32 185 2)
+          (lea-cold 76 5 0)
           (a/x-call-sym (get sm "user_span"))
           (a/bs (list 73 137 199 72 133 192)) (a/x-jne "sc_a3c")
           (a/bs (list 72 199 192 242 255 255 255)) (a/x-jmp "sc_a3s")
@@ -312,7 +270,7 @@
           (a/lbl "sc_ret0") (a/bs (list 49 192)) (a/x-jmp "sc_done")
           (a/lbl "sc_ret1") (a/x-mov-imm32 184 1)
           (a/lbl "sc_done")
-          (a/bs (list 72 129 196 136 1 0 0 65 95 65 94 65 93 65 92 93 91 195))))
+          (a/bs (list 72 129 196 128 1 0 0 65 95 65 94 65 93 65 92 93 195))))
 
   ;; Emit stack store of one {ptr, size} pair into b[idx] at [rsp + 64 + idx*16] from sym-idx.
   (def- set-b-idx ((sym-idx i64) (idx i64) (off i64) (sz i64)) -> (list any)
@@ -366,7 +324,7 @@
       (set-b-sym sm 10 "ud_table" 61440 4096)
       (set-b-sym sm 11 "ud_table" 0 65536)
       (set-b-idx 3 12 0 262144)                                  ;; ud_pages
-      (set-b-idx 2 13 16384 64)                                  ;; ud_owners
+      (set-b-sym sm 13 "ud_owners" 0 64)
       (set-b-idx 2 14 0 16384)                                   ;; ud_kernel_pt
       (set-b-sym sm 15 "ud_proc" 0 1920)
       (set-b-idx 3 16 311296 2048)                               ;; ud_pbuf
@@ -382,7 +340,7 @@
   (def- ud-run-loop ((rm (map str i64)) (sm (map str i64))) -> (list any)
     (list (a/lbl "ur_lp")
           (a/x-lea-rip-sym 72 61 (get sm "ud_proc")) (a/x-mov-imm32 190 1920)
-          (lea-bss 72 21 16384) (a/x-mov-imm32 185 64)        ;; ud_owners
+          (a/x-lea-rip-sym 72 21 (get sm "ud_owners")) (a/x-mov-imm32 185 64)
           (a/bs (list 77 137 224 65 185 0 5 0 0))             ;; r8=r12(&uctx); r9=1280
           (a/x-call-sym (get sm "ud5_cmd_step"))
           (a/bs (list 72 133 192)) (a/x-jne "ur_a1")
@@ -412,34 +370,26 @@
           ;; UD_ACT_INVLPG (4)
           (a/lbl "ur_a4")
           (a/x-cmp-r64-i8 72 248 4) (a/x-jne "ur_a2")
-          (cat (a/bs (list 73 139 156 36)) (a/u32le 176))     ;; rbx = a[2]
-          (a/x-mov-imm32 184 256) (a/bs (list 72 57 195 72 15 79 216 49 237)) ;; rbx=min(a[2],256); rbp=0
-          (a/lbl "ur_ilp")
-          (a/bs (list 72 57 221)) (a/x-jge "ur_lp")
-          (lea-cold 72 5 311296)                              ;; ud_pbuf
-          (a/bs (list 72 139 60 232)) (a/rel32 (list 232) "ud_invlpg")
-          (a/bs (list 72 255 197)) (a/x-jmp "ur_ilp")
+          (lea-cold 72 61 311296) (a/x-mov-imm32 190 2048)
+          (cat (a/bs (list 73 139 148 36)) (a/u32le 176))     ;; rdx = a[2]
+          (a/x-call-sym (get sm "ud_invalidate")) (a/x-jmp "ur_lp")
           ;; UD_ACT_ENTER (2)
           (a/lbl "ur_a2")
           (a/x-cmp-r64-i8 72 248 2) (a/x-jne "ur_a3")
-          (cat (a/bs (list 65 139 156 36)) (a/u32le 176))     ;; rbx = (u32)a[2] = i
+          (cat (a/bs (list 73 139 156 36)) (a/u32le 176))     ;; rbx = a[2] = i
+          (a/x-cmp-r64-i8 72 251 4) (a/x-jae "ur_bpan")
           (a/bs (list 72 105 235 224 1 0 0))                  ;; rbp = i * 480
           (a/x-lea-rip-sym 72 5 (get sm "ud_proc")) (a/bs (list 72 1 197)) ;; rbp = &proc[i]
-          (lea-bss 72 5 16448) (a/bs (list 72 137 40))        ;; ud_running = &proc[i]
+          (lea-bss 72 5 16384) (a/bs (list 72 137 40))        ;; ud_running = &proc[i]
           (a/bs (list 72 139 125 0)) (a/x-call-sym (get sm "os_rsp0"))
-          (a/x-mov-imm32 191 3221225730) (a/bs (list 72 137 238)) ;; wrmsr(0xc0000102, &proc[i].entry)
-          (a/x-call-sym (get sm "boot_wrmsr"))
-          (a/bs (list 72 137 216 72 193 224 14))
-          (a/x-lea-rip-sym 72 61 (get sm "ud_table")) (a/bs (list 72 1 199))
-          (cat (a/bs (list 73 131 188 36)) (a/u32le 1216) (a/bs (list 0))) (a/x-je "ur_e_cr3")
-          (a/bs (list 72 141 67 1 72 9 199))
-          (a/lbl "ur_e_cr3")
-          (a/rel32 (list 232) "ud_cr3")
+          (a/bs (list 72 137 239 72 137 218))                 ;; rdi=entry; rdx=pid
+          (a/x-lea-rip-sym 72 53 (get sm "ud_table"))
+          (cat (a/bs (list 73 139 140 36)) (a/u32le 1216))    ;; rcx=pcid
+          (a/x-call-sym (get sm "ud_switch_in"))
           (a/bs (list 72 141 125 16)) (a/x-call-sym (get sm "os_enter_user"))
-          (a/x-lea-rip-sym 72 61 (get sm "pml4")) (a/rel32 (list 232) "ud_cr3")
-          (a/x-mov-imm32 191 3221225730) (a/bs (list 49 246)) (a/x-call-sym (get sm "boot_wrmsr"))
+          (a/x-lea-rip-sym 72 61 (get sm "pml4")) (a/x-call-sym (get sm "ud_switch_out"))
           (a/x-call-sym (get sm "os_rsp0_reset"))
-          (lea-bss 72 5 16448) (a/bs (list 72 199 0 0 0 0 0)) ;; ud_running = NULL
+          (lea-bss 72 5 16384) (a/bs (list 72 199 0 0 0 0 0)) ;; ud_running = NULL
           (cat (a/bs (list 72 139 133)) (a/u32le 440))        ;; proc[i].state
           (a/x-cmp-r64-i8 72 248 1) (a/x-je "ur_lp")
           (a/x-cmp-r64-i8 72 248 2) (a/x-je "ur_lp")
@@ -448,7 +398,8 @@
           (a/lbl "ur_a3")
           (a/x-cmp-r64-i8 72 248 3) (a/x-jne "ur_a10")
           (cat (a/bs (list 73 131 188 36)) (a/u32le 184) (a/bs (list 0))) (a/x-je "ur_lp")
-          (cat (a/bs (list 65 139 188 36)) (a/u32le 176))
+          (cat (a/bs (list 73 139 188 36)) (a/u32le 176))
+          (a/x-cmp-r64-i8 72 255 4) (a/x-jae "ur_bpan")
           (a/rel32 (list 232) "ud_release_pages") (a/x-jmp "ur_lp")
           ;; UD_ACT_VALID_RET (10)
           (a/lbl "ur_a10")
@@ -458,13 +409,14 @@
           (a/bs (list 72 139 119 120))                        ;; proc[3].regs.rip (16+104=120)
           (a/lbl "ur_vr")
           (cat (a/bs (list 73 139 148 36)) (a/u32le 184))     ;; rdx = a[3]
+          (a/x-mov-imm32 191 3) (lea-cold 72 13 0)
           (a/x-call-sym (get sm "valid_return"))
           (a/bs (list 72 99 192)) (cat (a/bs (list 73 137 132 36)) (a/u32le 168)) (a/x-jmp "ur_lp")
           ;; UD_ACT_BOX (8)
           (a/lbl "ur_a8")
           (a/x-cmp-r64-i8 72 248 8) (a/x-jne "ur_a9")
-          (cat (a/bs (list 73 139 132 36)) (a/u32le 184)) (a/bs (list 72 105 192 224 1 0 0))
-          (a/x-lea-rip-sym 72 61 (get sm "ud_proc")) (a/bs (list 72 1 199))
+          (cat (a/bs (list 73 139 188 36)) (a/u32le 184))     ;; rdi=pid
+          (lea-cold 76 5 0)                                   ;; r8=pages
           (a/x-mov-imm32 190 1073774592)                      ;; USER_PRIVATE
           (cat (a/bs (list 73 139 148 36)) (a/u32le 192))     ;; a[4]
           (cat (a/bs (list 73 139 140 36)) (a/u32le 200))     ;; a[5]
@@ -518,17 +470,17 @@
   (def- ud-layout-ok-p () -> bool
     (let* ((act 160) (args 224) (req 512) (rep 832) (phase 1152) (op 1160) (v 1168)
            (pcid 1216) (cr4 1224) (ret 1272) (uctx-sz 1280)
-           (bss-sz (fx+ 16384 (fx+ 64 (fx+ 8 (fx+ 8 8)))))
+           (bss-sz (fx+ 16384 (fx* 3 8)))
            (cold-sz (fx+ 262144 (fx+ 32768 (fx+ 16384 (fx+ 2048 uctx-sz))))))
       (and (fx= (fx+ act (fx* 8 8)) args) (fx= (fx+ args (fx* 36 8)) req)
            (fx= (fx+ req 320) rep) (fx= (fx+ rep 320) phase) (fx= (fx+ phase 8) op)
            (fx= (fx+ op 8) v) (fx= (fx+ v (fx* 6 8)) pcid) (fx= (fx+ pcid 8) cr4)
            (fx= (fx+ cr4 (fx* 6 8)) ret) (fx= (fx+ ret 8) uctx-sz)
-           (fx= bss-sz 16472) (fx= cold-sz 314624))))
+           (fx= bss-sz 16408) (fx= cold-sz 314624))))
 
-  ;; Emit ud_core.o: user-domain runtime logic + hot/cold BSS buffers linked with user_domain.c.
-  (def emit-ud-core-obj ((out-path str)) -> bool !fs
-    (if (not (ud-layout-ok-p))
+  ;; Refuse to emit cross-object glue if the compiler's layouts disagree with the ABI.
+  (def emit-ud-core-obj ((out-path str) (header str)) -> bool (!fs-ro !fs)
+    (if (not (and (ud-layout-ok-p) (abi/check (read-file header))))
       nil
       (let* ((ext (ud-ext-names))
              (sm (a/build-sym-map ext 4 (map)))
@@ -551,12 +503,10 @@
              (lnk (a/asm-link insns))
              (tx (str (at lnk 0)))
              (rt (str (at lnk 1)))
-             (exps (list "ud_cr3" "ud_invlpg" "ud_init_phase1" "ud_init_phase2" "ud_arch_probe"
-                         "os_note_entry_flag_leak" "os_note_dirty_trap" "ud_buf_op"
-                         "ud_user_span_tail" "ud_release_pages" "os_user_fault"
-                         "os_user_debug_entry_fault" "ud_syscall_enter" "ud_syscall_tail"
+             (exps (list "os_user_init" "ud_arch_probe" "os_note_entry_flag_leak" "os_note_dirty_trap"
+                         "ud_release_pages" "os_user_fault" "os_user_debug_entry_fault" "os_user_syscall"
                          "ud_run" "os_kv_start" "os_kv_call" "os_user_command"))
              (s0 (list (vec "" 0 3 4 0 0) (vec "" 0 3 3 0 0)
                        (vec "" 0 3 2 0 0) (vec "" 0 0 0 0 0)))
              (syms (reverse (a/push-exp-syms exps (at lnk 2) (len tx) (a/push-ext-syms ext s0)))))
-        (a/write-elf-obj out-path tx ro 16472 4096 ".bss.cold" 314624 4096 rt syms 4)))))
+        (a/write-elf-obj out-path tx ro 16408 4096 ".bss.cold" 314624 4096 rt syms 4)))))

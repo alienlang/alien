@@ -1,17 +1,10 @@
-/* The Linux comparison arms all exec this same static, libc-free readiness probe. */
+/* Linux process entry is not a SysV function call. */
 .global _start
-.section .text
+.text
 _start:
-    mov $1, %eax
-    mov $1, %edi
-    lea ready(%rip), %rsi
-    mov $6, %edx
-    syscall
-    cmp $6, %rax
-    setne %dil
-    movzbl %dil, %edi
-    mov $60, %eax
-    syscall
+    lea ready(%rip), %rdi
+    call boot_probe
+    ud2
 .section .rodata
 ready: .ascii "ready\n"
 .section .note.GNU-stack,"",@progbits

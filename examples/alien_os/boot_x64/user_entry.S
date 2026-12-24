@@ -1,4 +1,5 @@
-/* Syscall stack layout is struct user_regs. A user can never choose the kernel RSP. */
+/* UdRegs layout is checked against user_domain.aln. Never use the user's RSP in Ring 0. */
+#include "user_abi.h"
 .text
 .global os_enter_user, os_syscall_entry, os_leave_user
 .type os_enter_user,@function
@@ -11,10 +12,10 @@ os_enter_user:
     push %r15
     mov %rsp, resume_sp(%rip)
     pushq $0x2b
-    pushq 120(%rdi)
-    pushq 112(%rdi)
+    pushq UD_RSP(%rdi)
+    pushq UD_FLAGS(%rdi)
     pushq $0x33
-    pushq 104(%rdi)
+    pushq UD_RIP(%rdi)
     mov %rdi, %rax
     mov 8(%rax), %rbx
     mov 16(%rax), %rdx
@@ -28,8 +29,8 @@ os_enter_user:
     mov 80(%rax), %r13
     mov 88(%rax), %r14
     mov 96(%rax), %r15
-    mov 104(%rax), %rcx
-    mov 112(%rax), %r11
+    mov UD_RIP(%rax), %rcx
+    mov UD_FLAGS(%rax), %r11
     mov 0(%rax), %rax
     iretq
 
@@ -37,9 +38,9 @@ os_enter_user:
 os_syscall_entry:
     swapgs
     lfence
-    mov %rsp, %gs:8
+    mov %rsp, %gs:UD_USER_SP
     mov %gs:0, %rsp
-    pushq %gs:8
+    pushq %gs:UD_USER_SP
     push %r11
     push %rcx
     push %r15
@@ -55,13 +56,10 @@ os_syscall_entry:
     push %rdx
     push %rbx
     push %rax
-    /* FMASK clears AC/DF before SWAPGS; enforce it again on the trusted stack.
-     * Inspect CR4 only after saving all user registers, including RAX. */
-    mov %cr4, %rax
-    bt $21, %rax
-    jnc 1f
-    clac
-1:  cld
+    /* FMASK cleared AC/DF before SWAPGS. Reassert both on the trusted stack,
+     * after saving all 16 words of user_regs and before passing its address. */
+    cld
+    call boot_entry_clac
     mov %rsp, %rdi
     call os_user_syscall
     test %eax, %eax

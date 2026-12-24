@@ -1,8 +1,8 @@
 ;;; examples/alien_os/boot_x64/boot_extra_leaves_5.aln -- Dual-arch (--strict-unpriv x86-64 + AArch64)
-;;; Typed Alien-S state machine for user_domain.c service calls, Ring-3 pair/arch/pointer/alias tests,
+;;; Typed Alien-S state machine for user-domain service calls, Ring-3 pair/arch/pointer/alias tests,
 ;;; and elf-* shell commands. Delegates all PT/TBL/KV/RX/release/load checks to authoritative ud_aln_*.
 ;;;
-;;; ud_ctx layout (1280 bytes, all offsets pinned by _Static_assert in user_domain.c):
+;;; ud_ctx layout (1280 bytes, offsets checked against user_domain.aln by user_abi.aln):
 ;;;   0..160   : out[160]    (formatted output text written by ud_aln_ucmd_msg / arch_check_fmt_v2)
 ;;;   160..224 : act[8]      (act[0]=op, act[1]=rc/len, act[2..7]=action args)
 ;;;   224..512 : args[36]    (arch_check_fmt_v2 288B args; [0..7] = 8 kernel W^X symbol bounds)

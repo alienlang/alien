@@ -1,13 +1,12 @@
-/* Embed the exact standalone ELFs, including their program header tables. */
-.section .user.elf,"a",@progbits
-.balign 16
-.global elf_kv, elf_kv_end, elf_mover, elf_mover_end, elf_rogue, elf_rogue_end
-elf_kv: .incbin "kv-svc.elf"
-elf_kv_end:
-.balign 16
-elf_mover: .incbin "mover-worker.elf"
-elf_mover_end:
-.balign 16
-elf_rogue: .incbin "rogue-fault.elf"
-elf_rogue_end:
-.section .note.GNU-stack,"",@progbits
+/* Only fixed, position-independent Ring-3 fault images need exact instruction
+ * boundaries. boot_ud_emit.aln packages the standalone ELF programs. */
+.global probe_pf, probe_gp, probe_ud, probe_end
+probe_pf:
+    mov 0x100000, %rax       /* Real U/S protection fault on present kernel memory. */
+    ud2
+probe_gp:
+    cli                      /* A privileged instruction from CPL 3, with IOPL=0. */
+    ud2
+probe_ud:
+    ud2
+probe_end:

@@ -34,7 +34,9 @@
         "user-extra-leaves.x64.airdump" "user-extra-leaves.a64.mir" "user-extra-leaves.o"
         "boot-warm-leaves.elf" "boot-warm-leaves.elf.map" "boot-warm-leaves.S"
         "boot-warm-leaves.x64.airdump" "boot-warm-leaves.a64.mir" "boot-warm-leaves.o"
-        "boot-warm-entry.o" "boot-warm-vmm.bin"
+        "boot-warm-entry.o" "boot-warm-vmm.bin" "boot-host.o" "boot-probe.o" "boot-probe.mir"
+        "boot-policy.aln" "boot-policy.h" "boot-policy.o" "boot-policy.mir" "boot-elf.o" "boot-elf.mir"
+        "boot-entry-s.o" "boot-entry-s.mir" "user-domain.h" "user-domain.mir" "user-domain-isa.o" "user-domain-isa.mir"
         "kernel-leaves-x64.mir" "kernel-leaves-a64.mir" "user-leaves-x64.mir" "user-leaves-a64.mir"
         "user-start.o" "user-leaves.o" "kv-svc.o" "kv-svc.elf" "mover-worker.o" "mover-worker.elf"
         "rogue-fault.o" "rogue-fault.elf" "guest.o" "guest-core.o" "user-domain.o" "ud-core.o" "alienfs.o" "boot_entry.o"
@@ -333,13 +335,14 @@
            (if (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) "\"ok\"")) t
              (progn (print-err (cat "FAIL: boot warm leaf emission: " (at r 1) (at r 2))) nil))))))
 
-;; Keep all kernel and user C wrappers free of libc, TLS, and vector register state.
-(def- boot-cc ((cc str) (src str) (out str) (extra (list str))) -> bool (!fs-ro !io !exec)
-  (boot-command (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-ffreestanding"
-                             "-fno-stack-protector" "-fno-pie" "-fno-pic" "-m64" "-mno-red-zone"
-                             "-mgeneral-regs-only")
-                        extra (list "-c" (cat (boot-src) src) "-o" out))
-                120))
+;; Keep privileges local to each translation unit. Bind the verifier to the actual
+;; relocatable object, not just the compiler's in-memory instruction stream.
+(def- boot-s ((verifier str) (work str) (src str) (name str) (target str) (grants (list str)) (extra (list str))) -> bool (!fs-ro !io !exec)
+  (let* ((obj (cat work "/" name ".o")) (mir (cat work "/" name ".mir"))
+         (opts (append (list "--target" target) grants)))
+    (and (boot-command (append (list "build/alien" "--alien-s" "-Os" "--verify-ir" "--file" src
+                                     "--out-obj" obj "--emit-mir" mir) opts extra) 120)
+         (boot-command (append (list verifier "--strict-unpriv" "--air-file" mir "--obj-file" obj) opts) 120))))
 
 ;; Each program gets the same verified Alien-S leaf objects but its own ELF headers and entrypoint.
 (def- build-user-elf ((work str) (ld str) (kind i64) (name str)) -> bool (!fs-ro !fs !io !exec)
@@ -365,7 +368,7 @@
        (build-user-elf work ld 1 "mover-worker")
        (build-user-elf work ld 2 "rogue-fault")))
 
-;; Links assembly and freestanding C to the emitted Alien-S code at the checked virtual address.
+;; Link the entry trampolines and verified objects at the checked virtual address.
 (def- build-guest ((work str) (cc str) (as str) (ld str) (verifier str)) -> bool (!fs-ro !fs !io !exec)
   (let* ((src (boot-src))
          (entry (cat work "/boot_entry.o"))
@@ -379,12 +382,17 @@
          (verify-dump-opts verifier (cat work "/boot-hal-isa.x64.airdump") nil 7 "HAL ISA x86-64")
          (verify-isa-unpriv-reject verifier (cat work "/boot-hal-isa.x64.airdump"))
          (r0/emit-guest-core-obj (cat work "/guest-core.o"))
-         (boot-cc cc "user_domain.c" (cat work "/user-domain.o") nil)
-         (ud0/emit-ud-core-obj (cat work "/ud-core.o"))
+         (boot-s verifier work (cat src "user_domain.aln") "user-domain" "x86-64-none" (list "--allow-static-mut")
+                 (list "--emit-header" (cat work "/user-domain.h") "--emit-struct-defs"))
+         (boot-command (list cc "-std=c11" "-ffreestanding" "-m64" "-Wall" "-Wextra" "-Werror" "-fsyntax-only"
+                             "-iquote" work (cat src "user_domain.c")) 120)
+         (boot-s verifier work (cat src "user_domain_isa.aln") "user-domain-isa" "x86-64-none" (list "--allow-priv-isa") nil)
+         (boot-s verifier work (cat src "boot_entry_s.aln") "boot-entry-s" "x86-64-none" (list "--allow-priv-isa") nil)
+         (ud0/emit-ud-core-obj (cat work "/ud-core.o") (cat work "/user-domain.h"))
          (el0/emit-alienfs-obj (cat work "/alienfs.o"))
          (boot-command (list cc "-m64" "-c" (cat src "boot_entry.S") "-o" entry) 120)
          (boot-command (list cc "-m64" "-c" (cat src "user_entry.S") "-o" (cat work "/user-entry.o")) 120)
-         (boot-command (list as "--64" "-I" work "-o" (cat work "/user-images.o") (cat src "user_images.S")) 120)
+         (ud0/emit-user-images-obj work)
          (boot-command (list as "--64" "-I" work "-o" leaves (cat work "/kernel-leaves.S")) 120)
          (boot-command (list as "--64" "-I" work "-o" isa (cat work "/boot-isa.S")) 120)
          (boot-command (list as "--64" "-I" work "-o" hal (cat work "/boot-hal-isa.S")) 120)
@@ -393,11 +401,12 @@
                              "-T" (cat src "kernel.ld") "-o" out entry (cat work "/guest-core.o")
                              leaves isa hal extra (cat work "/user-entry.o")
                              (cat work "/user-images.o") (cat work "/user-domain.o")
+                             (cat work "/user-domain-isa.o") (cat work "/boot-entry-s.o")
                              (cat work "/ud-core.o") (cat work "/alienfs.o"))
                        120))))
 
-;; The launcher is a Pure-Alien host executable linked with thin KVM/syscall C shims;
-;; the comparator emits a line and exits with raw syscalls.
+;; The slot writer calls the shared span guard, so they form one syscall-enabled
+;; translation unit until call-leaf supports imports. The ELF validator has no grant.
 (def- build-host ((work str) (cc str) (as str) (ld str) (verifier str)) -> bool (!fs-ro !fs !exec !io)
   (let ((raw-o (cat work "/kvm_boot_aln_raw.o"))
         (shim-o (cat work "/kb_host_shim.o"))
@@ -408,19 +417,25 @@
          (verify-dump verifier (cat work "/boot-warm-leaves.a64.mir") 18 "warm AArch64")
          (boot-command (list as "--64" "-I" work "-o" wl-o (cat work "/boot-warm-leaves.S")) 120)
          (bwe/emit-boot-warm-entry-obj we-o)
-         (boot-command (list ld "-m" "elf_x86_64" "--oformat=binary" "-Ttext=0"
-                             we-o wl-o "-o" (cat work "/boot-warm-vmm.bin"))
-                       120)
+         (boot-s verifier work (cat (boot-src) "boot_elf_s.aln") "boot-elf" "x86-64-none" nil nil)
+         (let ((policy (cat work "/boot-policy.aln")))
+           (write-file policy (cat (read-file (cat (boot-src) "kvm_boot_policy.aln")) "\n"
+                                   (read-file (cat (boot-src) "boot_slots.aln"))))
+           (boot-s verifier work policy "boot-policy" "x86-64-linux" (list "--allow-syscall")
+                   (list "--emit-header" (cat work "/boot-policy.h"))))
+         (boot-command (list ld "-r" "-o" (cat work "/boot-host.o") we-o wl-o
+                             (cat work "/boot-elf.o") (cat work "/boot-policy.o")) 120)
          (boot-command (list "build/alien" "-O2" "--strict-types" "--lib-dir" (boot-src)
                              "--out-obj" raw-o "--file" (cat (boot-src) "kvm_boot_main.aln"))
                        120)
          (hb0/emit-kb-host-shim-obj shim-o)
-         (boot-command (list ld "-r" "-o" aln-o raw-o shim-o) 120)
-         (boot-command (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" aln-o
+         (boot-command (list ld "-r" "-o" aln-o raw-o shim-o (cat work "/boot-host.o")) 120)
+         (boot-command (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-iquote" work aln-o
                              (cat (boot-src) "kvm_boot.c") "-lm" "-o" (cat work "/kvm_boot"))
                        120)
+         (boot-s verifier work (cat (boot-src) "boot_probe.aln") "boot-probe" "x86-64-linux" (list "--allow-syscall") nil)
          (boot-command (list cc "-m64" "-nostdlib" "-static" "-no-pie" "-Wl,--build-id=none"
-                             (cat (boot-src) "boot_probe.S") "-o" (cat work "/boot_probe"))
+                             (cat (boot-src) "boot_probe.S") (cat work "/boot-probe.o") "-o" (cat work "/boot_probe"))
                        120))))
 
 ;; Compile only after every stale output has been cleared, including on missing prerequisites (exit 77 skips).

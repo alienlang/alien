@@ -1,0 +1,85 @@
+;;; Build-time ABI locks. Read layouts computed by the same compiler invocation as
+;;; user-domain.o, not a second C layout model. There is no target code in this module.
+(module user_abi
+  (import str :as s)
+  (export check)
+
+  ;; Index exact macro lines once. A numeric prefix (e.g. 16 vs 160) must never match.
+  (def- lines ((xs (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null xs) acc
+      (lines (cdr xs) (if (s/starts-with (car xs) "#define ") (put acc (car xs) t) acc))))
+
+  ;; Bind each named field to its independent spill, wire or hardware offset.
+  (def- offsets ((m (map str bool)) (prefix str) (fields (list str))) -> bool
+    (or (null fields)
+        (and (has m (cat prefix (car fields))) (offsets m prefix (cdr fields)))))
+
+  ;; Check both stride and field positions, including nested records.
+  (def- layout ((m (map str bool)) (name str) (size i64) (fields (list str))) -> bool
+    (and (has m (cat "#define " name "_SIZEOF " (str size)))
+         (offsets m (cat "#define " name "_OFF_") fields)))
+
+  ;; Pin the GS pair, full register image, cap array, dispatcher and single-page KV mailbox.
+  (def- domain-p ((m (map str bool))) -> bool
+    (and (layout m "udentry" 16 (list "kernel_sp 0" "user_sp 8"))
+         (layout m "udregs" 128 (list "rax 0" "rbx 8" "rdx 16" "rsi 24" "rdi 32" "rbp 40" "r8 48" "r9 56"
+                                      "r10 64" "r12 72" "r13 80" "r14 88" "r15 96" "rip 104" "flags 112" "rsp 120"))
+         (layout m "udcap" 32 (list "handle 0" "parent 8" "generation 16" "rights 24" "target 28"))
+         (layout m "udcaps" 256 (list "c0 0" "c7 224"))
+         (layout m "udprocess" 480 (list "entry 0" "regs 16" "caps 144" "generation 400" "next_handle 408"
+                                        "message 416" "y 424" "moves 432" "state 440" "status 448" "full 456"
+                                        "quiet_fault 464" "name 472"))
+         (layout m "block32" 32 nil) (layout m "block256" 256 nil)
+         (layout m "udrequest" 320 (list "key_len 0" "value_len 8" "cursor 16" "result 24" "key 32" "value 64"))
+         (layout m "udctx" 1280 (list "out 0" "act 160" "args 224" "req 512" "rep 832" "phase 1152" "op 1160"
+                                      "v 1168" "pcid 1216" "cr4_prot 1224" "dirty_traps 1232" "dirty_flag_bits 1240"
+                                      "flag_leaks 1248" "umip_vec 1256" "pages_va 1264" "ret_mode 1272"))))
+
+  ;; Pin the packed CPU records and Ring-0 buffers shared with boot_ring0_emit.
+  (def- guest-p ((m (map str bool))) -> bool
+    (and (layout m "udtss" 104 (list "rsp 4" "ist 36" "iomap 102"))
+         (layout m "udgate" 16 (list "lo 0" "selector 2" "ist 4" "kind 5" "mid 6" "hi 8" "reserved 12"))
+         (layout m "udcontrol" 4960 (list "idt 0" "tss 4096" "caps 4208" "objs 4720" "ring 4848"))
+         (layout m "uddomain" 32 (list "active 0" "frame 4" "name 8"))
+         (layout m "udstate" 336 (list "blk_sectors 0" "boot_ram 8" "flags 16" "boot_memmap_entries 24"
+                                       "active_count 32" "probe_slot 40" "probe_vector 48" "probe_running 56"
+                                       "fs_status 64" "domains 72" "bitmap 328"))
+         (layout m "udcommand" 4800 (list "act 0" "req 64" "out 384" "st 4736"))))
+
+  ;; Pin constants at their actual producers instead of testing a parallel enum. The linker
+  ;; checks the page windows and static storage, and the VMM checks the shared PVH constants.
+  (def- contains-all ((text str) (xs (list str))) -> bool
+    (or (null xs) (and (fx>= (string-find text (car xs) 0) 0) (contains-all text (cdr xs)))))
+
+  ;; Normalize source with the language reader: reflow is harmless, comments cannot satisfy a pin.
+  (def- anchors ((text str) (xs (list str))) -> bool
+    (let ((r (try-parse-lisp text)))
+      (and (eq (at r 0) 'ok) (contains-all (str (at r 1)) xs))))
+
+  ;; These roles fit in one metadata byte. USER_TOKEN is encoded as two little-endian halves.
+  (def- constants-p () -> bool !fs-ro
+    (let ((src "examples/alien_os/boot_x64/"))
+      (and (anchors (read-file (cat src "boot_el0_emit.aln"))
+                    (list "(a/x-mov-imm64 72 184 749044062 3466277191)" "(a/x-mov-imm64 72 186 749044062 3466277191)"
+                          "(a/x-cmp-r64-i8 72 253 6)" "(a/x-cmp-r64-i8 72 253 7)" "(a/x-cmp-r64-i8 72 253 8)"
+                          "(a/x-cmp-r64-i8 72 253 9)" "(a/x-cmp-r64-i8 72 253 11)" "(a/x-cmp-r64-i8 72 253 16)"
+                          "(a/x-cmp-r64-i8 72 253 17)" "(a/x-mov-imm32 191 1073807360)"
+                          "(a/x-mov-imm32 184 1073774592)" "(a/x-mov-imm32 184 1073868800)"
+                          "(a/u32le 2096)" "(a/x-mov-imm32 186 320)" "(a/x-mov-imm32 190 39504)"))
+           (anchors (read-file (cat src "boot_user_extra.aln"))
+                    (list "(= role 1)" "(= role 2)" "(!= role 3)" "(= role 4)" "(= role 5)" "(= role 10)"
+                          "(= role 12)" "(= role 13)" "(= role 14)" "(= role 15)" "(> i 264)" "(>= i 256)"))
+           (anchors (read-file (cat src "boot_extra_leaves.aln"))
+                    (list "(u< sva 1073741824)" "(u>= sva 1073807360)" "(u>= va 1073872896)"
+                          "(u>= pg 2048)" "(u>= poff 262144)" "(< (len owners) 64)"))
+           (anchors (read-file (cat src "boot_extra_leaves_3.aln"))
+                    (list "(load-u64 vol 2096)" "(> hi 127)" "(> klen 32)" "(> vlen 256)"
+                          "(if (= op 7) (return (call-leaf afs_vol_prep_mutate vol 1)))"
+                          "(if (= op 8) (return (call-leaf afs_vol_get vol)))"
+                          "(if (= op 9) (return (call-leaf afs_vol_list vol)))"
+                          "(if (= op 12) (return (call-leaf afs_vol_prep_mutate vol 2)))")))))
+
+  ;; Reject a missing or stale layout before emitting any dispatcher code.
+  (def check ((header str)) -> bool !fs-ro
+    (let ((m (lines (s/split-lines header) (map))))
+      (and (domain-p m) (guest-p m) (constants-p)))))

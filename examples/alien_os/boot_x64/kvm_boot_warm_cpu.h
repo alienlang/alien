@@ -1,4 +1,4 @@
-/* Architectural vCPU capture/replay header backed by boot-warm-vmm.bin (boot_warm_leaves.aln +
+/* Standalone benchmark vCPU capture/replay ABI (boot_warm_leaves.aln +
  * boot_warm_emit.aln). Full warm replay for kvm_boot lives in kvm_boot_warm_cpu.aln. */
 #ifndef ALIEN_OS_KVM_BOOT_WARM_CPU_H
 #define ALIEN_OS_KVM_BOOT_WARM_CPU_H
@@ -45,28 +45,29 @@ _Static_assert(sizeof(WarmCpu) == 17488u && offsetof(WarmCpu, regs) == 0u &&
                    offsetof(struct kvm_fpu, xmm) == 152u && KVM_MAX_XCRS == 16u,
                "WarmCpu/KVM ABI layout must match boot_warm_leaves.aln and boot_warm_emit.aln");
 
+int bw_msr_discover(int, int, WarmMsrs *);
+int bw_cpu_valid(const WarmCpu *);
+int bw_cpu_capture(int, int, int, WarmCpu *, const WarmMsrs *, int, void *(*)(size_t, size_t));
+int bw_cpu_restore(int, const WarmCpu *, uint64_t *, unsigned);
+int bw_cpu_dirty_witness(int, const WarmCpu *);
+int bw_cpu_verify(int, const WarmCpu *, uint64_t);
+#define warm_cpu_valid bw_cpu_valid
 static int warm_msr_discover(const Vm *probe, WarmMsrs *plan) {
-  return ((int (*)(int, int, WarmMsrs *))boot_warm_fn(4u))(probe->kvm_fd, probe->vcpu_fd, plan);
-}
-static int warm_cpu_valid(const WarmCpu *cpu) {
-  return ((int (*)(const WarmCpu *))boot_warm_fn(5u))(cpu);
+  return bw_msr_discover(probe->kvm_fd, probe->vcpu_fd, plan);
 }
 static int warm_cpu_capture(const Vm *vm, WarmCpu *cpu, const WarmMsrs *plan, int allow_dir) {
-  return ((int (*)(int, int, int, WarmCpu *, const WarmMsrs *, int,
-                   void *(*)(size_t, size_t)))boot_warm_fn(6u))(vm->kvm_fd, vm->vm_fd, vm->vcpu_fd,
-                                                                cpu, plan, allow_dir, calloc);
+  return bw_cpu_capture(vm->kvm_fd, vm->vm_fd, vm->vcpu_fd, cpu, plan, allow_dir, calloc);
 }
 static int warm_cpu_restore(const Vm *vm, const WarmCpu *cpu, uint64_t *tsc_ns) {
   unsigned fm = (warm_fault_is(FAULT_TSC) ? 1u : 0u) | (warm_fault_is(FAULT_DR0) ? 2u : 0u) |
                 (warm_fault_is(FAULT_XSAVE) ? 4u : 0u);
-  return ((int (*)(int, const WarmCpu *, uint64_t *, unsigned))boot_warm_fn(7u))(vm->vcpu_fd, cpu,
-                                                                                 tsc_ns, fm);
+  return bw_cpu_restore(vm->vcpu_fd, cpu, tsc_ns, fm);
 }
 static int warm_cpu_dirty_witness(const Vm *vm, const WarmCpu *cpu) {
-  return ((int (*)(int, const WarmCpu *))boot_warm_fn(8u))(vm->vcpu_fd, cpu);
+  return bw_cpu_dirty_witness(vm->vcpu_fd, cpu);
 }
 static int warm_cpu_verify(const Vm *vm, const WarmCpu *cpu, uint64_t tsc_ns) {
-  return ((int (*)(int, const WarmCpu *, uint64_t))boot_warm_fn(9u))(vm->vcpu_fd, cpu, tsc_ns);
+  return bw_cpu_verify(vm->vcpu_fd, cpu, tsc_ns);
 }
 
 #endif /* ALIEN_OS_KVM_BOOT_WARM_CPU_H */

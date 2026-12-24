@@ -1,7 +1,7 @@
 /* Read-only VirtIO-MMIO modern v2 block device header shared with standalone warm_kvm_bench.c.
  * Full writable, multi-slot, and quirk-mode VirtIO-blk emulation for kvm_boot lives in Pure Alien
  * (kvm_boot_virtio.aln); standalone warm VMM emulation lives in dual-arch --strict-unpriv Typed
- * Alien-S (boot_warm_leaves.aln) + Pure-Alien PIC bridge (boot_warm_emit.aln -> boot-warm-vmm.bin).
+ * Alien-S (boot_warm_leaves.aln) and the linked boot_warm_emit.aln bridge.
  */
 #ifndef ALIEN_OS_KVM_BOOT_VIRTIO_H
 #define ALIEN_OS_KVM_BOOT_VIRTIO_H
@@ -53,58 +53,18 @@ _Static_assert(sizeof(VirtioBlk) == 128u && offsetof(VirtioBlk, disk_size) == 8u
                    offsetof(VirtioBlk, ident_reads) == 124u,
                "VirtioBlk ABI layout must match boot_warm_leaves.aln and boot_warm_emit.aln");
 
-static inline uint16_t vblk_rd16(const uint8_t *p) {
-  uint16_t v;
-  memcpy(&v, p, 2);
-  return v;
-}
-static inline uint64_t vblk_rd64(const uint8_t *p) {
-  uint64_t v;
-  memcpy(&v, p, 8);
-  return v;
-}
-static inline void vblk_wr64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
-static inline int vblk_ranges_overlap(uint64_t a0, uint64_t alen, uint64_t b0, uint64_t blen) {
-  return alen && blen && ((a0 < b0) ? ((b0 - a0) < alen) : ((a0 - b0) < blen));
-}
-
-/* Map sibling <work>/boot-warm-vmm.bin once (fail-closed) and return jump-table slot idx. */
-static inline uintptr_t boot_warm_fn(unsigned idx) {
-  static const uint8_t *base;
-  if (!base) {
-    char p[4096];
-    ssize_t n = readlink("/proc/self/exe", p, sizeof p - 24u);
-    char *sl = NULL;
-    if (n > 0 && (size_t)n < sizeof p - 24u) {
-      p[n] = '\0';
-      sl = strrchr(p, '/');
-    }
-    int fd = -1;
-    if (sl) {
-      memcpy(sl + 1, "boot-warm-vmm.bin", 18u);
-      fd = open(p, O_RDONLY | O_CLOEXEC);
-    }
-    struct stat st;
-    void *m = (fd >= 0 && fstat(fd, &st) == 0 && st.st_size >= 144)
-                  ? mmap(NULL, (size_t)st.st_size, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0)
-                  : MAP_FAILED;
-    if (fd >= 0)
-      close(fd);
-    if (m == MAP_FAILED || vblk_rd64((const uint8_t *)m) != UINT64_C(0x000000014d4d5642))
-      _exit(127);
-    base = (const uint8_t *)m;
-  }
-  if (idx >= 17u)
-    _exit(127);
-  return (uintptr_t)(base + 8u + (size_t)idx * 8u);
-}
-
-static inline int pread_exact(int fd, void *buf, size_t len, uint64_t off) {
-  return ((int (*)(int, void *, size_t, uint64_t))boot_warm_fn(0u))(fd, buf, len, off);
-}
+#include "boot-policy.h"
+#define vblk_rd16(p) boot_rd16((p), 2)
+#define vblk_rd64(p) boot_rd64((p), 8)
+#define vblk_wr64(p, v) ((void)boot_wr64((p), 8, (v)))
+int bw_pread_exact(int, void *, size_t, uint64_t);
+int bw_vblk_open_disk(const char *, int, int *, uint64_t *);
+void bw_vblk_init(VirtioBlk *, int, uint64_t, uint8_t *, uint64_t);
+int bw_vblk_window_access(VirtioBlk *, uint64_t, int, uint8_t *, uint32_t);
+#define pread_exact bw_pread_exact
+#define vblk_window_access bw_vblk_window_access
 static inline int vblk_open_disk(const char *path, int read_only, int *out_fd, uint64_t *out_size) {
-  int rc = ((int (*)(const char *, int, int *, uint64_t *))boot_warm_fn(1u))(path, read_only,
-                                                                             out_fd, out_size);
+  int rc = bw_vblk_open_disk(path, read_only, out_fd, out_size);
   if (rc > 0)
     fprintf(stderr, "kvm_boot: open disk '%s': %s\n", path, strerror(rc));
   else if (rc < 0)
@@ -115,14 +75,7 @@ static inline int vblk_open_disk(const char *path, int read_only, int *out_fd, u
 static inline void vblk_init(VirtioBlk *vb, int disk_fd, uint64_t disk_size, uint8_t *ram,
                              uint64_t ram_size, int read_only) {
   (void)read_only;
-  ((void (*)(VirtioBlk *, int, uint64_t, uint8_t *, uint64_t))boot_warm_fn(2u))(
-      vb, disk_fd, disk_size, ram, ram_size);
-}
-
-static inline int vblk_window_access(VirtioBlk *vb, uint64_t off, int is_write, uint8_t *data,
-                                     uint32_t len) {
-  return ((int (*)(VirtioBlk *, uint64_t, int, uint8_t *, uint32_t))boot_warm_fn(3u))(
-      vb, off, is_write, data, len);
+  bw_vblk_init(vb, disk_fd, disk_size, ram, ram_size);
 }
 
 #endif /* ALIEN_OS_KVM_BOOT_VIRTIO_H */

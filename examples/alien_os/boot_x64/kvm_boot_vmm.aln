@@ -11,7 +11,8 @@
   (import kvm_boot_virtio :as vblk)
 
   (extern-c c-stop-ctl "kb_stop_ctl" ((op i32) (val u64)) -> u64)
-  (extern-c c-check-io "kb_check_io" ((vm c-ptr)) -> u64)
+  (extern-c c-io-event "boot_io_event"
+    ((run c-ptr) (msz i64) (base u64) (packed i64) (lcr i64) (evt c-ptr) (size i64) (seen i64)) -> i64)
 
   ;; Read CLOCK_MONOTONIC_RAW timestamp in nanoseconds.
   (def- c-now-ns () -> int !ffi (ksys/monotonic-ns))
@@ -158,6 +159,10 @@
       (let* ((d (as-fx (mod v 16)))
              (ch (sub "0123456789abcdef" d (fx+ d 1))))
         (hex-u64-loop (/ v 16) (fx- rem 1) (cons ch acc)))))
+
+  ;; Match the launcher's unpadded port diagnostics.
+  (def- port-hex ((port i64)) -> str
+    (if (fx= port 0) "0" (hex-u64-loop port (cond ((fx< port 16) 1) ((fx< port 256) 2) ((fx< port 4096) 3) (t 4)) nil)))
 
   ;; Format and print guest vCPU register snapshot to stderr using KVM_GET_REGS and KVM_GET_SREGS.
   (def- dump-vcpu-state ((vm int) (reason str)) -> bool (!io !ffi)
@@ -307,17 +312,15 @@
                        6)
                      (vcpu-step-loop vm evt sig-buf 1))))))
             ((fx= reason 2)
-             (let ((data (c-check-io vm)))
-               (if (= data 0)
-                 1
-                 (progn
-                   (ffi-write-u64 evt 0 (ffi-read-u16 run 34))
-                   (ffi-write-u64 evt 8 (ffi-read-u8 run 32))
-                   (ffi-write-u64 evt 16 (ffi-read-u8 run 33))
-                   (ffi-write-u64 evt 24 (ffi-read-u32 run 36))
-                   (ffi-write-u64 evt 32 data)
-                   (ffi-write-u64 evt 40 mmio-seen)
-                   0))))
+             (let ((rc (c-io-event run (ffi-read-u64 vm 32) run (ffi-read-i32 vm 76) (ffi-read-u8 vm 80)
+                                   evt 48 mmio-seen)))
+               (cond
+                 ((= rc 0) 0)
+                 ((= rc -1)
+                  (print-err (cat "kvm_boot: unmodeled port I/O " (port-hex (ffi-read-u16 run 34))
+                                  " (dir=" (str (ffi-read-u8 run 32)) " size=" (str (ffi-read-u8 run 33))
+                                  " count=" (str (ffi-read-u32 run 36)) ")")) 1)
+                 (t (print-err "kvm_boot: KVM_EXIT_IO data out of kvm_run bounds") 1))))
             ((fx= reason 5) 2)
             ((fx= reason 8) 3)
             ((fx= reason 17) (ffi-write-u64 evt 0 (ffi-read-u32 run 32)) 4)
