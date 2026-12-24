@@ -331,6 +331,23 @@
                    (and (fx= (fxshr info 2) 0)
                         (or (fx= (fxand info 3) 0) (and (fx>= cp 44032) (fx<= cp 55203)) (fx> (nd/nfd-fast cp) 0)))))))))
 
+  ;; Inline 0..8B gap flush macro for nfd-scan/nfc-scan (compact cond avoids rt_fbip_strbuf_push_slice with zero reg spills).
+  (defmacro norm-flush-gap (out s n end copied cap-shift)
+    `(if (fx= ,copied 0)
+       (strbuf-push-slice! (strbuf-new (fx+ ,n (fxshr ,n ,cap-shift))) ,s 0 ,end)
+       (let ((gap# (fx- ,end ,copied)))
+         (cond
+           ((fx= gap# 0) ,out)
+           ((fx= gap# 1) (strbuf-push-byte! ,out (byte ,s ,copied)))
+           ((fx= gap# 2) (strbuf-push-u16! ,out (bytes-u16-at ,s ,copied)))
+           ((fx= gap# 3) (strbuf-push-byte! (strbuf-push-u16! ,out (bytes-u16-at ,s ,copied)) (byte ,s (fx+ ,copied 2))))
+           ((fx= gap# 4) (strbuf-push-u32! ,out (bytes-u32-at ,s ,copied)))
+           ((fx= gap# 5) (strbuf-push-byte! (strbuf-push-u32! ,out (bytes-u32-at ,s ,copied)) (byte ,s (fx+ ,copied 4))))
+           ((fx= gap# 6) (strbuf-push-u16! (strbuf-push-u32! ,out (bytes-u32-at ,s ,copied)) (bytes-u16-at ,s (fx+ ,copied 4))))
+           ((fx= gap# 7) (strbuf-push-u56! ,out (bytes-u56-at ,s ,copied)))
+           ((fx= gap# 8) (strbuf-push-u64! ,out (bytes-u64-at ,s ,copied)))
+           (t (strbuf-push-slice! ,out ,s ,copied ,end))))))
+
   ;; Dedicated NFD scan loop tracking output length olen in a register (self-tail-recursive for O(1) Wasm32 stack;
   ;; copied < 0 selects the tight Hangul syllable run mode; hot !strbuf pushes/gap flushes stay inline because AIR-H
   ;; does not inline unique-typed callees).
@@ -420,17 +437,7 @@
                               (nlen (fx+ (fx+ olen (fx- j copied)) sz)))
                          (if (fx> nlen (u/max-bytes))
                            (res/Err (u/limit-error))
-                           (let* (((o1 !strbuf)
-                                   (if (fx= copied 0)
-                                     (strbuf-push-slice! (strbuf-new (fx+ n (fxshr n 2))) s 0 j)
-                                     (let ((gap (fx- j copied)))
-                                       (cond
-                                         ((fx= gap 0) out)
-                                         ((fx= gap 1) (strbuf-push-byte! out (byte s copied)))
-                                         ((fx= gap 2) (strbuf-push-u16! out (bytes-u16-at s copied)))
-                                         ((fx= gap 3) (strbuf-push-byte! (strbuf-push-u16! out (bytes-u16-at s copied)) (byte s (fx+ copied 2))))
-                                         ((fx= gap 4) (strbuf-push-u32! out (bytes-u32-at s copied)))
-                                         (t (strbuf-push-slice! out s copied j))))))
+                           (let* (((o1 !strbuf) (norm-flush-gap out s n j copied 2))
                                   (n8 (nd/nfd-utf8)))
                              (nfd-scan s n k k k nlen
                                (cond
@@ -736,17 +743,7 @@
                 (let* ((sz (fxand a3 3)) (nlen (fx+ (fx+ olen (fx- a1 copied)) sz)))
                   (if (fx> nlen (u/max-bytes))
                     (res/Err (u/limit-error))
-                    (let (((o1 !strbuf)
-                           (if (fx= copied 0)
-                             (strbuf-push-slice! (strbuf-new (fx+ n (fxshr n 6))) s 0 a1)
-                             (let ((gap (fx- a1 copied)))
-                               (cond
-                                 ((fx= gap 0) out)
-                                 ((fx= gap 1) (strbuf-push-byte! out (byte s copied)))
-                                 ((fx= gap 2) (strbuf-push-u16! out (bytes-u16-at s copied)))
-                                 ((fx= gap 3) (strbuf-push-byte! (strbuf-push-u16! out (bytes-u16-at s copied)) (byte s (fx+ copied 2))))
-                                 ((fx= gap 4) (strbuf-push-u32! out (bytes-u32-at s copied)))
-                                 (t (strbuf-push-slice! out s copied a1)))))))
+                    (let (((o1 !strbuf) (norm-flush-gap out s n a1 copied 6)))
                       (nfc-scan s n a2 a2 a2 nlen
                         (if (fx= sz 2)
                           (strbuf-push-u16! o1 (fxshr a3 2))
