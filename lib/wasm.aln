@@ -550,11 +550,9 @@
       (cond
         ((fx> n (wasmconfig-max-bytes cfg)) (r/Err "wasm: malformed: module larger than max-bytes"))
         ((fx< n 4) (r/Err "wasm: malformed: unexpected end (magic header)"))
-        ((not (and (fx= (byte bytes 0) 0) (fx= (byte bytes 1) 97) (fx= (byte bytes 2) 115) (fx= (byte bytes 3) 109)))
-         (r/Err "wasm: malformed: magic header not detected"))
+        ((not (fx= (bytes-u32-at bytes 0) 1836278016)) (r/Err "wasm: malformed: magic header not detected"))
         ((fx< n 8) (r/Err "wasm: malformed: unexpected end (binary version)"))
-        ((not (and (fx= (byte bytes 4) 1) (fx= (byte bytes 5) 0) (fx= (byte bytes 6) 0) (fx= (byte bytes 7) 0)))
-         (r/Err "wasm: malformed: unknown binary version"))
+        ((not (fx= (bytes-u32-at bytes 4) 1)) (r/Err "wasm: malformed: unknown binary version"))
         (t (dm-finish bytes cfg
              (dec-loop bytes cfg 8 n (make-dm "" 0 nil nil nil 0 nil nil nil nil nil -1 nil -1 nil 0 nil nil 0)))))))
 
@@ -772,77 +770,59 @@
 
   ;; Validates every module-level constraint outside function bodies (short-circuits cleanly, 0-map fast path for <=1 export).
   (def- check-module ((m WasmModule)) -> str
-    (let* ((e (check-types m 0)) (e (if (fx> (len e) 0) e (check-imports m 0)))
+    (let* ((e (if (wasmconfig-mvp (wasmmodule-cfg m)) (check-types m 0) ""))
+           (e (if (or (fx> (len e) 0) (fx= (len (wasmmodule-imports m)) 0)) e (check-imports m 0)))
            (e (if (fx> (len e) 0) e (check-funcs m 0))) (e (if (fx> (len e) 0) e (check-tabmem m)))
-           (e (if (fx> (len e) 0) e (check-tags m 0)))
-           (e (if (fx> (len e) 0) e (check-globals m 0 (nglobal-imports m 0 0))))
+           (e (if (or (fx> (len e) 0) (fx= (len (wasmmodule-tags m)) 0)) e (check-tags m 0)))
+           (e (if (or (fx> (len e) 0) (fx= (len (wasmmodule-globals m)) 0)) e (check-globals m 0 (nglobal-imports m 0 0))))
            (es (wasmmodule-exports m))
            (e (cond ((fx> (len e) 0) e) ((fx= (len es) 0) "")
                     ((fx= (len es) 1) (check-export-one m (at es 0))) (t (check-exports m 0 (map)))))
-           (e (if (fx> (len e) 0) e (check-start m))) (e (if (fx> (len e) 0) e (check-elems m 0))))
-      (if (fx> (len e) 0) e (check-datas m 0))))
+           (e (if (fx> (len e) 0) e (check-start m)))
+           (e (if (or (fx> (len e) 0) (fx= (len (wasmmodule-elems m)) 0)) e (check-elems m 0))))
+      (if (or (fx> (len e) 0) (fx= (len (wasmmodule-datas m)) 0)) e (check-datas m 0))))
 
   ;; Value types of every global.
   (def- global-vts ((gs (vec WGlobal)) (i i64) (acc (list i64))) -> (list i64)
     (if (fx>= i (len gs)) (reverse acc) (global-vts gs (fx+ i 1) (cons (wglobal-vt (at gs i)) acc))))
-
   ;; Mutability flags (1 mutable) of every global.
   (def- global-muts ((gs (vec WGlobal)) (i i64) (acc (list i64))) -> (list i64)
     (if (fx>= i (len gs)) (reverse acc) (global-muts gs (fx+ i 1) (cons (if (wglobal-mut (at gs i)) 1 0) acc))))
-
   ;; Parameter lists of every function type.
   (def- types-params ((ts (vec FType)) (i i64) (acc (list (list i64)))) -> (vec (list i64))
     (if (fx>= i (len ts)) (apply vec (reverse acc)) (types-params ts (fx+ i 1) (cons (ftype-params (at ts i)) acc))))
-
   ;; Result lists of every function type.
   (def- types-results ((ts (vec FType)) (i i64) (acc (list (list i64)))) -> (vec (list i64))
     (if (fx>= i (len ts)) (apply vec (reverse acc)) (types-results ts (fx+ i 1) (cons (ftype-results (at ts i)) acc))))
-
   ;; Start or end offsets of every code body.
   (def- code-bounds ((cs (vec WCode)) (end? bool) (i i64) (acc (list i64))) -> i64-vec
-    (if (fx>= i (len cs))
-      (i64-vec-from-list (reverse acc))
+    (if (fx>= i (len cs)) (i64-vec-from-list (reverse acc))
       (code-bounds cs end? (fx+ i 1) (cons (if end? (wcode-end (at cs i)) (wcode-start (at cs i))) acc))))
-
   ;; Validates and compiles all function bodies into one code vector with region and handler tables.
   (def- compile-module ((m WasmModule)) -> (r/Result WComp str)
-    (let* ((cfg (wasmmodule-cfg m))
-           (ts (wasmmodule-types m))
-           (gs (wasmmodule-globals m))
-           (cs (wasmmodule-codes m)))
+    (let* ((cfg (wasmmodule-cfg m)) (ts (wasmmodule-types m)) (gs (wasmmodule-globals m)) (cs (wasmmodule-codes m)))
       (bind ((err str) (vs (vec i64-vec)) (ngslots i64) (hid i64) (hmap (map i64 i64)) (needs-fp bool))
             (compile-module-raw (wasmmodule-bytes m) (wasmconfig-mvp cfg) (wasmconfig-max-locals cfg)
               (wasmconfig-max-br-table cfg) (types-params ts 0 nil) (types-results ts 0 nil) (wasmmodule-canon m)
               (wasmmodule-ftypes m) (wasmmodule-nfimp m) (global-vts gs 0 nil) (global-muts gs 0 nil)
               (wasmmodule-tags m) (len (wasmmodule-mems m)) (len (wasmmodule-tables m)) (len (wasmmodule-datas m))
               (wasmmodule-datacount m) (code-bounds cs nil 0 nil) (code-bounds cs t 0 nil))
-        (if (fx> (len err) 0)
-          (r/Err err)
+        (if (fx> (len err) 0) (r/Err err)
           (r/Ok (make-wcomp (pack-i32-vec (at vs 0)) (at vs 1) (pack-frames32 (at vs 1)) (at vs 2) (at vs 3) (at vs 4) (at vs 5) (at vs 6) (at vs 7)
                   (at vs 8) (at vs 9) (at vs 10) (at vs 11) (at vs 12) (at vs 13) (at vs 14) (at vs 15)
-                  ngslots (at vs 16) hid (at vs 17) (at vs 18) (at vs 19)
-                  hmap needs-fp))))))
-
+                  ngslots (at vs 16) hid (at vs 17) (at vs 18) (at vs 19) hmap needs-fp))))))
   ;; Validates a decoded module and compiles its functions (a module already validated is returned as is).
   (def wasm-validate ((m WasmModule)) -> (r/Result WasmModule str)
     (if (null (wasmmodule-comp m))
       (let ((e (check-module m)))
-        (if (fx> (len e) 0)
-          (r/Err e)
-          (match (compile-module m)
-            ((r/Ok c) (r/Ok (wasmmodule-with-comp m c)))
-            ((r/Err e2) (r/Err e2)))))
+        (if (fx> (len e) 0) (r/Err e)
+          (match (compile-module m) ((r/Ok c) (r/Ok (wasmmodule-with-comp m c))) ((r/Err e2) (r/Err e2)))))
       (r/Ok m)))
-
   ;; Decodes and validates a binary module with the default limits.
-  (def wasm-compile ((bytes str)) -> (r/Result WasmModule str)
-    (wasm-compile-with (wasm-default-config) bytes))
-
+  (def wasm-compile ((bytes str)) -> (r/Result WasmModule str) (wasm-compile-with (wasm-default-config) bytes))
   ;; Decodes and validates a binary module with cfg.
   (def wasm-compile-with ((cfg WasmConfig) (bytes str)) -> (r/Result WasmModule str)
-    (match (wasm-decode-with cfg bytes)
-      ((r/Ok m) (wasm-validate m))
-      ((r/Err e) (r/Err e))))
+    (match (wasm-decode-with cfg bytes) ((r/Ok m) (wasm-validate m)) ((r/Err e) (r/Err e))))
 
   ;; ---------------------------------------------------------------------------
   ;; Interpreter (st: globals, data-dropped flags, then frames of locals, return pc, caller fp and operands;
@@ -1707,7 +1687,8 @@
         (cond
           ((null c) (r/Err "wasm: internal: module not compiled"))
           ((fx> (len herr) 0) (r/Err herr))
-          ((tables-too-big m 0 0 (wasmconfig-max-table cfg)) (r/Err "wasm: table size exceeds max-table"))
+          ((and (fx> (len (wasmmodule-tables m)) 0) (tables-too-big m 0 0 (wasmconfig-max-table cfg)))
+           (r/Err "wasm: table size exceeds max-table"))
           ((and (fx> nmem 0) (fx> (wlimits-min (at (wasmmodule-mems m) 0)) (wasmconfig-max-pages cfg)))
            (r/Err "wasm: memory size exceeds max-pages"))
           ((and (fx> nmem 0) (fx> (wlimits-min (at (wasmmodule-mems m) 0)) 8191))
@@ -1731,15 +1712,18 @@
                   (maxd (cond ((fx< maxd0 0) 0) ((fx> maxd0 2147483647) 2147483647) (t maxd0)))
                   (msz (if (fx> nmem 0) (fxshl pages 16) -1)))
              (cond
-               ((not (elems-fit m c gvt vals 0)) (r/Err "wasm: trap: out of bounds table access"))
-               ((not (datas-fit m c gvt vals (if (fx< msz 0) 0 msz) 0)) (r/Err "wasm: trap: out of bounds memory access"))
+               ((and (fx> (len (wasmmodule-elems m)) 0) (not (elems-fit m c gvt vals 0)))
+                (r/Err "wasm: trap: out of bounds table access"))
+               ((and (fx> ndat 0) (not (datas-fit m c gvt vals (if (fx< msz 0) 0 msz) 0)))
+                (r/Err "wasm: trap: out of bounds memory access"))
                (t
                 (bind ((tabs (vec i64-vec)) (terr str))
                       (if (fx= (len (wasmmodule-tables m)) 0) (values (vec) "") (init-tables m c gvt vals))
                   (if (fx> (len terr) 0)
                     (r/Err terr)
-                    (let* (((mem0 !i32-vec) (i32-vec-make (fxshl pages 14) 0))
-                           (mem (if (fx= ndat 0) mem0 (init-datas m c gvt vals mem0 msz 0)))
+                    (let* ((mem (if (and (fx= pages 0) (fx= ndat 0) (fx= (len gstate) 0)) gstate
+                                  (let (((mem0 !i32-vec) (i32-vec-make (fxshl pages 14) 0)))
+                                    (if (fx= ndat 0) mem0 (init-datas m c gvt vals mem0 msz 0)))))
                            (es (wasmmodule-exports m))
                            (emap (if (fx<= (len es) 1) (map) (build-export-map es 0 (map))))
                            (one-f (and (fx= (len es) 1) (fx= (wexport-kind (at es 0)) 0)))
@@ -1752,7 +1736,7 @@
                                              (fx= (car ps0) 127) (pairp rs0) (null (cdr rs0)) (fx= (car rs0) 127))
                                       (detect-leaf1-i32 (wcomp-code c) (cref fs32 fi0)) -1)) -1))
                            (px (make-px m c (wcomp-code c) (wcomp-frames32 c) (build-tab0-raw tabs (wcomp-frames c) (wcomp-fcanon c))
-                                 (apply vec hl) tabs maxp maxd maxs (f64-vec-make 0 0.0) ndat ng emap (wasmconfig-fuel cfg) e0n e0l))
+                                 (if (null hl) (vec) (apply vec hl)) tabs maxp maxd maxs (f64-vec-make 0 0.0) ndat ng emap (wasmconfig-fuel cfg) e0n e0l))
                            (inst (make-wasminstance px gstate mem msz)))
                       (if (fx< (wasmmodule-start m) 0)
                         (r/Ok inst)
@@ -1820,8 +1804,21 @@
            (r/Ok (make-wasmoutcome (if (and (pairp rs) (null (cdr rs)) (fx= (car rs) 127))
                                      (list (WI32 (s32 (sref st2 pc2)))) (read-results st2 pc2 rs nil)) inst fl2))))
         ((fx= sk 1) (r/Err (trap-code-msg ec2 0)))
-        (t (invoke-finish inst px gs 0 ft
-             (run st2 px (px-code px) -1 0 0 (clone-i32-vec (wasminstance-mem inst)) (wasminstance-msz inst) fl2 0))))))
+        (t
+         (let* ((code (px-code px)) (imem (wasminstance-mem inst)) (msz (wasminstance-msz inst)))
+           (if (and (fx>= pc2 0) (fx= (cref code pc2) 226))
+             (let ((sp2 (sref-s st2 (fx+ mt 2))) (fp2 (sref-s st2 (fx+ mt 3))) (dl2 (sref-s st2 (fx+ mt 6))))
+               (bind ((stpf i64) (i0 i64) (li i64) (w0 i64)) (mem-store-plan code st2 msz pc2 fp2 fl2)
+                 (let ((stps (fxand stpf 1073741823)))
+                   (if (fx> stps 0)
+                     (let* ((i1 (fx+ i0 stps))
+                            ((mem1 !i32-vec) (run-mem-store-loop! (clone-i32-skip imem (fx+ w0 i0) (fx+ w0 i1)) code pc2 w0 i0 i1)))
+                       (invoke-finish inst px gs 0 ft
+                         (run (sput-s st2 (fx+ fp2 li) (fxshr (fxshl i1 29) 29)) px code
+                              (if (fx>= stpf 1073741824) (fx+ pc2 30) pc2) sp2 fp2 mem1 msz
+                              (fx- fl2 (fx* stps 18)) (fx- (px-maxdepth px) dl2))))
+                     (invoke-finish inst px gs 0 ft (run st2 px code -1 0 0 (clone-i32-vec imem) msz fl2 0))))))
+             (invoke-finish inst px gs 0 ft (run st2 px code -1 0 0 (clone-i32-vec imem) msz fl2 0))))))))
 
   ;; Runs defined function f of inst on a fresh value stack of at least need slots (lazily clones memory only on write).
   (def- invoke-defined ((inst WasmInstance) (f i64) (ft FType) (args (list WasmVal)) (fuel i64) (need i64)) -> (r/Result WasmOutcome str)
@@ -1852,11 +1849,14 @@
       (r/Err (runout-msg out))))
 
   ;; Invokes exported function name with args under an explicit fuel budget (cached single-export leaf + lazy-mem fast path).
+  ;; Pointer-interns equal immutable export name into returned WasmInstance so repeated wasm-invoke hits O(1) eq fast path.
   (def wasm-invoke-fuel ((inst WasmInstance) (name str) (args (list WasmVal)) (fuel i64)) -> (r/Result WasmOutcome str)
     (let* ((px (wasminstance-px inst)) (leaf (px-exp0-leaf px)) (e0n (px-exp0-name px)))
       (if (and (fx>= leaf 0) (fx>= fuel 4) (or (eq e0n name) (equal e0n name)) (pairp args) (null (cdr args)))
         (match (car args)
-          ((WI32 a0) (r/Ok (make-wasmoutcome (list (WI32 (eval-leaf1-i32 leaf a0))) inst (fx- fuel 4))))
+          ((WI32 a0)
+           (let ((inst1 (if (eq e0n name) inst (wasminstance-with-px inst (px-with-exp0-name px name)))))
+             (r/Ok (make-wasmoutcome (list (WI32 (eval-leaf1-i32 leaf a0))) inst1 (fx- fuel 4)))))
           (_ (r/Err "wasm: argument type mismatch")))
         (let* ((es (wasmmodule-exports (px-m px)))
                (f (if (and (fx= (len es) 1) (fx= (wexport-kind (at es 0)) 0) (or (eq e0n name) (equal e0n name)))
@@ -1882,16 +1882,16 @@
                   (_ (r/Err "wasm: argument type mismatch")))
                 (invoke-func inst f args fuel))))))))
 
-  ;; Invokes exported function name with args and the module's configured fuel (direct inline single-export leaf fast path).
+  ;; Invokes exported function name with args and the module's configured fuel (100% call-free inlinable eq leaf fast path).
   (def wasm-invoke ((inst WasmInstance) (name str) (args (list WasmVal))) -> (r/Result WasmOutcome str)
-    (let* ((px (wasminstance-px inst)) (leaf (px-exp0-leaf px)) (fuel (px-fuel px)) (e0n (px-exp0-name px)))
-      (if (and (fx>= leaf 0) (fx>= fuel 4) (or (eq e0n name) (equal e0n name)) (pairp args) (null (cdr args)))
+    (let* ((px (wasminstance-px inst)) (leaf (px-exp0-leaf px)) (fuel (px-fuel px)))
+      (if (and (fx>= leaf 0) (fx>= fuel 4) (eq (px-exp0-name px) name) (pairp args) (null (cdr args)))
         (match (car args)
           ((WI32 a0)
-           (let* ((a (fxand a0 4294967295)) (b (if (fx>= leaf 1099511627776) a (fxand leaf 4294967295)))
-                  (alu (fxand (fxshr leaf 32) 255)))
+           (let* ((alu (fxand (fxshr leaf 32) 255))
+                  (b (if (fx>= leaf 1099511627776) a0 (fxand leaf 4294967295))))
              (if (and (fx>= alu 106) (fx<= alu 108))
-               (let ((r (case alu (108 (fx* a b)) (106 (fx+ a b)) (else (fx- a b)))))
+               (let ((r (case alu (108 (fx* a0 b)) (106 (fx+ a0 b)) (else (fx- a0 b)))))
                  (r/Ok (make-wasmoutcome (list (WI32 (fxshr (fxshl r 29) 29))) inst (fx- fuel 4))))
                (r/Ok (make-wasmoutcome (list (WI32 (eval-leaf1-i32 leaf a0))) inst (fx- fuel 4))))))
           (_ (r/Err "wasm: argument type mismatch")))
