@@ -214,9 +214,24 @@
         (t
          (xa-air-v-check-op-list (cdr ops) blocks blkidx valtbl data-map fn-name blk-name src allow-handler-omit-p errs))))))
 
+;; Loop worker for `xa-air-v-tok-in-p`: scans `tbl` for `|`-delimited `x` starting at `pos` with zero allocation.
+(def- xa-air-v-tok-in-go ((x str) (xl i64) (tbl str) (tl i64) (pos i64)) -> bool
+  (let ((p (string-find tbl x pos)))
+    (cond
+      ((or (fx< p 1) (fx>= (fx+ p xl) tl)) nil)
+      ((and (fx= (byte tbl (fx- p 1)) 124) (fx= (byte tbl (fx+ p xl)) 124))
+       (fx< (string-find x "|" 0) 0))
+      (t (let ((nxt (string-find tbl "|" (fx+ p 1))))
+           (if (or (fx< nxt 0) (fx>= (fx+ nxt 1) tl)) nil (xa-air-v-tok-in-go x xl tbl tl (fx+ nxt 1))))))))
+
 ;; Return `t` when `x` (containing no `|`) appears as a `|`-delimited token inside `tbl` (`"|a|b|"`).
 (def xa-air-v-tok-in-p (x tbl)
-  (and (stringp x) (fx< (string-find x "|" 0) 0) (fx>= (string-find tbl (cat "|" x "|") 0) 0)))
+  (if (not (stringp x))
+    nil
+    (let ((xl (len x)) (tl (len tbl)))
+      (if (fx= xl 0)
+        (fx>= (string-find tbl "||" 0) 0)
+        (xa-air-v-tok-in-go x xl tbl tl 1)))))
 
 ;; Lists AIR opcodes that allocate or tag fresh storage eligible to introduce a unique fact.
 ;; Includes lowered `l.tag` of a fresh `l.alloc` (imm-data `l.tag` is rejected separately).
@@ -1716,43 +1731,67 @@
 (def- xa-air-v-extra-typing-op-p (op)
   (xa-air-v-tok-in-p op "|call.clo|h.mv.call|h.clo.new|h.struct.new|h.struct.get|h.case|h.catch.enter|h.catch.exit|h.fuel|h.arena.enter|l.spin-hint|l.cycles|l.cpu.has|"))
 
-;; Dispatch operand, result and call-signature checks, rejecting operations without a typing rule.
+;; Dispatch operand, result and call-signature checks by leading opcode byte, rejecting ops without a typing rule.
 (def- xa-air-v-check-inst-typing (inst valtbl blocks data-map fn-map priv-p allow-raw-sys fn-name blk-name errs)
-  (let ((opstr (str (xa-air-inst-op inst))))
-    (cond
-      ((equal opstr "l.fence")
-       (if (null (xa-air-inst-dsts inst)) errs
-         (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) "l.fence cannot have dsts")))
-      ((xa-air-v-typing-mem-op-p opstr)
-       (xa-air-v-check-inst-typing-mem inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
-      ((xa-air-v-typing-conv-op-p opstr)
-       (xa-air-v-check-inst-typing-conv inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
-      ((xa-air-v-typing-cmp-op-p opstr)
-       (xa-air-v-check-inst-typing-cmp inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
-      ((xa-air-v-typing-h-op-p opstr)
-       (xa-air-v-check-inst-typing-h inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
-      ((xa-air-v-typing-vec-a-op-p opstr)
-       (xa-air-v-check-inst-typing-vec-a inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
-      ((xa-air-v-typing-vec-b-op-p opstr)
-       (xa-air-v-check-inst-typing-vec-b inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
-      ((xa-air-v-typing-misc-op-p opstr)
-       (xa-air-v-check-inst-typing-misc inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
-      ((xa-air-v-typing-w13-op-p opstr) (xa-air-v-check-inst-typing-w13 inst valtbl fn-name blk-name errs))
-      ((or (equal opstr "l.tc.load") (equal opstr "l.tc.store"))
-       (xa-air-v-check-tc-op opstr (xa-air-inst-args inst) (xa-air-inst-dsts inst) valtbl priv-p
-         fn-name blk-name (xa-air-inst-src inst) errs))
-      ((xa-air-v-extra-typing-op-p opstr)
-       (if (and (xa-air-v-extra-typing-p opstr (xa-air-inst-args inst) (xa-air-inst-dsts inst) valtbl data-map fn-map)
-                (or (not (equal opstr "call.clo"))
-                    (not (xa-air-v-has-attr-p (xa-air-inst-attrs inst) "raw-direct"))
-                    (and priv-p (fx<= (xa-list-len (cdr (xa-air-inst-args inst))) 6) (fx<= (xa-list-len (xa-air-inst-dsts inst)) 1))))
-         (if (xa-air-v-any-call-op-p opstr)
-           (xa-air-v-check-inst-typing-sys inst valtbl blocks data-map fn-map allow-raw-sys fn-name blk-name errs)
-           errs)
-         (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) (cat "Invalid operands or destinations for " opstr))))
-      ((xa-air-v-typing-sys-op-p opstr)
-       (xa-air-v-check-inst-typing-sys inst valtbl blocks data-map fn-map allow-raw-sys fn-name blk-name errs))
-      (t (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) (cat "No typing rule for AIR opcode " opstr))))))
+  (let* ((op0 (xa-air-inst-op inst))
+         (opstr (if (stringp op0) op0 (str op0)))
+         (c0 (if (fx> (len opstr) 0) (byte opstr 0) 0)))
+    (case c0
+      (108
+       (cond
+         ((xa-air-v-typing-mem-op-p opstr)
+          (xa-air-v-check-inst-typing-mem inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
+         ((xa-air-v-typing-conv-op-p opstr)
+          (xa-air-v-check-inst-typing-conv inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
+         ((xa-air-v-typing-cmp-op-p opstr)
+          (xa-air-v-check-inst-typing-cmp inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
+         ((xa-air-v-typing-misc-op-p opstr)
+          (xa-air-v-check-inst-typing-misc inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
+         ((or (equal opstr "l.tc.load") (equal opstr "l.tc.store"))
+          (xa-air-v-check-tc-op opstr (xa-air-inst-args inst) (xa-air-inst-dsts inst) valtbl priv-p
+            fn-name blk-name (xa-air-inst-src inst) errs))
+         ((equal opstr "l.fence")
+          (if (null (xa-air-inst-dsts inst)) errs
+            (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) "l.fence cannot have dsts")))
+         ((xa-air-v-typing-w13-op-p opstr) (xa-air-v-check-inst-typing-w13 inst valtbl fn-name blk-name errs))
+         ((xa-air-v-extra-typing-op-p opstr)
+          (if (xa-air-v-extra-typing-p opstr (xa-air-inst-args inst) (xa-air-inst-dsts inst) valtbl data-map fn-map)
+            errs
+            (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) (cat "Invalid operands or destinations for " opstr))))
+         ((xa-air-v-typing-sys-op-p opstr)
+          (xa-air-v-check-inst-typing-sys inst valtbl blocks data-map fn-map allow-raw-sys fn-name blk-name errs))
+         (t (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) (cat "No typing rule for AIR opcode " opstr)))))
+      (104
+       (cond
+         ((xa-air-v-typing-h-op-p opstr)
+          (xa-air-v-check-inst-typing-h inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
+         ((xa-air-v-extra-typing-op-p opstr)
+          (if (xa-air-v-extra-typing-p opstr (xa-air-inst-args inst) (xa-air-inst-dsts inst) valtbl data-map fn-map)
+            (if (xa-air-v-any-call-op-p opstr)
+              (xa-air-v-check-inst-typing-sys inst valtbl blocks data-map fn-map allow-raw-sys fn-name blk-name errs)
+              errs)
+            (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) (cat "Invalid operands or destinations for " opstr))))
+         (t (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) (cat "No typing rule for AIR opcode " opstr)))))
+      (99
+       (cond
+         ((equal opstr "call.clo")
+          (if (and (xa-air-v-extra-typing-p opstr (xa-air-inst-args inst) (xa-air-inst-dsts inst) valtbl data-map fn-map)
+                   (or (not (xa-air-v-has-attr-p (xa-air-inst-attrs inst) "raw-direct"))
+                       (and priv-p (fx<= (xa-list-len (cdr (xa-air-inst-args inst))) 6) (fx<= (xa-list-len (xa-air-inst-dsts inst)) 1))))
+            (xa-air-v-check-inst-typing-sys inst valtbl blocks data-map fn-map allow-raw-sys fn-name blk-name errs)
+            (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) (cat "Invalid operands or destinations for " opstr))))
+         ((xa-air-v-typing-sys-op-p opstr)
+          (xa-air-v-check-inst-typing-sys inst valtbl blocks data-map fn-map allow-raw-sys fn-name blk-name errs))
+         (t (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) (cat "No typing rule for AIR opcode " opstr)))))
+      (118
+       (cond
+         ((xa-air-v-typing-vec-a-op-p opstr)
+          (xa-air-v-check-inst-typing-vec-a inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
+         ((xa-air-v-typing-vec-b-op-p opstr)
+          (xa-air-v-check-inst-typing-vec-b inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
+         ((xa-air-v-typing-w13-op-p opstr) (xa-air-v-check-inst-typing-w13 inst valtbl fn-name blk-name errs))
+         (t (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) (cat "No typing rule for AIR opcode " opstr)))))
+      (else (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) (cat "No typing rule for AIR opcode " opstr))))))
 
 ;;; ============================================================================
 ;;; Section 3c: Structural & Block-by-Block Verification

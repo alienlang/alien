@@ -1184,13 +1184,17 @@
 ;; call, or closure call after all arguments are evaluated.
 (def xa-air-l-finish-args (tag data vnames env kstk st)
   (cond
-    ((or (eq tag 'values) (eq tag 'prim-h) (eq tag 'prim-pair2) (eq tag 'prim-null) (eq tag 'prim-is) (eq tag 'val-cmp)) (xa-air-l-finish-args-simple tag data vnames kstk st))
-    ((or (eq tag 'prim-add) (eq tag 'prim-sub) (eq tag 'prim-mul) (eq tag 'prim-div) (eq tag 'prim-fxsub)) (xa-air-l-finish-args-arith tag data vnames kstk st))
-    ((or (eq tag 'prim-list) (eq tag 'prim-cat) (eq tag 'prim-map)) (xa-air-l-finish-args-coll tag data vnames kstk st))
-    ((eq tag 'prim-call-rt) (xa-air-l-finish-args-call-rt data vnames kstk st))
-    ((or (eq tag 'prim-ffi-null-ptr) (eq tag 'prim-ffi-ptr-null-p) (eq tag 'call-ext) (eq tag 'call-ext-ind) (eq tag 'prim-error)) (xa-air-l-finish-args-ffi-ext tag data vnames kstk st))
-    ((or (eq tag 'raw-f64-struct) (eq tag 'raw-i64-struct) (eq tag 'raw-f64-ref) (eq tag 'raw-i64-ref)) (xa-air-l-finish-args-raw tag data vnames kstk st))
     ((eq tag 'call-fn) (xa-air-l-finish-args-call-fn data vnames kstk st))
+    ((or (eq tag 'prim-h) (eq tag 'val-cmp) (eq tag 'prim-null) (eq tag 'prim-is) (eq tag 'prim-pair2) (eq tag 'values))
+     (xa-air-l-finish-args-simple tag data vnames kstk st))
+    ((eq tag 'prim-call-rt) (xa-air-l-finish-args-call-rt data vnames kstk st))
+    ((or (eq tag 'prim-add) (eq tag 'prim-sub) (eq tag 'prim-mul) (eq tag 'prim-div) (eq tag 'prim-fxsub))
+     (xa-air-l-finish-args-arith tag data vnames kstk st))
+    ((or (eq tag 'prim-list) (eq tag 'prim-cat) (eq tag 'prim-map)) (xa-air-l-finish-args-coll tag data vnames kstk st))
+    ((or (eq tag 'prim-ffi-null-ptr) (eq tag 'prim-ffi-ptr-null-p) (eq tag 'call-ext) (eq tag 'call-ext-ind) (eq tag 'prim-error))
+     (xa-air-l-finish-args-ffi-ext tag data vnames kstk st))
+    ((or (eq tag 'raw-f64-struct) (eq tag 'raw-i64-struct) (eq tag 'raw-f64-ref) (eq tag 'raw-i64-ref))
+     (xa-air-l-finish-args-raw tag data vnames kstk st))
     (t (xa-air-l-finish-args-call-clo data vnames kstk st))))
 
 ;; Evaluate call argument expressions left-to-right via the continuation stack and append pre-evaluated

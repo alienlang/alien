@@ -1801,21 +1801,23 @@
 ;; Unifies two generic type terms (`t1` actual against `t2` expected) against `(subst . next-uid)` and returns `(ok . updated-dyn)`;
 ;; an unknown actual fails only against a positively claiming expected type, an unknown expected type only against a negatively claiming actual, and an unknown actual binds the open expected variables to `any`.
 (def xa-gtyp-unify-one (t1 t2 dyn)
-  (let* ((p1 (or (xa-gtyp-ja-p t1) (xa-gtyp-ea-p t1)))
-         (a1 (or (null t1) p1))
-         (a2 (or (null t2) (xa-gtyp-ja-p t2) (xa-gtyp-ea-p t2)))
-         (d2 (if p1 (xa-gtyp-deref-raw t2 (car dyn)) nil)))
-    (cond
-      ((and p1 (xa-gtyp-open-uv-p d2))
-       (cons t (cons (xa-gtyp-bind-ja-safe (nth 1 d2) t1 (car dyn)) (cdr dyn))))
-      ((and a1 (xa-gtyp-eff-cast-bad-p t2 (xa-gtyp-absorb-unk-deep t2 (car dyn)))) (cons nil dyn))
-      (a1 (cons t (cons (xa-gtyp-absorb-unk-deep t2 (car dyn)) (cdr dyn))))
-      ((xa-gtrec-map-boundary-p t1 t2 (car dyn)) (cons t (cons (xa-gtyp-absorb-unk-deep t2 (car dyn)) (cdr dyn))))
-      ((and a2 (xa-gtyp-eff-claim-neg-p t1 (car dyn))) (cons nil dyn))
-      ((or a2 (equal t1 "__err__") (equal t2 "__err__") (and (stringp t1) (equal t1 t2))) (cons t dyn))
-      (t
-       (let ((res (xa-gtyp-unify-loop (list (cons t1 t2)) (car dyn))))
-         (cons (car res) (cons (cdr res) (cdr dyn))))))))
+  (if (and (stringp t1) (stringp t2) (equal t1 t2))
+    (cons t dyn)
+    (let* ((p1 (or (xa-gtyp-ja-p t1) (xa-gtyp-ea-p t1)))
+           (a1 (or (null t1) p1))
+           (a2 (or (null t2) (xa-gtyp-ja-p t2) (xa-gtyp-ea-p t2)))
+           (d2 (if p1 (xa-gtyp-deref-raw t2 (car dyn)) nil)))
+      (cond
+        ((and p1 (xa-gtyp-open-uv-p d2))
+         (cons t (cons (xa-gtyp-bind-ja-safe (nth 1 d2) t1 (car dyn)) (cdr dyn))))
+        ((and a1 (xa-gtyp-eff-cast-bad-p t2 (xa-gtyp-absorb-unk-deep t2 (car dyn)))) (cons nil dyn))
+        (a1 (cons t (cons (xa-gtyp-absorb-unk-deep t2 (car dyn)) (cdr dyn))))
+        ((xa-gtrec-map-boundary-p t1 t2 (car dyn)) (cons t (cons (xa-gtyp-absorb-unk-deep t2 (car dyn)) (cdr dyn))))
+        ((and a2 (xa-gtyp-eff-claim-neg-p t1 (car dyn))) (cons nil dyn))
+        ((or a2 (equal t1 "__err__") (equal t2 "__err__")) (cons t dyn))
+        (t
+         (let ((res (xa-gtyp-unify-loop (list (cons t1 t2)) (car dyn))))
+           (cons (car res) (cons (cdr res) (cdr dyn)))))))))
 
 ;; Directionally checks that actual type `ta` satisfies expected type `tk`: scalar/safe-struct refined rigid parameters
 ;; upcast to `rk`, polymorphic container refinements (`pair`/`vec`/`map`/`pvec`/`future`) unify through an opaque

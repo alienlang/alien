@@ -2586,26 +2586,21 @@
 ;;; ============================================================================
 ;; Fail-closed rejection for `xa-expand-module-private-macros-source`: callers treat any error (a non-zero exit) as
 ;; "fall back to whole-bundle expansion", so every unsupported or unprovable shape raises this one prefixed error.
-(def- xa-mpm-reject (why)
-  (error (cat "NOT_PRIVATE_MODULE: " why)))
+(def- xa-mpm-reject (why) (error (cat "NOT_PRIVATE_MODULE: " why)))
 ;; Split a module body into `(headers . rest)`: `(import ...)` / `(export ...)` clauses and every other form, both in
 ;; source order; a nested `(module ...)` is rejected.
 (def xa-mpm-split-body (body hdrs rest)
   (cond
     ((null body) (cons (reverse hdrs) (reverse rest)))
     ((null (pairp body)) (xa-mpm-reject "module body is not a proper list"))
-    (t
-     (let* ((f (car body))
-            (hn (xa-mpat-hn f)))
-       (cond
-         ((equal hn "module") (xa-mpm-reject "nested (module ...) form"))
-         ((or (equal hn "import") (equal hn "export"))
-          (xa-mpm-split-body (cdr body) (cons f hdrs) rest))
-         (t (xa-mpm-split-body (cdr body) hdrs (cons f rest))))))))
+    (t (let* ((f (car body)) (hn (xa-mpat-hn f)))
+         (cond
+           ((equal hn "module") (xa-mpm-reject "nested (module ...) form"))
+           ((or (equal hn "import") (equal hn "export")) (xa-mpm-split-body (cdr body) (cons f hdrs) rest))
+           (t (xa-mpm-split-body (cdr body) hdrs (cons f rest))))))))
 ;; AVL set of the lowercase names of the top-level `(defmacro name ...)` forms of a module body.
 (def xa-mpm-macro-names (forms acc)
-  (if (null forms)
-    acc
+  (if (null forms) acc
     (let ((f (car forms)))
       (if (and (equal (xa-mpat-hn f) "defmacro") (pairp (cdr f)) (symbolp (nth 1 f)) (not (null (nth 1 f))))
         (xa-mpm-macro-names (cdr forms) (xa-avl-put (string-downcase (str (nth 1 f))) t acc))
@@ -2615,49 +2610,36 @@
   (cond
     ((null syms) t)
     ((null (pairp syms)) (xa-mpm-reject "malformed (export ...) clause"))
-    (t
-     (let ((s (car syms)))
-       (cond
-         ((and (symbolp s) (not (null s)) (equal (str s) "*")) (xa-mpm-reject "(export *) may export a macro"))
-         ((and (symbolp s) (not (null s)) (not (null (xa-avl-get (string-downcase (str s)) mset))))
-          (xa-mpm-reject (cat "exported defmacro " (string-downcase (str s)))))
-         (t (xa-mpm-chk-export-syms (cdr syms) mset)))))))
+    (t (let ((s (car syms)))
+         (cond
+           ((and (symbolp s) (not (null s)) (equal (str s) "*")) (xa-mpm-reject "(export *) may export a macro"))
+           ((and (symbolp s) (not (null s)) (not (null (xa-avl-get (string-downcase (str s)) mset))))
+            (xa-mpm-reject (cat "exported defmacro " (string-downcase (str s)))))
+           (t (xa-mpm-chk-export-syms (cdr syms) mset)))))))
 ;; Validate the header clauses: no export may name a macro and every clause is a proper list naming its target;
 ;; imports are resolved (non-partially) against the supplied macro-free dependency modules.
 (def- xa-mpm-chk-headers (hdrs mset)
-  (if (null hdrs)
-    t
-    (let* ((f (car hdrs))
-           (hn (xa-mpat-hn f)))
+  (if (null hdrs) t
+    (let* ((f (car hdrs)) (hn (xa-mpat-hn f)))
       (cond
         ((null (xa-asm-proper-list-p f)) (xa-mpm-reject (cat "malformed (" (cat hn " ...) clause"))))
-        ((equal hn "export")
-         (let ((_c (xa-mpm-chk-export-syms (cdr f) mset)))
-           (xa-mpm-chk-headers (cdr hdrs) mset)))
+        ((equal hn "export") (let ((_c (xa-mpm-chk-export-syms (cdr f) mset))) (xa-mpm-chk-headers (cdr hdrs) mset)))
         ((null (pairp (cdr f))) (xa-mpm-reject "malformed (import ...) clause"))
         (t (xa-mpm-chk-headers (cdr hdrs) mset))))))
 ;; Exported names of the header `(export ...)` clauses, as an AVL set of lowercase strings.
 (def- xa-mpm-export-set (hdrs acc)
-  (if (null hdrs)
-    acc
+  (if (null hdrs) acc
     (let ((f (car hdrs)))
-      (if (equal (xa-mpat-hn f) "export")
-        (xa-mpm-export-set (cdr hdrs) (xa-mpm-put-syms (cdr f) acc))
-        (xa-mpm-export-set (cdr hdrs) acc)))))
+      (xa-mpm-export-set (cdr hdrs) (if (equal (xa-mpat-hn f) "export") (xa-mpm-put-syms (cdr f) acc) acc)))))
 ;; Add every non-nil symbol of a proper list to an AVL set of lowercase names.
 (def xa-mpm-put-syms (syms acc)
-  (if (null (pairp syms))
-    acc
+  (if (null (pairp syms)) acc
     (xa-mpm-put-syms (cdr syms)
-      (if (and (symbolp (car syms)) (not (null (car syms))))
-        (xa-avl-put (string-downcase (str (car syms))) t acc)
-        acc))))
+      (if (and (symbolp (car syms)) (not (null (car syms)))) (xa-avl-put (string-downcase (str (car syms))) t acc) acc))))
 ;; AVL set of the lowercase names every top-level def form of `forms` defines.
 (def xa-mpm-def-names (forms acc)
-  (if (null forms)
-    acc
-    (let ((nm (xa-umac-any-def-name (car forms))))
-      (xa-mpm-def-names (cdr forms) (if (null nm) acc (xa-avl-put nm t acc))))))
+  (if (null forms) acc
+    (let ((nm (xa-umac-any-def-name (car forms)))) (xa-mpm-def-names (cdr forms) (if (null nm) acc (xa-avl-put nm t acc))))))
 ;; Exported names defined before expansion that are missing afterwards (an exported helper must never be pruned).
 (def- xa-mpm-chk-exports-kept (names before after)
   (cond
@@ -2667,8 +2649,7 @@
     (t (xa-mpm-chk-exports-kept (cdr names) before after))))
 ;; Reject any `(module ...)`, `(import ...)` or `(export ...)` form a macro expansion spliced into the module body.
 (def- xa-mpm-chk-no-decls (forms)
-  (if (null forms)
-    t
+  (if (null forms) t
     (let ((hn (xa-mpat-hn (car forms))))
       (if (or (equal hn "module") (equal hn "import") (equal hn "export"))
         (xa-mpm-reject (cat "macro expansion emitted (" (cat hn " ...)")))
@@ -2703,18 +2684,29 @@
   (let* ((out1 (xa-mod-enforce-privs (xa-mh-strip out0)))
          (_ichk (xa-check-no-internal-ops-opts out1 nil)))
     (xa-umac-prune-dead-helpers out1 hset)))
-;; Collect every lowercased symbol name appearing anywhere in `stk` into an AVL set.
-(def xa-mpm-sym-set-loop (stk acc)
-  (if (null stk)
-    acc
-    (let ((x (car stk))
-          (rem (cdr stk)))
+;; Collect every lowercased symbol name appearing anywhere in `stk` into a map set (in-place `!map` when `acc` is nil).
+(def- xa-mpm-sym-set-lin (stk (acc !map)) -> !map
+  (if (null stk) acc
+    (let ((x (car stk)) (rem (cdr stk)))
       (cond
-        ((symbolp x)
-         (xa-mpm-sym-set-loop rem (xa-avl-put (string-downcase (str x)) t acc)))
-        ((pairp x) (xa-mpm-sym-set-loop (cons (car x) (cons (cdr x) rem)) acc))
-        ((vecp x) (xa-mpm-sym-set-loop (xa-umac-push-vec x 0 (len x) rem) acc))
-        (t (xa-mpm-sym-set-loop rem acc))))))
+        ((symbolp x) (xa-mpm-sym-set-lin rem (put acc (string-downcase (str x)) t)))
+        ((pairp x) (xa-mpm-sym-set-lin (cons (car x) (cons (cdr x) rem)) acc))
+        ((vecp x) (xa-mpm-sym-set-lin (xa-umac-push-vec x 0 (len x) rem) acc))
+        (t (xa-mpm-sym-set-lin rem acc))))))
+
+;; Persistent-map fallback for `xa-mpm-sym-set-loop` when merging into a non-empty caller accumulator `acc`.
+(def- xa-mpm-sym-set-slow (stk acc)
+  (if (null stk) acc
+    (let ((x (car stk)) (rem (cdr stk)))
+      (cond
+        ((symbolp x) (let ((k (string-downcase (str x)))) (xa-mpm-sym-set-slow rem (if (has acc k) acc (put acc k t)))))
+        ((pairp x) (xa-mpm-sym-set-slow (cons (car x) (cons (cdr x) rem)) acc))
+        ((vecp x) (xa-mpm-sym-set-slow (xa-umac-push-vec x 0 (len x) rem) acc))
+        (t (xa-mpm-sym-set-slow rem acc))))))
+
+;; Collect every lowercased symbol name appearing anywhere in `stk` into a map set (linear `!map` when `acc` is nil).
+(def xa-mpm-sym-set-loop (stk acc)
+  (if (null acc) (xa-mpm-sym-set-lin stk (map)) (xa-mpm-sym-set-slow stk acc)))
 ;; Verify every symbol in a Wave >= 1 form list already appeared in `allowed`, is a gensym, is module-qualified, or
 ;; names an unshadowable syntax keyword; reject dynamically synthesized unqualified symbols before Wave >= 1 runs.
 (def xa-mpm-chk-wave-syms-loop (stk allowed)
@@ -2769,30 +2761,6 @@
   (if (and (< i n) (>= (char-code-at s i) 48) (<= (char-code-at s i) 57))
     (xa-mpm-digits-end s (+ i 1) n)
     i))
-;; Flatten an S-expression into canonical tokens (reversed), renumbering gensym ids by first occurrence so two
-;; expansions that differ only in gensym numbering compare equal; `nid` counts the ids seen so far. Plain symbols
-;; keep their exact case (tag "s") and renumbered gensyms use their own tag "g" so they never alias a literal name.
-(def xa-mpm-canon-loop (stk acc idmap nid)
-  (if (null stk)
-    acc
-    (let ((x (car stk))
-          (rem (cdr stk)))
-      (cond
-        ((null x) (xa-mpm-canon-loop rem (cons (cons "n" nil) acc) idmap nid))
-        ((symbolp x)
-         (let* ((s (str x))
-                (sp (xa-mpm-mg-span (string-downcase s))))
-           (if (null sp)
-             (xa-mpm-canon-loop rem (cons (cons "s" s) acc) idmap nid)
-             (let* ((id (sub s (+ (car sp) 5) (cdr sp)))
-                    (hit (xa-avl-get id idmap))
-                    (k (if (null hit) nid (cdr hit)))
-                    (cs (cat (sub s 0 (car sp)) (cat "__mg_c" (cat (str k) (sub s (cdr sp) (len s)))))))
-               (xa-mpm-canon-loop rem (cons (cons "g" cs) acc)
-                 (if (null hit) (xa-avl-put id k idmap) idmap) (if (null hit) (+ nid 1) nid))))))
-        ((pairp x) (xa-mpm-canon-loop (cons (car x) (cons (cdr x) rem)) (cons (cons "p" nil) acc) idmap nid))
-        ((vecp x) (xa-mpm-canon-loop (xa-umac-push-vec x 0 (len x) rem) (cons (cons "v" (len x)) acc) idmap nid))
-        (t (xa-mpm-canon-loop rem (cons (cons "a" x) acc) idmap nid))))))
 ;; Compare two canonical token lists element by element (tag and payload `equal`).
 (def xa-mpm-tokens-eq (as bs)
   (cond
@@ -2801,40 +2769,65 @@
     ((and (equal (car (car as)) (car (car bs))) (equal (cdr (car as)) (cdr (car bs))))
      (xa-mpm-tokens-eq (cdr as) (cdr bs)))
     (t nil)))
+;; Lockstep alpha-equivalence over `sa`/`sb` without materializing canonical token lists (`ma`/`mb` linear `!map`s).
+(def- xa-mpm-aeq-loop (sa sb (ma !map) (mb !map) (nid i64)) -> bool
+  (cond
+    ((null sa) (null sb))
+    ((null sb) nil)
+    (t
+     (let ((x (car sa)) (y (car sb)) (ra (cdr sa)) (rb (cdr sb)))
+       (cond
+         ((null x) (if (null y) (xa-mpm-aeq-loop ra rb ma mb nid) nil))
+         ((null y) nil)
+         ((pairp x) (if (pairp y) (xa-mpm-aeq-loop (cons (car x) (cons (cdr x) ra)) (cons (car y) (cons (cdr y) rb)) ma mb nid) nil))
+         ((vecp x)
+          (if (and (vecp y) (fx= (len x) (len y)))
+            (xa-mpm-aeq-loop (xa-umac-push-vec x 0 (len x) ra) (xa-umac-push-vec y 0 (len y) rb) ma mb nid) nil))
+         ((symbolp x)
+          (if (not (symbolp y)) nil
+            (let* ((sx (str x)) (sy (str y)))
+              (if (and (fx< (string-find sx "__" 0) 0) (fx< (string-find sy "__" 0) 0))
+                (if (or (eq x y) (equal sx sy)) (xa-mpm-aeq-loop ra rb ma mb nid) nil)
+                (let ((spx (xa-mpm-mg-span (string-downcase sx))) (spy (xa-mpm-mg-span (string-downcase sy))))
+                  (cond
+                    ((and (null spx) (null spy)) (if (equal sx sy) (xa-mpm-aeq-loop ra rb ma mb nid) nil))
+                    ((or (null spx) (null spy)) nil)
+                    ((and (equal (sub sx 0 (car spx)) (sub sy 0 (car spy)))
+                          (equal (sub sx (cdr spx) (len sx)) (sub sy (cdr spy) (len sy))))
+                     (let* ((ix (sub sx (fx+ (car spx) 5) (cdr spx))) (iy (sub sy (fx+ (car spy) 5) (cdr spy)))
+                            (kx (get ma ix)) (ky (get mb iy)))
+                       (cond
+                         ((and (null kx) (null ky)) (xa-mpm-aeq-loop ra rb (put ma ix nid) (put mb iy nid) (fx+ nid 1)))
+                         ((equal kx ky) (xa-mpm-aeq-loop ra rb ma mb nid))
+                         (t nil))))
+                    (t nil)))))))
+         ((or (pairp y) (vecp y) (symbolp y)) nil)
+         ((equal x y) (xa-mpm-aeq-loop ra rb ma mb nid))
+         (t nil))))))
 ;; True when two form lists are identical up to a consistent renumbering of gensym ids.
-(def xa-mpm-alpha-eq (a b)
-  (xa-mpm-tokens-eq (xa-mpm-canon-loop (list a) nil nil 0) (xa-mpm-canon-loop (list b) nil nil 0)))
+(def xa-mpm-alpha-eq (a b) (xa-mpm-aeq-loop (list a) (list b) (map) (map) 0))
 ;; Unwrap an `xa-try` result vector, turning any failure into a fail-closed `NOT_PRIVATE_MODULE:` rejection.
 (def- xa-mpm-unwrap (what r)
-  (if (equal (at r 0) 'ok)
-    (at r 1)
+  (if (equal (at r 0) 'ok) (at r 1)
     (xa-mpm-reject (cat what (cat ": " (if (stringp (at r 1)) (at r 1) (format-sexp (at r 1))))))))
 ;; Validate one module form's shape (proper list, valid module name); `what` names it in the rejection.
 (def- xa-mpm-chk-mod-shape (f what)
   (cond
-    ((or (not (equal (xa-mpat-hn f) "module")) (null (xa-asm-proper-list-p f)))
-     (xa-mpm-reject (cat what " must be a (module ...) form")))
-    ((or (null (pairp (cdr f))) (null (symbolp (nth 1 f))) (null (nth 1 f))
-         (null (xa-mod-valid-name-p (string-downcase (str (nth 1 f))))))
+    ((or (not (equal (xa-mpat-hn f) "module")) (null (xa-asm-proper-list-p f))) (xa-mpm-reject (cat what " must be a (module ...) form")))
+    ((or (null (pairp (cdr f))) (null (symbolp (nth 1 f))) (null (nth 1 f)) (null (xa-mod-valid-name-p (string-downcase (str (nth 1 f))))))
      (xa-mpm-reject (cat "invalid module name in " what)))
     (t t)))
 ;; Validate the dependency modules preceding the target: each is a well-formed `(module ...)` with no `defmacro`
 ;; and no nested module, so it expands identically in the reference and the module-preserving pipelines.
 (def- xa-mpm-chk-deps (deps)
-  (if (null (cdr deps))
-    t
-    (let* ((d (car deps))
-           (_s (xa-mpm-chk-mod-shape d "dependency"))
-           (_m (if (xa-umac-has-defmacro-p (list d))
-                 (xa-mpm-reject (cat "dependency module " (cat (string-downcase (str (nth 1 d))) " defines a defmacro")))
-                 t))
+  (if (null (cdr deps)) t
+    (let* ((d (car deps)) (_s (xa-mpm-chk-mod-shape d "dependency"))
+           (_m (if (xa-umac-has-defmacro-p (list d)) (xa-mpm-reject (cat "dependency module " (cat (string-downcase (str (nth 1 d))) " defines a defmacro"))) t))
            (_n (xa-mpm-split-body (cdr (cdr d)) nil nil)))
       (xa-mpm-chk-deps (cdr deps)))))
 ;; All but the last element of a non-empty proper list, in order.
 (def- xa-mpm-butlast (xs acc)
-  (if (null (cdr xs))
-    (reverse acc)
-    (xa-mpm-butlast (cdr xs) (cons (car xs) acc))))
+  (if (null (cdr xs)) (reverse acc) (xa-mpm-butlast (cdr xs) (cons (car xs) acc))))
 ;; Expand only the private `defmacro`s of the last module of `(dep_1 ... dep_k target)` while keeping its
 ;; `(module M (import ...) (export ...) ...)` wrapper, so a library module can be pre-expanded and cached
 ;; independently of its importers. The `dep_i` are macro-free modules the target may import; every import must
