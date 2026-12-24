@@ -225,36 +225,84 @@
           (set! i (+ i 1)))
         (return 0)))))
 
+;; META words 9..44 in wire order. Use immediates so the freestanding leaf needs no data relocations.
+(def xa-mlm-meta-src ()
+  '(
+    ;; Nonuniform bounds: heads divide exactly, only Q8_0 excludes dimension 80, and positive f32
+    ;; bit patterns sort as unsigned words (epsilon in [2^-40, 1]). All other dimensions start at one.
+    (def- ampk_meta_valid ((a (slice u8)) (i i64) (v i64) (kind i64) (tok i64)) -> i64
+      (if (= i 5)
+        (let ((heads i64 (load-u32 a 52)))
+          (return (if (and (!= v 0) (= (urem heads v) 0) (or (!= kind 4) (= heads v))) 1 0))))
+      (if (= i 6)
+        (progn
+          (if (= v 80) (return (if (or (= kind 4) (!= (load-u32 a 76) 8)) 1 0)))
+          (return (if (and (<= v 256) (= (bit-and v 31) 0) (!= (bit-and 0x11e (shl 1 (shr v 5))) 0)) 1 0))))
+      (if (= i 10) (return (if (or (= v 1) (= v 8)) 1 0)))
+      (if (= i 12) (return (if (u< (- v 1) 0x7f7fffff) 1 0)))
+      (if (= i 14) (return (if (if (= kind 3) (= v 512) (u< (- v 1) 480000)) 1 0)))
+      (if (= i 29) (return (if (= v 201) 1 0)))
+      (if (= i 31) (return (if (= v 3) 1 0)))
+      (if (= i 32) (return (if (<= v (if (and (!= tok 0) (= kind 1)) 1000000 0)) 1 0)))
+      (if (= i 33) (return (if (<= v (if (= tok 0) 0 262144)) 1 0)))
+      (if (= i 35) (return (if (u<= (- v 0x2b800000) 0x14000000) 1 0)))
+      ;; Twelve 5-bit log2 maxima per word, low first. Exceptions above ignore their slots.
+      ;; 8 8 14 16 8 0 0 18 17 9 0 1 / 0 12 0 10 12 10 10 10 10 10 10 10 / 10 10 10 16 7 0 5 0 0 18 6 0.
+      (let* ((limits i64 (if (< i 12) 0x081319000883908 (if (< i 24) 0x5294a5294c50180 0x01a40014078294a)))
+             (hi i64 (shl 1 (bit-and (shr limits (* 5 (urem i 12))) 31))))
+        (return (if (and (<= v hi) (>= v (if (= i 7) 256 1))) 1 0))))
+
+    ;; Appendix A.7, after META counts and section lengths. Report the first bad field, then reserved bytes.
+    (def- ampk_meta_fields ((a (slice u8)) (tok i64)) -> i64
+      (if (< (len a) 512) (return (+ 45 (* 256 180))))
+      ;; Bit i selects field 36+4*i for text, Whisper, VAD or vision respectively.
+      (let* ((kind i64 (load-u32 a 0)) (i i64 0)
+             (used i64 (if (= kind 1) 0xf00001ffd (if (= kind 2) 0xf300067ff
+                                                    (if (= kind 3) 0x40ffe4000 0xcc001a07d)))))
+        (if (and (!= tok 0) (> kind 2)) (return (+ 43 (* 256 164))))
+        (while (< i 36)
+          (let* ((off i64 (+ 36 (* 4 i))) (v i64 (load-u32 a off)) (mask i64 (bit-and used (shl 1 i))))
+            (if (if (= mask 0) (!= v 0) (= (call-leaf ampk_meta_valid a i v kind tok) 0))
+              (return (+ (if (= mask 0) 44 43) (* 256 off)))))
+          (set! i (+ i 1)))
+        (let ((off i64 180))
+          (while (< off 512)
+            (if (!= (load-u32 a off) 0) (return (+ 45 (* 256 180))))
+            (set! off (+ off 4))))
+        (return 0)))))
+
 ;; The layout builder and op validator use the same aligned per-thread workspace.
 (def xa-mlm-scratch-src ()
   '(
     ;; Validated META bounds all products. On validation also check the 48-bit KV and scratch regions;
     ;; negative results identify the first failed region, not a byte count.
     (def ampk_view_scratch ((a (slice u8)) (validate i64)) -> i64
+      ;; Prefix modes 2/3 check the META inputs before either scratch mode (0/1) may consume them.
+      (if (>= validate 2) (return (call-leaf ampk_meta_fields a (- validate 2))))
       (if (< (len a) 176) (return -3))
       (let ((kind i64 (load-u32 a 0)) (need i64 64))
         (if (= kind 3)
           (let ((j i64 108) (peak i64 (load-u32 a 104)))
-            (if (< peak 256) (set! peak 256))
+            (if (u> 256 peak) (set! peak 256))
             (while (< j 124)
               (let ((conv i64 (* (load-u32 a j) (load-u32 a (+ j 16)))))
-                (if (> conv peak) (set! peak conv)))
+                (if (u> conv peak) (set! peak conv)))
               (set! j (+ j 4)))
             (set! need (* 4 peak)))
           (let* ((heads i64 (load-u32 a 56)) (dim i64 (load-u32 a 60)) (emb i64 (load-u32 a 44))
                  (logits i64 (* 36 (shr (+ emb 31) 5))))
             (if (= heads 0) (return -3))
             (let ((attn i64 (* (udiv (load-u32 a 52) heads) (+ 264 (* 4 dim)))))
-              (if (> attn need) (set! need attn)))
-            (if (> logits need) (set! need logits))
+              (if (u> attn need) (set! need attn)))
+            (if (u> logits need) (set! need logits))
             (if (= kind 2)
               (let* ((mel i64 (load-u32 a 148)) (fft i64 (load-u32 a 152))
-                     (audio i64 (* 12 (if (> mel emb) mel emb))) (window i64 (* 4 (if (> fft 400) fft 400))))
-                (if (> audio need) (set! need audio))
-                (if (> window need) (set! need window))))
+                     (audio i64 (* 12 (if (u> mel emb) mel emb))) (window i64 (* 4 (if (u> fft 400) fft 400))))
+                (if (u> audio need) (set! need audio))
+                (if (u> window need) (set! need window))))
             (if (= kind 4)
               (let* ((ps i64 (load-u32 a 156)) (patch i64 (* 12 (* ps ps))))
-                (if (> patch need) (set! need patch))))
+                (if (u> patch need) (set! need patch))))
             (if (!= validate 0)
               (progn
                 (if (and (!= kind 1) (= (load-u32 a 88) 0)) (return -3))
@@ -271,4 +319,4 @@
 
 ;; Shared by the native archive and the freestanding Wasm32 validator.
 (def xa-mlm-view-src ()
-  (append (xa-mlm-geometry-src) (xa-mlm-memory-src) (xa-mlm-plan-src) (xa-mlm-scratch-src)))
+  (append (xa-mlm-geometry-src) (xa-mlm-memory-src) (xa-mlm-plan-src) (xa-mlm-meta-src) (xa-mlm-scratch-src)))
