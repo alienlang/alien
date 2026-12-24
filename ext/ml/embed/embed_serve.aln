@@ -14,12 +14,16 @@
   (import embed_tok :as etok)
   (import embed_packer :as pk)
 
+  ;; Read a string setting with a fallback for an unset variable.
   (def- env-str ((k str) (dflt str)) -> str !ffi (ffi/ae-getenv k dflt))
+
+  ;; Use the default for missing or malformed integer settings.
   (def- env-int ((k str) (dflt i64)) -> i64 !ffi
     (let ((v (ffi/ae-getenv k "")))
       (if (fx= (len v) 0) dflt
         (let ((p (s/parse-int-strict v))) (if (null p) dflt p)))))
 
+  ;; Precompute little-endian token positions shared by all batches.
   (def- build-pos-ramp ((i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
       (build-pos-ramp (fx+ i 1) n (strbuf-push-u32! sb i))))
@@ -43,15 +47,18 @@
            (split-str-batches seqs (fx+ i 1) n max-toks max-seqs
                               (cons v cur) (fx+ cur-t l) (fx+ cur-b 1) acc))))))
 
+  ;; Count tokens in packed u32 sequences without unpacking them.
   (def- sum-str-toks ((vs (vec str)) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc
       (sum-str-toks vs (fx+ i 1) n (fx+ acc (fxshr (len (at vs i)) 2)))))
 
+  ;; Skip empty corpus lines while preserving input order.
   (def- filter-nonempty ((ls (list str)) (acc (list str))) -> (vec str)
     (if (null ls) (apply vec (reverse acc))
       (let ((x (car ls)))
         (filter-nonempty (cdr ls) (if (fx> (len x) 0) (cons x acc) acc)))))
 
+  ;; Stage the packed fields into the leased buffers before submitting the batch.
   (def- stage-and-submit-text ((eng i64) (sl ffi/AeSlot) (pb pk/PackedBatch)) -> i64 !ffi
     (let* ((_w0 (ffi/ae-write-bytes (ffi/aeslot-tok-ptr sl) 0 (pk/packedbatch-tok-bytes pb)))
            (_w1 (ffi/ae-write-bytes (ffi/aeslot-cu-ptr sl) 0 (pk/packedbatch-cu-bytes pb)))
@@ -59,6 +66,7 @@
            (_w3 (ffi/ae-write-bytes (ffi/aeslot-odim-ptr sl) 0 (pk/packedbatch-odim-bytes pb))))
       (ffi/ae-submit-slot eng sl (pk/packedbatch-b pb) (pk/packedbatch-total-toks pb) 0 0 0)))
 
+  ;; Retire outstanding offline batches before returning benchmark totals.
   (def- drain-inflight ((eng i64) (inflight (list (pair ffi/AeSlot i64))) (dim i64)) -> i64 !ffi
     (if (null inflight) 0
       (let* ((head (car inflight))
@@ -138,6 +146,7 @@
                           (fx+ iter 1) iters (car pr)
                           (fx+ tot-docs (len texts)) (fx+ tot-tokens (cdr pr))))))
 
+  ;; Warm up the text pipeline and report end-to-end and tokenizer timings.
   (def- run-bench-text () -> i64 (!io !fs-ro !ffi)
     (let* ((mdir (env-str "AE_MODEL_DIR" "./models/qwen3-embed-0.6b"))
            (tfile (env-str "AE_TOK_FILE" "./models/qwen3-embed-0.6b/qwen3.tiktoken"))
@@ -194,6 +203,7 @@
   ;; Online ACR Multi-Listener HTTP/1.1 + Binary AE01 Server
   ;; Decoupled 2-actor 3-slot ping-pong pipeline (Submitter || Completer)!
   ;; -------------------------------------------------------------------------
+  ;; Decode one packed f32 row into a JSON array.
   (def- format-f32-json-array ((raw str) (off i64) (i i64) (dim i64) (sb !strbuf)) -> str
     (if (fx>= i dim) (strbuf-to-str (strbuf-push-byte! sb 93))
       (let* ((u (bytes-u32-at raw (fx+ off (fxshl i 2))))
@@ -201,6 +211,7 @@
         (format-f32-json-array raw off (fx+ i 1) dim
           (strbuf-push-str! (if (fx> i 0) (strbuf-push-byte! sb 44) sb) (str fv))))))
 
+  ;; Format each embedding row as floats or base64 in request order.
   (def- format-oai-items ((raw str) (i i64) (cnt i64) (dim i64) (use-b64 bool) (sb !strbuf)) -> str
     (if (fx>= i cnt)
       (strbuf-to-str (strbuf-push-str! sb "]}"))
@@ -212,39 +223,52 @@
           (strbuf-push-str! (if (fx> i 0) (strbuf-push-byte! sb 44) sb)
                             (cat "{\"object\":\"embedding\",\"index\":" (str i) ",\"embedding\":" emb-json "}"))))))
 
-  ;; Strictly bounded drain with unique request ID `rid` (prevents stale keep-alive reply cross-contamination!).
-  ;; Queue entry shape: (list reply-pid rid seqs-vec)
+  ;; Packing fixes the first original row; the sequence count and caller deadline never change.
+  (struct Req (reply pid) (rid i64) (seqs (vec str)) (deadline i64) (off i64))
+
+  ;; An explicit window has one deadline for the entire batch. Otherwise keep the adaptive 0/2 ms policy.
+  (def- drain-wait-ms ((adaptive i64) (deadline i64)) -> i64 !io
+    (if (fx= deadline 0) adaptive
+      (let ((left (fx- deadline (fx/ (sys-time-ns) 1000000)))) (if (fx> left 0) left 0))))
+
+  ;; Collect live requests until the batch fills or the window closes.
   (def- drain-mail-items ((max-toks i64) (max-seqs i64) (cur-t i64) (cur-b i64)
-                          (wait-ms i64) (acc (list any))) -> (pair (list any) any) !actors
+                          (adaptive i64) (deadline i64) (acc (list Req))) -> (pair (list Req) (? Req)) (!io !actors)
     (if (or (fx>= cur-b max-seqs) (fx>= cur-t max-toks))
       (cons (reverse acc) nil)
       (recv-match
-        ((list k reply-pid rid seqs-vec) :when (eq k 'item)
-         (let ((nt (sum-str-toks seqs-vec 0 (len seqs-vec) 0))
-               (nb (len seqs-vec)))
-           (if (or (fx> (fx+ cur-b nb) max-seqs) (fx> (fx+ cur-t nt) max-toks))
-             (cons (reverse acc) (list reply-pid rid seqs-vec))
-             (drain-mail-items max-toks max-seqs (fx+ cur-t nt) (fx+ cur-b nb)
-                               wait-ms (cons (list reply-pid rid seqs-vec) acc)))))
-        ((:after wait-ms)
-         (if (fx> wait-ms 0)
-           (drain-mail-items max-toks max-seqs cur-t cur-b 0 acc)
+        ((list k r) :when (eq k 'item)
+         (if (fx>= (sys-time-ns) (req-deadline r))
+           (progn (send (req-reply r) (list 'emb-err (req-rid r) -504))
+                  (drain-mail-items max-toks max-seqs cur-t cur-b adaptive deadline acc))
+           (let* ((nb (len (req-seqs r))) (nt (sum-str-toks (req-seqs r) 0 nb 0)))
+             (if (or (fx> (fx+ cur-b nb) max-seqs) (fx> (fx+ cur-t nt) max-toks))
+               (cons (reverse acc) r)
+               (drain-mail-items max-toks max-seqs (fx+ cur-t nt) (fx+ cur-b nb)
+                                 adaptive deadline (cons r acc))))))
+        ((:after (drain-wait-ms adaptive deadline))
+         (if (fx> adaptive 0)
+           (drain-mail-items max-toks max-seqs cur-t cur-b 0 0 acc)
            (cons (reverse acc) nil))))))
 
+  ;; Prepend the sequences of one request to the reversed batch.
   (def- append-strvec-rev ((v (vec str)) (i i64) (n i64) (acc (list str))) -> (list str)
     (if (fx>= i n) acc
       (append-strvec-rev v (fx+ i 1) n (cons (at v i) acc))))
 
-  (def- flatten-reqs ((reqs (list any)) (acc (list str))) -> (vec str)
+  ;; Flatten the queued requests into a single packer input.
+  (def- flatten-reqs ((reqs (list Req)) (acc (list str))) -> (vec str)
     (if (null reqs) (apply vec (reverse acc))
-      (let* ((sv (car (cdr (cdr (car reqs)))))
+      (let* ((sv (req-seqs (car reqs)))
              (n (len sv)))
         (flatten-reqs (cdr reqs) (append-strvec-rev sv 0 n acc)))))
 
+  ;; Map each original sequence index back to its packed row.
   (def- build-inv-order ((order (vec i64)) (i i64) (n i64) (inv !i64-vec)) -> i64-vec
     (if (fx>= i n) inv
       (build-inv-order order (fx+ i 1) n (i64-vec-set inv (at order i) i))))
 
+  ;; Restore one request's rows from the sorted batch output.
   (def- gather-req-bytes ((raw str) (inv i64-vec) (start i64) (i i64) (cnt i64) (row-bytes i64)
                           (sb !strbuf)) -> str
     (if (fx>= i cnt) (strbuf-to-str sb)
@@ -262,82 +286,171 @@
           (req-has-nonfinite? st-bytes inv start (fx+ i 1) cnt)))))
 
   ;; Send per-request embedding slices or `-24` nonfinite errors back to waiting HTTP actors.
-  (def- (dispatch-replies u) ((reqs (list (pair pid (pair i64 (pair (vec str) u)))))
-                              (raw str) (st-bytes str) (inv i64-vec) (off i64) (row-bytes i64)) -> bool !actors
+  (def- dispatch-replies ((reqs (list Req)) (raw str) (st-bytes str) (inv i64-vec)
+                          (row-bytes i64)) -> bool !actors
     (if (null reqs) t
       (let* ((req (car reqs))
-             (rpid (car req))
-             (rid (car (cdr req)))
-             (sv (car (cdr (cdr req))))
-             (cnt (len sv)))
+             (off (req-off req))
+             (rpid (req-reply req))
+             (rid (req-rid req))
+             (cnt (len (req-seqs req))))
         (if (req-has-nonfinite? st-bytes inv off 0 cnt)
           (send rpid (list 'emb-err rid -24))
           (let ((slice (gather-req-bytes raw inv off 0 cnt row-bytes (strbuf-new (fx* cnt row-bytes)))))
             (send rpid (list 'emb-ok rid slice))))
-        (dispatch-replies (cdr reqs) raw st-bytes inv (fx+ off cnt) row-bytes))))
+        (dispatch-replies (cdr reqs) raw st-bytes inv row-bytes))))
 
-  (def- dispatch-errors ((reqs (list any)) (rc i64)) -> bool !actors
+  ;; Fail every request in a batch with the same engine fault.
+  (def- dispatch-errors ((reqs (list Req)) (rc i64)) -> bool !actors
     (if (null reqs) t
-      (let* ((req (car reqs))
-             (rpid (car req))
-             (rid (car (cdr req))))
-        (send rpid (list 'emb-err rid rc))
+      (let ((r (car reqs)))
+        (send (req-reply r) (list 'emb-err (req-rid r) rc))
         (dispatch-errors (cdr reqs) rc))))
 
-  ;; Non-blocking poll on ev_d2h_done so ACR OS worker threads NEVER block in CUDA!
-  (def- wait-slot-nonblock ((eng i64) (sl ffi/AeSlot)) -> i64 (!actors !ffi)
-    (let ((rc (ffi/ae-query-slot eng sl)))
-      (if (fx= rc -5) ;; AE_ERR_NOT_READY
-        (recv-match ((:after 1) (wait-slot-nonblock eng sl)))
-        rc)))
+  ;; The minimum deadline schedules pruning, not batch expiry. cnt and inv cover all submitted rows.
+  (struct Batch (reqs (list Req)) (cnt i64) (inv i64-vec) (min-dl i64))
 
-  ;; Completer Actor: supports clean ordered shutdown (drains all queued completions before exiting!).
-  (def- gpu-completer-loop ((eng i64) (dim i64)) -> i64 (!actors !ffi)
-    (recv-match
-      ((list k sl cnt reqs inv sub-pid) :when (eq k 'complete)
-       (let ((wrc (wait-slot-nonblock eng sl)))
-         (if (fx= wrc 0)
-           (let* ((raw (ffi/ae-read-bytes (ffi/aeslot-out-ptr sl) 0 (fx* cnt (fx* dim 4))))
-                  (st-bytes (ffi/ae-read-bytes (ffi/aeslot-st-ptr sl) 0 cnt))
-                  (rrc (ffi/ae-release-slot eng sl)))
-             (if (fx= rrc 0) (send sub-pid (list 'slot-freed 1)) nil)
-             (dispatch-replies reqs raw st-bytes inv 0 (fx* dim 4))
-             (gpu-completer-loop eng dim))
-           (progn
-             (send sub-pid (list 'slot-freed 1))
-             (dispatch-errors reqs wrc)
-             (gpu-completer-loop eng dim)))))
-      ((list k ack-pid) :when (eq k 'shutdown)
-       (progn (send ack-pid (list 'shutdown-ack 1)) 0))))
+  ;; A lease with no batch is still in flight but needs only retirement, never another reply.
+  (struct Lease (slot ffi/AeSlot) (owner pid) (batch (? Batch)))
 
-  (def- drain-freed ((inflight i64)) -> i64 !actors
+  ;; Convert an FFI exception into an engine fault without unwinding the lease owner.
+  (def- slot-rc ((r (vec any))) -> i64
+    (if (eq (at r 0) 'ok) (at r 1) -1))
+
+  ;; Copy only completed outputs. The caller retires the lease even if a read throws.
+  (def- read-completion ((sl ffi/AeSlot) (cnt i64) (dim i64)) -> (pair str str) !ffi
+    (cons (ffi/ae-read-bytes (ffi/aeslot-out-ptr sl) 0 (fx* cnt (fx* dim 4)))
+          (ffi/ae-read-bytes (ffi/aeslot-st-ptr sl) 0 cnt)))
+
+  ;; A FILLING lease needs abort; DONE needs release. Both check the lease generation.
+  (def- close-lease ((eng i64) (sl ffi/AeSlot) (abort bool)) -> i64 (!ffi !try)
+    (slot-rc (xa-try (lambda () (if abort (ffi/ae-abort-slot eng sl) (ffi/ae-release-slot eng sl))))))
+
+  ;; Preserve the first fault for the caller, separately confirming reuse after retry or poison abort.
+  (def- retire-slot ((eng i64) (sl ffi/AeSlot) (abort bool)) -> (pair i64 bool) (!ffi !try)
+    (let ((rc (close-lease eng sl abort)))
+      (cons rc (or (fx= rc 0) (fx= (close-lease eng sl abort) 0)
+                   (and (not abort) (fx= (close-lease eng sl t) 0))))))
+
+  ;; Only scan when a caller is due. Once the last one expires, retain only the lease for retirement.
+  (def- prune-lease ((lease Lease) (now i64)) -> Lease !actors
+    (let ((b (lease-batch lease)))
+      (if (or (null b) (fx< now (batch-min-dl b))) lease
+        (let ((live (live-requests (batch-reqs b) now nil 0 nil)))
+          (lease-with-batch lease (if (null (car live)) nil
+                                    (make-batch (car live) (batch-cnt b) (batch-inv b) (cdr live))))))))
+
+  ;; A transient query fault can leave a submission in flight. An invalid generation (-7) cannot progress.
+  (def- poll-lease ((eng i64) (dim i64) (pending Lease)) -> (? Lease) (!io !actors !ffi !try)
+    (let* ((sl (lease-slot pending))
+           (rc (slot-rc (xa-try (lambda () (ffi/ae-query-slot eng sl)))))
+           (lease (prune-lease pending (sys-time-ns)))
+           (batch (lease-batch lease)))
+      (if (fx= rc -5) lease
+        (let* ((data (if (and batch (fx= rc 0))
+                       (xa-try (lambda () (read-completion sl (batch-cnt batch) dim))) nil))
+               (closed (retire-slot eng sl nil)))
+          (when-some (b batch)
+            (cond
+              ((not (fx= rc 0)) (dispatch-errors (batch-reqs b) rc))
+              ((not (eq (at data 0) 'ok)) (dispatch-errors (batch-reqs b) -1))
+              ((not (fx= (car closed) 0)) (dispatch-errors (batch-reqs b) (car closed)))
+              (t (dispatch-replies (batch-reqs b) (car (at data 1)) (cdr (at data 1)) (batch-inv b) (fx* dim 4)))))
+          (if (and (not (cdr closed)) (fx= (car closed) -7) (not (fx= rc 0)) (not (fx= rc -7)) (not (fx= rc -9)))
+            (if batch (make-lease sl (lease-owner lease) nil) lease)
+            (progn
+              (send (lease-owner lease) (list (if (cdr closed) 'slot-freed 'slot-stranded) 1))
+              nil))))))
+
+  ;; At most three leases share this pass, including batches still awaiting their first reply.
+  (def- poll-leases ((eng i64) (dim i64) (leases (list Lease)) (acc (list Lease))) -> (list Lease) (!io !actors !ffi !try)
+    (if (null leases) acc
+      (let ((next (poll-lease eng dim (car leases))))
+        (poll-leases eng dim (cdr leases) (if (null next) acc (cons next acc))))))
+
+  ;; Poll before taking another message as well as on idle ticks. Shutdown joins outstanding leases.
+  (def- gpu-completer-loop ((eng i64) (dim i64) (pending-retire (list Lease)) (stop (? pid))) -> i64 (!io !actors !ffi !try)
+    (let ((pending (poll-leases eng dim pending-retire nil)))
+      (if (and stop (null pending)) (progn (send stop (list 'shutdown-ack 1)) 0)
+        (recv-match
+          ((list k lease) :when (eq k 'complete)
+           (gpu-completer-loop eng dim (cons lease pending) stop))
+          ((list k ack-pid) :when (eq k 'shutdown)
+           (gpu-completer-loop eng dim pending ack-pid))
+          ((:after (if (null pending) 3600000 1)) (gpu-completer-loop eng dim pending stop))))))
+
+  ;; Account for completions already queued without waiting for new work.
+  (def- drain-reports ((inflight i64)) -> i64 !actors
     (recv-match
-      ((list k _) :when (eq k 'slot-freed)
-       (drain-freed (if (fx> inflight 0) (fx- inflight 1) 0)))
+      ((list k _) :when (or (eq k 'slot-freed) (eq k 'slot-stranded))
+       (drain-reports (if (fx> inflight 0) (fx- inflight 1) 0)))
       ((:after 0) inflight)))
 
-  (def- acquire-wait-free ((eng i64) (inflight i64)) -> (res/Result (pair ffi/AeSlot i64) i64) (!actors !ffi)
-    (let ((inf1 (drain-freed inflight)))
-      (match (ffi/ae-acquire-slot eng)
-        ((res/Ok sl) (res/Ok (cons sl (fx+ inf1 1))))
-        ((res/Err rc)
-         (if (fx= rc -6)
-           (recv-match
-             ((list k _) :when (eq k 'slot-freed)
-              (acquire-wait-free eng (if (fx> inf1 0) (fx- inf1 1) 0)))
-             ((:after 1) (acquire-wait-free eng inf1)))
-           (res/Err rc))))))
+  ;; Only wait while a completion can return capacity and a caller still has time left.
+  (def- acquire-wait-free ((eng i64) (inflight i64) (deadline i64))
+    -> (res/Result (pair ffi/AeSlot i64) (pair i64 i64)) (!io !actors !ffi)
+    (let ((inf1 (drain-reports inflight)))
+      (if (fx>= (sys-time-ns) deadline) (res/Err (cons -504 inf1))
+        (match (ffi/ae-acquire-slot eng)
+          ((res/Ok sl) (res/Ok (cons sl (fx+ inf1 1))))
+          ((res/Err rc)
+           (if (and (fx= rc -6) (fx> inf1 0))
+             (let ((left (fx- deadline (sys-time-ns))))
+               (if (fx<= left 0) (res/Err (cons -504 inf1))
+                 (recv-match
+                   ((list k _) :when (or (eq k 'slot-freed) (eq k 'slot-stranded))
+                    (acquire-wait-free eng (fx- inf1 1) deadline))
+                   ((:after (fx/ (fx+ left 999999) 1000000)) (res/Err (cons -504 inf1))))))
+             (res/Err (cons rc inf1))))))))
 
-  (def- gpu-submitter-loop ((eng i64) (completer any) (dim i64) (max-toks i64) (max-seqs i64)
-                            (ramp str) (inflight i64) (pending any))
-    -> i64 (!io !actors !ffi)
-    (let* ((inf0 (drain-freed inflight))
+  ;; Prune in mailbox order and find the earliest live deadline. Start at row zero when repacking;
+  ;; after submission a nil row preserves each survivor's original slice, including gaps.
+  (def- live-requests ((reqs (list Req)) (now i64) (acc (list Req)) (dl i64) (row (? i64)))
+    -> (pair (list Req) i64) !actors
+    (if (null reqs) (cons (reverse acc) dl)
+      (let* ((r (car reqs)) (end (req-deadline r)))
+        (if (fx>= now end)
+          (progn (send (req-reply r) (list 'emb-err (req-rid r) -504))
+                 (live-requests (cdr reqs) now acc dl row))
+          (let ((entry (if (or (null row) (fx= row (req-off r))) r (req-with-off r row))))
+            (live-requests (cdr reqs) now (cons entry acc) (if (or (null acc) (fx< end dl)) end dl)
+                           (if (null row) nil (fx+ row (len (req-seqs r))))))))))
+
+  ;; If packing or waiting consumes the oldest budget, repack only the surviving requests.
+  (def- submit-live ((eng i64) (completer pid) (dim i64) (ramp str) (inflight i64) (reqs (list Req)))
+    -> i64 (!io !actors !ffi !try)
+    (let* ((live (live-requests reqs (sys-time-ns) nil 0 0)) (more (car live)) (dl (cdr live)))
+      (if (null more) inflight
+        (let* ((pb (pk/pack-packed-str-batch-sorted (flatten-reqs more nil) dim ramp))
+               (cnt (pk/packedbatch-b pb))
+               (inv (build-inv-order (pk/packedbatch-order pb) 0 cnt (i64-vec-make cnt 0))))
+          (match (acquire-wait-free eng inflight dl)
+            ((res/Err arc)
+             (if (fx= (car arc) -504) (submit-live eng completer dim ramp (cdr arc) more)
+               (progn (dispatch-errors more (car arc)) (cdr arc))))
+            ((res/Ok acq)
+             (let* ((sl (car acq))
+                    (rc (if (fx>= (sys-time-ns) dl) -504
+                          (slot-rc (xa-try (lambda () (stage-and-submit-text eng sl pb)))))))
+               (if (fx= rc 0)
+                 (progn
+                   (send completer (list 'complete (make-lease sl (self) (make-batch more cnt inv dl))))
+                   (cdr acq))
+                 (progn
+                   (retire-slot eng sl t)
+                   (if (fx= rc -504) (submit-live eng completer dim ramp (fx- (cdr acq) 1) more)
+                     (progn (dispatch-errors more rc) (fx- (cdr acq) 1))))))))))))
+
+  ;; Pack before acquiring a lease; only successful submissions transfer ownership to the completer.
+  (def- gpu-submitter-loop ((eng i64) (completer pid) (dim i64) (max-toks i64) (max-seqs i64)
+                            (ramp str) (window i64) (inflight i64) (pending (? Req))) -> i64 (!io !actors !ffi !try)
+    (let* ((inf0 (drain-reports inflight))
            (msg
              (if (not (null pending))
                (cons 'req pending)
                (recv-match
-                 ((list k reply-pid rid seqs-vec) :when (eq k 'item) (cons 'req (list reply-pid rid seqs-vec)))
-                 ((list k _) :when (eq k 'slot-freed) (cons 'freed nil))
+                 ((list k r) :when (eq k 'item) (cons 'req r))
+                 ((list k _) :when (or (eq k 'slot-freed) (eq k 'slot-stranded)) (cons 'reported nil))
                  ((list k ack-pid) :when (eq k 'shutdown) (cons 'stop ack-pid))))))
       (cond
         ((eq (car msg) 'stop)
@@ -346,48 +459,39 @@
            (recv-match ((list k _) :when (eq k 'shutdown-ack) 0))
            (send ack-pid (list 'shutdown-ack 1))
            0))
-        ((eq (car msg) 'freed)
-         (gpu-submitter-loop eng completer dim max-toks max-seqs ramp (if (fx> inf0 0) (fx- inf0 1) 0) nil))
+        ((eq (car msg) 'reported)
+         (gpu-submitter-loop eng completer dim max-toks max-seqs ramp window (if (fx> inf0 0) (fx- inf0 1) 0) nil))
+        ((fx>= (sys-time-ns) (req-deadline (cdr msg)))
+         (dispatch-errors (list (cdr msg)) -504)
+         (gpu-submitter-loop eng completer dim max-toks max-seqs ramp window inf0 nil))
         (t
          (let* ((first-req (cdr msg))
-                (inf1 (drain-freed inf0))
-                (coal-ms (if (fx> inf1 0) 2 0))
-                (sv0 (car (cdr (cdr first-req))))
+                (inf1 (drain-reports inf0))
+                (coal-ms (if (and (fx< window 0) (fx> inf1 0)) 2 0))
+                (end (fx/ (req-deadline first-req) 1000000))
+                (until (fx+ (fx/ (sys-time-ns) 1000000) window))
+                (deadline (if (fx> window 0) (if (fx< until end) until end) 0))
+                (sv0 (req-seqs first-req))
                 (t0 (sum-str-toks sv0 0 (len sv0) 0))
-                (b0 (len sv0))
-                (dr (drain-mail-items max-toks max-seqs t0 b0 coal-ms (list first-req)))
-                (more (car dr))
-                (next-pending (cdr dr))
-                (all-seqs (flatten-reqs more nil))
-                (pb (pk/pack-packed-str-batch-sorted all-seqs dim ramp))
-                (cnt (pk/packedbatch-b pb)))
-           (match (acquire-wait-free eng inf1)
-             ((res/Err arc)
-              (progn
-                (dispatch-errors more arc)
-                (gpu-submitter-loop eng completer dim max-toks max-seqs ramp inf1 next-pending)))
-             ((res/Ok acq)
-              (let* ((sl (car acq))
-                     (inf2 (cdr acq))
-                     (rc (stage-and-submit-text eng sl pb)))
-                (if (fx= rc 0)
-                  (let ((inv (build-inv-order (pk/packedbatch-order pb) 0 cnt (i64-vec-make cnt 0))))
-                    (send completer (list 'complete sl cnt more inv (self)))
-                    (gpu-submitter-loop eng completer dim max-toks max-seqs ramp inf2 next-pending))
-                  (progn
-                    (ffi/ae-abort-slot eng sl)
-                    (dispatch-errors more rc)
-                    (gpu-submitter-loop eng completer dim max-toks max-seqs ramp (fx- inf2 1) next-pending)))))))))))
+                (dr (drain-mail-items max-toks max-seqs t0 (len sv0) coal-ms deadline (list first-req)))
+                (inf2 (submit-live eng completer dim ramp inf1 (car dr))))
+           (gpu-submitter-loop eng completer dim max-toks max-seqs ramp window inf2 (cdr dr)))))))
 
   ;; Await reply matching exact `rid` (discarding any stale timed-out replies on keep-alive actor!).
   (def- await-emb-reply ((rid i64) (deadline-ns i64)) -> (res/Result str i64) (!io !actors)
-    (let ((rem-ms (fx/ (fx- deadline-ns (sys-time-ns)) 1000000)))
+    (let ((rem-ms (fx/ (fx+ (fx- deadline-ns (sys-time-ns)) 999999) 1000000)))
       (if (fx<= rem-ms 0) (res/Err -504)
         (recv-match
           ((list k r raw) :when (and (eq k 'emb-ok) (fx= r rid)) (res/Ok raw))
           ((list k r rc) :when (and (eq k 'emb-err) (fx= r rid)) (res/Err rc))
           ((list k _ _) :when (or (eq k 'emb-ok) (eq k 'emb-err)) (await-emb-reply rid deadline-ns))
           ((:after rem-ms) (res/Err -504))))))
+
+  ;; Use one monotonic deadline for both the caller and the queued work in either wire format.
+  (def- infer ((batcher pid) (seqs (vec str)) (timeout-ns i64)) -> (res/Result str i64) (!io !actors)
+    (let* ((rid (sys-time-ns)) (dl (fx+ rid timeout-ns)))
+      (send batcher (list 'item (make-req (self) rid seqs dl 0)))
+      (await-emb-reply rid dl)))
 
   ;; Strictly validate JSON input array contains only strings (zero silent coercion!).
   (def- extract-json-inputs ((v any) (i i64) (n i64) (acc (list str))) -> (res/Result (vec str) str)
@@ -397,8 +501,9 @@
           (extract-json-inputs v (fx+ i 1) n (cons x acc))
           (res/Err "input array must contain strings only")))))
 
-  (def- handle-oai-embeddings ((body str) (tok etok/QwenTok) (batcher any) (dim i64)
-                               (max-toks i64) (max-seqs i64)) -> http/HttpResp (!io !actors)
+  ;; Validate and tokenize an OpenAI-compatible request before joining the shared batcher.
+  (def- handle-oai-embeddings ((body str) (tok etok/QwenTok) (batcher pid) (dim i64)
+                               (max-toks i64) (max-seqs i64) (timeout-ns i64)) -> http/HttpResp (!io !actors)
     (let ((dec (j/decode body)))
       (if (or (not (eq (car dec) 'ok)) (not (mapp (cdr dec))))
         (http/acr-http-json 400 (cat "{\"error\":\"invalid JSON\",\"len\":" (str (len body)) "}"))
@@ -426,11 +531,8 @@
                           (ntoks (sum-str-toks seqs 0 (len seqs) 0)))
                      (if (fx> ntoks max-toks)
                        (http/acr-http-json 400 "{\"error\":\"request exceeds max_batch_tokens\"}")
-                       (let* ((me (self))
-                              (rid (sys-time-ns))
-                              (dl (fx+ rid 30000000000)))
-                         (send batcher (list 'item me rid seqs))
-                         (match (await-emb-reply rid dl)
+                       (let ((result (infer batcher seqs timeout-ns)))
+                         (match result
                            ((res/Ok raw)
                             (if (not (fx= (len raw) (fx* (len texts) (fx* dim 4))))
                               (http/acr-http-json 500 "{\"error\":\"embedding size mismatch\"}")
@@ -442,6 +544,7 @@
                               (http/acr-http-json 504 "{\"error\":\"inference timeout\"}")
                               (http/acr-http-json 500 (cat "{\"error\":\"engine fault\",\"code\":" (str rc) "}")))))))))))))))))
 
+  ;; Validate descriptor bounds before slicing the binary payload.
   (def- parse-ae01-texts ((body str) (cnt i64) (pay-off i64) (pay-len i64) (i i64) (acc (list str)))
     -> (res/Result (vec str) str)
     (if (fx>= i cnt) (res/Ok (apply vec (reverse acc)))
@@ -454,8 +557,9 @@
           (parse-ae01-texts body cnt pay-off pay-len (fx+ i 1)
                             (cons (sub body (fx+ pay-off toff) (fx+ pay-off (fx+ toff tlen))) acc))))))
 
-  (def- handle-ae01-bin ((body str) (tok etok/QwenTok) (batcher any) (dim i64)
-                         (max-toks i64) (max-seqs i64)) -> http/HttpResp (!io !actors)
+  ;; Serve a binary embedding request through the same pipeline as JSON.
+  (def- handle-ae01-bin ((body str) (tok etok/QwenTok) (batcher pid) (dim i64)
+                         (max-toks i64) (max-seqs i64) (timeout-ns i64)) -> http/HttpResp (!io !actors)
     (let ((blen (len body)))
       (if (or (fx< blen 16) (not (equal (sub body 0 4) "AE01")))
         (http/acr-http-json 400 "{\"error\":\"invalid AE01 magic\"}")
@@ -472,11 +576,8 @@
                       (ntoks (sum-str-toks seqs 0 (len seqs) 0)))
                  (if (fx> ntoks max-toks)
                    (http/acr-http-json 400 "{\"error\":\"AE01 batch exceeds max_batch_tokens\"}")
-                   (let* ((me (self))
-                          (rid (sys-time-ns))
-                          (dl (fx+ rid 30000000000)))
-                     (send batcher (list 'item me rid seqs))
-                     (match (await-emb-reply rid dl)
+                   (let ((result (infer batcher seqs timeout-ns)))
+                     (match result
                        ((res/Ok raw)
                         (if (not (fx= (len raw) (fx* cnt (fx* dim 4))))
                           (http/acr-http-json 500 "{\"error\":\"embedding size mismatch\"}")
@@ -492,8 +593,9 @@
                           (http/acr-http-json 504 "{\"error\":\"inference timeout\"}")
                           (http/acr-http-json 500 (cat "{\"error\":\"engine fault\",\"code\":" (str rc) "}")))))))))))))))
 
-  (def- route-req ((req http/HttpReq) (tok etok/QwenTok) (batcher any) (dim i64)
-                   (max-toks i64) (max-seqs i64) (hbm-str str)) -> http/HttpResp (!io !actors)
+  ;; Route probes and inference requests without exposing engine state to HTTP actors.
+  (def- route-req ((req http/HttpReq) (tok etok/QwenTok) (batcher pid) (dim i64)
+                   (max-toks i64) (max-seqs i64) (hbm-str str) (timeout-ns i64)) -> http/HttpResp (!io !actors)
     (let ((path (get req ':path))
           (body (get req ':body)))
       (cond
@@ -502,14 +604,18 @@
         ((equal path "/metrics")
          (http/acr-http-json 200 (cat "{\"hbm_bytes\":" hbm-str ",\"kv_cache_bytes\":0}")))
         ((equal path "/v1/embeddings")
-         (handle-oai-embeddings body tok batcher dim max-toks max-seqs))
+         (handle-oai-embeddings body tok batcher dim max-toks max-seqs timeout-ns))
         ((equal path "/v1/embed/bin")
-         (handle-ae01-bin body tok batcher dim max-toks max-seqs))
+         (handle-ae01-bin body tok batcher dim max-toks max-seqs timeout-ns))
         (t (http/acr-http-json 404 "{\"error\":\"not found\"}")))))
 
-  (def- run-server () -> i64 (!io !fs-ro !actors !ffi)
+  ;; Start the engine and HTTP workers, then quiesce both pipeline actors before teardown.
+  (def- run-server () -> i64 (!io !fs-ro !actors !ffi !try)
     (let* ((port (env-int "AE_PORT" 8081))
            (acceptors (env-int "AE_ACCEPTORS" 4))
+           (window (env-int "AE_COALESCE_MS" -1))
+           (ms (env-int "AE_REQ_TIMEOUT_MS" 30000))
+           (timeout-ns (fx* 1000000 (cond ((fx< ms 10) 10) ((fx> ms 2147483647) 2147483647) (t ms))))
            (mdir (env-str "AE_MODEL_DIR" "./models/qwen3-embed-0.6b"))
            (tfile (env-str "AE_TOK_FILE" "./models/qwen3-embed-0.6b/qwen3.tiktoken"))
            (max-toks (env-int "AE_BATCH_TOKENS" 16384))
@@ -529,13 +635,14 @@
                  (progn (ffi/ae-destroy eng) (print (cat "WARMUP_ERR: " (str rc2))) 1)
                  (let* ((hbm (ffi/ae-get-hbm-stats eng))
                         (hbm-str (str (at hbm 7)))
-                        (completer (spawn (lambda () (gpu-completer-loop eng dim)) nil))
-                        (batcher (spawn (lambda () (gpu-submitter-loop eng completer dim max-toks max-seqs ramp 0 nil)) nil))
+                        (completer (spawn (lambda () (gpu-completer-loop eng dim nil nil)) nil))
+                        (batcher (spawn (lambda () (gpu-submitter-loop eng completer dim max-toks max-seqs ramp
+                                                                      (if (fx> window 5000) 5000 window) 0 nil)) nil))
                         (http-opts (map ':acceptors acceptors ':reuseport t ':accept-poll-ms 1
                                         ':max-keep-alive-requests 100000 ':max-body-bytes 33554432))
                         (srv (http/acr-http-start port
                                 (lambda ((req http/HttpReq)) -> http/HttpResp
-                                  (route-req req tok batcher dim max-toks max-seqs hbm-str))
+                                  (route-req req tok batcher dim max-toks max-seqs hbm-str timeout-ns))
                                 http-opts)))
                    (print (cat "ALIEN_EMBED_SERVER_READY port=" (str port) " acceptors=" (str acceptors) " hbm_bytes=" hbm-str " kv_cache_bytes=0"))
                    (recv-match (k :when (eq k 'stop-server) 0))
@@ -546,7 +653,8 @@
                    (ffi/ae-destroy eng)
                    0)))))))))
 
-  (def main-entry () -> i64 (!io !fs-ro !actors !ffi)
+  ;; Select offline benchmarking or HTTP serving from AE_MODE.
+  (def main-entry () -> i64 (!io !fs-ro !actors !ffi !try)
     (let ((mode (env-str "AE_MODE" "bench-text")))
       (cond
         ((equal mode "bench-text") (run-bench-text))
