@@ -33,14 +33,14 @@
   (def textidx-default-limits () -> TextIdxLimits (make-textidxlimits 4194304 16777216))
 
   ;; Inspect a runtime value only after its representation has been checked.
-  (def- (view a b) ((raw a)) -> b (let ((k 1)) (at (vec 0 raw) k)))
+  (def- (view a b) ((raw a)) -> b (let ((k 1)) (vec-ref (vec 0 raw) k)))
 
   ;; Check the tag, exact arity, integer representation and bounds before allocation.
   (def (textidx-budget? a) ((limits a) (bytes int) (cells int)) -> bool
     (and (textidxlimits-p limits) (fixnump bytes) (fixnump cells) (fx>= bytes 0) (fx>= cells 0)
          (let (((v (vec a)) (view limits)))
-           (and (fx= (len v) 3) (fixnump (at v 1)) (fixnump (at v 2))
-                (let (((b i64) (view (at v 1))) ((c i64) (view (at v 2))))
+           (and (fx= (vec-len v) 3) (fixnump (vec-ref v 1)) (fixnump (vec-ref v 2))
+                (let (((b i64) (view (vec-ref v 1))) ((c i64) (view (vec-ref v 2))))
                   (and (limits-fit? b c) (fx<= bytes b) (fx<= cells c)))))))
 
   ;; Once the input size is checked, copy strings in bulk and reuse packed inputs.
@@ -96,13 +96,18 @@
                  ((fx< c 0) (sfx-ins-shift (put arr (fx+ j 1) cur) x d lo val (fx- j 1) rem1))
                  (t (put (put arr last rem1) (fx+ j 1) val))))))))))
 
-  ;; Insertion sort on arr[lo..hi] (<= 10 elements), charging every compare step to arr[len-1] (0 = abort to sais-bytes).
+  ;; Insertion sort on arr[lo..hi] (<= 10 elements): inline fast-skips already-sorted arr[i-1] < arr[i] (1 sfx-ins-shift call).
   (def- sfx-ins ((arr !i32-vec) (x u8-vec) (d i64) (lo i64) (i i64) (hi i64) (rem i64)) -> !i32-vec
     (if (fx> i hi) (put arr (fx- (len arr) 1) rem)
-      (let* ((val (i32-vec-ref arr i))
-             ((a1 !i32-vec) (sfx-ins-shift arr x d lo val (fx- i 1) rem))
-             (rem1 (i32-vec-ref a1 (fx- (len a1) 1))))
-        (if (fx<= rem1 0) a1 (sfx-ins a1 x d lo (fx+ i 1) hi rem1)))))
+      (let* ((lim8 (fx- (len x) 8)) (val (i32-vec-ref arr i)) (pv (fx+ val d))
+             (prev (i32-vec-ref arr (fx- i 1))) (pp (fx+ prev d)))
+        (if (and (fx<= pv lim8) (fx<= pp lim8)
+                 (u64> (u64-bswap (u8-vec-u64-at x pv)) (u64-bswap (u8-vec-u64-at x pp))))
+          (let ((rem1 (fx- rem 1)))
+            (if (fx<= rem1 0) (put arr (fx- (len arr) 1) 0) (sfx-ins arr x d lo (fx+ i 1) hi rem1)))
+          (let* (((a1 !i32-vec) (sfx-ins-shift arr x d lo val (fx- i 1) rem))
+                 (rem1 (i32-vec-ref a1 (fx- (len a1) 1))))
+            (if (fx<= rem1 0) a1 (sfx-ins a1 x d lo (fx+ i 1) hi rem1)))))))
 
   ;; Call-free 5-GP-param zero-TLS __pwf 3-way Dutch-flag partition of arr[lt..gt] by 8B big-endian u64 key at offset d.
   ;; Zero helper calls inside loop (exact inline EOF comparison for off > lim8 since po <= lim8 & EOF < 0x00), so LICM
@@ -157,21 +162,34 @@
       (let* ((p (i32-vec-ref src i)) (k (u8-be2 x p)) (pos (i32-vec-ref cur k)))
         (r16-scatter-d0 (put dst pos p) (put cur k (fx+ pos 1)) src x (fx+ i 1) cnt))))
 
-  ;; Fused scatter(d) + next-pass hist(d - 2) using ONE 32-bit load u8-vec-u32-at(x, p + d - 2) for d in {6, 4, 2}!
-  ;; Eliminates 3 of 4 r16-hist passes and 1 of 3 zero-fills by ping-ponging (dst,src) and (cur,nxt).
+  ;; 2x-unrolled fused scatter(d) + next-pass hist(d - 2) using TWO parallel u8-vec-u32-at loads (2x L2/L3 MLP!).
+  ;; Eliminates 3 of 4 r16-hist passes and overlaps random text reads across pairs of elements.
   (def- r16-scatter-fused ((dst !i32-vec) (cur !i32-vec) (nxt !i32-vec) (src !i32-vec) (x u8-vec) (di i64) (cnt i64)) -> !i32-vec
     (let ((i (fxand di 16777215)) (d2 (fxshr di 24)))
-      (if (fx>= i cnt)
-        (if (fx= d2 0)
-          (r16-scatter-d0 src (r16-prefix nxt 0 0) dst x 0 cnt)
-          (r16-scatter-fused src (r16-prefix nxt 0 0) (fill-i32-loop cur 0 65536 0) dst x (fxshl (fx- d2 2) 24) cnt))
-        (let* ((p (i32-vec-ref src i))
-               (w (u8-vec-u32-at x (fx+ p d2)))
-               (kn (fxor (fxshl (fxand w 255) 8) (fxand (fxshr w 8) 255)))
-               (kc (fxor (fxshl (fxand (fxshr w 16) 255) 8) (fxshr w 24)))
-               (pos (i32-vec-ref cur kc)))
-          (r16-scatter-fused (put dst pos p) (put cur kc (fx+ pos 1))
-            (put nxt kn (fx+ (i32-vec-ref nxt kn) 1)) src x (fx+ di 1) cnt)))))
+      (cond
+        ((fx<= (fx+ i 2) cnt)
+         (let* ((p0 (i32-vec-ref src i)) (p1 (i32-vec-ref src (fx+ i 1)))
+                (w0 (u8-vec-u32-at x (fx+ p0 d2))) (w1 (u8-vec-u32-at x (fx+ p1 d2)))
+                (kn0 (fxor (fxshl (fxand w0 255) 8) (fxand (fxshr w0 8) 255)))
+                (kc0 (fxor (fxshl (fxand (fxshr w0 16) 255) 8) (fxshr w0 24)))
+                (kn1 (fxor (fxshl (fxand w1 255) 8) (fxand (fxshr w1 8) 255)))
+                (kc1 (fxor (fxshl (fxand (fxshr w1 16) 255) 8) (fxshr w1 24)))
+                (pos0 (i32-vec-ref cur kc0)) ((cur1 !i32-vec) (put cur kc0 (fx+ pos0 1)))
+                (pos1 (i32-vec-ref cur1 kc1)) ((cur2 !i32-vec) (put cur1 kc1 (fx+ pos1 1)))
+                ((nxt1 !i32-vec) (put nxt kn0 (fx+ (i32-vec-ref nxt kn0) 1)))
+                ((nxt2 !i32-vec) (put nxt1 kn1 (fx+ (i32-vec-ref nxt1 kn1) 1))))
+           (r16-scatter-fused (put (put dst pos0 p0) pos1 p1) cur2 nxt2 src x (fx+ di 2) cnt)))
+        ((fx>= i cnt)
+         (if (fx= d2 0)
+           (r16-scatter-d0 src (r16-prefix nxt 0 0) dst x 0 cnt)
+           (r16-scatter-fused src (r16-prefix nxt 0 0) (fill-i32-loop cur 0 65536 0) dst x (fxshl (fx- d2 2) 24) cnt)))
+        (t
+         (let* ((p (i32-vec-ref src i)) (w (u8-vec-u32-at x (fx+ p d2)))
+                (kn (fxor (fxshl (fxand w 255) 8) (fxand (fxshr w 8) 255)))
+                (kc (fxor (fxshl (fxand (fxshr w 16) 255) 8) (fxshr w 24)))
+                (pos (i32-vec-ref cur kc)))
+           (r16-scatter-fused (put dst pos p) (put cur kc (fx+ pos 1))
+             (put nxt kn (fx+ (i32-vec-ref nxt kn) 1)) src x (fx+ di 1) cnt))))))
 
   ;; Copies lms[i..half) splitting p <= lim8 into out[0..cnt) and rare EOF positions p > lim8 into out[m..m+ec).
   ;; Stores cnt at out[m+4] and ec at out[m+5].
@@ -610,9 +628,9 @@
           (if (u64= d 0) (ext-lcp text lim8 n i q (fx+ k 8)) (fx+ k (fxshr (i64-ctz d) 3))))
         (ext-lcp-byte text n i q k))))
 
-  ;; Single-stream step helper for rare EOF/sentinel rows inside plcp-2 (keeps plcp-2 compact for Wasm32).
+  ;; Cold non-acyclic single-stream step helper for rare EOF/sentinel rows inside plcp-2 (keeps plcp-2 compact & register-clean).
   (def- plcp-one ((text u8-vec) (n i64) (i i64) (q i64) (k i64)) -> i64
-    (if (fx< q 0) 0 (ext-lcp text (fx- n 8) n i q k)))
+    (cond ((fx< n 0) (plcp-one text n i q k)) ((fx< q 0) 0) (t (ext-lcp text (fx- n 8) n i q k))))
 
   ;; 2-stream parallel PLCP with 8-byte inline u8-vec-u64-at compare (phi at param 0 -> __pwf, 2x L3 read MLP).
   (def- plcp-2 ((phi !i32-vec) (text u8-vec) (half i64) (i i64) (k0 i64) (k1 i64)) -> !i32-vec
