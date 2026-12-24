@@ -78,10 +78,10 @@
 (def- safe-label-loop ((txt str) (i i64) (n i64)) -> bool
   (cond ((fx>= i n) (fx> n 0)) ((safe-label-byte? (byte txt i)) (safe-label-loop txt (fx+ i 1) n)) (t nil)))
 
-;; Validates a non-empty safe ASCII label string (blocks JSON injection and control bytes).
+;; Validates a non-empty safe ASCII label string <= 128 bytes (blocks JSON injection and control bytes; omits value in errors).
 (def- req-safe-label! ((v str) (lbl str)) -> bool (!try)
   (req! (and (fx> (len v) 0) (fx<= (len v) 128) (safe-label-loop v 0 (len v)))
-        (cat "unsafe or invalid characters in " lbl ": " v)))
+        (cat "unsafe or invalid characters in " lbl " (len=" (str (len v)) ")")))
 
 ;; Checks whether byte code c is an ASCII decimal digit ('0'..'9').
 (def- digit-char? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
@@ -404,6 +404,8 @@
                           "bench/ml/cuda_h100_oss_fw_bf16_ptx.aln"
                           "bench/ml/cuda_h100_oss_fw_wgmma_ptx.aln"
                           "bench/ml/cuda_h100_oss_fw_turbo_ptx.aln"
+                          "bench/ml/cuda_h100_oss_fw_decode_ptx.aln"
+                          "bench/ml/cuda_h100_oss_fw_fa3_v2_ptx.aln"
                           "bench/ml/cuda_h100_oss_fw_ptx.aln"
                           "bench/ml/bench_h100_oss_frameworks_pure_aln.aln"
                           riv-rel))
@@ -550,15 +552,31 @@
 
 ;; Returns canonical sm_90a use-lt boolean matching resolve-use-lt in bench_h100_oss_frameworks_pure_aln.aln.
 (def- expected-use-lt-sm90 ((prec str) (m i64) (d i64)) -> bool
-  (if (equal prec "bf16")
-    (or (fx>= m 8) (fx<= d 2048))
-    (or (fx= m 32) (fx>= m 512) (and (fx= m 128) (fx<= d 3072)))))
+  (cond
+    ((equal prec "bf16") (not (and (fx= m 1) (fx>= d 3072))))
+    ((equal prec "w4a16") (not (or (fx<= m 8) (and (fx= m 32) (not (fx= d 3072))) (and (fx= m 128) (fx>= d 4096)))))
+    (t (not (or (fx<= m 8) (and (fx= m 32) (fx>= d 4096)) (and (fx= m 128) (fx>= d 4096)))))))
 
 ;; Returns canonical gemm_backend string for (prec, use-lt).
 (def- expected-gemm-backend ((prec str) (use-lt bool)) -> str
   (cond ((not use-lt) "pure_alien")
         ((equal prec "bf16") "cublaslt_bf16")
         (t "pure_alien_dequant_cublaslt")))
+
+;; Returns exact canonical Pure-Alien attention backend for (arch, cell).
+(def- expected-attn-backend ((arch str) (cname str)) -> str
+  (cond
+    ((or (equal cname "b1") (equal cname "b8")) "pure_alien_flash_decode_fast")
+    ((equal cname "b32") "pure_alien_flash_decode_gqa_v2")
+    ((or (equal arch "sm_90") (equal arch "sm_90a")) "pure_alien_flash_prefill_rope64_wgmma")
+    (t "pure_alien_flash_prefill_br32_br64")))
+
+;; Returns canonical in-repo cuBLASLt tuning policy (list tune_min_hits bf16_sweep prep_caches_int).
+(def- expected-lt-policy ((use-lt bool) (prec str) (m i64)) -> (list i64)
+  (cond
+    ((not use-lt) (list 2 0 0))
+    ((and (equal prec "bf16") (fx>= m 512)) (list 2 0 0))
+    (t (list 1 1 1))))
 
 ;; Validates one Alien subpair JSON + single-read output binary; returns (med t0 t1 ybytes fix-sha attn-be gemm-be).
 (def- verify-aln-subpair! ((raw-norm str) (pfx str) (mname str) (prec str) (cname str) (nl i64) (d i64) (toks i64) (rep i64)
@@ -575,6 +593,10 @@
          (got-lt (sj/json-true-p raw-lt))
          (exp-lt (expected-use-lt-sm90 prec toks d))
          (exp-gemm (expected-gemm-backend prec exp-lt))
+         (exp-attn (expected-attn-backend arch cname))
+         (exp-pol (expected-lt-policy exp-lt prec toks))
+         (raw-prep (get aj "lt_prep_caches"))
+         (_prb (req! (sj/json-bool-p raw-prep) (cat ctx ": lt_prep_caches must be a JSON boolean")))
          (fix-sha (sj/jget-str aj "fixtures_sha256" ""))
          (y-sha (sj/jget-str aj "y_sha256" ""))
          (attn-be (sj/jget-str aj "attn_backend" ""))
@@ -590,6 +612,9 @@
           (cat ctx ": manifest gpu '" gpu-nm "' mismatches Alien device_name '" dev-nm "'"))
     (req! (equal disp "auto") (cat ctx ": dispatch_policy must be auto, got " disp))
     (req! (eq got-lt exp-lt) (cat ctx ": use_lt does not match canonical auto policy"))
+    (req! (fx= (sj/jget-int aj "lt_tune_min_hits" -1) (nth 0 exp-pol)) (cat ctx ": lt_tune_min_hits mismatch"))
+    (req! (fx= (sj/jget-int aj "lt_bf16_sweep" -1) (nth 1 exp-pol)) (cat ctx ": lt_bf16_sweep mismatch"))
+    (req! (eq (sj/json-true-p raw-prep) (fx= (nth 2 exp-pol) 1)) (cat ctx ": lt_prep_caches mismatch"))
     (req! (equal gemm-be exp-gemm) (cat ctx ": gemm_backend '" gemm-be "' does not match canonical '" exp-gemm "'"))
     (req! (sj/json-true-p (get aj "graphed")) (cat ctx ": graphed must be true"))
     (req! (sj/json-true-p (get aj "poisoned_replay_ok")) (cat ctx ": poisoned_replay_ok must be true"))
@@ -601,8 +626,7 @@
     (req! (valid-sha256? fix-sha) (cat ctx ": invalid fixtures_sha256"))
     (req! (valid-sha256? y-sha) (cat ctx ": invalid y_sha256"))
     (req! (fx= (sj/jget-int aj "y_bytes" -1) exp-b) (cat ctx ": y_bytes mismatch"))
-    (req! (and (s/starts-with attn-be "pure_alien_") (not (s/contains attn-be "sdpa")) (not (s/contains attn-be "torch")))
-          (cat ctx ": invalid attn_backend: " attn-be))
+    (req! (equal attn-be exp-attn) (cat ctx ": attn_backend '" attn-be "' does not match canonical '" exp-attn "'"))
     (req-safe-label! attn-be (cat ctx ".attn_backend"))
     (req-safe-label! gemm-be (cat ctx ".gemm_backend"))
     (req! (and (fx> t0 0) (fx> t1 t0)) (cat ctx ": invalid monotonic timestamps"))

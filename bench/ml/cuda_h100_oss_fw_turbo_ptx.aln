@@ -10,7 +10,7 @@
 (module cuda_h100_oss_fw_turbo_ptx
   (import ptx_emit_cabi :as cg)
   (import cuda_h100_w4a16_gemm_ptx :as gm)
-  (export turbo-core-kernels turbo-core-schemas turbo-sm90-kernels turbo-sm90-schemas)
+  (export turbo-core-kernels turbo-core-schemas turbo-sm90-kernels turbo-sm90-schemas rms-fp64-fallback-stmts)
 
   ;; Emits a u32 literal expression.
   (def- u32l ((n i64)) -> (list any) (cg/c-lit 'u32 n))
@@ -64,7 +64,7 @@
       (append (mk 0) (mk 1) (mk 2) (mk 3))))
 
   ;; Emits IEEE FP64 range-safe RMSNorm fallback when FP32 sum-of-squares overflows (2^64) or underflows (2^-80 / zero).
-  (def- rms-fp64-fallback-stmts ((src-ptr str) (dst-ptr str) (src-space sym) (ntid i64) (nwarps i64)) -> (list any)
+  (def rms-fp64-fallback-stmts ((src-ptr str) (dst-ptr str) (src-space sym) (ntid i64) (nwarps i64)) -> (list any)
     (let* ((fm (u32l 4294967295)) (cl (u32l 31))
            (shfl64
              (lambda ((off i64))
@@ -100,8 +100,8 @@
             (cg/c-set "wi64" 'u32 (uadd (cg/c-var 'u32 "wi64") (u32l 1)))))
         (cg/c-let "mean64" 'f64 (cg/c-binop 'f64 'add (cg/c-binop 'f64 'div (cg/c-var 'f64 "tot64") (cg/c-cast 'f64 's32 (cg/c-var 's32 "D"))) (cg/c-cast 'f64 'f32 (cg/c-var 'f32 "eps"))))
         (cg/c-let "zrow" 'bool (cg/c-cmp 'eq 'f64 (cg/c-var 'f64 "tot64") (f64l 0.0)))
-        (cg/c-let "inv64" 'f64 (cg/c-select 'f64 (cg/c-cmp 'gt 'f64 (cg/c-var 'f64 "mean64") (f64l 0.0))
-                                            (cg/c-binop 'f64 'div (f64l 1.0) (cg/c-math-f64 'sqrt-rn (cg/c-var 'f64 "mean64"))) (f64l 0.0)))
+        (cg/c-let "inv64" 'f64 (cg/c-select 'f64 (cg/c-cmp 'le 'f64 (cg/c-var 'f64 "mean64") (f64l 0.0))
+                                            (f64l 0.0) (cg/c-binop 'f64 'div (f64l 1.0) (cg/c-math-f64 'sqrt-rn (cg/c-var 'f64 "mean64")))))
         (cg/c-set "c64" 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "tid")))
         (cg/c-while (cg/c-cmp 'lt 'u64 (cg/c-var 'u64 "c64") (cg/c-var 'u64 "_du"))
           (list
@@ -226,12 +226,11 @@
                        (list (cg/c-st 'shared 'f32 (uadd (cg/c-smem-base "sm_ss") (cg/c-binop 'u32 'shl (cg/c-var 'u32 "warp") (u32l 2))) (cg/c-var 'f32 "ss")))
                        nil)
               (cg/c-sync 0)
-              (cg/c-let "tot" 'f32 (f32l 0.0)) (cg/c-let "wi" 'u32 (u32l 0))
-              (cg/c-while (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "wi") (u32l nwarps))
-                (list
-                  (cg/c-set "tot" 'f32 (cg/c-binop 'f32 'add (cg/c-var 'f32 "tot")
-                                                   (cg/c-ld 'f32 'shared (uadd (cg/c-smem-base "sm_ss") (cg/c-binop 'u32 'shl (cg/c-var 'u32 "wi") (u32l 2))))))
-                  (cg/c-set "wi" 'u32 (uadd (cg/c-var 'u32 "wi") (u32l 1)))))
+              (cg/c-let "tot" 'f32
+                        (cg/c-select 'f32 (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "lane") (u32l nwarps))
+                                     (cg/c-ld 'f32 'shared (uadd (cg/c-smem-base "sm_ss") (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "lane") (u32l (fx- nwarps 1))) (u32l 2))))
+                                     (f32l 0.0)))
+              (cg/c-warp-sum-f32 "tot")
               (cg/c-let "rng_ok" 'bool (cg/c-binop 'bool 'bit-and (cg/c-cmp 'gt 'f32 (cg/c-var 'f32 "tot") (f32l 1.0e-30))
                                                    (cg/c-cmp 'lt 'f32 (cg/c-var 'f32 "tot") (f32l 1.0e35))))
               (cg/c-if (cg/c-var 'bool "rng_ok")
@@ -815,11 +814,11 @@
                        (list (cg/c-st 'shared 'f32 (uadd (cg/c-smem-base "sm_ss") (cg/c-binop 'u32 'shl (cg/c-var 'u32 "warp") (u32l 2))) (cg/c-var 'f32 "ss")))
                        nil)
               (cg/c-sync 0)
-              (cg/c-let "tot" 'f32 (f32l 0.0)) (cg/c-let "wi" 'u32 (u32l 0))
-              (cg/c-while (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "wi") (u32l nwarps))
-                (list (cg/c-set "tot" 'f32 (cg/c-binop 'f32 'add (cg/c-var 'f32 "tot")
-                                                       (cg/c-ld 'f32 'shared (uadd (cg/c-smem-base "sm_ss") (cg/c-binop 'u32 'shl (cg/c-var 'u32 "wi") (u32l 2))))))
-                      (cg/c-set "wi" 'u32 (uadd (cg/c-var 'u32 "wi") (u32l 1)))))
+              (cg/c-let "tot" 'f32
+                        (cg/c-select 'f32 (cg/c-cmp 'lt 'u32 (cg/c-var 'u32 "lane") (u32l nwarps))
+                                     (cg/c-ld 'f32 'shared (uadd (cg/c-smem-base "sm_ss") (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "lane") (u32l (fx- nwarps 1))) (u32l 2))))
+                                     (f32l 0.0)))
+              (cg/c-warp-sum-f32 "tot")
               (cg/c-let "rng_ok" 'bool (cg/c-binop 'bool 'bit-and (cg/c-cmp 'gt 'f32 (cg/c-var 'f32 "tot") (f32l 1.0e-30))
                                                    (cg/c-cmp 'lt 'f32 (cg/c-var 'f32 "tot") (f32l 1.0e35))))
               (cg/c-if (cg/c-var 'bool "rng_ok")

@@ -1,6 +1,6 @@
 ;;; tests/ml/test_h100_oss_frameworks_pure_aln_cert.aln -- Pure-Alien Wave B H100 OSS Frameworks Certifier & Tamper Suite.
 ;;;
-;;; Verifies dual-arch (sm_80: 29 entries / sm_90a: 40 entries) Wave B PTX emission, ordered ABI
+;;; Verifies dual-arch (sm_80: 35 entries / sm_90a: 56 entries) Wave B2 PTX emission, ordered ABI
 ;;; schemas, cross-target / duplicate-target / commented-target / same-count ABI mutation rejection,
 ;;; Hopper WGMMA dynamic-SMEM/1024B/fence gating, single-writer cutover in bench_h100_batch2.py,
 ;;; canonical 45-cell H100 results JSON integrity (unique 45-cell grid, all 114 required arms, live
@@ -55,17 +55,39 @@
 
 ;; Returns canonical ordered list of Wave B core execution source paths for live source_tree_sha256 tie-back.
 (def- core-source-paths () -> (list str)
-  (list "bench/ml/cuda_h100_oss_fw_w8_ptx.aln"
+  (list "bench/ml/cuda_h100_oss_fw_ptx.aln"
+        "bench/ml/cuda_h100_oss_fw_w8_ptx.aln"
         "bench/ml/cuda_h100_oss_fw_bf16_ptx.aln"
         "bench/ml/cuda_h100_oss_fw_wgmma_ptx.aln"
         "bench/ml/cuda_h100_oss_fw_turbo_ptx.aln"
-        "bench/ml/cuda_h100_oss_fw_ptx.aln"
+        "bench/ml/cuda_h100_oss_fw_decode_ptx.aln"
+        "bench/ml/cuda_h100_oss_fw_fa3_v2_ptx.aln"
         "bench/ml/bench_h100_oss_frameworks_pure_aln.aln"
         "bench/ml/bench_h100_oss_frameworks_pt_ref.py"))
 
 ;; ---------------------------------------------------------------------------
 ;; Part 1: Dual-Arch PTX Emission, Ordered Schema Checking & Mutation Rejection
 ;; ---------------------------------------------------------------------------
+
+;; Verifies every -1022.0 (0dC08FF00000000000) exp2 endpoint guard line across all cached & streaming sites uses setp.lt.f64.
+(def- check-exp2-endpoint-guards! ((lines (list str)) (cnt i64) (lbl str)) -> i64
+  (if (null lines)
+    (progn (assert! (fx= cnt 10) (cat lbl ": expected 10 -1022.0 exp2 endpoint guards, got " (str cnt))) 0)
+    (let ((ln (car lines)))
+      (if (s/contains ln "0dC08FF00000000000")
+        (progn
+          (assert! (s/contains ln "setp.lt.f64") (cat lbl ": -1022.0 guard must use setp.lt.f64, got: " ln))
+          (assert! (not (s/contains ln "setp.le.f64")) (cat lbl ": -1022.0 guard must not use setp.le.f64, got: " ln))
+          (check-exp2-endpoint-guards! (cdr lines) (fx+ cnt 1) lbl))
+        (check-exp2-endpoint-guards! (cdr lines) cnt lbl)))))
+
+;; Asserts a CLI invocation fails with nonzero exit and contains the expected exact error substring.
+(def- assert-cli-fail! ((cmd (list str)) (expect-err str) (lbl str)) -> i64 (!io !exec !try)
+  (let* ((res (sh/exec-cmd cmd nil))
+         (msg (cat (at res 1) "\n" (at res 2))))
+    (assert! (not (fx= (at res 0) 0)) (cat lbl ": expected nonzero exit, got 0"))
+    (assert! (s/contains msg expect-err) (cat lbl ": expected '" expect-err "' in error output, got: " msg))
+    0))
 
 ;; Compiles driver, emits sm_80/sm_90a PTX, verifies schemas, Hopper guards, and target/ABI mutation rejection.
 ;; Returns list (wa_sm90a_sha wb_sm80_sha wb_sm90a_sha) for provenance tie-back.
@@ -85,8 +107,8 @@
            (wa-s (s/bytes-to-hex (sha256 wa90)))
            (s80 (s/bytes-to-hex (sha256 p80)))
            (s90 (s/bytes-to-hex (sha256 p90))))
-      (assert! (fx= n80 29) (cat "expected 29 sm_80 entries, got " (str n80)))
-      (assert! (fx= n90 40) (cat "expected 40 sm_90a entries, got " (str n90)))
+      (assert! (fx= n80 35) (cat "expected 35 sm_80 entries, got " (str n80)))
+      (assert! (fx= n90 56) (cat "expected 56 sm_90a entries, got " (str n90)))
       (assert! (s/contains p80 ".version 7.8") "sm_80 missing .version 7.8")
       (assert! (s/contains p80 ".target sm_80") "sm_80 missing .target sm_80")
       (assert! (not (s/contains p80 "wgmma.mma_async")) "sm_80 must not contain Hopper wgmma")
@@ -101,6 +123,37 @@
       (assert! (not (s/contains p90 ".local")) "sm_90a PTX contains forbidden .local stack")
       (assert! (s/contains p80 "trap;") "sm_80 PTX missing on-device trap guards")
       (assert! (s/contains p90 "trap;") "sm_90a PTX missing on-device trap guards")
+      ;; Verify EVERY -1022.0 exp2 endpoint guard across all 10 cached + streaming sites (no hardcoded registers).
+      (check-exp2-endpoint-guards! (s/split-lines p80) 0 "sm_80")
+      (check-exp2-endpoint-guards! (s/split-lines p90) 0 "sm_90a")
+      ;; Verify single-pass fail-closed CLI parsing with valid check-ptx args and exact error-text assertions.
+      (let ((p90f (cat tmp "/wb_sm90a.ptx")))
+        (assert-cli-fail! (list drv "--call" "main" "--" "--mode" "check-ptx" "--ptx-file" p90f "--target" "sm_90a" "--precision" "bf16")
+                          "unknown CLI flag: --precision" "cli-unknown")
+        (assert-cli-fail! (list drv "--call" "main" "--" "--mode" "check-ptx" "--ptx-file" p90f "--target" "sm_90a" "--fixtures" "--precision")
+                          "flag-shaped value for CLI flag --fixtures" "cli-flag-val-dd")
+        (assert-cli-fail! (list drv "--call" "main" "--" "--mode" "check-ptx" "--ptx-file" p90f "--target" "sm_90a" "--rt" "-mode")
+                          "flag-shaped value for CLI flag --rt" "cli-flag-val-sd")
+        (assert-cli-fail! (list drv "--call" "main" "--" "--mode" "check-ptx" "--ptx-file" p90f "--target" "sm_90a" "--")
+                          "unknown CLI flag: --" "cli-embedded-dd")
+        (assert-cli-fail! (list drv "--call" "main" "--" "--rt" "--mode" "check-ptx" "--ptx-file" p90f "--target" "sm_90a")
+                          "flag-shaped value for CLI flag --rt" "cli-rt-mode")
+        (assert-cli-fail! (list drv "--call" "main" "--" "--mode" "check-ptx" "--mode" "check-ptx" "--ptx-file" p90f "--target" "sm_90a")
+                          "duplicate CLI flag: --mode" "cli-dup")
+        (assert-cli-fail! (list drv "--call" "main" "--" "--mode" "check-ptx" "--ptx-file" p90f "--target" "sm_90a" "--fixtures")
+                          "missing value for CLI flag: --fixtures" "cli-missing")
+        (assert-cli-fail! (list drv "--call" "main" "--" "positional" "--mode" "check-ptx" "--ptx-file" p90f "--target" "sm_90a")
+                          "unexpected positional CLI argument: positional" "cli-pos")
+        (assert-cli-fail! (list drv "--call" "main" "--" "--mode" "bench" "--model" "llama3_1b" "--prec" "bf16" "--cell" "b1" "--nl" "nonsense")
+                          "invalid integer value for CLI flag --nl: nonsense" "cli-nl-nan")
+        (assert-cli-fail! (list drv "--call" "main" "--" "--mode" "bench" "--model" "llama3_1b" "--prec" "bf16" "--cell" "b1" "--nl" "0")
+                          "out-of-range value for CLI flag --nl: 0" "cli-nl-zero")
+        (assert-cli-fail! (list drv "--call" "main" "--" "--mode" "bench" "--model" "llama3_1b" "--prec" "bf16" "--cell" "b1" "--nl" "99")
+                          "out-of-range --nl 99 for model llama3_1b (expected 1..16)" "cli-nl-hi")
+        (assert-cli-fail! (list drv "--call" "main" "--" "--mode" "bench" "--model" "llama3_1b" "--prec" "bogus" "--cell" "b1")
+                          "unknown --prec: bogus" "cli-prec-bad")
+        (assert-cli-fail! (list drv "--call" "main" "--" "--mode" "bench" "--model" "llama3_1b" "--prec" "bf16" "--cell" "b1" "--use-lt" "bogus")
+                          "unknown --use-lt: bogus" "cli-lt-bad"))
       ;; Positive check-ptx + cross-target + duplicate .target + commented .target rejection.
       (let* ((f-dup (cat tmp "/bad_dup.ptx")) (f-cmt (cat tmp "/bad_cmt.ptx"))
              (f-same (cat tmp "/bad_sameline.ptx")) (f-ml (cat tmp "/ok_multiline.ptx"))
@@ -146,7 +199,7 @@
                                      "--ptx-file" bad-f "--target" "sm_90a") nil)))
           (assert! (not (fx= (at cm 0) 0)) "check-ptx failed to reject same-count ABI mutation")))
       (sh/rm-rf tmp)
-      (print "  [PASS] Part 1: Wave B dual-arch PTX (29 sm_80 / 40 sm_90a) + target & ABI mutation rejection\n")
+      (print "  [PASS] Part 1: Wave B2 dual-arch PTX (35 sm_80 / 56 sm_90a) + target & ABI mutation rejection\n")
       (list wa-s s80 s90))))
 
 ;; ---------------------------------------------------------------------------
@@ -178,6 +231,13 @@
       (assert! (mapp (get fws (car want))) (cat ctx ": missing required arm " (car want)))
       (check-arms-present! fws (cdr want) ctx))))
 
+;; Returns exact canonical sm_90a attention backend label for cell cn.
+(def- expected-sm90-attn ((cn str)) -> str
+  (cond
+    ((or (equal cn "s128") (equal cn "s512")) "pure_alien_flash_prefill_rope64_wgmma")
+    ((equal cn "b32") "pure_alien_flash_decode_gqa_v2")
+    (t "pure_alien_flash_decode_fast")))
+
 ;; Checks all 45 unique cell records in canonical results_h100_oss_frameworks.json and tallies (cnt nw nt nl sw st sl).
 (def- check-cells-loop! ((cs (vec any)) (i i64) (n i64) (seen any)
                          (nw i64) (nt i64) (nl i64) (sw i64) (st i64) (sl i64)) -> (list any) (!try)
@@ -186,6 +246,7 @@
            (m (sj/jget-str c "model" "")) (p (sj/jget-str c "precision" "")) (cn (sj/jget-str c "cell" ""))
            (key (cat m "/" p "/" cn))
            (attn (sj/jget-str c "alien_decode_attention" ""))
+           (exp-attn (expected-sm90-attn cn))
            (status (sj/jget-str c "status" ""))
            (fws (get c "frameworks"))
            (nat (get fws "pytorch_native_cg"))
@@ -194,8 +255,8 @@
            (par (get c "parity"))
            (cos (f64 (get par "cos"))) (rel (f64 (get par "rel_l2"))))
       (assert! (null (get seen key)) (cat "duplicate cell in canonical JSON: " key))
-      (assert! (and (s/starts-with attn "pure_alien_") (not (s/contains attn "sdpa")) (not (s/contains attn "torch")))
-               (cat "invalid alien_decode_attention label in " key ": " attn))
+      (assert! (equal attn exp-attn)
+               (cat "invalid alien_decode_attention label in " key ": got " attn " expected " exp-attn))
       (check-arms-present! fws (expected-arms p cn) key)
       (assert! (if (equal scls "win") (equal status "WIN") (equal status "Active WIP (optimization in progress)"))
                (cat "status/classification mismatch in " key ": " scls " vs " status))
@@ -313,11 +374,12 @@
     (write-file (cat pfx "_aln.json")
                 (cat "{\"model\":\"llama3_1b\",\"precision\":\"bf16\",\"cell\":\"s128\",\"nl\":16,\"repeat\":1,\"arch\":\"sm_90\","
                      "\"device_name\":\"NVIDIA_H100_80GB_HBM3\",\"dispatch_policy\":\"" disp "\",\"use_lt\":" (if use-lt "true" "false") ","
+                     "\"lt_tune_min_hits\":1,\"lt_bf16_sweep\":1,\"lt_prep_caches\":true,"
                      "\"graphed\":true,\"poisoned_replay_ok\":true,\"tf32_disabled_ack\":true,\"active_handles\":0,"
                      "\"pinned_gpu_uuid_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\","
                      "\"wa_ptx_sha256\":\"" wa-s "\",\"wb_ptx_sha256\":\"" w9-s "\","
                      "\"fixtures_sha256\":\"" afix "\",\"y_sha256\":\"" ay-s "\",\"y_bytes\":" (str nb) ","
-                     "\"attn_backend\":\"pure_alien_flash_prefill_wgmma\",\"gemm_backend\":\"" gemm-be "\","
+                     "\"attn_backend\":\"pure_alien_flash_prefill_rope64_wgmma\",\"gemm_backend\":\"" gemm-be "\","
                      "\"t_start_ns\":" (str at0) ",\"t_end_ns\":" (str at1) ",\"reps_ms\":[1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0]}\n"))
     (write-file (cat pfx "_pt.json")
                 (cat "{\"model\":\"llama3_1b\",\"precision\":\"bf16\",\"cell\":\"s128\",\"arm\":\"" arm "\",\"nl\":16,\"repeat\":1,"
@@ -344,7 +406,7 @@
     (assert! (s/contains msg "COLLECT_FAIL") (cat "missing COLLECT_FAIL for " lbl ": " msg))
     (assert! (s/contains msg want-err) (cat "wrong failure reason for " lbl " (expected '" want-err "'): " msg))))
 
-;; Runs all 28 single-field negative tamper assertions against one compiled collector binary.
+;; Runs all 35 single-field negative tamper assertions against one compiled collector binary.
 (def- run-tamper-suite! ((bin str) (tag str) (tmp str) (repo-abs str) (ds (vec str)) (out-ok str) (out-sym str)) -> bool (!io !exec !try)
   (assert-collect-fails! bin (at ds 0) out-ok "missing file or directory" (cat tag ":missing_manifest"))
   (assert-collect-fails! bin (at ds 1) out-ok "directory symlink not permitted" (cat tag ":symlink_raw_dir"))
@@ -376,7 +438,11 @@
   (assert-collect-fails! bin (at ds 23) out-ok "exceeds enclosing host interval" (cat tag ":infeasible_pt_sample_time"))
   (assert-collect-fails! bin (at ds 24) out-ok "unsafe or invalid characters in aln:" (cat tag ":oversized_dev_name"))
   (assert-collect-fails! bin (at ds 25) out-ok "below 0.001 ms minimum timing resolution" (cat tag ":subres_aln_reps"))
-  (assert-collect-fails! bin (at ds 26) out-ok "below 0.001 ms minimum timing resolution" (cat tag ":subres_pt_reps")))
+  (assert-collect-fails! bin (at ds 26) out-ok "below 0.001 ms minimum timing resolution" (cat tag ":subres_pt_reps"))
+  (assert-collect-fails! bin (at ds 27) out-ok "does not match canonical 'pure_alien_flash_prefill_rope64_wgmma'" (cat tag ":invented_attn_backend"))
+  (assert-collect-fails! bin (at ds 28) out-ok "lt_bf16_sweep mismatch" (cat tag ":bad_lt_bf16_sweep"))
+  (assert-collect-fails! bin (at ds 29) out-ok "lt_tune_min_hits mismatch" (cat tag ":bad_lt_tune_min_hits"))
+  (assert-collect-fails! bin (at ds 30) out-ok "lt_prep_caches mismatch" (cat tag ":bad_lt_prep_caches")))
 
 ;; Tail-recursively pushes n copies of (lo, hi) BF16 bytes into strbuf out.
 (def- make-bf16-loop ((i i64) (n i64) (lo i64) (hi i64) (out !strbuf)) -> str
@@ -392,9 +458,24 @@
   (let ((fp (cat dir "/llama3_1b_bf16_s128_p0_pytorch_native_cg_" sfx ".json")))
     (write-file fp (replace-first (read-file fp) old repl)) t))
 
-;; Populates all 24 negative tamper directories under tmp and returns them as a vector.
+;; Mutates one Alien JSON file for llama3_1b bf16 s128 (arm, pair p) with exact substring replacement.
+(def- patch-one-aln-json! ((dir str) (arm str) (p i64) (old str) (repl str)) -> bool (!io !fs !fs-ro !try)
+  (let ((fp (cat dir "/llama3_1b_bf16_s128_p" (str p) "_" arm "_aln.json")))
+    (write-file fp (replace-first (read-file fp) old repl)) t))
+
+;; Mutates all 6 Alien JSONs for llama3_1b bf16 s128 (both arms x 3 pairs) with exact substring replacement.
+(def- patch-all6-aln-json! ((dir str) (old str) (repl str)) -> bool (!io !fs !fs-ro !try)
+  (patch-one-aln-json! dir "pytorch_native_cg" 0 old repl)
+  (patch-one-aln-json! dir "pytorch_native_cg" 1 old repl)
+  (patch-one-aln-json! dir "pytorch_native_cg" 2 old repl)
+  (patch-one-aln-json! dir "pytorch_compile_cg" 0 old repl)
+  (patch-one-aln-json! dir "pytorch_compile_cg" 1 old repl)
+  (patch-one-aln-json! dir "pytorch_compile_cg" 2 old repl)
+  t)
+
+;; Populates all 30 negative tamper directories under tmp and returns them as a vector.
 (def- build-tamper-dirs! ((tmp str)) -> (vec str) (!io !fs !fs-ro !exec !try)
-  (let* ((bc-ok "fd2c75bb6b9f1fad0e488be0e5456538a8a370d7")
+  (let* ((bc-ok "a6fe9ce5737db5687e5e753d287c14c8a9cf8870")
          (z40 "0000000000000000000000000000000000000000")
          (f1 "1111111111111111111111111111111111111111111111111111111111111111")
          (f2 "2222222222222222222222222222222222222222222222222222222222222222")
@@ -410,6 +491,7 @@
          (d18 (cat tmp "/r_partgpu")) (d19 (cat tmp "/r_infeas"))
          (d20 (cat tmp "/r_dupgpu")) (d21 (cat tmp "/r_alnstr")) (d22 (cat tmp "/r_ptstr")) (d23 (cat tmp "/r_ptinfeas"))
          (d24 (cat tmp "/r_longdev")) (d25 (cat tmp "/r_subaln")) (d26 (cat tmp "/r_subpt"))
+         (d27 (cat tmp "/r_badattn")) (d28 (cat tmp "/r_badsweep")) (d29 (cat tmp "/r_badhits")) (d30 (cat tmp "/r_badprep"))
          (long-dev (cat "NVIDIA H100 " (s/repeat "X" 130))))
     (sh/mkdir-p d0) (sh/exec-cmd (list "ln" "-s" d0 d1) nil)
     (write-valid-bound-dir! d2 "2.11.0+local" bc-ok "NVIDIA H100" nil nil) (sh/mkdir-p (cat d2 "/nested"))
@@ -468,9 +550,26 @@
     (write-valid-bound-dir! d26 "2.11.0+cu128" bc-ok "NVIDIA H100" nil nil)
     (write-subpair! d26 0 "pytorch_native_cg" (fx* 1 u) (fx* 2 u) (fx* 3 u) (fx* 4 u) f1 f1 bf-pos bf-pos "" "auto" t "cublaslt_bf16")
     (patch-p0-json! d26 "pt" "[1.5,1.5,1.5,1.5,1.5,1.5,1.5,1.5]" "[0.0000001,0.0000001,0.0000001,0.0000001,0.0000001,0.0000001,0.0000001,0.0000001]")
-    (vec d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17 d18 d19 d20 d21 d22 d23 d24 d25 d26)))
+    (write-valid-bound-dir! d27 "2.11.0+cu128" bc-ok "NVIDIA H100" nil nil)
+    (write-subpair! d27 0 "pytorch_native_cg" (fx* 1 u) (fx* 2 u) (fx* 3 u) (fx* 4 u) f1 f1 bf-pos bf-pos "" "auto" t "cublaslt_bf16")
+    (write-subpair! d27 1 "pytorch_native_cg" (fx* 7 u) (fx* 8 u) (fx* 5 u) (fx* 6 u) f1 f1 bf-pos bf-pos "" "auto" t "cublaslt_bf16")
+    (write-subpair! d27 2 "pytorch_native_cg" (fx* 9 u) (fx* 10 u) (fx* 11 u) (fx* 12 u) f1 f1 bf-pos bf-pos "" "auto" t "cublaslt_bf16")
+    (write-subpair! d27 0 "pytorch_compile_cg" (fx* 13 u) (fx* 14 u) (fx* 15 u) (fx* 16 u) f1 f1 bf-pos bf-pos "" "auto" t "cublaslt_bf16")
+    (write-subpair! d27 1 "pytorch_compile_cg" (fx* 19 u) (fx* 20 u) (fx* 17 u) (fx* 18 u) f1 f1 bf-pos bf-pos "" "auto" t "cublaslt_bf16")
+    (write-subpair! d27 2 "pytorch_compile_cg" (fx* 21 u) (fx* 22 u) (fx* 23 u) (fx* 24 u) f1 f1 bf-pos bf-pos "" "auto" t "cublaslt_bf16")
+    (patch-all6-aln-json! d27 "\"attn_backend\":\"pure_alien_flash_prefill_rope64_wgmma\"" "\"attn_backend\":\"pure_alien_not_a_kernel\"")
+    (write-valid-bound-dir! d28 "2.11.0+cu128" bc-ok "NVIDIA H100" nil nil)
+    (write-subpair! d28 0 "pytorch_native_cg" (fx* 1 u) (fx* 2 u) (fx* 3 u) (fx* 4 u) f1 f1 bf-pos bf-pos "" "auto" t "cublaslt_bf16")
+    (patch-p0-json! d28 "aln" "\"lt_bf16_sweep\":1," "\"lt_bf16_sweep\":0,")
+    (write-valid-bound-dir! d29 "2.11.0+cu128" bc-ok "NVIDIA H100" nil nil)
+    (write-subpair! d29 0 "pytorch_native_cg" (fx* 1 u) (fx* 2 u) (fx* 3 u) (fx* 4 u) f1 f1 bf-pos bf-pos "" "auto" t "cublaslt_bf16")
+    (patch-p0-json! d29 "aln" "\"lt_tune_min_hits\":1," "\"lt_tune_min_hits\":2,")
+    (write-valid-bound-dir! d30 "2.11.0+cu128" bc-ok "NVIDIA H100" nil nil)
+    (write-subpair! d30 0 "pytorch_native_cg" (fx* 1 u) (fx* 2 u) (fx* 3 u) (fx* 4 u) f1 f1 bf-pos bf-pos "" "auto" t "cublaslt_bf16")
+    (patch-p0-json! d30 "aln" "\"lt_prep_caches\":true," "\"lt_prep_caches\":false,")
+    (vec d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16 d17 d18 d19 d20 d21 d22 d23 d24 d25 d26 d27 d28 d29 d30)))
 
-;; Compiles collector at -Os and -O2 and verifies exact-error fail-closed rejection across all 62 tamper cases.
+;; Compiles collector at -Os and -O2 and verifies exact-error fail-closed rejection across all 70 tamper cases.
 (def- test-collector-fail-closed! () -> bool (!io !fs !fs-ro !exec !try)
   (let* ((tmp (sh/mktemp-dir "wave_b_col"))
          (repo-abs (str (sh/cwd)))
@@ -487,7 +586,7 @@
     (run-tamper-suite! b-os "os" tmp repo-abs ds out-ok out-sym)
     (run-tamper-suite! b-o2 "o2" tmp repo-abs ds out-ok out-sym)
     (sh/rm-rf tmp)
-    (print "  [PASS] Part 4: Collector -Os and -O2 exact-error fail-closed tamper checks (62 cases) passed\n")
+    (print "  [PASS] Part 4: Collector -Os and -O2 exact-error fail-closed tamper checks (70 cases) passed\n")
     t))
 
 ;; Top-level execution (compatible with both build/alien-run and tests/ml/run_ml_tests.aln).
