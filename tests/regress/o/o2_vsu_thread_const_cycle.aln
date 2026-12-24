@@ -1,0 +1,35 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression for `xa-air-vsu-thread-const` (`src/comp/xa_opt_notes.aln`):
+;; Dominated backedges must not thread into the loop body itself, which
+;; previously created an unmarked inner cycle that passed --verify-ir.
+
+;; Signed 8-bit decode pattern recognized by v.sdot autovectorization.
+(def- s8 ((b i64)) -> i64 (fx- (fxxor b 128) 128))
+
+;; Constant i = 1 < 2 on backedge must not bypass header into join `bf`.
+;; The variable shift `(fxshr -1 fl)` keeps `if (fx< i 2)` a real `br` while
+;; keeping `body-loop` compact enough for leaf-loop inlining on all 3 targets.
+;; Normal exit passes `bf = -1` -> returns -118; a regressed cycle decrements
+;; `bf` to 0 and exits fast with 0 instead of hanging Phase 23.
+(def- body-loop ((i i64) (pa i64) (acc i64) (fl i64) (fuel i64)) -> i64
+  (let ((bf (if (fx< i 2) fuel (fxshr -1 fl))))
+    (cond
+      ((fx<= bf 0) (fx* bf (fx+ acc pa)))
+      ((fx= fl 0) (body-loop 1 (fx+ pa 50) acc 1 (fx- bf 1)))
+      (t (body-loop (fx+ i 1) (fx+ pa 1) acc fl (fx- bf 1))))))
+
+;; Sole v.sdot host: must return -118 (not 0 from a threaded inner cycle).
+(def- dot-and-body ((w u8-vec) (a u8-vec) (j i64) (acc i64)
+                    (i0 i64) (x i64) (fl i64)) -> i64
+  (if (fx>= j 32)
+    (body-loop i0 x acc fl 64)
+    (dot-and-body w a (fx+ j 1)
+      (fx+ acc (fx* (s8 (u8-vec-ref w j)) (s8 (u8-vec-ref a j))))
+      i0 x fl)))
+
+(def main () -> i64 !io
+  (let* ((k (i64-vec-ref (i64-vec-make 1 0) 0))
+         (u (u8-vec-make 64 1))
+         (v (u8-vec-make 64 2)))
+    (print (str (dot-and-body u v 0 0 k (fx+ k 3) k)))
+    0))

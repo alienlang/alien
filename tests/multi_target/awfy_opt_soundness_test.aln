@@ -11,10 +11,16 @@
 (import testkit :as tk)
 (import mt_test_helpers :only (check-ok line1 rd-u16 rd-u32 skip-tool wasm-uleb))
 
-;; Run `argv` (optionally prefixed with `("env" "K=V" ...)`) and verify exit 0 and first stdout line equals `want`.
-(def- aos-run-eq ((argv (list str)) (want str)) -> bool (!fs-ro !exec !try)
-  (let ((r (sh/exec-cmd argv "")))
+;; Run `argv` (with timeout `secs` when `secs > 0` and `timeout` exists) and check stdout.
+(def- aos-run-eq-to ((secs i64) (argv (list str)) (want str)) -> bool (!fs-ro !exec !try)
+  (let ((r (if (and (fx> secs 0) (not (null (sh/sys-which "timeout"))))
+             (sh/exec-timeout secs nil argv "")
+             (sh/exec-cmd argv ""))))
     (and (= (at r 0) 0) (equal (line1 (at r 1)) want))))
+
+;; Run `argv` (optionally prefixed with `("env" "K=V" ...)`) and check stdout equals `want`.
+(def- aos-run-eq ((argv (list str)) (want str)) -> bool (!fs-ro !exec !try)
+  (aos-run-eq-to 0 argv want))
 
 ;; Return Wasm32 Data section (section id 11) payload byte length, or -1 if absent.
 (def- aos-wasm-data-sec-len ((b str) (pos i64) (n i64)) -> i64
@@ -26,16 +32,24 @@
            (p1 (cdr lr)))
       (if (fx= sid 11) sz (aos-wasm-data-sec-len b (fx+ p1 sz) n)))))
 
+;; Build Node.js argv running Wasm32 output module `wasm-path` and writing `alien_out`.
+(def- aos-wasm-argv ((node-bin str) (wasm-path str)) -> (list str)
+  (list node-bin "-e"
+    (cat "const fs=require('fs'),b=fs.readFileSync("
+         (cat "'" wasm-path "'")
+         "),i=new WebAssembly.Instance(new WebAssembly.Module(b),{});"
+         "i.exports.main();"
+         "process.stdout.write(Buffer.from(new Uint8Array(i.exports.memory.buffer,"
+         "i.exports.alien_out_ptr(),i.exports.alien_out_len())));")))
+
+;; Run Wasm32 output module via Node.js under optional timeout `secs` and check stdout.
+(def- aos-run-wasm-to ((secs i64) (node-bin str) (wasm-path str) (want str)) -> bool
+  (!fs-ro !exec !try)
+  (aos-run-eq-to secs (aos-wasm-argv node-bin wasm-path) want))
+
 ;; Run Wasm32 output module via Node.js and verify stdout equals `want`.
 (def- aos-run-wasm ((node-bin str) (wasm-path str) (want str)) -> bool (!fs-ro !exec !try)
-  (let* ((js (cat "const fs=require('fs'),b=fs.readFileSync("
-                  (cat "'" wasm-path "'")
-                  "),i=new WebAssembly.Instance(new WebAssembly.Module(b),{});"
-                  "i.exports.main();"
-                  "process.stdout.write(Buffer.from(new Uint8Array(i.exports.memory.buffer,"
-                  "i.exports.alien_out_ptr(),i.exports.alien_out_len())));"))
-         (r (sh/exec-cmd (list node-bin "-e" js) "")))
-    (and (= (at r 0) 0) (equal (line1 (at r 1)) want))))
+  (aos-run-wasm-to 0 node-bin wasm-path want))
 
 ;; Verify all 4 target runtime tables (`x86-64`, `aarch64`, `wasm32`, `windows`) split cleanly.
 (def- aos-check-rt-tables ((tgts (list str))) -> bool (!io !fs-ro !exec !try)
@@ -995,6 +1009,70 @@
                         (aos-run-wasm-gc-stress nd bw want))))))
     (and ok-x ok-a ok-w)))
 
+;; Verify one single-host `xa-air-vsu-thread-const` file across x86-64, AArch64, and Wasm32.
+(def- aos-check-vsu-tc-case ((tag str) (stem str) (tmp str) (q (? str)) (nd (? str))) -> bool
+  (!io !fs !exec !try)
+  (let* ((src (cat "tests/regress/o/" stem ".aln"))
+         (want (line1 (sh/read-file-or (cat "tests/regress/o/" stem ".expected") "")))
+         (bx1 (cat tmp "/vsu_tc_" tag "_o1"))
+         (bx2 (cat tmp "/vsu_tc_" tag "_o2"))
+         (ba (cat tmp "/vsu_tc_" tag "_a64"))
+         (bw (cat tmp "/vsu_tc_" tag "_o2.wasm"))
+         (cx1 (sh/exec-cmd
+                (list "./build/alien" "-O1" "--verify-ir" "--file" src "--bin" bx1) ""))
+         (cx2 (sh/exec-cmd
+                (list "./build/alien" "-O2" "--verify-ir" "--file" src "--bin" bx2) ""))
+         (ok-x (check-ok
+                 (cat "vsu-thread-const " tag " x86-64 -O1/-O2/GC64K --verify-ir parity")
+                 (and (= (at cx1 0) 0) (= (at cx2 0) 0)
+                      (aos-run-eq-to 20 (list bx1 "--call" "main") want)
+                      (aos-run-eq-to 20 (list bx2 "--call" "main") want)
+                      (aos-run-eq-to 20 (list bx2 "--gc-size" "65536" "--call" "main") want))))
+         (ca (sh/exec-cmd
+               (list "./build/alien" "-O2" "--verify-ir" "--target" "aarch64-linux"
+                     "--file" src "--bin" ba) ""))
+         (ok-a (if (null q)
+                 (and (check-ok
+                        (cat "vsu-thread-const " tag " AArch64 -O2 --verify-ir build")
+                        (= (at ca 0) 0))
+                      (skip-tool (cat "vsu-thread-const " tag " AArch64 run") "qemu-aarch64"))
+                 (check-ok
+                   (cat "vsu-thread-const " tag " AArch64 -O2 --verify-ir + qemu parity")
+                   (and (= (at ca 0) 0)
+                        (aos-run-eq-to 20 (list q ba "--call" "main") want)))))
+         (cw (sh/exec-cmd
+               (list "./build/alien" "-O2" "--verify-ir" "--target" "wasm32"
+                     "--file" src "--out-obj" bw) ""))
+         (ok-w (if (null nd)
+                 (and (check-ok
+                        (cat "vsu-thread-const " tag " Wasm32 -O2 --verify-ir build")
+                        (= (at cw 0) 0))
+                      (skip-tool (cat "vsu-thread-const " tag " Wasm32 run") "node"))
+                 (check-ok
+                   (cat "vsu-thread-const " tag " Wasm32 -O2 --verify-ir + node parity")
+                   (and (= (at cw 0) 0) (aos-run-wasm-to 20 nd bw want))))))
+    (and ok-x ok-a ok-w)))
+
+;; Walk table of `(tag . stem)` `xa-air-vsu-thread-const` cases without short-circuiting.
+(def- aos-check-vsu-tc-table ((cases (list (pair str str))) (tmp str) (q (? str)) (nd (? str)))
+  -> bool (!io !fs !exec !try)
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (ok1 (aos-check-vsu-tc-case (car c) (cdr c) tmp q nd))
+           (ok2 (aos-check-vsu-tc-table (cdr cases) tmp q nd)))
+      (and ok1 ok2))))
+
+;; Verify all 3 single-host `xa-air-vsu-thread-const` cases (swap, stale-def, cycle)
+;; across x86-64 (-O1/-O2/GC64K), AArch64, and Wasm32 under `--verify-ir`.
+(def- aos-check-vsu-thread-const ((tmp str) (q (? str)) (nd (? str))) -> bool
+  (!io !fs !exec !try)
+  (aos-check-vsu-tc-table
+    (list (cons "swap" "o2_vsu_thread_const_swap")
+          (cons "stale-def" "o2_vsu_thread_const_stale_def")
+          (cons "cycle" "o2_vsu_thread_const_cycle"))
+    tmp q nd))
+
 ;; Run all parity, IR-verify, image-verify, codegen, and runtime-table lanes inside temp dir `tmp`.
 (def- aos-run-lanes ((tmp str)) -> bool (!io !fs !exec !try)
   (let* ((src "tests/regress/codegen/awfy_opt_soundness.aln")
@@ -1064,10 +1142,11 @@
          (ok-ch (aos-check-cd-havlak-invariants tmp))
          (ok-crp (aos-check-acr-crp-scope tmp))
          (ok-w6 (aos-check-w6-host-fexp-and-opt-notes tmp q))
-         (ok-w154 (aos-check-w154-cold-sink tmp q nd)))
+         (ok-w154 (aos-check-w154-cold-sink tmp q nd))
+         (ok-vsu (aos-check-vsu-thread-const tmp q nd)))
     (and ok-o1 ok-o2 ok-gc ok-noavx ok-a64 ok-wasm ok-ir ok-im1 ok-im2 ok-im3 ok-cg ok-avx
          ok-p3 ok-rt ok-wbt ok-w132 ok-qv2b ok-ss ok-rgp ok-cd4 ok-vlin ok-ch ok-crp ok-w6
-         ok-w154)))
+         ok-w154 ok-vsu)))
 
 ;; Helper extracting the leading `GC_COLLECTIONS=<N>` token from `--gc-stats` stderr.
 (def- aos-gc-coll-tok ((s str)) -> str

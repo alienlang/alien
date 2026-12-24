@@ -1,0 +1,31 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression for `xa-air-vsu-thread-const` (`src/comp/xa_opt_notes.aln`):
+;; Dominated backedges must not bypass the loop header to a target whose
+;; reachable subgraph reads stale header defs (5378, not 371).
+
+;; Signed 8-bit decode pattern recognized by v.sdot autovectorization.
+(def- s8 ((b i64)) -> i64 (fx- (fxxor b 128) 128))
+
+;; Dominated backedge updates (pa+50, pb+7) before 0-param exit block.
+(def- upd-loop ((i i64) (pa i64) (pb i64) (acc i64) (fl i64)) -> i64
+  (if (fx< i 2)
+    (if (fx= fl 0)
+      (upd-loop 2 (fx+ pa 50) (fx+ pb 7) acc fl)
+      (upd-loop (fx+ i 1) (fx+ pa 1) (fx+ pb 2) acc fl))
+    (fx+ acc (fx+ (fx* pa 100) pb))))
+
+;; Sole v.sdot host: bypassing loop header must not drop final backedge updates.
+(def- dot-and-upd ((w u8-vec) (a u8-vec) (j i64) (acc i64)
+                   (i0 i64) (x i64) (y i64) (fl i64)) -> i64
+  (if (fx>= j 32)
+    (upd-loop i0 x y acc fl)
+    (dot-and-upd w a (fx+ j 1)
+      (fx+ acc (fx* (s8 (u8-vec-ref w j)) (s8 (u8-vec-ref a j))))
+      i0 x y fl)))
+
+(def main () -> i64 !io
+  (let* ((k (i64-vec-ref (i64-vec-make 1 0) 0))
+         (u (u8-vec-make 64 1))
+         (v (u8-vec-make 64 2)))
+    (print (str (dot-and-upd u v 0 0 k (fx+ k 3) (fx+ k 7) k)))
+    0))
