@@ -2864,3 +2864,44 @@
                        (cat name ": stub-hoist " (if hoisted "rewrote" "refused") " the fixture (expected "
                             (if (nth 3 c) "a hoist" "no rewrite") ")"))
                       (t nil))))))))))))
+
+;; Replicate the low 32-bit dword across both halves of a signed 64-bit word for `vbroadcastss` (`kind == 0`).
+(def- xav-t2-dup-f32-qw (raw)
+  (let* ((u (if (< raw 0) (+ raw 18446744073709551616) raw))
+         (lo (mod u 4294967296))
+         (qw (+ lo (* lo 4294967296))))
+    (if (>= qw 9223372036854775808) (- qw 18446744073709551616) qw)))
+
+;; Resolve Tier-2 x86-64 `movdqu-xrip` (180) or `vbroadcast-yrip` (420) token from `rmap` (`kind=0` replicates low dword).
+(def xav-t2-x64-ro-tok ((op i64) (ins list) rmap) -> str
+  (let ((lbl (xav-t2-lbl-str (nth 2 ins))))
+    (if (not (has rmap lbl)) (cat "rodata:" lbl)
+      (let ((raw (get rmap lbl)))
+        (cond
+          ((fx= op 180) (cat "imm:" (str raw)))
+          ((and (fx>= (xav-list-len ins) 4) (equal (nth 3 ins) 0))
+           (if (numberp raw) (cat "imm:" (str (xav-t2-dup-f32-qw raw))) (cat "rodata:" lbl)))
+          ((and (fx>= (xav-list-len ins) 4) (equal (nth 3 ins) 1)) (cat "imm:" (str raw)))
+          (t (cat "rodata:" lbl)))))))
+
+;; Step one x86-64 MIR instruction `ins` through `xav-t2-step-tok-x64` with a fresh interner, returning only the token map.
+(def- xav-t2-x64-tok1 (ins (idx i64) rmap tmap)
+  (bind (tm _p) (xav-t2-step-tok-x64 ins idx rmap 0 (map) tmap (xav-t2-pool-new)) tm))
+
+;; Unit test verifying Tier-2 op-420 modeling: `vbroadcastss(1.0f)` -> `0x3f8000003f800000`, `vbroadcastss(-1.0f)` -> signed i64, `vbroadcastsd` keeps qword.
+(def xav-t2-vbcast-yrip-unit-tests () -> str
+  (let* ((rm (xav-t2-rodata-map '(ev 1 (rodata ("xbx_f32k_0" 1065353216) ("xbx_f32k_1" 3212836864) ("xbx_dfk_0" 4607182418800017408)))))
+         (t1 (xav-t2-x64-tok1 '(420 2 "xbx_f32k_0" 0) 0 rm (map)))
+         (t2 (xav-t2-x64-tok1 '(420 3 "xbx_dfk_0" 1) 1 rm t1))
+         (t3 (xav-t2-x64-tok1 '(420 4 "missing_lbl" 0) 2 rm t2))
+         (t4 (xav-t2-x64-tok1 '(180 5 "xbx_dfk_0") 3 rm t3))
+         (t5 (xav-t2-x64-tok1 '(420 6 "xbx_f32k_1" 0) 4 rm t4))
+         (v2 (get-or t5 "f:2" "")) (v3 (get-or t5 "f:3" ""))
+         (v4 (get-or t5 "f:4" "")) (v5 (get-or t5 "f:5" "")) (v6 (get-or t5 "f:6" "")))
+    (cond
+      ((not (equal v2 "imm:4575657222473777152")) (cat "t2 vbroadcastss(1.0f) mismatch: got " v2))
+      ((not (equal v6 "imm:-4647714812233515008")) (cat "t2 vbroadcastss(-1.0f) mismatch: got " v6))
+      ((not (equal v3 "imm:4607182418800017408")) (cat "t2 vbroadcastsd(1.0d) mismatch: got " v3))
+      ((not (equal v4 "rodata:missing_lbl")) (cat "t2 vbroadcastss missing lbl mismatch: got " v4))
+      ((not (equal v5 "imm:4607182418800017408")) (cat "t2 movdqu-xrip(1.0d) mismatch: got " v5))
+      (t ""))))

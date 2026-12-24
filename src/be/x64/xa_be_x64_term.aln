@@ -2307,8 +2307,8 @@
     (let ((op (car ins)))
       (cond
         ((not (numberp op)) (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (< op 0) (> op 419) (fx= op 149) (fx= op 182))
-         (cons (cat "opcode out of range 0..419 at #" (str idx)) errs))
+        ((or (< op 0) (> op 420) (fx= op 149) (fx= op 182))
+         (cons (cat "opcode out of range 0..420 at #" (str idx)) errs))
         ((or (fx= op 191) (fx= op 267))
          (if (or (null (cdr ins))
                  (and (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins))) (>= (nth 1 ins) 0)
@@ -2343,8 +2343,9 @@
                   (<= (nth 2 ins) (if (or (fx= op 137) (fx= op 285) (fx= op 286)) 31 63)))
            errs
            (cons (cat "invalid shift/rot imm operand at #" (str idx)) errs)))
-        ((or (fx= op 15) (fx= op 16) (fx= op 180))
-         (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (not (null (nth 2 ins))))
+        ((or (fx= op 15) (fx= op 16) (fx= op 180) (fx= op 420))
+         (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (not (null (nth 2 ins)))
+                  (or (not (fx= op 420)) (and (fx= (xa-list-len ins) 4) (or (equal (nth 3 ins) 0) (equal (nth 3 ins) 1)))))
            errs
            (cons (cat "invalid rip load operand at #" (str idx)) errs)))
         ((fx= op 17)
@@ -2546,7 +2547,7 @@
   (if (null xs)
     (list has-guard has-push-rbp has-mov-rbp push-i-val defined-lbls ref-lbls errs uses-neg-rbp)
     (let* ((ins (car xs))
-           (op (if (and (pairp ins) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 419)) (car ins) -1))
+           (op (if (and (pairp ins) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 420)) (car ins) -1))
            (e1 (xa-be-x64-chk-one-inst ins idx errs))
            (hg1 (or has-guard (xa-be-x64-chk-guard-at-p xs min-frame)))
            (hpr (or has-push-rbp (equal ins (list 18 5))))

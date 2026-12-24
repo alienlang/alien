@@ -304,8 +304,8 @@
          (data-map (nth 4 task))
          (o2-p (nth 5 task))
          (preempt-p (nth 6 task))
-         (m0 (xa-cmod-upd mod1b :code nil :cold nil :id base-id :lams nil
-               :symord nil :strord nil :bigord nil :quos nil :data nil))
+         (m0 (xa-cmod-clear-vbc (xa-cmod-upd mod1b :code nil :cold nil :id base-id :lams nil
+               :symord nil :strord nil :bigord nil :quos nil :data nil)))
          (target (xa-air-ra-target-x64))
          (res (xa-acr-c-par-compile-user-loop chunk-funcs fn-lbl-map data-map m0 o2-p preempt-p
                 target (xa-stream-new 0 nil) nil 0 nil nil))

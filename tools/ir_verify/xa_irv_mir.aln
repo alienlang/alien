@@ -488,7 +488,7 @@
         (cat fn-name "@" (str idx) ": forbidden rsp (reg 4) as SIB index in op 190"))
        (t nil)))))
 
-;; Validate operands, register indices, and label bounds of one lowered x86-64 MIR instruction (0..419; rejects Win64
+;; Validate operands, register indices, and label bounds of one lowered x86-64 MIR instruction (0..420; rejects Win64
 ;; probe 182); label ops route to `xav-amir-check-inst-lbl-wrap`.
 (def (xav-amir-check-inst-bounds v) (ins (fn-name str) (idx i64) (local-lbls (map str v)) (fn-entries xai-str-set)
                                      (code-lbls xai-str-set) (strict-p bool) bopts (all-insts xai-inst-vec))
@@ -496,10 +496,10 @@
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
-      (if (or (not (numberp op)) (< op 0) (> op 419) (fx= op 149) (fx= op 182))
-        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..419: " (str op))
+      (if (or (not (numberp op)) (< op 0) (> op 420) (fx= op 149) (fx= op 182))
+        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..420: " (str op))
         (case op
-          ((0 5 6 7 8 9 15 16 17 47 180)
+          ((0 5 6 7 8 9 15 16 17 47 180 420)
            (xav-amir-check-inst-lbl-wrap ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen all-insts))
           ((177 178)
            (cond
@@ -684,14 +684,15 @@
                   (and strict-p (xav-amir-strict-cross-unit-lbl-p (xav-i1 ins) fn-entries))))
        (cat fn-name "@" (str idx) ": quad-label data word names a non-entry code label or forbidden runtime label: " (str (xav-i1 ins)))
        (xav-check-inst-bounds ins fn-name idx local-lbls fn-entries)))
-    (180
+    ((180 420)
      (cond
-       ((not (and (fx= alen 3) (xav-reg-ok-p (xav-i1 ins)) (xav-lbl-operand-ok-p (xav-i2 ins))))
-        (cat fn-name "@" (str idx) ": invalid movdqu-xrip operand in op 180"))
-       ((not (xav-amir-static-obj-lbl-p (xav-i2 ins) code-lbls))
-        (cat fn-name "@" (str idx) ": forbidden movdqu-xrip of a non-static-data label: " (str (xav-i2 ins))))
+       ((not (and (fx= alen (if (fx= op 180) 3 4)) (xav-reg-ok-p (xav-i1 ins)) (xav-lbl-operand-ok-p (xav-i2 ins))
+                  (or (fx= op 180) (and (fixnump (xav-i3 ins)) (or (fx= (xav-i3 ins) 0) (fx= (xav-i3 ins) 1))))))
+        (cat fn-name "@" (str idx) ": invalid rip-simd operand in op " (str op)))
+       ((not (and (xav-amir-static-obj-lbl-p (xav-i2 ins) code-lbls) (or (fx= op 180) (xav-fs-fp-pool-lbl-p (xav-i2 ins)))))
+        (cat fn-name "@" (str idx) ": forbidden " (if (fx= op 180) "movdqu-xrip of a non-static-data" "vbroadcast-yrip of a non-fp-pool") " label: " (str (xav-i2 ins))))
        ((and strict-p (xav-amir-strict-cross-unit-lbl-p (xav-i2 ins) fn-entries))
-        (cat fn-name "@" (str idx) ": forbidden cross-unit movdqu-xrip under --strict-unpriv: " (str (xav-i2 ins))))
+        (cat fn-name "@" (str idx) ": forbidden cross-unit " (if (fx= op 180) "movdqu-xrip" "vbroadcast-yrip") " under --strict-unpriv: " (str (xav-i2 ins))))
        (t nil)))
     (else (xav-check-inst-bounds ins fn-name idx local-lbls fn-entries))))
 
@@ -714,7 +715,7 @@
            (and (fx>= op 212) (fx<= op 216)) (and (fx>= op 249) (fx<= op 260))
            (and (fx>= op 268) (fx<= op 278)) (fx= op 289) (fx= op 290)
            (and (fx>= op 321) (fx<= op 325)) (and (fx>= op 358) (fx<= op 360))
-           (and (fx>= op 366) (fx<= op 370)) (fx= op 387) (and (fx>= op 393) (fx<= op 395)) (fx= op 406) (fx= op 407) (fx= op 419)
+           (and (fx>= op 366) (fx<= op 370)) (fx= op 387) (and (fx>= op 393) (fx<= op 395)) (fx= op 406) (fx= op 407) (fx= op 419) (fx= op 420)
            (and (or (fx= op 81) (fx= op 151)) (pairp (cdr (cdr (cdr (cdr ins))))) (equal (nth 4 ins) 1))
            (and (or (fx= op 210) (fx= op 211)) (fixnump (nth 6 ins)) (or (fx= (nth 6 ins) 2) (fx= (nth 6 ins) 3) (fx= (nth 6 ins) 8)))) 1)
       ((or (fx= op 225) (fx= op 226)) 2) ((or (fx= op 156) (fx= op 262)) 4)
@@ -751,13 +752,13 @@
 
 ;; True when MIR opcode `op` never modifies EFLAGS on x86-64.
 (def xav-fpx-keep-flags-p ((op i64)) -> bool
-  (case op ((0 1 2 3 4 5 6 7 8 14 15 16 17 18 19 79 80 86 87 88 89 90 92 93 94 95 96 142 156 179 259 273 274 275 276 277 278 289 290 291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 366 367 368 369 370 371 372 373 374 375 376 377 378 379 380 381 382 383 384 385 386 387 389 393 394 395 396 397 398 399 400 401 402 403 404 405 406 407 408 409 410 411 412 413 414 415 417 418 419) t) (else nil)))
+  (case op ((0 1 2 3 4 5 6 7 8 14 15 16 17 18 19 79 80 86 87 88 89 90 92 93 94 95 96 142 156 179 259 273 274 275 276 277 278 289 290 291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 366 367 368 369 370 371 372 373 374 375 376 377 378 379 380 381 382 383 384 385 386 387 389 393 394 395 396 397 398 399 400 401 402 403 404 405 406 407 408 409 410 411 412 413 414 415 417 418 419 420) t) (else nil)))
 
 ;; True when MIR opcode `op` writes no stack memory (safe to preserve `[rbp+disp]` spill-slot facts).
 (def- xav-fpx-keep-sm-p ((op i64)) -> bool
   (case op
     ((0 1 2 4 5 6 7 8 10 11 12 13 14 15 16 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 76 79 80
-      82 83 85 86 87 88 89 90 91 92 93 94 95 97 140 141 156 163 179 215 216 217 218 219 220 221 222 223 224 225 226 249 250 251 252 253 254 255 256 257 258 259 260 262 263 264 265 266 268 269 270 271 272 273 274 275 276 277 278 279 280 281 282 283 284 285 286 287 288 289 290 291 293 294 295 296 297 298 299 300 301 302 303 304 305 306 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 326 328 329 330 331 332 333 334 335 336 337 338 339 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 366 367 368 369 370 371 372 373 374 375 376 377 378 379 380 381 382 383 384 385 386 387 388 390 391 392 393 394 395 396 397 398 399 400 401 402 403 404 405 406 407 408 409 410 411 412 413 414 415 416 417 418 419) t)
+      82 83 85 86 87 88 89 90 91 92 93 94 95 97 140 141 156 163 179 215 216 217 218 219 220 221 222 223 224 225 226 249 250 251 252 253 254 255 256 257 258 259 260 262 263 264 265 266 268 269 270 271 272 273 274 275 276 277 278 279 280 281 282 283 284 285 286 287 288 289 290 291 293 294 295 296 297 298 299 300 301 302 303 304 305 306 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 326 328 329 330 331 332 333 334 335 336 337 338 339 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 366 367 368 369 370 371 372 373 374 375 376 377 378 379 380 381 382 383 384 385 386 387 388 390 391 392 393 394 395 396 397 398 399 400 401 402 403 404 405 406 407 408 409 410 411 412 413 414 415 416 417 418 419 420) t)
     (else nil)))
 
 ;; Sound abstract step of MIR feature-guard state `#(gm rm sm-lo cc sm-hi)` across one x86-64 MIR instruction `ins`.
@@ -1331,7 +1332,7 @@
                               (or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)))
                        (fx+ idx 1)
                        blk-start)))
-       (if (or (not (numberp op)) (< op 0) (> op 419) (fx= op 149) (fx= op 182))
+       (if (or (not (numberp op)) (< op 0) (> op 420) (fx= op 149) (fx= op 182))
          (values nil 0)
          (bind (rmask wmask _xrm _xwm) (xav-amir-rw-masks ins)
            (bind (d1 tk1)

@@ -53,6 +53,11 @@
         ((equal op 16) (xa-xao-text-ripop 139 (nth 1 ins) (nth 2 ins) pos rem tbl chs defs rels))
         ((equal op 17) (xa-xao-text-ripop 137 (nth 2 ins) (nth 1 ins) pos rem tbl chs defs rels))
         ((equal op 180) (xa-xao-text-movdqu-xrip (nth 1 ins) (nth 2 ins) pos rem tbl chs defs rels))
+        ((equal op 420)
+         (let ((ymm (nth 1 ins)) (lbl (nth 2 ins)) (kind (nth 3 ins)))
+           (if (not (xa-sb-has-p lbl tbl))
+             (xa-xao-text-loop rem (+ pos 9) tbl (xa-enc-vbcast-yrip-ext ymm kind chs) defs (cons (cons (+ pos 5) lbl) rels))
+             (xa-xao-text-loop rem (+ pos 9) tbl (xa-enc-vbcast-yrip-raw ins pos tbl chs) defs rels))))
         (t
          (let* ((sz (xa-inst-size ins pos)) (nchs (xa-enc-inst-raw ins pos tbl chs)))
            (xa-xao-text-loop rem (+ pos sz) tbl nchs defs rels)))))))
@@ -114,6 +119,9 @@
                 (sz (if (fx= (xa-reg-hi (xa-chk-reg16 xmm "movdqu-xrip")) 1) 9 8)))
            (xa-xaoa-x64-span-loop rem (+ pos sz) base tbl (xa-enc-movdqu-xrip-ext xmm chs) defs
              (cons (list 1 (+ base (+ pos (- sz 4))) lbl) rels))))
+        ((equal op 420)
+         (xa-xaoa-x64-span-loop rem (+ pos 9) base tbl (xa-enc-vbcast-yrip-ext (nth 1 ins) (nth 3 ins) chs) defs
+           (cons (list 1 (+ base (+ pos 5)) (nth 2 ins)) rels)))
         (t
          (let* ((sz (xa-inst-size ins pos)) (nchs (xa-enc-inst-raw ins pos tbl chs)))
            (xa-xaoa-x64-span-loop rem (+ pos sz) base tbl nchs defs rels)))))))
