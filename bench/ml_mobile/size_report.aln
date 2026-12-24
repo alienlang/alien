@@ -245,12 +245,13 @@
     (sh/exec-cmd (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" tgt "--hidden" "-Os"
                                "--file" src "--quoted-def" qdef "--out-obj" out) minos) "")))
 
-;; All profiles use scalar, math and sample. Only vision and full need the fourth leaf.
+;; All profiles use scalar, math and sample; vision/full include vision, speech/full include speech.
 (def- e10-shipping-specs () -> (list (list str))
   (list (list "lib/ml_mobile_scalar_native.aln" "xa-mlm-scalar-e10-src" "scalar")
         (list "lib/ml_mobile_math_native.aln" "xa-mlm-math-e10-src" "math")
         (list "lib/ml_mobile_sample_native.aln" "xa-mlm-sample-e10-src" "sample")
-        (list "lib/ml_mobile_vision_native.aln" "xa-mlm-vision-e10-src" "vision")))
+        (list "lib/ml_mobile_vision_native.aln" "xa-mlm-vision-e10-src" "vision")
+        (list "lib/ml_mobile_speech_native.aln" "xa-mlm-speech-e10-src" "speech")))
 
 ;; Compile the shipping leaves once per target and propagate the first error.
 (def- build-e10-set-loop ((specs (list (list str))) (tgt str) (dir str) (sfx str) (acc (list str)))
@@ -264,15 +265,20 @@
         (build-e10-set-loop (cdr specs) tgt dir sfx (cons out acc))
         (cons r nil)))))
 
-;; Include the full math object exactly once, including in both Metal archives.
+;; Include the full math object once, keeping speech/vision leaves strictly out of unrelated profiles.
 (def- e10-prof-objs ((e10 (list str)) (prof str)) -> (list str)
-  (if (or (equal prof "text") (equal prof "speech")) (list (nth 0 e10) (nth 1 e10) (nth 2 e10)) e10))
+  (cond
+    ((equal prof "text") (list (nth 0 e10) (nth 1 e10) (nth 2 e10)))
+    ((equal prof "vision") (list (nth 0 e10) (nth 1 e10) (nth 2 e10) (nth 3 e10)))
+    ((equal prof "speech") (list (nth 0 e10) (nth 1 e10) (nth 2 e10) (nth 4 e10)))
+    (t e10)))
 
 ;; Select component-specific Wave E10 leaf object(s) matching component name.
 (def- e10-comp-objs ((e10 (list str)) (name str)) -> (list str)
   (cond
     ((equal name "text-kernels") (list (nth 0 e10)))
-    ((or (equal name "attn-norms-ops") (equal name "speech-ops-whisper")) (list (nth 1 e10)))
+    ((equal name "attn-norms-ops") (list (nth 1 e10)))
+    ((equal name "speech-ops-whisper") (list (nth 1 e10) (nth 4 e10)))
     ((equal name "sampler-tok-decode") (list (nth 2 e10)))
     ((equal name "vision-ops") (list (nth 3 e10)))
     (t nil)))

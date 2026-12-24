@@ -1,7 +1,7 @@
 ;;; tests/ml_mobile/rt_speech_e2e.aln -- Pure-Alien hosted Whisper & Silero VAD v5 E2E/state harness.
 ;;; Compiled via `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io` and linked against
 ;;; libampk plus the minimal white-box bridge (speech_harness.c) and optional `alloc_interpose.c`.
-;;; Replaces all hosted subcommands (`diff-ops`, `whisper-e2e`, `whisper-state`, `vad-e2e`).
+;;; Includes a direct leaf ABI check alongside the differential and end-to-end subcommands.
 
 (import rt_ffi_common :as fc)
 (import rt_mini_diff :as md)
@@ -976,11 +976,65 @@
     (fc/xfree ca) (fc/xfree cm) (fc/xfree ct)
     ret))
 
-;; Native binary entrypoint: diff-ops | whisper-e2e | whisper-state | vad-e2e.
+;; Call the production slice ABI directly, bypassing the plan validator and C row dispatch.
+(extern-c sp-finite "ampk_speech_e10_check_finite" ((x c-ptr) (n i64)) -> i64)
+(extern-c sp-unary "ampk_speech_e10_unary" ((x c-ptr) (n i64) (y c-ptr) (yn i64) (sig i64)) -> i64)
+(extern-c sp-pad "ampk_speech_e10_reflect_pad"
+  ((x c-ptr) (n i64) (y c-ptr) (yn i64) (l i64) (r i64) (zero i64)) -> i64)
+(extern-c sp-mag "ampk_speech_e10_magnitude" ((x c-ptr) (n i64) (y c-ptr) (yn i64)) -> i64)
+(extern-c sp-tw "ampk_speech_e10_fill_twiddles400" ((tw c-ptr) (n i64)) -> i64)
+(extern-c sp-max "ampk_speech_e10_mel_max" ((x c-ptr) (n i64) (cur f32)) -> f32)
+(extern-c sp-scale "ampk_speech_e10_mel_scale" ((x c-ptr) (n i64) (floor-v f32)) -> i64)
+(extern-c sp-frame "ampk_speech_e10_stft_frame"
+  ((x c-ptr) (n i64) (h c-ptr) (hn i64) (tw c-ptr) (tn i64) (out c-ptr) (on i64) (tmp c-ptr) (sn i64)) -> i64)
+(extern-c sp-gates "ampk_speech_e10_lstm_gates"
+  ((g c-ptr) (gn i64) (b c-ptr) (bn i64) (c c-ptr) (cn i64) (ho c-ptr) (hon i64) (co c-ptr) (con i64)
+   (hid i64) (j0 i64)) -> i64)
+
+;; A single negative zero survives. A second zero or an unordered comparison after it produces positive zero.
+(def- mel-zero-p ((x int)) -> bool !ffi
+  (let ((nz (f32-bits->f64 2147483648)))
+    (ffi-write-i32 x 0 -2147483648)
+    (ffi-write-f32 x 4 -1.0) (ffi-write-f32 x 8 -2.0) (ffi-write-f32 x 12 -3.0)
+    (let ((vec-bits (f64->f32-bits (sp-max x 4 -5.0))) (tail-bits (f64->f32-bits (sp-max x 1 -1.0))))
+      (ffi-write-i32 x 4 -2147483648)
+      (let ((tie (f64->f32-bits (sp-max x 2 -1.0))))
+        (ffi-write-i32 x 0 0) (ffi-write-f32 x 4 -1.0)
+        (let ((mix1 (f64->f32-bits (sp-max x 1 nz))) (mix4 (f64->f32-bits (sp-max x 4 nz))))
+          (ffi-write-i32 x 0 2143289344) (ffi-write-i32 x 4 -2147483648)
+          (and (= vec-bits 2147483648) (= tail-bits 2147483648) (= tie 0) (= mix1 0) (= mix4 0)
+               (= (f64->f32-bits (sp-max x 1 nz)) 0) (= (f64->f32-bits (sp-max x 2 -1.0)) 2147483648)))))))
+
+;; Keep every other argument valid so each malformed length or offset is independently observable.
+(def- leaf-args-p ((x int)) -> bool !ffi
+  (let ((y (ffi-ptr-add x 3200)) (tmp (ffi-ptr-add x 4800)) (co (ffi-ptr-add x 3216)) (err (k-err-arg)))
+    (ffi-memset x 0 11200)
+    (and (= (sp-finite x -1) err) (= (sp-unary x -1 y 1 1) err) (= (sp-pad x -1 y 1 0 0 0) err)
+         (= (sp-mag x 2 y -1) err) (= (sp-tw x -1) err) (= (sp-scale x -1 0.0) err)
+         (= (f64->f32-bits (sp-max x -1 -5.0)) (f64->f32-bits -5.0))
+         (= (sp-frame x 400 x 400 x 268435457 y 201 tmp 1600) err)
+         (= (sp-frame x 400 x 400 x 800 y -1 tmp 1600) err)
+         (= (sp-gates x 4 x 0 x 1 y 536870913 co 1 1 0) err)
+         (= (sp-gates x 4 x 0 x 1 y 1 co 536870913 1 0) err)
+         (= (sp-gates x 4 x 0 x 1 y 1 co 1 1 9223372036854775807) err)
+         (= (sp-gates x 4 x -1 x 1 y 1 co 1 1 0) err)
+         (= (sp-gates x 4 x 0 (ffi-ptr-add x 16) 1 y 1 co 1 2 1) (k-ok)))))
+
+;; Use real backing storage for a full frame and check the scalar return bits without float equality.
+(def- cmd-leaf-checks () -> i64 (!io !ffi)
+  (let* ((x (fc/xalloc 11200)) (ok (not (= x 0)))
+         (args-ok (and ok (leaf-args-p x))) (mel-ok (and ok (mel-zero-p x))))
+    (fc/xfree x)
+    (cond ((not args-ok) (print-err "[FAIL] speech direct slice or chunk bounds") 1)
+          ((not mel-ok) (print-err "[FAIL] speech direct mel_max signed zero / NaN") 1)
+          (t (print "[PASS] speech direct leaves: slice caps, chunk bounds, mel_max signed zero and NaN") 0))))
+
+;; Native binary entrypoint: direct leaf, differential and E2E checks.
 (def main () -> i64 (!io !ffi)
   (let* ((av (sys-argv))
          (ac (len av)))
     (cond
+      ((and (fx= ac 2) (equal (nth 1 av) "leaf-checks")) (cmd-leaf-checks))
       ((and (fx= ac 3) (equal (nth 1 av) "diff-ops"))
        (sdiff/cmd-diff-ops (nth 2 av)))
       ((and (fx= ac 4) (equal (nth 1 av) "whisper-e2e"))
@@ -996,4 +1050,4 @@
          (if (or (fx<= st 0) (not (or (equal ca "0") (equal ca "1"))))
            (progn (print-err "usage: rt_speech_e2e vad-e2e <biased> <unbiased> <ovf> <steps> <0|1>") 2)
            (cmd-vad-e2e (nth 2 av) (nth 3 av) (nth 4 av) st (equal ca "1")))))
-      (t (progn (print-err "usage: rt_speech_e2e <diff-ops|whisper-e2e|whisper-state|vad-e2e> ...") 2)))))
+      (t (progn (print-err "usage: rt_speech_e2e <leaf-checks|diff-ops|whisper-e2e|whisper-state|vad-e2e> ...") 2)))))

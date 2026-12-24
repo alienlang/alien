@@ -203,9 +203,9 @@
   (if (null names) nil
     (cons (sh/path-join wd (cat "mlm_fp_" (car names) ".o")) (mlm-fp-objs wd (cdr names)))))
 
-;; Runtime harnesses include all four FP/SIMD leaves.
+;; Runtime harnesses include all five FP/SIMD leaves.
 (def- mlm-fp-names () -> (list str)
-  (list "scalar" "math" "sample" "vision"))
+  (list "scalar" "math" "sample" "vision" "speech"))
 
 ;; The pure-Alien ml_mobile tests/ml_mobile/<stem>.aln harness objects as (stem flags caps), in build order.
 (def- mlm-rt-rows () -> (list (list any))

@@ -95,6 +95,12 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
         thin C11 `ext/ml_mobile/ampk_tok.c`).
       - `whisper_native.o` from `lib/ml_mobile_whisper_native.aln` (Whisper META tail validation, prompt grammar
         DFA, and integer `LOGIT_RULES` prep; wrapped by thin C11 `ext/ml_mobile/ampk_whisper.c`).
+  - 5 freestanding FP/SIMD leaves built via `build/alien --alien-s --allow-fp-simd --hidden -Os --verify-ir`:
+    - `scalar_e10_native.o`, `math_e10_native.o`, `sample_e10_native.o`, `vision_e10_native.o`, and
+      `speech_e10_native.o` (`lib/ml_mobile_speech_native.aln`: finite scan, fused v128 RELU/SIGMOID,
+      REFLECT_PAD, inline-sqrt MAGNITUDE, 400-pt 5*5*4*4 Stockham STFT_POWER + default twiddles, v128
+      MEL_LOG max/scale, and batched v128 LSTM gates; wrapped by thin C11 `ext/ml_mobile/ampk_ops_speech.c`
+      and excluded from standalone text and vision profiles).
 - **ISA flags & dispatch:** exact per-unit `-march` flags; runtime gating via `getauxval(AT_HWCAP/2)` (Linux/Android) and `sysctl` (Apple); Android linked with `-Wl,-z,max-page-size=16384` ([multi-target guide](../../multi-target.md#2-object-emission-library-mode--host-link-flags)).
 - **Public API & state machines (`ampk.h`):** lifecycle `ampk_open_{path,fd,reader}`, `ampk_budget`, `ampk_verify_hash`, `ampk_close`; errors populate `ampk_err` (`AMPK_ERR_{FORMAT,ARG,UNSUPPORTED,MEMORY,NONFINITE,RANGE,BACKEND,MAP,MASKED}`).
   - Text machine (`EMPTY` / `READY` / `NO_LOGITS` / `POISONED`): `ampk_prefill`, `ampk_append`, `ampk_sample`, `ampk_logits`, `ampk_reset(keep_pos)`. Whisper gates the decoder behind `ENC_NONE` / `ENC_VALID` (`ampk_audio_encode`) and enforces Whisper prompt grammar.
