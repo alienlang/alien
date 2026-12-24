@@ -4,6 +4,7 @@
 (module surface.parse_types
   (export
     ps-new ps-new-with-src ps-kind ps-text ps-start ps-end ps-line ps-col ps-lead ps-trail
+    ps-toks ps-idx ps-len ps-has-pend ps-seek
     ps-depth ps-with-depth ps-in-loop ps-with-in-loop
     ps-next ps-peek-kind ps-peek-text ps-peek-start ps-is-kw ps-eof-p
     ps-expect ps-expect-kw ps-expect-gt ps-split-lambda-bar ps-is-colon-p ps-split-colon
@@ -99,6 +100,34 @@
   ;; Returns trailing trivia attached to the current stream head.
   (def ps-trail ((ps ParseState)) -> any
     (if (parsestate-pend ps) nil (lx/tok-trail (parsestate-cur ps))))
+
+  ;; Returns the underlying token vector shared by ps (for zero-alloc index scans when pend is nil).
+  (def ps-toks ((ps ParseState)) -> (vec any)
+    (parsectx-toks (parsestate-ctx ps)))
+
+  ;; Returns the current token index into ps-toks.
+  (def ps-idx ((ps ParseState)) -> i64
+    (parsestate-idx ps))
+
+  ;; Returns the total token count in ps-toks.
+  (def ps-len ((ps ParseState)) -> i64
+    (parsectx-n (parsestate-ctx ps)))
+
+  ;; Returns t iff ps currently holds a split pending token.
+  (def ps-has-pend ((ps ParseState)) -> bool
+    (not (null (parsestate-pend ps))))
+
+  ;; Returns a ParseState positioned at clamped index new-idx (preserving ctx and flags, clearing pend).
+  (def ps-seek ((ps ParseState) (new-idx i64)) -> ParseState
+    (let* ((ctx (parsestate-ctx ps))
+           (n (parsectx-n ctx))
+           (ni
+             (cond
+               ((fx< new-idx n) new-idx)
+               ((fx> n 0) (fx- n 1))
+               (t 0)))
+           (tok (if (fx> n 0) (vec-ref (parsectx-toks ctx) ni) (lx/make-tok 'eof "" 0 0 1 1 nil nil))))
+      (make-parsestate ctx ni tok nil (parsestate-flags ps))))
 
   ;; Advances the stream by one token in O(1) via compact 5-field struct alloc and inline typed vec-ref.
   (def ps-next ((ps ParseState)) -> ParseState
@@ -363,13 +392,20 @@
 
   ;; ---- Identifiers, qualified names & effects ----
 
-  ;; Parses a plain or backtick raw identifier returning #(name is-raw l0 c0 l1 c1 lead trail ps1).
-  (def parse-ident-text ((ps any)) -> any
-    (let ((k (ps-kind ps)))
+  ;; Parses a plain or backtick raw identifier returning #(name is-raw l0 c0 l1 c1 lead trail ps1) (zero elc vec alloc).
+  (def parse-ident-text ((ps ParseState)) -> any
+    (let* ((c (parsestate-cur ps))
+           (k (lx/tok-kind c)))
       (if (or (eq k 'ident) (eq k 'raw-ident))
-        (let ((elc (tok-end-lc ps)))
-          (vec (ps-text ps) (eq k 'raw-ident) (ps-line ps) (ps-col ps)
-               (at elc 0) (at elc 1) (ps-lead ps) (ps-trail ps) (ps-next ps)))
+        (let* ((ln (lx/tok-line c))
+               (cl (lx/tok-col c))
+               (w (fx- (lx/tok-end c) (lx/tok-start c)))
+               (c1 (fx+ cl (if (fx> w 0) w 1)))
+               (has-p (not (null (parsestate-pend ps)))))
+          (vec (lx/tok-text c) (eq k 'raw-ident) ln cl ln c1
+               (if has-p nil (lx/tok-lead c))
+               (if has-p nil (lx/tok-trail c))
+               (ps-next ps)))
         (p-fail ps "expected identifier"))))
 
   ;; Parses ident or alias::member returning #(full-name is-qual alias member is-raw l0 c0 l1 c1 lead trail ps1).

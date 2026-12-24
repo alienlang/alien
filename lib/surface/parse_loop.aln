@@ -13,6 +13,7 @@
     env-check-case-collision env-lookup-loop env-lookup-local env-is-const-p env-note-use
     prescan-scope finalize-loop)
 
+  (import surface.lex :as lx)
   (import surface.sexpr :as sx)
   (import surface.smap :as sm)
   (import surface.emit :as em)
@@ -91,27 +92,60 @@
   (def p-lcall ((loop-folded str) (args any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (lead any) (trail any)) -> any
     (vec 'lcall loop-folded args l0 c0 l1 c1 lead trail nil (fx+ 1 (max-pnode-depth args 0)) nil nil))
 
-  ;; Converts a PNode tree into an EmitNode tree reusing cached depth and leaf nodes directly, enforcing depth <= 512.
+  ;; True iff every child PNode in xs is already a leaf EmitNode ('atom, 'raw, or 'cmt) needing zero conversion.
+  (def- all-leaf-pnodes-p ((xs (list any))) -> bool
+    (if (null xs)
+      t
+      (let ((tag (vec-ref (car xs) 0)))
+        (if (or (eq tag 'atom) (eq tag 'raw) (eq tag 'cmt))
+          (all-leaf-pnodes-p (cdr xs))
+          nil))))
+
+  ;; Inline 1..4 element list reversal before falling back to reverse (cuts rt_b_reverse on small AST lists).
+  (def- rev-emit-list ((xs (list any))) -> (list any)
+    (if (null xs)
+      nil
+      (let ((r1 (cdr xs)))
+        (if (null r1)
+          xs
+          (let ((r2 (cdr r1)))
+            (if (null r2)
+              (cons (car r1) (cons (car xs) nil))
+              (let ((r3 (cdr r2)))
+                (if (null r3)
+                  (cons (car r2) (cons (car r1) (cons (car xs) nil)))
+                  (reverse xs)))))))))
+
+  ;; Converts a PNode tree into an EmitNode tree reusing cached depth and leaf/leaf-list nodes directly, enforcing depth <= 512.
   (def pnode->emit ((pn any)) -> any
     (let ((d (pnode-depth pn)))
       (if (fx> d 512)
         (pt/p-fail-at (at pn 2) (at pn 3) "nesting depth exceeds maximum (512)")
-        (let ((tag (at pn 0)))
+        (let ((tag (vec-ref pn 0)))
           (cond
             ((or (eq tag 'atom) (eq tag 'raw) (eq tag 'cmt)) pn)
-            ((eq tag 'emit) (at pn 1))
-            ((eq tag 'quote)
-             (p-let* ((inner (pnode->emit (at pn 1))))
-               (em/mk-emit-node-depth 'quote inner (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9) d)))
+            ((eq tag 'emit) (vec-ref pn 1))
             ((or (eq tag 'list) (eq tag 'vec))
-             (p-let* ((items (pnodes->emits (at pn 1))))
-               (em/mk-emit-node-depth tag items (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7) (at pn 8) (at pn 9) d)))
+             (let ((raw-items (vec-ref pn 1)))
+               (if (all-leaf-pnodes-p raw-items)
+                 pn
+                 (p-let* ((items (pnodes->emits raw-items)))
+                   (em/mk-emit-node-depth tag items (vec-ref pn 2) (vec-ref pn 3) (vec-ref pn 4) (vec-ref pn 5)
+                                          (vec-ref pn 6) (vec-ref pn 7) (vec-ref pn 8) (vec-ref pn 9) d)))))
+            ((eq tag 'quote)
+             (let ((sub (vec-ref pn 1))
+                   (st (vec-ref (vec-ref pn 1) 0)))
+               (if (or (eq st 'atom) (eq st 'raw) (eq st 'cmt))
+                 pn
+                 (p-let* ((inner (pnode->emit sub)))
+                   (em/mk-emit-node-depth 'quote inner (vec-ref pn 2) (vec-ref pn 3) (vec-ref pn 4) (vec-ref pn 5)
+                                          (vec-ref pn 6) (vec-ref pn 7) (vec-ref pn 8) (vec-ref pn 9) d)))))
             (t (pt/p-fail-at (at pn 3) (at pn 4) "internal error: unresolved loop call placeholder")))))))
 
   ;; Tail-recursively converts PNodes in xs to EmitNodes in reverse accumulator acc.
   (def- pnodes->emits-loop ((xs (list any)) (acc (list any))) -> any
     (if (null xs)
-      (reverse acc)
+      (rev-emit-list acc)
       (p-let* ((h (pnode->emit (car xs))))
         (pnodes->emits-loop (cdr xs) (cons h acc)))))
 
@@ -391,17 +425,33 @@
         (and (eq open-k 'lbrace) (eq k 'hash-lbrace))
         (and (eq open-k 'lbrack) (eq k 'hash-lbrack))))
 
-  ;; Skips one balanced {...}/#{...}, (...), or [...]/#[...] group starting at the opening delimiter.
+  ;; Zero-alloc index scan skipping one balanced group over token vector toks[i..n).
+  (def- skip-balanced-vec ((toks (vec any)) (i i64) (n i64) (open-k sym) (close-k sym) (depth i64)) -> i64
+    (if (fx>= i n)
+      (if (fx> n 0) (fx- n 1) 0)
+      (let ((k (lx/tok-kind (vec-ref toks i))))
+        (cond
+          ((eq k 'eof) i)
+          ((open-matches-p k open-k) (skip-balanced-vec toks (fx+ i 1) n open-k close-k (fx+ depth 1)))
+          ((eq k close-k)
+           (if (fx<= depth 1)
+             (if (fx< (fx+ i 1) n) (fx+ i 1) i)
+             (skip-balanced-vec toks (fx+ i 1) n open-k close-k (fx- depth 1))))
+          (t (skip-balanced-vec toks (fx+ i 1) n open-k close-k depth))))))
+
+  ;; Skips one balanced {...}/#{...}, (...), or [...]/#[...] group starting at the opening delimiter (zero-alloc when pend=nil).
   (def- skip-balanced ((ps any) (open-k sym) (close-k sym) (depth i64)) -> any
-    (let ((k (pt/ps-kind ps)))
-      (cond
-        ((eq k 'eof) ps)
-        ((open-matches-p k open-k) (skip-balanced (pt/ps-next ps) open-k close-k (fx+ depth 1)))
-        ((eq k close-k)
-         (if (fx<= depth 1)
-           (pt/ps-next ps)
-           (skip-balanced (pt/ps-next ps) open-k close-k (fx- depth 1))))
-        (t (skip-balanced (pt/ps-next ps) open-k close-k depth)))))
+    (if (not (pt/ps-has-pend ps))
+      (pt/ps-seek ps (skip-balanced-vec (pt/ps-toks ps) (pt/ps-idx ps) (pt/ps-len ps) open-k close-k depth))
+      (let ((k (pt/ps-kind ps)))
+        (cond
+          ((eq k 'eof) ps)
+          ((open-matches-p k open-k) (skip-balanced (pt/ps-next ps) open-k close-k (fx+ depth 1)))
+          ((eq k close-k)
+           (if (fx<= depth 1)
+             (pt/ps-next ps)
+             (skip-balanced (pt/ps-next ps) open-k close-k (fx- depth 1))))
+          (t (skip-balanced (pt/ps-next ps) open-k close-k depth))))))
 
   ;; Clamps decremented angle-bracket depth >= 0.
   (def- dec-lt ((d i64) (n i64)) -> i64
@@ -921,14 +971,59 @@
                                   (if is-new (cons fnm refs) refs))))
         (t (collect-authored-refs (pt/ps-next ps) stop-rbrace bdepth adecls rseen refs)))))
 
+  ;; Zero-alloc index scan over toks[i..n) reserving authored ident/raw-ident/sexp symbols (skips rseen/refs when no wildcards).
+  (def- collect-authored-refs-vec ((toks (vec any)) (i i64) (n i64) (stop-rbrace bool) (bdepth i64)
+                                   (need-refs bool) (adecls any) (rseen any) (refs (list str))) -> any
+    (if (fx>= i n)
+      (vec adecls refs rseen)
+      (let* ((tok (vec-ref toks i))
+             (k (lx/tok-kind tok)))
+        (cond
+          ((eq k 'eof) (vec adecls refs rseen))
+          ((and stop-rbrace (fx= bdepth 0) (eq k 'rbrace)) (vec adecls refs rseen))
+          ((or (eq k 'ident) (eq k 'raw-ident))
+           (let* ((txt (lx/tok-text tok))
+                  (ad0 (if (and (eq k 'ident) (fx= (len txt) 4) (fx= (byte txt 0) 115) (equal txt "sexp")
+                                (fx< (fx+ i 2) n)
+                                (eq (lx/tok-kind (vec-ref toks (fx+ i 1))) 'lparen)
+                                (eq (lx/tok-kind (vec-ref toks (fx+ i 2))) 'str))
+                         (reserve-sexp-syms (lx/tok-text (vec-ref toks (fx+ i 2))) adecls)
+                         adecls)))
+             (cond
+               ((not need-refs)
+                (if (has ad0 txt)
+                  (collect-authored-refs-vec toks (fx+ i 1) n stop-rbrace bdepth nil ad0 rseen refs)
+                  (let ((fnm (sx/sym-ascii-fold txt)))
+                    (collect-authored-refs-vec toks (fx+ i 1) n stop-rbrace bdepth nil
+                                               (if (has ad0 fnm) ad0 (put ad0 fnm t)) rseen refs))))
+               ((has rseen txt)
+                (collect-authored-refs-vec toks (fx+ i 1) n stop-rbrace bdepth t
+                                           (if (has ad0 txt) ad0 (put ad0 txt t)) rseen refs))
+               (t
+                (let* ((fnm (sx/sym-ascii-fold txt))
+                       (ad1 (if (has ad0 fnm) ad0 (put ad0 fnm t)))
+                       (is-new (not (has rseen fnm))))
+                  (collect-authored-refs-vec toks (fx+ i 1) n stop-rbrace bdepth t ad1
+                                             (if is-new (put rseen fnm t) rseen)
+                                             (if is-new (cons fnm refs) refs)))))))
+          ((or (eq k 'lbrace) (eq k 'hash-lbrace))
+           (collect-authored-refs-vec toks (fx+ i 1) n stop-rbrace (fx+ bdepth 1) need-refs adecls rseen refs))
+          ((eq k 'rbrace)
+           (collect-authored-refs-vec toks (fx+ i 1) n stop-rbrace (if (fx> bdepth 0) (fx- bdepth 1) 0) need-refs adecls rseen refs))
+          (t (collect-authored-refs-vec toks (fx+ i 1) n stop-rbrace bdepth need-refs adecls rseen refs))))))
+
   ;; Runs the O(N) scope pre-pass, pre-resolving wildcard imports in <= 2*min(actual-ref-probes, wexp) for strict O(1) lookups.
   (def prescan-scope ((ps any) (stop-rbrace bool) (inherit-forbid bool) (ext-mod-info any)) -> any
     (let ((mm0 (if (null ext-mod-info) (map) (at ext-mod-info 0)))
           (ow0 (if (null ext-mod-info) (map) (at ext-mod-info 1))))
       (p-let* ((r (prescan-loop ps stop-rbrace (map) (map) (map) (map) (map) mm0 ow0 nil inherit-forbid)))
-        (let* ((cr (collect-authored-refs ps stop-rbrace 0 (at r 3) (map) nil))
-               (wctx (at r 8))
-               (pr (if (fx> (at wctx 0) 0)
+        (let* ((wctx (at r 8))
+               (need-refs (fx> (at wctx 0) 0))
+               (cr (if (not (pt/ps-has-pend ps))
+                     (collect-authored-refs-vec (pt/ps-toks ps) (pt/ps-idx ps) (pt/ps-len ps)
+                                                stop-rbrace 0 need-refs (at r 3) (map) nil)
+                     (collect-authored-refs ps stop-rbrace 0 (at r 3) (map) nil)))
+               (pr (if need-refs
                      (pre-resolve-wild-refs (at cr 1) (at cr 2) wctx (at r 0) (at r 2) (at wctx 4))
                      (vec (at r 0) (at r 2)))))
           (vec (at pr 0) (at r 1) (at pr 1) (at cr 0) (at r 4) (at r 5) (at r 6) (at r 7) nil)))))

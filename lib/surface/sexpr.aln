@@ -371,7 +371,7 @@
   (def- read-line-comment ((s str) (idx i64) (n i64) (line i64) (col i64)) -> (values i64 any)
     (let* ((k (count-semis s idx n 0))
            (body (fx+ idx k))
-           (nl (string-find s "\n" body))
+           (nl (bytes-find-byte s body 10))
            (eol (if (fx< nl 0) n nl))
            (tend (if (and (fx> eol body) (fx= (byte s (fx- eol 1)) 13)) (fx- eol 1) eol)))
       (values eol (vec line col (semi-kind k) (sub s body tend)))))
@@ -499,6 +499,21 @@
          (make-snode 'f64 raw raw idx end line col lead nil))
         (t (make-snode 'sym (if has-up (sym-ascii-fold raw) raw) raw idx end line col lead nil)))))
 
+  ;; Inline 1..4 element list reversal before falling back to reverse (cuts rt_b_reverse on S-expr forms).
+  (def- rev-snode-list ((xs list)) -> list
+    (if (null xs)
+      nil
+      (let ((r1 (cdr xs)))
+        (if (null r1)
+          xs
+          (let ((r2 (cdr r1)))
+            (if (null r2)
+              (cons (car r1) (cons (car xs) nil))
+              (let ((r3 (cdr r2)))
+                (if (null r3)
+                  (cons (car r2) (cons (car r1) (cons (car xs) nil)))
+                  (reverse xs)))))))))
+
   ;; Builds the SNode for a closed (...) or #(...) frame (fast reverse when kind has no dot-marker bit 4).
   (def- close-frame-node ((kind i64) (ritems list) (fstart i64) (end i64)
                           (fline i64) (fcol i64) (flead list) (pre-close list)) -> any
@@ -514,7 +529,7 @@
            (make-snode (if is-vec 'vec 'nil) nil raw fstart end fline fcol flead nil)))
         ((fx= (fxand kind 4) 0)
          (let ((r2 (if (null pre-close) ritems (attach-pre-close-comments ritems pre-close))))
-           (make-snode (if is-vec 'vec 'list) (reverse r2) "" fstart end fline fcol flead nil)))
+           (make-snode (if is-vec 'vec 'list) (rev-snode-list r2) "" fstart end fline fcol flead nil)))
         ((and (fx= kind 5) (frame-dot-penult-p ritems))
          (let* ((r2 (if (null pre-close) ritems (attach-pre-close-comments ritems pre-close)))
                 (tail (undot-item (car r2)))
