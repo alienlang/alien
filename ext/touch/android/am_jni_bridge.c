@@ -65,12 +65,7 @@ static inline void am_mutex_unlock(am_mutex_t *m) { (void)pthread_mutex_unlock(m
 #define JNI_FN(name) JNIEXPORT jint JNICALL Java_com_alien_touch_AlienJniBridge_##name
 #define JNI_FN_T(ret, name) JNIEXPORT ret JNICALL Java_com_alien_touch_AlienJniBridge_##name
 
-enum {
-  AM_META_STATUS = 0, AM_META_TOKEN = 1, AM_META_CODE_EPOCH = 2, AM_META_MEASURE_ENV_GEN = 3,
-  AM_META_ROUND = 4, AM_META_VIEW_EPOCH = 5, AM_META_CONSUMED_COUNT = 6,
-  AM_META_TEXT_REV_COUNT = 7, AM_META_SCROLL_ACK_COUNT = 8,
-  AM_META_LEN = 9, AM_META_PAYLOAD_LEN = 9, AM_META_EXT_LEN = 10
-};
+enum { AM_META_TOKEN = 1, AM_META_PAYLOAD_LEN = 9, AM_META_EXT_LEN = 10 };
 enum {
   AM_SLOT_OP_ACQUIRE = 0, AM_SLOT_OP_DESTROY = 1, AM_SLOT_OP_SET_APPLY_OFF = 2,
   AM_SLOT_OP_SET_APPLY_ON = 3, AM_SLOT_OP_FINISH_APPLY = 4, AM_SLOT_OP_RELEASE = 5,
@@ -111,9 +106,8 @@ static AmJniAotEntry g_aot_entries[AM_JNI_MAX_AOT_ENTRIES];
 #endif
 
 /* Compile-time ABI pinning for all structs, fields, enums, and constants mirrored in lib/touch/am_jni_leaf_s.aln. */
-#define AM_JNI_FSZ(T, f) sizeof(((const T *)0)->f)
-#define AM_JNI_U32(T, f) _Generic((((const T *)0)->f), uint32_t: 1, default: 0)
-#define AM_JNI_I64(T, f) _Generic((((const T *)0)->f), int64_t: 1, default: 0)
+#define FIELD(T, f, off, bytes) (offsetof(T, f) == (off) && sizeof(((const T *)0)->f) == (bytes))
+#define TYPED(T, f, off, ty) (FIELD(T, f, off, sizeof(ty)) && _Generic(((const T *)0)->f, ty: 1, default: 0))
 _Static_assert(sizeof(uintptr_t) == 8U && sizeof(size_t) == 8U && sizeof(void *) == 8U &&
                sizeof(bool) == 1U && sizeof(jint) == 4U && sizeof(jlong) == 8U &&
                AM_JNI_MAX_SLOTS == 64U && AM_JNI_MAX_GEN == 0x7FFFFFFFU &&
@@ -122,77 +116,54 @@ _Static_assert(sizeof(uintptr_t) == 8U && sizeof(size_t) == 8U && sizeof(void *)
                AM_SLOT_OP_RESET == 6 && AM_SLOT_OP_INSTALL == 7 &&
                offsetof(AmJniSlot, in_use) == 0U && offsetof(AmJniSlot, busy) == 1U &&
                offsetof(AmJniSlot, apply_in_progress) == 2U && offsetof(AmJniSlot, deferred_destroy) == 3U &&
-               offsetof(AmJniSlot, gen) == 4U && AM_JNI_FSZ(AmJniSlot, gen) == 4U &&
-               offsetof(AmJniSlot, owner_tid) == 8U && AM_JNI_FSZ(AmJniSlot, owner_tid) == 8U &&
-               offsetof(AmJniSlot, app) == 16U && AM_JNI_FSZ(AmJniSlot, app) == 8U, "LP64/AmJniSlot ABI drift");
+               FIELD(AmJniSlot, gen, 4, 4) && FIELD(AmJniSlot, owner_tid, 8, 8) && FIELD(AmJniSlot, app, 16, 8),
+               "LP64/AmJniSlot ABI drift");
 #ifdef AM_JNI_HAS_DEV_TAPE
 _Static_assert(sizeof(AmJniSlot) == 112U && AM_DEV_TAPE_BUF_BYTES == 65536U && sizeof(AmJniPendingTurn) >= 65548U &&
-               offsetof(AmJniPendingTurn, pending_token) == 0U && AM_JNI_FSZ(AmJniPendingTurn, pending_token) == 8U &&
-               offsetof(AmJniPendingTurn, pending_len) == 8U && AM_JNI_FSZ(AmJniPendingTurn, pending_len) == 4U &&
-               offsetof(AmJniPendingTurn, pending) == 12U && AM_JNI_FSZ(AmJniPendingTurn, pending) == 65536U, "DevTape ABI drift");
+               FIELD(AmJniPendingTurn, pending_token, 0, 8) && FIELD(AmJniPendingTurn, pending_len, 8, 4) &&
+               FIELD(AmJniPendingTurn, pending, 12, 65536), "DevTape ABI drift");
 #else
 _Static_assert(sizeof(AmJniSlot) == 96U, "AmJniSlot release stride ABI drift");
 #endif
 #ifdef AM_JNI_ALLOW_MUTABLE_AOT_REGISTRY
 _Static_assert(AM_JNI_MAX_AOT_ENTRIES == 16U && AM_JNI_AOT_NAME_MAX == 128U && sizeof(AmJniAotEntry) == 144U &&
-               offsetof(AmJniAotEntry, in_use) == 0U && offsetof(AmJniAotEntry, name) == 1U &&
-               AM_JNI_FSZ(AmJniAotEntry, name) == 128U && offsetof(AmJniAotEntry, vtable) == 136U &&
-               AM_JNI_FSZ(AmJniAotEntry, vtable) == 8U, "AmJniAotEntry ABI drift");
+               FIELD(AmJniAotEntry, in_use, 0, 1) && FIELD(AmJniAotEntry, name, 1, 128) &&
+               FIELD(AmJniAotEntry, vtable, 136, 8), "AmJniAotEntry ABI drift");
 #endif
-_Static_assert(sizeof(AmPatchEnvelope) == 72U &&
-               offsetof(AmPatchEnvelope, pending_token) == 0U && AM_JNI_FSZ(AmPatchEnvelope, pending_token) == 8U &&
-               offsetof(AmPatchEnvelope, code_epoch) == 8U && AM_JNI_FSZ(AmPatchEnvelope, code_epoch) == 4U &&
-               offsetof(AmPatchEnvelope, measure_env_gen) == 12U && AM_JNI_FSZ(AmPatchEnvelope, measure_env_gen) == 4U &&
-               offsetof(AmPatchEnvelope, patch_bytes) == 16U && AM_JNI_FSZ(AmPatchEnvelope, patch_bytes) == 8U &&
-               offsetof(AmPatchEnvelope, patch_len) == 24U && AM_JNI_FSZ(AmPatchEnvelope, patch_len) == 4U &&
-               offsetof(AmPatchEnvelope, consumed_count) == 28U && AM_JNI_FSZ(AmPatchEnvelope, consumed_count) == 4U &&
-               offsetof(AmPatchEnvelope, consumed_async) == 32U && AM_JNI_FSZ(AmPatchEnvelope, consumed_async) == 8U &&
-               offsetof(AmPatchEnvelope, committed_text_rev_count) == 40U && AM_JNI_FSZ(AmPatchEnvelope, committed_text_rev_count) == 4U &&
-               offsetof(AmPatchEnvelope, committed_text_revs) == 48U && AM_JNI_FSZ(AmPatchEnvelope, committed_text_revs) == 8U &&
-               offsetof(AmPatchEnvelope, committed_scroll_ack_count) == 56U && AM_JNI_FSZ(AmPatchEnvelope, committed_scroll_ack_count) == 4U &&
-               offsetof(AmPatchEnvelope, committed_scroll_acks) == 64U && AM_JNI_FSZ(AmPatchEnvelope, committed_scroll_acks) == 8U &&
-               sizeof(AmMeasureEnvelope) == 32U &&
-               offsetof(AmMeasureEnvelope, pending_token) == 0U && AM_JNI_FSZ(AmMeasureEnvelope, pending_token) == 8U &&
-               offsetof(AmMeasureEnvelope, measure_env_gen) == 8U && AM_JNI_FSZ(AmMeasureEnvelope, measure_env_gen) == 4U &&
-               offsetof(AmMeasureEnvelope, round) == 12U && AM_JNI_FSZ(AmMeasureEnvelope, round) == 2U &&
-               offsetof(AmMeasureEnvelope, ammq_bytes) == 16U && AM_JNI_FSZ(AmMeasureEnvelope, ammq_bytes) == 8U &&
-               offsetof(AmMeasureEnvelope, ammq_len) == 24U && AM_JNI_FSZ(AmMeasureEnvelope, ammq_len) == 4U &&
-               sizeof(AmAsyncReceipt) == 8U && offsetof(AmAsyncReceipt, kind) == 0U && AM_JNI_FSZ(AmAsyncReceipt, kind) == 1U &&
-               offsetof(AmAsyncReceipt, id) == 4U && AM_JNI_FSZ(AmAsyncReceipt, id) == 4U &&
-               sizeof(AmTextRevReceipt) == 8U && offsetof(AmTextRevReceipt, field_id) == 0U && AM_JNI_FSZ(AmTextRevReceipt, field_id) == 4U &&
-               offsetof(AmTextRevReceipt, rev) == 4U && AM_JNI_FSZ(AmTextRevReceipt, rev) == 4U &&
-               sizeof(AmScrollAckReceipt) == 12U && offsetof(AmScrollAckReceipt, list_id) == 0U && AM_JNI_FSZ(AmScrollAckReceipt, list_id) == 4U &&
-               offsetof(AmScrollAckReceipt, origin_scroll_gen) == 4U && AM_JNI_FSZ(AmScrollAckReceipt, origin_scroll_gen) == 4U &&
-               offsetof(AmScrollAckReceipt, sample_seq) == 8U && AM_JNI_FSZ(AmScrollAckReceipt, sample_seq) == 4U,
-               "Envelope/Receipt ABI drift");
-_Static_assert(sizeof(AmAnimHandle) == 4U && offsetof(AmAnimHandle, slot) == 0U && AM_JNI_FSZ(AmAnimHandle, slot) == 2U &&
-               offsetof(AmAnimHandle, generation) == 2U && AM_JNI_FSZ(AmAnimHandle, generation) == 2U &&
-               AM_ANIM_MAX_SLOTS == 64U && AM_ANIM_INVALID_SLOT == 0xFFFFU && AM_ANIM_FMT_Q4 == 0 && AM_ANIM_FMT_Q8 == 1 &&
-               sizeof(AmAnimOut) == 12U && offsetof(AmAnimOut, node_id) == 0U && AM_JNI_FSZ(AmAnimOut, node_id) == 4U &&
-               offsetof(AmAnimOut, prop_kind) == 4U && AM_JNI_FSZ(AmAnimOut, prop_kind) == 1U &&
-               offsetof(AmAnimOut, value_format) == 5U && AM_JNI_FSZ(AmAnimOut, value_format) == 1U &&
-               offsetof(AmAnimOut, settled) == 6U && AM_JNI_FSZ(AmAnimOut, settled) == 1U &&
-               offsetof(AmAnimOut, value) == 8U && AM_JNI_FSZ(AmAnimOut, value) == 4U &&
-               sizeof(AmVarListWindow) == 40U &&
-               offsetof(AmVarListWindow, first_idx) == 0U && AM_JNI_FSZ(AmVarListWindow, first_idx) == 4U && AM_JNI_U32(AmVarListWindow, first_idx) &&
-               offsetof(AmVarListWindow, end_idx) == 4U && AM_JNI_FSZ(AmVarListWindow, end_idx) == 4U && AM_JNI_U32(AmVarListWindow, end_idx) &&
-               offsetof(AmVarListWindow, window_origin_y_q4) == 8U && AM_JNI_FSZ(AmVarListWindow, window_origin_y_q4) == 8U &&
-               offsetof(AmVarListWindow, content_h_q4) == 16U && AM_JNI_FSZ(AmVarListWindow, content_h_q4) == 8U &&
-               offsetof(AmVarListWindow, max_scroll_q4) == 24U && AM_JNI_FSZ(AmVarListWindow, max_scroll_q4) == 8U &&
-               offsetof(AmVarListWindow, clamped_scroll_q4) == 32U && AM_JNI_FSZ(AmVarListWindow, clamped_scroll_q4) == 8U &&
-               sizeof(AmPrimSection) == 24U && offsetof(AmPrimSection, id) == 0U && AM_JNI_FSZ(AmPrimSection, id) == 8U && AM_JNI_I64(AmPrimSection, id) &&
-               offsetof(AmPrimSection, top) == 8U && AM_JNI_FSZ(AmPrimSection, top) == 8U && AM_JNI_I64(AmPrimSection, top) &&
-               offsetof(AmPrimSection, height) == 16U && AM_JNI_FSZ(AmPrimSection, height) == 8U && AM_JNI_I64(AmPrimSection, height) &&
-               AM_OK == 0 && AM_STATUS_MEASURE_PENDING == 1 && AM_STATUS_PATCH_PENDING == 2 &&
+_Static_assert(sizeof(AmPatchEnvelope) == 72 && sizeof(AmMeasureEnvelope) == 32 &&
+    FIELD(AmPatchEnvelope, pending_token, 0, 8) && FIELD(AmPatchEnvelope, code_epoch, 8, 4) &&
+    FIELD(AmPatchEnvelope, measure_env_gen, 12, 4) && FIELD(AmPatchEnvelope, patch_bytes, 16, 8) &&
+    FIELD(AmPatchEnvelope, patch_len, 24, 4) && FIELD(AmPatchEnvelope, consumed_count, 28, 4) &&
+    FIELD(AmPatchEnvelope, consumed_async, 32, 8) && FIELD(AmPatchEnvelope, committed_text_rev_count, 40, 4) &&
+    FIELD(AmPatchEnvelope, committed_text_revs, 48, 8) && FIELD(AmPatchEnvelope, committed_scroll_ack_count, 56, 4) &&
+    FIELD(AmPatchEnvelope, committed_scroll_acks, 64, 8) && FIELD(AmMeasureEnvelope, pending_token, 0, 8) &&
+    FIELD(AmMeasureEnvelope, measure_env_gen, 8, 4) && FIELD(AmMeasureEnvelope, round, 12, 2) &&
+    FIELD(AmMeasureEnvelope, ammq_bytes, 16, 8) && FIELD(AmMeasureEnvelope, ammq_len, 24, 4) &&
+    sizeof(AmAsyncReceipt) == 8 && FIELD(AmAsyncReceipt, kind, 0, 1) && FIELD(AmAsyncReceipt, id, 4, 4) &&
+    sizeof(AmTextRevReceipt) == 8 && FIELD(AmTextRevReceipt, field_id, 0, 4) && FIELD(AmTextRevReceipt, rev, 4, 4) &&
+    sizeof(AmScrollAckReceipt) == 12 && FIELD(AmScrollAckReceipt, list_id, 0, 4) &&
+    FIELD(AmScrollAckReceipt, origin_scroll_gen, 4, 4) && FIELD(AmScrollAckReceipt, sample_seq, 8, 4),
+    "Envelope/Receipt ABI drift");
+_Static_assert(sizeof(AmAnimHandle) == 4 && FIELD(AmAnimHandle, slot, 0, 2) && FIELD(AmAnimHandle, generation, 2, 2) &&
+    AM_ANIM_MAX_SLOTS == 64 && AM_ANIM_INVALID_SLOT == 0xFFFF && AM_ANIM_FMT_Q4 == 0 && AM_ANIM_FMT_Q8 == 1 &&
+    sizeof(AmAnimOut) == 12 && FIELD(AmAnimOut, node_id, 0, 4) && FIELD(AmAnimOut, prop_kind, 4, 1) &&
+    FIELD(AmAnimOut, value_format, 5, 1) && FIELD(AmAnimOut, settled, 6, 1) && FIELD(AmAnimOut, value, 8, 4) &&
+    sizeof(AmVarListWindow) == 40 && TYPED(AmVarListWindow, first_idx, 0, uint32_t) &&
+    TYPED(AmVarListWindow, end_idx, 4, uint32_t) && FIELD(AmVarListWindow, window_origin_y_q4, 8, 8) &&
+    FIELD(AmVarListWindow, content_h_q4, 16, 8) && FIELD(AmVarListWindow, max_scroll_q4, 24, 8) &&
+    FIELD(AmVarListWindow, clamped_scroll_q4, 32, 8) && sizeof(AmPrimSection) == 24 &&
+    TYPED(AmPrimSection, id, 0, int64_t) && TYPED(AmPrimSection, top, 8, int64_t) &&
+    TYPED(AmPrimSection, height, 16, int64_t), "Anim/VarList/Prim ABI drift");
+#undef FIELD
+#undef TYPED
+_Static_assert(AM_OK == 0 && AM_STATUS_MEASURE_PENDING == 1 && AM_STATUS_PATCH_PENDING == 2 &&
                AM_ERR_INVALID == -1 && AM_ERR_OOM == -7 && AM_ERR_WRONG_THREAD == -20 &&
                AM_ERR_BUSY == -21 && AM_ERR_VERIFY == -22 && AM_ERR_PAYLOAD_TOO_LARGE == -27 &&
                AM_PROFILE_LEGACY_V1 == 0 && AM_PROFILE_WAVE3_V1 == 1 && AM_PROFILE_UI_V1 == 2 && AM_PROFILE_MAX == 2 &&
                AM_PATCH_BUF_BYTES == 4194304U && AM_BC_MAX_BYTES == 4194304U && AM_VARLIST_MAX_ITEMS == 65536U &&
-               AM_META_STATUS == 0 && AM_META_TOKEN == 1 && AM_META_CODE_EPOCH == 2 && AM_META_MEASURE_ENV_GEN == 3 &&
-               AM_META_ROUND == 4 && AM_META_VIEW_EPOCH == 5 && AM_META_CONSUMED_COUNT == 6 &&
-               AM_META_TEXT_REV_COUNT == 7 && AM_META_SCROLL_ACK_COUNT == 8 && AM_META_PAYLOAD_LEN == 9 &&
-               AM_META_EXT_LEN == 10 && AM_VARLIST_COORD_MAX == INT64_C(70368744177664) &&
-               AM_PRIM_MAX_EXTENT_Q4 == INT64_C(1000000000), "Anim/VarList/Prim/Const ABI drift");
+               AM_META_TOKEN == 1 && AM_META_PAYLOAD_LEN == 9 && AM_META_EXT_LEN == 10 &&
+               AM_VARLIST_COORD_MAX == INT64_C(70368744177664) && AM_PRIM_MAX_EXTENT_Q4 == INT64_C(1000000000),
+               "JNI constant ABI drift");
 
 static inline int64_t slot_op_code(int op) { return (int64_t)sizeof(AmJniSlot) | ((int64_t)op << 16); }
 static AmApp *slot_detach(uint32_t idx) {
@@ -301,11 +272,13 @@ static void throw_java_exception(JNIEnv *env, const char *cls_name, const char *
   jclass cls = (*env)->FindClass(env, cls_name);
   if (cls) { if (!(*env)->ExceptionCheck(env)) (*env)->ThrowNew(env, cls, msg); (*env)->DeleteLocalRef(env, cls); }
 }
-static int copy_in_bytes_slice(JNIEnv *env, jbyteArray arr, jsize req_len, bool full, size_t max_b,
+/* Keep the JNI allocation and exception paths shared across all copy sites, including constant-sized ones. */
+enum { AM_COPY_BYTECODE = 2 };
+__attribute__((noinline))
+static int copy_in_bytes_slice(JNIEnv *env, jbyteArray arr, int64_t req_len, int mode, size_t max_b,
                                uint8_t *sbuf, size_t scap, uint8_t **out_buf, size_t *out_len) {
   *out_buf = NULL; *out_len = 0U;
-  jsize alen = jni_arr_len(env, arr); if (alen < 0) return AM_ERR_INVALID;
-  int64_t len = am_jni_s_check_len(full ? 1 : 0, (int64_t)alen, (int64_t)req_len, (int64_t)max_b);
+  int64_t len = am_jni_s_check_len(mode, jni_arr_len(env, arr), req_len, (int64_t)max_b);
   if (len <= 0) return (len < 0) ? (int)len : AM_OK;
   uint8_t *buf = (sbuf && (size_t)len <= scap) ? sbuf : (uint8_t *)malloc((size_t)len);
   if (!buf) return AM_ERR_OOM;
@@ -314,19 +287,6 @@ static int copy_in_bytes_slice(JNIEnv *env, jbyteArray arr, jsize req_len, bool 
   *out_buf = buf; *out_len = (size_t)len; return AM_OK;
 }
 static inline void free_copied_bytes(uint8_t *buf, uint8_t *sbuf) { if (buf && buf != sbuf) free(buf); }
-#ifdef AM_JNI_ALLOW_BYTECODE_LOAD
-static int copy_in_bytecode(JNIEnv *env, const AmApp *app, jbyteArray arr, uint8_t **ob, size_t *ol) {
-  jsize len = jni_arr_len(env, arr); if (len < 0) return AM_ERR_INVALID;
-  int64_t vr = am_jni_s_check_len(2, (int64_t)len, (int64_t)app->cfg.bc_max_bytes, 0);
-  return vr < 0 ? (int)vr : copy_in_bytes_slice(env, arr, len, false, app->cfg.bc_max_bytes, NULL, 0U, ob, ol);
-}
-#endif
-static bool write_meta_n(JNIEnv *env, jlongArray om, const jlong *vals, jsize exp, bool req_full) {
-  jsize len = jni_arr_len(env, om);
-  if (len <= 0 || (req_full && len < exp)) return false;
-  (*env)->SetLongArrayRegion(env, om, 0, (len < exp) ? len : exp, vals);
-  return !(*env)->ExceptionCheck(env);
-}
 static bool write_receipts(JNIEnv *env, jintArray out_r, const AmPatchEnvelope *p) {
   if (!p || !out_r) return true;
   int64_t tw = am_jni_s_receipts_op(NULL, 0, 0, (const uint8_t *)p, (int64_t)sizeof(*p), 3);
@@ -342,38 +302,36 @@ static bool write_receipts(JNIEnv *env, jintArray out_r, const AmPatchEnvelope *
   if (buf != sb) free(buf);
   return ok;
 }
-static jbyteArray copy_out_bytes_into(JNIEnv *env, const uint8_t *src, uint32_t len, size_t max_b,
-                                      jbyteArray out_buf, bool into, bool *used_into) {
-  if (used_into) *used_into = false;
-  if (!am_jni_s_check_len(4, (int64_t)len, (int64_t)max_b, (int64_t)(uintptr_t)src)) return NULL;
-  if (into && out_buf) {
-    jsize cap = jni_arr_len(env, out_buf); if (cap < 0) return NULL;
-    if (cap >= (jsize)len) {
-      if (len) { (*env)->SetByteArrayRegion(env, out_buf, 0, (jsize)len, (const jbyte *)src); if ((*env)->ExceptionCheck(env)) return NULL; }
-      if (used_into) *used_into = true;
-      return NULL;
-    }
-  }
-  jbyteArray out = (*env)->NewByteArray(env, (jsize)len);
+/* Return the actual destination on success. Only a fresh local reference belongs to this frame. */
+__attribute__((noinline))
+static jbyteArray copy_out_bytes_into(JNIEnv *env, const uint8_t *src, uint32_t len, size_t max_b, jbyteArray buf) {
+  int64_t plan = am_jni_s_check_args(6, len, max_b, (intptr_t)src, buf ? jni_arr_len(env, buf) : -2);
+  if (!plan) return NULL;
+  jbyteArray out = plan == 2 ? buf : (*env)->NewByteArray(env, (jsize)len);
   if (!out) return NULL;
-  if ((*env)->ExceptionCheck(env)) { (*env)->DeleteLocalRef(env, out); return NULL; }
-  if (len) { (*env)->SetByteArrayRegion(env, out, 0, (jsize)len, (const jbyte *)src); if ((*env)->ExceptionCheck(env)) { (*env)->DeleteLocalRef(env, out); return NULL; } }
-  return out;
+  if (len && (plan == 2 || !(*env)->ExceptionCheck(env)))
+    (*env)->SetByteArrayRegion(env, out, 0, (jsize)len, (const jbyte *)src);
+  if (!(*env)->ExceptionCheck(env)) return out;
+  if (plan == 1) (*env)->DeleteLocalRef(env, out);
+  return NULL;
 }
 static inline jbyteArray copy_out_bytes(JNIEnv *env, const uint8_t *src, uint32_t len, size_t max_b) {
-  return copy_out_bytes_into(env, src, len, max_b, NULL, false, NULL);
+  return copy_out_bytes_into(env, src, len, max_b, NULL);
 }
 
 static jbyteArray finish_staged_core(JNIEnv *env, AmApp *app, int rc, const AmPatchEnvelope *p, const AmMeasureEnvelope *m,
                                      jlongArray om, jintArray or_, jbyteArray op, bool into) {
-  jsize mlen = into ? AM_META_EXT_LEN : AM_META_LEN; jlong meta[AM_META_EXT_LEN];
-  const uint8_t *ep = (rc == AM_STATUS_PATCH_PENDING && p) ? (const uint8_t *)p : ((rc == AM_STATUS_MEASURE_PENDING && m) ? (const uint8_t *)m : NULL);
-  const uint8_t *src = (rc == AM_STATUS_PATCH_PENDING && p) ? p->patch_bytes : ((rc == AM_STATUS_MEASURE_PENDING && m) ? m->ammq_bytes : NULL);
-  int64_t esz = (rc == AM_STATUS_PATCH_PENDING && p) ? (int64_t)sizeof(*p) : ((rc == AM_STATUS_MEASURE_PENDING && m) ? (int64_t)sizeof(*m) : 0);
-  uint64_t eps = (app && ep) ? ((uint64_t)am_app_committed_view_epoch(app) | ((uint64_t)am_app_committed_code_epoch(app) << 32)) : 0ULL;
-  int64_t st = am_jni_s_pack_staged_meta((uint8_t *)meta, (int64_t)sizeof(meta), ep, esz, (int64_t)rc, (int64_t)eps);
-  if (st == 0) { if (!(*env)->ExceptionCheck(env) && om) (void)write_meta_n(env, om, meta, mlen, false); return NULL; }
-  bool mok = write_meta_n(env, om, meta, mlen, true);
+  jlong meta[AM_META_EXT_LEN];
+  bool patch = rc == AM_STATUS_PATCH_PENDING;
+  const uint8_t *ep = patch ? (const uint8_t *)p : (const uint8_t *)m;
+  uint64_t eps = app && (patch || rc == AM_STATUS_MEASURE_PENDING)
+      ? am_app_committed_view_epoch(app) | ((uint64_t)am_app_committed_code_epoch(app) << 32) : 0;
+  int64_t st = am_jni_s_pack_staged_meta((uint8_t *)meta, sizeof(meta), ep, patch ? sizeof(*p) : sizeof(*m), rc, eps);
+  if (!st && (*env)->ExceptionCheck(env)) return NULL;
+  jsize n = (jsize)am_jni_s_check_len(5, jni_arr_len(env, om), into, st);
+  if (n) (*env)->SetLongArrayRegion(env, om, 0, n, meta);
+  if (!st) return NULL;
+  bool mok = n && !(*env)->ExceptionCheck(env);
   bool rok = mok && (rc != AM_STATUS_PATCH_PENDING || write_receipts(env, or_, p));
   int64_t ek = am_jni_s_check_args(5, rc, st, mok ? 1 : 0, rok ? 1 : 0);
   if (ek != 0) {
@@ -382,10 +340,13 @@ static jbyteArray finish_staged_core(JNIEnv *env, AmApp *app, int rc, const AmPa
     (void)am_app_abort(app, (uint64_t)meta[AM_META_TOKEN], AM_ABORT_VALIDATION);
     throw_java_exception(env, k_cls[ek - 1], k_msg[ek - 1]); return NULL;
   }
-  bool ui = false;
-  jbyteArray out = copy_out_bytes_into(env, src, (uint32_t)meta[AM_META_PAYLOAD_LEN], AM_PATCH_BUF_BYTES, op, into, &ui);
-  if (!out && !ui) { (void)am_app_abort(app, (uint64_t)meta[AM_META_TOKEN], AM_ABORT_VALIDATION); throw_java_exception(env, "java/lang/OutOfMemoryError", "Failed to allocate byte[] for staged response"); }
-  return out;
+  const uint8_t *src = patch ? p->patch_bytes : m->ammq_bytes;
+  jbyteArray out = copy_out_bytes_into(env, src, (uint32_t)meta[AM_META_PAYLOAD_LEN], AM_PATCH_BUF_BYTES, op);
+  if (!out) {
+    (void)am_app_abort(app, (uint64_t)meta[AM_META_TOKEN], AM_ABORT_VALIDATION);
+    throw_java_exception(env, "java/lang/OutOfMemoryError", "Failed to allocate byte[] for staged response");
+  }
+  return out == op ? NULL : out;
 }
 
 /* ========================================================================= */
@@ -416,7 +377,8 @@ JNI_FN_T(jlong, nativeCreateWithTierProfile)(JNIEnv *e, jclass c, jint m, jint t
 JNI_FN(nativeLoadBytecode)(JNIEnv *env, jclass c, jlong h, jbyteArray bc) {
   (void)c; AmApp *app = NULL; uint32_t idx = 0U; int rc = slot_acquire(h, &app, &idx); if (rc != AM_OK) return (jint)rc;
   uint8_t *buf = NULL; size_t len = 0U;
-  if ((rc = copy_in_bytecode(env, app, bc, &buf, &len)) == AM_OK) rc = am_app_load_bytecode(app, buf, len);
+  rc = copy_in_bytes_slice(env, bc, app->cfg.bc_max_bytes, AM_COPY_BYTECODE, 0, NULL, 0, &buf, &len);
+  if (rc == AM_OK) rc = am_app_load_bytecode(app, buf, len);
   free(buf); slot_release(idx); return (jint)rc;
 }
 #endif
@@ -486,14 +448,15 @@ static jbyteArray jni_staged_call(JNIEnv *env, int kind, jlong h, jlong tok, jby
 #ifdef AM_JNI_HAS_DEV_TAPE
   } else if (kind == 6) {
     AmJniDevTape *t = g_slots[idx].dev_tape; uint8_t *bc = NULL; size_t bn = 0U; AmTapeReplayReport rep;
-    rc = (t && t->tape.has_ckpt) ? copy_in_bytecode(env, app, a0, &bc, &bn) : AM_ERR_INVALID;
+    rc = (t && t->tape.has_ckpt)
+        ? copy_in_bytes_slice(env, a0, app->cfg.bc_max_bytes, AM_COPY_BYTECODE, 0, NULL, 0, &bc, &bn) : AM_ERR_INVALID;
     if (rc == AM_OK) { t->staged.pending_len = 0U; rc = am_dev_tape_replay_reload(app, &t->tape, bc, bn, (uint32_t)flags, &p, &m, &rep); }
     free(bc);
   } else {
     if (kind == 3 && am_app_profile(app) == AM_PROFILE_WAVE3_V1) rc = AM_ERR_INVALID;
     else {
       uint8_t *bc = NULL, *vp = NULL, vs[AM_JNI_STACK_COPY_BYTES]; size_t bn = 0U, vn = 0U; AmLiveReloadReport rep;
-      rc = copy_in_bytecode(env, app, a0, &bc, &bn);
+      rc = copy_in_bytes_slice(env, a0, app->cfg.bc_max_bytes, AM_COPY_BYTECODE, 0, NULL, 0, &bc, &bn);
       if (rc == AM_OK && a1) rc = copy_in_bytes_slice(env, a1, 0, true, AM_EVENT_BUF_MAX_BYTES, vs, sizeof(vs), &vp, &vn);
       if (rc == AM_OK) {
         if (kind == 3) rc = am_app_hot_reload(app, bc, bn, vp, vn, &p, &m);
@@ -559,10 +522,15 @@ static jbyteArray jni_read_effects_common(JNIEnv *env, jlong h, jbyteArray ob, j
   AmApp *app = NULL; uint32_t idx = 0U; if (slot_acquire(h, &app, &idx) != AM_OK) return NULL;
   const uint8_t *buf = NULL; uint32_t len = 0U; jbyteArray out = NULL;
   if (am_app_read_effects(app, &buf, &len) == AM_OK && (!into || len > 0U)) {
-    bool ui = false; out = copy_out_bytes_into(env, buf, len, AM_EFFECT_BUF_BYTES, ob, into, &ui);
-    if (into && (ui || out) && !(*env)->ExceptionCheck(env)) {
-      jint jl = (jint)len; (*env)->SetIntArrayRegion(env, ol, 0, 1, &jl);
-      if ((*env)->ExceptionCheck(env) && out) { (*env)->DeleteLocalRef(env, out); out = NULL; }
+    out = copy_out_bytes_into(env, buf, len, AM_EFFECT_BUF_BYTES, ob);
+    if (into && out) {
+      if (out == ob) out = NULL;
+      jint jl = (jint)len;
+      (*env)->SetIntArrayRegion(env, ol, 0, 1, &jl);
+      if ((*env)->ExceptionCheck(env) && out) {
+        (*env)->DeleteLocalRef(env, out);
+        out = NULL;
+      }
     }
   }
   slot_release(idx); return out;
@@ -614,14 +582,5 @@ JNI_FN_T(jboolean, nativeHasEmbeddedAot)(JNIEnv *e, jclass c) { (void)e; (void)c
 
 /* Zero-code ELF .hidden directives keep unreferenced single-.text leaves out of .dynsym with 0 stubs. */
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
-#if !defined(AM_JNI_HAS_DEV_TAPE)
-__asm__(".hidden am_jni_s_tape_op\n");
-#endif
-#if !defined(AM_JNI_ALLOW_MUTABLE_AOT_REGISTRY)
-__asm__(".hidden am_jni_s_aot_op\n.hidden am_jni_s_cstr_eq\n.hidden am_jni_s_aot_match\n");
-#elif !defined(AM_JNI_HAS_EMBED_AOT)
-__asm__(".hidden am_jni_s_cstr_eq\n.hidden am_jni_s_aot_match\n");
-#else
-__asm__(".hidden am_jni_s_cstr_eq\n");
-#endif
+__asm__(".hidden am_jni_s_tape_op\n.hidden am_jni_s_aot_op\n.hidden am_jni_s_cstr_eq\n.hidden am_jni_s_aot_match\n");
 #endif
