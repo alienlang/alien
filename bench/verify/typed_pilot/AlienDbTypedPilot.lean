@@ -29,8 +29,8 @@ theorem backup_suites_distinct_and_valid : Ne backup_cipher_chacha20_poly1305_ty
     backup_cipher_aes256_gcm_siv_typed /\ suite_valid_p_typed backup_cipher_chacha20_poly1305_typed = true /\
     suite_valid_p_typed backup_cipher_aes256_gcm_siv_typed = true := by decide
 theorem backup_constants_well_formed : backup_version_typed = 1 /\ backup_header_len_typed = 64 /\
-    backup_tag_len_typed = 16 /\ 1 <= backup_default_chunk_size_typed /\
-    backup_default_chunk_size_typed <= backup_max_chunk_size_typed := by decide
+    backup_tag_len_typed = 16 /\ backup_default_chunk_size_typed = 65536 /\ backup_max_chunk_size_typed = 16777216 /\
+    1 <= backup_default_chunk_size_typed /\ backup_default_chunk_size_typed <= backup_max_chunk_size_typed := by decide
 theorem backup_chunk_count_zero_is_one (csize : Int) (hc : I61 csize) :
     compute_chunk_count (aI 0) (aI csize) = aI 1 := by
   simp (discharger := omega) only [compute_chunk_count, aGuard, aRet61, aFxEq, in61S hc, fxF, Bool.and_self,
@@ -276,7 +276,7 @@ theorem alnr_reroute_p_iff (st : Int) (hst : I61 st) :
     reroute_p_typed st = true <-> st = 6 \/ st = 7 \/ st = 8 \/ st = 254 := by
   simp (discharger := omega) only [reroute_p_typed, not_sent_typed, in61S hst, fxF]; split <;> simp_all
 theorem alnr_reroute_excludes_lost_and_ok : reroute_p_typed lost_typed = false /\ reroute_p_typed 0 = false /\
-    Ne not_sent_typed lost_typed := by decide
+    not_sent_typed = 254 /\ lost_typed = 255 /\ Ne not_sent_typed lost_typed := by decide
 def mkDanRouteVal (g p lo hi flo fhi : Int) : AVal :=
   AVal.rawStruct 0 "__struct_danroute" [aI g, aI p, aI lo, aI hi, aI flo, aI fhi]
 private abbrev mkDR := mkDanRouteVal
@@ -321,8 +321,16 @@ theorem alnr_move_ranges_rejects_inverted (lo hi : Int) (hlo : I61 lo) (hhi : I6
   simp only [moveR, move_ranges, dan_simp, aGuardTy, aGuard, in61S hlo, in61S hhi, aFxGt, Bool.and_self,
     decide_eq_true (by omega : lo > hi), aBool, aTruth, aNull, aIsOpt, ite_true]
 theorem alnr_move_ranges_rejects_out_of_bounds (lo hi : Int) (hslo : I61 slo) (hshi : I61 shi) (hlo : I61 lo)
-    (hhi : I61 hi) (hoob : lo < slo \/ shi < hi) :
+    (hhi : I61 hi) (hoob : lo < slo \/ shi < hi \/ (slo < lo /\ hi < shi)) :
     moveR sg sp slo shi sflo sfhi dg dp dlo dhi dflo dfhi lo hi = AVal.nil := by
+  by_cases hin : lo <= hi /\ slo < lo /\ hi < shi
+  case pos =>
+    have hc : (decide (lo > hi) || (decide (lo < slo) || decide (hi > shi))) = false := by
+      simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
+    simp only [moveR, move_ranges, dan_simp, aGuardTy, aGuard, in61S hlo, in61S hhi, in61S hslo, in61S hshi, aFxGt,
+      aFxLt, aFxEq, Bool.and_self, aTruth_aBool, alien_aBool_or_ite, hc,
+      decide_eq_false (by omega : Not (lo = slo)), decide_eq_false (by omega : Not (hi = shi)),
+      show aTruth AVal.nil = false from rfl, Bool.false_eq_true, ite_true, ite_false, ite_self]; rfl
   have hc : (decide (lo > hi) || (decide (lo < slo) || decide (hi > shi))) = true := by
     simp only [Bool.or_eq_true, decide_eq_true_eq]; omega
   simp only [moveR, move_ranges, dan_simp, aGuardTy, aGuard, in61S hlo, in61S hhi, in61S hslo, in61S hshi, aFxGt, aFxLt,
@@ -348,10 +356,16 @@ theorem alnr_move_ranges_full_merge_conserves_keyspace (hslo : I61 slo) (hshi : 
     (hdhi : I61 dhi) (hord : dlo <= dhi /\ slo <= shi) (hadj : dhi + 1 = slo) :
     moveR sg sp slo shi sflo sfhi dg dp dlo dhi dflo dfhi slo shi = AVal.vec [aI 1, aI 0, aI dlo, aI shi] /\
     (forall rk : Int, I61 rk -> (in_p_typed rk dlo shi = true <->
-      in_p_typed rk dlo dhi = true \/ in_p_typed rk slo shi = true)) :=
+      in_p_typed rk dlo dhi = true \/ in_p_typed rk slo shi = true)) /\
+    (forall e : Int, I61 e -> dlo <= e -> e + 1 < slo ->
+      moveR sg sp slo shi sflo sfhi dg dp dlo e dflo dfhi slo shi = AVal.nil) :=
   And.intro (by rw [move_ranges_bridge hslo hshi hdlo hdhi hslo hshi]; simp (discharger := omega) only [moveNs, moveNd,
     aFxAddInt, in61S hdhi, in61S (by rw [hadj]; exact hslo : I61 (dhi + 1)), fxF, eqT, eqF, or_false, and_true,
-    ite_true, ite_false, aOfOpt, aOfTuple4, aOfInt]) fun rk hrk => (in_p_part hdlo hdhi hslo hshi (by omega) rk hrk).1
+    ite_true, ite_false, aOfOpt, aOfTuple4, aOfInt])
+    (And.intro (fun rk hrk => (in_p_part hdlo hdhi hslo hshi (by omega) rk hrk).1) fun e he hde hgap => by
+      have he1 : I61 (e + 1) := by unfold I61 inFix61 aFxHalf at *; omega
+      rw [move_ranges_bridge hslo hshi hdlo he hslo hshi]; simp (discharger := omega) only [moveNs, moveNd, aFxAddInt,
+        in61S he, in61S he1, fxF, eqT, eqF, or_false, and_false, false_and, and_true, ite_true, ite_false, aOfOpt])
 theorem alnr_move_ranges_right_merge_conserves_keyspace (hslo : I61 slo) (hshi : I61 shi) (hdlo : I61 dlo)
     (hdhi : I61 dhi) (hord : slo <= shi /\ dlo <= dhi) (hadj : shi + 1 = dlo) :
     moveR sg sp slo shi sflo sfhi dg dp dlo dhi dflo dfhi slo shi = AVal.vec [aI 1, aI 0, aI slo, aI dhi] /\
@@ -390,21 +404,45 @@ theorem alnr_route_gid_spec [AValModel] (rs : List DRTuple) (gid : Int) (fuel : 
       simp only [heq, decide_false, aBool, Bool.false_eq_true, ite_false,
         ih f (by simp at hfuel; omega) fun x hx => hvalid x (List.Mem.tail r hx)]
       cases rest.find? (fun r => decide (r.1 = gid)) with | none => rfl | some _ => simp only [dan_simp, ite_true]
-theorem alnr_route_for_prefers_unfrozen [AValModel] (g1 p1 lo1 hi1 flo1 fhi1 g2 p2 lo2 hi2 flo2 fhi2 rk : Int)
-    (hlo1 : I61 lo1) (hhi1 : I61 hi1) (hflo1 : I61 flo1) (hfhi1 : I61 fhi1) (hlo2 : I61 lo2) (hhi2 : I61 hi2)
-    (hflo2 : I61 flo2) (hfhi2 : I61 fhi2) (hrk : I61 rk) (hown1 : lo1 <= rk /\ rk <= hi1)
-    (hfrz1 : flo1 <= rk /\ rk <= fhi1) (hown2 : lo2 <= rk /\ rk <= hi2) (hunfrz2 : Not (flo2 <= rk /\ rk <= fhi2)) :
-    route_for 3 (encodeDanRoutes [(g1, p1, lo1, hi1, flo1, fhi1), (g2, p2, lo2, hi2, flo2, fhi2)]) (aI rk) AVal.nil =
-      mkDR g2 p2 lo2 hi2 flo2 fhi2 /\ route_for 2 (encodeDanRoutes [(g1, p1, lo1, hi1, flo1, fhi1)]) (aI rk) AVal.nil =
-      mkDR g1 p1 lo1 hi1 flo1 fhi1 := by
+theorem alnr_route_for_prefers_unfrozen [AValModel] (rs : List DRTuple) (rk : Int) (fuel : Nat) (hrk : I61 rk)
+    (hfuel : rs.length + 1 <= fuel) (hvalid : forall r, Membership.mem rs r ->
+      I61 r.2.2.1 /\ I61 r.2.2.2.1 /\ I61 r.2.2.2.2.1 /\ I61 r.2.2.2.2.2) :
+    route_for fuel (encodeDanRoutes rs) (aI rk) AVal.nil =
+      match (rs.find? (fun r => decide ((r.2.2.1 <= rk /\ rk <= r.2.2.2.1) /\
+          Not (r.2.2.2.2.1 <= rk /\ rk <= r.2.2.2.2.2)))).or
+        (rs.find? (fun r => decide (r.2.2.1 <= rk /\ rk <= r.2.2.2.1))) with
+      | some (g, p, lo, hi, flo, fhi) => mkDR g p lo hi flo fhi | none => AVal.nil := by
   have hip : forall a b : Int, I61 a -> I61 b -> in_p (aI rk) (aI a) (aI b) = aOfBool (decide (a <= rk /\ rk <= b)) :=
     fun a b ha hb => by rw [<- aOf64 hrk, <- aOf64 ha, <- aOf64 hb, AlienNative.in_p_aval_bridge _ _ _ (fxI64 hrk)
       (fxI64 ha) (fxI64 hb)]; apply congrArg aOfBool; apply Bool.eq_iff_iff.mpr; simp [AlienNative.in_p, aFx61Le,
       in61S hrk, in61S ha, in61S hb]
-  constructor <;> simp only [route_for, encodeDanRoutes, dan_simp, nil_simp, aIsList, aGuardTy, aGuard, in61S hrk, aCar,
-    aCdr, hip lo1 hi1 hlo1 hhi1, hip flo1 fhi1 hflo1 hfhi1, hip lo2 hi2 hlo2 hhi2, hip flo2 fhi2 hflo2 hfhi2,
-    decide_eq_true hown1, decide_eq_true hfrz1, decide_eq_true hown2, decide_eq_false hunfrz2, aNot_aOfBool,
-    aTruth_aOfBool, Bool.not_true, Bool.false_eq_true, ite_true, ite_false]
+  have hopt : forall o : Option DRTuple, aIsOpt (aIsRawStruct 0 "__struct_danroute" 6) (match o with
+      | some (g, p, lo, hi, flo, fhi) => mkDR g p lo hi flo fhi | none => AVal.nil) = true := fun o => by
+    cases o with | none => rfl | some _ => rfl
+  suffices key : forall (rs : List DRTuple) (fuel : Nat) (fb : Option DRTuple), rs.length + 1 <= fuel ->
+      (forall r, Membership.mem rs r -> I61 r.2.2.1 /\ I61 r.2.2.2.1 /\ I61 r.2.2.2.2.1 /\ I61 r.2.2.2.2.2) ->
+      route_for fuel (encodeDanRoutes rs) (aI rk) (match fb with
+        | some (g, p, lo, hi, flo, fhi) => mkDR g p lo hi flo fhi | none => AVal.nil) =
+      match (rs.find? (fun r => decide ((r.2.2.1 <= rk /\ rk <= r.2.2.2.1) /\
+          Not (r.2.2.2.2.1 <= rk /\ rk <= r.2.2.2.2.2)))).or
+        (fb.or (rs.find? (fun r => decide (r.2.2.1 <= rk /\ rk <= r.2.2.2.1)))) with
+      | some (g, p, lo, hi, flo, fhi) => mkDR g p lo hi flo fhi | none => AVal.nil from key rs fuel none hfuel hvalid
+  intro rs; induction rs with
+  | nil => intro fuel fb hfuel _; cases fuel with | zero => simp at hfuel | succ f =>
+    simp only [route_for, encodeDanRoutes, aIsList, aGuardTy, aGuard, in61S hrk, hopt fb, nil_simp, ite_true,
+      List.find?_nil, Option.or_none, Option.none_or]
+  | cons r rest ih => intro fuel fb hfuel hvalid; cases fuel with | zero => simp at hfuel | succ f =>
+    have hv := hvalid r (List.Mem.head rest)
+    have hrest := fun fb => ih f fb (by simp at hfuel; omega) fun x hx => hvalid x (List.Mem.tail r hx)
+    have hskip := hrest fb; have hfirst := hrest (some r)
+    by_cases hown : r.2.2.1 <= rk /\ rk <= r.2.2.2.1 <;>
+      by_cases hfrz : r.2.2.2.2.1 <= rk /\ rk <= r.2.2.2.2.2 <;> cases fb <;>
+      simp only [route_for, encodeDanRoutes, dan_simp, nil_simp, aIsList, aGuardTy, aGuard, in61S hrk, aCar, aCdr,
+        hip _ _ hv.1 hv.2.1, hip _ _ hv.2.2.1 hv.2.2.2, hown, hfrz, aNot_aOfBool, aTruth_aOfBool, decide_true,
+        decide_false, Bool.not_true, Bool.not_false, Bool.false_eq_true, not_true_eq_false, not_false_eq_true,
+        and_true, and_false, and_self, ite_true, ite_false, List.find?_cons,
+        Option.some_or, Option.none_or] at hskip hfirst |- <;>
+      simp only [hskip, hfirst, hopt, ite_true]
 section SqlId
 variable (b : Int)
 theorem sql_ident_start_iff (hb : I61 b) : ident_start_p_typed b = true <->
@@ -436,9 +474,10 @@ theorem pager_inl_count_exact (ln : Int) (hlo : 0 <= ln) (hhi : ln <= inl_max_ty
   case isFalse _ =>
     simp (discharger := omega) only [aFxAddInt, aFxSubInt, aFxDivInt, fxF]; rw [show ln - 6 + 6 = ln by omega, hfb.1]
     simp (discharger := omega) only [show (7 == (0 : Int)) = false from rfl, Bool.false_eq_true, ite_false, fxF]
-theorem pager_inl_count_bounds_and_minimal (ln : Int) (hlo : 0 <= ln) (hhi : ln <= inl_max_typed) :
+theorem pager_inl_count_bounds_and_minimal : inl_max_typed = 64 /\ forall ln : Int, 0 <= ln -> ln <= inl_max_typed ->
     1 <= inl_count_typed ln /\ inl_count_typed ln <= 10 /\ ln <= 6 + 7 * (inl_count_typed ln - 1) /\
     (6 < ln -> 6 + 7 * (inl_count_typed ln - 2) < ln) := by
+  refine And.intro rfl fun ln hlo hhi => ?_
   rw [pager_inl_count_exact ln hlo hhi]; simp only [inl_max_typed] at hhi; split <;> omega
 theorem pager_inl_count_monotone (ln1 ln2 : Int) (h1 : 0 <= ln1) (h12 : ln1 <= ln2) (h2 : ln2 <= inl_max_typed) :
     inl_count_typed ln1 <= inl_count_typed ln2 := by

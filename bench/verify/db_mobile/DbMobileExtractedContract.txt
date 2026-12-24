@@ -38,9 +38,11 @@ theorem hlc_constants_exact :
 
 theorem hlc_valid_p_iff (ms c : Int) (hms : inFix61 ms) (hc : inFix61 c) :
     aTruth (hlc_valid_p (make_hlc (AVal.int ms) (AVal.int c))) = true <->
-    0 <= ms /\ ms < hlc_ceiling_ms_typed /\ 0 <= c /\ c <= hlc_max_counter_typed
+    0 <= ms /\ ms < 17523466567680 /\ 0 <= c /\ c <= 65535
 
 theorem hlc_valid_boundaries :
+    hlc_zero_typed = Hlc.mk 0 0 /\
+    hlc_zero = make_hlc (AVal.int 0) (AVal.int 0) /\
     aTruth (hlc_valid_p hlc_zero) = true /\
     aTruth (hlc_valid_p (make_hlc (AVal.int (hlc_ceiling_ms_typed - 1)) (AVal.int 65535))) = true /\
     aTruth (hlc_valid_p (make_hlc (AVal.int hlc_ceiling_ms_typed) (AVal.int 0))) = false /\
@@ -53,7 +55,8 @@ theorem cmp_pair_total_order (a0 a1 b0 b1 c0 c1 : Int)
     (cmp_pair_typed a0 a1 b0 b1 = -1 \/ cmp_pair_typed a0 a1 b0 b1 = 0 \/ cmp_pair_typed a0 a1 b0 b1 = 1) /\
     (cmp_pair_typed a0 a1 b0 b1 = 0 <-> a0 = b0 /\ a1 = b1) /\
     cmp_pair_typed a0 a1 b0 b1 = -cmp_pair_typed b0 b1 a0 a1 /\
-    (cmp_pair_typed a0 a1 b0 b1 < 0 -> cmp_pair_typed b0 b1 c0 c1 < 0 -> cmp_pair_typed a0 a1 c0 c1 < 0)
+    (cmp_pair_typed a0 a1 b0 b1 < 0 -> cmp_pair_typed b0 b1 c0 c1 < 0 -> cmp_pair_typed a0 a1 c0 c1 < 0) /\
+    (cmp_pair_typed a0 a1 b0 b1 = -1 <-> a0 < b0 \/ (a0 = b0 /\ a1 < b1))
 
 theorem hlc_cmp_strict_total_order (a b c : Hlc)
     (ham : inFix61 a.ms) (hac : inFix61 a.counter)
@@ -62,6 +65,7 @@ theorem hlc_cmp_strict_total_order (a b c : Hlc)
     (hlc_cmp_typed a b = 0 <-> a = b) /\
     hlc_cmp_typed a b = -hlc_cmp_typed b a /\
     (hlc_cmp_typed a b < 0 -> hlc_cmp_typed b c < 0 -> hlc_cmp_typed a c < 0) /\
+    (hlc_cmp_typed a b = -1 <-> a.ms < b.ms \/ (a.ms = b.ms /\ a.counter < b.counter)) /\
     hlc_cmp (make_hlc (AVal.int a.ms) (AVal.int a.counter))
             (make_hlc (AVal.int b.ms) (AVal.int b.counter)) = AVal.int (hlc_cmp_typed a b)
 
@@ -75,7 +79,8 @@ theorem regver_cmp_strict_total_order (a b c : Regver)
     (hch : inFix61 c.hlc) (hcr : inFix61 c.replica) :
     (regver_cmp_typed a b = 0 <-> a = b) /\
     regver_cmp_typed a b = -regver_cmp_typed b a /\
-    (regver_cmp_typed a b < 0 -> regver_cmp_typed b c < 0 -> regver_cmp_typed a c < 0)
+    (regver_cmp_typed a b < 0 -> regver_cmp_typed b c < 0 -> regver_cmp_typed a c < 0) /\
+    (regver_cmp_typed a b = -1 <-> a.hlc < b.hlc \/ (a.hlc = b.hlc /\ a.replica < b.replica))
 
 theorem liveness_rank_exact :
     liveness_rank_typed .livealive = 0 /\
@@ -143,6 +148,8 @@ theorem digest_eq_iff (ha la hb lb : Int)
     ha = hb /\ la = lb
 
 theorem xorshr31_involutive (hi31 lo30 : Nat) (hhi : hi31 < 2147483648) (hlo : lo30 < 1073741824) :
+    xorshr31 (make_mixedkey (AVal.int (hi31 : Int)) (AVal.int (lo30 : Int))) =
+      make_mixedkey (AVal.int (hi31 : Int)) (AVal.int ((lo30 ^^^ (hi31 / 2) : Nat) : Int)) /\
     xorshr31 (xorshr31 (make_mixedkey (AVal.int (hi31 : Int)) (AVal.int (lo30 : Int)))) =
     make_mixedkey (AVal.int (hi31 : Int)) (AVal.int (lo30 : Int))
 
@@ -168,9 +175,12 @@ theorem mixedkey_cmp_strict_total_order (a b c : Mixedkey)
     (hch : inFix61 c.hi31) (hcl : inFix61 c.lo30) :
     (mixedkey_cmp_typed a b = 0 <-> a = b) /\
     mixedkey_cmp_typed a b = -mixedkey_cmp_typed b a /\
-    (mixedkey_cmp_typed a b < 0 -> mixedkey_cmp_typed b c < 0 -> mixedkey_cmp_typed a c < 0)
+    (mixedkey_cmp_typed a b < 0 -> mixedkey_cmp_typed b c < 0 -> mixedkey_cmp_typed a c < 0) /\
+    (mixedkey_cmp_typed a b = -1 <-> a.hi31 < b.hi31 \/ (a.hi31 = b.hi31 /\ a.lo30 < b.lo30))
 
 theorem adml_constants_well_formed :
+    adml_op_write_typed = 1 /\ adml_op_migrate_typed = 2 /\ adml_op_sync_merge_typed = 3 /\
+    adml_op_group_typed = 4 /\ adml_op_checkpoint_marker_typed = 5 /\
     adml_version_typed = 1 /\
     adml_header_bytes_typed = 36 /\
     adml_frame_overhead_typed = 24 /\
@@ -206,6 +216,7 @@ theorem admq_wasm_budget_sound (raw_len caller_budget : Int)
     ((raw_len < 0 \/ caller_budget < 0 \/ raw_len >= admp_wasm_total_cap_typed) -> res = 0) /\
     (0 <= raw_len -> raw_len <= admp_wasm_total_cap_typed -> raw_len + res <= admp_wasm_total_cap_typed) /\
     (0 <= caller_budget -> res <= caller_budget) /\
+    (0 <= raw_len -> raw_len <= 12582912 -> 0 <= caller_budget -> res = caller_budget \/ raw_len + res = 12582912) /\
     admq_wasm_budget (AVal.int raw_len) (AVal.int caller_budget) = AVal.int res
 
 theorem admq_op_valid_p_iff (op : Int) (hop : inFix61 op) :

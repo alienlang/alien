@@ -1,0 +1,253 @@
+#!/usr/bin/env alien-run
+;;; tests/db/db_lean_mutants_test.aln -- Live semantic mutants of the eleven lib/db modules behind AlienDbExtracted.
+;;; Usage: build/alien-run --lib-dir lib tests/db/db_lean_mutants_test.aln [--lean FILE] [--require-lean] [--jobs N]
+;;;        [--only ID,...]
+;;; At least one case per extracted root. See lean_mutant_helpers.aln for the gate; witnesses refute the statements frozen
+;;; in bench/verify/db/AlienDbExtractedContract.txt over definitions regenerated from the edited production source.
+
+(import lean_mutant_helpers :as lm)
+
+;; Encrypted backup header, suite, chunk-size and chunk-count roots.
+(def- backup-cases () -> (list lm/LeanCase)
+  (let ((f "lib/db/backup_enc.aln") (wf "backup_constants_well_formed"))
+    (list
+      (lm/const-kill f wf "BACKUP-VERSION" "1" "2")
+      (lm/kill "backup_cipher_chacha20_poly1305" f "backup_suite_valid_iff"
+        "BACKUP-CIPHER-CHACHA20-POLY1305 () -> i64 1)" "BACKUP-CIPHER-CHACHA20-POLY1305 () -> i64 3)"
+        "exact absurd (h 1 (by fx)) (by decide)")
+      (lm/kill "backup_cipher_aes256_gcm_siv" f "backup_suite_valid_iff"
+        "BACKUP-CIPHER-AES256-GCM-SIV () -> i64 2)" "BACKUP-CIPHER-AES256-GCM-SIV () -> i64 3)"
+        "exact absurd (h 2 (by fx)) (by decide)")
+      (lm/const-kill f wf "BACKUP-DEFAULT-CHUNK-SIZE" "65536" "0")
+      (lm/renamed "backup_default_chunk_size.in-range" (lm/const-kill f wf "BACKUP-DEFAULT-CHUNK-SIZE" "65536" "32768"))
+      (lm/const-kill f "db_row_cap_fits_wal_and_backup_max" "BACKUP-MAX-CHUNK-SIZE" "16777216" "4194304")
+      (lm/renamed "backup_max_chunk_size.doubled" (lm/const-kill f wf "BACKUP-MAX-CHUNK-SIZE" "16777216" "33554432"))
+      (lm/const-kill f wf "BACKUP-HEADER-LEN" "64" "60")
+      (lm/const-kill f wf "BACKUP-TAG-LEN" "16" "12")
+      (u32-endpoint-case)
+      (lm/kill "suite_valid_p" f "backup_suite_valid_iff"
+        "(fx= suite (BACKUP-CIPHER-AES256-GCM-SIV))))\n" "(fx<= suite (BACKUP-CIPHER-AES256-GCM-SIV))))\n"
+        "exact absurd (h 0 (by fx)) (by decide)")
+      (lm/kill "compute_chunk_count" f "backup_chunk_count_positive_exact"
+        "(fx/ (fx- plaintext-len 1) chunk-size)" "(fx/ plaintext-len chunk-size)"
+        "exact absurd (h 4 4 (by decide) (by fx) (by decide) (by decide)) (by decide)"))))
+
+;; The package's required control: admit the exclusive 2^32 endpoint.
+(def- u32-endpoint-case () -> lm/LeanCase
+  (lm/kill "u32_valid_p" "lib/db/backup_enc.aln" "backup_u32_valid_iff"
+    "(fx< v 4294967296)" "(fx<= v 4294967296)" "exact absurd (h 4294967296 (by fx)) (by decide)"))
+
+;; Browser write-ahead-log framing roots.
+(def- wal-cases () -> (list lm/LeanCase)
+  (let ((f "lib/db/embed_wasm_wal.aln"))
+    (list
+      (lm/kill "wal_max_bytes" f "wasm_wal_valid_length_iff" "WAL-MAX-BYTES () -> i64 16777216)" "WAL-MAX-BYTES () -> i64 16777217)"
+        "exact absurd (h 1 16777217 (by fx) (by fx)) (by decide)")
+      (lm/kill "u32_p" f "wasm_wal_u32_iff" "(and (fx>= n 0) (fx<= n 4294967295))" "(and (fx>= n 0) (fx<= n 4294967296))"
+        "exact absurd (h 4294967296 (by fx)) (by decide)")
+      (lm/kill "valid_length_p" f "wasm_wal_valid_length_iff" "((fx= op 1) (fx>= n 22))" "((fx= op 1) (fx>= n 21))"
+        "exact absurd (h 1 21 (by fx) (by fx)) (by decide)"))))
+
+;; Core integer ranges, row caps, and the pager's packed layout word.
+(def- types-pager-cases () -> (list lm/LeanCase)
+  (let ((f "lib/db/types.aln") (w "lib/db/pager_wb.aln") (caps "db_row_cap_fits_wal_and_backup_max"))
+    (list
+      (lm/kill "db_u60_max" f "db_u60_valid_iff" "DB-U60-MAX () -> i64 1152921504606846975)" "DB-U60-MAX () -> i64 1152921504606846974)"
+        "exact absurd (h 1152921504606846975) (by decide)")
+      (lm/kill "db_i61_max" f "db_i61_valid_iff" "DB-I61-MAX () -> i64 1152921504606846975)" "DB-I61-MAX () -> i64 1152921504606846974)"
+        "exact absurd (h 1152921504606846975) (by decide)")
+      (lm/kill "db_i61_min" f "db_i61_valid_iff" "(fx- -1152921504606846975 1)" "(fx- -1152921504606846975 0)"
+        "exact absurd (h (-1152921504606846976)) (by decide)")
+      (lm/const-kill f caps "DB-MAX-ROW-BYTES" "4194304" "4194305")
+      (lm/const-kill f caps "DB-MAX-STR-BYTES" "4194304" "4194303")
+      (lm/kill "db_u60_valid_p" f "db_u60_valid_iff" "(and (>= n 0) (<= n (DB-U60-MAX)))" "(and (>= n -1) (<= n (DB-U60-MAX)))"
+        "exact absurd (h (-1)) (by decide)")
+      (lm/kill "db_i61_valid_p" f "db_i61_valid_iff" "(>= n (DB-I61-MIN))" "(> n (DB-I61-MIN))"
+        "exact absurd (h (-1152921504606846976)) (by decide)")
+      (lm/kill "fixp" w "pager_fixp_eq_db_i61_valid" "(<= x 1152921504606846975)" "(< x 1152921504606846975)"
+        "exact absurd (h 1152921504606846975) (by decide)")
+      (lm/kill "layout_word" w "pager_layout_word_exact_and_no_overflow" "(fx* start 4294967296)" "(fx* start 2147483648)"
+        "exact absurd (h 0 1 (by decide) (by decide) (by decide)) (by decide)"))))
+
+;; Vacuum failure codes: every single-code edit aliases another failure or leaves the published range.
+(def- vacuum-cases () -> (list lm/LeanCase)
+  (let ((f "lib/db/pager_vacuum.aln") (distinct "pager_vacuum_err_codes_pairwise_distinct"))
+    (list
+      (lm/const-kill f distinct "PV-ERR-READ" "1" "2")
+      (lm/const-kill f distinct "PV-ERR-COUNT" "2" "3")
+      (lm/const-kill f distinct "PV-ERR-WRITE" "3" "4")
+      (lm/const-kill f distinct "PV-ERR-SWAP" "4" "5")
+      (lm/const-kill f "pager_vacuum_err_codes_positive" "PV-ERR-INJECT" "5" "6"))))
+
+;; Shard-range ownership roots.
+(def- shard-cases () -> (list lm/LeanCase)
+  (let ((f "lib/db/dw_dist_htap.aln"))
+    (list
+      (lm/kill "pk_in_range_p" f "htap_pk_in_range_iff" "(fx<= pk (shardrange-pk-max sr))" "(fx< pk (shardrange-pk-max sr))"
+        "exact absurd (h 1 0 10 10 (by fx) (by fx) (by fx) (by fx)) (by ev)")
+      (lm/kill "ranges_overlap_p" f "htap_ranges_overlap_iff" "(fx<= (shardrange-pk-min a) (shardrange-pk-max b))"
+        "(fx< (shardrange-pk-min a) (shardrange-pk-max b))"
+        "exact absurd (h 1 10 20 2 0 10 (by fx) (by fx) (by fx) (by fx) (by fx) (by fx)) (by ev)")
+      (lm/kill "check_disjoint_against" f "htap_check_disjoint_against_iff" "(check-disjoint-against sr (cdr prior))"
+        "(check-disjoint-against (car prior) (cdr prior))"
+        (cat "have e := (h 1 0 10 (by fx) (by fx) (by fx) [(2, 50, 60), (3, 0, 5)] 3 (by decide)\n"
+             "    (by simp [inFix61, aFxHalf])).mp (by ev)\n"
+             "  exact absurd (e (3, 0, 5) (by simp)) (by decide)")))))
+
+;; Reactive buffer offsets, aggregate contribution and 128-bit sum roots.
+(def- reactive-cases () -> (list lm/LeanCase)
+  (let ((f "lib/db/embed_reactive_core.aln") (tab "reactive_table_offset_exact_and_disjoint")
+        (at0 "exact absurd (h 0 0 (by decide) (by decide)) (by decide)"))
+    (list
+      (lm/kill "tables" f tab "(def- tables () -> i64 32)" "(def- tables () -> i64 33)" at0)
+      (lm/kill "subscriptions" f tab "(def- subscriptions () -> i64 64)" "(def- subscriptions () -> i64 63)" at0)
+      (lm/kill "rows" f tab "(def- rows () -> i64 256)" "(def- rows () -> i64 255)" at0)
+      (lm/kill "sub_offset" f "reactive_sub_offset_exact" "(fx* (fx- id 1) 88)" "(fx* (fx- id 1) 80)"
+        "exact absurd (h 2 (by decide) (by decide)) (by decide)")
+      (lm/kill "table_offset" f tab "(fx* id (fx+ 24 (fx* (rows) 16)))" "(fx* id (fx+ 16 (fx* (rows) 16)))" at0)
+      (lm/kill "row_offset" f "reactive_row_offset_bounds_and_disjoint" "(fx+ (fx+ table 24) (fx* index 16))"
+        "(fx+ (fx+ table 24) (fx* index 8))"
+        "exact absurd (h 0 0 0 1 (by decide) (by decide) (by decide) (by decide)) (by decide)")
+      (lm/kill "signed_word_p" f "reactive_signed_word_iff" "(<= x 9223372036854775807)" "(<= x 9223372036854775808)"
+        "exact absurd (h 9223372036854775808) (by ev)")
+      (lm/kill "contribution" f "reactive_contribution_spec" "(<= value b)" "(< value b)"
+        "exact absurd (h 1 0 5 5 (by fx)) (by decide)")
+      (lm/kill "join_sum" f "reactive_join_sum_exact_formula" "(+ hi (if (< lo 0) 1 0))" "(+ hi (if (< lo 0) 2 0))"
+        "exact absurd (h (-1) 0 (by fx)) (by decide)"))))
+
+;; Wasm staging caps and multi-process routing roots.
+(def- routing-cases () -> (list lm/LeanCase)
+  (let ((a "lib/db/embed_wasm_accounts.aln") (f "lib/db/acr_dist_alnr.aln") (codes "alnr_reroute_excludes_lost_and_ok"))
+    (list
+      (lm/kill "max_rows" a "wasm_valid_rows_iff" "(def max-rows () -> i64 200000)" "(def max-rows () -> i64 200001)"
+        "exact absurd (h 200001) (by decide)")
+      (lm/kill "valid_rows_p" a "wasm_valid_rows_iff" "(and (> n 0) (<= n (max-rows)))" "(and (>= n 0) (<= n (max-rows)))"
+        "exact absurd (h 0) (by decide)")
+      (lm/kill "not_sent" f "alnr_reroute_p_iff" "NOT-SENT () -> i64 254)" "NOT-SENT () -> i64 253)"
+        "exact absurd (h 254 (by fx)) (by decide)")
+      (lm/renamed "not_sent.unused-code" (lm/const-kill f codes "NOT-SENT" "254" "253"))
+      (lm/const-kill f codes "LOST" "255" "254")
+      (lm/renamed "lost.unused-code" (lm/const-kill f codes "LOST" "255" "253"))
+      (lm/kill "in_p" f "alnr_in_p_iff" "(fx<= rk hi)" "(fx< rk hi)" "exact absurd (h 10 0 10 (by fx) (by fx) (by fx)) (by decide)")
+      (lm/kill "route_for" f "alnr_route_for_prefers_unfrozen" "(if (null fallback) r fallback)" "fallback"
+        (misrouted "[(1, 1, 0, 10, 0, 10)]"))
+      (lm/renamed "route_for.unowned-fallback"
+        (lm/kill "route_for" f "alnr_route_for_prefers_unfrozen" "(danroute-hi r))) (route-for (cdr rs) rk fallback))"
+          "(danroute-hi r))) (route-for (cdr rs) rk (if (null fallback) r fallback)))"
+          (misrouted "[(1, 1, 20, 30, 0, 10)]")))
+      (skip-non-owner-case f)
+      (first-frozen-case f)
+      (lm/kill "route_gid" f "alnr_route_gid_spec" "(fx= (danroute-gid (car rs)) gid)" "(fx>= (danroute-gid (car rs)) gid)"
+        (cat "exact absurd (h [(5, 1, 0, 1, 1, 0), (3, 2, 2, 3, 1, 0)] 3 3 (by fx) (by decide)\n"
+             "    (by simp [inFix61, aFxHalf])) (by ev)"))
+      (lm/kill "reroute_p" f "alnr_reroute_p_iff" "(fx= st 8)" "(fx= st 9)" "exact absurd (h 8 (by fx)) (by decide)")
+      (lm/kill "move_ranges" f "alnr_move_ranges_prefix_split_conserves_keyspace" "(cons (fx+ hi 1) shi)" "(cons hi shi)"
+        (cat "exact absurd (h 1 1 0 10 1 0 2 2 1 0 1 0 5 (by fx) (by fx) (by fx) (by fx) (by fx) (by fx) (by decide)\n"
+             "    (by decide)).1 (by ev)"))
+      (interior-move-case f)
+      (distant-merge-case f))))
+
+;; Witness that the router disagrees with its specification for key 5 over `routes`, at most three concrete tuples
+;; (gid, port, lo, hi, frozen-lo, frozen-hi).
+(def- misrouted ((routes str)) -> str
+  (cat "exact absurd (h " routes " 5 4 (by fx) (by decide)\n    (by simp [inFix61, aFxHalf])) (by ev)"))
+
+;; Stopping at the first shard that does not own the key hides the live owner behind it.
+(def- skip-non-owner-case ((f str)) -> lm/LeanCase
+  (lm/renamed "route_for.skip-non-owner"
+    (lm/kill "route_for" f "alnr_route_for_prefers_unfrozen"
+      "(danroute-hi r))) (route-for (cdr rs) rk fallback))" "(danroute-hi r))) fallback)"
+      (misrouted "[(1, 1, 20, 30, 1, 0), (2, 2, 0, 10, 1, 0)]"))))
+
+;; Taking the current route unconditionally returns the last migrating owner instead of the first.
+(def- first-frozen-case ((f str)) -> lm/LeanCase
+  (lm/renamed "route_for.first-frozen-fallback"
+    (lm/kill "route_for" f "alnr_route_for_prefers_unfrozen" "(if (null fallback) r fallback)" "r"
+      (misrouted "[(1, 1, 0, 10, 0, 10), (2, 2, 0, 10, 0, 10)]"))))
+
+;; Moving [3, 5] out of [0, 10] would silently drop the keys above 5 from the source.
+(def- interior-move-case ((f str)) -> lm/LeanCase
+  (lm/renamed "move_ranges.interior"
+    (lm/kill "move_ranges" f "alnr_move_ranges_rejects_out_of_bounds"
+      "(cons slo (fx- lo 1)))\n                     (t nil)))" "(cons slo (fx- lo 1)))\n                     (t (cons slo (fx- lo 1)))))"
+      "exact absurd (h 1 1 0 10 1 0 2 2 1 0 1 0 3 5 (by fx) (by fx) (by fx) (by fx) (by decide)) (by ev)")))
+
+;; Merging [10, 20] into the distant [0, 5] would claim the keys 6 to 9 that neither route owned.
+(def- distant-merge-case ((f str)) -> lm/LeanCase
+  (lm/renamed "move_ranges.non-adjacent-merge"
+    (lm/kill "move_ranges" f "alnr_move_ranges_full_merge_conserves_keyspace"
+      "((and (fx< dhi lo) (fx= (fx+ dhi 1) lo)) (cons dlo hi))" "((fx< dhi lo) (cons dlo hi))"
+      (cat "exact absurd ((h 1 1 10 20 1 0 2 2 0 9 1 0 (by fx) (by fx) (by fx) (by fx) (by decide) (by decide)).2.2 5\n"
+           "    (by fx) (by decide) (by decide)) (by ev)"))))
+
+;; SQL identifier whitelist and inline-row header roots.
+(def- text-inline-cases () -> (list lm/LeanCase)
+  (let ((q "lib/db/sql_render.aln") (f "lib/db/pager_inline.aln") (pack "pager_inl_head_pack_roundtrip"))
+    (list
+      (lm/kill "ident_start_p" q "sql_ident_start_iff" "(fx<= b 90)" "(fx<= b 91)" "exact absurd (h 91 (by fx)) (by decide)")
+      (lm/kill "ident_cont_p" q "sql_ident_cont_iff" "(fx<= b 57)" "(fx<= b 58)" "exact absurd (h 58 (by fx)) (by decide)")
+      (lm/kill "inl_max" f "pager_inl_count_bounds_and_minimal" "INL-MAX () -> i64 64)" "INL-MAX () -> i64 70)"
+        "exact absurd h.1 (by decide)")
+      (lm/renamed "inl_max.narrowed"
+        (lm/kill "inl_max" f "pager_inl_count_bounds_and_minimal" "INL-MAX () -> i64 64)" "INL-MAX () -> i64 63)"
+          "exact absurd h.1 (by decide)"))
+      ;; A negative cap leaves no valid length, so only the unquantified clause can notice it.
+      (lm/renamed "inl_max.negative"
+        (lm/kill "inl_max" f "pager_inl_count_bounds_and_minimal" "INL-MAX () -> i64 64)" "INL-MAX () -> i64 -1)"
+          "exact absurd h.1 (by decide)"))
+      (lm/kill "inl_count" f "pager_inl_count_exact" "(fx+ (fx- ln 6) 6)" "(fx+ (fx- ln 6) 5)"
+        "exact absurd (h 7 (by decide) (by decide)) (by decide)")
+      (lm/kill "inl_head_count" f pack "(fxand (fxshr (fxxor h (HM60)) 48) 15)" "(fxand (fxshr (fxxor h (HM60)) 48) 7)"
+        "have e := h 0 8 0 (by decide) (by decide) (by decide)\n  dsimp only [inFix61] at e\n  exact absurd e (by decide)")
+      (lm/kill "inl_head_base" f pack "(fxand (fxshr (fxxor h (HM60)) 52) 31)" "(fxand (fxshr (fxxor h (HM60)) 52) 15)"
+        "have e := h 0 1 16 (by decide) (by decide) (by decide)\n  dsimp only [inFix61] at e\n  exact absurd e (by decide)")
+      (lm/kill "inl_head_ok_p" f "pager_inl_head_ok_implies_negative_and_bounded" "(fx<= k 10)" "(fx<= k 11)"
+        "exact absurd (h (-1149825279863029760) (by fx) (by decide)) (by decide)")
+      (lm/kill "inl_word_ok_p" f "pager_inl_word_ok_iff" "(fx< w 72057594037927936)" "(fx<= w 72057594037927936)"
+        "exact absurd (h 72057594037927936 (by fx)) (by decide)"))))
+
+;; Controls of the gate: behavior-preserving edits and a proof of an unrelated goal may never be counted as kills.
+(def- control-cases () -> (list lm/LeanCase)
+  (let* ((f "lib/db/backup_enc.aln") (thm "backup_u32_valid_iff")
+         (refactor (lm/refactor-invalid "equivalent-bound-is-not-a-kill" (u32-endpoint-case)
+                     "(fx< v 4294967296)" "(fx<= v 4294967295)")))
+    (list
+      (lm/no-op "comment-and-whitespace" f thm "(and (fx>= v 0) (fx< v 4294967296))"
+        "(and (fx>= v 0)  ; control\n         (fx< v 4294967296))")
+      refactor
+      (lm/unrelated-goal "unrelated-goal-is-not-a-kill" (u32-endpoint-case))
+      (lm/preserved "equivalent-bound-keeps-claim" refactor
+        (cat "intro v hv\n  simp only [u32_valid_p_typed, Bool.and_eq_true, decide_eq_true_eq,\n"
+             "    aFxWrap_of_bounds hv.1 hv.2, show aFxWrap 0 = 0 from rfl, show aFxWrap 4294967295 = 4294967295 from rfl]\n"
+             "  omega")))))
+
+;; Reviewed extraction roots, kept by hand so that narrowing the extractor's own root list fails the gate.
+(def- reviewed-roots () -> (list str)
+  (list
+    "backup-version" "backup-cipher-chacha20-poly1305" "backup-cipher-aes256-gcm-siv" "backup-default-chunk-size"
+    "backup-max-chunk-size" "backup-header-len" "backup-tag-len" "u32-valid-p" "suite-valid-p" "compute-chunk-count"
+    "wal-max-bytes" "u32?" "valid-length?" "db-u60-max" "db-i61-max" "db-i61-min" "db-max-row-bytes"
+    "db-max-str-bytes" "db-u60-valid-p" "db-i61-valid-p" "fixp" "layout-word" "pv-err-read" "pv-err-count"
+    "pv-err-write" "pv-err-swap" "pv-err-inject" "pk-in-range-p" "ranges-overlap-p" "check-disjoint-against" "tables"
+    "subscriptions" "rows" "sub-offset" "table-offset" "row-offset" "signed-word?" "contribution" "join-sum"
+    "max-rows" "valid-rows-p" "not-sent" "lost" "in-p" "route-for" "route-gid" "reroute-p" "move-ranges"
+    "ident-start-p" "ident-cont-p" "inl-max" "inl-count" "inl-head-count" "inl-head-base" "inl-head-ok-p"
+    "inl-word-ok-p"))
+
+;; The AlienDB extracted-proof family and its reviewed case set.
+(def- db-suite () -> lm/LeanSuite
+  (lm/make-LeanSuite "AlienDB Lean mutants" "db" "AlienDbExtracted" "AlienDbExtractedProof" "AlienDbExtractedContract.txt"
+    (list "bench/verify/run_verify.aln" "--check-crypto-extraction" "AlienDbExtracted")
+    (list "bench/verify/run_verify.aln" "--db-extract") (list "AlienPrelude")
+    "rv-db-extraction"
+    (list "lib/db/backup_enc.aln" "lib/db/embed_wasm_wal.aln" "lib/db/types.aln" "lib/db/pager_wb.aln"
+          "lib/db/pager_vacuum.aln" "lib/db/dw_dist_htap.aln" "lib/db/embed_reactive_core.aln"
+          "lib/db/embed_wasm_accounts.aln" "lib/db/acr_dist_alnr.aln" "lib/db/sql_render.aln" "lib/db/pager_inline.aln")
+    (reviewed-roots)
+    (append (backup-cases) (append (wal-cases) (append (types-pager-cases) (append (vacuum-cases) (append (shard-cases)
+      (append (reactive-cases) (append (routing-cases) (text-inline-cases))))))))
+    (control-cases)))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (lm/run-suite (db-suite) (cdr (sys-argv))))

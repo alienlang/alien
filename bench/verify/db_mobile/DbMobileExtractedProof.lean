@@ -151,7 +151,7 @@ theorem hlc_constants_exact :
 /-- 6. Extracted `hlc_valid_p` holds iff `0 <= ms < HLC_CEILING_MS` and `0 <= counter <= 65535`. -/
 theorem hlc_valid_p_iff (ms c : Int) (hms : inFix61 ms) (hc : inFix61 c) :
     aTruth (hlc_valid_p (make_hlc (AVal.int ms) (AVal.int c))) = true <->
-    0 <= ms /\ ms < hlc_ceiling_ms_typed /\ 0 <= c /\ c <= hlc_max_counter_typed := by
+    0 <= ms /\ ms < 17523466567680 /\ 0 <= c /\ c <= 65535 := by
   have h0 := f61 (n := 0) (by omega) (by omega); have hce := f61 (n := 17523466567680) (by omega) (by omega)
   have hmc := f61 (n := 65535) (by omega) (by omega)
   simp only [hlc_valid_p, hlc_ceiling_ms, hlc_max_counter, hlc_ceiling_ms_typed, hlc_max_counter_typed, make_hlc,
@@ -159,14 +159,17 @@ theorem hlc_valid_p_iff (ms c : Int) (hms : inFix61 ms) (hc : inFix61 c) :
     (fxCmp hms h0).2.2.2.1, (fxCmp hms hce).1, (fxCmp hc h0).2.2.2.1, (fxCmp hc hmc).2.2.1, aTruth_aBool,
     alien_aBool_and_ite, Bool.and_eq_true, decide_eq_true_eq, bAndP]
 
-/-- 7. Boundary edges of extracted `hlc_valid_p`: zero & `(C-1, 0xFFFF)` valid; ceiling/overflow/negative rejected. -/
+/-- 7. `hlc_zero` is exactly `(0, 0)`; boundary edges of extracted `hlc_valid_p`: zero &
+    `(C-1, 0xFFFF)` valid; ceiling/overflow/negative rejected. -/
 theorem hlc_valid_boundaries :
+    hlc_zero_typed = Hlc.mk 0 0 /\
+    hlc_zero = make_hlc (AVal.int 0) (AVal.int 0) /\
     aTruth (hlc_valid_p hlc_zero) = true /\
     aTruth (hlc_valid_p (make_hlc (AVal.int (hlc_ceiling_ms_typed - 1)) (AVal.int 65535))) = true /\
     aTruth (hlc_valid_p (make_hlc (AVal.int hlc_ceiling_ms_typed) (AVal.int 0))) = false /\
     aTruth (hlc_valid_p (make_hlc (AVal.int 0) (AVal.int 65536))) = false /\
     aTruth (hlc_valid_p (make_hlc (AVal.int (-1)) (AVal.int 0))) = false := by
-  exact And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl rfl)))
+  exact And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl rfl)))))
 
 private theorem cmp_lt (x0 x1 y0 y1 : Int) : (if _h : x0 < y0 then (-1 : Int) else if _h : x0 > y0 then 1
     else if _h : x1 < y1 then -1 else if _h : x1 > y1 then 1 else 0) = if x0 < y0 \/ (x0 = y0 /\ x1 < y1) then -1
@@ -174,16 +177,17 @@ private theorem cmp_lt (x0 x1 y0 y1 : Int) : (if _h : x0 < y0 then (-1 : Int) el
   by_cases h1 : x0 < y0 <;> by_cases h2 : x0 > y0 <;> by_cases h3 : x1 < y1 <;> by_cases h4 : x1 > y1 <;>
     simp [h1, h2, h3, h4] <;> omega
 
-/-- 8. Extracted `cmp_pair_typed` is a strict lexicographic total order (`-1 | 0 | 1`) on `inFix61` pairs. -/
+/-- 8. Extracted `cmp_pair_typed` is the ascending lexicographic total order (`-1 | 0 | 1`) on `inFix61` pairs. -/
 theorem cmp_pair_total_order (a0 a1 b0 b1 c0 c1 : Int)
     (ha0 : inFix61 a0) (ha1 : inFix61 a1) (hb0 : inFix61 b0) (hb1 : inFix61 b1)
     (hc0 : inFix61 c0) (hc1 : inFix61 c1) :
     (cmp_pair_typed a0 a1 b0 b1 = -1 \/ cmp_pair_typed a0 a1 b0 b1 = 0 \/ cmp_pair_typed a0 a1 b0 b1 = 1) /\
     (cmp_pair_typed a0 a1 b0 b1 = 0 <-> a0 = b0 /\ a1 = b1) /\
     cmp_pair_typed a0 a1 b0 b1 = -cmp_pair_typed b0 b1 a0 a1 /\
-    (cmp_pair_typed a0 a1 b0 b1 < 0 -> cmp_pair_typed b0 b1 c0 c1 < 0 -> cmp_pair_typed a0 a1 c0 c1 < 0) := by
+    (cmp_pair_typed a0 a1 b0 b1 < 0 -> cmp_pair_typed b0 b1 c0 c1 < 0 -> cmp_pair_typed a0 a1 c0 c1 < 0) /\
+    (cmp_pair_typed a0 a1 b0 b1 = -1 <-> a0 < b0 \/ (a0 = b0 /\ a1 < b1)) := by
   simp only [cmp_pair_typed, fxW ha0, fxW ha1, fxW hb0, fxW hb1, fxW hc0, fxW hc1, cmp_lt]
-  refine And.intro ?_ (And.intro ?_ (And.intro ?_ ?_)) <;> (repeat' split) <;> omega
+  refine And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ ?_))) <;> (repeat' split) <;> omega
 
 private theorem cmp_pair_aval_eq {a0 a1 b0 b1 : Int}
     (ha0 : inFix61 a0) (ha1 : inFix61 a1) (hb0 : inFix61 b0) (hb1 : inFix61 b1) :
@@ -205,10 +209,11 @@ theorem hlc_cmp_strict_total_order (a b c : Hlc)
     (hlc_cmp_typed a b = 0 <-> a = b) /\
     hlc_cmp_typed a b = -hlc_cmp_typed b a /\
     (hlc_cmp_typed a b < 0 -> hlc_cmp_typed b c < 0 -> hlc_cmp_typed a c < 0) /\
+    (hlc_cmp_typed a b = -1 <-> a.ms < b.ms \/ (a.ms = b.ms /\ a.counter < b.counter)) /\
     hlc_cmp (make_hlc (AVal.int a.ms) (AVal.int a.counter))
             (make_hlc (AVal.int b.ms) (AVal.int b.counter)) = AVal.int (hlc_cmp_typed a b) := by
   have ht := cmp_pair_total_order a.ms a.counter b.ms b.counter c.ms c.counter ham hac hbm hbc hcm hcc
-  refine And.intro ?_ (And.intro ht.2.2.1 (And.intro ht.2.2.2 ?_))
+  refine And.intro ?_ (And.intro ht.2.2.1 (And.intro ht.2.2.2.1 (And.intro ht.2.2.2.2 ?_)))
   . cases a; cases b; simp only [hlc_cmp_typed] at ht |-; rw [ht.2.1]; simp
   simp only [hlc_cmp, hlc_cmp_typed, make_hlc, in64 ham, in64 hac, in64 hbm, in64 hbc, alien_aGuard_true, raw2,
     alien_aGuardTy_true, (acc a.ms a.counter).1, (acc a.ms a.counter).2.1, (acc b.ms b.counter).1,
@@ -235,7 +240,8 @@ theorem regver_cmp_strict_total_order (a b c : Regver)
     (hch : inFix61 c.hlc) (hcr : inFix61 c.replica) :
     (regver_cmp_typed a b = 0 <-> a = b) /\
     regver_cmp_typed a b = -regver_cmp_typed b a /\
-    (regver_cmp_typed a b < 0 -> regver_cmp_typed b c < 0 -> regver_cmp_typed a c < 0) := by
+    (regver_cmp_typed a b < 0 -> regver_cmp_typed b c < 0 -> regver_cmp_typed a c < 0) /\
+    (regver_cmp_typed a b = -1 <-> a.hlc < b.hlc \/ (a.hlc = b.hlc /\ a.replica < b.replica)) := by
   have ht := cmp_pair_total_order a.hlc a.replica b.hlc b.replica c.hlc c.replica hah har hbh hbr hch hcr
   refine And.intro ?_ (And.intro ht.2.2.1 ht.2.2.2)
   cases a; cases b; simp only [regver_cmp_typed] at ht |-; rw [ht.2.1]; simp
@@ -627,8 +633,11 @@ private theorem mm_exact (hi lo m2 m1 m0 : Int) (h1 : 0 <= hi) (h2 : hi < 214748
 -- Section 5: 61-bit `MixedKey` Bijection (`lib/db_mobile/registers.aln`)
 -- ===========================================================================
 
-/-- 23. Extracted `xorshr31` is an exact involution on all valid 61-bit `(hi31, lo30)`. -/
+/-- 23. Extracted `xorshr31` computes exactly `lo30 ^ (hi31 >> 1)` and is an involution on all
+    valid 61-bit `(hi31, lo30)`. -/
 theorem xorshr31_involutive (hi31 lo30 : Nat) (hhi : hi31 < 2147483648) (hlo : lo30 < 1073741824) :
+    xorshr31 (make_mixedkey (AVal.int (hi31 : Int)) (AVal.int (lo30 : Int))) =
+      make_mixedkey (AVal.int (hi31 : Int)) (AVal.int ((lo30 ^^^ (hi31 / 2) : Nat) : Int)) /\
     xorshr31 (xorshr31 (make_mixedkey (AVal.int (hi31 : Int)) (AVal.int (lo30 : Int)))) =
     make_mixedkey (AVal.int (hi31 : Int)) (AVal.int (lo30 : Int)) := by
   have h1 : inFix61 (hi31 : Int) := f61 (by omega) (by omega)
@@ -645,6 +654,7 @@ theorem xorshr31_involutive (hi31 lo30 : Nat) (hhi : hi31 < 2147483648) (hlo : l
       (fxCmp h1 (f61 (n := 1) (by omega) (by omega))).2.2.2.2.2.2.1, hs,
       (fxCmp hxf (f61 (n := ((hi31 / 2 : Nat) : Int)) (by omega) (by omega))).2.2.2.2.2.1, iXorN (a := x) (b := hi31 /
         2) (by omega) (by omega)]
+  refine And.intro (step lo30 hlo) ?_
   rw [step lo30 hlo, step _ hx, Nat.xor_assoc, Nat.xor_self, Nat.xor_zero]
 
 /-- 24. Extracted `mul_mod_2p61_typed` stays in `[0, 2^31-1] x [0, 2^30-1]` and computes `(u * m) % 2^61` exactly. -/
@@ -711,7 +721,8 @@ theorem mixedkey_cmp_strict_total_order (a b c : Mixedkey)
     (hch : inFix61 c.hi31) (hcl : inFix61 c.lo30) :
     (mixedkey_cmp_typed a b = 0 <-> a = b) /\
     mixedkey_cmp_typed a b = -mixedkey_cmp_typed b a /\
-    (mixedkey_cmp_typed a b < 0 -> mixedkey_cmp_typed b c < 0 -> mixedkey_cmp_typed a c < 0) := by
+    (mixedkey_cmp_typed a b < 0 -> mixedkey_cmp_typed b c < 0 -> mixedkey_cmp_typed a c < 0) /\
+    (mixedkey_cmp_typed a b = -1 <-> a.hi31 < b.hi31 \/ (a.hi31 = b.hi31 /\ a.lo30 < b.lo30)) := by
   have ht := cmp_pair_total_order a.hi31 a.lo30 b.hi31 b.lo30 c.hi31 c.lo30 hah hal hbh hbl hch hcl
   refine And.intro ?_ (And.intro ht.2.2.1 ht.2.2.2)
   cases a; cases b; simp only [mixedkey_cmp_typed] at ht |-; rw [ht.2.1]; simp
@@ -720,14 +731,18 @@ theorem mixedkey_cmp_strict_total_order (a b c : Mixedkey)
 -- Section 6: ADML Log Codec & ADMQ/ADMR Protocol (`log.aln`, `proto.aln`)
 -- ===========================================================================
 
-/-- 27. Extracted ADML v1 header, overhead, frame, and log size bounds are well-formed. -/
+/-- 27. Extracted ADML v1 on-disk opcodes, header, overhead, frame, and log size bounds are well-formed. -/
 theorem adml_constants_well_formed :
+    adml_op_write_typed = 1 /\ adml_op_migrate_typed = 2 /\ adml_op_sync_merge_typed = 3 /\
+    adml_op_group_typed = 4 /\ adml_op_checkpoint_marker_typed = 5 /\
     adml_version_typed = 1 /\
     adml_header_bytes_typed = 36 /\
     adml_frame_overhead_typed = 24 /\
     adml_max_frame_bytes_typed = 3670016 /\
     adml_max_log_bytes_typed = 16777216 /\
-    adml_header_bytes_typed + adml_max_frame_bytes_typed < adml_max_log_bytes_typed := by decide
+    adml_header_bytes_typed + adml_max_frame_bytes_typed < adml_max_log_bytes_typed := by
+  repeat' apply And.intro
+  all_goals first | rfl | decide
 
 /-- 28. Extracted `adml_op_valid_p_typed` characterizes opcodes `1..5` and agrees with `AVal`. -/
 theorem adml_op_valid_p_iff (op : Int) (hop : inFix61 op) :
@@ -756,7 +771,7 @@ theorem admp_constants_well_formed :
     admq_max_bytes_typed + admp_value_charge_typed <= admp_max_total_bytes_typed := by decide
 
 /-- 30. Extracted `admq_wasm_budget_typed` enforces `0 <= res <= caller_budget`, `raw_len + res <= 12 MiB`,
-    rejects negative/oversized inputs with `0`, and bridges to `AVal` `admq_wasm_budget`. -/
+    rejects negative/oversized inputs with `0`, never under-grants, and bridges to `AVal` `admq_wasm_budget`. -/
 theorem admq_wasm_budget_sound (raw_len caller_budget : Int)
     (hr : inFix61 raw_len) (hb : inFix61 caller_budget)
     (hsub : inFix61 (admp_wasm_total_cap_typed - raw_len)) :
@@ -766,6 +781,7 @@ theorem admq_wasm_budget_sound (raw_len caller_budget : Int)
     ((raw_len < 0 \/ caller_budget < 0 \/ raw_len >= admp_wasm_total_cap_typed) -> res = 0) /\
     (0 <= raw_len -> raw_len <= admp_wasm_total_cap_typed -> raw_len + res <= admp_wasm_total_cap_typed) /\
     (0 <= caller_budget -> res <= caller_budget) /\
+    (0 <= raw_len -> raw_len <= 12582912 -> 0 <= caller_budget -> res = caller_budget \/ raw_len + res = 12582912) /\
     admq_wasm_budget (AVal.int raw_len) (AVal.int caller_budget) = AVal.int res := by
   have h0 := f61 (n := 0) (by omega) (by omega); have hcap := f61 (n := 12582912) (by omega) (by omega)
   have hsub : inFix61 (12582912 - raw_len) := hsub
@@ -782,7 +798,7 @@ theorem admq_wasm_budget_sound (raw_len caller_budget : Int)
   refine And.intro (by split <;> (try split) <;> (try split) <;> omega) (And.intro (by split <;> (try split) <;>
     (try split) <;> omega) (And.intro (fun h => by split <;> (try split) <;> (try split) <;> omega) (And.intro
     (fun h1 h2 => by split <;> (try split) <;> (try split) <;> omega) (And.intro (fun h1 => by split <;> (try split) <;>
-    (try split) <;> omega) ?_))))
+    (try split) <;> omega) (And.intro (fun h1 h2 h3 => by split <;> (try split) <;> (try split) <;> omega) ?_)))))
   simp only [admq_wasm_budget, admp_wasm_total_cap, in61 hr, in61 hb, ret61 hcap, alien_aGuard_true,
     (fxCmp hr h0).1, (fxCmp hb h0).1, (fxCmp hcap hr).2.2.2.2.2.2.2, hs, aTruth_aBool, alien_aBool_or_ite]
   by_cases c1 : raw_len < 0 \/ caller_budget < 0

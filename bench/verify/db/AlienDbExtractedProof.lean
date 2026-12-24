@@ -123,9 +123,11 @@ theorem backup_constants_well_formed :
     backup_version_typed = 1 ∧
     backup_header_len_typed = 64 ∧
     backup_tag_len_typed = 16 ∧
+    backup_default_chunk_size_typed = 65536 /\
+    backup_max_chunk_size_typed = 16777216 /\
     1 ≤ backup_default_chunk_size_typed ∧
     backup_default_chunk_size_typed ≤ backup_max_chunk_size_typed := by
-  exact ⟨rfl, rfl, rfl, by decide, by decide⟩
+  decide
 
 /-- An empty backup payload (`plaintext_len = 0`) produces exactly 1 authenticated chunk. -/
 theorem backup_chunk_count_zero_is_one (csize : Int) (hc : inFix61 csize) :
@@ -245,7 +247,7 @@ theorem wasm_wal_u32_agrees_with_backup_u32 (n : Int) (hn : inFix61 n) :
 /-- Exact characterization of `embed_wasm_wal.valid-length?` across all opcodes and payload lengths. -/
 theorem wasm_wal_valid_length_iff (op n : Int) (hop : inFix61 op) (hn : inFix61 n) :
     valid_length_p_typed op n = true ↔
-      n ≤ wal_max_bytes_typed ∧
+      n <= 16777216 /\
       ((op = 1 ∧ 22 ≤ n) ∨ (op = 2 ∧ n = 16) ∨ (op = 3 ∧ 4 ≤ n)) := by
   simp only [valid_length_p_typed, wal_max_bytes_typed, Bool.and_eq_true, decide_eq_true_eq,
     aFxWrap_eq_self hop, aFxWrap_eq_self hn, wrap_1, wrap_2, wrap_3, wrap_4, wrap_16, wrap_22,
@@ -267,9 +269,9 @@ theorem wasm_wal_valid_length_rejects_zero (op : Int) (hop : inFix61 op) :
     have hiff := (wasm_wal_valid_length_iff op 0 hop (inFix61_of_bounds (by omega) (by omega))).mp h
     omega
 
-/-- `embed_wasm_wal.valid-length?` rejects any payload larger than `WAL-MAX-BYTES` (16 MiB). -/
+/-- `embed_wasm_wal.valid-length?` rejects any payload over the literal 16 MiB cap, not merely over `WAL-MAX-BYTES`. -/
 theorem wasm_wal_valid_length_rejects_oversized (op n : Int) (hop : inFix61 op) (hn : inFix61 n)
-    (hbig : wal_max_bytes_typed < n) :
+    (hbig : 16777216 < n) :
     valid_length_p_typed op n = false := by
   cases h : valid_length_p_typed op n with
   | false => rfl
@@ -292,7 +294,6 @@ theorem wasm_wal_frame_size_no_i61_overflow (op n : Int) (hop : inFix61 op) (hn 
     (hvalid : valid_length_p_typed op n = true) :
     4 ≤ n ∧ n ≤ 16777216 ∧ inFix61 (n + 24) := by
   have hiff := (wasm_wal_valid_length_iff op n hop hn).mp hvalid
-  simp only [wal_max_bytes_typed] at hiff
   refine ⟨by omega, by omega, inFix61_of_bounds (by omega) (by omega)⟩
 
 -- ===========================================================================
@@ -896,8 +897,10 @@ theorem alnr_reroute_p_iff (st : Int) (hst : inFix61 st) :
 theorem alnr_reroute_excludes_lost_and_ok :
     reroute_p_typed lost_typed = false ∧
     reroute_p_typed 0 = false ∧
+    not_sent_typed = 254 /\
+    lost_typed = 255 /\
     not_sent_typed ≠ lost_typed := by
-  exact ⟨rfl, rfl, by decide⟩
+  decide
 
 private def mkDanRouteVal (gid port lo hi flo fhi : Int) : AVal :=
   AVal.rawStruct 0 "__struct_danroute"
@@ -947,13 +950,13 @@ theorem alnr_move_ranges_rejects_out_of_bounds
     (sg sp slo shi sflo sfhi dg dp dlo dhi dflo dfhi lo hi : Int)
     (hslo : inFix61 slo) (hshi : inFix61 shi)
     (hlo : inFix61 lo) (hhi : inFix61 hi)
-    (hoob : lo < slo ∨ shi < hi) :
+    (hoob : lo < slo \/ shi < hi \/ (slo < lo /\ hi < shi)) :
     move_ranges (mkDanRouteVal sg sp slo shi sflo sfhi)
                 (mkDanRouteVal dg dp dlo dhi dflo dfhi)
                 (AVal.int lo) (AVal.int hi) = AVal.nil := by
   by_cases hinv : lo > hi
   · exact alnr_move_ranges_rejects_inverted sg sp slo shi sflo sfhi dg dp dlo dhi dflo dfhi lo hi hlo hhi (by omega)
-  · rcases hoob with hlt | hgt
+  . rcases hoob with hlt | hgt | hin
     · have hlt_t : decide (lo < slo) = true := decide_eq_true hlt
       have hng : decide (lo > hi) = false := decide_eq_false hinv
       simp only [move_ranges, mkDanRoute_is, aGuardTy, in61_of_inFix61 hlo, in61_of_inFix61 hhi,
@@ -976,6 +979,16 @@ theorem alnr_move_ranges_rejects_out_of_bounds
           aFxGt, aFxLt, isFix_of_inFix61 hlo, isFix_of_inFix61 hhi, isFix_of_inFix61 hslo,
           isFix_of_inFix61 hshi, Bool.and_self, ite_true, hng, hlt_f, hgt_t,
           aBool, aTruth, Bool.false_eq_true, ite_false, aNull, aIsOpt]
+    . have hng : decide (lo > hi) = false := decide_eq_false hinv
+      have hlt_f : decide (lo < slo) = false := decide_eq_false (by omega)
+      have hgt_f : decide (hi > shi) = false := decide_eq_false (by omega)
+      have hne_l : decide (lo = slo) = false := decide_eq_false (by omega)
+      have hne_h : decide (hi = shi) = false := decide_eq_false (by omega)
+      simp only [move_ranges, mkDanRoute_is, aGuardTy, in61_of_inFix61 hlo, in61_of_inFix61 hhi,
+        aGuard, danroute_lo_mk, danroute_hi_mk,
+        aFxEq, aFxGt, aFxLt, isFix_of_inFix61 hlo, isFix_of_inFix61 hhi, isFix_of_inFix61 hslo,
+        isFix_of_inFix61 hshi, Bool.and_self, ite_true, hng, hlt_f, hgt_f, hne_l, hne_h,
+        aBool, aTruth, Bool.false_eq_true, ite_false, aNull, aIsOpt]
 
 /-- `acr_dist_alnr.move-ranges` rejects 61-bit fixnum wraparound adjacency (`dhi = 2^60 - 1`, `lo = -2^60`),
     preventing a non-adjacent destination from swallowing or dropping the moved keyspace. -/
@@ -1106,7 +1119,11 @@ theorem alnr_move_ranges_full_merge_conserves_keyspace
       AVal.vec [AVal.int 1, AVal.int 0, AVal.int dlo, AVal.int shi] ∧
     (∀ rk : Int, inFix61 rk →
       (in_p_typed rk dlo shi = true ↔
-        in_p_typed rk dlo dhi = true ∨ in_p_typed rk slo shi = true)) := by
+        in_p_typed rk dlo dhi = true \/ in_p_typed rk slo shi = true)) /\
+    (forall e : Int, inFix61 e -> dlo <= e -> e + 1 < slo ->
+      move_ranges (mkDanRouteVal sg sp slo shi sflo sfhi)
+                  (mkDanRouteVal dg dp dlo e dflo dfhi)
+                  (AVal.int slo) (AVal.int shi) = AVal.nil) := by
   have h1 : inFix61 1 := inFix61_of_bounds (by omega) (by omega)
   have hdhi1 : inFix61 (dhi + 1) := by rw [hadj]; exact hslo
   have hnd : ¬(dlo > dhi) := by omega
@@ -1114,7 +1131,7 @@ theorem alnr_move_ranges_full_merge_conserves_keyspace
   have hnl : ¬(slo < slo) := by omega
   have hnh : ¬(shi > shi) := by omega
   have hlt : dhi < slo := by omega
-  constructor
+  refine And.intro ?_ (And.intro ?_ ?_)
   · simp only [move_ranges, mkDanRoute_is, aGuardTy, in61_of_inFix61 hslo, in61_of_inFix61 hshi,
       aGuard, danroute_lo_mk, danroute_hi_mk,
       aFxEq, aFxAdd, aFxGt, aFxLt,
@@ -1129,6 +1146,22 @@ theorem alnr_move_ranges_full_merge_conserves_keyspace
         alnr_in_p_iff rk dlo dhi hrk hdlo hdhi,
         alnr_in_p_iff rk slo shi hrk hslo hshi]
     omega
+  . intro e he hde hgap
+    have he1 : inFix61 (e + 1) := inFix61_of_bounds (by have := he.1; unfold aFxHalf at this; omega)
+      (by have := hslo.2; unfold aFxHalf at this; omega)
+    have hne : Not (dlo > e) := by omega
+    have hel : e < slo := by omega
+    have hea : Not (e + 1 = slo) := by omega
+    have hsd : Not (shi < dlo) := by omega
+    simp only [move_ranges, mkDanRoute_is, aGuardTy, in61_of_inFix61 hslo, in61_of_inFix61 hshi,
+      aGuard, danroute_lo_mk, danroute_hi_mk,
+      aFxEq, aFxAdd, aFxGt, aFxLt,
+      isFix_of_inFix61 hslo, isFix_of_inFix61 hshi, isFix_of_inFix61 hdlo,
+      isFix_of_inFix61 he, isFix_of_inFix61 h1, isFix_of_inFix61 he1,
+      Bool.and_self, ite_true,
+      fxAddInt_eq he h1 he1, hne, hns, hnl, hnh, hel, hea, hsd,
+      decide_true, decide_false, aBool, aTruth, Bool.false_eq_true, ite_false,
+      aCons, aNull, aIsOpt]
 
 /-- `acr_dist_alnr.move-ranges` full right-neighbor merge (`[slo, shi]` merged into adjacent right
     neighbor `[dlo, dhi]` with `shi + 1 = dlo`): drains `src` to empty `[1, 0]` and extends `dst`
@@ -1226,40 +1259,75 @@ private theorem in_p_eval_aval (rk lo hi : Int) (hrk : inFix61 rk) (hlo : inFix6
     ite_true, hle1, hle2, aTruth_aBool]
   by_cases h1 : lo ≤ rk <;> by_cases h2 : rk ≤ hi <;> simp [h1, h2, aBool]
 
-/-- `acr_dist_alnr.route-for` prefers an active non-frozen owner of `rk` over an earlier frozen
-    (migrating) owner, and falls back to the frozen owner when no unfrozen owner exists. -/
+/-- Exact specification of `acr_dist_alnr.route-for` over any list of valid `inFix61` routes: the first
+    unfrozen owner of `rk`, wherever it sits; else the FIRST frozen (migrating) owner; else `AVal.nil`.
+    Hence non-owners are skipped, a leading unfrozen owner is returned at once, a later unfrozen owner
+    beats an earlier frozen one, and a second frozen owner never replaces the first. -/
 theorem alnr_route_for_prefers_unfrozen
-    (g1 p1 lo1 hi1 flo1 fhi1 g2 p2 lo2 hi2 flo2 fhi2 rk : Int)
-    (hlo1 : inFix61 lo1) (hhi1 : inFix61 hi1) (hflo1 : inFix61 flo1) (hfhi1 : inFix61 fhi1)
-    (hlo2 : inFix61 lo2) (hhi2 : inFix61 hi2) (hflo2 : inFix61 flo2) (hfhi2 : inFix61 fhi2)
-    (hrk : inFix61 rk)
-    (hown1 : lo1 ≤ rk ∧ rk ≤ hi1) (hfrz1 : flo1 ≤ rk ∧ rk ≤ fhi1)
-    (hown2 : lo2 ≤ rk ∧ rk ≤ hi2) (hunfrz2 : ¬(flo2 ≤ rk ∧ rk ≤ fhi2)) :
-    route_for 3
-      (encodeDanRoutes [(g1, p1, lo1, hi1, flo1, fhi1), (g2, p2, lo2, hi2, flo2, fhi2)])
-      (AVal.int rk) AVal.nil =
-      mkDanRouteVal g2 p2 lo2 hi2 flo2 fhi2 ∧
-    route_for 2
-      (encodeDanRoutes [(g1, p1, lo1, hi1, flo1, fhi1)])
-      (AVal.int rk) AVal.nil =
-      mkDanRouteVal g1 p1 lo1 hi1 flo1 fhi1 := by
-  have hi1' : in_p (AVal.int rk) (AVal.int lo1) (AVal.int hi1) = aTrue := by
-    rw [in_p_eval_aval rk lo1 hi1 hrk hlo1 hhi1, decide_eq_true hown1]; rfl
-  have hf1' : in_p (AVal.int rk) (AVal.int flo1) (AVal.int fhi1) = aTrue := by
-    rw [in_p_eval_aval rk flo1 fhi1 hrk hflo1 hfhi1, decide_eq_true hfrz1]; rfl
-  have hi2' : in_p (AVal.int rk) (AVal.int lo2) (AVal.int hi2) = aTrue := by
-    rw [in_p_eval_aval rk lo2 hi2 hrk hlo2 hhi2, decide_eq_true hown2]; rfl
-  have hf2' : in_p (AVal.int rk) (AVal.int flo2) (AVal.int fhi2) = AVal.nil := by
-    rw [in_p_eval_aval rk flo2 fhi2 hrk hflo2 hfhi2, decide_eq_false hunfrz2]; rfl
-  constructor
-  · simp only [route_for, encodeDanRoutes, aIsList, aGuardTy, aGuard, in61_of_inFix61 hrk,
-      isOpt_nil, isOpt_mkDanRoute, aNull, aTruth, Bool.not_true, Bool.false_eq_true,
-      ite_true, ite_false, aCar, aCdr, danroute_lo_mk, danroute_hi_mk, danroute_flo_mk,
-      danroute_fhi_mk, hi1', hf1', hi2', hf2', aNot, aBool]
-  · simp only [route_for, encodeDanRoutes, aIsList, aGuardTy, aGuard, in61_of_inFix61 hrk,
-      isOpt_nil, isOpt_mkDanRoute, aNull, aTruth, Bool.not_true, Bool.false_eq_true,
-      ite_true, ite_false, aCar, aCdr, danroute_lo_mk, danroute_hi_mk, danroute_flo_mk,
-      danroute_fhi_mk, hi1', hf1', aNot, aBool]
+    (rs : List (Prod Int (Prod Int (Prod Int (Prod Int (Prod Int Int)))))) (rk : Int) (fuel : Nat)
+    (hrk : inFix61 rk) (hfuel : rs.length + 1 <= fuel)
+    (hvalid : forall r, Membership.mem rs r ->
+      inFix61 r.2.2.1 /\ inFix61 r.2.2.2.1 /\ inFix61 r.2.2.2.2.1 /\ inFix61 r.2.2.2.2.2) :
+    route_for fuel (encodeDanRoutes rs) (AVal.int rk) AVal.nil =
+      match (rs.find? (fun r => decide ((r.2.2.1 <= rk /\ rk <= r.2.2.2.1) /\
+          Not (r.2.2.2.2.1 <= rk /\ rk <= r.2.2.2.2.2)))).or
+        (rs.find? (fun r => decide (r.2.2.1 <= rk /\ rk <= r.2.2.2.1))) with
+      | some (g, p, lo, hi, flo, fhi) => mkDanRouteVal g p lo hi flo fhi
+      | none => AVal.nil := by
+  have hopt : forall o : Option (Prod Int (Prod Int (Prod Int (Prod Int (Prod Int Int))))),
+      aIsOpt (aIsRawStruct 0 "__struct_danroute" 6)
+        (match o with
+          | some (g, p, lo, hi, flo, fhi) => mkDanRouteVal g p lo hi flo fhi
+          | none => AVal.nil) = true := fun o => by
+    cases o with
+    | none => exact isOpt_nil
+    | some r => exact isOpt_mkDanRoute ..
+  have hnull : aTruth (aNull AVal.nil) = true /\ (forall a b, aTruth (aNull (AVal.pair a b)) = false) /\
+      forall g p lo hi flo fhi, aTruth (aNull (mkDanRouteVal g p lo hi flo fhi)) = false :=
+    And.intro rfl (And.intro (fun _ _ => rfl) fun _ _ _ _ _ _ => rfl)
+  have hnot : forall b, aNot (aBool b) = aBool (!b) := fun b => by cases b <;> rfl
+  -- Generalized over the fallback `fb`: the first unfrozen owner, else `fb`, else the first owner.
+  suffices key : forall (rs : List (Prod Int (Prod Int (Prod Int (Prod Int (Prod Int Int)))))) (fuel : Nat)
+      (fb : Option (Prod Int (Prod Int (Prod Int (Prod Int (Prod Int Int)))))), rs.length + 1 <= fuel ->
+      (forall r, Membership.mem rs r ->
+        inFix61 r.2.2.1 /\ inFix61 r.2.2.2.1 /\ inFix61 r.2.2.2.2.1 /\ inFix61 r.2.2.2.2.2) ->
+      route_for fuel (encodeDanRoutes rs) (AVal.int rk)
+        (match fb with
+          | some (g, p, lo, hi, flo, fhi) => mkDanRouteVal g p lo hi flo fhi
+          | none => AVal.nil) =
+        match (rs.find? (fun r => decide ((r.2.2.1 <= rk /\ rk <= r.2.2.2.1) /\
+            Not (r.2.2.2.2.1 <= rk /\ rk <= r.2.2.2.2.2)))).or
+          (fb.or (rs.find? (fun r => decide (r.2.2.1 <= rk /\ rk <= r.2.2.2.1)))) with
+        | some (g, p, lo, hi, flo, fhi) => mkDanRouteVal g p lo hi flo fhi
+        | none => AVal.nil from key rs fuel none hfuel hvalid
+  intro rs
+  induction rs with
+  | nil =>
+    intro fuel fb hfuel _
+    cases fuel with
+    | zero => simp at hfuel
+    | succ f =>
+      simp only [route_for, encodeDanRoutes, aIsList, aGuardTy, aGuard, in61_of_inFix61 hrk, hopt fb,
+        hnull, ite_true, List.find?_nil, Option.or_none, Option.none_or]
+  | cons r rest ih =>
+    intro fuel fb hfuel hvalid
+    cases fuel with
+    | zero => simp at hfuel
+    | succ f =>
+      have hv := hvalid r List.mem_cons_self
+      have hrest := fun fb => ih f fb (by simp only [List.length_cons] at hfuel; omega)
+        (fun x hx => hvalid x (List.mem_cons_of_mem _ hx))
+      have hskip := hrest fb
+      have hfirst := hrest (some r)
+      by_cases hown : r.2.2.1 <= rk /\ rk <= r.2.2.2.1 <;>
+        by_cases hfrz : r.2.2.2.2.1 <= rk /\ rk <= r.2.2.2.2.2 <;> cases fb <;>
+        simp only [route_for, encodeDanRoutes, aIsList, aGuardTy, aGuard, in61_of_inFix61 hrk,
+          isOpt_nil, isOpt_mkDanRoute, aCar, aCdr, danroute_lo_mk, danroute_hi_mk, danroute_flo_mk,
+          danroute_fhi_mk, in_p_eval_aval rk _ _ hrk hv.1 hv.2.1, in_p_eval_aval rk _ _ hrk hv.2.2.1 hv.2.2.2,
+          hown, hfrz, hnull, hnot, aTruth_aBool, decide_true, decide_false, Bool.not_true, Bool.not_false,
+          Bool.false_eq_true, not_true_eq_false, not_false_eq_true, and_true, and_false, and_self,
+          ite_true, ite_false, List.find?_cons, Option.some_or, Option.none_or] at hskip hfirst |- <;>
+        simp only [hskip, hfirst, hopt, ite_true]
 
 -- ===========================================================================
 -- 10. `lib/db/sql_render.aln` -- SQL Identifier Character Whitelist Safety
@@ -1354,14 +1422,16 @@ theorem pager_inl_count_exact (ln : Int) (hlo : 0 ≤ ln) (hhi : ln ≤ inl_max_
     have h7ne : (7 == (0 : Int)) = false := rfl
     simp only [h7ne, Bool.false_eq_true, ite_false, aFxWrap_eq_self hdiv, fxAddInt_eq h1 hdiv hres]
 
-/-- For every valid inline row length `0 ≤ ln ≤ INL-MAX (64)`, `pager_inline.inl-count` returns
-    an entry count `k ∈ [1, 10]` that provides sufficient byte capacity `6 + 7 * (k - 1) ≥ ln`
-    and is minimal (`6 + 7 * (k - 2) < ln` whenever `ln > 6`). -/
-theorem pager_inl_count_bounds_and_minimal (ln : Int) (hlo : 0 ≤ ln) (hhi : ln ≤ inl_max_typed) :
-    1 ≤ inl_count_typed ln ∧
-    inl_count_typed ln ≤ 10 ∧
-    ln ≤ 6 + 7 * (inl_count_typed ln - 1) ∧
-    (6 < ln → 6 + 7 * (inl_count_typed ln - 2) < ln) := by
+/-- `INL-MAX` is 64, stated outside the quantifier so that an empty length range cannot hide a change, and
+    for every inline row length `0 <= ln <= INL-MAX`, `pager_inline.inl-count` returns an entry count `k` in
+    `[1, 10]` with byte capacity `6 + 7 * (k - 1) >= ln` that is minimal (`6 + 7 * (k - 2) < ln` for `ln > 6`). -/
+theorem pager_inl_count_bounds_and_minimal :
+    inl_max_typed = 64 /\ forall ln : Int, 0 <= ln -> ln <= inl_max_typed ->
+      1 <= inl_count_typed ln /\
+      inl_count_typed ln <= 10 /\
+      ln <= 6 + 7 * (inl_count_typed ln - 1) /\
+      (6 < ln -> 6 + 7 * (inl_count_typed ln - 2) < ln) := by
+  refine And.intro rfl fun ln hlo hhi => ?_
   rw [pager_inl_count_exact ln hlo hhi]
   simp only [inl_max_typed] at hhi
   by_cases hle : ln ≤ 6

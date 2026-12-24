@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/run_db_mobile_tests.aln -- Parallel runner for the AlienDB Mobile suites in tests/db_mobile/
 ;;; Usage: build/alien-run --lib-dir lib tests/db_mobile/run_db_mobile_tests.aln [--jobs N] [--filter S] [--no-wasm]
+;;;        [--require-lean]
 ;;; The suite rules (pure versus shebang script suites, per-suite temporary directories, fail-closed result checks,
 ;;; skip accounting) live in lib/devtools/suite_runner.aln; pure suites here run with --caps none --strict-types -O2, natively
 ;;; and then (design section 13.2) as wasm32-wasi programs with the shipped Web flags under Node, unless --no-wasm.
@@ -8,6 +9,7 @@
 (import cli :as cli)
 (import sh :as sh)
 (import str :as s)
+(import testkit :as tk)
 (import devtools.suite_runner :as sr)
 
 ;; Declare CLI options for the AlienDB Mobile test runner.
@@ -16,6 +18,7 @@
         (list "filter" 'str "-f" "" "Run only suites whose filename contains this substring")
         (list "fast" 'flag nil nil "Run all native suites only (alias for --no-wasm)")
         (list "no-wasm" 'flag nil nil "Skip the wasm32 pass (and live Wasm runner fixtures)")
+        (list "require-lean" 'flag nil nil "Fail instead of skipping the Lean mutants when Lean or timeout is missing")
         (list "help" 'flag "-h" nil "Show usage")))
 
 ;; Locate the Alien checkout root from candidate directories.
@@ -39,6 +42,76 @@
     (if (not (equal (at r 2) "")) (print-err (s/rstrip-nl (at r 2))) 0)
     (at r 0)))
 
+;; File name of the Lean semantic mutant suite, which runs as its own job after the directory's *_test.aln suites.
+(def- lean-suite () -> str "db_mobile_lean_mutants_suite.aln")
+
+;; True when a *_test.aln file of the directory matches the filter.
+(def- any-suite? ((names (list str)) (filt str)) -> bool
+  (and (pairp names)
+       (or (and (s/ends-with (car names) "_test.aln") (or (equal filt "") (s/contains (car names) filt)))
+           (any-suite? (cdr names) filt))))
+
+;; Value of the `KEY=digits` field in a summary line, or "" when it is missing or not a number.
+(def- field ((line str) (key str)) -> str
+  (let* ((mark (cat " " key "=")) (i (s/index-of line mark)))
+    (if (fx< i 0) ""
+      (let ((word (car (s/split-str (car (s/split-str (sub line (fx+ i (len mark)) (len line)) " ")) ";"))))
+        (if (s/digits-p word) word "")))))
+
+;; True for a summary that reports at least one mutant and every one of them killed.
+(def- all-killed? ((line str)) -> bool
+  (let ((killed (field line "KILLED")))
+    (and (s/starts-with line "[PASS] AlienDB Mobile Lean mutants:") (not (equal killed "")) (not (equal killed "0"))
+         (equal (field line "attempted") killed) (equal (field line "SURVIVED") "0") (equal (field line "INVALID") "0"))))
+
+;; Last line of the suite's output that is a tally or a skip, or "".
+(def- verdict-line ((lines (list str)) (acc str)) -> str
+  (cond ((null lines) acc)
+        ((or (s/contains (car lines) " attempted=") (s/starts-with (car lines) "[SKIP]")) (verdict-line (cdr lines) (car lines)))
+        (t (verdict-line (cdr lines) acc))))
+
+;; Seconds allowed for the whole mutant suite. One worker needs 1600 to 1800 seconds; two need about 1000.
+(def- lean-limit ((jobs i64)) -> i64 (if (fx<= jobs 1) 2400 1200))
+
+;; Run every Lean semantic mutant as one job with its own limit: each mutant re-checks the whole proof module, which does
+;; not fit the 300-second limit of the shared directory runner. This runner owns the suite's TMPDIR, so its snapshots are
+;; removed even when the limit kills it. Only a full tally counts as success; a skip does so unless Lean is required.
+(def- run-lean-mutants ((root str) (jobs i64) (need bool)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((rel (cat "tests/db_mobile/" (lean-suite)))
+         (argv (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                             "--lib-dir" (sh/path-join root "tests/db") (sh/path-join root rel)
+                             "--jobs" (str (if (fx< jobs 8) jobs 8)))
+                       (if need (list "--require-lean") nil)))
+         (r (sh/with-temp-dir "alien-dbm-lean"
+              (lambda ((tmp str)) (sh/exec-timeout (lean-limit jobs) (list (cons "TMPDIR" tmp)) argv ""))))
+         (out (s/rstrip-nl (cat (at r 1) (at r 2)))) (verdict (verdict-line (s/split-lines out) ""))
+         (ok (and (fx= (at r 0) 0) (null (tk/fail-lines out))
+                  (or (all-killed? verdict) (and (not need) (s/starts-with verdict "[SKIP]"))))))
+    (print (if ok verdict out))
+    (if ok 0 (progn (print (cat "[FAIL] " rel " (all mutants, exit " (str (at r 0)) ")")) 1))))
+
+;; Run the Lean mutants, or report that no trusted `timeout` can bound them (a failure when Lean is required).
+(def- run-lean-job ((root str) (jobs i64) (need bool)) -> i64 (!io !fs-ro !exec !try)
+  (cond ((not (null (sh/sys-which "timeout"))) (run-lean-mutants root jobs need))
+        (need (print (cat "[FAIL] " (lean-suite) ": Lean is required, but no trusted timeout command was found")) 1)
+        (t (print (cat "[SKIP] " (lean-suite) ": timeout not found")) 0)))
+
+;; Run the native suites, then the Lean mutants, then the wasm32 pass; stop at the first failure.
+(def- run-selected ((root str) (opts (map str any)) (native-only bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((flags (list "-O2" "--caps" "none" "--strict-types")) (filt (get opts "filter")) (jobs (get opts "jobs"))
+         (need (or (get opts "require-lean") (equal (sh/getenv "ALIEN_REQUIRE_LEAN") "1")))
+         (lean-p (or (equal filt "") (s/contains (lean-suite) filt)))
+         (lean-only (and lean-p (not (any-suite? (sys-readdir (sh/path-join root "tests/db_mobile")) filt))))
+         (native (if lean-only 0 (sr/run-suite-dir root "tests/db_mobile" "AlienDB Mobile" filt jobs flags)))
+         (mutants (if (and (fx= native 0) lean-p) (run-lean-job root jobs need) 0)))
+    (cond
+      ((not (fx= native 0)) native)
+      ((not (fx= mutants 0)) mutants)
+      ((or lean-only (null (sh/sys-which "timeout"))) 0)
+      (native-only
+       (progn (print (cat "[SKIP] AlienDB Mobile (wasm32): skipped by " (if (get opts "fast") "--fast" "--no-wasm"))) 0))
+      (t (sr/run-wasm-suite-dir root "tests/db_mobile" "AlienDB Mobile (wasm32)" filt jobs flags)))))
+
 ;; CLI entrypoint: resolve the checkout from the selected script first (the working directory only as a fallback).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((args (cdr (sys-argv)))
@@ -59,14 +132,4 @@
            (rerun-with-env root args "1"))
           ((and (not native-only) (not (null (sh/getenv "DB_MOBILE_NO_WASM"))))
            (rerun-with-env root args nil))
-          (t (let* ((flags (list "-O2" "--caps" "none" "--strict-types"))
-                    (native (sr/run-suite-dir root "tests/db_mobile" "AlienDB Mobile" (get opts "filter")
-                                              (get opts "jobs") flags)))
-               (cond
-                 ((not (fx= native 0)) native)
-                 ((null (sh/sys-which "timeout")) 0)
-                 (native-only
-                  (progn (print (cat "[SKIP] AlienDB Mobile (wasm32): skipped by "
-                                     (if (get opts "fast") "--fast" "--no-wasm"))) 0))
-                 (t (sr/run-wasm-suite-dir root "tests/db_mobile" "AlienDB Mobile (wasm32)" (get opts "filter")
-                                           (get opts "jobs") flags))))))))))
+          (t (run-selected root opts native-only)))))))

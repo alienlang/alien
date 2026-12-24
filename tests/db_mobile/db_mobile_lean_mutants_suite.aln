@@ -1,0 +1,206 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/db_mobile_lean_mutants_suite.aln -- Live semantic mutants of the seven modules behind DbMobileExtracted.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/db tests/db_mobile/db_mobile_lean_mutants_suite.aln [--lean FILE]
+;;;        [--require-lean] [--jobs N] [--only ID,...]
+;;; run_db_mobile_tests.aln starts it as a separate job. Both AlienDB families share the gate in tests/db, so that directory
+;;; must be on the module path (lean_mutant_helpers.aln). Witnesses refute statements frozen in DbMobileExtractedContract.txt over definitions
+;;; regenerated from the edited production source; DbMobileProofs.pins plays no part.
+
+(import lean_mutant_helpers :as lm)
+
+;; Mutants of (accessor old new) literals that all refute one constant theorem.
+(def- const-kills ((file str) (thm str) (rows (list (list str))) (acc (list lm/LeanCase))) -> (list lm/LeanCase)
+  (if (null rows) (reverse acc)
+    (let ((r (car rows)))
+      (const-kills file thm (cdr rows) (cons (lm/const-kill file thm (nth 0 r) (nth 1 r) (nth 2 r)) acc)))))
+
+;; Scalar limits and the unsigned range predicate.
+(def- scalar-cases () -> (list lm/LeanCase)
+  (let ((f "lib/db_mobile/scalar.aln") (thm "dbm_scalar_constants_exact"))
+    (list
+      (lm/const-kill f thm "DBM-U60-MAX" "1152921504606846975" "1152921504606846974")
+      (lm/const-kill f thm "DBM-I61-MAX" "1152921504606846975" "1152921504606846974")
+      (lm/kill "dbm_i61_min" f thm "(- -1152921504606846975 1)" "(- -1152921504606846975 0)" (lm/closed))
+      (negative-case))))
+
+;; The package's required control: admit a negative value.
+(def- negative-case () -> lm/LeanCase
+  (lm/kill "dbm_u60_valid_p" "lib/db_mobile/scalar.aln" "dbm_u60_valid_p_iff"
+    "(fx>= n 0)" "(fx>= n -1)" "exact absurd (h (-1) (by fx)) (by decide)"))
+
+;; Hybrid logical clock limits, validity and ordering.
+(def- clock-cases () -> (list lm/LeanCase)
+  (let ((f "lib/db_mobile/registers.aln") (thm "hlc_constants_exact"))
+    (list
+      (lm/const-kill f thm "HLC-CEILING-MS" "17523466567680" "17592186044416")
+      (lm/const-kill f thm "HLC-MAX-COUNTER" "65535" "65536")
+      (lm/const-kill f thm "HLC-DEFAULT-MAX-SKEW-MS" "86400000" "86400001")
+      (lm/kill "hlc_zero" f "hlc_valid_boundaries" "(make-hlc 0 0)" "(make-hlc 0 1)" "exact absurd h.1 (by decide)")
+      (lm/kill "hlc_valid_p" f "hlc_valid_p_iff" "(fx< ms (HLC-CEILING-MS))" "(fx<= ms (HLC-CEILING-MS))"
+        "exact absurd (h 17523466567680 0 (by fx) (by fx)) (by ev)")
+      (lm/kill "cmp_pair" f "cmp_pair_total_order" "((fx> a1 b1) 1)" "((fx> a1 b1) 0)"
+        "exact absurd (h 0 1 0 0 0 0 (by fx) (by fx) (by fx) (by fx) (by fx) (by fx)).2.1 (by decide)")
+      (lm/kill "hlc_cmp" f "hlc_cmp_strict_total_order"
+        "(cmp-pair (hlc-ms a) (hlc-counter a) (hlc-ms b) (hlc-counter b))"
+        "(cmp-pair (hlc-ms b) (hlc-counter b) (hlc-ms a) (hlc-counter a))"
+        (reversed-order "(Hlc.mk 0 0) (Hlc.mk 1 0) (Hlc.mk 0 0)" ".2.2.2.1")))))
+
+;; Refute the ascending clause of a comparator theorem at three concrete records.
+(def- reversed-order ((records str) (clause str)) -> str
+  (cat "exact absurd (h " records " (by fx) (by fx) (by fx) (by fx) (by fx) (by fx))" clause " (by decide)"))
+
+;; Register versions, liveness and the delete-dominant join.
+(def- register-cases () -> (list lm/LeanCase)
+  (let ((f "lib/db_mobile/registers.aln"))
+    (list
+      (lm/kill "regver_bottom" f "regver_bottom_p_iff" "(make-regver 0 0)" "(make-regver 0 1)"
+        "exact absurd (h 0 0 (by fx) (by fx)).2 (by ev)")
+      (lm/kill "regver_bottom_p" f "regver_bottom_p_iff" "(fx= (regver-replica v) 0)" "(fx>= (regver-replica v) 0)"
+        "exact absurd (h 0 1 (by fx) (by fx)).1 (by ev)")
+      (lm/kill "regver_cmp" f "regver_cmp_strict_total_order"
+        "(cmp-pair (regver-hlc a) (regver-replica a) (regver-hlc b) (regver-replica b))"
+        "(cmp-pair (regver-replica a) (regver-hlc a) (regver-replica b) (regver-hlc b))"
+        (reversed-order "(Regver.mk 0 1) (Regver.mk 1 0) (Regver.mk 0 0)" ".2.2.2"))
+      (lm/kill "liveness_rank" f "liveness_rank_exact" "((LiveDeleted) 1)" "((LiveDeleted) 0)" "exact absurd h.2.1 (by decide)")
+      (lm/kill "livereg_bottom" f "live_reg_join_bottom_ident" "(make-livereg (regver-bottom) (LiveAlive))"
+        "(make-livereg (regver-bottom) (LiveDeleted))"
+        "exact absurd (h 0 0 .livealive (by decide) (by fx) (by decide) (by fx)).1 (by ev)")
+      (lm/kill "live_reg_join" f "live_reg_join_delete_dominant"
+        "(fx>= (liveness-rank (livereg-state a)) (liveness-rank (livereg-state b)))"
+        "(fx<= (liveness-rank (livereg-state a)) (liveness-rank (livereg-state b)))"
+        "exact absurd (h 0 0 (by fx) (by fx)).1 (by ev)"))))
+
+;; Row digests and the 61-bit mixed key.
+(def- digest-cases () -> (list lm/LeanCase)
+  (let ((f "lib/db_mobile/registers.aln"))
+    (list
+      (lm/kill "rowdigest_zero" f "digest_xor_self_zero" "(make-rowdigest 0 0)" "(make-rowdigest 0 1)"
+        "exact absurd (h 0 0 (by fx) (by fx)) (by ev)")
+      (lm/kill "digest_xor" f "digest_xor_self_zero" "(fxxor (rowdigest-lo60 a) (rowdigest-lo60 b))"
+        "(fxor (rowdigest-lo60 a) (rowdigest-lo60 b))" "exact absurd (h 0 1 (by fx) (by fx)) (by ev)")
+      (lm/kill "digest_eq" f "digest_eq_iff" "(fx= (rowdigest-lo60 a) (rowdigest-lo60 b))" "(fx<= (rowdigest-lo60 a) (rowdigest-lo60 b))"
+        "exact absurd (h 0 0 0 1 (by fx) (by fx) (by fx) (by fx)) (by ev)")
+      (lm/kill "mul_mod_2p61" f "mul_mod_2p61_in_range" "(fxand (fx+ p2 (fxshl b60 20)) 2097151)" "(fxand (fx+ p2 (fxshl b60 20)) 1048575)"
+        "exact absurd (h 1073741824 0 0 0 1 (by decide) (by decide) (by decide) (by decide) (by decide)).2.2.2.2 (by decide)")
+      (lm/kill "xorshr31" f "xorshr31_involutive" "(fxshr hi 1)" "(fxshr hi 2)"
+        "exact absurd (h 2 0 (by decide) (by decide)).1 (by ev)")
+      (lm/kill "mixedkey_cmp" f "mixedkey_cmp_strict_total_order"
+        "(cmp-pair (mixedkey-hi31 a) (mixedkey-lo30 a) (mixedkey-hi31 b) (mixedkey-lo30 b))"
+        "(cmp-pair (mixedkey-hi31 b) (mixedkey-lo30 b) (mixedkey-hi31 a) (mixedkey-lo30 a))"
+        (reversed-order "(Mixedkey.mk 0 0) (Mixedkey.mk 1 0) (Mixedkey.mk 0 0)" ".2.2.2")))))
+
+;; Mutation-log constants, opcodes and opcode range.
+(def- log-cases () -> (list lm/LeanCase)
+  (let ((f "lib/db_mobile/log.aln"))
+    (append
+      (const-kills f "adml_constants_well_formed"
+        (list (list "ADML-VERSION" "1" "2") (list "ADML-HEADER-BYTES" "36" "32") (list "ADML-FRAME-OVERHEAD" "24" "20")
+              (list "ADML-MAX-FRAME-BYTES" "3670016" "3670017") (list "ADML-MAX-LOG-BYTES" "16777216" "16777217")
+              (list "ADML-OP-WRITE" "1" "0") (list "ADML-OP-MIGRATE" "2" "3") (list "ADML-OP-SYNC-MERGE" "3" "4")
+              (list "ADML-OP-GROUP" "4" "3") (list "ADML-OP-CHECKPOINT-MARKER" "5" "6")) nil)
+      (list
+        (lm/kill "adml_op_valid_p" f "adml_op_valid_p_iff" "(fx<= op (ADML-OP-CHECKPOINT-MARKER))" "(fx< op (ADML-OP-CHECKPOINT-MARKER))"
+          "exact absurd (h 5 (by fx)).1 (by decide)")))))
+
+;; Request/response caps, opcode bands, status range and the Wasm decode budget.
+(def- proto-cases () -> (list lm/LeanCase)
+  (let ((f "lib/db_mobile/proto.aln") (pick "(if (fx< caller-budget cap) caller-budget cap)"))
+    (append
+      (const-kills f "admp_constants_well_formed"
+        (list (list "ADMP-VERSION" "1" "2") (list "ADMP-HEADER-BYTES" "16" "12") (list "ADMP-MIN-BYTES" "21" "20")
+              (list "ADMQ-MAX-BYTES" "16777216" "16777217") (list "ADMR-MAX-BYTES" "4194304" "4194305")
+              (list "ADMP-MAX-DEPTH" "8" "9") (list "ADMP-MAX-LIST-ITEMS" "65536" "65537") (list "ADMP-VALUE-CHARGE" "64" "0")
+              (list "ADMP-SLOT-CHARGE" "32" "0") (list "ADMP-MAX-HEAP-BYTES" "25165824" "25165825")
+              (list "ADMP-MAX-TOTAL-BYTES" "35651584" "35651585") (list "ADMP-WASM-TOTAL-CAP" "12582912" "12582913")) nil)
+      (list
+        (lm/kill "admq_wasm_budget" f "admq_wasm_budget_sound" pick "(if (fx< caller-budget cap) cap caller-budget)"
+          "exact absurd (h 1 12582912 (by fx) (by fx) (by fx)).2.2.2.1 (by decide)")
+        (under-grant-case pick)
+        (lm/kill "admq_op_valid_p" f "admq_op_valid_p_iff" "(fx<= op 52)" "(fx<= op 53)" "exact absurd (h 53 (by fx)).1 (by decide)")
+        (lm/kill "admr_status_valid_p" f "admr_status_valid_p_iff" "(fx< status 65536)" "(fx<= status 65536)"
+          "exact absurd (h 65536 (by fx)).1 (by decide)")))))
+
+;; A budget that is always safe but refuses valid requests, which bounds alone would accept.
+(def- under-grant-case ((pick str)) -> lm/LeanCase
+  (lm/renamed "admq_wasm_budget.under-grant"
+    (lm/kill "admq_wasm_budget" "lib/db_mobile/proto.aln" "admq_wasm_budget_sound" pick "(if (fx< caller-budget cap) 0 cap)"
+      "exact absurd (h 0 5 (by fx) (by fx) (by fx)).2.2.2.2.2.1 (by decide)")))
+
+;; Admission caps and the checkpoint reclaim decision.
+(def- admit-cases () -> (list lm/LeanCase)
+  (let ((f "lib/db_mobile/admit.aln"))
+    (append
+      (const-kills f "admit_constants_well_formed"
+        (list (list "ADMIT-MAX-FRAME-BYTES" "3670016" "3670017") (list "ADMIT-MAX-STAGED-TXNS" "64" "65")
+              (list "ADMIT-MAX-STAGED-BYTES" "4194304" "4194305") (list "ADMIT-NORMAL-MAX-FRAME" "262144" "262145")
+              (list "ADMIT-NORMAL-WINDOW-BYTES" "1048576" "1048577") (list "ADMIT-NORMAL-WINDOW-TXNS" "256" "257")
+              (list "ADMIT-LOG-ROTATE-BYTES" "8388608" "8388609") (list "ADMIT-LOG-HARD-BYTES" "16777216" "16777217")
+              (list "ADMIT-MAX-OP-LOGS" "12" "13") (list "ADMIT-MAX-TOTAL-LOGS" "16" "15") (list "ADMIT-MAX-SEGS" "448" "449")
+              (list "ADMIT-MAX-TABLE-ROWS" "2147483647" "2147483648") (list "ADMIT-SEARCH-DELTA-DOCS" "4096" "4097")
+              (list "ADMIT-SEARCH-DELTA-BYTES" "4194304" "4194305") (list "ADMIT-MANIFEST-SLOT-BYTES" "65536" "65537")
+              (list "ADMIT-ROTATION-OVERHEAD" "69632" "65536")) nil)
+      (list
+        (lm/kill "fresh_ckpt_net_gain" f "fresh_ckpt_net_gain_sound" "(fx<= ckpt-sz avail-post)" "(fx< ckpt-sz avail-post)"
+          "exact absurd (h 5 5 10 (by decide) (by fx) (by fx) (by decide) (by fx)).2.1 (by decide)")))))
+
+;; Sync protocol limits and fingerprint-tree shape.
+(def- sync-cases () -> (list lm/LeanCase)
+  (let ((thm "sync_and_fpt_bounds_well_formed"))
+    (append
+      (const-kills "lib/db_mobile/sync_tree.aln" thm
+        (list (list "FPT-LEAF-MAX" "64" "65") (list "FPT-MERGE-MAX" "32" "33") (list "FPT-MAX-DEPTH" "16" "17")) nil)
+      (const-kills "lib/db_mobile/sync.aln" thm
+        (list (list "SYNC-PROTO-VERSION" "1" "2") (list "SYNC-MAX-TABLES" "256" "257") (list "SYNC-MAX-BATCH-ITEMS" "16" "17")
+              (list "SYNC-MAX-SLICE-KEYS" "64" "65") (list "SYNC-MAX-MSG-ROWS" "10000" "10001")
+              (list "SYNC-MAX-ROW-BYTES" "2621440" "2621441") (list "SYNC-MAX-FP-KEYS" "4096" "4097")
+              (list "SYNC-MAX-PASSES" "4" "5")) nil))))
+
+;; Controls of the gate: behavior-preserving edits and a proof of an unrelated goal may never be counted as kills.
+(def- control-cases () -> (list lm/LeanCase)
+  (let* ((f "lib/db_mobile/scalar.aln") (thm "dbm_u60_valid_p_iff")
+         (refactor (lm/refactor-invalid "equivalent-bound-is-not-a-kill" (negative-case) "(fx>= n 0)" "(fx> n -1)")))
+    (list
+      (lm/no-op "comment-and-whitespace" f thm "(and (fx>= n 0) (fx<= n (DBM-U60-MAX)))"
+        "(and (fx>= n 0)  ; control\n         (fx<= n (DBM-U60-MAX)))")
+      refactor
+      (lm/unrelated-goal "unrelated-goal-is-not-a-kill" (negative-case))
+      (lm/preserved "equivalent-bound-keeps-claim" refactor
+        (cat "intro n hn\n  simp only [dbm_u60_valid_p_typed, dbm_u60_max_typed, aFxWrap_of_bounds hn.1 hn.2,\n"
+             "    show aFxWrap (-1) = -1 from rfl, show aFxWrap 1152921504606846975 = 1152921504606846975 from rfl]\n"
+             "  split <;> simp <;> omega")))))
+
+;; Reviewed extraction roots, kept by hand so that narrowing the extractor's own root list fails the gate.
+(def- reviewed-roots () -> (list str)
+  (list
+    "dbm-u60-max" "dbm-i61-max" "dbm-i61-min" "dbm-u60-valid-p" "hlc-ceiling-ms" "hlc-max-counter"
+    "hlc-default-max-skew-ms" "hlc-zero" "hlc-valid-p" "cmp-pair" "hlc-cmp" "regver-bottom" "regver-bottom-p"
+    "regver-cmp" "liveness-rank" "livereg-bottom" "live-reg-join" "rowdigest-zero" "digest-xor" "digest-eq"
+    "mul-mod-2p61" "xorshr31" "mixedkey-cmp" "fpt-leaf-max" "fpt-merge-max" "fpt-max-depth" "adml-version"
+    "adml-header-bytes" "adml-frame-overhead" "adml-max-frame-bytes" "adml-max-log-bytes" "adml-op-write"
+    "adml-op-migrate" "adml-op-sync-merge" "adml-op-group" "adml-op-checkpoint-marker" "adml-op-valid-p"
+    "admp-version" "admp-header-bytes" "admp-min-bytes" "admq-max-bytes" "admr-max-bytes" "admp-max-depth"
+    "admp-max-list-items" "admp-value-charge" "admp-slot-charge" "admp-max-heap-bytes" "admp-max-total-bytes"
+    "admp-wasm-total-cap" "admq-wasm-budget" "admq-op-valid-p" "admr-status-valid-p" "admit-max-frame-bytes"
+    "admit-max-staged-txns" "admit-max-staged-bytes" "admit-normal-max-frame" "admit-normal-window-bytes"
+    "admit-normal-window-txns" "admit-log-rotate-bytes" "admit-log-hard-bytes" "admit-max-op-logs"
+    "admit-max-total-logs" "admit-max-segs" "admit-max-table-rows" "admit-search-delta-docs"
+    "admit-search-delta-bytes" "admit-manifest-slot-bytes" "admit-rotation-overhead" "fresh-ckpt-net-gain"
+    "sync-proto-version" "sync-max-tables" "sync-max-batch-items" "sync-max-slice-keys" "sync-max-msg-rows"
+    "sync-max-row-bytes" "sync-max-fp-keys" "sync-max-passes"))
+
+;; The AlienDB Mobile extracted-proof family and its reviewed case set.
+(def- mobile-suite () -> lm/LeanSuite
+  (lm/make-LeanSuite "AlienDB Mobile Lean mutants" "db_mobile" "DbMobileExtracted" "DbMobileExtractedProof"
+    "DbMobileExtractedContract.txt" (list "bench/verify/db_mobile/check-db-mobile-extraction.aln")
+    (list "bench/verify/db_mobile/check-db-mobile-extraction.aln" "--update") (list "AlienPrelude" "AlienTypedPrelude")
+    "rv-db-mobile-extraction"
+    (list "lib/db_mobile/scalar.aln" "lib/db_mobile/registers.aln" "lib/db_mobile/sync_tree.aln" "lib/db_mobile/log.aln"
+          "lib/db_mobile/proto.aln" "lib/db_mobile/admit.aln" "lib/db_mobile/sync.aln")
+    (reviewed-roots)
+    (append (scalar-cases) (append (clock-cases) (append (register-cases) (append (digest-cases)
+      (append (log-cases) (append (proto-cases) (append (admit-cases) (sync-cases))))))))
+    (control-cases)))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (lm/run-suite (mobile-suite) (cdr (sys-argv))))
