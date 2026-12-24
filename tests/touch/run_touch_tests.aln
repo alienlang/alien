@@ -156,7 +156,7 @@
                     (list "clang" (cat "--target=" target) "-ffreestanding"
                           "-nostdinc" "-isystem" (clang-resource-include)
                           "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                          define "-Iext/touch/core" "-Iext/touch/ios")
+                          define "-Iext/touch/core" "-Iext/touch/ios" "-Iext/touch/android")
                     (if pic (list "-fPIC") nil)))
            (f (+ fails (run (cat label ": " src)
                          (append flags (list "-c" src "-o" obj))))))

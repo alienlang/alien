@@ -466,6 +466,7 @@
            (bin (sh/path-join dir "direct_pin"))
            (_ (write-file src (cat (direct-pin-mock-c) (direct-pin-wire-c) (direct-pin-reject-c) (direct-pin-main-c))))
            (cb (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" (cat "-I" dir)
+                                  (cat "-I" root "/ext/touch/android")
                                   (cat "-I" (sh/path-join root "ext/touch/core")) src obj "-o" bin) "")))
       (if (= (at cb 0) 0) (sh/exec-cmd (list bin) "") cb)))
 
