@@ -10,7 +10,7 @@
 
   (import result :as res)
 
-  ;; Precomputed canonical RFC 7541 Appendix B encode codewords, binary decode trie, and module-private i32-vec LUT/enc tables.
+  ;; Precomputed canonical RFC 7541 Appendix B encode codewords, binary decode trie, and module-private LUT/enc tables.
   ;; The internal constructor HuffTab is private, so external make-hufftable callers can never forge fast-path tables.
   (data HuffTable
     (HuffTab
@@ -20,11 +20,11 @@
       (right i64-vec)
       (syms i64-vec)
       (lut i32-vec)
-      (enc i32-vec)))
+      (enc str)))
 
   ;; Construct a custom HuffTable (external callers always use validated fallback encode/decode paths).
   (def make-hufftable ((codes i64-vec) (lens (vec i64)) (left i64-vec) (right i64-vec) (syms i64-vec)) -> HuffTable
-    (HuffTab codes lens left right syms (i32-vec-make 0 0) (i32-vec-make 0 0)))
+    (HuffTab codes lens left right syms (i32-vec-make 0 0) ""))
 
   ;; Return the canonical codeword vector of a HuffTable.
   (def hufftable-codes ((ht HuffTable)) -> i64-vec
@@ -162,13 +162,12 @@
                  (huff-lut-pass2 codes lens s1 (fx+ s2 1)
                    (huff-lut-fill-range dst lo (fx- (fx+ lo (fxshl 1 sh)) 1) val))))))))))
 
-  ;; Populate single 512-entry i32-vec encode table: enc[2*i] = codeword, enc[2*i+1] = bit-length (single-set compact loop).
-  (def- huff-pack-enc32 ((codes &i64-vec) (lens (vec i64)) (k i64) (dst !i32-vec)) -> i32-vec
-    (if (fx< k 0)
-      dst
-      (let* ((s (fxshr k 1))
-             (v (if (fx= (fxand k 1) 0) (fx+ (i64-vec-ref codes s) 0) (at lens s))))
-        (huff-pack-enc32 codes lens (fx- k 1) (i32-vec-set dst k v)))))
+  ;; Populate 2048-byte str encode table: enc[8*b..8*b+7] = code | (len << 32) (1 bytes-u64-at load/byte, 0 new RT helpers!).
+  (def- huff-pack-enc64 ((codes &i64-vec) (lens (vec i64)) (s i64) (sb !strbuf)) -> str
+    (if (fx>= s 256)
+      (strbuf-to-str sb)
+      (let ((v (u64-or (fx+ (i64-vec-ref codes s) 0) (u64-shl (at lens s) 32))))
+        (huff-pack-enc64 codes lens (fx+ s 1) (strbuf-push-u64! sb v)))))
 
   ;; Build only the 257-entry canonical codewords and bit-lengths (fast path for one-shot acr-huff-encode).
   (def- huff-build-codes () -> (values i64-vec (vec i64))
@@ -184,9 +183,9 @@
       (bind ((left i64-vec) (right i64-vec) (syms i64-vec))
             (huff-trie-build codes lens (i64-vec-make 520 -1) (i64-vec-make 520 -1) (i64-vec-make 520 -1)
               0 0 (i64-vec-ref codes 0) (fx- (at lens 0) 1) 1 256)
-        (HuffTab codes lens left right syms (i32-vec-make 0 0) (i32-vec-make 0 0)))))
+        (HuffTab codes lens left right syms (i32-vec-make 0 0) ""))))
 
-  ;; Build the complete RFC 7541 Appendix B Huffman table (canonical codes + 520-node trie + 12-bit 2-sym LUT + i32 enc).
+  ;; Build the complete RFC 7541 Appendix B Huffman table (canonical codes + 520-node trie + 12-bit 2-sym LUT + packed u64 enc).
   (def acr-huff-build-table () -> HuffTable
     (bind ((codes i64-vec) (lens (vec i64))) (huff-build-codes)
       (bind ((left i64-vec) (right i64-vec) (syms i64-vec))
@@ -194,7 +193,7 @@
               0 0 (i64-vec-ref codes 0) (fx- (at lens 0) 1) 1 256)
         (let* (((lut0 !i32-vec) (huff-lut-pass1 codes lens 0 (i32-vec-make 4096 0)))
                (lut (huff-lut-pass2 codes lens 0 0 lut0))
-               (enc (huff-pack-enc32 codes lens 511 (i32-vec-make 512 0))))
+               (enc (huff-pack-enc64 codes lens 0 (strbuf-new 2048))))
           (HuffTab codes lens left right syms lut enc)))))
 
   ;; Flush remaining 0..31 trailing bits at EOF with RFC 7541 all-1s EOS padding into !strbuf (pure fixnum, 0 boxing).
@@ -222,13 +221,16 @@
        (let ((r0# (u64->i64 ,a1)))
          (huff-encode-4 ,sb ,s ,ni ,lim4 ,enc (if (fixnump r0#) r0# 0) ,nb1))))
 
-  ;; Scalar 0..3 byte remainder encoder using 512-entry i32-vec enc (flushes 32 bits when nb1 >= 32, compact Wasm32!).
-  (def- huff-encode-rem ((sb !strbuf) (s str) (i i64) (n i64) (enc i32-vec) (acc i64) (nbits i64)) -> str
+  ;; Extract 5-bit length from packed u64 enc word (constant mask 31 -> 0 fixnump!).
+  (defmacro huff-enc-len (e) `(let ((x# (u64->i64 (u64-and (u64-shr ,e 32) 31)))) (if (fixnump x#) x# 0)))
+
+  ;; Scalar 0..3 byte remainder encoder using packed 2048-byte str enc (code | (len<<32), 1 bytes-u64-at load/byte!).
+  (def- huff-encode-rem ((sb !strbuf) (s str) (i i64) (n i64) (enc str) (acc i64) (nbits i64)) -> str
     (if (fx>= i n)
       (huff-encode-tail sb acc nbits)
-      (let* ((j0 (fxshl (byte s i) 1))
-             (l0 (i32-vec-ref enc (fx+ j0 1)))
-             (a1 (u64-or (u64-shl acc l0) (i32-vec-ref enc j0)))
+      (let* ((e0 (bytes-u64-at enc (fxshl (byte s i) 3)))
+             (l0 (huff-enc-len e0))
+             (a1 (u64-or (u64-shl acc l0) (u64-and e0 4294967295)))
              (nb1 (fx+ nbits l0)))
         (if (fx>= nb1 32)
           (let* ((rem (fx- nb1 32))
@@ -238,26 +240,23 @@
           (let ((r0 (u64->i64 a1)))
             (huff-encode-rem sb s (fx+ i 1) n enc (if (fixnump r0) r0 0) nb1))))))
 
-  ;; Fast 4-byte unrolled u64 Huffman encoder using 512-entry i32-vec enc (code at 2*b, len at 2*b+1; 0 has4 branch!).
+  ;; Fast 4-byte unrolled u64 Huffman encoder using 2048-byte str enc (code | (len<<32); 4 loads instead of 8!).
   ;; @opt-hot
-  (def- huff-encode-4 ((sb !strbuf) (s str) (i i64) (lim4 i64) (enc i32-vec) (acc i64) (nbits i64)) -> str
+  (def- huff-encode-4 ((sb !strbuf) (s str) (i i64) (lim4 i64) (enc str) (acc i64) (nbits i64)) -> str
     (if (fx> i lim4)
       (huff-encode-rem sb s i (fx+ lim4 4) enc acc nbits)
       (let* ((w4 (bytes-u32-at s i))
-             (j0 (fxshl (fxand w4 255) 1))
-             (j1 (fxshl (fxand (fxshr w4 8) 255) 1))
-             (j2 (fxshl (fxand (fxshr w4 16) 255) 1))
-             (j3 (fxshl (fxshr w4 24) 1))
-             (l0 (i32-vec-ref enc (fx+ j0 1)))
-             (l1 (i32-vec-ref enc (fx+ j1 1)))
-             (l2 (i32-vec-ref enc (fx+ j2 1)))
-             (l3 (i32-vec-ref enc (fx+ j3 1)))
-             (a0 (u64-or (u64-shl acc l0) (i32-vec-ref enc j0)))
+             (e0 (bytes-u64-at enc (fxshl (fxand w4 255) 3)))
+             (e1 (bytes-u64-at enc (fxshl (fxand (fxshr w4 8) 255) 3)))
+             (e2 (bytes-u64-at enc (fxshl (fxand (fxshr w4 16) 255) 3)))
+             (e3 (bytes-u64-at enc (fxshl (fxshr w4 24) 3)))
+             (l0 (huff-enc-len e0)) (l1 (huff-enc-len e1)) (l2 (huff-enc-len e2)) (l3 (huff-enc-len e3))
+             (a0 (u64-or (u64-shl acc l0) (u64-and e0 4294967295)))
              (tot (fx+ (fx+ l0 l1) (fx+ l2 l3))))
         (if (fx<= tot 32)
-          (let* ((t1 (u64-or (u64-shl a0 l1) (i32-vec-ref enc j1)))
-                 (t2 (u64-or (u64-shl t1 l2) (i32-vec-ref enc j2)))
-                 (t3 (u64-or (u64-shl t2 l3) (i32-vec-ref enc j3))))
+          (let* ((t1 (u64-or (u64-shl a0 l1) (u64-and e1 4294967295)))
+                 (t2 (u64-or (u64-shl t1 l2) (u64-and e2 4294967295)))
+                 (t3 (u64-or (u64-shl t2 l3) (u64-and e3 4294967295))))
             (huff-enc4-cont! sb s (fx+ i 4) lim4 enc t3 (fx+ nbits tot)))
           (huff-enc4-cont! sb s (fx+ i 1) lim4 enc a0 (fx+ nbits l0))))))
 
@@ -291,7 +290,7 @@
       ((HuffTab codes lens _ _ _ _ enc)
        (let ((n (len s)))
          (cond
-           ((fx= (i32-vec-len enc) 512)
+           ((fx= (len enc) 2048)
             (huff-encode-4 (strbuf-new n) s 0 (fx- n 4) enc 0 0))
            ((or (fx< (i64-vec-len codes) 256) (fx< (len lens) 256)) "")
            (t (huff-encode-loop s 0 n codes lens 0 0 (strbuf-new n))))))))
