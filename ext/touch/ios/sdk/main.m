@@ -1,5 +1,6 @@
 // UIKit SDK app for pulse_feed.ambc, counter.ambc, or an embedded AOT module.
 #include "../AMUIKitHost.h"
+#include "../am_ios_leaf_s.h"
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #include <stdio.h>
@@ -9,30 +10,31 @@
 extern const AmAotVTable alien_touch_aot_vtable;
 #endif
 
-static int compareDouble(const void *a, const void *b) {
-  double x = *(const double *)a, y = *(const double *)b;
-  return x < y ? -1 : x > y ? 1 : 0;
-}
-
 #ifdef ALIEN_TOUCH_SIM_SMOKE
 extern BOOL am_uikit_projection_checks(void);
 #endif
 
 BOOL am_uikit_smoke_view_is_visible(UIView *view, UIView *window) {
-  CGRect visible = [view convertRect:view.bounds toView:window];
-  CGFloat alpha = 1;
+  CGRect r = [view convertRect:view.bounds toView:window];
+  double st[5] = {r.origin.x, r.origin.y, r.size.width, r.size.height, 1.0}; /* Typed Alien-S rect + alpha product */
   for (UIView *v = view; v; v = v.superview) {
-    alpha *= v.alpha;
-    if (v.hidden || alpha <= 0.01)
-      return NO;
-    if (v.clipsToBounds || v == window)
-      visible = CGRectIntersection(visible, [v convertRect:v.bounds toView:window]);
-    if (CGRectIsEmpty(visible))
-      return NO;
-    if (v == window)
-      return YES;
+    BOOL clip = v.clipsToBounds || v == window;
+    CGRect b = clip ? [v convertRect:v.bounds toView:window] : CGRectZero;
+    double anc[4] = {b.origin.x, b.origin.y, b.size.width, b.size.height};
+    int64_t step = am_uikit_s_visible_step(st, anc, v.alpha,
+                                           (v.hidden ? 1 : 0) | (clip ? 2 : 0) | (v == window ? 4 : 0));
+    if (step) return step > 0;
   }
   return NO;
+}
+
+/* One batch of synchronous offset requests. A list turn may rebase its physical surface, so every turn reads the
+ * content size again rather than reusing the first maximum offset. */
+static void scrollTurns(UIScrollView *s, int turns, int turnsPerRun) {
+  for (int i = 0; i < turns; i++) {
+    CGFloat maxY = MAX(0, s.contentSize.height - s.bounds.size.height);
+    [s setContentOffset:CGPointMake(0, maxY * (CGFloat)((i % turnsPerRun) + 1) / turnsPerRun) animated:NO];
+  }
 }
 
 @interface AMAppDelegate : UIResponder <UIApplicationDelegate>
@@ -115,23 +117,14 @@ BOOL am_uikit_smoke_view_is_visible(UIView *view, UIView *window) {
       !am_uikit_projection_checks())
     return;
 #endif
-  const int warmup = 32, runs = 30, turnsPerRun = 100;
-  for (int i = 0; i < warmup; i++) {
-    CGFloat maxY = MAX(0, s.contentSize.height - s.bounds.size.height);
-    CGFloat y = maxY * (CGFloat)((i % turnsPerRun) + 1) / turnsPerRun;
-    [s setContentOffset:CGPointMake(0, y) animated:NO];
-  }
+  enum { warmup = 32, runs = 30, turnsPerRun = 100 };
+  scrollTurns(s, warmup, turnsPerRun);
   uint32_t epoch = am_ios_host_view_epoch(host);
   uint32_t startFrame = am_ios_host_frame_seq(host);
-  double samples[30];
+  double samples[runs];
   for (int run = 0; run < runs; run++) {
     CFTimeInterval t = CACurrentMediaTime();
-    for (int turn = 0; turn < turnsPerRun; turn++) {
-      /* A list turn may rebase its physical surface, so never reuse maxY. */
-      CGFloat maxY = MAX(0, s.contentSize.height - s.bounds.size.height);
-      CGFloat y = maxY * (CGFloat)(turn + 1) / turnsPerRun;
-      [s setContentOffset:CGPointMake(0, y) animated:NO];
-    }
+    scrollTurns(s, turnsPerRun, turnsPerRun);
     samples[run] = (CACurrentMediaTime() - t) * 1000.0;
   }
   uint32_t endFrame = am_ios_host_frame_seq(host);
@@ -140,7 +133,7 @@ BOOL am_uikit_smoke_view_is_visible(UIView *view, UIView *window) {
     NSLog(@"AlienTouch smoke: no committed scroll turns in the first window");
     return;
   }
-  qsort(samples, runs, sizeof(double), compareDouble);
+  if (am_uikit_s_sort_samples(samples, runs) != 0) return;
   NSString *j = [NSString
       stringWithFormat:@"{\"bench\":\"synchronous-uikit-host-turn-microbench\","
                        @"\"warmup\":%d,\"runs\":%d,\"turns_per_run\":%d,"
