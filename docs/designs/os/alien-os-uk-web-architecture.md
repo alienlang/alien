@@ -34,9 +34,12 @@ EL1/EL0 AArch64 capstone design see
   - Per-vCPU `64 MiB` lossless `O(log P)` segment-tree bitmap heap shards keep a monotonic fresh
     high-water page so only recycled pages are zeroed (`pal_zero_pages` checks bounds once per range,
     emitting zero per-store bounds checks); `512 KiB` L2-resident guest nursery plus a 2-slot old-gen
-    ping-pong ring curb major-GC churn (Wave 4 `results.json` baseline on the `545,744 B` ELF:
-    `8.80 MiB` W1 / `9.01 MiB` W4 peak RSS at 1 core; Wave 5B+6 quiet-host re-measurement on the
-    current `700,512 B` ELF is pending).
+    ping-pong ring curb major-GC churn (live 5-round Wave 5B+6 `results.json` on the `700,512 B` ELF,
+    `uk_vmm` `90,816 B`, host loadavg `75.80 -> 56.36`, THP `madvise`, median `0` drops/retx, max `0`
+    `tx_full`, `0` checksum mismatches across all 40 arms on W1/W8a and all 39 non-Go arms on W4 with
+    `go-4` W4 self-consistent on `&#34;` escaping: recycled pages zeroed dropped from `265,368 ->
+    38,040 KiB` W1 and `234,648 -> 13,464 KiB` W4, while 1-core peak RSS rose from Wave 4's `8.80 ->
+    11.53 MiB` W1 and `9.01 -> 9.55 MiB` W4).
   - `alienos_pal_getrandom` runs a per-vCPU RFC 8439 ChaCha20 fast-key-erasure DRBG seeded by host
     `getrandom(2)` in `PAL_META` before `KVM_RUN`.
   - Keep-alive request handling takes 2 fused `aos_*` crossings (`aos_tcp_tx_claim_cur` +
@@ -121,16 +124,19 @@ EL1/EL0 AArch64 capstone design see
 
 ## 4. Cold-Start Anatomy
 
-- **Strict 1-core cold-from-zero (`first200_ms`, Wave 4 `results.json` baseline on the `545,744 B`
-  ELF; Wave 5B+6 quiet-host re-measurement on the current `700,512 B` ELF is pending):**
-  `aw-1v-halt-1c` reaches its first complete HTTP 200 in `10.76 ms` (W1, VMM `UK_READY` `7.62 ms`)
-  and `9.74 ms` (W8a, `UK_READY` `5.88 ms`) vs `53.55 ms` for Linux `alienweb-1` (`4.97x` faster).
-  Separately reported parked-VM `warm_wake_ms` (idle in `HLT` for `100 ms`) is `1.09 ms`.
-- **Nested-KVM kernel floor (Wave 4 `results.json` baseline on the `545,744 B` ELF):** W1 median
-  VMM `UK_READY` (`7.62 ms`) is dominated by host KVM setup: `KVM_CREATE_VM` + memory slot
-  (`1.42 ms`) plus `KVM_CREATE_VCPU` (`4.31 ms`) = `5.73 ms` (`75.2%`). All guest-side boot stages
-  together take `0.45 ms`: `uk_main` prologue `0.08 ms`, BCFG virtio-net `0.28 ms`, and ARP/ready
-  `0.09 ms`.
+- **Strict 1-core cold-from-zero (`first200_ms`, live 5-round Wave 5B+6 `results.json` on the
+  `700,512 B` ELF, `uk_vmm` `90,816 B`, host loadavg `75.80 -> 56.36`, THP `madvise`):**
+  `aw-1v-halt-1c` reaches its first complete HTTP 200 in `5.51 ms` (W1, VMM `UK_READY` `3.56 ms`;
+  `2.86x` faster than `--prefault 0` at `15.77 ms`) and `9.04 ms` on W8a (improved from Wave 4's
+  `9.74 ms`, while W8a VMM `UK_READY` rose from `5.88 -> 6.54 ms`) vs `45.21 ms` for Linux
+  `alienweb-1` (`8.21x` faster) and `5.47 ms` for 4-core `go-4`. Separately reported parked-VM
+  `warm_wake_ms` (idle in `HLT` for `100 ms`) is `0.75 ms` (`[0.70..0.98]`).
+- **Nested-KVM kernel floor (Wave 5B+6 `results.json` on the `700,512 B` ELF):** W1 median VMM
+  `UK_READY` (`3.56 ms`, down from `7.62 ms` in Wave 4) is dominated by host KVM setup:
+  `KVM_CREATE_VM` + memory slot (`0.83 ms`) plus `KVM_CREATE_VCPU` (`1.06 ms`) = `1.88 ms`
+  (`52.8%`, unrounded sum `1.8815 / 3.5610 ms`), plus parallel `prefault` (`0.48 ms`). All
+  guest-side boot stages together take `0.42 ms`: `uk_main` prologue `0.06 ms`, BCFG virtio-net
+  `0.27 ms`, and ARP/ready `0.09 ms`.
 - **Cold-start engineering levers:**
   - **Parallel per-vCPU boot prefault (`vmm_build_prefault_list`):** zero-preserving
     `MADV_POPULATE_WRITE` (skipping loader-written `p_filesz` pages) + checked
