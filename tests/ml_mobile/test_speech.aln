@@ -1346,9 +1346,8 @@
                         (tc/build-e10-leaves-pfx "aarch64-none" "speech" dir "spa64_") (cons c2b nil)))
                 (c3 (if (fx= (at (car e10r) 0) 0)
                       (let ((tail (append (cdr e10r)
-                                          (list alno (tc/view-obj "aarch64-linux" dir)
-                                                (tc/layout-obj (input-of "open-native") "aarch64-linux" dir)
-                                                dp i8 fenv "-o" bin))))
+                                          (tc/runtime-leaves (input-of "open-native") "aarch64-linux" dir t)
+                                          (list alno dp i8 fenv "-o" bin))))
                         (sh/exec-cmd (cons cl (append (tc/prod-flags)
                                                       (append tgt (list "-DAMPK_A64_BRIDGE_SPEECH"
                                                                         "-DAMPK_SPEECH_STRONG=1"
@@ -1441,6 +1440,7 @@
                 (exps (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2"
                             (tc/view-obj "wasm32-none" dir)
                             (tc/layout-obj (input-of "open-native") "wasm32-none" dir)
+                            (tc/wt-obj "tok" "wasm32-none" dir) (tc/wt-obj "whisper" "wasm32-none" dir)
                             "--export=ampk_wasm_open_begin" "--export=ampk_wasm_stage"
                             "--export=ampk_wasm_image_ingress" "--export=ampk_wasm_open_write"
                             "--export=ampk_wasm_open_finish" "--export=ampk_wasm_open_abort"

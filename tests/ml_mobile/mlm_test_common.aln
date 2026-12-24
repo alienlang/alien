@@ -14,7 +14,8 @@
           build-fs-core-pair fs-core-objs build-e10-leaves build-e10-leaves-pfx
           e10-prof-objs e10-shipping-objs e10-member-names fs-member-names fp-link-a64 fp-link-wasm
           build-metal-native-obj build-metal-e3-obj build-metal-apple-e3-obj open-native-objs
-          audit-freestanding-targets obj-symtab-hidden-ok-p find-llvm-bin view-obj layout-obj
+          audit-freestanding-targets obj-symtab-hidden-ok-p disasm-audit-ok-p find-llvm-bin view-obj layout-obj
+          wt-obj runtime-leaves text-native-objs
           strip-index first-diff at-list compare-verdicts
           canary-run mutate-source mutant-outcome memory-cap
           check-header-constants wasm-mem-grow-count)
@@ -455,6 +456,7 @@
        (list "x86-64-none" "elf64" "macos" "14.0"))
       ((or (equal tgt "aarch64-linux") (equal tgt "aarch64-linux-android"))
        (list "aarch64-none" "elf64" "macos" "14.0"))
+      ((equal tgt "x86-64-apple-darwin") (list "x86-64-none" "macho64" "macos" "14.0"))
       ((equal tgt "aarch64-apple-darwin")
        (list "aarch64-none" "macho64" "macos" "14.0"))
       ((equal tgt "aarch64-apple-ios")
@@ -501,10 +503,11 @@
       ((or (equal tgt "wasm32") (equal tgt "wasm32-none")) "wasm32-none")
       (t "")))
 
-  ;; Return all ten freestanding Alien-S archive member names in build/ml_mobile/libampk.a.
+  ;; Return all twelve freestanding Alien-S archive member names in build/ml_mobile/libampk.a.
   (def fs-member-names () -> (list str)
     (append (list "open_native_fits.o" "open_native_proc.o" "metal_meta_native.o"
-                  "metal_e3_native.o" "host_e3_native.o" "ampk_view_s.o")
+                  "metal_e3_native.o" "host_e3_native.o" "ampk_view_s.o"
+                  "tok_native.o" "whisper_native.o")
             (e10-member-names)))
 
   ;; Use the link list itself for both the member and binding audits.
@@ -576,10 +579,36 @@
     (let ((all (append objs (e10-prof-objs e10 prof))))
       (sh/exec-cmd (append (append wbase exps) (cons "-o" (cons out all))) "")))
 
-  ;; Return the six core freestanding native object paths (open, metal, host, PLAN geometry) in dir.
+  ;; Match the archive flags, including the ELF wrapper for Intel macOS.
+  (def- build-wt ((name str) (tgt str) (obj str)) -> (vec any) (!io !fs-ro !exec)
+    (let* ((src (cat "lib/ml_mobile_" name "_native.aln")) (q (cat "xa-mlm-" name "-e9-src"))
+           (spec (open-leaf-spec tgt))
+           (target (cond ((null spec) tgt) ((equal (cadr spec) "elf64") (car spec)) (t tgt)))
+           (flags (if (and (pairp spec) (equal (cadr spec) "macho64")) (list "--minos" (nth 3 spec)) nil)))
+      (if (equal tgt "x86-64-apple-darwin")
+        (build-open-leaf-one src q tgt obj)
+        (sh/exec-cmd (append (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" target
+                                   "--file" src "--quoted-def" q "--out-obj" obj) flags) ""))))
+
+  ;; Standalone links must not silently fall back to an earlier object's bytes on compiler failure.
+  (def wt-obj ((name str) (tgt str) (dir str)) -> str (!io !fs-ro !exec)
+    (let* ((obj (cat dir "/" name "-" tgt ".o")) (r (build-wt name tgt obj)))
+      (if (fx= (at r 0) 0) obj (error (cat name " " tgt ": " (at r 1) (at r 2))))))
+
+  ;; Keep the speech-only leaf out of standalone text and vision profiles.
+  (def runtime-leaves ((src str) (tgt str) (dir str) (speech bool)) -> (list str) (!io !fs-ro !exec)
+    (let ((base (list (view-obj tgt dir) (layout-obj src tgt dir) (wt-obj "tok" tgt dir))))
+      (if speech (cons (wt-obj "whisper" tgt dir) base) base)))
+
+  ;; Return the eight core portable integer freestanding native object paths in dir (with Whisper last).
   (def fs-core-objs ((dir str)) -> (list str)
+    (append (text-native-objs dir) (list (cat dir "/whisper_native.o"))))
+
+  ;; Text and vision omit the Whisper object even on linkers without dead stripping.
+  (def text-native-objs ((dir str)) -> (list str)
     (list (cat dir "/open_native_fits.o") (cat dir "/open_native_proc.o") (cat dir "/metal_meta_native.o")
-          (cat dir "/metal_e3_native.o") (cat dir "/host_e3_native.o") (cat dir "/ampk_view_s.o")))
+          (cat dir "/metal_e3_native.o") (cat dir "/host_e3_native.o") (cat dir "/ampk_view_s.o")
+          (cat dir "/tok_native.o")))
 
   ;; Hosted integration tests link all the same native objects as the archive.
   (def open-native-objs ((dir str)) -> (list str)
@@ -596,7 +625,7 @@
   (def build-metal-apple-e3-obj ((tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
     (build-open-leaf-one "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-apple-src" tgt out))
 
-  ;; Compile only the six core portable freestanding Typed Alien-S native objects into dir for target tgt.
+  ;; Compile only the eight core portable freestanding Typed Alien-S native objects into dir for target tgt.
   (def build-fs-core-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
     (let* ((r1 (build-open-leaf-one src "xa-mlm-open-fits-src" tgt (cat dir "/open_native_fits.o")))
            (r2 (if (fx= (at r1 0) 0)
@@ -605,12 +634,14 @@
            (r4 (if (fx= (at r3 0) 0) (build-metal-e3-obj tgt (cat dir "/metal_e3_native.o")) r3))
            (r5 (if (fx= (at r4 0) 0)
                  (build-open-leaf-one "lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src"
-                   tgt (cat dir "/host_e3_native.o")) r4)))
-      (if (fx= (at r5 0) 0)
-        (build-open-leaf-one "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-view-src" tgt (cat dir "/ampk_view_s.o"))
-        r5)))
+                   tgt (cat dir "/host_e3_native.o")) r4))
+           (r6 (if (fx= (at r5 0) 0)
+                 (build-open-leaf-one "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-view-src" tgt (cat dir "/ampk_view_s.o"))
+                 r5))
+           (r7 (if (fx= (at r6 0) 0) (build-wt "tok" tgt (cat dir "/tok_native.o")) r6)))
+      (if (fx= (at r7 0) 0) (build-wt "whisper" tgt (cat dir "/whisper_native.o")) r7)))
 
-  ;; Compile ten freestanding objects (6 core + 4 FP/SIMD) into dir for target tgt.
+  ;; Compile twelve freestanding objects (8 core + 4 FP/SIMD) into dir for target tgt.
   (def build-open-native-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
     (let ((r (build-fs-core-pair src msrc tgt dir)))
       (if (fx= (at r 0) 0) (car (build-e10-leaves tgt "all" dir)) r)))
@@ -756,15 +787,15 @@
                (cat "cmovlq cmovleq cmovneq cmovnsq cmovsq cmp cmpl cmpq decq divq imulq incq ja jae jb jbe je jg "
                     (cat "jge jl jle jmp jne jns js lea leaq mov movabsq movb movl movq movsbl movsbq movslq "
                          (cat "movswl movswq movw movzbl movzbq movzwl movzwq mulq negq nop nopl nopw notq or "
-                              (cat "orl orq popq pushq ret retq salq sarq seta setae setb setbe sete setg setge "
-                                   (cat "setl setle setne setns shl shll shlq shr shrl shrq sub subl subq test testb "
-                                        "testl testq xor xorl xorq "))))))
+                              (cat "orl orq popq pushq ret retq rolq rorq salq sarq seta setae setb setbe sete setg setge "
+                                   (cat "setl setle setne setns sets shl shll shlq shr shrl shrq sub subl subq "
+                                        "test testb testl testq xor xorl xorq "))))))
           pad)
         (s/contains
           (cat " adc add adds adr adrp and ands asr b b.eq b.ge b.gt b.hi b.hs b.le b.lo b.ls b.lt b.mi b.ne "
                (cat "b.pl bfc bfi bfxil bic bl cbnz cbz ccmp cinc clz cmn cneg cmp csel cset csetm csinc csinv csneg "
                     (cat "eon eor extr ldp ldr ldrb ldrh ldrsb ldrsh ldrsw ldur ldurb ldurh lsl lsr madd mov "
-                         (cat "movk movn movz msub mul mvn neg nop orr ret sbfx sdiv stp str strb strh stur "
+                         (cat "movk movn movz msub mul mvn neg nop orr ret ror sbfx sdiv stp str strb strh stur "
                               "sturb sturh sub subs sxtb sxth sxtw tbnz tbz tst ubfx udiv umaddl umulh uxth "))))
           pad))))
 
@@ -846,7 +877,7 @@
 
   ;; Audit all llvm-objdump -d --disassemble-zeroes lines with exact contiguous executable-section coverage:
   ;; every byte in [0, want-sz) must be covered without gaps, overlaps, data dumps, or elided zero runs.
-  (def- disasm-audit-ok-p ((lines (list str)) (is-x64 bool) (exp-off i64) (want-sz i64)) -> bool
+  (def disasm-audit-ok-p ((lines (list str)) (is-x64 bool) (exp-off i64) (want-sz i64)) -> bool
     (if (null lines)
       (and (fx> want-sz 0) (fx= exp-off want-sz))
       (let* ((r (audit-disasm-line (car lines) is-x64))

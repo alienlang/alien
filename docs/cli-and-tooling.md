@@ -161,10 +161,12 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   `open_native_fits.o` and `open_native_proc.o` ([`lib/ml_mobile/open_native.aln`](../lib/ml_mobile/open_native.aln)),
   `metal_meta_native.o` ([`lib/ml_mobile/metal_native.aln`](../lib/ml_mobile/metal_native.aln)), `metal_e3_native.o`
   ([`lib/ml_mobile_metal_native.aln`](../lib/ml_mobile_metal_native.aln)), `host_e3_native.o`
-  ([`lib/ml_mobile_host_native.aln`](../lib/ml_mobile_host_native.aln)), and `ampk_view_s.o`
-  ([`ext/ml_mobile/ampk_view_s.aln`](../ext/ml_mobile/ampk_view_s.aln), tensor storage, PLAN views and MEMPLAN) via
-  [`ext/ml/kernels/build_fs_leaf_obj.aln`](../ext/ml/kernels/build_fs_leaf_obj.aln) `--visibility hidden`, backed by
-  `build/alien` + `build/alien-ir-verify --strict-unpriv`) with contraction/fast-math off and no LTO. AArch64 hosts pin
+  ([`lib/ml_mobile_host_native.aln`](../lib/ml_mobile_host_native.aln)), `ampk_view_s.o`
+  ([`ext/ml_mobile/ampk_view_s.aln`](../ext/ml_mobile/ampk_view_s.aln), tensor storage, PLAN views and MEMPLAN),
+  `tok_native.o` ([`lib/ml_mobile_tok_native.aln`](../lib/ml_mobile_tok_native.aln), tokenizer leaves), and
+  `whisper_native.o` ([`lib/ml_mobile_whisper_native.aln`](../lib/ml_mobile_whisper_native.aln), Whisper control
+  leaves), via [`ext/ml/kernels/build_fs_leaf_obj.aln`](../ext/ml/kernels/build_fs_leaf_obj.aln) `--visibility hidden`
+  and `build/alien --alien-s --hidden -Os --verify-ir`, backed by `build/alien` + `build/alien-ir-verify --strict-unpriv`) with contraction/fast-math off and no LTO. AArch64 hosts pin
   baseline ARMv8-A for every unit and `-march=armv8.2-a+dotprod` for DotProd (`-mcpu=generic` on Apple).
 - **`make build-aln-tools`:** Builds the opt-in native [checkpoint, scorecard, and recommender CLIs and the batching model server](../tools/aln/README.md) under `build/aln/`.
 - **`make test-aln-tools`:** Runs the native utilities on synthetic fixtures, runs the recommender engine's CPU self-test, and runs a live loopback CPU smoke of every model server endpoint. The engine builds require a C11 compiler, but no CUDA SDK or GPU.

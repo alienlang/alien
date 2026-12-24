@@ -28,7 +28,8 @@
            (list "hostile caller environment") (list "aarch64") (list "wasm32") (list "libampk.a") (list "bit-exact kernels:")))
     ((equal id "builds")
      (list (list "unit lists") (list "shipped-object audit") (list "isa audit") (list "x86-64 fma audit") (list "wasm32")
-           (list "footprint") (list "fp environment") (list "dispatch") (list "guard") (list "decoded") (list "kernel builds:")))
+           (list "footprint") (list "fp environment") (list "dispatch") (list "guard") (list "decoded")
+           (list "whisper + tokenizer") (list "kernel builds:")))
     ((equal id "format")
      (list (list "format expectations") (list "format constants") (list "format golden package") (list "format packer:")
            (list "format checkers clang" "format checkers agree clang-o2") (list "format checkers gcc" "format checkers agree gcc-o2") (list "trapping ubsan")
@@ -193,10 +194,15 @@
       (progn (print (s/trim (at r 1))) 0)
       (progn (print-err (cat "[FAIL] manifest: " (cat (at r 1) (at r 2)))) 1))))
 
-;; The pure suite: every lib/ml_mobile module, Wave E3 flat freestanding leaves, and bench/ml_mobile/bench_*.aln.
+;; Keep the pure, formatter and size suites in sync for flat freestanding leaves.
+(def- flat-modules () -> (list str)
+  (list "lib/ml_mobile_host_native.aln" "lib/ml_mobile_metal_native.aln"
+        "lib/ml_mobile_whisper_native.aln" "lib/ml_mobile_tok_native.aln"))
+
+;; The pure suite: every lib/ml_mobile module, flat freestanding leaves, and bench/ml_mobile/bench_*.aln.
 (def- run-pure ((dir str)) -> i64 (!io !fs-ro !exec)
   (let* ((lib-mods (append (with-suffix (walk-dirs (list "lib/ml_mobile")) ".aln")
-                           (list "lib/ml_mobile_host_native.aln" "lib/ml_mobile_metal_native.aln")))
+                           (flat-modules)))
          (bench-mods (keep-bench-pure (with-suffix (walk-dirs (list "bench/ml_mobile")) ".aln"))))
     (pure-loop (append lib-mods bench-mods) dir 0)))
 
@@ -218,8 +224,10 @@
            (is-mtl (equal m "lib/ml_mobile/metal_native.aln"))
            (is-h3 (equal m "lib/ml_mobile_host_native.aln"))
            (is-m3 (equal m "lib/ml_mobile_metal_native.aln"))
+           (wt (cond ((equal m "lib/ml_mobile_whisper_native.aln") "xa-mlm-whisper-e9-src")
+                     ((equal m "lib/ml_mobile_tok_native.aln") "xa-mlm-tok-e9-src") (t nil)))
            (caps (cond
-                   ((or is-open is-mtl is-h3 is-m3) "strict-unpriv")
+                   ((or is-open is-mtl is-h3 is-m3 wt) "strict-unpriv")
                    ((equal m "lib/ml_mobile/rt.aln") "ffi")
                    ((or (equal m "lib/ml_mobile/pack_io_common.aln")
                         (equal m "lib/ml_mobile/gguf_pack_io.aln")
@@ -227,6 +235,8 @@
                    (t "none")))
            (out (cat dir (cat "/" (cat (sh/basename m) ".o"))))
            (r (cond
+                (wt (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "x86-64-none" "--hidden" "-Os"
+                                       "--verify-ir" "--file" m "--quoted-def" wt "--out-obj" out) ""))
                 (is-open
                  (let ((r1 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                               "--src" m "--quoted-def" "xa-mlm-open-fits-src"
@@ -262,7 +272,7 @@
   (if (not (sh/exec-p "build/alien-fmt"))
     (progn (print "[SKIP] alien-fmt --check: build/alien-fmt not found") 0)
     (let* ((files (append (with-suffix (walk-dirs (owned-dirs)) ".aln")
-                          (list "lib/ml_mobile_host_native.aln" "lib/ml_mobile_metal_native.aln")))
+                          (flat-modules)))
            (r (sh/exec-cmd (cons "build/alien-fmt" (cons "--check" files)) "")))
       (if (fx= (at r 0) 0)
         (progn (print (cat "[PASS] alien-fmt --check: " (cat (str (len files)) " owned .aln files"))) 0)
@@ -532,7 +542,7 @@
 ;; failure count.
 (def- run-size ((dir str)) -> i64 (!io !fs !fs-ro)
   (let* ((canary-fails (size-canaries dir))
-         (files (append (list "lib/ml_mobile_host_native.aln" "lib/ml_mobile_metal_native.aln")
+         (files (append (flat-modules)
                         (walk-dirs (owned-dirs))))
          (srcs (append (with-suffix files ".aln") (append (with-suffix files ".c") (append (with-suffix files ".h")
                        (append (with-suffix files ".m") (append (with-suffix files ".cpp") (with-suffix files ".metal")))))))

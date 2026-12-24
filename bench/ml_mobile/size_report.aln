@@ -165,6 +165,19 @@
   (let ((l (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" out) objs)) "")))
     (if (and (fx= (at l 0) 0) (sh/file-p out)) (len (read-file out)) -1)))
 
+;; Compile both integer leaves once per platform. Only speech and full profiles link Whisper.
+(def- build-wt ((dir str) (tag str) (target str) (minos str)) -> (list str) !exec
+  (list (build-wt-one dir tag target minos "tok") (build-wt-one dir tag target minos "whisper")))
+
+;; Use the shipping size mode and require successful IR verification before any measurement.
+(def- build-wt-one ((dir str) (tag str) (target str) (minos str) (name str)) -> str !exec
+  (let* ((out (cat dir "/" name "_" tag ".o"))
+         (args (list "build/alien" "--alien-s" "--target" target "--hidden" "-Os" "--verify-ir"
+                     "--file" (cat "lib/ml_mobile_" name "_native.aln")
+                     "--quoted-def" (cat "xa-mlm-" name "-e9-src") "--out-obj" out))
+         (r (sh/exec-cmd (if (equal minos "") args (append args (list "--minos" minos))) "")))
+    (if (fx= (at r 0) 0) out (error (cat name " " target ": " (at r 1) (at r 2))))))
+
 ;; Both standalone component links carry the tokenizer leaf, so label them: component sizes do not add up.
 (def- component-label ((name str)) -> str
   (cond
@@ -172,26 +185,29 @@
     ((equal name "sampler-tok-decode") (cat name " (standalone, overlaps core-validators-state: tokenizer leaf)"))
     (t name)))
 
-;; Report each AArch64 component, linking its own leaf dependencies plus E10 leaves; returns failure count.
+;; Attribute each object to its owning component in isolation, not just the final image.
+(def- component-leaves ((name str) (core (list str)) (piece str) (wt (list str))) -> (list str)
+  (cond ((equal name "core-validators-state") core)
+        ((equal name "sampler-tok-decode") (list piece (car wt)))
+        ((equal name "speech-ops-whisper") (cdr wt))
+        (t nil)))
+
+;; Link the same leaves as the corresponding shipping components (core + piece + WT + E10).
 (def- report-a64-comps ((cl str) (lld str) (cs (list (pair str (list (list str)))))
-                        (core-leaves (list str)) (piece str) (e10 (list str)) (dir str) (idx i64))
+                        (core-leaves (list str)) (piece str) (wt (list str)) (e10 (list str)) (dir str) (idx i64))
   -> i64 (!io !fs-ro !exec)
   (if (null cs)
     0
     (let* ((c (car cs)) (objs (compile-a64-units cl (cdr c) dir idx nil))
-           (base-o (cond
-                     ((null objs) nil)
-                     ((equal (car c) "core-validators-state") (append core-leaves objs))
-                     ((equal (car c) "sampler-tok-decode") (cons piece objs))
-                     (t objs)))
+           (base-o (if (null objs) nil (append (component-leaves (car c) core-leaves piece wt) objs)))
            (link-objs (if (null base-o) nil (append base-o (e10-comp-objs e10 (car c)))))
            (sz (if (null link-objs) -1 (link-a64-so lld link-objs (cat dir "/a64_" (car c) ".so")))))
       (if (fx<= sz 0)
         (progn (print-err (cat "[FAIL] size_report a64 component " (car c)))
-               (fx+ 1 (report-a64-comps cl lld (cdr cs) core-leaves piece e10 dir (fx+ idx 20))))
+               (fx+ 1 (report-a64-comps cl lld (cdr cs) core-leaves piece wt e10 dir (fx+ idx 20))))
         (progn (print (cat "[INFO] component linux-aarch64 " (component-label (car c)) ": " (str sz)
                            " bytes (stripped .so)"))
-               (report-a64-comps cl lld (cdr cs) core-leaves piece e10 dir (fx+ idx 20)))))))
+               (report-a64-comps cl lld (cdr cs) core-leaves piece wt e10 dir (fx+ idx 20)))))))
 
 ;; Flatten AArch64 component list.
 (def- flatten-a64 ((cs (list (pair str (list (list str)))))) -> (list (list str))
@@ -340,15 +356,12 @@
 
 ;; Report per-component stripped wasm32 SIMD128 .wasm sizes; returns failure count.
 (def- report-wasm-comps ((cl str) (wld str) (cs (list (pair str (list (pair str str)))))
-                         (e10 (list str)) (dir str) (idx i64))
+                         (wt (list str)) (e10 (list str)) (dir str) (idx i64))
   -> i64 (!io !fs-ro !exec)
   (if (null cs)
     0
     (let* ((c (car cs))
-           (leaves (cond
-                     ((equal (car c) "core-validators-state") (wasm-leaves dir))
-                     ((equal (car c) "sampler-tok-decode") (list (cat dir "/piece.wasm.o")))
-                     (t nil)))
+           (leaves (component-leaves (car c) (wasm-leaves dir) (cat dir "/piece.wasm.o") wt))
            (objs (compile-wasm-units cl (cdr c) nil dir idx leaves))
            (all-o (if (null objs) nil (append objs (e10-comp-objs e10 (car c)))))
            (out (cat dir (cat "/w32_" (cat (car c) ".wasm"))))
@@ -360,10 +373,10 @@
            (sz (if (and (fx= (at l 0) 0) (sh/file-p out)) (len (read-file out)) -1)))
       (if (fx<= sz 0)
         (progn (print-err (cat "[FAIL] size_report wasm32 component " (cat (car c) (cat ": " (at l 2)))))
-               (fx+ 1 (report-wasm-comps cl wld (cdr cs) e10 dir (fx+ idx 20))))
+               (fx+ 1 (report-wasm-comps cl wld (cdr cs) wt e10 dir (fx+ idx 20))))
         (progn (print (cat "[INFO] component wasm32 " (component-label (car c)) ": " (str sz)
                            " bytes (stripped .wasm)"))
-               (report-wasm-comps cl wld (cdr cs) e10 dir (fx+ idx 20)))))))
+               (report-wasm-comps cl wld (cdr cs) wt e10 dir (fx+ idx 20)))))))
 
 ;; Read unsigned LEB128 from raw Wasm binary bytes at pos; returns (val . next-pos) or (-1 . pos).
 (def- wasm-uleb ((bs str) (pos i64) (lim i64) (acc i64) (sh i64)) -> (pair i64 i64)
@@ -429,10 +442,11 @@
               (layout (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
                                          "--verify-ir" "--file" "lib/ml_mobile/open_native.aln"
                                          "--quoted-def" "xa-mlm-wasm-src" "--out-obj" (cat dir "/layout.o")) ""))
+              (wt (build-wt dir "w32" "wasm32-none" ""))
               (fc (cond ((not (fx= (at view 0) 0)) (error (cat "Wasm32 PLAN geometry: " (at view 2))))
                         ((not (fx= (at piece 0) 0)) (error (cat "Wasm32 tokenizer piece: " (at piece 2))))
                         ((not (fx= (at layout 0) 0)) (error (cat "Wasm32 slab layout: " (at layout 2))))
-                        (e10-ok (report-wasm-comps cl wld all-comps e10 dir 300))
+                        (e10-ok (report-wasm-comps cl wld all-comps wt e10 dir 300))
                         (t (print-err (cat "[FAIL] size_report wasm32 E10 leaves: " (at (car e10b) 2))) 1)))
               (base-us (flatten-wasm (wasm-components)))
               (at-us (append base-us (wasm-attn-units)))
@@ -446,7 +460,7 @@
                               (make-wasmprofile "vision" vi-us (wasm-vision-exports) 500)
                               (make-wasmprofile "full" fu-us (wasm-full-exports) 600)))
               (szs (if (fx> fc 0) (list -1)
-                     (wasm-profile-sizes cl wld dir e10
+                     (wasm-profile-sizes cl wld dir wt e10
                        (append (wasm-target-specs profiles "simd128" rel wasi)
                                (wasm-target-specs profiles "relaxed" rel wasi)
                                (wasm-target-specs profiles "wasi" rel wasi)) nil)))
@@ -509,17 +523,19 @@
       (cons sp (wasm-target-specs (cdr profiles) target rel wasi)))))
 
 ;; Compile and link each wasm profile spec (browser=0 imports, wasi=2 imports); sizes in order (-1 on failure).
-(def- wasm-profile-sizes ((cl str) (wld str) (dir str) (e10 (list str))
+(def- wasm-profile-sizes ((cl str) (wld str) (dir str) (wt (list str)) (e10 (list str))
                           (specs (list WSpec)) (acc (list i64))) -> (list i64) (!io !fs !fs-ro !exec)
   (if (null specs)
     (reverse acc)
-    (let* ((sp (car specs)) (objs (compile-wasm-units cl (wspec-us sp) (wspec-rel sp) dir (wspec-idx sp)
-                                                     (wasm-leaves dir)))
+    (let* ((sp (car specs)) (name (wspec-name sp))
+           (speech (or (s/contains name "speech") (s/contains name "full")))
+           (leaves (append (wasm-leaves dir) (if speech wt (list (car wt)))))
+           (objs (compile-wasm-units cl (wspec-us sp) (wspec-rel sp) dir (wspec-idx sp) leaves))
            (all-o (if (null objs) nil (append objs (e10-prof-objs e10 (wspec-prof sp)))))
-           (wimp (if (s/starts-with (wspec-name sp) "wasi_") 2 0))
-           (out (cat dir (cat "/ampk_" (cat (wspec-name sp) ".wasm"))))
+           (wimp (if (s/starts-with name "wasi_") 2 0))
+           (out (cat dir (cat "/ampk_" (cat name ".wasm"))))
            (sz (if (null all-o) -1 (link-wasm-mod wld all-o (wspec-exps sp) out wimp))))
-      (wasm-profile-sizes cl wld dir e10 (cdr specs) (cons sz acc)))))
+      (wasm-profile-sizes cl wld dir wt e10 (cdr specs) (cons sz acc)))))
 
 ;; Element i of a fixnum list.
 (def- at-i ((xs (list i64)) (i i64)) -> i64 (if (fx<= i 0) (car xs) (at-i (cdr xs) (fx- i 1))))
@@ -550,7 +566,9 @@
                       (build-e10-set-loop (e10-shipping-specs) "aarch64-none" dir "a64" nil)
                       (cons cmtl nil)))
               (op-ok (and (fx= (at cmtl 0) 0) (fx= (at (car e10b) 0) 0)))
-              (op-objs (cdr fsb))
+              (wt (build-wt dir "a64" "aarch64-none" ""))
+              (op-objs (append (cdr fsb) (list (car wt))))
+              (sp-objs (append op-objs (cdr wt)))
               (core-leaves (list (nth 0 op-objs) (nth 2 op-objs) (nth 3 op-objs) (nth 5 op-objs)))
               (e10 (cdr e10b))
               (all-comps (append (a64-components)
@@ -562,7 +580,7 @@
                                      "elf64" "macos" "14.0" piece))
               (f1 (cond
                     ((not (fx= (at cp 0) 0)) (error (cat "AArch64 tokenizer piece: " (at cp 2))))
-                    (op-ok (report-a64-comps cl lld all-comps core-leaves piece e10 dir 0))
+                    (op-ok (report-a64-comps cl lld all-comps core-leaves piece wt e10 dir 0))
                     (t 1)))
               (hm (measure-hosted-open-pool-ffi cl dir))
               (f2 (if (car hm) 0 1))
@@ -570,9 +588,9 @@
               (hosted-cal (fx/ (fx* (cdr hm) 125) 100))
               (tail-bytes (if op-ok (hosted-tail-bytes dir (nth 5 op-objs)) 0))
               (hosted-res (fx+ tail-bytes (if (fx> hosted-cal 22000) hosted-cal 22000)))
-              (op-so-sz (if op-ok (link-a64-so lld op-objs (cat dir "/a64_fs_native.so")) -1))
+              (op-so-sz (if op-ok (link-a64-so lld sp-objs (cat dir "/a64_fs_native.so")) -1))
               (_ (if (fx> op-so-sz 0)
-                   (print (cat "[INFO] component linux-aarch64 fs-native (open+metal+host+view): "
+                   (print (cat "[INFO] component linux-aarch64 fs-native (open+metal+host+view+tok+whisper): "
                                (cat (str op-so-sz) " bytes (stripped .so)")))
                    (print-err (cat "[FAIL] size_report a64 fs-native build: " (at (car e10b) 2)))))
               (f-op (if (fx> op-so-sz 0) 0 1))
@@ -589,10 +607,10 @@
                              (link-a64-so lld (append op-objs (append (e10-prof-objs e10 "text") text-objs))
                                           (cat dir "/all_text.so"))))
               (landed-speech (if (or (null speech-objs) (not op-ok)) -1
-                               (link-a64-so lld (append op-objs (append (e10-prof-objs e10 "speech") speech-objs))
+                               (link-a64-so lld (append sp-objs (append (e10-prof-objs e10 "speech") speech-objs))
                                             (cat dir "/all_speech.so"))))
               (landed-full (if (or (null full-objs) (not op-ok)) -1
-                             (link-a64-so lld (append op-objs (append (e10-prof-objs e10 "full") full-objs))
+                             (link-a64-so lld (append sp-objs (append (e10-prof-objs e10 "full") full-objs))
                                           (cat dir "/all_full.so"))))
               (landed-vision (if (or (null vision-objs) (not op-ok)) -1
                                (link-a64-so lld (append op-objs (append (e10-prof-objs e10 "vision") vision-objs))
@@ -724,7 +742,9 @@
          (op-min (if (equal tag "ios") "15.0" "14.0"))
          (fsb (build-fs-native-objs "macho64" op-plat op-min dir tag t))
          (cop (car fsb))
-         (op-objs (cdr fsb))
+         (wt (build-wt dir tag (if (equal tag "ios") "aarch64-apple-ios" "aarch64-apple-none") op-min))
+         (op-objs (append (cdr fsb) (list (car wt))))
+         (sp-objs (append op-objs (cdr wt)))
          (ap-e3 (cat dir (cat "/metal_apple_e3_" (cat tag ".o"))))
          (cap (if (fx= (at cop 0) 0)
                 (build-fs-leaf-obj "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-apple-src" "aarch64-none"
@@ -756,7 +776,7 @@
                  (vec 1 "" "apple text compile fail")))
          (ar-s (if (and (not (null s-objs)) (fx= (at ar-t 0) 0))
                  (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-s ap-obj)
-                                                   (append op-objs (append (e10-prof-objs e10 "speech") s-objs)))) "")
+                                                   (append sp-objs (append (e10-prof-objs e10 "speech") s-objs)))) "")
                  (vec 1 "" "apple speech compile fail")))
          (ar-v (if (and (not (null v-objs)) (fx= (at ar-s 0) 0))
                  (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-v ap-obj)
@@ -764,7 +784,7 @@
                  (vec 1 "" "apple vision compile fail")))
          (ar-f (if (and (not (null f-objs)) (fx= (at ar-v 0) 0))
                  (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-f ap-obj mtl-obj ap-e3)
-                                                   (append op-objs (append e10 f-objs)))) "")
+                                                   (append sp-objs (append e10 f-objs)))) "")
                  (vec 1 "" "apple full ar fail")))
          (e-empty (cat dir (cat "/gate_empty_" tag)))
          (l0 (if (fx= (at ar-f 0) 0)
@@ -913,7 +933,9 @@
                 (v-objs (compile-android-units acc-cc (shipping-vision-c-units) dir 120 nil))
                 (fsb (build-fs-native-objs "elf64" "macos" "14.0" dir "android" t))
                 (cop (car fsb))
-                (op-objs (cdr fsb))
+                (wt (build-wt dir "android" "aarch64-none" ""))
+                (op-objs (append (cdr fsb) (list (car wt))))
+                (sp-objs (append op-objs (cdr wt)))
                 (e10b (if (fx= (at cop 0) 0)
                         (build-e10-set-loop (e10-shipping-specs) "aarch64-none" dir "and" nil)
                         (cons cop nil)))
@@ -930,11 +952,11 @@
                                               (append op-objs (append (e10-prof-objs e10 "text") t-objs))
                                               (cat dir "/libampk_text.so")) -1))
                 (sz-s (if (fx= (at cj 0) 0) (link-android-so acc-cc strip-bin ro-bin jni-obj
-                                              (append op-objs (append (e10-prof-objs e10 "speech") s-objs))
+                                              (append sp-objs (append (e10-prof-objs e10 "speech") s-objs))
                                               (cat dir "/libampk_speech.so")) -1))
                 ;; The full Android profile links the landed W6 vision unit too (no Metal on Android).
                 (sz-f (if (fx= (at cj 0) 0) (link-android-so acc-cc strip-bin ro-bin jni-obj
-                                              (append op-objs (append (e10-prof-objs e10 "full") f-objs))
+                                              (append sp-objs (append (e10-prof-objs e10 "full") f-objs))
                                               (cat dir "/libampk_full.so")) -1))
                 (sz-v (if (fx= (at cj 0) 0) (link-android-so acc-cc strip-bin ro-bin jni-obj
                                               (append op-objs (append (e10-prof-objs e10 "vision") v-objs))
