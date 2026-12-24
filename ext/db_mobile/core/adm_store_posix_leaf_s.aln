@@ -8,9 +8,8 @@
 ;;; (Wave 12L) the table-driven POSIX errno -> AdmStatus policy and the no-follow path walk step, (Wave 12S) the
 ;;; zero-GC boot id check and .intent-failed-* marker policy, (Wave 12Z) the zero-GC .intent-failed-* marker name,
 ;;; (Wave 13C) the zero-GC /proc boot id intake, (Wave 13H) the zero-GC edition evidence of use + 6-state verdict, and
-;;; (Wave 13S) the zero-GC manifest open plan and log ledger step from ext/db_mobile/core/adm_store_posix.c; the
-;;; syscalls (open, fsync, getdents64/readdir, unlinkat) stay in C. C11 prototypes are the verbatim --emit-header lines:
-;;; Waves 10F/11D in adm_leaf_s.h, Waves 12F to 13S in adm_store_posix.c.
+;;; (Wave 13S) the manifest open plan and log ledger step, and (Wave 14F) the ordered S4/S9 retirement schedule.
+;;; Syscalls stay in adm_store_posix.c. All C11 prototypes are verbatim --emit-header lines in adm_leaf_s.h.
 ;;; Self-contained by design: it calls no lib/db_mobile leaf, so the object carries 0 UND relocations.
 
 ;; Return 1 iff a[0..n) equals all of b (same length, byte-for-byte), else 0; n is clamped by both lengths.
@@ -145,6 +144,29 @@
             (t (put! act i 2))))
         (set! i (+ i 1)))
       (return ed_cnt))))
+
+;; Order up to 64 destroy_actions for S9 or S4 recovery (only garbage and inherited intents without preflight).
+;; Each byte names an edition in bits 0..5. High bits: 0 check intent, 1 write intent, 2 remove garbage, 3 finish.
+;; Require separate buffers and room for two operations per edition. Validate before publishing any operation.
+(def adm_sp_s_retire ((a (slice u8)) (ops (slice u8 mut))) -> i64
+  (let ((n i64 (len a)) (i i64 0) (p i64 0))
+    (if (or (slice-null? a) (slice-null? ops) (u> n 64) (< (len ops) (* 2 n))) (return -1))
+    (while (< i n)
+      (let ((v i64 (at a i)))
+        (if (and (!= v 2) (!= v 4) (!= v 8) (!= v 9)) (return -1)))
+      (set! i (+ i 1)))
+    (let ((pass i64 0))
+      (while (< pass 3)
+        (set! i 0)
+        (while (< i n)
+          (let ((v i64 (at a i)))
+            (if (or (= pass 2) (!= (bit-and v (shl 1 pass)) 0))
+              (let ((kind i64 (if (and (= pass 2) (!= v 4)) 3 pass)))
+                (put! ops p (+ (shl kind 6) i))
+                (set! p (+ p 1)))))
+          (set! i (+ i 1)))
+        (set! pass (+ pass 1))))
+    (return p)))
 
 ;; Wave 12F name-directory lifecycle plan for store_open_locked_name_dir (mode 0 = open, 1 = create, 2 = destroy).
 ;; step 0 maps the fstatat outcome k (0 = dir, 1 = non-dir, 2 = ENOENT, 3 = other errno; open skips the stat with
