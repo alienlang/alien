@@ -109,8 +109,7 @@
 
   ;; Joins entry line lists into a complete sm_80 PTX 7.1 module string.
   (def mmoe-ptx-module ((entries (list (list str)))) -> str
-    (cat (string-join (append (list ".version 7.1" ".target sm_80" ".address_size 64" "")
-                              (u/cat-lines entries)) "\n") "\n"))
+    (cat (string-join (cons ".version 7.1" (cons ".target sm_80" (cons ".address_size 64" (cons "" (u/cat-lines entries))))) "\n") "\n"))
   ;; Emits .visible .entry header, register declarations, and optional aligned shared memory.
   (def- head ((name str) (params (list str)) (threads i64) (smem i64)) -> (list str)
     (u/head-full name params threads 64 8 140 64 80 "mmoe_smem" smem "" ""))
@@ -125,6 +124,7 @@
   ;; Byte mask of one 4-element vector access of dt.
   (def- vmask ((dt sym)) -> str (if (eq dt 'f32) "15" "7"))
   ;; Or-s predicate p when any (ptr-reg . byte-mask) is misaligned for its vector width.
+  ;; @opt-hot
   (def- misaligned-or ((p str) (ptrs (list any))) -> (list str)
     (if (null ptrs) nil
       (append (u/il (cat "and.b64 %rd62, " (car (car ptrs)) ", " (cdr (car ptrs)) "|setp.ne.u64 %p62, %rd62, 0|or.pred " p ", " p ", %p62"))
@@ -161,9 +161,8 @@
   ;; Ordered parameter list of mmoe-gate-combine-fwd-ptx:
   ;; g_logits (f32 [B,T,E]), e_out (dt [B,E,D]), mix (dt [T,B,D]), [probs (f32 [B,T,E])], B, D, E, T.
   (def mmoe-gate-combine-fwd-params ((save-probs bool)) -> (list any)
-    (append (list (cons 'r "g_logits") (cons 'r "e_out") (cons 'w "mix"))
-            (if save-probs (list (cons 'w "probs")) nil)
-            (list (cons 'u32 "nb") (cons 'u32 "nd") (cons 'u32 "ne") (cons 'u32 "nt"))))
+    (cons (cons 'r "g_logits") (cons (cons 'r "e_out") (cons (cons 'w "mix")
+      (let ((t1 (list (cons 'u32 "nb") (cons 'u32 "nd") (cons 'u32 "ne") (cons 'u32 "nt")))) (if save-probs (cons (cons 'w "probs") t1) t1))))))
 
   ;; Softmax prologue of mmoe-gate-combine-fwd-ptx: threads t = tid, tid+256 .. < T compute
   ;; row softmax over E into mmoe_smem[t*E+e] (and optionally write probs[b*T*E + t*E + e]).
@@ -220,8 +219,10 @@
     (cat "alien_mmoe_gate_combine_bwd_dE_" (str dt) (if fuse-relu "_r" "") (if fuse-bgrad "_b" "")))
   ;; Ordered parameter list of mmoe-gate-combine-bwd-dE-ptx.
   (def mmoe-gate-combine-bwd-dE-params ((fuse-relu bool) (fuse-bgrad bool)) -> (list any)
-    (append (u/ps "r:d_mix|r:probs") (if fuse-relu '((r . "e_out")) nil) '((w . "d_e"))
-            (if fuse-bgrad '((w . "d_b_exp")) nil) (u/ps "u32:nb|u32:nd|u32:ne|u32:nt")))
+    (cons (cons 'r "d_mix") (cons (cons 'r "probs")
+      (let* ((t1 (list (cons 'u32 "nb") (cons 'u32 "nd") (cons 'u32 "ne") (cons 'u32 "nt")))
+             (t2 (cons (cons 'w "d_e") (if fuse-bgrad (cons (cons 'w "d_b_exp") t1) t1))))
+        (if fuse-relu (cons (cons 'r "e_out") t2) t2)))))
 
   ;; Emits optional ReLU mask, global store of d_e, and optional register accumulation into db_k.
   (def- bwd-de-store-one ((dt sym) (rd-eout str) (rd-de str) (fuse-relu bool) (fuse-bgrad bool)
@@ -257,6 +258,7 @@
       (bwd-de-store-one dt rd-eout rd-de fuse-relu fuse-bgrad "%f13" "%f23" "%r33" "%p13" "3")
       (u/il "Lde_row_sync:|@%p40 bra Lde_no_bar|bar.sync 0|Lde_no_bar:"))))
   ;; Pairs each slice's factor list with its length register %rd<k>, %rd<k+1>, .. (load-params order).
+  ;; @opt-hot
   (def- lens-of ((specs (list (list str))) (k i64)) -> (list any)
     (if (null specs) nil (cons (cons (rg "rd" k) (car specs)) (lens-of (cdr specs) (fx+ k 1)))))
 
@@ -280,7 +282,8 @@
     (cat "alien_mmoe_gate_combine_bwd_dG_" (str dt) "_" (str out-dt) (if fuse-bgrad "_b" "")))
   ;; Ordered parameter list of mmoe-gate-combine-bwd-dG-ptx.
   (def mmoe-gate-combine-bwd-dG-params ((fuse-bgrad bool)) -> (list any)
-    (append (u/ps "r:d_mix|r:e_out|r:probs|w:d_g") (if fuse-bgrad '((w . "d_b_gate")) nil) (u/ps "u32:nb|u32:nd|u32:ne|u32:nt")))
+    (cons (cons 'r "d_mix") (cons (cons 'r "e_out") (cons (cons 'r "probs") (cons (cons 'w "d_g")
+      (let ((t1 (list (cons 'u32 "nb") (cons 'u32 "nd") (cons 'u32 "ne") (cons 'u32 "nt")))) (if fuse-bgrad (cons (cons 'w "d_b_gate") t1) t1)))))))
   ;; Loads 4 strided elements into %f<f0>..%f<f0+3> guarded by %p<p0+1>..%p<p0+3> (zero when out of range).
   (def- ld-4-tile ((dt sym) (rd str) (idx str) (base-r str) (strd str) (row-r str) (f0 i64) (p0 i64) (done-lbl str)) -> (list str)
     (cat-lines (list
@@ -360,11 +363,10 @@
   ;; logits (dt [T,B]), [bias (f32 [T])], labels (f32 [B,T]), loss (f32 [1]), d_logits (out-dt [T,B]),
   ;; [d_bias (f32 [T])], B, T.
   (def mmoe-bce-fwd-bwd-params ((has-bias bool)) -> (list any)
-    (append (list (cons 'r "logits"))
-            (if has-bias (list (cons 'r "bias")) nil)
-            (list (cons 'r "labels") (cons 'w "loss") (cons 'w "d_logits"))
-            (if has-bias (list (cons 'w "d_bias")) nil)
-            (list (cons 'u32 "nb") (cons 'u32 "nt"))))
+    (cons (cons 'r "logits")
+      (let* ((t1 (list (cons 'u32 "nb") (cons 'u32 "nt")))
+             (t2 (cons (cons 'r "labels") (cons (cons 'w "loss") (cons (cons 'w "d_logits") (if has-bias (cons (cons 'w "d_bias") t1) t1))))))
+        (if has-bias (cons (cons 'r "bias") t2) t2))))
 
   ;; Fused multi-task BCE-with-logits loss + d_logits + optional d_bias (grid=(T,1,1), block=(256,1,1)).
   (def mmoe-bce-fwd-bwd-ptx ((dt sym) (has-bias bool) (out-dt sym)) -> (list str)
@@ -414,17 +416,17 @@
 
   ;; Scalar replacement of ld-elem4 for a base that is not vector-aligned: element loads at idx .. idx + 3 into fs
   ;; (clobbers %r16 and %rd50).
+  ;; @opt-hot
   (def- ld4s ((dt sym) (fs (list str)) (base str) (idx str) (k i64)) -> (list str)
     (if (null fs) nil
-      (append (list (ins (cat "add.u32 %r16, " idx ", " (str k))))
-              (ld-elem dt (car fs) base "%r16")
-              (ld4s dt (cdr fs) base idx (fx+ k 1)))))
+      (cons (ins (cat "add.u32 %r16, " idx ", " (str k)))
+            (append (ld-elem dt (car fs) base "%r16") (ld4s dt (cdr fs) base idx (fx+ k 1))))))
   ;; Scalar replacement of st-elem4: element stores of fs at idx .. idx + 3 (clobbers %r16 and %rd51).
+  ;; @opt-hot
   (def- st4s ((dt sym) (base str) (idx str) (fs (list str)) (k i64)) -> (list str)
     (if (null fs) nil
-      (append (list (ins (cat "add.u32 %r16, " idx ", " (str k))))
-              (st-elem dt base "%r16" (car fs))
-              (st4s dt base idx (cdr fs) (fx+ k 1)))))
+      (cons (ins (cat "add.u32 %r16, " idx ", " (str k)))
+            (append (st-elem dt base "%r16" (car fs)) (st4s dt base idx (cdr fs) (fx+ k 1))))))
 
   ;; Four elements of mmoe-bias-act-3d-ptx at x / out index %r13 and bias index %r14: vector accesses, or (scalar)
   ;; element accesses with the same coverage when a base is only element-aligned.
@@ -471,9 +473,8 @@
   ;; Ordered parameter list of mmoe-tower1-fwd-ptx:
   ;; t1 (dt [T,B,TW]), w_t1 (dt [T,TW]), [b_t1 (f32 [T])], out (f32 [T,B]), T, B, TW.
   (def mmoe-tower1-fwd-params ((add-bias bool)) -> (list any)
-    (append (list (cons 'r "t1") (cons 'r "w_t1"))
-            (if add-bias (list (cons 'r "b_t1")) nil)
-            (list (cons 'w "out") (cons 'u32 "nt") (cons 'u32 "nb") (cons 'u32 "ntw"))))
+    (cons (cons 'r "t1") (cons (cons 'r "w_t1")
+      (let ((t1 (list (cons 'w "out") (cons 'u32 "nt") (cons 'u32 "nb") (cons 'u32 "ntw")))) (if add-bias (cons (cons 'r "b_t1") t1) t1)))))
 
   ;; Fused tower-1 GEMV (+ optional bias) -> f32 [T, B] (eliminates N=1 BMM).
   ;; Grid: (ceil(B/8), T, 1), block: (256, 1, 1) (8 warps/CTA, 1 warp per row b).
@@ -512,7 +513,7 @@
   ;; d_t2 (dt [T,B]), w_t1 (dt [T,TW]), t1 (dt [T,B,TW]), d_t1 (dt [T,B,TW]),
   ;; d_b_t0 (f32 [T,TW]), d_w_t1 (f32 [T,TW]), T, B, TW.
   (def mmoe-tower1-bwd-params () -> (list any)
-    (u/ps "r:d_t2|r:w_t1|r:t1|w:d_t1|w:d_b_t0|w:d_w_t1|u32:nt|u32:nb|u32:ntw"))
+    (list (cons 'r "d_t2") (cons 'r "w_t1") (cons 'r "t1") (cons 'w "d_t1") (cons 'w "d_b_t0") (cons 'w "d_w_t1") (cons 'u32 "nt") (cons 'u32 "nb") (cons 'u32 "ntw")))
   ;; Fuses d_t1 = (t1 > 0) ? (d_t2 * w_t1) : 0, d_b_t0 = sum_b d_t1, and d_w_t1 = sum_b d_t2 * t1.
   ;; Grid: (ceil(TW/256), T, ceil(B/64)), block: (256, 1, 1).
   (def mmoe-tower1-bwd-ptx ((dt sym)) -> (list str)
@@ -609,8 +610,8 @@
   (def- klaunch ((p u/Pe) (kids (map str i64)) (name str) (gx i64) (gy i64) (gz i64) (bx i64) (args (list str))) -> u/Pe
     (let ((kid (get-or kids name -1)))
       (if (fx< kid 1) (error (cat "mtml-fused-plan-compile!: kernel not loaded: " name))
-        (emit p (string-join (append (list "KERNEL_LAUNCH" (str kid) (str gx) (str gy) (str gz)
-                                           (str bx) "1" "1" "0" (str (length args))) args) " ")))))
+        (emit p (string-join (cons "KERNEL_LAUNCH" (cons (str kid) (cons (str gx) (cons (str gy) (cons (str gz)
+          (cons (str bx) (cons "1" (cons "1" (cons "0" (cons (str (length args)) args)))))))))) " ")))))
   ;; Looks up an input handle reference, failing closed when absent.
   (def- ref-of ((refs (map str str)) (k str)) -> str
     (let ((v (get-or refs k ""))) (if (equal v "") (error (cat "mtml-fused-plan-compile!: missing input " k)) v)))
@@ -619,16 +620,11 @@
 
   ;; Parameter and data input keys required by mtml-fused-plan-compile! (12 packed weights + a.x [+ a.y]).
   (def mtml-input-keys ((c MmoeCfg)) -> (list str)
-    (append (list "a.x")
-            (if (mmoecfg-train c) (list "a.y") nil)
-            (list "bottom.0.w" "bottom.0.b" "bottom.1.w" "bottom.1.b"
-                  "experts.w" "experts.b" "gates.w" "gates.b"
-                  "towers.0.w" "towers.0.b" "towers.1.w" "towers.1.b")))
+    (cons "a.x" (let ((w (list "bottom.0.w" "bottom.0.b" "bottom.1.w" "bottom.1.b" "experts.w" "experts.b" "gates.w" "gates.b" "towers.0.w" "towers.0.b" "towers.1.w" "towers.1.b"))) (if (mmoecfg-train c) (cons "a.y" w) w))))
   ;; Stacked gradient output names emitted after "loss" by a training plan.
   (def mtml-grad-keys () -> (list str)
-    (list "bottom.0.w" "bottom.0.b" "bottom.1.w" "bottom.1.b"
-          "experts.w" "experts.b" "gates.w" "gates.b"
-          "towers.0.w" "towers.0.b" "towers.1.w" "towers.1.b"))
+    (list "bottom.0.w" "bottom.0.b" "bottom.1.w" "bottom.1.b" "experts.w" "experts.b"
+      "gates.w" "gates.b" "towers.0.w" "towers.0.b" "towers.1.w" "towers.1.b"))
 
   ;; Every PTX kernel needed by a fused MTML plan for cfg.
   (def mtml-fused-kernels ((c MmoeCfg)) -> (list MmoeKSpec)
@@ -648,6 +644,7 @@
               (kspec (mmoe-drelu-colsum-2d-name dt) (mmoe-drelu-colsum-2d-ptx dt) 256)))))
 
   ;; Casts a list of ref keys to dt when needed (16-bit training casts f32 master weights once).
+  ;; @opt-hot
   (def- maybe-cast-refs ((p u/Pe) (refs (map str str)) (ks (list str)) (dt sym) (cast-p bool) (acc (map str str)))
     -> (pair u/Pe (map str str))
     (if (null ks)

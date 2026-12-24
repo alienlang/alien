@@ -1,0 +1,329 @@
+;;; CPU-only exact-output, validation and optimizer checks for batch 15. No device or daemon.
+(import sh :as sh)
+(import sjson :as j)
+(import ml.air_ptx :as ap)
+(import ml.cuda_fused_ce_retrieval :as fc)
+(import ml.cuda_listwise_attn :as lw)
+(import ml.cuda_mmoe_fused :as mm)
+(import ml.cuda_optim :as op)
+(import ml.cuda_recsys_sm90a_pipe :as pp)
+(import ml.dyn_emb :as dy)
+(import ml.exec_wire :as ew)
+(import ml.tensor :as ten)
+
+;; Identify the failed invariant even in a multi-mode package run.
+(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "M61: " label))))
+
+;; Errors must keep their exact public message, not merely fail.
+(def- fails ((label str) (f (fn () any !try)) (msg str)) -> bool !try
+  (let ((r (xa-try f))) (check label (and (not (eq (at r 0) 'ok)) (equal (at r 1) msg)))))
+
+;; Match standalone targets exactly, so removed annotations and inactive loops both fail.
+(def- targets () -> (list (list str))
+  '(("air_ptx" "lower-let-binds-loop" "lower-params-loop" "lower-stmt-list" "pf-let-inits")
+    ("cuda_fused_ce_retrieval" "emit-chunks" "load-ks!")
+    ("cuda_listwise_attn" "all-k-ds" "load-params")
+    ("cuda_mmoe_fused" "ld4s" "lens-of" "maybe-cast-refs" "misaligned-or" "st4s")
+    ("cuda_optim" "flatten-go" "flatten-ref-tuples" "strs-go")
+    ("cuda_recsys_sm90a_pipe" "cat-lists" "drain-fifo" "sim-pipe-per-warp-one")
+    ("dyn_emb" "accum-bag-loop" "accum-grad-vec-loop" "bwd-bag-keys-loop" "bwd-bags-loop" "check-csr-offsets-loop" "first-grad-vec-loop")
+    ("exec_wire" "cpu-fused-tokens" "gather-strided-dim" "pack-f32-pvec-sb" "pvec->f64-vec-loop")))
+
+;; Build one check-only job per source file, not per transitive import.
+(def- jobs ((specs (list (list str)))) -> (list any)
+  (if (null specs) nil
+    (let* ((m (car (car specs))) (path (cat "lib/ml/" m ".aln"))
+           (args (list "./build/alien" "--lib-dir" "lib" "--file" path "-O2" "--check-only"
+                       "--opt-notes" "--json" "--fail-on-opt-fallback")))
+      (cons (vec m args nil nil 300) (jobs (cdr specs))))))
+
+;; Require the sorted target names and status records to agree one for one.
+(def- active ((m str) (xs (list str)) (names any) (states any) (i i64)) -> bool
+  (if (null xs) (and (fx= i (len names)) (fx= i (len states)))
+    (let ((name (cat "ml." m "/" (car xs))))
+      (and (fx< i (len names)) (fx< i (len states)) (equal name (at names i))
+           (equal name (get (at states i) "function")) (equal "active" (get (at states i) "status"))
+           (active m (cdr xs) names states (fx+ i 1))))))
+
+;; A timeout, a compiler error and bad JSON need different, readable diagnostics.
+(def- job-error ((m str) (r any)) -> str
+  (cond ((fx= (at r 1) 124) (cat m ": optimizer check timed out after 300s"))
+        ((not (fx= (at r 1) 0)) (cat m ": optimizer check exited " (str (at r 1)) ": " (at r 3) (at r 2)))
+        (t (cat m ": optimizer check returned malformed JSON: " (at r 2)))))
+
+;; Fail closed on compiler errors, missing jobs, malformed JSON or fallback.
+(def- verify ((specs (list (list str))) (rs (list any))) -> bool
+  (if (null specs) (check "extra result" (null rs))
+    (let* ((spec (car specs)) (m (car spec)) (_ (check m (pairp rs))) (r (car rs))
+           (_ (check (job-error m r) (and (equal m (at r 0)) (fx= (at r 1) 0))))
+           (doc (j/decode (at r 2))) (_ (check (job-error m r) (eq (car doc) 'ok)))
+           (notes (get (cdr doc) "opt_notes")))
+      (check m (and (fx= (get notes "target_bailout_count") 0)
+                    (active m (cdr spec) (get notes "targets") (get notes "target_status") 0)))
+      (verify (cdr specs) (cdr rs)))))
+
+;; AIR lowering keeps duplicate, type, slice and composition errors in their original order.
+(def- air () -> bool
+  (let ((r (ap/air-routine->ptx
+             '(routine e ((out (slice f64 mut)) (flags (slice i32 mut)) (x (slice f32)))
+                (put! out 0 (cast f64 (* 65536 65536)))
+                (put! out 1 (cast f64 (- 5)))
+                (put! out 2 (cast f64 (- 9 4)))
+                (if (< 5 (* 65536 65536)) (put! flags 0 1) (put! flags 0 2))
+                (let ((n 7) (m i32 3) (z f32 (fma 1.0 2.0 3.0)))
+                  (put! flags 1 (+ m 1))
+                  (put! out 3 (cast f64 (+ n (len x)))))) 32 'sm_90)))
+    (check "air ptx" (and (eq (car r) 'ok) (fx> (string-find (cdr (cdr r)) ".target sm_90" 0) 0)
+                          (fx> (string-find (cdr (cdr r)) ".visible .entry e(" 0) 0))))
+  (check "air errors"
+    (equal (list
+      (ap/air-routine->gir '(routine b ((n i64) (y (slice f32 mut))) (let ((v f32 (at y 0))) (par-for (i 0 n) (put! y i v)))) 32)
+      (ap/air-routine->gir '(routine b ((n i64) (y (slice f32 mut))) (let ((v (at y 0))) (par-for (i 0 n) (put! y i v)))) 32)
+      (ap/air-routine->gir '(routine b ((n i64)) (let ((v f32 1.0) (v f32 2.0)) (return))) 32)
+      (ap/air-routine->gir '(routine b ((n i64)) (let ((v bogus 1.0)) (return))) 32)
+      (ap/air-routine->gir '(routine b ((n i64)) (let (((x) f32 1.0)) (return))) 32)
+      (ap/air-routine->gir '(routine b ((n i64)) (let ((v f32 1)) (return))) 32)
+      (ap/air-routine->gir '(routine b ((n i64) (n f32)) (return)) 32)
+      (ap/air-routine->gir '(routine b ((x (slice f32 global mut extra))) (return)) 32)
+      (ap/air-routine->gir '(routine b ((x (slice))) (return)) 32)
+      (ap/air-routine->gir '(bogus b () (return)) 32)
+      (ap/air-routine->gir '(routine b ()) 32)
+      (ap/air-routine->gir '(routine b () (return)) 0)
+      (ap/air-routine->gir (cons 'routine (cons 'b (cons nil 7))) 32)
+      (ap/air-routine->gir '(routine b ((n i64)) (let ((v f32 (- 1.0 2.0 3.0))) (return))) 32))
+      '((err . "air_ptx: reading slice y outside the par-for races with the par-for writes to it (no grid-wide barrier)")
+        (err . "air_ptx: reading slice y outside the par-for races with the par-for writes to it (no grid-wide barrier)")
+        (err . "air_ptx: duplicate binding in let: v")
+        (err . "air_ptx: invalid local variable type: bogus")
+        (err . "air_ptx: invalid local variable name: (x)")
+        (err . "air_ptx: initializer type mismatch for v: expected f32, got i64")
+        (err . "air_ptx: duplicate parameter name: n")
+        (err . "air_ptx: invalid slice parameter type: (slice f32 global mut extra)")
+        (err . "air_ptx: invalid slice parameter type: (slice)")
+        (err . "air_ptx: expected routine form, got bogus")
+        (err . "air_ptx: expected (routine name (params...) body...)")
+        (err . "air_ptx: block-size must be in [1, 1024], got 0")
+        (err . "air_ptx: expected (routine name (params...) body...)")
+        (err . "air_ptx: - requires 1 or 2 arguments"))))
+  ;; Parallel let cannot see a sibling (or shadow it); let* can.
+  (check "air let scope"
+    (and (equal (ap/air-routine->gir '(routine b ((n i64)) (let ((v f32 1.0) (w f32 v)) (return))) 32)
+                '(err . "air_ptx: undeclared variable: v"))
+         (eq (car (ap/air-routine->gir '(routine b ((n i64)) (let* ((v f32 1.0) (w f32 v)) (return))) 32)) 'ok)
+         (fx>= (string-find (format-sexp (ap/air-routine->gir '(routine b ((v f32)) (let ((v f32 2.0) (w f32 v)) (return))) 32))
+                            "(s-let \"w__1\" f32 (e-var f32 \"v\"))" 0) 0)
+         (fx>= (string-find (format-sexp (ap/air-routine->gir '(routine b ((v f32)) (let* ((v f32 2.0) (w f32 v)) (return))) 32))
+                            "(s-let \"w__1\" f32 (e-var f32 \"v__0\"))" 0) 0))))
+
+;; A CE config with the given token count and optional inputs.
+(def- fcfg ((n i64) (hb bool) (hl bool)) -> fc/FusedCeRetrievalCfg
+  (fc/make-fusedceretrievalcfg 'bf16 n 32 128 (if (fx< n 8) n 8) 'mean -100 1.0 0.0 0.0 0.0 hb hl))
+;; Kernel ids in catalog order.
+(def- fkids ((ks (list fc/FcerKernel)) (i i64) (a (map str i64))) -> (map str i64)
+  (if (null ks) a (fkids (cdr ks) (fx+ i 1) (put a (fc/fcerkernel-name (car ks)) i))))
+;; CE keys cover every optional-input combination, and chunk plans keep exact launches.
+(def- fcer () -> bool !try
+  (check "fcer keys"
+    (equal (list (fc/fcer-logits-input-keys (fcfg 8 nil nil)) (fc/fcer-logits-input-keys (fcfg 8 t nil))
+                 (fc/fcer-logits-input-keys (fcfg 8 nil t)) (fc/fcer-logits-input-keys (fcfg 8 t t))
+                 (fc/fcer-logits-output-keys (fcfg 8 t t)) (fc/fcer-train-input-keys (fcfg 8 nil nil))
+                 (fc/fcer-train-input-keys (fcfg 8 t t)) (fc/fcer-train-output-keys (fcfg 8 nil nil))
+                 (fc/fcer-train-output-keys (fcfg 8 t t)))
+           '(("logits" "targets") ("logits" "targets" "bias") ("logits" "targets" "logq")
+             ("logits" "targets" "bias" "logq") ("loss" "loss_tok" "lse" "d_logits" "dbias")
+             ("x" "w" "targets") ("x" "w" "targets" "bias" "logq") ("loss" "loss_tok" "lse" "dx" "dw")
+             ("loss" "loss_tok" "lse" "dx" "dw" "dbias"))))
+  (let* ((k (fkids (fc/fcer-all-kernels-for "sm_80") 1 (map)))
+         (refs (map "x" "h:1" "w" "h:2" "targets" "h:3" "bias" "h:4" "logq" "h:5" "logits" "h:6"))
+         (p (fc/fcer-train-plan-build (fcfg 20 nil nil) refs k)))
+    (check "fcer chunks" (and (fx= (length (fc/fcer-all-kernels-for "sm_90")) 17)
+                              (equal (fc/fcerplan-out-names p) '("loss" "loss_tok" "lse" "dx" "dw"))
+                              (equal (nth 7 (fc/fcerplan-lines p))
+                                     "KERNEL_LAUNCH 1 1 1 1 256 1 1 0 6 r:i32:h:3 w:f32:r:0 s:u32:20 s:u32:128 s:i32:-100 s:u32:32")
+                              (fx= (get (fc/fcerplan-regs p) "dx") 4)))
+    (fails "fcer missing x" (lambda () (fc/fcer-train-plan-build (fcfg 20 t t) (map "targets" "h:3" "bias" "h:4" "logq" "h:5") k))
+           "cuda_fused_ce_retrieval: missing input ref for x")
+    (fails "fcer arch" (lambda () (fc/fcer-all-kernels-for "sm_70")) "cuda_fused_ce_retrieval: bad arch sm_70")))
+
+;; Listwise keys, exact forward/backward launches and catalog size.
+(def- listwise () -> bool !try
+  (let* ((c (lw/lw-attn-cfg 'f32 'f32 'bhld 4 2 16 32 64)) (c0 (lw/lw-attn-cfg 'f32 'none 'bhld 4 2 16 32 64))
+         (ks (lw/lw-attn-train-kernels c))
+         (k (map (lw/listwiseattnkspec-name (car ks)) 1 (lw/listwiseattnkspec-name (cadr ks)) 2
+                 (lw/listwiseattnkspec-name (car (cddr ks))) 3))
+         (refs (map "q" "h:1" "k" "h:2" "v" "h:3" "mask" "h:4" "o" "h:5" "do" "h:6" "lse" "h:7"))
+         (p (lw/lw-attn-fwd-plan-build c k refs)))
+    (check "lw keys" (equal (list (lw/lw-attn-fwd-input-keys c0) (lw/lw-attn-fwd-input-keys c)
+                                  (lw/lw-attn-train-input-keys c0) (lw/lw-attn-train-input-keys c)
+                                  (lw/lw-attn-bwd-input-keys c))
+                            '(("q" "k" "v") ("q" "k" "v" "mask") ("q" "k" "v" "do")
+                              ("q" "k" "v" "mask" "do") ("q" "k" "v" "o" "do" "lse" "mask"))))
+    (check "lw plan" (equal (list (lw/listwiseattnplan-lines p) (lw/listwiseattnplan-out-regs p)
+                                  (get (lw/listwiseattnplan-regs p) "lse"))
+                            '(("ALLOC f32 8192" "ALLOC f32 128"
+                               "KERNEL_LAUNCH 1 4 2 1 128 1 1 0 12 r:f32:h:1 r:f32:h:2 r:f32:h:3 r:f32:h:4 w:f32:r:0 w:f32:r:1 s:u32:4 s:u32:2 s:u32:16 s:u32:32 s:u32:0 s:f32:0x3e000000")
+                              (0 1) 1)))
+    (check "lw ptx" (and (fx= (len (lw/lw-attn-fwd-ptx-for "sm_90" 'f32 'i32 128)) 86679)
+                         (fx= (len (lw/lw-attn-bwd-dkv-ptx 'f32 'f32 96)) 29625)
+                         (fx= (length (lw/lw-attn-all-kernels-for "sm_80")) 108)))
+    (fails "lw dim" (lambda () (lw/lw-attn-fwd-ptx-for "sm_80" 'f32 'none 33))
+           "f32-fwd-ptx-for: unsupported head dim 33")))
+
+;; MMoE parameter specs are exact for every fused optional combination.
+(def- mmoe () -> bool !try
+  (let ((c (mm/make-mmoecfg 'bf16 t 64 128 64 32 16 4 3)) (c0 (mm/make-mmoecfg 'bf16 nil 64 128 64 32 16 4 3)))
+    (check "mmoe params"
+      (equal (list (mm/mmoe-gate-combine-fwd-params nil) (mm/mmoe-gate-combine-fwd-params t)
+                   (mm/mmoe-gate-combine-bwd-dE-params nil nil) (mm/mmoe-gate-combine-bwd-dE-params t t)
+                   (mm/mmoe-gate-combine-bwd-dG-params t) (mm/mmoe-bce-fwd-bwd-params nil)
+                   (mm/mmoe-bce-fwd-bwd-params t) (mm/mmoe-tower1-fwd-params t) (mm/mmoe-tower1-bwd-params) (mm/mmoe-drelu-colsum-2d-params) (mm/mmoe-bias-act-3d-params))
+             '(((r . "g_logits") (r . "e_out") (w . "mix") (u32 . "nb") (u32 . "nd") (u32 . "ne") (u32 . "nt"))
+               ((r . "g_logits") (r . "e_out") (w . "mix") (w . "probs") (u32 . "nb") (u32 . "nd") (u32 . "ne") (u32 . "nt"))
+               ((r . "d_mix") (r . "probs") (w . "d_e") (u32 . "nb") (u32 . "nd") (u32 . "ne") (u32 . "nt"))
+               ((r . "d_mix") (r . "probs") (r . "e_out") (w . "d_e") (w . "d_b_exp") (u32 . "nb") (u32 . "nd") (u32 . "ne") (u32 . "nt"))
+               ((r . "d_mix") (r . "e_out") (r . "probs") (w . "d_g") (w . "d_b_gate") (u32 . "nb") (u32 . "nd") (u32 . "ne") (u32 . "nt"))
+               ((r . "logits") (r . "labels") (w . "loss") (w . "d_logits") (u32 . "nb") (u32 . "nt"))
+               ((r . "logits") (r . "bias") (r . "labels") (w . "loss") (w . "d_logits") (w . "d_bias") (u32 . "nb") (u32 . "nt"))
+               ((r . "t1") (r . "w_t1") (r . "b_t1") (w . "out") (u32 . "nt") (u32 . "nb") (u32 . "ntw"))
+               ((r . "d_t2") (r . "w_t1") (r . "t1") (w . "d_t1") (w . "d_b_t0") (w . "d_w_t1") (u32 . "nt") (u32 . "nb") (u32 . "ntw"))
+               ((r . "dy") (r . "y") (w . "d_pre") (w . "d_bias") (u32 . "nb") (u32 . "nc"))
+               ((r . "x") (r . "bias") (w . "out") (u32 . "nt") (u32 . "nb") (u32 . "nc")))))
+    (check "mmoe keys" (and (fx= (length (mm/mtml-input-keys c0)) 13) (fx= (length (mm/mtml-input-keys c)) 14)
+                            (equal (cadr (mm/mtml-input-keys c)) "a.y") (fx= (length (mm/mtml-fused-kernels c)) 8)
+                            (fx= (length (mm/mmoe-bias-act-3d-ptx 'f32 t 'f32)) 164)))
+    (fails "mmoe dt" (lambda () (mm/mmoe-bias-act-3d-ptx 'f64 t 'f32))
+           "mmoe-bias-act-3d-ptx: unsupported dtype f64")))
+
+;; Dotted optimizer tuples, kept untyped on purpose.
+(def- imp1 () -> any (cons '("a") 7))
+;; A dotted inner tuple must fail in the flatten walk.
+(def- imp2 () -> any (list (cons "a" "b")))
+;; Dotted gradient refs must fail while counting them.
+(def- imp3 () -> any (cons "a" 7))
+
+;; Optimizer lines keep empty, singleton and dotted-tail behaviour exact.
+(def- optim () -> bool !try
+  (check "optim lines"
+    (equal (list (op/optim-grad-norm-multi-line "s" 0.0 0 nil)
+                 (op/optim-adamw-multi-line "s" 0.001 0.9 0.999 1.0e-8 0.0 0 nil)
+                 (op/optim-adamw-multi-line "s" 0.001 0.9 0.999 1.0e-8 0.01 5 '(("p" "g" "m" "v")))
+                 (op/optim-adamw-amp-multi-line "s" 0.001 0.9 0.999 1.0e-8 0.01 5 '(("a" "b" "c" "d" "e") ("f")))
+                 (op/optim-grad-norm-multi-line "s" 1.5 3 '("x" "y" "z"))
+                 (op/optim-flags '(use-norm decoupled use-scaler scaler-update zero-grad no-advance bogus)))
+           '("GRAD_NORM_MULTI s 0.0 0 0" "ADAMW_MULTI_STEP s 0.001 0.9 0.999 1.0e-8 0.0 0 0"
+             "ADAMW_MULTI_STEP s 0.001 0.9 0.999 1.0e-8 0.01 5 1 p g m v"
+             "ADAMW_AMP_MULTI_STEP s 0.001 0.9 0.999 1.0e-8 0.01 5 2 a b c d e f"
+             "GRAD_NORM_MULTI s 1.5 3 3 x y z" 95)))
+  (fails "optim dotted outer" (lambda () (op/optim-adamw-multi-line "s" 0.1 0.9 0.9 0.1 0.0 0 (imp1))) "Runtime type error\n")
+  (fails "optim dotted inner" (lambda () (op/optim-adamw-multi-line "s" 0.1 0.9 0.9 0.1 0.0 0 (imp2))) "Runtime type error\n")
+  (fails "optim dotted refs" (lambda () (op/optim-grad-norm-multi-line "s" 1.0 0 (imp3))) "Expected pair\n"))
+
+;; One pipeline run decides its whole range, including tight and impossible waits.
+(def- pipe () -> bool !try
+  (check "pipe"
+    (equal (list (pp/wgmma-pipe-verify-per-warp 0 0 1) (pp/wgmma-pipe-verify-per-warp 1 -1 1)
+                 (pp/wgmma-pipe-verify-per-warp 1 0 0) (pp/wgmma-pipe-verify-per-warp 1 0 100)
+                 (pp/wgmma-pipe-verify-per-warp 1 1 2) (pp/wgmma-pipe-verify-per-warp 2 1 100)
+                 (pp/wgmma-pipe-verify-per-warp 2 2 3) (pp/wgmma-pipe-verify-per-warp 4 2 64)
+                 (pp/wgmma-pipe-verify-per-warp 4 3 100) (pp/wgmma-pipe-verify-per-warp 4 4 5)
+                 (pp/wgmma-pipe4-verify-state-machine 64) (pp/wgmma-ws-mbarrier-verify-state-machine 16)
+                 (pp/wgmma-sw128-verify-bijection) (pp/wgmma-sw128-verify-bank-conflicts)
+                 (len (pp/dcn-sm90a-ws-fwd-ptx 'bf16)) (length (pp/recsys-sm90a-pipe-all-kernels)))
+           '(nil nil nil nil nil nil nil t nil nil t t t t 35696 15)))
+  (fails "pipe prec" (lambda () (pp/dcn-sm90a-ws-fwd-ptx 'f32))
+         "ml.cuda_recsys_sm90a_pipe: unsupported precision: f32"))
+
+;; A float vector as an exact list.
+(def- fvl ((v f32-vec) (i i64) (a (list f64))) -> (list f64)
+  (if (fx< i 0) a (fvl v (fx- i 1) (cons (f32-vec-ref v i) a))))
+;; An integer vector as an exact list.
+(def- ivl ((v i64-vec) (i i64) (a (list i64))) -> (list i64)
+  (if (fx< i 0) a (ivl v (fx- i 1) (cons (i64-vec-ref v i) a))))
+;; Dynamic embedding stats as plain data.
+(def- dst ((r dy/DynEmbRef)) -> (list i64)
+  (let ((s (dy/dyn-emb-ref-stats r)))
+    (list (dy/dynembstats-size s) (dy/dynembstats-hits s) (dy/dynembstats-misses s)
+          (dy/dynembstats-inserts s) (dy/dynembstats-evictions s))))
+
+;; Duplicate keys, an empty bag and evictions pin lookup and backward accumulation.
+(def- dyn () -> bool !try
+  (let* ((cfg (dy/dyn-emb-config 4 4 'bf16 'lfu 0.5 3)) (r0 (dy/dyn-emb-ref-create cfg))
+         (id (i64-vec-from-list '(1 2 1 3 4 5 1 2))) (of (i64-vec-from-list '(0 3 3 8)))
+         (lk (dy/dyn-emb-ref-lookup r0 id of 'mean t))
+         (bw (dy/dyn-emb-ref-bwd-adagrad (car lk)
+               (f32-vec-from-list '(0.0625 0.125 0.1875 0.25 0.3125 0.375 0.4375 0.5 0.5625 0.625 0.6875 0.75))
+               id of 0.1 1.0e-8 0.0 'sum))
+         (ex (dy/dyn-emb-ref-export (car bw))))
+    (check "dyn lookup" (equal (list (dst (car lk)) (fvl (cdr lk) 11 nil))
+      '((4 2 6 6 2) (0.133056640625 0.1650390625 0.1788737028837204 -0.3678385615348816 0.0 0.0 0.0 0.0
+                      -0.11887206882238388 0.05370788648724556 0.02525634877383709 -0.14106445014476776))))
+    (check "dyn bwd" (and (fx= (cdr bw) 4) (equal (dst (car bw)) '(4 2 6 6 2))
+                          (equal (list (ivl (car ex) 3 nil) (fvl (cdr ex) 15 nil))
+                                 '((1 5 2 4) (-0.050537109375 0.259765625 0.201171875 -0.451171875 -0.39453125 -0.0908203125
+                                               0.1806640625 -0.05126953125 0.28515625 -0.291015625 -0.1865234375 -0.578125
+                                               -0.419921875 -0.376953125 -0.1103515625 -0.443359375)))))
+    (check "dyn empty" (let ((e (dy/dyn-emb-ref-lookup r0 (i64-vec-from-list nil) (i64-vec-from-list '(0)) 'sum t)))
+                         (and (equal (dst (car e)) '(0 0 0 0 0)) (fx= (f32-vec-len (cdr e)) 0))))
+    (fails "dyn oob" (lambda () (dy/dyn-emb-ref-lookup r0 id (i64-vec-from-list '(0 99)) 'sum t))
+           "dyn-emb-ref-lookup: invalid or out-of-bounds CSR bag offsets")
+    (fails "dyn mode" (lambda () (dy/dyn-emb-ref-lookup r0 id (i64-vec-from-list '(0 99)) 'max t))
+           "dyn-emb-ref-lookup: pooling mode must be 'sum or 'mean")
+    (fails "dyn csr late" (lambda () (dy/dyn-emb-ref-lookup r0 id (i64-vec-from-list '(0 3 1)) 'sum t))
+           "dyn-emb-ref-lookup: invalid or out-of-bounds CSR bag offsets")
+    (fails "dyn csr mid" (lambda () (dy/dyn-emb-ref-lookup r0 id (i64-vec-from-list '(0 2 1 3)) 'sum t))
+           "dyn-emb-ref-lookup: invalid or out-of-bounds CSR bag offsets")
+    (fails "dyn csr negative" (lambda () (dy/dyn-emb-ref-lookup r0 id (i64-vec-from-list '(-1 2)) 'sum t))
+           "dyn-emb-ref-lookup: invalid or out-of-bounds CSR bag offsets")
+    (fails "dyn csr bwd" (lambda () (dy/dyn-emb-ref-bwd-adagrad r0 (f32-vec-make 8 0.0) id (i64-vec-from-list '(0 2 1 3)) 0.1 1.0e-8 0.0 'sum))
+           "dyn-emb-ref-bwd-adagrad: invalid or out-of-bounds CSR bag offsets")
+    ;; An empty bag must not allocate a row, however wide the table is.
+    (check "dyn empty wide"
+      (let* ((wide (dy/dyn-emb-ref-create (dy/dyn-emb-config 4 65536 'f32 'lru 0.5 3)))
+             (bw0 (dy/dyn-emb-ref-bwd-adagrad wide (f32-vec-make 65536 0.0) (i64-vec-make 0 0)
+                    (i64-vec-from-list '(0 0)) 0.1 1.0e-8 0.0 'sum)))
+        (and (fx= (cdr bw0) 0) (equal (dst (car bw0)) '(0 0 0 0 0)))))
+    (fails "dyn short" (lambda () (dy/dyn-emb-ref-bwd-adagrad r0 (f32-vec-from-list '(1.0)) id of -1.0 0.0 0.0 'sum))
+           "dyn-emb-ref-bwd-adagrad: dout length is smaller than batch * dim")))
+
+;; Wire refs reject leading zeros and overflow, while uploads keep exact bytes.
+(def- wire () -> bool
+  (check "wire refs"
+    (equal (list (ew/cpu-fused-line 'sdpa-fwd (list "h:12" "r:0" "p:3" 2 4 8 16 t 0.125))
+                 (ew/cpu-fused-line 'bogus nil) (ew/cpu-fused-line 'gelu-tanh-fwd (list "h:0"))
+                 (ew/cpu-fused-line 'gelu-tanh-fwd (list "r:00")) (ew/cpu-fused-line 'gelu-tanh-fwd (list "r:0"))
+                 (ew/cpu-fused-line 'gelu-tanh-fwd (list "x:1")) (ew/cpu-fused-line 'gelu-tanh-fwd (list "h:"))
+                 (ew/cpu-fused-line 'gelu-tanh-fwd (list "h:9223372036854775807"))
+                 (ew/cpu-fused-line 'gelu-tanh-fwd (list "h:9223372036854775808"))
+                 (ew/cpu-fused-line 'gelu-tanh-fwd (list "r19")) (ew/cpu-fused-line 'gelu-tanh-fwd (list "h123"))
+                 (ew/cpu-fused-line 'gelu-tanh-fwd (list "r:9")) (ew/cpu-fused-line 'gelu-tanh-fwd (list "h:001")))
+           '((ok . "CPU_SDPA_FWD h:12 r:0 p:3 2 4 8 16 1 0x3fc0000000000000")
+             (err . "CPU fusion: unsupported verb") (err . "CPU fusion: invalid wire argument")
+             (err . "CPU fusion: invalid wire argument") (ok . "CPU_GELU_TANH_FWD r:0")
+             (err . "CPU fusion: invalid wire argument") (err . "CPU fusion: invalid wire argument")
+             (ok . "CPU_GELU_TANH_FWD h:9223372036854775807") (err . "CPU fusion: invalid wire argument")
+             (err . "CPU fusion: invalid wire argument") (err . "CPU fusion: invalid wire argument")
+             (ok . "CPU_GELU_TANH_FWD r:9") (err . "CPU fusion: invalid wire argument"))))
+  (check "wire gather"
+    (equal (list (ew/gather-strided-list '(0 1 2 3 4 5 6 7 8 9 10 11) 1 '(2 2) '(6 2))
+                 (ew/gather-strided-list nil 0 '(0 3) '(3 1)) (ew/gather-strided-list '(9) 0 nil nil)
+                 (ew/fmt-copy-strided "r:1" 2 '(3 4) '(4 1) 12 0 '(4 1)))
+           '((1 3 7 9) nil (9) "COPY_STRIDED r:1 2 2 3,4 4,1 12 0 4,1")))
+  (let ((r (ew/upload-via "p" (ten/tensor-from-f32-list '(4) '(1.0 2.0 -0.0 0.5))
+             (lambda ((dt any) (n i64) (b any)) (cons 'err (list dt n (len b) (byte b 3) (byte b 7) (byte b 11))))
+             (lambda ((v f64-vec)) (cons 'ok 7)) (lambda ((v i32-vec)) (cons 'ok 7))
+             (lambda ((v i64-vec)) (cons 'ok 7)))))
+    (check "wire upload" (equal r '(err f32 4 16 63 64 128)))))
+
+;; Run all CPU checks and the standalone optimization gate.
+(def main () -> i64 (!io !fs-ro !exec !actors !try)
+  (air)
+  (fcer)
+  (listwise)
+  (mmoe)
+  (optim)
+  (pipe)
+  (dyn)
+  (wire)
+  (verify (targets) (sh/run-parallel 2 (jobs (targets))))
+  (print "M61_CPU_OPT_HOT_BATCH15_OK")
+  0)

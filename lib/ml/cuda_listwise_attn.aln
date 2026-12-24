@@ -119,6 +119,7 @@
               (decl-params (cdr ps))))))
 
   ;; Emit ld.param instructions loading slice pointers (and cvta.to.global), lengths, and scalars.
+  ;; @opt-hot
   (def- load-params ((ps (list any)) (rd i64) (ru i64) (rf i64)) -> (list str)
     (if (null ps) nil
       (let ((k (car (car ps))) (n (cdr (car ps))))
@@ -131,7 +132,7 @@
   ;; Check 64-bit product of fs fits in u32 (<= 2^32-1) and every slice _len >= product.
   (def- chk-prod-u32 ((fs (list str)) (len-regs (list str))) -> (list str)
     (au/cat-lines
-      (list (let ((f0 (car fs))) (list (_cu/ins (cat (if (equal (sub f0 0 1) "%") "cvt.u64.u32 %rd36, " "mov.u64 %rd36, ") f0))))
+      (list (let ((f0 (car fs))) (list (_cu/ins (cat (if (fx= (byte f0 0) 37) "cvt.u64.u32 %rd36, " "mov.u64 %rd36, ") f0))))
             (au/for-range 1 (length fs)
               (lambda ((i i64))
                 (let ((fi (at fs i)))
@@ -202,7 +203,7 @@
   (def- f32-store-qrow ((tag str) (d i64) (base-reg str) (src str) (row-reg str) (pred str) (align-pred str) (scale-reg str)) -> (list str)
     (let ((nv4 (fx/ d 16)))
       (au/cat-lines
-        (list (if (fx> (len scale-reg) 0) (au/for-range 0 (fx/ d 4) (lambda ((i i64)) (list (_cu/ins (cat "mul.rn.f32 " (_cu/rg src i) ", " (_cu/rg src i) ", " scale-reg))))) nil)
+        (list (if (fx> (len scale-reg) 0) (au/for-range 0 (fx/ d 4) (lambda ((i i64)) (let ((r (_cu/rg src i))) (list (_cu/ins (cat "mul.rn.f32 " r ", " r ", " scale-reg)))))) nil)
               (au/ins-s (cat "mul.wide.u32 %rd43, " row-reg ", %r18|add.u64 %rd43, " base-reg ", %rd43|add.u64 %rd43, %rd43, %rd35|@!" align-pred " bra L_stsc_" tag))
               (au/for-range 0 nv4 (lambda ((vi i64)) (let ((b (fx* vi 4))) (list (_cu/ins (cat "@" pred " st.global.v4.f32 [%rd43+" (str (fx* vi 64)) "], {" (_cu/rg src b) ", " (_cu/rg src (fx+ b 1)) ", " (_cu/rg src (fx+ b 2)) ", " (_cu/rg src (fx+ b 3)) "}"))))))
               (list (_cu/ins (cat "bra L_stdn_" tag)) (cat "L_stsc_" tag ":"))
@@ -224,8 +225,8 @@
   (def- f32-axpy-v4 ((nv4 i64) (sptr str) (sc-reg str) (dst str)) -> (list str)
     (au/for-range 0 nv4
       (lambda ((vi i64))
-        (let ((b (fx* vi 4)))
-          (au/ins-s (cat "ld.shared.v4.f32 {%kv0, %kv1, %kv2, %kv3}, [" sptr "+" (str (fx* vi 64)) "]|fma.rn.f32 " (_cu/rg dst b) ", " sc-reg ", %kv0, " (_cu/rg dst b) "|fma.rn.f32 " (_cu/rg dst (fx+ b 1)) ", " sc-reg ", %kv1, " (_cu/rg dst (fx+ b 1)) "|fma.rn.f32 " (_cu/rg dst (fx+ b 2)) ", " sc-reg ", %kv2, " (_cu/rg dst (fx+ b 2)) "|fma.rn.f32 " (_cu/rg dst (fx+ b 3)) ", " sc-reg ", %kv3, " (_cu/rg dst (fx+ b 3))))))))
+        (let* ((b (fx* vi 4)) (r0 (_cu/rg dst b)) (r1 (_cu/rg dst (fx+ b 1))) (r2 (_cu/rg dst (fx+ b 2))) (r3 (_cu/rg dst (fx+ b 3))))
+          (au/ins-s (cat "ld.shared.v4.f32 {%kv0, %kv1, %kv2, %kv3}, [" sptr "+" (str (fx* vi 64)) "]|fma.rn.f32 " r0 ", " sc-reg ", %kv0, " r0 "|fma.rn.f32 " r1 ", " sc-reg ", %kv1, " r1 "|fma.rn.f32 " r2 ", " sc-reg ", %kv2, " r2 "|fma.rn.f32 " r3 ", " sc-reg ", %kv3, " r3))))))
 
   ;; Compute all 16 scores %sc[0..15] for sK[0..15] + online softmax over all 16 keys at once.
   (def- f32-fwd-qk-soft16 ((d i64) (val-off i64)) -> (list str)
@@ -240,7 +241,7 @@
                             (f32-dot-ilp4 nv4 "q" "%r46" sreg)
                             (au/ins-s (cat "mul.rn.f32 %f28, " sreg ", %f0|selp.f32 " sreg ", %f28, 0fFF800000, %p10|max.NaN.f32 %f10, %f10, " sreg)))))))
               (au/ins-s "max.NaN.f32 %f12, %f2, %f10|setp.eq.f32 %p14, %f12, 0fFF800000|setp.eq.f32 %p15, %f2, 0fFF800000|or.pred %p15, %p15, %p14|sub.rn.f32 %f13, %f2, %f12|mul.rn.f32 %f13, %f13, 0f3FB8AA3B|ex2.approx.f32 %f13, %f13|selp.f32 %f13, 0f00000000, %f13, %p15|mul.rn.f32 %f3, %f3, %f13|mov.f32 %f2, %f12|not.pred %p15, %p14")
-              (au/for-range 0 (fx/ d 4) (lambda ((i i64)) (list (_cu/ins (cat "mul.rn.f32 " (_cu/rg "o" i) ", " (_cu/rg "o" i) ", %f13")))))
+              (au/for-range 0 (fx/ d 4) (lambda ((i i64)) (let ((r (_cu/rg "o" i))) (list (_cu/ins (cat "mul.rn.f32 " r ", " r ", %f13"))))))
               (au/for-range 0 16
                 (lambda ((kk i64))
                   (let ((sreg (_cu/rg "sc" kk)))
@@ -404,15 +405,15 @@
   (def lw-attn-bwd-dkv-ptx ((dt sym) (mm sym) (d i64)) -> str (lw-attn-bwd-dkv-ptx-for "sm_80" dt mm d))
 
   ;; Ordered input reference keys for forward plans.
-  (def lw-attn-fwd-input-keys ((c ListwiseAttnCfg)) -> (list str) (append (list "q" "k" "v") (if (eq (listwiseattncfg-mask-mode c) 'none) nil (list "mask"))))
+  (def lw-attn-fwd-input-keys ((c ListwiseAttnCfg)) -> (list str) (cons "q" (cons "k" (cons "v" (if (eq (listwiseattncfg-mask-mode c) 'none) nil (list "mask"))))))
   ;; Ordered output keys for forward plans.
   (def lw-attn-fwd-output-keys ((c ListwiseAttnCfg)) -> (list str) (let ((_ c)) (list "o" "lse")))
   ;; Ordered input reference keys for standalone backward plans.
-  (def lw-attn-bwd-input-keys ((c ListwiseAttnCfg)) -> (list str) (append (list "q" "k" "v" "o" "do" "lse") (if (eq (listwiseattncfg-mask-mode c) 'none) nil (list "mask"))))
+  (def lw-attn-bwd-input-keys ((c ListwiseAttnCfg)) -> (list str) (cons "q" (cons "k" (cons "v" (cons "o" (cons "do" (cons "lse" (if (eq (listwiseattncfg-mask-mode c) 'none) nil (list "mask")))))))))
   ;; Ordered output keys for standalone backward plans.
   (def lw-attn-bwd-output-keys ((c ListwiseAttnCfg)) -> (list str) (let ((_ c)) (list "dq" "dk" "dv")))
   ;; Ordered input reference keys for combined train plans.
-  (def lw-attn-train-input-keys ((c ListwiseAttnCfg)) -> (list str) (append (lw-attn-fwd-input-keys c) (list "do")))
+  (def lw-attn-train-input-keys ((c ListwiseAttnCfg)) -> (list str) (cons "q" (cons "k" (cons "v" (if (eq (listwiseattncfg-mask-mode c) 'none) (list "do") (list "mask" "do"))))))
   ;; Ordered output keys for combined train plans.
   (def lw-attn-train-output-keys ((c ListwiseAttnCfg)) -> (list str) (let ((_ c)) (list "o" "lse" "dq" "dk" "dv")))
 
@@ -438,6 +439,7 @@
   (def lw-attn-train-kernels ((c ListwiseAttnCfg)) -> (list ListwiseAttnKSpec) (lw-attn-train-kernels-for "sm_80" c))
 
   ;; Build catalog kernel specs across head dimensions ds.
+  ;; @opt-hot
   (def- all-k-ds ((arch str) (dt sym) (mm sym) (ds (list i64))) -> (list ListwiseAttnKSpec)
     (if (null ds) nil
       (let ((d (car ds)))
@@ -471,7 +473,7 @@
 
   ;; Emit one CUDA-Graph-capturable KERNEL_LAUNCH op line.
   (def- klaunch ((p Lpe) (kids (map str i64)) (nm str) (grid (list i64)) (bx i64) (args (list str))) -> Lpe
-    (emit p (cat "KERNEL_LAUNCH " (str (kid-of kids nm)) " " (str (at grid 0)) " " (str (at grid 1)) " " (str (at grid 2)) " " (str bx) " 1 1 0 " (str (length args)) " " (string-join args " "))))
+    (emit p (cat "KERNEL_LAUNCH " (str (kid-of kids nm)) " " (str (car grid)) " " (str (cadr grid)) " " (str (car (cddr grid))) " " (str bx) " 1 1 0 " (str (length args)) " " (string-join args " "))))
 
   ;; Format trailing scalar arguments (b, h, lq, lk, layout, scale) for KERNEL_LAUNCH.
   (def- scalar-tail ((c ListwiseAttnCfg)) -> (list str)

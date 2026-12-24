@@ -289,7 +289,9 @@
       (run-modes repo-dir alien "m58_ocp_mxfp_cdna4_xattn_test" "tests/ml/cpu/m58_ocp_mxfp_cdna4_xattn_test.aln"
         nil (vec 'strict-tail "M58_OCP_MXFP_CDNA4_XATTN_OK" "0") (ml-modes))
       (run-modes repo-dir alien "m59_cdna4_rocm7_plan_test" "tests/ml/cpu/m59_cdna4_rocm7_plan_test.aln"
-        nil (vec 'strict-tail "M59_CDNA4_ROCM7_PLAN_OK" "0") (ml-modes)))))
+        nil (vec 'strict-tail "M59_CDNA4_ROCM7_PLAN_OK" "0") (ml-modes))
+      (run-modes repo-dir alien "m61_cpu_opt_hot_batch15_test" "tests/ml/cpu/m61_cpu_opt_hot_batch15_test.aln"
+        nil (vec 'strict-tail "M61_CPU_OPT_HOT_BATCH15_OK" "0") (ml-modes)))))
 
 ;; Build a pure --caps none probe source importing all 5 M1a modules.
 (def m1a-pure-probe-src () -> str
