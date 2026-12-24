@@ -324,34 +324,39 @@
   ;; Rewrites plan lines, batching independent EMBEDDING_BAG and EMBEDDING_BAG_BWD waves into multi-table launches.
   (def batch-sparse-plan-lines ((lines (list str)) (out-regs (list i64))) -> SparseBatchResult
     (batch-sparse-plan-lines-typed lines out-regs nil))
-  ;; Formats direct (mode p0 vals offs w out V D L B) tokens for EMB_BAG[_BWD]_MULTI.
-  (def- emb-direct-toks ((ts (list any)) (acc (list str))) -> (list str)
-    (if (null ts) (reverse acc)
-      (let ((e (car ts)))
-        (emb-direct-toks (cdr ts)
-          (cons (str (at e 9)) (cons (str (at e 8)) (cons (str (at e 7)) (cons (str (at e 6))
-            (cons (at e 5) (cons (at e 4) (cons (at e 3) (cons (at e 2) (cons (at e 1) (cons (car e) acc))))))))))))))
-  ;; Chunk-formats direct EMB_BAG_MULTI or EMB_BAG_BWD_MULTI plan lines (<= 192 tables/op).
+  ;; A tuple's next pair, or nil for a short or improper tail, which is how indexed lookup read it.
+  (def- tuple-rest ((e any)) -> any (let ((d (cdr e))) (if (pairp d) d nil)))
+  ;; Scan one chunk once, returning its remainder, count, and reversed direct tokens.
+  ;; @opt-hot
+  (def- emb-direct-toks ((ts (list any)) (n i64) (acc (list str))) -> (list any)
+    (if (or (null ts) (fx>= n 192)) (list ts n acc)
+      (let* ((e (car ts)) (b (str (at e 9))) (m (car e)) (e (tuple-rest e)) (p0 (car e)) (e (tuple-rest e))
+             (vs (car e)) (e (tuple-rest e)) (os (car e)) (e (tuple-rest e)) (w (car e)) (e (tuple-rest e)) (o (car e)) (e (tuple-rest e)))
+        (emb-direct-toks (cdr ts) (fx+ n 1)
+          (cons b (cons (str (at e 2)) (cons (str (at e 1)) (cons (str (car e))
+            (cons o (cons w (cons os (cons vs (cons p0 (cons m acc))))))))))))))
+  ;; Chunk-formats EMB_BAG_MULTI lines without copying tuples or recounting each chunk.
   (def- emb-direct-chunks ((verb str) (rem (list any)) (acc (list str))) -> (list str)
     (if (null rem) (reverse acc)
-      (let* ((sp (split-any-n rem 192 nil))
-             (ln (string-join (append (list verb (str (length (car sp)))) (emb-direct-toks (car sp) nil)) " ")))
-        (emb-direct-chunks verb (cdr sp) (cons ln acc)))))
+      (let* ((sp (emb-direct-toks rem 0 nil))
+             (ln (string-join (cons verb (cons (str (at sp 1)) (reverse (at sp 2)))) " ")))
+        (emb-direct-chunks verb (car sp) (cons ln acc)))))
   ;; Formats EMB_BAG_MULTI (is-bwd nil) or EMB_BAG_BWD_MULTI (is-bwd t) lines for (mode p0 vals offs w out V D L B) tuples.
   (def format-emb-multi-lines ((is-bwd bool) (tuples (list any))) -> (list str)
     (emb-direct-chunks (if is-bwd "EMB_BAG_BWD_MULTI" "EMB_BAG_MULTI") tuples nil))
-  ;; Formats (w g acc V D) tokens for one ROWWISE_ADAGRAD_MULTI line.
-  (def- rwad-ref-toks ((ts (list any)) (acc (list str))) -> (list str)
-    (if (null ts) (reverse acc)
-      (let ((e (car ts)))
-        (rwad-ref-toks (cdr ts) (cons (str (at e 4)) (cons (str (at e 3)) (cons (at e 2) (cons (at e 1) (cons (car e) acc)))))))))
-  ;; Chunk-formats ROWWISE_ADAGRAD_MULTI plan lines (<= 384 tables/op).
+  ;; Scan one chunk once, returning its remainder, count, and reversed (w g acc V D) tokens.
+  ;; @opt-hot
+  (def- rwad-ref-toks ((ts (list any)) (n i64) (acc (list str))) -> (list any)
+    (if (or (null ts) (fx>= n 384)) (list ts n acc)
+      (let* ((e (car ts)) (d (str (at e 4))) (w (car e)) (e (tuple-rest e)) (g (car e)) (e (tuple-rest e)))
+        (rwad-ref-toks (cdr ts) (fx+ n 1)
+          (cons d (cons (str (at e 1)) (cons (car e) (cons g (cons w acc)))))))))
+  ;; Chunk-formats ROWWISE_ADAGRAD_MULTI lines without copying tuples or recounting chunks.
   (def- rwad-chunks ((state-ref str) (lr-s str) (eps-s str) (wd-s str) (fl-s str) (rem (list any)) (acc (list str))) -> (list str)
     (if (null rem) (reverse acc)
-      (let* ((sp (split-any-n rem 384 nil))
-             (ln (string-join (append (list "ROWWISE_ADAGRAD_MULTI" state-ref lr-s eps-s wd-s fl-s (str (length (car sp))))
-                                      (rwad-ref-toks (car sp) nil)) " ")))
-        (rwad-chunks state-ref lr-s eps-s wd-s fl-s (cdr sp) (cons ln acc)))))
+      (let* ((sp (rwad-ref-toks rem 0 nil))
+             (ln (string-join (cons "ROWWISE_ADAGRAD_MULTI" (cons state-ref (cons lr-s (cons eps-s (cons wd-s (cons fl-s (cons (str (at sp 1)) (reverse (at sp 2))))))))) " ")))
+        (rwad-chunks state-ref lr-s eps-s wd-s fl-s (car sp) (cons ln acc)))))
   ;; Formats ROWWISE_ADAGRAD_MULTI plan line(s) for tuples ((w-ref g-ref acc-ref V D) ...).
   (def format-rwad-multi-lines ((state-ref str) (lr f64) (eps f64) (wd f64) (flags i64) (tuples (list any))) -> (list str)
     (rwad-chunks state-ref (str lr) (str eps) (str wd) (str flags) tuples nil))
@@ -374,19 +379,20 @@
         (adamw-amp-ref-toks (cdr ts) (cdr gregs)
           (cons (cat "h:" (str (at e 4))) (cons (cat "h:" (str (at e 3))) (cons (cat "h:" (str (at e 2)))
                 (cons (cat "r:" (str (car gregs))) (cons (cat "h:" (str (car e))) acc)))))))))
-  ;; Formats r:<g> tokens for GRAD_NORM_MULTI.
-  (def- gnorm-ref-toks ((gregs (list i64)) (acc (list str))) -> (list str)
-    (if (null gregs) (reverse acc) (gnorm-ref-toks (cdr gregs) (cons (cat "r:" (str (car gregs))) acc))))
+  ;; Scan one GRAD_NORM_MULTI chunk once, returning its remainder, count, and reversed tokens.
+  ;; @opt-hot
+  (def- gnorm-ref-toks ((gregs (list i64)) (n i64) (acc (list str))) -> (list any)
+    (if (or (null gregs) (fx>= n 512)) (list gregs n acc)
+      (gnorm-ref-toks (cdr gregs) (fx+ n 1) (cons (cat "r:" (str (car gregs))) acc))))
   ;; Emits chunked (<= 512) GRAD_NORM_MULTI lines (NO_FINALIZE = 2 on non-final chunks, optional trailing tail-fl, USE_SCALER = 1 when scaler-bit != 0).
   (def- train-gnorm-lines-ex ((state-h i64) (max-norm f64) (scaler-bit i64) (gregs (list i64))
                               (tail-fl i64) (acc (list str))) -> (list str)
     (if (null gregs) (reverse acc)
-      (let* ((sp (split-first-n gregs 512 nil))
-             (gfl (fxor scaler-bit (if (null (cdr sp)) tail-fl 2)))
-             (ln (string-join (append (list "GRAD_NORM_MULTI" (cat "h:" (str state-h)) (str max-norm)
-                                            (str gfl) (str (length (car sp))))
-                                      (gnorm-ref-toks (car sp) nil)) " ")))
-        (train-gnorm-lines-ex state-h max-norm scaler-bit (cdr sp) tail-fl (cons ln acc)))))
+      (let* ((sp (gnorm-ref-toks gregs 0 nil))
+             (gfl (fxor scaler-bit (if (null (car sp)) tail-fl 2)))
+             (ln (string-join (cons "GRAD_NORM_MULTI" (cons (cat "h:" (str state-h)) (cons (str max-norm)
+                    (cons (str gfl) (cons (str (at sp 1)) (reverse (at sp 2))))))) " ")))
+        (train-gnorm-lines-ex state-h max-norm scaler-bit (car sp) tail-fl (cons ln acc)))))
   ;; Emits chunked (<= 512) GRAD_NORM_MULTI lines (NO_FINALIZE = 2 on non-final chunks, USE_SCALER = 1 when scaler-bit != 0).
   (def train-gnorm-lines ((state-h i64) (max-norm f64) (scaler-bit i64) (gregs (list i64)) (acc (list str))) -> (list str)
     (train-gnorm-lines-ex state-h max-norm scaler-bit gregs 0 acc))

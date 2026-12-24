@@ -72,15 +72,15 @@
                   (cat (if req ".reqntid " ".maxntid ") (str ntid) ", 1, 1")
                   "{")))
 
-  ;; Builds comma-separated register list "{%f0,%f1,...,%f(n-1)}" starting at base index lo.
-  (def- reg-list-loop ((pfx str) (i i64) (end i64) (acc (list str))) -> str
-    (if (fx>= i end)
-      (cat "{" (string-join (reverse acc) ",") "}")
-      (reg-list-loop pfx (fx+ i 1) end (cons (cat pfx (str i)) acc))))
+  ;; Build [lo, hi) downward from the exclusive end, so an empty or wrapped range never decrements.
+  ;; @opt-hot
+  (def- reg-list-loop ((pfx str) (hi i64) (lo i64) (acc (list str))) -> str
+    (if (fx<= hi lo) (cat "{" (string-join acc ",") "}")
+      (let ((i (fx- hi 1))) (reg-list-loop pfx i lo (cons (cat pfx (str i)) acc)))))
 
   ;; Returns PTX register tuple "{pfx<lo>,...,pfx<lo+cnt-1>}" for WGMMA accumulators or operands.
   (def reg-list ((pfx str) (lo i64) (cnt i64)) -> str
-    (reg-list-loop pfx lo (fx+ lo cnt) nil))
+    (reg-list-loop pfx (fx+ lo cnt) lo nil))
 
   ;; Initializes a shared-CTA mbarrier to arrive count.
   (def mbar-init ((addr str) (cnt i64)) -> str

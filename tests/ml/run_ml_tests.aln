@@ -281,7 +281,9 @@
       (run-modes repo-dir alien "m54_cpu_opt_hot_batch10_test" "tests/ml/cpu/m54_cpu_opt_hot_batch10_test.aln"
         nil (vec 'strict-tail "M54_CPU_OPT_HOT_BATCH10_OK" "0") (ml-modes))
       (run-modes repo-dir alien "m55_cpu_opt_hot_batch11_test" "tests/ml/cpu/m55_cpu_opt_hot_batch11_test.aln"
-        nil (vec 'strict-tail "M55_CPU_OPT_HOT_BATCH11_OK" "0") (ml-modes)))))
+        nil (vec 'strict-tail "M55_CPU_OPT_HOT_BATCH11_OK" "0") (ml-modes))
+      (run-modes repo-dir alien "m56_cpu_opt_hot_batch12_test" "tests/ml/cpu/m56_cpu_opt_hot_batch12_test.aln"
+        nil (vec 'strict-tail "M56_CPU_OPT_HOT_BATCH12_OK" "0") (ml-modes)))))
 
 ;; Build a pure --caps none probe source importing all 5 M1a modules.
 (def m1a-pure-probe-src () -> str

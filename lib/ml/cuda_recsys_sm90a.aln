@@ -217,17 +217,17 @@
           (cat "  setp.ne.u64 %p_bad, " tmp ", 0;") "  @%p_bad trap;"))
 
   ;; Builds comma-separated register list %<pfx>0..%<pfx>31 for WGMMA accumulators.
+  ;; @opt-hot
   (def- acc-reg-list-loop ((pfx str) (i i64) (acc (list str))) -> str
-    (if (fx>= i 32) (string-join (reverse acc) ",")
-      (acc-reg-list-loop pfx (fx+ i 1) (cons (cat "%" pfx (str i)) acc))))
+    (if (fx< i 0) (string-join acc ",") (acc-reg-list-loop pfx (fx- i 1) (cons (cat "%" pfx (str i)) acc))))
 
   ;; Returns "{%<pfx>0,...,%<pfx>31}" for a 32-register m64n64 WGMMA accumulator bank.
-  (def- acc-reg-brace ((pfx str)) -> str (cat "{" (acc-reg-list-loop pfx 0 nil) "}"))
+  (def- acc-reg-brace ((pfx str)) -> str (cat "{" (acc-reg-list-loop pfx 31 nil) "}"))
 
   ;; Emits zero-initialization of 32 f32 accumulator registers %<pfx>0..%<pfx>31.
+  ;; @opt-hot
   (def- zero-acc-loop ((pfx str) (i i64) (acc (list str))) -> (list str)
-    (if (fx>= i 32) (reverse acc)
-      (zero-acc-loop pfx (fx+ i 1) (cons (cat "  mov.f32 %" pfx (str i) ", 0f00000000;") acc))))
+    (if (fx< i 0) acc (zero-acc-loop pfx (fx- i 1) (cons (cat "  mov.f32 %" pfx (str i) ", 0f00000000;") acc))))
 
   ;; Returns element byte size for prec (2 for bf16/f16, 1 for fp8_e4m3).
   (def- prec-elem-bytes ((prec sym)) -> i64 (if (eq prec 'fp8_e4m3) 1 2))
@@ -318,19 +318,17 @@
                 "  shl.b32 %c_base, %tig, 1;" "  add.u32 %c_base, %col_base, %c_base;"))
         nil)))
 
-  ;; Emits all 32 WGMMA accumulator epilogue stores (8 col-pairs x 2 rows x 2 cols) via elem-fn.
-  (def- emit-wgmma-epi-loop ((prec sym) (grp i64)
-                             (elem-fn (fn (str i64 i64 str) (list str)))
-                             (acc (list str))) -> (list str)
-    (if (fx>= grp 8) acc
+  ;; Prepend four store chunks per group, flattening once rather than copying every prior group.
+  ;; @opt-hot
+  (def- emit-wgmma-epi-loop ((prec sym) (grp i64) (elem-fn (fn (str i64 i64 str) (list str)))
+                             (acc (list (list str)))) -> (list str)
+    (if (fx< grp 0) (cat-lists acc nil)
       (let* ((bi (fx* grp 4)) (c0 (fx* grp 8)) (c1 (fx+ c0 1))
              (fp8 (eq prec 'fp8_e4m3))
              (sc0 (if fp8 "%f_sc0" "%f_scale")) (sc1 (if fp8 "%f_sc1" "%f_scale")))
-        (emit-wgmma-epi-loop prec (fx+ grp 1) elem-fn
-          (cat-lists (list acc
-                           (elem-fn "%e_r0" c0 bi sc0) (elem-fn "%e_r0" c1 (fx+ bi 1) sc0)
-                           (elem-fn "%e_r1" c0 (fx+ bi 2) sc1) (elem-fn "%e_r1" c1 (fx+ bi 3) sc1))
-                     nil)))))
+        (emit-wgmma-epi-loop prec (fx- grp 1) elem-fn
+          (cons (elem-fn "%e_r0" c0 bi sc0) (cons (elem-fn "%e_r0" c1 (fx+ bi 1) sc0)
+            (cons (elem-fn "%e_r1" c0 (fx+ bi 2) sc1) (cons (elem-fn "%e_r1" c1 (fx+ bi 3) sc1) acc))))))))
 
   ;; Emits scalar 64x64 fallback tile loop shared by DCN-V2, MoE Gate+Up, and MoE Down.
   (def- emit-scalar-tile ((prec sym) (pfx str) (row-lim str) (px str) (pw1 str)
@@ -476,13 +474,13 @@
                   "  shl.b32 %col_base, %col_base, 6;")
             (emit-wgmma-fast-check bk "%u_m" "DCN_SCALAR" '("  or.b64 %g_tmp, %p_x, %p_w;"))
             (list (cat "  mul.lo.u32 %stride_b, %u_k, " (str eb) ";"))
-            (emit-smem-desc "%da" 0) (emit-smem-desc "%db" 2048) (zero-acc-loop "d" 0 nil)
+            (emit-smem-desc "%da" 0) (emit-smem-desc "%db" 2048) (zero-acc-loop "d" 31 nil)
             (emit-wgmma-kloop-and-epi-coords prec "DCN" "%p_x" "%p_w" nil "d" nil)
             (if fp8
               (append (emit-dcn-row-fp8-scale "%e_r0" "%f_sx0_r0" "%f_sx_r0" "%f_sc0")
                       (emit-dcn-row-fp8-scale "%e_r1" "%f_sx0_r1" "%f_sx_r1" "%f_sc1"))
               nil)
-            (emit-wgmma-epi-loop prec 0
+            (emit-wgmma-epi-loop prec 7
               (lambda ((rr str) (co i64) (idx i64) (sc str))
                 (let ((r0-p (equal rr "%e_r0")))
                   (cons (cat "  add.u32 %e_c, %c_base, " (str co) ";")
@@ -677,12 +675,12 @@
                       "  or.b64 %g_tmp, %p_x_e, %p_w1_e;")))
             (list (cat "  mul.lo.u32 %stride_b, %u_k, " (str eb) ";"))
             (emit-smem-desc "%da" 0) (emit-smem-desc "%db1" 2048) (if swi (emit-smem-desc "%db2" 4096) nil)
-            (zero-acc-loop acc1 0 nil) (if swi (zero-acc-loop "u" 0 nil) nil)
+            (zero-acc-loop acc1 31 nil) (if swi (zero-acc-loop "u" 31 nil) nil)
             (emit-wgmma-kloop-and-epi-coords prec "MOE" "%p_x_e" "%p_w1_e" (if swi "%p_w2_e" nil) acc1 acc2)
             (if fp8
               (append (emit-moe-row-fp8-scale "%e_r0" "%f_sc0") (emit-moe-row-fp8-scale "%e_r1" "%f_sc1"))
               nil)
-            (emit-wgmma-epi-loop prec 0 epi-elem nil)
+            (emit-wgmma-epi-loop prec 7 epi-elem nil)
             (list "  bra MOE_DONE;")
             (emit-scalar-tile prec "MOE" "%u_cnt" "%p_x_e" "%p_w1_e"
               (if gu '("  mov.f32 %f_g, 0f00000000;" "  mov.f32 %f_u, 0f00000000;") '("  mov.f32 %f_acc, 0f00000000;"))
