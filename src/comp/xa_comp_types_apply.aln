@@ -1110,14 +1110,19 @@
        (xa-cat4 " expected " (xa-gtyp-fmt-eval (car fps) (car dyn) nil) ", got " (xa-gtyp-fmt-eval (car args) (car dyn) nil))))
     (t (xa-gtyp-chk-bot-sinks callee (cdr args) (cdr fps) state dyn))))
 
+;; Record operations start with d/g/h/l/m/p, or an internal builtin alias. Avoid normalizing
+;; every unrelated call just to discover that it cannot access a record.
+(def- xa-gtyp-rec-initial-p (c)
+  (case c ((95 100 103 104 108 109 112) t) (else nil)))
+
 ;; O(1) argument-skipping return-type lookup during non-generic return inference (`isinf = t`, `wlim = nil`,
 ;; non-strict, tail-position or UV-free): when a callee's return type cannot depend on its arguments, skip evaluating
 ;; them (`xa-gtyp-chk-defuns-idx` still type-checks every argument with `isinf = nil`).
 ;; Returns `(cons t (ret . dyn))` or nil.
 (def xa-gtyp-inf-fast-call (hn args env state dyn)
   (let ((hlen (len hn)))
-    (if (or (fx= hlen 0) (fx= (at hn 0) 95) (xa-avl-get hn (car env)) (xa-gtyp-std-poly-p hn)
-            (not (null (xa-gtrec-op-name (xa-bi-name hn)))) (xa-nt-cast-head-p hn))
+    (if (or (fx= hlen 0) (fx= (at hn 0) 95) (xa-sb-has-p hn (car env)) (xa-gtyp-std-poly-p hn)
+            (and (xa-gtyp-rec-initial-p (at hn 0)) (not (null (xa-gtrec-op-name hn)))))
       nil
       (let* ((ghit (xa-gtyp-raw-signature hn state))
              (midx (vec-ref state 11))
@@ -1140,7 +1145,7 @@
                (cons t (xa-gtyp-apcv-grhit-ret hn grhit (if fnent nil (xa-sb-get-val hn (vec-ref state 2)))
                          (vec-ref state 0) (vec-ref state 3) t nil dyn)))))
           (t
-           (let* ((bn (xa-bi-name hn))
+           (let* ((bn hn)
                   (argc (xa-list-len args))
                   (bi (case (at bn 0)
                         (98 (if (and (fx= argc 2) (equal bn "byte")) "i64" nil))
@@ -1185,9 +1190,9 @@
                 (xa-gtyp-builtin-head-p hn env state) (xa-gtyp-fn-arity-pos-p (car arg_vals) dyn)))
        (xa-gtyp-apply-call-val-sys hn args_orig arg_vals state dyn))
       (t
-       (let ((ebh (xa-avl-get hn (car env))))
-         (if ebh
-           (let ((ir (xa-gtyp-env-lookup-inst (cdr ebh) dyn)))
+       (let ((locals (car env)))
+         (if (xa-sb-has-p hn locals)
+           (let ((ir (xa-gtyp-env-lookup-inst (get locals hn) dyn)))
              (xa-gtyp-call-fn-type hn (car ir) arg_vals args_orig env state (cdr ir)))
            (let* ((argc (len arg_vals)) (curfn (vec-ref state 0)) (funs (vec-ref state 1))
                   (ft2 (vec-ref state 2)) (st0 (vec-ref state 3)) (isinf (vec-ref state 6))
@@ -1195,7 +1200,7 @@
                   (ustd (if is-sp (and (not (null (vec-ref state 13))) (not (null (xa-sb-get-val (cat " ?user_std:" hn) st0)))) nil))
                   (is-ufn (if is-sp nil (or (not (null ghit)) (xa-sb-has-p hn funs)))))
              (cond
-               ((xa-gtrec-op-site-p hn argc args_orig arg_vals (if is-sp ustd is-ufn) (car dyn))
+               ((and (not is-ufn) (xa-gtyp-rec-initial-p hc0) (xa-gtrec-op-site-p hn argc args_orig arg_vals ustd (car dyn)))
                 (let ((_sl (xa-gtyp-chk-strict-lam-args args_orig nil state dyn)))
                   (xa-gtyp-rec-upd-keep-neg hn arg_vals (xa-gtrec-op hn args_orig arg_vals state dyn) state)))
                ((and is-sp (not ustd) (xa-gtyp-rawsig-untyped-p ghit))
@@ -1358,18 +1363,31 @@
             (xa-gtyp-apcv-gen-ret hn rawps rawret fhit fneff tmap1 iptypes0 iptypes arg_vals
               grhit curfn st0 isinf grtbl state dyn2)))))))
 
+;; A dyn term is compound or a long nominal string. Short scalar tags and unknowns cannot
+;; contain one; keep the full opacity walk for substitutions, unions and nominal types.
+(def- xa-gtyp-opaque-candidate-p (xs)
+  (if (null xs) nil
+    (let ((v (car xs)))
+      (if (or (pairp v) (and (stringp v) (fx> (len v) 12))) t (xa-gtyp-opaque-candidate-p (cdr xs))))))
+
 ;; `apply-call-val` builtin arm: fast monomorphic bi-switch on `(at hn 0)`, then slow-path for `error`, `vec`, `at`,
 ;; `put`, `vec-make`, packed vectors, higher-order (`map`/`filter`/...), and `eval-bi-poly`-dispatched ops.
 (def- xa-gtyp-apcv-bi (hn args_orig arg_vals env state dyn argc)
   (let* ((hn (xa-bi-name hn))
-         (_dop (xa-trdyn-bi-opaque hn arg_vals state dyn))
+         (c0 (if (fx> (len hn) 0) (at hn 0) 0))
+         (opaque (or (fx> argc 2) (xa-gtyp-opaque-candidate-p arg_vals)))
+         (_dop (if opaque (xa-trdyn-bi-opaque hn arg_vals state dyn) t))
          (_nte (xa-nt-gchk-call hn argc arg_vals state dyn))
-         (is-ntc (xa-nt-cast-head-p hn))
-         (fast-bi (if is-ntc 'slow (xa-gtyp-apcv-fast-bi hn argc arg_vals state)))
-         (c0 (if (fx> (len hn) 0) (at hn 0) 0)))
+         (is-ntc (and (fx= c0 95) (xa-nt-cast-head-p hn)))
+         (fast-bi (if is-ntc 'slow (xa-gtyp-apcv-fast-bi hn argc arg_vals state opaque))))
     (cond
       (is-ntc (cons (xa-nt-gcast-term args_orig state) dyn))
       ((not (eq fast-bi 'slow)) (cons fast-bi dyn))
+      ((or (and (fx= c0 99) (or (and (fx= argc 2) (equal hn "cons"))
+                                (and (fx= argc 1) (xa-str-in hn "car" "cdr" "cadr" "cddr"))))
+           (and (fx= c0 108) (equal hn "list")))
+       (let ((_sl (xa-gtyp-chk-strict-lam-args args_orig nil state dyn)))
+         (xa-gtyp-eval-bi-poly hn argc args_orig arg_vals state dyn)))
       ((and (fx= c0 95) (equal hn "__xa_raw_f64_ref")) (cons "f64" dyn))
       ((and (fx= c0 95) (equal hn "__xa_raw_i64_ref")) (cons "i64" dyn))
       ((and (fx= c0 95) (xa-set-has hn " __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p ")) (cons "bool" dyn))
@@ -1403,7 +1421,7 @@
       (t (xa-gtyp-apcv-bi-slow hn args_orig arg_vals env state dyn argc)))))
 
 ;; Fast monomorphic typing lookup for hot builtins keyed by `(at hn 0)`; returns the result base type or `'slow`.
-(def- xa-gtyp-apcv-fast-bi (hn argc arg_vals state)
+(def- xa-gtyp-apcv-fast-bi (hn argc arg_vals state opaque)
   (if (and (null (vec-ref state 10)) (fx> (len hn) 0))
     (case (at hn 0)
       ((42 43 45 47)
@@ -1445,7 +1463,8 @@
          (let ((t0 (car arg_vals)) (t1 (cadr arg_vals)))
            (if (and (or (null t0) (equal t0 "map")) (or (null t1) (equal t1 "str") (equal t1 "i64") (equal t1 "sym"))) "map" 'slow))
          'slow))
-      (101 (if (and (fx= argc 2) (or (equal hn "eq") (equal hn "equal"))) (xa-trdyn-eq-chk arg_vals state "bool") 'slow))
+      (101 (if (and (fx= argc 2) (or (equal hn "eq") (equal hn "equal")))
+             (if opaque (xa-trdyn-eq-chk arg_vals state "bool") "bool") 'slow))
       (102
        (cond
          ((and (fx= argc 1) (equal hn "f64p")) "bool")
@@ -1901,11 +1920,10 @@
        (t '(ok . "int"))))
     ((stringp e) '(ok . "str"))
     ((symbolp e)
-     (let* ((nm (str e)) (bh (xa-avl-get nm lex)))
+     (let* ((nm (str e)) (typ (xa-sb-get-val nm lex)))
        (cond
-         ((not (null bh))
-          (let ((typ (cdr bh)))
-            (cond ((xa-gtyp-tag-p typ "poly") nil) ((null typ) '(ok)) (t (cons 'ok typ)))))
+         (typ (if (xa-gtyp-tag-p typ "poly") nil (cons 'ok typ)))
+         ((xa-sb-has-p nm lex) '(ok))
          ((eq e t) '(ok . "bool"))
          (t nil))))
     ((null (pairp e)) (cons 'ok nil))

@@ -89,9 +89,7 @@
   (let ((ent (xa-air-v-val-entry nm valtbl)))
     (if (null ent) nil
       (let ((fs (nth 2 ent)))
-        (or (xa-air-v-has-fact-p fs "fix")
-            (xa-air-v-has-fact-p fs "bool")
-            (xa-air-v-has-fact-p fs "nil"))))))
+        (and fs (or (xa-air-v-has-fact-p fs "fix") (xa-air-v-has-fact-p fs "bool") (xa-air-v-has-fact-p fs "nil")))))))
 
 ;; Return true when runtime helper `rtn` always returns a boxed non-pointer immediate `val` (fixnum, bool, or nil).
 (def- xa-be-x64-rt-imm-ret-p (rtn)
@@ -129,8 +127,8 @@
            ((m1 !map) (if (and (pairp ds) (null (cdr ds))
                                (let ((ty (xa-air-v-param-type (car ds))))
                                  (if (stringp ty) (equal ty "val") (equal (str ty) "val")))
-                               (not (has nm-m (xa-air-v-dst-name (car ds))))
-                               (xa-be-x64-inst-imm-val-p ins))
+                               (xa-be-x64-inst-imm-val-p ins)
+                               (not (has nm-m (xa-air-v-dst-name (car ds)))))
                         (put nm-m (xa-air-v-dst-name (car ds)) t) nm-m)))
       (xa-be-x64-imm-seed-insts insts (fx+ i 1) n m1))))
 
@@ -151,17 +149,13 @@
        (let ((k (xa-air-v-op-arg1 op))) (and (numberp k) (not (f64p k)) (xa-be-x64-fixnum-fits k))))
       (t nil))))
 
-;; Record incoming edge operands of `bref` against `"val"` params not yet in `nm-m`, updating `!map` `sb-m` (`t`=ok, `'bad`=non-imm).
+;; Collect actual incoming arguments once per unproven val parameter. Reuse this index in all four rounds.
 (def- xa-be-x64-imm-edge-ps (ps ops nm-m (sb-m !map)) -> !map
   (if (or (null ps) (null ops)) sb-m
     (let* ((p (car ps)) (pnm (xa-air-v-param-name p)) (ty (xa-air-v-param-type p)))
       (if (or (not (if (stringp ty) (equal ty "val") (equal (str ty) "val"))) (has nm-m pnm))
         (xa-be-x64-imm-edge-ps (cdr ps) (cdr ops) nm-m sb-m)
-        (let ((cur (get sb-m pnm)))
-          (xa-be-x64-imm-edge-ps (cdr ps) (cdr ops) nm-m
-            (cond ((eq cur 'bad) sb-m)
-                  ((xa-be-x64-imm-op-p (car ops) nm-m) (if (null cur) (put sb-m pnm t) sb-m))
-                  (t (put sb-m pnm 'bad)))))))))
+        (xa-be-x64-imm-edge-ps (cdr ps) (cdr ops) nm-m (put sb-m pnm (cons (car ops) (get sb-m pnm))))))))
 
 ;; Scan terminator args `targs` for non-empty-arg block references and update `!map` `sb-m`.
 (def- xa-be-x64-imm-targs (targs blks blkidx nm-m (sb-m !map)) -> !map
@@ -185,22 +179,26 @@
       (xa-be-x64-imm-scan-edges blks (fx+ b 1) nb blkidx nm-m
         (if (null tm) sb-m (xa-be-x64-imm-targs (xa-air-term-args tm) blks blkidx nm-m sb-m))))))
 
-;; Promote `val` block params in `ps` whose `sb-m` entry is strictly `t` (seen >=1, zero non-imm edges) into `nm-m`.
-(def- xa-be-x64-imm-prom-ps (ps sb-m nm-m chg)
-  (if (null ps) (cons nm-m chg)
+;; Test against the previous round only: an incoming phi may not consume a proof from the same round.
+(def- xa-be-x64-imm-all-p (args prev) -> bool
+  (cond ((null args) t) ((xa-be-x64-imm-op-p (car args) prev) (xa-be-x64-imm-all-p (cdr args) prev)) (t nil)))
+
+;; Promote only val parameters with at least one incoming argument and no unproven ones.
+(def- xa-be-x64-imm-prom-ps (ps sb-m prev nm-m)
+  (if (null ps) nm-m
     (let* ((p (car ps)) (pnm (xa-air-v-param-name p)) (ty (xa-air-v-param-type p))
-           (add (and (if (stringp ty) (equal ty "val") (equal (str ty) "val"))
-                     (not (has nm-m pnm)) (eq (get sb-m pnm) t))))
-      (xa-be-x64-imm-prom-ps (cdr ps) sb-m (if add (put nm-m pnm t) nm-m) (or chg add)))))
+           (args (get sb-m pnm))
+           (add (and args (not (has nm-m pnm)) (if (stringp ty) (equal ty "val") (equal (str ty) "val"))
+                     (xa-be-x64-imm-all-p args prev))))
+      (xa-be-x64-imm-prom-ps (cdr ps) sb-m prev (if add (put nm-m pnm t) nm-m)))))
 
 ;; Promote eligible non-entry non-handler block params across `blks[b..nb)`.
-(def- xa-be-x64-imm-prom-blks (blks (b i64) (nb i64) sb-m nm-m chg)
-  (if (fx>= b nb) (cons nm-m chg)
-    (let* ((blk (xa-air-v-blk-at blks b))
-           (r (if (or (fx= b 0) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
-                (cons nm-m chg)
-                (xa-be-x64-imm-prom-ps (xa-air-blk-params blk) sb-m nm-m chg))))
-      (xa-be-x64-imm-prom-blks blks (fx+ b 1) nb sb-m (car r) (cdr r)))))
+(def- xa-be-x64-imm-prom-blks (blks (b i64) (nb i64) sb-m prev nm-m)
+  (if (fx>= b nb) nm-m
+    (let* ((blk (xa-air-v-blk-at blks b)) (ps (xa-air-blk-params blk)))
+      (xa-be-x64-imm-prom-blks blks (fx+ b 1) nb sb-m prev
+        (if (or (null ps) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")) nm-m
+          (xa-be-x64-imm-prom-ps ps sb-m prev nm-m))))))
 
 ;; True when any non-entry non-handler block in `blks[b..nb)` has at least one block parameter.
 (def- xa-be-x64-imm-has-phi-p ((blks vec) (b i64) (nb i64)) -> bool
@@ -212,11 +210,10 @@
     (t (xa-be-x64-imm-has-phi-p blks (fx+ b 1) nb))))
 
 ;; Bounded fixpoint propagating non-pointer immediate `val` proofs into merge block parameters.
-(def- xa-be-x64-imm-prop-loop (blks (nb i64) blkidx nm-m (fuel i64))
-  (if (fx<= fuel 0) nm-m
-    (let* ((sb (xa-be-x64-imm-scan-edges blks 0 nb blkidx nm-m (map)))
-           (pr (xa-be-x64-imm-prom-blks blks 1 nb sb nm-m nil)))
-      (if (cdr pr) (xa-be-x64-imm-prop-loop blks nb blkidx (car pr) (fx- fuel 1)) (car pr)))))
+(def- xa-be-x64-imm-prop-loop (blks (nb i64) sb nm-m (fuel i64))
+  (if (or (fx<= fuel 0) (fx= (map-len sb) 0)) nm-m
+    (let ((pr (xa-be-x64-imm-prom-blks blks 1 nb sb nm-m nm-m)))
+      (if (fx= (map-len pr) (map-len nm-m)) pr (xa-be-x64-imm-prop-loop blks nb sb pr (fx- fuel 1))))))
 
 ;; Seed `name -> t` from `valtbl` facts across `ks` into `!map` `nm-m`.
 (def- xa-be-x64-imm-seed-vt (ks valtbl (nm-m !map)) -> !map
@@ -230,7 +227,8 @@
          (blks (xa-air-fn-blocks air-fn)) (nb (xa-air-v-nblks blks))
          ((m0 !map) (xa-be-x64-imm-seed-vt valord valtbl (map)))
          (m1 (xa-be-x64-imm-seed-blks blks 0 nb m0))
-         (m2 (if (xa-be-x64-imm-has-phi-p blks 1 nb) (xa-be-x64-imm-prop-loop blks nb (xa-air-fn-blkidx air-fn) m1 4) m1)))
+         (m2 (if (xa-be-x64-imm-has-phi-p blks 1 nb)
+               (xa-be-x64-imm-prop-loop blks nb (xa-be-x64-imm-scan-edges blks 0 nb (xa-air-fn-blkidx air-fn) m1 (map)) m1 4) m1)))
     (if (fx= (map-len m2) 0) (map)
       (let ((bad (map-fold (lambda (bad-v nm v0)
                              (let ((vid (if (pairp v0) (car v0) v0)))
@@ -486,7 +484,7 @@
       (cons (map) nil)
       (let* ((ivinfo (xa-air-ra-res-ivinfo ra-res))
              (blk-spans (if (null ivinfo) nil (xa-air-ra-ivinfo-blk-spans ivinfo))))
-        (if (null blk-spans) (cons (map) nil)
+        (if (or (null blk-spans) (and (null (xa-air-ra-ivinfo-safepoints ivinfo)) (null (xa-air-ra-ivinfo-csps ivinfo)))) (cons (map) nil)
           (let* ((blks (xa-air-fn-blocks air-fn)) (nb (xa-air-v-nblks blks))
                  (bjoin-m (if (fx> (vec-len ctx) 9) (at ctx 9) nil))
                  (lhs (xa-be-x64-scrub-lh-scan blks 0 nb blk-spans bjoin-m

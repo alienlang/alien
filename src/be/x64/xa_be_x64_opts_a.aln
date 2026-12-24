@@ -818,19 +818,19 @@
 
 ;; Scan up to 3 independent straight-line ops past `ins` (producing `r`) for a terminal `(1 dst r)` with `r` dead,
 ;; retargeting `ins` in place without reordering loads/stores. Returns `(list nlive new-out new-lives)` or nil.
-(def- xa-be-x64-lv-retarget-scan (ins r xs ls touched steps mid-rev lbl-to-bid live-in-m call-arity-m ret-mask)
+(def- xa-be-x64-lv-retarget-scan (ins r xs ls touched steps start lbl-to-bid live-in-m call-arity-m ret-mask)
   (if (null xs)
     nil
     (let* ((x (car xs)) (lx (car ls)))
       (cond
-        ((and (pairp mid-rev) (fx= (car x) 1) (fx= (nth 2 x) r)
+        ((and (not (eq xs start)) (fx= (car x) 1) (fx= (nth 2 x) r)
               (let ((dst (nth 1 x)))
                 (and (not (fx= dst r)) (not (fx= dst 4)) (not (fx= dst 5)) (fx= (fxand lx (fxshl 1 r)) 0)
                      (fx= (fxand touched (fxor (fxshl 1 r) (fxshl 1 dst))) 0))))
          (let ((rw (xa-be-x64-lv-retarget-prod ins r (nth 1 x) nil)))
            (if (null rw)
              nil
-             (let ((all-rev (if (eq rw 'drop) mid-rev (xa-append-fast mid-rev (list rw)))))
+             (let ((all-rev (xa-be-x64-br-flush start xs (if (eq rw 'drop) nil (list rw)))))
                (xa-be-x64-lv-prepend-rewritten all-rev lx (cdr xs) (cdr ls) lbl-to-bid live-in-m call-arity-m ret-mask)))))
         ((fx<= steps 0) nil)
         (t
@@ -838,7 +838,7 @@
            (if (or (fx< mw 0) (not (fx= (fxand mw (fxshl 1 r)) 0)))
              nil
              (xa-be-x64-lv-retarget-scan ins r (cdr xs) (cdr ls) (fxor touched mw) (fx- steps 1)
-               (cons x mid-rev) lbl-to-bid live-in-m call-arity-m ret-mask))))))))
+               start lbl-to-bid live-in-m call-arity-m ret-mask))))))))
 
 ;; Try Rule 5d/7 (1-op add/sub->lea commute past `o0`, or in-place producer retarget across 1..3 independent ops),
 ;; returning `(list nlive new-out new-lives)` or nil.
@@ -860,16 +860,11 @@
                (l-mid (xa-be-x64-lv-step nins l1 lbl-to-bid live-in-m call-arity-m ret-mask))
                (nlive (xa-be-x64-lv-step o0 l-mid lbl-to-bid live-in-m call-arity-m ret-mask)))
           (list nlive (cons o0 (cons nins (cdr (cdr out)))) (cons l-mid (cons l1 (cdr (cdr out-lives))))))
-        (let ((has-mv (or (fx= o1-op 1)
-                          (let ((t2 (cdr (cdr out))))
-                            (and (pairp t2)
-                                 (or (fx= (car (car t2)) 1) (and (pairp (cdr t2)) (fx= (car (cadr t2)) 1))))))))
-          (if (not has-mv)
+        ;; The caller already found a move in the next three positions. Materialize the gap only on a hit.
+        (let ((pr (xa-be-x64-lv-prod-dst ins)))
+          (if (or (fx< pr 0) (fx= pr 4) (fx= pr 5) (xa-be-x64-lv-stk-i32-p ins rem))
             nil
-            (let ((pr (xa-be-x64-lv-prod-dst ins)))
-              (if (or (fx< pr 0) (fx= pr 4) (fx= pr 5) (xa-be-x64-lv-stk-i32-p ins rem))
-                nil
-                (xa-be-x64-lv-retarget-scan ins pr out out-lives 0 3 nil lbl-to-bid live-in-m call-arity-m ret-mask)))))))))
+            (xa-be-x64-lv-retarget-scan ins pr out out-lives 0 3 out lbl-to-bid live-in-m call-arity-m ret-mask)))))))
 
 ;; Return the 16-bit GPR read/write mask for a straight-line instruction with no implicit GPRs, or -1 otherwise.
 (def xa-be-x64-lv-straight-rw-mask (ins)
@@ -1114,9 +1109,11 @@
                  (list rem (xa-be-x64-lv-step f l0 lbl-to-bid live-in-m call-arity-m ret-mask) (cons f (cdr out)) (cons l0 (cdr out-lives))))))
             (1 (xa-be-x64-lv-rw-mov ins rem o0 o0-op l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask))
             (else nil))))
-    (if (not (null hit))
-      hit
-      (xa-be-x64-lv-rw-extra ins op rem o0 o0-op l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask local-slot-m))))
+    (cond
+      (hit hit)
+      ((case op ((1 3 4 27 34 38 40 42 120 135 145 163 245 246 247 261) t) (else nil))
+       (xa-be-x64-lv-rw-extra ins op rem o0 o0-op l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask local-slot-m))
+      (t nil))))
 
 ;; Rewrite one basic block backwards using exact 17-bit liveness (`out-lives` parallels `out`, holding the exact
 ;; live-after mask of each instruction in `out`): dead-def deletion, zero-idiom `xor32`, dead-dst `and->test`,
@@ -1156,6 +1153,11 @@
                   (else ins0)))
            (op (car ins)))
       (cond
+        ;; Control transfers, comparisons without a fold, and nonlocal stores cannot be retargeted or deleted.
+        ((or (case op ((5 6 7 8 9 13 17 21 22 51 59 60 71 142 150 191 267) t) (else nil))
+             (and (fx= op 3) (or (null local-slot-m) (not (fx= (cadr ins) 5)) (not (has local-slot-m (nth 2 ins))))))
+         (xa-be-x64-lv-rewrite-blk rem (xa-be-x64-lv-step ins live lbl-to-bid live-in-m call-arity-m ret-mask)
+           (cons ins out) (cons live out-lives) lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-r local-slot-m))
         ;; Rule 1: Drop dead pure GPR definition (including dead stores to block-local raw scratch slots whose reload
         ;; was eliminated, and in-place movs{b,w,l}q before an equal/narrower store whose value dies).
         ((or (and (xa-be-x64-lv-dead-def-p ins live) (not (xa-be-x64-lv-stk-i32-p ins rem)))
@@ -1191,7 +1193,11 @@
                     (res (xa-be-x64-lv-prepend-rewritten all-rev l-ld tail-o tail-l lbl-to-bid live-in-m call-arity-m ret-mask)))
                (xa-be-x64-lv-rewrite-blk rem (nth 0 res) (nth 1 res) (nth 2 res) lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-r local-slot-m))
              (let ((op-hit (case op
-                             ((1 3 4 10 11 12 14 15 16 23 27 28 34 38 40 42 120 135 140 145 148 163 245 246 247 261)
+                             ;; Neither move substitution nor the mask and RMW folds accept these followers.
+                             (1 (case o0-op
+                                  ((1 4 5 6 7 8 9 15 16 19 21 51 59 60 150 163) nil)
+                                  (else (xa-be-x64-lv-rw-op ins op rem live o0 o0-op l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask local-slot-m))))
+                             ((3 4 10 11 12 14 15 16 23 27 28 34 38 40 42 120 135 140 145 148 163 245 246 247 261)
                               (xa-be-x64-lv-rw-op ins op rem live o0 o0-op l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask local-slot-m))
                              (else nil))))
                (if (not (null op-hit))

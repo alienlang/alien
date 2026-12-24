@@ -2106,10 +2106,8 @@
                 (else nil)))
          (xa-stream-cmpmi-consumer-k-p (cdr xs) kind (fx- fuel 1) rk no-lf lbl-m))
         (t nil)))))
-
 ;; True when `v` is an integer in `[lo, hi]` (excluding f64).
 (def- xa-stream-i-in-p (v lo hi) (and (numberp v) (not (f64p v)) (>= v lo) (<= v hi)))
-
 ;; True when load instruction `ins` has valid register and i32 displacement operands (and SIB index != rsp).
 (def- xa-stream-ld-valid-p (ins)
   (let ((op (car ins)) (r (nth 1 ins)) (b (nth 2 ins)))
@@ -2122,7 +2120,6 @@
               (and (numberp ix) (fx>= ix 0) (fx<= ix 15) (not (fx= ix 4))
                    (xa-stream-i-in-p (xa-idx-disp ins) -2147483648 2147483647))))
            (else nil)))))
-
 ;; Return the integer immediate `imm` if `ins` + next non-`xdbg_*` `(10 r imm)` or `(28 r r)` has a valid
 ;; `cmp [mem], imm` fusion shape (including SIB and `movsxd` signed comparisons), else `nil`.
 (def xa-stream-cmpmi-imm (ins rest rk no-lf lbl-m)
@@ -2147,13 +2144,11 @@
               imm)
              (t nil))))
         (t nil)))))
-
 ;; Return the read-register bitmask of base+disp or SIB load `ins`.
 (def xa-stream-ld-rd-mask (ins)
   (case (car ins)
     ((42 44 120 247) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))
     (else (fxshl 1 (nth 2 ins)))))
-
 ;; Return integer `imm` when `ins` + next `(10 r imm)`/`(28 r r)` fuses safely under `cmpmi-env`, else `nil`.
 (def xa-stream-cmp-mi-ext-ok (ins rest cmpmi-env)
   (if (null cmpmi-env)
@@ -2173,7 +2168,6 @@
                lbl-m (at cmpmi-env 1) (at cmpmi-env 2) rk (at cmpmi-env 5) 32)
              imm)
             (t nil)))))))
-
 ;; Encode SIB ModR/M + SIB + disp0/8/32 tail for fixed opcode extension `reg-ext` (e.g. 7 for cmp, 0 for mov-mi).
 (def- xa-stream-enc-sib-tail (reg-ext base idx sc disp acc)
   (let* ((bl (xa-reg-lo base)) (il (xa-reg-lo idx)) (sib (fxor (fxshl sc 6) (fxor (fxshl il 3) bl))))
@@ -2181,7 +2175,6 @@
       ((and (fx= disp 0) (not (fx= bl 5))) (cons (xa-pk2 (xa-modrm 0 reg-ext 4) sib) acc))
       ((xa-i8-fits disp) (cons (xa-pk3 (xa-modrm 1 reg-ext 4) sib disp) acc))
       (t (cons (xa-pk-u32 (xa-chk-i32 disp "sib-tail32")) (cons (xa-pk2 (xa-modrm 2 reg-ext 4) sib) acc))))))
-
 ;; Byte size of fused `cmp [mem], imm` for any supported base+disp or SIB load `ins`.
 (def xa-stream-cmp-mi-ext-size (ins imm)
   (let ((op (car ins)))
@@ -2193,7 +2186,6 @@
               (has-rex (or (fx= op 44) (fx>= base 8) (fx>= idx 8)))
               (s8 (xa-i8-fits imm)))
          (fx+ (fx+ (if has-rex 2 1) (xa-idx-disp-tail-len base disp)) (if s8 1 4)))))))
-
 ;; Emit fused `cmp [mem], imm` for any supported base+disp or SIB load `ins`.
 (def xa-stream-enc-cmp-mi-ext (ins imm acc)
   (let ((op (car ins)))
@@ -2212,7 +2204,6 @@
           (->> (if (or (fx= w 1) (not (fx= rex 64))) (cons (xa-pk2 rex opc) acc) (cons (xa-pk1 opc) acc))
             (xa-stream-enc-sib-tail 7 base idx sc disp)
             (cons (if s8 (xa-pk1 (fxand imm 255)) (xa-pk-u32 imm)))))))))
-
 ;; Return the store instruction `nx` when `(4 r imm)` + `(136|43|248|3|45|188 ... r)` has a valid `movl/movq $imm32, [mem]` shape.
 (def xa-stream-movmi32-shape (ins rest)
   (let ((r (nth 1 ins)) (imm (nth 2 ins)))
@@ -2233,11 +2224,9 @@
                       (xa-stream-i-in-p (xa-idx-disp nx) -2147483648 2147483647))
                nx nil)))
           (t nil))))))
-
 ;; Return the read-register bitmask of base+disp or SIB store `nx` (`136`, `3`, `43`, `248`, `45`, `188`).
 (def xa-stream-st32-rd-mask (nx)
   (if (or (fx= (car nx) 136) (fx= (car nx) 3)) (fxshl 1 (nth 1 nx)) (fxor (fxshl 1 (nth 1 nx)) (fxshl 1 (nth 2 nx)))))
-
 ;; Return store instruction `nx` when `(4 r imm)` + `nx` fuses safely into `movl/movq $imm32, [mem]` in user mode.
 (def xa-stream-movmi32-ok (ins rest r11-env cmpmi-env)
   (if (null cmpmi-env)
@@ -2252,7 +2241,6 @@
            (at cmpmi-env 0) (at cmpmi-env 1) (at cmpmi-env 2) (at cmpmi-env 4) (at cmpmi-env 5) 32)
          nx)
         (t nil)))))
-
 ;; Byte size of fused `movl/movq $imm32, [mem]` (`C7 /0`) for store instruction `nx` (`136`, `3`, `43`, `248`, `45`, `188`).
 (def xa-stream-movmi32-size (nx)
   (let ((nop (car nx)) (b (nth 1 nx)))
@@ -2262,7 +2250,6 @@
       (t
        (let ((ix (nth 2 nx)) (disp (xa-idx-disp nx)) (is64 (or (fx= nop 45) (fx= nop 188))))
          (fx+ (fx+ (if (or is64 (fx>= b 8) (fx>= ix 8)) 2 1) (xa-idx-disp-tail-len b disp)) 4))))))
-
 ;; Emit fused `movl/movq $imm32, [mem]` (`C7 /0`) for store instruction `nx` (`136`, `3`, `43`, `248`, `45`, `188`).
 (def xa-stream-enc-movmi32 (nx imm acc)
   (let ((nop (car nx)) (b (nth 1 nx)))
@@ -2280,7 +2267,6 @@
               (rex (xa-rex (if is64 1 0) 0 (xa-reg-hi ix) (xa-reg-hi b)))
               (a0 (if (or is64 (not (fx= rex 64))) (cons (xa-pk2 rex 199) acc) (cons (xa-pk1 199) acc))))
          (cons (xa-pk-u32 imm) (xa-stream-enc-sib-tail 0 b ix sc disp a0)))))))
-
 ;; Return `(cons i1 tail-after-i2)` when zero-ext 32b `ins` + zero-ext 32b `i1` (`t != d`) + `(25 d t)` + eq consumer.
 (def xa-stream-or32m-shape (ins rest rk no-lf lbl-m)
   (let ((op (car ins)))
@@ -2297,7 +2283,6 @@
                      (xa-stream-cmpmi-consumer-k-p (cdr r2) 3 4 rk no-lf lbl-m))
               (cons i1 (cdr r2))
               nil)))))))
-
 ;; Return `(cons i1 tail-after-i2)` when `or32m` fuses safely (`t1` dead after `i2`, `no-lf` true) under `cmpmi-env`.
 (def xa-stream-or32m-ok (ins rest cmpmi-env)
   (if (or (null cmpmi-env) (not (at cmpmi-env 3)))
@@ -2311,14 +2296,12 @@
            lbl-m (at cmpmi-env 1) (at cmpmi-env 2) rk (at cmpmi-env 5) 32)
          sh)
         (t nil)))))
-
 ;; Byte size of fused 32-bit `orl [mem2], d32` (`0x0B /r`) for load instruction `i1` (`135`, `42`, `247`).
 (def xa-stream-or32m-size (d i1)
   (let ((op1 (car i1)) (b (nth 2 i1)))
     (if (fx= op1 135)
       (fx+ (if (or (fx>= d 8) (fx>= b 8)) 2 1) (xa-mem-tail-len b (nth 3 i1)))
       (fx+ (if (or (fx>= d 8) (fx>= b 8) (fx>= (nth 3 i1) 8)) 2 1) (xa-idx-disp-tail-len b (xa-idx-disp i1))))))
-
 ;; Emit fused 32-bit `orl [mem2], d32` (`0x0B /r`) for load instruction `i1` (`135`, `42`, `247`).
 (def xa-stream-enc-or32m (d i1 acc)
   (let ((op1 (car i1)) (b (nth 2 i1)))
@@ -2327,7 +2310,6 @@
              (a0 (if (not (fx= rex 64)) (cons (xa-pk2 rex 11) acc) (cons (xa-pk1 11) acc))))
         (xa-enc-mem-tail-raw (xa-reg-lo d) (xa-reg-lo b) (nth 3 i1) a0))
       (xa-enc-idxop-disp-raw 0 11 d b (nth 3 i1) (if (fx= op1 42) 2 0) (xa-idx-disp i1) acc))))
-
 ;; Compositional `(cons pk next-xs)` for one non-label, non-terminator MIR op in exact streaming CFG liveness.
 (def- xa-stream-cfg-step (ins rest lbl-m rk)
   (let ((op (car ins)))
@@ -2351,7 +2333,66 @@
             (cons (fxshl 1 (fx+ 16 (nth 1 ins))) (cdr (xa-stream-skip-xdbg rest)))
             (cons (fxshl 1 (fx+ 16 (nth 1 ins))) rest)))
       (else (cons (xa-stream-reg-rw-pk ins lbl-m rk) rest)))))
-
+;; Read mask of a branch to the non-local target `tgt`: nothing for a zero-argument trap, all but `r11` for an ABI callee.
+(def- xa-stream-ext-rd-mask (tgt lbl-m)
+  (cond ((xa-stream-zero-arg-trap-p tgt) 0) ((xa-stream-ext-kills-r11-p tgt lbl-m) 63487) (t 65535)))
+;; Resume `xa-stream-lbl-dead-walk` at the next unvisited pending label; true when none is left (dead on every path).
+(def- xa-stream-lbl-dead-next (wl rbit lbl-m rk ret-rd (seen !map))
+  (cond
+    ((null wl) t)
+    ((has seen (car wl)) (xa-stream-lbl-dead-next (cdr wl) rbit lbl-m rk ret-rd seen))
+    (t (xa-stream-lbl-dead-walk (get lbl-m (car wl)) rbit lbl-m rk ret-rd (cdr wl) (put seen (car wl) t)))))
+;; On-demand twin of `xa-stream-cfg-dead-map` for one register: true when `rbit` is overwritten before any read on every
+;; path from the stream tail `xs` (`lbl-m` maps labels to tails, `wl` holds pending labels). Entry label never a target.
+(def xa-stream-lbl-dead-walk (xs rbit lbl-m rk ret-rd wl (seen !map))
+  (if (null xs)
+    nil
+    (let* ((ins (car xs)) (rest (cdr xs)) (op (car ins)))
+      (case op
+        (0 (cond
+             ((xa-stream-xdbg-ins-p ins) (xa-stream-lbl-dead-walk rest rbit lbl-m rk ret-rd wl seen))
+             ((has seen (nth 1 ins)) (xa-stream-lbl-dead-next wl rbit lbl-m rk ret-rd seen))
+             (t (xa-stream-lbl-dead-walk rest rbit lbl-m rk ret-rd wl (put seen (nth 1 ins) t)))))
+        ((5 6 7 8)
+         (let* ((tgt (if (fx>= op 7) (nth 1 ins) (nth 2 ins))) (loc-p (has lbl-m tgt)) (wl1 (if loc-p (cons tgt wl) wl)))
+           (cond
+             ((and (not loc-p) (not (fx= (fxand (xa-stream-ext-rd-mask tgt lbl-m) rbit) 0))) nil)
+             ((fx>= op 7) (xa-stream-lbl-dead-next wl1 rbit lbl-m rk ret-rd seen))
+             (t (xa-stream-lbl-dead-walk rest rbit lbl-m rk ret-rd wl1 seen)))))
+        (21 (if (fx= (fxand ret-rd rbit) 0) (xa-stream-lbl-dead-next wl rbit lbl-m rk ret-rd seen) nil))
+        (60 nil)
+        (else
+         (let* ((st (xa-stream-cfg-step ins rest lbl-m rk)) (pk (car st)))
+           (cond
+             ((not (fx= (fxand pk rbit) 0)) nil)
+             ((not (fx= (fxand (fxshr pk 16) rbit) 0)) (xa-stream-lbl-dead-next wl rbit lbl-m rk ret-rd seen))
+             (t (xa-stream-lbl-dead-walk (cdr st) rbit lbl-m rk ret-rd wl seen)))))))))
+;; Slim twin of the `no-lbl-flags` result of `xa-stream-cmpmi-scan`: true when no label or branch out of `xs` can reach a
+;; flags read before a flags write (`f-kl`: flags already written since the last label), stopping at the first violation.
+(def xa-stream-no-lf-p (xs lbl-m rk f-kl)
+  (if (null xs)
+    f-kl
+    (let* ((ins (car xs)) (rest (cdr xs)) (op (car ins)))
+      (case op
+        (0 (xa-stream-no-lf-p rest lbl-m rk (if (xa-stream-xdbg-ins-p ins) f-kl nil)))
+        ((1 2 3 4 14 16 18 19 20 38 39 42 44 70 120 135 136 245 247 261) (xa-stream-no-lf-p rest lbl-m rk f-kl))
+        ((10 11 12 13 22 28) (xa-stream-no-lf-p rest lbl-m rk t))
+        (15 (xa-stream-no-lf-p
+              (if (and (pairp rest) (let ((o1 (car (car rest)))) (or (fx= o1 11) (fx= o1 0))) (xa-stream-lea-tag-p 'user rk ins rest))
+                (cdr (xa-stream-skip-xdbg rest)) rest)
+              lbl-m rk f-kl))
+        (21 (if (or f-kl rk) (xa-stream-no-lf-p rest lbl-m rk t) nil))
+        (60 (if f-kl (xa-stream-no-lf-p rest lbl-m rk t) nil))
+        ((5 6 7 8)
+         (let* ((j-p (fx>= op 7)) (tgt (if j-p (nth 1 ins) (nth 2 ins))))
+           (if (and (or f-kl j-p)
+                    (or (and j-p f-kl) (has lbl-m tgt) (and rk (xa-stream-abi-callee-p tgt) (not (equal tgt rk)))))
+             (xa-stream-no-lf-p rest lbl-m rk (or j-p f-kl))
+             nil)))
+        (else
+         (let ((fe (fxshr (xa-stream-reg-rw-pk ins lbl-m rk) 32)))
+           (cond ((fx= fe 0) (xa-stream-no-lf-p rest lbl-m rk f-kl)) ((fx= fe 1) (xa-stream-no-lf-p rest lbl-m rk t))
+                 (f-kl (xa-stream-no-lf-p rest lbl-m rk nil)) (t nil))))))))
 ;; Split `xs` into compositional basic blocks `(list bid lbls use def t-kind t-tgt)` and inline `!map` `l2b` (capped at 2048 blocks).
 (def- xa-stream-cfg-build (xs lbl-m rk ret-rd bid cur-lbls use def has-op blks (l2b !map))
   (cond
@@ -2384,7 +2425,7 @@
             (if (has lbl-m tgt)
               (xa-stream-cfg-build rest lbl-m rk ret-rd (fx+ bid 1) nil 0 0 nil
                 (cons (list bid cur-lbls use def 1 tgt) blks) l2b)
-              (let* ((rd (cond ((xa-stream-zero-arg-trap-p tgt) 0) ((xa-stream-ext-kills-r11-p tgt lbl-m) 63487) (t 65535)))
+              (let* ((rd (xa-stream-ext-rd-mask tgt lbl-m))
                      (u1 (fxor use (fxand rd (fxxor def 65535)))))
                 (xa-stream-cfg-build rest lbl-m rk ret-rd (fx+ bid 1) nil 0 0 nil
                   (cons (list bid cur-lbls u1 def 3 nil) blks) l2b)))))
@@ -2393,7 +2434,7 @@
             (if (has lbl-m tgt)
               (xa-stream-cfg-build rest lbl-m rk ret-rd (fx+ bid 1) nil 0 0 nil
                 (cons (list bid cur-lbls use def 2 tgt) blks) l2b)
-              (let* ((rd (cond ((xa-stream-zero-arg-trap-p tgt) 0) ((xa-stream-ext-kills-r11-p tgt lbl-m) 63487) (t 65535)))
+              (let* ((rd (xa-stream-ext-rd-mask tgt lbl-m))
                      (u1 (fxor use (fxand rd (fxxor def 65535)))))
                 (xa-stream-cfg-build rest lbl-m rk ret-rd bid cur-lbls u1 def t blks l2b)))))
          (9
@@ -2422,11 +2463,9 @@
                  (rd (fxand pk 65535)) (wr (fxand (fxshr pk 16) 65535))
                  (u1 (fxor use (fxand rd (fxxor def 65535)))))
             (xa-stream-cfg-build rest lbl-m rk ret-rd bid cur-lbls u1 (fxor def wr) t blks l2b))))))))
-
 ;; Index block labels into `!map` `m` (`lbl -> val`).
 (def- xa-stream-cfg-l2b-put (lbls bid (m !map)) -> !map
   (if (null lbls) m (xa-stream-cfg-l2b-put (cdr lbls) bid (put m (car lbls) bid))))
-
 ;; CFG entry `#(id use def succ1 succ2)` of stream block `b` for the `!map` twin in `src/obj/xa_obj_macho.aln` (the same
 ;; fields the dense `xa-stream-cfg-fill` computes inline; `succ2 = -2` marks a return edge into block 0).
 (def xa-stream-cfg-blk-entry (b (nb i64) l2b)
@@ -2455,7 +2494,6 @@
       (xa-stream-cfg-fill (cdr blks) nb l2b
         (i64-vec-set vu id u1) (i64-vec-set vd id d0)
         (i64-vec-set vs1 id s1) (i64-vec-set vs2 id s2) (i64-vec-set vin id u1)))))
-
 ;; Bounded reverse-order backward liveness fixed point over `nb` blocks, mutating `vin` in-place (O(nb * iters)).
 (def- xa-stream-cfg-sweep (i nb vu vd vs1 vs2 (vin !i64-vec) iters ch)
   (cond
@@ -2476,15 +2514,14 @@
        (if (fx= nin old)
          (xa-stream-cfg-sweep (fx- i 1) nb vu vd vs1 vs2 vin iters ch)
          (xa-stream-cfg-sweep (fx- i 1) nb vu vd vs1 vs2 (i64-vec-set vin i nin) iters t))))))
-
 ;; Materialize `lbl -> dead-mask` `!map` from converged `v-in` for all labels in `blks`.
 (def- xa-stream-cfg-dead-put (lbls dm (m !map)) -> !map
   (if (or (null lbls) (fx= dm 0)) m (xa-stream-cfg-dead-put (cdr lbls) dm (put m (car lbls) dm))))
+;; Populate `lbl -> dead-mask` entries across all blocks from converged `vin`.
 (def- xa-stream-cfg-dead-fill (blks vin (m !map)) -> !map
   (if (null blks) m
     (let* ((b (car blks)) (dm (fxand (fxxor (i64-vec-ref vin (nth 0 b)) 65535) 65535)))
       (xa-stream-cfg-dead-fill (cdr blks) vin (xa-stream-cfg-dead-put (nth 1 b) dm m)))))
-
 ;; Compute exact compositional per-label dead-GPR bitmask map via bounded 16-bit backward CFG liveness
 ;; (falls back cleanly to 1-block `fallback-km` when `nb > 2048` or non-convergent within 32 sweeps).
 (def xa-stream-cfg-dead-map (xs lbl-m rk ret-rd fallback-km)
@@ -2517,7 +2554,6 @@
     (169 88) (170 89) (198 92) (319 94) (200 93) (202 95)
     (118 600) (119 601) (413 604) (414 606) (417 605) (418 607)
     (else -1)))
-
 ;; True when load op `ldop` (`95`/`97`/`81`/`114`) has exact matching width/type to fold as `[mem]` into binary `bop`.
 (def- xa-avx-ld-compat-p (ldop bop)
   (case ldop
@@ -2526,14 +2562,12 @@
     (95 (case bop ((86 87 88 89 184 185) t) (else nil)))
     (114 (case bop ((118 119 413 414 417 418) t) (else nil)))
     (else nil)))
-
 ;; True when MIR opcode `op` is a promoted legacy SSE2 op handled by the AVX-128 VEX promoter.
 (def- xa-avx-promo-sse-p (op)
   (case op
     ((81 83 85 86 87 88 89 90 91 94 95 96 97 98 99 100 101 102 114 115 116 117 118 119
       151 152 153 154 168 169 170 184 185 192 193 194 195 198 199 200 201 202 203 208 209 319 320 413 414 415 416 417 418) t)
     (else nil)))
-
 ;; True when MIR opcode `op` is already VEX/AVX2/EVEX-encoded (no legacy SSE transition hazard).
 (def- xa-avx-already-vex-p (op)
   (case op
@@ -2543,7 +2577,6 @@
       289 290 321 322 323 324 325 358 359 360 366 367 368 369 370 387
       393 394 395 398 399 400 401 402 403 404 406 407 408 409 419 420) t)
     (else nil)))
-
 ;; True when MIR opcode `op` is a pure non-XMM GPR/control/padding/debug op safe inside an AVX-128 block.
 (def- xa-avx-non-xmm-op-p (op)
   (case op
@@ -2552,7 +2585,6 @@
       140 141 142 143 144 145 148 150 163 183 187 188 189 190 191 207 245 246 247 248 261 263 266 267
       279 280 281 282 283 284 285 286 287 288 388 389 390 391) t)
     (else nil)))
-
 ;; Packed XMM `(rd | (wr << 16))` bitmask for any promoted SSE2 or VEX op (fail-closed `65535` on unknown).
 (def- xa-avx-xmm-rw (ins)
   (let ((op (car ins)))
@@ -2583,7 +2615,6 @@
          (fxor (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))) (fxshl 1 (fx+ 16 (nth 1 ins))))
          (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (fx+ 16 (nth 1 ins))))))
       (t 65535))))
-
 ;; Detect `mov rt_has_avx2_fma(%rip), r; test/cmp0 r; jcc "e"|"ne" tgt` at `ins` + `rest`: returns `(1 . tgt)` for
 ;; `"e"` (fallthrough is AVX-true), `(2 . tgt)` for `"ne"` (taken `tgt` is AVX-true), or `nil`.
 (def- xa-avx-guard-edge (ins rest)
@@ -2601,7 +2632,6 @@
             ((equal (nth 1 i2) "e") (cons 1 (nth 2 i2)))
             ((equal (nth 1 i2) "ne") (cons 2 (nth 2 i2)))
             (t nil)))))))
-
 ;; Split `insts` into basic blocks for AVX-128 dominance and XMM liveness (capped at 512 blocks).
 ;; Block tuple: `#(bid lbls xuse xdef tk tt safe-p avx-edge has-vzu has-sse has-br-body)`.
 (def- xa-avx-cfg-build (xs lbl-m bid lbls xu xd safe ae vzu hsse has-op blks)
@@ -2671,13 +2701,12 @@
                   (wr (fxand (fxshr pk 16) 65535))
                   (u1 (fxor xu (fxand rd (fxxor xd 65535)))))
              (xa-avx-cfg-build rest lbl-m bid lbls u1 (fxor xd wr) s1 ae1 vzu1 (or hsse promo) t blks))))))))
-
 ;; BFS reachability over `(vs1 vs2)` mutating `vis` in-place (O(V+E)), skipping edges where `skip-ae` matches `vae[u]`.
 (def- xa-avx-reach-s2 (wl vs1 vs2 vae skip-ae (s2 i64) (vis !i64-vec))
   (if (and (fx>= s2 0) (fx= (i64-vec-ref vis s2) 0))
     (xa-avx-reach-bfs (cons s2 wl) vs1 vs2 vae skip-ae (i64-vec-set vis s2 1))
     (xa-avx-reach-bfs wl vs1 vs2 vae skip-ae vis)))
-
+;; Breadth-first traversal over CFG successors recording visited blocks in `vis`.
 (def- xa-avx-reach-bfs (wl vs1 vs2 vae skip-ae (vis !i64-vec))
   (if (null wl)
     vis
@@ -2687,7 +2716,6 @@
       (if (and (fx>= s1 0) (fx= (i64-vec-ref vis s1) 0))
         (xa-avx-reach-s2 (cons s1 rest) vs1 vs2 vae skip-ae s2 (i64-vec-set vis s1 1))
         (xa-avx-reach-s2 rest vs1 vs2 vae skip-ae s2 vis)))))
-
 ;; Collect worklist of all AVX-TRUE edge targets `(s1 when ae=1, s2 when ae=2)` without mutating vectors.
 (def- xa-avx-seed-wl (i nb vs1 vs2 vae wl)
   (if (fx>= i nb)
@@ -2695,11 +2723,9 @@
     (let* ((ae (i64-vec-ref vae i))
            (t1 (cond ((fx= ae 1) (i64-vec-ref vs1 i)) ((fx= ae 2) (i64-vec-ref vs2 i)) (t -1))))
       (xa-avx-seed-wl (fx+ i 1) nb vs1 vs2 vae (if (fx>= t1 0) (cons t1 wl) wl)))))
-
 ;; Mark every seed id in `wl` as visited in `!i64-vec` `vis` in-place (O(|wl|)).
 (def- xa-avx-mark-wl (wl (vis !i64-vec)) -> !i64-vec
   (if (null wl) vis (xa-avx-mark-wl (cdr wl) (i64-vec-set vis (car wl) 1))))
-
 ;; Run AVX-128 dominance, validation, XMM backward liveness, and promotion map construction over filled CFG arrays.
 (def- xa-avx-run-dom (blks nb vu vd vs1 vs2 vae vsafe vvzu vhsse vlbl vret)
   (let* ((no-avx (xa-avx-reach-bfs (list 0) vs1 vs2 vae 1 (xa-avx-mark-wl (list 0) (i64-vec-make nb 0))))
@@ -2714,7 +2740,6 @@
         (if (null xvin)
           nil
           (xa-avx-build-maps blks no-avx from-avx vs1 vs2 vret xvin (nth 2 vr) (map) (map) (map)))))))
-
 ;; Populate `!i64-vec` tables in-place from `xa-avx-cfg-build` blocks (O(nb) zero-copy) and run dominance analysis.
 (def- xa-avx-cfg-fill (blks all-blks nb l2b (vu !i64-vec) (vd !i64-vec) (vs1 !i64-vec) (vs2 !i64-vec)
                        (vae !i64-vec) (vsafe !i64-vec) (vvzu !i64-vec) (vhsse !i64-vec) (vlbl !i64-vec) (vret !i64-vec))
@@ -2735,7 +2760,6 @@
         (i64-vec-set vsafe id (if (at b 6) 1 0)) (i64-vec-set vvzu id (if (at b 8) 1 0))
         (i64-vec-set vhsse id (if (at b 9) 1 0)) (i64-vec-set vlbl id (if (pairp (at b 1)) 1 0))
         (i64-vec-set vret id (if (at b 10) 1 0))))))
-
 ;; Validate all candidate `avx-dom` blocks (`no-avx[i]==0 && from-avx[i]==1`): returns `(list ok has-sse all-exits-vzu)`.
 (def- xa-avx-validate-dom (i nb no-avx from-avx vs1 vs2 vsafe vvzu vhsse vlbl vret hsse ex-vzu)
   (if (fx>= i nb)
@@ -2754,7 +2778,6 @@
             (xa-avx-validate-dom (fx+ i 1) nb no-avx from-avx vs1 vs2 vsafe vvzu vhsse vlbl vret
               (or hsse need-lbl)
               (and ex-vzu (or (not exits) (fx= (i64-vec-ref vvzu i) 1))))))))))
-
 ;; Build AVX-128 promotion maps `(avx-lbl-m xlive-m vzu-elide-m)` from validated CFG blocks.
 (def- xa-avx-build-maps (blks no-avx from-avx vs1 vs2 vret xvin ex-vzu (am !map) (xm !map) (vm !map))
   (if (null blks)
@@ -2771,18 +2794,15 @@
                ((xm1 !map) (if (pairp lbls) (xa-stream-cfg-l2b-put lbls (i64-vec-ref xvin id) xm) xm))
                ((vm1 !map) (if (and (pairp lbls) hsse interior) (xa-stream-cfg-l2b-put lbls t vm) vm)))
           (xa-avx-build-maps (cdr blks) no-avx from-avx vs1 vs2 vret xvin ex-vzu am1 xm1 vm1))))))
-
 ;; Initialize XMM backward liveness `!i64-vec` `vin` in-place (`65535` outside `avx-dom`, `vu[i]` inside `avx-dom`).
 (def- xa-avx-xvin-init (i nb no-avx from-avx vu (vin !i64-vec)) -> !i64-vec
   (if (fx>= i nb) vin
     (let ((in-d (and (fx= (i64-vec-ref no-avx i) 0) (fx= (i64-vec-ref from-avx i) 1))))
       (xa-avx-xvin-init (fx+ i 1) nb no-avx from-avx vu (i64-vec-set vin i (if in-d (i64-vec-ref vu i) 65535))))))
-
 ;; Index labels of `xa-avx-cfg-build` vector blocks into `lbl -> bid` `!map`.
 (def- xa-avx-l2b (blks (m !map)) -> !map
   (if (null blks) m
     (let ((b (car blks))) (xa-avx-l2b (cdr blks) (xa-stream-cfg-l2b-put (at b 1) (at b 0) m)))))
-
 ;; Build `#(avx-lbl-m xlive-m vzu-elide-m)` for a `'user`/`'user1` function containing `rt_has_avx2_fma`, or `nil`.
 (def xa-stream-build-avx-env (insts lbl-m)
   (let ((built (xa-avx-cfg-build insts lbl-m 0 nil 0 0 t 0 nil nil nil nil)))
@@ -2793,7 +2813,6 @@
           (i64-vec-make nb 0) (i64-vec-make nb 0) (i64-vec-make nb -1) (i64-vec-make nb -1)
           (i64-vec-make nb 0) (i64-vec-make nb 0) (i64-vec-make nb 0) (i64-vec-make nb 0)
           (i64-vec-make nb 0) (i64-vec-make nb 0))))))
-
 ;; Bounded check that XMM reg bit `xbit` is dead at the start of `xs` inside an `avx-dom` block.
 (def- xa-avx-xmm-dead-p (xs xbit xlive-m fuel)
   (if (or (null xs) (fx<= fuel 0))
@@ -2814,7 +2833,6 @@
              ((not (fx= (fxand rd xbit) 0)) nil)
              ((not (fx= (fxand wr xbit) 0)) t)
              (t (xa-avx-xmm-dead-p rest xbit xlive-m (fx- fuel 1))))))))))
-
 ;; Exact byte size of 128-bit VEX (`0F` map, W=0, L=0) reg-reg op: 4 B (`C5`) when `rm < 8`, else 5 B (`C4`).
 (def- xa-vex128-rr-size (rm) (if (fx< rm 8) 4 5))
 ;; Emit 128-bit VEX (`0F` map, W=0, L=0) reg-reg op `opc` with `pp`, `dst`, `vvvv`, `rm`.
@@ -2832,7 +2850,6 @@
                (cons (xa-pk3 197 (fxor (fxshl (fx- 1 (xa-reg-hi reg)) 7) b2) opc) acc)
                (cons (xa-pk4 196 (xa-vex-b1 (xa-reg-hi reg) 1 1) b2 opc) acc))))
     (xa-enc-mem-tail-raw (xa-reg-lo reg) (xa-reg-lo base) disp a0)))
-
 ;; Match one AVX-128 VEX step at `ins` + `rest` inside an `avx-dom` block.
 ;; Returns: `nil` (not promoted/not handled), `0` (elide 1 ins, e.g. interior vzeroupper),
 ;; `#(1 skip pp opc dst vvvv rm)` (reg-reg VEX), or `#(2 skip pp opc reg vvvv base disp)` (mem VEX),
@@ -2913,28 +2930,24 @@
       ((fx= op 116) (vec 1 1 2 90 (nth 1 ins) (nth 1 ins) (nth 2 ins)))
       ((fx= op 117) (vec 1 1 3 90 (nth 1 ins) (nth 1 ins) (nth 2 ins)))
       (t nil))))
-
 ;; Byte size of one matched AVX-128 step `m`.
 (def- xa-avx-step-size (m)
   (cond
     ((numberp m) 0)
     ((fx= (at m 0) 1) (xa-vex128-rr-size (at m 6)))
     (t (xa-vex128-mem-size (at m 6) (at m 7)))))
-
 ;; Emit bytes of one matched AVX-128 step `m` onto reverse chunk accumulator `acc`.
 (def- xa-avx-step-enc (m acc)
   (cond
     ((numberp m) acc)
     ((fx= (at m 0) 1) (xa-enc-vex128-rr (at m 2) (at m 3) (at m 4) (at m 5) (at m 6) acc))
     (t (xa-enc-vex128-mem (at m 2) (at m 3) (at m 4) (at m 5) (at m 6) (at m 7) acc))))
-
 ;; Advance `rest` past `skip` (`1`, `2`, or `3`) instructions (skipping intervening `xdbg_*` labels) in pass-2.
 (def- xa-avx-skip-p2 (rest skip)
   (cond
     ((fx<= skip 1) rest)
     ((fx= skip 2) (cdr (xa-stream-skip-xdbg rest)))
     (t (cdr (xa-stream-skip-xdbg (cdr (xa-stream-skip-xdbg rest)))))))
-
 ;; Advance `rest` past `skip` instructions in pass-1, recording any intervening `xdbg_*` labels at `pos`.
 (def- xa-avx-skip-p1 (rest skip pos origin evts meta)
   (cond
@@ -2946,7 +2959,6 @@
      (let* ((f1 (xa-stream-p1-xdbg-only rest pos origin evts meta))
             (f2 (xa-stream-p1-xdbg-only (cdr (nth 0 f1)) pos (nth 1 f1) (nth 2 f1) (nth 3 f1))))
        (list (cdr (nth 0 f2)) (nth 1 f2) (nth 2 f2) (nth 3 f2))))))
-
 ;; Pass-1 straight-line AVX-128 block loop: handles `xdbg_*`, promoted SSE2 VEX fusions, interior `vzeroupper`,
 ;; and non-branch ops inside an `avx-dom` block; returns `(list rem pos origin evts meta)` on any label/branch/align.
 (def xa-stream-p1-avx-blk (xs pos origin evts meta avx-env vzu-elide)
@@ -2966,7 +2978,6 @@
                     (sk (if (numberp m) 1 (at m 1)))
                     (f1 (xa-avx-skip-p1 rest sk pos origin evts meta)))
                (xa-stream-p1-avx-blk (nth 0 f1) (fx+ pos sz) (nth 1 f1) (nth 2 f1) (nth 3 f1) avx-env vzu-elide)))))))))
-
 ;; Pass-2 straight-line AVX-128 block loop: mirrors `xa-stream-p1-avx-blk` byte-for-byte, returning `(list rem va acc)`.
 (def xa-stream-p2-avx-blk (xs va gtbl ltbl acc avx-env vzu-elide)
   (if (null xs)

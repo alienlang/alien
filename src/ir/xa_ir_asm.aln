@@ -2392,12 +2392,12 @@
         (if (and (pairp r2) (pairp (car r2)) (or (fx= (car (car r2)) 5) (fx= (car (car r2)) 6))
                  (or (equal (nth 1 (car r2)) "e") (equal (nth 1 (car r2)) "ne")))
           (cons reg k) nil)))))
-;; Collect all non-`xdbg_*` branch-target labels `(0 lbl)` defined in `xs` into hash map `m`.
+;; Collect all non-`xdbg_*` branch-target labels `(0 lbl)` defined in `xs` into hash map `m` (`lbl -> stream tail`).
 (def- xa-stream-def-lbls (xs (m !map)) -> map
   (if (null xs) m
     (let ((ins (car xs)))
       (xa-stream-def-lbls (cdr xs)
-        (if (and (fx= (car ins) 0) (not (xa-stream-xdbg-ins-p ins))) (put m (nth 1 ins) t) m)))))
+        (if (and (fx= (car ins) 0) (not (xa-stream-xdbg-ins-p ins))) (put m (nth 1 ins) (cdr xs)) m)))))
 ;; True when external target `tgt` is a SysV/Alien callee whose entry never reads `r11` and clobbers `r11`.
 (def xa-stream-ext-kills-r11-p (tgt lbl-m)
   (and (not (has lbl-m tgt)) (not (xa-be-x64-pa-rt-p tgt)) (xa-stream-abi-callee-p tgt)))
@@ -2804,7 +2804,53 @@
          (xa-stream-cmpmi-step-pk rest (xa-stream-reg-rw-pk ins lbl-m rk)
            lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf))))))
 
+;; Single O(I) scan deciding on-demand vs CFG stream liveness: returns `0` when the function exceeds 4096 instructions,
+;; reaches 2048 closed CFG blocks (`xa-stream-cfg-build` caps `bid < 2048`), exceeds 30 backward branches (when
+;; `|lbl-m| > 30`, guaranteeing the 32-sweep CFG solver always converges for exact byte parity), or exceeds the walk
+;; budget (`q * n > 32768` or `q * min(br + 1, 32) * n > 1048576`), else `1` (has call) or `2`. `q` counts only actual
+;; `cmp-mi`/`movmi32`/`or32m`/`gs-cmp` fold candidates.
+(def- xa-stream-ondemand-mode (xs (n i64) (q i64) (br i64) (nb i64) (bk i64) ho hl hc track-bk (seen !map)) -> i64
+  (cond
+    ((or (fx> n 4096) (fx>= nb 2048) (fx> bk 30)) 0)
+    ((null xs)
+     (cond
+       ((or (fx> (fx* q n) 32768)
+            (fx> (fx* q (fx* (if (fx< br 32) (fx+ br 1) 32) n)) 1048576))
+        0)
+       (hc 1)
+       (t 2)))
+    (t
+     (let* ((ins (car xs)) (rest (cdr xs)) (op (car ins)))
+       (case op
+         (0 (if (xa-stream-xdbg-ins-p ins)
+              (xa-stream-ondemand-mode rest (fx+ n 1) q br nb bk ho hl hc track-bk seen)
+              (xa-stream-ondemand-mode rest (fx+ n 1) q br (if ho (fx+ nb 1) nb) bk nil t hc track-bk
+                (if track-bk (put seen (nth 1 ins) t) seen))))
+         ((2 38 135 245 261 42 44 120 247)
+          (let ((o1 (if (pairp rest) (car (car rest)) -1)))
+            (xa-stream-ondemand-mode rest (fx+ n 1)
+              (if (or (fx= o1 10) (fx= o1 28) (fx= o1 135) (fx= o1 42) (fx= o1 247)
+                      (and (fx= o1 0) (xa-stream-xdbg-ins-p (car rest))))
+                (fx+ q 1) q)
+              br nb bk t t hc track-bk seen)))
+         (4 (let ((o1 (if (pairp rest) (car (car rest)) -1)))
+              (xa-stream-ondemand-mode rest (fx+ n 1)
+                (if (or (fx= o1 136) (fx= o1 43) (fx= o1 248) (fx= o1 3) (fx= o1 45) (fx= o1 188)
+                        (and (fx= o1 0) (xa-stream-xdbg-ins-p (car rest))))
+                  (fx+ q 1) q)
+                br nb bk t t hc track-bk seen)))
+         (70 (xa-stream-ondemand-mode rest (fx+ n 1) (if (fx= (nth 2 ins) 504) q (fx+ q 1)) br nb bk t t hc track-bk seen))
+         ((5 6 7 8)
+          (let ((bk1 (if (and track-bk (has seen (if (fx>= op 7) (nth 1 ins) (nth 2 ins)))) (fx+ bk 1) bk)))
+            (xa-stream-ondemand-mode rest (fx+ n 1) q (fx+ br 1) (fx+ nb 1) bk1 nil nil hc track-bk seen)))
+         ((21 60) (xa-stream-ondemand-mode rest (fx+ n 1) q br (fx+ nb 1) bk nil nil hc track-bk seen))
+         (9 (xa-stream-ondemand-mode rest (fx+ n 1) q br nb bk t t t track-bk seen))
+         (else (xa-stream-ondemand-mode rest (fx+ n 1) q br nb bk t t hc track-bk seen)))))))
+
 ;; Build complete streaming fusion env `#(mode r11-env rk cmpmi-env)` in one fused precheck pass + one shared `lbl-m`.
+;; Dead-GPR label facts are answered on demand (`lbl-m` tails) unless the entry label is a target or the function exceeds
+;; the label/instruction/walk-budget bounds (`xa-stream-ondemand-mode`), where one linear fixpoint bounds total cost. The
+;; `dead-all` mask is kept for call-free functions, where one scan yields it with flags; a call makes it nearly empty (0).
 ;; Conservatively treats all multi-value GPR return lanes (`rax`, `rcx`, `rdx`, `r8`) and callee-saved regs (`61759`) as live at `ret`.
 (def xa-stream-build-fenv (mode insts)
   (if (null mode)
@@ -2825,18 +2871,24 @@
                    nil
                    (let* ((ret-rd (cond ((null rk) 65535) ((or (eq mode 'user1) (eq mode 'user1-obj)) 61497) (t 61759)))
                           (scan-xs (if (and (not (null elbl)) (not (at pre 3))) (cdr insts) insts))
-                          (sc (xa-stream-cmpmi-scan scan-xs lbl-m rk ret-rd 0 65535 'skip 0 0 (map) t t))
+                          (odm (if (and (not (at pre 3)) (fx<= (map-len lbl-m) 256))
+                                 (xa-stream-ondemand-mode scan-xs 0 0 0 0 0 nil nil nil (fx> (map-len lbl-m) 30) (map)) 0)))
+                     (if (fx> odm 0)
+                       (let ((sc (if (fx= odm 1) nil (xa-stream-cmpmi-scan scan-xs lbl-m rk ret-rd 0 65535 'skip 0 0 (map) t t))))
+                         (vec lbl-m (if (null sc) 0 (at sc 0)) lbl-m (if (null sc) (xa-stream-no-lf-p scan-xs lbl-m rk t) (at sc 2)) rk ret-rd))
+                       (let* ((sc (xa-stream-cmpmi-scan scan-xs lbl-m rk ret-rd 0 65535 'skip 0 0 (map) t t))
                           (km0 (xa-stream-cfg-dead-map scan-xs lbl-m rk ret-rd nil))
                           (km (if (not (null km0)) km0 (at (xa-stream-cmpmi-scan scan-xs lbl-m rk ret-rd 0 65535 nil 0 0 (map) t t) 1))))
-                     (vec lbl-m (at sc 0) km (at sc 2) rk ret-rd))))
+                         (vec lbl-m (at sc 0) km (at sc 2) rk ret-rd))))))
                (avx-env (if (and avx-c rk) (xa-stream-build-avx-env insts lbl-m) nil)))
           (vec mode r11-env rk cmpmi-env avx-env))))))
-
-;; True when reg bit `rbit` is proven dead on entry to local label `lbl` (via global `dead-all` or per-label `lbl-kill-m`).
-(def- xa-stream-cmpmi-lbl-dead-p (lbl rbit dead-all lbl-kill-m)
+;; True when reg bit `rbit` is proven dead on entry to local label `lbl`: via global `dead-all`, the per-label mask in
+;; `lbl-kill-m`, or (when `lbl-kill-m` maps labels to stream tails) an on-demand path walk.
+(def- xa-stream-cmpmi-lbl-dead-p (lbl rbit dead-all lbl-kill-m rk ret-rd)
   (or (not (fx= (fxand dead-all rbit) 0))
-      (let ((m (get lbl-kill-m lbl))) (and (numberp m) (not (fx= (fxand m rbit) 0))))))
-
+      (let ((m (get lbl-kill-m lbl)))
+        (if (numberp m) (not (fx= (fxand m rbit) 0))
+          (and (pairp m) (xa-stream-lbl-dead-walk m rbit lbl-kill-m rk ret-rd nil (put (map) lbl t)))))))
 ;; Bounded compositional proof that reg bit `rbit` (`r != 11`) is dead at the start of `xs` (skipping `xdbg_*`).
 (def xa-stream-reg-dead-after-p (xs rbit lbl-m dead-all lbl-kill-m rk ret-rd fuel)
   (if (or (null xs) (fx<= fuel 0))
@@ -2847,7 +2899,7 @@
       (case op
         (0 (if (xa-stream-xdbg-ins-p ins)
              (xa-stream-reg-dead-after-p rest rbit lbl-m dead-all lbl-kill-m rk ret-rd fuel)
-             (xa-stream-cmpmi-lbl-dead-p (nth 1 ins) rbit dead-all lbl-kill-m)))
+             (xa-stream-cmpmi-lbl-dead-p (nth 1 ins) rbit dead-all lbl-kill-m rk ret-rd)))
         (70
           (let ((gr (xa-stream-gs-cmp-shape ins rest)))
             (cond
@@ -2884,7 +2936,7 @@
         (9
           (let ((tgt (nth 1 ins)))
             (if (and rk (equal tgt rk) (xa-stream-abi-callee-p tgt))
-              (if (and (fx= (fxand 61496 rbit) 0) (xa-stream-cmpmi-lbl-dead-p rk rbit dead-all lbl-kill-m))
+              (if (and (fx= (fxand 61496 rbit) 0) (xa-stream-cmpmi-lbl-dead-p rk rbit dead-all lbl-kill-m rk ret-rd))
                 (if (not (fx= (fxand 1 rbit) 0)) t
                   (xa-stream-reg-dead-after-p rest rbit lbl-m dead-all lbl-kill-m rk ret-rd (fx- fuel 1)))
                 nil)
@@ -2895,11 +2947,11 @@
                   (t (xa-stream-reg-dead-after-p rest rbit lbl-m dead-all lbl-kill-m rk ret-rd (fx- fuel 1))))))))
         (21 (and (not (null rk)) (fx= (fxand ret-rd rbit) 0)))
         (60 nil)
-        ((7 8) (and (has lbl-m (nth 1 ins)) (xa-stream-cmpmi-lbl-dead-p (nth 1 ins) rbit dead-all lbl-kill-m)))
+        ((7 8) (and (has lbl-m (nth 1 ins)) (xa-stream-cmpmi-lbl-dead-p (nth 1 ins) rbit dead-all lbl-kill-m rk ret-rd)))
         ((5 6)
          (let ((tgt (nth 2 ins)))
            (if (if (has lbl-m tgt)
-                 (xa-stream-cmpmi-lbl-dead-p tgt rbit dead-all lbl-kill-m)
+                 (xa-stream-cmpmi-lbl-dead-p tgt rbit dead-all lbl-kill-m rk ret-rd)
                  (xa-stream-zero-arg-trap-p tgt))
              (xa-stream-reg-dead-after-p rest rbit lbl-m dead-all lbl-kill-m rk ret-rd (fx- fuel 1))
              nil)))
@@ -2909,7 +2961,6 @@
              ((not (fx= (fxand pk rbit) 0)) nil)
              ((not (fx= (fxand (fxshr pk 16) rbit) 0)) t)
              (t (xa-stream-reg-dead-after-p rest rbit lbl-m dead-all lbl-kill-m rk ret-rd (fx- fuel 1))))))))))
-
 ;; True when `(4 dst 0)` (`mov r, 0`) in `'user` mode can safely shorten to 2/3-byte `xor r32, r32` (flags proven dead).
 (def xa-stream-xor0-p (mode rk cmpmi-env ins rest)
   (and (xa-stream-user-mode-p mode) (equal (nth 2 ins) 0)
@@ -2917,11 +2968,9 @@
        (if (not (null cmpmi-env))
          (xa-stream-cmpmi-flags-dead-p rest 16 rk (at cmpmi-env 3) (at cmpmi-env 0))
          (xa-stream-flags-dead-p rest 16 rk))))
-
 ;; True when `(ld-op ...)` + `(10 r imm)`/`(28 r r)` fuses safely into `cmp [mem], imm` under `cmpmi-env`.
 (def xa-stream-cmp-mi-ok-p (ins rest cmpmi-env)
   (not (null (xa-stream-cmp-mi-ext-ok ins rest cmpmi-env))))
-
 ;; Encode a 128-bit VEX XMM memory load/store (L=0) with base+disp tail.
 (def xa-enc-vex-xmem-pp-raw (m5 pp opc xreg base disp acc)
   (let* ((b1 (xa-vex-b1 (xa-reg-hi xreg) (xa-reg-hi base) m5))

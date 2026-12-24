@@ -780,7 +780,7 @@
     (t (xa-fev-case-add-atom k seen))))
 
 ;; Pre-pass one expression for the direct host macro evaluator, lowering `quasiquote` and `->>`, normalizing variable and
-;; call-head symbols to lowercase interned symbols, and checking bindings, shadowing, and exact arities; returns `(t . expr)` or `nil`.
+;; call heads to lowercase, checking bindings and arity. Wrap resolved helper heads once so builtins never probe the helper map.
 (def- xa-fev-prep-ev (e lex harity kstk)
   (cond
     ((or (null e) (eq e t) (numberp e) (f64p e) (stringp e)) (xa-fev-prep-co e harity kstk))
@@ -842,7 +842,7 @@
          ((has harity hn)
           (let ((argc (xa-fev-plen args 0)))
             (if (and (fx>= argc 0) (fx<= argc 1030) (fx= argc (get harity hn)))
-              (xa-fev-prep-list args lex harity (cons (list 1 hd) kstk))
+              (xa-fev-prep-list args lex harity (cons (list 1 (list hd)) kstk))
               nil)))
          ((and (equal hn "funcall") (pairp args))
           (let ((argc (xa-fev-plen (cdr args) 0)))
@@ -1313,7 +1313,18 @@
                 (xa-fev-eval (car args) env fn-map f1 (fx- mem 120) depth (cons (list 6 (cdr args) env) kstk))))
              ((null args) (xa-fev-apply-call hd nil fn-map f1 mem depth kstk))
              ((fx<= mem 168) nil)
-             (t (xa-fev-eval (car args) env fn-map f1 (fx- mem 168) depth (cons (list 7 hd nil (cdr args) env 168) kstk))))))))))
+             ((null (cdr args))
+              (xa-fev-eval (car args) env fn-map f1 (fx- mem 168) depth (cons (cons 10 hd) kstk)))
+             ((null (cddr args))
+              ;; Quasiquote emits many binary calls with a quoted first operand. Charge the
+              ;; quote step and both scratch slots without allocating a first-operand frame.
+              (let ((a (car args)) (b (cadr args)))
+                (if (and (pairp a) (eq (car a) 'quote))
+                  (if (or (fx<= mem 216) (fx<= f1 0)) nil
+                    (xa-fev-eval b env fn-map (fx- f1 1) (fx- mem 216) depth (cons (cons 11 (cons hd (cadr a))) kstk)))
+                  (xa-fev-eval a env fn-map f1 (fx- mem 168) depth (cons (cons 12 (cons hd (cons b env))) kstk)))))
+             (t (xa-fev-eval (car args) env fn-map f1 (fx- mem 168) depth
+                  (cons (cons 7 (vec hd nil (cdr args) env 168)) kstk))))))))))
 
 ;; Bind unannotated lambda parameter list `pnames` to `vals` on captured alist `env`, returning `'bad` on arity mismatch.
 (def- xa-fev-bind-cargs (pnames vals env)
@@ -1377,8 +1388,8 @@
   (cond
     ((eq hd '__xa_b_funcall)
      (if (pairp vals) (xa-fev-invoke-clo (car vals) (cdr vals) fn-map fuel mem depth kstk) nil))
-    ((has fn-map hd)
-     (let* ((hf (get fn-map hd))
+    ((pairp hd)
+     (let* ((hf (get fn-map (car hd)))
             (np (nth 4 hf))
             (use-m (fx> np 16))
             (bmem (fx+ 24 (fx* np (if use-m 640 48))))
@@ -1416,6 +1427,30 @@
      (let ((r (xa-fev-apply-bi-sym hd vals fuel mem)))
        (if (null r) nil (xa-fev-co (nth 1 r) fn-map (nth 2 r) (nth 3 r) depth kstk))))))
 
+;; Finish a unary call without building and reversing an argument list for simple projections and tests.
+;; Charge the same argument scratch, frame refund and builtin fuel as the general call path.
+(def- xa-fev-finish-one (hd val fn-map fuel mem depth rem)
+  (let ((m1 (fx+ mem 168)))
+    (cond
+      ((fx<= mem 48) nil)
+      ((or (eq hd 'car) (eq hd 'cdr))
+       (if (and (pairp val) (fx> fuel 1))
+         (xa-fev-co (if (eq hd 'car) (car val) (cdr val)) fn-map (fx- fuel 2) m1 depth rem)
+         nil))
+      ((or (eq hd 'null) (eq hd 'not))
+       (if (fx> fuel 1) (xa-fev-co (null val) fn-map (fx- fuel 2) m1 depth rem) nil))
+      (t (xa-fev-apply-call hd (list val) fn-map fuel m1 depth rem)))))
+
+;; Keep the original virtual memory charge for every argument of calls with three or more
+;; operands. Accumulate in reverse order and restore source order exactly once.
+(def- xa-fev-next-arg ((fr vec) val fn-map fuel mem depth rem)
+  (let ((hd (at fr 0)) (done (at fr 1)) (td (at fr 2)) (env (at fr 3)) (pb (at fr 4)))
+    (cond
+      ((fx<= mem 48) nil)
+      ((null td) (xa-fev-apply-call hd (reverse (cons val done)) fn-map fuel (fx+ mem pb) depth rem))
+      (t (xa-fev-eval (car td) env fn-map fuel (fx- mem 48) depth
+           (cons (cons 7 (vec hd (cons val done) (cdr td) env (fx+ pb 48))) rem))))))
+
 ;; Continuation dispatcher for `xa-fev-eval`; returns `(list t val rem-fuel rem-mem)` on success or `nil` on fallback.
 (def- xa-fev-co (val fn-map fuel mem depth kstk)
   (if (null kstk)
@@ -1424,6 +1459,18 @@
            (rem (cdr kstk))
            (k (car fr)))
       (cond
+        ((fx= k 10) (xa-fev-finish-one (cdr fr) val fn-map fuel mem depth rem))
+        ((fx= k 12)
+         (if (fx<= mem 48) nil
+           (xa-fev-eval (car (cddr fr)) (cdr (cddr fr)) fn-map fuel (fx- mem 48) depth (cons (cons 11 (cons (cadr fr) val)) rem))))
+        ((fx= k 7) (xa-fev-next-arg (cdr fr) val fn-map fuel mem depth rem))
+        ((fx= k 11)
+         (let ((hd (cadr fr)) (a (cddr fr)) (m1 (fx+ mem 216)))
+           (cond
+             ((fx<= mem 48) nil)
+             ((or (eq hd 'cons) (eq hd '__xa_b_cons))
+              (if (fx> fuel 1) (xa-fev-co (cons a val) fn-map (fx- fuel 3) (fx- m1 32) depth rem) nil))
+             (t (xa-fev-apply-call hd (list a val) fn-map fuel m1 depth rem)))))
         ((fx= k 0) (xa-fev-eval (if (null val) (nth 2 fr) (nth 1 fr)) (nth 3 fr) fn-map fuel (fx+ mem 120) depth rem))
         ((fx= k 1)
          (let ((m1 (fx+ mem 120)))
@@ -1486,13 +1533,6 @@
                    (xa-fev-eval (nth 1 b) (if is-st nenv e5) fn-map fuel m1 depth
                      (cons (list 5 (car b) nd (cdr td) (nth 4 fr) e5 nenv is-st) rem))))))))
         ((fx= k 6) (xa-fev-case-step val (nth 1 fr) (nth 2 fr) fn-map fuel (fx+ mem 120) depth rem))
-        ((fx= k 7)
-         (let ((td (nth 3 fr)) (pb (nth 5 fr)))
-           (cond
-             ((fx<= mem 48) nil)
-             ((null td) (xa-fev-apply-call (nth 1 fr) (reverse (cons val (nth 2 fr))) fn-map fuel (fx+ mem pb) depth rem))
-             (t (xa-fev-eval (car td) (nth 4 fr) fn-map fuel (fx- mem 48) depth
-                  (cons (list 7 (nth 1 fr) (cons val (nth 2 fr)) (cdr td) (nth 4 fr) (fx+ pb 48)) rem))))))
         ((fx= k 9) (xa-fev-co val fn-map fuel (fx+ mem (fx+ 72 (nth 1 fr))) depth rem))
         (t
          (let ((f1 (xa-fev-val-ty-fuel val (nth 1 fr) fuel)))

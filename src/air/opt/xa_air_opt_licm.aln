@@ -134,22 +134,24 @@
 ;; True when some id in a successor list is at or before block `b` (every CFG cycle has such an edge).
 (def xa-air-opt-licm-any-le-p (ss (b i64))
   (cond ((null ss) nil) ((fx<= (car ss) b) t) (t (xa-air-opt-licm-any-le-p (cdr ss) b))))
-;; Zero-alloc terminator scan: true when any `blk-ref`/`sw-arm` target in `ops` has block id `<= b`.
-(def- xa-air-opt-licm-ops-retreat-p (ops (b i64) blkidx)
+;; Zero-alloc terminator scan: true when any `blk-ref`/`sw-arm` target in `ops` has block id `<= b` (`nxt`: the label of
+;; block `b + 1`, which never retreats and needs no `blkidx` lookup, or 0).
+(def- xa-air-opt-licm-ops-retreat-p (ops (b i64) blkidx nxt)
   (if (null ops) nil
-    (let* ((o (car ops)) (tg (xa-air-v-op-tag o)))
+    (let* ((o (car ops)) (tg (if (pairp o) (car o) nil)))
       (cond
         ((eq tg 'blk-ref)
-         (let ((tid (get blkidx (xa-air-v-op-arg1 o))))
-           (if (and (numberp tid) (fx<= tid b)) t (xa-air-opt-licm-ops-retreat-p (cdr ops) b blkidx))))
-        ((eq tg 'sw-arm) (xa-air-opt-licm-ops-retreat-p (cons (nth 2 o) (cdr ops)) b blkidx))
-        (t (xa-air-opt-licm-ops-retreat-p (cdr ops) b blkidx))))))
+         (let* ((nm (nth 1 o)) (tid (if (eq nm nxt) nil (get blkidx nm))))
+           (if (and (numberp tid) (fx<= tid b)) t (xa-air-opt-licm-ops-retreat-p (cdr ops) b blkidx nxt))))
+        ((eq tg 'sw-arm) (xa-air-opt-licm-ops-retreat-p (cons (nth 2 o) (cdr ops)) b blkidx nxt))
+        (t (xa-air-opt-licm-ops-retreat-p (cdr ops) b blkidx nxt))))))
 ;; Cheap necessary condition for a natural loop: some terminator edge retreats in block order (zero allocations).
 (def xa-air-opt-licm-has-retreat-p ((blocks vec) (b i64) (nb i64) blkidx)
   (if (or (fx>= b nb) (null blkidx)) nil
     (let* ((blk (vec-ref blocks b)) (tm (if (vecp blk) (vec-ref blk 5) (xa-air-blk-term blk))))
       (if (and (not (null tm))
-               (xa-air-opt-licm-ops-retreat-p (if (vecp tm) (vec-ref tm 2) (xa-air-term-args tm)) b blkidx))
+               (xa-air-opt-licm-ops-retreat-p (if (vecp tm) (vec-ref tm 2) (xa-air-term-args tm)) b blkidx
+                 (if (fx< (fx+ b 1) nb) (xa-air-blk-name (vec-ref blocks (fx+ b 1))) 0)))
         t (xa-air-opt-licm-has-retreat-p blocks (fx+ b 1) nb blkidx)))))
 ;;; ============================================================================
 ;;; 2. Natural Loop Discovery (Backedges, Bodies, Preheaders)
@@ -199,31 +201,31 @@
 ;;; ============================================================================
 ;;; 3. Loop Summary & Invariant Header Parameters
 ;;; ============================================================================
-;; Folds one opcode into a loop summary `(sp mem bar call)`: safepoint/alloc, memory write/call/volatile, region
-;; barrier, and any call (including the safepoint-free raw C calls, which still clobber every caller-saved register).
-;; A three-element summary (the counted-loop pass's) reads its missing `call` slot as nil.
-(def- xa-air-opt-licm-sum-op (op sum)
+;; Loop summary bits of one opcode: 1 = safepoint/alloc, 2 = memory write/call/volatile, 4 = region barrier (or an
+;; unknown opcode), 8 = any call (including the safepoint-free raw C calls, which still clobber every caller-saved register).
+(def- xa-air-opt-licm-op-bits ((op str)) -> i64
   (let ((info (xa-air-op-info op))
-        (call (or (nth 3 sum) (equal op "h.mv.call")
-                  (and (fx>= (len op) 4) (fx= (char-code-at op 0) 99) (fx= (char-code-at op 1) 97)
-                       (fx= (char-code-at op 2) 108) (fx= (char-code-at op 3) 108)))))
+        (call (if (or (equal op "h.mv.call")
+                      (and (fx>= (len op) 4) (fx= (byte op 0) 99) (fx= (byte op 1) 97) (fx= (byte op 2) 108) (fx= (byte op 3) 108)))
+                8 0)))
     (if (null info)
-      (list (nth 0 sum) (nth 1 sum) t call)
-      (let* ((eff (nth 4 info))
-             (fl (nth 5 info))
-             (sp (or (not (fx= (fxand fl 1) 0)) (not (fx= (fxand eff 28) 0))))
-             (mem (or (not (fx= (fxand eff 130) 0)) (not (fx= (fxand fl 514) 0))))
-             (bar (not (fx= (fxand fl 480) 0))))
-        (list (or sp (nth 0 sum)) (or mem (nth 1 sum)) (or bar (nth 2 sum)) call)))))
-;; Folds every instruction of one block into a loop summary (`rt_w1d_hash_seed` is an inline pure read).
-(def- xa-air-opt-licm-sum-insts (insts (i i64) (n i64) sum)
-  (if (fx>= i n)
-    sum
+      (fxor call 4)
+      (let ((eff (nth 4 info)) (fl (nth 5 info)))
+        (fxor (fxor call (if (and (fx= (fxand fl 1) 0) (fx= (fxand eff 28) 0)) 0 1))
+              (fxor (if (and (fx= (fxand eff 130) 0) (fx= (fxand fl 514) 0)) 0 2) (if (fx= (fxand fl 480) 0) 0 4)))))))
+;; Folds every instruction of one block into the summary bits `m`, stopping once all are set (`rt_w1d_hash_seed` is an
+;; inline pure read). Pure opcodes add no bit and skip the descriptor lookup, except the `l.p*` names, one of which the
+;; opcode table does not know.
+(def- xa-air-opt-licm-sum-insts ((insts vec) (i i64) (n i64) (m i64)) -> i64
+  (if (or (fx>= i n) (fx= m 15))
+    m
     (let* ((ins (vec-ref insts i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
       (xa-air-opt-licm-sum-insts insts (fx+ i 1) n
-        (if (and (equal op "call.rt") (equal (xa-air-v-callee-name (xa-air-inst-args ins)) "rt_w1d_hash_seed"))
-          sum
-          (xa-air-opt-licm-sum-op op sum))))))
+        (if (or (equal op "l.eq") (equal op "l.ne")
+                (and (xa-air-opt-licm-pure-op-p op) (not (fx= (byte op 2) 112)))
+                (and (equal op "call.rt") (equal (xa-air-v-callee-name (xa-air-inst-args ins)) "rt_w1d_hash_seed")))
+          m
+          (fxor m (xa-air-opt-licm-op-bits op)))))))
 ;; Summary `(sp mem bar call hot-call)` of all loop body blocks; a terminator with effects counts as a barrier, and
 ;; `hot-call` marks a call outside the `cold` blocks (whose calls save the caller-saved registers around themselves).
 (def xa-air-opt-licm-summary (bids bm blocks sum)
@@ -235,10 +237,12 @@
            (term (xa-air-blk-term blk))
            (tinfo (if (null term) nil (xa-air-op-info (xa-air-opt-licm-opstr (xa-air-term-op term)))))
            (tbar (or (null tinfo) (not (fx= (nth 4 tinfo) 0))))
-           (s1 (xa-air-opt-licm-sum-insts insts 0 (vec-len insts) (list (nth 0 sum) (nth 1 sum) (nth 2 sum) nil)))
-           (hot (or (nth 4 sum) (and (nth 3 s1) (not (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "cold"))))))
+           (m (xa-air-opt-licm-sum-insts insts 0 (vec-len insts)
+                (fxor (if (nth 0 sum) 1 0) (fxor (if (nth 1 sum) 2 0) (if (or tbar (nth 2 sum)) 4 0)))))
+           (call-p (not (fx= (fxand m 8) 0)))
+           (hot (or (nth 4 sum) (and call-p (not (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "cold"))))))
       (xa-air-opt-licm-summary (cdr bids) bm blocks
-        (list (nth 0 s1) (nth 1 s1) (or tbar (nth 2 s1)) (or (nth 3 sum) (nth 3 s1)) hot)))))
+        (list (not (fx= (fxand m 1) 0)) (not (fx= (fxand m 2) 0)) (not (fx= (fxand m 4) 0)) (or (nth 3 sum) call-p) hot)))))
 ;; Edge-argument lists of every `blk-ref` / `sw-arm` operand of a terminator that targets block `hname`.
 (def- xa-air-opt-licm-refs-to (args hname acc)
   (if (null args)
@@ -444,20 +448,21 @@
 (def- xa-air-opt-licm-cand-op (ins dsts dty op (cx vec) sel prefix-ok)
   (let* ((cls (xa-air-opt-licm-op-class op))
          (args (xa-air-inst-args ins))
-         (hs-p (and (equal op "call.rt") (equal dty "i64") (fx= (xa-list-len args) 1)
+         (np (not (eq cls 'pure)))
+         (hs-p (and np (equal op "call.rt") (equal dty "i64") (fx= (xa-list-len args) 1)
                     (equal (xa-air-v-callee-name args) "rt_w1d_hash_seed")))
          (sb-p (and (eq cls 'tc-load) (xa-air-opt-licm-sandbox-tc-p op args)
                     (if (equal op "l.cpu.has") (not (vec-ref cx 11)) (not (vec-ref cx 5)))))
-         (vl-p (and (fx> (vec-ref cx 13) 0) (equal op "l.load") (equal dty "i64")
+         (vl-p (and np (fx> (vec-ref cx 13) 0) (equal op "l.load") (equal dty "i64")
                     (xa-air-opt-licm-vec-len-args-p args (vec-ref cx 3))
                     (or (and prefix-ok (fx= (vec-ref cx 13) 2))
                         (not (vec-ref cx 11))
                         (and (fx= (xa-list-len args) 3) (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i)
                              (equal (xa-air-v-op-arg1 (nth 2 args)) 6)))))
-         (clx-p (and (equal op "l.loadx") (equal dty "i8")
+         (clx-p (and np (equal op "l.loadx") (equal dty "i8")
                      (not (xa-air-opt-licm-tag-p (xa-air-inst-attrs ins) "volatile"))
                      (xa-air-opt-licm-cstr-loadx-ok-p args cx)))
-         (dld-p (xa-air-licm-disj-load-ok-p ins op args dty cx))
+         (dld-p (and np (equal op "l.load") (xa-air-licm-disj-load-ok-p ins op args dty cx)))
          (vb-p (and (not (stringp dty)) (xa-air-opt-licm-vbcast16-p ins))))
     (if (or (and (null cls) (not hs-p) (not clx-p) (not vb-p))
             (and (not hs-p) (not sb-p) (not vl-p) (not clx-p) (not dld-p) (not vb-p) (not (xa-air-opt-licm-class-ok-p cls args dty cx prefix-ok)))
@@ -490,10 +495,9 @@
   (if (fx>= i n)
     st
     (let* ((ins (vec-ref insts i))
-           (const-p (xa-air-opt-licm-no-vars-p (xa-air-inst-args ins)))
-           (c (if (and skip-p (not const-p)) nil (xa-air-opt-licm-cand ins cx (nth 1 st) prefix-ok)))
+           (c (if (and skip-p (not (xa-air-opt-licm-no-vars-p (xa-air-inst-args ins)))) nil (xa-air-opt-licm-cand ins cx (nth 1 st) prefix-ok)))
            (dn (if (null c) nil (nth 0 (car (xa-air-inst-dsts ins)))))
-           (want (xa-air-opt-licm-want-p c skip-p cx))
+           (want (and (not (null c)) (xa-air-opt-licm-want-p c skip-p cx)))
            (late (and (not (null c)) (not prefix-ok)
                       (eq (xa-air-opt-licm-op-class (xa-air-opt-licm-opstr (xa-air-inst-op c))) 'load)))
            (st1 (if (null c)
@@ -577,7 +581,8 @@
 ;; Loop analysis for header `h` (9-arg wrapper without dominator-guard fact recovery).
 (def xa-air-opt-licm-loop-info (h hm preds-m rn rpo bm blocks blkidx valtbl)
   (xa-air-opt-licm-loop-info-dom h hm preds-m rn rpo nil bm blocks blkidx valtbl))
-;; Loop analysis for header `h` with dominator tree `idom`: `(body bids pre ps sp mem call hot-call)` (map `body` when `idom` nil).
+;; Loop analysis for header `h` with dominator tree `idom`: `(body bids pre ps sp mem call hot-call)` (map `body` when `idom`
+;; nil). Without a unique preheader only `body` and `bids` are meaningful, and the instruction summary is skipped.
 (def- xa-air-opt-licm-loop-info-dom (h hm preds-m rn rpo idom bm blocks blkidx valtbl)
   (let* ((nb (vec-len blocks))
          (body (if (and (not (null idom)) (xa-dense-alloc-ok-p nb))
@@ -587,7 +592,7 @@
          (outs (xa-air-opt-licm-outside-preds (xa-air-opt-dp-preds-at preds-m h) body nil))
          (entry-p (fx= h 0))
          (pre (cond (entry-p (if (null outs) 'entry nil)) ((and (pairp outs) (null (cdr outs))) (car outs)) (t nil)))
-         (sum (xa-air-opt-licm-summary bids bm blocks (list nil nil nil nil nil)))
+         (sum (if (null pre) nil (xa-air-opt-licm-summary bids bm blocks (list nil nil nil nil nil))))
          (hblk (vec-ref blocks h)) (hname (xa-air-blk-name hblk))
          (latch-args (xa-air-opt-licm-edge-args (get hm h) blocks hname nil))
          (pre-args (if (numberp pre) (xa-air-opt-licm-edge-args (list pre) blocks hname nil) nil))
@@ -777,7 +782,9 @@
              (rn (nth 3 pri))
              (cx (xa-dense-cfg-ctx-with-dom (xa-dense-cfg-ctx-new (xa-air-fn-name fn) 'normal (cons rpo rn))
                    (xa-air-dense-dom-euler idom nb 0)))
-             (hm (xa-air-opt-licm-backedges rpo blocks blkidx (cdr (xa-dense-cfg-ctx-dom cx blocks blkidx)) (map))))
+             (dom (cdr (xa-dense-cfg-ctx-dom cx blocks blkidx)))
+             (hm0 (if (and (i64-vecp rn) (vecp pv) (vecp dom)) (xa-air-opt-licm-backedges-pv rpo pv rn dom (map)) 'wide))
+             (hm (if (eq hm0 'wide) (xa-air-opt-licm-backedges rpo blocks blkidx dom (map)) hm0)))
         (if (fx= (map-len hm) 0)
           (xa-on-ret fn nil on-p)
           (let* ((preds-m pv)

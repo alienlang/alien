@@ -300,13 +300,6 @@
        (or (string-eq-at rtn 0 "rt_b_strbuf_push_") (string-eq-at rtn 0 "rt_fbip_strbuf_push_")
            (xa-str-in rtn "rt_b_strbuf_new" "rt_b_strbuf_clear" "rt_fbip_strbuf_clear"))))
 
-;; AIR-H proven `kind` fact of a heap result that xa-air-opt-h-rt-proven-fact does not list itself (vec-make's
-;; fresh boxed vector, a string builder, or a u8-vec word/copy/fill update), else nil.
-(def xa-word-rt-kind-fact (rtn)
-  (let ((k (xa-word-rt-kind rtn)))
-    (if (or (equal k "vec") (equal k "strbuf") (equal k "u8-vec") (equal k "i32-vec") (equal k "i64-vec"))
-      (list "kind" k) nil)))
-
 ;; Runtime labels of the pure word builtins: they return a fixnum, never allocate and never reach a safepoint.
 (def xa-word-rt-fix-p (rtn)
   (and (stringp rtn) (fx>= (len rtn) 12) (fx= (at rtn 3) 98)
@@ -315,10 +308,6 @@
          (102 (equal rtn "rt_b_fxmulhi"))
          (117 (xa-str-in rtn "rt_b_u8_vec_u16_at" "rt_b_u8_vec_u32_at" "rt_b_u8_vec_u56_at" "rt_b_u8_vec_msb16_mask"))
          (else nil))))
-
-;; Runtime labels whose result is always a fixnum (the AIR-H `fix` fact): the pure word builtins, plus the wave-3
-;; labels of proven kind `fix` (XXH32 and the XXH64 low word, which raise rather than return anything else).
-(def xa-word-rt-fixres-p (rtn) (or (xa-word-rt-fix-p rtn) (equal (xa-word-rt-kind rtn) "fix")))
 
 ;; Runtime calls the word lowering emits that never allocate or reach a safepoint: the pure word builtins, the
 ;; 64-bit bitops, the in-place writability probe of the inline appends, and the hand-assembled AEAD hardware leaves.

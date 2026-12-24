@@ -2216,22 +2216,20 @@
   (let ((_x (if (eq (xa-gtyp-num-fold args (car dyn) nil) 'bad) (xa-num-exact-err (vec-ref state 0) hn) t)))
     (if (equal hn "=") dyn (xa-gtyp-chk-num-args hn args state dyn))))
 
-;; Exactness class of a Pass A builtin call's operands, read through the generic checker's base normalization.
-(def- xa-typ-num-fold (args env state acc)
+;; Infer each Pass A numeric operand once. Remember the first non-numeric type but finish the
+;; exactness fold before diagnosing it: mixed exact/float and `num` errors take precedence.
+;; Equality has only the exactness gate, not the per-position numeric restriction.
+(def xa-typ-chk-num-ops (hn args env state acc bad)
   (if (null (pairp args))
-    acc
-    (xa-typ-num-fold (cdr args) env state
-      (xa-num-exact-join acc (xa-gtyp-norm-base (xa-typ-infer-val (car args) env state))))))
-
-;; Expected argument type at position `idx` of a builtin call, gated by the all-operand exactness rule of the
-;; arithmetic and comparison builtins: at position 0 a `num` operand or an exact-with-float mix is rejected
-;; before any single position is checked, because the runtime traps on both.
-(def xa-typ-bi-argk (hn argc args idx env state)
-  (let ((_x (if (and (equal idx 0) (xa-str-in hn "+" "-" "*" "/" "<" "<=" ">" ">=" "=")
-                  (eq (xa-typ-num-fold args env state nil) 'bad))
-              (xa-num-exact-err (car state) hn)
-              t)))
-    (xa-typ-builtin-arg-type hn argc idx)))
+    (cond
+      ((eq acc 'bad) (xa-num-exact-err (car state) hn))
+      (bad (error (cat "Type error in " (cat (car state)
+                   (cat ": argument to " (cat hn (cat " expected numeric, got " (xa-typ-name (car bad)))))))))
+      (t t))
+    (let* ((ta (xa-typ-infer-val (car args) env state))
+           (next (xa-num-exact-join acc (xa-gtyp-norm-base ta))))
+      (xa-typ-chk-num-ops hn (cdr args) env state next
+        (if (or bad (eq next 'bad) (equal hn "=") (not (xa-typ-non-num-p ta))) bad (list ta))))))
 
 ;; Lowercase names of a symbol list, dropping every element that is not a symbol.
 (def xa-tr-lows (xs acc)

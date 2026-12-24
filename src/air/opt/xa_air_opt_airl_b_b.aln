@@ -921,6 +921,34 @@
                  (contra (xa-air-opt-l-kgf-contra-p spec mask (cdr vk))))
             (cond ((not contra) nil) (is-eq 'false) (t 'true))))))))
 
+;; True when the guard on `cname` is spelled by the last instructions of `insts` (as the H-to-L lowering emits it) and
+;; its tested value carries no `kind` fact and no `h.refine` chain, so `xa-air-opt-l-kgf-cond` cannot fold it.
+(def- xa-air-opt-l-kgf-plain-p (cname (insts vec) (ni i64) valtbl) -> bool
+  (if (fx< ni 1)
+    nil
+    (let* ((ci (vec-ref insts (fx- ni 1)))
+           (cds (vec-ref ci 1))
+           (cop (vec-ref ci 2))
+           (cas (vec-ref ci 3)))
+      (cond
+        ((not (and (stringp cop) (pairp cds) (null (cdr cds)) (equal (car (car cds)) cname)))
+         nil)
+        ((not (and (fx= (len cop) 4) (or (equal cop "l.eq") (equal cop "l.ne"))))
+         t)
+        ((not (and (fx>= ni 3) (pairp cas) (pairp (cdr cas)) (pairp (car cas)) (eq (car (car cas)) 'var)))
+         nil)
+        (t
+         (let* ((mi (vec-ref insts (fx- ni 2))) (mds (vec-ref mi 1)) (mas (vec-ref mi 3))
+                (si (vec-ref insts (fx- ni 3))) (sds (vec-ref si 1)) (sop (vec-ref si 2)) (sas (vec-ref si 3)))
+           (if (not (and (pairp mds) (null (cdr mds)) (equal (car (car mds)) (cadr (car cas))) (equal (vec-ref mi 2) "l.and")
+                         (pairp mas) (pairp (cdr mas)) (pairp (car mas)) (eq (car (car mas)) 'var) (stringp sop)
+                         (pairp sds) (null (cdr sds)) (equal (car (car sds)) (cadr (car mas))) (pairp sas)))
+             nil
+             (let* ((xo (cond ((equal sop "l.val.bits") (car sas)) ((and (equal sop "l.load") (pairp (cdr sas))) (cadr sas)) (t nil)))
+                    (ve (if (and (pairp xo) (eq (car xo) 'var)) (get valtbl (cadr xo)) nil)))
+               (and (pairp ve) (stringp (nth 5 ve)) (not (equal (nth 5 ve) "h.refine"))
+                    (null (xa-air-v-get-fact (nth 2 ve) "kind")))))))))))
+
 ;; Collects `(block-index . folded-term)` for every `br` on a kind-contradicted guard (nil when none folds).
 (def- xa-air-opt-l-kgf-scan ((blocks vec) (b i64) (nb i64) valtbl acc)
   (if (fx>= b nb) acc
@@ -929,7 +957,8 @@
            (args (if (and (not (null to)) (equal (if (stringp to) to (str to)) "br")) (vec-ref term 2) nil))
            (c-op (if (pairp args) (car args) nil))
            (cv (if (and (pairp c-op) (eq (car c-op) 'var))
-                 (let ((is (vec-ref blk 4))) (xa-air-opt-l-kgf-cond (cadr c-op) is (vec-len is) valtbl blocks)) nil)))
+                 (let* ((is (vec-ref blk 4)) (ni (vec-len is)))
+                   (if (xa-air-opt-l-kgf-plain-p (cadr c-op) is ni valtbl) nil (xa-air-opt-l-kgf-cond (cadr c-op) is ni valtbl blocks))) nil)))
       (xa-air-opt-l-kgf-scan blocks (fx+ b 1) nb valtbl
         (if (null cv) acc (cons (cons b (xa-air-opt-cfold-term term (put (map) (cadr c-op) cv))) acc))))))
 
@@ -962,6 +991,235 @@
           (let* ((nblks (xa-air-opt-l-kgf-rebuild blocks 0 nb (xa-be-leaf-ut-al-map fl (map)) nil))
                  (cd (xa-air-opt-l-cfg-dce-blks nblks (xa-air-fn-blkidx fn) (if (xa-air-opt-no-eq-p fn) 'hcase-no-eq t))))
             (xa-air-opt-rebuild-fn-bi fn (nth 0 cd) (nth 1 cd))))))))
+
+;; Sandbox/Positivity Zero-Fold Gate (`xa-air-opt-l-sb-pos-gated`)
+;; Edge arguments passed by terminator `tm` to block `cname` as `(t . args)`, or nil for a non-`jump`/`br` shape.
+(def- xa-air-opt-l-sbg-eargs ((tm vec) cname)
+  (let* ((op0 (vec-ref tm 1)) (op (if (stringp op0) op0 (str op0))) (as (vec-ref tm 2))
+         (rs (cond ((equal op "br") (if (pairp as) (cdr as) nil)) ((equal op "jump") as) (t nil)))
+         (r1 (if (pairp rs) (car rs) nil)) (r2 (if (and (pairp rs) (pairp (cdr rs))) (cadr rs) nil)))
+    (cond ((and (pairp r1) (eq (car r1) 'blk-ref) (equal (cadr r1) cname)) (cons t (car (cddr r1))))
+          ((and (pairp r2) (eq (car r2) 'blk-ref) (equal (cadr r2) cname)) (cons t (car (cddr r2))))
+          (t nil))))
+
+;; True when the edge from `blk` to `cname` may add a fact on `v` (`mode` 0 = fix, 1 = bigint, 2 = positivity of `v` or
+;; of `v2`), mirroring `xa-air-opt-l-sbpos-br-arm-state` (a `(lv-bce-disp ...)` predecessor always may).
+(def- xa-air-opt-l-sbg-edge-gen-p ((blk vec) cname v v2 (mode i64) (info vec)) -> bool
+  (let* (((tm vec) (vec-ref blk 5)) (as (vec-ref tm 2)) (c (if (pairp as) (car as) nil)))
+    (if (not (and (pairp c) (eq (car c) 'var) (pairp (cdr as)) (pairp (cddr as)))) nil
+      (let* ((cn (cadr c)) (a1 (cadr as)) (a2 (car (cddr as)))
+             (ht (and (pairp a1) (equal (cadr a1) cname))) (hf (and (pairp a2) (equal (cadr a2) cname))))
+        (cond
+          ((let ((ba (vec-ref blk 6))) (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba))) t)
+          ((and ht hf) nil)
+          ((fx= mode 2)
+           (let ((g (if ht (get (vec-ref info 5) cn) nil)))
+             (and (not (null g)) (or (equal g v2) (equal (get (vec-ref info 2) g) v)))))
+          (hf (equal (get (vec-ref info 4) cn) v))
+          (t (or (equal (get (vec-ref info 3) cn) v) (and (fx= mode 1) (equal (get (vec-ref info 7) cn) v)))))))))
+
+;; True when the instruction of `insts[i..n)` defining `v` may seed a fix/int fact on it (or `v` is not defined there);
+;; callers pass a bounded window around the `valtbl` index, so many tests of one huge block stay linear.
+(def- xa-air-opt-l-sbg-def-gen-p ((insts vec) (i i64) (n i64) v) -> bool
+  (if (fx>= i n) t
+    (let* ((ins (vec-ref insts i)) (ds (vec-ref ins 1)))
+      (if (not (and (pairp ds) (equal (car (car ds)) v)))
+        (xa-air-opt-l-sbg-def-gen-p insts (fx+ i 1) n v)
+        (let* ((op0 (vec-ref ins 2)) (op (if (stringp op0) op0 (str op0))))
+          (or (xa-air-v-has-fact-p (vec-ref ins 4) "fix")
+              (equal op "l.fix.word") (equal op "h.refine") (equal op "h.copy") (equal op "l.copy") (equal op "l.select")
+              (and (equal op "h.const") (xa-air-opt-l-sbpos-def-adds-fix-p op ins (map)))
+              (and (equal op "call.rt")
+                   (let ((rn (xa-air-v-callee-name (vec-ref ins 3))))
+                     (or (xa-air-opt-l-sbpos-rt-fix-ret-p rn) (equal rn "rt_add2") (equal rn "rt_sub2") (equal rn "rt_mul2"))))))))))
+
+;; Position of parameter `v` in `ps` within the first 32 entries, -1 when absent or carrying a `fix` fact, or -3 on wide joins.
+(def- xa-air-opt-l-sbg-param-pos (ps v (k i64)) -> i64
+  (cond ((null ps) -1)
+        ((fx>= k 32) -3)
+        ((equal (car (car ps)) v) (if (xa-air-v-has-fact-p (xa-air-v-param-facts (car ps)) "fix") -1 k))
+        (t (xa-air-opt-l-sbg-param-pos (cdr ps) v (fx+ k 1)))))
+
+;; Bounded `k`-th element of list `xs` (`0 <= k < 32`) without scanning the tail, else nil.
+(def- xa-air-opt-l-sbg-nth (xs (k i64))
+  (cond ((not (pairp xs)) nil) ((fx= k 0) (car xs)) (t (xa-air-opt-l-sbg-nth (cdr xs) (fx- k 1)))))
+
+;; Pushes `(value . pred)` for the forward edges among the first `left` preds of block `c` that cannot add the fact,
+;; renaming parameter `k` (`k < 0`: `v` is not defined in `c`); returns `'free` when some edge passes a non-variable
+;; operand (never proven fix).
+(def- xa-air-opt-l-sbg-push (ps (left i64) v v2 (mode i64) (c i64) (k i64) rn (info vec) (blocks vec) wl)
+  (if (or (not (pairp ps)) (fx<= left 0))
+    wl
+    (let* ((p (car ps))
+           ((pb vec) (vec-ref blocks p))
+           (cname (vec-ref (vec-ref blocks c) 2))
+           (ea (if (fx< (xa-air-opt-rn-get rn p) (xa-air-opt-rn-get rn c)) (xa-air-opt-l-sbg-eargs (vec-ref pb 5) cname) nil))
+           (a (if (or (null ea) (fx< k 0)) nil (xa-air-opt-l-sbg-nth (cdr ea) k)))
+           (w (cond ((fx< k 0) v) ((and (pairp a) (eq (car a) 'var)) (cadr a)) (t nil))))
+      (cond
+        ((and (null w) (pairp a)) 'free)
+        ((or (null ea) (null w) (xa-air-opt-l-sbg-edge-gen-p pb cname w v2 mode info))
+         (xa-air-opt-l-sbg-push (cdr ps) (fx- left 1) v v2 mode c k rn info blocks wl))
+        (t (xa-air-opt-l-sbg-push (cdr ps) (fx- left 1) v v2 mode c k rn info blocks (cons (cons w p) wl)))))))
+
+;; Searches the forward edges backwards from the `(value . block)` entries of `wl` for one concrete path to the value's
+;; definition (renamed through edge arguments at parameters) on which no step can add the `mode` fact: the dataflow
+;; meet at the start block is then provably free of it and the remaining `fuel` (>= 0) is returned. Returns -1
+;; (undecided) otherwise, on wide joins (`k = -3`), or once `fuel` steps are spent.
+(def- xa-air-opt-l-sbg-walk (wl v2 (mode i64) preds rn (info vec) (blocks vec) valtbl (seen !map) (fuel i64)) -> i64
+  (if (or (null wl) (fx<= fuel 0)) -1
+    (let* ((v (car (car wl))) (c (cdr (car wl))))
+      (if (equal (get seen c) v)
+        (xa-air-opt-l-sbg-walk (cdr wl) v2 mode preds rn info blocks valtbl seen fuel)
+        (let* ((ve (get valtbl v)) (here (and (pairp ve) (equal (nth 3 ve) c))) (par (and here (equal (nth 5 ve) "param")))
+               (k (if par (xa-air-opt-l-sbg-param-pos (vec-ref (vec-ref blocks c) 3) v 0) -2)))
+          (if (fx= k -3) -1
+            (let ((r (cond
+                       ((null ve) (cdr wl))
+                       ((and here (fx= mode 2)) 'free)
+                       ((and here (not par))
+                        (let* (((is vec) (vec-ref (vec-ref blocks c) 4)) (ni (vec-len is)) (lo (fx- (nth 4 ve) 32)) (hi (fx+ lo 96)))
+                          (if (xa-air-opt-l-sbg-def-gen-p is (if (fx< lo 0) 0 lo) (if (fx< hi ni) hi ni) v) (cdr wl) 'free)))
+                       ((fx= k -1) (cdr wl))
+                       ((fx= c 0) (if par 'free (cdr wl)))
+                       (t (xa-air-opt-l-sbg-push (xa-air-opt-gvn-tget preds c) 16 v v2 mode c k rn info blocks (cdr wl))))))
+              (if (eq r 'free) (fx- fuel 1)
+                (xa-air-opt-l-sbg-walk r v2 mode preds rn info blocks valtbl (put seen c v) (fx- fuel 1))))))))))
+
+;; Refutes every tested value in `m` (test name -> tested name) within the shared function-wide step budget `budget`:
+;; returns the remaining budget (`>= 0`) if all entries are provably free of their `mode` fact, or `-1` if any entry
+;; may carry the fact or the shared budget is exhausted (failing open to the linear dataflow pass).
+(def- xa-air-opt-l-sbg-rem (m (mode i64) ffi preds rn (info vec) (blocks vec) valtbl (budget i64)) -> i64
+  (cond
+    ((fx< budget 0) -1)
+    ((fx= (map-len m) 0) budget)
+    (t
+     (map-fold (lambda ((rem i64) d v)
+                 (if (fx< rem 0) -1
+                   (let* ((ve (get valtbl d)) (c (if (pairp ve) (nth 3 ve) nil))
+                          (p (if (fx= mode 2) (get (vec-ref info 2) v) nil)))
+                     (if (null c) -1
+                       (let* ((f1 (if (fx< rem 256) rem 256))
+                              (r1 (xa-air-opt-l-sbg-walk (list (cons (if (null p) v p) c)) v mode preds rn info blocks valtbl (map) f1)))
+                         (cond
+                           ((fx< r1 0) -1)
+                           ((and ffi (not (null p)))
+                            (let* ((rem1 (fx- rem (fx- f1 r1)))
+                                   (f2 (if (fx< rem1 256) rem1 256))
+                                   (r2 (xa-air-opt-l-sbg-walk (list (cons p c)) p 0 preds rn info blocks valtbl (map) f2)))
+                              (if (fx< r2 0) -1 (fx- rem1 (fx- f2 r2)))))
+                           (t (fx- rem (fx- f1 r1)))))))))
+       budget m))))
+
+;; True when some reachable instruction calls an `rt_ffi_*` runtime routine (the only source of non-null slot facts).
+(def- xa-air-opt-l-sbg-ffi-p (rpo (blocks vec) (insts vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx< i n)
+     (let* ((ins (vec-ref insts i)) (op (vec-ref ins 2)))
+       (if (and (or (eq op 'call.rt) (and (stringp op) (fx= (len op) 7) (equal op "call.rt")))
+                (let ((rn (xa-air-v-callee-name (vec-ref ins 3)))) (or (not (stringp rn)) (string-eq-at rn 0 "rt_ffi_"))))
+         t (xa-air-opt-l-sbg-ffi-p rpo blocks insts (fx+ i 1) n))))
+    ((null rpo) nil)
+    (t (let (((is vec) (vec-ref (vec-ref blocks (car rpo)) 4))) (xa-air-opt-l-sbg-ffi-p (cdr rpo) blocks is 0 (vec-len is))))))
+
+;; `xa-air-opt-l-sb-pos-core` behind a demand-driven zero-fold gate, returning `(list blocks changed-p rpo-pair)` with
+;; the RPO pair of an unchanged CFG for the next pass. A function without `sandbox` loads whose every tested value is
+;; refuted along one concrete path skips the seven-set dataflow fixpoint and the rewrite walk.
+(def- xa-air-opt-l-sb-pos-gated (blocks blkidx rr-opt valtbl has-hnd has-hcase)
+  (if (or (fx<= (vec-len blocks) 1) has-hcase)
+    (list blocks nil rr-opt)
+    (let* ((rr (if (null rr-opt) (xa-air-opt-blks-rpo-opt blocks blkidx has-hnd) rr-opt))
+           (rpo (car rr)) (rn (cdr rr))
+           ((info vec) (xa-air-opt-l-sbpos-prescan-rpo rpo blocks nil nil nil nil nil nil nil)))
+      (if (or (not (vec-ref info 0)) (xa-air-opt-l-sbpos-skip-fix-p rpo blocks info))
+        (list blocks nil rr)
+        (let* ((preds (if (or has-hnd (vec-ref info 6)) nil (xa-air-opt-gvn-preds-v rpo blocks blkidx nil)))
+               (r0 (if (null preds) -1 (xa-air-opt-l-sbg-rem (vec-ref info 3) 0 nil preds rn info blocks valtbl 8192)))
+               (r1 (if (fx< r0 0) -1 (xa-air-opt-l-sbg-rem (vec-ref info 4) 0 nil preds rn info blocks valtbl r0)))
+               (r2 (if (fx< r1 0) -1 (xa-air-opt-l-sbg-rem (vec-ref info 7) 1 nil preds rn info blocks valtbl r1)))
+               (r3 (cond
+                     ((fx< r2 0) -1)
+                     ((fx= (map-len (vec-ref info 5)) 0) r2)
+                     (t (xa-air-opt-l-sbg-rem (vec-ref info 5) 2 (xa-air-opt-l-sbg-ffi-p rpo blocks (vec) 0 0) preds rn info blocks valtbl r2)))))
+          (if (fx>= r3 0)
+            (list blocks nil rr)
+            (let ((sp (xa-air-opt-l-sb-pos-core blocks blkidx rr has-hnd has-hcase)))
+              (list (car sp) (cdr sp) (if (cdr sp) nil rr)))))))))
+
+;; Jump-Threading Relevance Gate (`xa-air-opt-l-jt-gated`)
+;; Collects every block `xa-air-opt-l-jump-thread-core-opt` could thread through, before any use counting: its name maps
+;; to `'pt` (passthrough or identity forwarder) or to its unverified cbr descriptor.
+(def- xa-air-opt-l-jtg-shapes ((blocks vec) (b i64) (nb i64) allow-eq (m !map)) -> !map
+  (if (fx>= b nb) m
+    (let* ((blk (vec-ref blocks b)) (ni (vec-len (vec-ref blk 4))) (bps (vec-ref blk 3)))
+      (if (or (fx= (vec-ref blk 1) 0) (fx> ni 2) (and (null bps) (not (fx= ni 0)) (not (and allow-eq (fx= ni 1)))))
+        (xa-air-opt-l-jtg-shapes blocks (fx+ b 1) nb allow-eq m)
+        (let* ((pt (and (fx= ni 0)
+                        (if (null bps) (not (null (xa-air-opt-l-passthru-target blk))) (not (null (xa-air-opt-l-fwd-id-cand blk))))))
+               (c (if pt nil (xa-air-opt-l-cbr-candidate-ex blk allow-eq))))
+          (xa-air-opt-l-jtg-shapes blocks (fx+ b 1) nb allow-eq
+            (cond (pt (put m (vec-ref blk 2) 'pt)) ((null c) m) (t (put m (vec-ref blk 2) (car c))))))))))
+
+;; `(v . k)` of the `(l.eq (var v) (imm-i k))` defining `cname` in `insts[0..i]`, else nil.
+(def- xa-air-opt-l-jtg-eq-imm ((insts vec) (i i64) cname)
+  (if (fx< i 0) nil
+    (let ((h (xa-air-opt-match-eq-imm (vec-ref insts i) cname)))
+      (if (null h) (xa-air-opt-l-jtg-eq-imm insts (fx- i 1) cname) h))))
+
+;; True when `insts[0..i]` defines `v` by an op whose truthiness `xa-air-opt-l-scan-pred-selects` can resolve.
+(def- xa-air-opt-l-jtg-known-p ((insts vec) (i i64) v) -> bool
+  (if (fx< i 0) nil
+    (let* ((ins (vec-ref insts i)) (ds (vec-ref ins 1)))
+      (if (and (pairp ds) (equal (car (car ds)) v))
+        (let* ((op0 (vec-ref ins 2)) (op (if (stringp op0) op0 (str op0)))) (or (equal op "h.const") (equal op "l.tag") (equal op "l.select")))
+        (xa-air-opt-l-jtg-known-p insts (fx- i 1) v)))))
+
+;; True when terminator operand `a` of a block with instructions `insts` may be threaded: `cname` is the branch
+;; condition of a `br` arm (`truth` on that arm), nil for `jump`, and `'sw` for `switch`/other terminators (which
+;; `xa-air-opt-l-thread-cbr-term` never threads through non-passthrough cbr joins).
+(def- xa-air-opt-l-jtg-ref-p (a cname truth (insts vec) m) -> bool
+  (let* ((r (if (and (pairp a) (eq (car a) 'sw-arm)) (car (cddr a)) a))
+         (s (if (and (pairp r) (eq (car r) 'blk-ref)) (get m (cadr r)) nil)))
+    (cond
+      ((null s) nil)
+      ((eq s 'pt) t)
+      ((eq cname 'sw) nil)
+      (t
+       (let* ((as (car (cddr r))) (v (if (and (pairp as) (null (cdr as)) (pairp (car as)) (eq (car (car as)) 'var)) (cadr (car as)) nil)))
+         (cond
+           ((null cname) (and (not (null v)) (or (eq (car s) 'b1-direct) (xa-air-opt-l-jtg-known-p insts (fx- (vec-len insts) 1) v))))
+           ((eq (car s) 'b1-direct) (equal v cname))
+           ((and (null as) (eq (car s) 'eq-imm))
+            (let ((e (xa-air-opt-l-jtg-eq-imm insts (fx- (vec-len insts) 1) cname)))
+              (and (not (null e)) (equal (car e) (nth 3 s)) (or truth (= (cdr e) (nth 4 s))))))
+           (t nil)))))))
+
+;; True when some terminator operand of `blocks[b..nb)` (`ops` = remaining operands of block `b - 1`) may be threaded.
+(def- xa-air-opt-l-jtg-any-p ((blocks vec) (b i64) (nb i64) ops cname truth insts m) -> bool
+  (cond
+    ((pairp ops)
+     (if (xa-air-opt-l-jtg-ref-p (car ops) cname truth insts m) t
+       (xa-air-opt-l-jtg-any-p blocks b nb (cdr ops) cname nil insts m)))
+    ((fx>= b nb) nil)
+    (t
+     (let* ((blk (vec-ref blocks b)) (tm (vec-ref blk 5)) (as (if (null tm) nil (vec-ref tm 2)))
+            (op0 (if (null tm) "" (vec-ref tm 1)))
+            (br (and (pairp as) (or (equal op0 "br") (eq op0 'br))))
+            (jmp (and (not br) (pairp as) (or (equal op0 "jump") (eq op0 'jump))))
+            (cn (cond (br (if (and (pairp (car as)) (eq (car (car as)) 'var)) (cadr (car as)) ""))
+                      (jmp nil)
+                      (t 'sw))))
+       (xa-air-opt-l-jtg-any-p blocks (fx+ b 1) nb (if br (cdr as) as) cn t (vec-ref blk 4) m)))))
+
+;; `xa-air-opt-l-jump-thread-core-opt` for blocks an earlier round already threaded, skipping its whole-function use
+;; count when no terminator names a block it could thread through (`h.case` functions always take the full pass).
+(def- xa-air-opt-l-jt-gated ((blocks vec) jt-opt)
+  (let ((nb (vec-len blocks)))
+    (if (and (or (null jt-opt) (eq jt-opt 'no-eq))
+             (let (((m !map) (xa-air-opt-l-jtg-shapes blocks 0 nb (null jt-opt) (map))))
+               (or (fx= (map-len m) 0) (not (xa-air-opt-l-jtg-any-p blocks 0 nb nil nil nil (vec) m)))))
+      (cons blocks nil)
+      (xa-air-opt-l-jump-thread-core-opt blocks jt-opt))))
 
 ;; Public AIR-L Entry Points
 ;; Main AIR-L pipeline: kind-contradicted guard folding, strength reduction, jump threading, sandbox/pos constant
@@ -1007,8 +1265,8 @@
          (tr (if (fx<= nb 1) (cons sr-blks nil) (xa-air-opt-l-jump-thread-core-opt sr-blks jt-opt)))
          (rr0 (if (or (cdr tr) has-hcase) nil sr-rr))
          (sp (if (or (fx<= nb 1) (and same-fn0 (not sr-chg) (fx= (fxand feat 16) 0)))
-               (cons (car tr) nil) (xa-air-opt-l-sb-pos-core (car tr) blkidx0 rr0 has-hnd has-hcase)))
-         (sp-blks (car sp))
+               (list (car tr) nil rr0) (xa-air-opt-l-sb-pos-gated (car tr) blkidx0 rr0 valtbl0 has-hnd has-hcase)))
+         (sp-blks (car sp)) (sp-chg (nth 1 sp))
          (sp-nb (vec-len sp-blks))
          (sp-grown (not (fx= sp-nb nb)))
          (df1 (if sp-grown (xa-air-opt-vt-diff-fn blocks0 sp-blks valtbl0 nil blkidx0 nil) 'full))
@@ -1016,7 +1274,7 @@
          (valtbl1 (cond ((not sp-grown) valtbl0) ((not (eq df1 'full)) (nth 1 df1))
                         (t (let ((vr1 (xa-air-opt-rebuild-vt-loop sp-blks 0 sp-nb (map) nil 0))) (if (null vr1) valtbl0 (nth 0 vr1))))))
          (vt-blks1 (if sp-grown sp-blks blocks0))
-         (sp2 (if (cdr sp) (xa-air-opt-l-sb-pos-core sp-blks blkidx1 nil has-hnd has-hcase) (cons sp-blks nil)))
+         (sp2 (if sp-chg (xa-air-opt-l-sb-pos-gated sp-blks blkidx1 nil valtbl1 has-hnd has-hcase) sp))
          (sp-blks2a (car sp2))
          (sp2a-nb (vec-len sp-blks2a))
          (sp2-grown (not (fx= sp2a-nb sp-nb)))
@@ -1030,8 +1288,8 @@
          (valtbl2 (cond ((not (or sp2-grown sp3-grown)) valtbl1) ((not (eq df2 'full)) (nth 1 df2))
                         (t (let ((vr2 (xa-air-opt-rebuild-vt-loop sp-blks2 0 sp2-nb (map) nil 0))) (if (null vr2) valtbl1 (nth 0 vr2))))))
          (vt-blks2 (if (or sp2-grown sp3-grown) sp-blks2 vt-blks1))
-         (tr0 (if (or (cdr sp) (cdr sp2) (cdr sp3)) (xa-air-opt-l-jump-thread-core-opt sp-blks2 jt-opt) (cons sp-blks2 nil)))
-         (rr1 (if (or (cdr sp) (cdr sp2) (cdr sp3)) nil rr0))
+         (tr0 (if (or sp-chg (cdr sp3)) (xa-air-opt-l-jt-gated sp-blks2 jt-opt) (cons sp-blks2 nil)))
+         (rr1 (if (or sp2-grown (cdr tr0)) nil (nth 2 sp2)))
          (o2-p (if same-fn0 o2-p0 (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "loop-opt")))
          (sc0 (if (fx<= sp2-nb 1)
                 (list (car tr0) blkidx2 nil (if (fx= sp2-nb 1) (cons (list 0) (put (map) 0 0)) nil))
@@ -1052,7 +1310,7 @@
          (brs-chg (nth 0 brs)) (sc-blks (nth 1 brs)) (sc-blkidx (nth 2 brs))
          (sc-chg (or sc-chg0 brs-chg)) (sc-rr (if brs-chg nil sc-rr0)) (valtbl3 (nth 3 brs))
          (gv (xa-air-opt-gvn-jt-v sc-blks sc-blkidx sc-rr nil valtbl3 has-hnd has-hcase o2-p))
-         (tr1 (if (nth 2 gv) (xa-air-opt-l-jump-thread-core-opt (car gv) jt-opt) (cons (car gv) nil)))
+         (tr1 (if (nth 2 gv) (xa-air-opt-l-jt-gated (car gv) jt-opt) (cons (car gv) nil)))
          (fd (if (or has-hnd has-hcase (fx< (vec-len (car tr1)) 7)) (cons (car tr1) nil)
                (xa-air-opt-l-fuse-diamonds-core (car tr1) sc-blkidx has-hnd has-hcase)))
          (pr (xa-air-opt-prune-unreachable-with-rpo (car fd) sc-blkidx (if (or (cdr tr1) (cdr fd)) nil (nth 3 gv))))
@@ -1070,7 +1328,7 @@
          (pk0 (if tk (xa-air-twin-pk-fold (list fn0 f0a f0b f0c f0d (xa-air-twin-tk-pre kbr) f0k (xa-air-twin-tk-pre kdr) f0e (nth 2 dpt) (nth 3 dpt) (car dpr) fn sr-blks (car tr) sp-blks sp-blks2a
                                                 sp-blks2 (car tr0) (nth 0 sc0) sc-blks0 sc-blks (nth 4 gv) (car gv) (car tr1) (car fd) (nth 0 pr) (nth 4 brs) (car dr0) (car tr2) (nth 0 pr2) (nth 3 pc) (nth 0 pc) (car cr)) (if (eq sc sc0) nil (nth 5 sc))) nil))
          (res (cond
-                ((or sr-chg (cdr tr) (cdr sp) (cdr tr0) brs-chg sc-chg (nth 1 gv) (cdr tr1) (cdr fd) (nth 2 pr) (cdr dr) (nth 2 pc))
+                ((or sr-chg (cdr tr) sp-chg (cdr tr0) brs-chg sc-chg (nth 1 gv) (cdr tr1) (cdr fd) (nth 2 pr) (cdr dr) (nth 2 pc))
                  (let ((nfn (xa-air-opt-sync-sig-params (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pc)))))
                    (if (and o2-p (or sr-chg (nth 2 gv) (nth 2 pc)))
                      (xa-air-opt-l-dp-post-clean nfn has-hnd has-hcase pk0)
@@ -1197,27 +1455,16 @@
 ;; Fast O(1) zero-allocation check: if `bref` (`(blk-ref tgt args)`) can be bypassed through a 0-param non-handler
 ;; 0-inst or 1-const `(jump J ...)` block in `blocks`/`blkidx`, return `J`; otherwise return `nil`.
 (def- xa-air-brs-arm-hop (bref bnm (blocks vec) blkidx)
-  (let* ((tgt (nth 1 bref))
-         (args (nth 2 bref))
-         (bid (if (and (null args) (not (equal tgt bnm))) (get blkidx tgt) nil)))
-    (if (null bid)
-      nil
-      (let* ((b (vec-ref blocks bid)) (tm (vec-ref b 5)) (tas (if (null tm) nil (vec-ref tm 2))))
-        (if (and (null (vec-ref b 3))
-                 (not (xa-air-opt-tags-has-p (vec-ref b 6) "handler"))
-                 (not (null tm))
-                 (let ((to (vec-ref tm 1))) (equal (if (stringp to) to (str to)) "jump"))
-                 (pairp tas) (null (cdr tas))
-                 (pairp (car tas)) (eq (car (car tas)) 'blk-ref)
-                 (not (equal (nth 1 (car tas)) tgt))
-                 (not (equal (nth 1 (car tas)) bnm)))
-          (let* ((is (vec-ref b 4)) (ni (vec-len is)))
-            (if (or (fx= ni 0)
-                    (and (fx= ni 1)
-                         (let ((o0 (vec-ref (vec-ref is 0) 2))) (equal (if (stringp o0) o0 (str o0)) "h.const"))))
-              (nth 1 (car tas))
-              nil))
-          nil)))))
+  (let* ((tgt (cadr bref)) (bid (if (null (car (cddr bref))) (get blkidx tgt) nil)))
+    (if (null bid) nil
+      (let* ((b (vec-ref blocks bid)) (is (vec-ref b 4)) (ni (vec-len is)) (tm (vec-ref b 5)))
+        (if (or (fx> ni 1) (null tm) (not (null (vec-ref b 3)))) nil
+          (let* ((to (vec-ref tm 1)) (tas (vec-ref tm 2)) (r (if (and (pairp tas) (null (cdr tas))) (car tas) nil)))
+            (if (and (pairp r) (eq (car r) 'blk-ref) (equal (if (stringp to) to (str to)) "jump")
+                     (or (fx= ni 0) (let ((o0 (vec-ref (vec-ref is 0) 2))) (equal (if (stringp o0) o0 (str o0)) "h.const")))
+                     (not (equal tgt bnm)) (not (equal (cadr r) tgt)) (not (equal (cadr r) bnm))
+                     (not (xa-air-opt-tags-has-p (vec-ref b 6) "handler")))
+              (cadr r) nil)))))))
 
 ;; Fast O(nb) zero-allocation pre-check: true iff `blocks[i..nb-1]` contains at least one `br` whose two arms can
 ;; possibly resolve to the same join block (same-target `br` or 0/1-inst-const diamond). Sound superset of

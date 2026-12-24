@@ -39,6 +39,40 @@
     (t
      (xa-par-unpack-pvec pvec (fx+ idx 1) plen last rels chunk-vbase (cons (i64-vec-ref pvec idx) acc)))))
 
+;; Pack forward `rels` (keyed by byte offset below 2^28) as fixnum records `offset | field-size << 28 | label-index << 36` over
+;; the distinct labels, returning `#(code records labels)` and the static-quote relocations (label index 2^24 - 1), which
+;; finishing rewrites and so stay a list.
+(def- xa-par-pack-rels (code rels (ids !map) (n i64) lbls quos recs)
+  (if (null rels)
+    (cons (vec code (i64-vec-from-list (reverse recs)) (xa-air-list-to-vec (reverse lbls))) (reverse quos))
+    (let* ((r (car rels)) (lbl (car (cdr r))) (off (car r)) (rec (fx+ off (fxshl (fx- (cdr (cdr r)) off) 28))) (k (get ids lbl)))
+      (cond
+        ((not (null k)) (xa-par-pack-rels code (cdr rels) ids n lbls quos (cons (fx+ rec (fxshl k 36)) recs)))
+        ((and (stringp lbl) (or (string-eq-at lbl 0 "xq_") (equal lbl "xa_qs_chk")))
+         (xa-par-pack-rels code (cdr rels) ids n lbls (cons r quos) (cons (fx+ rec (fxshl 16777215 36)) recs)))
+        (t (xa-par-pack-rels code (cdr rels) (put ids lbl n) (fx+ n 1) (cons lbl lbls) quos (cons (fx+ rec (fxshl n 36)) recs)))))))
+
+;; Compact the newest merged chunk of stream `sst` (native single-worker waves) to its raw bytes and packed relocations,
+;; which otherwise dominate the live heap. The builder gets its exact final size, so its storage becomes the string.
+(def xa-par-pack-sst (sst)
+  (let* ((acc (nth 2 sst)) (el (if (pairp acc) (car acc) nil))
+         (size (if (vecp el) (fx- (fx+ (car sst) 4194304) (at el 3)) 0)))
+    (if (or (xa-stage0-p) (fx= size 0) (vecp (at el 0)) (fx>= size 268435456)) sst
+      (let* ((rels (at el 2)) (n (at el 1))
+             (j (xa-par-join-code (at el 0) 0 (if (null rels) n (fx- (fx- n 1) (car (car rels)))) 0 0 (cons rels nil) (strbuf-new (fx+ size 8))))
+             (pr (xa-par-pack-rels (car j) (cdr j) (map) 0 nil nil nil)))
+        (list (car sst) (nth 1 sst) (cons (vec (car pr) n (cdr pr) (at el 3)) (cdr acc)))))))
+
+;; Code accumulator `acc` with each compacted chunk's labels also listed as `(label . 0)` references, for label scans.
+(def xa-par-lbl-acc (acc out)
+  (if (null acc) out
+    (let ((el (car acc)))
+      (xa-par-lbl-acc (cdr acc)
+        (cons el (if (and (vecp el) (vecp (at el 0))) (xa-par-lbl-refs (at (at el 0) 2) (fx- (vec-len (at (at el 0) 2)) 1) out) out))))))
+
+;; Prepend `(label . 0)` for labels `v[0..i]` to `out`.
+(def- xa-par-lbl-refs (v (i i64) out) (if (fx< i 0) out (xa-par-lbl-refs v (fx- i 1) (cons (cons (vec-ref v i) 0) out))))
+
 ;; Merge a worker's newly interned symbol/string/bignum entries into the master module intern table.
 (def xa-par-merge-intern-map (ord tbl)
   (if (null ord)
@@ -1209,8 +1243,8 @@
 
 ;; Inspect symbol `x` and update fused prescan flags (bit 2: `__*`, bit 32: `__mg_*`).
 (def- xa-umac-ps-sym (x (fl i64)) -> i64
-  (let* ((s (str x)) (n (len s)))
-    (if (and (fx>= n 2) (fx= (at s 0) 95) (fx= (at s 1) 95))
+  (let* ((s (symbol-to-string x)) (n (string-length s)))
+    (if (and (fx>= n 2) (fx= (byte s 0) 95) (fx= (byte s 1) 95))
       (let ((fl1 (fxor fl 2)))
         (if (and (fx>= n 7) (fx= (at s 4) 95)
                  (let ((c2 (at s 2)) (c3 (at s 3)))
@@ -1230,14 +1264,14 @@
          ((pairp hd)
           (let* ((hd0 (car hd))
                  (fl1 (if (and (symbolp hd0) (not (null hd0)))
-                        (let* ((s (str hd0)) (n (len s)) (fl0 (xa-umac-ps-sym hd0 fl)))
+                        (let* ((s (symbol-to-string hd0)) (n (string-length s)) (fl0 (xa-umac-ps-sym hd0 fl)))
                           (if (xa-umac-decl-cand-p s n) (fxor fl0 4) fl0))
                         fl)))
             (xa-umac-ps-walk (if (symbolp hd0) (cdr hd) hd) (not (symbolp hd0))
               (if (null tl) stk (cons (cons tl nil) stk)) fl1)))
          ((and (symbolp hd) (not (null hd)))
           (let* ((fl0 (xa-umac-ps-sym hd fl))
-                 (fl1 (if (and is-hd (xa-umac-decl-cand-p (str hd) (len (str hd)))) (fxor fl0 4) fl0)))
+                 (fl1 (if (and is-hd (let ((s (symbol-to-string hd))) (xa-umac-decl-cand-p s (string-length s)))) (fxor fl0 4) fl0)))
             (xa-umac-ps-walk tl nil stk fl1)))
          ((vecp hd) (xa-umac-ps-walk tl nil (xa-umac-push-vec-q hd 0 (len hd) stk) (fxor fl 1)))
          ((f64p hd) (xa-umac-ps-walk tl nil stk (fxor fl 1)))

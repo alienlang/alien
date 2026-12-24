@@ -1901,7 +1901,46 @@
 (def xa-air-prep-cmod-head (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash mt-opts) (!jit !try)
   (xa-air-prep-cmod-head-otel forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash mt-opts nil))
 
+;; Append packed code word `w` (byte count in bits 56..63, 0..7) to `sb`.
+(def- xa-par-push-word ((w i64) (sb !strbuf)) -> !strbuf
+  (case (fxshr w 56)
+    (0 sb) (1 (strbuf-push-byte! sb (fxand w 255))) (2 (strbuf-push-u16! sb w))
+    (3 (strbuf-push-byte! (strbuf-push-u16! sb w) (fxand (fxshr w 16) 255))) (4 (strbuf-push-u32! sb w))
+    (5 (strbuf-push-byte! (strbuf-push-u32! sb w) (fxand (fxshr w 32) 255)))
+    (6 (strbuf-push-u16! (strbuf-push-u32! sb w) (fxshr w 32))) (else (strbuf-push-u56! sb w))))
+
+;; Append `n` zero bytes to `sb`.
+(def- xa-par-push-zeros ((n i64) (sb !strbuf)) -> !strbuf
+  (if (fx<= n 0) sb (xa-par-push-zeros (fx- n 1) (strbuf-push-byte! sb 0))))
+
+;; Append code words `pvec[i..stop)` as raw bytes to `sb` (whose final length is `off` after the pending word `a`), joining
+;; them in `a` so that most appends are 7 bytes wide. `stop` is the next rel32 word, written as zeros; `(car st)` lists the
+;; relocations from it on and `(cdr st)` the reversed ones already passed, re-keyed by byte offset. Returns
+;; `(bytes . forward-rels)`.
+(def xa-par-join-code ((pvec i64-vec) (i i64) (stop i64) (a i64) (off i64) st (sb !strbuf))
+  (cond
+    ((fx< i stop)
+     (let* ((w (i64-vec-ref pvec i)) (b (fxshr w 56)) (c (fxshr a 56)) (k (fx- 7 c)))
+       (cond
+         ((fx< w 0)
+          (xa-par-join-code pvec (fx+ i 1) stop 0 (fx- off w) st (xa-par-push-zeros (fx- 0 w) (xa-par-push-word a sb))))
+         ((fx<= b k)
+          (xa-par-join-code pvec (fx+ i 1) stop
+            (fx+ (fx+ a (fxand w 504403158265495552)) (fxshl (fxand w 72057594037927935) (fxshl c 3))) (fx+ off b) st sb))
+         (t
+          (let ((lo (fxand w (fx- (fxshl 1 (fxshl k 3)) 1))))
+            (xa-par-join-code pvec (fx+ i 1) stop
+              (fxor (fxshl (fx- b k) 56) (fxshr (fxand w 72057594037927935) (fxshl k 3))) (fx+ off b) st
+              (strbuf-push-u56! sb (fxor a (fxshl lo (fxshl c 3))))))))))
+    ((not (fx= a 0)) (xa-par-join-code pvec i stop 0 off st (xa-par-push-word a sb)))
+    ((null (car st)) (cons (strbuf-to-str sb) (reverse (cdr st))))
+    (t
+     (let* ((rels (car st)) (n (i64-vec-len pvec)) (r1 (cdr rels)))
+       (xa-par-join-code pvec (fx+ i 1) (if (null r1) n (fx- (fx- n 1) (car (car r1)))) 0 (fx+ off 4)
+         (cons r1 (cons (cons off (cdr (car rels))) (cdr st))) (strbuf-push-u32! sb 0))))))
+
 ;; Frontend through the caps check and Layer A OTel stage with explicit `otel-p` (`cflags` slot 12), returning `#(mod1c mres0)`.
+;; Each stage tail-calls the next, so the parsed, expanded and prepared copies of a large program are garbage one by one.
 (def xa-air-prep-cmod-head-otel (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash mt-opts otel-p) (!jit !try)
   (let* ((cspec (xa-parse-caps-spec caps-str))
          (tfn (if (and (stringp trace-fn) (> (len trace-fn) 0)) trace-fn nil))
@@ -1911,9 +1950,22 @@
          (no-tc (and (not strict-tc) (not (null tc-mode))))
          (cflags1 (xa-cflags-with-mt (xa-cflags-with-tc cflags0 no-tc strict-tc) mt-opts))
          (cflags (if otel-p (xa-cflags-put12 cflags1 0 t nil) cflags1))
-         (mod-info0 (xa-air-shake-uforms-info forms nil nil))
-         (upm (if pre-p (cons (xa-nt-desugar-forms forms) (if (eq pre-p t) nil pre-p)) (xa-expand-user-macros-pm forms allow-stash nil)))
-         (uforms (car upm))
+         (xcmo2 (if (or o2 (not (null cflags))) (list o2 nil nil cflags) nil))
+         (mod0 (xa-cmod-upd (xa-cmod-new) :prof prof :pure (if pure t t) :o2 xcmo2)))
+    (xa-air-prep-head-expand forms (xa-air-shake-uforms-info forms nil nil)
+      (vec shk o2 mt-opts tfn no-std-hooks-p pre-p allow-stash) mod0)))
+
+;; Head stage 1: expand user macros (or desugar pre-expanded forms) of the parsed `forms`. `opts` is
+;; `#(shk o2 mt-opts trace-fn no-std-hooks-p pre-p allow-stash)`.
+(def- xa-air-prep-head-expand (forms mod-info0 opts mod0) (!jit !try)
+  (let ((pre-p (at opts 5)))
+    (xa-air-prep-head-std
+      (if pre-p (cons (xa-nt-desugar-forms forms) (if (eq pre-p t) nil pre-p)) (xa-expand-user-macros-pm forms (at opts 6) nil))
+      mod-info0 opts mod0)))
+
+;; Head stage 2: pick the stdlib roots the expanded program `(car upm)` needs, then embed and localize the stdlib.
+(def- xa-air-prep-head-std (upm mod-info0 opts mod0) (!jit !try)
+  (let* ((shk (at opts 0)) (tfn (at opts 3)) (no-std-hooks-p (at opts 4)) (uforms (car upm))
          (has-user-std (not (null (xa-prep-user-std-defs uforms nil))))
          (hmask (xa-air-needed-hook-mask uforms no-std-hooks-p has-user-std))
          (needs-plp (xa-air-rest-apply-plp-p uforms))
@@ -1922,19 +1974,29 @@
                          needs-plp
                          (not (null tfn))
                          (not (fx= (fxand hmask 96) 0))))
-         (pforms (xa-mod-localize-gen-privs (xa-prep-forms-opts uforms need-embed allow-stash) (cdr upm)))
-         (mod-info (xa-air-shake-mk-info mod-info0 pre-p pforms))
          ;; The portable runtime implements the other hooks itself. Let source reachability select just the
          ;; referenced prelude helpers instead of rooting the entire public prelude on any stdlib reference.
          (std-roots0 (xa-air-std-roots no-std-hooks-p (if (and shk no-std-hooks-p) 0 hmask) tfn))
-         (std-roots (if needs-plp (cons "xa-std-proper-list-p" std-roots0) std-roots0))
-         (mod0a (xa-cmod-new))
-         (xcmo2 (if (or o2 (not (null cflags))) (list o2 nil nil cflags) nil))
-         (mod0 (xa-cmod-upd mod0a :prof prof :pure (if pure t t) :o2 xcmo2))
-         (mod1r (xa-scan-top-loop-pre pforms mod0))
-         (mod1 (xa-rstl-lower-cmod mod1r))
-         (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 (null shk))))
-         (mod1o (xa-otel-frontend-stage mod1u nil nil))
+         (std-roots (if needs-plp (cons "xa-std-proper-list-p" std-roots0) std-roots0)))
+    (xa-air-prep-head-prep uforms (cdr upm) need-embed mod-info0 opts mod0 std-roots has-user-std)))
+
+;; Head stage 3: run the form passes over `uforms`, dropping it once `pforms` exists, and record module exports.
+(def- xa-air-prep-head-prep (uforms pm need-embed mod-info0 opts mod0 std-roots has-user-std) (!jit !try)
+  (let ((pforms (xa-mod-localize-gen-privs (xa-prep-forms-opts uforms need-embed (at opts 6)) pm)))
+    (xa-air-prep-head-scan pforms (xa-air-shake-mk-info mod-info0 (at opts 5) pforms) opts mod0 std-roots has-user-std)))
+
+;; Head stage 4: scan `pforms` into a checked module, then run the OTel stage and the shake.
+(def- xa-air-prep-head-scan (pforms mod-info opts mod0 std-roots has-user-std) (!jit !try)
+  (let ((shk (at opts 0)))
+    (xa-air-prep-head-shake
+      (xa-otel-frontend-stage
+        (xa-check-unique-mod (xa-check-fn-caps-mod (xa-rstl-lower-cmod (xa-scan-top-loop-pre pforms mod0)) (null shk)))
+        nil nil)
+      mod-info opts std-roots has-user-std)))
+
+;; Head stage 5: shake `mod1o`, check or defer the dropped user functions, check caps, and build the `-O2` table.
+(def- xa-air-prep-head-shake (mod1o mod-info opts std-roots has-user-std) (!jit !try)
+  (let* ((shk (at opts 0)) (o2 (at opts 1)) (mt-opts (at opts 2))
          (mod1s0 (xa-air-shake-mod-u mod1o shk (xa-air-mt-std-roots mt-opts mod1o std-roots) has-user-std
                    (if (eq shk 'keep-mod) (list nil nil (xa-air-shake-info-exp mod-info)) mod-info)))
          (has-exp (xa-air-shake-info-exp mod-info))

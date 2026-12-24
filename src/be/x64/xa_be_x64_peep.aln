@@ -738,9 +738,13 @@
          (xa-be-x64-peep-run-ex-u r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm (cons ins acc)))
         (1
          (xa-be-x64-peep-arm-1 ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
-                (2
-         (xa-be-x64-peep-arm-2 ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
-        (else (xa-be-x64-peep-run-ex-tail ins op r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))))))
+        (2 (xa-be-x64-peep-arm-2 ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
+        (5 (xa-be-x64-peep-arm-5 ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
+        (14 (xa-be-x64-peep-arm-14 ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
+        (145 (xa-be-x64-peep-arm-145 ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
+        ((3 4 6 7 8 10 13 15 22 28 148)
+         (xa-be-x64-peep-run-ex-tail ins op r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
+        (else (xa-be-x64-peep-run-ex-tail-b ins op r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))))))
 
 ;; Redundant `test d, d` after `setcc cc, d` (d zero-extended, flags unchanged since, per `last-flags`): the test's ZF is
 ;; `!cc`, so every following `cmov e|ne` up to the next flag writer reads cc / `!cc` of the setcc's own flags instead and
@@ -814,8 +818,6 @@
               ;; A later TEST of this same zero can reuse XOR's identical flags.
               (xa-be-x64-peep-run-ex-u r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 (cons 'logic r) back-m edge-cm (xa-cl3 163 r r acc))
               (xa-be-x64-peep-run-ex-u r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 (xa-be-x64-peep-flags-on-def last-flags r) back-m edge-cm (cons ins acc))))))))
-    (5
-     (xa-be-x64-peep-arm-5 ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
     (6
      (let (((ecm1 !map) (xa-be-x64-peep-record-edge-ex (nth 2 ins) copy-m slot-m const-m back-m edge-cm)))
        (xa-be-x64-peep-run-ex-u r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m ecm1 (cons ins acc))))
@@ -882,8 +884,6 @@
             (lf1 (xa-be-x64-peep-flags-on-def last-flags r)))
        (xa-be-x64-peep-run-ex-u (if fold (cdr r1) r1) ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm
          (cons (if fold (list 16 r lbl) ins) acc))))
-    (14
-     (xa-be-x64-peep-arm-14 ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
     (148
      (let* ((fls (if (pairp r1) (xa-be-x64-peep-fold-leasib-load ins (car r1)) nil))
             (d (if (null fls) (cadr ins) (nth 1 fls)))
@@ -895,8 +895,6 @@
             (lf1 (xa-be-x64-peep-flags-on-def last-flags d)))
        (xa-be-x64-peep-run-ex-u (if (null fls) r1 (cdr r1)) ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm
          (cons (if (null fls) ins fls) acc))))
-    (145
-     (xa-be-x64-peep-arm-145 ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
     (else (xa-be-x64-peep-run-ex-tail-b ins op r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))))
 
 ;; Sign-extend an integer immediate `v` to sub-64-bit AIR width `wty` ("i8"/"i16"/"i32"), matching `movsx`
@@ -1989,17 +1987,20 @@
           (t nil)))
       nil)))
 
+;; Try branch, mask, range, and store rewrites before the generic R2 rules.
 (def- xa-be-x64-pp-try-r25-26 (ins (op i64) r1 lt-m ref-m st32-m lpos-m (cur-i i64) no-mv-ret-p)
   (case op
-    (10 (let ((rf (xa-be-x64-pp-try-range-fold ins r1 lt-m ref-m no-mv-ret-p)))
-          (if (not (null rf)) rf (xa-be-x64-pp-try-unsign-nonneg ins r1 lt-m ref-m no-mv-ret-p))))
+    (10 (if (and (pairp r1) (or (fx= (car (car r1)) 5) (fx= (car (car r1)) 6)))
+          (let ((cc (cadr (car r1))))
+            (cond ((equal cc "l") (xa-be-x64-pp-try-range-fold ins r1 lt-m ref-m no-mv-ret-p))
+                  ((equal cc "ae") (xa-be-x64-pp-try-unsign-nonneg ins r1 lt-m ref-m no-mv-ret-p)) (t nil))) nil))
     (4
      (cond
-       ((and (numberp (nth 2 ins)) (not (f64p (nth 2 ins)))
+       ((and (pairp r1) (fx= (car (car r1)) 28) (numberp (nth 2 ins)) (not (f64p (nth 2 ins)))
              (>= (nth 2 ins) -9223372036854775808) (<= (nth 2 ins) 18446744073709551615)
-             (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5)) (pairp r1) (pairp (cdr r1))
+             (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5)) (pairp (cdr r1))
              (let ((r (nth 1 ins)) (t1 (car r1)) (j1 (cadr r1)))
-               (and (fx= (car t1) 28) (fx= (nth 1 t1) r) (fx= (nth 2 t1) r)
+               (and (fx= (nth 1 t1) r) (fx= (nth 2 t1) r)
                     (or (fx= (car j1) 5) (fx= (car j1) 6)) (or (equal (nth 1 j1) "e") (equal (nth 1 j1) "ne"))
                     (xa-be-x64-peep-local-lbl-p (nth 2 j1)) (xa-be-x64-pp-r2-flags-dead-lt-p (cddr r1) lt-m 16))))
         (let* ((r (nth 1 ins)) (k (nth 2 ins)) (j1 (cadr r1)) (cc (nth 1 j1)) (tgt (nth 2 j1))
@@ -2066,6 +2067,7 @@
        nil))
     (else nil)))
 
+;; Match the higher-numbered R2 opcodes, retaining volatile-store and register-liveness checks.
 (def- xa-be-x64-pp-try-r2-ex3-hi (ins (op i64) r1 lt-m st32-m no-mv-ret-p)
   (case op
     (94
@@ -2164,6 +2166,7 @@
        (t nil)))
     (else nil)))
 
+;; Apply R2 rules in priority order to the current instruction and its untouched suffix.
 (def- xa-be-x64-pp-try-r2-ex3 (ins r1 lt-m ref-m st32-m lpos-m (cur-i i64) no-mv-ret-p)
   (let ((op (car ins)))
     (case op
@@ -2214,9 +2217,12 @@
                 (cons (list (list 10 s (nth 2 nx))) (cdr r1))
                 (cons (list (list 22 (if (fx= (nth 1 nx) d) s (nth 1 nx)) (if (fx= (nth 2 nx) d) s (nth 2 nx)))) (cdr r1)))))
            (t
-            (let ((m2k (or (xa-be-x64-pp-try-mul2k1 ins r1 lt-m no-mv-ret-p)
-                           (if (eq no-mv-ret-p 'sr1) (xa-be-x64-pp-try-shbin-swap ins r1 lt-m no-mv-ret-p) nil))))
-              (if (not (null m2k)) m2k (xa-be-x64-pp-try-r2-extra ins op r1 lt-m no-mv-ret-p)))))))
+            (let* ((nx (if (pairp r1) (car (car r1)) -1))
+                   (m2k (or (and (fx= nx 34) (xa-be-x64-pp-try-mul2k1 ins r1 lt-m no-mv-ret-p))
+                            (and (fx>= nx 34) (fx<= nx 36) (eq no-mv-ret-p 'sr1)
+                                 (xa-be-x64-pp-try-shbin-swap ins r1 lt-m no-mv-ret-p)))))
+              (if (or m2k (not (or (fx= nx 35) (fx= nx 36) (fx= nx 141)))) m2k
+                (xa-be-x64-pp-try-r2-extra ins op r1 lt-m no-mv-ret-p)))))))
       (14
        (let ((m (if (and (not (fx= (nth 1 ins) (nth 2 ins))) (not (fx= (nth 2 ins) 4))
                          (fx>= (nth 3 ins) -268435456) (fx<= (nth 3 ins) 268435455))
@@ -2430,15 +2436,27 @@
             (xa-be-x64-pp-xmm-hi-dead-m mk (cdr xs) (fx- fuel 1)))
            (t nil))))))
 
-;; Standalone R2 post-liveness micro-peephole loop using a single `case op` jump table and pending slice.
+;; Reject impossible opcode pairs before entering the multi-argument R2 matchers. A jcc can also skip
+;; unreferenced labels. Keep single-instruction and variable-lookahead rules eligible unconditionally.
 (def- xa-be-x64-pp-r2-loop-ex3 (xs lt-m ref-m st32-m lpos-m (cur-i i64) single-ret-p pending acc chg)
   (if (null xs)
     (cons (if chg (xa-rev-prepend acc pending) nil) chg)
     (let* ((ins (car xs))
            (r1 (cdr xs))
-           (op (car ins)))
-      (case op
-        ((1 4 5 6 10 11 12 14 22 23 25 26 27 31 34 35 43 58 67 94 95 97 120 135 136 140 141 145 152 187 385 386)
+           (op (car ins))
+           (nx (if (pairp r1) (car (car r1)) -1)))
+      (if (case op
+            (1 (case nx ((10 22 28 31 34 35 36 43 61 136 141) t) (else nil)))
+            (4 (or (fx= nx 10) (fx= nx 22) (fx= nx 28)))
+            ((5 6) (or (fx= nx 0) (fx= nx 7) (fx= nx 8) (fx= nx 51)))
+            ((10 22) (or (fx= nx 5) (fx= nx 6)))
+            ((23 25 26 27) (fx= nx 1))
+            (34 (case nx ((1 11 12 23 56) t) (else nil)))
+            (35 (or (fx= nx 31) (fx= nx 163) (fx= nx 28)))
+            ((95 97) (fx= nx 152)) (135 (fx= nx 145)) (140 (fx= nx 141)) (141 (fx= nx 39))
+            (145 (case nx ((3 43 136 145) t) (else nil))) (187 (fx= nx 56))
+            ((11 12 14 31 43 58 67 94 120 136 152 385 386) t)
+            (else nil))
           (let ((m
                   (if (and (fx= op 140) (pairp r1) (fx= (car (car r1)) 141) (fx= (nth 2 ins) (nth 1 (car r1)))
                            (xa-be-x64-pp-r2-dead-sr-p (nth 2 ins) (cdr r1) lt-m single-ret-p 40))
@@ -2459,8 +2477,8 @@
               (let ((a1 (xa-be-x64-br-flush pending xs acc)))
                 (xa-be-x64-pp-r2-loop-ex3 (cdr m) lt-m ref-m st32-m lpos-m
                   (fx+ cur-i (xa-be-x64-pp-r2-adv-cnt xs (cdr m) 0)) single-ret-p (cdr m)
-                  (if (null (car m)) a1 (append (car m) a1)) t)))))
-        (else (xa-be-x64-pp-r2-loop-ex3 r1 lt-m ref-m st32-m lpos-m (fx+ cur-i 1) single-ret-p pending acc chg))))))
+                  (if (null (car m)) a1 (append (car m) a1)) t))))
+        (xa-be-x64-pp-r2-loop-ex3 r1 lt-m ref-m st32-m lpos-m (fx+ cur-i 1) single-ret-p pending acc chg)))))
 
 (def- xa-be-x64-pp-r2-adv-cnt (xs tail (k i64)) -> i64
   (if (or (null xs) (eq xs tail)) k (xa-be-x64-pp-r2-adv-cnt (cdr xs) tail (fx+ k 1))))

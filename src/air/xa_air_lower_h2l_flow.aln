@@ -1902,8 +1902,9 @@
                 ((and (fx= c0 104) (or (and (fx= ol 8) (equal op "h.fx.add")) (and (fx= ol 5) (equal op "h.add"))))
                  (let ((ml1 (xa-air-wproof-lin-add-off op ins subst valtbl blocks (xa-air-h2l-bce-add-fact op ins subst valtbl blocks ml))))
                    (xa-air-h2l-vs-insts insts (fx+ i 1) n subst valtbl blocks data-map cse-ok avail ml1 nplain nvne nacc)))
-                ((or (and (fx= c0 104) (or (and (fx= ol 9) (equal op "h.vec.ref")) (and (fx= ol 10) (equal op "h.str.byte"))))
-                     (and (fx= c0 99) (fx= ol 7) (equal op "call.rt")))
+                ((and (fx> (map-len ml) 0)
+                      (or (and (fx= c0 104) (or (and (fx= ol 9) (equal op "h.vec.ref")) (and (fx= ol 10) (equal op "h.str.byte"))))
+                          (and (fx= c0 99) (fx= ol 7) (equal op "call.rt"))))
                  (let* ((vr (xa-air-h2l-bce-var-read op ins subst valtbl blocks))
                         (nacc2 (if (and (not (null vr)) (xa-air-h2l-bce-inb-p (car vr) (cdr vr) ml))
                                  (vec-set nacc 1 (xa-sb-put (car (car (vec-ref ins 1))) t (vec-ref nacc 1)))
@@ -2568,15 +2569,17 @@
   (if (eq cls 'none)
     nil
     (let* ((blocks (xa-air-fn-blocks fn))
-           (cr (xa-air-opt-blks-pri-v blocks (xa-air-fn-blkidx fn)))
-           (preds-m (nth 0 cr))
-           (idom (nth 2 cr))
+           (one-p (fx= (vec-len blocks) 1))
+           (cr (if one-p nil (xa-air-opt-blks-pri-v blocks (xa-air-fn-blkidx fn))))
+           (preds-m (if one-p (vec nil) (nth 0 cr)))
+           (rpo (if one-p '(0) (nth 1 cr)))
+           (idom (if one-p (map) (nth 2 cr)))
            (tw-efs (xa-air-wproof-twin-facts fn))
            (tw-seed (if (null tw-efs) nil (xa-air-h2l-vs-twin-seed tw-efs (xa-air-fn-params fn) (map) (map))))
            (vsubst (if (null tw-seed) subst
                      (xa-air-wproof-param-alias blocks 1 (vec-len blocks)
                        (xa-air-wproof-l-edges blocks 0 (vec-len blocks) (map)) subst)))
-           (acc (xa-air-h2l-vs-fix-walk (nth 1 cr) blocks idom preds-m vsubst valtbl data-map (eq cls 'ok) (map) 0 tw-seed))
+           (acc (xa-air-h2l-vs-fix-walk rpo blocks idom preds-m vsubst valtbl data-map (eq cls 'ok) (map) 0 tw-seed))
            (cse (vec-ref acc 0)))
       (cons cse (vec cse (vec-ref acc 1) (map) (map) idom (vec-ref acc 3) (map) (map) (vec-ref acc 4)
                   (vec-ref acc 5) (vec-ref acc 6))))))
@@ -2847,10 +2850,11 @@
              (o1-big-p 'o1-big)
              (t nil)))
          (uvals0 (if (nth 6 sr) (xa-air-h2l-reserve-params fparams valtbl) nil))
+         (ublks0 (if (nth 10 sr) blkidx nil))
          (st0a (xa-air-h2l-st-set-x64
                  (xa-air-h2l-st-set-o2
                    (xa-air-h2l-st-set-elidebox
-                     (xa-air-h2l-st-set-kinds (xa-air-h2l-mk-st uvals0 blkidx subst0) kmap1
+                     (xa-air-h2l-st-set-kinds (xa-air-h2l-mk-st uvals0 ublks0 subst0) kmap1
                        (if (xa-air-v-has-attr-p fattrs "fs-h2l") (put data-map 'xa-h2l-fs t) data-map))
                      elide-m)
                    o2-p)
@@ -2866,8 +2870,7 @@
                      (xa-air-h2l-fuse-blocks blocks nb blkidx (car escan) (cdr escan))))))
          (st0b (cond
                  (has-reg (xa-air-h2l-st-set-traptype st0v 'no-share))
-                 ((or (xa-air-v-has-attr-p fattrs "tgt-wasm")
-                      (not (xa-air-h2l-multi-fix-chk-p blocks 0 nb 0)))
+                 ((or (xa-air-v-has-attr-p fattrs "tgt-wasm") (not (nth 11 sr)))
                   (xa-air-h2l-st-set-traptype st0v (list (cons "no-i64" nil))))
                  (t st0v)))
          (fpn (if (fx= (map-len conv0) 0) nil (xa-air-h2l-fp-names (map-keys conv0) (nth 1 fsel) (map) (map) st0b)))

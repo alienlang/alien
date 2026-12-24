@@ -2216,6 +2216,18 @@
          (xa-chk-case-cls-raw (cdr cls) (xa-ffi-push-any (cdr cl) acc))
          (xa-chk-case-cls-raw (cdr cls) (cons cl acc)))))))
 
+;; Keep only possible internal symbols, literals requiring normalization and compound expressions.
+;; No validation error may precede the improper-list check or reverse the order of pending checks.
+(def- xa-fe-push-args (xs acc)
+  (cond
+    ((null xs) acc)
+    ((not (pairp xs)) (error "Malformed expression: improper argument list"))
+    (t (let ((x (car xs)))
+         (xa-fe-push-args (cdr xs)
+           (if (or (pairp x) (vecp x) (f64p x)
+                   (and (symbolp x) (let ((s (str x))) (and (fx>= (len s) 5) (fx= (at s 0) 95)))))
+             (cons x acc) acc))))))
+
 ;; Explicit-stack expression validator and feature-flag scanner for non-top-level forms; checks special-form
 ;; shapes/forbidden symbols and tracks literal-normalization (bit 1) and macro-expansion (bit 4) flags.
 (def- xa-fe-scan-expr (stk flags)
@@ -2237,7 +2249,7 @@
                 (let ((n (xa-chk-plen args 0)))
                   (if (or (fx< n 2) (fx> n 3))
                     (if (fx< n 0) (error "Malformed if: improper argument list") (error "Malformed if"))
-                    (xa-fe-scan-expr (xa-ffi-push-any args rem) flags))))
+                    (xa-fe-scan-expr (xa-fe-push-args args rem) flags))))
                (let
                 (let ((n (xa-chk-plen args 0)))
                   (cond
@@ -2287,7 +2299,7 @@
                ((and or progn values catch-return)
                 (if (fx< (xa-chk-plen args 0) 0)
                   (error (cat "Malformed " (cat (str hd) ": improper argument list")))
-                  (xa-fe-scan-expr (xa-ffi-push-any args rem) flags)))
+                  (xa-fe-scan-expr (xa-fe-push-args args rem) flags)))
                (->>
                 (let ((n (xa-chk-plen args 0)))
                   (cond
@@ -2304,10 +2316,10 @@
                (else
                 (let* ((raw (str hd)) (n (len raw)))
                   (cond
-                    ((fx= n 0) (xa-fe-scan-expr (xa-chk-push-proper-list args rem) flags))
+                    ((fx= n 0) (xa-fe-scan-expr (xa-fe-push-args args rem) flags))
                     ((fx= (at raw 0) 95)
                      (xa-fe-scan-expr rem (xa-fe-scan-form hd (string-downcase raw) args nil nil flags)))
-                    ((or (fx< n 2) (fx> n 16)) (xa-fe-scan-expr (xa-chk-push-proper-list args rem) flags))
+                    ((or (fx< n 2) (fx> n 16)) (xa-fe-scan-expr (xa-fe-push-args args rem) flags))
                     (t
                      (case (at raw 0)
                        ((65 66 67 68 69 70 73 76 77 79 80 81 82 83 85 86 87)
@@ -2315,8 +2327,9 @@
                        ((97 98 99 100 101 102 105 108 109 111 112 113 114 115 117 118 119)
                         (if (xa-str-has-upper-p raw 1 n)
                           (xa-fe-scan-expr rem (xa-fe-scan-form hd (string-downcase raw) args nil nil flags))
-                          (xa-fe-scan-expr (xa-chk-push-proper-list args rem) (xa-fe-flag-set flags 4 (xa-mpat-bform-name-p raw)))))
-                       (else (xa-fe-scan-expr (xa-chk-push-proper-list args rem) flags))))))))
+                          (xa-fe-scan-expr (xa-fe-push-args args rem)
+                            (if (and (fx= (fxand flags 4) 0) (xa-mpat-bform-name-p raw)) (fxor flags 4) flags))))
+                       (else (xa-fe-scan-expr (xa-fe-push-args args rem) flags))))))))
              (xa-fe-scan-expr (xa-chk-push-proper-list expr rem) flags))))))))
 
 ;; Fused frontend validator/scanner for top-level `def`/`defun` forms checking internal ops, types, and pass-need flags.

@@ -573,12 +573,19 @@
 
 ;; Checks whether any block in `rpo` contains an h.case instruction whose arm targets must remain live.
 (def xa-air-opt-rpo-has-hcase-p (rpo (blocks vec)) -> bool
-  (if (null rpo)
-    nil
-    (let ((insts (xa-air-blk-insts (vec-ref blocks (car rpo)))))
-      (if (xa-air-opt-insts-has-hcase-p insts 0 (vec-len insts))
-        t
-        (xa-air-opt-rpo-has-hcase-p (cdr rpo) blocks)))))
+  (xa-air-opt-case-scan rpo blocks blocks 0 0))
+
+;; Fuse the reachability and instruction loops to avoid calls on short or empty blocks.
+;; With i == n the current instruction vector is unused; no empty vector is needed for the first step.
+(def- xa-air-opt-case-scan (rpo (blocks vec) (iv vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx< i n)
+     (let ((op (vec-ref (vec-ref iv i) 2)))
+       (if (if (stringp op) (and (fx= (len op) 6) (fx= (byte op 0) 104) (equal op "h.case")) (eq op 'h.case))
+         t (xa-air-opt-case-scan rpo blocks iv (fx+ i 1) n))))
+    ((null rpo) nil)
+    (t (let ((is (xa-air-blk-insts (vec-ref blocks (car rpo)))))
+         (xa-air-opt-case-scan (cdr rpo) blocks is 0 (vec-len is))))))
 
 ;; True for a packed `f64` / `f32` vector setter routine (in place or copying): it reads only the `f64` payload of its
 ;; lane value (the third argument) and stores it raw.
@@ -756,7 +763,7 @@
 
 ;; Fills a dense RPO rank table in place: slot `b` holds block `b`'s rank (-1 when unreachable) and the last slot the
 ;; number of reachable blocks.
-(def- xa-air-opt-rn-fill (rpo (idx i64) (v !i64-vec)) -> !i64-vec
+(def xa-air-opt-rn-fill (rpo (idx i64) (v !i64-vec)) -> !i64-vec
   (if (null rpo)
     (i64-vec-set v (fx- (i64-vec-len v) 1) idx)
     (xa-air-opt-rn-fill (cdr rpo) (fx+ idx 1) (i64-vec-set v (car rpo) idx))))
@@ -776,7 +783,10 @@
     (get rn b)))
 
 ;; True when block `b` is reachable in a rank table.
-(def xa-air-opt-rn-has (rn b) (if (i64-vecp rn) (not (null (xa-air-opt-rn-get rn b))) (has rn b)))
+(def xa-air-opt-rn-has (rn b)
+  (if (i64-vecp rn)
+    (and (numberp b) (fx>= b 0) (fx< b (fx- (i64-vec-len rn) 1)) (fx>= (i64-vec-ref rn b) 0))
+    (has rn b)))
 
 ;; Number of reachable blocks recorded in a rank table.
 (def xa-air-opt-rn-count (rn) (if (i64-vecp rn) (i64-vec-ref rn (fx- (i64-vec-len rn) 1)) (map-len rn)))
@@ -820,10 +830,20 @@
                        (t succs))))
              (xa-air-v-dfs-rpo-loop (list (cons 0 s0)) (put (map) 0 t) nil sm))))))))
 
-;; Computes reachable RPO ordering and block-to-RPO-rank map from entry block 0, skipping instruction scans when no handler exists.
+;; Use the final rank buffer as the DFS stack and visit set on ordinary native CFGs. Keep the general
+;; successor walk for handlers, missing indices and graphs outside the 15-bit link range.
 (def xa-air-opt-blks-rpo-opt (blocks blkidx has-hnd)
-  (let ((rpo (xa-air-opt-rpo-dense blocks blkidx has-hnd nil)))
-    (cons rpo (xa-air-opt-rpo-rank rpo (vec-len blocks)))))
+  (let* ((nb (vec-len blocks))
+         (size (fx+ nb 1)))
+    (if (and (not has-hnd)
+          (fx> nb 1)
+          (fx<= nb 32766)
+          (mapp blkidx)
+          (not (xa-stage0-p))
+          (xa-dense-alloc-ok-p size))
+      (xa-air-opt-rpo-thread 0 32767 (i64-vec-make size -1) nil blocks blkidx nil)
+      (let ((rpo (xa-air-opt-rpo-dense blocks blkidx has-hnd nil)))
+        (cons rpo (xa-air-opt-rpo-rank rpo nb))))))
 
 ;; Computes reachable RPO ordering and block-to-RPO-rank map from entry block 0 without full CFG/idom.
 (def xa-air-opt-blks-rpo (blocks blkidx)
@@ -957,12 +977,15 @@
                    (xa-air-opt-blks-rpo-opt blocks blkidx t)
                    rr0))
              (rpo (car rr))
-             (rpo-num (cdr rr)))
-        (if (fx= (xa-air-opt-rn-count rpo-num) nb)
+             (rpo-num (cdr rr)) (nr (xa-air-opt-rn-count rpo-num)))
+        (if (fx= nr nb)
           (list blocks blkidx nil rpo)
-          (let* ((pr (xa-air-opt-prune-renum-loop blocks 0 nb rpo-num 0 nil (map) (xa-air-opt-idm-init nb)))
-                 (nrpo (xa-air-opt-remap-rpo rpo (xa-air-opt-idm-table nb rpo-num nil (nth 2 pr)) nil)))
-            (list (nth 0 pr) (nth 1 pr) t nrpo)))))))
+          (let* ((dense (and (i64-vecp rpo-num) (fx= (i64-vec-len rpo-num) (fx+ nb 1)) (fx>= (i64-vec-ref rpo-num 0) 0)
+                             (not (xa-stage0-p)) (xa-dense-alloc-ok-p nb) (xa-dense-alloc-ok-p nr)))
+                 (pr (if dense (xa-air-opt-prune-dense blocks 0 nb rpo-num 0 (vec-make nr nil) (map) (i64-vec-make nb -1))
+                       (xa-air-opt-prune-renum-loop blocks 0 nb rpo-num 0 nil (map) (xa-air-opt-idm-init nb))))
+                 (ids (if dense (nth 2 pr) (xa-air-opt-idm-table nb rpo-num nil (nth 2 pr)))))
+            (list (car pr) (cadr pr) t (xa-air-opt-remap-rpo rpo ids nil))))))))
 
 ;; Prunes unreachable blocks without a precomputed RPO, returning `(blocks blkidx changed-p)`.
 (def xa-air-opt-prune-unreachable-core (blocks blkidx)

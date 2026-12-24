@@ -305,10 +305,7 @@
                     (if (or (xa-be-x64-fr-frameless-p fr)
                             (not (eq (vec-ref fr 0) 'x64-frame)))
                       nil (fx+ (xa-be-x64-fr-tmp0 fr) 15))))
-           (safe-slot-min
-             (cond (has-fp-get-p 0)
-                   ((fx< (xa-be-x64-fr-alloca-base fr) 0) (xa-be-x64-fr-tmp3 fr))
-                   (t -1000000000)))
+           (safe-slot-min (cond (has-fp-get-p 0) ((fx< (xa-be-x64-fr-alloca-base fr) 0) (xa-be-x64-fr-tmp3 fr)) (t -1000000000)))
            ;; Forward function-invariant entry spill slots to callee-saved regs holding the same entry value before peep.
            (ir0 (xa-be-x64-fwd-const-slots ir-list (car ref-m) fr safe-slot-min has-fp-get-p))
            ;; Because all jump-table targets are non-local string labels and seeded into ref0, unreferenced numeric
@@ -333,9 +330,12 @@
            (p4a (if (fx= (fxand opm 1) 0) p3h (xa-be-x64-mv-fwd-elim p3h ref0 sv-m)))
            (p4 (if (fx= (fxand opm 1) 0) p4a (xa-be-x64-dead-mv-clear p4a fr sv-m)))
            (p4x (let ((s (if (fx= (fxand opm 4) 0) p4 (xa-be-x64-xs-peep p4 fr has-fp-get-p safe-slot-min)))) (if (fx= (fxand opm 8) 0) s (xa-be-x64-fwd-imm-ovf-stores s safe-slot-min))))
-           (p4n0 (if (fx= (fxand opm 8) 0) p4x (xa-be-x64-drop-noop-tmpsave p4x fr safe-slot-min has-fp-get-p)))
+           (mode (if (or (fx= (fxand opm 8) 0) has-fp-get-p (xa-be-x64-fr-frameless-p fr)) 0
+                   (xa-be-x64-peep-slot-mode p4x fr safe-slot-min
+                     (if (xa-be-x64-fr-counted-p fr) (fx- -8 (fx* 8 (xa-be-x64-fr-n-tot fr))) -8) 0)))
+           (p4n0 (if (fx= mode 2) (xa-be-x64-drop-noop-tmpsave p4x fr safe-slot-min nil) p4x))
            (p4n (if (and has-spills-p (fx>= tot-b 48)) (xa-be-x64-fwd-slot-loads p4n0 safe-slot-min nil t) p4n0)))
-      (if (fx= (fxand opm 8) 0) p4n (xa-be-x64-dead-slot-stores p4n fr safe-slot-min has-fp-get-p)))))
+      (if (fx= mode 0) p4n (xa-be-x64-dead-slot-stores p4n fr safe-slot-min nil)))))
 ;; Parse emitted x86-64 prologue after `(1 5 4)` (`mov rbp, rsp`), returning `(frame-off . body-tail)` or nil.
 ;; Pre-prologue branches (`5`/`6`) must target external non-local labels (e.g. `rt_sb_stack_err`), never local body labels.
 (def- xa-be-x64-r2s-prologue (xs (seen-fp bool) (off i64))

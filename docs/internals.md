@@ -372,7 +372,7 @@ Alien's frontend ([`src/comp/xa_comp_mac.aln`](../src/comp/xa_comp_mac.aln), [`s
 - **Type alias expansion (`xa-ta-*`)**: Runs **before [`xa-mac-collect-structs`](../src/comp/xa_comp_mac_struct.aln#L1194)**, validating alias headers, rejecting direct/mutual cycles and arity mismatches, and expanding `(type ...)` references across `struct`, `data`, `def`, `lambda`, `bind`/`mv-let`, and `let`/`let*`/`par-let` annotations before macro/struct expansion.
 - **Declaration and expression validation**: The frontend rejects duplicate `struct` or `data` type names and collisions between them. Dotted lists are valid data, but an application or `recv-match` clause list must have a proper argument list. The macro and validation passes diagnose malformed syntax before code generation.
 - **Unified generic, nullable, tuple, future, multi-value & effect checker (`xa-gtyp-*`)**: Runs
-  unification-based checking ([`xa-gtyp-check-mod-lim`](../src/comp/xa_comp_types_chk.aln#L1404)) over
+  unification-based checking ([`xa-gtyp-check-mod-lim`](../src/comp/xa_comp_types_chk.aln#L1399)) over
   parameterized containers (`(vec T)`, `(list T)`, `(pvec T)`, `(map K V)`, `(pair A B)`, `(!vec T)`,
   `(!map K V)`), nullable `(? T)` (collapsing `(? (? T))`) with flow-sensitive predicate narrowing
   (`xa-gtyp-narrow-env-loop` / `xa-gtyp-narrow-pred-type`), fixed-arity heterogeneous `(tuple T1 T2 ...)`
@@ -444,7 +444,7 @@ Alien's frontend ([`src/comp/xa_comp_mac.aln`](../src/comp/xa_comp_mac.aln), [`s
     and a raw-struct forgery is impossible by construction.
   - Lowered once by AIR ([`xa-air-l-emit-one-retguard`](../src/air/xa_air_lower.aln#L2374),
     [`xa-air-l-emit-tup-retguard`](../src/air/xa_air_lower.aln#L2080),
-    [`xa-air-l-cmod-struct-guard-expr`](../src/air/xa_air_lower_mod.aln#L262) in
+    [`xa-air-l-cmod-struct-guard-expr`](../src/air/xa_air_lower_mod.aln#L259) in
     [`src/air/xa_air_lower.aln`](../src/air/xa_air_lower.aln)), so x86-64 and AArch64 enforce identical
     checks, and mirrored by `alien-eval`
     ([`tools/eval/xa_eval_types.aln`](../tools/eval/xa_eval_types.aln)). Closed-world `def-` functions drop
@@ -453,7 +453,7 @@ Alien's frontend ([`src/comp/xa_comp_mac.aln`](../src/comp/xa_comp_mac.aln), [`s
   - [`xa-cflags-with-tc`](../src/xa_comp_mod.aln#L95) manages `cflags` slot 6 (`no-tc`) and slot 8 (`strict-tc`) while preserving slots `0..5` and slot 7 (`pend`). Setting both slot 6 and slot 8 raises `CLI error: --strict-types cannot be combined with --no-typecheck`. `--strict-types` is also whitelisted in portable AIR [`rt_cli_is_bool_flag`](../src/xa_air_rt_w1_sys.aln#L446) ([`src/xa_air_rt_w1_sys.aln`](../src/xa_air_rt_w1_sys.aln)).
   - `--no-typecheck` ([`xa-cmod-no-typecheck-p`](../src/xa_comp_mod.aln#L242)) skips offline type-inference
     rounds ([`xa-typ-infer-round`](../src/comp/xa_comp_types.aln#L1002)), `XIF1` type merges, static
-    typechecking ([`xa-typ-chk-defuns`](../src/comp/xa_comp_types_chk.aln#L1434), the `xa-gtyp-*` checker,
+    typechecking ([`xa-typ-chk-defuns`](../src/comp/xa_comp_types_chk.aln#L1429), the `xa-gtyp-*` checker,
     and the `-O2` type precheck), and the `-O2` `f64` dual-entry signature table
     ([`xa-o2-attach-f64abi`](../src/comp/xa_comp_o2_rewrite.aln#L1593)); it also turns off closed-world
     `def-` guard elision and the unboxed `f64` internal calling convention (dual entries included), while
@@ -697,7 +697,7 @@ Alien-S v2 -->  AIR-L (portable machine words, explicit traps/safepoints/effects
   operand is a proven struct parameter, typed call result or checked field, or carries a dominating
   lowering-time shape proof (an earlier inlined accessor of the same value, the non-nil edge of a nil test
   on a `(? S)` call result or field, or the synthesized `(or (null p) S)` guard of an exported `(? S)`
-  parameter; [`xa-air-opt-kb-sp-call`](../src/air/opt/xa_air_opt_kb.aln#L2160), checked by a bounded
+  parameter; [`xa-air-opt-kb-sp-call`](../src/air/opt/xa_air_opt_kb.aln#L2156), checked by a bounded
   backward walk over the finished blocks), and otherwise run inline with a cold call to the accessor on
   failure, so every error is the accessor's own
   ([`xa-air-l-emit-sacc-inline`](../src/air/xa_air_lower_plan.aln#L1146)).
@@ -744,7 +744,7 @@ Alien-S v2 -->  AIR-L (portable machine words, explicit traps/safepoints/effects
   contain GC pointers, and flat `!vec` sets reuse it through the generational write barrier. An update whose
   container argument is an `if`/`cond`/`case`/`progn`/`let`/`let*` join whose every arm yields a uniquely
   owned container of one kind is lowered in place too
-  ([`xa-air-l-uniq-expr-base`](../src/air/xa_air_lower_expr.aln#L549)). Read-only borrows `(&T)`
+  ([`xa-air-l-uniq-expr-base`](../src/air/xa_air_lower_expr.aln#L538)). Read-only borrows `(&T)`
   ([`src/comp/xa_comp_borrow.aln`](../src/comp/xa_comp_borrow.aln)) give a `def` parameter the uniqueness
   slot `(bor . base)` (every unique-slot consumer tests `stringp`, so a borrow never counts as unique);
   in a checked body a borrowed read outside a borrow position is the value `(ubor base uid name fname)`,

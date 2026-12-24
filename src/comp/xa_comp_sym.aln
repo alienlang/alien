@@ -355,9 +355,9 @@
 ;; branch, or `nil` when the test proves nothing.
 (def xa-sym-mono-eq-fact (hn args env funs mset truth)
   (cond
+    ((null (and (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))) nil)
     ((null (xa-str-in (xa-bi-name hn) "eq" "equal")) nil)
     ((and (null (xa-bi-alias-p hn)) (or (xa-sb-has-p hn env) (xa-sb-has-p hn funs))) nil)
-    ((null (and (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))) nil)
     (t
      (let ((pr (xa-sym-eq-test-pair args mset)))
        (if (or (null pr) (null (xa-sb-has-p (car pr) env)))
@@ -1813,16 +1813,18 @@
                                    ((and f-ok (equal cop "l.eq") (fx= kv 0)) (xa-air-r5ss-ldom-add ldom lv fid 1)) (t ldom)))) (t ldom))))))
           (xa-air-r5ss-br-scan blks (fx+ b 1) nb bi preds-m it euler def-m lm nn nd1 ld1))))))
 
-;; Register-only (5-arg) dense `!vec` terminator-edge predecessor recorder for `xa-air-opt-gvn-preds-v`.
-(def- xa-air-opt-gvn-pv-targs (targs (b i64) (nblks i64) blkidx (pv !vec)) -> !vec
+;; Register-only (6-arg) dense `!vec` terminator-edge predecessor recorder for `xa-air-opt-gvn-preds-v`. `nxt` is the
+;; label of block `b + 1` (or 0): the usual fallthrough target needs no `blkidx` lookup.
+(def- xa-air-opt-gvn-pv-targs (targs (b i64) (nblks i64) blkidx (pv !vec) nxt) -> !vec
   (if (null targs) pv
     (let* ((a (car targs)) (tag (if (pairp a) (car a) nil))
-           (s (cond ((eq tag 'blk-ref) (get blkidx (nth 1 a)))
-                    ((eq tag 'sw-arm) (let ((br (nth 2 a))) (if (eq (xa-air-v-op-tag br) 'blk-ref) (get blkidx (nth 1 br)) nil))) (t nil))))
+           (br (cond ((eq tag 'blk-ref) a) ((eq tag 'sw-arm) (let ((r (nth 2 a))) (if (eq (xa-air-v-op-tag r) 'blk-ref) r nil))) (t nil)))
+           (nm (if (null br) nil (nth 1 br)))
+           (s (cond ((null br) nil) ((eq nm nxt) (fx+ b 1)) (t (get blkidx nm)))))
       (xa-air-opt-gvn-pv-targs (cdr targs) b nblks blkidx
         (if (and (numberp s) (fx>= s 0) (fx< s nblks))
           (let ((prev (vec-ref pv s))) (if (or (eq prev 'handler) (and (pairp prev) (fx= (car prev) b))) pv (vec-set pv s (cons b prev))))
-          pv)))))
+          pv) nxt))))
 ;; Register-only (5-arg) dense `!vec` handler-target marker for `h.catch.enter` operands.
 (def- xa-air-opt-gvn-pv-ab (ab-args (nblks i64) blkidx (pv !vec)) -> !vec
   (if (null ab-args) pv
@@ -1842,7 +1844,8 @@
 (def- xa-air-opt-gvn-pv-rpo (rpo (blocks vec) (nblks i64) blkidx scan-insts-p (pv !vec))
   (if (null rpo) pv
     (let* ((nb (car rpo)) (blk (vec-ref blocks nb)) (term (vec-ref blk 5))
-           ((pv1 !vec) (if (null term) pv (xa-air-opt-gvn-pv-targs (vec-ref term 2) nb nblks blkidx pv))))
+           ((pv1 !vec) (if (null term) pv (xa-air-opt-gvn-pv-targs (vec-ref term 2) nb nblks blkidx pv
+                                                       (if (fx< (fx+ nb 1) nblks) (vec-ref (vec-ref blocks (fx+ nb 1)) 2) 0)))))
       (if (not scan-insts-p) (xa-air-opt-gvn-pv-rpo (cdr rpo) blocks nblks blkidx nil pv1)
         (let* ((is (vec-ref blk 4)) ((pv2 !vec) (xa-air-opt-gvn-pv-insts is 0 (vec-len is) nblks blkidx pv1)))
           (if (fx= (vec-len pv2) 0) nil (xa-air-opt-gvn-pv-rpo (cdr rpo) blocks nblks blkidx t pv2)))))))

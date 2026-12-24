@@ -1247,8 +1247,6 @@
     (xa-push-u64-raw filesz)
     (xa-push-u64-raw memsz)
     (xa-push-u64-raw 4096)))
-;; Return the non-negative magnitude of an integer for branch-relaxation distance bounds.
-(def- xa-abs-val (n) (if (< n 0) (- 0 n) n))
 ;; Pre-relaxation pass recording each label's initial vaddr and cumulative alignment-directive count.
 (def- xa-pass1-align-loop (insts pos vbase acnt tbl)
   (if (null insts)
@@ -1263,8 +1261,8 @@
             (t (xa-pass1-align-loop (cdr insts) (fx+ pos sz) vbase acnt tbl))))))))
 ;; Bound rel8 using the full signed range, accounting for the branch's own shrink on forward edges.
 ;; Intervening instructions never grow; each alignment directive adds <= 15B (align32 counts as 3, align64 as 5).
-(def- xa-rel8-span-p (dst pos aligns near-size)
-  (let* ((gap (fx- dst pos)) (pad (fx* (xa-abs-val aligns) 15)))
+(def- xa-rel8-span-p ((dst i64) (pos i64) (aligns i64) (near-size i64)) -> bool
+  (let* ((gap (fx- dst pos)) (pad (fx* (if (fx< aligns 0) (fx- 0 aligns) aligns) 15)))
     (if (fx> gap 0) (fx<= (fx+ (fx- gap near-size) pad) 127) (fx<= (fx+ (fx- 2 gap) pad) 128))))
 ;; Test a branch's short displacement against the pre-relaxation label table.
 (def- xa-can-short-br-p (lbl va acnt tbl near-size)
@@ -1492,7 +1490,7 @@
 (def xa-stream-no-short-br-p (insts)
   (cond
     ((null insts) t)
-    ((let ((op (car (car insts)))) (or (equal op 6) (equal op 8))) nil)
+    ((let ((op (car (car insts)))) (or (eq op 6) (eq op 8))) nil)
     (t (xa-stream-no-short-br-p (cdr insts)))))
 ;; Fused pass-1 scan over one function's numeric IR. The public cursor is a byte run since the last event;
 ;; the inner loop keeps the run's origin fixed and only computes its length when it records an event.
@@ -2041,14 +2039,23 @@
     ((null rels) (i64-vec-from-list nil))
     ((null tbl) (error (cat "Unknown x86 label: " (xa-gas-lbl (car (cdr (car rels)))))))
     (t (xa-stream-resolve-rels-fill rels 0 last cvbase tbl (i64-vec-make (fx* (xa-list-len rels) 2) 0)))))
-;; Produce a patched (pvec rvec) pair for an XAO cached code chunk against the final global label map.
-(def- xa-stream-resolve-chunk (el tbl)
-  (let* ((pvec (at el 0))
-         (plen (at el 1))
-         (rels (at el 2))
-         (cvbase (at el 3))
-         (rvec (xa-stream-resolve-rels rels (fx- plen 1) cvbase tbl nil)))
-    (vec pvec rvec)))
+;; Copy the bytes of compacted chunk `pk` (see `xa-par-pack-sst`) from `pos` on into `sb`, patching the rel32 fields of its
+;; records `i..n-1`; static-quote labels come from `quos` in order.
+(def- xa-stream-patch-packed (pk quos (i i64) (n i64) (pos i64) (cvbase i64) tbl (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str (strbuf-push-str! sb (sub (at pk 0) pos (len (at pk 0)))))
+    (let* ((rec (i64-vec-ref (at pk 1) i)) (k (fxshr rec 36)) (quo-p (fx= k 16777215)) (off (fxand rec 268435455))
+           (lbl (if quo-p (car (cdr (car quos))) (vec-ref (at pk 2) k)))
+           (rel (xa-chk-i32-lbl (fx- (xa-lookup-label lbl tbl) (fx+ (fx+ cvbase off) (fxand (fxshr rec 28) 255))) lbl)))
+      (xa-stream-patch-packed pk (if quo-p (cdr quos) quos) (fx+ i 1) n (fx+ off 4) cvbase tbl
+        (strbuf-push-u32! (strbuf-push-str! sb (sub (at pk 0) pos off)) rel)))))
+;; Resolve one chunk against the final global label map: its patch vector, or the patched bytes of a compacted chunk.
+(def- xa-stream-resolve-el (el tbl)
+  (let ((c (at el 0)))
+    (if (vecp c)
+      (xa-stream-patch-packed c (at el 2) 0 (i64-vec-len (at c 1)) 0 (at el 3) tbl (strbuf-new (fx+ (len (at c 0)) 8)))
+      (xa-stream-resolve-rels (at el 2) (fx- (at el 1) 1) (at el 3) tbl nil))))
+;; Pair a chunk's code words with its patch vector `r`; patched bytes stand for the whole chunk.
+(def- xa-stream-pair-chunk (el r) (if (stringp r) r (vec (at el 0) r)))
 ;; Resolve one deferred streaming (label . next-vaddr) pair into a packed 4-byte rel32 chunk.
 (def- xa-stream-resolve-ref (el rem tbl out)
   (let* ((lbl (car el))
@@ -2059,8 +2066,7 @@
     (xa-stream-resolve-loop rem tbl (cons pk out))))
 ;; Worker resolving one `(el . tbl)` chunk-relocation task in parallel. It returns only the patch `i64-vec`: the code
 ;; `pvec` stays in the parent heap (the parent pairs them), so the worker result transfer never copies chunk code.
-(def- xa-stream-resolve-chunk-task (task)
-  (let ((el (car task))) (xa-stream-resolve-rels (at el 2) (fx- (at el 1) 1) (at el 3) (cdr task) nil)))
+(def- xa-stream-resolve-chunk-task (task) (xa-stream-resolve-el (car task) (cdr task)))
 ;; Collect all deferred XAO/parallel chunk vectors from `revacc` into a reverse task list for parallel resolution.
 (def- xa-stream-collect-vec-tasks (revacc tbl cnt acc)
   (if (null revacc)
@@ -2086,7 +2092,7 @@
                 (pk (xa-pk-u32 rel)))
            (xa-stream-resolve-par-loop (cdr revacc) tbl res-vec vidx (cons pk out))))
         ((vecp el)
-         (xa-stream-resolve-par-loop (cdr revacc) tbl res-vec (fx+ vidx 1) (cons (vec (at el 0) (at res-vec vidx)) out)))
+         (xa-stream-resolve-par-loop (cdr revacc) tbl res-vec (fx+ vidx 1) (cons (xa-stream-pair-chunk el (at res-vec vidx)) out)))
         (t (xa-stream-resolve-par-loop (cdr revacc) tbl res-vec vidx (cons el out)))))))
 ;; Resolve code chunks into the existing forward data tail, parallelizing when at least four vectors exist.
 (def- xa-stream-resolve-all (revacc tbl out)
@@ -2103,7 +2109,7 @@
     (let ((el (car revacc)))
       (cond
         ((pairp el) (xa-stream-resolve-ref el (cdr revacc) tbl out))
-        ((vecp el) (xa-stream-resolve-loop (cdr revacc) tbl (cons (xa-stream-resolve-chunk el tbl) out)))
+        ((vecp el) (xa-stream-resolve-loop (cdr revacc) tbl (cons (xa-stream-pair-chunk el (xa-stream-resolve-el el tbl)) out)))
         (t (xa-stream-resolve-loop (cdr revacc) tbl (cons el out)))))))
 ;; Only standalone runtime buffers may move. Other zero runs can be string padding, parts of
 ;; initialized records, or members of a range traversed through start/end labels.

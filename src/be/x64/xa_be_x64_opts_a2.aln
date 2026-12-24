@@ -274,11 +274,35 @@
              (xa-be-x64-ddb-apply-tramps (cdr xs) tramp-m t (cons (list op nt) acc)))))
         (t (xa-be-x64-ddb-apply-tramps (cdr xs) tramp-m chg (cons ins acc)))))))
 
+;; Prove reachability in layout order without building the CFG. Each post-terminator label must be a root or
+;; have a branch from the already proven prefix. Track a bounded window of numeric targets, never hash aliases.
+;; Fall back on trampolines, alignment after a terminator, or any edge the window cannot prove.
+(def- xa-be-x64-ddb-live-prefix-p (xs (term bool) (base i64) (refs i64)) -> bool
+  (if (null xs) t
+    (let* ((ins (car xs)) (op (car ins)) (tail (cdr xs)))
+      (cond
+        ((fx= op 0)
+         (let ((l (cadr ins)))
+           (if (and (not (and (pairp tail) (fx= (car (car tail)) 7) (xa-be-x64-peep-local-lbl-p l)))
+                    (or (not term) (not (xa-be-x64-peep-local-lbl-p l))
+                        (and (numberp l) (fx>= l base) (fx< (fx- l base) 58)
+                             (not (fx= (fxand refs (fxshl 1 (fx- l base))) 0)))))
+             (xa-be-x64-ddb-live-prefix-p tail nil base refs) nil)))
+        (term nil)
+        ((and (fx>= op 5) (fx<= op 8))
+         (let* ((jmp (fx>= op 7)) (l (if jmp (cadr ins) (nth 2 ins))))
+           (if (and (numberp l) (fx>= l 0))
+             (let* ((b (if (fx= refs 0) (if (fx< l 28) 0 (fx- l 28)) base)) (i (fx- l b)))
+               (xa-be-x64-ddb-live-prefix-p tail jmp b
+                 (if (and (fx>= i 0) (fx< i 58)) (fxor refs (fxshl 1 i)) refs)))
+             (xa-be-x64-ddb-live-prefix-p tail jmp base refs))))
+        (t (xa-be-x64-ddb-live-prefix-p tail (or (fx= op 21) (fx= op 60) (fx= op 75)) base refs))))))
+
 ;; Thread empty local trampolines and remove unreachable local basic blocks (such as 0-indegree trampolines or dead
 ;; exits left after branch folding, jump threading, shrink-wrapping, or external-tailcall rewrites) so ACR CFG
 ;; verification sees no orphan roots and `xa-peephole-o2` leaves no dead trampoline blocks behind.
 (def xa-be-x64-drop-dead-blks (ir ref0)
-  (if (null ir)
+  (if (xa-be-x64-ddb-live-prefix-p ir nil 0 0)
     ir
     (let* ((r0 (if (null ref0) (map) ref0))
            (rg (xa-be-x64-peep-def-lbl-span ir 0 0 nil))
@@ -288,7 +312,7 @@
                             (or (not (and (fx< lo0 0) (fx>= hi0 0))) (and (fx>= lo0 -255) (fx<= hi0 255)))
                             (fx<= (fx- hi0 lo0) 255))
                      (fx+ (fx- hi0 lo0) 1) 0))
-           (bs-p (and (fx> bs-len 0) (xa-dense-alloc-ok-p bs-len)))
+           (bs-p (and (fx> bs-len 0) (not (xa-stage0-p)) (xa-dense-alloc-ok-p bs-len)))
            (lo (if bs-p lo0 0))
            (hi (if bs-p hi0 -1))
            (r0-empty (fx= (map-len r0) 0))
@@ -315,7 +339,7 @@
             ir1
             (let* ((blks (xa-air-list-to-vec blks-raw))
                    (nb (vec-len blks)))
-              (if (xa-dense-alloc-ok-p nb)
+              (if (and (not (xa-stage0-p)) (xa-dense-alloc-ok-p nb))
                 (let ((rr (xa-be-x64-ddb-seed blks 0 nb (nth 1 idx) l2b nil (i64-vec-make nb 0) 0)))
                   (if (fx= (cdr rr) nb) ir1 (xa-be-x64-ddb-emit blks (fx- nb 1) nb (car rr) nil)))
                 (let ((rm (xa-be-x64-ddb-seed-m blks 0 nb (nth 1 idx) l2b nil (map))))
@@ -533,26 +557,28 @@
          (xa-be-x64-dss-split r1 (fx+ bid 1) nil lbl-m (cons (vec (cons ins cur-rev) nil nil) blks)))
         (t (xa-be-x64-dss-split r1 bid (cons ins cur-rev) lbl-m blks))))))
 
-;; Summarize reversed block instructions into `(cons use-mask kill-mask)` (`all-m` on indirect jmp `op 60`).
-(def- xa-be-x64-dss-blk-uk (rins sm (all-m i64) (u i64) (k i64))
-  (if (null rins) (cons u k)
+;; Alongside use/kill, record which stores require a live-out slot to survive. A later overwriting store
+;; without an intervening read makes the earlier store definitely dead (need = -1).
+(def- xa-be-x64-dss-blk-uk (rins sm (all-m i64) (u i64) (k i64) (need i64))
+  (if (null rins) (vec u k need)
     (let* ((ins (car rins)) (rm (xa-be-x64-dss-ins-read-mask ins sm)) (kb (xa-be-x64-dss-ins-kill-bit ins sm)))
       (cond
-        ((fx< rm 0) (xa-be-x64-dss-blk-uk (cdr rins) sm all-m all-m 0))
+        ((fx< rm 0) (xa-be-x64-dss-blk-uk (cdr rins) sm all-m all-m 0 need))
         ((fx>= kb 0)
          (let ((bm (fxshl 1 kb)))
-           (xa-be-x64-dss-blk-uk (cdr rins) sm all-m (fxand u (fxxor all-m bm)) (fxor k bm))))
+           (xa-be-x64-dss-blk-uk (cdr rins) sm all-m (fxand u (fxxor all-m bm)) (fxor k bm)
+             (cond ((not (fx= (fxand u bm) 0)) need) ((not (fx= (fxand k bm) 0)) -1) (t (fxor need bm))))))
         ((not (fx= rm 0))
-         (xa-be-x64-dss-blk-uk (cdr rins) sm all-m (fxor u rm) (fxand k (fxxor all-m rm))))
-        (t (xa-be-x64-dss-blk-uk (cdr rins) sm all-m u k))))))
+         (xa-be-x64-dss-blk-uk (cdr rins) sm all-m (fxor u rm) (fxand k (fxxor all-m rm)) need))
+        (t (xa-be-x64-dss-blk-uk (cdr rins) sm all-m u k need))))))
 
-;; Compute block summary vector `#(use kill succ-bids)` for every block `0..nb-1`.
+;; Compute block summary vector `#(use kill succ-bids need)` for every block `0..nb-1`.
 (def- xa-be-x64-dss-prep ((blks vec) (b i64) (nb i64) lbl-m sm (all-m i64) acc)
   (if (fx>= b nb) (xa-air-list-to-vec (reverse acc))
-    (let* ((bk (vec-ref blks b)) (uk (xa-be-x64-dss-blk-uk (vec-ref bk 0) sm all-m 0 0))
+    (let* ((bk (vec-ref blks b)) (uk (xa-be-x64-dss-blk-uk (vec-ref bk 0) sm all-m 0 0 0))
            (sb0 (if (and (vec-ref bk 2) (fx< (fx+ b 1) nb)) (list (fx+ b 1)) nil))
            (sbs (xa-be-x64-dss-map-succs (vec-ref bk 1) lbl-m sb0)))
-      (xa-be-x64-dss-prep blks (fx+ b 1) nb lbl-m sm all-m (cons (vec (car uk) (cdr uk) sbs) acc)))))
+      (xa-be-x64-dss-prep blks (fx+ b 1) nb lbl-m sm all-m (cons (vec (vec-ref uk 0) (vec-ref uk 1) sbs (vec-ref uk 2)) acc)))))
 
 (def- xa-be-x64-dss-map-succs (lbls lbl-m acc)
   (if (null lbls) acc
@@ -586,6 +612,13 @@
 ;; Fail closed (`nil`) if backward liveness has not converged within `rounds` iterations.
 (def- xa-be-x64-dss-fp ((sum vec) (nb i64) (all-m i64) (rounds i64) (lin !i64-vec))
   (if (fx<= rounds 0) nil (xa-be-x64-dss-fp-sweep sum (fx- nb 1) nb all-m rounds lin nil)))
+
+;; Avoid the entire instruction replay and list rebuild if every store is live at the fixed point.
+(def- xa-be-x64-dss-needs-edit-p ((sum vec) (b i64) lin) -> bool
+  (if (fx< b 0) nil
+    (let* ((s (vec-ref sum b)) (need (vec-ref s 3)))
+      (if (and (not (fx= need 0)) (not (fx= need (fxand need (xa-be-x64-dss-succ-live (vec-ref s 2) lin 0)))))
+        t (xa-be-x64-dss-needs-edit-p sum (fx- b 1) lin)))))
 
 ;; Filter one block backward using exact `live` bitmask; returns `(cons fwd-insts chg)`.
 (def- xa-be-x64-dss-filt-blk (rins sm (all-m i64) (live i64) acc chg)
@@ -651,12 +684,15 @@
           (let ((r (xa-be-x64-dss-intra-rev (reverse ir) gc-floor safe-slot-min pin-m (map) nil nil)))
             (if (cdr r) (car r) ir))
           (let* ((sum (xa-be-x64-dss-prep blks 0 nb lbl-m sm all-m nil))
-                 (lin (if (xa-dense-alloc-ok-p nb) (xa-be-x64-dss-fp sum nb all-m 32 (i64-vec-make nb 0)) (xa-be-x64-dss-fp-m sum nb all-m 32))))
-            (if (null lin)
-              (let ((r (xa-be-x64-dss-intra-rev (reverse ir) gc-floor safe-slot-min pin-m (map) nil nil)))
-                (if (cdr r) (car r) ir))
-              (let ((res (xa-be-x64-dss-rebuild blks sum (fx- nb 1) sm all-m lin nil nil)))
-                (if (cdr res) (car res) ir))))))))))
+                 (lin (if (and (not (xa-stage0-p)) (xa-dense-alloc-ok-p nb))
+                        (xa-be-x64-dss-fp sum nb all-m 32 (i64-vec-make nb 0)) (xa-be-x64-dss-fp-m sum nb all-m 32))))
+            (cond
+              ((null lin)
+               (let ((r (xa-be-x64-dss-intra-rev (reverse ir) gc-floor safe-slot-min pin-m (map) nil nil)))
+                 (if (cdr r) (car r) ir)))
+              ((xa-be-x64-dss-needs-edit-p sum (fx- nb 1) lin)
+               (car (xa-be-x64-dss-rebuild blks sum (fx- nb 1) sm all-m lin nil nil)))
+              (t ir)))))))))
 
 ;; Eliminate dead stores to non-GC raw/scratch stack slots (`off < gc-floor`, `off >= safe-slot-min`):
 ;; globally unread slots + cross-block backward liveness DSE (fallback: intra-block when > 58 spill slots or catch/addr label).
@@ -814,18 +850,18 @@
 
 ;; Rewrite `xs`, dropping every matched no-op temp-save/restore bracket over `safe-m` for a register `r` not yet
 ;; defined earlier in the function (preventing fake live-on-entry reads of uninitialized caller-saved GPRs).
-(def- xa-be-x64-nts-rw (xs safe-m def-m acc)
+(def- xa-be-x64-nts-rw (xs safe-m def-m pending acc)
   (if (null xs)
-    (reverse acc)
+    (xa-rev-prepend acc pending)
     (let ((ins (car xs)))
       (if (and (fx= (car ins) 3) (fx= (nth 1 ins) 5) (has safe-m (nth 2 ins))
                (not (fx= (nth 3 ins) 4)) (not (fx= (nth 3 ins) 5))
                (fx= (fxand def-m (fxshl 1 (nth 3 ins))) 0))
         (let ((hit (xa-be-x64-nts-match (cdr xs) (nth 2 ins) (nth 3 ins) 16 nil)))
           (if (null hit)
-            (xa-be-x64-nts-rw (cdr xs) safe-m def-m (cons ins acc))
-            (xa-be-x64-nts-rw (cdr hit) safe-m def-m (xa-rev-prepend (car hit) acc))))
-        (xa-be-x64-nts-rw (cdr xs) safe-m (fxor def-m (xa-be-x64-nts-def-bit ins)) (cons ins acc))))))
+            (xa-be-x64-nts-rw (cdr xs) safe-m def-m pending acc)
+            (xa-be-x64-nts-rw (cdr hit) safe-m def-m (cdr hit) (xa-rev-prepend (car hit) (xa-be-x64-br-flush pending xs acc)))))
+        (xa-be-x64-nts-rw (cdr xs) safe-m (fxor def-m (xa-be-x64-nts-def-bit ins)) pending acc)))))
 
 ;; Record aligned scratch slot `off` in `m` when it lies strictly below `gc-floor` and at or above `safe-slot-min`.
 (def- xa-be-x64-nts-add-slot (m off gc-floor safe-slot-min)
@@ -849,7 +885,7 @@
         (if (fx= (map-len m3) 0)
           ir
           (let ((safe-m (xa-be-x64-nts-scan ir gc-floor m3 (map))))
-            (if (fx= (map-len safe-m) 0) ir (xa-be-x64-nts-rw ir safe-m 0 nil))))))))
+            (if (fx= (map-len safe-m) 0) ir (xa-be-x64-nts-rw ir safe-m 0 ir nil))))))))
 
 ;; Drop every lea fact `(d . (s . disp))` of alist `lm` that defines or reads register `r`.
 (def- xa-be-x64-lcse-kill (lm r acc)
@@ -861,7 +897,7 @@
 ;; One pre-scan for the post-forward passes: returns `(list has-align16 lea-cse-worth jmp-targets)`, where
 ;; lea-cse-worth is true once `n` register-based `lea d, [s + disp]` (d != s, the only shape `xa-be-x64-lea-cse`
 ;; drops) have been seen and jmp-targets maps every label an unconditional `(7 L)` targets.
-(def xa-be-x64-ll-prescan (xs n a16 jm)
+(def xa-be-x64-ll-prescan (xs (n i64) a16 (jm !map))
   (if (null xs)
     (list a16 (fx<= n 0) jm)
     (let* ((ins (car xs)) (op (car ins)))
@@ -1114,17 +1150,14 @@
     (t nil)))
 
 ;; Replace hot `jmp L` to a small return block by a copy of that block (saving the jump on every such exit).
-(def- xa-be-x64-dup-ret-jumps (xs rets cold-first in-cold acc)
-  (if (null xs)
-    (reverse acc)
-    (let* ((ins (car xs))
-           (cold1 (or in-cold (and (pairp cold-first) (eq (car ins) (car cold-first)) (equal ins cold-first)))))
-      (cond
-        ;; Nothing from the first cold instruction on is rewritten: share that tail.
-        (cold1 (xa-rev-prepend acc xs))
-        ((and (fx= (car ins) 7) (has rets (nth 1 ins)))
-         (xa-be-x64-dup-ret-jumps (cdr xs) rets cold-first cold1 (xa-rev-prepend (get rets (nth 1 ins)) acc)))
-        (t (xa-be-x64-dup-ret-jumps (cdr xs) rets cold-first cold1 (cons ins acc)))))))
+(def- xa-be-x64-dup-ret-jumps (xs rets cold-first pending acc)
+  (if (or (null xs) (and (pairp cold-first) (eq (car (car xs)) (car cold-first)) (equal (car xs) cold-first)))
+    (xa-rev-prepend acc pending)
+    (let* ((ins (car xs)) (body (if (fx= (car ins) 7) (get rets (cadr ins)) nil)))
+      (if (null body)
+        (xa-be-x64-dup-ret-jumps (cdr xs) rets cold-first pending acc)
+        (xa-be-x64-dup-ret-jumps (cdr xs) rets cold-first (cdr xs)
+          (xa-rev-prepend body (xa-be-x64-br-flush pending xs acc)))))))
 
 ;; Collect local jump/address references for liveness label stripping. Global labels are never stripped.
 (def xa-be-x64-collect-ref-lbls (xs (m !map)) -> !map
@@ -1179,7 +1212,7 @@
          (rets (if (fx= (map-len jm2) 0) jm2 (xa-be-x64-rets-for-tgts (map-keys rets0) rets0 jm2 (map)))))
     (if (fx= (map-len rets) 0)
       dup
-      (cons (xa-be-x64-dup-ret-jumps (car dup) rets cold-first nil nil) (cdr dup)))))
+      (cons (xa-be-x64-dup-ret-jumps (car dup) rets cold-first (car dup) nil) (cdr dup)))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 8c2. Entry Spill-Slot -> Callee-Saved Register Forwarding (Uncounted Frames)
@@ -2705,7 +2738,8 @@
          (list rem (nth 0 e) (nth 1 e) (nth 2 e))
          (let ((p (xa-be-x64-lv-prom-local-slot ins out out-lives local-slot-m lbl-to-bid live-in-m call-arity-m ret-mask)))
            (if (null p) nil (list rem (nth 0 p) (nth 1 p) (nth 2 p)))))))
-    (1 (xa-be-x64-lv-fold-bt-mask ins rem out out-lives lbl-to-bid live-in-m call-arity-m ret-mask))
+    (1 (if (case o0-op ((10 22 28 31 263) t) (else nil))
+         (xa-be-x64-lv-fold-bt-mask ins rem out out-lives lbl-to-bid live-in-m call-arity-m ret-mask) nil))
     (4
      (let ((zt (if (equal (nth 2 ins) 0) (xa-be-x64-lv-fold-zero-test ins rem out out-lives lbl-to-bid live-in-m call-arity-m ret-mask) nil)))
        (if (not (null zt)) zt

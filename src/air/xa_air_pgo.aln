@@ -2616,3 +2616,121 @@
     m
     (let ((vr (vec-ref vregs i)))
       (xa-air-ra-build-vrep-map vregs (fx+ i 1) n (put m (vec-ref vr 0) (vec-ref vr 2))))))
+
+;; ---------------------------------------------------------------------------
+;; Register-allocator helpers shared with `xa_air_ra*.aln` (kept here so those files stay within the per-file line cap).
+;; ---------------------------------------------------------------------------
+
+;; Adds 1 at the start and -1 past the end of each range of `rs` to the difference vector `dv` (ends past it dropped).
+(def xa-air-ra-rp-diff-rs (rs (dv !i64-vec)) -> !i64-vec
+  (if (null rs)
+    dv
+    (let* ((lo (car (car rs)))
+           (hi1 (fx+ (cdr (car rs)) 1))
+           (n (i64-vec-len dv))
+           ((d1 !i64-vec) (if (and (fx>= lo 0) (fx< lo n)) (i64-vec-set dv lo (fx+ (i64-vec-ref dv lo) 1)) dv)))
+      (xa-air-ra-rp-diff-rs (cdr rs) (if (and (fx>= hi1 0) (fx< hi1 n)) (i64-vec-set d1 hi1 (fx- (i64-vec-ref d1 hi1) 1)) d1)))))
+
+;; True when interval `iv` competes for the scratch and rawsave registers: referenced, not must-spill, not a pure copy
+;; (it shares its class root's register, xa-air-ra-lx-copy-fits-p), and a raw integer or a `val` live across no call or
+;; safepoint.
+(def xa-air-ra-rp-scratch-iv-p (iv)
+  (and (fx>= (vec-ref iv 2) 0)
+       (null (vec-ref iv 9))
+       (null (xa-air-ra-iv-croot iv))
+       (let ((rk (xa-air-ra-rep-kind (vec-ref iv 1))))
+         (or (eq rk 'raw-int) (and (eq rk 'val) (null (vec-ref iv 4)) (null (vec-ref iv 5)))))))
+
+;; Difference vector of the live ranges of the intervals of `ivs` competing for the scratch registers.
+(def xa-air-ra-rp-diff (ivs (dv !i64-vec)) -> !i64-vec
+  (if (null ivs)
+    dv
+    (let ((iv (car ivs)))
+      (xa-air-ra-rp-diff (cdr ivs)
+        (if (xa-air-ra-rp-scratch-iv-p iv) (xa-air-ra-rp-diff-rs (xa-air-ra-iv-ranges iv) dv) dv)))))
+
+;; Replaces the difference vector `dv` in place by the prefix counts of the positions inside a loop (difference vector
+;; `lm`) where at least `thr` competing intervals are live.
+(def xa-air-ra-rp-prefix ((dv !i64-vec) lm (p i64) (n i64) (cur i64) (lc i64) (acc i64) (thr i64)) -> !i64-vec
+  (if (fx>= p n)
+    dv
+    (let* ((c (fx+ cur (i64-vec-ref dv p)))
+           (l (fx+ lc (i64-vec-ref lm p)))
+           (a (if (and (fx>= c thr) (fx> l 0)) (fx+ acc 1) acc)))
+      (xa-air-ra-rp-prefix (i64-vec-set dv p a) lm (fx+ p 1) n c l a thr))))
+
+;; Single-pass scan returning `(max-end . scratch-cnt)` (with `scratch-cnt` capped at `thr`).
+;; When `scratch-cnt < thr`, raw scratch pressure can never reach `thr` at any position, skipping both `!i64-vec` allocations.
+(def xa-air-ra-rp-max-and-cnt (ivs (m i64) (cnt i64) (thr i64))
+  (if (null ivs)
+    (cons m cnt)
+    (let* ((iv (car ivs))
+           (m1 (xa-air-ra-max2 m (vec-ref iv 3)))
+           (c1 (if (and (fx< cnt thr) (xa-air-ra-rp-scratch-iv-p iv)) (fx+ cnt 1) cnt)))
+      (xa-air-ra-rp-max-and-cnt (cdr ivs) m1 c1 thr))))
+
+;; True when the definition of spilled variable `nm` is, or cannot be shown not to be, a rematerializable constant op:
+;; `valtbl` locates the defining instruction, whose destination and op are then read back from `blocks`.
+(def- xa-air-ra-remat-cand-def-p (nm valtbl blocks) -> bool
+  (let* ((ent (if (null valtbl) nil (get valtbl nm))) (tl (if (pairp ent) (cdr (cddr ent)) nil)))
+    (if (not (and (pairp tl) (pairp (cdr tl)) (numberp (car tl)) (numberp (cadr tl))))
+      t
+      (let ((b (car tl)) (i (cadr tl)))
+        (cond
+          ((fx< i 0) nil)
+          ((or (fx< b 0) (fx>= b (vec-len blocks))) t)
+          (t
+           (let ((is (xa-air-blk-insts (vec-ref blocks b))))
+             (if (fx>= i (vec-len is))
+               t
+               (let* ((ins (vec-ref is i)) (ds (xa-air-inst-dsts ins)) (op (str (xa-air-inst-op ins))))
+                 (or (null ds) (not (equal (car (car ds)) nm))
+                     (equal op "h.const") (equal op "l.bitcast") (equal op "l.add")))))))))))
+
+;; Spill mask of the vregs: bit 0 = any `val`/`f64`/`i64` (or `ptr` when `ptr-p`) spilled, bit 1 = any `i64` spilled,
+;; bit 2 = a spilled one may be a rematerializable constant (xa-air-ra-remat-cand-def-p); raw reps count when `want-i64`.
+(def xa-air-ra-remat-spill-mask ((vregs vec) (i i64) (n i64) loc-map want-i64 ptr-p valtbl blocks (acc i64)) -> i64
+  (if (or (fx>= i n) (fx= acc 7) (and (not want-i64) (fx= acc 5)))
+    acc
+    (let* ((vr (vec-ref vregs i)) (rep (vec-ref vr 2)))
+      (xa-air-ra-remat-spill-mask vregs (fx+ i 1) n loc-map want-i64 ptr-p valtbl blocks
+        (if (and (or (equal rep "val") (and want-i64 (or (equal rep "i64") (equal rep "f64") (and ptr-p (equal rep "ptr")))))
+                 (pairp (get loc-map (vec-ref vr 0))))
+          (fxor (fxor acc (if (equal rep "i64") 3 1))
+                (if (and (fx= (fxand acc 4) 0) (xa-air-ra-remat-cand-def-p (vec-ref vr 1) valtbl blocks)) 4 0))
+          acc)))))
+
+;; True when every edge of blocks `[i, n)` leads to a higher block index, so no depth-first walk meets a back edge.
+(def xa-air-ra-fwd-edges-p ((blks vec) (i i64) (n i64) ss) -> bool
+  (cond
+    ((pairp ss) (if (fx< (car ss) i) nil (xa-air-ra-fwd-edges-p blks i n (cdr ss))))
+    ((fx>= i n) t)
+    (t (xa-air-ra-fwd-edges-p blks (fx+ i 1) n (vec-ref (vec-ref blks i) 5)))))
+
+;; Index of register name `r` in the register numbering `names` when the very same string object occurs there, else -1.
+(def xa-air-ra-name-eq-idx ((names vec) r (i i64) (n i64)) -> i64
+  (cond ((fx>= i n) -1) ((eq (vec-ref names i) r) i) (t (xa-air-ra-name-eq-idx names r (fx+ i 1) n))))
+
+;; Insert latch `p` of rank `rp` into the rank-descending list `rest`; `pre` holds the reversed prefix already passed.
+(def- xa-air-opt-licm-latch-ins (p (rp i64) (rn i64-vec) pre rest)
+  (if (or (null rest) (fx> rp (i64-vec-ref rn (car rest))))
+    (xa-rev-prepend pre (cons p rest))
+    (xa-air-opt-licm-latch-ins p rp rn (cons (car rest) pre) (cdr rest))))
+
+;; Predecessors in `ps` dominated by header `h` (of rank `rh`), last in RPO first; returns `'wide` above 16 latches.
+(def- xa-air-opt-licm-latches (ps (h i64) (rh i64) (rn i64-vec) dom acc (cnt i64))
+  (if (null ps) acc
+    (let* ((p (car ps)) (rp (i64-vec-ref rn p)))
+      (if (and (fx>= rp rh) (xa-air-dense-dom-p h p dom))
+        (if (fx>= cnt 16) 'wide
+          (xa-air-opt-licm-latches (cdr ps) h rh rn dom (xa-air-opt-licm-latch-ins p rp rn nil acc) (fx+ cnt 1)))
+        (xa-air-opt-licm-latches (cdr ps) h rh rn dom acc cnt)))))
+
+;; Same header -> latches map as `xa-air-opt-licm-backedges`, read off the dense predecessor table `pv` and RPO ranks `rn`
+;; of a CFG without handlers: a latch never precedes its header in RPO, so forward edges need neither a `blkidx` lookup
+;; nor a dominance test. Returns `'wide` if any header exceeds 16 latches so the caller uses the linear RPO collector.
+(def xa-air-opt-licm-backedges-pv (rpo (pv vec) (rn i64-vec) dom hm)
+  (if (null rpo) hm
+    (let* ((h (car rpo)) (ls (xa-air-opt-licm-latches (vec-ref pv h) h (i64-vec-ref rn h) rn dom nil 0)))
+      (if (eq ls 'wide) 'wide
+        (xa-air-opt-licm-backedges-pv (cdr rpo) pv rn dom (if (null ls) hm (put hm h ls)))))))
