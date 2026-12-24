@@ -1790,9 +1790,25 @@ message Opt {
       (th/ck "tape-to-text 2500 empty submessages and depth-50 nesting stay O(1)-stack on Wasm32"
           (and (tape-mat-eq? sc "Sub" w-kids2500 dopt) (tape-mat-eq? sc "Sub" w-deep50 dopt))))))
 
+;; Extracts a backing struct tag only to test forged PbTape rejection boundaries.
+(def- (raw-tag a b) ((v a)) -> b
+  (vec-ref (let ((k 1)) (vec-ref (vec 0 v) k)) 0))
+
+;; Reinterprets a forged tagged vector as a PbTape for negative tests (make-pbtape is not exported).
+(def- (as-pbtape a) ((x a)) -> pbf/PbTape
+  (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+;; Constructs a forged PbTape using the runtime struct tag of a freshly decoded valid PbTape.
+(def- mk-forged-pbtape ((pl pbf/PbFastPlan) (src str) (tv i64-vec) (ts i64) (te i64)) -> pbf/PbTape
+  (let* ((sc0 (th/require-ok (pb/pb-schema-parse "syntax = \"proto3\"; message Q { uint32 a = 1; }")))
+         (pl0 (pg/pbschema-fast sc0)))
+    (bind ((tp (? pbf/PbTape)) (_rc i64)) (pbf/pb-tape-decode pl0 "Q" (unhex "0801") 10 100)
+      (if (null tp) (error "seed PbTape failed")
+        (as-pbtape (vec (raw-tag tp) src tv ts te pl 0 0))))))
+
 ;; True when pb-tape-to-text rejects forged tape (tv, ts..te) with nil fallback.
 (def- forged-bad? ((sc pb/PbSchema) (md pg/PbMsgDef) (pl pbf/PbFastPlan) (src str) (tv i64-vec) (ts i64) (te i64)) -> bool
-  (null (pg/pb-tape-to-text sc md (pbf/make-pbtape src tv ts te pl 0 0) 67108864)))
+  (null (pg/pb-tape-to-text sc md (mk-forged-pbtape pl src tv ts te) 67108864)))
 
 ;; Tests valid k=8 tape text formatting, tx-empty-repeat edge guards, and forged-tape fail-closed fallback.
 (def- t-tape-text-forged ((tl th/Tally)) -> th/Tally
@@ -1813,9 +1829,9 @@ message M {
          (tv-k8 (i64-vec-from-list (list (fxor 8 (fxor (fxshl 3 4) (fxshl 74 31))) 0
                                          (fxor 8 (fxor (fxshl 2 4) (fxshl 82 31))) 0
                                          (fxor 8 (fxor (fxshl 3 4) (fxshl 98 31))) 3)))
-         (r-k8 (pg/pb-tape-to-text sc md (pbf/make-pbtape src tv-k8 0 6 pl 0 0) 67108864))
-         (r-k8-cap (pg/pb-tape-to-text sc md (pbf/make-pbtape src tv-k8 0 6 pl 0 0) 20))
-         (r-empty (pg/pb-tape-to-text sc md (pbf/make-pbtape src (i64-vec-make 0 0) 0 0 pl 0 0) 0))
+         (r-k8 (pg/pb-tape-to-text sc md (mk-forged-pbtape pl src tv-k8 0 6) 67108864))
+         (r-k8-cap (pg/pb-tape-to-text sc md (mk-forged-pbtape pl src tv-k8 0 6) 20))
+         (r-empty (pg/pb-tape-to-text sc md (mk-forged-pbtape pl src (i64-vec-make 0 0) 0 0) 0))
          ;; Forged bounds & tags (including negative ts on valid 1-entry tape and negative words for every tag k)
          (tv-ok1 (i64-vec-from-list (list (fxor 1 (fxor (fxshl 42 4) (fxshl 40 36))))))
          (f-bounds (and (forged-bad? sc md pl src tv-ok1 -1 0)
@@ -1989,8 +2005,8 @@ message M { bool b = 8; string s = 9; repeated uint32 pu = 12; repeated uint32 u
          (src-ov (unhex "80808080808080808002")))
     (->> tl
       (th/ck "pb-tape-to-text returns nil on isolated truncated or overlong packed uint32 varint"
-          (and (null (pg/pb-tape-to-text sc md (pbf/make-pbtape src-tr (i64-vec-from-list (list (fxor 7 (fxor (fxshl 98 4) (fxshl 1 11))))) 0 1 pl 0 0) 64))
-               (null (pg/pb-tape-to-text sc md (pbf/make-pbtape src-ov (i64-vec-from-list (list (fxor 7 (fxor (fxshl 98 4) (fxshl 10 11))))) 0 1 pl 0 0) 64))))
+          (and (null (pg/pb-tape-to-text sc md (mk-forged-pbtape pl src-tr (i64-vec-from-list (list (fxor 7 (fxor (fxshl 98 4) (fxshl 1 11))))) 0 1) 64))
+               (null (pg/pb-tape-to-text sc md (mk-forged-pbtape pl src-ov (i64-vec-from-list (list (fxor 7 (fxor (fxshl 98 4) (fxshl 10 11))))) 0 1) 64))))
       (th/ck "pb-tape-to-text returns nil on forged k3 targeting uint32, bool, or sint64"
           (and (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 3 (fxshl 104 4)) 1)) 0 2)
                (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 3 (fxshl 104 4)) 4294967296)) 0 2)
@@ -2067,7 +2083,112 @@ message M { bool b = 8; string s = 9; repeated uint32 pu = 12; repeated uint32 u
         (match (pw/proto-validate-wire group-wire 0 (len group-wire) 64 1 0 t t t)
           ((res/Err e) (equal e "proto_checked: max-fields or max-bytes budget exceeded")) (_ nil))))))
 
-;; Runs the suite and returns ALL_TESTS_PASSED or raises with the failing checks.
+;; Appends decimal integer x to sb for cyclic multi-message schema builders.
+(def- pb-push-dec ((sb !strbuf) (x i64)) -> !strbuf
+  (if (fx< x 10) (strbuf-push-byte! sb (fx+ 48 x))
+    (strbuf-push-byte! (pb-push-dec sb (fx/ x 10)) (fx+ 48 (fxmod x 10)))))
+
+;; Generates an n-message cyclic proto3 schema M0 -> M1 -> ... -> M{n-1} -> M0.
+(def- pb-mk-cyclic-proto ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (let* ((nxt (if (fx= (fx+ i 1) n) 0 (fx+ i 1)))
+           ((s1 !strbuf) (strbuf-push-str! (pb-push-dec (strbuf-push-str! sb "message M") i) " { uint32 id = 1; string tag = 2; M"))
+           ((s2 !strbuf) (strbuf-push-str! (pb-push-dec s1 nxt) " next = 3; }\n")))
+      (pb-mk-cyclic-proto s2 (fx+ i 1) n))))
+
+;; Wire tape regressions: packed uint32 overflow/non-canonical SWAR parity, 501/4096-message cyclic schemas, PbFastPlan & pb-tape-subslice validation, forged PbTape.
+(def- t-wire-tape-regressions ((tl th/Tally)) -> th/Tally
+  (let* ((sc-p (match (pb/pb-schema-parse "syntax = \"proto3\"; message P { repeated uint32 xs = 1 [packed = true]; bytes pad = 2; }")
+                 ((res/Ok sc) sc) (_ (error "bad P schema"))))
+         (pad260 (strbuf-to-str (strbuf-push-backref! (strbuf-push-byte! (strbuf-new 260) 65) 1 259)))
+         (p09-s (unhex "0a05ffffffff1f"))
+         (p09-b (cat p09-s (unhex "128402") pad260))
+         (p09-b7 (cat (unhex "0a08ffffffff1f010203128402") pad260))
+         (p09-ok7 (cat (unhex "0a08ffffffff0f010203128402") pad260))
+         (p09-nc7 (cat (unhex "0a088100010203040506128402") pad260))
+         (p09-nc7-ok (cat (unhex "0a0701010203040506128402") pad260))
+         (p09-nc4 (cat (unhex "0a0481000102128402") pad260))
+         (p09-nc4-ok (cat (unhex "0a03010102128402") pad260))
+         (p09-z (cat (unhex "0a058080808010") (unhex "128402") pad260))
+         (p09-ok (cat (unhex "0a05ffffffff0f") (unhex "128402") pad260))
+         (rt-eq (lambda ((sc pb/PbSchema) (tn str) (w str) (want str)) -> bool
+                  (match (pb/pb-decode-msg sc tn w)
+                    ((res/Ok m) (match (pb/pb-encode-deterministic sc m) ((res/Ok out) (equal out want)) (_ nil)))
+                    (_ nil))))
+         (s501 (strbuf-to-str (pb-mk-cyclic-proto (strbuf-push-str! (strbuf-new 32000) "syntax = \"proto3\";\n") 0 501)))
+         (s4096 (strbuf-to-str (pb-mk-cyclic-proto (strbuf-push-str! (strbuf-new 260000) "syntax = \"proto3\";\n") 0 4096)))
+         (cyc-w (cat (unhex "082a128402") pad260))
+         (pl-s0 (pbf/make-pbfastplan (map "M" 0) (vec (i64-vec-set (i64-vec-make 4 0) 0 -1))))
+         (pl-s0-pos (pbf/make-pbfastplan (map "M" 0) (vec (i64-vec-set (i64-vec-make 4 0) 0 1))))
+         (pl-s16 (pbf/make-pbfastplan (map "M" 0) (vec (i64-vec-set (i64-vec-make 20 0) 16 -1))))
+         (pl-s16-pos (pbf/make-pbfastplan (map "M" 0) (vec (i64-vec-set (i64-vec-make 20 0) 16 (fxor 1 (fxshl 65535 12))))))
+         (pl-k31 (pbf/make-pbfastplan (map "M" 0) (vec (i64-vec-set (i64-vec-make 4 0) 1 (fxor 31 (fxshl 65535 12))))))
+         (plan-rej? (lambda ((pl pbf/PbFastPlan)) -> bool
+                      (bind ((tp (? pbf/PbTape)) (rc i64)) (pbf/pb-tape-decode pl "M" "" 10 100) (and (null tp) (fx= rc -99)))))
+         (sc-c1 (th/require-ok (pb/pb-schema-parse "syntax = \"proto3\"; message Inner { sint64 a = 1; uint32 b = 2; } message Extra { map<string, string> attrs = 1; } message Outer { Inner sub = 1; string pad = 2; }")))
+         (pl-c1 (pg/pbschema-fast sc-c1))
+         (c1-ok-w (cat (unhex "0a08088180808000100c128402") pad260))
+         (c1-ok-canon (cat (unhex "0a040801100c128402") pad260))
+         (c1-trunc-w (cat (unhex "0a0708818080800010128402") pad260))
+         (c1-iz-w (cat (unhex "0a020800128402") pad260))
+         (c1-iz-canon (cat (unhex "0a00128402") pad260))
+         (c1-ooo-w (cat (unhex "0a0410010802128402") pad260))
+         (c1-ooo-canon (cat (unhex "0a0408021001128402") pad260))
+         (c1-fast-ok (bind ((tp (? pbf/PbTape)) (_rc i64)) (pbf/pb-tape-decode pl-c1 "Outer" c1-ok-canon 10 100) (not (null tp))))
+         (c1-sbud-err (match (pb/pb-decode-msg-opts sc-c1 "Outer" c1-ok-canon (pb/pbopts-with-max-fields (pb/pb-default-opts) 3))
+                        ((res/Err m) (not (fx< (string-find m "max fields" 0) 0)))
+                        (_ nil)))
+         (sub-ok? (let* ((sc-q (th/require-ok (pb/pb-schema-parse "syntax = \"proto3\"; message S { uint32 x = 1; } message R { uint32 a = 1; S sub = 2; sint64 z = 3; }")))
+                         (pl-q (pg/pbschema-fast sc-q)))
+                    (and (bind ((tp (? pbf/PbTape)) (_rc i64)) (pbf/pb-tape-decode pl-q "R" (unhex "080112020802") 10 100)
+                           (and (not (null tp))
+                                (null (pbf/pb-tape-subslice tp 1152921504606846975 10 0 0))
+                                (null (pbf/pb-tape-subslice tp 1152921504606846974 10 0 0))
+                                (null (pbf/pb-tape-subslice tp 7 9 0 0))
+                                (null (pbf/pb-tape-subslice tp 8 10 0 0))
+                                (not (null (pbf/pb-tape-subslice tp 8 11 0 0)))))
+                         (bind ((tp2 (? pbf/PbTape)) (_rc2 i64)) (pbf/pb-tape-decode pl-q "R" (unhex "1812") 10 100)
+                           (and (not (null tp2))
+                                (null (pbf/pb-tape-subslice tp2 7 9 0 0))))
+                         (null (pbf/pb-tape-subslice (mk-forged-pbtape pl-q "" (i64-vec-from-list (list -16 2)) 0 2) 0 2 0 0)))))
+         (tv-sub (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 (fxor 0 (fxor (fxshl 10 4) (fxshl 10 31)))) 1 99))
+         (tv-emp-nz (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 (fxor 0 (fxor (fxshl 8 4) (fxshl 10 31)))) 1 2))
+         (tv-nonemp-z (i64-vec-from-list (list (fxor 0 (fxshl 10 31)) 3 (fxor 1 (fxor (fxshl 1 4) (fxshl 8 36))))))
+         (e-sub (strbuf-len (pbf/pb-tape-emit "abc" tv-sub 0 2 (strbuf-new 16))))
+         (e-emp-nz (strbuf-len (pbf/pb-tape-emit "abc" tv-emp-nz 0 2 (strbuf-new 16))))
+         (e-nonemp-z (strbuf-len (pbf/pb-tape-emit "abc" tv-nonemp-z 0 3 (strbuf-new 16))))
+         (e-neg (strbuf-len (pbf/pb-tape-emit "abc" (i64-vec-make 1 7) 0 -1 (strbuf-new 16)))))
+    (->> tl
+      (th/ck "packed uint32 overflow and non-canonical varints canonicalize identically across 4B and 7B SWAR paths"
+          (and (rt-eq sc-p "P" p09-b p09-ok)
+               (rt-eq sc-p "P" p09-b7 p09-ok7)
+               (rt-eq sc-p "P" p09-nc7 p09-nc7-ok)
+               (rt-eq sc-p "P" p09-nc4 p09-nc4-ok)
+               (rt-eq sc-p "P" p09-z (cat (unhex "0a0100128402") pad260))
+               (rt-eq sc-p "P" p09-ok p09-ok)))
+      (th/ck "501-message cyclic schema stays on fast path and round-trips identically"
+          (match (pb/pb-schema-parse s501)
+            ((res/Ok sc) (rt-eq sc "M0" cyc-w cyc-w))
+            (_ nil)))
+      (th/ck "4096-message cyclic schema stays on fast path and round-trips identically"
+          (match (pb/pb-schema-parse s4096)
+            ((res/Ok sc) (rt-eq sc "M0" cyc-w cyc-w))
+            (_ nil)))
+      (th/ck "raw PbFastPlan rejects invalid metadata in slot 0, slot >=16 (neg & pos), and kind=31"
+          (and (plan-rej? pl-s0) (plan-rej? pl-s0-pos) (plan-rej? pl-s16) (plan-rej? pl-s16-pos) (plan-rej? pl-k31)))
+      (th/ck "pb-tape-subslice rejects max-fixnum overflow, scalar slots, and mismatched end/depth"
+          sub-ok?)
+      (th/ck "pb-leaf-scan handles non-minimal 5B sint64, truncated sint64, implicit zero, out-of-order fields, sbud debit, and schemas with map<string,string>"
+          (and c1-fast-ok
+               c1-sbud-err
+               (rt-eq sc-c1 "Outer" c1-ok-w c1-ok-canon)
+               (res/err-p (pb/pb-decode-msg sc-c1 "Outer" c1-trunc-w))
+               (rt-eq sc-c1 "Outer" c1-iz-w c1-iz-canon)
+               (rt-eq sc-c1 "Outer" c1-ooo-w c1-ooo-canon)))
+      (th/ck "forged truncated/OOB/empty-nonzero/nonempty-zero PbTape fails closed without OOB trap"
+          (and (fx= e-sub 0) (fx= e-emp-nz 0) (fx= e-nonemp-z 0) (fx= e-neg 0))))))
+
+;; Runs all protobuf unit, conformance, tape, and text-format regression suites.
 (def main () -> str
   (match (pb/pb-schema-parse (schema-text))
     ((res/Err e) (error (cat "protobuf_test: schema failed to parse: " e)))
@@ -2103,7 +2224,8 @@ message M { bool b = 8; string s = 9; repeated uint32 pu = 12; repeated uint32 u
                        (t-tape-text-forged)
                        (t-tape-text-bounds)
                        (t-tape-text-forged-guards)
-                       (t-proto-checked-wire))))
+                       (t-proto-checked-wire)
+                       (t-wire-tape-regressions))))
              (if (null (th/tally-fails tl))
                (cat "ALL_TESTS_PASSED (" (str (th/tally-n tl)) " checks)")
                (error (cat "protobuf_test failed (" (str (length (th/tally-fails tl))) "/" (str (th/tally-n tl)) "):\n"

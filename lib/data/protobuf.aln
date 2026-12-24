@@ -1602,9 +1602,10 @@
   ;; Wraps one PMSG tape slice at idx as a zero-copy sub-tape PbMsg without copying or re-parsing bytes.
   (def- tape-sub-msg ((sc PbSchema) (tp PbTape) (sub-md PbMsgDef) (sub-mid i64) (idx i64)) -> PbMsg
     (let* ((tv (pbtape-tv tp)) (w0 (i64-vec-ref tv idx)) (w1 (i64-vec-ref tv (fx+ idx 1)))
-           (bsz (fxand (fxshr w0 4) 134217727)) (nxt (fxand w1 67108863)) (smd (fxshr w1 26)))
-      (make-pbmsg (pbmsgdef-name sub-md) nil nil nil bsz 0 (map)
-                  (make-pbtapeseal sub-md (make-pbtape (pbtape-src tp) tv (fx+ idx 2) nxt (pbtape-plan tp) sub-mid smd) sc) smd)))
+           (bsz (fxand (fxshr w0 4) 134217727)) (nxt (fxand w1 67108863)) (smd (fxshr w1 26))
+           (sub-tp (pb-tape-subslice tp idx nxt sub-mid smd)))
+      (if (null sub-tp) (error "protobuf: internal decode stack")
+        (make-pbmsg (pbmsgdef-name sub-md) nil nil nil bsz 0 (map) (make-pbtapeseal sub-md sub-tp sc) smd))))
   ;; Collects consecutive repeated PMSG tape entries for field num into a pvec of zero-copy sub-tape PbMsgVs.
   (def- tape-rep-msgs ((sc PbSchema) (tp PbTape) (sub-md PbMsgDef) (sub-mid i64) (num i64) (idx i64) (end i64) (acc (pvec PbVal))) -> (pvec PbVal)
     (if (fx>= idx end) acc
