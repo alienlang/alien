@@ -1942,10 +1942,12 @@
        (bind (ok cb _fc) (col-base-src src sc)
          (if (or (not ok) (null cb)) (values nil 0)
            (bind (cok cp) (col-compile-cp fc cb ext)
-             (if (not cok) (values nil 0)
-               (let* ((chs (colbank-chunks cb)) (nch (pvec-len chs)))
-                 (if (fx= nch 0) (values t 0)
-                   (let ((ch0 (pvec-ref chs 0))) (values t (col-exists-fwd cp chs 0 nch 0 (colchunk-nlen ch0) (colchunk-icols ch0) (colchunk-fcols ch0) (colchunk-scols ch0) 0 need))))))))))
+             (cond
+               ((not cok) (values nil 0))
+               ((col-cp-false? cp) (values t 0))
+               (t (let* ((chs (colbank-chunks cb)) (nch (pvec-len chs)))
+                    (if (fx= nch 0) (values t 0)
+                      (let ((ch0 (pvec-ref chs 0))) (values t (col-exists-fwd cp chs 0 nch 0 (colchunk-nlen ch0) (colchunk-icols ch0) (colchunk-fcols ch0) (colchunk-scols ch0) 0 need)))))))))))
       (_ (values nil 0))))
 
   ;; Single-pass ColBank projection for SELECT col_a, ... FROM single/1-join ColBank table [WHERE ColPred] [LIMIT/OFFSET]!
@@ -1973,7 +1975,7 @@
                               (mki (if cm (colmat-mk-i cm) mk-i)) (mkr (if cm (colmat-mk-r cm) mk-r)) (mkt (if cm (colmat-mk-t cm) mk-t))
                               (chs (colbank-chunks cb)) (nch (pvec-len chs)) (hp (pairp fc)))
                          (cond
-                           ((fx= take 0) (values t nil))
+                           ((or (fx= take 0) (col-cp-false? cp)) (values t nil))
                            ((or (fx> sk 0) (fx> take 0))
                             (let ((rem (if (fx> take 0) take nlen)))
                               (cond
