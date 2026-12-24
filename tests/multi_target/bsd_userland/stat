@@ -1,5 +1,5 @@
 #!/bin/sh
-# BSD stat(1) emulation over GNU stat (macOS userland sandbox): -f FMT and -L only; GNU -c is rejected.
+# BSD stat(1) over GNU stat (macOS sandbox): -f FMT and -L only; GNU -c rejected.
 G=/opt/gnu/stat; L=; F=
 while [ $# -gt 0 ]; do case $1 in -L) L=-L; shift;; -f) F=$2; shift 2;; --) shift; break;; -*) echo "stat: illegal option -- ${1#-}" >&2; exit 1;; *) break;; esac; done
 [ -n "$F" ] || { echo "usage: stat [-FLnq] [-f format | -l | -r | -s | -x] [-t timefmt] [file ...]" >&2; exit 1; }
@@ -27,7 +27,7 @@ XEOF
     %u*) o="$o$u"; f=${f#%u};;
     %g*) o="$o$g"; f=${f#%g};;
     %d*) o="$o$d"; f=${f#%d};;
-    %i*) o="$o$i"; f=${f#%i};;
+    %i*) o=$o$i f=${f#%i};; %N*) o=$o$p f=${f#%N};;
     %*) echo "stat: unsupported BSD format in emulation: $f" >&2; exit 1;;
     *) o="$o${f%"${f#?}"}"; f=${f#?};;
   esac; done

@@ -701,7 +701,9 @@
              (list "/bin/sh" "-c"
                    (cat "set -eu; umask 077; "
                         "mkdir -m 700 -- \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\"; "
-                        "printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' > \"$7\"; chmod 600 -- \"$7\"; "
+                        "printf '0123456789abcdef0123456789abcdef"
+                        "0123456789abcdef0123456789abcdef' > \"$7\"; "
+                        "chmod 600 \"$7\"; "
                         "ln -s -- \"$1\" \"$8\"; "
                         "ln -s -- \"$1/_plan_v2.bin\" \"$9\"; "
                         "ln -s -- \"$1/nonexistent.xao2\" \"${10}\"; "
@@ -830,6 +832,699 @@
            ((not (null r-hl)) "cache entry self-test: hard-linked entry accepted")
            (t nil)))))))
 
+;; Mock stat behind the real one, installed as `...-gnu` and `...-bsd`: refuses any argv but
+;; the linker's form for its own dialect in the C locale, answers in that dialect on either
+;; host and logs one byte per call to `<itself>.calls`. With more names than file
+;; `<itself>.max` says it exits 127 like a failed exec. Per leaf name it first
+;; unlinks `.tmp_gone*`, revokes the directory for `*eacces*` (and unlinks `.tmp_void*`);
+;; `*lost` entries stay, but their lookup fails (no output); `*revoke*` revokes the
+;; directory after the lookups.
+(def- xal-st-mock-stat-src () -> str
+  (cat "#!/bin/sh\n[ \"$LC_ALL\" = C ] && [ \"$3\" = -- ] || exit 9\n"
+       "g='%u|%a|%h||%F%n/'; b='%u|%Lp|%l||%HT%N/'; r=; printf x >> \"$0.calls\"\n"
+       "[ ! -e \"$0.max\" ] || [ $(($#-3)) -le \"$(cat \"$0.max\")\" ] || exit 127\n"
+       "case ${0##*-}$1$2 in \"gnu-c$g\") e='s/||Regular File/||regular file/';;\n"
+       "\"bsd-f$b\") e='s/||regular[a-z ]*/||Regular File/';; *) exit 9;; esac; shift 3\n"
+       "for p do shift; d=${p%/*}; case ${p##*/} in .tmp_gone*) /bin/rm -f -- \"$p\";;\n"
+       "*eacces*) /bin/chmod 0 \"$d\";;\n"
+       ".tmp_void*) /bin/rm -f -- \"$p\"; /bin/chmod 0 \"$d\";; *revoke*) r=$d;; esac\n"
+       "case ${p##*/} in *lost) ;; *) set -- \"$@\" \"$p\";; esac; done\n"
+       "if /usr/bin/stat --version >/dev/null 2>&1; then /usr/bin/stat -c \"$g\" -- \"$@\"\n"
+       "else /usr/bin/stat -f \"$b\" -- \"$@\"; fi | /usr/bin/sed -e \"$e\"\n"
+       "[ -z \"$r\" ] || /bin/chmod 0 \"$r\"\n"))
+
+;; Deterministic readdir-to-lstat race around the real /usr/bin/find: each `.tmp_v_*` entry
+;; deletes itself just before the tested expression (the arguments after `-maxdepth 1`)
+;; evaluates it. An entry named `*lost*` stays, but is never printed (a failed lookup).
+(def- xal-st-vanish-find-src () -> str
+  (cat "#!/bin/sh\n[ \"$2$3\" = -maxdepth1 ] || exit 9; d=$1; shift 3\n"
+       "exec /usr/bin/find \"$d\" -maxdepth 1 \\( -name '.tmp_v_*' -delete -false \\) -o "
+       "! -name '*lost*' \"$@\"\n"))
+
+;; GNU find run from a fresh directory whose permissions it drops (an unreadable cwd).
+(def- xal-st-cwd-find-src () -> str
+  "#!/bin/sh\nmkdir \"$0.d\" && cd \"$0.d\" && chmod 0 . && exec /usr/bin/find \"$@\"\n")
+
+;; Whether the fast path's find `fb` vets a fresh listing of `d` at reap age `age`.
+(def- xal-st-find-p ((fb str) (d str) (me str) (age str)) -> bool (!fs-ro !exec)
+  (let ((names (xal-cache-names d)))
+    (and (not (eq names 'bad-cache)) (xal-pf-entries-find-ok-p fb d me age names))))
+
+;; The effective uid by `id -u` (every host).
+(def- xal-st-uid () -> str !exec
+  (let ((o (cadr (sys-exec (list "/usr/bin/id" "-u") "")))) (xal-trim-trail-lf o (len o))))
+
+;; Whether the mock stat (`ms`-gnu or `ms`-bsd) vets `dir` after fixture `mk` (run inside
+;; `dir`); the directory is then made searchable again and cleaned with `rm`.
+(def- xal-st-vet-case ((ms str) (bsd bool) (dir str) (me str) (mk str) (rm str)) -> bool
+  (!fs-ro !exec)
+  (let* ((_m (xal-st-in-dir dir mk))
+         (r (xal-vet-and-reap-p (cat ms (if bsd "-bsd" "-gnu")) bsd dir me))
+         (_u (sys-exec (list "/bin/chmod" "700" dir) "")) (_r (xal-st-in-dir dir rm)))
+    r))
+
+;; Vetter cases as (failure, fixture, cleanup, expected result): only an entry that a second
+;; checked listing no longer shows is skipped, whatever its failed lookup reported. The last
+;; three need permission bits to bind, so root skips them.
+(def- xal-st-vet-cases ((root bool)) -> (list any)
+  (append
+    (list (list "refused a clean cache" ":" ":" t)
+          (list "refused entries gone before the lookup"
+                "for i in 1 2; do printf x > .tmp_gone$i; chmod 600 .tmp_gone$i; done" ":" t)
+          (list "skipped a FIFO whose lookup failed" "mkfifo .tmp_lost" "rm -f .tmp_lost" nil)
+          (list "skipped a dangling symlink whose lookup failed"
+                "ln -s nowhere d_lost" "rm -f d_lost" nil)
+          (list "skipped a regular file whose lookup failed beside a gone entry"
+                "for i in .tmp_gone lost; do printf x > $i; chmod 600 $i; done"
+                "rm -f lost" nil)
+          (list "accepted a dangling symlink" "ln -s nowhere dang" "rm -f dang" nil))
+    (if root
+      nil
+      (list (list "skipped entries it could not look up (EACCES)"
+                  "printf x > x_eacces; chmod 600 x_eacces" "rm -f x_eacces" nil)
+            (list "trusted ENOENT under a revoked directory"
+                  "printf x > .tmp_void; chmod 600 .tmp_void" ":" nil)
+            (list "trusted ENOENT although the directory was revoked after the lookup"
+                  "for i in .tmp_gone revoke; do printf x > $i; chmod 600 $i; done"
+                  "rm -f revoke" nil)))))
+
+;; First vetter case whose result differs from the expected one in either stat dialect, as
+;; an error string, or nil.
+(def- xal-st-vet-loop ((ms str) (dir str) (me str) (cases (list any))) -> any (!fs-ro !exec)
+  (if (null cases)
+    nil
+    (let* ((c (car cases)) (mk (nth 1 c)) (rm (nth 2 c)) (want (not (null (nth 3 c))))
+           (g (eq (xal-st-vet-case ms nil dir me mk rm) want))
+           (b (eq (xal-st-vet-case ms t dir me mk rm) want)))
+      (if (and g b)
+        (xal-st-vet-loop ms dir me (cdr cases))
+        (cat "cache race self-test: the " (if g "BSD" "GNU") " vetter " (car c))))))
+
+;; Run `sh -c` command `cmd` inside directory `dir` (fixture setup and cleanup).
+(def- xal-st-in-dir ((dir str) (cmd str)) -> i64 !exec
+  (car (sys-exec (list "/bin/sh" "-c" (cat "cd -- \"$1\" && " cmd) "_" dir) "")))
+
+;; The effective uid when /usr/bin/find is GNU findutils (the Linux fast path), else nil.
+(def- xal-st-gnu-me () -> any (!fs-ro !exec !try)
+  (let ((v (cadr (sys-exec (list "/usr/bin/find" "--version") ""))))
+    (if (fx>= (string-find v "GNU findutils" 0) 0) (xal-read-proc-euid) nil)))
+
+;; A mode-0700 directory `td/name` holding 220 valid 0600 entries, or nil.
+(def- xal-st-big-dir ((td str) (name str)) -> any (!fs !exec !try)
+  (let ((dir (xal-path-join td name)))
+    (sys-exec (list "/bin/mkdir" "-m" "700" dir) "")
+    (if (xal-st-mk-entries dir 1 220) dir nil)))
+
+;; Write executable script `src` to `td/name`, returning t on success.
+(def- xal-st-put-exe ((td str) (name str) (src str)) -> bool (!fs !try)
+  (eq (at (xa-try (lambda () (bytes-write-file src (xal-path-join td name) 448))) 0) 'ok))
+
+;; Write the mock stat, race-wrapper and unreadable-cwd finds into td (the first two under
+;; names with a space and a `$`), returning t on success.
+(def- xal-st-write-finds ((td str)) -> bool (!fs !try)
+  (and (xal-st-put-exe td "mock stat-gnu" (xal-st-mock-stat-src))
+       (xal-st-put-exe td "mock stat-bsd" (xal-st-mock-stat-src))
+       (xal-st-put-exe td "vanish $find" (xal-st-vanish-find-src))
+       (xal-st-put-exe td "cwd_find" (xal-st-cwd-find-src))))
+
+;; A directory that cannot be listed (here a missing path and a regular file) is never an
+;; empty one: every layer reports it, and nothing counts as gone from it. `dir` holds e1.bin.
+(def- xal-st-listing-checks ((td str) (dir str) (me str)) -> any (!fs !exec !try)
+  (let* ((no (xal-path-join td "no-such-dir")) (f (xal-path-join dir "e1.bin"))
+         (e (xal-path-join td "empty")) (_m (sys-mkdir e)) (p "cache listing self-test: "))
+    (cond
+      ((not (and (eq (xal-cache-names no) 'bad-cache) (eq (xal-cache-names f) 'bad-cache)))
+       (cat p "a failed listing was not an error"))
+      ((not (and (null (xal-cache-names e)) (fx= (xal-list-len (xal-cache-names dir)) 220)))
+       (cat p "a complete listing was refused"))
+      ((not (and (xal-names-gone-p no nil) (xal-names-gone-p dir (list "x" "y"))))
+       (cat p "a gone name was not gone"))
+      ((or (xal-names-gone-p no (list "x")) (xal-names-gone-p dir (list "x" "e1.bin")))
+       (cat p "a name was gone without proof"))
+      ((xal-vet-and-reap-p "/usr/bin/stat" nil no me) (cat p "an unlistable cache was vetted"))
+      ((not (and (eq (xal-st-pf no no td me "/usr/bin/find") 'bad-cache)
+                 (eq (xal-st-sh-pf no no td) 'bad-cache)))
+       (cat p "a preflight accepted an unlistable cache"))
+      (t nil))))
+
+;; `k` copies of name `nm` in front of `acc`.
+(def- xal-st-rep ((nm str) (k i64) (acc xal-StrList)) -> xal-StrList
+  (if (fx<= k 0) acc (xal-st-rep nm (fx- k 1) (cons nm acc))))
+
+;; stat records at name boundaries, in both dialects: of three names that a longer name
+;; continues after a newline (two gone, one a FIFO whose lookup fails) exactly those three are
+;; unproved, and none once they are good. A record without its closing `/` proves nothing.
+;; Then batches: 1000 names never share one call; calls that cannot run are halved until they
+;; do (220, 110, 4 x 55 names, or one by one); when none ever runs, 8 calls prove nothing; and
+;; an oversized directory name ends as well. A call that ran is not retried: not one that found
+;; no entry (its successors are still vetted), nor one whose records came with status 127.
+(def- xal-st-vet-record-checks ((dir str) (ms str) (me str)) -> any (!fs !exec !try)
+  (let* ((g (cat ms "-gnu")) (b (cat ms "-bsd")) (lg (cat g ".calls")) (mx (cat g ".max"))
+         (p "cache vetter self-test: ") (rec (cat me "|600|1||regular file/d/a"))
+         (_a (xal-st-in-dir dir (cat "umask 077; mkfifo x_lost; for f in '.tmp_a\nb' "
+                                     "'x_lost\n.tmp_live' 'foo\n'; do : > \"$f\"; done")))
+         (ns (list ".tmp_a" ".tmp_a\nb" "x_lost" "x_lost\n.tmp_live" "foo" "foo\n"))
+         (want (list "foo" "x_lost" ".tmp_a"))
+         (r-g (xal-vet-names g nil dir me ns nil)) (r-b (xal-vet-names b t dir me ns nil))
+         (_b (xal-st-in-dir dir "umask 077; rm -f x_lost; : > .tmp_a; : > foo; : > x"))
+         (ns2 (list ".tmp_a" ".tmp_a\nb" "x" "x_lost\n.tmp_live" "foo" "foo\n"))
+         (g-g (xal-vet-names g nil dir me ns2 nil)) (g-b (xal-vet-names b t dir me ns2 nil))
+         (_c (xal-st-in-dir dir "rm -f .tmp_a* x x_lost* foo*"))
+         (_d (bytes-write-file "60" mx 384)) (c0 (xal-st-size lg))
+         (half (xal-vet-and-reap-p g nil dir me)) (c1 (xal-st-size lg))
+         (_e (bytes-write-file "0" mx 384)) (none (xal-vet-and-reap-p g nil dir me))
+         (c2 (xal-st-size lg)) (_h (bytes-write-file "1" mx 384))
+         (one (xal-vet-names g nil dir me (list "e1.bin" "e2.bin") nil)) (_f (sys-unlink mx))
+         (big (xal-vet-names g nil (apply cat (xal-st-rep "/234567" 40000 nil)) me ns nil))
+         (c3 (xal-st-size lg))
+         (k1 (xal-list-len (xal-vet-names g nil dir me (xal-st-rep "no1" 1000 nil) nil)))
+         (c4 (xal-st-size lg))
+         (gone (xal-vet-sized g nil dir me (list "no1" "no2" "e1.bin") 2 nil))
+         (_g (bytes-write-file "#!/bin/sh\n\"${0%-127}-gnu\" \"$@\"; exit 127\n"
+                               (cat ms "-127") 448))
+         (ran (xal-vet-names (cat ms "-127") nil dir me (list "e1.bin") nil)))
+    (cond
+      ((not (and (equal r-g want) (equal r-b want)))
+       (cat p "a name took the record of a longer name"))
+      ((or g-g g-b) (cat p "good names with newlines were refused"))
+      ((or (xal-vet-lines (cat rec "/\n") 0 "/d" me (list "a") nil)
+           (not (equal (xal-vet-lines (cat rec "\n") 0 "/d" me (list "a") nil) (list "a"))))
+       (cat p "a record was not closed by its `/`"))
+      ((not (and (fx= k1 1000) (fx> (fx- c4 c3) 1))) (cat p "1000 names shared one call"))
+      ((or one (not half) (not (fx= (fx- c1 c0) 6)))
+       (cat p "a call that could not run was not halved"))
+      ((or none (not (fx= (fx- c2 c1) 8))) (cat p "names were vetted by calls that never ran"))
+      ((not (equal big (reverse ns))) (cat p "a name in an oversized directory was vetted"))
+      ((not (and (equal gone (list "no2" "no1")) (null ran)))
+       (cat p "a call that ran was retried"))
+      (t nil))))
+
+;; Matching stat lines to names and batching: a missing name just before a valid one of the
+;; same length, or that it prefixes, is the only one reported; a malformed line proves
+;; nothing; 220 entries take one stat call; and more than 6 MiB of arguments (the kernel's
+;; cap) are split without losing a name of any batch. Then the reports of the directory
+;; check, a non-private cache directory, and an old-format file reaped without any temp.
+(def- xal-st-vet-unit-checks ((td str) (dir str) (ms str) (me str)) -> any (!fs !exec !try)
+  (let* ((g (cat ms "-gnu")) (p "cache vetter self-test: ") (lg (cat g ".calls"))
+         (_u (xa-try (lambda () (sys-unlink lg)))) (_v (xal-vet-and-reap-p g nil dir me))
+         (calls (xal-st-size lg)) (ln (apply cat (xal-st-rep "0123456789" 20 nil)))
+         (_w (xal-st-in-dir dir (cat "umask 077; : > " ln)))
+         (many (cons "no1" (xal-st-rep ln 28000 (list "no2"))))
+         (gnu (xal-st-gnu-me))
+         (far (if gnu (xal-vet-names "/usr/bin/stat" nil dir me many nil) (list "no2" "no1")))
+         (_d (xal-st-in-dir dir (cat "rm -f " ln "; printf x > _plan_v1.bin; "
+                                     "printf x > _plan_v1.bin.mac; chmod 600 _plan_v1.bin*")))
+         (old (xal-vet-and-reap-p g nil dir me))
+         (_c (sys-exec (list "/bin/chmod" "750" dir) "")) (loose (xal-prepare-cache-dir dir))
+         (_r (sys-exec (list "/bin/chmod" "700" dir) "")))
+    (cond
+      ((not (equal (xal-vet-names g nil dir me (list "zz.bin" "e1.bin" "e2" "e2.bin") nil)
+                   (list "e2" "zz.bin")))
+       (cat p "stat lines were matched to the wrong names"))
+      ((not (equal (xal-vet-lines "x/d/a/\n" 0 "/d" me (list "a") nil) (list "a")))
+       (cat p "a malformed stat line was trusted"))
+      ((not (fx= calls 1)) (cat p "220 entries took " (str calls) " stat calls"))
+      ((not (equal far (list "no2" "no1"))) (cat p "a name was lost between batches"))
+      ((not (equal (xal-parse-dir-report 0 "B0/a/b") (vec t "0" "/a/b")))
+       (cat p "a BSD directory report was misread"))
+      ((not (equal (xal-parse-dir-report 0 "L501/a") (vec nil "501" "/a")))
+       (cat p "a directory report was misread"))
+      ((or (xal-parse-dir-report 1 "L0/a") (xal-parse-dir-report 0 "L/a")
+           (xal-parse-dir-report 0 ""))
+       (cat p "a failed directory check was trusted"))
+      ((not (and old (null (xal-lstat-quiet (xal-path-join dir "_plan_v1.bin")))))
+       (cat p "an old-format file was not reaped"))
+      (loose (cat p "a mode-0750 cache directory was accepted"))
+      (t (xal-st-vet-record-checks dir ms me)))))
+
+;; GitHub #15 on a 220-entry cache, deterministically: an entry that vanished mid-scan is
+;; skipped by the fast path's find (real GNU find via the race wrapper) and by the native
+;; vetter in both stat dialects, yet a FIFO among vanishing temps, an entry whose lookup
+;; failed although it is still there, a find that printed nothing (a hidden readdir error)
+;; and a foreign uid are refused.
+(def xal-st-ce-race-checks ((td str)) (!fs !exec !try)
+  (let ((dir (xal-st-big-dir td "race")) (ms (xal-path-join td "mock stat"))
+        (vf (xal-path-join td "vanish $find")) (gme (xal-st-gnu-me)) (me (xal-st-uid))
+        (tmps "umask 077; for i in 1 2 3 4 5 6 7 8; do : > .tmp_v_$i; done"))
+    (if (not (and dir (xal-st-write-finds td)))
+      "cache race self-test: cannot create fixtures"
+      (let* ((_a (xal-st-in-dir dir tmps))
+             (v-ok (or (null gme) (xal-st-find-p vf dir gme "60")))
+             (_b (xal-st-in-dir dir (cat tmps "; mkfifo bad1")))
+             (v-bad (and gme (xal-st-find-p vf dir gme "60")))
+             (_c (xal-st-in-dir dir "rm -f bad1 .tmp_v_*; mkfifo .tmp_lost"))
+             (v-lost (and gme (xal-st-find-p vf dir gme "60")))
+             (_d (xal-st-in-dir dir "rm -f .tmp_lost; ln -s nowhere d_lost"))
+             (v-dang (and gme (xal-st-find-p vf dir gme "60")))
+             (_e (xal-st-in-dir dir "rm -f d_lost"))
+             (v-none (xal-st-find-p "/usr/bin/true" dir me "60"))
+             (u-g (xal-st-vet-case ms nil dir "4294967294" ":" ":"))
+             (u-b (xal-st-vet-case ms t dir "4294967294" ":" ":"))
+             (pfx "cache race self-test: "))
+        (cond
+          ((not v-ok) (cat pfx "the fast-path find refused vanished entries"))
+          (v-bad (cat pfx "the fast-path find accepted a FIFO beside vanishing temps"))
+          ((or v-lost v-dang) (cat pfx "the fast path skipped an entry find failed on"))
+          (v-none (cat pfx "the fast path trusted a find that vetted nothing"))
+          ((or u-g u-b) (cat pfx "the vetter accepted entries of a foreign uid"))
+          (t (or (xal-st-listing-checks td dir me) (xal-st-vet-unit-checks td dir ms me)
+                 (xal-st-vet-loop ms dir me (xal-st-vet-cases (equal me "0"))))))))))
+
+;; Bad entry kinds as (name . command creating it inside the cache).
+(def- xal-st-ce-kinds () -> (list any)
+  (list (cons "live symlink" "ln -s e1.bin zz") (cons "dangling symlink" "ln -s nowhere zz")
+        (cons "subdirectory" "mkdir zz; umask 077; : > zz/zz") (cons "FIFO" "mkfifo zz")
+        (cons "0620" "printf x > zz; chmod 620 zz") (cons "0602" "printf x > zz; chmod 602 zz")
+        (cons "0666" "printf x > zz; chmod 666 zz") (cons "hard-linked" "ln e1.bin zz")
+        (cons "nlink 3" "ln e1.bin zz; ln e1.bin zz3")
+        (cons ".tmp_ symlink" "ln -s e1.bin .tmp_evil") (cons ".tmp_ FIFO" "mkfifo .tmp_evil")
+        (cons "0620 .tmp_" "printf x > .tmp_evil; chmod 620 .tmp_evil")
+        (cons "0602 .tmp_" "printf x > .tmp_evil; chmod 602 .tmp_evil")))
+
+;; Shell command creating valid owner-owned regular entries `m<mode>` of modes without
+;; group or other write, owner-unreadable ones included.
+(def- xal-st-modes-cmd () -> str
+  (cat "for m in 0000 0200 0400 0500 0600 0700 0710 0640 0644 0755; do "
+       "printf x > m$m && chmod $m m$m || exit 1; done"))
+
+;; Create the fast-preflight key `td/fkey/k` and private output dir `td/fout` once.
+(def- xal-st-pf-fixture ((td str)) -> bool !exec
+  (fx= (xal-st-in-dir td (cat "[ -d fkey ] || { mkdir -m 700 fkey fout && "
+                              "printf %032d 0 > fkey/k && chmod 600 fkey/k; }")) 0))
+
+;; Whether every ancestor of `p` (itself included) is a directory owned by `me` or root
+;; and not group/world-writable unless sticky: the fast path must then accept fixtures in
+;; `p`, so a fast-path test may skip only when this is false (a group-writable ancestor
+;; is left to the shell preflight's private-group check).
+(def- xal-st-anc-safe-p ((p str) (me str)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/sh" "-c"
+                            (cat "p=$1; while :; do "
+                                 "s=$(/usr/bin/stat -c '%u %a %F' -- \"$p\") || exit 1; "
+                                 "u=${s%% *}; r=${s#* }; a=${r%% *}; "
+                                 "[ \"${r#* }\" = directory ] && { [ \"$u\" = \"$2\" ] || "
+                                 "[ \"$u\" = 0 ]; } && { [ $((0$a & 022)) -eq 0 ] || "
+                                 "[ $((0$a & 01000)) -ne 0 ]; } || exit 1; [ \"$p\" != / ] || "
+                                 "exit 0; p=${p%/*}; p=${p:-/}; done")
+                            "_" p me) ""))
+       0))
+
+;; Status of xal-preflight-linux-fast over cache `c` (key `k`/k, private out dir `o`).
+(def- xal-st-pf ((c str) (k str) (o str) (me str) (fb str)) -> any (!fs-ro !exec !try)
+  (bind (st _d _k _s _i _f)
+        (xal-preflight-linux-fast c c k k (xal-path-join k "k") o nil me t fb)
+    st))
+
+;; First bad kind that xal-prepare-cache-dir, the fast-path find, the BSD vetter or the
+;; fast preflight (`pf`: `'bad-entry`, or `'fallback` beside a `.tmp_` entry) accepts, as
+;; an error string, or nil; `live` tells that a valid `.tmp_live` entry is present.
+(def- xal-st-ce-kinds-loop ((dir str) (ms str) (k str) (o str) (me any) (pf bool)
+                            (live bool) (kinds (list any))) -> any (!fs !exec !try)
+  (if (null kinds)
+    nil
+    (let* ((kd (car kinds)) (_mk (xal-st-in-dir dir (cdr kd))) (r (xal-prepare-cache-dir dir))
+           (f (and me (xal-st-find-p "/usr/bin/find" dir me "60")))
+           (b (xal-st-vet-case ms t dir (xal-st-uid) ":" ":"))
+           (s (if pf (xal-st-pf dir k o me "/usr/bin/find") 'skip))
+           (want (if (or live (fx>= (string-find (cdr kd) ".tmp_" 0) 0)) 'fallback 'bad-entry))
+           (_rm (xal-st-in-dir dir "rm -rf zz zz3 .tmp_evil"))
+           (by (cond (r "xal-prepare-cache-dir") (f "the fast-path find")
+                     (b "the BSD vetter")
+                     ((not (or (eq s 'skip) (eq s want))) (cat "the fast preflight: " (str s)))
+                     (t nil))))
+      (if by
+        (cat "cache kinds self-test: " (car kd) " entry accepted by " by
+             (if live " (live .tmp_ beside it)" ""))
+        (xal-st-ce-kinds-loop dir ms k o me pf live (cdr kinds))))))
+
+;; A stale temp of each name in `names` (the shortest `.tmp_` too) fails the fast-path
+;; find, leaves the fast path (`pf`) and is reaped by xal-prepare-cache-dir; error or nil.
+(def- xal-st-stale-loop ((dir str) (k str) (o str) (me any) (pf bool)
+                         (names xal-StrList)) -> any (!fs !exec !try)
+  (if (null names)
+    nil
+    (let* ((nm (car names)) (p (xal-path-join dir nm))
+           (_m (sys-exec (list "/bin/sh" "-c" (cat "printf x > \"$1\" && chmod 600 \"$1\" && "
+                                                   "touch -t 200001010000 \"$1\"") "_" p) ""))
+           (f (and me (xal-st-find-p "/usr/bin/find" dir me "60")))
+           (s (if pf (xal-st-pf dir k o me "/usr/bin/find") 'fallback))
+           (r (xal-prepare-cache-dir dir)) (pfx "cache kinds self-test: a stale "))
+      (cond
+        (f (cat pfx nm " passed the fast-path find"))
+        ((not (eq s 'fallback)) (cat pfx nm " kept the fast path"))
+        ((not (and r (null (xal-lstat-quiet p)))) (cat pfx nm " was not reaped"))
+        (t (xal-st-stale-loop dir k o me pf (cdr names)))))))
+
+;; Owner-owned regular entries of every mode without group or other write (owner-unreadable
+;; 0000/0200 too: such an entry is only a cache miss) and a fresh `.tmp_*` pass every check
+;; on a 220-entry cache; a stale temp leaves the fast path and is reaped; then every bad kind
+;; is refused without and with a live temp beside it.
+(def xal-st-ce-kind-checks ((td0 str)) (!fs !exec !try)
+  (let* ((td (or (xal-realpath-f td0) td0)) (dir (xal-st-big-dir td "kinds"))
+         (me (xal-st-gnu-me)) (ms (xal-path-join td "mock stat"))
+         (k (xal-path-join td "fkey"))
+         (o (xal-path-join td "fout"))
+         (ok (and dir (xal-st-write-finds td) (xal-st-pf-fixture td))))
+    (if (not ok)
+      "cache kinds self-test: cannot create fixtures"
+      (let* ((pf (and me (eq (xal-st-pf dir k o me "/usr/bin/find") 'ok)))
+             (safe (and me (xal-st-anc-safe-p td me)))
+             (mm (xal-st-in-dir dir (xal-st-modes-cmd)))
+             (m-p (xal-prepare-cache-dir dir))
+             (m-f (or (null me) (xal-st-find-p "/usr/bin/find" dir me "60")))
+             (m-b (xal-st-vet-case ms t dir (xal-st-uid) ":" ":"))
+             (m-s (if pf (xal-st-pf dir k o me "/usr/bin/find") 'ok))
+             (_t (xal-st-in-dir dir "printf x > .tmp_live && chmod 600 .tmp_live"))
+             (l-p (xal-prepare-cache-dir dir))
+             (l-f (or (null me) (xal-st-find-p "/usr/bin/find" dir me "60")))
+             (l-s (if pf (xal-st-pf dir k o me "/usr/bin/find") 'ok))
+             (_r (xal-st-in-dir dir "rm -f .tmp_live"))
+             (pfx "cache kinds self-test: "))
+        (cond
+          ((not (fx= mm 0)) (cat pfx "cannot create the entry modes"))
+          ((and safe (not pf)) (cat pfx "the fast path refused a fixture with safe ancestors"))
+          ((not (and m-p m-f m-b (eq m-s 'ok)))
+           (cat pfx "a valid entry mode was refused"))
+          ((not (and l-p l-f (eq l-s 'ok))) (cat pfx "a fresh .tmp_ entry was refused"))
+          (t (or (xal-st-stale-loop dir k o me pf (list ".tmp_" ".tmp_x" ".tmp_old"))
+                 (xal-st-ce-kinds-loop dir ms k o me pf nil (xal-st-ce-kinds))
+                 (let* ((_l (xal-st-in-dir dir "printf x > .tmp_live && chmod 600 .tmp_live"))
+                        (e (xal-st-ce-kinds-loop dir ms k o me pf t (xal-st-ce-kinds))))
+                   (xal-st-in-dir dir "rm -f .tmp_live")
+                   e))))))))
+
+;; Hostile names: a 220-entry cache `-c d` below a parent named `fail $x;"'` holding valid
+;; entries named `-n`, `a b`, `$(touch pwned)`, `"q"`, `;x`, `'s'` and `n<LF>l` passes
+;; xal-prepare-cache-dir, the fast-path find and the BSD vetter; a FIFO `$(touch pwned) zz`
+;; beside them is refused by all three, and no embedded command ever runs.
+(def xal-st-ce-hostile-checks ((td str)) (!fs !exec !try)
+  (let* ((par (xal-path-join td "fail $x;\"'")) (dir (xal-path-join par "-c d"))
+         (ms (xal-path-join td "mock stat")) (me (xal-st-gnu-me)) (uid (xal-st-uid))
+         (mk (sys-exec (list "/bin/sh" "-c"
+                             (cat "mkdir -m 700 -- \"$1\" \"$2\" && cd -- \"$2\" && "
+                                  "for f in -n 'a b' '$(touch pwned)' '\"q\"' ';x' \"'s'\" "
+                                  "\"$(printf 'n\\nl')\"; do printf x > \"./$f\" && "
+                                  "chmod 600 \"./$f\" || exit 1; done")
+                             "_" par dir) ""))
+         (ok (and (fx= (car mk) 0) (xal-st-write-finds td) (xal-st-mk-entries dir 1 220))))
+    (if (not ok)
+      "cache hostile-name self-test: cannot create fixtures"
+      (let* ((p1 (xal-prepare-cache-dir dir))
+             (f1 (or (null me) (xal-st-find-p "/usr/bin/find" dir me "60")))
+             (b1 (xal-st-vet-case ms t dir uid ":" ":"))
+             (_f (xal-st-in-dir dir "mkfifo -- '$(touch pwned) zz'"))
+             (p2 (xal-prepare-cache-dir dir))
+             (f2 (and me (xal-st-find-p "/usr/bin/find" dir me "60")))
+             (b2 (xal-st-vet-case ms t dir uid ":" ":"))
+             (pw (or (xal-lstat-quiet "pwned") (xal-lstat-quiet (xal-path-join dir "pwned"))
+                     (xal-lstat-quiet (xal-path-join par "pwned"))
+                     (xal-lstat-quiet (xal-path-join td "pwned"))))
+             (pfx "cache hostile-name self-test: "))
+        (cond
+          ((not (and p1 f1 b1)) (cat pfx "valid hostile names were refused"))
+          ((or p2 f2 b2) (cat pfx "a FIFO with a hostile name was accepted"))
+          (pw (cat pfx "a command embedded in a name ran"))
+          (t nil))))))
+
+;; ALIEN_XAO_TMP_AGE_MIN values for the reap-age parity check (nil = unset).
+(def- xal-st-age-vals () -> (list any)
+  (list nil "" "7" "0" "01" "60" "5x" " 7" " 99999" "a7" "-1" "+7" "7 " "1e3"))
+
+;; First value whose xal-reap-age differs from the age the stale-temp reap script derives
+;; (its own prefix, run by /bin/sh), as an error string, or nil.
+(def- xal-st-age-loop ((vals (list any)) (pre str)) -> any !exec
+  (if (null vals)
+    nil
+    (let* ((v (car vals))
+           (env (if (null v) (list "/usr/bin/env" "-u" "ALIEN_XAO_TMP_AGE_MIN")
+                  (list "/usr/bin/env" (cat "ALIEN_XAO_TMP_AGE_MIN=" v))))
+           (r (sys-exec (append env (list "/bin/sh" "-c" (cat pre "printf %s \"$age\""))) "")))
+      (if (and (fx= (car r) 0) (equal (cadr r) (xal-reap-age v)))
+        (xal-st-age-loop (cdr vals) pre)
+        (cat "cache fast self-test: ALIEN_XAO_TMP_AGE_MIN="
+             (if (null v) "(unset)" (cat "'" v "'"))
+             " gives age " (xal-reap-age v) " but the reap script uses " (cadr r))))))
+
+;; The fast path parses ALIEN_XAO_TMP_AGE_MIN exactly like the stale-temp reap script.
+(def- xal-st-age-parity () -> any !exec
+  (let* ((s (xal-reap-stale-tmps-script)) (i (string-find s "if xp_bsd" 0)))
+    (if (fx< i 0)
+      "cache fast self-test: unexpected stale-temp reap script layout"
+      (xal-st-age-loop (xal-st-age-vals) (sub s 0 i)))))
+
+;; Status of the shell preflight over cache `c` (key `k`/k, out dir `o`), staging removed.
+(def- xal-st-sh-pf ((c str) (k str) (o str)) -> any (!fs-ro !exec !try)
+  (bind (st _d _k _s si _f) (xal-preflight-build-sh c c k k (xal-path-join k "k") o t)
+    (progn (xal-cleanup-stage-info si) st)))
+
+;; Status of the shell preflight over cache `c` when its only entry leads to /etc/passwd: a
+;; regular file with one link and no group or other write, but root's.
+(def- xal-st-foreign-pf ((c str) (k str) (o str)) -> any (!fs-ro !exec !try)
+  (bind (st _d _k _s si _f)
+        (xal-preflight-sh-run c c k k (xal-path-join k "k") o t
+          (list (cat (apply cat (xal-st-rep "../" 64 nil)) "etc/passwd")))
+    (progn (xal-cleanup-stage-info si) st)))
+
+;; First kind without a `.tmp_` entry that the shell preflight or the native stat batch does
+;; not refuse as `'bad-entry` on the small cache `c`, or nil.
+(def- xal-st-small-kinds ((c str) (k str) (o str) (me str) (kinds (list any))) -> any
+  (!fs !exec !try)
+  (if (null kinds)
+    nil
+    (let* ((kd (car kinds)) (_m (xal-st-in-dir c (cdr kd))) (h (xal-st-sh-pf c k o))
+           (n (xal-st-pf c k o me "/usr/bin/find"))
+           (_r (xal-st-in-dir c "rm -rf zz zz3 .tmp_evil")))
+      (if (or (fx>= (string-find (cdr kd) ".tmp_" 0) 0)
+              (and (eq h 'bad-entry) (eq n 'bad-entry)))
+        (xal-st-small-kinds c k o me (cdr kinds))
+        (cat "cache fast self-test: on a small cache a " (car kd) " entry was not bad")))))
+
+;; The shell preflight reaps a stale temp and an old-format file, each on its own.
+(def- xal-st-small-reap ((c str) (k str) (o str)) -> any (!fs !exec !try)
+  (let* ((_a (xal-st-in-dir c "umask 077; : > .tmp_x; touch -t 200001010000 .tmp_x"))
+         (s1 (xal-st-sh-pf c k o))
+         (_b (xal-st-in-dir c "umask 077; : > _plan_v1.bin; : > _plan_v1.bin.mac"))
+         (s2 (xal-st-sh-pf c k o)))
+    (if (and (eq s1 'ok) (null (xal-lstat-quiet (xal-path-join c ".tmp_x")))
+             (eq s2 'ok) (null (xal-lstat-quiet (xal-path-join c "_plan_v1.bin"))))
+      nil
+      "cache fast self-test: the shell preflight did not reap")))
+
+;; On a 16-entry cache (the shell preflight leaves larger ones to xal-prepare-cache-dir):
+;; the native stat batch and the shell preflight accept every valid entry mode and an empty
+;; file, and refuse every bad kind, and the shell preflight another user's file, as
+;; `'bad-entry`; output below a non-sticky world-writable directory makes the fast preflight
+;; fall back (with and without a live temp) and the shell preflight refuse it (`'bad-out`),
+;; while below a sticky one (like /tmp) both pass.
+(def- xal-st-ce-small-checks ((td str) (k str) (me str)) -> any (!fs !exec !try)
+  (let* ((c (xal-path-join td "small")) (o (xal-path-join td "fout"))
+         (mk (xal-st-in-dir td (cat "mkdir -m 700 small ww sw ww/o sw/o ww/c && "
+                                    "cp -Rp fkey ww/k && chmod 777 ww && "
+                                    "chmod 1777 sw && cd small && (umask 077; : > nil) && "
+                                    (xal-st-modes-cmd))))
+         (ok (and (fx= mk 0) (xal-st-mk-entries c 1 5)))
+         (h-ok (xal-st-sh-pf c k o)) (n-ok (xal-st-pf c k o me "/usr/bin/find"))
+         (kinds (xal-st-small-kinds c k o me (xal-st-ce-kinds)))
+         (reap (xal-st-small-reap c k o))
+         (ow (xal-path-join td "ww/o")) (os (xal-path-join td "sw/o"))
+         (s-ww (xal-st-pf c k ow me "/usr/bin/find"))
+         (s-sw (xal-st-pf c k os me "/usr/bin/find"))
+         (c-ww (xal-st-sh-pf (xal-path-join td "ww/c") k o))
+         (k-ww (xal-st-sh-pf c (xal-path-join td "ww/k") o))
+         (h-ww (xal-st-sh-pf c k ow)) (h-sw (xal-st-sh-pf c k os))
+         (_t (xal-st-in-dir c "printf x > .tmp_live && chmod 600 .tmp_live"))
+         (t-ww (xal-st-pf c k ow me "/usr/bin/find"))
+         (t-sw (xal-st-pf c k os me "/usr/bin/find"))
+         (_r (xal-st-in-dir c "rm -f .tmp_live")) (p "cache fast self-test: "))
+    (cond
+      ((not ok) (cat p "cannot create small-cache fixtures"))
+      ((not (and (eq h-ok 'ok) (eq n-ok 'ok))) (cat p "a valid entry mode was refused"))
+      (kinds kinds)
+      ((not (or (equal me "0") (eq (xal-st-foreign-pf c k o) 'bad-entry)))
+       (cat p "the shell preflight did not refuse an entry of another user"))
+      (reap reap)
+      ((not (and (eq s-ww 'fallback) (eq t-ww 'fallback)))
+       (cat p "output below a world-writable ancestor kept the fast path"))
+      ((not (and (eq c-ww 'bad-cache) (eq k-ww 'bad-key)))
+       (cat p "a cache or key below a world-writable ancestor was not refused as such"))
+      ((not (eq h-ww 'bad-out))
+       (cat p "output below a world-writable ancestor was not refused"))
+      ((not (and (eq s-sw 'ok) (eq t-sw 'ok) (eq h-sw 'ok)))
+       (cat p "output below a sticky ancestor was refused"))
+      (t nil))))
+
+;; Linux fast path on a 220-entry cache: find is consulted only while `.tmp_*` entries exist;
+;; live temps stay `'ok` (the stat batch skips the temps the find vetted, so ones that vanish
+;; meanwhile cannot fail it); a find failure, a stale temp (by `age`), a legacy file or a bad
+;; entry beside a temp falls back, and a bad entry alone is `'bad-entry`; a find run from an
+;; unreadable cwd fails, which only falls back. Skipped when the host has no fast path (no
+;; GNU find) or its temp dir ancestors already force a fallback.
+(def xal-st-ce-fast-checks ((td0 str)) (!fs !exec !try)
+  (let* ((td (or (xal-realpath-f td0) td0)) (me (xal-st-gnu-me)) (c (xal-st-big-dir td "fast"))
+         (k (xal-path-join td "fkey")) (o (xal-path-join td "fout"))
+         (vf (xal-path-join td "vanish $find")) (cf (xal-path-join td "cwd_find"))
+         (ok (and c (xal-st-write-finds td) (xal-st-pf-fixture td))) (ap (xal-st-age-parity)))
+    (cond
+      (ap ap)
+      ((not ok) "cache fast self-test: cannot create fixtures")
+      ((and me (not (eq (xal-st-pf c k o me "/usr/bin/find") 'ok)))
+       (if (xal-st-anc-safe-p td me)
+         "cache fast self-test: a fixture with safe ancestors left the fast path"
+         nil))
+      ((null me) nil)
+      (t
+       (let* ((p "cache fast self-test: ") (s-sh (xal-st-sh-pf c k o))
+              (s-no (xal-st-pf c k o me "/bin/false"))
+              (f-uid (xal-st-find-p "/usr/bin/find" c "4294967294" "60"))
+              (_t (xal-st-in-dir c "printf x > .tmp_live && chmod 600 .tmp_live"))
+              (_o (xal-st-in-dir c "touch -t 200001010000 e1.bin"))
+              (s-live (xal-st-pf c k o me "/usr/bin/find"))
+              (s-err (xal-st-pf c k o me "/bin/false"))
+              (s-cwd (xal-st-pf c k o me cf))
+              (_w (xal-st-in-dir td "chmod 700 cwd_find.d && rmdir cwd_find.d"))
+              (_v (xal-st-in-dir c "for i in 1 2 3 4 5 6 7 8; do : > .tmp_v_$i; done"))
+              (s-van (xal-st-pf c k o me vf))
+              (_a (xal-st-in-dir c "printf x >.tmp_a; chmod 600 .tmp_a"))
+              (_b (xal-st-in-dir c "touch -d '5 minutes ago' .tmp_a"))
+              (a60 (xal-st-find-p "/usr/bin/find" c me "60"))
+              (a1 (xal-st-find-p "/usr/bin/find" c me "1"))
+              (_l (xal-st-in-dir c "rm -f .tmp_a; f=_plan_v1.bin; printf x >$f; chmod 600 $f"))
+              (s-leg (xal-st-pf c k o me "/usr/bin/find"))
+              (_f (xal-st-in-dir c "rm -f _plan_v1.bin; mkfifo zz"))
+              (s-bt (xal-st-pf c k o me "/usr/bin/find"))
+              (_r (xal-st-in-dir c "rm -f .tmp_live"))
+              (s-bad (xal-st-pf c k o me "/usr/bin/find"))
+              (_z (xal-st-in-dir c "rm -f zz")))
+         (cond
+           ((not (eq s-sh 'fallback)) (cat p "the shell preflight took over 200 entries"))
+           ((not (eq s-no 'ok)) (cat p "find was consulted without .tmp_ entries"))
+           ((not (eq s-live 'ok)) (cat p "a fresh .tmp_ entry left the fast path"))
+           ((not (eq s-err 'fallback)) (cat p "a find failure did not fall back"))
+           ((not (or (eq s-cwd 'fallback) (eq s-cwd 'ok)))
+            (cat p "a find in an unreadable cwd did not fall back"))
+           ((not (eq s-van 'ok)) (cat p "temps gone during the find left the fast path"))
+           ((not (and a60 (not a1))) (cat p "the find ignored the reap age"))
+           ((not (eq s-leg 'fallback)) (cat p "a legacy-format file kept the fast path"))
+           ((not (eq s-bt 'fallback)) (cat p "a FIFO beside a .tmp_ entry kept the fast path"))
+           ((not (eq s-bad 'bad-entry)) (cat p "a FIFO cache entry was not a bad entry"))
+           (f-uid (cat p "the find accepted entries of a foreign uid"))
+           (t (xal-st-ce-small-checks td k me))))))))
+
+;; Iteration cap of the churn loop (one create/rename/unlink cycle per iteration).
+(def- xal-st-churn-max () -> i64 20000)
+
+;; Detached churn loop: create, rename and unlink `.tmp_churn_*` in $1 until marker $2
+;; exists (or $1 is gone, or the cap), appending one byte per cycle to counter $4, then
+;; leave done file $3.
+(def- xal-st-churn-script () -> str
+  (cat "(umask 077; i=0; while [ ! -e \"$2\" ] && [ -d \"$1\" ] && [ $i -lt "
+       (str (xal-st-churn-max)) " ]; do i=$((i+1)); f=\"$1/.tmp_churn_$i\"; : > \"$f\"; "
+       "/bin/mv -f \"$f\" \"$f.m\"; /bin/rm -f \"$f.m\"; printf x >> \"$4\"; done; "
+       ": > \"$3\") >/dev/null 2>&1 </dev/null &"))
+
+;; Add to `a` the checks of `k` rounds (xal-prepare-cache-dir, plus the fast-path find
+;; when `me` is set) that disagree with `w`.
+(def- xal-st-ce-churn-loop ((d str) (me any) (k i64) (w bool) (a i64)) -> i64 (!fs !exec !try)
+  (if (fx<= k 0)
+    a
+    (let* ((p (not (null (xal-prepare-cache-dir d))))
+           (f (if me (xal-st-find-p "/usr/bin/find" d me "60") w))
+           (bad (fx+ (if (eq p w) 0 1) (if (eq f w) 0 1))))
+      (xal-st-ce-churn-loop d me (fx- k 1) w (fx+ a bad)))))
+
+;; Size of file `p` in bytes, 0 when it is missing.
+(def- xal-st-size ((p str)) -> i64 (!fs-ro !try)
+  (let ((s (xal-lstat-quiet p))) (if (null s) 0 (car s))))
+
+;; Real concurrency: while the churn loop runs on a 220-entry cache, 30 rounds of checks
+;; all pass and, with a FIFO planted, 5 rounds all fail; the loop must complete >= 20
+;; cycles meanwhile (its counter); then stop it and wait for it.
+(def xal-st-ce-churn-checks ((td str)) (!fs !exec !try)
+  (let* ((dir (xal-st-big-dir td "churn")) (stop (xal-path-join td "churn.stop"))
+         (done (xal-path-join td "churn.done")) (cnt (xal-path-join td "churn.cnt"))
+         (me (xal-st-gnu-me)))
+    (if (null dir)
+      "cache churn self-test: cannot create fixtures"
+      (let* ((_c (sys-exec (list "/bin/sh" "-c" (xal-st-churn-script) "_" dir stop done cnt)
+                           ""))
+             (c0 (xal-st-size cnt))
+             (bad-ok (xal-st-ce-churn-loop dir me 30 t 0))
+             (_f (xal-st-in-dir dir "mkfifo zz"))
+             (bad-bad (xal-st-ce-churn-loop dir me 5 nil 0))
+             (cyc (fx- (xal-st-size cnt) c0))
+             (_s (xa-try (lambda () (bytes-write-file "" stop 384))))
+             (wait (cat "i=0; while [ ! -e \"$1\" ] && [ $i -lt 1000 ]; "
+                        "do sleep 0.01; i=$((i+1)); done"))
+             (_w (sys-exec (list "/bin/sh" "-c" wait "_" done) "")))
+        (cond
+          ((fx> bad-ok 0) (cat "cache churn self-test: " (str bad-ok) " checks refused it"))
+          ((fx> bad-bad 0) (cat "cache churn self-test: " (str bad-bad) " checks took a FIFO"))
+          ((fx< cyc 20)
+           (cat "cache churn self-test: only " (str cyc) " churn cycles during the checks"))
+          ((null (xal-lstat-quiet done)) "cache churn self-test: the churn loop did not stop")
+          (t nil))))))
+
+;; Link manifest `td/list` into `td/<out>` with cache `td/c` and key `td/k/k`.
+(def- xal-st-e2e-link ((comp str) (td str) (out str)) -> any (!io !exec)
+  (let ((r (sys-exec (list "/usr/bin/env" (cat "ALIEN_XAO_KEY_FILE=" (xal-path-join td "k/k"))
+                           (car (sys-argv)) "--manifest" (xal-path-join td "list")
+                           "--compiler" comp "--out-elf" (xal-path-join td out)
+                           "--cache-dir" (xal-path-join td "c") "--workers" "1") "")))
+    (cons (car r) (cat (cadr r) (nth 2 r)))))
+
+;; True when link output `s` reports every module as a cache hit (`cache H/N hits`, H = N > 0).
+(def- xal-st-all-hits-p ((s str)) -> bool
+  (let* ((a (string-find s ", cache " 0)) (b (if (fx< a 0) -1 (string-find s " hits)" a)))
+         (hn (if (fx< b 0) "" (sub s (fx+ a 8) b))) (sl (string-find hn "/" 0)))
+    (and (fx> sl 0) (equal (sub hn 0 sl) (sub hn (fx+ sl 1) (len hn)))
+         (not (equal (sub hn 0 sl) "0")))))
+
+;; Warm link after deleting the `_compfp_<hex>` compiler fingerprints, which only the fast
+;; path writes: `(list status fast-p all-hits-p)`.
+(def- xal-st-fp-probe ((comp str) (td str) (out str)) -> any (!io !fs !exec !try)
+  (let* ((_d (xal-st-in-dir td "rm -f c/_compfp_[0-9a-f]*"))
+         (r (xal-st-e2e-link comp td out))
+         (f (xal-st-in-dir td "set -- c/_compfp_[0-9a-f]*.fp; [ -f \"$1\" ]")))
+    (list (car r) (fx= f 0) (xal-st-all-hits-p (cdr r)))))
+
+;; GitHub #15 end to end with the real compiler: on a fast-path-eligible fixture a warm
+;; link beside a live `.tmp_*` entry stays on the fast path and reuses every module;
+;; output below a world-writable ancestor is refused with and without the temp; an
+;; owner-unreadable cache object is only a miss (rebuilt, the link passes; root reads it).
+(def- xal-st-ce-e2e ((comp str)) -> (? str) (!io !fs !exec !try)
+  (bind (td0 err) (xal-mktemp-dir "xa_xao_e2e")
+    (if err
+      err
+      (let* ((td (or (xal-realpath-f td0) td0))
+             (mk (xal-st-in-dir td (cat "mkdir -m 700 k c ww && chmod 777 ww && "
+                                        "mkdir -m 700 ww/o && printf %064d 0 > k/k && "
+                                        "chmod 600 k/k && echo '(def main () -> i64 15)' "
+                                        "> m.aln && printf '%s\\n' \"$PWD/m.aln\" > list")))
+             (cold (if (fx= mk 0) (xal-st-e2e-link comp td "cold") (cons 1 "fixtures")))
+             (me (xal-st-gnu-me)) (safe (and me (xal-st-anc-safe-p td me)))
+             (root (equal (xal-st-uid) "0"))
+             (p0 (xal-st-fp-probe comp td "p0"))
+             (_t (xal-st-in-dir td "printf x > c/.tmp_live && chmod 600 c/.tmp_live"))
+             (p1 (xal-st-fp-probe comp td "p1"))
+             (w1 (xal-st-e2e-link comp td "ww/o/x"))
+             (_r (xal-st-in-dir td "rm -f c/.tmp_live"))
+             (w0 (xal-st-e2e-link comp td "ww/o/y"))
+             (_u (xal-st-in-dir td "chmod 000 c/m_*.xao2"))
+             (heal (xal-st-e2e-link comp td "heal"))
+             (bad-out "untrusted or inaccessible directory") (p "cache e2e self-test: "))
+        (xal-rm-temp-dir td)
+        (cond
+          ((not (fx= (car cold) 0)) (cat p "cold link failed: " (xal-tail-str (cdr cold) 300)))
+          ((not (and (fx= (car p0) 0) (nth 2 p0))) (cat p "a warm link missed the cache"))
+          ((not (and (fx= (car p1) 0) (nth 2 p1))) (cat p "a warm link beside a .tmp_ missed"))
+          ((and safe (not (nth 1 p0))) (cat p "safe ancestors yet no fast path"))
+          ((and (nth 1 p0) (not (nth 1 p1))) (cat p "a live .tmp_ entry left the fast path"))
+          ((not (and (not (fx= (car w1) 0)) (fx>= (string-find (cdr w1) bad-out 0) 0)
+                     (not (fx= (car w0) 0)) (fx>= (string-find (cdr w0) bad-out 0) 0)))
+           (cat p "output below a world-writable ancestor was not refused"))
+          ((not (and (fx= (car heal) 0) (or root (not (xal-st-all-hits-p (cdr heal))))))
+           (cat p "an owner-unreadable cache object was not rebuilt as a miss"))
+          (t nil))))))
+
 ;; Verify an authenticated _plan_v2.bin saved under another cache directory (e.g. after moving a cache dir) misses cleanly
 ;; instead of raising an uncaught LispError, while keeping its foreign path untouched.
 (def xal-st-moved-plan-check ((td str)) (!io !fs !try)
@@ -916,6 +1611,11 @@
           td-err
           (let ((e2 (or (xal-st-cache-dir-checks td)
                         (xal-st-cache-entry-checks td)
+                        (xal-st-ce-race-checks td)
+                        (xal-st-ce-kind-checks td)
+                        (xal-st-ce-hostile-checks td)
+                        (xal-st-ce-fast-checks td)
+                        (xal-st-ce-churn-checks td)
                         (xal-st-moved-plan-check td)
                         (xal-st-compiler-output-check td)
                         (xal-st-refused-dir-check td)
@@ -2112,7 +2812,8 @@
                     ((and (not (equal comp "")) (null (xal-stat-quiet comp))) (cat "Compiler not found: " comp))
                     ((or (not (equal comp "")) (xal-stat-quiet "build/alien-compiler"))
                      (let* ((c (if (equal comp "") "build/alien-compiler" comp))
-                            (err (or (xal-st-verify-ir c) (xal-st-xif-resolution c) (xal-st-xif-t9c-cross-unit c))))
+                            (err (or (xal-st-verify-ir c) (xal-st-ce-e2e c)
+                                     (xal-st-xif-resolution c) (xal-st-xif-t9c-cross-unit c))))
                        (if err
                          err
                          (let* ((_p (print "[PASS] Verified XAO cache isolation (both targets); XIF field resolution, aliases, names, cross-unit values and traits (x86-64 AIR)"))
