@@ -78,7 +78,8 @@ KVM_SET_FPU
 KVM_SET_USER_MEMORY_REGION
 atexit / RTM_NEWLINK (TAP link down)
 RTM_NEWLINK (TAP link up)
-guest reset a live device (unsupported)")
+guest reset a live device (unsupported)
+malformed guest virtqueue")
 
 ;; Encodes error id (>= 1) and positive errno (0..4095, 0 = no strerror) as a negative return code.
 (def- vmm_err ((id i64) (e i64)) -> i64
@@ -1195,6 +1196,192 @@ guest reset a live device (unsupported)")
         (put-u64! vstate 32 (+ (load-u64 vstate 32) 1))))
     (return 0)))
 
+;; Inline virtio-net backend (kick mode 3, vmm_plan_vhost). When a vCPU and its only vhost worker would share one core,
+;; every batch would pay an eventfd kick, a worker wakeup, two context switches, reschedule IPIs into the running guest
+;; and a poll + read before the next KVM_RUN. The vCPU thread is already in the VMM at the HLT exit, so it moves the
+;; frames itself. The owning driver and this device then run on one thread and never concurrently, so no notification
+;; can be lost. The acquire / release fences around avail.idx and used.idx follow the VirtIO ordering rules (one lfence
+;; / sfence per batch on x86-64). It re-enters the guest as soon as one frame arrived: waiting for a fuller batch lost
+;; throughput at every window tried (5..40 us), even where a VM exit costs ~10 us (nested KVM).
+;;
+;; The rings are guest-controlled. Another vCPU of a hostile guest may rewrite them while they are parsed, so every ring
+;; or descriptor field is loaded exactly once and only the checked copy is used. The ring addresses are the VMM's own
+;; register copy (vmm_dev_ready checked them against the device window; a live device ignores later writes). A malformed
+;; ring stops the VM (vmm_err 72); a well-formed frame the TAP refuses is dropped and completed, as on a wire.
+;;
+;; Backend state nb (11 u64, vstate[96..184)): RX queue size @0 (0 = not started), RX desc / avail / used @8/@16/@24 and
+;; TX desc / avail / used @32/@40/@48 guest-physical ring addresses, consumed RX / TX avail counters mod 2^16 @56/@64
+;; (also the used indexes: buffers complete in order), device window base @72, TX queue size @80.
+
+;; Host address of the device buffer [gpa, gpa + n) inside the 8 MiB device window at lo, or -1.
+(def- vmm_nb_host ((lo i64) (mem_addr i64) (gpa i64) (n i64)) -> i64
+  (if (or (u< gpa lo) (u> n 0x800000) (u> (- gpa lo) (- 0x800000 n))) (return -1))
+  (return (+ mem_addr gpa)))
+
+;; Records started device registers vr (struct vdev_regs, validated by vmm_dev_ready) in nb and makes its TAP queue
+;; fd non-blocking. Returns 0 or vmm_err.
+(def vmm_sys_inline_start ((vr (slice u8)) (tfd i64) (lo i64) (nb (slice u8 mut))) -> i64
+  (if (or (< (len vr) 96) (< (len nb) 88) (< tfd 0) (>= tfd 0x80000000)) (return (call-leaf vmm_err 63 22)))
+  (let ((fl i64 (linux-syscall 72 tfd 3 0)))
+    (if (< fl 0) (return (call-leaf vmm_err 50 (- 0 fl))))
+    (let ((s1 i64 (linux-syscall 72 tfd 4 (bit-or fl 2048))))
+      (if (< s1 0) (return (call-leaf vmm_err 50 (- 0 s1))))))
+  (let ((i i64 0))
+    (while (< i 3)
+      (put-u64! nb (+ 8 (shl i 3)) (load-u64 vr (+ 40 (shl i 3))))
+      (put-u64! nb (+ 32 (shl i 3)) (load-u64 vr (+ 72 (shl i 3))))
+      (set! i (+ i 1))))
+  (put-u64! nb 56 0)
+  (put-u64! nb 64 0)
+  (put-u64! nb 72 lo)
+  (put-u64! nb 80 (load-u32 vr 64))
+  (put-u64! nb 0 (load-u32 vr 32))
+  (return 0))
+
+;; Sends every published TX chain to the TAP with one writev per frame and completes it. A chain holds at most 4
+;; device-readable direct descriptors (so a cycle ends at the cap). A frame shorter than its 12-byte virtio_net_hdr plus
+;; an Ethernet header, or longer than 65535 bytes after the header, is dropped without reaching the TAP. scr needs
+;; >= 64 bytes. Returns the frame count, or -1 on a malformed ring (no buffer is completed).
+(def- vmm_nb_tx ((fd i64) (mem (slice u8 mut)) (mem_addr i64) (nb (slice u8 mut)) (scr (slice u8 mut)) (scr_addr i64))
+  -> i64
+  (let* ((num i64 (load-u64 nb 80))
+         (msk i64 (- num 1))
+         (dt i64 (load-u64 nb 32))
+         (av i64 (load-u64 nb 40))
+         (us i64 (load-u64 nb 48))
+         (lo i64 (load-u64 nb 72))
+         (last i64 (load-u64 nb 64))
+         (n i64 (bit-and (- (load-u16 mem (+ av 2)) last) 65535))
+         (left i64 n))
+    (if (> n num) (return -1))
+    (if (= n 0) (return 0))
+    (fence-acq)
+    (while (> left 0)
+      (let* ((slot i64 (bit-and last msk))
+             (head i64 (load-u16 mem (+ (+ av 4) (shl slot 1))))
+             (id i64 head)
+             (niov i64 0)
+             (tot i64 0)
+             (more i64 1))
+        (while (!= more 0)
+          (if (or (>= id num) (>= niov 4)) (return -1))
+          (let* ((d i64 (+ dt (shl id 4)))
+                 (dl i64 (load-u32 mem (+ d 8)))
+                 (df i64 (load-u16 mem (+ d 12)))
+                 (ha i64 (call-leaf vmm_nb_host lo mem_addr (load-u64 mem d) dl)))
+            ;; VIRTQ_DESC_F_WRITE (2) and VIRTQ_DESC_F_INDIRECT (4, never offered) are invalid here.
+            (if (or (< ha 0) (!= (bit-and df 6) 0)) (return -1))
+            (put-u64! scr (shl niov 4) ha)
+            (put-u64! scr (+ (shl niov 4) 8) dl)
+            (set! niov (+ niov 1))
+            (set! tot (+ tot dl))
+            (set! more (bit-and df 1))
+            (set! id (load-u16 mem (+ d 14)))))
+        (if (and (>= tot 26) (<= tot 65547))
+          (let ((r i64 -4))
+            (while (= r -4) (set! r (linux-syscall 20 fd scr_addr niov)))))
+        (put-u32! mem (+ (+ us 4) (shl slot 3)) head)
+        (put-u32! mem (+ (+ us 8) (shl slot 3)) 0)
+        (set! last (bit-and (+ last 1) 65535))
+        (set! left (- left 1))))
+    (put-u64! nb 64 last)
+    (fence-rel)
+    (put-u16! mem (+ us 2) last)
+    (return n)))
+
+;; Receives up to `budget` queued TAP frames into posted RX buffers (one device-writable direct descriptor each, with
+;; room for at least the 12-byte virtio_net_hdr, whose num_buffers is set to 1). A read that yields no whole header
+;; (EAGAIN or a TAP error) ends the batch and keeps the buffer posted. Returns the frame count, or -1 on a malformed
+;; ring.
+(def- vmm_nb_rx ((fd i64) (mem (slice u8 mut)) (mem_addr i64) (nb (slice u8 mut)) (budget i64)) -> i64
+  (let* ((num i64 (load-u64 nb 0))
+         (msk i64 (- num 1))
+         (dt i64 (load-u64 nb 8))
+         (av i64 (load-u64 nb 16))
+         (us i64 (load-u64 nb 24))
+         (lo i64 (load-u64 nb 72))
+         (last i64 (load-u64 nb 56))
+         (posted i64 (bit-and (- (load-u16 mem (+ av 2)) last) 65535))
+         (lim i64 (if (< posted budget) posted budget))
+         (n i64 0))
+    (if (> posted num) (return -1))
+    (fence-acq)
+    (while (< n lim)
+      (let* ((slot i64 (bit-and last msk))
+             (id i64 (load-u16 mem (+ (+ av 4) (shl slot 1)))))
+        (if (>= id num) (return -1))
+        (let* ((d i64 (+ dt (shl id 4)))
+               (ga i64 (load-u64 mem d))
+               (dl i64 (load-u32 mem (+ d 8)))
+               (df i64 (load-u16 mem (+ d 12)))
+               (ha i64 (call-leaf vmm_nb_host lo mem_addr ga dl))
+               (r i64 -4))
+          ;; Exactly VIRTQ_DESC_F_WRITE: no NEXT (1), no INDIRECT (4).
+          (if (or (< ha 0) (< dl 12) (!= (bit-and df 7) 2)) (return -1))
+          (while (= r -4) (set! r (linux-syscall 0 fd ha dl)))
+          (if (< r 12) (break))
+          (put-u16! mem (+ ga 10) 1)
+          (put-u32! mem (+ (+ us 4) (shl slot 3)) id)
+          (put-u32! mem (+ (+ us 8) (shl slot 3)) r)))
+      (set! last (bit-and (+ last 1) 65535))
+      (set! n (+ n 1)))
+    (if (> n 0)
+      (progn
+        (put-u64! nb 56 last)
+        (fence-rel)
+        (put-u16! mem (+ us 2) last)))
+    (return n)))
+
+;; Serves one inline device at an HLT exit (wait = 1) or a QueueNotify exit (wait = 0): sends all published frames, then
+;; receives what is queued. An HLT with nothing to deliver backfills lazily (as vmm_sys_halt_wait) and sleeps in poll
+;; until the TAP has a frame, a signal arrives, or the 2 ms timer tick; g_flags.stop is checked before and after the
+;; sleep. hinfo and scr as vmm_sys_halt_wait, g_flags and vstate (>= 184 bytes) as vmm_sys_vcpu_run_until. Returns 0
+;; or vmm_err.
+(def vmm_sys_inline_serve ((hinfo i64) (q_gpa i64) (mem (slice u8 mut)) (mem_addr i64) (dev_meta (slice u8))
+                           (vstate (slice u8 mut)) (g_flags (slice u8 mut)) (wait i64)
+                           (scr (slice u8 mut)) (scr_addr i64)) -> i64
+  (if (or (= scr_addr 0) (< (len dev_meta) 288) (< (len vstate) 184) (< (len g_flags) 8) (< (len scr) 288))
+    (return (call-leaf vmm_err 63 22)))
+  (let* ((k i64 (bit-and (shr hinfo 32) 7))
+         (fd i64 (load-u32 dev_meta (+ (shl k 5) 8)))
+         (qo i64 (+ q_gpa (shl k 23))))
+    (slice-sub nb vstate 96 88)
+    (slice-sub qsub mem qo 24578)
+    (let* ((plan i64 (call-leaf vmm_halt_queue qsub))
+           (tx i64 (call-leaf vmm_nb_tx fd mem mem_addr nb scr scr_addr))
+           (rx i64 (if (< tx 0) -1 (call-leaf vmm_nb_rx fd mem mem_addr nb 64))))
+      (if (< rx 0) (return (call-leaf vmm_err 72 0)))
+      (if (> rx 0) (put-u64! vstate 32 (+ (load-u64 vstate 32) 1)))
+      ;; plan bit 2: the guest waits for TX completions, which this exit just delivered.
+      (if (or (= wait 0) (> rx 0) (and (> tx 0) (!= (bit-and plan 4) 0))) (return 0)))
+    (slice-sub lazy vstate 56 24)
+    (let ((at_gpa i64 (load-u64 lazy 0)))
+      (put-u32! scr 144 fd)
+      (put-u32! scr 148 1)
+      (if (and (u< at_gpa (load-u64 lazy 8)) (u>= (load-u64 vstate 32) 3)
+               (= (linux-syscall 7 (+ scr_addr 144) 1 0) 0))
+        (let ((step i64 (call-leaf vmm_lazy_step lazy)))
+          (slice-sub pctr vstate 40 16)
+          (slice-sub pscr scr 0 128)
+          (slice-sub can_pf g_flags 4 4)
+          (let ((pr i64 (call-leaf vmm_sys_prefault_range (bit-and hinfo 0xffffffff) mem mem_addr at_gpa step pctr
+                                   can_pf pscr scr_addr)))
+            (if (< pr 0) (return pr))))))
+    (if (!= (atomic-load-acq-u32 g_flags 0) 0) (return 0))
+    ;; POLLIN is level-triggered, so poll only while an RX buffer is posted to consume the frame.
+    (if (!= (load-u16 mem (+ (load-u64 nb 16) 2)) (load-u64 nb 56))
+      (let ((ready i64 (linux-syscall 7 (+ scr_addr 144) 1 2)))
+        (if (or (<= ready 0) (!= (atomic-load-acq-u32 g_flags 0) 0)) (return 0))
+        (let ((rx i64 (if (= (bit-and (load-u16 scr 150) 1) 0) 0 (call-leaf vmm_nb_rx fd mem mem_addr nb 64))))
+          (if (< rx 0) (return (call-leaf vmm_err 72 0)))
+          (if (> rx 0)
+            (progn
+              (put-u64! vstate 32 (+ (load-u64 vstate 32) 1))
+              (return 0))))))
+    ;; Nothing is deliverable (no posted buffer, or an event without a frame: the TAP went away): keep the 2 ms tick
+    ;; instead of spinning. A signal still ends the sleep.
+    (let ((_p i64 (linux-syscall 7 0 0 2))) (return 0))))
+
 ;; Writes lowercase hex of u64 v into out[pos..) (minimal digits, at least 1); returns updated pos.
 (def- vmm_put_hex ((out (slice u8 mut)) (pos i64) (v i64)) -> i64
   (let ((sh i64 60) (started i64 0) (p i64 pos))
@@ -1311,7 +1498,8 @@ unexpected exit
       (return (+ 200 rc)))))
 
 ;; Runs KVM_RUN loop until g_flags.stop != 0 or an exit requiring C-side lock/reporting occurs.
-;; vinfo: vfd | (idx << 32) | (is_elf << 40). vstate[0..96): ctr[7]@0, lazy[3]@56, run_addr@80, scr_addr@88.
+;; vinfo: vfd | (idx << 32) | (is_elf << 40). vstate[0..96): ctr[7]@0, lazy[3]@56, run_addr@80, scr_addr@88; if longer,
+;; vstate[96..184) is the inline backend state (vmm_sys_inline_start), whose RX queue size is nonzero once live.
 ;; g_flags[0..24): stop(u32)@0, can_prefault(u32)@4, q_gpa(u64)@8, mem_addr(u64)@16.
 ;; scr needs >= 384 bytes (halt_wait[288], or kvm_regs[144]@0 + formatted stderr[232]@152 on fatal exit).
 ;; Return codes: 0 = stopped cleanly; 2/3 = UK_READY/UK_BOOT (3 => yield); 100+k = locked VirtIO-MMIO device k;
@@ -1332,7 +1520,8 @@ unexpected exit
          (q_gpa i64 (load-u64 g_flags 8))
          (mem_addr i64 (load-u64 g_flags 16))
          (run_addr i64 (load-u64 vstate 80))
-         (scr_addr i64 (load-u64 vstate 88)))
+         (scr_addr i64 (load-u64 vstate 88))
+         (has_nb i64 (if (>= (len vstate) 184) 1 0)))
     (slice-sub ctr vstate 0 56)
     (slice-sub lazy vstate 56 24)
     (slice-sub pctr vstate 40 16)
@@ -1351,6 +1540,12 @@ unexpected exit
                   (is_w i64 (at run 52))
                   (k i64 (call-leaf vmm_mmio_route pa mlen nq lo hi)))
              (if (< k 0) (return (call-leaf vmm_sys_emit_exit_err vfd idx 6 run is_elf scr scr_addr)))
+             (if (and (!= has_nb 0) (= is_w 1) (= (bit-and pa 4095) 80))
+               (if (!= (load-u64 vstate 96) 0)
+                 (let ((nr i64 (call-leaf vmm_sys_inline_serve hinfo q_gpa mem mem_addr dev_meta vstate g_flags 0 scr
+                                          scr_addr)))
+                   (if (< nr 0) (return nr))
+                   (continue))))
              (if (and (= is_w 0) (= (bit-and pa 4095) 244))
                (let ((at_gpa i64 (load-u64 lazy 0)))
                  (slice-sub mdata run 40 8)
@@ -1364,8 +1559,13 @@ unexpected exit
                (return (+ 100 k)))))
           ((= reason 5)
            (put-u64! ctr 8 (+ (load-u64 ctr 8) 1))
-           (let ((hr i64 (call-leaf vmm_sys_halt_wait hinfo q_gpa mem mem_addr dev_meta vstate can_pf scr scr_addr)))
-             (if (< hr 0) (return hr))))
+           (let ((nbq i64 (if (!= has_nb 0) (load-u64 vstate 96) 0)))
+             (let ((hr i64 (if (!= nbq 0)
+                             (call-leaf vmm_sys_inline_serve hinfo q_gpa mem mem_addr dev_meta vstate g_flags 1 scr
+                                        scr_addr)
+                             (call-leaf vmm_sys_halt_wait hinfo q_gpa mem mem_addr dev_meta vstate can_pf scr
+                                        scr_addr))))
+               (if (< hr 0) (return hr)))))
           ((= reason 2)
            (put-u64! ctr 16 (+ (load-u64 ctr 16) 1))
            (let ((doff i64 (load-u64 run 40)))
@@ -1409,8 +1609,9 @@ unexpected exit
 ;;     writes vhost/eventfds (joined under tap_lock before vhost_start); live flags @256 use atomics.
 ;;   - g_dev_regs[k*128..+96): 128-byte stride (zero false sharing), guarded by futex dev_lock[k];
 ;;     configured@+16 also published via atomic-store-rel-u32!.
-;;   - g_vstate[v*128..+96), g_vcpu_meta[v*64..+48): strictly thread-private per vCPU v
-;;     (cache-line aligned 128/64-byte strides). g_vcpu_out[v*32..+24) and g_tsc[v*32..+32) are
+;;   - g_vstate[v*256..+184), g_vcpu_meta[v*64..+48): strictly thread-private per vCPU v (vmm_g_vhost_start_run
+;;     writes the inline backend state [96..184) on the owning vCPU's thread; 256/64-byte aligned strides).
+;;     g_vcpu_out[v*32..+24) and g_tsc[v*32..+32) are
 ;;     64-byte base-aligned with 32-byte per-vCPU strides (adjacent entries share a cache line,
 ;;     written once during boot/calibration).
 ;;   - g_vhost_plan[k*1024..+704), g_vhost_meta[k*32..+24): thread-private per queue k.
@@ -1449,7 +1650,7 @@ unexpected exit
 (static-buf g_elf_info 32 :align 8)
 (static-buf g_dev_meta 288 :align 64)
 (static-buf g_dev_regs 1024 :align 64)
-(static-buf g_vstate 1024 :align 64)
+(static-buf g_vstate 2048 :align 64)
 (static-buf g_tsc 256 :align 64)
 (static-buf g_t_vhost 64 :align 64)
 (static-buf g_t_vjoin 64 :align 64)
@@ -1972,6 +2173,8 @@ unexpected exit
          (b0 i64 (+ 272384 (shl kk 10)))
          (b1 i64 (+ 185216 (shl kk 7)))
          (vpin i64 (if (!= (load-u64 g_cli 152) 0) (load-u64 g_cli (+ 224 (shl kk 3))) -1)))
+    ;; Kick mode 3 (inline backend) needs no vhost worker, eventfd or ioeventfd.
+    (if (= (load-u64 g_cli (+ 480 (shl kk 3))) 3) (return 0))
     (slice-sub fds g_dev_meta (shl kk 5) 32)
     (slice-sub orig io1 b1 128)
     (slice-sub scr io0 (+ b0 320) 136)
@@ -2021,6 +2224,15 @@ unexpected exit
       (put-u64! g_vhost_meta (+ vm 8) n)
       (return n))))
 
+;; Starts queue k's inline backend in its owning vCPU's g_vstate slot, on that vCPU's thread. Returns 0 or vmm_err.
+(def- vmm_g_inline_start ((k i64)) -> i64
+  (let ((v i64 (load-u64 g_cli (+ 416 (shl k 3)))))
+    (if (or (< v 0) (> v 7)) (return (call-leaf vmm_err 63 22)))
+    (slice-sub vr g_dev_regs (shl k 7) 96)
+    (slice-sub nb g_vstate (+ (shl (bit-and v 7) 8) 96) 88)
+    (return (call-leaf vmm_sys_inline_start vr (load-u32 g_dev_meta (+ (shl k 5) 8))
+                       (+ (load-u64 g_fl 8) (shl k 23)) nb))))
+
 ;; Executes vhost start plan for queue k, publishes configured=1 (release), records t_vhost_ns[k],
 ;; and brings TAP link UP once all nqueues devices are live. Returns 0, -errno (plan err), or vmm_err.
 (def vmm_g_vhost_start_run ((io0 (slice u8 mut)) (io0_addr i64) (k i64)) -> i64
@@ -2033,7 +2245,10 @@ unexpected exit
     (slice-sub fds g_dev_meta (shl kk 5) 32)
     (slice-sub err_op g_vhost_meta vm 8)
     (put-u64! err_op 0 -1)
-    (let ((rr i64 (call-leaf vmm_sys_run_plan (load-u64 g_scalars 8) fds plan n err_op)))
+    ;; Kick mode 3 records the rings for the owning vCPU's inline backend instead of starting vhost.
+    (let ((rr i64 (if (= (load-u64 g_cli (+ 480 (shl kk 3))) 3)
+                    (call-leaf vmm_g_inline_start kk)
+                    (call-leaf vmm_sys_run_plan (load-u64 g_scalars 8) fds plan n err_op))))
       (if (< rr 0) (return rr))
       (atomic-store-rel-u32! g_dev_regs (+ (shl kk 7) 16) 1)
       (atomic-store-rel-u32! g_dev_meta (+ 256 (shl kk 2)) 1)
@@ -2096,7 +2311,7 @@ unexpected exit
     (if (< t0 0) (return t0))
     (slice-sub reg io0 (+ b0 2176) 144)
     (slice-sub seed io1 b1 64)
-    (slice-sub lazy g_vstate (+ (shl vi 7) 56) 24)
+    (slice-sub lazy g_vstate (+ (shl vi 8) 56) 24)
     (put-u64! reg 0 (+ io0_addr (+ b0 2176)))
     (put-u64! reg 8 (+ io1_addr b1))
     (let* ((vkhz i64 (bit-or vi (shl (load-u64 g_tsc (shl vi 5)) 8)))
@@ -2141,7 +2356,7 @@ unexpected exit
   (let* ((vi i64 (bit-and idx 7))
          (b0 i64 (+ 280576 (shl vi 12)))
          (mo i64 (shl vi 6))
-         (vo i64 (shl vi 7))
+         (vo i64 (shl vi 8))
          (vfd i64 (load-u64 g_vcpu_meta mo)))
     (slice-sub msr io0 (+ b0 2320) 24)
     (let ((tr i64 (call-leaf vmm_sys_vcpu_tsc vfd msr (+ io0_addr (+ b0 2320)))))
@@ -2178,11 +2393,11 @@ unexpected exit
   (let* ((vi i64 (bit-and idx 7))
          (b0 i64 (+ 280576 (shl vi 12)))
          (mo i64 (shl vi 6))
-         (vo i64 (shl vi 7))
+         (vo i64 (shl vi 8))
          (vfd i64 (load-u64 g_vcpu_meta mo))
          (vinfo i64 (bit-or (bit-and vfd 0xffffffff)
                             (bit-or (shl vi 32) (shl (bit-and (load-u64 g_scalars 16) 1) 40)))))
-    (slice-sub vs g_vstate vo 96)
+    (slice-sub vs g_vstate vo 184)
     (slice-sub rscr io0 (+ b0 2400) 384)
     (slice-sub line io0 (+ b0 2784) 1024)
     (while (= 1 1)
@@ -2239,7 +2454,7 @@ unexpected exit
     (while (< i 56) (put-u64! fb (+ 608 i) (load-u64 g_lay i)) (set! i (+ i 8))))
   (let ((i i64 0))
     (while (and (< i ncpu) (< i 8))
-      (let ((src i64 (shl (bit-and i 7) 7)) (dst i64 (+ 664 (* (bit-and i 7) 56))))
+      (let ((src i64 (shl (bit-and i 7) 8)) (dst i64 (+ 664 (* (bit-and i 7) 56))))
         (put-u64! fb dst (load-u64 g_vstate src))
         (put-u64! fb (+ dst 8) (load-u64 g_vstate (+ src 8)))
         (put-u64! fb (+ dst 16) (load-u64 g_vstate (+ src 16)))
