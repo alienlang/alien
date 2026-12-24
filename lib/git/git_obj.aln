@@ -696,51 +696,78 @@
            (parse-octal-mode-v data (fx+ i 1) end (fx+ digits 1) (fxor (fxshl acc 3) (fx- c 48))))
           (t (values -3 -1))))))
 
-  ;; Fast-path common Git tree modes ("100644 ", "40000 ", "100755 "), falling back to parse-octal-mode-v.
-  (def- parse-tree-mode-fast ((data str) (pos i64) (n i64)) -> (values i64 i64)
+  ;; 8-byte u64 SWAR single-pass scan of data[i..n) for NUL (0x00) and '/' (0x2f):
+  ;; returns index >= 0 of first NUL (proven zero '/' before it), -2 if '/' seen first, or -1 if unterminated.
+  (def- tree-find-nul-no-slash ((data str) (i i64) (n i64)) -> i64
     (cond
-      ((and (fx<= (fx+ pos 7) n) (fx= (bytes-u32-at data pos) 909127729)
-            (fx= (bytes-u16-at data (fx+ pos 4)) 13364) (fx= (byte data (fx+ pos 6)) 32))
-       (values 33188 (fx+ pos 6)))
-      ((and (fx<= (fx+ pos 6) n) (fx= (bytes-u32-at data pos) 808464436)
-            (fx= (bytes-u16-at data (fx+ pos 4)) 8240))
-       (values 16384 (fx+ pos 5)))
-      ((and (fx<= (fx+ pos 7) n) (fx= (bytes-u32-at data pos) 925904945)
-            (fx= (bytes-u16-at data (fx+ pos 4)) 13621) (fx= (byte data (fx+ pos 6)) 32))
-       (values 33261 (fx+ pos 6)))
-      (t (parse-octal-mode-v data pos n 0 0))))
+      ((fx<= (fx+ i 8) n)
+       (let* ((w (bytes-u64-at data i))
+              (mz (u64-and (u64-and (u64- w 72340172838076673) (u64-not w)) 9259542123273814144))
+              (xs (u64-xor w 3399988123389603631))
+              (ms (u64-and (u64-and (u64- xs 72340172838076673) (u64-not xs)) 9259542123273814144))
+              (hit (u64-or mz ms)))
+         (if (u64= hit 0)
+           (tree-find-nul-no-slash data (fx+ i 8) n)
+           (let* ((h7 (u64-shr hit 7))
+                  (idx (fx+ i (fxshr (i64-ctz (if (fixnump h7) h7 0)) 3))))
+             (if (fx= (byte data idx) 0) idx -2)))))
+      ((fx< i n)
+       (let ((b (byte data i)))
+         (cond
+           ((fx= b 0) i)
+           ((fx= b 47) -2)
+           (t (tree-find-nul-no-slash data (fx+ i 1) n)))))
+      (t -1)))
 
-  ;; Parse binary tree entries sequentially from pos while enforcing max-entries (zero per-entry Result/pair alloc!).
+  ;; Single bytes-u56-at fast mode matcher returning (values canon-mode space-pos mode-str), falling back to parse-octal-mode-v.
+  (def- parse-tree-mode-fast ((data str) (pos i64) (n i64)) -> (values i64 i64 str)
+    (if (fx<= (fx+ pos 7) n)
+      (let ((w7 (bytes-u56-at data pos)))
+        (cond
+          ((fx= w7 9064598106812465) (values 33188 (fx+ pos 6) "100644"))
+          ((fx= (fxand w7 281474976710655) 35391338983476) (values 16384 (fx+ pos 5) "040000"))
+          ((fx= w7 9065701930184753) (values 33261 (fx+ pos 6) "100755"))
+          (t (mv-let (m sp) (parse-octal-mode-v data pos n 0 0)
+               (if (fx< sp 0) (values m sp "")
+                 (let ((cm (canon-tree-mode m))) (values cm sp (tree-mode-format cm))))))))
+      (mv-let (m sp) (parse-octal-mode-v data pos n 0 0)
+        (if (fx< sp 0) (values m sp "")
+          (let ((cm (canon-tree-mode m))) (values cm sp (tree-mode-format cm)))))))
+
+  ;; Parse binary tree entries sequentially from pos while enforcing max-entries (1 u56 mode load + 1 SWAR NUL/'/' scan).
   (def- tree-loop ((data str) (pos i64) (n i64) (cnt i64) (max-ents i64)
                    (acc (list GitTreeEntry))) -> (res/Result (list GitTreeEntry) str)
     (cond
       ((fx>= pos n) (res/Ok (reverse acc)))
       ((fx>= cnt max-ents) (res/Err "git: tree exceeds max-tree-entries"))
       (t
-       (mv-let (mode sp) (parse-tree-mode-fast data pos n)
+       (mv-let (cmode sp mstr) (parse-tree-mode-fast data pos n)
          (if (fx< sp 0)
            (cond
-             ((fx= mode -1) (res/Err "git: truncated tree entry mode"))
-             ((fx= mode -2) (res/Err "git: empty tree entry mode"))
+             ((fx= cmode -1) (res/Err "git: truncated tree entry mode"))
+             ((fx= cmode -2) (res/Err "git: empty tree entry mode"))
              (t (res/Err "git: invalid tree entry mode")))
            (let* ((name-start (fx+ sp 1))
-                  (nul (bytes-find-byte-in data name-start n 0))
-                  (nlen (fx- nul name-start)))
+                  (nul (tree-find-nul-no-slash data name-start n)))
              (cond
-               ((fx< nul 0) (res/Err "git: unterminated tree entry name"))
-               ((fx= nlen 0) (res/Err "git: empty tree entry name"))
-               ((fx>= (bytes-find-byte-in data name-start nul 47) 0)
-                (res/Err "git: slash in tree entry name"))
-               ((fx> nul (fx- n 21)) (res/Err "git: truncated tree entry oid"))
-               ((and (fx<= nlen 2) (fx= (byte data name-start) 46)
-                     (or (fx= nlen 1) (fx= (byte data (fx+ name-start 1)) 46)))
-                (res/Err "git: dot segment in tree entry name"))
+               ((fx= nul -1) (res/Err "git: unterminated tree entry name"))
+               ((fx= nul -2)
+                (if (fx< (bytes-find-byte-in data name-start n 0) 0)
+                  (res/Err "git: unterminated tree entry name")
+                  (res/Err "git: slash in tree entry name")))
                (t
-                (let* ((cmode (canon-tree-mode mode))
-                       (nm (sub data name-start nul))
-                       (oid (sub data (fx+ nul 1) (fx+ nul 21)))
-                       (ent (make-gittreeentry cmode (tree-mode-format cmode) nm oid)))
-                  (tree-loop data (fx+ nul 21) n (fx+ cnt 1) max-ents (cons ent acc)))))))))))
+                (let ((nlen (fx- nul name-start)))
+                  (cond
+                    ((fx= nlen 0) (res/Err "git: empty tree entry name"))
+                    ((fx> nul (fx- n 21)) (res/Err "git: truncated tree entry oid"))
+                    ((and (fx<= nlen 2) (fx= (byte data name-start) 46)
+                          (or (fx= nlen 1) (fx= (byte data (fx+ name-start 1)) 46)))
+                     (res/Err "git: dot segment in tree entry name"))
+                    (t
+                     (let* ((nm (sub data name-start nul))
+                            (oid (sub data (fx+ nul 1) (fx+ nul 21)))
+                            (ent (make-gittreeentry cmode mstr nm oid)))
+                       (tree-loop data (fx+ nul 21) n (fx+ cnt 1) max-ents (cons ent acc))))))))))))))
 
   ;; Parse a raw Git tree payload under lim, returning entries in exact on-disk order.
   (def parse-tree-with ((data str) (lim GitLimits)) -> (res/Result (list GitTreeEntry) str)

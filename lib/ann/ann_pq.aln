@@ -877,7 +877,7 @@
           hi))
       t1))
 
-  ;; Ball-partitioned 16-subspace PQ code table: split w0s (4B/row, L2-hot!) + w123 (12B/row, cold 10%!), f64 radii, transposed centroids.
+  ;; Ball-partitioned 16-subspace PQ code table: split w0s (4B/row, L2-hot!) + w123 (12B/row, cold 10%!), f32 radii, transposed centroids.
   (struct PqBucket
     (nb i64)
     (boff i32-vec)
@@ -886,7 +886,7 @@
     (oid i32-vec)
     (mus f32-vec)
     (rads f64-vec)
-    (rr f64-vec)
+    (rr f32-vec)
     (ct (vec f64-vec)))
 
   ;; Transposes one coordinate column (subspace s, offset t0) across 256 centroids for auto-vectorized LUT loops.
@@ -999,32 +999,32 @@
           (best-ball-6 clut o0 o1 o2 o3 o4 o5 (fx+ b 1) nb b dd)
           (best-ball-6 clut o0 o1 o2 o3 o4 o5 (fx+ b 1) nb bb bd)))))
 
-  ;; Evaluates 1 ball lane b+off in [0..15] across 6 subspaces in clut[0..24576) and updates (bb, bd).
-  (defmacro bb6-16-step (clut o0 o1 o2 o3 o4 o5 b bb bd)
-    `(let ((dd# (f64+ (f64+ (f64+ (f64-vec-ref ,clut (fxand (fx+ ,o0 ,b) 4095))
-                                  (f64-vec-ref ,clut (fx+ 4096 (fxand (fx+ ,o1 ,b) 4095))))
-                            (f64+ (f64-vec-ref ,clut (fx+ 8192 (fxand (fx+ ,o2 ,b) 4095)))
-                                  (f64-vec-ref ,clut (fx+ 12288 (fxand (fx+ ,o3 ,b) 4095)))))
-                      (f64+ (f64-vec-ref ,clut (fx+ 16384 (fxand (fx+ ,o4 ,b) 4095)))
-                            (f64-vec-ref ,clut (fx+ 20480 (fxand (fx+ ,o5 ,b) 4095)))))))
-       (if (f64< dd# ,bd) (values ,b dd#) (values ,bb ,bd))))
+  ;; Evaluates 1 ball lane k in [0..3] relative to pre-masked base offsets k0..k5 (0xFFC mask -> 0 per-lane and/lea!).
+  (defmacro bb6-16-lane (clut k0 k1 k2 k3 k4 k5 b k bb bd)
+    `(let ((dd# (f64+ (f64+ (f64+ (f64-vec-ref ,clut (fx+ ,k0 ,k))
+                                  (f64-vec-ref ,clut (fx+ ,k1 ,k)))
+                            (f64+ (f64-vec-ref ,clut (fx+ ,k2 ,k))
+                                  (f64-vec-ref ,clut (fx+ ,k3 ,k))))
+                      (f64+ (f64-vec-ref ,clut (fx+ ,k4 ,k))
+                            (f64-vec-ref ,clut (fx+ ,k5 ,k))))))
+       (if (f64< dd# ,bd) (values (fx+ ,b ,k) dd#) (values ,bb ,bd))))
 
-  ;; Zero-spill 5-int-param 4-ball-per-iter 6-subspace ball picker for nb=16 (4 iters, zero TLS spills, slim Wasm32!).
+  ;; Zero-spill 5-int-param 4-ball-per-iter 6-subspace ball picker for nb=16 (folds 72 lea+and/row into constant displacements!).
   (def- best-ball-6-16 ((clut &f64-vec) (w0 i64) (w1 i64) (b i64) (bb i64) (bd f64)) -> i64
     (cond
       ((fx>= b 16) bb)
       ((fx< (f64-vec-len clut) 24576) (error "ann_pq: clut < 24576"))
       (t
-       (let ((o0 (fxshl (fxand w0 255) 4))
-             (o1 (fxshl (fxand (fxshr w0 8) 255) 4))
-             (o2 (fxshl (fxand (fxshr w0 16) 255) 4))
-             (o3 (fxshl (fxand (fxshr w0 24) 255) 4))
-             (o4 (fxshl (fxand w1 255) 4))
-             (o5 (fxshl (fxand (fxshr w1 8) 255) 4)))
-         (mv-let (b0 d0) (bb6-16-step clut o0 o1 o2 o3 o4 o5 b bb bd)
-           (mv-let (b1 d1) (bb6-16-step clut o0 o1 o2 o3 o4 o5 (fx+ b 1) b0 d0)
-             (mv-let (b2 d2) (bb6-16-step clut o0 o1 o2 o3 o4 o5 (fx+ b 2) b1 d1)
-               (mv-let (b3 d3) (bb6-16-step clut o0 o1 o2 o3 o4 o5 (fx+ b 3) b2 d2)
+       (let ((k0 (fxand (fx+ (fxshl (fxand w0 255) 4) b) 4092))
+             (k1 (fx+ 4096 (fxand (fx+ (fxshl (fxand (fxshr w0 8) 255) 4) b) 4092)))
+             (k2 (fx+ 8192 (fxand (fx+ (fxshl (fxand (fxshr w0 16) 255) 4) b) 4092)))
+             (k3 (fx+ 12288 (fxand (fx+ (fxshl (fxand (fxshr w0 24) 255) 4) b) 4092)))
+             (k4 (fx+ 16384 (fxand (fx+ (fxshl (fxand w1 255) 4) b) 4092)))
+             (k5 (fx+ 20480 (fxand (fx+ (fxshl (fxand (fxshr w1 8) 255) 4) b) 4092))))
+         (mv-let (b0 d0) (bb6-16-lane clut k0 k1 k2 k3 k4 k5 b 0 bb bd)
+           (mv-let (b1 d1) (bb6-16-lane clut k0 k1 k2 k3 k4 k5 b 1 b0 d0)
+             (mv-let (b2 d2) (bb6-16-lane clut k0 k1 k2 k3 k4 k5 b 2 b1 d1)
+               (mv-let (b3 d3) (bb6-16-lane clut k0 k1 k2 k3 k4 k5 b 3 b2 d2)
                  (best-ball-6-16 clut w0 w1 (fx+ b 4) b3 d3)))))))))
 
   ;; Assigns all n 4-word rows cw[0..4n) to nearest ball in [0..16) via zero-spill best-ball-6-16.
@@ -1080,22 +1080,26 @@
           (f64+ (f64-vec-ref mlut (fx+ (fx+ base 512) (fxand (fxshr w 16) 255)))
                 (f64-vec-ref mlut (fx+ (fx+ base 768) (fxand (fxshr w 24) 255))))))
 
-  ;; Computes exact per-row f64 radii rr[lo..hi) from split (w0s, w123), storing max_rad at rr[mx-idx] (fail-closed BCE).
-  (def- fill-ball-rads! ((w0s &i32-vec) (w123 &i32-vec) (mlut &f64-vec) (r i64) (hi i64) (mx-idx i64) (mx f64) (rr !f64-vec)) -> !f64-vec
+  ;; Computes per-row f32 radii rr[lo..hi) and conservative max radius at rr[mx-idx] (2x cache density on rr, fail-closed BCE).
+  (def- fill-ball-rads! ((w0s &i32-vec) (w123 &i32-vec) (mlut &f64-vec) (r i64) (hi i64) (mx-idx i64) (mx f64) (rr !f32-vec)) -> !f32-vec
     (cond
-      ((fx>= r hi) (f64-vec-set rr mx-idx mx))
+      ((fx>= r hi) (f32-vec-set rr mx-idx (if (f64< mx 1.0e140) (f64+ (f64* mx 1.000001) 1.0e-30) mx)))
       ((fx< (f64-vec-len mlut) 4096) (error "ann_pq: mlut length < 4096"))
       (t
        (let* ((p3 (fx* r 3))
               (d2 (f64+ (f64+ (sum-word4 mlut 0 (i32-vec-ref w0s r)) (sum-word4 mlut 1024 (i32-vec-ref w123 p3)))
                         (f64+ (sum-word4 mlut 2048 (i32-vec-ref w123 (fx+ p3 1))) (sum-word4 mlut 3072 (i32-vec-ref w123 (fx+ p3 2))))))
               (rv (cond ((and (f64> d2 0.0) (f64< d2 1.0e280)) (f64sqrt d2)) ((f64= d2 0.0) 0.0) (t (adc16-inf)))))
-         (fill-ball-rads! w0s w123 mlut (fx+ r 1) hi mx-idx (if (f64> rv mx) rv mx) (f64-vec-set rr r rv))))))
+         (fill-ball-rads! w0s w123 mlut (fx+ r 1) hi mx-idx (if (f64> rv mx) rv mx) (f32-vec-set rr r rv))))))
 
-  ;; @opt-hot Computes f32 ball centers mus[0..nb*d), exact f64 per-row radii rr[0..n), and max radii rr[n..n+nb) (0 PWF fallbacks!).
+  ;; Copies cnt f32 values from src[soff..] into dst[0..cnt) as f64.
+  (def- f32-to-f64-span! ((src &f32-vec) (soff i64) (dst !f64-vec) (i i64) (cnt i64)) -> f64-vec
+    (if (fx>= i cnt) dst (f32-to-f64-span! src soff (f64-vec-set dst i (f32-vec-ref src (fx+ soff i))) (fx+ i 1) cnt)))
+
+  ;; @opt-hot Computes f32 ball centers mus[0..nb*d), f32 per-row radii rr[0..n), and max radii rr[n..n+nb) (0 PWF fallbacks!).
   (def- finish-balls! ((boff &i32-vec) (w0s &i32-vec) (w123 &i32-vec) (cents f64-vec) (ct (vec f64-vec)) (n i64) (d i64) (dsub i64)
-                       (b i64) (nb i64) (mus !f32-vec) (rr !f64-vec) (mlut !f64-vec))
-      -> (pair f32-vec f64-vec)
+                       (b i64) (nb i64) (mus !f32-vec) (rr !f32-vec) (mlut !f64-vec))
+      -> (pair f32-vec f32-vec)
     (if (fx>= b nb) (cons mus rr)
       (let ((lo (i32-vec-ref boff b)) (hi (i32-vec-ref boff (fx+ b 1))))
         (if (fx>= lo hi)
@@ -1106,10 +1110,10 @@
                  ((l1 !f64-vec) (if (fx= (vec-len ct) 128)
                                   (fill-lut-all-zmm! m1 mo ct 0 16 mlut)
                                   (fill-lut-f32! m1 mo cents 16 dsub 256 0 0 mlut)))
-                 ((r1 !f64-vec) (fill-ball-rads! w0s w123 l1 lo hi (fx+ n b) 0.0 rr)))
+                 ((r1 !f32-vec) (fill-ball-rads! w0s w123 l1 lo hi (fx+ n b) 0.0 rr)))
             (finish-balls! boff w0s w123 cents ct n d dsub (fx+ b 1) nb m1 r1 l1))))))
 
-  ;; Builds a 16-ball partitioned PqBucket once per pq-search-batch call (split w0s/w123, exact f64 radii).
+  ;; Builds a 16-ball partitioned PqBucket once per pq-search-batch call (split w0s/w123, f32 radii).
   (def- build-pq-bucket ((idx PqIndex) (n i64) (dsub i64)) -> PqBucket
     (let* ((d (fxshl dsub 4)) (nb (if (fx>= n 2048) 16 8)) (ns (imin 128 n))
            (codes (pqindex-codes idx)) (cents (pqindex-centroids idx))
@@ -1125,15 +1129,15 @@
            (w0s (at sc 1)) (w123 (at sc 2))
            (fb (finish-balls! boff w0s w123 cents ct n d dsub 0 nb
                  (f32-vec-make (fx* nb d) 0.0)
-                 (f64-vec-make (fx+ n nb) 0.0) (f64-vec-make 4096 0.0)))
+                 (f32-vec-make (fx+ n nb) 0.0) (f64-vec-make 4096 0.0)))
            (rr (cdr fb))
-           (rads (f64-copy-span! rr n (f64-vec-make nb 0.0) 0 0 nb)))
+           (rads (f32-to-f64-span! rr n (f64-vec-make nb 0.0) 0 nb)))
       (make-pqbucket nb boff w0s w123 (at sc 0) (car fb) rads rr ct)))
 
-  ;; Compact exact reverse-triangle-inequality filter over f64 rr[i..hi) (ann-limits caps row index i < 2^30).
-  (def- filter-rad! ((rr &f64-vec) (surv !i32-vec) (i i64) (hi i64) (ns i64) (rlo f64) (rhi f64)) -> !i32-vec
+  ;; Compact conservative reverse-triangle-inequality filter over f32 rr[i..hi) (2x cache density on rr, ann-limits caps i < 2^30).
+  (def- filter-rad! ((rr &f32-vec) (surv !i32-vec) (i i64) (hi i64) (ns i64) (rlo f64) (rhi f64)) -> !i32-vec
     (if (fx>= i hi) (i32-vec-set surv 0 ns)
-      (let ((a (f64-vec-ref rr i)))
+      (let ((a (f32-vec-ref rr i)))
         (if (or (f64< a rlo) (f64> a rhi))
           (filter-rad! rr surv (fx+ i 1) hi ns rlo rhi)
           (filter-rad! rr (i32-vec-set surv (fx+ ns 1) (fxand i 1073741823)) (fx+ i 1) hi (fx+ ns 1) rlo rhi)))))
@@ -1200,7 +1204,7 @@
           (heap-up! (f64-vec-set (f64-vec-set s jo pk) (fx+ jo 1) pp) rb pj d pf)
           (f64-vec-set (f64-vec-set s jo d) (fx+ jo 1) pf)))))
 
-  ;; Sifts (d, pf) down in the canonical (dist, id) max-heap of size k at s[rb..].
+  ;; Direct-branched max-heap sift-down at s[rb..] (zero boolean materialization, zero redundant loads!).
   (def- heap-down! ((s !f64-vec) (rb i64) (k i64) (j i64) (d f64) (pf f64)) -> !f64-vec
     (let ((l (fx+ (fxshl j 1) 1))
           (jo (fx+ rb (fxshl j 1))))
@@ -1208,17 +1212,35 @@
         (f64-vec-set (f64-vec-set s jo d) (fx+ jo 1) pf)
         (let* ((r (fx+ l 1))
                (lo (fx+ rb (fxshl l 1)))
-               (lk (f64-vec-ref s lo))
-               (lp (f64-vec-ref s (fx+ lo 1)))
-               (use-r (and (fx< r k)
-                           (let ((rk (f64-vec-ref s (fx+ lo 2))))
-                             (or (f64> rk lk) (and (f64= rk lk) (f64> (f64-vec-ref s (fx+ lo 3)) lp))))))
-               (c (if use-r r l))
-               (ck (if use-r (f64-vec-ref s (fx+ lo 2)) lk))
-               (cp (if use-r (f64-vec-ref s (fx+ lo 3)) lp)))
-          (if (or (f64> ck d) (and (f64= ck d) (f64> cp pf)))
-            (heap-down! (f64-vec-set (f64-vec-set s jo ck) (fx+ jo 1) cp) rb k c d pf)
-            (f64-vec-set (f64-vec-set s jo d) (fx+ jo 1) pf))))))
+               (lk (f64-vec-ref s lo)))
+          (if (fx< r k)
+            (let ((rk (f64-vec-ref s (fx+ lo 2))))
+              (cond
+                ((f64> rk lk)
+                 (let ((rp (f64-vec-ref s (fx+ lo 3))))
+                   (if (or (f64> rk d) (and (f64= rk d) (f64> rp pf)))
+                     (heap-down! (f64-vec-set (f64-vec-set s jo rk) (fx+ jo 1) rp) rb k r d pf)
+                     (f64-vec-set (f64-vec-set s jo d) (fx+ jo 1) pf))))
+                ((f64< rk lk)
+                 (let ((lp (f64-vec-ref s (fx+ lo 1))))
+                   (if (or (f64> lk d) (and (f64= lk d) (f64> lp pf)))
+                     (heap-down! (f64-vec-set (f64-vec-set s jo lk) (fx+ jo 1) lp) rb k l d pf)
+                     (f64-vec-set (f64-vec-set s jo d) (fx+ jo 1) pf))))
+                (t
+                 (let ((lp (f64-vec-ref s (fx+ lo 1)))
+                       (rp (f64-vec-ref s (fx+ lo 3))))
+                   (cond
+                     ((f64> rp lp)
+                      (if (or (f64> rk d) (and (f64= rk d) (f64> rp pf)))
+                        (heap-down! (f64-vec-set (f64-vec-set s jo rk) (fx+ jo 1) rp) rb k r d pf)
+                        (f64-vec-set (f64-vec-set s jo d) (fx+ jo 1) pf)))
+                     ((or (f64> lk d) (and (f64= lk d) (f64> lp pf)))
+                      (heap-down! (f64-vec-set (f64-vec-set s jo lk) (fx+ jo 1) lp) rb k l d pf))
+                     (t (f64-vec-set (f64-vec-set s jo d) (fx+ jo 1) pf)))))))
+            (let ((lp (f64-vec-ref s (fx+ lo 1))))
+              (if (or (f64> lk d) (and (f64= lk d) (f64> lp pf)))
+                (heap-down! (f64-vec-set (f64-vec-set s jo lk) (fx+ jo 1) lp) rb k l d pf)
+                (f64-vec-set (f64-vec-set s jo d) (fx+ jo 1) pf))))))))
 
   ;; Inserts (d, id) into beam b maintaining exact canonical (dist asc, id asc) top-k max-heap order.
   (def- beam-push-tie! ((s !f64-vec) (b i64) (d f64) (id i64)) -> !f64-vec
@@ -1281,14 +1303,19 @@
                  (rb (f64-vec-ref (pqbucket-rads pb) cur-b))
                  (can-prune (and full (f64< t1 1.0e280) (not (f64< t1 0.0)) (f64< dqb 1.0e140) (f64< rb 1.0e140)))
                  (rt1 (if can-prune (f64sqrt t1) (adc16-inf)))
-                 (tol (if can-prune (f64+ (f64* (f64+ rt1 (f64+ dqb rb)) 1.0e-9) 1.0e-300) 0.0))
+                 (tol (if can-prune (f64+ (f64* (f64+ rt1 (f64+ dqb rb)) 1.0e-6) 1.0e-30) 0.0))
                  (rad-w (f64+ rt1 tol))
                  (rlo (f64- dqb rad-w)) (rhi (f64+ dqb rad-w)))
             (cond
               ((and can-prune (f64> (f64- dqb rb) rad-w))
                (scan-balls! s surv -1 -1 mask dqo pb lut))
               ((or (not can-prune) (and (not (f64> rlo 0.0)) (not (f64< rhi rb))))
-               (let* ((strip (if can-prune 512 (imin 512 (imax 64 (fxshl kcap 2)))))
+               (let* ((first-b (fx= (fxand mask (fx- mask 1)) 0))
+                      (strip (cond
+                               ((not can-prune) (imin 512 (imax 16 kcap)))
+                               ((and first-b (fx< (fx- lo (i32-vec-ref boff cur-b)) 512)) 64)
+                               (first-b 128)
+                               (t 256)))
                       (end (imin hi (fx+ lo strip))) (inf (adc16-inf))
                       (t1u (if can-prune t1 inf))
                       (t4 (if can-prune (adc16-thresh t1 (f64-vec-ref s 1027)) inf))

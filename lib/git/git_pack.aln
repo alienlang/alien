@@ -24,8 +24,9 @@
   ;; Pack Index v2 (.idx)
   ;; ---------------------------------------------------------------------------
 
-  ;; Parsed Git pack index v2 referencing the original raw bytes for zero-copy binary search.
-  (struct GitIdx
+  ;; Internal parsed Git pack index v2 with pre-validated flag, 257-entry fanout, and packed i64-vec hash index.
+  ;; Each non-negative ht slot packs (tag11 << 48) | (pos16 << 32) | off32_raw in one 59-bit positive fixnum (empty = -1).
+  (struct GitIdxRaw
     (raw str)
     (count i64)
     (oid-off i64)
@@ -34,80 +35,20 @@
     (off64-off i64)
     (large-count i64)
     (pack-checksum str)
-    (idx-checksum str))
+    (idx-checksum str)
+    (valid bool)
+    (fanout i32-vec)
+    (fanout-ok bool)
+    (ht i64-vec)
+    (ht-mask i64)
+    (ht-complete bool))
 
-  ;; Verify that the 256-entry big-endian u32 fanout table at bytes 8..1032 is non-decreasing.
-  (def- check-fanout ((raw str) (i i64) (prev i64)) -> (res/Result i64 str)
-    (if (fx= i 256)
-      (res/Ok prev)
-      (let ((cur (obj/be32-at raw (fx+ 8 (fxshl i 2)))))
-        (if (fx< cur prev)
-          (res/Err "git: non-monotonic idx fanout table")
-          (check-fanout raw (fx+ i 1) cur)))))
+  ;; Public GitIdx type alias preserving make-gitidx and exported accessors while keeping fast pre-validated metadata.
+  (type GitIdx GitIdxRaw)
 
-  ;; Parse and validate a Git pack index v2 buffer under lim, verifying its SHA-1 trailer when enabled.
-  (def idx-parse-with ((raw str) (lim obj/GitLimits)) -> (res/Result GitIdx str)
-    (let ((n (len raw))
-          (cl (obj/clamp-limits lim)))
-      (cond
-        ((fx< n 1072) (res/Err "git: truncated idx file"))
-        ((not (fx= (obj/be32-at raw 0) 4285812579)) (res/Err "git: bad idx magic"))
-        ((not (fx= (obj/be32-at raw 4) 2)) (res/Err "git: unsupported idx version"))
-        (t
-         (match (check-fanout raw 0 0)
-           ((res/Err m) (res/Err m))
-           ((res/Ok cnt)
-            (let ((avail (fx- n 1072)))
-              (if (fx> cnt (fx/ avail 28))
-                (res/Err "git: idx table exceeds file size")
-                (let ((rem (fx- avail (fx* cnt 28))))
-                  (if (not (fx= (fxand rem 7) 0))
-                    (res/Err "git: misaligned idx 64-bit offset table")
-                    (let ((pack-sha (sub raw (fx- n 40) (fx- n 20)))
-                          (idx-sha (sub raw (fx- n 20) n)))
-                      (if (and (obj/gitlimits-verify-checksums cl)
-                               (not (equal (ch/sha1-span raw 0 (fx- n 20)) idx-sha)))
-                        (res/Err "git: idx sha1 checksum mismatch")
-                        (res/Ok (make-gitidx
-                                  raw cnt 1032
-                                  (fx+ 1032 (fx* cnt 20))
-                                  (fx+ 1032 (fx* cnt 24))
-                                  (fx+ 1032 (fx* cnt 28))
-                                  (fxshr rem 3)
-                                  pack-sha idx-sha))))))))))))))
-
-  ;; Parse and validate a Git pack index v2 buffer using default-limits.
-  (def idx-parse ((raw str)) -> (res/Result GitIdx str)
-    (idx-parse-with raw (obj/default-limits)))
-
-  ;; Searches the fanout window by leading u32be word, comparing the full 20-byte OID only on collision.
-  ;; Returns the 0-based table index or -1 when absent (zero Option boxing).
-  (def- idx-bsearch-raw ((raw str) (oo i64) (oid20 str) (prefix i64) (lo i64) (hi i64)) -> i64
-    (if (fx>= lo hi)
-      -1
-      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
-             (off (fx+ oo (fx* mid 20)))
-             (word (bytes-u32be-at raw off)))
-        (cond
-          ((fx< word prefix) (idx-bsearch-raw raw oo oid20 prefix (fx+ mid 1) hi))
-          ((fx> word prefix) (idx-bsearch-raw raw oo oid20 prefix lo mid))
-          (t
-           (let ((cmp (obj/oid-compare-at raw off oid20)))
-             (cond
-               ((fx= cmp 0) mid)
-               ((fx< cmp 0) (idx-bsearch-raw raw oo oid20 prefix (fx+ mid 1) hi))
-               (t (idx-bsearch-raw raw oo oid20 prefix lo mid)))))))))
-
-  ;; Validate internal offsets and counts of a GitIdx against its raw bytes so forged structs fail closed (division-free!).
-  (def- idx-valid? ((idx GitIdx)) -> bool
-    (let* ((raw (gitidx-raw idx))
-           (n (len raw))
-           (cnt (gitidx-count idx))
-           (lcnt (gitidx-large-count idx))
-           (oo (gitidx-oid-off idx))
-           (co (gitidx-crc-off idx))
-           (o32 (gitidx-off32-off idx))
-           (o64 (gitidx-off64-off idx)))
+  ;; Validate internal offsets and counts of a GitIdx against raw bytes so forged structs fail closed (division-free).
+  (def- idx-fields-valid? ((raw str) (cnt i64) (oo i64) (co i64) (o32 i64) (o64 i64) (lcnt i64)) -> bool
+    (let ((n (len raw)))
       (and (fx>= n 1072) (fx>= cnt 0) (fx>= lcnt 0)
            (fx<= cnt 35000000000000000) (fx<= (fx* cnt 28) (fx- n 1072))
            (fx>= oo 1032) (fx<= oo n) (fx<= (fx* cnt 20) (fx- n oo))
@@ -115,31 +56,251 @@
            (fx>= o32 1032) (fx<= o32 n) (fx<= (fxshl cnt 2) (fx- n o32))
            (fx>= o64 1032) (fx<= o64 n) (fx<= lcnt (fxshr (fx- n o64) 3)))))
 
-  ;; Find the 0-based table index of raw 20-byte oid20 inside idx using its fanout table.
+  ;; Compute 64-bit golden-ratio Fibonacci hash from first 8 bytes of OID (native wraparound u64*, zero overflow!).
+  ;; Bits 32..48 feed bucket index (up to 131072 slots), bits 53..63 feed independent 11-bit tag.
+  (defmacro idx-oid-mix-w0 (w0)
+    `(u64* ,w0 11400714819323198485))
+
+  ;; Extract bucket index in [0, mask] from 64-bit hash product mx (strictly in [0, 2^32-1], zero BigInt boxing).
+  (defmacro idx-mix-bucket (mx mask)
+    `(let ((v# (u64-shr ,mx 32))) (fxand (if (fixnump v#) v# 0) ,mask)))
+
+  ;; Extract independent 11-bit tag in [0, 2047] from top 11 bits of 64-bit hash product mx (disjoint from bucket bits 32..48; entry < 2^59).
+  (defmacro idx-mix-tag11 (mx)
+    `(let ((v# (u64-shr ,mx 53))) (if (fixnump v#) v# 0)))
+
+  ;; True iff 20-byte OID at raw[a..a+20) is strictly less than raw[b..b+20) in unsigned lexicographic order.
+  (def- oid20-lt-raw? ((raw str) (a i64) (b i64)) -> bool
+    (let ((a0 (u64-bswap (bytes-u64-at raw a)))
+          (b0 (u64-bswap (bytes-u64-at raw b))))
+      (cond
+        ((u64< a0 b0) t)
+        ((u64> a0 b0) nil)
+        (t (let ((a1 (u64-bswap (bytes-u64-at raw (fx+ a 8))))
+                 (b1 (u64-bswap (bytes-u64-at raw (fx+ b 8)))))
+             (cond
+               ((u64< a1 b1) t)
+               ((u64> a1 b1) nil)
+               (t (fx< (bytes-u32be-at raw (fx+ a 16)) (bytes-u32be-at raw (fx+ b 16))))))))))
+
+  ;; Smallest power of two >= need (starting from cur).
+  (def- next-pow2 ((need i64) (cur i64)) -> i64
+    (if (fx>= cur need) cur (next-pow2 need (fxshl cur 1))))
+
+  ;; Populate bounded-4-probe packed i64-vec hash index over raw[1032 + i*20] and raw[o32 + i*4] (strict O(cnt)).
+  ;; Verifies every OID lies inside its fanout bucket and is strictly sorted (zero duplicates); returns status 0=abort, 1=partial, 2=complete.
+  (def- idx-ht-build! ((ht !i64-vec) (raw str) (fan &i32-vec) (o32 i64) (i i64) (cnt i64) (mask i64) (st i64))
+    -> (values i64-vec i64)
+    (if (fx>= i cnt)
+      (values ht st)
+      (let* ((off (fx+ 1032 (fx* i 20)))
+             (b0 (byte raw off)))
+        (if (or (fx< i (i32-vec-ref fan b0)) (fx>= i (i32-vec-ref fan (fx+ b0 1)))
+                (and (fx> i 0) (not (oid20-lt-raw? raw (fx- off 20) off))))
+          (values ht 0)
+          (let* ((mx (idx-oid-mix-w0 (bytes-u64-at raw off)))
+                 (h (idx-mix-bucket mx mask))
+                 (tag11 (idx-mix-tag11 mx))
+                 (off32 (bytes-u32be-at raw (fx+ o32 (fxshl i 2))))
+                 (entry (fxor (fxshl tag11 48) (fxor (fxshl i 32) off32)))
+                 (s1 (fxand (fx+ h 1) mask))
+                 (s2 (fxand (fx+ h 2) mask))
+                 (s3 (fxand (fx+ h 3) mask)))
+            (cond
+              ((fx< (i64-vec-ref ht h) 0) (idx-ht-build! (i64-vec-set ht h entry) raw fan o32 (fx+ i 1) cnt mask st))
+              ((fx< (i64-vec-ref ht s1) 0) (idx-ht-build! (i64-vec-set ht s1 entry) raw fan o32 (fx+ i 1) cnt mask st))
+              ((fx< (i64-vec-ref ht s2) 0) (idx-ht-build! (i64-vec-set ht s2 entry) raw fan o32 (fx+ i 1) cnt mask st))
+              ((fx< (i64-vec-ref ht s3) 0) (idx-ht-build! (i64-vec-set ht s3 entry) raw fan o32 (fx+ i 1) cnt mask st))
+              (t (idx-ht-build! ht raw fan o32 (fx+ i 1) cnt mask 1))))))))
+
+  ;; Build packed i64-vec hash index for canonical oid-off=1032 when 32 <= cnt <= 65536 (aborts cleanly to bsearch if unsorted/corrupt).
+  (def- build-idx-ht ((raw str) (fan &i32-vec) (cnt i64) (oo i64) (o32 i64) (fok bool)) -> (values i64-vec i64 bool)
+    (if (and fok (fx= oo 1032) (fx>= cnt 32) (fx<= cnt 65536))
+      (let* ((hsz (next-pow2 (fxshl cnt 1) 64))
+             (hmask (fx- hsz 1)))
+        (mv-let (ht st) (idx-ht-build! (i64-vec-make hsz -1) raw fan o32 0 cnt hmask 2)
+          (if (fx= st 0)
+            (values (i64-vec-make 0 0) -1 nil)
+            (values ht hmask (fx= st 2)))))
+      (values (i64-vec-make 0 0) -1 nil)))
+
+  ;; Decode 256-entry fanout from raw[8..1032) into 257-entry fan[0..257), tracking monotonicity and bounds.
+  (def- fill-fanout-vec! ((fan !i32-vec) (raw str) (i i64) (cnt i64) (prev i64) (ok bool)) -> (values i32-vec bool)
+    (if (fx= i 256)
+      (values fan ok)
+      (let* ((cur (bytes-u32be-at raw (fx+ 8 (fxshl i 2))))
+             (fit (fx< cur 2147483648))
+             (ok1 (and ok fit (fx>= cur prev) (fx<= cur cnt))))
+        (fill-fanout-vec! (i32-vec-set fan (fx+ i 1) (if fit cur -1)) raw (fx+ i 1) cnt cur ok1))))
+
+  ;; Construct a GitIdx from its 9 public fields, pre-validating bounds, fanout, and hash index once.
+  (def make-gitidx ((raw str) (count i64) (oid-off i64) (crc-off i64) (off32-off i64) (off64-off i64)
+                    (large-count i64) (pack-checksum str) (idx-checksum str)) -> GitIdx
+    (if (idx-fields-valid? raw count oid-off crc-off off32-off off64-off large-count)
+      (mv-let (fan fok) (fill-fanout-vec! (i32-vec-make 257 0) raw 0 count 0 t)
+        (mv-let (ht hmask hcomp) (build-idx-ht raw fan count oid-off off32-off fok)
+          (make-gitidxraw raw count oid-off crc-off off32-off off64-off large-count pack-checksum idx-checksum
+                          t fan fok ht hmask hcomp)))
+      (make-gitidxraw raw count oid-off crc-off off32-off off64-off large-count pack-checksum idx-checksum
+                      nil (i32-vec-make 0 0) nil (i64-vec-make 0 0) -1 nil)))
+
+  ;; Return the raw .idx v2 byte buffer backing idx.
+  (def gitidx-raw ((idx GitIdx)) -> str (gitidxraw-raw idx))
+  ;; Return the total object count stored in idx.
+  (def gitidx-count ((idx GitIdx)) -> i64 (gitidxraw-count idx))
+  ;; Return the companion 20-byte packfile SHA-1 checksum stored in idx.
+  (def gitidx-pack-checksum ((idx GitIdx)) -> str (gitidxraw-pack-checksum idx))
+  ;; Return the trailing 20-byte .idx SHA-1 checksum stored in idx.
+  (def gitidx-idx-checksum ((idx GitIdx)) -> str (gitidxraw-idx-checksum idx))
+
+  ;; Verify 256-entry big-endian u32 fanout at raw[8..1032) is monotonic while filling 257-entry i32-vec.
+  (def- check-fanout-fill! ((fan !i32-vec) (raw str) (i i64) (prev i64)) -> (values i64 i32-vec)
+    (if (fx= i 256)
+      (values prev fan)
+      (let ((cur (bytes-u32be-at raw (fx+ 8 (fxshl i 2)))))
+        (if (fx< cur prev)
+          (values -1 fan)
+          (check-fanout-fill! (i32-vec-set fan (fx+ i 1) (if (fx< cur 2147483648) cur -1)) raw (fx+ i 1) cur)))))
+
+  ;; Parse and validate a Git pack index v2 buffer under lim, verifying its SHA-1 trailer when enabled.
+  (def idx-parse-with ((raw str) (lim obj/GitLimits)) -> (res/Result GitIdx str)
+    (let ((n (len raw))
+          (cl (obj/clamp-limits lim)))
+      (cond
+        ((fx< n 1072) (res/Err "git: truncated idx file"))
+        ((not (fx= (bytes-u32be-at raw 0) 4285812579)) (res/Err "git: bad idx magic"))
+        ((not (fx= (bytes-u32be-at raw 4) 2)) (res/Err "git: unsupported idx version"))
+        (t
+         (mv-let (cnt fan) (check-fanout-fill! (i32-vec-make 257 0) raw 0 0)
+           (if (fx< cnt 0)
+             (res/Err "git: non-monotonic idx fanout table")
+             (let ((avail (fx- n 1072)))
+               (if (fx> cnt (fx/ avail 28))
+                 (res/Err "git: idx table exceeds file size")
+                 (let ((rem (fx- avail (fx* cnt 28))))
+                   (if (not (fx= (fxand rem 7) 0))
+                     (res/Err "git: misaligned idx 64-bit offset table")
+                     (let ((pack-sha (sub raw (fx- n 40) (fx- n 20)))
+                           (idx-sha (sub raw (fx- n 20) n)))
+                       (if (and (obj/gitlimits-verify-checksums cl)
+                                (not (equal (ch/sha1-span raw 0 (fx- n 20)) idx-sha)))
+                         (res/Err "git: idx sha1 checksum mismatch")
+                         (let ((fok (fx< cnt 2147483648))
+                               (o32 (fx+ 1032 (fx* cnt 24))))
+                           (mv-let (ht hmask hcomp) (build-idx-ht raw fan cnt 1032 o32 fok)
+                             (res/Ok (make-gitidxraw
+                                       raw cnt 1032
+                                       (fx+ 1032 (fx* cnt 20))
+                                       o32
+                                       (fx+ 1032 (fx* cnt 28))
+                                       (fxshr rem 3)
+                                       pack-sha idx-sha t fan fok ht hmask hcomp))))))))))))))))
+
+  ;; Parse and validate a Git pack index v2 buffer using default-limits.
+  (def idx-parse ((raw str)) -> (res/Result GitIdx str)
+    (idx-parse-with raw (obj/default-limits)))
+
+  ;; 4-param leaf early-exit binary search over canonical oid-off=1032 by leading 32-bit BE prefix p32 (zero calls, zero spills).
+  (def- idx-bs-1032 ((raw str) (p32 i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi)
+      -1
+      (let* ((mid (fxshr (fx+ lo hi) 1))
+             (w (bytes-u32be-at raw (fx+ 1032 (fx* mid 20)))))
+        (cond
+          ((fx< w p32) (idx-bs-1032 raw p32 (fx+ mid 1) hi))
+          ((fx> w p32) (idx-bs-1032 raw p32 lo mid))
+          (t mid)))))
+
+  ;; Exact 20-byte OID binary search fallback for custom oid-off or 32-bit prefix collisions.
+  (def- idx-bsearch-exact ((raw str) (oo i64) (oid20 str) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi)
+      -1
+      (let* ((mid (fxshr (fx+ lo hi) 1))
+             (off (fx+ oo (fx* mid 20)))
+             (cmp (obj/oid-compare-at raw off oid20)))
+        (cond
+          ((fx= cmp 0) mid)
+          ((fx< cmp 0) (idx-bsearch-exact raw oo oid20 (fx+ mid 1) hi))
+          (t (idx-bsearch-exact raw oo oid20 lo mid))))))
+
+  ;; Straight-line exact 20-byte OID equality at raw[off..off+20) vs preloaded w0 + oid20[8..20) (bw-coalesceable, 1 branch).
+  (defmacro oid20-eq-at-w0 (raw off w0 oid20)
+    `(let* ((o# ,off)
+            (d0# (u64-xor (bytes-u64-at ,raw o#) ,w0))
+            (d1# (u64-xor (bytes-u64-at ,raw (fx+ o# 8)) (bytes-u64-at ,oid20 8)))
+            (d2# (fxxor (bytes-u32-at ,raw (fx+ o# 16)) (bytes-u32-at ,oid20 16))))
+       (and (u64= (u64-or d0# d1#) 0) (fx= d2# 0))))
+
+  ;; Search fanout range [lo, hi) using 4-param leaf 32-bit bsearch + 20-byte verify (exact fallback on collision or oo != 1032).
+  (def- idx-search-range ((raw str) (oo i64) (oid20 str) (lo i64) (hi i64)) -> i64
+    (cond
+      ((fx>= lo hi) -1)
+      ((not (fx= oo 1032)) (idx-bsearch-exact raw oo oid20 lo hi))
+      (t
+       (let ((pos (idx-bs-1032 raw (bytes-u32be-at oid20 0) lo hi)))
+         (cond
+           ((fx< pos 0) -1)
+           ((oid20-eq-at-w0 raw (fx+ 1032 (fx* pos 20)) (bytes-u64-at oid20 0) oid20)
+            pos)
+           (t (idx-bsearch-exact raw 1032 oid20 lo hi)))))))
+
+  ;; Bounded-probe tag-filtered lookup in packed i64-vec ht: returns packed entry (>= 0), -1 on empty slot, -2 on exhaustion.
+  (def- idx-ht-probe-packed ((raw str) (ht &i64-vec) (oid20 str) (tag11 i64) (h i64) (mask i64) (left i64)) -> i64
+    (if (fx<= left 0)
+      -2
+      (let ((e (i64-vec-ref ht h)))
+        (cond
+          ((fx< e 0) -1)
+          ((fx= (fxshr e 48) tag11)
+           (let ((pos (fxand (fxshr e 32) 65535)))
+             (if (oid20-eq-at-w0 raw (fx+ 1032 (fx* pos 20)) (bytes-u64-at oid20 0) oid20)
+               e
+               (idx-ht-probe-packed raw ht oid20 tag11 (fxand (fx+ h 1) mask) mask (fx- left 1)))))
+          (t (idx-ht-probe-packed raw ht oid20 tag11 (fxand (fx+ h 1) mask) mask (fx- left 1)))))))
+
+  ;; Full O(log N) fanout binary search returning raw index (-1 if absent) or Err on bad fanout.
+  (def- idx-find-index-bsearch ((idx GitIdx) (oid20 str)) -> (res/Result i64 str)
+    (let ((raw (gitidxraw-raw idx))
+          (b0 (byte oid20 0)))
+      (if (gitidxraw-fanout-ok idx)
+        (let ((fan (gitidxraw-fanout idx)))
+          (res/Ok (idx-search-range raw (gitidxraw-oid-off idx) oid20 (i32-vec-ref fan b0) (i32-vec-ref fan (fx+ b0 1)))))
+        (let ((lo (if (fx= b0 0) 0 (bytes-u32be-at raw (fx+ 8 (fxshl (fx- b0 1) 2)))))
+              (hi (bytes-u32be-at raw (fx+ 8 (fxshl b0 2)))))
+          (if (or (fx< lo 0) (fx< hi lo) (fx> hi (gitidxraw-count idx)))
+            (res/Err "git: invalid idx fanout range")
+            (res/Ok (idx-search-range raw (gitidxraw-oid-off idx) oid20 lo hi)))))))
+
+  ;; Find the 0-based table index of raw 20-byte oid20 inside idx (tag-filtered O(1) fast path, O(log N) worst-case fallback).
   (def idx-find-index ((idx GitIdx) (oid20 str)) -> (res/Result (res/Option i64) str)
     (cond
       ((not (fx= (len oid20) 20)) (res/Err "git: oid must be 20 raw bytes"))
-      ((not (idx-valid? idx)) (res/Err "git: invalid idx structure"))
-      (t (let* ((raw (gitidx-raw idx))
-                (cnt (gitidx-count idx))
-                (b0 (byte oid20 0))
-                (lo (if (fx= b0 0) 0 (bytes-u32be-at raw (fx+ 8 (fxshl (fx- b0 1) 2)))))
-                (hi (bytes-u32be-at raw (fx+ 8 (fxshl b0 2)))))
-           (if (or (fx< lo 0) (fx< hi lo) (fx> hi cnt))
-             (res/Err "git: invalid idx fanout range")
-             (let ((found (idx-bsearch-raw raw (gitidx-oid-off idx) oid20 (bytes-u32be-at oid20 0) lo hi)))
-               (res/Ok (if (fx< found 0) (res/None) (res/Some found)))))))))
+      ((not (gitidxraw-valid idx)) (res/Err "git: invalid idx structure"))
+      (t (let ((mask (gitidxraw-ht-mask idx)))
+           (if (fx< mask 0)
+             (match (idx-find-index-bsearch idx oid20)
+               ((res/Err m) (res/Err m))
+               ((res/Ok found) (res/Ok (if (fx< found 0) (res/None) (res/Some found)))))
+             (let* ((mx (idx-oid-mix-w0 (bytes-u64-at oid20 0)))
+                    (e (idx-ht-probe-packed (gitidxraw-raw idx) (gitidxraw-ht idx) oid20
+                                            (idx-mix-tag11 mx) (idx-mix-bucket mx mask) mask 4)))
+               (cond
+                 ((fx>= e 0) (res/Ok (res/Some (fxand (fxshr e 32) 65535))))
+                 ((gitidxraw-ht-complete idx) (res/Ok (res/None)))
+                 (t (match (idx-find-index-bsearch idx oid20)
+                      ((res/Err m) (res/Err m))
+                      ((res/Ok found) (res/Ok (if (fx< found 0) (res/None) (res/Some found)))))))))))))
 
   ;; Decode the packfile byte offset for validated 0-based entry i of a validated GitIdx.
   (def- idx-offset-unchecked ((idx GitIdx) (i i64)) -> (res/Result i64 str)
-    (let* ((raw (gitidx-raw idx))
-           (v (bytes-u32be-at raw (fx+ (gitidx-off32-off idx) (fxshl i 2)))))
+    (let* ((raw (gitidxraw-raw idx))
+           (v (bytes-u32be-at raw (fx+ (gitidxraw-off32-off idx) (fxshl i 2)))))
       (if (fx< v 2147483648)
         (res/Ok v)
         (let ((lidx (fxand v 2147483647)))
-          (if (fx>= lidx (gitidx-large-count idx))
+          (if (fx>= lidx (gitidxraw-large-count idx))
             (res/Err "git: idx 64-bit offset index out of range")
-            (let ((off64 (obj/be64-at raw (fx+ (gitidx-off64-off idx) (fxshl lidx 3)))))
+            (let ((off64 (obj/be64-at raw (fx+ (gitidxraw-off64-off idx) (fxshl lidx 3)))))
               (if (fx< off64 0)
                 (res/Err "git: idx 64-bit offset overflow")
                 (res/Ok off64))))))))
@@ -147,50 +308,93 @@
   ;; Decode the packfile byte offset for 0-based entry i of idx, resolving 64-bit large offsets safely.
   (def idx-offset-at ((idx GitIdx) (i i64)) -> (res/Result i64 str)
     (cond
-      ((not (idx-valid? idx)) (res/Err "git: invalid idx structure"))
-      ((or (fx< i 0) (fx>= i (gitidx-count idx))) (res/Err "git: idx entry index out of range"))
+      ((not (gitidxraw-valid idx)) (res/Err "git: invalid idx structure"))
+      ((or (fx< i 0) (fx>= i (gitidxraw-count idx))) (res/Err "git: idx entry index out of range"))
       (t (idx-offset-unchecked idx i))))
 
-  ;; Look up raw 20-byte oid20 in idx and return its byte offset inside the companion packfile (single validation, zero intermediate boxes).
+  ;; Fallback offset resolver for probes 2..3, tag collisions, 64-bit large offsets, or large (>65536) / non-canonical indexes.
+  (def- idx-find-offset-slow ((idx GitIdx) (oid20 str) (tag11 i64) (h-start i64) (steps i64))
+    -> (res/Result (res/Option i64) str)
+    (let ((mask (gitidxraw-ht-mask idx)))
+      (if (and (fx>= mask 0) (fx> steps 0))
+        (let ((e (idx-ht-probe-packed (gitidxraw-raw idx) (gitidxraw-ht idx) oid20 tag11 h-start mask steps)))
+          (cond
+            ((fx>= e 0)
+             (let ((v (fxand e 4294967295)))
+               (if (fx< v 2147483648)
+                 (res/Ok (res/Some v))
+                 (match (idx-offset-unchecked idx (fxand (fxshr e 32) 65535))
+                   ((res/Err m) (res/Err m))
+                   ((res/Ok off) (res/Ok (res/Some off)))))))
+            ((gitidxraw-ht-complete idx) (res/Ok (res/None)))
+            (t (match (idx-find-index-bsearch idx oid20)
+                 ((res/Err m) (res/Err m))
+                 ((res/Ok found)
+                  (if (fx< found 0) (res/Ok (res/None))
+                    (match (idx-offset-unchecked idx found)
+                      ((res/Err m) (res/Err m))
+                      ((res/Ok off) (res/Ok (res/Some off))))))))))
+        (match (idx-find-index-bsearch idx oid20)
+          ((res/Err m) (res/Err m))
+          ((res/Ok found)
+           (if (fx< found 0) (res/Ok (res/None))
+             (match (idx-offset-unchecked idx found)
+               ((res/Err m) (res/Err m))
+               ((res/Ok off) (res/Ok (res/Some off))))))))))
+
+  ;; Look up raw 20-byte oid20 in idx and return its byte offset inside the companion packfile.
+  ;; Fast path probes slots 0..1 on one cache line with 11-bit tag filter + single straight-line 20-byte verify + packed off32.
   (def idx-find-offset ((idx GitIdx) (oid20 str)) -> (res/Result (res/Option i64) str)
     (cond
       ((not (fx= (len oid20) 20)) (res/Err "git: oid must be 20 raw bytes"))
-      ((not (idx-valid? idx)) (res/Err "git: invalid idx structure"))
-      (t (let* ((raw (gitidx-raw idx))
-                (cnt (gitidx-count idx))
-                (b0 (byte oid20 0))
-                (lo (if (fx= b0 0) 0 (bytes-u32be-at raw (fx+ 8 (fxshl (fx- b0 1) 2)))))
-                (hi (bytes-u32be-at raw (fx+ 8 (fxshl b0 2)))))
-           (if (or (fx< lo 0) (fx< hi lo) (fx> hi cnt))
-             (res/Err "git: invalid idx fanout range")
-             (let ((found (idx-bsearch-raw raw (gitidx-oid-off idx) oid20 (bytes-u32be-at oid20 0) lo hi)))
-               (if (fx< found 0)
-                 (res/Ok (res/None))
-                 (let ((v (bytes-u32be-at raw (fx+ (gitidx-off32-off idx) (fxshl found 2)))))
-                   (if (fx< v 2147483648)
-                     (res/Ok (res/Some v))
-                     (let ((lidx (fxand v 2147483647)))
-                       (if (fx>= lidx (gitidx-large-count idx))
-                         (res/Err "git: idx 64-bit offset index out of range")
-                         (let ((off64 (obj/be64-at raw (fx+ (gitidx-off64-off idx) (fxshl lidx 3)))))
-                           (if (fx< off64 0)
-                             (res/Err "git: idx 64-bit offset overflow")
-                             (res/Ok (res/Some off64)))))))))))))))
+      ((not (gitidxraw-valid idx)) (res/Err "git: invalid idx structure"))
+      (t (let ((mask (gitidxraw-ht-mask idx)))
+           (if (fx< mask 0)
+             (idx-find-offset-slow idx oid20 0 0 0)
+             (let* ((raw (gitidxraw-raw idx))
+                    (ht (gitidxraw-ht idx))
+                    (w0 (bytes-u64-at oid20 0))
+                    (mx (idx-oid-mix-w0 w0))
+                    (h0 (idx-mix-bucket mx mask))
+                    (tag11 (idx-mix-tag11 mx))
+                    (e0 (i64-vec-ref ht h0))
+                    (hit (cond
+                           ((and (fx>= e0 0) (fx= (fxshr e0 48) tag11)) e0)
+                           ((fx< e0 0) -1)
+                           (t (let ((e1 (i64-vec-ref ht (fxand (fx+ h0 1) mask))))
+                                (cond
+                                  ((and (fx>= e1 0) (fx= (fxshr e1 48) tag11)) e1)
+                                  ((fx< e1 0) -1)
+                                  (t -2)))))))
+               (cond
+                 ((fx>= hit 0)
+                  (let ((pos (fxand (fxshr hit 32) 65535)))
+                    (if (oid20-eq-at-w0 raw (fx+ 1032 (fx* pos 20)) w0 oid20)
+                      (let ((v (fxand hit 4294967295)))
+                        (if (fx< v 2147483648)
+                          (res/Ok (res/Some v))
+                          (match (idx-offset-unchecked idx pos)
+                            ((res/Err m) (res/Err m))
+                            ((res/Ok off) (res/Ok (res/Some off))))))
+                      (idx-find-offset-slow idx oid20 tag11 (fxand (fx+ h0 1) mask) 3))))
+                 ((and (fx= hit -1) (gitidxraw-ht-complete idx)) (res/Ok (res/None)))
+                 ((fx= hit -1) (idx-find-offset-slow idx oid20 tag11 0 0))
+                 (t (idx-find-offset-slow idx oid20 tag11 (fxand (fx+ h0 2) mask) 2)))))))))
 
   ;; Return the raw 20-byte OID at 0-based entry i of idx.
   (def idx-oid-at ((idx GitIdx) (i i64)) -> (res/Result str str)
     (cond
-      ((not (idx-valid? idx)) (res/Err "git: invalid idx structure"))
-      ((or (fx< i 0) (fx>= i (gitidx-count idx))) (res/Err "git: idx entry index out of range"))
-      (t (let ((p (fx+ (gitidx-oid-off idx) (fx* i 20))))
-           (res/Ok (sub (gitidx-raw idx) p (fx+ p 20)))))))
+      ((not (gitidxraw-valid idx)) (res/Err "git: invalid idx structure"))
+      ((or (fx< i 0) (fx>= i (gitidxraw-count idx))) (res/Err "git: idx entry index out of range"))
+      (t (let ((p (fx+ (gitidxraw-oid-off idx) (fx* i 20))))
+           (res/Ok (sub (gitidxraw-raw idx) p (fx+ p 20)))))))
 
   ;; Return the unsigned 32-bit CRC32 at 0-based entry i of idx.
   (def idx-crc-at ((idx GitIdx) (i i64)) -> (res/Result i64 str)
     (cond
-      ((not (idx-valid? idx)) (res/Err "git: invalid idx structure"))
-      ((or (fx< i 0) (fx>= i (gitidx-count idx))) (res/Err "git: idx entry index out of range"))
-      (t (res/Ok (obj/be32-at (gitidx-raw idx) (fx+ (gitidx-crc-off idx) (fxshl i 2)))))))
+      ((not (gitidxraw-valid idx)) (res/Err "git: invalid idx structure"))
+      ((or (fx< i 0) (fx>= i (gitidxraw-count idx))) (res/Err "git: idx entry index out of range"))
+      (t (res/Ok (obj/be32-at (gitidxraw-raw idx) (fx+ (gitidxraw-crc-off idx) (fxshl i 2)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Git Delta Instruction Engine
@@ -256,6 +460,10 @@
            (let ((end (fx+ p0 1)))
              (if (fx> end dlen) (res/Err "git: truncated delta copy instruction")
                (copy-step out base delta end dlen dst-sz 0 (fxshl (byte delta p0) 8)))))
+          ((fx= cmd 176)
+           (let ((end (fx+ p0 2)))
+             (if (fx> end dlen) (res/Err "git: truncated delta copy instruction")
+               (copy-step out base delta end dlen dst-sz 0 (bytes-u16-at delta p0)))))
           ((fx= cmd 147)
            (let ((end (fx+ p0 3)))
              (if (fx> end dlen) (res/Err "git: truncated delta copy instruction")
@@ -458,68 +666,63 @@
   (def pack-open ((pack-raw str) (idx-raw (? str))) -> (res/Result GitPack str)
     (pack-open-with pack-raw idx-raw (obj/default-limits)))
 
-  ;; Continue decoding the variable-length size bytes of a pack entry header after its first byte.
-  (def- read-entry-size ((raw str) (pos i64) (end i64) (acc i64) (shift i64)) -> (res/Result (pair i64 i64) str)
+  ;; Zero-alloc variable-length pack entry size decoder: returns (values size next-pos) or (values err -1) (-1=trunc,-2=ovf).
+  (def- read-entry-size-v ((raw str) (pos i64) (end i64) (acc i64) (shift i64)) -> (values i64 i64)
     (cond
-      ((fx>= pos end) (res/Err "git: truncated pack entry size"))
-      ((fx>= shift 56) (res/Err "git: pack entry size overflow"))
+      ((fx>= pos end) (values -1 -1))
+      ((fx>= shift 56) (values -2 -1))
       (t
        (let* ((b (byte raw pos))
               (nxt (fxor acc (fxshl (fxand b 127) shift))))
          (if (fx= (fxand b 128) 0)
-           (res/Ok (cons nxt (fx+ pos 1)))
-           (read-entry-size raw (fx+ pos 1) end nxt (fx+ shift 7)))))))
+           (values nxt (fx+ pos 1))
+           (read-entry-size-v raw (fx+ pos 1) end nxt (fx+ shift 7)))))))
 
-  ;; Decode Git's OFS_DELTA negative base offset encoding (adding 1 before each continuation shift).
+  ;; Zero-alloc OFS_DELTA negative base offset decoder: returns (values neg-ofs next-pos) or (values err -1) (-1=trunc,-2=ovf).
   ;; Rejects acc >= 2^53 - 1 before shifting so (acc + 1) << 7 never overflows signed 61-bit fixnums.
-  (def- read-ofs-delta ((raw str) (pos i64) (end i64) (acc i64)) -> (res/Result (pair i64 i64) str)
+  (def- read-ofs-delta-v ((raw str) (pos i64) (end i64) (acc i64)) -> (values i64 i64)
     (cond
-      ((fx>= pos end) (res/Err "git: truncated ofs-delta offset"))
-      ((or (fx< acc 0) (fx>= acc 9007199254740991)) (res/Err "git: ofs-delta offset overflow"))
+      ((fx>= pos end) (values -1 -1))
+      ((or (fx< acc 0) (fx>= acc 9007199254740991)) (values -2 -1))
       (t
        (let* ((b (byte raw pos))
               (nxt (fxor (fxshl (fx+ acc 1) 7) (fxand b 127))))
          (if (fx= (fxand b 128) 0)
-           (res/Ok (cons nxt (fx+ pos 1)))
-           (read-ofs-delta raw (fx+ pos 1) end nxt))))))
+           (values nxt (fx+ pos 1))
+           (read-ofs-delta-v raw (fx+ pos 1) end nxt))))))
 
-  ;; Decode the pack entry header starting at byte offset inside pack-raw.
+  ;; Decode the pack entry header starting at byte offset inside pack-raw (zero intermediate Result/pair boxing).
   (def- parse-entry-hdr ((raw str) (offset i64) (pack-end i64)) -> (res/Result PackEntryHdr str)
     (if (or (fx< offset 12) (fx>= offset pack-end))
       (res/Err "git: pack entry offset out of bounds")
       (let* ((b0 (byte raw offset))
              (tcode (fxand (fxshr b0 4) 7))
-             (sz0 (fxand b0 15))
-             (sz-res (if (fx= (fxand b0 128) 0)
-                       (res/Ok (cons sz0 (fx+ offset 1)))
-                       (read-entry-size raw (fx+ offset 1) pack-end sz0 4))))
-        (match sz-res
-          ((res/Err m) (res/Err m))
-          ((res/Ok sp)
-           (let ((sz (car sp))
-                 (p (cdr sp)))
-             (cond
-               ((or (fx= tcode 0) (fx= tcode 5)) (res/Err "git: invalid pack object type"))
-               ((fx<= tcode 4) (res/Ok (make-packentryhdr tcode sz p -1 "")))
-               ((fx= tcode 6)
-                (if (fx>= p pack-end)
-                  (res/Err "git: truncated ofs-delta base offset")
-                  (let* ((c0 (byte raw p))
-                         (ofs-res (if (fx= (fxand c0 128) 0)
-                                    (res/Ok (cons (fxand c0 127) (fx+ p 1)))
-                                    (read-ofs-delta raw (fx+ p 1) pack-end (fxand c0 127)))))
-                    (match ofs-res
-                      ((res/Err m) (res/Err m))
-                      ((res/Ok op)
-                       (let ((neg (car op))
-                             (base-off (fx- offset (car op))))
-                         (if (or (fx<= neg 0) (fx< base-off 12) (fx>= base-off offset))
-                           (res/Err "git: invalid ofs-delta base offset")
-                           (res/Ok (make-packentryhdr 6 sz (cdr op) base-off "")))))))))
-               (t
-                (if (fx> p (fx- pack-end 20))
-                  (res/Err "git: truncated ref-delta base oid")
-                  (res/Ok (make-packentryhdr 7 sz (fx+ p 20) -1 (sub raw p (fx+ p 20)))))))))))))
+             (sz0 (fxand b0 15)))
+        (mv-let (sz p) (if (fx= (fxand b0 128) 0)
+                         (values sz0 (fx+ offset 1))
+                         (read-entry-size-v raw (fx+ offset 1) pack-end sz0 4))
+          (cond
+            ((fx< p 0) (res/Err (if (fx= sz -1) "git: truncated pack entry size" "git: pack entry size overflow")))
+            ((or (fx= tcode 0) (fx= tcode 5)) (res/Err "git: invalid pack object type"))
+            ((fx<= tcode 4) (res/Ok (make-packentryhdr tcode sz p -1 "")))
+            ((fx= tcode 6)
+             (if (fx>= p pack-end)
+               (res/Err "git: truncated ofs-delta base offset")
+               (let ((c0 (byte raw p)))
+                 (mv-let (neg dp) (if (fx= (fxand c0 128) 0)
+                                    (values (fxand c0 127) (fx+ p 1))
+                                    (read-ofs-delta-v raw (fx+ p 1) pack-end (fxand c0 127)))
+                   (cond
+                     ((fx< dp 0)
+                      (res/Err (if (fx= neg -1) "git: truncated ofs-delta offset" "git: ofs-delta offset overflow")))
+                     (t (let ((base-off (fx- offset neg)))
+                          (if (or (fx<= neg 0) (fx< base-off 12) (fx>= base-off offset))
+                            (res/Err "git: invalid ofs-delta base offset")
+                            (res/Ok (make-packentryhdr 6 sz dp base-off ""))))))))))
+            (t
+             (if (fx> p (fx- pack-end 20))
+               (res/Err "git: truncated ref-delta base oid")
+               (res/Ok (make-packentryhdr 7 sz (fx+ p 20) -1 (sub raw p (fx+ p 20)))))))))))
 
   ;; Finalize a decoded pack object, validating or computing its SHA-1 when verify-checksums is enabled.
   (def- finish-pack-obj ((kind obj/GitObjType) (payload str) (expected-oid (? str))
@@ -864,23 +1067,34 @@
           (res/Err "git: missing resolved pack object")
           (collect-pack-objs-vec resolved (fx- i 1) (cons o acc))))))
 
-  ;; Materialize one delta payload against base-o while charging its output bytes against rem before allocation.
+  ;; Materialize one delta payload against base-o (single-pass varint header decode + direct delta-exec, exact error order).
   (def- materialize-delta-item ((base-o obj/GitObject) (payload str) (max-obj i64) (rem i64))
     -> (res/Result (pair obj/GitObject i64) str)
-    (let ((dst-sz (delta-peek-dst-v payload)))
-      (cond
-        ((fx= dst-sz -1) (res/Err "git: truncated delta size header"))
-        ((fx= dst-sz -2) (res/Err "git: delta size varint overflow"))
-        ((fx> dst-sz max-obj) (res/Err "git: delta target exceeds max-object-bytes"))
-        ((fx> dst-sz rem) (res/Err "git: pack total decompressed bytes exceeds limit"))
-        (t
-         (match (apply-delta (obj/gitobject-data base-o) payload max-obj)
-           ((res/Err m) (res/Err m))
-           ((res/Ok built)
-            (let* ((k (obj/gitobject-kind base-o))
-                   (oid (obj/git-hash-object k built))
-                   (o (obj/make-gitobject k oid (len built) built)))
-              (res/Ok (cons o (fx- rem (len built)))))))))))
+    (let* ((base (obj/gitobject-data base-o))
+           (dlen (len payload))
+           (cap (cond ((fx< max-obj 0) 0) ((fx> max-obj (obj/max-string-bytes)) (obj/max-string-bytes)) (t max-obj))))
+      (mv-let (src-sz p1) (delta-varint-v payload 0 dlen 0 0)
+        (if (fx< p1 0)
+          (res/Err (if (fx= src-sz -1) "git: truncated delta size header" "git: delta size varint overflow"))
+          (mv-let (dst-sz p2) (delta-varint-v payload p1 dlen 0 0)
+            (cond
+              ((fx< p2 0)
+               (res/Err (if (fx= dst-sz -1) "git: truncated delta size header" "git: delta size varint overflow")))
+              ((fx> dst-sz max-obj) (res/Err "git: delta target exceeds max-object-bytes"))
+              ((fx> dst-sz rem) (res/Err "git: pack total decompressed bytes exceeds limit"))
+              ((not (fx= src-sz (len base))) (res/Err "git: delta base size mismatch"))
+              ((fx> dst-sz cap) (res/Err "git: delta target exceeds max-object-bytes"))
+              (t
+               (let* ((h0 (fxshl dlen 3))
+                      (h1 (cond ((fx< h0 4096) 4096) ((fx> h0 65536) 65536) (t h0)))
+                      (init-cap (if (fx< dst-sz h1) dst-sz h1)))
+                 (match (delta-exec (strbuf-new init-cap) base payload p2 dlen dst-sz)
+                   ((res/Err m) (res/Err m))
+                   ((res/Ok built)
+                    (let* ((k (obj/gitobject-kind base-o))
+                           (oid (obj/git-hash-object k built))
+                           (o (obj/make-gitobject k oid (len built) built)))
+                      (res/Ok (cons o (fx- rem (len built)))))))))))))))
 
   ;; Single-FSM O(n) BFS delta resolver (phase 0=pop base, 1=OFS_DELTA chain, 2=REF_DELTA kids) with 100% in-place affine FBIP buffers!
   (def- resolve-pack-fsm ((phase i64) (items (vec RawPackItem)) (ofs-head &i32-vec) (ofs-next &i32-vec)
