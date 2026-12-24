@@ -605,6 +605,16 @@
          (w4-seh-sim (cdr insts) end-addr rsp (fx+ rsp (w4-seh-lea-disp tx))))
         (t (w4-seh-sim (cdr insts) end-addr rsp rbp))))))
 
+;; An RBP-based unwind record can be correct even when the two-root trampoline
+;; misaligns the collector's Win32 calls. Simulate up to the call, not just SET_FPREG.
+(def- w4-gc-call-aligned-p ((body (list any)) (rest (list any))) -> bool
+  (cond
+    ((null rest) nil)
+    ((s/starts-with (cdr (car rest)) "callq")
+     (and (s/contains (cdr (car rest)) "<rt_gc_run>")
+          (fx= (fxand (car (w4-seh-sim body (car (car rest)) 8 1)) 15) 0)))
+    (t (w4-gc-call-aligned-p body (cdr rest)))))
+
 ;; Check one record's prologue semantically: the unwind codes must bring rsp (from rbp - 16*F with a frame
 ;; register, else from the simulated post-prologue rsp) back to the return-address slot. Continuations
 ;; (PrologSize 0, entered with the frame already built) only need a frame register.
@@ -765,11 +775,13 @@
            (d (exec-argv (list od-bin "-d" "--no-show-raw-insn" o)))
            (u (exec-argv (list ro-bin "--unwind" o)))
            (res (w4-seh-check (nth 1 d) (nth 1 u)))
+           (gc (w4-seh-insts (w4-fn-lines (s/split-lines (nth 1 d)) "<rt_gc_entry>:" nil nil) nil))
+           (st1 (tally3-check st (cat "win64 GC: " o " aligns RSP to 16 before calling rt_gc_run") (w4-gc-call-aligned-p gc gc)))
            (errs (nth 0 res))
            (_ (if (pairp errs) (print (cat "    first SEH error: " (car errs))) nil))
            (ok (and (fx= (nth 0 d) 0) (fx= (nth 0 u) 0) (null errs) (fx> (nth 1 res) 100) (fx> (nth 2 res) 50))))
       (w4-seh-objs
-        (tally3-check st (cat "win64 SEH: " (cat o (cat ": " (cat (str (nth 1 res)) (cat " call sites in " (cat (str (nth 2 res)) " verified records, 0 uncovered rsp moves"))))))
+        (tally3-check st1 (cat "win64 SEH: " (cat o (cat ": " (cat (str (nth 1 res)) (cat " call sites in " (cat (str (nth 2 res)) " verified records, 0 uncovered rsp moves"))))))
           ok)
         (cdr objs)))))
 
