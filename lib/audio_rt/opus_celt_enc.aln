@@ -391,28 +391,28 @@
   ;; PVQ Search, Algebraic Encoding, Theta Split & Stereo Encoding
   ;; ===========================================================================
 
-  ;; Read-only inner scan finding best index `j in [0..n)` maximizing `(xy + ax[j])^2 / (yy + ax[n+j])` where `ax[n+j] = 2*iy[j]+1`
-  ;; (pure `f64-vec`, zero `i64-vec` imul$8 tagging, zero `cvtsi2sd`, zero PWF, zero TLS spills).
-  (def- pvq-find-best ((ax &f64-vec) (j i64) (n i64) (xy f64) (yy f64)
-                       (best-j i64) (best-num f64) (best-den f64)) -> i64
-    (if (fx>= j n)
-      best-j
-      (let* ((rxy (f64+ xy (f64-vec-ref ax j)))
-             (num (f64* rxy rxy))
-             (den (f64+ yy (f64-vec-ref ax (fx+ n j)))))
+  ;; Read-only inner scan finding best `j2 = 2*j in [0..n2)` maximizing `(xy + ax[j2])^2 / (yy + ax[j2+1])` on interleaved
+  ;; `[a0, d0, a1, d1, ...]` (1 cache stream, high-offset-first collapses 2->1 bounds check, 0-ULP bit-exact!).
+  (def- pvq-find-best ((ax &f64-vec) (j2 i64) (n2 i64) (xy f64) (yy f64)
+                       (best-j2 i64) (best-num f64) (best-den f64)) -> i64
+    (if (fx>= j2 n2)
+      best-j2
+      (let* ((den (f64+ yy (f64-vec-ref ax (fx+ j2 1))))
+             (rxy (f64+ xy (f64-vec-ref ax j2)))
+             (num (f64* rxy rxy)))
         (if (f64> (f64* num best-den) (f64* best-num den))
-          (pvq-find-best ax (fx+ j 1) n xy yy j num den)
-          (pvq-find-best ax (fx+ j 1) n xy yy best-j best-num best-den)))))
+          (pvq-find-best ax (fx+ j2 2) n2 xy yy j2 num den)
+          (pvq-find-best ax (fx+ j2 2) n2 xy yy best-j2 best-num best-den)))))
 
-  ;; Outer greedy PVQ pulse placement updating `ax[n+bj] = 2*iy[bj]+1` in-place on `ax` (zero `i64-vec` alloc until sign restore).
-  (def- pvq-greedy-step ((ax !f64-vec) (n i64) (rem i64) (xy f64) (yy f64)) -> !f64-vec
+  ;; Outer greedy PVQ pulse placement updating interleaved `ax[bj2+1] = 2*iy[bj]+1` in-place on `ax`.
+  (def- pvq-greedy-step ((ax !f64-vec) (n2 i64) (rem i64) (xy f64) (yy f64)) -> !f64-vec
     (if (fx<= rem 0)
       ax
-      (let* ((bj (pvq-find-best ax 0 n xy yy 0 -1.0 1.0))
-             (d (f64-vec-ref ax (fx+ n bj)))
-             (nxy (f64+ xy (f64-vec-ref ax bj)))
+      (let* ((bj2 (pvq-find-best ax 0 n2 xy yy 0 -1.0 1.0))
+             (d (f64-vec-ref ax (fx+ bj2 1)))
+             (nxy (f64+ xy (f64-vec-ref ax bj2)))
              (nyy (f64+ yy d)))
-        (pvq-greedy-step (f64-vec-set ax (fx+ n bj) (f64+ d 2.0)) n (fx- rem 1) nxy nyy))))
+        (pvq-greedy-step (f64-vec-set ax (fx+ bj2 1) (f64+ d 2.0)) n2 (fx- rem 1) nxy nyy))))
 
   ;; Find index of maximum `|xr[j]|` for O(N) `k = 1` fast PVQ search.
   (def- pvq-argmax ((xr f64-vec) (j i64) (n i64) (best-j i64) (best-a f64)) -> i64
@@ -423,28 +423,29 @@
           (pvq-argmax xr (fx+ j 1) n j a)
           (pvq-argmax xr (fx+ j 1) n best-j best-a)))))
 
-  ;; Build packed `ax[0..n) = |x[i]|`, `ax[n..2n) = 1.0` (`2*0+1`), and `ax[2n] = L1 sum` in one static `!` FBIP pass.
+  ;; Build interleaved `ax[2i] = |x[i]|`, `ax[2i+1] = 1.0` (`2*0+1`), and `ax[2n] = L1 sum` in one static `!` FBIP pass.
   (def- build-abs-sum ((ax !f64-vec) (x f64-vec) (i i64) (n i64) (acc f64)) -> !f64-vec
     (if (fx>= i n)
       (f64-vec-set ax (fxshl n 1) acc)
-      (let ((a (fabs (f64-vec-ref x i))))
-        (build-abs-sum (f64-vec-set (f64-vec-set ax i a) (fx+ n i) 1.0) x (fx+ i 1) n (f64+ acc a)))))
+      (let ((a (fabs (f64-vec-ref x i))) (p (fxshl i 1)))
+        (build-abs-sum (f64-vec-set (f64-vec-set ax (fx+ p 1) 1.0) p a) x (fx+ i 1) n (f64+ acc a)))))
 
-  ;; Initial proportional pulse projection directly chained into `pvq-greedy-step` on packed `!f64-vec` `ax`.
+  ;; Initial proportional pulse projection directly chained into `pvq-greedy-step` on interleaved `!f64-vec` `ax`.
   (def- pvq-init-and-greedy ((ax !f64-vec) (i i64) (n i64) (rcp f64)
                              (pl i64) (xy f64) (yy f64)) -> !f64-vec
     (if (fx>= i n)
-      (pvq-greedy-step ax n pl xy yy)
-      (let* ((a (f64-vec-ref ax i))
+      (pvq-greedy-step ax (fxshl n 1) pl xy yy)
+      (let* ((p2 (fxshl i 1))
+             (a (f64-vec-ref ax p2))
              (p (imin pl (imax 0 (floor-i64 (f64* rcp a))))))
-        (pvq-init-and-greedy (f64-vec-set ax (fx+ n i) (f64 (fx+ (fxshl p 1) 1))) (fx+ i 1) n rcp (fx- pl p)
+        (pvq-init-and-greedy (f64-vec-set ax (fx+ p2 1) (f64 (fx+ (fxshl p 1) 1))) (fx+ i 1) n rcp (fx- pl p)
                              (f64+ xy (f64* a (f64 p))) (f64+ yy (f64 (fx* p p)))))))
 
-  ;; Materialize signed pulse vector `iy[0..n)` from packed `ax[n..2n) = 2*mag + 1` and signs of `x[0..n)`.
+  ;; Materialize signed pulse vector `iy[0..n)` from interleaved `ax[2i+1] = 2*mag + 1` and signs of `x[0..n)`.
   (def- restore-signs-from-ax ((iy !i64-vec) (ax &f64-vec) (x f64-vec) (i i64) (n i64)) -> i64-vec
     (if (fx>= i n)
       iy
-      (let* ((m (fxshr (f64->int (f64-vec-ref ax (fx+ n i))) 1))
+      (let* ((m (fxshr (f64->int (f64-vec-ref ax (fx+ (fxshl i 1) 1))) 1))
              (v (if (f64< (f64-vec-ref x i) 0.0) (fx- 0 m) m)))
         (restore-signs-from-ax (if (fx= v 0) iy (i64-vec-set iy i v)) ax x (fx+ i 1) n))))
 
@@ -460,7 +461,7 @@
                ((ax1 !f64-vec)
                 (if (and (fx> (fxshl k 1) n) (f64> l1 1e-12))
                   (pvq-init-and-greedy ax0 0 n (f64/ (f64- (f64 k) 1.5) l1) k 0.0 0.0)
-                  (pvq-greedy-step ax0 n k 0.0 0.0)))
+                  (pvq-greedy-step ax0 (fxshl n 1) k 0.0 0.0)))
                (iy (restore-signs-from-ax (i64-vec-make n 0) ax1 xr 0 n)))
           (ct/celt-encode-pulses iy n k enc)))))
 

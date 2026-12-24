@@ -350,21 +350,43 @@
   ;; Algebraic CWRS Pulse Coding (`celt/cwrs.c`)
   ;; ===========================================================================
 
-  ;; Advance CWRS row `u[j-1..end-1]` by one (`unext`) in pure `i64` (< 2^34 << 2^60: zero fixnum tag checks, zero u64 boxing).
+  ;; Advance CWRS row `u[j..end)` by one (`unext`) writing `u[j]` directly (`u[0]=0, u[1]=1` invariant for all n>=1).
   (def- cwrs-unext-r ((u !i64-vec) (j i64) (end i64) (ui0 i64) (prev i64)) -> !i64-vec
     (if (fx>= j end)
-      (i64-vec-set u (fx- end 1) ui0)
+      u
       (let* ((a (i64-vec-ref u j))
              (ui1 (fxand (fx+ (fx+ a prev) ui0) 4294967295)))
-        (cwrs-unext-r (i64-vec-set u (fx- j 1) ui0) (fx+ j 1) end ui1 a))))
+        (cwrs-unext-r (i64-vec-set u j ui1) (fx+ j 1) end ui1 a))))
 
-  ;; Step CWRS row `u[0..len)` back by one (`uprev`) in pure `i64` (zero fixnum tag checks, zero u64 boxing).
+  ;; Fused 2-row CWRS `unext` (`r -> r+2`) in ONE pass over `u[2..end)` (halves loads/stores/loop overhead; 6 GP params!).
+  (def- cwrs-unext2-r ((u !i64-vec) (j i64) (end i64) (p1 i64) (u1 i64) (u2 i64)) -> !i64-vec
+    (if (fx>= j end)
+      u
+      (let* ((a (i64-vec-ref u j))
+             (b (fxand (fx+ (fx+ a p1) u1) 4294967295))
+             (c (fxand (fx+ (fx+ b u1) u2) 4294967295)))
+        (cwrs-unext2-r (i64-vec-set u j c) (fx+ j 1) end a b c))))
+
+  ;; Fused 2-row CWRS `unext` recording intermediate `u'[k]` in scratch slot `u[0]` (when `k >= 2`, caller restores `u[0]=0`).
+  ;; `ek = (end << 24) | k` keeps 6 GP params (zero TLS spills, supports kmax up to 16M!).
+  (def- cwrs-unext2-k ((u !i64-vec) (j i64) (ek i64) (p1 i64) (u1 i64) (u2 i64)) -> !i64-vec
+    (let ((end (fxshr ek 24)))
+      (if (fx>= j end)
+        u
+        (let* ((a (i64-vec-ref u j))
+               (b (fxand (fx+ (fx+ a p1) u1) 4294967295))
+               (c (fxand (fx+ (fx+ b u1) u2) 4294967295))
+               ((ua !i64-vec) (i64-vec-set u j c))
+               ((ub !i64-vec) (if (fx= j (fxand ek 16777215)) (i64-vec-set ua 0 b) ua)))
+          (cwrs-unext2-k ub (fx+ j 1) ek a b c)))))
+
+  ;; Step CWRS row `u[j..len)` back by one (`uprev`) writing `u[j]` directly (`u[0]=0, u[1]=1` invariant for all n>=1).
   (def- cwrs-uprev-r ((u !i64-vec) (j i64) (len i64) (ui0 i64) (prev i64)) -> !i64-vec
     (if (fx>= j len)
-      (i64-vec-set u (fx- len 1) ui0)
+      u
       (let* ((a (i64-vec-ref u j))
              (ui1 (fxand (fx- (fx- a prev) ui0) 4294967295)))
-        (cwrs-uprev-r (i64-vec-set u (fx- j 1) ui0) (fx+ j 1) len ui1 a))))
+        (cwrs-uprev-r (i64-vec-set u j ui1) (fx+ j 1) len ui1 a))))
 
   ;; Closed-form `U(3, k) = 2*k*(k-1) + 1` for `k >= 1`, `0` for `k = 0`.
   (def- u3-fn ((k i64)) -> i64
@@ -562,12 +584,14 @@
       (urow-init5 (i64-vec-set u k (fxand v 4294967295)) (fx+ k 1) len
                   (fxand (fx+ v d1) 4294967295) (fxand (fx+ d1 d2) 4294967295) (fx+ d2 d3) (fx+ d3 16))))
 
-  ;; Iterate `unext` from `r` up to `n - 1` (calls pure-i64 `cwrs-unext-r` directly on `u[1..kp1+1)`).
+  ;; Iterate `unext` from `r` up to `n - 1` using fused 2-row `cwrs-unext2-r` passes (2x fewer loads/stores!).
   (def- urow-step ((u !i64-vec) (r i64) (n i64) (end i64)) -> !i64-vec
-    (if (fx>= r n)
-      u
-      (let ((p0 (i64-vec-ref u 1)))
-        (urow-step (cwrs-unext-r u 2 end 1 p0) (fx+ r 1) n end))))
+    (cond
+      ((fx<= (fx+ r 2) n)
+       (urow-step (cwrs-unext2-r u 2 end 1 1 1) (fx+ r 2) n end))
+      ((fx< r n)
+       (cwrs-unext-r u 2 end 1 1))
+      (t u)))
 
   ;; Compute CWRS row `U(n, 0..k+1)` (`n >= 2`, `k > 0`) as a unique `!i64-vec` (starts at `r=5` for `n>=5` -> skips 3 unext passes).
   (def- ncwrs-urow-uniq ((n i64) (k i64)) -> !i64-vec
@@ -589,10 +613,9 @@
       (cwrsi-find-nk u (fx- nk 1) idx1)
       nk))
 
-  ;; Decode CWRS pulse vector `y[0..n)` from index `idx` (`cwrsi`), with early exit on `k==0` and O(1) closed-form
-  ;; short-circuits for `k in {1,2}` and remaining dimension `n - j <= 4` (eliminates tail `cwrs-uprev` passes).
-  (def- cwrsi-loop ((y !i64-vec) (u !i64-vec) (n i64) (j i64) (k i64) (idx i64) (yy i64)) -> (values i64-vec i64)
-    (let ((rem (fx- n j)))
+  ;; 6-GP-param zero-TLS-spill CWRS pulse decoder (`nj = (n << 24) | j`), fast zero-pulse check, direct `cwrs-uprev-r`.
+  (def- cwrsi-loop ((y !i64-vec) (u !i64-vec) (nj i64) (k i64) (idx i64) (yy i64)) -> (values i64-vec i64)
+    (let* ((n (fxshr nj 24)) (j (fxand nj 16777215)) (rem (fx- n j)))
       (cond
         ((or (fx<= rem 0) (fx<= k 0)) (values y yy))
         ((fx= k 1)
@@ -604,26 +627,31 @@
         ((fx= rem 3) (cwrsi3-into k idx j y yy))
         ((fx= rem 2) (cwrsi2-into k idx j y yy))
         (t
-         (let* ((p1 (i64-vec-ref u (fx+ k 1)))
-                (neg (fx>= idx p1))
-                (idx1 (if neg (fx- idx p1) idx))
-                (nk (cwrsi-find-nk u k idx1))
-                (idx2 (fx- idx1 (i64-vec-ref u nk)))
-                (mag (fx- k nk))
-                (val (if neg (fx- 0 mag) mag))
-                ((y1 !i64-vec) (if (fx= val 0) y (i64-vec-set y j val)))
-                (nyy (fx+ yy (fx* val val))))
-           (cond
-             ((fx<= nk 0) (values y1 nyy))
-             ((fx= nk 1)
-              (let ((rem1 (fx- rem 1)))
-                (if (fx< idx2 rem1)
-                  (values (i64-vec-set y1 (fx+ (fx+ j 1) idx2) 1) (fx+ nyy 1))
-                  (values (i64-vec-set y1 (fx+ (fx+ j 1) (fx- (fx- (fxshl rem1 1) 1) idx2)) -1) (fx+ nyy 1)))))
-             ((fx= nk 2) (cwrsi-k2-into n (fx+ j 1) idx2 y1 nyy))
-             ((fx= rem 5) (cwrsi4-into nk idx2 (fx+ j 1) y1 nyy))
-             (t (let ((p0 (i64-vec-ref u 0)))
-                  (cwrsi-loop y1 (cwrs-uprev-r u 1 (fx+ nk 2) 0 p0) n (fx+ j 1) nk idx2 nyy)))))))))
+         (let ((p1 (i64-vec-ref u (fx+ k 1)))
+               (uk (i64-vec-ref u k)))
+           (if (and (fx< idx p1) (fx>= idx uk))
+             (let ((idx2 (fx- idx uk)))
+               (if (fx= rem 5)
+                 (cwrsi4-into k idx2 (fx+ j 1) y yy)
+                 (cwrsi-loop y (cwrs-uprev-r u 2 (fx+ k 2) 1 1) (fx+ nj 1) k idx2 yy)))
+             (let* ((neg (fx>= idx p1))
+                    (idx1 (if neg (fx- idx p1) idx))
+                    (nk (cwrsi-find-nk u k idx1))
+                    (idx2 (fx- idx1 (i64-vec-ref u nk)))
+                    (mag (fx- k nk))
+                    (val (if neg (fx- 0 mag) mag))
+                    ((y1 !i64-vec) (if (fx= val 0) y (i64-vec-set y j val)))
+                    (nyy (fx+ yy (fx* val val))))
+               (cond
+                 ((fx<= nk 0) (values y1 nyy))
+                 ((fx= nk 1)
+                  (let ((rem1 (fx- rem 1)))
+                    (if (fx< idx2 rem1)
+                      (values (i64-vec-set y1 (fx+ (fx+ j 1) idx2) 1) (fx+ nyy 1))
+                      (values (i64-vec-set y1 (fx+ (fx+ j 1) (fx- (fx- (fxshl rem1 1) 1) idx2)) -1) (fx+ nyy 1)))))
+                 ((fx= nk 2) (cwrsi-k2-into n (fx+ j 1) idx2 y1 nyy))
+                 ((fx= rem 5) (cwrsi4-into nk idx2 (fx+ j 1) y1 nyy))
+                 (t (cwrsi-loop y1 (cwrs-uprev-r u 2 (fx+ nk 2) 1 1) (fx+ nj 1) nk idx2 nyy))))))))))
 
   ;; Decode `k` PVQ pulses in dimension `n >= 2` from `dec`, using O(1)/O(N) closed-form for `k in {1,2}` and `n in {2..5}`.
   (def celt-decode-pulses ((n i64) (k i64) (dec rc/EcDec)) -> (values i64-vec i64 rc/EcDec)
@@ -661,21 +689,30 @@
        (let* (((urow !i64-vec) (ncwrs-urow-uniq n k))
               (nc (fxand (fx+ (i64-vec-ref urow k) (i64-vec-ref urow (fx+ k 1))) (U32-MASK))))
          (bind (idx d1) (rc/ec-dec-uint dec nc)
-           (bind (yv yy) (cwrsi-loop (i64-vec-make n 0) urow n 0 k idx 0)
+           (bind (yv yy) (cwrsi-loop (i64-vec-make n 0) urow (fxshl n 24) k idx 0)
              (values yv yy d1)))))))
 
-  ;; Backward accumulation loop for `icwrs` (`j` down to `0`, `u` at param #0).
+  ;; Backward accumulation loop for `icwrs` (`j` down to `0`, `u` at param #0): fuses pairs of zero-pulse rows via `cwrs-unext2-k`!
   (def- icwrs-loop ((u !i64-vec) (y i64-vec) (j i64) (k i64) (kmax i64) (idx i64)) -> (values i64 i64)
     (if (fx< j 0)
       (values idx (fxand (fx+ (i64-vec-ref u k) (i64-vec-ref u (fx+ k 1))) (U32-MASK)))
-      (let* ((p0 (i64-vec-ref u 0))
-             ((u1 !i64-vec) (cwrs-unext-r u 1 (fx+ kmax 2) 0 p0))
-             (yj (i64-vec-ref y j))
-             (ayj (if (fx< yj 0) (fx- 0 yj) yj))
-             (idx1 (fxand (fx+ idx (i64-vec-ref u1 k)) (U32-MASK)))
-             (nk (fx+ k ayj))
-             (idx2 (if (fx< yj 0) (fxand (fx+ idx1 (i64-vec-ref u1 (fx+ nk 1))) (U32-MASK)) idx1)))
-        (icwrs-loop u1 y (fx- j 1) nk kmax idx2))))
+      (let ((yj (i64-vec-ref y j)) (end (fx+ kmax 2)))
+        (if (and (fx= yj 0) (fx>= j 1) (fx= (i64-vec-ref y (fx- j 1)) 0))
+          (cond
+            ((fx= k 0)
+             (icwrs-loop (cwrs-unext2-r u 2 end 1 1 1) y (fx- j 2) 0 kmax idx))
+            ((fx= k 1)
+             (icwrs-loop (cwrs-unext2-r u 2 end 1 1 1) y (fx- j 2) 1 kmax (fxand (fx+ idx 2) (U32-MASK))))
+            (t
+             (let* (((u1 !i64-vec) (cwrs-unext2-k u 2 (fxor (fxshl end 24) k) 1 1 1))
+                    (add (fx+ (i64-vec-ref u1 0) (i64-vec-ref u1 k))))
+               (icwrs-loop (i64-vec-set u1 0 0) y (fx- j 2) k kmax (fxand (fx+ idx add) (U32-MASK))))))
+          (let* (((u1 !i64-vec) (cwrs-unext-r u 2 end 1 1))
+                 (ayj (if (fx< yj 0) (fx- 0 yj) yj))
+                 (idx1 (fxand (fx+ idx (i64-vec-ref u1 k)) (U32-MASK)))
+                 (nk (fx+ k ayj))
+                 (idx2 (if (fx< yj 0) (fxand (fx+ idx1 (i64-vec-ref u1 (fx+ nk 1))) (U32-MASK)) idx1)))
+            (icwrs-loop u1 y (fx- j 1) nk kmax idx2))))))
 
   ;; Encode integer pulse vector `y[0..n)` (`sum |y| == k > 0`, `n >= 2`) into `enc` with closed-form for `k in {1,2}` and `n in {2..5}`.
   (def celt-encode-pulses ((y i64-vec) (n i64) (kmax i64) (enc rc/EcEnc)) -> rc/EcEnc

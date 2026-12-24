@@ -110,12 +110,9 @@
                      (x2 f64) (y2 f64) (x3 f64) (y3 f64) (rgba i64)) -> gdraw/AgDrawBuf
     (gdraw/agdl-quad db flags x0 y0 x1 y1 x2 y2 x3 y3 rgba))
 
-  ;; Non-inlined checked `i64-vec` accessors for pre-cleaned starfighter f32 bits (keeps one Wasm32 bounds-check copy).
-  (def- iref ((v i64-vec) (i i64)) -> i64
-    (if (fx< (i64-vec-len v) 0) (iref v i) (i64-vec-ref v i)))
-
-  (def- iset ((v !i64-vec) (i i64) (x i64)) -> !i64-vec
-    (if (fx< (i64-vec-len v) 0) (iset v i x) (i64-vec-set v i x)))
+  ;; Compact inline checked accessors for pre-cleaned starfighter f32 bits (eliminates 98 calls/starfighter!).
+  (defmacro iref (v i) `(i64-vec-ref ,v ,i))
+  (defmacro iset (v i x) `(i64-vec-set ,v ,i ,x))
 
   ;; Project world (wx, wy) at precomputed scale `sc` directly to cleaned (bx, by) f32 bit patterns in one call!
   (def- proj-pt-b ((wx f64) (wy f64) (sc f64) (cx f64) (cy f64) (cr f64) (sr f64)) -> (values i64 i64)
@@ -185,23 +182,35 @@
                    ((s6 !strbuf) (gdraw/agdl-sb-line-b! s5 260 fltx flty flbx flby blw c-rim)))
               (gdraw/agdl-append-chunk db ncmds nbytes (strbuf-to-str s6))))))))
 
-  ;; Fill 8 octagonal warp-gate segments directly into fused `!strbuf`, carrying pre-cleaned u32 bits (33 vs 104 f32c!).
-  (def- emit-gate-loop ((sb !strbuf) (k i64)
-                        (gx f64) (gy f64) (sc f64) (r f64) (ri f64) (ang f64)
-                        (cx f64) (cy f64) (cr f64) (sr f64)
-                        (c-ring i64) (c-glow i64) (blw i64)
-                        (px0 i64) (py0 i64) (qx0 i64) (qy0 i64)) -> !strbuf
-    (if (fx>= k 8)
-      sb
-      (let* ((a1 (f64+ (f64+ ang (f64* (f64 k) 0.7853981633974483)) 0.7853981633974483))
-             (c1 (gcore/ag-cos a1)) (s1 (gcore/ag-sin a1)))
-        (mv-let (px1 py1) (proj-pt-b (f64+ gx (f64* c1 r)) (f64+ gy (f64* s1 r)) sc cx cy cr sr)
-          (mv-let (qx1 qy1) (proj-pt-b (f64+ gx (f64* c1 ri)) (f64+ gy (f64* s1 ri)) sc cx cy cr sr)
-            (let* (((sb1 !strbuf) (gdraw/agdl-sb-quad-b! sb 261 px0 py0 px1 py1 qx1 qy1 qx0 qy0 c-glow))
-                   ((sb2 !strbuf) (gdraw/agdl-sb-line-b! sb1 260 px0 py0 px1 py1 blw c-ring)))
-              (emit-gate-loop sb2 (fx+ k 1) gx gy sc r ri ang cx cy cr sr c-ring c-glow blw px1 py1 qx1 qy1)))))))
+  ;; Emit one warp-gate segment (1 quad + 1 rim line) from pre-cleaned screen endpoints.
+  (def- emit-gate-one! ((sb !strbuf) (c-ring i64) (c-glow i64) (blw i64)
+                        (px0 i64) (py0 i64) (qx0 i64) (qy0 i64)
+                        (px1 i64) (py1 i64) (qx1 i64) (qy1 i64)) -> !strbuf
+    (let (((sb1 !strbuf) (gdraw/agdl-sb-quad-b! sb 261 px0 py0 px1 py1 qx1 qy1 qx0 qy0 c-glow)))
+      (gdraw/agdl-sb-line-b! sb1 260 px0 py0 px1 py1 blw c-ring)))
 
-  ;; Emit a spinning 3D octagonal holographic warp gate as ONE fused 764-byte AGDL chunk (25 cmds).
+  ;; Emit 4 consecutive octagon warp-gate segments using exact 90-degree screen symmetry (0 trig calls, 0 TLS loop!).
+  (def- emit-gate-half! ((sb !strbuf) (scx f64) (scy f64) (u0x f64) (u0y f64) (u1x f64) (u1y f64)
+                         (c-ring i64) (c-glow i64) (blw i64)) -> !strbuf
+    (let* ((u2x u0y) (u2y (f64- 0.0 u0x))
+           (u3x u1y) (u3y (f64- 0.0 u1x))
+           (u4x (f64- 0.0 u0x)) (u4y (f64- 0.0 u0y))
+           (p0x (gdraw/agdl-f32c-bits (f64+ scx u0x))) (p0y (gdraw/agdl-f32c-bits (f64+ scy u0y)))
+           (q0x (gdraw/agdl-f32c-bits (f64+ scx (f64* u0x 0.78)))) (q0y (gdraw/agdl-f32c-bits (f64+ scy (f64* u0y 0.78))))
+           (p1x (gdraw/agdl-f32c-bits (f64+ scx u1x))) (p1y (gdraw/agdl-f32c-bits (f64+ scy u1y)))
+           (q1x (gdraw/agdl-f32c-bits (f64+ scx (f64* u1x 0.78)))) (q1y (gdraw/agdl-f32c-bits (f64+ scy (f64* u1y 0.78))))
+           (p2x (gdraw/agdl-f32c-bits (f64+ scx u2x))) (p2y (gdraw/agdl-f32c-bits (f64+ scy u2y)))
+           (q2x (gdraw/agdl-f32c-bits (f64+ scx (f64* u2x 0.78)))) (q2y (gdraw/agdl-f32c-bits (f64+ scy (f64* u2y 0.78))))
+           (p3x (gdraw/agdl-f32c-bits (f64+ scx u3x))) (p3y (gdraw/agdl-f32c-bits (f64+ scy u3y)))
+           (q3x (gdraw/agdl-f32c-bits (f64+ scx (f64* u3x 0.78)))) (q3y (gdraw/agdl-f32c-bits (f64+ scy (f64* u3y 0.78))))
+           (p4x (gdraw/agdl-f32c-bits (f64+ scx u4x))) (p4y (gdraw/agdl-f32c-bits (f64+ scy u4y)))
+           (q4x (gdraw/agdl-f32c-bits (f64+ scx (f64* u4x 0.78)))) (q4y (gdraw/agdl-f32c-bits (f64+ scy (f64* u4y 0.78))))
+           ((s1 !strbuf) (emit-gate-one! sb c-ring c-glow blw p0x p0y q0x q0y p1x p1y q1x q1y))
+           ((s2 !strbuf) (emit-gate-one! s1 c-ring c-glow blw p1x p1y q1x q1y p2x p2y q2x q2y))
+           ((s3 !strbuf) (emit-gate-one! s2 c-ring c-glow blw p2x p2y q2x q2y p3x p3y q3x q3y)))
+      (emit-gate-one! s3 c-ring c-glow blw p3x p3y q3x q3y p4x p4y q4x q4y)))
+
+  ;; Emit a spinning 3D octagonal holographic warp gate as ONE fused 764-byte AGDL chunk (25 cmds, 2 trig calls vs 18!).
   (def m3-emit-octa-gate ((db gdraw/AgDrawBuf)
                           (gx f64) (gy f64) (gz f64) (r f64) (ang f64)
                           (cx f64) (cy f64) (focal f64) (cr f64) (sr f64)
@@ -212,17 +221,20 @@
       (t
        (let* ((blw (gdraw/agdl-f32c-bits (f64+ 1.6 (f64* (m3-clamp01 (f64/ 8.0 gz)) 3.2))))
               (sc (m3-proj-s gz focal))
-              (ri (f64* r 0.78))
               (scx (f64+ cx (f64* (m3-rot-x gx gy cr sr) sc)))
               (scy (f64- cy (f64* (m3-rot-y gx gy cr sr) sc)))
               (sr2 (f64* r sc))
-              (c0 (gcore/ag-cos ang)) (s0 (gcore/ag-sin ang)))
-         (mv-let (px0 py0) (proj-pt-b (f64+ gx (f64* c0 r)) (f64+ gy (f64* s0 r)) sc cx cy cr sr)
-           (mv-let (qx0 qy0) (proj-pt-b (f64+ gx (f64* c0 ri)) (f64+ gy (f64* s0 ri)) sc cx cy cr sr)
-             (let* (((sb0 !strbuf) (gdraw/agdl-sb-4f2u! (strbuf-new 764) 264 scx scy
-                                     (f64* sr2 0.72) (f64* sr2 1.15) c-glow 0))
-                    ((sb1 !strbuf) (emit-gate-loop sb0 0 gx gy sc r ri ang cx cy cr sr c-ring c-glow blw px0 py0 qx0 qy0)))
-               (gdraw/agdl-append-chunk db 25 764 (strbuf-to-str sb1)))))))))
+              (c0 (gcore/ag-cos ang)) (s0 (gcore/ag-sin ang))
+              (u0x (f64* (m3-rot-x c0 s0 cr sr) sr2))
+              (u0y (f64- 0.0 (f64* (m3-rot-y c0 s0 cr sr) sr2)))
+              (u1x (f64* (f64+ u0x u0y) 0.7071067811865476))
+              (u1y (f64* (f64- u0y u0x) 0.7071067811865476))
+              ((sb0 !strbuf) (gdraw/agdl-sb-4f2u! (strbuf-new 764) 264 scx scy
+                               (f64* sr2 0.72) (f64* sr2 1.15) c-glow 0))
+              ((sb1 !strbuf) (emit-gate-half! sb0 scx scy u0x u0y u1x u1y c-ring c-glow blw))
+              ((sb2 !strbuf) (emit-gate-half! sb1 scx scy (f64- 0.0 u0x) (f64- 0.0 u0y)
+                               (f64- 0.0 u1x) (f64- 0.0 u1y) c-ring c-glow blw)))
+         (gdraw/agdl-append-chunk db 25 764 (strbuf-to-str sb2))))))
 
   ;; Project planar ground shadow of the starfighter onto the canyon floor (y = -1.65).
   (def m3-emit-floor-shadow ((db gdraw/AgDrawBuf)
@@ -371,20 +383,20 @@
              ((s10 !strbuf) (sf-circ! s9 pts 6 1080033280 584314589)))
         (gdraw/agdl-append-chunk db 16 460 (strbuf-to-str s10)))))
 
-  ;; Fill 8 octagonal ring line segments (224 bytes) into one fused `!strbuf` carrying pre-cleaned (bx0, by0).
-  (def- emit-ring-seg ((sb !strbuf) (k i64)
-                       (wx f64) (wy f64) (sc f64) (rad f64) (rot f64) (col i64) (bthick i64)
-                       (cx f64) (cy f64) (cr f64) (sr f64) (bx0 i64) (by0 i64)) -> !strbuf
-    (if (fx>= k 8)
-      sb
-      (let* ((a1 (f64+ rot (f64* (f64 (fx+ k 1)) 0.7853981633974483)))
-             (ux1 (f64+ wx (f64* rad (gcore/ag-cos a1))))
-             (uy1 (f64+ wy (f64* rad (gcore/ag-sin a1)))))
-        (mv-let (bx1 by1) (proj-pt-b ux1 uy1 sc cx cy cr sr)
-          (emit-ring-seg (gdraw/agdl-sb-line-b! sb 260 bx0 by0 bx1 by1 bthick col)
-                         (fx+ k 1) wx wy sc rad rot col bthick cx cy cr sr bx1 by1)))))
+  ;; Emit 4 consecutive octagonal ring line segments using exact 90-degree screen symmetry (0 trig calls, 0 TLS loop!).
+  (def- emit-ring-half! ((sb !strbuf) (scx f64) (scy f64) (u0x f64) (u0y f64) (u1x f64) (u1y f64)
+                         (col i64) (bthick i64)) -> !strbuf
+    (let* ((p0x (gdraw/agdl-f32c-bits (f64+ scx u0x))) (p0y (gdraw/agdl-f32c-bits (f64+ scy u0y)))
+           (p1x (gdraw/agdl-f32c-bits (f64+ scx u1x))) (p1y (gdraw/agdl-f32c-bits (f64+ scy u1y)))
+           (p2x (gdraw/agdl-f32c-bits (f64+ scx u0y))) (p2y (gdraw/agdl-f32c-bits (f64- scy u0x)))
+           (p3x (gdraw/agdl-f32c-bits (f64+ scx u1y))) (p3y (gdraw/agdl-f32c-bits (f64- scy u1x)))
+           (p4x (gdraw/agdl-f32c-bits (f64- scx u0x))) (p4y (gdraw/agdl-f32c-bits (f64- scy u0y)))
+           ((s1 !strbuf) (gdraw/agdl-sb-line-b! sb 260 p0x p0y p1x p1y bthick col))
+           ((s2 !strbuf) (gdraw/agdl-sb-line-b! s1 260 p1x p1y p2x p2y bthick col))
+           ((s3 !strbuf) (gdraw/agdl-sb-line-b! s2 260 p2x p2y p3x p3y bthick col)))
+      (gdraw/agdl-sb-line-b! s3 260 p3x p3y p4x p4y bthick col)))
 
-  ;; Emits a fog-blended 8-segment octagonal 3D boost-gate ring as ONE fused 224-byte AGDL chunk (8 cmds).
+  ;; Emits a fog-blended 8-segment octagonal 3D boost-gate ring as ONE fused 224-byte AGDL chunk (2 trig calls vs 18!).
   (def m3-emit-ring ((db gdraw/AgDrawBuf)
                      (wx f64) (wy f64) (wz f64) (rad f64) (rot f64) (base-col i64)
                      (cx f64) (cy f64) (focal f64) (cr f64) (sr f64)) -> gdraw/AgDrawBuf
@@ -396,11 +408,18 @@
               (col (m3-fog-rgba base-col 236003839 fog))
               (bthick (gdraw/agdl-f32c-bits (m3-clamp (f64/ 26.0 wz) 1.8 11.0)))
               (sc (m3-proj-s wz focal))
-              (ux0 (f64+ wx (f64* rad (gcore/ag-cos rot))))
-              (uy0 (f64+ wy (f64* rad (gcore/ag-sin rot)))))
-         (mv-let (bx0 by0) (proj-pt-b ux0 uy0 sc cx cy cr sr)
-           (let (((sb !strbuf) (emit-ring-seg (strbuf-new 224) 0 wx wy sc rad rot col bthick cx cy cr sr bx0 by0)))
-             (gdraw/agdl-append-chunk db 8 224 (strbuf-to-str sb))))))))
+              (scx (f64+ cx (f64* (m3-rot-x wx wy cr sr) sc)))
+              (scy (f64- cy (f64* (m3-rot-y wx wy cr sr) sc)))
+              (sr2 (f64* rad sc))
+              (c0 (gcore/ag-cos rot)) (s0 (gcore/ag-sin rot))
+              (u0x (f64* (m3-rot-x c0 s0 cr sr) sr2))
+              (u0y (f64- 0.0 (f64* (m3-rot-y c0 s0 cr sr) sr2)))
+              (u1x (f64* (f64+ u0x u0y) 0.7071067811865476))
+              (u1y (f64* (f64- u0y u0x) 0.7071067811865476))
+              ((sb1 !strbuf) (emit-ring-half! (strbuf-new 224) scx scy u0x u0y u1x u1y col bthick))
+              ((sb2 !strbuf) (emit-ring-half! sb1 scx scy (f64- 0.0 u0x) (f64- 0.0 u0y)
+                               (f64- 0.0 u1x) (f64- 0.0 u1y) col bthick)))
+         (gdraw/agdl-append-chunk db 8 224 (strbuf-to-str sb2))))))
 
   ;; Procedural 3D canyon ridge walls flanking the racing corridor as ONE fused 184-byte AGDL chunk (pre-cleaned verts!).
   (def m3-emit-terrain-slice ((db gdraw/AgDrawBuf)
