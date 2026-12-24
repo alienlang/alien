@@ -733,15 +733,6 @@
     `(seq-u8-exit ,out (fxor 5 (fxor (fxshl ,l 4) (fxshl ,m 14)))
                   (fx+ ,q 57) (fx- ,count 1) ,lp ,st1 ,dist ,cd1 ,o))
 
-  ;; Call-free 0..128B in-place literal copy avoiding 64B store-forwarding stalls on short `l <= 16` matches.
-  (defmacro copy-lit-128 (out o lp l)
-    `(cond
-       ((fx<= ,l 16) (u8-vec-copy ,out ,o ,out ,lp 16))
-       ((fx<= ,l 32) (u8-vec-copy ,out ,o ,out ,lp 32))
-       ((fx<= ,l 64) (u8-vec-copy ,out ,o ,out ,lp 64))
-       (t (let (((oa0# !u8-vec) (u8-vec-copy ,out ,o ,out ,lp 64)))
-            (u8-vec-copy oa0# (fx+ ,o 64) oa0# (fx+ ,lp 64) 64)))))
-
   ;; Zero-alloc PWF exit for `need > 57` / `leb != 0` (`err == 10`): stashes `(of#, ml#, ll#)` at `out[u-72..u-48)`.
   (def- seq-u8-exit-58 ((out !u8-vec) (of-i i64) (ml-i i64) (ll-i i64) (bit i64) (count i64) (lp i64) (a i64) (cd i64) (o i64)) -> !u8-vec
     (let ((u (u8-vec-len out)))
@@ -768,7 +759,7 @@
             (,v-var (u64-fx (u64+ ob# (u64-and ew2# (u64- ob# 1))) 4294967295)))
        ,body))
 
-  ;; Ultra-compact branchless literal-heavy PWF loop (`huff_heavy`: 0 `63488` mispredicts, 16/32/64/128B lit copy, zero wild-RLE bloat!).
+  ;; Ultra-compact branchless literal-heavy PWF loop (`huff_heavy`: 0 `63488` mispredicts, 64B lit copy, zero wild-RLE bloat!).
   (def- seq-u8-lit ((s str) (tab (&i64-vec 1280)) (fw i64) (lend i64) (ocap i64)
                     (bit i64) (rem i64) (lp i64) (sll i64) (sof i64) (sml i64)
                     (a i64) (cd i64) (o i64) (out !u8-vec)) -> !u8-vec
@@ -790,36 +781,14 @@
                      ((fx> lp1 lend) (seq-u8-exit out 3 0 0 lp 0 0 0 o))
                      ((or (fx<= dist 0) (fx> dist dst) (fx> dist (fxshr fw 30)))
                       (seq-u8-exit out 9 (fx+ onext (fx- lend lp1)) 0 0 0 0 0 0))
-                     ((or (fx> onext ocap) (fx> l 128) (fx< dist 16))
+                     ((or (fx> onext ocap) (fx> l 128) (fx< dist 16) (fx> m 32))
                       (exit-seq-5 out l m q (fx+ rem 1) lp (fxor sll1 (fxor (fxshl sof1 9) (fxshl sml1 18))) dist cd1 o))
-                     ((fx<= m 32)
-                      (let* ((s0 (fx- dst dist))
-                             ((o1 !u8-vec) (copy-lit-128 out o lp l))
+                     (t
+                      (let* ((s0 (fx- dst dist)) ((oa0 !u8-vec) (u8-vec-copy out o out lp 64))
+                             ((o1 !u8-vec) (if (fx<= l 64) oa0 (u8-vec-copy oa0 (fx+ o 64) oa0 (fx+ lp 64) 64)))
                              ((o2 !u8-vec) (u8-vec-copy o1 dst o1 s0 16))
                              ((o3 !u8-vec) (if (fx<= m 16) o2 (u8-vec-copy o2 (fx+ dst 16) o2 (fx+ s0 16) 16))))
-                        (seq-u8-lit s tab fw lend ocap q (fx- rem 1) lp1 sll1 sof1 sml1 dist cd1 onext o3)))
-                     ((and (fx>= dist 64) (fx<= m 256))
-                      (let* ((s0 (fx- dst dist)) ((o1 !u8-vec) (copy-lit-128 out o lp l))
-                             ((o2 !u8-vec) (u8-vec-copy o1 dst o1 s0 64)))
-                        (if (fx<= m 64)
-                          (seq-u8-lit s tab fw lend ocap q (fx- rem 1) lp1 sll1 sof1 sml1 dist cd1 onext o2)
-                          (let (((o3 !u8-vec) (u8-vec-copy o2 (fx+ dst 64) o2 (fx+ s0 64) 64)))
-                            (if (fx<= m 128)
-                              (seq-u8-lit s tab fw lend ocap q (fx- rem 1) lp1 sll1 sof1 sml1 dist cd1 onext o3)
-                              (let* (((o4 !u8-vec) (u8-vec-copy o3 (fx+ dst 128) o3 (fx+ s0 128) 64))
-                                     ((o5 !u8-vec) (if (fx<= m 192) o4 (u8-vec-copy o4 (fx+ dst 192) o4 (fx+ s0 192) 64))))
-                                (seq-u8-lit s tab fw lend ocap q (fx- rem 1) lp1 sll1 sof1 sml1 dist cd1 onext o5)))))))
-                     ((and (fx>= dist 32) (fx<= m 96))
-                      (let* ((s0 (fx- dst dist)) ((o1 !u8-vec) (copy-lit-128 out o lp l))
-                             ((o2 !u8-vec) (u8-vec-copy o1 dst o1 s0 32))
-                             ((o3 !u8-vec) (u8-vec-copy o2 (fx+ dst 32) o2 (fx+ s0 32) 32))
-                             ((o4 !u8-vec) (if (fx<= m 64) o3 (u8-vec-copy o3 (fx+ dst 64) o3 (fx+ s0 64) 32))))
-                        (seq-u8-lit s tab fw lend ocap q (fx- rem 1) lp1 sll1 sof1 sml1 dist cd1 onext o4)))
-                     (t
-                      (let* (((o1 !u8-vec) (copy-lit-128 out o lp l))
-                             ((o2 !u8-vec) (u8-vec-copy o1 dst o1 (fx- dst dist) 16)))
-                        (seq-u8-exit o2 (fxor 6 (fxshl (fx- m 16) 4)) (fx+ q 57) rem lp1
-                                     (fxor sll1 (fxor (fxshl sof1 9) (fxshl sml1 18))) dist cd1 (fx+ dst 16))))))))))))))
+                        (seq-u8-lit s tab fw lend ocap q (fx- rem 1) lp1 sll1 sof1 sml1 dist cd1 onext o3)))))))))))))
 
   ;; Ultra-lean PWF leaf loop for high-density short-match blocks (`count >= 8192`: `leb == 0 && meb == 0` -> `l <= 15`, `m <= 34`).
   ;; Checks `dist == 8` XOR8 first (95% of columnar int64), `dist >= 16 && m <= 16` 1x16B second (5%), keeping `nb > 48` for clean `ipa-ub` 0-BCE.
@@ -951,7 +920,7 @@
              (fx< a 1) (fx>= a 268435456) (fx< cd 0) (fx>= cd 72057594037927936) (fx> ocap (fx- u 256))
              (fx> lend (fx- u 256)) (fx< (len s) 8) (fx> bit57 (fxshl (fx- (len s) 8) 3)))
          (seq-u8-exit out 1 (fx+ bit57 57) count lp states a cd o))
-        ((or (fx> (fx- lend lp) (fxshl count 4)) (and (fx>= a 16) (fx> (fx- lend lp) (fxshl count 1))))
+        ((fx> (fx- lend lp) (fxshl count 4))
          (seq-u8-lit s tab fw lend ocap bit57 (fx- count 1) lp (fxand states 511) (fxand (fxshr states 9) 255) (fxand (fxshr states 18) 511) a cd o out))
         ((fx>= count 8192)
          (seq-u8-fast s tab fw lend ocap bit57 (fx- count 1) lp (fxand states 511) (fxand (fxshr states 9) 255) (fxand (fxshr states 18) 511) a cd o out))

@@ -568,7 +568,6 @@
                (fx> ap slim64) (fx> cp slim64) (fx> dp slim64) (fx> ep slim64))
            (quad4-exit out ap cp dp ep (fxor oa (fxshl oc 27)) (fxor od (fxshl oe 27))))
           (has-x2 (quad4-x2-cnt-lp s tab n ap cp dp ep oa oc od oe out))
-          ((fx= sh 55) (quad4-x1-d9 s tab n ap cp dp ep oa oc od oe out))
           (t (quad4-x1-cnt s tab sh n ap cp dp ep oa oc od oe out))))))
 
   ;; Safe 4-stream X1 Q16 batch multiplier for `sh = 64 - depth` (`sh<=53 -> 1191`, `sh=54 -> 1310`, else `1456`).
@@ -629,6 +628,21 @@
                 (quad4-x1-d9 s tab n1 ap1 cp1 dp1 ep1 (fx+ oa 6) (fx+ oc 6) (fx+ od 6) (fx+ oe 6) o6)
                 (quad4-exit o6 ap1 cp1 dp1 ep1 (fxor (fx+ oa 6) (fxshl (fx+ oc 6) 27)) (fxor (fx+ od 6) (fxshl (fx+ oe 6) 27))))))))))
 
+  ;; Bounds-checked 4-stream X1 depth-9 batch entry (separate from quad4-batch to keep AArch64 quad4-batch__pwf register pressure minimal).
+  (def- quad4-batch-d9 ((s str) (tab (&i32-vec 2048)) (n i64)
+                        (ap i64) (cp i64) (dp i64) (ep i64)
+                        (oa0 i64) (oc0 i64) (od0 i64) (oe0 i64) (out !u8-vec)) -> !u8-vec
+    (let* ((oa (fxand oa0 134217727)) (oc (fxand oc0 134217727))
+           (od (fxand od0 134217727)) (oe (fxand oe0 134217727))
+           (lim (fx- (u8-vec-len out) 16)) (slim (fx- (len s) 8))
+           (slim64 (fxshl slim 3)) (n16 (fxshl n 4)) (n64 (fxshl n 6)) (olim (fx- lim n16)))
+      (if (or (fx< n 1) (fx> n 1048575) (fx< lim 0) (fx< slim 0)
+              (fx> oa olim) (fx> oc olim) (fx> od olim) (fx> oe olim)
+              (fx< ap n64) (fx< cp n64) (fx< dp n64) (fx< ep n64)
+              (fx> ap slim64) (fx> cp slim64) (fx> dp slim64) (fx> ep slim64))
+        (quad4-exit out ap cp dp ep (fxor oa (fxshl oc 27)) (fxor od (fxshl oe 27)))
+        (quad4-x1-d9 s tab n ap cp dp ep oa oc od oe out))))
+
   ;; Unified outer batch driver (~4 iters per 128 KiB block) feeding single-branch quad4-batch (X2 or X1).
   (def- quad4-driver ((s str) (has-x2 bool) (tab (&i32-vec 2048)) (sh i64)
                       (left i64) (total i64) (lb i64) (ac64 i64) (de64 i64)
@@ -659,7 +673,9 @@
                (t (quad4-x1-nb md ma sh))))
            (n (b/min-size no nb)))
       (if (fx>= n 1)
-        (let* (((o0 !u8-vec) (quad4-batch s has-x2 tab sh n ap cp dp ep oa oc od oe out))
+        (let* (((o0 !u8-vec) (if d9?
+                               (quad4-batch-d9 s tab n ap cp dp ep oa oc od oe out)
+                               (quad4-batch s has-x2 tab sh n ap cp dp ep oa oc od oe out)))
                (u (u8-vec-len o0))
                (ap1 (fx- (u8-vec-u32-at o0 (fx- u 32)) 57))
                (cp1 (fx- (u8-vec-u32-at o0 (fx- u 28)) 57))
@@ -1066,7 +1082,8 @@
                         (dstart (i32-vec-ref fs1 279)))
                    (if (fx<= depth 0)
                      (stamp-hdr-wksp fs1 21 0 0 0 0 0 hs-clean)
-                     (let* ((want-x2 (and (fx>= n 4096) (or (fx= fmt 0) (and (not (fx= depth 9)) (fx< r 134217720)))))
+                     ;; For depth == 9, keep < 24 KiB single-use blocks on quad4-x1-d9 (skipping X2 table build) while >= 24 KiB blocks build X2.
+                     (let* ((want-x2 (and (fx>= n 4096) (or (fx= fmt 0) (and (or (not (fx= depth 9)) (fx>= n 24576)) (fx< r 134217720)))))
                             (nhs (fxor depth (fxor 32 (if want-x2 80 0)))))
                        (stamp-hdr-wksp fs1 0 kind fmt dstart (fx+ hs k) n nhs)))))
                 (t
@@ -1074,7 +1091,7 @@
                        (has-x2 (fx> (fxand hs-clean 16) 0)))
                    (if (fx<= depth 0)
                      (stamp-hdr-wksp fscr 21 0 0 0 0 0 hs-clean)
-                     (let* ((want-x2 (and (not has-x2) (fx>= n 2048) (or (fx= fmt 0) (and (not (fx= depth 9)) (fx< r 134217720)))))
+                     (let* ((want-x2 (and (not has-x2) (fx>= n 2048) (or (fx= fmt 0) (fx< r 134217720))))
                             (nhs (if want-x2 (fxor depth 80) hs-clean)))
                        (stamp-hdr-wksp fscr 0 kind fmt hs (fx+ hs k) n nhs))))))))))))
 
