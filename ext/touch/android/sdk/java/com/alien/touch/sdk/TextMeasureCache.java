@@ -79,6 +79,10 @@ final class TextMeasureCache {
         if (gestureOp(new long[BIND_WORDS], 6, 11, 1, 1, 0, 1, null) != 258) {
             throw new UnsatisfiedLinkError("Incompatible SDK bind plan");
         }
+        // A nested active tab must prune its subtree, not restore it or return an untagged zero.
+        if (scalarOp(6, 10, 2, 4, 0, 0) != 256) {
+            throw new UnsatisfiedLinkError("Incompatible SDK chrome walk");
+        }
     }
 
     @SuppressWarnings("restricted")

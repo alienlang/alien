@@ -60,13 +60,6 @@ final class AndroidViewChromeStyle {
         AlienViewBackend.RefreshListener refreshListener();
     }
 
-    private static NodeRecord findRecordByView(IdentityHashMap<View, NodeRecord> viewIndex, View target) {
-        if (viewIndex == null || target == null) {
-            return null;
-        }
-        return viewIndex.get(target);
-    }
-
     /**
      * Tint (mode 0: M3 color + tintList), restore (1: the record's fg, else black, and a null tint) or apply the app fg
      * (2) to one view; am_sdk_s_m3_tint_plan picks the setters from mode | b2 TextView, b3 ImageView, b4
@@ -104,72 +97,36 @@ final class AndroidViewChromeStyle {
             | (cur != null && !cur.isStateful() && cur.getDefaultColor() == fg ? 4096 : 0), 0, 0, 0, 0);
     }
 
-    private static IdentityHashMap<View, NodeRecord> indexNodesByView(AmProtocol.LongObjMap<NodeRecord> nodes) {
-        IdentityHashMap<View, NodeRecord> index = new IdentityHashMap<View, NodeRecord>();
-        if (nodes == null) {
-            return index;
+    /** Modes: 0 publish, 1 restore root, 2 restore child. Actions: 0 prune, 1 tint snapshot, 2 restore live. */
+    static int walkPlan(int mode, int role) {
+        long plan = TextMeasureCache.scalarOp(6, 10, mode, role, 0, 0);
+        if (plan != (mode == 0 ? 257 : 258) && (plan != 256 || mode == 1)) {
+            throw new UnsatisfiedLinkError("Invalid SDK chrome walk");
         }
-        int cap = nodes.capacity();
-        for (int i = 0; i < cap; i++) {
-            if (!nodes.isSlotOccupied(i)) {
-                continue;
-            }
-            NodeRecord rec = nodes.valueAt(i);
-            if (rec != null && rec.view != null) {
-                index.put(rec.view, rec);
-            }
-        }
-        return index;
+        return (int) plan - 256;
     }
 
-    static void tintM3Children(View v, int color, ColorStateList tintList,
-                               AmProtocol.LongObjMap<NodeRecord> nodes) {
-        tintM3Children(v, color, tintList, indexNodesByView(nodes), null);
+    /** Restore the app-authored fgColorArgb (or default), skipping surviving nested tinted chrome. */
+    static void clearM3ChildTints(View v, IdentityHashMap<View, NodeRecord> index) {
+        walkChrome(v, 0, null, index, null, walkPlan(1, 0));
     }
 
-    static void tintM3Children(View v, int color, ColorStateList tintList,
-                               IdentityHashMap<View, NodeRecord> viewIndex,
-                               IdentityHashMap<View, Boolean> visited) {
-        if (v == null || (visited != null && visited.put(v, Boolean.TRUE) != null)) {
+    /** Inherit the plan through plain children. Only roles encountered on restore need a new decision. */
+    static void walkChrome(View v, int color, ColorStateList tint, IdentityHashMap<View, NodeRecord> index,
+                           IdentityHashMap<View, Boolean> visited, int action) {
+        if (action == 0 || v == null || (visited != null && visited.put(v, Boolean.TRUE) != null)) {
             return;
         }
         if (v instanceof TextView || v instanceof ImageView) {
-            m3ViewColor(v, findRecordByView(viewIndex, v), color, tintList, 0);
-            return;
-        }
-        if (v instanceof ViewGroup) {
-            ViewGroup vg = (ViewGroup) v;
-            for (int i = 0, n = vg.getChildCount(); i < n; i++) {
-                tintM3Children(vg.getChildAt(i), color, tintList, viewIndex, visited);
-            }
-        }
-    }
-
-    static void clearM3ChildTints(View v, AmProtocol.LongObjMap<NodeRecord> nodes) {
-        clearM3ChildTints(v, indexNodesByView(nodes));
-    }
-
-    static void clearM3ChildTints(View v, IdentityHashMap<View, NodeRecord> viewIndex) {
-        if (v instanceof TextView || v instanceof ImageView) {
-            m3ViewColor(v, findRecordByView(viewIndex, v), 0, null, 1);
-            return;
-        }
-        if (!(v instanceof ViewGroup)) {
-            return;
-        }
-        /* Restore child TextView/ImageView overwritten by tintM3Children back to its own
-         * app-authored fgColorArgb (or default) while skipping surviving nested tinted chrome. */
-        ViewGroup vg = (ViewGroup) v;
-        for (int i = 0; i < vg.getChildCount(); i++) {
-            View c = vg.getChildAt(i);
-            NodeRecord childRec = findRecordByView(viewIndex, c);
-            if (AndroidViewTypes.isTintedChrome(childRec)) {
-                continue;
-            }
-            if (c instanceof TextView || c instanceof ImageView) {
-                m3ViewColor(c, childRec, 0, null, 1);
-            } else if (c instanceof ViewGroup) {
-                clearM3ChildTints(c, viewIndex);
+            m3ViewColor(v, index == null ? null : index.get(v), color, tint, action - 1);
+        } else if (v instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) v;
+            int limit = action == 1 ? group.getChildCount() : -1;
+            for (int i = 0; i < (limit < 0 ? group.getChildCount() : limit); i++) {
+                View child = group.getChildAt(i);
+                NodeRecord rec = action == 2 ? (index == null ? null : index.get(child)) : null;
+                int next = rec == null || rec.chromeRoleId() == 0 ? action : walkPlan(2, rec.chromeRoleId());
+                walkChrome(child, color, tint, index, visited, next);
             }
         }
     }
@@ -204,8 +161,8 @@ final class AndroidViewChromeStyle {
             themeSync.onRootTheme(out[2] != 0L);
         }
         if ((act & 4) != 0) {
-            tintM3Children(rec.view, (int) out[1],
-                out[2] != 0L ? AndroidViewTypes.M3_TINT_DARK : AndroidViewTypes.M3_TINT_LIGHT, viewIndex, visited);
+            walkChrome(rec.view, (int) out[1], out[2] != 0L ? AndroidViewTypes.M3_TINT_DARK
+                : AndroidViewTypes.M3_TINT_LIGHT, viewIndex, visited, 1);
         }
         if ((act & 8) != 0) {
             setChromeElevation(rec, (out[0] * 0.25f) * density);
