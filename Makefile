@@ -1118,7 +1118,8 @@ ML_W7_TBE_A_LEAVES_O := $(ML_RT_BUILD)/rt_w7_tbe_leaves_a.o
 ML_W7_TBE_B_LEAVES_O := $(ML_RT_BUILD)/rt_w7_tbe_leaves_b.o
 ML_W7_ANN_A_LEAVES_O := $(ML_RT_BUILD)/rt_w7_ann_leaves_a.o
 ML_W7_ANN_B_LEAVES_O := $(ML_RT_BUILD)/rt_w7_ann_leaves_b.o
-ML_W7_TBE_ANN_LEAVES_OBJS := $(ML_W7_TBE_A_LEAVES_O) $(ML_W7_TBE_B_LEAVES_O) $(ML_W7_ANN_A_LEAVES_O) $(ML_W7_ANN_B_LEAVES_O)
+ML_ANN_OPS_O := $(ML_RT_BUILD)/rt_ann_ops_leaves.o
+ML_W7_TBE_ANN_LEAVES_OBJS := $(ML_W7_TBE_A_LEAVES_O) $(ML_W7_TBE_B_LEAVES_O) $(ML_W7_ANN_A_LEAVES_O) $(ML_W7_ANN_B_LEAVES_O) $(ML_ANN_OPS_O)
 ML_W9C_CUDA_RECSYS_FAST_LEAVES_O := $(ML_RT_BUILD)/rt_cuda_recsys_fast_leaves.o
 ML_W9C_LEAVES_OBJS := $(ML_W9C_CUDA_RECSYS_FAST_LEAVES_O)
 ML_W8B_A_LEAVES_O := $(ML_RT_BUILD)/rt_w8b_cuda_core_leaves_a.o
@@ -1959,13 +1960,15 @@ $(ML_W7_RT_BATCH_LEAVES_O): $(ML_RT_DIR)/kernels/rt_daemon_leaves_batch.aln $(ML
 $(ML_W7_RT_RPC_LEAVES_O): $(ML_RT_DIR)/kernels/rt_daemon_leaves_rpc.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 
-# Freestanding Typed Alien-S Wave 7-TBE-ANN leaves (rt_tbe_ops.h, rt_ann_ops.h; 73 hidden globals, --strict-unpriv, 0 UND).
+# Freestanding Typed Alien-S Wave 7-TBE-ANN leaves (rt_tbe_ops.h, rt_ann_ops.h; hidden globals, --strict-unpriv, 0 UND).
 $(ML_W7_TBE_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_tbe_leaves_a.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 $(ML_W7_TBE_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_tbe_leaves_b.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 $(ML_W7_ANN_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_ann_leaves_a.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
+$(ML_ANN_OPS_O): $(ML_RT_DIR)/kernels/rt_ann_ops_leaves.aln $(ML_FS_LEAF_DEPS)
+	$(call ML_BUILD_FS_LEAF_CMD,auto,--allow-fp-simd)
 $(ML_W7_ANN_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_ann_leaves_b.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 
@@ -2201,6 +2204,7 @@ $(ML_W7_RT_RPC_LEAVES_O): $(if $(filter $(ML_W7_RT_RPC_LEAVES_O),$(ML_W4_LEAF_ST
 $(ML_W7_TBE_A_LEAVES_O): $(if $(filter $(ML_W7_TBE_A_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W7_TBE_B_LEAVES_O): $(if $(filter $(ML_W7_TBE_B_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W7_ANN_A_LEAVES_O): $(if $(filter $(ML_W7_ANN_A_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_ANN_OPS_O): $(if $(filter $(ML_ANN_OPS_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W7_ANN_B_LEAVES_O): $(if $(filter $(ML_W7_ANN_B_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W9C_CUDA_RECSYS_FAST_LEAVES_O): $(if $(filter $(ML_W9C_CUDA_RECSYS_FAST_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W8B_A_LEAVES_O): $(if $(filter $(ML_W8B_A_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)

@@ -1086,7 +1086,8 @@
                                      "--out" w10b-a "--alien" (find-tool "alien")
                                      "--verifier" (find-tool "alien-ir-verify")) ""))
            (_ckw (chk! (cat "build w10b-a for gate3c: " (at rw10b 1) (at rw10b 2)) (fx= (at rw10b 0) 0)))
-           (aux (list "ext/ml/build/rt_common_leaves.o" "ext/ml/build/rt_path_wire_leaves.o" w10b-a))
+           (aux (list "ext/ml/build/rt_common_leaves.o" "ext/ml/build/rt_path_wire_leaves.o"
+                      "ext/ml/build/rt_ann_ops_leaves.o" w10b-a))
            (r3c (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-g" "-ffp-contract=off" "-Wall" "-Wextra"
                                            "-Wno-unused-function" "-Werror" "-Iext/ml"
                                            "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"

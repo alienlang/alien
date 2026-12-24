@@ -1,0 +1,241 @@
+#!/usr/bin/env alien-run
+;;; Direct Pure-Alien C-ABI tests for ANN scoring, indexing, training and snapshot validation.
+
+(import sh :as sh)
+(import str :as s)
+(import w2_leaf_audit :as wa)
+(import testkit :as tk)
+
+;; Round after every arithmetic operation. Traverse the L16 tree from the root,
+;; splitting even and odd indices until each leaf is a strided scalar sum.
+(def- distance-driver () -> str
+  (string-join
+    (list
+      "(extern-c alloc \"calloc\" ((n u64) (size u64)) -> c-ptr)"
+      "(extern-c release \"free\" ((p c-ptr)) -> void)"
+      "(extern-c seq-raw \"ann_seq_raw\" ((a c-ptr) (d i64) (b c-ptr) (db i64) (m i64)) -> f32)"
+      "(extern-c seq-pair \"ann_seq_pair\" ((q c-ptr) (a c-ptr) (b c-ptr) (d i64) (m i64) (o c-ptr)) -> i64)"
+      "(extern-c l16 \"ann_l16_score\" ((a c-ptr) (d i64) (b c-ptr) (db i64) (m i64)) -> f32)"
+      "(extern-c append-t16 \"ann_append_t16\" ((s c-ptr) (sn i64) (o c-ptr) (on i64) (p i64) (n i64) (d i64)) -> i64)"
+      "(def- check ((msg str) (ok bool)) -> bool (if ok t (error (cat \"ANN: \" msg))))"
+      "(def- round32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))"
+      "(def- sum-stride ((a int) (b int) (d i64) (m i64) (i i64) (step i64) (acc f64)) -> f64 !ffi"
+      "  (if (fx>= i d) acc"
+      "    (let* ((x (ffi-read-f32 a (fx* i 4))) (y (ffi-read-f32 b (fx* i 4)))"
+      "           (prod (if (fx= m 0) (let ((v (round32 (f64- x y)))) (f64* v v)) (f64* x y))))"
+      "      (sum-stride a b d m (fx+ i step) step (round32 (f64+ acc (round32 prod)))))))"
+      "(def- tree ((a int) (b int) (d i64) (m i64) (i i64) (step i64)) -> f64 !ffi"
+      "  (if (fx= step 16) (sum-stride a b d m i 16 0.0)"
+      "    (round32 (f64+ (tree a b d m i (fx* step 2)) (tree a b d m (fx+ i step) (fx* step 2))))))"
+      "(def- compare-bits ((label str) (got f64) (want f64)) -> bool"
+      "  (check (cat label \" got bits=\" (str (f64->f32-bits got)) \" want=\" (str (f64->f32-bits want)))"
+      "         (fx= (f64->f32-bits got) (f64->f32-bits want))))"
+      "(def- diff ((a int) (b int) (d i64) (m i64)) -> bool !ffi"
+      "  (let ((tag (cat \" d=\" (str d) \" metric=\" (str m))) (raw (tree a b d m 0 1)))"
+      "    (let ((o (alloc 2 4)))"
+      "      (check \"pair allocation\" (> o 0)) (check \"pair rc\" (= (seq-pair a b a d m o) 0))"
+      "      (compare-bits (cat \"pair first\" tag) (ffi-read-f32 o 0) (seq-raw a d b d m))"
+      "      (compare-bits (cat \"pair second\" tag) (ffi-read-f32 o 4) (seq-raw a d a d m)) (release o))"
+      "    (compare-bits (cat \"SEQ\" tag) (seq-raw a d b d m) (sum-stride a b d m 0 1 0.0))"
+      "    (compare-bits (cat \"L16\" tag) (l16 a d b d m) (if (fx= m 0) raw (f64* -1.0 raw)))))"
+      "(def- fill! ((a int) (b int) (i i64)) -> bool !ffi"
+      "  (if (fx>= i 65537) t"
+      "    (progn"
+      "      (ffi-write-f32 a (fx* 4 i) (f64/ (f64 (fx- (fxmod (fx* i 7919) 10007) 5003)) 37.0))"
+      "      (ffi-write-f32 b (fx* 4 i) (f64/ (f64 (fx- (fxmod (fx* i 3571) 8191) 4095)) 113.0))"
+      "      (fill! a b (fx+ i 1)))))"
+      "(def- sweep ((a int) (b int) (d i64)) -> bool !ffi"
+      "  (diff a b d 0) (diff a b d 1)"
+      "  (cond ((fx< d 65) (sweep a b (fx+ d 1))) ((fx= d 65) (sweep a b 65535))"
+      "        ((fx= d 65535) (sweep a b 65536)) (t t)))"
+      "(def- invalid ((a int) (d i64) (b int) (db i64)) -> bool !ffi"
+      "  (let ((inf (f32-bits->f64 2139095040)) (tag (cat \" invalid lengths \" (str d) \"/\" (str db))))"
+      "    (compare-bits (cat \"SEQ L2\" tag) (seq-raw a d b db 0) inf)"
+      "    (compare-bits (cat \"SEQ IP\" tag) (seq-raw a d b db 1) inf)"
+      "    (compare-bits (cat \"L16 L2\" tag) (l16 a d b db 0) inf)"
+      "    (compare-bits (cat \"L16 IP\" tag) (l16 a d b db 1) inf)))"
+      "(def- distances! ((a int) (b int)) -> bool !ffi"
+      "  (diff a b 1 1)"
+      "  (fill! a b 0) (sweep a b 1)"
+      "  (invalid a 0 b 0) (invalid a -1 b -1) (invalid a 65537 b 65537)"
+      "  (invalid a 16 b 15) (invalid a 15 b 16) (invalid 0 1 b 1) (invalid a 1 0 1)"
+      "  (ffi-write-i32 a 64 2143289345)"
+      "  (let ((x (seq-raw a 17 b 17 0)) (y (seq-raw a 17 b 17 1)) (inf (f32-bits->f64 2139095040)))"
+      "    (check \"raw NaN\" (and (not (f64= x x)) (not (f64= y y))))"
+      "    (compare-bits \"L16 NaN tail\" (l16 a 17 b 17 0) inf)"
+      "    (compare-bits \"L16 NaN vector\" (l16 a 32 b 32 1) inf)"
+      "    (ffi-write-f32 a 0 inf) (ffi-write-f32 b 0 1.0)"
+      "    (compare-bits \"raw infinite dot\" (seq-raw a 1 b 1 1) inf)"
+      "    (compare-bits \"infinite IP score\" (l16 a 1 b 1 1) (f64* -1.0 inf))))")
+    "\n"))
+
+;; Exercise the remaining C signatures directly, including rejected post-copy
+;; metadata. No serialized offsets from a mutable mapping reach these calls.
+(def- metadata-driver () -> str
+  (string-join
+    (list
+      "(extern-c levels \"ann_levels\" ((p c-ptr) (sz i64) (n i64) (m i64) (e i64) (top i64) (off i64) (bytes i64) (lim i64)) -> i64)"
+      "(extern-c links \"ann_links\" ((p c-ptr) (sz i64) (lk c-ptr) (len i64) (n i64) (rows i64) (m i64) (upper i64)) -> i64)"
+      "(extern-c sizes \"ann_list_sizes\" ((p c-ptr) (sz i64) (o c-ptr) (len i64) (nl i64) (n i64) (blocks i64) (pq i64)) -> i64)"
+      "(extern-c capacity \"ann_visited_capacity\" ((cap i64) (n i64)) -> i64)"
+      "(def- metadata! ((a int) (b int) (o int)) -> bool !ffi"
+      "  (check \"growth\" (and (= (capacity 0 0) 0) (= (capacity 0 1025) 2048) (= (capacity 1 -1) -1)))"
+      "  (ffi-write-i32 a 0 1) (ffi-write-i32 a 4 0)"
+      "  (check \"levels\" (= (levels a 8 2 2 0 1 64 12 76) 0))"
+      "  (check \"wrong entry\" (= (levels a 8 2 2 1 1 64 12 76) 15))"
+      "  (check \"short links\" (= (levels a 8 2 2 0 1 64 12 75) 16))"
+      "  (ffi-write-i32 b 0 1) (ffi-write-i32 b 4 1)"
+      "  (check \"upper target too low\" (= (links a 8 b 12 2 1 2 1) 20))"
+      "  (ffi-write-i32 b 4 0) (check \"upper ok\" (= (links a 8 b 12 2 1 2 1) 0))"
+      "  (ffi-write-i32 b 0 -1) (check \"negative count\" (= (links a 8 b 24 2 2 2 0) 17))"
+      "  (ffi-write-i32 a 0 -1) (check \"negative level\" (= (levels a 8 2 2 0 1 64 12 76) 14))"
+      "  (ffi-write-i32 b 0 1) (check \"negative target level\" (= (links a 8 b 12 2 1 2 1) 20))"
+      "  (ffi-write-i64 a 0 17) (ffi-write-i64 a 8 1)"
+      "  (check \"sizes\" (and (= (sizes a 16 o 96 2 18 3 0) 0) (= (ffi-read-i64 o 0) 17) (= (ffi-read-i64 o 48) 1)))"
+      "  (check \"sum\" (= (sizes a 16 o 96 2 19 3 0) 48))"
+      "  (check \"bad blocks\" (= (sizes a 16 o 96 2 18 2 1) 41))"
+      "  (check \"oversize\" (= (sizes a 16 o 96 2 17 3 0) 37)))")
+    "\n"))
+
+;; Partial T16 and ADC blocks, ordered splits and non-finite residuals.
+(def- block-driver () -> str
+  (string-join
+    (list
+      "(extern-c t16 \"ann_t16_raw\" ((q c-ptr) (x c-ptr) (d i64) (nb i64) (live i64) (m i64) (out c-ptr)) -> i64)"
+      "(extern-c adc \"ann_adc16\" ((codes c-ptr) (lut c-ptr) (m i64) (lim i64) (init f32) (out c-ptr)) -> i64)"
+      "(extern-c residual \"ann_residual\" ((x c-ptr) (c c-ptr) (ids c-ptr) (o c-ptr) (n i64) (d i64) (k i64)) -> i64)"
+      "(extern-c split-cent \"ann_split\" ((c c-ptr) (pairs c-ptr) (ns i64) (d i64) (k i64)) -> i64)"
+      "(extern-c get-round \"fegetround\" () -> i32)"
+      "(extern-c set-round \"fesetround\" ((mode i32)) -> i32)"
+      "(extern-c downward \"ann_fe_downward\" () -> i32)"
+      "(def- signed-zero! ((a int) (b int) (ids int) (o int)) -> bool !ffi"
+      "  (fill-bytes a 0 16) (fill-bytes b 0 16) (ffi-write-i32 b 0 -2147483648)"
+      "  (let* ((saved (get-round)) (set (set-round (downward))) (rc (residual a b ids o 1 4 1))"
+      "         (restore (set-round saved)))"
+      "    (check \"FE_DOWNWARD signed zero\" (and (= set 0) (= restore 0) (= rc 0) (= (ffi-read-i32 o 0) 0)))))"
+      "(def- blocks! ((a int) (b int) (o int)) -> bool !ffi"
+      "  (fill-bytes a 0 2048) (fill-bytes b 0 2048)"
+      "  (ffi-write-f32 a 0 3.0) (ffi-write-f32 b 80 5.0) (ffi-write-i32 b 84 2143289345)"
+      "  (check \"T16 IP\" (= (t16 a b 1 2 21 1 o) 0))"
+      "  (compare-bits \"last\" (ffi-read-f32 o 80) 15.0) (compare-bits \"dead\" (ffi-read-f32 o 84) 0.0)"
+      "  (check \"T16 L2\" (= (t16 a b 1 2 21 0 o) 0))"
+      "  (compare-bits \"first\" (ffi-read-f32 o 0) 9.0) (compare-bits \"last\" (ffi-read-f32 o 80) 4.0)"
+      "  (fill-bytes a 0 32) (ffi-write-f32 b 0 10.0) (ffi-write-f32 b 1024 -3.0)"
+      "  (check \"ADC\" (= (adc a b 2 5 2.0 o) 0))"
+      "  (compare-bits \"adc group\" (ffi-read-f32 o 0) 9.0) (compare-bits \"adc tail\" (ffi-read-f32 o 16) 9.0)"
+      "  (compare-bits \"adc pad\" (ffi-read-f32 o 20) 2.0)"
+      "  (ffi-write-i64 o 0 1) (ffi-write-i64 o 8 0) (ffi-write-f32 b 0 1024.0) (ffi-write-f32 b 4 1024.0)"
+      "  (check \"split\" (= (split-cent b o 1 2 2) 0))"
+      "  (compare-bits \"even\" (ffi-read-f32 b 8) 1025.0) (compare-bits \"odd\" (ffi-read-f32 b 12) 1023.0)"
+      "  (let ((ids (alloc 1 4)))"
+      "    (check \"alloc ids\" (> ids 0)) (check \"residual\" (= (residual a b ids o 1 5 1) 0))"
+      "    (compare-bits \"residual\" (ffi-read-f32 o 8) -1025.0)"
+      "    (ffi-write-i32 a 0 2143289345) (check \"sticky NaN\" (= (residual a b ids o 1 8 1) -1))"
+      "    (ffi-write-i32 a 0 2139095039) (ffi-write-i32 b 0 -8388609)"
+      "    (check \"overflow\" (= (residual a b ids o 1 5 1) -1)) (signed-zero! a b ids o) (release ids) t))")
+    "\n"))
+
+;; Decode each physical T16 word back to its logical row and column. Compare
+;; untouched lanes and guard words too, including on every rejected append.
+(def- append-driver () -> str
+  (string-join
+    (list
+      "(extern-c fill-bytes \"memset\" ((p c-ptr) (value i32) (n u64)) -> c-ptr)"
+      "(def- pattern ((i i64)) -> i64 (fx+ 2139095041 i))"
+      "(def- seed! ((src int) (i i64) (n i64)) -> bool !ffi"
+      "  (if (fx>= i n) t (progn (ffi-write-i32 src (fx* i 4) (pattern i)) (seed! src (fx+ i 1) n))))"
+      "(def- verify ((dst int) (p i64) (n i64) (d i64) (i i64) (end i64)) -> bool !ffi"
+      "  (if (fx>= i end) t"
+      "    (let* ((col (fxshr i 4)) (row (fx+ (fx* 16 (fx/ col d)) (fxand i 15)))"
+      "           (live (and (fx>= row p) (fx< row (fx+ p n))))"
+      "           (want (if live (pattern (fx+ (fx* (fx- row p) d) (fxmod col d))) 1515870810)))"
+      "      (if (fx= (ffi-read-i32 dst (fx* 4 i)) want) (verify dst p n d (fx+ i 1) end)"
+      "        (error (cat \"T16 mismatch at word \" (str i) \" p/n/d=\" (str p) \"/\" (str n) \"/\" (str d)))))))"
+      "(def- success! ((src int) (dst int) (p i64) (n i64) (d i64) (cap i64)) -> bool !ffi"
+      "  (let ((words (fx* cap d)) (size (fx* n d)))"
+      "    (seed! src 0 size) (fill-bytes dst 90 (fx* 4 (fx+ words 1)))"
+      "    (check \"append rc\" (fx= (append-t16 src (fx* size 4) dst (fx* words 4) p n d) 0))"
+      "    (verify dst p n d 0 (fx+ words 1))))"
+      "(def- reject! ((src int) (sn i64) (dst int) (dn i64) (p i64) (n i64) (d i64)) -> bool !ffi"
+      "  (check (cat \"reject \" (str (list sn dn p n d))) (fx= (append-t16 src sn dst dn p n d) -1))"
+      "  (if (= dst 0) t (verify dst 0 0 1 0 (if (fx> dn 384) (fx+ 1 (fx/ dn 4)) 97))))"
+      "(def- appends! ((s int) (o int)) -> bool !ffi"
+      "  (success! s o 0 1 1 16) (success! s o 0 16 7 16) (success! s o 15 2 3 32)"
+      "  (success! s o 16 1 33 48) (success! s o 7 41 17 48) (success! s o 15 1 65536 16)"
+      "  (fill-bytes o 90 4194372)"
+      "  (reject! s 23 o 384 15 2 3) (reject! s 24 o 192 15 2 3)"
+      "  (reject! s 24 o 383 0 2 3) (reject! s 24 o 204 0 2 3)"
+      "  (reject! s -1 o 384 0 1 3) (reject! s 24 o -1 0 1 3)"
+      "  (reject! s 24 o 384 -1 1 3) (reject! s 24 o 384 0 0 3) (reject! s 24 o 384 0 -1 3)"
+      "  (reject! s 24 o 384 0 1 0) (reject! s 24 o 384 0 1 -1)"
+      "  (reject! s 262148 o 4194368 0 1 65537)"
+      "  (reject! s 24 o 384 4294967296 1 3) (reject! s 24 o 384 0 4294967297 3)"
+      "  (reject! 0 24 o 384 0 1 3) (reject! s 24 0 384 0 1 3))"
+      "(def main () -> i64 (!io !ffi)"
+      "  (let ((a (alloc 65537 4)) (b (alloc 65537 4)) (dst (alloc 1048593 4)))"
+      "    (check \"allocation\" (and (> a 0) (> b 0) (> dst 0)))"
+      "    (distances! a b) (appends! a dst) (metadata! a b dst) (blocks! a b dst)"
+      "    (release dst) (release b) (release a) (print \"ANN_DIRECT_CABI_OK\") 0))")
+    "\n"))
+
+;; Require the actual linked entry points to be hidden, not just a successful builder exit.
+(def- hidden-symbol? ((lines (list str)) (name str) (darwin bool)) -> bool
+  (if (null lines)
+    nil
+    (let ((line (s/trim (car lines))))
+      (if (s/ends-with line (cat (if darwin " _" " ") name))
+        (s/contains line (if darwin "private external" "HIDDEN"))
+        (hidden-symbol? (cdr lines) name darwin)))))
+
+;; Check native STV_HIDDEN or Mach-O private extern without requiring a runtime build.
+(def- audit-hidden! ((obj str)) -> bool (!io !fs-ro !exec)
+  (let ((darwin (wa/darwin-p)))
+    (if (and (not darwin) (null (sh/which "readelf")))
+      (progn (print "[SKIP] ANN ELF visibility: readelf not found") t)
+      (let* ((r (sh/exec-cmd (if darwin (list "nm" "-m" obj) (list "readelf" "-sW" obj)) ""))
+             (lines (s/split-lines (at r 1))))
+        (wa/chk! (cat "hidden ANN symbols: " (at r 1) (at r 2))
+                 (and (fx= (at r 0) 0)
+                      (hidden-symbol? lines "ann_seq_raw" darwin)
+                      (hidden-symbol? lines "ann_seq_pair" darwin)
+                      (hidden-symbol? lines "ann_l16_score" darwin)
+                      (hidden-symbol? lines "ann_adc16" darwin)
+                      (hidden-symbol? lines "ann_t16_raw" darwin)
+                      (hidden-symbol? lines "ann_split" darwin)
+                      (hidden-symbol? lines "ann_residual" darwin)
+                      (hidden-symbol? lines "ann_visited_capacity" darwin)
+                      (hidden-symbol? lines "ann_levels" darwin)
+                      (hidden-symbol? lines "ann_links" darwin)
+                      (hidden-symbol? lines "ann_list_sizes" darwin)
+                      (hidden-symbol? lines "ann_append_t16" darwin)))))))
+
+;; Compile the real auto-discovered module in isolation, never the daemon or a cached archive.
+(def- run-ann! ((tmp str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((obj (sh/path-join tmp "rt_ann_ops_leaves.o"))
+         ;; The FE_DOWNWARD macro value is platform-specific, not part of the Alien ABI.
+         (fenv (sh/path-join tmp "fenv.o"))
+         (macro (sh/exec-cmd (list cc "-x" "c" "-c" "-" "-o" fenv)
+                             "#include <fenv.h>\nint ann_fe_downward(void) { return FE_DOWNWARD; }\n"))
+         (_env (wa/chk! (cat "compile fenv macro: " (at macro 2)) (fx= (at macro 0) 0)))
+         (build (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                   "--src" "ext/ml/kernels/rt_ann_ops_leaves.aln" "--quoted-def" "auto"
+                                   "--visibility" "hidden" "--allow-fp-simd" "--out" obj
+                                   "--alien" "build/alien" "--verifier" "build/alien-ir-verify") "")))
+    (wa/chk! (cat "build ANN leaf: " (at build 1) (at build 2)) (fx= (at build 0) 0))
+    (let ((nu (sh/exec-cmd (list "nm" "-u" obj) "")))
+      (wa/chk! (cat "nm -u: " (at nu 1) (at nu 2)) (and (fx= (at nu 0) 0) (equal (s/trim (at nu 1)) ""))))
+    (audit-hidden! obj)
+    (if (or (sh/file-p "ext/ml/build/libalien_ml_rt.so") (sh/file-p "ext/ml/build/libalien_ml_rt.dylib"))
+      (wa/chk! "expected 12 hidden ANN definitions" (fx= (wa/audit-so-leaks! "ANN" (list obj)) 12)))
+    (wa/run-direct-cabi! cc tmp "ann_driver" (cat (distance-driver) "\n" (append-driver) "\n" (metadata-driver) "\n" (block-driver) "\n") (list obj fenv) "ANN_DIRECT_CABI_OK")
+    0))
+
+;; Only publish the runner marker after the linked program succeeds and scratch is cleaned up.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+    (cond
+      ((null cc) (tk/skip-suite! "m18_rt_ann_ops_fs_test" "C linker not found"))
+      ((null (sh/which "nm")) (tk/skip-suite! "m18_rt_ann_ops_fs_test" "nm not found"))
+      (t (sh/with-temp-dir "ann-test" (lambda (tmp) (run-ann! tmp (str cc))))
+         (print "M18_RT_ANN_OPS_FS_OK")))
+    0))
