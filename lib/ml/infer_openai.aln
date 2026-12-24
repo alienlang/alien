@@ -75,17 +75,9 @@
   ;; Internal UTF-8, validation, and JSON extraction helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Returns t iff v is an exact integer inside the 61-bit fixnum range; JSON BigInts are rejected
-  ;; here so fx comparisons downstream can never trap on an attacker-supplied huge integer.
-  (def- exact-int-p ((v any)) -> bool
-    (and (numberp v) (not (f64p v))
-         (>= v -1152921504606846976) (<= v 1152921504606846975)))
-
   ;; Returns t iff v is absent or JSON null.
   (def- json-absent-or-null-p ((obj (map str any)) (key str)) -> bool
-    (or (not (has obj key))
-        (let ((v (get obj key)))
-          (or (null v) (j/json-null-p v)))))
+    (let ((v (get obj key))) (or (null v) (j/json-null-p v))))
 
   ;; Leaves missing and null fields at their default; validates a present value in the caller's binding.
   (defmacro parse-optional-field (obj key fallback value validate)
@@ -99,18 +91,18 @@
       (cons 'ok v)
       (cons 'err (cat "parameter '" key "' must be a finite number"))))
 
-  ;; Extracts an optional finite f64 field from obj, rejecting wrong types or non-finite values.
+  ;; Extracts an optional finite f64 field; fixnum checks reject JSON BigInts, so fx work cannot trap.
   (def- parse-opt-f64 ((obj (map str any)) (key str) (default-val f64)) -> (pair sym any)
     (parse-optional-field obj key default-val v
       (cond
         ((f64p v) (finite-field-result key v))
-        ((exact-int-p v) (finite-field-result key (f64 v)))
+        ((fixnump v) (finite-field-result key (f64 v)))
         (t (cons 'err (cat "parameter '" key "' must be a number"))))))
 
   ;; Extracts an optional integer representable by the engine's fixnum fields.
   (def- parse-opt-int ((obj (map str any)) (key str) (default-val i64)) -> (pair sym any)
     (parse-optional-field obj key default-val v
-      (if (exact-int-p v)
+      (if (fixnump v)
         (cons 'ok v)
         (cons 'err (cat "parameter '" key "' must be a supported integer")))))
 
@@ -134,7 +126,7 @@
     (cond
       ((and (not (json-absent-or-null-p obj "n"))
             (let ((nv (get obj "n")))
-              (or (not (exact-int-p nv)) (not (= nv 1)))))
+              (or (not (fixnump nv)) (not (= nv 1)))))
        (cons 'err "unsupported parameter: n must be 1"))
       ((and (not (json-absent-or-null-p obj "logprobs"))
             (not (j/sjfalse-p (get obj "logprobs"))))
@@ -149,7 +141,7 @@
        (cons 'err "unsupported parameter: tool_choice"))
       ((and (not (json-absent-or-null-p obj "best_of"))
             (let ((bv (get obj "best_of")))
-              (or (not (exact-int-p bv)) (not (= bv 1)))))
+              (or (not (fixnump bv)) (not (= bv 1)))))
        (cons 'err "unsupported parameter: best_of must be 1"))
       (t (cons 'ok t))))
 
@@ -367,6 +359,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Formats chat turns using Llama-3 header delimiters.
+  ;; @opt-hot
   (def- format-llama3-loop ((msgs (list ChatMessage)) (acc (list str))) -> str
     (if (null msgs)
       (bytes-concat (reverse (cons "<|start_header_id|>assistant<|end_header_id|>\n\n" acc)))
@@ -376,6 +369,7 @@
         (format-llama3-loop (cdr msgs) (cons piece acc)))))
 
   ;; Formats chat turns using ChatML im_start/im_end delimiters.
+  ;; @opt-hot
   (def- format-chatml-loop ((msgs (list ChatMessage)) (acc (list str))) -> str
     (if (null msgs)
       (bytes-concat (reverse (cons "<|im_start|>assistant\n" acc)))
@@ -396,10 +390,8 @@
 
   ;; Returns the maximum byte length across a list of stop strings.
   (def- max-str-len-loop ((xs (list str)) (best i64)) -> i64
-    (if (null xs)
-      best
-      (let ((n (len (car xs))))
-        (max-str-len-loop (cdr xs) (if (fx> n best) n best)))))
+    (if (null xs) best
+      (let ((n (len (car xs)))) (max-str-len-loop (cdr xs) (if (fx> n best) n best)))))
 
   ;; Finds the earliest byte offset in buf where any stop string matches, returning (idx . stop) or nil.
   (def- find-earliest-stop-loop ((buf str) (stops (list str))
@@ -413,16 +405,12 @@
           (find-earliest-stop-loop buf (cdr stops) best-idx best-stop)))))
 
   ;; Returns t iff byte b is a UTF-8 continuation byte (0x80..0xBF).
-  (def- utf8-cont-p ((b i64)) -> bool
-    (and (fx>= b 128) (fx<= b 191)))
+  (defmacro utf8-cont-p (b) `(fx= (fxand ,b 192) 128))
 
   ;; Returns the expected total UTF-8 byte width for lead byte b, or 0 if invalid.
   (def- utf8-lead-width ((b i64)) -> i64
     (cond
-      ((fx< b 128) 1)
-      ((and (fx>= b 194) (fx<= b 223)) 2)
-      ((and (fx>= b 224) (fx<= b 239)) 3)
-      ((and (fx>= b 240) (fx<= b 244)) 4)
+      ((fx< b 128) 1) ((fx< b 194) 0) ((fx< b 224) 2) ((fx< b 240) 3) ((fx<= b 244) 4)
       (t 0)))
 
   ;; Steps cut backwards while s[cut] is a UTF-8 continuation byte so cut lands on a codepoint boundary.
@@ -447,9 +435,9 @@
               cut))))))
 
   ;; Advances past valid UTF-8 starting at pos, returning the first invalid byte index or n.
+  ;; @opt-hot
   (def- utf8-valid-end ((s str) (pos i64) (n i64)) -> i64
-    (if (fx>= pos n)
-      n
+    (if (fx>= pos n) n
       (let* ((b0 (byte s pos))
              (w (utf8-lead-width b0)))
         (cond
@@ -494,7 +482,7 @@
       (if (fx>= j n)
         s
         (let ((fffd (bytes-concat (list (bytes-byte 239) (bytes-byte 191) (bytes-byte 189)))))
-          (utf8-sanitize-loop s 0 n fffd nil)))))
+          (utf8-sanitize-loop s (fx+ j 1) n fffd (if (fx> j 0) (list fffd (sub s 0 j)) (list fffd)))))))
 
   ;; Initializes an empty UTF-8-aware stop-string trailing byte buffer for stop-strings.
   (def stop-buffer-init ((stop-strings (list str))) -> StopBufferState
@@ -528,18 +516,11 @@
 
   ;; Flushes any remaining buffered text on stream completion, replacing orphaned incomplete UTF-8 bytes.
   (def stop-buffer-flush ((st StopBufferState)) -> (pair StopBufferState str)
-    (if (or (stopbufferstate-stopped st) (fx= (len (stopbufferstate-pending st)) 0))
-      (cons (make-stopbufferstate "" (stopbufferstate-max-stop-bytes st)
-                                  (stopbufferstate-stop-strings st)
-                                  (stopbufferstate-stopped st)
-                                  (stopbufferstate-matched-stop st))
-            "")
-      (let ((out (utf8-sanitize (stopbufferstate-pending st))))
-        (cons (make-stopbufferstate "" (stopbufferstate-max-stop-bytes st)
-                                    (stopbufferstate-stop-strings st)
-                                    (stopbufferstate-stopped st)
-                                    (stopbufferstate-matched-stop st))
-              out))))
+    (cons (make-stopbufferstate "" (stopbufferstate-max-stop-bytes st) (stopbufferstate-stop-strings st)
+                                (stopbufferstate-stopped st) (stopbufferstate-matched-stop st))
+          (if (or (stopbufferstate-stopped st) (fx= (len (stopbufferstate-pending st)) 0))
+            ""
+            (utf8-sanitize (stopbufferstate-pending st)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Adapter path sanitizer and /v1/adapters request parser
@@ -563,12 +544,13 @@
           nil
           (check-relpath-segs-loop (cdr segs))))))
 
-  ;; Strips trailing '/' characters from dir while preserving root "/".
-  (def- rstrip-slashes ((dir str)) -> str
-    (let ((n (len dir)))
-      (if (and (fx> n 1) (fx= (byte dir (fx- n 1)) 47))
-        (rstrip-slashes (sub dir 0 (fx- n 1)))
-        dir)))
+  ;; Counts dir without trailing slashes, slicing once instead of once per slash.
+  (def- rstrip-slashes ((dir str) (n i64)) -> str
+    (cond
+      ((and (fx> n 1) (fx= (byte dir (fx- n 1)) 47))
+       (rstrip-slashes dir (fx- n 1)))
+      ((fx= n (len dir)) dir)
+      (t (sub dir 0 n))))
 
   ;; Validates rel-path against traversal/escapes and joins it under base-dir.
   ;; Rejects leading '/', backslashes, NUL/control bytes, empty segments, '.', and '..'.
@@ -586,7 +568,7 @@
       ((not (check-relpath-segs-loop (strx/split-str rel-path "/")))
        (cons 'err "adapter path traversal rejected"))
       (t
-       (let ((clean-base (rstrip-slashes base-dir)))
+       (let ((clean-base (rstrip-slashes base-dir (len base-dir))))
          (cons 'ok (if (equal clean-base "/")
                      (cat "/" rel-path)
                      (cat clean-base "/" rel-path)))))))
@@ -632,7 +614,7 @@
                 (rpath (parse-opt-str obj "path" ""))
                 (rrank (parse-opt-int obj "rank" 4))
                 (ralpha (parse-opt-f64 obj "alpha" 8.0))
-                (def-sufs (list ".self_attn.q_proj.weight" ".self_attn.v_proj.weight"))
+                (def-sufs '(".self_attn.q_proj.weight" ".self_attn.v_proj.weight"))
                 (rsufs (if (json-absent-or-null-p obj "target_suffixes")
                          (cons 'ok def-sufs)
                          (let ((sv (get obj "target_suffixes")))
@@ -663,10 +645,7 @@
 
   ;; Converts an internal finish-reason symbol into its OpenAI string ("stop" or "length").
   (def finish-reason-to-str ((fr sym)) -> str
-    (cond
-      ((eq fr 'length) "length")
-      ((eq fr 'stop) "stop")
-      (t "stop")))
+    (if (eq fr 'length) "length" "stop"))
 
   ;; Formats a structured OpenAI JSON error response body.
   (def format-error-json ((msg str) (err-type str) (code str)) -> str

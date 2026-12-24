@@ -1,0 +1,415 @@
+;;; CPU-only ordering, validation and optimizer checks for batch 14. No device or daemon.
+(import sh :as sh)
+(import sjson :as j)
+(import result :as res)
+(import ml.model_detect :as md)
+(import ml.infer_openai :as oa)
+(import ml.tbe :as tbe)
+(import ml.lora :as lo)
+(import ml.recsys_cfg :as rc)
+(import ml.trainer_core :as tc)
+(import ml.pytree_uniq :as pu)
+(import ml.cuda_fuse_bwd :as cfb)
+(import ml.tensor :as ten)
+(import ml.graph :as gr)
+
+;; Identify the failed invariant even in a multi-mode package run.
+(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "M60: " label))))
+
+;; Errors must keep their exact public message, not merely fail.
+(def- fails ((label str) (f (fn () any !try)) (msg str)) -> bool !try
+  (let ((r (xa-try f))) (check label (and (not (eq (at r 0) 'ok)) (equal (at r 1) msg)))))
+
+;; Match standalone targets exactly, so removed annotations and inactive loops both fail.
+(def- targets () -> (list (list str))
+  '(("model_detect" "count-ext" "shard-bytes" "weight-cands")
+    ("infer_openai" "format-chatml-loop" "format-llama3-loop" "utf8-valid-end")
+    ("tbe" "dequant-row-int4-loop" "dequant-row-int8-loop" "quant-row-int4-loop" "quant-row-int8-loop")
+    ("lora" "from-peft-loop" "lora-dot-loop" "to-peft-loop")
+    ("recsys_cfg" "flatten-sub-loop" "unflatten-loop")
+    ("trainer_core" "shard-assign-loop" "validate-str-map-loop")
+    ("pytree_uniq" "flatten-worklist" "strip-paths" "unflatten-worklist")
+    ("cuda_fuse_bwd" "collapse" "insert-asc" "prod-n")))
+
+;; Build one check-only job per source file, not per transitive import.
+(def- jobs ((specs (list (list str)))) -> (list any)
+  (if (null specs) nil
+    (let* ((m (car (car specs))) (path (cat "lib/ml/" m ".aln"))
+           (args (list "./build/alien" "--lib-dir" "lib" "--file" path "-O2" "--check-only"
+                       "--opt-notes" "--json" "--fail-on-opt-fallback")))
+      (cons (vec m args nil nil 300) (jobs (cdr specs))))))
+
+;; Require the sorted target names and status records to agree one for one.
+(def- active ((m str) (xs (list str)) (names any) (states any) (i i64)) -> bool
+  (if (null xs) (and (fx= i (len names)) (fx= i (len states)))
+    (let ((name (cat "ml." m "/" (car xs))))
+      (and (fx< i (len names)) (fx< i (len states)) (equal name (at names i))
+           (equal name (get (at states i) "function")) (equal "active" (get (at states i) "status"))
+           (active m (cdr xs) names states (fx+ i 1))))))
+
+;; A timeout, a compiler error and bad JSON need different, readable diagnostics.
+(def- job-error ((m str) (r any)) -> str
+  (cond ((fx= (at r 1) 124) (cat m ": optimizer check timed out after 300s"))
+        ((not (fx= (at r 1) 0)) (cat m ": optimizer check exited " (str (at r 1)) ": " (at r 3) (at r 2)))
+        (t (cat m ": optimizer check returned malformed JSON: " (at r 2)))))
+
+;; Fail closed on compiler errors, missing jobs, malformed JSON or fallback.
+(def- verify ((specs (list (list str))) (rs (list any))) -> bool
+  (if (null specs) (check "extra result" (null rs))
+    (let* ((spec (car specs)) (m (car spec)) (_ (check m (pairp rs))) (r (car rs))
+           (_ (check (job-error m r) (and (equal m (at r 0)) (fx= (at r 1) 0))))
+           (doc (j/decode (at r 2))) (_ (check (job-error m r) (eq (car doc) 'ok)))
+           (notes (get (cdr doc) "opt_notes")))
+      (check m (and (fx= (get notes "target_bailout_count") 0)
+                    (active m (cdr spec) (get notes "targets") (get notes "target_status") 0)))
+      (verify (cdr specs) (cdr rs)))))
+
+;; Shards of equal size in caller order.
+(def- sh ((xs (list str))) -> (list (pair str i64))
+  (if (null xs) nil (cons (cons (car xs) 100) (sh (cdr xs)))))
+
+;; A dotted tail that the typed boundary must reject exactly as before.
+(def- imp ((a any) (b any)) -> any (cons a b))
+
+;; Tensors and maps as plain data, because identity fields are not the contract here.
+(def- tv ((t any)) -> any
+  (list (ten/tensor-dtype t) (ten/tensor-shape t)
+        (if (ten/tensor-is-rt-p t) (ten/tensor-rt-handle t) (ten/tensor-to-list t))))
+
+;; Sorted map entries, converting tensor values.
+(def- mv ((m any) (ks (list any))) -> any
+  (if (null ks) nil
+    (cons (cons (car ks) (let ((v (get m (car ks)))) (if (ten/tensor-p v) (tv v) v))) (mv m (cdr ks)))))
+
+;; Map as data.
+(def- mp ((m any)) -> any (mv m (map-keys m)))
+
+;; One downcase still finds adapters, canonical files and every shard error in order.
+(def- detect () -> bool !try
+  (check "shards"
+    (equal (list (md/md-select-shards nil "bf16")
+                 (md/md-select-shards (sh '("MODEL.SAFETENSORS" "z.safetensors" "Adapter_Model.safetensors")) "bf16")
+                 (md/md-select-shards (sh '("a.safetensors" "a.safetensors" "b.safetensors")) "bf16")
+                 (md/md-select-shards (sh '("a.safetensors" "b.safetensors" "b.safetensors")) "bf16")
+                 (md/md-select-shards (sh '("m-2-of-3.safetensors" "m-1-of-3.safetensors" "m-3-of-3.safetensors")) "bf16")
+                 (md/md-select-shards (sh '("m-1-of-3.safetensors" "m-3-of-3.safetensors")) "bf16")
+                 (md/md-select-shards (sh '("m-0-of-2.safetensors")) "bf16")
+                 (md/md-select-shards (sh '("a.gguf" "b.safetensors")) "gguf"))
+           '((nil . "zero weight shards (.safetensors)")
+             (t ("MODEL.SAFETENSORS" . 100))
+             (nil . "duplicate weight shard name 'a.safetensors'")
+             (nil . "duplicate weight shard name 'b.safetensors'")
+             (t ("m-2-of-3.safetensors" . 100) ("m-1-of-3.safetensors" . 100) ("m-3-of-3.safetensors" . 100))
+             (nil . "incomplete -of-N shard set (need indices 1..3)")
+             (nil . "malformed -of-N shard name 'm-0-of-2.safetensors'")
+             (t ("a.gguf" . 100)))))
+  (check "formats"
+    (equal (list (md/md-quant-format (map) nil (sh '("a.gguf")))
+                 (md/md-quant-format (map) nil (sh '("a.gguf" "b.SAFETENSORS")))
+                 (md/md-quant-format (map "text_config" (map "dtype" "float32")) nil nil)
+                 (md/md-quant-format (map "dtype" 3) nil nil)
+                 (md/md-quant-format (map "quantization_config" 3) nil (sh '("a.gguf"))))
+           '((t . "gguf") (t . "bf16") (t . "fp32") (nil . "unsupported dtype '3'")
+             (nil . "quantization_config must be a JSON object"))))
+  (check "bytes"
+    (equal (list (md/md-weight-bytes (list (cons "a" 5) (cons "b" 7)) "bf16" 100)
+                 (md/md-weight-bytes (list (cons "a" 0)) "bf16" 100)
+                 (md/md-weight-bytes (list (cons "a" 0)) "gguf" 100)
+                 (md/md-weight-bytes (list (cons "a" 0) (cons "b" 1)) "bf16" 100)
+                 (md/md-weight-bytes (list (cons "a" 72057594037927936)) "bf16" 0)
+                 (md/md-weight-bytes nil "awq-int4" 3200))
+           '(12 200 -1 -1 72057594037927936 1700)))
+  (let ((r (md/md-detect "{\"model_type\":\"llama\"}" (list (cons "model.safetensors" 4661000000)) 16)))
+    (check "detect" (and (res/ok-p r) (equal (md/md-summary (res/ok-val r))
+                                              "llama bf16 shards=1 weights=4.34GiB tp=1 engine=llama3-serve"))))
+  (check "adapter excluded"
+    (equal (list (md/md-select-shards (sh '("adapter_model.safetensors" "model-1-of-2.safetensors" "model-2-of-2.safetensors")) "bf16")
+                 (md/md-select-shards (sh '("x-adapter_model.safetensors" "z.safetensors")) "bf16"))
+           '((t ("model-1-of-2.safetensors" . 100) ("model-2-of-2.safetensors" . 100)) (t ("z.safetensors" . 100)))))
+  (fails "shards dotted" (lambda () (md/md-select-shards (imp (cons "a.safetensors" 1) 7) "bf16"))
+         "Runtime type error\n"))
+
+;; Templates, UTF-8 repair and request errors keep their exact bytes and messages.
+(def- serving () -> bool !try
+  (check "llama3"
+    (equal (oa/format-chat-template 'llama3
+             (list (oa/make-chatmessage "system" "S") (oa/make-chatmessage "user" "hi")))
+           "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nS<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nhi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"))
+  (check "chatml"
+    (equal (list (oa/format-chat-template 'chatml nil)
+                 (oa/format-chat-template 'chatml (list (oa/make-chatmessage "user" "a"))))
+           '("<|im_start|>assistant\n" "<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n")))
+  (check "utf8"
+    (equal (list (oa/utf8-sanitize "")
+                 (len (oa/utf8-sanitize (bytes-concat (list "ab" (bytes-byte 255) "cd" (bytes-byte 195) "e"))))
+                 (oa/utf8-sanitize (bytes-concat (list "x" (bytes-byte 226) (bytes-byte 130) (bytes-byte 172) "y")))
+                 (len (oa/utf8-sanitize (bytes-concat (list (bytes-byte 224) (bytes-byte 128) (bytes-byte 128)))))
+                 (len (oa/utf8-sanitize (bytes-concat (list (bytes-byte 240) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128))))))
+           (list "" 11 (bytes-concat (list "x" (bytes-byte 226) (bytes-byte 130) (bytes-byte 172) "y")) 9 4)))
+  (check "utf8 boundaries"
+    (equal (list (len (oa/utf8-sanitize (bytes-concat (list (bytes-byte 192) (bytes-byte 128)))))
+                 (len (oa/utf8-sanitize (bytes-concat (list (bytes-byte 193) (bytes-byte 191)))))
+                 (len (oa/utf8-sanitize (bytes-concat (list (bytes-byte 223) (bytes-byte 191)))))
+                 (len (oa/utf8-sanitize (bytes-concat (list (bytes-byte 245) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128)))))
+                 (len (oa/utf8-sanitize (bytes-concat (list (bytes-byte 255) (bytes-byte 128)))))
+                 (len (oa/utf8-sanitize (bytes-concat (list (bytes-byte 226) (bytes-byte 65) (bytes-byte 172)))))
+                 (len (oa/utf8-sanitize (bytes-concat (list (bytes-byte 255) "abc"))))
+                 (len (oa/utf8-sanitize (bytes-concat (list (bytes-byte 195) (bytes-byte 195))))))
+           '(6 6 2 12 6 7 6 6)))
+  (check "paths"
+    (equal (list (oa/sanitize-adapter-relpath "/base////" "a/b") (oa/sanitize-adapter-relpath "////" "a")
+                 (oa/sanitize-adapter-relpath "/b" "../x") (oa/finish-reason-to-str 'length)
+                 (oa/finish-reason-to-str 'x) (oa/sanitize-adapter-relpath "base" "a/b"))
+           '((ok . "/base/a/b") (ok . "/a") (err . "adapter path traversal rejected") "length" "stop" (ok . "base/a/b"))))
+  (check "requests"
+    (equal (list (oa/parse-chat-request "{\"messages\":[]}" "m" nil)
+                 (oa/parse-chat-request "[]" "m" nil)
+                 (oa/parse-completions-request "{\"prompt\":\"hi\",\"max_tokens\":1152921504606846976}" "m" nil)
+                 (cdr (oa/parse-chat-request "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":null}" "m" '(1))))
+           (list '(err . "parameter 'messages' must be non-empty")
+                 '(err . "request body must be a JSON object")
+                 '(err . "parameter 'max_tokens' must be a supported integer")
+                 (cdr (oa/parse-chat-request "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" "m" '(1))))))
+  (check "default suffixes"
+    (equal (oa/adapterregreq-target-suffixes (cdr (oa/parse-adapter-register-request "{\"adapter_id\":\"a1\",\"path\":\"p\"}")))
+           '(".self_attn.q_proj.weight" ".self_attn.v_proj.weight")))
+  (let* ((st (oa/stop-buffer-init '("END"))) (p (oa/stop-buffer-push st "hello")))
+    (check "stop" (equal (list (cdr p) (cdr (oa/stop-buffer-flush (car p))) (cdr (oa/stop-buffer-flush st))
+                               (oa/format-completions-sse-chunk "i" 1 "m" "hi" "stop"))
+                         '("hel" "lo" ""
+                           "data: {\"choices\":[{\"finish_reason\":\"stop\",\"index\":0,\"text\":\"hi\"}],\"created\":1,\"id\":\"i\",\"model\":\"m\",\"object\":\"text_completion\"}\n\n"))))
+  (fails "template dotted"
+         (lambda () (oa/format-chat-template 'llama3 (imp (oa/make-chatmessage "user" "x") 7)))
+         "Runtime type error\n"))
+
+;; Rows consed onto the reversed output must land in exactly the old flat order.
+(def- quant () -> bool !try
+  (check "int8"
+    (equal (list (tbe/tbe-quantize-int8-ref nil 0 3)
+                 (tbe/tbe-quantize-int8-ref '(0.0 1.0 2.0 10.0 10.0 10.0 -1.0 0.0 3.0) 3 3)
+                 (tbe/tbe-dequantize-int8-ref '(0 128 255 7 7 7) '(0.5 -1.0 2.0 10.0) 2 3))
+           '((nil) ((0 128 255 0 0 0 0 64 255) 0.007843137718737125 0.0 0.0 10.0 0.01568627543747425 -1.0)
+             (-1.0 63.0 126.5 24.0 24.0 24.0))))
+  (check "int4"
+    (equal (list (tbe/tbe-quantize-int4-ref '(0.0 1.0 2.0 10.0 10.0 10.0 -1.0 0.0 3.0 4.0) 2 5)
+                 (tbe/tbe-dequantize-int4-ref '(16 50 3 255 0 9) '(0.5 -1.0 2.0 10.0) 2 5)
+                 (tbe/tbe-dequantize-int4-ref '(9) '(1.0 0.0) 1 1))
+           '(((32 243 15 15 81 7) 0.6666666865348816 0.0 0.7333333492279053 -1.0)
+             (-1.0 -0.5 0.0 0.5 0.5 40.0 40.0 10.0 10.0 28.0) (9.0))))
+  (let ((r (tbe/tbe-pack-csr-batch '(((1 2) () (3)) ((4) (5 6) ())))))
+    (check "csr" (equal (list (tv (car r)) (tv (cdr r))) '((i64 (6) (1 2 3 4 5 6)) (i64 (7) (0 2 2 3 4 6 6))))))
+  (check "coverage"
+    (equal (list (tbe/verify-shard-plan (list (tbe/make-tbetablespec "a" 10 4 1.0)) 2
+                   (list (tbe/make-shardplacement "a" 'row-wise 1 5 5 0 4)
+                         (tbe/make-shardplacement "a" 'row-wise 0 0 5 0 4)))
+                 (tbe/verify-shard-plan (list (tbe/make-tbetablespec "a" 10 4 1.0)) 2
+                   (list (tbe/make-shardplacement "a" 'column-wise 1 0 10 0 4)
+                         (tbe/make-shardplacement "a" 'row-wise 0 0 5 0 4)))
+                 (tbe/plan-embedding-shards (list (tbe/make-tbetablespec "a" 100 8 1.0)
+                                                  (tbe/make-tbetablespec "b" 10 4 1.0)) 2 100000))
+           (list t nil (list (tbe/make-shardplacement "a" 'table-wise 0 0 100 0 8)
+                             (tbe/make-shardplacement "b" 'table-wise 1 0 10 0 4)))))
+  (fails "quant extent" (lambda () (tbe/tbe-quantize-int8-ref '(1.0) 2 1))
+         "tbe-quantize-int8-ref: weights length must equal rows * d")
+  (fails "dequant code" (lambda () (tbe/tbe-dequantize-int8-ref '(256) '(1.0 0.0) 1 1))
+         "tbe-dequantize-int8-ref: q-bytes must be codes in [0, 255]")
+  (fails "quant dotted" (lambda () (tbe/tbe-dequantize-int4-ref (imp 1 7) '(1.0 0.0) 1 1))
+         "Runtime type error\n"))
+
+;; Affine maps must not change PEFT keys, merged values or param-tree round trips.
+(def- adapters () -> bool !try
+  (let* ((t1 (ten/tensor-from-f32-list '(2 2) '(1.0 2.0 3.0 4.0)))
+         (t2 (ten/tensor-from-f32-list '(2 2) '(5.0 6.0 7.0 8.0)))
+         (t3 (ten/tensor-from-f32-list '(1 3) '(9.0 10.0 11.0)))
+         (peft (map "x.lora_A.weight" t2 "x.lora_B.weight" t1 "y.lora_A.weight" t3 "y.lora_B.weight" t2 "other" t3)))
+    (check "peft"
+      (equal (list (mp (lo/lora-adapters-from-peft peft)) (mp (lo/lora-adapters-from-peft (map))))
+             '((("x.weight.lora_A" f32 (2 2) (1.0 2.0 3.0 4.0)) ("x.weight.lora_B" f32 (2 2) (5.0 6.0 7.0 8.0))
+                ("y.weight.lora_A" f32 (2 2) (5.0 6.0 7.0 8.0)) ("y.weight.lora_B" f32 (1 3) (9.0 10.0 11.0))) nil)))
+    (check "peft round trip"
+      (equal (mp (lo/lora-adapters-to-peft (lo/lora-adapters-from-peft peft)))
+             '(("x.lora_A.weight" f32 (2 2) (5.0 6.0 7.0 8.0)) ("x.lora_B.weight" f32 (2 2) (1.0 2.0 3.0 4.0))
+               ("y.lora_A.weight" f32 (1 3) (9.0 10.0 11.0)) ("y.lora_B.weight" f32 (2 2) (5.0 6.0 7.0 8.0)))))
+    (let* ((base (map "w.weight" (ten/tensor-from-f32-list '(2 3) '(1.0 2.0 3.0 4.0 5.0 6.0)) "z" t3))
+           (ad (map "w.weight.lora_A" (ten/tensor-from-f32-list '(2 2) '(1.0 0.0 0.0 2.0))
+                    "w.weight.lora_B" (ten/tensor-from-f32-list '(2 3) '(1.0 2.0 3.0 4.0 5.0 6.0))))
+           (cfg (lo/make-loraconfig 2 4.0 '(".weight"))))
+      (check "merge" (equal (mp (lo/lora-merge-into-base base ad cfg))
+                            '(("w.weight" f32 (2 3) (3.0 6.0 9.0 20.0 25.0 30.0))
+                              ("z" f32 (1 3) (9.0 10.0 11.0)))))
+      (fails "merge missing" (lambda () (lo/lora-merge-into-base base (map "w.weight.lora_A" t1) cfg))
+             "lora: missing A or B adapter for w.weight"))
+    (let ((flat (map "sparse.a" t1 "sparse.b" t2 "dense.c" t3)))
+      (check "param tree"
+        (equal (list (let ((u (rc/unflatten-param-tree flat))) (list (map-keys (get u "sparse")) (map-keys (get u "dense"))))
+                     (mp (rc/flatten-param-tree (rc/unflatten-param-tree flat))) (mp (rc/flatten-param-tree (map))))
+               '((("a" "b") ("c"))
+                 (("dense.c" f32 (1 3) (9.0 10.0 11.0)) ("sparse.a" f32 (2 2) (1.0 2.0 3.0 4.0))
+                  ("sparse.b" f32 (2 2) (5.0 6.0 7.0 8.0))) nil)))
+      (fails "param prefix" (lambda () (rc/unflatten-param-tree (map "sparser.a" t1)))
+             "unflatten-param-tree: unexpected key prefix: sparser.a")
+      (fails "param empty key" (lambda () (rc/unflatten-param-tree (map "dense." t1)))
+             "unflatten-param-tree: unexpected key prefix: dense."))
+    (let ((c (rc/csr-bag-from-lengths '(2 0 1) '(4 5 6) '(1.0 2.0 3.0))))
+      (check "csr bag" (equal (list (rc/csrbag-batch-size c) (tv (rc/csrbag-offsets c)) (tv (rc/csrbag-weights c)))
+                              '(3 (i64 (4) (0 2 2 3)) (f32 (3) (1.0 2.0 3.0))))))
+    (fails "csr overflow" (lambda () (rc/csr-bag-from-lengths '(1152921504606846975 1) nil nil))
+           "jagged-bag-from-lengths: invalid or overflowing bag length")
+    (fails "csr dotted" (lambda () (rc/csr-bag-from-offsets (imp 0 7) nil nil)) "Runtime type error\n")
+    (fails "peft missing" (lambda () (lo/lora-adapters-from-peft (map "x.lora_B.weight" t1)))
+           "lora: PEFT adapter x.lora_B.weight has no matching lora_A")
+    (fails "from-peft missing B" (lambda () (lo/lora-adapters-from-peft (map "x.lora_A.weight" t1)))
+           "lora: PEFT adapter x.lora_A.weight has no matching x.lora_B.weight")
+    (fails "to-peft missing B" (lambda () (lo/lora-adapters-to-peft (map "x.weight.lora_A" t1)))
+           "lora: missing A or B adapter for x.weight")
+    (fails "to-peft missing A" (lambda () (lo/lora-adapters-to-peft (map "x.weight.lora_B" t1)))
+           "lora: missing A or B adapter for x.weight")))
+
+;; Shard keys of each bucket.
+(def- shard-keys ((xs (list any))) -> any (if (null xs) nil (cons (map-keys (car xs)) (shard-keys (cdr xs)))))
+
+;; Paths of flattened leaves.
+(def- paths ((xs (list any))) -> any (if (null xs) nil (cons (car (car xs)) (paths (cdr xs)))))
+
+;; Tensor leaves as data.
+(def- tvs ((xs (list any))) -> any (if (null xs) nil (cons (tv (car xs)) (tvs (cdr xs)))))
+
+;; Manifest validation returns its own map, and buckets keep round-robin order.
+(def- training () -> bool !try
+  (let* ((tn (ten/tensor-from-f32-list '(2) '(1.0 2.0)))
+         (ps (map "a" tn "b" tn "c" tn "d" tn "e" tn "f" tn "g" tn))
+         (manifest (tc/make-ckptmanifest 7 2 1 40 0.001 2.0 1.5 '("a" "b") '("o")
+                                         (map "a" "aa" "b" "bb") 7 3 1 1))
+         (json (tc/ckpt-manifest-to-json manifest)))
+    (check "shards round robin"
+      (equal (list (shard-keys (tc/shard-param-map ps 3)) (shard-keys (tc/shard-param-map ps 0))
+                   (shard-keys (tc/shard-param-map (map) 4)) (length (tc/shard-param-map ps 20)))
+             '((("a" "d" "g") ("b" "e") ("c" "f")) (("a" "b" "c" "d" "e" "f" "g")) (nil nil nil nil) 20)))
+    (check "manifest" (equal (tc/ckpt-manifest-to-json (cdr (tc/ckpt-manifest-from-json json))) json))
+    (check "manifest errors"
+      (equal (list (tc/ckpt-manifest-from-json "{\"format_version\":2}")
+                   (tc/ckpt-manifest-from-json "{\"format_version\":1,\"step\":5,\"epoch\":1,\"shard_idx\":0,\"row_cursor\":2,\"lr\":0.5,\"loss_scale\":1,\"best_eval_loss\":2,\"shard_files\":[],\"sha256_map\":{\"a\":3}}")
+                   (tc/ckptmanifest-opt-step (cdr (tc/ckpt-manifest-from-json "{\"format_version\":1,\"step\":5,\"epoch\":1,\"shard_idx\":0,\"row_cursor\":2,\"lr\":0.5,\"loss_scale\":1,\"best_eval_loss\":null,\"shard_files\":[\"a\"],\"sha256_map\":{\"a\":\"x\"}}"))))
+             '((err . "ckpt-manifest-from-json: unsupported or missing format_version")
+               (err . "trainer_core: sha256_map must map string filenames to string digests") 5)))
+    (let ((cfg (tc/lr-cfg-one-cycle 1.0 100 0.3 25.0 10000.0)))
+      (check "schedules"
+        (equal (list (tc/lr-schedule-at cfg 0) (tc/lr-schedule-at cfg 29) (tc/lr-schedule-at cfg 60)
+                     (tc/lr-schedule-at cfg 100) (tc/lr-schedule-at (tc/lr-cfg-constant 0.5) 9))
+               '(0.07200000000000001 1.0 0.0399383528399951 4.0e-6 0.5)))
+      (check "one cycle tiny" (equal (tc/lr-schedule-at (tc/lr-cfg-one-cycle 1.0 3 0.9 25.0 10.0) 1) 0.04)))
+    (let* ((s0 (tc/early-stop-init 2 0.1)) (a (tc/early-stop-update s0 1.0))
+           (b (tc/early-stop-update (car a) 1.0)) (c (tc/early-stop-update (car b) 0.95)))
+      (check "early stop" (equal (list (cdr a) (cdr b) (cdr c) (tc/earlystopstate-best-loss (car c))
+                                       (cdr (tc/early-stop-update s0 (/ 0.0 0.0))))
+                                 (list nil nil t 1.0 nil)))
+      (check "early stop NaN first" (null (tc/earlystopstate-has-best (car (tc/early-stop-update s0 (/ 0.0 0.0)))))))
+    (check "manifest negative"
+      (equal (list (tc/ckpt-manifest-from-json "{\"format_version\":1,\"step\":-1,\"epoch\":1,\"shard_idx\":0,\"row_cursor\":2,\"lr\":0.5,\"loss_scale\":1,\"best_eval_loss\":2,\"shard_files\":[],\"sha256_map\":{}}")
+                   (tc/ckpt-manifest-from-json "{\"format_version\":1.0}")
+                   (tc/lr-schedule-at (tc/lr-cfg-one-cycle 1.0 100 0.001 25.0 10000.0) 0)
+                   (tc/lr-schedule-at (tc/lr-cfg-one-cycle 1.0 100 0.001 25.0 10000.0) 50))
+             '((err . "ckpt-manifest-from-json: integer progress fields must be 61-bit non-negative integers")
+               (err . "ckpt-manifest-from-json: unsupported or missing format_version") 1.0 0.020002000000000002)))
+    (let* ((s0 (tc/early-stop-init 0 0.1)) (a (tc/early-stop-update s0 1.0)) (b (tc/early-stop-update (car a) 2.0))
+           (c (tc/early-stop-update (car a) (/ 0.0 0.0))))
+      (check "early stop zero patience"
+        (equal (list (cdr a) (cdr b) (tc/earlystopstate-bad-epochs (car b)) (cdr c)
+                     (tc/earlystopstate-bad-epochs (car c)) (tc/earlystopstate-best-loss (car c)))
+               (list nil nil 1 nil 1 1.0))))
+    (let ((m (tc/make-trainstepmetric 3 1.5 2.0 0.001 2.0 t 12.0 100.0)))
+      (check "metric" (equal (cdr (tc/train-metric-from-json (tc/train-metric-to-json m))) m)))))
+
+;; Flattening, donation and fusion classification keep order and error codes.
+(def- trees () -> bool !try
+  (let* ((t1 (ten/tensor-from-f32-list '(2) '(1.0 2.0)))
+         (t2 (ten/tensor-from-f32-list '(1) '(3.0)))
+         (t3 (ten/tensor-from-rt-handle 9 'f32 '(3)))
+         (tree (map "b" (list t2 7 (cons t3 "x")) "a" (vec t1 nil)))
+         (f (pu/pytree-flatten tree)))
+    (check "flatten"
+      (and (fx= (pu/pytreedef-leaf-count (cdr (pu/pytree-flatten (imp t1 t2)))) 2)
+           (equal (list (tvs (car f)) (pu/pytreedef-leaf-count (cdr f)) (paths (car (pu/pytree-flatten-with-paths tree)))
+                   (tvs (car (pu/pytree-flatten (imp t1 t2)))) (tvs (car (pu/pytree-flatten nil))))
+             '(((f32 (2) (1.0 2.0)) (f32 (1) (3.0)) (f32 (3) 9)) 3 ("m3:S:a/v0" "m3:S:b/l0" "m3:S:b/l2/p0")
+               ((f32 (2) (1.0 2.0)) (f32 (1) (3.0))) nil))))
+    (check "unflatten"
+      (equal (list (paths (car (pu/pytree-flatten-with-paths (cdr (pu/pytree-unflatten (cdr f) (car f))))))
+                   (pu/pytree-unflatten (pu/make-pytreedef 'map '("a" "b") (list (pu/make-pytreedef 'const 1 nil 0)) 0) nil)
+                   (pu/pytree-unflatten (pu/make-pytreedef 'map (imp "a" 7) nil 0) nil)
+                   (pu/pytree-treedef-eq-p (cdr f) (cdr (pu/pytree-flatten tree))))
+             '(("m3:S:a/v0" "m3:S:b/l0" "m3:S:b/l2/p0")
+               (err . "pytree-unflatten: map key/child count mismatch")
+               (err . "pytree-unflatten: map keys must be a list") t)))
+    (let ((r (pu/plan-pytree-donation (map "a" t1 "b" t3) (list t2))))
+      (check "donation"
+        (and (eq (car r) 'ok)
+             (equal (list (pu/donationplan-donate-paths (cdr r)) (pu/donationplan-donate-handles (cdr r))
+                          (car (pu/plan-check-use-tree (pu/plan-consume-donated (cdr r)) (list t1)))
+                          (car (cdr (pu/plan-pytree-donation (list t1 t1) nil))))
+                    '(("m3:S:a" "m3:S:b") (9) err err_double_donate)))))))
+
+;; Duplicate live leaves keep the first path and still reject a donated alias.
+(def- duplicate-live () -> bool
+  (let* ((t1 (ten/tensor-from-f32-list '(2) '(1.0 2.0))) (t2 (ten/tensor-from-f32-list '(1) '(3.0)))
+         (r (pu/plan-pytree-donation (list t2) (list t1 t1))))
+    (check "duplicate live"
+      (and (eq (car r) 'ok) (equal (pu/donationplan-donate-paths (cdr r)) '("l0"))
+           (fx= (length (map-keys (pu/donationplan-live-keys (cdr r)))) 1)
+           (equal (pu/plan-pytree-donation (list t1) (list t1 t1))
+                  (cons 'err (cons 'ERR_ALIAS_LIVE_INPUT
+                                   (cat "ERR_ALIAS_LIVE_INPUT: donated leaf at 'l0' aliases live input at 'l0' ("
+                                        (pu/tensor-identity-key t1) ")"))))))))
+
+;; n copies of input index 0, for a concat wider than the kernel part limit.
+(def- zeros ((n i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) acc (zeros (fx- n 1) (cons 0 acc))))
+
+;; Graph node with only the fields fusion reads.
+(def- nd ((i i64) (kind sym) (op sym) (shape (list i64)) (ins (list i64)) (a any)) -> gr/MlNode
+  (gr/make-mlnode i i 0 kind op 'f32 shape nil 0 ins a nil))
+
+;; Insertion, axis products and read-through modes must match the old list walks.
+(def- fusion () -> bool !try
+  (check "insert"
+    (equal (list (cfb/insert-asc 5 nil nil) (cfb/insert-asc 1 '(2 4 6) nil) (cfb/insert-asc 4 '(2 4 6) nil)
+                 (cfb/insert-asc 9 '(2 4 6) nil) (cfb/insert-asc 5 '(6 7) '(4 2))
+                 (cfb/sort-idxs '(5 1 4 1 9 0) nil) (cfb/insert-asc 1 (imp 2 7) nil)
+                 (cfb/insert-asc 3 '(4) (imp 2 7)) (cfb/insert-asc 9 '(4) (imp 2 7))
+                 (cfb/insert-asc 1 '(4) (imp 2 (imp 0 7))))
+           '((5) (1 2 4 6) (2 4 4 6) (2 4 6 9) (2 4 5 6 7) (0 1 1 4 5 9) (1 2 . 7) (2 3 4) (2 4 9) (0 2 1 4))))
+  (let* ((src (nd 0 'input 'input '(2 3 4) nil nil))
+         (a (nd 0 'input 'input '(2 3 4) nil nil)) (b (nd 1 'input 'input '(2 3 4) nil nil))
+         (n (nd 2 'op 'concat '(2 6 4) '(0 1) '(1))) (nm (vec a b n)))
+    (check "axis"
+      (equal (list (cfb/slice-store-info (nd 1 'op 'slice '(2 2 4) '(7) '(1 1 3)) src)
+                   (cfb/slice-store-info (nd 1 'op 'slice '(2 3 4) '(7) '(-1 0 3)) src)
+                   (cfb/slice-store-info (nd 1 'op 'slice '(2 3 4) '(7) '(3 0 1)) src)
+                   (cfb/concat-store-info n nm) (cfb/ext-input-class (map "cuda" t) nm 2 '(2 6 4)))
+             '((7 2 3 4 1 3) (7 6 4 1 0 3) nil (concat 2 3 4 6)
+               (2 (concat 2 2 6 4 ((buf 0 0 3) (buf 1 3 3))))))))
+  (let* ((a (nd 0 'input 'input '(2 3) nil nil)) (n (nd 1 'op 'transpose '(3 2) '(0) '(0 1))))
+    (check "view" (equal (cfb/ext-input-class (map "cuda" t) (vec a n) 1 '(3 2)) '(0 (view 1 0 (3 2) (1 3))))))
+  (check "exprs"
+    (equal (list (cfb/ext-op-expr 'eq '(x y) 'f32 'bool) (cfb/ext-op-expr 'ne '(x y) 'f32 'bool)
+                 (cfb/ext-op-expr 'lt '(x y) 'f32 'bool) (cfb/ext-op-expr 'le '(x y) 'f32 'bool)
+                 (cfb/ext-op-expr 'gt '(x y) 'f32 'bool) (cfb/ext-op-expr 'ge '(x y) 'f32 'bool)
+                 (cfb/ext-op-expr 'cast '(x) 'bool 'f32) (cfb/ext-op-expr 'cast '(x) 'f32 'bool)
+                 (cfb/topk-dims 'f32 '(2 3 4) 2) (cfb/kernel-out-alloc-line t "FILL f32 128 0"))
+           '((= x y) (!= x y) (< x y) (<= x y) (> x y) (>= x y) (if x 1.0 0.0) (!= x 0.0) (ok 6 . 4) "ALLOC f32 128")))
+  (let* ((a (nd 0 'input 'input '(1) nil nil)) (n (nd 1 'op 'concat '(64) (zeros 64 nil) '(0))))
+    (check "concat part limit" (null (cfb/ext-input-class (map "cuda" t) (vec a n) 1 '(64)))))
+  (fails "insert dotted" (lambda () (cfb/insert-asc 9 (imp 2 7) nil)) "Runtime type error\n"))
+
+;; Run all CPU checks and the standalone optimization gate.
+(def main () -> i64 (!io !fs-ro !exec !actors !try)
+  (detect)
+  (serving)
+  (quant)
+  (adapters)
+  (training)
+  (trees)
+  (duplicate-live)
+  (fusion)
+  (verify (targets) (sh/run-parallel 2 (jobs (targets))))
+  (print "M60_CPU_OPT_HOT_BATCH14_OK")
+  0)
