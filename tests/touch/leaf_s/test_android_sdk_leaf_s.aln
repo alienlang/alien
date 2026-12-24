@@ -60,18 +60,15 @@
         "am_sdk_s_sat_sub" "am_sdk_s_scroll_host_op" "am_sdk_s_list_window_op" "am_sdk_s_asset_op"
         "am_sdk_s_alpha_plan" "am_sdk_s_text_rev_op" "am_sdk_s_surface_op" "am_sdk_s_gesture_classify"
         "am_sdk_s_gesture_op" "am_sdk_s_image_commit_op" "am_sdk_s_m3_tint_plan" "am_sdk_s_prop_int_raw"
-        "am_sdk_s_text_prop_plan" "am_sdk_s_bind_op" "am_sdk_s_chrome_walk"))
+        "am_sdk_s_text_prop_plan" "am_sdk_s_bind_op" "am_sdk_s_chrome_walk" "am_sdk_s_anim_frame"))
 
-;; Map `nm` to its index in `names`, or -1 if unexpected.
-(def- leaf-bit ((nm str) (names (list str)) (idx i64)) -> i64
-  (cond
-    ((null names) -1)
-    ((equal nm (car names)) idx)
-    (t (leaf-bit nm (cdr names) (fx+ idx 1)))))
+;; Leaf name -> audit bit index, built once per object so the symbol walk is O(L), not O(L^2).
+(def- leaf-bits ((names (list str)) (idx i64) (m any)) -> any
+  (if (null names) m (leaf-bits (cdr names) (fx+ idx 1) (map-put m (car names) idx))))
 
 ;; Mark `nm` in the `seen` mask; return -1 on an unexpected or duplicate leaf symbol.
-(def- mark-leaf-sym ((nm str) (seen i64)) -> i64
-  (let ((b (leaf-bit nm (expected-sdk-leaf-names) 0)))
+(def- mark-leaf-sym ((nm str) (bits any) (seen i64)) -> i64
+  (let ((b (map-get-or bits nm -1)))
     (if (fx< b 0)
       -1
       (let ((bit (fxshl 1 b)))
@@ -79,7 +76,7 @@
 
 ;; Walk ELF64 SHT_SYMTAB entries: reject SHN_UNDEF and require STB_GLOBAL+STV_HIDDEN leaves.
 (def- scan-elf-syms ((bs str) (symoff i64) (entsz i64) (nsyms i64)
-                     (stroff i64) (strend i64) (i i64) (seen i64)) -> i64
+                     (stroff i64) (strend i64) (i i64) (seen i64) (bits any)) -> i64
   (if (fx>= i nsyms)
     seen
     (let* ((e (fx+ symoff (fx* i entsz)))
@@ -92,21 +89,21 @@
         (let ((nm (cstr-at bs (fx+ stroff st-name) strend)))
           (if (s/starts-with nm "am_sdk_s_")
             (let ((nseen (if (and (fx= st-bind 1) (fx= (fxand st-other 3) 2))
-                           (mark-leaf-sym nm seen)
+                           (mark-leaf-sym nm bits seen)
                            -1)))
               (if (fx< nseen 0)
                 -1
-                (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) nseen)))
-            (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) seen)))))))
+                (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) nseen bits)))
+            (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) seen bits)))))))
 
-;; Locate ELF64 SHT_SYMTAB (type=2) and require the exact 54-bit mask of hidden leaves.
-(def- audit-elf-symtab ((bs str) (shoff i64) (shent i64) (shnum i64) (i i64)) -> i64
+;; Locate ELF64 SHT_SYMTAB (type=2) and require the exact 55-bit mask of hidden leaves.
+(def- audit-elf-symtab ((bs str) (shoff i64) (shent i64) (shnum i64) (i i64) (bits any)) -> i64
   (if (fx>= i shnum)
     -1
     (let* ((sh (fx+ shoff (fx* i shent)))
            (shtype (rd-u32 bs (fx+ sh 4))))
       (if (not (fx= shtype 2))
-        (audit-elf-symtab bs shoff shent shnum (fx+ i 1))
+        (audit-elf-symtab bs shoff shent shnum (fx+ i 1) bits)
         (let* ((symoff (rd-u64 bs (fx+ sh 24)))
                (symsz (rd-u64 bs (fx+ sh 32)))
                (stridx (rd-u32 bs (fx+ sh 40)))
@@ -121,7 +118,7 @@
               (cond
                 ((or (fx< stroff 0) (fx< strsz 0) (fx> stroff blen) (fx> strsz (fx- blen stroff))) -1)
                 ((fx= (scan-elf-syms bs symoff entsz (fx/ symsz entsz)
-                        stroff (fx+ stroff strsz) 1 0) (fx- (fxshl 1 54) 1)) 0)
+                        stroff (fx+ stroff strsz) 1 0 bits) (fx- (fxshl 1 55) 1)) 0)
                 (t -1)))))))))
 
 ;; Verify ELF64 relocatable object magic, e_machine, 0 UND and exact hidden leaves (0=ok, 1=skip, -1=fail).
@@ -138,7 +135,8 @@
              (shnum (rd-u16 bs 60)))
          (cond
            ((or (fx< shoff 0) (fx< shent 64) (fx> shoff blen) (fx> (fx* shnum shent) (fx- blen shoff))
-                (not (fx= (audit-elf-symtab bs shoff shent shnum 0) 0)))
+                (not (fx= (audit-elf-symtab bs shoff shent shnum 0
+                            (leaf-bits (expected-sdk-leaf-names) 0 (map))) 0)))
             -1)
            ((null nm) 1)
            (t
@@ -163,7 +161,7 @@
         (progn (print-err (cat "[FAIL] test_android_sdk_leaf_s target " tgt ":\n" (at rc 1) (at rc 2))) -1)
         (progn
           (print (cat "[OK] test_android_sdk_leaf_s target " tgt
-                      " (" (str (len (read-file obj))) " B, 0 UND, 54 hidden)"))
+                      " (" (str (len (read-file obj))) " B, 0 UND, 55 hidden)"))
           (run-target-specs alien src wd hdr nm irv (cdr xs) nil (fx+ skips vr)))))))
 
 ;; Return true iff `text` contains register token `reg` bounded by non-identifier characters.
@@ -655,7 +653,7 @@
     (sfx2/c11-unit-src-13)
     (sfx2/c11-style)
     "  printf(\"[OK] test_android_sdk_leaf_s (C11 caller ASan/UBSan + header parity\"\n"
-    "         \" + ABI boundary checks: all 54 leaves verified%s)\\n\",\n"
+    "         \" + ABI boundary checks: all 55 leaves verified%s)\\n\",\n"
     "         full ? \", exhaustive 2^32 f32_round sweep\" : \"\");\n"
     "  return 0;\n"
     "}\n"))
@@ -847,7 +845,7 @@
               (progn (print "[SKIP] test_android_sdk_leaf_s (Valgrind): valgrind not found") 1)
               (let ((rv (sh/exec-cmd (list vg "-q" "--error-exitcode=97" "--leak-check=full" pbin) "")))
                 (if (fx= (at rv 0) 0)
-                  (progn (print "[OK] test_android_sdk_leaf_s (Valgrind memcheck: 0 errors, 0 leaks, 54 leaves)") 0)
+                  (progn (print "[OK] test_android_sdk_leaf_s (Valgrind memcheck: 0 errors, 0 leaks, 55 leaves)") 0)
                   (progn (print-err (cat "[FAIL] test_android_sdk_leaf_s (Valgrind):\n" (at rv 1) (at rv 2)))
                          -1))))))))))
 
@@ -2487,7 +2485,7 @@
                   1
                   (let ((tot (fx+ s0 (fx+ s1 (fx+ android (fx+ s2 (fx+ s3 s4)))))))
                     (if (fx= tot 0)
-                      (print (cat "[PASS] test_android_sdk_leaf_s (4 ELF64 targets, 54 hidden, 0 UND, "
+                      (print (cat "[PASS] test_android_sdk_leaf_s (4 ELF64 targets, 55 hidden, 0 UND, "
                                   "C11 caller ASan/UBSan, live JVM -Xcheck:jni BackendReuseTest + Wave3Loader)"))
                       (print "[PASS-WITH-SKIPS] test_android_sdk_leaf_s (verified; see [SKIP] lines above)"))
                     0))))))))))
