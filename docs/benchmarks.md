@@ -2012,8 +2012,8 @@ the 112 scientific and engineering suites live in
 </p>
 
 - **Language baselines (equal-suite geometric mean):**
-  - Fastest eligible native rival per workload: **2.048x** suite geomean (**2.045x** workload geomean). Alien leads on `34/34` suite averages and `158/161` workloads. See [the three trailing workloads and the mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
-  - C and native command-line tools: **2.095x** (`34/34` suites, `146/149` workloads, `2.089x` workload geomean).
+  - Fastest eligible native rival per workload: **2.049x** suite geomean (**2.046x** workload geomean). Alien leads on `34/34` suite averages and `159/161` workloads. See [the two trailing workloads and the mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
+  - C and native command-line tools: **2.096x** (`34/34` suites, `147/149` workloads, `2.091x` workload geomean).
     - The C group includes the [Bzip2 and XZ command-line tools](../bench/bzip2_xz/README.md). The [query suite](../bench/query/README.md) scores `2.105x` with exact hashes and `2.058x` when the faster valid GNU diff patch on `diff-20pct` is included.
   - Rust `-O`: **2.157x** (`20/20` suites, `87/87` workloads, `2.235x` workload geomean).
   - Go: **3.884x** (`32/32` suites, `140/140` workloads, `3.991x` workload geomean).
@@ -2037,20 +2037,20 @@ the 112 scientific and engineering suites live in
 - **[Pure-Alien WebAssembly interpreter](../bench/wasm/README.md) vs Node V8 JIT and wazero:** These [seven workloads](../bench/wasm/results.json) exercise step-preserving specialized loop and recursion paths (`88ea3d251e7` / `72235f0d6bf`, CPU 104, 11 rotated rounds).
   - In process vs Node V8: **4.093x** geometric mean (`7/7 #1`, including `float` at `1.803x` and `tail-recursive` at `9.931x`). Against wazero v1.10.1 (`6/6 #1`; `tail-recursive` unsupported): **2.900x** in process and **3.535x** wall time. Native C runs six kernels faster without a Wasm engine.
   - Wall time vs Node V8 including process startup: **34.100x** geometric mean (`7/7 #1`).
-- **Pure-Alien Zstd ([methodology](../bench/zstd/README.md), [results](../bench/zstd/results.json)):** The reusable `ZCtx` workspace allocates `0.00 B/iter` in steady state. Alien leads on eight of nine workloads against `libzstd 1.5.5`.
-  - Fastest C implementation per workload: **1.104x** geometric mean.
-  - Reused output buffer (`dctx`): **1.106x** geometric mean.
-  - Fresh output buffer per chunk (`alloc`): **1.107x** geometric mean.
+- **Pure-Alien Zstd ([methodology](../bench/zstd/README.md), [results](../bench/zstd/results.json)):** The reusable `ZCtx` workspace allocates `0.00 B/iter` in steady state. Alien leads on all nine of nine workloads (`9/9 #1`) against `libzstd 1.5.5`.
+  - Fastest C implementation per workload: **1.118x** geometric mean.
+  - Reused output buffer (`dctx`): **1.120x** geometric mean.
+  - Fresh output buffer per chunk (`alloc`): **1.120x** geometric mean.
   - Throughput and speed relative to the faster C implementation on each workload:
-    - `source_l3_nocheck`: **4,002.8 MB/s** (`1.0830x`).
-    - `source_l3_check`: **3,166.1 MB/s** (`1.1283x`).
-    - `source_l9_nocheck`: **4,741.6 MB/s** (`1.0569x`).
-    - `json_l3_nocheck`: **2,575.3 MB/s** (`1.0421x`).
-    - `int64_col_l3_nocheck`: **887.5 MB/s** (`1.3325x`).
-    - `huff_heavy_l1_nocheck`: **1,419.0 MB/s** (`1.1379x`).
-    - `match_heavy_l3_nocheck`: **12,710.8 MB/s** (`1.1667x`).
-    - `pages_64k_l3_nocheck`: **2,274.9 MB/s** (`0.9965x`; Active WIP).
-    - `dict_4k_l3_nocheck`: **1,384.7 MB/s** (`1.0299x`).
+    - `source_l3_nocheck`: **4,039.5 MB/s** (`1.0885x`).
+    - `source_l3_check`: **3,192.5 MB/s** (`1.1403x`).
+    - `source_l9_nocheck`: **4,884.7 MB/s** (`1.0902x`).
+    - `json_l3_nocheck`: **2,557.5 MB/s** (`1.0358x`).
+    - `int64_col_l3_nocheck`: **884.3 MB/s** (`1.3319x`).
+    - `huff_heavy_l1_nocheck`: **1,408.8 MB/s** (`1.1372x`).
+    - `match_heavy_l3_nocheck`: **12,725.5 MB/s** (`1.1788x`).
+    - `pages_64k_l3_nocheck`: **2,288.1 MB/s** (`1.0066x`, non-overlapping across 7 rounds in the committed CPU 8 capture; see [methodology](../bench/zstd/README.md) for all three captures on this host).
+    - `dict_4k_l3_nocheck`: **1,446.8 MB/s** (`1.0818x`).
 
 #### Built-in Cryptography (`crypto`, PQC & Classical vs OpenSSL 3.5.9 & Go 1.27.3)
 
