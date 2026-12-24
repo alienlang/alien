@@ -56,7 +56,7 @@
     (parse-s "rt_lib_leaf_gate_upd" ((cmask i64) (smask i64)) nil (attrs noguard no-tc)
       "(routine\"rt_lib_leaf_gate_upd\"((cmask i64)(smask i64))->()(attrs noguard no-tc)(impl(static(ret))(portable(let((gp ptr(i64->ptr(sym-addr\"rt_lib_leaf_gate\"))))(while(== 1 1)(let((old i64(load-acq i64 gp 0)))(let-mv((_prev i64)(ok b1))(cas i64 gp 0 old(or(and old cmask)smask))(if ok(ret)))))))))")
     (parse-s "rt_lib_err_active_add" ((delta i64)) nil (attrs noguard no-tc)
-      "(routine\"rt_lib_err_active_add\"((delta i64))->()(attrs noguard no-tc)(impl(static(ret))(portable(if(> delta 0)(progn(xadd i64(i64->ptr(sym-addr\"rt_lib_leaf_gate\"))0(shl delta 2))(xadd i64(i64->ptr(sym-addr\"rt_lib_err_active\"))0 delta))(progn(xadd i64(i64->ptr(sym-addr\"rt_lib_err_active\"))0 delta)(xadd i64(i64->ptr(sym-addr\"rt_lib_leaf_gate\"))0(shl delta 2))))(ret))))")
+      "(routine\"rt_lib_err_active_add\"((delta i64))->()(attrs noguard no-tc)(impl(static(ret))(portable(let((gp ptr(i64->ptr(sym-addr\"rt_lib_leaf_gate\")))(ep ptr(i64->ptr(sym-addr\"rt_lib_err_active\"))))(if(> delta 0)(progn(xadd i64 gp 0(shl delta 2))(xadd i64 ep 0 delta))(progn(xadd i64 ep 0 delta)(xadd i64 gp 0(shl delta 2)))))(ret))))")
     (parse-s "rt_ffi_set_last_err" (($x7 msg_ptr msg_len)) nil (attrs noguard)
       "(routine\"rt_ffi_set_last_err\"(($x7 msg_ptr msg_len))->()(attrs noguard)($x8(tc(tc-load base)dst(+ tc 65536)n(if(< msg_len 0)0(if(> msg_len 1023)1023 msg_len)))(if(and(!= msg_ptr 0)(> n 0))(memcpy(i64->ptr dst)(i64->ptr msg_ptr)n))($x4(i64->ptr(+ dst n))0 0)($x13(tc-load ffi-last-err)(progn(tc-store ffi-last-err 1)(call-void\"rt_lib_err_active_add\"1)))))")
     (parse-s "rt_ffi_clear_last_err" nil nil (attrs noguard)
