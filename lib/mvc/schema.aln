@@ -181,34 +181,34 @@
        (fxor (bytes-u16-at ,tbl (fxshl __hi 1)) (fxshl (bytes-u16-at ,tbl (fxshl __lo 1)) 16))))
 
   ;; Internal defschema macro-expansion helper ONLY: appends decimal i64 assuming caller already emitted prefix and verified 64 MiB cap.
-  ;; Fully inlined DEC-PAIRS with single u64 store for 8 trailing digits of 9..10-digit values (zero bare (u64), zero idiv for 0..10^10-1).
+  ;; Binary-split DEC-PAIRS with unboxed u64 store for 8 trailing digits of 9..10-digit values (zero bare (u64), zero heap boxing, zero idiv for 0..10^10-1).
   (def mvc__jv-i64-val! ((sb !strbuf) (v i64)) -> !strbuf
     (cond
-      ((fx< v 0) (strbuf-push-i64! sb v))
-      ((fx< v 10) (strbuf-push-byte! sb (fx+ 48 v)))
-      ((fx< v 100) (strbuf-push-u16! sb (bytes-u16-at (DEC-PAIRS) (fxshl v 1))))
-      ((fx< v 1000)
-       (let* ((hi (fxshr (fx* v 5243) 19)) (lo (fx- v (fx* hi 100))))
-         (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 hi)) (bytes-u16-at (DEC-PAIRS) (fxshl lo 1)))))
       ((fx< v 10000)
-       (let ((tbl (DEC-PAIRS))) (strbuf-push-u32! sb (dec4-u32 v tbl))))
+       (cond
+         ((fx< v 0) (strbuf-push-i64! sb v))
+         ((fx< v 10) (strbuf-push-byte! sb (fx+ 48 v)))
+         ((fx< v 100) (strbuf-push-u16! sb (bytes-u16-at (DEC-PAIRS) (fxshl v 1))))
+         ((fx< v 1000)
+          (let* ((hi (fxshr (fx* v 5243) 19)) (lo (fx- v (fx* hi 100))))
+            (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 hi)) (bytes-u16-at (DEC-PAIRS) (fxshl lo 1)))))
+         (t (let ((tbl (DEC-PAIRS))) (strbuf-push-u32! sb (dec4-u32 v tbl))))))
       ((fx< v 100000000)
-       (let* ((tbl (DEC-PAIRS)) (hi (fxshr (fx* v 109951163) 40)) (lo (fx- v (fx* hi 10000)))
-              (dlo (dec4-u32 lo tbl)))
+       (let* ((tbl (DEC-PAIRS)) (hi (fxshr (fx* v 109951163) 40)) (lo (fx- v (fx* hi 10000))))
          (cond
-           ((fx< hi 10) (strbuf-push-u32! (strbuf-push-byte! sb (fx+ 48 hi)) dlo))
-           ((fx< hi 100) (strbuf-push-u32! (strbuf-push-u16! sb (bytes-u16-at tbl (fxshl hi 1))) dlo))
+           ((fx< hi 10) (strbuf-push-u32! (strbuf-push-byte! sb (fx+ 48 hi)) (dec4-u32 lo tbl)))
+           ((fx< hi 100) (strbuf-push-u32! (strbuf-push-u16! sb (bytes-u16-at tbl (fxshl hi 1))) (dec4-u32 lo tbl)))
            ((fx< hi 1000)
             (let* ((h1 (fxshr (fx* hi 5243) 19)) (h2 (fx- hi (fx* h1 100))))
-              (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 h1)) (bytes-u16-at tbl (fxshl h2 1))) dlo)))
-           (t (strbuf-push-u64! sb (u64-or (dec4-u32 hi tbl) (u64-shl dlo 32)))))))
+              (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 h1)) (bytes-u16-at tbl (fxshl h2 1))) (dec4-u32 lo tbl))))
+           (t (strbuf-push-u64! sb (u64-or (dec4-u32 hi tbl) (u64-shl (dec4-u32 lo tbl) 32)))))))
       ((fx< v 10000000000)
        (let* ((tbl (DEC-PAIRS)) (hi (fxshr (fx* (fxshr v 8) 90071993) 45)) (r1 (fx- v (fx* hi 100000000)))
               (mid (fxshr (fx* r1 109951163) 40)) (lo (fx- r1 (fx* mid 10000)))
-              (d8 (u64-or (dec4-u32 mid tbl) (u64-shl (dec4-u32 lo tbl) 32))))
-         (if (fx< hi 10)
-           (strbuf-push-u64! (strbuf-push-byte! sb (fx+ 48 hi)) d8)
-           (strbuf-push-u64! (strbuf-push-u16! sb (bytes-u16-at tbl (fxshl hi 1))) d8))))
+              ((sb1 !strbuf) (if (fx< hi 10)
+                               (strbuf-push-byte! sb (fx+ 48 hi))
+                               (strbuf-push-u16! sb (bytes-u16-at tbl (fxshl hi 1))))))
+         (strbuf-push-u64! sb1 (u64-or (dec4-u32 mid tbl) (u64-shl (dec4-u32 lo tbl) 32)))))
       (t (strbuf-push-i64! sb v))))
 
   ;; Internal defschema macro-expansion helper ONLY: appends prefix and decimal i64 assuming caller already verified the 64 MiB cap.
@@ -246,16 +246,58 @@
          (strbuf-push-u16! (strbuf-push-u32! sb 808482140)
            (fxor (byte h (fxshr b 4)) (fxshl (byte h (fxand b 15)) 8)))))))
 
-  ;; Fast inline ASCII/quote scanner for short JSON escape tails (<= 16 B) avoiding SIMD call + push-slice overhead.
+  ;; Fast 4-byte SWAR + inline 1..3B tail JSON ASCII/escape scanner for short tails (<= 16 B), avoiding SIMD + push-slice overhead.
   (def- push-json-tail-short! ((sb !strbuf) (s str) (i i64) (hi i64)) -> !strbuf
-    (if (fx>= i hi)
-      sb
-      (let ((b (byte s i)))
-        (cond
-          ((fx>= b 128) (push-json-slice-body! sb s i hi))
-          ((fx= b 34) (push-json-tail-short! (strbuf-push-u16! sb 8796) s (fx+ i 1) hi))
-          ((or (fx< b 32) (fx= b 92)) (push-json-tail-short! (push-json-esc-byte! sb b) s (fx+ i 1) hi))
-          (t (push-json-tail-short! (strbuf-push-byte! sb b) s (fx+ i 1) hi))))))
+    (let ((rem (fx- hi i)))
+      (cond
+        ((fx<= rem 0) sb)
+        ((fx>= rem 4)
+         (let* ((w (bytes-u32-at s i))
+                (m (fxand (fxor (fxor w (fx- w 538976288))
+                                (fxor (fx- (fxxor w 572662306) 16843009)
+                                      (fx- (fxxor w 1549556828) 16843009)))
+                          2155905152)))
+           (if (fx= m 0)
+             (push-json-tail-short! (strbuf-push-u32! sb w) s (fx+ i 4) hi)
+             (let* ((k (fxshr (i64-ctz m) 3))
+                    (j (fx+ i k))
+                    (bj (byte s j))
+                    ((sb1 !strbuf) (case k
+                                     (0 sb)
+                                     (1 (strbuf-push-byte! sb (fxand w 255)))
+                                     (2 (strbuf-push-u16! sb (fxand w 65535)))
+                                     (else (strbuf-push-byte! (strbuf-push-u16! sb (fxand w 65535)) (fxand (fxshr w 16) 255))))))
+               (cond
+                 ((fx>= bj 128) (push-json-slice-body! sb1 s j hi))
+                 ((fx= bj 34) (push-json-tail-short! (strbuf-push-u16! sb1 8796) s (fx+ j 1) hi))
+                 (t (push-json-tail-short! (push-json-esc-byte! sb1 bj) s (fx+ j 1) hi)))))))
+        ((fx= rem 1)
+         (let ((b (byte s i)))
+           (cond
+             ((fx>= b 128) (push-json-slice-body! sb s i hi))
+             ((fx= b 34) (strbuf-push-u16! sb 8796))
+             ((or (fx< b 32) (fx= b 92)) (push-json-esc-byte! sb b))
+             (t (strbuf-push-byte! sb b)))))
+        (t
+         (let* ((b0 (byte s i))
+                ((sb1 !strbuf) (cond
+                                 ((fx>= b0 128) sb)
+                                 ((fx= b0 34) (strbuf-push-u16! sb 8796))
+                                 ((or (fx< b0 32) (fx= b0 92)) (push-json-esc-byte! sb b0))
+                                 (t (strbuf-push-byte! sb b0)))))
+           (if (fx>= b0 128)
+             (push-json-slice-body! sb1 s i hi)
+             (let ((b1 (byte s (fx+ i 1))))
+               (cond
+                 ((fx>= b1 128) (push-json-slice-body! sb1 s (fx+ i 1) hi))
+                 ((fx= rem 2)
+                  (cond
+                    ((fx= b1 34) (strbuf-push-u16! sb1 8796))
+                    ((or (fx< b1 32) (fx= b1 92)) (push-json-esc-byte! sb1 b1))
+                    (t (strbuf-push-byte! sb1 b1))))
+                 ((fx= b1 34) (push-json-tail-short! (strbuf-push-u16! sb1 8796) s (fx+ i 2) hi))
+                 ((or (fx< b1 32) (fx= b1 92)) (push-json-tail-short! (push-json-esc-byte! sb1 b1) s (fx+ i 2) hi))
+                 (t (push-json-tail-short! (strbuf-push-byte! sb1 b1) s (fx+ i 2) hi))))))))))
 
   ;; Stream JSON-escaped s[i..hi) into sb without redundant cap/idiv checks (caller already verified 64 MiB budget & slice bounds).
   (def- push-json-slice-body! ((sb !strbuf) (s str) (i i64) (hi i64)) -> !strbuf
@@ -306,10 +348,31 @@
               sb2
               (let* ((bj (byte s j))
                      ((sb3 !strbuf) (if (fx= bj 34) (strbuf-push-u16! sb2 8796) (push-json-esc-byte! sb2 bj)))
-                     (nxt (fx+ j 1)))
+                     (nxt (fx+ j 1))
+                     (rem (fx- hi nxt)))
                 (cond
-                  ((fx>= nxt hi) sb3)
-                  ((fx<= (fx- hi nxt) 16) (push-json-tail-short! sb3 s nxt hi))
+                  ((fx<= rem 0) sb3)
+                  ((fx<= rem 16)
+                   (if (fx>= rem 4)
+                     (let* ((w (bytes-u32-at s nxt))
+                            (m (fxand (fxor (fxor w (fx- w 538976288))
+                                            (fxor (fx- (fxxor w 572662306) 16843009)
+                                                  (fx- (fxxor w 1549556828) 16843009)))
+                                      2155905152)))
+                       (if (fx= m 0)
+                         (let* (((sb4 !strbuf) (strbuf-push-u32! sb3 w))
+                                (n2 (fx+ nxt 4))
+                                (r2 (fx- hi n2)))
+                           (cond
+                             ((fx= r2 0) sb4)
+                             ((and (fx= r2 1) (fx= (byte s n2) 34)) (strbuf-push-u16! sb4 8796))
+                             ((and (fx= r2 2) (fx= (byte s n2) 34)
+                                   (let ((b1 (byte s (fx+ n2 1))))
+                                     (and (fx>= b1 32) (fx< b1 128) (not (fx= b1 34)) (not (fx= b1 92)))))
+                              (strbuf-push-byte! (strbuf-push-u16! sb4 8796) (byte s (fx+ n2 1))))
+                             (t (push-json-tail-short! sb4 s n2 hi))))
+                         (push-json-tail-short! sb3 s nxt hi)))
+                     (push-json-tail-short! sb3 s nxt hi)))
                   (t (push-json-slice-body! sb3 s nxt hi))))))))))
 
   ;; Internal defschema macro-expansion helper ONLY: caller MUST pre-verify slice bounds and 64 MiB budget before calling.
@@ -970,7 +1033,12 @@
                       ((eq ty 'i64)
                        (if (null row-first-sym)
                          `(mvc.schema/mvc__jv-i64! ,prev ,lit-s (bytes-i64-at ,s (fx+ ,o 1)))
-                         `(mvc.schema/mvc__jv-i64-val! ,sb-pfx (bytes-i64-at ,s (fx+ ,o 1)))))
+                         `(let ((mvc_iv (bytes-i64-at ,s (fx+ ,o 1))) ((mvc_sbp !strbuf) ,sb-pfx))
+                            (cond
+                              ((and (fx>= mvc_iv 0) (fx< mvc_iv 10)) (strbuf-push-byte! mvc_sbp (fx+ 48 mvc_iv)))
+                              ((and (fx>= mvc_iv 10) (fx< mvc_iv 100))
+                               (strbuf-push-u16! mvc_sbp (bytes-u16-at ,(DEC-PAIRS) (fxshl mvc_iv 1))))
+                              (t (mvc.schema/mvc__jv-i64-val! mvc_sbp mvc_iv))))))
                       (is-str
                        (if (null row-first-sym)
                          `(let ((mvc_lo (fx+ ,o 5)))

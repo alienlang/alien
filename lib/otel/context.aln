@@ -157,6 +157,14 @@
   (def- CHAR-CLASS-LUT () -> str
     "@@@@@@@@@`@@@@@@@@@@@@@@@@@@@@@@`NBNNFNNJJON@ONK__________JBJHJJJ^^^^^^NNNNNNNNNNNNNNNNNNNNJBJNON______OOOOOOOOOOOOOOOOOOOOJNJN@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@")
 
+  ;; Check 4 consecutive bytes s[i..i+4) against CHAR-CLASS-LUT bitmask using sequential ANDs (frameless, zero lv preheader).
+  (defmacro lut4-ok? (s i mask)
+    `(let* ((__l (CHAR-CLASS-LUT))
+            (__m (fxand (byte __l (byte ,s ,i)) (byte __l (byte ,s (fx+ ,i 1)))))
+            (__m (fxand __m (byte __l (byte ,s (fx+ ,i 2)))))
+            (__m (fxand __m (byte __l (byte ,s (fx+ ,i 3))))))
+       (not (fx= (fxand __m ,mask) 0))))
+
   ;; 512-byte two-character lowercase hex encoding table for bytes 0..255.
   (def- HEX2-LUT () -> str
     "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")
@@ -357,7 +365,7 @@
         (cat ver "-" tid "-" pid "-" (otel-byte-to-hex2 fl))
         "")))
 
-  ;; Decode 26-byte OtelCtx via hi4/lo4 SWAR-LUT into sb with immediate u32 pushes and incremental tor folding (zero spills).
+  ;; Decode 26-byte OtelCtx via hi4/lo4 SWAR-LUT into sb with 3x u64 + 1x u16 pushes and incremental tor folding.
   (def- tp-decode-lut ((hdr str) (remote bool)) -> str
     (if (fx< (len hdr) 55)
       ""
@@ -371,7 +379,6 @@
                        (fxshl (byte hlut (byte hdr 10)) 24)))
              (e0 (fxor h0 l0))
              (w0 (fxor (fxshl (fxand h0 252645135) 4) (fxand l0 252645135)))
-             ((sb1 !strbuf) (strbuf-push-u32! sb0 w0))
              (h1 (fxor (fxor (fxor (byte hlut (byte hdr 11)) (fxshl (byte hlut (byte hdr 13)) 8))
                              (fxshl (byte hlut (byte hdr 15)) 16))
                        (fxshl (byte hlut (byte hdr 17)) 24)))
@@ -380,7 +387,7 @@
                        (fxshl (byte hlut (byte hdr 18)) 24)))
              (e1 (fxor e0 (fxor h1 l1)))
              (w1 (fxor (fxshl (fxand h1 252645135) 4) (fxand l1 252645135)))
-             ((sb2 !strbuf) (strbuf-push-u32! sb1 w1))
+             ((sb1 !strbuf) (strbuf-push-u64! sb0 (u64-or w0 (u64-shl w1 32))))
              (tor1 (fxor w0 w1))
              (h2 (fxor (fxor (fxor (byte hlut (byte hdr 19)) (fxshl (byte hlut (byte hdr 21)) 8))
                              (fxshl (byte hlut (byte hdr 23)) 16))
@@ -390,8 +397,6 @@
                        (fxshl (byte hlut (byte hdr 26)) 24)))
              (e2 (fxor e1 (fxor h2 l2)))
              (w2 (fxor (fxshl (fxand h2 252645135) 4) (fxand l2 252645135)))
-             ((sb3 !strbuf) (strbuf-push-u32! sb2 w2))
-             (tor2 (fxor tor1 w2))
              (h3 (fxor (fxor (fxor (byte hlut (byte hdr 27)) (fxshl (byte hlut (byte hdr 29)) 8))
                              (fxshl (byte hlut (byte hdr 31)) 16))
                        (fxshl (byte hlut (byte hdr 33)) 24)))
@@ -400,8 +405,8 @@
                        (fxshl (byte hlut (byte hdr 34)) 24)))
              (e3 (fxor e2 (fxor h3 l3)))
              (w3 (fxor (fxshl (fxand h3 252645135) 4) (fxand l3 252645135)))
-             ((sb4 !strbuf) (strbuf-push-u32! sb3 w3))
-             (tor (fxor tor2 w3))
+             ((sb2 !strbuf) (strbuf-push-u64! sb1 (u64-or w2 (u64-shl w3 32))))
+             (tor (fxor tor1 (fxor w2 w3)))
              (h4 (fxor (fxor (fxor (byte hlut (byte hdr 36)) (fxshl (byte hlut (byte hdr 38)) 8))
                              (fxshl (byte hlut (byte hdr 40)) 16))
                        (fxshl (byte hlut (byte hdr 42)) 24)))
@@ -410,7 +415,6 @@
                        (fxshl (byte hlut (byte hdr 43)) 24)))
              (e4 (fxor e3 (fxor h4 l4)))
              (s0 (fxor (fxshl (fxand h4 252645135) 4) (fxand l4 252645135)))
-             ((sb5 !strbuf) (strbuf-push-u32! sb4 s0))
              (h5 (fxor (fxor (fxor (byte hlut (byte hdr 44)) (fxshl (byte hlut (byte hdr 46)) 8))
                              (fxshl (byte hlut (byte hdr 48)) 16))
                        (fxshl (byte hlut (byte hdr 50)) 24)))
@@ -421,12 +425,12 @@
              (fc1 (byte hlut (byte hdr 54)))
              (err (fxor e4 (fxor h5 (fxor l5 (fxor fc0 fc1)))))
              (s1 (fxor (fxshl (fxand h5 252645135) 4) (fxand l5 252645135)))
-             ((sb6 !strbuf) (strbuf-push-u32! sb5 s1))
+             ((sb3 !strbuf) (strbuf-push-u64! sb2 (u64-or s0 (u64-shl s1 32))))
              (fl (fxor (fxshl (fxand fc0 15) 4) (fxand fc1 15)))
-             ((sb7 !strbuf) (strbuf-push-u16! sb6 (fxor fl (if remote 256 0)))))
+             ((sb4 !strbuf) (strbuf-push-u16! sb3 (fxor fl (if remote 256 0)))))
         (if (or (not (fx= (fxand err 1077952576) 0)) (fx= tor 0) (fx= (fxor s0 s1) 0))
           ""
-          (strbuf-to-str sb7)))))
+          (strbuf-to-str sb4)))))
 
   ;; Fast direct traceparent -> 26-byte binary OtelCtx decoder returning "" on invalid header (zero Result alloc).
   (def- tp-to-ctx-raw ((hdr str) (remote bool)) -> str
@@ -763,8 +767,6 @@
           (t -1)))))
 
   ;; Frameless 3-param constant-mask (bit 0) key scanner for canonical W3C tracestate (1..3 members, <= 512 B).
-  ;; Bounded <= 9 frames under --wasm-no-tail-call (cnt in 0..2); zero non-tail calls so AIR keeps it 100% frameless.
-  ;; k01 packs k0e(0..9)|k1s(10..19)|k1e(20..29)|k2s(30..39)|k2e(40..49)|cnt(50..51).
   (def- ts-canon-key ((s str) (i i64) (k01 i64)) -> i64
     (if (fx>= i (len s))
       -1
@@ -773,64 +775,55 @@
           ((not (fx= (fxand (byte (CHAR-CLASS-LUT) b0) 1) 0)) (ts-canon-key s (fx+ i 1) k01))
           ((fx= b0 61)
            (let* ((cnt (fxshr k01 50))
-                  (ks (cond ((fx= cnt 0) 0)
-                            ((fx= cnt 1) (fxand (fxshr k01 10) 1023))
-                            (t (fxand (fxshr k01 30) 1023)))))
-             (if (fx> (fx- i ks) 256)
-               -1
-               (let ((nk (cond ((fx= cnt 0) i)
-                               ((fx= cnt 1) (fxor k01 (fxshl i 20)))
-                               (t (fxor k01 (fxshl i 40))))))
-                 (ts-canon-val s (fx+ i 1) nk)))))
+                  (ks (cond ((fx= cnt 0) 0) ((fx= cnt 1) (fxand (fxshr k01 10) 1023)) (t (fxand (fxshr k01 30) 1023)))))
+             (if (fx> (fx- i ks) 256) -1
+               (ts-canon-val s (fx+ i 1)
+                 (cond ((fx= cnt 0) i) ((fx= cnt 1) (fxor k01 (fxshl i 20))) (t (fxor k01 (fxshl i 40))))))))
           (t -1)))))
 
-  ;; Frameless 3-param constant-mask (bit 1) value scanner for canonical W3C tracestate (1..3 members, <= 512 B).
-  ;; Zero non-tail calls; interior SP hands off one-way to self-tail-recursive ts-canon-val-slow (<= 9 frames total).
-  (def- ts-canon-val ((s str) (i i64) (k01 i64)) -> i64
+  ;; Frameless 1B tail/transition for canonical W3C tracestate values (bit 1); SP hands off one-way to ts-canon-val-slow.
+  (def- ts-canon-val-1 ((s str) (i i64) (k01 i64)) -> i64
     (if (fx>= i (len s))
       (let* ((cnt (fxshr k01 50))
-             (ke (cond ((fx= cnt 0) (fxand k01 1023))
-                       ((fx= cnt 1) (fxand (fxshr k01 20) 1023))
-                       (t (fxand (fxshr k01 40) 1023))))
+             (ke (cond ((fx= cnt 0) (fxand k01 1023)) ((fx= cnt 1) (fxand (fxshr k01 20) 1023)) (t (fxand (fxshr k01 40) 1023))))
              (vlen (fx- i (fx+ ke 1))))
-        (if (and (fx> vlen 0) (fx<= vlen 256))
-          (if (fx= cnt 0) 0 k01)
-          -1))
+        (if (and (fx> vlen 0) (fx<= vlen 256)) (if (fx= cnt 0) 0 k01) -1))
       (let ((b0 (byte s i)))
         (cond
-          ((not (fx= (fxand (byte (CHAR-CLASS-LUT) b0) 2) 0)) (ts-canon-val s (fx+ i 1) k01))
+          ((not (fx= (fxand (byte (CHAR-CLASS-LUT) b0) 2) 0)) (ts-canon-val-1 s (fx+ i 1) k01))
           ((fx= b0 44)
            (let* ((cnt (fxshr k01 50))
-                  (ke (cond ((fx= cnt 0) (fxand k01 1023))
-                            ((fx= cnt 1) (fxand (fxshr k01 20) 1023))
-                            (t (fxand (fxshr k01 40) 1023))))
+                  (ke (cond ((fx= cnt 0) (fxand k01 1023)) ((fx= cnt 1) (fxand (fxshr k01 20) 1023)) (t (fxand (fxshr k01 40) 1023))))
                   (vlen (fx- i (fx+ ke 1))))
              (cond
                ((or (fx<= vlen 0) (fx> vlen 256) (fx>= (fx+ i 1) (len s))) -1)
                ((fx>= cnt 2) -2)
                ((let ((nc (byte s (fx+ i 1)))) (and (fx>= nc 97) (fx<= nc 122)))
-                (let ((nk (if (fx= cnt 0)
-                            (fxor (fxand k01 1023) (fxor (fxshl (fx+ i 1) 10) 1125899906842624))
-                            (fxor (fxand k01 1073741823) (fxor (fxshl (fx+ i 1) 30) 2251799813685248)))))
-                  (ts-canon-key s (fx+ i 2) nk)))
+                (ts-canon-key s (fx+ i 2)
+                  (if (fx= cnt 0)
+                    (fxor (fxand k01 1023) (fxor (fxshl (fx+ i 1) 10) 1125899906842624))
+                    (fxor (fxand k01 1073741823) (fxor (fxshl (fx+ i 1) 30) 2251799813685248)))))
                (t -1))))
           ((fx= b0 32) (ts-canon-val-slow s (fx+ i 1) k01 t))
           (t -1)))))
 
+  ;; Frameless 4B-batched value scanner for canonical W3C tracestate (1..3 members, <= 512 B, zero lv preheader).
+  (def- ts-canon-val ((s str) (i i64) (k01 i64)) -> i64
+    (if (and (fx>= i 0) (fx<= i (fx- (len s) 4)) (lut4-ok? s i 2))
+      (ts-canon-val s (fx+ i 4) k01)
+      (ts-canon-val-1 s i k01)))
+
   ;; Verify uniqueness of 2 or 3 packed 10-bit keys in k01 = (k0e(0..9)|k1s(10..19)|k1e(20..29)|k2s(30..39)|k2e(40..49)|cnt(50..51)) with k0s==0.
   (def- canon-dups-ok-p ((s str) (k01 i64)) -> bool
-    (let ((k0e (fxand k01 1023))
-          (k1s (fxand (fxshr k01 10) 1023))
-          (k1e (fxand (fxshr k01 20) 1023))
-          (k2e (fxand (fxshr k01 40) 1023)))
+    (let ((k0e (fxand k01 1023)) (k1s (fxand (fxshr k01 10) 1023))
+          (k1e (fxand (fxshr k01 20) 1023)) (k2e (fxand (fxshr k01 40) 1023)))
       (cond
-        ((and (fx= k0e (fx- k1e k1s)) (slice-eq-p s 0 k0e k1s k1e)) nil)
+        ((and (fx= k0e (fx- k1e k1s)) (fx= (byte s (fx- k0e 1)) (byte s (fx- k1e 1))) (slice-eq-p s 0 k0e k1s k1e)) nil)
         ((fx= k2e 0) t)
         (t
-         (let ((k2s (fxand (fxshr k01 30) 1023))
-               (l2 (fx- k2e (fxand (fxshr k01 30) 1023))))
-           (and (not (and (fx= k0e l2) (slice-eq-p s 0 k0e k2s k2e)))
-                (not (and (fx= (fx- k1e k1s) l2) (slice-eq-p s k1s k1e k2s k2e)))))))))
+         (let* ((k2s (fxand (fxshr k01 30) 1023)) (l2 (fx- k2e k2s)) (b2 (byte s (fx- k2e 1))))
+           (and (not (and (fx= k0e l2) (fx= (byte s (fx- k0e 1)) b2) (slice-eq-p s 0 k0e k2s k2e)))
+                (not (and (fx= (fx- k1e k1s) l2) (fx= (byte s (fx- k1e 1)) b2) (slice-eq-p s k1s k1e k2s k2e)))))))))
 
   ;; True iff s is already a canonical W3C tracestate string (1..512 B, 1..8 valid unique members, no OWS/CTLs).
   (def- ts-canonical-fast-p ((s str)) -> bool
@@ -1348,22 +1341,18 @@
                    (bag-valid-sm s (fx+ i 2) 4 (fx+ cnt 1) 0)))
              (t nil)))))))
 
-  ;; Frameless 3-param constant-mask (bit 2) hot key scanner for 1..3 plain canonical W3C Baggage members
-  ;; (bounded <= 6 frames under --wasm-no-tail-call; one-way handoff to bag-valid-sm on %XX/;props/>=4 members).
+  ;; Frameless 3-param constant-mask (bit 2) hot key scanner for 1..3 plain canonical W3C Baggage members.
   (def- bag-valid-key ((s str) (i i64) (cnt i64)) -> bool
-    (if (fx>= i (len s))
-      nil
+    (if (fx>= i (len s)) nil
       (let ((b0 (byte s i)))
         (cond
           ((not (fx= (fxand (byte (CHAR-CLASS-LUT) b0) 4) 0)) (bag-valid-key s (fx+ i 1) cnt))
           ((fx= b0 61) (bag-valid-val s (fx+ i 1) cnt))
           (t nil)))))
 
-  ;; Frameless 3-param constant-mask (bit 3) hot value scanner for 1..3 plain canonical W3C Baggage members
-  ;; (bounded <= 6 frames under --wasm-no-tail-call; one-way handoff to O(1)-stack bag-valid-sm on %XX/;props/cnt>=2).
+  ;; Frameless 3-param constant-mask (bit 3) hot value scanner for 1..3 plain canonical W3C Baggage members; inline %XX self-tail.
   (def- bag-valid-val ((s str) (i i64) (cnt i64)) -> bool
-    (if (fx>= i (len s))
-      t
+    (if (fx>= i (len s)) t
       (let ((b0 (byte s i)))
         (cond
           ((not (fx= (fxand (byte (CHAR-CLASS-LUT) b0) 8) 0)) (bag-valid-val s (fx+ i 1) cnt))
@@ -1373,7 +1362,12 @@
                 (if (fx< cnt 2)
                   (bag-valid-key s (fx+ i 2) (fx+ cnt 1))
                   (bag-valid-sm s (fx+ i 2) 4 (fx+ cnt 1) 0))))
-          ((or (fx= b0 37) (fx= b0 59)) (bag-valid-sm s i 8 cnt 1))
+          ((fx= b0 37)
+           (and (fx< (fx+ i 2) (len s))
+                (not (fx= (fxand (fxand (byte (CHAR-CLASS-LUT) (byte s (fx+ i 1)))
+                                        (byte (CHAR-CLASS-LUT) (byte s (fx+ i 2)))) 16) 0))
+                (bag-valid-val s (fx+ i 3) cnt)))
+          ((fx= b0 59) (bag-valid-sm s i 8 cnt 1))
           (t nil)))))
 
   ;; True iff s is already canonical W3C Baggage (empty or 1..64 valid members with optional %XX/;props, <= 8192 B).
@@ -1688,9 +1682,13 @@
                 ((fx<= vl 0) s3)
                 (t (strbuf-push-slice! s3 s vs b)))))))
 
-  ;; True iff 10-bit packed spans p1 and p2 have the same key slice.
+  ;; True iff 10-bit packed spans p1 and p2 have the same key slice (fast length + last-byte guard skips slice-eq-p call).
   (def- bag-pk10-same-key-p ((s str) (p1 i64) (p2 i64)) -> bool
-    (slice-eq-p s (fxand p1 1023) (fxand (fxshr p1 10) 1023) (fxand p2 1023) (fxand (fxshr p2 10) 1023)))
+    (let ((a1 (fxand p1 1023)) (b1 (fxand (fxshr p1 10) 1023))
+          (a2 (fxand p2 1023)) (b2 (fxand (fxshr p2 10) 1023)))
+      (and (fx= (fx- b1 a1) (fx- b2 a2)) (fx> b1 a1)
+           (fx= (byte s (fx- b1 1)) (byte s (fx- b2 1)))
+           (slice-eq-p s a1 b1 a2 b2))))
 
   ;; Finalize 1..3 10-bit packed baggage spans from bag-parse-sm: return s zero-alloc if canonical & unique, else dedup+emit ONCE.
   (def- bag-parse-finish ((s str) (dirty bool) (cnt i64) (p0 i64) (p1 i64) (p2 i64)) -> str
@@ -1717,11 +1715,9 @@
                   ((sb3 !strbuf) (bag-emit10-one s p2 (and (not keep0) (not keep1)) sb2)))
              (strbuf-to-str sb3)))))))
 
-  ;; Frameless 5-param constant-mask (bit 2) hot key scanner for 1..3 plain W3C Baggage members
-  ;; (bounded <= 6 frames under --wasm-no-tail-call; one-way handoff to O(1)-stack bag-parse-sm on OWS/%XX/;props).
+  ;; Frameless 5-param constant-mask (bit 2) hot key scanner for 1..3 plain W3C Baggage members.
   (def- bag-parse-key ((s str) (i i64) (cur i64) (p0 i64) (p1 i64)) -> str
-    (if (fx>= i (len s))
-      ""
+    (if (fx>= i (len s)) ""
       (let ((b (byte s i)))
         (cond
           ((not (fx= (fxand (byte (CHAR-CLASS-LUT) b) 4) 0)) (bag-parse-key s (fx+ i 1) cur p0 p1))
@@ -1732,8 +1728,7 @@
                (bag-parse-sm s (fx+ i 1) 0 c1 p0 (fxor 5 (fxand p1 -8))))))
           (t (bag-parse-sm s i 4 cur p0 p1))))))
 
-  ;; Frameless 5-param constant-mask (bit 3) hot value scanner for 1..3 plain W3C Baggage members
-  ;; (bounded <= 6 frames under --wasm-no-tail-call; one-way handoff to O(1)-stack bag-parse-sm on %XX/;props/OWS).
+  ;; Frameless 5-param constant-mask (bit 3) hot value scanner for 1..3 plain W3C Baggage members; inline %XX self-tail.
   (def- bag-parse-val ((s str) (i i64) (cur i64) (p0 i64) (p1 i64)) -> str
     (if (fx>= i (len s))
       (let ((cnt (fxand (fxshr p1 3) 3)) (dirty (not (fx= (fxand p1 32) 0))))
@@ -1754,6 +1749,11 @@
                (t (bag-parse-sm s (fx+ i 1) 0 0 (if (fx= cnt 0) pk p0)
                     (fxor (fxor 2 (fxor (fxshl (fx+ cnt 1) 3) (fxand p1 32)))
                           (if (fx= cnt 1) (fxshl pk 6) 0)))))))
+          ((fx= b 37)
+           (if (and (fx< (fx+ i 2) (len s))
+                    (not (fx= (fxand (fxand (byte (CHAR-CLASS-LUT) (byte s (fx+ i 1)))
+                                            (byte (CHAR-CLASS-LUT) (byte s (fx+ i 2)))) 16) 0)))
+             (bag-parse-val s (fx+ i 3) cur p0 p1) ""))
           (t (bag-parse-sm s i 8 cur p0 p1))))))
 
   ;; Bounded-depth (<= 10 frames on --wasm-no-tail-call) 6-param mask-driven state machine for W3C Baggage (1..3 members, <= 1023 B).
