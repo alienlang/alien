@@ -1500,11 +1500,11 @@
   ;; Zero iff all 8 bytes of w are in [30..127] and none is ','(44) or '"'(34); lowest set bit is the exact first special byte (borrows can set higher lanes).
   (defmacro swar8-fmt-special (w) `(u64-and (swar8-fmt-special-raw ,w) (swar8-c80)))
 
-  ;; Locate column col in US-delimited flat row data[pos..end) via single-bit/popcnt 8B SWAR; returns (clo<<27)|chi or -1.
+  ;; Locate column col in US-delimited flat row data[pos..end) via exact HASZERO 8B SWAR (0x1E absent in CsvFlat rows); returns (clo<<27)|chi or -1.
   (def- flat-cell-pack ((data str) (cstart i64) (p i64) (end i64) (col i64)) -> i64
     (cond
       ((fx<= (fx+ p 8) end)
-       (let ((m (swar8-eq-exact (bytes-u64-at data p) 31)))
+       (let ((m (swar8-eq-first (bytes-u64-at data p) 31)))
          (cond
            ((u64= m 0) (flat-cell-pack data cstart (fx+ p 8) end col))
            ((fx= col 0) (fxor (fxshl cstart 27) (fx+ p (fxshr (i64-ctz m) 3))))
@@ -1830,7 +1830,7 @@
   (def- flat-copy-clean ((out !strbuf) (data str) (pos i64) (end i64)) -> !strbuf
     (cond
       ((fx<= (fx+ pos 16) end)
-       (let* ((w1 (bytes-u64-at data (fx+ pos 8))) (w0 (bytes-u64-at data pos))
+       (let* ((w0 (bytes-u64-at data pos)) (w1 (bytes-u64-at data (fx+ pos 8)))
               (d0 (u64- w0 2242545357980376863)) (d1 (u64- w1 2242545357980376863)))
          (cond
            ((u64= (u64-and (u64-or (u64-or w0 w1) (u64-or d0 d1)) (swar8-c80)) 0)
@@ -1945,45 +1945,45 @@
     (let ((w (fx- us cstart)))
       (cond ((fx> (fx+ w 3) rem) nil) ((fx<= (fx+ (fxshl w 1) 3) rem) t)
             (t (fx<= (fx+ (fx+ w 3) (count-byte data cstart us 34 0)) rem)))))
-  ;; 3-arg zero-fallback PWF flat formatter fast path when dlen == len(data), output cannot exceed max-bytes, and no BOM.
-  (def- flat-fmt-unlim ((out !strbuf) (data str) (pos i64)) -> (res/Result str str)
+  ;; 4-arg zero-fallback PWF flat formatter (rl < 0 unlimited; else (lim << 27) | conservative-rem, zero strbuf-len calls!).
+  (def- flat-fmt-fast ((out !strbuf) (data str) (pos i64) (rl i64)) -> (res/Result str str)
     (let ((dlen (string-length data)))
       (if (fx>= pos dlen) (flat-fmt-done out)
         (let ((hit (flat-find-dirty data pos dlen)))
-          (if (fx< hit 0) (flat-fmt-done (flat-copy-clean out data pos dlen))
-            (let* ((cstart (flat-cell-start data hit pos)) ((o1 !strbuf) (if (fx> cstart pos) (flat-copy-clean out data pos cstart) out))
-                   (us (flat-find-us data hit dlen)) (is-eol (and (fx< (fx+ us 1) dlen) (fx= (byte data (fx+ us 1)) 30))))
-              (flat-fmt-unlim (write-quoted-u64 (strbuf-push-byte! o1 34) data cstart us (if is-eol 2594 11298)) data (fx+ us (if is-eol 2 1)))))))))
-  ;; Across-rows flat formatter driver for bounded max-bytes or initial BOM; freezes zero-copy via flat-fmt-done.
+          (if (fx< hit 0)
+            (if (or (fx< rl 0) (fx<= (fx- dlen pos) (fxand rl 134217727)))
+              (flat-fmt-done (flat-copy-clean out data pos dlen)) (flat-fmt-stream out data pos dlen (fxshr rl 27) nil))
+            (let* ((cstart (flat-cell-start data hit pos)) (us (flat-find-us data hit dlen))
+                   (need (fx+ (fx- cstart pos) (fx+ (fxshl (fx- us cstart) 1) 3))))
+              (if (and (fx>= rl 0) (fx> need (fxand rl 134217727))) (flat-fmt-stream out data pos dlen (fxshr rl 27) nil)
+                (let* (((o1 !strbuf) (if (fx> cstart pos) (flat-copy-clean out data pos cstart) out))
+                       (is-eol (and (fx< (fx+ us 1) dlen) (fx= (byte data (fx+ us 1)) 30))))
+                  (flat-fmt-fast (write-quoted-u64 (strbuf-push-byte! o1 34) data cstart us (if is-eol 2594 11298))
+                    data (fx+ us (if is-eol 2 1)) (if (fx< rl 0) rl (fx- rl need)))))))))))
+  ;; Exact-cap, BOM, or short-dlen flat formatter fallback (also called by flat-fmt-fast when conservative rem nears lim).
   (def- flat-fmt-stream ((out !strbuf) (data str) (pos i64) (dlen i64) (lim i64) (force-q bool)) -> (res/Result str str)
     (if (fx>= pos dlen)
       (if (and (fx>= lim 0) (fx> (strbuf-len out) lim)) (res/Err "csv: output exceeds max-bytes") (flat-fmt-done out))
       (let* ((hit (if force-q pos (flat-find-dirty data pos dlen)))
-             (cstart (cond (force-q pos) ((fx< hit 0) dlen) (t (flat-cell-start data hit pos))))
-             (clen (fx- cstart pos))
-             (clean-ok (or (fx< lim 0)
-                           (let ((rem (fx- lim (strbuf-len out))))
-                             (or (fx<= clen rem)
-                                 (and (fx<= (fxshr clen 1) rem) (fx<= (fx- clen (count-byte data pos cstart 30 0)) rem)))))))
+             (cstart (cond (force-q pos) ((fx< hit 0) dlen) (t (flat-cell-start data hit pos)))) (clen (fx- cstart pos))
+             (clean-ok (or (fx< lim 0) (let ((rem (fx- lim (strbuf-len out))))
+                                         (or (fx<= clen rem) (and (fx<= (fxshr clen 1) rem) (fx<= (fx- clen (count-byte data pos cstart 30 0)) rem)))))))
         (if (not clean-ok) (res/Err "csv: output exceeds max-bytes")
           (let (((o1 !strbuf) (if (fx> clen 0) (flat-copy-clean out data pos cstart) out)))
             (if (fx< hit 0)
               (if (and (fx>= lim 0) (fx> (strbuf-len o1) lim)) (res/Err "csv: output exceeds max-bytes") (flat-fmt-done o1))
               (let* ((us (flat-find-us data hit dlen)) (is-eol (and (fx< (fx+ us 1) dlen) (fx= (byte data (fx+ us 1)) 30))))
-                (if (and (fx>= lim 0) (not (quote-cell-fits? data cstart us (fx- lim (strbuf-len o1)))))
-                  (res/Err "csv: output exceeds max-bytes")
+                (if (and (fx>= lim 0) (not (quote-cell-fits? data cstart us (fx- lim (strbuf-len o1))))) (res/Err "csv: output exceeds max-bytes")
                   (flat-fmt-stream (write-quoted-u64 (strbuf-push-byte! o1 34) data cstart us (if is-eol 2594 11298))
                     data (fx+ us (if is-eol 2 1)) dlen lim nil)))))))))
   ;; Serialize a CsvFlat table directly onto an affine strbuf and finalize to a string with zero intermediate rows.
   (def csv-flat-format-finish ((flat CsvFlat) (opts CsvOpts) (out !strbuf)) -> (res/Result str str)
-    (let ((sep (csvopts-delimiter opts)) (q (csvopts-quote-byte opts))
-          (nr (csvflat-nrows flat)) (s0 (strbuf-len out)) (max-b (csvopts-limit-bytes opts)))
+    (let ((sep (csvopts-delimiter opts)) (q (csvopts-quote-byte opts)) (nr (csvflat-nrows flat)) (s0 (strbuf-len out)) (max-b (csvopts-limit-bytes opts)))
       (cond
         ((not (valid-dialect? sep q)) (res/Err "csv: invalid delimiter or quote"))
         ((fx> nr (csvopts-limit-rows opts)) (res/Err "csv: output exceeds max-rows"))
         ((fx= nr 0) (flat-fmt-done out))
-        ((and (fx= (byte sep 0) 44) (fx= (byte q 0) 34) (not (csvopts-quote-all opts))
-              (not (csvopts-escape-formulas opts)) (not (csvopts-crlf opts)))
+        ((and (fx= (byte sep 0) 44) (fx= (byte q 0) 34) (not (csvopts-quote-all opts)) (not (csvopts-escape-formulas opts)) (not (csvopts-crlf opts)))
          (let* ((data (csvflat-data flat)) (dlen (csvflat-data-len flat)) (offs (csvflat-row-offs flat))
                 (room (fx- 67108864 s0)) (lim (fx+ s0 (if (fx< max-b room) max-b room)))
                 (flim (if (fx<= (fx+ (fx* dlen 3) 3) (fx- lim s0)) -1 lim))
@@ -1993,6 +1993,7 @@
                         (flat-check-lims data offs 0 nr 0 0 mc mcells mf (if (csvopts-strict-cols opts) -2 -1)
                                          (if (fx< flim 0) -1 (if (fx< lim s0) 0 (fx- lim s0))) bom?) "")))
            (cond ((fx> (len lerr) 0) (res/Err lerr))
-                 ((and (fx< flim 0) (not bom?) (fx= dlen (string-length data))) (flat-fmt-unlim out data 0))
+                 ((and (not bom?) (fx= dlen (string-length data)) (or (fx< flim 0) (and (fx>= flim s0) (fx<= flim 67108864))))
+                  (flat-fmt-fast out data 0 (if (fx< flim 0) -1 (fxor (fxshl flim 27) (fx- flim s0)))))
                  (t (flat-fmt-stream out data 0 dlen flim bom?)))))
         (t (res/Err "csv: csv-flat-format-finish supports standard comma/quote LF dialect"))))))
