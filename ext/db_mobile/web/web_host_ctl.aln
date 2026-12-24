@@ -31,8 +31,8 @@
       (let ((tag (read-u8 ptr off)) (p (fx+ off 1)))
         (cond
           ((fx<= tag 2) p)
-          ((or (fx= tag 3) (fx= tag 4)) (if (fx<= (fx+ p 8) end) (fx+ p 8) -1))
-          ((or (fx= tag 5) (fx= tag 6))
+          ((fx<= tag 4) (if (fx<= (fx+ p 8) end) (fx+ p 8) -1))
+          ((fx<= tag 6)
            (if (fx> (fx+ p 4) end) -1
              (let ((n (read-u32 ptr p))) (if (fx<= n (fx- end (fx+ p 4))) (fx+ (fx+ p 4) n) -1))))
           ((fx= tag 7)
@@ -115,13 +115,17 @@
       (let ((n (read-u32 ptr (fx+ off 1)))) (if (fx<= n (fx- end (fx+ off 5))) n -1))
       -1))
 
-  ;; Write MvNull at out+p; returns next offset or -1 on overflow.
-  (def- mw-null ((out int) (cap i64) (p i64)) -> i64 !ffi
-    (if (or (fx< p 0) (fx>= p cap)) -1 (progn (ffi-write-u8 out p 0) (fx+ p 1))))
+  ;; Write a complete one-byte value at out+p, or return -1 without writing on overflow.
+  (def- mw-tag ((out int) (cap i64) (p i64) (tag i64)) -> i64 !ffi
+    (if (or (fx< p 0) (fx>= p cap)) -1 (progn (ffi-write-u8 out p tag) (fx+ p 1))))
 
-  ;; Write MvBool at out+p; returns next offset or -1 on overflow.
+  ;; Emit MvNull.
+  (def- mw-null ((out int) (cap i64) (p i64)) -> i64 !ffi
+    (mw-tag out cap p 0))
+
+  ;; Emit MvFalse or MvTrue.
   (def- mw-bool ((out int) (cap i64) (p i64) (b bool)) -> i64 !ffi
-    (if (or (fx< p 0) (fx>= p cap)) -1 (progn (ffi-write-u8 out p (if b 2 1)) (fx+ p 1))))
+    (mw-tag out cap p (if b 2 1)))
 
   ;; Write MvInt (signed 61-bit) at out+p; returns next offset or -1 on overflow or out-of-range int.
   (def- mw-i64 ((out int) (cap i64) (p i64) (v int)) -> i64 !ffi
@@ -142,10 +146,9 @@
 
   ;; Write MvStr(5) or MvBytes(6) header + n copied bytes from src at out+p; returns next offset or -1.
   (def- mw-span ((out int) (cap i64) (p i64) (tag i64) (src int) (n i64)) -> i64 !ffi
-    (if (or (fx< p 0) (fx< n 0) (fx> (fx+ p (fx+ 5 n)) cap)) -1
-      (progn (ffi-write-u8 out p tag) (wc/write-u32-le! out (fx+ p 1) n)
-             (wc/copy-b! out (fx+ p 5) src 0 0 n)
-             (fx+ p (fx+ 5 n)))))
+    (if (or (fx< n 0) (fx> (fx+ p (fx+ 5 n)) cap)) -1
+      (let ((s (mw-word out cap p tag n)))
+        (if (fx< s 0) -1 (progn (wc/copy-b! out s src 0 0 n) (fx+ s n))))))
 
   ;; Write MvRec header (tag 8 + u32 field count) at out+p; returns next offset or -1 on overflow.
   (def- mw-rec ((out int) (cap i64) (p i64) (cnt i64)) -> i64 !ffi
@@ -168,10 +171,10 @@
   ;; Write key-blob literal id (from K; MvRec field key or constant value) as MvStr at out+p; returns next or -1.
   (def- mw-lit ((out int) (cap i64) (p i64) (id i64)) -> i64 !ffi
     (let ((n (fxand id 255)))
-      (if (or (fx< p 0) (fx> (fx+ p (fx+ 5 n)) cap)) -1
-        (progn (ffi-write-u8 out p 5) (wc/write-u32-le! out (fx+ p 1) n)
-               (wc/copy-label (ffi-ptr-add out (fx+ p 5)) (key-blob) (fxshr id 8) 0 n)
-               (fx+ p (fx+ 5 n))))))
+      (if (fx> (fx+ p (fx+ 5 n)) cap) -1
+        (let ((s (mw-word out cap p 5 n)))
+          (if (fx< s 0) -1
+            (progn (wc/copy-label (ffi-ptr-add out s) (key-blob) (fxshr id 8) 0 n) (fx+ s n)))))))
 
   ;; Return the byte length of the key starting at blob offset off before the next comma within rem bytes.
   (def- key-len ((s str) (off i64) (i i64) (rem i64)) -> i64
@@ -300,24 +303,33 @@
   (def- rec-len ((l i64)) -> i64
     (if (and (fx> l 0) (fx<= l 404)) l 0))
 
-  ;; Handle op 19: opfs_inspect_ed [edId, encName, aCls, sCls, fl, log1Sz, dB, cB, tB, s0B, s1B, l1H, postCreate]
-  ;; where postCreate is MvBool true iff the listing holds a post-create engine file (JS scans it via op 5 kind 9).
+  ;; Pack up to eight declared read statuses in order (true = unreadable) into the inspector's bitmap.
+  (def- edition-flags ((in int) (n i64) (p i64) (i i64) (fl i64)) -> i64 !ffi
+    (if (or (fx< p 0) (fx>= i 8) (fx>= (fx+ i 4) (read-u32 in 1))) fl
+      (edition-flags in n (mv-skip in n p 0) (fx+ i 1)
+                     (fxor fl (fxshl (mv-bool in n p 0) i)))))
+
+  ;; Op 19: [edId, encName, aCls, sCls, dest, cre, stb, slot0, slot1, log1Stat, files, log1Head, postCreate].
+  ;; Read statuses are bytes, true (unreadable) or null (absent). A nonneg integer log1Stat is a known size; any
+  ;; other non-null number or value is unreadable (bit 5), never absent.
   (def- ctl-opfs-inspect ((in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
     (let* ((o0 (mv-at in n 0 0)) (o1 (mv-at in n 0 1))
            (edl (mv-sp-len in n o0)) (nml (mv-sp-len in n o1))
-           (ac (arg-int in n 2 0)) (scl (arg-int in n 3 0)) (fl0 (arg-int in n 4 0)) (l1sz (arg-int in n 5 0))
-           (d0 (mv-sp-len in n (mv-at in n 0 6))) (t0 (mv-sp-len in n (mv-at in n 0 8)))
-           (dl (rec-len d0)) (cl (rec-len (mv-sp-len in n (mv-at in n 0 7)))) (tl (rec-len t0))
-           (h0 (fx= (mv-sp-len in n (mv-at in n 0 9)) 65536))
-           (h1 (fx= (mv-sp-len in n (mv-at in n 0 10)) 65536))
+           (ac (arg-int in n 2 0)) (scl (arg-int in n 3 0)) (l9 (mv-at in n 0 9)) (l1sz (mv-int in n l9 -1))
+           (d0 (mv-sp-len in n (mv-at in n 0 4))) (t0 (mv-sp-len in n (mv-at in n 0 6)))
+           (dl (rec-len d0)) (cl (rec-len (mv-sp-len in n (mv-at in n 0 5)))) (tl (rec-len t0))
+           (h0 (fx= (mv-sp-len in n (mv-at in n 0 7)) 65536))
+           (h1 (fx= (mv-sp-len in n (mv-at in n 0 8)) 65536))
            (l1o (mv-at in n 0 11)) (l1p (mv-sp-ptr in n l1o)) (l1l (mv-sp-len in n l1o))
-           (fl (if (fx= (mv-bool in n (mv-at in n 0 12) 0) 1) (fxor fl0 512) fl0)))
+           (tg (if (fx< l9 0) 0 (read-u8 in l9)))
+           (fl (fx+ (cond ((fx>= l1sz 0) 256) ((fx> tg 0) 32) (t 0)) (fxshl (mv-bool in n (mv-at in n 0 12) 0) 9)))
+           (fl (edition-flags in n (mv-at in n 0 4) 0 fl)))
       (if (or (fx< edl 0) (fx> edl 16) (fx< nml 0) (fx> nml 240))
         -1
         (let* ((pkt sc) (insp-sc (ffi-ptr-add sc 135168)) (res (ffi-ptr-add sc 136192)))
           (ffi-zeroize! pkt 32)
           (wc/write-u32-le! pkt 0 fl) (ffi-write-u8 pkt 4 (fxand ac 255)) (ffi-write-u8 pkt 5 (fxand scl 255))
-          (ffi-write-u8 pkt 6 edl) (ffi-write-u8 pkt 7 nml) (ffi-write-u64 pkt 8 l1sz)
+          (ffi-write-u8 pkt 6 edl) (ffi-write-u8 pkt 7 nml) (ffi-write-u64 pkt 8 (if (fx< l1sz 0) 0 l1sz))
           (ffi-write-u16 pkt 16 dl)
           (ffi-write-u16 pkt 18 cl)
           (ffi-write-u16 pkt 20 tl)
@@ -325,10 +337,10 @@
           (if (and (fx>= l1l 6) (fx<= l1l 404)) (progn (wc/copy-b! pkt 24 l1p 0 0 6) (ffi-write-u8 pkt 30 1) 0) 0)
           (let* ((p 32)
                  (p (copy-opt-span in n 0 pkt p 16)) (p (copy-opt-span in n 1 pkt p 240))
-                 (p (copy-opt-span in n 6 pkt p 404)) (p (copy-opt-span in n 7 pkt p 404))
-                 (p (copy-opt-span in n 8 pkt p 404))
-                 (p (if h0 (copy-opt-span in n 9 pkt p 65536) p))
-                 (p (if h1 (copy-opt-span in n 10 pkt p 65536) p)))
+                 (p (copy-opt-span in n 4 pkt p 404)) (p (copy-opt-span in n 5 pkt p 404))
+                 (p (copy-opt-span in n 6 pkt p 404))
+                 (p (if h0 (copy-opt-span in n 7 pkt p 65536) p))
+                 (p (if h1 (copy-opt-span in n 8 pkt p 65536) p)))
             (if (not (fx= (wo/web-opfs-inspect-ed pkt p insp-sc res 32) 0))
               -1
               (inspect-rec res (ffi-ptr-add sc 136256) (mv-sp-ptr in n o0) edl (mv-sp-ptr in n o1) nml
@@ -598,8 +610,8 @@
   ;; Dispatch ops 0..10 (ABI probe, strings, enums, scalar queries, ADML frame check).
   (def- ctl-lo ((op i64) (in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
     (cond
-      ;; ABI 12 requires op 52 for seal prefix, selection and WAL header replies.
-      ((fx= op 0) (mw-num out cap 0 12))
+      ;; ABI 13 adds a request-bound verifier for the segment read plan.
+      ((fx= op 0) (mw-num out cap 0 13))
       ((fx= op 1)
        (let ((rl (wc/web-err-str (arg-int in n 0 -1) (arg-int in n 1 0) (ffi-ptr-add out 5) (fx- cap 5))))
          (if (fx< rl 0) -1 (progn (ffi-write-u8 out 0 5) (wc/write-u32-le! out 1 rl) (fx+ 5 rl)))))
@@ -879,14 +891,14 @@
   ;; Op 38 plans a bounded OPEN read before allocation: -1 mismatch, -2 stream, else bytes to read.
   ;; Unknown plain sizes above one chunk retain the empty LOAD sentinel. Sealed lengths include envelope overhead.
   (def- open-seg-read ((in int) (n i64)) -> i64 !ffi
-    (let ((sealed (mv-bool in n (mv-at in n 0 0) -1)) (expected (arg-int in n 1 -1)) (size (arg-num in n 2 nil)))
-      (cond
-        ((or (fx< sealed 0) (fx< expected 0) (fx< size 0) (not (fx= n 24)) (not (fx= (read-u32 in 1) 3))) -1)
-        ((fx= sealed 1) (if (fx> size 67371192) -1 size))
-        ((fx= expected 0) (if (fx> size 1048576) 0 size))
-        ((not (fx= size expected)) -1)
-        ((fx> size 1048576) -2)
-        (t size))))
+    (if (or (not (fx= n 24)) (not (list-ge-p in n 0 3)) (not (fx= (read-u32 in 1) 3))) -1
+      (let ((sealed (mv-bool in n 5 -1)) (expected (mv-int in n 6 -1)) (size (mv-f64-int in n 15 nil -1)))
+        (cond
+          ((or (fx< sealed 0) (fx< expected 0) (fx< size 0)) -1)
+          ((fx= sealed 1) (if (fx> size 67371192) -1 size))
+          ((and (not (fx= expected 0)) (not (fx= size expected))) -1)
+          ((fx<= size 1048576) size)
+          (t (if (fx= expected 0) 0 -2))))))
 
   ;; Dispatch protocol ops 30..38 (schema, query, create/open opts, sync and maintain policy). Op 34 takes openVerify
   ;; as null, an enum MvStr, or a safe-integer JS Number, and segFormat as null, a JS Number, or a non-zero MvInt;
@@ -1126,6 +1138,9 @@
       ((fx<= op 50) (seal-prefix op in-ptr in-len sc out cap))
       ((fx= op 51) (if (check-plan-reply in-ptr in-len out cap) 0 -1))
       ((fx= op 52) (if (seal-reply-p in-ptr in-len cap) 0 -1))
+      ((fx= op 53)
+       (if (and (fx= in-len 9) (mv-int-p in-ptr in-len 0)
+                (fx= (wc/canon-i61-val in-ptr 1) (open-seg-read out cap))) 0 -1))
       (t -1)))
 
   ;; Unified C-ABI control entrypoint: decodes the op's MvList (op 44: the raw stats body, also an MvList) at
@@ -1136,10 +1151,11 @@
   ;; before returning (the host only wipes scratch after failed calls). The in, sc and out spans must be pairwise
   ;; non-overlapping: ops read input while writing scratch and output. Internal op 51 reads the existing plan
   ;; reply as input and the original request at out[0..cap). Op 52 reads only the seal reply, with the originating
-  ;; op in cap instead of an output length. Both checks return exactly 0 on success and write neither span.
+  ;; op in cap. Op 53 checks a segment read plan against the request at out[0..cap). These checks are read-only.
   (def web-ctl ((op i64) (in-ptr int) (in-len i64) (sc int) (out int) (cap i64)) -> i64 !ffi
     (if (ffi-ptr-null? sc) -1
-      (let ((r (if (or (ffi-ptr-null? in-ptr) (ffi-ptr-null? out) (fx<= in-len 0) (fx< cap 16)) -1
+      (let ((r (if (or (ffi-ptr-null? in-ptr) (ffi-ptr-null? out) (fx<= in-len 0)
+                       (and (fx< cap 16) (not (fx= op 53)))) -1
                  (ctl-route op in-ptr in-len sc out cap))))
         (ffi-zeroize! sc (sc-used op))
         r))))

@@ -17,9 +17,13 @@ const isNotFound = (e) => Boolean(e && (e.name === 'NotFoundError' || e.code ===
 const isTypeMis = (e) => Boolean(e && e.name === 'TypeMismatchError');
 const closeQuiet = (h) => { try { h.close(); } catch {} };
 const rmQuiet = async (d, n) => { try { await d.removeEntry(n); } catch {} };
-const rmEntry = async (d, n, ctx, opts) => {
+const rmEntry = async (d, n, ctx, opts, fileOnly = false) => {
   try { await d.removeEntry(n, opts); }
-  catch (e) { if (!isNotFound(e)) throw dbErr('persist-failed', `${ctx}: ${errMsg(e)}`); }
+  catch (e) {
+    if (isNotFound(e)) return;
+    const corrupt = fileOnly && (e?.name === 'InvalidModificationError' || isTypeMis(e));
+    throw dbErr(corrupt ? 'database-corrupt' : 'persist-failed', `${ctx}: ${errMsg(e)}`);
+  }
 };
 async function openSyncHandle(dir, fn, opts = {}) {
   const { create = false, soft = false, notFoundCode = 'persist-failed', ctx = 'open', details } = opts;
@@ -238,19 +242,17 @@ export class OpfsAdapter {
   }
   _openRead(d, fn) { return openSyncHandle(d, fn, { soft: true }); }
   _closeRead(sh) { closeQuiet(sh); }
-  async _readFileVal(d, fn, opts = null, off = null, maxL = null) {
+  async _readFileVal(d, fn, opts = null) {
     const op = await this._openRead(d, fn);
     if (op.kind !== 'ok') return op;
     try {
       const { sh } = op, sz = sh.getSize();
       if (opts === 'stat') return { kind: 'size', size: sz };
+      if (!(Number.isSafeInteger(sz) && sz >= 0)) return { kind: 'unreadable', badSize: true };
       const ex = typeof opts === 'number' ? opts : opts?.exactBytes, mx = opts?.maxBytes;
       const skip = (ex != null && sz !== ex) || (mx != null && sz > mx);
-      const n = off === null ? sz : Math.max(0, Math.min(maxL, sz - off));
-      const bytes = this._readSh(sh, off ?? 0, skip ? 0 : n);
-      if (bytes === null) return { kind: 'unreadable' };
-      return off === null ? { kind: 'ok', bytes, actualSize: sz }
-        : { kind: 'ok', bytes, totalSize: sz, done: off + bytes.length >= sz };
+      const bytes = this._readSh(sh, 0, skip ? 0 : sz);
+      return bytes === null ? { kind: 'unreadable' } : { kind: 'ok', bytes };
     } catch (err) { return { kind: 'unreadable', err }; }
     finally { closeQuiet(op.sh); }
   }
@@ -260,7 +262,6 @@ export class OpfsAdapter {
       return !n || sh.read(b, { at: off }) === n ? b : null;
     } catch { return null; }
   }
-  _readFileChunk(d, fn, off, maxL) { return this._readFileVal(d, fn, null, off, maxL); }
   _statFileVal(d, fn) { return this._readFileVal(d, fn, 'stat'); }
   async _listDirVal(d) {
     try { const files = []; for await (const [n] of d.entries()) files.push(n); return { kind: 'ok', files }; }
@@ -314,6 +315,8 @@ export class OpfsAdapter {
     ];
     const log1HeadRv = !fast && log1Stat.kind === 'size' && log1Stat.size === 100
       ? await this._readFileVal(edDir, 'log-1.adml', 100) : null;
+    const badStat = log1Stat.kind === 'size' && !(Number.isSafeInteger(log1Stat.size) && log1Stat.size >= 0);
+    if (badStat || log1HeadRv?.badSize) throw dbErr('unknown-outcome', `${edDirName} log-1.adml size`);
     const cl = C.inspectEditionWasm(edId, encName, this._durabilityClass, this._strongestRootClass,
       { destRv, creRv, stbRv, slot0Rv, slot1Rv, log1Stat, log1HeadRv, filesLv });
     return { edDirName, edId, edDir, ...cl, stbInvalidPresent: stbRv.kind === 'ok' && !cl.stbValid,
@@ -337,13 +340,7 @@ export class OpfsAdapter {
       if ((h?.kind ?? 'file') !== 'file') throw dbErr('database-corrupt', `non-file ${n}`);
       toRemove.push(n);
     }
-    for (const tgt of toRemove) {
-      try { await dir.removeEntry(tgt, { recursive: false }); } catch (e) {
-        if (isNotFound(e)) continue;
-        const c = (e?.name === 'InvalidModificationError' || isTypeMis(e)) ? 'database-corrupt' : 'persist-failed';
-        throw dbErr(c, `rm ${tgt}: ${errMsg(e)}`);
-      }
-    }
+    for (const tgt of toRemove) await rmEntry(dir, tgt, `rm ${tgt}`, { recursive: false }, true);
     if (toRemove.length > 0) this.invalidateSpaceSample();
   }
   async removeGarbageEdition(nd, ed) { await rmEdDir(this, nd, ed, null); }
@@ -355,19 +352,14 @@ export class OpfsAdapter {
     await rmEntry(ed.edDir, '.created', 'rm .created'); this.invalidateSpaceSample();
     await rmEdDir(this, nd, ed, '.destroying');
   }
-  _edSums(eds) { // op 20 input rows: Wasm op 19's `sum`, else the same ten fields packed from the edition
-    return eds.map((e) => ('sum' in e ? e.sum : [e.stateId, e.rec?.mode ?? 0, e.rec?.cls ?? 0, e.gate?.ok ? 1 : 0,
-      e.gate?.mode ?? 0, e.gate?.cls ?? 0, e.gate?.alreadyDestroying ? 1 : 0,
-      (e.destRv?.kind === 'ok' ? 1 : 0) | (e.stbValid ? 2 : 0) | (e.stbInvalidPresent ? 4 : 0),
-      e.destroyRec?.mode ?? 0, e.destroyRec?.cls ?? 0]));
-  }
   // Run a Wasm op 20 lifecycle plan (0=CREATE, 1=OPEN, 2=DESTROY, 3=STABILIZE; returns OPEN's selected index): one
   // call per pass per chunk of 4096 summaries; the last arg opts into op 51 checks against the full edition count.
   async _execPlan(op, nd, eds, encName) {
     const dc = this._durabilityClass & 0xff;
     for (let p = 0, c = 0, np = -1; p >= 0; p = np) {
       for (let i = 0; i === 0 || i < eds.length; i += 4096) {
-        const sums = this._edSums(eds.slice(i, i + 4096)), last = i + 4096 >= eds.length;
+        const sums = eds.slice(i, i + 4096).map((e) => Object.hasOwn(e, 'sum') ? e.sum : undefined);
+        const last = i + 4096 >= eds.length;
         const r = C.wcCtl(20, [op, dc, sums, null, p, c, i, last, eds.length]) ?? [6n], e0 = r[0];
         if (e0 !== 0n)
           throw dbErr(typeof e0 === 'bigint' ? C.planErrName(Number(e0)) : 'protocol-error', `lifecycle ${op} (${e0})`);

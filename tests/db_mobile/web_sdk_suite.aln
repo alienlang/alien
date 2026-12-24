@@ -901,7 +901,7 @@
     "  'W9D: 4097 garbage editions destroyed cleanly');\n"))
 
 ;; JS for Suite 36 part G: fault-injected fake web_codec exports (`fiRun`) checking invalid replies,
-;; nonpositive replies and dynOut aliasing wipe/free discipline under ctl ABI v12.
+;; nonpositive replies and dynOut aliasing wipe/free discipline.
 (def- w9d-probe-fault-js () -> str
   (cat
     "const fiMem = new WebAssembly.Memory({ initial: 40 });\n"
@@ -928,7 +928,7 @@
     "  adm_web_clamp_free: () => 0n,\n"
     "  adm_web_ctl(op, _i, _il, sc, out, cap) {\n"
     "    if (op === 0) {\n"
-    "      fiU8.set([9, 12, 0, 0, 0], out);\n"
+    "      fiU8.set([9, 13, 0, 0, 0], out);\n"
     "      return 5;\n"
     "    }\n"
     "    fiU8[sc + 190000] = 0xaa; fiU8[out + cap - 1] = 0xbb;\n"
@@ -1371,14 +1371,9 @@
     "  WebAssembly.Instance = injectCtl(ret, target);\n"
     "  try { C.initWebCodec(wcB); return 'ok'; } catch (e) { return e.code; } finally { WebAssembly.Instance = RealInst; }\n"
     "};\n"
-    "const stale11 = (x, a) => {\n"
-    "  const r = x.adm_web_ctl(0, ...a);\n"
-    "  new DataView(x.memory.buffer, a[3], r).setUint32(1, 11, true);\n"
-    "  return r;\n"
-    "};\n"
-    "chk(initAs(stale11) === 'unsupported-platform' && C.wcCtl(0, []) === 12, 'reject stale ABI 11, retain 12');\n"
-    "chk([6, 7, 8, 9, 10, 13].every((v) => initAs(vN(v)) === 'unsupported-platform' && C.wcCtl(0, []) === 12)\n"
-    "  && initAs(vN(12)) === 'ok' && C.hasWebCodec(), 'reject v6-v10/v13, accept v12 at init');\n"
+    "chk([6, 7, 8, 9, 10, 11, 12, 14].every((v) =>\n"
+    "  initAs(vN(v)) === 'unsupported-platform' && C.wcCtl(0, []) === 13)\n"
+    "  && initAs(vN(13)) === 'ok' && C.hasWebCodec(), 'reject stale and future ctl ABI, accept ABI 13');\n"
     "C.initWebCodec(wcB);\n"
     "chk(initAs(() => -1) === 'unsupported-platform' && initAs(v1) === 'unsupported-platform' && C.hasWebCodec()\n"
     "  && C.wcCtl(44, [1n, 2n, 0n, 0n, false, true]).poisoned === true, 'W10N: old ABI keeps prior codec');\n"
@@ -1421,7 +1416,7 @@
     "  && C.checkSyncPolicy(true, undefined, 0, 2, 1).outDir === 1 && C.checkSyncPolicy(true, null, 0n, 7).rc === -3\n"
     "  && C.checkSyncPolicy(false, null, 0n, {}, null).rc === -1 && C.checkSyncPolicy(true, 1, 1n, NaN).rc === -1,\n"
     "  'W11T: op 36 raw reqSealed/direction args (non-bool reqSealed unset, unserializable dirs rejected)');\n"
-    "const insp = (f) => C.wcCtl(19, ['0000000000000001', 'db', 1, 1, 0, 0, null, null, null, null, null, null, f]);\n"
+    "const insp = (f) => C.wcCtl(19, ['0000000000000001', 'db', 1, 1, ...Array(8).fill(null), f]);\n"
     "chk(insp(true).stateId !== insp(false).stateId && insp(['log-2.adml']).stateId === insp(false).stateId\n"
     "  && insp(1).stateId === insp(false).stateId, 'W11T: op 19 takes a postCreate MvBool (file lists ignored)');\n"
     "const mem = mkMem(), h = new AlienDBWorkerHost({ storage: mem.storage, locks: mem.locks,\n"
@@ -1492,7 +1487,7 @@
     "C.initWebCodec(wcB);\n"
     "}\n"))
 
-;; JS for Suite 37 part E: ctl ABI v12 Wasm-owned scratch wipes (bounded per op), op 0 version and op 20 wipe bounds
+;; JS for Suite 37 part E: Wasm-owned scratch wipes (bounded per op), op 0 version and op 20 wipe bounds
 ;; (op 20 stages its packed editions in out: a mid-array edition failure wipes exactly out[0..24) and leaves sc).
 (def- w12d-wipe-probe-js () -> str
   (cat
@@ -1521,7 +1516,7 @@
     "    const req = mvL(rawLsn(cut), rawLsn(dur), mvL(...ring.map((p) => mvL(...p.map(rawLsn)))));\n"
     "    chk(ctl(39, req) === -1 && scWiped(20) && wm().subarray(outP, outP + 99).every((v) => v === 0xaa),\n"
     "      `bad replay LSN emitted output or left scratch: ${cut}/${dur}/${ring}`);\n"
-    "    if (bad < 0n) chk(C.wcCtl(39, [cut, dur, ring]) === undefined && C.wcCtl(0, []) === 12,\n"
+    "    if (bad < 0n) chk(C.wcCtl(39, [cut, dur, ring]) === undefined && C.wcCtl(0, []) === 13,\n"
     "      `bad replay LSN poisoned codec: ${cut}/${dur}/${ring}`);\n"
     "  }\n"
     "}\n"
@@ -1535,9 +1530,9 @@
     "const r37 = ctl(37, mvL(mvI(30))), w37 = scWiped(0);\n"
     "const r19 = ctl(19, mvL([5, 0, 0, 0, 0], [5, 0, 0, 0, 0])), w19 = scWiped(136320);\n"
     "const r19e = ctl(19, mvL([5, ...u32(17), ...new Array(17).fill(48)], [5, 0, 0, 0, 0])), w19e = scWiped(136320);\n"
-    "chk(r0 === 5 && v0 === '9,12,0,0,0' && r3 > 0 && w3 && r20 > 0 && w20 && r20e > 0 && w20e && r37 === 1 && w37\n"
+    "chk(r0 === 5 && v0 === '9,13,0,0,0' && r3 > 0 && w3 && r20 > 0 && w20 && r20e > 0 && w20e && r37 === 1 && w37\n"
     "  && r19 > 0 && w19 && r19e === -1 && w19e && r20m === -1 && w20m,\n"
-    "  `W13B: ctl ABI v12 Wasm-owned bounded scratch wipes (${[r0, r3, r20, r20e, r37, r19, r19e, r20m]})`);\n"
+    "  `W13B: Wasm-owned bounded scratch wipes (${[r0, r3, r20, r20e, r37, r19, r19e, r20m]})`);\n"
     "}\n"))
 
 ;; JS for Suite 37 part F: op 34 OPEN_BEGIN tail, op 37 raw maintain acts, op 20 metadata file names,
@@ -1761,7 +1756,7 @@
     "  `W12D: fixed-arity RPC payloads ignore extra arguments (${sent.join('|')})`);\n"
     "}\n"))
 
-;; JS for Suite 37 part H: ctl ABI v12 resumable op 20 passes (check passes before any action, global indices,
+;; JS for Suite 37 part H: resumable op 20 passes (check passes before any action, global indices,
 ;; fail-closed pass/carry/base/last/scCap inputs), per-pass Wasm call and getter counts, and > 4096-edition
 ;; OPEN cleanup parity with the single-chunk plan (best-effort garbage, atomic durability check, finish first).
 (def- w13b-plan-probe-js () -> str
@@ -2027,7 +2022,7 @@
     "chk([1, 64].every((n) => C.segKindFromAdms(over(adms, 9, n), 9) === 3\n"
     "  && C.checkAdmlFrame(over(adml, 24, n)).opcode === 16), 'W16M: parsers ignore a shadowed byteLength');\n"))
 
-;; JS for Suite 37 part I: seeded random ADMP values shared by the ABI v12 probes and both modes of the walker:
+;; JS for Suite 37 part I: seeded random ADMP values shared by the ctl probes and both modes of the walker:
 ;; snapshotMv equals its input (frozen lists, owned bytes, -0, BOM, exact size limit) and fails closed on bad input.
 (def- w13q-walk-probe-js () -> str
   (cat
@@ -2205,12 +2200,9 @@
     "  && e0.stbInvalidPresent === false, 'W13Q: openPrepare keeps stableValid and stbInvalidPresent');\n"
     "e0.sum = undefined;\n"
     "const noSum = await h.adapter._execPlan(2, {}, [e0], en).then(() => 'ok', (e) => e.code);\n"
-    "const full = { stateId: 3, rec: { mode: 1, cls: 2 }, stbValid: true, stbInvalidPresent: true,\n"
-    "  gate: { ok: true, mode: 2, cls: 1, alreadyDestroying: true }, destRv: { kind: 'ok' },\n"
-    "  destroyRec: { mode: 2, cls: 2 } };\n"
-    "const bare = JSON.stringify(h.adapter._edSums([{ stateId: 5 }, full]));\n"
-    "chk(bare === JSON.stringify([[5, 0, 0, 0, 0, 0, 0, 0, 0, 0], edSum(full)])\n"
-    "  && bare.endsWith('[3,1,2,1,2,1,1,7,2,2]]'), `W13Q: an edition without sum packs its own fields (${bare})`);\n"
+    "delete e0.sum;\n"
+    "const missing = await h.adapter._execPlan(2, {}, [e0], en).then(() => 'ok', (e) => e.code);\n"
+    "chk(missing === 'bad-argument', 'a missing Wasm summary fails closed');\n"
     "const still = (await eds()).length; await h.destroy('q13');\n"
     "chk(s0 === '2,1,1,1,1,1,0,2,0,0' && noSum === 'bad-argument' && still === 1 && (await eds()).length === 0,\n"
     "  `W13Q: live edition summary drives destroy; an undefined one fails closed (${s0}; ${noSum}; ${still})`);\n"
@@ -2311,8 +2303,8 @@
     "      `reject plan before read: ${size}/${expected}/${n}`);\n"
     "  }\n"
     "  size = 500;\n"
-    "  chk(await load(size) === 'ok' && plans === 6 && reads.at(-1).join() === '0,500'\n"
-    "    && calls.at(-1)[1][2].length === size && closes === 16, 'exact small read bypasses op 38');\n"
+    "  chk(await load(size) === 'database-corrupt' && plans === 7 && closes === 16,\n"
+    "    'even exact small reads reject a forged plan');\n"
     "} finally { C.initWebCodec(wcB); }\n"
     "size = 2 * chunk + 17;\n"
     "chk(await load(size) === 'ok' && closes === 17 && calls.slice(-3).every(([op, args, first], i) =>\n"
@@ -2357,10 +2349,90 @@
     "  for (const b of [lo - 1, lo, hi, hi + 1]) check([lead, b, ...v.slice(2)], b >= lo && b <= hi);\n"
     "}\n"
     "for (const b of [128, 191, 192, 193, 245, 255]) check([b, 128, 128, 128], false);\n"
+    "const req = C.admqEncode(C.OP.GET, [12n, true]), resp = C.admrEncode(0, [31n, 'ok']);\n"
+    "const ta = Object.getPrototypeOf(Uint8Array.prototype);\n"
+    "const saved = Object.getOwnPropertyDescriptor(ta, 'byteLength');\n"
+    "let touched = 0;\n"
+    "Object.defineProperty(ta, 'byteLength', { configurable: true, get() { touched++; return 0; } });\n"
+    "try { chk(C.admqDecode(req).body[0] === 12n && C.admrDecode(resp).body[0] === 31n && !touched,\n"
+    "  'ADMQ/ADMR decoders use intrinsic lengths for input, snapshot and body'); }\n"
+    "finally { Object.defineProperty(ta, 'byteLength', saved); }\n"
     "const text = 'a\\u07ff\\u0800\\u{10ffff}'.repeat(20000), raw = C.admrEncode(0, text);\n"
     "const seed = C.crc32c(raw, 0, 19), tail = C.crc32cUpdate(seed, raw, 19, raw.length, true);\n"
     "chk(C.admrDecode(raw).body === text && tail === C.crc32c(raw), 'long mixed UTF-8 and seeded chunk CRC');\n"
     "}\n"))
+
+;; Drive subscribe() on a stub transport (deep backlog, polluted prototype) and lifecycle ops over bad log sizes.
+(def- queue-open-probe-js () -> str
+  (cat
+    "{\n"
+    "let obs; const calls = [], tp = { call: async (cmd, a) => { calls.push(`${cmd}:${a.subId}`); },\n"
+    "  subscribeStream: async (id, spec, o) => { obs = o; return { subscriptionId: 7n }; } };\n"
+    "const db = new AlienDBMobile(tp, { dbId: 1n }), N = 80000;\n"
+    "let it = db.subscribe({})[Symbol.asyncIterator](), bad = 0;\n"
+    "for (let i = 0; i < N; i++) obs.emit(i);\n"
+    "const t0 = Date.now();\n"
+    "for (let i = 0; i < N; i++) if ((await it.next()).value !== i) bad++;\n"
+    "const ms = Date.now() - t0;\n"
+    "chk(!bad && ms < 5000, `subscribe drains a ${N} event backlog in order and linearly (${ms} ms, ${bad})`);\n"
+    "await it.return();\n"
+    "const hostile = { type: 'bytes', pull: 1, size: 1, highWaterMark: -1, mode: 'byob' }, got = [];\n"
+    "for (const [k, value] of Object.entries(hostile))\n"
+    "  Object.defineProperty(Object.prototype, k, { configurable: true, writable: true, value });\n"
+    "try {\n"
+    "  it = db.subscribe({})[Symbol.asyncIterator]();\n"
+    "  const waiting = it.next();\n"
+    "  obs.emit('a'); obs.emit('b'); got.push((await waiting).value, (await it.next()).value);\n"
+    "  const last = it.next(), after = it.next();\n"
+    "  obs.end('gone');\n"
+    "  const fin = (await last).value;\n"
+    "  got.push(fin.type, fin.reason, (await after).done, (await it.next()).done);\n"
+    "  it = db.subscribe({})[Symbol.asyncIterator]();\n"
+    "  got.push((await it.return()).done, (await it.next()).done);\n"
+    "  await db.close();\n"
+    "} finally { for (const k of Object.keys(hostile)) delete Object.prototype[k]; }\n"
+    "chk(got.join() === 'a,b,closed,gone,true,true,true,true' && calls.slice(-2).join() ===\n"
+    "  'unsubscribe:7,close:undefined', `subscribe ignores Object.prototype pollution (${got}; ${calls})`);\n"
+    "const absent = { kind: 'absent' }, state = (log1Stat) => C.inspectEditionWasm('00000000000000ab', 'db', 1, 1,\n"
+    "  { destRv: absent, creRv: absent, stbRv: absent, slot0Rv: absent, slot1Rv: absent, log1Stat,\n"
+    "    filesLv: { kind: 'ok', files: [] } }).stateId;\n"
+    "const states = [-1, -100, 1.5, NaN, undefined, 2 ** 60].map((size) => state({ kind: 'size', size }));\n"
+    "chk(state(absent) === 5 && states.join() === '1,1,1,1,1,1', `invalid log size is unreadable (${states})`);\n"
+    "const mem = mkMem(), h = new AlienDBWorkerHost({ storage: mem.storage, locks: mem.locks });\n"
+    "const o = { name: 'neglog', profile: 'core', wasmBytes: coreBytes, tables: [{ id: 1n, name: 't', version: 1n,\n"
+    "  pkColumn: 'id', columns: [{ id: 1n, name: 'id', type: 'i64' }] }] };\n"
+    "await h.create(o);\n"
+    "const { nd, eds: [{ edDir, edDirName }] } = await h.adapter._loadNameEditions('neglog');\n"
+    "for await (const [n] of edDir.entries()) if (n !== 'log-1.adml') await edDir.removeEntry(n);\n"
+    "(await (await edDir.getFileHandle('log-1.adml', { create: true })).createSyncAccessHandle()).truncate(-1);\n"
+    "const slot = await h.adapter._readFileVal(edDir, 'log-1.adml', 65536);\n"
+    "const destroy = await h.destroy('neglog').then(() => 'ok', (e) => e.code);\n"
+    "const code = await h.open(o).then(() => 'ok', (e) => e.code), left = [];\n"
+    "for await (const [n] of (await nd.getDirectoryHandle(edDirName)).entries()) left.push(n);\n"
+    "chk(slot.kind === 'unreadable' && code === 'unknown-outcome' && destroy === code\n"
+    "  && left.join() === 'log-1.adml',\n"
+    "  `negative log size keeps the edition (${slot.kind}; ${code}; ${destroy}; ${left})`);\n"
+    "const two = { ...o, name: 'twostat' }; await h.create(two);\n"
+    "const { nd: nd2, eds: [ed2] } = await h.adapter._loadNameEditions('twostat');\n"
+    "const snap = async () => {\n"
+    "  const d = await nd2.getDirectoryHandle(ed2.edDirName), names = [];\n"
+    "  for await (const [n] of d.entries()) names.push(n);\n"
+    "  const sh = await (await d.getFileHandle('log-1.adml')).createSyncAccessHandle();\n"
+    "  const b = new Uint8Array(sh.getSize()); sh.read(b); return `${names.sort()} ${b}`;\n"
+    "};\n"
+    "let bad2, seen; const all = await snap(), openRead = h.adapter._openRead;\n"
+    "h.adapter._openRead = async function (d, fn) {\n"
+    "  const op = await openRead.call(this, d, fn);\n"
+    "  if (d.name !== ed2.edDirName || fn !== 'log-1.adml') return op;\n"
+    "  return { kind: 'ok', sh: { ...op.sh, getSize: () => (seen++ % 2 ? bad2 : 100) } };\n"
+    "};\n"
+    "for (bad2 of [-1, NaN, 1.5]) for (const [op, run] of Object.entries({ open: () => h.open(two),\n"
+    "  create: () => h.create(two), destroy: () => h.destroy('twostat') })) {\n"
+    "  seen = 0;\n"
+    "  const got = await run().then(() => 'ok', (e) => e.code), stats = seen;\n"
+    "  chk(got === 'unknown-outcome' && stats === 2 && await snap() === all,\n"
+    "    `second log size ${bad2} on ${op} keeps the edition (${got}, ${stats} stats)`);\n"
+    "}}\n"))
 
 ;; Run Suite 37 Wave 10N MvRec Wasm result shaping, stats shape op 44 & op 30 validation regressions.
 (def- run-w10n-probe ((root str) (js-bin str) (wasm-dir str)) -> i64 (!io !exec !try)
@@ -2377,7 +2449,7 @@
                  (mk-mem-js) (ed-sum-js) (w10n-probe-codec-js) (w10n-probe-abi-js) (w10n-probe-live-js) (w11t-probe-js)
                  (w12d-wipe-probe-js) (w12d-policy-probe-js) (w12d-cap-probe-js) (w12d-budget-probe-js)
                  (w13b-plan-probe-js) (w13q-walk-probe-js) (w13q-charge-probe-js) (w13q-sum-probe-js)
-                 (seal/probes) (recovery-probe-js) (recovery-worker-js) (utf8-probe-js)
+                 (seal/probes) (recovery-probe-js) (recovery-worker-js) (utf8-probe-js) (queue-open-probe-js)
                  "console.log('W10N_OK');\n"))
          (res (sh/exec-cmd (list js-bin "--input-type=module" "-e" code wasm-dir) "")))
     (chk (and (fx= (at res 0) 0) (equal (s/rstrip-nl (at res 1)) "W10N_OK"))

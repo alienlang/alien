@@ -423,18 +423,10 @@ export class AlienDBWorkerHost {
     try {
       try { size = sh.getSize(); }
       catch { throw dbErr('persist-failed', `size ${nm}`); }
-      if (!Number.isSafeInteger(size) || size < 0) throw dbErr('database-corrupt', `${nm} size`);
-      const exact = exp === size || (typeof exp === 'bigint' && Number(exp) === size);
-      let len = size;
-      if (sealSt || !exact || size > WEB_CHUNK_BYTES) {
-        const n = C.wcCtl(38, [!!sealSt, exp, size]);
-        if (!sealSt && exact && size > WEB_CHUNK_BYTES && n === -2n) return this._loadChunked(br, nm, size, sh);
-        const unknown = exp === 0n || exp === 0;
-        if (!sealSt && unknown && size > WEB_CHUNK_BYTES) len = 0;
-        if (n !== BigInt(len) || len > (sealSt ? 67371192 : WEB_CHUNK_BYTES)
-            || (!sealSt && !unknown && !exact)) throw dbErr('database-corrupt', `${nm} size`);
-      }
-      sb = a._readSh(sh, 0, len);
+      const n = C.wcCtlIn(38, [!!sealSt, exp, size]);
+      if (n === -2n) return this._loadChunked(br, nm, size, sh);
+      if (n == null || n < 0n) throw dbErr('database-corrupt', `${nm} size`);
+      sb = a._readSh(sh, 0, Number(n));
       if (!sb) throw dbErr('persist-failed', `load ${nm}`);
     } finally { a._closeRead(sh); }
     if (sealSt) {
@@ -902,9 +894,8 @@ export class AlienDBWorkerHost {
   }
   async close(id) {
     const db = this._openDbs.get(id); if (!db) return;
-    if (db.drainPromise) { await db.drainPromise; return; }
-    if (db.closePromise) return await db.closePromise;
-    if (db.closed) return;
+    const pending = db.drainPromise ?? db.closePromise;
+    if (pending || db.closed) return pending;
     db.closing = true;
     db.closePromise = (async () => {
       let durErr = null, closeErr = null, done = false;

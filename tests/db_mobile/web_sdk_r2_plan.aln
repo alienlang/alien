@@ -258,8 +258,9 @@
           (call (field (field (ref "r31") "session") "writeFileChunk") "seg-77-0.adms" 4096
             (call (field (new (ref "Uint8Array") 2048) "fill") 66))))
       (await (call (field (ref "d31") "close")))
-      (bind "rd1" (await (call (field (field (ref "h31") "adapter") "_readFileChunk") (ref "edDir") "seg-77-0.adms" 0 4096)))
-      (bind "rd2" (await (call (field (field (ref "h31") "adapter") "_readFileChunk") (ref "edDir") "seg-77-0.adms" 4096 4096)))
+      (bind "rd"
+        (await (call (field (field (ref "h31") "adapter") "_readFileVal") (ref "edDir") "seg-77-0.adms")))
+      (bind "rdBytes" (field (ref "rd") "bytes"))
       (await (call (field (ref "AlienDBMobile") "destroy") "R2WebCancelDb" (object (entry "host" (ref "h31")))))
       (bind "opRt"
         (call
@@ -329,16 +330,8 @@
               (entry "ckOk" (ref "ckOk"))
               (entry "sz2" (ref "sz2"))
               (entry "chOk"
-                (and
-                  (and
-                    (and
-                      (and
-                        (and (and (same (field (ref "rd1") "kind") "ok") (same (field (field (ref "rd1") "bytes") "length") 4096))
-                          (same (field (field (ref "rd1") "bytes") 0) 65))
-                        (same (field (ref "rd2") "kind") "ok"))
-                      (same (field (field (ref "rd2") "bytes") "length") 2048))
-                    (same (field (field (ref "rd2") "bytes") 0) 66))
-                  (same (field (ref "rd2") "done") (true))))))
+                (and (and (same (field (ref "rd") "kind") "ok") (same (field (ref "rdBytes") "length") 6144))
+                  (and (same (field (ref "rdBytes") 4095) 65) (same (field (ref "rdBytes") 4096) 66))))))
           (entry "s32"
             (object (entry "opRt" (ref "opRt")) (entry "badOps" (ref "badOps")) (entry "golden" (ref "golden"))
               (entry "badVer" (ref "badVer"))
