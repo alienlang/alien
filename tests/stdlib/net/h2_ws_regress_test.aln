@@ -1244,8 +1244,8 @@
           (resp-steady-ok (hp/hpack-encoder-new) (hp/hpack-decoder-new) rfs 8))
       (th/ck "repro: dec32-long-sym resumes 4B/step fast decode after 13..30-bit codes ({, [, 0xff) across 2 KiB"
           (and (funcall rt-long s-brace) (funcall rt-long s-brack) (funcall rt-long s-high)))
-      (th/ck "repro: 22..28B str-hash-inline distinguishes every trailing byte position"
-          (fullbyte-lens-ok "0123456789abcdefghijklmnopqrstuvwxyz" (list 22 24 27 28))))))
+      (th/ck "repro: 8..33B str-hash-inline distinguishes every trailing byte position across all u64/crc32c length tiers"
+          (fullbyte-lens-ok "0123456789abcdefghijklmnopqrstuvwxyz" (list 8 15 16 17 22 24 25 27 28 29 31 32 33))))))
 
 ;; Runs every group and returns ALL_TESTS_PASSED with the check count, or raises with the failures.
 ;; Builds k encoders and encodes one small block with each; returns the total wire octets.
@@ -1741,6 +1741,77 @@
                                   (fx>= (len wg) 3) (fx= (byte wg 0) 31) (fx= (byte wg 1) 8)))))))))))
         (and ok-chains ok-recent ok-nflat ok-rare-wire)))))
 
+;; Verifies asymmetric pair-LUT encode/decode parity for every sample string in xs.
+(def- check-huff-asym-rt ((tbl i32-vec) (lut i32-vec) (xs (list str))) -> bool
+  (if (null xs)
+    t
+    (let* ((s (car xs))
+           (e1 (hf/huff-encode s))
+           (e2 (strbuf-to-str (hf/huff-push-prefixed-str (strbuf-new 0) tbl -1 s 1)))
+           (d1 (hf/huff-decode-fast32-s-trusted lut e1 0 (len e1)))
+           (d2 (hf/huff-decode-fast32-s lut e1 0 (len e1))))
+      (and (equal e2 (cat (bytes-byte (fxor 128 (len e1))) e1))
+           (equal d1 s) (equal d2 s) (check-huff-asym-rt tbl lut (cdr xs))))))
+
+;; Builds the 4,096 2-byte dynamic indexed HPACK blocks (b1, b2) for b1,b2 in 190..253 (reused across n=1..64).
+(def- make-dyn-2b-blocks ((k i64) (out (!vec str))) -> (vec str)
+  (if (fx>= k 4096)
+    out
+    (let* ((b1 (fx+ 190 (fxshr k 6)))
+           (b2 (fx+ 190 (fxand k 63)))
+           (blk (cat (bytes-byte b1) (bytes-byte b2))))
+      (make-dyn-2b-blocks (fx+ k 1) (vec-set out k blk)))))
+
+;; Counts how many of the 4,096 2-byte dynamic indexed blocks decode cleanly against decoder d.
+(def- count-dyn-2b-ok ((d hp/HpackDecoder) (blks (vec str)) (k i64) (acc i64)) -> i64
+  (if (fx>= k 4096)
+    acc
+    (count-dyn-2b-ok d blks (fx+ k 1) (if (res/ok-p (hp/hpack-decode d (vec-ref blks k))) (fx+ acc 1) acc))))
+
+;; Verifies that for every dynamic table size n in 1..64, the accepted count of 2-byte dynamic blocks equals n^2.
+(def- check-dyn-2b-n2 ((d hp/HpackDecoder) (ins-blk str) (blks (vec str)) (n i64)) -> bool
+  (if (fx> n 64)
+    t
+    (match (hp/hpack-decode d ins-blk)
+      ((res/Err _) nil)
+      ((res/Ok pr)
+       (let ((d1 (car pr)))
+         (and (fx= (hp/hpack-decoder-table-count d1) n)
+              (fx= (count-dyn-2b-ok d1 blks 0 0) (fx* n n))
+              (check-dyn-2b-n2 d1 ins-blk blks (fx+ n 1))))))))
+
+;; Verifies asymmetric row-major pair-LUT parity, dec-fields-fast single-load b2 boundaries, and exact n^2 dynamic 2-byte counts.
+(def- check-hpack-wave-pins ((tbl i32-vec) (lut i32-vec)) -> bool
+  (let* ((asym (list "0a" "a0" "/?" "?/" ":;" ";:" "~ " " ~" "0a/?" "?/a0" "01234567" "abcd0123" "/v1/ok"
+                     "0123??" "ab~?01" "00000000" "11111111" "01234" "ab~?" "0123456789" "a~b?c/d:e;f"))
+         (ok-rt (check-huff-asym-rt tbl lut asym))
+         ;; Bad padding & embedded EOS after 40-bit prefix (5B of '0' + invalid 0x0e pad / 32-bit EOS).
+         (bad-exit (cat (hf/huff-encode "00000000") (bytes-byte 14)))
+         (bad-eos (cat (hf/huff-encode "00000000") (cat (bytes-byte 255) (cat (bytes-byte 255) (cat (bytes-byte 255) (bytes-byte 255))))))
+         (ok-bad (and (equal (hf/huff-decode-fast32-s-trusted lut bad-exit 0 (len bad-exit)) "")
+                      (equal (hf/huff-decode-fast32-s lut bad-eos 0 (len bad-eos)) "")))
+         ;; dec-fields-fast b2 boundaries: 128 (err), 129 (min static), 189 (max static), 190 (min dyn), 255,0 (2B int with cnt>=66!), p1==end.
+         (ok-b2 (bind ((_e1 hp/HpackEncoder) (w1 str)) (hp/hpack-encode (hp/hpack-encoder-new) (make-dyn-fields 0 70 nil))
+                  (match (hp/hpack-decode (hp/hpack-decoder-new) w1)
+                    ((res/Err _) nil)
+                    ((res/Ok pr)
+                     (let ((d1 (car pr)))
+                       (and (res/err-p (hp/hpack-decode d1 (cat (bytes-byte 130) (bytes-byte 128))))
+                            (res/err-p (hp/hpack-decode d1 (cat (bytes-byte 200) (bytes-byte 128))))
+                            (res/ok-p (hp/hpack-decode d1 (cat (bytes-byte 129) (bytes-byte 189))))
+                            (res/ok-p (hp/hpack-decode d1 (cat (bytes-byte 189) (bytes-byte 200))))
+                            (res/ok-p (hp/hpack-decode d1 (cat (bytes-byte 200) (bytes-byte 201))))
+                            (res/ok-p (hp/hpack-decode d1 (cat (bytes-byte 201) (bytes-byte 129))))
+                            (res/ok-p (hp/hpack-decode d1 (bytes-byte 200)))
+                            (match (hp/hpack-decode d1 (cat (bytes-byte 200) (cat (bytes-byte 255) (bytes-byte 0))))
+                              ((res/Ok pr2) (and (fx= (len (cdr pr2)) 2) (equal (hp/hpackfield-name (cadr (cdr pr2))) "x-k-4")))
+                              (_ nil))
+                            (res/err-p (hp/hpack-decode d1 (cat (bytes-byte 200) (bytes-byte 255))))))))))
+         ;; Exact n^2 accepted count for 2-byte dynamic indexed blocks across table sizes n=1..64 (kills dec-fields-fast d2<cnt mutants).
+         (ins-blk (cat (bytes-byte 64) (cat (bytes-byte 1) (cat "a" (cat (bytes-byte 1) "b")))))
+         (ok-n2 (check-dyn-2b-n2 (hp/hpack-decoder-new) ins-blk (make-dyn-2b-blocks 0 (vec-make 4096 "")) 1)))
+    (and ok-rt ok-bad ok-b2 ok-n2)))
+
 ;; Verifies HPACK round-trip and exact dynamic-table + wire invariants for soc/hpack-no1 optimizations.
 (def- t-hpack-soc-pins ((tl th/Tally)) -> th/Tally
   (let* ((tbl (hf/huff-enc32-pair-new (hf/huff-enc32-table-new)))
@@ -1832,7 +1903,9 @@
           (and ok-std ok-rep2))
       (th/ck "soc-pin: enc-cold-plan exact wire pins (pflat chains, bloom+recent, rb1 non-st->nflat, rare wire, non-static MRU preservation)"
           (and (check-mru-not-clobbered) (check-cold-plan-wire-pins)))
-      (th/ck "soc-pin: large 16 KiB dynamic table round-trips across ETableLarge/HTableLarge with fused enc-cold-plan" ok-lg))))
+      (th/ck "soc-pin: large 16 KiB dynamic table round-trips across ETableLarge/HTableLarge with fused enc-cold-plan" ok-lg)
+      (th/ck "soc-pin: row-major asymmetric pair-LUT + dec-fields-fast b2 boundaries + exact n^2 2-byte dyn counts (n=1..64)"
+          (check-hpack-wave-pins tbl lut)))))
 
 ;; Distinguishes successful strict parsing from both stream and connection errors.
 (def- strict-frame-ok? ((wire str) (cont i64)) -> bool
@@ -1997,6 +2070,25 @@
       (th/ck "hpack checked dyn-update rejects 2nd update over cap" (res/err-p (hp/hpack-decode d0 b-two-over)))
       (th/ck "hpack checked dyn-update rejects update after field" (res/err-p (hp/hpack-decode d0 b-after-fld))))))
 
+;; Runs all HPACK, Huffman, and Wasm32 stack-depth regression groups under compact Wasm32 heap caps.
+(def hpack-wasm-main () -> str
+  (let ((tl (->> (th/make-tally 0 nil)
+              (t-huffman)
+              (t-wasm32-o1-stack)
+              (t-hpack-huff-and-ws-edge)
+              (t-hpack-fastpath-edge)
+              (t-hpack-resp-and-long-huff)
+              (t-hpack-eqcache)
+              (t-hpack-shared-lut-edge)
+              (t-hpack-review-pins)
+              (t-hpack-soc-pins)
+              (t-hpack-checked-dyn-update))))
+    (if (null (th/tally-fails tl))
+      "HPACK_REGRESS_WASM_OK"
+      (error (cat "hpack_wasm_regress failed (" (str (len (th/tally-fails tl))) "/" (str (th/tally-n tl)) "):\n"
+                  (th/join-fails (reverse (th/tally-fails tl))))))))
+
+;; Runs all HTTP/2, HPACK, and WebSocket regression groups and returns ALL_TESTS_PASSED with the check count.
 (def main () -> str
   (let ((tl (->> (th/make-tally 0 nil)
               (t-presettings)
