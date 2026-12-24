@@ -196,8 +196,13 @@ static bool on_owner_thread(const AmIosHost *h) {
 #endif
 }
 static int owner_status(const AmIosHost *h) { return !h ? AM_ERR_INVALID : (on_owner_thread(h) ? AM_OK : AM_ERR_THREAD); }
+static int owned_host_ready(const AmIosHost *h, bool valid) {
+  if (!h->app || !valid) return AM_ERR_INVALID;
+  return h->apply_in_progress ? AM_ERR_BUSY : AM_OK;
+}
 static int host_ready_guard(const AmIosHost *h, bool valid) {
-  int rc = owner_status(h); return rc != AM_OK ? rc : ((!h->app || !valid) ? AM_ERR_INVALID : (h->apply_in_progress ? AM_ERR_BUSY : AM_OK));
+  int rc = owner_status(h);
+  return rc != AM_OK ? rc : owned_host_ready(h, valid);
 }
 static void *grow_pow2(void *buf, uint32_t *cap_io, uint64_t need, uint32_t init, uint32_t max_cap, size_t elem_sz) {
   int64_t c = need <= (uint64_t)max_cap ? am_ios_s_grow_cap(*cap_io, (int64_t)need, init, max_cap, (int64_t)elem_sz) : 0;
@@ -835,7 +840,7 @@ static int run_dev_reload(AmIosHost *h, int kind, const uint8_t *b, size_t n, co
   if (rc != AM_OK) return rc;
   if (kind == 2 && mac) am_memset(mac, 0, 32);
   if (kind == 4 && rep) { am_memset(rep, 0, sizeof(AmTapeReplayReport)); ((AmTapeReplayReport *)rep)->failed_turn_idx = -1; }
-  rc = host_ready_guard(h, kind == 2 ? (a && b) : (kind == 4 ? (b && n) : (b != NULL)));
+  rc = owned_host_ready(h, kind == 2 ? (a && b) : (kind == 4 ? (b && n) : (b != NULL)));
   if (rc != AM_OK) return rc;
   if (kind == 3 && rep) am_memset(rep, 0, sizeof(AmLiveReloadReport));
   if (kind == 4 && (!h->dev_tape || !h->dev_tape->has_ckpt)) return AM_ERR_INVALID;
