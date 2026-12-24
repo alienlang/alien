@@ -603,7 +603,7 @@
          (w10 (if (eq (car w7dl) 'ok) (rb/emit-ptx-overlays-into "." tmp "w10-hopper-flash") w7dl))
          (c7b (if (eq (car w10) 'ok) (rb/emit-ptx-overlays-into "." tmp "c7b-interact") w10))
          (w8d (if (eq (car c7b) 'ok) (rb/emit-ptx-overlays-into "." tmp "w8d-nccl-tp-ep") c7b))
-         (w11 (if (eq (car w11) 'ok) (rb/emit-ptx-overlays-into "." tmp "w11-cuda-dist-graph") w8d))
+         (w11 (if (eq (car w8d) 'ok) (rb/emit-ptx-overlays-into "." tmp "w11-cuda-dist-graph") w8d))
          (w10b (if (eq (car w11) 'ok) (rb/emit-ptx-overlays-into "." tmp "w10b-path-cluster") w11))
          (rc (if (eq (car w10b) 'ok)
                (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" csrc)
