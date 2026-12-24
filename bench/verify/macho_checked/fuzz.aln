@@ -1,0 +1,511 @@
+#!/usr/bin/env alien-run
+;;; macho_checked runtime checks for bench/verify/run-mutants.aln.
+(import macho_checked :as mc)
+
+;; Overflow-free 32-bit xorshift PRNG step inside 61-bit Alien fixnums.
+(def- rng-next ((s i64)) -> i64
+  (let* ((x0 (let ((m (fxand s 4294967295))) (if (fx= m 0) 2463534242 m)))
+         (x1 (fxand (fxxor x0 (fxshl x0 13)) 4294967295))
+         (x2 (fxxor x1 (fxshr x1 17)))
+         (x3 (fxand (fxxor x2 (fxshl x2 5)) 4294967295)))
+    (if (fx= x3 0) 2463534242 x3)))
+
+;; Overflow-free 32-bit SplitMix avalanche mixer (multipliers < 2^28 => product < 2^60).
+(def- rng-mix ((x i64)) -> i64
+  (let* ((z0 (fxand (fx+ x 2654435769) 4294967295))
+         (z1 (fxand (fx* (fxxor z0 (fxshr z0 16)) 134775813) 4294967295))
+         (z2 (fxand (fx* (fxxor z1 (fxshr z1 13)) 114007149) 4294967295)))
+    (fxxor z2 (fxshr z2 16))))
+
+;; Draw one decorrelated mixed value in [0, 2^32) and advance state.
+(def- rng-draw ((s i64)) -> (values i64 i64)
+  (let ((s1 (rng-next s)))
+    (values (rng-mix s1) s1)))
+
+;; Advance PRNG state by k xorshift32 steps (exact final state past fill-rand-u8).
+(def- rng-advance ((s i64) (k i64)) -> i64
+  (if (fx<= k 0) s (rng-advance (rng-next s) (fx- k 1))))
+
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+(def- fill-rand-u8 ((b !u8-vec) (o i64) (k i64) (s i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let ((s1 (rng-next s)))
+      (fill-rand-u8 (u8-vec-set b o (fxand (rng-mix s1) 255)) (fx+ o 1) (fx- k 1) s1))))
+
+(def- w32le ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set (u8-vec-set b o (fxand v 255)) (fx+ o 1) (fxand (fxshr v 8) 255))
+      (fx+ o 2) (fxand (fxshr v 16) 255))
+    (fx+ o 3) (fxand (fxshr v 24) 255)))
+
+(def- w32be ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set (u8-vec-set b o (fxand (fxshr v 24) 255)) (fx+ o 1) (fxand (fxshr v 16) 255))
+      (fx+ o 2) (fxand (fxshr v 8) 255))
+    (fx+ o 3) (fxand v 255)))
+
+(def- w64le ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (w32le (w32le b o (fxmod v 4294967296)) (fx+ o 4) (fx/ v 4294967296)))
+
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+(def- slice-u8-eq? ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (k i64)) -> bool
+  (cond
+    ((fx<= k 0) t)
+    ((not (fx= (u8-vec-ref a ao) (u8-vec-ref b bo))) nil)
+    (t (slice-u8-eq? a (fx+ ao 1) b (fx+ bo 1) (fx- k 1)))))
+
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+(def- popcount16 ((m i64) (bit i64) (acc i64)) -> i64
+  (if (fx>= bit 16)
+    acc
+    (popcount16 m (fx+ bit 1) (if (fx= (fxand (fxshr m bit) 1) 1) (fx+ acc 1) acc))))
+
+(def- cov-bit-for-rc ((rc i64)) -> i64
+  (cond
+    ((and (fx<= rc -1) (fx>= rc -12)) (fxshl 1 (fx- (fx- 0 rc) 1)))
+    (t 0)))
+
+(def- write-hdr-le ((b !u8-vec) (o i64) (cpu i64) (ft i64) (nc i64) (szc i64) (fl i64) (res i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (fill-u8 b o 32 0))
+         ((b1 !u8-vec) (w32le (w32le b0 o 4277009103) (fx+ o 4) cpu))
+         ((b2 !u8-vec) (w32le (w32le b1 (fx+ o 12) ft) (fx+ o 16) nc))
+         ((b3 !u8-vec) (w32le (w32le b2 (fx+ o 20) szc) (fx+ o 24) fl)))
+    (w32le b3 (fx+ o 28) res)))
+
+(def- write-hdr-be ((b !u8-vec) (o i64) (cpu i64) (ft i64) (nc i64) (szc i64) (fl i64) (res i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (fill-u8 b o 32 0))
+         ((b1 !u8-vec) (w32be (w32be b0 o 4277009103) (fx+ o 4) cpu))
+         ((b2 !u8-vec) (w32be (w32be b1 (fx+ o 12) ft) (fx+ o 16) nc))
+         ((b3 !u8-vec) (w32be (w32be b2 (fx+ o 20) szc) (fx+ o 24) fl)))
+    (w32be b3 (fx+ o 28) res)))
+
+(def- write-seg-le ((b !u8-vec) (o i64) (csz i64) (va i64) (vs i64) (fo i64) (fs i64)
+                    (mp i64) (ip i64) (ns i64)) -> !u8-vec
+  (let* (((b0 !u8-vec) (fill-u8 b o 72 0))
+         ((b1 !u8-vec) (w32le (w32le b0 o 25) (fx+ o 4) csz))
+         ((b2 !u8-vec) (w64le (w64le b1 (fx+ o 24) va) (fx+ o 32) vs))
+         ((b3 !u8-vec) (w64le (w64le b2 (fx+ o 40) fo) (fx+ o 48) fs))
+         ((b4 !u8-vec) (w32le (w32le b3 (fx+ o 56) mp) (fx+ o 60) ip)))
+    (w32le b4 (fx+ o 64) ns)))
+
+;; Suite 1: flags, magic, short <10-slot meta clearing, bad-args (-1), err-msg & trunc (-2).
+(def- fuzz-prim-meta-loop ((rem i64) (s i64) (cov i64) (work !u8-vec) (meta !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s cov)
+    (bind ((rk i64) (s1 i64)) (rng-draw s)
+      (let ((kind (fxmod rk 5)))
+        (cond
+          ((fx= kind 0)
+           (bind ((rf i64) (s2 i64)) (rng-draw s1)
+             (bind ((re i64) (s3 i64)) (rng-draw s2)
+               (let* ((fl (fx- (fxmod rf 24) 4))
+                      (ok-fl (equal (mc/macho-flags-valid? fl) (and (fx>= fl 0) (fx<= fl 15))))
+                      (ec (fx- 0 (fx+ 1 (fxmod re 12))))
+                      (ok-msg (and (fx> (len (mc/macho-err-msg ec)) 0)
+                                   (not (equal (mc/macho-err-msg ec) (mc/macho-err-msg 0))))))
+                 (if (and ok-fl ok-msg)
+                   (fuzz-prim-meta-loop (fx- rem 1) s3 cov work meta)
+                   (values 1 s3 cov))))))
+          ((fx= kind 1)
+           ;; Short <10-slot meta (len 0..9) filled with dirty value must clear all slots to -1.
+           (bind ((rlen i64) (s2 i64)) (rng-draw s1)
+             (bind ((rval i64) (s3 i64)) (rng-draw s2)
+               (let* ((n (fxmod rlen 10))
+                      (dv (fx+ 10 (fxmod rval 500)))
+                      ((sm !i64-vec) (mc/macho-validate-into work 0 32 0 16 16 4 (i64-vec-make n dv)))
+                      (ok (and (fx= (i64-vec-len sm) n)
+                               (fx= (mc/macho-meta-rc sm) -1)
+                               (all-i64-eq? sm 0 n -1))))
+                 (if ok
+                   (fuzz-prim-meta-loop (fx- rem 1) s3 (fxor cov 1) work meta)
+                   (values 2 s3 cov))))))
+          ((fx= kind 2)
+           ;; Bad args / caps / flags -> -1 and dirty meta[1..9] cleared to -1.
+           (bind ((rcase i64) (s2 i64)) (rng-draw s1)
+             (let* ((c (fxmod rcase 6))
+                    (fl (if (fx= c 0) 16 0))
+                    (mc0
+                      (cond
+                        ((fx= c 1) 0)
+                        ((fx= c 2) 4097)
+                        (t 16)))
+                    (ms0
+                      (cond
+                        ((fx= c 3) 0)
+                        ((fx= c 4) 4097)
+                        (t 16)))
+                    (mf0 (if (fx= c 5) 17 4))
+                    ((m1 !i64-vec) (mc/macho-validate-into work 0 32 fl mc0 ms0 mf0 (dirty-i64 meta 0 10 777)))
+                    (ok (and (fx= (mc/macho-meta-rc m1) -1)
+                             (all-i64-eq? m1 1 10 -1)
+                             (not (mc/macho-valid? work 0 32 fl mc0 ms0 mf0)))))
+               (if ok
+                 (fuzz-prim-meta-loop (fx- rem 1) s2 (fxor cov (cov-bit-for-rc -1)) work m1)
+                 (values 3 s2 cov)))))
+          ((fx= kind 3)
+           ;; Truncation < 8 B or < 32 B Mach-O 64 or bad magic -> -2.
+           (bind ((rt i64) (s2 i64)) (rng-draw s1)
+             (bind ((rb i64) (s3 i64)) (rng-draw s2)
+               (let* ((sub (fxmod rt 3))
+                      ((w1 !u8-vec) (cond
+                                      ((fx= sub 0) (write-hdr-le work 0 16777228 2 0 0 2097152 0))
+                                      ((fx= sub 1) (w32be (fill-u8 work 0 32 0) 0 3405691582))
+                                      (t (u8-vec-set (fill-u8 work 0 32 0) 0 (fxmod rb 199)))))
+                      (elen
+                        (cond
+                          ((fx= sub 0) (fx+ 8 (fxmod rb 24)))
+                          ((fx= sub 1) 32)
+                          (t 32)))
+                      ((m1 !i64-vec) (mc/macho-validate-into w1 0 elen 0 16 16 4 (dirty-i64 meta 0 10 888)))
+                      (ok (and (fx= (mc/macho-meta-rc m1) -2) (all-i64-eq? m1 1 10 -1))))
+                 (if ok
+                   (fuzz-prim-meta-loop (fx- rem 1) s3 (fxor cov (cov-bit-for-rc -2)) w1 m1)
+                   (values 4 s3 cov))))))
+          (t
+           ;; Valid LE or BE Mach-O 64 header (0 cmds) + magic predicate oracle.
+           (bind ((rbe i64) (s2 i64)) (rng-draw s1)
+             (bind ((rft i64) (s3 i64)) (rng-draw s2)
+               (let* ((be (fx= (fxand rbe 1) 1))
+                      (ft (fx+ 1 (fxmod rft 12)))
+                      ((w1 !u8-vec) (if be
+                                      (write-hdr-be work 0 16777228 ft 0 0 2097152 0)
+                                      (write-hdr-le work 0 16777223 ft 0 0 2097152 0)))
+                      ((m1 !i64-vec) (mc/macho-validate-into w1 0 32 15 16 16 4 (dirty-i64 meta 0 10 999)))
+                      (cbit (if be 8192 4096))
+                      (ok (and (mc/macho-has-magic? w1 0 32)
+                               (fx= (mc/macho-meta-rc m1) 32)
+                               (fx= (i64-vec-ref m1 4) ft)
+                               (fx= (fxand (i64-vec-ref m1 9) 1) (if be 1 0))
+                               (mc/macho-valid? w1 0 32 15 16 16 4))))
+                 (if ok
+                   (fuzz-prim-meta-loop (fx- rem 1) s3 (fxor cov cbit) w1 m1)
+                   (values 5 s3 cov)))))))))))
+
+;; Suite 2: Universal Fat valid/invalid (-3), header (-4), PIE (-9), load cmd framing (-5).
+(def- fuzz-fat-hdr-cmd-loop ((rem i64) (s i64) (cov i64) (work !u8-vec) (meta !i64-vec))
+    -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s cov)
+    (bind ((rk i64) (s1 i64)) (rng-draw s)
+      (let ((kind (fxmod rk 5)))
+        (cond
+          ((fx= kind 0)
+           ;; Valid 2-slice Universal Fat binary with matching distinct (cputype, cpusubtype) -> rc == 128.
+           (bind ((rcpu i64) (s2 i64)) (rng-draw s1)
+             (let* ((cpu0 (if (fx= (fxand rcpu 1) 0) 16777228 16777223))
+                    (cpu1 (if (fx= cpu0 16777228) 16777223 16777228))
+                    ((w0 !u8-vec) (fill-u8 work 0 128 0))
+                    ((w1 !u8-vec) (w32be (w32be w0 0 3405691582) 4 2))
+                    ((w2 !u8-vec) (w32be (w32be (w32be (w32be w1 8 cpu0) 16 64) 20 32) 24 5))
+                    ((w3 !u8-vec) (w32be (w32be (w32be (w32be w2 28 cpu1) 36 96) 40 32) 44 5))
+                    ((w4 !u8-vec) (write-hdr-le w3 64 cpu0 2 0 0 2097152 0))
+                    ((w5 !u8-vec) (write-hdr-le w4 96 cpu1 2 0 0 2097152 0))
+                    ((m1 !i64-vec) (mc/macho-validate-into w5 0 128 15 16 16 4 (dirty-i64 meta 0 10 111)))
+                    (ok (and (fx= (mc/macho-meta-rc m1) 128)
+                             (fx= (i64-vec-ref m1 1) 1)
+                             (fx= (i64-vec-ref m1 2) 2)
+                             (fx= (i64-vec-ref m1 3) cpu0))))
+               (if ok
+                 (fuzz-fat-hdr-cmd-loop (fx- rem 1) s2 (fxor cov 16384) w5 m1)
+                 (values 6 s2 cov)))))
+          ((fx= kind 1)
+           ;; Invalid Universal Fat (nfat=0, align=31, unaligned, or overlapping slices) -> -3.
+           (bind ((rsub i64) (s2 i64)) (rng-draw s1)
+             (let* ((sub (fxmod rsub 4))
+                    ((w0 !u8-vec) (fill-u8 work 0 128 0))
+                    ((w1 !u8-vec) (w32be w0 0 3405691582))
+                    ((w2 !u8-vec) (cond
+                                    ((fx= sub 0) (w32be w1 4 0))
+                                    ((fx= sub 1) (w32be (w32be (w32be (w32be w1 4 1) 16 64) 20 32) 24 31))
+                                    ((fx= sub 2) (w32be (w32be (w32be (w32be w1 4 1) 16 65) 20 32) 24 4))
+                                    (t (let* (((a !u8-vec) (w32be (w32be (w32be (w32be w1 4 2) 16 64) 20 48) 24 0)))
+                                         (w32be (w32be (w32be a 36 80) 40 32) 44 0)))))
+                    ((m1 !i64-vec) (mc/macho-validate-into w2 0 128 15 16 16 4 (dirty-i64 meta 0 10 222)))
+                    (ok (and (fx= (mc/macho-meta-rc m1) -3) (all-i64-eq? m1 1 10 -1))))
+               (if ok
+                 (fuzz-fat-hdr-cmd-loop (fx- rem 1) s2 (fxor cov (cov-bit-for-rc -3)) w2 m1)
+                 (values 7 s2 cov)))))
+          ((fx= kind 2)
+           ;; Bad Mach-O 64 header (bad filetype, non-zero reserved, bad cputype under flag 8) -> -4.
+           (bind ((rsub i64) (s2 i64)) (rng-draw s1)
+             (let* ((sub (fxmod rsub 3))
+                    (ft (if (fx= sub 0) 0 2))
+                    (res (if (fx= sub 1) 1 0))
+                    (cpu (if (fx= sub 2) 7 16777228))
+                    ((w1 !u8-vec) (write-hdr-le work 0 cpu ft 0 0 2097152 res))
+                    ((m1 !i64-vec) (mc/macho-validate-into w1 0 32 8 16 16 4 (dirty-i64 meta 0 10 333)))
+                    (ok (and (fx= (mc/macho-meta-rc m1) -4) (all-i64-eq? m1 1 10 -1))))
+               (if ok
+                 (fuzz-fat-hdr-cmd-loop (fx- rem 1) s2 (fxor cov (cov-bit-for-rc -4)) w1 m1)
+                 (values 8 s2 cov)))))
+          ((fx= kind 3)
+           ;; PIE policy violation under FLAG-REQUIRE-PIE (bit 4) -> -9.
+           (bind ((rfl i64) (s2 i64)) (rng-draw s1)
+             (let* ((mhf (fxand rfl 1048575))
+                    ((w1 !u8-vec) (write-hdr-le work 0 16777228 2 0 0 mhf 0))
+                    ((m1 !i64-vec) (mc/macho-validate-into w1 0 32 4 16 16 4 (dirty-i64 meta 0 10 444)))
+                    (ok (and (fx= (mc/macho-meta-rc m1) -9) (all-i64-eq? m1 1 10 -1))))
+               (if ok
+                 (fuzz-fat-hdr-cmd-loop (fx- rem 1) s2 (fxor cov (cov-bit-for-rc -9)) w1 m1)
+                 (values 9 s2 cov)))))
+          (t
+           ;; Load command framing error (trailing bytes, cmdsize < 8, unaligned, OOB) -> -5.
+           (bind ((rsub i64) (s2 i64)) (rng-draw s1)
+             (let* ((sub (fxmod rsub 3))
+                    ((w1 !u8-vec) (cond
+                                    ((fx= sub 0) (write-hdr-le work 0 16777228 2 0 8 2097152 0))
+                                    ((fx= sub 1) (w32le (w32le (write-hdr-le work 0 16777228 2 1 8 2097152 0) 32 99) 36 0))
+                                    (t (w32le (w32le (write-hdr-le work 0 16777228 2 1 8 2097152 0) 32 99) 36 16))))
+                    ((m1 !i64-vec) (mc/macho-validate-into w1 0 48 0 16 16 4 (dirty-i64 meta 0 10 555)))
+                    (ok (and (fx= (mc/macho-meta-rc m1) -5) (all-i64-eq? m1 1 10 -1))))
+               (if ok
+                 (fuzz-fat-hdr-cmd-loop (fx- rem 1) s2 (fxor cov (cov-bit-for-rc -5)) w1 m1)
+                 (values 10 s2 cov))))))))))
+
+;; Suite 3: LC_SEGMENT_64 (-6), MAX_FIXNUM cap fuzzing, W^X (-8), segment overlap (-10).
+(def- fuzz-seg-wx-ov-loop ((rem i64) (s i64) (cov i64) (work !u8-vec) (meta !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s cov)
+    (bind ((rk i64) (s1 i64)) (rng-draw s)
+      (let ((kind (fxmod rk 4)))
+        (cond
+          ((fx= kind 0)
+           ;; MAX_FIXNUM vmaddr + vmsize boundary fuzzing (overflow -> -6, exact cap with filesize <= vmsize -> valid).
+           (bind ((rov i64) (s2 i64)) (rng-draw s1)
+             (bind ((rdelta i64) (s3 i64)) (rng-draw s2)
+               (let* ((over (fx= (fxand rov 1) 1))
+                      (d (fx+ 104 (fxmod rdelta 4096)))
+                      (va (fx- 1152921504606846975 d))
+                      (vs (if over (fx+ d 1) d))
+                      ((w0 !u8-vec) (write-hdr-le work 0 16777228 2 1 72 2097152 0))
+                      ((w1 !u8-vec) (write-seg-le w0 32 72 va vs 0 104 5 5 0))
+                      ((m1 !i64-vec) (mc/macho-validate-into w1 0 104 15 16 16 4 (dirty-i64 meta 0 10 666)))
+                      (exp (if over -6 104))
+                      (cbit (if over (cov-bit-for-rc -6) 4096))
+                      (ok (fx= (mc/macho-meta-rc m1) exp)))
+                 (if ok
+                   (fuzz-seg-wx-ov-loop (fx- rem 1) s3 (fxor cov cbit) w1 m1)
+                   (values 11 s3 cov))))))
+          ((fx= kind 1)
+           ;; Randomized -6 segment / LC_SEGMENT(1) failures: bad prot, file OOB, filesize > vmsize, 32-bit LC_SEGMENT.
+           (bind ((rsub i64) (s2 i64)) (rng-draw s1)
+             (bind ((rp i64) (s3 i64)) (rng-draw s2)
+               (let* ((sub (fxmod rsub 4))
+                      (d (fx+ 1 (fxmod rp 40)))
+                      ((w0 !u8-vec) (write-hdr-le work 0 16777228 2 1 72 2097152 0))
+                      ((w1 !u8-vec) (cond
+                                      ((fx= sub 0) (write-seg-le w0 32 72 0 64 0 64 5 7 0))
+                                      ((fx= sub 1) (write-seg-le w0 32 72 0 (fx+ 64 d) (fx+ 64 d) 64 5 5 0))
+                                      ((fx= sub 2) (write-seg-le w0 32 72 0 (fx- 64 d) 0 64 5 5 0))
+                                      (t (w32le (w32le (fill-u8 w0 32 72 0) 32 1) 36 72))))
+                      ((m1 !i64-vec) (mc/macho-validate-into w1 0 104 0 16 16 4 (dirty-i64 meta 0 10 777)))
+                      (ok (and (fx= (mc/macho-meta-rc m1) -6) (all-i64-eq? m1 1 10 -1))))
+                 (if ok
+                   (fuzz-seg-wx-ov-loop (fx- rem 1) s3 (fxor cov (cov-bit-for-rc -6)) w1 m1)
+                   (values 12 s3 cov))))))
+          ((fx= kind 2)
+           ;; W^X policy violation under FLAG-FORBID-WX (bit 2) -> -8, allowed when bit 2 unset.
+           (bind ((rmp i64) (s2 i64)) (rng-draw s1)
+             (bind ((rip i64) (s3 i64)) (rng-draw s2)
+               (let* ((mp (if (fx= (fxand rmp 1) 0) 6 7))
+                      (ip
+                        (cond
+                          ((fx= (fxand rip 1) 0) mp)
+                          ((fx= mp 7) 5)
+                          (t 4)))
+                      ((w0 !u8-vec) (write-hdr-le work 0 16777228 2 1 72 2097152 0))
+                      ((w1 !u8-vec) (write-seg-le w0 32 72 0 64 0 64 mp ip 0))
+                      ((m1 !i64-vec) (mc/macho-validate-into w1 0 104 2 16 16 4 (dirty-i64 meta 0 10 888)))
+                      (ok (and (fx= (mc/macho-meta-rc m1) -8)
+                               (fx= (mc/macho-validate w1 0 104 0 16 16 4) 104))))
+                 (if ok
+                   (fuzz-seg-wx-ov-loop (fx- rem 1) s3 (fxor cov (cov-bit-for-rc -8)) w1 m1)
+                   (values 13 s3 cov))))))
+          (t
+           ;; Randomized overlapping/non-monotonic LC_SEGMENT_64 regions (file overlap OR virtual overlap) -> -10.
+           (bind ((rmode i64) (s2 i64)) (rng-draw s1)
+             (bind ((ro2 i64) (s3 i64)) (rng-draw s2)
+               (bind ((rva2 i64) (s4 i64)) (rng-draw s3)
+                 (let* ((vm-ov (fx= (fxand rmode 1) 1))
+                        (fo2 (if vm-ov 64 (fxmod ro2 64)))
+                        (va2 (if vm-ov (fxmod rva2 4096) 4096))
+                        (fs1 (if vm-ov 0 64))
+                        ((w0 !u8-vec) (write-hdr-le work 0 16777228 2 2 144 2097152 0))
+                        ((w1 !u8-vec) (write-seg-le w0 32 72 0 4096 0 fs1 5 5 0))
+                        ((w2 !u8-vec) (write-seg-le w1 104 72 va2 64 fo2 64 5 5 0))
+                        ((m1 !i64-vec) (mc/macho-validate-into w2 0 176 15 16 16 4 (dirty-i64 meta 0 10 999)))
+                        (ok (and (fx= (mc/macho-meta-rc m1) -10) (all-i64-eq? m1 1 10 -1))))
+                   (if ok
+                     (fuzz-seg-wx-ov-loop (fx- rem 1) s4 (fxor cov (cov-bit-for-rc -10)) w2 m1)
+                     (values 14 s4 cov))))))))))))
+
+;; Suite 4: Auxiliary load commands (-7), duplicate/conflicting cmds & malformed LC_UUID (-11).
+(def- fuzz-aux-uuid-loop ((rem i64) (s i64) (cov i64) (work !u8-vec) (meta !i64-vec))
+    -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s cov)
+    (bind ((rk i64) (s1 i64)) (rng-draw s)
+      (let ((kind (fxmod rk 4)))
+        (cond
+          ((fx= kind 0)
+           ;; Malformed / OOB LC_SYMTAB or linkedit data command (incl. LC_DYLIB_CODE_SIGN_DRS=43) -> -7.
+           (bind ((rsub i64) (s2 i64)) (rng-draw s1)
+             (let* ((sub (fxmod rsub 3))
+                    (lcmd (if (fx= sub 1) 29 43))
+                    ((w0 !u8-vec) (write-hdr-le work 0 16777228 2 1 (if (fx= sub 0) 24 16) 2097152 0))
+                    ((w1 !u8-vec) (if (fx= sub 0)
+                                    (w32le (w32le (w32le (w32le w0 32 2) 36 24) 40 48) 44 4)
+                                    (w32le (w32le (w32le (w32le w0 32 lcmd) 36 16) 40 40) 44 16)))
+                    (elen (if (fx= sub 0) 56 48))
+                    ((m1 !i64-vec) (mc/macho-validate-into w1 0 elen 0 16 16 4 (dirty-i64 meta 0 10 123)))
+                    (ok (and (fx= (mc/macho-meta-rc m1) -7) (all-i64-eq? m1 1 10 -1))))
+               (if ok
+                 (fuzz-aux-uuid-loop (fx- rem 1) s2 (fxor cov (cov-bit-for-rc -7)) w1 m1)
+                 (values 15 s2 cov)))))
+          ((fx= kind 1)
+           ;; OOB/in-header LC_MAIN entryoff or OOB LC_DYLD_INFO -> -7.
+           (bind ((rsub i64) (s2 i64)) (rng-draw s1)
+             (let* ((sub (fxmod rsub 3))
+                    ((w0 !u8-vec) (write-hdr-le work 0 16777228 2 1 (if (fx< sub 2) 24 48) 2097152 0))
+                    ((w1 !u8-vec) (cond
+                                    ((fx= sub 0) (w64le (w32le (w32le w0 32 2147483688) 36 24) 40 64))
+                                    ((fx= sub 1) (w64le (w32le (w32le w0 32 2147483688) 36 24) 40 16))
+                                    (t (w32le (w32le (w32le (w32le w0 32 34) 36 48) 72 72) 76 16))))
+                    (elen (if (fx< sub 2) 64 80))
+                    ((m1 !i64-vec) (mc/macho-validate-into w1 0 elen 0 16 16 4 (dirty-i64 meta 0 10 234)))
+                    (ok (and (fx= (mc/macho-meta-rc m1) -7) (all-i64-eq? m1 1 10 -1))))
+               (if ok
+                 (fuzz-aux-uuid-loop (fx- rem 1) s2 (fxor cov (cov-bit-for-rc -7)) w1 m1)
+                 (values 16 s2 cov)))))
+          ((fx= kind 2)
+           ;; Duplicate LC_MAIN or LC_MAIN + LC_UNIXTHREAD conflict -> -11.
+           (bind ((reo i64) (s2 i64)) (rng-draw s1)
+             (bind ((rsub i64) (s3 i64)) (rng-draw s2)
+               (let* ((eo (fx+ 80 (fxmod reo 48)))
+                      (cmd2 (if (fx= (fxand rsub 1) 0) 2147483688 5))
+                      ((w0 !u8-vec) (write-hdr-le work 0 16777228 2 2 48 2097152 0))
+                      ((w1 !u8-vec) (w64le (w32le (w32le w0 32 2147483688) 36 24) 40 eo))
+                      ((w2 !u8-vec) (w64le (w32le (w32le w1 56 cmd2) 60 24) 64 eo))
+                      ((m1 !i64-vec) (mc/macho-validate-into w2 0 128 15 16 16 4 (dirty-i64 meta 0 10 345)))
+                      (ok (and (fx= (mc/macho-meta-rc m1) -11) (all-i64-eq? m1 1 10 -1))))
+                 (if ok
+                   (fuzz-aux-uuid-loop (fx- rem 1) s3 (fxor cov (cov-bit-for-rc -11)) w2 m1)
+                   (values 17 s3 cov))))))
+          (t
+           ;; Malformed LC_UUID (cmdsize != 24) -> -11.
+           (bind ((rsz i64) (s2 i64)) (rng-draw s1)
+             (let* ((csz (if (fx= (fxand rsz 1) 0) 16 32))
+                    ((w0 !u8-vec) (write-hdr-le work 0 16777228 2 1 csz 2097152 0))
+                    ((w1 !u8-vec) (w32le (w32le w0 32 27) 36 csz))
+                    ((m1 !i64-vec) (mc/macho-validate-into w1 0 (fx+ 32 csz) 15 16 16 4 (dirty-i64 meta 0 10 456)))
+                    (ok (and (fx= (mc/macho-meta-rc m1) -11) (all-i64-eq? m1 1 10 -1))))
+               (if ok
+                 (fuzz-aux-uuid-loop (fx- rem 1) s2 (fxor cov (cov-bit-for-rc -11)) w1 m1)
+                 (values 18 s2 cov))))))))))
+
+;; Suite 5: Canonical encoder round-trips into 0xAA-filled dst at non-zero wp + -1/-12 untouched canaries.
+(def- fuzz-encoder-loop ((rem i64) (s i64) (cov i64) (code !u8-vec) (dst !u8-vec) (small !u8-vec)
+                         (meta !i64-vec)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 s cov)
+    (bind ((rk i64) (s1 i64)) (rng-draw s)
+      (if (fx= (fxmod rk 4) 0)
+        ;; -12 (dst too small) or -1 (bad cputype/filetype) leaves 0xAA dst completely untouched.
+        (bind ((rsub i64) (s2 i64)) (rng-draw s1)
+          (let* ((is-12 (fx= (fxand rsub 1) 0))
+                 (cpu (if is-12 16777228 7))
+                 (chk (mc/macho-encode-min64-check cpu 2 4 100 0))
+                 ((sm0 !u8-vec) (fill-u8 small 0 100 170))
+                 ((sm1 !u8-vec) (mc/macho-encode-min64-into cpu 2 code 0 4 sm0 0))
+                 (exp (if is-12 -12 -1))
+                 (ok (and (fx= chk exp) (all-u8-eq? sm1 0 100 170))))
+            (if ok
+              (fuzz-encoder-loop (fx- rem 1) s2 (fxor cov (cov-bit-for-rc exp)) code dst sm1 meta)
+              (values 19 s2 cov))))
+        ;; Valid canonical encode at non-zero wp into 0xAA-filled 300-byte dst, verify round-trip & canaries.
+        (bind ((rcpu i64) (s2 i64)) (rng-draw s1)
+          (bind ((rft i64) (s3 i64)) (rng-draw s2)
+            (bind ((rclen i64) (s4 i64)) (rng-draw s3)
+              (bind ((rwp i64) (s5 i64)) (rng-draw s4)
+                (let* ((cpu (if (fx= (fxand rcpu 1) 0) 16777228 16777223))
+                       (ft (fx+ 1 (fxmod rft 2)))
+                       (clen (fxmod rclen 33))
+                       (wp (fx+ 1 (fxmod rwp 32)))
+                       (total (mc/macho-encode-min64-size clen))
+                       ((c1 !u8-vec) (fill-rand-u8 code 0 clen s5))
+                       (s6 (rng-advance s5 clen))
+                       ((d0 !u8-vec) (fill-u8 dst 0 300 170))
+                       ((d1 !u8-vec) (mc/macho-encode-min64-into cpu ft c1 0 clen d0 wp))
+                       ((m1 !i64-vec) (mc/macho-validate-into d1 wp (fx+ wp total) 15 16 16 4 (dirty-i64 meta 0 10 555)))
+                       (ok (and (fx= total (fx+ 208 clen))
+                                (fx= (mc/macho-encode-min64-check cpu ft clen 300 wp) total)
+                                (fx= (mc/macho-meta-rc m1) total)
+                                (fx= (i64-vec-ref m1 3) cpu)
+                                (fx= (i64-vec-ref m1 4) ft)
+                                (fx= (i64-vec-ref m1 5) 2)
+                                (fx= (i64-vec-ref m1 6) 1)
+                                (fx= (i64-vec-ref m1 7) 1)
+                                (all-u8-eq? d1 0 wp 170)
+                                (all-u8-eq? d1 (fx+ wp total) 300 170)
+                                (slice-u8-eq? c1 0 d1 (fx+ wp 208) clen))))
+                  (if ok
+                    (fuzz-encoder-loop (fx- rem 1) s6 (fxor cov 32768) c1 d1 small m1)
+                    (values 20 s6 cov)))))))))))
+
+;; Run all 5 fuzz suites totaling `total-iters` iterations and enforce 16/16 branch coverage on full runs.
+(def- run-fuzz-suite ((total-iters i64) (json-p bool)) -> i64 !io
+  (let* ((per (let ((q (fx/ total-iters 5))) (if (fx< q 1) 1 q)))
+         (rem-last (fx- total-iters (fx* per 4))))
+    (bind ((e1 i64) (s1 i64) (c1 i64)) (fuzz-prim-meta-loop per 2463534242 0 (u8-vec-make 64 0) (mc/macho-meta-new))
+      (if (not (fx= e1 0))
+        (progn (print-err (cat "[FAIL] macho fuzz suite 1 (primitives/meta) violation code=" (str e1))) 1)
+        (bind ((e2 i64) (s2 i64) (c2 i64)) (fuzz-fat-hdr-cmd-loop per s1 c1 (u8-vec-make 160 0) (mc/macho-meta-new))
+          (if (not (fx= e2 0))
+            (progn (print-err (cat "[FAIL] macho fuzz suite 2 (fat/hdr/cmd) violation code=" (str e2))) 1)
+            (bind ((e3 i64) (s3 i64) (c3 i64)) (fuzz-seg-wx-ov-loop per s2 c2 (u8-vec-make 200 0) (mc/macho-meta-new))
+              (if (not (fx= e3 0))
+                (progn (print-err (cat "[FAIL] macho fuzz suite 3 (seg/wx/overlap) violation code=" (str e3))) 1)
+                (bind ((e4 i64) (s4 i64) (c4 i64)) (fuzz-aux-uuid-loop per s3 c3 (u8-vec-make 128 0) (mc/macho-meta-new))
+                  (if (not (fx= e4 0))
+                    (progn (print-err (cat "[FAIL] macho fuzz suite 4 (aux/uuid) violation code=" (str e4))) 1)
+                    (bind ((e5 i64) (s5 i64) (c5 i64))
+                          (fuzz-encoder-loop rem-last s4 c4 (u8-vec-make 64 0) (u8-vec-make 300 170)
+                                             (u8-vec-make 100 170) (mc/macho-meta-new))
+                      (if (not (fx= e5 0))
+                        (progn (print-err (cat "[FAIL] macho fuzz suite 5 (encoder) violation code=" (str e5))) 1)
+                        (let ((hits (popcount16 c5 0 0)))
+                          (if (and (fx>= total-iters 500000) (not (fx= c5 65535)))
+                            (progn
+                              (print-err (cat "[FAIL] macho fuzzer outcome-bucket coverage incomplete: " (str hits)
+                                              "/16 (mask=" (str c5) ")"))
+                              1)
+                            (progn
+                              (if (not json-p)
+                                (print (cat "[PASS] macho property fuzzer: " (str total-iters)
+                                            " iterations, 0 violations, coverage=" (str hits)
+                                            "/16 outcome buckets (seed_out=" (str s5) ")"))
+                                nil)
+                              0)))))))))))))))
+
+;; The runner supplies a validated iteration count and optional output suppression.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (null args) 2 (run-fuzz-suite (int (car args)) (member "--quiet" (cdr args))))))

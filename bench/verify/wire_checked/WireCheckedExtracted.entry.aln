@@ -1,0 +1,2 @@
+(import wasm_checked)
+(import hpack_checked)

@@ -187,6 +187,38 @@ Rust is widely respected for compile-time safety, and its borrow checker genuine
   - **Rust (Borrow Checker):** Requires heavy external translation pipelines (e.g. Charon/Aeneas) and ownership modeling
   - **Alien (`--verify-native` / `--verify`):** Built into the compiler (`~4-6 ms`, zero Mathlib)
 
+### Running semantic mutants
+
+Run `make test-proto-mutants MUTANT_JOBS=4` for the mutation gate alone, or
+`make verify-proto-checked PROTO_MUTANT_JOBS=4` to also check extraction freshness and proof axioms.
+The [runner](../bench/verify/run-mutants.aln) reads a [suite manifest](../bench/verify/proto_checked/mutants.sexp)
+with the same parser as [check_mutations](../tools/scripts/check_mutations.aln). Each row gives the ID,
+optional library filename, target theorem, exact search string and replacement. Add rows in the proof
+directory and update the expected count in the runner. Register new suites in both the runner and
+`MUTANT_SUITES` in the Makefile. Manifests, companions and suite inputs must be regular files with
+no symlinks in their repository paths. A missing needle, duplicate match, failed
+positive control, infrastructure error or surviving mutant fails the gate.
+
+From the repository root, after building `alien`, `alien-run` and `alien-lean`:
+
+```sh
+build/alien-run --lib-dir lib bench/verify/run-mutants.aln --list
+build/alien-run --lib-dir lib bench/verify/run-mutants.aln --check-manifest
+build/alien-run --lib-dir lib bench/verify/run-mutants.aln --suite proto --list
+build/alien-run --lib-dir lib bench/verify/run-mutants.aln --suite proto --jobs 4
+build/alien-run --lib-dir lib bench/verify/run-mutants.aln --self-test
+```
+
+`--check-manifest` checks sources, roots and theorem targets without running Lean. `--self-test`
+requires Lean 4.36.0 and includes a deliberate survivor. `--all` runs every registered suite, sharing
+one `--jobs` budget across successive suites. Use `--lean PATH` to select Lean, `--only ID,ID` to
+filter one suite, and `--json` or `--quiet` for automation. Suites with a `fuzz.aln` companion run
+500,000 iterations by default; use `--fuzz-iters N`, `--fuzz-only` or `--mutants-only` to adjust this.
+Five-part fuzzers require at least 5 iterations (TTF requires 6). TAR and ZIP round up to a multiple
+of 5 and report the actual count in `--fuzz-only --json`.
+The ELF kernel corpus always runs. The custom codec, f32 math, Zstd FSE/frame, Ogg, MP4, PCAP and
+network packet runners remain separate; use their existing `verify-*` targets.
+
 ### Real Extracted Theorems in This Repository
 
 Every link below points to real Lean 4 proofs checked with `0 sorry` and `0 sorryAx`:
@@ -1375,7 +1407,7 @@ promotion into `.github/workflows/multi-target.yml`).
     (`load_factor_leaves_empty`, `rehash_cap_leaves_growth`), control-header and interleaved KV/value arena
     bounds (`ctrl_group_in_bounds`, `kv_off_in_bounds`), and 32-bit key/val packing (`i64_u32_roundtrip`),
     100% `#print axioms`-audited, plus 26/26 target-pinned real-production macro/function semantic mutant
-    kills via [`test-swiss-mutants.aln`](../bench/verify/swiss_map/test-swiss-mutants.aln); stateful
+    kills via [`swiss mutants`](../bench/verify/swiss_map/mutants.sexp); stateful
     `!u8-vec` operations are tested by [`tests/core/swiss_map_test.aln`](../tests/core/swiss_map_test.aln);
     clean-room architecture inspired by `anthropics/rattle` and Abseil SwissTable)
 - **Checked Wasm32 & HPACK/HTTP/2 Wire Codecs (`bench/verify/wire_checked/`):**
@@ -1405,7 +1437,7 @@ promotion into `.github/workflows/multi-target.yml`).
     `h2_frame_hdr_rejects_invalid`, `h2_pad_bounds_safe`, `h2_validate_frame_payload_sound`), and RFC 7541
     Section 4.2/6.3 dynamic-table shrink, ascending two-update, and pending-shrink header guard invariants
     (`hpack_dyn_update_invariant`), 100% `#print axioms`-audited, plus 47/47 target-pinned real-production
-    semantic mutant kills via [`test-wire-mutants.aln`](../bench/verify/wire_checked/test-wire-mutants.aln);
+    semantic mutant kills via [`wire mutants`](../bench/verify/wire_checked/mutants.sexp);
     clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 1035 / EDNS0 DNS Wire Codec (`bench/verify/dns_checked/`):**
   - **Directory / Files:** [`bench/verify/dns_checked/`](../bench/verify/dns_checked/) (`DnsCheckedExtracted`, `DnsCheckedProof`)
@@ -1440,7 +1472,7 @@ promotion into `.github/workflows/multi-target.yml`).
     (`dns_scan_rdata_msg_names_and_labels`), and unconditional end-to-end packet-arena message scan bounds &
     no-trailing-bytes safety (`dns_message_scan_sound`, `dns_validate_message_rejects_trunc_and_oversize`),
     100% `#print axioms`-audited, plus 43/43 target-pinned real-production semantic mutant kills via
-    [`test-dns-mutants.aln`](../bench/verify/dns_checked/test-dns-mutants.aln); clean-room checked-wire
+    [`dns mutants`](../bench/verify/dns_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked RFC 6455 WebSocket Wire Codec (`bench/verify/ws_checked/`):**
   - **Directory / Files:** [`bench/verify/ws_checked/`](../bench/verify/ws_checked/) (`WsCheckedExtracted`, `WsCheckedProof`)
@@ -1468,7 +1500,7 @@ promotion into `.github/workflows/multi-target.yml`).
     involution (`ws_xor_mask_u8_involution`, `ws_mask_bytes_involution`,
     `ws_xor_mask_u8_exact_key_schedule`, `ws_mask_bytes_exact_key_schedule`), 100% `#print axioms`-audited,
     plus 35/35 target-pinned real-production semantic mutant kills via
-    [`test-ws-mutants.aln`](../bench/verify/ws_checked/test-ws-mutants.aln); clean-room checked-wire pattern
+    [`ws mutants`](../bench/verify/ws_checked/mutants.sexp); clean-room checked-wire pattern
     inspired by `anthropics/rattle`)
 - **Checked X.690 ASN.1 DER Wire Codec (`bench/verify/asn1_checked/`):**
   - **Directory / Files:** [`bench/verify/asn1_checked/`](../bench/verify/asn1_checked/) (`Asn1CheckedExtracted`, `Asn1CheckedProof`)
@@ -1506,7 +1538,7 @@ promotion into `.github/workflows/multi-target.yml`).
     `asn1_encode_checked_sound`, `asn1_encode_i64_guarded_61_correspondence`,
     `asn1_encode_i64_checked_guarded_61_correspondence`), 100% `#print axioms`-audited, plus 41/41
     target-pinned real-production semantic mutant kills via
-    [`test-asn1-mutants.aln`](../bench/verify/asn1_checked/test-asn1-mutants.aln); clean-room checked-wire
+    [`asn1 mutants`](../bench/verify/asn1_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked RFC 9000 / RFC 9369 / RFC 8999 QUIC Wire Codec (`bench/verify/quic_checked/`):**
   - **Directory / Files:** [`bench/verify/quic_checked/`](../bench/verify/quic_checked/) (`QuicCheckedExtracted`, `QuicCheckedProof`)
@@ -1552,7 +1584,7 @@ promotion into `.github/workflows/multi-target.yml`).
     `quic_encode_crypto_hdr_checked_roundtrip`, `quic_encode_stream_hdr_checked_bounds`,
     `quic_encode_ping_valid_frame`, `quic_aval_guarded_correspondence`), 100% `#print axioms`-audited, plus
     45/45 target-pinned real-production semantic mutant kills via
-    [`test-quic-mutants.aln`](../bench/verify/quic_checked/test-quic-mutants.aln); clean-room checked-wire
+    [`quic mutants`](../bench/verify/quic_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked RFC 8446 TLS 1.3 Wire Codec (`bench/verify/tls13_checked/`):**
   - **Directory / Files:** [`bench/verify/tls13_checked/`](../bench/verify/tls13_checked/) (`Tls13CheckedExtracted`, `Tls13CheckedProof`)
@@ -1600,7 +1632,7 @@ promotion into `.github/workflows/multi-target.yml`).
     `tls13_encode_alpn_ext_checked_roundtrip`), and guarded fix61 `AValModel` correspondence
     (`aval_tls13_predicates_and_bit60_bridge`, `aval_tls13_bounds_and_key_update_bridge`), 100%
     `#print axioms`-audited, plus 84/84 target-pinned real-production non-equivalent semantic mutant kills
-    via [`test-tls13-mutants.aln`](../bench/verify/tls13_checked/test-tls13-mutants.aln); clean-room
+    via [`tls13 mutants`](../bench/verify/tls13_checked/mutants.sexp); clean-room
     checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 9113 HTTP/2 Wire Codec (`bench/verify/http2_checked/`):**
   - **Directory / Files:** [`bench/verify/http2_checked/`](../bench/verify/http2_checked/) (`Http2CheckedExtracted`, `Http2CheckedProof`)
@@ -1646,7 +1678,7 @@ promotion into `.github/workflows/multi-target.yml`).
     (`aval_check_span_no_wrap`, `aval_valid_max_frame_size_correspondence`,
     `aval_setting_err_ret61_correspondence`, `aval_next_cont_sid_ret61_correspondence`), 100%
     `#print axioms`-audited, plus 89/89 target-pinned real-production semantic mutant kills via
-    [`test-http2-mutants.aln`](../bench/verify/http2_checked/test-http2-mutants.aln); clean-room
+    [`http2 mutants`](../bench/verify/http2_checked/mutants.sexp); clean-room
     checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 8949 CBOR Wire Validator & Canonical Encoder (`bench/verify/cbor_checked/`):**
   - **Directory / Files:** [`bench/verify/cbor_checked/`](../bench/verify/cbor_checked/) (`CborCheckedExtracted`, `CborCheckedProof`)
@@ -1678,7 +1710,7 @@ promotion into `.github/workflows/multi-target.yml`).
     O(n) via `-into`/`-with-stack`, while maps mixing both `+0.0` and `-0.0` keys run an iterative map-close
     check charged against the validator-wide linear rescan budget with O(1) native call stack), 100%
     `#print axioms`-audited, plus 31/31 target-pinned real-production semantic mutant kills via
-    [`test-cbor-mutants.aln`](../bench/verify/cbor_checked/test-cbor-mutants.aln); clean-room checked-wire
+    [`cbor mutants`](../bench/verify/cbor_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked Protobuf v2/v3 Wire Validator & Checked Encoder (`bench/verify/proto_checked/`):**
   - **Directory / Files:** [`bench/verify/proto_checked/`](../bench/verify/proto_checked/) (`ProtoCheckedExtracted`, `ProtoCheckedProof`)
@@ -1706,7 +1738,7 @@ promotion into `.github/workflows/multi-target.yml`).
     bounds soundness (`proto_validate_message_sound`, `proto_group_invariants`,
     `proto_valid_rejects_neg_bounds`; zero heap allocs in strict proto3 mode and via `-with-stack`), 100%
     `#print axioms`-audited, plus 27/27 target-pinned real-production semantic mutant kills via
-    [`test-proto-mutants.aln`](../bench/verify/proto_checked/test-proto-mutants.aln); clean-room
+    [`proto mutants`](../bench/verify/proto_checked/mutants.sexp); clean-room
     checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked MessagePack Wire Validator & Canonical Encoder (`bench/verify/msgpack_checked/`):**
   - **Directory / Files:** [`bench/verify/msgpack_checked/`](../bench/verify/msgpack_checked/) (`MsgpackCheckedExtracted`, `MsgpackCheckedProof`)
@@ -1741,7 +1773,7 @@ promotion into `.github/workflows/multi-target.yml`).
     `msgpack_encode_str_bin_guarded_roundtrip`, `msgpack_encode_container_ext_hdr_roundtrip`,
     `msgpack_encode_float_bits_nan_guarded_roundtrip`), 100% `#print axioms`-audited, plus 69/69
     target-pinned real-production semantic mutant kills via
-    [`test-msgpack-mutants.aln`](../bench/verify/msgpack_checked/test-msgpack-mutants.aln); clean-room
+    [`msgpack mutants`](../bench/verify/msgpack_checked/mutants.sexp); clean-room
     checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 7515/7519 JWS/JWT & Base64URL Auth Codec (`bench/verify/jwt_checked/`):**
   - **Directory / Files:** [`bench/verify/jwt_checked/`](../bench/verify/jwt_checked/) (`JwtCheckedExtracted`, `JwtCheckedProof`)
@@ -1775,7 +1807,7 @@ promotion into `.github/workflows/multi-target.yml`).
     7515 Appendix A.1 vector (`jwt_rfc7515_appendix_a1_exact`), and checked compact encoder round-trip +
     field recovery (`jwt_encode_compact_errors_exact`, `jwt_encode_validate_roundtrip_recovery`), 100%
     `#print axioms`-audited, plus 70/70 target-pinned real-production semantic mutant kills via
-    [`test-jwt-mutants.aln`](../bench/verify/jwt_checked/test-jwt-mutants.aln); clean-room checked-wire
+    [`jwt mutants`](../bench/verify/jwt_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked RFC 9110/9112 HTTP/1.1 Wire & Anti-Smuggling Codec (`bench/verify/http1_checked/`):**
   - **Directory / Files:** [`bench/verify/http1_checked/`](../bench/verify/http1_checked/) (`Http1CheckedExtracted`, `Http1CheckedProof`)
@@ -1823,7 +1855,7 @@ promotion into `.github/workflows/multi-target.yml`).
     encoder round-trip witnesses (`http1_encode_validate_roundtrip_recovery`); 100% `#print
     axioms`-audited, plus 107/107 target-pinned strictly non-equivalent real-production
     semantic mutant kills via
-    [`test-http1-mutants.aln`](../bench/verify/http1_checked/test-http1-mutants.aln);
+    [`http1 mutants`](../bench/verify/http1_checked/mutants.sexp);
     clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 3986 URI/URL & Anti-SSRF Codec (`bench/verify/uri_checked/`):**
   - **Directory / Files:** [`bench/verify/uri_checked/`](../bench/verify/uri_checked/) (`UriCheckedExtracted`, `UriCheckedProof`)
@@ -1863,7 +1895,7 @@ promotion into `.github/workflows/multi-target.yml`).
     `uri_encode_origin_errors_exact`, `uri_end_to_end_structural_validation`,
     `uri_encode_origin_roundtrip_recovery`); 100% `#print axioms`-audited, plus 75/75 target-pinned strictly
     non-equivalent real-production semantic mutant kills via
-    [`test-uri-mutants.aln`](../bench/verify/uri_checked/test-uri-mutants.aln); clean-room checked-wire
+    [`uri mutants`](../bench/verify/uri_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked RFC 7468 PEM Armor & Non-Malleable Base64 Codec (`bench/verify/pem_checked/`):**
   - **Directory / Files:** [`bench/verify/pem_checked/`](../bench/verify/pem_checked/) (`PemCheckedExtracted`, `PemCheckedProof`)
@@ -1899,7 +1931,7 @@ promotion into `.github/workflows/multi-target.yml`).
     `pem_rfc7468_labels_and_flags_witnesses`, `pem_decode_into_byte_recovery_witnesses`,
     `pem_encode_validate_decode_roundtrip_witnesses`, `pem_fast_path_edge_cases_witnesses`); 100%
     `#print axioms`-audited, plus 83/83 target-pinned strictly non-equivalent real-production semantic
-    mutant kills via [`test-pem-mutants.aln`](../bench/verify/pem_checked/test-pem-mutants.aln);
+    mutant kills via [`pem mutants`](../bench/verify/pem_checked/mutants.sexp);
     clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 5280 X.509 v3 DER Certificate Anti-CVE Codec (`bench/verify/x509_checked/`):**
   - **Directory / Files:** [`bench/verify/x509_checked/`](../bench/verify/x509_checked/) (`X509CheckedExtracted`, `X509CheckedProof`)
@@ -1950,7 +1982,7 @@ promotion into `.github/workflows/multi-target.yml`).
     error-unchanged destination safety (`x509_all_15_error_codes_pinned`,
     `x509_end_to_end_valid_certs_witnesses`, `x509_encoders_roundtrip_and_untouched_witnesses`);
     100% `#print axioms`-audited, plus 102/102 target-pinned strictly non-equivalent real-production
-    semantic mutant kills via [`test-x509-mutants.aln`](../bench/verify/x509_checked/test-x509-mutants.aln);
+    semantic mutant kills via [`x509 mutants`](../bench/verify/x509_checked/mutants.sexp);
     clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 9052 / RFC 9053 / RFC 8392 COSE_Sign1, COSE_Mac0 & CWT Claims Anti-CVE Codec (`bench/verify/cose_checked/`):**
   - **Directory / Files:** [`bench/verify/cose_checked/`](../bench/verify/cose_checked/) (`CoseCheckedExtracted`, `CoseCheckedProof`)
@@ -1989,7 +2021,7 @@ promotion into `.github/workflows/multi-target.yml`).
     `witness_encode_mac_structure_roundtrip`, `witness_encode_sign1_roundtrip`,
     `witness_encode_mac0_roundtrip`); 100% `#print axioms`-audited, plus 88/88 target-pinned strictly
     non-equivalent real-production semantic mutant kills via
-    [`test-cose-mutants.aln`](../bench/verify/cose_checked/test-cose-mutants.aln). Scope note:
+    [`cose mutants`](../bench/verify/cose_checked/mutants.sexp). Scope note:
     `FLAG-VALIDATE-CWT` (bit 4) enforces the integer-keyed structural deterministic CBOR CWT map profile
     (strictly canonical integer claim keys per RFC 8392/8949, rejecting text claim keys with `-10`;
     skipped when payload is detached `nil`); callers must still validate semantic claim value types (such as
@@ -2039,7 +2071,7 @@ promotion into `.github/workflows/multi-target.yml`).
     `witness_bounded_body_scan_exact_and_over`, `witness_delim_lws_64_accept_65_reject`); 100%
     `#print axioms`-audited, plus 93/93 target-pinned strictly non-equivalent real-production semantic
     mutant kills via
-    [`test-multipart-mutants.aln`](../bench/verify/multipart_checked/test-multipart-mutants.aln);
+    [`multipart mutants`](../bench/verify/multipart_checked/mutants.sexp);
     clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 4251/4253/4252/5656/8332/8709 SSHv2 Anti-CVE Codec (`bench/verify/ssh_checked/`):**
   - **Directory / Files:** [`bench/verify/ssh_checked/`](../bench/verify/ssh_checked/) (`SshCheckedExtracted`, `SshCheckedProof`)
@@ -2077,7 +2109,7 @@ promotion into `.github/workflows/multi-target.yml`).
     `witness_weak_rsa1024_and_legacy_ssh_rsa_rejected`, `witness_encode_banner_and_packet_roundtrip`,
     `witness_encode_ed25519_pubkey_and_string_roundtrip`); 100% `#print axioms`-audited, plus 106/106
     target-pinned strictly non-equivalent real-production semantic mutant kills via
-    [`test-ssh-mutants.aln`](../bench/verify/ssh_checked/test-ssh-mutants.aln); clean-room checked-wire
+    [`ssh mutants`](../bench/verify/ssh_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked System V gABI ELF64 Anti-CVE Loader Codec (`bench/verify/elf_checked/`):**
   - **Directory / Files:** [`bench/verify/elf_checked/`](../bench/verify/elf_checked/) (`ElfCheckedExtracted`, `ElfCheckedProof`)
@@ -2139,7 +2171,7 @@ promotion into `.github/workflows/multi-target.yml`).
     `witness_encoders_aa_buf_and_shdr_bounds`); 100% `#print axioms`-audited, plus a 45-image runtime kernel
     corpus (including a 64-`PT_LOAD` image and a `pos = 7` subspan) and 167/167 target-pinned strictly
     non-equivalent real-production semantic mutant kills via
-    [`test-elf-mutants.aln`](../bench/verify/elf_checked/test-elf-mutants.aln); clean-room checked-wire
+    [`elf mutants`](../bench/verify/elf_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked RFC 2083 PNG Anti-CVE Header & Chunk Codec (`bench/verify/png_checked/`):**
   - **Directory / Files:** [`bench/verify/png_checked/`](../bench/verify/png_checked/) (`PngCheckedExtracted`, `PngCheckedProof`)
@@ -2181,7 +2213,7 @@ promotion into `.github/workflows/multi-target.yml`).
     (`png_encode_1x1_rgba_roundtrip_and_0xAA_hygiene`); 100% `#print axioms`-audited, plus 101/101
     target-pinned strictly non-equivalent real-production semantic mutant kills and 500,000-iteration
     differential/property fuzzing (`0` violations) via
-    [`test-png-mutants.aln`](../bench/verify/png_checked/test-png-mutants.aln); clean-room checked-wire
+    [`png mutants`](../bench/verify/png_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked POSIX ustar + PAX Tar Anti-CVE Codec (`bench/verify/tar_checked/`):**
   - **Directory / Files:** [`bench/verify/tar_checked/`](../bench/verify/tar_checked/) (`TarCheckedExtracted`, `TarCheckedProof`)
@@ -2221,7 +2253,7 @@ promotion into `.github/workflows/multi-target.yml`).
     blocks or trailing bytes after the 2x512-byte EOF trailer, so callers enabling it must ignore or bound
     bytes past `meta[1]`. 100% `#print axioms`-audited, plus 96/96 target-pinned strictly non-equivalent
     real-production semantic mutant kills and 500,000-iteration differential/property fuzzing via
-    [`test-tar-mutants.aln`](../bench/verify/tar_checked/test-tar-mutants.aln); clean-room checked-wire
+    [`tar mutants`](../bench/verify/tar_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked PKZIP / ZIP64 / Zip-Slip / Janus / Zip-Bomb Anti-CVE Codec (`bench/verify/zip_checked/`):**
   - **Directory / Files:** [`bench/verify/zip_checked/`](../bench/verify/zip_checked/) (`ZipCheckedExtracted`, `ZipCheckedProof`)
@@ -2259,7 +2291,7 @@ promotion into `.github/workflows/multi-target.yml`).
     / empty CD, which can allow polyglot or Janus-style payloads if enabled on untrusted inputs.
     100% `#print axioms`-audited, plus 104/104 target-pinned strictly non-equivalent real-production
     semantic mutant kills and 500,000-iteration differential/property fuzzing via
-    [`test-zip-mutants.aln`](../bench/verify/zip_checked/test-zip-mutants.aln); clean-room checked-wire
+    [`zip mutants`](../bench/verify/zip_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked RFC 1952 Gzip + RFC 1950 Zlib Anti-CVE Codec (`bench/verify/gzip_checked/`):**
   - **Directory / Files:** [`bench/verify/gzip_checked/`](../bench/verify/gzip_checked/) (`GzipCheckedExtracted`, `GzipCheckedProof`)
@@ -2318,7 +2350,7 @@ promotion into `.github/workflows/multi-target.yml`).
     the `500,000`-iteration decorrelated fuzzer (`0` violations across all 5 suites of `100,000` iterations
     each), and bidirectional `lib/deflate.aln` interop. 100% `#print axioms`-audited, plus 104/104
     target-pinned strictly non-equivalent pairwise-distinct real-production semantic mutant kills via
-    [`test-gzip-mutants.aln`](../bench/verify/gzip_checked/test-gzip-mutants.aln); clean-room checked-wire
+    [`gzip mutants`](../bench/verify/gzip_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked GIF87a/GIF89a Anti-CVE Codec (`bench/verify/gif_checked/`):**
   - **Directory / Files:** [`bench/verify/gif_checked/`](../bench/verify/gif_checked/) (`GifCheckedExtracted`, `GifCheckedProof`)
@@ -2371,7 +2403,7 @@ promotion into `.github/workflows/multi-target.yml`).
     bound bytes past `meta[9]`. 100% `#print axioms`-audited, plus 100/100 target-pinned strictly
     non-equivalent real-production semantic mutant kills and 500,000-iteration decorrelated
     differential/property fuzzing (`0` violations) via
-    [`test-gif-mutants.aln`](../bench/verify/gif_checked/test-gif-mutants.aln); clean-room checked-wire
+    [`gif mutants`](../bench/verify/gif_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked RIFF/WAVE PCM, IEEE-Float & WAVE_FORMAT_EXTENSIBLE Audio Codec (`bench/verify/wav_checked/`):**
   - **Directory / Files:** [`bench/verify/wav_checked/`](../bench/verify/wav_checked/) (`WavCheckedExtracted`, `WavCheckedProof`)
@@ -2415,7 +2447,7 @@ promotion into `.github/workflows/multi-target.yml`).
     `JUNK` chunk pad-byte acceptance (`witness_odd_junk_pad_accepted`). 100% `#print axioms`-audited, plus
     100/100 target-pinned strictly non-equivalent & pairwise-distinct real-production semantic mutant kills
     and 500,000-iteration decorrelated differential/property fuzzing (`0` violations) via
-    [`test-wav-mutants.aln`](../bench/verify/wav_checked/test-wav-mutants.aln); clean-room checked-wire
+    [`wav mutants`](../bench/verify/wav_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked Windows/OS2 BMP + RLE4/RLE8 Anti-CVE Codec (`bench/verify/bmp_checked/`):**
   - **Directory / Files:** [`bench/verify/bmp_checked/`](../bench/verify/bmp_checked/) (`BmpCheckedExtracted`, `BmpCheckedProof`)
@@ -2471,7 +2503,7 @@ promotion into `.github/workflows/multi-target.yml`).
     (matching uncompressed `bfSize` slack). 100% `#print axioms`-audited, plus 100/100 target-pinned
     strictly non-equivalent & pairwise-distinct real-production semantic mutant kills and 500,000-iteration
     decorrelated fuzzing (`0` violations) via
-    [`test-bmp-mutants.aln`](../bench/verify/bmp_checked/test-bmp-mutants.aln); clean-room checked-wire
+    [`bmp mutants`](../bench/verify/bmp_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked RFC 9649 WebP RIFF/VP8/VP8L/VP8X/ANIM/ANMF/ALPH Image Codec (`bench/verify/webp_checked/`):**
   - **Directory / Files:** [`bench/verify/webp_checked/`](../bench/verify/webp_checked/) (`WebpCheckedExtracted`, `WebpCheckedProof`)
@@ -2534,7 +2566,7 @@ promotion into `.github/workflows/multi-target.yml`).
     `ANMF` canvas containment, `ALPH` bounds, and dimension/pixel/frame/chunk caps, while full VP8
     boolean/DCT and VP8L Huffman/LZ77 entropy decoding remain in [`lib/webp.aln`](../lib/webp.aln).
     100% `#print axioms`-audited;
-    [`test-webp-mutants.aln`](../bench/verify/webp_checked/test-webp-mutants.aln) verifies `101/101`
+    [`webp mutants`](../bench/verify/webp_checked/mutants.sexp) verifies `101/101`
     target-pinned Lean 4 kills across `23/23` public theorems plus 500,000-iteration decorrelated
     differential/property fuzzing (`0` violations); clean-room checked-wire pattern inspired by
     `anthropics/rattle`)
@@ -2593,7 +2625,7 @@ promotion into `.github/workflows/multi-target.yml`).
     FCS checks on Raw/RLE-only frames and `raw_rle <= fcs` bound on mixed Raw/RLE + Compressed frames),
     while full FSE/Huffman compressed-block entropy decoding and `xxHash64` content-checksum verification
     remain in [`lib/zstd.aln`](../lib/zstd.aln). 100% `#print axioms`-audited;
-    [`test-zstd-mutants.aln`](../bench/verify/zstd_checked/test-zstd-mutants.aln) verifies catalog IDs,
+    [`zstd mutants`](../bench/verify/zstd_checked/mutants.sexp) verifies catalog IDs,
     public-theorem targets, pinned Lean 4 proof kills (`100/100` KILLED), and 500,000-iteration decorrelated
     differential/property fuzzing (`0` violations), while exported-API non-equivalence and pairwise
     distinctness (`101/101` signatures) were verified via an independent empirical audit; clean-room
@@ -2661,7 +2693,7 @@ promotion into `.github/workflows/multi-target.yml`).
     callers requiring header-level rejection of `DictID` frames (matching `lib/lz4.aln`) should pass
     `FLAG-FORBID-DICT` (`-4`). Full LZ4 decompression and compressed-stream Content_Checksum verification
     live in [`lib/lz4.aln`](../lib/lz4.aln). 100% `#print axioms`-audited, plus the checked-in
-    [`test-lz4-mutants.aln`](../bench/verify/lz4_checked/test-lz4-mutants.aln) gate verifying `100/100`
+    [`lz4 mutants`](../bench/verify/lz4_checked/mutants.sexp) gate verifying `100/100`
     target-pinned real-production semantic mutants KILLED across all `23` public theorems on Lean 4.36.0 +
     `500,000` decorrelated fuzz iterations with `0` violations; clean-room checked-wire pattern inspired by
     `anthropics/rattle`)
@@ -2728,7 +2760,7 @@ promotion into `.github/workflows/multi-target.yml`).
     beyond RFC 9639. 100% `#print axioms`-audited, plus 500,000-iteration decorrelated differential/property
     fuzzing (`0` violations) and 100/100 target-pinned real-production semantic mutants KILLED across 22
     `FlacCheckedProof.lean` public theorems on Lean 4.36.0 via
-    [`test-flac-mutants.aln`](../bench/verify/flac_checked/test-flac-mutants.aln); clean-room checked-wire
+    [`flac mutants`](../bench/verify/flac_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked ITU-T T.81 / JFIF 1.02 JPEG Anti-CVE Validator & 1x1 Baseline Encoder (`bench/verify/jpeg_checked/`):**
   - **Directory / Files:** [`bench/verify/jpeg_checked/`](../bench/verify/jpeg_checked/) (`JpegCheckedExtracted`, `JpegCheckedProof`)
@@ -2754,7 +2786,7 @@ promotion into `.github/workflows/multi-target.yml`).
     after `RSTm` markers, DRI/RST sequencing, APP/COM metadata budgets, and 146-byte 1x1 baseline grayscale
     encoder round-trip safety. Scope: progressive AC initial-before-refinement is tracked per component
     rather than per individual coefficient `1..63`, keeping zero-alloc O(1) framing state. 100%
-    `#print axioms`-audited; [`test-jpeg-mutants.aln`](../bench/verify/jpeg_checked/test-jpeg-mutants.aln)
+    `#print axioms`-audited; [`jpeg mutants`](../bench/verify/jpeg_checked/mutants.sexp)
     verifies `117/117` target-pinned real-production semantic mutants KILLED across `26/26` public proof
     theorems on Lean 4.36.0 plus `500,000` decorrelated fuzz (`0` violations) across baseline, progressive
     `SOF2`, and 12-bit `SOF2` seeds; clean-room checked-wire pattern inspired by `anthropics/rattle`)
@@ -2815,7 +2847,7 @@ promotion into `.github/workflows/multi-target.yml`).
     compressed bitstream payloads to locate EOS in non-empty streams); full Huffman/MTF/inverse-BWT/RLE
     decompression and block/combined CRC verification on non-empty streams live in
     [`lib/compress/bzip2.aln`](../lib/compress/bzip2.aln). 100% `#print axioms`-audited, plus the checked-in
-    [`test-bzip2-mutants.aln`](../bench/verify/bzip2_checked/test-bzip2-mutants.aln) gate verifying
+    [`bzip2 mutants`](../bench/verify/bzip2_checked/mutants.sexp) gate verifying
     `100/100` target-pinned real-production semantic mutants KILLED across all `24/24`
     `Bzip2CheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations with
     `0` violations; clean-room checked-wire pattern inspired by `anthropics/rattle`)
@@ -2876,8 +2908,8 @@ promotion into `.github/workflows/multi-target.yml`).
     [`lib/compress/xz.aln`](../lib/compress/xz.aln); Lean proves CRC-32 step/range/rejection properties and
     the concrete `"123456789" -> 0xCBF43926` witness while executable bit-level IEEE 802.3 CRC-32 parity is
     checked by [`tests/xz_checked_test.aln`](../tests/xz_checked_test.aln) and
-    [`test-xz-mutants.aln`](../bench/verify/xz_checked/test-xz-mutants.aln). 100% `#print axioms`-audited;
-    [`test-xz-mutants.aln`](../bench/verify/xz_checked/test-xz-mutants.aln) verifies catalog IDs, public
+    [`xz mutants`](../bench/verify/xz_checked/mutants.sexp). 100% `#print axioms`-audited;
+    [`xz mutants`](../bench/verify/xz_checked/mutants.sexp) verifies catalog IDs, public
     theorem targets, pinned Lean 4 kills (`100/100`), and 500,000-iteration decorrelated fuzzing (`0`
     violations); clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked OpenType / TrueType SFNT Font Codec (`bench/verify/ttf_checked/`):**
@@ -2941,7 +2973,7 @@ promotion into `.github/workflows/multi-target.yml`).
     [`lib/ttf.aln`](../lib/ttf.aln). 100% `#print axioms`-audited, plus `500,000`-iteration decorrelated
     differential/property fuzzing (`0` violations) and `100/100` target-pinned Lean 4 kills across all
     `24/24` public proof theorems via
-    [`test-ttf-mutants.aln`](../bench/verify/ttf_checked/test-ttf-mutants.aln); clean-room checked-wire
+    [`ttf mutants`](../bench/verify/ttf_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked Microsoft PE32 (`0x10B`) / PE32+ (`0x20B`) COFF Anti-CVE Structural Validator & Canonical Minimal PE32+ Encoder (`bench/verify/pe_checked/`):**
   - **Directory / Files:** [`bench/verify/pe_checked/`](../bench/verify/pe_checked/) (`PeCheckedExtracted`, `PeCheckedProof`)
@@ -2997,7 +3029,7 @@ promotion into `.github/workflows/multi-target.yml`).
     `FLAG-REQUIRE-NX-ASLR` on PE32 does not enforce DEP), trailing overlay policy, and canonical minimal
     PE32+ encoder; [`lib/pe.aln`](../lib/pe.aln) parses imports, exports, and COFF symbols (not relocation
     or resource directory payloads). 100% `#print axioms`-audited, plus the checked-in
-    [`test-pe-mutants.aln`](../bench/verify/pe_checked/test-pe-mutants.aln) gate verifying `100/100`
+    [`pe mutants`](../bench/verify/pe_checked/mutants.sexp) gate verifying `100/100`
     target-pinned real-production semantic mutants KILLED across all `28/28` `PeCheckedProof.lean` public
     theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations with `0` violations across `22/22`
     branch buckets; clean-room checked-wire pattern inspired by `anthropics/rattle`)
@@ -3057,7 +3089,7 @@ promotion into `.github/workflows/multi-target.yml`).
     plus `500,000`-iteration decorrelated fuzzing (`0` violations, `35/35` scenario buckets hit) and
     `100/100` target-pinned real-production semantic mutants KILLED across all `25/25`
     `SnappyCheckedProof.lean` public theorems on Lean 4.36.0 via
-    [`test-snappy-mutants.aln`](../bench/verify/snappy_checked/test-snappy-mutants.aln); clean-room
+    [`snappy mutants`](../bench/verify/snappy_checked/mutants.sexp); clean-room
     checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked Mach-O 64-Bit (LE/BE) & Universal Fat Anti-CVE Loader Codec (`bench/verify/macho_checked/`):**
   - **Directory / Files:** [`bench/verify/macho_checked/`](../bench/verify/macho_checked/) (`MachoCheckedExtracted`, `MachoCheckedProof`)
@@ -3121,7 +3153,7 @@ promotion into `.github/workflows/multi-target.yml`).
     [`lib/macho.aln`](../lib/macho.aln) supports `FAT_MAGIC_64` tables and symbol/dylib parsing, while thin
     32-bit Mach-O (`MH_MAGIC`), dyld-opcode execution, and cryptographic code-signature verification are out
     of scope. 100% `#print axioms`-audited, plus the checked-in
-    [`test-macho-mutants.aln`](../bench/verify/macho_checked/test-macho-mutants.aln) gate verifying
+    [`macho mutants`](../bench/verify/macho_checked/mutants.sexp) gate verifying
     `100/100` target-pinned real-production semantic mutants KILLED across all `27/27`
     `MachoCheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated property fuzz
     iterations with `0` violations across `16/16` outcome buckets; clean-room checked-wire pattern inspired
@@ -3183,7 +3215,7 @@ promotion into `.github/workflows/multi-target.yml`).
     fragmented byte sum accuracy); interior/non-root pages `2..N`, overflow page chains, SQLite WAL files,
     schema SQL parsing, and query execution live in [`lib/store/sqlite.aln`](../lib/store/sqlite.aln) /
     `lib/db/`. 100% `#print axioms`-audited, plus the checked-in
-    [`test-sqlite-mutants.aln`](../bench/verify/sqlite_checked/test-sqlite-mutants.aln) gate (`100/100`
+    [`sqlite mutants`](../bench/verify/sqlite_checked/mutants.sexp) gate (`100/100`
     target-pinned real-production semantic mutants KILLED across all `24/24` `SqliteCheckedProof.lean`
     public theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations across `27/27` scenario
     buckets + `8/8` page sizes with `0` violations); clean-room checked-wire pattern inspired by
