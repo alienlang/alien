@@ -454,7 +454,7 @@
                     (t nil))))
     (if nice-bin
       (cons nice-bin (cons "-n" (cons "0" (cons "--" (cons exe args)))))
-      (cons "/bin/sh" (cons "-c" (cons "exec -- \"$@\"" (cons "_" (cons exe args))))))))
+      (cons "/bin/sh" (cons "-c" (cons "[ \"$#\" -gt 0 ] || exit 1; case \"$1\" in -*) exec ./\"$@\";; *) exec \"$@\";; esac" (cons "_" (cons exe args))))))))
 
 ;; Resolve the source label and launch the compiled script without interpreting its path or modifying its options.
 (def xar-build-exec-argv ((bin-path str) (script-path str) (script-args xar-StrList)) -> xar-StrList (!fs-ro !try)
@@ -475,14 +475,14 @@
       (have-script
        (cons "/bin/sh"
              (cons "-c"
-                   (cons "ALIEN_SCRIPT_PATH=\"$1\"; export ALIEN_SCRIPT_PATH; shift; exec -- \"$@\""
+                   (cons "ALIEN_SCRIPT_PATH=\"$1\"; export ALIEN_SCRIPT_PATH; shift; [ \"$#\" -gt 0 ] || exit 1; case \"$1\" in -*) exec ./\"$@\";; *) exec \"$@\";; esac"
                          (cons "_" (cons abs-script (cons safe-bin script-args)))))))
       (env-bin
        (cons env-bin (cons "-u" (cons "ALIEN_SCRIPT_PATH" (cons "--" env-cmd)))))
       (t
        (cons "/bin/sh"
              (cons "-c"
-                   (cons "unset ALIEN_SCRIPT_PATH; exec -- \"$@\""
+                   (cons "unset ALIEN_SCRIPT_PATH; [ \"$#\" -gt 0 ] || exit 1; case \"$1\" in -*) exec ./\"$@\";; *) exec \"$@\";; esac"
                          (cons "_" (cons safe-bin script-args)))))))))
 
 ;; Execute a compiled script binary with verbatim forwarded arguments and ALIEN_SCRIPT_PATH, relaying stdout/stderr and exit code.
@@ -938,11 +938,11 @@
 
 ;; Run a child alien-run invocation with a custom TMPDIR to test --no-cache cleanup isolation.
 (def xar-st-exec-tmpdir ((tmpdir str) (cmd xar-StrList)) -> xar-VecRes (!io !exec)
-  (xar-st-exec (append (list "/bin/sh" "-c" "TMPDIR=\"$1\"; export TMPDIR; shift; exec -- \"$@\"" "_" tmpdir) cmd)))
+  (xar-st-exec (append (list "/bin/sh" "-c" "TMPDIR=\"$1\"; export TMPDIR; shift; [ \"$#\" -gt 0 ] || exit 1; case \"$1\" in -*) exec ./\"$@\";; *) exec \"$@\";; esac" "_" tmpdir) cmd)))
 
 ;; Run a child alien-run invocation with custom TMPDIR and ALIEN_SCRIPT_NO_CACHE=1 for env bypass tests.
 (def xar-st-exec-env-nocache ((tmpdir str) (cmd xar-StrList)) -> xar-VecRes (!io !exec)
-  (xar-st-exec (append (list "/bin/sh" "-c" "TMPDIR=\"$1\"; ALIEN_SCRIPT_NO_CACHE=1; export TMPDIR ALIEN_SCRIPT_NO_CACHE; shift; exec -- \"$@\"" "_" tmpdir) cmd)))
+  (xar-st-exec (append (list "/bin/sh" "-c" "TMPDIR=\"$1\"; ALIEN_SCRIPT_NO_CACHE=1; export TMPDIR ALIEN_SCRIPT_NO_CACHE; shift; [ \"$#\" -gt 0 ] || exit 1; case \"$1\" in -*) exec ./\"$@\";; *) exec \"$@\";; esac" "_" tmpdir) cmd)))
 
 ;; Return t iff string s ends with exact suffix sfx.
 (def xar-ends-with-p ((s str) (sfx str)) -> bool
@@ -1557,7 +1557,7 @@
          (dang-pwd9 (xar-path-join work "dangling_pwd9"))
          (_rc9 (sys-mkdir real-cwd9))
          (_dp9 (sys-exec (list "ln" "-s" (xar-path-join work "no_such_dir/../real_cwd9") dang-pwd9) ""))
-         (r9f (xar-st-exec (append (list "/bin/sh" "-c" "CDPATH=; cd -- \"$1\" && PWD=\"$2\" && export PWD && shift 2 && exec -- \"$@\"" "_" real-cwd9 dang-pwd9)
+         (r9f (xar-st-exec (append (list "/bin/sh" "-c" "CDPATH=; cd -- \"$1\" && PWD=\"$2\" && export PWD && shift 2 && [ \"$#\" -gt 0 ] && case \"$1\" in -*) exec ./\"$@\";; *) exec \"$@\";; esac" "_" real-cwd9 dang-pwd9)
                                    base (list "--cache-dir" "okcache" args-script "dpwd-ok"))))
          (r9g (xar-m-st-run-in sym-work base "--lib-dir" "lib" "--cache-dir" cache-dir "./app.aln"))
          (r9h (xar-m-st-run-in work base "--lib-dir" "sym_lib" "--cache-dir" cache-dir "./app.aln"))

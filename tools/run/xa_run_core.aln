@@ -68,7 +68,7 @@
 
 ;; Run a child alien-run like `xar-m-st-run`, but from working directory DIR (with CDPATH cleared).
 (defmacro xar-m-st-run-in (dir base &rest args)
-  `(xar-st-exec (append (list "/bin/sh" "-c" "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"" "_" ,dir) ,base (list ,@args))))
+  `(xar-st-exec (append (list "/bin/sh" "-c" "CDPATH=; cd -- \"$1\" && shift && [ \"$#\" -gt 0 ] && case \"$1\" in -*) exec ./\"$@\";; *) exec \"$@\";; esac" "_" ,dir) ,base (list ,@args))))
 
 ;; A child run's stdout with one trailing newline stripped (e.g. a `--build-only` binary path).
 (defmacro xar-m-out1 (r)

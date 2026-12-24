@@ -142,7 +142,7 @@ Pure Lean 4 (`Init`-only, `-DwarningAsError=true`, `0 sorry`, `0 native_decide`,
 - **Gate M (`compute-sanitizer` 0/0/0/0 + Split-Alloc + TSan):** `memcheck`/`racecheck`/`initcheck`/`synccheck` `0/0/0/0` across boundary sizes (`N = 0,1,31,32,33,63,64,65,1023,1024,1025`, odd `D`, `K > N`, `UINT32/64_MAX`, `INT64_MIN/MAX`) in single-slab and split-alloc modes, plus concurrent FFI/destroy TSan stress.
 - **Gate Z (Zero Runtime Alloc):** CUPTI (`dropped == 0`) + `LD_PRELOAD` with positive control.
 - **Gate A (CPU Oracle Parity & Recall):** Dedicated C11 CPU oracle certifying Filter, Radix Sort (all float/nullable modes), Hash Join, Group-By, TPC-H Q6/Q1/Q9 (nonfinite-first + `8*N*eps64*ref_abs_sum + 1e-12`), Exact Top-K (`FP32` `max_delta = 0`, quantized `FP16`/`BF16` `recall@10 >= 0.999`, nonfinite upload rejection), and IVF-PQ/Graph ANN recall on pinned datasets.
-- **Gate P (Lean 4 Proofs):** All 5 Lean modules (78 public theorem identities / 157 elaborated theorems) + planner correspondence test pass `verify_lean.sh`.
+- **Gate P (Lean 4 Proofs):** All 5 Lean modules (exact 78/78 source-declared public theorem bijection + complete elaborated-environment axiom audit) + planner correspondence test pass `verify_lean.sh`.
 - **Gate R (3-LLM Audit & OSS Hygiene):** `3/3 APPROVE (0C/0H/0M)`, `STRICT_IP_HITS = 0`, zero em dashes/tables, zero edits to `src/`/`lib/`/`README.md`.
 
 ### 7.2 Gate B: Paired Interleaved A-B-B-A Benchmark Suite (BOTH A100 and H100)
@@ -167,7 +167,7 @@ Pure Lean 4 (`Init`-only, `-DwarningAsError=true`, `0 sorry`, `0 native_decide`,
   - Thread-safe FFI registry and bounded-copy staging lease (`dw_engine_ffi.cu`, `dw_engine_ffi_tx.cu`, `dw_gpu_ffi.aln`, `alien_dw_gpu.aln`).
   - GPU relational ops: Filter/Scan (parallel wave scan + opt-in lookback), 8-bit 4B/8B Radix Sort, Tier A Hash Join (`INNER`/`LEFT_OUTER`/`LEFT_SEMI`/`LEFT_ANTI`), general Hash Group-By (`COUNT`/`SUM`/`MIN`/`MAX`/`AVG`, `DW_AGG_SKIP_NAN`/`DW_AGG_SQL_NAN`), and fused TPC-H Q6 (`dw_tpch_q6_partials_kernel`).
   - Dual-arch Vector Search: Exact Top-K (`FP32`/`FP16`/`BF16`/`INT8`/`FP8 E4M3`; L2/IP/Cosine; Split-N + binary-heap merge), IVF-PQ prebuilt import + FP32 ADC search, and CAGRA/HNSW graph search (`L_max >= 0`, `dw_vec_graph.cuh`), plus `dw_rel_fast.cuh` and `dw_vec_fast.cuh` fast paths.
-  - Full Gate P (`78` public / `157` elaborated Lean theorems + planner correspondence), Gate C/S/M/Z (`0` spills, `0/0/0/0` sanitizer, `dropped == 0`), and Gate B (`B = 20, M = 30, 256 MiB` L2 flush).
+  - Full Gate P (exact `78/78` public theorem bijection + complete elaborated Lean theorem axiom audit + planner correspondence), Gate C/S/M/Z (`0` spills, `0/0/0/0` sanitizer, `dropped == 0`), and Gate B (`B = 20, M = 30, 256 MiB` L2 flush).
 - **Deferred to v2 (explicitly returning `DW_ERR_UNSUPPORTED` or scoped out in v1):**
   - Fused TPC-H Q1/Q9 and ClickBench `Q_CB1` /`Q_CB2`; `DW_COMBINE_EXPR_TREE` filters (`AND`/`OR` supported); `DW_FLAG_DETERMINISTIC` on Hash Group-By; `< 4B` keys / 11-bit / multi-CTA radix passes; Tier B partitioned Hash Join and Dense Group-By; on-GPU IVF-PQ build (`dw_vec_ivfpq_build`) and FP16 LUT opt-in; `dw_graph_prepare` and Hopper TMA/WGMMA/mbarrier specialization. Local hosts without `cuDF` /`cuVS` record those rows as
     `UNVERIFIED_MISSING_RIVAL`.

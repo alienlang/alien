@@ -874,17 +874,22 @@
 ;; Pin T32's global latest ID, endpoint lookups, and bounded reply FIFO.
 (def- service-replay-anchors () -> (list (vec str))
   (let ((svc "lib/os/service.aln"))
-    (list (vec svc "(map \"booted\" nil \"latched\" nil \"last_req_id\" -1 \"last_req_text\" \"\" \"responses\" (map) \"order\" (vec)")
-          (vec svc "((order (y/os-vec-push (get svc \"order\") id)) (evict (fx> (len order) 64))")
-          (vec svc "(resps (put (if evict (del (get svc \"responses\") (str (at order 0))) (get svc \"responses\")) (str id) (map \"endpoint\" endpoint \"ok\" ok \"json\" resp)))")
-          (vec svc "(put (put svc \"responses\" resps) \"order\" (if evict (r/ref-vec-drop-first order) order))")
-          (vec svc "(base (put (put svc \"last_req_id\" id) \"last_req_text\" text)) (r (run-op base (at d 2) (at d 3) (at d 4)))")
+    (list (vec svc "(map \"booted\" nil \"latched\" nil \"last_req_id\" -1 \"last_req_text\" \"\" \"last_ep\" \"\" \"last_json\" \"\" \"responses\" (map) \"order\" (vec)")
+          (vec svc "((ord0 (get svc \"order\")) (n0 (len ord0)) (evict (fx>= n0 64))")
+          (vec svc "(order (cond ((fx= n0 64) (shift-push-64-loop ord0 0 (vec-make 64 id))) (evict (r/ref-vec-drop-first (y/os-vec-push ord0 id))) (t (y/os-vec-push ord0 id))))")
+          (vec svc "(if (fx>= i 63) out (shift-push-64-loop src (fx+ i 1) (vec-set out i (at src (fx+ i 1)))))")
+          (vec svc "(resps (put (if evict (del (get svc \"responses\") (str (at ord0 0))) (get svc \"responses\")) (str id) (map \"endpoint\" endpoint \"ok\" ok \"json\" resp))))")
+          (vec svc "(put (put (put (put svc \"responses\" resps) \"order\" order) \"last_ep\" endpoint) \"last_json\" resp))")
+          (vec svc "(id (at d 1)) (base (put (put svc \"last_req_id\" id) \"last_req_text\" text)) (r (run-op base (at d 2) (at d 3) (at d 4)))")
+          (vec svc "(fstr (if (and ok (fx= (len efx) 0)) (fast-ok-resp id (at r 2)) \"\"))) (if (fx> (len fstr) 0) (vec (store (at r 0) id endpoint t fstr) id)")
           (vec svc "(vec (if (car resp) (store (at r 0) id endpoint ok (cdr resp)) (store base id endpoint nil")
-          (vec svc "(cond ((not (os-service-booted-p svc)) (vec svc -5)) ((fx> (len text) 524288) (vec svc -3))")
-          (vec svc "((and (fx>= last 0) (equal text (get svc \"last_req_text\"))) (vec svc (if (endpoint-response svc last endpoint) last -4)))")
+          (vec svc "(let ((last (get svc \"last_req_id\"))) (cond ((not (os-service-booted-p svc)) (vec svc -5)) ((fx> (len text) 524288) (vec svc -3))")
+          (vec svc "((and (fx>= last 0) (equal text (get svc \"last_req_text\"))) (vec svc (if (replay-ep-ok-p svc last endpoint) last -4)))")
+          (vec svc "(let ((lep (get-or svc \"last_ep\" \"\"))) (if (fx> (len lep) 0) (equal lep endpoint) (not (null (endpoint-response svc last endpoint)))))")
           (vec svc "(cond ((not (at d 0)) (vec svc -1)) ((fx= (at d 1) last) (vec svc -4)) ((fx< (at d 1) last) (vec svc -2)) (t (exec-decoded svc endpoint text d)))")
           (vec svc "(let ((e (get-or (get svc \"responses\") (str id) nil))) (if (and (mapp e) (equal (get e \"endpoint\") endpoint)) e nil))")
-          (vec svc "(if (null e) (vec -2 \"\") (vec 0 (get e \"json\")))"))))
+          (vec svc "(if (and (fx= id (get svc \"last_req_id\")) (fx> (len endpoint) 0) (equal endpoint (get-or svc \"last_ep\" \"\"))) (vec 0 (get svc \"last_json\"))")
+          (vec svc "(let ((e (endpoint-response svc id endpoint))) (if (null e) (vec -2 \"\") (vec 0 (get e \"json\"))))"))))
 
 ;; Pin T33's pre-KVM loader order and the checked alignment, span, and entry guards.
 (def- pre-kvm-elf-anchors () -> (list (vec str))
@@ -1063,9 +1068,19 @@
 ;; Require all pins; accept reflowed fixtures and reject absent or weakened guards.
 (def- anchor-self-test () -> bool
   (let* ((as (model-anchors)) (texts (claim-texts (reflow-anchors as nil) (map))))
-    (and (fx= (len as) 345)
+    (and (fx= (len as) 350)
          (null (anchor-errs as texts nil))
          (fx= (length (anchor-errs as (map) nil)) (length as))
+         (rejects-anchor-mutation-p as texts "lib/os/service.aln"
+           "(at src (fx+ i 1))" "(at src i)")
+         (rejects-anchor-mutation-p as texts "lib/os/service.aln"
+           "(store (at r 0) id endpoint t fstr)" "(store (at r 0) id text t fstr)")
+         (rejects-anchor-mutation-p as texts "lib/os/service.aln"
+           "(endpoint-response svc id endpoint)" "(get-or (get svc \"responses\") (str id) nil)")
+         (rejects-anchor-mutation-p as texts "lib/os/service.aln"
+           "(last (get svc \"last_req_id\"))" "(last -1)")
+         (rejects-anchor-mutation-p as texts "lib/os/service.aln"
+           "(id (at d 1))" "(id 0)")
          (rejects-anchor-mutation-p as texts "examples/alien_os/boot_x64/kvm_boot_elf.h"
            "ph->p_align < GUEST_PAGE_SIZE" "ph->p_align == 0u")
          (rejects-anchor-mutation-p as texts "bench/alien_os/density/kvm_host.c"
