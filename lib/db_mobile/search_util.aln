@@ -597,20 +597,51 @@
       (let ((top-r (i32-vec-ref o2r (i32-vec-ref hp 0))))
         (heap-scan-top-go! hp pords i hi hsz o2r top-r))))
 
-  ;; Floyd's bottom-up sift-up placing `k0` from leaf hole `i` bounded at subtree root `root` (avg < 1 iter).
+  ;; Gap-insertion shift helper for Shell/insertion sort on packed 64-bit keys `hp[0..n)` (gap=1 is plain insertion sort!).
+  (def- hp-gap-shift! ((hp !i64-vec) (j i64) (gap i64) (key i64)) -> !i64-vec
+    (if (fx< j 0) (i64-vec-set hp (fx+ j gap) key)
+      (let ((vj (i64-vec-ref hp j)))
+        (if (fx<= vj key) (i64-vec-set hp (fx+ j gap) key)
+          (hp-gap-shift! (i64-vec-set hp (fx+ j gap) vj) (fx- j gap) gap key)))))
+
+  ;; Single Shell/insertion-sort pass with stride `gap` over `hp[i..n)`.
+  (def- hp-gap-pass! ((hp !i64-vec) (i i64) (n i64) (gap i64)) -> !i64-vec
+    (if (fx>= i n) hp
+      (let ((key (i64-vec-ref hp i)))
+        (hp-gap-pass! (hp-gap-shift! hp (fx- i gap) gap key) (fx+ i 1) n gap))))
+
+  ;; Fast Ciura-gap Shell sort (`23, 10, 4, 1`) for `hp[0..n)` (`n <= 256`: beats heapsort by ~2x on L1d-hot slices!).
+  (def- hp-shell64! ((hp !i64-vec) (n i64)) -> !i64-vec
+    (let* (((h0 !i64-vec) (if (fx> n 23) (hp-gap-pass! hp 23 n 23) hp))
+           ((h1 !i64-vec) (if (fx> n 10) (hp-gap-pass! h0 10 n 10) h0))
+           ((h2 !i64-vec) (if (fx> n 4) (hp-gap-pass! h1 4 n 4) h1)))
+      (hp-gap-pass! h2 1 n 1)))
+
+  ;; Floyd's bottom-up sift-up on 4-ary max-heap `hp` from leaf hole `i` bounded at subtree root `root` (avg < 0.5 iter).
   (def- hp-sift-up64! ((hp !i64-vec) (i i64) (root i64) (k0 i64)) -> !i64-vec
     (if (fx<= i root) (i64-vec-set hp i k0)
-      (let* ((p (fxshr (fx- i 1) 1)) (kp (i64-vec-ref hp p)))
+      (let* ((p (fxshr (fx- i 1) 2)) (kp (i64-vec-ref hp p)))
         (if (fx>= kp k0) (i64-vec-set hp i k0) (hp-sift-up64! (i64-vec-set hp i kp) p root k0)))))
 
-  ;; Floyd's bottom-up 5-GP-param hole sift-down on packed max-heap hp[root..hsz) (1 cmp/level, 0 o2r chases!).
+  ;; Floyd's bottom-up 4-ary hole sift-down on packed max-heap `hp[root..hsz)` (halves depth vs 2-ary, 1 cache line/level!).
   (def- heap-sift64! ((hp !i64-vec) (i i64) (root i64) (hsz i64) (k0 i64)) -> !i64-vec
-    (let ((l (fx+ (fxshl i 1) 1)))
-      (if (fx>= l hsz) (hp-sift-up64! hp i root k0)
-        (let* ((r (fx+ l 1)) (kl (i64-vec-ref hp l))
-               (kr (if (fx< r hsz) (i64-vec-ref hp r) kl))
-               (bc (if (fx> kr kl) r l)) (kb (if (fx> kr kl) kr kl)))
-          (heap-sift64! (i64-vec-set hp i kb) bc root hsz k0)))))
+    (let ((c0 (fx+ (fxshl i 2) 1)))
+      (cond
+        ((fx>= c0 hsz) (hp-sift-up64! hp i root k0))
+        ((fx< (fx+ c0 3) hsz)
+         (let* ((v0 (i64-vec-ref hp c0)) (v1 (i64-vec-ref hp (fx+ c0 1)))
+                (v2 (i64-vec-ref hp (fx+ c0 2))) (v3 (i64-vec-ref hp (fx+ c0 3)))
+                (a0 (if (fx> v1 v0) (fx+ c0 1) c0)) (m0 (if (fx> v1 v0) v1 v0))
+                (a1 (if (fx> v3 v2) (fx+ c0 3) (fx+ c0 2))) (m1 (if (fx> v3 v2) v3 v2))
+                (bc (if (fx> m1 m0) a1 a0)) (kb (if (fx> m1 m0) m1 m0)))
+           (heap-sift64! (i64-vec-set hp i kb) bc root hsz k0)))
+        (t
+         (let* ((v0 (i64-vec-ref hp c0))
+                (c1 (fx+ c0 1)) (v1 (if (fx< c1 hsz) (i64-vec-ref hp c1) v0))
+                (a0 (if (fx> v1 v0) c1 c0)) (m0 (if (fx> v1 v0) v1 v0))
+                (c2 (fx+ c0 2)) (v2 (if (fx< c2 hsz) (i64-vec-ref hp c2) m0))
+                (bc (if (fx> v2 m0) c2 a0)) (kb (if (fx> v2 m0) v2 m0)))
+           (heap-sift64! (i64-vec-set hp i kb) bc root hsz k0))))))
 
   ;; Pack pords[lo..lo+tc) as (o2r[ord] << 28) | ord into reusable hp[0..tc).
   (def- hp-pack64! ((hp !i64-vec) (pords &i32-vec) (o2r &i32-vec) (lo i64) (i i64) (tc i64)) -> !i64-vec
@@ -618,12 +649,12 @@
       (let ((ord (i32-vec-ref pords (fx+ lo i))))
         (hp-pack64! (i64-vec-set hp i (fxor (fxshl (i32-vec-ref o2r ord) 28) ord)) pords o2r lo (fx+ i 1) tc))))
 
-  ;; Bottom-up heapify packed max-heap hp[0..tc) (0 o2r lookups).
+  ;; Bottom-up 4-ary heapify packed max-heap hp[0..tc) (0 o2r lookups).
   (def- hp-build64! ((hp !i64-vec) (i i64) (tc i64)) -> !i64-vec
     (if (fx< i 0) hp
       (let ((k (i64-vec-ref hp i))) (hp-build64! (heap-sift64! hp i i tc k) (fx- i 1) tc))))
 
-  ;; Stream pords[i..hi) into packed max-heap hp[0..tc) keeping tc smallest o2r[ord] (0 o2r lookups inside sift/top!).
+  ;; Stream pords[i..hi) into packed 4-ary max-heap hp[0..tc) keeping tc smallest o2r[ord] (0 o2r lookups inside sift/top!).
   (def- hp-scan64! ((hp !i64-vec) (pords &i32-vec) (o2r &i32-vec) (i i64) (hi i64) (tc i64) (top-r i64)) -> !i64-vec
     (if (fx>= i hi) hp
       (let* ((ord (i32-vec-ref pords i)) (ro (i32-vec-ref o2r ord)))
@@ -633,7 +664,7 @@
                  (ntop (fxshr (i64-vec-ref hp1 0) 28)))
             (hp-scan64! hp1 pords o2r (fx+ i 1) hi tc ntop))))))
 
-  ;; Heapsort packed max-heap hp[0..end) ascending in place (0 o2r lookups).
+  ;; Heapsort packed 4-ary max-heap hp[0..end) ascending in place (0 o2r lookups).
   (def- hp-sort64! ((hp !i64-vec) (end i64)) -> !i64-vec
     (if (fx<= end 1) hp
       (let* ((last (fx- end 1)) (v0 (i64-vec-ref hp 0)) (vl (i64-vec-ref hp last)))
@@ -642,13 +673,24 @@
   ;; Select & sort top-tc smallest-rank ordinals from pords[lo..hi) into reusable packed !i64-vec hp[0..tc).
   (def heap-top-k64! ((hp !i64-vec) (pords &i32-vec) (o2r &i32-vec) (lo i64) (hi i64) (tc i64)) -> !i64-vec
     (if (fx<= tc 0) hp
-      (let* (((h0 !i64-vec) (hp-pack64! hp pords o2r lo 0 tc))
-             ((h1 !i64-vec) (hp-build64! h0 (fx- (fxshr tc 1) 1) tc))
-             ((h2 !i64-vec) (if (fx> (fx- hi lo) tc)
-                              (let ((top0 (fxshr (i64-vec-ref h1 0) 28)))
-                                (hp-scan64! h1 pords o2r (fx+ lo tc) hi tc top0))
-                              h1)))
-        (hp-sort64! h2 tc))))
+      (let* ((n (fx- hi lo))
+             ((h0 !i64-vec) (hp-pack64! hp pords o2r lo 0 tc)))
+        (cond
+          ((fx<= tc 1)
+           (if (fx<= n 1) h0
+             (let ((t0 (fxshr (i64-vec-ref h0 0) 28)))
+               (hp-scan64! h0 pords o2r (fx+ lo 1) hi 1 t0))))
+          ((and (fx<= n tc) (fx<= tc 16))
+           (hp-gap-pass! h0 1 tc 1))
+          ((and (fx<= n tc) (fx<= tc 256))
+           (hp-shell64! h0 tc))
+          (t
+           (let* (((h1 !i64-vec) (hp-build64! h0 (fxshr (fx- tc 2) 2) tc))
+                  ((h2 !i64-vec) (if (fx> n tc)
+                                   (let ((top0 (fxshr (i64-vec-ref h1 0) 28)))
+                                     (hp-scan64! h1 pords o2r (fx+ lo tc) hi tc top0))
+                                   h1)))
+             (if (fx<= tc 128) (hp-shell64! h2 tc) (hp-sort64! h2 tc))))))))
 
   ;; Unpack sorted packed ordinals hp[0..tc) directly into !i32-vec out[tlo..tlo+tc) (out at param #0).
   (def hp-unpack-ords! ((out !i32-vec) (hp &i64-vec) (i i64) (tc i64) (tlo i64)) -> !i32-vec

@@ -21,7 +21,7 @@
   ;; The initial 24-byte header tail (vw..mutator_gen) sits at the tail of reversed-chunks.
   (type AgDrawBuf (pair i64 (list str)))
 
-  ;; Pack two u32 values into one 64-bit u64 store on `sb` (halves strbuf pushes, zero 1-arg u64 coercion).
+  ;; Pack two u32 values into one 64-bit u64 store on `sb` (halves strbuf pushes, keeps unboxed u64 chain in Wasm32).
   (defmacro push-2u32! (sb lo hi)
     `(strbuf-push-u64! ,sb (u64-or (u64-and ,lo 4294967295) (u64-shl ,hi 32))))
 
@@ -44,17 +44,13 @@
         (f64->f32-bits x)
         (f32c-bits-cold x))))
 
-  ;; Internal alias keeping local call sites terse.
-  (def- f32c-bits ((x f64)) -> i64
-    (agdl-f32c-bits x))
-
   ;; Push a masked u32 onto `sb`; semantic-preserving barrier keeps one copy in cold 2D opcodes.
   (def- push-u32! ((sb !strbuf) (v i64)) -> !strbuf
     (if (fx= v 4294967296) (push-u32! sb 0) (strbuf-push-u32! sb (fxand v 4294967295))))
 
   ;; Push one cleaned f32 onto `sb` for cold 2D/text/theme opcodes.
   (def- push-f32c! ((sb !strbuf) (x f64)) -> !strbuf
-    (if (not (f64= x x)) (push-f32c! sb 0.0) (strbuf-push-u32! sb (f32c-bits x))))
+    (if (not (f64= x x)) (push-f32c! sb 0.0) (strbuf-push-u32! sb (agdl-f32c-bits x))))
 
   ;; Mark a draw buffer as sticky-overflowed so agdl-finish fails closed with "".
   (def agdl-mark-ovf ((db AgDrawBuf)) -> AgDrawBuf
@@ -93,12 +89,13 @@
            ((s2 !strbuf) (push-2u32! s1 by1 bx2)))
       (push-2u32! s2 by2 rgba)))
 
-  ;; Append one 64-byte AGDL v1 2-triangle quad from pre-cleaned u32 bits (8 u64 pushes, zero f32 cleaning!).
+  ;; Append one 64-byte AGDL v1 2-triangle quad from pre-cleaned u32 bits (8 u64 pushes, shared h|bx0 word!).
   (def agdl-sb-quad-b! ((sb !strbuf) (h i64) (bx0 i64) (by0 i64) (bx1 i64) (by1 i64)
                         (bx2 i64) (by2 i64) (bx3 i64) (by3 i64) (rgba i64)) -> !strbuf
-    (let* (((s1 !strbuf) (push-2u32! (push-2u32! sb h bx0) by0 bx1))
+    (let* ((w0 (u64-or (u64-and h 4294967295) (u64-shl bx0 32)))
+           ((s1 !strbuf) (push-2u32! (strbuf-push-u64! sb w0) by0 bx1))
            ((s2 !strbuf) (push-2u32! (push-2u32! s1 by1 bx2) by2 rgba))
-           ((s3 !strbuf) (push-2u32! (push-2u32! s2 h bx0) by0 bx2)))
+           ((s3 !strbuf) (push-2u32! (strbuf-push-u64! s2 w0) by0 bx2)))
       (push-2u32! (push-2u32! s3 by2 bx3) by3 rgba)))
 
   ;; Append one 24-byte AGDL v1 CIRCLE from pre-cleaned u32 bits (3 u64 pushes, zero f32 cleaning!).
@@ -109,32 +106,29 @@
   ;; Append one 28-byte AGDL v1 LINE command directly to `sb` (u64-packed PWF).
   (def agdl-sb-line! ((sb !strbuf) (h i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
                       (w f64) (rgba i64)) -> !strbuf
-    (agdl-sb-line-b! sb h (f32c-bits x0) (f32c-bits y0) (f32c-bits x1) (f32c-bits y1) (f32c-bits w) rgba))
+    (agdl-sb-line-b! sb h (agdl-f32c-bits x0) (agdl-f32c-bits y0) (agdl-f32c-bits x1) (agdl-f32c-bits y1) (agdl-f32c-bits w) rgba))
 
   ;; Append one 32-byte AGDL v1 TRI command directly to `sb` (u64-packed PWF).
   (def agdl-sb-tri! ((sb !strbuf) (h i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
                      (x2 f64) (y2 f64) (rgba i64)) -> !strbuf
-    (agdl-sb-tri-b! sb h (f32c-bits x0) (f32c-bits y0) (f32c-bits x1) (f32c-bits y1)
-                    (f32c-bits x2) (f32c-bits y2) rgba))
+    (agdl-sb-tri-b! sb h (agdl-f32c-bits x0) (agdl-f32c-bits y0) (agdl-f32c-bits x1) (agdl-f32c-bits y1)
+                    (agdl-f32c-bits x2) (agdl-f32c-bits y2) rgba))
 
   ;; Append one 64-byte AGDL v1 2-triangle quad directly to `sb` (cleans v0/v2 once, u64-packed PWF).
   (def agdl-sb-quad! ((sb !strbuf) (h i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
                       (x2 f64) (y2 f64) (x3 f64) (y3 f64) (rgba i64)) -> !strbuf
-    (agdl-sb-quad-b! sb h (f32c-bits x0) (f32c-bits y0) (f32c-bits x1) (f32c-bits y1)
-                     (f32c-bits x2) (f32c-bits y2) (f32c-bits x3) (f32c-bits y3) rgba))
+    (agdl-sb-quad-b! sb h (agdl-f32c-bits x0) (agdl-f32c-bits y0) (agdl-f32c-bits x1) (agdl-f32c-bits y1)
+                     (agdl-f32c-bits x2) (agdl-f32c-bits y2) (agdl-f32c-bits x3) (agdl-f32c-bits y3) rgba))
 
   ;; Append one 24-byte AGDL v1 CIRCLE command directly to `sb` (u64-packed PWF).
   (def agdl-sb-circle! ((sb !strbuf) (h i64) (cx f64) (cy f64) (r f64)
                         (rgba i64) (stroke-rgba i64)) -> !strbuf
-    (agdl-sb-circle-b! sb h (f32c-bits cx) (f32c-bits cy) (f32c-bits r) rgba stroke-rgba))
+    (agdl-sb-circle-b! sb h (agdl-f32c-bits cx) (agdl-f32c-bits cy) (agdl-f32c-bits r) rgba stroke-rgba))
 
   ;; Append one 28-byte AGDL v1 4-f32 2-u32 command (RECT or RING_GLOW) directly to `sb`.
   (def agdl-sb-4f2u! ((sb !strbuf) (h i64) (a f64) (b f64) (c f64) (d f64)
                       (u0 i64) (u1 i64)) -> !strbuf
-    (let* ((ba (f32c-bits a)) (bb (f32c-bits b)) (bc (f32c-bits c)) (bd (f32c-bits d))
-           ((s1 !strbuf) (push-2u32! (push-2u32! sb h ba) bb bc))
-           ((s2 !strbuf) (push-2u32! s1 bd u0)))
-      (strbuf-push-u32! s2 (fxand u1 4294967295))))
+    (agdl-sb-line-b! sb h (agdl-f32c-bits a) (agdl-f32c-bits b) (agdl-f32c-bits c) (agdl-f32c-bits d) u0 u1))
 
   ;; Start a new AGDL v1 draw-list builder with validated viewport and frame metadata.
   ;; Invalid viewport or alpha-q16 bounds return a sticky-overflow buffer.
@@ -181,9 +175,7 @@
   ;; Append AGDL v1 opcode 0x05 TRI (32 bytes, z16=0).
   (def agdl-tri ((db AgDrawBuf) (flags i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
                  (x2 f64) (y2 f64) (rgba i64)) -> AgDrawBuf
-    (if (can-push? (car db) 32)
-      (add-chunk db 32 (strbuf-to-str (agdl-sb-tri! (strbuf-new 32) (fxor 5 (fxshl (fxand flags 255) 8)) x0 y0 x1 y1 x2 y2 rgba)))
-      (agdl-mark-ovf db)))
+    (agdl-tri-z db flags 0 x0 y0 x1 y1 x2 y2 rgba))
 
   ;; Append AGDL v1 opcode 0x05 TRI with clamped depth key z16 in [0, 65535] (32 bytes).
   (def agdl-tri-z ((db AgDrawBuf) (flags i64) (z16 i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
@@ -197,11 +189,7 @@
   ;; Append a 2-triangle quad as one fused 64-byte AGDL v1 chunk (z16=0).
   (def agdl-quad ((db AgDrawBuf) (flags i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
                   (x2 f64) (y2 f64) (x3 f64) (y3 f64) (rgba i64)) -> AgDrawBuf
-    (if (agdl-can-push? db 2 64)
-      (let ((hd (fxor 5 (fxshl (fxand flags 255) 8))))
-        (cons (fx+ (car db) (fx+ 2 (fxshl 64 16)))
-              (cons (strbuf-to-str (agdl-sb-quad! (strbuf-new 64) hd x0 y0 x1 y1 x2 y2 x3 y3 rgba)) (cdr db))))
-      (agdl-mark-ovf db)))
+    (agdl-quad-z db flags 0 x0 y0 x1 y1 x2 y2 x3 y3 rgba))
 
   ;; Append a depth-keyed 2-triangle quad as one fused 64-byte AGDL v1 chunk.
   (def agdl-quad-z ((db AgDrawBuf) (flags i64) (z16 i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)

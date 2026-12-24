@@ -553,14 +553,10 @@
     (let ((lim (pqconfig-limits cfg)))
       (cond
         ((not (h/ann-limits-valid? lim)) (res/Err "pq: invalid AnnLimits"))
-        ((not (h/ann-in-range? (pqconfig-m cfg) 1 (h/ann-fix (h/annlimits-max-dim lim))))
-         (res/Err "pq: M out of allowed range"))
-        ((not (h/ann-in-range? (pqconfig-ksub cfg) 1 256))
-         (res/Err "pq: ksub must be in 1..256"))
-        ((not (h/ann-in-range? (pqconfig-iters cfg) 1 1000))
-         (res/Err "pq: iters must be in 1..1000"))
-        ((not (fixnump (pqconfig-seed cfg)))
-         (res/Err "pq: seed must fit fixnum range"))
+        ((not (h/ann-in-range? (pqconfig-m cfg) 1 (h/ann-fix (h/annlimits-max-dim lim)))) (res/Err "pq: M out of allowed range"))
+        ((not (h/ann-in-range? (pqconfig-ksub cfg) 1 256)) (res/Err "pq: ksub must be in 1..256"))
+        ((not (h/ann-in-range? (pqconfig-iters cfg) 1 1000)) (res/Err "pq: iters must be in 1..1000"))
+        ((not (fixnump (pqconfig-seed cfg))) (res/Err "pq: seed must fit fixnum range"))
         (t (res/Ok cfg)))))
 
   ;; Validates internal invariants of a PqIndex before any query or reconstruction call.
@@ -571,24 +567,16 @@
            (h/ann-in-range? (pqindex-dim idx) 1 (h/ann-fix (h/annlimits-max-dim lim)))
            (h/ann-in-range? (pqindex-m idx) 1 (h/ann-fix (pqindex-dim idx)))
            (h/ann-in-range? (pqindex-ksub idx) 1 256)
-           (let* ((n (h/ann-fix (pqindex-n idx)))
-                  (d (h/ann-fix (pqindex-dim idx)))
-                  (m (h/ann-fix (pqindex-m idx)))
-                  (ks (h/ann-fix (pqindex-ksub idx)))
-                  (stride (h/ann-row-stride d))
-                  (ml (h/ann-fix (h/annlimits-max-lanes lim))))
-             (and (fx= (fxmod d m) 0)
-                  (h/ann-in-range? (pqindex-dsub idx) (fx/ d m) (fx/ d m))
+           (let* ((n (h/ann-fix (pqindex-n idx))) (d (h/ann-fix (pqindex-dim idx)))
+                  (m (h/ann-fix (pqindex-m idx))) (ks (h/ann-fix (pqindex-ksub idx)))
+                  (stride (h/ann-row-stride d)) (ml (h/ann-fix (h/annlimits-max-lanes lim))))
+             (and (fx= (fxmod d m) 0) (h/ann-in-range? (pqindex-dsub idx) (fx/ d m) (fx/ d m))
                   (h/ann-in-range? (pqindex-stride idx) stride stride)
-                  (h/ann-fits-mul? n d ml)
-                  (h/ann-fits-mul? n m ml)
-                  (h/ann-fits-mul? (fx* m ks) (fx/ d m) ml)
+                  (h/ann-fits-mul? n d ml) (h/ann-fits-mul? n m ml) (h/ann-fits-mul? (fx* m ks) (fx/ d m) ml)
                   (fx= (f64-vec-len (pqindex-centroids idx)) (fx* (fx* m ks) (fx/ d m)))
                   (fx= (u8-vec-len (pqindex-codes idx)) (fx* n m))
-                  (or (and (fx= (f32-vec-len (pqindex-raw-slab idx)) 0)
-                           (fx= (f64-vec-len (pqindex-norms2 idx)) 0))
-                      (and (fx= (f32-vec-len (pqindex-raw-slab idx)) (fx* n d))
-                           (fx= (f64-vec-len (pqindex-norms2 idx)) n))))))))
+                  (or (and (fx= (f32-vec-len (pqindex-raw-slab idx)) 0) (fx= (f64-vec-len (pqindex-norms2 idx)) 0))
+                      (and (fx= (f32-vec-len (pqindex-raw-slab idx)) (fx* n d)) (fx= (f64-vec-len (pqindex-norms2 idx)) n))))))))
 
   ;; Trains all M orthogonal subspace codebooks from flat f32-vec data into centroids[0..m*ksub*dsub).
   (def- train-pq-f32-loop ((data f32-vec) (n i64) (dim i64) (m i64) (dsub i64) (ksub i64)
@@ -627,35 +615,22 @@
        (let ((lim (pqconfig-limits vc)))
          (if (not (h/ann-in-range? dim 1 (h/ann-fix (h/annlimits-max-dim lim))))
            (res/Err "pq: dim out of allowed range")
-           (let* ((d (h/ann-fix dim))
-                  (m (h/ann-fix (pqconfig-m vc)))
-                  (ks (h/ann-fix (pqconfig-ksub vc)))
-                  (iters (h/ann-fix (pqconfig-iters vc)))
-                  (seed (h/ann-fix (pqconfig-seed vc)))
-                  (tot (f32-vec-len data))
-                  (max-v (h/ann-fix (h/annlimits-max-vecs lim)))
+           (let* ((d (h/ann-fix dim)) (m (h/ann-fix (pqconfig-m vc))) (ks (h/ann-fix (pqconfig-ksub vc)))
+                  (iters (h/ann-fix (pqconfig-iters vc))) (seed (h/ann-fix (pqconfig-seed vc)))
+                  (tot (f32-vec-len data)) (max-v (h/ann-fix (h/annlimits-max-vecs lim)))
                   (max-l (h/ann-fix (h/annlimits-max-lanes lim))))
              (cond
-               ((or (fx> m d) (not (fx= (fxmod d m) 0)))
-                (res/Err "pq: dim must be divisible by M"))
-               ((not (fx= (fxmod tot d) 0))
-                (res/Err "pq: data length not divisible by dim"))
-               ((not (h/ann-vec-finite? data))
-                (res/Err "pq: non-finite vector entry"))
+               ((or (fx> m d) (not (fx= (fxmod d m) 0))) (res/Err "pq: dim must be divisible by M"))
+               ((not (fx= (fxmod tot d) 0)) (res/Err "pq: data length not divisible by dim"))
+               ((not (h/ann-vec-finite? data)) (res/Err "pq: non-finite vector entry"))
                (t
-                (let* ((n (fx/ tot d))
-                       (dsub (fx/ d m))
-                       (stride (h/ann-row-stride d))
-                       (clanes (fx* (fx* m ks) dsub)))
+                (let* ((n (fx/ tot d)) (dsub (fx/ d m)) (stride (h/ann-row-stride d)) (clanes (fx* (fx* m ks) dsub)))
                   (cond
                     ((fx> n max-v) (res/Err "pq: vector count exceeds AnnLimits max-vecs"))
-                    ((or (not (h/ann-fits-mul? n d max-l))
-                         (not (h/ann-fits-mul? n m max-l))
-                         (fx> clanes max-l))
+                    ((or (not (h/ann-fits-mul? n d max-l)) (not (h/ann-fits-mul? n m max-l)) (fx> clanes max-l))
                      (res/Err "pq: allocation exceeds AnnLimits max-lanes"))
                     ((fx= n 0)
-                     (res/Ok (make-pqindex 0 d stride m dsub ks
-                               (f64-vec-make clanes 0.0) (u8-vec-make 0 0)
+                     (res/Ok (make-pqindex 0 d stride m dsub ks (f64-vec-make clanes 0.0) (u8-vec-make 0 0)
                                (f32-vec-make 0 0.0) (f64-vec-make 0 0.0) lim)))
                     (t
                      (let* ((norms2 (fill-raw-norms! data 0 n d (f64-vec-make n 0.0)))
@@ -857,16 +832,33 @@
       (let ((v (f64-vec-ref lut i)))
         (lut-sub-min lut (fx+ i 1) end (if (f64< v mn) v mn)))))
 
-  ;; Sum of per-subspace minimums over subspaces [s..hi) of a 16-subspace LUT (0.0 if any min is nonfinite).
-  (def- lut-rem-sum ((lut &f64-vec) (s i64) (hi i64) (ksub i64) (acc f64)) -> f64
-    (if (fx>= s hi)
-      (if (and (f64> acc 0.0) (f64< acc 1.0e299)) acc 0.0)
-      (let* ((off (fxshl s 8))
-             (m0 (f64-vec-ref lut off))
-             (mn (lut-sub-min lut (fx+ off 1) (fx+ off ksub) m0)))
-        (if (and (or (f64> mn 0.0) (f64= mn 0.0)) (f64< mn 1.0e299))
-          (lut-rem-sum lut (fx+ s 1) hi ksub (f64+ acc mn))
-          0.0))))
+  ;; Computes all 16 subspace minimums into s[mo..mo+15], rem0 -> s[1028], r12 -> s[1029], and qscale status -> s[1027].
+  (def- fill-lut-mins! ((lut &f64-vec) (s !f64-vec) (mo i64) (sub i64) (r0 f64) (r12 f64) (ok bool)) -> !f64-vec
+    (if (fx>= sub 16)
+      (let* (((s1 !f64-vec) (f64-vec-set s 1029 (if (and ok (f64> r12 0.0) (f64< r12 1.0e299)) r12 0.0)))
+             ((s2 !f64-vec) (f64-vec-set s1 1028 (if ok r0 0.0))))
+        (f64-vec-set s2 1027 (if ok 0.0 -1.0)))
+      (let* ((off (fxshl sub 8))
+             (mn (lut-sub-min lut (fx+ off 1) (fx+ off 256) (f64-vec-ref lut off)))
+             (fin (and ok (or (f64> mn 0.0) (f64= mn 0.0)) (f64< mn 1.0e140))))
+        (fill-lut-mins! lut (f64-vec-set s (fx+ mo sub) (if fin mn 0.0)) mo (fx+ sub 1)
+          (if fin (f64+ r0 mn) r0) (if (and fin (fx>= sub 12)) (f64+ r12 mn) r12) fin))))
+
+  ;; PWF branchless 256-entry slice builder for 4 KiB u8 qlut (4 GP + 3 XMM -> 0 spills, compact Wasm32, 0-BCE!).
+  (def- build-qlut-sub! ((qlut !u8-vec) (lut &f64-vec) (i i64) (end i64) (ms f64) (sc f64) (c255 f64)) -> !u8-vec
+    (cond
+      ((fx>= i end) qlut)
+      ((or (fx< (u8-vec-len qlut) 4096) (fx< (f64-vec-len lut) 4096)) (error "ann_pq: qlut/lut < 4096"))
+      (t (let* ((dv (f64* (f64- (f64-vec-ref lut i) ms) sc))
+                (q (f64->int (if (f64< dv c255) dv c255))))
+           (build-qlut-sub! (u8-vec-set qlut i q) lut (fx+ i 1) end ms sc c255)))))
+
+  ;; Builds 4 KiB u8 qlut[0..4096) across all 16 subspaces via build-qlut-sub!.
+  (def- build-qlut-all! ((qlut !u8-vec) (lut &f64-vec) (s &f64-vec) (mo i64) (sub i64) (sc f64)) -> !u8-vec
+    (if (fx>= sub 16) qlut
+      (let* ((off (fxshl sub 8)) (ms (f64-vec-ref s (fx+ mo sub))))
+        (build-qlut-all! (build-qlut-sub! qlut lut off (fx+ off 256) ms sc 255.0)
+          lut s mo (fx+ sub 1) sc))))
 
   ;; Conservative IEEE-754-safe partial threshold t1 * (1 + 1e-12) - rem * (1 - 1e-12) (never prunes d <= t1).
   (def- adc16-thresh ((t1 f64) (rem f64)) -> f64
@@ -878,15 +870,7 @@
       t1))
 
   ;; Ball-partitioned 16-subspace PQ code table: contiguous 16B/row u8-vec cb (direct movzbl, 0 shift/mask!), f32 radii, transposed centroids.
-  (struct PqBucket
-    (nb i64)
-    (boff i32-vec)
-    (cb u8-vec)
-    (oid i32-vec)
-    (mus f32-vec)
-    (rads f64-vec)
-    (rr f32-vec)
-    (ct (vec f64-vec)))
+  (struct PqBucket (nb i64) (boff i32-vec) (cb u8-vec) (oid i32-vec) (mus f32-vec) (rads f64-vec) (rr f32-vec) (ct (vec f64-vec)))
 
   ;; Transposes one coordinate column (subspace s, offset t0) across 256 centroids for auto-vectorized LUT loops.
   (def- pq-trans-col! ((cents f64-vec) (s i64) (t0 i64) (c i64) (out !f64-vec)) -> f64-vec
@@ -1160,44 +1144,79 @@
           (filter-rad-bits! rr surv i m (fx+ i 56) hi ns rlo rhi)))
       (filter-rad-tail! rr surv i hi ns rlo rhi)))
 
-  ;; Inline direct-u8 PQ16 row evaluator (12 pure movzbl + 85%-pruning t12 early exit + exact f64 add tree!).
-  (defmacro eval-u8-row (cb lut out r t1 t12)
-    `(let* ((o# (fxshl ,r 4))
-            (r0# (f64+ (f64+ (adc16-lu ,lut 0 (u8-vec-ref ,cb o#)) (adc16-lu ,lut 4 (u8-vec-ref ,cb (fx+ o# 4))))
-                       (adc16-lu ,lut 8 (u8-vec-ref ,cb (fx+ o# 8)))))
-            (r1# (f64+ (f64+ (adc16-lu ,lut 1 (u8-vec-ref ,cb (fx+ o# 1))) (adc16-lu ,lut 5 (u8-vec-ref ,cb (fx+ o# 5))))
-                       (adc16-lu ,lut 9 (u8-vec-ref ,cb (fx+ o# 9)))))
-            (r2# (f64+ (f64+ (adc16-lu ,lut 2 (u8-vec-ref ,cb (fx+ o# 2))) (adc16-lu ,lut 6 (u8-vec-ref ,cb (fx+ o# 6))))
-                       (adc16-lu ,lut 10 (u8-vec-ref ,cb (fx+ o# 10)))))
-            (r3# (f64+ (f64+ (adc16-lu ,lut 3 (u8-vec-ref ,cb (fx+ o# 3))) (adc16-lu ,lut 7 (u8-vec-ref ,cb (fx+ o# 7))))
-                       (adc16-lu ,lut 11 (u8-vec-ref ,cb (fx+ o# 11))))))
-       (if (f64< ,t12 (f64+ (f64+ r0# r1#) (f64+ r2# r3#))) ,out
-         (let* ((s0# (f64+ r0# (adc16-lu ,lut 12 (u8-vec-ref ,cb (fx+ o# 12)))))
-                (s1# (f64+ r1# (adc16-lu ,lut 13 (u8-vec-ref ,cb (fx+ o# 13)))))
-                (s2# (f64+ r2# (adc16-lu ,lut 14 (u8-vec-ref ,cb (fx+ o# 14)))))
-                (s3# (f64+ r3# (adc16-lu ,lut 15 (u8-vec-ref ,cb (fx+ o# 15)))))
-                (d# (f64+ (f64+ s0# s1#) (f64+ s2# s3#))))
-           (if (f64< ,t1 d#) ,out
-             (let ((nh# (f64->int (f64-vec-ref ,out 1030))))
-               (f64-vec-set (f64-vec-set (f64-vec-set ,out (fxshl nh# 1) d#)
-                              (fx+ (fxshl nh# 1) 1) (f64 ,r)) 1030 (f64 (fx+ nh# 1)))))))))
+  ;; Direct-u8 PQ16 row evaluator (shared between eval-cw-seq! & eval-cw-leaf!: 4 GP + 2 XMM, 0 spills, compact Wasm32!).
+  (def- eval-u8-row! ((out !f64-vec) (cb &u8-vec) (lut &f64-vec) (r i64) (t1 f64) (t12 f64)) -> !f64-vec
+    (if (fx< (f64-vec-len lut) 4096) (error "ann_pq: lut length < 4096")
+      (let* ((o (fxshl r 4))
+             (r0 (f64+ (f64+ (adc16-lu lut 0 (u8-vec-ref cb o)) (adc16-lu lut 4 (u8-vec-ref cb (fx+ o 4))))
+                       (adc16-lu lut 8 (u8-vec-ref cb (fx+ o 8)))))
+             (r1 (f64+ (f64+ (adc16-lu lut 1 (u8-vec-ref cb (fx+ o 1))) (adc16-lu lut 5 (u8-vec-ref cb (fx+ o 5))))
+                       (adc16-lu lut 9 (u8-vec-ref cb (fx+ o 9)))))
+             (r2 (f64+ (f64+ (adc16-lu lut 2 (u8-vec-ref cb (fx+ o 2))) (adc16-lu lut 6 (u8-vec-ref cb (fx+ o 6))))
+                       (adc16-lu lut 10 (u8-vec-ref cb (fx+ o 10)))))
+             (r3 (f64+ (f64+ (adc16-lu lut 3 (u8-vec-ref cb (fx+ o 3))) (adc16-lu lut 7 (u8-vec-ref cb (fx+ o 7))))
+                       (adc16-lu lut 11 (u8-vec-ref cb (fx+ o 11))))))
+        (if (f64< t12 (f64+ (f64+ r0 r1) (f64+ r2 r3))) out
+          (let* ((s0 (f64+ r0 (adc16-lu lut 12 (u8-vec-ref cb (fx+ o 12)))))
+                 (s1 (f64+ r1 (adc16-lu lut 13 (u8-vec-ref cb (fx+ o 13)))))
+                 (s2 (f64+ r2 (adc16-lu lut 14 (u8-vec-ref cb (fx+ o 14)))))
+                 (s3 (f64+ r3 (adc16-lu lut 15 (u8-vec-ref cb (fx+ o 15)))))
+                 (d (f64+ (f64+ s0 s1) (f64+ s2 s3))))
+            (if (f64< t1 d) out
+              (let ((nh (f64->int (f64-vec-ref out 1030))))
+                (f64-vec-set (f64-vec-set (f64-vec-set out (fxshl nh 1) d)
+                               (fx+ (fxshl nh 1) 1) (f64 r)) 1030 (f64 (fx+ nh 1))))))))))
 
-  ;; Contiguous Stage-2 PQ16 scanner over 16B/row u8-vec cb[r..end) (5 GP + 2 XMM params -> 0 spills, PWF out#0, BCE!).
-  (def- eval-cw-seq! ((out !f64-vec) (cb &u8-vec) (lut &f64-vec)
-                      (r i64) (end i64) (t1 f64) (t12 f64)) -> !f64-vec
+  ;; Sequential 4-subspace sum from 4 KiB u8 qlut (1 live accumulator GP reg -> minimum GP pressure for 0-fallback LICM!).
+  (defmacro q8-col1 (cb qlut o k acc)
+    `(let* ((s0# (fx+ ,acc (u8-vec-ref ,qlut (fx+ ,(* 256 k) (u8-vec-ref ,cb (fx+ ,o ,k))))))
+            (s1# (fx+ s0# (u8-vec-ref ,qlut (fx+ ,(* 256 (+ k 4)) (u8-vec-ref ,cb (fx+ ,o ,(+ k 4)))))))
+            (s2# (fx+ s1# (u8-vec-ref ,qlut (fx+ ,(* 256 (+ k 8)) (u8-vec-ref ,cb (fx+ ,o ,(+ k 8))))))))
+       (fx+ s2# (u8-vec-ref ,qlut (fx+ ,(* 256 (+ k 12)) (u8-vec-ref ,cb (fx+ ,o ,(+ k 12))))))))
+
+  ;; 1-accumulator 16-subspace integer sum from 4 KiB L1d u8 qlut (zero extra live GP regs!).
+  (defmacro q8-row-sum (cb qlut o)
+    `(let ((o# ,o))
+       (q8-col1 ,cb ,qlut o# 3 (q8-col1 ,cb ,qlut o# 2 (q8-col1 ,cb ,qlut o# 1 (q8-col1 ,cb ,qlut o# 0 0))))))
+
+  ;; 6-GP zero-spill L1d-resident u8 PQ16 filter over cb[r..end), recording <=qt survivors into surv[1..ns] (0-fallback!).
+  (def- filter-q8-seq! ((surv !i32-vec) (cb &u8-vec) (qlut &u8-vec) (r i64) (end i64) (qt i64)) -> !i32-vec
     (cond
-      ((fx>= r end) out)
-      ((fx< (f64-vec-len lut) 4096) (error "ann_pq: lut length < 4096"))
-      (t (eval-cw-seq! (eval-u8-row cb lut out r t1 t12) cb lut (fx+ r 1) end t1 t12))))
+      ((fx>= r end) surv)
+      ((fx> (q8-row-sum cb qlut (fxshl r 4)) qt) (filter-q8-seq! surv cb qlut (fx+ r 1) end qt))
+      (t (let ((ns (fx+ (i32-vec-ref surv 0) 1)))
+           (filter-q8-seq! (i32-vec-set (i32-vec-set surv ns (fxand r 1073741823)) 0 ns) cb qlut (fx+ r 1) end qt)))))
+
+  ;; In-place 6-GP u8 qlut prefilter over radial-shell survivors surv[1..ns] -> compacted surv[1..ns2] (0-fallback!).
+  (def- filter-q8-leaf! ((surv !i32-vec) (cb &u8-vec) (qlut &u8-vec) (j i64) (ns i64) (qt i64)) -> !i32-vec
+    (if (fx> j ns) surv
+      (let ((r (i32-vec-ref surv j)))
+        (if (fx> (q8-row-sum cb qlut (fxshl r 4)) qt)
+          (filter-q8-leaf! surv cb qlut (fx+ j 1) ns qt)
+          (let ((w (fx+ (i32-vec-ref surv 0) 1)))
+            (filter-q8-leaf! (i32-vec-set (i32-vec-set surv w (fxand r 1073741823)) 0 w)
+              cb qlut (fx+ j 1) ns qt))))))
+
+  ;; Resets surv[0]=0 and runs `filter-q8-seq!` (keeps `surv` mutation out of `pq-c0-batch-loop` so PWF stays 0-fallback!).
+  (def- run-q8-seq! ((surv !i32-vec) (cb &u8-vec) (qlut &u8-vec) (lo i64) (end i64) (qt i64)) -> !i32-vec
+    (if (fx< (u8-vec-len qlut) 4096) (error "ann_pq: qlut length < 4096")
+      (filter-q8-seq! (i32-vec-set surv 0 0) cb qlut lo end qt)))
+
+  ;; Resets surv[0]=0 and runs `filter-q8-leaf!` (keeps `surv` mutation out of `pq-c0-batch-loop` so PWF stays 0-fallback!).
+  (def- run-q8-leaf! ((surv !i32-vec) (cb &u8-vec) (qlut &u8-vec) (ns i64) (qt i64)) -> !i32-vec
+    (if (fx< (u8-vec-len qlut) 4096) (error "ann_pq: qlut length < 4096")
+      (filter-q8-leaf! (i32-vec-set surv 0 0) cb qlut 1 ns qt)))
+
+  ;; Sequential PQ16 exact f64 evaluator over cb[r..end) for warmup/fallback strips (0-fallback PWF!).
+  (def- eval-cw-seq! ((out !f64-vec) (cb &u8-vec) (lut &f64-vec) (r i64) (end i64) (t1 f64) (t12 f64)) -> !f64-vec
+    (if (fx>= r end) out
+      (eval-cw-seq! (eval-u8-row! out cb lut r t1 t12) cb lut (fx+ r 1) end t1 t12)))
 
   ;; Sparse Stage-2 PQ16 evaluator over radial-shell survivors surv[1..ns] (6 GP + 2 XMM params, direct movzbl!).
   (def- eval-cw-leaf! ((out !f64-vec) (cb &u8-vec) (lut &f64-vec) (surv &i32-vec)
                        (j i64) (ns i64) (t1 f64) (t12 f64)) -> !f64-vec
-    (cond
-      ((fx> j ns) out)
-      ((fx< (f64-vec-len lut) 4096) (error "ann_pq: lut length < 4096"))
-      (t (let ((r (i32-vec-ref surv j)))
-           (eval-cw-leaf! (eval-u8-row cb lut out r t1 t12) cb lut surv (fx+ j 1) ns t1 t12)))))
+    (if (fx> j ns) out
+      (eval-cw-leaf! (eval-u8-row! out cb lut (i32-vec-ref surv j) t1 t12) cb lut surv (fx+ j 1) ns t1 t12)))
 
   ;; Sifts (d, pf) up in the canonical (dist, id) max-heap at s[rb..].
   (def- heap-up! ((s !f64-vec) (rb i64) (j i64) (d f64) (pf f64)) -> !f64-vec
@@ -1298,9 +1317,27 @@
     (idx PqIndex) (pb PqBucket) (queries f32-vec)
     (nq i64) (d i64) (dsub i64) (ki i64) (cand i64) (do-rerank bool) (dqo i64))
 
+  ;; Evaluates exact f64 PQ16 distances on survivors sv[1..ns] and merges hits into beam 1032.
+  ;; The unreachable `(fx< ns 0)` branch is a semantic-preserving inline barrier keeping `pq-c0-batch-loop` PWF 0-fallback.
+  (def- eval-and-merge-leaf! ((s !f64-vec) (pb PqBucket) (lut &f64-vec) (sv &i32-vec) (ns i64) (t1 f64)) -> !f64-vec
+    (cond
+      ((fx< ns 0) (eval-and-merge-leaf! s pb lut sv 0 t1))
+      ((fx= ns 0) s)
+      (t (let* ((t12 (adc16-thresh t1 (f64-vec-ref s 1029)))
+                ((s1 !f64-vec) (eval-cw-leaf! (f64-vec-set s 1030 0.0) (pqbucket-cb pb) lut sv 1 ns t1 t12))
+                (nh (f64->int (f64-vec-ref s1 1030))))
+           (if (fx<= nh 0) s1 (merge-c0-hits! s1 (pqbucket-oid pb) 0 nh))))))
+
+  ;; Computes exact conservative u8 threshold qt from current f64 t1, rem0, and qscale, or -1 if ineligible.
+  (def- q8-thresh ((t1 f64) (rem0 f64) (qsc f64)) -> i64
+    (if (and (f64> qsc 0.0) (f64< t1 1.0e140))
+      (let ((qraw (f64+ (f64* (f64- (f64* t1 1.00000000001) (f64* rem0 0.99999999999)) qsc) 1.0)))
+        (if (and (f64> qraw 0.0) (f64< qraw 4000.0)) (f64->int qraw) -1))
+      -1))
+
   ;; Strictly self-tail-recursive PQ16 (ksub=256) batch + ball scanner (O(1) stack under --wasm-no-tail-call!).
-  ;; Reuses s, lut, and surv across all queries with zero per-query allocs (cur-b: -2=start query, -1=pick ball, >=0=scan).
-  (def- pq-c0-batch-loop ((s !f64-vec) (surv !i32-vec) (lut !f64-vec) (cur-b i64) (pos i64) (mask i64)
+  ;; Reuses s, lut, surv, and 4 KiB qlut across all queries with zero per-query allocs (cur-b: -2=start, -1=pick, >=0=scan).
+  (def- pq-c0-batch-loop ((s !f64-vec) (surv !i32-vec) (lut !f64-vec) (qlut !u8-vec) (cur-b i64) (pos i64) (mask i64)
                           (ctx PqBatchCtx) (qi i64) (acc (list (vec h/AnnHit)))) -> (list (vec h/AnnHit))
     (let ((pb (pqbatchctx-pb ctx)) (dqo (pqbatchctx-dqo ctx)))
       (cond
@@ -1311,24 +1348,23 @@
                   ((lut1 !f64-vec) (if (fx= (vec-len ct) 128)
                                      (fill-lut-all-zmm! queries qo ct 0 16 lut)
                                      (fill-lut-f32! queries qo (pqindex-centroids (pqbatchctx-idx ctx)) 16 (pqbatchctx-dsub ctx) 256 0 0 lut)))
-                  (r12 (lut-rem-sum lut1 12 16 256 0.0))
-                  ((s0 !f64-vec) (f64-vec-set (f64-beam-reset s (adc-beam) (pqbatchctx-cand ctx) 0) 1029 r12))
+                  ((s0 !f64-vec) (fill-lut-mins! lut1 (f64-beam-reset s (adc-beam) (pqbatchctx-cand ctx) 0) (fx+ dqo 32) 0 0.0 0.0 t))
                   ((s1 !f64-vec) (fill-query-balls! queries qo (pqbucket-mus pb) (pqbucket-rads pb) d 0 nb dqo s0)))
-             (pq-c0-batch-loop s1 surv lut1 -1 -1 0 ctx qi acc))))
+             (pq-c0-batch-loop s1 surv lut1 qlut -1 -1 0 ctx qi acc))))
         ((fx< cur-b 0)
          (let ((nb2 (pick-next-ball s dqo (pqbucket-nb pb) mask 0 -1 1.0e308)))
            (if (fx< nb2 0)
              (let* (((s3 !f64-vec) (f64-beam-sort s (adc-beam) (pqbatchctx-cand ctx)))
                     (hits (pq-batch-extract s3 (pqindex-raw-slab (pqbatchctx-idx ctx)) (pqbatchctx-queries ctx)
                             qi (pqbatchctx-d ctx) (pqbatchctx-ki ctx) (pqbatchctx-cand ctx) (pqbatchctx-do-rerank ctx) 0 nil)))
-               (pq-c0-batch-loop s3 surv lut -2 -1 0 ctx (fx+ qi 1) (cons hits acc)))
-             (pq-c0-batch-loop s surv lut nb2 -1 (fxor mask (fxshl 1 nb2)) ctx qi acc))))
+               (pq-c0-batch-loop s3 surv lut qlut -2 -1 0 ctx (fx+ qi 1) (cons hits acc)))
+             (pq-c0-batch-loop s surv lut qlut nb2 -1 (fxor mask (fxshl 1 nb2)) ctx qi acc))))
         (t
          (let* ((boff (pqbucket-boff pb))
                 (lo (if (fx< pos 0) (i32-vec-ref boff cur-b) pos))
                 (hi (i32-vec-ref boff (fx+ cur-b 1))))
            (if (fx>= lo hi)
-             (pq-c0-batch-loop s surv lut -1 -1 mask ctx qi acc)
+             (pq-c0-batch-loop s surv lut qlut -1 -1 mask ctx qi acc)
              (let* ((kcap (f64->int (f64-vec-ref s 1032)))
                     (full (not (f64< (f64-vec-ref s 1035) (f64-vec-ref s 1032))))
                     (t1 (if full (f64-vec-ref s 1036) (adc16-inf)))
@@ -1341,35 +1377,43 @@
                     (rlo (f64- dqb rad-w)) (rhi (f64+ dqb rad-w)))
                (cond
                  ((and can-prune (f64> (f64- dqb rb) rad-w))
-                  (pq-c0-batch-loop s surv lut -1 -1 mask ctx qi acc))
+                  (pq-c0-batch-loop s surv lut qlut -1 -1 mask ctx qi acc))
                  ((or (not can-prune) (and (not (f64> rlo 0.0)) (not (f64< rhi rb))))
-                  (let* ((first-b (fx= (fxand mask (fx- mask 1)) 0))
-                         (strip (cond
-                                  ((not can-prune) (imin 512 (imax 16 kcap)))
-                                  ((and first-b (fx< (fx- lo (i32-vec-ref boff cur-b)) 512)) 64)
-                                  (first-b 128)
-                                  (t 256)))
-                         (end (imin hi (fx+ lo strip))) (inf (adc16-inf))
-                         (t1u (if can-prune t1 inf))
-                         (t12 (if can-prune (adc16-thresh t1 (f64-vec-ref s 1029)) inf))
-                         ((s1 !f64-vec) (eval-cw-seq! (f64-vec-set s 1030 0.0) (pqbucket-cb pb) lut lo end t1u t12))
-                         (nh (f64->int (f64-vec-ref s1 1030)))
-                         ((s2 !f64-vec) (if (fx<= nh 0) s1 (merge-c0-hits! s1 (pqbucket-oid pb) 0 nh))))
-                    (pq-c0-batch-loop s2 surv lut cur-b end mask ctx qi acc)))
+                  (let* ((qsc0 (f64-vec-ref s 1027)) (rem0 (f64-vec-ref s 1028))
+                         (first-b (fx= (fxand mask (fx- mask 1)) 0))
+                         (warm-ok (or (not first-b) (fx>= (fx- lo (i32-vec-ref boff cur-b)) 64)))
+                         (need-q (and can-prune warm-ok (f64= qsc0 0.0) (f64< t1 1.0e140) (fx>= (fx- hi lo) 128)))
+                         (span (if need-q (f64- t1 rem0) 0.0))
+                         (nsc (if (and need-q (f64> span 1.0e-100)) (f64/ 254.0 span) -1.0))
+                         (ok-q (and need-q (f64> nsc 0.0) (f64< nsc 1.0e100)))
+                         ((ql1 !u8-vec) (if ok-q (build-qlut-all! qlut lut s (fx+ dqo 32) 0 nsc) qlut))
+                         ((sq !f64-vec) (if need-q (f64-vec-set s 1027 (if ok-q nsc -1.0)) s))
+                         (qt (if can-prune (q8-thresh t1 rem0 (if need-q (if ok-q nsc -1.0) qsc0)) -1)))
+                    (if (fx>= qt 0)
+                      (let* ((end (imin hi (fx+ lo 512)))
+                             ((sv2 !i32-vec) (run-q8-seq! surv (pqbucket-cb pb) ql1 lo end qt))
+                             ((s2 !f64-vec) (eval-and-merge-leaf! sq pb lut sv2 (i32-vec-ref sv2 0) t1)))
+                        (pq-c0-batch-loop s2 sv2 lut ql1 cur-b end mask ctx qi acc))
+                      (let* ((strip (cond ((not can-prune) (imin 512 (imax 16 kcap))) ((not warm-ok) 64) (t 256)))
+                             (end (imin hi (fx+ lo strip))) (t1u (if can-prune t1 (adc16-inf)))
+                             (t12u (adc16-thresh t1u (f64-vec-ref sq 1029)))
+                             ((s1 !f64-vec) (eval-cw-seq! (f64-vec-set sq 1030 0.0) (pqbucket-cb pb) lut lo end t1u t12u))
+                             (nh (f64->int (f64-vec-ref s1 1030)))
+                             ((s2 !f64-vec) (if (fx<= nh 0) s1 (merge-c0-hits! s1 (pqbucket-oid pb) 0 nh))))
+                        (pq-c0-batch-loop s2 surv lut ql1 cur-b end mask ctx qi acc)))))
                  (t
                   (let* ((end (imin hi (fx+ lo 512)))
                          (ok32 (and (f64> rlo -1.0e35) (f64< rhi 1.0e35) (not (f64> rlo rhi))))
-                         ((sv2 !i32-vec) (if ok32
+                         ((sv1 !i32-vec) (if ok32
                                            (filter-rad! (pqbucket-rr pb) surv lo end 0 (f32-widen rlo -1.0) (f32-widen rhi 1.0))
                                            (filter-rad-tail! (pqbucket-rr pb) surv lo end 0 rlo rhi)))
-                         (ns (i32-vec-ref sv2 0)))
-                    (if (fx<= ns 0)
-                      (pq-c0-batch-loop s sv2 lut cur-b end mask ctx qi acc)
-                      (let* ((t12 (adc16-thresh t1 (f64-vec-ref s 1029)))
-                             ((s1 !f64-vec) (eval-cw-leaf! (f64-vec-set s 1030 0.0) (pqbucket-cb pb) lut sv2 1 ns t1 t12))
-                             (nh (f64->int (f64-vec-ref s1 1030)))
-                             ((s2 !f64-vec) (if (fx<= nh 0) s1 (merge-c0-hits! s1 (pqbucket-oid pb) 0 nh))))
-                        (pq-c0-batch-loop s2 sv2 lut cur-b end mask ctx qi acc)))))))))))))
+                         (ns1 (i32-vec-ref sv1 0))
+                         (qt (if (fx>= ns1 4) (q8-thresh t1 (f64-vec-ref s 1028) (f64-vec-ref s 1027)) -1))
+                         ((sv2 !i32-vec) (if (fx>= qt 0)
+                                           (run-q8-leaf! sv1 (pqbucket-cb pb) qlut ns1 qt)
+                                           sv1))
+                         ((s2 !f64-vec) (eval-and-merge-leaf! s pb lut sv2 (i32-vec-ref sv2 0) t1)))
+                    (pq-c0-batch-loop s2 sv2 lut qlut cur-b end mask ctx qi acc)))))))))))
 
   ;; Positive infinity: the admission bound while the beam is still filling.
   (def- adc16-inf () -> f64 (f64/ 1.0 0.0))
@@ -1492,12 +1536,12 @@
                             (ns (imin 128 n)))
                        (if (and (fx= m 16) (fx= ksub 256) (fx>= nq 16) (fx>= n 256)
                                 (fx<= (fx* n 16) max-l) (fx<= (fx+ n nb) max-l)
-                                (fx<= (fx+ slanes 32) max-l) (fx<= 6144 max-l)
+                                (fx<= (fx+ slanes 48) max-l) (fx<= 6144 max-l)
                                 (h/ann-fits-mul? ns d max-l) (h/ann-fits-mul? nb d max-l))
                          (let ((ctx (make-pqbatchctx idx (build-pq-bucket idx n dsub) queries nq d dsub ki cand (fx> rk 0) slanes)))
                            (res/Ok (apply vec
-                                     (pq-c0-batch-loop (f64-vec-make (fx+ slanes 32) 0.0) (i32-vec-make 516 0)
-                                       (f64-vec-make 4096 0.0) -2 -1 0 ctx 0 nil))))
+                                     (pq-c0-batch-loop (f64-vec-make (fx+ slanes 48) 0.0) (i32-vec-make 516 0)
+                                       (f64-vec-make 4096 0.0) (u8-vec-make 4096 0) -2 -1 0 ctx 0 nil))))
                          (res/Ok (apply vec
                                    (pq-batch-loop (f64-vec-make slanes 0.0) (f64-vec-make (fx* m 256) 0.0)
                                      idx queries 0 nq d ki cand (fx> rk 0) (i32-vec-make 0 0) nil))))))))))))))))
@@ -1667,61 +1711,41 @@
        (let ((lim (ivfpqconfig-limits vc)))
          (if (not (h/ann-in-range? dim 1 (h/ann-fix (h/annlimits-max-dim lim))))
            (res/Err "ivfpq: dim out of allowed range")
-           (let* ((d (h/ann-fix dim))
-                  (nl (h/ann-fix (ivfpqconfig-nlist vc)))
-                  (m (h/ann-fix (ivfpqconfig-m vc)))
-                  (ks (h/ann-fix (ivfpqconfig-ksub vc)))
-                  (ci (h/ann-fix (ivfpqconfig-coarse-iters vc)))
-                  (pi (h/ann-fix (ivfpqconfig-pq-iters vc)))
-                  (seed (h/ann-fix (ivfpqconfig-seed vc)))
-                  (tot (f32-vec-len data))
-                  (max-v (h/ann-fix (h/annlimits-max-vecs lim)))
+           (let* ((d (h/ann-fix dim)) (nl (h/ann-fix (ivfpqconfig-nlist vc))) (m (h/ann-fix (ivfpqconfig-m vc)))
+                  (ks (h/ann-fix (ivfpqconfig-ksub vc))) (ci (h/ann-fix (ivfpqconfig-coarse-iters vc)))
+                  (pi (h/ann-fix (ivfpqconfig-pq-iters vc))) (seed (h/ann-fix (ivfpqconfig-seed vc)))
+                  (tot (f32-vec-len data)) (max-v (h/ann-fix (h/annlimits-max-vecs lim)))
                   (max-l (h/ann-fix (h/annlimits-max-lanes lim))))
              (cond
-               ((or (fx> m d) (not (fx= (fxmod d m) 0)))
-                (res/Err "ivfpq: dim must be divisible by M"))
-               ((not (fx= (fxmod tot d) 0))
-                (res/Err "ivfpq: data length not divisible by dim"))
-               ((not (h/ann-vec-finite? data))
-                (res/Err "ivfpq: non-finite vector entry"))
+               ((or (fx> m d) (not (fx= (fxmod d m) 0))) (res/Err "ivfpq: dim must be divisible by M"))
+               ((not (fx= (fxmod tot d) 0)) (res/Err "ivfpq: data length not divisible by dim"))
+               ((not (h/ann-vec-finite? data)) (res/Err "ivfpq: non-finite vector entry"))
                (t
-                (let* ((n (fx/ tot d))
-                       (dsub (fx/ d m))
-                       (stride (h/ann-row-stride d))
-                       (clanes (fx* (fx* m ks) dsub)))
+                (let* ((n (fx/ tot d)) (dsub (fx/ d m)) (stride (h/ann-row-stride d)) (clanes (fx* (fx* m ks) dsub)))
                   (cond
                     ((fx> n max-v) (res/Err "ivfpq: vector count exceeds AnnLimits max-vecs"))
-                    ((or (not (h/ann-fits-mul? n d max-l))
-                         (not (h/ann-fits-mul? nl stride max-l))
-                         (not (h/ann-fits-mul? nl d max-l))
-                         (not (h/ann-fits-mul? n m max-l))
-                         (fx> clanes max-l))
+                    ((or (not (h/ann-fits-mul? n d max-l)) (not (h/ann-fits-mul? nl stride max-l))
+                         (not (h/ann-fits-mul? nl d max-l)) (not (h/ann-fits-mul? n m max-l)) (fx> clanes max-l))
                      (res/Err "ivfpq: allocation exceeds AnnLimits max-lanes"))
                     ((fx= n 0)
-                     (res/Ok (make-ivfpqindex 0 d stride nl m dsub ks
-                               (f64-vec-make (fx* nl d) 0.0) (f32-vec-make (fx* nl stride) 0.0)
-                               (f64-vec-make d 0.0) 1.0
-                               (f64-vec-make clanes 0.0) (i32-vec-make (fx+ nl 1) 0)
-                               (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make 0 0)
+                     (res/Ok (make-ivfpqindex 0 d stride nl m dsub ks (f64-vec-make (fx* nl d) 0.0)
+                               (f32-vec-make (fx* nl stride) 0.0) (f64-vec-make d 0.0) 1.0 (f64-vec-make clanes 0.0)
+                               (i32-vec-make (fx+ nl 1) 0) (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make 0 0)
                                (i32-vec-make 0 0) (f32-vec-make 0 0.0) (f64-vec-make 0 0.0) lim)))
                     (t
                      (let* ((norms2 (fill-raw-norms! data 0 n d (f64-vec-make n 0.0)))
                             (tn-c (imin n (imax (fx* nl 32) 4096)))
                             (cpts (extract-train-sub! data n d 0 d 0 tn-c 0 (f64-vec-make (fx* tn-c d) 0.0)))
-                            (ccents (train-kmeans cpts tn-c d nl ci seed))
-                            (ccs (make-cent-slab ccents nl d))
-                            (vlist (assign-coarse-all! data ccs n d (i32-vec-make 0 0) (u8-vec-make 0 0)
-                                     (i32-vec-make n 0)))
+                            (ccents (train-kmeans cpts tn-c d nl ci seed)) (ccs (make-cent-slab ccents nl d))
+                            (vlist (assign-coarse-all! data ccs n d (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make n 0)))
                             (resv (compute-residuals! data ccents vlist n d 0 0 (f64-vec-make (fx* n d) 0.0)))
                             (tn-p (imin n (imax (fx* ks 16) 4096)))
                             (pqseed (fxand (fxxor seed 999999937) 1152921504606846975))
-                            (pcents (train-pq-f64-loop resv n d m dsub ks pi pqseed tn-p 0
-                                      (f64-vec-make clanes 0.0)))
+                            (pcents (train-pq-f64-loop resv n d m dsub ks pi pqseed tn-p 0 (f64-vec-make clanes 0.0)))
                             (rcodes (encode-all-f64! resv pcents n d m dsub ks 0 (u8-vec-make (fx* n m) 0)))
                             (cnts (count-clusters! vlist 0 n (i32-vec-make nl 0)))
                             (loff (prefix-list-off! cnts 0 nl 0 (i32-vec-make (fx+ nl 1) 0)))
-                            (vpos (scatter-csr-ids! vlist 0 n (copy-i32-prefix! loff 0 nl (i32-vec-make nl 0))
-                                    (i32-vec-make n 0)))
+                            (vpos (scatter-csr-ids! vlist 0 n (copy-i32-prefix! loff 0 nl (i32-vec-make nl 0)) (i32-vec-make n 0)))
                             (lids (fill-csr-ids! vpos 0 n (i32-vec-make n 0)))
                             (lcodes (fill-csr-codes! rcodes vpos 0 n m (u8-vec-make (fx* n m) 0))))
                        (res/Ok (make-ivfpqindex n d stride nl m dsub ks ccents (centslab-slab ccs)
