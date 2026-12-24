@@ -2433,11 +2433,6 @@ MLM_FS_TARGET := $(if $(filter aarch64 arm64,$(HOST_ARCH)),aarch64-none,$(if $(f
 # Runtime archive supports Linux (x86_64/aarch64) and Apple Silicon macOS (DARWIN_HOST=Darwin-arm64);
 # Intel macOS (Darwin-x86_64) and unknown host OS/arch are rejected fail-closed via MLM_HOST_ERR / check-ampk-host.
 MLM_HOST_ERR := $(if $(filter unsupported,$(MLM_FS_TARGET)),ml-mobile-runtime unsupported host arch: $(HOST_ARCH),$(if $(filter Darwin,$(HOST_OS)),$(if $(DARWIN_HOST),,ml-mobile-runtime does not support Intel macOS (Darwin-$(HOST_ARCH)); supported hosts are Linux (x86_64/aarch64) and Apple Silicon macOS (Darwin-arm64)),$(if $(filter Linux,$(HOST_OS)),,ml-mobile-runtime unsupported host OS: $(HOST_OS); supported hosts are Linux (x86_64/aarch64) and Apple Silicon macOS (Darwin-arm64))))
-ifneq ($(filter ml-mobile-runtime $(MLM_BUILD)/libampk.a,$(MAKECMDGOALS)),)
-ifneq ($(MLM_HOST_ERR),)
-$(error $(MLM_HOST_ERR))
-endif
-endif
 MLM_FS_FORMAT := $(if $(DARWIN_HOST),macho64,elf64)
 MLM_FP_TARGET := $(if $(DARWIN_HOST),aarch64-apple-darwin,$(MLM_FS_TARGET))
 MLM_FP_LEAVES := math sample scalar vision
