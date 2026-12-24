@@ -25,9 +25,15 @@
       tab
       (copy-vals data voff (fx+ i 1) total (i64-vec-set tab (fx+ 1056 i) (byte data (fx+ voff i))))))
 
-  ;; Fills fast-table range [k .. end) with entry e.
+  ;; Fills fast-table range [k .. end) with entry e (4x-unrolled for 1..10-bit JPEG Huffman tables).
   (def- fill-fast-range ((tab !i64-vec) (k i64) (end i64) (e i64)) -> !i64-vec
-    (if (fx>= k end) tab (fill-fast-range (i64-vec-set tab k e) (fx+ k 1) end e)))
+    (cond
+      ((fx<= (fx+ k 4) end)
+       (let* (((t1 !i64-vec) (i64-vec-set (i64-vec-set tab k e) (fx+ k 1) e))
+              ((t2 !i64-vec) (i64-vec-set (i64-vec-set t1 (fx+ k 2) e) (fx+ k 3) e)))
+         (fill-fast-range t2 (fx+ k 4) end e)))
+      ((fx< k end) (fill-fast-range (i64-vec-set tab k e) (fx+ k 1) end e))
+      (t tab)))
 
   ;; Populates fused table slots at tab[1312..] for all 2^sz extra-bit combinations v in 0..(1<<sz)-1.
   (def- fill-fused-vals ((tab !i64-vec) (cd i64) (l i64) (r i64) (sz i64) (v i64) (vlim i64)) -> !i64-vec

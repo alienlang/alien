@@ -288,16 +288,16 @@
     (if (fx<= rem 0)
       strip
       (let* ((p0 (u8-vec-u56-at b0 o0))
-             (p1 (u8-vec-u56-at b1 o1))
              (c00 (fxand p0 16777215)) (c01 (fxand (fxshr p0 24) 16777215))
+             ((s0 !u8-vec) (u8-vec-set-u16 strip yo0 (fxor (rgb-to-y c00) (fxshl (rgb-to-y c01) 8))))
+             (p1 (u8-vec-u56-at b1 o1))
              (c10 (fxand p1 16777215)) (c11 (fxand (fxshr p1 24) 16777215))
+             ((s1 !u8-vec) (u8-vec-set-u16 s0 (fx+ yo0 (fxshl cw 1)) (fxor (rgb-to-y c10) (fxshl (rgb-to-y c11) 8))))
              (ra (avg4-ch c00 c01 c10 c11 0))
              (ga (avg4-ch c00 c01 c10 c11 8))
              (ba (avg4-ch c00 c01 c10 c11 16))
              (cb (fx+ (fxshr (fx+ (fx+ (fx* -38 ra) (fx* -74 ga)) (fx+ (fx* 112 ba) 128)) 8) 128))
              (cr (fx+ (fxshr (fx+ (fx+ (fx* 112 ra) (fx* -94 ga)) (fx+ (fx* -18 ba) 128)) 8) 128))
-             ((s1 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 strip yo0 (fxor (rgb-to-y c00) (fxshl (rgb-to-y c01) 8)))
-                                           (fx+ yo0 (fxshl cw 1)) (fxor (rgb-to-y c10) (fxshl (rgb-to-y c11) 8))))
              ((s2 !u8-vec) (u8-vec-set (u8-vec-set s1 uo cb) (fx+ uo (fxshl cw 3)) cr)))
         (conv-rgb3-fast! b0 (fx+ o0 6) b1 (fx+ o1 6) cw (fx- rem 1) s2 (fx+ yo0 2) (fx+ uo 1)))))
 
@@ -381,25 +381,13 @@
   ;; Forward 4x4 DCT (verbatim libwebp FTransform_C) & 4x4 WHT (FTransformWHT_C)
   ;; ---------------------------------------------------------------------------
 
-  ;; Shared 4-point horizontal FTransform_C butterfly returning (t0, t1, t2, t3).
-  (def- fdct-h4 ((d0 i64) (d1 i64) (d2 i64) (d3 i64)) -> (values i64 i64 i64 i64)
-    (let ((a0 (fx+ d0 d3)) (a1 (fx+ d1 d2)) (a2 (fx- d1 d2)) (a3 (fx- d0 d3)))
-      (values (fxshl (fx+ a0 a1) 3)
-              (fxshr (fx+ (fx+ (fx* a2 2217) (fx* a3 5352)) 1812) 9)
-              (fxshl (fx- a0 a1) 3)
-              (fxshr (fx+ (fx- (fx* a3 2217) (fx* a2 5352)) 937) 9))))
-
-  ;; Shared 4-point vertical FTransform_C butterfly returning (r0, r4, r8, r12).
-  (def- fdct-v4 ((t0 i64) (t1 i64) (t2 i64) (t3 i64)) -> (values i64 i64 i64 i64)
-    (let ((a0 (fx+ t0 t3)) (a1 (fx+ t1 t2)) (a2 (fx- t1 t2)) (a3 (fx- t0 t3)))
-      (values (fxshr (fx+ (fx+ a0 a1) 7) 4)
-              (fx+ (fxshr (fx+ (fx+ (fx* a2 2217) (fx* a3 5352)) 12000) 16) (if (fx= a3 0) 0 1))
-              (fxshr (fx+ (fx- a0 a1) 7) 4)
-              (fxshr (fx+ (fx- (fx* a3 2217) (fx* a2 5352)) 51000) 16))))
-
   ;; Computes one horizontal row of verbatim libwebp FTransform_C on 4 signed residuals into mbst[to..to+4).
   (def- fdct-horiz-row! ((mbst !i64-vec) (to i64) (d0 i64) (d1 i64) (d2 i64) (d3 i64)) -> !i64-vec
-    (bind ((t0 i64) (t1 i64) (t2 i64) (t3 i64)) (fdct-h4 d0 d1 d2 d3)
+    (let* ((a0 (fx+ d0 d3)) (a1 (fx+ d1 d2)) (a2 (fx- d1 d2)) (a3 (fx- d0 d3))
+           (t0 (fxshl (fx+ a0 a1) 3))
+           (t1 (fxshr (fx+ (fx+ (fx* a2 2217) (fx* a3 5352)) 1812) 9))
+           (t2 (fxshl (fx- a0 a1) 3))
+           (t3 (fxshr (fx+ (fx- (fx* a3 2217) (fx* a2 5352)) 937) 9)))
       (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set mbst to t0) (fx+ to 1) t1) (fx+ to 2) t2)
                    (fx+ to 3) t3)))
 
@@ -440,47 +428,90 @@
                (m (if (fx> m0 2047) 2047 m0)))
           (fx- (fxxor m s) s)))))
 
-  ;; Inner vertical pass using pre-unpacked AC quantizer constants (eliminates 48 bit-unpacks per 4x4 block).
-  (def- fdct-vq-go! ((mbst !i64-vec) (dst i64) (y2-slot i64) (ibz-dc i64) (zth i64) (bias i64) (inv i64)
-                     (lnz-slot i64) (c i64) (lp1 i64)) -> !i64-vec
+  ;; 7-parameter PWF-eligible vertical AC columns loop (c = 1..3, dl = dst | (lnz-slot << 16); zero bind/values).
+  (def- fdct-vq-ac! ((mbst !i64-vec) (dl i64) (zth i64) (bias i64) (inv i64) (c i64) (lp1 i64)) -> !i64-vec
     (if (fx>= c 4)
-      (i64-vec-set mbst lnz-slot lp1)
-      (bind ((r0 i64) (r4 i64) (r8 i64) (r12 i64))
-        (fdct-v4 (i64-vec-ref mbst c) (i64-vec-ref mbst (fx+ c 4))
-                 (i64-vec-ref mbst (fx+ c 8)) (i64-vec-ref mbst (fx+ c 12)))
-        (let* ((is-y (fx>= y2-slot 0))
-               (skip0 (and (fx= c 0) is-y))
-               (o0 (cond (skip0 0) ((fx= c 0) (q-coeff r0 ibz-dc)) (t (q-coeff-u r0 zth bias inv))))
-               (o4 (q-coeff-u r4 zth bias inv))
-               (o8 (q-coeff-u r8 zth bias inv))
-               (o12 (q-coeff-u r12 zth bias inv))
-               (nlp1 (upd-lp1 lp1 c o0 o4 o8 o12 is-y))
-               (doff (fx+ dst c))
-               ((m0 !i64-vec) (if skip0 (i64-vec-set mbst y2-slot r0) mbst))
-               ((m1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m0 doff o0) (fx+ doff 4) o4)
-                                                        (fx+ doff 8) o8)
-                                           (fx+ doff 12) o12)))
-          (fdct-vq-go! m1 dst y2-slot ibz-dc zth bias inv lnz-slot (fx+ c 1) nlp1)))))
+      (i64-vec-set mbst (fxshr dl 16) lp1)
+      (let* ((t0 (i64-vec-ref mbst c)) (t1 (i64-vec-ref mbst (fx+ c 4)))
+             (t2 (i64-vec-ref mbst (fx+ c 8))) (t3 (i64-vec-ref mbst (fx+ c 12)))
+             (a0 (fx+ t0 t3)) (a1 (fx+ t1 t2)) (a2 (fx- t1 t2)) (a3 (fx- t0 t3))
+             (r0 (fxshr (fx+ (fx+ a0 a1) 7) 4))
+             (r4 (fx+ (fxshr (fx+ (fx+ (fx* a2 2217) (fx* a3 5352)) 12000) 16) (if (fx= a3 0) 0 1)))
+             (r8 (fxshr (fx+ (fx- a0 a1) 7) 4))
+             (r12 (fxshr (fx+ (fx- (fx* a3 2217) (fx* a2 5352)) 51000) 16))
+             (o0 (q-coeff-u r0 zth bias inv))
+             (o4 (q-coeff-u r4 zth bias inv))
+             (o8 (q-coeff-u r8 zth bias inv))
+             (o12 (q-coeff-u r12 zth bias inv))
+             (nlp1 (upd-lp1 lp1 c o0 o4 o8 o12 nil))
+             (doff (fx+ (fxand dl 65535) c))
+             ((m1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set mbst doff o0) (fx+ doff 4) o4)
+                                                      (fx+ doff 8) o8)
+                                         (fx+ doff 12) o12)))
+        (fdct-vq-ac! m1 dl zth bias inv (fx+ c 1) nlp1))))
 
-  ;; Fused vertical FTransform_C + deadzone quantize + zigzag last-nz+1 from mbst[0..15] into mbst[dst..dst+16).
-  ;; @opt-hot When y2-slot >= 0 (Y1 block), stores raw DC at mbst[y2-slot] and quantizes 15 AC coeffs; else quantizes DC with ibz-dc.
-  (def- fdct-vert-quant! ((mbst !i64-vec) (dst i64) (y2-slot i64) (ibz-dc i64) (ibz-ac i64)
-                          (lnz-slot i64) (c i64) (lp1 i64)) -> !i64-vec
-    (fdct-vq-go! mbst dst y2-slot ibz-dc (fxand ibz-ac 511) (fxand (fxshr ibz-ac 9) 511) (fxshr ibz-ac 18)
-                 lnz-slot c lp1))
+  ;; PWF-eligible Y1 vertical FTransform_C + deadzone quantize (unconditional y2-slot write + fdct-vq-ac!).
+  (def- fdct-vq-y! ((mbst !i64-vec) (dst i64) (y2-slot i64) (ibz-ac i64) (lnz-slot i64)) -> !i64-vec
+    (let* ((zth (fxand ibz-ac 511))
+           (bias (fxand (fxshr ibz-ac 9) 511))
+           (inv (fxshr ibz-ac 18))
+           (dl (fxor dst (fxshl lnz-slot 16)))
+           (t0 (i64-vec-ref mbst 0)) (t1 (i64-vec-ref mbst 4))
+           (t2 (i64-vec-ref mbst 8)) (t3 (i64-vec-ref mbst 12))
+           (a0 (fx+ t0 t3)) (a1 (fx+ t1 t2)) (a2 (fx- t1 t2)) (a3 (fx- t0 t3))
+           (r0 (fxshr (fx+ (fx+ a0 a1) 7) 4))
+           (r4 (fx+ (fxshr (fx+ (fx+ (fx* a2 2217) (fx* a3 5352)) 12000) 16) (if (fx= a3 0) 0 1)))
+           (r8 (fxshr (fx+ (fx- a0 a1) 7) 4))
+           (r12 (fxshr (fx+ (fx- (fx* a3 2217) (fx* a2 5352)) 51000) 16))
+           (o4 (q-coeff-u r4 zth bias inv))
+           (o8 (q-coeff-u r8 zth bias inv))
+           (o12 (q-coeff-u r12 zth bias inv))
+           (nlp1 (upd-lp1 0 0 0 o4 o8 o12 t))
+           ((m0 !i64-vec) (i64-vec-set mbst y2-slot r0))
+           ((m1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m0 dst 0) (fx+ dst 4) o4)
+                                                    (fx+ dst 8) o8)
+                                       (fx+ dst 12) o12)))
+      (fdct-vq-ac! m1 dl zth bias inv 1 nlp1)))
+
+  ;; PWF-eligible UV vertical FTransform_C + deadzone quantize (DC quantized via ibz-dc + fdct-vq-ac!).
+  (def- fdct-vq-uv! ((mbst !i64-vec) (dst i64) (ibz-dc i64) (ibz-ac i64) (lnz-slot i64)) -> !i64-vec
+    (let* ((zth (fxand ibz-ac 511))
+           (bias (fxand (fxshr ibz-ac 9) 511))
+           (inv (fxshr ibz-ac 18))
+           (dl (fxor dst (fxshl lnz-slot 16)))
+           (t0 (i64-vec-ref mbst 0)) (t1 (i64-vec-ref mbst 4))
+           (t2 (i64-vec-ref mbst 8)) (t3 (i64-vec-ref mbst 12))
+           (a0 (fx+ t0 t3)) (a1 (fx+ t1 t2)) (a2 (fx- t1 t2)) (a3 (fx- t0 t3))
+           (r0 (fxshr (fx+ (fx+ a0 a1) 7) 4))
+           (r4 (fx+ (fxshr (fx+ (fx+ (fx* a2 2217) (fx* a3 5352)) 12000) 16) (if (fx= a3 0) 0 1)))
+           (r8 (fxshr (fx+ (fx- a0 a1) 7) 4))
+           (r12 (fxshr (fx+ (fx- (fx* a3 2217) (fx* a2 5352)) 51000) 16))
+           (o0 (q-coeff r0 ibz-dc))
+           (o4 (q-coeff-u r4 zth bias inv))
+           (o8 (q-coeff-u r8 zth bias inv))
+           (o12 (q-coeff-u r12 zth bias inv))
+           (nlp1 (upd-lp1 0 0 o0 o4 o8 o12 nil))
+           ((m1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set mbst dst o0) (fx+ dst 4) o4)
+                                                    (fx+ dst 8) o8)
+                                       (fx+ dst 12) o12)))
+      (fdct-vq-ac! m1 dl zth bias inv 1 nlp1)))
 
   ;; Vertical pass of verbatim libwebp FTransform_C from mbst[0..15] into mbst[dst..dst+16).
   (def- fdct-vert! ((mbst !i64-vec) (dst i64) (c i64)) -> !i64-vec
     (if (fx>= c 4)
       mbst
-      (bind ((o0 i64) (o4 i64) (o8 i64) (o12 i64))
-        (fdct-v4 (i64-vec-ref mbst c) (i64-vec-ref mbst (fx+ c 4))
-                 (i64-vec-ref mbst (fx+ c 8)) (i64-vec-ref mbst (fx+ c 12)))
-        (let ((doff (fx+ dst c)))
-          (fdct-vert! (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set mbst doff o0) (fx+ doff 4) o4)
-                                                (fx+ doff 8) o8)
-                                   (fx+ doff 12) o12)
-                      dst (fx+ c 1))))))
+      (let* ((t0 (i64-vec-ref mbst c)) (t1 (i64-vec-ref mbst (fx+ c 4)))
+             (t2 (i64-vec-ref mbst (fx+ c 8))) (t3 (i64-vec-ref mbst (fx+ c 12)))
+             (a0 (fx+ t0 t3)) (a1 (fx+ t1 t2)) (a2 (fx- t1 t2)) (a3 (fx- t0 t3))
+             (o0 (fxshr (fx+ (fx+ a0 a1) 7) 4))
+             (o4 (fx+ (fxshr (fx+ (fx+ (fx* a2 2217) (fx* a3 5352)) 12000) 16) (if (fx= a3 0) 0 1)))
+             (o8 (fxshr (fx+ (fx- a0 a1) 7) 4))
+             (o12 (fxshr (fx+ (fx- (fx* a3 2217) (fx* a2 5352)) 51000) 16))
+             (doff (fx+ dst c)))
+        (fdct-vert! (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set mbst doff o0) (fx+ doff 4) o4)
+                                              (fx+ doff 8) o8)
+                                 (fx+ doff 12) o12)
+                    dst (fx+ c 1)))))
 
   ;; Horizontal pass of standalone FTransform_C on 16 signed residuals into m[0..15] via shared fdct-horiz-row!.
   (def- ftransform-h-16! ((res16 i64-vec) (m !i64-vec) (r i64)) -> !i64-vec
@@ -743,74 +774,125 @@
         (tree-seq-cost cost0 probs pbase (fxshr seq 5)
                        (fx+ acc (i64-vec-ref cost0 (if (fx= (fxand step 1) 0) p (fx- 256 p))))))))
 
-  ;; Precomputes the encoder's 192-entry baseline token-cost estimator LUT from probs (idx in 0..95, j in 0..4; category extra bits use uniform 1-bit/bit estimates).
-  (def- build-tok-lut! ((cost0 i64-vec) (probs u8-vec) (idx i64) (j i64)
-                        (t0 i64) (t1 i64) (gt1 i64) (out !i64-vec)) -> i64-vec
+  ;; Exact 1/256-bit cost of one non-zero magnitude class (1..4 or cat1..cat6) for context probs[pbase..+11).
+  (def- tok-mag-cost ((cost0 i64-vec) (probs u8-vec) (pbase i64) (gt0 i64) (mag i64)) -> i64
+    (let ((raw (nz-mag-seq mag)))
+      (fx+ gt0 (fx+ (tree-seq-cost cost0 probs pbase (fxand raw 33554431) 0) (fxshl (fxshr raw 25) 8)))))
+
+  ;; Precomputes full 384-entry (3 KiB L1d) 15-bit-lane token-cost LUT covering ALL 13 VP8 classes (eob0, eob1, zero, mag1..4, cat1..6).
+  (def- build-tok-lut! ((cost0 i64-vec) (probs u8-vec) (idx i64) (out !i64-vec)) -> !i64-vec
     (if (fx>= idx 96)
       out
-      (let* ((p (u8-vec-ref probs (fx+ (fx* idx 11) j)))
-             (c0 (i64-vec-ref cost0 p))
-             (c1 (i64-vec-ref cost0 (fx- 256 p))))
-        (case j
-          (0 (build-tok-lut! cost0 probs idx 1 (fxor c0 (fxshl c1 16)) 0 0 out))
-          (1 (build-tok-lut! cost0 probs idx 2 (fxor t0 (fxshl c0 32)) (fxshl c1 32) c1 out))
-          (2 (build-tok-lut! cost0 probs idx 3 t0 (fxor t1 (fx+ (fx+ gt1 c0) 256)) (fx+ gt1 c1) out))
-          (3 (build-tok-lut! cost0 probs idx 4 t0 t1 (fx+ gt1 c0) out))
-          (else
-           (let* ((o (fxshl idx 1))
-                  ((o1 !i64-vec) (i64-vec-set out o t0)))
-             (build-tok-lut! cost0 probs (fx+ idx 1) 0 0 0 0
-                             (i64-vec-set o1 (fx+ o 1) (fxor t1 (fxshl (fx+ (fx+ gt1 c0) 256) 16))))))))))
+      (let* ((pb (fx* idx 11))
+             (p0 (u8-vec-ref probs pb))
+             (p1 (u8-vec-ref probs (fx+ pb 1)))
+             (eob0 (i64-vec-ref cost0 p0))
+             (eob1 (i64-vec-ref cost0 (fx- 256 p0)))
+             (z0 (i64-vec-ref cost0 p1))
+             (gt0 (i64-vec-ref cost0 (fx- 256 p1)))
+             (w0 (fxor eob0 (fxor (fxshl eob1 15) (fxor (fxshl z0 30) (fxshl (tok-mag-cost cost0 probs pb gt0 1) 45)))))
+             (w1 (fxor (tok-mag-cost cost0 probs pb gt0 2)
+                       (fxor (fxshl (tok-mag-cost cost0 probs pb gt0 3) 15)
+                             (fxor (fxshl (tok-mag-cost cost0 probs pb gt0 4) 30)
+                                   (fxshl (tok-mag-cost cost0 probs pb gt0 5) 45)))))
+             (w2 (fxor (tok-mag-cost cost0 probs pb gt0 7)
+                       (fxor (fxshl (tok-mag-cost cost0 probs pb gt0 11) 15)
+                             (fxor (fxshl (tok-mag-cost cost0 probs pb gt0 19) 30)
+                                   (fxshl (tok-mag-cost cost0 probs pb gt0 35) 45)))))
+             (w3 (tok-mag-cost cost0 probs pb gt0 67))
+             (o (fxshl idx 2))
+             ((o1 !i64-vec) (i64-vec-set (i64-vec-set out o w0) (fx+ o 1) w1)))
+        (build-tok-lut! cost0 probs (fx+ idx 1) (i64-vec-set (i64-vec-set o1 (fx+ o 2) w2) (fx+ o 3) w3)))))
 
-  ;; Computes estimated fixed-point bit cost (1/256 bits) of zigzag residual tokens k..15 of one 4x4 block (8 register params).
-  ;; stx = poff[0..7] | is-u16[8] | k[9..13] | lp1[14..18] | ctx[19..20] | skip-eob[21].
-  (def- blk-token-cost ((cost0 i64-vec) (probs u8-vec) (tlut i64-vec) (mbst &i64-vec) (strip &u8-vec)
-                        (off i64) (stx i64) (acc i64)) -> i64
-    (let ((k (fxand (fxshr stx 9) 31)))
-      (if (fx>= k 16)
-        acc
-        (let* ((poff (fxand stx 255)) (is-u16 (fxand (fxshr stx 8) 1))
-               (lp1 (fxand (fxshr stx 14) 31)) (ctx (fxand (fxshr stx 19) 3)) (skip-eob (fxshr stx 21))
-               (band (fxand (fxshr 276448637511304 (fx+ (fxshl k 1) k)) 7))
-               (lo (fx+ poff (fx+ (fx* band 6) (fxshl ctx 1))))
-               (t0 (i64-vec-ref tlut lo)))
-          (if (fx>= k lp1)
-            (fx+ acc (fxand t0 65535))
-            (let* ((eob-c (if (fx= skip-eob 0) (fxand (fxshr t0 16) 65535) 0))
-                   (zk (zz-at k))
-                   (v (if (fx= is-u16 0)
-                        (i64-vec-ref mbst (fx+ off zk))
-                        (fx- (u8-vec-u16-at strip (fx+ off (fxshl zk 1))) 32768)))
-                   (base-st (fxor (fxand stx 511) (fxor (fxshl (fx+ k 1) 9) (fxshl lp1 14)))))
-              (if (fx= v 0)
-                (blk-token-cost cost0 probs tlut mbst strip off (fxor base-st 2097152)
-                                (fx+ acc (fx+ eob-c (fxshr t0 32))))
-                (let* ((mag (iabs v))
-                       (t1 (i64-vec-ref tlut (fx+ lo 1)))
-                       (mc (cond
-                             ((fx= mag 1) (fxand t1 65535))
-                             ((fx= mag 2) (fxand (fxshr t1 16) 65535))
-                             (t (let ((raw (nz-mag-seq mag)))
-                                  (fx+ (fxshr t1 32)
-                                       (fx+ (tree-seq-cost cost0 probs (fx* (fxshr lo 1) 11) (fxand raw 33554431) 0)
-                                            (fxshl (fxshr raw 25) 8)))))))
-                       (nctx (if (fx= mag 1) 1 2)))
-                  (blk-token-cost cost0 probs tlut mbst strip off (fxor base-st (fxshl nctx 19))
-                                  (fx+ acc (fx+ eob-c mc)))))))))))
+  ;; Populates 1,000 static I4x4 bmode bit costs into tlut[384..1383] once per frame (zero tree-seq-cost during mode search).
+  (def- build-bm-lut! ((cost0 i64-vec) (bm-probs u8-vec) (ctx i64) (m i64) (out !i64-vec)) -> !i64-vec
+    (cond
+      ((fx>= ctx 100) out)
+      ((fx>= m 10) (build-bm-lut! cost0 bm-probs (fx+ ctx 1) 0 out))
+      (t (let ((c (tree-seq-cost cost0 bm-probs (fx* ctx 9) (bmode-seq m) 0)))
+           (build-bm-lut! cost0 bm-probs ctx (fx+ m 1) (i64-vec-set out (fx+ 384 (fx+ (fx* ctx 10) m)) c))))))
 
-  ;; Sums estimated fixed-point token bit costs (1/256 bits) for I16x16 luma blocks i..16 using tlut.
-  (def- y16-tokens-cost ((cost0 i64-vec) (probs u8-vec) (tlut i64-vec) (mbst &i64-vec) (strip &u8-vec) (i i64) (acc i64)) -> i64
+  ;; Copies static bmode costs src[384..1383] into dst[384..1383] when rebuilding adaptive token costs.
+  (def- copy-bm-lut! ((src i64-vec) (i i64) (dst !i64-vec)) -> i64-vec
+    (if (fx>= i 1384) dst (copy-bm-lut! src (fx+ i 1) (i64-vec-set dst i (i64-vec-ref src i)))))
+
+  ;; O(1) lookup of non-zero magnitude cost from 384-entry 15-bit-lane tlut[lo..lo+3] given already-loaded t0.
+  (def- tlut-mag-cost ((tlut i64-vec) (lo i64) (t0 i64) (mag i64)) -> i64
+    (cond
+      ((fx= mag 1) (fxshr t0 45))
+      ((fx<= mag 6)
+       (let ((t1 (i64-vec-ref tlut (fx+ lo 1))))
+         (cond
+           ((fx= mag 2) (fxand t1 32767))
+           ((fx= mag 3) (fxand (fxshr t1 15) 32767))
+           ((fx= mag 4) (fxand (fxshr t1 30) 32767))
+           (t (fxshr t1 45)))))
+      ((fx<= mag 66)
+       (let ((t2 (i64-vec-ref tlut (fx+ lo 2))))
+         (cond
+           ((fx<= mag 10) (fxand t2 32767))
+           ((fx<= mag 18) (fxand (fxshr t2 15) 32767))
+           ((fx<= mag 34) (fxand (fxshr t2 30) 32767))
+           (t (fxshr t2 45)))))
+      (t (i64-vec-ref tlut (fx+ lo 3)))))
+
+  ;; Specialized 6-register-param I4x4 token-cost estimator reading u16 coeffs from strip (poff=144 -> lo0=288; zero spills!).
+  ;; cl = ctx[0..1] | skip-eob[2] | lp1[4..8].
+  (def- blk-tok-cost-i4 ((tlut i64-vec) (strip &u8-vec) (off i64) (k i64) (cl i64) (acc i64)) -> i64
+    (if (fx>= k 16)
+      acc
+      (let* ((ctx (fxand cl 3)) (lp1 (fxshr cl 4))
+             (band (fxand (fxshr 276448637511304 (fx+ (fxshl k 1) k)) 7))
+             (lo (fx+ 288 (fx+ (fx* band 12) (fxshl ctx 2))))
+             (t0 (i64-vec-ref tlut lo)))
+        (if (fx>= k lp1)
+          (fx+ acc (fxand t0 32767))
+          (let* ((eob-c (if (fx= (fxand cl 4) 0) (fxand (fxshr t0 15) 32767) 0))
+                 (v (fx- (u8-vec-u16-at strip (fx+ off (fxshl (zz-at k) 1))) 32768))
+                 (lp-hi (fxand cl -16)))
+            (if (fx= v 0)
+              (blk-tok-cost-i4 tlut strip off (fx+ k 1) (fxor lp-hi 4)
+                               (fx+ acc (fx+ eob-c (fxand (fxshr t0 30) 32767))))
+              (let* ((mag (iabs v))
+                     (mc (tlut-mag-cost tlut lo t0 mag)))
+                (blk-tok-cost-i4 tlut strip off (fx+ k 1) (fxor lp-hi (if (fx= mag 1) 1 2))
+                                 (fx+ acc (fx+ eob-c mc))))))))))
+
+  ;; Specialized 6-register-param I16x16/Y2 token-cost estimator reading i64 coeffs from mbst (zero strip/is-u16 overhead!).
+  ;; pcl = ctx[0..1] | skip-eob[2] | lp1[4..8] | poff2[9..17] (poff2 = 2*poff = 0 or 96).
+  (def- blk-tok-cost-mb ((tlut i64-vec) (mbst &i64-vec) (off i64) (k i64) (pcl i64) (acc i64)) -> i64
+    (if (fx>= k 16)
+      acc
+      (let* ((ctx (fxand pcl 3)) (lp1 (fxand (fxshr pcl 4) 31)) (poff2 (fxshr pcl 9))
+             (band (fxand (fxshr 276448637511304 (fx+ (fxshl k 1) k)) 7))
+             (lo (fx+ poff2 (fx+ (fx* band 12) (fxshl ctx 2))))
+             (t0 (i64-vec-ref tlut lo)))
+        (if (fx>= k lp1)
+          (fx+ acc (fxand t0 32767))
+          (let* ((eob-c (if (fx= (fxand pcl 4) 0) (fxand (fxshr t0 15) 32767) 0))
+                 (v (i64-vec-ref mbst (fx+ off (zz-at k))))
+                 (hi (fxand pcl -16)))
+            (if (fx= v 0)
+              (blk-tok-cost-mb tlut mbst off (fx+ k 1) (fxor hi 4)
+                               (fx+ acc (fx+ eob-c (fxand (fxshr t0 30) 32767))))
+              (let* ((mag (iabs v))
+                     (mc (tlut-mag-cost tlut lo t0 mag)))
+                (blk-tok-cost-mb tlut mbst off (fx+ k 1) (fxor hi (if (fx= mag 1) 1 2))
+                                 (fx+ acc (fx+ eob-c mc))))))))))
+
+  ;; Sums estimated fixed-point token bit costs (1/256 bits) for I16x16 luma blocks i..16 using 384-entry tlut.
+  (def- y16-tokens-cost ((tlut i64-vec) (mbst &i64-vec) (strip &u8-vec) (i i64) (acc i64)) -> i64
     (if (fx>= i 17)
       acc
       (let* ((pk (i64-vec-ref mbst (fx+ 448 i)))
              (lp1 (fxand pk 255))
              (ctx (fxshr pk 8))
              (k0 (if (fx> i 0) 1 0))
-             (poff (if (fx= i 0) 48 0))
+             (poff2 (if (fx= i 0) 96 0))
              (off (if (fx= i 0) 16 (fx+ 64 (fxshl (fx- i 1) 4))))
-             (stx (fxor poff (fxor (fxshl k0 9) (fxor (fxshl lp1 14) (fxshl ctx 19)))))
-             (c (blk-token-cost cost0 probs tlut mbst strip off stx 0)))
-        (y16-tokens-cost cost0 probs tlut mbst strip (fx+ i 1) (fx+ acc c)))))
+             (pcl (fxor ctx (fxor (fxshl lp1 4) (fxshl poff2 9))))
+             (c (blk-tok-cost-mb tlut mbst off k0 pcl 0)))
+        (y16-tokens-cost tlut mbst strip (fx+ i 1) (fx+ acc c)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Intra mode branch-free 4-pixel SSE selection & border management inside strip
@@ -849,13 +931,15 @@
       acc
       (sse4x4-32 strip (fx+ so sst) sst (fx+ po 32) (fx- rem 1) (fx+ acc (sse4-word strip so po)))))
 
-  ;; Computes SSE for a 16-wide (pst=32) band of rem rows, early-exiting at lim (zero is16 branch per row).
+  ;; Computes SSE for a 16-wide (pst=32) band of rem rows, early-exiting at lim (sequential accumulation avoids spills).
   (def- sse-rows-16 ((strip &u8-vec) (so i64) (sst i64) (po i64) (rem i64) (acc i64) (lim i64)) -> i64
     (if (or (fx<= rem 0) (fx>= acc lim))
       acc
-      (let ((s (fx+ (fx+ (sse4-word strip so po) (sse4-word strip (fx+ so 4) (fx+ po 4)))
-                    (fx+ (sse4-word strip (fx+ so 8) (fx+ po 8)) (sse4-word strip (fx+ so 12) (fx+ po 12))))))
-        (sse-rows-16 strip (fx+ so sst) sst (fx+ po 32) (fx- rem 1) (fx+ acc s) lim))))
+      (let* ((a1 (fx+ acc (sse4-word strip so po)))
+             (a2 (fx+ a1 (sse4-word strip (fx+ so 4) (fx+ po 4))))
+             (a3 (fx+ a2 (sse4-word strip (fx+ so 8) (fx+ po 8))))
+             (a4 (fx+ a3 (sse4-word strip (fx+ so 12) (fx+ po 12)))))
+        (sse-rows-16 strip (fx+ so sst) sst (fx+ po 32) (fx- rem 1) a4 lim))))
 
   ;; Computes SSE for an 8-wide (pst=16) band of rem rows, early-exiting at lim (zero is16 branch per row).
   (def- sse-rows-8 ((strip &u8-vec) (so i64) (sst i64) (po i64) (rem i64) (acc i64) (lim i64)) -> i64
@@ -970,8 +1054,8 @@
              (lnz-slot (fx+ (fxshr bl 16) i))
              ((m2 !i64-vec)
               (if is-y
-                (fdct-vert-quant! m1 dst (fx+ 48 i) 0 (i64-vec-ref qtab 1) lnz-slot 0 0)
-                (fdct-vert-quant! m1 dst -1 (i64-vec-ref qtab 4) (i64-vec-ref qtab 5) lnz-slot 0 0))))
+                (fdct-vq-y! m1 dst (fx+ 48 i) (i64-vec-ref qtab 1) lnz-slot)
+                (fdct-vq-uv! m1 dst (i64-vec-ref qtab 4) (i64-vec-ref qtab 5) lnz-slot))))
         (fdct-plane! strip soff sst po-base m2 qtab bl n (fx+ i 1)))))
 
   ;; Packs (ctx, last-nz+1) for all 24 Y1+UV blocks in mbst[449..472], updates nt/nl, and tracks y-nz|(uv-nz<<1)|(ynz-cnt<<2) in mbst[510].
@@ -1213,51 +1297,81 @@
     (if (fx>= r 4)
       strip
       (let* ((sw (u8-vec-u32-at strip so))
-             (pw (u8-vec-u32-at strip po)))
-        (bind ((t0 i64) (t1 i64) (t2 i64) (t3 i64))
-          (fdct-h4 (fx- (fxand sw 255) (fxand pw 255))
-                   (fx- (fxand (fxshr sw 8) 255) (fxand (fxshr pw 8) 255))
-                   (fx- (fxand (fxshr sw 16) 255) (fxand (fxshr pw 16) 255))
-                   (fx- (fxshr sw 24) (fxshr pw 24)))
-          (let* ((to (fx+ ftmp (fxshl r 4)))
-                 ((s1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 strip to (fx+ t0 1048576)) (fx+ to 4) (fx+ t1 1048576))))
-            (fdct-h-strip! (u8-vec-set-u32 (u8-vec-set-u32 s1 (fx+ to 8) (fx+ t2 1048576)) (fx+ to 12) (fx+ t3 1048576))
-                           (fx+ so sst) sst (fx+ po 32) ftmp (fx+ r 1)))))))
+             (pw (u8-vec-u32-at strip po))
+             (d0 (fx- (fxand sw 255) (fxand pw 255)))
+             (d1 (fx- (fxand (fxshr sw 8) 255) (fxand (fxshr pw 8) 255)))
+             (d2 (fx- (fxand (fxshr sw 16) 255) (fxand (fxshr pw 16) 255)))
+             (d3 (fx- (fxshr sw 24) (fxshr pw 24)))
+             (a0 (fx+ d0 d3)) (a1 (fx+ d1 d2)) (a2 (fx- d1 d2)) (a3 (fx- d0 d3))
+             (t0 (fxshl (fx+ a0 a1) 3))
+             (t1 (fxshr (fx+ (fx+ (fx* a2 2217) (fx* a3 5352)) 1812) 9))
+             (t2 (fxshl (fx- a0 a1) 3))
+             (t3 (fxshr (fx+ (fx- (fx* a3 2217) (fx* a2 5352)) 937) 9))
+             (to (fx+ ftmp (fxshl r 4)))
+             ((s1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 strip to (fx+ t0 1048576)) (fx+ to 4) (fx+ t1 1048576))))
+        (fdct-h-strip! (u8-vec-set-u32 (u8-vec-set-u32 s1 (fx+ to 8) (fx+ t2 1048576)) (fx+ to 12) (fx+ t3 1048576))
+                       (fx+ so sst) sst (fx+ po 32) ftmp (fx+ r 1)))))
+
+  ;; Inner PWF-cloned AC columns loop (c=1..3) for strip I4x4 vertical FTransform_C with pre-unpacked (zth, bias, inv).
+  (def- fdct-vqs-ac! ((strip !u8-vec) (ftmp i64) (cdst i64) (lp1-off i64)
+                      (zth i64) (bias i64) (inv i64) (c i64) (lp1 i64)) -> !u8-vec
+    (if (fx>= c 4)
+      (wr16! strip lp1-off lp1)
+      (let* ((fo (fx+ ftmp (fxshl c 2)))
+             (t0 (fx- (u8-vec-u32-at strip fo) 1048576))
+             (t1 (fx- (u8-vec-u32-at strip (fx+ fo 16)) 1048576))
+             (t2 (fx- (u8-vec-u32-at strip (fx+ fo 32)) 1048576))
+             (t3 (fx- (u8-vec-u32-at strip (fx+ fo 48)) 1048576))
+             (a0 (fx+ t0 t3)) (a1 (fx+ t1 t2)) (a2 (fx- t1 t2)) (a3 (fx- t0 t3))
+             (r0 (fxshr (fx+ (fx+ a0 a1) 7) 4))
+             (r4 (fx+ (fxshr (fx+ (fx+ (fx* a2 2217) (fx* a3 5352)) 12000) 16) (if (fx= a3 0) 0 1)))
+             (r8 (fxshr (fx+ (fx- a0 a1) 7) 4))
+             (r12 (fxshr (fx+ (fx- (fx* a3 2217) (fx* a2 5352)) 51000) 16))
+             (o0 (q-coeff-u r0 zth bias inv))
+             (o4 (q-coeff-u r4 zth bias inv)) (o8 (q-coeff-u r8 zth bias inv)) (o12 (q-coeff-u r12 zth bias inv))
+             (nlp1 (upd-lp1 lp1 c o0 o4 o8 o12 nil))
+             (do (fx+ cdst (fxshl c 1)))
+             ((s1 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 strip do (fx+ o0 32768)) (fx+ do 8) (fx+ o4 32768))))
+        (fdct-vqs-ac! (u8-vec-set-u16 (u8-vec-set-u16 s1 (fx+ do 16) (fx+ o8 32768)) (fx+ do 24) (fx+ o12 32768))
+                      ftmp cdst lp1-off zth bias inv (fx+ c 1) nlp1))))
 
   ;; @opt-hot Vertical pass of FTransform_C + quantize + last-nz+1 from strip[ftmp..+64) into strip[cdst..+32), storing lp1 at strip[lp1-off].
   (def- fdct-v-quant-strip! ((strip !u8-vec) (ftmp i64) (cdst i64) (lp1-off i64)
-                             (ibz-dc i64) (ibz-ac i64) (c i64) (lp1 i64)) -> !u8-vec
-    (if (fx>= c 4)
-      (wr16! strip lp1-off lp1)
-      (let ((fo (fx+ ftmp (fxshl c 2))))
-        (bind ((r0 i64) (r4 i64) (r8 i64) (r12 i64))
-          (fdct-v4 (fx- (u8-vec-u32-at strip fo) 1048576)
-                   (fx- (u8-vec-u32-at strip (fx+ fo 16)) 1048576)
-                   (fx- (u8-vec-u32-at strip (fx+ fo 32)) 1048576)
-                   (fx- (u8-vec-u32-at strip (fx+ fo 48)) 1048576))
-          (let* ((o0 (q-coeff r0 (if (fx= c 0) ibz-dc ibz-ac)))
-                 (o4 (q-coeff r4 ibz-ac)) (o8 (q-coeff r8 ibz-ac)) (o12 (q-coeff r12 ibz-ac))
-                 (nlp1 (upd-lp1 lp1 c o0 o4 o8 o12 nil))
-                 (do (fx+ cdst (fxshl c 1)))
-                 ((s1 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 strip do (fx+ o0 32768)) (fx+ do 8) (fx+ o4 32768))))
-            (fdct-v-quant-strip! (u8-vec-set-u16 (u8-vec-set-u16 s1 (fx+ do 16) (fx+ o8 32768)) (fx+ do 24) (fx+ o12 32768))
-                                 ftmp cdst lp1-off ibz-dc ibz-ac (fx+ c 1) nlp1))))))
+                             (ibz-dc i64) (ibz-ac i64)) -> !u8-vec
+    (let* ((zth (fxand ibz-ac 511))
+           (bias (fxand (fxshr ibz-ac 9) 511))
+           (inv (fxshr ibz-ac 18))
+           (t0 (fx- (u8-vec-u32-at strip ftmp) 1048576))
+           (t1 (fx- (u8-vec-u32-at strip (fx+ ftmp 16)) 1048576))
+           (t2 (fx- (u8-vec-u32-at strip (fx+ ftmp 32)) 1048576))
+           (t3 (fx- (u8-vec-u32-at strip (fx+ ftmp 48)) 1048576))
+           (a0 (fx+ t0 t3)) (a1 (fx+ t1 t2)) (a2 (fx- t1 t2)) (a3 (fx- t0 t3))
+           (r0 (fxshr (fx+ (fx+ a0 a1) 7) 4))
+           (r4 (fx+ (fxshr (fx+ (fx+ (fx* a2 2217) (fx* a3 5352)) 12000) 16) (if (fx= a3 0) 0 1)))
+           (r8 (fxshr (fx+ (fx- a0 a1) 7) 4))
+           (r12 (fxshr (fx+ (fx- (fx* a3 2217) (fx* a2 5352)) 51000) 16))
+           (o0 (q-coeff r0 ibz-dc))
+           (o4 (q-coeff-u r4 zth bias inv)) (o8 (q-coeff-u r8 zth bias inv)) (o12 (q-coeff-u r12 zth bias inv))
+           (nlp1 (upd-lp1 0 0 o0 o4 o8 o12 nil))
+           ((s1 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 strip cdst (fx+ o0 32768)) (fx+ cdst 8) (fx+ o4 32768)))
+           ((s2 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 s1 (fx+ cdst 16) (fx+ o8 32768)) (fx+ cdst 24) (fx+ o12 32768))))
+      (fdct-vqs-ac! s2 ftmp cdst lp1-off zth bias inv 1 nlp1)))
 
   ;; Returns |byte(w1, sh1) - byte(w2, sh2)| for compact diagonal gradient scoring.
   (def- bdiff ((w1 i64) (sh1 i64) (w2 i64) (sh2 i64)) -> i64
     (iabs (fx- (fxand (fxshr w1 sh1) 255) (fxand (fxshr w2 sh2) 255))))
 
-  ;; Evaluates selected 4x4 modes m..9 in mask (m=0 first with DC early-exit) via pred/vp8-pred-4x4! (8 register params!).
-  ;; xy4 = mb-x[0..9]|mb-y[10..19]|sx[20..21]|sy[22..23]; pqm = pbase[0..9]|q-ac[10..19]|mask[20..29];
+  ;; Evaluates selected 4x4 modes m..9 in mask via pred/vp8-pred-4x4! + O(1) tlut bmode cost (zero tree-seq-cost calls!).
+  ;; xy4 = mb-x[0..9]|mb-y[10..19]|sx[20..21]|sy[22..23]; pqm = bm-base[0..10]|q-ac[11..20]|mask[21..30]|mb-w[31..41];
   ;; mbl = m[0..3]|bm[4..7]|(last-m+1)[8..11]; bsm = bs[0..29]|bmc[30..45].
-  (def- pick-bmode-mask! ((cfg EncCfg) (strip !u8-vec) (so i64) (sst i64)
+  (def- pick-bmode-mask! ((tlut i64-vec) (strip !u8-vec) (so i64) (sst i64)
                           (xy4 i64) (pqm i64) (mbl i64) (bsm i64)) -> !u8-vec
-    (let* ((mb-w (enccfg-mb-w cfg)) (ry-off (fx* 422 mb-w))
+    (let* ((mb-w (fxshr pqm 31)) (ry-off (fx* 422 mb-w))
            (mb-x (fxand xy4 1023)) (mb-y (fxand (fxshr xy4 10) 1023))
            (sx (fxand (fxshr xy4 20) 3)) (sy (fxshr xy4 22))
            (po (fx+ (fx+ ry-off 33) (fx+ (fxshl sy 7) (fxshl sx 2))))
            (m (fxand mbl 15)) (bm (fxand (fxshr mbl 4) 15)) (last-m (fx- (fxshr mbl 8) 1))
-           (mask (fxshr pqm 20)))
+           (mask (fxand (fxshr pqm 21) 1023)))
       (cond
         ((fx>= m 10)
          (let (((st1 !u8-vec) (if (fx= bm last-m)
@@ -1266,12 +1380,12 @@
            (wr32! (u8-vec-set st1 (fx+ (fx+ ry-off 1156) (fxor (fxshl sy 2) sx)) bm)
                   (fx+ ry-off 1796) (fxshr bsm 30))))
         ((and (fx> m 0) (fx= (fxand mask (fxshl 1 m)) 0))
-         (pick-bmode-mask! cfg strip so sst xy4 pqm (fx+ mbl 1) bsm))
+         (pick-bmode-mask! tlut strip so sst xy4 pqm (fx+ mbl 1) bsm))
         (t
          (let* (((st1 !u8-vec) (pred/vp8-pred-4x4! strip po 32 m mb-x mb-y mb-w sx sy))
-                (pbase (fxand pqm 1023)) (q-ac (fxand (fxshr pqm 10) 1023))
+                (bm-base (fxand pqm 2047)) (q-ac (fxand (fxshr pqm 11) 1023))
                 (bs (fxand bsm 1073741823)) (bmc (fxshr bsm 30))
-                (mc (tree-seq-cost (enccfg-cost0 cfg) (enccfg-bm-probs cfg) pbase (bmode-seq m) 0))
+                (mc (i64-vec-ref tlut (fx+ bm-base m)))
                 (lam0 (let ((v (fxshr (fx* q-ac 5) 3))) (if (fx< v 2) 2 v)))
                 (lam (let ((v2 (if (fx= m 0) lam0 (fxshr bs 4)))) (if (fx> v2 lam0) v2 lam0)))
                 (sad (sad4x4-32 st1 so sst po 4 0))
@@ -1280,14 +1394,14 @@
                 (nbm (if better m bm)) (nbs (if better sc bs)) (nbmc (if better mc bmc))
                 (nm (if (and (fx= m 0) (or (fx<= sad (fxshl q-ac 1)) (fx= mask 0))) 10 (fx+ m 1)))
                 (nmask (if (and (fx= m 0) (fx<= sc (fx* q-ac 4))) (fxand mask 14) mask)))
-           (pick-bmode-mask! cfg st1 so sst xy4
-                             (fxor (fxand pqm 1048575) (fxshl nmask 20))
+           (pick-bmode-mask! tlut st1 so sst xy4
+                             (fxor (fxand pqm -2145386497) (fxshl nmask 21))
                              (fxor nm (fxor (fxshl nbm 4) (fxshl (fx+ m 1) 8)))
                              (fxor nbs (fxshl nbmc 30))))))))
 
   ;; Fast 4x4 mode pre-screen: builds directionally-pruned mode mask and runs pick-bmode-mask! with DC early exit.
-  (def- pick-bmode-4x4! ((cfg EncCfg) (strip !u8-vec) (so i64) (sst i64)
-                         (pbase i64) (q-ac i64) (xy4 i64)) -> !u8-vec
+  (def- pick-bmode-4x4! ((tlut i64-vec) (mb-w i64) (strip !u8-vec) (so i64) (sst i64)
+                         (bm-base i64) (q-ac i64) (xy4 i64)) -> !u8-vec
     (let* ((s0 (u8-vec-u32-at strip so))
            (s1 (u8-vec-u32-at strip (fx+ so sst)))
            (s2 (u8-vec-u32-at strip (fx+ so (fxshl sst 1))))
@@ -1303,8 +1417,8 @@
                     ((fx<= (fx* gdr 5) (fxshl gdl 2)) (fxand vmask 318))
                     ((fx<= (fx* gdl 5) (fxshl gdr 2)) (fxand vmask 718))
                     (t (fxand vmask 14)))))
-      (pick-bmode-mask! cfg strip so sst xy4
-                        (fxor pbase (fxor (fxshl q-ac 10) (fxshl dmask 20)))
+      (pick-bmode-mask! tlut strip so sst xy4
+                        (fxor bm-base (fxor (fxshl q-ac 11) (fxor (fxshl dmask 21) (fxshl mb-w 31))))
                         0 999999999)))
 
   ;; Restores saved I16x16 reconstructed luma from strip[ry-off+900..] into rec-y and clears is-i4 flag.
@@ -1331,11 +1445,11 @@
                (ab4 (fxand alb 65535)) (lb4 (fxshr alb 16))
                (tm (fxand (fxshr ab4 (fxshl sx 2)) 15))
                (lm (fxand (fxshr lb4 (fxshl sy 2)) 15))
-               (pbase (fx* (fx+ (fx* tm 10) lm) 9))
+               (bm-base (fx+ 384 (fx* (fx+ (fx* tm 10) lm) 10)))
                (so (fx+ (fxshl mb-x 4) (fx+ (fx* (fxshl sy 2) y-st) (fxshl sx 2))))
                (po (fx+ (fx+ ry-off 33) (fx+ (fxshl sy 7) (fxshl sx 2))))
                (bslot (fx+ (fx+ ry-off 1156) bi))
-               ((s1 !u8-vec) (pick-bmode-4x4! cfg strip so y-st pbase q-ac
+               ((s1 !u8-vec) (pick-bmode-4x4! tlut mb-w strip so y-st bm-base q-ac
                                               (fxor (fxand stx 1048575) (fxor (fxshl sx 20) (fxshl sy 22)))))
                (bm (u8-vec-ref s1 bslot))
                (bmc (rd32 s1 (fx+ ry-off 1796)))
@@ -1343,13 +1457,12 @@
                (cdst (fx+ (fx+ ry-off 1248) (fxshl bi 5)))
                (lp1-off (fx+ (fx+ ry-off 1760) (fxshl bi 1)))
                ((s2 !u8-vec) (fdct-v-quant-strip! (fdct-h-strip! s1 so y-st po ftmp 0)
-                                                  ftmp cdst lp1-off (i64-vec-ref qt 0) (i64-vec-ref qt 1) 0 0))
+                                                  ftmp cdst lp1-off (i64-vec-ref qt 0) (i64-vec-ref qt 1)))
                (lp1 (rd16 s2 lp1-off))
                (ctx (fx+ (fxand (fxshr nt4 sx) 1) (fxand (fxshr nl4 sy) 1)))
                ((s3 !u8-vec) (wr16! s2 lp1-off (fxor (fxshl ctx 8) lp1)))
                (nz (if (fx>= lp1 1) 1 0))
-               (rc (blk-token-cost (enccfg-cost0 cfg) probs tlut mbst s3 cdst
-                                   (fxor 400 (fxor (fxshl lp1 14) (fxshl ctx 19))) 0))
+               (rc (blk-tok-cost-i4 tlut s3 cdst 0 (fxor ctx (fxshl lp1 4)) 0))
                ((s4 !u8-vec)
                 (cond
                   ((fx<= lp1 0) s3)
@@ -1403,7 +1516,7 @@
            (lam (q-to-lam q-ac))
            (ym (u8-vec-ref strip (fx+ ry-off 832)))
            (r16 (fx+ (cond ((fx= ym 0) 659) ((fx= ym 2) 866) (t 912))
-                     (y16-tokens-cost (enccfg-cost0 cfg) probs tlut mbst strip 0 0)))
+                     (y16-tokens-cost tlut mbst strip 0 0)))
            ((s0 !u8-vec) (idct-plane! strip (fx+ ry-off 33) mbst 64 449 1 q-ac 32 16 0))
            ((s1 !u8-vec) (copy-16x16! s0 (fx+ ry-off 900) 16 (fx+ ry-off 33) 32 0))
            (d16 (sse-rows s1 (fxshl mb-x 4) (fxshl mb-w 4) (fx+ ry-off 33) t 16 0 999999999))
@@ -1594,7 +1707,9 @@
                 (probs1 (if do-ad
                           (build-adapted-probs! probs (tbl/vp8-coeff-update-proba) cost0 p1 scale256 0 (u8-vec-make 1056 0))
                           probs))
-                (tlut1 (if do-ad (build-tok-lut! cost0 probs1 0 0 0 0 0 (i64-vec-make 192 0)) tlut))
+                (tlut1 (if do-ad
+                         (copy-bm-lut! tlut 384 (build-tok-lut! cost0 probs1 0 (i64-vec-make 1384 0)))
+                         tlut))
                 (sp1 (if do-ad
                        (pick-skip-prob cost0 (fx* mb-w mb-h) (rd32 p1 8448) (rd32 p1 8452))
                        0))
@@ -1692,7 +1807,8 @@
                    ((fx> st0 8) 8)
                    (t st0)))
                (def-probs (tbl/vp8-default-coeffs-proba))
-               (tlut0 (build-tok-lut! (enccfg-cost0 cfg) def-probs 0 0 0 0 0 (i64-vec-make 192 0)))
+               (tlut0 (build-bm-lut! (enccfg-cost0 cfg) (enccfg-bm-probs cfg) 0 0
+                                     (build-tok-lut! (enccfg-cost0 cfg) def-probs 0 (i64-vec-make 1384 0))))
                ((strip !u8-vec) (u8-vec-make (fx+ (fx* 422 mb-w) 1800) 0))
                ((mbst !i64-vec) (i64-vec-make 512 0))
                ((p1-init !u8-vec) (u8-vec-make (if (fx> stride 0) 8468 0) 0))
