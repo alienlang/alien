@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/touch/leaf_s/test_ios_leaf_s.aln -- 5-target ELF64 + Mach-O64 binary audit, AArch64 x18/x28
+;;; tests/touch/leaf_s/test_ios_leaf_s.aln -- 7-target ELF64 + Mach-O64 binary audit, AArch64 x18/x28
 ;;; disassembly check, C99/C11 --emit-header parity, 3-mode shared-library 0 JUMP_SLOT + hidden-
 ;;; visibility check, and exhaustive ASan/UBSan + Valgrind unit suite for `lib/touch/am_ios_leaf_s.aln` (Wave 4C),
 ;;; plus AMUIKitMockRuntime leaf-parity (ASan/UBSan) and freestanding clang AArch64 cross-compile + ld.lld -r checks.
@@ -30,12 +30,15 @@
 ;;; Wave 13T: the ui_create class and pool plan in am_uikit_s_kind_bits_v2, simulator sample sorting and visibility,
 ;;; shared photo, suppression and standard-effects helpers, and owner checks before out-parameter writes. The new
 ;;; driver parts live in tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_c.aln.
+;;; Wave 14Z: native sheet dismissal runs as compiled Objective-C against an overriding subclass, in
+;;; tests/touch/leaf_s/ios_uikit_leaf_s_sheet.aln.
 
 (import sh :as sh)
 (import str :as s)
 (import ios_uikit_leaf_s_fixtures :as ufx)
 (import ios_uikit_leaf_s_fixtures_b :as ufxb)
 (import ios_uikit_leaf_s_fixtures_c :as ufxc)
+(import ios_uikit_leaf_s_sheet :as sheet)
 
 ;; Walk upward from `dir` looking for `lib/touch/am_ios_leaf_s.aln`.
 (def- find-root-up ((dir (? str))) -> str (!fs-ro)
@@ -72,21 +75,22 @@
 (def- cstr-at ((bs str) (off i64) (lim i64)) -> str
   (if (or (fx< off 0) (fx>= off lim)) "" (sub bs off (cstr-end bs off lim))))
 
-;; Return the canonical list of all 23 expected `am_ios_s_*` Typed Alien-S leaf symbol names.
+;; Return the canonical list of all 24 expected `am_ios_s_*` Typed Alien-S leaf symbol names.
 (def- expected-leaf-names () -> (list str)
   (list "am_ios_s_index_get" "am_ios_s_index_op" "am_ios_s_index_rehash" "am_ios_s_grow_cap"
         "am_ios_s_pending_rm" "am_ios_s_pending_op" "am_ios_s_node_find" "am_ios_s_tree_walk"
         "am_ios_s_node_life" "am_ios_s_children_op" "am_ios_s_node_op" "am_ios_s_sat_add"
         "am_ios_s_validate_lazy" "am_ios_s_pass1_prop" "am_ios_s_pass1_scroll" "am_ios_s_check_present"
         "am_ios_s_validate_misc" "am_ios_s_ammq_op" "am_ios_s_utf8_ok" "am_ios_s_valid_uri"
-        "am_ios_s_dl_op" "am_ios_s_amev_write" "am_ios_s_event_op"))
+        "am_ios_s_dl_op" "am_ios_s_amev_write" "am_ios_s_event_op" "am_ios_s_present"))
 
-;; Return the 60 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
+;; Return the 61 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
 (def- expected-uikit-names () -> (list str)
   (list "am_uikit_s_q4"
         "am_uikit_s_weight_idx" "am_uikit_s_rgba_dark" "am_uikit_s_img_magic_ok" "am_uikit_s_utf8_clamp"
         "am_uikit_s_anim_dt_us" "am_uikit_s_anim_plan" "am_uikit_s_kb_inset" "am_uikit_s_scroll_offset"
-        "am_uikit_s_nav_plan" "am_uikit_s_chrome_bits" "am_uikit_s_amef_next" "am_uikit_s_measure_pack"
+        "am_uikit_s_dismiss" "am_uikit_s_nav_plan"
+        "am_uikit_s_chrome_bits" "am_uikit_s_amef_next" "am_uikit_s_measure_pack"
         "am_uikit_s_photo_key" "am_uikit_s_ui_enum" "am_uikit_s_text_rev" "am_uikit_s_a11y_role"
         "am_uikit_s_a11y_traits" "am_uikit_s_deep_link" "am_uikit_s_pres_layout" "am_uikit_s_chrome_frame_v2"
         "am_uikit_s_hero_geom" "am_uikit_s_img_cost" "am_uikit_s_q4_vec"
@@ -218,25 +222,16 @@
              -1
              (audit-elf-symtab bs shoff shent shnum 0 pfx names)))))))
 
-;; Compile and verify each target spec `(tgt extra fmt arch)` with `--hidden`; returns -1 on fail, else 0.
-(def- run-target-specs ((alien str) (src str) (wd str) (hdr str)
-                        (xs (list (vec any))) (emit-h bool) (names (map str bool))) -> i64 (!io !fs-ro !exec)
-  (if (null xs)
-    0
-    (let* ((sp (car xs))
-           (tgt (at sp 0)) (extra (at sp 1)) (fmt (at sp 2)) (mach (at sp 3))
-           (obj (sh/path-join wd (cat "am_ios_leaf_s_" tgt ".o")))
-           (hargs (if emit-h (list "--emit-header" hdr) nil))
-           (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
-                        (append extra (append hargs (list "--file" src "--out-obj" obj)))))
-           (rc (sh/exec-cmd cmd ""))
-           (vr (if (fx= (at rc 0) 0) (verify-obj obj fmt mach "am_ios_s_" names) -1)))
-      (if (fx< vr 0)
-        (progn (print-err (cat "[FAIL] test_ios_leaf_s target " tgt " (rc=" (str (at rc 0)) "):\n" (at rc 1) (at rc 2)))
-               -1)
-        (progn
-          (print (cat "[OK] test_ios_leaf_s target " tgt " (" (str (len (read-file obj))) " B, 0 UND, 23 hidden)"))
-          (run-target-specs alien src wd hdr (cdr xs) nil names))))))
+;; Build both families against exactly the same target matrix, with the reference header first.
+(def- ios-targets () -> (list (vec any))
+  (let ((ios (list "--minos" "15.0")))
+    (list (vec "x86-64-linux" nil 0 62)
+          (vec "aarch64-linux" nil 0 183)
+          (vec "aarch64-linux-android" (list "--android-api" "24") 0 183)
+          (vec "aarch64-none" nil 0 183)
+          (vec "aarch64-apple-darwin" nil 1 16777228)
+          (vec "aarch64-apple-ios" ios 1 16777228)
+          (vec "aarch64-apple-ios-sim" ios 1 16777228))))
 
 ;; Return true iff `text` contains register token `reg` bounded by non-identifier characters.
 (def- has-reg-token-p ((text str) (reg str) (pos i64)) -> bool
@@ -629,6 +624,8 @@
     "  int r = test_index_grow_pending(); if (r) return r;\n"
     "  r = test_tree_children_and_lazy(); if (r) return r;\n"
     "  r = test_pass1_and_validators(); if (r) return r;\n"
+    "  r = test_present();\n"
+    "  if (r) return r;\n"
     "  r = test_image_uri_shapes();\n"
     "  if (r)\n"
     "    return r;\n"
@@ -868,12 +865,15 @@
                                  ""))
                (r-so (if (fx= (at c99 0) 0) (check-shared-visibility cc root wd obj) -1))
                (src (sh/path-join wd "am_ios_leaf_unit.c"))
-               (_ (write-file src (cat (unit-c-part1 hdr) (unit-c-part2) (unit-c-uri-shapes) (unit-c-part3))))
+               (_ (write-file src (cat (unit-c-part1 hdr) (unit-c-part2) (unit-c-uri-shapes)
+                                       (ufxc/presentation-unit) (unit-c-part3))))
                (b-o2 (sh/path-join wd "am_ios_leaf_unit_o2"))
-               (c-o2 (if (fx>= r-so 0)
-                       (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                          (cat "-I" inc-core) (cat "-I" inc-ios) src obj "-o" b-o2) "")
-                       (list 1 "" "")))
+               (drv (sh/path-join wd "ios_unit.o"))
+               (compile (if (fx>= r-so 0)
+                          (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                             (cat "-I" inc-core) (cat "-I" inc-ios) "-c" src "-o" drv) "")
+                          (list 1 "" "")))
+               (c-o2 (if (fx= (at compile 0) 0) (sh/exec-cmd (list cc drv obj "-o" b-o2) "") compile))
                (e-o2 (if (fx= (at c-o2 0) 0) (sh/exec-cmd (list b-o2) "") (list 1 "" (at c-o2 2))))
                (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
                              "-fno-omit-frame-pointer"))
@@ -913,6 +913,9 @@
             ((or (fx< r-san 0) (fx< r-vg 0) (fx< r-oom 0) (fx< r-mock 0) (fx< r-wire 0)
                  (fx< r-a64 0))
              -1)
+            ((not (fx= (leaf-mutant-loop (sh/path-join root "build/alien") cc wd
+                                         (read-file (sh/path-join root "lib/touch/am_ios_leaf_s.aln")) drv
+                                         (ufxc/presentation-mutants) nil 0 0) 0)) -1)
             (t (progn (print (s/trim (at e-o2 1))) (fx+ r-so (fx+ r-san (fx+ r-vg (fx+ r-oom r-a64))))))))
         (progn (print "[SKIP] test_ios_leaf_s (host C11 checks): no C compiler found") 1)))))
 
@@ -1514,7 +1517,7 @@
     "  out_i(g_fma_diff);\n"
     "  out_s(\" knife-edge colors (|luma - 0.28| <= 1 ulp)\\n\");\n"
     "#endif\n"
-    "  out_s(\"[PASS] uikit_leaf_s parity (60 leaves vs exact replaced ObjC/C math)\\n\");\n"
+    "  out_s(\"[PASS] uikit_leaf_s parity (61 leaves vs exact replaced ObjC/C math)\\n\");\n"
     "  return 0;\n"
     "}\n"))
 
@@ -1585,13 +1588,14 @@
     "  return 0;\n"
     "}\n"))
 
-;; Every `am_uikit_s_*` prototype line (int64_t / double returns) in an emitted header, in order.
-(def- uikit-proto-lines ((xs (list str)) (acc (list str))) -> (list str)
+;; Every emitted declaration, including parameter names, from either leaf family.
+(def- proto-lines ((xs (list str)) (acc (list str))) -> (list str)
   (cond
     ((null xs) (reverse acc))
-    ((or (s/starts-with (car xs) "int64_t am_uikit_s_") (s/starts-with (car xs) "double am_uikit_s_"))
-     (uikit-proto-lines (cdr xs) (cons (car xs) acc)))
-    (t (uikit-proto-lines (cdr xs) acc))))
+    ((or (s/starts-with (car xs) "int64_t am_ios_s_") (s/starts-with (car xs) "int64_t am_uikit_s_")
+         (s/starts-with (car xs) "double am_uikit_s_"))
+     (proto-lines (cdr xs) (cons (car xs) acc)))
+    (t (proto-lines (cdr xs) acc))))
 
 ;; Collapse whitespace so line wraps in the checked-in header do not affect a declaration's key.
 (def- norm-c ((text str)) -> str
@@ -1601,7 +1605,8 @@
 (def- proto-index ((parts (list str)) (acc (map str bool))) -> (map str bool)
   (if (null parts) acc
     (let* ((part (car parts))
-           (pos (s/last-index-of part "\nint64_t am_uikit_s_"))
+           (ios (s/last-index-of part "\nint64_t am_ios_s_"))
+           (pos (if (fx>= ios 0) ios (s/last-index-of part "\nint64_t am_uikit_s_")))
            (i (if (fx>= pos 0) pos (s/last-index-of part "\ndouble am_uikit_s_"))))
       (if (fx< i 0) (proto-index (cdr parts) acc)
         (let ((key (cat (norm-c (sub part (fx+ i 1) (len part))) ";")))
@@ -1615,42 +1620,55 @@
         (missing-norm-protos (cdr protos) (del index key) miss)
         (missing-norm-protos (cdr protos) index (fx+ miss 1))))))
 
-;; Compile ext/touch/ios/am_uikit_leaf_s.aln per (tgt extra fmt mach) spec with --allow-fp-simd and audit 60 hidden.
-(def- uikit-target-loop ((alien str) (src str) (wd str) (xs (list (vec any))) (names (map str bool)))
+;; Build and check the exact hidden symbol set and declarations on every target. Only UIKit needs FP/SIMD.
+(def- leaf-targets ((alien str) (src str) (wd str) (xs (list (vec any))) (names (map str bool)) (ui bool))
   -> i64 (!io !fs-ro !exec)
-  (if (null xs)
-    0
-    (let* ((sp (car xs))
-           (tgt (at sp 0))
-           (obj (sh/path-join wd (cat "am_uikit_leaf_s_" tgt ".o")))
-           (hdr (sh/path-join wd (cat "am_uikit_leaf_s_" tgt ".h")))
-           (cmd (append (list alien "--alien-s" "--hidden" "--allow-fp-simd" "--target" tgt "-O2" "--verify-ir")
-                        (append (at sp 1) (list "--emit-header" hdr "--file" src "--out-obj" obj))))
+  (if (null xs) 0
+    (let* ((sp (car xs)) (tgt (at sp 0))
+           (stem (if ui "am_uikit_leaf_s_" "am_ios_leaf_s_"))
+           (obj (sh/path-join wd (cat stem tgt ".o")))
+           (hdr (sh/path-join wd (cat stem tgt ".h")))
+           (ref (sh/path-join wd (cat stem "x86-64-linux.h")))
+           (extra (if ui (cons "--allow-fp-simd" (at sp 1)) (at sp 1)))
+           (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
+                        (append extra (list "--emit-header" hdr "--file" src "--out-obj" obj))))
            (rc (sh/exec-cmd cmd ""))
-           (vr (if (fx= (at rc 0) 0) (verify-obj obj (at sp 2) (at sp 3) "am_uikit_s_" names) -1))
-           (ref-h (sh/path-join wd "am_uikit_leaf_s_x86-64-linux.h"))
-           (same-h (and (fx= vr 0)
-                        (equal (s/join-nonempty (uikit-proto-lines (s/split-lines (read-file hdr)) nil) "\n")
-                               (s/join-nonempty (uikit-proto-lines (s/split-lines (read-file ref-h)) nil) "\n")))))
+           (pfx (if ui "am_uikit_s_" "am_ios_s_"))
+           (vr (if (fx= (at rc 0) 0) (verify-obj obj (at sp 2) (at sp 3) pfx names) -1)))
       (cond
-        ((fx< vr 0) (progn (print-err (cat "[FAIL] test_ios_leaf_s uikit target " tgt ":\n" (at rc 1) (at rc 2))) -1))
-        ((not same-h) (progn (print-err (cat "[FAIL] test_ios_leaf_s uikit --emit-header differs on " tgt)) -1))
-        (t
-         (progn
-           (print (cat "[OK] test_ios_leaf_s uikit target " tgt " (" (str (len (read-file obj)))
-                       " B, --allow-fp-simd --verify-ir, 0 UND, 60 hidden, header parity)"))
-           (uikit-target-loop alien src wd (cdr xs) names)))))))
+        ((fx< vr 0) (progn (print-err (cat "[FAIL] " stem tgt ":\n" (at rc 1) (at rc 2))) -1))
+        ((not (equal (proto-lines (s/split-lines (read-file hdr)) nil)
+                     (proto-lines (s/split-lines (read-file ref)) nil)))
+         (progn (print-err (cat "[FAIL] " stem tgt " --emit-header differs")) -1))
+        (t (progn
+             (print (cat "[OK] test_ios_leaf_s " stem tgt " (" (str (len (read-file obj)))
+                         " B, --verify-ir, 0 UND, " (str (len names)) " hidden, header parity)"))
+             (leaf-targets alien src wd (cdr xs) names ui)))))))
 
-;; Emitted am_uikit_s_* prototypes == am_ios_leaf_s.h (wrap-insensitive) and redeclare cleanly under C99/C11/C++20.
-(def- uikit-header-parity ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+;; GNU cross-objdump may only read ELF. Audit Mach-O as well whenever LLVM is available.
+(def- audit-targets ((wd str) (stem str) (specs (list (vec any))) (skips i64)) -> i64 (!io !exec)
+  (if (null specs) skips
+    (let* ((sp (car specs)) (label (cat stem (at sp 0)))
+           (r (cond ((fx= (at sp 3) 62) 0)
+                    ((and (fx= (at sp 2) 1) (null (find-tool "llvm-objdump")))
+                     (progn (print (cat "[SKIP] " label " disasm: llvm-objdump not found")) 1))
+                    (t (audit-a64-disasm (sh/path-join wd (cat label ".o")) label)))))
+      (if (fx< r 0) -1 (audit-targets wd stem (cdr specs) (fx+ skips r))))))
+
+;; Require the exact union of both emitted families, plus C99/C11/C++20 redeclaration compatibility.
+(def- leaf-header-parity ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((ios-dir (sh/path-join root "ext/touch/ios"))
          (hdr (sh/path-join wd "am_uikit_leaf_s_x86-64-linux.h"))
-         (protos (uikit-proto-lines (s/split-lines (read-file hdr)) nil))
+         (rec (sh/path-join wd "am_ios_leaf_s_x86-64-linux.h"))
+         (rp (proto-lines (s/split-lines (read-file rec)) nil))
+         (up (proto-lines (s/split-lines (read-file hdr)) nil))
+         (protos (append rp up))
          (checked (read-file (sh/path-join ios-dir "am_ios_leaf_s.h")))
          (index (proto-index (s/split-char checked ";") (map)))
          (miss (missing-norm-protos protos index 0))
          (tu (sh/path-join wd "uikit_hdr_tu.c"))
-         (_w (write-file tu (cat "#include \"" hdr "\"\n#include \"am_ios_leaf_s.h\"\n#include \"" hdr "\"\n"
+         (_w (write-file tu (cat "#include \"" rec "\"\n#include \"" hdr "\"\n#include \"am_ios_leaf_s.h\"\n"
+                                 "#include \"" rec "\"\n#include \"" hdr "\"\n"
                                  "double (*g_u0)(double, double, double, double, double) = am_uikit_s_kb_inset;\n"
                                  "int64_t (*g_u1)(const uint32_t *, int64_t, const uint32_t *, int64_t, int64_t,"
                                  " int64_t) = am_uikit_s_nav_plan;\n")))
@@ -1662,15 +1680,15 @@
                 (list 0 "" "")
                 (sh/exec-cmd (append (list cxx "-std=c++20" "-x" "c++") (append base (list tu))) ""))))
     (cond
-      ((not (fx= (len protos) 60))
-       (progn (print-err (cat "[FAIL] uikit header: expected 60 am_uikit_s_* prototypes, got " (str (len protos)))) -1))
+      ((not (and (fx= (len rp) 24) (fx= (len up) 61)))
+       (progn (print-err (cat "[FAIL] expected 24 + 61 declarations, got " (str (len rp)) " + " (str (len up)))) -1))
       ((not (fx= miss 0))
-       (progn (print-err (cat "[FAIL] uikit header: " (str miss) " prototype mismatch(es) in am_ios_leaf_s.h")) -1))
+       (progn (print-err (cat "[FAIL] leaf header: " (str miss) " prototype mismatch(es) in am_ios_leaf_s.h")) -1))
       ((not (and (fx= (at r99 0) 0) (fx= (at r11 0) 0) (fx= (at rxx 0) 0)))
-       (progn (print-err (cat "[FAIL] uikit header redeclaration:\n" (at r99 2) (at r11 2) (at rxx 2))) -1))
-      (t (progn (print (cat "[OK] test_ios_leaf_s uikit --emit-header == am_ios_leaf_s.h (60 prototypes, C99/C11"
-                            (if (null cxx) ")" "/C++20)")))
-                0)))))
+       (progn (print-err (cat "[FAIL] leaf header redeclaration:\n" (at r99 2) (at r11 2) (at rxx 2))) -1))
+      (t (progn (print (cat "[OK] test_ios_leaf_s --emit-header == am_ios_leaf_s.h (24 reconciler + 61 UIKit, "
+                            (if (null cxx) "C99/C11)" "C99/C11/C++20)")))
+                (if (null cxx) (progn (print "[SKIP] C++20 header: clang++ not found") 1) 0))))))
 
 ;; Assemble the am_uikit_s_* parity driver for a prelude (hosted or freestanding).
 (def- uikit-drv-src ((prelude str)) -> str
@@ -1734,32 +1752,39 @@
 ;; Rewrite `old` (exactly once in src) to `new`, rebuild the host leaf and relink the prebuilt parity driver object:
 ;; returns 0 when mutant-killed-p accepts the raw sys-exec result for the spec's check id, -1 when it survives or
 ;; misbuilds. The child runs via raw sys-exec (never sh/exec-cmd) so signal deaths stay negative.
-(def- uikit-mutant-one ((alien str) (cc str) (wd str) (src str) (drv-o str) (sp (vec str)) (i i64)) -> i64
+(def- leaf-mutant-one ((alien str) (cc str) (wd str) (src str) (drv-o str) (sp (vec str)) (ui bool) (i i64)) -> i64
   (!io !fs !exec)
   (let* ((old (at sp 2))
          (id (or (s/parse-pos-int (at sp 1)) -1))
          (a (s/index-of src old))
-         (m-aln (sh/path-join wd (cat "uikit_mut_" (str i) ".aln")))
-         (m-o (sh/path-join wd (cat "uikit_mut_" (str i) ".o")))
-         (m-x (sh/path-join wd (cat "uikit_mut_" (str i))))
+         (family (if ui "uikit" "reconciler"))
+         (m-x (sh/path-join wd (cat family "_mut_" (str i))))
+         (m-aln (cat m-x ".aln"))
+         (m-o (cat m-x ".o"))
          (ok-src (and (fx> id 0) (fx>= a 0) (fx= a (s/last-index-of src old))))
          (_w (if ok-src (write-file m-aln (s/replace-all src old (at sp 3))) nil))
          (rb (if ok-src
-               (sh/exec-cmd (list alien "--alien-s" "--hidden" "--allow-fp-simd" "--target" (host-target) "-O2"
-                                  "--verify-ir" "--file" m-aln "--out-obj" m-o) "")
+               (sh/exec-cmd (append (list alien "--alien-s" "--hidden" "--target" (host-target) "-O2" "--verify-ir")
+                                    (append (if ui (list "--allow-fp-simd") nil)
+                                            (list "--file" m-aln "--out-obj" m-o))) "")
                (list 1 "" "mutation site not unique or bad check id")))
          (rl (if (fx= (at rb 0) 0) (sh/exec-cmd (list cc drv-o m-o "-lm" "-o" m-x) "") (list 1 "" "")))
          (rr (if (fx= (at rl 0) 0)
                (ufxb/mutant-run-raw (list m-x))
                (list 0 "[PASS] uikit_leaf_s parity" "")))
-         (want (cat "UIKIT PARITY FAIL " (str id))))
-    (if (ufxb/mutant-killed-p (at rr 0) (at rr 1) (at rr 2) id)
-      (progn (print (cat "[OK] test_ios_leaf_s uikit mutant killed: " (at sp 0) " (" want ", exit " (str (at rr 0))
-                         ")"))
+         (want (cat (if ui "UIKIT PARITY FAIL " "IOS LEAF FAIL ") (str id)))
+         (err (s/trim (at rr 2)))
+         (prefix (cat want " line "))
+         (killed (if ui (ufxb/mutant-killed-p (at rr 0) (at rr 1) (at rr 2) id)
+                   (and (fx= (at rr 0) id) (equal (at rr 1) "") (s/starts-with err prefix)
+                        (fx> (or (s/parse-pos-int (sub err (len prefix) (len err))) -1) 0)))))
+    (if killed
+      (progn (print (cat "[OK] test_ios_leaf_s " family " mutant killed: " (at sp 0) " (" want
+                         ", exit " (str (at rr 0)) ")"))
              0)
-      (progn (print-err (cat "[FAIL] uikit mutant survived, failed to build or missed " want " / exit "
+      (progn (print-err (cat "[FAIL] " family " mutant survived, failed to build or missed " want " / exit "
                              (str (fxand id 255)) ": " (at sp 0) " (exit " (str (at rr 0)) ", stdout "
-                             (at rr 1) ")\n" (at rb 2) (at rl 2)))
+                             (at rr 1) ", stderr " err ")\n" (at rb 2) (at rl 2)))
              -1))))
 
 ;; Mutation gate over uikit-mutant-specs against the sampled hosted parity driver (compiled once to an object).
@@ -1775,12 +1800,12 @@
       ((not (fx= (at rc 0) 0))
        (progn (print-err (cat "[FAIL] uikit mutant driver build:\n" (at rc 2))) -1))
       ((fx< (uikit-mutant-baseline cc wd drv-o) 0) -1)
-      ((not (fx= (uikit-mutant-loop alien cc wd src drv-o
+      ((not (fx= (leaf-mutant-loop alien cc wd src drv-o
                                   (append (ufxb/uikit-mutant-specs)
                                           (append (ufxb/uikit-w13j-mutants)
                                                     (append (ufxb/uikit-w13n-mutants)
                                                             (append (ufxc/uikit-w13t-mutants)
-                                                                    (ufxc/uikit-write-mutants))))) 0 0) 0)) -1)
+                                                                    (ufxc/uikit-write-mutants))))) t 0 0) 0)) -1)
       ((fx= (uikit-host-mutant-loop cc wd inc (read-file (sh/path-join wd "uikit_drv_lite.c"))
                                     (append (ufxb/uikit-host-mutant-specs)
                                             (append (ufxb/uikit-w13j-host-mutants)
@@ -1843,12 +1868,12 @@
              -1))))
 
 ;; Run every mutant spec from index `i`; returns the number of surviving (or unbuildable) mutants.
-(def- uikit-mutant-loop ((alien str) (cc str) (wd str) (src str) (drv-o str) (xs (list (vec str))) (i i64)
-                         (bad i64)) -> i64 (!io !fs !exec)
+(def- leaf-mutant-loop ((alien str) (cc str) (wd str) (src str) (drv-o str) (xs (list (vec str))) (ui bool)
+                        (i i64) (bad i64)) -> i64 (!io !fs !exec)
   (if (null xs)
     bad
-    (uikit-mutant-loop alien cc wd src drv-o (cdr xs) (fx+ i 1)
-                       (fx+ bad (if (fx< (uikit-mutant-one alien cc wd src drv-o (car xs) i) 0) 1 0)))))
+    (leaf-mutant-loop alien cc wd src drv-o (cdr xs) ui (fx+ i 1)
+                      (fx+ bad (if (fx< (leaf-mutant-one alien cc wd src drv-o (car xs) ui i) 0) 1 0)))))
 
 ;; Freestanding AArch64 parity driver (clang + ld.lld, no libc) against the aarch64-linux leaf under qemu-aarch64.
 (def- uikit-a64-parity ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
@@ -2109,69 +2134,56 @@
 (def- run-uikit-checks ((root str) (alien str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((src (sh/path-join root "ext/touch/ios/am_uikit_leaf_s.aln"))
          (s0 (let ((a (amc-header-scan root))) (if (fx< a 0) -1 (sf-header-scan root))))
-         (ios (list "--minos" "15.0"))
-         (specs (list (vec "x86-64-linux" nil 0 62)
-                      (vec "aarch64-linux" nil 0 183)
-                      (vec "aarch64-linux-android" (list "--android-api" "24") 0 183)
-                      (vec "aarch64-none" nil 0 183)
-                      (vec "aarch64-apple-darwin" nil 1 16777228)
-                      (vec "aarch64-apple-ios" ios 1 16777228)
-                      (vec "aarch64-apple-ios-sim" ios 1 16777228)))
+         (specs (ios-targets))
          (names (leaf-set (expected-uikit-names) (map)))
-         (s1 (if (or (fx< s0 0) (not (fx= (len names) 60))) -1 (uikit-target-loop alien src wd specs names)))
-         (d1 (if (fx< s1 0)
-               -1
-               (audit-a64-disasm (sh/path-join wd "am_uikit_leaf_s_aarch64-linux.o") "am_uikit_leaf_s")))
-         (d2 (if (fx< d1 0)
-               -1
-               (audit-a64-disasm (sh/path-join wd "am_uikit_leaf_s_aarch64-linux-android.o") "uikit android")))
+         (s1 (if (or (fx< s0 0) (not (fx= (len names) 61))) -1 (leaf-targets alien src wd specs names t)))
+         (d2 (if (fx< s1 0) -1 (audit-targets wd "am_uikit_leaf_s_" specs 0)))
          (cc (or (find-tool "clang") (find-tool "gcc")))
          (s2 (cond ((fx< d2 0) -1)
                    ((null cc) (progn (print "[SKIP] test_ios_leaf_s uikit C checks: no C compiler") 1))
                    ((equal (host-target) "")
                     (progn (print "[SKIP] test_ios_leaf_s uikit C checks: unsupported host") 1))
-                   (t (let ((h (uikit-header-parity root wd cc)))
-                        (if (fx< h 0) -1 (uikit-hosted-parity root wd cc))))))
+                   (t (let* ((h (leaf-header-parity root wd cc))
+                             (r (if (fx< h 0) -1 (uikit-hosted-parity root wd cc))))
+                        (if (fx< r 0) -1 (fx+ r h))))))
          (s2m (cond ((fx< s2 0) -1)
                     ((or (null cc) (equal (host-target) ""))
                      (progn (print "[SKIP] test_ios_leaf_s uikit mutation gate: no C compiler / unsupported host") 1))
                     (t (uikit-mutant-check root alien wd cc))))
-         (s3 (if (fx< s2m 0) -1 (uikit-a64-parity root wd)))
+         (s2s (if (fx< s2m 0) -1
+                (sheet/sheet-dismiss-check root wd (sh/path-join wd (cat "am_uikit_leaf_s_" (host-target) ".o")))))
+         (s3 (if (fx< s2s 0) -1 (uikit-a64-parity root wd)))
          (s4 (if (fx< s3 0) -1 (uikit-objc-check root))))
-    (if (or (fx< s1 0) (fx< d1 0) (fx< d2 0) (fx< s2 0) (fx< s2m 0) (fx< s3 0) (fx< s4 0))
+    (if (or (fx< s1 0) (fx< d2 0) (fx< s2 0) (fx< s2m 0) (fx< s2s 0) (fx< s3 0) (fx< s4 0))
       -1
-      (fx+ d1 (fx+ d2 (fx+ s2 (fx+ s2m (fx+ s3 s4))))))))
+      (fx+ d2 (fx+ s2 (fx+ s2m (fx+ s2s (fx+ s3 s4))))))))
 
-;; Entry point: 5-target am_ios_leaf_s audit + OOM/mock/ASan/Valgrind suite, then the Wave 10I 7-target
+;; Entry point: 7-target am_ios_leaf_s audit + OOM/mock/ASan/Valgrind suite, then the Wave 10I 7-target
 ;; am_uikit_leaf_s audit with header parity and hosted + qemu-aarch64 differential parity.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (find-root-up (sh/cwd)))
          (alien (sh/path-join root "build/alien"))
          (src (sh/path-join root "lib/touch/am_ios_leaf_s.aln"))
-         (specs (list (vec "x86-64-linux" nil 0 62)
-                      (vec "aarch64-linux" nil 0 183)
-                      (vec "aarch64-apple-darwin" nil 1 16777228)
-                      (vec "aarch64-apple-ios" (list "--minos" "15.0") 1 16777228)
-                      (vec "aarch64-apple-ios-sim" (list "--minos" "15.0") 1 16777228))))
+         (specs (ios-targets)))
     (sh/with-temp-dir "am-ios-leaf-s"
       (lambda ((tmp str)) -> i64
         (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
-               (hdr (sh/path-join wd "am_ios_leaf_s_emit.h"))
+               (hdr (sh/path-join wd "am_ios_leaf_s_x86-64-linux.h"))
                (names (leaf-set (expected-leaf-names) (map)))
-               (s1 (if (fx= (len names) 23) (run-target-specs alien src wd hdr specs t names) -1))
+               (s1 (if (fx= (len names) 24) (leaf-targets alien src wd specs names nil) -1))
                (s1b (if (fx>= s1 0) (check-elf-hi-bit-reject wd names) -1))
                (s2 (if (fx>= s1b 0)
-                     (audit-a64-disasm (sh/path-join wd "am_ios_leaf_s_aarch64-linux.o") "am_ios_leaf_s")
+                     (audit-targets wd "am_ios_leaf_s_" specs 0)
                      -1))
                (s3 (if (fx>= s2 0) (run-host-checks root wd hdr) -1))
                (s4 (if (fx>= s3 0) (run-uikit-checks root alien wd) -1)))
           (cond
             ((or (fx< s1 0) (fx< s1b 0) (fx< s2 0) (fx< s3 0) (fx< s4 0)) 1)
             ((fx= (fx+ s1 (fx+ s1b (fx+ s2 (fx+ s3 s4)))) 0)
-             (progn (print (cat "[PASS] test_ios_leaf_s (5 ELF64+Mach-O64 targets, 0 UND, 23 hidden, 0 x18/x28,"
+             (progn (print (cat "[PASS] test_ios_leaf_s (7 ELF64+Mach-O64 targets, 0 UND, 24 hidden, 0 x18/x28,"
                                 " 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM + mock parity + AArch64 C11;"
-                                " am_uikit_leaf_s 7 targets, 60 hidden, AMC + SF header scans,"
+                                " am_uikit_leaf_s 7 targets, 61 hidden, AMC + SF header scans,"
                                 " header + hosted + qemu parity)"))
                     (print "TOUCH_IOS_LEAF_S_OK") 0))
-            (t (progn (print "[PASS-WITH-SKIPS] test_ios_leaf_s (12 target builds verified; see [SKIP] lines above)")
+            (t (progn (print "[PASS-WITH-SKIPS] test_ios_leaf_s (14 target builds verified; see [SKIP] lines above)")
                       (print "TOUCH_IOS_LEAF_S_OK") 0))))))))

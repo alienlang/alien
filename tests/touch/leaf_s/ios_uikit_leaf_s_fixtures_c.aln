@@ -9,7 +9,80 @@
   (import str :as s)
   (export uikit-drv-ref-27 uikit-drv-ref-28 uikit-drv-chk-21 uikit-w13t-pinned uikit-w13t-mutants
           uikit-w13t-host-mutants uikit-write-checks uikit-write-mutants uikit-write-host-mutants uikit-write-pins
-          uikit-control-checks)
+          uikit-control-checks presentation-unit presentation-mutants)
+
+  ;; The reconciler must borrow exactly the title span, leave unused slots alone and publish only scalar root ids.
+  (def presentation-unit () -> str
+    (cat
+      "static int test_present(void) {\n"
+      "  uint8_t buf[1 + 8 * 11 + 65535] = {0};\n"
+      "  uint32_t roots[9] = {0}, node[80] = {0};\n"
+      "  AmIosPresentation e[9];\n"
+      "  uint32_t *out = (uint32_t *)(void *)e;\n"
+      "  memset(e, 0, sizeof(e));\n"
+      "  CHK(am_ios_s_present(NULL, 1, roots, out) == -1 && am_ios_s_present(buf, 0, roots, out) == -1, 101);\n"
+      "  CHK(am_ios_s_present(buf, 1, NULL, out) == -1 && am_ios_s_present(buf, 1, roots, NULL) == -1, 101);\n"
+      "  CHK(am_ios_s_present(buf, 1, roots, out) == 0 && am_ios_s_present(buf, 2, roots, out) == -1, 101);\n"
+      "  buf[0] = 9;\n"
+      "  CHK(am_ios_s_present(buf, 1, roots, out) == -1, 101);\n"
+      "  size_t p = 1;\n"
+      "  for (unsigned i = 0; i < 8; ++i) {\n"
+      "    uint32_t screen = i ? UINT32_MAX - i : 0, root = 0x80402010U + i;\n"
+      "    uint16_t n = i == 1 ? UINT16_MAX : 0;\n"
+      "    buf[0] = (uint8_t)(i + 1);\n"
+      "    memcpy(buf + p, &screen, 4);\n"
+      "    memcpy(buf + p + 4, &root, 4);\n"
+      "    buf[p + 8] = (uint8_t)(1 + i % 3);\n"
+      "    memcpy(buf + p + 9, &n, 2);\n"
+      "    size_t end = p + 11 + n;\n"
+      "    roots[i + 1] = 42;\n"
+      "    e[i + 1].screen_id = 71;\n"
+      "    CHK(am_ios_s_present(buf, end, roots, out) == i + 1, 102);\n"
+      "    CHK(roots[i] == root && e[i].screen_id == screen && e[i].root_node_id == root, 103);\n"
+      "    CHK(e[i].pres_kind == 1 + i % 3 && e[i].title_len == n, 104);\n"
+      "    CHK(e[i].title_utf8 == (n ? buf + p + 11 : NULL), 105);\n"
+      "    CHK(roots[i + 1] == 42 && e[i + 1].screen_id == 71, 106);\n"
+      "    CHK(am_ios_s_check_present(roots, i + 1, root, 2) == 1, 107);\n"
+      "    CHK(am_ios_s_check_present(roots, i, root, 2) == 0, 107);\n"
+      "    CHK(am_ios_s_present(buf, end - 1, roots, out) == -1, 108);\n"
+      "    p = end;\n"
+      "  }\n"
+      "  buf[0] = 2;\n"
+      "  buf[9] = 4;\n"
+      "  CHK(am_ios_s_present(buf, 23 + 65535, roots, out) == -1, 109);\n"
+      "  buf[9] = 0;\n"
+      "  CHK(am_ios_s_present(buf, 23 + 65535, roots, out) == -1, 113);\n"
+      "  buf[9] = 1;\n"
+      "  memset(buf + 12, 0, 4);\n"
+      "  CHK(am_ios_s_present(buf, 23 + 65535, roots, out) == -1, 110);\n"
+      "  buf[12] = 1;\n"
+      "  memcpy(buf + 16, buf + 5, 4);\n"
+      "  CHK(am_ios_s_present(buf, 23 + 65535, roots, out) == -1, 110);\n"
+      "  memset(buf + 16, 0, 4);\n"
+      "  CHK(am_ios_s_present(buf, 23 + 65535, roots, out) == -1, 110);\n"
+      "  for (unsigned old = 0; old <= 4; ++old) for (unsigned role = 0; role <= 4; ++role) {\n"
+      "    for (unsigned parent = 0; parent < 2; ++parent) {\n"
+      "      node[1] = parent;\n"
+      "      node[4] = 0xffac0006U | (old << 8);\n"
+      "      int ok = !parent && (role == 1 || role == 3) && (old == 4 || old == role);\n"
+      "      CHK(am_ios_s_node_op(node, NULL, role, 7) == (ok ? 0 : -1), 111);\n"
+      "      CHK(node[4] == (0xffac0006U | ((ok ? role : old) << 8)), 112);\n"
+      "    }\n"
+      "  }\n"
+      "  return 0;\n}\n"))
+
+  ;; Each change must reach the specified unit check, not just fail to link or crash.
+  (def presentation-mutants () -> (list (vec str))
+    (list (vec "presentation depth eight" "102" "(if (> depth 8) (return -1))" "(if (>= depth 8) (return -1))")
+          (vec "screen byte order" "103" "(shl (at buf (+ p 3)) 24)" "(shl (at buf (+ p 3)) 23)")
+          (vec "presentation kind" "104" "(ptr-put-u32! entries (+ base 2) kind)" "(ptr-put-u32! entries (+ base 2) 0)")
+          (vec "empty title" "105" "(if (= size 0) 0 (+ (ptr-addr buf) title))" "(+ (ptr-addr buf) title)")
+          (vec "title span" "105" "(+ (ptr-addr buf) title)" "(+ (ptr-addr buf) p)")
+          (vec "zero kind" "113" "(if (or (< kind 1) (> kind 3)" "(if (or (< kind 0) (> kind 3)")
+          (vec "invalid kind" "109" "(> kind 3) (> size" "(> kind 4) (> size")
+          (vec "duplicate roots" "110" "(call-leaf am_ios_s_check_present entries depth 0 1)" "0")
+          (vec "root role transition" "111" "(and (!= role 4) (!= role a))" "(!= role 4)")
+          (vec "preserve subtree height" "112" "(bit-and word 4294902015)" "(bit-and word 255)")))
 
   ;; Compile the actual shared property and animation transform adapter against an argument recorder.
   (def- transform-adapter () -> str
@@ -27,6 +100,16 @@
       "  return (CGAffineTransform){x, y, r, s};\n}\n"
       (transform-adapter)
       "static int t_controls(void) {\n"
+      "  uint32_t ids[9] = {0, 1, 2, 3, 4, 5, 6, UINT32_MAX, 8};\n"
+      "  CHK(am_uikit_s_dismiss(NULL, 1, 1) == -1 && am_uikit_s_dismiss(ids, 9, 1) == -1, 354);\n"
+      "  CHK(am_uikit_s_dismiss(ids, 8, 0) == -1 && am_uikit_s_dismiss(ids, 8, -1) == -1, 354);\n"
+      "  CHK(am_uikit_s_dismiss(ids, 8, ((int64_t)UINT32_MAX << 4) | 8) == 7, 357);\n"
+      "  for (int count = 0; count <= 8; ++count) for (int i = 0; i <= 8; ++i) {\n"
+      "    int64_t tag = ((int64_t)ids[i] << 4) | (i + 1U);\n"
+      "    CHK(am_uikit_s_dismiss(ids, count, tag) == (i < count ? i : -1), 355);\n"
+      "    CHK(am_uikit_s_dismiss(ids, count, tag ^ 16) == -1, 356);\n"
+      "    CHK(am_uikit_s_dismiss(ids, count, tag | (1LL << 36)) == -1, 356);\n"
+      "  }\n"
       "  AMUIKitNode node = {._ps = {[23] = 512, [24] = (uint32_t)-17, [25] = 33, [26] = (uint32_t)-75}};\n"
       "  CGAffineTransform t = nodeTransform(&node);\n"
       "  CHK(t.x == -17 && t.y == 33 && t.r == -75 && t.s == 512, 342);\n"
@@ -131,6 +214,10 @@
          (s/contains m "else if (op == AM_PROP_SCALE_Q8)\n    applyTransform(vc, n);")
          (s/contains m "parent.nonzeroChildZCount += (NSUInteger)arg - 1U;")
          (s/contains m "[vc.modalViews containsObject:v.superview]) v.superview.tag = arg;")
+         (s/contains p "NSInteger tag = ((int64_t)e->screen_id << 4) | (i + 1U);")
+         (s/contains p "button.tag = tag;")
+         (s/contains p "    bindSheetDismissal(sp, vc, ep, i);\n") ;; executed by ios_uikit_leaf_s_sheet.aln
+         (not (s/contains m "presentationControllerDidAttemptToDismiss"))
          (s/contains m "v.accessibilityElementsHidden = b;\n    if (b) v.isAccessibilityElement = NO;")
          (s/contains p (cat "if (r != 2 || !presentNativeSheet(vc, n, i, ep))\n"
                             "      pushOverlay(vc, n, &es[i], i, route[i]);"))
@@ -143,7 +230,11 @@
 
   ;; Focus actions, projection payloads and refusal paths. The write log runs before the raw payload checks.
   (def uikit-write-mutants () -> (list (vec str))
-    (list (vec "bind event upper bound" "343" "(< ev 0) (> ev 18)" "(< ev 0) (> ev 19)")
+    (list (vec "dismiss depth cap" "354" "(>= slot count) (> count 8)" "(>= slot count) (> count 9)")
+          (vec "dismiss stale slot" "355" "(>= slot count) (> count 8)" "(> slot count) (> count 8)")
+          (vec "dismiss reused slot" "356" "(= (ptr-load-u32 ids slot) (shr tag 4))" "(= slot slot)")
+          (vec "dismiss screen high bit" "357" "(shr tag 4)" "(bit-and (shr tag 4) 2147483647)")
+          (vec "bind event upper bound" "343" "(< ev 0) (> ev 18)" "(< ev 0) (> ev 19)")
           (vec "bind scroll provenance" "344" "((= ev 6) (return 1))" "((= ev 6) (return 0))")
           (vec "unbind button" "345" "(if (= hd 0) 2 3)" "(if (= hd 0) 3 2)")
           (vec "bind disabled field" "346" "(!= (ptr-load-u32 ps 11) 0)" "(= (ptr-load-u32 ps 11) 0)")

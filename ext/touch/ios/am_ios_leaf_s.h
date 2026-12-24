@@ -36,16 +36,17 @@ int64_t am_ios_s_pass1_prop(uint32_t *node, const uint8_t *sbuf_base, int64_t sb
                             int64_t i32_val);
 int64_t am_ios_s_pass1_scroll(uint32_t *node, const uint32_t *op_w, int64_t *nb, int64_t flags);
 int64_t am_ios_s_check_present(const uint32_t *pres, int64_t cnt, int64_t arg, int64_t mode);
-int64_t am_ios_s_validate_misc(const uint8_t *buf_base, int64_t buf_len, int64_t a, int64_t b, int64_t c, int64_t mode);
+/* Disjoint roots[8] and AmIosPresentation entries[8]; title spans borrow buf through the presentation callback. */
+int64_t am_ios_s_present(const uint8_t *buf, int64_t n, uint32_t *roots, uint32_t *entries);
+int64_t am_ios_s_validate_misc(const uint8_t *buf, int64_t blen, int64_t a, int64_t b, int64_t c, int64_t mode);
 int64_t am_ios_s_ammq_op(uint8_t *r_base, int64_t r_len, const uint8_t *q_base, int64_t q_len,
                          int64_t qp, int64_t *meta);
-int64_t am_ios_s_utf8_ok(const uint8_t *s_base, int64_t s_len, int64_t no_nul);
-int64_t am_ios_s_valid_uri(const uint8_t *buf_base, int64_t buf_len, int64_t mode);
-int64_t am_ios_s_dl_op(uint8_t *fifo_base, int64_t fifo_len, const uint8_t *route_base, int64_t route_len,
-                       int64_t *meta, int64_t mode);
-int64_t am_ios_s_amev_write(uint8_t *dst_base, int64_t dst_len, const uint8_t *str_base, int64_t str_len,
+int64_t am_ios_s_utf8_ok(const uint8_t *s, int64_t n, int64_t no_nul);
+int64_t am_ios_s_valid_uri(const uint8_t *buf, int64_t n, int64_t mode);
+int64_t am_ios_s_dl_op(uint8_t *fifo, int64_t fifo_len, const uint8_t *route, int64_t rl, int64_t *meta, int64_t mode);
+int64_t am_ios_s_amev_write(uint8_t *dst, int64_t dst_len, const uint8_t *str_b, int64_t str_len,
                             const int64_t *hdr, const int64_t *rec);
-int64_t am_ios_s_event_op(const uint32_t *nodes, const uint32_t *ids, uint32_t *aux, const uint8_t *str_base,
+int64_t am_ios_s_event_op(const uint32_t *nodes, const uint32_t *ids, uint32_t *aux, const uint8_t *str_b,
                           int64_t str_len, int64_t *meta);
 int64_t am_uikit_s_q4(double x);
 int64_t am_uikit_s_weight_idx(int64_t w);
@@ -62,6 +63,7 @@ int64_t am_uikit_s_nav_plan(const uint32_t *es, int64_t depth, const uint32_t *o
  * overlap es; old_ids holds min(old_n, 8) readable words. */
 int64_t am_uikit_s_pres_plan(const uint32_t *es, int64_t depth, const uint32_t *old_ids,
                              int64_t old_n, int64_t flags, uint8_t *route);
+int64_t am_uikit_s_dismiss(const uint32_t *ids, int64_t count, int64_t tag);
 int64_t am_uikit_s_chrome_bits(const uint8_t *r_base, int64_t r_len);
 /* am_uikit_s_amef_next: cur must point to 7 writable int64_t words, zeroed before the first call. */
 int64_t am_uikit_s_amef_next(const uint8_t *b_base, int64_t b_len, int64_t *cur);

@@ -1,0 +1,389 @@
+;;; Executable native sheet / overlay dismissal regression for tests/touch/leaf_s/test_ios_leaf_s.aln. Linux has no
+;;; Apple SDK or Objective-C runtime, so clang compiles the gnustep-1.9 ARC ABI with legacy dispatch against the small
+;;; runtime below (class registration, ivar layout, message lookup, retain / release, weak slots and associations),
+;;; and the host code under test is cut verbatim from the shipped sources: AMUIKitSheetDelegate and
+;;; bindSheetDismissal, the host's dismissPresentation:, am_ios_host_send_dismiss_modal and TouchKit's overriding
+;;; presentationControllerDidAttemptToDismiss: (which never calls super). The real am_uikit_s_dismiss leaf is linked.
+;;; Every mutant must end with its exact check id as exit status.
+
+(module ios_uikit_leaf_s_sheet
+  (import sh :as sh)
+  (import str :as s)
+  (import san_probe :as sp)
+  (import ios_uikit_leaf_s_fixtures_b :as ufxb)
+  (export sheet-dismiss-check)
+
+  ;; gnustep-1.9 module / class layout and message lookup.
+  (def- rt-classes () -> str
+    (cat
+      "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"
+      "typedef struct { const char *name, *types; void *imp; } Meth;\n"
+      "typedef struct Mlist { struct Mlist *next; int count; Meth m[]; } Mlist;\n"
+      "typedef struct { const char *name, *type; int offset; } Ivar;\n"
+      "typedef struct { int count; Ivar v[]; } Ivlist;\n"
+      "typedef struct Cls { struct Cls *isa; void *super_; const char *name; long version, info, size;\n"
+      "  Ivlist *ivars; Mlist *methods; void *dtable, *sub, *sibling, *protocols, *gc; long abi;\n"
+      "  int **offsets; void *props; long strong, weak; } Cls;\n"
+      "typedef struct { long nsel; void *sels; unsigned short ncls, ncat; void *defs[]; } Symtab;\n"
+      "typedef struct { long version, size; const char *name; Symtab *symtab; } Module;\n"
+      "typedef struct { void *owner, *cached; const char *types; int version; void *imp; } Slot;\n"
+      "typedef struct { const char *name, *types; } Sel;\n"
+      "static Cls *classes[64];\nstatic int nclasses, resolved[64];\n"
+      "void __objc_exec_class(Module *m) {\n"
+      "  for (int i = 0; i < m->symtab->ncls; ++i) classes[nclasses++] = (Cls *)m->symtab->defs[i];\n}\n"
+      "static int class_index(const char *name) {\n"
+      "  for (int i = 0; i < nclasses; ++i) if (!strcmp(classes[i]->name, name)) return i;\n"
+      "  abort();\n}\n"
+      "static Cls *resolve(int i) {\n"
+      "  Cls *c = classes[i];\n"
+      "  if (resolved[i]) return c;\n"
+      "  resolved[i] = 1;\n"
+      "  Cls *sup = c->super_ ? resolve(class_index((const char *)c->super_)) : NULL;\n"
+      "  long base = sup ? sup->size : 0, own = c->size < 0 ? -c->size : 0;\n"
+      "  for (int k = 0; c->ivars && k < c->ivars->count; ++k) {\n"
+      "    c->ivars->v[k].offset += (int)base;\n"
+      "    *c->offsets[k] = c->ivars->v[k].offset;\n  }\n"
+      "  c->size = base + own;\n"
+      "  c->super_ = sup;\n"
+      "  c->isa->super_ = sup ? (void *)sup->isa : (void *)c;\n"
+      "  return c;\n}\n"
+      "void *objc_lookup_class(const char *name) { return resolve(class_index(name)); }\n"
+      "static void *find_imp(Cls *c, const char *name) {\n"
+      "  for (; c; c = (Cls *)c->super_)\n"
+      "    for (Mlist *l = c->methods; l; l = l->next)\n"
+      "      for (int i = 0; i < l->count; ++i) if (!strcmp(l->m[i].name, name)) return l->m[i].imp;\n"
+      "  return NULL;\n}\n"
+      "static void *nil_imp(void) { return NULL; }\n"
+      "Slot *objc_msg_lookup_sender(void **receiver, Sel *sel, void *sender) {\n"
+      "  static Slot slots[16];\n  static unsigned n;\n"
+      "  Slot *s = &slots[n++ & 15U];\n"
+      "  (void)sender;\n"
+      "  s->imp = (void *)nil_imp;\n"
+      "  if (*receiver) {\n"
+      "    s->imp = find_imp(*(Cls **)*receiver, sel->name);\n"
+      "    if (!s->imp) abort();\n  }\n"
+      "  return s;\n}\n"))
+
+  ;; ARC entry points over an explicit live-object table, so leaks and retain cycles are observable.
+  (def- rt-arc () -> str
+    (cat
+      "typedef struct { void *obj; long rc; void *assoc; } Obj;\n"
+      "static Obj live[64];\nstatic void **weaks[64];\n"
+      "static Obj *entry(void *o) {\n"
+      "  for (int i = 0; o && i < 64; ++i) if (live[i].obj == o) return &live[i];\n"
+      "  return NULL;\n}\n"
+      "int amrt_live(void) {\n  int n = 0;\n  for (int i = 0; i < 64; ++i) n += live[i].obj != NULL;\n"
+      "  return n;\n}\n"
+      "void *amrt_alloc(void *cls) {\n"
+      "  Cls *c = (Cls *)cls;\n"
+      "  for (int i = 0; i < 64; ++i) if (!live[i].obj) {\n"
+      "    void *o = calloc(1, (size_t)c->size + 8);\n"
+      "    *(Cls **)o = c;\n"
+      "    live[i] = (Obj){o, 1, NULL};\n"
+      "    return o;\n  }\n"
+      "  abort();\n}\n"
+      "void *objc_retain(void *o) { Obj *e = entry(o); if (e) ++e->rc; return o; }\n"
+      "void objc_release(void *o) {\n"
+      "  Obj *e = entry(o);\n"
+      "  if (!e || --e->rc) return;\n"
+      "  for (int i = 0; i < 64; ++i) if (weaks[i] && *weaks[i] == o) *weaks[i] = NULL;\n"
+      "  for (Cls *c = *(Cls **)o; c; c = (Cls *)c->super_)\n"
+      "    for (Mlist *l = c->methods; l; l = l->next)\n"
+      "      for (int i = 0; i < l->count; ++i)\n"
+      "        if (!strcmp(l->m[i].name, \".cxx_destruct\")) ((void (*)(void *, void *))l->m[i].imp)(o, NULL);\n"
+      "  void *assoc = e->assoc;\n"
+      "  *e = (Obj){0};\n"
+      "  free(o);\n"
+      "  objc_release(assoc);\n}\n"
+      "void *objc_storeWeak(void **slot, void *o) {\n"
+      "  int at = -1;\n"
+      "  for (int i = 0; i < 64; ++i) if (weaks[i] == slot) at = i;\n"
+      "  for (int i = 0; at < 0 && i < 64; ++i) if (!weaks[i]) at = i;\n"
+      "  if (at < 0) abort();\n"
+      "  weaks[at] = o ? slot : NULL;\n"
+      "  return *slot = o;\n}\n"
+      "void *objc_initWeak(void **slot, void *o) { *slot = NULL; return objc_storeWeak(slot, o); }\n"
+      "void objc_destroyWeak(void **slot) { (void)objc_storeWeak(slot, NULL); }\n"
+      "void *objc_loadWeakRetained(void **slot) { return objc_retain(*slot); }\n"
+      "void objc_storeStrong(void **slot, void *o) {\n"
+      "  void *old = *slot;\n  *slot = objc_retain(o);\n  objc_release(old);\n}\n"
+      "void *objc_retainAutoreleasedReturnValue(void *o) { return objc_retain(o); }\n"
+      "static void *pool[256];\nstatic long pooled;\n"
+      "void *objc_autoreleasePoolPush(void) { return (void *)pooled; }\n"
+      "void objc_autoreleasePoolPop(void *mark) { while (pooled > (long)mark) objc_release(pool[--pooled]); }\n"
+      "void *objc_autoreleaseReturnValue(void *o) {\n"
+      "  if (pooled == 256) abort();\n  return pool[pooled++] = o;\n}\n"
+      "void *objc_retainAutoreleaseReturnValue(void *o) { return objc_autoreleaseReturnValue(objc_retain(o)); }\n"
+      "void objc_setAssociatedObject(void *o, const void *key, void *value, int policy) {\n"
+      "  Obj *e = entry(o);\n  (void)key; (void)policy;\n"
+      "  if (e) objc_storeStrong(&e->assoc, value);\n}\n"))
+
+  ;; The UIKit / host surface the extracted code touches.
+  (def- mocks () -> str
+    (cat
+      "#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n"
+      "#include \"am_ios_reconciler.h\"\n#include \"am_ios_leaf_s.h\"\n"
+      "typedef __SIZE_TYPE__ NSUInteger;\ntypedef long NSInteger;\ntypedef signed char BOOL;\n"
+      "extern void *amrt_alloc(void *cls);\nextern int amrt_live(void);\n"
+      "extern void objc_setAssociatedObject(id o, const void *key, id value, int policy);\n"
+      "#define OBJC_ASSOCIATION_RETAIN_NONATOMIC 1\n#define assertMain(x) ((void)0)\n#define nil ((id)0)\n"
+      "__attribute__((objc_root_class)) @interface NSObject { @public Class isa; }\n"
+      "+ (id)new;\n+ (Class)class;\n- (BOOL)isKindOfClass:(Class)c;\n@end\n"
+      "@implementation NSObject\n"
+      "+ (id)new { return (__bridge_transfer id)amrt_alloc((__bridge void *)self); }\n"
+      "+ (Class)class { return self; }\n"
+      "- (BOOL)isKindOfClass:(Class)c {\n"
+      "  struct S { void *isa; struct S *sup; } *k = *(struct S **)(__bridge void *)self;\n"
+      "  while (k && k != (__bridge struct S *)c) k = k->sup;\n  return k != NULL;\n}\n@end\n"
+      "@protocol UISheetPresentationControllerDelegate\n@end\n"
+      "@interface UIView : NSObject { @public __unsafe_unretained UIView *superview; NSInteger tag; }\n"
+      "- (UIView *)superview;\n- (id)window;\n- (NSInteger)tag;\n- (BOOL)isDescendantOfView:(UIView *)v;\n@end\n"
+      "@implementation UIView\n- (UIView *)superview { return superview; }\n- (id)window { return nil; }\n"
+      "- (NSInteger)tag { return tag; }\n- (BOOL)isDescendantOfView:(UIView *)v {\n"
+      "  for (UIView *c = self; c; c = c->superview) if (c == v) return 1;\n  return 0;\n}\n@end\n"
+      "@interface UIButton : UIView\n@end\n@implementation UIButton\n@end\n"
+      "@interface Views : NSObject { @public id o[4]; NSUInteger count; }\n"
+      "- (NSUInteger)count;\n- (id)objectAtIndexedSubscript:(NSUInteger)i;\n@end\n"
+      "@implementation Views\n- (NSUInteger)count { return count; }\n"
+      "- (id)objectAtIndexedSubscript:(NSUInteger)i { return o[i]; }\n@end\n"
+      "@interface UIViewController : NSObject\n- (UIView *)view;\n@end\n"
+      "@implementation UIViewController\n- (UIView *)view { return nil; }\n@end\n"
+      "@interface UIPresentationController : NSObject\n@property(nonatomic, weak) id delegate;\n"
+      "- (UIViewController *)presentedViewController;\n@end\n"
+      "@implementation UIPresentationController\n@synthesize delegate = _delegate;\n"
+      "- (UIViewController *)presentedViewController { return nil; }\n@end\n"
+      "@protocol Swipe\n- (void)presentationControllerDidAttemptToDismiss:(UIPresentationController *)pc;\n@end\n"
+      "struct AmIosHost { uint32_t committed_view_epoch; struct { uint32_t present_count; } live; };\n"
+      "static int sends, dispatched, pops;\nstatic int32_t sent_depth, sent_ep;\n"
+      "static int owner_status(const AmIosHost *h) { return h ? AM_OK : AM_ERR_INVALID; }\n"
+      "static int send_event(AmIosHost *h, uint8_t ev, uint32_t id, uint32_t hd, uint32_t ts, int64_t a0,\n"
+      "                      int32_t a1, int32_t a2, int32_t a3, int32_t a4, int32_t ph, const uint8_t *s,\n"
+      "                      uint16_t n) {\n"
+      "  (void)h; (void)id; (void)hd; (void)ts; (void)a0; (void)a2; (void)a4; (void)ph; (void)s; (void)n;\n"
+      "  if (ev == AM_EV_NAV_POP) { ++sends; sent_depth = a1; sent_ep = a3; }\n"
+      "  return AM_OK;\n}\n"
+      "uint32_t am_ios_host_view_epoch(const AmIosHost *h) { return h->committed_view_epoch; }\n"
+      "@interface AMUIKitViewController : NSObject {\n"
+      "@public\n  AmIosHost *_alienHost;\n  Views *_modalViews;\n  uint32_t _presIds[8];\n"
+      "  UIPresentationController *sheet;\n}\n"
+      "- (AmIosHost *)alienHost;\n- (void)dispatchCommittedEffects;\n- (void)dismissPresentation:(UIButton *)s;\n"
+      "@end\n"))
+
+  ;; TouchKit's override needs an origin tag, which a host-owned sheet never has.
+  (def- kit-head () -> str
+    (cat
+      "@interface AMTouchKitOriginTag : NSObject\n@property(nonatomic) uint32_t screenId, resultingDepth, viewEpoch;\n"
+      "@property(nonatomic, weak) UIView *owningView;\n@end\n@implementation AMTouchKitOriginTag\n"
+      "@synthesize screenId = _s, resultingDepth = _d, viewEpoch = _e, owningView = _v;\n@end\n"
+      "static char kAMTouchKitOriginTagKey;\n"
+      "#define objc_getAssociatedObject(v, k) ((void)(v), (void)(k), (AMTouchKitOriginTag *)nil)\n"
+      "#define kAMTouchKitOriginTagKey (&kAMTouchKitOriginTagKey)\n"
+      "@interface Kit : AMUIKitViewController\n"
+      "- (AMTouchKitOriginTag *)tkFindOriginTagForView:(UIView *)view;\n"
+      "- (BOOL)requestSerializedOriginPop:(uint32_t)s resultingDepth:(uint32_t)d originViewEpoch:(uint32_t)e;\n"
+      "@end\n"))
+
+  ;; Exit status is the failed check id.
+  (def- driver () -> str
+    (cat
+      "#define CHK(c, id) do { if (!(c)) { printf(\"SHEET FAIL %d line %d\\n\", id, __LINE__); return id; } } "
+      "while (0)\n"
+      "static void swipe(UIPresentationController *sp) {\n"
+      "  [(id<Swipe>)sp.delegate presentationControllerDidAttemptToDismiss:sp];\n}\n"
+      "static int sheets(void) {\n"
+      "  AmIosHost host = {7, {2}};\n"
+      "  UIPresentationController *sp = [UIPresentationController new];\n"
+      "  @autoreleasepool {\n"
+      "    Kit *kit = [Kit new];\n"
+      "    kit->_alienHost = &host;\n"
+      "    sp.delegate = kit;\n"
+      "    swipe(sp);\n"
+      "    CHK(sends == 0 && pops == 0, 2); /* the override is live and swallows an untagged sheet */\n"
+      "    kit->sheet = sp;\n"
+      "    bindSheetDismissal(sp, kit, 7, 1);\n"
+      "    swipe(sp);\n"
+      "    CHK(sends == 1 && dispatched == 1 && pops == 0, 3);\n"
+      "    CHK(sent_depth == 1 && sent_ep == 7, 4);\n"
+      "    host.committed_view_epoch = 8;\n"
+      "    swipe(sp);\n"
+      "    CHK(sends == 1, 5);\n"
+      "    bindSheetDismissal(sp, kit, 8, 3);\n"
+      "    swipe(sp);\n"
+      "    CHK(sends == 1, 6);\n"
+      "  }\n"
+      "  swipe(sp); /* the host is gone: nil host, no send */\n"
+      "  CHK(sends == 1, 7);\n"
+      "  sp = nil;\n"
+      "  return 0;\n}\n"
+      "static int overlays(void) {\n"
+      "  AmIosHost host = {9, {2}};\n"
+      "  @autoreleasepool {\n"
+      "    AMUIKitViewController *vc = [AMUIKitViewController new];\n"
+      "    Views *views = [Views new];\n"
+      "    UIView *lower = [UIView new], *upper = [UIView new];\n"
+      "    UIButton *button = [UIButton new];\n"
+      "    views->o[0] = lower;\n    views->o[1] = upper;\n    views->count = 2;\n"
+      "    vc->_alienHost = &host;\n    vc->_modalViews = views;\n    vc->_presIds[0] = 11;\n"
+      "    vc->_presIds[1] = 22;\n"
+      "    int before = sends;\n"
+      "    button->tag = (22 << 4) | 2;\n"
+      "    button->superview = upper;\n"
+      "    [vc dismissPresentation:button];\n"
+      "    CHK(sends == before + 1 && sent_depth == 1 && sent_ep == 9, 9);\n"
+      "    button->superview = lower;\n"
+      "    [vc dismissPresentation:button];\n"
+      "    CHK(sends == before + 1, 10);\n"
+      "    button->superview = upper;\n"
+      "    button->tag = (23 << 4) | 2;\n"
+      "    [vc dismissPresentation:button];\n"
+      "    CHK(sends == before + 1, 11);\n"
+      "    views->o[1] = [NSObject new]; /* a native sheet slot holds no overlay view */\n"
+      "    button->tag = (22 << 4) | 2;\n"
+      "    [vc dismissPresentation:button];\n"
+      "    CHK(sends == before + 1, 12);\n"
+      "  }\n"
+      "  return 0;\n}\n"
+      "int main(void) {\n"
+      "  int r;\n"
+      "  @autoreleasepool { r = sheets(); }\n"
+      "  if (r == 0) CHK(amrt_live() == 0, 8); /* no cycle: host, controller and delegate are all released */\n"
+      "  if (r == 0) @autoreleasepool { r = overlays(); }\n"
+      "  if (r == 0) printf(\"[PASS] sheet dismissal dispatch\\n\");\n"
+      "  return r;\n}\n"))
+
+  ;; The line of `text` starting with `head`, or "".
+  (def- line-of ((text str) (head str)) -> str
+    (let* ((a (s/index-of text head))
+           (rest (if (< a 0) "" (sub text a (len text)))))
+      (if (< a 0) "" (cat (sub rest 0 (s/index-of rest "\n")) "\n"))))
+
+  ;; The block of `text` from `head` through the next closing brace in column one, or "".
+  (def- block-of ((text str) (head str)) -> str
+    (let* ((a (s/index-of text head))
+           (rest (if (< a 0) "" (sub text a (len text))))
+           (b (s/index-of rest "\n}\n")))
+      (if (< b 0) "" (sub rest 0 (+ b 3)))))
+
+  (def- every-cut ((xs (list str))) -> bool
+    (or (null xs) (and (not (equal (car xs) "")) (every-cut (cdr xs)))))
+
+  ;; Assemble the translation unit from the shipped sources; "" when any cut is missing.
+  (def- sheet-source ((root str)) -> str (!fs-ro)
+    (let* ((ios (sh/path-join root "ext/touch/ios"))
+           (m (read-file (sh/path-join ios "AMUIKitHost.m")))
+           (p (read-file (sh/path-join ios "AMUIKitHostPresent.h")))
+           (ev (read-file (sh/path-join ios "am_ios_reconciler_events.h")))
+           (kit (read-file (sh/path-join root "ext/touch_kit/ios/AMTouchKitAdapter.h")))
+           (from (s/index-of p "@interface AMUIKitSheetDelegate"))
+           (to (s/index-of p "static void bindSheetDismissal("))
+           (host (list (if (and (>= from 0) (> to from)) (sub p from to) "")
+                       (block-of p "static void bindSheetDismissal(")))
+           (base (list (line-of ev "int am_ios_host_send_dismiss_modal(")
+                       (block-of m "static UIView *asView(id x) {")
+                       (line-of m "static uint32_t viewEpoch(")))
+           (dismiss (block-of m "- (void)dismissPresentation:(UIButton *)sender {"))
+           (over (list (line-of kit "- (AMTouchKitOriginTag *)tkFindOriginTagForView:")
+                       (line-of kit "- (void)presentationControllerDidAttemptToDismiss:"))))
+      (if (or (< (s/index-of p "    bindSheetDismissal(sp, vc, ep, i);\n") 0) (equal dismiss "")
+              (not (every-cut (append host (append base over)))))
+        ""
+        (cat (mocks) (apply cat base)
+             "@implementation AMUIKitViewController\n"
+             "- (AmIosHost *)alienHost { return _alienHost; }\n"
+             "- (void)dispatchCommittedEffects { ++dispatched; }\n"
+             dismiss "@end\n"
+             (apply cat host) (kit-head)
+             "@implementation Kit\n"
+             "- (BOOL)requestSerializedOriginPop:(uint32_t)s resultingDepth:(uint32_t)d "
+             "originViewEpoch:(uint32_t)e {\n  (void)s; (void)d; (void)e;\n  ++pops;\n  return 1;\n}\n"
+             (apply cat over) "@end\n"
+             (driver)))))
+
+  ;; (name exit-status old new): each rewrite of the extracted host code must fail exactly that check.
+  (def- mutants () -> (list (vec str))
+    (list (vec "sheet delegate is the host" "3" "  sp.delegate = d;" "  sp.delegate = (id)vc;")
+          (vec "sheet delegate not retained" "3"
+               "if (sp) objc_setAssociatedObject(sp, &key, d, OBJC_ASSOCIATION_RETAIN_NONATOMIC);" "")
+          (vec "sheet depth dropped" "4" "((uint64_t)ep << 32) | i;" "((uint64_t)ep << 32);")
+          (vec "sheet sends the live epoch" "5" "(uint32_t)(_token >> 32), (uint32_t)_token"
+               "am_ios_host_view_epoch(vc.alienHost), (uint32_t)_token")
+          (vec "stale epoch admitted" "5" "(ep != h->committed_view_epoch || " "(")
+          (vec "depth bound dropped" "6" " || depth > h->live.present_count" "")
+          (vec "sheet delegate holds the host" "8" "__weak AMUIKitViewController *_host;"
+               "AMUIKitViewController *_host;")
+          (vec "overlay ancestry dropped" "10" "if (!overlay || ![sender isDescendantOfView:overlay]) return;"
+               "if (!overlay) return;")
+          (vec "overlay screen id ignored" "11"
+               "am_uikit_s_dismiss(_presIds, (int64_t)_modalViews.count, sender.tag)" "(sender.tag & 15) - 1")))
+
+  ;; Compile `src` against the runtime and the real leaf, then return the raw (status stdout stderr).
+  (def- build-run ((cc (list str)) (wd str) (name str) (src str) (objs (list str))) -> (list any) (!io !fs !exec)
+    (let* ((m (sh/path-join wd (cat name ".m")))
+           (o (sh/path-join wd (cat name ".o")))
+           (x (sh/path-join wd name))
+           (_w (write-file m src))
+           (c (sh/exec-cmd (append cc (list "-x" "objective-c" "-fobjc-runtime=gnustep-1.9" "-fobjc-arc" "-Xclang"
+                                            "-fobjc-dispatch-method=legacy" "-Wno-objc-root-class" "-c" m "-o" o))
+                           ""))
+           (l (if (= (at c 0) 0) (sh/exec-cmd (append cc (append (cons o objs) (list "-lm" "-o" x))) "") c)))
+      (if (= (at l 0) 0) (ufxb/mutant-run-raw (list x)) (list -1 "" (at l 2)))))
+
+  (def- mutant-loop ((cc (list str)) (wd str) (src str) (objs (list str)) (xs (list (vec str))) (i i64) (bad i64))
+    -> i64 (!io !fs !exec)
+    (if (null xs)
+      bad
+      (let* ((sp (car xs))
+             (old (at sp 2))
+             (at-old (s/index-of src old))
+             (unique (and (>= at-old 0) (= at-old (s/last-index-of src old))))
+             (r (if unique
+                  (build-run cc wd (cat "sheet_mut_" (str i)) (s/replace-all src old (at sp 3)) objs)
+                  (list -1 "" "mutation site missing or not unique")))
+             (id (at sp 1))
+             (killed (and (equal (str (at r 0)) id) (s/starts-with (at r 1) (cat "SHEET FAIL " id " line ")))))
+        (if killed
+          (print (cat "[OK] test_ios_leaf_s sheet mutant killed: " (at sp 0) " (SHEET FAIL " id ", exit " id ")"))
+          (print-err (cat "[FAIL] sheet mutant survived or missed " id ": " (at sp 0) " (exit " (str (at r 0))
+                          ", stdout " (at r 1) ")\n" (at r 2))))
+        (mutant-loop cc wd src objs (cdr xs) (+ i 1) (if killed bad (+ bad 1))))))
+
+  (def- clang? ((cc str)) -> bool !exec
+    (let ((r (sh/exec-cmd (list "sh" "-c" "\"$0\" --version" cc) "")))
+      (and (= (at r 0) 0) (>= (s/index-of (at r 1) "clang") 0))))
+
+  ;; Build the runtime twice (sanitized for the baseline, plain for the mutants), then run both.
+  (def- sheet-run ((root str) (wd str) (cc str) (leaf str) (san bool)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((rt (sh/path-join wd "sheet_rt.c"))
+           (rt-o (sh/path-join wd "sheet_rt.o"))
+           (plain-o (sh/path-join wd "sheet_rt_plain.o"))
+           (_w (write-file rt (cat (rt-classes) (rt-arc))))
+           (flags (list "-O1" "-g" (cat "-I" (sh/path-join root "ext/touch/core"))
+                        (cat "-I" (sh/path-join root "ext/touch/ios"))))
+           (san-fl (if san (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all") nil))
+           (full (cons cc (append flags san-fl)))
+           (strict (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-c" rt "-o"))
+           (c (sh/exec-cmd (append full (append strict (list rt-o))) ""))
+           (p (sh/exec-cmd (append (cons cc flags) (append strict (list plain-o))) ""))
+           (src (sheet-source root))
+           (r (cond ((equal src "") (list -1 "" "a shipped dismissal source block is missing"))
+                    ((not (= (at c 0) 0)) (list -1 "" (at c 2)))
+                    ((not (= (at p 0) 0)) (list -1 "" (at p 2)))
+                    (t (build-run full wd "sheet_dismiss" src (list rt-o leaf))))))
+      (cond
+        ((not (and (= (at r 0) 0) (s/contains (at r 1) "[PASS] sheet dismissal dispatch")))
+         (progn (print-err (cat "[FAIL] sheet dismissal dispatch (exit " (str (at r 0)) "):\n" (at r 1) (at r 2)))
+                -1))
+        ((not (= (mutant-loop (cons cc flags) wd src (list plain-o leaf) (mutants) 0 0) 0)) -1)
+        (t (progn (print (cat "[OK] test_ios_leaf_s sheet dismissal dispatch: overriding subclass, captured epoch / "
+                              "depth, ancestry, screen id, no leak" (if san " [ASan+UBSan]" "")))
+                  0)))))
+
+  ;; 0 passed, 1 skipped (needs Linux clang), -1 failed. `leaf` is the host am_uikit_leaf_s object. A clang with a
+  ;; sanitizer runtime (ALIEN_ML_SAN_CC first) also runs the baseline under ASan+UBSan.
+  (def sheet-dismiss-check ((root str) (wd str) (leaf str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((san (sp/probe-sanitizer-cc 'asan-ubsan nil))
+           (san-cc (if (and (eq (car san) 'ok) (clang? (cdr san))) (cdr san) nil))
+           (cc (if (null san-cc) "clang" san-cc)))
+      (if (or (not (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Linux")) (not (clang? cc)))
+        (progn (print "[SKIP] test_ios_leaf_s sheet dismissal dispatch: needs Linux clang") 1)
+        (sheet-run root wd cc leaf (not (null san-cc)))))))
