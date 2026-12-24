@@ -9,6 +9,8 @@ debugging Alien programs (including the Alien-native LSP
 
 > **Related docs:** [README](../README.md) · [Language Guide](language-guide.md) · [Concurrency Guide](concurrency-guide.md) · [ACR Reference](acr.md) · [API Reference](api-reference.md) · [Verification & Security](verification-and-security.md) · [Internals & Known Issues](internals.md) · [Benchmarks & Charts](benchmarks.md) · [AIR Spec](air.md)
 
+[Install Alien](install.md) and run `alien --version` to check the release tag. A checkout build reports `alien dev`.
+
 ## Table of Contents
 
 - [Execution & Checking Tradeoff Continuum](#execution--checking-tradeoff-continuum)
