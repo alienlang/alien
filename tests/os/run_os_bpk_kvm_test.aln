@@ -3,8 +3,8 @@
 ;;;
 ;;; Compiles examples/alien_os/boot_stage1/stage1_kvm_leaves.aln (pure Typed Alien-S Stage 1 & SPINE-9 leaves),
 ;;; MIR-verifies both x86-64 and AArch64 dumps under build/alien-ir-verify --strict-unpriv, links the freestanding
-;;; bare-metal Stage 1 ELF64 guest (stage1_kvm_entry.S + stage1_kvm_guest.c + s1-leaves.o), builds stage1_kvm_vmm
-;;; backed by live TCG libtpms TPM 2.0 CRB MMIO (0xFED40000), and verifies inside real /dev/kvm:
+;;; bare-metal Stage 1 ELF64 guest (stage1_kvm_entry.S + s1-leaves.o), links the zero-C stage1_kvm_vmm (Pure Alien +
+;;; Typed Alien-S --allow-syscall leaves, Linux/libtpms ABI pinned by check_uapi_pins.aln) backed by live TCG libtpms TPM 2.0 CRB MMIO (0xFED40000), and verifies inside real /dev/kvm:
 ;;;   K1: Cross-arch Typed Alien-S emission & build/alien-ir-verify --strict-unpriv PASS on x86-64 & AArch64.
 ;;;   K2: Normal bare-metal /dev/kvm boot: dual-mirror AOSC Mirror A winner, Root 6 slot choice, Root 3 admission,
 ;;;       live libtpms CRB MMIO GetRandom + PCR 12 close, SPINE-9 (n) CRB buffer retirement to 0x00,
@@ -21,6 +21,7 @@
 ;;;       19-index convergence->524287) + m5_k9_ok=1 proof + CRB retirement & RAM scrub.
 ;;;   K10: Zero-libc freestanding ELF64 inventory for x86_64-none (s1-leaves.elf) & aarch64-none (s1-leaves-a64.elf),
 ;;;        verifying two-base relocatable parity, readelf ELF64/ET_EXEC/EM_*, zero INTERP/DYNAMIC/libc/pthread, & budgets.
+;;;   K11: 5-reboot persistent NV power-cut soak. K12: never-exiting guest stopped by the 10 s VMM watchdog. K13: watchdog failure paths.
 
 (import str :as s)
 (import sh :as sh)
@@ -239,17 +240,19 @@
 ;; Build freestanding Stage 1 KVM guest + Pure-Alien libtpms VMM inside td. Returns (vec ok vmm-bin guest-elf err).
 (def- build-kvm-vmm ((root str) (td str) (s1-asm str) (inc-f str) (lib-f str) (gcc-p str) (ld-p str)) -> (vec any) (!io !fs !fs-ro !exec !try)
   (let* ((s1-obj (sh/path-join td "s1-leaves.o")) (ent-obj (sh/path-join td "entry.o"))
-         (gst-obj (sh/path-join td "guest.o")) (gst-elf (sh/path-join td "stage1_guest.elf"))
+         (gst-elf (sh/path-join td "stage1_guest.elf")) (alien (sh/path-join root "build/alien"))
          (vmm-obj (sh/path-join td "stage1_vmm_aln.o")) (vmm-bin (sh/path-join td "stage1_vmm"))
+         (sys-obj (sh/path-join td "stage1_vmm_sys.o")) (sys-mir (sh/path-join td "stage1_vmm_sys.mir"))
          (bdir (sh/path-join root "examples/alien_os/boot_stage1"))
-         (ff (list gcc-p "-c" "-ffreestanding" "-fno-pie" "-mno-red-zone" "-O2" "-Wall" "-Wextra" "-Werror"))
          (err (run-build-steps
-                (list (cons "assemble s1-leaves.S" (list gcc-p "-c" (cat "-I" td) s1-asm "-o" s1-obj))
-                      (cons "compile stage1_kvm_entry.S" (append ff (list (sh/path-join bdir "stage1_kvm_entry.S") "-o" ent-obj)))
-                      (cons "compile stage1_kvm_guest.c" (append ff (list "-mno-sse" "-mno-sse2" "-mno-mmx" "-std=c11" (sh/path-join bdir "stage1_kvm_guest.c") "-o" gst-obj)))
-                      (cons "link stage1_guest.elf" (list ld-p "-T" (sh/path-join bdir "stage1_kvm_guest.ld") "-nostdlib" "-z" "max-page-size=0x1000" ent-obj gst-obj s1-obj "-o" gst-elf))
-                      (cons "compile stage1_kvm_vmm_main.aln" (list (sh/path-join root "build/alien") "-O2" "--strict-types" "--lib-dir" bdir "--out-obj" vmm-obj "--file" (sh/path-join bdir "stage1_kvm_vmm_main.aln")))
-                      (cons "link stage1_kvm_vmm" (list gcc-p "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" inc-f vmm-obj (sh/path-join bdir "stage1_kvm_vmm.c") lib-f "-lcrypto" "-lm" "-o" vmm-bin))))))
+                (list (cons "check host ABI pins" (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") (sh/path-join root "examples/alien_os/check_uapi_pins.aln") "stage1" inc-f))
+                      (cons "assemble s1-leaves.S" (list gcc-p "-c" (cat "-I" td) s1-asm "-o" s1-obj))
+                      (cons "compile stage1_kvm_entry.S" (list gcc-p "-c" "-Wa,--fatal-warnings" (sh/path-join bdir "stage1_kvm_entry.S") "-o" ent-obj))
+                      (cons "link stage1_guest.elf" (list ld-p "-T" (sh/path-join bdir "stage1_kvm_guest.ld") "-nostdlib" "-z" "max-page-size=0x1000" ent-obj s1-obj "-o" gst-elf))
+                      (cons "compile stage1_kvm_vmm_main.aln" (list alien "-O2" "--strict-types" "--lib-dir" bdir "--out-obj" vmm-obj "--file" (sh/path-join bdir "stage1_kvm_vmm_main.aln")))
+                      (cons "compile stage1_kvm_vmm_sys.aln" (list alien "--alien-s" "--target" "x86-64-linux" "--allow-syscall" "-O2" "--verify-ir" "--file" (sh/path-join bdir "stage1_kvm_vmm_sys.aln") "--out-obj" sys-obj "--emit-mir" sys-mir))
+                      (cons "verify stage1_kvm_vmm_sys.aln" (list (sh/path-join root "build/alien-ir-verify") "--strict-unpriv" "--allow-syscall" "--target" "x86-64-linux" "--air-file" sys-mir "--obj-file" sys-obj))
+                      (cons "link stage1_kvm_vmm" (list gcc-p vmm-obj sys-obj lib-f "-lcrypto" "-lm" "-o" vmm-bin))))))
     (if (fx= (len err) 0) (vec t vmm-bin gst-elf "") (vec nil "" "" err))))
 
 ;; K11: Multi-reboot /dev/kvm + persistent libtpms NV (CTR-BOOT) power-cut soak in isolated soak subdir.
@@ -262,6 +265,71 @@
               (s/contains o11 "SOAK_K11 ok=1 reboots=5 ctrs=3,3,4,4,4"))
          (cat "K11: 5-reboot /dev/kvm + persistent libtpms CTR-BOOT NV power-cut soak: " o11 " " (at r11 2))
          t)))
+
+;; K12: A guest that never exits must be stopped by the 10 s blocked-SIGALRM watchdog as a clean failed boot
+;; (rc=1 and halted=0, not death by signal).
+(def- run-kvm-k12-watchdog ((root str) (vmm str) (td str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join td "spin.aln"))
+         (elf (sh/path-join td "spin.elf"))
+         (_w (write-file src "(def spin () -> i64 (while (= 1 1)) (return 0))\n"))
+         (rb (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" "x86-64-none" "--file" src
+                                "--base-addr" "1048576" "--entry" "spin" "--out-elf" elf) ""))
+         (r (if (fx= (at rb 0) 0) (sh/exec-timeout 30 nil (list vmm "--guest" elf "--state-dir" td) "") rb))
+         (us (parse-kv-int (at r 1) "guest_exec_us=")))
+    (chk (and (fx= (at rb 0) 0) (fx= (at r 0) 1) (s/contains (at r 1) "VMM_AUDIT halted=0")
+              (fx>= us 9900000) (fx<= us 20000000))
+         (cat "K12: spinning guest stopped by the 10 s watchdog (rc=" (str (at r 0)) "): " (at r 1) (at r 2))
+         t)))
+
+;; K13 probe: from a known unblocked mask, prints "WD arm mask finish mask finish mask" for (1) arming on a bad vCPU
+;; fd, which must restore the mask, (2) a drain that alone fails (tv_nsec = -1 at off 40, valid mask words) while a
+;; SIGALRM is pending, which must leave it blocked or the probe dies, and (3) a clean finish that consumes it.
+(def- wd-probe-src () -> str
+  (cat "(extern-c arm \"s1_watchdog_arm\" ((st c-ptr) (n i64) (a u64) (fd i64)) -> i64)\n"
+       "(extern-c finish \"s1_watchdog_finish\" ((st c-ptr) (n i64) (a u64)) -> i64)\n"
+       "(extern-c sigmask \"pthread_sigmask\" ((how i32) (set c-ptr) (old c-ptr)) -> i32)\n"
+       "(extern-c c-raise \"raise\" ((sig i32)) -> i32)\n"
+       "(def- mask ((m int)) -> i64 !ffi (sigmask 0 0 m) (fxand (ffi-read-u32 m 0) 8192))\n"
+       "(def main () -> i64 (!io !ffi)\n"
+       "  (let ((st (ffi-alloc-buf 64)) (bad (ffi-alloc-buf 64)) (m (ffi-alloc-buf 128)))\n"
+       "    (ffi-memset bad 0 64) (ffi-write-i32 bad 0 8192) (ffi-write-i64 bad 40 -1)\n"
+       "    (ffi-memset m 0 128) (sigmask 2 m 0)\n"
+       "    (let* ((a1 (arm st 64 st -1)) (m1 (mask m)))\n"
+       "      (ffi-memset m 0 128) (ffi-write-i32 m 0 8192) (sigmask 0 m 0) (c-raise 14)\n"
+       "      (let* ((f1 (finish st 64 bad)) (m2 (mask m)) (f2 (finish st 64 st)) (m3 (mask m)))\n"
+       "        (print (cat \"WD \" (str a1) \" \" (str m1) \" \" (str f1) \" \" (str m2) \" \" (str f2) \" \" (str m3)))\n"
+       "        0))))\n"))
+
+;; K13: Watchdog failure paths: the leaf probe above, then the VMM relinked against a Typed Alien-S setitimer whose
+;; second call (the first boot's disarm) fails with -EPERM. That boot, and a benchmark whose warmup hits it, must fail.
+(def- run-kvm-k13-watchdog-errors ((root str) (gcc-p str) (lib-f str) (gst str) (td str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((alien (sh/path-join root "build/alien"))
+         (sys-obj (sh/path-join td "stage1_vmm_sys.o"))
+         (src (sh/path-join td "wd_probe.aln")) (obj (sh/path-join td "wd_probe.o")) (bin (sh/path-join td "wd_probe"))
+         (fsrc (sh/path-join td "fi_timer.aln")) (fobj (sh/path-join td "fi_timer.o")) (fvmm (sh/path-join td "stage1_vmm_fi"))
+         (_w (write-file src (wd-probe-src)))
+         (_f (write-file fsrc (cat "(static-i64 calls 0)\n"
+                                   "(def fi_setitimer ((which i64) (nv i64) (ov i64)) -> i64\n"
+                                   "  (static-set! calls (+ (static-get calls) 1))\n"
+                                   "  (if (= (static-get calls) 2) (return -1))\n"
+                                   "  (return (linux-syscall 38 which nv ov)))\n")))
+         (err (run-build-steps
+                (list (cons "compile K13 probe" (list alien "-O2" "--file" src "--out-obj" obj))
+                      (cons "link K13 probe" (list gcc-p obj sys-obj "-lm" "-o" bin))
+                      (cons "compile K13 setitimer" (list alien "--alien-s" "--target" "x86-64-linux" "--allow-syscall" "--allow-static-mut" "--file" fsrc "--out-obj" fobj))
+                      (cons "link K13 VMM" (list gcc-p (sh/path-join td "stage1_vmm_aln.o") sys-obj fobj "-Wl,--defsym=setitimer=fi_setitimer" lib-f "-lcrypto" "-lm" "-o" fvmm))))))
+    (if (fx> (len err) 0)
+      (chk nil (cat "K13: " err) t)
+      (let* ((r (sh/exec-timeout 10 nil (list bin) ""))
+             (r1 (sh/exec-timeout 30 nil (list fvmm "--guest" gst "--state-dir" td) ""))
+             (rb (sh/exec-timeout 30 nil (list fvmm "--guest" gst "--state-dir" td "--bench" "3") "")))
+        (chk (and (fx= (at r 0) 0) (s/contains (at r 1) "WD -9 0 -22 8192 1 0"))
+             (cat "K13: watchdog leaf failure paths (rc=" (str (at r 0)) "): " (at r 1) (at r 2))
+             (chk (and (fx= (at r1 0) 1) (s/contains (at r1 1) "VMM_AUDIT halted=0"))
+                  (cat "K13: failed timer disarm must fail the boot (rc=" (str (at r1 0)) "): " (at r1 1))
+                  (chk (and (fx= (at rb 0) 1) (s/contains (at rb 1) "{\"ok\":false,\"runs\":0}"))
+                       (cat "K13: failed warmup must fail the benchmark (rc=" (str (at rb 0)) "): " (at rb 1))
+                       t)))))))
 
 ;; Entry point: leaf audit, then the KVM boot gates; a missing toolchain or /dev/kvm prints [SKIP] and exits 0 unless
 ;; `--require-kvm`, which fails closed.
@@ -350,8 +418,10 @@
                                       (fx>= pm9 131072) (fx<= pm9 458752))
                                  (cat "K9: M5c AOSPV2 rollover bitmap leaf (v1 NOSYS, sparse bit 13, bounds, 0..18) + scrub (peak=" (str pm9) "): " o9) ok))
                         (ok (and ok (run-kvm-k11-soak vmm gst td)))
+                        (ok (and ok (run-kvm-k12-watchdog root vmm td)))
+                        (ok (and ok (run-kvm-k13-watchdog-errors root (at tc 3) (at tc 2) gst td)))
                         (_rm (sh/rm-rf td)))
                    (if ok
-                       (progn (print (cat "[PASS] run_os_bpk_kvm_test: live /dev/kvm Stage 1 + libtpms CRB + --strict-unpriv x64/A64 + B.13/SPINE-9 + M5c K8/K9 + K10 zero-libc ELFs + K11 5-reboot NV power-cut soak OK (peak_mem="
+                       (progn (print (cat "[PASS] run_os_bpk_kvm_test: live /dev/kvm Stage 1 + libtpms CRB + --strict-unpriv x64/A64 + B.13/SPINE-9 + M5c K8/K9 + K10 zero-libc ELFs + K11 5-reboot NV power-cut soak + K12/K13 watchdog OK (peak_mem="
                                           (str pm1) " B <= 458752 B; freestanding 13-leaf x86_64_code=" (str (at lv 2)) " B, aarch64_code=" (str (at lv 3)) " B)")) 0)
                      1))))))))))))

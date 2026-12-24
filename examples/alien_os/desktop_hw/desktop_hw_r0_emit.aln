@@ -1,6 +1,6 @@
 ;;; examples/alien_os/desktop_hw/desktop_hw_r0_emit.aln -- Pure-Alien EM_X86_64 relocatable object
-;;; emitters for Ring-0 desktop_hw_r0_core.o (replacing executable code and BSS buffers of
-;;; desktop_hw_guest.c and desktop_hw_guest_r3.c) and host desktop_hw_vmm_shims.o (0 SIMD/x87).
+;;; emitters for Ring-0 desktop_hw_r0_core.o (orchestration code and BSS buffers around the Typed
+;;; Alien-S leaves) and host desktop_hw_vmm_shims.o (0 SIMD/x87).
 
 (module desktop_hw_r0_emit
   (export emit-r0-core-obj emit-vmm-shims-obj
@@ -193,21 +193,21 @@
   ;; 0:k_pts(94208) 94208:u_pts(65536) 159744:g_r0_trap_stack(16384) 176128:g_idt(4096)
   ;; 180224:g_orch_st(2560) 182784:g_orch_scr(1552) 184336:g_vm(1024)
   ;; 185360:g_r3_ctx(184) 185552:g_gdt(56) 185616:g_tss(104)
-  ;; 185728:g_dhw_font_bits(760) 186488:g_tcb_strip_state(5632)
-  ;; 192120:g_canon_strip_state(5632) 197752:g_draw_ops(2048) 199800:g_draw_dc(128).
+  ;; 185728:font_bits(760), then the 13440 B dhw_aln_draw_pixel_act draw page:
+  ;; 186488:tcb_strip_state(5632) 192120:canon_strip_state(5632) 197752:draw_ops(2048) 199800:draw_dc(128).
   (def- r0-ext-names () -> (list str)
     (list "dhw_hal_memset" "dhw_hal_memcpy" "dhw_aln_fmt_msg" "dhw_isa_com1_write"
           "dhw_hal_record_fault" "dhw_isa_shutdown" "dhw_return_to_ring0"
           "dhw_hal_syscall_prep" "dhw_aln_prep_ui_commit" "dhw_aln_commit_admit"
-          "dhw_r0_commit_blit" "dhw_hal_commit_post" "dhw_aln_init_r3_ctx"
+          "dhw_aln_app_blit" "dhw_hal_commit_post" "dhw_aln_init_r3_ctx"
           "dhw_hal_r3_prep_stack" "dhw_hal_lapic_arm_preempt" "dhw_enter_ring3"
           "dhw_hal_lapic_disarm" "dhw_hal_check_df" "dhw_hal_r3_scrub"
-          "dhw_aln_init_gdt_tss" "dhw_aln_init_idt" "dhw_load_gdt_and_tss"
-          "dhw_load_idt" "dhw_aln_init_all_pts" "dhw_write_cr3" "dhw_hal_lapic_init"
+          "dhw_aln_init_gdt_tss" "dhw_aln_init_idt" "dhw_isa_lgdt" "dhw_reload_segs"
+          "dhw_isa_ltr_lidt" "dhw_aln_init_all_pts" "dhw_isa_wrcr3" "dhw_hal_lapic_init"
           "dhw_hal_init_orch_vm" "dhw_aln_orch_step" "dhw_hal_mmio_page_ok"
           "dhw_hal_mmio_op" "dhw_aln_leaf5_dispatch" "dhw_aln_tpm_crb_exec"
           "dhw_hal_blk_from_vm" "dhw_hal_dom0_op" "dhw_aln_draw_step"
-          "dhw_r3_draw_pixel_act" "dhw_aln_fb_aux" "dhw_hal_mmio_w32"
+          "dhw_aln_draw_pixel_act" "dhw_aln_fb_aux" "dhw_hal_mmio_w32"
           "dhw_aln_init_font" "ring3_exit_trampoline" "ring3_app_entry"
           "isr_unhandled_stub" "isr_unhandled_err_stub" "isr_ss_stub" "isr_gp_stub"
           "isr_pf_stub" "isr_timer_stub" "isr_spurious_stub" "isr_syscall_stub"
@@ -313,8 +313,10 @@
       (bs (list 72 131 248 1))
       (x-jcc 133 "rsd_post")
       (lea-bss 0 185360)
-      (bs (list 72 139 120 80 72 141 180 36 232 0 0 0))
-      (x-call-sym (get sm "dhw_r0_commit_blit"))
+      ;; dhw_aln_app_blit(fb, 4096000, ctx.app_surf_gpa, 4 MiB, &prep.blit_args, 72)
+      (bs (list 72 139 80 80 76 141 132 36 232 0 0 0))
+      (mov-i32 7 16777216) (mov-i32 6 4096000) (mov-i32 1 4194304) (mov-i32 9 72)
+      (x-call-sym (get sm "dhw_aln_app_blit"))
       (bs (list 72 133 192))
       (x-jcc 136 "rsd_post")
       (mov-i32 12 1)
@@ -410,7 +412,7 @@
       (bs (list 195))
       (lbl "dhw_run_r3_dom6_commit_end")))
 
-  ;; Emit dhw_dispatch_draw_eff (dispatches acts 1..5 to dhw_r3_draw_pixel_act).
+  ;; Emit dhw_dispatch_draw_eff (dispatches acts 1..5 to dhw_aln_draw_pixel_act).
   (def- r0-draw-insns ((sm (map str i64))) -> (list any)
     (list
       (lbl "dhw_dispatch_draw_eff")
@@ -449,8 +451,11 @@
       (x-jcc 140 "dde_loop")
       (bs (list 72 131 248 5))
       (x-jcc 143 "dde_not15")
-      (bs (list 72 137 199 76 137 230))
-      (x-call-sym (get sm "dhw_r3_draw_pixel_act"))
+      ;; dc.ret = act | ((%r12 - page) << 8); dhw_aln_draw_pixel_act(fb, 4096000, font, 760, page, 13440)
+      (mov-i32 7 16777216) (mov-i32 6 4096000) (lea-bss 2 185728) (mov-i32 1 760)
+      (lea-bss 8 186488) (mov-i32 9 13440)
+      (bs (list 77 41 196 73 193 228 8 76 9 224 72 137 67 24))
+      (x-call-sym (get sm "dhw_aln_draw_pixel_act"))
       (bs (list 72 137 67 24))
       (x-jmp "dde_loop")
       (lbl "dde_not15")
@@ -533,10 +538,11 @@
       (lea-bss 0 185552) (bs (list 72 137 68 36 66))
       (bs (list 102 199 68 36 80 255 15))
       (lea-bss 0 176128) (bs (list 72 137 68 36 82))
-      (bs (list 72 141 124 36 64)) (mov-i32 6 40)
-      (x-call-sym (get sm "dhw_load_gdt_and_tss"))
-      (bs (list 72 141 124 36 80))
-      (x-call-sym (get sm "dhw_load_idt"))
+      (bs (list 72 141 124 36 64)) (mov-i32 6 10)
+      (x-call-sym (get sm "dhw_isa_lgdt"))
+      (x-call-sym (get sm "dhw_reload_segs"))
+      (bs (list 72 141 124 36 80)) (mov-i32 6 10) (mov-i32 2 40)
+      (x-call-sym (get sm "dhw_isa_ltr_lidt"))
       (lea-bss 3 185360)
       (lea-bss 0 0) (bs (list 72 137 3))
       (lea-bss 0 94208) (bs (list 72 137 67 8))
@@ -550,7 +556,7 @@
       (x-call-sym (get sm "dhw_isa_shutdown"))
       (lbl "gm_pts_ok")
       (bs (list 72 139 123 64))
-      (x-call-sym (get sm "dhw_write_cr3"))
+      (x-call-sym (get sm "dhw_isa_wrcr3"))
       (mov-i32 7 4276092928) (mov-i32 6 4096)
       (x-call-sym (get sm "dhw_hal_lapic_init"))
       (lea-bss 3 184336)
@@ -670,8 +676,7 @@
            (defs (list "memset" "memcpy" "serial_emit_fmt" "ring0_fault_handler"
                        "ring0_syscall_dispatch" "dhw_run_r3_dom6_commit"
                        "dhw_dispatch_draw_eff" "guest_main"))
-           (bss-defs (list "g_r3_ctx" "g_dhw_font_bits" "g_tcb_strip_state"
-                           "g_canon_strip_state" "g_draw_ops" "g_draw_dc"))
+           (bss-defs (list "g_r3_ctx"))
            (all-names (append bss-defs defs exts))
            (sm-idx (build-sym-map exts (fx+ 2 (fx+ (len bss-defs) (len defs))) (map)))
            (insns (append (r0-core-part1 sm-idx) (r0-core-part2 sm-idx)
@@ -683,16 +688,11 @@
            (sp (build-strtab all-names))
            (strtab (car sp))
            (stmap (cdr sp))
-           ;; Symtab: 0=null, 1=LOCAL SECTION .bss (shndx=2), 2..7=bss-defs, 8..15=defs, 16..=exts.
+           ;; Symtab: 0=null, 1=LOCAL SECTION .bss (shndx=2), 2=bss-defs, 3..10=defs, 11..=exts.
            (symtab (bytes-concat
                      (list (enc-sym 0 0 0 0 0 0)
                            (enc-sym 0 0 3 2 0 0)
                            (enc-sym (get stmap "g_r3_ctx") 1 1 2 185360 184)
-                           (enc-sym (get stmap "g_dhw_font_bits") 1 1 2 185728 760)
-                           (enc-sym (get stmap "g_tcb_strip_state") 1 1 2 186488 5632)
-                           (enc-sym (get stmap "g_canon_strip_state") 1 1 2 192120 5632)
-                           (enc-sym (get stmap "g_draw_ops") 1 1 2 197752 2048)
-                           (enc-sym (get stmap "g_draw_dc") 1 1 2 199800 128)
                            (enc-def-fn-syms defs stmap lbls nil)
                            (enc-undef-syms exts stmap nil)))))
       (write-elf-obj out-path ".text" ".rela.text" text rela 199928 4096 symtab 2 strtab)))

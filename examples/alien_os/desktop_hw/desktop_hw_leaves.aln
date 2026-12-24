@@ -17,6 +17,8 @@
 ;;;     dhw_aln_draw_text_app(fb, targs, font)       [6 words]
 ;;;     dhw_aln_paint_strip(fb, state, font)         [6 words]
 ;;;     dhw_aln_verify_strip(fb, state, font)        [6 words]
+;;;   Ring-0 pixel-action dispatcher (1):
+;;;     dhw_aln_draw_pixel_act(fb, font, page)       [6 words]
 
 ;; Freestanding Typed Alien-S Ring-0 decision kernels mirroring lib/os/ui_access.aln and lib/os/ui_proto_sm.aln.
 (def xa-dhw-decision-leaves-src ()
@@ -629,7 +631,45 @@
           (set! py (+ py 1)))
         (return 1)))))
 
-;; Complete freestanding desktop_hw leaf source list (5 decision + leaf5 dispatcher + 4 compositor + 4 strip helpers + 2 strip leaves).
+;; Freestanding compositor pixel-action dispatcher over the font table and the contiguous Ring-0 draw page.
+(def xa-dhw-draw-act-leaves-src ()
+  '(;; Draw page (13440 B): tcb_strip[0..5632), canon_strip[5632..11264), ops[11264..13312), dc[13312..13440).
+    ;; dc[24..32) (the slot the caller overwrites with the result) carries act | (st_off << 8): act 1=fill_rect
+    ;; 2=draw_text 3=paint_strip 4=verify_strip 5=dim_blank, and st_off (0 or 5632) selects the live strip state.
+    ;; Any op offset or length outside its page region returns -1 before the pixel leaf runs.
+    (def dhw_aln_draw_pixel_act ((fb (slice u8 mut)) (font (slice u8)) (pg (slice u8 mut))) -> i64
+      (if (or (!= (len fb) 4096000) (!= (len font) 760) (!= (len pg) 13440)) (return -1))
+      (let* ((act i64 (bit-and (load-u64 pg 13336) 255))
+             (st_off i64 (shr (load-u64 pg 13336) 8))
+             (d13 i64 (load-u64 pg 13416))
+             (d14 i64 (load-u64 pg 13424))
+             (d15 i64 (load-u64 pg 13432)))
+        (if (and (!= st_off 0) (!= st_off 5632)) (return -1))
+        (if (= act 1)
+          (progn
+            (if (or (< d13 0) (> d13 4096000) (< d14 0) (> d14 2048) (< d15 0) (> d15 (- 2048 d14)))
+              (return -1))
+            (slice-sub fbw fb 0 d13)
+            (slice-sub rargs pg (+ 11264 d14) d15)
+            (return (call-leaf dhw_aln_app_fill_rect fbw rargs))))
+        (if (= act 2)
+          (progn
+            (if (or (< d14 0) (> d14 1920)) (return -1))
+            (slice-sub targs pg (+ 11264 d14) 128)
+            (return (call-leaf dhw_aln_draw_text_app fb targs font))))
+        (if (= act 3)
+          (progn
+            (slice-sub st3 pg st_off 512)
+            (return (call-leaf dhw_aln_paint_strip fb st3 font))))
+        (if (= act 4)
+          (progn
+            (if (or (< d14 0) (> d14 5632)) (return -1))
+            (slice-sub st4 pg st_off d14)
+            (return (call-leaf dhw_aln_verify_strip fb st4 font))))
+        (if (= act 5) (return (call-leaf dhw_aln_app_dim_blank fb d13)))
+        (return -1)))))
+
+;; Complete freestanding desktop_hw leaf source list (5 decision + 2 dispatchers + 4 compositor + 5 strip helpers + 2 strip leaves + pixel-act).
 (def xa-dhw-leaves-src ()
   (append (xa-dhw-decision-leaves-src)
           (append
@@ -654,7 +694,8 @@
                   (return 0))))
             (append (xa-dhw-comp-leaves-src)
                     (append (xa-dhw-strip-helpers-src)
-                            (xa-dhw-strip-leaves-src))))))
+                            (append (xa-dhw-strip-leaves-src)
+                                    (xa-dhw-draw-act-leaves-src)))))))
 
 ;; Routine names of the desktop_hw leaf module in emission order.
 (def xa-dhw-leaf-names (routines acc)

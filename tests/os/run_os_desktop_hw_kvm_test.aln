@@ -766,31 +766,27 @@
          (bv (paint/os-paint-strip-scratch 1280 40 st "12:00")))
     (u8v-to-str bv 0 (u8-vec-len bv) (strbuf-new (u8-vec-len bv)))))
 
-;; Group 11: Zero-C11 TCB/scanout pixel loop static audit, 11/11 freestanding Alien dhw_aln_* symbols,
-;; AArch64 ET_REL .o presence, Ring-0 slice custody & 204,800B CANONICAL-STRIP-V2 KVM==Native parity.
-(def- test-group11-zero-c-and-custody ((work str)) -> sym (!io !fs-ro !exec)
-  (let* ((gc (read-file "examples/alien_os/desktop_hw/desktop_hw_guest.c"))
-         (gr (read-file "examples/alien_os/desktop_hw/desktop_hw_guest_r3.c"))
-         (sep (string-find gr "/* ---- Freestanding Alien Compositor" 0))
-         (gr-tcb (if (fx>= sep 0) (sub gr sep (len gr)) ""))
-         (c-audit-ok (and (not (has-sub gc "drow[col] ="))
-                          (not (has-sub gc "guest_fb("))
-                          (has-sub gc "dhw_aln_app_blit(")
-                          (fx> (len gr-tcb) 0)
-                          (not (has-sub gr-tcb "row[pxx] ="))
-                          (not (has-sub gr-tcb "fb[i] ="))
-                          (not (has-sub gr-tcb "px[i] ="))
-                          (not (has-sub gr-tcb "guest_fb("))
-                          (all-subs-p gr-tcb '("dhw_aln_app_fill_rect(" "dhw_aln_draw_text_app("
-                                               "dhw_aln_paint_strip(" "dhw_aln_verify_strip("
-                                               "dhw_aln_app_dim_blank("))))
+;; Group 11: Zero C/H translation units, Typed Alien-S pixel dispatch, 11/11 freestanding Alien
+;; dhw_aln_* symbols, AArch64 ET_REL .o presence, Ring-0 slice custody & 204,800B CANONICAL-STRIP-V2 KVM==Native parity.
+(def- test-group11-zero-c-and-custody ((work str)) -> sym (!io !fs !fs-ro !exec)
+  (let* ((rfc (sh/exec-timeout 15 nil (list "find" "examples/alien_os/desktop_hw" "-name" "*.[ch]" "-o" "-name" "*.inc") ""))
+         (lv (read-file "examples/alien_os/desktop_hw/desktop_hw_leaves.aln"))
+         (sep (string-find lv "(def dhw_aln_draw_pixel_act " 0))
+         (act-end (if (fx>= sep 0) (string-find lv "\n\n;; " sep) -1))
+         (act-src (if (fx>= act-end 0) (sub lv sep act-end) ""))
+         (c-audit-ok (and (fx= (at rfc 0) 0) (equal (s/trim (at rfc 1)) "")
+                          (has-sub (read-file "examples/alien_os/desktop_hw/desktop_hw_r0_emit.aln") "(get sm \"dhw_aln_app_blit\")")
+                          (all-subs-p act-src '("(call-leaf dhw_aln_app_fill_rect " "(call-leaf dhw_aln_draw_text_app "
+                                                "(call-leaf dhw_aln_paint_strip " "(call-leaf dhw_aln_verify_strip "
+                                                "(call-leaf dhw_aln_app_dim_blank "))))
          (rnm (sh/exec-timeout 15 nil (list (sh/which "nm") "--" (cat work "/desktop_hw_guest.elf")) ""))
          (nmo (at rnm 1))
          (syms-ok (and (fx= (at rnm 0) 0)
                        (all-subs-p nmo '(" dhw_aln_ptr_route" " dhw_aln_layer_allowed" " dhw_aln_burn_allowed"
                                          " dhw_aln_dag_acquire_ok" " dhw_aln_commit_check"
                                          " dhw_aln_app_fill_rect" " dhw_aln_app_blit" " dhw_aln_app_dim_blank"
-                                         " dhw_aln_draw_text_app" " dhw_aln_paint_strip" " dhw_aln_verify_strip"))))
+                                         " dhw_aln_draw_text_app" " dhw_aln_paint_strip" " dhw_aln_verify_strip"
+                                         " dhw_aln_draw_pixel_act" " isr_spurious_stub" " dhw_isa_wrcr3"))))
          (a64-obj-ok (sh/file-p (cat work "/desktop_hw_leaves.a64.o")))
          (canon-ppm (cat work "/g11_canon.ppm"))
          (rg (sh/exec-timeout 30 nil
@@ -902,7 +898,7 @@
   (let ((r (sh/exec-timeout 15 nil (cons vmm args) "")))
     (and (fx= (at r 0) rc) (has-sub (at r 2) sub))))
 
-;; Build Pure-Alien probe source testing overflow-safe bounds checks in desktop_hw_guest_leaves.o.
+;; Build Pure-Alien probe source testing overflow-safe bounds checks in desktop_hw_{guest_,}leaves.o.
 (def- guest-leaf-bounds-src () -> str
   (cat
     "(extern-c sha-span \"dhw_aln_sha256_span\" ((m c-ptr) (ml u64) (s c-ptr) (sl u64) (o u64) (n u64)) -> i64)\n"
@@ -939,6 +935,33 @@
     "         (_ (ffi-write-bytes (ffi-ptr-add msg 49) 15 \"alien-hw-unlock\"))\n"
     "         (p2 (= (pass-sp msg 64 scr 640 49 15) 1)))\n"
     "    (and f-ok p1 p2)))\n"
+    "(extern-c pix-act \"dhw_aln_draw_pixel_act\" ((fb c-ptr) (fl u64) (fn c-ptr) (nl u64) (pg c-ptr) (pl u64)) -> i64)\n"
+    "(def- wr64s ((p int) (off i64) (xs (list i64))) -> bool !ffi\n"
+    "  (if (null xs) t (progn (ffi-write-i64 p off (car xs)) (wr64s p (fx+ off 8) (cdr xs)))))\n"
+    ;; Runs one action with dc[3]=act|(st<<8), dc[13..15]=d13,d14,d15 and dc[0]=800 (a valid cy1 past the ops region).
+    "(def- act ((fb int) (fnt int) (pg int) (a i64) (d13 i64) (d14 i64) (d15 i64)) -> i64 !ffi\n"
+    "  (ffi-write-i64 pg 13312 800) (ffi-write-i64 pg 13336 a) (wr64s pg 13416 (list d13 d14 d15))\n"
+    "  (pix-act fb 4096000 fnt 760 pg 13440))\n"
+    ;; Rejected offsets point at drawable ops, so dropping a range check draws or traps instead of returning -1.
+    "(def- check-pixel-act () -> bool !ffi\n"
+    "  (let ((fb (ffi-alloc-buf 4096000)) (fnt (ffi-alloc-buf 760)) (pg (ffi-alloc-buf 13440)))\n"
+    "    (ffi-memset fb 0 4096000) (ffi-memset fnt 255 760) (ffi-memset pg 0 13440)\n"
+    "    (wr64s pg 13240 (list 1 40 2 3 287454020 0 40 1280 800))\n"
+    "    (wr64s pg 11256 (list 1 40 2 3 287454020 0 40 1280 800))\n"
+    "    (let ((ok1 (and (= (act fb fnt pg 1 4096000 1976 72) 6) (= (ffi-read-u32 fb 204804) 287454020)\n"
+    "                    (= (act fb fnt pg 257 4096000 1976 72) -1) (= (act fb fnt pg 1 4096000 1976 73) -1)\n"
+    "                    (= (act fb fnt pg 1 4096001 1976 72) -1) (= (act fb fnt pg 1 -1 1976 72) -1)\n"
+    "                    (= (act fb fnt pg 1 4096000 -8 72) -1) (= (act fb fnt pg 1 4096000 1976 -1) -1)\n"
+    "                    (= (act fb fnt pg 0 4096000 1976 72) -1) (= (act fb fnt pg 6 0 0 0) -1)\n"
+    "                    (= (act fb fnt pg 4 0 5633 0) -1) (= (act fb fnt pg 4 0 -8 0) -1)\n"
+    "                    (= (act fb fnt pg 5 0 0 0) 972800))))\n"
+    "      (wr64s pg 13248 (list 1 40 2 3 287454020 0 40 1280))\n"
+    "      (let ((ok2 (= (act fb fnt pg 1 4096000 1984 72) -1)))\n"
+    "        (wr64s pg 13184 (list 0 40 287454020 0 40 1280 800 1 65))\n"
+    "        (let ((ok3 (= (act fb fnt pg 2 0 1920 0) 1)))\n"
+    "          (wr64s pg 13192 (list 0 40 287454020 0 40 1280 800 1 65))\n"
+    "          (wr64s pg 11256 (list 0 40 287454020 0 40 1280 800 1 65))\n"
+    "          (and ok1 ok2 ok3 (= (act fb fnt pg 2 0 1928 0) -1) (= (act fb fnt pg 2 0 -8 0) -1)))))))\n"
     "(def main () -> i64 (!io !ffi)\n"
     "  (let* ((msg (ffi-alloc-buf 64)) (scr (ffi-alloc-buf 688)) (out (ffi-alloc-buf 64)) (st (ffi-alloc-buf 2048))\n"
     "         (imax 9223372036854775807) (imin 9223372036854775808) (umax 18446744073709551615)\n"
@@ -957,11 +980,11 @@
     "                  (= (ffi-read-u8 out 0) 1) (= (ffi-read-u8 out 3) 103)\n"
     "                  (= (tpm-pwap out 32 imax) -1) (= (tpm-pwap out imin 0) -1) (= (tpm-pwap out 12 0) -1)\n"
     "                  (= (tpm-pwap out 13 1) -1) (= (tpm-pwap out 13 0) 13)\n"
-    "                  b-wrap b-u32m b-ok (check-fmt-pass msg scr out))))\n"
+    "                  b-wrap b-u32m b-ok (check-fmt-pass msg scr out) (check-pixel-act))))\n"
     "    (ffi-free-buf msg 64) (ffi-free-buf scr 688) (ffi-free-buf out 64) (ffi-free-buf st 2048)\n"
     "    (if ok 0 1)))\n"))
 
-;; Compile and run a Pure-Alien probe linking desktop_hw_guest_leaves.o to pin overflow-safe bounds checks.
+;; Compile and run a Pure-Alien probe linking desktop_hw_{guest_,}leaves.o to pin overflow-safe bounds checks.
 (def- test-guest-leaf-bounds ((work str)) -> bool (!io !fs-ro !fs !exec)
   (let* ((lobj (cat work "/desktop_hw_guest_leaves.o"))
          (psrc (cat work "/gleaf_bounds_probe.aln"))
@@ -973,7 +996,7 @@
         (write-file psrc (guest-leaf-bounds-src))
         (let* ((rc1 (sh/exec-timeout 60 nil (list "./build/alien" "--file" psrc "-O2" "--out-obj" pobj) ""))
                (rc2 (if (fx= (at rc1 0) 0)
-                      (sh/exec-timeout 30 nil (list (sh/which "cc") pobj lobj "-lpthread" "-lm" "-o" pbin) "")
+                      (sh/exec-timeout 30 nil (list (sh/which "cc") pobj lobj (cat work "/desktop_hw_leaves.o") "-lpthread" "-lm" "-o" pbin) "")
                       rc1))
                (rc3 (if (fx= (at rc2 0) 0) (sh/exec-timeout 15 nil (list pbin) "") rc2)))
           (sh/exec-timeout 10 nil (list "rm" "-f" "--" psrc pobj pbin) "")

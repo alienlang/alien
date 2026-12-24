@@ -5,47 +5,23 @@
 (import stage1_kvm_vmm_elf :as elf)
 (import stage1_kvm_vmm_tpm :as tpm)
 
-(export-c "s1_aln_nvram_init" aln-nvram-init () -> u32)
-(export-c "s1_aln_nvram_load" aln-nvram-load
-  ((data c-ptr) (length c-ptr) (tpm-num u32) (name c-ptr)) -> u32)
-(export-c "s1_aln_nvram_store" aln-nvram-store
-  ((data c-ptr) (length u32) (tpm-num u32) (name c-ptr)) -> u32)
-(export-c "s1_aln_nvram_delete" aln-nvram-delete
-  ((tpm-num u32) (name c-ptr) (must-exist bool)) -> u32)
-
 (extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
 (extern-c c-chdir "chdir" ((dir c-str)) -> i32)
-(extern-c c-open-nv "s1_open_nv" ((path c-str) (flags i32) (mode u32)) -> i32)
+(extern-c c-sys-open "s1_sys_open" ((path c-str) (flags i64) (mode i64)) -> i64)
 (extern-c c-close "close" ((fd i32)) -> i32)
-(extern-c c-ioctl "s1_ioctl_u64" ((fd i32) (req u64) (arg u64)) -> i32)
+(extern-c c-ioctl "s1_sys_ioctl" ((fd i64) (req u64) (arg u64)) -> i64)
 (extern-c c-mmap "mmap" ((addr u64) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
 (extern-c c-munmap "munmap" ((addr c-ptr) (len u64)) -> i32)
 (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
 (extern-c c-memset "memset" ((dst c-ptr) (c i32) (n u64)) -> c-ptr)
 (extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
 (extern-c c-setitimer "setitimer" ((which i32) (nv c-ptr) (ov c-ptr)) -> i32)
-(extern-c c-install-sigalrm "s1_install_sigalrm" () -> void)
-(extern-c c-timed-out "s1_timed_out" () -> i32)
-(extern-c c-errno-loc "__errno_location" () -> c-ptr)
+(extern-c c-watchdog-arm "s1_watchdog_arm" ((st c-ptr) (n i64) (st-addr u64) (vcpu-fd i64)) -> i64)
+(extern-c c-watchdog-finish "s1_watchdog_finish" ((st c-ptr) (n i64) (st-addr u64)) -> i64)
 (extern-c c-strerror "strerror" ((err i32)) -> c-ptr)
 
 ;; Narrow fixnum-safe int to i64.
 (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
-
-;; C-ABI callback forwarder for libtpms nvram_init.
-(def aln-nvram-init () -> i64 0)
-
-;; C-ABI callback forwarder for libtpms nvram_loaddata.
-(def aln-nvram-load ((data int) (length int) (tpm-num i64) (name int)) -> i64 !ffi
-  (tpm/nvram-load data length name))
-
-;; C-ABI callback forwarder for libtpms nvram_storedata.
-(def aln-nvram-store ((data int) (length i64) (tpm-num i64) (name int)) -> i64 !ffi
-  (tpm/nvram-store data length name))
-
-;; C-ABI callback forwarder for libtpms nvram_deletename.
-(def aln-nvram-delete ((tpm-num i64) (name int) (must-exist bool)) -> i64 !ffi
-  (tpm/nvram-delete name must-exist))
 
 ;; True when mmap returned MAP_FAILED or NULL.
 (def- map-failed? ((p int)) -> bool (or (= p 0) (= p -1) (= p 18446744073709551615)))
@@ -62,10 +38,9 @@
 
 ;; Open /dev/kvm read-write with O_CLOEXEC, printing [SKIP] diagnostic on error.
 (def- kvm-open () -> i64 (!io !ffi)
-  (let ((fd (as-fx (c-open-nv "/dev/kvm" 524290 0))))
+  (let ((fd (as-fx (c-sys-open "/dev/kvm" 524290 0))))
     (if (fx< fd 0)
-      (let* ((e (as-fx (ffi-read-i32 (c-errno-loc) 0)))
-             (es (ffi-read-cstr (c-strerror e) 128)))
+      (let ((es (ffi-read-cstr (c-strerror (fx- 0 fd)) 128)))
         (print-err (cat "[SKIP] stage1_kvm_vmm: /dev/kvm unavailable (" (if (stringp es) es "error") ")"))
         -1)
       fd)))
@@ -155,11 +130,10 @@
               nil)
             t))))))
 
-;; Execute KVM_RUN loop up to 200,000 exits; returns (cons halted slen).
+;; Execute KVM_RUN loop up to 200,000 exits (an expired watchdog fails KVM_RUN with -EINTR); returns (cons halted slen).
 (def- kvm-run-loop ((vcpu-fd i64) (run int) (run-sz i64) (crb int) (rsp-tmp int)
                     (sbuf int) (scap i64) (slen i64) (iters i64)) -> (pair bool i64) !ffi
-  (if (or (fx>= iters 200000) (not (fx= (as-fx (c-timed-out)) 0))
-          (fx< (as-fx (c-ioctl vcpu-fd 44672 0)) 0))
+  (if (or (fx>= iters 200000) (fx< (as-fx (c-ioctl vcpu-fd 44672 0)) 0))
     (cons nil slen)
     (let ((reason (as-fx (ffi-read-u32 run 8))))
       (cond
@@ -185,7 +159,7 @@
 ;; Result of vm-run-and-free: halt status, captured serial byte length, and elapsed microseconds.
 (struct VmOut (ok bool) (slen i64) (us f64))
 
-;; Bind guest RAM, create vCPU, execute Stage 1 guest under 10s SIGALRM watchdog, and tear down VM.
+;; Bind guest RAM, create vCPU, execute Stage 1 guest under a 10s blocked-SIGALRM watchdog, and tear down VM.
 (def- vm-run-and-free ((vm-fd i64) (ram int) (kvm-fd i64) (entry int) (crb int) (sbuf int) (scap i64))
   -> VmOut !ffi
   (let* ((reg (ffi-alloc-buf 32))
@@ -213,27 +187,31 @@
           (let* ((rsp-tmp (ffi-alloc-buf 3968))
                  (ts (ffi-alloc-buf 16))
                  (itv (ffi-alloc-buf 32))
-                 (ztv (ffi-alloc-buf 32)))
+                 (ztv (ffi-alloc-buf 32))
+                 (wd (ffi-alloc-buf 64)))
             (c-memset crb 0 4096)
             (c-memset ztv 0 32)
             (ffi-write-i64 itv 0 0)
             (ffi-write-i64 itv 8 100000)
             (ffi-write-i64 itv 16 10)
             (ffi-write-i64 itv 24 0)
-            (c-install-sigalrm)
-            (let* ((t0 (mono-ns ts))
-                   (_arm (c-setitimer 0 itv 0))
-                   (res (if (or (= rsp-tmp 0) (= ts 0) (= itv 0) (= ztv 0))
+            (let* ((armed (and (not (= wd 0)) (= (c-watchdog-arm wd 64 wd vcpu-fd) 0)))
+                   (t0 (mono-ns ts))
+                   (tset (if armed (as-fx (c-setitimer 0 itv 0)) -1))
+                   (res (if (or (= rsp-tmp 0) (= ts 0) (= itv 0) (= ztv 0) (not (fx= tset 0)))
                           (cons nil 0)
                           (kvm-run-loop vcpu-fd run run-sz crb rsp-tmp sbuf scap 0 0)))
-                   (_dis (c-setitimer 0 ztv 0))
+                   (dis (as-fx (c-setitimer 0 ztv 0)))
                    (t1 (mono-ns ts))
                    (us (f64/ (f64 (- t1 t0)) 1000.0))
-                   (ok (and (car res) (fx= (as-fx (c-timed-out)) 0))))
+                   ;; A timer that may still be running keeps SIGALRM blocked and fails the boot.
+                   (fired (if (and armed (fx= dis 0)) (c-watchdog-finish wd 64 wd) -1))
+                   (ok (and (car res) (= fired 0))))
               (if (not (= rsp-tmp 0)) (ffi-free-buf rsp-tmp 3968) nil)
               (if (not (= ts 0)) (ffi-free-buf ts 16) nil)
               (if (not (= itv 0)) (ffi-free-buf itv 32) nil)
               (if (not (= ztv 0)) (ffi-free-buf ztv 32) nil)
+              (if (not (= wd 0)) (ffi-free-buf wd 64) nil)
               (c-munmap run run-sz)
               (c-close vcpu-fd)
               (c-munmap ram 4194304)
@@ -490,9 +468,10 @@
          (fx>= pm 131072)
          (fx<= pm 458752))))
 
-;; Run rem measured benchmark boots, accumulating ok flag, peak_mem max, and guest_exec_us samples.
+;; Run rem measured benchmark boots, accumulating ok flag, peak_mem max, and guest_exec_us samples; stops at the
+;; first failed boot, whose watchdog cleanup may have left SIGALRM state behind.
 (def- bench-loop ((kvm-fd i64) (img str) (rem i64) (acc BenchAcc)) -> BenchAcc (!io !ffi)
-  (if (fx<= rem 0)
+  (if (or (fx<= rem 0) (not (BenchAcc-all-ok acc)))
     acc
     (let* ((r (run-once-cfg kvm-fd img nil nil nil nil nil nil 0 "" "" -1 -1 nil nil))
            (ok1 (and (BenchAcc-all-ok acc) (bench-run-ok-p r)))
@@ -500,26 +479,31 @@
            (s1 (cons (RunRes-guest-exec-us r) (BenchAcc-samples acc))))
       (bench-loop kvm-fd img (fx- rem 1) (make-BenchAcc ok1 pm1 s1)))))
 
-;; Execute 2 warmup boots + N measured /dev/kvm boots and emit exact JSON metrics.
-(def- run-bench ((kvm-fd i64) (img str) (bench-n i64)) -> i64 (!io !ffi)
-  (let* ((n (if (fx> bench-n 200) 200 bench-n))
-         (_w1 (run-once-cfg kvm-fd img nil nil nil nil nil nil 0 "" "" -1 -1 nil nil))
-         (_w2 (run-once-cfg kvm-fd img nil nil nil nil nil nil 0 "" "" -1 -1 nil nil))
-         (acc (bench-loop kvm-fd img n (make-BenchAcc t 0 nil)))
-         (sv (f64-vec-from-list (sort-f64 (BenchAcc-samples acc))))
+;; Emit exact JSON metrics for a fully successful benchmark run of n boots.
+(def- print-bench ((n i64) (acc BenchAcc)) -> i64 !io
+  (let* ((sv (f64-vec-from-list (sort-f64 (BenchAcc-samples acc))))
          (p50 (f64-vec-ref sv (fx/ (fx* (fx- n 1) 50) 100)))
          (p95 (f64-vec-ref sv (fx/ (fx* (fx- n 1) 95) 100)))
-         (mn (f64-vec-ref sv 0))
-         (all-ok (BenchAcc-all-ok acc)))
-    (print (cat "{\"ok\":" (if all-ok "true" "false")
-                ",\"runs\":" (str n)
+         (mn (f64-vec-ref sv 0)))
+    (print (cat "{\"ok\":true,\"runs\":" (str n)
                 ",\"timing_scope\":\"guest_exec_only\""
                 ",\"p50_us\":" (fmt-f64-2 p50)
                 ",\"p95_us\":" (fmt-f64-2 p95)
                 ",\"min_us\":" (fmt-f64-2 mn)
                 ",\"peak_working_mem_bytes\":" (str (BenchAcc-peak-mem acc))
                 ",\"budget_bytes\":458752}"))
-    (if all-ok 0 1)))
+    0))
+
+;; Execute 2 warmup boots (untimed, but required to pass) + N measured /dev/kvm boots; any failure ends the run.
+(def- run-bench ((kvm-fd i64) (img str) (bench-n i64)) -> i64 (!io !ffi)
+  (let* ((n (if (fx> bench-n 200) 200 bench-n))
+         (warm (bench-loop kvm-fd img 2 (make-BenchAcc t 0 nil)))
+         (acc (bench-loop kvm-fd img n (make-BenchAcc (BenchAcc-all-ok warm) 0 nil))))
+    (if (BenchAcc-all-ok acc)
+      (print-bench n acc)
+      (progn
+        (print (cat "{\"ok\":false,\"runs\":" (str (length (BenchAcc-samples acc))) "}"))
+        1))))
 
 ;; Execute one single boot and emit guest serial output plus the VMM_AUDIT summary line.
 (def- run-single ((kvm-fd i64) (img str) (c cli/VmmCli)) -> i64 (!io !ffi)

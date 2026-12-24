@@ -189,7 +189,8 @@
         "dhw_aln_scen_i_lock" "dhw_aln_scen_i_step" "dhw_aln_orch_step" "dhw_aln_draw_step"
         "dhw_r3_app_step" "dhw_hal_lapic_init" "dhw_hal_lapic_arm_preempt" "dhw_hal_lapic_disarm"
         "dhw_aln_tpm_crb_exec" "dhw_aln_blk_st_op" "dhw_hal_blk_io" "dhw_hal_secure_zero"
-        "dhw_hal_mmio_r32" "dhw_hal_mmio_w32" "dhw_isa_com1_write" "dhw_isa_shutdown"))
+        "dhw_hal_mmio_r32" "dhw_hal_mmio_w32" "dhw_isa_com1_write" "dhw_isa_shutdown"
+        "dhw_isa_lgdt" "dhw_isa_ltr_lidt" "dhw_isa_wrcr3" "isr_spurious_stub" "dhw_aln_draw_pixel_act"))
 
 ;; True when every symbol name in syms appears as a space-prefixed token in nm output out.
 (def- all-syms-linked-p ((out str) (syms (list str))) -> bool
@@ -226,18 +227,17 @@
 
 ;; Build and --strict-unpriv MIR-gate a freestanding leaf object (optionally dual-arch x64 + aarch64).
 (def- build-freestanding-leaves-obj ((out-dir str) (src str) (qdefs str) (stem str) (sec str)
-                                     (want-n i64) (label str) (emit-hdr bool) (dual-arch bool))
+                                     (want-n i64) (label str) (dual-arch bool))
   -> (res/Result str str) (!fs-ro !fs !exec)
   (let* ((obj (cat out-dir "/" stem ".o"))
-         (hdr (cat out-dir "/" stem ".h"))
          (dump (cat out-dir "/" stem ".x64.airdump"))
          (a64-obj (cat out-dir "/" stem ".a64.o"))
          (a64-dump (cat out-dir "/" stem ".a64.airdump"))
-         (x64-args (append (list "./build/alien" "--target" "x86-64-none" "--file" src "--quoted-def" qdefs
-                                 "--section" sec "--leaf-align" "32" "--trap-mode" "inline" "--out-obj" obj)
-                           (if emit-hdr (list "--emit-header" hdr) nil)
-                           (list "--emit-mir" dump "--verify-ir")))
-         (r1 (sh/exec-timeout 60 nil x64-args ""))
+         (r1 (sh/exec-timeout 60 nil
+               (list "./build/alien" "--target" "x86-64-none" "--file" src "--quoted-def" qdefs
+                     "--section" sec "--leaf-align" "32" "--trap-mode" "inline"
+                     "--out-obj" obj "--emit-mir" dump "--verify-ir")
+               ""))
          (r1a (if (and dual-arch (fx= (at r1 0) 0))
                 (sh/exec-timeout 60 nil
                   (list "./build/alien" "--target" "aarch64-none" "--file" src "--quoted-def" qdefs
@@ -262,59 +262,52 @@
 (def- build-hal-leaves-obj ((out-dir str)) -> (res/Result str str) (!fs-ro !fs !exec)
   (build-freestanding-leaves-obj out-dir "examples/alien_os/desktop_hw/desktop_hw_hal_leaves.aln"
     "xa-dhw-hal-core-src,xa-dhw-hal-dev-src,xa-dhw-hal-r0-src" "desktop_hw_hal_leaves"
-    ".text.alien_leaves" 24 "hal-leaves" t t))
+    ".text.alien_leaves" 24 "hal-leaves" t))
 
 ;; Build and dual-arch --strict-unpriv MIR-gate the Ring-3 .user_text leaf object (mir_fns=2).
 (def- build-r3-leaves-obj ((out-dir str)) -> (res/Result str str) (!fs-ro !fs !exec)
   (build-freestanding-leaves-obj out-dir "examples/alien_os/desktop_hw/desktop_hw_guest_r3_leaves.aln"
-    "xa-dhw-r3-user-src" "desktop_hw_r3_leaves" ".user_text" 2 "r3-leaves" t t))
+    "xa-dhw-r3-user-src" "desktop_hw_r3_leaves" ".user_text" 2 "r3-leaves" t))
 
-;; Build and dual-gate the privileged x86-64 ISA HAL object (PASS mir_fns=2, --strict-unpriv REJECT).
-(def- build-isa-leaves-obj ((out-dir str)) -> (res/Result str str) (!fs-ro !fs !exec)
+;; Build and dual-gate one privileged x86-64 leaf object: PASS mir_fns=want-n under --allow-priv-isa, and REJECT
+;; with exactly the `reject` diagnostic without it.
+(def- build-priv-leaves-obj ((out-dir str) (qdef str) (stem str) (want-n i64) (reject str)) -> (res/Result str str) (!fs-ro !fs !exec)
   (let* ((src "examples/alien_os/desktop_hw/desktop_hw_isa_leaves.aln")
-         (obj (cat out-dir "/desktop_hw_isa_leaves.o"))
-         (hdr (cat out-dir "/desktop_hw_isa_leaves.h"))
-         (dump (cat out-dir "/desktop_hw_isa_leaves.x64.airdump"))
+         (obj (cat out-dir "/" stem ".o"))
+         (dump (cat out-dir "/" stem ".x64.airdump"))
          (r1 (sh/exec-timeout 60 nil
                (list "./build/alien" "--target" "x86-64-none" "--allow-priv-isa"
-                     "--file" src "--quoted-def" "xa-dhw-isa-leaves-src"
+                     "--file" src "--quoted-def" qdef
                      "--section" ".text.alien_leaves" "--leaf-align" "32" "--trap-mode" "inline"
-                     "--out-obj" obj "--emit-header" hdr "--emit-mir" dump "--verify-ir")
+                     "--out-obj" obj "--emit-mir" dump "--verify-ir")
                ""))
          (r2 (if (fx= (at r1 0) 0)
                (if (not (sh/file-p "build/alien-ir-verify"))
-                 (vec 1 "" "build/alien-ir-verify missing for dual-gated isa-leaves MIR gate")
-                 (let* ((v-ok (sh/exec-timeout 60 nil
-                                (list "build/alien-ir-verify" "--air-file" dump) ""))
-                        (v-priv (sh/exec-timeout 60 nil
+                 (vec 1 "" "build/alien-ir-verify missing for the dual MIR gate")
+                 (let* ((v-priv (sh/exec-timeout 60 nil
                                   (list "build/alien-ir-verify" "--target" "x86-64-none"
                                         "--strict-unpriv" "--allow-priv-isa" "--air-file" dump) ""))
                         (v-rej (sh/exec-timeout 60 nil
                                  (list "build/alien-ir-verify" "--strict-unpriv" "--air-file" dump) ""))
-                        (out-ok (at v-ok 1))
                         (out-priv (at v-priv 1))
                         (rc-rej (at v-rej 0))
                         (out-rej (cat (at v-rej 1) (at v-rej 2))))
                    (cond
-                     ((not (and (fx= (at v-ok 0) 0)
-                                (fx>= (string-find out-ok "IR-VERIFY PASS" 0) 0)
-                                (fx>= (string-find out-ok "mir_fns=2 " 0) 0)))
-                      (vec 1 out-ok (cat "isa-leaves plain MIR gate failed (expected mir_fns=2): " (at v-ok 2))))
                      ((not (and (fx= (at v-priv 0) 0)
                                 (fx>= (string-find out-priv "IR-VERIFY PASS" 0) 0)
-                                (fx>= (string-find out-priv "mir_fns=2 " 0) 0)))
-                      (vec 1 out-priv (cat "isa-leaves --allow-priv-isa MIR gate failed: " (at v-priv 2))))
+                                (fx>= (string-find out-priv (cat "mir_fns=" (str want-n) " ") 0) 0)))
+                      (vec 1 out-priv (cat "--allow-priv-isa MIR gate failed (expected mir_fns=" (str want-n) "): " (at v-priv 2))))
                      ((or (fx= rc-rej 0) (fx= rc-rej 124) (fx>= rc-rej 128)
                           (fx>= (string-find out-rej "IR-VERIFY PASS" 0) 0)
                           (fx< (string-find out-rej "IR-VERIFY FAIL" 0) 0)
-                          (fx< (string-find out-rej "forbidden privileged ISA op under --strict-unpriv:" 0) 0))
-                      (vec 1 out-rej "isa-leaves --strict-unpriv MUST fail closed with forbidden privileged ISA op"))
+                          (fx< (string-find out-rej reject 0) 0))
+                      (vec 1 out-rej (cat "MUST fail closed without --allow-priv-isa: " reject)))
                      (t (vec 0 out-priv "")))))
                r1)))
     (sh/exec-timeout 10 nil (list "rm" "-f" "--" dump) "")
     (if (fx= (at r2 0) 0)
       (res/Ok obj)
-      (res/Err (cat "isa-leaves build/verify failed: " (s/trim (cat (at r2 1) (at r2 2))))))))
+      (res/Err (cat stem " build/verify failed: " (s/trim (cat (at r2 1) (at r2 2))))))))
 
 ;; Build freestanding x86-64 (desktop_hw_leaves.o + desktop_hw_guest_leaves.o) and AArch64 ET_REL Ring-0 leaves.
 (def- build-alien-leaves-obj ((out-dir str)) -> (res/Result (vec str) str) (!fs-ro !fs !exec)
@@ -407,24 +400,19 @@
         (res/Err (cat "freestanding Alien leaves build failed rc=" (str (at r7 0))
                       ": " (s/trim (cat (at r7 1) (at r7 2)))))))))
 
-;; Compile one freestanding Ring-0/Ring-3 guest source file with zero-SSE and -Wall -Wextra -Werror.
-(def- compile-guest-unit ((src-path str) (obj-path str) (inc-dir str)) -> (res/Result str str) (!fs-ro !exec)
-  (let ((r (sh/exec-timeout 60 nil
-             (list "cc" "-O2" "-std=c11" "-ffreestanding" "-nostdlib" "-mno-red-zone"
-                   "-mgeneral-regs-only" "-mno-sse" "-mno-sse2" "-mno-mmx" "-mno-avx"
-                   "-fno-stack-protector" "-fno-pic" "-Wall" "-Wextra" "-Werror"
-                   (cat "-I" inc-dir) "-c" src-path "-o" obj-path)
-             "")))
+;; Assemble the irreducible Ring-0/Ring-3 entry and trap veneers (the only non-Alien guest source).
+(def- assemble-entry ((src-path str) (obj-path str)) -> (res/Result str str) (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 60 nil (list "cc" "-c" "-Wa,--fatal-warnings" src-path "-o" obj-path) "")))
     (if (fx= (at r 0) 0)
       (res/Ok obj-path)
-      (res/Err (cat "compile failed for " src-path ": " (s/trim (cat (at r 1) (at r 2))))))))
+      (res/Err (cat "assemble failed for " src-path ": " (s/trim (cat (at r 1) (at r 2))))))))
 
 ;; Build and --strict-unpriv MIR-gate the freestanding x86-64 VMM 64-bit atomics leaf object (mir_fns=3).
 (def- build-vmm-atomics-obj ((out-dir str)) -> (res/Result str str) (!fs-ro !fs !exec)
   (build-freestanding-leaves-obj out-dir "examples/alien_os/desktop_hw/desktop_hw_vmm_atomics.aln"
-    "xa-dhw-vmm-atomics-src" "desktop_hw_vmm_atomics" ".text" 3 "vmm-atomics" nil nil))
+    "xa-dhw-vmm-atomics-src" "desktop_hw_vmm_atomics" ".text" 3 "vmm-atomics" nil))
 
-;; Compile desktop_hw_vmm (Pure Alien .aln + Typed Alien-S atomics + thin C shims) and desktop_hw_guest.elf.
+;; Link desktop_hw_vmm (Pure Alien .aln + Typed Alien-S atomics + emitted ABI shims) and desktop_hw_guest.elf (zero C).
 (def- build-bare-metal-targets ((out-dir str)) -> i64 (!fs-ro !fs !io !exec)
   (cond
     ((not (sh/which "cc"))
@@ -437,8 +425,6 @@
             (vmm-sh-o (cat out-dir "/desktop_hw_vmm_shims.o"))
             (vmm-out (cat out-dir "/desktop_hw_vmm"))
             (ent-o (cat out-dir "/desktop_hw_entry.o"))
-            (g1-o (cat out-dir "/desktop_hw_guest.o"))
-            (g2-o (cat out-dir "/desktop_hw_guest_r3.o"))
             (r0c-o (cat out-dir "/desktop_hw_r0_core.o"))
             (r3e-o (cat out-dir "/desktop_hw_r3_entry.o"))
             (gst-out (cat out-dir "/desktop_hw_guest.elf"))
@@ -452,14 +438,15 @@
                            "")
                          (vec 1 "" (res/err-err r-vmm-atom))))
             (_vsh (if (fx= (at r-vmm-aln 0) 0) (r0/emit-vmm-shims-obj vmm-sh-o) nil))
-            (r-vmm (if (fx= (at r-vmm-aln 0) 0)
+            (r-pins (if (fx= (at r-vmm-aln 0) 0)
+                      (sh/exec-timeout 60 nil
+                        (list "./build/alien-run" "--lib-dir" "lib" "examples/alien_os/check_uapi_pins.aln" "desktop") "")
+                      r-vmm-aln))
+            (r-vmm (if (fx= (at r-pins 0) 0)
                      (sh/exec-timeout 60 nil
-                       (list "cc" "-O2" "-std=c11" "-pthread" "-Wall" "-Wextra" "-Werror"
-                             vmm-aln-o vmm-atom-o vmm-sh-o
-                             (cat src-dir "/desktop_hw_vmm.c")
-                             "-lm" "-o" vmm-out)
+                       (list "cc" "-pthread" vmm-aln-o vmm-atom-o vmm-sh-o "-lm" "-o" vmm-out)
                        "")
-                     r-vmm-aln)))
+                     r-pins)))
        (sh/exec-timeout 10 nil (list "rm" "-f" "--" vmm-aln-o vmm-atom-o vmm-sh-o) "")
        (if (not (fx= (at r-vmm 0) 0))
          (progn
@@ -468,31 +455,29 @@
            1)
          (let* ((r-aln (build-alien-leaves-obj out-dir))
                 (r-hal (if (res/ok-p r-aln) (build-hal-leaves-obj out-dir) (res/Err (res/err-err r-aln))))
-                (r-isa (if (res/ok-p r-hal) (build-isa-leaves-obj out-dir) r-hal))
-                (r-r3 (if (res/ok-p r-isa) (build-r3-leaves-obj out-dir) r-isa))
-                (r-ent (if (res/ok-p r-r3) (compile-guest-unit (cat src-dir "/desktop_hw_entry.S") ent-o out-dir) r-r3))
-                (r-g1 (if (res/ok-p r-ent) (compile-guest-unit (cat src-dir "/desktop_hw_guest.c") g1-o out-dir) r-ent))
-                (r-g2 (if (res/ok-p r-g1) (compile-guest-unit (cat src-dir "/desktop_hw_guest_r3.c") g2-o out-dir) r-g1))
-                (_r0c (if (res/ok-p r-g2) (r0/emit-r0-core-obj r0c-o) nil))
-                (_r3e (if (res/ok-p r-g2) (el0/emit-r3-entry-obj r3e-o) nil))
+                (r-isa (if (res/ok-p r-hal) (build-priv-leaves-obj out-dir "xa-dhw-isa-leaves-src" "desktop_hw_isa_leaves" 5
+                                                "forbidden privileged ISA op under --strict-unpriv:") r-hal))
+                (r-isr (if (res/ok-p r-isa) (build-priv-leaves-obj out-dir "xa-dhw-isr-leaves-src" "desktop_hw_isr_leaves" 1
+                                                "requires --strict-unpriv --allow-priv-isa") r-isa))
+                (r-r3 (if (res/ok-p r-isr) (build-r3-leaves-obj out-dir) r-isr))
+                (r-ent (if (res/ok-p r-r3) (assemble-entry (cat src-dir "/desktop_hw_entry.S") ent-o) r-r3))
+                (_r0c (if (res/ok-p r-ent) (r0/emit-r0-core-obj r0c-o) nil))
+                (_r3e (if (res/ok-p r-ent) (el0/emit-r3-entry-obj r3e-o) nil))
                 (aln-o (if (res/ok-p r-aln) (at (res/ok-val r-aln) 0) ""))
                 (galn-o (if (res/ok-p r-aln) (at (res/ok-val r-aln) 1) ""))
                 (hal-o (if (res/ok-p r-hal) (res/ok-val r-hal) ""))
                 (isa-o (if (res/ok-p r-isa) (res/ok-val r-isa) ""))
+                (isr-o (if (res/ok-p r-isr) (res/ok-val r-isr) ""))
                 (r3-o (if (res/ok-p r-r3) (res/ok-val r-r3) ""))
-                (r-ld (if (res/ok-p r-g2)
+                (r-ld (if (res/ok-p r-ent)
                         (sh/exec-timeout 60 nil
                           (list "ld" "-nostdlib" "-T" (cat src-dir "/desktop_hw_guest.ld")
-                                ent-o g1-o g2-o r0c-o r3e-o aln-o galn-o hal-o isa-o r3-o "-o" gst-out)
+                                ent-o r0c-o r3e-o aln-o galn-o hal-o isa-o isr-o r3-o "-o" gst-out)
                           "")
-                        (vec 1 "" (res/err-err r-g2)))))
+                        (vec 1 "" (res/err-err r-ent)))))
            (progn
              (sh/exec-timeout 10 nil
-               (list "rm" "-f" "--" ent-o g1-o g2-o r0c-o r3e-o aln-o hal-o isa-o r3-o
-                     (cat out-dir "/desktop_hw_guest_leaves.elf.h")
-                     (cat out-dir "/desktop_hw_hal_leaves.h") (cat out-dir "/desktop_hw_isa_leaves.h")
-                     (cat out-dir "/desktop_hw_r3_leaves.h"))
-               "")
+               (list "rm" "-f" "--" ent-o r0c-o r3e-o hal-o isa-o isr-o r3-o) "")
              (if (not (fx= (at r-ld 0) 0))
                (progn
                  (print-err (cat "FAIL [build_desktop_hw]: guest build/link failed rc=" (str (at r-ld 0))

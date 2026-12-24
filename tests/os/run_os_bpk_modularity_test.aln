@@ -414,7 +414,8 @@
          (no-s1-sh (dir-no-shadow-p (sh/path-join root "examples/alien_os/boot_stage1") (car s1-cl)
                      (list "stage1.aln" "stage1_test.aln" "stage1_kvm_leaves.aln"
                            "stage1_kvm_vmm_cli.aln" "stage1_kvm_vmm_elf.aln"
-                           "stage1_kvm_vmm_main.aln" "stage1_kvm_vmm_tpm.aln")))
+                           "stage1_kvm_vmm_main.aln" "stage1_kvm_vmm_sys.aln"
+                           "stage1_kvm_vmm_tpm.aln")))
          (no-w-sh (dir-no-shadow-p (sh/path-join root "examples/alien_os") (car w-cl) nil))
          (ok t)
          (ok (chk (equal err "") (cat "M2 Section 2.2/2.3 real closures failed: " err) ok))
