@@ -3,10 +3,13 @@
 
 (module store.sql_eval_ops
   (export take-n drop-list vcat-vec vtake-vec true-const-cond-p eval-hoist-maybe eval-hoist-specs
-          eval-sort-rows eval-sort-rows-limit eval-dedupe eval-sort-keys group-lists eval-compound make-scan-pred make-scan-pred-ex
+          eval-sort-rows eval-sort-rows-limit eval-sort-rows-cmp eval-sort-rows-limit-cmp
+          vheap-sift-down vheap-build vheap-drain
+          eval-dedupe eval-sort-keys group-lists eval-compound
           copy-row-vec distinct-vals count-nonnull core-dist-p core-one-row-p core-hidden-p
           eval-trim-rows eval-filter-rows eval-filter-rows-limit eval-project-rows eval-col-rows eval-values-rows
           eval-group-rows eval-build-hash Jout make-jout jout-rows jout-n jout-scanned eval-jout-add eval-join-cands
+          eval-const-conds-fn eval-having-const-false-fn
           eval-minmax-loop eval-minmax-rep eval-gc-loop eval-minmax-fn eval-lit-rows eval-updated-rows eval-insert-vals)
   (import store.sql_bind)
   (import store.sql_util)
@@ -59,163 +62,6 @@
       ((fx>= n (len a)) a)
       ((fx<= n 0) (vec))
       (t (apply vec (vlist-pre a (fx- n 1) nil)))))
-
-  ;; Evaluates numeric comparison op (7==, 8!=, 9<, 10<=, 11>, 12>=) on two f64s (matching cmp-true).
-  (def- cmp-f64-op ((op i64) (a f64) (b f64)) -> bool
-    (cond
-      ((fx= op 7) (f64= a b))
-      ((fx= op 8) (not (f64= a b)))
-      ((fx= op 9) (f64< a b))
-      ((fx= op 10) (not (f64> a b)))
-      ((fx= op 11) (f64> a b))
-      (t (not (f64< a b)))))
-
-  ;; Evaluates numeric comparison op (7==, 8!=, 9<, 10<=, 11>, 12>=) on two fixnum i64s.
-  (def- cmp-fx-op ((op i64) (a i64) (b i64)) -> bool
-    (cond
-      ((fx= op 7) (fx= a b))
-      ((fx= op 8) (not (fx= a b)))
-      ((fx= op 9) (fx< a b))
-      ((fx= op 10) (fx<= a b))
-      ((fx= op 11) (fx> a b))
-      (t (fx>= a b))))
-
-  ;; Specializes one conjunct (text =/!=/OR or numeric =/!=/</<=/>/>= against constant) to avoid per-row AST dispatch.
-  (def- (compile-one-pred v) ((e (BExpr v)) (text-of (fn (v) (? str))) (null-p (fn (v) bool))
-                              (num-fast (fn (v) (values i64 i64 f64)))
-                              (cmp-slow (fn (i64 v v i64) bool)) (ev-one (fn ((BExpr v) (vec v)) bool))) -> (fn ((vec v)) bool)
-    (match e
-      ((BCmp op a b aff)
-       (if (and (fx>= op 7) (fx<= op 12))
-         (match a
-           ((BCol dp c _af)
-            (if (fx= dp 0)
-              (match b
-                ((BConst cv)
-                 (let ((tgt (funcall text-of cv)))
-                   (cond
-                     ((and tgt (or (fx= op 7) (fx= op 8)))
-                      (lambda ((r (vec v))) -> bool
-                        (let* ((vl (at r c)) (s (funcall text-of vl)))
-                          (cond
-                            (s (let ((eqs (or (eq s tgt) (equal s tgt)))) (if (fx= op 7) eqs (not eqs))))
-                            ((funcall null-p vl) nil)
-                            (t (funcall cmp-slow op vl cv aff))))))
-                     ((not (fx= aff 2))
-                      (bind (ck ci cr) (funcall num-fast cv)
-                        (cond
-                          ((and (fx= ck 1) (fx>= ci -9007199254740991) (fx<= ci 9007199254740991))
-                           (let ((cf (f64 ci)))
-                             (lambda ((r (vec v))) -> bool
-                               (let ((vl (at r c)))
-                                 (bind (vk vi vr) (funcall num-fast vl)
-                                   (cond
-                                     ((fx= vk 1) (cmp-fx-op op vi ci))
-                                     ((fx= vk 2) (cmp-f64-op op vr cf))
-                                     ((fx= vk 0) nil)
-                                     (t (funcall cmp-slow op vl cv aff))))))))
-                          ((fx= ck 2)
-                           (lambda ((r (vec v))) -> bool
-                             (let ((vl (at r c)))
-                               (bind (vk vi vr) (funcall num-fast vl)
-                                 (cond
-                                   ((fx= vk 2) (cmp-f64-op op vr cr))
-                                   ((and (fx= vk 1) (fx>= vi -9007199254740991) (fx<= vi 9007199254740991))
-                                    (cmp-f64-op op (f64 vi) cr))
-                                   ((fx= vk 0) nil)
-                                   (t (funcall cmp-slow op vl cv aff)))))))
-                          (t (lambda ((r (vec v))) -> bool (funcall ev-one e r))))))
-                     (t (lambda ((r (vec v))) -> bool (funcall ev-one e r))))))
-                (_ (lambda ((r (vec v))) -> bool (funcall ev-one e r))))
-              (lambda ((r (vec v))) -> bool (funcall ev-one e r))))
-           (_ (lambda ((r (vec v))) -> bool (funcall ev-one e r))))
-         (lambda ((r (vec v))) -> bool (funcall ev-one e r))))
-      ((BOr l r0)
-       (match l
-         ((BCmp op1 (BCol dp1 c1 _a1) (BConst cv1) af1)
-          (let ((t1 (if (and (fx= op1 7) (fx= dp1 0)) (funcall text-of cv1) nil)))
-            (if t1
-              (match r0
-                ((BCmp op2 (BCol dp2 c2 _a2) (BConst cv2) af2)
-                 (let ((t2 (if (and (fx= op2 7) (fx= dp2 0) (fx= c1 c2)) (funcall text-of cv2) nil)))
-                   (if t2
-                     (lambda ((r (vec v))) -> bool
-                       (let* ((vl (at r c1)) (s (funcall text-of vl)))
-                         (cond
-                           (s (or (eq s t1) (eq s t2) (equal s t1) (equal s t2)))
-                           ((funcall null-p vl) nil)
-                           (t (or (funcall cmp-slow 7 vl cv1 af1) (funcall cmp-slow 7 vl cv2 af2))))))
-                     (lambda ((r (vec v))) -> bool (funcall ev-one e r)))))
-                (_ (lambda ((r (vec v))) -> bool (funcall ev-one e r))))
-              (lambda ((r (vec v))) -> bool (funcall ev-one e r)))))
-         (_ (lambda ((r (vec v))) -> bool (funcall ev-one e r)))))
-      (_ (lambda ((r (vec v))) -> bool (funcall ev-one e r)))))
-
-  ;; Specializes 1..3-conjunct filter lists (text + numeric comparisons) into direct closure predicates (zero AST walk).
-  (def (make-scan-pred-ex v) ((fconds (list (BExpr v))) (text-of (fn (v) (? str))) (null-p (fn (v) bool))
-                              (num-fast (fn (v) (values i64 i64 f64))) (cmp-slow (fn (i64 v v i64) bool))
-                              (ev-one (fn ((BExpr v) (vec v)) bool)) (fallback (fn ((vec v)) bool))) -> (fn ((vec v)) bool)
-    (cond
-      ((null fconds) fallback)
-      ((null (cdr fconds))
-       (compile-one-pred (car fconds) text-of null-p num-fast cmp-slow ev-one))
-      ((null (cdr (cdr fconds)))
-       (let ((p1 (compile-one-pred (car fconds) text-of null-p num-fast cmp-slow ev-one))
-             (p2 (compile-one-pred (car (cdr fconds)) text-of null-p num-fast cmp-slow ev-one)))
-         (lambda ((r (vec v))) -> bool (and (funcall p1 r) (funcall p2 r)))))
-      ((null (cdr (cdr (cdr fconds))))
-       (let ((p1 (compile-one-pred (car fconds) text-of null-p num-fast cmp-slow ev-one))
-             (p2 (compile-one-pred (car (cdr fconds)) text-of null-p num-fast cmp-slow ev-one))
-             (p3 (compile-one-pred (car (cdr (cdr fconds))) text-of null-p num-fast cmp-slow ev-one)))
-         (lambda ((r (vec v))) -> bool (and (funcall p1 r) (funcall p2 r) (funcall p3 r)))))
-      (t fallback)))
-
-  ;; Specializes common single-column text =, !=, and OR-of-= predicates to avoid per-row AST dispatch during scans.
-  (def (make-scan-pred v) ((fconds (list (BExpr v))) (text-of (fn (v) (? str))) (null-p (fn (v) bool))
-                           (cmp-slow (fn (i64 v v i64) bool)) (fallback (fn ((vec v)) bool))) -> (fn ((vec v)) bool)
-    (if (and (pairp fconds) (null (cdr fconds)))
-      (match (car fconds)
-        ((BCmp op a b aff)
-         (if (or (fx= op 7) (fx= op 8))
-           (match a
-             ((BCol dp c _af)
-              (if (fx= dp 0)
-                (match b
-                  ((BConst cv)
-                   (let ((tgt (funcall text-of cv)))
-                     (if tgt
-                       (lambda ((r (vec v))) -> bool
-                         (let* ((vl (at r c)) (s (funcall text-of vl)))
-                           (cond
-                             (s (let ((eqs (or (eq s tgt) (equal s tgt)))) (if (fx= op 7) eqs (not eqs))))
-                             ((funcall null-p vl) nil)
-                             (t (funcall cmp-slow op vl cv aff)))))
-                       fallback)))
-                  (_ fallback))
-                fallback))
-             (_ fallback))
-           fallback))
-        ((BOr l r0)
-         (match l
-           ((BCmp op1 (BCol dp1 c1 _a1) (BConst cv1) af1)
-            (let ((t1 (if (and (fx= op1 7) (fx= dp1 0)) (funcall text-of cv1) nil)))
-              (if t1
-                (match r0
-                  ((BCmp op2 (BCol dp2 c2 _a2) (BConst cv2) af2)
-                   (let ((t2 (if (and (fx= op2 7) (fx= dp2 0) (fx= c1 c2)) (funcall text-of cv2) nil)))
-                     (if t2
-                       (lambda ((r (vec v))) -> bool
-                         (let* ((vl (at r c1)) (s (funcall text-of vl)))
-                           (cond
-                             (s (or (eq s t1) (eq s t2) (equal s t1) (equal s t2)))
-                             ((funcall null-p vl) nil)
-                             (t (or (funcall cmp-slow 7 vl cv1 af1) (funcall cmp-slow 7 vl cv2 af2))))))
-                       fallback)))
-                  (_ fallback))
-                fallback)))
-           (_ fallback)))
-        (_ fallback))
-      fallback))
 
   ;; True when a bound expression has no column references at any depth and no subqueries.
   (def (true-const-cond-p v) ((e (BExpr v))) -> bool
@@ -403,79 +249,79 @@
                          (t (let ((d (funcall cmp x y))) (if desc (fx- 0 d) d))))))
            (if (fx= c 0) (eval-row-cmp a b (cdr keys) np cmp) c))))))
 
-  ;; Stable comparison of indexed rows (a . ia) and (b . ib): breaks ties by original index.
-  (def- (idx-row-gt v) ((a (pair (vec v) i64)) (b (pair (vec v) i64)) (keys (list SortKey))
-                        (np (fn (v) bool)) (cmp (fn (v v) i64))) -> bool
-    (let ((c (eval-row-cmp (car a) (car b) keys np cmp)))
-      (or (fx> c 0) (and (fx= c 0) (fx> (cdr a) (cdr b))))))
+  ;; Stable comparison of (ra . ia) > (rb . ib) under pre-bound row comparator rcmp (breaks ties by original index).
+  (def- (vheap-gt v) ((a (pair (vec v) i64)) (b (pair (vec v) i64)) (rcmp (fn ((vec v) (vec v)) i64))) -> bool
+    (let ((c (funcall rcmp (car a) (car b)))) (or (fx> c 0) (and (fx= c 0) (fx> (cdr a) (cdr b))))))
 
-  ;; Sifts node i down in a pvec max-heap of size k (largest element at index 0).
-  (def- (heap-sift-down v) ((h (pvec (pair (vec v) i64))) (i i64) (k i64) (keys (list SortKey))
-                            (np (fn (v) bool)) (cmp (fn (v v) i64))) -> (pvec (pair (vec v) i64))
-    (let ((l (fx+ (fx* 2 i) 1)))
+  ;; Sifts node i down in a flat affine !vec max-heap of size k (zero pvec allocations!).
+  (def (vheap-sift-down v) ((h (!vec (pair (vec v) i64))) (i i64) (k i64)
+                            (rcmp (fn ((vec v) (vec v)) i64))) -> (!vec (pair (vec v) i64))
+    (let ((l (fx+ (fxshl i 1) 1)))
       (if (fx>= l k)
         h
         (let* ((r (fx+ l 1))
-               (vl (pvec-ref h l))
-               (best (if (and (fx< r k) (idx-row-gt (pvec-ref h r) vl keys np cmp)) r l))
-               (vi (pvec-ref h i))
-               (vb (pvec-ref h best)))
-          (if (idx-row-gt vb vi keys np cmp)
-            (heap-sift-down (pvec-set (pvec-set h i vb) best vi) best k keys np cmp)
+               (vl (vec-ref h l))
+               (best (if (and (fx< r k) (vheap-gt (vec-ref h r) vl rcmp)) r l))
+               (vi (vec-ref h i))
+               (vb (if (fx= best l) vl (vec-ref h r))))
+          (if (vheap-gt vb vi rcmp)
+            (vheap-sift-down (vec-set (vec-set h i vb) best vi) best k rcmp)
             h)))))
 
-  ;; Builds a max-heap from indices i down to 0.
-  (def- (heap-build v) ((h (pvec (pair (vec v) i64))) (i i64) (k i64) (keys (list SortKey))
-                        (np (fn (v) bool)) (cmp (fn (v v) i64))) -> (pvec (pair (vec v) i64))
-    (if (fx< i 0)
-      h
-      (heap-build (heap-sift-down h i k keys np cmp) (fx- i 1) k keys np cmp)))
+  ;; Builds an affine !vec max-heap from indices i down to 0.
+  (def (vheap-build v) ((h (!vec (pair (vec v) i64))) (i i64) (k i64)
+                        (rcmp (fn ((vec v) (vec v)) i64))) -> (!vec (pair (vec v) i64))
+    (if (fx< i 0) h (vheap-build (vheap-sift-down h i k rcmp) (fx- i 1) k rcmp)))
 
-  ;; Collects the first k rows paired with their original indices into a pvec, returning (values heap rest).
-  (def- (take-indexed-pvec v) ((xs (list (vec v))) (idx i64) (k i64) (h (pvec (pair (vec v) i64))))
-                              -> (values (pvec (pair (vec v) i64)) (list (vec v)))
-    (if (or (fx<= k 0) (null xs))
-      (values h xs)
-      (take-indexed-pvec (cdr xs) (fx+ idx 1) (fx- k 1) (pvec-push h (cons (car xs) idx)))))
+  ;; Fills affine !vec h with the first k rows of xs and returns the remaining rows via tail call into scan+drain.
+  (def- (vheap-fill-run v) ((xs (list (vec v))) (idx i64) (k i64) (h (!vec (pair (vec v) i64)))
+                            (rcmp (fn ((vec v) (vec v)) i64))) -> (list (vec v))
+    (if (or (fx>= idx k) (null xs))
+      (let* (((h1 (!vec (pair (vec v) i64))) (vheap-build h (fx- (fxshr idx 1) 1) idx rcmp))
+             ((h2 (!vec (pair (vec v) i64))) (vheap-scan xs idx h1 idx rcmp)))
+        (vheap-drain h2 idx rcmp nil))
+      (vheap-fill-run (cdr xs) (fx+ idx 1) k (vec-set h idx (cons (car xs) idx)) rcmp)))
 
-  ;; Streams remaining rows through the k-element max-heap, replacing root whenever a strictly smaller element arrives.
-  (def- (heap-scan v) ((xs (list (vec v))) (idx i64) (h (pvec (pair (vec v) i64))) (k i64)
-                       (keys (list SortKey)) (np (fn (v) bool)) (cmp (fn (v v) i64))) -> (pvec (pair (vec v) i64))
+  ;; Streams remaining rows through the k-element affine !vec max-heap (zero allocation on rejected rows!).
+  (def- (vheap-scan v) ((xs (list (vec v))) (idx i64) (h (!vec (pair (vec v) i64))) (k i64)
+                        (rcmp (fn ((vec v) (vec v)) i64))) -> (!vec (pair (vec v) i64))
     (if (null xs)
       h
-      (let* ((row (car xs))
-             (top (pvec-ref h 0))
-             (c (eval-row-cmp (car top) row keys np cmp)))
-        (if (fx> c 0)
-          (heap-scan (cdr xs) (fx+ idx 1) (heap-sift-down (pvec-set h 0 (cons row idx)) 0 k keys np cmp) k keys np cmp)
-          (heap-scan (cdr xs) (fx+ idx 1) h k keys np cmp)))))
+      (let ((row (car xs)))
+        (if (fx> (funcall rcmp (car (vec-ref h 0)) row) 0)
+          (vheap-scan (cdr xs) (fx+ idx 1) (vheap-sift-down (vec-set h 0 (cons row idx)) 0 k rcmp) k rcmp)
+          (vheap-scan (cdr xs) (fx+ idx 1) h k rcmp)))))
 
-  ;; Extracts elements of the k-element max-heap in sorted ascending order by repeated root extraction.
-  (def- (heap-drain v) ((h (pvec (pair (vec v) i64))) (rem i64) (keys (list SortKey))
-                        (np (fn (v) bool)) (cmp (fn (v v) i64)) (acc (list (vec v)))) -> (list (vec v))
+  ;; Drains the k-element affine !vec max-heap into sorted ascending row list.
+  (def (vheap-drain v) ((h (!vec (pair (vec v) i64))) (rem i64)
+                        (rcmp (fn ((vec v) (vec v)) i64)) (acc (list (vec v)))) -> (list (vec v))
     (if (fx<= rem 0)
       acc
-      (let* ((mx (pvec-ref h 0))
-             (last (fx- rem 1)))
+      (let ((mx (vec-ref h 0)) (last (fx- rem 1)))
         (if (fx= last 0)
           (cons (car mx) acc)
-          (let* ((lv (pvec-ref h last))
-                 (h1 (heap-sift-down (pvec-set h 0 lv) 0 last keys np cmp)))
-            (heap-drain h1 last keys np cmp (cons (car mx) acc)))))))
+          (let ((lv (vec-ref h last)))
+            (vheap-drain (vheap-sift-down (vec-set h 0 lv) 0 last rcmp) last rcmp (cons (car mx) acc)))))))
+
+  ;; Stable merge sort of n rows under a pre-compiled single row comparator rcmp.
+  (def (eval-sort-rows-cmp v) ((xs (list (vec v))) (n i64) (rcmp (fn ((vec v) (vec v)) i64))) -> (list (vec v))
+    (merge-sort xs n rcmp))
+
+  ;; Stable top-need sort of n rows under a pre-compiled single row comparator rcmp (uses zero-alloc affine !vec max-heap).
+  (def (eval-sort-rows-limit-cmp v) ((xs (list (vec v))) (n i64) (need i64)
+                                     (rcmp (fn ((vec v) (vec v)) i64))) -> (list (vec v))
+    (if (and (fx> need 0) (fx<= need 512) (fx> n (fx* need 2)))
+      (vheap-fill-run xs 0 need (vec-make need (cons (vec) 0)) rcmp)
+      (merge-sort xs n rcmp)))
 
   ;; Stable merge sort of n rows under the sort keys.
   (def (eval-sort-rows v) ((xs (list (vec v))) (n i64) (keys (list SortKey)) (np (fn (v) bool)) (cmp (fn (v v) i64))) -> (list (vec v))
     (merge-sort xs n (lambda ((a (vec v)) (b (vec v))) -> i64 (eval-row-cmp a b keys np cmp))))
 
-  ;; Stable top-need sort of n rows under keys: uses an O(N log need) max-heap when need is small, else full merge sort.
+  ;; Stable top-need sort of n rows under keys: uses an O(N log need) affine !vec max-heap when need is small, else merge sort.
   (def (eval-sort-rows-limit v) ((xs (list (vec v))) (n i64) (need i64) (keys (list SortKey))
                                  (np (fn (v) bool)) (cmp (fn (v v) i64))) -> (list (vec v))
-    (if (and (fx> need 0) (fx<= need 512) (fx> n (fx* need 2)))
-      (bind (h0 rest) (take-indexed-pvec xs 0 need (pvec-empty))
-        (let* ((h1 (heap-build h0 (fx- (fxshr need 1) 1) need keys np cmp))
-               (h2 (heap-scan rest need h1 need keys np cmp)))
-          (heap-drain h2 need keys np cmp nil)))
-      (eval-sort-rows xs n keys np cmp)))
+    (eval-sort-rows-limit-cmp xs n need (lambda ((a (vec v)) (b (vec v))) -> i64 (eval-row-cmp a b keys np cmp))))
 
   ;; Ascending sort keys over the first n columns.
   (def- all-keys ((i i64) (n i64) (acc (list SortKey))) -> (list SortKey)
@@ -707,4 +553,22 @@
     (let* ((sets (count-sets ops 0)) (acc (funcall prod (car terms) need 0 srt sets)))
       (match (comp-loop (CBag (reverse acc) (length acc)) (cdr terms) ops sets n srt need kf np cmp prod chk)
         ((CSet m) (eval-set-sorted m n np cmp))
-        ((CBag rev _c) (reverse rev))))))
+        ((CBag rev _c) (reverse rev)))))
+
+  ;; Evaluates non-subquery row-independent conjuncts once, left to right, before scanning or joining.
+  (def (eval-const-conds-fn v) ((cs (list (BExpr v))) (ev-true-empty (fn ((BExpr v)) bool)) (acc (list (BExpr v))))
+                               -> (values bool (list (BExpr v)))
+    (if (null cs) (values t (reverse acc))
+      (let ((c (car cs)))
+        (if (const-cond-p c)
+          (if (funcall ev-true-empty c) (eval-const-conds-fn (cdr cs) ev-true-empty acc) (values nil nil))
+          (eval-const-conds-fn (cdr cs) ev-true-empty (cons c acc))))))
+
+  ;; True when a safe truly constant HAVING conjunct before any risky conjunct evaluates false.
+  (def (eval-having-const-false-fn v) ((hs (list (BExpr v))) (ops (BindOps v)) (lit-false (fn ((BExpr v)) bool))
+                                       (ev-true-empty (fn ((BExpr v)) bool))) -> bool
+    (cond
+      ((null hs) nil)
+      ((risky-p ops (car hs)) nil)
+      ((and (true-const-cond-p (car hs)) (not (funcall lit-false (car hs))) (not (funcall ev-true-empty (car hs)))) t)
+      (t (eval-having-const-false-fn (cdr hs) ops lit-false ev-true-empty)))))

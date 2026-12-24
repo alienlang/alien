@@ -3,7 +3,7 @@
 
 (module store.sql_text
   (export split-on char-count skip-chars ascii-case substr-adjust char-list trim-left trim-right trim-span count-occ
-          like-match like-match-eval char-count-all)
+          like-match like-match-eval char-count-all substr-eval instr-eval replace-eval)
 
   ;; Pieces of s between occurrences of non-empty sep (returns tail as a single piece if sep is empty).
   (def split-on ((s str) (sep str) (i i64) (acc (list str))) -> (list str)
@@ -321,4 +321,22 @@
 
   ;; Number of UTF-8 characters in s[i, n), NUL bytes included.
   (def char-count-all ((s str) (i i64) (n i64) (k i64)) -> i64
-    (if (fx>= i n) k (char-count-all s (fx+ i (char-len s i n)) n (fx+ k 1)))))
+    (if (fx>= i n) k (char-count-all s (fx+ i (char-len s i n)) n (fx+ k 1))))
+
+  ;; Evaluates SQLite substr(s, p1a, p2a) using UTF-8 character offsets.
+  (def substr-eval ((s str) (p1a i64) (p2a i64)) -> str
+    (let* ((n (len s)) (slen (if (fx< p1a 0) (char-count s 0 n 0) 0)) (neg2 (fx< p2a 0)) (p2b (if neg2 (fx- 0 p2a) p2a)))
+      (bind (p1 p2) (substr-adjust p1a p2b slen)
+        (bind (q1 q2) (if neg2 (let ((r1 (fx- p1 p2))) (if (fx< r1 0) (values 0 (fx+ p2 r1)) (values r1 p2))) (values p1 p2))
+          (let* ((st (skip-chars s 0 n q1)) (en (skip-chars s st n q2))) (sub s st en))))))
+
+  ;; Evaluates SQLite instr(s, f): 1-based UTF-8 character position (counting NUL), or 0.
+  (def instr-eval ((s str) (f str)) -> i64
+    (let ((k (string-find s f 0))) (if (fx< k 0) 0 (fx+ 1 (char-count-all (sub s 0 k) 0 k 0)))))
+
+  ;; Evaluates SQLite replace(xs, ys, zs) under max-len, returning (values ok result).
+  (def replace-eval ((xs str) (ys str) (zs str) (max-len i64)) -> (values bool str)
+    (let ((k (count-occ xs ys 0 0)))
+      (if (> (+ (- (len xs) (* k (len ys))) (* k (len zs))) max-len)
+        (values nil "")
+        (values t (string-join (split-on xs ys 0 nil) zs))))))
