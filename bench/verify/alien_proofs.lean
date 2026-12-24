@@ -2,7 +2,7 @@
 -- Verified with Lean 4 Init only: zero Mathlib, zero custom axioms, zero sorryAx.
 import alien_extracted
 
-open AlienExtracted
+open AlienPrelude AlienExtracted
 
 namespace AlienProofs
 
