@@ -4997,12 +4997,12 @@ verify-provenance: build/alien-compiler build/alien build/alien-run
 	build/alien-run --lib-dir lib tests/tooling/lean_provenance_test.aln
 
 # Standalone Workload 5 runner invoked by both `make verify` and sharded CI (single source of truth).
-run-verify-core: build/alien-compiler build/alien-lean build/alien-opt build/alien-ir-verify build/alien-run build/alien-runner
+run-verify-core: build/alien-compiler build/alien build/alien-lean build/alien-opt build/alien-ir-verify build/alien-run build/alien-runner
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./bench/verify/run-mutants.aln --self-test
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" VERIFY_JOBS="$(VERIFY_JOBS)" UPDATE_BENCH_DOCS="$${UPDATE_BENCH_DOCS:-1}" ./bench/verify/run_verify.aln
 
 verify: all verify-acr verify-tv verify-ml verify-moe verify-crypto verify-mvc verify-domains verify-browser-render verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-dns-checked verify-ws-checked verify-asn1-checked verify-quic-checked verify-tls13-checked verify-http2-checked verify-cbor-checked verify-proto-checked verify-msgpack-checked verify-jwt-checked verify-http1-checked verify-uri-checked verify-pem-checked verify-x509-checked verify-cose-checked verify-multipart-checked verify-ssh-checked verify-elf-checked verify-png-checked verify-tar-checked verify-zip-checked verify-gzip-checked verify-xaoa-checked verify-gif-checked verify-wav-checked verify-bmp-checked verify-webp-checked verify-zstd-checked verify-lz4-checked verify-flac-checked verify-jpeg-checked verify-bzip2-checked verify-xz-checked verify-ttf-checked verify-pe-checked verify-snappy-checked verify-macho-checked verify-sqlite-checked verify-ogg-checked verify-mp4-checked verify-pcap-checked verify-net-pkt-checked verify-rtp-rtcp-checked verify-tv-x86 verify-tv-validators verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-os-capstone verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt verify-game verify-ml-mobile verify-diffusion verify-os-whole-access verify-alienvault verify-otel verify-train verify-vlm verify-dw-gpu verify-typed-support verify-typed-pilot verify-provenance
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./bench/verify/run-mutants.aln --self-test
 	@$(MAKE) --no-print-directory run-verify-core UPDATE_BENCH_DOCS="$${UPDATE_BENCH_DOCS:-1}" VERIFY_JOBS="$(VERIFY_JOBS)"
 
 # Run 7-language head-to-head benchmark (Alien vs Python vs Node.js vs C vs Rust vs Go vs Erlang)
