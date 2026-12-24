@@ -1,0 +1,192 @@
+;;; tests/db/chaos_env_helpers_test.aln -- Unit & regression tests for Issue #22 DB fixes.
+;;; Covers PATH-first `node` discovery, missing `/usr/local/bin/node` fallbacks, Darwin
+;;; `resolve-self-exe` fallback (no `LispError: Runtime type error`), portable `open-fd-count`,
+;;; and `acr_dist_alnr` Darwin `--pid` + `dist-alnr-kill9` safety.
+;;; Runs under `--acr --strict-types -O2`.
+
+(import result :as res)
+(import chaos_env_helpers :as ce)
+(import db.acr_dist_alnr :as da)
+(import db.acr_dist_alnr_node :as dn)
+
+;; Record one assertion, returning 0 on pass or 1 on fail.
+(def- chk ((label str) (ok bool) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [OK] " label)) 0)
+    (progn (print (cat "  [FAIL] " label ": " detail)) 1)))
+
+;; Create an executable shell stub at `path`.
+(def- make-exec-stub ((path str)) -> bool (!fs !exec)
+  (let* ((_w (write-file path "#!/bin/sh\necho stub\n"))
+         (c (sys-exec (list "chmod" "755" path) "")))
+    (fx= (at c 0) 0)))
+
+;; Test PATH-first `find-node` and `find-tool` via child processes with controlled `PATH`.
+(def- test-path-first-and-fallbacks ((exe str) (base str)) -> i64 (!fs !fs-ro !io !exec)
+  (let* ((fake-bin (cat base "/fake_bin"))
+         (alt-bin (cat base "/alt_bin"))
+         (noexec-dir (cat base "/noexec_dir"))
+         (_m (sys-exec (list "mkdir" "-p" fake-bin alt-bin noexec-dir) ""))
+         (fake-node (cat fake-bin "/node"))
+         (fake-tool (cat fake-bin "/issue22_tool_x"))
+         (alt-tool (cat alt-bin "/issue22_tool_x"))
+         (nonexec (cat noexec-dir "/issue22_tool_x"))
+         (_s1 (make-exec-stub fake-node))
+         (_s2 (make-exec-stub fake-tool))
+         (_s3 (make-exec-stub alt-tool))
+         (_w0 (write-file nonexec "#!/bin/sh\necho nope\n"))
+         (_c0 (sys-exec (list "chmod" "644" nonexec) ""))
+         ;; Child 1: fake PATH overrides /usr/local/bin/node.
+         (r1 (sys-exec
+               (list "env" (cat "PATH=" fake-bin ":/usr/local/bin:/usr/bin:/bin")
+                     exe "--call" "main" "--" "--probe-node")
+               ""))
+         (o1 (at r1 1))
+         (f1 (chk "find-node prefers PATH over /usr/local/bin/node"
+               (and (fx= (at r1 0) 0) (fx>= (string-find o1 (cat "NODE=" fake-node "\n") 0) 0))
+               (cat "rc=" (str (at r1 0)) " out=" o1)))
+         ;; Child 2: custom tool found via PATH when absent from /usr/local/bin.
+         (r2 (sys-exec
+               (list "env" (cat "PATH=" fake-bin ":/usr/bin:/bin")
+                     exe "--call" "main" "--" "--probe-tool" "issue22_tool_x" alt-tool)
+               ""))
+         (o2 (at r2 1))
+         (f2 (chk "find-tool resolves PATH hit before fallback"
+               (and (fx= (at r2 0) 0) (fx>= (string-find o2 (cat "TOOL=" fake-tool "\n") 0) 0))
+               (cat "rc=" (str (at r2 0)) " out=" o2)))
+         ;; Child 3: missing from PATH -> skips missing/non-exec/dir fallbacks, picks alt-tool.
+         (r3 (sys-exec
+               (list "env" "PATH=/usr/bin:/bin"
+                     exe "--call" "main" "--" "--probe-tool" "issue22_tool_x"
+                     (cat base "/missing_node") nonexec noexec-dir alt-tool)
+               ""))
+         (o3 (at r3 1))
+         (f3 (chk "find-tool skips missing/non-exec/dir and uses valid fallback"
+               (and (fx= (at r3 0) 0) (fx>= (string-find o3 (cat "TOOL=" alt-tool "\n") 0) 0))
+               (cat "rc=" (str (at r3 0)) " out=" o3)))
+         ;; Child 4: missing from PATH and all fallbacks -> returns empty string cleanly.
+         (r4 (sys-exec
+               (list "env" "PATH=/usr/bin:/bin"
+                     exe "--call" "main" "--" "--probe-tool" "issue22_missing_xyz"
+                     (cat base "/nope1") nonexec)
+               ""))
+         (o4 (at r4 1))
+         (f4 (chk "find-tool returns empty string when tool absent everywhere"
+               (and (fx= (at r4 0) 0) (fx>= (string-find o4 "TOOL=\n" 0) 0))
+               (cat "rc=" (str (at r4 0)) " out=" o4)))
+         ;; Direct unit checks on exec-file-p and slash-bearing tool name.
+         (f5 (chk "exec-file-p rejects empty, dir, and chmod-644 file"
+               (and (not (ce/exec-file-p ""))
+                    (not (ce/exec-file-p noexec-dir))
+                    (not (ce/exec-file-p nonexec))
+                    (ce/exec-file-p alt-tool))
+               "exec-file-p predicate mismatch"))
+         (f6 (chk "find-tool with '/' in name skips PATH and checks fallbacks"
+               (equal (ce/find-tool fake-tool (list nonexec alt-tool)) alt-tool)
+               "slash-name fallback mismatch")))
+    (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 f6)))))))
+
+;; Test Darwin `resolve-self-exe-from` (missing `/proc/self/exe`) and `open-fd-count-from`.
+(def- test-self-exe-and-fds ((exe str) (base str)) -> i64 (!fs !fs-ro !io !exec !try)
+  (let* ((rel-dir (cat base "/rel_sub"))
+         (_m (sys-exec (list "mkdir" "-p" rel-dir) ""))
+         (rel-bin (cat rel-dir "/my_prog"))
+         (_s (make-exec-stub rel-bin))
+         (noexec (cat rel-dir "/not_exec"))
+         (_w (write-file noexec "x"))
+         (_c (sys-exec (list "chmod" "644" noexec) ""))
+         ;; 1. Missing /proc/self/exe (Darwin: rl=nil) + absolute argv0 -> returns argv0.
+         (e1 (ce/resolve-self-exe-from nil (list exe) base))
+         (f1 (chk "Darwin rl=nil + absolute argv0 resolves cleanly"
+               (equal e1 exe) (cat "got=" e1)))
+         ;; 2. Missing /proc/self/exe + relative argv0 -> resolves via cwd.
+         (e2 (ce/resolve-self-exe-from nil (list "rel_sub/my_prog") base))
+         (f2 (chk "Darwin rl=nil + relative argv0 resolves via cwd"
+               (equal e2 rel-bin) (cat "got=" e2)))
+         ;; 3. Missing /proc/self/exe + bare argv0 on PATH -> resolves via PATH.
+         (e3 (ce/resolve-self-exe-from nil (list "sh") base))
+         (f3 (chk "Darwin rl=nil + bare argv0 resolves via PATH"
+               (and (fx> (len e3) 0) (ce/exec-file-p e3)) (cat "got=" e3)))
+         ;; 4. Valid /proc/self/exe preferred over argv0.
+         (e4 (ce/resolve-self-exe-from exe (list rel-bin) base))
+         (f4 (chk "Linux valid /proc/self/exe preferred" (equal e4 exe) (cat "got=" e4)))
+         ;; 5. Missing /proc/self/exe + empty/non-exec argv0 -> "" (never nil / type error).
+         (e5 (ce/resolve-self-exe-from nil nil base))
+         (e6 (ce/resolve-self-exe-from nil (list noexec) base))
+         (f5 (chk "unresolvable self-exe returns empty string cleanly"
+               (and (equal e5 "") (equal e6 "")) (cat "e5=" e5 " e6=" e6)))
+         ;; 6. Portable open-fd-count uses primary and falls back to /dev/fd when absent.
+         (fd-pri (ce/open-fd-count-from "/proc/self/fd" "/nonexistent/fd2"))
+         (fd-dev (ce/open-fd-count-from "/nonexistent/proc/self/fd" "/dev/fd"))
+         (fd-live (ce/open-fd-count))
+         (f6 (chk "open-fd-count uses primary and falls back to /dev/fd"
+               (and (fx> fd-pri 0) (fx> fd-dev 0) (fx> fd-live 0))
+               (cat "pri=" (str fd-pri) " dev=" (str fd-dev) " live=" (str fd-live))))
+         ;; 7. Both fd dirs absent -> clear diagnostic error, not Runtime type error.
+         (fd-err (res/from-try
+                   (xa-try (lambda () -> i64
+                             (ce/open-fd-count-from "/nonexistent/fd1" "/nonexistent/fd2")))))
+         (f7 (chk "open-fd-count raises clear diagnostic when both dirs absent"
+               (match fd-err
+                 ((res/Err msg) (fx>= (string-find msg "cannot inspect open fds" 0) 0))
+                 ((res/Ok _) nil))
+               "expected clear error diagnostic")))
+    (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 f7))))))))
+
+;; Verify `acr_dist_alnr` launches with `--pid`, reports valid PID, and handles `kill9`.
+(def- test-dist-alnr-pid-and-kill9 ((exe str) (base str))
+    -> i64 (!fs !fs-ro !io !actors !try !exec)
+  (let* ((cdir (cat base "/dist_pid"))
+         (cl-r (da/dist-alnr-launch exe cdir 1 0 1 0 nil 1024)))
+    (match cl-r
+      ((res/Err e) (chk "dist-alnr-launch with --pid wrapper" nil e))
+      ((res/Ok cl)
+       (let* ((p0 (da/dist-alnr-proc cl 0 0))
+              (pid (if (null p0) "" (da/danproc-pid p0)))
+              (f1 (chk "dist-alnr node reports valid non-zero PID"
+                    (and (fx> (len pid) 0) (not (equal pid "0")))
+                    (cat "pid=" pid)))
+              (miss (da/dist-alnr-kill9 cl 9 9))
+              (f2 (chk "dist-alnr-kill9 on missing replica returns -1 safely"
+                    (fx= (cdr miss) -1) (cat "rc=" (str (cdr miss)))))
+              (kl (da/dist-alnr-kill9 cl 0 0))
+              (f3 (chk "dist-alnr-kill9 kills exact child with rc=137"
+                    (fx= (cdr kl) 137) (cat "rc=" (str (cdr kl)))))
+              (_sd (da/dist-alnr-shutdown (car kl))))
+         (fx+ f1 (fx+ f2 f3)))))))
+
+;; Run all chaos env helper tests inside a private mktemp directory with guaranteed cleanup.
+(def- run-suite () -> i64 (!fs !fs-ro !io !actors !try !exec)
+  (let* ((mk (sys-exec (list "mktemp" "-d" "-t" "chaos-env-test.XXXXXXXX") ""))
+         ((out str) (at mk 1)))
+    (if (or (not (fx= (at mk 0) 0)) (fx< (len out) 2))
+      (error "mktemp -d failed")
+      (let* ((base (sub out 0 (fx- (len out) 1)))
+             (r (res/from-try
+                  (xa-try (lambda () -> i64
+                            (let* ((exe (ce/resolve-self-exe))
+                                   (f1 (test-path-first-and-fallbacks exe base))
+                                   (f2 (test-self-exe-and-fds exe base))
+                                   (f3 (test-dist-alnr-pid-and-kill9 exe base)))
+                              (fx+ f1 (fx+ f2 f3)))))))
+             (_k (xa-try (lambda () (sys-exec (list "pkill" "-9" "-f" base) ""))))
+             (rm (sys-exec (list "rm" "-rf" "--" base) "")))
+        (match r
+          ((res/Err e) (progn (print (cat "[FAIL] uncaught: " e)) 1))
+          ((res/Ok fails)
+           (let ((clean (and (fx= (at rm 0) 0) (null (sys-lstat base)))))
+             (print (cat "chaos_env_helpers_test: "
+                         (if (and (fx= fails 0) clean) "ALL PASSED (16/16)"
+                           (cat "FAILED (" (str fails) " failures, clean=" (str clean) ")"))))
+             (if (and (fx= fails 0) clean) 0 1))))))))
+
+;; Shared entry point for suite driver, child PATH probes, and `--dan-node` shard children.
+(def main () -> i64 (!fs !fs-ro !io !actors !try !exec)
+  (let ((args (cli-args)))
+    (cond
+      ((da/dist-alnr-child-p args) (dn/dan-node-main (cdr args)))
+      ((and (pairp args) (equal (car args) "--probe-node"))
+       (progn (print (cat "NODE=" (ce/find-node))) 0))
+      ((and (pairp args) (equal (car args) "--probe-tool") (pairp (cdr args)))
+       (progn (print (cat "TOOL=" (ce/find-tool (car (cdr args)) (cdr (cdr args))))) 0))
+      (t (run-suite)))))

@@ -1,0 +1,194 @@
+#!/usr/bin/env alien-run
+;;; tests/tooling/alien_lean_out_tmpdir_test.aln -- Issue #22 alien-lean --out TMPDIR tests.
+;;; verifies `alien-lean --out` allows symlinked `$TMPDIR` ancestors (modeling macOS
+;;; `/var -> /private/var`) while still rejecting `..` traversal, symlinked subdirs/targets,
+;;; prefix collisions, `TMPDIR=/` bypasses, and input aliasing.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Locate repository root containing `Makefile` and `tools/xa_lean.aln`.
+(def- find-repo-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((and (sh/file-p (sh/path-join dir "Makefile"))
+          (sh/file-p (sh/path-join dir "tools/xa_lean.aln")))
+     dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-repo-root p))))))
+
+;; Record one assertion outcome, printing `[OK]` or `[FAIL]` and returning 0 or 1.
+(def- chk ((label str) (ok bool) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [OK] " label)) 0)
+    (progn (print-err (cat "  [FAIL] " label ": " detail)) 1)))
+
+;; Run `build/alien-lean` with an explicit `TMPDIR` override (or unset when `td` is nil).
+(def- run-lean ((lean-bin str) (td (? str)) (args (list str))) -> (tuple i64 str str) !exec
+  (sh/exec-env (list (cons "TMPDIR" td)) (cons lean-bin args) ""))
+
+;; Assert `alien-lean` succeeded and created `out-path` containing `want`.
+(def- chk-ok ((label str) (res (tuple i64 str str)) (out-path str) (want str))
+    -> i64 (!io !fs-ro)
+  (let* ((rc (at res 0))
+         (body (if (and (fx= rc 0) (sh/file-p out-path)) (read-file out-path) ""))
+         (ok (and (fx= rc 0) (s/contains body want))))
+    (chk label ok (cat "rc=" (str rc) " err=" (s/trim (at res 2))))))
+
+;; Assert `alien-lean` failed with diagnostic containing `want-err`.
+(def- chk-rej ((label str) (res (tuple i64 str str)) (want-err str) (extra-ok bool)) -> i64 !io
+  (let* ((rc (at res 0))
+         (msg (cat (at res 1) "\n" (at res 2)))
+         (ok (and (not (fx= rc 0)) (s/contains msg want-err) extra-ok)))
+    (chk label ok (cat "rc=" (str rc) " extra=" (str extra-ok) " msg=" (s/trim msg)))))
+
+;; Create symlink `link-path -> target` using `/bin/ln -s`.
+(def- make-sym ((target str) (link-path str)) -> bool !exec
+  (fx= (at (sh/exec-cmd (list "/bin/ln" "-s" target link-path) "") 0) 0))
+
+;; Run positive tests covering macOS-like symlinked `TMPDIR` (`var_link -> private_var_real`).
+(def- run-positive-cases ((lean-bin str) (base str) (in-aln str) (as-aln str)
+                          (var-link str) (sym-td str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((o1 (cat sym-td "/foo.lean"))
+         (r1 (run-lean lean-bin sym-td (list "--file" in-aln "--out" o1)))
+         (f1 (chk-ok "symlinked TMPDIR ancestor (--file --out)" r1 o1
+               "namespace AlienExtracted"))
+         (o2 (cat sym-td "//bar.lean"))
+         (r2 (run-lean lean-bin (cat var-link "//folders//xx/T/")
+               (list "--file" in-aln "--out" o2)))
+         (f2 (chk-ok "double-slash & trailing-slash TMPDIR + // in --out" r2
+               (cat sym-td "/bar.lean") "namespace AlienExtracted"))
+         (sub-dir (cat var-link "/sub_real"))
+         (_ms (sh/mkdir-p sub-dir))
+         (o3 (cat sub-dir "/nested.lean"))
+         (r3 (run-lean lean-bin var-link (list "--file" in-aln "--out" o3)))
+         (f3 (chk-ok "direct symlinked TMPDIR + real subdir" r3 o3 "namespace AlienExtracted"))
+         (o4 (cat sym-td "/foo..bar.lean"))
+         (r4 (run-lean lean-bin sym-td (list "--file" in-aln "--out" o4)))
+         (f4 (chk-ok "filename with internal '..' allowed" r4 o4 "namespace AlienExtracted"))
+         (o5 (cat sym-td "/pre.lean"))
+         (r5 (run-lean lean-bin sym-td (list "--emit-prelude" "--out" o5)))
+         (f5 (chk-ok "--emit-prelude under symlinked TMPDIR" r5 o5 "AlienPrelude"))
+         (o6 (cat sym-td "/as_out.lean"))
+         (r6 (run-lean lean-bin sym-td (list "--alien-s" "--file" as-aln "--out" o6)))
+         (f6 (chk-ok "--alien-s under symlinked TMPDIR" r6 o6 "AlienSExtracted"))
+         (o7 (cat sym-td "/./dot_ok.lean"))
+         (r7 (run-lean lean-bin sym-td (list "--file" in-aln "--out" o7)))
+         (f7 (chk-ok "benign '.' segment under symlinked TMPDIR" r7 (cat sym-td "/dot_ok.lean")
+               "namespace AlienExtracted"))
+         (o8 (cat base "/plain_out.lean"))
+         (r8 (run-lean lean-bin nil (list "--file" in-aln "--out" o8)))
+         (f8 (chk-ok "normal non-symlink --out still works" r8 o8 "namespace AlienExtracted")))
+    (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 f8)))))))))
+
+;; Run adversarial negative tests proving traversal, symlink escape, and bypass attempts fail.
+(def- run-negative-cases ((lean-bin str) (base str) (in-aln str) (real-td str)
+                          (var-link str) (sym-td str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((outside (cat base "/outside_dir"))
+         (_mo (sh/mkdir-p outside))
+         (esc1 (cat base "/private_var_real/folders/xx/escape1.lean"))
+         (r1 (run-lean lean-bin sym-td
+               (list "--file" in-aln "--out" (cat sym-td "/../escape1.lean"))))
+         (f1 (chk-rej "reject '..' escaping symlinked TMPDIR" r1 "Security error"
+               (not (sh/exists-p esc1))))
+         (esc2 (cat base "/private_var_real/folders/escape2.lean"))
+         (r2 (run-lean lean-bin sym-td
+               (list "--file" in-aln "--out" (cat sym-td "/sub/../../escape2.lean"))))
+         (f2 (chk-rej "reject mid-path '..' escaping TMPDIR" r2 "Security error"
+               (not (sh/exists-p esc2))))
+         (evil-sub (cat sym-td "/evil_sub"))
+         (_l1 (make-sym outside evil-sub))
+         (r3 (run-lean lean-bin sym-td
+               (list "--file" in-aln "--out" (cat evil-sub "/pwn.lean"))))
+         (f3 (chk-rej "reject symlinked subdir inside symlinked TMPDIR" r3 "Security error"
+               (not (sh/exists-p (cat outside "/pwn.lean")))))
+         (victim (cat outside "/victim.txt"))
+         (_wv (write-file victim "KEEP"))
+         (sym-leaf (cat sym-td "/sym_leaf.lean"))
+         (_l2 (make-sym victim sym-leaf))
+         (r4 (run-lean lean-bin sym-td (list "--file" in-aln "--out" sym-leaf)))
+         (f4 (chk-rej "reject symlinked leaf inside symlinked TMPDIR" r4 "Security error"
+               (equal (read-file victim) "KEEP")))
+         (sib-real (cat base "/private_var_real/folders/xx/T_other"))
+         (_msib (sh/mkdir-p sib-real))
+         (sib-sym (cat var-link "/folders/xx/T_other"))
+         (r5 (run-lean lean-bin sym-td
+               (list "--file" in-aln "--out" (cat sib-sym "/pwn2.lean"))))
+         (f5 (chk-rej "reject TMPDIR prefix collision on real sibling dir" r5 "Security error"
+               (not (sh/exists-p (cat sib-real "/pwn2.lean")))))
+         (r6 (run-lean lean-bin "/"
+               (list "--file" in-aln "--out" (cat sym-td "/root_byp.lean"))))
+         (f6 (chk-rej "reject TMPDIR=/ symlink bypass" r6 "Security error"
+               (not (sh/exists-p (cat sym-td "/root_byp.lean")))))
+         (r7 (run-lean lean-bin (cat var-link "/folders/..")
+               (list "--file" in-aln "--out" (cat var-link "/folders/../bad_td.lean"))))
+         (f7 (chk-rej "reject '..' inside TMPDIR itself" r7 "Security error" t))
+         (r8 (sh/exec-in-dir base (list (cons "TMPDIR" "var_link"))
+               (list lean-bin "--file" in-aln "--out" "var_link/folders/xx/T/rel_td.lean")
+               ""))
+         (f8 (chk-rej "reject relative TMPDIR with relative --out" r8 "Security error"
+               (not (sh/exists-p (cat real-td "/rel_td.lean")))))
+         (r9 (run-lean lean-bin nil (list "--file" in-aln "--out" (cat sym-td "/no_td.lean"))))
+         (f9 (chk-rej "reject symlinked --out when TMPDIR unset" r9 "Security error" t))
+         (r10 (run-lean lean-bin sym-td (list "--file" in-aln "--out" sym-td)))
+         (f10 (chk-rej "reject bare --out equal to TMPDIR" r10 "Security error" t))
+         (r11 (run-lean lean-bin sym-td (list "--file" in-aln "--out" (cat sym-td "/."))))
+         (f11 (chk-rej "reject --out equal to TMPDIR/." r11 "Security error" t))
+         (alias-real (cat real-td "/alias.aln"))
+         (alias-sym (cat sym-td "/alias.aln"))
+         (alias-src "(def f ((x i64)) -> i64 (+ x 1))\n")
+         (_wa (write-file alias-real alias-src))
+         (r12 (run-lean lean-bin sym-td (list "--file" alias-real "--out" alias-sym)))
+         (f12 (chk-rej "reject input aliasing across symlinked TMPDIR" r12
+                "refusing to overwrite input file" (equal (read-file alias-real) alias-src)))
+         (dang (cat base "/dangling_td"))
+         (_l4 (make-sym (cat base "/no_such_dir") dang))
+         (r13 (run-lean lean-bin dang (list "--file" in-aln "--out" (cat dang "/x.lean"))))
+         (f13 (chk-rej "reject dangling symlink TMPDIR" r13 "Security error" t))
+         (r14 (run-lean lean-bin (cat sym-td "\n")
+                (list "--file" in-aln "--out" (cat sym-td "/ctrl.lean"))))
+         (f14 (chk-rej "reject control byte in TMPDIR" r14 "Security error" t)))
+    (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7
+      (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 f14)))))))))))))))
+
+;; Build the symlinked-TMPDIR fixture, execute all cases, and clean up unconditionally.
+(def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((lean-bin (sh/path-join root "build/alien-lean"))
+         (base0 (sh/mktemp-dir "alien_lean_tmpdir_test")))
+    (if (null base0)
+      (progn (print-err "ERROR: mktemp-dir failed") 1)
+      (let* ((base (sh/realpath base0))
+             (base-p (if (stringp base) base base0))
+             (res (xa-try
+                    (lambda () -> i64
+                      (let* ((priv-var (cat base-p "/private_var_real"))
+                             (real-td (cat priv-var "/folders/xx/T"))
+                             (var-link (cat base-p "/var_link"))
+                             (sym-td (cat var-link "/folders/xx/T"))
+                             (in-aln (cat base-p "/in.aln"))
+                             (as-aln (cat base-p "/as.aln"))
+                             (_m1 (sh/mkdir-p real-td))
+                             (_l0 (make-sym priv-var var-link))
+                             (_w1 (write-file in-aln "(def add1 ((x i64)) -> i64 (+ x 1))\n"))
+                             (_w2 (write-file as-aln
+                                    "(def add_one ((x i64)) -> i64 (return (+ x 1)))\n"))
+                             (fp (run-positive-cases
+                                   lean-bin base-p in-aln as-aln var-link sym-td))
+                             (fn (run-negative-cases
+                                   lean-bin base-p in-aln real-td var-link sym-td)))
+                        (fx+ fp fn)))))
+             (_rm (sh/rm-rf base-p)))
+        (if (and (vecp res) (eq (at res 0) 'ok))
+          (let ((fails (at res 1)))
+            (print (cat "alien_lean_out_tmpdir_test: "
+                        (if (fx= fails 0) "ALL PASSED (22/22)"
+                          (cat "FAILED (" (str fails) " failures)"))))
+            (if (fx= fails 0) 0 1))
+          (progn (print-err (cat "ERROR: " (str (at res 1)))) 1))))))
+
+;; CLI entry point for `alien-run`.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((root (find-repo-root (sh/cwd))))
+    (if (null root)
+      (progn (print-err "ERROR: could not find repo root") 1)
+      (run-all root))))

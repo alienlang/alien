@@ -23,6 +23,7 @@
 (import db.acr_dist_alnr :as da)
 (import db.acr_dist_alnr_node :as dn)
 (import db.acr_dist_aql_alnr :as daq)
+(import chaos_env_helpers :as ce)
 
 ;; ---------------------------------------------------------------------------
 ;; Shared Deterministic PRNG, Tally & Timing Helpers
@@ -407,8 +408,8 @@
       (s2-parse-node-out out (if (fx>= nl 0) (fx+ nl 1) (len out)) (fx+ idx 1) n
         (tally-add tal ok (cat "s2-wasm32-" (str idx)))))))
 
-;; Compile and execute the 200 real wasm32 --lib trials under /usr/local/bin/node.
-(def- s2-run-wasm32 ((base str) (tal Tally)) -> Tally (!fs !io !exec)
+;; Compile and execute the 200 real wasm32 --lib trials under PATH-first `node`.
+(def- s2-run-wasm32 ((base str) (tal Tally)) -> Tally (!fs !fs-ro !io !exec)
   (let* ((dir (cat base "/s2_wasm"))
          (_m (sys-exec (list "mkdir" "-p" dir) ""))
          (aln (cat dir "/driver.aln")) (wasm (cat dir "/driver.wasm")) (cjs (cat dir "/run.cjs"))
@@ -418,13 +419,16 @@
                             "--target" "wasm32" "--file" aln "--lib" "--out-obj" wasm) "")))
     (if (not (fx= (at c 0) 0))
       (error (cat "s2 wasm32 compile failed: " (at c 2)))
-      (let ((nr (sys-exec (list "/usr/local/bin/node" cjs wasm) "")))
-        (if (not (fx= (at nr 0) 0))
-          (error (cat "s2 node wasm32 exec failed: " (at nr 2)))
-          (s2-parse-node-out (at nr 1) 0 0 200 tal))))))
+      (let ((node-bin (ce/find-node)))
+        (if (fx= (len node-bin) 0)
+          (error "s2 node wasm32 exec failed: node binary not found in PATH")
+          (let ((nr (sys-exec (list node-bin cjs wasm) "")))
+            (if (not (fx= (at nr 0) 0))
+              (error (cat "s2 node wasm32 exec failed: " (at nr 2)))
+              (s2-parse-node-out (at nr 1) 0 0 200 tal))))))))
 
 ;; Execute Swarm 2 (600 trials): 400 native embed_wasm_wal + 200 real wasm32 via Node.
-(def- run-swarm2 ((base str)) -> Tally (!fs !io !exec)
+(def- run-swarm2 ((base str)) -> Tally (!fs !fs-ro !io !exec)
   (let ((t1 (s2-native-loop (s2-template) 0 20 23007 (make-tally 0 0))))
     (s2-run-wasm32 base t1)))
 
@@ -849,7 +853,8 @@
     (if (or (not (fx= (at mk 0) 0)) (fx< (len out) 2))
       (error "mktemp -d failed")
       (let* ((base (sub out 0 (fx- (len out) 1)))
-             (r (res/from-try (xa-try (lambda () -> Tally (run-all-swarms (sys-readlink "/proc/self/exe") base)))))
+             (r (res/from-try
+                  (xa-try (lambda () -> Tally (run-all-swarms (ce/resolve-self-exe) base)))))
              (_k (xa-try (lambda () (sys-exec (list "pkill" "-9" "-f" base) ""))))
              (_n (nap 200))
              (left (da/dist-alnr-lingering base))

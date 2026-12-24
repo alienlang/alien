@@ -45,7 +45,8 @@
     (if (or (not (fx= (car ex) 0)) (fx= (len tmp-dir) 0))
       (xal-err "could not create private Lean self-test directory")
       (let* ((result (xa-try (lambda () (xal-run-self-test-in opts tmp-dir))))
-             (cleanup (sys-exec (list "/usr/bin/rm" "-rf" "--" tmp-dir) "")))
+             (cleanup (sys-exec (list "/bin/sh" "-c" "PATH=/usr/bin:/bin exec rm -rf -- \"$1\""
+                                      "_" tmp-dir) "")))
         (cond
           ((not (fx= (car cleanup) 0))
            (xal-err "could not remove private Lean self-test directory"))
@@ -299,7 +300,10 @@
           (cons nil "could not create private --verify-lean temp directory")
           (let* ((res (xa-try (lambda ()
                                 (xal-as-verify-in-tmp lean-bin tmp-dir mod-name src import-pre pre-mod (get-or opts "out" nil)))))
-                 (clean (sys-exec (list "/usr/bin/rm" "-rf" "--" tmp-dir) "")))
+                 (clean (sys-exec
+                          (list "/bin/sh" "-c" "PATH=/usr/bin:/bin exec rm -rf -- \"$1\""
+                                "_" tmp-dir)
+                          "")))
             (cond
               ((not (fx= (car clean) 0)) (cons nil "could not remove private --verify-lean temp directory"))
               ((eq (at res 0) 'ok) (at res 1))
@@ -478,21 +482,107 @@
     (xal-strip-slashes p (fx- n 1))
     (sub p 0 n)))
 
+;; Return index of next `/` in `p[i..n)`, or `n`.
+(def- xal-find-slash ((p str) (i i64) (n i64)) -> i64
+  (cond ((fx>= i n) n) ((fx= (at p i) 47) i) (t (xal-find-slash p (fx+ i 1) n))))
+
+;; Collapse consecutive `/` in `p` in O(N) time and strip trailing `/` (keep `"/"`).
+(def- xal-norm-slashes-loop ((p str) (i i64) (n i64) (prev-sl bool) (acc (list str))) -> str
+  (cond
+    ((fx>= i n)
+     (let ((s (bytes-concat (reverse acc)))) (xal-strip-slashes s (len s))))
+    ((fx= (at p i) 47)
+     (xal-norm-slashes-loop p (fx+ i 1) n t (if prev-sl acc (cons "/" acc))))
+    (t
+     (let ((j (xal-find-slash p i n)))
+       (xal-norm-slashes-loop p j n nil (cons (sub p i j) acc))))))
+
+;; True when `p[i..n)` has no `..` segment and at least one real segment (not `""` / `"."`).
+(def- xal-safe-suffix-p ((p str) (i i64) (n i64) (seen bool)) -> bool
+  (if (fx>= i n)
+    seen
+    (let* ((j (xal-find-slash p i n)) (seg (sub p i j)))
+      (if (equal seg "..")
+        nil
+        (xal-safe-suffix-p p (fx+ j 1) n
+          (or seen (and (fx> (len seg) 0) (not (equal seg ".")))))))))
+
+;; Safe `sys-lstat` wrapper returning the stat list or nil.
+(def- xal-try-lstat ((p str)) (!fs-ro !try)
+  (let ((lr (xa-try (lambda () (sys-lstat p)))))
+    (if (and (vecp lr) (eq (at lr 0) 'ok)) (at lr 1) nil)))
+
+;; Return true when `p` resolves via `sys-stat` to an existing directory.
+(def- xal-stat-dir-p ((p str)) -> bool (!fs-ro !try)
+  (let* ((sr (xa-try (lambda () (sys-stat p))))
+         (st (if (and (vecp sr) (eq (at sr 0) 'ok)) (at sr 1) nil)))
+    (and (not (null st)) (if (nth 3 st) t nil))))
+
+;; Return true when `st` (from `sys-lstat`) is a symbolic link.
+(def- xal-lstat-sym-p (st) -> bool
+  (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960)))
+
+;; Read `$TMPDIR` via POSIX shell, returning nil when unset or empty.
+(def- xal-getenv-tmpdir () -> (? str) (!exec !try)
+  (let* ((ex (sys-exec (list "/bin/sh" "-c" "printf '%s' \"${TMPDIR-}\"") ""))
+         (v (if (and (pairp ex) (fx= (car ex) 0)) (nth 1 ex) "")))
+    (if (fx> (len v) 0) v nil)))
+
+;; Return `len(base)` when `p` is strictly under `base` with a safe `..`-free suffix, else 0.
+(def- xal-strict-under-base ((p str) (base str)) -> i64
+  (let ((bn (len base)) (pn (len p)))
+    (if (and (fx> pn (fx+ bn 1))
+             (string-eq-at p 0 base) (fx= (at p bn) 47)
+             (xal-safe-suffix-p p (fx+ bn 1) pn nil))
+      bn
+      0)))
+
+;; Return 4 when `p` is under macOS root symlinks `/tmp` or `/var` -> `/private/*`, else 0.
+(def- xal-apple-os-base-len ((p str)) -> i64 (!fs-ro !try)
+  (if (and (null (xal-try-lstat "/proc/self"))
+           (xal-regular-file-p "/System/Library/CoreServices/SystemVersion.plist")
+           (fx> (len p) 5) (or (string-eq-at p 0 "/tmp/") (string-eq-at p 0 "/var/")))
+    (let* ((root (sub p 0 4)) (phys (cat "/private" root))
+           (rr (xa-try (lambda () (sys-readlink root))))
+           (tg (if (and (vecp rr) (eq (at rr 0) 'ok)) (at rr 1) nil)))
+      (if (and (stringp tg) (or (equal tg (cat "private" root)) (equal tg phys))
+               (not (xal-lstat-sym-p (xal-try-lstat "/private")))
+               (not (xal-lstat-sym-p (xal-try-lstat phys))) (xal-stat-dir-p phys))
+        (xal-strict-under-base p root)
+        0))
+    0))
+
+;; Return trusted symlinked base length (`$TMPDIR` or macOS `/tmp`,`/var`) for `p`, or 0.
+(def- xal-trusted-symlink-base-len ((p str)) -> i64 (!fs-ro !exec !try)
+  (let* ((td-raw (xal-getenv-tmpdir))
+         (td (if (null td-raw) "" (xal-norm-slashes-loop td-raw 0 (len td-raw) nil nil)))
+         (td-len (if (and (fx> (len td) 0) (fx= (at td 0) 47)
+                          (xal-safe-suffix-p td 1 (len td) nil) (xal-stat-dir-p td))
+                   (xal-strict-under-base p td)
+                   0)))
+    (if (fx> td-len 0) td-len (xal-apple-os-base-len p))))
+
 ;; Walk every prefix component of `p` via `sys-lstat` and return the first symlinked prefix, or nil.
 (def- xal-out-symlink-hit-loop ((p str) (i i64) (n i64)) (!fs-ro !try)
   (cond
     ((fx> i n) nil)
-    ((and (fx< i n) (not (fx= (at p i) 47)))
-     (xal-out-symlink-hit-loop p (fx+ i 1) n))
+    ((and (fx< i n) (not (fx= (at p i) 47))) (xal-out-symlink-hit-loop p (fx+ i 1) n))
     (t
      (let ((pfx (sub p 0 i)))
-       (if (or (fx= (len pfx) 0) (equal pfx ".") (equal pfx ".."))
-         (xal-out-symlink-hit-loop p (fx+ i 1) n)
-         (let* ((lr (xa-try (lambda () (sys-lstat pfx))))
-                (st (if (and (vecp lr) (eq (at lr 0) 'ok)) (at lr 1) nil)))
-           (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960))
-             pfx
-             (xal-out-symlink-hit-loop p (fx+ i 1) n))))))))
+       (cond
+         ((or (fx= (len pfx) 0) (equal pfx ".") (equal pfx ".."))
+          (xal-out-symlink-hit-loop p (fx+ i 1) n))
+         ((xal-lstat-sym-p (xal-try-lstat pfx)) pfx)
+         (t (xal-out-symlink-hit-loop p (fx+ i 1) n)))))))
+
+;; Recheck symlink hit against trusted symlinked base dirs (`$TMPDIR`, macOS `/tmp`/`/var`).
+(def- xal-out-symlink-hit ((p str)) (!fs-ro !exec !try)
+  (let* ((n (len p))
+         (shit (xal-out-symlink-hit-loop p (if (and (fx> n 0) (fx= (at p 0) 47)) 1 0) n)))
+    (if (null shit)
+      nil
+      (let ((blen (xal-trusted-symlink-base-len p)))
+        (if (fx> blen 0) (xal-out-symlink-hit-loop p (fx+ blen 1) n) shit)))))
 
 ;; Return true when two existing paths refer to the same file (via fast stat pre-filter plus `-ef`).
 (def- xal-same-file-p ((a str) (b str)) -> bool (!fs-ro !exec !try)
@@ -523,8 +613,8 @@
     ((or (fx= (len out-path) 0) (xal-path-bad-ctrl-p out-path 0 (len out-path)))
      (cat "invalid --out path: " out-path))
     (t
-     (let* ((p (xal-strip-slashes out-path (len out-path)))
-            (shit (xal-out-symlink-hit-loop p (if (and (fx> (len p) 0) (fx= (at p 0) 47)) 1 0) (len p))))
+     (let* ((p (xal-norm-slashes-loop out-path 0 (len out-path) nil nil))
+            (shit (xal-out-symlink-hit p)))
        (cond
          ((not (null shit))
           (cat "Security error: refusing symlinked --out path: " shit))

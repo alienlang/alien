@@ -75,15 +75,32 @@
   (def- prep-dir ((dir str)) -> bool (!exec !try)
     (let* ((_m (xa-try (lambda () (sys-exec (list "mkdir" "-p" "-m" "700" dir) "")))) (_c (xa-try (lambda () (sys-exec (list "chattr" "+C" dir) ""))))) t))
 
+  ;; Shell launcher running `exe` under `timeout`/`gtimeout` if present and passing `--pid $$`
+  ;; so hosts without `/proc/self` (e.g. macOS) still report their real child PID in `READY`.
+  (def- spawn-node-sh () -> str
+    (cat "t=$(command -v timeout 2>/dev/null || command -v gtimeout 2>/dev/null || true); "
+         "if [ -n \"$t\" ]; then exec \"$t\" -s KILL 900 /bin/sh -c "
+         "'p=$$; e=$1; shift; exec \"$e\" --call main -- --dan-node --pid \"$p\" \"$@\"' "
+         "_ \"$@\"; else p=$$; e=$1; shift; "
+         "exec \"$e\" --call main -- --dan-node --pid \"$p\" \"$@\"; fi"))
+
   ;; Spawn one node under a hard 900 s kill timeout and parse its "READY <pid> <port>" banner.
-  (def- spawn-node ((exe str) (gid i64) (rep i64) (args (list str)) (primary bool)) -> (? DanProc) (!exec !try)
-    (match (res/from-try (xa-try (lambda () -> i64 (let ((_d (prep-dir (nth 2 args))))
-                                                     (proc-spawn (append (list "env" (node-workers) "timeout" "-s" "KILL" "900" exe "--call" "main" "--" "--dan-node") args))))))
+  (def- spawn-node ((exe str) (gid i64) (rep i64) (args (list str)) (primary bool))
+      -> (? DanProc) (!exec !try)
+    (match (res/from-try
+             (xa-try (lambda () -> i64
+                       (let ((_d (prep-dir (nth 2 args))))
+                         (proc-spawn
+                           (append (list "env" (node-workers) "/bin/sh" "-c"
+                                         (spawn-node-sh) "_" exe)
+                                   args))))))
       ((res/Err _) nil)
       ((res/Ok h)
        (let* ((line (proc-read-line h)) (ws (if (null line) nil (words line))))
          (if (and (or (fx= (len ws) 3) (fx= (len ws) 4)) (equal (car ws) "READY"))
-           (make-danproc gid rep (int (nth 2 ws)) (nth 1 ws) h (put-port args (int (nth 2 ws))) primary (if (fx= (len ws) 4) (int (nth 3 ws)) 0))
+           (make-danproc gid rep (int (nth 2 ws)) (nth 1 ws) h
+             (put-port args (int (nth 2 ws))) primary
+             (if (fx= (len ws) 4) (int (nth 3 ws)) 0))
            (let ((_ (xa-try (lambda () (proc-wait h))))) nil))))))
 
   ;; Space-separated fields of a line (empty fields dropped).
@@ -167,13 +184,28 @@
           ((and (fx= (danproc-gid (car ps)) gid) (fx= (danproc-rep (car ps)) rep)) (drop-proc (cdr ps) gid rep acc))
           (t (drop-proc (cdr ps) gid rep (cons (car ps) acc)))))
 
-  ;; SIGKILL one replica process and reap it; returns the cluster without it and the exit status (137 expected).
+  ;; True iff `s` is a positive ASCII decimal PID (never `"0"`, empty, or negative).
+  (def- valid-pid-p ((s str) (i i64) (n i64) (nz bool)) -> bool
+    (if (fx>= i n)
+      (and (fx> n 0) nz)
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (valid-pid-p s (fx+ i 1) n (or nz (fx> b 48)))
+          nil))))
+
+  ;; SIGKILL one replica process and reap it; returns the cluster without it and exit status.
   (def dist-alnr-kill9 ((cl DanCluster) (gid i64) (rep i64)) -> (pair DanCluster i64) (!exec !try)
     (let ((p (dist-alnr-proc cl gid rep)))
-      (if (null p) (cons cl -1)
-        (let* ((_k (xa-try (lambda () (sys-exec (list "/bin/kill" "-9" (danproc-pid p)) ""))))
-               (rc (res/from-try (xa-try (lambda () -> i64 (proc-wait (danproc-handle p)))))))
-          (cons (with-procs cl (drop-proc (dancluster-procs cl) gid rep nil)) (match rc ((res/Ok n) n) ((res/Err _) -1)))))))
+      (if (null p)
+        (cons cl -1)
+        (let ((pid (danproc-pid p)))
+          (if (not (valid-pid-p pid 0 (len pid) nil))
+            (cons cl -1)
+            (let* ((_k (xa-try (lambda () (sys-exec (list "/bin/kill" "-9" pid) ""))))
+                   (rc (res/from-try
+                         (xa-try (lambda () -> i64 (proc-wait (danproc-handle p)))))))
+              (cons (with-procs cl (drop-proc (dancluster-procs cl) gid rep nil))
+                    (match rc ((res/Ok n) n) ((res/Err _) -1)))))))))
 
   ;; Restart a killed replica from its data directory on its old port (WAL recovery happens at open).
   (def dist-alnr-restart ((cl DanCluster) (old DanProc)) -> (res/Result DanCluster str) (!exec !try)

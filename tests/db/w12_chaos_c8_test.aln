@@ -31,6 +31,7 @@
 (import db.acr_alnr_client :as cli)
 (import acr_tls :as tls)
 (import ml.math_pure :as math)
+(import chaos_env_helpers :as ce)
 
 ;; ---------------------------------------------------------------------------
 ;; Shared Deterministic PRNG & Reporting Helpers
@@ -654,7 +655,7 @@
 
 ;; Wait briefly for server session sockets to close after client disconnect.
 (def- fds-settle ((lim i64) (tries i64)) -> i64 (!fs-ro !actors)
-  (let ((n (len (sys-readdir "/proc/self/fd"))))
+  (let ((n (ce/open-fd-count)))
     (if (or (fx<= n lim) (fx<= tries 0)) n (let ((_ (nap 40))) (fds-settle lim (fx- tries 1))))))
 
 ;; Initialize an empty DiskDb directory for the mTLS ALNR server adapter.
@@ -846,16 +847,26 @@
                        (progn
                          (print (cat "  [FAIL] wasm32 probe compile: " (at bc 1) " " (at bc 2)))
                          0)
-                       (let* ((nr (sys-exec (list "/usr/local/bin/node" js-path wasm-path (str rng) (str n)) ""))
-                              (nout (at nr 1)))
-                         (if (not (fx= (at nr 0) 0))
+                       (let ((node-bin (ce/find-node)))
+                         (if (fx= (len node-bin) 0)
                            (progn
-                             (print (cat "  [FAIL] wasm32 probe node: " (at nr 1) " " (at nr 2)))
+                             (print "  [FAIL] wasm32 probe: node binary not found in PATH")
                              0)
-                           (let ((p (parse-nonneg-i64 nout 0 (len nout) 0 nil)))
-                             (if (or (fx< p 0) (fx> p n))
-                               (progn (print (cat "  [FAIL] wasm32 probe bad count: " nout)) 0)
-                               p))))))
+                           (let* ((nr (sys-exec
+                                        (list node-bin js-path wasm-path (str rng) (str n))
+                                        ""))
+                                  (nout (at nr 1)))
+                             (if (not (fx= (at nr 0) 0))
+                               (progn
+                                 (print (cat "  [FAIL] wasm32 probe node: "
+                                             (at nr 1) " " (at nr 2)))
+                                 0)
+                               (let ((p (parse-nonneg-i64 nout 0 (len nout) 0 nil)))
+                                 (if (or (fx< p 0) (fx> p n))
+                                   (progn
+                                     (print (cat "  [FAIL] wasm32 probe bad count: " nout))
+                                     0)
+                                   p))))))))
              (rm (sys-exec (list "rm" "-rf" "--" wdir) ""))
              (clean-p (and (fx= (at rm 0) 0) (null (sys-lstat wdir))))
              (ok-cnt (if clean-p passed 0)))
@@ -899,7 +910,8 @@
     (if (or (not (fx= (at mk 0) 0)) (fx< (len out) 2))
       (error "mktemp -d failed")
       (let* ((base (sub out 0 (fx- (len out) 1)))
-             (res (r/from-try (xa-try (lambda () -> Tally (run-all-swarms (sys-readlink "/proc/self/exe") base)))))
+             (res (r/from-try
+                    (xa-try (lambda () -> Tally (run-all-swarms (ce/resolve-self-exe) base)))))
              (_k (xa-try (lambda () (sys-exec (list "pkill" "-9" "-f" base) ""))))
              (_n (nap 150))
              (left (da/dist-alnr-lingering base))

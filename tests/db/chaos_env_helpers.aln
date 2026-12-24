@@ -1,0 +1,84 @@
+;;; tests/db/chaos_env_helpers.aln -- Portable tool, self-exe, and FD helpers for DB suites.
+
+(module chaos_env_helpers
+  (export
+    exec-file-p find-tool-in find-tool find-node
+    resolve-self-exe-from resolve-self-exe
+    open-fd-count-from open-fd-count)
+
+  ;; True when `path` resolves to an existing executable regular file.
+  (def exec-file-p ((path str)) -> bool !fs-ro
+    (if (fx= (len path) 0)
+      nil
+      (let ((st (sys-stat path)))
+        (and (not (null st))
+             (fx= (fxand (nth 2 st) 61440) 32768)
+             (sys-eaccess-x path)))))
+
+  ;; Strip one trailing LF byte from `s`, if present.
+  (def- chomp-lf ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10))
+        (sub s 0 (fx- n 1))
+        s)))
+
+  ;; Return the first executable regular file path in `paths`, or `""` when none match.
+  (def find-tool-in ((paths (list str))) -> str !fs-ro
+    (cond
+      ((null paths) "")
+      ((exec-file-p (car paths)) (car paths))
+      (t (find-tool-in (cdr paths)))))
+
+  ;; Resolve `name` via `PATH` first, then `fallbacks`, verifying an executable regular file.
+  (def find-tool ((name str) (fallbacks (list str))) -> str (!fs-ro !exec)
+    (if (or (fx= (len name) 0) (fx>= (string-find name "/" 0) 0))
+      (find-tool-in fallbacks)
+      (let* ((r (sys-exec
+                  (list "/bin/sh" "-c" "command -v \"$1\" 2>/dev/null || true" "_" name)
+                  ""))
+             (p (if (fx= (at r 0) 0) (chomp-lf (at r 1)) "")))
+        (if (and (fx> (len p) 0)
+                 (fx= (byte p 0) 47)
+                 (fx< (string-find p "\n" 0) 0)
+                 (exec-file-p p))
+          p
+          (find-tool-in fallbacks)))))
+
+  ;; Resolve `node` via `PATH` first, then Homebrew and standard Unix fallback locations.
+  (def find-node () -> str (!fs-ro !exec)
+    (find-tool "node"
+      (list "/opt/homebrew/bin/node" "/usr/local/bin/node" "/usr/bin/node")))
+
+  ;; Resolve the current executable from `rl` (`/proc/self/exe`), `argv`, and `cwd`, or `""`.
+  (def resolve-self-exe-from ((rl (? str)) (argv (list str)) (cwd str)) -> str (!fs-ro !exec)
+    (cond
+      ((and (not (null rl)) (fx> (len rl) 0) (exec-file-p rl)) rl)
+      ((or (null argv) (fx= (len (car argv)) 0)) "")
+      (t
+       (let ((a0 (car argv)))
+         (cond
+           ((fx= (byte a0 0) 47) (if (exec-file-p a0) a0 ""))
+           ((fx>= (string-find a0 "/" 0) 0)
+            (let ((cand (if (fx> (len cwd) 0) (cat cwd "/" a0) a0)))
+              (if (exec-file-p cand) cand "")))
+           (t (find-tool a0 nil)))))))
+
+  ;; Resolve the current test binary across Linux (`/proc/self/exe`) and macOS (`sys-argv`),
+  ;; failing with a clear diagnostic rather than propagating `nil` into strict-typed callers.
+  (def resolve-self-exe () -> str (!io !fs-ro !exec)
+    (let ((p (resolve-self-exe-from
+               (sys-readlink "/proc/self/exe") (sys-argv) (sys-getcwd))))
+      (if (fx> (len p) 0)
+        p
+        (error "cannot resolve current test executable path"))))
+
+  ;; Count open file descriptors in `primary` (`/proc/self/fd`), falling back to `fallback`.
+  (def open-fd-count-from ((primary str) (fallback str)) -> i64 !fs-ro
+    (cond
+      ((not (null (sys-stat primary))) (len (sys-readdir primary)))
+      ((not (null (sys-stat fallback))) (len (sys-readdir fallback)))
+      (t (error (cat "cannot inspect open fds (" primary " and " fallback " unavailable)")))))
+
+  ;; Count open file descriptors portably across Linux (`/proc/self/fd`) and macOS (`/dev/fd`).
+  (def open-fd-count () -> i64 !fs-ro
+    (open-fd-count-from "/proc/self/fd" "/dev/fd")))
