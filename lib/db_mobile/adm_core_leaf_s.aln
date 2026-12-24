@@ -11,7 +11,7 @@
 ;; Return 1 iff NUL-terminated C string in buf[off..off+cap) equals exact byte slice s[0..len(s)).
 (def adm_s_cstr_eq ((buf (slice u8)) (off i64) (cap i64) (s (slice u8))) -> i64
   (let* ((blen i64 (len buf)) (slen i64 (len s)))
-    (if (or (< blen 0) (< off 0) (< cap 0) (< slen 0) (> off blen) (> cap (- blen off)) (>= slen cap)) (return 0))
+    (if (or (< blen 0) (< slen 0) (u> off blen) (u> cap (- blen off)) (>= slen cap)) (return 0))
     (let ((i i64 0))
       (while (< i slen)
         (let ((cb i64 (at buf (+ off i))) (cs i64 (at s i)))
@@ -507,27 +507,18 @@
 ;; Probe open-addressed u32 hash table for name; cfg = (want_idx<<48)|(stride<<32)|ht_cap.
 ;; want_idx=0 returns empty slot (or -1 if present); want_idx=1 returns 0-based idx (or -1).
 (def adm_s_cstr64_ht_probe ((items (slice u8)) (ht (ptr u32)) (name (slice u8)) (cfg i64)) -> i64
-  (let* ((ilen i64 (len items))
-         (nlen i64 (len name))
-         (ht_cap i64 (bit-and cfg 4294967295))
-         (stride i64 (bit-and (shr cfg 32) 65535))
-         (want_idx i64 (shr cfg 48)))
-    (if (or (ptr-null? ht) (< ilen 0) (< nlen 0) (< stride 64) (<= ht_cap 0) (> ht_cap 536870912)
-            (!= (bit-and ht_cap (- ht_cap 1)) 0) (and (!= want_idx 0) (!= want_idx 1)))
+  (let ((mask i64 (- (bit-and cfg 4294967295) 1)) (stride i64 (bit-and (shr cfg 32) 65535)) (want_idx i64 (shr cfg 48)))
+    (if (or (ptr-null? ht) (< (len items) 0) (< (len name) 0) (< stride 64) (u>= mask 536870912)
+            (!= (bit-and (+ mask 1) mask) 0) (u> want_idx 1))
       (return -1))
-    (let* ((mask i64 (- ht_cap 1))
-           (slot i64 (bit-and (call-leaf adm_s_fnv1a name 0 nlen 0) mask))
-           (steps i64 0))
-      (while (< steps ht_cap)
-        (let ((v i64 (ptr-load-u32 ht slot)))
-          (if (= v 0)
-            (return (if (= want_idx 0) slot -1)))
-          (if (or (!= (umulh v stride) 0) (u> (* v stride) ilen))
-            (return -1))
+    (let* ((slot i64 (call-leaf adm_s_fnv1a name 0 (len name) 0)) (end i64 (+ slot mask)))
+      (while (<= slot end)
+        (let ((v i64 (ptr-load-u32 ht (bit-and slot mask))))
+          (if (= v 0) (return (if (= want_idx 0) (bit-and slot mask) -1)))
+          (if (or (!= (umulh v stride) 0) (u> (* v stride) (len items))) (return -1))
           (if (= (call-leaf adm_s_cstr_eq items (* (- v 1) stride) 64 name) 1)
             (return (if (= want_idx 0) -1 (- v 1)))))
-        (set! slot (bit-and (+ slot 1) mask))
-        (set! steps (+ steps 1)))
+        (set! slot (+ slot 1)))
       (return -1))))
 
 ;; Mark (enc_name, ed_id) in 64 x 259-byte AdmQuarEntry table; returns 0 on present/inserted, 1 on full.
@@ -652,27 +643,28 @@
       (put-u64! logs (+ sb 32) 0)
       (return slot))))
 
+;; Find the byte offset of a SID in a prefix of the heap table.
+(def adm_s_vec_heap_find ((entries (slice u8)) (cnt i64) (sid i64)) -> i64
+  (if (or (< (len entries) 0) (u> cnt (shr (len entries) 4)) (slice-null? entries)) (return -1))
+  (let ((base i64 0))
+    (while (< base (* cnt 16))
+      (if (= (load-u64 entries base) sid) (return base))
+      (set! base (+ base 16)))
+    (return -1)))
+
 ;; Find (mode=0: retained_bytes) or swap-drop (mode=1: writes *out_old, returns new cnt or -1) in 16 B AdmVecHeapEntry[].
 (def adm_s_vec_heap_op ((entries (slice u8 mut)) (cnt i64) (sid i64) (mode i64) (out_old (ptr u64 mut))) -> i64
-  (let ((elen i64 (len entries)))
-    (if (or (< elen 0) (<= cnt 0) (> cnt (shr elen 4)))
-      (return (if (= mode 0) 0 -1)))
-    (let ((i i64 0))
-      (while (< i cnt)
-        (let ((base i64 (* i 16)))
-          (if (= (load-u64 entries base) sid)
-            (let ((old_b i64 (load-u64 entries (+ base 8))))
-              (if (= mode 0) (return old_b))
-              (if (ptr-null? out_old) (return -1))
-              (ptr-put-u64! out_old 0 old_b)
-              (let ((last i64 (* (- cnt 1) 16)))
-                (if (!= base last)
-                  (progn
-                    (put-u64! entries base (load-u64 entries last))
-                    (put-u64! entries (+ base 8) (load-u64 entries (+ last 8))))))
-              (return (- cnt 1)))))
-        (set! i (+ i 1)))
-      (return (if (= mode 0) 0 -1)))))
+  (let ((base i64 (call-leaf adm_s_vec_heap_find entries cnt sid)))
+    (if (< base 0) (return (if (= mode 0) 0 -1)))
+    (let ((old_b i64 (load-u64 entries (+ base 8))) (last i64 (* (- cnt 1) 16)))
+      (if (= mode 0) (return old_b))
+      (if (ptr-null? out_old) (return -1))
+      (ptr-put-u64! out_old 0 old_b)
+      (if (!= base last)
+        (progn
+          (put-u64! entries base (load-u64 entries last))
+          (put-u64! entries (+ base 8) (load-u64 entries (+ last 8)))))
+      (return (- cnt 1)))))
 
 ;; Find index (0..cnt-1 or -1) matching name in cnt x 224-byte AdmMappedSegEntry[].
 (def adm_s_mapped_find_name ((segs (slice u8)) (cnt i64) (name (slice u8))) -> i64
@@ -703,18 +695,31 @@
         (set! i (+ i 1)))
       (return (if (= any_vec 1) 0 -1)))))
 
-;; Verify pending vector binding metadata tail meta[36..len(meta)) equals exp_imp[0..len(exp_imp)).
-(def adm_s_vec_bind_check ((exp_imp (slice u8)) (meta (slice u8))) -> i64
-  (let* ((mlen i64 (len meta))
-         (elen i64 (len exp_imp)))
-    (if (or (< elen 0) (<= mlen 36) (> mlen 292) (!= (- mlen 36) elen))
-      (return 0))
-    (let ((i i64 0))
-      (while (< i elen)
-        (if (!= (at exp_imp i) (at meta (+ 36 i)))
-          (return 0))
-        (set! i (+ i 1)))
-      (return 1))))
+;; Validate the single-use token, owner and import name against a borrowed ADMH metadata span.
+(def adm_s_vec_bind_check ((expected (ptr i64)) (name (slice u8)) (tok i64) (owner i64)
+                          (meta (ptr u8)) (mlen i64)) -> i64
+  (if (or (ptr-null? expected) (<= tok 0) (<= owner 0) (slice-null? name) (ptr-null? meta) (<= mlen 36)
+          (!= tok (ptr-load-i64 expected 0)) (!= owner (ptr-load-i64 expected 1))) (return 0))
+  (return (call-leaf adm_s_vec_name_eq name 0 (len name) meta 36 (- mlen 36))))
+
+;; Match a nonempty wire name against one bounded NUL-terminated import name.
+(def adm_s_vec_name_eq ((name (slice u8)) (base i64) (cap i64) (wire (ptr u8)) (off i64) (n i64)) -> i64
+  (if (or (<= n 0) (>= n cap)) (return 0))
+  (let ((i i64 0))
+    (while (< i n)
+      (let ((c i64 (at name (+ base i))))
+        (if (or (= c 0) (!= c (at wire (+ off i)))) (return 0)))
+      (set! i (+ i 1)))
+    (return (if (= (at name (+ base n)) 0) 1 0))))
+
+;; Bound the C import ID to ADMH's remaining room, probing only through the latest legal terminator.
+(def adm_s_vec_cstr_len ((dst (slice u8 mut)) (imp (ptr u8))) -> i64
+  (let ((cap i64 (len dst)) (n i64 0))
+    (if (or (slice-null? dst) (ptr-null? imp) (< cap 36) (> cap 65536)) (return -1))
+    (while (!= (at imp n) 0)
+      (if (= (+ n 36) cap) (return -1))
+      (set! n (+ n 1)))
+    (return n)))
 
 ;; ---------------------------------------------------------------------------
 ;; Section 6: ADMQ / ADMR Wire Encoders & Extended Mv Response Parsers
@@ -945,19 +950,22 @@
       (return (if (or (<= tot 0) (u> tot max_tot) (and (= cn 0) (= done 0))
                       (and (>= exp_tot 0) (!= tot exp_tot)) (> off tot) (> cn (- tot off))) 0 1)))))
 
-;; Parse OP-OPEN-SELECT trailing logs list at body[pos..] into out[0..1]={lcnt, log0_first_lsn_or_-1}.
-(def adm_s_parse_open_select_logs ((body (ptr u8)) (blen i64) (pos i64) (out (ptr i64 mut))) -> i64
-  (if (or (ptr-null? body) (ptr-null? out)) (return 0))
-  (let ((lcnt i64 (call-leaf adm_s_rd_list_cnt body blen pos)))
-    (if (< lcnt 0) (return 0))
-    (ptr-put-i64! out 0 lcnt) (ptr-put-i64! out 1 -1)
-    (if (and (= lcnt 1) (= (call-leaf adm_s_rd_list_cnt body blen (+ pos 5)) 5))
-      (let* ((p0 i64 (if (and (>= blen (+ pos 19)) (= (at body (+ pos 10)) 3)) (+ pos 19) -1))
-             (p1 i64 (call-leaf adm_s_mv_skip_one body blen p0))
-             (p2 i64 (call-leaf adm_s_mv_skip_one body blen p1))
-             (p3 i64 (call-leaf adm_s_rd_i64_into body blen p2 out 1)))
-        (if (< p3 0) (ptr-put-i64! out 1 -1))))
+;; Decode optional first-log metadata at a caller-selected output offset; leave outputs on a missing list.
+(def adm_s_open_logs_into ((body (ptr u8)) (blen i64) (pos i64) (out (ptr i64 mut)) (idx i64)) -> i64
+  (let ((lcnt i64 (call-leaf adm_s_rd_list_cnt body blen pos)) (first i64 (+ idx 1)))
+    (if (or (< lcnt 0) (ptr-null? out)) (return 0))
+    (ptr-put-i64! out idx lcnt)
+    (ptr-put-i64! out first -1)
+    (if (and (= lcnt 1) (>= (- blen pos) 19) (= (at body (+ pos 10)) 3)
+             (= (call-leaf adm_s_rd_list_cnt body blen (+ pos 5)) 5))
+      (let* ((p1 i64 (call-leaf adm_s_mv_skip_one body blen (+ pos 19)))
+             (p2 i64 (call-leaf adm_s_mv_skip_one body blen p1)))
+        (call-leaf adm_s_rd_i64_into body blen p2 out first)))
     (return 1)))
+
+;; Parse OP-OPEN-SELECT trailing logs into out[0..1]={count, first LSN or -1}.
+(def adm_s_parse_open_select_logs ((body (ptr u8)) (blen i64) (pos i64) (out (ptr i64 mut))) -> i64
+  (return (call-leaf adm_s_open_logs_into body blen pos out 0)))
 
 ;; Parse OP-MANIFEST-PUBLISHED [[obs...]] (mode=0: out={obs_cnt,elem_pos}) or OP-LOAD final [flsn,...] (mode=1: out[0]=flsn).
 (def adm_s_parse_pub_or_load ((body (ptr u8)) (blen i64) (mode i64) (out (ptr i64 mut))) -> i64
@@ -1176,21 +1184,16 @@
       (set! i (+ i 1)))
     (return -1)))
 
-;; Verify retired vector import id against mapped_segs and optional expected old map id (exp_old=NULL,len=0 iff !had_old); returns 1 or 0.
-(def adm_s_vec_check_retired ((segs (slice u8)) (ret_id (slice u8)) (exp_old (ptr u8)) (exp_old_len i64)) -> i64
-  (let* ((slen i64 (len segs)) (rlen i64 (len ret_id)))
-    (if (or (< slen 0) (< rlen 0) (< exp_old_len 0) (>= rlen 96)
-            (and (ptr-null? exp_old) (!= exp_old_len 0))) (return 0))
-    (if (= rlen 0) (return (if (ptr-null? exp_old) 1 0)))
-    (let ((cnt i64 (shr (umulh (shr slen 5) -7905747460161236406) 2)))
-      (if (< (call-leaf adm_s_mapped_find_name segs cnt ret_id) 0) (return 0))
-      (if (ptr-null? exp_old) (return 1))
-      (if (!= rlen exp_old_len) (return 0))
-      (let ((i i64 0))
-        (while (< i rlen)
-          (if (!= (at ret_id i) (ptr-load-u8 exp_old i)) (return 0))
-          (set! i (+ i 1)))
-        (return 1)))))
+;; Decode the receipt and require its retired ID to name exactly the old mapping for this SID, if any.
+(def adm_s_vec_parse_commit ((segs (slice u8)) (sid i64) (body (ptr u8)) (blen i64) (mode i64)
+                             (out (ptr i64 mut))) -> i64
+  (let ((slen i64 (len segs)))
+    (if (or (u> slen 100352) (and (!= slen 0) (slice-null? segs))
+            (= (call-leaf adm_s_parse_vec_receipt body blen mode out) 0)) (return 0))
+    (let* ((cnt i64 (/ slen 224)) (i i64 (call-leaf adm_s_mapped_find_sid segs cnt sid 0))
+           (n i64 (ptr-load-i64 out 3)))
+      (if (< i 0) (return (if (= n 0) 1 0)))
+      (return (call-leaf adm_s_vec_name_eq segs (+ (* i 224) 1) 96 body (ptr-load-i64 out 2) n)))))
 
 ;; Evaluate clean writable deferred OP-OPEN-END eligibility from bit flags and 9 scalar values.
 (def adm_s_open_can_defer ((flags i64) (vals (ptr i64))) -> i64
@@ -1219,6 +1222,15 @@
       (ptr-put-i64! out 0 nr)
       (ptr-put-i64! out 1 pr)
       (return 1))))
+
+;; Choose the first export capacity from the current mapping, heap reservation, or 4 MiB default.
+(def adm_s_vec_export_cap ((segs (slice u8)) (heap (slice u8)) (sid i64)) -> i64
+  (let* ((i i64 (if (slice-null? segs) -1 (call-leaf adm_s_mapped_find_sid segs (/ (len segs) 224) sid 2)))
+         (base i64 (if (< i 0) (call-leaf adm_s_vec_heap_find heap (shr (len heap) 4) sid) -1))
+         (hint i64 (cond ((>= i 0) (load-u64 segs (+ (* i 224) 208)))
+                         ((>= base 0) (load-u64 heap (+ base 8))) (else 0))))
+    (if (and (< i 0) (<= hint 0)) (return 4194304))
+    (return (if (u> hint 67108864) 67108864 hint))))
 
 ;; Validate ADM_I61_MIN..ADM_I61_MAX bounds for adm_db_get_pk (is_range=0) and adm_db_range_pk (is_range=1).
 (def adm_s_pk_args_ok ((tid i64) (lo i64) (hi i64) (lim i64) (is_range i64)) -> i64
@@ -1759,47 +1771,30 @@
                       (set! j (+ j 1)))
                     (set! wcnt (+ wcnt 1)))))))))
       (set! i (+ i 1)))
-    (let ((lcnt i64 0) (flsn i64 -1))
-      (if (and (>= (- blen pos) 5) (= (at body pos) 7))
-        (progn
-          (set! lcnt (call-leaf adm_s_p32 body (+ pos 1)))
-          (if (and (= lcnt 1) (= (call-leaf adm_s_rd_list_cnt body blen (+ pos 5)) 5)
-                   (>= (- blen pos) 19) (= (at body (+ pos 10)) 3))
-            (let* ((p1 i64 (call-leaf adm_s_mv_skip_one body blen (+ pos 19)))
-                   (p2 i64 (call-leaf adm_s_mv_skip_one body blen p1)))
-              (if (and (>= p2 0) (>= (- blen p2) 9) (= (at body p2) 3))
-                (set! flsn (call-leaf adm_s_p64 body (+ p2 1))))))))
-      (ptr-put-i64! out 0 wcnt) (ptr-put-i64! out 1 lcnt) (ptr-put-i64! out 2 flsn))
+    (ptr-put-i64! out 0 wcnt)
+    (ptr-put-i64! out 1 0)
+    (ptr-put-i64! out 2 -1)
+    (call-leaf adm_s_open_logs_into body blen pos out 1)
     (return 1)))
 
-;; Look up segment metadata (kind, expected_len) in AdmSealSegEntry[0..cnt) (80 B stride); io={cnt,ht_cap} in -> {kind,expected_len} out.
-(def adm_s_seal_lookup_seg_meta ((segs (ptr u8)) (slen i64) (ht (ptr u32)) (name (ptr u8)) (nlen i64) (io (ptr i64 mut))) -> i64
-  (if (or (ptr-null? segs) (ptr-null? ht) (ptr-null? io) (< slen 0) (< nlen 0) (>= nlen 64)
-          (and (ptr-null? name) (> nlen 0)))
-    (return 0))
-  (let ((cnt i64 (ptr-load-i64 io 0)) (ht_cap i64 (ptr-load-i64 io 1)))
-    (if (or (<= cnt 0) (> cnt 448) (< slen (* cnt 80)) (<= ht_cap 0) (> ht_cap 536870912)
-            (!= (bit-and ht_cap (- ht_cap 1)) 0))
+;; Look up seal metadata via the shared name index. io={count,hash capacity} becomes {kind,expected length}.
+;; The bounded probe stays inline here: a non-tail call to adm_s_cstr64_ht_probe grows the live stack.
+(def adm_s_seal_lookup_seg_meta ((segs (slice u8)) (ht (ptr u32)) (name (slice u8)) (io (ptr i64 mut))) -> i64
+  (if (or (slice-null? segs) (ptr-null? ht) (ptr-null? io) (u>= (len name) 64)
+          (and (slice-null? name) (> (len name) 0))) (return 0))
+  (let* ((h i64 (call-leaf adm_s_fnv1a name 0 (len name) 0)) (cnt i64 (ptr-load-i64 io 0))
+         (mask i64 (- (ptr-load-i64 io 1) 1)) (steps i64 0))
+    (if (or (u>= (- cnt 1) 448) (< (len segs) (* cnt 80)) (u>= mask 536870912) (!= (bit-and (+ mask 1) mask) 0))
       (return 0))
-    (let ((h i64 2166136261) (hi i64 0))
-      (while (< hi nlen)
-        (set! h (bit-and (* (bit-xor h (at name hi)) 16777619) 4294967295))
-        (set! hi (+ hi 1)))
-      (let* ((mask i64 (- ht_cap 1)) (slot i64 (bit-and h mask)) (steps i64 0))
-        (while (< steps ht_cap)
-          (let ((v i64 (ptr-load-u32 ht slot)))
-            (if (= v 0) (return 0))
-            (if (or (< v 1) (> v cnt)) (return 0))
-            (let ((b i64 (* (- v 1) 80)) (eq i64 1) (k i64 0))
-              (while (< k nlen)
-                (let ((cb i64 (at segs (+ b k))) (cs i64 (at name k)))
-                  (if (or (= cb 0) (!= cb cs)) (progn (set! eq 0) (break))))
-                (set! k (+ k 1)))
-              (if (and (= eq 1) (= (at segs (+ b nlen)) 0))
-                (progn
-                  (ptr-put-i64! io 0 (call-leaf adm_s_p64 segs (+ b 64)))
-                  (ptr-put-i64! io 1 (call-leaf adm_s_p64 segs (+ b 72)))
-                  (return 1)))))
-          (set! slot (bit-and (+ slot 1) mask))
-          (set! steps (+ steps 1)))
-        (return 0)))))
+    (while (<= steps mask)
+      (let ((v i64 (ptr-load-u32 ht (bit-and (+ h steps) mask))))
+        (if (u>= (- v 1) cnt) (return 0))
+        (slice-sub row segs (* (- v 1) 80) 80)
+        (let ((k i64 0))
+          (while (< k (len name))
+            (let ((c i64 (at row k)))
+              (if (or (= c 0) (!= c (at name k))) (break)))
+            (set! k (+ k 1)))
+          (if (and (= k (len name)) (= (at row k) 0))
+            (progn (ptr-put-i64! io 0 (load-u64 row 64)) (ptr-put-i64! io 1 (load-u64 row 72)) (return 1)))))
+      (set! steps (+ steps 1))) (return 0)))
