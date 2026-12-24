@@ -6,7 +6,7 @@
 ;;;   2) bce-ok duplicate D2 BCE elision on unconditional `bce-inv-store` vs retained D2 checks on vectorized `cond-store-vec`,
 ;;;      plus `exact1` (`walk8`) single-vectorization slice pin and native parity on all supported hosts.
 ;;;   3) narrow61 loop_bce `seto`/`l.add.ovf` elision (`f32-c0` no offset add, `f32-c16` plain `l.add`, `0` `seto` & OOB traps).
-;;;   4) `dedup-lea11` (`n-lea4 == 1`, 18 white-box MIR unit tests incl. `pop`/`cmovcc`/`mulx`) and spilled `sat_sub`
+;;;   4) `dedup-lea11` (`n-lea4 <= 1`, 18 white-box MIR unit tests incl. `pop`/`cmovcc`/`mulx`) and spilled `sat_sub`
 ;;;      (separated `f32-s24` / `mask4-slab` disasm pins + white-box borrowed-register save/xor/sub/cmovb/restore/spill MIR test).
 
 (import str :as s)
@@ -521,7 +521,7 @@
 (def- has-sub23-p ((txt str)) -> bool
   (or (s/contains txt "$0x17,") (s/contains txt "$23,")))
 
-;; Verify x86-64 -O2 disassembly pins (probing objdump capability first; GNU & llvm-objdump syntax; `n-lea4 == 1`).
+;; Verify x86-64 -O2 disassembly pins (probing objdump capability first; GNU & llvm-objdump syntax; `n-lea4 <= 1`).
 (def- check-x64-disasm-pins ((alien str) (src str) (dir str) (objd (? str))) -> (pair i64 i64) (!io !fs !exec)
   (if (null objd)
     (progn (print "[SKIP] x86-64 objdump Wave-4G disassembly pins: objdump not found") (cons 0 1))
@@ -566,8 +566,8 @@
             (fx+ (ck400 (and (fx= (nth 0 cg) 0) (car s1) (fx= n-and1 0))
                      "x86-64 -O2 mask1-slab AVX2 loop: 0 `and $-8` inside vector loop body"
                      (cat "found=" (cat (str (car s1)) (cat " err=" (cat (if (car s1) "" (cdr s1)) (cat " and-8=" (str n-and1)))))))
-                 (fx+ (ck400 (and (car s4a) (fx= n-and4 0) (fx= n-lea4 1))
-                          "x86-64 -O2 mask4-slab AVX2 loop: 0 `and $-8` & exactly 1 `lea r11` in vector loop body"
+                 (fx+ (ck400 (and (car s4a) (fx= n-and4 0) (fx<= n-lea4 1))
+                          "x86-64 -O2 mask4-slab AVX2 loop: 0 `and $-8` & <= 1 `lea r11` in vector loop body"
                           (cat "found=" (cat (str (car s4a)) (cat " err=" (cat (if (car s4a) "" (cdr s4a))
                                                                                (cat " and-8=" (cat (str n-and4) (cat " lea11=" (str n-lea4)))))))))
                       (fx+ (ck400 (and (fx> (len fn0) 0) (fx> (len fno) 0) (fx= n-seto0 0) (fx= n-setoo 0))

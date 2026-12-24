@@ -1425,24 +1425,47 @@
         ((or (equal m "ret") (equal m "br") (equal m "blr") (equal m "retaa") (equal m "retab")) nil)
         (t (a64-mmap-wrap-scan insns relocs (fx+ i 1) (fx- steps 1)))))))
 
-;; Verify out-of-line stack-overflow trap stub (`adrp x0, ...; add x0, x0, ...; b <throw>`) outside `[fn-lo, fn-hi]`.
+;; Return true iff `insns[i..i+4)` is the exact non-spoofable `--lib` TC+73984=1 retry marker prefix
+;; (`ldur/ldr x0, [x28]; mov x16, #1; add x17, x0, #18, lsl #12; str x16, [x17,#256]`) with exact operand arities.
+(def- a64-stack-trap-retry-prefix-p ((insns (vec any)) (i i64)) -> bool
+  (and (fx< (fx+ i 3) (vec-len insns))
+       (let ((p0 (at insns i))
+             (p1 (at insns (fx+ i 1)))
+             (p2 (at insns (fx+ i 2)))
+             (p3 (at insns (fx+ i 3))))
+         (and (fx= (vec-len (at p0 2)) 2) (fx= (vec-len (at p1 2)) 2)
+              (fx= (vec-len (at p2 2)) 4) (fx= (vec-len (at p3 2)) 2)
+              (or (equal (at p0 1) "ldur") (equal (at p0 1) "ldr"))
+              (equal (insn-op p0 0) "x0")
+              (or (equal (insn-op p0 1) "[x28]") (equal (insn-op p0 1) "[x28,#0]"))
+              (equal (at p1 1) "mov") (equal (insn-op p1 0) "x16") (equal (insn-op p1 1) "#1")
+              (equal (at p2 1) "add") (equal (insn-op p2 0) "x17") (equal (insn-op p2 1) "x0")
+              (equal (insn-op p2 2) "#18") (equal (insn-op p2 3) "lsl #12")
+              (equal (at p3 1) "str") (equal (insn-op p3 0) "x16") (equal (insn-op p3 1) "[x17,#256]")))))
+
+;; Verify out-of-line stack-overflow trap stub (optional TC+73984=1 retry prefix + `adrp x0, ...; add x0, x0, ...; b <throw>`)
+;; strictly disjoint from `[fn-lo, fn-hi]`.
 (def- a64-stack-trap-stub-p ((insns (vec any)) (pc-map (map str i64)) (sym-map (map str str))
                              (i-trap i64) (fn-lo i64) (fn-hi i64)) -> bool
   (let ((n (vec-len insns)))
-    (if (or (fx< i-trap 0) (fx>= (fx+ i-trap 2) n)
-            (and (fx>= i-trap fn-lo) (fx<= i-trap fn-hi)))
+    (if (or (fx< i-trap 0) (fx>= i-trap n)
+            (not (has sym-map (at (at insns i-trap) 0))))
       nil
-      (let* ((a0 (at insns i-trap))
-             (a1 (at insns (fx+ i-trap 1)))
-             (a2 (at insns (fx+ i-trap 2)))
-             (i-thr (if (equal (at a2 1) "b") (pc-idx pc-map (op-branch-pc (insn-op a2 0))) -1)))
-        (and (has sym-map (at a0 0))
-             (equal (at a0 1) "adrp") (equal (insn-op a0 0) "x0")
-             (equal (at a1 1) "add") (equal (insn-op a1 0) "x0") (equal (insn-op a1 1) "x0")
-             (fx>= i-thr 0) (fx< i-thr n)
-             (or (fx< i-thr fn-lo) (fx> i-thr fn-hi))
-             (has sym-map (at (at insns i-thr) 0))
-             (equal (at (at insns i-thr) 1) "stp"))))))
+      (let ((k (if (a64-stack-trap-retry-prefix-p insns i-trap) (fx+ i-trap 4) i-trap)))
+        (if (or (fx>= (fx+ k 2) n)
+                (not (or (fx< (fx+ k 2) fn-lo) (fx> i-trap fn-hi))))
+          nil
+          (let* ((a0 (at insns k))
+                 (a1 (at insns (fx+ k 1)))
+                 (a2 (at insns (fx+ k 2)))
+                 (i-thr (if (equal (at a2 1) "b") (pc-idx pc-map (op-branch-pc (insn-op a2 0))) -1)))
+            (and (fx= (vec-len (at a0 2)) 2) (fx= (vec-len (at a1 2)) 3) (fx= (vec-len (at a2 2)) 1)
+                 (equal (at a0 1) "adrp") (equal (insn-op a0 0) "x0")
+                 (equal (at a1 1) "add") (equal (insn-op a1 0) "x0") (equal (insn-op a1 1) "x0")
+                 (fx>= i-thr 0) (fx< i-thr n)
+                 (or (fx< i-thr fn-lo) (fx> i-thr fn-hi))
+                 (has sym-map (at (at insns i-thr) 0))
+                 (equal (at (at insns i-thr) 1) "stp"))))))))
 
 ;; Bounded O(1) verification that local errno-mapper leaf `t0` stays outside `[fn-lo, fn-hi]`, never calls, and never stores.
 (def- a64-errno-mapper-leaf-p ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
@@ -2498,6 +2521,55 @@
       (let ((s1 (check-darwin-w2-one st god aobj "GNU objdump")))
         (check-darwin-w2-one s1 lod aobj "LLVM llvm-objdump")))))
 
+;; Evaluate `a64-stack-trap-stub-p` on synthetic AArch64 disassembly `body` (trap at index 1, throw at index 0).
+(def- stack-trap-probe-p ((body str) (fn-lo i64) (fn-hi i64)) -> bool
+  (let* ((dis (cat "0000000000000100 <l_thr>:\n"
+                   "     100: a9bf7bfd \tstp\tx29, x30, [sp, #-0x10]!\n"
+                   "0000000000000200 <l_trap>:\n" body))
+         (p (parse-disasm dis t)))
+    (a64-stack-trap-stub-p (at p 0) (at p 1) (at p 3) 1 fn-lo fn-hi)))
+
+;; Self-test positive and negative mutants for `a64-stack-trap-stub-p` (arity, TC+73984 prefix, span disjointness).
+(def- a64-stack-trap-stub-selftest-p () -> bool
+  (let* ((bare (cat "     200: 90000000 \tadrp\tx0, 0x0 <l_msg>\n"
+                    "     204: 91000000 \tadd\tx0, x0, #0x0\n"
+                    "     208: 17ffffc0 \tb\t0x100 <l_thr>\n"))
+         (tail (cat "     210: 90000000 \tadrp\tx0, 0x0 <l_msg>\n"
+                    "     214: 91000000 \tadd\tx0, x0, #0x0\n"
+                    "     218: 17ffffc0 \tb\t0x100 <l_thr>\n"))
+         (ok-pfx (cat "     200: f8400380 \tldur\tx0, [x28]\n"
+                      "     204: d2800030 \tmov\tx16, #0x1\n"
+                      "     208: 91404811 \tadd\tx17, x0, #0x12, lsl #12\n"
+                      "     20c: f9008230 \tstr\tx16, [x17, #0x100]\n" tail))
+         (m-post (cat "     200: f8408780 \tldr\tx0, [x28], #0x8\n"
+                      "     204: d2800030 \tmov\tx16, #0x1\n"
+                      "     208: 91404811 \tadd\tx17, x0, #0x12, lsl #12\n"
+                      "     20c: f9008230 \tstr\tx16, [x17, #0x100]\n" tail))
+         (m-shft (cat "     200: f8400380 \tldur\tx0, [x28]\n"
+                      "     204: d2a00030 \tmov\tx16, #0x1, lsl #16\n"
+                      "     208: 91404811 \tadd\tx17, x0, #0x12, lsl #12\n"
+                      "     20c: f9008230 \tstr\tx16, [x17, #0x100]\n" tail))
+         (m-imm (cat "     200: f8400380 \tldur\tx0, [x28]\n"
+                     "     204: d2800050 \tmov\tx16, #0x2\n"
+                     "     208: 91404811 \tadd\tx17, x0, #0x12, lsl #12\n"
+                     "     20c: f9008230 \tstr\tx16, [x17, #0x100]\n" tail))
+         (m-off (cat "     200: f8400380 \tldur\tx0, [x28]\n"
+                     "     204: d2800030 \tmov\tx16, #0x1\n"
+                     "     208: 91404811 \tadd\tx17, x0, #0x12, lsl #12\n"
+                     "     20c: f9008630 \tstr\tx16, [x17, #0x108]\n" tail))
+         (m-nostr (cat "     200: f8400380 \tldur\tx0, [x28]\n"
+                       "     204: d2800030 \tmov\tx16, #0x1\n"
+                       "     208: 91404811 \tadd\tx17, x0, #0x12, lsl #12\n" tail)))
+    (and (stack-trap-probe-p bare 10 20)
+         (stack-trap-probe-p ok-pfx 10 20)
+         (not (stack-trap-probe-p m-post 10 20))
+         (not (stack-trap-probe-p m-shft 10 20))
+         (not (stack-trap-probe-p m-imm 10 20))
+         (not (stack-trap-probe-p m-off 10 20))
+         (not (stack-trap-probe-p m-nostr 10 20))
+         (not (stack-trap-probe-p bare 2 20))
+         (not (stack-trap-probe-p ok-pfx 6 20)))))
+
 ;; Built-in self-test verifying GNU + LLVM disassembly normalization, relocation filtering (PAGE21), symbol headers, and exact relocs.
 (def- check-disasm-parser-selftest ((st (pair i64 i64))) -> (pair i64 i64) !io
   (let* ((a64-gnu (cat "000000000000009c <l_xa_21>:\n"
@@ -2549,7 +2621,7 @@
                       (x64-epilogue-safe-insn-p (at (at xg 0) 2) t)
                       (not (x64-epilogue-safe-insn-p (at (at xg 0) 3) t)))))
     (tally-check st "disassembly normalizer self-test (GNU == LLVM parity, PAGE21/reloc skip, sym headers, exact reloc, epilogue allowlist)"
-      (and ok-a64 ok-x64))))
+      (and ok-a64 ok-x64 (a64-stack-trap-stub-selftest-p)))))
 
 ;; Find the last index of "\n\n" in `s` before `pos`, or 0 if absent.
 (def- rfind-blank-line ((s str) (pos i64) (cur i64)) -> i64
