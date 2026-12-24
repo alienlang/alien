@@ -311,7 +311,10 @@
       (list "bench/verify/brotli_checked/BrotliCheckedProof.lean"))
     (suite-entry "tiff-checked" "roots" "typed" (list "bench/verify/tiff_checked/TiffCheckedExtracted.lean")
       (list "lib/tiff_checked.aln" "bench/verify/tiff_checked/tiff_roots.txt")
-      (list "bench/verify/tiff_checked/TiffCheckedProof.lean"))))
+      (list "bench/verify/tiff_checked/TiffCheckedProof.lean"))
+    (suite-entry "parquet-checked" "roots" "typed" (list "bench/verify/parquet_checked/ParquetCheckedExtracted.lean")
+      (list "lib/parquet_checked.aln" "bench/verify/parquet_checked/parquet_roots.txt")
+      (list "bench/verify/parquet_checked/ParquetCheckedProof.lean"))))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)

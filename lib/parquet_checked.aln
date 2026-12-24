@@ -1,0 +1,1379 @@
+;;; Pure Apache Parquet (PAR1) File Footer + Thrift TCompactProtocol
+;;; FileMetaData + PageHeader (v1/v2) Checked Codec & Minimal Encoder
+;;; (`--caps none --strict-types`, ZERO imports, 100% tail-recursive DAG,
+;;; zero mutual recursion, Wasm32 `--wasm-no-tail-call` safe).
+;;; Error codes 0=ok, -1..-12; Flags 0..31; Meta 10 slots [0..9].
+;;; Repetition bits for the first 48 leaves fit inline. Wider schemas may use
+;;; additional scratch slots (one per 48 extra leaves) to keep reuse allocation-free.
+;;; Deliberate restricted profile: signed 60-bit fixnum integer range for
+;;; interpreted i64 metadata fields, FileMetaData version in {1, 2}, Thrift
+;;; unknown-field nesting depth <= 8, every data and dictionary page per chunk
+;;; validated under PQ-FLAG-VALIDATE-DATA-PAGES, and schema leaf physical-type
+;;; cross-checking for columns 0..31 (with 0..7 range enforcement for all >= 32).
+;;; path_in_schema is framed as list<binary>; names are not matched or resolved.
+;;; Legacy Apache dict-page-offset-zero.parquet uses dictionary_page_offset = 0:
+;;; normalize it to absent, never seek to byte zero. This is a single-file
+;;; validator, not a resolver for external _metadata summaries: local extent
+;;; checks always apply, and flag 16 rejects nonempty ColumnChunk.file_path.
+;;; encryption_algorithm requires exactly 28 signature bytes, framed, not authenticated.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module parquet_checked
+  (export PQ-FLAG-NONE PQ-FLAG-FORBID-ENCRYPTED PQ-FLAG-FORBID-UNKNOWN-CODEC
+          PQ-FLAG-REQUIRE-UNCOMPRESSED PQ-FLAG-REQUIRE-ROW-GROUPS
+          PQ-FLAG-VALIDATE-DATA-PAGES
+          parquet-flags-valid? parquet-meta-new parquet-meta-rc
+          parquet-page-meta-new parquet-validate-page-header-into
+          parquet-validate-into parquet-validate parquet-valid?
+          parquet-err-msg parquet-encode-min-size parquet-encode-min-check
+          parquet-encode-min-into parquet-encode-min)
+  ;; Default policy bitmask with no extra restrictions enabled.
+  (def PQ-FLAG-NONE () -> i64 0)
+  ;; Policy flag rejecting encrypted footer or column metadata fields.
+  (def PQ-FLAG-FORBID-ENCRYPTED () -> i64 1)
+  ;; Policy flag rejecting compression codec IDs outside 0..7.
+  (def PQ-FLAG-FORBID-UNKNOWN-CODEC () -> i64 2)
+  ;; Policy flag requiring UNCOMPRESSED (codec 0) on every column chunk.
+  (def PQ-FLAG-REQUIRE-UNCOMPRESSED () -> i64 4)
+  ;; Policy flag rejecting Parquet files with zero row groups.
+  (def PQ-FLAG-REQUIRE-ROW-GROUPS () -> i64 8)
+  ;; Check all data and dictionary PageHeaders and exact chunk byte totals.
+  (def PQ-FLAG-VALIDATE-DATA-PAGES () -> i64 16)
+  ;; True iff the policy flag bitmask lies within 0..31.
+  (def parquet-flags-valid? ((flags i64)) -> bool (and (>= flags 0) (<= flags 31)))
+  ;; True iff the single power-of-two bit (1..2048) is set in mask.
+  (def- bit-set? ((mask i64) (bit i64)) -> bool
+    (let ((r (cond ((= bit 1) (= (mod mask 2) 1)) ((= bit 2) (= (mod (/ mask 2) 2) 1))
+                   ((= bit 4) (= (mod (/ mask 4) 2) 1)) ((= bit 8) (= (mod (/ mask 8) 2) 1))
+                   ((= bit 16) (= (mod (/ mask 16) 2) 1)) ((= bit 32) (= (mod (/ mask 32) 2) 1))
+                   ((= bit 64) (= (mod (/ mask 64) 2) 1)) ((= bit 128) (= (mod (/ mask 128) 2) 1))
+                   ((= bit 256) (= (mod (/ mask 256) 2) 1)) ((= bit 512) (= (mod (/ mask 512) 2) 1))
+                   ((= bit 1024) (= (mod (/ mask 1024) 2) 1)) ((= bit 2048) (= (mod (/ mask 2048) 2) 1)) (t nil)))) r))
+  ;; Set a single power-of-two bit in mask idempotently without toggling.
+  (def- bit-add ((mask i64) (bit i64)) -> i64
+    (if (bit-set? mask bit) mask (+ mask bit)))
+  ;; Map a Thrift field ID to its tracking bitmask slot.
+  (def- cm-bit ((fid i64)) -> i64
+    (cond ((= fid 1) 1) ((= fid 2) 2) ((= fid 3) 4) ((= fid 4) 8)
+          ((= fid 5) 16) ((= fid 6) 32) ((= fid 7) 64) ((= fid 9) 128) (t 256)))
+  ;; Additional optional ColumnMetaData offsets have distinct duplicate guards.
+  (def- col-bit ((fid i64)) -> i64
+    (cond ((= fid 10) 512) ((= fid 14) 1024) ((= fid 15) 2048) (t (cm-bit fid))))
+  ;; True iff the specified policy flag bit is set in flags.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool (let ((r (bit-set? flags bit))) r))
+  ;; Select x when a equals b, else y (keeps recursive control-flow graphs linear).
+  (def- pick-eq ((a i64) (b i64) (x i64) (y i64)) -> i64 (if (= a b) x y))
+  ;; Return 8^i for column index i in 0..15 (fits inside 48 bits).
+  (def- pow8 ((i i64)) -> i64
+    (cond ((= i 0) 1) ((= i 1) 8) ((= i 2) 64) ((= i 3) 512)
+          ((= i 4) 4096) ((= i 5) 32768) ((= i 6) 262144) ((= i 7) 2097152)
+          ((= i 8) 16777216) ((= i 9) 134217728) ((= i 10) 1073741824)
+          ((= i 11) 8589934592) ((= i 12) 68719476736) ((= i 13) 549755813888)
+          ((= i 14) 4398046511104) ((= i 15) 35184372088832) (t 0)))
+  ;; Extract 3-bit physical type (0..7) at slot i in 0..15 from packed 48-bit word w.
+  (def- slot8-at ((w i64) (i i64)) -> i64
+    (cond ((= i 0) (mod w 8)) ((= i 1) (mod (/ w 8) 8)) ((= i 2) (mod (/ w 64) 8))
+          ((= i 3) (mod (/ w 512) 8)) ((= i 4) (mod (/ w 4096) 8)) ((= i 5) (mod (/ w 32768) 8))
+          ((= i 6) (mod (/ w 262144) 8)) ((= i 7) (mod (/ w 2097152) 8))
+          ((= i 8) (mod (/ w 16777216) 8)) ((= i 9) (mod (/ w 134217728) 8))
+          ((= i 10) (mod (/ w 1073741824) 8)) ((= i 11) (mod (/ w 8589934592) 8))
+          ((= i 12) (mod (/ w 68719476736) 8)) ((= i 13) (mod (/ w 549755813888) 8))
+          ((= i 14) (mod (/ w 4398046511104) 8)) ((= i 15) (mod (/ w 35184372088832) 8)) (t -1)))
+  ;; Extract expected schema leaf physical type (0..7) for idx in 0..31, else -1.
+  (def- leaf-type-at ((lt0 i64) (lt1 i64) (idx i64)) -> i64
+    (cond ((and (>= idx 0) (< idx 16)) (slot8-at lt0 idx))
+          ((and (>= idx 16) (< idx 32)) (slot8-at lt1 (- idx 16)))
+          (t -1)))
+  ;; True iff slice [pos, pos + k) lies strictly inside [0, n].
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+  ;; Bounds-checked unsigned byte read returning 0 when out of range.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+  ;; Bounds-checked unsigned byte write leaving out unchanged when invalid.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b) out))
+  ;; Bounds-checked i64 slot read returning -1 when out of range.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+  ;; Bounds-checked i64 slot write leaving m unchanged when out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+  ;; Decode an unsigned 32-bit little-endian integer at offset p.
+  (def- get-le32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256))
+       (+ (* (get-u8 buf (+ p 2)) 65536) (* (get-u8 buf (+ p 3)) 16777216))))
+  ;; Encode an unsigned 32-bit little-endian integer at offset p.
+  (def- put-le32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 (put-u8 (put-u8 dst p (mod v 256))
+                            (+ p 1) (mod (/ v 256) 256))
+                    (+ p 2) (mod (/ v 65536) 256))
+            (+ p 3) (mod (/ v 16777216) 256)))
+  ;; True iff the 4 bytes at offset p equal ASCII PAR1.
+  (def- par1-magic? ((buf &u8-vec) (p i64)) -> bool
+    (and (= (get-u8 buf p) 80) (= (get-u8 buf (+ p 1)) 65)
+         (= (get-u8 buf (+ p 2)) 82) (= (get-u8 buf (+ p 3)) 49)))
+  ;; Allocate a 10-slot file metadata vector initialized to -1.
+  (def parquet-meta-new () -> !i64-vec (i64-vec-make 10 -1))
+  ;; Allocate a 6-slot page header metadata vector initialized to -1.
+  (def parquet-page-meta-new () -> !i64-vec (i64-vec-make 6 -1))
+  ;; Read the status code from slot 0, or -1 if meta has fewer than 10 slots.
+  (def parquet-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+  ;; Fill remaining slots of a short metadata vector with -1.
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (n i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0)) (decreases rem)
+    (cond ((<= rem 0) meta) ((>= i n) meta)
+          (t (clear-short-meta-loop (put-i64 meta i -1) (+ i 1) n (- rem 1)))))
+  ;; Reset every slot of an undersized metadata vector to -1.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta))) (clear-short-meta-loop meta 0 n n)))
+  ;; Populate all 10 file metadata slots, or clear a short vector to -1.
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10) (clear-short-meta meta)
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
+        (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4) 5 s5) 6 s6) 7 s7) 8 s8) 9 s9)))
+  ;; Record an error status code in slot 0 and -1 in slots 1..9.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+  ;; Populate all 6 page metadata slots, or clear a short vector to -1.
+  (def- page-meta-write ((out !i64-vec) (s0 i64) (s1 i64) (s2 i64)
+                         (s3 i64) (s4 i64) (s5 i64)) -> !i64-vec
+    (if (< (i64-vec-len out) 6) (clear-short-meta out)
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 out 0 s0) 1 s1) 2 s2) 3 s3) 4 s4) 5 s5)))
+
+  ;; Thrift TCompactProtocol Varint, ZigZag & Header Primitives (Single-Value Returns)
+  ;; True iff tag is a valid Thrift TCompactProtocol wire type in 1..12.
+  (def- valid-wire? ((tag i64)) -> bool (and (>= tag 1) (<= tag 12)))
+  ;; True iff a Thrift list element type matches wet, allowing fastparquet et=0 on empty lists.
+  (def- list-et-ok? ((et i64) (n i64) (wet i64)) -> bool
+    (or (= et wet) (and (= n 0) (= et 0))))
+  ;; Decode a ZigZag-encoded unsigned integer into a signed 61-bit i64.
+  (def- zz-i64 ((u i64)) -> i64 (if (= (mod u 2) 0) (/ u 2) (- 0 (+ (/ u 2) 1))))
+  ;; Advance past a bounded LEB128 varint or return -4 on overflow/truncation.
+  (def- skip-uvar-loop ((buf &u8-vec) (p i64) (end i64) (rem i64) (last-max i64)) -> i64
+    (requires (>= rem 0)) (decreases rem)
+    (cond ((<= rem 0) -4) ((>= p end) -4)
+          (t (let ((b (get-u8 buf p)))
+               (cond ((and (= rem 1) (> b last-max)) -4)
+                     ((< b 128) (+ p 1))
+                     (t (skip-uvar-loop buf (+ p 1) end (- rem 1) last-max)))))))
+  ;; Decode an already-validated bounded LEB128 unsigned varint value.
+  (def- rd-uvar-val ((buf &u8-vec) (p i64) (end i64) (rem i64) (mul i64) (acc i64)) -> i64
+    (requires (>= rem 0)) (decreases rem)
+    (cond ((<= rem 0) acc) ((>= p end) acc)
+          (t (let ((b (get-u8 buf p)))
+               (if (< b 128) (+ acc (* b mul))
+                 (rd-uvar-val buf (+ p 1) end (- rem 1) (* mul 128) (+ acc (* (mod b 128) mul))))))))
+  ;; Skip a bounded 60-bit varint (at most 9 bytes, last byte <= 15).
+  (def- rd-uvar60-end ((buf &u8-vec) (p i64) (end i64)) -> i64 (skip-uvar-loop buf p end 9 15))
+  ;; Skip a bounded 32-bit varint (at most 5 bytes, last byte <= 15).
+  (def- rd-uvar32-end ((buf &u8-vec) (p i64) (end i64)) -> i64 (skip-uvar-loop buf p end 5 15))
+  ;; Skip a bounded 16-bit varint (at most 3 bytes, last byte <= 3).
+  (def- rd-uvar16-end ((buf &u8-vec) (p i64) (end i64)) -> i64 (skip-uvar-loop buf p end 3 3))
+  ;; Decode a ZigZag-encoded signed integer starting at offset p.
+  (def- rd-zz-val ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (zz-i64 (rd-uvar-val buf p end 9 1 0)))
+  ;; Validate a Thrift struct field header and return the offset after it, or -4.
+  (def- next-field-pos ((buf &u8-vec) (p i64) (end i64) (prev i64)) -> i64
+    (if (or (< p 0) (>= p end)) -4
+      (let ((h (get-u8 buf p)))
+        (if (= h 0) (+ p 1)
+          (let ((tag (mod h 16)) (delta (/ h 16)))
+            (cond
+              ((not (valid-wire? tag)) -4)
+              ((> delta 0) (if (> (+ prev delta) 32767) -4 (+ p 1)))
+              (t (let ((q (rd-uvar16-end buf (+ p 1) end)))
+                   (if (< q 0) -4
+                     (let ((fid (rd-zz-val buf (+ p 1) end)))
+                       (if (or (<= fid 0) (> fid 32767)) -4 q)))))))))))
+  ;; Read the Thrift wire tag (0 for stop byte, else 1..15) at offset p.
+  (def- next-field-tag ((buf &u8-vec) (p i64)) -> i64
+    (let ((h (get-u8 buf p))) (if (= h 0) 0 (mod h 16))))
+  ;; Compute the decoded Thrift field ID from a validated field header at p.
+  (def- next-field-id ((buf &u8-vec) (p i64) (end i64) (prev i64)) -> i64
+    (let* ((h (get-u8 buf p)) (delta (/ h 16)))
+      (if (> delta 0) (+ prev delta) (rd-zz-val buf (+ p 1) end))))
+  ;; Validate a Thrift list/set header (accepting fastparquet et=0 on empty lists), or -4.
+  (def- rd-list-pos ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (if (or (< p 0) (>= p end))
+      -4
+      (let* ((h (get-u8 buf p))
+             (et (mod h 16))
+             (sz (/ h 16))
+             (q0 (+ p 1)))
+        (cond
+          ((< sz 15)
+           (cond ((= sz 0) (if (or (= et 0) (valid-wire? et)) q0 -4))
+                 ((not (valid-wire? et)) -4)
+                 ((> sz (- end q0)) -4)
+                 (t q0)))
+          (t
+           (let ((q (rd-uvar32-end buf q0 end)))
+             (if (< q 0) -4
+               (let ((n (rd-uvar-val buf q0 end 9 1 0)))
+                 (cond ((or (< n 0) (> n (- end q))) -4)
+                       ((= n 0) (if (or (= et 0) (valid-wire? et)) q -4))
+                       ((not (valid-wire? et)) -4)
+                       (t q))))))))))
+  ;; Read the element count of a validated Thrift list/set header at p.
+  (def- rd-list-cnt ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (let ((sz (/ (get-u8 buf p) 16)))
+      (if (< sz 15) sz (rd-uvar-val buf (+ p 1) end 9 1 0))))
+  ;; Compact collection booleans use TRUE (1) or FALSE (2), never STOP (0).
+  (def- skip-scalar ((buf &u8-vec) (p i64) (end i64) (tag i64)) -> i64
+    (if (or (< p 0) (>= p end)) -4
+      (case tag
+        ((1 2) (let ((v (get-u8 buf p))) (if (or (= v 1) (= v 2)) (+ p 1) -4)))
+        ((3) (+ p 1))
+        ((4) (rd-uvar16-end buf p end))
+        ((5) (rd-uvar32-end buf p end))
+        ((6) (skip-uvar-loop buf p end 10 1))
+        ((7) (if (<= 8 (- end p)) (+ p 8) -4))
+        ((8) (let ((q (rd-uvar32-end buf p end)))
+               (if (< q 0) -4
+                 (let ((n (rd-uvar-val buf p end 9 1 0)))
+                   (if (or (< n 0) (> n (- end q))) -4 (+ q n))))))
+        ((9 10 11 12) -6)
+        (else -4))))
+  ;; Validate a Thrift map header and return the entry start offset, or -4.
+  (def- rd-map-pos ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (let ((q (rd-uvar32-end buf p end)))
+      (if (< q 0) -4
+        (let ((n (rd-uvar-val buf p end 9 1 0)))
+          (cond ((= n 0) q) ((or (>= q end) (> n (/ (- end (+ q 1)) 2))) -4)
+                (t (let ((kv (get-u8 buf q)))
+                     (if (and (valid-wire? (/ kv 16)) (valid-wire? (mod kv 16))) (+ q 1) -4))))))))
+  ;; Validate a Thrift container header (list/set/map/struct) and return body offset.
+  (def- ctr-pos ((buf &u8-vec) (p i64) (end i64) (tag i64)) -> i64
+    (let ((r (cond ((or (= tag 9) (= tag 10)) (rd-list-pos buf p end))
+                   ((= tag 11) (rd-map-pos buf p end))
+                   ((= tag 12) (if (or (< p 0) (>= p end)) -4 p)) (t -4)))) r))
+  ;; Select container skipper mode (0=list/set, 1=map, 2=struct) for wire tag.
+  (def- ctr-md ((tag i64)) -> i64 (let ((r (cond ((= tag 12) 2) ((= tag 11) 1) (t 0)))) r))
+  ;; Extract primary element or map-key wire type for a validated container header.
+  (def- ctr-et ((buf &u8-vec) (p i64) (q i64) (tag i64)) -> i64
+    (let ((r (cond ((= tag 12) 0) ((= tag 11) (/ (get-u8 buf (- q 1)) 16)) (t (mod (get-u8 buf p) 16))))) r))
+  ;; Extract map value wire type for tag 11, or 0 for other containers.
+  (def- ctr-vt ((buf &u8-vec) (q i64) (tag i64)) -> i64
+    (let ((r (if (= tag 11) (mod (get-u8 buf (- q 1)) 16) 0))) r))
+  ;; Extract element or entry count for a validated list/set/map container.
+  (def- ctr-cnt ((buf &u8-vec) (p i64) (end i64) (tag i64)) -> i64
+    (let ((r (cond ((= tag 12) 0) ((= tag 11) (rd-uvar-val buf p end 9 1 0)) (t (rd-list-cnt buf p end))))) r))
+
+  ;; Non-Mutual 8-Layer Bounded Thrift Container Skipper (Depth > 8 -> -6)
+  ;; Skip Thrift container body at nesting depth 1 (scalar elements only).
+  (def- skip-d1 ((buf &u8-vec) (p i64) (end i64) (md i64) (et i64) (vt i64) (rem i64) (prev i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((< p 0) p) ((and (< md 2) (<= rem 0)) p) ((<= fuel 0) -4)
+          ((= md 0) (skip-d1 buf (skip-scalar buf p end et) end 0 et 0 (- rem 1) 0 (- fuel 1)))
+          ((= md 1) (skip-d1 buf (skip-scalar buf p end et) end 3 et vt rem 0 (- fuel 1)))
+          ((= md 3) (skip-d1 buf (skip-scalar buf p end vt) end 1 et vt (- rem 1) 0 (- fuel 1)))
+          (t (let ((q (next-field-pos buf p end prev)))
+               (if (< q 0) q
+                 (let ((tg (next-field-tag buf p)))
+                   (cond ((= tg 0) q)
+                         ((<= tg 2) (skip-d1 buf q end 2 0 0 0 (next-field-id buf p end prev) (- fuel 1)))
+                         (t (skip-d1 buf (skip-scalar buf q end tg) end 2 0 0 0 (next-field-id buf p end prev) (- fuel 1))))))))))
+  ;; Skip a Thrift value allowing at most 1 level of container nesting.
+  (def- skip-val-d1 ((buf &u8-vec) (p i64) (end i64) (tag i64)) -> i64
+    (if (<= tag 8) (skip-scalar buf p end tag)
+      (let ((q (ctr-pos buf p end tag)))
+        (if (< q 0) q (skip-d1 buf q end (ctr-md tag) (ctr-et buf p q tag) (ctr-vt buf q tag) (ctr-cnt buf p end tag) 0 (if (> end q) (+ (* 2 (- end q)) 2) 2))))))
+  ;; Skip Thrift container body at nesting depth 2.
+  (def- skip-d2 ((buf &u8-vec) (p i64) (end i64) (md i64) (et i64) (vt i64) (rem i64) (prev i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((< p 0) p) ((and (< md 2) (<= rem 0)) p) ((<= fuel 0) -4)
+          ((= md 0) (skip-d2 buf (skip-val-d1 buf p end et) end 0 et 0 (- rem 1) 0 (- fuel 1)))
+          ((= md 1) (skip-d2 buf (skip-val-d1 buf p end et) end 3 et vt rem 0 (- fuel 1)))
+          ((= md 3) (skip-d2 buf (skip-val-d1 buf p end vt) end 1 et vt (- rem 1) 0 (- fuel 1)))
+          (t (let ((q (next-field-pos buf p end prev)))
+               (if (< q 0) q
+                 (let ((tg (next-field-tag buf p)))
+                   (cond ((= tg 0) q)
+                         ((<= tg 2) (skip-d2 buf q end 2 0 0 0 (next-field-id buf p end prev) (- fuel 1)))
+                         (t (skip-d2 buf (skip-val-d1 buf q end tg) end 2 0 0 0 (next-field-id buf p end prev) (- fuel 1))))))))))
+  ;; Skip a Thrift value allowing at most 2 levels of container nesting.
+  (def- skip-val-d2 ((buf &u8-vec) (p i64) (end i64) (tag i64)) -> i64
+    (if (<= tag 8) (skip-scalar buf p end tag)
+      (let ((q (ctr-pos buf p end tag)))
+        (if (< q 0) q (skip-d2 buf q end (ctr-md tag) (ctr-et buf p q tag) (ctr-vt buf q tag) (ctr-cnt buf p end tag) 0 (if (> end q) (+ (* 2 (- end q)) 2) 2))))))
+  ;; Skip Thrift container body at nesting depth 3.
+  (def- skip-d3 ((buf &u8-vec) (p i64) (end i64) (md i64) (et i64) (vt i64) (rem i64) (prev i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((< p 0) p) ((and (< md 2) (<= rem 0)) p) ((<= fuel 0) -4)
+          ((= md 0) (skip-d3 buf (skip-val-d2 buf p end et) end 0 et 0 (- rem 1) 0 (- fuel 1)))
+          ((= md 1) (skip-d3 buf (skip-val-d2 buf p end et) end 3 et vt rem 0 (- fuel 1)))
+          ((= md 3) (skip-d3 buf (skip-val-d2 buf p end vt) end 1 et vt (- rem 1) 0 (- fuel 1)))
+          (t (let ((q (next-field-pos buf p end prev)))
+               (if (< q 0) q
+                 (let ((tg (next-field-tag buf p)))
+                   (cond ((= tg 0) q)
+                         ((<= tg 2) (skip-d3 buf q end 2 0 0 0 (next-field-id buf p end prev) (- fuel 1)))
+                         (t (skip-d3 buf (skip-val-d2 buf q end tg) end 2 0 0 0 (next-field-id buf p end prev) (- fuel 1))))))))))
+  ;; Skip a Thrift value allowing at most 3 levels of container nesting.
+  (def- skip-val-d3 ((buf &u8-vec) (p i64) (end i64) (tag i64)) -> i64
+    (if (<= tag 8) (skip-scalar buf p end tag)
+      (let ((q (ctr-pos buf p end tag)))
+        (if (< q 0) q (skip-d3 buf q end (ctr-md tag) (ctr-et buf p q tag) (ctr-vt buf q tag) (ctr-cnt buf p end tag) 0 (if (> end q) (+ (* 2 (- end q)) 2) 2))))))
+  ;; Skip Thrift container body at nesting depth 4.
+  (def- skip-d4 ((buf &u8-vec) (p i64) (end i64) (md i64) (et i64) (vt i64) (rem i64) (prev i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((< p 0) p) ((and (< md 2) (<= rem 0)) p) ((<= fuel 0) -4)
+          ((= md 0) (skip-d4 buf (skip-val-d3 buf p end et) end 0 et 0 (- rem 1) 0 (- fuel 1)))
+          ((= md 1) (skip-d4 buf (skip-val-d3 buf p end et) end 3 et vt rem 0 (- fuel 1)))
+          ((= md 3) (skip-d4 buf (skip-val-d3 buf p end vt) end 1 et vt (- rem 1) 0 (- fuel 1)))
+          (t (let ((q (next-field-pos buf p end prev)))
+               (if (< q 0) q
+                 (let ((tg (next-field-tag buf p)))
+                   (cond ((= tg 0) q)
+                         ((<= tg 2) (skip-d4 buf q end 2 0 0 0 (next-field-id buf p end prev) (- fuel 1)))
+                         (t (skip-d4 buf (skip-val-d3 buf q end tg) end 2 0 0 0 (next-field-id buf p end prev) (- fuel 1))))))))))
+  ;; Skip a Thrift value allowing at most 4 levels of container nesting.
+  (def- skip-val-d4 ((buf &u8-vec) (p i64) (end i64) (tag i64)) -> i64
+    (if (<= tag 8) (skip-scalar buf p end tag)
+      (let ((q (ctr-pos buf p end tag)))
+        (if (< q 0) q (skip-d4 buf q end (ctr-md tag) (ctr-et buf p q tag) (ctr-vt buf q tag) (ctr-cnt buf p end tag) 0 (if (> end q) (+ (* 2 (- end q)) 2) 2))))))
+  ;; Skip Thrift container body at nesting depth 5.
+  (def- skip-d5 ((buf &u8-vec) (p i64) (end i64) (md i64) (et i64) (vt i64) (rem i64) (prev i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((< p 0) p) ((and (< md 2) (<= rem 0)) p) ((<= fuel 0) -4)
+          ((= md 0) (skip-d5 buf (skip-val-d4 buf p end et) end 0 et 0 (- rem 1) 0 (- fuel 1)))
+          ((= md 1) (skip-d5 buf (skip-val-d4 buf p end et) end 3 et vt rem 0 (- fuel 1)))
+          ((= md 3) (skip-d5 buf (skip-val-d4 buf p end vt) end 1 et vt (- rem 1) 0 (- fuel 1)))
+          (t (let ((q (next-field-pos buf p end prev)))
+               (if (< q 0) q
+                 (let ((tg (next-field-tag buf p)))
+                   (cond ((= tg 0) q)
+                         ((<= tg 2) (skip-d5 buf q end 2 0 0 0 (next-field-id buf p end prev) (- fuel 1)))
+                         (t (skip-d5 buf (skip-val-d4 buf q end tg) end 2 0 0 0 (next-field-id buf p end prev) (- fuel 1))))))))))
+  ;; Skip a Thrift value allowing at most 5 levels of container nesting.
+  (def- skip-val-d5 ((buf &u8-vec) (p i64) (end i64) (tag i64)) -> i64
+    (if (<= tag 8) (skip-scalar buf p end tag)
+      (let ((q (ctr-pos buf p end tag)))
+        (if (< q 0) q (skip-d5 buf q end (ctr-md tag) (ctr-et buf p q tag) (ctr-vt buf q tag) (ctr-cnt buf p end tag) 0 (if (> end q) (+ (* 2 (- end q)) 2) 2))))))
+  ;; Skip Thrift container body at nesting depth 6.
+  (def- skip-d6 ((buf &u8-vec) (p i64) (end i64) (md i64) (et i64) (vt i64) (rem i64) (prev i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((< p 0) p) ((and (< md 2) (<= rem 0)) p) ((<= fuel 0) -4)
+          ((= md 0) (skip-d6 buf (skip-val-d5 buf p end et) end 0 et 0 (- rem 1) 0 (- fuel 1)))
+          ((= md 1) (skip-d6 buf (skip-val-d5 buf p end et) end 3 et vt rem 0 (- fuel 1)))
+          ((= md 3) (skip-d6 buf (skip-val-d5 buf p end vt) end 1 et vt (- rem 1) 0 (- fuel 1)))
+          (t (let ((q (next-field-pos buf p end prev)))
+               (if (< q 0) q
+                 (let ((tg (next-field-tag buf p)))
+                   (cond ((= tg 0) q)
+                         ((<= tg 2) (skip-d6 buf q end 2 0 0 0 (next-field-id buf p end prev) (- fuel 1)))
+                         (t (skip-d6 buf (skip-val-d5 buf q end tg) end 2 0 0 0 (next-field-id buf p end prev) (- fuel 1))))))))))
+  ;; Skip a Thrift value allowing at most 6 levels of container nesting.
+  (def- skip-val-d6 ((buf &u8-vec) (p i64) (end i64) (tag i64)) -> i64
+    (if (<= tag 8) (skip-scalar buf p end tag)
+      (let ((q (ctr-pos buf p end tag)))
+        (if (< q 0) q (skip-d6 buf q end (ctr-md tag) (ctr-et buf p q tag) (ctr-vt buf q tag) (ctr-cnt buf p end tag) 0 (if (> end q) (+ (* 2 (- end q)) 2) 2))))))
+  ;; Skip Thrift container body at nesting depth 7.
+  (def- skip-d7 ((buf &u8-vec) (p i64) (end i64) (md i64) (et i64) (vt i64) (rem i64) (prev i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((< p 0) p) ((and (< md 2) (<= rem 0)) p) ((<= fuel 0) -4)
+          ((= md 0) (skip-d7 buf (skip-val-d6 buf p end et) end 0 et 0 (- rem 1) 0 (- fuel 1)))
+          ((= md 1) (skip-d7 buf (skip-val-d6 buf p end et) end 3 et vt rem 0 (- fuel 1)))
+          ((= md 3) (skip-d7 buf (skip-val-d6 buf p end vt) end 1 et vt (- rem 1) 0 (- fuel 1)))
+          (t (let ((q (next-field-pos buf p end prev)))
+               (if (< q 0) q
+                 (let ((tg (next-field-tag buf p)))
+                   (cond ((= tg 0) q)
+                         ((<= tg 2) (skip-d7 buf q end 2 0 0 0 (next-field-id buf p end prev) (- fuel 1)))
+                         (t (skip-d7 buf (skip-val-d6 buf q end tg) end 2 0 0 0 (next-field-id buf p end prev) (- fuel 1))))))))))
+  ;; Skip a Thrift value allowing at most 7 levels of container nesting.
+  (def- skip-val-d7 ((buf &u8-vec) (p i64) (end i64) (tag i64)) -> i64
+    (if (<= tag 8) (skip-scalar buf p end tag)
+      (let ((q (ctr-pos buf p end tag)))
+        (if (< q 0) q (skip-d7 buf q end (ctr-md tag) (ctr-et buf p q tag) (ctr-vt buf q tag) (ctr-cnt buf p end tag) 0 (if (> end q) (+ (* 2 (- end q)) 2) 2))))))
+  ;; Skip Thrift container body at nesting depth 8 (rejecting depth > 8 with -6).
+  (def- skip-d8 ((buf &u8-vec) (p i64) (end i64) (md i64) (et i64) (vt i64) (rem i64) (prev i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((< p 0) p) ((and (< md 2) (<= rem 0)) p) ((<= fuel 0) -4)
+          ((= md 0) (skip-d8 buf (skip-val-d7 buf p end et) end 0 et 0 (- rem 1) 0 (- fuel 1)))
+          ((= md 1) (skip-d8 buf (skip-val-d7 buf p end et) end 3 et vt rem 0 (- fuel 1)))
+          ((= md 3) (skip-d8 buf (skip-val-d7 buf p end vt) end 1 et vt (- rem 1) 0 (- fuel 1)))
+          (t (let ((q (next-field-pos buf p end prev)))
+               (if (< q 0) q
+                 (let ((tg (next-field-tag buf p)))
+                   (cond ((= tg 0) q)
+                         ((<= tg 2) (skip-d8 buf q end 2 0 0 0 (next-field-id buf p end prev) (- fuel 1)))
+                         (t (skip-d8 buf (skip-val-d7 buf q end tg) end 2 0 0 0 (next-field-id buf p end prev) (- fuel 1))))))))))
+  ;; Skip a Thrift value allowing at most 8 levels of container nesting.
+  (def- skip-val-d8 ((buf &u8-vec) (p i64) (end i64) (tag i64)) -> i64
+    (if (<= tag 8) (skip-scalar buf p end tag)
+      (let ((q (ctr-pos buf p end tag)))
+        (if (< q 0) q (skip-d8 buf q end (ctr-md tag) (ctr-et buf p q tag) (ctr-vt buf q tag) (ctr-cnt buf p end tag) 0 (if (> end q) (+ (* 2 (- end q)) 2) 2))))))
+
+  ;; Skip a Thrift struct field value (booleans occupy zero trailing bytes).
+  (def- skip-field ((buf &u8-vec) (q i64) (end i64) (tg i64)) -> i64
+    (if (<= tg 2) q (skip-val-d8 buf q end tg)))
+
+  ;; Single-Pass Thrift PageHeader (v1 / Index / Dictionary / v2) Validator
+  ;; True iff enc is a valid Apache Parquet Encoding enum value (0 or 2..10, including ALP).
+  (def- valid-encoding? ((enc i64)) -> bool
+    (and (>= enc 0) (<= enc 10) (not (= enc 1))))
+  ;; Map a validated encoding ID to its bit in the advertised set.
+  (def- encoding-bit ((enc i64)) -> i64
+    (cond ((= enc 0) 1) ((= enc 2) 4) ((= enc 3) 8) ((= enc 4) 16)
+          ((= enc 5) 32) ((= enc 6) 64) ((= enc 7) 128) ((= enc 8) 256)
+          ((= enc 9) 512) (t 1024)))
+  ;; True iff (sub-fid, fid) holds a Parquet Encoding enum field inside a page subheader.
+  (def- subhdr-enc-field? ((sub-fid i64) (fid i64)) -> bool
+    (or (and (= sub-fid 5) (>= fid 2) (<= fid 4))
+        (and (= sub-fid 7) (= fid 2))
+        (and (= sub-fid 8) (= fid 4))))
+  ;; Only RLE and BIT_PACKED encode V1 levels. Dictionary bodies use plain values.
+  (def- role-encoding-end ((sub i64) (fid i64) (v i64) (q i64)) -> i64
+    (cond ((= sub 7) (if (or (= v 0) (= v 2)) q -10))
+          ((and (= sub 5) (>= fid 3)) (if (or (= v 3) (= v 4)) q -10))
+          ((valid-encoding? v) q) (t -10)))
+  ;; Map a Parquet PageType enum (0..3) to its exact required subheader seen-bit.
+  (def- pty-bit ((p i64)) -> i64
+    (cond ((= p 0) 8) ((= p 1) 16) ((= p 2) 32) ((= p 3) 64) (t 0)))
+  ;; Map a PageHeader subheader field ID (5/6/7/8) to its seen-bit.
+  (def- sh-bit ((f i64)) -> i64
+    (cond ((= f 5) 8) ((= f 6) 16) ((= f 7) 32) (t 64)))
+  ;; Return required subheader field bitmask for PageHeader field ID 5, 7, or 8.
+  (def- sh-nd ((f i64)) -> i64 (cond ((= f 5) 15) ((= f 7) 3) (t 63)))
+  ;; Return maximum required field ID for PageHeader subheader field 5, 7, or 8.
+  (def- sh-mr ((f i64)) -> i64 (cond ((= f 5) 4) ((= f 7) 2) (t 6)))
+  ;; True iff PageType pty satisfies expected page kind (0=any 0..3, 1=data, 2=dict, 3=first page).
+  (def- page-kind-ok? ((pty i64) (want-kind i64)) -> bool
+    (cond ((= want-kind 0) (and (>= pty 0) (<= pty 3)))
+          ((= want-kind 1) (or (= pty 0) (= pty 3)))
+          ((= want-kind 2) (= pty 2))
+          ((= want-kind 3) (or (= pty 0) (= pty 2) (= pty 3)))
+          (t nil)))
+  ;; Validate one field inside a DataPageHeader, DictionaryPageHeader, or DataPageHeaderV2.
+  (def- step-subhdr ((buf &u8-vec) (q i64) (end i64) (sub-fid i64) (max-req i64)
+                     (fid i64) (tg i64) (seen i64)) -> i64
+    (if (and (>= fid 1) (<= fid max-req))
+      (let ((bit (cm-bit fid)))
+        (if (or (not (= tg 5)) (bit-set? seen bit)) -10
+          (let ((q2 (rd-uvar32-end buf q end)))
+            (if (< q2 0) -10
+              (let ((v (rd-zz-val buf q end)))
+                (cond ((< v 0) -10)
+                      ((subhdr-enc-field? sub-fid fid) (role-encoding-end sub-fid fid v q2))
+                      (t q2)))))))
+      (let ((q2 (skip-field buf q end tg))) (if (< q2 0) -10 q2))))
+  ;; Validate V2 counts and ensure the combined level length fits an i32.
+  (def- v2-counts-ok? ((nv i64) (nn i64) (nr i64) (dl i64) (rl i64)) -> bool
+    (let ((r (and (<= nn nv) (<= nr nv) (or (= nv 0) (> nr 0)) (<= dl (- 2147483647 rl))))) r))
+  ;; A negative scratch value encodes -(level bytes + 1) for explicit V2 false.
+  ;; This preserves a zero level length even when the size fields arrive last.
+  (def- level-marker ((sub i64) (dl i64) (rl i64) (compressed i64)) -> i64
+    (if (= sub 8) (if (= compressed 2) (- -1 (+ dl rl)) (+ dl rl)) 0))
+  ;; Slots 1 and 2 carry encoding and V2 rows until PageHeader STOP.
+  (def- parse-page-subhdr-into ((buf &u8-vec) (p i64) (end i64) (sub-fid i64) (max-req i64)
+                                (need i64) (prev i64) (seen i64) (nv i64) (nn i64)
+                                (nr i64) (dl i64) (rl i64) (compressed i64) (enc i64) (fuel i64) (out !i64-vec)) -> !i64-vec
+    (requires (>= fuel 0)) (decreases fuel)
+    (if (<= fuel 0) (put-i64 out 0 -10)
+      (let ((q (next-field-pos buf p end prev)))
+        (if (< q 0) (put-i64 out 0 -10)
+          (let ((tg (next-field-tag buf p)))
+            (if (= tg 0)
+              (if (or (not (= seen need))
+                      (and (= sub-fid 8) (not (v2-counts-ok? nv nn nr dl rl))))
+                (put-i64 out 0 -10)
+                (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 out 0 q) 1 enc) 2 nr)
+                                  4 (level-marker sub-fid dl rl compressed)) 5 nv))
+              (let* ((fid (next-field-id buf p end prev))
+                     (is-comp (and (= sub-fid 8) (= fid 7)))
+                     (q2 (if is-comp (if (and (= compressed 0) (or (= tg 1) (= tg 2))) q -10)
+                           (step-subhdr buf q end sub-fid max-req fid tg seen))))
+                (if (< q2 0) (put-i64 out 0 -10)
+                  (let* ((v (if (and (>= fid 1) (<= fid max-req)) (rd-zz-val buf q end) 0))
+                         (ns (if (and (>= fid 1) (<= fid max-req)) (bit-add seen (cm-bit fid)) seen))
+                         (nv2 (pick-eq fid 1 v nv))
+                         (nn2 (if (= sub-fid 8) (pick-eq fid 2 v nn) nn))
+                         (dl2 (if (= sub-fid 8) (pick-eq fid 5 v dl) dl))
+                         (rl2 (if (= sub-fid 8) (pick-eq fid 6 v rl) rl)))
+                    (parse-page-subhdr-into buf q2 end sub-fid max-req need fid ns nv2 nn2
+                                            (pick-eq fid 3 v nr) dl2 rl2 (if is-comp tg compressed)
+                                            (pick-eq fid (if (= sub-fid 8) 4 2) v enc) (- fuel 1) out))))))))))
+  ;; Validate one scalar field (fid 1..3) of a PageHeader struct, returning next offset or -10.
+  (def- step-page-scalar ((buf &u8-vec) (q i64) (end i64) (max-usz i64) (max-csz i64)
+                          (fid i64) (tg i64) (seen i64)) -> i64
+    (if (or (not (= tg 5)) (bit-set? seen (cm-bit fid))) -10
+      (let ((q2 (rd-uvar32-end buf q end)))
+        (if (< q2 0) -10
+          (let ((v (rd-zz-val buf q end)))
+            (if (or (< v 0) (and (= fid 1) (> v 3))
+                    (and (= fid 2) (> v max-usz)) (and (= fid 3) (> v max-csz)))
+              -10 q2))))))
+  ;; Validate one non-stop field of a PageHeader struct, writing (q2, lvlsz, nv) into out[0,4,5].
+  (def- step-page-hdr-field ((buf &u8-vec) (q i64) (end i64) (max-usz i64) (max-csz i64)
+                             (fid i64) (tg i64) (seen i64) (lvlsz i64) (nv i64)
+                             (out !i64-vec)) -> !i64-vec
+    (cond
+      ((and (>= fid 1) (<= fid 3))
+       (let ((q2 (step-page-scalar buf q end max-usz max-csz fid tg seen)))
+         (if (< q2 0) (put-i64 out 0 -10) (put-i64 (put-i64 (put-i64 out 0 q2) 4 lvlsz) 5 nv))))
+      ((= fid 6)
+       (if (or (not (= tg 12)) (bit-set? seen 16))
+         (put-i64 out 0 -10)
+         (let ((q2 (skip-val-d8 buf q end 12)))
+           (if (< q2 0) (put-i64 out 0 -10) (put-i64 (put-i64 (put-i64 out 0 q2) 4 lvlsz) 5 0)))))
+      ((or (= fid 5) (= fid 7) (= fid 8))
+       (if (or (not (= tg 12)) (bit-set? seen (sh-bit fid)))
+         (put-i64 out 0 -10)
+         (let* ((fl (if (> end q) (- end q) 0))
+                ((m1 !i64-vec) (parse-page-subhdr-into buf q end fid (sh-mr fid) (sh-nd fid)
+                                                       0 0 0 0 0 0 0 0 0 fl out))
+                (q2 (get-i64 m1 0)))
+           (cond
+             ((< q2 0) (put-i64 m1 0 -10))
+             ((= fid 8) m1)
+             (t (put-i64 m1 4 lvlsz))))))
+      (t
+       (let ((q2 (skip-field buf q end tg)))
+         (if (< q2 0) (put-i64 out 0 -10) (put-i64 (put-i64 (put-i64 out 0 q2) 4 lvlsz) 5 nv))))))
+  ;; Update PageHeader seen bitmask for non-stop field ID fid.
+  (def- ph-next-seen ((seen i64) (fid i64)) -> i64
+    (cond ((and (>= fid 1) (<= fid 3)) (bit-add seen (cm-bit fid)))
+          ((and (>= fid 5) (<= fid 8)) (bit-add seen (sh-bit fid)))
+          (t seen)))
+  ;; Require all three scalars and exactly one matching subheader. Levels are never compressed.
+  (def- page-shape-ok? ((seen i64) (pty i64) (lvlsz i64) (usz i64) (csz i64)) -> bool
+    (let* ((levels (if (< lvlsz 0) (- -1 lvlsz) lvlsz))
+           (r (and (= seen (+ 7 (pty-bit pty)))
+                   (or (not (= pty 3)) (and (<= levels csz) (<= levels usz)
+                                            (or (>= lvlsz 0) (= csz usz))))))) r))
+  ;; Single-pass PageHeader validator enforcing exact matching subheader, kind, and V2 bounds.
+  (def- parse-page-hdr-loop ((buf &u8-vec) (p i64) (end i64) (max-usz i64) (max-csz i64)
+                             (want-kind i64) (prev i64) (seen i64) (pty i64) (usz i64)
+                             (csz i64) (lvlsz i64) (nv i64) (fuel i64) (out !i64-vec)) -> !i64-vec
+    (requires (>= fuel 0)) (decreases fuel)
+    (if (<= fuel 0) (page-meta-write out -10 -1 -1 -1 -1 -1)
+      (let ((q (next-field-pos buf p end prev)))
+        (if (< q 0) (page-meta-write out -10 -1 -1 -1 -1 -1)
+          (let ((tg (next-field-tag buf p)))
+            (if (= tg 0)
+              (if (or (not (page-kind-ok? pty want-kind))
+                      (not (page-shape-ok? seen pty lvlsz usz csz))
+                      (> usz max-usz) (> csz max-csz) (> csz (- end q)))
+                (page-meta-write out -10 -1 -1 -1 -1 -1)
+                (let ((enc (get-i64 out 1)) (nr (get-i64 out 2)))
+                  (page-meta-write (if (= want-kind 0) out (put-i64 (put-i64 out 6 enc) 7 nr))
+                                   0 pty usz csz q nv)))
+              (let* ((fid (next-field-id buf p end prev))
+                     ((m1 !i64-vec) (step-page-hdr-field buf q end max-usz max-csz fid tg seen lvlsz nv out))
+                     (q2 (get-i64 m1 0)))
+                (if (< q2 0) (page-meta-write m1 -10 -1 -1 -1 -1 -1)
+                  (let ((v (if (and (>= fid 1) (<= fid 3)) (rd-zz-val buf q end) 0)))
+                    (parse-page-hdr-loop buf q2 end max-usz max-csz want-kind fid (ph-next-seen seen fid)
+                                         (pick-eq fid 1 v pty) (pick-eq fid 2 v usz)
+                                         (pick-eq fid 3 v csz) (get-i64 m1 4)
+                                         (get-i64 m1 5) (- fuel 1) m1))))))))))
+  ;; Entry wrapper for single-pass PageHeader validation into a 6+ slot vector.
+  (def- parse-page-hdr-into ((buf &u8-vec) (p i64) (end i64) (max-usz i64) (max-csz i64)
+                              (want-kind i64) (out !i64-vec)) -> !i64-vec
+    (if (or (< p 0) (< end p) (< max-usz 0) (< max-csz 0))
+      (page-meta-write out -10 -1 -1 -1 -1 -1)
+      (parse-page-hdr-loop buf p end max-usz max-csz want-kind 0 0 -1 -1 -1 0 0 (- end p) out)))
+  ;; Validate a standalone Parquet v1/v2 PageHeader into a reusable 6-slot vector.
+  (def parquet-validate-page-header-into ((buf &u8-vec) (off i64) (len i64)
+                                          (max-uncomp-bytes i64) (out !i64-vec)) -> !i64-vec
+    (if (or (< (i64-vec-len out) 6) (<= max-uncomp-bytes 0)
+            (not (check-span (u8-vec-len buf) off len)))
+      (page-meta-write out -1 -1 -1 -1 -1 -1)
+      (parse-page-hdr-into buf off (+ off len) max-uncomp-bytes len 0 out)))
+
+  ;; SchemaElement Topology, ColumnMetaData, ColumnChunk, RowGroup & FileMetaData
+  ;; Validate one non-stop field of a SchemaElement struct, returning next offset or negative error.
+  (def- step-schema-field ((buf &u8-vec) (q i64) (end i64) (fid i64) (tg i64) (seen i64)) -> i64
+    (cond
+      ((or (= fid 1) (= fid 2) (= fid 3) (= fid 5))
+       (let ((bit (cond ((= fid 1) 2) ((= fid 2) 4) ((= fid 3) 8) (t 16))))
+         (cond ((not (= tg 5)) -4)
+               ((bit-set? seen bit) -5)
+               (t (let ((q2 (rd-uvar32-end buf q end)))
+                    (if (< q2 0) -4
+                      (let ((v (rd-zz-val buf q end)))
+                        (if (or (< v 0) (and (= fid 1) (> v 7)) (and (= fid 3) (> v 2))) -5 q2))))))))
+      ((= fid 4)
+       (cond ((not (= tg 8)) -4) ((bit-set? seen 1) -5) (t (skip-scalar buf q end 8))))
+      (t (skip-field buf q end tg))))
+  ;; Update SchemaElement seen bitmask for non-stop field ID fid.
+  (def- se-next-seen ((seen i64) (fid i64)) -> i64
+    (cond ((= fid 1) (bit-add seen 2)) ((= fid 2) (bit-add seen 4))
+          ((= fid 3) (bit-add seen 8)) ((= fid 4) (bit-add seen 1))
+          ((= fid 5) (bit-add seen 16)) (t seen)))
+  ;; Validate one Thrift SchemaElement struct writing (end, ptype, nchild) into meta[0,4,5].
+  (def- parse-schema-elem-into ((buf &u8-vec) (p i64) (end i64) (root? bool) (prev i64)
+                                (seen i64) (ptype i64) (tlen i64) (nchild i64)
+                                (fuel i64) (meta !i64-vec)) -> !i64-vec
+    (requires (>= fuel 0)) (decreases fuel)
+    (if (<= fuel 0) (put-i64 meta 0 -4)
+      (let ((q (next-field-pos buf p end prev)))
+        (if (< q 0) (put-i64 meta 0 q)
+          (let ((tg (next-field-tag buf p)))
+            (if (= tg 0)
+              (cond
+                ((not (bit-set? seen 1)) (put-i64 meta 0 -5))
+                (root? (if (>= ptype 0) (put-i64 meta 0 -5)
+                         (put-i64 (put-i64 (put-i64 meta 0 q) 4 -1) 5 (if (>= nchild 0) nchild 0))))
+                ((not (bit-set? seen 8)) (put-i64 meta 0 -5))
+                ((>= ptype 0)
+                 (if (or (> nchild 0) (and (= ptype 7) (<= tlen 0)))
+                   (put-i64 meta 0 -5)
+                   (put-i64 (put-i64 (put-i64 meta 0 q) 4 ptype) 5 0)))
+                ((< nchild 0) (put-i64 meta 0 -5))
+                (t (put-i64 (put-i64 (put-i64 meta 0 q) 4 -1) 5 nchild)))
+              (let* ((fid (next-field-id buf p end prev))
+                     (q2 (step-schema-field buf q end fid tg seen)))
+                (if (< q2 0) (put-i64 meta 0 q2)
+                  (let* ((v (if (or (= fid 1) (= fid 2) (= fid 3) (= fid 5)) (rd-zz-val buf q end) 0))
+                         (ns (se-next-seen seen fid)))
+                    (parse-schema-elem-into buf q2 end root? fid ns
+                                            (pick-eq fid 1 v ptype)
+                                            (pick-eq fid 2 v tlen)
+                                            (pick-eq fid 5 v nchild)
+                                            (- fuel 1) (if (= fid 3) (put-i64 meta 7 v) meta)))))))))))
+  ;; The first word lives in slot 6 until groups start. Each base-8 digit
+  ;; holds three independent path bits. Later words start at slot 10.
+  (def- path-bit ((i i64)) -> i64
+    (* (pow8 (/ (mod i 48) 3)) (cond ((= (mod i 3) 0) 1) ((= (mod i 3) 1) 2) (t 4))))
+  ;; Copy only the public result slots when changing scratch capacity.
+  (def- copy-meta ((src &i64-vec) (dst !i64-vec)) -> !i64-vec
+    (meta-write dst (get-i64 src 0) (get-i64 src 1) (get-i64 src 2) (get-i64 src 3)
+                (get-i64 src 4) (get-i64 src 5) (get-i64 src 6) (get-i64 src 7)
+                (get-i64 src 8) (get-i64 src 9)))
+  ;; At leaf 48 the remaining element count bounds all future words. Never
+  ;; size an allocation from an unchecked list count. Reset each word on use.
+  (def- mark-path ((m !i64-vec) (i i64) (rem i64) (repeated bool)) -> !i64-vec
+    (let* ((slot (if (< i 48) 6 (+ 9 (/ i 48))))
+           (size (+ 10 (/ (+ rem 47) 48)))
+           ((out !i64-vec) (if (and (= i 48) (> size (i64-vec-len m)) (>= size 10) (<= size 33554432))
+                             (copy-meta m (i64-vec-make size 0)) m))
+           (word (if (= (mod i 48) 0) 0 (get-i64 out slot))))
+      (put-i64 out slot (if repeated (+ word (path-bit i)) word))))
+  ;; In preorder, pending drops to the outer sibling count exactly when a
+  ;; subtree ends. Only the outermost repeated subtree needs a boundary.
+  ;; Validate rem SchemaElement structs enforcing preorder tree pending==0 and leaf types.
+  (def- parse-schema-list-into ((buf &u8-vec) (p i64) (end i64) (rem i64) (root? bool)
+                                (pending i64) (leaves i64) (lt0 i64) (lt1 i64)
+                                (outside i64) (meta !i64-vec)) -> !i64-vec
+    (requires (>= rem 0)) (decreases rem)
+    (cond
+      ((< p 0) (put-i64 meta 0 p))
+      ((<= rem 0)
+       (if (not (= pending 0)) (put-i64 meta 0 -5)
+         (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 p) 1 leaves) 2 lt0) 3 lt1) 7 0)))
+      ((<= pending 0) (put-i64 meta 0 -5))
+      (t (let* ((fl (if (> end p) (- end p) 0))
+                ((m1 !i64-vec) (parse-schema-elem-into buf p end root? 0 0 -1 -1 -1 fl meta))
+                (q (get-i64 m1 0)))
+           (if (< q 0) m1
+             (let* ((pt (get-i64 m1 4))
+                    (nc (get-i64 m1 5))
+                    (np (+ (- pending 1) nc))
+                    (bound (cond ((>= outside 0) outside)
+                                 ((and (not root?) (= (get-i64 m1 7) 2)) (- pending 1)) (t -1))))
+               (if (or (> np (- rem 1)) (> (- rem 1) (- end q))) (put-i64 m1 0 -5)
+                 (let ((nl (if (>= pt 0) (+ leaves 1) leaves))
+                       (nlt0 (if (and (>= pt 0) (< leaves 16)) (+ lt0 (* pt (pow8 leaves))) lt0))
+                       (nlt1 (if (and (>= pt 0) (>= leaves 16) (< leaves 32))
+                               (+ lt1 (* pt (pow8 (- leaves 16)))) lt1)))
+                   (parse-schema-list-into buf q end (- rem 1) nil np nl nlt0 nlt1
+                                           (if (> np bound) bound -1)
+                                           (if (< pt 0) m1 (mark-path m1 leaves rem (>= bound 0))))))))))))
+  ;; True iff compression codec ID satisfies active policy flags.
+  (def- codec-ok? ((codec i64) (flags i64)) -> bool
+    (let ((r (and (>= codec 0)
+                  (or (not (flag-set? flags 2)) (<= codec 7))
+                  (or (not (flag-set? flags 4)) (= codec 0))))) r))
+  ;; Validate the entire encoding list once. Slot 4 is scratch for its 11-bit set.
+  (def- scan-encodings ((buf &u8-vec) (p i64) (end i64) (rem i64) (mask i64) (meta !i64-vec)) -> !i64-vec
+    (requires (>= rem 0)) (decreases rem)
+    (if (<= rem 0) (put-i64 (put-i64 meta 0 p) 4 mask)
+      (let ((q (rd-uvar32-end buf p end)))
+        (if (< q 0) (meta-fail meta -4)
+          (let ((v (rd-zz-val buf p end)))
+            (if (not (valid-encoding? v)) (meta-fail meta -7)
+              (scan-encodings buf q end (- rem 1) (bit-add mask (encoding-bit v)) meta)))))))
+  ;; Pass a nonnegative count to the bounded loop only after validating the header.
+  (def- read-encodings ((buf &u8-vec) (pos i64) (end i64) (n i64) (meta !i64-vec)) -> !i64-vec
+    (if (< n 0) (meta-fail meta -4) (scan-encodings buf pos end n 0 meta)))
+  ;; Optional index and dictionary offsets accept zero as an absent sentinel.
+  (def- col-offset-ok? ((fid i64) (v i64) (foff i64)) -> bool
+    (or (and (not (= fid 14)) (= v 0)) (and (>= v 4) (< v foff))))
+  ;; Validate one field of a Thrift ColumnMetaData struct.
+  (def- step-col-meta ((buf &u8-vec) (q i64) (end i64) (foff i64) (flags i64)
+                       (exp-ty i64) (fid i64) (tg i64) (seen i64)) -> i64
+    (cond
+      ((or (= fid 1) (= fid 4))
+       (let ((bit (if (= fid 1) 1 8)))
+         (cond ((not (= tg 5)) -4) ((bit-set? seen bit) -7)
+               (t (let ((q2 (rd-uvar32-end buf q end)))
+                    (if (< q2 0) -4
+                      (let ((v (rd-zz-val buf q end)))
+                        (cond ((and (= fid 1)
+                                    (or (< v 0) (> v 7) (and (>= exp-ty 0) (not (= v exp-ty))))) -7)
+                              ((and (= fid 4) (not (codec-ok? v flags))) -8)
+                              (t q2)))))))))
+      ((or (= fid 2) (= fid 3))
+       (let ((bit (if (= fid 2) 2 4)) (wet (if (= fid 2) 5 8)))
+         (cond ((not (= tg 9)) -4) ((bit-set? seen bit) -7)
+               (t (let ((ql (rd-list-pos buf q end)))
+                    (if (< ql 0) -4
+                      (let ((n (rd-list-cnt buf q end)))
+                        (if (not (list-et-ok? (mod (get-u8 buf q) 16) n wet)) -4
+                          (let ((fl (if (> end ql) (- end ql) 0)))
+                            (if (= fid 2) ql
+                              (skip-d1 buf ql end 0 wet 0 n 0 fl)))))))))))
+      ((= fid 15)
+       (cond ((bit-set? seen 2048) -7)
+             ;; Legacy page records in dict-page-offset-zero.parquet are a
+             ;; nonempty list<struct>, not an i32 bloom length. Reconcile at STOP.
+             ((and (= tg 9) (= (mod (get-u8 buf q) 16) 12))
+              (let ((ql (rd-list-pos buf q end)))
+                (cond ((< ql 0) -4) ((= (rd-list-cnt buf q end) 0) -7)
+                      (t (skip-val-d8 buf q end 9)))))
+             ((not (= tg 5)) -4)
+             (t (let ((q2 (rd-uvar32-end buf q end)))
+                  (cond ((< q2 0) -4) ((<= (rd-zz-val buf q end) 0) -7) (t q2))))))
+      ((or (= fid 5) (= fid 6) (= fid 7) (= fid 9) (= fid 10) (= fid 11) (= fid 14))
+       (cond ((not (= tg 6)) -4) ((bit-set? seen (col-bit fid)) -7)
+             (t (let ((q2 (rd-uvar60-end buf q end)))
+                  (if (< q2 0) -4
+                    (let ((v (rd-zz-val buf q end)))
+                      (cond ((< v 0) -7) ((and (>= fid 10) (not (col-offset-ok? fid v foff))) -7) (t q2))))))))
+      (t (skip-field buf q end tg))))
+  ;; Both totals include header bytes. A dictionary must end exactly at the first data page.
+  (def- page-charge-ok? ((p i64) (q i64) (limit i64) (cs i64) (us i64) (left i64) (kind i64)) -> bool
+    (let ((r (and (> q p) (<= q limit) (>= cs 0) (<= cs (- limit q))
+                  (>= us 0) (<= us (- left (- q p)))
+                  (or (not (= kind 2)) (= cs (- limit q)))))) r))
+  ;; A dictionary coding requires an actual earlier dictionary, not just an offset.
+  (def- data-encoding-ok? ((enc i64) (mask i64) (had-dict i64)) -> bool
+    (and (bit-set? mask (encoding-bit enc)) (or (= had-dict 1) (and (not (= enc 2)) (not (= enc 8))))))
+  ;; Codec zero never changes a page body length in either direction.
+  (def- page-size-ok? ((codec i64) (cs i64) (us i64)) -> bool
+    (or (not (= codec 0)) (= cs us)))
+  ;; V1 disables equality but never discards the V2 lower bound. On success
+  ;; return that bound in slot 1 and the exact total plus one (or zero) in 0.
+  (def- scan-pages ((buf &u8-vec) (p i64) (end i64) (limit i64) (kind i64)
+                    (left i64) (codec i64) (remaining i64) (mask i64) (had-dict i64)
+                    (rows i64) (exact bool) (repeated bool) (fuel i64) (meta !i64-vec)) -> !i64-vec
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((= p end) (if (and (= left 0) (= remaining 0))
+                       (put-i64 (put-i64 meta 1 rows) 0 (if exact (+ rows 1) 0)) (meta-fail meta -10)))
+          ((<= fuel 0) (meta-fail meta -10))
+          (t (let* (((m !i64-vec) (parse-page-hdr-into buf p limit left (- limit p) kind meta))
+                    (q (get-i64 m 4)) (cs (get-i64 m 3)) (us (get-i64 m 2))
+                    (pty (get-i64 m 1)) (dict (= pty 2)) (count (if dict 0 (get-i64 m 5)))
+                    (nr (get-i64 m 7)) (next-dict (if dict 1 had-dict))
+                    (next-rows (if (= pty 3) (+ rows nr) rows))
+                    (next-exact (and exact (not (= pty 0)))))
+               (if (or (< (get-i64 m 0) 0) (not (page-charge-ok? p q limit cs us left kind))
+                       (not (page-size-ok? codec cs us)) (> count remaining)
+                       (and (= pty 3) (not repeated) (not (= nr count)))
+                       (and (not dict) (not (data-encoding-ok? (get-i64 m 6) mask had-dict)))
+                       (and dict (= kind 3) (= cs (- end q))))
+                 (meta-fail m -10)
+                 (scan-pages buf (+ q cs) end end 1 (- (- left (- q p)) us) codec
+                             (- remaining count) mask next-dict next-rows next-exact repeated
+                             (- fuel 1) m))))))
+  ;; Save footer slots while using the same vector as scratch for each page.
+  (def- validate-chunk-pages ((buf &u8-vec) (base i64) (dpo i64) (dict i64)
+                              (csz i64) (usz i64) (codec i64) (nvals i64) (repeated bool)
+                              (meta !i64-vec)) -> !i64-vec
+    (let* ((s1 (get-i64 meta 1)) (s2 (get-i64 meta 2)) (s3 (get-i64 meta 3))
+           (s4 (get-i64 meta 4)) (s5 (get-i64 meta 5)) (s6 (get-i64 meta 6)) (s7 (get-i64 meta 7))
+           (start (+ base (if (< dict 0) dpo dict))) (end (+ start csz))
+           (limit (if (and (>= dict 0) (> dpo 0)) (+ base dpo) end))
+           ((m !i64-vec) (scan-pages buf start end limit (if (< dict 0) 3 2) usz codec nvals s4 0
+                                     0 (> dpo 0) repeated (if (> csz 0) csz 0) meta))
+           (result (get-i64 m 0)) (rows (- result 1)) (lower (get-i64 m 1)))
+      (cond ((< result 0) m)
+            ((and (>= rows 0) (>= s2 0) (not (= rows s2))) (meta-fail m -10))
+            (t (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 m 1 s1)
+                     2 (if (< rows 0) s2 rows)) 3 s3) 4 s4) 5 (if (> lower s5) lower s5)) 6 s6) 7 s7)))))
+  ;; True iff an empty (csz == 0) ColumnMetaData chunk has valid offsets and zero counts.
+  (def- col-empty-ok? ((foff i64) (nvals i64) (usz i64) (dpo i64) (dict i64)) -> bool
+    (let ((r (and (= nvals 0) (< dict 0) (= usz 0) (or (= dpo 0) (and (>= dpo 4) (<= dpo foff)))))) r))
+  ;; True iff a dictionary-only empty-data chunk (dict >= 0, dpo == 0) fits inside [4, foff).
+  (def- col-dict-only-ok? ((foff i64) (nvals i64) (csz i64) (dict i64)) -> bool
+    (let ((r (and (= nvals 0) (>= dict 4) (< dict foff) (<= csz (- foff dict))))) r))
+  ;; True iff a standard non-empty ColumnMetaData chunk fits inside [4, foff).
+  (def- col-data-ok? ((foff i64) (csz i64) (dpo i64) (dict i64)) -> bool
+    (let* ((cstart (if (>= dict 0) dict dpo))
+           (r (and (>= cstart 4) (< cstart foff) (<= csz (- foff cstart))
+                   (>= dpo 4) (< dpo foff)
+                   (or (< dict 0) (and (< dict dpo) (< (- dpo dict) csz)))))) r))
+  ;; True iff ColumnMetaData chunk offsets and sizes are spec-valid inside [4, foff).
+  (def- col-extent-ok? ((foff i64) (nvals i64) (csz i64) (usz i64) (dpo i64) (dict i64)) -> bool
+    (cond ((= csz 0) (col-empty-ok? foff nvals usz dpo dict))
+          ((and (>= dict 0) (= dpo 0)) (col-dict-only-ok? foff nvals csz dict))
+          (t (col-data-ok? foff csz dpo dict))))
+  ;; Charge each compressed extent before scanning, including repeated references to the same pages.
+  (def- budget-ok? ((foff i64) (cap i64) (ac i64) (au i64) (csz i64) (usz i64)) -> bool
+    (let ((r (and (<= usz (- cap au)) (<= csz (- (- foff 4) ac))))) r))
+  ;; Finalize ColumnMetaData bounds, linear cumulative budget, bomb caps, and optional page checks.
+  (def- finish-col-meta ((buf &u8-vec) (q i64) (base i64) (foff i64) (flags i64) (max-uncomp i64)
+                         (seen i64) (nvals i64) (csz i64) (usz i64) (dpo i64) (dict i64)
+                         (codec i64) (meta !i64-vec)) -> !i64-vec
+    (let ((ac (get-i64 meta 8)) (au (get-i64 meta 9)))
+      (cond
+        ((or (not (= (mod seen 256) 255)) (not (col-extent-ok? foff nvals csz usz dpo dict)))
+         (meta-fail meta -7))
+        ((not (budget-ok? foff max-uncomp ac au csz usz)) (meta-fail meta -11))
+        ((and (flag-set? flags 16) (> csz 0))
+         (let (((m1 !i64-vec) (validate-chunk-pages buf base dpo dict csz usz codec nvals (flag-set? flags 32) meta)))
+           (if (< (get-i64 m1 0) 0) m1
+             (put-i64 (put-i64 (put-i64 m1 0 q) 8 (+ ac csz)) 9 (+ au usz)))))
+        (t (put-i64 (put-i64 (put-i64 meta 0 q) 8 (+ ac csz)) 9 (+ au usz))))))
+  ;; The scalar step returns the element start for field 2, not its end.
+  (def- read-col-field ((buf &u8-vec) (q i64) (end i64) (foff i64) (flags i64) (exp-ty i64)
+                       (fid i64) (tg i64) (seen i64) (meta !i64-vec)) -> !i64-vec
+    (let ((pos (step-col-meta buf q end foff flags exp-ty fid tg seen)))
+      (if (and (= fid 2) (>= pos 0)) (read-encodings buf pos end (rd-list-cnt buf q end) meta)
+        (put-i64 meta 0 pos))))
+  ;; Validate optional fields at STOP, once the dictionary and bloom offsets are known.
+  (def- col-fields-ok? ((mask i64) (nvals i64) (csz i64) (dpo i64) (blen i64)
+                        (bloom i64) (foff i64) (seen i64) (dict i64)) -> bool
+    (not (or (and (= mask 0) (or (> nvals 0) (and (> csz 0) (> dpo 0))))
+             (and (> blen 0) (or (< bloom 4) (> blen (- foff bloom))))
+             (and (= blen -2) (or (>= bloom 0) (not (bit-set? seen 256)) (>= dict 0))))))
+  ;; Parse a Thrift ColumnMetaData struct, accumulating compressed/uncompressed bytes.
+  (def- parse-col-meta ((buf &u8-vec) (p i64) (end i64) (base i64) (foff i64) (flags i64)
+                        (max-uncomp i64) (exp-ty i64) (prev i64) (seen i64) (nvals i64)
+                        (csz i64) (usz i64) (dpo i64) (dict i64) (codec i64)
+                        (bloom i64) (blen i64) (fuel i64) (meta !i64-vec)) -> !i64-vec
+    (requires (>= fuel 0)) (decreases fuel)
+    (if (<= fuel 0) (meta-fail meta -4)
+      (let ((q (next-field-pos buf p end prev)))
+        (if (< q 0) (meta-fail meta q)
+          (let ((tg (next-field-tag buf p)))
+            (if (= tg 0)
+              (if (not (col-fields-ok? (get-i64 meta 4) nvals csz dpo blen bloom foff seen dict))
+                (meta-fail meta -7)
+                ;; Polars may write data_page_offset + total_compressed_size in
+                ;; deprecated file_offset, double-counting the dictionary. Only
+                ;; derive this sentinel after the real extents have passed.
+                (let (((m !i64-vec) (finish-col-meta buf q base foff flags max-uncomp seen nvals csz usz dpo dict codec
+                                      (if (< nvals (get-i64 meta 1)) (put-i64 meta 1 nvals) meta))))
+                  (if (< (get-i64 m 0) 0) m
+                    (put-i64 m 4 (if (and (>= dict 4) (> dpo dict)) (+ dpo csz) -1)))))
+              (let* ((fid (next-field-id buf p end prev))
+                     ((m !i64-vec) (read-col-field buf q end foff flags exp-ty fid tg seen meta))
+                     (q2 (get-i64 m 0)))
+                (if (< q2 0) (meta-fail m q2)
+                  (let* ((scalar (or (and (>= fid 4) (<= fid 7)) (and (>= fid 9) (<= fid 11))
+                                     (= fid 14) (= fid 15)))
+                         (ns (if (or scalar (<= fid 3)) (bit-add seen (col-bit fid)) seen))
+                         (v (cond ((and (= fid 15) (= tg 9)) -2)
+                                  (scalar (rd-zz-val buf q end)) (t 0))))
+                    (parse-col-meta buf q2 end base foff flags max-uncomp exp-ty fid ns
+                                    (pick-eq fid 5 v nvals) (pick-eq fid 7 v csz)
+                                    (pick-eq fid 6 v usz) (pick-eq fid 9 v dpo)
+                                    (if (= fid 11) (if (= v 0) -1 v) dict) (pick-eq fid 4 v codec)
+                                    (pick-eq fid 14 v bloom) (pick-eq fid 15 v blen) (- fuel 1) m))))))))))
+  ;; Never seek via file_offset. Accept zero, a local offset or the exact
+  ;; dictionary sentinel of this column, regardless of Thrift field order.
+  (def- file-offset-ok? ((v i64) (flen i64) (legacy i64)) -> bool
+    (let ((r (and (>= v 0) (or (< v flen) (= v legacy))))) r))
+  ;; Validate one field of a Thrift ColumnChunk struct.
+  (def- step-col-chunk ((buf &u8-vec) (q i64) (end i64) (base i64) (flen i64) (foff i64)
+                        (flags i64) (max-uncomp i64) (exp-ty i64) (fid i64) (tg i64)
+                        (seen i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((= fid 1)
+       (cond ((not (= tg 8)) (meta-fail meta -4)) ((bit-set? seen 128) (meta-fail meta -7))
+             (t (let ((q2 (skip-scalar buf q end 8)))
+                  (cond ((< q2 0) (meta-fail meta -4))
+                        ((and (flag-set? flags 16) (> (rd-uvar-val buf q end 9 1 0) 0)) (meta-fail meta -7))
+                        (t (put-i64 meta 0 q2)))))))
+      ((= fid 2)
+       (cond ((not (= tg 6)) (meta-fail meta -4)) ((bit-set? seen 1) (meta-fail meta -7))
+             (t (let ((q2 (rd-uvar60-end buf q end)))
+                  (if (< q2 0) (meta-fail meta -4)
+                    (let ((v (rd-zz-val buf q end)))
+                      (if (or (< v 0) (>= (- v flen) flen)) (meta-fail meta -7) (put-i64 meta 0 q2))))))))
+      ((= fid 3)
+       (cond ((not (= tg 12)) (meta-fail meta -4)) ((bit-set? seen 2) (meta-fail meta -7))
+             (t (let ((fl (if (> end q) (- end q) 0)))
+                  (parse-col-meta buf q end base foff flags max-uncomp exp-ty 0 0 0 0 0 0 -1 -1 -1 -1 fl meta)))))
+      ((or (= fid 4) (= fid 6))
+       (let ((bit (if (= fid 4) 4 16)))
+         (cond ((not (= tg 6)) (meta-fail meta -4)) ((bit-set? seen bit) (meta-fail meta -7))
+               (t (let ((q2 (rd-uvar60-end buf q end)))
+                    (if (< q2 0) (meta-fail meta -4)
+                      (let ((v (rd-zz-val buf q end)))
+                        (if (or (< v 4) (>= v foff)) (meta-fail meta -7) (put-i64 meta 0 q2)))))))))
+      ((or (= fid 5) (= fid 7))
+       (let ((bit (if (= fid 5) 8 32)))
+         (cond ((not (= tg 5)) (meta-fail meta -4)) ((bit-set? seen bit) (meta-fail meta -7))
+               (t (let ((q2 (rd-uvar32-end buf q end)))
+                    (if (< q2 0) (meta-fail meta -4)
+                      (let ((v (rd-zz-val buf q end)))
+                        (if (or (<= v 0) (> v (- foff 4))) (meta-fail meta -7) (put-i64 meta 0 q2)))))))))
+      ((= fid 8)
+       (cond ((flag-set? flags 1) (meta-fail meta -9))
+             ((or (not (= tg 12)) (bit-set? seen 256)) (meta-fail meta -7))
+             (t (let ((q2 (skip-val-d8 buf q end 12)))
+                  (if (< q2 0) (meta-fail meta q2) (put-i64 meta 0 q2))))))
+      ((= fid 9)
+       (cond ((flag-set? flags 1) (meta-fail meta -9))
+             ((not (= tg 8)) (meta-fail meta -4))
+             ((bit-set? seen 64) (meta-fail meta -7))
+             (t (let ((qlen (rd-uvar32-end buf q end)))
+                  (if (< qlen 0) (meta-fail meta -4)
+                    (let ((blen (rd-uvar-val buf q end 9 1 0)))
+                      (cond ((<= blen 0) (meta-fail meta -7))
+                            ((> blen (- end qlen)) (meta-fail meta -4))
+                            (t (put-i64 meta 0 (+ qlen blen))))))))))
+      (t (let ((q2 (skip-field buf q end tg))) (if (< q2 0) (meta-fail meta q2) (put-i64 meta 0 q2))))))
+  ;; Update ColumnChunk seen bitmask for non-stop field ID fid.
+  (def- cc-next-seen ((seen i64) (fid i64)) -> i64
+    (cond ((= fid 2) (bit-add seen 1)) ((= fid 3) (bit-add seen 2))
+          ((= fid 4) (bit-add seen 4)) ((= fid 5) (bit-add seen 8))
+          ((= fid 6) (bit-add seen 16)) ((= fid 7) (bit-add seen 32))
+          ((= fid 9) (bit-add seen 64)) ((= fid 1) (bit-add seen 128))
+          ((= fid 8) (bit-add seen 256)) (t seen)))
+  ;; Both index fields must be absent, or both present with a nonempty pre-footer span.
+  (def- index-ok? ((ho bool) (hl bool) (pos i64) (n i64) (foff i64)) -> bool
+    (let ((r (or (and (not ho) (not hl)) (and ho hl (>= pos 4) (> n 0) (<= n (- foff pos)))))) r))
+  ;; Opaque column metadata cannot certify codec or page properties, even beside a clear copy.
+  (def- opaque-forbidden? ((flags i64)) -> bool
+    (let ((r (or (flag-set? flags 1) (flag-set? flags 2) (flag-set? flags 4) (flag-set? flags 16)))) r))
+  ;; Parse a Thrift ColumnChunk struct requiring file_offset, metadata policy, and index bounds.
+  (def- parse-col-chunk ((buf &u8-vec) (p i64) (end i64) (base i64) (flen i64) (foff i64)
+                         (flags i64) (max-uncomp i64) (exp-ty i64) (prev i64) (seen i64)
+                         (oio i64) (oil i64) (cio i64) (cil i64) (offset i64) (fuel i64)
+                         (meta !i64-vec)) -> !i64-vec
+    (requires (>= fuel 0)) (decreases fuel)
+    (if (<= fuel 0) (meta-fail meta -4)
+      (let ((q (next-field-pos buf p end prev)))
+        (if (< q 0) (meta-fail meta q)
+          (let ((tg (next-field-tag buf p)))
+            (if (= tg 0)
+              (let ((ho4 (bit-set? seen 4)) (ho5 (bit-set? seen 8))
+                    (hc6 (bit-set? seen 16)) (hc7 (bit-set? seen 32)))
+                (cond
+                  ((not (and (bit-set? seen 1) (or (bit-set? seen 2) (bit-set? seen 64))))
+                   (meta-fail meta -7))
+                  ((not (file-offset-ok? offset flen (if (bit-set? seen 2) (get-i64 meta 4) -1)))
+                   (meta-fail meta -7))
+                  ((and (bit-set? seen 64) (opaque-forbidden? flags)) (meta-fail meta -9))
+                  ((not (index-ok? ho4 ho5 oio oil foff)) (meta-fail meta -7))
+                  ((not (index-ok? hc6 hc7 cio cil foff)) (meta-fail meta -7))
+                  (t (put-i64 meta 0 q))))
+              (let* ((fid (next-field-id buf p end prev))
+                     ((m2 !i64-vec) (step-col-chunk buf q end base flen foff flags max-uncomp
+                                                    exp-ty fid tg seen meta))
+                     (q2 (get-i64 m2 0)))
+                (if (< q2 0) m2
+                  (let ((v (if (or (= fid 2) (and (>= fid 4) (<= fid 7))) (rd-zz-val buf q end) 0)))
+                    (parse-col-chunk buf q2 end base flen foff flags max-uncomp exp-ty fid
+                                     (cc-next-seen seen fid)
+                                     (pick-eq fid 4 v oio) (pick-eq fid 5 v oil)
+                                     (pick-eq fid 6 v cio) (pick-eq fid 7 v cil)
+                                     (pick-eq fid 2 v offset) (- fuel 1) m2))))))))))
+  ;; Slot 4 holds the first path word between columns, then the encoding
+  ;; set inside a column. Internal flag 32 carries only this leaf's path bit.
+  (def- parse-col-list ((buf &u8-vec) (p i64) (end i64) (base i64) (flen i64)
+                        (foff i64) (flags i64) (max-uncomp i64)
+                        (lt0 i64) (lt1 i64) (cidx i64) (rem i64) (meta !i64-vec)) -> !i64-vec
+    (requires (>= rem 0)) (decreases rem)
+    (cond ((< p 0) (meta-fail meta p)) ((<= rem 0) (put-i64 meta 0 p))
+          (t (let* ((ety (leaf-type-at lt0 lt1 cidx)) (first (get-i64 meta 4))
+                    (word (if (< cidx 48) first (get-i64 meta (+ 9 (/ cidx 48)))))
+                    (repeated (bit-set? (slot8-at word (/ (mod cidx 48) 3)) (path-bit (mod cidx 3))))
+                    (policy (if repeated (+ flags 32) flags))
+                    ((m2 !i64-vec) (parse-col-chunk buf p end base flen foff policy max-uncomp
+                                                    ety 0 0 0 0 0 0 -1 (if (> end p) (- end p) 0) meta))
+                    (q (get-i64 m2 0)))
+               (if (< q 0) m2
+                 (parse-col-list buf q end base flen foff flags max-uncomp lt0 lt1
+                                 (+ cidx 1) (- rem 1) (put-i64 m2 4 first)))))))
+  ;; A negative expected count means no schema has been seen. Fail closed.
+  (def- columns-ok? ((expected i64) (actual i64)) -> bool
+    (let ((r (and (>= expected 0) (= expected actual)))) r))
+  ;; Slot 6 holds the running row sum until STOP. Bound it by the largest
+  ;; nonnegative value representable by the supported 60-bit ZigZag profile.
+  (def- add-rows ((meta !i64-vec) (q i64) (rows i64)) -> !i64-vec
+    (let ((total (get-i64 meta 6)))
+      (if (> rows (- 576460752303423487 total)) (meta-fail meta -7)
+        (put-i64 (put-i64 (put-i64 meta 0 q) 3 rows) 6 (+ total rows)))))
+  ;; Validate one field of a Thrift RowGroup struct, enforcing max-cols and schema leaf count.
+  (def- step-row-group ((buf &u8-vec) (q i64) (end i64) (base i64) (flen i64) (foff i64)
+                        (flags i64) (max-cols i64) (max-uncomp i64) (exp-cols i64)
+                        (lt0 i64) (lt1 i64) (fid i64) (tg i64) (seen i64)
+                        (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((= fid 1)
+       (cond ((not (= tg 9)) (meta-fail meta -4)) ((bit-set? seen 1) (meta-fail meta -7))
+             (t (let ((ql (rd-list-pos buf q end)))
+                  (if (< ql 0) (meta-fail meta -4)
+                    (let ((n (rd-list-cnt buf q end)) (cols (get-i64 meta 7)))
+                      (cond ((not (list-et-ok? (mod (get-u8 buf q) 16) n 12)) (meta-fail meta -4))
+                            ((> n (- max-cols cols)) (meta-fail meta -6))
+                            ((not (columns-ok? exp-cols n)) (meta-fail meta -7))
+                            (t (let ((nn (if (> n 0) n 0)))
+                                 (parse-col-list buf ql end base flen foff flags max-uncomp
+                                                 lt0 lt1 0 nn (put-i64 meta 7 (+ cols n))))))))))))
+      ((or (= fid 2) (= fid 3))
+       (let ((bit (if (= fid 2) 2 4)))
+         (cond ((not (= tg 6)) (meta-fail meta -4)) ((bit-set? seen bit) (meta-fail meta -7))
+               (t (let ((q2 (rd-uvar60-end buf q end)))
+                    (if (< q2 0) (meta-fail meta -4)
+                      (let ((v (rd-zz-val buf q end)))
+                        (cond ((< v 0) (meta-fail meta -7)) ((= fid 3) (add-rows meta q2 v))
+                              (t (put-i64 meta 0 q2))))))))))
+      (t (let ((q2 (skip-field buf q end tg))) (if (< q2 0) (meta-fail meta q2) (put-i64 meta 0 q2))))))
+  ;; Parse a Thrift RowGroup struct requiring columns, total_byte_size, and num_rows.
+  (def- parse-row-group ((buf &u8-vec) (p i64) (end i64) (base i64) (flen i64) (foff i64)
+                         (flags i64) (max-cols i64) (max-uncomp i64) (exp-cols i64)
+                         (lt0 i64) (lt1 i64) (prev i64) (seen i64)
+                         (fuel i64) (meta !i64-vec)) -> !i64-vec
+    (requires (>= fuel 0)) (decreases fuel)
+    (if (<= fuel 0) (meta-fail meta -4)
+      (let ((q (next-field-pos buf p end prev)))
+        (if (< q 0) (meta-fail meta q)
+          (let ((tg (next-field-tag buf p)))
+            (if (= tg 0)
+              (cond ((not (= seen 7)) (meta-fail meta -7))
+                    ((< (get-i64 meta 1) (get-i64 meta 3)) (meta-fail meta -7))
+                    ((or (> (get-i64 meta 5) (get-i64 meta 3))
+                         (and (>= (get-i64 meta 2) 0) (not (= (get-i64 meta 2) (get-i64 meta 3)))))
+                     (meta-fail meta -10))
+                    (t (put-i64 meta 0 q)))
+              (let* ((fid (next-field-id buf p end prev))
+                     ((m2 !i64-vec) (step-row-group buf q end base flen foff flags max-cols max-uncomp
+                                                    exp-cols lt0 lt1 fid tg seen meta))
+                     (q2 (get-i64 m2 0)))
+                (if (< q2 0) m2
+                  (let ((ns (if (and (>= fid 1) (<= fid 3)) (bit-add seen (cm-bit fid)) seen)))
+                    (parse-row-group buf q2 end base flen foff flags max-cols max-uncomp
+                                     exp-cols lt0 lt1 fid ns (- fuel 1) m2))))))))))
+  ;; Slots 1..5: minimum values, exact V2 rows (-1 if unknown), declared
+  ;; rows, path word/encoding set and maximum per-column V2 lower bound.
+  (def- parse-rg-list ((buf &u8-vec) (p i64) (end i64) (base i64) (flen i64)
+                       (foff i64) (flags i64) (max-cols i64) (max-uncomp i64)
+                       (exp-cols i64) (lt0 i64) (lt1 i64)
+                       (rem i64) (meta !i64-vec)) -> !i64-vec
+    (requires (>= rem 0)) (decreases rem)
+    (cond ((< p 0) (meta-fail meta p)) ((<= rem 0) (put-i64 meta 0 p))
+          (t (let* (((m2 !i64-vec) (parse-row-group buf p end base flen foff flags max-cols max-uncomp
+                                                    exp-cols lt0 lt1 0 0 (if (> end p) (- end p) 0)
+                                                    (put-i64 (put-i64 (put-i64 meta 1 576460752303423487) 2 -1) 5 0)))
+                    (q (get-i64 m2 0)))
+               (if (< q 0) m2
+                 (parse-rg-list buf q end base flen foff flags max-cols max-uncomp
+                                exp-cols lt0 lt1 (- rem 1) m2))))))
+  ;; Validate one non-schema/non-rg field of Thrift FileMetaData.
+  (def- step-fmd-field ((buf &u8-vec) (q i64) (end i64) (flags i64)
+                        (fid i64) (tg i64) (meta !i64-vec)) -> !i64-vec
+    (let ((seen (get-i64 meta 2)))
+      (cond
+        ((= fid 1)
+         (cond ((not (= tg 5)) (meta-fail meta -4)) ((bit-set? seen 1) (meta-fail meta -5))
+               (t (let ((q2 (rd-uvar32-end buf q end)))
+                    (if (< q2 0) (meta-fail meta -4)
+                      (let ((v (rd-zz-val buf q end)))
+                        (if (or (< v 1) (> v 2)) (meta-fail meta -5)
+                          (put-i64 (put-i64 (put-i64 (put-i64 meta 0 q2) 1 v) 2 (bit-add seen 1)) 3 fid))))))))
+        ((= fid 3)
+         (cond ((not (= tg 6)) (meta-fail meta -4)) ((bit-set? seen 4) (meta-fail meta -5))
+               (t (let ((q2 (rd-uvar60-end buf q end)))
+                    (if (< q2 0) (meta-fail meta -4)
+                      (let ((v (rd-zz-val buf q end)))
+                        (if (< v 0) (meta-fail meta -5)
+                          (put-i64 (put-i64 (put-i64 (put-i64 meta 0 q2) 2 (bit-add seen 4)) 3 fid) 5 v))))))))
+        ((and (or (= fid 8) (= fid 9)) (flag-set? flags 1)) (meta-fail meta -9))
+        ((= fid 8)
+         (if (or (not (= tg 12)) (bit-set? seen 16)) (meta-fail meta -4)
+           (let ((q2 (skip-val-d8 buf q end 12)))
+             (if (< q2 0) (meta-fail meta q2)
+               (put-i64 (put-i64 (put-i64 meta 0 q2) 2 (bit-add seen 16)) 3 fid)))))
+        ((= fid 9)
+         (if (not (= tg 8)) (meta-fail meta -4)
+           (let ((q2 (skip-scalar buf q end 8)))
+             (if (< q2 0) (meta-fail meta q2) (put-i64 (put-i64 meta 0 q2) 3 fid)))))
+        (t (let ((q2 (skip-field buf q end tg)))
+             (if (< q2 0) (meta-fail meta q2) (put-i64 (put-i64 meta 0 q2) 3 fid)))))))
+  ;; Validate FileMetaData fid 2 (schema), returning (q2, nleaves, lt0, lt1) in meta[0..3] with s1/s5 restored.
+  (def- step-fmd-schema ((buf &u8-vec) (q i64) (end i64) (max-se i64) (tg i64) (meta !i64-vec)) -> !i64-vec
+    (let ((seen (get-i64 meta 2)))
+      (cond ((not (= tg 9)) (meta-fail meta -4))
+            ((bit-set? seen 2) (meta-fail meta -5))
+            (t (let ((ql (rd-list-pos buf q end)))
+                 (if (< ql 0) (meta-fail meta -4)
+                   (let ((n (rd-list-cnt buf q end)))
+                     (cond ((not (list-et-ok? (mod (get-u8 buf q) 16) n 12)) (meta-fail meta -4))
+                           ((= n 0) (meta-fail meta -5))
+                           ((> n max-se) (meta-fail meta -6))
+                           ((< n 0) (meta-fail meta -4))
+                           (t (let* ((s5 (get-i64 meta 5))
+                                     ((m2 !i64-vec) (parse-schema-list-into buf ql end n t 1 0 0 0 -1 meta))
+                                     (q2 (get-i64 m2 0)))
+                                (if (< q2 0) (meta-fail m2 q2)
+                                  (put-i64 (put-i64 m2 4 n) 5 s5))))))))))))
+  ;; Preserve footer slots around the one semantic row group scan.
+  (def- scan-groups ((buf &u8-vec) (ql i64) (end i64) (base i64) (flen i64) (foff i64)
+                     (flags i64) (max-cols i64) (max-uncomp i64) (nleaves i64) (lt0 i64) (lt1 i64)
+                     (n i64) (meta !i64-vec)) -> !i64-vec
+    (let* ((s1 (get-i64 meta 1)) (s2 (get-i64 meta 2)) (s3 (get-i64 meta 3)) (s4 (get-i64 meta 4))
+           (s5 (get-i64 meta 5)) (paths (get-i64 meta 6))
+           ((m !i64-vec) (parse-rg-list buf ql end base flen foff flags max-cols max-uncomp
+                                       nleaves lt0 lt1 (if (> n 0) n 0)
+                                       (put-i64 (put-i64 meta 4 paths) 6 0))))
+      (if (< (get-i64 m 0) 0) m
+        (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 m 1 s1) 2 s2) 3 s3) 4 s4) 5 s5))))
+  ;; Frame early groups without counting the known RowGroup (0), ColumnChunk (1)
+  ;; or ColumnMetaData (2) wrappers against the unknown-field nesting limit.
+  ;; Each step consumes a header, including STOP; only the later scan reads pages.
+  (def- frame-groups ((buf &u8-vec) (p i64) (end i64) (groups i64) (cols i64)
+                      (mode i64) (prev i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((< p 0) p) ((= groups 0) p) ((<= fuel 0) -4)
+          (t (let ((q (next-field-pos buf p end prev)))
+               (if (< q 0) q
+                 (let* ((tag (next-field-tag buf p)) (fid (if (= tag 0) 0 (next-field-id buf p end prev))))
+                   (cond
+                     ((= tag 0)
+                      (cond ((= mode 0) (frame-groups buf q end (- groups 1) 0 0 0 (- fuel 1)))
+                            ((= mode 2) (frame-groups buf q end groups cols 1 3 (- fuel 1)))
+                            ((= cols 1) (frame-groups buf q end groups 0 0 1 (- fuel 1)))
+                            (t (frame-groups buf q end groups (- cols 1) 1 0 (- fuel 1)))))
+                     ((and (= mode 0) (= fid 1) (= tag 9))
+                      (let ((start (rd-list-pos buf q end)))
+                        (if (< start 0) -4
+                          (let ((n (rd-list-cnt buf q end)))
+                            (cond ((not (list-et-ok? (mod (get-u8 buf q) 16) n 12)) -4)
+                                  ((= n 0) (frame-groups buf start end groups 0 0 1 (- fuel 1)))
+                                  (t (frame-groups buf start end groups n 1 0 (- fuel 1))))))))
+                     ((and (= mode 1) (= fid 3) (= tag 12)) (frame-groups buf q end groups cols 2 0 (- fuel 1)))
+                     (t (frame-groups buf (skip-field buf q end tag) end groups cols mode fid (- fuel 1))))))))))
+  ;; If schema is later, frame the list now and save its start/end in unused
+  ;; budget slots 8/9. No column budget is charged until the semantic scan.
+  (def- step-fmd-rgs ((buf &u8-vec) (q i64) (end i64) (base i64) (flen i64) (foff i64)
+                      (flags i64) (max-rg i64) (max-cols i64) (max-uncomp i64)
+                      (nleaves i64) (lt0 i64) (lt1 i64) (tg i64) (meta !i64-vec)) -> !i64-vec
+    (let ((seen (get-i64 meta 2)))
+      (cond ((not (= tg 9)) (meta-fail meta -4))
+            ((bit-set? seen 8) (meta-fail meta -5))
+            (t (let ((ql (rd-list-pos buf q end)))
+                 (if (< ql 0) (meta-fail meta -4)
+                   (let ((n (rd-list-cnt buf q end)))
+                     (cond ((not (list-et-ok? (mod (get-u8 buf q) 16) n 12)) (meta-fail meta -4))
+                           ((> n max-rg) (meta-fail meta -6))
+                           ((< n 0) (meta-fail meta -4))
+                           ((and (= n 0) (flag-set? flags 8)) (meta-fail meta -9))
+                           ((and (< nleaves 0) (> n 0))
+                            (let ((stop (frame-groups buf ql end n 0 0 0 (if (> end ql) (- end ql) 0))))
+                              (if (< stop 0) (meta-fail meta stop)
+                                (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 stop)
+                                  2 (bit-add seen 8)) 3 4) 8 ql) 9 stop))))
+                           (t (let* (((m2 !i64-vec) (scan-groups buf ql end base flen foff flags
+                                                                max-cols max-uncomp nleaves lt0 lt1 n meta)))
+                                (if (< (get-i64 m2 0) 0) m2
+                                  (put-i64 (put-i64 m2 2 (bit-add seen 8)) 3 4))))))))))))
+  ;; Restore meta[1..3] after fid 2 schema parse while leaving other fields untouched.
+  (def- restore-fmd-schema ((fid i64) (s1 i64) (s2 i64) (m2 !i64-vec)) -> !i64-vec
+    (if (= fid 2) (put-i64 (put-i64 (put-i64 m2 1 s1) 2 (bit-add s2 2)) 3 2) m2))
+  ;; A deferred scan must end at exactly the frame boundary from the first pass.
+  (def- resume-groups ((buf &u8-vec) (base i64) (flen i64) (foff i64) (flags i64)
+                       (max-cols i64) (max-uncomp i64) (nl i64) (l0 i64) (l1 i64) (n i64)
+                       (meta !i64-vec)) -> !i64-vec
+    (let* ((start (get-i64 meta 8)) (end (get-i64 meta 9)) (resume (get-i64 meta 0))
+           ((m !i64-vec) (scan-groups buf start end base flen foff flags max-cols max-uncomp nl l0 l1 n
+                                      (put-i64 (put-i64 meta 8 0) 9 0))))
+      (cond ((< (get-i64 m 0) 0) m) ((not (= (get-i64 m 0) end)) (meta-fail m -4))
+            (t (put-i64 m 0 resume)))))
+  ;; Dispatch a footer field. Early groups are scanned before restoring the
+  ;; schema result slots, while their leaf count and packed words are available.
+  (def- step-fmd-any ((buf &u8-vec) (q i64) (end i64) (base i64) (flen i64) (foff i64)
+                      (flags i64) (max-se i64) (max-rg i64) (max-cols i64) (max-uncomp i64)
+                      (nleaves i64) (lt0 i64) (lt1 i64) (rn i64) (fid i64) (tg i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((= fid 2)
+       (let* ((early-empty (and (= rn 0) (bit-set? (get-i64 meta 2) 8)))
+              ((m !i64-vec) (step-fmd-schema buf q end max-se tg meta)))
+         (cond
+           ((and (>= (get-i64 m 0) 0) (> (get-i64 m 8) 0))
+            (resume-groups buf base flen foff flags max-cols max-uncomp
+                           (get-i64 m 1) (get-i64 m 2) (get-i64 m 3) rn m))
+           ((and early-empty (>= (get-i64 m 0) 0)) (put-i64 m 6 0))
+           (t m))))
+      ((= fid 4) (step-fmd-rgs buf q end base flen foff flags max-rg max-cols
+                               max-uncomp nleaves lt0 lt1 tg meta))
+      (t (step-fmd-field buf q end flags fid tg meta))))
+  ;; encryption_algorithm requires a 12-byte nonce and 16-byte tag after STOP.
+  (def- footer-end-ok? ((q i64) (end i64) (seen i64)) -> bool
+    (if (bit-set? seen 16) (= (- end q) 28) (= q end)))
+  ;; Parse Thrift FileMetaData and reconcile row counts independently of fid 3 order.
+  (def- parse-fmd-loop ((buf &u8-vec) (p i64) (end i64) (base i64) (flen i64) (foff i64) (fsize i64)
+                        (flags i64) (max-se i64) (max-rg i64) (max-cols i64) (max-uncomp i64)
+                        (nleaves i64) (lt0 i64) (lt1 i64) (rg-cnt i64)
+                        (fuel i64) (meta !i64-vec)) -> !i64-vec
+    (requires (>= fuel 0)) (decreases fuel)
+    (if (<= fuel 0) (meta-fail meta -4)
+      (let* ((prev (get-i64 meta 3)) (q (next-field-pos buf p end prev)))
+        (if (< q 0) (meta-fail meta q)
+          (let ((tg (next-field-tag buf p)))
+            (if (= tg 0)
+              (cond ((not (footer-end-ok? q end (get-i64 meta 2))) (meta-fail meta -4))
+                    ((not (= (mod (get-i64 meta 2) 16) 15)) (meta-fail meta -5))
+                    ((not (= (get-i64 meta 6) (get-i64 meta 5))) (meta-fail meta -7))
+                    (t (put-i64 (put-i64 (put-i64 (put-i64 meta 0 0) 2 foff) 3 fsize) 6 rg-cnt)))
+              (let* ((fid (next-field-id buf p end prev))
+                     (s1 (get-i64 meta 1)) (s2 (get-i64 meta 2))
+                     ((m2 !i64-vec) (step-fmd-any buf q end base flen foff flags max-se max-rg max-cols
+                                                  max-uncomp nleaves lt0 lt1 rg-cnt fid tg meta))
+                     (q2 (get-i64 m2 0)))
+                (if (< q2 0) m2
+                  (let* ((nl (pick-eq fid 2 (get-i64 m2 1) nleaves))
+                         (l0 (pick-eq fid 2 (get-i64 m2 2) lt0))
+                         (l1 (pick-eq fid 2 (get-i64 m2 3) lt1))
+                         (rn2 (if (= fid 4) (rd-list-cnt buf q end) rg-cnt))
+                         ((m3 !i64-vec) (restore-fmd-schema fid s1 s2 m2)))
+                    (parse-fmd-loop buf q2 end base flen foff fsize flags
+                                    max-se max-rg max-cols max-uncomp
+                                    nl l0 l1 rn2 (- fuel 1) m3))))))))))
+  ;; Retain the caller's vector length when a wide schema needed temporary space.
+  (def- fit-meta ((m !i64-vec) (size i64)) -> !i64-vec
+    (if (and (not (= size (i64-vec-len m))) (>= size 10) (<= size 33554432))
+      (copy-meta m (i64-vec-make size 0)) m))
+  ;; Validate a PAR1 Parquet file slice into a reusable 10-slot metadata vector.
+  (def parquet-validate-into ((buf &u8-vec) (off i64) (len i64) (flags i64)
+                              (max-footer-bytes i64) (max-schema-elems i64)
+                              (max-row-groups i64) (max-cols i64)
+                              (max-uncomp-bytes i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((or (< (i64-vec-len meta) 10) (not (parquet-flags-valid? flags))
+           (<= max-footer-bytes 0) (<= max-schema-elems 0) (<= max-row-groups 0)
+           (<= max-cols 0) (<= max-uncomp-bytes 0)
+           (not (check-span (u8-vec-len buf) off len)))
+       (meta-fail meta -1))
+      ((or (< len 12) (not (par1-magic? buf off)) (not (par1-magic? buf (+ off (- len 4)))))
+       (meta-fail meta -2))
+      (t (let ((flen (get-le32 buf (+ off (- len 8)))))
+           (cond ((<= flen 0) (meta-fail meta -3))
+                 ((or (> flen max-footer-bytes) (> flen (- len 12))) (meta-fail meta -3))
+                 (t (let* ((foff (- (- len 8) flen)) (size (i64-vec-len meta))
+                          ((m0 !i64-vec) (meta-write meta 0 0 0 0 0 0 0 0 0 0)))
+                      (fit-meta (parse-fmd-loop buf (+ off foff) (+ off (- len 8)) off len foff flen flags
+                                                max-schema-elems max-row-groups max-cols max-uncomp-bytes
+                                                -1 0 0 0 flen m0) size))))))))
+  ;; Validate a PAR1 Parquet file slice and return status code 0 or -1..-11.
+  (def parquet-validate ((buf &u8-vec) (off i64) (len i64) (flags i64)
+                         (max-footer-bytes i64) (max-schema-elems i64)
+                         (max-row-groups i64) (max-cols i64) (max-uncomp-bytes i64)) -> i64
+    (parquet-meta-rc
+      (parquet-validate-into buf off len flags max-footer-bytes max-schema-elems
+                             max-row-groups max-cols max-uncomp-bytes (parquet-meta-new))))
+  ;; Return true iff the PAR1 Parquet file slice passes validation under default caps.
+  (def parquet-valid? ((buf &u8-vec) (off i64) (len i64) (flags i64)) -> bool
+    (= (parquet-validate buf off len flags 16777216 65536 65536 1048576 1073741824) 0))
+  ;; Return a human-readable diagnostic string for a parquet_checked status code.
+  (def parquet-err-msg ((r i64)) -> str
+    (case r
+      (-1 "parquet: bad args, slice, flags, caps, or short meta")
+      (-2 "parquet: truncated file or invalid PAR1 magic")
+      (-3 "parquet: invalid or out-of-bounds footer length")
+      (-4 "parquet: malformed Thrift TCompactProtocol framing")
+      (-5 "parquet: invalid or missing FileMetaData or SchemaElement field")
+      (-6 "parquet: schema/row_group/column cap or Thrift depth > 8 exceeded")
+      (-7 "parquet: invalid RowGroup, ColumnChunk, or ColumnMetaData bounds")
+      (-8 "parquet: invalid or forbidden compression codec")
+      (-9 "parquet: policy violation (empty row groups or encrypted metadata)")
+      (-10 "parquet: malformed PageHeader (v1/v2)")
+      (-11 "parquet: decompression bomb or size sum overflow")
+      (-12 "parquet: invalid encoder arguments or capacity")
+      (else "parquet: ok")))
+
+  ;; Canonical Minimal Parquet 1.0 Encoder (PAR1 + PLAIN BYTE_ARRAY DATA_PAGE + FileMetaData)
+  ;; Compute the LEB128 byte length (1..6) of a non-negative integer u.
+  (def- uvar-len ((u i64)) -> i64
+    (cond ((< u 128) 1) ((< u 16384) 2) ((< u 2097152) 3)
+          ((< u 268435456) 4) ((< u 34359738368) 5) (t 6)))
+  ;; Encode an unsigned LEB128 varint into dst starting at offset wp.
+  (def- put-uvar-loop ((dst !u8-vec) (wp i64) (u i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0)) (decreases rem)
+    (cond ((<= rem 0) (put-u8 dst wp (mod u 128))) ((< u 128) (put-u8 dst wp (mod u 128)))
+          (t (put-uvar-loop (put-u8 dst wp (+ (mod u 128) 128)) (+ wp 1) (/ u 128) (- rem 1)))))
+  ;; Copy n bytes from src[sp..] into dst[dp..] with explicit fuel.
+  (def- copy-u8-loop ((dst !u8-vec) (dp i64) (src &u8-vec) (sp i64)
+                      (i i64) (n i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0)) (decreases rem)
+    (cond ((<= rem 0) dst) ((>= i n) dst)
+          (t (copy-u8-loop (put-u8 dst (+ dp i) (get-u8 src (+ sp i))) dp src sp (+ i 1) n (- rem 1)))))
+  ;; Write the 4-byte ASCII PAR1 magic at offset p in dst.
+  (def- put-par1 ((dst !u8-vec) (p i64)) -> !u8-vec
+    (put-u8 (put-u8 (put-u8 (put-u8 dst p 80) (+ p 1) 65) (+ p 2) 82) (+ p 3) 49))
+  ;; Compute exact byte size of a minimal Parquet 1.0 file for pay-len, or -12.
+  (def parquet-encode-min-size ((pay-len i64)) -> i64
+    (if (or (< pay-len 0) (> pay-len 536870911)) -12
+      (let* ((body (+ pay-len 4))
+             (ph (+ 15 (* 2 (uvar-len (* body 2)))))
+             (csz (+ ph body)) (csv (uvar-len (* csz 2))))
+        (+ 63 (+ csz (* 3 csv))))))
+  ;; Check encoder arguments and destination capacity, returning exact size or -12.
+  (def parquet-encode-min-check ((pay-len i64) (dst-len i64) (wp i64)) -> i64
+    (let ((sz (parquet-encode-min-size pay-len)))
+      (cond ((or (< sz 0) (< dst-len 0) (< wp 0) (> wp dst-len)) -12)
+            ((< (- dst-len wp) sz) -12) (t sz))))
+  ;; Write a canonical uncompressed v1 DATA_PAGE PageHeader for body-len bytes.
+  (def- write-min-page-hdr ((dst !u8-vec) (p i64) (body-len i64)) -> !u8-vec
+    (let* ((zz (* body-len 2)) (vl (uvar-len zz)) (p1 (+ p (+ 3 vl))) (p2 (+ p1 (+ 1 vl)))
+           ((d0 !u8-vec) (put-u8 (put-u8 (put-u8 dst p 21) (+ p 1) 0) (+ p 2) 21))
+           ((d1 !u8-vec) (put-uvar-loop d0 (+ p 3) zz 6))
+           ((d2 !u8-vec) (put-uvar-loop (put-u8 d1 p1 21) (+ p1 1) zz 6))
+           ((d3 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 d2 p2 44) (+ p2 1) 21) (+ p2 2) 2) (+ p2 3) 21))
+           ((d4 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 d3 (+ p2 4) 0) (+ p2 5) 21) (+ p2 6) 6) (+ p2 7) 21)))
+      (put-u8 (put-u8 (put-u8 d4 (+ p2 8) 6) (+ p2 9) 0) (+ p2 10) 0)))
+  ;; Write the fixed 41-byte prefix of the canonical minimal FileMetaData footer.
+  (def- write-min-fmd-prefix ((dst !u8-vec) (p i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 dst p 21) (+ p 1) 2) (+ p 2) 25) (+ p 3) 44))
+           ((d1 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 d0 (+ p 4) 72) (+ p 5) 1) (+ p 6) 115) (+ p 7) 21))
+           ((d2 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 d1 (+ p 8) 2) (+ p 9) 0) (+ p 10) 21) (+ p 11) 12))
+           ((d3 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 d2 (+ p 12) 37) (+ p 13) 0) (+ p 14) 24) (+ p 15) 1))
+           ((d4 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 d3 (+ p 16) 99) (+ p 17) 0) (+ p 18) 22) (+ p 19) 2))
+           ((d5 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 d4 (+ p 20) 25) (+ p 21) 28) (+ p 22) 25) (+ p 23) 28))
+           ((d6 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 d5 (+ p 24) 38) (+ p 25) 8) (+ p 26) 28) (+ p 27) 21))
+           ((d7 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 d6 (+ p 28) 12) (+ p 29) 25) (+ p 30) 21) (+ p 31) 0))
+           ((d8 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 d7 (+ p 32) 25) (+ p 33) 24) (+ p 34) 1) (+ p 35) 99)))
+      (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 d8 (+ p 36) 21) (+ p 37) 0) (+ p 38) 22) (+ p 39) 2) (+ p 40) 22)))
+  ;; Write the canonical minimal FileMetaData footer for chunk size csz.
+  (def- write-min-fmd ((dst !u8-vec) (p i64) (csz i64)) -> !u8-vec
+    (let* ((zz (* csz 2)) (vl (uvar-len zz)) (p1 (+ p (+ 41 vl)))
+           (p2 (+ p1 (+ 1 vl))) (p3 (+ p2 (+ 5 vl)))
+           ((d1 !u8-vec) (put-uvar-loop (write-min-fmd-prefix dst p) (+ p 41) zz 6))
+           ((d2 !u8-vec) (put-uvar-loop (put-u8 d1 p1 22) (+ p1 1) zz 6))
+           ((d3 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 d2 p2 38) (+ p2 1) 8)
+                                                 (+ p2 2) 0) (+ p2 3) 0) (+ p2 4) 22))
+           ((d4 !u8-vec) (put-uvar-loop d3 (+ p2 5) zz 6)))
+      (put-u8 (put-u8 (put-u8 (put-u8 d4 p3 22) (+ p3 1) 2) (+ p3 2) 0) (+ p3 3) 0)))
+  ;; Encode a minimal canonical Parquet 1.0 file with PLAIN BYTE_ARRAY 4-byte LE prefix, untouched on -12.
+  (def parquet-encode-min-into ((src &u8-vec) (sp i64) (pay-len i64)
+                                (dst !u8-vec) (wp i64)) -> !u8-vec
+    (cond
+      ((< pay-len 0) dst)
+      ((or (not (check-span (u8-vec-len src) sp pay-len))
+           (< (parquet-encode-min-check pay-len (u8-vec-len dst) wp) 0))
+       dst)
+      (t (let* ((body (+ pay-len 4))
+                (ph (+ 15 (* 2 (uvar-len (* body 2)))))
+                (csz (+ ph body)) (fsize (+ 51 (* 3 (uvar-len (* csz 2)))))
+                (foff (+ (+ wp 4) csz)) (tail (+ foff fsize))
+                ((d1 !u8-vec) (write-min-page-hdr (put-par1 dst wp) (+ wp 4) body))
+                ((d1b !u8-vec) (put-le32 d1 (+ (+ wp 4) ph) pay-len))
+                ((d2 !u8-vec) (copy-u8-loop d1b (+ (+ wp 4) (+ ph 4)) src sp 0 pay-len pay-len))
+                ((d3 !u8-vec) (write-min-fmd d2 foff csz)))
+           (put-par1 (put-le32 d3 tail fsize) (+ tail 4))))))
+  ;; Allocate and encode a minimal canonical Parquet 1.0 file, or empty on error.
+  (def parquet-encode-min ((src &u8-vec) (sp i64) (pay-len i64)) -> !u8-vec
+    (let ((sz (parquet-encode-min-size pay-len)))
+      (if (and (>= sz 87) (<= sz 268435456) (check-span (u8-vec-len src) sp pay-len))
+        (parquet-encode-min-into src sp pay-len (u8-vec-make sz 0) 0)
+        (u8-vec-make 0 0)))))

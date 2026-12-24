@@ -3795,6 +3795,9 @@
     (vec "TiffCheckedExtracted" 'extracted-typed "bench/verify/tiff_checked/TiffCheckedExtracted.lean"
          "lib/tiff_checked.aln"
          "@manifest:bench/verify/tiff_checked/tiff_roots.txt")
+    (vec "ParquetCheckedExtracted" 'extracted-typed "bench/verify/parquet_checked/ParquetCheckedExtracted.lean"
+         "lib/parquet_checked.aln"
+         "@manifest:bench/verify/parquet_checked/parquet_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -8827,6 +8830,7 @@
                        " --out bench/verify/" base ")")))
       (t (cons 'ok nil)))))
 
+;; Check both the regenerated shared prelude and its workload extraction for drift.
 (def rv-check-workload-sources (verify-dir alien-lean extracted prelude timeout-s) (!fs !exec !try)
   (let ((r (sh/exec-timeout timeout-s nil (list alien-lean "--emit-prelude" "--out" prelude) "")))
     (if (not (fx= (at r 0) 0))
@@ -8837,6 +8841,7 @@
             "--file bench/verify/verif_targets.aln --module AlienExtracted --import-prelude")
           pr)))))
 
+;; Reject workload diagnostics that would invalidate an otherwise successful proof run.
 (def rv-check-workload-output (label result)
   (let ((out (rv-combine-out-err result)))
     (cond
@@ -12004,6 +12009,15 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict tiff_checked Init-only allowlist")))
          ((null (member "TiffCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import TiffCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "ParquetCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "ParquetCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict parquet_checked Init-only allowlist")))
+         ((null (member "ParquetCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import ParquetCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "AlienDbSafety.lean")
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))
