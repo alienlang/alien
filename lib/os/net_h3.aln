@@ -145,27 +145,23 @@
   ;; 2. RFC 9000 / RFC 9114 Variable-Length Integer (VLQ) Codec
   ;; ---------------------------------------------------------------------------
 
-  ;; Append non-negative integer v as RFC 9000 1/2/4/8-byte VLQ directly into sb.
+  ;; Append non-negative integer v as RFC 9000 1/2/4/8-byte VLQ directly into sb (1-store u16/u32 fast paths).
   (def- push-vlq! ((sb !strbuf) (v i64)) -> !strbuf
     (cond
       ((fx<= v 63) (strbuf-push-byte! sb v))
       ((fx<= v 16383)
-       (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxor 64 (fxand (fxshr v 8) 63)))))
-         (strbuf-push-byte! s1 (fxand v 255))))
+       (strbuf-push-u16! sb (fxor (fxor 64 (fxand (fxshr v 8) 63)) (fxshl (fxand v 255) 8))))
       ((fx<= v 1073741823)
-       (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxor 128 (fxand (fxshr v 24) 63))))
-              ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
-              ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255))))
-         (strbuf-push-byte! s3 (fxand v 255))))
+       (let ((b0 (fxor 128 (fxand (fxshr v 24) 63))) (b1 (fxand (fxshr v 16) 255))
+             (b2 (fxand (fxshr v 8) 255)) (b3 (fxand v 255)))
+         (strbuf-push-u32! sb (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24))))))
       (t
-       (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxor 192 (fxand (fxshr v 56) 63))))
-              ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 48) 255)))
-              ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 40) 255)))
-              ((s4 !strbuf) (strbuf-push-byte! s3 (fxand (fxshr v 32) 255)))
-              ((s5 !strbuf) (strbuf-push-byte! s4 (fxand (fxshr v 24) 255)))
-              ((s6 !strbuf) (strbuf-push-byte! s5 (fxand (fxshr v 16) 255)))
-              ((s7 !strbuf) (strbuf-push-byte! s6 (fxand (fxshr v 8) 255))))
-         (strbuf-push-byte! s7 (fxand v 255))))))
+       (let* ((b0 (fxor 192 (fxand (fxshr v 56) 63))) (b1 (fxand (fxshr v 48) 255))
+              (b2 (fxand (fxshr v 40) 255)) (b3 (fxand (fxshr v 32) 255))
+              (b4 (fxand (fxshr v 24) 255)) (b5 (fxand (fxshr v 16) 255))
+              (b6 (fxand (fxshr v 8) 255)) (b7 (fxand v 255))
+              ((s1 !strbuf) (strbuf-push-u32! sb (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24))))))
+         (strbuf-push-u32! s1 (fxor (fxor b4 (fxshl b5 8)) (fxor (fxshl b6 16) (fxshl b7 24))))))))
 
   ;; Return encoded byte length (1, 2, 4, or 8) for non-negative RFC 9000 VLQ integer v.
   (def- vlq-encoded-len ((v i64)) -> i64
@@ -255,68 +251,65 @@
   ;; 3. RFC 9204 QPACK Static Table (99 Entries, Indices 0..98) & Static Codec
   ;; ---------------------------------------------------------------------------
 
-  ;; RFC 9204 Appendix A static table names (0..98) as O(1) constant vector.
-  (def- qpack-static-names () -> (vec str)
-    #(
-      ":authority" ":path" "age" "content-disposition" "content-length"
-      "cookie" "date" "etag" "if-modified-since" "if-none-match"
-      "last-modified" "link" "location" "referer" "set-cookie"
-      ":method" ":method" ":method" ":method" ":method"
-      ":method" ":method" ":scheme" ":scheme" ":status"
-      ":status" ":status" ":status" ":status" "accept"
-      "accept" "accept-encoding" "accept-ranges" "access-control-allow-headers"
-      "access-control-allow-headers" "access-control-allow-origin" "cache-control"
-      "cache-control" "cache-control" "cache-control" "cache-control"
-      "cache-control" "content-encoding" "content-encoding" "content-type"
-      "content-type" "content-type" "content-type" "content-type"
-      "content-type" "content-type" "content-type" "content-type"
-      "content-type" "content-type" "range" "strict-transport-security"
-      "strict-transport-security" "strict-transport-security" "vary"
-      "vary" "x-content-type-options" "x-xss-protection" ":status"
-      ":status" ":status" ":status" ":status" ":status"
-      ":status" ":status" ":status" "accept-language"
-      "access-control-allow-credentials" "access-control-allow-credentials"
-      "access-control-allow-headers" "access-control-allow-methods"
-      "access-control-allow-methods" "access-control-allow-methods"
-      "access-control-expose-headers" "access-control-request-headers"
-      "access-control-request-method" "access-control-request-method"
-      "alt-svc" "authorization" "content-security-policy" "early-data"
-      "expect-ct" "forwarded" "if-range" "origin"
-      "purpose" "server" "timing-allow-origin" "upgrade-insecure-requests"
-      "user-agent" "x-forwarded-for" "x-frame-options" "x-frame-options"))
+  ;; RFC 9204 Appendix A static table name lookup (0..98) via O(1) jump-table case (zero rt_b_vec_ref!).
+  (def- qpack-static-name-at ((idx i64)) -> str
+    (case idx
+      (0 ":authority") (1 ":path") (2 "age") (3 "content-disposition") (4 "content-length")
+      (5 "cookie") (6 "date") (7 "etag") (8 "if-modified-since") (9 "if-none-match")
+      (10 "last-modified") (11 "link") (12 "location") (13 "referer") (14 "set-cookie")
+      (15 ":method") (16 ":method") (17 ":method") (18 ":method") (19 ":method") (20 ":method") (21 ":method")
+      (22 ":scheme") (23 ":scheme")
+      (24 ":status") (25 ":status") (26 ":status") (27 ":status") (28 ":status")
+      (29 "accept") (30 "accept") (31 "accept-encoding") (32 "accept-ranges")
+      (33 "access-control-allow-headers") (34 "access-control-allow-headers") (35 "access-control-allow-origin")
+      (36 "cache-control") (37 "cache-control") (38 "cache-control") (39 "cache-control") (40 "cache-control") (41 "cache-control")
+      (42 "content-encoding") (43 "content-encoding")
+      (44 "content-type") (45 "content-type") (46 "content-type") (47 "content-type") (48 "content-type") (49 "content-type")
+      (50 "content-type") (51 "content-type") (52 "content-type") (53 "content-type") (54 "content-type")
+      (55 "range") (56 "strict-transport-security") (57 "strict-transport-security") (58 "strict-transport-security")
+      (59 "vary") (60 "vary") (61 "x-content-type-options") (62 "x-xss-protection")
+      (63 ":status") (64 ":status") (65 ":status") (66 ":status") (67 ":status")
+      (68 ":status") (69 ":status") (70 ":status") (71 ":status")
+      (72 "accept-language") (73 "access-control-allow-credentials") (74 "access-control-allow-credentials")
+      (75 "access-control-allow-headers") (76 "access-control-allow-methods") (77 "access-control-allow-methods")
+      (78 "access-control-allow-methods") (79 "access-control-expose-headers") (80 "access-control-request-headers")
+      (81 "access-control-request-method") (82 "access-control-request-method")
+      (83 "alt-svc") (84 "authorization") (85 "content-security-policy") (86 "early-data")
+      (87 "expect-ct") (88 "forwarded") (89 "if-range") (90 "origin")
+      (91 "purpose") (92 "server") (93 "timing-allow-origin") (94 "upgrade-insecure-requests")
+      (95 "user-agent") (96 "x-forwarded-for") (97 "x-frame-options") (98 "x-frame-options")
+      (t "")))
 
-  ;; RFC 9204 Appendix A static table values (0..98) as O(1) constant vector.
-  (def- qpack-static-vals () -> (vec str)
-    #(
-      "" "/" "0" "" "0"
-      "" "" "" "" ""
-      "" "" "" "" ""
-      "CONNECT" "DELETE" "GET" "HEAD" "OPTIONS"
-      "POST" "PUT" "http" "https" "103"
-      "200" "304" "404" "503" "*/*"
-      "application/dns-message" "gzip, deflate, br" "bytes" "cache-control"
-      "content-type" "*" "max-age=0" "max-age=2592000"
-      "max-age=604800" "no-cache" "no-store" "public, max-age=31536000"
-      "br" "gzip" "application/dns-message" "application/javascript"
-      "application/json" "application/x-www-form-urlencoded" "image/gif" "image/jpeg"
-      "image/png" "text/css" "text/html; charset=utf-8" "text/plain"
-      "text/plain;charset=utf-8" "bytes=0-" "max-age=31536000"
-      "max-age=31536000; includesubdomains" "max-age=31536000; includesubdomains; preload"
-      "accept-encoding" "origin" "nosniff" "1; mode=block" "100"
-      "204" "206" "302" "400" "403"
-      "421" "425" "500" "" "FALSE"
-      "TRUE" "*" "get" "get, post, options"
-      "options" "content-length" "content-type" "get"
-      "post" "clear" "" "script-src 'none'; object-src 'none'; base-uri 'none'"
-      "1" "" "" "" ""
-      "prefetch" "" "*" "1" ""
-      "" "deny" "sameorigin"))
+  ;; RFC 9204 Appendix A static table value lookup (0..98) via O(1) jump-table case (zero rt_b_vec_ref!).
+  (def- qpack-static-val-at ((idx i64)) -> str
+    (case idx
+      (1 "/") (2 "0") (4 "0")
+      (15 "CONNECT") (16 "DELETE") (17 "GET") (18 "HEAD") (19 "OPTIONS") (20 "POST") (21 "PUT")
+      (22 "http") (23 "https")
+      (24 "103") (25 "200") (26 "304") (27 "404") (28 "503")
+      (29 "*/*") (30 "application/dns-message") (31 "gzip, deflate, br") (32 "bytes")
+      (33 "cache-control") (34 "content-type") (35 "*")
+      (36 "max-age=0") (37 "max-age=2592000") (38 "max-age=604800")
+      (39 "no-cache") (40 "no-store") (41 "public, max-age=31536000")
+      (42 "br") (43 "gzip")
+      (44 "application/dns-message") (45 "application/javascript") (46 "application/json")
+      (47 "application/x-www-form-urlencoded") (48 "image/gif") (49 "image/jpeg") (50 "image/png")
+      (51 "text/css") (52 "text/html; charset=utf-8") (53 "text/plain") (54 "text/plain;charset=utf-8")
+      (55 "bytes=0-") (56 "max-age=31536000")
+      (57 "max-age=31536000; includesubdomains") (58 "max-age=31536000; includesubdomains; preload")
+      (59 "accept-encoding") (60 "origin") (61 "nosniff") (62 "1; mode=block")
+      (63 "100") (64 "204") (65 "206") (66 "302") (67 "400") (68 "403") (69 "421") (70 "425") (71 "500")
+      (73 "FALSE") (74 "TRUE") (75 "*") (76 "get") (77 "get, post, options") (78 "options")
+      (79 "content-length") (80 "content-type") (81 "get") (82 "post") (83 "clear")
+      (85 "script-src 'none'; object-src 'none'; base-uri 'none'")
+      (86 "1") (91 "prefetch") (93 "*") (94 "1") (97 "deny") (98 "sameorigin")
+      (t "")))
 
   ;; Look up RFC 9204 static table entry by index 0..98.
   (def os-net-h3-qpack-static-get ((idx i64)) -> (? (pair str str))
     (if (or (fx< idx 0) (fx> idx 98))
       nil
-      (cons (at (qpack-static-names) idx) (at (qpack-static-vals) idx))))
+      (cons (qpack-static-name-at idx) (qpack-static-val-at idx))))
 
   ;; Decode an RFC 7541 / RFC 9204 prefix integer with prefix-bits in 1..8 starting at off.
   (def- decode-pref-int-cont ((s str) (off i64) (n i64) (val i64) (shift i64))
@@ -379,13 +372,28 @@
         ((fx>= lim8 st) (if (u64= (h3-ltok-bad-u64 (bytes-u64-at s lim8)) 0) t (lower-token-tail s i n)))
         (t (lower-token-tail s i n)))))
 
-  ;; Fast straight-line 8..16 B overlapping u64 SWAR entry for lowercase RFC 9110 token s[st..en).
+  ;; Carry-free 4-byte SWAR bad-mask: non-zero iff any byte in u32 word w is outside [a-z] and '-'.
+  (defmacro h3-ltok-bad-u32 (w)
+    `(let* ((ht--w ,w) (ht--ds (fxxor ht--w 757935405)))
+       (fxand (fxor ht--w (fxand (fxor (fx+ ht--w 84215045) (fxxor (fx+ ht--w 522133279) -1))
+                                 (fx+ ht--ds 2139062143)))
+              2155905152)))
+
+  ;; Fast straight-line 4..32 B overlapping u32/u64 SWAR entry for lowercase RFC 9110 token s[st..en).
   (def- lower-token-range-p ((s str) (st i64) (en i64)) -> bool
     (let ((slen (fx- en st)))
-      (if (and (fx>= slen 8) (fx<= slen 16)
-               (u64= (u64-or (h3-ltok-bad-u64 (bytes-u64-at s st)) (h3-ltok-bad-u64 (bytes-u64-at s (fx- en 8)))) 0))
-        t
-        (lower-token-loop s st st en))))
+      (cond
+        ((and (fx>= slen 8) (fx<= slen 16))
+         (if (u64= (u64-or (h3-ltok-bad-u64 (bytes-u64-at s st)) (h3-ltok-bad-u64 (bytes-u64-at s (fx- en 8)))) 0)
+           t (lower-token-loop s st st en)))
+        ((and (fx> slen 16) (fx<= slen 32))
+         (if (u64= (u64-or (u64-or (h3-ltok-bad-u64 (bytes-u64-at s st)) (h3-ltok-bad-u64 (bytes-u64-at s (fx+ st 8))))
+                           (u64-or (h3-ltok-bad-u64 (bytes-u64-at s (fx- en 16))) (h3-ltok-bad-u64 (bytes-u64-at s (fx- en 8))))) 0)
+           t (lower-token-loop s st st en)))
+        ((and (fx>= slen 4) (fx< slen 8))
+         (if (fx= (fxor (h3-ltok-bad-u32 (bytes-u32-at s st)) (h3-ltok-bad-u32 (bytes-u32-at s (fx- en 4)))) 0)
+           t (lower-token-tail s st en)))
+        (t (lower-token-loop s st st en)))))
 
   ;; True iff field name is a connection-specific HTTP/1.1 header forbidden in HTTP/3 (RFC 9114 4.2).
   (def- h3-conn-hdr-forbidden-p ((name str) (val str)) -> bool
@@ -494,9 +502,8 @@
              ((fx> slen max-out) (h3-err (abi/net-err-proto)))
              (t (res/Ok (cons (sub s st en) en)))))))))
 
-  ;; 6-register-arg QPACK static decoder loop (zero stack spills): st = cnt | (dec-bytes<<8) | (n<<26).
-  (def- qpack-decode-loop ((names (vec str)) (vals (vec str)) (block str) (off i64)
-                           (st i64) (acc (list (pair str str)))) -> (res/Result (list (pair str str)) str)
+  ;; 4-register-arg QPACK static decoder loop (O(1) case static table lookup, zero rt_b_vec_ref, zero rt_b_char_code_at): st = cnt | (dec-bytes<<8) | (n<<26).
+  (def- qpack-decode-loop ((block str) (off i64) (st i64) (acc (list (pair str str)))) -> (res/Result (list (pair str str)) str)
     (let ((n (fxshr st 26)) (cnt (fxand st 255)) (dec-bytes (fxand (fxshr st 8) 262143)))
       (cond
         ((fx>= off n) (res/Ok (reverse acc)))
@@ -511,34 +518,36 @@
              ((not (fx= (fxand b 128) 0))
               (if (fx= (fxand b 64) 0)
                 (res/Err (abi/net-err-proto))
-                (let* ((v0 (fxand b 63))
-                       (p1 (fx+ off 1))
-                       (b1 (if (and (fx= v0 63) (fx< p1 n)) (byte block p1) 128))
-                       (ip (if (and (fx= v0 63) (fx>= b1 128)) (decode-pref-int-cont block p1 n 63 0) nil))
-                       (idx (cond ((fx< v0 63) v0) ((fx< b1 128) (fx+ 63 b1)) ((null ip) -1) (t (car ip))))
-                       (nxt (cond ((fx< v0 63) p1) ((fx< b1 128) (fx+ off 2)) ((null ip) n) (t (cdr ip)))))
-                  (if (or (fx< idx 0) (fx> idx 98))
-                    (res/Err (abi/net-err-proto))
-                    (let* ((nm (at names idx))
-                           (vl (at vals idx))
-                           (nb (fx+ dec-bytes (fx- (fx+ (byte (qpack-static-nlens) idx) (byte (qpack-static-vlens) idx)) 64))))
+                (let* ((v0 (fxand b 63)) (p1 (fx+ off 1)))
+                  (if (fx< v0 63)
+                    (let ((nb (fx+ dec-bytes (fx- (fx+ (byte (qpack-static-nlens) v0) (byte (qpack-static-vlens) v0)) 64))))
                       (if (fx> nb (H3-MAX-HEADER-BLOCK-BYTES))
                         (res/Err (abi/net-err-proto))
-                        (qpack-decode-loop names vals block nxt (fxor n-hi (fxor (fxshl nb 8) (fx+ cnt 1)))
-                                           (cons (cons nm vl) acc))))))))
+                        (qpack-decode-loop block p1 (fxor n-hi (fxor (fxshl nb 8) (fx+ cnt 1)))
+                                           (cons (cons (qpack-static-name-at v0) (qpack-static-val-at v0)) acc))))
+                    (let* ((b1 (if (fx< p1 n) (byte block p1) 128))
+                           (ip (if (fx>= b1 128) (decode-pref-int-cont block p1 n 63 0) nil))
+                           (idx (cond ((fx< b1 128) (fx+ 63 b1)) ((null ip) -1) (t (car ip))))
+                           (nxt (cond ((fx< b1 128) (fx+ off 2)) ((null ip) n) (t (cdr ip)))))
+                      (if (or (fx< idx 0) (fx> idx 98))
+                        (res/Err (abi/net-err-proto))
+                        (let ((nb (fx+ dec-bytes (fx- (fx+ (byte (qpack-static-nlens) idx) (byte (qpack-static-vlens) idx)) 64))))
+                          (if (fx> nb (H3-MAX-HEADER-BLOCK-BYTES))
+                            (res/Err (abi/net-err-proto))
+                            (qpack-decode-loop block nxt (fxor n-hi (fxor (fxshl nb 8) (fx+ cnt 1)))
+                                               (cons (cons (qpack-static-name-at idx) (qpack-static-val-at idx)) acc))))))))))
              ;; Literal field line with name reference: 0 1 N T idx(4+); static requires T=1 (bit 4 = 16).
              ((fx= (fxand b 192) 64)
               (if (fx= (fxand b 16) 0)
                 (res/Err (abi/net-err-proto))
-                (let* ((v0 (fxand b 15))
-                       (p1 (fx+ off 1))
+                (let* ((v0 (fxand b 15)) (p1 (fx+ off 1))
                        (b1 (if (and (fx= v0 15) (fx< p1 n)) (byte block p1) 128))
                        (ip (if (and (fx= v0 15) (fx>= b1 128)) (decode-pref-int-cont block p1 n 15 0) nil))
                        (idx (cond ((fx< v0 15) v0) ((fx< b1 128) (fx+ 15 b1)) ((null ip) -1) (t (car ip))))
                        (voff (cond ((fx< v0 15) p1) ((fx< b1 128) (fx+ off 2)) ((null ip) n) (t (cdr ip)))))
                   (if (or (fx< idx 0) (fx> idx 98))
                     (res/Err (abi/net-err-proto))
-                    (let* ((nm (at names idx))
+                    (let* ((nm (qpack-static-name-at idx))
                            (nml (fx- (byte (qpack-static-nlens) idx) 48))
                            (vcap (fx- rem-b nml))
                            (vb (if (fx< voff n) (byte block voff) -1)))
@@ -548,7 +557,7 @@
                           (if (or (fx> ven n) (fx> vb vcap) (not (h3-field-val-range-p block vst ven)))
                             (res/Err (abi/net-err-proto))
                             (let ((nb (fx+ dec-bytes (fx+ 32 (fx+ nml vb)))))
-                              (qpack-decode-loop names vals block ven (fxor n-hi (fxor (fxshl nb 8) (fx+ cnt 1)))
+                              (qpack-decode-loop block ven (fxor n-hi (fxor (fxshl nb 8) (fx+ cnt 1)))
                                                  (cons (cons nm (sub block vst ven)) acc)))))
                         (match (decode-qpack-str block voff 128 127 vcap)
                           ((res/Err e) (res/Err e))
@@ -558,26 +567,20 @@
                              (if (or (not (h3-field-val-range-p vl 0 (len vl)))
                                      (fx> nb (H3-MAX-HEADER-BLOCK-BYTES)))
                                (res/Err (abi/net-err-proto))
-                               (qpack-decode-loop names vals block (cdr vp) (fxor n-hi (fxor (fxshl nb 8) (fx+ cnt 1)))
+                               (qpack-decode-loop block (cdr vp) (fxor n-hi (fxor (fxshl nb 8) (fx+ cnt 1)))
                                                   (cons (cons nm vl) acc))))))))))))
              ;; Literal field line with literal name: 0 0 1 N H len(3+).
              ((fx= (fxand b 224) 32)
-              ;; Zero-alloc fast path for non-Huffman literal name (inline 1-byte continuation < 135 B) + non-Huffman value.
-              (let* ((nh (fxand b 8))
-                     (nl0 (fxand b 7))
-                     (p1 (fx+ off 1))
+              ;; Zero-alloc fast path for non-Huffman literal name (< 135 B) + non-Huffman value (< 127 B), zero rt_b_char_code_at!
+              (let* ((nh (fxand b 8)) (nl0 (fxand b 7)) (p1 (fx+ off 1))
                      (b1 (if (and (fx= nh 0) (fx= nl0 7) (fx< p1 n)) (byte block p1) 128))
-                     (np-fast (and (fx= nh 0) (fx< nl0 7)))
-                     (np-b1 (and (fx= nh 0) (fx= nl0 7) (fx< b1 128)))
-                     (nc (if (and (fx= nh 0) (fx= nl0 7) (fx>= b1 128)) (decode-pref-int-cont block p1 n 7 0) nil))
-                     (nlen (cond (np-fast nl0) (np-b1 (fx+ 7 b1)) ((null nc) -1) (t (car nc))))
-                     (nst (cond (np-fast p1) (np-b1 (fx+ off 2)) ((null nc) n) (t (cdr nc))))
+                     (nlen (cond ((not (fx= nh 0)) -1) ((fx< nl0 7) nl0) ((fx< b1 128) (fx+ 7 b1)) (t -1)))
+                     (nst (if (fx< nl0 7) p1 (fx+ off 2)))
                      (nen (fx+ nst nlen)))
-                (if (and (fx= nh 0) (fx>= nlen 0) (fx<= nlen rem-b) (fx< nen n) (fx< (byte block nen) 127))
+                (if (and (fx> nlen 0) (fx<= nlen rem-b) (fx< nen n) (fx< (byte block nen) 127))
                   (let* ((vl0 (byte block nen)) (vst (fx+ nen 1)) (ven (fx+ vst vl0))
-                         (vcap (fx- rem-b nlen))
-                         (nb0 (if (fx> nlen 0) (byte block nst) 0)))
-                    (if (or (fx= nlen 0) (fx> ven n) (fx> vl0 vcap)
+                         (vcap (fx- rem-b nlen)) (nb0 (byte block nst)))
+                    (if (or (fx> ven n) (fx> vl0 vcap)
                             (and (not (fx= nb0 58)) (not (lower-token-range-p block nst nen)))
                             (not (h3-field-val-range-p block vst ven)))
                       (res/Err (abi/net-err-proto))
@@ -588,7 +591,7 @@
                                               (equal nm ":authority") (equal nm ":path"))))
                                 (and (fx<= nb0 117) (fx>= nb0 99) (h3-conn-hdr-forbidden-p nm vl)))
                           (res/Err (abi/net-err-proto))
-                          (qpack-decode-loop names vals block ven (fxor n-hi (fxor (fxshl nb 8) (fx+ cnt 1)))
+                          (qpack-decode-loop block ven (fxor n-hi (fxor (fxshl nb 8) (fx+ cnt 1)))
                                              (cons (cons nm vl) acc))))))
                   (match (decode-qpack-str block off 8 7 rem-b)
                     ((res/Err e) (res/Err e))
@@ -603,7 +606,7 @@
                             (if (or (not (h3-header-valid-p nm vl))
                                     (fx> nb (H3-MAX-HEADER-BLOCK-BYTES)))
                               (res/Err (abi/net-err-proto))
-                              (qpack-decode-loop names vals block (cdr vp) (fxor n-hi (fxor (fxshl nb 8) (fx+ cnt 1)))
+                              (qpack-decode-loop block (cdr vp) (fxor n-hi (fxor (fxshl nb 8) (fx+ cnt 1)))
                                                  (cons (cons nm vl) acc))))))))))))
              ;; Dynamic post-base representations (0001xxxx / 0000xxxx) are forbidden in static-only QPACK.
              (t (res/Err (abi/net-err-proto)))))))))
@@ -619,162 +622,185 @@
                (delta-base (fxand b1 127)))
           (if (and (h3a/os-net-h3-qpack-prefix-ok ric delta-base)
                    (h3a/os-net-h3-qpack-static-ok ric sign-bit delta-base))
-            (qpack-decode-loop (qpack-static-names) (qpack-static-vals) block 2 (fxshl n 26) nil)
+            (qpack-decode-loop block 2 (fxshl n 26) nil)
             (res/Err (abi/net-err-proto)))))))
 
-  ;; O(1) fused static exact/name match for pseudo-headers (':') and 'a' names:
-  ;; returns >= 0 for exact static index, <= -2 for name-only index (ni = -(r+2)), or -1 for miss.
-  (def- find-static-colon-a ((name str) (val str) (b0 i64)) -> i64
-    (cond
-      ((fx= b0 58)
-       (cond
-         ((equal name ":method")
-          (cond ((equal val "GET") 17) ((equal val "POST") 20) ((equal val "HEAD") 18)
-                ((equal val "OPTIONS") 19) ((equal val "PUT") 21) ((equal val "DELETE") 16)
-                ((equal val "CONNECT") 15) (t -19)))
-         ((equal name ":status")
-          (cond ((equal val "200") 25) ((equal val "304") 26) ((equal val "404") 27)
-                ((equal val "503") 28) ((equal val "103") 24) ((equal val "100") 63)
-                ((equal val "204") 64) ((equal val "206") 65) ((equal val "302") 66)
-                ((equal val "400") 67) ((equal val "403") 68) ((equal val "421") 69)
-                ((equal val "425") 70) ((equal val "500") 71) (t -27)))
-         ((equal name ":scheme")
-          (cond ((equal val "https") 23) ((equal val "http") 22) (t -25)))
-         ((equal name ":path") (if (equal val "/") 1 -3))
-         ((equal name ":authority") (if (equal val "") 0 -2))
-         (t -1)))
-      ((equal name "accept")
-       (cond ((equal val "*/*") 29) ((equal val "application/dns-message") 30) (t -31)))
-      ((equal name "accept-encoding") (if (equal val "gzip, deflate, br") 31 -33))
-      ((equal name "accept-ranges") (if (equal val "bytes") 32 -1))
-      ((equal name "accept-language") (if (equal val "") 72 -74))
-      ((equal name "age") (if (equal val "0") 2 -1))
-      ((equal name "alt-svc") (if (equal val "clear") 83 -1))
-      ((equal name "authorization") (if (equal val "") 84 -86))
-      ((equal name "access-control-allow-origin") (if (equal val "*") 35 -1))
-      ((equal name "access-control-allow-headers")
-       (cond ((equal val "cache-control") 33) ((equal val "content-type") 34)
-             ((equal val "*") 75) (t -1)))
-      ((equal name "access-control-allow-credentials")
-       (cond ((equal val "FALSE") 73) ((equal val "TRUE") 74) (t -1)))
-      ((equal name "access-control-allow-methods")
-       (cond ((equal val "get") 76) ((equal val "get, post, options") 77)
-             ((equal val "options") 78) (t -1)))
-      ((equal name "access-control-expose-headers") (if (equal val "content-length") 79 -1))
-      ((equal name "access-control-request-headers") (if (equal val "content-type") 80 -1))
-      ((equal name "access-control-request-method")
-       (cond ((equal val "get") 81) ((equal val "post") 82) (t -1)))
-      (t -1)))
+  ;; O(1) length-dispatched static exact/name match for pseudo-headers (':') and 'a' names.
+  (def- find-static-colon-a ((name str) (val str) (b0 i64) (kl i64)) -> i64
+    (if (fx= b0 58)
+      (case kl
+        (5 (if (equal name ":path") (if (equal val "/") 1 -3) -1))
+        (7
+         (case (byte name 2)
+           (101 (if (equal name ":method")
+                  (cond ((equal val "GET") 17) ((equal val "POST") 20) ((equal val "HEAD") 18)
+                        ((equal val "OPTIONS") 19) ((equal val "PUT") 21) ((equal val "DELETE") 16)
+                        ((equal val "CONNECT") 15) (t -19))
+                  -1))
+           (116 (if (equal name ":status")
+                  (cond ((equal val "200") 25) ((equal val "304") 26) ((equal val "404") 27)
+                        ((equal val "503") 28) ((equal val "103") 24) ((equal val "100") 63)
+                        ((equal val "204") 64) ((equal val "206") 65) ((equal val "302") 66)
+                        ((equal val "400") 67) ((equal val "403") 68) ((equal val "421") 69)
+                        ((equal val "425") 70) ((equal val "500") 71) (t -27))
+                  -1))
+           (99 (if (equal name ":scheme") (cond ((equal val "https") 23) ((equal val "http") 22) (t -25)) -1))
+           (t -1)))
+        (10 (if (equal name ":authority") (if (equal val "") 0 -2) -1))
+        (t -1))
+      (case kl
+        (3 (if (and (equal name "age") (equal val "0")) 2 -1))
+        (6 (if (equal name "accept")
+             (cond ((equal val "*/*") 29) ((equal val "application/dns-message") 30) (t -31))
+             -1))
+        (7 (if (and (equal name "alt-svc") (equal val "clear")) 83 -1))
+        (13
+         (cond
+           ((equal name "authorization") (if (equal val "") 84 -86))
+           ((and (equal name "accept-ranges") (equal val "bytes")) 32)
+           (t -1)))
+        (15
+         (cond
+           ((equal name "accept-encoding") (if (equal val "gzip, deflate, br") 31 -33))
+           ((equal name "accept-language") (if (equal val "") 72 -74))
+           (t -1)))
+        (27 (if (and (equal name "access-control-allow-origin") (equal val "*")) 35 -1))
+        (28
+         (cond
+           ((equal name "access-control-allow-headers")
+            (cond ((equal val "cache-control") 33) ((equal val "content-type") 34) ((equal val "*") 75) (t -1)))
+           ((equal name "access-control-allow-methods")
+            (cond ((equal val "get") 76) ((equal val "get, post, options") 77) ((equal val "options") 78) (t -1)))
+           (t -1)))
+        (29
+         (cond
+           ((and (equal name "access-control-expose-headers") (equal val "content-length")) 79)
+           ((equal name "access-control-request-method")
+            (cond ((equal val "get") 81) ((equal val "post") 82) (t -1)))
+           (t -1)))
+        (30 (if (and (equal name "access-control-request-headers") (equal val "content-type")) 80 -1))
+        (32 (if (equal name "access-control-allow-credentials")
+              (cond ((equal val "FALSE") 73) ((equal val "TRUE") 74) (t -1))
+              -1))
+        (t -1))))
 
-  ;; O(1) fused static exact/name match for 'c'..'r' names (>= 0 exact, <= -2 name-only, -1 miss).
-  (def- find-static-c-to-r ((name str) (val str) (b0 i64)) -> i64
+  ;; O(1) length-dispatched static exact/name match for 'c'..'r' names (>= 0 exact, <= -2 name-only, -1 miss).
+  (def- find-static-c-to-r ((name str) (val str) (b0 i64) (kl i64)) -> i64
     (case b0
       (99
-       (cond
-         ((equal name "cache-control")
-          (cond ((equal val "no-store") 40) ((equal val "no-cache") 39)
-                ((equal val "max-age=0") 36) ((equal val "max-age=2592000") 37)
-                ((equal val "max-age=604800") 38) ((equal val "public, max-age=31536000") 41)
-                (t -38)))
-         ((equal name "content-type")
-          (cond ((equal val "application/json") 46) ((equal val "text/plain") 53)
-                ((equal val "text/html; charset=utf-8") 52) ((equal val "text/css") 51)
-                ((equal val "application/javascript") 45) ((equal val "image/png") 50)
-                ((equal val "image/jpeg") 49) ((equal val "image/gif") 48)
-                ((equal val "text/plain;charset=utf-8") 54)
-                ((equal val "application/dns-message") 44)
-                ((equal val "application/x-www-form-urlencoded") 47) (t -48)))
-         ((equal name "content-encoding")
-          (cond ((equal val "gzip") 43) ((equal val "br") 42) (t -1)))
-         ((equal name "content-length") (if (equal val "0") 4 -6))
-         ((equal name "cookie") (if (equal val "") 5 -7))
-         ((equal name "content-disposition") (if (equal val "") 3 -1))
-         ((equal name "content-security-policy")
-          (if (equal val "script-src 'none'; object-src 'none'; base-uri 'none'") 85 -1))
+       (case kl
+         (6 (if (equal name "cookie") (if (equal val "") 5 -7) -1))
+         (12 (if (equal name "content-type")
+               (cond ((equal val "application/json") 46) ((equal val "text/plain") 53)
+                     ((equal val "text/html; charset=utf-8") 52) ((equal val "text/css") 51)
+                     ((equal val "application/javascript") 45) ((equal val "image/png") 50)
+                     ((equal val "image/jpeg") 49) ((equal val "image/gif") 48)
+                     ((equal val "text/plain;charset=utf-8") 54)
+                     ((equal val "application/dns-message") 44)
+                     ((equal val "application/x-www-form-urlencoded") 47) (t -48))
+               -1))
+         (13 (if (equal name "cache-control")
+               (cond ((equal val "no-store") 40) ((equal val "no-cache") 39)
+                     ((equal val "max-age=0") 36) ((equal val "max-age=2592000") 37)
+                     ((equal val "max-age=604800") 38) ((equal val "public, max-age=31536000") 41)
+                     (t -38))
+               -1))
+         (14 (if (equal name "content-length") (if (equal val "0") 4 -6) -1))
+         (16 (if (equal name "content-encoding")
+               (cond ((equal val "gzip") 43) ((equal val "br") 42) (t -1))
+               -1))
+         (19 (if (and (equal name "content-disposition") (equal val "")) 3 -1))
+         (23 (if (and (equal name "content-security-policy")
+                      (equal val "script-src 'none'; object-src 'none'; base-uri 'none'")) 85 -1))
          (t -1)))
-      (100 (if (equal name "date") (if (equal val "") 6 -8) -1))
+      (100 (if (and (fx= kl 4) (equal name "date")) (if (equal val "") 6 -8) -1))
       (101
-       (cond ((equal name "etag") (if (equal val "") 7 -9))
-             ((and (equal name "early-data") (equal val "1")) 86)
-             ((and (equal name "expect-ct") (equal val "")) 87) (t -1)))
-      (102 (if (and (equal name "forwarded") (equal val "")) 88 -1))
+       (case kl
+         (4 (if (equal name "etag") (if (equal val "") 7 -9) -1))
+         (9 (if (and (equal name "expect-ct") (equal val "")) 87 -1))
+         (10 (if (and (equal name "early-data") (equal val "1")) 86 -1))
+         (t -1)))
+      (102 (if (and (fx= kl 9) (equal name "forwarded") (equal val "")) 88 -1))
       (105
-       (cond ((and (equal name "if-modified-since") (equal val "")) 8)
-             ((and (equal name "if-none-match") (equal val "")) 9)
-             ((and (equal name "if-range") (equal val "")) 89) (t -1)))
+       (case kl
+         (8 (if (and (equal name "if-range") (equal val "")) 89 -1))
+         (13 (if (and (equal name "if-none-match") (equal val "")) 9 -1))
+         (17 (if (and (equal name "if-modified-since") (equal val "")) 8 -1))
+         (t -1)))
       (108
-       (cond ((and (equal name "last-modified") (equal val "")) 10)
-             ((and (equal name "link") (equal val "")) 11)
-             ((and (equal name "location") (equal val "")) 12) (t -1)))
-      (111 (if (and (equal name "origin") (equal val "")) 90 -1))
-      (112 (if (and (equal name "purpose") (equal val "prefetch")) 91 -1))
+       (case kl
+         (4 (if (and (equal name "link") (equal val "")) 11 -1))
+         (8 (if (and (equal name "location") (equal val "")) 12 -1))
+         (13 (if (and (equal name "last-modified") (equal val "")) 10 -1))
+         (t -1)))
+      (111 (if (and (fx= kl 6) (equal name "origin") (equal val "")) 90 -1))
+      (112 (if (and (fx= kl 7) (equal name "purpose") (equal val "prefetch")) 91 -1))
       (114
-       (cond ((and (equal name "referer") (equal val "")) 13)
-             ((and (equal name "range") (equal val "bytes=0-")) 55) (t -1)))
+       (case kl
+         (5 (if (and (equal name "range") (equal val "bytes=0-")) 55 -1))
+         (7 (if (and (equal name "referer") (equal val "")) 13 -1))
+         (t -1)))
       (t -1)))
 
-  ;; O(1) fused static exact/name match for 's'..'x' names (>= 0 exact, <= -2 name-only, -1 miss).
-  (def- find-static-s-to-x ((name str) (val str) (b0 i64)) -> i64
+  ;; O(1) length-dispatched static exact/name match for 's'..'x' names (>= 0 exact, <= -2 name-only, -1 miss).
+  (def- find-static-s-to-x ((name str) (val str) (b0 i64) (kl i64)) -> i64
     (case b0
       (115
-       (cond
-         ((equal name "set-cookie") (if (equal val "") 14 -16))
-         ((equal name "server") (if (equal val "") 92 -94))
-         ((equal name "strict-transport-security")
-          (cond ((equal val "max-age=31536000") 56)
-                ((equal val "max-age=31536000; includesubdomains") 57)
-                ((equal val "max-age=31536000; includesubdomains; preload") 58) (t -1)))
+       (case kl
+         (6 (if (equal name "server") (if (equal val "") 92 -94) -1))
+         (10 (if (equal name "set-cookie") (if (equal val "") 14 -16) -1))
+         (25 (if (equal name "strict-transport-security")
+               (cond ((equal val "max-age=31536000") 56)
+                     ((equal val "max-age=31536000; includesubdomains") 57)
+                     ((equal val "max-age=31536000; includesubdomains; preload") 58) (t -1))
+               -1))
          (t -1)))
-      (116 (if (and (equal name "timing-allow-origin") (equal val "*")) 93 -1))
+      (116 (if (and (fx= kl 19) (equal name "timing-allow-origin") (equal val "*")) 93 -1))
       (117
-       (cond ((equal name "user-agent") (if (equal val "") 95 -97))
-             ((and (equal name "upgrade-insecure-requests") (equal val "1")) 94) (t -1)))
+       (case kl
+         (10 (if (equal name "user-agent") (if (equal val "") 95 -97) -1))
+         (25 (if (and (equal name "upgrade-insecure-requests") (equal val "1")) 94 -1))
+         (t -1)))
       (118
-       (if (equal name "vary")
+       (if (and (fx= kl 4) (equal name "vary"))
          (cond ((equal val "accept-encoding") 59) ((equal val "origin") 60) (t -61))
          -1))
       (120
-       (if (or (fx< (len name) 15) (not (fx= (byte name 1) 45)))
+       (if (or (fx< kl 15) (not (fx= (byte name 1) 45)))
          -1
-         (case (byte name 2)
-           (99 (if (and (equal name "x-content-type-options") (equal val "nosniff")) 61 -1))
-           (120 (if (and (equal name "x-xss-protection") (equal val "1; mode=block")) 62 -1))
-           (102
-            (cond
-              ((and (equal name "x-forwarded-for") (equal val "")) 96)
-              ((equal name "x-frame-options")
-               (cond ((equal val "deny") 97) ((equal val "sameorigin") 98) (t -1)))
-              (t -1)))
+         (case kl
+           (15 (cond
+                 ((and (equal name "x-forwarded-for") (equal val "")) 96)
+                 ((equal name "x-frame-options")
+                  (cond ((equal val "deny") 97) ((equal val "sameorigin") 98) (t -1)))
+                 (t -1)))
+           (16 (if (and (equal name "x-xss-protection") (equal val "1; mode=block")) 62 -1))
+           (22 (if (and (equal name "x-content-type-options") (equal val "nosniff")) 61 -1))
            (t -1))))
       (t -1)))
 
   ;; Single-dispatch O(1) static table exact/name lookup: >= 0 exact idx, <= -2 name-only (-(r+2)), -1 miss.
-  (def- find-static-match ((name str) (val str)) -> i64
-    (if (fx= (len name) 0)
+  (def- find-static-match ((name str) (val str) (kl i64)) -> i64
+    (if (fx= kl 0)
       -1
       (let ((b0 (byte name 0)))
         (cond
-          ((or (fx= b0 58) (fx= b0 97)) (find-static-colon-a name val b0))
-          ((fx<= b0 114) (find-static-c-to-r name val b0))
-          (t (find-static-s-to-x name val b0))))))
+          ((or (fx= b0 58) (fx= b0 97)) (find-static-colon-a name val b0 kl))
+          ((fx<= b0 114) (find-static-c-to-r name val b0 kl))
+          (t (find-static-s-to-x name val b0 kl))))))
 
-  ;; Validate and encode HTTP/3 header lines incrementally into !strbuf (stringp narrowing kills rt_b_len & unlocks pwf + inline 2B u16 pref-int!).
+  ;; Validate and encode HTTP/3 header lines incrementally into !strbuf.
   (def- qpack-encode-loop ((hs (list (pair str str))) (cnt i64) (dec-bytes i64) (sb !strbuf)) -> (res/Result str str)
     (cond
       ((null hs) (res/Ok (strbuf-to-str sb)))
       ((fx>= cnt (H3-MAX-HEADERS)) (res/Err "ERR_SIZE"))
       (t
-       (let* ((h (car hs))
-              (k (car h))
-              (v (cdr h)))
+       (let* ((h (car hs)) (k (car h)) (v (cdr h)))
          (if (not (and (stringp k) (stringp v)))
            (res/Err "ERR_ARG")
-           (let* ((kl (len k))
-                  (vl (len v))
-                  (cur (strbuf-len sb))
-                  (cap (H3-MAX-HEADER-BLOCK-BYTES))
+           (let* ((kl (len k)) (vl (len v)) (cur (strbuf-len sb)) (cap (H3-MAX-HEADER-BLOCK-BYTES))
                   (ndec (fx+ dec-bytes (fx+ 32 (fx+ kl vl))))
-                  (sm (find-static-match k v)))
+                  (sm (find-static-match k v kl)))
              (cond
                ((fx>= sm 0)
                 (if (or (fx> ndec cap) (fx> (fx+ cur 2) cap))
@@ -1075,11 +1101,8 @@
          (let* ((b1 (byte bytes 1)) (tag (fxshr b1 6))
                 (poff (cond ((fx= tag 0) 2) ((fx= tag 1) 3) ((fx= tag 2) 5) (t 9)))
                 (flen (cond ((fx= tag 0) (fxand b1 63))
-                            ((and (fx= tag 1) (fx>= blen 3)) (fxor (fxshl (fxand b1 63) 8) (byte bytes 2)))
-                            ((and (fx= tag 2) (fx>= blen 5))
-                             (fxor (fxshl (fxand b1 63) 24)
-                                   (fxor (fxshl (byte bytes 2) 16)
-                                         (fxor (fxshl (byte bytes 3) 8) (byte bytes 4)))))
+                            ((and (fx= tag 1) (fx>= blen 3)) (fxand (bytes-u16be-at bytes 1) 16383))
+                            ((and (fx= tag 2) (fx>= blen 5)) (fxand (bytes-u32be-at bytes 1) 1073741823))
                             (t -1))))
            (if (and (fx>= flen 0) (fx<= flen 65536) (fx= (fx+ poff flen) blen))
              (res/Ok (cons sk (list (H3FrmData (if (fx= flen 0) "" (sub bytes poff blen))))))

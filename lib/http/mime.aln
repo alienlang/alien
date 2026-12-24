@@ -1324,20 +1324,23 @@
             ((delim-ok? s (fx+ p (len nlb)) n) (fx+ p (len nlb)))
             (t (open-search s nlb (fx+ p 1) n)))))
 
-  ;; Finds the LF that ends the header line at i before lim via SIMD bytes-find-byte-in + 8-byte u64 SWAR validation:
-  ;; returns LF index, -1 when lim is reached, -2 on a control byte (including bare CR).
+  ;; Single-pass 8B u64 SWAR header line scanner & validator: finds LF before lim while allowing obs-text (>= 0x80) and HTAB.
+  ;; Returns LF index, -1 if lim reached cleanly (incl. trailing CR at lim-1), or -2 on control/DEL/bare CR.
   (def- line-end ((s str) (i i64) (lim i64)) -> i64
-    (if (fx>= i lim)
-      -1
-      (let ((lf (bytes-find-byte-in s i lim 10)))
-        (if (fx< lf 0)
-          (cond
-            ((field-text? s i lim) -1)
-            ((and (fx= (byte s (fx- lim 1)) 13) (field-text? s i (fx- lim 1)))
-             -1)
-            (t -2))
-          (let ((ce (if (and (fx> lf i) (fx= (byte s (fx- lf 1)) 13)) (fx- lf 1) lf)))
-            (if (field-text? s i ce) lf -2))))))
+    (cond
+      ((fx<= (fx+ i 8) lim)
+       (let* ((w (bytes-u64-at s i))
+              (w7 (u64-and w 9187201950435737471))
+              (bad (u64-and (u64-and (u64-or (u64+ w7 72340172838076673) (u64-not (u64+ w7 6944656592455360608))) (u64-not w)) 9259542123273814144)))
+         (if (u64= bad 0) (line-end s (fx+ i 8) lim)
+           (let* ((q (fx+ i (fxshr (i64-ctz bad) 3))) (b (byte s q)))
+             (cond ((fx= b 13) (cond ((fx>= (fx+ q 1) lim) -1) ((fx= (byte s (fx+ q 1)) 10) (fx+ q 1)) (t -2)))
+                   ((fx= b 10) q) ((fx= b 9) (line-end s (fx+ q 1) lim)) (t -2))))))
+      ((fx>= i lim) -1)
+      (t (let ((b (byte s i)))
+           (cond ((and (fx>= b 32) (not (fx= b 127))) (line-end s (fx+ i 1) lim))
+                 ((fx= b 13) (cond ((fx>= (fx+ i 1) lim) -1) ((fx= (byte s (fx+ i 1)) 10) (fx+ i 1)) (t -2)))
+                 ((fx= b 10) i) ((fx= b 9) (line-end s (fx+ i 1) lim)) (t -2))))))
 
   ;; Cold error/boundary path for heads-at (preserves exact error precedence on malformed/dash-prefixed lines).
   (def- heads-at-cold ((s str) (i i64) (n i64) (lim i64) (room i64) (hc i64) (dash str)
@@ -1857,10 +1860,10 @@
           ((fx> (len (str x)) 67108864) (fail "input exceeds 67108864 bytes"))
           (t (qp-dec-clean (str x) 0 (len (str x))))))
 
-  ;; RFC 2047 Q payload decoder into one !strbuf with hoisted LUTs.
-  (def- q-decode-sb ((s str) (i i64) (end i64) (run i64) (out !strbuf)) -> (? str)
+  ;; Zero-alloc self-tail-recursive RFC 2047 Q payload decoder into !strbuf (returns nil on error -> unlocks full __pwf!).
+  (def- q-decode-sb ((s str) (i i64) (end i64) (run i64) (out !strbuf)) -> (? strbuf)
     (if (fx>= i end)
-      (strbuf-to-str (if (fx> end run) (strbuf-push-slice! out s run end) out))
+      (if (fx> end run) (strbuf-push-slice! out s run end) out)
       (let ((b (byte s i)))
         (cond ((fx= b 95)
                (let (((o1 !strbuf) (if (fx> i run) (strbuf-push-slice! out s run i) out)))
@@ -1876,15 +1879,16 @@
               ((not (fx= (fxand (byte (mime-lut-str) b) 8) 0)) (q-decode-sb s (fx+ i 1) end run out))
               (t nil)))))
 
-  ;; RFC 2047 Q payload fast scan: zero-alloc until first '_' or '='.
+  ;; RFC 2047 Q payload fast scan: zero-alloc until first '_' or '=', freezes __pwf !strbuf once at return.
   (def- q-decode-clean ((s str) (start i64) (i i64) (end i64)) -> (? str)
     (if (fx>= i end)
       (sub s start end)
       (let ((b (byte s i)))
         (cond ((or (fx= b 95) (fx= b 61))
                (let* (((o0 !strbuf) (strbuf-new (fx- end start)))
-                      ((o1 !strbuf) (if (fx> i start) (strbuf-push-slice! o0 s start i) o0)))
-                 (q-decode-sb s i end i o1)))
+                      ((o1 !strbuf) (if (fx> i start) (strbuf-push-slice! o0 s start i) o0))
+                      (res (q-decode-sb s i end i o1)))
+                 (if (null res) nil (strbuf-to-str res))))
               ((class? b 8) (q-decode-clean s start (fx+ i 1) end))
               (t nil)))))
 
@@ -1916,34 +1920,29 @@
                        ((o1 !strbuf) (strbuf-push-byte! (strbuf-push-u16! out (fxor x0 (fxshl x1 8))) x2)))
                   (b64-decode-sb s (fx+ i 4) end o1))))))))
 
-  ;; Decodes one "=?charset[*lang]?Q|B?text?=" word spanning s[j, e) to UTF-8.
+  ;; Decodes one "=?charset[*lang]?Q|B?text?=" word spanning s[j, e) to UTF-8 (fast-paths =?UTF-8?Q|B?).
   (def- ew-decode ((s str) (j i64) (e i64)) -> (res/Result str str)
-    (let* ((te (fx- e 2)) (q1 (bytes-find-byte s (fx+ j 2) 63))
-           (cs-end (if (fx< q1 0) -1 (find-in s (fx+ j 2) q1 42))))
-      (cond
-        ((or (fx< q1 0) (fx>= (fx+ q1 3) te) (not (fx= (byte s (fx+ q1 2)) 63))
-             (not (fx= (bytes-find-byte s (fx+ q1 3) 63) te)) (not (token? s (fx+ j 2) cs-end))
-             (and (fx< cs-end q1) (not (and (fx< (fx+ cs-end 1) q1) (lang? s (fx+ cs-end 1) q1)))))
-         (fail "malformed encoded word"))
-        (t (let* ((enc (fxor (byte s (fx+ q1 1)) 32))
-                  (p0 (fx+ q1 3))
-                  (raw (cond ((fx= enc 113) (q-decode-clean s p0 p0 te))
-                             ((fx= enc 98) (b64-decode-sb s p0 te (strbuf-new (fx* (fx/ (fx- te p0) 4) 3))))
-                             (t nil))))
-             (if (null raw)
-               (fail "malformed encoded-word payload")
-               (let ((cs0 (fx+ j 2)) (cslen (fx- cs-end (fx+ j 2))))
-                 (if (and (fx= cslen 5)
-                          (fx= (fxor (bytes-u32-at s cs0) 538976288) 761689205)
-                          (fx= (byte s (fx+ cs0 4)) 56))
-                   (if (scan/valid-utf8-p raw) (res/Ok raw) (fail "invalid UTF-8 in encoded text"))
-                   (charset->utf8 (sub s cs0 cs-end) raw)))))))))
+    (let ((te (fx- e 2)))
+      (if (and (fx> te (fx+ j 10)) (fx= (fxor (bytes-u32-at s (fx+ j 2)) 2105376) 761689205)
+               (fx= (bytes-u16-at s (fx+ j 6)) 16184) (fx= (byte s (fx+ j 9)) 63) (fx= (bytes-find-byte s (fx+ j 10) 63) te))
+        (let* ((enc (fxor (byte s (fx+ j 8)) 32)) (p0 (fx+ j 10))
+               (raw (cond ((fx= enc 113) (q-decode-clean s p0 p0 te))
+                          ((fx= enc 98) (b64-decode-sb s p0 te (strbuf-new (fx* (fx/ (fx- te p0) 4) 3)))) (t nil))))
+          (cond ((null raw) (fail "malformed encoded-word payload"))
+                ((scan/valid-utf8-p raw) (res/Ok raw)) (t (fail "invalid UTF-8 in encoded text"))))
+        (let* ((q1 (bytes-find-byte s (fx+ j 2) 63)) (cs-end (if (fx< q1 0) -1 (find-in s (fx+ j 2) q1 42))))
+          (if (or (fx< q1 0) (fx>= (fx+ q1 3) te) (not (fx= (byte s (fx+ q1 2)) 63))
+                  (not (fx= (bytes-find-byte s (fx+ q1 3) 63) te)) (not (token? s (fx+ j 2) cs-end))
+                  (and (fx< cs-end q1) (not (and (fx< (fx+ cs-end 1) q1) (lang? s (fx+ cs-end 1) q1)))))
+            (fail "malformed encoded word")
+            (let* ((enc (fxor (byte s (fx+ q1 1)) 32)) (p0 (fx+ q1 3))
+                   (raw (cond ((fx= enc 113) (q-decode-clean s p0 p0 te))
+                              ((fx= enc 98) (b64-decode-sb s p0 te (strbuf-new (fx* (fx/ (fx- te p0) 4) 3)))) (t nil))))
+              (if (null raw) (fail "malformed encoded-word payload") (charset->utf8 (sub s (fx+ j 2) cs-end) raw))))))))
 
   ;; Index of byte b in s[i, end), or end when it is absent; bounded via SIMD bytes-find-byte-in.
   (def- find-in ((s str) (i i64) (end i64) (b i64)) -> i64
-    (if (fx>= i end)
-      end
-      (let ((p (bytes-find-byte-in s i end b))) (if (fx< p 0) end p))))
+    (if (fx>= i end) end (let ((p (bytes-find-byte-in s i end b))) (if (fx< p 0) end p))))
 
   ;; Returns the end of the word at i (the next SP or HTAB, or n) via 8B u64 Mycroft SWAR zero-byte scan.
   (def- word-end ((s str) (i i64) (n i64)) -> i64
@@ -1977,8 +1976,7 @@
                  (fail "control character in a decoded encoded word"))))
             (ew-loop-sb s e n nil (strbuf-push-slice! out s i e)))))))
 
-  ;; Decodes RFC 2047 encoded words in unstructured header text (UTF-8, US-ASCII or ISO-8859-1, Q or B).
-  ;; Returns s zero-copy when no "=?" marker is present.
+  ;; Decodes RFC 2047 encoded words in unstructured header text (fast-paths single =?UTF-8?Q|B?...?= words).
   (def (rfc2047-decode a) ((x a)) -> (res/Result str str)
     (cond
       ((not (stringp x)) (fail "expected a string"))
@@ -1986,14 +1984,15 @@
       (t
        (let* ((s (str x)) (n (len s)))
          (cond
-           ((not (field-text? s 0 n))
-            (fail "control byte in header text"))
-           ((and (fx>= n 4) (fx= (byte s 0) 61) (fx= (byte s 1) 63)
-                 (fx= (byte s (fx- n 2)) 63) (fx= (byte s (fx- n 1)) 61)
-                 (fx= (word-end s 0 n) n))
-            (match (ew-decode s 0 n)
-              ((res/Err m) (res/Err m))
-              ((res/Ok text)
-               (if (decoded-ok? text 0) (res/Ok text) (fail "control character in a decoded encoded word")))))
+           ((and (fx> n 12) (fx= (bytes-u16-at s 0) 16189) (fx= (bytes-u16-at s (fx- n 2)) 15679)
+                 (fx= (fxor (bytes-u32-at s 2) 2105376) 761689205) (fx= (bytes-u16-at s 6) 16184) (fx= (byte s 9) 63))
+            (let* ((enc (fxor (byte s 8) 32)) (te (fx- n 2))
+                   (raw (cond ((fx= enc 113) (q-decode-clean s 10 10 te))
+                              ((fx= enc 98) (b64-decode-sb s 10 te (strbuf-new (fx* (fx/ (fx- te 10) 4) 3)))) (t nil))))
+              (cond ((and (not (null raw)) (scan/valid-utf8-p raw))
+                     (if (decoded-ok? raw 0) (res/Ok raw) (fail "control character in a decoded encoded word")))
+                    ((not (field-text? s 0 n)) (fail "control byte in header text"))
+                    (t (ew-loop-sb s 0 n nil (strbuf-new n))))))
+           ((not (field-text? s 0 n)) (fail "control byte in header text"))
            ((fx< (string-find s "=?" 0) 0) (res/Ok s))
            (t (ew-loop-sb s 0 n nil (strbuf-new n)))))))))

@@ -215,15 +215,17 @@
   (def- caller-hdrs-loop ((hs (list (pair str str))) (tot i64)) -> str
     (if (null hs)
       ""
-      (let* ((kv (car hs)) (nm (car kv)) (vl (cdr kv))
-             (ntot (fx+ tot (fx+ (fx+ (len nm) (len vl)) 4))))
-        (cond
-          ((or (not (url/os-net-http-token-p nm))
-               (not (url/os-net-http-field-value-p vl))
-               (reserved-hdr-name-p nm))
-           "ERR_ARG")
-          ((fx> ntot (HTTP1-CALLER-HDR-MAX-BYTES)) "ERR_SIZE")
-          (t (caller-hdrs-loop (cdr hs) ntot))))))
+      (let* ((kv (car hs)) (nm (car kv)) (vl (cdr kv)))
+        (if (not (and (stringp nm) (stringp vl)))
+          "ERR_ARG"
+          (let ((ntot (fx+ tot (fx+ (fx+ (len nm) (len vl)) 4))))
+            (cond
+              ((or (not (url/os-net-http-token-p nm))
+                   (not (url/os-net-http-field-value-p vl))
+                   (reserved-hdr-name-p nm))
+               "ERR_ARG")
+              ((fx> ntot (HTTP1-CALLER-HDR-MAX-BYTES)) "ERR_SIZE")
+              (t (caller-hdrs-loop (cdr hs) ntot))))))))
 
   ;; Validate caller headers: "" if valid, "ERR_ARG" on bad/reserved, "ERR_SIZE" if > 8 KiB.
   (def os-net-http1-codec-caller-headers-check ((hs (list (pair str str)))) -> str
@@ -359,33 +361,39 @@
       ((and (fx>= n 4) (fx< n 8))
        (if (fx= (fxor (req-val-bad32 (bytes-u32-at s 0)) (req-val-bad32 (bytes-u32-at s (fx- n 4)))) 0) t (req-val-tail s 0 n)))
       (t (req-val-swar-loop s 0 n))))
-  ;; Single-pass validate-and-push caller headers into !strbuf (stringp narrowing kills rt_b_len/rt_b_char_code_at & unlocks pwf!).
-  (def- push-validated-req-hdrs! ((sb !strbuf) (hs (list (pair str str))) (tot i64)) -> !strbuf
-    (if (null hs) sb
+  ;; Single-pass validate-and-push caller headers + CRLF + body into !strbuf (returns nil on error -> unlocks full __pwf!).
+  (def- push-validated-req-hdrs! ((sb !strbuf) (hs (list (pair str str))) (tot i64) (body str)) -> (? strbuf)
+    (if (null hs)
+      (let (((s9 !strbuf) (strbuf-push-u16! sb 2573)))
+        (if (fx> (len body) 0) (strbuf-push-str! s9 body) s9))
       (let* ((kv (car hs)) (nm (car kv)) (vl (cdr kv)))
-        (if (not (and (stringp nm) (stringp vl))) (strbuf-clear! sb)
+        (if (not (and (stringp nm) (stringp vl))) nil
           (let* ((nl (len nm)) (vlen (len vl)) (ntot (fx+ tot (fx+ (fx+ nl vlen) 4))))
-            (cond
-              ((or (fx= nl 0) (not (req-token-ok-p nm nl))
-                   (and (fx> vlen 0) (or (ows-p (byte vl 0)) (ows-p (byte vl (fx- vlen 1))) (not (req-val-ok-p vl vlen))))
-                   (and (fx<= (fxor (byte nm 0) 32) 117) (reserved-hdr-name-p nm))) (strbuf-clear! sb))
-              ((fx> ntot (HTTP1-CALLER-HDR-MAX-BYTES)) (strbuf-push-byte! (strbuf-clear! sb) 1))
-              (t (push-validated-req-hdrs! (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u16! (strbuf-push-str! sb nm) 8250) vl) 2573) (cdr hs) ntot))))))))
+            (if (or (fx= nl 0) (fx> ntot (HTTP1-CALLER-HDR-MAX-BYTES)) (not (req-token-ok-p nm nl))
+                    (and (fx> vlen 0) (or (ows-p (byte vl 0)) (ows-p (byte vl (fx- vlen 1))) (not (req-val-ok-p vl vlen))))
+                    (and (fx<= (fxor (byte nm 0) 32) 117) (reserved-hdr-name-p nm)))
+              nil
+              (push-validated-req-hdrs! (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u16! (strbuf-push-str! sb nm) 8250) vl) 2573) (cdr hs) ntot body)))))))
+
+  ;; Carry-free 8-byte SWAR bad-mask for RFC 9110 VCHAR (0x21..0x7E).
+  (defmacro vchar-bad64 (w)
+    `(let ((vc--w ,w)) (u64-and (u64-or (u64-or vc--w (u64+ vc--w 72340172838076673)) (u64-not (u64+ vc--w (u64* 72340172838076673 95)))) (u64-shl 72340172838076673 7))))
 
   ;; True iff every byte in s[i..n) is printable RFC 9110 VCHAR (0x21..0x7E, no SP/CTL/CRLF).
   (def- vchar-only-loop ((s str) (i i64) (n i64)) -> bool
     (cond
-      ((fx<= (fx+ i 8) n)
-       (let* ((w (bytes-u64-at s i))
-              (bad (u64-and
-                     (u64-or (u64-or w (u64+ w 72340172838076673))
-                             (u64-not (u64+ w (u64* 72340172838076673 95))))
-                     (u64-shl 72340172838076673 7))))
-         (if (u64= bad 0) (vchar-only-loop s (fx+ i 8) n) nil)))
+      ((fx<= (fx+ i 8) n) (if (u64= (vchar-bad64 (bytes-u64-at s i)) 0) (vchar-only-loop s (fx+ i 8) n) nil))
       ((fx>= i n) t)
-      (t
-       (let ((b (byte s i)))
-         (and (fx>= b 33) (fx<= b 126) (vchar-only-loop s (fx+ i 1) n))))))
+      (t (let ((b (byte s i))) (and (fx>= b 33) (fx<= b 126) (vchar-only-loop s (fx+ i 1) n))))))
+
+  ;; Straight-line 8..32 B SWAR fast path for RFC 9110 VCHAR validation (zero loop call on typical HTTP targets).
+  (def- vchar-ok-p ((s str) (n i64)) -> bool
+    (cond
+      ((and (fx>= n 8) (fx<= n 16)) (u64= (u64-or (vchar-bad64 (bytes-u64-at s 0)) (vchar-bad64 (bytes-u64-at s (fx- n 8)))) 0))
+      ((and (fx> n 16) (fx<= n 32))
+       (u64= (u64-or (u64-or (vchar-bad64 (bytes-u64-at s 0)) (vchar-bad64 (bytes-u64-at s 8)))
+                     (u64-or (vchar-bad64 (bytes-u64-at s (fx- n 16))) (vchar-bad64 (bytes-u64-at s (fx- n 8))))) 0))
+      (t (vchar-only-loop s 0 n))))
 
   ;; Single-pass validate + serialize HTTP/1.1 request into one pre-sized buffer, preserving exact error precedence.
   (def- build-request-fused ((method str) (pu url/ParsedUrl)
@@ -402,16 +410,16 @@
           (let* ((host-hdr (os-net-http1-codec-format-host pu))
                  (target (url/parsedurl-target pu))
                  (tlen (len target))
-                 (meta-bad (or (fx= tlen 0) (not (vchar-only-loop target 0 tlen))
+                 (meta-bad (or (fx= tlen 0) (not (vchar-ok-p target tlen))
                                (fx= (len host-hdr) 0)
                                (ows-p (byte host-hdr 0)) (ows-p (byte host-hdr (fx- (len host-hdr) 1)))
-                               (not (req-val-swar-loop host-hdr 0 (len host-hdr)))
+                               (not (req-val-ok-p host-hdr (len host-hdr)))
                                (fx> blen max-body-cap))))
             (if (or quota-bad meta-bad)
               (let ((hdr-err (os-net-http1-codec-caller-headers-check caller-headers)))
                 (cond
                   ((not (equal hdr-err "")) (res/Err hdr-err))
-                  ((or (fx= tlen 0) (not (vchar-only-loop target 0 tlen))
+                  ((or (fx= tlen 0) (not (vchar-ok-p target tlen))
                        (fx= (len host-hdr) 0) (not (url/os-net-http-field-value-p host-hdr)))
                    (res/Err "ERR_ARG"))
                   ((fx> blen max-body-cap) (res/Err "ERR_SIZE"))
@@ -430,19 +438,15 @@
                                                                          (str blen))
                                                        "\r\n")
                                      s6))
-                     ((s8 !strbuf) (push-validated-req-hdrs! s7 caller-headers 0))
-                     (vlen (strbuf-len s8)))
-                (cond
-                  ((fx= vlen 0) (res/Err "ERR_ARG"))
-                  ((fx= vlen 1) (res/Err "ERR_SIZE"))
-                  (t
-                   (let* (((s9 !strbuf) (strbuf-push-u16! s8 2573))
-                          ((s10 !strbuf) (if (fx> blen 0) (strbuf-push-str! s9 body) s9))
-                          (raw (strbuf-to-str s10))
-                          (head-bytes (fx- (len raw) blen)))
-                     (if (fx> head-bytes max-head-bytes)
-                       (res/Err "ERR_SIZE")
-                       (res/Ok (make-http1codecrequest raw head-bytes blen host-hdr)))))))))))))
+                     (s8 (push-validated-req-hdrs! s7 caller-headers 0 body)))
+                (if (null s8)
+                  (let ((he (os-net-http1-codec-caller-headers-check caller-headers)))
+                    (res/Err (if (not (equal he "")) he "ERR_ARG")))
+                  (let* ((raw (strbuf-to-str s8))
+                         (head-bytes (fx- (len raw) blen)))
+                    (if (fx> head-bytes max-head-bytes)
+                      (res/Err "ERR_SIZE")
+                      (res/Ok (make-http1codecrequest raw head-bytes blen host-hdr))))))))))))
 
   ;; Build standard HTTP/1.1 client request enforcing 32 KiB TX framing cap and max_req_bytes.
   (def os-net-http1-codec-build-request ((method str) (pu url/ParsedUrl)
