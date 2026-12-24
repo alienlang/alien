@@ -2042,8 +2042,8 @@
 
   ;; Errors must release exactly the transient descriptor and prevent subsequent writes.
   (def pick-c-mutants () -> (list (vec any))
-    (list (vec "non-regular fd leak" "        close(fd);\n        return rc < 0 && site == 7"
-               "        if (site != 7) close(fd);\n        return rc < 0 && site == 7" "782")
+    (list (vec "non-regular fd leak" "close_result(fd, rc < 0 && site == 7"
+               "close_result(site == 7 ? -1 : fd, rc < 0 && site == 7" "782")
           (vec "read-only append" "h->poisoned, h->writable);" "h->poisoned, 1);" "783")
           (vec "failed write not poisoned" "h->poisoned = true;\n    return errno_to_write_status(err);"
                "return errno_to_write_status(err);" "786")
@@ -2157,12 +2157,11 @@
                "(off == k_off_cur) ? pread(fd, buf + done, len - done, (off_t)done)" "683")
           (vec "a read past INT64_MAX is tried" "if (off != k_off_cur && !check_io_span(off, len))"
                "if (off != k_off_cur && false)" "686")
-          (vec "the kept entry is deleted" "(c->keep != NULL && strcmp(dname, c->keep) == 0)" "false" "383")
+          (vec "the kept entry is deleted" "c->keep && strcmp((const char *)nm, c->keep) == 0" "false" "383")
           (vec "a full delete batch fails" "if (rc < 0 && rc != -3)" "if (rc < 0)" "695")
           (vec "later delete passes do not rewind" "walk_dir_entries(ed_fd, true, list_rows_visit, &c);"
                "walk_dir_entries(ed_fd, false, list_rows_visit, &c);" "383")
-          (vec "deletes list engine files only" "(int16_t)sizeof(batch[0]), 15 };" "(int16_t)sizeof(batch[0]), 12 };"
-               "383")
+          (vec "deletes list engine files only" "sizeof(batch[0]) };" "64 };" "383")
           (vec "a failed delete listing reads as empty" "(rc == -4) ? ADM_ERR_CORRUPT : ADM_ERR_PERSIST_FAILED;"
                "(rc == -4) ? ADM_ERR_CORRUPT : ADM_OK;" "698")
           (vec "a taken premmap is unmapped" "        h->premmap_base = NULL; /* handed out" "        /* handed out"
