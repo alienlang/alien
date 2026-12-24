@@ -5,7 +5,7 @@
  * ancestry) and sends the committed view epoch. */
 static AMUIKitDismissControl *dismissControl(AMUIKitViewController *vc, const AmIosPresentation *entry, uint32_t depth,
                                              NSString *title) {
-  AMUIKitDismissControl *button = [[AMUIKitDismissControl alloc] initWithFrame:CGRectZero];
+  AMUIKitDismissControl *button = [AMUIKitDismissControl new];
   [button setTitleColor:vc.view.tintColor forState:UIControlStateNormal];
   button.screenId = entry->screen_id;
   button.resultingDepth = depth;
@@ -20,7 +20,7 @@ static UIScrollView *attachPresentedBody(AMUIKitViewController *vc, AMUIKitNode 
   UIScrollView *body = [[UIScrollView alloc] initWithFrame:frame];
   body.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
   body.scrollsToTop = NO;
-  body.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  body.autoresizingMask = AMFlexible;
   body.clipsToBounds = YES;
   [card addSubview:body];
   n.presentationContent = body;
@@ -97,7 +97,7 @@ static UIView *addPresChrome(AMUIKitViewController *vc, UIView *overlay, AMUIKit
     overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:L[4]];
     AMUIKitDismissControl *backdrop = dismissControl(vc, e, i, @"");
     backdrop.frame = overlay.bounds;
-    backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    backdrop.autoresizingMask = AMFlexible;
     [overlay addSubview:backdrop];
   }
   UIView *card = [[UIView alloc] initWithFrame:CGRectMake(L[0], L[1], L[2], L[3])];
@@ -125,7 +125,7 @@ static void pushNavOverlay(AMUIKitViewController *vc, AMUIKitNode *n, const AmIo
                            BOOL animate) {
   UIView *underlay = asView(vc.modalViews.lastObject) ?: vc.rootNodeView;
   UIView *overlay = [[UIView alloc] initWithFrame:vc.view.bounds];
-  overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  overlay.autoresizingMask = AMFlexible;
   overlay.backgroundColor = UIColor.systemBackgroundColor;
   uint8_t tx = (uint8_t)PS_VAL(n, AM_PROP_NAV_TRANSITION); /* Typed Alien-S prop state: unset = 2, push slide */
   overlay.tag = tx;
@@ -146,7 +146,7 @@ static void pushNavOverlay(AMUIKitViewController *vc, AMUIKitNode *n, const AmIo
 static void pushCardOverlay(AMUIKitViewController *vc, AMUIKitNode *n, const AmIosPresentation *e, uint32_t i,
                             BOOL animate) {
   UIView *overlay = [[UIView alloc] initWithFrame:vc.view.bounds];
-  overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  overlay.autoresizingMask = AMFlexible;
   double L[12] = {0}; /* am_uikit_s_pres_layout card spec: frame, backdrop alpha, radius, entry spring */
   UIView *card = addPresChrome(vc, overlay, n, e, i, L);
   [vc.view addSubview:overlay];
@@ -166,7 +166,7 @@ static void pushCardOverlay(AMUIKitViewController *vc, AMUIKitNode *n, const AmI
  * before iOS 16, where the caller falls back to the overlay card. */
 static BOOL presentNativeSheet(AMUIKitViewController *vc, AMUIKitNode *n, uint32_t i, uint32_t ep) {
   if (@available(iOS 16.0, *)) {
-    AMUIKitSheetController *sc = [[AMUIKitSheetController alloc] init];
+    AMUIKitSheetController *sc = [AMUIKitSheetController new];
     sc.hostVC = vc;
     sc.viewEpoch = ep;
     sc.resultingDepth = i;
@@ -259,15 +259,14 @@ static void stopNativeScroll(UIScrollView *s) {
 
 /* Callbacks suppressed: stop native motion, resize to *size (non-NULL), project logical y onto the offset. */
 static void snapScroll(AMUIKitViewController *vc, AMUIKitNode *n, UIScrollView *s, int64_t y, const CGSize *size) {
-  BOOL wasSuppressed = vc.suppressCallbacks;
-  vc.suppressCallbacks = YES;
-  stopNativeScroll(s);
-  if (size && !CGSizeEqualToSize(s.contentSize, *size))
-    s.contentSize = *size;
-  double py = am_uikit_s_scroll_offset(y, n->_ls[AML_BASE], n->_ls[AML_PARKED], s.contentSize.height,
-                                       s.bounds.size.height);
-  [s setContentOffset:CGPointMake(0, py) animated:NO];
-  vc.suppressCallbacks = wasSuppressed;
+  withSuppressedCallbacks(vc, ^{
+    stopNativeScroll(s);
+    if (size && !CGSizeEqualToSize(s.contentSize, *size))
+      s.contentSize = *size;
+    double py = am_uikit_s_scroll_offset(y, n->_ls[AML_BASE], n->_ls[AML_PARKED], s.contentSize.height,
+                                         s.bounds.size.height);
+    [s setContentOffset:CGPointMake(0, py) animated:NO];
+  });
 }
 
 static int ui_window(void *c, uint32_t id, const AmIosListWindow *w) {
@@ -288,16 +287,14 @@ static int ui_window(void *c, uint32_t id, const AmIosListWindow *w) {
     return AM_OK;
   __weak AMUIKitViewController *weakVC = vc;
   __weak AMUIKitNode *weakNode = n;
-  dispatch_async(dispatch_get_main_queue(), ^{
-    [weakVC retryPendingScrollForNode:weakNode];
-  });
+  dispatch_async(dispatch_get_main_queue(), ^{ [weakVC retryPendingScrollForNode:weakNode]; });
   return AM_OK;
 }
 static int ui_scroll(void *c, uint32_t id, int64_t y, uint32_t seq, uint64_t incarnation, bool restore) {
   (void)restore;
   AMUIKitViewController *vc = VC(c);
   AMUIKitNode *n = N(vc, id);
-  if (!n || ![n.view isKindOfClass:UIScrollView.class])
+  if (!n || (n.kind != AM_VIEW_SCROLL_VIEW && n.kind != AM_VIEW_LAZY_LIST))
     return AM_ERR_INVALID;
   UIScrollView *s = (UIScrollView *)n.view;
   BOOL park = n.kind == AM_VIEW_LAZY_LIST && q4(s.bounds.size.height) <= 0;
@@ -314,13 +311,13 @@ static int ui_measure(void *c, uint16_t fid, uint16_t fw, int32_t fs, int32_t mw
   uint64_t packed = cached.unsignedLongLongValue;
   if (!cached) {
     NSDictionary<NSAttributedStringKey, id> *attrs = measureAttrsFor(vc, fid, fw, fs);
-    UIFont *font = attrs[NSFontAttributeName];
     CGRect r = [x boundingRectWithSize:CGSizeMake(MAX(1, pt(mw)), CGFLOAT_MAX)
                                options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
                             attributes:attrs
                                context:nil];
     /* Typed Alien-S: maxLines clamp + ceil + saturating Q4, packed as (u32 w << 32) | u32 h. */
-    packed = (uint64_t)am_uikit_s_measure_pack(r.size.width, r.size.height, font.lineHeight, ml, mw);
+    packed = (uint64_t)am_uikit_s_measure_pack(r.size.width, r.size.height,
+                                               ((UIFont *)attrs[NSFontAttributeName]).lineHeight, ml, mw);
     if (skey) [vc.measureSizeCache setObject:@(packed) forKey:skey];
   }
   *ow = (int32_t)(uint32_t)(packed >> 32);
