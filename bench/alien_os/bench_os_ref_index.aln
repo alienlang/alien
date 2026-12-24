@@ -3,7 +3,7 @@
 ;;; Extracts pre-index baseline from git history into a temp staging dir (zero duplicated baseline in
 ;;; git), builds separate -O2 native binaries for base and candidate, runs interleaved pinned rounds
 ;;; with checksum verification, and reports median ns/op and speedup across all five workloads.
-;;; Default base 12edc5a6a is the pre-index kernel; candidate defaults to the current lib tree.
+;;; Default base 38fa6de60 is the pre-index kernel; candidate defaults to the current lib tree.
 
 (import bench :as b)
 (import sh :as sh)
@@ -225,7 +225,7 @@
 
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !try)
-  (let* ((defaults (map "base_rev" "12edc5a6a" "base_lib" "" "cand_lib" "lib"
+  (let* ((defaults (map "base_rev" "38fa6de60" "base_lib" "" "cand_lib" "lib"
                         "pin" "28,29" "rounds" 9 "out_json" ""))
          (opts (parse-args (cdr (sys-argv)) defaults)))
     (sh/with-temp-dir "os-ref-bench" (lambda (d) (run-bench d opts)))))
