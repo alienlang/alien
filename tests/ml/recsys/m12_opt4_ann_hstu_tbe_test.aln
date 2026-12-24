@@ -14,6 +14,7 @@
 (import ml.ann :as ann)
 (import ml.ann_rt :as art)
 (import ml.tbe_rt :as tbrt)
+(import ml_recsys_pure_helpers :only (f64-abs make-uniform-offsets))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions, deterministic data generators, and daemon lifecycle helpers
@@ -42,10 +43,6 @@
   (if (equal want got)
     t
     (error (cat "OPT4 FAIL [" label "]: want=" (format-sexp want) " got=" (format-sexp got)))))
-
-;; Computes the absolute value of an f64.
-(def- f64-abs ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Computes max absolute diff between two f32-vecs and fails on non-finite values.
 (def- max-diff-f32v-loop ((label str) (a f32-vec) (b f32-vec) (i i64) (n i64) (best f64)) -> f64
@@ -411,10 +408,6 @@
 ;; Gate 3: TBE v2 (FWD, BWD Adagrad + Philox SR, QUANT_PACK, QUANT_FWD, CSR)
 ;; ---------------------------------------------------------------------------
 
-;; Builds uniform table_row_offsets [0, v, 2v, ..., t*v].
-(def- uniform-offs ((i i64) (n i64) (step i64) (acc (list i64))) -> (list i64)
-  (if (fx> i n) (reverse acc) (uniform-offs (fx+ i 1) n step (cons (fx* i step) acc))))
-
 ;; Builds deterministic bag_offsets including empty bags (every 5th bag has length 0).
 (def- build-bag-offs-loop ((i i64) (tb i64) (cur i64) (acc (list i64))) -> (list i64)
   (if (fx>= i tb)
@@ -433,7 +426,7 @@
 ;; Runs TBE_FWD and TBE_QUANT_PACK + TBE_QUANT_FWD (INT8 + INT4) for one D across opt8 and sca.
 (def- check-tbe-fwd-quant-d! ((s-opt8 rt/RtSession) (s-sca rt/RtSession) (d i64) (rows-per-t i64)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((tables 6) (b 16) (tot-rows (fx* tables rows-per-t))
-         (ro-v (i64-vec-from-list (uniform-offs 0 tables rows-per-t nil)))
+         (ro-v (i64-vec-from-list (make-uniform-offsets 0 tables rows-per-t nil)))
          (bo-l (build-bag-offs-loop 0 (fx* tables b) 0 nil))
          (nnz (at bo-l (fx* tables b)))
          (bo-v (i64-vec-from-list bo-l))
@@ -627,7 +620,7 @@
   ;;     wd=0.0 and wd=0.01, Path A (multi-table) and Path B (single-table), including subnormals/zeros/edge floats.
   (let* ((tables 8) (v 32) (b 24) (d 64)
          (tot-rows (fx* tables v))
-         (ro-v (i64-vec-from-list (uniform-offs 0 tables v nil)))
+         (ro-v (i64-vec-from-list (make-uniform-offsets 0 tables v nil)))
          (bo-l (build-bag-offs-loop 0 (fx* tables b) 0 nil))
          (nnz (at bo-l (fx* tables b)))
          (bo-v (i64-vec-from-list bo-l))

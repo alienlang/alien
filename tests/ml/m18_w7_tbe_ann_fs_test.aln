@@ -24,22 +24,13 @@
 (import ml.runtime_build :as rb)
 (import ml.ann :as ann)
 (import ml.ann_rt :as art)
-
-;; Resolves a repo-local tool under build/ or falls back to PATH.
-(def- find-tool ((name str)) -> str (!fs-ro !exec)
-  (let ((local (sh/path-join "build" name)))
-    (if (sh/exec-p local) local (or (sh/which name) name))))
+(import ml_root_effect_helpers :only (find-tool))
+(import ml_root_pure_helpers :only (find-leaked-sym rd-u32))
+(import ml_root_str_pure_helpers :only (collect-nm-syms))
 
 ;; Asserts cond is true, raising a diagnostic error otherwise.
 (def- chk! ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "m18_w7_tbe_ann_fs_test FAIL: " msg))))
-
-;; Reads a little-endian u32 from byte string b at offset off.
-(def- rd-u32 ((b str) (off i64)) -> i64
-  (fxor (byte b off)
-        (fxor (fxshl (byte b (fx+ off 1)) 8)
-              (fxor (fxshl (byte b (fx+ off 2)) 16)
-                    (fxshl (byte b (fx+ off 3)) 24)))))
 
 ;; Reads a NUL-terminated C string from b starting at off.
 (def- rd-cstr ((b str) (off i64)) -> str
@@ -148,31 +139,6 @@
           nil))
       nil)
     out-o))
-
-;; Parses POSIX nm output lines into a map of defined symbol names (stripping optional leading '_').
-(def- collect-nm-syms ((lines (list str)) (want-global bool) (acc (map str bool))) -> (map str bool)
-  (if (null lines)
-    acc
-    (let* ((ln (s/trim (car lines)))
-           (parts (if (fx> (len ln) 0) (s/split-ws ln) nil)))
-      (if (and (pairp parts) (pairp (cdr parts)))
-        (let* ((raw (car parts))
-               (nm (if (and (fx> (len raw) 0) (fx= (byte raw 0) 95)) (sub raw 1 (len raw)) raw))
-               (ty (car (cdr parts)))
-               (keep (if want-global
-                       (and (fx= (len ty) 1) (fx>= (byte ty 0) 65) (fx<= (byte ty 0) 90) (not (equal ty "U")))
-                       (not (equal ty "U")))))
-          (collect-nm-syms (cdr lines) want-global (if keep (put acc nm t) acc)))
-        (collect-nm-syms (cdr lines) want-global acc)))))
-
-;; Finds first leaked symbol name from ks inside exp, or "".
-(def- find-leaked-sym ((ks (list str)) (exp (map str bool))) -> str
-  (if (null ks)
-    ""
-    (let ((k (car ks)))
-      (if (or (get-or exp k nil) (get-or exp (cat "_" k) nil))
-        k
-        (find-leaked-sym (cdr ks) exp)))))
 
 ;; Gate 1: verifies rt_tbe_ops.h and rt_ann_ops.h fail closed with #error without -DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES.
 (def- gate1-fail-closed! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)

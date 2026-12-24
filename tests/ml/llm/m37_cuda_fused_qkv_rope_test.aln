@@ -19,6 +19,7 @@
 (import ml.runtime :as rt)
 (import sh :as sh)
 (import str :as s)
+(import ml_llm_pure_helpers :only (param-refs))
 
 ;; ---------------------------------------------------------------------------
 ;; Generic Assertions & Helpers
@@ -314,9 +315,6 @@
     ((null xs) t)
     ((has seen (car xs)) nil)
     (t (distinct-i64-p (cdr xs) (put seen (car xs) t)))))
-
-(def- param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
-  (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1a / 1b / 1c (CPU, always run)

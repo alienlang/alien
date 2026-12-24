@@ -20,6 +20,7 @@
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
+(import ml_root_pure_helpers :only (patch-byte))
 
 ;; Aborts with a tagged failure message when ok is nil.
 (def- chk! ((label str) (ok bool)) -> bool
@@ -111,10 +112,6 @@
 ;; Encodes a 64-bit LE integer (non-negative fits in i64) as an 8-byte binary string.
 (def- enc-u64 ((v i64)) -> str
   (bytes-concat (list (enc-u32 (fxand v 4294967295)) (enc-u32 (fxand (fxshr v 32) 4294967295)))))
-
-;; Returns a copy of b with single byte at off replaced by val.
-(def- patch-byte ((b str) (off i64) (val i64)) -> str
-  (bytes-concat (list (sub b 0 off) (bytes-byte (fxand val 255)) (sub b (fx+ off 1) (len b)))))
 
 ;; Returns a copy of b with 2-byte LE word at off replaced by val.
 (def- patch-u16 ((b str) (off i64) (val i64)) -> str

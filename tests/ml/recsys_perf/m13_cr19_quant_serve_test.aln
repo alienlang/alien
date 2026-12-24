@@ -12,6 +12,8 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_effect_helpers :only (sanitize-enabled-p))
+(import ml_recsys_perf_pure_helpers :only (p-refs))
 
 ;; Aborts with a clear diagnostic when an invariant fails.
 (def- check ((label str) (ok bool)) -> bool
@@ -20,11 +22,6 @@
 ;; Unwraps (ok . v) or aborts with who.
 (def- ok ((who str) (r (pair sym any))) -> any
   (if (eq (car r) 'ok) (cdr r) (error (cat "m13_cr19_quant_serve_test: " who ": " (format-sexp r)))))
-
-;; True when ALIEN_CR19_SANITIZE=1 is set.
-(def- sanitize-enabled-p () -> bool (!fs-ro !exec !try)
-  (let ((v (sh/getenv "ALIEN_CR19_SANITIZE")))
-    (and (stringp v) (equal v "1"))))
 
 ;; ---------------------------------------------------------------------------
 ;; Deterministic Synthetic FP32 Model & Batch Generators
@@ -345,10 +342,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Gate 2: Live GPU End-to-End PLAN_CREATE + CUDA-Graph A/B/A + FP64 Parity
 ;; ---------------------------------------------------------------------------
-
-;; Builds input ref map ("p:0", "p:1", ...).
-(def- p-refs ((keys (list str)) (idx i64) (acc (map str str))) -> (map str str)
-  (if (null keys) acc (p-refs (cdr keys) (fx+ idx 1) (put acc (car keys) (cat "p:" (str idx))))))
 
 ;; Loads QuantDlrmKSpec kernels on an open CUDA daemon session.
 (def- load-ks! ((sess rt/RtSession) (ks (list qs/QuantDlrmKSpec)) (acc (map str i64))) -> (map str i64) (!io !fs !net !try)

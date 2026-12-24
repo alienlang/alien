@@ -1,0 +1,47 @@
+;; ML recsys_perf tests: shared typed pure helpers (deduplicated from sibling suites).
+(module ml_recsys_perf_math_pure_helpers
+  (export
+    bce64-loop my-sqrt rel-l2 rel-l2-f32 rel-l2-f64 silu64)
+
+  (import ml.math_pure :as mp)
+  (import ml_recsys_perf_pure_helpers :only (abs64 max64))
+
+  ;; Tail loop of bce64.
+  (def bce64-loop ((z f64-vec) (y f64-vec) (dz !f64-vec) (i i64) (acc f64)) -> (pair f64 f64-vec)
+    (let ((n (f64 (len z))))
+      (if (fx>= i (len z))
+        (cons (f64/ acc n) dz)
+        (let* ((zv (at z i)) (yv (at y i)) (sg (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 zv)))))
+               (l (f64+ (f64- (max64 zv 0.0) (f64* zv yv)) (mp/log (f64+ 1.0 (mp/exp (f64- 0.0 (abs64 zv))))))))
+          (bce64-loop z y (put dz i (f64/ (f64- sg yv) n)) (fx+ i 1) (f64+ acc l))))))
+
+  ;; Positive f64 square root via ml.math_pure/rsqrt.
+  (def my-sqrt ((x f64)) -> f64
+    (if (not (f64> x 0.0)) 0.0 (f64/ 1.0 (mp/rsqrt x))))
+
+  ;; Relative L2 error between f32-vec a and f64-vec ref over [0, n).
+  (def rel-l2 ((a f32-vec) (ref f64-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
+    (if (fx>= i n)
+      (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
+      (let* ((rv (at ref i)) (df (f64- (at a i) rv)))
+        (rel-l2 a ref (fx+ i 1) n (f64+ d2 (f64* df df)) (f64+ r2 (f64* rv rv))))))
+
+  ;; Relative L2 error between two f32-vecs over [0, n).
+  (def rel-l2-f32 ((a f32-vec) (b f32-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
+    (if (fx>= i n)
+      (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
+      (let* ((bv (at b i))
+             (diff (f64- (at a i) bv)))
+        (rel-l2-f32 a b (fx+ i 1) n (f64+ d2 (f64* diff diff)) (f64+ r2 (f64* bv bv))))))
+
+  ;; Relative L2 error between f32-vec a and f64-vec ref over [0, n).
+  (def rel-l2-f64 ((a f32-vec) (ref f64-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
+    (if (fx>= i n)
+      (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
+      (let* ((rv (at ref i))
+             (diff (f64- (at a i) rv)))
+        (rel-l2-f64 a ref (fx+ i 1) n (f64+ d2 (f64* diff diff)) (f64+ r2 (f64* rv rv))))))
+
+  ;; FP64 SiLU(x) = x / (1 + exp(-x)).
+  (def silu64 ((x f64)) -> f64
+    (f64/ x (f64+ 1.0 (mp/exp (f64- 0.0 x))))))

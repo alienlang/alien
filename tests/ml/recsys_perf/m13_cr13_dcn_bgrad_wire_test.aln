@@ -31,10 +31,12 @@
 (import ml.exec_rt :as xr)
 (import ml.cuda_dcn_fused :as dcn)
 (import ml.cuda_fuse_lower :as fz)
-(import ml.math_pure :as mp)
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_math_pure_helpers :only (bce64-loop))
+(import ml_recsys_perf_pure_helpers :only (abs64 dot64 ins-sorted max64))
+(import ml_recsys_perf_str_pure_helpers :only (count-prefix shq))
 
 ;; Fails the test with a diagnostic message.
 (def- check ((label str) (pass bool)) -> bool
@@ -60,10 +62,6 @@
 (def- count-sub ((hay str) (needle str) (i i64) (acc i64)) -> i64
   (let ((j (string-find hay needle i)))
     (if (fx< j 0) acc (count-sub hay needle (fx+ j (len needle)) (fx+ acc 1)))))
-
-;; Number of lines starting with prefix.
-(def- count-prefix ((ls (list str)) (pre str) (acc i64)) -> i64
-  (if (null ls) acc (count-prefix (cdr ls) pre (if (s/starts-with (car ls) pre) (fx+ acc 1) acc))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: purity, plan-line rewrites, DAG matchers, builder structure
@@ -353,10 +351,6 @@
     (let* ((i (fx/ e n)) (j (fxmod e n)))
       (mm64-loop a b (put out e (dot64 a b (fx* i sai) saq (fx* j sbj) sbq k 0.0)) (fx+ e 1) m n k sai saq sbq sbj))))
 
-;; Strided dot product.
-(def- dot64 ((a f64-vec) (b f64-vec) (ia i64) (sa i64) (ib i64) (sb i64) (k i64) (acc f64)) -> f64
-  (if (fx<= k 0) acc (dot64 a b (fx+ ia sa) sa (fx+ ib sb) sb (fx- k 1) (f64+ acc (f64* (at a ia) (at b ib))))))
-
 ;; f32-vec widened to f64.
 (def- w64 ((v f32-vec)) -> f64-vec
   (w64-loop v (f64-vec-make (len v) 0.0) 0))
@@ -404,15 +398,6 @@
 ;; (loss . dz) of mean BCE-with-logits.
 (def- bce64 ((z f64-vec) (y f64-vec)) -> (pair f64 f64-vec)
   (bce64-loop z y (f64-vec-make (len z) 0.0) 0 0.0))
-
-;; Tail loop of bce64.
-(def- bce64-loop ((z f64-vec) (y f64-vec) (dz !f64-vec) (i i64) (acc f64)) -> (pair f64 f64-vec)
-  (let ((n (f64 (len z))))
-    (if (fx>= i (len z))
-      (cons (f64/ acc n) dz)
-      (let* ((zv (at z i)) (yv (at y i)) (sg (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 zv)))))
-             (l (f64+ (f64- (max64 zv 0.0) (f64* zv yv)) (mp/log (f64+ 1.0 (mp/exp (f64- 0.0 (abs64 zv))))))))
-        (bce64-loop z y (put dz i (f64/ (f64- sg yv) n)) (fx+ i 1) (f64+ acc l))))))
 
 ;; Backward over layers (xs = x_{L-1} .. x_0, wsr = W_{L-1} .. W_0); returns (dW_0 db_0 .. dW_{L-1} db_{L-1}).
 (def- bwd64 ((x0 f64-vec) (xs (list f64-vec)) (wsr (list f64-vec)) (g f64-vec) (m i64) (n i64) (acc (list f64-vec)))
@@ -691,10 +676,6 @@
     (check (cat "write " name) (sh/write-atomic path (cat "#!/bin/sh\n" body "\n") 448))
     path))
 
-;; Single-quoted shell word.
-(def- shq ((x str)) -> str
-  (cat "'" (s/replace-all x "'" "'\"'\"'") "'"))
-
 ;; Locates compute-sanitizer on PATH or the standard CUDA toolkit paths, or "".
 (def- find-compute-sanitizer () -> str (!fs-ro !exec !try)
   (let ((p (sh/which "compute-sanitizer")))
@@ -750,11 +731,7 @@
 
 ;; Insertion sort.
 (def- isort ((xs (list i64)) (acc (list i64))) -> (list i64)
-  (if (null xs) acc (isort (cdr xs) (ins1 (car xs) acc))))
-
-;; Inserts x into sorted xs.
-(def- ins1 ((x i64) (xs (list i64))) -> (list i64)
-  (if (or (null xs) (fx<= x (car xs))) (cons x xs) (cons (car xs) (ins1 x (cdr xs)))))
+  (if (null xs) acc (isort (cdr xs) (ins-sorted (car xs) acc))))
 
 ;; n synchronous PLAN_RUN wall times in microseconds (outputs freed after each call).
 (def- time-runs! ((sess rt/RtSession) (pl xr/RtPlan) (ins (list ten/Tensor)) (n i64) (acc (list i64))) -> (list i64)
@@ -894,11 +871,3 @@
     (sh/rm-rf dir)
     (print "M13_CR13_DCN_BGRAD_WIRE_PASS")
     0))
-
-;; |x|.
-(def- abs64 ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
-
-;; max(a, b).
-(def- max64 ((a f64) (b f64)) -> f64
-  (if (f64> a b) a b))

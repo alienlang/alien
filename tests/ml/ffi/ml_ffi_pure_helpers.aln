@@ -1,0 +1,236 @@
+;; ML ffi tests: shared typed pure helpers (deduplicated from sibling suites).
+(module ml_ffi_pure_helpers
+  (export
+    abs-diff c-flags c-libs count-lines-loop count-sub-go count-substr cu-ok dt-bf16 dt-f16 dt-f32 dt-i32 dt-i64
+    dt-u32 dt-u8 entry-block f32-bits-to-f8 f64-fin? f64-inf? f64-nan? f64<= fabs find-byte find-c-str-end
+    host-push-u32 near-f64 posix-signal-crash? pow2-f64 push-repeat! rd-cstr rd-u16-le rd-u32-le rd-u64-le
+    rt-e-dtype rt-e-inval rt-e-poisoned rt-e-stale rt-e-unsupported rt-ok skip-ws strip-us syms->map to-i32
+    toks-bytes umax)
+
+  ;; Computes |a - b| in f64.
+  (def abs-diff ((a f64) (b f64)) -> f64
+    (let ((d (f64- a b))) (if (f64< d 0.0) (f64- 0.0 d) d)))
+
+  ;; Strict C11 warning and FP flags matching libalien_ml_rt.so builds.
+  (def c-flags () -> (list str)
+    (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
+
+  ;; Standard link libraries for libalien_ml_rt.so and C test binaries.
+  (def c-libs () -> (list str)
+    (list "-pthread" "-ldl" "-lm"))
+
+  ;; Adds to acc the number of lines that contain needle.
+  (def count-lines-loop ((lines (list str)) (needle str) (acc i64)) -> i64
+    (if (null lines)
+      acc
+      (count-lines-loop (cdr lines) needle
+                        (if (fx>= (string-find (car lines) needle 0) 0) (fx+ acc 1) acc))))
+
+  ;; Counts non-overlapping occurrences of needle in hay from pos.
+  (def count-sub-go ((s str) (needle str) (pos i64) (acc i64)) -> i64
+    (let ((i (string-find s needle pos)))
+      (if (or (fx< i 0) (fx= (len needle) 0)) acc (count-sub-go s needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+  ;; Counts non-overlapping occurrences of needle in hay starting at pos.
+  (def count-substr ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+    (let ((idx (string-find hay needle pos)))
+      (if (or (fx< idx 0) (fx= (len needle) 0)) acc (count-substr hay needle (fx+ idx (len needle)) (fx+ acc 1)))))
+
+  ;; Returns CUDA_SUCCESS constant (0).
+  (def cu-ok () -> i64 0)
+
+  ;; RT_FFI_BF16 dtype constant.
+  (def dt-bf16 () -> i64 8)
+
+  ;; RT_FFI_F16 dtype constant.
+  (def dt-f16 () -> i64 7)
+
+  ;; RT_FFI_F32 dtype constant.
+  (def dt-f32 () -> i64 0)
+
+  ;; RT_FFI_I32 dtype constant.
+  (def dt-i32 () -> i64 2)
+
+  ;; RT_FFI_I64 dtype constant.
+  (def dt-i64 () -> i64 4)
+
+  ;; RT_FFI_U32 dtype constant.
+  (def dt-u32 () -> i64 3)
+
+  ;; RT_FFI_U8 dtype constant.
+  (def dt-u8 () -> i64 9)
+
+  ;; Extracts raw text of one .visible .entry block kname from module ptx.
+  (def entry-block ((ptx str) (kname str)) -> str
+    (let ((i (string-find ptx (cat ".visible .entry " kname "(") 0)))
+      (if (fx< i 0) ""
+        (let ((nx (string-find ptx ".visible .entry " (fx+ i 16))))
+          (sub ptx i (if (fx< nx 0) (len ptx) nx))))))
+
+  ;; True when x is finite (neither NaN nor +/-Inf).
+  (def f64-fin? ((x f64)) -> bool (and (f64= x x) (not (f64-inf? x))))
+
+  ;; True when x is +Inf or -Inf.
+  (def f64-inf? ((x f64)) -> bool (or (f64= x (f64/ 1.0 0.0)) (f64= x (f64/ -1.0 0.0))))
+
+  ;; True when x is NaN.
+  (def f64-nan? ((x f64)) -> bool (not (f64= x x)))
+
+  ;; Float <= helper (NaN -> nil).
+  (def f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+  ;; |x|.
+  (def fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Finds first byte b at or after index i in txt, or -1.
+  (def find-byte ((txt str) (b i64) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte txt i) b) i)
+      (t (find-byte txt b (fx+ i 1) n))))
+
+  ;; Finds the closing unescaped quote of a C string literal starting at i (after opening quote).
+  (def find-c-str-end ((hdr str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte hdr i)))
+        (cond
+          ((fx= b 92) (find-c-str-end hdr (fx+ i 2) n))
+          ((fx= b 34) i)
+          (t (find-c-str-end hdr (fx+ i 1) n))))))
+
+  ;; Encodes binary32 bit pattern u as an RNE satfinite 8-bit float with mbits mantissa bits, exponent bias bias,
+  ;; largest unbiased exponent emax and largest finite code maxc; NaN is 127, plus the sign bit when nan-signed.
+  (def f32-bits-to-f8 ((u i64) (mbits i64) (bias i64) (emax i64) (maxc i64) (nan-signed bool)) -> i64
+    (let* ((sign (fxand (fx/ u 16777216) 128))
+           (mag (fxand u 2147483647))
+           (e32 (fxand (fx/ mag 8388608) 255))
+           (frac (fxand mag 8388607))
+           (emin (fx- 1 bias))
+           (mcnt (fxshl 1 mbits))
+           (div0 (fxshl 1 (fx- 23 mbits)))
+           (half0 (fx/ div0 2)))
+      (cond
+        ((fx> mag 2139095040) (if nan-signed (fx+ sign 127) 127))
+        ((fx= mag 2139095040) (fx+ sign maxc))
+        ((fx= mag 0) sign)
+        (t
+         (let ((exp (fx- e32 127)))
+           (cond
+             ((fx> exp emax) (fx+ sign maxc))
+             ((fx< exp (fx- emin (fx+ mbits 1))) sign)
+             ((fx>= exp emin)
+              (let* ((e0 (fx+ exp bias))
+                     (m0 (fx/ frac div0))
+                     (rem (fxand frac (fx- div0 1)))
+                     (m1 (if (or (fx> rem half0) (and (fx= rem half0) (fx= (fxand m0 1) 1))) (fx+ m0 1) m0))
+                     (e1 (if (fx= m1 mcnt) (fx+ e0 1) e0))
+                     (m2 (if (fx= m1 mcnt) 0 m1))
+                     (code (fx+ (fx* e1 mcnt) m2)))
+                (fx+ sign (if (fx> code maxc) maxc code))))
+             (t
+              (let* ((sig (fx+ 8388608 frac))
+                     (div (host-pow2-int (fx+ (fx- 23 mbits) (fx- emin exp)) 1))
+                     (half (fx/ div 2))
+                     (m0 (fx/ sig div))
+                     (rem (fxmod sig div))
+                     (m1 (if (or (fx> rem half) (and (fx= rem half) (fx= (fxand m0 1) 1))) (fx+ m0 1) m0)))
+                (fx+ sign (fxand m1 127))))))))))
+
+  ;; Returns acc * 2^n for n >= 0.
+  (def- host-pow2-int ((n i64) (acc i64)) -> i64
+    (if (fx<= n 0) acc (host-pow2-int (fx- n 1) (fx* acc 2))))
+
+  ;; Appends one little-endian u32 word to a unique strbuf.
+  (def host-push-u32 ((sb !strbuf) (u i64)) -> !strbuf
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte! sb (fxand u 255))
+          (fxand (fx/ u 256) 255))
+        (fxand (fx/ u 65536) 255))
+      (fxand (fx/ u 16777216) 255)))
+
+  ;; NaN-safe finite proximity predicate: returns nil whenever a, b, or (a - b) is NaN.
+  (def near-f64 ((a f64) (b f64) (tol f64)) -> bool
+    (let ((d (f64- a b)))
+      (and (f64= a a) (f64= b b) (f64= d d) (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) tol)))))
+
+  ;; True iff exit code rc indicates a POSIX signal crash (negative or 129..192).
+  (def posix-signal-crash? ((rc i64)) -> bool
+    (or (fx< rc 0) (and (fx> rc 128) (fx<= rc 192))))
+
+  ;; Computes exact 2^e as f64.
+  (def pow2-f64 ((e i64)) -> f64 (bits->f64 (u64-shl (fx+ e 1023) 52)))
+
+  ;; Appends `rep` copies of `tok` to sb in O(N).
+  (def push-repeat! ((sb !strbuf) (tok str) (rep i64)) -> !strbuf
+    (if (fx<= rep 0)
+      sb
+      (push-repeat! (strbuf-push-str! sb tok) tok (fx- rep 1))))
+
+  ;; Reads NUL-terminated ASCII string from byte string b starting at off (bounded by lim).
+  (def rd-cstr ((b str) (off i64) (lim i64) (cur i64)) -> str
+    (if (or (fx>= cur lim) (fx= (byte b cur) 0))
+      (sub b off cur)
+      (rd-cstr b off lim (fx+ cur 1))))
+
+  ;; Reads little-endian u16 / u32 / u64 from byte string b at offset off.
+  (def rd-u16-le ((b str) (off i64)) -> i64
+    (fx+ (byte b off) (fx* (byte b (fx+ off 1)) 256)))
+
+  ;; Reads little-endian u32 from byte string b at offset off.
+  (def rd-u32-le ((b str) (off i64)) -> i64
+    (fx+ (byte b off)
+         (fx+ (fx* (byte b (fx+ off 1)) 256)
+              (fx+ (fx* (byte b (fx+ off 2)) 65536)
+                   (fx* (byte b (fx+ off 3)) 16777216)))))
+
+  ;; Reads little-endian bounded u64 (fits in fixnum) from byte string b at offset off.
+  (def rd-u64-le ((b str) (off i64)) -> i64
+    (fx+ (rd-u32-le b off) (fx* (rd-u32-le b (fx+ off 4)) 4294967296)))
+
+  ;; RT_FFI_E_DTYPE constant.
+  (def rt-e-dtype () -> i64 -8)
+
+  ;; RT_FFI_E_INVAL constant.
+  (def rt-e-inval () -> i64 -1)
+
+  ;; RT_FFI_E_POISONED constant.
+  (def rt-e-poisoned () -> i64 -10)
+
+  ;; RT_FFI_E_STALE constant.
+  (def rt-e-stale () -> i64 -7)
+
+  ;; RT_FFI_E_UNSUPPORTED constant.
+  (def rt-e-unsupported () -> i64 -9)
+
+  ;; RT_FFI_OK constant.
+  (def rt-ok () -> i64 0)
+
+  ;; Advances idx past ASCII whitespace (space, tab, LF, CR) in s.
+  (def skip-ws ((s str) (idx i64) (n i64)) -> i64
+    (if (fx>= idx n)
+      idx
+      (let ((b (byte s idx)))
+        (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
+          (skip-ws s (fx+ idx 1) n)
+          idx))))
+
+  ;; Strips a single leading '_' from a Mach-O symbol name if present.
+  (def strip-us ((nm str)) -> str
+    (if (and (fx> (len nm) 0) (fx= (byte nm 0) 95)) (sub nm 1 (len nm)) nm))
+
+  ;; Inserts every symbol in syms into a hash map for O(1) membership lookup.
+  (def syms->map ((syms (list str)) (m (map str bool))) -> (map str bool)
+    (if (null syms) m (syms->map (cdr syms) (put m (car syms) t))))
+
+  ;; Converts an unsigned 32-bit value into the signed i32 range accepted by ffi-write-i32.
+  (def to-i32 ((v int)) -> int (if (>= v 2147483648) (- v 4294967296) v))
+
+  ;; Byte size of a token list when packed as NUL-terminated strings.
+  (def toks-bytes ((ts (list str)) (acc i64)) -> i64
+    (if (null ts) acc (toks-bytes (cdr ts) (fx+ acc (fx+ (len (car ts)) 1)))))
+
+  ;; Returns UINT64_MAX (2^64 - 1).
+  (def umax () -> int (u64- 0 1)))

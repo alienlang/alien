@@ -12,6 +12,7 @@
 (import ml.bin_codec :as bc)
 (import ml.cuda_recsys_mmoe :as mm)
 (import ml_recsys_test_helpers :only (assert-true find-ptxas param-refs unwrap))
+(import ml_recsys_pure_helpers :only (max-abs-diff))
 
 (def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
   (let* ((kl (rt/rt-kernel-list sess))
@@ -45,12 +46,6 @@
     (let* ((h (fxmod (fx+ (fx* i 1103515245) seed) 2003))
            (v (f64* (f64- (f64/ (f64 h) 1001.5) 1.0) sc)))
       (fill-det-f32 (f32-vec-set dst i v) (fx+ i 1) n seed sc))))
-
-(def- max-abs-diff ((a f32-vec) (b f64-vec) (i i64) (n i64) (mx f64)) -> f64
-  (if (fx>= i n) mx
-    (let* ((d (f64- (f32-vec-ref a i) (f64-vec-ref b i)))
-           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
-      (max-abs-diff a b (fx+ i 1) n (if (f64> ad mx) ad mx)))))
 
 (def- vec-bits-eq ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
   (cond

@@ -21,10 +21,8 @@
 (import sh :as sh)
 (import str :as s)
 (import result :as r)
-
-;; Raise inside the suite's cleanup boundary with a precise failing invariant.
-(def- check ((good bool) (msg str)) -> bool
-  (if good t (error msg)))
+(import ml_recsys_perf_pure_helpers :only (check same-bytes?))
+(import ml_recsys_perf_str_pure_helpers :only (pattern))
 
 ;; Bridge the legacy runtime Result convention at the test boundary.
 (def- legacy ((value (pair sym any))) -> any
@@ -43,23 +41,6 @@
   (let* (((info (map str str)) (legacy (rt/rt-info sess)))
          (n (s/parse-int-strict (get-or info key ""))))
     (if (null n) (error (cat "missing counter " key)) n)))
-
-;; Build one 251-byte prime-period pattern block.
-(def- pattern-bytes ((i i64) (seed i64) (acc (list str))) -> (list str)
-  (if (fx= i 251) (reverse acc)
-    (pattern-bytes (fx+ i 1) seed (cons (bytes-byte (fxand (fx+ (fx* i 37) seed) 255)) acc))))
-
-;; Deterministic bytes that differ per seed and position.
-(def- pattern ((n i64) (seed i64)) -> str
-  (let ((block (bytes-concat (pattern-bytes 0 seed nil))))
-    (sub (s/repeat block (fx+ 1 (fx/ n 251))) 0 n)))
-
-;; Byte-by-byte comparison loop between u8-vec and str.
-(def- same-bytes? ((a u8-vec) (b str) (i i64) (n i64)) -> bool
-  (cond
-    ((fx= i n) t)
-    ((not (fx= (u8-vec-ref a i) (byte b i))) nil)
-    (t (same-bytes? a b (fx+ i 1) n))))
 
 ;; Compare a borrowed ArenaView against an expected raw byte string.
 (def- view-equal? ((v bulk/ArenaView) (raw str)) -> bool !fs-ro

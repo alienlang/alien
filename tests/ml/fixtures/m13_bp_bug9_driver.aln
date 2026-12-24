@@ -1,6 +1,9 @@
 ;;; tests/ml/fixtures/m13_bp_bug9_driver.aln -- Pure-Alien BP-Bug9 quantized AllToAllv (QComms INT8)
 ;;; FP-trap probes (retires tests/ml/fixtures/m13_bp_bug9_driver.c).
 
+(import ml_fixtures_effect_helpers :only (bytes-eq? f64->u32))
+(import ml_fixtures_pure_helpers :only (nan32? same32? selected?))
+
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-fflush "fflush" ((f c-ptr)) -> i32)
@@ -25,14 +28,6 @@
 (def- wr-u32! ((p int) (off i64) (u i64)) -> nil !ffi
   (ffi-write-i32 p off (if (fx>= u 2147483648) (fx- u 4294967296) u)))
 
-;; True iff a 32-bit IEEE binary32 bit pattern is NaN.
-(def- nan32? ((u i64)) -> bool (fx> (fxand u 2147483647) 2139095040))
-
-;; Rounds an f64 to binary32 via scratch memory and returns its unsigned 32-bit pattern.
-(def- f64->u32 ((scr int) (v f64)) -> i64 !ffi
-  (ffi-write-f32 scr 0 v)
-  (ffi-read-u32 scr 0))
-
 ;; Reads an unsigned 32-bit pattern as f64 via scratch memory.
 (def- u32->f64 ((scr int) (u i64)) -> f64 !ffi
   (wr-u32! scr 0 u)
@@ -43,10 +38,6 @@
   (print (cat "[FAIL] " cs ": " what " (" (str a) ", " (str b) ")"))
   (ffi-write-i32 fp 0 (fx+ (ffi-read-i32 fp 0) 1))
   nil)
-
-;; Bitwise f32 equality with every NaN equal to every NaN (pure integer, trap-safe).
-(def- same32? ((a i64) (b i64)) -> bool
-  (if (or (nan32? a) (nan32? b)) (and (nan32? a) (nan32? b)) (fx= a b)))
 
 ;; Independent dequantization oracle returning binary32 bits (trap-safe on NaN scales).
 (def- ref-deq-bits ((scr int) (q i64) (sb i64) (bb i64)) -> i64 !ffi
@@ -228,13 +219,6 @@
     (ffi-write-f32 want 4 mn)
     (ref-pack-codes! row want 0 d mn inv)))
 
-;; Checks that got[0..n) == want[0..n) byte for byte.
-(def- bytes-eq? ((a int) (b int) (i i64) (n i64)) -> bool !ffi
-  (cond
-    ((fx>= i n) t)
-    ((fx= (ffi-read-u8 a i) (ffi-read-u8 b i)) (bytes-eq? a b (fx+ i 1) n))
-    (t nil)))
-
 ;; Fills row[0..d) with ((i * 37) % 23) * 0.125 - 1.0.
 (def- fill-pack-row! ((row int) (i i64) (d i64)) -> nil !ffi
   (if (fx>= i d)
@@ -330,13 +314,6 @@
                 (print (cat "[FAIL] " name ": exit status " (str code)))
                 nil)
                (t (print (cat "[PASS] " name)) t)))))))))
-
-;; True iff name appears in args (or args is empty).
-(def- selected? ((name str) (args (list str))) -> bool
-  (cond
-    ((null args) nil)
-    ((equal name (car args)) t)
-    (t (selected? name (cdr args)))))
 
 ;; Runs all selected cases and returns failure count.
 (def- run-cases! ((cases (list (pair str i64))) (args (list str)) (all? bool) (bad i64)) -> i64 (!io !ffi)

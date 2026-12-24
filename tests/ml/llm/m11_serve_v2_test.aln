@@ -37,14 +37,13 @@
 (import ml.serve_quant :as sq)
 (import ml.flash_hstu :as fh)
 (import ml.featprep :as fp)
+(import ml_llm_test_helpers :only (abs-f64))
+(import ml_llm_pure_helpers :only (assert-true count-sub del-rid f64-zero-list iota-list rev-app))
+(import ml_llm_tensor_pure_helpers :only (make-tables rand-tensor))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions & numeric helpers
 ;; ---------------------------------------------------------------------------
-
-;; Asserts cond-val is truthy, raising a descriptive error otherwise.
-(def- assert-true ((name str) (cond-val bool)) -> bool
-  (if cond-val t (error (cat "ASSERTION FAILED (expected true): " name))))
 
 ;; Asserts structural equality between expected and actual values.
 (def- assert-eq ((name str) (expected any) (actual any)) -> bool
@@ -64,10 +63,6 @@
   (if (and (pairp res) (eq (car res) 'err))
     (str (cdr res))
     (error (cat "ASSERTION FAILED in " name ": expected err, got " (format-sexp res)))))
-
-;; Returns |x| for f64.
-(def- abs-f64 ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Converts an exact integer or f64 JSON value to f64.
 (def- json-num-f64 ((v any)) -> f64
@@ -576,10 +571,6 @@
     (let ((d (abs-f64 (f64- (car a) (car b)))))
       (max-diff-loop (cdr a) (cdr b) (if (f64> d mx) d mx)))))
 
-;; Prepends elements of xs onto acc.
-(def- rev-prepend-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
-  (if (null xs) acc (rev-prepend-f64 (cdr xs) (cons (car xs) acc))))
-
 ;; Monotonic positive V1 request ID for the test transport link.
 (def- link-req-id () -> i64 !io
   (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
@@ -621,7 +612,7 @@
 (def- prepend-each ((outs (list (list f64))) (accs (list (list f64))) (acc (list (list f64)))) -> (list (list f64))
   (if (null outs)
     (reverse acc)
-    (prepend-each (cdr outs) (cdr accs) (cons (rev-prepend-f64 (car outs) (car accs)) acc))))
+    (prepend-each (cdr outs) (cdr accs) (cons (rev-app (car outs) (car accs)) acc))))
 
 ;; Reverses every list.
 (def- reverse-each ((xs (list (list f64))) (acc (list (list f64)))) -> (list (list f64))
@@ -638,7 +629,7 @@
            (gen (gen-eval-batch-loop done 0 cur-b nil nil))
            (r (eval-models-loop! link models (car gen) bs nil nil)))
       (eval-50k-loop! link (car r) (fx+ done cur-b) total bs (prepend-each (cdr r) accs nil)
-                      (rev-prepend-f64 (cdr gen) lb-acc)))))
+                      (rev-app (cdr gen) lb-acc)))))
 
 ;; Frees every model on the link.
 (def- free-models! ((link (sq/RtLink (!io !fs !fs-ro !net !try))) (models (list sq/ServeModel))) -> bool
@@ -1502,38 +1493,10 @@
 (def- list-to-vec ((xs (list any))) -> (vec any)
   (if (null xs) (vec) (apply vec xs)))
 
-;; Deterministic pseudo-random f32 values in [-scale, scale) from a 31-bit LCG.
-(def- lcg-f32-loop ((n i64) (state i64) (scale f64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0)
-    (reverse acc)
-    (let* ((s2 (fxmod (fx+ (fx* state 1103515245) 12345) 2147483648))
-           (u (f64/ (f64 s2) 2147483648.0)))
-      (lcg-f32-loop (fx- n 1) s2 scale (cons (f64* scale (f64- (f64* 2.0 u) 1.0)) acc)))))
-
-;; Builds a deterministic f32 tensor of the given shape.
-(def- rand-tensor ((shape (list i64)) (seed i64) (scale f64)) -> ten/Tensor
-  (ten/tensor-from-f32-list shape (lcg-f32-loop (fx* (car shape) (if (null (cdr shape)) 1 (car (cdr shape))))
-                                                (fx+ seed 7) scale nil)))
-
-;; Builds the embedding tables (name -> [rows, d]) of an embedding ranker from a seed.
-(def- make-tables-loop ((names (list str)) (sizes (list i64)) (d i64) (seed i64)
-                        (acc (map str ten/Tensor))) -> (map str ten/Tensor)
-  (if (null names)
-    acc
-    (make-tables-loop (cdr names) (cdr sizes) d (fx+ seed 13)
-                      (put acc (car names) (rand-tensor (list (car sizes) d) seed 0.5)))))
-
-;; Prefixes every key of src with pfx into acc.
-(def- prefix-keys-loop ((src (map str ten/Tensor)) (ks (list str)) (pfx str)
-                        (acc (map str ten/Tensor))) -> (map str ten/Tensor)
-  (if (null ks)
-    acc
-    (prefix-keys-loop src (cdr ks) pfx (put acc (cat pfx (car ks)) (get src (car ks))))))
-
 ;; Flattens (tables, dense params) into safetensors keys "sparse.<t>" / "dense.<k>".
 (def- flat-model-weights ((tables (map str ten/Tensor)) (dense (map str ten/Tensor))) -> (map str ten/Tensor)
-  (prefix-keys-loop dense (map-keys dense) "dense."
-                    (prefix-keys-loop tables (map-keys tables) "sparse." (map))))
+  (flatten-prefix-loop dense (map-keys dense) "dense."
+                    (flatten-prefix-loop tables (map-keys tables) "sparse." (map))))
 
 ;; Returns the f32 rows of a [rows, d] tensor as a vec for O(1) row access.
 (def- table-vec ((t ten/Tensor)) -> (vec any)
@@ -1545,10 +1508,6 @@
     (reverse out)
     (add-row-loop tv r d (fx+ j 1) (cdr acc) (cons (f64+ (car acc) (at tv (fx+ (fx* r d) j))) out))))
 
-;; Builds a list of n zeros.
-(def- zeros-f64 ((n i64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (zeros-f64 (fx- n 1) (cons 0.0 acc))))
-
 ;; Sum-pools one bag of rows from a flat table.
 (def- pool-bag ((tv (vec any)) (bag (list i64)) (d i64) (acc (list f64))) -> (list f64)
   (if (null bag) acc (pool-bag tv (cdr bag) d (add-row-loop tv (car bag) d 0 acc nil))))
@@ -1557,7 +1516,7 @@
 (def- emb-input-row ((tvs (list (vec any))) (bags (list (list i64))) (d i64) (acc (list f64))) -> (list f64)
   (if (null tvs)
     acc
-    (emb-input-row (cdr tvs) (cdr bags) d (append acc (pool-bag (car tvs) (car bags) d (zeros-f64 d nil))))))
+    (emb-input-row (cdr tvs) (cdr bags) d (append acc (pool-bag (car tvs) (car bags) d (f64-zero-list d nil))))))
 
 ;; Builds the flattened [B, in] reference input rows for items.
 (def- emb-input-rows ((tvs (list (vec any))) (items (list (pair (list f64) (list (list i64))))) (d i64)
@@ -1600,7 +1559,7 @@
          (scfg (rs/make-mmoeservecfg 4 8 names sizes 'sum 3 (list 16 8) 2 (list 8)))
          (mcfg (rm/make-mmoecfg 28 3 (list 16 8) 2 (list 8) 1))
          (params (rm/init-mmoe mcfg (cons 31 32)))
-         (tables (make-tables-loop names sizes 8 401 (map))))
+         (tables (make-tables names sizes 8 401 (map))))
     (assert-ok "save mmoe bundle"
                (mdata/save-infer-bundle bdir "MMOE" 1 (rs/mmoe-cfg-to-config-map scfg) (flat-model-weights tables params)))
     (list mcfg tables params)))
@@ -1628,7 +1587,7 @@
          (p0 (rm/init-dcnv2 dcfg (cons 41 42)))
          ;; Non-zero cross biases so the fused bias epilogue is exercised.
          (params (put (put p0 "cross.0.b" (rand-tensor (list 28) 77 0.1)) "cross.1.b" (rand-tensor (list 28) 78 0.1)))
-         (tables (make-tables-loop names sizes 8 501 (map))))
+         (tables (make-tables names sizes 8 501 (map))))
     (assert-ok "save dcn bundle"
                (mdata/save-infer-bundle bdir "DCNV2" 1 (rs/dcn-cfg-to-config-map scfg) (flat-model-weights tables params)))
     (list dcfg tables params)))
@@ -1660,7 +1619,7 @@
 
 ;; Collects table rows for ids as a flat list.
 (def- gather-rows ((tv (vec any)) (ids (list i64)) (d i64) (acc (list f64))) -> (list f64)
-  (if (null ids) acc (gather-rows tv (cdr ids) d (append acc (add-row-loop tv (car ids) d 0 (zeros-f64 d nil) nil)))))
+  (if (null ids) acc (gather-rows tv (cdr ids) d (append acc (add-row-loop tv (car ids) d 0 (f64-zero-list d nil) nil)))))
 
 ;; Takes the last d values of xs.
 (def- last-row ((xs (list any)) (d i64)) -> (list f64)
@@ -1681,7 +1640,7 @@
          (offs (ten/tensor-from-i64-list (list 2) (list 0 l)))
          (enc (ten/tensor-to-list (ten/ml-eval-pure (fh/hstu-flash-stack-fwd hcfg params "hstu" x0 offs nil 0))))
          (user (last-row enc 8))
-         (cv (add-row-loop tv cand 8 0 (zeros-f64 8 nil) nil))
+         (cv (add-row-loop tv cand 8 0 (f64-zero-list 8 nil) nil))
          (xin (ten/tensor-from-f32-list (list 1 18) (append user (append cv (car it)))))
          (out (rec/mlp-fwd params "head" 2 'relu nil xin)))
     (car (ten/tensor-to-list (ten/ml-eval-pure out)))))
@@ -2068,17 +2027,10 @@
                        (let ((p (strx/parse-int-strict (nth 0 parts)))) (if (null p) acc (cons p acc)))
                        acc)))))
 
-;; Removes x from xs.
-(def- remove-i64 ((xs (list i64)) (x i64) (acc (list i64))) -> (list i64)
-  (cond
-    ((null xs) (reverse acc))
-    ((fx= (car xs) x) (remove-i64 (cdr xs) x acc))
-    (t (remove-i64 (cdr xs) x (cons (car xs) acc)))))
-
 ;; Returns the single retrieval daemon PID of a one-worker server (the target-bin process that is not the
 ;; worker daemon), polling until it is visible.
 (def- retriever-pid! ((target str) (worker-dpid i64) (tries i64)) -> i64 (!exec !try)
-  (let ((others (remove-i64 (procs-of! target) worker-dpid nil)))
+  (let ((others (del-rid (procs-of! target) worker-dpid nil)))
     (cond
       ((fx= (len others) 1) (car others))
       ((fx<= tries 0) (error (cat "expected exactly one retrieval daemon, found " (format-sexp others))))
@@ -2097,11 +2049,6 @@
     (strx/trim (at (sh/exec-cmd (list "sh" "-c" (cat "ls -d /dev/shm/alien-ml-*-" p "-* /tmp/alien-ml-*-" p "-* "
                                                      "\"${TMPDIR:-/tmp}\"/alien-ml-*-" p "-* 2>/dev/null; true")) "")
                    1))))
-
-;; Counts non-overlapping occurrences of needle in hay.
-(def- count-occ ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-occ hay needle (fx+ i (len needle)) (fx+ acc 1)))))
 
 ;; Reads the worker-0 daemon PID from /v1/workers.
 (def- worker0-dpid! ((probe str) (port i64)) -> i64 (!fs-ro !exec !try)
@@ -2172,10 +2119,6 @@
 ;; Parses a recommend config with manifest ann_index p and CLI override cli (3 sparse tables, max-batch 32).
 (def- cfg-map-res ((p str) (cli str)) -> (pair sym any)
   (rs/parse-recommend-config-map (map "ann_index" p) cli 3 32))
-
-;; Builds [lo, hi) as a list.
-(def- iota-list ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
-  (if (fx>= lo hi) (reverse acc) (iota-list (fx+ lo 1) hi (cons lo acc))))
 
 ;; Builds strictly ascending scores 0.0, 1.0, ... (reverse of the ranked order).
 (def- scores-asc ((i i64) (n i64) (acc (list f64))) -> (list f64)
@@ -2301,9 +2244,9 @@
       (print "[SKIP] Gate 16 HIGH-2 kill -9 execve count: strace not found")
       (let ((txt (read-file trace)))
         (assert-eq "HIGH-2 crashed PID p0 SIGKILLed exactly once (by its own reap)" 1
-                   (count-occ txt (cat "\"-9\", \"" (str (nth 0 (at tr 1))) "\"") 0 0))
+                   (count-sub txt (cat "\"-9\", \"" (str (nth 0 (at tr 1))) "\"") 0 0))
         (assert-eq "HIGH-2 crashed PID p1 SIGKILLed exactly once (by its own reap)" 1
-                   (count-occ txt (cat "\"-9\", \"" (str (nth 1 (at tr 1))) "\"") 0 0))))
+                   (count-sub txt (cat "\"-9\", \"" (str (nth 1 (at tr 1))) "\"") 0 0))))
     (print "  [OK] Gate 16 HIGH-2: retrieval daemon crash -> 503 -> restart -> 200 (x2); each reaped PID SIGKILLed exactly once")
     t))
 

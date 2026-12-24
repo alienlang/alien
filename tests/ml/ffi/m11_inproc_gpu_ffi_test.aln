@@ -14,6 +14,8 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime_build :as rb)
+(import ml_ffi_effect_helpers :only (prepend-ld relay-lines))
+(import ml_ffi_pure_helpers :only (c-libs))
 
 ;; Reports a failed check and exits non-zero.
 (def- check! ((label str) (ok bool)) -> bool
@@ -23,10 +25,6 @@
 (def- relay ((pfx str) (txt str)) -> bool !io
   (relay-lines pfx (s/split-lines txt)))
 
-;; Tail helper for relay.
-(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
-  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
-
 ;; Strict compiler flags shared across all C builds (including -Wshadow).
 (def- c-flags () -> (list str)
   (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Wshadow"))
@@ -34,10 +32,6 @@
 ;; Vulkan C sources compiled alongside alien_ml_rt.
 (def- vk-srcs () -> (list str)
   (list "ext/ml/rt_vulkan_dispatch.c" "ext/ml/rt_vulkan_ops.c"))
-
-;; Standard link libraries for runtime and harness binaries.
-(def- c-libs () -> (list str)
-  (list "-pthread" "-ldl" "-lm"))
 
 ;; Probes whether cc can compile and run a trivial binary with flag.
 (def- san-works-p ((cc str) (flag str) (tmp str)) -> bool (!fs !fs-ro !exec !try)
@@ -102,11 +96,6 @@
 (def- run-step! ((label str) (argv (list str)) (env (list (pair str str))) (stdin-s str) (show-out bool))
   -> bool (!io !exec)
   (run-step-expect! label argv env stdin-s show-out nil))
-
-;; Builds an updated LD_LIBRARY_PATH prepending dir onto any existing value.
-(def- prepend-ld ((dir str)) -> str !exec
-  (let ((cur (sh/getenv "LD_LIBRARY_PATH")))
-    (if (and (stringp cur) (fx> (len cur) 0)) (cat dir ":" cur) dir)))
 
 ;; Minimal C pthread shim part 1: 8-thread TSan worker consuming Alien-prepared input/expected buffers (safe pthread_create cleanup).
 (def- m11-shim-tsan-src () -> str

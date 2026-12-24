@@ -22,24 +22,17 @@
 (import ml.num :as num)
 (import ml.math_pure :as mp)
 (import ml.runtime :as rt)
+(import ml_core_pure_helpers :only (abs-f64 check))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and pure reference
 ;; ---------------------------------------------------------------------------
-
-;; Raises a labeled error unless ok holds, so the first broken invariant names itself.
-(def- check ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "ASSERTION FAILED: " label))))
 
 ;; Returns the payload of an (ok . val) result, raising with the error payload otherwise.
 (def- expect-ok ((label str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok))
     (cdr r)
     (error (cat "ASSERTION FAILED (" label "): " (format-sexp r)))))
-
-;; Absolute value of an f64.
-(def- fabs ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Matches NaN with NaN, equal infinities and equal zeros, and finite values within tol * |want|.
 (def- close-p ((got f64) (want f64) (tol f64)) -> bool
@@ -48,7 +41,7 @@
     ((num/f64-inf-p want) (f64= got want))
     ((not (num/f64-finite-p got)) nil)
     ((f64= want 0.0) (f64= got 0.0))
-    (t (num/f64-le (fabs (f64- got want)) (f64* tol (fabs want))))))
+    (t (num/f64-le (abs-f64 (f64- got want)) (f64* tol (abs-f64 want))))))
 
 ;; Portable derivative of silu in f64: s * (1 + g * (1 - s)), with the limits 0 / 1 at -Inf / +Inf.
 (def- dsilu-ref ((g f64)) -> f64

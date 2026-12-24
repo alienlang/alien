@@ -26,10 +26,8 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_ffi_test_helpers :only (index-entries-go))
-
-;; Prints [FAIL] msg to stderr and returns 1 when ok is false, else 0.
-(def- check ((ok bool) (msg str)) -> i64 !io
-  (if ok 0 (progn (print-err (cat "[FAIL] " msg)) 1)))
+(import ml_ffi_effect_helpers :only (check check-params-order))
+(import ml_ffi_str_pure_helpers :only (contains-any trim-list))
 
 ;; Counts non-overlapping occurrences of needle inside hay starting at pos.
 (def- count-sub-go ((hay str) (needle str) (pos i64) (nl i64) (acc i64)) -> i64
@@ -48,13 +46,6 @@
       0
       (let ((nl (count-sub txt "\n")))
         (if (fx= (byte txt (fx- n 1)) 10) nl (fx+ nl 1))))))
-
-;; Returns true when any needle in xs occurs inside txt.
-(def- contains-any ((txt str) (xs (list str))) -> bool
-  (cond
-    ((null xs) nil)
-    ((s/contains txt (car xs)) t)
-    (t (contains-any txt (cdr xs)))))
 
 ;; String-literal-aware Lisp ; line-comment stripper in one O(N) byte pass (tracks quotes & backslash escapes).
 (def- strip-comments-go ((src str) (i i64) (n i64) (in-str bool) (esc bool) (in-cmt bool) (sb !strbuf)) -> str
@@ -194,16 +185,6 @@
 (def- index-entries ((ptx str)) -> (pair (list str) any)
   (index-entries-go ptx 0 (len ptx) nil (map)))
 
-;; Checks that every param declaration in specs appears in order inside hdr.
-(def- check-params-order ((name str) (hdr str) (specs (list str)) (pos i64)) -> i64 !io
-  (if (null specs)
-    0
-    (let* ((sp (car specs))
-           (hit (string-find hdr sp pos)))
-      (if (fx< hit 0)
-        (check nil (cat name " missing/out-of-order param: " sp))
-        (check-params-order name hdr (cdr specs) (fx+ hit (len sp)))))))
-
 ;; Checks that every required ISA/shared pattern appears in blk.
 (def- check-patterns ((name str) (blk str) (pats (list str)) (fails i64)) -> i64 !io
   (if (null pats)
@@ -243,10 +224,6 @@
                     (cat label " has forbidden .local or bra.uni"))))
     (fx+ f0 (fx+ f1 (fx+ f2 f3)))))
 
-;; Trims each element of xs into a new list in O(N).
-(def- trim-list-go ((xs (list str)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (trim-list-go (cdr xs) (cons (s/trim (car xs)) acc))))
-
 ;; Parses one trimmed PTX line into (op arg0 arg1 ...) or (line) when no operands exist.
 (def- parse-ptx-insn ((line str)) -> (list str)
   (let* ((tr (s/trim line))
@@ -256,7 +233,7 @@
       (list body)
       (let* ((op (sub body 0 sp))
              (rest (s/trim (sub body (fx+ sp 1) (len body)))))
-        (cons op (trim-list-go (s/split-str rest ",") nil))))))
+        (cons op (trim-list (s/split-str rest ",") nil))))))
 
 ;; Converts non-empty PTX lines into parsed instruction token lists in ONE O(N) pass.
 (def- parse-ptx-insns-go ((ls (list str)) (acc (list (list str)))) -> (list (list str))

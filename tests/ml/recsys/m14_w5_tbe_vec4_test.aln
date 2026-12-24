@@ -16,7 +16,8 @@
 (import ml.runtime :as rt)
 (import ml.cuda_graph :as cg)
 (import ml.num :as num)
-(import ml_recsys_test_helpers :only (fabs))
+(import ml_recsys_test_helpers :only (fabs lcg))
+(import ml_recsys_pure_helpers :only (insert-i64))
 
 ;; Unwraps an (ok . v) runtime response or fails with context.
 (def- must ((ctx str) (r (pair sym any))) -> any
@@ -33,10 +34,6 @@
     (progn
       (must "rt-free" (rt/rt-free sess (car hs)))
       (free-all! sess (cdr hs)))))
-
-;; Advances a 31-bit deterministic LCG state.
-(def- lcg ((s i64)) -> i64
-  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
 
 ;; Produces a quiet NaN in f64.
 (def- make-nan () -> f64
@@ -103,16 +100,9 @@
 (def- f32v->f64v ((src f32-vec)) -> f64-vec
   (f32v->f64v-loop src (f64-vec-make (f32-vec-len src) 0.0) 0 (f32-vec-len src)))
 
-;; Inserts integer x into ascending sorted list xs.
-(def- insert-sorted-i64 ((x i64) (xs (list i64))) -> (list i64)
-  (cond
-    ((null xs) (list x))
-    ((fx<= x (car xs)) (cons x xs))
-    (t (cons (car xs) (insert-sorted-i64 x (cdr xs))))))
-
 ;; Sorts a small list of integers in ascending order.
 (def- sort-i64s-loop ((xs (list i64)) (acc (list i64))) -> (list i64)
-  (if (null xs) acc (sort-i64s-loop (cdr xs) (insert-sorted-i64 (car xs) acc))))
+  (if (null xs) acc (sort-i64s-loop (cdr xs) (insert-i64 (car xs) acc))))
 
 ;; Returns an ascending sorted copy of xs.
 (def- sort-i64s ((xs (list i64))) -> (list i64)

@@ -1,0 +1,28 @@
+;; ML recsys tests: shared typed pure helpers (deduplicated from sibling suites).
+(module ml_recsys_str_pure_helpers
+  (export
+    count-sub int-or parse-i64! sh-quote str-contains)
+
+  (import str :as s)
+
+  ;; Count occurrences of needle in hay.
+  (def count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+    (let ((idx (string-find hay needle pos)))
+      (if (or (fx< idx 0) (fx= (len needle) 0)) acc (count-sub hay needle (fx+ idx (len needle)) (fx+ acc 1)))))
+
+  ;; Strict decimal integer parse with fallback.
+  (def int-or ((x str) (dflt i64)) -> i64
+    (let ((v (s/parse-int-strict x))) (if (null v) dflt v)))
+
+  ;; Parses a strict integer string or raises.
+  (def parse-i64! ((v str)) -> i64
+    (let ((n (s/parse-int-strict (s/trim v))))
+      (if (null n) (error (cat "expected integer, got: " v)) n)))
+
+  ;; Single-quotes v for /bin/sh.
+  (def sh-quote ((v str)) -> str
+    (cat "'" (s/replace-all v "'" "'\"'\"'") "'"))
+
+  ;; True when needle appears in hay.
+  (def str-contains ((hay str) (needle str)) -> bool
+    (fx>= (s/index-of hay needle) 0)))

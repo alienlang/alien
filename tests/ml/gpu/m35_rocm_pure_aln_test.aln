@@ -16,14 +16,11 @@
 (import rocm_loans :as rloan)
 (import rocm_lt_cache :as rlt)
 (import rocm_kernels :as rk)
+(import ml_gpu_pure_helpers :only (has?))
 
 ;; Records 0 on pass or prints [FAIL] msg to stderr and returns 1.
 (def- check ((cond bool) (msg str)) -> i64 !io
   (if cond 0 (progn (print-err (cat "[FAIL] " msg)) 1)))
-
-;; Returns true iff needle occurs inside txt.
-(def- has? ((txt str) (needle str)) -> bool
-  (fx>= (string-find txt needle 0) 0))
 
 ;; Returns true iff txt ends with suf.
 (def- ends-with? ((txt str) (suf str)) -> bool

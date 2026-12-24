@@ -12,6 +12,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_ffi_test_helpers :only (count-zero-spill-lines))
+(import ml_ffi_pure_helpers :only (count-sub-go))
 
 ;; Asserts cond is true, signalling an error with msg on failure.
 (def- check! ((msg str) (ok bool)) -> bool
@@ -689,11 +690,6 @@
        "/usr/local/cuda/bin/ptxas")
       (t nil))))
 
-;; Counts non-overlapping occurrences of needle in s starting at pos.
-(def- count-substr ((s str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find s needle pos)))
-    (if (fx< i 0) acc (count-substr s needle (fx+ i (len needle)) (fx+ acc 1)))))
-
 ;; Returns true iff ptxas supports arch via a minimal probe PTX; fails closed on unexpected errors.
 (def- ptxas-has-arch? ((ptxas str) (td str) (arch str)) -> bool (!io !fs !exec !try)
   (let* ((pp (sh/path-join td "probe_arch.ptx"))
@@ -715,8 +711,8 @@
          (_w (sh/write-atomic pp ptx 384))
          (r (sh/exec-cmd (list ptxas (cat "-arch=" arch) "-O3" "--verbose" pp "-o" cp) ""))
          (out (cat (at r 1) "\n" (at r 2)))
-         (nf (count-substr out "Function properties for" 0 0))
-         (nt (count-substr out "bytes stack frame," 0 0))
+         (nf (count-sub-go out "Function properties for" 0 0))
+         (nt (count-sub-go out "bytes stack frame," 0 0))
          (n0 (count-zero-spill-lines out)))
     (check! (cat "ptxas " label " " arch " rc=0: " out) (fx= (at r 0) 0))
     (check! (cat "ptxas " label " " arch " 0 warnings: " out) (not (s/contains (string-downcase out) "warning")))

@@ -11,11 +11,10 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Resolves a repo-local tool under build/ or falls back to PATH.
-(def- find-tool ((name str)) -> str (!fs-ro !exec)
-  (let ((local (sh/path-join "build" name)))
-    (if (sh/exec-p local) local (or (sh/which name) name))))
+(import ml_ffi_test_helpers :only (find-tool))
+(import ml_ffi_effect_helpers :only (path-mtime))
+(import ml_ffi_pure_helpers :only (rd-cstr rd-u32-le strip-us))
+(import ml_ffi_str_pure_helpers :only (collect-elf-globals collect-elf-rt-syms collect-nm-syms))
 
 ;; Asserts cond is true, raising a diagnostic error otherwise.
 (def- chk! ((msg str) (ok bool)) -> bool
@@ -26,23 +25,6 @@
   (list "rcf_as_parse_mode" "rcf_as_hstu_smem" "rcf_as_hstu_shape_plan" "rcf_as_hstu_pick"
         "rcf_as_tbe_fwd_plan" "rcf_as_tbe_bwd_plan" "rcf_as_silu_plan" "rcf_as_topk_plan"
         "rcf_as_recsys_plan" "rcf_as_recsys_verb"))
-
-;; Reads little-endian u32 from byte string b at offset off.
-(def- rd-u32-le ((b str) (off i64)) -> i64
-  (fx+ (byte b off)
-       (fx+ (fx* (byte b (fx+ off 1)) 256)
-            (fx+ (fx* (byte b (fx+ off 2)) 65536)
-                 (fx* (byte b (fx+ off 3)) 16777216)))))
-
-;; Reads NUL-terminated ASCII string from byte string b starting at off (bounded by lim).
-(def- rd-cstr ((b str) (off i64) (lim i64) (cur i64)) -> str
-  (if (or (fx>= cur lim) (fx= (byte b cur) 0))
-    (sub b off cur)
-    (rd-cstr b off lim (fx+ cur 1))))
-
-;; Strips a single leading '_' from a Mach-O symbol name if present.
-(def- strip-us ((nm str)) -> str
-  (if (and (fx> (len nm) 0) (fx= (byte nm 0) 95)) (sub nm 1 (len nm)) nm))
 
 ;; Verifies every expected symbol name in xs is present in got.
 (def- chk-symset-loop ((tag str) (xs (list str)) (got (map str bool))) -> bool
@@ -143,17 +125,6 @@
       nil)
     out-o))
 
-;; Collects ELF64 GLOBAL symbol names (hidden or non-hidden) from readelf -sW output.
-(def- collect-elf-globals ((lines (list str)) (want-hidden bool) (acc (map str bool))) -> (map str bool)
-  (if (null lines) acc
-    (let* ((ln (s/trim (car lines)))
-           (parts (if (fx> (len ln) 0) (s/split-ws ln) nil))
-           (ok (and (fx>= (len parts) 8)
-                    (equal (at parts 4) "GLOBAL")
-                    (not (equal (at parts 6) "UND"))
-                    (if want-hidden (equal (at parts 5) "HIDDEN") (not (equal (at parts 5) "HIDDEN"))))))
-      (collect-elf-globals (cdr lines) want-hidden (if ok (put acc (at parts 7) t) acc)))))
-
 ;; Verifies one ELF64 object has 0 UND, 0 non-HIDDEN globals, and exact expected GLOBAL HIDDEN symset.
 (def- audit-elf-obj-census! ((obj str) (want (list str))) -> bool (!fs-ro !exec)
   (let* ((nm (sh/which "nm"))
@@ -171,21 +142,6 @@
       (chk! (cat "non-HIDDEN globals in " obj ": " (str (len (map-keys non-hid)))) (fx= (len (map-keys non-hid)) 0))
       (chk! (cat "dead w3_* prelude symbols in " obj) (not (s/contains (at rs 1) " w3_")))
       (assert-exact-symset! (cat "ELF64 " obj) want hid))))
-
-;; Collects defined symbol names from POSIX nm output (normalizing Mach-O leading '_').
-(def- collect-nm-syms ((lines (list str)) (acc (map str bool))) -> (map str bool)
-  (if (null lines) acc
-    (let* ((ln (s/trim (car lines)))
-           (parts (if (fx> (len ln) 0) (s/split-ws ln) nil)))
-      (if (and (pairp parts) (pairp (cdr parts)))
-        (let ((nm (strip-us (car parts))) (ty (car (cdr parts))))
-          (collect-nm-syms (cdr lines) (if (not (equal ty "U")) (put acc nm t) acc)))
-        (collect-nm-syms (cdr lines) acc)))))
-
-;; Returns mtime (integer seconds) of path via sys-stat (size mtime mode is-dir), or 0 if absent.
-(def- path-mtime ((p str)) -> i64 (!fs-ro)
-  (let ((st (sys-stat p)))
-    (if (and (pairp st) (pairp (cdr st))) (nth 1 st) 0)))
 
 ;; Returns true if artifact bin is missing or older than any of the 6 Wave 9C source files.
 (def- artifact-stale-p ((bin str)) -> bool (!fs-ro)
@@ -226,28 +182,6 @@
       (chk! (cat bin " missing local W9C symbol: " k) (get-or local-m k nil))
       (chk! (cat bin " leaks W9C dynsym: " k) (not (get-or dyn-m k nil)))
       (assert-present-no-leak! bin (cdr syms) local-m dyn-m))))
-
-;; Parses readelf -sW into (symtab-matching-map . dynsym-map); want-local=t checks LOCAL (.so), nil checks GLOBAL HIDDEN (daemon).
-(def- collect-elf-rt-syms ((lines (list str)) (sec i64) (want-local bool) (loc-m (map str bool)) (dyn-m (map str bool)))
-    -> (pair (map str bool) (map str bool))
-  (if (null lines) (cons loc-m dyn-m)
-    (let ((ln (s/trim (car lines))))
-      (cond
-        ((s/contains ln "Symbol table '.dynsym'")
-         (collect-elf-rt-syms (cdr lines) 1 want-local loc-m dyn-m))
-        ((s/contains ln "Symbol table '.symtab'")
-         (collect-elf-rt-syms (cdr lines) 2 want-local loc-m dyn-m))
-        (t
-         (let* ((parts (if (fx> (len ln) 0) (s/split-ws ln) nil))
-                (defd (and (fx>= (len parts) 8) (not (equal (at parts 6) "UND"))))
-                (raw-nm (if defd (at parts 7) ""))
-                (nm (if (and defd (s/contains raw-nm "@")) (car (s/split-str raw-nm "@")) raw-nm))
-                (new-dyn (if (and defd (fx= sec 1)) (put dyn-m nm t) dyn-m))
-                (bind-ok (and defd (fx= sec 2)
-                              (if want-local (equal (at parts 4) "LOCAL")
-                                (and (equal (at parts 4) "GLOBAL") (equal (at parts 5) "HIDDEN")))))
-                (new-loc (if bind-ok (put loc-m nm t) loc-m)))
-           (collect-elf-rt-syms (cdr lines) sec want-local new-loc new-dyn)))))))
 
 ;; Audits one built runtime artifact (daemon or shared lib): [SKIP] if unbuilt or tools missing; fail-closed on stale/sidecar/binding/leaked.
 (def- audit-rt-artifact! ((bin str) (is-so bool) (is-mac bool) (all-syms (list str))) -> bool (!io !fs-ro !exec)

@@ -18,6 +18,7 @@
 (import ml.sampling :as samp)
 (import ml.spec_decode :as spec)
 (import ml.qwen3_tts_serve :as tts)
+(import ml_recsys_test_helpers :only (relay-lines))
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool
@@ -147,10 +148,6 @@
       (probe-jobs tmp (cdr mods)
                   (cons (probe-job (cat "import ml." (car mods) " --no-shake") p (list "--no-shake"))
                         acc)))))
-
-;; Prints each line of lines with the prefix.
-(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
-  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
 
 ;; Checks every probe result, relaying the stderr of failures; returns the number of failed probes.
 (def- check-probes ((results (list any)) (bad i64)) -> i64 !io

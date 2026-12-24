@@ -37,14 +37,12 @@
 (import ml.runtime :as rt)
 (import ml.ptx_interp :as pi)
 (import ml.simt_sim :as sim)
+(import ml_core_effect_helpers :only (build-mock-so!))
+(import ml_core_pure_helpers :only (check launcher-src))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers
 ;; ---------------------------------------------------------------------------
-
-;; Raises a labeled error unless ok holds, so the first broken invariant names itself.
-(def- check ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "ASSERTION FAILED: " label))))
 
 ;; Unwraps an (ok . v) pair, raising with the error payload otherwise.
 (def- expect-ok ((label str) (r (pair sym any))) -> any
@@ -58,44 +56,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Daemon + mock CUDA harness
 ;; ---------------------------------------------------------------------------
-
-;; Compiles one ext/ml mock driver library with -Wall -Wextra -Werror.
-(def- build-mock-so! ((so str) (src str)) -> str (!fs-ro !exec)
-  (let* ((dir (sh/dirname so))
-         (leaf (cond
-                 ((equal src "ext/ml/mock_libcublas.c") "mock_libcublas_fs")
-                 ((equal src "ext/ml/mock_libcuda.c") "mock_libcuda_fs")
-                 (t "")))
-         (extra (if (fx> (len leaf) 0)
-                  (let ((rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                               "--out-dir" dir "--leaf" leaf) "")))
-                    (check (cat "build " leaf ".o: " (at rf 2)) (fx= 0 (at rf 0)))
-                    (list (sh/path-join dir (cat leaf ".o"))))
-                  nil))
-         (r (sh/exec-cmd (append (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml" "-o" so src) extra) "")))
-    (check (cat "build " so ": " (at r 2)) (fx= 0 (at r 0)))
-    so))
-
-;; C source of a launcher that points the daemon at the mock CUDA/cuBLAS drivers, makes UBSan and
-;; ASan abort on the first report, sends stderr to log-path, and execs rt-bin.
-(def- launcher-src ((rt-bin str) (cuda-so str) (cublas-so str) (log-path str)) -> str
-  (cat "#define _POSIX_C_SOURCE 200809L\n"
-       "#include <fcntl.h>\n"
-       "#include <stdlib.h>\n"
-       "#include <unistd.h>\n"
-       "int main(int argc, char **argv) {\n"
-       "    (void)argc;\n"
-       "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
-       "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" cuda-so "\", 1);\n"
-       "    setenv(\"ALIEN_ML_CUBLAS_LIB\", \"" cublas-so "\", 1);\n"
-       "    setenv(\"UBSAN_OPTIONS\", \"halt_on_error=1:print_stacktrace=1\", 1);\n"
-       "    setenv(\"ASAN_OPTIONS\", \"abort_on_error=1:detect_leaks=1\", 1);\n"
-       "    int fd = open(\"" log-path "\", O_WRONLY | O_CREAT | O_TRUNC, 0600);\n"
-       "    if (fd >= 0) dup2(fd, 2);\n"
-       "    argv[0] = \"" rt-bin "\";\n"
-       "    execv(\"" rt-bin "\", argv);\n"
-       "    return 127;\n"
-       "}\n"))
 
 ;; Builds the launcher binary for rt-bin under tmpdir.
 (def- build-launcher! ((tmpdir str) (rt-bin str) (cuda-so str) (cublas-so str) (log-path str)) -> str

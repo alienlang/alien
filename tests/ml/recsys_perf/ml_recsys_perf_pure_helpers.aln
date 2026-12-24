@@ -1,0 +1,636 @@
+;; ML recsys_perf tests: shared typed pure helpers (deduplicated from sibling suites).
+(module ml_recsys_perf_pure_helpers
+  (export
+    abs64 all-eq b01 backend candidate-rows check cli-get cli-has const-f64-list copy-f32-loop cpu-prefix!
+    det-val dot-f64 dot64 dt-tol dummy-refs exact-f32-eq f2 f32->f64-loop f32-to-list f32v->list f32v-to-list
+    f64-abs f64-exp f64-list-eq-p f64-ln-s12 f64-pow f64-row-sq f64-row-sum f64-sig f64<= fabs fill-const!
+    fill-i64-vec fill-off fill-ramp! fill-rnd! fill-ro fill-w fmax hdata hstu-offsets i32-eq i64v-to-list
+    idx-or-end ins-sorted ints-to-strs iv iv32 lcg list->f64v-acc list->i32v list->i64v lw-f32 make-f64-list
+    make-ones make-quant-src make-t-names max-abs-diff max-rel-loop max-rel-n max64 nan-p nans narrow none-left
+    num-of numel offs-of p-refs pair-u64-and pair-u64-or pair-u64-shl parse-kv-i64 parse-ptxas-regs
+    pattern-bytes pow2-f64 ramp ref-best-e ref-dcn ref-dot ref-e4m3-decode ref-ln-db-row! ref-ln-dg-row!
+    ref-ln-dx-row! ref-rms-dg-row! rel-of rel-sums rep same-bytes? sum-f sum-i64 to-f64s tol-bmm u16-at
+    u16-nan-p u16-ord u64-add u64-eq u64-lt u64-mk u64-mul32 u64-of vsq vsum want widen wval)
+
+  ;; |x|.
+  (def abs64 ((x f64)) -> f64
+    (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; True when every 16-bit element in [i, n) of b equals pattern u.
+  (def all-eq ((b str) (i i64) (n i64) (u i64)) -> bool
+    (cond ((fx>= i n) t)
+          ((fx= (u16-at b i) u) (all-eq b (fx+ i 1) n u))
+          (t nil)))
+
+  ;; 1 when b holds, else 0.
+  (def b01 ((b bool)) -> i64
+    (if b 1 0))
+
+  ;; Select CPU by default and never probe an unrequested GPU.
+  (def backend ((args (list str))) -> str
+    (cond ((null args) "cpu") ((equal (car args) "--backend") (if (null (cdr args)) (error "missing backend") (car (cdr args))))
+          (t (backend (cdr args)))))
+
+  ;; Mix low and high candidates so omitting TOPK changes the result.
+  (def candidate-rows ((n i64) (acc (list f64))) -> (list f64)
+    (if (fx= n 0) acc (candidate-rows (fx- n 1) (cons 1.0 acc))))
+
+  ;; Raise inside the suite's cleanup boundary with a precise failing invariant.
+  (def check ((good bool) (msg str)) -> bool
+    (if good t (error msg)))
+
+  ;; Parses --flag value from argv list, returning default if absent.
+  (def cli-get ((args (list str)) (flag str) (defv str)) -> str
+    (cond
+      ((or (null args) (null (cdr args))) defv)
+      ((equal (car args) flag) (car (cdr args)))
+      (t (cli-get (cdr args) flag defv))))
+
+  ;; True when flag appears in argv.
+  (def cli-has ((argv (list str)) (flag str)) -> bool
+    (cond ((null argv) nil) ((equal (car argv) flag) t) (t (cli-has (cdr argv) flag))))
+
+  ;; Builds a constant list of n copies of v.
+  (def const-f64-list ((n i64) (v f64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0) acc (const-f64-list (fx- n 1) v (cons v acc))))
+
+  ;; Tail helper for vec-with-canary.
+  (def copy-f32-loop ((src f32-vec) (dst !f32-vec) (i i64) (n i64)) -> !f32-vec
+    (if (fx>= i n) dst
+      (let (((d1 !f32-vec) (put dst i (at src i))))
+        (copy-f32-loop src d1 (fx+ i 1) n))))
+
+  ;; Exclusive prefix sum over counts[0..ee) into offs[0..ee].
+  (def cpu-prefix! ((cnt i32-vec) (ee i64) (e i64) (acc i64) (offs i32-vec)) -> i32-vec
+    (if (fx>= e ee) (put offs ee acc)
+      (cpu-prefix! cnt ee (fx+ e 1) (fx+ acc (at cnt e)) (put offs e acc))))
+
+  ;; Deterministic pseudo-random f64 value in [-scale, scale].
+  (def det-val ((i i64) (seed i64) (scale f64)) -> f64
+    (let* ((x (fxmod (fx+ (fx* (fx+ i 1) 1103515245) (fx* seed 12345)) 65536))
+           (u (f64- (f64/ (f64 x) 32768.0) 1.0)))
+      (f64* u scale)))
+
+  ;; FP64 dot product of a[ao..ao+k) and b[bo..bo+k).
+  (def dot-f64 ((a f32-vec) (oa i64) (b f32-vec) (ob i64) (i i64) (k i64) (acc f64)) -> f64
+    (if (fx>= i k) acc
+      (dot-f64 a oa b ob (fx+ i 1) k (f64+ acc (f64* (at a (fx+ oa i)) (at b (fx+ ob i)))))))
+
+  ;; Strided dot product.
+  (def dot64 ((a f64-vec) (b f64-vec) (ia i64) (sa i64) (ib i64) (sb i64) (k i64) (acc f64)) -> f64
+    (if (fx<= k 0) acc (dot64 a b (fx+ ia sa) sa (fx+ ib sb) sb (fx- k 1) (f64+ acc (f64* (at a ia) (at b ib))))))
+
+  ;; Relative L2 tolerance by storage dtype.
+  (def dt-tol ((dt sym)) -> f64
+    (cond ((eq dt 'f32) 2e-4) ((eq dt 'f16) 2e-2) (t 6e-2)))
+
+  ;; Populates dummy "h:1" refs for every key.
+  (def dummy-refs ((ks (list str)) (acc (map str str))) -> (map str str)
+    (if (null ks) acc (dummy-refs (cdr ks) (put acc (car ks) "h:1"))))
+
+  ;; True iff two f32-vecs are bit-for-bit equal over [0, n).
+  (def exact-f32-eq ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (f64= (at a i) (at b i))) nil)
+      (t (exact-f32-eq a b (fx+ i 1) n))))
+
+  ;; Non-negative f64 formatted to 2 decimal places.
+  (def f2 ((x f64)) -> str
+    (let* ((sc (f64->int (f64+ (f64* (if (f64< x 0.0) 0.0 x) 100.0) 0.5))) (fr (fxmod sc 100)))
+      (cat (str (fx/ sc 100)) "." (if (fx< fr 10) "0" "") (str fr))))
+
+  ;; Converts an f32-vec to an f64-vec.
+  (def f32->f64-loop ((src f32-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n)
+      dst
+      (let (((d1 !f64-vec) (put dst i (at src i))))
+        (f32->f64-loop src d1 (fx+ i 1) n))))
+
+  ;; f32-vec elements [i, len) as a list (prepended to acc in reverse, then reversed).
+  (def f32-to-list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i (len v)) (reverse acc) (f32-to-list v (fx+ i 1) (cons (at v i) acc))))
+
+  ;; Converts an f32-vec into a list of f64.
+  (def f32v->list ((v f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n) (reverse acc) (f32v->list v (fx+ i 1) n (cons (f32-vec-ref v i) acc))))
+
+  ;; Converts an f32-vec to a list of f64 values.
+  (def f32v-to-list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0) acc (f32v-to-list v (fx- i 1) (cons (f32-vec-ref v i) acc))))
+
+  ;; Absolute value.
+  (def f64-abs ((x f64)) -> f64
+    (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Scalar f64 exp via range reduction.
+  (def f64-exp ((x f64)) -> f64
+    (cond ((f64> x 88.0) 1.6516362549940018e38)
+          ((f64< x -88.0) 0.0)
+          (t (let* ((ln2 0.6931471805599453)
+                    (k (int (f64+ (f64/ x ln2) (if (f64< x 0.0) -0.5 0.5))))
+                    (r (f64- x (f64* (f64 k) ln2)))
+                    (p (f64+ 1.0 (f64* r (f64+ 1.0 (f64* r (f64+ 0.5
+                         (f64* r (f64+ 0.16666666666666666
+                           (f64* r (f64+ 0.041666666666666664
+                             (f64* r (f64+ 0.008333333333333333
+                               (f64* r 0.001388888888888889))))))))))))))
+               (scale-pow2 p k)))))
+
+  ;; True when two f64 lists are bit-for-bit equal.
+  (def f64-list-eq-p ((a (list f64)) (b (list f64))) -> bool
+    (cond
+      ((and (null a) (null b)) t)
+      ((or (null a) (null b)) nil)
+      (t (and (f64= (car a) (car b)) (f64-list-eq-p (cdr a) (cdr b))))))
+
+  ;; Computes (s1 . s2) = (sum dy*g, sum dy*g*xhat) for one LN row in f64.
+  (def f64-ln-s12 ((dy f64-vec) (x f32-vec) (g f32-vec) (base i64) (mu f64) (invs f64)
+                    (c i64) (cols i64) (s1 f64) (s2 f64)) -> (pair f64 f64)
+    (if (fx>= c cols)
+      (cons s1 s2)
+      (let* ((gv (f64* (at dy (fx+ base c)) (at g c)))
+             (xh (f64* (f64- (at x (fx+ base c)) mu) invs)))
+        (f64-ln-s12 dy x g base mu invs (fx+ c 1) cols (f64+ s1 gv) (f64+ s2 (f64* gv xh))))))
+
+  ;; x^n by repeated multiplication.
+  (def f64-pow ((x f64) (n i64)) -> f64
+    (if (fx<= n 0) 1.0 (f64* x (f64-pow x (fx- n 1)))))
+
+  ;; Computes sum of (x[base+c] - mu)^2 in f64.
+  (def f64-row-sq ((x f32-vec) (base i64) (mu f64) (c i64) (cols i64) (acc f64)) -> f64
+    (if (fx>= c cols)
+      acc
+      (let ((d (f64- (at x (fx+ base c)) mu)))
+        (f64-row-sq x base mu (fx+ c 1) cols (f64+ acc (f64* d d))))))
+
+  ;; Computes row sum of x[base..base+cols) in f64.
+  (def f64-row-sum ((x f32-vec) (base i64) (c i64) (cols i64) (acc f64)) -> f64
+    (if (fx>= c cols) acc (f64-row-sum x base (fx+ c 1) cols (f64+ acc (at x (fx+ base c))))))
+
+  ;; Scalar sigmoid(x) in f64.
+  (def f64-sig ((x f64)) -> f64
+    (f64/ 1.0 (f64+ 1.0 (f64-exp (f64- 0.0 x)))))
+
+  ;; True when a is non-NaN and a <= b in f64.
+  (def f64<= ((a f64) (b f64)) -> bool (and (f64= a a) (not (f64> a b))))
+
+  ;; Absolute value.
+  (def fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Tail loop of set-const-row!.
+  (def fill-const! ((v !f32-vec) (i i64) (end i64) (val f64)) -> !f32-vec
+    (if (fx>= i end) v
+      (let (((v1 !f32-vec) (put v i val))) (fill-const! v1 (fx+ i 1) end val))))
+
+  ;; Tail helper filling an i64-vec from a list.
+  (def fill-i64-vec ((xs (list i64)) (v !i64-vec) (i i64)) -> !i64-vec
+    (if (null xs) v (let (((v1 !i64-vec) (put v i (car xs)))) (fill-i64-vec (cdr xs) v1 (fx+ i 1)))))
+
+  ;; Fill fixed-pooling offsets 0, L, 2L, ...
+  (def fill-off ((v !i64-vec) (j i64) (n i64) (l i64)) -> i64-vec
+    (if (fx= j n) v (fill-off (i64-vec-set v j (fx* j l)) (fx+ j 1) n l)))
+
+  ;; Fills an affine !f32-vec with deterministic values in [-1, 1], with row 0 constant (scale==0).
+  (def- fill-quant-src! ((v !f32-vec) (i i64) (tot i64) (k i64) (s i64)) -> !f32-vec
+    (if (fx>= i tot) v
+      (let* ((s1 (fx+ (fx* s 1103515245) 12345))
+             (u (f64/ (f64 (fxand (fxshr s1 16) 32767)) 16384.0))
+             (val (if (fx< i k) 0.42 (f64- u 1.0)))
+             ((v1 !f32-vec) (put v i val)))
+        (fill-quant-src! v1 (fx+ i 1) tot k s1))))
+
+  ;; Fills v[i..n) with i * step.
+  (def fill-ramp! ((v !i64-vec) (i i64) (n i64) (step i64)) -> !i64-vec
+    (if (fx>= i n) v
+      (let (((v1 !i64-vec) (put v i (fx* i step))))
+        (fill-ramp! v1 (fx+ i 1) n step))))
+
+  ;; Fills an f32-vec with deterministic pseudo-random values in [-sc, sc].
+  (def fill-rnd! ((v f32-vec) (i i64) (n i64) (s i64) (sc f64)) -> f32-vec
+    (if (fx>= i n) v
+      (let* ((s1 (fx+ (fx* s 1103515245) 12345))
+             (u (f64/ (f64 (fxand (fxshr s1 16) 32767)) 16384.0)))
+        (fill-rnd! (put v i (f64* (f64- u 1.0) sc)) (fx+ i 1) n s1 sc))))
+
+  ;; Fill table row offsets 0, rows, 2*rows, ...
+  (def fill-ro ((v !i64-vec) (j i64) (n i64) (rows i64)) -> i64-vec
+    (if (fx= j n) v (fill-ro (i64-vec-set v j (fx* j rows)) (fx+ j 1) n rows)))
+
+  ;; Fill [T*rows, D] weight matrix.
+  (def fill-w ((v !f32-vec) (q i64) (n i64) (d i64)) -> f32-vec
+    (if (fx= q n) v (fill-w (f32-vec-set v q (f64 (wval (fx/ q d) (fxmod q d)))) (fx+ q 1) n d)))
+
+  ;; Larger of two f64, failing closed to 1.0e30 if either operand is NaN or +/-Inf.
+  (def fmax ((a f64) (b f64)) -> f64
+    (cond
+      ((or (not (f64= a a)) (not (f64= b b))
+           (not (f64< (fabs a) 1.0e300)) (not (f64< (fabs b) 1.0e300)))
+       1.0e30)
+      ((f64< a b) b)
+      (t a)))
+
+  ;; Deterministic test vector with exact dyadic values representable in bf16/f16/f32.
+  (def hdata ((seed i64) (n i64)) -> f32-vec
+    (hdata-fill! (f32-vec-make n 0.0) 0 n seed))
+
+  ;; Tail loop filling hdata.
+  (def- hdata-fill! ((v !f32-vec) (i i64) (n i64) (x i64)) -> !f32-vec
+    (if (fx>= i n) v
+      (let (((v1 !f32-vec) (put v i (f64* 0.125 (f64 (fx- (fxmod (fxshr x 7) 17) 8))))))
+        (hdata-fill! v1 (fx+ i 1) n (lcg x)))))
+
+  ;; Builds the benchmark's repeating 8-to-16-token jagged layout, with the final offset at the head.
+  (def hstu-offsets ((n i64) (pos i64) (acc (list i64))) -> (list i64)
+    (let ((out (cons pos acc)))
+      (if (fx= n 0) out (hstu-offsets (fx- n 1) (fx+ pos (fx+ 8 (fxmod n 9))) out))))
+
+  ;; True when two i32-vecs are equal over [0, n).
+  (def i32-eq ((a i32-vec) (b i32-vec) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t)
+          ((not (fx= (at a i) (at b i))) nil)
+          (t (i32-eq a b (fx+ i 1) n))))
+
+  ;; Converts an i64-vec to a list of i64 values.
+  (def i64v-to-list ((v i64-vec) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx< i 0) acc (i64v-to-list v (fx- i 1) (cons (i64-vec-ref v i) acc))))
+
+  ;; Returns first index of needle in hay, or (len hay) when absent.
+  (def idx-or-end ((s str) (needle str)) -> i64
+    (let ((i (string-find s needle 0))) (if (fx< i 0) (len s) i)))
+
+  ;; Inserts x into an ascending list.
+  (def ins-sorted ((x i64) (xs (list i64))) -> (list i64)
+    (if (or (null xs) (fx<= x (car xs))) (cons x xs) (cons (car xs) (ins-sorted x (cdr xs)))))
+
+  ;; Converts a list of integers to strings.
+  (def ints-to-strs ((xs (list i64)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (ints-to-strs (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; i64-vec from a list.
+  (def iv ((xs (list i64))) -> i64-vec
+    (let (((v !i64-vec) (i64-vec-make (length xs) 0)))
+      (iv-fill! v 0 xs)))
+
+  ;; Tail loop of iv.
+  (def- iv-fill! ((v !i64-vec) (i i64) (xs (list i64))) -> !i64-vec
+    (if (null xs) v (let (((v1 !i64-vec) (put v i (car xs)))) (iv-fill! v1 (fx+ i 1) (cdr xs)))))
+
+  ;; i32-vec from a list.
+  (def iv32 ((xs (list i64))) -> i32-vec
+    (let (((v !i32-vec) (i32-vec-make (length xs) 0)))
+      (iv32-fill! v 0 xs)))
+
+  ;; Tail loop of iv32.
+  (def- iv32-fill! ((v !i32-vec) (i i64) (xs (list i64))) -> !i32-vec
+    (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (iv32-fill! v1 (fx+ i 1) (cdr xs)))))
+
+  ;; Deterministic LCG step.
+  (def lcg ((x i64)) -> i64 (fxmod (fx+ (fx* x 1103515245) 12345) 2147483648))
+
+  ;; Tail-recursive accumulator for list->f64v.
+  (def list->f64v-acc ((xs (list f64)) (i i64) (v f64-vec)) -> f64-vec
+    (if (null xs) v (list->f64v-acc (cdr xs) (fx+ i 1) (put v i (car xs)))))
+
+  ;; Builds an i32-vec from a list of i64 values.
+  (def list->i32v ((xs (list i64))) -> i32-vec
+    (list->i32v-acc xs 0 (i32-vec-make (length xs) 0)))
+
+  ;; Tail-recursive accumulator for list->i32v.
+  (def- list->i32v-acc ((xs (list i64)) (i i64) (v i32-vec)) -> i32-vec
+    (if (null xs) v (list->i32v-acc (cdr xs) (fx+ i 1) (put v i (car xs)))))
+
+  ;; Builds an i64-vec from a list of i64 values.
+  (def list->i64v ((xs (list i64))) -> i64-vec
+    (list->i64v-acc xs 0 (i64-vec-make (length xs) 0)))
+
+  ;; Tail-recursive accumulator for list->i64v.
+  (def- list->i64v-acc ((xs (list i64)) (i i64) (v i64-vec)) -> i64-vec
+    (if (null xs) v (list->i64v-acc (cdr xs) (fx+ i 1) (put v i (car xs)))))
+
+  ;; Simulates f32 rounding/overflow for SiLU evaluator.
+  (def lw-f32 ((x f64)) -> f64
+    (cond ((not (f64= x x)) x)
+          ((f64> x 3.4028234663852886e38) (f64/ 1.0 0.0))
+          ((f64< x -3.4028234663852886e38) (f64/ -1.0 0.0))
+          (t x)))
+
+  ;; Builds a deterministic list of n f64 values.
+  (def make-f64-list ((n i64) (seed i64) (scale f64)) -> (list f64)
+    (make-f64-loop 0 n seed scale nil))
+
+  ;; Tail loop for make-f64-list.
+  (def- make-f64-loop ((i i64) (n i64) (seed i64) (scale f64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n) (reverse acc)
+      (make-f64-loop (fx+ i 1) n seed scale (cons (det-val i seed scale) acc))))
+
+  ;; Generates a list of n ones.
+  (def make-ones ((n i64)) -> (list i64)
+    (if (fx<= n 0) nil (cons 1 (make-ones (fx- n 1)))))
+
+  ;; Helper returning a freshly filled f32-vec of length tot.
+  (def make-quant-src ((tot i64) (k i64) (seed i64)) -> f32-vec
+    (let (((v0 !f32-vec) (f32-vec-make tot 0.0)))
+      (fill-quant-src! v0 0 tot k seed)))
+
+  ;; Generates table names "t0".."t<n-1>".
+  (def make-t-names ((i i64) (n i64)) -> (list str)
+    (if (fx>= i n) nil (cons (cat "t" (str i)) (make-t-names (fx+ i 1) n))))
+
+  ;; Computes maximum absolute difference between two f32-vecs over [i, n).
+  (def max-abs-diff ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
+    (if (fx>= i n) mx
+      (let* ((df (f64- (at a i) (at b i)))
+             (ad (if (f64< df 0.0) (f64- 0.0 df) df)))
+        (max-abs-diff a b (fx+ i 1) n (if (f64> ad mx) ad mx)))))
+
+  ;; Tail loop of max-rel.
+  (def max-rel-loop ((a f32-vec) (b f32-vec) (i i64) (m f64)) -> f64
+    (if (fx>= i (len b))
+      m
+      (let* ((x (f64 (at a i))) (y (f64 (at b i))) (d (f64- x y)) (ad (if (f64< d 0.0) (f64- 0.0 d) d))
+             (ay (if (f64< y 0.0) (f64- 0.0 y) y)) (r (f64/ ad (if (f64> ay 1.0) ay 1.0))))
+        (max-rel-loop a b (fx+ i 1) (if (or (f64> r m) (not (f64= r r))) (if (f64= r r) r 1.0e30) m)))))
+
+  ;; Largest relative error |a[i] - b[i]| / max(1, |b[i]|) over [0, n); 1e30 on NaN.
+  (def max-rel-n ((a f32-vec) (b f32-vec) (n i64) (i i64) (m f64)) -> f64
+    (if (fx>= i n)
+      m
+      (let* ((x (f64 (at a i))) (y (f64 (at b i))) (d (f64- x y))
+             (ad (if (f64< d 0.0) (f64- 0.0 d) d))
+             (ay (if (f64< y 0.0) (f64- 0.0 y) y))
+             (r (f64/ ad (if (f64> ay 1.0) ay 1.0))))
+        (max-rel-n a b n (fx+ i 1)
+                   (if (or (f64> r m) (not (f64= r r))) (if (f64= r r) r 1.0e30) m)))))
+
+  ;; max(a, b).
+  (def max64 ((a f64) (b f64)) -> f64
+    (if (f64> a b) a b))
+
+  ;; True when x is NaN.
+  (def nan-p ((x f64)) -> bool (not (f64= x x)))
+
+  ;; Number of NaN entries.
+  (def nans ((a f32-vec) (i i64) (acc i64)) -> i64
+    (if (fx>= i (f32-vec-len a)) acc
+      (nans a (fx+ i 1) (if (f64= (f64 (f32-vec-ref a i)) (f64 (f32-vec-ref a i))) acc (fx+ acc 1)))))
+
+  ;; Rounds an f64 vector to f32.
+  (def narrow ((v f64-vec)) -> f32-vec (narrow-loop v (f32-vec-make (len v) 0.0) 0))
+
+  ;; Tail loop of narrow.
+  (def- narrow-loop ((v f64-vec) (out !f32-vec) (i i64)) -> f32-vec
+    (if (fx>= i (len v)) out (narrow-loop v (put out i (at v i)) (fx+ i 1))))
+
+  ;; Requires none of the listed ops to remain.
+  (def none-left ((gone (list sym)) (ops (list sym))) -> (? sym)
+    (cond ((null gone) nil) ((member (car gone) ops) (car gone)) (t (none-left (cdr gone) ops))))
+
+  ;; Element count of a shape.
+  (def num-of ((shape (list i64)) (acc i64)) -> i64
+    (if (null shape) acc (num-of (cdr shape) (fx* acc (car shape)))))
+
+  ;; Product of a shape.
+  (def numel ((sh (list i64))) -> i64
+    (if (null sh) 1 (fx* (car sh) (numel (cdr sh)))))
+
+  ;; Prefix offsets of a length list.
+  (def offs-of ((lens (list i64)) (acc i64) (out (list i64))) -> (list i64)
+    (if (null lens) (reverse (cons acc out)) (offs-of (cdr lens) (fx+ acc (car lens)) (cons acc out))))
+
+  ;; Builds input ref map ("p:0", "p:1", ...).
+  (def p-refs ((keys (list str)) (idx i64) (acc (map str str))) -> (map str str)
+    (if (null keys) acc
+      (p-refs (cdr keys) (fx+ idx 1) (put acc (car keys) (cat "p:" (str idx))))))
+
+  ;; Bitwise AND on (hi32 . lo32) u64 pairs.
+  (def pair-u64-and ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
+    (u64-mk (fxand (car a) (car b)) (fxand (cdr a) (cdr b))))
+
+  ;; Bitwise OR/AND and unsigned comparisons on (hi32 . lo32) u64 pairs.
+  (def pair-u64-or ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
+    (u64-mk (fxor (car a) (car b)) (fxor (cdr a) (cdr b))))
+
+  ;; Shifts (hi32 . lo32) left by k bits (0 <= k < 32).
+  (def pair-u64-shl ((a (pair i64 i64)) (k i64)) -> (pair i64 i64)
+    (if (fx= k 0) a
+      (u64-mk (fxor (fxshl (car a) k) (fxshr (cdr a) (fx- 32 k))) (fxshl (cdr a) k))))
+
+  ;; Parses an integer value after key (e.g. "captures=") in a space-delimited info string.
+  (def parse-kv-i64 ((txt str) (key str)) -> i64
+    (let ((i (string-find txt key 0)))
+      (if (fx< i 0) -1
+        (let* ((st (fx+ i (len key)))
+               (sp (string-find txt " " st))
+               (en (if (fx< sp 0) (len txt) sp)))
+          (int (sub txt st en))))))
+
+  ;; Parses integer after "Used " in ptxas -v output, or -1 if absent.
+  (def parse-ptxas-regs ((txt str)) -> i64
+    (let ((i (string-find txt "Used " 0)))
+      (if (fx< i 0) -1
+        (let* ((st (fx+ i 5))
+               (sp (string-find txt " " st)))
+          (if (fx< sp 0) -1 (int (sub txt st sp)))))))
+
+  ;; Build one 251-byte period, a prime so periods never align with 8-byte rows.
+  (def pattern-bytes ((i i64) (seed i64) (acc (list str))) -> (list str)
+    (if (fx= i 251) (reverse acc)
+      (pattern-bytes (fx+ i 1) seed (cons (bytes-byte (fxand (fx+ (fx* i 37) seed) 255)) acc))))
+
+  ;; Computes 2^k in FP64 for small integer exponent k.
+  (def pow2-f64 ((k i64)) -> f64
+    (cond ((fx= k 0) 1.0)
+          ((fx> k 0) (f64* 2.0 (pow2-f64 (fx- k 1))))
+          (t (f64* 0.5 (pow2-f64 (fx+ k 1))))))
+
+  ;; 0, step, 2*step, ... (n values).
+  (def ramp ((n i64) (step i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (ramp (fx- n 1) step (cons (fx* (fx- n 1) step) acc))))
+
+  ;; Picks best available expert in row t of logits[T, E] (NaN -> -Inf, lowest-index tie-breaking).
+  (def ref-best-e ((logits f32-vec) (row i64) (ee i64) (used i32-vec) (e i64) (bv f64) (bi i64)) -> i64
+    (cond
+      ((fx>= e ee) bi)
+      ((fx> (at used e) 0) (ref-best-e logits row ee used (fx+ e 1) bv bi))
+      (t
+       (let* ((raw (at logits (fx+ row e)))
+              (v (if (f64= raw raw) raw (f64/ -1.0 0.0))))
+         (if (or (fx< bi 0) (f64> v bv))
+           (ref-best-e logits row ee used (fx+ e 1) v e)
+           (ref-best-e logits row ee used (fx+ e 1) bv bi))))))
+
+  ;; FP64 reference for DCN-V2 y = x0 * (x @ W^T + b) + x over [m, d].
+  (def ref-dcn ((x0 f32-vec) (x f32-vec) (w f32-vec) (b f32-vec) (m i64) (d i64)
+                 (r i64) (c i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= r m) out)
+      ((fx>= c d) (ref-dcn x0 x w b m d (fx+ r 1) 0 out))
+      (t (let* ((acc (dot-f64 x (fx* r d) w (fx* c d) 0 d (at b c)))
+                (idx (fx+ (fx* r d) c))
+                ((o1 !f64-vec) (put out idx (f64+ (f64* (at x0 idx) acc) (at x idx)))))
+           (ref-dcn x0 x w b m d r (fx+ c 1) o1)))))
+
+  ;; FP64 dot product of a[oa..oa+k) and b[ob..ob+k).
+  (def ref-dot ((a f64-vec) (oa i64) (b f64-vec) (ob i64) (i i64) (k i64) (acc f64)) -> f64
+    (if (fx>= i k) acc
+      (ref-dot a oa b ob (fx+ i 1) k (f64+ acc (f64* (at a (fx+ oa i)) (at b (fx+ ob i)))))))
+
+  ;; Exact OCP FP8 E4M3FN byte decode to FP64.
+  (def ref-e4m3-decode ((b i64)) -> f64
+    (let* ((sgn (fxand (fxshr b 7) 1))
+           (exp (fxand (fxshr b 3) 15))
+           (man (fxand b 7))
+           (mag (cond ((and (fx= exp 15) (fx= man 7)) 0.0)
+                      ((fx= exp 0) (f64* (f64 man) (pow2-f64 -9)))
+                      (t (f64* (f64+ 1.0 (f64/ (f64 man) 8.0)) (pow2-f64 (fx- exp 7)))))))
+      (if (fx= sgn 1) (f64- 0.0 mag) mag)))
+
+  ;; Accumulates one LN backward row into dbeta.
+  (def ref-ln-db-row! ((dy f64-vec) (db !f64-vec) (base i64) (c i64) (cols i64)) -> !f64-vec
+    (if (fx>= c cols)
+      db
+      (let (((db1 !f64-vec) (put db c (f64+ (at db c) (at dy (fx+ base c))))))
+        (ref-ln-db-row! dy db1 base (fx+ c 1) cols))))
+
+  ;; Accumulates one LN backward row into dgamma.
+  (def ref-ln-dg-row! ((dy f64-vec) (x f32-vec) (dg !f64-vec)
+                        (base i64) (mu f64) (invs f64) (c i64) (cols i64)) -> !f64-vec
+    (if (fx>= c cols)
+      dg
+      (let* ((j (fx+ base c))
+             (xh (f64* (f64- (at x j) mu) invs))
+             ((dg1 !f64-vec) (put dg c (f64+ (at dg c) (f64* (at dy j) xh)))))
+        (ref-ln-dg-row! dy x dg1 base mu invs (fx+ c 1) cols))))
+
+  ;; Writes one LN+Res backward row into dx.
+  (def ref-ln-dx-row! ((dy f64-vec) (dres f64-vec) (x f32-vec) (g f32-vec) (dx !f64-vec)
+                        (base i64) (mu f64) (invs f64) (m1 f64) (m2 f64) (c i64) (cols i64)) -> !f64-vec
+    (if (fx>= c cols)
+      dx
+      (let* ((j (fx+ base c))
+             (gv (f64* (at dy j) (at g c)))
+             (xh (f64* (f64- (at x j) mu) invs))
+             (dxv (f64+ (f64* invs (f64- (f64- gv m1) (f64* xh m2))) (at dres j)))
+             ((dx1 !f64-vec) (put dx j dxv)))
+        (ref-ln-dx-row! dy dres x g dx1 base mu invs m1 m2 (fx+ c 1) cols))))
+
+  ;; Accumulates one RMSNorm backward row into dgamma.
+  (def ref-rms-dg-row! ((dy f64-vec) (x f32-vec) (dg !f64-vec) (base i64) (invr f64) (c i64) (cols i64)) -> !f64-vec
+    (if (fx>= c cols)
+      dg
+      (let* ((j (fx+ base c))
+             ((dg1 !f64-vec) (put dg c (f64+ (at dg c) (f64* (at dy j) (f64* (at x j) invr))))))
+        (ref-rms-dg-row! dy x dg1 base invr (fx+ c 1) cols))))
+
+  ;; Relative L2 error from squared diff e2 and squared ref r2.
+  (def rel-of ((e2 f64) (r2 f64)) -> f64
+    (if (not (f64> r2 1.0e-30)) (f64sqrt e2) (f64sqrt (f64/ e2 r2))))
+
+  ;; (sum (a - b)^2 . sum b^2) over two flat f64 lists.
+  (def rel-sums ((a (list f64)) (b (list f64)) (d2 f64) (b2 f64)) -> (pair f64 f64)
+    (if (null a)
+      (cons d2 b2)
+      (let ((d (f64- (car a) (car b))))
+        (rel-sums (cdr a) (cdr b) (f64+ d2 (f64* d d)) (f64+ b2 (f64* (car b) (car b)))))))
+
+  ;; n copies of v.
+  (def rep ((n i64) (v f64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0) acc (rep (fx- n 1) v (cons v acc))))
+
+  ;; Byte-by-byte comparison loop.
+  (def same-bytes? ((a u8-vec) (b str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx= i n) t)
+      ((not (fx= (u8-vec-ref a i) (byte b i))) nil)
+      (t (same-bytes? a b (fx+ i 1) n))))
+
+  ;; Scales x by 2^k in f64.
+  (def- scale-pow2 ((x f64) (k i64)) -> f64
+    (cond ((fx= k 0) x)
+          ((fx> k 0) (scale-pow2 (f64* x 2.0) (fx- k 1)))
+          (t (scale-pow2 (f64* x 0.5) (fx+ k 1)))))
+
+  ;; Sum of values.
+  (def sum-f ((xs (list f64)) (acc f64)) -> f64 (if (null xs) acc (sum-f (cdr xs) (f64+ acc (car xs)))))
+
+  ;; Sums a list of i64 values.
+  (def sum-i64 ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (sum-i64 (cdr xs) (fx+ acc (car xs)))))
+
+  ;; i64 list as f64 list.
+  (def to-f64s ((xs (list i64)) (acc (list f64))) -> (list f64)
+    (if (null xs) acc (to-f64s (cdr xs) (cons (f64 (car xs)) acc))))
+
+  ;; Tolerance of an output dtype against the FP64 reference.
+  (def tol-bmm ((dt sym)) -> f64
+    (cond ((eq dt 'bf16) 2.5e-2) ((eq dt 'f16) 5.0e-3) (t 2.0e-4)))
+
+  ;; Little-endian 16-bit element i of raw bytes.
+  (def u16-at ((b str) (i i64)) -> i64
+    (fxor (byte b (fx* i 2)) (fxshl (byte b (fx+ (fx* i 2) 1)) 8)))
+
+  ;; True when u is a NaN bit pattern for dt (bf16 or f16).
+  (def u16-nan-p ((dt sym) (u i64)) -> bool
+    (let ((mag (fxand u 32767)))
+      (if (eq dt 'bf16) (fx> mag 32640) (fx> mag 31744))))
+
+  ;; Maps a 16-bit bf16/f16 bit pattern to a signed monotonic integer order for exact ULP distance.
+  (def u16-ord ((u i64)) -> i64
+    (if (fx>= u 32768) (fx- 0 (fxand u 32767)) u))
+
+  ;; Adds two (hi32 . lo32) u64 pairs modulo 2^64.
+  (def u64-add ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
+    (let* ((lo (fx+ (cdr a) (cdr b)))
+           (c (fxshr lo 32)))
+      (u64-mk (fx+ (fx+ (car a) (car b)) c) lo)))
+
+  ;; Unsigned equality on (hi32 . lo32) u64 pairs.
+  (def u64-eq ((a (pair i64 i64)) (b (pair i64 i64))) -> bool
+    (and (fx= (car a) (car b)) (fx= (cdr a) (cdr b))))
+
+  ;; Unsigned less-than on (hi32 . lo32) u64 pairs.
+  (def u64-lt ((a (pair i64 i64)) (b (pair i64 i64))) -> bool
+    (or (fx< (car a) (car b)) (and (fx= (car a) (car b)) (fx< (cdr a) (cdr b)))))
+
+  ;; Exact 64-bit unsigned integer represented as (hi32 . lo32) fixnum pair.
+  (def u64-mk ((hi i64) (lo i64)) -> (pair i64 i64)
+    (cons (fxand hi 4294967295) (fxand lo 4294967295)))
+
+  ;; Multiplies two 32-bit unsigned ints into a 64-bit (hi32 . lo32) pair.
+  (def u64-mul32 ((a i64) (b i64)) -> (pair i64 i64)
+    (let* ((a0 (fxand a 65535)) (a1 (fxand (fxshr a 16) 65535))
+           (b0 (fxand b 65535)) (b1 (fxand (fxshr b 16) 65535))
+           (p0 (fx* a0 b0))
+           (pm (fx+ (fx* a0 b1) (fx* a1 b0)))
+           (p2 (fx* a1 b1))
+           (lo (fx+ p0 (fxshl (fxand pm 65535) 16)))
+           (hi (fx+ (fx+ p2 (fxshr pm 16)) (fxshr lo 32))))
+      (u64-mk hi lo)))
+
+  ;; Converts non-negative fixnum x into a (hi32 . lo32) u64 pair.
+  (def u64-of ((x i64)) -> (pair i64 i64)
+    (u64-mk (fxshr x 32) x))
+
+  ;; Sum of (x - mu)^2 over [i, e).
+  (def vsq ((x f32-vec) (i i64) (e i64) (mu f64) (acc f64)) -> f64
+    (if (fx>= i e) acc (let ((d (f64- (at x i) mu))) (vsq x (fx+ i 1) e mu (f64+ acc (f64* d d))))))
+
+  ;; Sum of x[i .. e).
+  (def vsum ((x f32-vec) (i i64) (e i64) (acc f64)) -> f64
+    (if (fx>= i e) acc (vsum x (fx+ i 1) e (f64+ acc (at x i)))))
+
+  ;; True when the ALIEN_ML_CR8_ONLY selection only is empty or names this gate (tbe, hstu, gemm, ln, e2e).
+  (def want ((only str) (gate str)) -> bool
+    (or (equal only "") (equal only gate)))
+
+  ;; Widens (or, with narrow, rounds) one vector to the other float width; the tail loops of widen / narrow.
+  (def widen ((v f32-vec)) -> f64-vec (widen-loop v (f64-vec-make (len v) 0.0) 0))
+
+  ;; Tail loop of widen.
+  (def- widen-loop ((v f32-vec) (out !f64-vec) (i i64)) -> f64-vec
+    (if (fx>= i (len v)) out (widen-loop v (put out i (f64 (at v i))) (fx+ i 1))))
+
+  ;; Exact integer weight for row r, col c so pooled f32 sums have zero rounding error.
+  (def wval ((r i64) (c i64)) -> i64
+    (fxmod (fx+ (fx* r 3) (fx* c 5)) 16)))

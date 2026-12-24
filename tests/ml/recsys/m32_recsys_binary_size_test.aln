@@ -8,6 +8,7 @@
 (import str :as s)
 (import sh :as sh)
 (import sjson :as sjson)
+(import ml_recsys_str_pure_helpers :only (sh-quote))
 
 ;; Fails with a contextual error if cond-p is false.
 (def- assert-true ((msg str) (cond-p bool)) -> bool
@@ -146,10 +147,6 @@
       "        (accept-loop! lfd mode 0 (if (null max-conns) 32 max-conns))\n"
       "        (net/acr-tcp-close lfd)\n"
       "        0))))\n")))
-
-;; Single-quotes a shell argument safely for POSIX sh -c.
-(def- sh-quote ((arg str)) -> str
-  (cat "'" (s/replace-all arg "'" "'\"'\"'") "'"))
 
 ;; Runs one loopback HTTP/1.1 scenario against mock-bin and parses loadgen JSON output.
 (def- run-loopback-case! ((tmpdir str) (mock-bin str) (lg-bin str) (mode str)

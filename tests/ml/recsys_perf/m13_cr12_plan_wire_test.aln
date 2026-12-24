@@ -42,6 +42,9 @@
 (import ml.ptx_emit :as pe)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :only (count-sub lcg))
+(import ml_recsys_perf_pure_helpers :only (f64-abs ins-sorted numel sum-f sum-i64))
+(import ml_recsys_perf_tensor_pure_helpers :only (at-keys merge-into pick zip-into))
 
 ;; Fails the test with a diagnostic message.
 (def- check ((label str) (pass bool)) -> bool
@@ -50,10 +53,6 @@
 ;; Unwraps (ok . v) or raises with the error payload.
 (def- ok ((label str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "m13_cr12_plan_wire_test " label ": " (format-sexp r)))))
-
-;; Deterministic LCG step.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
 
 ;; n pseudo-random values in (-2, 2) with NaN, +-inf, -0.0, 0.0 and large magnitudes sprinkled in when special.
 (def- vals ((seed i64) (n i64) (special bool)) -> (list f64)
@@ -68,10 +67,6 @@
            (v (cond ((not special) u) ((fx= k 0) (f64/ 0.0 0.0)) ((fx= k 1) (f64/ 1.0 0.0)) ((fx= k 2) (f64/ -1.0 0.0))
                     ((fx= k 3) -0.0) ((fx= k 4) 0.0) ((fx= k 5) (f64* u 60.0)) ((fx= k 6) (f64* u -95.0)) (t u))))
       (vals-loop (lcg x) (fx- n 1) special (cons v acc)))))
-
-;; Product of a shape.
-(def- numel ((sh (list i64))) -> i64
-  (if (null sh) 1 (fx* (car sh) (numel (cdr sh)))))
 
 ;; Uploads host values of shape sh as dt and returns the realized tensor.
 (def- up! ((sess rt/RtSession) (dt sym) (sh (list i64)) (seed i64) (special bool)) -> ten/Tensor (!io !fs !net !try)
@@ -93,11 +88,6 @@
 ;; Integer INFO field.
 (def- info-int ((sess rt/RtSession) (field str)) -> i64 (!io !net !try)
   (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) field)))) (if (null v) -1 v)))
-
-;; Occurrences of needle in hay from pos.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1a: --caps none purity
@@ -383,7 +373,7 @@
 
 ;; Graph outputs tiling a lazy base along axis 1: one fused split launch, bytes equal to the base's columns.
 (def- split-case! ((sess rt/RtSession) (dt sym) (rows i64) (ws (list i64))) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((tot (sum-w ws 0)) (x (up! sess dt (list rows tot) 30 nil))
+  (let* ((tot (sum-i64 ws 0)) (x (up! sess dt (list rows tot) 30 nil))
          (base (ops/t-neg (ops/t-neg x)))
          (outs (slices-of base ws 0 nil))
          (r (plan-once! sess "split" (list x) outs))
@@ -392,9 +382,6 @@
     (check (cat "split " (str dt) " bytes") (split-eq-p got whole rows (fx* tot esz) (map-list-w ws esz) 0))
     (check (cat "split " (str dt) " ops=" (str (cdr r))) (fx<= (cdr r) (fx+ 3 (length ws))))
     (free-ts! sess (cons x (car r)))))
-
-;; Sum of widths.
-(def- sum-w ((ws (list i64)) (acc i64)) -> i64 (if (null ws) acc (sum-w (cdr ws) (fx+ acc (car ws)))))
 
 ;; Column slices of base for widths ws.
 (def- slices-of ((base ten/Tensor) (ws (list i64)) (pos i64) (acc (list ten/Tensor))) -> (list ten/Tensor)
@@ -421,18 +408,13 @@
 (def- row-err ((xs (list f64)) (w (list f64)) (b (list f64)) (ys (list f64)) (mu f64) (rs f64) (acc f64)) -> f64
   (if (null xs) acc
     (let* ((ref (f64+ (f64* (f64* (f64- (car xs) mu) rs) (car w)) (car b)))
-           (e (f64/ (fabs (f64- (car ys) ref)) (f64+ 1.0 (fabs ref)))))
+           (e (f64/ (f64-abs (f64- (car ys) ref)) (f64+ 1.0 (f64-abs ref)))))
       (row-err (cdr xs) (cdr w) (cdr b) (cdr ys) mu rs (if (f64< acc e) e acc)))))
-
-;; Absolute value.
-(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; First n values.
 (def- take-f ((xs (list f64)) (n i64)) -> (list f64) (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (take-f (cdr xs) (fx- n 1)))))
 ;; Drops the first n values.
 (def- drop-f ((xs (list f64)) (n i64)) -> (list f64) (if (or (null xs) (fx<= n 0)) xs (drop-f (cdr xs) (fx- n 1))))
-;; Sum of values.
-(def- sum-f ((xs (list f64)) (acc f64)) -> f64 (if (null xs) acc (sum-f (cdr xs) (f64+ acc (car xs)))))
 ;; Sum of squared deviations from mu.
 (def- sq-dev ((xs (list f64)) (mu f64) (acc f64)) -> f64
   (if (null xs) acc (sq-dev (cdr xs) mu (f64+ acc (f64* (f64- (car xs) mu) (f64- (car xs) mu))))))
@@ -546,10 +528,6 @@
       (free-ts! sess (list (car ts) (cadr ts)))
       (host-pairs! sess (cddr ts) (f64+ d2 a) (f64+ b2 b)))))
 
-;; Inserts x into an ascending list.
-(def- ins-sorted ((x i64) (xs (list i64))) -> (list i64)
-  (if (or (null xs) (fx<= x (car xs))) (cons x xs) (cons (car xs) (ins-sorted x (cdr xs)))))
-
 ;; Median PLAN_RUN wall time (us) over n runs.
 (def- wall-us! ((sess rt/RtSession) (pl any) (ins (list ten/Tensor)) (n i64) (acc (list i64))) -> f64 (!io !fs !net !exec !try)
   (if (fx<= n 0) (f64/ (f64 (at acc (fx/ (length acc) 2))) 1000.0)
@@ -567,10 +545,6 @@
     (xr/ml-plan-free! sess pl)
     r))
 
-;; Values of map m at keys ks.
-(def- at-keys ((m (map str ten/Tensor)) (ks (list str))) -> (list ten/Tensor)
-  (if (null ks) nil (cons (get m (car ks)) (at-keys m (cdr ks)))))
-
 ;; Uploads every host tensor of m.
 (def- upload-map! ((sess rt/RtSession) (m (map str ten/Tensor)) (ks (list str)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
   (!io !fs !net !try)
@@ -578,16 +552,8 @@
 
 ;; Loss + gradients of loss-fn at precision p over parameter keys pk of m.
 (def- train-outs ((m (map str ten/Tensor)) (pk (list str)) (p sym) (loss-fn any)) -> (list ten/Tensor)
-  (let ((vg (ag/value-and-grad (lambda (q) (funcall loss-fn p (merge-keys m q pk))) (pick m pk (map)))))
+  (let ((vg (ag/value-and-grad (lambda (q) (funcall loss-fn p (merge-into m q pk))) (pick m pk (map)))))
     (cons (car vg) (at-keys (cdr vg) pk))))
-
-;; m with the keys ks taken from q.
-(def- merge-keys ((m (map str ten/Tensor)) (q (map str ten/Tensor)) (ks (list str))) -> (map str ten/Tensor)
-  (if (null ks) m (merge-keys (put m (car ks) (get q (car ks))) q (cdr ks))))
-
-;; Sub-map of keys ks.
-(def- pick ((m (map str ten/Tensor)) (ks (list str)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
-  (if (null ks) acc (pick m (cdr ks) (put acc (car ks) (get m (car ks))))))
 
 ;; One model: bf16 vs f32 parity (infer rel-L2 < 3e-2; train loss < 3e-2, grads < 1e-1) for infer and train.
 (def- model-gate! ((sess rt/RtSession) (name str) (m (map str ten/Tensor)) (pk (list str)) (infer-fn any) (loss-fn any))
@@ -653,10 +619,6 @@
 (def- zip-run! ((sess rt/RtSession) (lazy (map str ten/Tensor))) -> (map str ten/Tensor) (!io !fs !net !try)
   (let ((ks (map-keys lazy))) (zip-into ks (ok "realize" (xr/ml-run! sess (at-keys lazy ks) nil)) (map))))
 
-;; Map of keys to values.
-(def- zip-into ((ks (list str)) (xs (list ten/Tensor)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
-  (if (null ks) acc (zip-into (cdr ks) (cdr xs) (put acc (car ks) (car xs)))))
-
 ;; Parameter keys (not "a." inputs).
 (def- param-keys ((ks (list str)) (acc (list str))) -> (list str)
   (cond ((null ks) (reverse acc)) ((s/starts-with (car ks) "a.") (param-keys (cdr ks) acc)) (t (param-keys (cdr ks) (cons (car ks) acc)))))
@@ -665,7 +627,7 @@
 (def- gate2-models! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((mp (bl/init-mtml 71 512 1024 512 256 8 4))
          (m0 (upload-map! sess mp (map-keys mp) (map)))
-         (mm (merge-keys m0 (zip-run! sess (put (put (map) "a.x" (dev-fill (list 4096 512) 0.9 1.0))
+         (mm (merge-into m0 (zip-run! sess (put (put (map) "a.x" (dev-fill (list 4096 512) 0.9 1.0))
                                                "a.y" (labels (dev-fill (list 4096 4) 0.4 1.0))))
                          (list "a.x" "a.y")))
          (dm (dcn-params! sess 2048 4096 16)))

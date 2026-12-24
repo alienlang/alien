@@ -45,6 +45,7 @@
 (import ml.sampling :as samp)
 (import ml.infer_model :as mdl)
 (import ml.infer_engine :as eng)
+(import ml_llm_test_helpers :only (abs-f64))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and list helpers
@@ -68,10 +69,6 @@
 (def- assert-eq ((label str) (a any) (b any)) -> bool
   (if (equal a b) t
     (error (cat "ASSERT FAILED (" label "): " (format-sexp a) " != " (format-sexp b)))))
-
-;; Returns absolute value of f64.
-(def- abs-f64 ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Counts elements in a list.
 (def- list-len ((xs (list any))) -> i64

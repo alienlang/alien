@@ -8,16 +8,11 @@
 (import ml.num :as num)
 (import ml.sampling :as samp)
 (import ml.spec_decode :as spec)
+(import ml_llm_pure_helpers :only (assert-true sp-sum1 take-n))
 
 ;; ---------------------------------------------------------------------------
 ;; Pure test assertions and helpers
 ;; ---------------------------------------------------------------------------
-
-;; Raise a descriptive error if cond-val is false.
-(def assert-true ((name str) (cond-val bool)) -> bool
-  (if cond-val
-    t
-    (error (cat "ASSERTION FAILED (expected true): " name))))
 
 ;; Assert structural equality between actual and expected values.
 (def assert-eq ((name str) (expected any) (actual any)) -> bool
@@ -48,19 +43,9 @@
                   ": expected " (str expected) " got " (str actual)
                   " diff=" (str diff) " tol=" (str tol))))))
 
-;; Sum a list of f64 values.
-(def sum-f64-list ((xs (list f64)) (acc f64)) -> f64
-  (if (null xs) acc (sum-f64-list (cdr xs) (f64+ acc (car xs)))))
-
 ;; Return the idx-th element of list xs (0-based).
 (def list-nth ((xs (list any)) (idx i64)) -> any
   (if (fx<= idx 0) (car xs) (list-nth (cdr xs) (fx- idx 1))))
-
-;; Take the first n elements of list xs tail-recursively.
-(def list-take-loop ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
-  (if (or (fx<= n 0) (null xs))
-    (reverse acc)
-    (list-take-loop (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
 ;; Decode a list of token IDs into a string using vocab vector, skipping eos-id.
 (def decode-tokens-loop ((toks (list i64)) (vocab (vec str)) (eos-id i64)
@@ -187,7 +172,7 @@
     (assert-near "min_p keeps idx1" 0.5 (list-nth p-mp 1) 1e-12)
     (assert-near "min_p drops idx2" 0.0 (list-nth p-mp 2) 1e-12)
     (assert-near "tiny top_p keeps idx1" 1.0 (list-nth p-tp 1) 1e-12)
-    (assert-near "tiny top_p sum==1" 1.0 (sum-f64-list p-tp 0.0) 1e-12))
+    (assert-near "tiny top_p sum==1" 1.0 (sp-sum1 p-tp 0.0) 1e-12))
 
   ;; Stage 5/7: extreme tiny temperature does not overflow to NaN.
   (let ((p-tiny (assert-ok "tiny temp finite"
@@ -636,7 +621,7 @@
       (cons 'err (cat "mock-trunc out of bounds: cur=" (str cur-len) " new=" (str new-len)))
       (cons 'ok (make-mockmodelstate (mockmodelstate-mode st)
                                      (mockmodelstate-vocab-size st)
-                                     (list-take-loop kv new-len nil)
+                                     (take-n kv new-len nil)
                                      (mockmodelstate-seed st)
                                      (mockmodelstate-reject-at st))))))
 
@@ -678,11 +663,11 @@
                             (gram (? samp/GrammarState)) (max-new i64)) -> (list i64)
   (let* ((st0 (make-mockmodelstate mode vsize nil seed reject-at))
          (plen (len prompt-ids))
-         (prefix (list-take-loop prompt-ids (fx- plen 1) nil))
+         (prefix (take-n prompt-ids (fx- plen 1) nil))
          (last-tok (list-nth prompt-ids (fx- plen 1))))
     (if (null prefix)
       (standalone-greedy-loop st0 cfg last-tok 0 0 max-new (map) gram nil)
-      (let* ((ppos (list-take-loop (list 0 1 2 3 4 5 6 7 8 9) (len prefix) nil))
+      (let* ((ppos (take-n (list 0 1 2 3 4 5 6 7 8 9) (len prefix) nil))
              (sr (assert-ok "standalone prefill" (mock-step-fn st0 prefix ppos))))
         (standalone-greedy-loop (car sr) cfg last-tok (len prefix) 0 max-new (map) gram nil)))))
 
@@ -703,7 +688,7 @@
     (assert-eq (cat label " draft_kv==target_kv") t-kv d-kv)
     (let ((full (append prompt gold)))
       (assert-eq (cat label " KV excludes only pending token")
-                 (list-take-loop full (fx- (len full) 1) nil) t-kv))
+                 (take-n full (fx- (len full) 1) nil) t-kv))
     res))
 
 ;; Validate independent top-k, nucleus and temperature extremes against small exact distributions.

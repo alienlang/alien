@@ -19,6 +19,7 @@
 (import ml.triton :as tr)
 (import ml.triton_autotune :as ta)
 (import ml_core_test_helpers :only (assert-eq assert-ok))
+(import ml_core_pure_helpers :only (det-zero list->f32-vec))
 
 ;; ---------------------------------------------------------------------------
 ;; Staged (deftile ...) macro kernel definitions (tested at compile & run time)
@@ -456,13 +457,9 @@
 (def gen-bf16-exact-list ((n i64) (seed i64)) -> (list f64)
   (gen-bf16-exact-loop 0 n seed nil))
 
-;; Build a list of n zeros.
-(def- zero-list-loop ((n i64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (zero-list-loop (fx- n 1) (cons 0.0 acc))))
-
 ;; Allocate an f64-vec of length n initialized to 0.0.
 (def f64-vec-zeros ((n i64)) -> f64-vec
-  (f64-vec-from-list (zero-list-loop n nil)))
+  (f64-vec-from-list (det-zero n nil)))
 
 ;; Convert an f64-vec or f32-vec to a list.
 (def- vec-to-list-loop ((v any) (i i64) (n i64) (acc (list any))) -> (list any)
@@ -1000,18 +997,6 @@
       (str env-bin)
       (let ((r (rt/rt-build-daemon "." nil)))
         (if (eq (car r) 'ok) (str (cdr r)) (error (cat "rt-build-daemon failed: " (str (cdr r)))))))))
-
-;; Convert a list of f64 into an f32-vec.
-(def- list->f32-vec-loop ((xs (list f64)) (out !f32-vec) (i i64)) -> f32-vec
-  (if (null xs)
-    out
-    (let (((out1 !f32-vec) (put out i (car xs))))
-      (list->f32-vec-loop (cdr xs) out1 (fx+ i 1)))))
-
-;; Allocate an f32-vec from a list of floats.
-(def list->f32-vec ((xs (list f64))) -> f32-vec
-  (let (((out !f32-vec) (f32-vec-make (len xs) 0.0)))
-    (list->f32-vec-loop xs out 0)))
 
 ;; Upload an f32 list into an alien-ml-rt session.
 (def upload-f32 ((sess rt/RtSession) (xs (list f64))) -> (pair sym any) (!io !fs !net !try)

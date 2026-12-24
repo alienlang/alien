@@ -1,0 +1,33 @@
+;; ML recsys_perf tests: shared typed pure helpers (deduplicated from sibling suites).
+(module ml_recsys_perf_ops_tensor_pure_helpers
+  (export
+    chain-ams chain-ln mk-ams mk-bar mk-colsum mk-ln-fwd)
+
+  (import ml.ops :as ops)
+  (import ml.tensor :as ten)
+
+  ;; Chains k ams ops so only 1 output leaves the CUDA Graph (zero per-iter cudaMalloc of intermediates).
+  (def chain-ams ((x ten/Tensor) (sb ten/Tensor) (sc ten/Tensor) (k i64)) -> ten/Tensor
+    (if (fx<= k 0) x (chain-ams (mk-ams x sb sc) sb sc (fx- k 1))))
+
+  ;; Chains k ln_fwd ops with 1 output.
+  (def chain-ln ((x ten/Tensor) (sw ten/Tensor) (sbi ten/Tensor) (k i64)) -> ten/Tensor
+    (if (fx<= k 0) x (chain-ln (mk-ln-fwd x sw sbi) sw sbi (fx- k 1))))
+
+  ;; Standard ml.ops ams graph: silu(a + b) * c.
+  (def mk-ams ((a ten/Tensor) (b ten/Tensor) (c ten/Tensor)) -> ten/Tensor
+    (ops/t-mul (ops/t-silu (ops/t-add a b)) c))
+
+  ;; Standard ml.ops bar graph: act(x + bias) + res (act in silu / relu / none).
+  (def mk-bar ((x ten/Tensor) (bias ten/Tensor) (res ten/Tensor) (act sym)) -> ten/Tensor
+    (let* ((xb (ops/t-add x bias))
+           (a (cond ((eq act 'silu) (ops/t-silu xb)) ((eq act 'relu) (ops/t-relu xb)) (t xb))))
+      (ops/t-add a res)))
+
+  ;; Standard ml.ops colsum graph: sum(cast(f32, x), axis=0) for 16-bit x, or sum(x, axis=0) for f32.
+  (def mk-colsum ((x ten/Tensor)) -> ten/Tensor
+    (ops/t-sum (if (eq (ten/tensor-dtype x) 'f32) x (ops/t-cast x 'f32)) 0 nil))
+
+  ;; Standard ml.ops LayerNorm forward graph: ops/t-layernorm x w b 1e-5.
+  (def mk-ln-fwd ((x ten/Tensor) (w ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+    (ops/t-layernorm x w b 1.0e-5)))

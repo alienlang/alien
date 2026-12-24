@@ -18,18 +18,13 @@
 (import ml.num :as num)
 (import ml.bin_codec :as bc)
 (import sh :as sh)
-(import str :as s)
 (import ml_recsys_test_helpers :only (check legacy))
 (import ml_recsys_runtime_helpers :only (rpc!))
+(import ml_recsys_str_pure_helpers :only (parse-i64!))
 
 ;; Prints one line to stdout.
 (def- say ((msg str)) -> any !io
   (print (cat msg "\n")))
-
-;; Parses a strict integer string or raises.
-(def- parse-i64! ((v str)) -> i64
-  (let ((n (s/parse-int-strict (s/trim v))))
-    (if (null n) (error (cat "expected integer, got: " v)) n)))
 
 ;; Checks approximate equality for finite f64 values.
 (def- near-p ((a f64) (b f64) (tol f64)) -> bool

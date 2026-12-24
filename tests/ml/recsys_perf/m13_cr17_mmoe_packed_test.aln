@@ -21,7 +21,6 @@
 ;;;   * compute-sanitizer memcheck (0 errors), racecheck (0 hazards), initcheck (0 errors).
 
 (import ml.runtime :as rt)
-(import ml.math_pure :as mp)
 (import ml.cuda_mmoe_ple_packed :as pk)
 (import ml.cuda_mmoe_tower_fused :as tf)
 (import ml.cuda_mmoe_bmm_tc :as bmt)
@@ -29,6 +28,8 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_math_pure_helpers :only (rel-l2-f32))
+(import ml_recsys_perf_pure_helpers :only (abs64 nan-p))
 
 ;; Aborts the test with a descriptive message when pass is nil.
 (def- check ((label str) (pass bool)) -> bool
@@ -56,20 +57,6 @@
     (let* ((nx (mh/lcg seed))
            ((v1 !f32-vec) (put v i (f64+ 0.5 (f64/ (f64 nx) 2147483647.0)))))
       (gen-tw v1 (fx+ i 1) n nx))))
-
-;; Positive f64 square root via ml.math_pure/rsqrt.
-(def- my-sqrt ((x f64)) -> f64
-  (if (not (f64> x 0.0)) 0.0 (f64/ 1.0 (mp/rsqrt x))))
-
-;; Relative L2 error between f32-vec a and f32-vec b over [0, n).
-(def- rel-l2-f32 ((a f32-vec) (b f32-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
-  (if (fx>= i n)
-    (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
-    (let* ((bv (at b i)) (diff (f64- (at a i) bv)))
-      (rel-l2-f32 a b (fx+ i 1) n (f64+ d2 (f64* diff diff)) (f64+ r2 (f64* bv bv))))))
-
-;; Absolute value of an f64.
-(def- abs64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: Pure --caps none, fail-closed checks, and ptxas -v audit
@@ -445,9 +432,6 @@
            (f64< (rel-l2-f32 pdwt1 bdwt1 0 (len bdwt1) 0.0 0.0) tol))
     (check (cat tag " 0 leaks") (fx= (active-handles! sess) 0))
     t))
-
-;; True when x is NaN.
-(def- nan-p ((x f64)) -> bool (not (f64= x x)))
 
 ;; Verifies NaN/finite pattern parity and tolerance on finite entries between a and b over [0, n).
 (def- check-nan-parity ((tag str) (a f32-vec) (b f32-vec) (i i64) (n i64) (tol f64)) -> bool

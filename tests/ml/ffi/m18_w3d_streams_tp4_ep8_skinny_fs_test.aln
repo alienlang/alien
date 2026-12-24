@@ -11,11 +11,8 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime_build :as rb)
-
-;; Resolves a repo-local tool under build/ or falls back to PATH.
-(def- find-tool ((name str)) -> str (!fs-ro !exec)
-  (let ((local (sh/path-join "build" name)))
-    (if (sh/exec-p local) local (or (sh/which name) name))))
+(import ml_ffi_test_helpers :only (find-tool))
+(import ml_ffi_str_pure_helpers :only (dynsym-lines->map))
 
 ;; Asserts ok is true, raising a diagnostic error otherwise.
 (def- chk! ((msg str) (ok bool)) -> bool
@@ -32,18 +29,6 @@
                (sym (if (and darwin (s/starts-with raw "_")) (sub raw 1 (len raw)) raw)))
           (collect-nm-syms (cdr lines) darwin (cons sym acc)))
         (collect-nm-syms (cdr lines) darwin acc)))))
-
-;; Collects all dynamic symbol names from nm output into an O(1)-lookup map (strips leading '_' on Darwin).
-(def- dynsym-lines->map ((lines (list str)) (darwin bool) (acc (map str bool))) -> (map str bool)
-  (if (null lines)
-    acc
-    (let* ((ws (s/split-ws (car lines)))
-           (n (length ws)))
-      (if (fx>= n 2)
-        (let* ((raw (nth (fx- n 1) ws))
-               (norm (if (and darwin (s/starts-with raw "_")) (sub raw 1 (len raw)) raw)))
-          (dynsym-lines->map (cdr lines) darwin (put acc norm t)))
-        (dynsym-lines->map (cdr lines) darwin acc)))))
 
 ;; Builds a freestanding Typed Alien-S leaf object, verifies nm -u == 0, and returns (cons out-o global-syms).
 (def- build-and-audit-leaf! ((tmp str) (src str) (qdef str) (name str) (darwin bool)) -> (pair str (list str)) (!io !fs !fs-ro !exec)

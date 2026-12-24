@@ -7,6 +7,8 @@
 ;; C ABI imports (thin mock-CUDA shim rl_abi.o)
 ;; ---------------------------------------------------------------------------
 
+(import ml_ffi_pure_helpers :only (dt-bf16 dt-f32 dt-i32 dt-u32))
+
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-strstr "strstr" ((hay c-ptr) (needle c-str)) -> c-ptr)
@@ -27,18 +29,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Constants & helpers
 ;; ---------------------------------------------------------------------------
-
-;; Returns RT_DTYPE_F32 constant (0).
-(def- dt-f32 () -> i64 0)
-
-;; Returns RT_DTYPE_I32 constant (2).
-(def- dt-i32 () -> i64 2)
-
-;; Returns RT_DTYPE_U32 constant (3).
-(def- dt-u32 () -> i64 3)
-
-;; Returns RT_DTYPE_BF16 constant (8).
-(def- dt-bf16 () -> i64 8)
 
 ;; Returns rl_stat selector for module load count (0).
 (def- st-loads () -> i64 0)

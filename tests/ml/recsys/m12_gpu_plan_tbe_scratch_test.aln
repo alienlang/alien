@@ -11,6 +11,7 @@
 (import str :as s)
 (import ml_recsys_test_helpers :only (arg-after field lcg))
 (import ml_recsys_runtime_helpers :only (free-all!))
+(import ml_recsys_pure_helpers :only (iv))
 
 ;; Raises a tagged error when ok is false.
 (def- check ((label str) (ok bool)) -> bool
@@ -32,15 +33,6 @@
     (let* ((u (f64/ (f64 x) 2147483647.0))
            ((v1 !f32-vec) (put v i (f64* scale (if pos u (f64- (f64* 2.0 u) 1.0))))))
       (rnd-fill! v1 (fx+ i 1) n (lcg x) scale pos))))
-
-;; i64-vec from a list.
-(def- iv ((xs (list i64))) -> i64-vec
-  (let (((v !i64-vec) (i64-vec-make (length xs) 0)))
-    (iv-fill! v 0 xs)))
-
-;; Tail loop of iv.
-(def- iv-fill! ((v !i64-vec) (i i64) (xs (list i64))) -> !i64-vec
-  (if (null xs) v (let (((v1 !i64-vec) (put v i (car xs)))) (iv-fill! v1 (fx+ i 1) (cdr xs)))))
 
 ;; Local row ids k, k+1, ... for one bag of n lookups, cycling below the 50-row table size.
 (def- bag-rows ((k i64) (n i64) (acc (list i64))) -> (list i64)

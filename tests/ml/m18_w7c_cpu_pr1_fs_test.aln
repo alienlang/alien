@@ -12,11 +12,8 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Resolves a repo-local tool under build/ or falls back to PATH.
-(def- find-tool ((name str)) -> str (!fs-ro !exec)
-  (let ((local (sh/path-join "build" name)))
-    (if (sh/exec-p local) local (or (sh/which name) name))))
+(import ml_root_effect_helpers :only (find-tool))
+(import ml_root_pure_helpers :only (strip-lead-us))
 
 ;; Asserts cond is true, raising a diagnostic error otherwise.
 (def- chk! ((msg str) (ok bool)) -> bool
@@ -48,10 +45,6 @@
   (if (or (fx>= cur lim) (fx= (byte b cur) 0))
     (sub b off cur)
     (rd-cstr b off lim (fx+ cur 1))))
-
-;; Strips a single leading '_' from a Mach-O symbol name if present.
-(def- strip-us ((nm str)) -> str
-  (if (and (fx> (len nm) 0) (fx= (byte nm 0) 95)) (sub nm 1 (len nm)) nm))
 
 ;; Verifies every expected symbol name in xs is present in got.
 (def- chk-symset-loop ((tag str) (xs (list str)) (got (map str bool))) -> bool
@@ -86,7 +79,7 @@
            (ty (fxand nty 14))
            (is-ext (not (fx= (fxand nty 1) 0)))
            (is-pext (not (fx= (fxand nty 16) 0)))
-           (nm (strip-us (rd-cstr b (fx+ stroff strx) strlim (fx+ stroff strx)))))
+           (nm (strip-lead-us (rd-cstr b (fx+ stroff strx) strlim (fx+ stroff strx)))))
       (cond
         (is-stab (macho-scan-syms obj b (fx+ i 1) n symoff stroff strlim acc))
         ((fx= ty 0) (error (cat "Mach-O64 UND symbol in " obj ": " nm)))
@@ -172,7 +165,7 @@
     (let* ((ln (s/trim (car lines)))
            (parts (if (fx> (len ln) 0) (s/split-ws ln) nil)))
       (if (and (pairp parts) (pairp (cdr parts)))
-        (let ((nm (strip-us (car parts))) (ty (car (cdr parts))))
+        (let ((nm (strip-lead-us (car parts))) (ty (car (cdr parts))))
           (collect-nm-syms (cdr lines) (if (not (equal ty "U")) (put acc nm t) acc)))
         (collect-nm-syms (cdr lines) acc)))))
 

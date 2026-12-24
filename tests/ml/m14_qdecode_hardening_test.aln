@@ -28,6 +28,7 @@
 (import ml.spec_fast :as sf)
 (import ml.plan_opt_rt :as pr)
 (import ml_root_test_helpers :only (drop-runtime-flags reject-rt-bin-eq! resolve-rt-env-opt!))
+(import ml_root_pure_helpers :only (present))
 
 ;; Raises unless c holds.
 (def- check ((name str) (c bool)) -> bool
@@ -57,12 +58,6 @@
            (_w (write-file src "int main(void) { return 0; }\n"))
            (r (sh/exec-cmd (list cc "-fsanitize=address,undefined" src "-o" out) "")))
       (and (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list out) "") 0) 0)))))
-
-;; The non-empty compiler paths among xs.
-(def- present ((xs (list (? str))) (acc (list str))) -> (list str)
-  (cond ((null xs) (reverse acc))
-        ((and (stringp (car xs)) (fx> (len (car xs)) 0)) (present (cdr xs) (cons (str (car xs)) acc)))
-        (t (present (cdr xs) acc))))
 
 ;; First sanitizer-capable compiler of cands, or "".
 (def- first-san-cc ((cands (list str)) (dir str)) -> str (!fs !fs-ro !exec !try)

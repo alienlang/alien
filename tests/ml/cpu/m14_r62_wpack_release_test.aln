@@ -20,17 +20,11 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime_build :as rb)
+(import ml_cpu_pure_helpers :only (present))
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool
   (if condition t (error (cat "m14_r62_wpack_release_test: " label))))
-
-;; Collects the non-empty compiler paths among xs.
-(def- present ((xs (list (? str))) (acc (list str))) -> (list str)
-  (cond
-    ((null xs) (reverse acc))
-    ((and (stringp (car xs)) (fx> (len (car xs)) 0)) (present (cdr xs) (cons (str (car xs)) acc)))
-    (t (present (cdr xs) acc))))
 
 ;; Prints each line of lines with the prefix.
 (def- relay-lines ((pfx str) (lines (list str))) -> bool !io

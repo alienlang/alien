@@ -35,6 +35,7 @@
 (import ml.llama3_70b_qlora :as ql70)
 (import ml.llama3_70b_rl :as rl70)
 (import ml_llm_test_helpers :only (all-zero gpu-count has-flag i64-csv spawn-ranks! vec-l2-go))
+(import ml_llm_pure_helpers :only (arg-or list-slice synth-tokens))
 
 ;; Raises a labelled error when a result pair is not (ok . val).
 (def- must ((label str) (r (pair sym any))) -> any
@@ -43,13 +44,6 @@
 ;; Raises unless cond is true; prints a PASS marker otherwise.
 (def- check! ((label str) (cond bool)) -> bool !io
   (if cond (progn (print (cat "[PASS] " label)) t) (error (cat "FAILED [" label "]"))))
-
-;; Returns the CLI option value after flag, or fallback.
-(def- arg-or ((args (list str)) (flag str) (fallback str)) -> str
-  (cond
-    ((or (null args) (null (cdr args))) fallback)
-    ((equal (car args) flag) (cadr args))
-    (t (arg-or (cdr args) flag fallback))))
 
 ;; Parses an integer CLI option with fallback.
 (def- arg-int ((args (list str)) (flag str) (fallback i64)) -> i64
@@ -63,10 +57,6 @@
 ;; Synthetic QLoRA config shared across 1-GPU, TP=4, and TP=4xDP=2.
 (def- synth-qcfg () -> ql/QloraConfig
   (ql/make-qloraconfig 16 2.0 128 t 0.0001 0.9 0.999 0.00000001 0.01 1.0 64))
-
-;; Builds deterministic synthetic tokens of length n modulo vocab.
-(def- synth-tokens ((i i64) (n i64) (v i64) (seed i64) (acc (list i64))) -> (list i64)
-  (if (fx>= i n) (reverse acc) (synth-tokens (fx+ i 1) n v seed (cons (fxmod (fx+ (fx* i 37) seed) v) acc))))
 
 ;; Builds prompt-masked synthetic targets for b sequences with unequal valid counts per sequence (tests DP weighting!).
 (def- synth-masked-targets ((b i64) (seq i64) (v i64) (seed i64) (acc (list i64))) -> (list i64)
@@ -93,13 +83,6 @@
     (let* ((m (fxmod i 4))
            (d (cond ((fx= m 0) 0.05) ((fx= m 1) -0.05) ((fx= m 2) 0.45) (t -0.45))))
       (build-lp-old-from-theta lpt (fx+ i 1) n (cons (f64+ (f64 (at lpt i)) d) acc)))))
-
-;; Slices elements [start, start+count) from an i64 list.
-(def- slice-i64 ((xs (list i64)) (start i64) (count i64) (i i64) (acc (list i64))) -> (list i64)
-  (cond
-    ((or (null xs) (fx>= i (fx+ start count))) (reverse acc))
-    ((fx< i start) (slice-i64 (cdr xs) start count (fx+ i 1) acc))
-    (t (slice-i64 (cdr xs) start count (fx+ i 1) (cons (car xs) acc)))))
 
 ;; Slices elements [start, start+count) from an f64 list.
 (def- slice-f64 ((xs (list f64)) (start i64) (count i64) (i i64) (acc (list f64))) -> (list f64)
@@ -490,10 +473,10 @@
                         (let* ((mesh (must "init mesh" (ql70/qlora70-init-mesh! sess rank world tp dp port tag)))
                                (b-loc (fx/ 8 dp)) (m-loc (fx* b-loc 32))
                                (off (fx* (ql70/qloramesh-dp-rank mesh) m-loc))
-                               (dpo-toks (slice-i64 (synth-tokens 0 256 512 17 nil) off m-loc 0 nil))
-                               (dpo-tgts (slice-i64 (synth-masked-targets 8 32 512 17 nil) off m-loc 0 nil))
-                               (grpo-toks (slice-i64 (synth-tokens 0 256 512 53 nil) off m-loc 0 nil))
-                               (grpo-tgts (slice-i64 (synth-masked-targets 8 32 512 53 nil) off m-loc 0 nil))
+                               (dpo-toks (list-slice (synth-tokens 0 256 512 17 nil) off m-loc 0 nil))
+                               (dpo-tgts (list-slice (synth-masked-targets 8 32 512 17 nil) off m-loc 0 nil))
+                               (grpo-toks (list-slice (synth-tokens 0 256 512 53 nil) off m-loc 0 nil))
+                               (grpo-tgts (list-slice (synth-masked-targets 8 32 512 53 nil) off m-loc 0 nil))
                                (adv-all (rl70/rl70-expand-seq-adv (list 1.35 0.65 -0.25 -0.45 1.15 0.55 -0.20 -0.50) 32))
                                (grpo-adv (slice-f64 adv-all off m-loc 0 nil))
                                (grpo-lpo (slice-f64 (read-f64-lines (cat dir "/grpo_lp_old.txt")) off m-loc 0 nil)))

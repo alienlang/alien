@@ -30,6 +30,8 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_pure_helpers :only (copy-f32-loop exact-f32-eq f2 f64-abs fill-const! hdata nan-p))
+(import ml_recsys_perf_str_pure_helpers :only (ptx-for-arch))
 
 ;; Fails the test with a descriptive label.
 (def- check ((label str) (pass bool)) -> bool
@@ -40,32 +42,8 @@
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
     (error (cat "m13_cr17_seq_sweep2_test " label ": " (format-sexp r)))))
 
-;; Absolute value.
-(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
-
 ;; Larger of two f64.
 (def- fmax ((a f64) (b f64)) -> f64 (if (f64< a b) b a))
-
-;; True when x is NaN.
-(def- isnan-p ((x f64)) -> bool (not (f64= x x)))
-
-;; Non-negative f64 formatted to 2 decimal places.
-(def- f2 ((x f64)) -> str
-  (let* ((sc (f64->int (f64+ (f64* (if (f64< x 0.0) 0.0 x) 100.0) 0.5))) (fr (fxmod sc 100)))
-    (cat (str (fx/ sc 100)) "." (if (fx< fr 10) "0" "") (str fr))))
-
-;; Deterministic LCG step.
-(def- lcg ((x i64)) -> i64 (fxmod (fx+ (fx* x 1103515245) 12345) 2147483648))
-
-;; Deterministic test vector with exact dyadic values representable in bf16/f16/f32.
-(def- hdata ((seed i64) (n i64)) -> f32-vec
-  (hdata-fill! (f32-vec-make n 0.0) 0 n seed))
-
-;; Tail loop filling hdata.
-(def- hdata-fill! ((v !f32-vec) (i i64) (n i64) (x i64)) -> !f32-vec
-  (if (fx>= i n) v
-    (let (((v1 !f32-vec) (put v i (f64* 0.125 (f64 (fx- (fxmod (fxshr x 7) 17) 8))))))
-      (hdata-fill! v1 (fx+ i 1) n (lcg x)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: --caps none, 0 !dyn, routing checks, guards, ptxas -v (sm_80/86/90/100)
@@ -158,12 +136,6 @@
     (cond ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
           ((not (null p0)) p0)
           (t nil))))
-
-;; Rewrites .target sm_80 -> .target sm_90 for native sm_90/sm_100 compilation.
-(def- ptx-for-arch ((ptx str) (arch str)) -> str
-  (if (or (equal arch "sm_90") (equal arch "sm_100"))
-    (s/replace-all (s/replace-all ptx ".version 7.4" ".version 8.0") ".target sm_80" ".target sm_90")
-    ptx))
 
 ;; Certifies one PTX source against one SM target: 0 stack, 0 spill, 0 warnings.
 (def- ptxas-one! ((ptxas str) (dir str) (label str) (ptx str) (arch str)) -> bool (!fs !exec !try)
@@ -313,13 +285,7 @@
 ;; Max absolute error between two f32-vecs over [0, n).
 (def- max-diff ((a f32-vec) (b f32-vec) (i i64) (n i64) (acc f64)) -> f64
   (if (fx>= i n) acc
-    (max-diff a b (fx+ i 1) n (fmax acc (fabs (f64- (at a i) (at b i)))))))
-
-;; True iff two f32-vecs are bit-for-bit equal over [0, n).
-(def- exact-eq-p ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
-  (cond ((fx>= i n) t)
-        ((not (f64= (at a i) (at b i))) nil)
-        (t (exact-eq-p a b (fx+ i 1) n))))
+    (max-diff a b (fx+ i 1) n (fmax acc (f64-abs (f64- (at a i) (at b i)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 2: Live CUDA parity, edge cases, +2B scalar, A/B/A replay, 719 traps, timings
@@ -429,8 +395,8 @@
 ;; Max relative error |a - b| / max(1.0, |b|) over [0, n).
 (def- max-rel-diff ((a f32-vec) (b f32-vec) (i i64) (n i64) (acc f64)) -> f64
   (if (fx>= i n) acc
-    (let* ((bv (at b i)) (den (fmax 1.0 (fabs bv))))
-      (max-rel-diff a b (fx+ i 1) n (fmax acc (f64/ (fabs (f64- (at a i) bv)) den))))))
+    (let* ((bv (at b i)) (den (fmax 1.0 (f64-abs bv))))
+      (max-rel-diff a b (fx+ i 1) n (fmax acc (f64/ (f64-abs (f64- (at a i) bv)) den))))))
 
 ;; Tests zero-variance row + NaN row edge cases on ln_bwd_full.
 (def- test-edge-cases! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
@@ -447,28 +413,17 @@
     ;; Row 0 (zero-variance) must match FP64 reference within bf16 relative precision (<= 2%)
     (check (cat "zero-var row 0 parity rel=" (str rel0)) (f64< rel0 2.0e-2))
     ;; Row 1 (NaN) must propagate NaN without corrupting Row 2
-    (check "NaN row 1 propagates NaN" (isnan-p (at vdx cols)))
-    (check "Row 2 after NaN row stays finite" (not (isnan-p (at vdx (fx* 2 cols)))))
+    (check "NaN row 1 propagates NaN" (nan-p (at vdx cols)))
+    (check "Row 2 after NaN row stays finite" (not (nan-p (at vdx (fx* 2 cols)))))
     t))
 
 ;; Copies an f32-vec to a mutable !f32-vec.
 (def- copy-f32-vec ((src f32-vec)) -> !f32-vec
   (copy-f32-loop src (f32-vec-make (len src) 0.0) 0 (len src)))
 
-;; Tail loop of copy-f32-vec.
-(def- copy-f32-loop ((src f32-vec) (dst !f32-vec) (i i64) (n i64)) -> !f32-vec
-  (if (fx>= i n) dst
-    (let (((d1 !f32-vec) (put dst i (at src i))))
-      (copy-f32-loop src d1 (fx+ i 1) n))))
-
 ;; Sets row r [r*cols .. (r+1)*cols) to val.
 (def- set-const-row! ((v !f32-vec) (r i64) (cols i64) (val f64)) -> !f32-vec
-  (set-const-loop! v (fx* r cols) (fx* (fx+ r 1) cols) val))
-
-;; Tail loop of set-const-row!.
-(def- set-const-loop! ((v !f32-vec) (i i64) (end i64) (val f64)) -> !f32-vec
-  (if (fx>= i end) v
-    (let (((v1 !f32-vec) (put v i val))) (set-const-loop! v1 (fx+ i 1) end val))))
+  (fill-const! v (fx* r cols) (fx* (fx+ r 1) cols) val))
 
 ;; Tests A/B/A bit-exact replay determinism for ln_bwd_full.
 (def- test-aba-replay! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
@@ -478,9 +433,9 @@
          (r1 (run-lnb-raw! sess 'bf16 dya xa wa rows cols 1.0e-5 nil))
          (_b (run-lnb-raw! sess 'bf16 dyb xb wb rows cols 1.0e-5 nil))
          (r2 (run-lnb-raw! sess 'bf16 dya xa wa rows cols 1.0e-5 nil)))
-    (check "A/B/A dx exact" (exact-eq-p (at r1 0) (at r2 0) 0 n))
-    (check "A/B/A dw exact" (exact-eq-p (at r1 1) (at r2 1) 0 cols))
-    (check "A/B/A db exact" (exact-eq-p (at r1 2) (at r2 2) 0 cols))
+    (check "A/B/A dx exact" (exact-f32-eq (at r1 0) (at r2 0) 0 n))
+    (check "A/B/A dw exact" (exact-f32-eq (at r1 1) (at r2 1) 0 cols))
+    (check "A/B/A db exact" (exact-f32-eq (at r1 2) (at r2 2) 0 cols))
     t))
 
 ;; True iff a CUDA device trap (code 719) poisoned the daemon session (ERR_SESSION_POISONED).

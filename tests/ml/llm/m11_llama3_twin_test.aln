@@ -17,24 +17,12 @@
 (import sh :as sh)
 (import ml.runtime :as rt)
 (import ml.llama3_70b_tp4 :as l3)
+(import ml_llm_effect_helpers :only (spawn-ranks))
+(import ml_llm_pure_helpers :only (check line opt prompt take vec-bits))
 
 ;; Turns a failed operation into a test failure with its label and daemon response.
 (def- must ((label str) (result (pair sym any))) -> any
   (if (eq (car result) 'ok) (cdr result) (error (cat label " failed. " (str (cdr result))))))
-
-;; Stops the test at the first violated invariant.
-(def- check ((label str) (passed bool)) -> bool
-  (if passed t (error label)))
-
-;; Value after key in args, or fallback.
-(def- opt ((args (list str)) (key str) (fallback str)) -> str
-  (cond ((null args) fallback)
-        ((equal (car args) key) (if (null (cdr args)) (error (cat "missing value for " key)) (car (cdr args))))
-        (t (opt (cdr args) key fallback))))
-
-;; The 37-token prompt (fixture vocabulary 1024).
-(def- prompt ((i i64) (acc (list i64))) -> (list i64)
-  (if (fx>= i 37) (reverse acc) (prompt (fx+ i 1) (cons (fxmod (fx+ 11 (fx* i 97)) 1024) acc))))
 
 ;; n greedy decode steps after `first`: the token list including first.
 (def- decode ((sess rt/RtSession) (n i64) (acc (list i64))) -> (list i64) (!io !net !try)
@@ -46,10 +34,6 @@
     nil
     (let ((v (must "download logits" (rt/rt-download-bf16 sess (must "logits handle" (l3/l3-logits! sess))))))
       (vec-bits v 0 (f32-vec-len v) nil))))
-
-;; Values of v[i..n) scaled to exact integers (bf16 values times 2^24), reversed onto acc.
-(def- vec-bits ((v f32-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
-  (if (fx>= i n) acc (vec-bits v (fx+ i 1) n (cons (f64->int (f64* (f32-vec-ref v i) 16777216.0)) acc))))
 
 ;; Reference tokens (then the last step's logits): token-by-token prefill then 12 decode steps on a B = 1 engine with
 ;; INIT options opts.
@@ -81,18 +65,6 @@
     (must "close lender" (l3/l3-close! sess))
     toks))
 
-;; First n elements of xs.
-(def- take ((xs (list i64)) (n i64)) -> (list i64)
-  (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))
-
-;; Formats tokens as one line.
-(def- line ((xs (list i64))) -> str
-  (string-join (map-strs xs) " "))
-
-;; Decimal strings of xs.
-(def- map-strs ((xs (list i64))) -> (list str)
-  (if (null xs) nil (cons (str (car xs)) (map-strs (cdr xs)))))
-
 ;; One rank: the three runs and their checks; prints "RANK r TOKENS ..." for the coordinator's consensus check.
 (def- rank-main ((rank i64) (port i64) (runtime str)) -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((sess (must "start CUDA rank" (rt/rt-start-device runtime "cuda" rank)))
@@ -112,15 +84,6 @@
     (check "daemon shutdown failed" (fx= (must "stop CUDA daemon" (rt/rt-stop sess)) 0))
     (print (cat "RANK " (str rank) " TOKENS " (line (take ref 13)) " LOGITS " (str (fx- (length ref) 13))))
     0))
-
-;; Spawns the four ranks.
-(def- spawn-ranks ((self str) (port i64) (runtime str) (rank i64) (acc (list i64))) -> (list i64) !exec
-  (if (fx= rank 4)
-    (reverse acc)
-    (spawn-ranks self port runtime (fx+ rank 1)
-                 (cons (proc-spawn (list self "--call" "main" "--" "--rank" (str rank) "--port" (str port) "--runtime"
-                                         runtime))
-                       acc))))
 
 ;; Reaps every worker: (exit code . first output line) per rank.
 (def- wait-ranks ((ps (list i64)) (acc (list any))) -> (list any) !exec

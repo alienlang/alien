@@ -21,6 +21,8 @@
 (import ml.recsys_overlap_sched :as os)
 (import ml.recsys_sharded_4gpu :as rs4)
 (import ml.recsys_sharded_overlap :as rso)
+(import ml_common_helpers :only (find-daemon!))
+(import ml_recsys_perf_pure_helpers :only (cli-get f64-abs))
 
 ;; Fails the test with a diagnostic message.
 (def- check ((msg str) (ok bool)) -> bool
@@ -31,9 +33,6 @@
   (if (and (pairp r) (eq (car r) 'ok))
     (cdr r)
     (error (cat "m13_cr18_nccl_overlap_test " msg ": " (format-sexp r)))))
-
-;; Absolute value of an f64.
-(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; True iff a and b are finite and |a - b| <= tol.
 (def- near-p ((a f64) (b f64) (tol f64)) -> bool
@@ -72,13 +71,6 @@
       (let* ((tok (map-get-or (cdr r) "active_handles" ""))
              (v (if (equal tok "") nil (s/parse-int-strict tok))))
         (if (null v) -1 v)))))
-
-;; Parses --flag value from argv list, returning default if absent.
-(def- cli-get ((args (list str)) (flag str) (defv str)) -> str
-  (cond
-    ((or (null args) (null (cdr args))) defv)
-    ((equal (car args) flag) (car (cdr args)))
-    (t (cli-get (cdr args) flag defv))))
 
 ;; Picks an ephemeral port in [20000, 59999] from nanosecond clock entropy.
 (def- pick-port! () -> i64 !io
@@ -773,14 +765,6 @@
               (print "[PASS] Gate 3: compute-sanitizer W=1 + live W=2 overlapped NCCL memcheck (0) + racecheck (0) + initcheck (0)"))
             (print "[PASS] Gate 3: compute-sanitizer W=1 memcheck (0) + racecheck (0) + initcheck (0) (W=2 skipped: <2 GPUs)"))
           t)))))
-
-;; Resolves CUDA daemon binary via ALIEN_ML_RT_BIN or rt-build-daemon.
-(def- find-daemon! () -> str (!io !fs !fs-ro !exec !try)
-  (let ((env (sh/getenv-or "ALIEN_ML_RT_BIN" "__UNSET__")))
-    (if (not (equal env "__UNSET__"))
-      env
-      (let ((r (rt/rt-build-daemon "." nil)))
-        (if (and (pairp r) (eq (car r) 'ok)) (cdr r) "")))))
 
 ;; Entry point: dispatches worker roles or runs Gates 1, 2, and 3 with xa-try cleanup.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)

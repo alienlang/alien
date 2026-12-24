@@ -15,6 +15,8 @@
 ;;; spawn site only; thread leaks and "possibly lost" blocks anywhere else in the C runtime still fail the run.
 
 (import str :as s)
+(import ml_ffi_effect_helpers :only (cs rd))
+(import ml_ffi_pure_helpers :only (to-i32 toks-bytes umax))
 
 ;; Suite tag used in fail-closed assertion messages.
 (def- suite-tag () -> str "m20_rt_cpu_sess")
@@ -32,9 +34,6 @@
 ;; Fail-closed assertion helper.
 (def- check! ((ok bool) (msg str)) -> bool !io
   (if ok t (progn (print-err (cat "FAIL " (suite-tag) ": " msg)) (error msg))))
-
-;; Returns UINT64_MAX (2^64 - 1).
-(def- umax () -> int (u64- 0 1))
 
 ;; Checked calloc wrapper failing closed on OOM.
 (def- alloc! ((n i64) (sz i64) (what str)) -> int (!io !ffi)
@@ -57,16 +56,6 @@
 
 ;; Returns the address of a registered C hook function.
 (def- hook ((nm str)) -> i64 (!io !ffi) (k (cat "fn:c6a_" nm)))
-
-;; Converts an unsigned 32-bit value into the signed i32 range accepted by ffi-write-i32.
-(def- to-i32 ((v int)) -> int (if (>= v 2147483648) (- v 4294967296) v))
-
-;; Reads a w-byte unsigned integer at p + off.
-(def- rd ((p int) (off i64) (w i64)) -> int !ffi
-  (cond ((= w 1) (ffi-read-u8 p off))
-        ((= w 2) (ffi-read-u16 p off))
-        ((= w 4) (ffi-read-u32 p off))
-        (t (ffi-read-u64 p off))))
 
 ;; Writes a w-byte integer at p + off; negative values wrap two's complement.
 (def- wr! ((p int) (off i64) (w i64) (v int)) -> any !ffi
@@ -104,14 +93,6 @@
   (let ((n (len sv)))
     (if (fx> n 0) (ffi-write-bytes dst n sv) nil)
     (ffi-write-u8 dst n 0)))
-
-;; Reads a NUL-terminated C string of at most cap bytes (empty when NULL).
-(def- cs ((p int) (cap i64)) -> str !ffi
-  (if (= p 0) "" (or (ffi-read-cstr p cap) "")))
-
-;; Byte size of a token list when packed as NUL-terminated strings.
-(def- toks-bytes ((ts (list str)) (acc i64)) -> i64
-  (if (null ts) acc (toks-bytes (cdr ts) (fx+ acc (fx+ (len (car ts)) 1)))))
 
 ;; Fills the char*[] header and packed string area for toks-new.
 (def- toks-fill! ((arr int) (sp int) (i i64) (ts (list str))) -> any !ffi

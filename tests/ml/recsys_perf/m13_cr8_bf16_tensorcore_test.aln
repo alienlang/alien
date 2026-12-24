@@ -29,6 +29,9 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_common_pure_helpers :only (rnd rnd-lens))
+(import ml_recsys_perf_pure_helpers :only (f64-abs iv iv32 nans offs-of want))
+(import ml_recsys_perf_str_pure_helpers :only (field))
 
 ;; Fails the gate with its assertion label.
 (def- check ((label str) (pass bool)) -> bool
@@ -42,37 +45,6 @@
 ;; Deterministic data
 ;; ---------------------------------------------------------------------------
 
-;; n f32 values in (-scale, scale), or in [0, scale) when pos is true.
-(def- rnd ((seed i64) (n i64) (scale f64) (pos bool)) -> f32-vec
-  (let (((v !f32-vec) (f32-vec-make n 0.0)))
-    (rnd-fill! v 0 n (mh/lcg (fx+ seed 7)) scale pos)))
-
-;; Tail loop of rnd.
-(def- rnd-fill! ((v !f32-vec) (i i64) (n i64) (x i64) (scale f64) (pos bool)) -> !f32-vec
-  (if (fx>= i n)
-    v
-    (let* ((u (f64/ (f64 x) 2147483647.0))
-           ((v1 !f32-vec) (put v i (f64* scale (if pos u (f64- (f64* 2.0 u) 1.0))))))
-      (rnd-fill! v1 (fx+ i 1) n (mh/lcg x) scale pos))))
-
-;; i64-vec from a list.
-(def- iv ((xs (list i64))) -> i64-vec
-  (let (((v !i64-vec) (i64-vec-make (length xs) 0)))
-    (iv-fill! v 0 xs)))
-
-;; Tail loop of iv.
-(def- iv-fill! ((v !i64-vec) (i i64) (xs (list i64))) -> !i64-vec
-  (if (null xs) v (let (((v1 !i64-vec) (put v i (car xs)))) (iv-fill! v1 (fx+ i 1) (cdr xs)))))
-
-;; i32-vec from a list.
-(def- iv32 ((xs (list i64))) -> i32-vec
-  (let (((v !i32-vec) (i32-vec-make (length xs) 0)))
-    (iv32-fill! v 0 xs)))
-
-;; Tail loop of iv32.
-(def- iv32-fill! ((v !i32-vec) (i i64) (xs (list i64))) -> !i32-vec
-  (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (iv32-fill! v1 (fx+ i 1) (cdr xs)))))
-
 ;; max_i |a - b| / (1 + |b|); length mismatches and NaN mismatches count as 1e30 (NaN == NaN is a match).
 (def- max-rel ((a f32-vec) (b f32-vec) (i i64) (best f64)) -> f64
   (cond
@@ -85,14 +57,6 @@
                        (t (f64/ ae (f64+ 1.0 (if (f64< y 0.0) (f64- 0.0 y) y))))))
               (d2 (if (f64= d d) d 1.0e30)))
          (max-rel a b (fx+ i 1) (if (f64> d2 best) d2 best))))))
-
-;; Reads integer key=value from a PLAN_INFO payload, or -1.
-(def- field ((payload str) (key str)) -> i64
-  (let* ((kw (cat key "=")) (i (string-find payload kw 0)))
-    (if (fx< i 0) -1
-      (let* ((st (fx+ i (len kw))) (j (string-find payload " " st))
-             (v (s/parse-int-strict (sub payload st (if (fx< j 0) (len payload) j)))))
-        (if (null v) -1 v)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: ptxas certification and kernel generator checks
@@ -369,14 +333,6 @@
 (def- copy-f32! ((dst !f32-vec) (src f32-vec) (i i64) (n i64)) -> !f32-vec
   (if (fx>= i n) dst (let (((d1 !f32-vec) (put dst i (f32-vec-ref src i)))) (copy-f32! d1 src (fx+ i 1) n))))
 
-;; Prefix offsets of a length list.
-(def- offs-of ((lens (list i64)) (acc i64) (out (list i64))) -> (list i64)
-  (if (null lens) (reverse (cons acc out)) (offs-of (cdr lens) (fx+ acc (car lens)) (cons acc out))))
-
-;; n lengths in [1, s] (deterministic).
-(def- rnd-lens ((seed i64) (n i64) (s i64) (acc (list i64))) -> (list i64)
-  (if (fx<= n 0) acc (rnd-lens (mh/lcg seed) (fx- n 1) s (cons (fx+ 1 (fxmod (fx/ seed 13) s)) acc))))
-
 ;; One bf16 HSTU case: bias 0 none, 1 rel (bias_H = H), 2 rel (bias_H = 1); bad-t picks the tensor (0 Q, 1 K, 2 V,
 ;; 3 dO, -1 none) that gets a NaN (bad-k 1) or +Inf (bad-k 2) at element bad-at.
 (struct Hc (label str) (b i64) (s i64) (h i64) (d i64) (bias i64) (causal bool) (norm i64) (lens (list i64))
@@ -435,11 +391,6 @@
          (raw (ok "bytes" (rt/rt-download-bytes sess h))))
     (mh/free-all! sess (list h))
     (cons g raw)))
-
-;; Number of NaN entries.
-(def- nans ((a f32-vec) (i i64) (acc i64)) -> i64
-  (if (fx>= i (f32-vec-len a)) acc
-    (nans a (fx+ i 1) (if (f64= (f64 (f32-vec-ref a i)) (f64 (f32-vec-ref a i))) acc (fx+ acc 1)))))
 
 ;; NaN positions agree (same count and both NaN wherever either is).
 (def- same-nans ((a f32-vec) (b f32-vec) (i i64)) -> bool
@@ -684,12 +635,8 @@
 (def- ulp-diff ((a f32-vec) (b f32-vec) (i i64) (cnt i64) (worst f64)) -> (pair i64 f64)
   (if (fx>= i (f32-vec-len a)) (cons cnt worst)
     (let* ((x (f64 (f32-vec-ref a i))) (y (f64 (f32-vec-ref b i))) (same (or (f64= x y) (and (not (f64= x x)) (not (f64= y y)))))
-           (e (if same 0.0 (f64/ (abs-f (f64- x y)) (f64+ 1.0e-30 (abs-f y))))))
+           (e (if same 0.0 (f64/ (f64-abs (f64- x y)) (f64+ 1.0e-30 (f64-abs y))))))
       (ulp-diff a b (fx+ i 1) (if same cnt (fx+ cnt 1)) (if (f64> e worst) e worst)))))
-
-;; Absolute value.
-(def- abs-f ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; One problem: the 16-bit kernel against the CR6 f32 kernel on the widened inputs, rounded to dt (equal except
 ;; where the f64 statistics differ in their last bit and the f32 result sits on a 16-bit rounding tie).
@@ -903,10 +850,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Drivers
 ;; ---------------------------------------------------------------------------
-
-;; True when the ALIEN_ML_CR8_ONLY selection only is empty or names this gate (tbe, hstu, gemm, ln, e2e).
-(def- want ((only str) (gate str)) -> bool
-  (or (equal only "") (equal only gate)))
 
 ;; Every live gate, with leak checks on both daemons.
 (def- live-suite! ((cpu rt/RtSession) (gpu rt/RtSession) (cr6 rt/RtSession) (only str)) -> bool (!io !fs !fs-ro !net !try)

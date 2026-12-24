@@ -17,6 +17,7 @@
 (import ml.cuda_graph :as cg)
 (import ml.math_pure :as mp)
 (import ml.qwen3_tts_serve :as tts)
+(import ml_cpu_pure_helpers :only (lsum))
 
 ;; Asserts cond-ok, printing PASS or raising on failure.
 (def check! ((name str) (cond-ok bool)) -> bool !io
@@ -316,7 +317,6 @@
   (if (fx< j j0) acc (wscores v t0 h hh sc j0 (fx- j 1) (cons (f64* sc (wdot v t0 j h hh 0 0.0)) acc))))
 (def lmax ((xs (list f64)) (m f64)) -> f64 (if (null xs) m (lmax (cdr xs) (if (f64< m (car xs)) (car xs) m))))
 (def lexp ((xs (list f64)) (m f64) (acc (list f64))) -> (list f64) (if (null xs) (reverse acc) (lexp (cdr xs) m (cons (mp/exp (f64- (car xs) m)) acc))))
-(def lsum ((xs (list f64)) (a f64)) -> f64 (if (null xs) a (lsum (cdr xs) (f64+ a (car xs)))))
 ;; Output dims d of (t, h): sum_j p_j v[j] (es in key order j0..t).
 (def wout ((v f32-vec) (o f32-vec) (t0 i64) (h i64) (hh i64) (j0 i64) (es (list f64)) (l f64) (d i64) (sp f64) (se f64)) -> (pair f64 f64)
   (if (fx>= d 64) (cons sp se)

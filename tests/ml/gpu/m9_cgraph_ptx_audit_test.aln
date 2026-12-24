@@ -15,6 +15,8 @@
 (import ml.runtime_build :as rb)
 (import ml.exec_rt :as xrt)
 (import ml.cuda_graph :as cg)
+(import ml_gpu_test_helpers :only (assert-eq))
+(import ml_gpu_pure_helpers :only (count-sub))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers
@@ -25,13 +27,6 @@
   (if cond-val
     t
     (error (cat "ASSERTION FAILED (expected true): " name))))
-
-;; Raises unless expected and actual are structurally equal.
-(def- assert-eq ((name str) (expected any) (actual any)) -> bool
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
-                " got " (format-sexp actual)))))
 
 ;; Unwraps an (ok . val) result or raises.
 (def- assert-ok ((name str) (res any)) -> any
@@ -972,7 +967,7 @@
     (assert-true "half kernels never form a 32-bit global thread index"
                  (not (strx/contains half "mad.lo.u32")))
     (assert-eq "all 15 half kernels form a 64-bit global thread index" 15
-               (count-occ half "mad.lo.u64 " 0 0))
+               (count-sub half "mad.lo.u64 " 0 0))
     (assert-true "fill_u64 and adam_step use 64-bit indices" (not (strx/contains recsys "mad.lo.u32")))
     ;; f64 narrowing must round once, matching rt_f64_to_f16/rt_f64_to_bf16 bit-for-bit.
     (assert-true "f64->f16 converts directly" (strx/contains half "cvt.rn.f16.f64 "))
@@ -1005,11 +1000,6 @@
           (ptxas-clean! ptxas rp "sm_90")
           (print "  [OK] built-in half + recsys PTX assemble for sm_80/sm_90 with 0 errors and 0 spills"))))
     t))
-
-;; Counts non-overlapping occurrences of needle in hay starting at pos.
-(def- count-occ ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-occ hay needle (fx+ i (len needle)) (fx+ acc 1)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Entry point

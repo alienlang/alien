@@ -1,0 +1,19 @@
+;; ML ffi tests: shared typed effectful helpers (deduplicated from sibling suites).
+(module ml_ffi_bin_codec_effect_helpers
+  (export
+    get-f32 pack-f32-list! put-f32!)
+
+  (import ml.bin_codec :as bc)
+  (import ml_ffi_effect_helpers :only (get-u32-le put-u32-le!))
+
+  ;; Reads a single-precision float at p+off.
+  (def get-f32 ((p i64) (off i64)) -> f64 !ffi
+    (bc/bits-to-f32 (get-u32-le p off)))
+
+  ;; Packs a list of f64 into a native f32 buffer and uploads as RT_FFI_F32.
+  (def pack-f32-list! ((p i64) (xs (list f64)) (i i64)) -> bool !ffi
+    (if (null xs) t (progn (put-f32! p (fx* i 4) (car xs)) (pack-f32-list! p (cdr xs) (fx+ i 1)))))
+
+  ;; Writes a single-precision float at p+off.
+  (def put-f32! ((p i64) (off i64) (v f64)) -> bool !ffi
+    (put-u32-le! p off (bc/f32-to-bits v))))

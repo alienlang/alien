@@ -10,6 +10,8 @@
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import ml_ffi_test_helpers :only (find-tool))
+(import ml_ffi_str_effect_helpers :only (check-elf-all-hidden! collect-objs-syms obj-global-syms))
+(import ml_ffi_str_pure_helpers :only (parse-nm-posix-syms))
 
 ;; Pure-Alien C-ABI externs and low-level memory helpers for Wave 4E leaves.
 (def- driver-preamble () -> str
@@ -346,26 +348,9 @@
       "}")
     "\n"))
 
-;; Parses the symbol name (first whitespace token) from each POSIX `-P` nm line into a list.
-(def- parse-nm-posix-syms ((lines (list str)) (acc (list str))) -> (list str)
-  (if (null lines)
-    (reverse acc)
-    (let ((toks (s/split-ws (car lines))))
-      (if (null toks)
-        (parse-nm-posix-syms (cdr lines) acc)
-        (parse-nm-posix-syms (cdr lines) (cons (car toks) acc))))))
-
 ;; Builds a hash set of dynamic symbol names for O(1) leak lookups.
 (def- sym-set-from ((syms (list str)) (acc (map str bool))) -> (map str bool)
   (if (null syms) acc (sym-set-from (cdr syms) (put acc (car syms) t))))
-
-;; Extracts defined global symbol names from an ELF64/Mach-O object via POSIX `nm -P`.
-(def- obj-global-syms ((obj str) (darwin bool)) -> (list str) (!io !exec)
-  (let* ((cmd (if darwin (list "nm" "-gU" "-P" obj) (list "nm" "--defined-only" "-g" "-P" obj)))
-         (r (sh/exec-cmd cmd "")))
-    (if (fx= (at r 0) 0)
-      (parse-nm-posix-syms (s/split-lines (at r 1)) nil)
-      (error (cat "nm defined globals failed on " obj ": " (at r 2))))))
 
 ;; Returns any symbol in leaf-syms present in dyn-set (checking both raw and leading-'_' spellings) in O(S).
 (def- check-leaks ((leaf-syms (list str)) (dyn-set (map str bool)) (acc (list str))) -> (list str)
@@ -376,25 +361,6 @@
         (check-leaks (cdr leaf-syms) dyn-set (cons sym acc))
         (check-leaks (cdr leaf-syms) dyn-set acc)))))
 
-;; Filters paths to existing regular files without effectful closures.
-(def- filter-existing-files ((ps (list str)) (acc (list str))) -> (list str) !fs-ro
-  (if (null ps) (reverse acc)
-    (filter-existing-files (cdr ps) (if (sh/file-p (car ps)) (cons (car ps) acc) acc))))
-
-;; Collects all defined global symbols across a list of .o files.
-(def- collect-objs-syms ((objs (list str)) (darwin bool) (acc (list str))) -> (list str) (!io !exec)
-  (if (null objs) acc
-    (collect-objs-syms (cdr objs) darwin (append acc (obj-global-syms (car objs) darwin)))))
-
-;; Verifies every defined global symbol in ELF64 object obj has STV_HIDDEN visibility via readelf.
-(def- check-elf-all-hidden! ((re str) (obj str)) -> bool (!io !exec)
-  (let* ((r (sh/exec-cmd (list re "-sW" obj) ""))
-         (lines (s/split-lines (at r 1)))
-         (bad (find-non-hidden-elf-globals lines nil)))
-    (if (and (fx= (at r 0) 0) (null bad))
-      t
-      (progn (print-err (cat "[FAIL] non-HIDDEN global symbols in " obj ": " (string-join bad ", "))) nil))))
-
 ;; Splits flag tokens into (defs . objs) where defs start with '-' and objs do not.
 (def- split-defs-objs ((xs (list str)) (ds (list str)) (os (list str))) -> (pair (list str) (list str))
   (if (null xs) (cons (reverse ds) (reverse os))
@@ -402,18 +368,6 @@
       (if (s/starts-with x "-")
         (split-defs-objs (cdr xs) (cons x ds) os)
         (split-defs-objs (cdr xs) ds (cons x os))))))
-
-;; Scans readelf -sW lines for defined GLOBAL symbols whose visibility column is not HIDDEN.
-(def- find-non-hidden-elf-globals ((lines (list str)) (acc (list str))) -> (list str)
-  (if (null lines)
-    (reverse acc)
-    (let ((toks (s/split-ws (car lines))))
-      (if (and (fx>= (length toks) 8)
-               (equal (nth 4 toks) "GLOBAL")
-               (not (equal (nth 6 toks) "UND"))
-               (not (equal (nth 5 toks) "HIDDEN")))
-        (find-non-hidden-elf-globals (cdr lines) (cons (cat (nth 7 toks) "(" (nth 5 toks) ")") acc))
-        (find-non-hidden-elf-globals (cdr lines) acc)))))
 
 ;; Checks zero undefined symbols on W4E + RecSys .o files, HIDDEN visibility on all 3, and builds a fresh
 ;; libalien_ml_rt shared library in tmp (never relying on a prebuilt or stale ext/ml/build/libalien_ml_rt.so)

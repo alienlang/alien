@@ -24,11 +24,8 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime_build :as rb)
-
-;; Resolves a repo-local tool under build/ or falls back to PATH.
-(def- find-tool ((name str)) -> str (!fs-ro !exec)
-  (let ((local (sh/path-join "build" name)))
-    (if (sh/exec-p local) local (or (sh/which name) name))))
+(import ml_root_effect_helpers :only (find-tool))
+(import ml_root_pure_helpers :only (b1 find-leaked-sym patch-bytes rd-u16 rd-u32))
 
 ;; Asserts cond is true, raising a clear diagnostic error otherwise.
 (def- chk! ((msg str) (ok bool)) -> bool
@@ -47,17 +44,6 @@
 (def- x86-64-linux-p () -> bool (!exec)
   (let ((r (sh/exec-cmd (list "uname" "-m") "")))
     (and (not (darwin-host-p)) (fx= (at r 0) 0) (equal (s/trim (at r 1)) "x86_64"))))
-
-;; Reads an unsigned 16-bit little-endian integer from b at off.
-(def- rd-u16 ((b str) (off i64)) -> i64
-  (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
-
-;; Reads an unsigned 32-bit little-endian integer from byte string b at offset off.
-(def- rd-u32 ((b str) (off i64)) -> i64
-  (fxor (byte b off)
-        (fxor (fxshl (byte b (fx+ off 1)) 8)
-              (fxor (fxshl (byte b (fx+ off 2)) 16)
-                    (fxshl (byte b (fx+ off 3)) 24)))))
 
 ;; Exact 64-bit unsigned non-zero check on 8 little-endian bytes at b[off..off+7].
 (def- rd-u64-nz ((b str) (off i64)) -> bool
@@ -86,13 +72,9 @@
         (cons 'err "unterminated strtab entry")
         (cons 'ok (sub b st z))))))
 
-;; Returns a 1-byte string with byte value v & 0xFF.
-(def- byte1 ((v i64)) -> str
-  (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (fxand v 255))))
-
 ;; Returns a copy of byte string b with byte at off replaced by v & 0xFF.
 (def- patch-byte ((b str) (off i64) (v i64)) -> str
-  (cat (sub b 0 off) (byte1 v) (sub b (fx+ off 1) (len b))))
+  (cat (sub b 0 off) (b1 v) (sub b (fx+ off 1) (len b))))
 
 ;; Returns a copy of byte string b with 16-bit little-endian integer v written at off.
 (def- patch-u16 ((b str) (off i64) (v i64)) -> str
@@ -109,10 +91,6 @@
          (sb (strbuf-push-byte! sb (fxand (fxshr v 16) 255)))
          (sb (strbuf-push-byte! sb (fxand (fxshr v 24) 255))))
     (cat (sub b 0 off) (strbuf-to-str sb) (sub b (fx+ off 4) (len b)))))
-
-;; Returns a copy of byte string b with bytes [off, off + len(rep)) replaced by rep.
-(def- patch-slice ((b str) (off i64) (rep str)) -> str
-  (cat (sub b 0 off) rep (sub b (fx+ off (len rep)) (len b))))
 
 ;; Exact sorted global symbol manifest for each of the 3 Wave 7 leaf objects (19 + 13 + 3 = 35).
 (def- want-dl-syms () -> (list str)
@@ -493,7 +471,7 @@
          (r-sz63 (parse-elf64 (patch-byte eb (fx+ (fx+ shoff (fx* rela-sh 64)) 39) 128) 62 prefix want))
          ;; 4. ELF64 genuine cloned duplicate SHT_SYMTAB (valid sh_entsize==24, sh_link, sh_offset, sh_size).
          (sym-hdr-bytes (sub eb sym-hdr-off (fx+ sym-hdr-off 64)))
-         (r-dupsym (parse-elf64 (patch-slice eb (fx+ shoff (fx* dup-sh 64)) sym-hdr-bytes) 62 prefix want))
+         (r-dupsym (parse-elf64 (patch-bytes eb (fx+ shoff (fx* dup-sh 64)) sym-hdr-bytes) 62 prefix want))
          ;; 5. ELF64 global st_shndx == e_shnum (out of [1, e_shnum)).
          (r-shndx (parse-elf64 (patch-u16 eb (fx+ gsym 6) shnum) 62 prefix want))
          ;; 6. ELF64 global STT_OBJECT (st_info type = 1, keeping STB_GLOBAL).
@@ -559,15 +537,6 @@
       (if (or (get-or live k nil) (get-or live (cat "_" k) nil))
         (find-missing-sym (cdr ks) live)
         k))))
-
-;; Returns the first symbol from ks present in exp (with or without leading '_'), or "".
-(def- find-leaked-sym ((ks (list str)) (exp (map str bool))) -> str
-  (if (null ks)
-    ""
-    (let ((k (car ks)))
-      (if (or (get-or exp k nil) (get-or exp (cat "_" k) nil))
-        k
-        (find-leaked-sym (cdr ks) exp)))))
 
 ;; Checks nm -u output of compiled prod_lib obj for 35/35 W7 and 18/18 Wave 5 dlp_as_* live refs.
 (def- check-prod-liveness-obj! ((obj str) (tag str) (want-w7 (list str)) (want-w5 (list str))) -> bool (!io !fs-ro !exec)

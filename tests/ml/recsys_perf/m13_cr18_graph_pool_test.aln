@@ -23,24 +23,14 @@
 (import ml.recsys_auto_exec :as rae)
 (import ml.graph_bucket :as gb)
 (import ml.cuda_graph_pool :as cgp)
+(import ml_common_helpers :only (find-daemon!))
+(import ml_recsys_perf_pure_helpers :only (const-f64-list det-val f64-abs f64-list-eq-p make-f64-list))
+(import ml_recsys_perf_runtime_effect_helpers :only (download-f64! free-hs! upload-f64!))
+(import ml_recsys_perf_str_pure_helpers :only (has-code-dyn-p))
 
 ;; Asserts cond is true, raising a descriptive error otherwise.
 (def- check ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "FAIL: " msg))))
-
-;; Absolute value of an f64.
-(def- f64-abs ((v f64)) -> f64 (if (f64< v 0.0) (f64- 0.0 v) v))
-
-;; Deterministic pseudo-random f64 value in [-scale, scale].
-(def- det-val ((i i64) (seed i64) (scale f64)) -> f64
-  (let* ((x (fxmod (fx+ (fx* (fx+ i 1) 1103515245) (fx* seed 12345)) 65536))
-         (u (f64- (f64/ (f64 x) 32768.0) 1.0)))
-    (f64* u scale)))
-
-;; Builds a deterministic list of n f64 values.
-(def- make-f64-loop ((i i64) (n i64) (seed i64) (scale f64) (acc (list f64))) -> (list f64)
-  (if (fx>= i n) (reverse acc)
-    (make-f64-loop (fx+ i 1) n seed scale (cons (det-val i seed scale) acc))))
 
 ;; Builds a deterministic packed f32-vec of length n (zero cons allocations).
 (def- fill-f32v-loop ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> f32-vec
@@ -63,14 +53,6 @@
     1.0e9
     (f32v-max-diff-loop a b 0 (f32-vec-len a) 0.0)))
 
-;; Wrapper building a deterministic list of n f64 values.
-(def- make-f64-list ((n i64) (seed i64) (scale f64)) -> (list f64)
-  (make-f64-loop 0 n seed scale nil))
-
-;; Builds a constant list of n copies of v.
-(def- const-f64-list ((n i64) (v f64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (const-f64-list (fx- n 1) v (cons v acc))))
-
 ;; Max absolute difference between two equal-length f64 lists.
 (def- max-abs-diff ((a (list f64)) (b (list f64)) (mx f64)) -> f64
   (cond
@@ -78,41 +60,6 @@
     ((or (null a) (null b)) 1.0e9)
     (t (let ((d (f64-abs (f64- (car a) (car b)))))
          (max-abs-diff (cdr a) (cdr b) (if (f64> d mx) d mx))))))
-
-;; True when two f64 lists are bit-for-bit equal.
-(def- f64-list-eq-p ((a (list f64)) (b (list f64))) -> bool
-  (cond
-    ((and (null a) (null b)) t)
-    ((or (null a) (null b)) nil)
-    (t (and (f64= (car a) (car b)) (f64-list-eq-p (cdr a) (cdr b))))))
-
-;; Uploads a list of f64 values as a GPU tensor of dtype dt on sess.
-(def- upload-f64! ((sess rt/RtSession) (dt sym) (vals (list f64))) -> i64 (!io !fs !net !try)
-  (let* ((fv (f32-vec-from-list vals))
-         (r (cond
-              ((eq dt 'bf16) (rt/rt-upload-bf16 sess fv))
-              ((eq dt 'f16) (rt/rt-upload-f16 sess fv))
-              (t (rt/rt-upload-f32 sess fv)))))
-    (if (eq (car r) 'err) (error (cat "upload-f64! failed: " (str (cdr r)))) (cdr r))))
-
-;; Converts an f32-vec into a list of f64.
-(def- f32v->list ((v f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
-  (if (fx>= i n) (reverse acc) (f32v->list v (fx+ i 1) n (cons (f32-vec-ref v i) acc))))
-
-;; Downloads a GPU tensor handle of dtype dt to a host f64 list.
-(def- download-f64! ((sess rt/RtSession) (dt sym) (h i64)) -> (list f64) (!io !fs-ro !net !try)
-  (let ((r (cond
-             ((eq dt 'bf16) (rt/rt-download-bf16 sess h))
-             ((eq dt 'f16) (rt/rt-download-f16 sess h))
-             (t (rt/rt-download-f32 sess h)))))
-    (if (eq (car r) 'err) (error (cat "download-f64! failed: " (str (cdr r))))
-      (let ((fv (cdr r))) (f32v->list fv 0 (f32-vec-len fv) nil)))))
-
-;; Frees a list of GPU tensor handles.
-(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
-  (if (null hs) t
-    (let ((_r (rt/rt-free sess (car hs))))
-      (free-hs! sess (cdr hs)))))
 
 ;; Queries an integer field from INFO on sess (-1 on error).
 (def- info-int! ((sess rt/RtSession) (field str)) -> i64 (!io !net !try)
@@ -189,14 +136,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: Pure --caps none, 0 !dyn, bucketing, BucketSlice, deterministic LRU
 ;; ---------------------------------------------------------------------------
-
-;; True if any non-comment line contains "!dyn".
-(def- has-code-dyn-p ((lines (list str))) -> bool
-  (if (null lines) nil
-    (let ((ln (s/trim (car lines))))
-      (if (and (fx> (len ln) 0) (not (s/starts-with ln ";")) (s/contains ln "!dyn"))
-        t
-        (has-code-dyn-p (cdr lines))))))
 
 ;; Gate 1a: verifies --caps none and 0 !dyn on lib/ml/graph_bucket.aln.
 (def- gate1-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
@@ -1131,14 +1070,6 @@
           (sanitize-tool! dir bin cs "initcheck")
           (print "[PASS] Gate 3: compute-sanitizer memcheck (0) + racecheck (0) + initcheck (0)")
           t)))))
-
-;; Resolves the CUDA daemon binary via ALIEN_ML_RT_BIN (empty string forces skip) or rt-build-daemon.
-(def- find-daemon! () -> str (!io !fs !fs-ro !exec !try)
-  (let ((env (sh/getenv-or "ALIEN_ML_RT_BIN" "__UNSET__")))
-    (if (not (equal env "__UNSET__"))
-      env
-      (let ((r (rt/rt-build-daemon "." nil)))
-        (if (and (pairp r) (eq (car r) 'ok)) (cdr r) "")))))
 
 ;; Entry point: runs Gate 1, Gate 2, and Gate 3 with guaranteed xa-try temp-dir cleanup.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)

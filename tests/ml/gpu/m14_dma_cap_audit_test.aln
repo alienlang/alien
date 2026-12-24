@@ -17,18 +17,11 @@
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
 (import ml_gpu_test_helpers :only (cli-get))
+(import ml_gpu_pure_helpers :only (check! cli-has))
 
 ;; Unwraps (ok . v) or aborts with context label.
 (def- ok! ((label str) (res (pair sym any))) -> any
   (if (eq (car res) 'ok) (cdr res) (error (cat "FAIL [" label "]: " (str (cdr res))))))
-
-;; Asserts cond-v is true, raising label otherwise.
-(def- check! ((label str) (cond-v bool)) -> bool
-  (if cond-v t (error (cat "ASSERTION FAILED: " label))))
-
-;; True iff flag appears in argv list.
-(def- cli-has ((args (list str)) (flag str)) -> bool
-  (cond ((null args) nil) ((equal (car args) flag) t) (t (cli-has (cdr args) flag))))
 
 ;; Monotonic request id for raw V1 RPC lines.
 (def- req-id! () -> str !io

@@ -9,7 +9,7 @@
 (import ml.exec_rt :as xrt)
 (import ml.tbe :as tbe)
 (import ml.dist :as dist)
-(import ml_recsys_test_helpers :only (assert-eq assert-err-contains assert-ok cli-flag-or list-drop max-abs-diff))
+(import ml_recsys_test_helpers :only (assert-eq assert-err-contains assert-ok cli-flag-or cli-has-flag list-drop max-abs-diff))
 (import ml_recsys_numeric_helpers :only (assert-allclose))
 
 ;; ---------------------------------------------------------------------------
@@ -39,13 +39,6 @@
 ;; Generates a constant f64 list of length n filled with val.
 (def make-const-f64 (n val acc)
   (if (fx<= n 0) acc (make-const-f64 (fx- n 1) val (cons val acc))))
-
-;; Returns t iff flag exists in argv.
-(def cli-has-flag (argv key)
-  (cond
-    ((null argv) nil)
-    ((equal (car argv) key) t)
-    (t (cli-has-flag (cdr argv) key))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: Pure --caps none probe on lib/ml/tbe.aln

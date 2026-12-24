@@ -10,6 +10,8 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_effect_helpers :only (sanitize-enabled-p))
+(import ml_recsys_perf_pure_helpers :only (make-quant-src max-abs-diff p-refs))
 
 ;; Aborts with a clear diagnostic when an invariant fails.
 (def- check ((label str) (ok bool)) -> bool
@@ -18,11 +20,6 @@
 ;; Unwraps (ok . v) or aborts with who.
 (def- ok ((who str) (r (pair sym any))) -> any
   (if (eq (car r) 'ok) (cdr r) (error (cat "m13_cr19_quant_mlp_test: " who ": " (format-sexp r)))))
-
-;; True when ALIEN_CR19_SANITIZE=1 is set.
-(def- sanitize-enabled-p () -> bool (!fs-ro !exec !try)
-  (let ((v (sh/getenv "ALIEN_CR19_SANITIZE")))
-    (and (stringp v) (equal v "1"))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: Pure --caps none, 0 !dyn, 0 bra.uni, Quantizer Contracts, 40x ptxas -v
@@ -45,27 +42,6 @@
     (check (cat "cuda_quant_mlp passes --caps none: " (at r 2)) (fx= (at r 0) 0))
     (print "[OK] cr19_quant_mlp_caps_none (0 !dyn, 0 bra.uni, --caps none clean)")
     t))
-
-;; Fills an affine !f32-vec with deterministic values in [-1, 1], with row 0 constant (scale==0).
-(def- fill-quant-src! ((v !f32-vec) (i i64) (tot i64) (k i64) (s i64)) -> !f32-vec
-  (if (fx>= i tot) v
-    (let* ((s1 (fx+ (fx* s 1103515245) 12345))
-           (u (f64/ (f64 (fxand (fxshr s1 16) 32767)) 16384.0))
-           (val (if (fx< i k) 0.42 (f64- u 1.0)))
-           ((v1 !f32-vec) (put v i val)))
-      (fill-quant-src! v1 (fx+ i 1) tot k s1))))
-
-;; Helper returning a freshly filled f32-vec of length tot.
-(def- make-quant-src ((tot i64) (k i64) (seed i64)) -> f32-vec
-  (let (((v0 !f32-vec) (f32-vec-make tot 0.0)))
-    (fill-quant-src! v0 0 tot k seed)))
-
-;; Computes maximum absolute difference between two f32-vecs over [i, n).
-(def- max-abs-diff ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
-  (if (fx>= i n) mx
-    (let* ((df (f64- (at a i) (at b i)))
-           (ad (if (f64< df 0.0) (f64- 0.0 df) df)))
-      (max-abs-diff a b (fx+ i 1) n (if (f64> ad mx) ad mx)))))
 
 ;; Verifies quantizer round-trip bounds, linear-time 4096x128 pack/unpack, NaN/Inf fail-closed, and predicates.
 (def- gate-contracts! () -> bool (!io !try)
@@ -747,10 +723,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Gate 2b: Daemon PLAN_CREATE + CUDA-Graph A/B/A Replay & 2-Layer Chain
 ;; ---------------------------------------------------------------------------
-
-;; Builds input ref map ("p:0", "p:1", ...).
-(def- p-refs ((keys (list str)) (idx i64) (acc (map str str))) -> (map str str)
-  (if (null keys) acc (p-refs (cdr keys) (fx+ idx 1) (put acc (car keys) (cat "p:" (str idx))))))
 
 ;; Loads QuantMlpKSpec kernels on an open CUDA daemon session.
 (def- load-ks! ((sess rt/RtSession) (ks (list q/QuantMlpKSpec)) (acc (map str i64))) -> (map str i64) (!io !fs !net !try)

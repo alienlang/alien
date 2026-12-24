@@ -2,6 +2,7 @@
 ;;; for ext/ml/rt_cuda_ep8_train.h (retires tests/ml/fixtures/m12_ep8_train_driver.c).
 
 (import str :as s)
+(import ml_fixtures_effect_helpers :only (bytes-eq?))
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -54,13 +55,6 @@
 ;; Verifies n bytes at device/host pointer p match the current salt pattern.
 (def- pat-ok? ((p int) (n i64)) -> bool !ffi
   (if (= p 0) nil (pat-ok-loop p (ep8-get 13) 0 n)))
-
-;; Compares n bytes between a and b.
-(def- bytes-eq? ((a int) (b int) (i i64) (n i64)) -> bool !ffi
-  (cond
-    ((fx>= i n) t)
-    ((fx= (ffi-read-u8 a i) (ffi-read-u8 b i)) (bytes-eq? a b (fx+ i 1) n))
-    (t nil)))
 
 ;; Allocates the 20 EP8T tensor slots (T=8, D=128, I=128, E=4, K=2, TK=16) into hs[0..19].
 ;; Dtype codes: 0=F32, 2=I32, 3=U32, 8=BF16.
