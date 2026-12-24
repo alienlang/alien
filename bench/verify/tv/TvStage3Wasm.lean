@@ -4871,7 +4871,6 @@ private theorem natMapEraseList_find? {α : Type} (ks : List Nat) (m : NatMap α
           simp only [huk, Bool.false_eq_true, ite_false] at h1
           exact ⟨by simp only [List.contains_cons, huk, hnot, Bool.or_self], h1⟩
 
-set_option maxHeartbeats 1200000 in
 private theorem symExecWasmRoArm_sound (bt : ByteTree) (idx : WasmModuleIndex)
     (stubs : List (Nat × WasmStubRole)) (gShSp : Nat) (slots : Nat → Option Int64)
     (facts : List SymExpr) (outMode : Option Nat) (outerV : List Int64) :
@@ -5366,7 +5365,6 @@ private theorem findWasmRoJoin_sound (bt : ByteTree) (idx : WasmModuleIndex)
                                 fun f1' => by simp only [Bool.false_eq_true, ite_false]; rw [hWasm]; simp [evalWasmInsts]⟩
     · cases hro
 
-set_option maxHeartbeats 1600000 in
 /-- Two-way soundness of `symExecWasmTree` (0 sorry!). -/
 theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : List (Nat × WasmStubRole)) (gShSp : Nat)
     (fmap : List (String × Nat)) (depth : Nat) :

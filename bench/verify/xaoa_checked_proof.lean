@@ -427,7 +427,6 @@ theorem xaoa_xrel2_rejects_arch_mismatch (psec pkind poff tid addend psec_len ns
       simp [xaoa_chk_patch_site_size_typed, xaoa_chk_patch_kind_ok_p_typed,
             show ¬ (psec < 0) by omega, show ¬ (psec > 3) by omega]
 
-set_option maxHeartbeats 1000000 in
 /-- 7. Acceptance of an XREL2 record guarantees zero reserved flags, valid patch section & site bounds, valid
     symbolic index (`< nsyms`), strictly half-open `[aoff, aoff + alen)` local raw & effective offsets, and that every
     executable local record (`TEXT_REL32`, `A64_CALL26`, `A64_JUMP26`) targets `.text` (`tsec = 0`). -/
@@ -443,30 +442,38 @@ theorem xaoa_xrel2_ok_implies_invariants
       aoff ≤ tid % 536870912 ∧ tid % 536870912 < aoff + alen ∧
       aoff ≤ (tid % 536870912) + addend ∧ (tid % 536870912) + addend < aoff + alen ∧
       ((pkind = 0 ∨ pkind = 3 ∨ pkind = 4) → Int.fmod (Int.fdiv tid 536870912) 4 = 0)) := by
+  have hdite : forall {P : Prop} [Decidable P] {a b : Int},
+      Not (a = 0) -> (if _ : P then a else b) = 0 -> Not P /\ b = 0 := by
+    intro P _ a b ha h
+    by_cases hp : P
+    . rw [dite_eq_left hp] at h; exact absurd h ha
+    . rw [dite_eq_right hp] at h; exact And.intro hp h
   unfold xaoa_chk_xrel2_rec_rc_typed at hok
-  dsimp only at hok
-  rw [fmod_eq_emod_pos tid 536870912 (by omega)] at hok
-  split at hok; · omega
-  rename_i hf0
+  have h1 := hdite (by decide) hok
+  have hf0 := h1.1; have hok := h1.2
   have hfl : flags = 0 := Classical.byContradiction (by
     simp only [Bool.not_eq_true', decide_eq_false_iff_not] at hf0; exact hf0)
-  split at hok; · omega
-  rename_i hs0
+  have h2 := hdite (by decide) hok
+  have hs0 := h2.1; have hok := h2.2
   simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hs0
-  split at hok; · omega
-  split at hok; · omega
-  split at hok; · omega
-  rename_i hsp0
+  have hok := (hdite (by decide) hok).2
+  have hok := (hdite (by decide) hok).2
+  have h5 := hdite (by decide) hok
+  have hsp0 := h5.1; have hok := h5.2
   have hsb := (span_ok_iff _ _ _).1 (not_bang_eq_true hsp0)
-  split at hok
-  · split at hok
-    · rename_i hsb2
-      simp only [Bool.and_eq_true, decide_eq_true_eq] at hsb2
-      exact ⟨hfl, by omega, by omega, hsb.2.1, by omega, fun _ => hsb2, fun _ => by omega⟩
-    · omega
-  · split at hok; · omega
-    rename_i hn50
-    have hx : (pkind = 0 ∨ pkind = 3 ∨ pkind = 4) → Int.fmod (Int.fdiv tid 536870912) 4 = 0 := by
+  by_cases htid : tid < 2147483648
+  . rw [dite_eq_left htid] at hok
+    by_cases hsb2 : (decide (tid >= 0) && decide (tid < nsyms)) = true
+    . simp only [Bool.and_eq_true, decide_eq_true_eq] at hsb2
+      exact And.intro hfl (And.intro (by omega) (And.intro (by omega)
+        (And.intro hsb.2.1 (And.intro (by omega)
+          (And.intro (fun _ => hsb2) (fun _ => by omega))))))
+    . rw [dite_eq_right hsb2] at hok; exact absurd hok (by decide)
+  . rw [dite_eq_right htid] at hok
+    have h6 := hdite (by decide) hok
+    have hn50 := h6.1; have hok := h6.2
+    have hx : (pkind = 0 \/ pkind = 3 \/ pkind = 4) ->
+        Int.fmod (Int.fdiv tid 536870912) 4 = 0 := by
       intro hk
       apply Classical.byContradiction
       intro hne
@@ -474,14 +481,19 @@ theorem xaoa_xrel2_ok_implies_invariants
       have hk' : (decide (pkind = 0) || decide (pkind = 3) || decide (pkind = 4)) = true := by
         rcases hk with h | h | h <;> simp [h]
       simp [hk', hne]
-    split at hok; · omega
-    rename_i hraw
+    have h7 := hdite (by decide) hok
+    have hraw := h7.1; have hok := h7.2
     simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hraw
-    split at hok; · omega
-    split at hok; · omega
-    split at hok; · omega
-    exact ⟨hfl, by omega, by omega, hsb.2.1, by omega, fun _ => by omega,
-           fun _ => ⟨by omega, by omega, by omega, by omega, by omega, by omega, hx⟩⟩
+    have h8 := hdite (by decide) hok
+    have he1 := h8.1; have hok := h8.2
+    have he2 := (hdite (by decide) hok).1
+    rw [fmod_eq_emod_pos tid 536870912 (by omega)] at hraw he1 he2
+    exact And.intro hfl (And.intro (by omega) (And.intro (by omega)
+      (And.intro hsb.2.1 (And.intro (by omega)
+        (And.intro (fun _ => by omega)
+          (fun _ => And.intro (by omega) (And.intro (by omega)
+            (And.intro (by omega) (And.intro (by omega)
+              (And.intro (by omega) (And.intro (by omega) hx)))))))))))
 
 /-- 8. Strict half-open intra-atom boundary rejection: for ANY local raw XREL2 record (`tid >= 2^31`) whose effective
     offset `eff = (tid % 2^29) + addend` falls outside `[atom_off, atom_off + atom_len)`, the record is rejected. -/
@@ -695,30 +707,27 @@ theorem xaoa_dspan_one_ok_implies_invariants (buf : List Int) (pos n cur_sec cur
     0 < dlen ∧ off + dlen ≤ xaoa_chk_dsec_len_typed sec clen glen mlen ∧
     xaoa_chk_pow2_align_p_typed aln = true ∧ xaoa_chk_aligned_p_typed off aln = true ∧
     xaoa_chk_dspan_flags_ok_p_typed fl = true ∧ xr0 ≤ n_xrel2 ∧ xr0 + xrc ≤ n_xrel2 := by
+  have hdite : forall {P : Prop} [Decidable P] {a b : Int},
+      Not (a = 0) -> (if _ : P then a else b) = 0 -> Not P /\ b = 0 := by
+    intro P _ a b ha h
+    by_cases hp : P
+    . rw [dite_eq_left hp] at h; exact absurd h ha
+    . rw [dite_eq_right hp] at h; exact And.intro hp h
   unfold xaoa_chk_dspan_one_typed at hok
+  have h1 := hdite (by decide) hok; have hsp := h1.1; have hok := h1.2
   dsimp only at hok
-  split at hok; · omega
-  rename_i hsp
-  split at hok; · omega
-  rename_i h22
+  have h2 := hdite (by decide) hok; have h22 := h2.1; have hok := h2.2
   simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at h22
-  split at hok; · omega
-  split at hok; · omega
-  split at hok; · omega
-  rename_i hsame
-  split at hok; · omega
-  rename_i hnew
-  split at hok; · omega
-  rename_i hlen
+  have hok := (hdite (by decide) hok).2
+  have hok := (hdite (by decide) hok).2
+  have h5 := hdite (by decide) hok; have hsame := h5.1; have hok := h5.2
+  have h6 := hdite (by decide) hok; have hnew := h6.1; have hok := h6.2
+  have h7 := hdite (by decide) hok; have hlen := h7.1; have hok := h7.2
   simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hlen
-  split at hok; · omega
-  rename_i ha
-  split at hok; · omega
-  rename_i hal
-  split at hok; · omega
-  rename_i h25
-  split at hok; · omega
-  rename_i h26
+  have h8 := hdite (by decide) hok; have ha := h8.1; have hok := h8.2
+  have h9 := hdite (by decide) hok; have hal := h9.1; have hok := h9.2
+  have h10 := hdite (by decide) hok; have h25 := h10.1; have hok := h10.2
+  have h26 := (hdite (by decide) hok).1
   simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at h26
   have hdn := u32le_nonneg buf (pos + 5)
   dsimp only
