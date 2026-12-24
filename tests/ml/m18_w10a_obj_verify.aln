@@ -1,0 +1,501 @@
+;;; tests/ml/m18_w10a_obj_verify.aln -- hardened ELF64 ET_REL and Mach-O 64 MH_OBJECT verifiers for
+;;; the Wave 10A freestanding leaf objects (no relocations, no undefined symbols, hidden text-only
+;;; w10a_* exports, exact per-module manifests, DYSYMTAB partitions, header overlap, AArch64 symbol
+;;; alignment) plus the negative mutants that prove each check fires.
+;;; Shared by tests/ml/m18_w10a_plan_p2_fs_test.aln.
+
+(module m18_w10a_obj_verify
+  (import str :as s)
+  (export verify-elf64 verify-macho64 run-elf64-mutants! run-macho64-mutants!)
+
+  ;; Little-endian readers & encoders for Pure-Alien ELF64 / Mach-O 64 parsing & mutation testing.
+  (def- u16-le ((b str) (off i64)) -> i64
+    (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
+
+  (def- u32-le ((b str) (off i64)) -> i64
+    (fxor (u16-le b off) (fxshl (u16-le b (fx+ off 2)) 16)))
+
+  (def- rd-u64-nz ((b str) (off i64)) -> i64
+    (let ((lo (u32-le b off)) (hi (u32-le b (fx+ off 4))))
+      (if (or (fx< hi 0) (fx>= hi 536870912)) -1 (fxor lo (fxshl hi 32)))))
+
+  (def- rd-u64-bounded ((b str) (off i64) (lim i64)) -> i64
+    (let ((v (rd-u64-nz b off)))
+      (if (or (fx< v 0) (fx> v lim)) -1 v)))
+
+  (def- read-cstr-end ((b str) (off i64) (lim i64)) -> i64
+    (if (or (fx>= off lim) (fx= (byte b off) 0)) off (read-cstr-end b (fx+ off 1) lim)))
+
+  (def- read-cstr ((b str) (off i64) (lim i64)) -> str
+    (if (or (fx< off 0) (fx>= off lim)) "" (sub b off (read-cstr-end b off lim))))
+
+  (def- b1 ((v i64)) -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (fxand v 255))))
+
+  (def- enc-u16 ((v i64)) -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) (fxand v 255)) (fxand (fxshr v 8) 255))))
+
+  (def- enc-u32 ((v i64)) -> str
+    (strbuf-to-str (strbuf-push-byte!
+                     (strbuf-push-byte!
+                       (strbuf-push-byte!
+                         (strbuf-push-byte! (strbuf-new 4) (fxand v 255))
+                         (fxand (fxshr v 8) 255))
+                       (fxand (fxshr v 16) 255))
+                     (fxand (fxshr v 24) 255))))
+
+  (def- enc-u64 ((v i64)) -> str
+    (cat (enc-u32 (fxand v 4294967295)) (enc-u32 (fxand (fxshr v 32) 4294967295))))
+
+  (def- patch-bytes ((b str) (off i64) (patch str)) -> str
+    (cat (sub b 0 off) patch (sub b (fx+ off (len patch)) (len b))))
+
+  ;; =========================================================================
+  ;; Pure-Alien Hardened ELF64 ET_REL Verifier (returns (ok . sorted-names) or (err . msg))
+  ;; =========================================================================
+
+  (def- elf64-scan-shdrs ((b str) (n i64) (shoff i64) (shent i64) (shnum i64) (i i64)
+                          (nsym i64) (ssec (list i64))) -> (pair sym any)
+    (if (fx>= i shnum)
+      (if (not (fx= nsym 1)) (cons 'err (cat "expected 1 SHT_SYMTAB, got " (str nsym))) (cons 'ok ssec))
+      (let* ((p (fx+ shoff (fx* i shent)))
+             (st (u32-le b (fx+ p 4)))
+             (soff (rd-u64-bounded b (fx+ p 24) n))
+             (sz (rd-u64-bounded b (fx+ p 32) n)))
+        (cond
+          ((and (not (fx= st 8)) (not (and (fx>= soff 0) (fx>= sz 0) (fx<= soff n) (fx<= sz (fx- n soff)))))
+           (cons 'err "ELF64 section offset+size out of file bounds"))
+          ((and (or (fx= st 4) (fx= st 9)) (fx> sz 0))
+           (cons 'err "ELF64 non-empty SHT_REL/SHT_RELA relocation section"))
+          ((fx= st 19) (cons 'err "ELF64 SHT_RELR relocation section"))
+          ((and (not (fx= st 8)) (fx> sz 0) (fx< soff 64))
+           (cons 'err "ELF64 section overlaps the ELF header (sh_offset < 64)"))
+          ((fx= st 2)
+           (let ((ent (rd-u64-bounded b (fx+ p 56) n)) (lnk (u32-le b (fx+ p 40))) (info (u32-le b (fx+ p 44))))
+             (if (fx< ent 0) (cons 'err "SHT_SYMTAB entsize overflow")
+               (elf64-scan-shdrs b n shoff shent shnum (fx+ i 1) (fx+ nsym 1) (list soff sz ent lnk info)))))
+          (t (elf64-scan-shdrs b n shoff shent shnum (fx+ i 1) nsym ssec))))))
+
+  (def- elf64-sym0-zero? ((b str) (soff i64) (k i64)) -> bool
+    (cond ((fx>= k 24) t) ((not (fx= (byte b (fx+ soff k)) 0)) nil) (t (elf64-sym0-zero? b soff (fx+ k 1)))))
+
+  (def- elf64-text-sym-ok? ((b str) (n i64) (shoff i64) (shent i64) (shstroff i64) (shstrlim i64)
+                            (shndx i64) (st-val i64) (st-sz i64)) -> bool
+    (let* ((th (fx+ shoff (fx* shndx shent)))
+           (snm (read-cstr b (fx+ shstroff (u32-le b th)) shstrlim))
+           (stype (u32-le b (fx+ th 4))) (sflags (u32-le b (fx+ th 8)))
+           (soff (rd-u64-bounded b (fx+ th 24) n)) (ssize (rd-u64-bounded b (fx+ th 32) n)))
+      (and (fx= stype 1) (fx= (fxand sflags 6) 6) (equal snm ".text")
+           (fx>= soff 0) (fx>= ssize 0) (fx<= soff n) (fx<= ssize (fx- n soff))
+           (fx>= st-val 0) (fx>= st-sz 0) (fx< st-val ssize) (fx<= st-sz (fx- ssize st-val)))))
+
+  (def- elf64-check-symtab ((b str) (n i64) (shoff i64) (shent i64) (shnum i64) (shstroff i64) (shstrlim i64)
+                            (soff i64) (sent i64) (cnt i64) (stroff i64) (strlim i64) (info i64)
+                            (i i64) (seen (map str bool)) (names (list str))) -> (pair sym any)
+    (if (fx>= i cnt)
+      (cons 'ok (s/sort-strings names))
+      (let* ((p (fx+ soff (fx* i sent)))
+             (st-name (u32-le b p)) (st-info (byte b (fx+ p 4)))
+             (st-other (byte b (fx+ p 5))) (st-shndx (u16-le b (fx+ p 6)))
+             (st-val (rd-u64-nz b (fx+ p 8))) (st-sz (rd-u64-nz b (fx+ p 16)))
+             (bind (fxshr st-info 4)) (stype (fxand st-info 15)) (vis (fxand st-other 3))
+             (nm (if (fx> st-name 0) (read-cstr b (fx+ stroff st-name) strlim) "")))
+        (cond
+          ((if (fx< i info) (not (fx= bind 0)) (fx= bind 0))
+           (cons 'err (cat "ELF64 sh_info binding partition at symbol " (str i))))
+          ((fx= st-shndx 0) (cons 'err (cat "ELF64 SHN_UNDEF symbol: " nm)))
+          ((fx= bind 2) (cons 'err (cat "ELF64 STB_WEAK symbol: " nm)))
+          ((fx= bind 10) (cons 'err (cat "ELF64 STB_GNU_UNIQUE symbol: " nm)))
+          ((fx>= bind 3) (cons 'err (cat "ELF64 unsupported bind >= 3: " nm)))
+          ((fx= bind 1)
+           (cond
+             ((fx= (len nm) 0) (cons 'err "ELF64 unnamed global"))
+             ((not (null (get seen nm))) (cons 'err (cat "ELF64 dup global: " nm)))
+             ((not (fx= stype 2)) (cons 'err (cat "ELF64 global not STT_FUNC: " nm)))
+             ((or (fx< st-shndx 1) (fx>= st-shndx shnum)) (cons 'err (cat "ELF64 bad st_shndx: " nm)))
+             ((not (fx= vis 2)) (cons 'err (cat "ELF64 non-STV_HIDDEN global: " nm)))
+             ((not (s/starts-with nm "w10a_")) (cons 'err (cat "ELF64 bad prefix: " nm)))
+             ((not (elf64-text-sym-ok? b n shoff shent shstroff shstrlim st-shndx st-val st-sz))
+              (cons 'err (cat "ELF64 global outside executable SHT_PROGBITS .text: " nm)))
+             (t (elf64-check-symtab b n shoff shent shnum shstroff shstrlim soff sent cnt stroff strlim info
+                                    (fx+ i 1) (put seen nm t) (cons nm names)))))
+          (t (elf64-check-symtab b n shoff shent shnum shstroff shstrlim soff sent cnt stroff strlim info
+                                 (fx+ i 1) seen names))))))
+
+  (def- verify-elf64-bytes ((b str) (want-mach i64)) -> (pair sym any)
+    (let ((n (len b)))
+      (if (or (fx< n 64)
+              (not (and (fx= (byte b 0) 127) (fx= (byte b 1) 69) (fx= (byte b 2) 76) (fx= (byte b 3) 70)
+                        (fx= (byte b 4) 2) (fx= (byte b 5) 1) (fx= (u16-le b 16) 1))))
+        (cons 'err "bad ELF64 ET_REL header")
+        (let* ((mach (u16-le b 18)) (shoff (rd-u64-bounded b 40 n))
+               (shent (u16-le b 58)) (shnum (u16-le b 60)) (shstrndx (u16-le b 62)))
+          (cond
+            ((not (fx= mach want-mach)) (cons 'err (cat "bad ELF64 e_machine: " (str mach))))
+            ((or (fx< shent 64) (fx<= shnum 0) (fx< shoff 64) (fx> (fx+ shoff (fx* shnum shent)) n)
+                 (fx<= shstrndx 0) (fx>= shstrndx shnum))
+             (cons 'err "bad ELF64 shdr table / sh_offset < 64"))
+            (t
+             (let* ((shstr-h (fx+ shoff (fx* shstrndx shent)))
+                    (shstr-t (u32-le b (fx+ shstr-h 4)))
+                    (shstroff (rd-u64-bounded b (fx+ shstr-h 24) n))
+                    (shstrsz (rd-u64-bounded b (fx+ shstr-h 32) n)))
+               (if (or (not (fx= shstr-t 3)) (fx< shstroff 0) (fx<= shstrsz 0)
+                       (fx> (fx+ shstroff shstrsz) n) (not (fx= (byte b (fx- (fx+ shstroff shstrsz) 1)) 0)))
+                 (cons 'err "bad ELF64 .shstrtab")
+                 (let ((sr (elf64-scan-shdrs b n shoff shent shnum 0 0 nil)))
+                   (if (not (eq (car sr) 'ok)) sr
+                     (let* ((ssec (cdr sr)) (soff (nth 0 ssec)) (ssz (nth 1 ssec))
+                            (sent (nth 2 ssec)) (sidx (nth 3 ssec)) (info (nth 4 ssec)))
+                       (if (or (fx< sent 24) (fx< ssz sent) (not (fx= (fxmod ssz sent) 0))
+                               (fx> (fx+ soff ssz) n) (fx<= sidx 0) (fx>= sidx shnum))
+                         (cons 'err "bad ELF64 .symtab bounds")
+                         (let* ((cnt (fx/ ssz sent))
+                                (sh (fx+ shoff (fx* sidx shent)))
+                                (str-type (u32-le b (fx+ sh 4)))
+                                (stroff (rd-u64-bounded b (fx+ sh 24) n))
+                                (strsz (rd-u64-bounded b (fx+ sh 32) n)))
+                           (cond
+                             ((not (fx= str-type 3)) (cons 'err "ELF64 .symtab sh_link not SHT_STRTAB"))
+                             ((or (fx< stroff 0) (fx<= strsz 0) (fx> (fx+ stroff strsz) n)) (cons 'err "bad .strtab"))
+                             ((not (fx= (byte b (fx- (fx+ stroff strsz) 1)) 0)) (cons 'err ".strtab missing NUL"))
+                             ;; STN_UNDEF is local, and each W10A object must export a function.
+                             ((or (fx< info 1) (fx>= info cnt)) (cons 'err "ELF64 sh_info out of bounds"))
+                             ((not (elf64-sym0-zero? b soff 0)) (cons 'err "ELF64 sym[0] non-zero"))
+                             (t (elf64-check-symtab b n shoff shent shnum shstroff (fx+ shstroff shstrsz)
+                                                    soff sent cnt stroff (fx+ stroff strsz) info
+                                                    1 (map) nil))))))))))))))))
+
+  ;; =========================================================================
+  ;; Pure-Alien Hardened Mach-O 64 MH_OBJECT Verifier
+  ;; =========================================================================
+
+  ;; Validates Mach-O 64 section bounds against BOTH file and LC_SEGMENT_64 VM+file ranges.
+  (def- macho64-check-sects ((b str) (n i64) (off i64) (nsects i64) (seg-vm i64) (seg-vmsz i64)
+                             (seg-foff i64) (seg-fsz i64) (hend i64) (k i64) (acc (list (list i64)))) -> (pair sym any)
+    (if (fx>= k nsects)
+      (cons 'ok (reverse acc))
+      (let* ((sp (fx+ off (fx* k 80)))
+             (snm (read-cstr b sp (fx+ sp 16)))
+             (gnm (read-cstr b (fx+ sp 16) (fx+ sp 32)))
+             (saddr (rd-u64-nz b (fx+ sp 32)))
+             (ssize (rd-u64-bounded b (fx+ sp 40) n))
+             (soff (u32-le b (fx+ sp 48)))
+             (reloff (u32-le b (fx+ sp 56)))
+             (nreloc (u32-le b (fx+ sp 60)))
+             (sflags (u32-le b (fx+ sp 64)))
+             (stype (fxand sflags 255))
+             (exec-ok (if (and (equal gnm "__TEXT") (equal snm "__text")
+                               (fx= stype 0) (not (fx= (fxand sflags 2147484672) 0))) 1 0)))
+        (cond
+          ((or (not (fx= reloff 0)) (not (fx= nreloc 0))) (cons 'err "Mach-O64 section has relocations"))
+          ((or (fx< saddr 0) (fx< ssize 0) (fx> soff n) (fx> ssize (fx- n soff)))
+           (cons 'err "Mach-O64 section exceeds file bounds"))
+          ((and (fx> ssize 0) (fx< soff hend))
+           (cons 'err "Mach-O64 section overlaps header and load commands"))
+          ((or (fx< saddr seg-vm) (fx> (fx- saddr seg-vm) seg-vmsz) (fx> ssize (fx- seg-vmsz (fx- saddr seg-vm))))
+           (cons 'err "Mach-O64 section escapes LC_SEGMENT_64 VM range"))
+          ((or (fx< soff seg-foff) (fx> (fx- soff seg-foff) seg-fsz) (fx> ssize (fx- seg-fsz (fx- soff seg-foff))))
+           (cons 'err "Mach-O64 section escapes LC_SEGMENT_64 file range"))
+          (t (macho64-check-sects b n off nsects seg-vm seg-vmsz seg-foff seg-fsz hend (fx+ k 1)
+                                  (cons (list saddr ssize exec-ok) acc)))))))
+
+  (def- macho64-check-syms ((b str) (cpu i64) (symoff i64) (nsyms i64) (stroff i64) (strlim i64)
+                            (sects (list (list i64))) (nsects i64)
+                            (k i64) (seen (map str bool)) (names (list str))) -> (pair sym any)
+    (if (fx>= k nsyms)
+      (cons 'ok (s/sort-strings names))
+      (let* ((p (fx+ symoff (fx* k 16)))
+             (n-strx (u32-le b p)) (n-type (byte b (fx+ p 4)))
+             (n-sect (byte b (fx+ p 5))) (n-desc (u16-le b (fx+ p 6)))
+             (n-val (rd-u64-nz b (fx+ p 8)))
+             (stab (fxand n-type 224)) (tbits (fxand n-type 14))
+             (is-ext (not (fx= (fxand n-type 1) 0))) (is-pext (not (fx= (fxand n-type 16) 0)))
+             (nm (read-cstr b (fx+ stroff n-strx) strlim)))
+        (cond
+          ((not (fx= stab 0)) (macho64-check-syms b cpu symoff nsyms stroff strlim sects nsects (fx+ k 1) seen names))
+          ((fx= tbits 0) (cons 'err (cat "Mach-O64 N_UNDF: " nm)))
+          ((fx= tbits 12) (cons 'err (cat "Mach-O64 N_PBUD: " nm)))
+          ((not (fx= (fxand n-desc 64) 0)) (cons 'err (cat "Mach-O64 N_WEAK_REF: " nm)))
+          ((not (fx= (fxand n-desc 128) 0)) (cons 'err (cat "Mach-O64 N_WEAK_DEF: " nm)))
+          (is-ext
+           (cond
+             ((not is-pext) (cons 'err (cat "Mach-O64 external missing N_PEXT: " nm)))
+             ((or (not (fx= tbits 14)) (fx< n-sect 1) (fx> n-sect nsects)) (cons 'err (cat "Mach-O64 bad n_sect: " nm)))
+             ((not (s/starts-with nm "_w10a_")) (cons 'err (cat "Mach-O64 export missing _w10a_ prefix: " nm)))
+             ((not (null (get seen nm))) (cons 'err (cat "Mach-O64 dup export: " nm)))
+             (t
+              (let* ((sb (nth (fx- n-sect 1) sects)) (sa (nth 0 sb)) (ss (nth 1 sb)) (ex (nth 2 sb)))
+                (cond
+                  ((not (fx= ex 1)) (cons 'err (cat "Mach-O64 symbol outside S_REGULAR exec __TEXT,__text: " nm)))
+                  ((or (fx< n-val sa) (fx>= n-val (fx+ sa ss))) (cons 'err (cat "Mach-O64 n_value OOB: " nm)))
+                  ((and (fx= cpu 16777228) (not (fx= (fxand n-val 3) 0)))
+                   (cons 'err (cat "Mach-O64 AArch64 n_value not 4-byte aligned: " nm)))
+                  (t (macho64-check-syms b cpu symoff nsyms stroff strlim sects nsects (fx+ k 1)
+                                         (put seen nm t) (cons (sub nm 1 (len nm)) names))))))))
+          (t (macho64-check-syms b cpu symoff nsyms stroff strlim sects nsects (fx+ k 1) seen names))))))
+
+  ;; Returns true iff symbols [i, end) are all external when want-ext, all local otherwise.
+  (def- macho64-partition-ok? ((b str) (symoff i64) (i i64) (end i64) (want-ext bool)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((eq (fx= (fxand (byte b (fx+ symoff (fx+ (fx* i 16) 4))) 1) 1) want-ext)
+       (macho64-partition-ok? b symoff (fx+ i 1) end want-ext))
+      (t nil)))
+
+  ;; LC_DYSYMTAB: contiguous disjoint local / extdef / undef partitions covering nsyms exactly, no
+  ;; undefined symbols, and every toc / modtab / extref / indirect / reloc table empty.
+  (def- macho64-check-dysymtab ((b str) (dys i64) (symoff i64) (nsyms i64) (nglob i64)) -> (pair sym any)
+    (let ((ilocal (u32-le b (fx+ dys 8))) (nlocal (u32-le b (fx+ dys 12)))
+          (iext (u32-le b (fx+ dys 16))) (next (u32-le b (fx+ dys 20)))
+          (iundef (u32-le b (fx+ dys 24))) (nundef (u32-le b (fx+ dys 28))))
+      (cond
+        ((not (fx= ilocal 0)) (cons 'err "Mach-O64 LC_DYSYMTAB ilocalsym != 0"))
+        ((not (fx= iext nlocal)) (cons 'err "Mach-O64 LC_DYSYMTAB iextdefsym != nlocalsym"))
+        ((not (fx= iundef (fx+ iext next))) (cons 'err "Mach-O64 LC_DYSYMTAB iundefsym != iextdefsym + nextdefsym"))
+        ((not (fx= (fx+ iundef nundef) nsyms)) (cons 'err "Mach-O64 LC_DYSYMTAB partitions do not cover nsyms"))
+        ((not (fx= next nglob)) (cons 'err "Mach-O64 LC_DYSYMTAB nextdefsym != exported globals"))
+        ((not (fx= nundef 0)) (cons 'err "Mach-O64 LC_DYSYMTAB has undefined symbols"))
+        ((not (and (fx= (u32-le b (fx+ dys 32)) 0) (fx= (u32-le b (fx+ dys 40)) 0) (fx= (u32-le b (fx+ dys 48)) 0)))
+         (cons 'err "Mach-O64 LC_DYSYMTAB tocoff/modtaboff/extrefsymoff != 0"))
+        ((not (and (fx= (u32-le b (fx+ dys 36)) 0) (fx= (u32-le b (fx+ dys 44)) 0) (fx= (u32-le b (fx+ dys 52)) 0)
+                   (fx= (u32-le b (fx+ dys 56)) 0) (fx= (u32-le b (fx+ dys 60)) 0) (fx= (u32-le b (fx+ dys 64)) 0)
+                   (fx= (u32-le b (fx+ dys 68)) 0) (fx= (u32-le b (fx+ dys 72)) 0) (fx= (u32-le b (fx+ dys 76)) 0)))
+         (cons 'err "Mach-O64 LC_DYSYMTAB has non-zero toc/modtab/extref/indirect/reloc counts"))
+        ((not (and (macho64-partition-ok? b symoff 0 nlocal nil) (macho64-partition-ok? b symoff iext iundef t)))
+         (cons 'err "Mach-O64 LC_DYSYMTAB partition holds a symbol of the wrong scope"))
+        (t (cons 'ok t)))))
+
+  ;; Checks the symbol walk, then the dynamic symbol partitions against the exported names it found.
+  (def- macho64-finish ((b str) (cpu i64) (sects (list (list i64))) (symcmd (list i64)) (dys i64)) -> (pair sym any)
+    (let ((sr (macho64-check-syms b cpu (nth 0 symcmd) (nth 1 symcmd) (nth 2 symcmd)
+                                  (fx+ (nth 2 symcmd) (nth 3 symcmd)) sects (length sects) 0 (map) nil)))
+      (if (not (eq (car sr) 'ok)) sr
+        (let ((dr (macho64-check-dysymtab b dys (nth 0 symcmd) (nth 1 symcmd) (length (cdr sr)))))
+          (if (eq (car dr) 'ok) sr dr)))))
+
+  (def- macho64-walk-cmds ((b str) (n i64) (off i64) (lim i64) (rem i64)
+                           (nseg i64) (nsym i64) (dys i64) (ndys i64) (nbld i64)
+                           (sects (list (list i64))) (symcmd (list i64))) -> (pair sym any)
+    (cond
+      ((fx<= rem 0)
+       (cond
+         ((not (fx= off lim)) (cons 'err "Mach-O64 sizeofcmds not exactly consumed"))
+         ((not (fx= nseg 1)) (cons 'err (cat "Mach-O64 expected 1 LC_SEGMENT_64, got " (str nseg))))
+         ((not (fx= nsym 1)) (cons 'err (cat "Mach-O64 expected 1 LC_SYMTAB, got " (str nsym))))
+         ((not (fx= ndys 1)) (cons 'err (cat "Mach-O64 expected 1 LC_DYSYMTAB, got " (str ndys))))
+         ((fx> nbld 1) (cons 'err "Mach-O64 duplicate LC_BUILD_VERSION"))
+         (t (macho64-finish b (u32-le b 4) sects symcmd dys))))
+      ((fx> (fx+ off 8) lim) (cons 'err "Mach-O64 truncated load cmd"))
+      (t
+       (let ((cmd (u32-le b off)) (csz (u32-le b (fx+ off 4))))
+         (cond
+           ((or (fx< csz 8) (fx> (fx+ off csz) lim)) (cons 'err "Mach-O64 bad cmdsize"))
+           ((fx= cmd 25)
+            (if (fx< csz 72) (cons 'err "Mach-O64 truncated LC_SEGMENT_64")
+              (let ((vmaddr (rd-u64-nz b (fx+ off 24))) (vmsz (rd-u64-nz b (fx+ off 32)))
+                    (foff (rd-u64-bounded b (fx+ off 40) n)) (fsz (rd-u64-bounded b (fx+ off 48) n))
+                    (nsects (u32-le b (fx+ off 64))))
+                (cond
+                  ((not (fx= csz (fx+ 72 (fx* 80 nsects)))) (cons 'err "Mach-O64 LC_SEGMENT_64 bad cmdsize"))
+                  ((or (fx< vmaddr 0) (fx< vmsz 0) (fx< foff 0) (fx< fsz 0) (fx> fsz (fx- n foff)))
+                   (cons 'err "Mach-O64 LC_SEGMENT_64 file/VM bounds invalid"))
+                  ((and (fx> fsz 0) (fx< foff lim))
+                   (cons 'err "Mach-O64 segment overlaps header and load commands"))
+                  (t
+                   (let ((sr (macho64-check-sects b n (fx+ off 72) nsects vmaddr vmsz foff fsz lim 0 nil)))
+                     (if (not (eq (car sr) 'ok)) sr
+                       (macho64-walk-cmds b n (fx+ off csz) lim (fx- rem 1)
+                                          (fx+ nseg 1) nsym dys ndys nbld (append sects (cdr sr)) symcmd))))))))
+           ((fx= cmd 2)
+            (if (not (fx= csz 24)) (cons 'err "Mach-O64 LC_SYMTAB bad cmdsize")
+              (let ((so (u32-le b (fx+ off 8))) (ns (u32-le b (fx+ off 12)))
+                    (st (u32-le b (fx+ off 16))) (ss (u32-le b (fx+ off 20))))
+                (cond
+                  ((or (fx> so n) (fx> (fx* ns 16) (fx- n so)) (fx> st n) (fx> ss (fx- n st))
+                       (fx<= ss 0) (not (fx= (byte b (fx- (fx+ st ss) 1)) 0)))
+                   (cons 'err "Mach-O64 LC_SYMTAB table out of bounds"))
+                  ((or (and (fx> ns 0) (fx< so lim)) (fx< st lim))
+                   (cons 'err "Mach-O64 symbol or string table overlaps header and load commands"))
+                  (t (macho64-walk-cmds b n (fx+ off csz) lim (fx- rem 1)
+                                        nseg (fx+ nsym 1) dys ndys nbld sects (list so ns st ss)))))))
+           ((fx= cmd 11)
+            (if (not (fx= csz 80)) (cons 'err "Mach-O64 LC_DYSYMTAB cmdsize != 80")
+              (macho64-walk-cmds b n (fx+ off csz) lim (fx- rem 1) nseg nsym off (fx+ ndys 1) nbld sects symcmd)))
+           ((fx= cmd 50)
+            (macho64-walk-cmds b n (fx+ off csz) lim (fx- rem 1) nseg nsym dys ndys (fx+ nbld 1) sects symcmd))
+           (t (cons 'err (cat "Mach-O64 unexpected load cmd: " (str cmd)))))))))
+
+  (def- verify-macho64-bytes ((b str) (want-cpu i64)) -> (pair sym any)
+    (let ((n (len b)))
+      (if (fx< n 32)
+        (cons 'err "Mach-O64 truncated header")
+        (let ((mag (u32-le b 0)) (cpu (u32-le b 4)) (ft (u32-le b 12))
+              (ncmds (u32-le b 16)) (szcmds (u32-le b 20)))
+          (cond
+            ((not (fx= mag 4277009103)) (cons 'err "bad Mach-O64 magic"))
+            ((not (fx= cpu want-cpu)) (cons 'err (cat "bad Mach-O64 cputype: " (str cpu))))
+            ((not (fx= ft 1)) (cons 'err "Mach-O64 filetype != MH_OBJECT"))
+            ((or (fx<= ncmds 0) (fx> (fx+ 32 szcmds) n)) (cons 'err "Mach-O64 bad ncmds/sizeofcmds"))
+            (t (macho64-walk-cmds b n 32 (fx+ 32 szcmds) ncmds 0 0 0 0 0 nil nil)))))))
+
+  ;; Appends an exact per-module manifest comparison to a successful parse.
+  (def- with-manifest ((res (pair sym any)) (want (list str))) -> (pair sym any)
+    (if (or (not (eq (car res) 'ok)) (equal (cdr res) want)) res
+      (cons 'err (cat "export manifest mismatch: " (str (cdr res))))))
+
+  ;; ELF64 ET_REL object b for e_machine mach exporting exactly want: (ok . names) or (err . msg).
+  (def verify-elf64 ((b str) (mach i64) (want (list str))) -> (pair sym any)
+    (with-manifest (verify-elf64-bytes b mach) want))
+
+  ;; Mach-O 64 MH_OBJECT b for cputype cpu exporting exactly want: (ok . names) or (err . msg).
+  (def verify-macho64 ((b str) (cpu i64) (want (list str))) -> (pair sym any)
+    (with-manifest (verify-macho64-bytes b cpu) want))
+
+  ;; =========================================================================
+  ;; Negative mutated-object self-tests: each mutant must be rejected by the check it targets.
+  ;; =========================================================================
+
+  ;; Finds first ELF64 shdr index matching want-type, or -1.
+  (def- elf-find-sec-idx ((b str) (shoff i64) (shent i64) (shnum i64) (wt i64) (i i64)) -> i64
+    (cond
+      ((fx>= i shnum) -1)
+      ((fx= (u32-le b (fx+ (fx+ shoff (fx* i shent)) 4)) wt) i)
+      (t (elf-find-sec-idx b shoff shent shnum wt (fx+ i 1)))))
+
+  ;; Finds first ELF64 global sym index in [i..cnt), or -1.
+  (def- elf-find-glob-sym ((b str) (soff i64) (sent i64) (cnt i64) (i i64)) -> i64
+    (cond
+      ((fx>= i cnt) -1)
+      ((fx= (fxshr (byte b (fx+ (fx+ soff (fx* i sent)) 4)) 4) 1) i)
+      (t (elf-find-glob-sym b soff sent cnt (fx+ i 1)))))
+
+  ;; Asserts a mutant is rejected with a message containing why.
+  (def- rej! ((tag str) (why str) (res (pair sym any))) -> i64 !io
+    (if (and (eq (car res) 'err) (s/contains (cdr res) why)) 1
+      (error (cat "mutant " tag " not rejected by '" why "': " (str res)))))
+
+  ;; Kills every ELF64 mutant in ms (vec tag why bytes) against manifest want; returns the count.
+  (def- kill-elf! ((want (list str)) (ms (list any))) -> i64 !io
+    (if (null ms) 0
+      (let ((m (car ms)))
+        (fx+ (rej! (at m 0) (at m 1) (verify-elf64 (at m 2) 62 want)) (kill-elf! want (cdr ms))))))
+
+  ;; Kills every AArch64 Mach-O 64 mutant in ms (vec tag why bytes) against manifest want.
+  (def- kill-m64! ((want (list str)) (ms (list any))) -> i64 !io
+    (if (null ms) 0
+      (let ((m (car ms)))
+        (fx+ (rej! (at m 0) (at m 1) (verify-macho64 (at m 2) 16777228 want)) (kill-m64! want (cdr ms))))))
+
+  ;; Runs the ELF64 negative mutants on a valid x86-64 object exporting want; returns the count killed.
+  (def run-elf64-mutants! ((b str) (want (list str))) -> i64 !io
+    (let* ((shoff (rd-u64-nz b 40)) (shent (u16-le b 58)) (shnum (u16-le b 60)) (shstrndx (u16-le b 62))
+           (sym-i (elf-find-sec-idx b shoff shent shnum 2 0))
+           (sym-h (fx+ shoff (fx* sym-i shent)))
+           (soff (rd-u64-nz b (fx+ sym-h 24))) (ssz (rd-u64-nz b (fx+ sym-h 32)))
+           (sent (rd-u64-nz b (fx+ sym-h 56))) (str-i (u32-le b (fx+ sym-h 40)))
+           (str-h (fx+ shoff (fx* str-i shent)))
+           (stroff (rd-u64-nz b (fx+ str-h 24))) (strsz (rd-u64-nz b (fx+ str-h 32)))
+           (cnt (fx/ ssz sent)) (info-off (fx+ sym-h 44))
+           (gi (elf-find-glob-sym b soff sent cnt 1))
+           (gp (fx+ soff (fx* gi sent)))
+           (lp (fx- gp sent))
+           (swap (patch-bytes (patch-bytes b lp (sub b gp (fx+ gp sent))) gp (sub b lp gp)))
+           (t-idx (u16-le b (fx+ gp 6))) (t-h (fx+ shoff (fx* t-idx shent)))
+           (t-size (rd-u64-nz b (fx+ t-h 32)))
+           (gnm-off (fx+ stroff (u32-le b gp)))
+           (shstr-h (fx+ shoff (fx* shstrndx shent))))
+      (kill-elf! want
+        (list (vec "ELF01" "header" (patch-bytes b 0 "X"))
+              (vec "ELF02" "e_machine" (patch-bytes b 18 (enc-u16 183)))
+              (vec "ELF03" "shdr table" (patch-bytes b 40 (enc-u64 32)))
+              (vec "ELF04" "shdr table" (patch-bytes b 60 (enc-u16 999)))
+              (vec "ELF05" "shstrtab" (patch-bytes b (fx+ shstr-h 4) (enc-u32 1)))
+              (vec "ELF06" "strtab" (patch-bytes b (fx- (fx+ stroff strsz) 1) "Z"))
+              (vec "ELF07" "sym[0]" (patch-bytes b (fx+ soff 4) (b1 1)))
+              (vec "ELF08" "SHN_UNDEF" (patch-bytes b (fx+ gp 6) (enc-u16 0)))
+              (vec "ELF09" "STB_WEAK" (patch-bytes b (fx+ gp 4) (b1 34)))
+              (vec "ELF10" "STB_GNU_UNIQUE" (patch-bytes b (fx+ gp 4) (b1 162)))
+              (vec "ELF11" "STV_HIDDEN" (patch-bytes b (fx+ gp 5) (b1 0)))
+              (vec "ELF12" "STT_FUNC" (patch-bytes b (fx+ gp 4) (b1 17)))
+              (vec "ELF13" "prefix" (patch-bytes b gnm-off "bad_"))
+              (vec "ELF14" "outside executable" (patch-bytes b (fx+ t-h 4) (enc-u32 8)))
+              (vec "ELF15" "outside executable" (patch-bytes b (fx+ t-h 8) (enc-u64 2)))
+              (vec "ELF16" "SHT_REL/SHT_RELA" (patch-bytes b (fx+ t-h 4) (enc-u32 4)))
+              (vec "ELF17" "SHT_RELR" (patch-bytes b (fx+ t-h 4) (enc-u32 19)))
+              (vec "ELF18" "outside executable" (patch-bytes (patch-bytes b (fx+ gp 8) (enc-u64 t-size)) (fx+ gp 16) (enc-u64 0)))
+              (vec "ELF19" "overlaps the ELF header" (patch-bytes b (fx+ t-h 24) (enc-u64 0)))
+              (vec "ELF20" "manifest" (patch-bytes b (fx+ gnm-off 5) "zz"))
+              (vec "ELF21" "sh_info out of bounds" (patch-bytes b info-off (enc-u32 0)))
+              (vec "ELF22" "sh_info binding" (patch-bytes b info-off (enc-u32 (fx- gi 1))))
+              (vec "ELF23" "sh_info binding" (patch-bytes b info-off (enc-u32 (fx+ gi 1))))
+              (vec "ELF24" "sh_info out of bounds" (patch-bytes b info-off (enc-u32 cnt)))
+              (vec "ELF25" "sh_info out of bounds" (patch-bytes b info-off (enc-u32 4294967295)))
+              (vec "ELF26" "sh_info binding" swap)
+              (vec "ELF27" "sh_info binding" (patch-bytes b (fx+ (fx+ gp sent) 4) (b1 2)))
+              (vec "ELF28" "sym[0]" (patch-bytes b (fx+ soff 4) (b1 16)))))))
+
+  ;; Finds load-command offset in Mach-O 64 by cmd id, or -1.
+  (def- macho-find-cmd ((b str) (off i64) (rem i64) (want i64)) -> i64
+    (cond
+      ((fx<= rem 0) -1)
+      ((fx= (u32-le b off) want) off)
+      (t (macho-find-cmd b (fx+ off (u32-le b (fx+ off 4))) (fx- rem 1) want))))
+
+  ;; Runs the Mach-O 64 negative mutants on a valid AArch64 object exporting want; returns the count killed.
+  (def run-macho64-mutants! ((b str) (want (list str))) -> i64 !io
+    (let* ((ncmds (u32-le b 16))
+           (seg-o (macho-find-cmd b 32 ncmds 25))
+           (sym-o (macho-find-cmd b 32 ncmds 2))
+           (dys-o (macho-find-cmd b 32 ncmds 11))
+           (bld-o (macho-find-cmd b 32 ncmds 50))
+           (sec-o (fx+ seg-o 72))
+           (symoff (u32-le b (fx+ sym-o 8)))
+           (stroff (u32-le b (fx+ sym-o 16)))
+           (x0 (fx+ symoff (fx* 16 (u32-le b (fx+ dys-o 16)))))
+           (x0-str (fx+ stroff (u32-le b x0)))
+           (x0-val (u32-le b (fx+ x0 8))))
+    (kill-m64! want
+      (append (macho64-header-mutants b seg-o sec-o bld-o dys-o)
+              (append (macho64-symbol-mutants b x0 x0-str x0-val sec-o)
+                      (macho64-dysymtab-mutants b dys-o (u32-le b (fx+ dys-o 12)) (u32-le b (fx+ dys-o 20))))))))
+
+  ;; Header, load-command, segment and section mutants.
+  (def- macho64-header-mutants ((b str) (seg-o i64) (sec-o i64) (bld-o i64) (dys-o i64)) -> (list any)
+    (list (vec "M64-01" "magic" (patch-bytes b 0 (enc-u32 0)))
+          (vec "M64-02" "cputype" (patch-bytes b 4 (enc-u32 16777223)))
+          (vec "M64-03" "MH_OBJECT" (patch-bytes b 12 (enc-u32 2)))
+          (vec "M64-04" "sizeofcmds" (patch-bytes b 20 (enc-u32 (fx+ (u32-le b 20) 4))))
+          (vec "M64-05" "LC_SYMTAB" (patch-bytes b bld-o (enc-u32 2)))
+          (vec "M64-06" "LC_DYSYMTAB" (patch-bytes b bld-o (enc-u32 11)))
+          (vec "M64-07" "file/VM bounds" (patch-bytes b (fx+ seg-o 48) (enc-u64 9999999)))
+          (vec "M64-08" "VM range" (patch-bytes b (fx+ seg-o 32) (enc-u64 1)))
+          (vec "M64-09" "file range" (patch-bytes b (fx+ seg-o 48) (enc-u64 1)))
+          (vec "M64-10" "__text" (patch-bytes b (fx+ sec-o 64) (enc-u32 2147484673)))
+          (vec "M64-11" "__text" (patch-bytes b (fx+ sec-o 64) (enc-u32 0)))
+          (vec "M64-12" "relocations" (patch-bytes b (fx+ sec-o 60) (enc-u32 1)))
+          (vec "M64-13" "overlaps header" (patch-bytes (patch-bytes b (fx+ sec-o 48) (enc-u32 0)) (fx+ seg-o 40) (enc-u64 0)))
+          (vec "M64-14" "cmdsize" (patch-bytes b (fx+ dys-o 4) (enc-u32 76)))))
+
+  ;; Symbol and string table mutants on the first exported symbol x0.
+  (def- macho64-symbol-mutants ((b str) (x0 i64) (x0-str i64) (x0-val i64) (sec-o i64)) -> (list any)
+    (list (vec "M64-15" "N_PEXT" (patch-bytes b (fx+ x0 4) (b1 15)))
+          (vec "M64-16" "prefix" (patch-bytes b x0-str "x"))
+          (vec "M64-17" "N_WEAK_DEF" (patch-bytes b (fx+ x0 6) (enc-u16 128)))
+          (vec "M64-18" "aligned" (patch-bytes b (fx+ x0 8) (enc-u64 (fx+ x0-val 2))))
+          (vec "M64-19" "n_value OOB" (patch-bytes b (fx+ x0 8) (enc-u64 (fx+ x0-val 1048576))))
+          (vec "M64-20" "manifest" (patch-bytes b (fx+ x0-str 6) "zz"))
+          (vec "M64-21" "header and load commands" (patch-bytes b (fx+ sec-o 48) (enc-u32 8)))))
+
+  ;; LC_DYSYMTAB partition and empty-table mutants.
+  (def- macho64-dysymtab-mutants ((b str) (dys-o i64) (nlocal i64) (next i64)) -> (list any)
+    (list (vec "M64-22" "ilocalsym" (patch-bytes b (fx+ dys-o 8) (enc-u32 1)))
+          (vec "M64-23" "iextdefsym" (patch-bytes b (fx+ dys-o 16) (enc-u32 4294967295)))
+          (vec "M64-24" "iextdefsym" (patch-bytes b (fx+ dys-o 12) (enc-u32 4294967295)))
+          (vec "M64-25" "iundefsym" (patch-bytes b (fx+ dys-o 20) (enc-u32 999)))
+          (vec "M64-26" "iundefsym" (patch-bytes b (fx+ dys-o 24) (enc-u32 (fx+ nlocal (fx+ next 1)))))
+          (vec "M64-27" "cover nsyms" (patch-bytes b (fx+ dys-o 28) (enc-u32 1)))
+          (vec "M64-28" "tocoff" (patch-bytes b (fx+ dys-o 32) (enc-u32 64)))
+          (vec "M64-29" "tocoff" (patch-bytes b (fx+ dys-o 40) (enc-u32 64)))
+          (vec "M64-30" "tocoff" (patch-bytes b (fx+ dys-o 48) (enc-u32 64)))
+          (vec "M64-31" "counts" (patch-bytes b (fx+ dys-o 60) (enc-u32 1))))))
