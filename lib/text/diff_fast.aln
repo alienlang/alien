@@ -55,25 +55,25 @@
   ;; Zero-allocation exact range comparison and fast 31-bit inline hashing
   ;; ---------------------------------------------------------------------------
 
-  ;; @opt-hot Compares s1[i..lim) against s2[j..) in 7-byte u56 strides (caller ensures lim + 7 <= len).
-  (def- range-eq-u56 ((s1 str) (i i64) (s2 str) (j i64) (lim i64)) -> bool
+  ;; @opt-hot Compares s1[i..lim) against s2[j..) in 8-byte u64 strides (caller ensures lim + 8 <= len).
+  (def- range-eq-u64 ((s1 str) (i i64) (s2 str) (j i64) (lim i64)) -> bool
     (cond
       ((fx>= i lim) t)
-      ((fx= (bytes-u56-at s1 i) (bytes-u56-at s2 j)) (range-eq-u56 s1 (fx+ i 7) s2 (fx+ j 7) lim))
+      ((u64= (bytes-u64-at s1 i) (bytes-u64-at s2 j)) (range-eq-u64 s1 (fx+ i 8) s2 (fx+ j 8) lim))
       (t nil)))
 
-  ;; True when s1[p1..p1+w) equals s2[p2..p2+w) byte for byte, with zero allocations and full NUL safety.
+  ;; True when s1[p1..p1+w) equals s2[p2..p2+w) byte for byte, with zero allocations, 8B u64 strides, and full NUL safety.
   (def- range-eq? ((s1 str) (p1 i64) (s2 str) (p2 i64) (w i64)) -> bool
     (cond
-      ((fx>= w 7)
-       (and (fx= (bytes-u56-at s1 p1) (bytes-u56-at s2 p2))
-            (fx= (bytes-u56-at s1 (fx- (fx+ p1 w) 7)) (bytes-u56-at s2 (fx- (fx+ p2 w) 7)))
-            (or (fx<= w 14)
-                (and (fx= (bytes-u56-at s1 (fx+ p1 7)) (bytes-u56-at s2 (fx+ p2 7)))
-                     (or (fx<= w 21)
-                         (and (fx= (bytes-u56-at s1 (fx- (fx+ p1 w) 14)) (bytes-u56-at s2 (fx- (fx+ p2 w) 14)))
-                              (or (fx<= w 28)
-                                  (range-eq-u56 s1 (fx+ p1 14) s2 (fx+ p2 14) (fx- (fx+ p1 w) 14)))))))))
+      ((fx>= w 8)
+       (and (u64= (bytes-u64-at s1 p1) (bytes-u64-at s2 p2))
+            (u64= (bytes-u64-at s1 (fx- (fx+ p1 w) 8)) (bytes-u64-at s2 (fx- (fx+ p2 w) 8)))
+            (or (fx<= w 16)
+                (and (u64= (bytes-u64-at s1 (fx+ p1 8)) (bytes-u64-at s2 (fx+ p2 8)))
+                     (or (fx<= w 24)
+                         (and (u64= (bytes-u64-at s1 (fx- (fx+ p1 w) 16)) (bytes-u64-at s2 (fx- (fx+ p2 w) 16)))
+                              (or (fx<= w 32)
+                                  (range-eq-u64 s1 (fx+ p1 16) s2 (fx+ p2 16) (fx- (fx+ p1 w) 16)))))))))
       ((fx>= w 4)
        (and (fx= (bytes-u32-at s1 p1) (bytes-u32-at s2 p2))
             (fx= (bytes-u32-at s1 (fx- (fx+ p1 w) 4)) (bytes-u32-at s2 (fx- (fx+ p2 w) 4)))))
@@ -92,11 +92,13 @@
     (let ((h1 (fx* (fxxor h (fxshr h 29)) 2654435761)))
       (fxand (fxxor h1 (fxshr h1 29)) 2147483647)))
 
-  ;; Pure read-only 7-byte stride hash loop for lines > 42 B (zero runtime calls -> preserves PWF in intern-a/b-fast).
+  ;; Pure read-only 2x-unrolled 14-byte stride hash loop for lines > 42 B (preserves PWF in intern-a/b-fast).
   (def- hash-long-loop ((s str) (p i64) (lim i64) (h i64)) -> i64
-    (if (fx>= p lim)
-      h
-      (hash-long-loop s (fx+ p 7) lim (mix-w h (bytes-u56-at s p)))))
+    (cond
+      ((fx<= (fx+ p 14) lim)
+       (hash-long-loop s (fx+ p 14) lim (mix-w (mix-w h (bytes-u56-at s p)) (bytes-u56-at s (fx+ p 7)))))
+      ((fx< p lim) (hash-long-loop s (fx+ p 7) lim (mix-w h (bytes-u56-at s p))))
+      (t h)))
 
   ;; Fast 31-bit hash fallback for lines shorter than 7 B or longer than 28 B (pure inline <= 42 B, pure 7B loop > 42 B).
   (def- hash-other ((s str) (p i64) (w i64)) -> i64
@@ -201,13 +203,22 @@
         ((fx<= left 0) -1)
         (t (probe-b a oa b ob pb wb h ht mask (fxand (fx+ slot 1) mask) (fx- left 1))))))
 
-  ;; @opt-hot Advances (pa, pb) while a[pa..) == b[pb..) in 7-byte u56 strides then 1-byte tail (single tail-call edge).
-  (def- match-bytes-u56 ((a str) (pa i64) (b str) (pb i64) (lim7 i64) (lim i64)) -> i64
-    (let ((d (cond
-               ((and (fx< pa lim7) (fx= (bytes-u56-at a pa) (bytes-u56-at b pb))) 7)
-               ((and (fx< pa lim) (fx= (byte a pa) (byte b pb))) 1)
-               (t 0))))
-      (if (fx= d 0) pa (match-bytes-u56 a (fx+ pa d) b (fx+ pb d) lim7 lim))))
+  ;; @opt-hot Advances (pa, pb) while a[pa..) == b[pb..) in 2x8=16B u64 strides with O(1) ctz exact mismatch byte.
+  (def- match-bytes-u64 ((a str) (pa i64) (b str) (pb i64) (lim8 i64) (lim i64)) -> i64
+    (cond
+      ((fx<= (fx+ pa 8) lim8)
+       (let ((x0 (u64-xor (bytes-u64-at a pa) (bytes-u64-at b pb))))
+         (if (not (u64= x0 0)) (fx+ pa (fxshr (i64-ctz x0) 3))
+           (let ((x1 (u64-xor (bytes-u64-at a (fx+ pa 8)) (bytes-u64-at b (fx+ pb 8)))))
+             (if (not (u64= x1 0)) (fx+ (fx+ pa 8) (fxshr (i64-ctz x1) 3))
+               (match-bytes-u64 a (fx+ pa 16) b (fx+ pb 16) lim8 lim))))))
+      ((fx<= pa lim8)
+       (let ((x0 (u64-xor (bytes-u64-at a pa) (bytes-u64-at b pb))))
+         (if (not (u64= x0 0)) (fx+ pa (fxshr (i64-ctz x0) 3))
+           (match-bytes-u64 a (fx+ pa 8) b (fx+ pb 8) lim8 lim))))
+      ((and (fx< pa lim) (fx= (byte a pa) (byte b pb)))
+       (match-bytes-u64 a (fx+ pa 1) b (fx+ pb 1) lim8 lim))
+      (t pa)))
 
   ;; Interns side a[i..na) with unpacked 61-bit i/next returning single i32-vec ids (no pair-return IPA clone bloat),
   ;; then tail-calls intern-b-fast; sets ids[0] = -1 on hash-flood fallback.
@@ -245,11 +256,11 @@
       (copy-ids-match oa (i32-vec-set ids (fx+ na j) (i32-vec-ref ids ai)) (fx+ j 1) jlim na (fx+ ai 1) pe)
       (i32-vec-set ids (fx- (i32-vec-len ids) 1) j)))
 
-  ;; Advances one matched multi-line run starting at (j1, ai1) via match-bytes-u56 + copy-ids-match; stores jend at ids[na+nb].
+  ;; Advances one matched multi-line run starting at (j1, ai1) via match-bytes-u64 + copy-ids-match; stores jend at ids[na+nb].
   (def- bulk-match-b ((a str) (oa i32-vec) (na i64) (b str) (nb i64) (j1 i64) (ai1 i64)
                       (ea i64) (eb i64) (ids0 !i32-vec)) -> !i32-vec
     (let* ((lim (fx+ ea (imin (fx- (len a) ea) (fx- (len b) eb))))
-           (pe (match-bytes-u56 a ea b eb (fx- lim 6) lim))
+           (pe (match-bytes-u64 a ea b eb (fx- lim 8) lim))
            (ai-cap (if (or (fx= (byte a (fx- (len a) 1)) 10) (fx= (fx+ (len a) (fx- eb ea)) (len b)))
                      na (fx- na 1)))
            (jlim (imin nb (fx+ j1 (fx- ai-cap ai1)))))
@@ -258,8 +269,8 @@
         (i32-vec-set ids0 (fx+ na nb) j1))))
 
   ;; Strictly self-tail-recursive side-b interner returning single i32-vec ids (zero pair-return IPA clone bloat,
-  ;; O(1) Wasm32 stack, full 61-bit j/next/align): packs consecutive match streak (0..4) in the guaranteed-zero low
-  ;; 3 bits of power-of-2 table capacity cs (cap = cs & -8 >= 16), delegating to bulk-match-b when streak >= 4 & nb >= 64.
+  ;; O(1) Wasm32 stack, full 61-bit j/next/align): packs consecutive match streak (0..2) in the guaranteed-zero low
+  ;; 3 bits of power-of-2 table capacity cs (cap = cs & -8 >= 16), delegating to bulk-match-b when streak >= 2 & nb >= 64.
   (def- intern-b-fast ((a str) (oa i32-vec) (na i64) (b str) (ob i32-vec) (nb i64)
                        (j i64) (pb i64) (next i64) (ht !i32-vec) (cs i64) (align i64) (ids !i32-vec)) -> i32-vec
     (if (fx>= j nb)
@@ -276,11 +287,11 @@
            (let* (((ids0 !i32-vec) (i32-vec-set ids (fx+ na j) (i32-vec-ref ids ai)))
                   (j1 (fx+ j 1))
                   (ai1 (fx+ ai 1)))
-             (if (and (fx>= (fxand cs 7) 4) (fx>= wb 8) (fx>= nb 64) (fx< j1 nb) (fx< ai1 na))
+             (if (and (fx>= (fxand cs 7) 2) (fx>= wb 8) (fx>= nb 64) (fx< j1 nb) (fx< ai1 na))
                (let* (((ids1 !i32-vec) (bulk-match-b a oa na b nb j1 ai1 (i32-vec-ref oa ai1) eb ids0))
                       (jend (i32-vec-ref ids1 (fx+ na nb))))
                  (intern-b-fast a oa na b ob nb jend (i32-vec-ref ob jend) next ht cap align ids1))
-               (intern-b-fast a oa na b ob nb j1 eb next ht (if (fx< (fxand cs 7) 4) (fx+ cs 1) cs) align ids0))))
+               (intern-b-fast a oa na b ob nb j1 eb next ht (if (fx< (fxand cs 7) 2) (fx+ cs 1) cs) align ids0))))
           ((fx>= (fxshl next 1) cap)
            (intern-b-fast a oa na b ob nb j pb next (rehash-ht ht cap) (fxshl cap 1) align ids))
           (t

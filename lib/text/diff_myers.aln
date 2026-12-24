@@ -191,64 +191,56 @@
           x1))
       x))
 
-  ;; Call-free upward forward no-overlap loop for d >= x1 - y1 (xlim == x1); 6 register params, full Loop BCE.
-  ;; Passes yoff = cnoff - j (stepped by -2) to keep y = x + yoff a single LEA with zero re-tagging.
-  (def- fwd-no-hi ((vv !i32-vec) (xyv i32-vec) (j i64) (j-end i64) (x1 i64) (yoff i64)) -> !i32-vec
+  ;; Call-free upward forward no-overlap loop for d >= x1 - y1 (xlim == x1); carries tlo across iters (1 vv load, branchless).
+  (def- fwd-no-hi ((vv !i32-vec) (xyv i32-vec) (j i64) (j-end i64) (x1 i64) (yoff i64) (tlo i64)) -> !i32-vec
     (if (fx>= j j-end)
       (i32-vec-set vv 0 -1)
-      (let* ((tlo (i32-vec-ref vv j))
-             (thi (i32-vec-ref vv (fx+ j 2)))
+      (let* ((thi (i32-vec-ref vv (fx+ j 2)))
              (d1 (fx+ tlo 1))
              (df (fx- d1 thi))
              (x (fx- d1 (fxand df (fxshr df 31)))))
         (if (and (fx>= tlo 0) (fx< x x1)
                  (not (fx= (i32-vec-ref xyv x) (i32-vec-ref xyv (fx+ x yoff)))))
-          (fwd-no-hi (i32-vec-set vv (fx+ j 1) (fxand x 268435455)) xyv (fx+ j 2) j-end x1 (fx- yoff 2))
+          (fwd-no-hi (i32-vec-set vv (fx+ j 1) (fxand x 268435455)) xyv (fx+ j 2) j-end x1 (fx- yoff 2) thi)
           (i32-vec-set vv 0 j)))))
 
-  ;; Call-free upward forward no-overlap loop for d < x1 - y1 (xlim = j - k); 6 register params, full Loop BCE.
-  ;; Passes xlim = j - k (+2/iter) and yoff = cnoff - j (-2/iter) to eliminate all inner-loop re-tagging.
-  (def- fwd-no-lo ((vv !i32-vec) (xyv i32-vec) (j i64) (j-end i64) (xlim i64) (yoff i64)) -> !i32-vec
+  ;; Call-free upward forward no-overlap loop for d < x1 - y1 (xlim = j - k); carries tlo across iters (1 vv load, branchless).
+  (def- fwd-no-lo ((vv !i32-vec) (xyv i32-vec) (j i64) (j-end i64) (xlim i64) (yoff i64) (tlo i64)) -> !i32-vec
     (if (fx>= j j-end)
       (i32-vec-set vv 0 -1)
-      (let* ((tlo (i32-vec-ref vv j))
-             (thi (i32-vec-ref vv (fx+ j 2)))
+      (let* ((thi (i32-vec-ref vv (fx+ j 2)))
              (d1 (fx+ tlo 1))
              (df (fx- d1 thi))
              (x (fx- d1 (fxand df (fxshr df 31)))))
         (if (and (fx>= tlo 0) (fx< x xlim)
                  (not (fx= (i32-vec-ref xyv x) (i32-vec-ref xyv (fx+ x yoff)))))
-          (fwd-no-lo (i32-vec-set vv (fx+ j 1) (fxand x 268435455)) xyv (fx+ j 2) j-end (fx+ xlim 2) (fx- yoff 2))
+          (fwd-no-lo (i32-vec-set vv (fx+ j 1) (fxand x 268435455)) xyv (fx+ j 2) j-end (fx+ xlim 2) (fx- yoff 2) thi)
           (i32-vec-set vv 0 j)))))
 
-  ;; Call-free upward backward no-overlap loop for d <= x0 - y0 (xlo == x0); 6 register params, full Loop BCE.
-  ;; Passes yoff = cboff1 - j (stepped by -2) to keep ym1 = x + yoff a single LEA with zero re-tagging.
-  (def- bwd-no-lo ((vv !i32-vec) (xyv i32-vec) (j i64) (j-end i64) (x0 i64) (yoff i64)) -> !i32-vec
+  ;; Call-free upward backward no-overlap loop for d <= x0 - y0 (xlo == x0); carries tlo across iters (1 vv load, branchless).
+  (def- bwd-no-lo ((vv !i32-vec) (xyv i32-vec) (j i64) (j-end i64) (x0 i64) (yoff i64) (tlo i64)) -> !i32-vec
     (if (fx>= j j-end)
       (i32-vec-set vv 0 -1)
-      (let* ((tlo (i32-vec-ref vv j))
-             (thi (i32-vec-ref vv (fx+ j 2)))
+      (let* ((thi (i32-vec-ref vv (fx+ j 2)))
              (l1 (fx- thi 1))
              (df (fx- tlo l1))
              (x (fx+ l1 (fxand df (fxshr df 31)))))
         (if (and (fx< thi 1073741822) (fx> x x0)
                  (not (fx= (i32-vec-ref xyv (fx- x 1)) (i32-vec-ref xyv (fx+ x yoff)))))
-          (bwd-no-lo (i32-vec-set vv (fx+ j 1) (fxand x 268435455)) xyv (fx+ j 2) j-end x0 (fx- yoff 2))
+          (bwd-no-lo (i32-vec-set vv (fx+ j 1) (fxand x 268435455)) xyv (fx+ j 2) j-end x0 (fx- yoff 2) thi)
           (i32-vec-set vv 0 j)))))
 
-  ;; Call-free upward backward no-overlap loop for d > x0 - y0 (xlo = j - kb); 6 register params, full Loop BCE.
-  ;; Passes xlo = j - kb (+2/iter) and yoff = cboff1 - j (-2/iter) to eliminate all inner-loop re-tagging.
-  (def- bwd-no-hi ((vv !i32-vec) (xyv i32-vec) (j i64) (j-end i64) (xlo i64) (yoff i64)) -> !i32-vec
+  ;; Call-free upward backward no-overlap loop for d > x0 - y0 (xlo = j - kb); carries tlo across iters (1 vv load, branchless).
+  (def- bwd-no-hi ((vv !i32-vec) (xyv i32-vec) (j i64) (j-end i64) (xlo i64) (yoff i64) (tlo i64)) -> !i32-vec
     (if (fx>= j j-end)
       (i32-vec-set vv 0 -1)
-      (let* ((tlo (i32-vec-ref vv j))
-             (thi (i32-vec-ref vv (fx+ j 2)))
+      (let* ((thi (i32-vec-ref vv (fx+ j 2)))
              (l1 (fx- thi 1))
              (df (fx- tlo l1))
              (x (fx+ l1 (fxand df (fxshr df 31)))))
         (if (and (fx< thi 1073741822) (fx> x xlo)
                  (not (fx= (i32-vec-ref xyv (fx- x 1)) (i32-vec-ref xyv (fx+ x yoff)))))
-          (bwd-no-hi (i32-vec-set vv (fx+ j 1) (fxand x 268435455)) xyv (fx+ j 2) j-end (fx+ xlo 2) (fx- yoff 2))
+          (bwd-no-hi (i32-vec-set vv (fx+ j 1) (fxand x 268435455)) xyv (fx+ j 2) j-end (fx+ xlo 2) (fx- yoff 2) thi)
           (i32-vec-set vv 0 j)))))
 
   ;; Driver for fwd-no-hi (hi-p = t) and fwd-no-lo (hi-p = nil): handles rare cold-edge and snake exits.
@@ -257,8 +249,8 @@
     (let* (((v1 !i32-vec) (cond
                             ((fx>= j j-end) (i32-vec-set vv 0 -1))
                             ((fx>= x1 268435455) (i32-vec-set vv 0 j))
-                            (hi-p (fwd-no-hi vv xyv j j-end x1 (fx- cnoff j)))
-                            (t (fwd-no-lo vv xyv j j-end (fx- j k) (fx- cnoff j)))))
+                            (hi-p (let ((t0 (i32-vec-ref vv j))) (fwd-no-hi vv xyv j j-end x1 (fx- cnoff j) t0)))
+                            (t (let ((t0 (i32-vec-ref vv j))) (fwd-no-lo vv xyv j j-end (fx- j k) (fx- cnoff j) t0)))))
            (sj (i32-vec-ref v1 0)))
       (if (fx< sj 0)
         (i32-vec-set (i32-vec-set v1 tail dw) (fx+ tail 1) -1)
@@ -282,8 +274,8 @@
     (let* (((v1 !i32-vec) (cond
                             ((fx>= j j-end) (i32-vec-set vv 0 -1))
                             ((fx>= (i32-vec-len xyv) 268435455) (i32-vec-set vv 0 j))
-                            (lo-p (bwd-no-lo vv xyv j j-end x0 (fx- (fx- cboff 1) j)))
-                            (t (bwd-no-hi vv xyv j j-end (fx- j kb) (fx- (fx- cboff 1) j)))))
+                            (lo-p (let ((t0 (i32-vec-ref vv j))) (bwd-no-lo vv xyv j j-end x0 (fx- (fx- cboff 1) j) t0)))
+                            (t (let ((t0 (i32-vec-ref vv j))) (bwd-no-hi vv xyv j j-end (fx- j kb) (fx- (fx- cboff 1) j) t0)))))
            (sj (i32-vec-ref v1 0)))
       (if (fx< sj 0)
         (i32-vec-set (i32-vec-set v1 tail dw) (fx+ tail 1) -1)

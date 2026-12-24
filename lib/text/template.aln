@@ -460,28 +460,30 @@
           i
           (scan-spec-bounded s (fx+ i 1) n attr?)))))
 
-  ;; Finds next HTML/attr special byte strictly within s[i..n), using SIMD bytes-find-html-special whenever the
-  ;; unexamined suffix past n is small (<= 256 B) so truncated/trimmed slices stay O(n) and SIMD-accelerated.
-  (def- find-spec ((s str) (i i64) (n i64) (attr? bool)) -> i64
+  ;; Fast HTML-special scanner over s[i..n): uses SIMD bytes-find-html-special whenever suffix <= 256B.
+  (def- find-html-fast ((s str) (i i64) (n i64)) -> i64
     (cond
-      (attr? (scan-spec-bounded s i n t))
-      ((fx<= (len s) (fx+ n 256))
-       (let ((p (bytes-find-html-special s i)))
-         (if (or (fx< p 0) (fx>= p n)) n p)))
+      ((fx>= i n) n)
+      ((fx<= (string-length s) (fx+ n 256))
+       (let ((p (bytes-find-html-special s i))) (if (or (fx< p 0) (fx>= p n)) n p)))
       (t (scan-spec-bounded s i n nil))))
+
+  ;; Finds next HTML/attr special byte strictly within s[i..n), using SIMD for HTML and bounded LUT for attr.
+  (def- find-spec ((s str) (i i64) (n i64) (attr? bool)) -> i64
+    (if attr? (scan-spec-bounded s i n t) (find-html-fast s i n)))
 
   ;; Exact HTML entity length for one special byte.
   (def- html-rep-len ((b i64)) -> i64
     (case b (38 5) (60 4) (62 4) (34 6) (39 5) (else (if (fx= b 0) 8 6))))
 
-  ;; Appends the HTML/attribute entity for byte b directly into out without allocating a string.
+  ;; Appends the HTML/attribute entity for byte b directly into out using inline word stores (zero push-str calls on common entities).
   (def- push-html-ent! ((out !strbuf) (b i64)) -> !strbuf
     (case b
-      (38 (strbuf-push-str! out "&amp;"))
+      (38 (strbuf-push-byte! (strbuf-push-u32! out 1886216486) 59))
       (60 (strbuf-push-u32! out 997485606))
       (62 (strbuf-push-u32! out 997484326))
-      (34 (strbuf-push-str! out "&quot;"))
-      (39 (strbuf-push-str! out "&#39;"))
+      (34 (strbuf-push-u16! (strbuf-push-u32! out 1869967654) 15220))
+      (39 (strbuf-push-byte! (strbuf-push-u32! out 959652646) 59))
       (else (if (fx= b 0) (strbuf-push-str! out "&#xfffd;")
               (strbuf-push-byte! (push-hex2! (strbuf-push-str! out "&#x") "0123456789abcdef" b) 59)))))
 
@@ -1063,7 +1065,7 @@
         (if (fx< s1 0) (values -1 (TNull) 0)
           (match cur
             ((TMap m)
-             (let (((v (? TplVal)) (get m key)))
+             (let (((v (? TplVal)) (map-get m key)))
                (if (not (null v)) (values 1 v s1) (lookup-fast scopes key s1))))
             (_ (lookup-fast scopes key s1)))))))
 
@@ -1072,7 +1074,7 @@
   (def- exec-vm ((env REnv) (code (vec Instr)) (pc i64) (scopes (list Scope)) (nest Nest)
                  (frames (list RFrame)) (bytes i64) (steps i64) (out !strbuf)
                  (flat-cur (? TplVal)) (flat-xs (list TplVal))) -> (res/Result str str)
-    (if (fx>= pc (len code))
+    (if (fx>= pc (vec-len code))
       (cond
         ((not (null flat-xs))
          (let ((s1 (fx- steps 1)))
@@ -1097,9 +1099,9 @@
       (let ((s1 (fx- steps 1)))
         (if (fx< s1 0) (res/Err "template: render step budget exceeded")
           (let ((next-pc (fx+ pc 1)))
-            (match (at code pc)
+            (match (vec-ref code pc)
               ((Literal lit)
-               (let ((n (len lit)))
+               (let ((n (string-length lit)))
                  (cond
                    ((fx= n 0) (exec-vm env code next-pc scopes nest frames bytes s1 out flat-cur flat-xs))
                    ((fx> n bytes) (res/Err "template: output byte budget exceeded"))
@@ -1109,6 +1111,46 @@
                  (cond
                    ((fx< st 0) (res/Err "template: render step budget exceeded"))
                    ((and (fx= st 0) (tplopts-strict-vars? (renv-opts env))) (res/Err "template: missing variable"))
+                   ((null fs)
+                    (match val
+                      ((TStr s)
+                       (let ((n (string-length s)))
+                         (cond
+                           ((fx= n 0) (exec-vm env code next-pc scopes nest frames bytes s2 out flat-cur flat-xs))
+                           ((fx> n bytes) (res/Err "template: output byte budget exceeded"))
+                           (raw (exec-vm env code next-pc scopes nest frames (fx- bytes n) s2 (strbuf-push-str! out s) flat-cur flat-xs))
+                           (t (let ((s3 (fx- s2 (scan-cost n))))
+                                (if (fx< s3 0) (res/Err "template: render step budget exceeded")
+                                  (let ((j (find-html-fast s 0 n)))
+                                    (cond
+                                      ((fx>= j n) (exec-vm env code next-pc scopes nest frames (fx- bytes n) s3 (strbuf-push-str! out s) flat-cur flat-xs))
+                                      ((let* ((ch (byte s j)) (rl (html-rep-len ch)) (nx (fx+ j 1))
+                                              (p2 (bytes-find-html-special s nx)))
+                                         (and (or (fx< p2 0) (fx>= p2 n)) (fx>= s3 1)
+                                              (fx<= (fx+ (fx- n 1) rl) bytes)))
+                                       (let* ((ch (byte s j)) (rl (html-rep-len ch)) (nx (fx+ j 1))
+                                              ((o1 !strbuf) (if (fx= j 0) out (strbuf-push-slice! out s 0 j)))
+                                              ((o2 !strbuf) (push-html-ent! o1 ch))
+                                              ((o3 !strbuf) (if (fx>= nx n) o2 (strbuf-push-slice! o2 s nx n))))
+                                         (exec-vm env code next-pc scopes nest frames
+                                           (fx- bytes (fx+ (fx- n 1) rl)) (fx- s3 1) o3 flat-cur flat-xs)))
+                                      (t (bind (ec b2 s4) (esc-budget s 0 j n nil bytes s3)
+                                           (cond
+                                             ((fx= ec 0) (exec-vm env code next-pc scopes nest frames b2 s4 (push-esc-loop! s 0 j n nil out) flat-cur flat-xs))
+                                             ((fx= ec 1) (res/Err "template: output byte budget exceeded"))
+                                             (t (res/Err "template: render step budget exceeded")))))))))))))
+                      ((TInt iv)
+                       (let ((dl (i64-dec-len iv)) (s3 (if raw s2 (fx- s2 1))))
+                         (cond
+                           ((fx> dl bytes) (res/Err "template: output byte budget exceeded"))
+                           ((fx< s3 0) (res/Err "template: render step budget exceeded"))
+                           (t (exec-vm env code next-pc scopes nest frames (fx- bytes dl) s3 (strbuf-push-i64! out iv) flat-cur flat-xs)))))
+                      ((TNull) (exec-vm env code next-pc scopes nest frames bytes s2 out flat-cur flat-xs))
+                      ((TList _) (exec-vm env code next-pc scopes nest frames bytes s2 out flat-cur flat-xs))
+                      ((TMap _) (exec-vm env code next-pc scopes nest frames bytes s2 out flat-cur flat-xs))
+                      (_ (bind (k err txt lo hi b1 s3 j0) (emit-val-plan val raw bytes s2)
+                           (if (fx< k 0) (res/Err err)
+                             (exec-vm env code next-pc scopes nest frames b1 s3 (apply-emit-plan! k txt lo hi j0 out) flat-cur flat-xs))))))
                    (t (bind (k err txt lo hi b1 s3 j0) (vm-plan-emit env val fs raw bytes s2)
                         (if (fx< k 0) (res/Err err)
                           (exec-vm env code next-pc scopes nest frames b1 s3 (apply-emit-plan! k txt lo hi j0 out) flat-cur flat-xs)))))))

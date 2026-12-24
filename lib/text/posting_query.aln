@@ -1268,7 +1268,7 @@
   ;; ==========================================================================
   ;; Single contiguous affine !i32-vec arena (512 MiB runtime ceiling = 134,217,724 i32 lanes; 0 B alloc / 0 COW
   ;; copies on every hot add, since Alien static affine uniqueness forbids nested !T inside vec/struct/data):
-  ;;   [0..8)          Header (8 x i32): [num_docs, n_chunks, active_docs, dcap, dmask, ccap, dir_base=8, pool_base]
+  ;;   [0..8)          Header (8 x i32): [num_docs, n_chunks, active_docs, dcap, dmask, ccap, last_cbase, pool_base] (dir_base=8)
   ;;   [8..8+2*dcap)   Open-addressed directory: 2 x i32/bucket [cid_plus_1, slot] (0 = empty)
   ;;   [pool_base .. pool_base + ccap*196) Dense active-chunk pool (196 i32 lanes = 784 B/chunk, 16 B aligned):
   ;;     +0..3         [cid, mask_lo32, mask_hi32, pad]
@@ -1296,11 +1296,10 @@
   ;; Maximum i32-vec arena ceiling in lanes (512 MiB = 134,217,724 i32 lanes -> 674,084 distinct chunks).
   (defmacro sa-max-lanes () `134217724)
 
-  ;; Fast 61-bit Fibonacci/SplitMix chunk-ID hash masked to [0, dmask].
+  ;; Fast 1-mul 32-bit Fibonacci mix for chunk-ID directory probing masked to [0, dmask] (zero movabsq).
   (defmacro sa-hash-cid (cid dmask)
-    `(let* ((h0# (fxxor ,cid (fxshr ,cid 16)))
-            (h1# (fx* h0# 670198037995557151)))
-       (fxand (fxxor h1# (fxshr h1# 27)) ,dmask)))
+    `(let ((h# (fx* ,cid 2654435761)))
+       (fxand (fxxor h# (fxshr h# 16)) ,dmask)))
 
   ;; Saturating exact i32 hit increment (exact up to 2^31 - 1 = 2,147,483,647).
   (defmacro inc-hit-i32 (h)
@@ -1346,9 +1345,8 @@
            ((v1 !i32-vec) (i32-vec-set v0 0 nd))
            ((v2 !i32-vec) (i32-vec-set v1 3 dcap))
            ((v3 !i32-vec) (i32-vec-set v2 4 (fx- dcap 1)))
-           ((v4 !i32-vec) (i32-vec-set v3 5 ccap))
-           ((v5 !i32-vec) (i32-vec-set v4 6 8)))
-      (i32-vec-set v5 7 pbase)))
+           ((v4 !i32-vec) (i32-vec-set v3 5 ccap)))
+      (i32-vec-set v4 7 pbase)))
 
   ;; Create a new lazy ScoreAccum over [0, num-docs) (clamped to WP60-MAX-UNIV) with ~3.3 KiB initial arena.
   (def score-accum-new ((num-docs i64)) -> ScoreAccum
@@ -1430,7 +1428,7 @@
                ((dst3 !i32-vec) (i32-vec-set dst2 3 ndcap))
                ((dst4 !i32-vec) (i32-vec-set dst3 4 (fx- ndcap 1)))
                ((dst5 !i32-vec) (i32-vec-set dst4 5 nccap))
-               ((dst6 !i32-vec) (i32-vec-set dst5 7 npbase)))
+               ((dst6 !i32-vec) (i32-vec-set (i32-vec-set dst5 6 0) 7 npbase)))
           (sa-rehash-dense! dst6 npbase 0 nc (fx- ndcap 1))))))
 
   ;; Grow directory and chunk pool in lockstep (up to 674,084 distinct chunks = 43.1M docs in 512 MiB i32-vec)
@@ -1494,56 +1492,63 @@
   (def score-accum-doc-hits ((acc &ScoreAccum) (doc i64)) -> i64
     (doc-hits-buf (scoreaccum-val acc) doc))
 
+  ;; Cold non-acyclic first-hit bitmask + active-doc-count update for score-accum-add! (keeps hot add path spill-free).
+  (def- sa-add-first-hit! ((v !i32-vec) (cbase i64) (off i64)) -> !i32-vec
+    (if (fx< cbase 0) (sa-add-first-hit! v cbase off)
+      (let* ((moff (fx+ cbase (if (fx< off 32) 1 2)))
+             (bit (fxshl 1 (fxand off 31)))
+             ((v1 !i32-vec) (sa-write-u32! v moff (fxor (sa-read-u32 v moff) bit)))
+             (act (i32-vec-ref v1 2)))
+        (i32-vec-set v1 2 (fx+ act 1)))))
+
+  ;; Cold non-acyclic directory-lookup / chunk-allocation path for score-accum-add! when v[6] last-chunk cache misses.
+  ;; Updates v[6] = cbase on hit/alloc so subsequent clustered adds in the same 64-doc chunk bypass hashing & probing.
+  (def- sa-add-dir! ((v !i32-vec) (cid i64) (off i64) (delta f64)) -> !i32-vec
+    (if (fx< cid 0) (sa-add-dir! v cid off delta)
+      (let* ((dmask (i32-vec-ref v 4)) (cid1 (fx+ cid 1))
+             (b0 (sa-hash-cid cid dmask)) (doff (fx+ 8 (fxshl b0 1))) (k0 (i32-vec-ref v doff))
+             (slot (cond ((fx= k0 cid1) (i32-vec-ref v (fx+ doff 1)))
+                         ((fx= k0 0) (fx- -1 b0))
+                         (t (sa-probe v cid1 (fxand (fx+ b0 1) dmask) dmask)))))
+        (if (fx< slot 0)
+          (let ((nc (i32-vec-ref v 1)) (dcap (i32-vec-ref v 3)) (ccap (i32-vec-ref v 5)) (bit (fxshl 1 (fxand off 31))))
+            (if (and (fx< nc ccap) (or (fx>= dcap (sa-max-dcap)) (fx< (fxshl (fx+ nc 1) 2) (fx* dcap 3))))
+              (let* ((bkt (fx- -1 slot)) (boff (fx+ 8 (fxshl bkt 1)))
+                     (cbase (fx+ (i32-vec-ref v 7) (fx* nc (sa-chunk-lanes))))
+                     (soff (fx+ (fx+ cbase 4) (fxshl off 1))) (hoff (fx+ (fx+ cbase 132) off))
+                     (moff (fx+ cbase (if (fx< off 32) 1 2)))
+                     ((v1 !i32-vec) (i32-vec-set (i32-vec-set v boff cid1) (fx+ boff 1) nc))
+                     ((v2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set v1 cbase cid) 1 (fx+ nc 1)) 6 cbase))
+                     ((v3 !i32-vec) (sa-write-f64! v2 soff (f64+ 0.0 delta)))
+                     ((v4 !i32-vec) (i32-vec-set (sa-write-u32! v3 moff bit) hoff 1))
+                     (act (i32-vec-ref v4 2)))
+                (i32-vec-set v4 2 (fx+ act 1)))
+              (sa-add-chunk-mask! v cid (if (fx< off 32) bit 0) (if (fx< off 32) 0 bit) delta)))
+          (let* ((cbase (fx+ (i32-vec-ref v 7) (fx* slot (sa-chunk-lanes))))
+                 (soff (fx+ (fx+ cbase 4) (fxshl off 1))) (hoff (fx+ (fx+ cbase 132) off))
+                 (nsc (f64+ (sa-read-f64 v soff) delta)) (oh (i32-vec-ref v hoff))
+                 ((v1 !i32-vec) (sa-write-f64! (i32-vec-set v 6 cbase) soff nsc))
+                 ((v2 !i32-vec) (i32-vec-set v1 hoff (inc-hit-i32 oh))))
+            (if (fx> oh 0) v2 (sa-add-first-hit! v2 cbase off)))))))
+
   ;; Add delta score and +1 hit to doc in place with ZERO heap allocation on hit (no-op if out of bounds).
+  ;; Ultra-lean fast path checks v[6] last-chunk cache (0 hash, 0 dir probe, 0 imul, 0 stack spills!) and delegates misses.
   ;; @opt-hot
   (def score-accum-add! ((acc ScoreAccum) (doc i64) (delta f64)) -> ScoreAccum
     (let* (((v !i32-vec) (scoreaccum-val acc))
            (nd (i32-vec-ref v 0)))
       (if (or (fx< doc 0) (fx>= doc nd))
         (make-scoreaccum v)
-        (let* ((cid (fxshr doc 6))
-               (off (fxand doc 63))
-               (dmask (i32-vec-ref v 4))
-               (cid1 (fx+ cid 1))
-               (b0 (sa-hash-cid cid dmask))
-               (doff (fx+ 8 (fxshl b0 1)))
-               (k0 (i32-vec-ref v doff))
-               (slot (cond
-                       ((fx= k0 cid1) (i32-vec-ref v (fx+ doff 1)))
-                       ((fx= k0 0) (fx- -1 b0))
-                       (t (sa-probe v cid1 (fxand (fx+ b0 1) dmask) dmask)))))
-          (if (fx< slot 0)
-            (let ((nc (i32-vec-ref v 1)) (dcap (i32-vec-ref v 3)) (ccap (i32-vec-ref v 5))
-                  (bit (fxshl 1 (fxand off 31))))
-              (if (and (fx< nc ccap) (or (fx>= dcap (sa-max-dcap)) (fx< (fxshl (fx+ nc 1) 2) (fx* dcap 3))))
-                (let* ((bkt (fx- -1 slot))
-                       (boff (fx+ 8 (fxshl bkt 1)))
-                       (cbase (fx+ (i32-vec-ref v 7) (fx* nc (sa-chunk-lanes))))
-                       (soff (fx+ (fx+ cbase 4) (fxshl off 1)))
-                       (hoff (fx+ (fx+ cbase 132) off))
-                       (moff (fx+ cbase (if (fx< off 32) 1 2)))
-                       ((v1 !i32-vec) (i32-vec-set (i32-vec-set v boff cid1) (fx+ boff 1) nc))
-                       ((v2 !i32-vec) (i32-vec-set (i32-vec-set v1 cbase cid) 1 (fx+ nc 1)))
-                       ((v3 !i32-vec) (sa-write-f64! v2 soff (f64+ 0.0 delta)))
-                       ((v4 !i32-vec) (i32-vec-set (sa-write-u32! v3 moff bit) hoff 1))
-                       (act (i32-vec-ref v4 2)))
-                  (make-scoreaccum (i32-vec-set v4 2 (fx+ act 1))))
-                (make-scoreaccum (sa-add-chunk-mask! v cid (if (fx< off 32) bit 0) (if (fx< off 32) 0 bit) delta))))
-            (let* ((pbase (i32-vec-ref v 7))
-                   (cbase (fx+ pbase (fx* slot (sa-chunk-lanes))))
-                   (soff (fx+ (fx+ cbase 4) (fxshl off 1)))
-                   (hoff (fx+ (fx+ cbase 132) off))
+        (let ((cid (fxshr doc 6)) (off (fxand doc 63)) (lc (i32-vec-ref v 6)))
+          (if (and (fx> lc 0) (fx= (i32-vec-ref v lc) cid))
+            (let* ((soff (fx+ (fx+ lc 4) (fxshl off 1)))
+                   (hoff (fx+ (fx+ lc 132) off))
                    (nsc (f64+ (sa-read-f64 v soff) delta))
                    (oh (i32-vec-ref v hoff))
                    ((v1 !i32-vec) (sa-write-f64! v soff nsc))
                    ((v2 !i32-vec) (i32-vec-set v1 hoff (inc-hit-i32 oh))))
-              (if (fx> oh 0)
-                (make-scoreaccum v2)
-                (let* ((moff (fx+ cbase (if (fx< off 32) 1 2)))
-                       (bit (fxshl 1 (fxand off 31)))
-                       ((v3 !i32-vec) (sa-write-u32! v2 moff (fxor (sa-read-u32 v2 moff) bit)))
-                       (act (i32-vec-ref v3 2)))
-                  (make-scoreaccum (i32-vec-set v3 2 (fx+ act 1)))))))))))
+              (make-scoreaccum (if (fx> oh 0) v2 (sa-add-first-hit! v2 lc off))))
+            (make-scoreaccum (sa-add-dir! v cid off delta)))))))
 
   ;; Stream all set bits of 32-bit sub-mask m into a brand-new zeroed chunk with pre-encoded (dlo, dhi) score bits and hit=1.
   ;; @opt-hot

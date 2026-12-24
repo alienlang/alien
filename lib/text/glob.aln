@@ -1101,9 +1101,20 @@
          ((fx< m95--idx 50) (fx= (fxand ,lo (fxshl 1 m95--idx)) 0))
          (t (fx= (fxand ,hi (fxshl 1 (fx- m95--idx 50))) 0)))))
 
+  ;; Cold non-acyclic full branch matcher for glob-matches? when the fast filter passes (keeps glob-matches? compact & spill-free).
+  (def- glob-match-slow ((g Glob) (path str) (plen i64)) -> bool
+    (if (fx< plen 0) (glob-match-slow g path plen)
+      (let ((sbr (glob-single g)))
+        (and (if (not (null sbr))
+               (match-branch-range sbr path 0 plen)
+               (let* ((cpfx (glob-common-pfx g)) (cpl (len cpfx)))
+                 (and (or (fx<= cpl 1) (fx= cpl 4) (and (fx>= plen cpl) (lit-eq-at? path 0 cpfx cpl)))
+                      (let ((brs (glob-branches g))) (match-branches-loop brs 0 (vec-len brs) path plen)))))
+             (not (has-nul? path))))))
+
   ;; Convenience predicate matching path against g; single fast-mode jump table decides/rejects in 1-2 CPU instructions.
   (def glob-matches? ((g Glob) (path str)) -> bool
-    (let ((plen (len path)))
+    (let ((plen (string-length path)))
       (if (or (fx> plen (glob-max-path-bytes g)) (fx< plen (glob-min-len g)))
         nil
         (let ((ok-fast
@@ -1111,21 +1122,23 @@
                   (8 (if (and (fx= (bytes-u32-at path 0) (glob-head-u32 g))
                               (fx= (bytes-u32-at path (fx- plen 4)) (glob-tail-u32 g))) 2 0))
                   (10 (if (fx= (bytes-u32-at path 0) (glob-head-u32 g))
-                        (let* ((sbr (glob-single g)) (hl (if (null sbr) "" (globbranch-head-lit sbr))) (hll (len hl)))
-                          (if (and (not (null sbr))
-                                   (cond
-                                     ((fx= hll 4) t)
-                                     ((fx<= hll 8) (fx= (bytes-u32-at path (fx- hll 4)) (bytes-u32-at hl (fx- hll 4))))
-                                     (t (lit-eq-at? path 0 hl hll)))) 2 0))
+                        (let ((sbr (glob-single g)))
+                          (if (null sbr) 0
+                            (let* ((hl (globbranch-head-lit sbr)) (hll (string-length hl)))
+                              (if (cond
+                                    ((fx= hll 4) t)
+                                    ((fx<= hll 8) (fx= (bytes-u32-at path (fx- hll 4)) (bytes-u32-at hl (fx- hll 4))))
+                                    (t (lit-eq-at? path 0 hl hll))) 2 0))))
                         0))
                   (11 (if (fx= (bytes-u32-at path (fx- plen 4)) (glob-tail-u32 g))
-                        (let* ((sbr (glob-single g)) (tl (if (null sbr) "" (globbranch-tail-lit sbr))) (tll (len tl)))
-                          (if (and (not (null sbr))
-                                   (cond
-                                     ((fx= tll 4) t)
-                                     ((fx<= tll 8) (fx= (bytes-u32-at path (fx- plen tll)) (bytes-u32-at tl 0)))
-                                     (t (lit-eq-at? path (fx- plen tll) tl tll)))
-                                   (no-slash-range? path 0 (fx- plen tll))) 2 0))
+                        (let ((sbr (glob-single g)))
+                          (if (null sbr) 0
+                            (let* ((tl (globbranch-tail-lit sbr)) (tll (string-length tl)))
+                              (if (and (cond
+                                         ((fx= tll 4) t)
+                                         ((fx<= tll 8) (fx= (bytes-u32-at path (fx- plen tll)) (bytes-u32-at tl 0)))
+                                         (t (lit-eq-at? path (fx- plen tll) tl tll)))
+                                       (no-slash-range? path 0 (fx- plen tll))) 2 0))))
                         0))
                   (12 (let ((w (fxor (bytes-u16-at path (fx- plen 3)) (fxshl (byte path (fx- plen 1)) 16))))
                         (if (or (fx= w (glob-head-u32 g)) (fx= w (glob-tail-u32 g))) 2 0)))
@@ -1133,7 +1146,7 @@
                         (if (or (fx= w (glob-head-u32 g)) (fx= w (glob-tail-u32 g))) 2 0)))
                   (9 (let ((sbr (glob-single g)))
                        (if (null sbr) 0
-                         (let* ((ml (globbranch-mid-lit sbr)) (mln (len ml)))
+                         (let* ((ml (globbranch-mid-lit sbr)) (mln (string-length ml)))
                            (if (fx< plen mln) 0
                              (let ((f (string-find path ml 0)))
                                (cond
@@ -1146,7 +1159,13 @@
                               (fx= (bytes-u16-at path (fx- plen 2)) (glob-tail-u32 g))) 1 0))
                   (1 (if (and (fx= (bytes-u32-at path 0) (glob-head-u32 g))
                               (let ((tlo (glob-tail-lo g)))
-                                (or (fx< tlo 0) (not (mask95-miss! (byte path (fx- plen 1)) tlo (glob-tail-hi g)))))) 1 0))
+                                (or (fx< tlo 0)
+                                    (let ((t2lo (glob-tail2-lo g)))
+                                      (if (fx>= t2lo 0)
+                                        (let ((w16 (bytes-u16-at path (fx- plen 2))))
+                                          (and (not (mask95-miss! (fxshr w16 8) tlo (glob-tail-hi g)))
+                                               (not (mask95-miss! (fxand w16 255) t2lo (glob-tail2-hi g)))))
+                                        (not (mask95-miss! (byte path (fx- plen 1)) tlo (glob-tail-hi g)))))))) 1 0))
                   (2 (if (fx= (bytes-u32-at path (fx- plen 4)) (glob-tail-u32 g)) 1 0))
                   (3 (if (fx= (bytes-u16-at path (fx- plen 2)) (glob-tail-u32 g)) 1 0))
                   (5 (let ((w16 (bytes-u16-at path (fx- plen 2))))
@@ -1157,14 +1176,7 @@
           (cond
             ((fx= ok-fast 0) nil)
             ((fx= ok-fast 2) (not (has-nul? path)))
-            (t
-             (let ((sbr (glob-single g)))
-               (and (if (not (null sbr))
-                      (match-branch-range sbr path 0 plen)
-                      (let* ((cpfx (glob-common-pfx g)) (cpl (len cpfx)))
-                        (and (or (fx<= cpl 1) (fx= cpl 4) (and (fx>= plen cpl) (lit-eq-at? path 0 cpfx cpl)))
-                             (let ((brs (glob-branches g))) (match-branches-loop brs 0 (vec-len brs) path plen)))))
-                    (not (has-nul? path))))))))))
+            (t (glob-match-slow g path plen)))))))
 
   ;; Compiles pattern with opts and matches path in one step.
   (def (glob-match-str-opts? n) ((pattern str) (path str) (opts (GlobOpts n))) -> (res/Result bool str)
