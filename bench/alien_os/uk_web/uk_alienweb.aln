@@ -69,6 +69,11 @@
   (def- CONN-STRIDE () -> i64 18432)
   (def- SPSC-SLAB-OFF () -> i64 65536)
   (def- SPSC-SLAB-SZ () -> i64 32768)
+  ;; Boot timeline offsets (mirrored from uk_guest_layout.aln) and vendor backfill MMIO register.
+  (def- K-T-READY () -> i64 1368)
+  (def- K-T-APP () -> i64 1392)
+  (def- K-T-BAR () -> i64 1400)
+  (def- K-M-BACKFILL () -> i64 244)
   (def- WARM-CAP-PAGES () -> i64 1024)
   (def MAX-RDY-CHAIN () -> i64 64)
   (def- PH-POLL () -> i64 0)
@@ -541,10 +546,15 @@
                  (rc1 (if dirty cur rep-cur))
                  (rp1 (if dirty pk rep-pk))
                  (rw1 (if dirty cred-waits rep-cw))
-                 (wp1 (if (and (fx= work 0) (fx> served 0) (fx< warm-p (WARM-CAP-PAGES))
-                               (or halt-p (fx= (fxand idle-cnt 15) 0)))
-                        (aos-heap-warm 65536 vcpu warm-p (WARM-CAP-PAGES))
-                        warm-p))
+                 (wp1 (cond
+                        ((not (and (fx= work 0) (fx< warm-p (WARM-CAP-PAGES))
+                                   (or (fx> served 0) (fx>= now-ns (fx- next-tmo-ns 47000000)))
+                                   (or halt-p (fx= (fxand idle-cnt 15) 0))))
+                         warm-p)
+                        ((fx< warm-p 0)
+                         (let ((br (ffi-read-u32 m-base (K-M-BACKFILL))))
+                           (cond ((fx= br 1) -1) ((fx= br 2) (WARM-CAP-PAGES)) (t 0))))
+                        (t (aos-heap-warm 65536 vcpu warm-p (WARM-CAP-PAGES)))))
                  (_h (if do-halt (aos-idle-halt q-base q-len ndev) 0))
                  (ic1
                    (fx+ idle-cnt
@@ -781,7 +791,8 @@
           (let ((rc1 (aos-boot-barrier q-ptr (DEV-Q-LEN) s-ptr s-len m-ptr (MMIO-STRIDE))))
             (if (not (fx= rc1 0))
               (aos-fatal q-ptr (DEV-Q-LEN) rc1)
-              (let* ((_rdy (aos-ready q-ptr (DEV-Q-LEN)))
+              (let* ((_tb (ffi-write-u64 q-ptr (K-T-BAR) (ffi-read-u64 q-ptr (K-T-READY))))
+                     (t-app0 (sys-time-ns))
                      (r (bwh/make-bench-router))
                      (kv (if (fx= appmode 1) (bwh/build-kv-table-pure 10000) ""))
                      (w1h (bwh/w1-sec-hdrs))
@@ -801,10 +812,13 @@
                      (wall-off-s (init-wall-off-s))
                      (now0 (sys-time-ns))
                      (handler (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
-                                (bwh/bench-http-handler r kv w1h jh hh req env))))
+                                (bwh/bench-http-handler r kv w1h jh hh req env)))
+                     (t-app1 (sys-time-ns))
+                     (_ta (ffi-write-u64 q-ptr (K-T-APP) (if (fx>= t-app1 t-app0) (fx- t-app1 t-app0) 0)))
+                     (_rdy (aos-ready q-ptr (DEV-Q-LEN))))
                 (serve-loop q-ptr q-len m-ptr (fx* ndev (MMIO-STRIDE)) s-ptr s-len vcpu ndev nw halt-p kick1-p
                   has-spsc nqueues ncpu hh conns live cwait sbusy credit 0 0 -1 -1 -1 opts wall-off-s
-                  now0 (h1/web-h1-env-at nil now0 wall-off-s) (fx+ now0 50000000) 0 0
+                  now0 (h1/web-h1-env-at nil now0 wall-off-s) (fx+ now0 50000000) (if halt-p 0 -1) 0
                   (PH-POLL) 0 0 0 0 0 0 0 nil handler
                   (lambda ((s str) (off i64) (cnt i64)) -> i64
                     (tx-write-slice-cur q-ptr q-len s off cnt))

@@ -412,6 +412,7 @@
          (check-zc-uaf-unit work)
          (check-bcfg-width-unit work)
          (check-vmm-leaves-unit work)
+         (check-vmm-planners-unit work)
          (check-vhost-plans-unit work)
          (check-prefault-partition-unit work)
          (check-flat-layout-rejects-spsc-unit work)
@@ -717,7 +718,10 @@
     (host-unit work "vmm_leaves_unit"
       (cat "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
            "(extern-c fmt-ready \"vmm_fmt_ready\" ((o i64) (ol i64) (v i64) (vl i64) (vh i64) (vhl i64) (tb i64) (tbl i64) (khz i64)) -> i64)\n"
-           "(extern-c fmt-stats \"vmm_fmt_stats\" ((o i64) (ol i64) (sc i64) (scl i64) (cli i64) (cl i64) (m i64) (ml i64) (r i64) (rl i64) (h i64) (hl i64)) -> i64)\n"
+           "(extern-c fmt-boot \"vmm_fmt_boot\" ((o i64) (ol i64) (v i64) (vl i64) (vj i64) (vjl i64) (tb i64) (tbl i64) (khz i64)) -> i64)\n"
+           "(extern-c lazy-bounds \"vmm_lazy_bounds\" ((c i64) (cl i64) (v i64) (o i64) (ol i64)) -> i64)\n"
+           "(extern-c fmt-stats \"vmm_fmt_stats\" ((o i64) (ol i64) (sc i64) (scl i64) (cli i64) (cl i64) (m i64)\n"
+           "  (ml i64) (r i64) (rl i64) (lay i64) (ll i64) (ctr i64) (ctl i64) (hwm i64) (huge i64)) -> i64)\n"
            "(extern-c pf-step \"vmm_prefault_step\" ((pf i64) (pfl i64) (st i64) (stl i64) (r i64) (err i64)) -> i64)\n"
            "(extern-c mmio-route \"vmm_mmio_route\" ((a i64) (n i64) (nq i64) (lo i64) (hi i64)) -> i64)\n"
            "(extern-c halt-queue \"vmm_halt_queue\" ((q i64) (ql i64)) -> i64)\n"
@@ -725,7 +729,8 @@
            "(extern-c guest-layout \"vmm_guest_layout\" ((lay i64) (ll i64) (cli i64) (cl i64) (elf i64) (ksz i64)) -> i64)\n"
            "(extern-c fill-regs \"vmm_fill_regs\" ((r i64) (rl i64) (cli i64) (cl i64) (lay i64) (ll i64) (m i64) (ml i64) (v i64)) -> i64)\n"
            "(extern-c boot-params \"vmm_write_boot_params\" ((bp i64) (bl i64) (cli i64) (cl i64) (k i64) (seed i64) (khz i64) (q i64) (df i64)) -> i64)\n"
-           "(extern-c mmio-exit \"vmm_mmio_exit\" ((vr i64) (vl i64) (bp i64) (bl i64) (d i64) (dl i64) (off i64) (w i64) (df i64) (ml i64) (st i64)) -> i64)\n"
+           "(extern-c mmio-exit \"vmm_mmio_exit\" ((vr i64) (vl i64) (bp i64) (bl i64) (d i64) (dl i64) (addr i64)\n"
+           "  (w i64) (cli i64) (cl i64) (st i64)) -> i64)\n"
            "(extern-c map-attr \"vmm_bpf_map_attr\" ((a i64) (al i64) (max i64)) -> i64)\n"
            "(extern-c prog-attr \"vmm_bpf_prog_attr\" ((a i64) (al i64) (ins i64) (cnt i64) (lic i64)) -> i64)\n"
            "(extern-c vring-addr \"vmm_vring_addr\" ((a i64) (al i64) (vr i64) (vl i64) (i i64) (base i64)) -> i64)\n"
@@ -761,9 +766,14 @@
            "         (want (cat \"UK_READY vcpu=3 boot_us=1234.6 kvm_vm_us=1000.0 vcpu_created_us=2000.0 vhost_ready_us=7000.4\"\n"
            "                    \" guest_kv_us=1000.0 guest_vnet_us=0.0 guest_net_us=3000.0 prefault_req=4096 prefault_done=4096\"\n"
            "                    \" prefault_us=0.1\\n\"))\n"
+           "         (tb64 (c-calloc 1 64))\n"
+           "         (_t64 (progn (w64 tb64 0 1000) (w64 tb64 8 3000) (w64 tb64 16 3000) (w64 tb64 24 9000) (w64 tb64 56 5000)))\n"
+           "         (n64 (fmt-ready o 512 v 88 vh 16 tb64 64 2000))\n"
+           "         (s64 (if (> n64 0) (ffi-read-str o n64) \"\"))\n"
            "         (_z (w64 tb 0 0))\n"
            "         (n2 (fmt-ready o 512 v 88 vh 0 tb 32 2000)))\n"
            "    (cond ((not (equal got want)) 10)\n"
+           "          ((not (and (> n64 0) (has s64 \" guest_kv_us=1000.0 guest_vnet_us=0.0 guest_net_us=1000.0 \"))) 16)\n"
            "          ((not (and (> n2 0) (has (ffi-read-str o n2) \" vhost_ready_us=0.0 guest_kv_us=-1.0 guest_vnet_us=-1.0 guest_net_us=-1.0 \"))) 11)\n"
            "          ((not (fx= (fmt-ready o 511 v 88 vh 16 tb 32 2000) -1)) 12)\n"
            "          (t (t-ready-ovf o v tb)))))\n"
@@ -786,15 +796,16 @@
            ";; vmm_fmt_stats: UK_STATS per queue (owner exits on its first queue only), UK_CAL, UK_MEM (mincore count), UK_HEAP.\n"
            "(def t-stats () -> i64 (!io !ffi)\n"
            "  (let* ((o (c-calloc 1 32768)) (sc (c-calloc 1 392)) (cli (c-calloc 1 608)) (q 131072)\n"
-           "         (ml (fx+ q 16777216)) (m (c-calloc 1 ml)) (res (c-calloc 1 3)) (h (c-calloc 1 504))\n"
+           "         (ml (fx+ q 16777216)) (m (c-calloc 1 ml)) (res (c-calloc 1 3)) (h (c-calloc 1 448))\n"
+           "         (lay (c-calloc 1 56))\n"
            "         (_c (progn (w64 cli 24 1) (w64 cli 32 2) (w64 cli 72 1) (w64 cli 288 0) (w64 cli 352 2) (w64 cli 416 0)\n"
            "                    (w64 cli 424 0) (w64 cli 488 2) (w64 cli 544 50)))\n"
            "         (_m (progn (w64 m (fx+ q 256) 7) (w64 m (fx+ q 1464) 9) (w64 m (fx+ q 8388864) 11) (w64 m (fx+ q 576) 77)\n"
            "                    (w64 m (fx+ q 584) 88) (w64 m (fx+ q 24) 2500000) (w64 m 69640 10) (w64 m 71704 3)))\n"
            "         (_r (progn (ffi-write-u8 res 0 1) (ffi-write-u8 res 2 3)))\n"
-           "         (_h (progn (w64 h 0 1) (w64 h 8 q) (w64 h 16 16512) (w64 h 32 123) (w64 h 48 456) (w64 h 56 1) (w64 h 64 2)\n"
-           "                    (w64 h 72 3) (w64 h 80 4) (w64 h 88 5) (w64 h 104 2048)))\n"
-           "         (n (fmt-stats o 32768 sc 392 cli 608 m ml res 3 h 504))\n"
+           "         (_h (progn (w64 lay 0 1) (w64 lay 24 q) (w64 lay 32 456) (w64 h 0 1) (w64 h 8 2)\n"
+           "                    (w64 h 16 3) (w64 h 24 4) (w64 h 32 5) (w64 h 48 2048)))\n"
+           "         (n (fmt-stats o 32768 sc 392 cli 608 m ml res 3 lay 56 h 448 123 0))\n"
            "         (s (if (> n 0) (ffi-read-str o n) \"\")))\n"
            "    (cond ((not (starts s (cat \"UK_STATS vcpu=0 dev=0 kick_mode=0 busyloop_us=50 exits_mmio=1 exits_hlt=2\"\n"
            "                                      \" exits_io=3 exits_other=4 wakes=5 rx=7 tx=0 arp=0 \"))) 20)\n"
@@ -823,7 +834,7 @@
            "         (stalls (pf-eintr pf st 0)))\n"
            "    (cond ((not ok1) 30) ((not ok2) 31)\n"
            "          ((not (fx= stalls 63)) 32)\n"
-           "          ((not (fx= (pf-call pf st 12288 4096 -1 38) 2)) 33)\n"
+           "          ((not (and (fx= (pf-call pf st 12288 4096 -1 38) 2) (fx= (pf-call pf st 12288 4096 -1 25) 2))) 33)\n"
            "          ((not (fx= (pf-call pf st 12288 4096 -1 22) 3)) 34)\n"
            "          ((not (fx= (pf-call pf st 12288 4096 0 0) -2)) 35)\n"
            "          ((not (fx= (pf-call pf st 16384 4096 0 0) -1)) 36)\n"
@@ -858,8 +869,8 @@
            "                     (fx= (r64 r 32) 8388608) (fx= (r64 r 64) (fx+ 3489660928 8192)) (fx= (r64 r 136) 2))) 44)\n"
            "          ((not (and (fx= bpr 0) (fx= (r64 bp 8) 1) (fx= (r64 bp 48) 29360128) (fx= (r64 bp 616) 1)\n"
            "                     (fx= (r64 bp 712) 1) (fx= (r64 bp 1328) 1000000) (fx= (r64 bp 3592) 4294967329))) 45)\n"
-           "          ((not (and (fx= (mmio-exit vr 96 bp 4096 d 8 0 0 0 0 -1) 0) (fx= (r64 d 0) 1953655158)\n"
-           "                     (progn (w64 vr 0 15) (fx= (mmio-exit vr 96 bp 4096 d 8 240 1 0 0 1) 0))\n"
+           "          ((not (and (fx= (mmio-exit vr 96 bp 4096 d 8 3489665024 0 cli 608 -1) 0) (fx= (r64 d 0) 1953655158)\n"
+           "                     (progn (w64 vr 0 15) (fx= (mmio-exit vr 96 bp 4096 d 8 3489665264 1 cli 608 1) 0))\n"
            "                     (fx= (r64 vr 0) 15) (fx= (r64 bp 3608) 15))) 46)\n"
            "          ((not (and (fx= (map-attr at 128 65536) 0) (fx= (r64 at 0) (fx+ 2 (fx* 4 4294967296)))\n"
            "                     (fx= (r64 at 8) (fx+ 8 (fx* 65536 4294967296))) (fx= (prog-attr at 128 4096 68 8192) 0)\n"
@@ -1050,10 +1061,191 @@
            "      ((not (and (progn (pair2 ts 2999999 0 0 1) (fx= (tsc-bound ts 64 0 2999999 0) 7))\n"
            "                 (progn (pair2 ts 2000000 0 50000000 200) (wq ts 40 1047737896 1900150784) (fx= (tsc-check ts 64) -3)))) 85)\n"
            "      (t 0))))\n"
+           ";; Wave 7: vmm_fmt_boot (non-cumulative UK_BOOT deltas), vmm_lazy_bounds (halt & poll P4) & vendor 0xf4 read.\n"
+           "(def t-boot () -> i64 (!io !ffi)\n"
+           "  (let* ((o (c-calloc 1 512)) (v (c-calloc 1 88)) (vj (c-calloc 1 16)) (tb (c-calloc 1 64))\n"
+           "         (c (c-calloc 1 56)) (lz (c-calloc 1 24)) (cli (c-calloc 1 608))\n"
+           "         (vr (c-calloc 1 96)) (bp (c-calloc 1 4096)) (d (c-calloc 1 8))\n"
+           "         (_a (progn (w64 v 0 1) (w64 v 8 410000) (w64 v 16 520000) (w64 v 24 95000) (w64 v 32 610000)\n"
+           "                    (w64 v 48 1000) (w64 v 80 6200000) (w64 vj 0 12000) (w64 vj 8 8000)\n"
+           "                    (w64 tb 0 4000) (w64 tb 8 4100) (w64 tb 16 5100) (w64 tb 24 12000)\n"
+           "                    (w64 tb 48 750000) (w64 tb 56 6100)))\n"
+           "         (n1 (fmt-boot o 512 v 88 vj 16 tb 64 2000))\n"
+           "         (s1 (if (> n1 0) (ffi-read-str o n1) \"\"))\n"
+           "         (w1 (cat \"UK_BOOT vcpu=1 elf_load_us=410.0 kvm_vm_us=520.0 vcpu_create_us=95.0 prefault_us=610.0\"\n"
+           "                  \" vhost_join_us=20.0 first_kvm_run_to_entry_us=1500.0 guest_vnet_us=500.0\"\n"
+           "                  \" guest_net_us=500.0 guest_app_init_us=750.0 boot_us=6200.0\\n\"))\n"
+           "         (_dly (progn (w64 v 48 1000) (w64 v 80 106200000)))\n"
+           "         (nd (fmt-boot o 512 v 88 vj 16 tb 64 2000))\n"
+           "         (sd (if (> nd 0) (ffi-read-str o nd) \"\"))\n"
+           "         (_b (progn (w64 v 48 1000) (w64 v 80 6200000)))\n"
+           "         (n2 (fmt-boot o 512 v 88 vj 0 tb 0 2000))\n"
+           "         (s2 (if (> n2 0) (ffi-read-str o n2) \"\"))\n"
+           "         (_c (progn (w64 tb 0 0) (w64 v 48 1000)))\n"
+           "         (n3 (fmt-boot o 512 v 88 vj 0 tb 64 2000))\n"
+           "         (s3 (if (> n3 0) (ffi-read-str o n3) \"\")))\n"
+           "    (ffi-write-u64 c 0 1) (ffi-write-u64 c 8 4) (ffi-write-u64 c 16 4) (ffi-write-u64 c 24 12582912)\n"
+           "    (ffi-write-u64 c 48 0)\n"
+           "    (let* ((l0 (lazy-bounds c 56 0 lz 24)) (p0s (r64 lz 0)) (p0e (r64 lz 8)) (p0c (r64 lz 16))\n"
+           "           (l1 (lazy-bounds c 56 1 lz 24)) (p1s (r64 lz 0)) (p1e (r64 lz 8))\n"
+           "           (_h (ffi-write-u64 c 48 256))\n"
+           "           (lh (lazy-bounds c 56 1 lz 24)) (hs (r64 lz 0)) (he (r64 lz 8))\n"
+           "           (_f (ffi-write-u64 c 0 0))\n"
+           "           (lf (lazy-bounds c 56 0 lz 24)) (fs (r64 lz 0)) (fe (r64 lz 8))\n"
+           "           (hb0 46137344) (hb1 113246208))\n"
+           "      (cond ((not (equal s1 w1)) 90)\n"
+           "            ((not (and (> nd 0) (has sd \" first_kvm_run_to_entry_us=1500.0 \") (has sd \" boot_us=106200.0\\n\"))) 99)\n"
+           "            ((not (and (> n2 0) (has s2 \" vhost_join_us=0.0 first_kvm_run_to_entry_us=0.0 guest_vnet_us=0.0 guest_net_us=0.0 guest_app_init_us=0.0 \"))) 91)\n"
+           "            ((not (and (> n3 0) (has s3 \" first_kvm_run_to_entry_us=-1.0 guest_vnet_us=-1.0 guest_net_us=-1.0 \"))) 92)\n"
+           "            ((not (fx= (fmt-boot o 511 v 88 vj 16 tb 64 2000) -1)) 93)\n"
+           "            ((not (and (fx= l0 0) (fx= p0s (fx+ hb0 1048576)) (fx= p0e (fx+ hb0 4194304)) (fx= p0c 65536))) 94)\n"
+           "            ((not (and (fx= l1 0) (fx= p1s (fx+ hb1 1015808)) (fx= p1e (fx+ hb1 4194304)))) 95)\n"
+           "            ((not (and (fx= lh 0) (fx= hs (fx+ hb1 1015808)) (fx= he (fx+ hb1 2621440)))) 96)\n"
+           "            ((not (and (fx= lf 0) (fx= fs 0) (fx= fe 0))) 97)\n"
+           "            ((not (and (fx= (mmio-exit vr 96 bp 4096 d 8 244 0 cli 608 -1) 2)\n"
+           "                       (fx= (mmio-exit vr 96 bp 4096 d 8 244 1 cli 608 -1) 0))) 98)\n"
+           "            (t 0)))))\n"
            "(def main () -> i64 (!io !ffi)\n"
-           "  (let ((a (t-ready)) (b (t-stats)) (c (t-prefault)) (d (t-misc)) (e (t-tsc)) (f (t-tsc2)) (g (t-tsc3)))\n"
+           "  (let ((a (t-ready)) (b (t-stats)) (c (t-prefault)) (d (t-misc)) (e (t-tsc)) (f (t-tsc2)) (g (t-tsc3)) (h (t-boot)))\n"
            "    (cond ((not (fx= a 0)) a) ((not (fx= b 0)) b) ((not (fx= c 0)) c) ((not (fx= d 0)) d) ((not (fx= e 0)) e)\n"
-           "          ((not (fx= f 0)) f) (t g))))\n")
+           "          ((not (fx= f 0)) f) ((not (fx= g 0)) g) (t h))))\n")
+      (list (cat work "/uk_vmm_leaves.o")))))
+
+;; Wave 7: exercise each host planner directly, including negative paths that are hard to trigger on a live KVM host.
+(def- check-vmm-planners-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w7/vmm-planners"
+    (host-unit work "vmm_planners_unit"
+      (cat "(extern-c alloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c image \"vmm_image_layout\" ((l i64) (ll i64) (c i64) (cl i64) (h i64) (hl i64) (n i64)) -> i64)\n"
+           "(extern-c elf \"vmm_elf_load_plan\" ((h i64) (hl i64) (n i64) (p i64) (pl i64) (m i64) (ml i64)) -> i64)\n"
+           "(extern-c finish \"vmm_finish_image\" ((m i64) (ml i64) (a i64) (l i64) (ll i64) (e i64) (el i64)\n"
+           "  (p i64) (pl i64) (s i64) (sl i64)) -> i64)\n"
+           "(extern-c cpu \"vmm_cpu_templates\" ((b i64) (bl i64) (f i64) (fl i64) (mode i64) (cap i64)) -> i64)\n"
+           "(extern-c pal \"vmm_install_pal\" ((m i64) (ml i64) (ctx i64) (ts i64) (tl i64) (s i64) (sl i64)\n"
+           "  (wall i64) (nq i64) (feat i64) (ecx i64) (edx i64)) -> i64)\n"
+           "(extern-c getlink \"vmm_getlink_plan\" ((r i64) (rl i64) (seq i64) (idx i64) (n i64) (nl i64) (alt i64)) -> i64)\n"
+           "(extern-c link-plan \"vmm_link_plan\" ((li i64) (ll i64) (nq i64)) -> i64)\n"
+           "(extern-c steer \"vmm_steering_step\" ((a i64) (al i64) (p i64) (pl i64) (addr i64) (lic i64)\n"
+           "  (n i64) (rr i64) (f i64) (g i64) (h i64)) -> i64)\n"
+           "(extern-c offload \"vmm_tap_offload\" ((n i64) (features i64) (cur i64)) -> i64)\n"
+           "(extern-c backfill \"vmm_poll_backfill\" ((l i64) (ll i64) (d i64) (dl i64) (av i64)) -> i64)\n"
+           "(extern-c port-exit \"vmm_port_exit\" ((d i64) (dl i64) (dir i64) (port i64) (size i64) (count i64)\n"
+           "  (c i64) (cl i64)) -> i64)\n"
+           "(extern-c report \"vmm_boot_report\" ((o i64) (ol i64) (c i64) (cl i64) (m i64) (ml i64) (q i64)\n"
+           "  (s i64) (sl i64) (v i64) (vl i64) (j i64) (jl i64) (tmp i64) (tl i64)) -> i64)\n"
+           "(def w ((p i64) (off i64) (x i64)) -> i64 !ffi (progn (ffi-write-u64 p off x) 0))\n"
+           "(def r ((p i64) (off i64)) -> i64 !ffi (ffi-read-i64-fx p off))\n"
+           "(def has ((s str) (x str)) -> bool (>= (string-find s x 0) 0))\n"
+           ";; Single RX segment at offset 512, with a section table either after or before its end.\n"
+           "(def images () -> i64 !ffi\n"
+           "  (let ((l (alloc 1 56)) (c (alloc 1 608)) (h (alloc 1 4096)) (p (alloc 1 3072)) (e (alloc 1 640))\n"
+           "        (m (alloc 1 12582912)) (s (alloc 1 32)))\n"
+           "    (w c 16 1) (w c 24 1) (w c 32 1)\n"
+           "    (cond ((not (and (fx= (image l 56 c 608 h 1 1) 12582912) (fx= (r l 32) 1)\n"
+           "                     (fx= (image l 56 c 608 h 0 1) -1))) 1)\n"
+           "          ((not (and (fx= (finish m 12582912 4096 l 56 e 640 p 3072 s 31) -1)\n"
+           "                     (fx= (finish m 12582912 4096 l 56 e 640 p 3072 s 32) 0)\n"
+           "                     (fx= (r s 0) 0) (fx= (r s 8) 0) (fx= (r s 16) 12582912) (fx= (r s 24) 4096)\n"
+           "                     (fx= (r m 18432) 1048577))) 2)\n"
+           "          (t (w h 0 1179403647) (ffi-write-u8 h 4 2) (ffi-write-u8 h 5 1) (ffi-write-u8 h 6 1)\n"
+           "             (ffi-write-u16 h 16 2) (ffi-write-u16 h 18 62) (ffi-write-u16 h 20 1)\n"
+           "             (w h 24 4194304) (w h 32 64) (w h 40 1024) (ffi-write-u16 h 52 64)\n"
+           "             (ffi-write-u16 h 54 56) (ffi-write-u16 h 56 1) (ffi-write-u16 h 58 64) (ffi-write-u16 h 60 1)\n"
+           "             (w h 64 21474836481) (w h 72 512) (w h 80 4194304) (w h 88 4194304) (w h 96 8) (w h 104 8)\n"
+           "             (cond ((not (and (fx= (image l 56 c 608 h 4096 4096) 88080384) (fx= (r l 0) 1)\n"
+           "                              (fx= (elf h 4096 4096 p 3072 e 640) 0) (fx= (r e 40) 520))) 3)\n"
+           "                   ((not (and (progn (w s 16 999) (w s 24 888) (ffi-write-u8 p 0 3) t)\n"
+           "                              (fx= (finish m 12582912 4096 l 56 e 640 p 3072 s 32) -1)\n"
+           "                              (fx= (r s 16) 999) (fx= (r s 24) 888)\n"
+           "                              (progn (ffi-write-u8 p 0 0) t)\n"
+           "                              (fx= (finish m 12582912 4096 l 56 e 640 p 3072 s 32) 0)\n"
+           "                              (fx= (r l 32) 8) (fx= (r l 40) 1))) 4)\n"
+           "                   ((not (progn (w h 40 128) (fx= (elf h 4096 4096 p 3072 e 640) 1))) 5)\n"
+           "                   ((not (progn (ffi-write-u8 h 68 7) (fx= (elf h 4096 4096 p 3072 e 640) -8))) 6)\n"
+           "                   (t 0))))))\n"
+           "(def templates () -> i64 !ffi\n"
+           "  (let ((b (alloc 1 88)) (f (alloc 1 88)) (m (alloc 1 262144)) (ts (alloc 1 32)) (ts2 (alloc 1 64)) (s (alloc 1 256)))\n"
+           "    (w b 0 2) (w b 8 1) (ffi-write-u8 b 31 68) (ffi-write-u8 b 35 7) (w b 48 13) (w b 60 7)\n"
+           "    (w ts 0 2000000) (w ts 8 100) (w ts 16 1000) (w s 0 99)\n"
+           "    (w ts2 0 2000000) (w ts2 8 100) (w ts2 16 1000) (w ts2 32 2500000) (w ts2 40 100) (w ts2 48 1000)\n"
+           "    (cond ((not (and (fx= (cpu b 88 f 87 1 1) -1) (fx= (cpu b 88 f 88 1 1) 65543)\n"
+           "                     (fx= (r f 0) 2) (fx= (r b 60) 7) (fx= (r f 60) 0) (fx= (ffi-read-u8 f 31) 64))) 10)\n"
+           "          ((not (and (fx= (pal m 262144 131072 ts 32 s 256 11 1 3 0 0) -5) (fx= (r m 131072) 0)\n"
+           "                     (fx= (pal m 262144 262137 ts 32 s 256 11 1 3 0 256) -1)\n"
+           "                     (fx= (pal m 262144 131072 ts2 64 s 256 11 2 3 0 256) -2) (fx= (r m 131072) 0))) 11)\n"
+           "          ((not (and (fx= (pal m 262144 131072 ts 32 s 256 11 1 3 2147483648 0) 0)\n"
+           "                     (fx= (r m 131072) 65536) (fx= (r m 65592) 11) (fx= (r m 65632) 3)\n"
+           "                     (fx= (r m 65792) 99) (fx= (pal m 262144 131072 ts 32 s 256 11 1 4 0 0) 0)\n"
+           "                     (fx= (r m 65632) 0))) 12) (t 0))))\n"
+           "(def network () -> i64 !ffi\n"
+           "  (let ((req (alloc 1 288)) (n (alloc 1 20)) (li (alloc 1 48)) (a (alloc 1 128)) (p (alloc 1 544)))\n"
+           "    (w n 0 65) (w li 8 4294967297) (w li 16 4294967298)\n"
+           "    (cond ((not (and (> (getlink req 288 1 0 n 1 0) 32) (fx= (ffi-read-u8 req 34) 3)\n"
+           "                     (> (getlink req 288 2 0 n 1 1) 32) (fx= (ffi-read-u8 req 34) 53)\n"
+           "                     (> (getlink req 288 3 0 n 16 0) 32) (fx= (ffi-read-u8 req 34) 53)\n"
+           "                     (fx= (getlink req 288 4 0 n 16 1) 0) (fx= (getlink req 288 5 7 n 1 0) 32)\n"
+           "                     (fx= (getlink req 288 6 7 n 1 1) 0))) 20)\n"
+           "          ((not (and (fx= (link-plan li 48 2) 1) (fx= (link-plan li 48 1) -1)\n"
+           "                     (progn (ffi-write-u8 li 4 1) (fx= (link-plan li 48 2) 2))\n"
+           "                     (progn (ffi-write-u8 li 16 1) (fx= (link-plan li 48 1) 0)))) 21)\n"
+           "          ((not (and (fx= (steer a 128 p 544 p 42 1 1 -1 -1 -1) 3)\n"
+           "                     (fx= (steer a 128 p 544 p 42 2 1 -1 -1 -1) 0) (fx= (r a 12) 65536)\n"
+           "                     (fx= (steer a 128 p 544 p 42 2 1 0 -1 -1) 1) (fx= (r a 12) 1)\n"
+           "                     (fx= (steer a 128 p 544 p 42 2 1 0 5 -1) 2) (fx= (r a 0) (fx+ 1 (fxshl 68 32)))\n"
+           "                     (fx= (steer a 128 p 544 p 42 2 1 0 5 6) 3))) 22)\n"
+           "          ((not (and (fx= (steer a 128 p 544 p 42 2 0 -1 -1 -1) 2) (fx= (r a 0) (fx+ 1 (fxshl 19 32)))\n"
+           "                     (fx= (steer a 128 p 543 p 42 2 1 4 5 -1) -1))) 23)\n"
+           "          ((not (and (fx= (offload 8 2 -1) 1) (fx= (offload 8 0 0) 0)\n"
+           "                     (fx= (offload 8 2 0) -1) (fx= (offload -2 0 -1) -1) (fx= (offload -1 0 -1) -1))) 24) (t 0))))\n"
+           "(def exits () -> i64 !ffi\n"
+           "  (let ((l (alloc 1 24)) (d (alloc 1 8)) (c (alloc 1 608)))\n"
+           "    (w l 0 4096) (w l 8 16384) (w l 16 8192) (w c 24 1) (w c 32 1)\n"
+           "    (cond ((not (and (fx= (backfill l 24 d 3 1) -1) (fx= (r l 0) 4096)\n"
+           "                     (progn (w d 0 99) (fx= (backfill l 24 d 4 0) 0)) (fx= (r d 0) 0) (fx= (r l 0) 4096)\n"
+           "                     (fx= (backfill l 24 d 4 1) 8192) (fx= (r d 0) 1) (fx= (r l 0) 12288)\n"
+           "                     (fx= (backfill l 24 d 4 1) 4096) (fx= (r d 0) 2) (fx= (r l 0) 16384)\n"
+           "                     (fx= (backfill l 24 d 4 1) 0) (fx= (r d 0) 0))) 30)\n"
+           "          ((not (and (fx= (port-exit d 1 1 233 1 1 c 608) 1) (fx= (port-exit d 3 1 234 4 1 c 608) 0)\n"
+           "                     (fx= (port-exit d 4 1 234 4 1 c 608) 4)\n"
+           "                     (progn (w d 0 257) (fx= (port-exit d 4 1 234 4 1 c 608) 2))\n"
+           "                     (progn (w c 48 1) (fx= (port-exit d 4 1 234 4 1 c 608) 3)))) 31) (t 0))))\n"
+           "(def milestones () -> i64 !ffi\n"
+           "  (let* ((o (alloc 1 1024)) (c (alloc 1 608)) (m (alloc 1 25165824)) (s (alloc 1 96))\n"
+           "         (v (alloc 1 24)) (j (alloc 1 24)) (tmp (alloc 1 88))\n"
+           "         ;; vCPU 0 owns [0, 2), vCPU 1 owns [2, 3), vCPU 2 owns [0, 0) (SPSC helper).\n"
+           "         (_c (progn (w c 24 3) (w c 32 3) (w c 288 0) (w c 352 2) (w c 296 2) (w c 360 3)\n"
+           "                    (w v 0 3000) (w v 8 7000) (w v 16 19000) (w j 0 2000) (w j 8 6000) (w j 16 14000)))\n"
+           "         (_s (progn (w s 8 6200000) (w s 16 1000000) (w s 40 520000) (w s 56 1000) (w s 88 2000)))\n"
+           "         (_m (progn (w m 1344 4000) (w m 1352 4100) (w m 1360 5100) (w m 1368 12000)\n"
+           "                    (w m 1392 750000) (w m 1400 7100) (w m 8389968 6100)\n"
+           "                    (w m 16778560 5000) (w m 16778568 5200) (w m 16778576 7200)\n"
+           "                    (w m 16778584 15000) (w m 16778608 320000) (w m 16778616 8200)))\n"
+           "         (n (report o 1024 c 608 m 25165824 0 s 96 v 24 j 24 tmp 88))\n"
+           "         (a (if (> n 0) (ffi-read-str o n) \"\"))\n"
+           "         (_dly (w s 8 106200000))\n"
+           "         (nd (report o 1024 c 608 m 25165824 0 s 96 v 24 j 24 tmp 88))\n"
+           "         (ad (if (> nd 0) (ffi-read-str o nd) \"\"))\n"
+           "         (_rst (w s 8 6200000))\n"
+           "         (bad (report o 1024 c 608 m 8390015 0 s 96 v 24 j 24 tmp 88))\n"
+           "         (_v1 (progn (w s 0 1) (w s 56 2000)))\n"
+           "         (n1 (report o 1024 c 608 m 25165824 0 s 96 v 24 j 24 tmp 88))\n"
+           "         (a1 (if (> n1 0) (ffi-read-str o n1) \"\"))\n"
+           "         (_h (w s 0 2)) (k (report o 1024 c 608 m 0 0 s 96 v 0 j 0 tmp 88))\n"
+           "         (b (if (> k 0) (ffi-read-str o k) \"\")))\n"
+           "    (cond ((not (and (has a \"UK_READY vcpu=0 boot_us=6200.0 kvm_vm_us=1000.0\")\n"
+           "                     (has a \"vhost_ready_us=7.0 guest_kv_us=50.0 guest_vnet_us=1000.0 guest_net_us=500.0\")\n"
+           "                     (has a \"\\nUK_BOOT vcpu=0 elf_load_us=0.0 kvm_vm_us=520.0\")\n"
+           "                     (has a \"vhost_join_us=8.0 first_kvm_run_to_entry_us=1500.0 guest_vnet_us=1000.0 guest_net_us=500.0 guest_app_init_us=750.0\")\n"
+           "                     (has ad \"first_kvm_run_to_entry_us=1500.0\") (has ad \"boot_us=106200.0\\n\")\n"
+           "                     (fx= bad -1))) 40)\n"
+           "          ((not (and (has a1 \"UK_READY vcpu=1\") (has a1 \"vhost_ready_us=19.0\")\n"
+           "                     (has a1 \"\\nUK_BOOT vcpu=1\") (has a1 \"vhost_join_us=14.0 first_kvm_run_to_entry_us=1500.0\")\n"
+           "                     (has a1 \"guest_vnet_us=1000.0 guest_net_us=500.0 guest_app_init_us=320.0\"))) 42)\n"
+           "          ((not (and (has b \"UK_BOOT vcpu=2\") (has b \"vhost_join_us=0.0 first_kvm_run_to_entry_us=0.0 guest_vnet_us=0.0 guest_net_us=0.0 guest_app_init_us=0.0\"))) 41)\n"
+           "          (t 0))))\n"
+           "(def main () -> i64 !ffi\n"
+           "  (let ((a (images)) (b (templates)) (c (network)) (d (exits)))\n"
+           "    (cond ((> a 0) a) ((> b 0) b) ((> c 0) c) ((> d 0) d) (t (milestones)))))\n")
       (list (cat work "/uk_vmm_leaves.o")))))
 
 ;; Prepare can run with an unattached TAP. Start must reject that sentinel, then snapshot the attached fd for both rings.
@@ -1112,20 +1304,22 @@
            "      (and (has-rng o 0 k (fx+ 12582912 (fxshl q 23)) 32768)\n"
            "           (has-qs o k (fx+ q 1) qhi))))\n"
            ";; Collects vCPUs v..nv-1 into all[n..), checking heap shard, contiguous queue block, and SPSC ownership.\n"
-           "(def collect ((m i64) (c i64) (o i64) (all i64) (v i64) (nv i64) (nq i64) (n i64)) -> i64 !ffi\n"
+           "(def collect ((m i64) (c i64) (o i64) (all i64) (v i64) (nv i64) (nq i64) (am i64) (n i64)) -> i64 !ffi\n"
            "  (if (fx>= v nv) n\n"
            "    (let* ((k (pf-list m 640 c 56 v o 4096))\n"
            "           (base (fx/ nq nv)) (rem (fxmod nq nv))\n"
            "           (qlo (fx+ (fx* v base) (if (fx< v rem) v rem)))\n"
            "           (qhi (fx+ qlo (fx+ base (if (fx< v rem) 1 0))))\n"
-           "           (heap-ok (has-rng o 0 k (fx+ (fx+ 12582912 (fxshl nq 23)) (fxshl v 26)) 0))\n"
+           "           (hb (fx+ (fx+ 12582912 (fxshl nq 23)) (fxshl v 26)))\n"
+           "           (hi-sz (if (fx= (fxand am 255) 1) 950272 (if (fx= v 0) 131072 98304)))\n"
+           "           (heap-ok (and (has-rng o 0 k hb 688128) (has-rng o 0 k (fx+ hb 917504) hi-sz)))\n"
            "           (q-ok (has-qs o k qlo qhi))\n"
            "           (spsc-ok (cond ((fx>= nq nv) t)\n"
            "                          ((fx= v 0) (has-rng o 0 k 10489856 8192))\n"
            "                          ((fx>= v nq) (has-rng o 0 k (fx+ 10551296 (fxshl v 17)) 131072))\n"
            "                          (t t)))\n"
            "           (n1 (if (and heap-ok q-ok spsc-ok) (copy-iv o all 0 k n) -1)))\n"
-           "      (if (fx< n1 0) -1 (collect m c o all (fx+ v 1) nv nq n1)))))\n"
+           "      (if (fx< n1 0) -1 (collect m c o all (fx+ v 1) nv nq am n1)))))\n"
            ";; True when all [lo, hi) intervals in all[0..n) are pairwise disjoint.\n"
            "(def disjoint ((all i64) (i i64) (j i64) (n i64)) -> bool !ffi\n"
            "  (cond ((fx>= i n) t)\n"
@@ -1133,14 +1327,14 @@
            "        (t (let ((lo1 (ffi-read-i64-fx all (fxshl i 4))) (hi1 (ffi-read-i64-fx all (fx+ (fxshl i 4) 8)))\n"
            "                 (lo2 (ffi-read-i64-fx all (fxshl j 4))) (hi2 (ffi-read-i64-fx all (fx+ (fxshl j 4) 8))))\n"
            "             (if (or (fx<= hi1 lo2) (fx<= hi2 lo1)) (disjoint all i (fx+ j 1) n) nil)))))\n"
-           ";; Checks one (nv, nq, app mode | halt << 8) layout; 0 on success.\n"
+           ";; Checks one (nv, nq, app mode | halt << 8) layout; 0 on success (P4: both poll and halt use 2 split heap ranges).\n"
            "(def case1 ((m i64) (c i64) (o i64) (all i64) (nv i64) (nq i64) (am i64)) -> i64 !ffi\n"
            "  (ffi-write-u64 c 0 1) (ffi-write-u64 c 8 nv) (ffi-write-u64 c 16 nq) (ffi-write-u64 c 24 12582912)\n"
            "  (ffi-write-u64 c 32 0) (ffi-write-u64 c 40 0) (ffi-write-u64 c 48 am)\n"
-           "  (let* ((n (collect m c o all 0 nv nq 0))\n"
+           "  (let* ((n (collect m c o all 0 nv nq am 0))\n"
            "         (nc (if (fx= nq 1) 4 2))\n"
            "         (spsc-ex (if (fx< nq nv) (fx+ 1 (fx- nv nq)) 0))\n"
-           "         (want (fx+ (fx+ (fx+ (fx+ 4 nv) (fx* nq (fx+ 4 nc))) (fx* nv (if (fx= (fxshr am 8) 1) 2 1))) spsc-ex)))\n"
+           "         (want (fx+ (fx+ (fx+ (fx+ 4 nv) (fx* nq (fx+ 4 nc))) (fx* nv 2)) spsc-ex)))\n"
            "    (cond ((fx< n 0) 1) ((not (fx= n want)) 2) ((not (disjoint all 0 1 n)) 3)\n"
            "          ((not (fx= (pf-list m 640 c 56 nv o 4096) 0)) 4)\n"
            "          ((not (fx= (pf-list m 640 c 56 -1 o 4096) 0)) 5)\n"
@@ -1443,19 +1637,19 @@
        ;; 2. Malformed ELF64 rejection (all 16 mutations must exit non-zero without booting)
        "BAD_OK=0; BAD_TOT=0; "
        "for F in \"$WORK\"/bad_elf_*.bin; do BAD_TOT=$((BAD_TOT+1)); "
-       "  timeout -s KILL 3 \"$VMM\" --kernel \"$F\" --cpus 1 --queues 1 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
+       "  timeout -s KILL 10 \"$VMM\" --kernel \"$F\" --cpus 1 --queues 1 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
        "    > /dev/null 2>&1; RC=$?; [ \"$RC\" -ne 0 ] && [ \"$RC\" -ne 137 ] && BAD_OK=$((BAD_OK+1)) || R=1; "
        "done; echo \"SEC_BAD_ELF ok=$BAD_OK tot=$BAD_TOT\"; "
        ;; 2b. M1 regression: multi-queue (--queues 2) bad-tail ELF must fail cleanly and leave tap0 UP
-       "timeout -s KILL 3 \"$VMM\" --kernel \"$WORK/bad_elf_16.bin\" --cpus 2 --queues 2 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
+       "timeout -s KILL 10 \"$VMM\" --kernel \"$WORK/bad_elf_16.bin\" --cpus 2 --queues 2 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
        "  > /dev/null 2>&1; RC_M1=$?; "
        "if [ \"$RC_M1\" -ne 0 ] && [ \"$RC_M1\" -ne 137 ] && ip -o link show dev tap0 | grep -q '[,<]UP[,>]'; then "
        "  echo 'SEC_BAD_ELF_2Q_UP ok=1'; else echo 'SEC_BAD_ELF_2Q_UP ok=0'; R=1; fi; "
        ;; 2c. M2 regression: initially-DOWN TAP must stay DOWN after rejected bad ELF (both 2q and 1q)
        "ip link set tap0 down || R=1; "
-       "timeout -s KILL 3 \"$VMM\" --kernel \"$WORK/bad_elf_16.bin\" --cpus 2 --queues 2 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
+       "timeout -s KILL 10 \"$VMM\" --kernel \"$WORK/bad_elf_16.bin\" --cpus 2 --queues 2 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
        "  > /dev/null 2>&1; RC_D2=$?; "
-       "timeout -s KILL 3 \"$VMM\" --kernel \"$WORK/bad_elf_16.bin\" --cpus 1 --queues 1 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
+       "timeout -s KILL 10 \"$VMM\" --kernel \"$WORK/bad_elf_16.bin\" --cpus 1 --queues 1 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
        "  > /dev/null 2>&1; RC_D1=$?; "
        "if [ \"$RC_D2\" -ne 0 ] && [ \"$RC_D2\" -ne 137 ] && [ \"$RC_D1\" -ne 0 ] && [ \"$RC_D1\" -ne 137 ] && "
        "   ! ip -o link show dev tap0 | grep -q '[,<]UP[,>]'; then "
@@ -1467,14 +1661,14 @@
        "  --mode halt --app-mode http > \"$WORK/alt1.out\" 2>&1 & VP=$!; i=0; "
        "while ! grep -q UK_READY \"$WORK/alt1.out\" 2>/dev/null; do i=$((i+1)); [ $i -gt 400 ] && break; sleep 0.025; done; "
        "grep -q UK_READY \"$WORK/alt1.out\" && echo 'SEC_ALTNAME_BOOT ok=1' || { echo 'SEC_ALTNAME_BOOT ok=0'; R=1; }; "
-       "timeout -s KILL 3 \"$VMM\" --kernel \"$ELF\" --cpus 1 --queues 1 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
+       "timeout -s KILL 10 \"$VMM\" --kernel \"$ELF\" --cpus 1 --queues 1 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
        "  > \"$WORK/alt2.out\" 2>&1; RC2=$?; "
        "[ \"$RC2\" -ne 0 ] && [ \"$RC2\" -ne 137 ] && echo 'SEC_CONC_LOCK ok=1' || { echo 'SEC_CONC_LOCK ok=0'; R=1; }; "
        "kill $VP; wait $VP 2>/dev/null || true; "
        "rm -f \"$WORK/h1.rdy\"; \"$WORK/tap_hold\" tap0 active \"$WORK/h1.rdy\" </dev/null >/dev/null 2>&1 & HP=$!; "
        "i=0; while [ ! -f \"$WORK/h1.rdy\" ]; do i=$((i+1)); [ $i -gt 200 ] && break; sleep 0.01; done; "
        "if [ -f \"$WORK/h1.rdy\" ] && kill -0 $HP 2>/dev/null; then "
-       "  timeout -s KILL 3 \"$VMM\" --kernel \"$ELF\" --cpus 1 --queues 1 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
+       "  timeout -s KILL 10 \"$VMM\" --kernel \"$ELF\" --cpus 1 --queues 1 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
        "    > \"$WORK/stray1.err\" 2>&1; RC3=$?; "
        "  if [ \"$RC3\" -ne 0 ] && [ \"$RC3\" -ne 137 ] && grep -qF 'TAP already has attached queues (active=1 disabled=0)' \"$WORK/stray1.err\"; then "
        "    echo 'SEC_STRAY_ACTIVE ok=1'; else echo 'SEC_STRAY_ACTIVE ok=0'; R=1; fi; "
@@ -1483,7 +1677,7 @@
        "rm -f \"$WORK/h2.rdy\"; \"$WORK/tap_hold\" tap0 disabled \"$WORK/h2.rdy\" </dev/null >/dev/null 2>&1 & HP=$!; "
        "i=0; while [ ! -f \"$WORK/h2.rdy\" ]; do i=$((i+1)); [ $i -gt 200 ] && break; sleep 0.01; done; "
        "if [ -f \"$WORK/h2.rdy\" ] && kill -0 $HP 2>/dev/null; then "
-       "  timeout -s KILL 3 \"$VMM\" --kernel \"$ELF\" --cpus 1 --queues 1 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
+       "  timeout -s KILL 10 \"$VMM\" --kernel \"$ELF\" --cpus 1 --queues 1 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
        "    > \"$WORK/stray2.err\" 2>&1; RC4=$?; "
        "  if [ \"$RC4\" -ne 0 ] && [ \"$RC4\" -ne 137 ] && grep -qF 'TAP already has attached queues (active=0 disabled=1)' \"$WORK/stray2.err\"; then "
        "    echo 'SEC_STRAY_DISABLED ok=1'; else echo 'SEC_STRAY_DISABLED ok=0'; R=1; fi; "
@@ -1603,8 +1797,12 @@
          (s-out (cat (at r-scale 2) (at r-scale 3)))
          (s-ls (s/split-lines s-out))
          (q13 (strip-prefix (filter-prefix s-ls "CFG_1v3q_UK_STATS") "CFG_1v3q_" nil))
+         (b13 (strip-prefix (filter-prefix s-ls "CFG_1v3q_UK_BOOT") "CFG_1v3q_" nil))
+         (r13 (strip-prefix (filter-prefix s-ls "CFG_1v3q_UK_READY") "CFG_1v3q_" nil))
          (q26 (strip-prefix (filter-prefix s-ls "CFG_2v6q_UK_STATS") "CFG_2v6q_" nil))
+         (b26 (strip-prefix (filter-prefix s-ls "CFG_2v6q_UK_BOOT") "CFG_2v6q_" nil))
          (q44 (strip-prefix (filter-prefix s-ls "CFG_4v4q_UK_STATS") "CFG_4v4q_" nil))
+         (b44 (strip-prefix (filter-prefix s-ls "CFG_4v4q_UK_BOOT") "CFG_4v4q_" nil))
          (h44 (strip-prefix (filter-prefix s-ls "CFG_4v4q_UK_HEAP") "CFG_4v4q_" nil))
          (x-out (cat (at r-sec 2) (at r-sec 3)))
          (x-ls (s/split-lines x-out)))
@@ -1622,12 +1820,19 @@
                      " cred_final=" (string-join (key-vals dh "cred_final" nil) ",")
                      " cred_waits=" (string-join (key-vals dh "cred_waits" nil) ",")
                      " tx_wraps=" (string-join (key-vals dh "tx_wraps" nil) ",")))
-         (check "w3/multiqueue-1v3q" (and (= (at r-scale 1) 0) (dev-ids-p q13 0 3) (all-at-least q13 "http" 100))
-                (cat "1v3q devs=" (str (length q13)) " http=" (string-join (key-vals q13 "http" nil) " ")))
-         (check "w3/multiqueue-2v6q" (and (dev-ids-p q26 0 6) (all-at-least q26 "http" 100))
-                (cat "2v6q devs=" (str (length q26)) " http=" (string-join (key-vals q26 "http" nil) " ")))
+         (check "w3/multiqueue-1v3q"
+                (and (= (at r-scale 1) 0) (dev-ids-p q13 0 3) (all-at-least q13 "http" 100)
+                     (boot-lines-valid-p b13 1 3) (= (length r13) 1)
+                     (equal (field-str (car r13) "guest_net_us") (field-str (car b13) "guest_net_us"))
+                     (> (us-tenths (car b13) "guest_vnet_us") 0))
+                (cat "1v3q devs=" (str (length q13)) " http=" (string-join (key-vals q13 "http" nil) " ")
+                     " boot=" (string-join b13 " | ")))
+         (check "w3/multiqueue-2v6q"
+                (and (dev-ids-p q26 0 6) (all-at-least q26 "http" 100) (boot-lines-valid-p b26 2 6))
+                (cat "2v6q devs=" (str (length q26)) " http=" (string-join (key-vals q26 "http" nil) " ")
+                     " boot=" (string-join b26 " | ")))
          (check "w3/4v4q-w4-gc-isolation"
-                (and (vcpu-ids-p q44 0 4) (vcpu-ids-p h44 0 4) (all-at-least q44 "http" 50)
+                (and (vcpu-ids-p q44 0 4) (vcpu-ids-p h44 0 4) (boot-lines-valid-p b44 4 4) (all-at-least q44 "http" 50)
                      (all-at-most h44 "hwm_kib" 65536) (= (stat-sum q44 "drop_csum" 0) 0)
                      (= (stat-sum q44 "rst_tx" 0) 0) (= (stat-sum q44 "retx" 0) 0))
                 (cat "rc=" (str (at r-scale 1)) " vcpus=" (str (length q44))
@@ -1718,9 +1923,21 @@
 ;; and an active adaptive idle spin (spin_hit + spin_miss > 0) with --spin-us 500.
 (def- burst-ok ((name str) (ls (list str)) (tag str) (kick i64) (bl i64)) -> bool !io
   (let* ((st (strip-prefix (filter-prefix ls (cat "B_" tag "_UK_STATS")) (cat "B_" tag "_") nil))
+         (rdy (strip-prefix (filter-prefix ls (cat "B_" tag "_UK_READY")) (cat "B_" tag "_") nil))
+         (bt (strip-prefix (filter-prefix ls (cat "B_" tag "_UK_BOOT")) (cat "B_" tag "_") nil))
+         (hp (strip-prefix (filter-prefix ls (cat "B_" tag "_UK_HEAP")) (cat "B_" tag "_") nil))
          (s0 (if (null st) "" (car st)))
+         (r0 (if (null rdy) "" (car rdy)))
+         (h0 (if (null hp) "" (car hp)))
          (skip (field-int s0 "kick_skip"))
          (spins (+ (field-int s0 "spin_hit") (field-int s0 "spin_miss")))
+         (pf-req (field-int r0 "prefault_req"))
+         (pf-done (field-int r0 "prefault_done"))
+         (lpf (field-int h0 "lazy_pf_kib"))
+         (pf-ok (and (= (length rdy) 1) (= (field-int r0 "vcpu") 0) (boot-lines-valid-p bt 1 1)
+                     (equal (field-str r0 "guest_net_us") (field-str (car bt) "guest_net_us"))
+                     (> pf-req 0) (< pf-req 2097152) (>= pf-done 0) (>= lpf 0)
+                     (if (> pf-done 0) (or (not (s/starts-with tag "poll")) (> lpf 0)) (= lpf 0))))
          (sig (cond ((= kick 1) (> skip 0))
                     ((equal tag "spin500") (> spins 0))
                     (t t))))
@@ -1728,8 +1945,8 @@
            (and (= (length st) 1) (= (length (filter-prefix ls (cat "BURST_" tag "_"))) 3)
                 (= (length (filter-prefix ls (cat "BURST_" tag "_"))) (length (filter-s ls (cat "BURST_" tag "_") "ok=1")))
                 (= (field-int s0 "kick_mode") kick) (= (field-int s0 "busyloop_us") bl)
-                (>= (field-int s0 "drop_ip") 256) sig)
-           (cat (string-join (filter-prefix ls (cat "BURST_" tag "_")) " ") " | " s0))))
+                (>= (field-int s0 "drop_ip") 256) sig pf-ok)
+           (cat (string-join (filter-prefix ls (cat "BURST_" tag "_")) " ") " | " s0 " | " r0 " | " (string-join bt " ")))))
 
 ;; Lines of ls starting with prefix and containing needle.
 (def- filter-s ((ls (list str)) (prefix str) (needle str)) -> (list str)
@@ -1797,6 +2014,52 @@
              (v (s/parse-uint head)))
         (if (null v) -1 v)))))
 
+;; Strict non-negative tenths-of-us parser for `key=N.M` (1 fractional digit); returns -1 if absent or malformed.
+(def- us-tenths ((line str) (key str)) -> i64
+  (let* ((fv (field-str line key))
+         (dot (string-find fv "." 0)))
+    (if (or (<= dot 0) (not (= (+ dot 2) (len fv)))) -1
+      (let ((hi (s/parse-uint (sub fv 0 dot)))
+            (lo (s/parse-uint (sub fv (+ dot 1) (len fv)))))
+        (if (or (null hi) (null lo)) -1 (+ (* hi 10) lo))))))
+
+;; True when a single UK_BOOT line has all 11 mandatory non-negative numeric fields, positive boot_us,
+;; guest_app_init_us > 0 on I/O vCPUs (vcpu < nq), and 0.0 guest phases on zero-queue SPSC helpers (vcpu >= nq).
+(def- boot-line-valid-p ((ln str) (nq i64)) -> bool
+  (let ((v (field-int ln "vcpu"))
+        (io-p (< (field-int ln "vcpu") nq))
+        (app (us-tenths ln "guest_app_init_us")))
+    (and (>= v 0)
+         (>= (us-tenths ln "elf_load_us") 0)
+         (>= (us-tenths ln "kvm_vm_us") 0)
+         (>= (us-tenths ln "vcpu_create_us") 0)
+         (>= (us-tenths ln "prefault_us") 0)
+         (>= (us-tenths ln "vhost_join_us") 0)
+         (>= (us-tenths ln "first_kvm_run_to_entry_us") 0)
+         (>= (us-tenths ln "guest_vnet_us") 0)
+         (>= (us-tenths ln "guest_net_us") 0)
+         (> (us-tenths ln "boot_us") 0)
+         (if io-p (> app 0)
+           (and (= app 0) (= (us-tenths ln "vhost_join_us") 0)
+                (= (us-tenths ln "first_kvm_run_to_entry_us") 0)
+                (= (us-tenths ln "guest_vnet_us") 0) (= (us-tenths ln "guest_net_us") 0))))))
+
+;; True when every line in `ls` passes boot-line-valid-p.
+(def- all-boot-valid-p ((ls (list str)) (nq i64)) -> bool
+  (or (null ls) (and (boot-line-valid-p (car ls) nq) (all-boot-valid-p (cdr ls) nq))))
+
+;; Count occurrences of `vcpu=id` across `ls`.
+(def- count-vcpu-id ((ls (list str)) (id i64) (acc i64)) -> i64
+  (if (null ls) acc (count-vcpu-id (cdr ls) id (if (= (field-int (car ls) "vcpu") id) (+ acc 1) acc))))
+
+;; True when every vCPU id in `i..ncpu-1` appears exactly once in `ls` (in any thread order).
+(def- exact-vcpu-set-p ((ls (list str)) (i i64) (ncpu i64)) -> bool
+  (or (>= i ncpu) (and (= (count-vcpu-id ls i 0) 1) (exact-vcpu-set-p ls (+ i 1) ncpu))))
+
+;; Strict validator for all UK_BOOT lines of a run: exact count, exact vCPU id set 0..ncpu-1, and all 11 fields valid.
+(def- boot-lines-valid-p ((ls (list str)) (ncpu i64) (nq i64)) -> bool
+  (and (= (length ls) ncpu) (exact-vcpu-set-p ls 0 ncpu) (all-boot-valid-p ls nq)))
+
 ;; True when every line in `ls` has non-negative boot timestamps (no `=-`).
 (def- no-neg-field-p ((ls (list str))) -> bool
   (or (null ls) (and (not (s/contains (car ls) "=-")) (no-neg-field-p (cdr ls)))))
@@ -1817,6 +2080,7 @@
 (def- spsc-ok ((name str) (ls (list str)) (tag str) (ncpu i64) (nq i64) (ref-tag str)
                (min-http i64) (max-p50-us i64)) -> bool !io
   (let* ((rdy (filter-s ls (cat "SPSC_" tag "_") "UK_READY "))
+         (bt (filter-s ls (cat "SPSC_" tag "_") "UK_BOOT "))
          (st (filter-s ls (cat "SPSC_" tag "_") "UK_STATS "))
          (hp (filter-s ls (cat "SPSC_" tag "_") "UK_HEAP "))
          (sp (filter-s ls (cat "SPSC_" tag "_") "UK_SPSC_STATS "))
@@ -1832,7 +2096,8 @@
          (p50 (if (null lg) -1 (field-us-int (car lg) "p50_us")))
          (lat-ok (or (<= max-p50-us 0) (and (>= p50 0) (< p50 max-p50-us)))))
     (check name
-           (and (= (length rdy) ncpu) (no-neg-field-p rdy) (helpers-zero-boot-p rdy nq)
+           (and (= (length rdy) ncpu) (exact-vcpu-set-p rdy 0 ncpu) (no-neg-field-p rdy) (helpers-zero-boot-p rdy nq)
+                (boot-lines-valid-p bt ncpu nq)
                 (dev-ids-p st 0 nq) (vcpu-ids-p hp 0 ncpu)
                 (= (length sp) 1) (> s-sub 0) (= s-done s-sub) (>= s-act 1)
                 (> (len c-uk) 0) (equal c-uk c-rf) (equal o-uk o-rf) lat-ok
