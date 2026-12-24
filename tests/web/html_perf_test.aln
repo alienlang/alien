@@ -600,10 +600,12 @@
                  (fx= d -1))))
     (and (equal got want) d-ok (if (fx>= v hi) t (i64-fast-range-p (fx+ v 1) hi)))))
 
-;; Compare html-render-id-table-safe against html-render-table-page-safe (and tree-page).
+;; Compare html-render-id-table-safe AND html-render-id-table-plan-safe against html-render-table-page-safe.
 (def- id-table-eq-p ((label str) (tpre str) (tid (? i64)) (base i64) (cnt i64)
                      (npre str) (npost str) (upfx str) (astr i64) (aurl str) (ltxt str)) -> bool
   (let* ((doc (wh/html-render-id-table-safe tpre tid base cnt npre npost upfx astr aurl ltxt))
+         (plan (wh/html-compile-id-table-plan tpre npre npost upfx astr aurl ltxt))
+         (pdoc (wh/html-render-id-table-plan-safe plan tid base cnt))
          (title (if (null tid) tpre (cat tpre (str tid))))
          (ref-doc (wh/html-render-table-page-safe title base cnt
                     (lambda ((uid i64)) -> str (cat npre (str uid) npost))
@@ -612,10 +614,14 @@
                         (if (and (fx> astr 0) (fx= (fxmod idx astr) 0)) aurl (cat upfx (str uid)))))
                     ltxt))
          (got (wh/safehtml-bytes doc))
+         (pgot (wh/safehtml-bytes pdoc))
          (want (wh/safehtml-bytes ref-doc)))
     (and (chk (cat "id-tbl-" label) (equal got want))
+         (chk (cat "id-tbl-plan-" label) (equal pgot want))
          (chk (cat "id-tbl-parts-" label) (fx= (wh/safehtml-part-count doc) 1))
-         (chk (cat "id-tbl-len-" label) (fx= (wh/safehtml-byte-len doc) (len got))))))
+         (chk (cat "id-tbl-plan-parts-" label) (fx= (wh/safehtml-part-count pdoc) 1))
+         (chk (cat "id-tbl-len-" label) (fx= (wh/safehtml-byte-len doc) (len got)))
+         (chk (cat "id-tbl-plan-len-" label) (fx= (wh/safehtml-byte-len pdoc) (len pgot))))))
 
 ;; Build a 2-row table via the affine SafeHtml streaming table builder (zero raw HTML).
 (def- affine-table-ok-p () -> bool
@@ -910,10 +916,233 @@
          (chk "r5-pfx-4m-amp-2-rows-stride-2-empty" (equal (id-p 2 amp4 2) ""))
          (chk "r5-pfx-4m-amp-1-row-stride-0-empty" (equal (id-p 1 amp4 0) "")))))
 
+;; Exhaustive differential parity of html-render-id-table-plan-safe vs html-render-id-table-safe across decimal
+;; width boundaries, counts, alt-strides, title-ids, XSS/unsafe URLs, unused inputs, and tight 16 MiB caps.
+(def- plan-diff-counts ((p wh/IdTablePlan) (tpre str) (npre str) (npost str) (upfx str) (astr i64) (aurl str)
+                        (ltxt str) (tid (? i64)) (base i64) (cs (list i64))) -> bool
+  (if (null cs)
+    t
+    (let* ((cnt (car cs))
+           (d1 (wh/html-render-id-table-safe tpre tid base cnt npre npost upfx astr aurl ltxt))
+           (d2 (wh/html-render-id-table-plan-safe p tid base cnt)))
+      (and (chk (cat "plan-diff-b" (str base) "-c" (str cnt) "-s" (str astr))
+             (and (equal (wh/safehtml-bytes d2) (wh/safehtml-bytes d1))
+                  (fx= (wh/safehtml-byte-len d2) (wh/safehtml-byte-len d1))))
+           (plan-diff-counts p tpre npre npost upfx astr aurl ltxt tid base (cdr cs))))))
+
+(def- plan-diff-bases ((p wh/IdTablePlan) (tpre str) (npre str) (npost str) (upfx str) (astr i64) (aurl str)
+                       (ltxt str) (tid (? i64)) (bs (list i64)) (cs (list i64))) -> bool
+  (if (null bs)
+    t
+    (and (plan-diff-counts p tpre npre npost upfx astr aurl ltxt tid (car bs) cs)
+         (plan-diff-bases p tpre npre npost upfx astr aurl ltxt tid (cdr bs) cs))))
+
+(def- plan-diff-strides ((tpre str) (npre str) (npost str) (upfx str) (aurl str) (ltxt str)
+                         (ss (list i64)) (bs (list i64)) (cs (list i64))) -> bool
+  (if (null ss)
+    t
+    (let* ((astr (car ss))
+           (p (wh/html-compile-id-table-plan tpre npre npost upfx astr aurl ltxt)))
+      (and (chk (cat "plan-ok-s" (str astr)) (wh/id-table-plan-ok-p p))
+           (plan-diff-bases p tpre npre npost upfx astr aurl ltxt 0 bs cs)
+           (plan-diff-strides tpre npre npost upfx aurl ltxt (cdr ss) bs cs)))))
+
+(def- plan-diff-tids ((p wh/IdTablePlan) (tpre str) (npre str) (npost str) (upfx str) (astr i64) (aurl str)
+                      (ltxt str) (tids (list (? i64)))) -> bool
+  (if (null tids)
+    t
+    (let ((tid (car tids)))
+      (and (plan-diff-counts p tpre npre npost upfx astr aurl ltxt tid 995 (list -1 0 1 2 8 15 100))
+           (plan-diff-tids p tpre npre npost upfx astr aurl ltxt (cdr tids))))))
+
+(def- test-id-table-plan-exhaustive () -> bool
+  (let* ((tpre "Page <script>&\"' ")
+         (npre "User <")
+         (npost "> & \"quote\" 'x'")
+         (upfx "https://example.com/u/?a=1&id=")
+         (aurl "java\tscript:alert(1)")
+         (ltxt "go <&\"'>")
+         (bases (list -5 0 8 95 995 9995 100000))
+         (counts (list -1 0 1 2 7 8 9 15 16 17 99 100 101))
+         (strides (list -1 0 1 2 3 7 8 129))
+         (p-w4 (wh/html-compile-id-table-plan "Page " npre npost "https://example.com/u/" 8 aurl "profile"))
+         (p-bad-js (wh/html-compile-id-table-plan "P" "a" "b" "javascript:alert(1)" 3 "http://x\\y" "go"))
+         (p-bad-ctl (wh/html-compile-id-table-plan "P" "a" "b" (cat "/u/" (bs (list 7))) 2 (cat "https://e.test/" (bs (list 127))) "go"))
+         (p-bad-bs (wh/html-compile-id-table-plan "P" "a" "b" "http://x\\y" 0 "" "go"))
+         (q4 (dbl "\"" 22))
+         (amp4 (cat "/" (dbl "&" 22)))
+         (a16-tight (dbl "a" 23))
+         (p-ov-title (wh/html-compile-id-table-plan q4 "a" "b" "/u/" 0 "" "go"))
+         (p-ov-link (wh/html-compile-id-table-plan "P" "a" "b" "/u/" 0 "" q4))
+         (p-ov-name (wh/html-compile-id-table-plan "P" q4 "b" "/u/" 0 "" "go"))
+         (p-ov-pfx0 (wh/html-compile-id-table-plan "P" "a" "b" amp4 0 "/ok" "go"))
+         (p-ov-pfx1 (wh/html-compile-id-table-plan "P" "a" "b" amp4 1 "/ok" "go"))
+         (p-ov-pfx2 (wh/html-compile-id-table-plan "P" "a" "b" amp4 2 "/ok" "go"))
+         (p-ov-alt (wh/html-compile-id-table-plan "P" "a" "b" "/u/" 2 amp4 "go"))
+         (p-tight (wh/html-compile-id-table-plan a16-tight "a" "b" "/u/" 2 "/ok" "go"))
+         (w4-doc (wh/html-render-id-table-plan-safe p-w4 42 4200 100)))
+    (and (plan-diff-strides tpre npre npost upfx aurl ltxt strides bases counts)
+         (plan-diff-tids p-w4 "Page " npre npost "https://example.com/u/" 8 aurl "profile" (list nil 0 -42 999999))
+         ;; i64 overflow boundary: base = 1152921504606846970, count up to 6 (max uid = 1152921504606846975 = FX-MAX).
+         (plan-diff-counts p-w4 "Page " npre npost "https://example.com/u/" 8 aurl "profile" 7 1152921504606846970 (list 0 1 2 5 6))
+         ;; Unsafe url-pfx / alt-url parity (including javascript:, backslash, C0, DEL).
+         (plan-diff-counts p-bad-js "P" "a" "b" "javascript:alert(1)" 3 "http://x\\y" "go" nil -2 (list 0 1 2 5 10))
+         (plan-diff-counts p-bad-ctl "P" "a" "b" (cat "/u/" (bs (list 7))) 2 (cat "https://e.test/" (bs (list 127))) "go" 9 99 (list 0 1 2 6))
+         (plan-diff-counts p-bad-bs "P" "a" "b" "http://x\\y" 0 "" "go" 1 1000 (list 0 1 4))
+         ;; Invalid / oversized plans: id-table-plan-ok-p and exact unused-input parity vs html-render-id-table-safe.
+         (chk "plan-ov-title-not-ok" (not (wh/id-table-plan-ok-p p-ov-title)))
+         (chk "plan-ov-link-not-ok" (not (wh/id-table-plan-ok-p p-ov-link)))
+         (chk "plan-ov-name-not-ok" (not (wh/id-table-plan-ok-p p-ov-name)))
+         (chk "plan-ov-pfx0-not-ok" (not (wh/id-table-plan-ok-p p-ov-pfx0)))
+         (chk "plan-ov-pfx1-ok" (wh/id-table-plan-ok-p p-ov-pfx1))
+         (chk "plan-ov-pfx2-not-ok" (not (wh/id-table-plan-ok-p p-ov-pfx2)))
+         (chk "plan-ov-alt-not-ok" (not (wh/id-table-plan-ok-p p-ov-alt)))
+         (plan-diff-counts p-ov-title q4 "a" "b" "/u/" 0 "" "go" nil 0 (list 0 1))
+         (plan-diff-counts p-ov-link "P" "a" "b" "/u/" 0 "" q4 7 0 (list 0 1))
+         (plan-diff-counts p-ov-name "P" q4 "b" "/u/" 0 "" "go" 7 0 (list 0 1))
+         (plan-diff-counts p-ov-pfx0 "P" "a" "b" amp4 0 "/ok" "go" nil 0 (list 0 1 2))
+         (plan-diff-counts p-ov-pfx1 "P" "a" "b" amp4 1 "/ok" "go" nil 0 (list 0 1 3))
+         (plan-diff-counts p-ov-pfx2 "P" "a" "b" amp4 2 "/ok" "go" nil 0 (list 0 1 2))
+         (plan-diff-counts p-ov-alt "P" "a" "b" "/u/" 2 amp4 "go" nil 0 (list 0 1 2))
+         ;; Tight 16 MiB cap: 8 MiB title leaves ~8 MiB room (~50k rows fit, 200k fails closed to empty).
+         (chk "plan-tight-100-fits" (equal (wh/safehtml-bytes (wh/html-render-id-table-plan-safe p-tight 1 0 100))
+                                           (wh/safehtml-bytes (wh/html-render-id-table-safe a16-tight 1 0 100 "a" "b" "/u/" 2 "/ok" "go"))))
+         (chk "plan-tight-over-empty" (and (equal (wh/safehtml-bytes (wh/html-render-id-table-plan-safe p-tight 1 0 200000)) "")
+                                           (equal (wh/safehtml-bytes (wh/html-render-id-table-safe a16-tight 1 0 200000 "a" "b" "/u/" 2 "/ok" "go")) "")))
+         (chk "plan-over-420k-empty" (equal (wh/safehtml-bytes (wh/html-render-id-table-plan-safe p-w4 0 0 500000)) ""))
+         ;; SafeHtml doc-root metadata parity (refuses fragment conversion and embedding).
+         (chk "plan-meta-refuses-fragment" (match (wh/safehtml-to-fragment w4-doc) ((res/Err _) t) (_ nil)))
+         (chk "plan-meta-refuses-embed" (match (wh/html-sb-embed-checked (wh/html-sb-open (wh/html-builder-new) 'div) w4-doc)
+                                          ((res/Err _) t) (_ nil))))))
+
+;; Independent html-render-table-page-safe oracle sweep across starts x counts x strides.
+(def- oracle-sweep-strides ((b i64) (c i64) (ss (list i64))) -> bool
+  (if (null ss) t
+    (let ((s (car ss)))
+      (and (id-table-eq-p (cat "orc-b" (str b) "-c" (str c) "-s" (str s))
+             "P" b b c "a<" ">b" "/u/" s "/alt" "go")
+           (oracle-sweep-strides b c (cdr ss))))))
+
+;; Run oracle-sweep-strides for base b across every row count in cs.
+(def- oracle-sweep-counts ((b i64) (cs (list i64)) (ss (list i64))) -> bool
+  (if (null cs) t
+    (and (oracle-sweep-strides b (car cs) ss)
+         (oracle-sweep-counts b (cdr cs) ss))))
+
+;; Run oracle-sweep-counts across every starting base ID in bs.
+(def- oracle-sweep-bases ((bs (list i64)) (cs (list i64)) (ss (list i64))) -> bool
+  (if (null bs) t
+    (and (oracle-sweep-counts (car bs) cs ss)
+         (oracle-sweep-bases (cdr bs) cs ss))))
+
+;; R1 audit regressions: independent oracle coverage (3d/4d single-block chunking, 1d unroll, decimal/block edges),
+;; sb-freeze-id-table negative mx, FX-MIN compile cap, compile-cap vs render-cap clamp, 16 MiB exact boundaries, O(1) reject.
+(def- test-id-table-plan-r2-regress () -> bool
+  (let* ((p-w4 (wh/html-compile-id-table-plan "Page " "User <" "> & \"quote\" 'x'"
+                 "https://example.com/u/" 8 "java\tscript:alert(1)" "profile"))
+         (p-min (wh/html-compile-id-table-plan "P" "" "" "/" 0 "" ""))
+         (d235-ref (wh/html-render-id-table-safe "P" nil 0 235000 "" "" "/" 0 "" ""))
+         (d235-plan (wh/html-render-id-table-plan-safe p-min nil 0 235000))
+         (a16m (dbl "a" 24))
+         (t-88 (sub a16m 0 16777088))
+         (t-89 (sub a16m 0 16777089))
+         (p-t88 (wh/html-compile-id-table-plan t-88 "a" "b" "/u/" 0 "" "x"))
+         (p-t89 (wh/html-compile-id-table-plan t-89 "a" "b" "/u/" 0 "" "x"))
+         (t88-0-ref (wh/safehtml-bytes (wh/html-render-id-table-safe t-88 nil 0 0 "a" "b" "/u/" 0 "" "x")))
+         (t88-0-plan (wh/safehtml-bytes (wh/html-render-id-table-plan-safe p-t88 nil 0 0)))
+         (p-fxmin (whe/compile-id-table-plan-raw "P" "a" "b" "/u/" 0 "" "x" -1152921504606846976))
+         (p-cap0 (whe/compile-id-table-plan-raw "P" "a" "b" "/u/" 0 "" "x" 0))
+         (p-cap127 (whe/compile-id-table-plan-raw "P" "a" "b" "/u/" 0 "" "x" 127))
+         (long-pfx (cat "/u/" (dbl "a" 7)))
+         (p-raw256-pribad (whe/compile-id-table-plan-raw "P" "a" "b" long-pfx 2 "/ok" "x" 256))
+         (p-raw256-ok (whe/compile-id-table-plan-raw "P" "a" "b" "/u/" 0 "" "x" 256))
+         (p-m233 (whe/compile-id-table-plan-raw "" "" "" "/" 2 "/ok" "" 233))
+         (p-m234 (whe/compile-id-table-plan-raw "" "" "" "/" 2 "/ok" "" 234))
+         (p-m289 (whe/compile-id-table-plan-raw "" "" "" "/" 2 "/ok" "" 289))
+         (p-m290 (whe/compile-id-table-plan-raw "" "" "" "/" 2 "/ok" "" 290))
+         (t-mix (sub a16m 0 16776960))
+         (p-tmix (wh/html-compile-id-table-plan t-mix "" "" "/" 2 "/ok" "")))
+    (and
+      ;; Independent html-render-table-page-safe oracle: single-block 3d/4d chunking and 1d unroll.
+      (id-table-eq-p "orc-3d-200-s8" "Page " 2 200 100 "User <" "> & \"quote\" 'x'" "https://example.com/u/" 8 "java\tscript:alert(1)" "profile")
+      (id-table-eq-p "orc-3d-300-s3" "Page " 3 300 100 "User <" "> & \"quote\" 'x'" "https://example.com/u/" 3 "/alt" "profile")
+      (id-table-eq-p "orc-3d-107-s7" "P" nil 107 60 "a" "b" "/u/" 7 "/alt" "go")
+      (id-table-eq-p "orc-3d-100-s0" "P" nil 100 3 "a" "b" "/u/" 0 "" "go")
+      (id-table-eq-p "orc-3d-101-s3" "P" nil 101 11 "a" "b" "/u/" 3 "/alt" "go")
+      (id-table-eq-p "orc-3d-200-s129" "P" 2 200 10 "a" "b" "/u/" 129 "/alt" "go")
+      (id-table-eq-p "orc-4d-4200-s8" "Page " 42 4200 100 "User <" "> & \"quote\" 'x'" "https://example.com/u/" 8 "java\tscript:alert(1)" "profile")
+      (id-table-eq-p "orc-4d-1203-s3" "P" 12 1203 45 "a" "b" "/u/" 3 "/alt" "go")
+      (id-table-eq-p "orc-4d-2900-s3" "P" nil 2900 11 "a" "b" "/u/" 3 "/alt" "go")
+      (id-table-eq-p "orc-4d-4200-s129" "P" 42 4200 10 "a" "b" "/u/" 129 "/alt" "go")
+      (id-table-eq-p "orc-1d-0-s0" "P" 0 0 3 "a" "b" "/u/" 0 "" "go")
+      ;; Independent oracle decimal/block-edge sweep (11 starts x 5 counts x 5 strides = 275 cases).
+      (oracle-sweep-bases (list 98 99 100 199 899 999 1000 1199 9899 9999 10000)
+        (list 2 3 12 101 102) (list 0 2 3 99 100))
+      ;; sb-freeze-id-table negative mx terminates immediately with "".
+      (chk "freeze-neg-mx-m1" (equal (whe/sb-freeze-id-table (strbuf-new 64) -1) ""))
+      (chk "freeze-neg-mx-fxmin" (equal (whe/sb-freeze-id-table (strbuf-new 64) -1152921504606846976) ""))
+      ;; Compile-cap < 128 and FX-MIN fail closed without wrap.
+      (chk "raw-fxmin-not-ok" (and (not (whe/id-table-plan-raw-ok-p p-fxmin))
+                                   (equal (whe/render-id-table-plan-raw p-fxmin nil 0 0 16777216) "")
+                                   (equal (whe/render-id-table-plan-raw p-fxmin nil 0 1 16777216) "")))
+      (chk "raw-cap0-not-ok" (and (not (whe/id-table-plan-raw-ok-p p-cap0))
+                                  (equal (whe/render-id-table-plan-raw p-cap0 nil 0 1 16777216) "")))
+      (chk "raw-cap127-not-ok" (and (not (whe/id-table-plan-raw-ok-p p-cap127))
+                                    (equal (whe/render-id-table-plan-raw p-cap127 nil 0 1 16777216) "")))
+      ;; Astra L1: compile cap 256 / render cap 2048 clamps to 256 (never emits malformed HTML when mid2-pri omitted).
+      (chk "raw-cap256-pribad-not-ok" (not (whe/id-table-plan-raw-ok-p p-raw256-pribad)))
+      (chk "raw-cap256-render2048-0row" (fx> (len (whe/render-id-table-plan-raw p-raw256-pribad nil 0 0 2048)) 0))
+      (chk "raw-cap256-render2048-1row-alt"
+        (let ((s (whe/render-id-table-plan-raw p-raw256-pribad nil 0 1 2048)))
+          (and (fx> (len s) 0) (fx<= (len s) 256) (fx>= (string-find s "href=\"/ok\"" 0) 0))))
+      (chk "raw-cap256-render2048-2row-empty" (equal (whe/render-id-table-plan-raw p-raw256-pribad nil 0 2 2048) ""))
+      (chk "raw-cap256-ok-render2048-5row-clamped" (equal (whe/render-id-table-plan-raw p-raw256-ok nil 0 5 2048) ""))
+      ;; Exact 16 MiB acceptance & boundary checks.
+      (chk "cap-235k-accepts-exact"
+        (and (fx= (wh/safehtml-byte-len d235-plan) 16116770)
+             (fx= (wh/safehtml-byte-len d235-plan) (wh/safehtml-byte-len d235-ref))
+             (equal (wh/safehtml-bytes d235-plan) (wh/safehtml-bytes d235-ref))))
+      (chk "cap-title-16777088-not-ok" (not (wh/id-table-plan-ok-p p-t88)))
+      (chk "cap-title-16777088-0row-matches" (and (fx= (len t88-0-plan) 16777187) (equal t88-0-plan t88-0-ref)))
+      (chk "cap-title-16777088-1row-empty"
+        (and (equal (wh/safehtml-bytes (wh/html-render-id-table-plan-safe p-t88 nil 0 1)) "")
+             (equal (wh/safehtml-bytes (wh/html-render-id-table-safe t-88 nil 0 1 "a" "b" "/u/" 0 "" "x")) "")))
+      (chk "cap-title-16777089-all-empty"
+        (and (not (wh/id-table-plan-ok-p p-t89))
+             (equal (wh/safehtml-bytes (wh/html-render-id-table-plan-safe p-t89 nil 0 0)) "")
+             (equal (wh/safehtml-bytes (wh/html-render-id-table-safe t-89 nil 0 0 "a" "b" "/u/" 0 "" "x")) "")
+             (equal (wh/safehtml-bytes (wh/html-render-id-table-plan-safe p-t89 nil 0 1)) "")))
+      ;; Mixed-stride (alt-stride > 1) exact row0 + rm-pri boundary checks (233, 234, 289, 290) and public 16,776,960 B title.
+      (chk "mixed-cap-233-not-ok" (and (not (whe/id-table-plan-raw-ok-p p-m233))
+                                       (fx= (len (whe/render-id-table-plan-raw p-m233 nil 0 1 233)) 155)
+                                       (fx= (len (whe/render-id-table-plan-raw p-m233 nil 0 2 233)) 0)))
+      (chk "mixed-cap-234-not-ok" (and (not (whe/id-table-plan-raw-ok-p p-m234))
+                                       (fx= (len (whe/render-id-table-plan-raw p-m234 nil 0 1 234)) 155)
+                                       (fx= (len (whe/render-id-table-plan-raw p-m234 nil 0 2 234)) 0)))
+      (chk "mixed-cap-289-not-ok" (and (not (whe/id-table-plan-raw-ok-p p-m289))
+                                       (fx= (len (whe/render-id-table-plan-raw p-m289 nil 0 1 289)) 155)
+                                       (fx= (len (whe/render-id-table-plan-raw p-m289 nil 0 2 289)) 0)))
+      (chk "mixed-cap-290-ok" (and (whe/id-table-plan-raw-ok-p p-m290)
+                                   (fx= (len (whe/render-id-table-plan-raw p-m290 nil 0 1 290)) 155)
+                                   (fx= (len (whe/render-id-table-plan-raw p-m290 nil 0 2 290)) 210)))
+      (chk "mixed-pub-16776960-title"
+        (let ((d1p (wh/html-render-id-table-plan-safe p-tmix nil 0 1))
+              (d1r (wh/html-render-id-table-safe t-mix nil 0 1 "" "" "/" 2 "/ok" ""))
+              (d2p (wh/html-render-id-table-plan-safe p-tmix nil 0 2))
+              (d2r (wh/html-render-id-table-safe t-mix nil 0 2 "" "" "/" 2 "/ok" "")))
+          (and (not (wh/id-table-plan-ok-p p-tmix))
+               (fx= (wh/safehtml-byte-len d1p) 16777115)
+               (equal (wh/safehtml-bytes d1p) (wh/safehtml-bytes d1r))
+               (fx= (wh/safehtml-byte-len d2p) 0)
+               (equal (wh/safehtml-bytes d2p) (wh/safehtml-bytes d2r)))))
+      ;; O(1) reject for impossible 400k row count.
+      (chk "plan-o1-reject-400k" (equal (wh/safehtml-bytes (wh/html-render-id-table-plan-safe p-w4 0 0 400000)) "")))))
+
 ;; Entry point: 42 when every check passes (any failure raises a FAIL error).
 (def main () -> i64
   (if (and (test-escapers) (test-escaper-words) (test-attr-linear-scaling) (test-urls) (test-url-schemes) (test-table)
            (test-builder-attrs) (test-builder-structure) (test-parts) (test-dx-adversarial) (test-swar-and-id-table)
-           (test-caps) (test-r3-budget) (test-r4-budget) (test-r5-unused-inputs))
+           (test-caps) (test-r3-budget) (test-r4-budget) (test-r5-unused-inputs) (test-id-table-plan-exhaustive)
+           (test-id-table-plan-r2-regress))
     42
     1))

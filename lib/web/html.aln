@@ -28,7 +28,7 @@
     strbuf-push-html-text! strbuf-push-html-attr! strbuf-push-safe-url!
     html-escape-text html-escape-attr html-escape-json-script
     html-render-with html-render html-render-safe-with html-render-safe html-render-table-page-safe
-    html-render-id-table-safe
+    html-render-id-table-safe IdTablePlan html-compile-id-table-plan html-render-id-table-plan-safe id-table-plan-ok-p
     HtmlTitleBuf HtmlTableBuf HtmlCellBuf SafeUrlPrefix SafeDigits
     html-safe-url-int-prefix html-digits
     html-table-begin html-title-text! html-title-int! html-title-end!
@@ -1872,6 +1872,24 @@
   (struct SafeDigits (val i64))
   (struct SafeUrlPrefix (val str))
 
+  ;; Opaque immutable pre-validated ID-table plan (constructors intentionally unexported across both web.html and
+  ;; web.html_escape so callers cannot forge unescaped HTML or bypass URL allowlist validation).
+  (newtype IdTablePlan esc/IdTablePlanRaw)
+
+  ;; True iff plan compiled cleanly within the 16 MiB cap and can render rows.
+  (def id-table-plan-ok-p ((plan IdTablePlan)) -> bool (esc/id-table-plan-raw-ok-p (idtableplan-val plan)))
+
+  ;; Compile static ID-table strings and URL allowlist checks once into an immutable opaque IdTablePlan.
+  (def html-compile-id-table-plan ((title-pre str) (name-pre str) (name-post str) (url-pfx str)
+                                   (alt-stride i64) (alt-url str) (link-text str)) -> IdTablePlan
+    (make-idtableplan (esc/compile-id-table-plan-raw title-pre name-pre name-post url-pfx alt-stride alt-url link-text
+                        (HTML-MAX-BUILDER-BYTES))))
+
+  ;; Render a pre-compiled IdTablePlan into SafeHtml (100% byte-identical to html-render-id-table-safe; fails closed).
+  (def html-render-id-table-plan-safe ((plan IdTablePlan) (title-id (? i64)) (base i64) (count i64)) -> SafeHtml
+    (let ((s (esc/render-id-table-plan-raw (idtableplan-val plan) title-id base count (HTML-MAX-BUILDER-BYTES))))
+      (if (fx= (len s) 0) (dx-empty) (make-safehtml s nil (len s) nil 1 7 t nil t nil nil nil))))
+
   ;; Direct-streaming auto-escaped HTML5 ID-table SafeHtml (zero closures or per-row temporary strings, one pre-sized
   ;; !strbuf). Every dynamic fragment is HTML-escaped and every link URL validated; unused inputs (link-text without
   ;; rows, url-pfx without a primary row: row 0 is alternate at alt-stride > 0) are never classified or escaped. The
@@ -1894,10 +1912,10 @@
                ((sb3 !strbuf) (if (fx= rows 0) sb2 (esc/strbuf-push-id-table-rows! sb2 rows base name-pre name-post upfx
                                                      alt-stride alt-url tail-mid tail-last mx)))
                ((sb4 !strbuf) (strbuf-push-str! sb3 "</tbody></table></body></html>"))
-               (n (strbuf-len sb4)))
+               (s (esc/sb-freeze-id-table sb4 mx)))
           ;; Rows that cannot fit empty the buffer (esc/strbuf-push-id-table-rows!), leaving only the 30-byte close.
-          (if (or (fx<= n 30) (fx> n mx)) (dx-empty)
-            (make-safehtml (strbuf-to-str sb4) nil n nil 1 7 t nil t nil nil nil))))))
+          (if (fx= (len s) 0) (dx-empty)
+            (make-safehtml s nil (len s) nil 1 7 t nil t nil nil nil))))))
 
   ;; Validate and escape a URL prefix to which appending decimal digits always yields a safe URL (nil if not, or > cap).
   (def html-safe-url-int-prefix ((pfx str)) -> (? SafeUrlPrefix)

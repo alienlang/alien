@@ -84,10 +84,11 @@
               (w1h (bwh/w1-sec-hdrs))
               (jh (bwh/json-hdrs))
               (hh (bwh/html-hdrs))
+              (w4p (bwh/make-w4-table-plan))
               (bind-port (if bind-any (fx- 0 port) port))
               (opts (srv/make-webserveropts 4 100000 5000 30000 30000 1048576 (wt/default-socket-budget) (map))))
          (match (srv/web-server-start-opts bind-port
-                  (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (bwh/bench-http-handler r kv w1h jh hh req env))
+                  (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (bwh/bench-http-handler-plan r kv w1h jh hh w4p req env))
                   opts)
            ((res/Err e) (print e) 1)
            ((res/Ok ws)
