@@ -743,9 +743,7 @@
   ))thp(and(+ base 4194303)-2097152))($x14(or(u<= e thp)(u>= e(+ nb nsz)))e)($x14(u>= thp(+ nb 65536))thp)(
   call-void\"rt_w2s_thp_advise\"(and(+ nb 2097151)-2097152)(and(+ e 2097151)-2097152)15)(ret e)))")
     (parse-s "rt_w2s_thp_advise" (($x7 lo hi advice)) nil (attrs noguard)
-      "(routine\"rt_w2s_thp_advise\"(($x7 lo hi advice))-> nil(attrs noguard)(impl(linux-kernel(let((tcb i64
-  (tc-load base)))(if(and(u< lo hi)(!=(tc-load sandbox)2)(==($x6(+ tcb 122888)0)0)(==($x6(+ tcb 123000)0)0)(
-  ==($x6(sym-addr\"rt_opt_sbworker\")0)0))(sys-void madvise lo(- hi lo)advice))))(portable(ret))))")))
+      "(routine\"rt_w2s_thp_advise\"(($x7 lo hi advice))-> nil(attrs noguard)(impl(linux-kernel(tailcall\"rt_w1s_thp_hint\"lo(if(u< lo hi)(- hi lo)0)(- 0 advice)))(portable(ret))))")))
 
 ;; Compact Wave 2 qs prefault routines (part 1).
 (def- xa-air-rt-w2s-qsp-g-1 ()

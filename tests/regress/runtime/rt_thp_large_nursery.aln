@@ -1,0 +1,54 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Regression test for Linux MADV_HUGEPAGE on >= 2 MiB large allocations (strbuf / pfree old-gen,
+;; major-GC LOS promotion) and expanded nurseries (>= 2 MiB soft-nursery growth and lift).
+
+;; Build a deterministic chunk of n bytes by power-of-two doubling.
+(def- mk-chunk ((seed str) (n i64)) -> str
+  (if (fx>= (len seed) n) (sub seed 0 n) (mk-chunk (cat seed seed) n)))
+
+;; Append chunk k times into sb.
+(def- fill-sb ((sb !strbuf) (chunk str) (k i64)) -> !strbuf
+  (if (fx<= k 0) sb (fill-sb (strbuf-push-str! sb chunk) chunk (fx- k 1))))
+
+;; Verify sampled bytes across a large string spaced by step match expected pattern.
+(def- chk-str-stride ((s str) (i i64) (n i64) (step i64)) -> bool
+  (if (fx>= i n) t
+    (let ((want (cond ((fx= (fxand i 3) 0) 65) ((fx= (fxand i 3) 1) 66)
+                      ((fx= (fxand i 3) 2) 67) (t 68))))
+      (if (fx= (byte s i) want) (chk-str-stride s (fx+ i step) n step) nil))))
+
+;; Stamp every 4 KiB page of a u8-vec with a deterministic page tag.
+(def- stamp-pages ((v !u8-vec) (i i64) (n i64) (tag i64)) -> !u8-vec
+  (if (fx>= i n) v
+    (stamp-pages (u8-vec-set v i (fxand (fx+ tag (fxshr i 12)) 255)) (fx+ i 4096) n tag)))
+
+;; Verify every 4 KiB page tag in a u8-vec matches stamp-pages.
+(def- chk-pages ((v &u8-vec) (i i64) (n i64) (tag i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (u8-vec-ref v i) (fxand (fx+ tag (fxshr i 12)) 255))
+     (chk-pages v (fx+ i 4096) n tag))
+    (t nil)))
+
+;; Allocate medium surviving vectors to expand the soft nursery past 2 MiB and trigger major GC.
+(def- grow-nursery ((k i64) (acc (list u8-vec))) -> (list u8-vec)
+  (if (fx<= k 0) acc
+    (let* (((v !u8-vec) (u8-vec-make 524288 0))
+           (v2 (stamp-pages v 0 524288 k)))
+      (grow-nursery (fx- k 1) (cons v2 acc)))))
+
+;; Verify all vectors in the surviving list kept intact page tags.
+(def- chk-list ((xs (list u8-vec)) (k i64)) -> bool
+  (if (null xs) t
+    (and (chk-pages (car xs) 0 524288 k) (chk-list (cdr xs) (fx+ k 1)))))
+
+(def main () -> bool
+  (let* ((chunk (mk-chunk "ABCD" 4096))
+         ((sb !strbuf) (fill-sb (strbuf-new 4194304) chunk 1024))
+         (big-str (strbuf-to-str sb))
+         (big-v (stamp-pages (u8-vec-make 4194304 0) 0 4194304 19))
+         (kept (grow-nursery 12 nil))
+         (ok-s (and (fx= (len big-str) 4194304) (chk-str-stride big-str 0 4194304 4093)))
+         (ok-v (chk-pages big-v 0 4194304 19))
+         (ok-k (chk-list kept 1)))
+    (and ok-s ok-v ok-k)))
