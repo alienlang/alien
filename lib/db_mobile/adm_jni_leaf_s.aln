@@ -54,8 +54,8 @@
         (set! prev c) (set! i (+ i 1))))
     (return 1)))
 
-;; copy_jstring_utf8 verdict for mode -1 (a non-empty strict RFC 3629 UTF-8 name without NUL) or 0/1 (a bridge
-;; store_id/query_tag, whose ASCII ident rules imply UTF-8): 1 valid, 0 invalid, -1 for a NULL base or bad mode.
+;; Final JNI verdict for a nonempty strict UTF-8 name (-1) or bridge store_id/query_tag (0/1). The ASCII bridge
+;; rules imply UTF-8 and need no second core scan. Return 1 valid, 0 invalid, -1 for a NULL base or bad mode.
 (def adm_jni_s_valid_jstr ((s (slice u8)) (mode i64)) -> i64
   (if (or (slice-null? s) (< mode -1) (> mode 1)) (return -1))
   (if (>= mode 0) (return (call-leaf adm_jni_s_valid_bridge_ident s mode)))
@@ -264,6 +264,8 @@
     (let ((req i64 (bit-and b 1)))
       (return (if (or (< a req) (> a (if (!= req 0) 16777216 16777196))) -1 0))))
   (if (= mode 5) (return (if (or (< a 0) (<= b 0)) -1 0)))
-  (if (= mode 9) (return (if (or (< c 2) (< a 0) (< b 0) (>= b c)) -1 0)))
+  ;; Each UTF-16 code unit takes at least one modified UTF-8 byte. Reject empty strings and wrapped UTF lengths
+  ;; before GetStringUTFRegion, reserving one byte in c for the terminator.
+  (if (= mode 9) (return (if (or (<= a 0) (< b a) (>= b c)) -1 0)))
   (if (= mode 11) (return (if (or (<= a 0) (<= b 0) (> a b)) -1 0)))
   (return -1))
