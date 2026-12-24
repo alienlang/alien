@@ -10,7 +10,7 @@
   (export
     dw-par-cond-agg dw-par-grp-cd dw-par-chunks->table dw-par-direct1-having dw-par-mp2-eq-m1m
     dw-par-mp-chunk-states dw-par-base-blk-state dw-par-grp-blks-merged dw-par-grp-blks dw-par-d2-q1-blks
-    dw-par-dict-grp-blks dw-par-d1-cs-blks dw-par-d1-cnt-topn-tbl dw-par-d1-cnt-rows-tbl
+    dw-par-dict-grp-blks dw-par-dict-cnt-tbl dw-par-d1-cs-blks dw-par-d1-cnt-topn-tbl dw-par-d1-cnt-rows-tbl
     dw-par-try-glob-unfilt-fast dw-par-try-dict-dist-fast dw-par-glob-filt-agg)
 
   (import result :as res)
@@ -26,10 +26,6 @@
   (import dw.aql_exec_fused_join :as fj)
   (import dw.aql_exec_util :as au)
 
-  ;; Sequence Result bindings, returning the first Err unchanged.
-  (defmacro try-ok (bs body)
-    (if (null bs) body
-      `(match ,(car (cdr (car bs))) ((res/Err e#) (res/Err e#)) ((res/Ok ,(car (car bs))) (try-ok ,(cdr bs) ,body)))))
 
 
   ;; Parallel vectorized conditional CASE WHEN agg (Global & small-span Direct1 Grouped).
@@ -42,15 +38,15 @@
           (cond
             ((fx= (pvec-len gcs) 0)
              (if (fx<= nw0 0)
-               (try-ok ((st0 (ext/dw-ext-cond-global-slice sc cas (pvec-empty) 0 0)))
-                 (res/Ok (ext/dw-ext-cond-global-finalize cas st0)))
+               (match (ext/dw-ext-cond-global-slice sc cas (pvec-empty) 0 0) ((res/Err _e) (res/Err _e)) ((res/Ok st0)
+                 (res/Ok (ext/dw-ext-cond-global-finalize cas st0))))
                (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                       (wres (pmap (lambda ((rg (pair i64 i64)))
-                                    (try-ok ((items (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))))
-                                      (ext/dw-ext-cond-global-slice sc cas items 0 (pvec-len items))))
+                                    (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg)) ((res/Err _e) (res/Err _e)) ((res/Ok items)
+                                      (ext/dw-ext-cond-global-slice sc cas items 0 (pvec-len items)))))
                                   ranges)))
-                 (try-ok ((sts (fj/dw-fj-unwrap-cond wres nil)))
-                   (res/Ok (ext/dw-ext-cond-global-finalize cas (ext/dw-ext-cond-global-merge sts)))))))
+                 (match (fj/dw-fj-unwrap-cond wres nil) ((res/Err _e) (res/Err _e)) ((res/Ok sts)
+                   (res/Ok (ext/dw-ext-cond-global-finalize cas (ext/dw-ext-cond-global-merge sts))))))))
             ((not (fx= (pvec-len gcs) 1)) (res/Ok nil))
             (t
              (let* ((gci (pvec-ref gcs 0)) (gty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) gci)))
@@ -65,11 +61,11 @@
                           (if (or (fx= nn 0) (fx< span 1) (fx> span 8192)) (res/Ok nil)
                             (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                                    (wres (pmap (lambda ((rg (pair i64 i64)))
-                                                 (try-ok ((items (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))))
-                                                   (ext/dw-ext-cond-grp-slice sc cas gci mn span items 0 (pvec-len items))))
+                                                 (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg)) ((res/Err _e) (res/Err _e)) ((res/Ok items)
+                                                   (ext/dw-ext-cond-grp-slice sc cas gci mn span items 0 (pvec-len items)))))
                                                ranges)))
-                              (try-ok ((sts2 (fj/dw-fj-unwrap-cond wres nil)))
-                                (res/Ok (ext/dw-ext-cond-grp-finalize cas (ext/dw-ext-cond-grp-merge sts2) mn gty)))))))
+                              (match (fj/dw-fj-unwrap-cond wres nil) ((res/Err _e) (res/Err _e)) ((res/Ok sts2)
+                                (res/Ok (ext/dw-ext-cond-grp-finalize cas (ext/dw-ext-cond-grp-merge sts2) mn gty))))))))
                        (_ (res/Ok nil)))))))))))))
 
   ;; Parallel vectorized Multi-Key (1..3 int keys) GROUP BY + COUNT(DISTINCT) + Optional CASE SUM / Top-K.
@@ -83,10 +79,10 @@
                    (use-topn (and (not (null keys)) (ext/dw-ext-grp-cd-topn-p cdpl keys lim off)))
                    (kcap (if use-topn (fx+ lim off) 0))
                    (wres (pmap (lambda ((rg (pair i64 i64)))
-                                 (try-ok ((items (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))))
+                                 (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg)) ((res/Err _e) (res/Err _e)) ((res/Ok items)
                                    (if use-po (ext/dw-ext-grp-cd-slice-ponly sc cdpl items 0 (pvec-len items))
-                                      (ext/dw-ext-grp-cd-slice sc cdpl items 0 (pvec-len items))))) ranges)))
-              (try-ok ((sts (fj/dw-fj-unwrap-cd wres nil)))
+                                      (ext/dw-ext-grp-cd-slice sc cdpl items 0 (pvec-len items)))))) ranges)))
+              (match (fj/dw-fj-unwrap-cd wres nil) ((res/Err _e) (res/Err _e)) ((res/Ok sts)
                 (if (or (fx<= w 1) (null (cdr sts)) (fx< (ext/dw-ext-grp-cd-total-pcnt sts) 16384))
                    (let ((m0 (ext/dw-ext-grp-cd-merge sts)))
                      (res/Ok (if (and use-topn (not (null keys)))
@@ -97,7 +93,7 @@
                                        (let ((mp (ext/dw-ext-grp-cd-merge-part sts pid w)))
                                          (if use-topn (ext/dw-ext-grp-cd-topn-part cdpl mp kcap) (ext/dw-ext-grp-cd-finalize cdpl mp)))) pids))
                           (all-rs (au/dw-concat-row-lists rls nil)))
-                     (res/Ok (if (and use-topn (not (null keys))) (sv/dw-vec-topn-rows all-rs keys lim off) all-rs)))))))))))
+                     (res/Ok (if (and use-topn (not (null keys))) (sv/dw-vec-topn-rows all-rs keys lim off) all-rs))))))))))))
 
   ;; Parallel stripe builder: each worker builds its own DwStripes (with zone maps) in parallel.
   (def dw-par-chunks->table ((nw i64) (sc s/DwSchema) (chs (pvec c/DwChunk))) -> c/DwTable !actors
@@ -127,14 +123,14 @@
                 (work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0)))
            (if (fx<= nw0 0) (res/Ok (cons t nil))
              (let* ((wres (pmap (lambda ((rg (pair i64 i64)))
-                                  (try-ok ((items (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))))
-                                    (res/Ok (ext/dw-ext-direct1-sum-slice dpl items 0 (pvec-len items)))))
+                                  (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg)) ((res/Err _e) (res/Err _e)) ((res/Ok items)
+                                    (res/Ok (ext/dw-ext-direct1-sum-slice dpl items 0 (pvec-len items))))))
                                 (au/dw-make-ranges 0 w nw0 nil))))
-               (try-ok ((ps (au/dw-unwrap-d1h-results wres nil))) (let* ((pv (au/dw-list->pvec-d1h ps (pvec-empty)))
+               (match (au/dw-unwrap-d1h-results wres nil) ((res/Err _e) (res/Err _e)) ((res/Ok ps) (let* ((pv (au/dw-list->pvec-d1h ps (pvec-empty)))
                          (span (ext/dwdirect1havingplan-span dpl))
                          (rl (pmap (lambda ((rg (pair i64 i64))) (ext/dw-ext-direct1-band-having dpl pv (car rg) (cdr rg)))
                                    (au/dw-make-ranges 0 (au/dw-clamp-workers w span) span nil))))
-                    (res/Ok (cons t (au/dw-concat-row-lists rl nil))))))))))))
+                    (res/Ok (cons t (au/dw-concat-row-lists rl nil)))))))))))))
 
   ;; Zero-SelVec 1-pass 2-way unique-key join + cross-build eq + Direct1 SUM(a*(1-b)) (TPC-H Q5!).
   ;; Partitions work[0..nw0) into fixed data-only blocks (<= 64 blocks independent of worker count w!),
@@ -163,82 +159,56 @@
           (_ nil)))))
 
   ;; Self-tail-recursive chunk+row loop for i64 cross-build equality columns within fixed data block [lo..hi) (O(1) Wasm32 stack).
-  (def- mp2-eq-row-i64 ((ctx Mp2EqCtx) (lo i64) (hi i64)
-                        (k0 i64-vec) (dir0 i32-vec) (bmin0 i64) (bmax0 i64)
-                        (k1 i64-vec) (dir1 i32-vec) (bmin1 i64) (bmax1 i64)
-                        (v0 i64-vec) (v1 i64-vec) (va f64-vec) (vb f64-vec)
-                        (min0 i64) (lim0 i64) (i i64) (n i64)
-                        (fv !f64-vec) (cv !i64-vec) (us !u8-vec)) -> (? fj/DwFjState)
+  (def- mp2-eq-row-i64 ((ctx Mp2EqCtx) (lo i64) (hi i64) (k0 i64-vec) (dir0 i32-vec) (bmin0 i64) (bmax0 i64)
+                        (k1 i64-vec) (dir1 i32-vec) (bmin1 i64) (bmax1 i64) (v0 i64-vec) (v1 i64-vec) (va f64-vec) (vb f64-vec)
+                        (min0 i64) (lim0 i64) (i i64) (n i64) (fv !f64-vec) (cv !i64-vec) (us !u8-vec)) -> (? fj/DwFjState)
     (if (fx>= i n)
       (let ((lo1 (fx+ lo 1)) (ns (mp2eqctx-nslots ctx)))
-        (if (fx>= lo1 hi)
-          (fj/make-dwfjstate fv (i64-vec-make ns 0) cv us ns 1)
+        (if (fx>= lo1 hi) (fj/make-dwfjstate fv (i64-vec-make ns 0) cv us ns 1)
           (let ((cc (mp2-chunk-cols ctx lo1)))
             (if (null cc) nil
               (mp2-eq-row-i64 ctx lo1 hi (vec-ref cc 0) dir0 bmin0 bmax0 (vec-ref cc 1) dir1 bmin1 bmax1
                               v0 v1 (vec-ref cc 2) (vec-ref cc 3) min0 lim0 0 (vec-ref cc 4) fv cv us)))))
-      (let ((x0 (i64-vec-ref k0 i)))
-        (if (or (fx< x0 bmin0) (fx> x0 bmax0))
+      (let* ((x0 (i64-vec-ref k0 i)) (e0 (if (or (fx< x0 bmin0) (fx> x0 bmax0)) 0 (i32-vec-ref dir0 (fx- x0 bmin0))))
+             (x1 (if (fx<= e0 0) 0 (i64-vec-ref k1 i)))
+             (e1 (if (or (fx<= e0 0) (fx< x1 bmin1) (fx> x1 bmax1)) 0 (i32-vec-ref dir1 (fx- x1 bmin1)))))
+        (if (fx<= e1 0)
           (mp2-eq-row-i64 ctx lo hi k0 dir0 bmin0 bmax0 k1 dir1 bmin1 bmax1 v0 v1 va vb min0 lim0 (fx+ i 1) n fv cv us)
-          (let ((e0 (i32-vec-ref dir0 (fx- x0 bmin0))))
-            (if (fx<= e0 0)
+          (let ((g0 (i64-vec-ref v0 (fx- e0 1))))
+            (if (not (fx= g0 (i64-vec-ref v1 (fx- e1 1))))
               (mp2-eq-row-i64 ctx lo hi k0 dir0 bmin0 bmax0 k1 dir1 bmin1 bmax1 v0 v1 va vb min0 lim0 (fx+ i 1) n fv cv us)
-              (let ((x1 (i64-vec-ref k1 i)))
-                (if (or (fx< x1 bmin1) (fx> x1 bmax1))
-                  (mp2-eq-row-i64 ctx lo hi k0 dir0 bmin0 bmax0 k1 dir1 bmin1 bmax1 v0 v1 va vb min0 lim0 (fx+ i 1) n fv cv us)
-                  (let ((e1 (i32-vec-ref dir1 (fx- x1 bmin1))))
-                    (if (fx<= e1 0)
-                      (mp2-eq-row-i64 ctx lo hi k0 dir0 bmin0 bmax0 k1 dir1 bmin1 bmax1 v0 v1 va vb min0 lim0 (fx+ i 1) n fv cv us)
-                      (let ((g0 (i64-vec-ref v0 (fx- e0 1))))
-                        (if (not (fx= g0 (i64-vec-ref v1 (fx- e1 1))))
-                          (mp2-eq-row-i64 ctx lo hi k0 dir0 bmin0 bmax0 k1 dir1 bmin1 bmax1 v0 v1 va vb min0 lim0 (fx+ i 1) n fv cv us)
-                          (let ((sl (fx- g0 min0)))
-                            (if (or (fx< sl 0) (fx>= sl lim0))
-                              nil
-                              (let ((rev (f64* (f64-vec-ref va i) (f64- 1.0 (f64-vec-ref vb i)))))
-                                (mp2-eq-row-i64 ctx lo hi k0 dir0 bmin0 bmax0 k1 dir1 bmin1 bmax1 v0 v1 va vb min0 lim0 (fx+ i 1) n
-                                                (f64-vec-set fv sl (f64+ (f64-vec-ref fv sl) rev))
-                                                (i64-vec-set cv sl (fx+ (i64-vec-ref cv sl) 1))
-                                                (u8-vec-set us sl 1)))))))))))))))))
+              (let ((sl (fx- g0 min0)))
+                (if (or (fx< sl 0) (fx>= sl lim0)) nil
+                  (let ((rev (f64* (f64-vec-ref va i) (f64- 1.0 (f64-vec-ref vb i)))))
+                    (mp2-eq-row-i64 ctx lo hi k0 dir0 bmin0 bmax0 k1 dir1 bmin1 bmax1 v0 v1 va vb min0 lim0 (fx+ i 1) n
+                                    (f64-vec-set fv sl (f64+ (f64-vec-ref fv sl) rev))
+                                    (i64-vec-set cv sl (fx+ (i64-vec-ref cv sl) 1)) (u8-vec-set us sl 1)))))))))))
 
   ;; Self-tail-recursive chunk+row loop for i32 cross-build equality columns within fixed data block [lo..hi) (O(1) Wasm32 stack).
-  (def- mp2-eq-row-i32 ((ctx Mp2EqCtx) (lo i64) (hi i64)
-                        (k0 i64-vec) (dir0 i32-vec) (bmin0 i64) (bmax0 i64)
-                        (k1 i64-vec) (dir1 i32-vec) (bmin1 i64) (bmax1 i64)
-                        (v0 i32-vec) (v1 i32-vec) (va f64-vec) (vb f64-vec)
-                        (min0 i64) (lim0 i64) (i i64) (n i64)
-                        (fv !f64-vec) (cv !i64-vec) (us !u8-vec)) -> (? fj/DwFjState)
+  (def- mp2-eq-row-i32 ((ctx Mp2EqCtx) (lo i64) (hi i64) (k0 i64-vec) (dir0 i32-vec) (bmin0 i64) (bmax0 i64)
+                        (k1 i64-vec) (dir1 i32-vec) (bmin1 i64) (bmax1 i64) (v0 i32-vec) (v1 i32-vec) (va f64-vec) (vb f64-vec)
+                        (min0 i64) (lim0 i64) (i i64) (n i64) (fv !f64-vec) (cv !i64-vec) (us !u8-vec)) -> (? fj/DwFjState)
     (if (fx>= i n)
       (let ((lo1 (fx+ lo 1)) (ns (mp2eqctx-nslots ctx)))
-        (if (fx>= lo1 hi)
-          (fj/make-dwfjstate fv (i64-vec-make ns 0) cv us ns 1)
+        (if (fx>= lo1 hi) (fj/make-dwfjstate fv (i64-vec-make ns 0) cv us ns 1)
           (let ((cc (mp2-chunk-cols ctx lo1)))
             (if (null cc) nil
               (mp2-eq-row-i32 ctx lo1 hi (vec-ref cc 0) dir0 bmin0 bmax0 (vec-ref cc 1) dir1 bmin1 bmax1
                               v0 v1 (vec-ref cc 2) (vec-ref cc 3) min0 lim0 0 (vec-ref cc 4) fv cv us)))))
-      (let ((x0 (i64-vec-ref k0 i)))
-        (if (or (fx< x0 bmin0) (fx> x0 bmax0))
+      (let* ((x0 (i64-vec-ref k0 i)) (e0 (if (or (fx< x0 bmin0) (fx> x0 bmax0)) 0 (i32-vec-ref dir0 (fx- x0 bmin0))))
+             (x1 (if (fx<= e0 0) 0 (i64-vec-ref k1 i)))
+             (e1 (if (or (fx<= e0 0) (fx< x1 bmin1) (fx> x1 bmax1)) 0 (i32-vec-ref dir1 (fx- x1 bmin1)))))
+        (if (fx<= e1 0)
           (mp2-eq-row-i32 ctx lo hi k0 dir0 bmin0 bmax0 k1 dir1 bmin1 bmax1 v0 v1 va vb min0 lim0 (fx+ i 1) n fv cv us)
-          (let ((e0 (i32-vec-ref dir0 (fx- x0 bmin0))))
-            (if (fx<= e0 0)
+          (let ((g0 (i32-vec-ref v0 (fx- e0 1))))
+            (if (not (fx= g0 (i32-vec-ref v1 (fx- e1 1))))
               (mp2-eq-row-i32 ctx lo hi k0 dir0 bmin0 bmax0 k1 dir1 bmin1 bmax1 v0 v1 va vb min0 lim0 (fx+ i 1) n fv cv us)
-              (let ((x1 (i64-vec-ref k1 i)))
-                (if (or (fx< x1 bmin1) (fx> x1 bmax1))
-                  (mp2-eq-row-i32 ctx lo hi k0 dir0 bmin0 bmax0 k1 dir1 bmin1 bmax1 v0 v1 va vb min0 lim0 (fx+ i 1) n fv cv us)
-                  (let ((e1 (i32-vec-ref dir1 (fx- x1 bmin1))))
-                    (if (fx<= e1 0)
-                      (mp2-eq-row-i32 ctx lo hi k0 dir0 bmin0 bmax0 k1 dir1 bmin1 bmax1 v0 v1 va vb min0 lim0 (fx+ i 1) n fv cv us)
-                      (let ((g0 (i32-vec-ref v0 (fx- e0 1))))
-                        (if (not (fx= g0 (i32-vec-ref v1 (fx- e1 1))))
-                          (mp2-eq-row-i32 ctx lo hi k0 dir0 bmin0 bmax0 k1 dir1 bmin1 bmax1 v0 v1 va vb min0 lim0 (fx+ i 1) n fv cv us)
-                          (let ((sl (fx- g0 min0)))
-                            (if (or (fx< sl 0) (fx>= sl lim0))
-                              nil
-                              (let ((rev (f64* (f64-vec-ref va i) (f64- 1.0 (f64-vec-ref vb i)))))
-                                (mp2-eq-row-i32 ctx lo hi k0 dir0 bmin0 bmax0 k1 dir1 bmin1 bmax1 v0 v1 va vb min0 lim0 (fx+ i 1) n
-                                                (f64-vec-set fv sl (f64+ (f64-vec-ref fv sl) rev))
-                                                (i64-vec-set cv sl (fx+ (i64-vec-ref cv sl) 1))
-                                                (u8-vec-set us sl 1)))))))))))))))))
+              (let ((sl (fx- g0 min0)))
+                (if (or (fx< sl 0) (fx>= sl lim0)) nil
+                  (let ((rev (f64* (f64-vec-ref va i) (f64- 1.0 (f64-vec-ref vb i)))))
+                    (mp2-eq-row-i32 ctx lo hi k0 dir0 bmin0 bmax0 k1 dir1 bmin1 bmax1 v0 v1 va vb min0 lim0 (fx+ i 1) n
+                                    (f64-vec-set fv sl (f64+ (f64-vec-ref fv sl) rev))
+                                    (i64-vec-set cv sl (fx+ (i64-vec-ref cv sl) 1)) (u8-vec-set us sl 1)))))))))))
 
   ;; Evaluate one fixed data block `work[lo..hi)` into a single DwFjState (O(1) RAM, or nil to fall back).
   (def- mp2-eq-slice-lp ((ctx Mp2EqCtx) (lo i64) (hi i64) (fv !f64-vec) (cv !i64-vec) (us !u8-vec)) -> (? fj/DwFjState)
@@ -358,93 +328,73 @@
                                 (mp2-flatten-grps rs nil))))))))))))))))
 
   ;; Streaming serial fold of fixed data blocks for generic dw-fj-mp-slice at w <= 1 (O(1) states: <= 3 live during merge!).
-  (def- mp-fold-blks-seq ((lsc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
-                          (pixs (pvec sj/DwUniqIdx)) (plks (pvec i64)) (bpv (pvec sj/DwMpBuild))
-                          (post (? fj/DwRowPred)) (faggs (pvec fj/DwFusedAgg))
-                          (g0 i64) (min0 i64) (g1 i64) (min1 i64) (sp1 i64) (ns i64)
-                          (rgs (list (pair i64 i64))) (acc (? fj/DwFjState))) -> (res/Result (list fj/DwFjState) s/DwErr)
+  (def- mp-fold-blks-seq ((lsc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred)))) (pixs (pvec sj/DwUniqIdx)) (plks (pvec i64))
+                          (bpv (pvec sj/DwMpBuild)) (post (? fj/DwRowPred)) (faggs (pvec fj/DwFusedAgg)) (g0 i64) (min0 i64)
+                          (g1 i64) (min1 i64) (sp1 i64) (ns i64) (rgs (list (pair i64 i64))) (acc (? fj/DwFjState))) -> (res/Result (list fj/DwFjState) s/DwErr)
     (if (null rgs) (res/Ok (if (null acc) nil (list acc)))
       (let ((rg (car rgs)))
-        (try-ok ((st (fj/dw-fj-mp-slice lsc work pixs plks bpv post faggs g0 min0 g1 min1 sp1 ns (car rg) (cdr rg))))
-          (mp-fold-blks-seq lsc work pixs plks bpv post faggs g0 min0 g1 min1 sp1 ns (cdr rgs)
-                             (if (null acc) st (fj/dw-fj-state-merge (list acc st))))))))
+        (match (fj/dw-fj-mp-slice lsc work pixs plks bpv post faggs g0 min0 g1 min1 sp1 ns (car rg) (cdr rg)) ((res/Err _e) (res/Err _e)) ((res/Ok st)
+          (mp-fold-blks-seq lsc work pixs plks bpv post faggs g0 min0 g1 min1 sp1 ns (cdr rgs) (if (null acc) st (fj/dw-fj-state-merge (list acc st)))))))))
 
   ;; Run one worker's assigned fixed blocks for generic dw-fj-mp-slice in ascending block order.
-  (def- mp-run-blk-grp ((lsc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
-                        (pixs (pvec sj/DwUniqIdx)) (plks (pvec i64)) (bpv (pvec sj/DwMpBuild))
-                        (post (? fj/DwRowPred)) (faggs (pvec fj/DwFusedAgg))
-                        (g0 i64) (min0 i64) (g1 i64) (min1 i64) (sp1 i64) (ns i64)
-                        (rgs (list (pair i64 i64))) (acc (list fj/DwFjState))) -> (res/Result (list fj/DwFjState) s/DwErr)
+  (def- mp-run-blk-grp ((lsc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred)))) (pixs (pvec sj/DwUniqIdx)) (plks (pvec i64))
+                        (bpv (pvec sj/DwMpBuild)) (post (? fj/DwRowPred)) (faggs (pvec fj/DwFusedAgg)) (g0 i64) (min0 i64)
+                        (g1 i64) (min1 i64) (sp1 i64) (ns i64) (rgs (list (pair i64 i64))) (acc (list fj/DwFjState))) -> (res/Result (list fj/DwFjState) s/DwErr)
     (if (null rgs) (res/Ok (reverse acc))
       (let ((rg (car rgs)))
-        (try-ok ((st (fj/dw-fj-mp-slice lsc work pixs plks bpv post faggs g0 min0 g1 min1 sp1 ns (car rg) (cdr rg))))
-          (mp-run-blk-grp lsc work pixs plks bpv post faggs g0 min0 g1 min1 sp1 ns (cdr rgs) (cons st acc))))))
+        (match (fj/dw-fj-mp-slice lsc work pixs plks bpv post faggs g0 min0 g1 min1 sp1 ns (car rg) (cdr rg)) ((res/Err _e) (res/Err _e)) ((res/Ok st)
+          (mp-run-blk-grp lsc work pixs plks bpv post faggs g0 min0 g1 min1 sp1 ns (cdr rgs) (cons st acc)))))))
 
   ;; Flatten worker Result block-state lists left-to-right.
-  (def- mp-flatten-res-grps ((rs (list (res/Result (list fj/DwFjState) s/DwErr))) (acc (list fj/DwFjState)))
-                            -> (res/Result (list fj/DwFjState) s/DwErr)
-    (if (null rs) (res/Ok acc) (try-ok ((xs (car rs))) (mp-flatten-res-grps (cdr rs) (append acc xs)))))
+  (def- mp-flatten-res-grps ((rs (list (res/Result (list fj/DwFjState) s/DwErr))) (acc (list fj/DwFjState))) -> (res/Result (list fj/DwFjState) s/DwErr)
+    (if (null rs) (res/Ok acc) (match (car rs) ((res/Err _e) (res/Err _e)) ((res/Ok xs) (mp-flatten-res-grps (cdr rs) (append acc xs))))))
 
   ;; Worker-count-independent, w-bounded, O(1)-state multi-way join+agg runner over fixed data-only blocks.
-  (def dw-par-mp-chunk-states ((w i64) (lsc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
-                               (pixs (pvec sj/DwUniqIdx)) (plks (pvec i64)) (bpv (pvec sj/DwMpBuild))
-                               (post (? fj/DwRowPred)) (faggs (pvec fj/DwFusedAgg))
-                               (g0 i64) (min0 i64) (g1 i64) (min1 i64) (sp1 i64) (ns i64))
-                              -> (res/Result (list fj/DwFjState) s/DwErr) !actors
+  (def dw-par-mp-chunk-states ((w i64) (lsc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred)))) (pixs (pvec sj/DwUniqIdx))
+                               (plks (pvec i64)) (bpv (pvec sj/DwMpBuild)) (post (? fj/DwRowPred)) (faggs (pvec fj/DwFusedAgg))
+                               (g0 i64) (min0 i64) (g1 i64) (min1 i64) (sp1 i64) (ns i64)) -> (res/Result (list fj/DwFjState) s/DwErr) !actors
     (let ((nw0 (pvec-len work)))
       (if (fx<= nw0 0)
         (let ((na (pvec-len faggs)))
-          (res/Ok (list (fj/make-dwfjstate (f64-vec-make (fx* na ns) 0.0) (i64-vec-make (fx* na ns) 0)
-                                           (i64-vec-make (fx* na ns) 0) (u8-vec-make ns 0) ns na))))
+          (res/Ok (list (fj/make-dwfjstate (f64-vec-make (fx* na ns) 0.0) (i64-vec-make (fx* na ns) 0) (i64-vec-make (fx* na ns) 0) (u8-vec-make ns 0) ns na))))
         (let* ((bcap (if (fx<= ns 256) 64 16)) (rgs (data-blk-ranges nw0 bcap)))
           (if (fx<= w 1)
             (mp-fold-blks-seq lsc work pixs plks bpv post faggs g0 min0 g1 min1 sp1 ns rgs nil)
             (let* ((grps (group-rgs-w rgs w (length rgs) nil))
-                   (rs (pmap (lambda ((gr (list (pair i64 i64))))
-                               (mp-run-blk-grp lsc work pixs plks bpv post faggs g0 min0 g1 min1 sp1 ns gr nil))
-                             grps)))
+                   (rs (pmap (lambda ((gr (list (pair i64 i64)))) (mp-run-blk-grp lsc work pixs plks bpv post faggs g0 min0 g1 min1 sp1 ns gr nil)) grps)))
               (mp-flatten-res-grps rs nil)))))))
 
   ;; Streaming serial fold of fixed data blocks for dw-fj-base-slice at w <= 1 (O(1) states: <= 3 live during merge).
-  (def- base-fold-blks-seq ((sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
-                            (faggs (pvec fj/DwFusedAgg)) (gcol i64) (gmin i64) (span i64)
-                            (rgs (list (pair i64 i64))) (acc (? fj/DwFjState))) -> (res/Result fj/DwFjState s/DwErr)
+  (def- base-fold-blks-seq ((sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred)))) (faggs (pvec fj/DwFusedAgg))
+                            (gcol i64) (gmin i64) (span i64) (rgs (list (pair i64 i64))) (acc (? fj/DwFjState))) -> (res/Result fj/DwFjState s/DwErr)
     (if (null rgs)
       (res/Ok (if (null acc)
                 (let* ((na (pvec-len faggs)) (ns (if (fx< gcol 0) 1 (fx+ span 1))) (tot (fx* na ns)))
-                  (fj/make-dwfjstate (f64-vec-make tot 0.0) (i64-vec-make tot 0) (i64-vec-make tot 0) (u8-vec-make ns 0) ns na))
-                acc))
+                  (fj/make-dwfjstate (f64-vec-make tot 0.0) (i64-vec-make tot 0) (i64-vec-make tot 0) (u8-vec-make ns 0) ns na)) acc))
       (let ((rg (car rgs)))
-        (try-ok ((st (fj/dw-fj-base-slice sc work faggs gcol gmin span (car rg) (cdr rg))))
-          (base-fold-blks-seq sc work faggs gcol gmin span (cdr rgs)
-                               (if (null acc) st (fj/dw-fj-state-merge (list acc st))))))))
+        (match (fj/dw-fj-base-slice sc work faggs gcol gmin span (car rg) (cdr rg)) ((res/Err _e) (res/Err _e)) ((res/Ok st)
+          (base-fold-blks-seq sc work faggs gcol gmin span (cdr rgs) (if (null acc) st (fj/dw-fj-state-merge (list acc st)))))))))
 
   ;; Run one worker's assigned fixed blocks for dw-fj-base-slice in ascending block order.
-  (def- base-run-blk-grp ((sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
-                          (faggs (pvec fj/DwFusedAgg)) (gcol i64) (gmin i64) (span i64)
-                          (rgs (list (pair i64 i64))) (acc (list fj/DwFjState))) -> (res/Result (list fj/DwFjState) s/DwErr)
+  (def- base-run-blk-grp ((sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred)))) (faggs (pvec fj/DwFusedAgg))
+                          (gcol i64) (gmin i64) (span i64) (rgs (list (pair i64 i64))) (acc (list fj/DwFjState))) -> (res/Result (list fj/DwFjState) s/DwErr)
     (if (null rgs) (res/Ok (reverse acc))
       (let ((rg (car rgs)))
-        (try-ok ((st (fj/dw-fj-base-slice sc work faggs gcol gmin span (car rg) (cdr rg))))
-          (base-run-blk-grp sc work faggs gcol gmin span (cdr rgs) (cons st acc))))))
+        (match (fj/dw-fj-base-slice sc work faggs gcol gmin span (car rg) (cdr rg)) ((res/Err _e) (res/Err _e)) ((res/Ok st)
+          (base-run-blk-grp sc work faggs gcol gmin span (cdr rgs) (cons st acc)))))))
 
   ;; Worker-count-independent, w-bounded fixed-block runner for dw-fj-base-slice (exact T=1 == T=W for aggregate CTEs!).
-  (def dw-par-base-blk-state ((w i64) (sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
-                              (faggs (pvec fj/DwFusedAgg)) (gcol i64) (gmin i64) (span i64))
-                             -> (res/Result fj/DwFjState s/DwErr) !actors
+  (def dw-par-base-blk-state ((w i64) (sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred)))) (faggs (pvec fj/DwFusedAgg))
+                              (gcol i64) (gmin i64) (span i64)) -> (res/Result fj/DwFjState s/DwErr) !actors
     (let ((nw0 (pvec-len work)))
       (if (fx<= nw0 0)
         (let* ((na (pvec-len faggs)) (ns (if (fx< gcol 0) 1 (fx+ span 1))) (tot (fx* na ns)))
           (res/Ok (fj/make-dwfjstate (f64-vec-make tot 0.0) (i64-vec-make tot 0) (i64-vec-make tot 0) (u8-vec-make ns 0) ns na)))
-        (let* ((bcap (cond ((fx<= span 256) 64) ((fx<= span 8192) 16) ((fx<= nw0 32) 1) (t 8)))
-               (rgs (data-blk-ranges nw0 bcap)))
-          (if (or (fx<= w 1) (fx<= bcap 1))
-            (base-fold-blks-seq sc work faggs gcol gmin span rgs nil)
+        (let* ((bcap (cond ((fx<= span 256) 64) ((fx<= span 8192) 16) ((fx<= nw0 32) 1) (t 8))) (rgs (data-blk-ranges nw0 bcap)))
+          (if (or (fx<= w 1) (fx<= bcap 1)) (base-fold-blks-seq sc work faggs gcol gmin span rgs nil)
             (let* ((grps (group-rgs-w rgs w (length rgs) nil))
-                   (rs (pmap (lambda ((gr (list (pair i64 i64))))
-                               (base-run-blk-grp sc work faggs gcol gmin span gr nil))
-                             grps)))
-              (try-ok ((sts (mp-flatten-res-grps rs nil))) (res/Ok (fj/dw-fj-state-merge sts)))))))))
+                   (rs (pmap (lambda ((gr (list (pair i64 i64)))) (base-run-blk-grp sc work faggs gcol gmin span gr nil)) grps)))
+              (match (mp-flatten-res-grps rs nil) ((res/Err _e) (res/Err _e)) ((res/Ok sts) (res/Ok (fj/dw-fj-state-merge sts))))))))))
 
   ;; Streaming serial fold of fixed data blocks for small-span DwGrpPlan (<= 256 slots) at w <= 1.
   (def- grp-fold-blks-seq ((sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred)))) (pred (? p/DwPred))
@@ -452,10 +402,10 @@
                           -> (res/Result (? av/DwGrpResult) s/DwErr)
     (if (null rgs) (res/Ok acc)
       (let ((rg (car rgs)))
-        (try-ok ((items (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))))
+        (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg)) ((res/Err _e) (res/Err _e)) ((res/Ok items)
           (let ((g (av/dw-vec-grp-slice gpl items 0 (pvec-len items))))
              (grp-fold-blks-seq sc work pred gpl (cdr rgs)
-                                (if (null acc) g (av/dw-vec-grp-merge gpl (list acc g)))))))))
+                                (if (null acc) g (av/dw-vec-grp-merge gpl (list acc g))))))))))
 
   ;; Run one worker's assigned fixed blocks for small-span DwGrpPlan in ascending block order.
   (def- grp-run-blk-grp ((sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred)))) (pred (? p/DwPred))
@@ -463,13 +413,13 @@
                         -> (res/Result (list av/DwGrpResult) s/DwErr)
     (if (null rgs) (res/Ok (reverse acc))
       (let ((rg (car rgs)))
-        (try-ok ((items (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))))
-          (grp-run-blk-grp sc work pred gpl (cdr rgs) (cons (av/dw-vec-grp-slice gpl items 0 (pvec-len items)) acc))))))
+        (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg)) ((res/Err _e) (res/Err _e)) ((res/Ok items)
+          (grp-run-blk-grp sc work pred gpl (cdr rgs) (cons (av/dw-vec-grp-slice gpl items 0 (pvec-len items)) acc)))))))
 
   ;; Flatten worker DwGrpResult lists left-to-right.
   (def- grp-flatten-grps ((rs (list (res/Result (list av/DwGrpResult) s/DwErr))) (acc (list av/DwGrpResult)))
                          -> (res/Result (list av/DwGrpResult) s/DwErr)
-    (if (null rs) (res/Ok acc) (try-ok ((xs (car rs))) (grp-flatten-grps (cdr rs) (append acc xs)))))
+    (if (null rs) (res/Ok acc) (match (car rs) ((res/Err _e) (res/Err _e)) ((res/Ok xs) (grp-flatten-grps (cdr rs) (append acc xs))))))
 
   ;; Worker-count-independent, w-bounded fixed-block DwGrpPlan runner returning the single merged DwGrpResult (or nil).
   ;; Direct modes (0/3) stream-fold at w<=1; hash modes (1/2) collect <=64/16/8 fixed blocks & run single-pass
@@ -485,16 +435,16 @@
             ((and (fx<= w 1) (or (fx= mode 0) (fx= mode 3)))
              (grp-fold-blks-seq sc work pred gpl rgs nil))
             ((fx<= w 1)
-             (try-ok ((gs (grp-run-blk-grp sc work pred gpl rgs nil))) (res/Ok (if (null gs) nil (av/dw-vec-grp-merge gpl gs)))))
+             (match (grp-run-blk-grp sc work pred gpl rgs nil) ((res/Err _e) (res/Err _e)) ((res/Ok gs) (res/Ok (if (null gs) nil (av/dw-vec-grp-merge gpl gs))))))
             (t
              (let* ((grps (group-rgs-w rgs w (length rgs) nil))
                     (rs (pmap (lambda ((gr (list (pair i64 i64)))) (grp-run-blk-grp sc work pred gpl gr nil)) grps)))
-               (try-ok ((gs (grp-flatten-grps rs nil))) (res/Ok (if (null gs) nil (av/dw-vec-grp-merge gpl gs)))))))))))
+               (match (grp-flatten-grps rs nil) ((res/Err _e) (res/Err _e)) ((res/Ok gs) (res/Ok (if (null gs) nil (av/dw-vec-grp-merge gpl gs))))))))))))
 
   ;; Worker-count-independent, w-bounded fixed-block runner for ANY DwGrpPlan returning finalized rows.
   (def dw-par-grp-blks ((w i64) (sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred))))
                         (pred (? p/DwPred)) (gpl av/DwGrpPlan)) -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
-    (try-ok ((mg (dw-par-grp-blks-merged w sc work pred gpl))) (if (null mg) (res/Ok nil) (av/dw-vec-grp-finalize mg))))
+    (match (dw-par-grp-blks-merged w sc work pred gpl) ((res/Err _e) (res/Err _e)) ((res/Ok mg) (if (null mg) (res/Ok nil) (av/dw-vec-grp-finalize mg)))))
 
   ;; Worker-count-independent, w-bounded fixed-block runner for 1-pass Direct2 Q1 (TPC-H Q1: exact T=1 == T=W!).
   (def- d2q1-run-blk-grp ((d2q sf/D2Q1Plan) (work (pvec (pair c/DwChunk (? p/DwPred))))
@@ -536,13 +486,13 @@
                               -> (res/Result (list sf/DictGrpResult) s/DwErr)
     (if (null rgs) (res/Ok (reverse acc))
       (let ((rg (car rgs)))
-        (try-ok ((items (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))))
+        (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg)) ((res/Err _e) (res/Err _e)) ((res/Ok items)
           (dict-filt-run-blk-grp sc work pred gcol acol (cdr rgs)
-                                  (cons (sf/dw-fast-dict-grp-slice items 0 (pvec-len items) gcol acol 4096) acc))))))
+                                  (cons (sf/dw-fast-dict-grp-slice items 0 (pvec-len items) gcol acol 4096) acc)))))))
 
   (def- flatten-dict-res ((rs (list (res/Result (list sf/DictGrpResult) s/DwErr))) (acc (list sf/DictGrpResult)))
                          -> (res/Result (list sf/DictGrpResult) s/DwErr)
-    (if (null rs) (res/Ok acc) (try-ok ((xs (car rs))) (flatten-dict-res (cdr rs) (append acc xs)))))
+    (if (null rs) (res/Ok acc) (match (car rs) ((res/Err _e) (res/Err _e)) ((res/Ok xs) (flatten-dict-res (cdr rs) (append acc xs))))))
 
   (def dw-par-dict-grp-blks ((w i64) (sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred)))) (pred (? p/DwPred))
                              (gcol i64) (dfcol i64) (cnt-only bool) (cs-fcol i64))
@@ -565,9 +515,9 @@
                             (pmap (lambda ((gr (list (pair i64 i64)))) (dict-filt-run-blk-grp sc work pred gcol acol gr nil))
                                   (group-rgs-w rgs w (length rgs) nil))
                             nil))))
-              (try-ok ((ds drs)) (if (null ds) (res/Ok nil)
+              (match drs ((res/Err _e) (res/Err _e)) ((res/Ok ds) (if (null ds) (res/Ok nil)
                    (let ((mg (sf/dw-fast-dict-grp-merge ds 4096)))
-                     (res/Ok (if cnt-only (sf/dw-fast-dict-cnt-finalize mg) (sf/dw-fast-dict-grp-finalize mg))))))))))))
+                     (res/Ok (if cnt-only (sf/dw-fast-dict-cnt-finalize mg) (sf/dw-fast-dict-grp-finalize mg)))))))))))))
 
   ;; Worker-count-independent, w-bounded fixed-block runner for Direct1 (COUNT(*), SUM(f64)) Top-N!
   (def- d1cs-run-blk-grp ((work (pvec (pair c/DwChunk (? p/DwPred)))) (gcol i64) (fcol i64) (min0 i64) (cap0 i64)
@@ -632,16 +582,16 @@
   (def- eval-glob-blk ((sc s/DwSchema) (tbl c/DwTable) (work (pvec (pair c/DwChunk (? p/DwPred))))
                        (pred p/DwPred) (aggs (pvec p/DwAggSpec)) (rg (pair i64 i64)))
                       -> (res/Result av/DwGlobalAcc s/DwErr)
-    (try-ok ((items (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))))
-      (res/Ok (av/dw-vec-global-slice sc tbl items 0 (pvec-len items) aggs))))
+    (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg)) ((res/Err _e) (res/Err _e)) ((res/Ok items)
+      (res/Ok (av/dw-vec-global-slice sc tbl items 0 (pvec-len items) aggs)))))
 
   ;; Streaming serial fold of fixed data blocks for generic filtered global agg at w <= 1 (O(1) live states!).
   (def- fold-glob-blks-seq ((sc s/DwSchema) (tbl c/DwTable) (work (pvec (pair c/DwChunk (? p/DwPred))))
                             (pred p/DwPred) (aggs (pvec p/DwAggSpec)) (rgs (list (pair i64 i64)))
                             (acc (? av/DwGlobalAcc))) -> (res/Result (? av/DwGlobalAcc) s/DwErr)
     (if (null rgs) (res/Ok acc)
-      (try-ok ((g (eval-glob-blk sc tbl work pred aggs (car rgs)))) (fold-glob-blks-seq sc tbl work pred aggs (cdr rgs)
-                                        (if (null acc) g (av/dw-vec-global-merge acc g))))))
+      (match (eval-glob-blk sc tbl work pred aggs (car rgs)) ((res/Err _e) (res/Err _e)) ((res/Ok g) (fold-glob-blks-seq sc tbl work pred aggs (cdr rgs)
+                                        (if (null acc) g (av/dw-vec-global-merge acc g)))))))
 
   ;; Bounded-wave parallel fold of fixed data blocks for generic filtered global agg (at most `w` tasks/wave, exact T=1==T=W!).
   (def- fold-glob-blk-waves ((w i64) (sc s/DwSchema) (tbl c/DwTable) (work (pvec (pair c/DwChunk (? p/DwPred))))
@@ -650,7 +600,7 @@
     (if (null rgs) (res/Ok acc)
       (let* ((pr (take-rgs rgs (if (fx<= w 0) 1 w) nil))
              (wres (pmap (lambda ((rg (pair i64 i64))) (eval-glob-blk sc tbl work pred aggs rg)) (car pr))))
-        (try-ok ((acc2 (fj/dw-fj-fold-glob wres acc))) (fold-glob-blk-waves w sc tbl work pred aggs (cdr pr) acc2)))))
+        (match (fj/dw-fj-fold-glob wres acc) ((res/Err _e) (res/Err _e)) ((res/Ok acc2) (fold-glob-blk-waves w sc tbl work pred aggs (cdr pr) acc2))))))
 
   ;; Match a total single-column integer comparison predicate on a non-null column -> (vec ci kind lo hi) or nil.
   ;; kind: 0=Eq 1=Ne 2=Le 3=Lt 4=Ge 5=Gt 6=Between.
@@ -840,45 +790,41 @@
   (def- sum-cnt-opt ((xs (list i64)) (acc i64)) -> i64
     (cond ((null xs) acc) ((fx< (car xs) 0) -1) (t (sum-cnt-opt (cdr xs) (fx+ acc (car xs))))))
 
-  ;; 4-bank stride-4 i32 histogram for min0 == 0 (eliminates store-to-load forwarding stalls on skewed small domains!).
-  (def- d1-i32-4b0 ((kd i32-vec) (i i64) (n i64) (b4 !i32-vec)) -> !i32-vec
+  ;; Offset-banked 4-bank i32 histogram for min0 == 0 (offsets 0, cap, 2*cap, 3*cap; 0 shl/or/sar on lane 0!).
+  (def- d1-i32-4b0 ((kd i32-vec) (c1o i64) (c2o i64) (c3o i64) (i i64) (n i64) (b4 !i32-vec)) -> !i32-vec
     (cond
       ((fx<= (fx+ i 4) n)
-       (let* ((s0 (fxshl (i32-vec-ref kd i) 2)) (s1 (fxor (fxshl (i32-vec-ref kd (fx+ i 1)) 2) 1))
-              (s2 (fxor (fxshl (i32-vec-ref kd (fx+ i 2)) 2) 2))
-              (s3 (fxor (fxshl (i32-vec-ref kd (fx+ i 3)) 2) 3))
-              ((c1 !i32-vec) (i32-vec-set b4 s0 (fx+ (i32-vec-ref b4 s0) 1)))
-              ((c2 !i32-vec) (i32-vec-set c1 s1 (fx+ (i32-vec-ref c1 s1) 1)))
-              ((c3 !i32-vec) (i32-vec-set c2 s2 (fx+ (i32-vec-ref c2 s2) 1))))
-         (d1-i32-4b0 kd (fx+ i 4) n (i32-vec-set c3 s3 (fx+ (i32-vec-ref c3 s3) 1)))))
+       (let* ((s0 (i32-vec-ref kd i)) (s1 (fx+ (i32-vec-ref kd (fx+ i 1)) c1o))
+              (s2 (fx+ (i32-vec-ref kd (fx+ i 2)) c2o)) (s3 (fx+ (i32-vec-ref kd (fx+ i 3)) c3o))
+              ((u1 !i32-vec) (i32-vec-set b4 s0 (fx+ (i32-vec-ref b4 s0) 1)))
+              ((u2 !i32-vec) (i32-vec-set u1 s1 (fx+ (i32-vec-ref u1 s1) 1)))
+              ((u3 !i32-vec) (i32-vec-set u2 s2 (fx+ (i32-vec-ref u2 s2) 1))))
+         (d1-i32-4b0 kd c1o c2o c3o (fx+ i 4) n (i32-vec-set u3 s3 (fx+ (i32-vec-ref u3 s3) 1)))))
       ((fx< i n)
-       (let ((s0 (fxshl (i32-vec-ref kd i) 2)))
-         (d1-i32-4b0 kd (fx+ i 1) n (i32-vec-set b4 s0 (fx+ (i32-vec-ref b4 s0) 1)))))
+       (let ((s0 (i32-vec-ref kd i)))
+         (d1-i32-4b0 kd c1o c2o c3o (fx+ i 1) n (i32-vec-set b4 s0 (fx+ (i32-vec-ref b4 s0) 1)))))
       (t b4)))
 
-  ;; 4-bank stride-4 i32 histogram with min0 offset.
-  (def- d1-i32-4b ((kd i32-vec) (min0 i64) (i i64) (n i64) (b4 !i32-vec)) -> !i32-vec
+  ;; Offset-banked 4-bank i32 histogram with min0 offset (subtracts min0 into bank offsets).
+  (def- d1-i32-4b ((kd i32-vec) (min0 i64) (c1o i64) (c2o i64) (c3o i64) (i i64) (n i64) (b4 !i32-vec)) -> !i32-vec
     (cond
       ((fx<= (fx+ i 4) n)
-       (let* ((s0 (fxshl (fx- (i32-vec-ref kd i) min0) 2))
-              (s1 (fxor (fxshl (fx- (i32-vec-ref kd (fx+ i 1)) min0) 2) 1))
-              (s2 (fxor (fxshl (fx- (i32-vec-ref kd (fx+ i 2)) min0) 2) 2))
-              (s3 (fxor (fxshl (fx- (i32-vec-ref kd (fx+ i 3)) min0) 2) 3))
-              ((c1 !i32-vec) (i32-vec-set b4 s0 (fx+ (i32-vec-ref b4 s0) 1)))
-              ((c2 !i32-vec) (i32-vec-set c1 s1 (fx+ (i32-vec-ref c1 s1) 1)))
-              ((c3 !i32-vec) (i32-vec-set c2 s2 (fx+ (i32-vec-ref c2 s2) 1))))
-         (d1-i32-4b kd min0 (fx+ i 4) n (i32-vec-set c3 s3 (fx+ (i32-vec-ref c3 s3) 1)))))
+       (let* ((s0 (fx- (i32-vec-ref kd i) min0)) (s1 (fx+ (i32-vec-ref kd (fx+ i 1)) c1o))
+              (s2 (fx+ (i32-vec-ref kd (fx+ i 2)) c2o)) (s3 (fx+ (i32-vec-ref kd (fx+ i 3)) c3o))
+              ((u1 !i32-vec) (i32-vec-set b4 s0 (fx+ (i32-vec-ref b4 s0) 1)))
+              ((u2 !i32-vec) (i32-vec-set u1 s1 (fx+ (i32-vec-ref u1 s1) 1)))
+              ((u3 !i32-vec) (i32-vec-set u2 s2 (fx+ (i32-vec-ref u2 s2) 1))))
+         (d1-i32-4b kd min0 c1o c2o c3o (fx+ i 4) n (i32-vec-set u3 s3 (fx+ (i32-vec-ref u3 s3) 1)))))
       ((fx< i n)
-       (let ((s0 (fxshl (fx- (i32-vec-ref kd i) min0) 2)))
-         (d1-i32-4b kd min0 (fx+ i 1) n (i32-vec-set b4 s0 (fx+ (i32-vec-ref b4 s0) 1)))))
+       (let ((s0 (fx- (i32-vec-ref kd i) min0)))
+         (d1-i32-4b kd min0 c1o c2o c3o (fx+ i 1) n (i32-vec-set b4 s0 (fx+ (i32-vec-ref b4 s0) 1)))))
       (t b4)))
 
-  ;; Fold 4-bank stride-4 i32 histogram b4[0..4*cap0) into compact out[0..cap0).
+  ;; Fold offset-banked 4-bank i32 histogram b4[0..4*cap0) into compact out[0..cap0).
   (def- fold-4b-i32 ((b4 i32-vec) (i i64) (cap0 i64) (out !i32-vec)) -> i32-vec
     (if (fx>= i cap0) out
-      (let* ((j (fxshl i 2))
-             (s (fx+ (fx+ (i32-vec-ref b4 j) (i32-vec-ref b4 (fx+ j 1)))
-                     (fx+ (i32-vec-ref b4 (fx+ j 2)) (i32-vec-ref b4 (fx+ j 3))))))
+      (let ((s (fx+ (fx+ (i32-vec-ref b4 i) (i32-vec-ref b4 (fx+ i cap0)))
+                    (fx+ (i32-vec-ref b4 (fx+ i (fxshl cap0 1))) (i32-vec-ref b4 (fx+ i (fx* cap0 3)))))))
         (fold-4b-i32 b4 (fx+ i 1) cap0 (i32-vec-set out i s)))))
 
   ;; 4x-unrolled i64 Direct1 counter with proven-fixnum loads (min0 == 0).
@@ -919,25 +865,28 @@
       (let ((k (fx- (i32-vec-ref kd i) min0)))
         (d1-i32-row-big kd min0 (fx+ i 1) n (i32-vec-set cnts k (fx+ (i32-vec-ref cnts k) 1))))))
 
-  ;; Zero-worklist 4-bank stride-4 i32/dict histogram across stripes for global chunks [lo..hi).
+  ;; Zero-worklist offset-banked 4-bank i32/dict histogram across stripes for global chunks [lo..hi).
   (def- d1-4b-sts-lp ((sts (pvec c/DwStripe)) (ns i64) (si i64) (chs (pvec c/DwChunk)) (ci i64) (nc i64)
-                      (rem i64) (gcol i64) (min0 i64) (b4 !i32-vec)) -> !i32-vec
+                      (rem i64) (gcol i64) (min0 i64) (cap0 i64) (b4 !i32-vec)) -> !i32-vec
     (cond
       ((fx<= rem 0) b4)
       ((fx>= ci nc)
        (let ((si1 (fx+ si 1)))
          (if (fx>= si1 ns) b4
            (let ((nchs (c/dwstripe-chunks (pvec-ref sts si1))))
-             (d1-4b-sts-lp sts ns si1 nchs 0 (pvec-len nchs) rem gcol min0 b4)))))
+             (d1-4b-sts-lp sts ns si1 nchs 0 (pvec-len nchs) rem gcol min0 cap0 b4)))))
       (t
-       (let* ((ch (pvec-ref chs ci)) (nr (c/dwchunk-rows ch)))
+       (let* ((ch (pvec-ref chs ci)) (nr (c/dwchunk-rows ch))
+              (c1o (fx- cap0 min0)) (c2o (fx- (fxshl cap0 1) min0)) (c3o (fx- (fx* cap0 3) min0)))
          (match (pvec-ref (c/dwchunk-cols ch) gcol)
            ((c/ChunkI32 kd _)
-            (d1-4b-sts-lp sts ns si chs (fx+ ci 1) nc (fx- rem 1) gcol min0
-                          (if (fx= min0 0) (d1-i32-4b0 kd 0 nr b4) (d1-i32-4b kd min0 0 nr b4))))
+            (d1-4b-sts-lp sts ns si chs (fx+ ci 1) nc (fx- rem 1) gcol min0 cap0
+                          (if (fx= min0 0) (d1-i32-4b0 kd cap0 (fxshl cap0 1) (fx* cap0 3) 0 nr b4)
+                            (d1-i32-4b kd min0 c1o c2o c3o 0 nr b4))))
            ((c/ChunkStrDict kd _ _)
-            (d1-4b-sts-lp sts ns si chs (fx+ ci 1) nc (fx- rem 1) gcol min0 (d1-i32-4b0 kd 0 nr b4)))
-           (_ (d1-4b-sts-lp sts ns si chs (fx+ ci 1) nc (fx- rem 1) gcol min0 b4)))))))
+            (d1-4b-sts-lp sts ns si chs (fx+ ci 1) nc (fx- rem 1) gcol min0 cap0
+                          (d1-i32-4b0 kd cap0 (fxshl cap0 1) (fx* cap0 3) 0 nr b4)))
+           (_ (d1-4b-sts-lp sts ns si chs (fx+ ci 1) nc (fx- rem 1) gcol min0 cap0 b4)))))))
 
   ;; Zero-worklist 1-bank Direct1 COUNT(*) across stripes for global chunks [lo..hi).
   (def- d1-big-sts-lp ((sts (pvec c/DwStripe)) (ns i64) (si i64) (chs (pvec c/DwChunk)) (ci i64) (nc i64)
@@ -958,6 +907,8 @@
            ((c/ChunkI32 kd _)
             (d1-big-sts-lp sts ns si chs (fx+ ci 1) nc (fx- rem 1) gcol min0
                            (if (fx= min0 0) (d1-i32-row0-big kd 0 nr cnts) (d1-i32-row-big kd min0 0 nr cnts))))
+           ((c/ChunkStrDict kd _ _)
+            (d1-big-sts-lp sts ns si chs (fx+ ci 1) nc (fx- rem 1) gcol min0 (d1-i32-row0-big kd 0 nr cnts)))
            (_ (d1-big-sts-lp sts ns si chs (fx+ ci 1) nc (fx- rem 1) gcol min0 cnts)))))))
 
   ;; Compute one worker's Direct1 i32 count vector over global chunks [lo..hi) on stripes sts.
@@ -967,7 +918,7 @@
       (let* ((ns (pvec-len sts)) (si (find-stripe-si offs ns lo 0)) (chs (c/dwstripe-chunks (pvec-ref sts si)))
              (ci (fx- lo (fx+ (i64-vec-ref offs si) 0))) (rem (fx- hi lo)))
         (if use-4b
-          (fold-4b-i32 (d1-4b-sts-lp sts ns si chs ci (pvec-len chs) rem gcol min0 (i32-vec-make (fxshl cap0 2) 0))
+          (fold-4b-i32 (d1-4b-sts-lp sts ns si chs ci (pvec-len chs) rem gcol min0 cap0 (i32-vec-make (fxshl cap0 2) 0))
                        0 cap0 (i32-vec-make cap0 0))
           (d1-big-sts-lp sts ns si chs ci (pvec-len chs) rem gcol min0 (i32-vec-make cap0 0))))))
 
@@ -1001,20 +952,6 @@
     (if (fx>= i n) (reverse acc)
       (btop-pack ks cs (fx+ i 1) n (cons (cons (fx+ (i64-vec-ref ks i) 0) (fx+ (i64-vec-ref cs i) 0)) acc))))
 
-  ;; In-place zeroing of slots failing group-key predicate ip in affine !i32-vec m.
-  (def- mask-d1-pred! ((m !i32-vec) (k i64) (lo i64) (klo i64) (khi i64) (min0 i64) (i i64) (cap0 i64)) -> i32-vec
-    (if (fx>= i cap0) m
-      (let* ((v (fx+ min0 i)) (ok (if (fx= k 1) (not (fx= v lo)) (and (fx>= v klo) (fx<= v khi)))))
-        (mask-d1-pred! (if ok m (i32-vec-set m i 0)) k lo klo khi min0 (fx+ i 1) cap0))))
-
-  ;; Apply optional gcol-only predicate mask in place to merged affine !i32-vec m0.
-  (def- apply-d1-pred! ((m0 !i32-vec) (ip (? (tuple i64 i64 i64 i64))) (min0 i64) (cap0 i64)) -> i32-vec
-    (if (null ip) m0
-      (let* ((k (vec-ref ip 1)) (lo (vec-ref ip 2)) (hi (vec-ref ip 3))
-             (klo (cond ((fx= k 0) lo) ((fx= k 4) lo) ((fx= k 5) (fx+ lo 1)) ((fx= k 6) lo) (t min0)))
-             (khi (cond ((fx= k 0) lo) ((fx= k 2) hi) ((fx= k 3) (fx- hi 1)) ((fx= k 6) hi) (t (fx+ min0 (fx- cap0 1))))))
-        (mask-d1-pred! m0 k lo klo khi min0 0 cap0))))
-
   ;; 4x-unrolled max-skipping 6-arg Top-K descending scan over merged i32-vec m[sl..cap) (0 TLS spills!).
   (def- topn-desc-lp ((m i32-vec) (sl i64) (cap i64) (thr i64) (ks !i64-vec) (cs !i64-vec)) -> (list (pair i64 i64))
     (let ((kcap (fx- (i64-vec-len ks) 1)))
@@ -1042,6 +979,20 @@
                (nthr (if (fx= ncur kcap) (fx+ (i64-vec-ref cs1 (fx- kcap 1)) 0) -1)))
           (topn-desc-lp m (fx+ sl 1) cap nthr ks1 cs1)))))
 
+  ;; In-place zeroing of slots failing group-key predicate ip in affine !i32-vec m.
+  (def- mask-d1-pred! ((m !i32-vec) (k i64) (lo i64) (klo i64) (khi i64) (min0 i64) (i i64) (cap0 i64)) -> i32-vec
+    (if (fx>= i cap0) m
+      (let* ((v (fx+ min0 i)) (ok (if (fx= k 1) (not (fx= v lo)) (and (fx>= v klo) (fx<= v khi)))))
+        (mask-d1-pred! (if ok m (i32-vec-set m i 0)) k lo klo khi min0 (fx+ i 1) cap0))))
+
+  ;; Apply optional gcol-only predicate mask in place to merged affine !i32-vec m0.
+  (def- apply-d1-pred! ((m0 !i32-vec) (ip (? (tuple i64 i64 i64 i64))) (min0 i64) (cap0 i64)) -> i32-vec
+    (if (null ip) m0
+      (let* ((k (vec-ref ip 1)) (lo (vec-ref ip 2)) (hi (vec-ref ip 3))
+             (klo (cond ((fx= k 0) lo) ((fx= k 4) lo) ((fx= k 5) (fx+ lo 1)) ((fx= k 6) lo) (t min0)))
+             (khi (cond ((fx= k 0) lo) ((fx= k 2) hi) ((fx= k 3) (fx- hi 1)) ((fx= k 6) hi) (t (fx+ min0 (fx- cap0 1))))))
+        (mask-d1-pred! m0 k lo klo khi min0 0 cap0))))
+
   ;; Linear SIMD sum of worker i32-vec histograms via runtime AVX2/AVX-512 i32-vec-add.
   (def- sum-i32-vecs ((rem (list i32-vec)) (acc i32-vec)) -> i32-vec
     (if (null rem) acc (sum-i32-vecs (cdr rem) (i32-vec-add acc (car rem)))))
@@ -1065,7 +1016,7 @@
                               (au/dw-make-ranges 0 w ntot nil)))))
               (cons ip vs)))))))
 
-  ;; Zero-worklist parallel Direct1 COUNT(*) + Top-K (SIMD i32-vec-add merge + 6-arg 4x max-skipping Top-K!).
+  ;; Zero-worklist parallel Direct1 COUNT(*) + Top-K (SIMD i32-vec-add merge + SIMD-filtered threshold Top-K!).
   (def dw-par-d1-cnt-topn-tbl ((nw i64) (sc s/DwSchema) (tbl c/DwTable) (pred (? p/DwPred))
                                (gcol i64) (min0 i64) (cap0 i64) (gty s/DwType) (desc bool) (lim i64) (off i64))
                               -> (? (list (pvec s/DwVal))) !actors
@@ -1075,9 +1026,7 @@
           (cond
             ((or (null vs) (fx<= kcap 0)) nil)
             ((and (null ip) desc (fx>= cap0 256))
-             (let* ((m (if (fx>= cap0 2048)
-                         (sum-i32-vecs (cdr vs) (car vs))
-                         (merge-i32-inplace vs cap0 (i32-vec-make cap0 0))))
+             (let* ((m (if (fx>= cap0 2048) (sum-i32-vecs (cdr vs) (car vs)) (merge-i32-inplace vs cap0 (i32-vec-make cap0 0))))
                     (top (topn-desc-lp m 0 cap0 -1 (i64-vec-make (fx+ kcap 1) 0) (i64-vec-make kcap 0))))
                (sf/dw-fast-emit-topn-cnt top min0 gty lim off)))
             (t
@@ -1085,6 +1034,119 @@
                         (sum-i32-vecs (cdr vs) (car vs))
                         (apply-d1-pred! (merge-i32-inplace vs cap0 (i32-vec-make cap0 0)) ip min0 cap0))))
                (sf/dw-fast-emit-topn-cnt (sf/dw-fast-topn-cnt (list m) kcap desc) min0 gty lim off))))))))
+
+  ;; Collect active code indices where lut[i] == 1 into !i64-vec out -> (nh . out).
+  (def- lut-hit-codes ((lut u8-vec) (i i64) (nd i64) (k i64) (out !i64-vec)) -> (pair i64 i64-vec)
+    (cond ((fx>= i nd) (cons k out))
+          ((fx= (u8-vec-ref lut i) 0) (lut-hit-codes lut (fx+ i 1) nd k out))
+          (t (lut-hit-codes lut (fx+ i 1) nd (fx+ k 1) (i64-vec-set out k i)))))
+
+  ;; Add SIMD i32-vec-mask-range popcounts for each hit code in hcs[j..nh) into cnts[c].
+  (def- add-mask-hits! ((codes i32-vec) (nr i64) (hcs i64-vec) (j i64) (nh i64) (cnts !i32-vec)) -> !i32-vec
+    (if (fx>= j nh) cnts
+      (let* ((c (fx+ (i64-vec-ref hcs j) 0)) (hit (popcnt-u8-all (i32-vec-mask-range codes 0 nr c c))))
+        (add-mask-hits! codes nr hcs (fx+ j 1) nh (i32-vec-set cnts c (fx+ (i32-vec-ref cnts c) hit))))))
+
+  ;; Zero-worklist SIMD per-hit-code dict GROUP BY COUNT(*) for <= 4 matching dict codes (Q21!).
+  (def- dict-mask-grp-lp ((sts (pvec c/DwStripe)) (ns i64) (si i64) (chs (pvec c/DwChunk)) (ci i64) (nc i64)
+                          (rem i64) (gcol i64) (nd1 i64) (hcs i64-vec) (nh i64) (cnts !i32-vec)) -> (? i32-vec)
+    (cond
+      ((fx<= rem 0) cnts)
+      ((fx>= ci nc)
+       (let ((si1 (fx+ si 1)))
+         (if (fx>= si1 ns) cnts
+           (let ((nchs (c/dwstripe-chunks (pvec-ref sts si1))))
+             (dict-mask-grp-lp sts ns si1 nchs 0 (pvec-len nchs) rem gcol nd1 hcs nh cnts)))))
+      (t (let* ((ch (pvec-ref chs ci)) (nr (c/dwchunk-rows ch)))
+           (match (pvec-ref (c/dwchunk-cols ch) gcol)
+             ((c/ChunkStrDict codes _ nil)
+              (if (not (fx= (popcnt-u8-all (i32-vec-mask-range codes 0 nr 0 nd1)) nr)) nil
+                (dict-mask-grp-lp sts ns si chs (fx+ ci 1) nc (fx- rem 1) gcol nd1 hcs nh
+                                  (add-mask-hits! codes nr hcs 0 nh cnts))))
+             (_ nil))))))
+
+  ;; Entry point for zero-worklist SIMD <= 4 hit-code dict GROUP BY slice.
+  (def- dict-mask-grp-slice ((sts (pvec c/DwStripe)) (offs i64-vec) (lo i64) (hi i64)
+                             (gcol i64) (nd i64) (hcs i64-vec) (nh i64)) -> (? i32-vec)
+    (if (fx>= lo hi) (i32-vec-make nd 0)
+      (let* ((ns (pvec-len sts)) (si (find-stripe-si offs ns lo 0)) (chs (c/dwstripe-chunks (pvec-ref sts si))))
+        (dict-mask-grp-lp sts ns si chs (fx- lo (fx+ (i64-vec-ref offs si) 0)) (pvec-len chs)
+                          (fx- hi lo) gcol (fx- nd 1) hcs nh (i32-vec-make nd 0)))))
+
+  ;; Unwrap list of optional worker i32-vec histograms (nil if any failed OOB/layout check).
+  (def- unwrap-opt-i32vs ((xs (list (? i32-vec))) (acc (list i32-vec))) -> (? (list i32-vec))
+    (if (null xs) (reverse acc) (let ((x (car xs))) (if (null x) nil (unwrap-opt-i32vs (cdr xs) (cons x acc))))))
+
+  ;; Zero slots where lut[i] == 0 in affine !i32-vec m[0..nd).
+  (def- mask-dict-lut! ((m !i32-vec) (lut u8-vec) (i i64) (nd i64)) -> !i32-vec
+    (if (fx>= i nd) m (mask-dict-lut! (if (fx= (u8-vec-ref lut i) 0) (i32-vec-set m i 0) m) lut (fx+ i 1) nd)))
+
+  ;; Collapse duplicate dictionary strings in d0[0..nd) into first-seen slots of m (preserves exact d0 order!).
+  (def- dedup-dict-cnts! ((d0 (pvec str)) (i i64) (nd i64) (seen (map str i64)) (m !i32-vec)) -> i32-vec
+    (if (fx>= i nd) m
+      (let ((c0 (i32-vec-ref m i)))
+        (if (fx= c0 0) (dedup-dict-cnts! d0 (fx+ i 1) nd seen m)
+          (let* ((st (pvec-ref d0 i)) (prev (map-get-or seen st -1)))
+            (if (fx>= prev 0)
+              (dedup-dict-cnts! d0 (fx+ i 1) nd seen (i32-vec-set (i32-vec-set m prev (fx+ (i32-vec-ref m prev) c0)) i 0))
+              (dedup-dict-cnts! d0 (fx+ i 1) nd (map-put seen st i) m)))))))
+
+  ;; Emit non-zero (DwValStr d0[i], DwValI64 m[i]) rows in ascending d0 order.
+  (def- emit-dict-cnt-rows ((d0 (pvec str)) (m i32-vec) (i i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+    (if (fx< i 0) acc
+      (let ((c0 (i32-vec-ref m i)))
+        (emit-dict-cnt-rows d0 m (fx- i 1)
+                            (if (fx= c0 0) acc (cons (pvec-push (pvec-push (pvec-empty) (s/DwValStr (pvec-ref d0 i))) (s/DwValI64 c0)) acc))))))
+
+  ;; Pure O(1) AST match of a single-column string predicate on a DwStrDict schema column (0 chunk scans!).
+  (def- ast-dict-pred-col ((sc s/DwSchema) (pr (? p/DwPred))) -> i64
+    (if (null pr) -1
+      (let ((fc (match pr
+                  ((p/PredLike c _ _) c) ((p/PredPrefix c _) c)
+                  ((p/PredCmp p/CmpEq (p/ExprCol c) (p/ExprLit (s/DwValStr _))) c)
+                  ((p/PredCmp p/CmpEq (p/ExprLit (s/DwValStr _)) (p/ExprCol c)) c)
+                  ((p/PredCmp p/CmpNe (p/ExprCol c) (p/ExprLit (s/DwValStr _))) c)
+                  ((p/PredCmp p/CmpNe (p/ExprLit (s/DwValStr _)) (p/ExprCol c)) c) (_ -1))))
+        (if (and (fx>= fc 0) (fx< fc (s/dw-schema-col-count sc))
+                 (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) fc)) (s/DwStrDict t) (_ nil))) fc -1))))
+
+  ;; Zero-worklist parallel ChunkStrDict GROUP BY COUNT(*) for shared-dict tables (1-scan physical + non-null + shared dict).
+  (def dw-par-dict-cnt-tbl ((nw i64) (sc s/DwSchema) (tbl c/DwTable) (pred (? p/DwPred)) (gcol i64))
+                           -> (pair bool (list (pvec s/DwVal))) !actors
+    (let* ((sts (c/dwtable-stripes tbl)) (dfcol (if (null pred) gcol (ast-dict-pred-col sc pred))))
+      (if (or (not (fx= dfcol gcol)) (fx>= (c/dwtable-total-rows tbl) 2147483647)
+              (not (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) gcol)) (s/DwStrDict t) (_ nil))))
+        (cons nil nil)
+        (let* ((ksts (if (null pred) sts (car (filter-stripes-lp sc sts pred 0 (pvec-len sts) (pvec-empty) (pvec-empty)))))
+               (nk (pvec-len ksts)))
+          (if (fx<= nk 0) (cons t nil)
+            (let ((chs0 (c/dwstripe-chunks (pvec-ref ksts 0))))
+              (if (fx<= (pvec-len chs0) 0) (cons nil nil)
+                (match (pvec-ref (c/dwchunk-cols (pvec-ref chs0 0)) gcol)
+                  ((c/ChunkStrDict _ d0 nil)
+                   (let ((nd (pvec-len d0)))
+                     (if (or (fx<= nd 0) (fx> nd 1024) (not (all-stripes-same-dict? ksts gcol d0 0 nk))) (cons nil nil)
+                       (let* ((offs (stripe-offs ksts)) (ntot (fx+ (i64-vec-ref offs nk) 0)) (w (au/dw-clamp-workers nw ntot))
+                              (lut (if (null pred) (u8-vec-make 0 0) (build-dict-lut d0 pred (u8-vec-make nd 0) 0 nd)))
+                              (hpr (if (null pred) (cons nd (i64-vec-make 0 0)) (lut-hit-codes lut 0 nd 0 (i64-vec-make nd 0))))
+                              (nh (car hpr)) (hcs (cdr hpr)))
+                         (cond
+                           ((fx<= ntot 0) (cons t nil)) ((fx= nh 0) (cons nil nil))
+                           ((and (not (null pred)) (fx<= nh 4))
+                            (let ((vs (unwrap-opt-i32vs
+                                        (if (fx<= w 1) (list (dict-mask-grp-slice ksts offs 0 ntot gcol nd hcs nh))
+                                          (pmap (lambda ((rg (pair i64 i64))) (dict-mask-grp-slice ksts offs (car rg) (cdr rg) gcol nd hcs nh))
+                                                (au/dw-make-ranges 0 w ntot nil))) nil)))
+                              (if (null vs) (cons nil nil)
+                                (cons t (emit-dict-cnt-rows d0 (dedup-dict-cnts! d0 0 nd (make-map) (merge-i32-inplace vs nd (i32-vec-make nd 0))) (fx- nd 1) nil)))))
+                           (t
+                            (let* ((vs (if (fx<= w 1) (list (d1-cnt-sts-slice ksts offs 0 ntot gcol 0 nd nil))
+                                         (pmap (lambda ((rg (pair i64 i64))) (d1-cnt-sts-slice ksts offs (car rg) (cdr rg) gcol 0 nd nil))
+                                               (au/dw-make-ranges 0 w ntot nil))))
+                                   ((m0 !i32-vec) (merge-i32-inplace vs nd (i32-vec-make nd 0)))
+                                   (m (dedup-dict-cnts! d0 0 nd (make-map) (if (null pred) m0 (mask-dict-lut! m0 lut 0 nd)))))
+                              (cons t (emit-dict-cnt-rows d0 m (fx- nd 1) nil)))))))))
+                  (_ (cons nil nil))))))))))
 
   ;; Emit all non-zero Direct1 COUNT(*) rows from merged i32-vec m[0..cap0).
   (def- emit-d1-cnt-rows ((m i32-vec) (sl i64) (min0 i64) (gty s/DwType) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
@@ -1280,10 +1342,8 @@
       (_ (vec acc cnt is))))
 
   ;; Zero-worklist 2-column fused SIMD integer SUM/AVG over stripes for global chunks [lo..hi).
-  (def- sum2-sts-lp ((sts (pvec c/DwStripe)) (ns i64) (si i64) (chs (pvec c/DwChunk)) (ci i64) (nc i64)
-                     (rem i64) (c0 i64) (c1 i64)
-                     (a0 i64) (n0 i64) (is0 (? s/IntSum117))
-                     (a1 i64) (n1 i64) (is1 (? s/IntSum117))) -> (pair s/IntSum117 s/IntSum117)
+  (def- sum2-sts-lp ((sts (pvec c/DwStripe)) (ns i64) (si i64) (chs (pvec c/DwChunk)) (ci i64) (nc i64) (rem i64)
+                     (c0 i64) (c1 i64) (a0 i64) (n0 i64) (is0 (? s/IntSum117)) (a1 i64) (n1 i64) (is1 (? s/IntSum117))) -> (pair s/IntSum117 s/IntSum117)
     (cond
       ((fx<= rem 0) (cons (isum-finish a0 n0 is0) (isum-finish a1 n1 is1)))
       ((fx>= ci nc)
@@ -1293,29 +1353,20 @@
              (sum2-sts-lp sts ns si1 nchs 0 (pvec-len nchs) rem c0 c1 a0 n0 is0 a1 n1 is1)))))
       (t
        (let* ((ch (pvec-ref chs ci)) (nr (c/dwchunk-rows ch)) (cols (c/dwchunk-cols ch))
-              (col0 (pvec-ref cols c0)) (col1 (pvec-ref cols c1)))
-         (match col0
-           ((c/ChunkI32 d0 nil)
-            (match col1
-              ((c/ChunkI32 d1 nil)
-               (let* ((t0 (i32-vec-sum d0)) (t1 (i32-vec-sum d1)))
-                 (if (and (fixnump t0) (fixnump t1)
-                          (fx> a0 -144115188075855872) (fx< a0 144115188075855872)
-                          (fx> a1 -144115188075855872) (fx< a1 144115188075855872))
-                   (sum2-sts-lp sts ns si chs (fx+ ci 1) nc (fx- rem 1) c0 c1
-                                (fx+ a0 t0) (fx+ n0 nr) is0 (fx+ a1 t1) (fx+ n1 nr) is1)
-                   (let ((r0 (sum-col-one col0 nr a0 n0 is0)) (r1 (sum-col-one col1 nr a1 n1 is1)))
-                     (sum2-sts-lp sts ns si chs (fx+ ci 1) nc (fx- rem 1) c0 c1
-                                  (vec-ref r0 0) (vec-ref r0 1) (vec-ref r0 2)
-                                  (vec-ref r1 0) (vec-ref r1 1) (vec-ref r1 2))))))
-              (_ (let ((r0 (sum-col-one col0 nr a0 n0 is0)) (r1 (sum-col-one col1 nr a1 n1 is1)))
-                   (sum2-sts-lp sts ns si chs (fx+ ci 1) nc (fx- rem 1) c0 c1
-                                (vec-ref r0 0) (vec-ref r0 1) (vec-ref r0 2)
-                                (vec-ref r1 0) (vec-ref r1 1) (vec-ref r1 2))))))
-           (_ (let ((r0 (sum-col-one col0 nr a0 n0 is0)) (r1 (sum-col-one col1 nr a1 n1 is1)))
-                (sum2-sts-lp sts ns si chs (fx+ ci 1) nc (fx- rem 1) c0 c1
-                             (vec-ref r0 0) (vec-ref r0 1) (vec-ref r0 2)
-                             (vec-ref r1 0) (vec-ref r1 1) (vec-ref r1 2)))))))))
+              (col0 (pvec-ref cols c0)) (col1 (pvec-ref cols c1))
+              (fast (match col0
+                      ((c/ChunkI32 d0 nil)
+                       (match col1
+                         ((c/ChunkI32 d1 nil)
+                          (let ((t0 (i32-vec-sum d0)) (t1 (i32-vec-sum d1)))
+                            (if (and (fixnump t0) (fixnump t1) (fx> a0 -144115188075855872) (fx< a0 144115188075855872)
+                                     (fx> a1 -144115188075855872) (fx< a1 144115188075855872))
+                              (cons t0 t1) nil))) (_ nil))) (_ nil))))
+         (if (not (null fast))
+           (sum2-sts-lp sts ns si chs (fx+ ci 1) nc (fx- rem 1) c0 c1 (fx+ a0 (car fast)) (fx+ n0 nr) is0 (fx+ a1 (cdr fast)) (fx+ n1 nr) is1)
+           (let ((r0 (sum-col-one col0 nr a0 n0 is0)) (r1 (sum-col-one col1 nr a1 n1 is1)))
+             (sum2-sts-lp sts ns si chs (fx+ ci 1) nc (fx- rem 1) c0 c1
+                          (vec-ref r0 0) (vec-ref r0 1) (vec-ref r0 2) (vec-ref r1 0) (vec-ref r1 1) (vec-ref r1 2))))))))
 
   ;; Entry point for 2-column fused SIMD integer SUM/AVG slice.
   (def- sum2-sts-slice ((sts (pvec c/DwStripe)) (offs i64-vec) (lo i64) (hi i64) (c0 i64) (c1 i64)) -> (pair s/IntSum117 s/IntSum117)
@@ -1374,8 +1425,8 @@
         (match op
           (p/AggCountStar (emit-int-glob-row aggs (fx+ i 1) na tot-rows c0 is0 is1 (pvec-push acc (s/DwValI64 tot-rows))))
           (p/AggCount (emit-int-glob-row aggs (fx+ i 1) na tot-rows c0 is0 is1 (pvec-push acc (s/DwValI64 tot-rows))))
-          (_ (try-ok ((v (fin-isum-spec op (if (fx= ci c0) is0 is1))))
-               (emit-int-glob-row aggs (fx+ i 1) na tot-rows c0 is0 is1 (pvec-push acc v))))))))
+          (_ (match (fin-isum-spec op (if (fx= ci c0) is0 is1)) ((res/Err _e) (res/Err _e)) ((res/Ok v)
+               (emit-int-glob-row aggs (fx+ i 1) na tot-rows c0 is0 is1 (pvec-push acc v)))))))))
 
   ;; Zero-worklist fast paths for unfiltered global aggregates (shared-dict distinct, dense int distinct, and 1..2-col SIMD SUM/AVG/COUNT).
   (def dw-par-try-glob-unfilt-fast ((nw i64) (sc s/DwSchema) (tbl c/DwTable) (sts (pvec c/DwStripe))
@@ -1383,9 +1434,7 @@
     (let ((dd (dw-par-try-dict-dist-fast sc sts aggs)) (ns (pvec-len sts)) (na (pvec-len aggs)))
       (cond
         ((not (null dd)) (res/Ok dd))
-        ((and (fx= na 1) (fx> ns 0)
-              (match (p/dwaggspec-op (pvec-ref aggs 0)) (p/AggCountDistinct t) (_ nil))
-              (null (p/dwaggspec-expr (pvec-ref aggs 0))))
+        ((and (fx= na 1) (fx> ns 0) (match (p/dwaggspec-op (pvec-ref aggs 0)) (p/AggCountDistinct t) (_ nil)) (null (p/dwaggspec-expr (pvec-ref aggs 0))))
          (let* ((ci (p/dwaggspec-col (pvec-ref aggs 0)))
                 (ty (if (and (fx>= ci 0) (fx< ci (s/dw-schema-col-count sc))) (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci)) (s/DwF64)))
                 (int-ok (match ty (s/DwI64 t) (s/DwI32 t) (s/DwDate32 t) (s/DwTsUs t) (_ nil)))
@@ -1393,19 +1442,14 @@
            (if (null zm) (res/Ok nil)
              (match zm
                ((c/IntZone mn mx nn nl _)
-                (if (not (and (fx= nl 0) (fx> nn 0) (fx>= mx mn) (c/dw-zone-span-below-p mn mx 262144)))
-                  (res/Ok nil)
-                  (let* ((span (fx+ (fx- mx mn) 1)) (offs (stripe-offs sts)) (ntot (fx+ (i64-vec-ref offs ns) 0))
-                         (w (au/dw-clamp-workers nw ntot)))
+                (if (not (and (fx= nl 0) (fx> nn 0) (fx>= mx mn) (c/dw-zone-span-below-p mn mx 262144))) (res/Ok nil)
+                  (let* ((span (fx+ (fx- mx mn) 1)) (offs (stripe-offs sts)) (ntot (fx+ (i64-vec-ref offs ns) 0)) (w (au/dw-clamp-workers nw ntot)))
                     (if (fx<= ntot 0) (res/Ok (list (pvec-push (pvec-empty) (s/DwValI64 0))))
-                      (let* ((bs (if (fx<= w 1)
-                                   (list (u8dist-sts-slice sts offs 0 ntot ci mn span))
-                                   (pmap (lambda ((rg (pair i64 i64)))
-                                           (u8dist-sts-slice sts offs (car rg) (cdr rg) ci mn span))
+                      (let* ((bs (if (fx<= w 1) (list (u8dist-sts-slice sts offs 0 ntot ci mn span))
+                                   (pmap (lambda ((rg (pair i64 i64))) (u8dist-sts-slice sts offs (car rg) (cdr rg) ci mn span))
                                          (au/dw-make-ranges 0 w ntot nil))))
-                             (dc (if (null (cdr bs))
-                                   (u8-vec-sum (car bs))
-                                   (merge-u8-max (cdr bs) span (u8-vec-copy (u8-vec-make span 0) 0 (car bs) 0 span) (u8-vec-make span 0)))))
+                             (dc (if (null (cdr bs)) (u8-vec-sum (car bs))
+                                   (merge-u8-max (cdr (cdr bs)) span (u8-vec-byte-op 5 (u8-vec-make span 0) 0 (car bs) 0 (car (cdr bs)) 0 span) (u8-vec-make span 0)))))
                         (res/Ok (list (pvec-push (pvec-empty) (s/DwValI64 dc)))))))))
                (_ (res/Ok nil))))))
         (t
@@ -1414,126 +1458,87 @@
              (let* ((c0 (car cs)) (c1 (cdr cs)) (tot-rows (c/dwtable-total-rows tbl)))
                (cond
                  ((or (fx< c0 0) (fx= tot-rows 0))
-                  (try-ok ((rs (emit-int-glob-row aggs 0 na tot-rows c0 (s/dw-isum-zero) (s/dw-isum-zero) (pvec-empty))))
-                    (res/Ok rs)))
+                  (match (emit-int-glob-row aggs 0 na tot-rows c0 (s/dw-isum-zero) (s/dw-isum-zero) (pvec-empty)) ((res/Err _e) (res/Err _e)) ((res/Ok rs) (res/Ok rs))))
                  ((fx< c1 0)
-                  (let* ((offs (stripe-offs sts)) (ntot (fx+ (i64-vec-ref offs ns) 0))
-                         (w (au/dw-clamp-workers nw ntot))
-                         (is0 (if (fx<= w 1)
-                                (sum1-sts-slice sts offs 0 ntot c0)
-                                (merge-isums
-                                  (pmap (lambda ((rg (pair i64 i64))) (sum1-sts-slice sts offs (car rg) (cdr rg) c0))
-                                        (au/dw-make-ranges 0 w ntot nil))
-                                  (s/dw-isum-zero)))))
-                    (try-ok ((rs (emit-int-glob-row aggs 0 na tot-rows c0 is0 (s/dw-isum-zero) (pvec-empty)))) (res/Ok rs))))
+                  (let* ((offs (stripe-offs sts)) (ntot (fx+ (i64-vec-ref offs ns) 0)) (w (au/dw-clamp-workers nw ntot))
+                         (is0 (if (fx<= w 1) (sum1-sts-slice sts offs 0 ntot c0)
+                                (merge-isums (pmap (lambda ((rg (pair i64 i64))) (sum1-sts-slice sts offs (car rg) (cdr rg) c0))
+                                                   (au/dw-make-ranges 0 w ntot nil)) (s/dw-isum-zero)))))
+                    (match (emit-int-glob-row aggs 0 na tot-rows c0 is0 (s/dw-isum-zero) (pvec-empty)) ((res/Err _e) (res/Err _e)) ((res/Ok rs) (res/Ok rs)))))
                  (t
-                  (let* ((offs (stripe-offs sts)) (ntot (fx+ (i64-vec-ref offs ns) 0))
-                         (w (au/dw-clamp-workers nw ntot))
-                         (pr (if (fx<= w 1)
-                               (sum2-sts-slice sts offs 0 ntot c0 c1)
-                               (merge-isum-pairs
-                                 (pmap (lambda ((rg (pair i64 i64))) (sum2-sts-slice sts offs (car rg) (cdr rg) c0 c1))
-                                       (au/dw-make-ranges 0 w ntot nil))
-                                 (s/dw-isum-zero) (s/dw-isum-zero)))))
-                    (try-ok ((rs (emit-int-glob-row aggs 0 na tot-rows c0 (car pr) (cdr pr) (pvec-empty)))) (res/Ok rs))))))))))))
+                  (let* ((offs (stripe-offs sts)) (ntot (fx+ (i64-vec-ref offs ns) 0)) (w (au/dw-clamp-workers nw ntot))
+                         (pr (if (fx<= w 1) (sum2-sts-slice sts offs 0 ntot c0 c1)
+                               (merge-isum-pairs (pmap (lambda ((rg (pair i64 i64))) (sum2-sts-slice sts offs (car rg) (cdr rg) c0 c1))
+                                                       (au/dw-make-ranges 0 w ntot nil)) (s/dw-isum-zero) (s/dw-isum-zero)))))
+                    (match (emit-int-glob-row aggs 0 na tot-rows c0 (car pr) (cdr pr) (pvec-empty)) ((res/Err _e) (res/Err _e)) ((res/Ok rs) (res/Ok rs)))))))))))))
 
-  ;; Filtered global scalar aggregation on a base table: runs Q6, m1m, and generic global aggs over fixed data blocks (<= 64)
-  ;; at BOTH w<=1 and w>1 for exact T=1 == T=W parity and O(1)/O(w) RAM!
+  ;; Filtered global scalar aggregation on a base table: runs Q6, m1m, and generic global aggs over fixed data blocks (<= 64).
   (def dw-par-glob-filt-agg ((nw i64) (_cfg s/DwExecConfig) (_tables (map str c/DwTable)) (_inp p/DwPlan)
                              (tbl c/DwTable) (sc s/DwSchema) (sts (pvec c/DwStripe)) (pred p/DwPred)
                              (_gcs (pvec i64)) (aggs (pvec p/DwAggSpec))) -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
-    (let* ((cnt-star (and (fx= (pvec-len aggs) 1)
-                          (match (p/dwaggspec-op (pvec-ref aggs 0)) (p/AggCountStar t) (_ nil))))
-           (dfcol (if cnt-star (fj/dw-fj-match-dict-pred-col sc sts pred) -1))
-           (ip (if (and cnt-star (fx< dfcol 0)) (match-int-pred sc sts pred) nil)))
+    (let* ((cnt-star (and (fx= (pvec-len aggs) 1) (match (p/dwaggspec-op (pvec-ref aggs 0)) (p/AggCountStar t) (_ nil))))
+           (dfcol0 (if cnt-star (ast-dict-pred-col sc pred) -1))
+           (ip (if (and cnt-star (fx< dfcol0 0)) (match-int-pred sc sts pred) nil)))
       (cond
-        ((fx>= dfcol 0)
+        ((fx>= dfcol0 0)
          (let* ((fp (filter-stripes-lp sc sts pred 0 (pvec-len sts) (pvec-empty) (pvec-empty)))
                 (ksts (car fp)) (spreds (cdr fp)) (nk (pvec-len ksts))
-                (offs (stripe-offs ksts)) (ntot (fx+ (i64-vec-ref offs nk) 0))
-                (w (au/dw-clamp-workers nw ntot)))
-           (if (fx<= ntot 0)
-             (res/Ok (list (pvec-push (pvec-empty) (s/DwValI64 0))))
+                (offs (stripe-offs ksts)) (ntot (fx+ (i64-vec-ref offs nk) 0)) (w (au/dw-clamp-workers nw ntot)))
+           (if (fx<= ntot 0) (res/Ok (list (pvec-push (pvec-empty) (s/DwValI64 0))))
              (let* ((chs0 (c/dwstripe-chunks (pvec-ref ksts 0)))
                     (d0 (if (fx> (pvec-len chs0) 0)
-                          (match (pvec-ref (c/dwchunk-cols (pvec-ref chs0 0)) dfcol)
-                            ((c/ChunkStrDict _ d nil) (if (all-stripes-same-dict? ksts dfcol d 0 nk) d nil))
-                            (_ nil))
-                          nil))
-                    (lut0 (if (null d0) (u8-vec-make 0 0) (build-dict-lut d0 pred (u8-vec-make (pvec-len d0) 0) 0 (pvec-len d0))))
-                    (cnt (if (fx<= w 1)
-                           (dict-like-cnt-sts-slice ksts spreds offs 0 ntot dfcol pred d0 lut0)
-                           (au/dw-sum-i64-list
-                             (pmap (lambda ((rg (pair i64 i64)))
-                                     (dict-like-cnt-sts-slice ksts spreds offs (car rg) (cdr rg) dfcol pred d0 lut0))
-                                   (au/dw-make-ranges 0 w ntot nil))
-                             0))))
-               (res/Ok (list (pvec-push (pvec-empty) (s/DwValI64 cnt))))))))
+                          (match (pvec-ref (c/dwchunk-cols (pvec-ref chs0 0)) dfcol0)
+                            ((c/ChunkStrDict _ d nil) (if (all-stripes-same-dict? ksts dfcol0 d 0 nk) d nil)) (_ nil)) nil))
+                    (df-ok (or (not (null d0)) (and (sf/dw-fast-col-is-strdict-p ksts dfcol0 0 nk) (sf/dw-fast-col-nonnull-p ksts dfcol0 0 nk)))))
+               (if (not df-ok) (glob-filt-agg-gen nw tbl sc sts pred aggs)
+                 (let* ((lut0 (if (null d0) (u8-vec-make 0 0) (build-dict-lut d0 pred (u8-vec-make (pvec-len d0) 0) 0 (pvec-len d0))))
+                        (cnt (if (fx<= w 1) (dict-like-cnt-sts-slice ksts spreds offs 0 ntot dfcol0 pred d0 lut0)
+                               (au/dw-sum-i64-list (pmap (lambda ((rg (pair i64 i64))) (dict-like-cnt-sts-slice ksts spreds offs (car rg) (cdr rg) dfcol0 pred d0 lut0))
+                                                         (au/dw-make-ranges 0 w ntot nil)) 0))))
+                   (res/Ok (list (pvec-push (pvec-empty) (s/DwValI64 cnt))))))))))
         ((not (null ip))
          (let* ((fp (filter-stripes-lp sc sts pred 0 (pvec-len sts) (pvec-empty) (pvec-empty)))
                 (ksts (car fp)) (spreds (cdr fp)) (nk (pvec-len ksts))
-                (offs (stripe-offs ksts)) (ntot (fx+ (i64-vec-ref offs nk) 0))
-                (w (au/dw-clamp-workers nw ntot))
-                (ip-cnt (cond
-                          ((fx<= ntot 0) 0)
-                          ((fx<= w 1) (int-pred-cnt-sts-slice ksts spreds offs 0 ntot ip))
-                          (t (sum-cnt-opt
-                               (pmap (lambda ((rg (pair i64 i64)))
-                                       (int-pred-cnt-sts-slice ksts spreds offs (car rg) (cdr rg) ip))
-                                     (au/dw-make-ranges 0 w ntot nil))
-                               0)))))
-           (if (fx>= ip-cnt 0)
-             (res/Ok (list (pvec-push (pvec-empty) (s/DwValI64 ip-cnt))))
-             (glob-filt-agg-gen nw tbl sc sts pred aggs))))
+                (offs (stripe-offs ksts)) (ntot (fx+ (i64-vec-ref offs nk) 0)) (w (au/dw-clamp-workers nw ntot))
+                (ip-cnt (cond ((fx<= ntot 0) 0) ((fx<= w 1) (int-pred-cnt-sts-slice ksts spreds offs 0 ntot ip))
+                              (t (sum-cnt-opt (pmap (lambda ((rg (pair i64 i64))) (int-pred-cnt-sts-slice ksts spreds offs (car rg) (cdr rg) ip))
+                                                    (au/dw-make-ranges 0 w ntot nil)) 0)))))
+           (if (fx>= ip-cnt 0) (res/Ok (list (pvec-push (pvec-empty) (s/DwValI64 ip-cnt)))) (glob-filt-agg-gen nw tbl sc sts pred aggs))))
         (t (glob-filt-agg-gen nw tbl sc sts pred aggs)))))
 
   ;; Generic filtered global scalar aggregation (Q6, m1m, and general global aggs over fixed data blocks).
   (def- glob-filt-agg-gen ((nw i64) (tbl c/DwTable) (sc s/DwSchema) (sts (pvec c/DwStripe))
                            (pred p/DwPred) (aggs (pvec p/DwAggSpec))) -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
     (let* ((work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0))
-           (ex0 (if (and (fx= (pvec-len aggs) 1) (match (p/dwaggspec-op (pvec-ref aggs 0)) (p/AggSum t) (_ nil)))
-                  (p/dwaggspec-expr (pvec-ref aggs 0)) nil))
+           (ex0 (if (and (fx= (pvec-len aggs) 1) (match (p/dwaggspec-op (pvec-ref aggs 0)) (p/AggSum t) (_ nil))) (p/dwaggspec-expr (pvec-ref aggs 0)) nil))
            (fk0 (if (null ex0) nil (av/dw-match-f64-expr ex0)))
            (q6p (match fk0
                   ((av/F64Mul2 ac bc)
                    (if (and (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ac)) (s/DwF64 t) (_ nil))
                             (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) bc)) (s/DwF64 t) (_ nil)))
-                     (sf/dw-fast-match-q6-mul2 sc sts pred ac bc) nil))
-                  (_ nil)))
+                     (sf/dw-fast-match-q6-mul2 sc sts pred ac bc) nil)) (_ nil)))
            (rgs (data-blk-ranges nw0 64))
            (q6-res (if (null q6p) nil
-                     (let ((wres (if (fx<= w 1)
-                                   (run-q6-blks-seq work rgs q6p nil)
-                                   (flatten-q6-grps
-                                     (pmap (lambda ((gr (list (pair i64 i64)))) (run-q6-blks-seq work gr q6p nil))
-                                           (group-rgs-w rgs w (length rgs) nil))
-                                     nil))))
-                       (sf/dw-fast-fold-q6-partials wres 0.0 0))))
+                     (sf/dw-fast-fold-q6-partials
+                       (if (fx<= w 1) (run-q6-blks-seq work rgs q6p nil)
+                         (flatten-q6-grps (pmap (lambda ((gr (list (pair i64 i64)))) (run-q6-blks-seq work gr q6p nil))
+                                                (group-rgs-w rgs w (length rgs) nil)) nil)) 0.0 0)))
            (m1m (if (not (null q6-res)) nil
                   (match fk0
                     ((av/F64MulOneMinus ac bc)
                      (if (and (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ac)) (s/DwF64 t) (_ nil))
                               (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) bc)) (s/DwF64 t) (_ nil))
-                              (sf/dw-fast-col-nonnull-p sts ac 0 (pvec-len sts))
-                              (sf/dw-fast-col-nonnull-p sts bc 0 (pvec-len sts)))
-                       (cons ac bc) nil))
-                    (_ nil)))))
+                              (sf/dw-fast-col-nonnull-p sts ac 0 (pvec-len sts)) (sf/dw-fast-col-nonnull-p sts bc 0 (pvec-len sts)))
+                       (cons ac bc) nil)) (_ nil)))))
       (cond
         ((not (null q6-res))
-         (res/Ok (list (pvec-push (pvec-empty)
-                                  (if (fx= (cdr q6-res) 0) (s/DwValNull) (s/DwValF64 (s/dw-f64-canon (car q6-res))))))))
+         (res/Ok (list (pvec-push (pvec-empty) (if (fx= (cdr q6-res) 0) (s/DwValNull) (s/DwValF64 (s/dw-f64-canon (car q6-res))))))))
         ((not (null m1m))
-         (let ((wres (if (fx<= w 1)
-                       (run-m1m-blks-seq sc work rgs (car m1m) (cdr m1m) nil)
-                       (flatten-m1m-grps
-                         (pmap (lambda ((gr (list (pair i64 i64)))) (run-m1m-blks-seq sc work gr (car m1m) (cdr m1m) nil))
-                               (group-rgs-w rgs w (length rgs) nil))
-                         nil))))
-           (try-ok ((pr (au/dw-fold-m1m-results wres 0.0 0))) (res/Ok (list (pvec-push (pvec-empty)
-                                       (if (fx= (cdr pr) 0) (s/DwValNull) (s/DwValF64 (s/dw-f64-canon (car pr))))))))))
+         (let ((wres (if (fx<= w 1) (run-m1m-blks-seq sc work rgs (car m1m) (cdr m1m) nil)
+                       (flatten-m1m-grps (pmap (lambda ((gr (list (pair i64 i64)))) (run-m1m-blks-seq sc work gr (car m1m) (cdr m1m) nil))
+                                               (group-rgs-w rgs w (length rgs) nil)) nil))))
+           (match (au/dw-fold-m1m-results wres 0.0 0) ((res/Err _e) (res/Err _e)) ((res/Ok pr)
+             (res/Ok (list (pvec-push (pvec-empty) (if (fx= (cdr pr) 0) (s/DwValNull) (s/DwValF64 (s/dw-f64-canon (car pr)))))))))))
         (t
-         (try-ok ((mg (if (fx<= w 1)
-                  (fold-glob-blks-seq sc tbl work pred aggs rgs nil)
-                  (fold-glob-blk-waves w sc tbl work pred aggs rgs nil)))) (if (null mg)
-              (av/dw-vec-global-finalize sc (av/dw-vec-global-slice sc tbl (pvec-empty) 0 0 aggs))
-              (av/dw-vec-global-finalize sc mg))))))))
+         (match (if (fx<= w 1) (fold-glob-blks-seq sc tbl work pred aggs rgs nil) (fold-glob-blk-waves w sc tbl work pred aggs rgs nil)) ((res/Err _e) (res/Err _e)) ((res/Ok mg)
+           (if (null mg) (av/dw-vec-global-finalize sc (av/dw-vec-global-slice sc tbl (pvec-empty) 0 0 aggs)) (av/dw-vec-global-finalize sc mg)))))))))
