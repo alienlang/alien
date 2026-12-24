@@ -9,8 +9,9 @@
   (extern-c x-puts "hx_puts" ((fd i32) (s c-str)) -> void)
   (extern-c x-buf-alloc "hx_buf_alloc" ((bytes u32)) -> c-ptr)
   (extern-c x-buf-free "hx_buf_free" ((ptr c-ptr) (bytes u32)) -> void)
-  (extern-c x-setup "tk_setup_model" ((fam u32) (vocab u32) (merges u32) (sp-b u32)
-                                      (sec c-ptr) (tlen u32) (exp-v i32)) -> i32)
+  (extern-c x-reset-meta "tk_reset_meta" () -> c-ptr)
+  (extern-c x-validate "tk_validate" ((sec c-ptr) (tlen u32)) -> i32)
+  (extern-c x-bind "tk_bind" () -> i32)
   (extern-c x-err-msg "tk_err_msg" () -> c-ptr)
   (extern-c x-tok "tk_tokenize" ((text c-ptr) (tlen u32) (flags u32) (out c-ptr) (cap i32) (out-n c-ptr)) -> i32)
   (extern-c x-tbytes "tk_token_bytes" ((tid i32) (out-len4 c-ptr) (out-rc4 c-ptr)) -> c-ptr)
@@ -219,7 +220,20 @@
                   (x-puts 2 "[FAIL] tok_harness roundtrip failed\n") -1)
                  (t (run-cases tb buf nlen (fx+ p1 pay) mi (fx+ ci 1) n-cases))))))))))
 
-  ;; Run all n-models models starting at offset off; returns (rc . total-cases) where rc=0/1/2 and final off checked.
+  ;; Populate the pinned META fields and check both rejection and Family 1 index construction in Alien.
+  (def- setup ((fam i64) (vocab i64) (merges i64) (sp-b i64) (sec int) (n i64) (valid bool)) -> i64 !ffi
+    (let ((meta (x-reset-meta)) (arch (cond ((fx= fam 1) 1) ((fx= fam 2) 2) ((fx= fam 3) 4) (t 5))))
+      (ffi-write-i32 meta 0 (if (fx= fam 4) 2 1))
+      (ffi-write-i32 meta 4 arch)
+      (ffi-write-i32 meta 64 vocab)
+      (ffi-write-i32 meta 164 merges)
+      (ffi-write-i32 meta 168 sp-b)
+      (let ((rc (x-validate sec n)))
+        (cond ((not valid) (if (fx= rc 0) 1 0))
+              ((not (fx= rc 0)) 2)
+              (t (let ((indexed (x-bind))) (if (and (fx= fam 1) (fx> merges 0) (fx= indexed 0)) 3 0)))))))
+
+  ;; Run every model from off and check final consumption, returning (rc . total-cases).
   (def- run-models ((tb TkBufs) (buf int) (nlen i64) (off i64) (mi i64) (n-models i64) (tot i64) (stress-done bool))
     -> (pair i64 i64) !ffi
     (cond
@@ -235,7 +249,7 @@
          (if (fx< (fx- nlen p1) tok-len)
            (progn (x-puts 2 "[FAIL] tok_harness truncated model\n") (cons 2 tot))
            (let* ((exp-v (if (fx= n-cases 4294967295) 0 1))
-                  (sr (x-setup fam vocab merges sp-b (ffi-ptr-add buf p1) tok-len exp-v))
+                  (sr (setup fam vocab merges sp-b (ffi-ptr-add buf p1) tok-len (fx= exp-v 1)))
                   (p2 (fx+ p1 tok-len)))
              (cond
                ((fx= sr 1) (x-puts 2 "[FAIL] tok_harness invalid tokenizer unexpectedly passed validation\n") (cons 1 tot))

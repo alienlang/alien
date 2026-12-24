@@ -1,4 +1,4 @@
-/* Minimal freestanding zero-libc AArch64 static-slab and C ABI bridge for Pure-Alien E2E binaries:
+/* Minimal freestanding zero-libc AArch64 mapped-slab and C ABI bridge for Pure-Alien E2E binaries:
  *   - `-DAMPK_A64_BRIDGE_RUNTIME`: rt_runtime_a64.aln (text Llama / Q8_0 KV / K-quant / GQA5)
  *   - `-DAMPK_A64_BRIDGE_SPEECH`:  rt_speech_a64.aln  (Whisper en+multi / Silero VAD v5)
  *   - (no domain define needed):   rt_vision_a64.aln  (SigLIP / CLIP; calls ampk_image_embed directly)
@@ -10,6 +10,7 @@
 #include "ampk_kernels.h"
 #include "ampk_math.h"
 #include "ampk_rt_internal.h"
+#include "ampk_meta_tail.h"
 #include "harness_io.h"
 
 _Static_assert(AMPK_OK == 0, "AMPK_OK must remain 0 for rt_*_a64.aln");
@@ -30,7 +31,12 @@ _Static_assert(sizeof(ampk_sampling) == 48u && offsetof(ampk_sampling, temperatu
 #define MLM_A64_SLAB_BYTES (4u * 1024u * 1024u)
 #endif
 
-static uint8_t g_a64_slab[MLM_A64_SLAB_BYTES + 65536u];
+#define MLM_A64_MAP_BYTES ((size_t)MLM_A64_SLAB_BYTES + 65536u)
+
+/* The one live model mapping. Each open replaces it with fresh anonymous storage, which has no declared type
+ * (C11 6.5p6), unlike a static uint8_t array; the validators may therefore store ampk_model, trie nodes and the
+ * uint32_t vocabulary index in it. A pointer from an earlier open is invalid once the next open allocates. */
+static void *g_a64_map;
 
 typedef struct {
     int32_t v;
@@ -105,7 +111,11 @@ void *a64_open_pkg(const char *path, const void *tier) {
         return NULL;
     }
     if (lay.slab_size > MLM_A64_SLAB_BYTES) return NULL;
-    uintptr_t p = (uintptr_t)g_a64_slab;
+    void *map = hx_alloc_untyped(MLM_A64_MAP_BYTES);
+    if (!map) return NULL;
+    hx_guarded_free(g_a64_map, MLM_A64_MAP_BYTES, 0);
+    g_a64_map = map;
+    uintptr_t p = (uintptr_t)map;
     uint8_t *slab = (uint8_t *)((p + 65535u) & ~(uintptr_t)65535u);
     AMPK_MEMSET(slab, 0, (size_t)lay.slab_size);
     ampk_model *m = (ampk_model *)(void *)slab;
@@ -137,26 +147,17 @@ void *a64_open_pkg(const char *path, const void *tier) {
     m->memplan_sec = r1 + lay.memplan_off;
     m->weights_base = slab + lay.r5_off;
     m->weights_size = sw->size;
-    if (ampk_validate_tensors(m->tensors_sec, st->size, &m->pi, &diag) != AMPK_OK) return NULL;
-    if (ampk_validate_plan_full(m->plan_sec, sp->size, m->memplan_sec, smp->size, m->tensors_sec, st->size,
-                                &m->pi, r1 + lay.plan_work_off, (size_t)lay.plan_work_size, &diag) != AMPK_OK) {
-        return NULL;
-    }
     if (pi.idx[AMPK_SEC_TOKENIZER] >= 0) {
         const ampk_section *stk = &pi.sec[pi.idx[AMPK_SEC_TOKENIZER]];
         AMPK_MEMCPY(r1 + lay.tok_off, pkg + stk->offset, (size_t)stk->size);
-        if (ampk_validate_tokenizer(&m->pi, r1 + lay.tok_off, stk->size, r1 + lay.rank_bmp_off, lay.rank_bmp_size,
-                                    r1 + lay.trie_off, lay.trie_size, &m->tok, &err) != AMPK_OK) {
-            return NULL;
-        }
-        m->has_tok = 1u;
     }
-    if (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) == AMPK_KIND_WHISPER) {
-        uint64_t tlen = (sm->size > AMPK_META_PREFIX_BYTES) ? (sm->size - AMPK_META_PREFIX_BYTES) : 0u;
-        if (ampk_whisper_parse_meta(m, m->meta_sec + AMPK_META_PREFIX_BYTES, tlen, &err) != AMPK_OK) {
-            return NULL;
-        }
-    }
+    /* Use the same META, tensor, plan, tokenizer and Whisper validators as the hosted loader. */
+    uint64_t meta_end = sm->offset + sm->size;
+    if (meta_end > AMPK_PREFIX_BYTES &&
+        ampk_validate_meta_tail(m->meta_sec + AMPK_META_PREFIX_BYTES, meta_end - AMPK_PREFIX_BYTES,
+                                ampk_meta32(&m->pi, AMPK_M_VOCAB), ampk_meta32(&m->pi, AMPK_M_MODEL_KIND),
+                                &err) != AMPK_OK) return NULL;
+    if (ampk_validate_loaded_sections(m, r1, meta_end, &err) != AMPK_OK) return NULL;
     if (ampk_init_roles(m, &err) != AMPK_OK) return NULL;
     return m;
 }

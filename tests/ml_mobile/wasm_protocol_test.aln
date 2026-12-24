@@ -1,137 +1,334 @@
-;;; tests/ml_mobile/wasm_protocol_test.aln -- Pure-Alien Wave 3 WebAssembly open-protocol,
-;;; feature-detection, zero-growth E2E parity, and WASI RGB8 assertions (Sections 7.5, 7.6, 7.9, 10.2).
-;;; Invokes the thin V8/JSC host shim (passed by caller from suite-inputs) and verifies every invariant in Pure Alien.
-
+;;; Stateful AmpkWasm open protocol, inference and WASI RGB8 tests. Only JS API calls cross the pipe.
 (module wasm_protocol_test
-  (import sh :as sh)
   (import sjson :as j)
   (import str :as s)
   (export run-wasm-protocol)
 
-  ;; True when JSON map m has key with strict JSON boolean true.
-  (def- jtrue ((m (map str any)) (k str)) -> bool
-    (and (has m k) (eq (get m k) '__sjson_true)))
-
-  ;; True when JSON vector xs equals expected integer list ns element-by-element.
-  (def- jints-eq ((xs (vec any)) (ns (list i64)) (i i64)) -> bool
-    (cond
-      ((null ns) (fx= i (len xs)))
-      ((fx>= i (len xs)) nil)
-      ((fx= (int (at xs i)) (car ns)) (jints-eq xs (cdr ns) (fx+ i 1)))
-      (t nil)))
-
-  ;; Raise a descriptive failure message when cond is false.
+  ;; Fail with the operation that broke the protocol, not just a vector index.
   (def- chk ((ok bool) (msg str)) -> bool
     (if ok t (error (cat "[FAIL] wasm_protocol: " msg))))
 
-  ;; Verify all 12 loader input/pointer bounds checks on mock AmpkInstance.
-  (def- check-ptr-guards ((pg (vec any))) -> bool
-    (chk (jints-eq pg (list 2 1 1 1 1 2 1 1 1 1 1 1) 0)
-         "loader input and pointer guards code vector mismatch"))
+  ;; Require the exact loader exception code (zero for success), distinct from raw Wasm return codes.
+  (def- invoke ((h i64) (args (vec any)) (code i64)) -> any !exec
+    (let* ((req (j/encode args))
+           (_ (proc-write h (cat req "\n")))
+           (line (proc-read-line h))
+           (dec (j/decode (or line "")))
+           (res (cdr dec)))
+      (chk (and (eq (car dec) 'ok) (vecp res) (fx= (len res) 2) (equal (at res 0) code))
+           (cat req " expected loader code " (str code) ", got " (str line)))
+      (at res 1)))
 
-  ;; Verify feature detection, defaultCeilingBytes, parseInitialMemoryBytes negatives, and tight ceiling enforcement.
-  (def- check-feature-defaults ((f (map str any))) -> str
-    (let* ((tier (j/jget-str f "tier" ""))
-           (gib 1073741824)
-           (init-ext (int (get f "initExt")))
-           (def-ceils (get f "defCeils"))
-           (neg-codes (get f "negCodes")))
-      (chk (or (equal tier "relaxed") (equal tier "simd128")) (cat "detectWasmTier failed: " tier))
-      (chk (jints-eq def-ceils (list (fx* 2 gib) (fx* 4 gib) gib gib) 0) "defaultCeilingBytes mismatch")
-      (chk (fx>= init-ext 8388608) (cat "initial extent < 8 MiB: " (str init-ext)))
-      (chk (jints-eq neg-codes (list 1 3 1 1 1 2 4 4 4 3 3 1 1) 0) "feature/default/ceiling negative codes mismatch")
+  ;; Return a successful JS call's raw value, including typed array snapshots.
+  (def- call ((h i64) (args (vec any))) -> any !exec (invoke h args 0))
+
+  ;; Require an exact value without coercing null, booleans or missing numbers to zero.
+  (def- expect ((h i64) (args (vec any)) (want any)) -> bool !exec
+    (let ((got (call h args)))
+      (chk (equal got want) (cat (str args) " returned " (str got) ", expected " (str want)))))
+
+  ;; Exercise both hostile mock pointers and all JS number range checks.
+  (def- pointer-guards ((h i64)) -> bool !exec
+    (call h (vec "mock" -2147483648 4 131070 8))
+    (invoke h (vec "logits") 2)
+    (invoke h (vec "tokenBytes" "NaN") 1)
+    (invoke h (vec "tokenBytes" 4294967296) 1)
+    (invoke h (vec "tokenBytes" -1) 1)
+    (invoke h (vec "tokenBytes" 1.5) 1)
+    (invoke h (vec "tokenBytes" 0) 2)
+    (invoke h (vec "prefill" (vec "NaN")) 1)
+    (invoke h (vec "append" 1.5) 1)
+    (invoke h (vec "budget" 0 1152 "NaN") 1)
+    (invoke h (vec "budget" 0 1152 -1) 1)
+    (invoke h (vec "sample" (map "seed" -1)) 1)
+    (invoke h (vec "reset" -1) 1)
+    t)
+
+  ;; Probe the actual engine and reject missing, imported, multiple and memory64 declarations.
+  (def- features ((h i64)) -> str !exec
+    (let* ((tier (call h (vec "tier")))
+           (init (call h (vec "extent"))))
+      (chk (or (equal tier "relaxed") (equal tier "simd128")) (cat "detectWasmTier: " tier))
+      (chk (fx>= init 8388608) "initial extent < 8 MiB")
+      (expect h (vec "ceiling" (map "deviceMemory" 4)) 2147483648)
+      (expect h (vec "ceiling" (map "deviceMemory" 16)) 4294967296)
+      (expect h (vec "ceiling" (map)) 1073741824)
+      (expect h (vec "ceiling" (j/json-null)) 1073741824)
+      (call h (vec "instantiate" "simd" (map "memoryCeiling" init "forceModule" "simd128")))
+      (invoke h (vec "instantiate" "both" (map "memoryCeiling" 0.5)) 1)
+      (invoke h (vec "instantiate" "simd" (map "memoryCeiling" (fx- init 65536))) 3)
+      (invoke h (vec "instantiate" "simd" (map "memoryCeiling" 0)) 1)
+      (invoke h (vec "instantiate" "simd" (map "memoryCeiling" -1)) 1)
+      (invoke h (vec "instantiate" "simd" (map "memoryCeiling" "Infinity")) 1)
+      (invoke h (vec "extent" (vec 0 97 115 109 1 0 0 0)) 2)
+      (invoke h (vec "extent" (vec 0 97 115 109 1 0 0 0 2 7 1 1 97 1 98 2 0 1)) 4)
+      (invoke h (vec "extent" (vec 0 97 115 109 1 0 0 0 5 5 2 0 1 0 1)) 4)
+      (invoke h (vec "extent" (vec 0 97 115 109 1 0 0 0 5 3 1 4 1)) 4)
+      (invoke h (vec "open" 0) 3)
+      (invoke h (vec "open" 0 (map "memoryCeiling" (fx+ init 1048576))) 3)
+      (invoke h (vec "open" 0 (map "forceTier" (s/repeat "a" 129))) 1)
+      (invoke h (vec "reader" 0 (map)) 1)
       tier))
 
-  ;; Verify protocol negatives, generation state machine, zero-growth inference, and retained-memory reuse for one tier.
-  (def- check-proto ((r (map str any)) (lbl str) (want-hash str)) -> (pair str (list i64))
-    (let* ((h1 (j/jget-str r "hash1" ""))
-           (h2 (j/jget-str r "hash2" ""))
-           (d1 (get r "dec"))
-           (d2 (get r "dec2"))
-           (t0 (int (at d1 0)))
-           (t1 (int (at d1 1))))
-      (chk (fx= (int (get r "rcZeroCeil")) 1) (cat lbl " zero ceiling -> ARG"))
-      (chk (jints-eq (get r "badSzRcs") (list 2 2) 0)
-           (cat lbl " <1152 & 4GiB file_size rejected before prefix copy -> FORMAT"))
-      (chk (fx= (int (get r "metalNull")) 0) (cat lbl " ampk_metal_active_profile(NULL) == NONE"))
-      (chk (jints-eq (get r "polRcs") (list 1 1 1 1 1 1) 0) (cat lbl " metal_profile_policy negatives"))
-      (chk (fx> (int (get r "pol1Tot")) 0) (cat lbl " policy=STRICT_ONLY budget > 0"))
-      (chk (jints-eq (get r "unsupRcs") (list 4 4 4) 0) (cat lbl " weights=MAP / backend=Metal / bad force_tier -> 4"))
-      (chk (and (fx> (int (get r "cnt")) 0) (fx>= (int (get r "scnt")) 3)) (cat lbl " valid read plan"))
-      (chk (jtrue r "hasWS") (cat lbl " have WEIGHTS and STRUCT requests"))
-      (chk (jints-eq (get r "stateRcs") (list 0 1 1 1 1 1 1 1 2 1) 0) (cat lbl " open state machine negatives"))
-      (chk (and (fx= (int (get r "b2")) 0) (jtrue r "genDiff") (fx= (int (get r "wAfterAbort")) 1)) (cat lbl " abort + gen"))
-      (chk (and (fx= (int (get r "b2b")) 0) (fx= (int (get r "staleIn2b")) 1) (jtrue r "structAllOk")
-                (fx= (int (get r "finMissBulk")) 2)) (cat lbl " gen2b stale + missing bulk"))
-      (chk (jints-eq (get r "gapRcs") (list 0 2 1) 0) (cat lbl " non-zero gap rejection"))
-      (chk (and (fx= (int (get r "badStructCode")) 2) (jtrue r "memEqBad")) (cat lbl " bad struct no bulk growth"))
-      (chk (and (fx= (int (get r "truncCode")) 2) (fx= (int (get r "extCode")) 2)) (cat lbl " trunc/ext finalSize -> 2"))
-      (chk (and (jtrue r "budEqInit") (jtrue r "budEqTot")) (cat lbl " budget owned==total==init+slab"))
-      (chk (fx>= (int (get r "vBudSlab")) 12582912) (cat lbl " vision default max_input=2048 >= 12 MiB"))
-      (chk (and (fx= (int (get r "metalOpen")) 0) (fx= (int (get r "openAgainCode")) 1)) (cat lbl " open active & dup"))
-      (chk (fx> (int (get r "idLen")) 0) (cat lbl " tokenize produced tokens"))
-      (chk (equal h1 want-hash) (cat lbl " prefill logit hash " h1 " != " want-hash))
-      (chk (equal h2 want-hash) (cat lbl " reset(0) logit hash mismatch"))
-      (chk (fx>= (int (get r "tbLen")) 0) (cat lbl " tokenBytes len"))
-      (chk (and (fx= (int (at d2 0)) t0) (fx= (int (at d2 1)) t1)) (cat lbl " reset decode parity"))
-      (chk (jtrue r "memEqInf") (cat lbl " zero memory.grow during inference"))
-      (chk (jints-eq (get r "speechCodes") (list 4 4 4) 0) (cat lbl " speech exports on text-only -> 4"))
-      (chk (and (jtrue r "retEq") (fx= (int (get r "reopenLowCode")) 3) (jtrue r "memEqReopen"))
-           (cat lbl " retained high-water reuse & lower-ceiling refusal"))
-      (cons h1 (list t0 t1))))
+  ;; Instance control block and staging addresses, plus the text fixture's byte length.
+  (struct Session (h i64) (ctl i64) (stage i64) (size i64))
 
-  ;; Verify one negative WASI RGB8 image load entry [rc, untouched].
-  (def- check-neg-img ((entry (vec any)) (want-rc i64) (lbl str)) -> bool
-    (chk (and (fx= (int (at entry 0)) want-rc) (eq (at entry 1) '__sjson_true))
-         (cat "WASI RGB8 " lbl " rc/canary failed")))
+  ;; Use the same explicit 256 MiB ceiling for browser and WASI opens.
+  (def- options () -> (map str any) (map "memoryCeiling" 268435456))
 
-  ;; Verify WASI preview1 open_fd (short reads + filestat change) and Section 7.6 RGB8 ingress guards.
-  (def- check-wasi ((w (map str any)) (want-hash str)) -> str
-    (let ((wh (j/jget-str w "whash" ""))
-          (ni (get w "negImgs")))
-      (chk (fx= (int (get w "rcStatChg")) 2) "WASI changing final filestat -> FORMAT")
-      (chk (fx= (int (get w "rcOpenLlama")) 0) "ampk_wasi_open_fd(llama, short-reads) ok")
-      (chk (equal wh want-hash) (cat "WASI open_fd logit hash " wh " != " want-hash))
-      (chk (jtrue w "memEq") "WASI zero growth during inference")
-      (chk (fx= (int (get w "rcOpenVis")) 0) "ampk_wasi_open_fd(vision, maxInput=16) ok")
-      (chk (and (fx> (int (get w "ingPtr")) 0) (fx= (int (get w "ingCap")) 768)) "vision ingress cap == 768")
-      (check-neg-img (at ni 0) 2 "bad magic")
-      (check-neg-img (at ni 1) 2 "oversized width")
-      (check-neg-img (at ni 2) 2 "short payload")
-      (check-neg-img (at ni 3) 1 "foreign model ptr")
-      (chk (and (fx= (int (get w "rcMidTrunc")) 2) (jtrue w "midOk")) "truncated after stat zeroed + guards intact")
-      (chk (and (fx= (int (get w "rcGood")) 0) (jints-eq (get w "goodDims") (list 4 3) 0) (jtrue w "goodOk"))
-           "valid 4x3 RGB8 load + byte-exact + guards intact")
-      wh))
+  ;; Bind a fresh instance, preserving the detected engine and selected module as separate checks.
+  (def- start ((h i64) (kind str) (tier str) (n i64)) -> Session !exec
+    (let ((info (call h (vec "instantiate" kind (put (options) "forceModule" tier)))))
+      (chk (equal (at info 2) (if (equal tier "relaxed") "wasm_relaxed" "wasm_simd128")) "wrong module")
+      (make-Session h (at info 0) (at info 1) n)))
 
-  ;; Run the Wave 3 Wasm protocol + E2E + WASI RGB8 suite under JS engine `eng` using thin shim `shim-path`.
-  ;; Returns `(pair ok-or-skipped-tag summary-or-error)` where tag is 0 (pass), 2 (pass+relaxed-skip), or 1 (fail).
-  (def run-wasm-protocol ((eng str) (shim-path str) (loader-path str) (ws str) (wr str) (ww str)
-                          (lp str) (want-hash str) (vp str) (ep str)) -> (pair i64 str) (!io !exec !try)
-    (let* ((r (sh/exec-cmd (list eng shim-path loader-path ws wr ww lp vp ep) ""))
-           (rc (at r 0))
-           (out (s/trim (at r 1)))
-           (err (s/trim (at r 2))))
-      (if (not (fx= rc 0))
-        (cons 1 (cat out "\n" err))
-        (let ((tr (xa-try
-                    (lambda () -> (pair i64 str)
-                      (let* ((dec-r (j/decode out))
-                             (_ok (chk (eq (car dec-r) 'ok) (cat "JSON decode failed: " (str (cdr dec-r)))))
-                             (doc (cdr dec-r))
-                             (_pg (check-ptr-guards (get doc "ptrGuards")))
-                             (tier (check-feature-defaults (get doc "feat")))
-                             (rs (check-proto (get doc "simd") "simd128" want-hash))
-                             (has-rel (equal tier "relaxed"))
-                             (rel-msg (if has-rel
-                                        (let ((rr (check-proto (get doc "relaxed") "relaxed" want-hash)))
-                                          (chk (and (equal (car rr) (car rs)) (equal (cdr rr) (cdr rs)))
-                                               "relaxed != simd128 E2E mismatch")
-                                          (cat "hash=" (car rr) " dec=" (str (car (cdr rr))) "," (str (car (cdr (cdr rr))))))
-                                        "skipped (engine lacks relaxed SIMD)"))
-                             (wh (check-wasi (get doc "wasi") want-hash))
-                             (summary (cat "[PASS] wasm_protocol: detected=" tier " simd128(hash=" (car rs)
-                                           " dec=" (str (car (cdr rs))) "," (str (car (cdr (cdr rs))))
-                                           ") relaxed(" rel-msg ") wasi(hash=" wh " + RGB8 ingress guards) 0-grow")))
-                        (cons (if has-rel 0 2) summary))))))
-          (if (at tr 0) (at tr 1) (cons 1 (str (at tr 1)))))))))
+  ;; Pass an explicit i64 file size, including values outside the Wasm32 address range.
+  (def- begin ((rt Session) (ptr i64) (n i64) (rc i64)) -> bool !exec
+    (let ((b (Session-ctl rt)))
+      (expect (Session-h rt) (vec "wasm" "wasm_open_begin" ptr 1152 (map "i64" n) b
+                                  (fx+ b 512) (fx+ b 224) (fx+ b 64)) rc)))
+
+  ;; Reject invalid options both through the public loader and directly through the exports.
+  (def- policies ((rt Session)) -> bool !exec
+    (let* ((h (Session-h rt)) (b (Session-ctl rt)) (p (Session-stage rt)) (n (Session-size rt))
+           (bad (put (options) "metalProfilePolicy" 2)) (end (fx- (call h (vec "memoryBytes")) 32)))
+      (call h (vec "stage" 0 0 1152))
+      (expect h (vec "_writeOpts" (map) 0) b)
+      (begin rt p n 1)
+      (expect h (vec "_writeOpts" (options)) b)
+      (begin rt end 1151 2)
+      (begin rt end 4294967296 2)
+      (expect h (vec "wasm" "metal_active_profile" 0) 0)
+      (expect h (vec "_writeOpts" bad) b)
+      (begin rt p n 1)
+      (begin rt p 0 1)
+      (expect h (vec "wasm" "wasm_budget_prefix" p 1152 (map "i64" n) b (fx+ b 128) (fx+ b 64)) 1)
+      (expect h (vec "wasm" "wasm_budget_prefix" p 0 (map "i64" 0) b (fx+ b 128) (fx+ b 64)) 1)
+      (invoke h (vec "budget" 0 1152 n bad) 1)
+      (invoke h (vec "open" 0 (put bad "metalProfilePolicy" -1)) 1)
+      (let ((bud (call h (vec "budget" 0 1152 n (put bad "metalProfilePolicy" 1)))))
+        (chk (fx> (get bud "totalBytes") 0) "STRICT_ONLY budget"))
+      (expect h (vec "_writeOpts" (options)) b)
+      (call h (vec "store" b 1))
+      (begin rt p n 4)
+      (expect h (vec "_writeOpts" (put (options) "backend" 3)) b)
+      (begin rt p n 4)
+      (expect h (vec "_writeOpts" (put (options) "forceTier" "nonexistent")) b)
+      (begin rt p n 4)
+      (expect h (vec "_writeOpts" (options)) b)))
+
+  ;; Start a valid generation and snapshot its id before issuing any stale requests.
+  (def- generation ((rt Session)) -> i64 !exec
+    (call (Session-h rt) (vec "stage" 0 0 1152))
+    (begin rt (Session-stage rt) (Session-size rt) 0)
+    (call (Session-h rt) (vec "u32" (fx+ (Session-ctl rt) 224))))
+
+  ;; Snapshot one read request, rejecting truncated or out-of-file 64-bit ranges before staging.
+  (struct Request (id i64) (kind i64) (off i64) (n i64))
+
+  ;; Decode the 24-byte little-endian Wasm request ABI in Alien.
+  (def- requests ((rt Session) (p i64) (left i64) (acc (list Request))) -> (list Request) !exec
+    (if (fx= left 0) (reverse acc)
+      (let* ((w (call (Session-h rt) (vec "words" p 6))) (off (at w 2)) (n (at w 4)))
+        (chk (and (fx= (at w 3) 0) (fx= (at w 5) 0) (fx> n 0) (fx<= (fx+ off n) (Session-size rt)))
+             "invalid read request range")
+        (requests rt (fx+ p 24) (fx- left 1) (cons (make-Request (at w 0) (at w 1) off n) acc)))))
+
+  ;; Locate the first request at a given stage without synthesizing results for absent stages.
+  (def- find-stage ((qs (list Request)) (kind i64)) -> Request
+    (cond ((null qs) (error (cat "missing read stage " (str kind))))
+          ((fx= (Request-kind (car qs)) kind) (car qs))
+          (t (find-stage (cdr qs) kind))))
+
+  ;; Check the actual return code for each staged write.
+  (def- send ((rt Session) (g i64) (id i64) (off i64) (n i64) (rc i64)) -> bool !exec
+    (expect (Session-h rt) (vec "wasm" "wasm_open_write" g id off n (fx+ (Session-ctl rt) 64)) rc))
+
+  ;; Complete every structural read in order, leaving all bulk data outstanding.
+  (def- structures ((rt Session) (g i64) (qs (list Request)) (count i64)) -> i64 !exec
+    (if (null qs) count
+      (let ((q (car qs)))
+        (if (fx= (Request-kind q) 1)
+          (progn
+            (chk (fx<= (Request-n q) 8388608) "oversized structure fixture")
+            (call (Session-h rt) (vec "stage" 0 (Request-off q) (Request-n q)))
+            (send rt g (Request-id q) 0 (Request-n q) 0)
+            (structures rt g (cdr qs) (fx+ count 1)))
+          (structures rt g (cdr qs) count)))))
+
+  ;; Incomplete reads must fail finish and invalidate the generation.
+  (def- incomplete ((rt Session) (g i64)) -> bool !exec
+    (let ((b (Session-ctl rt)))
+      (expect (Session-h rt) (vec "wasm" "wasm_open_finish" g (map "i64" (Session-size rt))
+                                  (fx+ b 228) (fx+ b 64)) 2)))
+
+  ;; Exercise pending, aborted, stale, structural-only and poisoned-gap transitions on the same instance.
+  (def- transitions ((rt Session)) -> bool !exec
+    (let* ((h (Session-h rt)) (n (Session-size rt)) (g (generation rt)) (p (fx+ (Session-ctl rt) 512))
+           (cnt (call h (vec "u32" p))) (scnt (call h (vec "u32" (fx+ p 4))))
+           (_ (chk (and (fx> cnt 0) (fx<= cnt 128) (fx>= scnt 3)) "invalid read plan"))
+           (qs (requests rt (fx+ p 8) cnt nil)) (w (find-stage qs 4)) (q (find-stage qs 1))
+           (id (Request-id q)) (gap (find-stage qs 2)))
+      (begin rt (Session-stage rt) n 1)
+      (send rt g (Request-id w) 0 (if (fx< (Request-n w) 16) (Request-n w) 16) 1)
+      (send rt g id 1 1 1)
+      (send rt g id 0 0 1)
+      (send rt g id 0 (fx+ (Request-n q) 1) 1)
+      (send rt g id 0 8388609 1)
+      (send rt g 999 0 1 1)
+      (incomplete rt g)
+      (send rt g id 0 1 1)
+      (let ((g2 (generation rt)))
+        (chk (not (fx= g2 g)) "generation did not change")
+        (call h (vec "wasm" "wasm_open_abort" g2))
+        (send rt g2 id 0 1 1)
+        (let ((g3 (generation rt)))
+          (send rt g2 id 0 1 1)
+          (chk (fx= (structures rt g3 qs 0) scnt) "structural read count")
+          (incomplete rt g3)))
+      (let ((g4 (generation rt)))
+        (chk (fx<= (Request-n gap) 8388608) "oversized gap fixture")
+        (call h (vec "fill" (Session-stage rt) (Request-n gap) 0))
+        (call h (vec "fill" (Session-stage rt) 1 127))
+        (send rt g4 (Request-id gap) 0 (Request-n gap) 2)
+        (send rt g4 id 0 1 1))
+      (let ((before (call h (vec "memoryBytes"))))
+        (invoke h (vec "open" 0 (options) (Request-off q)) 2)
+        (expect h (vec "memoryBytes") before))
+      (invoke h (vec "reader" 0 (options) (fx- n 1)) 2)
+      (invoke h (vec "reader" 0 (options) (fx+ n 1)) 2)
+      t))
+
+  ;; Emit one big-endian hex half of the native oracle's word-wise FNV-1a digest.
+  (def- hex32 ((v i64)) -> str
+    (s/bytes-to-hex (bytes-concat (list (bytes-byte (fxshr v 24)) (bytes-byte (fxand (fxshr v 16) 255))
+                                        (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))))
+
+  ;; Multiply by 2^40 + 435 in two 32-bit halves to retain all bits without overflow.
+  (def- digest ((ws (vec i64)) (i i64) (hi i64) (lo i64)) -> str
+    (if (fx= i (len ws)) (cat (hex32 hi) (hex32 lo))
+      (let* ((x (fxxor lo (at ws i))) (m (fx* x 435)))
+        (digest ws (fx+ i 1) (fxand (fx+ (fx+ (fx* hi 435) (fxshr m 32)) (fx* x 256)) 4294967295)
+                (fxand m 4294967295)))))
+
+  ;; Tokenize the native oracle's prompt, preserving special tokens.
+  (def- tokens ((h i64)) -> (vec i64) !exec
+    (let ((ids (call h (vec "tokenize" "hello hi 1234'S jeho<|eot_id|>" t))))
+      (chk (fx> (len ids) 0) "tokenize produced no tokens")
+      ids))
+
+  ;; Hash raw logit words before any decode can mutate the view.
+  (def- prefill ((h i64) (ids (vec i64)) (want str)) -> bool !exec
+    (call h (vec "prefill" ids))
+    (let ((got (digest (call h (vec "logits")) 0 3421674724 2216829733)))
+      (chk (equal got want) (cat "prefill logit hash " got " != " want))))
+
+  ;; Keep decode order explicit across the two stateful calls.
+  (def- decode-two ((h i64)) -> (vec i64) !exec
+    (let* ((cmd (vec "decode" (map "temperature" 0))) (a (call h cmd)) (b (call h cmd))) (vec a b)))
+
+  ;; Assert budget accounting, zero-growth inference and retained high-water reuse on each browser tier.
+  (def- browser ((h i64) (tier str) (sizes (vec i64)) (want str)) -> str !exec
+    (let ((rt (start h "both" tier (at sizes 0))))
+      (policies rt)
+      (transitions rt))
+    (let* ((bud (call h (vec "budget" 0 1152 (at sizes 0) (options))))
+           (vis (call h (vec "budget" 1 1152 (at sizes 1) (options))))
+           (total (get bud "totalBytes")) (init (get bud "wasmInitialExtent")))
+      (expect h (vec "initialExtent") init)
+      (chk (and (fx= total (get bud "ownedBytes")) (fx= total (fx+ init (get bud "slabBytes")))) "budget")
+      (chk (fx>= (get vis "slabBytes") 12582912) "vision default max_input=2048 >= 12 MiB"))
+    (call h (vec "open" 0 (options)))
+    (expect h (vec "metalActiveProfile") 0)
+    (invoke h (vec "open" 0 (options)) 1)
+    (let* ((mem (call h (vec "memoryBytes"))) (ids (tokens h))
+           (_ (prefill h ids want)) (dec (decode-two h)))
+      (chk (fx>= (call h (vec "tokenBytes" (at dec 0))) 0) "tokenBytes length")
+      (call h (vec "reset" 0))
+      (prefill h ids want)
+      (chk (equal dec (decode-two h)) "reset decode parity")
+      (expect h (vec "memoryBytes") mem)
+      (invoke h (vec "audioEncode" 16) 4)
+      (invoke h (vec "vadStep" 512) 4)
+      (invoke h (vec "vadReset") 4)
+      (call h (vec "close"))
+      (expect h (vec "retainedBytes") mem)
+      (invoke h (vec "open" 0 (map "memoryCeiling" (fx- mem 65536))) 3)
+      (call h (vec "open" 0 (map "memoryCeiling" mem)))
+      (expect h (vec "memoryBytes") mem)
+      (call h (vec "close"))
+      (call h (vec "open" 2 (options)))
+      (call h (vec "close"))
+      (cat "hash=" want " dec=" (str (at dec 0)) "," (str (at dec 1)))))
+
+  ;; Generate either the patterned RGB8 fixture or a constant canary/payload.
+  (def- payload ((n i64) (v i64) (acc (list str))) -> str
+    (if (fx= n 0) (bytes-concat acc)
+      (let ((b (if (fx< v 0) (fxand (fx+ (fx* (fx- n 1) 7) 3) 255) v)))
+        (payload (fx- n 1) v (cons (bytes-byte b) acc)))))
+
+  ;; Convert small binary fixtures to byte vectors for the JSON pipe.
+  (def- octets ((b str) (i i64) (acc (!vec i64))) -> (vec i64)
+    (if (fx= i (len b)) acc (octets b (fx+ i 1) (put acc i (byte b i)))))
+
+  ;; Exercise one WASI read, checking the complete ingress region and its 16-byte leading red zone.
+  (def- image ((rt Session) (ptr i64) (model i64) (fd i64) (magic str) (w i64) (rows i64)
+               (data str) (stat i64) (chunk i64) (code i64) (written str)) -> bool !exec
+    (let* ((h (Session-h rt)) (b (Session-ctl rt))
+           (rgb (bytes-concat (list magic (bytes-u32 w) (bytes-u32 rows) data)))
+           (want (bytes-concat (list (payload 16 165 nil) written (payload (fx- 768 (len written)) 90 nil)))))
+      (call h (vec "fill" ptr 768 90))
+      (call h (vec "fill" (fx- ptr 16) 16 165))
+      (call h (vec "fd" fd (octets rgb 0 (vec-make (len rgb) 0)) (vec stat) chunk))
+      (expect h (vec "wasm" "wasi_load_image_rgb8" fd model (fx+ b 260) (fx+ b 264) (fx+ b 64)) code)
+      (expect h (vec "read" (fx- ptr 16) 784) (octets want 0 (vec-make 784 0)))))
+
+  ;; Simulate stat drift, short reads, malformed images, truncation after stat and a byte-exact successful load.
+  (def- wasi ((h i64) (n i64) (want str)) -> bool !exec
+    (let* ((rt (start h "wasi" "simd128" n)) (b (Session-ctl rt)) (mp (fx+ b 228)) (ep (fx+ b 64)))
+      (expect h (vec "_writeOpts" (options)) b)
+      (call h (vec "fd" 2 0 (vec n (fx+ n 1))))
+      (expect h (vec "wasm" "wasi_open_fd" 2 b mp ep) 2)
+      (call h (vec "fd" 3 0 (vec) 4096))
+      (expect h (vec "wasm" "wasi_open_fd" 3 b mp ep) 0)
+      (call h (vec "model" (call h (vec "u32" mp))))
+      (let ((mem (call h (vec "memoryBytes"))))
+        (prefill h (tokens h) want)
+        (expect h (vec "memoryBytes") mem))
+      (call h (vec "close"))
+      (call h (vec "fd" 4 1 (vec)))
+      (expect h (vec "_writeOpts" (put (options) "maxInput" 16)) b)
+      (expect h (vec "wasm" "wasi_open_fd" 4 b mp ep) 0)
+      (let* ((m (call h (vec "u32" mp))) (p (call h (vec "wasm" "wasm_image_ingress" (fx+ b 256))))
+             (zeros (payload 36 0 nil)) (good (payload 36 -1 nil)))
+        (chk (fx>= p 16) "missing image ingress")
+        (expect h (vec "u32" (fx+ b 256)) 768)
+        (image rt p m 5 "BADMAGIC" 4 3 zeros 52 52 2 "")
+        (image rt p m 6 "AMPKRGB8" 17 1 (payload 51 0 nil) 67 67 2 "")
+        (image rt p m 7 "AMPKRGB8" 4 3 (payload 20 0 nil) 36 36 2 "")
+        (image rt p (fx+ m 64) 10 "AMPKRGB8" 4 3 zeros 52 52 1 "")
+        (image rt p m 8 "AMPKRGB8" 4 3 (payload 10 51 nil) 52 7 2 zeros)
+        (image rt p m 9 "AMPKRGB8" 4 3 good 52 7 0 good)
+        (expect h (vec "words" (fx+ b 260) 2) (vec 4 3))
+        (call h (vec "wasm" "close" m))
+        t)))
+
+  ;; Compare actual decoded tokens across all supported tiers and report unavailable relaxed SIMD explicitly.
+  (def- exercise ((h i64) (want str)) -> (pair i64 str) !exec
+    (pointer-guards h)
+    (let* ((tier (features h)) (sizes (call h (vec "sizes"))) (simd (browser h "simd128" sizes want))
+           (has-rel (equal tier "relaxed"))
+           (rel (if has-rel (browser h "relaxed" sizes want) "skipped (engine lacks relaxed SIMD)")))
+      (chk (or (not has-rel) (equal rel simd)) "relaxed != simd128 E2E mismatch")
+      (wasi h (at sizes 0) want)
+      (cons (if has-rel 0 2) (cat "[PASS] wasm_protocol: detected=" tier " simd128(" simd ") relaxed(" rel
+                                  ") wasi(hash=" want " + RGB8 ingress guards) 0-grow"))))
+
+  ;; Always close stdin and reap the engine, even on a failed assertion or broken pipe.
+  (def run-wasm-protocol ((eng str) (shim str) (loader str) (ws str) (wr str) (ww str)
+                          (lp str) (want str) (vp str) (ep str)) -> (pair i64 str) (!exec !try)
+    (let* ((h (proc-spawn (list eng shim loader ws wr ww lp vp ep)))
+           (tr (xa-try (lambda () (exercise h want)))) (rc (proc-wait h)))
+      (cond ((not (eq (at tr 0) 'ok)) (cons 1 (str (at tr 1))))
+            ((not (fx= rc 0)) (cons 1 (cat "protocol engine exit " (str rc))))
+            (t (at tr 1))))))

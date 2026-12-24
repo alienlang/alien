@@ -1,275 +1,196 @@
-;;; tests/ml_mobile/w7_wasm_test.aln -- Pure-Alien Wave 7 Q8_0 WebAssembly differential verification
-;;; and benchmark assertions (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 12 Wave 7).
-;;; Parses and validates canonical DQ8 vectors + w7_wasm_extra inventory in Pure Alien, invokes the thin
-;;; V8/JSC host shim (passed by caller from suite-inputs), and asserts every ULP=0 bit-exact result.
-
+;;; Pure-Alien W7 Wasm32 differential tests. Share the native W7P1 inventory, shape and hex validators.
 (module w7_wasm_test
   (import sh :as sh)
   (import sjson :as j)
   (import str :as s)
+  (import w7_pack :as pack)
   (export run-w7-wasm)
 
-  ;; Raise a descriptive error when cond is false.
+  ;; Fail closed on malformed fixtures, engine output or arithmetic drift.
   (def- chk ((ok bool) (msg str)) -> bool
-    (if ok t (error (cat "[FAIL] " msg))))
+    (if ok t (error (cat "[FAIL] w7 wasm: " msg))))
 
-  ;; True when JSON map m has key with strict JSON boolean true.
-  (def- jtrue ((m (map str any)) (k str)) -> bool
-    (and (has m k) (eq (get m k) '__sjson_true)))
+  ;; W7P1 accepts token streams; the Wasm text contract additionally requires one complete record per line.
+  (def- check-lines ((lines (list str)) (fields (map str i64))) -> bool
+    (if (null lines) t
+      (let ((p (s/split-ws (car lines))))
+        (chk (and (not (null p)) (has fields (car p)) (fx= (len p) (get fields (car p)))) "bad record line")
+        (check-lines (cdr lines) fields))))
 
-  ;; Split whitespace-separated tokens on one trimmed line.
-  (def- split-ws ((ln str) (i i64) (n i64) (st i64) (acc (list str))) -> (list str)
-    (cond
-      ((fx>= i n) (reverse (if (fx< st n) (cons (sub ln st n) acc) acc)))
-      ((let ((c (char-code-at ln i))) (or (fx= c 32) (fx= c 9) (fx= c 13)))
-       (split-ws ln (fx+ i 1) n (fx+ i 1) (if (fx< st i) (cons (sub ln st i) acc) acc)))
-      (t (split-ws ln (fx+ i 1) n st acc))))
+  ;; Check line boundaries and let the shared packer enforce exact counts, identities, sizes and payloads.
+  (def- fixtures ((canon str) (extra str)) -> str
+    (let* ((lines (s/split-lines (s/trim canon))) (hdr (s/split-ws (car lines))))
+      (chk (and (fx= (len hdr) 2) (equal (car hdr) "COUNT")) "malformed canonical header")
+      (check-lines (cdr lines) (map "DQ8" 5))
+      (check-lines (s/split-lines (s/trim extra)) (map "ROW" 6 "NAN" 5 "GEMV" 7 "GUARD" 5 "BENCH" 5))
+      (let ((r (pack/build-w7-pack canon extra)))
+        (if (fx= (car r) 0) (cdr r) (error (cdr r))))))
 
-  ;; Split comma-separated tokens.
-  (def- split-comma ((txt str) (i i64) (n i64) (st i64) (acc (list str))) -> (list str)
-    (cond
-      ((fx>= i n) (reverse (cons (sub txt st n) acc)))
-      ((fx= (char-code-at txt i) 44) (split-comma txt (fx+ i 1) n (fx+ i 1) (cons (sub txt st i) acc)))
-      (t (split-comma txt (fx+ i 1) n st acc))))
+  ;; One single-row batch, including the optional independent C11 implementation.
+  (def- dots ((nb i64) (c bool)) -> (vec any)
+    (let ((a (vec "dot" "dot_row" nb)) (b (vec "dot" "dot_row_nocopy" nb)) (d (vec "dot" "dot_row_i32" nb)))
+      (if c (vec a b d (vec "cDot" nb)) (vec a b d))))
 
-  ;; True when s is a valid 8-digit lowercase/uppercase hexadecimal u32 string.
-  (def- hex32-p ((txt str) (i i64)) -> bool
-    (cond
-      ((not (fx= (len txt) 8)) nil)
-      ((fx>= i 8) t)
-      (t (let ((c (char-code-at txt i)))
-           (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 70)) (and (fx>= c 97) (fx<= c 102)))
-             (hex32-p txt (fx+ i 1))
-             nil)))))
+  ;; Exercise both GEMV paths, reloading the original input after canonical row calls.
+  (def- gemvs ((m i64) (nb i64)) -> (vec any)
+    (vec (vec "gemv" "gemv" m nb m) (vec "gemv" "gemv_nocopy" m nb m)))
 
-  ;; Parse 8-digit hex string into unsigned 32-bit i64 value.
-  (def- parse-hex32 ((txt str) (i i64) (acc i64)) -> i64
-    (if (fx>= i 8)
-      acc
-      (let* ((c (char-code-at txt i))
-             (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-                      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-                      (t (fx- c 87)))))
-        (parse-hex32 txt (fx+ i 1) (fxor (fxshl acc 4) d)))))
+  ;; Keep both zero-dimension calls, NULL output and all three i32 guard boundaries in the call plan.
+  (def- guard ((load (vec any)) (nb i64)) -> (vec any)
+    (vec (vec "dot" "dot_row" 0) (vec "gemv" "gemv" 0 1 0) (vec "gemv" "gemv" 4 1 0 0)
+         (vec "memory") load (vec "dot" "dot_row_i32" nb) (vec "dot" "dot_row_i32" (fx+ nb 1))
+         (vec "dot" "dot_row_i32" 50000) (vec "memory")))
 
-  ;; True when 8-digit hex binary32 representation is IEEE 754 NaN.
-  (def- hex-f32-nan-p ((h str)) -> bool
-    (and (hex32-p h 0)
-         (let ((u (parse-hex32 h 0 0)))
-           (and (fx= (fxand u 2139095040) 2139095040) (not (fx= (fxand u 8388607) 0))))))
-
-  ;; Check that a row result vector [copy, nocopy, i32_simd, (c11)] matches want-hex bit-for-bit; returns (checks . c11checks).
-  (def- verify-row-bits ((lbl str) (got (vec any)) (want-hex str) (has-c11 bool)) -> (pair i64 i64)
-    (let ((w (string-downcase want-hex)))
-      (chk (equal (string-downcase (str (at got 0))) w) (cat lbl " (copy): got=" (str (at got 0)) " want=" w))
-      (chk (equal (string-downcase (str (at got 1))) w) (cat lbl " (nocopy): got=" (str (at got 1)) " want=" w))
-      (chk (equal (string-downcase (str (at got 2))) w) (cat lbl " (i32_simd): got=" (str (at got 2)) " want=" w))
-      (if has-c11
-        (progn
-          (chk (equal (string-downcase (str (at got 3))) w) (cat lbl " (c11): got=" (str (at got 3)) " want=" w))
-          (cons 4 1))
-        (cons 3 0))))
-
-  ;; Check that all row exports returned IEEE 754 f32 NaN; returns (checks . c11checks).
-  (def- verify-nan-bits ((lbl str) (got (vec any)) (has-c11 bool)) -> (pair i64 i64)
-    (chk (and (hex-f32-nan-p (str (at got 0))) (hex-f32-nan-p (str (at got 1))) (hex-f32-nan-p (str (at got 2))))
-         (cat lbl " alien expected NaN"))
-    (if has-c11
-      (progn (chk (hex-f32-nan-p (str (at got 3))) (cat lbl " c11 expected NaN")) (cons 4 1))
-      (cons 3 0)))
-
-  ;; Check one GEMV variant's [rc, rows] against expected hex list; returns number of rows checked.
-  (def- verify-gemv-rows ((lbl str) (rows (vec any)) (wants (list str)) (i i64)) -> i64
-    (if (null wants)
-      i
-      (let ((g (string-downcase (str (at rows i))))
-            (w (string-downcase (car wants))))
-        (chk (equal g w) (cat lbl " row " (str i) ": got=" g " want=" w))
-        (verify-gemv-rows lbl rows (cdr wants) (fx+ i 1)))))
-
-  ;; Check both gemv and gemv_nocopy outputs against expected hex list; returns total row checks.
-  (def- verify-gemv ((lbl str) (gv (vec any)) (wants (list str))) -> i64
-    (let* ((g0 (at gv 0)) (g1 (at gv 1)))
-      (chk (fx= (int (at g0 0)) 0) (cat lbl " (gemv) rc != 0"))
-      (chk (fx= (int (at g1 0)) 0) (cat lbl " (gemv_nocopy) rc != 0"))
-      (fx+ (verify-gemv-rows (cat lbl " (gemv)") (at g0 1) wants 0)
-           (verify-gemv-rows (cat lbl " (gemv_nocopy)") (at g1 1) wants 0))))
-
-  ;; Return element idx of string list xs (tiny constant idx <= 6).
-  (def- lst-at ((xs (list str)) (idx i64)) -> str
-    (if (fx<= idx 0) (car xs) (lst-at (cdr xs) (fx- idx 1))))
-
-  ;; Return true iff every character in string s is a valid hex digit [0-9a-fA-F].
-  (def- all-hex-p ((s str) (i i64)) -> bool
-    (cond
-      ((fx>= i (len s)) t)
-      ((let ((c (char-code-at s i)))
-         (or (and (fx>= c 48) (fx<= c 57))
-             (and (fx>= c 65) (fx<= c 70))
-             (and (fx>= c 97) (fx<= c 102))))
-       (all-hex-p s (fx+ i 1)))
-      (t nil)))
-
-  ;; Return true iff every entry in a list of hex strings is a valid 8-char f32 hex word.
-  (def- all-hex32-p ((xs (list str))) -> bool
-    (cond ((null xs) t) ((hex32-p (car xs) 0) (all-hex32-p (cdr xs))) (t nil)))
-
-  ;; Verify all canonical DQ8 vector records against shim outputs; returns #(canon-recs checks c11-checks).
-  (def- verify-canon ((lines (list str)) (canon (vec any)) (idx i64) (has-c11 bool) (chks i64) (c11c i64)) -> (vec i64)
-    (if (null lines)
-      (vec idx chks c11c)
-      (let* ((p (split-ws (car lines) 0 (len (car lines)) 0 nil))
-             (nb (int (lst-at p 1)))
-             (w-hex (lst-at p 2))
-             (a-hex (lst-at p 3))
-             (want (lst-at p 4))
-             (ent (at canon idx)))
-        (chk (and (fx= (len p) 5) (equal (car p) "DQ8") (fx= (len w-hex) (fx* nb 68)) (all-hex-p w-hex 0)
-                  (fx= (len a-hex) (fx* nb 72)) (all-hex-p a-hex 0) (hex32-p want 0))
-             (cat "malformed canonical DQ8 line " (str (fx+ idx 2))))
-        (let* ((rc (verify-row-bits (cat "canon_dq8_" (str (fx+ idx 1))) (at ent 0) want has-c11))
-               (gc (verify-gemv (cat "canon_dq8_gemv_" (str (fx+ idx 1))) (at ent 1) (list want))))
-          (verify-canon (cdr lines) canon (fx+ idx 1) has-c11 (fx+ chks (fx+ (car rc) gc)) (fx+ c11c (cdr rc)))))))
-
-  ;; Add sweep entries (sweep_nb<nb>_0..reps-1) to expected row inventory map.
-  (def- add-sweep-rows ((m (map str i64)) (nb i64) (i i64) (reps i64)) -> (map str i64)
-    (if (fx>= i reps) m (add-sweep-rows (put m (cat "sweep_nb" (str nb) "_" (str i)) nb) nb (fx+ i 1) reps)))
-
-  ;; Expected ROW inventory map matching w7_wasm_audit.aln.
-  (def- want-row-map () -> (map str i64)
-    (let* ((m0 (map "edge_zero_nb1" 1 "edge_zero_nb2" 2 "edge_zero_nb3" 3
-                    "edge_sat_neg128_pos127_maxf16" 1 "edge_sat_neg128_neg128_negmaxf16" 1
-                    "edge_subnormal_min" 1 "edge_subnormal_max_neg" 1
-                    "edge_two_acc_parity_cancel" 4 "edge_tie_even_lsb" 3 "edge_tie_odd_lsb" 5
-                    "edge_inf_pos" 1 "edge_inf_neg" 1 "edge_inf_double_neg" 1))
-           (m1 (add-sweep-rows (add-sweep-rows (add-sweep-rows (add-sweep-rows m0 1 0 10) 2 0 10) 3 0 10) 4 0 10)))
-      (add-sweep-rows (add-sweep-rows (add-sweep-rows m1 32 0 3) 64 0 3) 128 0 3)))
-
-  ;; Verify every w7_wasm_extra.txt record against exact expected inventory and shim outputs.
-  (def- verify-extras ((lines (list str)) (doc (map str any)) (has-c11 bool) (want-rows (map str i64))
-                       (want-nans (map str i64)) (want-gemvs (map str str))
-                       (seen-r (map str i64)) (seen-n (map str i64)) (seen-g (map str i64))
-                       (g-seen bool) (b-seen bool) (chks i64) (c11c i64)) -> (pair i64 i64)
-    (if (null lines)
+  ;; Walk validated W7P1 records once. No fixture parsing or expected words are needed in the host.
+  (def- plan ((b str) (p i64) (i i64) (c bool) (cases (!vec any)) (refs (!vec any)) (bench i64)) -> (vec any)
+    (if (fx= p (len b))
       (progn
-        (chk (and g-seen b-seen (fx= (len seen-r) (len want-rows))
-                  (fx= (len seen-n) (len want-nans)) (fx= (len seen-g) (len want-gemvs)))
-             "incomplete w7_wasm_extra inventory")
-        (cons chks c11c))
-      (let* ((p (split-ws (car lines) 0 (len (car lines)) 0 nil))
-             (tag (car p)))
-        (cond
-          ((and (equal tag "ROW") (fx= (len p) 6))
-           (let ((nm (lst-at p 1)) (nb (int (lst-at p 2))) (wh (lst-at p 3)) (ah (lst-at p 4)) (want (lst-at p 5)))
-             (chk (and (has want-rows nm) (fx= (get want-rows nm) nb) (not (has seen-r nm))
-                       (fx= (len wh) (fx* nb 68)) (all-hex-p wh 0)
-                       (fx= (len ah) (fx* nb 72)) (all-hex-p ah 0) (hex32-p want 0))
-                  (cat "unexpected, duplicate, or malformed ROW: " nm))
-             (let ((rc (verify-row-bits nm (get (get doc "rows") nm) want has-c11)))
-               (verify-extras (cdr lines) doc has-c11 want-rows want-nans want-gemvs
-                              (put seen-r nm 1) seen-n seen-g g-seen b-seen
-                              (fx+ chks (car rc)) (fx+ c11c (cdr rc))))))
-          ((and (equal tag "NAN") (fx= (len p) 5))
-           (let ((nm (lst-at p 1)) (nb (int (lst-at p 2))) (wh (lst-at p 3)) (ah (lst-at p 4)))
-             (chk (and (has want-nans nm) (fx= (get want-nans nm) nb) (not (has seen-n nm))
-                       (fx= (len wh) (fx* nb 68)) (all-hex-p wh 0)
-                       (fx= (len ah) (fx* nb 72)) (all-hex-p ah 0))
-                  (cat "unexpected, duplicate, or malformed NAN: " nm))
-             (let ((rc (verify-nan-bits nm (get (get doc "nans") nm) has-c11)))
-               (verify-extras (cdr lines) doc has-c11 want-rows want-nans want-gemvs
-                              seen-r (put seen-n nm 1) seen-g g-seen b-seen
-                              (fx+ chks (car rc)) (fx+ c11c (cdr rc))))))
-          ((and (equal tag "GEMV") (fx= (len p) 7))
-           (let* ((nm (lst-at p 1)) (m (int (lst-at p 2))) (nb (int (lst-at p 3)))
-                  (ws (split-comma (lst-at p 6) 0 (len (lst-at p 6)) 0 nil)))
-             (chk (and (has want-gemvs nm) (equal (get want-gemvs nm) (cat (str m) "x" (str nb)))
-                       (not (has seen-g nm)) (fx= (len ws) m))
-                  (cat "unexpected or duplicate GEMV: " nm))
-             (let ((gc (verify-gemv nm (get (get doc "gemvs") nm) ws)))
-               (verify-extras (cdr lines) doc has-c11 want-rows want-nans want-gemvs
-                              seen-r seen-n (put seen-g nm 1) g-seen b-seen (fx+ chks gc) c11c))))
-          ((and (equal tag "GUARD") (fx= (len p) 5))
-           (let* ((nb (int (lst-at p 1))) (want (string-downcase (lst-at p 4)))
-                  (gd (get doc "guard")))
-             (chk (not g-seen) "duplicate GUARD record")
-             (chk (and (fx= (int (get doc "maxNbGuard")) 480) (fx= nb 480) (fx= (int (get gd "nb")) 480)
-                       (equal (str (get gd "g0")) "00000000") (fx= (int (get gd "g1")) 0) (fx= (int (get gd "g2")) -1))
-                  "wasm ABI guard mismatch")
-             (chk (and (equal (string-downcase (str (get gd "gMax"))) want)
-                       (hex-f32-nan-p (str (get gd "gOver"))) (hex-f32-nan-p (str (get gd "gHuge")))
-                       (jtrue gd "memEq"))
-                  "wasm max_nb_i32=480 guard failed")
-             (verify-extras (cdr lines) doc has-c11 want-rows want-nans want-gemvs
-                            seen-r seen-n seen-g t b-seen (fx+ chks 6) c11c)))
-          ((and (equal tag "BENCH") (fx= (len p) 5))
-           (let ((m (int (lst-at p 1))) (mi32 (int (lst-at p 2))) (nb (int (lst-at p 3)))
-                 (rvs (split-comma (lst-at p 4) 0 (len (lst-at p 4)) 0 nil)))
-             (chk (not b-seen) "duplicate BENCH record")
-             (chk (and (fx= m 64) (fx= mi32 4) (fx= nb 64) (fx= (len rvs) 64) (all-hex32-p rvs)) "malformed BENCH record")
-             (verify-extras (cdr lines) doc has-c11 want-rows want-nans want-gemvs
-                            seen-r seen-n seen-g g-seen t chks c11c)))
-          (t (error (cat "[FAIL] unknown w7_wasm_extra record: " tag)))))))
+        (chk (and (fx= i 378) (fx> bench 0)) "incomplete W7P1 inventory")
+        (vec cases refs bench))
+      (let* ((kind (byte b p)) (m (bytes-u16-at b (fx+ p 2))) (nb (bytes-u16-at b (fx+ p 4)))
+             (w (fx+ p 8)) (a (fx+ w (fx* 34 (fx* m nb)))) (stop (fx+ a (fx* nb 36)))
+             (load (vec "load" w a stop)))
+        (if (fx= kind 6)
+          (plan b (fx+ w 256) i c cases refs w)
+          (let* ((calls (cond ((fx= kind 1) (vec load (vec "batch" (dots nb c)) load (vec "batch" (gemvs m nb))))
+                              ((fx= kind 4) (vec load (vec "batch" (gemvs m nb))))
+                              ((fx= kind 5) (guard load nb))
+                              (t (vec load (vec "batch" (dots nb c))))))
+                 (next (if (fx= kind 3) stop (fx+ stop (fx* m 4)))))
+            (plan b next (fx+ i 1) c (put cases i calls) (put refs i (vec kind m stop nb)) bench))))))
 
-  ;; Print all [BENCH] micro-timing lines returned by the shim.
-  (def- print-benches ((bs (vec any)) (i i64)) -> i64 !io
-    (if (fx>= i (len bs))
-      0
-      (let* ((b (at bs i))
-             (nm (str (at b 0)))
-             (ns (int (str (at b 1))))
-             (it (int (at b 2))))
-        (print (cat "[BENCH] " nm "=" (str (fx/ ns it)) " ns/op (total=" (str ns) " ns, iters=" (str it) ")"))
-        (print-benches bs (fx+ i 1)))))
+  ;; The benchmark payload is 64 rows of 64 Q8_0 blocks followed by the A8 vector.
+  (def- load-bench () -> (vec any) (vec "bench" 0 139264 141568))
 
-  ;; Run the Wave 7 Wasm32 bit-exact + benchmark verification under JS engine `eng` using thin shim `shim-path`.
-  ;; Returns 0 on pass or 1 on failure.
-  (def run-w7-wasm ((eng str) (shim-path str) (al-wasm str) (c11-wasm str)
-                    (vec-file str) (extra-file str) (bench-bin str)) -> i64 (!io !fs-ro !exec !try)
-    (let* ((r (sh/exec-cmd (list eng shim-path al-wasm c11-wasm vec-file extra-file bench-bin) ""))
-           (rc (at r 0))
-           (out (s/trim (at r 1)))
-           (err (s/trim (at r 2))))
-      (if (not (fx= rc 0))
-        (progn (print-err (cat "[FAIL] w7_wasm_shim failed (rc=" (str rc) "): " out "\n" err)) 1)
-        (let ((tr (xa-try
-                    (lambda () -> i64
-                      (let* ((dec-r (j/decode out))
-                             (_ok (chk (eq (car dec-r) 'ok) (cat "JSON decode failed: " (str (cdr dec-r)))))
-                             (doc (cdr dec-r))
-                             (has-c11 (not (equal c11-wasm "-")))
-                             (v-lines (s/split-lines (s/trim (read-file vec-file))))
-                             (hdr (split-ws (car v-lines) 0 (len (car v-lines)) 0 nil))
-                             (want-cnt (if (and (fx= (len hdr) 2) (equal (car hdr) "COUNT")) (int (car (cdr hdr))) 0))
-                             (e-lines (s/split-lines (s/trim (read-file extra-file))))
-                             (b-len (len (read-file bench-bin))))
-                        (chk (and (fx= (int (get doc "alienImps")) 0) (fx= (int (get doc "initRc")) 0) (jtrue doc "ptrsOk"))
-                             "alien_w7.wasm 0-import/init/alloc check failed")
-                        (if has-c11
-                          (chk (and (fx= (int (get doc "c11Imps")) 0) (jtrue doc "c11HasFn"))
-                               "c11_w7.wasm 0-import/export check failed")
-                          t)
-                        (chk (and (fx> want-cnt 0) (fx= (fx- (len v-lines) 1) want-cnt)) "malformed canonical DQ8 file")
-                        (chk (fx= b-len 141568) (cat "malformed bench bin len=" (str b-len)))
-                        (let* ((cv (verify-canon (cdr v-lines) (get doc "canon") 0 has-c11 0 0))
-                               (want-n (map "edge_nan_scale_0" 1 "edge_nan_scale_1" 1 "edge_nan_scale_2" 1 "edge_nan_scale_3" 1))
-                               (want-g (map "gemv_1x32" "1x1" "gemv_7x128" "7x4" "gemv_16x1024" "16x32" "gemv_64x2048" "64x64"))
-                               (ev (verify-extras e-lines doc has-c11 (want-row-map) want-n want-g (map) (map) (map) nil nil 0 0))
-                               (zw (get doc "zWords"))
-                               (tot-chks (fx+ (fx+ (at cv 1) (car ev)) 4))
-                               (tot-c11 (fx+ (at cv 2) (cdr ev))))
-                          (chk (and (jtrue doc "c11SumOk") (jtrue doc "sumsOk")) "wasm benchmark dot sum diverged from reference")
-                          (chk (jtrue doc "memDotEq") "wasm memory grew during arena dot loop")
-                          (chk (and (fx= (int (get doc "zRc")) 0) (equal (str (at zw 0)) "00000000")
-                                    (equal (str (at zw 1)) "00000000") (equal (str (at zw 2)) "00000000")
-                                    (equal (str (at zw 3)) "bf800000"))
-                               "wasm zero-width gemv_nocopy mismatch")
-                          (chk (jtrue doc "wrapOk") "wasm bench_resident m=3 wrap mismatch")
-                          (chk (jtrue doc "memStressEq") "wasm memory grew during resident modes 0/1/2")
-                          (print-benches (get doc "benches") 0)
-                          (if has-c11
-                            (print (cat "[PASS] w7 wasm32 c11 parity: " (str tot-c11) " bit-exact ULP=0 checks vs C11 ampk_tier_wasm.c SIMD128"))
-                            nil)
-                          (print (cat "[PASS] w7_wasm_test: " (str tot-chks) " bit-exact ULP=0 checks (" (str (at cv 0))
-                                      " canonical DQ8 vectors)" (if has-c11 " (vs C11 wasm_simd128 + Alien ref)" " (vs Alien ref)")))
-                          0))))))
-          (if (at tr 0) (at tr 1) (progn (print-err (str (at tr 1))) 1)))))))
+  ;; Construct the actual host timing calls, keeping memory snapshots outside the intervals.
+  (def- timings ((c bool)) -> (vec any)
+    (vec (load-bench)
+         (vec "time" (vec "noop" 100000 64 64))
+         (vec "time" (vec "copy" 2000 64 64))
+         (vec "time" (vec "copy_only" 2000 64 64))
+         (if c (vec "time" (vec "cDot" 2000 64 64)) (vec "memory"))
+         (vec "time" (vec "bench_resident" 2000 64 64 0))
+         (vec "time" (vec "bench_resident" 2000 4 64 1))
+         (vec "memory") (vec "time" (vec "dot_row" 2000 64 64)) (vec "memory")
+         (vec "time" (vec "dot_row_nocopy" 2000 64 64))
+         (if c (vec "time" (vec "cGemv" 50 64 64)) (vec "memory"))
+         (load-bench) (vec "time" (vec "bench_gemv_resident" 50 64 64)) (vec "time" (vec "gemv" 50 64 64))))
+
+  ;; Preserve the fourth sentinel word and exercise non-power-of-two wrap and stress in all three modes.
+  (def- tail-calls () -> (vec any)
+    (vec (vec "fill" 4 3212836864) (vec "gemv" "gemv_nocopy" 3 0 4) (load-bench)
+         (vec "resident" 3 64 7 0) (vec "resident" 3 64 7 1) (vec "resident" 3 64 7 2) (vec "memory")
+         (vec "resident" 3 1 2000 0) (vec "resident" 3 1 2000 1) (vec "resident" 3 1 2000 2) (vec "memory")))
+
+  ;; Accept only IEEE-754 binary32 NaNs, including either sign and any nonzero payload.
+  (def- nan-word ((u i64)) -> bool
+    (and (fx= (fxand u 2139095040) 2139095040) (not (fx= (fxand u 8388607) 0))))
+
+  ;; Check each dot variant or GEMV lane against its exact expected word, including signed zero and infinity.
+  (def- verify-words ((b str) (p i64) (got (vec i64)) (i i64) (stride i64) (nan bool) (label str)) -> i64
+    (if (fx= i (len got)) i
+      (let ((u (at got i)))
+        (chk (if nan (nan-word u) (fx= u (bytes-u32-at b p)))
+             (cat label " mismatch at lane " (str i) ": got " (str u)))
+        (verify-words b (fx+ p stride) got (fx+ i 1) stride nan label))))
+
+  ;; Each GEMV must return success and exactly m bit-exact results.
+  (def- verify-gemv ((b str) (p i64) (m i64) (v (vec any)) (label str)) -> i64
+    (chk (and (equal (at v 0) 0) (fx= (len (at v 1)) m)) (cat label " shape or rc"))
+    (verify-words b p (at v 1) 0 4 nil label))
+
+  ;; Require the pinned max_nb, correct zero/NULL semantics and no growth over the maximum and over-limit calls.
+  (def- verify-guard ((v (vec any)) (nb i64) (want i64)) -> i64
+    (chk (and (fx= nb 480) (equal (at v 0) 0) (equal (at (at v 1) 0) 0) (equal (at (at v 2) 0) -1))
+         "wasm ABI guard mismatch")
+    (chk (and (equal (at v 5) want) (nan-word (at v 6)) (nan-word (at v 7)) (fx= (at v 3) (at v 8)))
+         "wasm max_nb_i32=480 guard failed")
+    6)
+
+  ;; Count only checks actually performed, including the optional C11 oracle.
+  (def- verify-cases ((b str) (refs (vec any)) (got (vec any)) (c bool) (i i64) (checks i64) (cc i64))
+    -> (pair i64 i64)
+    (if (fx= i (len refs)) (cons checks cc)
+      (let* ((r (at refs i)) (kind (at r 0)) (m (at r 1)) (p (at r 2)) (v (at got i))
+             (lbl (cat "W7P1 case " (str i))) (row (fx<= kind 3))
+             (dots-n (if row
+                       (progn
+                         (chk (fx= (len (at v 1)) (if c 4 3)) (cat lbl " missing dot"))
+                         (verify-words b p (at v 1) 0 0 (fx= kind 3) lbl)) 0))
+             (other (cond
+                      ((fx= kind 5) (verify-guard v (at r 3) (bytes-u32-at b p)))
+                      ((or (fx= kind 1) (fx= kind 4))
+                       (let ((g (at v (if row 3 1))))
+                         (fx+ (verify-gemv b p m (at g 0) (cat lbl " gemv"))
+                              (verify-gemv b p m (at g 1) (cat lbl " gemv_nocopy")))))
+                      (t 0))))
+        (verify-cases b refs got c (fx+ i 1) (fx+ checks (fx+ dots-n other)) (if (and row c) (fx+ cc 1) cc)))))
+
+  ;; Compute binary64 reference sums in the original JS iteration order from packed binary32 words.
+  (def- sum-rows ((b str) (p i64) (m i64) (i i64) (n i64) (sum f64)) -> f64
+    (if (fx= i n) sum
+      (let ((x (f32-bits->f64 (bytes-u32-at b (fx+ p (fx* 4 (fxmod i m)))))))
+        (sum-rows b p m (fx+ i 1) n (f64+ sum x)))))
+
+  ;; Compare raw binary64 halves without a lossy JSON decimal round trip.
+  (def- sum-ok ((words (vec i64)) (want f64)) -> bool
+    (f64= (bits->f64 (+ (at words 0) (* 4294967296 (at words 1)))) want))
+
+  ;; Format a single measured interval using the iteration count supplied to hrtime's loop.
+  (def- report ((v (vec any)) (cmd (vec any)) (label str)) -> i64 !io
+    (let ((ns (at v 0)) (n (at (at cmd 1) 1)))
+      (print (cat "[BENCH] wasm_" label "=" (str (fx/ ns n)) " ns/op (total=" (str ns) " ns, iters=" (str n) ")"))
+      0))
+
+  ;; Verify the crossing, resident, copy and wrap checks before publishing any benchmark lines.
+  (def- verify-bench ((b str) (p i64) (timed (vec any)) (tail (vec any)) (c bool)) -> i64 !io
+    (let* ((cmd (timings c)) (full (sum-rows b p 64 0 2000 0.0)) (small (sum-rows b p 4 0 2000 0.0))
+           (wrap (sum-rows b p 3 0 7 0.0)) (z (at tail 1)))
+      (chk (and (or (not c) (sum-ok (at (at timed 4) 1) full)) (sum-ok (at (at timed 5) 1) full)
+                (sum-ok (at (at timed 6) 1) small) (sum-ok (at (at timed 8) 1) full)
+                (sum-ok (at (at timed 10) 1) full)) "wasm benchmark dot sum diverged from reference")
+      (chk (fx= (at timed 7) (at timed 9)) "wasm memory grew during arena dot loop")
+      (chk (and (equal (at z 0) 0) (equal (at z 1) (vec 0 0 0 3212836864))) "zero-width gemv_nocopy")
+      (chk (and (sum-ok (at tail 3) wrap) (sum-ok (at tail 4) wrap) (sum-ok (at tail 5) wrap)) "m=3 wrap")
+      (chk (fx= (at tail 6) (at tail 10)) "wasm memory grew during resident modes 0/1/2")
+      (report (at timed 1) (at cmd 1) "call_crossing_noop")
+      (report (at timed 2) (at cmd 2) "host_to_linear_copy_k2048")
+      (report (at timed 3) (at cmd 3) "alien_internal_copy_k2048")
+      (if c (report (at timed 4) (at cmd 4) "c11_simd128_dot_k2048") 0)
+      (report (at timed 5) (at cmd 5) "alien_resident_u8_dot_k2048")
+      (report (at timed 6) (at cmd 6) "alien_resident_i32_simd_dot_k2048")
+      (report (at timed 8) (at cmd 8) "alien_e2e_copy_dot_k2048")
+      (report (at timed 10) (at cmd 10) "alien_e2e_nocopy_dot_k2048")
+      (if c (report (at timed 11) (at cmd 11) "c11_simd128_gemv_64x2048") 0)
+      (report (at timed 13) (at cmd 13) "alien_resident_gemv_64x2048")
+      (report (at timed 14) (at cmd 14) "alien_e2e_copy_gemv_64x2048")))
+
+  ;; Transfer the binary operands once, with a JSON call plan separate from the measured intervals.
+  (def- run ((argv (list str)) (b str) (c bool)) -> i64 (!io !exec)
+    (let* ((pl (plan b 24 0 c (vec-make 378 nil) (vec-make 378 nil) -1))
+           (req (map "cases" (at pl 0) "timing" (timings c) "tail" (tail-calls) "capacity" (vec 139264 17280 256)))
+           (r (sh/exec-cmd argv (bytes-concat (list (j/encode req) "\n" b))))
+           (_ (chk (fx= (at r 0) 0) (cat "engine failed: " (at r 2))))
+           (dec (j/decode (at r 1))) (doc (cdr dec)))
+      (chk (eq (car dec) 'ok) "invalid engine JSON")
+      (chk (and (equal (get doc "imports") 0) (equal (get doc "init") 0) (equal (get doc "maxNb") 480))
+           "alien_w7.wasm imports/init/max_nb")
+      (chk (or (not c) (and (equal (get doc "cImports") 0) (j/jget-bool doc "hasDot" nil))) "C11 imports/export")
+      (chk (fx= (len (get doc "cases")) 378) "missing case results")
+      (let ((counts (verify-cases b (at pl 1) (get doc "cases") c 0 0 0)))
+        (verify-bench b (at pl 2) (get doc "timing") (get doc "tail") c)
+        (if c (print (cat "[PASS] w7 wasm32 c11 parity: " (str (cdr counts))
+                          " bit-exact ULP=0 checks vs C11 ampk_tier_wasm.c SIMD128")) nil)
+        (print (cat "[PASS] w7_wasm_test: " (str (fx+ (car counts) 4))
+                    " bit-exact ULP=0 checks (307 canonical DQ8 vectors)"
+                    (if c " (vs C11 wasm_simd128 + Alien ref)" " (vs Alien ref)")))
+        0)))
+
+  ;; Reject malformed files before running any host code.
+  (def run-w7-wasm ((eng str) (shim str) (al str) (c11 str) (canon str) (extra str) (bench str))
+    -> i64 (!io !fs-ro !exec !try)
+    (let ((tr (xa-try (lambda ()
+                        (chk (fx= (len (read-file bench)) 141568) "malformed bench bin length")
+                        (run (list eng shim al c11 bench) (fixtures (read-file canon) (read-file extra))
+                             (not (equal c11 "-")))))))
+      (if (eq (at tr 0) 'ok) (at tr 1) (progn (print-err (str (at tr 1))) 1)))))

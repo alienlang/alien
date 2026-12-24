@@ -2,12 +2,13 @@
 ;;; Reads dq8_vectors.txt and w7_wasm_extra.txt in O(N) linear time, enforces exact unique record
 ;;; identity across all 307 canonical DQ8, 13 edge ROW, 49 sweep ROW, 4 NAN, 4 GEMV, 1 GUARD
 ;;; (nb=480), and 1 BENCH (64x64) records, and writes compact binary pack `W7P1` consumed by
-;;; w7_harness.c. Record header: (kind:u8, flags:u8=0, m:u16, nb:u16, rec_id:u16).
+;;; rt_w7_harness.aln and w7_wasm_test.aln. Record header: (kind:u8, flags:u8=0, m:u16, nb:u16, rec_id:u16).
 
 (module w7_pack
-  (export pack-w7-fixtures self-test-w7-pack emit-bad-w7-packs)
+  (export build-w7-pack pack-w7-fixtures self-test-w7-pack emit-bad-w7-packs)
 
-  ;; Binary pack record tags pinned to w7_harness.c.
+  ;; Binary pack record tags, shared with rt_w7_harness.aln and the call plan w7_wasm_test.aln sends
+  ;; to w7_wasm_shim.mjs.
   (def- tag-canon () -> i64 1)
   ;; Extra ROW record tag (rec_id 0..12 = edge rows, 13..61 = sweep rows; flags always 0).
   (def- tag-row () -> i64 2)
@@ -19,7 +20,7 @@
   (def- tag-guard () -> i64 5)
   ;; Extra BENCH (64x64) expected-bits record tag (rec_id 0).
   (def- tag-bench () -> i64 6)
-  ;; Pinned canonical DQ8 vector corpus count (tests/ml_mobile/test_w7_kernels.aln + w7_harness.c).
+  ;; Pinned canonical DQ8 vector corpus count (tests/ml_mobile/test_w7_kernels.aln and rt_w7_harness.aln).
   (def- want-canon-count () -> i64 307)
 
   ;; True when ASCII byte c is whitespace (space, LF, CR, or TAB).
@@ -384,7 +385,7 @@
             (t (cons -1 (list (cat "w7_extra: unknown record kind " kind)))))))))
 
   ;; Build W7P1 binary pack from canonical DQ8 and extra text strings; returns (cons 0 bin) or (cons -1 err).
-  (def- build-w7-pack ((canon-txt str) (extra-txt str)) -> (pair i64 str)
+  (def build-w7-pack ((canon-txt str) (extra-txt str)) -> (pair i64 str)
     (let ((cr (parse-canon-text canon-txt)))
       (if (fx< (car cr) 0)
         (cons -1 (car (cdr cr)))
