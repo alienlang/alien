@@ -34,7 +34,7 @@
     (HuffAux)
     (HuffCorrupt (why str)))
 
-  ;; Two-level canonical Huffman lookup table (8-bit root for data codes, 5-bit root for code-length codes).
+  ;; Two-level canonical Huffman lookup table (8-bit or 10-bit root for data codes, 5-bit root for code-length codes).
   (struct HuffTable
     (table i32-vec)
     (root-bits i64)
@@ -342,11 +342,14 @@
     -> (res/Result (pair HuffTable BrBits) HuffErr)
     (let* ((cnt (count-lens lens 0 alpha (i32-vec-make 16 0)))
            (sub-sz (if (fx>= rbits max-b) 0 (exact-sub-size cnt (fx+ rbits 1) max-b rbits 0 0)))
-           (tot-sz (fx+ (fxshl 1 rbits) sub-sz)))
+           (tot-sz (fx+ (fxshl 1 rbits) sub-sz))
+           (work-sz (if (fx= rbits 10)
+                      (fx+ 256 (if (fx>= 8 max-b) 0 (exact-sub-size cnt 9 max-b 8 0 0)))
+                      tot-sz)))
       (match (br-charge-aux st tot-sz scratch)
         ((res/Err e) (res/Err e))
         ((res/Ok st1)
-         (match (br-charge-work st1 tot-sz)
+         (match (br-charge-work st1 work-sz)
            ((res/Err e) (res/Err e))
            ((res/Ok st2)
             (let* (((offs !i32-vec) (len-offsets cnt 1 max-b 0 (i32-vec-make 16 0)))
@@ -598,7 +601,11 @@
                        ((res/Err e) (res/Err e))
                        ((res/Ok p2)
                         ;; Release temporary 5-bit cl-ht before Stage (b) exact check and final table build.
-                        (build-huff-table (cdr p2) (car (car p2)) alpha 8 15 (fx+ alpha 32)))))))))))))))
+                        (let ((rb (if (and (fx>= alpha 704)
+                                           (fx= (brbits-max-aux st) 1048576)
+                                           (fx>= (fx- (brbits-max-aux st) (brbits-aux st)) 131072))
+                                    10 8)))
+                          (build-huff-table (cdr p2) (car (car p2)) alpha rb 15 (fx+ alpha 32))))))))))))))))
 
   ;; Read one RFC 7932 prefix code (simple or complex) for an alphabet of size alpha in 1..16777216.
   (def br-read-prefix-code ((st BrBits) (alpha i64)) -> (res/Result (pair HuffTable BrBits) HuffErr)
@@ -760,9 +767,9 @@
                                        3 (fx- work 1))
                           19 val)))))))
 
-  ;; Decode one symbol from flattened Huffman table descriptor meta ((base << 8) | rmask) on cur into slot 19.
+  ;; Decode one symbol from flattened Huffman table descriptor meta ((base << 10) | rmask) on cur into slot 19.
   (def br-cur-flat-decode ((src str) (slen i64) (cur !i64-vec) (flat i32-vec) (meta i64)) -> !i64-vec
-    (let ((base (fxshr meta 8)) (rmask (fxand meta 255)))
+    (let ((base (fxshr meta 10)) (rmask (fxand meta 1023)))
       (if (fx= rmask 0)
         (let ((work (i64-vec-ref cur 3)))
           (if (fx< work 1)
@@ -783,17 +790,19 @@
                    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set c1 1 (fxshr bb bits)) 2 (fx- bc bits))
                                              3 (fx- work 1))
                                 19 (fxshr e 5))))
-                ((fx< bc 8) (i64-vec-set c1 19 -2))
                 (t
-                 (let* ((sbits (fx- bits 16))
-                        (e2 (i32-vec-ref flat (fx+ base (fx+ (fxshr e 5)
-                                                             (fxand (fxshr bb 8) (fx- (fxshl 1 sbits) 1))))))
-                        (tot (fx+ 8 (fxand e2 31))))
-                   (if (fx> tot bc)
+                 (let ((sh (if (fx= rmask 1023) 10 8)))
+                   (if (fx< bc sh)
                      (i64-vec-set c1 19 -2)
-                     (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set c1 1 (fxshr bb tot)) 2 (fx- bc tot))
-                                               3 (fx- work 1))
-                                  19 (fxshr e2 5))))))))))))
+                     (let* ((sbits (fx- bits 16))
+                            (e2 (i32-vec-ref flat (fx+ base (fx+ (fxshr e 5)
+                                                                 (fxand (fxshr bb sh) (fx- (fxshl 1 sbits) 1))))))
+                            (tot (fx+ sh (fxand e2 31))))
+                       (if (fx> tot bc)
+                         (i64-vec-set c1 19 -2)
+                         (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set c1 1 (fxshr bb tot)) 2 (fx- bc tot))
+                                                   3 (fx- work 1))
+                                      19 (fxshr e2 5))))))))))))))
 
   ;; Decode one symbol from two-level Huffman table ht on linear cursor cur into slot 19 (-1 work, -2 huff-eof).
   (def br-cur-huff-decode ((src str) (slen i64) (cur !i64-vec) (ht HuffTable)) -> !i64-vec
@@ -852,7 +861,7 @@
                 (rem-aux (let ((r (fx- (brbits-max-aux st1) (brbits-aux st1)))) (if (fx< r 0) 0 r)))
                 ((f0 !i32-vec) (grow-flat-buf flat off need (fx+ need rem-aux)))
                 ((f1 !i32-vec) (copy-i32-slice (hufftable-table ht) f0 0 sz off))
-                ((in1 !i32-vec) (i32-vec-set info i (fxor (fxshl off 8) rmask))))
+                ((in1 !i32-vec) (i32-vec-set info i (fxor (fxshl off 10) rmask))))
            (read-trees-flat-loop st1 (fx+ i 1) count alpha need f1 in1))))))
 
   ;; Decode count prefix codes directly into (flat-table . info-vec) capped by remaining aux headroom.
@@ -878,7 +887,7 @@
                   (cap1 (if (fx> cap0 cap-lim) cap-lim cap0)))
              (read-trees-flat-loop st 0 count alpha 0 (i32-vec-make cap1 0) (i32-vec-make count 0))))))))
 
-  ;; Rewrite context-map indices cmap[i..n) to packed (base << 8) | rmask descriptors from info (OOB-safe).
+  ;; Rewrite context-map indices cmap[i..n) to packed (base << 10) | rmask descriptors from info (OOB-safe).
   (def- pack-cmap-loop ((cmap i32-vec) (info i32-vec) (ilen i64) (i i64) (n i64) (dst !i32-vec)) -> i32-vec
     (if (fx>= i n)
       dst
@@ -939,17 +948,17 @@
       (read-cmodes-loop (i32-vec-make n 0) st (br-safe-slen st) 0 n
                         (brbits-pos st) (brbits-bb st) (brbits-bc st) (brbits-work st))))
 
-  ;; Forward 7-byte word copy loop (valid whenever dst-i - src-i >= 7, including overlapping matches).
-  (def- copy-fwd-u56 ((out !u8-vec) (src-i i64) (dst-i i64) (rem i64)) -> !u8-vec
+  ;; Forward 8-byte word copy loop (valid whenever dst-i - src-i >= 8, including overlapping matches).
+  (def- copy-fwd-u64 ((out !u8-vec) (src-i i64) (dst-i i64) (rem i64)) -> !u8-vec
     (cond
-      ((fx>= rem 14)
-       (let* (((o0 !u8-vec) (u8-vec-set-u56 out dst-i (u8-vec-u56-at out src-i)))
-              ((o1 !u8-vec) (u8-vec-set-u56 o0 (fx+ dst-i 7) (u8-vec-u56-at o0 (fx+ src-i 7)))))
-         (copy-fwd-u56 o1 (fx+ src-i 14) (fx+ dst-i 14) (fx- rem 14))))
-      ((fx>= rem 7)
-       (copy-fwd-u56 (u8-vec-set-u56 out dst-i (u8-vec-u56-at out src-i)) (fx+ src-i 7) (fx+ dst-i 7) (fx- rem 7)))
+      ((fx>= rem 16)
+       (let* (((o0 !u8-vec) (u8-vec-set-u64 out dst-i (u8-vec-u64-at out src-i)))
+              ((o1 !u8-vec) (u8-vec-set-u64 o0 (fx+ dst-i 8) (u8-vec-u64-at o0 (fx+ src-i 8)))))
+         (copy-fwd-u64 o1 (fx+ src-i 16) (fx+ dst-i 16) (fx- rem 16))))
+      ((fx>= rem 8)
+       (copy-fwd-u64 (u8-vec-set-u64 out dst-i (u8-vec-u64-at out src-i)) (fx+ src-i 8) (fx+ dst-i 8) (fx- rem 8)))
       ((fx>= rem 4)
-       (copy-fwd-u56 (u8-vec-set-u32 out dst-i (u8-vec-u32-at out src-i)) (fx+ src-i 4) (fx+ dst-i 4) (fx- rem 4)))
+       (copy-fwd-u64 (u8-vec-set-u32 out dst-i (u8-vec-u32-at out src-i)) (fx+ src-i 4) (fx+ dst-i 4) (fx- rem 4)))
       ((fx>= rem 2)
        (let (((o0 !u8-vec) (u8-vec-set-u16 out dst-i (u8-vec-u16-at out src-i))))
          (if (fx= rem 3) (u8-vec-set o0 (fx+ dst-i 2) (u8-vec-ref o0 (fx+ src-i 2))) o0)))
@@ -994,14 +1003,14 @@
       (t out)))
 
   ;; Overlap-exact word-wide backref copy valid for all dist = dst-i - src-i >= 1 (uses SIMD fill for dist == 1,
-  ;; packed u32/u16 repeat for dist == 2/3, and forward u32/u56 word copies for dist >= 4/7), with O(1) entry guard.
+  ;; packed u32/u16 repeat for dist == 2/3, and forward u32/u64 word copies for dist >= 4/8), with O(1) entry guard.
   (def br-copy-backref-4 ((out !u8-vec) (src-i i64) (dst-i i64) (rem i64)) -> !u8-vec
     (let ((olen (u8-vec-len out))
           (dist (fx- dst-i src-i)))
       (cond
         ((or (fx<= rem 0) (fx< src-i 0) (fx<= dist 0) (fx> dst-i olen) (fx> rem (fx- olen dst-i)))
          out)
-        ((fx>= dist 7) (copy-fwd-u56 out src-i dst-i rem))
+        ((fx>= dist 8) (copy-fwd-u64 out src-i dst-i rem))
         ((fx>= dist 4) (copy-fwd-u32 out src-i dst-i rem))
         ((fx= dist 1) (u8-vec-fill out dst-i rem (u8-vec-ref out src-i)))
         ((fx= dist 2)
