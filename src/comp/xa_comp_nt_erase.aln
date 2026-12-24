@@ -2045,7 +2045,7 @@
             (if (fx= (map-len (car sc)) 0)
               fn
               (let ((r (xa-air-fsf-rw-blks blks 0 nb (car sc) (cdr sc) nil nil)))
-                (if (not (cdr r)) fn (xa-air-opt-l-cfg-dce (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn fn (car r)))))))))))))
+                (if (not (cdr r)) fn (xa-air-opt-keep-arena fn (xa-air-opt-l-cfg-dce (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn fn (car r))))))))))))))
 ;; Loop-cold & exit-block rematerialization of preheader length loads (`xa-air-opt-remat-cold-len-fn`).
 (def- xa-air-rcl-loop-union (rpo hm preds-m rn loop-m)
   (if (null rpo)
@@ -2246,8 +2246,7 @@
     (if (or (not (xa-air-opt-loop-enabled-p fn)) (xa-air-v-has-attr-p at "opt-size")
             (xa-air-v-has-attr-p at "tgt-wasm") (fx< nb 4) (fx> nb 512) (not (xa-air-r2-has-lh-p blks 0 nb))
             (not (xa-air-rcl-has-cold-p blks 0 nb)) (not (xa-air-rcl-has-vlen-u blks 0 nb nil 0 0 vt))
-            (not (xa-air-r4-no-reg-p blks 0 nb)) (xa-air-opt-has-handler-p blks 0 nb)
-            (xa-air-cs-has-aexit-p blks 0 nb))
+            (not (xa-air-r4-no-reg-p blks 0 nb)))
       fn
       (let* ((bi (xa-air-fn-blkidx fn))
              (pri (xa-air-opt-blks-pri blks bi))

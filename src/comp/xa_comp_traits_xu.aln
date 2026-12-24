@@ -2636,7 +2636,7 @@
       fn
       (let* ((uc (xa-air-urf-cnt-blks blks 0 nb (map)))
              (r (xa-air-u64f-blks blks 0 nb uc (xa-air-fn-valtbl fn) 0 nil nil)))
-        (if (not (cdr r)) fn (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn (car r))))))))
+        (if (not (cdr r)) fn (xa-air-opt-keep-arena fn (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn (car r)))))))))
 ;; ============================================================================
 ;; Pass 2: General `(l.sar (l.select c a b) 3)` & Untagged `val` Select Fold (-O2)
 ;; ============================================================================

@@ -1847,6 +1847,27 @@
                    (list (cdr sp) "i64" (list rf))))))
       (xa-air-uiv2-rw-ps (cdr ps) (fx+ j 1) sel-pos (cons np acc)))))
 
+;; Splits `insts` after its first arena boundary, returning `(reversed-segment rest boundary-p)`.
+(def- xa-air-uiv2-split-arena (insts acc)
+  (cond ((null insts) (list acc nil nil))
+        ((xa-air-opt-arena-barrier-p (xa-air-opt-licm-opstr (xa-air-inst-op (car insts)))) (list (cons (car insts) acc) (cdr insts) t))
+        (t (xa-air-uiv2-split-arena (cdr insts) (cons (car insts) acc)))))
+;; Applies `lsub` to a reversed segment, moving it in order onto the front of `out`.
+(def- xa-air-uiv2-subst-rseg (rseg lsub out)
+  (if (null rseg) out (xa-air-uiv2-subst-rseg (cdr rseg) lsub (cons (xa-air-opt-subst-inst (car rseg) lsub) out))))
+;; Re-tags the used params once per arena segment: a val built before a boundary may be dead after it.
+;; `out` holds the finished segments reversed, so the whole block stays linear. Returns `(insts term tid)`.
+(def- xa-air-uiv2-seg-mat (insts tm sel-nm valtbl (tid i64) out)
+  (let* ((sp (xa-air-uiv2-split-arena insts nil)) (rseg (nth 0 sp)) (more (nth 2 sp))
+         (seg (reverse rseg)) (u0 (xa-air-uiv2-used-il seg sel-nm (cons (map) nil)))
+         (u1 (if (or more (null tm)) u0 (xa-air-uiv2-used-ops (xa-air-term-args tm) sel-nm u0)))
+         (none (null (cdr u1)))
+         (mr (if none (list nil (map) tid) (xa-air-uiv2-blk-mat (reverse (cdr u1)) sel-nm valtbl tid nil (map))))
+         (lsub (nth 1 mr))
+         (seg1 (if none seg (xa-air-r1-prepend-list (nth 0 mr) (xa-air-uiv2-subst-rseg rseg lsub nil)))))
+    (if more (xa-air-uiv2-seg-mat (nth 1 sp) tm sel-nm valtbl (nth 2 mr) (xa-rev-prepend seg1 out))
+      (list (if (null out) seg1 (reverse (xa-rev-prepend seg1 out))) (if none tm (xa-air-opt-subst-term tm lsub)) (nth 2 mr)))))
+
 ;;; ============================================================================
 ;;; Spill-Promotion Multi-Slot 56-Bit CFG Dataflow Helpers (relocated from xa_be_x64_peep_b for <= 3000 LOC cap)
 ;;; ============================================================================

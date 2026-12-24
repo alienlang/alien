@@ -2318,17 +2318,14 @@
              (xa-air-l-term-succs (cdr args) blkidx acc))))
         (t (xa-air-l-term-succs (cdr args) blkidx acc))))))
 
-;; Extract exceptional CFG successors from `h.catch.enter` instructions in a block.
+;; Extract the CFG successors of `h.catch.enter` and `h.case` instructions in a block.
 (def- xa-air-l-catch-succs ((insts vec) (i i64) (n i64) blkidx acc)
   (if (fx>= i n)
     acc
-    (let* ((inst (vec-ref insts i)) (op (vec-ref inst 2)))
-      (if (if (stringp op) (and (fx= (len op) 13) (fx= (byte op 0) 104) (equal op "h.catch.enter")) (equal (str op) "h.catch.enter"))
-        (let* ((args (vec-ref inst 3))
-               (a0 (if (pairp args) (car args) nil))
-               (b (if (and (pairp a0) (eq (car a0) 'blk-ref)) (get blkidx (cadr a0)) nil)))
-          (xa-air-l-catch-succs insts (fx+ i 1) n blkidx (if (null b) acc (cons b acc))))
-        (xa-air-l-catch-succs insts (fx+ i 1) n blkidx acc)))))
+    (let* ((inst (vec-ref insts i)) (op0 (vec-ref inst 2)) (op (if (stringp op0) op0 (str op0))))
+      (xa-air-l-catch-succs insts (fx+ i 1) n blkidx
+        (if (and (fx>= (len op) 6) (fx= (byte op 0) 104) (or (equal op "h.catch.enter") (equal op "h.case")))
+          (xa-air-l-term-succs (vec-ref inst 3) blkidx acc) acc)))))
 
 ;; Collect all CFG successor block indices of a block from both `h.catch.enter` handlers and its terminator.
 (def- xa-air-l-blk-succs (blk blkidx)

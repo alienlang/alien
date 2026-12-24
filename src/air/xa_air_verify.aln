@@ -2114,8 +2114,8 @@
            (e3 (nth 1 dres))
            (fmask1 (nth 2 dres))
            (is-catch-ent (or (not (fx= (fxand flags 128) 0)) (equal opstr "h.catch.enter")))
-           ;; Track each catch op so CFG/region checks can skip only provably empty work.
-           (b32 (if is-catch-ent 32 0))
+           ;; Track each catch and h.case op so CFG/region checks can skip only provably empty work.
+           (b32 (if (or is-catch-ent (equal opstr "h.case")) 32 0))
            (b64 (if (or (not (fx= (fxand flags 256) 0)) (equal opstr "h.catch.exit")) 64 0))
            (b1 (if (or (not (fx= (fxand flags 96) 0)) (equal opstr "h.arena.enter") (equal opstr "h.arena.exit")) 1 0))
            (is-ptr-op (xa-air-v-tok-in-p opstr "|l.alloc|l.alloc.fill|l.addr|l.tag|"))
@@ -2784,8 +2784,9 @@
              (s0 (xa-sb-get-val 0 succs-m))
              (rpo (xa-air-v-dfs-rpo-loop (list (cons 0 s0)) (xa-sb-put 0 t (map)) nil succs-m))
              (rpo-num (xa-air-v-build-rpo-num rpo 0 (map)))
-             (idom (xa-air-opt-idom-s-run rpo preds-m rpo-num))
-             (e6 (xa-air-v-check-dom-blks blocks 0 nb rpo-num valtbl idom htargets-m fn-name e5))
+             (e6 (if (fx= (fxand feat-mask 32) 0)
+                   (xa-air-v-check-dom-blks blocks 0 nb rpo-num valtbl (xa-air-opt-idom-s-run rpo preds-m rpo-num) htargets-m fn-name e5)
+                   (xa-air-v-check-dom-split blocks nb blkidx rpo-num valtbl htargets-m fn-name e5)))
              (uses-m (if (not (fx= (fxand feat-mask 24) 0))
                        (xa-air-v-count-fn-uses blocks 0 nb valtbl (map))
                        (map)))
@@ -2794,7 +2795,7 @@
              ;; rpo-num for reachability and read missing region stacks as nil.
              (rres (if (and (null e7) (fx= (fxand feat-mask 225) 0))
                      (cons (map) e7)
-                     (xa-air-v-check-regions-cfg-ext fn ordered-vars
+                     (xa-air-v-check-regions-cfg-ext fn
                        (not (fx= (fxand feat-mask 1) 0))
                        (not (fx= (fxand feat-mask 128) 0))
                        succs-m e7)))

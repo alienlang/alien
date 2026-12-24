@@ -1821,23 +1821,15 @@
   (let* ((pr (xa-air-r1-push-pinned v i n nil)) (p (car pr)) (a1 (xa-rev-prepend xs (cdr pr))))
     (xa-air-opt-ll-vec-slice v p n a1)))
 
-(def- xa-air-r1-subst-insts ((insts vec) (i i64) (n i64) sm acc)
-  (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
-    (let* ((ins (vec-ref insts i)) (nas (xa-air-opt-subst-ops (xa-air-inst-args ins) sm nil)))
-      (xa-air-r1-subst-insts insts (fx+ i 1) n sm
-        (cons (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins) nas
-                (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)) acc)))))
-
+;; Apply a region-checked sink plan, renaming uses of cloned definitions in each destination.
 (def xa-air-r1-sink-apply ((blocks vec) (b i64) (nb i64) edits sink-m csub-m acc)
   (if (fx>= b nb) (xa-air-list-to-vec (reverse acc))
     (let* ((b0 (if (has edits b) (get edits b) (vec-ref blocks b)))
            (snk (get sink-m b)) (csm (get csub-m b))
            (i0 (xa-air-blk-insts b0))
-           (i1 (if (null csm) i0 (xa-air-r1-subst-insts i0 0 (vec-len i0) csm nil)))
+           (i1 (if (null csm) i0 (xa-air-opt-subst-insts-if-changed i0 0 (vec-len i0) csm)))
            (t0 (xa-air-blk-term b0))
-           (t1 (if (or (null csm) (null t0)) t0
-                 (xa-air-mk-term (xa-air-term-op t0) (xa-air-opt-subst-ops (xa-air-term-args t0) csm nil)
-                   (xa-air-term-src t0) (xa-air-term-attrs t0))))
+           (t1 (if (or (null csm) (null t0)) t0 (xa-air-opt-subst-term t0 csm)))
            (i2 (if (null snk) i1 (xa-air-r1-prepend-vec snk i1 0 (vec-len i1) (reverse snk))))
            (b1 (if (and (null snk) (null csm)) b0
                  (xa-air-mk-blk b (xa-air-blk-name b0) (xa-air-blk-params b0) i2 t1 (xa-air-blk-attrs b0)))))
@@ -1857,7 +1849,7 @@
                   (let* ((frefs (xa-air-uiv-fact-refs fn blocks 0 nb (xa-air-dbp-mark-pfacts (xa-air-fn-params fn) (map))))
                          (r (xa-air-r1-sink-blks blocks (reverse rpo) cold-m um frefs vt (map) (map) (map) (map) (map) nil)))
                     (if (not (nth 3 r)) fn
-                      (xa-air-opt-rebuild-fn fn (xa-air-r1-sink-apply blocks 0 nb (nth 0 r) (nth 1 r) (nth 2 r) nil)))))))))))))
+                      (xa-air-r1-sink-commit fn (nth 0 r) (nth 1 r) (nth 2 r)))))))))))))
 
 (def xa-air-opt-r1-sink-cold-fn (fn)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn

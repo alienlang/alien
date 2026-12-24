@@ -1833,13 +1833,15 @@
     (t (let ((d (xa-air-r1-edges-derive edges j k def-m nil)))
          (if (not (null d)) (cons k d) (xa-air-r1-find-k (fx+ k 1) np j edges def-m))))))
 
-(def- xa-air-r1-find-phi-pair ((j i64) (np i64) ps (insts vec) edges def-m)
+;; Finds a param derived from another, skipping val params when `raw-only`.
+(def- xa-air-r1-find-phi-pair ((j i64) (np i64) ps (insts vec) edges def-m (raw-only bool))
   (if (fx>= j np) nil
     (let* ((pjn (xa-air-v-dst-name (nth j ps)))
-           (hit (if (xa-air-r1-pinned-uses-var-p insts 0 (vec-len insts) pjn)
+           (hit (if (or (and raw-only (equal (str (xa-air-v-param-type (nth j ps))) "val"))
+                        (xa-air-r1-pinned-uses-var-p insts 0 (vec-len insts) pjn))
                   nil
                   (xa-air-r1-find-k 0 np j edges def-m))))
-      (if (not (null hit)) (list j (car hit) (cdr hit)) (xa-air-r1-find-phi-pair (fx+ j 1) np ps insts edges def-m)))))
+      (if (not (null hit)) (list j (car hit) (cdr hit)) (xa-air-r1-find-phi-pair (fx+ j 1) np ps insts edges def-m raw-only)))))
 
 (def- xa-air-r1-dedup-ops (tas tnm (drop-j i64) acc)
   (if (null tas) (reverse acc)
@@ -1863,14 +1865,14 @@
            (nblk (xa-air-mk-blk b (xa-air-blk-name blk) ps1 i1 tm1 at1)))
       (xa-air-r1-dedup-apply blocks (fx+ b 1) nb tid tnm drop-j pins-list (cons nblk acc)))))
 
-(def- xa-air-r1-dedup-scan ((blocks vec) (b i64) (nb i64) in-m def-m vt)
+(def- xa-air-r1-dedup-scan ((blocks vec) (b i64) (nb i64) in-m def-m vt (raw-only bool))
   (if (fx>= b nb) nil
     (let* ((blk (vec-ref blocks b)) (ps (xa-air-blk-params blk)) (np (xa-list-len ps)) (es (get in-m b)))
       (if (or (fx= b 0) (fx< np 2) (null es) (eq es 'sw)
               (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "loop-header"))
-        (xa-air-r1-dedup-scan blocks (fx+ b 1) nb in-m def-m vt)
-        (let ((hit (xa-air-r1-find-phi-pair 0 np ps (xa-air-blk-insts blk) es def-m)))
-          (if (null hit) (xa-air-r1-dedup-scan blocks (fx+ b 1) nb in-m def-m vt)
+        (xa-air-r1-dedup-scan blocks (fx+ b 1) nb in-m def-m vt raw-only)
+        (let ((hit (xa-air-r1-find-phi-pair 0 np ps (xa-air-blk-insts blk) es def-m raw-only)))
+          (if (null hit) (xa-air-r1-dedup-scan blocks (fx+ b 1) nb in-m def-m vt raw-only)
             (let* ((j (nth 0 hit)) (k (nth 1 hit)) (spec (nth 2 hit))
                    (pj (nth j ps)) (pk (nth k ps)) (pjn (xa-air-v-dst-name pj)) (pkn (xa-air-v-dst-name pk))
                    (pins-l (cond
@@ -1887,6 +1889,7 @@
               (list b (xa-air-blk-name blk) j pins-l))))))))
 
 ;; Iterate up to `rounds` passes eliminating redundant derived block parameters in `fn`.
+;; With arenas val params are kept: rebuilding one in the join could shorten its lifetime.
 (def- xa-air-r1-dedup-loop (fn (rounds i64))
   (if (fx<= rounds 0) fn
     (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
@@ -1894,7 +1897,9 @@
         (let* ((blkidx (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
                (in-m (xa-air-r1-collect-in blocks 0 nb blkidx (map)))
                (def-m (xa-air-r1-defm-blks blocks 0 nb (map)))
-               (hit (xa-air-r1-dedup-scan blocks 1 nb in-m def-m vt)))
+               (hit0 (xa-air-r1-dedup-scan blocks 1 nb in-m def-m vt nil))
+               (hit (if (or (null hit0) (not (xa-air-opt-has-arena-p blocks 0 nb))) hit0
+                      (xa-air-r1-dedup-scan blocks 1 nb in-m def-m vt t))))
           (if (null hit) fn
             (let ((nfn (xa-air-opt-l-cfg-dce
                          (xa-air-opt-rebuild-fn fn
@@ -2266,6 +2271,41 @@
       (xa-air-r1-sbr-blks blocks (cdr rrpo) nb lm um idom lh-m vt raw-m (nth 1 r) (nth 2 r) (nth 3 r)
         (if bchg (put sunk-from b t) sunk-from) ed1 (or chg bchg)))))
 
+;; Edits only delete instructions. Barriers before the first deletion do not constrain the move.
+(def- xa-air-r1-sink-first-edit ((iv vec) (kept vec) (i i64)) -> i64
+  (if (and (fx< i (vec-len kept)) (eq (vec-ref iv i) (vec-ref kept i)))
+    (xa-air-r1-sink-first-edit iv kept (fx+ i 1)) i))
+
+;; Sinks prepend at block entry. Walk clean paths from all sources, then propagate from the successors
+;; of every encountered barrier. A single tainted path to any destination vetoes the entire plan.
+;; Separate visited sets keep joins and backedges linear and catch exits followed by re-entry.
+(def- xa-air-r1-sink-crosses-p ((blocks vec) bi sinks todo seen pending crossed)
+  (cond
+    ((null todo) (and (pairp pending) (xa-air-r1-sink-crosses-p blocks bi sinks pending (map) nil t)))
+    ((has seen (car todo)) (xa-air-r1-sink-crosses-p blocks bi sinks (cdr todo) seen pending crossed))
+    ((and crossed (has sinks (car todo))) t)
+    (t (let* ((b (car todo)) (blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk))
+              (ss (xa-air-opt-blk-succs-opt blk bi nil)) (seen1 (put seen b t)))
+         (if (and (not crossed) (xa-air-opt-blk-arena-p iv 0 (vec-len iv)))
+           (xa-air-r1-sink-crosses-p blocks bi sinks (cdr todo) seen1 (append ss pending) nil)
+           (xa-air-r1-sink-crosses-p blocks bi sinks (append ss (cdr todo)) seen1 pending crossed))))))
+
+;; Check each source suffix once, then follow normal edges only (reject nonlocal control flow up front).
+(def- xa-air-r1-sink-sources-ok-p ((blocks vec) bi edits sinks srcs todo)
+  (if (null srcs) (not (xa-air-r1-sink-crosses-p blocks bi sinks todo (map) nil nil))
+    (let* ((b (car srcs)) (blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk))
+           (start (xa-air-r1-sink-first-edit iv (xa-air-blk-insts (get edits b)) 0)))
+      (and (not (xa-air-opt-blk-arena-p iv start (vec-len iv)))
+           (xa-air-r1-sink-sources-ok-p blocks bi edits sinks (cdr srcs) (append (xa-air-opt-blk-succs-opt blk bi nil) todo))))))
+
+;; Even h.const with no val inputs can define a val killed at exit. Check only actual motion plans.
+(def xa-air-r1-sink-commit (fn edits sink-m csub-m)
+  (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (bi (xa-air-fn-blkidx fn)))
+    (if (and (xa-air-opt-has-arena-p blocks 0 nb)
+             (or (null bi) (xa-air-opt-has-handler-p blocks 0 nb) (xa-air-opt-licm-blks-hcase-p blocks 0 nb)
+                 (not (xa-air-r1-sink-sources-ok-p blocks bi edits sink-m (map-keys edits) nil)))) fn
+      (xa-air-opt-rebuild-fn fn (xa-air-r1-sink-apply blocks 0 nb edits sink-m csub-m nil)))))
+
 ;; Run one branch-sinking round moving pure non-val computations toward their dominating use LCA.
 (def- xa-air-opt-r1-sink-br-once (fn)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (blkidx (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn)))
@@ -2293,7 +2333,7 @@
                       (let* ((raw-m (xa-air-r3sd-raw-blks rpo blocks vt (map)))
                              (r (xa-air-r1-sbr-blks blocks (reverse rpo) nb lm um idom lh-m vt raw-m (map) (map) (map) (map) (map) nil)))
                         (if (not (nth 3 r)) fn
-                          (xa-air-opt-rebuild-fn fn (xa-air-r1-sink-apply blocks 0 nb (nth 0 r) (nth 1 r) (nth 2 r) nil)))))))))))))))
+                          (xa-air-r1-sink-commit fn (nth 0 r) (nth 1 r) (nth 2 r)))))))))))))))
 
 ;; === R1-F: Exact `l.ult`-guarded `(l.sar (l.add (l.shl x 3) (i 8*K)) 3) -> (l.add x (i K))` for `sw(x)<=61, 1<=K<=16, lim<2^56` ===
 ;; True when `v` is proven in `[0, 2^56)` (directly in `len-m` or saturating `l.select (l.uge ln rhs) (l.sub ln rhs) 0`).

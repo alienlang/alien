@@ -297,6 +297,23 @@
     (and (not (null out))
          (fx= (xa-air-opt-loop-st-count (xa-air-fn-blocks out) 0 (vec-len (xa-air-fn-blocks out)) op 0) 0))))
 
+;; Both GVN and select CSE should merge duplicates within a scope, but neither across entry nor across exit.
+(def- xa-air-opt-st-arena-availability ()
+  (let* ((src (cat "(air-module m (func f ((x i64) (y i64) (c b1) (v val)) -> (i64) "
+                   "(attrs (effects read write alloc move hp trap) loop-opt) "
+                   "(block e ((x i64) (y i64) (c b1) (v val)) "
+                   "(= (p0 b1) (l.lt x y)) (= (s0 i64) (l.select c x y)) (h.arena.enter) "
+                   "(= (p1 b1) (l.lt x y)) (= (s1 i64) (l.select c x y)) "
+                   "(= (p2 b1) (l.lt x y)) (= (s2 i64) (l.select c x y)) (= (r val) (h.arena.exit v)) "
+                   "(= (p3 b1) (l.lt x y)) (= (s3 i64) (l.select c x y)) (ret s3))))"))
+         (p (xa-air-parse-str src)))
+    (and (car p) (car (xa-air-verify-mod (cdr p)))
+         (let* ((fn (car (xa-air-mod-funcs (cdr p)))) (bs (xa-air-fn-blocks fn))
+                (gv (xa-air-opt-gvn-jt bs (xa-air-fn-blkidx fn) nil nil (xa-air-fn-valtbl fn) nil nil))
+                (sel (xa-air-r2ss-blks bs 0 1 (map) nil nil)))
+           (and (fx= (xa-air-opt-loop-st-count (car gv) 0 1 "l.lt" 0) 3)
+                (fx= (xa-air-opt-loop-st-count (car sel) 0 1 "l.select" 0) 3))))))
+
 ;; Runs the loop-pass self-test: versioned, reduced and unrolled fixtures change as expected, the negative ones stay,
 ;; and the transformed module passes the privileged AIR verifier. Returns nil on success or the failing check names.
 (def xa-air-opt-loop-selftest ()
@@ -307,6 +324,7 @@
              (m (nth 1 r)))
         (xa-air-opt-licm-st-fails
           (list
+            (xa-air-opt-licm-st-check (xa-air-opt-st-arena-availability) "arena-availability")
             (xa-air-opt-licm-st-check (nth 2 r) "loop-fixture-verify")
             (xa-air-opt-licm-st-check (nth 3 r) "loop-out-verify")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_bce" "l.ult") 1) "loop-bce-check-gone")

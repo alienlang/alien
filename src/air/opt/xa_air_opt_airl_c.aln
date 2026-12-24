@@ -1779,7 +1779,7 @@
 
 ;; Public AIR-L pass: convert small pure-ALU diamonds, triangles, and 2-ret diamonds into branchless `l.select`.
 (def xa-air-opt-l-ifconv-fn (fn)
-  (if (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "loop-opt")) fn (xa-air-opt-l-ifconv-iter fn 6)))
+  (if (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "loop-opt")) fn (xa-air-opt-keep-arena fn (xa-air-opt-l-ifconv-iter fn 6))))
 
 ;;; ============================================================================
 ;;; 10. AIR-L Algebraic Folds (OR-Mask Merge, Shifted Bit-Test, Disjoint Bit-Test
