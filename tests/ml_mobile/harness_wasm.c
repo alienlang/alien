@@ -48,24 +48,24 @@ void hx_puts(int fd, const char *s) {
     hx_js_write(fd, s, hx_len(s));
 }
 
-long hx_read_file(const char *path, char **out) {
+int64_t hx_read_file(const char *path, char **out) {
     (void)path;
     (void)out;
     return -1;
 }
 
 /* WebAssembly linear memory has no guard pages; harnesses fall back to static/linear buffers. */
-void *hx_guarded(size_t bytes) {
+void *hx_guarded(uint64_t bytes) {
     (void)bytes;
     return 0;
 }
 
-void *hx_guarded_lead(size_t bytes) {
+void *hx_guarded_lead(uint64_t bytes) {
     (void)bytes;
     return 0;
 }
 
-void hx_guarded_free(void *ptr, size_t bytes, int lead) {
+void hx_guarded_free(void *ptr, uint64_t bytes, int lead) {
     (void)ptr;
     (void)bytes;
     (void)lead;

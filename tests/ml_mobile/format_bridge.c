@@ -1,4 +1,4 @@
-/* Minimal C11 ABI pin & size_t bridge for Pure-Alien format/plan harness (rt_format_core.aln)
+/* Minimal C11 ABI pin & static-slot bridge for Pure-Alien format/plan harness (rt_format_core.aln)
  * across hosted x86-64, AArch64, and Wasm32. */
 #include "ampk_internal.h"
 #include "ampk_plan.h"
@@ -26,17 +26,12 @@ static ampk_diag g_fh_diag;
 
 uint32_t fh_prefix_info_size(void);
 uint32_t fh_diag_size(void);
-void *fh_guarded(uint32_t bytes, int32_t lead);
-void fh_guarded_free(void *ptr, uint32_t bytes, int32_t lead);
 void *fh_alloc_untyped(int32_t slot, uint32_t bytes);
-int64_t fh_read_file(const char *path, void *out_ptr8);
 int32_t fh_plan_call(const void *plan, uint64_t pllen, const void *mem, uint64_t mlen,
                      const void *ten, uint64_t tlen, const void *pi, void *work, uint32_t r1_ws, void *diag);
 
 uint32_t fh_prefix_info_size(void) { return (uint32_t)sizeof(ampk_prefix_info); }
 uint32_t fh_diag_size(void) { return (uint32_t)sizeof(ampk_diag); }
-void *fh_guarded(uint32_t bytes, int32_t lead) { return lead ? hx_guarded_lead(bytes) : hx_guarded(bytes); }
-void fh_guarded_free(void *ptr, uint32_t bytes, int32_t lead) { hx_guarded_free(ptr, bytes, lead); }
 void *fh_alloc_untyped(int32_t slot, uint32_t bytes) {
 #if defined(__wasm__)
     if (slot == 0) return bytes <= sizeof g_fh_pre ? g_fh_pre : 0;
@@ -58,9 +53,6 @@ void *fh_alloc_untyped(int32_t slot, uint32_t bytes) {
     (void)slot;
     return hx_alloc_untyped(bytes);
 #endif
-}
-int64_t fh_read_file(const char *path, void *out_ptr8) {
-    char *p = 0; long n = hx_read_file(path, &p); *(void **)out_ptr8 = p; return (int64_t)n;
 }
 int32_t fh_plan_call(const void *plan, uint64_t pllen, const void *mem, uint64_t mlen,
                      const void *ten, uint64_t tlen, const void *pi, void *work, uint32_t r1_ws, void *diag) {

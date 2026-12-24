@@ -62,20 +62,20 @@ static inline size_t hx_len(const char *s) {
 /* Write a NUL-terminated string to fd 1 (stdout) or 2 (stderr). */
 void hx_puts(int fd, const char *s);
 
-/* Read a whole file into a static buffer, NUL-terminated; returns its length, or -1 on any error. */
-long hx_read_file(const char *path, char **out);
+/* Fixed-width Alien ABI on every target, including Wasm32: read a whole static-buffer file, or return -1. */
+int64_t hx_read_file(const char *path, char **out);
 
 /* bytes accessible bytes ending flush against a trailing PROT_NONE guard page (or NULL if unsupported). */
-void *hx_guarded(size_t bytes);
+void *hx_guarded(uint64_t bytes);
 
 /* bytes accessible bytes starting flush after a leading PROT_NONE guard page (or NULL if unsupported). */
-void *hx_guarded_lead(size_t bytes);
+void *hx_guarded_lead(uint64_t bytes);
 
 /* Allocate untyped workspace storage (mmap on hosted/AArch64; unused on wasm32). */
 void *hx_alloc_untyped(size_t bytes);
 
 /* Release a mapping acquired via hx_guarded (lead=0), hx_guarded_lead (lead=1), or hx_alloc_untyped (lead=0). */
-void hx_guarded_free(void *ptr, size_t bytes, int lead);
+void hx_guarded_free(void *ptr, uint64_t bytes, int lead);
 
 /* Allocate a zeroed C-facing scratch buffer (independent heap redzones on hosted builds). */
 void *hx_buf_alloc(uint32_t bytes);

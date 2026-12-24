@@ -6,8 +6,9 @@
   (export kh-harness-run native-buf-alloc native-buf-free native-guarded-alloc native-guarded-free)
 
   (extern-c x-puts "hx_puts" ((fd i32) (s c-str)) -> void)
-  (extern-c x-guarded "kh_guarded" ((bytes u32)) -> c-ptr)
-  (extern-c x-guarded-free "kh_guarded_free" ((ptr c-ptr) (bytes u32)) -> void)
+  ;; Fixed-width guard ABI on every target; Wasm passes its own scratch allocator instead.
+  (extern-c x-guarded "hx_guarded" ((bytes u64)) -> c-ptr)
+  (extern-c x-guarded-free "hx_guarded_free" ((ptr c-ptr) (bytes u64) (lead i32)) -> void)
   (extern-c x-buf-alloc "hx_buf_alloc" ((bytes u32)) -> c-ptr)
   (extern-c x-buf-free "hx_buf_free" ((ptr c-ptr) (bytes u32)) -> void)
   (extern-c x-ap-bytes "kh_ap_bytes" () -> u32)
@@ -459,11 +460,11 @@
   ;; Release one buffer via native hx_buf_free (no-op for NULL).
   (def native-buf-free ((p int) (n i64)) -> i64 !ffi (if (not (= p 0)) (x-buf-free p n) nil) 0)
 
-  ;; Allocate one trailing-guarded input buffer via native kh_guarded.
+  ;; Allocate one trailing-guarded input buffer via native hx_guarded.
   (def native-guarded-alloc ((n i64)) -> int !ffi (x-guarded n))
 
-  ;; Release one trailing-guarded input buffer via native kh_guarded_free (no-op for NULL).
-  (def native-guarded-free ((p int) (n i64)) -> i64 !ffi (if (not (= p 0)) (x-guarded-free p n) nil) 0)
+  ;; Release one trailing-guarded input buffer via native hx_guarded_free (no-op for NULL).
+  (def native-guarded-free ((p int) (n i64)) -> i64 !ffi (if (not (= p 0)) (x-guarded-free p n 0) nil) 0)
 
   ;; Release all 10 individually allocated C-facing scratch buffers in reverse acquisition order.
   (def- release-scratch ((free-fn (fn (int i64) i64 !ffi)) (aux0 int) (aux1 int) (out-f int) (wq3 int) (wh3 int)
