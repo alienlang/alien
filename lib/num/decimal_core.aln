@@ -18,9 +18,7 @@
           dec-to-integral dec-to-int dec-normalize dec-same-quantum round-coef ctx-ok-p etiny etop
           dec-mul-exact dec-from-f64 dec-to-f64 strip-zeros ctx-work max-emax)
 
-  ;; ---------------------------------------------------------------------------
-  ;; Types
-  ;; ---------------------------------------------------------------------------
+  ;; --- Types ---
 
   ;; 4-field canonical finite decimal (40 bytes: identical size to original Dec, zero GC bloat!).
   ;;   - meta: sign | (nd << 1)   (sign in bit 0, decimal digit count nd >= 1 in bits 1..59)
@@ -107,9 +105,7 @@
                   (self self (+ i 1) (* x 10) (cons (str x) acc))))))
       (go go 0 1 nil)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Limits and contexts
-  ;; ---------------------------------------------------------------------------
+  ;; --- Limits and contexts ---
 
   ;; The largest exponent bound a context may carry (libmpdec MAX_EMAX on 64-bit hosts).
   (def max-emax () -> int 999999999999999999)
@@ -231,9 +227,7 @@
         (fx+ (fx- emax p) 1)
         (+ (- emax p) 1))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Powers of ten and digit counts
-  ;; ---------------------------------------------------------------------------
+  ;; --- Powers of ten and digit counts ---
 
   ;; 10^0 .. 10^330 as one constant vector.
   (def- p10tab () -> (vec int) (p10-table 330))
@@ -358,9 +352,7 @@
           (strip-step (/ c p) (- maxk k) (+ done k) k)
           (strip-step c maxk done (if (fx= k 16) 4 (if (fx= k 4) 1 0)))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Rounding and the context fit (Python Decimal._fix)
-  ;; ---------------------------------------------------------------------------
+  ;; --- Rounding and the context fit (Python Decimal._fix) ---
 
   ;; Whether a truncated coefficient q with a nonzero dropped part must be incremented; cmp compares the
   ;; dropped part with half a unit (-1 below, 0 exactly half, 1 above). Shared by fixnum and BigInt paths.
@@ -543,9 +535,7 @@
        (r/Ok (mk-dec-int sign c e nd)))
       (t (dec-fix-slow ctx sign c e nd))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Construction and inspection
-  ;; ---------------------------------------------------------------------------
+  ;; --- Construction and inspection ---
 
   ;; An exact Dec from a trusted triple (c >= 0); the digit count is computed.
   (def dec-make ((sign i64) (c int) (e int)) -> Dec (mk-dec-int sign c e (ndigits c)))
@@ -602,9 +592,7 @@
   ;; The value with its sign cleared, exact (zero BigInt materialization).
   (def dec-copy-abs ((d Dec)) -> Dec (make-dec (fxand (dec-meta d) -2) (dec-hi d) (dec-lo d) (dec-ex d)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Parsing
-  ;; ---------------------------------------------------------------------------
+  ;; --- Parsing ---
 
   ;; True for the ASCII whitespace bytes Python's str.strip removes.
   (def- ws-p ((b i64)) -> bool (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
@@ -853,63 +841,77 @@
                (finish-parse-2limb ctx sgn hi0 lo0 sig (fx- ex (if (fx< frac 0) 0 frac)))))))
         (t (dec-parse-slow ctx s)))))
 
-  ;; Parses s and fits it to ctx like Python's Context.create_decimal: 4-register SWAR4 fast path for non-zero-prefixed <=36d literals.
+  ;; Straight-line 18-byte SWAR8+SWAR8+SWAR2 ASCII digit decoder for s[i..i+18): returns >= 0 or -1 on non-digit.
+  (def- parse-18-swar ((s str) (i i64)) -> i64
+    (let* ((w0 (bytes-u64-at s i)) (d0 (u64- w0 3472328296227680304))
+           (w1 (bytes-u64-at s (fx+ i 8))) (d1 (u64- w1 3472328296227680304))
+           (ok8 (u64= (u64-and (u64-or (u64-or w0 (u64-xor d0 (u64+ w0 5063812098665367110)))
+                                      (u64-or w1 (u64-xor d1 (u64+ w1 5063812098665367110))))
+                               9259542123273814144) 0))
+           (w2 (bytes-u16-at s (fx+ i 16))) (c0 (fx- (fxand w2 255) 48)) (c1 (fx- (fxshr w2 8) 48)))
+      (if (and ok8 (fx>= c0 0) (fx<= c0 9) (fx>= c1 0) (fx<= c1 9))
+        (let* ((m0a (u64-and (u64-shr (u64* d0 2561) 8) 71777214294589695))
+               (m0b (u64-and (u64-shr (u64* m0a 6553601) 16) 281470681808895))
+               (v0 (ix (u64->i64 (u64-and (u64+ (u64* (u64-and m0b 65535) 10000) (u64-shr m0b 32)) 134217727))))
+               (m1a (u64-and (u64-shr (u64* d1 2561) 8) 71777214294589695))
+               (m1b (u64-and (u64-shr (u64* m1a 6553601) 16) 281470681808895))
+               (v1 (ix (u64->i64 (u64-and (u64+ (u64* (u64-and m1b 65535) 10000) (u64-shr m1b 32)) 134217727)))))
+          (fx+ (fx* (fx+ (fx* v0 100000000) v1) 100) (fx+ (fx* c0 10) c1)))
+        -1)))
+
+  ;; Parses s and fits it to ctx like Python's Context.create_decimal: 1-digit-dot + straight-line 18B SWAR8 fast path!
   (def dec-parse ((ctx DecCtx) (s str)) -> (r/Result Dec str)
     (let ((n (len s)))
       (if (and (fx= (decctx-fast ctx) 1) (fx> n 0) (fx<= n 64)
                (fx<= n (declimits-max-chars (decctx-lim ctx)))
                (fx>= (declimits-max-digits (decctx-lim ctx)) 36))
-        (let* ((b0 (byte s 0))
-               (sgn (if (fx= b0 45) 1 0))
+        (let* ((b0 (byte s 0)) (sgn (if (fx= b0 45) 1 0))
                (i0 (if (or (fx= b0 45) (fx= b0 43)) 1 0)))
           (cond
             ((fx>= i0 n) (dec-parse-slow ctx s))
             ((let ((c0 (byte s i0))) (and (fx>= c0 49) (fx<= c0 57)))
-             (let ((lim1 (let ((l0 (fx+ i0 18))) (if (fx< l0 n) l0 n))))
-               (bind ((j1 i64) (lo1 i64)) (scan-dig-swar s i0 lim1 0)
-                 (let ((n1 (fx- j1 i0)))
-                   (cond
-                     ((fx= j1 n) (fix2-fast-fx ctx sgn 0 lo1 0 n1))
-                     ((fx= (byte s j1) 46)
-                      (let ((p1 (fx+ j1 1)))
-                        (if (fx<= (fx- n p1) 18)
-                          (bind ((j2 i64) (lo2 i64)) (scan-dig-swar s p1 n 0)
-                            (let ((frac (fx- j2 p1)))
-                              (cond
-                                ((not (fx= j2 n)) (parse-2limb-gen ctx s sgn i0 n))
-                                ((fx= frac 0) (fix2-fast-fx ctx sgn 0 lo1 0 n1))
-                                ((fx<= (fx+ n1 frac) 18)
-                                 (fix2-fast-fx ctx sgn 0 (fx+ (fx* lo1 (vec-ref (p10fix-tab) frac)) lo2) (fx- 0 frac) (fx+ n1 frac)))
-                                (t (bind ((hi i64) (lo i64)) (pack-2limb lo1 lo2 frac)
-                                     (fix2-fast-fx ctx sgn hi lo (fx- 0 frac) (fx+ n1 frac)))))))
-                          (let* ((rem1 (fx- 18 n1)) (lim2 (fx+ p1 rem1)))
-                            (bind ((j2 i64) (lo2 i64)) (scan-dig-swar s p1 lim2 lo1)
-                              (if (fx= j2 lim2)
-                                (let ((lim3 (let ((l3 (fx+ j2 18))) (if (fx< l3 n) l3 n))))
-                                  (bind ((j3 i64) (lo3 i64)) (scan-dig-swar s j2 lim3 0)
-                                    (if (fx= j3 n)
-                                      (finish-parse-2limb ctx sgn lo2 lo3 (fx+ n1 (fx- j3 p1)) (fx- p1 j3))
-                                      (parse-2limb-gen ctx s sgn i0 n))))
-                                (parse-2limb-gen ctx s sgn i0 n)))))))
-                     (t (parse-2limb-gen ctx s sgn i0 n)))))))
+             (bind ((j1 i64) (lo1 i64))
+               (if (and (fx< (fx+ i0 1) n) (fx= (byte s (fx+ i0 1)) 46))
+                 (values (fx+ i0 1) (fx- (byte s i0) 48))
+                 (scan-dig-swar s i0 (let ((l0 (fx+ i0 18))) (if (fx< l0 n) l0 n)) 0))
+               (let ((n1 (fx- j1 i0)))
+                 (cond
+                   ((fx= j1 n) (fix2-fast-fx ctx sgn 0 lo1 0 n1))
+                   ((fx= (byte s j1) 46)
+                    (let* ((p1 (fx+ j1 1)) (frac (fx- n p1)) (tot (fx+ n1 frac)))
+                      (cond
+                        ((fx= frac 0) (fix2-fast-fx ctx sgn 0 lo1 0 n1))
+                        ((fx<= tot 18)
+                         (bind ((j2 i64) (lo2 i64)) (scan-dig-swar s p1 n lo1)
+                           (if (fx= j2 n) (fix2-fast-fx ctx sgn 0 lo2 (fx- 0 frac) tot) (parse-2limb-gen ctx s sgn i0 n))))
+                        ((and (fx<= tot 36) (fx>= frac 18))
+                         (let ((split (fx- n 18)))
+                           (bind ((j2 i64) (hi i64)) (scan-dig-swar s p1 split lo1)
+                             (let ((lo (if (fx= j2 split) (parse-18-swar s split) -1)))
+                               (if (fx>= lo 0) (fix2-fast-fx ctx sgn hi lo (fx- 0 frac) tot) (parse-2limb-gen ctx s sgn i0 n))))))
+                        ((fx<= tot 36)
+                         (bind ((j2 i64) (lo2 i64)) (scan-dig-swar s p1 n 0)
+                           (if (fx= j2 n)
+                             (bind ((hi i64) (lo i64)) (pack-2limb lo1 lo2 frac)
+                               (fix2-fast-fx ctx sgn hi lo (fx- 0 frac) tot))
+                             (parse-2limb-gen ctx s sgn i0 n))))
+                        (t (parse-2limb-gen ctx s sgn i0 n)))))
+                   (t (parse-2limb-gen ctx s sgn i0 n))))))
             ((and (fx= (byte s i0) 48) (fx< (fx+ i0 1) n) (fx= (byte s (fx+ i0 1)) 46))
              (let* ((p0 (fx+ i0 2))
-                    (p1 (if (and (fx< p0 n) (fx= (byte s p0) 48)) (skip-ascii-zeros s (fx+ p0 1) n) p0)))
-               (if (fx= p1 n)
-                 (dec-fix-2 ctx sgn 0 0 (fx- p0 n) 1)
-                 (let ((lim1 (let ((l1 (fx+ p1 18))) (if (fx< l1 n) l1 n))))
-                   (bind ((j1 i64) (lo1 i64)) (scan-dig-swar s p1 lim1 0)
-                     (let ((n1 (fx- j1 p1)))
-                       (cond
-                         ((fx= n1 0) (parse-2limb-gen ctx s sgn i0 n))
-                         ((fx= j1 n) (fix2-fast-fx ctx sgn 0 lo1 (fx- p0 n) n1))
-                         ((fx= n1 18)
-                          (let ((lim2 (let ((l2 (fx+ j1 18))) (if (fx< l2 n) l2 n))))
-                            (bind ((j2 i64) (lo2 i64)) (scan-dig-swar s j1 lim2 0)
-                              (if (fx= j2 n)
-                                (finish-parse-2limb ctx sgn lo1 lo2 (fx+ 18 (fx- j2 j1)) (fx- p0 n))
-                                (parse-2limb-gen ctx s sgn i0 n)))))
-                         (t (parse-2limb-gen ctx s sgn i0 n)))))))))
+                    (p1 (if (and (fx< p0 n) (fx= (byte s p0) 48)) (skip-ascii-zeros s (fx+ p0 1) n) p0))
+                    (rem (fx- n p1)))
+               (cond
+                 ((fx= p1 n) (dec-fix-2 ctx sgn 0 0 (fx- p0 n) 1))
+                 ((fx<= rem 18)
+                  (bind ((j1 i64) (lo1 i64)) (scan-dig-swar s p1 n 0)
+                    (if (fx= j1 n) (fix2-fast-fx ctx sgn 0 lo1 (fx- p0 n) rem) (parse-2limb-gen ctx s sgn i0 n))))
+                 ((fx<= rem 36)
+                  (let ((split (fx- n 18)))
+                    (bind ((j1 i64) (hi i64)) (scan-dig-swar s p1 split 0)
+                      (let ((lo (if (fx= j1 split) (parse-18-swar s split) -1)))
+                        (if (fx>= lo 0) (fix2-fast-fx ctx sgn hi lo (fx- p0 n) rem) (parse-2limb-gen ctx s sgn i0 n))))))
+                 (t (parse-2limb-gen ctx s sgn i0 n)))))
             (t (parse-2limb-gen ctx s sgn i0 n))))
         (dec-parse-slow ctx s))))
 
@@ -922,9 +924,7 @@
             ((or (> e 1000000000000000000) (< e -1000000000000000000)) (r/Err "decimal: limit: exponent out of range"))
             (t (r/Ok (mk-dec-int sgn coef e nd))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Formatting
-  ;; ---------------------------------------------------------------------------
+  ;; --- Formatting ---
 
   ;; Appends n ASCII '0' bytes to sb in 8-byte chunks.
   (def- push-zeros ((sb !strbuf) (n i64)) -> !strbuf
@@ -1026,9 +1026,7 @@
   ;; The scientific string (an alias of dec-to-sci, Python's str()).
   (def dec-format ((d Dec)) -> str (dec-to-sci d))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Sign operations
-  ;; ---------------------------------------------------------------------------
+  ;; --- Sign operations ---
 
   ;; Python's unary plus: the value fitted to ctx, with -0 becoming 0 except under ROUND_FLOOR (zero-BigInt for <=36d).
   (def dec-plus ((ctx DecCtx) (d Dec)) -> (r/Result Dec str)
@@ -1057,9 +1055,7 @@
   (def dec-abs ((ctx DecCtx) (d Dec)) -> (r/Result Dec str)
     (if (fx= (dec-sign d) 1) (dec-neg ctx d) (dec-plus ctx d)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Addition and subtraction
-  ;; ---------------------------------------------------------------------------
+  ;; --- Addition and subtraction ---
 
   ;; Pads the nonzero side of a zero + x sum to exponent max(min exponent, ex - prec - 1) and fits it.
   (def- add-zero ((ctx DecCtx) (sign i64) (c int) (e int) (nd i64) (emin-both int)) -> (r/Result Dec str)
@@ -1158,66 +1154,66 @@
 
   ;; Zero-swap base-10^18 add/sub for two nonzero <=35-digit Dec with guaranteed (dec-ex top) > (dec-ex oth).
   (def- add-2limb-gt ((ctx DecCtx) (top Dec) (oth Dec) (flags i64)) -> (r/Result Dec str)
-    (let* ((ts (fxand flags 1))
-           (os (fxand (fxshr flags 1) 1))
-           (nz (fxshr flags 2))
-           (th (dec-hi top))
-           (tl (d-lo-fx top))
-           (tn (d-nd top))
-           (te (ix (dec-ex top)))
-           (oh0 (dec-hi oth))
-           (ol0 (d-lo-fx oth))
-           (on0 (d-nd oth))
-           (oe0 (ix (dec-ex oth)))
+    (let* ((ts (fxand flags 1)) (os (fxand (fxshr flags 1) 1)) (nz (fxshr flags 2))
+           (th (dec-hi top)) (tl (d-lo-fx top)) (tn (d-nd top)) (te (ix (dec-ex top)))
+           (oh0 (dec-hi oth)) (ol0 (d-lo-fx oth)) (on0 (d-nd oth)) (oe0 (ix (dec-ex oth)))
            (prec (decctx-prec ctx))
            (d (fx- (fx- tn prec) 2))
            (lim (fx+ te (if (fx< d -1) d -1)))
            (far (fx< (fx+ oe0 (fx- on0 1)) lim))
-           (oh (if far 0 oh0))
-           (ol (if far 1 ol0))
-           (oe (if far lim oe0))
-           (on (if far 1 on0))
+           (oh (if far 0 oh0)) (ol (if far 1 ol0)) (oe (if far lim oe0)) (on (if far 1 on0))
            (sh (fx- te oe)))
       (cond
-        ((and (fx= ts os) (fx= tn prec) (fx>= prec 19) (fx<= prec 35) (fx>= sh 1) (fx<= sh 17)
+        ((and (fx= tn prec) (fx>= prec 19) (fx<= prec 35) (fx>= sh 1) (fx<= sh 17)
               (fx<= (fx- on sh) prec) (fx>= te (decctx-etiny-v ctx)) (fx< te (decctx-etop-v ctx)))
-         (let* ((pt (p10fix-tab))
-                (p (vec-ref pt sh))
-                (pc (vec-ref pt (fx- 18 sh)))
-                (dm (vec-ref (div-magic-tab) sh))
-                (ds (fx- (byte (div-shift-str) sh) 48))
+         (let* ((pt (p10fix-tab)) (p (vec-ref pt sh)) (pc (vec-ref pt (fx- 18 sh)))
+                (dm (vec-ref (div-magic-tab) sh)) (ds (fx- (byte (div-shift-str) sh) 48))
                 (qh (if (fx= oh 0) 0 (fxshr (fxmulhi (fxshr oh sh) dm) ds)))
                 (ql0 (fxshr (fxmulhi (fxshr ol sh) dm) ds))
                 (rl (fx- ol (fx* ql0 p)))
                 (ql (if (fx= oh 0) ql0 (fx+ (fx* (fx- oh (fx* qh p)) pc) ql0)))
-                (l0 (fx+ (fx- tl 1000000000000000000) ql))
-                (cy (if (fx>= l0 0) 1 0))
-                (sl (if (fx= cy 1) l0 (fx+ l0 1000000000000000000)))
-                (shh (fx+ (fx+ th qh) cy))
                 (plim (vec-ref pt (fx- prec 18))))
-           (if (fx< shh plim)
-             (if (fx= rl 0) (r/Ok (mk-dec-2 ts shh sl te prec))
-               (let* ((h (fxshr p 1)) (cmp (cond ((fx< rl h) -1) ((fx= rl h) 0) (t 1))))
-                 (if (bump-2-fast (decctx-rnd ctx) ts sl cmp)
-                   (let* ((sl1 (fx+ sl 1)) (cy2 (fx= sl1 1000000000000000000))
-                          (sh1 (if cy2 (fx+ shh 1) shh)) (sl2 (if cy2 0 sl1)))
-                     (if (fx= sh1 plim) (r/Ok (mk-dec-2 ts (div-10 sh1) 0 (fx+ te 1) prec))
-                       (r/Ok (mk-dec-2 ts sh1 sl2 te prec))))
-                   (r/Ok (mk-dec-2 ts shh sl te prec)))))
-             (let* ((qh2 (div-10 shh))
-                    (rh2 (fx- shh (fx* qh2 10)))
-                    (ql2a (div-10 sl))
-                    (d0 (fx- sl (fx* ql2a 10)))
-                    (ql2 (fx+ (fx* rh2 100000000000000000) ql2a))
-                    (cmp (cond ((fx< d0 5) -1) ((fx> d0 5) 1) ((fx= rl 0) 0) (t 1))))
+           (if (fx= ts os)
+             (let* ((l0 (fx+ (fx- tl 1000000000000000000) ql)) (cy (if (fx>= l0 0) 1 0))
+                    (sl (if (fx= cy 1) l0 (fx+ l0 1000000000000000000))) (shh (fx+ (fx+ th qh) cy)))
+               (if (fx< shh plim)
+                 (if (fx= rl 0) (r/Ok (mk-dec-2 ts shh sl te prec))
+                   (let* ((h (fxshr p 1)) (cmp (cond ((fx< rl h) -1) ((fx= rl h) 0) (t 1))))
+                     (if (bump-2-fast (decctx-rnd ctx) ts sl cmp)
+                       (let* ((sl1 (fx+ sl 1)) (cy2 (fx= sl1 1000000000000000000))
+                              (sh1 (if cy2 (fx+ shh 1) shh)) (sl2 (if cy2 0 sl1)))
+                         (if (fx= sh1 plim) (r/Ok (mk-dec-2 ts (div-10 sh1) 0 (fx+ te 1) prec))
+                           (r/Ok (mk-dec-2 ts sh1 sl2 te prec))))
+                       (r/Ok (mk-dec-2 ts shh sl te prec)))))
+                 (let* ((qh2 (div-10 shh)) (rh2 (fx- shh (fx* qh2 10)))
+                        (ql2a (div-10 sl)) (d0 (fx- sl (fx* ql2a 10)))
+                        (ql2 (fx+ (fx* rh2 100000000000000000) ql2a))
+                        (cmp (cond ((fx< d0 5) -1) ((fx> d0 5) 1) ((fx= rl 0) 0) (t 1))))
+                   (cond
+                     ((and (fx= d0 0) (fx= rl 0)) (r/Ok (mk-dec-2 ts qh2 ql2 (fx+ te 1) prec)))
+                     ((bump-2-fast (decctx-rnd ctx) ts ql2 cmp)
+                      (let ((ql3 (fx+ ql2 1)))
+                        (if (fx= ql3 1000000000000000000) (r/Ok (mk-dec-2 ts (fx+ qh2 1) 0 (fx+ te 1) prec))
+                          (r/Ok (mk-dec-2 ts qh2 ql3 (fx+ te 1) prec)))))
+                     (t (r/Ok (mk-dec-2 ts qh2 ql2 (fx+ te 1) prec)))))))
+             (let* ((rb (if (fx= rl 0) 0 1)) (l0 (fx- (fx- tl ql) rb)) (bw (if (fx< l0 0) 1 0))
+                    (dl (if (fx= bw 1) (fx+ l0 1000000000000000000) l0))
+                    (dh (fx- (fx- th qh) bw)) (pmin (vec-ref pt (fx- prec 19))))
                (cond
-                 ((and (fx= d0 0) (fx= rl 0))
-                  (r/Ok (mk-dec-2 ts qh2 ql2 (fx+ te 1) prec)))
-                 ((bump-2-fast (decctx-rnd ctx) ts ql2 cmp)
-                  (let ((ql3 (fx+ ql2 1)))
-                    (if (fx= ql3 1000000000000000000) (r/Ok (mk-dec-2 ts (fx+ qh2 1) 0 (fx+ te 1) prec))
-                      (r/Ok (mk-dec-2 ts qh2 ql3 (fx+ te 1) prec)))))
-                 (t (r/Ok (mk-dec-2 ts qh2 ql2 (fx+ te 1) prec))))))))
+                 ((fx< dh pmin)
+                  (if (and (fx<= (fx+ tn sh) 35) (fx<= on 35))
+                    (bind ((nh i64) (nl i64)) (shl-2limb th tl sh)
+                      (sub-diff-2limb ctx (fxor (fxshl nh 3) (fxor (fxshl nz 2) ts)) nl oh ol oe))
+                    (add-2limb-big-fb ctx top ts oth os nz)))
+                 ((fx= rl 0) (r/Ok (mk-dec-2 ts dh dl te prec)))
+                 (t
+                  (let* ((rem (fx- p rl)) (h (fxshr p 1))
+                         (cmp (cond ((fx< rem h) -1) ((fx= rem h) 0) (t 1))))
+                    (if (bump-2-fast (decctx-rnd ctx) ts dl cmp)
+                      (let ((dl1 (fx+ dl 1)))
+                        (if (fx= dl1 1000000000000000000) (r/Ok (mk-dec-2 ts (fx+ dh 1) 0 te prec))
+                          (r/Ok (mk-dec-2 ts dh dl1 te prec))))
+                      (r/Ok (mk-dec-2 ts dh dl te prec))))))))))
         ((and (fx<= (fx+ tn sh) 35) (fx<= on 35))
          (bind ((nh i64) (nl i64)) (shl-2limb th tl sh)
            (if (fx= ts os) (add-same-2limb ctx (fxor (fxshl nh 2) ts) nl oh ol oe)
@@ -1290,9 +1286,7 @@
   (def dec-sub ((ctx DecCtx) (a Dec) (b Dec)) -> (r/Result Dec str)
     (add-signed ctx a (fx- 1 (d-sgn b)) b))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Multiplication, fused multiply-add, division
-  ;; ---------------------------------------------------------------------------
+  ;; --- Multiplication, fused multiply-add, division ---
 
   ;; The exact product (no rounding): sign xor, coefficient product, exponent sum.
   (def dec-mul-exact ((a Dec) (b Dec)) -> Dec
@@ -1552,7 +1546,7 @@
               (bind ((q4 i64) (rem4 i64)) (div9-step-1 (fx+ (fx* rem3 1000000000) r0) d3 inv-m)
                 (values (fx+ (fx* q1 1000000000) q2) (fx+ (fx* q3 1000000000) q4) rem4 0 0 0))))))))
 
-  ;; 4-GP-arg packed 2-limb base-10^9 step via 4-cycle fxmulhi (zero FP, zero TLS spills, branchless borrow!).
+  ;; 4-GP-arg packed 2-limb base-10^9 step via 4-cycle fxmulhi (zero FP, zero TLS spills, parallel ILP div-1e9!).
   (def- div9-step-2 ((r43p i64) (r2 i64) (d32 i64) (inv-m i64)) -> (values i64 i64)
     (let* ((r4 (fxshr r43p 30)) (r3 (fxand r43p 1073741823))
            (qf (fxshr (fxmulhi (fx+ (fx* r4 1000000000) r3) inv-m) 17))
@@ -1579,7 +1573,7 @@
             (bind ((q4 i64) (a4 i64)) (div9-step-2 a3 0 d32 inv-m)
               (values (fx+ (fx* q1 1000000000) q2) (fx+ (fx* q3 1000000000) q4) (fxshr a4 30) (fxand a4 1073741823) 0 0)))))))
 
-  ;; 6-GP-arg low-pressure limb-by-limb packed 4-limb base-10^9 step via 4-cycle fxmulhi (zero FP, zero TLS/stack spills!).
+  ;; 6-GP-arg low-pressure limb-by-limb packed 4-limb base-10^9 step via 4-cycle fxmulhi (4-way parallel div-1e9 ILP!).
   (def- div9-step-4 ((r43p i64) (r21 i64) (r0 i64) (d32 i64) (d10 i64) (inv-m i64)) -> (values i64 i64 i64)
     (let* ((r4 (fxshr r43p 30)) (r3 (fxand r43p 1073741823))
            (qf (fxshr (fxmulhi (fx+ (fx* r4 1000000000) r3) inv-m) 17))
@@ -1645,7 +1639,8 @@
                    (steps (if (fx>= prec 28) 4 3))
                    (k0 (if (fx= steps 4) (fx- prec 27) (fx- prec 18)))
                    (sh0 (fx+ (fx- k0 1) adj)))
-              (bind ((r4 i64) (r3 i64) (r2 i64) (r1 i64) (r0 i64)) (shl4-9 a3 a2 a1 a0 sh0)
+              (bind ((r4 i64) (r3 i64) (r2 i64) (r1 i64) (r0 i64))
+                (if (fx= sh0 0) (values 0 a3 a2 a1 a0) (shl4-9 a3 a2 a1 a0 sh0))
                 (bind ((qh i64) (ql i64) (x3 i64) (x2 i64) (_x1 i64) (_x0 i64))
                   (div9-run-1 (fx+ (fx* r4 1000000000) r3) r2 r1 (fxor (fxshl (fx- steps 3) 30) r0) d3 inv-m)
                   (if (and (fx= x3 0) (fx= x2 0))
@@ -1668,7 +1663,7 @@
                  (a1 (if (fx= al 0) 0 (div-1e9 al))) (a0 (if (fx= al 0) 0 (fx- al (fx* a1 1000000000))))
                  (d3 (div-1e9 bh)) (d2 (fx- bh (fx* d3 1000000000)))
                  (d1 (if (fx= bl 0) 0 (div-1e9 bl))) (d0 (if (fx= bl 0) 0 (fx- bl (fx* d1 1000000000))))
-                 (adj (if (or (fx> a3 d3) (and (fx= a3 d3) (fx>= (cmp4-9 a3 a2 a1 a0 d3 d2 d1 d0) 0))) 0 1))
+                 (adj (if (or (fx> ah bh) (and (fx= ah bh) (fx>= al bl))) 0 1))
                  (eq (fx- (fx- (fx+ ideal (fx- na nb)) (fx- prec 1)) adj)))
             (if (or (fx< eq (decctx-etiny-v ctx)) (fx> eq (decctx-etop-v ctx)))
               (div-nonzero-big ctx s a b)
@@ -1676,7 +1671,8 @@
                      (steps (if (fx>= prec 28) 4 3))
                      (k0 (if (fx= steps 4) (fx- prec 27) (fx- prec 18)))
                      (sh0 (fx+ (fx- k0 1) adj)))
-                (bind ((r4 i64) (r3 i64) (r2 i64) (r1 i64) (r0 i64)) (shl4-9 a3 a2 a1 a0 sh0)
+                (bind ((r4 i64) (r3 i64) (r2 i64) (r1 i64) (r0 i64))
+                (if (fx= sh0 0) (values 0 a3 a2 a1 a0) (shl4-9 a3 a2 a1 a0 sh0))
                   (bind ((qh i64) (ql i64) (x3 i64) (x2 i64) (x1 i64) (x0 i64))
                     (if (fx= bl 0)
                       (div9-run-2 steps (fxor (fxshl r4 30) r3) r2 (fxor (fxshl r1 30) r0) (fxor (fxshl d3 30) d2) inv-m)
@@ -1693,11 +1689,7 @@
 
   ;; a / b rounded to ctx (direct O(1) fast-ctx check + zero-BigInt 3/4-step base-10^9 full 2-limb division!).
   (def dec-div ((ctx DecCtx) (a Dec) (b Dec)) -> (r/Result Dec str)
-    (let* ((ha (dec-hi a))
-           (hb (dec-hi b))
-           (s (fxxor (d-sgn a) (d-sgn b)))
-           (ea (dec-ex a))
-           (eb (dec-ex b)))
+    (let* ((ha (dec-hi a)) (hb (dec-hi b)) (s (fxxor (d-sgn a) (d-sgn b))) (ea (dec-ex a)) (eb (dec-ex b)))
       (cond
         ((and (fx= (decctx-fast ctx) 1) (fx>= ha 0) (fx>= hb 0) (exp-safe-p ea) (exp-safe-p eb))
          (let ((la (d-lo-fx a)) (lb (d-lo-fx b)) (ideal (fx- (ix ea) (ix eb))) (prec (decctx-prec ctx)))
@@ -1764,9 +1756,7 @@
       (t (ok-let ((qr (divide-parts ctx a b)))
            (let ((q (car qr))) (dec-fix ctx (dec-sign q) (dec-coef q) (dec-ex q) (dec-nd q)))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Comparison
-  ;; ---------------------------------------------------------------------------
+  ;; --- Comparison ---
 
   ;; Shifts canonical 2-limb (hi, lo) left by sh (0..35) assuming nd + sh <= 36 into (values nh nl) without BigInt.
   (def- shl-2limb ((hi i64) (lo i64) (sh i64)) -> (values i64 i64)
@@ -1837,9 +1827,7 @@
   ;; The larger value (a on ties).
   (def dec-max ((a Dec) (b Dec)) -> Dec (if (fx< (dec-compare a b) 0) b a))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Quantize and integral values
-  ;; ---------------------------------------------------------------------------
+  ;; --- Quantize and integral values ---
 
   ;; Python's Decimal._rescale: d at exponent e (zero-BigInt base-10^18 rounding for all <= 36-digit Dec!).
   (def- rescale ((d Dec) (e int) (rnd Rounding)) -> Dec
@@ -1955,9 +1943,7 @@
   ;; True when both values have the same exponent.
   (def dec-same-quantum ((a Dec) (b Dec)) -> bool (= (dec-ex a) (dec-ex b)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; IEEE-754 conversion
-  ;; ---------------------------------------------------------------------------
+  ;; --- IEEE-754 conversion ---
 
   ;; The exact decimal value of a finite f64 (Python's Decimal(float)); Err for infinities and NaN.
   (def dec-from-f64 ((x f64)) -> (r/Result Dec str)
