@@ -143,12 +143,17 @@ EL1/EL0 AArch64 capstone design see
     `MADV_POPULATE_WRITE` (skipping loader-written `p_filesz` pages) + checked
     `KVM_PRE_FAULT_MEMORY` retry loop run in parallel across vCPU threads over disjoint owned ranges
     (page tables, active `PAL_META`, stack tops, `PT_LOAD`, contiguous owned queue blocks, SPSC
-    slabs, and minimal split heap working sets in both halt and poll modes), with `prefault_us`
-    measured across the parallel completion barrier and lazy post-prefault `MADV_HUGEPAGE` THP. In
-    both halt and poll modes, `vmm_lazy_bounds` backfills the remaining heap tail in `64 KiB` chunks
-    during idle gaps (via `halt_wait` in halt mode and vendor MMIO `0xf4` / `vmm_poll_backfill` in
-    poll mode, falling back to the guest's own EPT warmer when `KVM_PRE_FAULT_MEMORY` is
-    unavailable).
+    slabs, and per-vCPU heaps), with `prefault_us` measured across the parallel completion barrier.
+    Halt mode (`is_halt == 1`) and 1-vCPU poll (`ncpu == 1`) keep the minimal P4 split heap working
+    set (`< 2 MiB`) with post-prefault `MADV_HUGEPAGE` THP and `vmm_lazy_bounds` backfilling the
+    remaining heap tail in `64 KiB` chunks during idle gaps (via `halt_wait` in halt mode and vendor
+    MMIO `0xf4` / `vmm_poll_backfill` in 1-vCPU poll, falling back to the guest's own EPT warmer
+    when `KVM_PRE_FAULT_MEMORY` is unavailable). Multi-vCPU poll (`is_halt == 0 && ncpu >= 2`)
+    enables `MADV_HUGEPAGE` on `[q_gpa, mem_size)` before boot prefault and prefaults one 2 MiB THP
+    span + `24 KiB` ZC metadata per owned queue and `6 MiB` (`3 x 2 MiB` THP pages) per vCPU heap in
+    parallel (covering both I/O vCPUs and SPSC helpers), pre-completing `vmm_lazy_bounds`
+    (`start == end`, one initial `0xf4` probe replying `done=2`, zero steady-state bulk backfill
+    exits).
   - **Async TAP bring-up:** `setup_tap_queues` and per-queue `vhost_prepare` threads run
     asynchronously across all topologies, overlapping kernel validation, `vcpu_init`, and boot
     prefault.

@@ -7,7 +7,7 @@
 
 (module uk_alienweb
   (export
-    uk-main finish-spsc-one worker-run-one rdy-chain-commit rdy-chain-pop should-halt-p MAX-RDY-CHAIN)
+    uk-main finish-spsc-one worker-run-one try-local-w4-fast try-local-w4-fast-fn rdy-chain-commit rdy-chain-pop should-halt-p MAX-RDY-CHAIN)
 
   (import web.types :as wt)
   (import web.router :as wr)
@@ -303,6 +303,44 @@
   ;; Advance round-robin device start cursor modulo `ndev` (branchless-equivalent, zero division).
   (def- next-rr-dev ((cur i64) (ndev i64)) -> i64
     (let ((n (fx+ cur 1))) (if (fx>= n ndev) 0 n)))
+
+  ;; Single-parse local W4 fallback core for busy SPSC rings: pre-checks TX ring room (14 KiB) before rendering to
+  ;; avoid wasted work under backpressure, wraps rendering in `xa-try` so any exception writes HTTP 500 + close
+  ;; directly without re-invoking the renderer, and verifies exact `aos-tcp-tx-can-fit == 1` before writing + committing.
+  ;; Returns `(values status next-conn credit closed freed)`:
+  ;;   1 = sent + committed via `web-h1-conn-commit-fast`; 0 = skipped (caller falls back to `step-mv3`);
+  ;;  -1 = renderer threw; HTTP 500 + Connection: close written and finalized via `web-h1-conn-finish-partial-close`.
+  (def (try-local-w4-fast-fn !e) ((q-base i64) (q-len i64) (qp i64) (cid i64) (pg i64)
+                                  (cur h1/H1Conn) (credit h1/H1Credit) (opts h1/H1Opts) (now-ns i64)
+                                  (hh (list (pair str str))) (render-fn (fn (i64) wt/WebResp !e)))
+    -> (values i64 h1/H1Conn h1/H1Credit bool bool) (!ffi !try !e)
+    (if (not (fx= (aos-tcp-tx-can-fit qp (DEV-Q-LEN) cid 14000) 1))
+      (values 0 cur credit nil nil)
+      (let ((tr (xa-try (lambda () -> wt/WebResp (render-fn pg)))))
+        (if (not (and (vecp tr) (eq (at tr 0) 'ok)))
+          (let* ((err500 (h1/build-err-wire 500 "Internal Server Error"))
+                 (sent (tx-write-slice qp cid err500 0 (len err500))))
+            (mv-let (nc cr1 closed f1) (h1f/web-h1-conn-finish-partial-close cur credit opts now-ns err500 sent)
+              (values -1 nc cr1 closed f1)))
+          (let* ((resp (at tr 1))
+                 (body (match (wt/webresp-body resp) ((wt/RespHtml doc) (wh/safehtml-bytes doc)) (_ "")))
+                 (blen (len body))
+                 (head0 (h1f/web-h1-conn-cached-head cur opts hh blen)))
+            (if (and (not (null head0))
+                     (fx= (aos-tcp-tx-can-fit qp (DEV-Q-LEN) cid (fx+ (len head0) blen)) 1))
+              (let ((tot (fx+ (len head0) blen)))
+                (if (fx>= (tx-write3-cur q-base q-len head0 "" body) tot)
+                  (values 1 (h1f/web-h1-conn-commit-fast cur opts now-ns) credit nil nil)
+                  (values 0 cur credit nil nil)))
+              (values 0 cur credit nil nil)))))))
+
+  ;; Production single-parse local W4 fallback calling shared `bwh/w4-page-resp`.
+  (def try-local-w4-fast ((q-base i64) (q-len i64) (qp i64) (cid i64) (pg i64)
+                          (cur h1/H1Conn) (credit h1/H1Credit) (opts h1/H1Opts) (now-ns i64)
+                          (hh (list (pair str str))))
+    -> (values i64 h1/H1Conn h1/H1Credit bool bool) (!ffi !try)
+    (try-local-w4-fast-fn q-base q-len qp cid pg cur credit opts now-ns hh
+      (lambda ((p i64)) -> wt/WebResp (bwh/w4-page-resp hh (vec (cons "page" (str p)))))))
 
   ;; Complete one finished SPSC W4 render job `(w, seq)` on connection `(dev, cid)` with zero GC body copy on the fast path.
   ;; Returns `(values next-conn credit live-p clr-cwait freed)`.
@@ -689,39 +727,57 @@
                        conns live cwait (bmap-set sbusy slot t) credit peak-cred cred-waits rep-cur rep-pk rep-cw opts wall-off-s
                        now-ns env next-tmo-ns warm-p (fx+ served 1)
                        (PH-RDY) (fxand (fxshr nview 57) 7) rr-dev 0 nview d1 (fx+ work 1) idle-cnt freed handler write-fn write3-fn))))
-                (mv-let (nc cr1 consumed sfl hcalls)
-                  (h1f/web-h1-conn-step-mv3 cur credit opts rx-str 0 rx-len pfin now-ns env handler write-fn write3-fn)
-                  (let* ((closed (not (fx= (fxand sfl 4) 0)))
-                         (wc1 (and (not closed) (not (fx= (fxand sfl 2) 0))))
-                         (f1 (not (fx= (fxand sfl 8) 0)))
-                         (fl (fxor (fxand sfl 1) (if closed 2 0)))
-                         (nview (rdy-chain-commit q-base q-len m-base m-len ndev dev cid consumed hcalls fl work))
-                         (u1 (h1/h1credit-used-bytes cr1))
-                         (pk1 (if (fx> u1 peak-cred) u1 peak-cred))
-                         (cw1 (if wc1 (fx+ cred-waits 1) cred-waits))
-                         ((conns1 (!vec (? h1/H1Conn))) (vec-set conns slot (if closed nil nc)))
-                         ((live1 !i64-vec) (if closed (bmap-set live slot nil) live))
-                         ((cwait1 !i64-vec) (if (or wc1 (fx> cred-waits 0)) (bmap-set cwait slot wc1) cwait)))
-                    (cond
-                      (has-spsc
-                       (progn
-                         (if (fx>= nview 0) (aos-ring-flush qp (DEV-Q-LEN) mp (MMIO-STRIDE)))
-                         (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
-                           conns1 live1 cwait1 sbusy cr1 pk1 cw1 rep-cur rep-pk rep-cw opts wall-off-s
-                           now-ns env next-tmo-ns warm-p (fx+ served 1)
-                           (PH-SPSC-RDY) dev (next-rr-dev dev ndev) 0 nview 0 (if (fx>= nview 0) (fx+ work 1) work)
-                           idle-cnt (or freed f1) handler write-fn write3-fn)))
-                      ((fx< nview 0)
-                       (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
-                         conns1 live1 cwait1 sbusy cr1 pk1 cw1 rep-cur rep-pk rep-cw opts wall-off-s
-                         now-ns env next-tmo-ns warm-p (fx+ served 1)
-                         (PH-POLL) ndev (next-rr-dev dev ndev) 0 0 0 work idle-cnt (or freed f1) handler write-fn write3-fn))
-                      (t
-                       (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
-                         conns1 live1 cwait1 sbusy cr1 pk1 cw1 rep-cur rep-pk rep-cw opts wall-off-s
-                         now-ns env next-tmo-ns warm-p (fx+ served 1)
-                         (PH-RDY) (fxand (fxshr nview 57) 7) rr-dev 0 nview (fx+ did 1) (fx+ work 1) idle-cnt (or freed f1)
-                         handler write-fn write3-fn))))))))
+                (mv-let (lf-st lf-nc lf-cr lf-cl lf-fr)
+                  (if (fx>= pg-spsc 0)
+                    (try-local-w4-fast q-base q-len qp cid pg-spsc cur credit opts now-ns hh)
+                    (values 0 cur credit nil nil))
+                  (if (not (fx= lf-st 0))
+                    (let* ((fl (if (fx< lf-st 0) (if lf-cl 2 1) 0))
+                           (nview (rdy-chain-commit q-base q-len m-base m-len ndev dev cid rx-len 1 fl work))
+                           (u1 (h1/h1credit-used-bytes lf-cr))
+                           (pk1 (if (fx> u1 peak-cred) u1 peak-cred))
+                           ((conns1 (!vec (? h1/H1Conn))) (vec-set conns slot (if lf-cl nil lf-nc)))
+                           ((live1 !i64-vec) (if lf-cl (bmap-set live slot nil) live))
+                           ((cwait1 !i64-vec) (if lf-cl (bmap-set cwait slot nil) cwait)))
+                      (if (fx>= nview 0) (aos-ring-flush qp (DEV-Q-LEN) mp (MMIO-STRIDE)))
+                      (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
+                        conns1 live1 cwait1 sbusy lf-cr pk1 cred-waits rep-cur rep-pk rep-cw opts wall-off-s
+                        now-ns env next-tmo-ns warm-p (fx+ served 1)
+                        (PH-SPSC-RDY) dev (next-rr-dev dev ndev) 0 nview 0 (if (fx>= nview 0) (fx+ work 1) work)
+                        idle-cnt (or freed lf-fr) handler write-fn write3-fn))
+                    (mv-let (nc cr1 consumed sfl hcalls)
+                      (h1f/web-h1-conn-step-mv3 cur credit opts rx-str 0 rx-len pfin now-ns env handler write-fn write3-fn)
+                      (let* ((closed (not (fx= (fxand sfl 4) 0)))
+                             (wc1 (and (not closed) (not (fx= (fxand sfl 2) 0))))
+                             (f1 (not (fx= (fxand sfl 8) 0)))
+                             (fl (fxor (fxand sfl 1) (if closed 2 0)))
+                             (nview (rdy-chain-commit q-base q-len m-base m-len ndev dev cid consumed hcalls fl work))
+                             (u1 (h1/h1credit-used-bytes cr1))
+                             (pk1 (if (fx> u1 peak-cred) u1 peak-cred))
+                             (cw1 (if wc1 (fx+ cred-waits 1) cred-waits))
+                             ((conns1 (!vec (? h1/H1Conn))) (vec-set conns slot (if closed nil nc)))
+                             ((live1 !i64-vec) (if closed (bmap-set live slot nil) live))
+                             ((cwait1 !i64-vec) (if (or wc1 (fx> cred-waits 0)) (bmap-set cwait slot wc1) cwait)))
+                        (cond
+                          (has-spsc
+                           (progn
+                             (if (fx>= nview 0) (aos-ring-flush qp (DEV-Q-LEN) mp (MMIO-STRIDE)))
+                             (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
+                               conns1 live1 cwait1 sbusy cr1 pk1 cw1 rep-cur rep-pk rep-cw opts wall-off-s
+                               now-ns env next-tmo-ns warm-p (fx+ served 1)
+                               (PH-SPSC-RDY) dev (next-rr-dev dev ndev) 0 nview 0 (if (fx>= nview 0) (fx+ work 1) work)
+                               idle-cnt (or freed f1) handler write-fn write3-fn)))
+                          ((fx< nview 0)
+                           (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
+                             conns1 live1 cwait1 sbusy cr1 pk1 cw1 rep-cur rep-pk rep-cw opts wall-off-s
+                             now-ns env next-tmo-ns warm-p (fx+ served 1)
+                             (PH-POLL) ndev (next-rr-dev dev ndev) 0 0 0 work idle-cnt (or freed f1) handler write-fn write3-fn))
+                          (t
+                           (serve-loop q-base q-len m-base m-len s-ptr s-len vcpu ndev nw halt-p kick1-p has-spsc nqueues ncpu hh
+                             conns1 live1 cwait1 sbusy cr1 pk1 cw1 rep-cur rep-pk rep-cw opts wall-off-s
+                             now-ns env next-tmo-ns warm-p (fx+ served 1)
+                             (PH-RDY) (fxand (fxshr nview 57) 7) rr-dev 0 nview (fx+ did 1) (fx+ work 1) idle-cnt (or freed f1)
+                             handler write-fn write3-fn))))))))))
            (t
             (mv-let (nc cr1 lv1 wc1 f1)
               (step-slot-slow q-base q-len qp dev cid cur credit opts now-ns wall-off-s handler write-fn)
@@ -844,11 +900,13 @@
           (aos-fatal q-ptr (DEV-Q-LEN) -22)
           (let* ((nq (aos-pal-nqueues 65536))
                  (nh (fx- (aos-pal-ncpu 65536) nq))
+                 ;; Multi-vCPU poll already boot-prefaults 6 MiB per helper heap shard: skip redundant aos-heap-warm.
+                 (warm0 (if (fx= (aos-boot-mode q-ptr (DEV-Q-LEN)) 0) (WARM-CAP-PAGES) 0))
                  (hh (bwh/html-hdrs)))
             (aos-worker-wait-ready s-ptr s-len v)
             (if (and (fx> nh 0) (fx< nh nq))
-              (worker-loop-dual s-ptr s-len v v 0 (fx- v nq) 0 0 0 hh)
-              (worker-loop s-ptr s-len v 0 0 0 hh)))))
+              (worker-loop-dual s-ptr s-len v v 0 (fx- v nq) 0 warm0 0 hh)
+              (worker-loop s-ptr s-len v 0 warm0 0 hh)))))
       (let* ((_t0 (aos-boot-t0 q-ptr (DEV-Q-LEN)))
              (ndev (aos-boot-ndev q-ptr (DEV-Q-LEN)))
              (appmode (aos-boot-appmode q-ptr (DEV-Q-LEN)))
