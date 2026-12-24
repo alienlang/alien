@@ -1693,7 +1693,7 @@
       (s/starts-with p "tools/ir_verify/")
       (equal p "tools/xa_ir_verify.aln")
       (equal p "tools/eval/xa_eval_dispatch.aln")
-      (equal p "tools/lean/xa_lean_frontend.aln")
+      (equal p "tools/lean/frontend/xa_lean_frontend.aln")
       (equal p "tools/verify/xa_verify_parse.aln")
       (s/starts-with p "src/")
       (s/starts-with p "bench/verify/crypto/")

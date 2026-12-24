@@ -430,9 +430,9 @@ Passing `--typed` with `--import-prelude` to `build/alien-lean` emits an additiv
   - Static monomorphization resolves trait dispatch into direct calls to concrete `impl` functions, so Lean 4 verifies each concrete instance with zero runtime dictionaries or vtables.
   - Explicit `(dyn Trait)` extracts as a closed-world variant `inductive` with total dispatchers.
 - Safe stdlib helpers:
-  - [`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) / [`get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aMapGetOr`](../tools/lean/xa_lean_prelude.aln#L1838) + [`aMapGetOrList_remove_ne`](../tools/lean/xa_lean_prelude.aln#L1879) with key-safety and NaN guards.
-  - [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aVecGetOr`](../tools/lean/xa_lean_prelude.aln#L1945) with an [`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1506) ADT-tag guard.
-  - [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aListHeadOr`](../tools/lean/xa_lean_prelude.aln#L1781).
+  - [`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) / [`get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aMapGetOr`](../tools/lean/prelude/xa_lean_prelude.aln#L1838) + [`aMapGetOrList_remove_ne`](../tools/lean/prelude/xa_lean_prelude.aln#L1879) with key-safety and NaN guards.
+  - [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aVecGetOr`](../tools/lean/prelude/xa_lean_prelude.aln#L1945) with an [`aUnmodelled`](../tools/lean/prelude/xa_lean_prelude.aln#L1506) ADT-tag guard.
+  - [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aListHeadOr`](../tools/lean/prelude/xa_lean_prelude.aln#L1781).
 - Inline refinements and `requires`/`ensures`/`decreases` -> auto-discharged **`termination_by`** + **`theorem <fn>_spec`**
 - Enforces **lexical hygiene**, **value-position effect blocking**, and **contract domain checking**.
 - On Workload 5 ([`bench/verify/`](../bench/verify/)), Alien requires **5.09x less handwritten proof LOC** (`103` vs `524` LOC) and **53x fewer hypotheses** (`1` vs `53`, `0` vs `968` hazards) than C11 across 7 universal theorems.
@@ -451,11 +451,11 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
    - A proven theorem therefore means: *"if the compiled program returns a value, it is this one."*
 2. **Exact value equality where the runtime returns**:
    - **Symbols**: Interned with **ASCII-only case folding** (e.g. `(sym "ABC")` evaluates to `abc`).
-     - [`aPrint`](../tools/lean/xa_lean_prelude.aln#L2479) / [`aSymRepr`](../tools/lean/xa_lean_prelude.aln#L2462) escapes float-like, uppercase ASCII `A-Z`, and special symbols identically to [`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) with no vector depth cutoff.
+     - [`aPrint`](../tools/lean/prelude/xa_lean_prelude.aln#L2479) / [`aSymRepr`](../tools/lean/prelude/xa_lean_prelude.aln#L2462) escapes float-like, uppercase ASCII `A-Z`, and special symbols identically to [`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) with no vector depth cutoff.
    - **String-to-int parsing**: `int` matches the runtime's lenient arbitrary-precision parser (`(int "12abc")` is `12`, `(int "abc")` is `0`).
    - **Compound `str`**: `str` on compound values matches the runtime printer (`(str (list 1 "a"))` is `"(1 \"a\")"`).
    - **Byte strings**:
-     - Alien strings are immutable byte sequences, modeled as `AVal.str (bs : List UInt8)` with exact byte-list literals ([`xa_lean_prelude_bytes.aln`](../tools/lean/xa_lean_prelude_bytes.aln)).
+     - Alien strings are immutable byte sequences, modeled as `AVal.str (bs : List UInt8)` with exact byte-list literals ([`xa_lean_prelude_bytes.aln`](../tools/lean/prelude/xa_lean_prelude_bytes.aln)).
      - `byte`/`char-code-at` and `sub` match runtime negative-index and clamping rules; `bytes-u{16,32,56,64}-at` and `bytes-u{16,32}be-at` check string type, fixnum offset, and bounds; `bytes-byte`/`bytes-u32`/`bytes-u64` build exact bytes.
      - `strbuf-new`/`-len`/`-to-str`/`-push-byte!`/`-push-str!`/`-push-u{16,32,56,64}!` model immutable `AVal.strbuf` builders with the runtime's `2^28`-byte cap (affine `!strbuf` and shared builders compute the same value). Non-UTF-8 symbol/print conversions stay `aUnmodelled`.
    - **`fxmulhi`**: `aFxMulHiInt a b = aFxWrap (Int.fdiv (a * b) 2^60)`, the exact high half of the product, which the `bytes-fxmulhi-exact-lean4` self-test proves equal to the runtime's tagged-word formula (`((mulh 8a 8b) << 1) & -8`, read back by `sar 3`).
@@ -463,9 +463,9 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
      - `<struct>-p` and struct `match` arms are subtag-exact: raw all-`f64` or all-`i64` predicates match only `AVal.rawStruct` values of that kind, and boxed structs match only `AVal.vec`, preventing forged `(vec '__struct_<name> ...)` values.
      - ADT runtime guards (`aIsDataTag`) match the compiled tag-range check (independent of payload length), leaving forged integer-tagged vectors to `aIsUnmodelledTag`.
 3. **Explicit interpretations for unmodelled operations (`AValModel`)**:
-   - **Unmodelled values**: Non-UTF-8 symbol/print conversions, float printing, `NaN` equality/map lookups, ADT data-tag vs integer-tagged vector comparisons in `equal`/`case`/`member`/`assoc`/`map-*`, and `at` on maps evaluate to **[`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1506)** from an arbitrary `AValModel` instance.
-   - **Unmodelled runtime predicates**: [`aIsPid`](../tools/lean/xa_lean_prelude.aln#L1995) (`pidp`/`(pid M)`) and [`aIsUnmodelledTag`](../tools/lean/xa_lean_prelude.aln#L2007) are fields of the same instance.
-   - **Unvalidated integer payloads**: Arithmetic on two unvalidated payloads (such as generic ADT payloads or container elements where float operands would not trap) lowers through **[`aUtdInt`](../tools/lean/xa_lean_prelude.aln#L1508)** (built on [`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1506)) so no unsound integer identity can be proved.
+   - **Unmodelled values**: Non-UTF-8 symbol/print conversions, float printing, `NaN` equality/map lookups, ADT data-tag vs integer-tagged vector comparisons in `equal`/`case`/`member`/`assoc`/`map-*`, and `at` on maps evaluate to **[`aUnmodelled`](../tools/lean/prelude/xa_lean_prelude.aln#L1506)** from an arbitrary `AValModel` instance.
+   - **Unmodelled runtime predicates**: [`aIsPid`](../tools/lean/prelude/xa_lean_prelude.aln#L1995) (`pidp`/`(pid M)`) and [`aIsUnmodelledTag`](../tools/lean/prelude/xa_lean_prelude.aln#L2007) are fields of the same instance.
+   - **Unvalidated integer payloads**: Arithmetic on two unvalidated payloads (such as generic ADT payloads or container elements where float operands would not trap) lowers through **[`aUtdInt`](../tools/lean/prelude/xa_lean_prelude.aln#L1508)** (built on [`aUnmodelled`](../tools/lean/prelude/xa_lean_prelude.aln#L1506)) so no unsound integer identity can be proved.
    - **Zero `opaque` / `axiom` / bypass tokens**:
      - The extractor emits no `opaque`, `axiom`, or default instance; definitions reaching unmodelled ops take `[AValModel]` so every theorem holds across all interpretations.
      - `make verify` and `alien --verify` reject every `opaque` token unconditionally. `alien-lean --self-test` checks the prelude without Lean (`prelude-zero-opaque`) and compiles live bypass witnesses (`prelude-scanner-live-bypasses`).
@@ -485,9 +485,9 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
    - Contracts over string or symbol operations.
    - **Float literals** anywhere in a program (parse error: `"not modelled"`).
    - **Packed float ops**: [`f64-vec-*`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-32), [`f32-vec-dot`](api-reference.md#packed-8-wide-avx2-f32-vec-10), and [`f32-vec-sum`](api-reference.md#packed-8-wide-avx2-f32-vec-10) fail closed as `"forbidden impure form"`.
-     - The predicate [`f64-vecp`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-32) is accepted and maps to [`aF64VecP`](../tools/lean/xa_lean_prelude.aln#L1797) over [`AVal.f64vec`](../tools/lean/xa_lean_prelude.aln#L1424).
+     - The predicate [`f64-vecp`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-32) is accepted and maps to [`aF64VecP`](../tools/lean/prelude/xa_lean_prelude.aln#L1797) over [`AVal.f64vec`](../tools/lean/prelude/xa_lean_prelude.aln#L1424).
    - **Unmodelled safe stdlib helpers**: [`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) and [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) fail closed as `"disallowed or unmodeled op"`.
-     - `map-get-or`/`get-or`, `vec-get-or`, and `list-head-or` are modeled via [`aMapGetOr`](../tools/lean/xa_lean_prelude.aln#L1838), [`aVecGetOr`](../tools/lean/xa_lean_prelude.aln#L1945), and [`aListHeadOr`](../tools/lean/xa_lean_prelude.aln#L1781).
+     - `map-get-or`/`get-or`, `vec-get-or`, and `list-head-or` are modeled via [`aMapGetOr`](../tools/lean/prelude/xa_lean_prelude.aln#L1838), [`aVecGetOr`](../tools/lean/prelude/xa_lean_prelude.aln#L1945), and [`aListHeadOr`](../tools/lean/prelude/xa_lean_prelude.aln#L1781).
    - **Concurrency & impure callbacks**: `future` / `(future T)` / `force`, typed actor handles `(pid M)`, and concrete impure `(fn (...) R !cap)` function types are syntax-validated then rejected fail-closed.
      - A pure instantiation of an effect-polymorphic annotation does not make an indirect `(f x)` call through a function parameter extractable.
    - **Asymmetric `or`-patterns** and trailing/nested catch-all `match` arms over unvalidated ADT/struct payloads (fail closed in both `alien-lean` and `alien-verify`).

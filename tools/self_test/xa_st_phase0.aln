@@ -2201,7 +2201,7 @@
              (setup-ok (fx= (car sr) 0))
              (perm-ok (and setup-ok (not (fx= (car (sys-exec (list "ls" (xat-path-join td "locked/sub")) "")) 0))))
              (_sk (if (and setup-ok (not perm-ok))
-                    (print "[SKIP] phase0 walk-selfcheck chmod 000 check: permissions not restricted for this user")
+                    (print "[SKIP] phase0 walk-selfcheck chmod 000/0444 checks: permissions not restricted for this user")
                     nil))
              (ok-r (and setup-ok (bind (fs es) (xat-rg-walk-dir (xat-path-join td "ok") t) (and (equal fs (list ".hid/h.aln" "sub/c.aln")) (null es)))))
              (emp-e (and setup-ok (not (null (xat-phase0-regress-lint (xat-path-join td "empty_corp"))))))
@@ -2214,6 +2214,17 @@
                           (bind (_f es2) (xat-rg-walk-dir (cat (xat-path-join td "symroot") "/") nil) (not (null es2)))
                           (bind (_f es3) (xat-rg-walk-dir (cat (xat-path-join td "symroot") "/.") nil) (not (null es3)))))
              (lock-e (if (not perm-ok) t (bind (_f es) (xat-rg-walk-dir (xat-path-join td "locked") nil) (not (null es)))))
+             (tools (xat-path-join td "fifo"))
+             (links-ok (and setup-ok (fx= (car (sys-exec (list "ln" "-s" "../ok" (xat-path-join tools "alias")) "")) 0)
+                            (bind (defs n err) (xat-scan-tool-subdirs-loop tools (list tools) (map) 0)
+                              (and (null err) (fx= n 1) (has defs "main")))))
+             (tree (xat-path-join td "locked"))
+             (locked (xat-path-join tree "sub"))
+             (locked-ok (and setup-ok (fx= (car (sys-exec (list "chmod" "0444" locked) "")) 0)
+                             (or (not perm-ok)
+                                 (bind (_defs _n err) (xat-scan-tool-subdirs-loop tree (list tree) (map) 0)
+                                   (equal err (cat "Phase 0: cannot lstat tool entry: " locked "/b.aln"))))))
+             (restored (sys-exec (list "chmod" "700" locked) ""))
              (sl-e (and setup-ok (bind (_f es) (xat-sl-discover-checked (xat-path-join td "sl")) (not (null es)))))
              (sld-e (and setup-ok (bind (_f es) (xat-sl-discover-checked (xat-path-join td "sld")) (not (null es)))))
              (slh-e (and setup-ok (bind (_f es) (xat-sl-discover-checked (xat-path-join td "slh")) (not (null es)))))
@@ -2234,6 +2245,8 @@
           ((not fexp-e) "walk-selfcheck: FIFO .expected was not rejected")
           ((not symr-e) "walk-selfcheck: symlinked regress root (bare, /, /.) was not rejected")
           ((not lock-e) "walk-selfcheck: chmod 000 subdir was not rejected")
+          ((not links-ok) "walk-selfcheck: tools scan followed a directory link or misclassified a FIFO")
+          ((not (and locked-ok (fx= (car restored) 0))) "walk-selfcheck: tools scan missed chmod 0444 lstat failure or cleanup failed")
           ((not sl-e) "walk-selfcheck: size-lint walker did not reject symlinked .aln")
           ((not sld-e) "walk-selfcheck: size-lint walker did not reject directory symlink")
           ((not slh-e) "walk-selfcheck: size-lint walker did not reject hidden symlink")
@@ -2257,13 +2270,14 @@
       (t nil))))
 
 ;; Phase 0: verify module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, 0 src/tools
-;; collisions (tools/<subdir> shards included), tests/regress headers, the size ratchet lint, module-list parity, and the
+;; collisions (nested tool shards included), tests/regress headers, the size ratchet lint, module-list parity, and the
 ;; compiler init-prefix budget.
 (def xat-run-phase0 (cfg) (!io !fs-ro !exec !try)
   (let* ((t0 (sys-time-ns))
          (dir (get cfg "dir"))
          (comp (get cfg "compiler"))
          (parent-dir (xat-sl-root dir))
+         (tools-dir (if (xat-contains dir "/") (xat-path-join parent-dir "tools") "tools"))
          (all-path (xat-path-join (xat-path-join parent-dir "build") "xa_compiler_all.aln"))
          (asm-r (xat-read-mods-checked dir (xat-compiler-modules)))
          (asm-ok (at asm-r 0))
@@ -2325,13 +2339,12 @@
                 (cat "Phase 0 non-tail self-rec: " (car bad-tr)))
                ((not (null bad-ns))
                 (cat "Phase 0 namespace violation: " (car bad-ns)))
+               ((not (xat-lstat-dir-p tools-dir))
+                (cat "Phase 0: missing, symlink, or non-directory tools root: " tools-dir))
                (t
-                (let* ((tools-dir (if (xat-contains dir "/") (xat-path-join parent-dir "tools") "tools"))
-                       (entries (sys-readdir tools-dir)))
-                  (bind (sib-map0 fcnt0)
-                    (xat-scan-siblings-loop tools-dir entries (map) 0)
-                  (bind (sib-map fcnt)
-                    (xat-scan-tool-subdirs-loop tools-dir entries sib-map0 fcnt0)
+                (bind (sib-map fcnt scan-err)
+                  (xat-scan-tool-subdirs-loop tools-dir (list tools-dir) (map) 0)
+                  (if scan-err scan-err
                     (let* ((dups (xat-find-collisions-loop names sib-map nil))
                            (sc-err (if dups nil (xat-phase0-auditor-selfchecks)))
                            (obj-err (if (or dups sc-err) nil (xat-objdump-selfcheck)))
@@ -2391,14 +2404,14 @@
                                                  (str (xat-list-len (xat-compiler-modules)))
                                                  "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across "
                                                  (str (len sib-map)) " tool defuns ("
-                                                 (str fcnt) " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, "
+                                                 (str fcnt) " tools/**/*.aln files), tests/regress headers OK, "
                                                  (if (fx< ip 0) "init prefix skipped (unsupported host), "
                                                    (cat "init prefix " (str ip) " B <= " (str (xat-phase0-init-prefix-budget)) " B, "))
                                                  (if (xat-stat-exists (xat-path-join root "tools/size_ratchet.sexp"))
                                                    "module lists in sync + size ratchet OK ("
                                                    "module lists + size ratchet skipped (scratch --dir without a Makefile) (")
                                                  (str sl-ms) " ms)"))
-                           nil))))))))))))))))))))
+                           nil)))))))))))))))))))
 
 ;;; ============================================================================
 ;;; Section 4: Phase 1 -- Direct IR Opcodes (0..75), GAS & Direct ELF64 Encoders,

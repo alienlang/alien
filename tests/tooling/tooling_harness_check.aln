@@ -149,7 +149,7 @@
                       "  sed -n 's/^[A-Z0-9_]*_MODULES := \\$(addprefix \\(tools\\/[^,]*\\),\\([^)]*\\))\\(.*\\)$/\\1|\\2|\\3/p' \"$tw/Makefile\" | while IFS='|' read -r pfx items tail; do"
                       "    [ -n \"$pfx\" ] || continue"
                       "    mkdir -p \"$tw/${pfx%/*}\""
-                      "    for m in $items; do : > \"$tw/${pfx}${m}\"; done"
+                      "    for m in $items; do p=\"$tw/${pfx}${m}\"; mkdir -p \"${p%/*}\"; : > \"$p\"; done"
                       "    for t in $tail; do mkdir -p \"$tw/${t%/*}\"; : > \"$tw/$t\"; done"
                       "  done"
                       "  : > \"$tw/build/xa_run_all.aln\""
