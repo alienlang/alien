@@ -1,0 +1,126 @@
+;; ML ffi tests: shared typed effectful helpers (deduplicated from sibling suites).
+(module ml_ffi_effect_helpers
+  (export
+    check check-params-order cs fails find-alien find-ptxas get-i32-le get-u16-le get-u32-le path-mtime
+    prepend-ld put-i32-le! put-u16-le! put-u32-le! rd relay-lines write-cstr-loop! write-i32-list!
+    write-i64-list! zero-buf-loop!)
+
+  (import sh :as sh)
+
+  ;; Prints [FAIL] msg to stderr and returns 1 when ok is false, else 0.
+  (def check ((ok bool) (msg str)) -> i64 !io
+    (if ok 0 (progn (print-err (cat "[FAIL] " msg)) 1)))
+
+  ;; Checks that every parameter declaration line in specs occurs in order inside hdr.
+  (def check-params-order ((name str) (hdr str) (specs (list str)) (pos i64)) -> i64 !io
+    (if (null specs)
+      0
+      (let* ((sp (car specs))
+             (hit (string-find hdr sp pos)))
+        (if (fx< hit 0)
+          (check nil (cat name " missing/out-of-order param: " sp))
+          (check-params-order name hdr (cdr specs) (fx+ hit (len sp)))))))
+
+  ;; Reads a NUL-terminated C string of at most cap bytes (empty when NULL).
+  (def cs ((p int) (cap i64)) -> str !ffi
+    (if (= p 0) "" (or (ffi-read-cstr p cap) "")))
+
+  ;; Reads failure count from fp.
+  (def fails ((fp int)) -> i64 !ffi (ffi-read-i64-fx fp 0))
+
+  ;; Locates build/alien or PATH alien.
+  (def find-alien () -> str (!fs-ro !exec)
+    (if (and (sh/file-p "build/alien") (sh/exec-p "build/alien"))
+      "./build/alien"
+      (let ((w (sh/which "alien")))
+        (if (stringp w) w (error "alien not found")))))
+
+  ;; Locates ptxas binary via ALIEN_ML_PTXAS, PTXAS_BIN, PATH, or standard CUDA toolkit path.
+  (def find-ptxas () -> (? str) (!fs-ro !exec)
+    (let ((e1 (sh/getenv "ALIEN_ML_PTXAS"))
+          (e2 (sh/getenv "PTXAS_BIN")))
+      (cond
+        ((and (stringp e1) (fx> (len e1) 0) (sh/exec-p e1)) e1)
+        ((and (stringp e2) (fx> (len e2) 0) (sh/exec-p e2)) e2)
+        ((stringp (sh/which "ptxas")) (sh/which "ptxas"))
+        ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+        (t nil))))
+
+  ;; Reads signed i32 little-endian at p+off.
+  (def get-i32-le ((p i64) (off i64)) -> i64 !ffi
+    (let ((u (get-u32-le p off)))
+      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  ;; Reads u16 little-endian at p+off.
+  (def get-u16-le ((p i64) (off i64)) -> i64 !ffi
+    (fxor (ffi-read-u8 p off) (fxshl (ffi-read-u8 p (fx+ off 1)) 8)))
+
+  ;; Reads u32 little-endian at p+off.
+  (def get-u32-le ((p i64) (off i64)) -> i64 !ffi
+    (let ((b0 (ffi-read-u8 p off))
+          (b1 (ffi-read-u8 p (fx+ off 1)))
+          (b2 (ffi-read-u8 p (fx+ off 2)))
+          (b3 (ffi-read-u8 p (fx+ off 3))))
+      (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24)))))
+
+  ;; Returns mtime (integer seconds) of path via sys-stat, or 0 if absent.
+  (def path-mtime ((p str)) -> i64 (!fs-ro)
+    (let ((st (sys-stat p)))
+      (if (and (pairp st) (pairp (cdr st))) (nth 1 st) 0)))
+
+  ;; Prepends dir to LD_LIBRARY_PATH.
+  (def prepend-ld ((dir str)) -> str !exec
+    (let ((cur (sh/getenv "LD_LIBRARY_PATH")))
+      (if (and (stringp cur) (fx> (len cur) 0)) (cat dir ":" cur) dir)))
+
+  ;; Writes a signed 32-bit value in little-endian order at p+off.
+  (def put-i32-le! ((p i64) (off i64) (v i64)) -> bool !ffi
+    (put-u32-le! p off (fxand v 4294967295)))
+
+  ;; Writes u16 little-endian at p+off.
+  (def put-u16-le! ((p i64) (off i64) (u i64)) -> bool !ffi
+    (ffi-write-u8 p off (fxand u 255))
+    (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
+    t)
+
+  ;; Writes u32 little-endian at p+off.
+  (def put-u32-le! ((p i64) (off i64) (u i64)) -> bool !ffi
+    (ffi-write-u8 p off (fxand u 255))
+    (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
+    (ffi-write-u8 p (fx+ off 2) (fxand (fxshr u 16) 255))
+    (ffi-write-u8 p (fx+ off 3) (fxand (fxshr u 24) 255))
+    t)
+
+  ;; Reads a w-byte unsigned integer at p + off.
+  (def rd ((p int) (off i64) (w i64)) -> int !ffi
+    (cond ((= w 1) (ffi-read-u8 p off))
+          ((= w 2) (ffi-read-u16 p off))
+          ((= w 4) (ffi-read-u32 p off))
+          (t (ffi-read-u64 p off))))
+
+  ;; Prints each line of txt with prefix pfx.
+  (def relay-lines ((pfx str) (lines (list str))) -> bool !io
+    (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
+
+  ;; Writes an Alien ASCII string + NUL terminator into native buffer dst.
+  (def write-cstr-loop! ((dst i64) (st str) (i i64) (n i64)) -> bool !ffi
+    (if (fx>= i n)
+      (progn (ffi-write-u8 dst n 0) t)
+      (progn (ffi-write-u8 dst i (byte st i)) (write-cstr-loop! dst st (fx+ i 1) n))))
+
+  ;; Fills i32 C array from a list of i64 values.
+  (def write-i32-list! ((p int) (i i64) (xs (list i64))) -> bool !ffi
+    (if (null xs) t (progn (ffi-write-i32 p (fx* i 4) (car xs)) (write-i32-list! p (fx+ i 1) (cdr xs)))))
+
+  ;; Writes a list of i64 values to native buffer p.
+  (def write-i64-list! ((buf i64) (xs (list i64)) (i i64)) -> bool !ffi
+    (if (null xs)
+      t
+      (progn (ffi-write-i64 buf (fx* i 8) (car xs)) (write-i64-list! buf (cdr xs) (fx+ i 1)))))
+
+  ;; Zeroes n bytes at p (8-byte steps, then 1-byte tail).
+  (def zero-buf-loop! ((p i64) (i i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx<= (fx+ i 8) n) (progn (ffi-write-i64 p i 0) (zero-buf-loop! p (fx+ i 8) n)))
+      ((fx< i n) (progn (ffi-write-u8 p i 0) (zero-buf-loop! p (fx+ i 1) n)))
+      (t t))))

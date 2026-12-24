@@ -30,7 +30,10 @@
 (import ml.runtime :as rt)
 (import ml.tensor :as ten)
 (import sh :as sh)
-(import str :as s)
+(import ml_common_helpers :only (lcg))
+(import ml_recsys_perf_pure_helpers :only (hstu-offsets none-left num-of rep))
+(import ml_recsys_perf_str_pure_helpers :only (count-sub))
+(import ml_recsys_perf_tensor_pure_helpers :only (at-keys zip-into))
 
 ;; One graph: feeds in input order, the graph function, whether its CR7 plan is pointwise-only (SIMT
 ;; gate), the rt-ops that must vanish, and whether pure evaluation is exact (no approximate exp2).
@@ -47,10 +50,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Deterministic adversarial data
 ;; ---------------------------------------------------------------------------
-
-;; LCG step for reproducible data.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
 
 ;; Element i of an adversarial stream: mostly uniform in (-3, 3) plus NaN, +-Inf, signed zeros,
 ;; subnormals, huge magnitudes and SiLU tail inputs at fixed positions.
@@ -81,10 +80,6 @@
 ;; An f32 tensor of the given shape from the stream.
 (def- tf ((shape (list i64)) (seed i64) (plain bool)) -> ten/Tensor
   (ten/tensor-from-f32-list shape (vals (num-of shape 1) seed plain)))
-
-;; Element count of a shape.
-(def- num-of ((shape (list i64)) (acc i64)) -> i64
-  (if (null shape) acc (num-of (cdr shape) (fx* acc (car shape)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Graph cases
@@ -181,22 +176,9 @@
     (if train
       (train-case (cat "hstu-train B=" (str b)) p feeds fwd '(eq))
       (let ((keys (map-keys p)))
-        (make-case (cat "hstu-fwd B=" (str b)) (append feeds (params-in-order p keys))
-                   (lambda (xs) (list (funcall fwd (params-from keys (drop 3 xs) (map)) xs)))
+        (make-case (cat "hstu-fwd B=" (str b)) (append feeds (at-keys p keys))
+                   (lambda (xs) (list (funcall fwd (zip-into keys (drop 3 xs) (map)) xs)))
                    nil '(silu) nil)))))
-
-;; Reversed jagged offsets with lengths 8..16.
-(def- hstu-offsets ((n i64) (pos i64) (acc (list i64))) -> (list i64)
-  (let ((out (cons pos acc)))
-    (if (fx= n 0) out (hstu-offsets (fx- n 1) (fx+ pos (fx+ 8 (fxmod n 9))) out))))
-
-;; Uses a single ordered layout for parameter inputs and SGD outputs.
-(def- params-in-order ((p (map str ten/Tensor)) (keys (list str))) -> (list ten/Tensor)
-  (if (null keys) nil (cons (get p (car keys)) (params-in-order p (cdr keys)))))
-
-;; Rebinds named parameters from positional graph inputs.
-(def- params-from ((keys (list str)) (xs (list ten/Tensor)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
-  (if (null keys) acc (params-from (cdr keys) (cdr xs) (put acc (car keys) (car xs)))))
 
 ;; Every SGD-updated parameter, so no backward work is pruned.
 (def- sgd ((keys (list str)) (p (map str ten/Tensor)) (g (map str ten/Tensor))) -> (list ten/Tensor)
@@ -208,9 +190,9 @@
 (def- train-case ((label str) (p (map str ten/Tensor)) (feeds (list ten/Tensor))
                   (fwd (fn ((map str ten/Tensor) (list ten/Tensor)) ten/Tensor)) (gone (list sym))) -> Case
   (let ((keys (map-keys p)))
-    (make-case label (append feeds (params-in-order p keys))
+    (make-case label (append feeds (at-keys p keys))
                (lambda (xs)
-                 (let* ((pp (params-from keys (drop 3 xs) (map)))
+                 (let* ((pp (zip-into keys (drop 3 xs) (map)))
                         (vg (ag/value-and-grad
                               (lambda (q) (let ((d (ops/t-sub (funcall fwd q xs) (at xs 2))))
                                             (ops/t-mean (ops/t-mul d d) nil nil)))
@@ -281,10 +263,6 @@
 (def- rt-op-name ((n gr/MlNode)) -> sym
   (if (and (eq (gr/mlnode-op n) 'fill) (fx> (num-of (gr/mlnode-shape n) 1) 1)) 'fill-tensor (gr/mlnode-op n)))
 
-;; Requires none of the listed ops to remain.
-(def- none-left ((gone (list sym)) (ops (list sym))) -> (? sym)
-  (cond ((null gone) nil) ((member (car gone) ops) (car gone)) (t (none-left (cdr gone) ops))))
-
 ;; Checks one case's launch reduction and vanished rt-ops; returns (old . new) launches.
 (def- structure-case! ((c Case)) -> (pair i64 i64) !io
   (let* ((g (capture c)) (a (plan g nil)) (b (plan g t))
@@ -332,11 +310,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Gate 2: ptxas
 ;; ---------------------------------------------------------------------------
-
-;; Counts occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str) (pos i64) (n i64)) -> i64
-  (let ((i (s/index-of (sub hay pos (len hay)) needle)))
-    (if (fx< i 0) n (count-sub hay needle (fx+ pos (fx+ i (len needle))) (fx+ n 1)))))
 
 ;; Assembles one kernel for arch and requires a clean 0-stack, 0-spill, warning-free report.
 (def- ptxas-one ((ptxas str) (dir str) (label str) (k ir/GirKernel) (arch str)) -> bool (!io !fs !exec !try)
@@ -386,10 +359,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Gate 3: SIMT plan interpreter vs pure evaluation
 ;; ---------------------------------------------------------------------------
-
-;; n copies of v.
-(def- rep ((n i64) (v f64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (rep (fx- n 1) v (cons v acc))))
 
 ;; Binds kernel params in order: inputs, outputs (zeroed buffers), then scalars.
 (def- sim-args ((ps (list ir/GirParam)) (ins (list i64)) (outs (list i64)) (scs (list any)) (vals any) (nodes vec)

@@ -1,0 +1,31 @@
+;; ML fixtures tests: shared typed effectful helpers (deduplicated from sibling suites).
+(module ml_fixtures_effect_helpers
+  (export
+    bytes-eq? eq64-at? f64->u32 fill-bytes! nan64-at?)
+
+  ;; Compares n bytes between a and b.
+  (def bytes-eq? ((a int) (b int) (i i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((fx= (ffi-read-u8 a i) (ffi-read-u8 b i)) (bytes-eq? a b (fx+ i 1) n))
+      (t nil)))
+
+  ;; Bitwise equality of two f64s stored at a+oa and b+ob (trap-safe).
+  (def eq64-at? ((a int) (oa i64) (b int) (ob i64)) -> bool !ffi
+    (and (fx= (ffi-read-u32 a oa) (ffi-read-u32 b ob))
+         (fx= (ffi-read-u32 a (fx+ oa 4)) (ffi-read-u32 b (fx+ ob 4)))))
+
+  ;; Rounds finite f64 to binary32 bits via scratch.
+  (def f64->u32 ((scr int) (v f64)) -> i64 !ffi
+    (ffi-write-f32 scr 0 v)
+    (ffi-read-u32 scr 0))
+
+  ;; Fills n bytes of host p with byte b.
+  (def fill-bytes! ((p int) (i i64) (n i64) (b i64)) -> bool !ffi
+    (or (fx>= i n) (progn (ffi-write-u8 p i b) (fill-bytes! p (fx+ i 1) n b))))
+
+  ;; True iff the f64 stored at p+off is NaN (pure integer bit check, trap-safe).
+  (def nan64-at? ((p int) (off i64)) -> bool !ffi
+    (let ((lo (ffi-read-u32 p off))
+          (hi (fxand (ffi-read-u32 p (fx+ off 4)) 2147483647)))
+      (or (fx> hi 2146435072) (and (fx= hi 2146435072) (not (fx= lo 0)))))))

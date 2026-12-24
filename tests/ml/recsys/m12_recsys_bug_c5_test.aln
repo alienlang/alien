@@ -32,6 +32,7 @@
 (import ml.exec_rt :as ex)
 (import ml.recsys_sharded_4gpu :as rs4)
 (import ml_recsys_test_helpers :only (fabs launcher!))
+(import ml_recsys_pure_helpers :only (iv-fill!))
 
 ;; Raises a tagged error unless ok holds.
 (def- check ((label str) (ok bool)) -> bool !io
@@ -245,11 +246,7 @@
 ;; Uploads i64 values and returns the handle.
 (def- up-i64 ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
   (let (((v !i64-vec) (i64-vec-make (length xs) 0)))
-    (expect-ok "upload i64" (rt/rt-upload-i64 sess (fill-i64! v 0 xs)))))
-
-;; Fills v from xs.
-(def- fill-i64! ((v !i64-vec) (i i64) (xs (list i64))) -> !i64-vec
-  (if (null xs) v (let (((v1 !i64-vec) (put v i (car xs)))) (fill-i64! v1 (fx+ i 1) (cdr xs)))))
+    (expect-ok "upload i64" (rt/rt-upload-i64 sess (iv-fill! v 0 xs)))))
 
 ;; Runs one out-of-place TBE_BWD_ADAGRAD and returns (new weights . new accumulators); frees every handle.
 (def- tbe-oop ((sess rt/RtSession)) -> (pair (list any) (list any)) (!io !fs !fs-ro !net !try)

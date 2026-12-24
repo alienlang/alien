@@ -6,6 +6,7 @@
 ;;; wire-dim overflows, and subnormal/padded-Inf/all-pos error-code regressions.
 
 (import str :as s)
+(import ml_ffi_pure_helpers :only (f64-fin? f64-inf? f64-nan? f64<=))
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -58,12 +59,7 @@
     p))
 
 ;; Floating-point predicates and helpers.
-(def- f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
 (def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
-(def- f64-nan? ((x f64)) -> bool (not (f64= x x)))
-(def- f64-inf? ((x f64)) -> bool (or (f64= x (f64/ 1.0 0.0)) (f64= x (f64/ -1.0 0.0))))
-(def- f64-fin? ((x f64)) -> bool (and (f64= x x) (not (f64-inf? x))))
-
 ;; Reads f32 element idx from C float* buffer as f64.
 (def- r-f32 ((p int) (idx i64)) -> f64 !ffi
   (f32-bits->f64 (ffi-read-i32 p (fx* idx 4))))

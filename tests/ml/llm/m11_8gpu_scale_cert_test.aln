@@ -33,6 +33,7 @@
 (import ml.recsys_sharded_4gpu :as rs4)
 (import ml.bin_codec :as bc)
 (import ml_llm_test_helpers :only (after-dd check cli-get f64-list-diff int-or parse-f64-lines spawn-workers! verify-workers!))
+(import ml_llm_pure_helpers :only (f64-lines))
 
 ;; Unwraps an (ok . v) result or aborts with context.
 (def must ((r (pair sym any)) (ctx str)) -> any !io
@@ -221,10 +222,6 @@
       (f2/fsdp2-set-batch! e k)
       (f2/fsdp2-step! e)
       (f8-run-n! e (fx+ k 1) n (cons (f2/fsdp2-read-loss! e) ls) (cons (f2/fsdp2-grad-norm! e) gs)))))
-
-;; Formats f64 list one per line.
-(def f64-lines ((xs (list f64)) (acc str)) -> str
-  (if (null xs) acc (f64-lines (cdr xs) (cat acc (str (car xs)) "\n"))))
 
 ;; Writes raw parameter byte buffers to disk.
 (def write-raws! ((pfx str) (rs (list str)) (i i64)) -> any (!io !fs)

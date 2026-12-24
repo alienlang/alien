@@ -28,6 +28,7 @@
 (import ml.llm_pretrain_4gpu :as pt)
 (import ml.ring_attn_8gpu :as ra)
 (import ml.cp_train_8gpu :as cp)
+(import ml_core_pure_helpers :only (cli-flag-or cli-has))
 
 ;; Asserts cond is true or raises a labeled failure.
 (def- assert-true ((label str) (ok bool)) -> bool
@@ -56,13 +57,6 @@
   (let* ((info (assert-ok (cat label " info") (rt/rt-info sess)))
          (got (s/parse-int-strict (map-get-or info "active_handles" "-1"))))
     (assert-eq (cat label " active_handles") expected got)))
-
-;; Returns the value after key in argv, or default-val.
-(def- cli-flag-or ((argv (list str)) (key str) (default-val str)) -> str
-  (cond
-    ((or (null argv) (null (cdr argv))) default-val)
-    ((equal (car argv) key) (car (cdr argv)))
-    (t (cli-flag-or (cdr argv) key default-val))))
 
 ;; ---------------------------------------------------------------------------
 ;; Pure-Alien mock AF_UNIX daemon for testing malformed float responses
@@ -948,17 +942,10 @@
 ;; Main
 ;; ---------------------------------------------------------------------------
 
-;; True iff key appears in argv.
-(def- has-flag ((argv (list str)) (key str)) -> bool
-  (cond
-    ((null argv) nil)
-    ((equal (car argv) key) t)
-    (t (has-flag (cdr argv) key))))
-
 ;; Runs all BH9 wrapper regression checks or enters mock-daemon mode when invoked with --backend.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let ((argv (sys-argv)))
-    (if (has-flag argv "--backend")
+    (if (cli-has argv "--backend")
       (run-mock-daemon!)
       (let* ((env-rt (sh/getenv "ALIEN_ML_RT"))
              (rt-override (cli-flag-or argv "--rt" (if (null env-rt) "" env-rt)))

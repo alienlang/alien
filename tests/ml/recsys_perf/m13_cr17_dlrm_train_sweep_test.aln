@@ -26,6 +26,9 @@
 (import ml.cuda_dlrm_train_kernels :as dk)
 (import ml.cuda_dlrm_train_fused :as dt)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_common_pure_helpers :only (gen-f32 gen-targets))
+(import ml_recsys_perf_pure_helpers :only (dummy-refs f32->f64-loop))
+(import ml_recsys_perf_str_pure_helpers :only (any-contains-p))
 
 ;; Asserts pass or raises a descriptive error.
 (def- check ((label str) (pass bool)) -> bool
@@ -35,21 +38,6 @@
 (def- ok ((label str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
     (error (cat "m13_cr17_dlrm_train_sweep_test " label ": " (format-sexp r)))))
-
-;; Generates n deterministic f32 values in (-scale, scale).
-(def- gen-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
-  (mh/fill-f32! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 19)) scale))
-
-;; Generates n deterministic binary targets (0.0 or 1.0).
-(def- fill-bin! ((v !f32-vec) (i i64) (n i64) (seed i64)) -> !f32-vec
-  (if (fx>= i n) v
-    (let* ((nx (mh/lcg seed))
-           ((v1 !f32-vec) (put v i (if (fx= (fxand (fxshr nx 4) 1) 1) 1.0 0.0))))
-      (fill-bin! v1 (fx+ i 1) n nx))))
-
-;; Generates n binary targets.
-(def- gen-targets ((n i64) (seed i64)) -> f32-vec
-  (fill-bin! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 31))))
 
 ;; Counts non-overlapping occurrences of needle in hay.
 (def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
@@ -159,16 +147,6 @@
                     " kernels, 0 stack, 0 spill, 0 warnings"))
         t))))
 
-;; Populates dummy refs map for plan compilation unit tests.
-(def- dummy-refs ((ks (list str)) (acc (map str str))) -> (map str str)
-  (if (null ks) acc (dummy-refs (cdr ks) (put acc (car ks) "h:1"))))
-
-;; True when any string in xs contains needle.
-(def- any-contains-p ((xs (list str)) (needle str)) -> bool
-  (cond ((null xs) nil)
-        ((s/contains (car xs) needle) t)
-        (t (any-contains-p (cdr xs) needle))))
-
 ;; Gate 1c: Verifies B=2,100,000 grid/plan compiles cleanly (batch on grid.x, gy <= 65535) and huge N falls back.
 (def- gate1c-large-batch-grid! () -> bool (!io)
   (let* ((g (dk/dlrm-smallk-bias-relu-grid 2100000 512))
@@ -247,12 +225,6 @@
 ;; FP64 dot product of a[a0..a0+k) and b[b0..b0+k).
 (def- dot64 ((a f64-vec) (a0 i64) (b f64-vec) (b0 i64) (k i64) (i i64) (acc f64)) -> f64
   (if (fx>= i k) acc (dot64 a a0 b b0 k (fx+ i 1) (f64+ acc (f64* (at a (fx+ a0 i)) (at b (fx+ b0 i)))))))
-
-;; Converts f32-vec to f64-vec.
-(def- f32->f64-loop ((src f32-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
-  (if (fx>= i n) dst
-    (let (((d1 !f64-vec) (put dst i (at src i))))
-      (f32->f64-loop src d1 (fx+ i 1) n))))
 
 ;; Converts f32-vec to f64-vec.
 (def- f32->f64 ((v f32-vec)) -> f64-vec

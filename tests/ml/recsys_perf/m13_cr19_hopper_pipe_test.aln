@@ -25,6 +25,8 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_math_pure_helpers :only (my-sqrt rel-l2))
+(import ml_recsys_perf_pure_helpers :only (dot-f64 ref-dcn ref-e4m3-decode))
 
 ;; Aborts with a descriptive message when pass is nil.
 (def- check ((label str) (pass bool)) -> bool
@@ -351,48 +353,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Gate 2: Live GPU Arch-Gate Safety (sm_80) & Full FP64 Parity (sm_90 H100)
 ;; ---------------------------------------------------------------------------
-
-;; Positive f64 square root via ml.math_pure/rsqrt.
-(def- my-sqrt ((x f64)) -> f64 (if (not (f64> x 0.0)) 0.0 (f64/ 1.0 (mp/rsqrt x))))
-
-;; Relative L2 error between f32-vec a and f64-vec ref over [0, n).
-(def- rel-l2 ((a f32-vec) (ref f64-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
-  (if (fx>= i n)
-    (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
-    (let* ((rv (at ref i)) (df (f64- (at a i) rv)))
-      (rel-l2 a ref (fx+ i 1) n (f64+ d2 (f64* df df)) (f64+ r2 (f64* rv rv))))))
-
-;; FP64 dot product of a[ao..ao+k) and b[bo..bo+k).
-(def- dot-f64 ((a f32-vec) (ao i64) (b f32-vec) (bo i64) (i i64) (k i64) (acc f64)) -> f64
-  (if (fx>= i k) acc
-    (dot-f64 a ao b bo (fx+ i 1) k (f64+ acc (f64* (at a (fx+ ao i)) (at b (fx+ bo i)))))))
-
-;; FP64 reference for DCN-V2 y = x0 * (x @ W^T + b) + x over [m, d].
-(def- ref-dcn ((x0 f32-vec) (x f32-vec) (w f32-vec) (b f32-vec) (m i64) (d i64)
-               (r i64) (c i64) (out !f64-vec)) -> f64-vec
-  (cond
-    ((fx>= r m) out)
-    ((fx>= c d) (ref-dcn x0 x w b m d (fx+ r 1) 0 out))
-    (t (let* ((acc (dot-f64 x (fx* r d) w (fx* c d) 0 d (at b c)))
-              (idx (fx+ (fx* r d) c))
-              ((o1 !f64-vec) (put out idx (f64+ (f64* (at x0 idx) acc) (at x idx)))))
-         (ref-dcn x0 x w b m d r (fx+ c 1) o1)))))
-
-;; Computes 2^k in FP64 for small integer exponent k.
-(def- pow2-f64 ((k i64)) -> f64
-  (cond ((fx= k 0) 1.0)
-        ((fx> k 0) (f64* 2.0 (pow2-f64 (fx- k 1))))
-        (t (f64* 0.5 (pow2-f64 (fx+ k 1))))))
-
-;; Exact OCP FP8 E4M3FN byte decode to FP64.
-(def- ref-e4m3-decode ((b i64)) -> f64
-  (let* ((sgn (fxand (fxshr b 7) 1))
-         (exp (fxand (fxshr b 3) 15))
-         (man (fxand b 7))
-         (mag (cond ((and (fx= exp 15) (fx= man 7)) 0.0)
-                    ((fx= exp 0) (f64* (f64 man) (pow2-f64 -9)))
-                    (t (f64* (f64+ 1.0 (f64/ (f64 man) 8.0)) (pow2-f64 (fx- exp 7)))))))
-    (if (fx= sgn 1) (f64- 0.0 mag) mag)))
 
 ;; Finds nearest finite OCP E4M3FN code for non-negative value v.
 (def- ref-e4m3-best ((v f64) (code i64) (best-c i64) (best-d f64)) -> i64

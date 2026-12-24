@@ -64,34 +64,11 @@
 (import ml.math_pure :as mp)
 (import ml.simt_sim :as sim)
 (import ml.ptx_interp :as pi)
-
-;; Counts non-overlapping occurrences of sub in s starting at pos.
-(def- count-sub ((s str) (sub str) (pos i64) (acc i64)) -> i64
-  (let ((idx (string-find s sub pos)))
-    (if (fx< idx 0) acc (count-sub s sub (fx+ idx (len sub)) (fx+ acc 1)))))
-
-;; True iff sub occurs in s.
-(def- has? ((s str) (sub str)) -> bool (fx>= (string-find s sub 0) 0))
+(import ml_llm_test_helpers :only (count-sub has? resolve-tool))
 
 ;; Fails closed with msg when ok is false.
 (def- check! ((msg str) (ok bool)) -> i64 !io
   (if ok 0 (progn (print (cat "FAIL: " msg)) (error msg))))
-
-;; Resolves the first executable candidate path from cands.
-(def- resolve-cands ((cands (list str))) -> str (!fs-ro !exec)
-  (if (null cands) ""
-    (let ((c (car cands)))
-      (cond
-        ((sh/exec-p c) c)
-        ((not (null (sh/which c))) (or (sh/which c) ""))
-        (t (resolve-cands (cdr cands)))))))
-
-;; Resolves a host tool from env override or fallback candidates.
-(def- resolve-tool ((env-k str) (cands (list str))) -> str (!fs-ro !exec)
-  (let ((ev (sh/getenv env-k)))
-    (if (and (not (null ev)) (not (equal ev "")) (sh/exec-p ev)) ev
-      (let ((w (resolve-cands cands)))
-        (if (equal w "") (car cands) w)))))
 
 ;; Checks --caps none purity on every Pure-Alien PTX emitter module in files.
 (def- check-caps-none ((alien str) (files (list str))) -> i64 (!io !fs-ro !exec)

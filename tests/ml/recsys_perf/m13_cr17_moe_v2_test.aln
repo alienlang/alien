@@ -18,7 +18,6 @@
 ;;;   * compute-sanitizer memcheck (0 errors), racecheck (0 hazards), initcheck (0 errors), synccheck (0 errors).
 
 (import ml.runtime :as rt)
-(import ml.math_pure :as mp)
 (import ml.cuda_moe_route_fused :as mr)
 (import ml.cuda_moe_gateup :as mg)
 (import ml.cuda_moe_v2_tc :as tc)
@@ -27,6 +26,9 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_common_pure_helpers :only (gen-f32))
+(import ml_recsys_perf_math_pure_helpers :only (my-sqrt rel-l2-f64))
+(import ml_recsys_perf_pure_helpers :only (dt-tol dummy-refs f64-exp f64-sig f64<= ref-best-e))
 
 ;; Aborts the test with a descriptive message when pass is nil.
 (def- check ((label str) (pass bool)) -> bool
@@ -36,28 +38,6 @@
 (def- ok ((label str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
     (error (cat "m13_cr17_moe_v2_test " label ": " (format-sexp r)))))
-
-;; Generates n deterministic f32 values in (-scale, scale).
-(def- gen-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
-  (mh/fill-f32! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 19)) scale))
-
-;; Positive f64 square root via ml.math_pure/rsqrt.
-(def- my-sqrt ((x f64)) -> f64
-  (if (not (f64> x 0.0)) 0.0 (f64/ 1.0 (mp/rsqrt x))))
-
-;; Relative L2 error between f32-vec a and f64-vec ref over [0, n).
-(def- rel-l2-f64 ((a f32-vec) (ref f64-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
-  (if (fx>= i n)
-    (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
-    (let* ((rv (at ref i)) (diff (f64- (at a i) rv)))
-      (rel-l2-f64 a ref (fx+ i 1) n (f64+ d2 (f64* diff diff)) (f64+ r2 (f64* rv rv))))))
-
-;; True when a is non-NaN and a <= b in f64.
-(def- f64<= ((a f64) (b f64)) -> bool (and (f64= a a) (not (f64> a b))))
-
-;; Relative L2 tolerance by storage dtype.
-(def- dt-tol ((dt sym)) -> f64
-  (cond ((eq dt 'f32) 2e-4) ((eq dt 'f16) 2e-2) (t 6e-2)))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: --caps none, 0 !dyn, 0 bra.uni, fail-closed, ptxas -v
@@ -80,10 +60,6 @@
     (check-mod-pure! alien "lib/ml/cuda_moe_v2.aln")
     (print "[PASS] Gate 1a: ml.cuda_moe_v2{,_tc,_f32} --caps none, 0 !dyn, 0 bra.uni")
     t))
-
-;; Populates dummy "h:1" refs for every key.
-(def- dummy-refs ((ks (list str)) (acc (map str str))) -> (map str str)
-  (if (null ks) acc (dummy-refs (cdr ks) (put acc (car ks) "h:1"))))
 
 ;; Populates dummy kid=1 for every kernel spec.
 (def- dummy-kids ((ks (list mr/MoeRouteKSpec)) (acc (map str i64))) -> (map str i64)
@@ -213,41 +189,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Pure FP64 Sparse MoE Reference (SwiGLU & ReLU, cap==0 & cap>0)
 ;; ---------------------------------------------------------------------------
-
-;; Scalar exp(x) in f64 via range reduction + Horner polynomial.
-(def- f64-exp ((x f64)) -> f64
-  (cond ((f64> x 88.0) 1.6516362549940018e38)
-        ((f64< x -88.0) 0.0)
-        (t (let* ((ln2 0.6931471805599453)
-                  (k (int (f64+ (f64/ x ln2) (if (f64< x 0.0) -0.5 0.5))))
-                  (r (f64- x (f64* (f64 k) ln2)))
-                  (p (f64+ 1.0 (f64* r (f64+ 1.0 (f64* r (f64+ 0.5
-                       (f64* r (f64+ 0.16666666666666666
-                         (f64* r (f64+ 0.041666666666666664
-                           (f64* r (f64+ 0.008333333333333333
-                             (f64* r 0.001388888888888889))))))))))))))
-             (scale-pow2 p k)))))
-
-;; Scales x by 2^k in f64.
-(def- scale-pow2 ((x f64) (k i64)) -> f64
-  (cond ((fx= k 0) x)
-        ((fx> k 0) (scale-pow2 (f64* x 2.0) (fx- k 1)))
-        (t (scale-pow2 (f64* x 0.5) (fx+ k 1)))))
-
-;; Scalar sigmoid(x) in f64.
-(def- f64-sig ((x f64)) -> f64
-  (f64/ 1.0 (f64+ 1.0 (f64-exp (f64- 0.0 x)))))
-
-;; Picks best available expert in row t of logits[T, E] (lowest-index tie-breaking).
-(def- ref-best-e ((logits f32-vec) (row i64) (ee i64) (used i32-vec) (e i64) (bv f64) (bi i64)) -> i64
-  (cond
-    ((fx>= e ee) bi)
-    ((fx> (at used e) 0) (ref-best-e logits row ee used (fx+ e 1) bv bi))
-    (t (let* ((raw (at logits (fx+ row e)))
-              (v (if (f64= raw raw) raw (f64/ -1.0 0.0))))
-         (if (or (fx< bi 0) (f64> v bv))
-           (ref-best-e logits row ee used (fx+ e 1) v e)
-           (ref-best-e logits row ee used (fx+ e 1) bv bi))))))
 
 ;; Selects top-K experts and softmax weights for token t.
 (def- ref-tok-route ((logits f32-vec) (t-idx i64) (ee i64) (kk i64)) -> (pair i32-vec f64-vec)

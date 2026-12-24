@@ -37,6 +37,8 @@
 (import ml.simt_sim :as sim)
 (import ml.plan_swish_ln :as sln)
 (import ml_gpu_test_helpers :only (det-f32))
+(import ml_gpu_bin_codec_pure_helpers :only (f32-bit-diffs))
+(import ml_gpu_pure_helpers :only (count-eq drop-n f32-to-list f64-abs prod-i64 take-k))
 
 ;; ---------------------------------------------------------------------------
 ;; Common helpers
@@ -63,10 +65,6 @@
   (let ((b1 (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
     (if (fx> (len b1) 0) b1 "ext/ml/build/alien-ml-rt")))
 
-;; Absolute f64 value.
-(def- abs64 ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
-
 ;; Rounds f64 to IEEE-754 f32.
 (def- r32 ((x f64)) -> f64
   (num/f32-round x))
@@ -74,20 +72,6 @@
 ;; Rounds f64 to RNE bfloat16 value (as f64).
 (def- rbf16 ((x f64)) -> f64
   (bc/bits-to-bf16 (bc/bf16-to-bits (r32 x))))
-
-;; Converts an f32-vec to a list of f64.
-(def- f32-to-list-lp ((v f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
-  (if (fx>= i n) (reverse acc) (f32-to-list-lp v (fx+ i 1) n (cons (f32-vec-ref v i) acc))))
-
-;; Returns f32-vec elements as (list f64).
-(def- f32-to-list ((v f32-vec)) -> (list f64)
-  (f32-to-list-lp v 0 (f32-vec-len v) nil))
-
-;; Counts bitwise IEEE-754 f32 diffs between two f32-vecs.
-(def- f32-bit-diffs ((a f32-vec) (b f32-vec) (i i64) (n i64) (acc i64)) -> i64
-  (if (fx>= i n) acc
-    (let ((ba (bc/f32-to-bits (f32-vec-ref a i))) (bb (bc/f32-to-bits (f32-vec-ref b i))))
-      (f32-bit-diffs a b (fx+ i 1) n (if (fx= ba bb) acc (fx+ acc 1))))))
 
 ;; Asserts 0 bitwise f32 diffs between a and b.
 (def- assert-f32-exact ((msg str) (a f32-vec) (b f32-vec)) -> bool
@@ -100,8 +84,8 @@
   (cond
     ((and (null as) (null bs)) t)
     ((or (null as) (null bs)) (error (cat "FAIL [" label "]: len mismatch at " (str idx))))
-    (t (let* ((a (f64 (car as))) (b (f64 (car bs))) (d (abs64 (f64- a b)))
-              (tol (f64+ atol (f64* rtol (abs64 b)))))
+    (t (let* ((a (f64 (car as))) (b (f64 (car bs))) (d (f64-abs (f64- a b)))
+              (tol (f64+ atol (f64* rtol (f64-abs b)))))
          (if (or (num/f64-nan-p a) (num/f64-nan-p b) (f64> d tol))
            (error (cat "FAIL [" label "] idx=" (str idx) " got=" (str a) " exp=" (str b) " diff=" (str d)))
            (assert-allclose-lp label (cdr as) (cdr bs) atol rtol (fx+ idx 1)))))))
@@ -559,9 +543,6 @@
 ;; Realized bf16 tensor of shape sh filled with v.
 (def- bf16-full ((sh (list i64)) (v f64)) -> ten/Tensor
   (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list sh (rep-f64 v (prod-i64 sh 1) nil)) 'bf16)))
-
-;; Product of a shape's dims.
-(def- prod-i64 ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (prod-i64 (cdr xs) (fx* acc (car xs)))))
 
 ;; RNE bf16 bit patterns of a list of values (exact comparisons).
 (def- bf16-bits-lp ((xs (list any)) (acc (list i64))) -> (list i64)
@@ -1074,21 +1055,9 @@
 ;; Gate 3: EMB_BAG_MULTI & EMB_BAG_BWD_MULTI DT_F16 / DT_BF16 + FP16-SR E2E
 ;; ---------------------------------------------------------------------------
 
-;; Counts lines equal to x.
-(def- count-eq ((ls (list str)) (x str) (acc i64)) -> i64
-  (if (null ls) acc (count-eq (cdr ls) x (if (equal (car ls) x) (fx+ acc 1) acc))))
-
 ;; Lines following the first line that starts with pre (nil when absent).
 (def- after-prefix ((ls (list str)) (pre str)) -> (list str)
   (cond ((null ls) nil) ((s/starts-with (car ls) pre) (cdr ls)) (t (after-prefix (cdr ls) pre))))
-
-;; First n elements of xs.
-(def- take-n ((xs (list str)) (n i64) (acc (list str))) -> (list str)
-  (if (or (null xs) (fx<= n 0)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
-
-;; Drops first n elements of xs.
-(def- drop-n ((xs (list str)) (n i64)) -> (list str)
-  (if (or (null xs) (fx<= n 0)) xs (drop-n (cdr xs) (fx- n 1))))
 
 ;; Returns bit list for half dtype dt ('bf16 or 'f16).
 (def- half-bits ((dt sym) (xs (list f64))) -> (list i64)
@@ -1448,7 +1417,7 @@
          (_cm1 (assert-eq "coalesced 1 EMB_BAG_MULTI 3" 1 (count-prefix mwops "EMB_BAG_MULTI 3 " 0)))
          (_cm2 (assert-eq "coalesced 1 EMB_BAG_BWD_MULTI 3" 1 (count-prefix mwops "EMB_BAG_BWD_MULTI 3 " 0)))
          (_cm3 (assert-eq "3 f32 dtables rounded once to f16 right after the merged bwd line" 3
-                          (count-prefix (take-n (after-prefix mwops "EMB_BAG_BWD_MULTI 3 ") 3 nil) "CAST f16 " 0)))
+                          (count-prefix (take-k (after-prefix mwops "EMB_BAG_BWD_MULTI 3 ") 3 nil) "CAST f16 " 0)))
          (_cs (check-coalesce-safety!))
          (_fmpl (ok! "free mpl" (xrt/ml-plan-free! ms mpl)))
          ;; CUDA eager (non-plan ml-run!) rejects half-precision embedding-bag & embedding-bag-bwd (matching github/main).

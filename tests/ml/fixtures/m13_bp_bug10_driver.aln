@@ -1,6 +1,9 @@
 ;;; tests/ml/fixtures/m13_bp_bug10_driver.aln -- Pure-Alien BP-Bug10 jagged Flash-HSTU FP-trap probes
 ;;; (retires tests/ml/fixtures/m13_bp_bug10_driver.c).
 
+(import ml_fixtures_effect_helpers :only (f64->u32))
+(import ml_fixtures_pure_helpers :only (nan32? selected?))
+
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-fflush "fflush" ((f c-ptr)) -> i32)
@@ -29,9 +32,6 @@
 (def- wr-u32! ((p int) (off i64) (u i64)) -> nil !ffi
   (ffi-write-i32 p off (if (fx>= u 2147483648) (fx- u 4294967296) u)))
 
-;; True iff a binary32 bit pattern is NaN.
-(def- nan32? ((u i64)) -> bool (fx> (fxand u 2147483647) 2139095040))
-
 ;; Records one failed expectation (capped at 20 printed lines like the original driver).
 (def- fail! ((fp int) (cs str) (what str) (a i64) (b i64)) -> nil (!io !ffi)
   (let ((cur (ffi-read-i32 fp 0)))
@@ -50,11 +50,6 @@
   (if bf16?
     (bp10-bf16-to-f32 (ffi-read-u16 ptr (fx* i 2)))
     (ffi-read-u32 ptr (fx* i 4))))
-
-;; Converts a finite f64 value to f32 bits via scratch memory.
-(def- f64->u32 ((scr int) (v f64)) -> i64 !ffi
-  (ffi-write-f32 scr 0 v)
-  (ffi-read-u32 scr 0))
 
 ;; Fills Q, K, V, dOut buffers with deterministic values and qpos-bits at pos.
 (def- fill-qkvd! ((scr int) (qp int) (kp int) (vp int) (dp int) (bf16? bool)
@@ -198,10 +193,6 @@
                 (print (cat "[FAIL] " name ": exit status " (str code)))
                 nil)
                (t (print (cat "[PASS] " name)) t)))))))))
-
-;; True iff name appears in args.
-(def- selected? ((name str) (args (list str))) -> bool
-  (cond ((null args) nil) ((equal name (car args)) t) (t (selected? name (cdr args)))))
 
 ;; Entrypoint: runs selected BP-Bug10 cases and prints M13_BP_BUG10_DRIVER_OK on success.
 (def main () -> i64 (!io !ffi)

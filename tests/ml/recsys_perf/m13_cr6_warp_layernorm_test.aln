@@ -31,6 +31,10 @@
 (import ml.tensor :as ten)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :only (lcg))
+(import ml_recsys_perf_pure_helpers :only (f32-to-list f64-row-sum hstu-offsets))
+(import ml_recsys_perf_str_pure_helpers :only (count-sub))
+(import ml_recsys_perf_tensor_pure_helpers :only (host-values zip-into))
 
 ;; One LayerNorm problem: n rows of width d, a data pattern, epsilon and whether a bias is present.
 (struct Prob (label str) (n i64) (d i64) (kind sym) (eps f64) (biased bool))
@@ -46,10 +50,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Deterministic adversarial data
 ;; ---------------------------------------------------------------------------
-
-;; LCG step for reproducible data.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
 
 ;; Uniform value in (-1, 1) from an LCG state.
 (def- unit ((x i64)) -> f64
@@ -104,10 +104,6 @@
 ;; Reference: the pure LayerNorm evaluator's exact operation order (tensor_kernels.aln)
 ;; ---------------------------------------------------------------------------
 
-;; Left-to-right f64 row sum.
-(def- row-sum ((x f32-vec) (base i64) (j i64) (d i64) (acc f64)) -> f64
-  (if (fx>= j d) acc (row-sum x base (fx+ j 1) d (f64+ acc (at x (fx+ base j))))))
-
 ;; Left-to-right sum of squared deviations.
 (def- row-sq ((x f32-vec) (base i64) (mu f64) (j i64) (d i64) (acc f64)) -> f64
   (if (fx>= j d) acc
@@ -116,7 +112,7 @@
 
 ;; Returns (mu . inv-sigma) for the row starting at base.
 (def- row-stats ((x f32-vec) (base i64) (d i64) (eps f64)) -> (pair f64 f64)
-  (let* ((mu (f64/ (row-sum x base 0 d 0.0) (f64 d)))
+  (let* ((mu (f64/ (f64-row-sum x base 0 d 0.0) (f64 d)))
          (var (f64/ (row-sq x base mu 0 d 0.0) (f64 d))))
     (cons mu (f64/ 1.0 (f64sqrt (f64+ var eps))))))
 
@@ -280,11 +276,6 @@
 (def- sub-list ((xs (list any)) (n i64)) -> (list any)
   (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (sub-list (cdr xs) (fx- n 1)))))
 
-;; Counts occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str) (pos i64) (n i64)) -> i64
-  (let ((i (s/index-of (sub hay pos (len hay)) needle)))
-    (if (fx< i 0) n (count-sub hay needle (fx+ pos (fx+ i (len needle))) (fx+ n 1)))))
-
 ;; Assembles one PTX file for arch and requires a clean 0-stack, 0-spill report for every entry.
 (def- ptxas-one ((ptxas str) (dir str) (label str) (k ir/GirKernel) (arch str)) -> bool (!io !fs !exec !try)
   (let* ((target (if (or (equal arch "sm_80") (equal arch "sm_86")) 'sm_80 'sm_90))
@@ -329,10 +320,6 @@
 ;; Wraps an f32-vec as a simulator buffer.
 (def- sbuf ((v f32-vec)) -> any
   (sim/buf-f32-from-list (f32-to-list v 0 nil)))
-
-;; Lists an f32-vec's elements in order.
-(def- f32-to-list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
-  (if (fx>= i (len v)) (reverse acc) (f32-to-list v (fx+ i 1) (cons (at v i) acc))))
 
 ;; Builds an f32-vec from a list of f64 values (rounded once).
 (def- list-to-f32 ((xs (list any))) -> f32-vec
@@ -656,10 +643,6 @@
 ;; Gate 3b: compile-fast graphs and fused RecSys models
 ;; ---------------------------------------------------------------------------
 
-;; Evaluates the pure oracle for each output.
-(def- host-values ((xs (list ten/Tensor))) -> (list (list f64))
-  (if (null xs) nil (cons (ten/tensor-to-list (ten/ml-eval-pure (car xs))) (host-values (cdr xs)))))
-
 ;; Uploads tensors in order.
 (def- upload-list! ((sess rt/RtSession) (xs (list ten/Tensor))) -> (list ten/Tensor) (!io !fs !net !try)
   (if (null xs) nil
@@ -721,15 +704,6 @@
 (def- hstu-cfg () -> rec/HstuCfg
   (rec/make-hstucfg 32 2 16 16 2 16 t 1e-5))
 
-;; Builds the repeating 8..16-token jagged offsets in reverse.
-(def- offsets ((n i64) (pos i64) (acc (list i64))) -> (list i64)
-  (let ((out (cons pos acc)))
-    (if (fx= n 0) out (offsets (fx- n 1) (fx+ pos (fx+ 8 (fxmod n 9))) out))))
-
-;; Binds positional graph inputs back to the named model feed.
-(def- bind-feed ((ks (list str)) (xs (list ten/Tensor)) (m (map str ten/Tensor))) -> (map str ten/Tensor)
-  (if (null ks) m (bind-feed (cdr ks) (cdr xs) (put m (car ks) (car xs)))))
-
 ;; Ordered feed values and specs of a named model input map.
 (def- feed-vals ((ks (list str)) (m (map str ten/Tensor))) -> (list ten/Tensor)
   (if (null ks) nil (cons (get m (car ks)) (feed-vals (cdr ks) m))))
@@ -742,7 +716,7 @@
 
 ;; A B-sequence jagged HSTU feed with learned relative bias and regression targets.
 (def- hstu-feed ((b i64)) -> (map str ten/Tensor)
-  (let* ((rev (offsets b 0 nil)) (shape (list (car rev) 32))
+  (let* ((rev (hstu-offsets b 0 nil)) (shape (list (car rev) 32))
          (m (rec/init-hstu-stack (hstu-cfg) (cons 101 7) "hstu" (map))))
     (put (put (put (put m "history" (nn/init-normal-tensor (cons 109 4597) shape 0.5))
                    "target" (nn/init-normal-tensor (cons 127 4597) shape 0.5))
@@ -758,9 +732,9 @@
   (let* ((keys '("history" "hstu.0.norm1.w" "hstu.1.norm1.w" "hstu.0.uvqk.w"))
          (vg (ag/value-and-grad
                (lambda (p)
-                 (let ((d (ops/t-sub (hstu-fwd (bind-feed keys (feed-vals keys p) m)) (get m "target"))))
+                 (let ((d (ops/t-sub (hstu-fwd (zip-into keys (feed-vals keys p) m)) (get m "target"))))
                    (ops/t-mean (ops/t-mul d d) nil nil)))
-               (bind-feed keys (feed-vals keys m) (map))))
+               (zip-into keys (feed-vals keys m) (map))))
          (g (cdr vg)))
     (list (car vg) (get g "history") (get g "hstu.0.norm1.w") (get g "hstu.1.norm1.w") (get g "hstu.0.uvqk.w"))))
 
@@ -768,7 +742,7 @@
 (def- model-case! ((sess rt/RtSession) (label str) (m (map str ten/Tensor)) (f any) (tol f64)) -> bool
   (!io !fs !fs-ro !net !try)
   (let ((ks (map-keys m)))
-    (fast-graph! sess label (lambda (xs) (funcall f (bind-feed ks xs (map)))) (feed-specs ks m) (feed-vals ks m) tol)))
+    (fast-graph! sess label (lambda (xs) (funcall f (zip-into ks xs (map)))) (feed-specs ks m) (feed-vals ks m) tol)))
 
 ;; Joins the last token of every HSTU sequence with a LayerNormed dense branch (flagship-style head).
 (def- flagship ((m (map str ten/Tensor))) -> (list ten/Tensor)

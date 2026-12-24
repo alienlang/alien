@@ -7,46 +7,12 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :only (find-cc))
+(import ml_recsys_perf_effect_helpers :only (cuda-env-enabled-p cuda-required-p find-compute-sanitizer relay-lines))
 
 ;; Aborts the test with a clear diagnostic when an invariant fails.
 (def- check ((label str) (ok bool)) -> bool
   (if ok t (error (cat "m13_cr14_smem_syncio_test: " label))))
-
-;; Prints every line of captured child output with a prefix.
-(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
-  (if (null lines)
-    t
-    (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
-
-;; Finds a C compiler on PATH (preferring gcc, then cc, then clang), or "".
-(def- find-cc () -> str (!fs-ro !exec !try)
-  (let ((g (sh/which "gcc"))
-        (c (sh/which "cc"))
-        (cl (sh/which "clang")))
-    (cond
-      ((not (null g)) g)
-      ((not (null c)) c)
-      ((not (null cl)) cl)
-      (t ""))))
-
-;; Locates compute-sanitizer on PATH or standard CUDA toolkit path, or "".
-(def- find-compute-sanitizer () -> str (!fs-ro !exec !try)
-  (let ((p (sh/which "compute-sanitizer")))
-    (cond
-      ((not (null p)) p)
-      ((sh/exists-p "/usr/local/cuda-12.8/bin/compute-sanitizer") "/usr/local/cuda-12.8/bin/compute-sanitizer")
-      ((sh/exists-p "/usr/local/cuda/bin/compute-sanitizer") "/usr/local/cuda/bin/compute-sanitizer")
-      (t ""))))
-
-;; True when CUDA is not explicitly masked off via CUDA_VISIBLE_DEVICES="".
-(def- cuda-env-enabled-p () -> bool (!fs-ro !exec !try)
-  (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
-    (not (and (stringp cvd) (equal cvd "")))))
-
-;; True when ALIEN_ML_REQUIRE_CUDA=1 is set in the environment.
-(def- cuda-required-p () -> bool (!fs-ro !exec !try)
-  (let ((req (sh/getenv "ALIEN_ML_REQUIRE_CUDA")))
-    (and (stringp req) (equal req "1"))))
 
 ;; C driver part 1: headers, check helper, timing, RPC helpers, and dynamic-smem PTX kernel.
 (def- c-driver-part1 () -> str

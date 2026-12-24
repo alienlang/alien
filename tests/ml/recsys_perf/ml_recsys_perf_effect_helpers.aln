@@ -1,0 +1,56 @@
+;; ML recsys_perf tests: shared typed effectful helpers (deduplicated from sibling suites).
+(module ml_recsys_perf_effect_helpers
+  (export
+    cuda-env-enabled-p cuda-required-p fd-count find-compute-sanitizer find-ptxas relay-lines sanitize-enabled-p
+    sanitizer)
+
+  (import sh :as sh)
+
+  ;; True when CUDA is not explicitly masked off via CUDA_VISIBLE_DEVICES="".
+  (def cuda-env-enabled-p () -> bool (!fs-ro !exec !try)
+    (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
+      (not (and (stringp cvd) (equal cvd "")))))
+
+  ;; True when ALIEN_ML_REQUIRE_CUDA=1 is set in the environment.
+  (def cuda-required-p () -> bool (!fs-ro !exec !try)
+    (let ((req (sh/getenv "ALIEN_ML_REQUIRE_CUDA")))
+      (and (stringp req) (equal req "1"))))
+
+  ;; Count the parent's live descriptors, not the inspection subprocess's descriptors.
+  (def fd-count () -> i64 !exec
+    (let ((r (sh/exec-cmd (list "sh" "-c" "for f in /proc/$PPID/fd/*; do printf x; done") "")))
+      (if (fx= (at r 0) 0) (len (at r 1)) -1)))
+
+  ;; Locates compute-sanitizer on PATH or standard CUDA toolkit paths, or "".
+  (def find-compute-sanitizer () -> str (!fs-ro !exec !try)
+    (let ((p (sh/which "compute-sanitizer")))
+      (cond
+        ((not (null p)) p)
+        ((sh/exists-p "/usr/local/cuda-12.8/bin/compute-sanitizer") "/usr/local/cuda-12.8/bin/compute-sanitizer")
+        ((sh/exists-p "/usr/local/cuda/bin/compute-sanitizer") "/usr/local/cuda/bin/compute-sanitizer")
+        (t ""))))
+
+  ;; Finds ptxas on PATH or standard CUDA toolkit path, or nil if absent.
+  (def find-ptxas () -> (? str) (!fs-ro !exec !try)
+    (let ((p (sh/which "ptxas")))
+      (cond ((not (null p)) p)
+            ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+            ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+            (t nil))))
+
+  ;; Prints every line of captured child output with a prefix.
+  (def relay-lines ((pfx str) (lines (list str))) -> bool !io
+    (if (null lines)
+      t
+      (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
+
+  ;; True when ALIEN_CR19_SANITIZE=1 is set.
+  (def sanitize-enabled-p () -> bool (!fs-ro !exec !try)
+    (let ((v (sh/getenv "ALIEN_CR19_SANITIZE")))
+      (and (stringp v) (equal v "1"))))
+
+  ;; Absolute compute-sanitizer path or "".
+  (def sanitizer () -> str (!fs-ro)
+    (cond ((sh/exec-p "/usr/local/cuda-12.8/bin/compute-sanitizer") "/usr/local/cuda-12.8/bin/compute-sanitizer")
+          ((sh/exec-p "/usr/local/cuda/bin/compute-sanitizer") "/usr/local/cuda/bin/compute-sanitizer")
+          (t ""))))

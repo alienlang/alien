@@ -3,10 +3,13 @@
 ;;; (replaces ext/ml/test_rt_swish_ln.c with 100% parity across all CPU, OFP8 edge, finite-diff,
 ;;; negative/validation, and Mock CUDA + CUDA Graph capture safety checks).
 
-(import sh :as sh)
 (import str :as s)
 (import ml.bin_codec :as bc)
 (import ml.math_pure :as mp)
+(import ml_ffi_bin_codec_pure_helpers :only (ref-bf16-to-f32 ref-f32-to-bf16))
+(import ml_ffi_effect_helpers :only (put-i32-le! put-u16-le! put-u32-le! zero-buf-loop!))
+(import ml_ffi_pure_helpers :only (dt-bf16 dt-f32 dt-u32 dt-u8 f64<= fabs rt-e-dtype rt-e-inval rt-e-poisoned rt-e-stale rt-e-unsupported rt-ok))
+(import ml_ffi_str_effect_helpers :only (file-count-substr))
 
 ;; ---------------------------------------------------------------------------
 ;; C ABI imports (ext/ml/rt_ffi_api.h + POSIX env/fs helpers)
@@ -48,18 +51,6 @@
 ;; Constants and low-level helpers
 ;; ---------------------------------------------------------------------------
 
-(def- rt-ok () -> i64 0)
-(def- rt-e-inval () -> i64 -1)
-(def- rt-e-stale () -> i64 -7)
-(def- rt-e-dtype () -> i64 -8)
-(def- rt-e-unsupported () -> i64 -9)
-(def- rt-e-poisoned () -> i64 -10)
-
-(def- dt-f32 () -> i64 0)
-(def- dt-u32 () -> i64 3)
-(def- dt-bf16 () -> i64 8)
-(def- dt-u8 () -> i64 9)
-
 (def- mode-silu-ln () -> i64 0)
 (def- mode-silu-rms () -> i64 2)
 (def- mode-gated-rms () -> i64 3)
@@ -73,46 +64,9 @@
 (def- check! ((msg str) (ok bool)) -> bool (!io !ffi)
   (if ok t (error (cat "FAIL: " msg " (last_error=" (last-err) ")"))))
 
-;; Writes an unsigned 32-bit value in little-endian order at p+off.
-(def- put-u32-le! ((p i64) (off i64) (u i64)) -> bool !ffi
-  (ffi-write-u8 p off (fxand u 255))
-  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
-  (ffi-write-u8 p (fx+ off 2) (fxand (fxshr u 16) 255))
-  (ffi-write-u8 p (fx+ off 3) (fxand (fxshr u 24) 255))
-  t)
-
-;; Writes an unsigned 16-bit value in little-endian order at p+off.
-(def- put-u16-le! ((p i64) (off i64) (u i64)) -> bool !ffi
-  (ffi-write-u8 p off (fxand u 255))
-  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
-  t)
-
-;; Writes a signed 32-bit value in little-endian order at p+off.
-(def- put-i32-le! ((p i64) (off i64) (v i64)) -> bool !ffi
-  (put-u32-le! p off (fxand v 4294967295)))
-
-;; Zeroes n bytes at p (8-byte steps, then 1-byte tail).
-(def- zero-buf-loop! ((p i64) (i i64) (n i64)) -> bool !ffi
-  (cond
-    ((fx<= (fx+ i 8) n) (progn (ffi-write-i64 p i 0) (zero-buf-loop! p (fx+ i 8) n)))
-    ((fx< i n) (progn (ffi-write-u8 p i 0) (zero-buf-loop! p (fx+ i 1) n)))
-    (t t)))
-
 ;; ---------------------------------------------------------------------------
 ;; Independent FP32 / BF16 / OFP8 E4M3FN / E5M2 & Double Reference Math
 ;; ---------------------------------------------------------------------------
-
-;; Encodes f64 into BF16 u16 (tie-to-even + qNaN quiet bit).
-(def- ref-f32-to-bf16 ((f f64)) -> i64
-  (let ((u (bc/f32-to-bits f)))
-    (if (fx> (fxand u 2147483647) 2139095040)
-      (fxand (fxor (fxshr u 16) 64) 65535)
-      (let ((lsb (fxand (fxshr u 16) 1)))
-        (fxand (fxshr (fx+ (fx+ u 32767) lsb) 16) 65535)))))
-
-;; Decodes BF16 u16 to f64.
-(def- ref-bf16-to-f32 ((b i64)) -> f64
-  (bc/bits-to-f32 (fxshl (fxand b 65535) 16)))
 
 ;; Decodes OFP8 E4M3FN byte to f64.
 (def- ref-decode-e4m3 ((b i64)) -> f64
@@ -144,12 +98,6 @@
          (if (not (fx= s 0)) (f64- 0.0 v) v)))
       (t
        (bc/bits-to-f32 (fxor s (fxor (fxshl (fx+ (fx- ex 15) 127) 23) (fxshl mant 21))))))))
-
-;; Float <= helper (NaN -> nil).
-(def- f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
-
-;; Absolute value of f64.
-(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; True iff f64 x is finite.
 (def- is-finite-f64? ((x f64)) -> bool
@@ -779,18 +727,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Suite 5: Mock CUDA + CUDA Graph capture safety + teardown order tests
 ;; ---------------------------------------------------------------------------
-
-(def- count-lines-loop ((lines (list str)) (needle str) (acc i64)) -> i64
-  (if (null lines)
-    acc
-    (count-lines-loop (cdr lines) needle
-                      (if (fx>= (string-find (car lines) needle 0) 0) (fx+ acc 1) acc))))
-
-(def- file-count-substr ((path str) (needle str)) -> i64 !fs-ro
-  (if (not (sh/file-p path))
-    0
-    (let ((txt (read-file path)))
-      (if (fx= (len txt) 0) 0 (count-lines-loop (s/split-lines txt) needle 0)))))
 
 (def- scan-teardown-order ((lines (list str)) (idx i64) (fu i64) (ff i64) (lg i64)) -> (vec i64)
   (if (null lines)

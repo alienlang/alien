@@ -2,6 +2,9 @@
 ;;; for all 18 embedded Metal Shading Language kernels in ext/ml/rt_metal_ops.h (IEEE + FTZ).
 ;;; Links against the thin C++17 MSL language shim in tests/ml/fixtures/m13_msl_cpu_emu.cpp.
 
+(import m13_ffi_kit :only (fabs qnan))
+(import ml_fixtures_pure_helpers :only (finite? nan? neg-inf pos-inf))
+
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-exp "exp" ((x f64)) -> f64)
@@ -42,15 +45,8 @@
 (def- wr-u32! ((p int) (off i64) (u i64)) -> nil !ffi
   (ffi-write-i32 p off (if (fx>= u 2147483648) (fx- u 4294967296) u)))
 
-;; IEEE float helpers.
-(def- nan? ((x f64)) -> bool (not (f64= x x)))
-(def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
 (def- inf? ((x f64)) -> bool (and (not (nan? x)) (not (finite? x))))
-(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 (def- fmax ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
-(def- pos-inf () -> f64 (f64/ 1.0 0.0))
-(def- neg-inf () -> f64 (f64/ -1.0 0.0))
-(def- qnan () -> f64 (f64/ 0.0 0.0))
 (def- flt-max () -> f64 3.4028234663852886e38)
 (def- gam ((n i64)) -> f64 (f64* (f64* 2.0 (f64 (fx+ n 2))) 5.9604644775390625e-8))
 (def- mode-name ((st int)) -> str !ffi (if (not (fx= (ffi-read-i32 st 24) 0)) "ftz" "ieee"))

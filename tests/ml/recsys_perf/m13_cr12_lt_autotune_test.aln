@@ -16,6 +16,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_pure_helpers :only (max-rel-loop narrow widen))
 
 ;; Fails the test with a diagnostic message.
 (def- check ((label str) (pass bool)) -> bool
@@ -41,14 +42,6 @@
 (def- max-rel ((a f32-vec) (b f32-vec)) -> f64
   (if (not (fx= (len a) (len b))) 1.0e30 (max-rel-loop a b 0 0.0)))
 
-;; Tail loop of max-rel.
-(def- max-rel-loop ((a f32-vec) (b f32-vec) (i i64) (m f64)) -> f64
-  (if (fx>= i (len b))
-    m
-    (let* ((x (f64 (at a i))) (y (f64 (at b i))) (d (f64- x y)) (ad (if (f64< d 0.0) (f64- 0.0 d) d))
-           (ay (if (f64< y 0.0) (f64- 0.0 y) y)) (r (f64/ ad (if (f64> ay 1.0) ay 1.0))))
-      (max-rel-loop a b (fx+ i 1) (if (or (f64> r m) (not (f64= r r))) (if (f64= r r) r 1.0e30) m)))))
-
 ;; Runs a single-output plan once and frees the plan; returns the output handle.
 (def- run-plan! ((sess rt/RtSession) (nin i64) (outs (list i64)) (lines (list str)) (ins (list i64))) -> i64 (!io !fs !net !try)
   (let* ((p (ok (cat "PLAN_CREATE " (car lines)) (rt/rt-plan-create sess nin outs lines)))
@@ -69,20 +62,6 @@
     (check (cat "write " name " launcher")
            (sh/write-atomic path (cat "#!/bin/sh\nexport " env-kv "\nexec '" (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
     path))
-
-;; Widens f32-vec to f64-vec.
-(def- widen ((v f32-vec)) -> f64-vec (widen-loop v (f64-vec-make (len v) 0.0) 0))
-
-;; Tail loop of widen.
-(def- widen-loop ((v f32-vec) (out !f64-vec) (i i64)) -> f64-vec
-  (if (fx>= i (len v)) out (widen-loop v (put out i (f64 (at v i))) (fx+ i 1))))
-
-;; Rounds f64-vec to f32-vec.
-(def- narrow ((v f64-vec)) -> f32-vec (narrow-loop v (f32-vec-make (len v) 0.0) 0))
-
-;; Tail loop of narrow.
-(def- narrow-loop ((v f64-vec) (out !f32-vec) (i i64)) -> f32-vec
-  (if (fx>= i (len v)) out (narrow-loop v (put out i (at v i)) (fx+ i 1))))
 
 ;; Builds a deterministic u8 bitmask for drelu_bgrad with aux_ld = (n + 127) & ~127.
 (def- make-relu-mask ((m i64) (n i64) (seed i64)) -> u8-vec

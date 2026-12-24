@@ -26,17 +26,13 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_ffi_test_helpers :only (check! entry-from-map extract-c-ptx find-alien-run ptxas-info-body))
+(import ml_ffi_effect_helpers :only (find-alien))
+(import ml_ffi_pure_helpers :only (count-substr posix-signal-crash?))
+(import ml_ffi_str_pure_helpers :only (rewrite-interp-body trim-list))
 
 ;; True iff hay contains needle.
 (def- has? ((hay str) (needle str)) -> bool
   (s/contains hay needle))
-
-;; Locates build/alien or PATH alien.
-(def- find-alien () -> str (!fs-ro !exec)
-  (if (and (sh/file-p "build/alien") (sh/exec-p "build/alien"))
-    "./build/alien"
-    (let ((w (sh/which "alien")))
-      (if (stringp w) w (error "alien not found")))))
 
 ;; Validates an explicit ptxas override env var, failing closed when non-empty and not executable.
 (def- check-explicit-ptxas ((var-name str) (val str)) -> (? str) (!io !fs-ro !exec)
@@ -92,11 +88,6 @@
           (max-fn-loc-loop (cdr ls) (fx+ idx 1) idx nb))
         (max-fn-loc-loop (cdr ls) (fx+ idx 1) cur-start best)))))
 
-;; Counts non-overlapping occurrences of needle in hay starting at pos.
-(def- count-substr ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((idx (string-find hay needle pos)))
-    (if (fx< idx 0) acc (count-substr hay needle (fx+ idx (len needle)) (fx+ acc 1)))))
-
 ;; Indexes all .visible .entry blocks in one linear O(N) pass, returning (ordered-names . entry-map).
 (def- index-entries-go ((ptx str) (pos i64) (n i64) (names (list str)) (emap any)) -> (pair (list str) any) !io
   (let ((st (string-find ptx ".visible .entry " pos)))
@@ -109,10 +100,6 @@
              (nx (string-find ptx ".visible .entry " lp))
              (end (if (fx< nx 0) n nx)))
         (index-entries-go ptx end n (cons kn names) (put emap kn (sub ptx st end)))))))
-
-;; Trims each string in xs in O(N) tail-recursively.
-(def- trim-list ((xs (list str)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (trim-list (cdr xs) (cons (s/trim (car xs)) acc))))
 
 ;; Parses trimmed parameter declarations from the signature of entry block blk.
 (def- parse-entry-params ((blk str)) -> (list str) !io
@@ -296,13 +283,6 @@
     (check-all-present! "scatter_dirty_bf16" k-sct-bf '("4294967295" "st.global.u16"))
     t))
 
-;; Rewrites [p_<nm>] parameter loads in body to [p_<nm>_ptr] for ml.ptx_interp slice binding.
-(def- rewrite-ptr-loads ((body str) (ptrs (list str))) -> str
-  (if (null ptrs)
-    body
-    (let ((nm (car ptrs)))
-      (rewrite-ptr-loads (s/replace-all body (cat "[" nm "]") (cat "[" nm "_ptr]")) (cdr ptrs)))))
-
 ;; Expands pointer parameters in ps to (_ptr, _len) pairs for ml.ptx_interp.
 (def- rewrite-ptr-params ((ps (list str)) (ptrs (list str)) (acc (list str))) -> (list str)
   (if (null ps)
@@ -429,7 +409,7 @@
          (body1 (s/replace-all
                   (s/replace-all (s/replace-all body0 "shr.b32 " "shr.u32 ") "shr.b64 " "shr.u64 ")
                   "ld.global.nc." "ld.global."))
-         (body2 (string-join (lower-interp-lines (s/split-lines (rewrite-ptr-loads body1 ptrs)) nil) "\n")))
+         (body2 (string-join (lower-interp-lines (s/split-lines (rewrite-interp-body body1 ptrs)) nil) "\n")))
     (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry " kname "(\n"
          (string-join (rewrite-ptr-params ps ptrs nil) ",\n")
          "\n)\n.maxntid 256, 1, 1\n{\n.shared .align 4 .b8 __interp_smem[1024];\n"
@@ -796,10 +776,6 @@
   (let* ((want-n (length want-names))
          (st (scan-ptxas-log log 0 (len log) "" nil nil (names-to-set want-names (map)) want-arch (map) 0 0 0 0 0)))
     (and (fx= (at st 0) want-n) (fx= (at st 1) want-n) (fx= (at st 2) 0) (fx= (at st 3) 0) (fx= (at st 4) 0))))
-
-;; True iff exit code rc indicates a POSIX signal crash (negative or 129..192).
-(def- posix-signal-crash? ((rc i64)) -> bool
-  (or (fx< rc 0) (and (fx> rc 128) (fx<= rc 192))))
 
 ;; Positive and negative self-tests for the fail-closed per-entry HAMT ptxas log parser, crash detector, & env guard.
 (def- self-test-ptxas-parser! () -> bool (!io !fs-ro !exec !try)

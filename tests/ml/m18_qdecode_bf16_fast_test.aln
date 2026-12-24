@@ -27,10 +27,7 @@
 (import ml.infer_model :as mdl)
 (import ml.static_plan :as sp)
 (import ml.static_gen :as sg)
-
-;; Raises unless cond holds.
-(def- assert-true ((name str) (c bool)) -> bool
-  (if c t (error (cat "ASSERTION FAILED: " name))))
+(import ml_root_pure_helpers :only (assert-true))
 
 ;; Raises unless actual equals expected.
 (def- assert-eq ((name str) (exp any) (act any)) -> bool

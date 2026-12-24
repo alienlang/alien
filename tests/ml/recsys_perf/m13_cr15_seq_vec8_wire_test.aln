@@ -31,6 +31,10 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_ops_tensor_pure_helpers :only (chain-ams chain-ln mk-ams mk-bar mk-colsum mk-ln-fwd))
+(import ml_recsys_perf_pure_helpers :only (f2 fabs fmax lcg vsq vsum))
+(import ml_recsys_perf_str_pure_helpers :only (any-contains-p))
+(import ml_recsys_perf_tensor_pure_helpers :only (mk-sym-list rep-ten))
 
 ;; Fails the test with a descriptive label.
 (def- check ((label str) (pass bool)) -> bool
@@ -41,40 +45,9 @@
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
     (error (cat "m13_cr15_seq_vec8_wire_test " label ": " (format-sexp r)))))
 
-;; Absolute value.
-(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
-
-;; Larger of two f64, failing closed to 1.0e30 if either operand is NaN or +/-Inf.
-(def- fmax ((a f64) (b f64)) -> f64
-  (cond
-    ((or (not (f64= a a)) (not (f64= b b))
-         (not (f64< (fabs a) 1.0e300)) (not (f64< (fabs b) 1.0e300)))
-     1.0e30)
-    ((f64< a b) b)
-    (t a)))
-
-;; Non-negative f64 formatted to 2 decimal places.
-(def- f2 ((x f64)) -> str
-  (let* ((sc (f64->int (f64+ (f64* (if (f64< x 0.0) 0.0 x) 100.0) 0.5))) (fr (fxmod sc 100)))
-    (cat (str (fx/ sc 100)) "." (if (fx< fr 10) "0" "") (str fr))))
-
 ;; ---------------------------------------------------------------------------
 ;; Graph builders for the 5 sequence ops (standard ml.ops DAGs)
 ;; ---------------------------------------------------------------------------
-
-;; Standard ml.ops ams graph: silu(a + b) * c.
-(def- mk-ams ((a ten/Tensor) (b ten/Tensor) (c ten/Tensor)) -> ten/Tensor
-  (ops/t-mul (ops/t-silu (ops/t-add a b)) c))
-
-;; Standard ml.ops bar graph: act(x + bias) + res (act in silu / relu / none).
-(def- mk-bar ((x ten/Tensor) (bias ten/Tensor) (res ten/Tensor) (act sym)) -> ten/Tensor
-  (let* ((xb (ops/t-add x bias))
-         (a (cond ((eq act 'silu) (ops/t-silu xb)) ((eq act 'relu) (ops/t-relu xb)) (t xb))))
-    (ops/t-add a res)))
-
-;; Standard ml.ops colsum graph: sum(cast(f32, x), axis=0) for 16-bit x, or sum(x, axis=0) for f32.
-(def- mk-colsum ((x ten/Tensor)) -> ten/Tensor
-  (ops/t-sum (if (eq (ten/tensor-dtype x) 'f32) x (ops/t-cast x 'f32)) 0 nil))
 
 ;; Standard ml.ops LayerNorm dw/db graphs: returns (dw db) both f32 [cols].
 (def- mk-ln-dwdb ((dy ten/Tensor) (x ten/Tensor) (mu ten/Tensor) (rstd ten/Tensor)) -> (list ten/Tensor)
@@ -84,10 +57,6 @@
          (dw (ops/t-sum (ops/t-mul dy32 xhat) 0 nil))
          (db (ops/t-sum dy32 0 nil)))
     (list dw db)))
-
-;; Standard ml.ops LayerNorm forward graph: ops/t-layernorm x w b 1e-5.
-(def- mk-ln-fwd ((x ten/Tensor) (w ten/Tensor) (b ten/Tensor)) -> ten/Tensor
-  (ops/t-layernorm x w b 1.0e-5))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: --caps none, 0 !dyn, pure matcher checks, ptxas -v
@@ -319,9 +288,6 @@
 ;; Gate 2: Live CUDA end-to-end ml-plan-compile! parity & timings
 ;; ---------------------------------------------------------------------------
 
-;; Deterministic LCG step.
-(def- lcg ((x i64)) -> i64 (fxmod (fx+ (fx* x 1103515245) 12345) 2147483648))
-
 ;; Deterministic test vector with exact dyadic values (representable in bf16/f16/f32).
 (def- hdata ((seed i64) (n i64) (span i64)) -> f32-vec
   (hdata-fill! (f32-vec-make n 0.0) 0 n seed span))
@@ -390,14 +356,6 @@
            (den (fmax (fabs ref) (fmax (fabs (at res i)) 1.0)))
            (err (f64/ (fabs (f64- (at o i) ref)) den)))
       (check-bar-err dt act x bi res o cols (fx+ i 1) lim (fmax m err)))))
-
-;; Sum of x[i..e).
-(def- vsum ((x f32-vec) (i i64) (e i64) (acc f64)) -> f64
-  (if (fx>= i e) acc (vsum x (fx+ i 1) e (f64+ acc (at x i)))))
-
-;; Sum of (x[i..e) - mu)^2.
-(def- vsq ((x f32-vec) (i i64) (e i64) (mu f64) (acc f64)) -> f64
-  (if (fx>= i e) acc (let ((d (f64- (at x i) mu))) (vsq x (fx+ i 1) e mu (f64+ acc (f64* d d))))))
 
 ;; Checks max relative error of LayerNorm forward on first nr rows.
 (def- check-ln-err ((x f32-vec) (w f32-vec) (b f32-vec) (y f32-vec) (cols i64) (r i64) (nr i64) (m f64)) -> f64
@@ -518,26 +476,9 @@
     (check (cat "ln_fwd parity " (str dt) " [" (str rows) "," (str cols) "] err=" (str e-ln)) (f64< e-ln tol))
     t))
 
-;; Builds a list of k symbolic tensors with distinct names (so content-hashing keeps k launches).
-(def- mk-sym-list ((pfx str) (dt sym) (shp (list i64)) (i i64) (k i64) (acc (list ten/Tensor))) -> (list ten/Tensor)
-  (if (fx>= i k) (reverse acc)
-    (mk-sym-list pfx dt shp (fx+ i 1) k (cons (ten/tensor-symbolic (cat pfx (str i)) dt shp) acc))))
-
-;; Repeats tensor tn k times in a list.
-(def- rep-ten ((tn ten/Tensor) (k i64) (acc (list ten/Tensor))) -> (list ten/Tensor)
-  (if (fx<= k 0) acc (rep-ten tn (fx- k 1) (cons tn acc))))
-
-;; Chains k ams ops so only 1 output leaves the CUDA Graph (zero per-iter cudaMalloc of intermediates).
-(def- chain-ams ((x ten/Tensor) (sb ten/Tensor) (sc ten/Tensor) (k i64)) -> ten/Tensor
-  (if (fx<= k 0) x (chain-ams (mk-ams x sb sc) sb sc (fx- k 1))))
-
 ;; Chains k bar ops with 1 output.
 (def- chain-bar ((x ten/Tensor) (sbi ten/Tensor) (sc ten/Tensor) (k i64)) -> ten/Tensor
   (if (fx<= k 0) x (chain-bar (mk-bar x sbi sc 'silu) sbi sc (fx- k 1))))
-
-;; Chains k ln_fwd ops with 1 output.
-(def- chain-ln ((x ten/Tensor) (sw ten/Tensor) (sbi ten/Tensor) (k i64)) -> ten/Tensor
-  (if (fx<= k 0) x (chain-ln (mk-ln-fwd x sw sbi) sw sbi (fx- k 1))))
 
 ;; Sums k colsum outputs into 1 tiny [cols] output (distinct symbolic inputs prevent CSE).
 (def- sum-cs ((as (list ten/Tensor)) (acc any)) -> ten/Tensor
@@ -732,13 +673,6 @@
     (check "all-NaN fails f32-max-diff separation" (not (f64> md 1.0e-2)))
     t))
 
-;; True iff any wire line in ops contains substring sub.
-(def- wire-has-substr? ((ops (list str)) (sub str)) -> bool
-  (cond
-    ((null ops) nil)
-    ((s/contains (car ops) sub) t)
-    (t (wire-has-substr? (cdr ops) sub))))
-
 ;; Pure CPU regression (Sol HIGH-1): cuda_mem_plan must NEVER elide ALLOC ZERO_ONCE or plain zero-init
 ;; ALLOC onto a dirty expired slot (FILL 7.0), and must NEVER let a later UNINIT reuse an expired ZERO_ONCE slot.
 (def- test-cuda-mem-plan-zero-once! () -> bool
@@ -764,13 +698,13 @@
          (r-uninit (cmp/rewrite-batch b-uninit '(2) (map)))
          (ops-uninit (cdr r-uninit)))
     (check "cuda_mem_plan preserves ALLOC ZERO_ONCE after dirty FILL"
-           (and (fx= (len ops-zo) 3) (wire-has-substr? ops-zo "ALLOC f32 16 ZERO_ONCE")))
+           (and (fx= (len ops-zo) 3) (any-contains-p ops-zo "ALLOC f32 16 ZERO_ONCE")))
     (check "cuda_mem_plan preserves plain zero-init ALLOC after dirty FILL"
            (and (fx= (len ops-plain) 3) (equal (nth 1 ops-plain) "ALLOC f32 16")))
     (check "cuda_mem_plan never lets later UNINIT alias expired ZERO_ONCE slot"
-           (and (fx= (len ops-nr) 4) (wire-has-substr? ops-nr "ALLOC f32 16 UNINIT")))
+           (and (fx= (len ops-nr) 4) (any-contains-p ops-nr "ALLOC f32 16 UNINIT")))
     (check "cuda_mem_plan still reuses dirty expired slot for ALLOC UNINIT"
-           (and (fx= (len ops-uninit) 2) (not (wire-has-substr? ops-uninit "ALLOC f32 16 UNINIT"))))
+           (and (fx= (len ops-uninit) 2) (not (any-contains-p ops-uninit "ALLOC f32 16 UNINIT"))))
     t))
 
 ;; Executes n alternating A/B replays on a compiled colsum plan, returning the final (A, B) output tensors.
@@ -798,8 +732,8 @@
          (pl (ok "compile colsum replay" (xr/ml-plan-compile! sess (list sa) (list (mk-colsum sa)))))
          (wops (xr/rtplan-wire-ops pl))
          (_zo (check (cat "colsum 1k lowers via ALLOC ZERO_ONCE without FILL f32 (" (str dt) ")")
-                     (and (wire-has-substr? wops "ZERO_ONCE")
-                          (not (wire-has-substr? wops "FILL f32")))))
+                     (and (any-contains-p wops "ZERO_ONCE")
+                          (not (any-contains-p wops "FILL f32")))))
          (_zc (check (cat "colsum 1k replay 0 casts " (str dt)) (fx= 0 (xr/rtplan-n-casts pl))))
          (o1 (car (ok "run colsum A1" (xr/ml-plan-run! sess pl (list ta) nil))))
          (ab (run-colsum-aba-loop! sess pl ta tb 1 101 nil nil))

@@ -19,6 +19,8 @@
 (import ml.cuda_streams :as cs)
 (import ml.cuda_cublaslt :as lt)
 (import ml.cuda_flash_attn :as cfa)
+(import ml_gpu_test_helpers :only (arg-after))
+(import ml_gpu_pure_helpers :only (cli-has get-u32-le))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions, CLI parsing, and daemon helpers
@@ -32,24 +34,10 @@
 (def- ok! ((label str) (r (pair sym any))) -> any !io
   (if (eq (car r) 'ok) (cdr r) (error (cat "M14_GAP2 " label ": " (str (cdr r))))))
 
-;; Returns the argument following flag in argv, or "" when absent.
-(def- arg-after ((argv (list str)) (flag str)) -> str
-  (cond
-    ((or (null argv) (null (cdr argv))) "")
-    ((equal (car argv) flag) (car (cdr argv)))
-    (t (arg-after (cdr argv) flag))))
-
-;; True when flag appears anywhere in argv.
-(def- has-flag ((argv (list str)) (flag str)) -> bool
-  (cond
-    ((null argv) nil)
-    ((equal (car argv) flag) t)
-    (t (has-flag (cdr argv) flag))))
-
 ;; True when --require-gpu was passed or ALIEN_ML_REQUIRE_GPU=1 is set.
 (def- require-gpu-p ((argv (list str))) -> bool !exec
   (let ((ev (sh/getenv "ALIEN_ML_REQUIRE_GPU")))
-    (or (has-flag argv "--require-gpu") (and (stringp ev) (equal ev "1")))))
+    (or (cli-has argv "--require-gpu") (and (stringp ev) (equal ev "1")))))
 
 ;; Resolves a C compiler from PATH, or "" when unavailable.
 (def- find-cc () -> str (!exec !fs-ro)
@@ -157,11 +145,6 @@
 (def- put-u16-le! ((dst !u8-vec) (off i64) (u i64)) -> !u8-vec
   (let (((d1 !u8-vec) (put dst off (fxand u 255))))
     (put d1 (fx+ off 1) (fxand (fxshr u 8) 255))))
-
-;; Reads a 32-bit little-endian integer from raw at byte offset off.
-(def- get-u32-le ((raw str) (off i64)) -> i64
-  (fxor (fxor (byte raw off) (fxshl (byte raw (fx+ off 1)) 8))
-        (fxor (fxshl (byte raw (fx+ off 2)) 16) (fxshl (byte raw (fx+ off 3)) 24))))
 
 ;; Reads a 16-bit little-endian integer from raw at byte offset off.
 (def- get-u16-le ((raw str) (off i64)) -> i64

@@ -19,11 +19,10 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.cabi_harness :as ch)
-
-;; Resolves a repo-local tool under build/ or falls back to PATH.
-(def- find-tool ((name str)) -> str (!fs-ro !exec)
-  (let ((local (sh/path-join "build" name)))
-    (if (sh/exec-p local) local (or (sh/which name) name))))
+(import ml_ffi_test_helpers :only (find-tool))
+(import ml_ffi_effect_helpers :only (path-mtime))
+(import ml_ffi_pure_helpers :only (rd-cstr rd-u16-le rd-u32-le rd-u64-le strip-us))
+(import ml_ffi_str_pure_helpers :only (collect-elf-globals))
 
 ;; Asserts cond is true, raising a diagnostic error otherwise.
 (def- chk! ((msg str) (ok bool)) -> bool
@@ -37,19 +36,6 @@
         "vkops_slot_free" "vkops_slot_pop" "vkops_validate_xfer" "vkops_pack_info"
         "vkops_prepare_op"))
 
-;; Reads little-endian u16 / u32 / u64 from byte string b at offset off.
-(def- rd-u16-le ((b str) (off i64)) -> i64
-  (fx+ (byte b off) (fx* (byte b (fx+ off 1)) 256)))
-
-(def- rd-u32-le ((b str) (off i64)) -> i64
-  (fx+ (byte b off)
-       (fx+ (fx* (byte b (fx+ off 1)) 256)
-            (fx+ (fx* (byte b (fx+ off 2)) 65536)
-                 (fx* (byte b (fx+ off 3)) 16777216)))))
-
-(def- rd-u64-le ((b str) (off i64)) -> i64
-  (fx+ (rd-u32-le b off) (fx* (rd-u32-le b (fx+ off 4)) 4294967296)))
-
 ;; Decodes an unsigned LEB128 integer in b[pos..lim), capped strictly below 2^56 so values never wrap
 ;; Alien 61-bit signed fixnums; returns (cons val next-pos) or (cons -1 -1) on truncation or overflow.
 (def- rd-uleb128 ((b str) (pos i64) (lim i64) (shift i64) (acc i64)) -> (pair i64 i64)
@@ -60,22 +46,12 @@
         (cons val (fx+ pos 1))
         (rd-uleb128 b (fx+ pos 1) lim (fx+ shift 7) val)))))
 
-;; Reads NUL-terminated ASCII string from byte string b starting at off (bounded by lim).
-(def- rd-cstr ((b str) (off i64) (lim i64) (cur i64)) -> str
-  (if (or (fx>= cur lim) (fx= (byte b cur) 0))
-    (sub b off cur)
-    (rd-cstr b off lim (fx+ cur 1))))
-
 ;; Reads a NUL-terminated ASCII string in b[off..lim), returning (cons ok str) where ok is t iff NUL found < lim.
 (def- rd-cstr-checked ((b str) (off i64) (lim i64) (cur i64)) -> (pair bool str)
   (cond
     ((fx>= cur lim) (cons nil ""))
     ((fx= (byte b cur) 0) (cons t (sub b off cur)))
     (t (rd-cstr-checked b off lim (fx+ cur 1)))))
-
-;; Strips a single leading '_' from a Mach-O symbol name if present.
-(def- strip-us ((nm str)) -> str
-  (if (and (fx> (len nm) 0) (fx= (byte nm 0) 95)) (sub nm 1 (len nm)) nm))
 
 ;; Verifies every expected symbol name in xs is present in got.
 (def- chk-symset-loop ((tag str) (xs (list str)) (got (map str bool))) -> bool
@@ -199,17 +175,6 @@
       nil)
     out-o))
 
-;; Collects ELF64 GLOBAL symbol names (hidden or non-hidden) from readelf -sW output.
-(def- collect-elf-globals ((lines (list str)) (want-hidden bool) (acc (map str bool))) -> (map str bool)
-  (if (null lines) acc
-    (let* ((ln (s/trim (car lines)))
-           (parts (if (fx> (len ln) 0) (s/split-ws ln) nil))
-           (ok (and (fx>= (len parts) 8)
-                    (equal (at parts 4) "GLOBAL")
-                    (not (equal (at parts 6) "UND"))
-                    (if want-hidden (equal (at parts 5) "HIDDEN") (not (equal (at parts 5) "HIDDEN"))))))
-      (collect-elf-globals (cdr lines) want-hidden (if ok (put acc (at parts 7) t) acc)))))
-
 ;; Verifies one ELF64 object has 0 UND, 0 non-HIDDEN globals, and exact expected GLOBAL HIDDEN symset.
 ;; Falls back gracefully with [SKIP] on hosts without GNU readelf (e.g. macOS Darwin).
 (def- audit-elf-obj-census! ((obj str) (want (list str))) -> bool (!io !fs-ro !exec)
@@ -228,11 +193,6 @@
           (chk! (cat "dead w3_* prelude helper leaked into " obj) (not (s/contains (at rs 1) " w3_")))
           (chk! (cat "non-HIDDEN globals in " obj ": " (str (len (map-keys non-hid)))) (fx= (len (map-keys non-hid)) 0))
           (assert-exact-symset! (cat "ELF64 " obj) want hid))))))
-
-;; Returns mtime (integer seconds) of path via sys-stat, or 0 if absent.
-(def- path-mtime ((p str)) -> i64 (!fs-ro)
-  (let ((st (sys-stat p)))
-    (if (and (pairp st) (pairp (cdr st))) (nth 1 st) 0)))
 
 ;; Returns true if artifact bin is missing or older than any Wave C7C source file.
 (def- artifact-stale-p ((bin str)) -> bool (!fs-ro)

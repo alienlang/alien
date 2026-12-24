@@ -1,6 +1,10 @@
 ;;; tests/ml/fixtures/m13_bp_bug16_driver.aln -- Pure-Alien BP-Bug16 CPU fused activation
 ;;; FP-trap probes (CPU_GELU_TANH_FWD and CPU_SWIGLU_{FWD,BWD_GATE,BWD_UP}; retires m13_bp_bug16_driver.c).
 
+(import m13_ffi_kit :only (fabs))
+(import ml_fixtures_effect_helpers :only (eq64-at? f64->u32 nan64-at?))
+(import ml_fixtures_pure_helpers :only (finite-f64? nan32?))
+
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-fflush "fflush" ((f c-ptr)) -> i32)
@@ -36,15 +40,9 @@
   (wr-u32! p (fx+ off 4) hi))
 
 ;; Binary32 bit-pattern predicates (pure integer, trap-safe under armed FP traps).
-(def- nan32? ((u i64)) -> bool (fx> (fxand u 2147483647) 2139095040))
 (def- inf32? ((u i64)) -> bool (fx= (fxand u 2147483647) 2139095040))
 (def- neg32? ((u i64)) -> bool (not (fx= (fxshr u 31) 0)))
 (def- zero32? ((u i64)) -> bool (fx= (fxand u 2147483647) 0))
-
-;; Binary64 bit-pattern predicates reading (lo32, hi32) at p+off (trap-safe).
-(def- nan64-at? ((p int) (off i64)) -> bool !ffi
-  (let ((lo (ffi-read-u32 p off)) (hi (fxand (ffi-read-u32 p (fx+ off 4)) 2147483647)))
-    (or (fx> hi 2146435072) (and (fx= hi 2146435072) (not (fx= lo 0))))))
 
 (def- inf64-at? ((p int) (off i64)) -> bool !ffi
   (let ((lo (ffi-read-u32 p off)) (hi (fxand (ffi-read-u32 p (fx+ off 4)) 2147483647)))
@@ -55,18 +53,6 @@
 
 (def- zero64-at? ((p int) (off i64)) -> bool !ffi
   (and (fx= (ffi-read-u32 p off) 0) (fx= (fxand (ffi-read-u32 p (fx+ off 4)) 2147483647) 0)))
-
-(def- eq64-at? ((a int) (oa i64) (b int) (ob i64)) -> bool !ffi
-  (and (fx= (ffi-read-u32 a oa) (ffi-read-u32 b ob))
-       (fx= (ffi-read-u32 a (fx+ oa 4)) (ffi-read-u32 b (fx+ ob 4)))))
-
-;; Absolute value of a finite f64.
-(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
-
-;; Rounds finite f64 to binary32 bits via scratch.
-(def- f64->u32 ((scr int) (v f64)) -> i64 !ffi
-  (ffi-write-f32 scr 0 v)
-  (ffi-read-u32 scr 0))
 
 ;; Reads binary32 bits u as f64 via scratch.
 (def- u32->f64 ((scr int) (u i64)) -> f64 !ffi
@@ -110,9 +96,6 @@
                     (fail! fp cs "normal value mismatch" i yu)
                     nil)))))))
       (check-gelu-f32-lanes! fp scr cs in out (fx+ i 1)))))
-
-;; True iff binary32 bit pattern u is finite.
-(def- finite-f64? ((u i64)) -> bool (fx< (fxand u 2147483647) 2139095040))
 
 ;; Checks 15 clean neighbor lanes match ref_clean bit for bit after replacing lane k.
 (def- cmp-neighbors16! ((fp int) (cs str) (msg str) (got int) (ref int) (oi i64) (k i64) (j i64)) -> nil (!io !ffi)

@@ -50,6 +50,7 @@
 (import ml.plan_swish_ln :as sln)
 (import ml_gpu_test_helpers :only (abs-f64))
 (import ml_gpu_numeric_helpers :only (gen-f32-loop))
+(import ml_gpu_pure_helpers :only (const-list count-sub dump-kid-of split-nul))
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers
@@ -137,10 +138,6 @@
 ;; ---------------------------------------------------------------------------
 ;; T1: GIR verify + sm_80 / sm_90 PTX + legacy + C11 emit, zero bar.sync, zero st.global.u32
 ;; ---------------------------------------------------------------------------
-
-;; Counts non-overlapping occurrences of pat in s.
-(def- count-sub ((s str) (pat str) (from i64) (acc i64)) -> i64
-  (let ((i (string-find s pat from))) (if (fx< i 0) acc (count-sub s pat (fx+ i (len pat)) (fx+ acc 1)))))
 
 ;; Checks one kernel through every emitter (sm_80, sm_90, sm_90a, legacy, C11) and PTX hygiene invariant; returns 1.
 (def- check-kernel ((label str) (ast any) (key str) (dt sym) (shfl bool)) -> i64
@@ -910,10 +907,6 @@
 (def- repeat-list ((xs (list any)) (n i64) (acc (list any))) -> (list any)
   (if (fx<= n 0) acc (repeat-list xs (fx- n 1) (append xs acc))))
 
-;; Builds a constant list of n copies of v.
-(def- const-list ((n i64) (v f64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (const-list (fx- n 1) v (cons v acc))))
-
 ;; Builds row-major [rows, cols] tensor where row r has constant value (at row-vals r).
 (def- rows-const-mat ((row-vals (list f64)) (cols i64)) -> (list f64)
   (if (null row-vals) nil (append (const-list cols (car row-vals) nil) (rows-const-mat (cdr row-vals) cols))))
@@ -1202,17 +1195,6 @@
          (_1 (compile-one-dump! sess dump-src dump-dir "flag_ln64" (list x64 w64 b64) (list (ops/t-layer-norm x64 w64 b64 1e-5)))))
     t))
 
-;; Extracts the kid string assigned to kernel name kname in the "# kernels: name=kid ..." footer of a plan dump.
-(def- dump-kid-of ((dump str) (kname str)) -> str
-  (let* ((needle (cat " " kname "="))
-         (i (string-find dump needle 0)))
-    (if (fx< i 0) ""
-      (let* ((vs (fx+ i (len needle)))
-             (sp (string-find dump " " vs))
-             (nl (string-find dump "\n" vs))
-             (ve (cond ((and (fx>= sp 0) (or (fx< nl 0) (fx< sp nl))) sp) ((fx>= nl 0) nl) (t (len dump)))))
-        (sub dump vs ve)))))
-
 ;; Asserts a plan dump contains kernel kname launched with exact grid and block dimensions.
 (def- assert-dump-launch ((label str) (dump str) (kname str) (grid-blk str)) -> bool
   (let* ((kid (dump-kid-of dump kname))
@@ -1232,17 +1214,10 @@
     (rt/rt-stop sess)
     (if (eq (at r 0) 'ok) 0 (error (str (at r 1))))))
 
-;; Splits NUL-separated /proc/self/cmdline into an argv list.
-(def- split-nul-loop ((raw str) (i i64) (start i64) (n i64) (acc (list str))) -> (list str)
-  (cond
-    ((fx>= i n) (reverse (if (fx> i start) (cons (sub raw start i) acc) acc)))
-    ((fx= (byte raw i) 0) (split-nul-loop raw (fx+ i 1) (fx+ i 1) n (if (fx> i start) (cons (sub raw start i) acc) acc)))
-    (t (split-nul-loop raw (fx+ i 1) start n acc))))
-
 ;; Returns the exact argv that launched the current process (works for --run main, --out-elf, and alien-run).
 (def- self-exec-argv () -> (list str) !fs-ro
   (let ((raw (read-file "/proc/self/cmdline")))
-    (split-nul-loop raw 0 0 (len raw) nil)))
+    (split-nul raw 0 0 (len raw) nil)))
 
 ;; Resolves an existing alien-ml-rt binary (avoiding a 2-minute C rebuild when already present), building only if absent.
 (def- resolve-rt-bin! () -> str (!io !fs !fs-ro !exec !try)

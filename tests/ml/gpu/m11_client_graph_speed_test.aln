@@ -20,26 +20,17 @@
 (import ml.hf_gpt2 :as gpt2)
 (import ml.runtime :as rt)
 (import ml.exec_rt :as xrt)
+(import ml_gpu_test_helpers :only (assert-ok assert-true))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions
 ;; ---------------------------------------------------------------------------
-
-;; Raises a descriptive error unless cond-val is truthy.
-(def- assert-true (name cond-val)
-  (if cond-val t (error (cat "ASSERTION FAILED (expected true): " name))))
 
 ;; Raises unless two values are structurally equal, printing both.
 (def- assert-equal (name got want)
   (if (equal got want)
     t
     (error (cat "ASSERTION FAILED " name ": got " (format-sexp got) " want " (format-sexp want)))))
-
-;; Returns the payload of an (ok . val) result or raises.
-(def- assert-ok (name res)
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
 
 ;; Runs thunk and returns (ok . value) or (err . message), so error results compare by message.
 (def- capture (thunk) (!try)

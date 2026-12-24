@@ -17,6 +17,9 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_ffi_test_helpers :only (all-entries-seen? parse-entry-name ptx-lit-p signal-crash-rc?))
+(import ml_ffi_effect_helpers :only (find-ptxas))
+(import ml_ffi_pure_helpers :only (count-sub-go))
+(import ml_ffi_str_pure_helpers :only (strip-punct))
 
 ;; Fails closed with diagnostic msg when ok is false.
 (def- check! ((msg str) (ok bool)) -> bool !io
@@ -68,13 +71,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Single-pass O(N) PTX entry indexer
 ;; ---------------------------------------------------------------------------
-
-;; Strips trailing ',' or ';' from a trimmed PTX declaration line.
-(def- strip-punct ((ln str)) -> str
-  (let ((n (len ln)))
-    (if (and (fx> n 0) (or (fx= (byte ln (fx- n 1)) 44) (fx= (byte ln (fx- n 1)) 59)))
-      (s/trim (sub ln 0 (fx- n 1)))
-      ln)))
 
 ;; Single-pass O(N) PTX entry indexer returning (order-list . entry-map).
 ;; Each entry-map record is #(idx params smems dirs body full-block).
@@ -571,11 +567,6 @@
            nil))
         (t (scan-ptxas-entries (cdr ls) cur pend seen cnt))))))
 
-;; Counts occurrences of needle in hay in O(N).
-(def- count-substr ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-substr hay needle (fx+ i (len needle)) (fx+ acc 1)))))
-
 ;; Fail-closed per-entry bound ptxas log verifier: 0 warnings, exact HAMT binding for every entry in exp-names.
 (def- ptxas-log-clean? ((log str) (exp-names (list str))) -> bool
   (if (s/contains (string-downcase log) "warning")
@@ -624,17 +615,6 @@
     (check! "accepts clean unsupported-arch rc=255"
             (eq (classify-arch-probe 255 "Value 'sm_103' is not defined for option 'gpu-name'") 'unsupported))
     t))
-
-;; Locates ptxas binary via ALIEN_ML_PTXAS, PTXAS_BIN, PATH, or standard CUDA toolkit path.
-(def- find-ptxas () -> (? str) (!fs-ro !exec)
-  (let ((e1 (sh/getenv "ALIEN_ML_PTXAS"))
-        (e2 (sh/getenv "PTXAS_BIN")))
-    (cond
-      ((and (stringp e1) (fx> (len e1) 0) (sh/exec-p e1)) e1)
-      ((and (stringp e2) (fx> (len e2) 0) (sh/exec-p e2)) e2)
-      ((stringp (sh/which "ptxas")) (sh/which "ptxas"))
-      ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
-      (t nil))))
 
 ;; Probes whether ptxas supports target arch; fails closed on signal crashes and unexpected errors.
 (def- ptxas-has-arch? ((ptxas str) (td str) (arch str)) -> bool (!fs !fs-ro !exec !try)
@@ -728,7 +708,7 @@
              (pa-idx (verify-module! "RT_CUDA_PAGED_ATTN_PTX" p-pa "7.4" 4 (expected-paged-attn-specs) t))
              (dma-idx (verify-module! "RT_DMA_CAP_PTX" p-dma "7.0" 12 (expected-dma-specs) t)))
         (check! "HSTU zero 32-bit mad.lo.s32" (not (s/contains p-rec "mad.lo.s32 ")))
-        (check! "RECSYS_CORE single smem_pr extern" (fx= (count-substr p-rec ".extern .shared .align 16 .b8 smem_pr[];" 0 0) 1))
+        (check! "RECSYS_CORE single smem_pr extern" (fx= (count-sub-go p-rec ".extern .shared .align 16 .b8 smem_pr[];" 0 0) 1))
         (run-interp-check! (cdr ops-idx))
         (verify-live-ptxas! td
           (list (vec "plan_ops" p-ops (car ops-idx)) (vec "recsys_core" p-rec (car rec-idx))

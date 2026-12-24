@@ -8,6 +8,7 @@
 (import str :as s)
 (import sh :as sh)
 (import ml.runtime_build :as rtb)
+(import ml_llm_pure_helpers :only (count-sub))
 
 ;; Runs a command under timeout and fails with stdout/stderr diagnostics on nonzero exit.
 (def- checked! ((timer str) (seconds str) (args (list str))) -> str !exec
@@ -15,11 +16,6 @@
     (if (fx= (at res 0) 0)
       (at res 1)
       (error (cat (format-sexp args) " failed (rc=" (str (at res 0)) "): " (at res 1) (at res 2))))))
-
-;; Counts non-overlapping occurrences of needle in hay from offset start.
-(def- count-sub ((hay str) (needle str) (start i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle start)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
 
 ;; Fails unless the host source contains needle exactly want times.
 (def- expect-count! ((hay str) (needle str) (want i64)) -> bool

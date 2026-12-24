@@ -15,6 +15,8 @@
 (import str :as s)
 (import sh :as sh)
 (import ml.runtime_build :as rb)
+(import ml_root_pure_helpers :only (patch-bytes rd-u16))
+(import ml_root_str_effect_helpers :only (darwin-p))
 
 (def- chk! ((msg str) (ok bool)) -> bool !io
   (if ok t (error (cat "FAIL: " msg))))
@@ -25,19 +27,12 @@
       (let ((w (sh/which name)))
         (if (stringp w) (str w) (error (cat "missing tool: " name)))))))
 
-(def- darwin-p () -> bool !exec
-  (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Darwin"))
-
 (def- leaf-specs () -> (list (list str))
   (list
     (list "wire" "ext/ml/kernels/rt_daemon_leaves_wire.aln" "22")
     (list "compute" "ext/ml/kernels/rt_daemon_leaves_compute.aln" "9")
     (list "batch" "ext/ml/kernels/rt_daemon_leaves_batch.aln" "21")
     (list "rpc" "ext/ml/kernels/rt_daemon_leaves_rpc.aln" "15")))
-
-;; Reads little-endian u16 from byte string b at offset off.
-(def- rd-u16 ((b str) (off i64)) -> i64
-  (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
 
 ;; Reads little-endian u32 from byte string b at offset off.
 (def- rd-u32 ((b str) (off i64)) -> i64
@@ -66,10 +61,6 @@
            (z (bytes-find-byte b start 0)))
       (if (or (fx< z start) (fx>= z end)) (cons nil "")
         (cons t (sub b start z))))))
-
-;; Replaces len(rep) bytes in b starting at off.
-(def- patch-bytes ((b str) (off i64) (rep str)) -> str
-  (cat (sub b 0 off) rep (sub b (fx+ off (len rep)) (len b))))
 
 ;; Gate 1: compiling ext/ml/alien_ml_rt.c without -DALIEN_ML_HAVE_W7_RT_LEAVES MUST fail closed with #error.
 (def- gate1-fail-closed! ((tmp str) (cc str)) -> bool (!io !fs !fs-ro !exec)

@@ -12,6 +12,7 @@
 (import ml.bin_codec :as bc)
 (import ml.cuda_recsys_sparse_emb :as rse)
 (import ml_recsys_test_helpers :only (assert-true param-refs unwrap))
+(import ml_recsys_pure_helpers :only (max-abs-diff parse-hex-go))
 
 (def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
   (let* ((kl (rt/rt-kernel-list sess))
@@ -55,12 +56,6 @@
 
 (def- make-f32-list ((xs (list f64)) (dst !f32-vec) (i i64)) -> f32-vec
   (if (null xs) dst (make-f32-list (cdr xs) (f32-vec-set dst i (car xs)) (fx+ i 1))))
-
-(def- max-abs-diff ((a f32-vec) (b f64-vec) (i i64) (n i64) (mx f64)) -> f64
-  (if (fx>= i n) mx
-    (let* ((d (f64- (f32-vec-ref a i) (f64-vec-ref b i)))
-           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
-      (max-abs-diff a b (fx+ i 1) n (if (f64> ad mx) ad mx)))))
 
 (def- vec-bits-eq ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
   (cond
@@ -307,16 +302,6 @@
           (fx>= (s/index-of msg "ERR_SESSION_POISONED") 0))))))
 
 ;; Gate 1b: Pure-host config validation, host-vs-device plan parity, and PTX guard interpreter.
-
-;; Parses an unsigned hex digit string starting at index i into an i64.
-(def- parse-hex-go ((st str) (i i64) (n i64) (acc i64)) -> i64
-  (if (fx>= i n) acc
-    (let* ((c (byte st i))
-           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-                    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
-                    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-                    (t 0))))
-      (parse-hex-go st (fx+ i 1) n (fx+ (fxshl acc 4) d)))))
 
 ;; Parses a PTX operand token (register name, decimal literal, or hex literal) against reg map.
 (def- ptx-val ((regs (map str i64)) (tok str)) -> i64

@@ -8,10 +8,7 @@
 (import sh :as sh)
 (import str :as s)
 (import result :as r)
-
-;; Raise inside the suite's cleanup boundary with a precise failing invariant.
-(def- check ((good bool) (msg str)) -> bool
-  (if good t (error msg)))
+(import ml_recsys_perf_pure_helpers :only (check))
 
 ;; Bridge the legacy runtime Result convention at the test boundary.
 (def- legacy ((value (pair sym any))) -> any

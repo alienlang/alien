@@ -24,6 +24,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_pure_helpers :only (all-eq f64-abs u16-at u16-nan-p u16-ord))
 
 ;; Fails the test with a diagnostic message.
 (def- check ((label str) (pass bool)) -> bool
@@ -241,19 +242,6 @@
     (check (cat "LN " (str dt) " " (str n) "x" (str d) " replay not bit-identical") (equal b1 b2))
     b1))
 
-;; Maps a 16-bit bf16/f16 bit pattern to a signed monotonic integer order for exact ULP distance.
-(def- u16-ord ((u i64)) -> i64
-  (if (fx>= u 32768) (fx- 0 (fxand u 32767)) u))
-
-;; True when u is a NaN bit pattern for dt (bf16 or f16).
-(def- u16-nan-p ((dt sym) (u i64)) -> bool
-  (let ((mag (fxand u 32767)))
-    (if (eq dt 'bf16) (fx> mag 32640) (fx> mag 31744))))
-
-;; Little-endian 16-bit element i of raw bytes.
-(def- u16-at ((b str) (i i64)) -> i64
-  (fxor (byte b (fx* i 2)) (fxshl (byte b (fx+ (fx* i 2) 1)) 8)))
-
 ;; 2^e as an exact f64.
 (def- pow2 ((e i64) (acc f64)) -> f64
   (cond ((fx= e 0) acc) ((fx> e 0) (pow2 (fx- e 1) (f64* acc 2.0))) (t (pow2 (fx+ e 1) (f64* acc 0.5)))))
@@ -265,10 +253,6 @@
          (mag (if (fx= ex 0) (f64* (f64 m) (pow2 (fx- (fx- 1 bias) mb) 1.0))
                 (f64* (f64 (fx+ m (fxshl 1 mb))) (pow2 (fx- (fx- ex bias) mb) 1.0)))))
     (if (fx>= u 32768) (f64- 0.0 mag) mag)))
-
-;; Absolute value of f64.
-(def- abs-f ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Diff tally: differing elements, max ULP distance over outputs with |ref| >= 1/64, and near-zero outputs
 ;; (|ref| < 1/64, where f32 statistics' ~1e-7 absolute error spans several 16-bit ULPs) off by more than 1 ULP
@@ -284,18 +268,12 @@
         ((or na nb) (make-tally (fx+ (tally-cnt tl) 1) 999999 (tally-nz tl)))
         ((fx= ua ub) (ulp-diff dt a b (fx+ i 1) n tl))
         (t (let* ((dd (fx- (u16-ord ua) (u16-ord ub))) (ad (if (fx< dd 0) (fx- 0 dd) dd))
-                  (rv (u16-val dt ub)) (near (and (fx> ad 1) (f64< (abs-f rv) 0.015625))))
+                  (rv (u16-val dt ub)) (near (and (fx> ad 1) (f64< (f64-abs rv) 0.015625))))
              (cond
-               ((and near (not (f64> (abs-f (f64- (u16-val dt ua) rv)) 3.0517578125e-05)))
+               ((and near (not (f64> (f64-abs (f64- (u16-val dt ua) rv)) 3.0517578125e-05)))
                 (ulp-diff dt a b (fx+ i 1) n (make-tally (fx+ (tally-cnt tl) 1) (tally-mx tl) (fx+ (tally-nz tl) 1))))
                (t (ulp-diff dt a b (fx+ i 1) n
                             (make-tally (fx+ (tally-cnt tl) 1) (if (fx> ad (tally-mx tl)) ad (tally-mx tl)) (tally-nz tl)))))))))))
-
-;; True when every 16-bit element in [i, n) of b equals pattern u.
-(def- all-eq ((b str) (i i64) (n i64) (u i64)) -> bool
-  (cond ((fx>= i n) t)
-        ((fx= (u16-at b i) u) (all-eq b (fx+ i 1) n u))
-        (t nil)))
 
 ;; One LayerNorm case: dt, n x d, bias, data kind and scale, forced rows-per-block (0 default).
 (struct LnCase (dt sym) (n i64) (d i64) (biased bool) (kind i64) (scale f64) (rpb i64))

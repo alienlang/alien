@@ -32,6 +32,8 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_effect_helpers :only (sanitizer))
+(import ml_recsys_perf_pure_helpers :only (f64-abs f64-pow max64))
 
 ;; Fails the test with a diagnostic message.
 (def- check ((label str) (pass bool)) -> bool
@@ -112,16 +114,8 @@
 (def- max-err-loop ((a f32-vec) (b f64-vec) (i i64) (m f64)) -> f64
   (if (fx>= i (len b))
     m
-    (let* ((d (f64-abs (f64- (f64 (at a i)) (at b i)))) (den (f64-max 1.0 (f64-abs (at b i)))) (r (f64/ d den)))
-      (max-err-loop a b (fx+ i 1) (if (f64= r r) (f64-max r m) 1.0e30)))))
-
-;; |x|.
-(def- f64-abs ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
-
-;; max(a, b).
-(def- f64-max ((a f64) (b f64)) -> f64
-  (if (f64> a b) a b))
+    (let* ((d (f64-abs (f64- (f64 (at a i)) (at b i)))) (den (max64 1.0 (f64-abs (at b i)))) (r (f64/ d den)))
+      (max-err-loop a b (fx+ i 1) (if (f64= r r) (max64 r m) 1.0e30)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 0: pure builders
@@ -299,10 +293,6 @@
     (let (((o1 !f64-vec) (put out i (adam-ref-elem (f64 (at (inp-p inp) i)) (f64 (at (inp-m inp) i)) (f64 (at (inp-v inp) i))
                                                    (f64* inv (f64 (at g i))) lr b1 b2 eps wd b1t b2t))))
       (adam-ref-loop inp g inv lr b1 b2 eps wd b1t b2t o1 (fx+ i 1)))))
-
-;; x^n by repeated multiplication.
-(def- f64-pow ((x f64) (n i64)) -> f64
-  (if (fx<= n 0) 1.0 (f64* x (f64-pow x (fx- n 1)))))
 
 ;; Standard ROWWISE_ADAGRAD_STATE + ROWWISE_ADAGRAD_PARAM on the CPU daemon (f32 grads, the scaled grad
 ;; uploaded explicitly): (new weight . new sum).
@@ -731,12 +721,6 @@
     (check (cat "write " name " launcher")
            (sh/write-atomic path (cat "#!/bin/sh\nexport " env "\nexec " prefix "'" (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
     path))
-
-;; Absolute compute-sanitizer path or "".
-(def- sanitizer () -> str (!fs-ro)
-  (cond ((sh/exec-p "/usr/local/cuda-12.8/bin/compute-sanitizer") "/usr/local/cuda-12.8/bin/compute-sanitizer")
-        ((sh/exec-p "/usr/local/cuda/bin/compute-sanitizer") "/usr/local/cuda/bin/compute-sanitizer")
-        (t "")))
 
 ;; The guarded workload under compute-sanitizer --tool memcheck (with CUDA Graph capture): 0 errors.
 (def- gate-memcheck! ((dir str) (bin str) (cpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
