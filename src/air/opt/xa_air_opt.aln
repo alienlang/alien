@@ -320,7 +320,8 @@
       ((and (pairp f) (equal (car f) "len-of") (pairp (cdr f)) (has subst (nth 1 f)))
        (let ((rep (xa-air-opt-subst-resolve (list 'var (nth 1 f)) subst 0)))
          (if (and (pairp rep) (eq (car rep) 'var)) (list 'imm-fact (list "len-of" (cadr rep))) opnd)))
-      ((and (pairp f) (equal (car f) "len-lin") (pairp (cdr f)) (xa-air-opt-subst-ll-need-p (cdr (cdr f)) subst))
+      ((and (pairp f) (equal (car f) "len-lin") (pairp (cdr f))
+            (pairp (xa-air-opt-subst-ll-hit-b (cdr (cdr f)) subst -1)))
        (let ((nts (xa-air-opt-subst-ll-terms (cdr (cdr f)) subst nil)))
          (if (eq nts 'drop) opnd (list 'imm-fact (cons "len-lin" (cons (nth 1 f) nts))))))
       (t opnd))))
@@ -347,11 +348,12 @@
     (reverse acc)
     (xa-air-opt-subst-ops (cdr ops) subst (cons (xa-air-opt-subst-op (car ops) subst) acc))))
 
-;; True when any `(C P)` term of a `len-lin` fact references a variable in `subst`.
-(def- xa-air-opt-subst-ll-need-p (terms subst)
-  (cond ((null terms) nil)
-        ((and (pairp (car terms)) (pairp (cdr (car terms))) (has subst (nth 1 (car terms)))) t)
-        (t (xa-air-opt-subst-ll-need-p (cdr terms) subst))))
+;; Budgeted `len-lin` term check: remaining `bud` (clean), `('hit . rem)`, or `'out`.
+(def- xa-air-opt-subst-ll-hit-b (terms subst (bud i64))
+  (cond ((null terms) bud) ((fx= bud 0) 'out)
+        ((and (pairp (car terms)) (pairp (cdr (car terms))) (has subst (nth 1 (car terms))))
+         (cons 'hit (fx- bud 1)))
+        (t (xa-air-opt-subst-ll-hit-b (cdr terms) subst (fx- bud 1)))))
 
 ;; Rewrite `(C P)` terms of a `len-lin` fact through `subst`, returning `'drop` if any peer folds to a non-var.
 (def- xa-air-opt-subst-ll-terms (terms subst acc)
@@ -362,15 +364,21 @@
         (xa-air-opt-subst-ll-terms (cdr terms) subst (cons (list (nth 0 tm) (cadr rep)) acc))
         'drop))))
 
-;; Checks whether any fact in a list is a `len-of` or `len-lin` referencing a variable in subst.
+;; Budgeted `len-of`/`len-lin` fact check (`bud < 0` unbounded): `bud`, `('hit . rem)`, `'out`.
+(def xa-air-opt-facts-hit-b (facts subst (bud i64))
+  (cond ((null facts) bud) ((fx= bud 0) 'out)
+        (t (let ((f (car facts)) (b1 (fx- bud 1)))
+             (cond
+               ((and (pairp f) (equal (car f) "len-of") (pairp (cdr f)) (has subst (nth 1 f)))
+                (cons 'hit b1))
+               ((and (pairp f) (equal (car f) "len-lin") (pairp (cdr f)))
+                (let ((r (xa-air-opt-subst-ll-hit-b (cdr (cdr f)) subst b1)))
+                  (if (numberp r) (xa-air-opt-facts-hit-b (cdr facts) subst r) r)))
+               (t (xa-air-opt-facts-hit-b (cdr facts) subst b1)))))))
+
+;; Checks whether any fact in `facts` (`len-of`/`len-lin`) references a variable in `subst`.
 (def xa-air-opt-subst-facts-need-p (facts subst)
-  (cond
-    ((null facts) nil)
-    ((and (pairp (car facts)) (equal (car (car facts)) "len-of") (pairp (cdr (car facts)))
-          (has subst (nth 1 (car facts)))) t)
-    ((and (pairp (car facts)) (equal (car (car facts)) "len-lin") (pairp (cdr (car facts)))
-          (xa-air-opt-subst-ll-need-p (cdr (cdr (car facts))) subst)) t)
-    (t (xa-air-opt-subst-facts-need-p (cdr facts) subst))))
+  (pairp (xa-air-opt-facts-hit-b facts subst -1)))
 
 ;; Rewrites `len-of` and `len-lin` peer references inside a fact list through subst (dropping non-var rewrites).
 (def xa-air-opt-subst-facts (facts subst acc)
@@ -381,7 +389,8 @@
          (let ((rep (xa-air-opt-subst-resolve (list 'var (nth 1 f)) subst 0)))
            (xa-air-opt-subst-facts (cdr facts) subst
              (if (and (pairp rep) (eq (car rep) 'var)) (cons (list "len-of" (cadr rep)) acc) acc))))
-        ((and (pairp f) (equal (car f) "len-lin") (pairp (cdr f)) (xa-air-opt-subst-ll-need-p (cdr (cdr f)) subst))
+        ((and (pairp f) (equal (car f) "len-lin") (pairp (cdr f))
+              (pairp (xa-air-opt-subst-ll-hit-b (cdr (cdr f)) subst -1)))
          (let ((nts (xa-air-opt-subst-ll-terms (cdr (cdr f)) subst nil)))
            (xa-air-opt-subst-facts (cdr facts) subst
              (if (eq nts 'drop) acc (cons (cons "len-lin" (cons (nth 1 f) nts)) acc)))))
