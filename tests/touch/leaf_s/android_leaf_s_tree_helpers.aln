@@ -1,0 +1,295 @@
+;;; Structural admission parity: direct C ABI, scalar JNI, and real two-pass patches in TrackProbe.
+(module android_leaf_s_tree_helpers
+  (export unit-c-tree leaf-mutants probe host-mutants)
+
+  ;; Model the prior Java predicates. In particular, MOVE compared against the size *after* removal.
+  (def- tree-reference () -> str
+    (cat
+      "static int ref_tree(int op, int old, int roots, int64_t parent, int n, int64_t i) {\n"
+      "  if (op == 4 || op == 6) {\n"
+      "    return parent == 1 && n > 0 && (op == 4 || (i >= 0 && i <= n - 1));\n"
+      "  }\n"
+      "  if (op == 5) {\n"
+      "    return !parent && !roots && !n;\n"
+      "  }\n"
+      "  if (parent || (old && (!(old & 1) || old > 15))) {\n"
+      "    return 0;\n"
+      "  }\n"
+      "  int role = !old ? -1 : old & 2 ? 1 : old & 4 ? 3 : old & 8 ? 2 : 0;\n"
+      "  if (op == 2) {\n"
+      "    return (role < 0 || role == 1) && (roots == 0 || roots == 1);\n"
+      "  }\n"
+      "  if (op == 3) {\n"
+      "    return (role < 0 || role == 3) && (roots == 0 || roots == 2);\n"
+      "  }\n"
+      "  return op == 7 && (role < 0 || role == 2) && !roots && n >= 0 && n < 65536 && i >= 0 && i <= n;\n"
+      "}\n"
+      "static int tree_bounds(int op, int old, int roots, int64_t parent) {\n"
+      "  const int counts[] = {-1, 0, 1, 2, 65535, 65536};\n"
+      "  const int64_t slots[] = {-1, 0, 1, 2, 65535, 65536, UINT32_MAX, 1LL << 32};\n"
+      "  for (size_t c = 0; c < sizeof counts / sizeof *counts; c++) {\n"
+      "    int n = counts[c];\n"
+      "    for (size_t j = 0; j < sizeof slots / sizeof *slots; j++) {\n"
+      "      int64_t i = slots[j];\n"
+      "      int want = 1024 + ref_tree(op, old, roots, parent, n, i);\n"
+      "      CHK(am_and_s_tree(op, old, roots, parent, 1, n, i) == want, 620);\n"
+      "      CHK(am_and_s_scalar(31, op, old, roots, parent, 1, n, i) == want, 621);\n"
+      "    }\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"))
+
+  ;; Check validity on both outcomes and pin each mutant to its first failing vector before the Cartesian sweep.
+  (def unit-c-tree () -> str
+    (cat (tree-reference)
+      "#define TREE(o,b,r,p,n,i) am_and_s_scalar(31,o,b,r,p,1,n,i)\n"
+      "static int test_tree(void) {\n"
+      "  CHK(TREE(0,0,0,0,0,0) == 1024, 600);\n"
+      "  CHK(TREE(4,0,0,1,1,99) == 1025, 601);\n"
+      "  CHK(TREE(4,0,0,4294967297LL,1,0) == 1024, 602);\n"
+      "  CHK(TREE(4,0,0,1,0,0) == 1024, 603);\n"
+      "  CHK(TREE(6,0,0,1,2,2) == 1024, 604);\n"
+      "  CHK(TREE(6,0,0,1,2,-1) == 1024, 605);\n"
+      "  CHK(TREE(5,0,0,1,0,0) == 1024, 606);\n"
+      "  CHK(TREE(5,0,2,0,0,0) == 1024, 607);\n"
+      "  CHK(TREE(5,0,0,0,1,0) == 1024, 608);\n"
+      "  CHK(TREE(2,1,0,0,0,0) == 1024, 609);\n"
+      "  CHK(TREE(2,3,1,0,0,0) == 1025, 610);\n"
+      "  CHK(TREE(2,0,2,0,0,0) == 1024, 611);\n"
+      "  CHK(TREE(3,5,2,0,0,0) == 1025, 612);\n"
+      "  CHK(TREE(3,0,1,0,0,0) == 1024, 613);\n"
+      "  CHK(TREE(7,9,0,0,65535,65535) == 1025, 614);\n"
+      "  CHK(TREE(7,0,0,0,65536,0) == 1024, 615);\n"
+      "  CHK(TREE(7,0,1,0,0,0) == 1024, 616);\n"
+      "  CHK(TREE(7,0,0,0,1,UINT32_MAX) == 1024, 617);\n"
+      "  CHK(TREE(7,3,0,0,0,0) == 1024, 618);\n"
+      "  const int64_t parents[] = {0, 1, UINT32_MAX, 4294967297LL};\n"
+      "  for (int op = 0; op <= 8; op++) {\n"
+      "    for (int old = 0; old <= 16; old++) {\n"
+      "      for (int roots = 0; roots <= 4; roots++) {\n"
+      "        for (size_t p = 0; p < sizeof parents / sizeof *parents; p++) {\n"
+      "          int rc = tree_bounds(op, old, roots, parents[p]);\n"
+      "          if (rc) {\n"
+      "            return rc;\n"
+      "          }\n"
+      "        }\n"
+      "      }\n"
+      "    }\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"))
+
+  ;; All five fields of each exact-exit mutant refer to production source and one unique CHK diagnostic.
+  (def leaf-mutants () -> (list (vec str))
+    (list (vec "tree dispatch" "(call-leaf am_and_s_tree a b c d e f g)" "0" "600" "TREE(0,0,0,0,0,0) == 1024, 600);")
+          (vec "tree invalid denial" "(deny i64 1024)" "(deny i64 0)" "600" "TREE(0,0,0,0,0,0) == 1024, 600);")
+          (vec "tree invalid admission" "(allow i64 1025)" "(allow i64 1)" "601" ", 601);")
+          (vec "remove checks index" "(or (= op 4) (and (>= idx" "(or (= op 8) (and (>= idx" "601" ", 601);")
+          (vec "tree parent narrowed" "(!= parent owner)" "(!= (call-leaf am_and_s_w32 parent) owner)"
+               "602" ", 602);")
+          (vec "remove empty" "(<= count 0)" "(< count 0)" "603" ", 603);")
+          (vec "move past end" "(< idx count)" "(<= idx count)" "604" ", 604);")
+          (vec "move negative" "(>= idx 0)" "(>= idx -1)" "605" ", 605);")
+          (vec "destroy attached" "(!= parent 0) (return deny)" "(< parent 0) (return deny)" "606" ", 606);")
+          (vec "destroy root" "(= roots 0) (= count 0)" "(<= roots 2) (= count 0)" "607" ", 607);")
+          (vec "destroy parent" "(= roots 0) (= count 0)" "(= roots 0) (<= count 1)" "608" ", 608);")
+          (vec "detached as new" "(if (!= old 0)\n      (let ((role" "(if (> old 1)\n      (let ((role"
+               "609" ", 609);")
+          (vec "main role" "(bit-and old 2)" "(bit-and old 4)" "610" ", 610);")
+          (vec "main on presentation" "(bit-and roots -2)" "(bit-and roots -4)" "611" ", 611);")
+          (vec "presentation role" "(bit-and old 4)" "(bit-and old 8)" "612" ", 612);")
+          (vec "presentation on main" "(bit-and roots -3)" "(bit-and roots -4)" "613" ", 613);")
+          (vec "insert append" "(> idx count)" "(>= idx count)" "614" ", 614);")
+          (vec "insert cap" "(>= count 65536)" "(> count 65536)" "615" ", 615);")
+          (vec "insert root" "(!= roots 0) (< idx" "(< roots 0) (< idx" "616" ", 616);")
+          (vec "insert narrow" "(> idx count)" "(> (call-leaf am_and_s_w32 idx) count)" "617" ", 617);")
+          (vec "role transfer" "(!= role op)" "(!= role role)" "618" ", 618);")))
+
+  ;; Keep Java independent of the production bit tests. Exercise the checked bridge as well as its raw reply.
+  (def- tree-matrix () -> str
+    (cat
+      "    static boolean priorTree(int op, int old, int roots, long parent, int count, long index) {\n"
+      "        if (op == 4 || op == 6) {\n"
+      "            return parent == 1 && count > 0 && (op == 4 || index >= 0 && index <= count - 1);\n"
+      "        }\n"
+      "        if (parent != 0) {\n"
+      "            return false;\n"
+      "        }\n"
+      "        if (op == 5) {\n"
+      "            return roots == 0 && count == 0;\n"
+      "        }\n"
+      "        if (op == 2) {\n"
+      "            return (old == 0 || old == 3 || old == 7 || old == 11 || old == 15) && roots <= 1;\n"
+      "        }\n"
+      "        if (op == 3) {\n"
+      "            return (old == 0 || old == 5 || old == 13) && (roots == 0 || roots == 2);\n"
+      "        }\n"
+      "        return op == 7 && (old == 0 || old == 9) && roots == 0 && count < AmProtocol.AM_MAX_CHILDREN\n"
+      "            && index >= 0 && index <= count;\n"
+      "    }\n\n"
+      "    static void treeMatrix() {\n"
+      "        long[] parents = {0, 1, 0xffffffffL, 0x100000001L};\n"
+      "        int[] counts = {-1, 0, 1, 2, 65535, 65536};\n"
+      "        long[] indices = {-1, 0, 1, 2, 65535, 65536, 0xffffffffL, 1L << 32};\n"
+      "        for (int op = 0; op <= 8; op++) {\n"
+      "            for (int old = 0; old <= 16; old++) {\n"
+      "                for (int roots = 0; roots <= 4; roots++) {\n"
+      "                    for (long p : parents) {\n"
+      "                        for (int n : counts) {\n"
+      "                            for (long i : indices) {\n"
+      "                                boolean want = priorTree(op, old, roots, p, n, i);\n"
+      "                                long raw = AlienJniBridge.leaf(31, op, old, roots, p, 1, n, i);\n"
+      "                                check(raw == (want ? 1025 : 1024), \"tree JNI\");\n"
+      "                                check(AlienViewReconciler.treeOk(op, old, roots, p, 1, n, i) == want,\n"
+      "                                    \"tree verdict\");\n"
+      "                            }\n"
+      "                        }\n"
+      "                    }\n"
+      "                }\n"
+      "            }\n"
+      "        }\n"
+      "    }\n\n"))
+
+  ;; A dangling ancestor id counts toward the depth limit, for a leaf insert and for an incoming subtree.
+  (def- depth-probe () -> str
+    (cat
+      "    static void depthCheck(int height) {\n"
+      "        TrackProbe p = new TrackProbe();\n"
+      "        int chain = 255 - height;\n"
+      "        ByteBuffer b = ByteBuffer.allocate(8192).order(ByteOrder.LITTLE_ENDIAN);\n"
+      "        b.put(packet(1, 2 * chain).array(), 0, 20);\n"
+      "        for (int id = 1; id <= chain; id++) {\n"
+      "            b.put((byte) 1).putInt(id).put((byte) 0);\n"
+      "        }\n"
+      "        b.put((byte) 2).putInt(1);\n"
+      "        for (int id = 2; id <= chain; id++) {\n"
+      "            b.put((byte) 7).putInt(id - 1).putInt(id).putInt(0);\n"
+      "        }\n"
+      "        p.apply(b);\n"
+      "        b = packet(2, 2 + 2 * height).put((byte) 1).putInt(1000).put((byte) 0);\n"
+      "        if (height == 1) {\n"
+      "            b.put((byte) 1).putInt(1001).put((byte) 0);\n"
+      "            b.put((byte) 7).putInt(1000).putInt(1001).putInt(0);\n"
+      "        }\n"
+      "        b.put((byte) 7).putInt(chain).putInt(1000).putInt(0);\n"
+      "        patch(p.r, b);\n"
+      "        p.r.getCommittedNode(1).parentId = 999;\n"
+      "        String why = height == 0 ? \"tree depth\" : \"combined subtree depth\";\n"
+      "        reject(p.r, b, 16, \"OP_INSERT_CHILD: \" + why + \" exceeds 256\", \"dangling depth \" + height);\n"
+      "        p.host.close();\n"
+      "    }\n\n"))
+
+  ;; Model real role transitions, shadow isolation and same-id reuse. A nonzero reply without bit 1024 is stale.
+  (def probe () -> str
+    (cat (tree-matrix) (depth-probe)
+      "    static ByteBuffer present(ByteBuffer b, int id) {\n"
+      "        return b.put((byte) 3).put((byte) 1).putInt(23).putInt(id).put((byte) 1).putShort((short) 0);\n"
+      "    }\n\n"
+      "    void treeChecks() {\n"
+      "        treeMatrix();\n"
+      "        depthCheck(0);\n"
+      "        depthCheck(1);\n"
+      "        ByteBuffer b = packet(1, 10);\n"
+      "        for (int id = 1; id <= 6; id++) {\n"
+      "            b.put((byte) 1).putInt(id).put((byte) (id == 5 ? 4 : 0));\n"
+      "        }\n"
+      "        b.put((byte) 2).putInt(1);\n"
+      "        present(b, 2);\n"
+      "        b.put((byte) 7).putInt(1).putInt(3).putInt(0);\n"
+      "        b.put((byte) 7).putInt(1).putInt(4).putInt(1);\n"
+      "        apply(b);\n"
+      "        ShadowNode root = r.getCommittedNode(1);\n"
+      "        ShadowNode child = r.getCommittedNode(3);\n"
+      "        String invalid = \"OP_INSERT_CHILD: invalid insert\";\n"
+      "        String cross = \"Cross-role identity reuse on pre-existing node \";\n"
+      "        root.parentId = 6;\n"
+      "        reject(r, packet(2, 1).put((byte) 2).putInt(0), 16, cross + 1, \"edited main\");\n"
+      "        root.parentId = 0;\n"
+      "        r.getCommittedNode(2).parentId = 6;\n"
+      "        reject(r, packet(2, 1).put((byte) 3).put((byte) 0), 16, cross + 2, \"edited stack\");\n"
+      "        root.parentId = 6;\n"
+      "        b = packet(2, 2).put((byte) 2).putInt(0).put((byte) 3).put((byte) 0);\n"
+      "        reject(r, b, 16, cross + 2, \"popped order\");\n"
+      "        b = packet(2, 2).put((byte) 3).put((byte) 0).put((byte) 2).putInt(0);\n"
+      "        reject(r, b, 16, cross + 2, \"popped order\");\n"
+      "        root.parentId = 0;\n"
+      "        r.getCommittedNode(2).parentId = 0;\n"
+      "        String main = \"OP_SET_ROOT: invalid root node \";\n"
+      "        reject(r, packet(2, 1).put((byte) 2).putInt(6), 16, main + 6, \"detached root\");\n"
+      "        b = packet(2, 2).put((byte) 4).putInt(1).putInt(3);\n"
+      "        reject(r, b.put((byte) 2).putInt(3), 16, main + 3, \"child to main\");\n"
+      "        b = packet(2, 2).put((byte) 2).putInt(0);\n"
+      "        reject(r, present(b, 1), 16, \"OP_PRESENT_STACK: invalid presentation root 1\", \"main to stack\");\n"
+      "        b = packet(2, 2).put((byte) 3).put((byte) 0);\n"
+      "        reject(r, b.put((byte) 7).putInt(1).putInt(2).putInt(2), 16, invalid, \"stack to child\");\n"
+      "        b = packet(2, 2).put((byte) 4).putInt(1).putInt(3);\n"
+      "        reject(r, b.put((byte) 7).putInt(5).putInt(3).putInt(0), 16, invalid, \"leaf parent\");\n"
+      "        b = packet(2, 1).put((byte) 4).putInt(6).putInt(3);\n"
+      "        reject(r, b, 16, \"OP_REMOVE_CHILD: child not attached to parent\", \"wrong parent\");\n"
+      "        for (int i : new int[]{2, -1, Integer.MIN_VALUE}) {\n"
+      "            b = packet(2, 1).put((byte) 6).putInt(1).putInt(3).putInt(i);\n"
+      "            reject(r, b, 16, \"OP_MOVE_CHILD: invalid move\", \"move bounds\");\n"
+      "        }\n"
+      "        for (int id : new int[]{1, 2, 3}) {\n"
+      "            reject(r, packet(2, 1).put((byte) 5).putInt(id), 16,\n"
+      "                \"OP_DESTROY: node \" + id + \" still live/attached\", \"destroy live\");\n"
+      "        }\n"
+      "        for (int reply : new int[]{0, 1, 256}) {\n"
+      "            AlienJniBridge.nativeTapeStart(13L << 56 | (reply + 1));\n"
+      "            try {\n"
+      "                patch(r, packet(2, 1).put((byte) 2).putInt(1));\n"
+      "                check(false, \"tree stale\");\n"
+      "            } catch (IllegalStateException e) {\n"
+      "                String stale = \"Stale am_android_leaf_s: no LEAF_TREE (op 31)\";\n"
+      "                check(stale.equals(e.getMessage()), \"tree stale\");\n"
+      "            } catch (AlienViewReconciler.PatchValidationException e) {\n"
+      "                check(false, \"tree stale\");\n"
+      "            } finally {\n"
+      "                AlienJniBridge.nativeTapeStart(13L << 56);\n"
+      "            }\n"
+      "        }\n"
+      "        b = packet(2, 3).put((byte) 1).putInt(7).put((byte) 0);\n"
+      "        b.put((byte) 2).putInt(7);\n"
+      "        reject(r, b.put((byte) 7).putInt(1).putInt(7).putInt(0), 16, invalid, \"live main\");\n"
+      "        b = packet(2, 3).put((byte) 1).putInt(7).put((byte) 0);\n"
+      "        present(b, 7);\n"
+      "        reject(r, b.put((byte) 2).putInt(7), 16, main + 7, \"live presentation\");\n"
+      "        check(r.getCommittedFrameSeq() == 1 && root.children.equals(Arrays.asList(3L, 4L))\n"
+      "            && child.parentId == 1 && r.getCommittedNode(1) == root, \"tree isolation\");\n"
+      "        b = packet(2, 3).put((byte) 2).putInt(1);\n"
+      "        present(b, 2);\n"
+      "        apply(b.put((byte) 6).putInt(1).putInt(3).putInt(1));\n"
+      "        check(r.getCommittedNode(1).children.equals(Arrays.asList(4L, 3L))\n"
+      "            && r.getCommittedNode(3) == child, \"move identity\");\n"
+      "        b = packet(3, 3).put((byte) 4).putInt(1).putInt(3);\n"
+      "        b.put((byte) 7).putInt(4).putInt(3).putInt(0);\n"
+      "        apply(b.put((byte) 5).putInt(6));\n"
+      "        check(r.getCommittedNode(3).parentId == 4 && r.getCommittedNode(1).subtreeHeight == 2\n"
+      "            && root.subtreeHeight == 1 && r.getCommittedNode(6) == null, \"reparent\");\n"
+      "        b = packet(4, 2).put((byte) 4).putInt(1).putInt(4);\n"
+      "        reject(r, b.put((byte) 7).putInt(3).putInt(4).putInt(0), 16,\n"
+      "            \"OP_INSERT_CHILD: cycle detected\", \"tree cycle\");\n"
+      "        b = packet(1, 4).putInt(8, 2).put((byte) 1).putInt(3).put((byte) 0);\n"
+      "        b.put((byte) 5).putInt(3).put((byte) 1).putInt(3).put((byte) 0);\n"
+      "        apply(b.put((byte) 2).putInt(3));\n"
+      "        check(r.getCommittedRootId() == 3 && r.getCommittedNodeCount() == 1, \"tree reset\");\n"
+      "        host.close();\n"
+      "    }\n\n"))
+
+  ;; Exercise wiring mistakes through the real reconciler rather than mutating the reference model.
+  (def host-mutants () -> (list (vec str))
+    (let ((f "AlienViewReconciler.java"))
+      (list (vec "tree valid bit ignored" "(plan & 1024L) == 0L" "plan == 0L" "tree stale" f)
+            (vec "tree loses existence" "old == null ? 0 : 1 |" "old == null ? 0 : 0 |" "detached root" f)
+            (vec "tree shadow main lost" "id == shadowRoot ? 1 : 0" "0" "live main" f)
+            (vec "tree shadow stack lost" "shadowPresentRoots.contains(id) ? 2 : 0" "false ? 2 : 0"
+                 "destroy live" f)
+            (vec "tree drops move" "parent.childrenRaw.addLongAt((int) index, op.b);" "" "move identity" f)
+            (vec "tree dangling ancestor uncounted" "id = n == null ? 0 : n.parentId;"
+                 "id = n == null || baseNodes != null && baseNodes.get(n.parentId) == null ? 0 : n.parentId;"
+                 "dangling depth 0" f)
+            (vec "tree popped main untracked" "markOldRoot(shadowRoot);" "" "edited main" f)
+            (vec "tree popped stack untracked" "markOldRoot(id);" "" "edited stack" f)
+            (vec "tree popped order reversed" "int i = 0; oldRoots != null && i < oldRoots.capacity(); i++"
+                 "int i = oldRoots == null ? -1 : oldRoots.capacity() - 1; i >= 0; i--" "popped order" f))))
+)
