@@ -8,7 +8,7 @@ post-replay CUDA Graph parity checks on both Alien and PyTorch, and interleaved
   1. m40_moe_gate_dispatch       -> results_h100_m40_moe_gate_dispatch.json
   2. embed (Zero-KV varlen)      -> embed/results_h100.json
   3. w4a16_llama3_8b_oss         -> results_h100_w4a16_llama3_8b_oss_legacy_batch2.json (canonical writer cut over to Pure-Alien bench_h100_w4a16_collect_pure_aln.aln)
-  4. oss_frameworks (1B/3B/8B)   -> results_h100_oss_frameworks.json
+  4. oss_frameworks (1B/3B/8B)   -> results_h100_oss_frameworks_legacy_batch2.json (canonical writer cut over to Pure-Alien bench_h100_oss_frameworks_collect_pure_aln.aln)
 """
 import argparse
 import ctypes
@@ -1827,7 +1827,14 @@ def run_suite_oss_frameworks(lib1, lib2, l2_buf, prov, compile_ok: bool, out_dir
         "summary_vs_pytorch_strongest_cg": tally_strong,
         "cells": all_cells,
     }
-    p = os.path.join(out_dir, "results_h100_oss_frameworks.json" if compile_ok else "results_h100_oss_frameworks_no_compile_partial.json")
+    # Canonical bench/ml/results_h100_oss_frameworks.json is owned exclusively by
+    # Pure-Alien bench/ml/bench_h100_oss_frameworks_collect_pure_aln.aln (Wave B single-writer cutover).
+    p = os.path.join(
+        out_dir,
+        "results_h100_oss_frameworks_legacy_batch2.json"
+        if compile_ok
+        else "results_h100_oss_frameworks_no_compile_partial.json",
+    )
     with open(p, "w") as f:
         json.dump(out_obj, f, indent=2)
     print(f"Wrote {p} (native={tally_pt}, strongest={tally_strong})", flush=True)

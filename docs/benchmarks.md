@@ -1223,26 +1223,35 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
     - `Qwen3-8B` BF16 (**6/6**: 4 clear wins + 2 parity): `W1` **89.5 tok/s** (`+4.2%`), `W2_c16` **939.0** (`+1.1%`), `W2_c64` **1,874.2** (`+0.1%` parity), `W2_c128` **2,117.7** (`+1.3%`), `W3` **2,679.0 tok/s** (`+6.9%` vs SGLang `2,505.9`), `W4` **1,324.9** (`+0.0%` parity, TPOT p99 **28.54 ms**).
     - `Llama-3.1-8B` AWQ W4A16 (**6/6**: 5 clear wins + 1 arrival-capped parity, True A-B-B-A vs vLLM): `W1` **192.1 tok/s** (`+7.2%`), `W2_c16` **1,402.4** (`+7.3%`), `W2_c64` **1,963.5** (`+10.9%`), `W2_c128` **2,100.6** (`+13.9%`), `W3` **2,867.4 tok/s** (`+18.7%` vs vLLM `2,415.1`), `W4` **1,417.7 tok/s** vs vLLM `1,421.8` (`-0.29%` arrival-capped parity, TTFT p99 `419.2` vs `441.3 ms`, `-5.0%`).
     - `Qwen3-8B` AWQ W4A16 (**6/6**: 5 clear wins + 1 arrival-capped parity vs vLLM): `W1` **180.8 tok/s** (`+9.0%`), `W2_c16` **1,366.3** (`+8.4%`), `W2_c64` **1,930.6** (`+11.5%`), `W2_c128` **2,073.3** (`+13.9%`), `W3` **2,772.3 tok/s** (`+22.4%` vs vLLM `2,264.5`), `W4` **1,406.6 tok/s** vs vLLM `1,411.0` (`-0.31%` arrival-capped parity).
-  - **Hopper H100 `sm_90a` Inference Kernels (Batch 1 `43` zero-spill Pure-Alien `.aln -> PTX 8.5` kernels
-    in [`lib/ml/`](../lib/ml/) + [`ext/ml/hopper/`](../ext/ml/hopper/), `0/0/0/0` `compute-sanitizer`):**
+  - **Hopper H100 `sm_90a` Inference Kernels (`43` core zero-spill Pure-Alien `.aln -> PTX 8.5` kernels in
+    [`lib/ml/`](../lib/ml/) + [`ext/ml/hopper/`](../ext/ml/hopper/), `0/0/0/0` `compute-sanitizer`):**
     [`fused_qkv_rope`](../bench/ml/results_h100_fused_qkv_rope.json) (`10/10W` vs PT & `torch.compile` CG),
     [`kv_quant_decode`](../bench/ml/results_h100_kv_quant_decode.json) (`9/9W` INT8, `9/9W` FP8, BF16
     `5W/2T/2L`), [`fp8_quant_fused`](../bench/ml/results_h100_fp8_quant_fused.json) (`8/8W` vs PT CG;
     `6W/2L` vs `torch.compile`), [`fused_swiglu`](../bench/ml/results_h100_fused_swiglu.json) (`8/8W` vs PT
     CG; `3W/3T/2L` vs `torch.compile`), and
-    [`m41_flash_decode`](../bench/ml/results_h100_m41_flash_decode.json) (`7W/3T/1L`), plus
-    [Hopper microkernels](../bench/ml/results_hopper_soc_dual_arch_oss.json) (FP8 Grouped GEMM **1,335.7
-    TF** `1.086x`, Persistent FA3 FP8 **615.4 TF** `S=2048` / **725.9 TF** `S=16384` `jag_attn_fwd`
+    [`m41_flash_decode`](../bench/ml/results_h100_m41_flash_decode.json) (`7W/3T/1L`), plus [Hopper
+    microkernels](../bench/ml/results_hopper_soc_dual_arch_oss.json) (FP8 Grouped GEMM **1,335.7 TF**
+    `1.086x`, Persistent FA3 FP8 **615.4 TF** `S=2048` / **725.9 TF** `S=16384` `jag_attn_fwd`
     `1.899x-2.287x` SDPA, BF16 Dense `1.099x`, `residual_rmsnorm` **2.160 TB/s** `88.3%` peak), plus
-    Pure-Alien Batch 2 (`30/30` `.aln -> PTX 8.5` zero-spill, `30/30` kernels `0/0/0/0` `compute-sanitizer`
-    on live H100: [`m40_moe_gate_dispatch`](../bench/ml/results_h100_m40_moe_gate_dispatch.json) **4/4**
-    `5.36x-7.27x` PT CG / `1.42x-2.41x` compile;
-    [`w4a16_llama3_8b`](../bench/ml/results_h100_w4a16_llama3_8b_oss.json) **7/7 WIN** (`0 Active WIP`,
-    Pure-Alien `.aln -> PTX`, `1.34x-11.00x` vs `int4pack` CG and `1.03x-1.65x` vs strongest
-    compiled/dequant CG, `0/0/0/0` H100 unfiltered `compute-sanitizer`);
+    extended Pure-Alien Hopper suites (`30/30` `.aln -> PTX 8.5` zero-spill, `30/30` kernels `0/0/0/0`
+    `compute-sanitizer` on live H100:
+    [`m40_moe_gate_dispatch`](../bench/ml/results_h100_m40_moe_gate_dispatch.json) **4/4** `5.36x-7.27x` PT
+    CG / `1.42x-2.41x` compile; [`w4a16_llama3_8b`](../bench/ml/results_h100_w4a16_llama3_8b_oss.json) **7/7
+    WIN** (`0 Active WIP`, Pure-Alien `.aln -> PTX`, `1.34x-11.00x` vs `int4pack` CG and `1.03x-1.65x` vs
+    strongest compiled/dequant CG, `0/0/0/0` H100 unfiltered `compute-sanitizer`);
     [`embed`](../bench/ml/embed/results_h100.json) `5W/1T/0L` padded CG, `1W/1T/4L` sorted compile;
-    [`oss_frameworks`](../bench/ml/results_h100_oss_frameworks.json) **44W/1T/0L** vs PT native CG,
-    `13W/3T/29L` vs strongest native/compiled CG; trailing cells `Active WIP (optimization in progress)`).
+    [`oss_frameworks`](../bench/ml/results_h100_oss_frameworks.json) **45W/0T/0L** vs PT native CG
+    (`1.10x-1.38x` BF16; up to `370.9x` on 8B W8A16 `s512` where native PT uses decode-oriented
+    `_weight_int8pack_mm` vs Alien W8 dequant + cuBLASLt), **24W/9T/12L** vs strongest
+    compiled/dequant/gptfast/int4pack CG across all `114` required arms under 3 alternating matched subpairs
+    (`PyTorch 2.11.0+cu128` / `Triton 3.6.0` vs prior `2.17.0a0` / `3.8`; Pure-Alien `.aln -> PTX` `29`
+    `sm_80` / `40` `sm_90a` zero-spill kernels: `16/45` cells `pure_alien` GEMMs, `16/45`
+    `pure_alien_dequant_cublaslt`, `13/45` `cublaslt_bf16`, `45/45` Pure-Alien attention/epilogues with `0`
+    PyTorch SDPA fallback on `llama3_1b`; `51/51` H100 & `39/39` A100 op-oracles; `0/0/0/0` dual-arch
+    unfiltered `compute-sanitizer` [`24/24` A100 Pure-Alien; `28/28` H100 Pure-Alien 4-tool + `4/4` mixed
+    cuBLASLt `memcheck`/`racecheck`, closed-source `libcublasLt` `initcheck`/`synccheck` excluded]; `17/17`
+    H100 & `11/11` A100 live traps; all `21` non-WIN cells marked `Active WIP (optimization in progress)`)).
   - **[`AlienDW-GPU`](designs/ml/alien-dw-gpu-design.md) (`sm_80`+`sm_90a`, `0` `.cu`/`.cuh` files, `76/76`
     0-spill PTX 7.8/8.5, `16/16` Gate-M split-alloc `compute-sanitizer` runs clean, `0/0/0/0` Layer-1+CUPTI
     Gate-Z in unified 3/3 cold-process passing runs per GPU, `78` public / `157` total Lean 4 proofs in

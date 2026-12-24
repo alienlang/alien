@@ -1,0 +1,26 @@
+;;; bench/ml/cuda_h100_oss_fw_ptx.aln -- Pure-Alien Dual-Arch (sm_80/sm_90a) Wave B OSS Frameworks PTX Composer.
+;;;
+;;; 100% pure (--caps none, zero effects, zero !dyn, zero raw PTX strings). Composes Wave B's
+;;; W8A16, BF16, Turbo, and Hopper sm_90a WGMMA/FA3 kernels into one dual-arch (sm_80: 29 entries,
+;;; sm_90a: 40 entries) PTX module paired with Wave A's W4A16 & shared Transformer suite.
+
+(module cuda_h100_oss_fw_ptx
+  (import ptx_emit_cabi :as cg)
+  (import cuda_h100_oss_fw_w8_ptx :as w8)
+  (import cuda_h100_oss_fw_bf16_ptx :as bf)
+  (import cuda_h100_oss_fw_wgmma_ptx :as wg)
+  (import cuda_h100_oss_fw_turbo_ptx :as tb)
+  (export oss-fw-wave-b-ptx oss-fw-wave-b-schemas)
+
+  ;; Emits Wave B PTX bundle for target ('sm_80 PTX 7.8: 29 kernels; 'sm_90a PTX 8.5: 40 kernels incl. W8/W4/BF16 WGMMA & FA3).
+  (def oss-fw-wave-b-ptx ((target sym)) -> (pair sym any)
+    (let* ((is90 (eq target 'sm_90a))
+           (ver (if is90 "8.5" "7.8"))
+           (ks (append (w8/w8-core-kernels) (bf/bf16-core-kernels) (tb/turbo-core-kernels)
+                       (if is90 (append (wg/oss-fw-wgmma-kernels) (tb/turbo-sm90-kernels)) nil))))
+      (cg/emit-cabi-module-ver target ver ks)))
+
+  ;; Returns ordered ABI schema tuples (name param-types-csv req-ntid) for all Wave B new kernels on target.
+  (def oss-fw-wave-b-schemas ((target sym)) -> (list any)
+    (append (w8/w8-core-schemas) (bf/bf16-core-schemas) (tb/turbo-core-schemas)
+            (if (eq target 'sm_90a) (append (wg/oss-fw-wgmma-schemas) (tb/turbo-sm90-schemas)) nil))))
