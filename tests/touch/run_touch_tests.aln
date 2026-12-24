@@ -759,6 +759,8 @@
       "tests/touch/unit/test_phase1_diff_fuzz.aln"
       "tests/touch/unit/test_wave1a_alien.aln"
       "tests/touch/test_wave1c_verify.aln"
+      "tests/touch/touch_lean_mutants_suite.aln"
+      "tests/touch/touch_lean_mutants_test.aln"
       "tests/touch/unit/test_wave2a_fe_bc.aln"
       "tests/touch/test_wave2_aot_reload.aln"
       "tests/touch/unit/test_r48_identity_regress.aln"
@@ -1757,11 +1759,13 @@
          (_ (sh/mkdir-p phase0-dir))
          (f2 (phase0 phase0-dir))
          (f3 (run-wave1c))
+         (f3m (run "TouchExtracted live Lean 4 semantic mutants (Wave A Pkg 18)"
+                (list "build/alien-run" "--lib-dir" "lib" "tests/touch/touch_lean_mutants_test.aln")))
          (f12 (run "Mobile CLI integration"
                 (list "build/alien-run" "--no-cache" "tests/touch/test_touch_cli.aln" (cat root "/cli"))))
          (f41 (run "Pure ES module IIFE core bundler (touch.web_bundle)"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/unit/test_web_bundle.aln"))))
-    (+ f2 (+ f3 (+ f12 f41)))))
+    (+ f2 (+ f3 (+ f3m (+ f12 f41))))))
 
 ;; Shard 2 (disjoint scratch root/s2): Wave 1 smoke, size budgets, iOS, Android, Wave 3, Desktop host & Studio v12.
 (def- run-shard-2 ((root str) (assets str)) -> i64 (!io !fs !fs-ro !exec !try)
