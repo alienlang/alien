@@ -383,6 +383,7 @@ export interface PlatformSupportResult {
     wasmTailCalls: boolean;
     opfs: boolean;
     webLocks: boolean;
+    worker: boolean;
   };
 }
 

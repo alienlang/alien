@@ -507,8 +507,8 @@
 ;; JS in-memory OPFS directory tree + exclusive Web Locks shim (`mkMem()`) shared by the Node regression probes.
 (def- mk-mem-js () -> str
   (cat
-    "const mkMem = () => {\n"
-    "  const root = { kind: 'directory', name: '', ch: new Map() }, held = new Set();\n"
+    "const mkMem = (root = { kind: 'directory', name: '', ch: new Map() }) => {\n"
+    "  const held = new Set();\n"
     "  const mkF = (f) => ({ kind: 'file', name: f.name, async createSyncAccessHandle() { return {\n"
     "    getSize: () => f.sz,\n"
     "    read(b, o = {}) {\n"
@@ -546,7 +546,7 @@
     "    if (held.has(n)) return Promise.resolve().then(() => f(null));\n"
     "    held.add(n); return Promise.resolve().then(() => f({ name: n })).finally(() => held.delete(n));\n"
     "  } };\n"
-    "  return { storage: { getDirectory: async () => mkD(root),\n"
+    "  return { snapshot: () => mkMem(structuredClone(root)), storage: { getDirectory: async () => mkD(root),\n"
     "    estimate: async () => ({ quota: 67108864, usage: 0 }) }, locks };\n"
     "};\n"))
 
@@ -1368,9 +1368,9 @@
     "  WebAssembly.Instance = injectCtl(ret, target);\n"
     "  try { C.initWebCodec(wcB); return 'ok'; } catch (e) { return e.code; } finally { WebAssembly.Instance = RealInst; }\n"
     "};\n"
-    "chk([6, 7, 8, 9, 10, 11, 12, 13, 14, 16].every((v) =>\n"
-    "  initAs(() => v) === 'unsupported-platform' && C.wcCtl(0, []) === 15)\n"
-    "  && initAs((x) => x.adm_web_ctl_i(4, 14, 0)) === 'unsupported-platform', 'mutual ABI mismatch');\n"
+    "chk([6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17].every((v) =>\n"
+    "  initAs(() => v) === 'unsupported-platform' && C.wcCtl(0, []) === 16)\n"
+    "  && initAs((x) => x.adm_web_ctl_i(4, 15, 0)) === 'unsupported-platform', 'mutual ABI mismatch');\n"
     "C.initWebCodec(wcB);\n"
     "chk(initAs(() => -1) === 'unsupported-platform' && initAs(() => 1) === 'unsupported-platform' && C.hasWebCodec()\n"
     "  && C.wcCtl(44, [1n, 2n, 0n, 0n, false, true]).poisoned === true, 'W10N: old ABI keeps prior codec');\n"
@@ -1513,7 +1513,7 @@
     "    const req = mvL(rawLsn(cut), rawLsn(dur), mvL(...ring.map((p) => mvL(...p.map(rawLsn)))));\n"
     "    chk(ctl(39, req) === -1 && scWiped(20) && wm().subarray(outP, outP + 99).every((v) => v === 0xaa),\n"
     "      `bad replay LSN emitted output or left scratch: ${cut}/${dur}/${ring}`);\n"
-    "    if (bad < 0n) chk(C.wcCtl(39, [cut, dur, ring]) === undefined && C.wcCtl(0, []) === 15,\n"
+    "    if (bad < 0n) chk(C.wcCtl(39, [cut, dur, ring]) === undefined && C.wcCtl(0, []) === 16,\n"
     "      `bad replay LSN poisoned codec: ${cut}/${dur}/${ring}`);\n"
     "  }\n"
     "}\n"
@@ -1527,7 +1527,7 @@
     "const r37 = ctl(37, mvL(mvI(30))), w37 = scWiped(0);\n"
     "const r19 = ctl(19, mvL([5, 0, 0, 0, 0], [5, 0, 0, 0, 0])), w19 = scWiped(136320);\n"
     "const r19e = ctl(19, mvL([5, ...u32(17), ...new Array(17).fill(48)], [5, 0, 0, 0, 0])), w19e = scWiped(136320);\n"
-    "chk(r0 === 5 && v0 === '9,15,0,0,0' && r20 > 0 && w20 && r20e > 0 && w20e && r37 === 1 && w37\n"
+    "chk(r0 === 5 && v0 === '9,16,0,0,0' && r20 > 0 && w20 && r20e > 0 && w20e && r37 === 1 && w37\n"
     "  && r19 > 0 && w19 && r19e === -1 && w19e && r20m === -1 && w20m,\n"
     "  `W13B: Wasm-owned bounded scratch wipes (${[r0, r20, r20e, r37, r19, r19e, r20m]})`);\n"
     "for (let n = 1; n <= 4; n++) { const p = wm().length - n; wm().set([7, 0, 0, 0].slice(0, n), p);\n"
@@ -2435,6 +2435,208 @@
     "  finally { delete Object.prototype[key]; AlienDBMobile.disposeSharedWorker(); }\n"
     "}}\n"))
 
+;; Pages delegate the sync handle check but need Worker; a dedicated worker needs the handle, not Worker.
+(def- page-probe-js () -> str
+  (cat
+    "const page = { isSecureContext: true, WebAssembly, Worker: class {}, FileSystemFileHandle: class {},\n"
+    "  navigator: { storage: { getDirectory() {} }, locks: { request() {} } } }; page.window = page;\n"
+    "const supports = patch => AlienDBMobile.checkPlatformSupport({ ...page, ...patch }).supported;\n"
+    "chk(supports({}), 'page incorrectly requires worker-only sync handles');\n"
+    "chk(!supports({ Worker: undefined, FileSystemSyncAccessHandle: class {} }), 'no Worker');\n"
+    "chk(!supports({ navigator: { locks: page.navigator.locks } }), 'no OPFS');\n"
+    "const dw = { ...page, window: undefined, Worker: undefined, FileSystemSyncAccessHandle: class {} };\n"
+    "const nested = AlienDBMobile.checkPlatformSupport(dw), bare = AlienDBMobile.checkPlatformSupport(\n"
+    "  { ...page, Worker: undefined });\n"
+    "chk(nested.supported && nested.details.worker === true, 'dedicated worker without nested Worker');\n"
+    "chk(bare.details.worker === false && bare.missing.join() === 'worker', 'page worker detail');\n"
+    "chk(!AlienDBMobile.checkPlatformSupport({ ...dw, FileSystemSyncAccessHandle: undefined,\n"
+    "  FileSystemFileHandle: undefined }).supported, 'dedicated worker without sync handles');\n"))
+
+;; Make a pre-rotation image, exercise a cutover on checkpoint, and tear a publication mid-slot.
+(def- wal-recovery-js () -> str
+  (cat
+    "if (count === 'legacy') {\n"
+    "  for (let i = 0; i < 2400; i++) { rec.activeLogOffset = 0n; await rewrite(dbId, i); }\n"
+    "  chk(rec.activeLogOffset > 12n << 20n, 'legacy log too small');\n"
+    "  rec.activeLogOffset = 0n; await h.maintainCheckpoint(dbId); await h.close(dbId); await verify(h, 2400);\n"
+    "} else if (count === 'checkpoint') {\n"
+    "  let i = 0; while (i < 1400 && rec.activeLogOffset < 8388608n) await rewrite(dbId, i++);\n"
+    "  chk(rec.activeLogName === original && i < 1400, 'checkpoint threshold');\n"
+    "  const ck = await h.maintainCheckpoint(dbId);\n"
+    "  chk(ck.obsoleteFiles.includes(original) && rec.activeLogName !== original, 'no checkpoint cutover');\n"
+    "  await rewrite(dbId, i++); await h.close(dbId); await verify(h, i);\n"
+    "} else if (count === 'torn' || count === 'torn-sealed') {\n"
+    "  for (let i = 0; i < 64; i++) await rewrite(dbId, i);\n"
+    "  rec.activeLogOffset = 8388608n;\n"
+    "  s.writeManifestSlot = async (slot, bytes) => {\n"
+    "    await s.writeFile(`manifest.${slot}`, bytes.subarray(0, 100), { truncate: false });\n"
+    "    throw new Error('torn manifest');\n"
+    "  };\n"
+    "  const failed = await rewrite(dbId, 64).then(() => false, e => e.message === 'torn manifest');\n"
+    "  const poisoned = await rewrite(dbId, 64).then(() => false, e => e.code === 'handle-poisoned');\n"
+    "  chk(failed && poisoned && rec.activeLogName === original, 'failed publication');\n"
+    "  await h.close(dbId); await verify(h, 64);\n"
+    "} else "))
+
+;; At 12 listed logs rotation defers: real writes grow one log past 8 MiB up to the engine's 16 MiB cap,
+;; SYNC_PASS (no staged frame) still runs there, and a checkpoint recovers.
+(def- wal-limit-js () -> str
+  (cat
+    "if (count === 'limit') {\n"
+    "  await h.syncCreateGroup(dbId, 888n);\n"
+    "  let i = 0, name = '';\n"
+    "  while (i < 40 && name !== rec.activeLogName) {\n"
+    "    name = rec.activeLogName; rec.activeLogOffset = 8388608n; await rewrite(dbId, i++);\n"
+    "  }\n"
+    "  chk(i >= 11 && i <= 13 && name === rec.activeLogName, `operating log limit after ${i}`);\n"
+    "  const big = v => h.write(dbId, [{ kind: 'upsert', tableId: 1n,\n"
+    "    row: { pk: 100n, values: [100n, new Uint8Array(900000).fill(v)] } }]);\n"
+    "  const exec = h._execEngine.bind(h); let retries = 0, bigs = 0, refused = '';\n"
+    "  h._execEngine = (d, op, b) => { retries += op === C.OP.MAINTAIN; return exec(d, op, b); };\n"
+    "  while (!refused && bigs < 40) try { await big(bigs + 1); bigs++; } catch (e) { refused = e.code; }\n"
+    "  const full = rec.activeLogOffset;\n"
+    "  chk(refused === 'maintenance-required' && full > 15n << 20n && full <= 16n << 20n,\n"
+    "    `hard cap: ${refused} at ${full} after ${bigs}`);\n"
+    "  chk(retries === 0 && rec.activeLogName === name, `deferred rotation retried ${retries} times`);\n"
+    "  const pass = await h.syncPass(dbId, 'repB', 1n, 16n);\n"
+    "  chk(pass.stageLsn === 0n && pass.wire?.length > 0 && rec.activeLogOffset === full, 'SYNC_PASS at cap');\n"
+    "  h._execEngine = exec;\n"
+    "  const ck = await h.maintainCheckpoint(dbId);\n"
+    "  chk(ck.obsoleteFiles.includes(name) && rec.activeLogName !== name, 'checkpoint at cap');\n"
+    "  await rewrite(dbId, i++); rec.activeLogOffset = 8388608n;\n"
+    "  const next = rec.activeLogName; await rewrite(dbId, i++);\n"
+    "  chk(rec.activeLogName !== next, 'rotation stayed deferred after checkpoint');\n"
+    "  await h.close(dbId);\n"
+    "  const re = (await h.open(opts)).dbId, v = (await h.get(re, 1n, 100n))?.values[1];\n"
+    "  chk(v?.length === 900000 && v.every(x => x === bigs), 'big row lost');\n"
+    "  for (let k = 0; k < i; k++) {\n"
+    "    const r = await h.get(re, 1n, BigInt(k)), w = r?.values[1];\n"
+    "    chk(w?.length === 6000 && w.every(x => x === k), `limit lost write ${k}`);\n"
+    "  }\n"
+    "  await h.close(re);\n"
+    "} else "))
+
+;; Exercise the local profile through a real Wasm bridge. The oracle checks every byte of the last 64 writes.
+(def- wal-probe-js () -> str
+  (cat
+    "const mem = mkMem(), h = new AlienDBWorkerHost(mem);\n"
+    "const opts = { name: 'wal', profile: 'local', requireWritable: true, heapBudget: 64n << 20n,\n"
+    "  wasmBytes: new WebAssembly.Module(fs.readFileSync(wd + '/profile_local.wasm')),\n"
+    "  tables: [{ id: 1n, name: 't', version: 1n, pkColumn: 'pk', columns: [{ id: 1n, name: 'pk', type: 'i64' },\n"
+    "    { id: 2n, name: 'v', type: 'bytes', maxBytes: 1000000n }] }] };\n"
+    "if (count === 'limit') Object.assign(opts, { profile: 'core', wasmBytes: new WebAssembly.Module(coreBytes) });\n"
+    "if (String(count).includes('sealed')) {\n"
+    "  const key = v => new Uint8Array(32).fill(v);\n"
+    "  opts.seal = { dbId: key(1), dekAtRest: key(2), groupId: 1n, dekSync: key(3) };\n"
+    "  opts.sealWasmBytes = fs.readFileSync(wd + '/profile_seal.wasm');\n"
+    "}\n"
+    "const rewrite = (id, i, pk = BigInt(i % 64)) => h.write(id, [{ kind: 'upsert', tableId: 1n,\n"
+    "  row: { pk, values: [pk, new Uint8Array(6000).fill(i)] } }]);\n"
+    "const verify = async (host, n) => {\n"
+    "  const { dbId } = await host.open(opts);\n"
+    "  chk((await host.stats(dbId)).publishedLsn === BigInt(n), `WAL frontier ${n}`);\n"
+    "  for (let i = n - 64; i < n; i++) {\n"
+    "    const r = await host.get(dbId, 1n, BigInt(i % 64)), v = r?.values[1];\n"
+    "    chk(v?.length === 6000 && v.every(x => x === (i & 255)), `WAL lost write ${i} of ${n}`);\n"
+    "  }\n"
+    "  await host.close(dbId);\n"
+    "};\n"
+    "await h.create(opts); const { dbId } = await h.open(opts);\n"
+    "const rec = h.getDbInternalForTest(dbId), original = rec.activeLogName, s = rec.session;\n"
+    (wal-limit-js) (wal-recovery-js) "if (count === 2400) {\n"
+    "  for (let i = 0; i < count; i++) await rewrite(dbId, i);\n"
+    "  const ck = await h.maintainCheckpoint(dbId); await h.close(dbId); await verify(h, count);\n"
+    "  chk(ck.obsoleteFiles.includes(original) && !(await s.listEngineFiles()).includes(original),\n"
+    "    'checkpoint did not reclaim rotated WAL');\n"
+    "} else {\n"
+    "  const flush = s.flushFile.bind(s), cuts = [];\n"
+    "  s.flushFile = async name => {\n"
+    "    await flush(name);\n"
+    "    if (name !== original && rec.activeLogName === original) {\n"
+    "      const n = Number(rec.logLedger.get(original).appendedLsn);\n"
+    "      chk(rec.logLedger.get(original).flushedLsn === BigInt(n), 'old WAL not fenced');\n"
+    "      cuts.push([name, mem.snapshot(), n]);\n"
+    "    }\n"
+    "  };\n"
+    "  const sealed = count === 'sealed', total = sealed ? 65 : count;\n"
+    "  for (let i = 0; i < total; i++) {\n"
+    "    if (sealed && i === 64) rec.activeLogOffset = 8388608n;\n"
+    "    await rewrite(dbId, i);\n"
+    "  }\n"
+    "  chk(cuts.length === 2 && cuts[0][0].startsWith('log-') && cuts[1][0].startsWith('manifest.')\n"
+    "    && cuts[0][2] === cuts[1][2] && (sealed ? cuts[0][2] === 64 : cuts[0][2] > 1300 && cuts[0][2] < 1400),\n"
+    "    'rotation order or size');\n"
+    "  chk(rec.logLedger.size === 1 && s.openHandleCount === 3, 'stale WAL pin or ledger');\n"
+    "  await h.close(dbId); await verify(h, total);\n"
+    "  for (const [, image, n] of cuts) await verify(new AlienDBWorkerHost(image), n);\n"
+    "}\n"))
+
+;; Sealed register segments keep a seg- name, so reopen must open them with the manifest's kind 3.
+(def- web-sealed-ckpt-js () -> str
+  (cat
+    "const mem = mkMem(), h = new AlienDBWorkerHost(mem), key = v => new Uint8Array(32).fill(v);\n"
+    "const opts = { name: 'sealed-ckpt', profile: 'core', requireWritable: true, heapBudget: 64n << 20n,\n"
+    "  wasmBytes: new WebAssembly.Module(coreBytes), sealWasmBytes: fs.readFileSync(wd + '/profile_seal.wasm'),\n"
+    "  seal: { dbId: key(1), dekAtRest: key(2), groupId: 1n, dekSync: key(3) },\n"
+    "  tables: [{ id: 1n, name: 't', version: 1n, pkColumn: 'pk', syncGranularity: 'row', columns: [\n"
+    "    { id: 1n, name: 'pk', type: 'i64' }, { id: 2n, name: 'v', type: 'i64' }] }] };\n"
+    "const put = (id, pk) => h.write(id, [{ kind: 'upsert', tableId: 1n, row: { pk, values: [pk, pk * 7n] } }]);\n"
+    "await h.create(opts); const { dbId } = await h.open(opts);\n"
+    "await h.syncCreateGroup(dbId, 1n); await put(dbId, 1n); await put(dbId, 2n);\n"
+    "chk((await h.syncPass(dbId, 'repB', 1n, 16n)).wire?.length > 0, 'sealed syncPass');\n"
+    "const rec = h.getDbInternalForTest(dbId), log = rec.activeLogName;\n"
+    "rec.activeLogOffset = 8388608n;\n"
+    "const ck = await h.maintainCheckpoint(dbId);\n"
+    "chk(rec.activeLogName !== log && ck.registerSegmentName?.startsWith('seg-'), 'no sealed register cutover');\n"
+    "await h.close(dbId);\n"
+    "const re = (await h.open(opts)).dbId;\n"
+    "for (const pk of [1n, 2n]) chk((await h.get(re, 1n, pk))?.values[1] === pk * 7n, `sealed lost row ${pk}`);\n"
+    "await put(re, 3n);\n"
+    "chk((await h.syncPass(re, 'repB', 2n, 16n)).wire?.length > 0, 'sealed syncPass after reopen');\n"
+    "await h.close(re);\n"))
+
+;; Rotation writes about 65 KiB (WAL header and manifest slot). Admission must see free space after it.
+;; Two 930,000 B rows put the small-write reserve about 40 KB below the 1,970,000 B free-space estimate.
+;; Each row is written twice, so a checkpoint could reclaim space and the refusal is maintenance-required.
+(def- web-rotation-space-js () -> str
+  (cat
+    "const mem = mkMem(), h = new AlienDBWorkerHost({ ...mem, nowMs: () => 0 }); let quota = 67108864;\n"
+    "mem.storage.estimate = async () => ({ quota, usage: 0 });\n"
+    "const opts = { name: 'space', profile: 'local', requireWritable: true, heapBudget: 64n << 20n,\n"
+    "  wasmBytes: new WebAssembly.Module(fs.readFileSync(wd + '/profile_local.wasm')),\n"
+    "  tables: [{ id: 1n, name: 't', version: 1n, pkColumn: 'pk', columns: [{ id: 1n, name: 'pk', type: 'i64' },\n"
+    "    { id: 2n, name: 'v', type: 'bytes', maxBytes: 1000000n }] }] };\n"
+    "await h.create(opts); const { dbId } = await h.open(opts);\n"
+    "const rec = h.getDbInternalForTest(dbId), log = rec.activeLogName;\n"
+    "const put = (pk, n) => h.write(dbId, [{ kind: 'upsert', tableId: 1n,\n"
+    "  row: { pk, values: [pk, new Uint8Array(n)] } }]);\n"
+    "for (const pk of [0n, 1n, 0n, 1n]) await put(pk, 930000);\n"
+    "quota = 1970000; await h.adapter.sampleFreeSpace(true);\n"
+    "await put(2n, 8);\n"
+    "chk(rec.activeLogName === log, 'pre-rotation write admitted without rotation');\n"
+    "await h.adapter.sampleFreeSpace(true); rec.activeLogOffset = 8388608n;\n"
+    "const got = await put(3n, 8).then(() => 'accepted', e => `${e.code} ${e.status}`);\n"
+    "chk(rec.activeLogName !== log && rec.walDeferred === false, 'rotation did not happen');\n"
+    "chk(got === 'maintenance-required 109', `admitted on stale free space: ${got}`);\n"
+    "chk(await h.get(dbId, 1n, 3n) === null, 'rejected write became visible');\n"
+    "await h.close(dbId);\n"))
+
+;; Collect independent failures so a broken page probe cannot hide either WAL regression.
+(def- web-rotation-js () -> str
+  (cat "{ const errors = []; try {\n" (page-probe-js)
+       "} catch (e) { errors.push(e.message); }\n"
+       "try {\n" (web-sealed-ckpt-js) "} catch (e) { errors.push(`sealed-ckpt: ${e.code} ${e.stack}`); }\n"
+       "try {\n" (web-rotation-space-js) "} catch (e) { errors.push(`space: ${e.code} ${e.stack}`); }\n"
+       "for (const count of [2400, 4000, 'legacy', 'checkpoint', 'limit', 'torn',\n"
+       "  'torn-sealed', 'sealed']) try {\n" (wal-probe-js)
+       "} catch (e) { errors.push(`${count}: ${e.code} ${e.stack}`); }\n"
+       "chk(!errors.length, errors.join('\\n'));\n"
+       "chk(C.walAction(-1n, C.OP.WRITE) === 0 && C.walAction(2n ** 32n, C.OP.WRITE) === 2\n"
+       "  && C.walAction(8388608n, 2 ** 32) === -1, 'walAction saturation');\n"
+       "chk(C.walAction(8388607n, C.OP.WRITE) === 0 && C.walAction(8388608n, C.OP.WRITE) === 2\n"
+       "  && C.walAction(8388608n, C.OP.MAINTAIN) === 1 && C.wcCtl(55, [2n, C.U60_MAX]) == null\n"
+       "  && C.wcCtl(55, [2n, C.U60_MAX - 1n])[1] === C.U60_MAX, 'WAL plan boundaries'); }\n"))
+
 ;; Run Suite 37 Wave 10N MvRec Wasm result shaping, stats shape op 44 & op 30 validation regressions.
 (def- run-w10n-probe ((root str) (js-bin str) (wasm-dir str)) -> i64 (!io !exec !try)
   (let* ((url (cat "file://" root "/ext/db_mobile/web/"))
@@ -2451,7 +2653,7 @@
                  (w12d-wipe-probe-js) (w12d-policy-probe-js) (w12d-cap-probe-js) (w12d-budget-probe-js)
                  (w13b-plan-probe-js) (w13q-walk-probe-js) (w13q-charge-probe-js) (w13q-sum-probe-js)
                  (seal/probes) (recovery-probe-js) (recovery-worker-js) (utf8-probe-js) (queue-open-probe-js)
-                 "console.log('W10N_OK');\n"))
+                 (web-rotation-js) "console.log('W10N_OK');\n"))
          (res (sh/exec-cmd (list js-bin "--input-type=module" "-" wasm-dir) code)))
     (chk (and (fx= (at res 0) 0) (equal (s/rstrip-nl (at res 1)) "W10N_OK"))
          (cat "Suite 37 Wave 10N regression probe failed (rc=" (str (at res 0)) "): " (at res 2)))

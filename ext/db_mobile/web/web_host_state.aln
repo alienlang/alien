@@ -5,17 +5,24 @@
   (export web-classify-edition web-resolve-destroy-gate web-plan-open-policy web-plan-seal-log-window
           web-check-ckpt-chunk web-admission-check web-clamp-free-space web-check-sync-policy
           web-check-sync-policy-i web-plan-editions web-log-dur-lost
-          web-open-opts-validate)
+          web-open-opts-validate web-wal-action)
   (import db.types :as dbt)
+  (import db_mobile.proto :as pr)
   (import db_mobile.segment :as sg)
   (import web_host_codec :as wc)
+
+  ;; Fence the next frame at 8 MiB including seal overhead. A checkpoint cuts over in its own slot (act 1),
+  ;; even at the operating log limit. Otherwise rotate first (act 2), retaining replay logs until checkpoint;
+  ;; the host defers act 2 while the engine refuses it at 12 logs, and the engine still caps the log at 16 MiB.
+  (def web-wal-action ((size i64) (op i64)) -> i64
+    (cond ((fx< size 8388608) 0) ((fx= op (pr/OP-MAINTAIN)) 1) (t 2)))
 
   ;; True iff log-1.adml is a sealed empty 100-byte ADME v1 log header (magic ADME, ver 1, kind 2).
   (def- log1-sealed-empty-p ((flags i64) (log1-sz int) (ptr int) (in-len i64)) -> bool !ffi
     (cond
       ((not (fx= (fxand flags 128) 0)) t)
       ((and (not (fx= (fxand flags 512) 0)) (fx>= in-len 48) (fixnump log1-sz) (fx= log1-sz 100))
-       (and (fx= (ffi-read-u32 ptr 40) 1162691649) (fx= (ffi-read-u8 ptr 44) 1) (fx= (ffi-read-u8 ptr 45) 2)))
+       (and (fx= (ffi-read-u32 ptr 40) 1162691649) (fx= (ffi-read-u16 ptr 44) 513)))
       (t nil)))
 
   ;; Classify one edition from packed 40-byte (or 48-byte with log1 header) struct at ptr[0..in-len); returns 0..5.
@@ -35,8 +42,7 @@
                                 log1-used (not (fx= (fxand flags 256) 0)))))
                (cond
                  ((and cre-ok stb-ok)
-                  (if (and (fx= (ffi-read-u8 ptr 4) (ffi-read-u8 ptr 6))
-                           (fx= (ffi-read-u8 ptr 5) (ffi-read-u8 ptr 7))
+                  (if (and (fx= (ffi-read-u16 ptr 4) (ffi-read-u16 ptr 6))
                            (= (ffi-read-u64 ptr 24) (ffi-read-u64 ptr 32)))
                     2 4))
                  ((and cre-ok (not ev-use)) 3)
@@ -45,11 +51,11 @@
 
   ;; Join two packed optional gate specs (-1 = absent, else (cls << 8) | mode) under none < term < power.
   (def- gate-join ((a i64) (b i64)) -> i64
-    (cond ((fx< a 0) b) ((fx< b 0) a) ((fx> b a) b) (t a)))
+    (if (fx> b a) b a))
 
   ;; Pack one optional (mode, cls) gate from ptr at off-m when (flags & bit) != 0.
   (def- gate-pack ((flags i64) (bit i64) (ptr int) (off-m i64)) -> i64 !ffi
-    (if (fx= (fxand flags bit) 0) -1 (fxor (fxshl (ffi-read-u8 ptr (fx+ off-m 1)) 8) (ffi-read-u8 ptr off-m))))
+    (if (fx= (fxand flags bit) 0) -1 (ffi-read-u16 ptr off-m)))
 
   ;; Resolve destruction gate from packed 16B input at ptr[0..in-len); writes (0:mode, 1:cls, 2:already) to out.
   (def web-resolve-destroy-gate ((ptr int) (in-len i64) (out int) (out-cap i64)) -> i64 !ffi
@@ -59,10 +65,10 @@
         (cond
           ((not (fx= (fxand flags 1) 0)) -1)
           ((not (fx= (fxand flags 2) 0))
-           (ffi-write-u8 out 0 (ffi-read-u8 ptr 6)) (ffi-write-u8 out 1 (ffi-read-u8 ptr 7)) (ffi-write-u8 out 2 1) 0)
+           (ffi-write-u16 out 0 (ffi-read-u16 ptr 6)) (ffi-write-u8 out 2 1) 0)
           (t
-           (let* ((both-known (and (fx= (fxand flags 16) 0) (fx= (fxand flags 32) 0)))
-                  (no-slots (and (fx= (fxand flags 64) 0) (fx= (fxand flags 128) 0)))
+           (let* ((both-known (fx= (fxand flags 48) 0))
+                  (no-slots (fx= (fxand flags 192) 0))
                   (rec-g (gate-join (gate-pack flags 4 ptr 8) (gate-pack flags 8 ptr 10)))
                   (all-g (gate-join (gate-join rec-g (gate-pack flags 64 ptr 12)) (gate-pack flags 128 ptr 14))))
              (ffi-write-u8 out 0

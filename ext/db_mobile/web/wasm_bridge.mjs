@@ -1,5 +1,5 @@
 /**
- * Wasm32 FFI bridges for AlienDB Mobile. Direct callers must initialize the ABI 15 `web_codec.wasm`
+ * Wasm32 FFI bridges for AlienDB Mobile. Direct callers must initialize the ABI 16 `web_codec.wasm`
  * with `initWebCodec(...)` from `admp_codec.mjs` before using either bridge outside the SDK.
  */
 import * as C from './admp_codec.mjs';

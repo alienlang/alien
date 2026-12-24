@@ -642,7 +642,7 @@
               (kv-bool out cap p (K "endRec") (fx= (read-u32 sc 16) 1))))))))
 
   ;; Legacy op 0 still reports the actual version so old hosts fail closed.
-  (defmacro ctl-abi () 15)
+  (defmacro ctl-abi () 16)
 
   ;; Dispatch ops 0..10 (ABI probe, strings, enums, scalar queries, ADML frame check).
   (def- ctl-lo ((op i64) (in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
@@ -1166,11 +1166,19 @@
                       ((or (fx= op 17) (fx= op 20) (fx= op 32)) (fx+ 2048 n)) (t 0))))
       (if (fx> size 16777216) 16777216 size)))
 
+  ;; Op 55: issue a fresh sequence and the MAINTAIN prefix for the scalar WAL action. Act 1 extends
+  ;; the checkpoint with format override 0, act 2 starts a standalone rotation. The host supplies entropy.
+  (def- wal-prefix ((in int) (n i64) (out int) (cap i64)) -> i64 !ffi
+    (let ((act (arg-i64 in n 0)) (seq (arg-i64 in n 1)))
+      (if (or (fx< seq 1) (fx>= seq (dbt/DB-U60-MAX)) (fx< act 1) (fx> act 2)) -1
+        (mw-i64 out cap (mw-i64 out cap (mw-list out cap 0 2) (if (fx= act 1) 0 2)) (fx+ seq 1)))))
+
   ;; Fast scalar dispatch: protocol queries, mutual ABI negotiation, and control I/O planning.
   (def web-ctl-i ((kind i64) (a i64) (b i64)) -> i64
     (cond
       ((fx= kind 4) (if (fx= a (ctl-abi)) (ctl-abi) -1))
       ((fx= kind 5) (ctl-io-plan a b))
+      ((fx= kind 8) (ws/web-wal-action a b))
       (t (wc/web-proto-query kind a b))))
 
   ;; A valid read-plan reply exactly matches the plan recomputed from the original request bytes.
@@ -1209,6 +1217,7 @@
       ((and (fx= op 50) (fx= in-len 14)) (probe-prefix in-ptr in-len sc out cap))
       ((seal-prefix-op-p op) (seal-prefix op in-ptr in-len sc out cap))
       ((fx= op 54) (sync-policy-rec in-ptr in-len out cap))
+      ((fx= op 55) (wal-prefix in-ptr in-len out cap))
       (t -1)))
 
   ;; Unified C-ABI control entrypoint: decodes the op's MvList (op 44: the raw stats body, also an MvList) at
