@@ -271,8 +271,8 @@ SECTION 3: OS & XR -- lib/browser/, lib/os/
 SECTION 4: QUALITY / TOOLING -- tools/, lib/verify_mutants.aln
 ================================================================================
 
-[TOOL-01] [P1] tools/lean/xa_lean_mv.aln:231 (xal-mv-fix) + 6 other `(len (map-keys m))` sites
-  Files      : tools/lean/xa_lean_mv.aln:231 (inside greatest-fixpoint loop!),
+[TOOL-01] [P1] tools/lean/frontend/xa_lean_multi_value.aln:231 (xal-mv-fix) + 6 other `(len (map-keys m))` sites
+  Files      : tools/lean/frontend/xa_lean_multi_value.aln:231 (inside greatest-fixpoint loop!),
                tools/alien_cli/xa_cli_verify.aln:1104,
                tools/ml/alien_serve.aln:211,
                tools/render/xa_render_core_traits.aln:149, 1439,
@@ -283,7 +283,7 @@ SECTION 4: QUALITY / TOOLING -- tools/, lib/verify_mutants.aln
   Complexity : O(K * N) -> O(K) in `xal-mv-fix`; O(N) -> O(1) elsewhere
   Fix Sketch : Replace `(len (map-keys m))` with O(1) `(map-len m)`.
 
-[TOOL-02] [P1] tools/lean/xa_lean_values.aln:868, 1223 & tools/lean/xa_lean_typed.aln:623
+[TOOL-02] [P1] tools/lean/boxed/xa_lean_values.aln:868, 1223 & tools/lean/typed/xa_lean_typed.aln:623
   Functions  : xal-emit-map-lit, xal-fold-infix, xal-utd-arith-fold
   Trap Class : D (Quadratic recursive `cat` wrapping accumulator)
   Code       : (cat "(aMapPut " acc " " (car es) " " (cadr es) ")")

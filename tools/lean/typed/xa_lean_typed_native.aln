@@ -1,4 +1,4 @@
-;;; tools/lean/xa_lean_typed_native.aln
+;;; tools/lean/typed/xa_lean_typed_native.aln
 ;;; Wave 2 Lane B: Additive `--typed --import-prelude` native Lean 4 extractor (`M.AlienNative`).
 
 ;; --- Section 1: Two-Pass Module- & Import-Aware Range-Refinement Collector ---

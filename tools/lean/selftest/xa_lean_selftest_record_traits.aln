@@ -1,4 +1,4 @@
-;;; xa_lean_selftest_t15.aln -- the Wave-T15 self-test suite for alien-lean: multi-parameter traits, associated
+;;; xa_lean_selftest_record_traits.aln -- the Wave-T15 self-test suite for alien-lean: multi-parameter traits, associated
 ;;; types and constrained generics (monomorphized before extraction) and typed structural records (association-list
 ;;; maps guarded by per-shape `aIsRec_<h>` predicates with `aMapNoDup`, exact presence and length conjuncts), proved
 ;;; by the live Lean 4 kernel with 0 sorry and 0 warnings, plus kernel-refuted negatives for every predicate.

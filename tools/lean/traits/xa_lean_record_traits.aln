@@ -1,4 +1,4 @@
-;;; xa_lean_t15.aln -- Wave-T15 type-feature support for alien-lean.
+;;; xa_lean_record_traits.aln -- Wave-T15 type-feature support for alien-lean.
 ;;; Wave-T15 (docs/WAVE-T15-DESIGN.md): multi-parameter traits, associated types and typed structural record maps.
 ;;; Records keep the AVal association-list map model and gain one Lean predicate per canonical record shape
 ;;; (`aIsRec_<h>`, with `aMapNoDup` and exact presence/length conjuncts) guarding every record boundary; Wave-T15
