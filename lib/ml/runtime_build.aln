@@ -6,8 +6,11 @@
   (import str :as s)
   (import sh :as sh)
   (import san_probe :as sp)
-  (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays emit-ptx-overlays-into w2-leaf-flags build-w5a-leaves w5a-leaf-flags
-          compute-rt-src-hash cpu-leaf-link-flags cpu-leaf-link-flags-at cpu-leaf-cache-key cpu-leaf-defs cpu-leaf-objs overlay-compile-flags with-cpu-leaves)
+  (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays
+          emit-ptx-overlays-into w2-leaf-flags leaf-define-flags leaf-obj-paths
+          build-w5a-leaves w5a-leaf-flags compute-rt-src-hash cpu-leaf-link-flags
+          cpu-leaf-link-flags-at cpu-leaf-cache-key cpu-leaf-defs cpu-leaf-objs
+          overlay-compile-flags with-cpu-leaves)
 
   ;; Filters directory entries to either *.aln (aln-p=t) or *.{c,h,m} (aln-p=nil).
   (def- filter-ext-files ((entries (list str)) (aln-p bool) (acc (list str))) -> (list str)
@@ -648,28 +651,27 @@
   (def cpu-leaf-objs ((repo-root str)) -> (list str) (!fs !fs-ro !exec)
     (let ((r (all-leaf-flags repo-root)))
       (if (eq (car r) 'ok)
-        (filter-non-defs (cdr r) nil)
+        (leaf-obj-paths (cdr r))
         (error (cat "cpu-leaf-objs: " (str (cdr r)))))))
 
-  ;; Drops the object-file paths (*.o) from an overlay flag list, keeping the -D/-I flags. Overlay emitters append the host
-  ;; leaf objects to their flags, so a -c / -S / -E compile (gcc refuses -o with several files) and any cross-target or
-  ;; non-runtime compile must splice this list; only a link that really needs the CPU verbs takes the full list.
+  ;; Select leaf arguments in builder order, including duplicates.
+  (def- select-flags ((xs (list str)) (keep (fn (str) bool)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (let ((x (car xs)))
+        (select-flags (cdr xs) keep (if (keep x) (cons x acc) acc)))))
+
+  ;; Compile-only and cross-target builds keep all options but drop host objects.
   (def overlay-compile-flags ((flags (list str))) -> (list str)
-    (filter-non-objs flags nil))
+    (select-flags flags (lambda ((x str)) (not (s/ends-with x ".o"))) nil))
 
-  ;; Keeps every flag that is not an object path (order preserved).
-  (def- filter-non-objs ((flags (list str)) (acc (list str))) -> (list str)
-    (cond
-      ((null flags) (reverse acc))
-      ((s/ends-with (car flags) ".o") (filter-non-objs (cdr flags) acc))
-      (t (filter-non-objs (cdr flags) (cons (car flags) acc)))))
+  ;; Only the preprocessor definitions for the selected leaves.
+  (def leaf-define-flags ((flags (list str))) -> (list str)
+    (select-flags flags (lambda ((x str)) (s/starts-with x "-D")) nil))
 
-  ;; Drops the -D defines from a flag list, keeping only the object paths (order preserved).
-  (def- filter-non-defs ((flags (list str)) (acc (list str))) -> (list str)
-    (cond
-      ((null flags) (reverse acc))
-      ((s/starts-with (car flags) "-D") (filter-non-defs (cdr flags) acc))
-      (t (filter-non-defs (cdr flags) (cons (car flags) acc)))))
+  ;; The builder emits object paths as nonempty positional arguments.
+  (def leaf-obj-paths ((flags (list str))) -> (list str)
+    (select-flags flags
+                  (lambda ((x str)) (and (fx> (len x) 0) (not (s/starts-with x "-")))) nil))
 
   ;; True when argv only compiles/preprocesses (-c, -E, -S, -fsyntax-only), so no leaf objects are needed.
   (def- compile-only-argv-p (argv)

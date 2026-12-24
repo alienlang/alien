@@ -599,13 +599,6 @@
     "\n"))
 
 ;; Builds tests/ml/ffi/m13_gpu_plan_perf_cabi_test.aln + minimal compiled-in runtime shim as dir/name with cc and extra flags.
-;; Splits leaf flags into -D defines (want-def=t) or .o paths (want-def=nil).
-(def- split-w2-flags ((xs (list str)) (want-def bool) (acc (list str))) -> (list str)
-  (if (null xs)
-    (reverse acc)
-    (let* ((x (car xs)) (is-d (s/starts-with x "-D")))
-      (split-w2-flags (cdr xs) want-def (if (eq is-d want-def) (cons x acc) acc)))))
-
 (def- perf-harness! ((dir str) (cc str) (name str) (flags (list str))) -> str (!io !fs !fs-ro !exec)
   (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
          (alien (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") "build/alien")))
@@ -622,8 +615,8 @@
          (w2r (rb/emit-ptx-overlays-into "." pdir "w2+w4"))
          (_w2 (check (cat "build W2+W4 leaves: " (str (cdr w2r))) (eq (car w2r) 'ok)))
          (w2f (cdr w2r))
-         (w2-defs (split-w2-flags w2f t nil))
-         (w2-objs (split-w2-flags w2f nil nil))
+         (w2-defs (rb/leaf-define-flags w2f))
+         (w2-objs (rb/leaf-obj-paths w2f))
          (_ws (write-file shim-c (perf-harness-shim-src)))
          (rs (sh/exec-cmd (append (cons cc flags)
                                   (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX")
@@ -1132,7 +1125,9 @@
              (_w9c (check (cat "build w9c leaf: " (str (cdr w9c))) (eq (car w9c) 'ok)))
              (b (sh/exec-cmd (append (list cc "-O0" "-Wno-unused-function" "-DALIEN_ML_HAVE_GENERATED_PTX"
                                            (cat "-I" pdir) "-Iext/ml" src)
-                                     (append (cdr w2c) (append (cdr w9c) (list "-o" bin "-lm")))) ""))
+                                     (append (cdr w2c)
+                                             (append (cdr w9c)
+                                                     (list "-o" bin "-lm" "-pthread")))) ""))
              (_b (check (cat "compile PTX extractor: " (at b 2)) (fx= 0 (at b 0))))
              (r (sh/exec-cmd (list bin) ""))
              (_o (sh/write-atomic ptx (at r 1) 384))
