@@ -44,11 +44,9 @@
           (ins "mov.u32 %r94, ple_smem")
           (ins "mov.b16 %h15, 0")))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel 1: mmoe_tower01_tc_fwd_{bf16,f16} (BM=64, BN=256, BK=32, 8 warps = 256 threads)
   ;;   Warp layout: 2 M-warps (each 32 rows = 2 M-tiles) x 4 N-warps (each 64 cols = 8 N-tiles).
   ;;   SMEM (40960 B = 2 x 20480 B): A [0..4096), B [4096..20480) with XOR swizzle c ^ ((row>>1)&3).
-  ;; ---------------------------------------------------------------------------
 
   ;; Entry name of mmoe_tower01_tc_fwd for 16-bit dtype dt.
   (def mmoe-tower01-tc-fwd-name ((dt sym)) -> str
@@ -79,6 +77,7 @@
 
   ;; Emits one K-step (ksub in {0, 1}) with double-buffered B fragments (%r34..%r37 <-> %r42..%r45)
   ;; so every ldmatrix B overlaps with the preceding 4 MMAs.
+  ;; @opt-hot
   (def- t01-mma-kstep ((dt sym) (ksub i64)) -> (list str)
     (let ((mty (tc-mma-ty dt))
           (aoff (if (fx= ksub 0) "%r12" "%r22"))
@@ -100,6 +99,7 @@
           (t01-mma-pair mty 3 "%r42" "%r43" "%r44" "%r45")))))
 
   ;; Emits ReLU + tower1 dot accumulation for the 8 N-tiles across both M-tiles into %f64..%f67.
+  ;; @opt-hot
   (def- t01-epilogue-tile ((dt sym)) -> (list str)
     (pk/for-n 8
       (lambda ((j i64))
@@ -231,9 +231,7 @@
   (def mmoe-tower01-tc-fwd-ptx ((dt sym)) -> str
     (mmoe-tower01-tc-fwd-ptx-for "sm_80" dt))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel 2: mmoe_dxgate_add_dx_{bf16,f16,f32}
-  ;; ---------------------------------------------------------------------------
 
   ;; Entry name of mmoe_dxgate_add_dx for dtype dt.
   (def mmoe-dxgate-add-dx-name ((dt sym)) -> str
@@ -247,6 +245,7 @@
         (list (pk/ceil-div id 64) (pk/ceil-div bb bm) 1))))
 
   ;; Emits one TC K-step (ksub in {0, 1}) using xor.b32 ..., 32 to avoid holding %r22/%r14 live.
+  ;; @opt-hot
   (def- dx-tc-kstep ((dt sym) (ksub i64)) -> (list str)
     (let ((mty (tc-mma-ty dt)) (kadd (if (fx= ksub 0) 0 2048)))
       (pk/cat-lines
@@ -454,6 +453,7 @@
               (cat "add.u64 " end ", " base ", " tmp)))))
 
   ;; Checks half-open 16-bit byte ranges [pa, pa+prod(fa)*2) and [pb, pb+prod(fb)*2) for overlap or wrap.
+  ;; @opt-hot
   (def- t01-overlap-chk ((pa str) (fa (list str)) (pb str) (fb (list str))) -> (list str)
     (append
       (t01-byte-end "%rd30" "%rd31" pa fa)

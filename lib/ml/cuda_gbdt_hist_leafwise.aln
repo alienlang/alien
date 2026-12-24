@@ -120,6 +120,7 @@
                ";\n  mov.u32 %r0, %ntid.y;\n  setp.ne.u32 %p2, %r0, 1;\n  or.pred %p1, %p1, %p2;\n  mov.u32 %r0, %ntid.z;\n  setp.ne.u32 %p2, %r0, 1;\n  or.pred %p1, %p1, %p2;")))
 
   ;; Emit non-null and alignment checks for a list of (preg . mask) pairs folded into %p1 in one strbuf pass.
+  ;; @opt-hot
   (def- push-ptrs-al! ((sb !strbuf) (ps (list (pair str i64))) (tmp-rd str) (first bool)) -> !strbuf
     (if (null ps) sb
       (let* ((pr (car (car ps))) (ms (str (cdr (car ps))))
@@ -131,6 +132,8 @@
   (def- chk-ptrs-al ((ps (list (pair str i64))) (tmp-rd str)) -> (list str)
     (if (null ps) nil (list (strbuf-to-str (push-ptrs-al! (strbuf-new 256) ps tmp-rd t)))))
 
+  ;; Emits histogram accumulation for one row of a packed four-row word.
+  ;; @opt-hot
   (def- hist-leaf-accum-lane ((k i64)) -> (list str)
     (let ((sh (str (fx* k 8)))
           (lr (cat "%r" (str (fx+ 20 k))))
@@ -313,6 +316,8 @@
                      "mul.wide.u32 %rd12, %r20, 4|add.u64 %rd12, %rd4, %rd12|st.global.u32 [%rd12], 0|add.u32 %r20, %r4, 128|mul.wide.u32 %rd12, %r20, 4|add.u64 %rd12, %rd4, %rd12|st.global.u32 [%rd12], 1|mul.wide.u32 %rd12, %r2, 8|add.u64 %rd12, %rd1, %rd12|st.global.f64 [%rd12], 0d0000000000000000|mul.wide.u32 %rd13, %r4, 8|add.u64 %rd13, %rd1, %rd13|st.global.f64 [%rd13], 0d0000000000000000|L_PL_RET:|ret|}"))))))
   (def gbdt-lw-pick-leaf-ptx () -> str (gbdt-lw-pick-leaf-ptx-for "sm_80"))
 
+  ;; Emits leaf partitioning for one row of a packed four-row word.
+  ;; @opt-hot
   (def- split-row-lane ((k i64)) -> (list str)
     (let ((sh (str (fx* k 8))) (off (str (fx* k 4))) (lbl (cat "L_SR_K" (str k))))
       (append
@@ -383,6 +388,7 @@
   (def gbdt-lw-all-kernels () -> (list GbdtLwKSpec) (gbdt-lw-all-kernels-for "sm_80"))
 
   ;; Emits steps s = 0 .. (max_leaves - 2) inside ONE zero-host-sync CUDA Graph.
+  ;; @opt-hot
   (def- emit-lw-splits-lp ((p mr/Mpe) (c GbdtLwCfg) (kids (map str i64))
                            (q-r str) (cm-r str) (gh-r str) (lid-r str) (hist-r str)
                            (fg-r str) (fb-r str) (lg-r str) (lf-r str) (lb-r str)

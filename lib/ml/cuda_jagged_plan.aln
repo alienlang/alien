@@ -37,9 +37,7 @@
           JaggedHstuBwdGraph make-jaggedhstubwdgraph jaggedhstubwdgraph-p jaggedhstubwdgraph-gid
           jagged-hstu-bwd-compile! jagged-hstu-bwd-run! jagged-hstu-bwd-free!)
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared session, kernel-cache, and cleanup helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Generates a positive per-RPC request ID from the monotonic nanosecond clock.
   (def- next-id () -> i64 !io
@@ -62,6 +60,7 @@
             (t (cons 'err resp)))))))
 
   ;; Frees every positive handle in hs, ignoring per-handle errors during rollback.
+  ;; @opt-hot
   (def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
     (if (null hs)
       t
@@ -116,6 +115,7 @@
       (if (equal e "") (cons 'ok t) (cons 'err (cat "jagged-validate-cu-seqlens: " e)))))
 
   ;; True when every handle in hs is a positive daemon slot handle.
+  ;; @opt-hot
   (def- all-pos-handles-p ((hs (list i64))) -> bool
     (cond
       ((null hs) t)
@@ -159,9 +159,7 @@
       (cg/cg-run-many! sess gid do-sync repeat)
       (cg/cg-run! sess gid do-sync 1)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Compiled Jagged BMM Plans (PLAN_CREATE + optional CGRAPH capture)
-  ;; ---------------------------------------------------------------------------
 
   ;; Compiled daemon plan for jagged-dense or jagged-jagged BMM.
   (struct JaggedBmmPlan
@@ -278,9 +276,7 @@
       (free-hs! sess (jaggedbmmgraph-owned-hs gr))
       rf))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Compiled Multi-Layer Jagged HSTU Stack (Single Captured CUDA Graph)
-  ;; ---------------------------------------------------------------------------
 
   ;; Device handles for one Jagged HSTU layer (0 omits optional b-qkvu, pos-w, or b-o).
   (struct JaggedHstuLayerWeights
@@ -296,6 +292,7 @@
     (qkvu i64) (q i64) (k i64) (v i64) (u i64) (attn i64) (gated i64) (x-out i64))
 
   ;; Allocates a list of (dt . numel) device slots, rolling back all prior allocations on error.
+  ;; @opt-hot
   (def- alloc-many! ((sess rt/RtSession) (specs (list any)) (acc (list i64))) -> (pair sym any) (!io !net !try)
     (if (null specs)
       (cons 'ok (reverse acc))
@@ -534,6 +531,7 @@
       (t (all-zero-handles-p (cdr hs)))))
 
   ;; Validates all layer weight handles against cfg bias/position-bias flags before loading kernels.
+  ;; @opt-hot
   (def- hstu-layers-error ((cfg pw/JaggedHstuCfg) (layers (list JaggedHstuLayerWeights)) (idx i64)) -> str
     (if (null layers)
       ""
@@ -577,6 +575,7 @@
         (t (hstu-compile-legacy! sess cfg layers x-in cu-in kcache)))))
 
   ;; Validates replay sequence lengths against (total-l, max-seq-len): 1 <= B <= 65535, 0 <= l <= max-seq-len, sum == total-l.
+  ;; @opt-hot
   (def- hstu-lens-error ((lens (list i64)) (i i64) (acc i64) (tl i64) (ms i64)) -> str
     (cond
       ((null lens)
@@ -619,9 +618,7 @@
       (free-hs! sess (jaggedhstustack-owned-hs st))
       rf))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. Compiled Jagged HSTU Backward CUDA Graph (for Training)
-  ;; ---------------------------------------------------------------------------
 
   ;; Captured CUDA Graph handle for variable-length HSTU_ATTN_BWD (+ fused LayerNorm * SiLU(u) gate backward).
   (struct JaggedHstuBwdGraph (gid i64))
