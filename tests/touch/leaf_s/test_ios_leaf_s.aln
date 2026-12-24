@@ -27,11 +27,15 @@
 ;;; isKindOfClass: in the tint / restore walk, and NULL host contracts of the am_ios_host_* entry points.
 ;;; Wave 13N: AMEV-ordered gesture args with a wire-byte check of am_ios_host_send_gesture vs the removed touchFired
 ;;; sends, the glass pill blur radius, and AM_ERR_THREAD for empty input off the owner thread.
+;;; Wave 13T: the ui_create class and pool plan in am_uikit_s_kind_bits_v2, simulator sample sorting and visibility,
+;;; shared photo, suppression and standard-effects helpers, and owner checks before out-parameter writes. The new
+;;; driver parts live in tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_c.aln.
 
 (import sh :as sh)
 (import str :as s)
 (import ios_uikit_leaf_s_fixtures :as ufx)
 (import ios_uikit_leaf_s_fixtures_b :as ufxb)
+(import ios_uikit_leaf_s_fixtures_c :as ufxc)
 
 ;; Walk upward from `dir` looking for `lib/touch/am_ios_leaf_s.aln`.
 (def- find-root-up ((dir (? str))) -> str (!fs-ro)
@@ -77,7 +81,7 @@
         "am_ios_s_validate_misc" "am_ios_s_ammq_op" "am_ios_s_utf8_ok" "am_ios_s_valid_uri"
         "am_ios_s_dl_op" "am_ios_s_amev_write" "am_ios_s_event_op"))
 
-;; Return the 53 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
+;; Return the 55 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
 (def- expected-uikit-names () -> (list str)
   (list "am_uikit_s_q4"
         "am_uikit_s_weight_idx" "am_uikit_s_rgba_dark" "am_uikit_s_img_magic_ok" "am_uikit_s_utf8_clamp"
@@ -87,13 +91,13 @@
         "am_uikit_s_a11y_traits" "am_uikit_s_deep_link" "am_uikit_s_pres_layout" "am_uikit_s_chrome_frame_v2"
         "am_uikit_s_hero_geom" "am_uikit_s_img_cost" "am_uikit_s_q4_vec"
         "am_uikit_s_scroll_sample" "am_uikit_s_rgba_unit" "am_uikit_s_chrome_style" "am_uikit_s_anim_out"
-        "am_uikit_s_kind_bits" "am_uikit_s_img_gate" "am_uikit_s_prop_state" "am_uikit_s_anim_slot"
+        "am_uikit_s_kind_bits_v2" "am_uikit_s_img_gate" "am_uikit_s_prop_state" "am_uikit_s_anim_slot"
         "am_uikit_s_press_plan" "am_uikit_s_gesture_bind" "am_uikit_s_gesture_fire_v2" "am_uikit_s_list_state"
         "am_uikit_s_z_place" "am_uikit_s_text_state" "am_uikit_s_photo_next"
         "am_uikit_s_sf_symbol" "am_uikit_s_nav_anim" "am_uikit_s_frame_geom" "am_uikit_s_xform"
         "am_uikit_s_list_window" "am_uikit_s_view_slot" "am_uikit_s_pres_plan" "am_uikit_s_img_src"
         "am_uikit_s_prop_route" "am_uikit_s_node_index" "am_uikit_s_tint_step" "am_uikit_s_delta_cap"
-        "am_uikit_s_map_cap" "am_uikit_s_deep_route"))
+        "am_uikit_s_map_cap" "am_uikit_s_deep_route" "am_uikit_s_sort_samples" "am_uikit_s_visible_step"))
 
 ;; Map `nm` to its index in `names`, or -1 if unexpected.
 (def- leaf-bit ((nm str) (names (list str)) (idx i64)) -> i64
@@ -1512,13 +1516,14 @@
     "  if (r == 0) r = t_w13e(BYTE_ITERS);\n"
     "  if (r == 0) r = t_w13j(BYTE_ITERS);\n"
     "  if (r == 0) r = t_w13n(BYTE_ITERS);\n"
+    "  if (r == 0) r = t_w13t(BYTE_ITERS);\n"
     "  if (r != 0) return r;\n"
     "#ifdef HAVE_FMA_REF\n"
     "  out_s(\"[INFO] uikit_leaf_s rgba_dark: FMA-contracted luma differs on \");\n"
     "  out_i(g_fma_diff);\n"
     "  out_s(\" knife-edge colors (|luma - 0.28| <= 1 ulp)\\n\");\n"
     "#endif\n"
-    "  out_s(\"[PASS] uikit_leaf_s parity (53 leaves vs exact replaced ObjC/C math)\\n\");\n"
+    "  out_s(\"[PASS] uikit_leaf_s parity (55 leaves vs exact replaced ObjC/C math)\\n\");\n"
     "  return 0;\n"
     "}\n"))
 
@@ -1606,7 +1611,7 @@
   (if (null protos) miss
     (missing-norm-protos (cdr protos) hdr-norm (if (s/contains hdr-norm (norm-c (car protos))) miss (fx+ miss 1)))))
 
-;; Compile ext/touch/ios/am_uikit_leaf_s.aln per (tgt extra fmt mach) spec with --allow-fp-simd and audit 53 hidden.
+;; Compile ext/touch/ios/am_uikit_leaf_s.aln per (tgt extra fmt mach) spec with --allow-fp-simd and audit 55 hidden.
 (def- uikit-target-loop ((alien str) (src str) (wd str) (xs (list (vec any)))) -> i64 (!io !fs-ro !exec)
   (if (null xs)
     0
@@ -1628,7 +1633,7 @@
         (t
          (progn
            (print (cat "[OK] test_ios_leaf_s uikit target " tgt " (" (str (len (read-file obj)))
-                       " B, --allow-fp-simd --verify-ir, 0 UND, 53 hidden, header parity)"))
+                       " B, --allow-fp-simd --verify-ir, 0 UND, 55 hidden, header parity)"))
            (uikit-target-loop alien src wd (cdr xs))))))))
 
 ;; Emitted am_uikit_s_* prototypes == am_ios_leaf_s.h (wrap-insensitive) and redeclare cleanly under C99/C11/C++20.
@@ -1650,13 +1655,13 @@
                 (list 0 "" "")
                 (sh/exec-cmd (append (list cxx "-std=c++20" "-x" "c++") (append base (list tu))) ""))))
     (cond
-      ((not (fx= (len protos) 53))
-       (progn (print-err (cat "[FAIL] uikit header: expected 53 am_uikit_s_* prototypes, got " (str (len protos)))) -1))
+      ((not (fx= (len protos) 55))
+       (progn (print-err (cat "[FAIL] uikit header: expected 55 am_uikit_s_* prototypes, got " (str (len protos)))) -1))
       ((not (fx= miss 0))
        (progn (print-err (cat "[FAIL] uikit header: " (str miss) " prototype(s) missing from am_ios_leaf_s.h")) -1))
       ((not (and (fx= (at r99 0) 0) (fx= (at r11 0) 0) (fx= (at rxx 0) 0)))
        (progn (print-err (cat "[FAIL] uikit header redeclaration:\n" (at r99 2) (at r11 2) (at rxx 2))) -1))
-      (t (progn (print (cat "[OK] test_ios_leaf_s uikit --emit-header == am_ios_leaf_s.h (53 prototypes, C99/C11"
+      (t (progn (print (cat "[OK] test_ios_leaf_s uikit --emit-header == am_ios_leaf_s.h (55 prototypes, C99/C11"
                             (if (null cxx) ")" "/C++20)")))
                 0)))))
 
@@ -1668,12 +1673,12 @@
        (ufx/uikit-drv-ref-14) (ufx/uikit-drv-ref-15) (ufx/uikit-drv-ref-16) (ufx/uikit-drv-ref-17)
        (ufx/uikit-drv-ref-18) (ufxb/uikit-drv-ref-19) (ufxb/uikit-drv-ref-20) (ufxb/uikit-drv-ref-21)
        (ufxb/uikit-drv-ref-22) (ufxb/uikit-drv-ref-23) (ufxb/uikit-drv-ref-24)
-       (ufxb/uikit-drv-ref-25) (ufxb/uikit-drv-ref-26)
+       (ufxb/uikit-drv-ref-25) (ufxb/uikit-drv-ref-26) (ufxc/uikit-drv-ref-27) (ufxc/uikit-drv-ref-28)
        (uikit-drv-chk-1) (uikit-drv-chk-2) (uikit-drv-chk-3) (uikit-drv-chk-4) (ufx/uikit-drv-chk-5)
        (ufx/uikit-drv-chk-6) (ufx/uikit-drv-chk-7) (ufx/uikit-drv-chk-8) (ufx/uikit-drv-chk-9) (ufx/uikit-drv-chk-10)
        (ufx/uikit-drv-chk-11) (ufx/uikit-drv-chk-12) (ufx/uikit-drv-chk-13) (ufx/uikit-drv-chk-14)
        (ufx/uikit-drv-chk-15) (ufxb/uikit-drv-chk-16) (ufxb/uikit-drv-chk-17) (ufxb/uikit-drv-chk-18)
-       (ufxb/uikit-drv-chk-19) (ufxb/uikit-drv-chk-20)))
+       (ufxb/uikit-drv-chk-19) (ufxb/uikit-drv-chk-20) (ufxc/uikit-drv-chk-21)))
 
 ;; Build `cmd`, run `run`, require the driver [PASS] line; 0 ok, -1 fail. Prints driver [INFO] lines.
 (def- uikit-build-run ((label str) (cmd (list str)) (run (list str))) -> i64 (!io !exec)
@@ -1764,11 +1769,14 @@
       ((fx< (uikit-mutant-baseline cc wd drv-o) 0) -1)
       ((not (fx= (uikit-mutant-loop alien cc wd src drv-o
                                   (append (ufxb/uikit-mutant-specs)
-                                          (append (ufxb/uikit-w13j-mutants) (ufxb/uikit-w13n-mutants))) 0 0) 0)) -1)
+                                          (append (ufxb/uikit-w13j-mutants)
+                                                    (append (ufxb/uikit-w13n-mutants)
+                                                            (ufxc/uikit-w13t-mutants)))) 0 0) 0)) -1)
       ((fx= (uikit-host-mutant-loop cc wd inc (read-file (sh/path-join wd "uikit_drv_lite.c"))
                                     (append (ufxb/uikit-host-mutant-specs)
                                             (append (ufxb/uikit-w13j-host-mutants)
-                                                    (ufxb/uikit-w13n-host-mutants))) 0 0)
+                                                    (append (ufxb/uikit-w13n-host-mutants)
+                                                            (ufxc/uikit-w13t-host-mutants)))) 0 0)
             0)
        st)
       (t -1))))
@@ -1991,8 +1999,8 @@
   (let* ((fb (c-fn-body h "static UIImage *sfTemplate("))
          (icon (c-span m "    switch (r & 7) {\n    case 1: {" "\n    }"))
          (burst (c-span h "if (CHROME_ID(n) == AMC_HEART_BURST && n.kind == AM_VIEW_IMAGE)" ";")))
-    (and (s/contains fb "  static NSCache<NSString *, UIImage *> *sfCache = nil;\n  if (!sfCache) {\n")
-         (s/contains fb "\n    sfCache = [[NSCache alloc] init];\n    sfCache.countLimit = 64;\n  }\n")
+    (and (s/contains fb "  static NSCache<NSString *, UIImage *> *sfCache = nil;\n")
+         (s/contains fb "  if (!sfCache) sfCache = newCache(64, nil);\n")
          (s/contains fb "[sfCache objectForKey:key]") (s/contains fb "[sfCache setObject:tmpl forKey:key]")
          (not (s/contains fb "photoAssetCache")) (not (s/contains (s/replace-all h fb "") "sfCache"))
          (not (s/contains m "sfCache"))
@@ -2007,7 +2015,7 @@
          (s/contains m "(uri && am_ios_valid_image_uri(b, bl) ? 4 : 0)")
          (s/contains m "int64_t r = am_uikit_s_img_src(b, bl, f, PS_VAL(n, AM_PROP_IMAGE_FIT));")
          (s/contains m "NSString *key = off ? [x substringFromIndex:off] : x;") (not (s/contains m "S(s + off"))
-         (s/contains m "  if (iv.image != ph || iv.layer.contents == nil)"))))
+         (s/contains m "applyCachedPhoto(iv, k, YES, YES)"))))
 
 ;; ui_i32 feeds am_uikit_s_prop_route exactly the fl bits, callback suppression and switch gate the t_w13a model uses
 ;; (and no applyTextFieldFormProp or role NSData gate survives), focusIfDesired picks its branch as new_focus does, and
@@ -2048,7 +2056,7 @@
          (w13e-pins-ok ios (ufxb/uikit-drv-ref-25) (ufxb/uikit-w13j-pins))
          (w13e-pins-ok ios (ufxb/uikit-drv-ref-26) (ufxb/uikit-w13n-pins))
          (s/contains m (cat "am_ios_host_send_gesture(_alienHost, (uint8_t)ev, nid, hd, "
-                            "am_ios_host_view_epoch(_alienHost), q, 0);"))
+                            "viewEpoch(self), q, 0);"))
          (s/contains h (cat "  if (cf >= 3) {\n    n.blurView.layer.cornerRadius = io[4];\n"
                             "    n.blurView.clipsToBounds = YES;\n  }\n"))
          (s/contains h "    int64_t cls = restore || (nf & 2) ? 0 : [sub isKindOfClass:UIButton.class] ? 1\n")
@@ -2059,8 +2067,8 @@
          (s/contains h "    if (!(st & 8))\n      walkDescendantColors(vc, sub, c, restore);\n")
          (s/contains h "(cn.isIcon ? 4 : 0) |\n                           (cn.kind == AM_VIEW_BUTTON ? 8 : 0);\n")
          (s/contains h "  else if (oldBits & AMC_TINTED)\n    restoreTintedChromeSubtree(vc, n);\n")
-         (s/contains p (cat "  stopNativeScroll(s);\n  if (size && !CGSizeEqualToSize(s.contentSize, *size))\n"
-                            "    s.contentSize = *size;\n"))
+         (s/contains p (cat "    stopNativeScroll(s);\n    if (size && !CGSizeEqualToSize(s.contentSize, *size))\n"
+                            "      s.contentSize = *size;\n"))
          (s/contains p "  snapScroll(vc, n, s, y, NULL);\n") (s/contains m "  } else if (gb > 0) {")
          (s/contains m "    } else if (!hd && n.refreshControl) {\n")
          (not (s/contains (cat m h p) "tintIOSDescendants")) (not (s/contains (cat m h p) "restoreIOSDescendantColors"))
@@ -2078,7 +2086,7 @@
          (cache-ok (sf-cache-isolated h m))
          (pins-ok (and (s/contains m "UIImageSymbolWeightMedium == 5")
                        (s/contains m "UIImageSymbolWeightSemibold == 6") (img-bytes-pinned m) (prop-route-pinned m h)
-                       (w13e-pinned ios m h))))
+                       (w13e-pinned ios m h) (ufxc/uikit-w13t-pinned root))))
     (if (and (fx= (len lk) 27) cache-ok pins-ok)
       (progn (print (cat "[OK] test_ios_leaf_s SF header scan: 27 am_uikit_leaf_s.aln AM_SF_TAB rows, sfTemplate fresh"
                          " 64-entry NSCache disjoint from photoAssetCache() (icon: + chrome:heart_burst),"
@@ -2155,7 +2163,7 @@
             ((fx= (fx+ s1 (fx+ s1b (fx+ s2 (fx+ s3 s4)))) 0)
              (progn (print (cat "[PASS] test_ios_leaf_s (5 ELF64+Mach-O64 targets, 0 UND, 23 hidden, 0 x18/x28,"
                                 " 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM + mock parity + AArch64 C11;"
-                                " am_uikit_leaf_s 7 targets, 53 hidden, AMC + SF header scans,"
+                                " am_uikit_leaf_s 7 targets, 55 hidden, AMC + SF header scans,"
                                 " header + hosted + qemu parity)"))
                     (print "TOUCH_IOS_LEAF_S_OK") 0))
             (t (progn (print "[PASS-WITH-SKIPS] test_ios_leaf_s (12 target builds verified; see [SKIP] lines above)")

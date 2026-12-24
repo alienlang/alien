@@ -18,14 +18,11 @@ static void ids_op(AmMockUIKit *m, uint32_t id, uint32_t slot, int64_t op) {
 static int64_t ch_op(AmMockView *v, uint32_t id, uint32_t pos, int64_t op) {
   return am_ios_s_children_op(v->children, v->child_count, id, pos | (op << 32));
 }
-static AmMockView *find(AmMockUIKit *m, uint32_t id) {
+static AmMockView *find(const AmMockUIKit *m, uint32_t id) {
   uint32_t slot = find_slot(m, id);
-  return slot ? &m->views[slot - 1U] : NULL;
+  return slot ? (AmMockView *)&m->views[slot - 1U] : NULL;
 }
-const AmMockView *am_mock_uikit_find(const AmMockUIKit *m, uint32_t id) {
-  uint32_t slot = m ? find_slot(m, id) : 0U;
-  return slot ? &m->views[slot - 1U] : NULL;
-}
+const AmMockView *am_mock_uikit_find(const AmMockUIKit *m, uint32_t id) { return m ? find(m, id) : NULL; }
 static int bump(AmMockUIKit *m) {
   m->mutation_calls++;
   return m->fail_on_mutation_n && m->mutation_calls == m->fail_on_mutation_n ? AM_IOS_ERR_HOST_APPLY : AM_OK;
