@@ -187,15 +187,19 @@
         ((fx< cr-err n) (values "toml: bare carriage return is not allowed" nil))
         (t (values "" (fx< (bytes-find-byte-in s 0 n 127) 0))))))
 
-  ;; 64-byte (8x u64) SWAR ASCII+LF validator checking printable ASCII [32..126] U {9, 10} (halves loop/spill overhead).
+  ;; 64-byte (8x u64) left-linear SWAR ASCII+LF validator checking printable ASCII [32..126] U {9, 10} (0 stack spills).
   (def- scan-clean-lf-swar ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx<= (fx+ i 64) n)
-       (let* ((a0 (u64-or (toml-bad-raw (bytes-u64-at s i)) (toml-bad-raw (bytes-u64-at s (fx+ i 8)))))
-              (a1 (u64-or (toml-bad-raw (bytes-u64-at s (fx+ i 16))) (toml-bad-raw (bytes-u64-at s (fx+ i 24)))))
-              (a2 (u64-or (toml-bad-raw (bytes-u64-at s (fx+ i 32))) (toml-bad-raw (bytes-u64-at s (fx+ i 40)))))
-              (a3 (u64-or (toml-bad-raw (bytes-u64-at s (fx+ i 48))) (toml-bad-raw (bytes-u64-at s (fx+ i 56))))))
-         (if (u64= (u64-and (u64-or (u64-or a0 a1) (u64-or a2 a3)) 9259542123273814144) 0)
+       (let* ((a0 (toml-bad-raw (bytes-u64-at s i)))
+              (a1 (u64-or a0 (toml-bad-raw (bytes-u64-at s (fx+ i 8)))))
+              (a2 (u64-or a1 (toml-bad-raw (bytes-u64-at s (fx+ i 16)))))
+              (a3 (u64-or a2 (toml-bad-raw (bytes-u64-at s (fx+ i 24)))))
+              (a4 (u64-or a3 (toml-bad-raw (bytes-u64-at s (fx+ i 32)))))
+              (a5 (u64-or a4 (toml-bad-raw (bytes-u64-at s (fx+ i 40)))))
+              (a6 (u64-or a5 (toml-bad-raw (bytes-u64-at s (fx+ i 48)))))
+              (a7 (u64-or a6 (toml-bad-raw (bytes-u64-at s (fx+ i 56))))))
+         (if (u64= (u64-and a7 9259542123273814144) 0)
            (scan-clean-lf-swar s (fx+ i 64) n)
            (scan-clean-lf-tail s i (fx+ i 64) n))))
       ((fx>= i n) t)
@@ -642,17 +646,17 @@
   (def- scan-basic-short ((s str) (i i64) (n i64)) -> i64
     (if (fx<= (fx+ i 8) n)
       (let ((m0 (basic-spec-u64 (bytes-u64-at s i))))
-        (if (not (u64= m0 (u64 0)))
+        (if (not (u64= m0 0))
           (fx+ i (swar8-hit m0))
           (let ((i1 (fx+ i 8)))
             (if (fx<= (fx+ i1 8) n)
               (let ((m1 (basic-spec-u64 (bytes-u64-at s i1))))
-                (if (not (u64= m1 (u64 0)))
+                (if (not (u64= m1 0))
                   (fx+ i1 (swar8-hit m1))
                   (let ((i2 (fx+ i 16)))
                     (if (fx<= (fx+ i2 8) n)
                       (let ((m2 (basic-spec-u64 (bytes-u64-at s i2))))
-                        (if (not (u64= m2 (u64 0)))
+                        (if (not (u64= m2 0))
                           (fx+ i2 (swar8-hit m2))
                           (let ((i3 (fx+ i 24)))
                             (if (and (fx< i3 n) (fx= (byte s i3) 34)) i3 (bytes-find-json-special s i3 n)))))
@@ -666,12 +670,12 @@
        ((fx<= (fx+ i 16) n)
         (let ((m0 ,m0-expr) (m1 ,m1-expr))
           (cond
-            ((u64= (u64-or m0 m1) (u64 0)) ,step16)
-            ((not (u64= m0 (u64 0))) (fx+ i (swar8-hit m0)))
+            ((u64= (u64-or m0 m1) 0) ,step16)
+            ((not (u64= m0 0)) (fx+ i (swar8-hit m0)))
             (t (fx+ (fx+ i 8) (swar8-hit m1))))))
        ((fx<= (fx+ i 8) n)
         (let ((m0 ,m0-expr))
-          (if (u64= m0 (u64 0)) ,step8 (fx+ i (swar8-hit m0)))))
+          (if (u64= m0 0) ,step8 (fx+ i (swar8-hit m0)))))
        ((fx< i n) (let ((b (byte s i))) (if ,tail-hit i ,step1)))
        (t ,miss-val)))
 
@@ -724,8 +728,8 @@
                (scan-basic-stop s (fx+ j 1) n no-del?)
                j))))))
 
-  ;; Continues decoding an escaped basic string into one !strbuf in bulk slices (inline ASCII escapes, rt_fbip_strbuf_to_str).
-  (def- scan-basic-sb ((s str) (i i64) (n i64) (no-del? bool) (sb !strbuf)) -> (values bool str i64)
+  ;; Continues decoding an escaped basic string into one !strbuf in bulk slices (sb at param 0 -> __pwf!).
+  (def- scan-basic-sb ((sb !strbuf) (s str) (i i64) (n i64) (no-del? bool)) -> (values bool str i64)
     (let ((j (scan-basic-stop s i n no-del?)))
       (if (fx>= j n)
         (values nil "toml: unterminated basic string" 0)
@@ -740,14 +744,22 @@
                  (values nil "toml: unterminated escape sequence" 0)
                  (let ((ac (ascii-esc (byte s k))))
                    (if (fx>= ac 0)
-                     (scan-basic-sb s (fx+ k 1) n no-del? (strbuf-push-byte! sb1 ac))
+                     (scan-basic-sb (strbuf-push-byte! sb1 ac) s (fx+ k 1) n no-del?)
                      (bind (cp err nxt) (decode-escape-cp s k n)
-                       (if (fx< cp 0) (values nil err 0) (scan-basic-sb s nxt n no-del? (strbuf-push-str! sb1 (encode-utf8-str cp))))))))))
+                       (if (fx< cp 0) (values nil err 0) (scan-basic-sb (strbuf-push-str! sb1 (encode-utf8-str cp)) s nxt n no-del?))))))))
             (t (values nil "toml: unescaped control character in basic string" 0)))))))
 
-  ;; Entry for clean-lf? escaped basic string when caller already found first '\' at j after start (zero re-scan!).
+  ;; Entry for clean-lf? escaped basic string when caller already found first '\' at j after start (decodes j inline, zero rescan!).
   (def- parse-basic-escaped ((s str) (start i64) (j i64) (n i64)) -> (values bool str i64)
-    (scan-basic-sb s j n t (strbuf-push-slice! (strbuf-new (fx+ (fx- j start) 64)) s start j)))
+    (let (((sb0 !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- j start) 64)) s start j))
+          (k (fx+ j 1)))
+      (if (fx>= k n)
+        (values nil "toml: unterminated escape sequence" 0)
+        (let ((ac (ascii-esc (byte s k))))
+          (if (fx>= ac 0)
+            (scan-basic-sb (strbuf-push-byte! sb0 ac) s (fx+ k 1) n t)
+            (bind (cp err nxt) (decode-escape-cp s k n)
+              (if (fx< cp 0) (values nil err 0) (scan-basic-sb (strbuf-push-str! sb0 (encode-utf8-str cp)) s nxt n t))))))))
 
   ;; Parses a single-line basic string starting at its opening '"'; zero-strbuf fast path when unescaped.
   (def- parse-basic-str ((s str) (i i64) (n i64) (no-del? bool)) -> (values bool str i64)
@@ -758,7 +770,7 @@
         (let ((b (byte s j)))
           (cond
             ((fx= b 34) (values t (sub s start j) (fx+ j 1)))
-            ((fx= b 92) (scan-basic-sb s j n no-del? (strbuf-push-slice! (strbuf-new (fx+ (fx- j start) 96)) s start j)))
+            ((fx= b 92) (scan-basic-sb (strbuf-push-slice! (strbuf-new (fx+ (fx- j start) 96)) s start j) s j n no-del?))
             (t (values nil "toml: unescaped control character in basic string" 0)))))))
 
   ;; Counts consecutive occurrences of byte ch starting at i.
@@ -800,8 +812,8 @@
               (t (values -1 "toml: invalid line-ending backslash in multiline basic string" 0))))
           (decode-escape-cp s i n)))))
 
-  ;; Scans multiline basic string body into one !strbuf in bulk slices (inline ASCII escapes, rt_fbip_strbuf_to_str).
-  (def- scan-ml-basic-sb ((s str) (i i64) (n i64) (mode i64) (sb !strbuf)) -> (values bool str i64)
+  ;; Scans multiline basic string body into one !strbuf in bulk slices (sb at param 0 -> __pwf!).
+  (def- scan-ml-basic-sb ((sb !strbuf) (s str) (i i64) (n i64) (mode i64)) -> (values bool str i64)
     (let ((j (scan-ml-basic-stop s i n mode)))
       (if (fx>= j n)
         (values nil "toml: unterminated multiline basic string" 0)
@@ -811,7 +823,7 @@
              (let ((q (count-run s j n 34 0)))
                (cond
                  ((fx< q 3)
-                  (scan-ml-basic-sb s (fx+ j q) n mode (strbuf-push-slice! sb s i (fx+ j q))))
+                  (scan-ml-basic-sb (strbuf-push-slice! sb s i (fx+ j q)) s (fx+ j q) n mode))
                  ((fx> q 5)
                   (values nil "toml: too many consecutive quotes in multiline basic string" 0))
                  (t
@@ -825,20 +837,20 @@
                  (values nil "toml: unterminated escape in multiline basic string" 0)
                  (let ((ac (ascii-esc (byte s k))))
                    (if (fx>= ac 0)
-                     (scan-ml-basic-sb s (fx+ k 1) n mode (strbuf-push-byte! sb1 ac))
+                     (scan-ml-basic-sb (strbuf-push-byte! sb1 ac) s (fx+ k 1) n mode)
                      (bind (cp err nxt) (decode-ml-bs s k n)
                        (cond
                          ((fx= cp -1) (values nil err 0))
-                         ((fx= cp -2) (scan-ml-basic-sb s nxt n mode sb1))
-                         (t (scan-ml-basic-sb s nxt n mode (strbuf-push-str! sb1 (encode-utf8-str cp)))))))))))
+                         ((fx= cp -2) (scan-ml-basic-sb sb1 s nxt n mode))
+                         (t (scan-ml-basic-sb (strbuf-push-str! sb1 (encode-utf8-str cp)) s nxt n mode)))))))))
             ((fx= b 13)
              (if (and (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 10))
                (let (((sb1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb)))
-                 (scan-ml-basic-sb s (fx+ j 2) n mode (strbuf-push-byte! sb1 10)))
+                 (scan-ml-basic-sb (strbuf-push-byte! sb1 10) s (fx+ j 2) n mode))
                (values nil "toml: bare carriage return in multiline basic string" 0)))
             (t (values nil "toml: invalid control character in multiline basic string" 0)))))))
 
-  ;; Fast-path scan for multiline basic strings with no escapes or CRLF (avoids strbuf allocation).
+  ;; Fast-path scan for multiline basic strings with no escapes or CRLF (avoids strbuf allocation; decodes first '\' inline).
   (def- scan-ml-basic-fast ((s str) (start i64) (i i64) (n i64) (mode i64)) -> (values bool str i64)
     (let ((j (scan-ml-basic-stop s i n mode)))
       (if (fx>= j n)
@@ -851,8 +863,21 @@
                  ((fx< q 3) (scan-ml-basic-fast s start (fx+ j q) n mode))
                  ((fx> q 5) (values nil "toml: too many consecutive quotes in multiline basic string" 0))
                  (t (values t (sub s start (fx+ j (fx- q 3))) (fx+ j q))))))
-            ((or (fx= b 92) (fx= b 13))
-             (scan-ml-basic-sb s j n mode (strbuf-push-slice! (strbuf-new (fx+ (fx- j start) 176)) s start j)))
+            ((fx= b 92)
+             (let (((sb0 !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- j start) 176)) s start j))
+                   (k (fx+ j 1)))
+               (if (fx>= k n)
+                 (values nil "toml: unterminated escape in multiline basic string" 0)
+                 (let ((ac (ascii-esc (byte s k))))
+                   (if (fx>= ac 0)
+                     (scan-ml-basic-sb (strbuf-push-byte! sb0 ac) s (fx+ k 1) n mode)
+                     (bind (cp err nxt) (decode-ml-bs s k n)
+                       (cond
+                         ((fx= cp -1) (values nil err 0))
+                         ((fx= cp -2) (scan-ml-basic-sb sb0 s nxt n mode))
+                         (t (scan-ml-basic-sb (strbuf-push-str! sb0 (encode-utf8-str cp)) s nxt n mode)))))))))
+            ((fx= b 13)
+             (scan-ml-basic-sb (strbuf-push-slice! (strbuf-new (fx+ (fx- j start) 176)) s start j) s j n mode))
             (t (values nil "toml: invalid control character in multiline basic string" 0)))))))
 
   ;; Skips one optional immediately following newline (LF or CRLF) after opening """ or '''.
@@ -1325,7 +1350,7 @@
     (let ((start (if (and (fx< (fx+ i 3) n) (fx= (byte s (fx+ i 3)) 10)) (fx+ i 4) (fx+ i 3))))
       (scan-ml-lit-clean-loop s start start n)))
 
-  ;; Compact closed-world slice equality for s[lo..hi) against cached string of equal length slen (1..24 B inline, zero rt calls).
+  ;; Compact closed-world slice equality for s[lo..hi) against cached string of equal length slen (1..32 B inline, zero rt calls).
   (def- slice-eq-fast? ((s str) (lo i64) (hi i64) (cached str) (slen i64)) -> bool
     (cond
       ((and (fx>= slen 8) (fx<= slen 16))
@@ -1334,6 +1359,11 @@
       ((and (fx>= slen 17) (fx<= slen 24))
        (and (u64= (bytes-u64-at s lo) (bytes-u64-at cached 0))
             (u64= (bytes-u64-at s (fx+ lo 8)) (bytes-u64-at cached 8))
+            (u64= (bytes-u64-at s (fx- hi 8)) (bytes-u64-at cached (fx- slen 8)))))
+      ((and (fx>= slen 25) (fx<= slen 32))
+       (and (u64= (bytes-u64-at s lo) (bytes-u64-at cached 0))
+            (u64= (bytes-u64-at s (fx+ lo 8)) (bytes-u64-at cached 8))
+            (u64= (bytes-u64-at s (fx+ lo 16)) (bytes-u64-at cached 16))
             (u64= (bytes-u64-at s (fx- hi 8)) (bytes-u64-at cached (fx- slen 8)))))
       ((and (fx>= slen 4) (fx< slen 8))
        (and (fx= (bytes-u32-at s lo) (bytes-u32-at cached 0))

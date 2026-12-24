@@ -22,13 +22,11 @@
           ((fx<= width 8) 3) ((fx<= width 16) 4) (t 5)))
 
   ;; Branchless 64-row center-checkpoint rank given precomputed 32-bit SIMD match mask m32 at end's 32-row block.
+  ;; Uses fx+ for unboxed cp index and m32 & (mask ^ neg) (exact popcnt identity for 32-bit m32 with neg in {0, -1}).
   (def- occ-from-m32 ((cp i32-vec) (wsh i64) (slot i64) (end i64) (m32 i64)) -> i64
-    (let* ((cpv (i32-vec-ref cp (fxor (fxshl (fxshr (fx+ end 32) 6) wsh) slot)))
+    (let* ((cpv (i32-vec-ref cp (fx+ (fxshl (fxshr (fx+ end 32) 6) wsh) slot)))
            (neg (fx- 0 (fxand (fxshr end 5) 1)))
-           (r32 (fxand end 31))
-           (a (fxand m32 (fx- (fxshl 1 r32) 1)))
-           (b (fxshr m32 r32))
-           (cnt (i64-popcnt (fxxor a (fxand (fxxor a b) neg)))))
+           (cnt (i64-popcnt (fxand m32 (fxxor (fx- (fxshl 1 (fxand end 31)) 1) neg)))))
       (fx+ cpv (fx- (fxxor cnt neg) neg))))
 
   ;; Compact 64-row center-checkpointed branchless SIMD16 exclusive occurrence rank (pow2 stride 1<<wsh, zero imul/branch!).
@@ -234,20 +232,23 @@
              (fill-bwt-2x (put bwt (fx+ i 1) (i32-vec-ref lanes (fx+ (u8-vec-ref x (fx- p 1)) 1)))
                x sa lanes (fx+ i 1) primary)))))))
 
-  ;; Single-loop 2-byte branchless L1 checkpoint builder over 255-padded slot-BWT (running has 256 slots; 255 sentinel harmless!).
-  (def- fill-cp64-blocks ((cp !i32-vec) (running !i32-vec) (bwt u8-vec) (rows2 i64) (i i64) (ww i64)) -> i32-vec
-    (if (fx>= i rows2)
+  ;; Single-loop 4-byte branchless L1 checkpoint builder over 255-padded slot-BWT (running has 256 slots; 255 sentinel harmless!).
+  (def- fill-cp64-blocks ((cp !i32-vec) (running !i32-vec) (bwt u8-vec) (rows4 i64) (i i64) (ww i64)) -> i32-vec
+    (if (fx>= i rows4)
       cp
-      (let* ((w (u8-vec-u16-at bwt i))
-             (s0 (fxand w 255)) (s1 (fxshr w 8))
+      (let* ((w (u8-vec-u32-at bwt i))
+             (s0 (fxand w 255)) (s1 (fxand (fxshr w 8) 255))
+             (s2 (fxand (fxshr w 16) 255)) (s3 (fxshr w 24))
              ((r1 !i32-vec) (put running s0 (fx+ (i32-vec-ref running s0) 1)))
              ((r2 !i32-vec) (put r1 s1 (fx+ (i32-vec-ref r1 s1) 1)))
-             (next (fx+ i 2))
+             ((r3 !i32-vec) (put r2 s2 (fx+ (i32-vec-ref r2 s2) 1)))
+             ((r4 !i32-vec) (put r3 s3 (fx+ (i32-vec-ref r3 s3) 1)))
+             (next (fx+ i 4))
              ((cp1 !i32-vec)
-              (if (or (fx= (fxand next 63) 0) (fx>= next rows2))
-                (copy-cp-row cp r2 (fxshl (fxshr (fx+ next 63) 6) (fxshr ww 6)) 0 (fxand ww 63))
+              (if (or (fx= (fxand next 63) 0) (fx>= next rows4))
+                (copy-cp-row cp r4 (fxshl (fxshr (fx+ next 63) 6) (fxshr ww 6)) 0 (fxand ww 63))
                 cp)))
-        (fill-cp64-blocks cp1 r2 bwt rows2 next ww))))
+        (fill-cp64-blocks cp1 r4 bwt rows4 next ww))))
 
   ;; Count bytes equal to b in [i, end): the loop shape the optimizer runs as a 16-lane SIMD compare + tail.
   (def- count-groups ((x str) (b i64) (i i64) (end i64) (n i64)) -> i64
@@ -261,11 +262,12 @@
       (if (and (fx= b 0) (fx>= p base) (fx< p end)) (fx- partial 1) partial)))
 
   ;; 6-GP-param zero-TLS single-row backward search with 1-load packed meta[b] = (slot<<26)|start (wlo = (wsh<<26)|lo).
+  ;; When mv == -1 (absent byte), arithmetic shift slot = -1 never equals u8 bwt[lo] >= 0, enabling bwt[lo] load MLP!
   (def- backward-one ((bwt u8-vec) (cp i32-vec) (meta i32-vec) (q u8-vec) (i i64) (wlo i64)) -> (values i64 i64)
     (let ((lo (fxand wlo 67108863)))
       (if (fx< i 0) (values lo (fx+ lo 1))
         (let* ((mv (i32-vec-ref meta (u8-vec-ref q i))) (slot (fxshr mv 26)))
-          (if (or (fx< mv 0) (not (fx= (u8-vec-ref bwt lo) slot)))
+          (if (not (fx= (u8-vec-ref bwt lo) slot))
             (values 0 0)
             (let ((nlo (fx+ (fxand mv 67108863) (occ-simd64 bwt cp (fxshr wlo 26) slot lo))))
               (backward-one bwt cp meta q (fx- i 1) (fxor (fxand wlo -67108864) nlo))))))))
@@ -282,7 +284,7 @@
                 (ni (fx- (fxand ilo -67108864) 67108864)))
            (if (fx< mv 0) (values 0 0)
              (let ((slot (fxshr mv 26)) (start (fxand mv 67108863)))
-               (if (fx= (fxshr lo 5) (fxshr hi 5))
+               (if (fx= (fxand (fxxor lo hi) -32) 0)
                  (let* ((base (fxand lo -32)) (rlo (fxand lo 31)) (rhi (fxand hi 31))
                         (m32 (fxor (u8-vec-eq16-mask bwt base slot)
                                    (fxshl (u8-vec-eq16-mask bwt (fx+ base 16) slot) 16)))
@@ -499,7 +501,7 @@
                (sstarts (build-sstarts lanes c 1 wsh (i32-vec-make 33 0))))
           (bind (bwt p)
             (fill-bwt-2x (put (u8-vec-make bwt-len 255) 0 s0) x sa lanes 0 0)
-            (let* ((cp (fill-cp64-blocks (i32-vec-make cp-cells 0) (i32-vec-make 256 0) bwt (fxand (fx+ rows 1) -2) 0 (fxor width (fxshl wsh 6))))
+            (let* ((cp (fill-cp64-blocks (i32-vec-make cp-cells 0) (i32-vec-make 256 0) bwt (fxand (fx+ rows 3) -4) 0 (fxor width (fxshl wsh 6))))
                    (seed2 (build-seed2 bwt cp lanes c sstarts width wsh 0 (i32-vec-make seed2-cells 0)))
                    (seed6 (if (and (fx>= n 32768) (fx>= width 4) (s/textidx-budget? lim n 8192))
                             (build-seed6 bwt cp sstarts wsh seed2 0 (i32-vec-make 32 0))
