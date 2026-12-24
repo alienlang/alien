@@ -55,7 +55,7 @@
   (def- theme-light () -> ThemePalette
     (make-themepalette 4294967295 4143381759 522394367 1466071295 164716543 3487344639 164716368 164716543))
 
-  ;; Compile-time macro generating the 128-byte RO 64-entry (ASCII 32..95) 16-bit 3x5 glyph mask table.
+  ;; Compile-time 128-byte RO 3x5 glyph mask table (ASCII 32..95, 16-bit). Generic helpers such as `lim-rv` here force slow sandbox expansion.
   (defmacro glyph3x5-ro-bytes ()
     (let* ((gval (lambda (ch)
                    (cond
@@ -74,7 +74,7 @@
                      ((fx= ch 43) 1488)  ((fx= ch 44) 18)    ((fx= ch 35) 11245) ((fx= ch 63) 25154)
                      ((fx= ch 95) 7)     ((fx= ch 32) 0)     (t 11114))))
            (loop (lambda (self i acc)
-                   (if (fx= i 96) (bytes-concat (lim/lim-rv acc))
+                   (if (fx= i 96) (bytes-concat (reverse acc))
                      (let ((v (gval i)))
                        (self self (fx+ i 1) (cons (bytes-byte (fxshr v 8)) (cons (bytes-byte (fxand v 255)) acc))))))))
       (loop loop 32 nil)))
