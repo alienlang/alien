@@ -1,6 +1,7 @@
 ;;; lib/ml/cdna4_plan.aln -- Pure CDNA4 (gfx950) / ROCm 7.0 kernel and HIP graph planner.
 ;;; OCP vs FNUZ FP8, the shipped LtKey identity plus its 256-entry LRU, uniform graph-capture stream priorities, BF16 MFMA, and bank-checked LDS skew (64 banks on gfx950, 32 on gfx942). Success is (ok payload); everything else fails closed as (err code detail).
 (module ml.cdna4_plan
+  (import ml.ocp_mxfp_cdna4_contracts :as omc)
   (export rocm-fp8-spec-for-arch rocm-fp8-scale-clamp lt-plan-key lt-cache-dedup-plan hip-graph-check-stream-priorities cdna4-bf16-mfma-tile cdna4-lds-skew-layout cdna4-lds-col-bank-conflicts)
   ;; Wrap a successful payload.
   (def- ok ((x any)) -> (list any) (list 'ok x))
@@ -179,7 +180,7 @@
       (dedup-loop descriptors max-ws-bytes 0 (map) nil 0 0 0 0 nil nil 0)))
   ;; Check a signed 32-bit C int, the type HIP uses for stream priorities.
   (def- i32? ((x any)) -> bool
-    (and (fixnump x) (fx>= x -2147483648) (fx<= x 2147483647)))
+    (and (fixnump x) (omc/omc-hip-i32-ok-p x)))
   ;; Scan stream pairs against the first priority, naming the first conflict it finds.
   ;; @opt-hot
   (def- stream-loop ((xs any) (lo i64) (hi i64) (first any) (seen any)) -> (list any)
@@ -194,7 +195,7 @@
            ((or (fx< (cdr p) lo) (fx> (cdr p) hi))
             (err 'priority-out-of-range (list (car p) (cdr p) lo hi)))
            ((has seen (car p)) (err 'duplicate-stream (car p)))
-           ((not (fx= (cdr p) (cdr first)))
+           ((not (omc/omc-hip-prio-ok-p (cdr p) lo hi (cdr first)))
             (err 'mixed-stream-priorities (list first p)))
            (t (stream-loop (cdr xs) lo hi first (put seen (car p) t))))))))
   ;; One uniform C-int priority per capture, against the device's inclusive bounds. Callers query those bounds, since HIP doesn't fix them across devices.
@@ -206,8 +207,6 @@
       ((not (and (pairp streams) (pairp (car streams)) (i32? (cdar streams))))
        (err 'invalid-stream (if (pairp streams) (car streams) streams)))
       (t (stream-loop streams min-prio max-prio (car streams) (map)))))
-  ;; Ceiling-divide positive fixnums without forming a + b - 1.
-  (def- ceil-div ((a i64) (b i64)) -> i64 (fx+ (fx/ a b) (if (fx= (fxmod a b) 0) 0 1)))
   ;; Multiply positive counts, or return -1 rather than wrapping a 61-bit fixnum.
   (def- mul ((a i64) (b i64)) -> i64
     (if (or (fx< a 0) (fx> a (fx/ 1152921504606846975 b))) -1 (fx* a b)))
@@ -227,9 +226,9 @@
                     ((eq a 'gfx950) (if big 16 32))
                     (big 8)
                     (t 16)))
-                (gm (ceil-div m tm))
-                (gn (ceil-div n tm))
-                (ki (ceil-div k tk))
+                (gm (omc/omc-mfma-tiles m tm))
+                (gn (omc/omc-mfma-tiles n tm))
+                (ki (omc/omc-mfma-k-iters k tk))
                 (count (mul (mul gm gn) ki)))
            (if (fx< count 0) (err 'dim-overflow (list m n k))
              (ok (map ':arch a ':mfma-m tm ':mfma-n tm ':mfma-k tk
@@ -242,7 +241,7 @@
                       ':padded-k (fx* ki tk)))))))))
   ;; LDS geometry per arch as (banks phase-rows cap-bytes): CDNA4 doubles CDNA3's 32 four-byte banks to 64 and raises per-CU LDS from 64 KiB to 160 KiB.
   (def- lds-params ((a sym)) -> (list any)
-    (if (eq a 'gfx950) '(64 16 163840) '(32 8 65536)))
+    (let ((g (if (eq a 'gfx950) 950 942))) (list (omc/omc-lds-banks g) (omc/omc-lds-phase-rows g) (omc/omc-lds-cap-bytes g))))
   ;; Count banks already taken in a phase, fragment by fragment. Two 32-bit masks hold 64 banks, since one mask would overflow a 61-bit fixnum.
   ;; @opt-hot
   (def- bank-loop ((lane i64) (lanes i64) (stride-w i64) (col-w i64) (banks i64)
@@ -252,7 +251,7 @@
       ((fx>= j 4) (bank-loop (fx+ lane 1) lanes stride-w col-w banks phase 0 lo hi acc))
       (t (let* ((fresh (and (fx= j 0) (fx= (fxmod lane phase) 0)))
                 (l (if fresh 0 lo)) (h (if fresh 0 hi))
-                (b (fxmod (fx+ (fx+ (fx* lane stride-w) col-w) j) banks))
+                (b (omc/omc-lds-bank-index lane stride-w col-w j banks))
                 (bit (fxshl 1 (fxmod b 32))) (low (fx< b 32))
                 (taken (not (fx= (fxand (if low l h) bit) 0))))
            (bank-loop lane lanes stride-w col-w banks phase (fx+ j 1)
@@ -280,10 +279,10 @@
         ((not (and (pos? rows) (fx<= rows 4096) (pos? tile-k) (fx<= tile-k 4096)
                    (fx= (fxmod tile-k 16) 0)))
          (err 'invalid-lds-tile (list rows tile-k)))
-        (t (let* ((g (lds-params a)) (stride (fx+ tile-k 8))
-                  (total (fx* rows (fx* stride 2))))
-             (if (fx> total (nth 2 g))
-               (err 'lds-capacity-exceeded (list a total (nth 2 g)))
+        (t (let* ((g (lds-params a)) (stride (omc/omc-lds-stride-elems tile-k))
+                  (total (omc/omc-lds-tile-bytes rows stride (nth 2 g))))
+             (if (fx< total 0)
+               (err 'lds-capacity-exceeded (list a (fx- 0 total) (nth 2 g)))
                (ok (map ':arch a ':rows rows ':tile-k tile-k ':skew-elems 8
                         ':stride-elems stride ':stride-bytes (fx* stride 2)
                         ':total-bytes total ':pad-bytes (fx* rows 16)

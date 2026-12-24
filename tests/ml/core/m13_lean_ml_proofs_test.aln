@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/core/m13_lean_ml_proofs_test.aln -- Verification driver for the Alien-ML Lean 4 proof modules
-;;; Audits every bench/verify/ml/*.lean module (including RecSysServingKernelProofs; an unlisted file fails
+;;; Audits every bench/verify/ml/*.lean module (including the extracted RecSys and OCP MXFP/CDNA4 pairs; an unlisted file fails
 ;;; the directory-completeness check below) and
 ;;; bench/verify/serve_scale/{TpShardArenaProofs,TpCollectiveProtocolProofs}.lean with the canonical Lean 4 proof gate
 ;;; bench/verify/run_verify.aln, the one `make verify-acr` uses: its static scan (`--scan-lean-file`:
@@ -9,7 +9,7 @@
 ;;; scan, then `lean -DwarningAsError=true` on a private snapshot with a synthetic `#print axioms` for every public
 ;;; theorem, standard axioms only), requiring the gate's audited count to equal this driver's own theorem count.
 ;;; Local checks: zero em dashes, >= 42 theorems per bench/verify/ml/ module, >= 20 per bench/verify/serve_scale/
-;;; module, and >= 707 in total, every theorem named and an escape-hatch pre-scan. Regression (Neon R32 MED-1/MED-2):
+;;; module, and >= 777 in total, every theorem named and an escape-hatch pre-scan. Regression (Neon R32 MED-1/MED-2):
 ;;; static scan, and with `lean` each must also compile silently (exit 0, no output), so the rejection is the gate's
 ;;; doing. Every gate and plain `lean` run executes in one `sh/run-parallel` batch (`--jobs N`, default 8).
 ;;; Without `lean` the Lean checks print `[SKIP] ...: lean not found`. The gate runs with this driver's lean (`--lean`,
@@ -29,29 +29,34 @@
         "bench/verify/ml/RecSysProofs.lean"
         "bench/verify/ml/RecSysServingKernelExtracted.lean"
         "bench/verify/ml/RecSysServingKernelProofs.lean"
+        "bench/verify/ml/OcpMxfpCdna4Extracted.lean"
+        "bench/verify/ml/OcpMxfpCdna4Proofs.lean"
         "bench/verify/ml/PureAlnGpuProofs.lean"
         "bench/verify/ml/PureAlnGpuSm90aProofs.lean"
         "bench/verify/serve_scale/TpShardArenaProofs.lean"
         "bench/verify/serve_scale/TpCollectiveProtocolProofs.lean"))
 
 ;; Minimum number of theorems across the proof modules.
-(def- min-total-theorems () -> i64 707)
+(def- min-total-theorems () -> i64 777)
 
 ;; Minimum number of theorems per module, so no module is a stub:
 ;; strict floor 42 for bench/verify/ml/ proof modules, 20 for bench/verify/serve_scale/ modules, and
-;; 9 generated AVal bridges for the one mechanically extracted support module (its hand-written
-;; proof module carries the 42 floor; the extraction gate, not this count, pins the generated file).
+;; the generated AVal bridges for each mechanically extracted support module (their hand-written
+;; proof modules carry the 42 floor; the extraction gates, not this count, pin the generated files).
 (def- min-file-theorems-for ((path str)) -> i64
   (cond
     ((equal path "bench/verify/ml/RecSysServingKernelExtracted.lean") 9)
+    ((equal path "bench/verify/ml/OcpMxfpCdna4Extracted.lean") 13)
     ((s/starts-with path "bench/verify/serve_scale/") 20)
     (t 42)))
 
-;; Only the extracted RecSys pair may import, and the proof gate still applies its exact
-;; per-module allowlist (Init, the preludes, AlienSimp, and the extracted module) to both.
+;; Only the extracted pairs may import, and the proof gate still applies its exact
+;; per-module allowlist (Init, the preludes, AlienSimp, and the extracted module) to each.
 (def- import-allowed-p ((path str)) -> bool
   (or (equal path "bench/verify/ml/RecSysServingKernelExtracted.lean")
-      (equal path "bench/verify/ml/RecSysServingKernelProofs.lean")))
+      (equal path "bench/verify/ml/RecSysServingKernelProofs.lean")
+      (equal path "bench/verify/ml/OcpMxfpCdna4Extracted.lean")
+      (equal path "bench/verify/ml/OcpMxfpCdna4Proofs.lean")))
 
 ;; Per-module `lean` time limit in seconds.
 (def- lean-timeout-secs () -> i64 900)
@@ -340,7 +345,7 @@
                               (if (import-allowed-p path) nil (list "import"))))
            (hits (forbidden-hits code bad-words ""))
            (dashes (count-em-dash src 0 0))
-           (t1 (check (cat path " has 0 escape hatches in code (imports only in the extracted pair)")
+           (t1 (check (cat path " has 0 escape hatches in code (imports only in the extracted pairs)")
                       (fx= (len hits) 0) hits tally))
            (t2 (check (cat path " has 0 em dashes") (fx= dashes 0) (str dashes) t1))
            (floor (min-file-theorems-for path))
