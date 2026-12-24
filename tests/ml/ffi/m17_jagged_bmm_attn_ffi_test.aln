@@ -7,6 +7,7 @@
 (import sh :as sh)
 (import ml.cabi_harness :as ch)
 (import ml.runtime_build :as rb)
+(import ml_ffi_test_helpers :only (keep-non-flags))
 
 ;; Thin static-inline ABI forwarder exposing ext/ml/rt_cuda_jagged_bmm_attn.h functions to Alien.
 (def- jba-abi-shim-src () -> str
@@ -94,7 +95,7 @@
                               cppf cf ldf ldlibs
                               (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_W2H_LEAVES"
                                     (cat "-I" ptx-dir) inc-ml)
-                              (filter (lambda (x) (not (fx= (byte x 0) 45))) (cdr w2r))
+                              (keep-non-flags (cdr w2r) nil)
                               (list "-lm")))))
         (if (not ok-build)
           nil

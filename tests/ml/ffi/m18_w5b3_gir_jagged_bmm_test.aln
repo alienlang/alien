@@ -512,29 +512,34 @@
           (print "[SKIP] ptxas optional arch sm_90 unsupported"))
         t))))
 
-;; Runs all Wave 5B-3 verification gates in an isolated temp directory.
-(def- run-all-gates ((td str)) -> bool (!io !fs !fs-ro !exec !try)
+;; Generate in a fresh directory so a missing write cannot reuse a previous image.
+(def- emit-header! ((td str) (dir str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((ar (if (sh/exec-p "build/alien-run") "./build/alien-run" "alien-run"))
-         (ptx-dir (sh/path-join td "out"))
+         (ptx-dir (sh/path-join td dir))
          (gen (sh/exec-env (list (cons "TMPDIR" td))
                            (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
                                  "--out-dir" ptx-dir "--only" "jagged-bmm-attn") "")))
     (check! (cat "emit_ml_ptx --only jagged-bmm-attn exit 0: " (at gen 2)) (fx= (at gen 0) 0))
-    (let* ((hdr (read-file (sh/path-join ptx-dir "rt_cuda_jagged_bmm_attn_ptx.h")))
-           (p80 (extract-c-ptx-array hdr "RT_CUDA_JAG_BMM_ATTN_SM80_PTX"))
-           (p89 (extract-c-ptx-array hdr "RT_CUDA_JAG_BMM_ATTN_SM89_PTX")))
-      (verify-cabi-extensions!)
-      (verify-spill-parser!)
-      (verify-zero-raw-ptx!
-        '("ext/ml/kernels/emit_jagged_bmm_attn.aln"
-          "ext/ml/kernels/emit_jagged_bmm_attn_util.aln"
-          "ext/ml/kernels/emit_jagged_bmm_attn_bmm.aln"
-          "ext/ml/kernels/emit_jagged_bmm_attn_fwd.aln"
-          "ext/ml/kernels/emit_jagged_bmm_attn_bwd.aln"))
-      (verify-module-parity! "sm_80" p80 "7.8" "sm_80" (expected-sm80-specs))
-      (verify-module-parity! "sm_89" p89 "8.4" "sm_89" (expected-sm89-specs))
-      (verify-live-ptxas! td p80 p89)
-      t)))
+    (read-file (sh/path-join ptx-dir "rt_cuda_jagged_bmm_attn_ptx.h"))))
+
+;; Require reproducible GIR output across processes without freezing register allocation.
+(def- run-all-gates ((td str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((hdr (emit-header! td "out"))
+         (p80 (extract-c-ptx-array hdr "RT_CUDA_JAG_BMM_ATTN_SM80_PTX"))
+         (p89 (extract-c-ptx-array hdr "RT_CUDA_JAG_BMM_ATTN_SM89_PTX")))
+    (check! "both jagged PTX images reproduce byte for byte" (equal hdr (emit-header! td "repeat")))
+    (verify-cabi-extensions!)
+    (verify-spill-parser!)
+    (verify-zero-raw-ptx!
+      '("ext/ml/kernels/emit_jagged_bmm_attn.aln"
+        "ext/ml/kernels/emit_jagged_bmm_attn_util.aln"
+        "ext/ml/kernels/emit_jagged_bmm_attn_bmm.aln"
+        "ext/ml/kernels/emit_jagged_bmm_attn_fwd.aln"
+        "ext/ml/kernels/emit_jagged_bmm_attn_bwd.aln"))
+    (verify-module-parity! "sm_80" p80 "7.8" "sm_80" (expected-sm80-specs))
+    (verify-module-parity! "sm_89" p89 "8.4" "sm_89" (expected-sm89-specs))
+    (verify-live-ptxas! td p80 p89)
+    t))
 
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
