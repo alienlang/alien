@@ -1322,6 +1322,9 @@
 ;; a0 - a1)))` with a saturating difference. Op 9 uses a0=property, a1=value and db=current input type.
 ;; Op 10 selects the chrome walk from a0=mode and a1=role ID. Op 11 maps Android memory pressure (a0) to
 ;; 256 keep, 257 halve view and bitmap pools + drop text, 258 clear all three and drawable IDs.
+;; Op 12: theme a0 (0 light, 1 dark) to its signed navigation surface ARGB. Zero is never a valid theme reply.
+;; Op 13: close a decoration batch at depth a0. End (0) pops one level, abort (1) discards deferred assets,
+;; publish (2) forces a drain. Return 255 to discard, 256 to flush both queues, 256 + remaining depth to defer.
 (def am_sdk_s_scalar_plan ((op i64) (a0 i64) (a1 i64) (db i64)) -> i64
   (if (= op 0)
     (let ((v f32 (f32* (f32* (i64->f32 a0) 0.0625) (bits->f32 db))))
@@ -1367,6 +1370,13 @@
   (if (= op 9) (return (call-leaf am_sdk_s_text_prop_plan a0 a1 db)))
   (if (= op 10) (return (call-leaf am_sdk_s_chrome_walk a0 a1)))
   (if (= op 11) (return (cond ((>= a0 40) 258) ((>= a0 15) 257) (t 256))))
+  (if (= op 12) (return (cond ((= a0 0) -791049) ((= a0 1) -14869728) (t 0))))
+  (if (= op 13)
+    (progn
+      (if (or (< a0 0) (> a0 2147483647)) (return 0))
+      (if (= a1 0) (return (if (> a0 1) (+ 255 a0) 256)))
+      (if (= a1 1) (return 255))
+      (if (= a1 2) (return 256))))
   (return 0))
 
 ;; stateOp 4: extra's high word 1 selects style dispatch with raw density bits below. Untagged signed int extras
