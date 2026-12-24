@@ -36,32 +36,27 @@ export class AlienWasm {
     const raw = Number(this.e.alien_last_error?.() || 0), base = raw >>> 0, buf = this.e.memory.buffer;
     if (!Number.isFinite(raw) || !raw || base >= buf.byteLength) return "";
     const u = new Uint8Array(buf, base, Math.min(4096, buf.byteLength - base));
-    let n = 0; while (n < u.length && u[n]) n++;
-    return TD.decode(u.subarray(0, n));
-  }
-  _invoke(fn, big, slot) {
-    try { return { ok: true, n: Number(fn(...big, slot.ptr, BigInt(slot.cap))) }; }
-    catch (err) { this.recover(String(err)); return { ok: false, error: String(err) }; }
+    const end = u.indexOf(0);
+    return TD.decode(end < 0 ? u : u.subarray(0, end));
   }
   call(fnName, args, slot, minCap, retryOnResize, maxResize = 67108864, checkZeroErr = true) {
     const fn = this.e[fnName];
     if (!fn) throw new Error(`missing export ${fnName}`);
     const big = args.map(toWasmArg);
-    this.ensure(slot, minCap);
-    if (!slot.ptr || slot.cap < minCap) return { n: -1, error: "out of memory" };
-    let r = this._invoke(fn, big, slot);
-    if (!r.ok) return { n: -1, error: r.error };
-    if (r.n <= -2) {
-      const need = -r.n - 1;
-      if (maxResize <= 0 || need > maxResize) return { n: -1, error: "output too large" };
+    // Stateful exports may reserve a larger slot but must not be replayed.
+    let n, need = minCap;
+    for (let pass = 0; pass < 2; pass++) {
       this.ensure(slot, need);
       if (!slot.ptr || slot.cap < need) return { n: -1, error: "out of memory" };
-      if (!retryOnResize) return { n: r.n, need };
-      r = this._invoke(fn, big, slot);
-      if (!r.ok) return { n: -1, error: r.error };
+      if (pass && !retryOnResize) return { n, need };
+      try { n = Number(fn(...big, slot.ptr, BigInt(slot.cap))); }
+      catch (err) { this.recover(String(err)); return { n: -1, error: String(err) }; }
+      if (pass || !(n <= -2)) break;
+      need = -n - 1;
+      if (maxResize <= 0 || need > maxResize) return { n: -1, error: "output too large" };
     }
-    if (checkZeroErr && r.n === 0) { const msg = this.lastError(); if (msg) { this.recover(msg); return { n: -1, error: msg }; } }
-    return { n: r.n };
+    if (checkZeroErr && n === 0) { const msg = this.lastError(); if (msg) { this.recover(msg); return { n: -1, error: msg }; } }
+    return { n };
   }
   recover(msg) {
     console.warn("[alien_browser.wasm]", msg);
@@ -83,10 +78,13 @@ export class AlienWasm {
     const raw = this.callRawBytes(fnName, args, this.json, minCap, maxResizeCap);
     return raw ? TD.decode(raw) : null;
   }
-  callJson(fnName, args, retry = true) {
+  callJson(fnName, args, retry = true, keepWire = false) {
     const r = this.call(fnName, args, this.json, 262144, retry), v = this._view(this.json, r.n);
     if (!v) return null;
-    try { return JSON.parse(TD.decode(v)); } catch { return null; }
+    try {
+      const wire = TD.decode(v), value = JSON.parse(wire);
+      return keepWire ? { value, wire } : value;
+    } catch { return null; }
   }
   withStrings(strs, fn) {
     const allocs = [];
@@ -95,7 +93,7 @@ export class AlienWasm {
       return fn(...allocs.map((a) => [new Ptr(a[0]), BigInt(a[1])]));
     } finally { for (let i = allocs.length - 1; i >= 0; i--) this.free(allocs[i]); }
   }
-  callStrJson(fn, strs, extra = [], retry = true) { return this.withStrings(strs, (...p) => this.callJson(fn, [...p.flat(), ...extra], retry)); }
+  callStrJson(fn, strs, extra = [], retry = true, keepWire = false) { return this.withStrings(strs, (...p) => this.callJson(fn, [...p.flat(), ...extra], retry, keepWire)); }
   callStrText(fn, strs, extra = [], min = 65536, max = 4194304) { return this.withStrings(strs, (...p) => this.callText(fn, [...p.flat(), ...extra], min, max)); }
   callStrRaw(fn, strs, extra = [], slot = this.json, min = 4096, max = 0) { return this.withStrings(strs, (...p) => this.callRawBytes(fn, [...p.flat(), ...extra], slot, min, max)); }
   callStrRc(fn, strs, extra = []) { return this.withStrings(strs, (...p) => Number(this.e[fn](...[...p.flat(), ...extra].map(toWasmArg)))); }

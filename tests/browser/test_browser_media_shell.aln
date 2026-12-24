@@ -481,6 +481,8 @@
       (lambda (tmp)
         (let* ((src-p (sh/path-join tmp "media_shell_test.aln"))
                (bin-p (sh/path-join tmp "media_shell_test"))
+               ;; The native harness relocates the media entry point. Keep its sibling module resolvable.
+               (_ (write-file (sh/path-join tmp "browser_demo_logic.aln") (read-file "examples/alien_browser/browser_demo_logic.aln")))
                (_ (write-file src-p full))
                (b (sh/exec-cmd (list "./build/alien" "-O2" "--lib-dir" "lib" "--file" src-p "--bin" bin-p) "")))
           (if (not (fx= (at b 0) 0))

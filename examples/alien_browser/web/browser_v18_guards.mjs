@@ -4,18 +4,16 @@
 const V18_BIDI_CTL_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 export const stripChromeBidi = (s) => (typeof s === "string" ? s.replace(V18_BIDI_CTL_RE, "") : "");
 
-export const canDispatchPageInput = (st) => {
-  const fid = st?.presentedFrameId;
-  return Boolean(st?.hasFrame && st.frameInteractive === true && Number.isSafeInteger(fid) && fid > 0 && fid <= 2147483647 &&
-    !st.blitInFlight && !st.resizeInFlight && !st.nav && !st.navPending && !st.modalOpen);
-};
+export const validFrameId = (fid) => Number.isSafeInteger(fid) && fid > 0 && fid <= 2147483647;
+export const canDispatchPageInput = (st) => Boolean(st?.hasFrame && st.frameInteractive === true && validFrameId(st.presentedFrameId) &&
+  !st.blitInFlight && !st.resizeInFlight && !st.nav && !st.navPending && !st.modalOpen);
 
 // Validate Wasm binary memory ceiling: \0asm v1, 0 imported memories, 1 bounded 32-bit memory (<= maxPages), optional no-EH.
 export function validateWasmMemoryCeiling(buf, maxPages = 1024, requireNoEh = true) {
   if (!buf || buf.byteLength < 8) return false;
   const b = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
   if (b[0] !== 0 || b[1] !== 97 || b[2] !== 115 || b[3] !== 109 || b[4] !== 1 || (b[5] | b[6] | b[7])) return false;
-  let p = 8, memCount = 0, memMax = -1, hasTag = false, seenImp = false, seenMem = false;
+  let p = 8, memMax = -1, seenImp = false;
   const u = (lim) => {
     for (let r = 0, m = 1, i = 0; i < 5; i++, m *= 128) {
       if (p >= lim) return -1;
@@ -29,8 +27,8 @@ export function validateWasmMemoryCeiling(buf, maxPages = 1024, requireNoEh = tr
   while (p < b.length) {
     const id = b[p++], sz = u(b.length), end = p + sz;
     if (sz < 0 || end > b.length) return false;
-    if (id === 13) hasTag = true;
-    else if (id === 2) {
+    if (id === 13 && requireNoEh) return false;
+    if (id === 2) {
       if (seenImp) return false;
       seenImp = true;
       const cnt = u(end);
@@ -42,24 +40,23 @@ export function validateWasmMemoryCeiling(buf, maxPages = 1024, requireNoEh = tr
         if (kind === 0) { if (u(end) < 0) return false; }
         else if (kind === 1) { if (p >= end) return false; p++; const fl = u(end); if ((fl !== 0 && fl !== 1) || u(end) < 0 || ((fl & 1) && u(end) < 0)) return false; }
         else if (kind === 3) { if (p + 2 > end) return false; p += 2; }
-        else if (kind === 4) { hasTag = true; if (p >= end) return false; p++; if (u(end) < 0) return false; }
+        else if (kind === 4 && !requireNoEh) { if (p >= end) return false; p++; if (u(end) < 0) return false; }
         else return false;
       }
       if (p !== end) return false;
     } else if (id === 5) {
-      if (seenMem || u(end) !== 1 || u(end) !== 1) return false;
-      seenMem = true; memCount++;
+      if (memMax !== -1 || u(end) !== 1 || u(end) !== 1) return false;
       const memMin = u(end); memMax = u(end);
-      if (memMin < 0 || memMax < 0 || memMin > memMax || p !== end) return false;
+      if (memMin < 0 || memMin > memMax || p !== end) return false;
     }
     p = end;
   }
-  return memCount === 1 && memMax > 0 && memMax <= maxPages && (!requireNoEh || !hasTag);
+  return memMax > 0 && memMax <= maxPages;
 }
 
 export function atomicHostCommitFrame(wasmInst, fid, blitFn) {
   const e = wasmInst?.e;
-  if (!Number.isSafeInteger(fid) || fid <= 0 || fid > 2147483647 || typeof blitFn !== "function" ||
+  if (!validFrameId(fid) || typeof blitFn !== "function" ||
       typeof e?.browser_web_prepare_commit_frame !== "function" ||
       typeof e.browser_web_finalize_commit_frame !== "function" ||
       typeof e.browser_web_abort_frame !== "function") return false;
