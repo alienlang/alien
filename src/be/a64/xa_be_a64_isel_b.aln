@@ -671,6 +671,39 @@
                       (xa-be-a64-store-gpr d0-xloc 16))))))))
     (if (null d1-xloc) s6 (->> s6 (xa-be-a64-emit-load-off 'x 16 29 tmp0 17) (xa-be-a64-store-gpr d1-xloc 16)))))
 
+;; Deliver LL/SC atomic result(s) and restore scratch registers `t0..t3` (non-CAS skips `t1` and temp-slot bounce).
+(def- xa-be-a64-emit-atomic-finish (is-cas mty d0-xloc d1-xloc t0 t1 t2 t3 tmp0 tmp1 tmp2 tmp3 fr s5a)
+  (let ((s6 (if is-cas
+              (let* ((s5b (->> s5a
+                            (xa-be-a64-e3 'mov-rr t2 t3)
+                            (xa-be-a64-emit-load-off 'x t3 29 tmp3 17)
+                            (xa-be-a64-emit-store-off 'x t2 29 tmp3 17)))
+                     (s5c (->> s5b
+                            (xa-be-a64-e3 'mov-rr t2 t1)
+                            (xa-be-a64-emit-load-off 'x t0 29 tmp0 17)
+                            (xa-be-a64-emit-store-off 'x t2 29 tmp0 17)))
+                     (s5 (->> s5c
+                           (xa-be-a64-emit-load-off 'x t1 29 tmp1 17)
+                           (xa-be-a64-emit-load-off 'x t2 29 tmp2 17))))
+                (if (null d0-xloc)
+                  s5
+                  (let ((sr (->> s5 (xa-be-a64-emit-load-off 'x 16 29 tmp3 17))))
+                    (cond
+                      ((equal mty "f32") (->> sr (xa-be-a64-e3 'fmov-sx 30 16) (xa-be-a64-store-fpr d0-xloc 30 fr)))
+                      ((equal mty "f64") (->> sr (xa-be-a64-e3 'fmov-dx 30 16) (xa-be-a64-store-fpr d0-xloc 30 fr)))
+                      (t (->> sr (xa-be-a64-wrap-reg-width 16 mty (not (equal mty "b1"))) (xa-be-a64-store-gpr d0-xloc 16)))))))
+              (let* ((dg (if (and (pairp d0-xloc) (eq (car d0-xloc) 'gpr)) (cdr d0-xloc) -1))
+                     (s50 (if (null d0-xloc) s5a (xa-be-a64-e3 'mov-rr 16 t3 s5a)))
+                     (s51 (if (fx= dg t3) s50 (xa-be-a64-emit-load-off 'x t3 29 tmp3 17 s50)))
+                     (s52 (if (fx= dg t0) s51 (xa-be-a64-emit-load-off 'x t0 29 tmp0 17 s51)))
+                     (s53 (if (fx= dg t2) s52 (xa-be-a64-emit-load-off 'x t2 29 tmp2 17 s52))))
+                (cond
+                  ((null d0-xloc) s53)
+                  ((equal mty "f32") (->> s53 (xa-be-a64-e3 'fmov-sx 30 16) (xa-be-a64-store-fpr d0-xloc 30 fr)))
+                  ((equal mty "f64") (->> s53 (xa-be-a64-e3 'fmov-dx 30 16) (xa-be-a64-store-fpr d0-xloc 30 fr)))
+                  (t (->> s53 (xa-be-a64-wrap-reg-width 16 mty (not (equal mty "b1"))) (xa-be-a64-store-gpr d0-xloc 16))))))))
+    (if (null d1-xloc) s6 (->> s6 (xa-be-a64-emit-load-off 'x 16 29 tmp0 17) (xa-be-a64-store-gpr d1-xloc 16)))))
+
 ;; Atomic ops (<64b or 64b via ARMv8.1-A LSE when active, else baseline ARMv8.0 ldaxr/stlxr).
 (def xa-be-a64-emit-atomic (kind mty dsts args loc-map vmap fr data-map st)
   (cond
@@ -727,11 +760,11 @@
          (lfail (car lfail-r))
          (ldone-r (xa-be-a64-new-lbl ".Latdn_" (cdr lfail-r)))
          (ldone (car ldone-r))
-         (s0 (->> (cdr ldone-r)
-               (xa-be-a64-emit-store-off 'x t0 29 tmp0 17)
-               (xa-be-a64-emit-store-off 'x t1 29 tmp1 17)
-               (xa-be-a64-emit-store-off 'x t2 29 tmp2 17)
-               (xa-be-a64-emit-store-off 'x t3 29 tmp3 17)))
+         (s00 (->> (cdr ldone-r)
+                (xa-be-a64-emit-store-off 'x t0 29 tmp0 17)
+                (xa-be-a64-emit-store-off 'x t2 29 tmp2 17)
+                (xa-be-a64-emit-store-off 'x t3 29 tmp3 17)))
+         (s0 (if is-cas (xa-be-a64-emit-store-off 'x t1 29 tmp1 17 s00) s00))
          (s1 (cond
                ((equal mty "f32")
                 (->> s0
@@ -782,33 +815,8 @@
                   (xa-be-a64-e2 'lbl ldone) (xa-be-a64-e1 'dmb-ish))
                 (->> s4
                   (xa-be-a64-e4 stlxr-op 16 17 t2) (xa-be-a64-e3 'cbnz 16 lloop)
-                  (xa-be-a64-e1 'dmb-ish))))
-         (s5b (->> s5a
-                (xa-be-a64-e3 'mov-rr t2 t3)
-                (xa-be-a64-emit-load-off 'x t3 29 tmp3 17)
-                (xa-be-a64-emit-store-off 'x t2 29 tmp3 17)))
-         (s5c (if is-cas
-                (->> s5b
-                  (xa-be-a64-e3 'mov-rr t2 t1)
-                  (xa-be-a64-emit-load-off 'x t0 29 tmp0 17)
-                  (xa-be-a64-emit-store-off 'x t2 29 tmp0 17))
-                (xa-be-a64-emit-load-off 'x t0 29 tmp0 17 s5b)))
-         (s5 (->> s5c
-               (xa-be-a64-emit-load-off 'x t1 29 tmp1 17)
-               (xa-be-a64-emit-load-off 'x t2 29 tmp2 17)))
-         (s6 (if (null d0-xloc)
-               s5
-               (let ((sr (->> s5 (xa-be-a64-emit-load-off 'x 16 29 tmp3 17))))
-                 (cond
-                   ((equal mty "f32")
-                    (->> sr (xa-be-a64-e3 'fmov-sx 30 16) (xa-be-a64-store-fpr d0-xloc 30 fr)))
-                   ((equal mty "f64")
-                    (->> sr (xa-be-a64-e3 'fmov-dx 30 16) (xa-be-a64-store-fpr d0-xloc 30 fr)))
-                   (t
-                    (->> sr
-                      (xa-be-a64-wrap-reg-width 16 mty (not (equal mty "b1")))
-                      (xa-be-a64-store-gpr d0-xloc 16))))))))
-    (if (null d1-xloc) s6 (->> s6 (xa-be-a64-emit-load-off 'x 16 29 tmp0 17) (xa-be-a64-store-gpr d1-xloc 16)))))))
+                  (xa-be-a64-e1 'dmb-ish)))))
+    (xa-be-a64-emit-atomic-finish is-cas mty d0-xloc d1-xloc t0 t1 t2 t3 tmp0 tmp1 tmp2 tmp3 fr s5a)))))
 
 ;; NEON arrangement of an AIR vector type: the Q form for vectors over 8 bytes, the 64-bit form otherwise (i64/f64
 ;; lanes are always 2D, whose second lane a narrower vector ignores).

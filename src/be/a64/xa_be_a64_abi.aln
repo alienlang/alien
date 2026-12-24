@@ -1281,7 +1281,7 @@
               (rt-callee (if (and rt-call-p (pairp raw-args)) (xa-air-v-callee-name raw-args) nil))
               (rt-gc-p (if (null rt-callee) t (not (xa-be-a64-rt-nogc-p rt-callee))))
               (nogc-call-p
-                (and rt-call-p
+                (and rt-call-p (not (and (not (null rt-callee)) (xa-be-a64-rt-variadic-p rt-callee)))
                      (or (not rt-gc-p)
                          (and (pairp attrs)
                               (let ((ng-attr (xa-air-v-get-attr attrs "nogc")))

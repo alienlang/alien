@@ -2542,3 +2542,24 @@
                      (t mask)))
                  mask)))
       (xa-air-opt-l-idx-blk-mask insts (fx+ i 1) n m1))))
+
+;; Single-pass O(E) dense `!vec` builder for reverse-program-order `(vid . val)` events (last write = first in program order).
+(def xa-air-ra-dh-first (evs (nv i64) (v !vec)) -> !vec
+  (if (null evs) v
+    (let* ((e (car evs)) (vid (car e)))
+      (xa-air-ra-dh-first (cdr evs) nv (if (and (fx>= vid 0) (fx< vid nv)) (vec-set v vid (cdr e)) v)))))
+
+;; Single-pass O(E) dense `!i64-vec` builder for reverse-program-order or unique `(vid . i64)` events.
+(def xa-air-ra-dh-i64 (evs (nv i64) (v !i64-vec)) -> !i64-vec
+  (if (null evs) v
+    (let* ((e (car evs)) (vid (car e)))
+      (xa-air-ra-dh-i64 (cdr evs) nv (if (and (fx>= vid 0) (fx< vid nv)) (i64-vec-set v vid (cdr e)) v)))))
+
+;; Single-pass O(E) dense `!i64-vec` builder for reverse-program-order tied/copy hints: `-1` unset, `>= 0` copy, `<= -2` tied.
+(def xa-air-ra-dh-tied (evs (nv i64) (v !i64-vec)) -> !i64-vec
+  (if (null evs) v
+    (let* ((e (car evs)) (vid (car e)) (x (cdr e)))
+      (if (or (fx< vid 0) (fx>= vid nv) (fx<= (i64-vec-ref v vid) -2))
+        (xa-air-ra-dh-tied (cdr evs) nv v)
+        (xa-air-ra-dh-tied (cdr evs) nv
+          (cond ((pairp x) (i64-vec-set v vid (car x))) ((fx>= x 0) (i64-vec-set v vid (fx- -2 x))) (t v)))))))

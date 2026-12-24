@@ -478,6 +478,8 @@
                ((and (equal b d) (not (equal a d)) (fx< a 31)) (list top a rn (cdr sk)))
                ((and (equal a d) (not (equal b d)) (fx< b 31)) (list top b rn (cdr sk)))
                (t nil))))
+          ((and (eq (car sk) 'lsl) (not (null (xa-be-a64-peep-fold-lsl-rx d rn (cdr sk) ins1 d-dead1))))
+           (xa-be-a64-peep-fold-lsl-rx d rn (cdr sk) ins1 d-dead1))
           (t
            (let ((mop (xa-be-a64-peep-sh-op op1 (car sk))))
              (if (or (null mop) (not (or d-dead1 (equal (nth 1 ins1) d))))
@@ -611,7 +613,7 @@
                    ((and (equal a sreg) (equal b treg)) (list (list 'csneg dst sreg sreg eff-cc) tail-out tail-lout))
                    (t nil)))
                nil)))
-          (t nil))))))
+          (t (xa-be-a64-peep-bwd-fuse-cset-mid r cc out lout flag-m ft-fdead)))))))
 
 ;; Check whether `op` is a pure flag-only compare/test opcode safe to delete when immediately overwritten by a flag sink.
 (def xa-be-a64-peep-pure-cmp-p (op)
@@ -668,6 +670,8 @@
              (let ((cop (case (car sk) (lsl 'cmp-r-lsl) (lsr 'cmp-r-lsr) (else 'cmp-r-asr))))
                (list 'shcmp (list cop b rn (cdr sk)) (list 'bcond sw tgt) tail-out tail-lout (car (cdr lout))))
              nil)))
+        ((eq op 'ubfm)
+         (xa-be-a64-peep-fuse3-lsl-rx ins o0 o1 tail-out tail-lout (car (cdr lout))))
         ((eq op 'mul)
          (let ((d (nth 1 ins)) (rn (nth 2 ins)) (rm (nth 3 ins)) (op1 (car o1)) (laft (car (cdr lout))))
            (if (and (fx>= d 0) (fx<= d 25) (fx< rn 31) (fx< rm 31)
@@ -811,7 +815,12 @@
              (xa-be-a64-peep-next-dmov op dmov) bcfg)))
         (else
          (cond
-           ((and (xa-be-a64-peep-pure-dce-p ins) (fx= (fxand live (xa-be-a64-peep-gbit (cadr ins))) 0))
+           ((and (or (xa-be-a64-peep-pure-dce-p ins)
+                     (and (or (eq op 'ldur-x) (eq op 'ldr-x))
+                          (let ((d (cadr ins)) (rn (nth 2 ins)) (off (nth 3 ins)) (smin (at bcfg 5)))
+                            (and (fx< smin -8) (fx>= d 0) (fx<= d 17) (equal rn 29)
+                                 (numberp off) (not (f64p off)) (fx< off -8) (fx>= off smin)))))
+                 (fx= (fxand live (xa-be-a64-peep-gbit (cadr ins))) 0))
             (xa-be-a64-peep-bwd-blk-fast rem live out lout dmov bcfg))
            ((and (pairp out) (xa-be-a64-peep-pure-cmp-p op) (xa-be-a64-peep-flag-sink-p (car (car out))))
             (xa-be-a64-peep-bwd-blk-fast rem live out lout dmov bcfg))
@@ -838,15 +847,19 @@
                    (ft-fdead (at bcfg 4))
                    (fr (if (eq op 'cset) (xa-be-a64-peep-bwd-fuse-cset-cmp ins out lout flag-m ft-fdead) nil)))
               (if (not (null fr))
-                (let* ((fins (nth 0 fr))
-                       (tout (nth 1 fr))
-                       (tlout (nth 2 fr))
-                       (laft (if (eq (car (car out)) 'neg-r) (nth 2 lout) (nth 1 lout)))
-                       (ud (xa-be-a64-peep-live-ud fins bl-use trap-live call-use-m))
-                       (nlive (fxor (fxand laft (fxxor 536870911 (fxshr ud 29))) (fxand ud 536870911)))
-                       (nout (cons fins tout)))
-                  (xa-be-a64-peep-bwd-blk-fast rem nlive nout (cons laft tlout)
-                    (xa-be-a64-peep-mov-dist nout 0) bcfg))
+                (if (eq (nth 0 fr) 'drop)
+                  (let ((nout (nth 1 fr)) (nlout (nth 2 fr)) (nlive (nth 3 fr)))
+                    (xa-be-a64-peep-bwd-blk-fast rem nlive nout nlout
+                      (xa-be-a64-peep-mov-dist nout 0) bcfg))
+                  (let* ((fins (nth 0 fr))
+                         (tout (nth 1 fr))
+                         (tlout (nth 2 fr))
+                         (laft (if (eq (car (car out)) 'neg-r) (nth 2 lout) (nth 1 lout)))
+                         (ud (xa-be-a64-peep-live-ud fins bl-use trap-live call-use-m))
+                         (nlive (fxor (fxand laft (fxxor 536870911 (fxshr ud 29))) (fxand ud 536870911)))
+                         (nout (cons fins tout)))
+                    (xa-be-a64-peep-bwd-blk-fast rem nlive nout (cons laft tlout)
+                      (xa-be-a64-peep-mov-dist nout 0) bcfg)))
                 (let ((f3 (if (case op
                                 ((add-r add-r-lsl mul ubfm sbfm ldr-b ldur-b ldr-rb ldr-h ldur-h ldr-rh ldr-w ldur-w ldr-rw
                                   cset neg-r mvn-r add-i movz movn) t)
@@ -912,14 +925,14 @@
                               (xa-be-a64-peep-bwd-blk-fast rem nlive (cons ins out) (cons live lout)
                                 (xa-be-a64-peep-next-dmov op dmov) bcfg)))))))))))))))))
 
-;; Backward single-block pass performing dead pure-def/dead-cmp elimination, dead-temp fusion, and 0..4-insn retargeting.
-(def- xa-be-a64-peep-bwd-blk (rev-insns live out lout bl-use trap-live call-use-m flag-m ft-fdead)
+;; Backward single-block pass performing dead pure-def/dead-cmp/dead-reload elimination, fusion, and retargeting.
+(def- xa-be-a64-peep-bwd-blk (rev-insns live out lout bl-use trap-live call-use-m flag-m ft-fdead smin)
   (xa-be-a64-peep-bwd-blk-fast rev-insns live out lout
     (if (null out) 5 (xa-be-a64-peep-mov-dist out 0))
-    (vec bl-use trap-live call-use-m flag-m ft-fdead)))
+    (vec bl-use trap-live call-use-m flag-m ft-fdead smin)))
 
 ;; Rewrite every basic block in `rev-blks` using solved `lin-m` and concatenate blocks back into forward IR order.
-(def- xa-be-a64-peep-bwd-all (rev-blks lbl-m lin-m bl-use trap-live call-use-m flag-m acc)
+(def- xa-be-a64-peep-bwd-all (rev-blks lbl-m lin-m bl-use trap-live call-use-m flag-m smin acc)
   (if (null rev-blks)
     acc
     (let* ((blk (car rev-blks))
@@ -929,8 +942,8 @@
            (ft-fdead (if (and (nth 6 blk) (pairp rins) (eq (car (car rins)) 'bcond))
                        (xa-be-a64-peep-flags-dead-next-p acc flag-m 16)
                        (not (nth 6 blk))))
-           (bout (xa-be-a64-peep-bwd-blk rins lout nil nil bl-use trap-live call-use-m flag-m ft-fdead)))
-      (xa-be-a64-peep-bwd-all (cdr rev-blks) lbl-m lin-m bl-use trap-live call-use-m flag-m (xa-append-fast bout acc)))))
+           (bout (xa-be-a64-peep-bwd-blk rins lout nil nil bl-use trap-live call-use-m flag-m ft-fdead smin)))
+      (xa-be-a64-peep-bwd-all (cdr rev-blks) lbl-m lin-m bl-use trap-live call-use-m flag-m smin (xa-append-fast bout acc)))))
 
 ;; Mark entry block 0 plus any block with multiple leading labels or a non-local label as forbidden `sink-movz` targets.
 (def- xa-be-a64-peep-sink-bad-lbls (ps (seen !map) (bad !map)) -> !map
@@ -1062,7 +1075,7 @@
 ;; Global 29-bit fixnum liveness + backward DCE + cross-insn retargeting + dead-temp fusion + movz sinking pass.
 ;; Non-catch `bl`/`blr`/traps keep GC roots `x19..x22` and `x26..x28` live (`477630463`/`477626369`; `rt_gc_entry` scans them); catch adds `x23..x25`.
 ;; `raw-mv-p` keeps `x1..x7` live at every `(ret)` even when `(str-x 31 28 224)` ran earlier in the same block.
-(def xa-be-a64-peep-dce-retarget-ex (ir flag-m call-use-m raw-mv-p)
+(def xa-be-a64-peep-dce-retarget-ex2 (ir flag-m call-use-m raw-mv-p smin)
   (let* ((sp0 (xa-be-a64-peep-split-blks-ex ir 0 nil nil nil 0 0 477630463 477626369 call-use-m raw-mv-p nil (map) nil))
          (ladr-p (nth 2 sp0))
          (bl-use (if ladr-p 536350719 477630463))
@@ -1073,11 +1086,14 @@
     (cond
       ((null rev-blks) ir)
       ((and (null (cdr rev-blks)) (null (nth 4 (car rev-blks))))
-       (xa-be-a64-peep-bwd-blk (nth 1 (car rev-blks)) (nth 5 (car rev-blks)) nil nil bl-use trap-live call-use-m flag-m t))
+       (xa-be-a64-peep-bwd-blk (nth 1 (car rev-blks)) (nth 5 (car rev-blks)) nil nil bl-use trap-live call-use-m flag-m t smin))
       (t
        (let* ((lin-m (xa-be-a64-peep-live-solve rev-blks lbl-m (map) trap-live call-use-m 8))
               (rblks1 (if ladr-p rev-blks (xa-be-a64-peep-sink-movz rev-blks lbl-m lin-m bl-use trap-live call-use-m))))
-         (xa-be-a64-peep-bwd-all rblks1 lbl-m lin-m bl-use trap-live call-use-m flag-m nil))))))
+         (xa-be-a64-peep-bwd-all rblks1 lbl-m lin-m bl-use trap-live call-use-m flag-m smin nil))))))
+
+(def xa-be-a64-peep-dce-retarget-ex (ir flag-m call-use-m raw-mv-p)
+  (xa-be-a64-peep-dce-retarget-ex2 ir flag-m call-use-m raw-mv-p 0))
 
 ;; Fast pre-scan for `[x28+224]` MV-marker CFG pass: returns `(cons has-clr-p x28-escaped-p)`.
 (def- xa-be-a64-mv-prescan (xs has-clr)
@@ -1838,6 +1854,10 @@
 ;; Extended entry of `xa-be-a64-peephole-core-sv-bp`: when `no-stk16-p` is true, suppresses all caller-stack `x16`
 ;; spill forwarding unconditionally (used by leaf C-ABI retry when `xa-be-leaf-remap-stk-desc-body-ex` rejects promotion).
 (def xa-be-a64-peephole-core-sv-bp2 (ir-list safe-slot-min has-jtbl-p call-use-m sv-m raw-mv-p bp-lbls no-stk16-p)
+  (xa-be-a64-peephole-core-sv-bp3 ir-list safe-slot-min has-jtbl-p call-use-m sv-m raw-mv-p bp-lbls no-stk16-p -1000000000))
+
+;; Extended entry of `xa-be-a64-peephole-core-sv-bp2` threading `gc-floor` so `slot-m` never forwards GC-scanned slots across `bl`.
+(def xa-be-a64-peephole-core-sv-bp3 (ir-list safe-slot-min has-jtbl-p call-use-m sv-m raw-mv-p bp-lbls no-stk16-p (gc-floor i64))
   (if (null ir-list)
     ir-list
     (let* ((ir0 (if has-jtbl-p ir-list (xa-be-a64-peep-rotate-loops ir-list nil)))
@@ -1848,7 +1868,7 @@
            (ir1s (xa-be-a64-peep-strip-unref-lbls ir1 (nth 0 info)))
            (x16-ok (not (xa-be-a64-peep-x16-ue-p ir1s nil)))
            (stk16-allow (if no-stk16-p 0 (xa-be-a64-peep-stk16-allow-off ir1s 0 0)))
-           (cfg (vec (nth 0 info) (nth 1 info) (if raw-mv-p (map) (nth 2 info)) (nth 3 info) sv-m x16-ok stk16-allow))
+           (cfg (vec (nth 0 info) (nth 1 info) (if raw-mv-p (map) (nth 2 info)) (nth 3 info) sv-m x16-ok stk16-allow gc-floor))
            (ir2 (xa-be-a64-peep-run-r6-u ir1s cfg safe-slot-min
                   (xa-be-a64-peep-fpd-env ir1s safe-slot-min) 0
                   nil nil nil nil nil (cons nil nil) nil nil (map) nil))
@@ -1856,7 +1876,7 @@
            ;; Flag-dead labels of the forward pass's output: that pass drops a label's compare when every incoming edge
            ;; already computed it (`cmp-sig`), so `info`'s flag map would call those labels' live flags dead.
            (flag-m2 (xa-be-a64-peep-flag-info ir2d))
-           (ir3 (xa-be-a64-peep-dce-retarget-ex ir2d flag-m2 call-use-m raw-mv-p)))
+           (ir3 (xa-be-a64-peep-dce-retarget-ex2 ir2d flag-m2 call-use-m raw-mv-p safe-slot-min)))
       (xa-be-a64-peep-mvclr-opt ir3 sv-m))))
 
 ;; Streaming & packed AArch64 assembler (fn-local ltbl, *-far external widening, NOP=0xd503201f)

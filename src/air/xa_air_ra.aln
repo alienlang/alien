@@ -2335,7 +2335,7 @@
        (pairp (car args)) (eq (car (car args)) 'imm-i) (pairp (cdr (car args)))
        (pairp (nth 1 args)) (eq (car (nth 1 args)) 'imm-i) (pairp (cdr (nth 1 args))) (equal (nth 1 (nth 1 args)) 0)
        (let ((k (nth 1 (car args))))
-         (and (numberp k) (not (f64p k)) (or (equal tname "x86-64") (and (>= k -65536) (< k 65536)))))))
+         (and (numberp k) (not (f64p k)) (or (equal tname "x86-64") (xa-be-a64-imm1-ok-p k))))))
 ;; True when `ins` is a wide 64-bit `i64` constant (needs 10-byte `movabs` on x86-64).
 (def- xa-air-ra-remat-wide-i64-p (ins)
   (and (not (null ins)) (equal (str (xa-air-inst-op ins)) "l.add")

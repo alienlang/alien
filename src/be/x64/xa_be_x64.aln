@@ -1911,7 +1911,7 @@
                                   (and (equal rt-callee "rt_b_error_str") (not (null nogc-fns)) (xa-be-x64-nogc-has-p nogc-fns '__o2_err_nogc__))))))
               (nogc-call-p
                 (or ext-raw-p
-                    (and rt-call-p
+                    (and rt-call-p (not (and (not (null rt-callee)) (xa-be-x64-rt-variadic-p rt-callee)))
                          (or (not rt-gc-p)
                              (and (pairp attrs)
                                   (let ((ng-attr (xa-air-v-get-attr attrs "nogc")))

@@ -932,7 +932,7 @@
          (_adversarial-audit-regressions-bjoin-vals (xa-be-a64-selftest-adversarial-audit-regressions-bjoin cmod0 sb-tr-ir))
          (r15-ok (car _adversarial-audit-regressions-bjoin-vals))
          (adv-ok (nth 1 _adversarial-audit-regressions-bjoin-vals)))
-    (if (and (xa-be-a64-w7-selftest) (xa-be-a64-far-unconditional-selftest) (xa-be-a64-align-enc-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-w256-selftest) (xa-be-a64-scalar-dens-selftest) (xa-be-a64-opt-codegen-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (xa-be-a64-ccsw-ec-clobber-selftest) (stringp (xa-be-a64-leaf-selftest)) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
+    (if (and (xa-be-a64-w7-selftest) (xa-be-a64-far-unconditional-selftest) (xa-be-a64-align-enc-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-w256-selftest) (xa-be-a64-scalar-dens-selftest) (xa-be-a64-opt-codegen-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (xa-be-a64-ccsw-ec-clobber-selftest) (xa-be-a64-r2-spill-soundness-selftest) (stringp (xa-be-a64-leaf-selftest)) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
       t
       (error (cat "a64 selftest failed: "
                (format-sexp (list 'm4b m4b-ok 'lim lim-ok 'gate gate-ok 'rx rx-ok 'shift shift-ok 'r3 r3-ok 'r4 r4-ok 'r5 r5-ok 'r15 r15-ok
@@ -1585,39 +1585,41 @@
                 (not (null (nth 0 mir-w-hnd)))))
          (r3-ok
            (and (= w-cbz 3019898944)
-                (= w-cbnz 3036676161)
-                (= (car w-cbz-far) 3036676160)
-                (= (cdr w-cbz-far) 335544321)
-                (null (car bad-cbz))
-                (xa-be-a64-ir-has-op-p (nth 2 widen-cbz) 'cbz-far)
-                (has (cdr rt-full-pr) "rt_call_clo_vec")
-                (not (null (xa-air-rt-find-fn (xa-air-mod-funcs (car rt-shk-pr)) "rt_b_cons")))
-                (has (cdr rt-shk-pr) "rt_gc_entry")
-                (not (xa-be-a64-ir-has-op-p ir-reg 'stp-pre))
-                (not (xa-be-a64-ir-has-op-p ir-leaf-ok 'stp-pre))
-                (xa-be-a64-ir-has-op-p ir-leaf-fr 'stp-pre)
-                (fx= lf-id-2p (+ (xa-cmod-xcmid cmod0) 3))
-                (or (xa-be-a64-ir-has-op-p ir-leaf-ok 'cbz) (xa-be-a64-ir-has-op-p ir-leaf-ok 'cbnz))
-                (xa-be-a64-ir-has-op-p ir-arith 'csel)
-                (xa-be-a64-ir-has-op-p ir-leaf-ok 'csel)
-                ;; `s` takes the return register: `x` (x0) is dead in block bf (lifetime hole), so no move before ret
-                (xa-be-a64-ir-has-exact-op-p ir-leaf-ok (list 'csel 0 16 31 "ne"))
-                (xa-be-a64-ir-has-op-p ir-mem 'ldr-x)
-                (xa-be-a64-ir-has-op-p ir-mem 'str-x)
-                (xa-be-a64-ir-has-op-p ir-mem 'cbz)
-                (xa-be-a64-ir-has-op-p ir-mem 'subs-i)
-                (xa-be-a64-ir-has-op-p ir-mem 'ldr-b)
-                (xa-be-a64-ir-has-op-p ir-mem 'str-b)
-                (xa-be-a64-st-all-nogc-p '("rt_b_lt" "rt_b_gt" "rt_b_le" "rt_b_ge" "rt_b_num_eq" "rt_b_nth"
-                                           "rt_f64_both" "rt_big_cmp_abs" "rt_el_core" "rt_ryu_ent_mv"
-                                           "rt_ffi_read_i64_fx" "rt_ffi_read_leb128_to" "rt_b_f64_vec_dot_u"
-                                           "rt_b_f64_vec_sum_u"))
-                (not (xa-be-a64-rt-nogc-p "rt_fbip_f64_vec_axpy_u"))
-                (not (xa-be-a64-rt-nogc-p "rt_b_int"))
-                (not (xa-be-a64-rt-nogc-p "rt_b_f64_to_int"))
-                (not (xa-be-a64-rt-nogc-p "rt_b_string_to_number"))
-                (not (xa-be-a64-rt-nogc-p "rt_b_string_ref"))
-                (not (xa-be-a64-rt-nogc-p "rt_b_elt"))))
+             (= w-cbnz 3036676161)
+             (= (car w-cbz-far) 3036676160)
+             (= (cdr w-cbz-far) 335544321)
+             (null (car bad-cbz))
+             (xa-be-a64-ir-has-op-p (nth 2 widen-cbz) 'cbz-far)
+             (has (cdr rt-full-pr) "rt_call_clo_vec")
+             (not (null (xa-air-rt-find-fn (xa-air-mod-funcs (car rt-shk-pr)) "rt_b_cons")))
+             (has (cdr rt-shk-pr) "rt_gc_entry")
+             (not (xa-be-a64-ir-has-op-p ir-reg 'stp-pre))
+             (not (xa-be-a64-ir-has-op-p ir-leaf-ok 'stp-pre))
+             (xa-be-a64-ir-has-op-p ir-leaf-fr 'stp-pre)
+             ;; 2-pass retry reuses the 3 block labels (+0..1 shrink-wrap label when dead x11 spill drops, never +6)
+             (fx>= lf-id-2p (+ (xa-cmod-xcmid cmod0) 3))
+             (fx<= lf-id-2p (+ (xa-cmod-xcmid cmod0) 4))
+             (or (xa-be-a64-ir-has-op-p ir-leaf-ok 'cbz) (xa-be-a64-ir-has-op-p ir-leaf-ok 'cbnz))
+             (xa-be-a64-ir-has-op-p ir-arith 'csel)
+             (xa-be-a64-ir-has-op-p ir-leaf-ok 'csel)
+             ;; `s` takes the return register: `x` (x0) is dead in block bf (lifetime hole), so no move before ret
+             (xa-be-a64-ir-has-exact-op-p ir-leaf-ok (list 'csel 0 16 31 "ne"))
+             (xa-be-a64-ir-has-op-p ir-mem 'ldr-x)
+             (xa-be-a64-ir-has-op-p ir-mem 'str-x)
+             (xa-be-a64-ir-has-op-p ir-mem 'cbz)
+             (xa-be-a64-ir-has-op-p ir-mem 'subs-i)
+             (xa-be-a64-ir-has-op-p ir-mem 'ldr-b)
+             (xa-be-a64-ir-has-op-p ir-mem 'str-b)
+             (xa-be-a64-st-all-nogc-p '("rt_b_lt" "rt_b_gt" "rt_b_le" "rt_b_ge" "rt_b_num_eq" "rt_b_nth"
+                                        "rt_f64_both" "rt_big_cmp_abs" "rt_el_core" "rt_ryu_ent_mv"
+                                        "rt_ffi_read_i64_fx" "rt_ffi_read_leb128_to" "rt_b_f64_vec_dot_u"
+                                        "rt_b_f64_vec_sum_u"))
+             (not (xa-be-a64-rt-nogc-p "rt_fbip_f64_vec_axpy_u"))
+             (not (xa-be-a64-rt-nogc-p "rt_b_int"))
+             (not (xa-be-a64-rt-nogc-p "rt_b_f64_to_int"))
+             (not (xa-be-a64-rt-nogc-p "rt_b_string_to_number"))
+             (not (xa-be-a64-rt-nogc-p "rt_b_string_ref"))
+             (not (xa-be-a64-rt-nogc-p "rt_b_elt"))))
          ;; 10. R5 checks: arena depth unwind, packed ELF + chunk stream, non-tail call.clo fast path,
          ;;     peephole, bitmask N=0 + *-bm0, madd, neg/shifted alu + adds-i/subs-i, tst-bm, disp!=0 storex, small memcpy, fma ax>=0, rt_f64_to_str_raw
          (sb-tr-ir (xa-be-a64-tramp-sb-ir)))
@@ -2861,6 +2863,91 @@
          (irs (if (xa-air-err-p cr) (error (cat "xa-be-a64-emit-air-obj-file: " (str (cdr cr)))) (nth 0 (cdr cr))))
          (flat (xa-be-a64-neon-cat-irs irs nil))
          (gdefs (xa-be-a64-air-obj-gdefs (xa-air-mod-funcs md) nil)))
+    (xa-be-a64-emit-gc-elf-file flat gdefs out-path)
+    "OK"))
+
+;; Build Round-4 live QEMU regression IRs for indexed `x29` store (H1), escaped frame-ptr `bl` (H2), and offset re-entry (H3).
+(def- xa-be-a64-r4-qemu-irs ()
+  (let* ((f-mut '((lbl "r4_mut_slot") (movz 1 22 0) (str-x 1 0 0) (ret)))
+         (f-h1-idx (xa-be-a64-fwd-stack-reload-ex
+                     (xa-be-a64-peephole-core-sv-bp3
+                       '((lbl "r4_h1_idx") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                         (stur-x 0 29 -16) (movn 2 15 0) (str-rx 1 2 29 0) (ldur-x 0 29 -16)
+                         (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                       -32 nil nil nil nil nil nil -8)
+                     -32 nil -8))
+         (f-h2-fsrx (xa-be-a64-fwd-stack-reload-ex
+                      '((lbl "r4_h2_bl_fsrx") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                        (stur-x 23 29 -24) (mov-rr 23 0) (stur-x 23 29 -16) (sub-i 0 29 16) (bl "r4_mut_slot")
+                        (ldur-x 23 29 -16) (mov-rr 0 23) (ldur-x 23 29 -24)
+                        (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                      -32 nil -8))
+         (f-h2-r6 (xa-be-a64-peephole-core-sv-bp3
+                    '((lbl "r4_h2_bl_r6") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                      (stur-x 23 29 -24) (mov-rr 23 0) (stur-x 23 29 -16) (sub-i 0 29 16) (bl "r4_mut_slot")
+                      (ldur-x 23 29 -16) (mov-rr 0 23) (ldur-x 23 29 -24)
+                      (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                    -32 nil nil nil nil nil nil -8))
+         (f-h3-re (xa-be-a64-fwd-stack-reload-ex
+                    (xa-be-a64-peephole-core-sv-bp3
+                      '((lbl "r4_h3_reenter") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                        (stur-x 0 29 -16) (sub-i 2 29 128) (add-i 2 2 112) (str-x 1 2 0) (ldur-x 0 29 -16)
+                        (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                      -32 nil nil nil nil nil nil -8)
+                    -32 nil -8)))
+    (list f-mut f-h1-idx f-h2-fsrx f-h2-r6 f-h3-re)))
+
+;; Emit relocatable AArch64 ELF `.o` at `out-path` running Round-3/4 soundness passes for live QEMU execution.
+(def xa-be-a64-emit-r3-reg-obj-file (out-path) !fs-rw
+  (let* ((f-h1-fsrx (xa-be-a64-fwd-stack-reload-ex
+                      '((lbl "r3_h1_fsrx") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                        (stur-x 0 29 -16) (sub-i 2 29 16) (str-x 1 2 0) (ldur-x 0 29 -16)
+                        (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                      -32 nil -8))
+         (f-h1-pls (xa-be-a64-fwd-stack-reload-ex
+                     (xa-be-a64-promote-local-spills
+                       '((lbl "r3_h1_pls") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                         (stur-x 0 29 -16) (movz 0 0 0) (ldur-x 16 29 -16) (add-r 0 0 16)
+                         (sub-i 2 29 16) (str-x 1 2 0) (ldur-x 16 29 -16) (add-r 0 0 16)
+                         (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                       -32 nil nil)
+                     -32 nil -8))
+         (f-h1-sp (xa-be-a64-fwd-stack-reload-ex
+                    (xa-be-a64-promote-local-spills
+                      '((lbl "r3_h1_sp") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                        (stur-x 0 29 -16) (add-i 2 31 16) (str-x 1 2 0) (ldur-x 0 29 -16)
+                        (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                      -32 nil nil)
+                    -32 nil -8))
+         (f-h2-simd (xa-be-a64-fwd-stack-reload-ex
+                      '((lbl "r3_h2_simd") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                        (v-movi-b16 3 42) (stur-d 3 29 -16) (ldur-d 3 29 -16) (v-umov-d 0 3 1)
+                        (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                      -32 nil -8))
+         (f-m1-subr (xa-be-a64-fwd-stack-reload-ex
+                      (xa-be-a64-promote-local-spills
+                        '((lbl "r3_m1_subr") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)
+                          (stur-x 0 29 -16) (stur-x 1 29 -32) (movz 0 0 0) (movz 2 16 0)
+                          (ldur-x 16 29 -16) (add-r 0 0 16) (sub-r 29 29 2)
+                          (ldur-x 16 29 -16) (add-r 0 0 16) (add-r 29 29 2)
+                          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                        -48 nil nil)
+                      -48 nil -8))
+         (f-m2-xzr (xa-be-a64-peephole-core-sv-bp3
+                     '((lbl "r3_m2_xzr") (ubfm 31 1 61 60) (add-i 4 4 1) (ldr-rx 0 0 31 0) (ret))
+                     -32 nil nil nil nil nil nil -8))
+         (f-l2-adc (xa-be-a64-fwd-stack-reload-ex
+                     '((lbl "r3_l2_adc") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                       (stur-x 0 29 -16) (ldur-x 10 29 -16) (adds-r 3 1 2) (adc 10 3 4)
+                       (ldur-x 10 29 -16) (add-r 0 10 3)
+                       (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                     -32 nil -8))
+         (flat (xa-be-a64-neon-cat-irs
+                 (append (list f-h1-fsrx f-h1-pls f-h1-sp f-h2-simd f-m1-subr f-m2-xzr f-l2-adc)
+                         (xa-be-a64-r4-qemu-irs))
+                 nil))
+         (gdefs '("r3_h1_fsrx" "r3_h1_pls" "r3_h1_sp" "r3_h2_simd" "r3_m1_subr" "r3_m2_xzr" "r3_l2_adc"
+                  "r4_mut_slot" "r4_h1_idx" "r4_h2_bl_fsrx" "r4_h2_bl_r6" "r4_h3_reenter")))
     (xa-be-a64-emit-gc-elf-file flat gdefs out-path)
     "OK"))
 

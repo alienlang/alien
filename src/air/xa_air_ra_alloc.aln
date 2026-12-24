@@ -2380,11 +2380,10 @@
     nil
     (let* ((mi (vec-ref minsts i)) (op (vec-ref mi 0)) (fl (vec-ref mi 4)))
       (if (or (equal op "tailcall.clo")
-              (and (equal op "tailcall.rt")
-                   (or (not (fx= (fxand fl 1) 0)) (xa-air-ra-uses-has-unfixed-p (vec-ref mi 1))))
+              (and (equal op "tailcall.rt") (not (fx= (fxand fl 1) 0)))
               (and (equal op "trap") (not (fx= (fxand fl 1) 0)))
               (equal op "call.clo")
-              (and (equal op "call.rt") (xa-air-ra-uses-has-unfixed-p (vec-ref mi 1)))
+              (and (equal op "call.rt") (not (fx= (fxand fl 1) 0)) (xa-air-ra-uses-has-unfixed-p (vec-ref mi 1)))
               (equal op "h.mv.call")
               (equal op "h.arena.exit")
               (equal op "h.clo.new")
@@ -2745,16 +2744,18 @@
     (t
      (let* ((vn (car vns))
             (ci (get defs vn))
-            (nn (xa-air-ra-remat-fresh vn 0 valtbl taken))
+            (k0 (get taken vn))
+            (fr (xa-air-ra-remat-fresh vn (if (null k0) 0 k0) valtbl taken))
+            (nn (car fr))
             (clone (xa-air-mk-inst (list (list nn (nth 1 (car (xa-air-inst-dsts ci))))) (xa-air-inst-op ci)
                      (xa-air-inst-args ci) (xa-air-inst-facts ci)
                      (xa-air-inst-src ci) (xa-air-inst-attrs ci))))
-       (xa-air-ra-remat-clones (cdr vns) split defs valtbl (put taken nn t) (cons clone acc) (put cm vn nn))))))
+       (xa-air-ra-remat-clones (cdr vns) split defs valtbl (cdr fr) (cons clone acc) (put cm vn nn))))))
 
-;; Fresh clone name `vn_rmK` absent from the value table and from names already taken.
+;; Allocate next fresh clone name `vn_rmK` absent from `valtbl` in amortized O(1), returning `(cons cand taken1)`.
 (def- xa-air-ra-remat-fresh (vn (k i64) valtbl taken)
   (let ((cand (cat vn (cat "_rm" (number-to-string k)))))
-    (if (or (has valtbl cand) (has taken cand)) (xa-air-ra-remat-fresh vn (fx+ k 1) valtbl taken) cand)))
+    (if (has valtbl cand) (xa-air-ra-remat-fresh vn (fx+ k 1) valtbl taken) (cons cand (put taken vn (fx+ k 1))))))
 
 ;; All variable names referenced by an operand list, including edge arguments and switch arms (worklist walk).
 (def xa-air-ra-remat-all-vars (args acc)
@@ -2807,41 +2808,52 @@
 ;; Retry allocation only for bounded rematerialization of spilled constants and arena-free x64 loop copies.
 ;; Rebuild SSA before the retry so liveness and root locations follow the new uses.
 (def xa-air-ra-remat-fn (air-fn mfn ra-res target)
-  (let* ((vregs (vec-ref mfn 2)) (loc-map (xa-air-ra-res-loc-map ra-res)))
-    (if (not (xa-air-ra-remat-any-val-slot-p vregs 0 (vec-len vregs) loc-map)) nil
-      (let* ((blocks (xa-air-fn-blocks air-fn)) (nb (vec-len blocks)) (tname (xa-air-ra-tgt-name target))
+  (let* ((vregs (vec-ref mfn 2)) (loc-map (xa-air-ra-res-loc-map ra-res))
+         (tname (xa-air-ra-tgt-name target)) (attrs (xa-air-fn-attrs air-fn))
+         (a64-opt-p (and (equal tname "aarch64")
+                         (or (xa-air-v-has-attr-p attrs "loop-opt") (xa-air-v-has-attr-p attrs "opt-size")))))
+    (if (not (xa-air-ra-remat-any-val-slot-p vregs 0 (vec-len vregs) loc-map a64-opt-p)) nil
+      (let* ((blocks (xa-air-fn-blocks air-fn)) (nb (vec-len blocks))
              (sc (xa-air-ra-remat-scan-blks blocks 0 nb tname (map) (map)))
              (split0 (if (fx= (map-len (nth 0 sc)) 0) (map)
                        (xa-air-ra-remat-spilled vregs 0 (vec-len vregs) loc-map (nth 0 sc) (nth 1 sc) (map))))
              (bi0 (xa-air-fn-blkidx air-fn))
              (bmap (if (and (mapp bi0) (fx= (map-len bi0) nb)) bi0 (xa-air-ra-bridge-blk-map-loop blocks 0 nb (map))))
              (has-loop (xa-air-opt-licm-has-retreat-p blocks 0 nb bmap))
-             (aug (if (and (equal tname "x86-64") has-loop
-                           (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "opt-size")))
-                    (xa-air-ra-remat-vb-x64 air-fn vregs ra-res (nth 0 sc) (nth 1 sc) split0)
-                    (cons (nth 0 sc) split0)))
+             (aug (cond
+                    ((and (equal tname "x86-64") has-loop
+                          (not (xa-air-v-has-attr-p attrs "opt-size")))
+                     (xa-air-ra-remat-vb-x64 air-fn vregs ra-res (nth 0 sc) (nth 1 sc) split0))
+                    (a64-opt-p
+                     (xa-be-a64-remat-add-imm blocks nb vregs ra-res (nth 0 sc) (nth 1 sc) split0))
+                    (t (cons (nth 0 sc) split0))))
              (defs (car aug)) (split1 (cdr aug))
              (split (if (fx= (map-len split1) 0) split1 (xa-air-ra-remat-filter-i64 blocks nb defs split1)))
              (ns (map-len split)) (nv (vec-len vregs))
+             (vps (if a64-opt-p 96 (xa-air-ra-remat-vregs-per-slot)))
              (cap-ok (and (fx> ns 0)
-                          (or (fx<= nv (fx* (xa-air-ra-remat-vregs-per-slot) ns))
+                          (or (fx<= nv (fx* vps ns))
                               (and has-loop (fx<= nv 4096) (fx<= nv (fx* 1024 ns)))))))
         (if (not cap-ok) nil
           (xa-air-opt-rebuild-fn air-fn
             (xa-air-ra-remat-blks blocks 0 nb split defs (xa-air-fn-valtbl air-fn) (map) nil)))))))
 ;; Cost bound of the spill-driven retry (max vregs per remat slot so large single-spill functions skip doubling RA time).
 (def- xa-air-ra-remat-vregs-per-slot () -> i64 48)
-;; True when some `val`, `f64`, or `i64` vreg was given a stack slot (the kinds a rematerializable constant can be).
-(def- xa-air-ra-remat-any-val-slot-p (vregs (i i64) (n i64) loc-map)
+;; True when some `val`, `f64`, `i64` (or `ptr` when `ptr-p`) vreg was given a stack slot.
+(def- xa-air-ra-remat-any-val-slot-p (vregs (i i64) (n i64) loc-map ptr-p)
   (cond
     ((fx>= i n) nil)
     ((let ((rep (vec-ref (vec-ref vregs i) 2)))
-       (and (or (equal rep "val") (equal rep "f64") (equal rep "i64"))
+       (and (or (equal rep "val") (equal rep "f64") (equal rep "i64") (and ptr-p (equal rep "ptr")))
             (xa-air-ra-any-slot-p (get loc-map (vec-ref (vec-ref vregs i) 0))))) t)
-    (t (xa-air-ra-remat-any-val-slot-p vregs (fx+ i 1) n loc-map))))
-;; True when the rematerialized allocation `ra1` is no worse than `ra0`: a frame no larger (fewer slots).
+    (t (xa-air-ra-remat-any-val-slot-p vregs (fx+ i 1) n loc-map ptr-p))))
+;; True when the rematerialized allocation `ra1` is no worse than `ra0`: smaller frame or equal frame with no more slots.
 (def xa-air-ra-remat-better-p (ra0 ra1)
-  (fx<= (xa-air-ra-res-total-frame-bytes ra1) (xa-air-ra-res-total-frame-bytes ra0)))
+  (let ((f0 (xa-air-ra-res-total-frame-bytes ra0)) (f1 (xa-air-ra-res-total-frame-bytes ra1)))
+    (or (fx< f1 f0)
+        (and (fx= f1 f0)
+             (fx<= (fx+ (xa-air-ra-res-raw-bytes ra1) (fx* 8 (xa-air-ra-res-n-gc-slots ra1)))
+                   (fx+ (xa-air-ra-res-raw-bytes ra0) (fx* 8 (xa-air-ra-res-n-gc-slots ra0))))))))
 
 ;; True for AIR-L calls and the region/safepoint ops that stay `h.*` after lowering, across which a live `val` needs a
 ;; root register or a GC slot. A heuristic only: cloning a constant is correct wherever its uses are. The inline
@@ -2975,24 +2987,3 @@
           air-fn
           (xa-air-opt-rebuild-fn air-fn
             (xa-air-ra-remat-blks blocks 0 nb split (nth 0 sc) (xa-air-fn-valtbl air-fn) (map) nil)))))))
-
-;; Single-pass O(E) dense `!vec` builder for reverse-program-order `(vid . val)` events (last write = first in program order).
-(def xa-air-ra-dh-first (evs (nv i64) (v !vec)) -> !vec
-  (if (null evs) v
-    (let* ((e (car evs)) (vid (car e)))
-      (xa-air-ra-dh-first (cdr evs) nv (if (and (fx>= vid 0) (fx< vid nv)) (vec-set v vid (cdr e)) v)))))
-
-;; Single-pass O(E) dense `!i64-vec` builder for reverse-program-order or unique `(vid . i64)` events.
-(def xa-air-ra-dh-i64 (evs (nv i64) (v !i64-vec)) -> !i64-vec
-  (if (null evs) v
-    (let* ((e (car evs)) (vid (car e)))
-      (xa-air-ra-dh-i64 (cdr evs) nv (if (and (fx>= vid 0) (fx< vid nv)) (i64-vec-set v vid (cdr e)) v)))))
-
-;; Single-pass O(E) dense `!i64-vec` builder for reverse-program-order tied/copy hints: `-1` unset, `>= 0` copy, `<= -2` tied.
-(def xa-air-ra-dh-tied (evs (nv i64) (v !i64-vec)) -> !i64-vec
-  (if (null evs) v
-    (let* ((e (car evs)) (vid (car e)) (x (cdr e)))
-      (if (or (fx< vid 0) (fx>= vid nv) (fx<= (i64-vec-ref v vid) -2))
-        (xa-air-ra-dh-tied (cdr evs) nv v)
-        (xa-air-ra-dh-tied (cdr evs) nv
-          (cond ((pairp x) (i64-vec-set v vid (car x))) ((fx>= x 0) (i64-vec-set v vid (fx- -2 x))) (t v)))))))

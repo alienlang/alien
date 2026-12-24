@@ -1860,9 +1860,10 @@
              ((or (equal tgt fn-lbl) (and (not (null ipra-lbl-m)) (has ipra-lbl-m tgt)))
               (xa-be-a64-compact-scan-nogc r1 fn-lbl lbls ipra-lbl-m any-user-p pro-cnt has-other-p has-trap-p))
              ((xa-be-a64-compact-exit-trap-p tgt)
-              (if has-other-p nil
+              (if (and (not (eq any-user-p 'raw)) has-other-p) nil
                 (xa-be-a64-compact-scan-nogc r1 fn-lbl lbls ipra-lbl-m any-user-p pro-cnt has-other-p t)))
-             ((and any-user-p (not has-trap-p) (not (and (fx>= (len tgt) 3) (string-eq-at tgt 0 "rt_"))))
+             ((and any-user-p (or (eq any-user-p 'raw) (not has-trap-p))
+                   (not (and (fx>= (len tgt) 3) (string-eq-at tgt 0 "rt_"))))
               (xa-be-a64-compact-scan-nogc r1 fn-lbl lbls ipra-lbl-m any-user-p pro-cnt t has-trap-p))
              (t nil))))
         ((not (null (xa-be-a64-crf-br-tgt ins op)))
@@ -1875,9 +1876,10 @@
              ((and (fx= pro-cnt 0) (equal bt "rt_sb_stack_err"))
               (xa-be-a64-compact-scan-nogc r1 fn-lbl lbls ipra-lbl-m any-user-p pro-cnt has-other-p has-trap-p))
              ((xa-be-a64-compact-exit-trap-p bt)
-              (if has-other-p nil
+              (if (and (not (eq any-user-p 'raw)) has-other-p) nil
                 (xa-be-a64-compact-scan-nogc r1 fn-lbl lbls ipra-lbl-m any-user-p pro-cnt has-other-p t)))
-             ((and any-user-p (not has-trap-p) (not (and (fx>= (len bt) 3) (string-eq-at bt 0 "rt_"))))
+             ((and any-user-p (or (eq any-user-p 'raw) (not has-trap-p))
+                   (not (and (fx>= (len bt) 3) (string-eq-at bt 0 "rt_"))))
               (xa-be-a64-compact-scan-nogc r1 fn-lbl lbls ipra-lbl-m any-user-p pro-cnt t has-trap-p))
              (t nil))))
         (t (xa-be-a64-compact-scan-nogc r1 fn-lbl lbls ipra-lbl-m any-user-p pro-cnt has-other-p has-trap-p))))))
@@ -1930,12 +1932,16 @@
                                  (xa-air-v-nblks (xa-air-fn-blocks air-fn)))))
            ir
            (let* ((caps (if user-pre (xa-air-fn-caps air-fn) -1))
-                  (any-user-p (and user-pre (numberp caps) (fx= caps 0)
-                                   (xa-air-v-has-attr-p at "loop-opt")
-                                   (not (xa-air-v-has-attr-p at "unfixed-eff"))
-                                   (or (fx= (fxand effs 508) 0)
-                                       (and (fx= (fxand effs 476) 0)
-                                            (xa-air-v-has-attr-p at "crf-notrap")))))
+                  (any-user-p (cond
+                                (raw-ok 'raw)
+                                ((and user-pre (numberp caps) (fx= caps 0)
+                                      (xa-air-v-has-attr-p at "loop-opt")
+                                      (not (xa-air-v-has-attr-p at "unfixed-eff"))
+                                      (or (fx= (fxand effs 508) 0)
+                                          (and (fx= (fxand effs 476) 0)
+                                               (xa-air-v-has-attr-p at "crf-notrap"))))
+                                 t)
+                                (t nil)))
                   (lbls (xa-be-a64-crf-lbls ir (map))))
              (if (xa-be-a64-compact-scan-nogc ir fn-lbl lbls ipra-lbl-m any-user-p 0 nil nil)
                (xa-be-a64-crf-strip-16 ir nil nil)
