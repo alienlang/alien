@@ -1,0 +1,270 @@
+;;; lib/ml/ocp_mxfp.aln -- OCP microscaling (MXFP4/MXFP6) and kernel scheduling primitives.
+;;; 100% pure (--caps none): exact OCP MX v1.0 E2M1/E2M3 elements with a NaN-preserving UE8M0 shared scale over 32-element blocks,
+;;; branchless PTX inline decoders, CDNA4 (gfx950) K-mod-128 zero padding, and grouped multi-user cross-attention CTA partitioning
+;;; with tail-K masking. Invalid shapes, codes, and orderings raise instead of guessing. Blocks are scale byte first (17 bytes
+;;; MXFP4, 25 MXFP6); matrices are flat row-major.
+
+(module ml.ocp_mxfp
+  (import ml.num :as num)
+  (import ml.bin_codec :as bc)
+  (import ml.math_pure :as mp)
+  (export ue8m0-encode-block ue8m0-decode e2m1-decode-nibble e2m1-encode-f64 e2m3-decode-code e2m3-encode-f64
+          mxfp4-quantize-block32 mxfp4-dequantize-block32 mxfp6-quantize-block32 mxfp6-dequantize-block32
+          ptx-mxfp-reg-decls ptx-emit-ue8m0-to-f32 ptx-emit-e2m1-lut-decode ptx-emit-e2m3-decode
+          cdna4-align-k128 cdna4-needs-k128-pad-p cdna4-pad-matrix-k128
+          xattn-partition-user-ctas xattn-tail-k-mask-scores xattn-mask-value xattn-masked-softmax)
+  ;; Multiplies or divides acc by 2.0 n times, staying exact for the exponents used here.
+  ;; @opt-hot
+  (def- pow2-loop ((n i64) (up bool) (acc f64)) -> f64 (if (fx<= n 0) acc (pow2-loop (fx- n 1) up (if up (f64* acc 2.0) (f64/ acc 2.0)))))
+  ;; Returns the exact power of two 2^n for the small exponents these formats need.
+  (def- pow2 ((n i64)) -> f64 (if (fx>= n 0) (pow2-loop n t 1.0) (pow2-loop (fx- 0 n) nil 1.0)))
+  ;; Raises unless code lies in [0, limit), naming the format in the message.
+  (def- check-code ((who str) (code i64) (limit i64)) -> bool
+    (if (and (fx>= code 0) (fx< code limit)) t (error (cat who ": code out of range: " (str code)))))
+  ;; E2M<mb> magnitude: subnormals are mant/2^mb; normals carry a hidden bit and scale by 2^(exp-1), since both formats use bias 1.
+  (def- small-mag ((mag i64) (mb i64)) -> f64
+    (let* ((exp (fxshr mag mb)) (mant (fxand mag (fx- (fxshl 1 mb) 1))) (frac (if (fx= exp 0) mant (fx+ (fxshl 1 mb) mant))))
+      (f64* (f64/ (f64 frac) (pow2 mb)) (pow2 (if (fx= exp 0) 0 (fx- exp 1))))))
+  ;; Decodes a full E2M<mb> code, restoring the sign bit so negative zero survives the trip.
+  (def- small-decode ((code i64) (mb i64)) -> f64
+    (let ((m (small-mag (fxand code (fx- (fxshl 1 (fx+ mb 2)) 1)) mb))) (if (fx= (fxshr code (fx+ mb 2)) 0) m (num/f64-neg m))))
+  ;; Scans magnitudes upward keeping the nearest level; an exact halfway tie keeps the even code (round-to-nearest-even).
+  ;; @opt-hot
+  (def- rne-loop ((a f64) (mb i64) (limit i64) (i i64) (best i64) (best-dist f64)) -> i64
+    (if (fx>= i limit) best
+      (let* ((d (num/f64-abs (f64- a (small-mag i mb)))) (better (or (f64< d best-dist) (and (f64= d best-dist) (fx= (fxand i 1) 0)))))
+        (rne-loop a mb limit (fx+ i 1) (if better i best) (if better d best-dist)))))
+  ;; Encodes one E2M<mb> value: NaN raises (no element code), and overflow saturates first so huge inputs cannot tie every distance.
+  (def- small-encode ((who str) (x f64) (mb i64)) -> i64
+    (if (num/f64-nan-p x) (error (cat who ": NaN has no element code (the block scale carries it)"))
+      (let* ((limit (fxshl 1 (fx+ mb 2))) (a (num/f64-abs x))
+             (mag (if (num/f64-ge a (small-mag (fx- limit 1) mb)) (fx- limit 1) (rne-loop a mb limit 1 0 a))))
+        (fx+ mag (if (fx= (num/f64-signbit x) 1) limit 0)))))
+  ;; Decodes an OCP E2M1 nibble: the 16 exact values {+-0, +-0.5, +-1, +-1.5, +-2, +-3, +-4, +-6}.
+  (def e2m1-decode-nibble ((code i64)) -> f64 (if (check-code "e2m1-decode-nibble" code 16) (small-decode code 1) 0.0))
+  ;; Encodes to the nearest E2M1 nibble, ties to even, saturating overflow to +-6.0.
+  (def e2m1-encode-f64 ((x f64)) -> i64 (small-encode "e2m1-encode-f64" x 1))
+  ;; Decodes an OCP E2M3 code: subnormals {0..7}/8, then {1.0..1.875} * 2^(exp-1) up to +-7.5.
+  (def e2m3-decode-code ((code i64)) -> f64 (if (check-code "e2m3-decode-code" code 64) (small-decode code 3) 0.0))
+  ;; Encodes to the nearest E2M3 code, ties to even, saturating overflow to +-7.5.
+  (def e2m3-encode-f64 ((x f64)) -> i64 (small-encode "e2m3-encode-f64" x 3))
+  ;; Scans a block once returning (saw-nan . max-abs); tracking NaN separately keeps a max fold from swallowing it.
+  ;; @opt-hot
+  (def- block-scan ((xs (list f64)) (saw-nan bool) (mx f64)) -> (pair bool f64)
+    (if (null xs) (cons saw-nan mx)
+      (let ((a (num/f64-abs (car xs))))
+        (block-scan (cdr xs) (or saw-nan (num/f64-nan-p (car xs))) (if (and (not (num/f64-nan-p a)) (f64> a mx)) a mx)))))
+  ;; UE8M0 scale for 32 elements: any NaN gives 255 (0xFF), zero gives 127, else floor(log2(max))-2+127 clamped to [0, 254].
+  ;; Infinity clamps to 254. The f64 exponent field is floor(log2(mx)); 2 is the largest normal exponent of E2M1 and E2M3 alike.
+  (def ue8m0-encode-block ((xs (list f64))) -> i64
+    (if (not (fx= (length xs) 32)) (error (cat "ue8m0-encode-block: a block is 32 elements, got " (str (length xs))))
+      (let* ((scan (block-scan xs nil 0.0)) (mx (cdr scan)))
+        (cond ((car scan) 255) ((f64= mx 0.0) 127) ((num/f64-inf-p mx) 254)
+              (t (let ((e (fx+ (fx- (fxand (fxshr (cdr (bc/f64-to-bits mx)) 20) 2047) 1023) 125)))
+                   (cond ((fx< e 0) 0) ((fx> e 254) 254) (t e))))))))
+  ;; Decodes a UE8M0 scale byte: 255 is NaN, every other code is the exact 2^(e-127).
+  (def ue8m0-decode ((e i64)) -> f64 (if (check-code "ue8m0-decode" e 256) (if (fx= e 255) (num/f64-nan) (pow2 (fx- e 127))) 0.0))
+  ;; Encodes each block element after dividing out the shared scale, in order.
+  ;; @opt-hot
+  (def- codes-loop ((xs (list f64)) (scale f64) (mb i64) (acc (list i64))) -> (list i64)
+    (if (null xs) (reverse acc) (codes-loop (cdr xs) scale mb (cons (small-encode "mxfp-quantize" (f64/ (car xs) scale) mb) acc))))
+  ;; Returns n zero codes, the canonical payload of a NaN block, so finite neighbours cannot leak.
+  (def- zero-codes ((n i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) acc (zero-codes (fx- n 1) (cons 0 acc))))
+  ;; Packs E2M1 nibbles two per byte, low nibble first, so 32 elements take 16 bytes.
+  ;; @opt-hot
+  (def- pack4 ((codes (list i64)) (acc (list i64))) -> (list i64)
+    (if (null codes) (reverse acc) (pack4 (cddr codes) (cons (fxor (car codes) (fxshl (cadr codes) 4)) acc))))
+  ;; Unpacks low-nibble-first bytes back into E2M1 nibbles in element order.
+  (def- unpack4 ((bytes (list i64)) (acc (list i64))) -> (list i64)
+    (if (null bytes) (reverse acc) (unpack4 (cdr bytes) (cons (fxshr (car bytes) 4) (cons (fxand (car bytes) 15) acc)))))
+  ;; Packs E2M3 codes tightly, four 6-bit codes per three bytes little-endian, so 32 take 24.
+  ;; @opt-hot
+  (def- pack6 ((codes (list i64)) (acc (list i64))) -> (list i64)
+    (if (null codes) (reverse acc)
+      (let ((w (fxor (nth 0 codes) (fxor (fxshl (nth 1 codes) 6) (fxor (fxshl (nth 2 codes) 12) (fxshl (nth 3 codes) 18))))))
+        (pack6 (cddr (cddr codes)) (cons (fxand (fxshr w 16) 255) (cons (fxand (fxshr w 8) 255) (cons (fxand w 255) acc)))))))
+  ;; Unpacks three-byte groups back into four 6-bit E2M3 codes each, in element order.
+  (def- unpack6 ((bytes (list i64)) (acc (list i64))) -> (list i64)
+    (if (null bytes) (reverse acc)
+      (let ((w (fxor (nth 0 bytes) (fxor (fxshl (nth 1 bytes) 8) (fxshl (nth 2 bytes) 16)))))
+        (unpack6 (cdr (cddr bytes))
+                 (cons (fxand (fxshr w 18) 63) (cons (fxand (fxshr w 12) 63) (cons (fxand (fxshr w 6) 63) (cons (fxand w 63) acc))))))))
+  ;; Quantizes a block at mantissa width mb, returning the scale byte then the packed elements.
+  (def- quantize-block ((xs (list f64)) (mb i64)) -> (list i64)
+    (let* ((e (ue8m0-encode-block xs)) (codes (if (fx= e 255) (zero-codes 32 nil) (codes-loop xs (ue8m0-decode e) mb nil))))
+      (cons e (if (fx= mb 1) (pack4 codes nil) (pack6 codes nil)))))
+  ;; Raises unless every entry is a byte, since a stray 256 would alias a valid code once masked.
+  (def- check-bytes ((who str) (bytes (list i64))) -> bool
+    (cond ((null bytes) t) ((or (fx< (car bytes) 0) (fx> (car bytes) 255)) (error (cat who ": byte out of range: " (str (car bytes)))))
+          (t (check-bytes who (cdr bytes)))))
+  ;; Scales decoded elements back up; a NaN scale makes every element NaN by construction.
+  ;; @opt-hot
+  (def- dequant-loop ((codes (list i64)) (scale f64) (mb i64) (acc (list f64))) -> (list f64)
+    (if (null codes) (reverse acc) (dequant-loop (cdr codes) scale mb (cons (f64* (small-decode (car codes) mb) scale) acc))))
+  ;; Dequantizes a scale-first packed block at mantissa width mb, rejecting bad lengths and bytes.
+  (def- dequantize-block ((who str) (bytes (list i64)) (mb i64) (want i64)) -> (list f64)
+    (cond ((not (fx= (length bytes) want)) (error (cat who ": expected " (str want) " bytes, got " (str (length bytes)))))
+          ((check-bytes who bytes)
+           (dequant-loop (if (fx= mb 1) (unpack4 (cdr bytes) nil) (unpack6 (cdr bytes) nil)) (ue8m0-decode (car bytes)) mb nil))
+          (t nil)))
+  ;; Quantizes 32 values to MXFP4: one UE8M0 scale byte plus 16 bytes of E2M1 nibbles.
+  (def mxfp4-quantize-block32 ((xs (list f64))) -> (list i64) (quantize-block xs 1))
+  ;; Dequantizes a 17-byte MXFP4 block; a 0xFF scale returns 32 NaNs whatever the payload says.
+  (def mxfp4-dequantize-block32 ((bytes (list i64))) -> (list f64) (dequantize-block "mxfp4-dequantize-block32" bytes 1 17))
+  ;; Quantizes 32 values to MXFP6: one UE8M0 scale byte plus 24 tightly packed bytes of E2M3.
+  (def mxfp6-quantize-block32 ((xs (list f64))) -> (list i64) (quantize-block xs 3))
+  ;; Dequantizes a 25-byte MXFP6 block; a 0xFF scale returns 32 NaNs whatever the payload says.
+  (def mxfp6-dequantize-block32 ((bytes (list i64))) -> (list f64) (dequantize-block "mxfp6-dequantize-block32" bytes 3 25))
+  ;; Branchless PTX decoders follow: each reads a .u32 code and writes an .f32 destination using caller-prefixed scratch.
+  ;; Tests whether s[i..] is all ASCII alphanumerics or underscores, the PTX identifier alphabet.
+  ;; @opt-hot
+  (def- ident-loop ((s str) (i i64)) -> bool
+    (if (fx>= i (len s)) t
+      (let ((c (byte s i)))
+        (and (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95))
+             (ident-loop s (fx+ i 1))))))
+  ;; Raises unless dst/src are distinct %registers outside the reserved %<pfx>_* scratch namespace and pfx is an identifier.
+  ;; Distinctness matters because the snippets read src throughout; an aliased dst or scratch register would corrupt the code.
+  (def- check-ptx-names ((who str) (dst str) (src str) (pfx str)) -> bool
+    (let* ((reg (lambda (s) (and (fx> (len s) 1) (fx= (byte s 0) 37) (not (and (fx>= (byte s 1) 48) (fx<= (byte s 1) 57))) (ident-loop s 1))))
+           (reserved (cat "%" pfx "_"))
+           (scratch (lambda (s) (and (fx<= (len reserved) (len s)) (string-eq-at s 0 reserved)))))
+      (if (and (funcall reg dst) (funcall reg src) (fx> (len pfx) 0) (not (equal dst src))
+               (not (funcall scratch dst)) (not (funcall scratch src))
+               (not (and (fx>= (byte pfx 0) 48) (fx<= (byte pfx 0) 57))) (ident-loop pfx 0))
+        t (error (cat who ": bad or colliding PTX register name or scratch prefix")))))
+  ;; Declares the scratch the snippets need (%<pfx>_r0..5, _f0..1, _p0); emit it once per kernel.
+  (def ptx-mxfp-reg-decls ((pfx str)) -> str
+    (if (check-ptx-names "ptx-mxfp-reg-decls" "%f" "%r" pfx)
+      (cat "    .reg .u32 %" pfx "_r<6>;\n    .reg .f32 %" pfx "_f<2>;\n    .reg .pred %" pfx "_p<1>;\n") ""))
+  ;; Builds one scratch register name such as %mx_r2 from a prefix and a suffix.
+  (def- rg ((pfx str) (suffix str)) -> str (cat "%" pfx suffix))
+  ;; Branchless UE8M0 decode: e << 23 is the f32 pattern for e >= 1; e = 0 needs subnormal 0x00400000, 0xFF gives NaN 0x7FC00000.
+  (def ptx-emit-ue8m0-to-f32 ((dst str) (src str) (pfx str)) -> str
+    (if (check-ptx-names "ptx-emit-ue8m0-to-f32" dst src pfx)
+      (let ((r0 (rg pfx "_r0")) (r1 (rg pfx "_r1")) (p0 (rg pfx "_p0")))
+        (cat "    and.b32 " r0 ", " src ", 255;\n    shl.b32 " r1 ", " r0 ", 23;\n"
+             "    setp.eq.u32 " p0 ", " r0 ", 0;\n    selp.u32 " r1 ", 0x00400000, " r1 ", " p0 ";\n"
+             "    setp.eq.u32 " p0 ", " r0 ", 255;\n    selp.u32 " r1 ", 0x7FC00000, " r1 ", " p0 ";\n"
+             "    mov.b32 " dst ", " r1 ";\n")) ""))
+  ;; Emits the E2M1 magnitude lookup as a selp chain over the exact f32 patterns of {0.5, 1, 1.5, 2, 3, 4, 6}.
+  (def- e2m1-lut-loop ((i i64) (bits (list str)) (r1 str) (r2 str) (p0 str) (acc str)) -> str
+    (if (null bits) acc
+      (e2m1-lut-loop (fx+ i 1) (cdr bits) r1 r2 p0
+                     (cat acc "    setp.eq.u32 " p0 ", " r1 ", " (str i) ";\n    selp.u32 " r2 ", " (car bits) ", " r2 ", " p0 ";\n"))))
+  ;; Branchless E2M1 decode: real OCP levels through the lookup, then the sign bit ORed in, so negative zero stays negative.
+  (def ptx-emit-e2m1-lut-decode ((dst str) (src str) (pfx str)) -> str
+    (if (check-ptx-names "ptx-emit-e2m1-lut-decode" dst src pfx)
+      (let ((r0 (rg pfx "_r0")) (r1 (rg pfx "_r1")) (r2 (rg pfx "_r2")) (r3 (rg pfx "_r3")) (p0 (rg pfx "_p0")))
+        (cat "    and.b32 " r0 ", " src ", 15;\n    and.b32 " r1 ", " r0 ", 7;\n    mov.u32 " r2 ", 0;\n"
+             (e2m1-lut-loop 1 (list "0x3F000000" "0x3F800000" "0x3FC00000" "0x40000000" "0x40400000" "0x40800000" "0x40C00000") r1 r2 p0 "")
+             "    shr.u32 " r3 ", " r0 ", 3;\n    shl.b32 " r3 ", " r3 ", 31;\n"
+             "    or.b32 " r2 ", " r2 ", " r3 ";\n    mov.b32 " dst ", " r2 ";\n")) ""))
+  ;; Branchless E2M3 decode mirroring the CPU formula: selp supplies the hidden bit and clamps the subnormal shift.
+  (def ptx-emit-e2m3-decode ((dst str) (src str) (pfx str)) -> str
+    (if (check-ptx-names "ptx-emit-e2m3-decode" dst src pfx)
+      (let ((r0 (rg pfx "_r0")) (r1 (rg pfx "_r1")) (r2 (rg pfx "_r2")) (r3 (rg pfx "_r3"))
+            (r4 (rg pfx "_r4")) (f0 (rg pfx "_f0")) (f1 (rg pfx "_f1")) (p0 (rg pfx "_p0")))
+        (cat "    and.b32 " r0 ", " src ", 63;\n    and.b32 " r2 ", " r0 ", 7;\n"
+             "    shr.u32 " r1 ", " r0 ", 3;\n    and.b32 " r1 ", " r1 ", 3;\n"
+             "    setp.eq.u32 " p0 ", " r1 ", 0;\n    selp.u32 " r3 ", 0, 8, " p0 ";\n"
+             "    add.u32 " r2 ", " r2 ", " r3 ";\n    sub.u32 " r3 ", " r1 ", 1;\n"
+             "    selp.u32 " r3 ", 0, " r3 ", " p0 ";\n    add.u32 " r3 ", " r3 ", 127;\n"
+             "    shl.b32 " r3 ", " r3 ", 23;\n    mov.b32 " f1 ", " r3 ";\n"
+             "    cvt.rn.f32.u32 " f0 ", " r2 ";\n    mul.rn.f32 " f0 ", " f0 ", " f1 ";\n"
+             "    mul.rn.f32 " f0 ", " f0 ", 0f3E000000;\n    shr.u32 " r4 ", " r0 ", 5;\n"
+             "    shl.b32 " r4 ", " r4 ", 31;\n    mov.b32 " r3 ", " f0 ";\n"
+             "    or.b32 " r3 ", " r3 ", " r4 ";\n    mov.b32 " dst ", " r3 ";\n")) ""))
+  ;; Rounds K up to a multiple of 128 for CDNA4 16x16x128 scaled MFMA tiles (gfx950 also has 32x32x64); rejects bad K.
+  (def cdna4-align-k128 ((k i64)) -> i64
+    (if (or (fx<= k 0) (fx> k 1125899906842624)) (error (cat "cdna4-align-k128: K must be in [1, 2^50], got " (str k)))
+      (fx* (fx/ (fx+ k 127) 128) 128)))
+  ;; Reports whether K needs padding at all, so aligned matrices can skip the copy entirely.
+  (def cdna4-needs-k128-pad-p ((k i64)) -> bool (not (fx= (cdna4-align-k128 k) k)))
+  ;; Raises unless n flat values are rows by cols, checked by division so a hostile row count cannot overflow the product.
+  (def- check-flat ((who str) (n i64) (rows i64) (cols i64)) -> bool
+    (if (and (fx>= rows 0) (if (fx= rows 0) (fx= n 0) (and (fx= (fx/ n rows) cols) (fx= (fxmod n rows) 0)))) t
+      (error (cat who ": flat length " (str n) " is not " (str rows) " x " (str cols)))))
+  ;; Copies n values onto the reversed output, returning (rest . acc) for the row loop.
+  ;; @opt-hot
+  (def- copy-n ((xs (list f64)) (n i64) (acc (list f64))) -> (pair (list f64) (list f64))
+    (if (fx<= n 0) (cons xs acc) (copy-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  ;; Appends n exact zeros to the reversed output; zeros are what keep inner products unchanged.
+  (def- zeros ((n i64) (acc (list f64))) -> (list f64) (if (fx<= n 0) acc (zeros (fx- n 1) (cons 0.0 acc))))
+  ;; Pads each row in one sequential pass, so the cost stays linear in the padded size.
+  ;; @opt-hot
+  (def- pad-rows ((xs (list f64)) (rows i64) (k i64) (pad i64) (acc (list f64))) -> (list f64)
+    (if (fx<= rows 0) (reverse acc) (let ((taken (copy-n xs k acc))) (pad-rows (car taken) (fx- rows 1) k pad (zeros pad (cdr taken))))))
+  ;; Zero-pads row-major [rows, k] to [rows, align128(k)]; padding both operands preserves every inner product exactly.
+  (def cdna4-pad-matrix-k128 ((a (list f64)) (rows i64) (k i64)) -> (list f64)
+    (let ((k-pad (cdna4-align-k128 k))) (if (check-flat "cdna4-pad-matrix-k128" (length a) rows k) (pad-rows a rows k (fx- k-pad k) nil) nil)))
+  ;; The score written over masked keys: true -Inf, below every finite score, so its softmax weight is always exactly zero.
+  (def xattn-mask-value () -> f64 (num/f64-ninf))
+  ;; Raises on the first decrease in batch-indices; the no-bleed guarantee rests on contiguous user runs.
+  (def- check-sorted-loop ((who str) (xs (list i64)) (prev i64)) -> bool
+    (cond ((null xs) t) ((fx< (car xs) prev) (error (cat who ": batch-indices must be sorted non-decreasing")))
+          (t (check-sorted-loop who (cdr xs) (car xs)))))
+  ;; Validates sorted batch-indices, treating the empty batch as trivially sorted.
+  (def- check-sorted ((who str) (xs (list i64))) -> bool (if (null xs) t (check-sorted-loop who (cdr xs) (car xs))))
+  ;; Measures the contiguous run of user at the head of xs, returning (count . rest).
+  ;; @opt-hot
+  (def- run-scan ((xs (list i64)) (user i64) (n i64)) -> (pair i64 (list i64))
+    (if (or (null xs) (not (fx= (car xs) user))) (cons n xs) (run-scan (cdr xs) user (fx+ n 1))))
+  ;; Splits one user's run into CTAs of at most block-m rows, the last one taking the remainder.
+  (def- emit-ctas ((user i64) (start i64) (left i64) (block-m i64) (acc (list any))) -> (list any)
+    (if (fx<= left 0) acc
+      (let ((take (if (fx< left block-m) left block-m))) (emit-ctas user (fx+ start take) (fx- left take) block-m (cons (list user start take) acc)))))
+  ;; Walks user runs left to right, accumulating CTA descriptors in reverse.
+  (def- partition-loop ((xs (list i64)) (idx i64) (block-m i64) (acc (list any))) -> (list any)
+    (if (null xs) (reverse acc)
+      (let* ((run (run-scan xs (car xs) 0)) (n (car run))) (partition-loop (cdr run) (fx+ idx n) block-m (emit-ctas (car xs) idx n block-m acc)))))
+  ;; Partitions sorted per-row batch-indices into (list user-id row-start row-count) CTAs, each inside one user, covering [0, N) once.
+  (def xattn-partition-user-ctas ((batch-indices (list i64)) (block-m i64)) -> (list any)
+    (cond ((fx<= block-m 0) (error (cat "xattn-partition-user-ctas: block-m must be positive, got " (str block-m))))
+          ((check-sorted "xattn-partition-user-ctas" batch-indices) (partition-loop batch-indices 0 block-m nil)) (t nil)))
+  ;; Raises unless every KV length lies in [0, max-kv], users with no rows included.
+  (def- check-kv-lens ((lens (list i64)) (max-kv i64)) -> bool
+    (cond ((null lens) t)
+          ((or (fx< (car lens) 0) (fx> (car lens) max-kv))
+           (error (cat "xattn-tail-k-mask-scores: kv-len " (str (car lens)) " outside [0, " (str max-kv) "]")))
+          (t (check-kv-lens (cdr lens) max-kv))))
+  ;; Masks one score row: keys below kv-len pass through untouched, the tail becomes -Inf.
+  ;; @opt-hot
+  (def- mask-row ((xs (list f64)) (k i64) (max-kv i64) (kv-len i64) (acc (list f64))) -> (pair (list f64) (list f64))
+    (if (fx>= k max-kv) (cons xs acc) (mask-row (cdr xs) (fx+ k 1) max-kv kv-len (cons (if (fx< k kv-len) (car xs) (num/f64-ninf)) acc))))
+  ;; Masks rows in order, looking each row's user up in the KV-length vector in constant time.
+  (def- mask-rows ((xs (list f64)) (users (list i64)) (lens vec) (max-kv i64) (acc (list f64))) -> (list f64)
+    (if (null users) (reverse acc)
+      (let ((u (car users)))
+        (if (or (fx< u 0) (fx>= u (len lens))) (error (cat "xattn-tail-k-mask-scores: user id " (str u) " has no kv-len"))
+          (let ((done (mask-row xs 0 max-kv (at lens u) acc))) (mask-rows (car done) (cdr users) lens max-kv (cdr done)))))))
+  ;; Per-user tail-K mask over flat [rows, max-kv] scores (user ids index kv-lens); valid keys keep exact scores, tail gets -Inf.
+  (def xattn-tail-k-mask-scores ((scores (list f64)) (batch-indices (list i64)) (kv-lens (list i64)) (max-kv i64)) -> (list f64)
+    (cond ((fx<= max-kv 0) (error (cat "xattn-tail-k-mask-scores: max-kv must be positive, got " (str max-kv))))
+          ((and (check-sorted "xattn-tail-k-mask-scores" batch-indices) (check-kv-lens kv-lens max-kv)
+                (check-flat "xattn-tail-k-mask-scores" (length scores) (length batch-indices) max-kv))
+           (mask-rows scores batch-indices (if (null kv-lens) (vec) (apply vec kv-lens)) max-kv nil))
+          (t nil)))
+  ;; Largest of the first k scores, rejecting a valid NaN; masked lanes never enter the reduction.
+  (def- softmax-max ((xs (list f64)) (k i64) (mx f64)) -> f64
+    (cond ((fx<= k 0) mx) ((num/f64-nan-p (car xs)) (error "xattn-masked-softmax: valid score is NaN"))
+          (t (softmax-max (cdr xs) (fx- k 1) (if (f64> (car xs) mx) (car xs) mx)))))
+  ;; Unnormalized weights: exp(score - mx) inside kv-len (a +Inf max weights +Inf lanes alone), 0.0 in the tail.
+  ;; @opt-hot
+  (def- softmax-weights ((xs (list f64)) (k i64) (mx f64) (acc (list f64))) -> (list f64)
+    (if (null xs) (reverse acc)
+      (softmax-weights (cdr xs) (fx- k 1) mx
+                       (cons (cond ((fx<= k 0) 0.0) ((num/f64-inf-p mx) (if (f64= (car xs) mx) 1.0 0.0))
+                                   (t (mp/exp (f64- (car xs) mx)))) acc))))
+  ;; Sums f64 values left to right.
+  (def- sum-f64 ((xs (list f64)) (acc f64)) -> f64 (if (null xs) acc (sum-f64 (cdr xs) (f64+ acc (car xs)))))
+  ;; Divides every weight by the row sum, keeping masked zeros exactly zero.
+  (def- normalize ((xs (list f64)) (total f64) (acc (list f64))) -> (list f64)
+    (if (null xs) (reverse acc) (normalize (cdr xs) total (cons (f64/ (car xs) total) acc))))
+  ;; Softmax over the first kv-len keys only; masked lanes skip the max/sum and kv-len = 0 gives all zeros.
+  (def xattn-masked-softmax ((scores (list f64)) (kv-len i64)) -> (list f64)
+    (if (or (fx< kv-len 0) (fx> kv-len (length scores)))
+      (error (cat "xattn-masked-softmax: kv-len " (str kv-len) " outside [0, " (str (length scores)) "]"))
+      (let ((mx (softmax-max scores kv-len (num/f64-ninf))))
+        (if (f64= mx (num/f64-ninf)) (zeros (length scores) nil)
+          (let ((w (softmax-weights scores kv-len mx nil))) (normalize w (sum-f64 w 0.0) nil)))))))
