@@ -21,10 +21,10 @@
     (let* ((x (byte b p)) (v (fx+ acc (fxshl (fxand x 127) sh))))
       (if (fx= (fxand x 128) 0) (cons v (fx+ p 1)) (read-uleb b (fx+ p 1) (fx+ sh 7) v)))))
 
-;; Walk Wasm32 sections verifying exact EOF, 0 host imports (id=2), and 0 custom sections (id=0).
-(def- check-wasm-sections ((b str) (p i64) (n i64)) -> bool
+;; Walk sections through exact EOF, requiring 25 exports and no host imports or custom sections.
+(def- check-wasm-sections ((b str) (p i64) (n i64) (exports-ok bool)) -> bool
   (if (fx>= p n)
-    (fx= p n)
+    (and (fx= p n) exports-ok)
     (let* ((id (byte b p))
            (sz (read-uleb b (fx+ p 1) 0 0))
            (body (cdr sz))
@@ -33,13 +33,14 @@
         ((fx> next n) nil)
         ((fx= id 0) nil)
         ((and (fx= id 2) (not (fx= (car (read-uleb b body 0 0)) 0))) nil)
-        (t (check-wasm-sections b next n))))))
+        ((fx= id 7) (and (fx= (car (read-uleb b body 0 0)) 25) (check-wasm-sections b next n t)))
+        (t (check-wasm-sections b next n exports-ok))))))
 
 ;; Shipped web_codec.wasm size budgets: raw bytes and `gzip -9n` bytes (the transfer size browsers fetch).
-(def- web-codec-raw-max () -> i64 96500)
+(def- web-codec-raw-max () -> i64 95771)
 
-;; Shipped web_codec.wasm gz9 budget (40 KiB).
-(def- web-codec-gz9-max () -> i64 39400)
+;; Shipped web_codec.wasm gz9 budget, strictly below 39,395 bytes.
+(def- web-codec-gz9-max () -> i64 39394)
 
 ;; Enforce the raw budget, then the gz9 budget: gzip -9n writes dst into a temp file (paths passed as positional sh
 ;; arguments, never interpolated into shell source), whose zero exit status and positive byte size are checked
@@ -76,9 +77,9 @@
         (if (and (fx>= (len b) 8)
                  (fx= (byte b 0) 0) (fx= (byte b 1) 97) (fx= (byte b 2) 115) (fx= (byte b 3) 109)
                  (fx= (byte b 4) 1) (fx= (byte b 5) 0) (fx= (byte b 6) 0) (fx= (byte b 7) 0)
-                 (check-wasm-sections b 8 (len b)))
+                 (check-wasm-sections b 8 (len b) nil))
           (check-wasm-budget dst (len b))
-          (progn (print-err "[FAIL] web_host_wasm_test: invalid header, non-zero imports, or custom section present") 1))))))
+          (progn (print-err "[FAIL] web_host_wasm_test: invalid Wasm header or sections") 1))))))
 
 ;; Emit native parity driver header (module imports, chk helper) and pure scalar export checks.
 (def- native-driver-scalars-src () -> str
@@ -220,9 +221,10 @@
     "    (chk (fx= (wctl/web-ctl 18 buf 21 st out 128) 1) \"ctl op18 short span false\")\n"
     "    (chk (fx= (ffi-read-u8 out 0) 1) \"ctl op18 false tag\")\n"
     "    (chk (fx= (wctl/web-ctl-i 1 16 0) 1) \"ctl-i op write\")\n"
-    "    (chk (and (fx= (wctl/web-ctl-i 4 2 0) -1) (fx= (wctl/web-ctl-i 5 1 0) -1) (fx= (wctl/web-ctl-i 6 1 0) -1))\n"
-    "         \"ctl-i kinds 4..6 retired (parse-opt is ctl ops 34/37)\")\n"
-    "    (chk (fx= (wctl/web-ctl-i 7 1 34) -1) \"ctl-i kind 7 retired (sync policy is ctl op 36)\")\n"
+    "    (chk (and (fx= (wctl/web-ctl-i 4 13 0) -1) (fx= (wctl/web-ctl-i 4 14 0) 14)\n"
+    "              (fx= (wctl/web-ctl-i 5 30 1024) 4096) (fx= (wctl/web-ctl-i 6 1 0) -1))\n"
+    "         \"ctl-i kind 4 ABI negotiation, kind 5 I/O plan, kind 6 retired\")\n"
+    "    (chk (fx= (wctl/web-ctl-i 7 1 34) -1) \"ctl-i kind 7 retired (sync policy is ctl op 54)\")\n"
     "    (ffi-zeroize! buf 64)\n"
     "    (ffi-write-u8 buf 0 7) (wc/write-u32-le! buf 1 3)\n"
     "    (ffi-write-u8 buf 5 6) (wc/write-u32-le! buf 6 24)\n"
@@ -251,22 +253,26 @@
     "    (chk (fx= (wctl/web-ctl 34 buf 7 st out 128) -1) \"ctl trunc list op34\")\n"
     "    (ffi-write-u8 buf 0 7) (wc/write-u32-le! buf 1 0)\n"
     "    (chk (and (fx= (wctl/web-ctl 0 buf 5 st out 128) 5) (fx= (ffi-read-u8 out 0) 9)\n"
-    "              (fx= (ffi-read-u32 out 1) 13)) \"ctl op0 ABI probe MvU32 13\")\n"
+    "              (fx= (ffi-read-u32 out 1) 14)) \"ctl op0 ABI probe MvU32 14\")\n"
     "    (ffi-write-u8 buf 0 6)\n"
     "    (wc/write-u32-le! buf 1 4)\n"
     "    (wc/write-u32-le! buf 5 0)\n"
-    "    (chk (and (fx= (wctl/web-ctl 52 buf 9 st out 43) 0) (fx= (ffi-read-u32 out 1) 13)\n"
-    "              (fx= (wctl/web-ctl 52 buf 8 st out 43) -1) (fx= (wctl/web-ctl 52 buf 9 st out 44) -1))\n"
-    "         \"op52 exact name prefix, read-only, rejects truncation and unknown origin\")\n"
+    "    (chk (and (fx= (wctl/web-ctl 107 buf 9 st out 43) 5) (fx= (ffi-read-u32 out 1) 14)\n"
+    "              (fx= (wctl/web-ctl 107 buf 8 st out 43) -1) (fx= (wctl/web-ctl 105 buf 9 st out 43) -1))\n"
+    "         \"op 43 reply check: exact name prefix, read-only, rejects truncation and another origin\")\n"
     "    (wc/write-u32-le! buf 5 4294967295)\n"
-    "    (chk (fx= (wctl/web-ctl 52 buf 9 st out 43) -1) \"op52 oversized count\")\n"
+    "    (chk (fx= (wctl/web-ctl 107 buf 9 st out 43) -1) \"op 43 reply oversized count\")\n"
+    "    (ffi-write-u8 buf 0 7) (wc/write-u32-le! buf 1 0)\n"
+    "    (chk (and (fx= (wctl/web-ctl 36 buf 5 st out 128) -1) (fx= (wctl/web-ctl 51 buf 5 st out 128) -1)\n"
+    "              (fx= (wctl/web-ctl 52 buf 5 st out 128) -1) (fx= (wctl/web-ctl 53 buf 5 st out 128) -1))\n"
+    "         \"retired ops 36 and 51..53 answer -1\")\n"
     "    (w-list buf 0 0)\n"
     "    (chk (fx= (wctl/web-ctl 23 buf 5 st out 128) -1) \"retired single-log replay op\")\n"
     "    (let ((p (w-num buf (w-int buf (w-tag buf (w-list buf 0 3) 1) 2097152) 1094713344)))\n"
     "      (chk (fx= (out-int out (wctl/web-ctl 38 buf p st out 128)) -2) \"stream 2 MiB segment\")\n"
-    "      (chk (fx= (wctl/web-ctl 53 out 9 st buf p) 0) \"verified stream plan\")\n"
+    "      (chk (fx= (wctl/web-ctl 102 out 9 st buf p) 0) \"verified stream plan\")\n"
     "      (ffi-write-i64 out 1 2097152)\n"
-    "      (chk (fx= (wctl/web-ctl 53 out 9 st buf p) -1) \"reject forged whole read\")\n"
+    "      (chk (fx= (wctl/web-ctl 102 out 9 st buf p) -2) \"reject forged whole read\")\n"
     "      (chk (fx= (out-int out (wctl/web-ctl 38 buf (fx- p 1) st out 128)) -1) \"short size\")\n"
     "      (ffi-write-u8 buf 5 2)\n"
     "      (chk (fx= (out-int out (wctl/web-ctl 38 buf p st out 128)) 2097152) \"whole envelope\"))\n"
@@ -354,8 +360,11 @@
     "         (p (w-int b (w-tag b (w-int b (w-tag b p 0) 0) 0) 0)))\n"
     "    (if (fx> (wctl/web-ctl 32 b p sc o 4608) 0) 1 -1)))\n"
     "(def- sp ((b int) (o int) (sc int) (db i64) (rq i64) (kr i64) (vr i64) (ki i64) (vi i64)) -> i64 !ffi\n"
-    "  (let ((p (w-tag b (w-any b (w-any b (w-tag b (w-tag b (w-list b 0 5) db) rq) kr vr) ki vi) 0)))\n"
-    "    (out-int o (wctl/web-ctl 36 b p sc o 128))))\n"
+    "  (let* ((p (w-tag b (w-any b (w-any b (w-tag b (w-tag b (w-list b 0 5) db) rq) kr vr) ki vi) 0))\n"
+    "         (r (wctl/web-ctl 54 b p sc o 128)) (ok (ffi-read-u8 o 12)) (hi (ffi-read-u32 o 25)))\n"
+    "    (cond ((and (fx= r 44) (fx= ok 2)) (fx+ (ffi-read-u32 o 24) (fx* 256 (ffi-read-u32 o 40))))\n"
+    "          ((not (and (fx= r 29) (fx= ok 1))) -999) ((fx= hi 3220176896) -1) ((fx= hi 3221225472) -2)\n"
+    "          ((fx= hi 3221749760) -3) ((fx= hi 3222274048) -4) (t -999))))\n"
     "(def- sk ((b int) (o int) (sc int) (lo i64) (hi i64)) -> i64 !ffi\n"
     "  (let* ((p (w-int b (w-list b 0 3) 1)) (_ (ffi-zeroize! (ffi-ptr-add b p) 14)) (_ (ffi-write-u8 b p 6))\n"
     "         (_ (wc/write-u32-le! b (fx+ p 1) 9)))\n"
@@ -415,15 +424,15 @@
     "    (chk (fx= (rec b o sc 4 1072693248 3 4096 6) -1) \"op11 bytes edId rejected\")\n"
     "    (chk (and (fx= (qs b o sc 3 0) 1) (fx= (qs b o sc 4 0) -1)) \"op32 tid bigint/Number\")\n"
     "    (chk (and (fx= (qs b o sc 3 3) 1) (fx= (qs b o sc 3 4) -1)) \"op32 projection bigint ok, Number rejected\")\n"
-    "    (chk (fx= (sp b o sc 2 0 3 0 0 0) 513) \"op36 sealed role 0n defaults\")\n"
-    "    (chk (fx= (sp b o sc 2 0 4 1072693248 0 0) 258) \"op36 role Number 1\")\n"
-    "    (chk (fx= (sp b o sc 2 0 4 0 4 0) -3) \"op36 inDir Number 0 invalid\")\n"
-    "    (chk (fx= (sp b o sc 2 0 4 1073741824 0 0) -1) \"op36 role 2 rejected\")\n"
-    "    (chk (and (fx= (sp b o sc 2 1 3 0 0 0) -2) (fx= (sp b o sc 1 2 3 0 0 0) -4)) \"op36 downgrade/upgrade\")\n"
-    "    (chk (fx= (sp b o sc 1 0 3 0 0 0) 0) \"op36 plaintext\")\n"
-    "    (chk (fx= (sp b o sc 2 0 3 0 4 3221225472) -3) \"op36 explicit Number -2 is not the null sentinel\")\n"
+    "    (chk (fx= (sp b o sc 2 0 3 0 0 0) 513) \"op54 sealed role 0n defaults\")\n"
+    "    (chk (fx= (sp b o sc 2 0 4 1072693248 0 0) 258) \"op54 role Number 1\")\n"
+    "    (chk (fx= (sp b o sc 2 0 4 0 4 0) -3) \"op54 inDir Number 0 invalid\")\n"
+    "    (chk (fx= (sp b o sc 2 0 4 1073741824 0 0) -1) \"op54 role 2 rejected\")\n"
+    "    (chk (and (fx= (sp b o sc 2 1 3 0 0 0) -2) (fx= (sp b o sc 1 2 3 0 0 0) -4)) \"op54 downgrade/upgrade\")\n"
+    "    (chk (fx= (sp b o sc 1 0 3 0 0 0) 0) \"op54 plaintext\")\n"
+    "    (chk (fx= (sp b o sc 2 0 3 0 4 3221225472) -3) \"op54 explicit Number -2 is not the null sentinel\")\n"
     "    (chk (and (fx= (sp b o sc 2 0 3 0 4 1072693248) 513) (fx= (sp b o sc 2 0 3 0 4 1073741824) 514))\n"
-    "         \"op36 explicit inDir 1/2\")\n"
+    "         \"op54 explicit inDir 1/2\")\n"
     "    (chk (fx= (wctl/web-ctl 35 b 5 sc o 128) -1) \"no op 35\")\n"
     "    (chk (fx= (sk b o sc 4294967295 3275751423) -9007199254740991) \"Number -(2^53-1) decodes exactly\")\n"
     "    (chk (and (fx= (sk b o sc 0 2146435072) 0) (fx= (sk b o sc 0 4293918720) 0)\n"
@@ -653,6 +662,16 @@
     "         \"op19 log true/-1n/-1/1.5 unreadable\")\n"
     "    (chk (fx= (insp b o sc 5 2 2 0 0) 5) \"op19 ignores flags past the declared count\")\n"
     "    (chk (fx= (insp b o sc 6 2 0 0 0) 1) \"op19 reads the last declared flag\")\n"
+    "    (chk (and (fx= (insp b o sc 13 255 0 0 0) -1) (fx= (insp b o sc 10 0 255 0 0) -1))\n"
+    "         \"op19 rejects undecodable tags before and at log size\")\n"
+    "    (chk (and (fx= (insp b o sc 13 0 0 0 0) 5) (fx= (ffi-read-u8 b 59) 1))\n"
+    "         \"op19 postCreate MvFalse is the last byte\")\n"
+    "    (ffi-write-u8 b 59 255)\n"
+    "    (chk (fx= (wctl/web-ctl 19 b 60 sc o 4608) -1) \"op19 rejects an undecodable postCreate tag\")\n"
+    "    (chk (fx= (wctl/web-ctl 19 b 59 sc o 4608) -1) \"op19 rejects a declared but missing postCreate\")\n"
+    "    (chk (and (fx= (wctl/web-ctl 19 b 1 sc o 4608) -1) (fx= (wctl/web-ctl 19 b 2 sc o 4608) -1)\n"
+    "              (fx= (wctl/web-ctl 19 b 3 sc o 4608) -1) (fx= (wctl/web-ctl 19 b 4 sc o 4608) -1))\n"
+    "         \"op19 spans shorter than a list header answer -1\")\n"
     "    (ffi-free-buf b 1024) (ffi-free-buf o 4608) (ffi-free-buf sc 196608) 0))\n"))
 
 ;; Emit native Alien parity driver exercising web_host_codec, web_host_state, and adm_web_ctl exports.

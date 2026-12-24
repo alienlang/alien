@@ -1,5 +1,5 @@
 /**
- * AlienDB Mobile Web SDK: ABI 13 `web_codec.wasm` (0 imports) owns framing, validation and planning.
+ * AlienDB Mobile Web SDK: ABI 14 `web_codec.wasm` (0 imports) owns framing, validation and planning.
  * JS maps MvRec and MvU32 replies to objects and Numbers.
  */
 export const ADMP_VERSION = 1, ADMP_HEADER_BYTES = 16, ADMP_MIN_BYTES = 21, ADMQ_MAX_BYTES = 16777216;
@@ -150,18 +150,11 @@ const teardownWc = (c) => {
 };
 function instantiateWebCodecMod(src) {
   const { mod, e } = instantiateZeroImportMod(src, 'web_codec.wasm', WC_FNS);
+  let version;
+  try { version = e.adm_web_ctl_i(4, 14, 0); } catch {}
+  if (version !== 14) throw dbErr('unsupported-platform', 'web_codec.wasm: incompatible ctl ABI');
   const [ioPtr, outPtr] = allocDisjointPair(e, WC_IO_CAP, WC_OUT_CAP, 'scratch alloc', 'out alloc');
-  const w = { mod, e, ioPtr, ioCap: WC_IO_CAP, outPtr, outCap: WC_OUT_CAP };
-  // Op 0: require the reply verifiers before replacing the current codec.
-  let r = -1;
-  try {
-    wcU8(w, ioPtr, 5).set([7, 0, 0, 0, 0]);
-    r = e.adm_web_ctl(0, ioPtr, 5, ioPtr + WC_CTL_IN_CAP, outPtr, WC_OUT_CAP);
-    const o = wcU8(w, outPtr, 5);
-    if (r === 5 && o[0] === 9 && readU32LE(o, 1) === 13) return w;
-  } catch {}
-  teardownWc(w);
-  throw dbErr('unsupported-platform', `web_codec.wasm: incompatible ctl ABI (${r})`);
+  return { mod, e, ioPtr, ioCap: WC_IO_CAP, outPtr, outCap: WC_OUT_CAP };
 }
 export function initWebCodec(src) {
   if (!src && src !== null) return false;
@@ -215,37 +208,31 @@ function wcWithBuf(w, n, fn, maxStatic = w.ioCap) {
   try { return fn(ptr, n, inSt); }
   finally { if (!inSt.aliased) { zeroSpan(w.e, ptr, n, n); safeFree(w.e, ptr, n); } }
 }
-function wcCtlExec(w, op, inP, inCap, inSt, bLen, needOut, dst) {
-  const dynOut = needOut > w.outCap, outCap = dynOut ? needOut : w.outCap, scP = w.ioPtr + WC_CTL_IN_CAP;
+function wcCtlExec(w, op, inP, inCap, inSt, bLen, dst) {
+  const needOut = Math.min(ADMQ_MAX_BYTES, Math.max(0, w.e.adm_web_ctl_i(5, op, bLen)));
+  const dynOut = needOut > w.outCap, outCap = dynOut ? needOut : w.outCap;
+  const scP = w.ioPtr + WC_CTL_IN_CAP;
   const outP = !dynOut ? w.outPtr : allocDyn(w, outCap, [[w.ioPtr, w.ioCap], [w.outPtr, w.outCap]]
     .concat(inP === w.ioPtr ? [] : [[inP, inCap, inSt]]), 'ctlOut');
   const copies = [];
   let r = -1, ok = false;
   try {
-    const checkPlan = op === 20 && bLen >= 5 && readU32LE(wcU8(w, inP, 5), 1) === 9;
     r = w.e.adm_web_ctl(op, inP, bLen, scP, outP, outCap);
     if (!Number.isInteger(r) || r > outCap) throw dbErr('protocol-error', 'ctl output overflow');
     if (r <= 0) return r < 0 ? undefined : null;
-    const prefix = op >= 40 && op <= 50 && op !== 44 && op !== 48;
-    const seal = prefix || op === 17 || op === 48;
-    if ((seal || checkPlan) && w.e.adm_web_ctl(seal ? 52 : 51, outP, r, scP, inP, seal ? op : bLen) !== 0)
-      throw dbErr('protocol-error', 'invalid ctl reply');
-    if (op === 38 && w.e.adm_web_ctl(53, outP, r, scP, inP, bLen) !== 0) return undefined;
-    const raw = wcU8(w, outP, r);
-    if (dst) {
-      if (!prefix) throw dbErr('protocol-error', 'seal prefix');
-      ok = true; // Dst errors keep the codec.
-      const n = r - 5, body = new U8(sub8(raw, 5, n)); // Own before dst() can reenter.
-      try {
-        const to = dst(); // set() checks the intrinsic length.
-        try { if (to instanceof Uint8Array) return Uint8Array.prototype.set.call(to, body), n; } catch {}
-        throw dbErr('capacity-exceeded', 'seal dst');
-      } finally { body.fill(0); }
-    }
-    const { val, next } = decodeTrustedMv(raw, 0, r, 0, copies);
+    const checked = w.e.adm_web_ctl(op + 64, outP, r, scP, inP, bLen);
+    if (checked === -2 && op === 38) return undefined;
+    if (checked !== 0 && !(checked >= 5 && checked === r - 4)) throw dbErr('protocol-error', 'invalid ctl reply');
+    const { val, next } = decodeTrustedMv(wcU8(w, outP, r), 0, r, 0, copies);
     if (next !== r) throw dbErr('protocol-error', 'mv trailing bytes');
+    if (dst && (checked === 0 || !(val instanceof U8))) throw dbErr('protocol-error', 'seal prefix');
     ok = true;
-    return val;
+    if (!dst) return val;
+    try {
+      const to = dst(); // val owns its bytes before dst() can reenter.
+      try { if (to instanceof U8) return Uint8Array.prototype.set.call(to, val), checked - 1; } catch {}
+      throw dbErr('capacity-exceeded', 'seal dst');
+    } finally { val.fill(0); }
   } catch (err) {
     copies.forEach((b) => b.fill(0));
     if (!ok) _wc = null;
@@ -259,11 +246,8 @@ function wcCtlExec(w, op, inP, inCap, inSt, bLen, needOut, dst) {
 }
 export function wcCtl(op, args, lim = ADMQ_MAX_BYTES - 20, dst = null) {
   const max = ADMQ_MAX_BYTES - 20, end = Number.isFinite(lim) && lim > 0 ? Math.min(lim, max) : max;
-  return withWire(args, end, false, (w, p, n, cap, st) => {
-    // Op 20 writes <= 61 B per >= 95 B edition, op 30 adds <= 27 B per >= 31 B column.
-    const size = [17, 20, 30, 32].includes(op) ? Math.min(ADMQ_MAX_BYTES, n * (op === 30 ? 2 : 1) + 2048) : 0;
-    return wcCtlExec(w, op, p, cap, st, n, size, dst);
-  });
+  if (!isIntIn(op, 0, 63)) return undefined;
+  return withWire(args, end, false, (w, p, n, cap, st) => wcCtlExec(w, op, p, cap, st, n, dst));
 }
 // Caller value errors yield null; the 64 KiB schema/query and 4 KiB default input caps bound Wasm memory.
 export function wcCtlIn(op, args, dst = null) {
@@ -512,30 +496,30 @@ export function mvHeapCharge(v, cap = ADMP_MAX_HEAP_BYTES) {
   const eff = Math.min(cap, ADMP_MAX_HEAP_BYTES), r = heapLeft(v, 1, eff - ADMP_VALUE_CHARGE);
   return r < 0 ? cap + 1 : eff - r;
 }
-function encodeMsg(isReq, code, body) {
-  const lim = isReq ? ADMQ_MAX_BYTES : ADMR_MAX_BYTES;
-  if (isReq ? !admqOpValid(code) : !admrStatusValid(code)) throwProtoErr(6);
-  return withWire(body, lim - 20, true, (w, p, n, cap) => {
-    const rc = w.e.adm_web_admp_frame(isReq ? 1 : 0, code, p, n, cap);
+const codecLimit = (req) => req ? ADMQ_MAX_BYTES : ADMR_MAX_BYTES;
+function encodeMsg(req, code, body) {
+  if (req ? !admqOpValid(code) : !admrStatusValid(code)) throwProtoErr(6);
+  return withWire(body, codecLimit(req) - 20, true, (w, p, n, cap) => {
+    const rc = w.e.adm_web_admp_frame(req, code, p, n, cap);
     if (rc < 0) throwProtoErr(-rc);
     return wcU8(w, p, n + 20).slice();
   });
 }
-export const admqEncode = (op, b) => encodeMsg(true, op, b), admrEncode = (st, b) => encodeMsg(false, st, b);
-const chkMsgLen = (n, lim) => { if (n > lim) throwProtoErr(1); if (n < ADMP_MIN_BYTES) throwProtoErr(2); };
-function decodeMsg(raw, isReq, budget = ADMP_MAX_HEAP_BYTES) {
+export const admqEncode = (op, b) => encodeMsg(1, op, b), admrEncode = (st, b) => encodeMsg(0, st, b);
+const chkMsgLen = (n, req) => { if (n > codecLimit(req)) throwProtoErr(1); if (n < ADMP_MIN_BYTES) throwProtoErr(2); };
+function decodeMsg(raw, req, budget) {
   if (!(raw instanceof Uint8Array)) throwProtoErr(2);
-  const lim = isReq ? ADMQ_MAX_BYTES : ADMR_MAX_BYTES; chkMsgLen(lenOf.call(raw), lim);
-  const snap = toOwnedBytes(raw), n = lenOf.call(snap); chkMsgLen(n, lim);
+  chkMsgLen(lenOf.call(raw), req);
+  const snap = toOwnedBytes(raw), n = lenOf.call(snap); chkMsgLen(n, req);
   const effB = !Number.isSafeInteger(budget) || budget < 0 ? -1 : Math.min(budget, ADMP_MAX_HEAP_BYTES);
   const rc = wcCall((w) => wcWithBuf(w, n, (p) => {
-    wcU8(w, p, n).set(snap); return w.e.adm_web_admp_validate(isReq ? 1 : 0, p, n, effB);
+    wcU8(w, p, n).set(snap); return w.e.adm_web_admp_validate(req, p, n, effB);
   }));
   if (rc < 0) throwProtoErr(-rc);
   return { code: readU32LE(snap, 12), body: decodeTrustedMv(snap, 16).val };
 }
-export const admqDecode = (r, b = ADMP_MAX_HEAP_BYTES) => decodeMsg(r, true, b);
-export const admrDecode = (r, b = ADMP_MAX_HEAP_BYTES) => decodeMsg(r, false, b);
+export const admqDecode = (r, b = ADMP_MAX_HEAP_BYTES) => decodeMsg(r, 1, b);
+export const admrDecode = (r, b = ADMP_MAX_HEAP_BYTES) => decodeMsg(r, 0, b);
 const chkS = (s, max) => s !== '' && isWellFormedStr(s, max);
 // Reject empty, ill-formed or over-limit names before reading Wasm scratch.
 const strCtl = (op, k, s, max) => (requireWc(), chkS(s, max) ? wcCtl(op, op < 6 ? [k, s] : [s]) : undefined);
@@ -654,12 +638,10 @@ export function clampFreeSpace(q, u, w = 0n) {
   const sat = (x) => (x > U60_MAX ? U60_MAX : x), free = q > u ? sat(q - u) : 0n;
   return wcCall((c) => c.e.adm_web_clamp_free(free, 0n, sat(w)));
 }
-// Wasm op 36 resolves role (0/1 bigint or Number), reqSealed (non-bool is unset) and null/1/2 (else invalid) dirs.
-export function checkSyncPolicy(dbS, reqS, role, inD, outD) {
-  const args = [Boolean(dbS), typeof reqS === 'boolean' ? reqS : null, role, inD ?? null, outD ?? null];
-  const r = Number(wcCtlIn(36, args) ?? -1);
-  return r >= 0 ? { ok: true, inDir: r & 255, outDir: r >>> 8 } : { ok: false, rc: r };
-}
+// The sync policy record is produced by Wasm; JS only normalizes values that cannot be sent on the wire.
+export const checkSyncPolicy = (dbS, reqS, role, inD, outD) =>
+  wcCtlIn(54, [Boolean(dbS), typeof reqS === 'boolean' ? reqS : null, role, inD ?? null, outD ?? null])
+    ?? { ok: false, rc: -1 };
 export const RPC_SPEC = [
   'newId flush stats poll',
   'query:spec search:req vectorSearch:req maintain:args setSegFormat:segFormat syncStep:req syncAbort:peerId',
