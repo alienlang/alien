@@ -843,6 +843,32 @@
   (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
         "--file" src "--out-obj" out))
 
+;; Use the same layout object flags for prebuilt archives and timed full rebuilds.
+(def- layout-leaf-cmd ((tgt str) (out str)) -> (list str)
+  (append (list "build/alien" "--alien-s" "--hidden" "--target" tgt)
+          (if (equal tgt "aarch64-apple-ios") (list "--minos" "17.0") nil)
+          (list "-O2" "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" out)))
+
+;; Share the exact clean outputs and compile/link sequence across wall-time and instruction trials.
+(def- linux-full-plan ((tgt str) (d str) (emit str) (src str) (c-file str) (clang str) (bin str) (release bool))
+  -> (tuple (list str) (list (list str)))
+  (let* ((core (cat d "/fs_am_core_leaf_s.o")) (aot (cat d "/fs_am_core_aot_leaf_s.o"))
+         (layout (cat d "/fs_am_layout_leaf_s.o")) (reload (cat d "/fs_am_core_reload_leaf_s.o"))
+         (objs (append (list core aot layout) (if release nil (list reload))))
+         (flags (if release (list "-O2" "-ffunction-sections" "-fdata-sections" "-Wl,--gc-sections"
+                                  "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY") (list "-O0")))
+         (link (append (list clang "-std=c11") flags
+                       (list "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT" "tests/touch/test_native_codegen_oracle.c"
+                         c-file)
+                       (if release (core-oracle-aot-srcs) (core-oracle-dbg-srcs)) objs (list "-o" bin))))
+    (vec (append (list c-file) objs (list bin))
+         (append (list (list emit src c-file "app")
+                       (linux-leaf-cmd tgt "lib/touch/am_core_leaf_s.aln" core)
+                       (linux-leaf-cmd tgt "lib/touch/am_core_aot_leaf_s.aln" aot)
+                       (layout-leaf-cmd tgt layout))
+                 (if release nil (list (linux-leaf-cmd tgt "lib/touch/am_core_reload_leaf_s.aln" reload)))
+                 (list link)))))
+
 ;; Assemble each configuration from the same sources as the full link trials.
 (def- build-linux-c11-libs ((work-dir str) (clang str)) -> i64 (!exec !io)
   (let* ((d0 (cat work-dir "/rt_o0"))
@@ -852,6 +878,8 @@
          (o1 (cat work-dir "/am_core_leaf_s.o"))
          (o2 (cat work-dir "/am_core_aot_leaf_s.o"))
          (o3 (cat work-dir "/am_core_reload_leaf_s.o"))
+         (layout-o (cat work-dir "/am_layout_leaf_s.o"))
+         (_ (must-exec (layout-leaf-cmd tgt layout-o) "alien-s am_layout_leaf_s linux"))
          (_ (must-exec (linux-leaf-cmd tgt "lib/touch/am_core_leaf_s.aln" o1) "alien-s am_core_leaf_s linux"))
          (_ (must-exec (linux-leaf-cmd tgt "lib/touch/am_core_aot_leaf_s.aln" o2) "alien-s am_core_aot_leaf_s linux"))
          (_ (must-exec (linux-leaf-cmd tgt "lib/touch/am_core_reload_leaf_s.aln" o3) "alien-s am_core_reload_leaf_s linux"))
@@ -859,8 +887,8 @@
          (rel-srcs (append (core-oracle-aot-srcs) (list "tests/touch/test_native_codegen_oracle.c"))))
     (build-linux-c11-dbg-objs dbg-srcs d0 clang 0)
     (build-linux-c11-rel-objs rel-srcs d2 clang 0)
-    (archive-objects (list "ar") (cat work-dir "/libtouch_o0.a") d0 "obj_" (len dbg-srcs) (list o1 o2 o3))
-    (archive-objects (list "ar") (cat work-dir "/libtouch_o2.a") d2 "obj_" (len rel-srcs) (list o1 o2))
+    (archive-objects (list "ar") (cat work-dir "/libtouch_o0.a") d0 "obj_" (len dbg-srcs) (list o1 o2 layout-o o3))
+    (archive-objects (list "ar") (cat work-dir "/libtouch_o2.a") d2 "obj_" (len rel-srcs) (list o1 o2 layout-o))
     0))
 
 ;; Benchmark wall-time + stripped binary sizes for one AlienTouch workload on Linux x86-64.
@@ -914,30 +942,11 @@
          (c-full-o0 (cat d "/app_c_full_o0"))
          (c-full-o2 (cat d "/app_c_full_o2"))
          (ltgt (linux-host-target))
-         (fs-core (cat d "/fs_am_core_leaf_s.o"))
-         (fs-aot (cat d "/fs_am_core_aot_leaf_s.o"))
-         (fs-rl (cat d "/fs_am_core_reload_leaf_s.o"))
-         (st-c-full-o0 (measure-steps (list c-file fs-core fs-aot fs-rl c-full-o0)
-                         (list (list emit-aot src c-file "app")
-                               (linux-leaf-cmd ltgt "lib/touch/am_core_leaf_s.aln" fs-core)
-                               (linux-leaf-cmd ltgt "lib/touch/am_core_aot_leaf_s.aln" fs-aot)
-                               (linux-leaf-cmd ltgt "lib/touch/am_core_reload_leaf_s.aln" fs-rl)
-                               (append (list clang "-std=c11" "-O0" "-Iext/touch/core"
-                                             "-DAM_ORACLE_MODE_AOT"
-                                             "tests/touch/test_native_codegen_oracle.c" c-file)
-                                       (append (core-oracle-dbg-srcs)
-                                               (list fs-core fs-aot fs-rl "-o" c-full-o0))))
+         (dbg (linux-full-plan ltgt d emit-aot src c-file clang c-full-o0 nil))
+         (rel (linux-full-plan ltgt d emit-aot src c-file clang c-full-o2 t))
+         (st-c-full-o0 (measure-steps (at dbg 0) (at dbg 1)
                          c-full-o0 med-w med-n (cat id " c11 -O0 full")))
-         (st-c-full-o2 (measure-steps (list c-file fs-core fs-aot c-full-o2)
-                         (list (list emit-aot src c-file "app")
-                               (linux-leaf-cmd ltgt "lib/touch/am_core_leaf_s.aln" fs-core)
-                               (linux-leaf-cmd ltgt "lib/touch/am_core_aot_leaf_s.aln" fs-aot)
-                               (append (list clang "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
-                                             "-Wl,--gc-sections" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
-                                             "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT"
-                                             "tests/touch/test_native_codegen_oracle.c" c-file)
-                                       (append (core-oracle-aot-srcs)
-                                               (list fs-core fs-aot "-o" c-full-o2))))
+         (st-c-full-o2 (measure-steps (at rel 0) (at rel 1)
                          c-full-o2 med-w med-n (cat id " c11 -O2 full")))
          (sz-c-full-o2 (strip-elf-size c-full-o2 (cat d "/app_c_full_o2.stripped") (cat id " c11 -O2 full stripped")))
          ;; 3. Swift 6 headless on Linux (-Onone, -O, -Osize + stripped size)
@@ -1082,30 +1091,11 @@
                     pf fast-r (cat id " c11 -O2 app+lib")))
          (sz-c-o2 (strip-elf-size c-bin-o2 (cat d "/app_c_o2.stripped") (cat id " c11 -O2 stripped")))
          (ltgt (linux-host-target))
-         (fs-core (cat d "/fs_am_core_leaf_s.o"))
-         (fs-aot (cat d "/fs_am_core_aot_leaf_s.o"))
-         (fs-rl (cat d "/fs_am_core_reload_leaf_s.o"))
-         (pf-c-full-o0 (measure-perf (list c-file fs-core fs-aot fs-rl c-full-o0)
-                         (list (list emit-aot src c-file "app")
-                               (linux-leaf-cmd ltgt "lib/touch/am_core_leaf_s.aln" fs-core)
-                               (linux-leaf-cmd ltgt "lib/touch/am_core_aot_leaf_s.aln" fs-aot)
-                               (linux-leaf-cmd ltgt "lib/touch/am_core_reload_leaf_s.aln" fs-rl)
-                               (append (list clang "-std=c11" "-O0" "-Iext/touch/core"
-                                             "-DAM_ORACLE_MODE_AOT"
-                                             "tests/touch/test_native_codegen_oracle.c" c-file)
-                                       (append (core-oracle-dbg-srcs)
-                                               (list fs-core fs-aot fs-rl "-o" c-full-o0))))
+         (dbg (linux-full-plan ltgt d emit-aot src c-file clang c-full-o0 nil))
+         (rel (linux-full-plan ltgt d emit-aot src c-file clang c-full-o2 t))
+         (pf-c-full-o0 (measure-perf (at dbg 0) (at dbg 1)
                          pf slow-r (cat id " c11 -O0 full")))
-         (pf-c-full-o2 (measure-perf (list c-file fs-core fs-aot c-full-o2)
-                         (list (list emit-aot src c-file "app")
-                               (linux-leaf-cmd ltgt "lib/touch/am_core_leaf_s.aln" fs-core)
-                               (linux-leaf-cmd ltgt "lib/touch/am_core_aot_leaf_s.aln" fs-aot)
-                               (append (list clang "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
-                                             "-Wl,--gc-sections" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
-                                             "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT"
-                                             "tests/touch/test_native_codegen_oracle.c" c-file)
-                                       (append (core-oracle-aot-srcs)
-                                               (list fs-core fs-aot "-o" c-full-o2))))
+         (pf-c-full-o2 (measure-perf (at rel 0) (at rel 1)
                          pf slow-r (cat id " c11 -O2 full")))
          (sz-c-full-o2 (strip-elf-size c-full-o2 (cat d "/app_c_full_o2.stripped") (cat id " c11 -O2 full stripped")))
          ;; 3. Swift 6 headless on Linux
@@ -1612,6 +1602,7 @@
           (aot-o (cat work-dir "/am_core_aot_leaf_s_ios_arm64.o"))
           (rl-o (cat work-dir "/am_core_reload_leaf_s_ios_arm64.o"))
           (an-o (cat work-dir "/am_anim_leaf_s_ios_arm64.o"))
+          (layout-o (cat work-dir "/am_layout_leaf_s_ios_arm64.o"))
           (uk-o (cat work-dir "/am_uikit_leaf_s_ios_arm64.o")))
       (must-exec (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                        "-O2" "--verify-ir" "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" leaf-o)
@@ -1631,12 +1622,13 @@
       (must-exec (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                        "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_leaf_s.aln" "--out-obj" an-o)
                  "alien-s am_anim_leaf_s ios arm64")
+      (must-exec (layout-leaf-cmd "aarch64-apple-ios" layout-o) "alien-s am_layout_leaf_s ios arm64")
       (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_dbg.a")
         d-dbg "c_" (len (core-ios-uikit-dbg-srcs))
-        (list (cat d-dbg "/AMUIKitHost.o") (cat d-dbg "/main.o") leaf-o uk-o core-o aot-o an-o rl-o))
+        (list (cat d-dbg "/AMUIKitHost.o") (cat d-dbg "/main.o") leaf-o uk-o core-o aot-o an-o layout-o rl-o))
       (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_rel.a")
         d-rel "c_" (len (core-ios-uikit-aot-srcs))
-        (list (cat d-rel "/AMUIKitHost.o") (cat d-rel "/main.o") leaf-o uk-o core-o aot-o an-o)))
+        (list (cat d-rel "/AMUIKitHost.o") (cat d-rel "/main.o") leaf-o uk-o core-o aot-o an-o layout-o)))
     0))
 
 ;; Common iOS UIKit link frameworks.
@@ -1669,8 +1661,9 @@
          (rl-o (cat d "/am_core_reload_leaf_s.o"))
          (uk-o (cat d "/am_uikit_leaf_s.o"))
          (an-o (cat d "/am_anim_leaf_s.o"))
-         (dbg-leaf-objs (list leaf-o uk-o core-o aot-o an-o rl-o))
-         (rel-leaf-objs (list leaf-o uk-o core-o aot-o an-o))
+         (layout-o (cat d "/am_layout_leaf_s.o"))
+         (rel-leaf-objs (list leaf-o uk-o core-o aot-o an-o layout-o))
+         (dbg-leaf-objs (append rel-leaf-objs (list rl-o)))
          (leaf-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                          "-O2" "--verify-ir" "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" leaf-o))
          (uk-cmd (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "--target" "aarch64-apple-ios" "--minos"
@@ -1683,6 +1676,9 @@
                        "-O2" "--verify-ir" "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o))
          (an-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                        "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_leaf_s.aln" "--out-obj" an-o))
+         (layout-cmd (layout-leaf-cmd "aarch64-apple-ios" layout-o))
+         (rel-cmds (list leaf-cmd uk-cmd core-cmd aot-cmd an-cmd layout-cmd))
+         (dbg-cmds (append rel-cmds (list rl-cmd)))
          (c-file (cat d "/fs_app.c"))
          (b-arm-o1 (cat d "/fs_arm_o1"))
          (b-arm-os (cat d "/fs_arm_os"))
@@ -1690,22 +1686,18 @@
          (b-c-o2 (cat d "/fs_c_o2"))
          (arm (list emit-arm64 src ios-o "app" "ios" "wave3"))
          (c11 (list emit-aot src c-file "app"))
-         (st-arm-o1 (measure-steps (list ios-o leaf-o uk-o core-o aot-o an-o rl-o b-arm-o1)
-                      (list arm leaf-cmd uk-cmd core-cmd aot-cmd an-cmd rl-cmd
-                            (ios-full-link "-O1" ios-o main-m b-arm-o1 nil dbg-leaf-objs))
+         (st-arm-o1 (measure-steps (cons ios-o (cons b-arm-o1 dbg-leaf-objs))
+                      (append (list arm) dbg-cmds (list (ios-full-link "-O1" ios-o main-m b-arm-o1 nil dbg-leaf-objs)))
                       b-arm-o1 warm reps (cat id " full arm64 -O1")))
-         (st-arm-os (measure-macho-release (list ios-o leaf-o uk-o core-o aot-o an-o b-arm-os)
-                      (list arm leaf-cmd uk-cmd core-cmd aot-cmd an-cmd
-                            (ios-full-link "-Os" ios-o main-m b-arm-os t rel-leaf-objs))
+         (st-arm-os (measure-macho-release (cons ios-o (cons b-arm-os rel-leaf-objs))
+                      (append (list arm) rel-cmds (list (ios-full-link "-Os" ios-o main-m b-arm-os t rel-leaf-objs)))
                       b-arm-os warm reps (cat id " full arm64 -Os")))
          (tx-arm-os (macho-text-bytes b-arm-os (cat id " full arm64 -Os")))
-         (st-c-o0 (measure-steps (list c-file leaf-o uk-o core-o aot-o an-o rl-o b-c-o0)
-                    (list c11 leaf-cmd uk-cmd core-cmd aot-cmd an-cmd rl-cmd
-                          (ios-full-link "-O0" c-file main-m b-c-o0 nil dbg-leaf-objs))
+         (st-c-o0 (measure-steps (cons c-file (cons b-c-o0 dbg-leaf-objs))
+                    (append (list c11) dbg-cmds (list (ios-full-link "-O0" c-file main-m b-c-o0 nil dbg-leaf-objs)))
                     b-c-o0 warm reps (cat id " full C11 -O0")))
-         (st-c-o2 (measure-macho-release (list c-file leaf-o uk-o core-o aot-o an-o b-c-o2)
-                    (list c11 leaf-cmd uk-cmd core-cmd aot-cmd an-cmd
-                          (ios-full-link "-O2" c-file main-m b-c-o2 t rel-leaf-objs))
+         (st-c-o2 (measure-macho-release (cons c-file (cons b-c-o2 rel-leaf-objs))
+                    (append (list c11) rel-cmds (list (ios-full-link "-O2" c-file main-m b-c-o2 t rel-leaf-objs)))
                     b-c-o2 warm reps (cat id " full C11 -O2")))
          (tx-c-o2 (macho-text-bytes b-c-o2 (cat id " full c11 -O2"))))
     (print (cat "  [macos-ios from-scratch " id "] arm64(-O1/-Os)="

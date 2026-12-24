@@ -21,6 +21,15 @@
  */
 #include "am_runtime.h"
 
+/* am_layout_leaf_s.aln C ABI, per --emit-header. */
+#pragma GCC visibility push(hidden)
+int64_t am_layout_s_flex_positions(const int64_t *sizes, int64_t n, int64_t inner, int64_t gap,
+                                   int64_t justify, int64_t *out);
+int64_t am_layout_s_place_lines(int64_t align, int64_t wrap, int64_t avail, int64_t gap, int64_t *buf, int64_t n);
+#pragma GCC visibility pop
+_Static_assert(AM_OK == 0 && AM_ERR_INVALID == -1 && AM_JUSTIFY_START == 0 && AM_JUSTIFY_CENTER == 1 &&
+               AM_JUSTIFY_END == 2 && AM_JUSTIFY_BETWEEN == 3 && AM_JUSTIFY_AROUND == 4 && AM_JUSTIFY_EVENLY == 5,
+               "layout leaf ABI");
 /* ========================================================================= */
 /* Flexbox kernel (exported for kernel differential tests)                   */
 /* ========================================================================= */
@@ -63,16 +72,6 @@ static uint64_t fx_weight(const AmFlexItem *it, bool positive) {
 static int64_t fx_target(const AmFlexItem *it, bool positive, uint64_t mag, uint64_t sum_w) {
     uint64_t delta = am_muldiv_floor_u64(mag, fx_weight(it, positive), sum_w);
     return positive ? fx_add_u64_sat(it->base, delta) : fx_sub_u64_sat(it->base, delta);
-}
-
-static int64_t fx_mul_u32_sat(int64_t a, uint32_t b) {
-    if (a == 0 || b == 0U) return 0;
-    uint64_t mag = am_abs_u64(a), ub = (uint64_t)b;
-    if (a > 0) return (mag > (uint64_t)INT64_MAX / ub) ? INT64_MAX : (int64_t)(mag * ub);
-    uint64_t neg_lim = (uint64_t)INT64_MAX + 1ULL;
-    if (mag > neg_lim / ub) return INT64_MIN;
-    uint64_t prod = mag * ub;
-    return (prod >= neg_lim) ? INT64_MIN : -(int64_t)prod;
 }
 
 int am_flex_resolve(const AmFlexItem *items, uint32_t n, int64_t inner, int64_t total_gaps,
@@ -175,43 +174,7 @@ int am_flex_resolve(const AmFlexItem *items, uint32_t n, int64_t inner, int64_t 
 
 int am_flex_positions(const int64_t *sizes, uint32_t n, int64_t inner, int64_t gap,
                       uint8_t justify, int64_t *out) {
-    if (n == 0U) return AM_OK;
-    if (sizes == NULL || out == NULL) return AM_ERR_INVALID;
-    int64_t used = fx_mul_u32_sat(gap, n - 1U);
-    for (uint32_t i = 0; i < n; ++i) used = am_sat_add_i64(used, sizes[i]);
-    int64_t left = am_sat_sub_i64(inner, used);
-    if (left < 0) left = 0;
-    if (left > 0 && ((justify == AM_JUSTIFY_BETWEEN && n >= 2U) || justify == AM_JUSTIFY_EVENLY)) {
-        bool even = (justify == AM_JUSTIFY_EVENLY);
-        int64_t k = even ? ((int64_t)n + 1) : (int64_t)(n - 1U);
-        int64_t slot = left / k, r = left % k;
-        int64_t pos = even ? (slot + (0 < r ? 1 : 0)) : 0;
-        for (uint32_t i = 0; i < n; ++i) {
-            out[i] = pos;
-            int64_t rem = ((int64_t)(even ? i + 1U : i) < r) ? 1 : 0;
-            pos = am_sat_add_i64(pos, am_sat_add_i64(sizes[i], am_sat_add_i64(gap, am_sat_add_i64(slot, rem))));
-        }
-        return AM_OK;
-    }
-    if (justify == AM_JUSTIFY_AROUND && left > 0) {
-        int64_t slot = left / (int64_t)n, r = left % (int64_t)n;
-        int64_t pos = (slot + (0 < r ? 1 : 0)) / 2;
-        for (uint32_t i = 0; i < n; ++i) {
-            int64_t si = slot + ((int64_t)i < r ? 1 : 0);
-            out[i] = pos;
-            if (i + 1U < n) {
-                int64_t sn = slot + ((int64_t)(i + 1U) < r ? 1 : 0);
-                pos = am_sat_add_i64(pos, am_sat_add_i64(sizes[i], am_sat_add_i64(gap, am_sat_add_i64(si - si / 2, sn / 2))));
-            }
-        }
-        return AM_OK;
-    }
-    int64_t pos = (justify == AM_JUSTIFY_CENTER) ? (left / 2) : (justify == AM_JUSTIFY_END ? left : 0);
-    for (uint32_t i = 0; i < n; ++i) {
-        out[i] = pos;
-        pos = am_sat_add_i64(pos, am_sat_add_i64(sizes[i], gap));
-    }
-    return AM_OK;
+    return (int)am_layout_s_flex_positions(sizes, n, inner, gap, justify, out);
 }
 
 /* ========================================================================= */
@@ -899,54 +862,6 @@ static int lay_flex_tmp(Lay *L, uint32_t n, FlexTmp *t) {
     return AM_OK;
 }
 
-/* Cross-axis line placement (align-content + WRAP_REVERSE) shared by wrapped HSTACK/VSTACK.
- * Zero division-by-zero: nlines == 0 returns immediately; SPACE_BETWEEN with nlines <= 1
- * yields offset 0, gap 0. */
-static void lay_place_lines(uint8_t ac, uint8_t wrap, int64_t cross_avail, int64_t gap,
-                            const int64_t *line_sizes, uint32_t nlines,
-                            int64_t *out_pos, int64_t *out_sz) {
-    if (nlines == 0U) return;
-    int64_t sum = 0;
-    for (uint32_t l = 0U; l < nlines; ++l) {
-        out_sz[l] = line_sizes[l];
-        sum += line_sizes[l];
-    }
-    int64_t used = sum + gap * (int64_t)(nlines - 1U);
-    int64_t extra = cross_avail - used;
-    if (ac == 5U /* STRETCH */ && extra > 0) {
-        int64_t q = extra / (int64_t)nlines;
-        int64_t r = extra % (int64_t)nlines;
-        for (uint32_t l = 0U; l < nlines; ++l) {
-            out_sz[l] += q + ((int64_t)l < r ? 1 : 0);
-        }
-        extra = 0;
-    }
-    int64_t start = 0;
-    int64_t step_gap = gap;
-    int64_t rem = 0;
-    if (extra > 0) {
-        if (ac == 1U /* CENTER */) {
-            start = extra / 2;
-        } else if (ac == 2U /* END */) {
-            start = extra;
-        } else if (ac == 3U /* SPACE_BETWEEN */ && nlines > 1U) {
-            step_gap = gap + extra / (int64_t)(nlines - 1U);
-            rem = extra % (int64_t)(nlines - 1U);
-        } else if (ac == 4U /* SPACE_AROUND */) {
-            int64_t slot = extra / (int64_t)nlines;
-            start = slot / 2;
-            step_gap = gap + slot;
-            rem = extra % (int64_t)nlines;
-        }
-    }
-    int64_t cur = start;
-    for (uint32_t ord = 0U; ord < nlines; ++ord) {
-        uint32_t l = (wrap == 2U /* WRAP_REVERSE */) ? (nlines - 1U - ord) : ord;
-        out_pos[l] = cur;
-        cur += out_sz[l] + step_gap + ((int64_t)ord < rem ? 1 : 0);
-    }
-}
-
 static void lay_mirror_rtl_children(Lay *L, uint32_t idx) {
     AmTNode *n = &L->nodes[idx];
     uint32_t cn = n->child_count;
@@ -1155,7 +1070,7 @@ AM_LAY_WASM_INLINE int lay_assign_h_wrap_row(Lay *L, uint32_t idx, const AmLayou
         if (ln < nlines && L->aux[c].ih > lh[ln]) lh[ln] = L->aux[c].ih;
         t->sizes[i] = L->nodes[c].w;
     }
-    lay_place_lines(ac, wrap, ih, s->gap_q4, lh, nlines, ly, lsz);
+    am_layout_s_place_lines(ac, wrap, ih, s->gap_q4, buf, nlines);
     for (uint32_t i = 0U; i < cn; ) {
         uint32_t ln = L->aux[n->first_child + i].wrap_line, j = i + 1U;
         while (j < cn && L->aux[n->first_child + j].wrap_line == ln) j++;
@@ -1214,14 +1129,14 @@ AM_LAY_WASM_INLINE int lay_assign_h_wrap_col(Lay *L, uint32_t idx, const AmLayou
     am_memset(cw, 0, (size_t)ncols * sizeof(int64_t));
     for (uint32_t i = 0U; i < cn; ++i)
         if (L->nodes[n->first_child + i].w > cw[c_col[i]]) cw[c_col[i]] = L->nodes[n->first_child + i].w;
-    lay_place_lines(ac, wrap, iw, s->gap_q4, cw, ncols, cx, csz);
+    am_layout_s_place_lines(ac, wrap, iw, s->gap_q4, buf, ncols);
     for (uint32_t i = 0U; i < cn; ++i) {
         uint32_t c = n->first_child + i, l = c_col[i];
         const AmLayoutStyle *cs = &L->aux[c].vn->style;
         if ((rc = lay_check_q4(t->sizes[i])) != AM_OK) return rc;
         if ((rc = lay_assign_h(L, c, (int32_t)t->sizes[i])) != AM_OK) return rc;
-        if ((rc = lay_set_xy(&L->nodes[c], (int64_t)s->pad_left_q4 + cx[l] + lay_cross_pos(s, cs, csz[l], L->nodes[c].w),
-                             (int64_t)s->pad_top_q4 + t->pos[i])) != AM_OK) return rc;
+        int64_t x = (int64_t)s->pad_left_q4 + cx[l] + lay_cross_pos(s, cs, csz[l], L->nodes[c].w);
+        if ((rc = lay_set_xy(&L->nodes[c], x, (int64_t)s->pad_top_q4 + t->pos[i])) != AM_OK) return rc;
     }
     return AM_OK;
 }

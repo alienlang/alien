@@ -82,7 +82,7 @@
 ;; Remaining C/H headers and companion files under ext/touch/core/ hashed into the freshness signature.
 (def- core-extra-files () -> (list str)
   (list "am_ambp_stream.h" "am_anim.c" "am_anim.h" "am_aot_rt.h" "am_arena.h"
-        "am_bc_spec.h" "am_layout_v2.h" "am_mem.h" "am_native_service_val.h"
+        "am_bc_spec.h" "am_layout_leaf_s.aln" "am_layout_v2.h" "am_mem.h" "am_native_service_val.h"
         "am_primitives.h" "am_protocol.h" "am_rt_gc.h" "am_rt_slab.h"
         "am_runtime.h" "am_val.h"))
 
@@ -856,6 +856,7 @@
              (core-o (cat tmp "/am_core_leaf_s.o"))
              (aot-o (cat tmp "/am_core_aot_leaf_s.o"))
              (rl-o (cat tmp "/am_core_reload_leaf_s.o"))
+             (layout-o (cat tmp "/am_layout_leaf_s.o"))
              (htgt (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
                          (m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
                      (cond
@@ -871,8 +872,14 @@
              (rf-r (sh/exec-cmd (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
                                       "--file" (cat root "/lib/touch/am_core_reload_leaf_s.aln") "--out-obj" rl-o) ""))
              (_rfok (need (= (at rf-r 0) 0) (cat "am_core_reload_leaf_s compile failed:\n" (at rf-r 2))))
+             (layout-r (sh/exec-cmd (list (cat root "/build/alien") "--alien-s" "--hidden"
+                                          "--target" htgt "-O2" "--verify-ir" "--file" (cat core
+                                            "/am_layout_leaf_s.aln")
+                                          "--out-obj" layout-o) ""))
+             (_layout (need (= (at layout-r 0) 0) (cat "am_layout_leaf_s compile failed:\n" (at layout-r 2))))
              (cc-argv (append (list cc-bin "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" core) c-p)
-                              (append (prefix-dir-paths core (core-c-sources) nil) (list core-o aot-o rl-o "-o" bin-p))))
+                              (append (prefix-dir-paths core (core-c-sources) nil) (list core-o aot-o rl-o layout-o "-o"
+                                bin-p))))
              (cc-r (sh/exec-cmd cc-argv ""))
              (_ccok (need (= (at cc-r 0) 0) (cat "C11 live runner compile failed:\n" (at cc-r 2))))
              (run-r (sh/exec-cmd (list bin-p bc-p dp-p dump-p) ""))

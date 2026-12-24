@@ -183,6 +183,22 @@
       (write-file p (kt/kotlinfile-content f))
       (write-kt-files dir (cdr fs) (cons p acc)))))
 
+;; Prepare the same hidden runtime objects for the AMBC and generated C11 oracles.
+(def- oracle-leaves ((dir str) (label str)) -> (list str) (!exec !io)
+  (let ((base (list "build/alien" "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2" "--verify-ir"))
+        (core (cat dir "/am_core_leaf_s.o")) (aot (cat dir "/am_core_aot_leaf_s.o"))
+        (reload (cat dir "/am_core_reload_leaf_s.o")) (layout (cat dir "/am_layout_leaf_s.o")))
+    (time-cmd-us (append base (list "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core))
+                 (cat label " am_core_leaf_s"))
+    (time-cmd-us (append base (list "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot))
+                 (cat label " am_core_aot_leaf_s"))
+    (time-cmd-us (append base (list "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" reload))
+                 (cat label " am_core_reload_leaf_s"))
+    (time-cmd-us (append base (list "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj"
+      layout))
+                 (cat label " am_layout_leaf_s"))
+    (list core aot reload layout)))
+
 ;; Core C11 sources for oracle compilation.
 (def- core-srcs () -> (list str)
   (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
@@ -226,26 +242,12 @@
          (_ (write-file (cat d "/app.c") c11-s))
          (_ (write-file (cat d "/" app-name ".swift") sw-s))
          (kt-paths (write-kt-files (cat d "/kt") kt-fs nil))
-         (core-o (cat d "/am_core_leaf_s.o"))
-         (aot-o (cat d "/am_core_aot_leaf_s.o"))
-         (rl-o (cat d "/am_core_reload_leaf_s.o"))
-         (_co (time-cmd-us
-                (list "build/alien" "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2" "--verify-ir"
-                      "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o)
-                (cat label " am_core_leaf_s")))
-         (_ao (time-cmd-us
-                (list "build/alien" "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2" "--verify-ir"
-                      "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o)
-                (cat label " am_core_aot_leaf_s")))
-         (_ro (time-cmd-us
-                (list "build/alien" "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2" "--verify-ir"
-                      "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o)
-                (cat label " am_core_reload_leaf_s")))
+         (leaves (oracle-leaves d label))
          ;; Stage 2: Native downstream compiler times (cc -O2, swiftc -O, kotlinc)
          (c11-cc-us (time-cmd-us
                       (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT"
                                     "tests/touch/test_native_codegen_oracle.c" (cat d "/app.c"))
-                              (append (core-srcs) (list core-o aot-o rl-o "-o" (cat d "/oracle_c11"))))
+                              (append (core-srcs) leaves (list "-o" (cat d "/oracle_c11"))))
                       (cat label " cc")))
          (sw-cc-us (time-cmd-us
                      (list swiftc "-swift-version" "6" "-strict-concurrency=complete" "-O"
@@ -385,25 +387,11 @@
          (work-dir (if (null args) "/tmp/touch_native_bench_work" (car args)))
          (_ (time-cmd-us (list "mkdir" "-p" work-dir) "mkdir work-dir"))
          (oracle-ambc (cat work-dir "/oracle_ambc"))
-         (core-o (cat work-dir "/am_core_leaf_s.o"))
-         (aot-o (cat work-dir "/am_core_aot_leaf_s.o"))
-         (rl-o (cat work-dir "/am_core_reload_leaf_s.o"))
-         (_ (time-cmd-us
-              (list "build/alien" "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2" "--verify-ir"
-                    "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o)
-              "build am_core_leaf_s"))
-         (_ (time-cmd-us
-              (list "build/alien" "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2" "--verify-ir"
-                    "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o)
-              "build am_core_aot_leaf_s"))
-         (_ (time-cmd-us
-              (list "build/alien" "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2" "--verify-ir"
-                    "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o)
-              "build am_core_reload_leaf_s"))
+         (leaves (oracle-leaves work-dir "build"))
          (_ (time-cmd-us
               (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core" "-DAM_ORACLE_MODE_AMBC"
                             "tests/touch/test_native_codegen_oracle.c")
-                      (append (core-srcs) (list core-o aot-o rl-o "-o" oracle-ambc)))
+                      (append (core-srcs) leaves (list "-o" oracle-ambc)))
               "build oracle_ambc"))
          (home (sh/getenv-or "HOME" ""))
          (swiftc (let ((ev (sh/getenv-or "SWIFTC" "")))

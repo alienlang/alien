@@ -1,0 +1,494 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/leaf_s/test_layout_leaf_s.aln -- `ext/touch/core/am_layout_leaf_s.aln`: differential parity against
+;;; the embedded C11 flex / line-placement code it replaced (-O2 and -Os, ASan+UBSan, Valgrind, AArch64 via QEMU,
+;;; Wasm32 via Node), exact-exit mutants, and an 8-target object audit with --emit-header parity against
+;;; `am_layout.c`, a hidden-symbol `.so` link and a zero-stack Wasm32 verifier pass.
+
+(import sh :as sh)
+(import str :as s)
+(import leaf_obj_audit :as oa)
+
+;; Production source shared by all test legs.
+(def- source () -> str "ext/touch/core/am_layout_leaf_s.aln")
+
+;; Preserve tool diagnostics and reject every failure, including build failures in mutant arms.
+(def- need-run ((argv (list str)) (want i64)) -> str (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) want)
+      (at r 1)
+      (error (cat (s/join-nonempty argv " ") ": wanted exit " (str want) ", got " (str (at r 0)) "\n"
+                  (at r 1) (at r 2))))))
+
+;; Exact C11 copy of the replaced am_layout.c kernels (the oracle). `stage` is the exit code of the running check.
+(def- drv-ref () -> str
+  (cat
+    "#include <stddef.h>\n#include <stdint.h>\n#include \"layout.h\"\n"
+    "static volatile int stage = 255;\n"
+    "static int64_t ref_sat_add(int64_t a, int64_t b) {\n"
+    "  if (b > 0 && a > INT64_MAX - b) return INT64_MAX;\n"
+    "  if (b < 0 && a < INT64_MIN - b) return INT64_MIN;\n"
+    "  return a + b;\n}\n"
+    "static int64_t ref_sat_sub(int64_t a, int64_t b) {\n"
+    "  if (b < 0 && a > INT64_MAX + b) return INT64_MAX;\n"
+    "  if (b > 0 && a < INT64_MIN + b) return INT64_MIN;\n"
+    "  return a - b;\n}\n"
+    "static int64_t ref_mul_u32_sat(int64_t a, uint32_t b) {\n"
+    "  if (a == 0 || b == 0U) return 0;\n"
+    "  uint64_t mag = a >= 0 ? (uint64_t)a : (uint64_t)(-(a + 1)) + 1ULL, ub = (uint64_t)b;\n"
+    "  if (a > 0) return (mag > (uint64_t)INT64_MAX / ub) ? INT64_MAX : (int64_t)(mag * ub);\n"
+    "  uint64_t neg_lim = (uint64_t)INT64_MAX + 1ULL;\n"
+    "  if (mag > neg_lim / ub) return INT64_MIN;\n"
+    "  uint64_t prod = mag * ub;\n"
+    "  return (prod >= neg_lim) ? INT64_MIN : -(int64_t)prod;\n}\n"
+    (drv-ref-flex)
+    (drv-ref-place)))
+
+;; Oracle: justify-content positions (START, CENTER, END, BETWEEN, AROUND, EVENLY = 0..5).
+(def- drv-ref-flex () -> str
+  (cat
+    "static int ref_flex(const int64_t *sizes, uint32_t n, int64_t inner, int64_t gap, uint8_t justify,\n"
+    "                    int64_t *out) {\n"
+    "  if (n == 0U) return 0;\n"
+    "  if (sizes == NULL || out == NULL) return -1;\n"
+    "  int64_t used = ref_mul_u32_sat(gap, n - 1U);\n"
+    "  for (uint32_t i = 0; i < n; ++i) used = ref_sat_add(used, sizes[i]);\n"
+    "  int64_t left = ref_sat_sub(inner, used);\n"
+    "  if (left < 0) left = 0;\n"
+    "  if (left > 0 && ((justify == 3 && n >= 2U) || justify == 5)) {\n"
+    "    int even = (justify == 5);\n"
+    "    int64_t k = even ? ((int64_t)n + 1) : (int64_t)(n - 1U);\n"
+    "    int64_t slot = left / k, r = left % k;\n"
+    "    int64_t pos = even ? (slot + (0 < r ? 1 : 0)) : 0;\n"
+    "    for (uint32_t i = 0; i < n; ++i) {\n"
+    "      out[i] = pos;\n"
+    "      int64_t rem = ((int64_t)(even ? i + 1U : i) < r) ? 1 : 0;\n"
+    "      pos = ref_sat_add(pos, ref_sat_add(sizes[i], ref_sat_add(gap, ref_sat_add(slot, rem))));\n"
+    "    }\n"
+    "    return 0;\n  }\n"
+    "  if (justify == 4 && left > 0) {\n"
+    "    int64_t slot = left / (int64_t)n, r = left % (int64_t)n;\n"
+    "    int64_t pos = (slot + (0 < r ? 1 : 0)) / 2;\n"
+    "    for (uint32_t i = 0; i < n; ++i) {\n"
+    "      int64_t si = slot + ((int64_t)i < r ? 1 : 0);\n"
+    "      out[i] = pos;\n"
+    "      if (i + 1U < n) {\n"
+    "        int64_t sn = slot + ((int64_t)(i + 1U) < r ? 1 : 0);\n"
+    "        int64_t mid = ref_sat_add(si - si / 2, sn / 2);\n"
+    "        pos = ref_sat_add(pos, ref_sat_add(sizes[i], ref_sat_add(gap, mid)));\n"
+    "      }\n"
+    "    }\n"
+    "    return 0;\n  }\n"
+    "  int64_t pos = (justify == 1) ? (left / 2) : (justify == 2 ? left : 0);\n"
+    "  for (uint32_t i = 0; i < n; ++i) {\n"
+    "    out[i] = pos;\n"
+    "    pos = ref_sat_add(pos, ref_sat_add(sizes[i], gap));\n"
+    "  }\n"
+    "  return 0;\n}\n"))
+
+;; Oracle: align-content line placement (CENTER..STRETCH = 1..5) with WRAP_REVERSE (wrap == 2).
+(def- drv-ref-place () -> str
+  (cat
+    "static void ref_place(uint8_t ac, uint8_t wrap, int64_t cross_avail, int64_t gap,\n"
+    "                      const int64_t *line_sizes, uint32_t nlines, int64_t *out_pos, int64_t *out_sz) {\n"
+    "  if (nlines == 0U) return;\n"
+    "  int64_t sum = 0;\n"
+    "  for (uint32_t l = 0U; l < nlines; ++l) {\n"
+    "    out_sz[l] = line_sizes[l];\n"
+    "    sum += line_sizes[l];\n"
+    "  }\n"
+    "  int64_t used = sum + gap * (int64_t)(nlines - 1U);\n"
+    "  int64_t extra = cross_avail - used;\n"
+    "  if (ac == 5U && extra > 0) {\n"
+    "    int64_t q = extra / (int64_t)nlines;\n"
+    "    int64_t r = extra % (int64_t)nlines;\n"
+    "    for (uint32_t l = 0U; l < nlines; ++l) out_sz[l] += q + ((int64_t)l < r ? 1 : 0);\n"
+    "    extra = 0;\n"
+    "  }\n"
+    "  int64_t start = 0, step_gap = gap, rem = 0;\n"
+    "  if (extra > 0) {\n"
+    "    if (ac == 1U) {\n      start = extra / 2;\n"
+    "    } else if (ac == 2U) {\n      start = extra;\n"
+    "    } else if (ac == 3U && nlines > 1U) {\n"
+    "      step_gap = gap + extra / (int64_t)(nlines - 1U);\n"
+    "      rem = extra % (int64_t)(nlines - 1U);\n"
+    "    } else if (ac == 4U) {\n"
+    "      int64_t slot = extra / (int64_t)nlines;\n"
+    "      start = slot / 2;\n"
+    "      step_gap = gap + slot;\n"
+    "      rem = extra % (int64_t)nlines;\n"
+    "    }\n  }\n"
+    "  int64_t cur = start;\n"
+    "  for (uint32_t ord = 0U; ord < nlines; ++ord) {\n"
+    "    uint32_t l = (wrap == 2U) ? (nlines - 1U - ord) : ord;\n"
+    "    out_pos[l] = cur;\n"
+    "    cur += out_sz[l] + step_gap + ((int64_t)ord < rem ? 1 : 0);\n"
+    "  }\n}\n"))
+
+;; Fail-closed guards (exits 1..10) and hand-computed goldens (exits 20..28). Pointer 8 faults if it is ever read.
+(def- drv-guards () -> str
+  (cat
+    "#define AT(k, cond) do { stage = (k); if (!(cond)) return (k); } while (0)\n"
+    "#define WILD ((int64_t *)(uintptr_t)8)\n"
+    "static int guards(void) {\n"
+    "  const int64_t z[1] = {0};\n"
+    "  const int64_t over = INT64_C(0x100000000);\n"
+    "  int64_t out[1] = {-87};\n"
+    "  AT(1, am_layout_s_flex_positions(NULL, 0, 0, 0, 0, NULL) == 0);\n"
+    "  AT(2, am_layout_s_flex_positions(NULL, 1, 0, 0, 0, out) == -1);\n"
+    "  AT(3, am_layout_s_flex_positions(z, 1, 0, 0, 0, NULL) == -1);\n"
+    "  AT(4, am_layout_s_flex_positions(z, -1, 0, 0, 0, out) == -1);\n"
+    "  AT(5, am_layout_s_flex_positions(WILD, over, 0, 0, 0, WILD) == -1);\n"
+    "  AT(6, am_layout_s_flex_positions(z, INT64_MIN, 0, 0, 0, out) == -1 && out[0] == -87);\n"
+    "  AT(7, am_layout_s_place_lines(3, 2, 100, 0, NULL, 3) == 0);\n"
+    "  AT(8, am_layout_s_place_lines(3, 2, 100, 0, out, -1) == 0 && out[0] == -87);\n"
+    "  AT(9, am_layout_s_place_lines(3, 2, 100, 0, WILD, over) == 0);\n"
+    "  AT(10, am_layout_s_place_lines(3, 1, 100, 0, out, 0) == 0 && out[0] == -87);\n"
+    "  return 0;\n}\n"
+    "static int goldens(void) {\n"
+    "  const int64_t sizes[] = {4, 7, 2};\n"
+    "  const int64_t want[6][3] = {{0,7,17}, {5,12,22}, {11,18,28}, {0,13,28}, {2,13,26}, {3,13,26}};\n"
+    "  int64_t out[3];\n"
+    "  for (int j = 0; j < 6; j++) {\n"
+    "    AT(20 + j, am_layout_s_flex_positions(sizes, 3, 30, 3, j, out) == 0);\n"
+    "    for (int i = 0; i < 3; i++) AT(20 + j, out[i] == want[j][i]);\n"
+    "  }\n"
+    "  const int64_t huge[] = {INT64_MAX, 1, -1};\n"
+    "  AT(27, am_layout_s_flex_positions(huge, 3, 0, INT64_MAX, 5, out) == 0);\n"
+    "  AT(27, out[0] == 0 && out[1] == INT64_MAX && out[2] == INT64_MAX);\n"
+    "  int64_t lines[9] = {4, 7, 2};\n"
+    "  const int64_t reverse[] = {22, 8, 0, 8, 11, 5};\n"
+    "  AT(28, am_layout_s_place_lines(5, 2, 30, 3, lines, 3) == 0);\n"
+    "  for (int i = 0; i < 6; i++) AT(28, lines[i + 3] == reverse[i]);\n"
+    "  return 0;\n}\n"))
+
+;; One leaf call versus the oracle with canaries on both sides of every written array.
+(def- drv-diff () -> str
+  (cat
+    "#define COUNT 32\n"
+    "static int same(const int64_t *a, const int64_t *b, int n) {\n"
+    "  for (int i = 0; i < n; i++) if (a[i] != b[i]) return 0;\n  return 1;\n}\n"
+    "static int flex_same(const int64_t *sizes, uint32_t n, int64_t inner, int64_t gap, uint8_t justify) {\n"
+    "  int64_t a[COUNT + 2], b[COUNT + 2];\n"
+    "  for (int i = 0; i < COUNT + 2; i++) a[i] = b[i] = -87;\n"
+    "  const int64_t ra = ref_flex(sizes, n, inner, gap, justify, a + 1);\n"
+    "  const int64_t rb = am_layout_s_flex_positions(sizes, n, inner, gap, justify, b + 1);\n"
+    "  return ra == rb && same(a, b, COUNT + 2);\n}\n"
+    "static int place_same(const int64_t *sizes, uint32_t n, int64_t avail, int64_t gap, uint8_t ac,\n"
+    "                      uint8_t wrap) {\n"
+    "  int64_t a[3 * COUNT + 2], b[3 * COUNT + 2];\n"
+    "  for (int i = 0; i < 3 * COUNT + 2; i++) a[i] = b[i] = -87;\n"
+    "  for (uint32_t i = 0; i < n; i++) a[1 + i] = b[1 + i] = sizes[i];\n"
+    "  ref_place(ac, wrap, avail, gap, sizes, n, a + 1 + n, a + 1 + 2 * n);\n"
+    "  const int64_t rb = am_layout_s_place_lines(ac, wrap, avail, gap, b + 1, n);\n"
+    "  return rb == 0 && same(a, b, 3 * COUNT + 2);\n}\n"))
+
+;; Targeted rows: one per saturation edge, justify / align branch and remainder parity (exits 30+ and 70+).
+(def- drv-rows () -> str
+  (cat
+    "#define MX INT64_MAX\n#define MN INT64_MIN\n"
+    "#define P62 INT64_C(0x4000000000000000)\n"
+    "struct flex_row { int64_t s[3]; uint32_t n; int64_t inner, gap; uint8_t j; };\n"
+    "static const struct flex_row flex_rows[] = {\n"
+    "  {{4,7,2}, 3, 30, 3, 0}, {{4,7,2}, 3, 30, 3, 1}, {{4,7,2}, 3, 30, 3, 2},\n" ;; 30..32
+    "  {{4,7,2}, 3, 30, 3, 3}, {{4,7,2}, 3, 30, 3, 4}, {{4,7,2}, 3, 30, 3, 5},\n" ;; 33..35
+    "  {{4,7,2}, 1, 30, 3, 3}, {{0,0,0}, 3, 11, 0, 4}, {{0,0,0}, 3, 8, 0, 4},\n" ;; 36..38
+    "  {{0,0,0}, 3, 11, 0, 5}, {{4,7,2}, 3, 30, -3, 2}, {{0,0,0}, 3, MX, P62, 2},\n" ;; 39..41
+    "  {{MX,0,0}, 3, 10, MN, 2}, {{MX,MX,0}, 3, MX, 0, 0}, {{MN,MN,5}, 3, 0, 0, 2},\n" ;; 42..44
+    "  {{-10,0,0}, 3, MX, 0, 2}, {{4,7,2}, 3, 19, 3, 2}, {{4,7,2}, 3, 24, 3, 3},\n" ;; 45..47
+    "  {{4,7,2}, 3, 30, 3, 6}, {{5,6,7}, 2, 40, 2, 4}, {{5,6,7}, 3, 29, 1, 5},\n" ;; 48..50
+    "};\n"
+    "struct place_row { int64_t s[3]; uint32_t n; int64_t avail, gap; uint8_t ac, wrap; };\n"
+    "static const struct place_row place_rows[] = {\n"
+    "  {{4,7,2}, 3, 30, 3, 0, 1}, {{4,7,2}, 3, 30, 3, 1, 1}, {{4,7,2}, 3, 30, 3, 2, 1},\n" ;; 70..72
+    "  {{4,7,2}, 3, 30, 3, 3, 1}, {{4,7,2}, 3, 30, 3, 4, 1}, {{4,7,2}, 3, 30, 3, 5, 1},\n" ;; 73..75
+    "  {{4,7,2}, 3, 30, 3, 0, 2}, {{4,7,2}, 3, 30, 3, 3, 2}, {{4,7,2}, 3, 30, 3, 5, 2},\n" ;; 76..78
+    "  {{4,7,2}, 1, 30, 3, 3, 1}, {{4,7,2}, 3, 10, 3, 2, 1}, {{4,7,2}, 3, 10, 3, 5, 2},\n" ;; 79..81
+    "  {{4,7,2}, 3, 30, 3, 6, 1}, {{4,7,2}, 3, 30, 3, 2, 0}, {{5,6,7}, 2, 40, 2, 4, 2},\n" ;; 82..84
+    "};\n"
+    "static int rows(void) {\n"
+    "  for (unsigned i = 0; i < sizeof(flex_rows) / sizeof(flex_rows[0]); i++) {\n"
+    "    const struct flex_row *r = &flex_rows[i];\n"
+    "    AT(30 + (int)i, flex_same(r->s, r->n, r->inner, r->gap, r->j));\n"
+    "  }\n"
+    "  for (unsigned i = 0; i < sizeof(place_rows) / sizeof(place_rows[0]); i++) {\n"
+    "    const struct place_row *r = &place_rows[i];\n"
+    "    AT(70 + (int)i, place_same(r->s, r->n, r->avail, r->gap, r->ac, r->wrap));\n"
+    "  }\n"
+    "  return 0;\n}\n"))
+
+;; Seeded differential corpora (exits 200 / 201): 12,000 flex and 12,000 placement cases against the oracle.
+(def- drv-corpus () -> str
+  (cat
+    "static uint64_t rng = UINT64_C(0xbe21862b3745e411);\n"
+    "static uint64_t draw(void) {\n"
+    "  rng ^= rng << 13;\n  rng ^= rng >> 7;\n  rng ^= rng << 17;\n  return rng;\n}\n"
+    "static int64_t signed_bits(uint64_t v) {\n"
+    "  if (v <= INT64_MAX) return (int64_t)v;\n"
+    "  return INT64_MIN + (int64_t)(v - (UINT64_C(1) << 63));\n}\n"
+    "static int64_t dimension(unsigned wide) {\n"
+    "  uint64_t v = draw();\n"
+    "  if (!wide) return (int64_t)(v % 511) - 255;\n"
+    "  switch (v & 7) {\n"
+    "    case 0: return INT64_MIN;\n"
+    "    case 1: return INT64_MAX;\n"
+    "    case 2: return 0;\n"
+    "    default: return signed_bits(v);\n"
+    "  }\n}\n"
+    "static int corpora(void) {\n"
+    "  int64_t sizes[COUNT];\n"
+    "  for (unsigned k = 0; k < 12000; k++) {\n"
+    "    const uint32_t n = (uint32_t)(draw() % COUNT);\n"
+    "    const int64_t inner = dimension(k & 1), gap = dimension(k & 2);\n"
+    "    for (int i = 0; i < COUNT; i++) sizes[i] = dimension(k & 4);\n"
+    "    AT(200, flex_same(sizes, n, inner, gap, (uint8_t)(k % 7)));\n"
+    "  }\n"
+    "  for (unsigned k = 0; k < 12000; k++) {\n"
+    "    const uint32_t n = (uint32_t)(draw() % COUNT);\n"
+    "    const int64_t avail = (int64_t)(draw() & 0x3fffffff) - 0x10000000;\n"
+    "    const int64_t gap = (int64_t)(draw() % 61) - 8;\n"
+    "    for (int i = 0; i < COUNT; i++) sizes[i] = (int64_t)(draw() & ((k & 1) ? 0x1fffffff : 0x1ffff));\n"
+    "    AT(201, place_same(sizes, n, avail, gap, (uint8_t)(k % 7), (uint8_t)((k / 7) % 3)));\n"
+    "  }\n"
+    "  return 0;\n}\n"
+    "int run(void) {\n"
+    "  int rc = guards();\n"
+    "  if (rc == 0) rc = goldens();\n"
+    "  if (rc == 0) rc = rows();\n"
+    "  if (rc == 0) rc = corpora();\n"
+    "  return rc;\n}\n"))
+
+;; The freestanding-capable differential driver shared by native, AArch64 and Wasm32 legs.
+(def- driver () -> str
+  (cat (drv-ref) (drv-guards) (drv-diff) (drv-rows) (drv-corpus)))
+
+;; Native entry: a fault inside a check exits with that check's code, so crashing mutants stay exact-exit.
+(def- host-main () -> str
+  (cat "#include <signal.h>\n#include <stdlib.h>\n"
+       "static void trap(int sig) { (void)sig; _Exit(stage); }\n"
+       "int main(void) {\n"
+       "  signal(SIGSEGV, trap);\n  signal(SIGBUS, trap);\n  signal(SIGILL, trap);\n  signal(SIGFPE, trap);\n"
+       "  return run();\n}\n"))
+
+;; Compile and verify the production leaf used by all C ABI checks.
+(def- compile-leaf ((src str) (target str) (opt str) (obj str) (hdr str)) -> str (!io !exec)
+  (need-run (list "build/alien" "--alien-s" "--target" target opt "--hidden" "--verify-ir"
+                  "--file" src "--out-obj" obj "--emit-header" hdr) 0))
+
+;; Strict C11 flags at optimization level `opt`.
+(def- c-flags ((cc str) (opt str)) -> (list str)
+  (list cc "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror" opt))
+
+;; A mutant is (exact exit code, unique production text, replacement).
+(def- mu ((code i64) (old str) (new str)) -> (tuple i64 str str) (vec code old new))
+
+;; Saturation and guard mutants of the flex kernel and both entry points.
+(def- flex-guard-mutants () -> (list (tuple i64 str str))
+  (list (mu 27 "(bit-xor (sar a 63) 0x7fffffffffffffff) s" "s s")
+        (mu 27 "(bit-xor (sar a 63) 0x7fffffffffffffff) s" "(bit-and (sar a 63) 0x8000000000000000) s")
+        (mu 44 "(bit-xor (sar a 63) 0x7fffffffffffffff) s" "(bit-or (sar a 63) 0x7fffffffffffffff) s")
+        (mu 27 "(if (<= inner used) (return 0))" "(if (<= inner used) (return 1))")
+        (mu 45 "0x7fffffffffffffff d))))" "d d))))")
+        (mu 41 "prod (bit-xor (sar gap 63) 0x7fffffffffffffff)" "prod prod")
+        (mu 42 "prod (bit-xor (sar gap 63) 0x7fffffffffffffff)" "prod 0x7fffffffffffffff")
+        (mu 41 "prod (bit-xor (sar gap 63) 0x7fffffffffffffff)" "prod (sar gap 63)")
+        (mu 40 "(= hi (sar prod 63))" "(= hi 0)")
+        (mu 1 "(if (= n 0) (return 0))" "(if (= n -1) (return 0))")
+        (mu 4 "(or (u> n 0xffffffff) (ptr-null? sizes)" "(or (> n 0xffffffff) (ptr-null? sizes)")
+        (mu 5 "(or (u> n 0xffffffff) (ptr-null? sizes)" "(or (u> n 0x1ffffffff) (ptr-null? sizes)")
+        (mu 2 "(ptr-null? sizes) (ptr-null? out))" "(ptr-null? out) (ptr-null? out))")
+        (mu 3 "(ptr-null? sizes) (ptr-null? out))" "(ptr-null? sizes) (ptr-null? sizes))")
+        (mu 10 "(or (= n 0) (u> n 0xffffffff)" "(or (= n -1) (u> n 0xffffffff)")
+        (mu 9 "(or (= n 0) (u> n 0xffffffff)" "(or (= n 0) (u> n 0x1ffffffff)")
+        (mu 7 "(ptr-null? buf)) (return 0))" "(= n 0)) (return 0))")))
+
+;; Justify-content slot, remainder and position mutants.
+(def- justify-mutants () -> (list (tuple i64 str str))
+  (list (mu 36 "((and (= mode 3) (> last 0)) last)" "((= mode 3) last)")
+        (mu 25 "((= mode 5) (+ n 1)) (else 1)" "((= mode 5) n) (else 1)")
+        (mu 25 "(u< (- mode 3) 3)" "(u< (- mode 3) 2)")
+        (mu 24 "((= mode 4) (bit-and q 1))" "((= mode 4) 0)")
+        (mu 38 "((= mode 4) (bit-and q 1))" "((= mode 4) 1)")
+        (mu 50 "((= mode 5) 1) (else 0)" "((= mode 5) 0) (else 0)")
+        (mu 24 "(+ q (if (> r 0) 1 0))" "q")
+        (mu 21 "((= mode 1) (sar left 1))" "((= mode 1) left)")
+        (mu 22 "((= mode 2) left)" "((= mode 2) (sar left 1))")
+        (mu 24 "((= mode 4) (sar edge 1))" "((= mode 4) edge)")
+        (mu 25 "((= mode 5) edge)" "((= mode 5) q)")
+        (mu 20 "(if (< i cut) 1 0)" "(if (<= i cut) 1 0)")))
+
+;; Align-content, stretch and WRAP_REVERSE mutants of the line-placement kernel.
+(def- place-mutants () -> (list (tuple i64 str str))
+  (list (mu 28 "(used i64 (* gap last))" "(used i64 (* gap n))")
+        (mu 80 "(if (> avail used) (- avail used) 0)" "(- avail used)")
+        (mu 79 "(if (and (= align 3) (> last 0)) last n)" "(if (= align 3) last n)")
+        (mu 28 "(u< (- align 3) 3)" "(u< (- align 3) 2)")
+        (mu 71 "((= align 1) (sar extra 1))" "((= align 1) extra)")
+        (mu 72 "((= align 2) extra)" "((= align 2) (sar extra 1))")
+        (mu 74 "((= align 4) (sar q 1))" "((= align 4) q)")
+        (mu 28 "(step i64 (+ gap q))" "(step i64 gap)")
+        (mu 28 "(if (= align 5) line ord)" "ord")
+        (mu 28 "r) 1 0)))" "r) 0 0)))")
+        (mu 28 "(dir i64 (if (= wrap 2) -1 1))\n           (line i64 (if (= wrap 2) last 0)))"
+               "(dir i64 1)\n           (line i64 0))")
+        (mu 28 "(if (= align 5) (+ size (+ q bump)) size)" "size")
+        (mu 28 "(+ size (+ step bump))" "(+ size step)")))
+
+;; Build each bad leaf, then demand the corresponding check's exact status.
+(def- run-mutants ((cases (list (tuple i64 str str))) (cc str) (target str) (dir str) (src str) (done i64))
+  -> i64 (!io !exec !fs)
+  (if (null cases) done
+    (let* ((m (car cases)) (code (at m 0)) (old (at m 1))
+           (bad (cat dir "/mutant.aln")) (obj (cat dir "/mutant.o")) (bin (cat dir "/mutant")))
+      (if (not (= (len (s/split-str src old)) 2)) (error (cat "non-unique mutant anchor: " old)))
+      (write-file bad (s/replace-all src old (at m 2)))
+      (compile-leaf bad target "-O2" obj (cat dir "/mutant.h"))
+      (need-run (append (c-flags cc "-O1") (list (cat dir "/native.c") obj "-o" bin)) 0)
+      (need-run (list bin) code)
+      (run-mutants (cdr cases) cc target dir src (+ done 1)))))
+
+;; One optimization level natively: production C link, differential run, ASan+UBSan and Valgrind.
+(def- native-opt ((dir str) (cc str) (target str) (opt str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((c (cat dir "/native.c")) (obj (cat dir "/native" opt ".o")) (bin (cat dir "/native" opt))
+         (san (cat dir "/san" opt)) (hdr (cat dir "/layout.h")) (vg (oa/find-tool "valgrind")))
+    (compile-leaf (source) target opt obj hdr)
+    (need-run (append (c-flags cc opt) (list "-include" hdr "-c" "ext/touch/core/am_layout.c"
+                                           "-o" (cat dir "/layout.o"))) 0)
+    (need-run (append (c-flags cc opt) (list c obj "-o" bin)) 0)
+    (need-run (list bin) 0)
+    (need-run (append (c-flags cc opt) (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
+                                           c obj "-o" san)) 0)
+    (need-run (list san) 0)
+    (print (cat "[PASS] layout leaf native " opt " + ASan/UBSan: guards, rows and 24,000 oracle cases"))
+    (if vg
+      (progn (need-run (list vg "--quiet" "--error-exitcode=97" (cat "--log-file=" dir "/valgrind.log") bin) 0)
+             (print (cat "[PASS] layout leaf Valgrind " opt)))
+      (print "[SKIP] layout leaf Valgrind: valgrind not found"))
+    0))
+
+;; Check x86-64/AArch64 (Linux) or arm64 (Darwin) natively at both shipped levels, then kill every mutant.
+(def- native ((dir str) (cc str) (target str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cases (append (flex-guard-mutants) (justify-mutants) (place-mutants))))
+    (write-file (cat dir "/native.c") (cat (driver) (host-main)))
+    (native-opt dir cc target "-O2")
+    (native-opt dir cc target "-Os")
+    (let ((kills (run-mutants cases cc target dir (read-file (source)) 0)))
+      (print (cat "[PASS] layout leaf exact-exit mutants: " (str kills) "/" (str (len cases)))))
+    0))
+
+;; Keep LLVM's driver basename: ld.lld and wasm-ld can both be symlinks to lld.
+(def- linker ((cc str) (name str)) -> (? str) (!fs-ro !exec)
+  (let* ((found (sh/which name))
+         (near-cc (sh/path-join (sh/dirname cc) name))
+         (near-hit (if found (sh/path-join (sh/dirname found) name) nil)))
+    (cond ((sh/safe-exe-p near-cc) near-cc) ((sh/safe-exe-p near-hit) near-hit) (t nil))))
+
+;; No sysroot or C runtime is needed for the AArch64 test; Linux exit reports the exact assertion status.
+(def- arm64 ((dir str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)) (lld (linker cc "ld.lld")))
+    (if (and qemu lld)
+      (let ((c (cat dir "/arm.c")) (obj (cat dir "/arm.o")) (bin (cat dir "/arm")))
+        (write-file c (cat (driver)
+                          "void _start(void) {\n"
+                          "  register long x0 __asm__(\"x0\") = run();\n"
+                          "  register long x8 __asm__(\"x8\") = 93;\n"
+                          "  __asm__ volatile(\"svc #0\" : : \"r\"(x0), \"r\"(x8) : \"memory\");\n"
+                          "  __builtin_unreachable();\n"
+                          "}\n"))
+        (compile-leaf (source) "aarch64-linux" "-Os" obj (cat dir "/layout.h"))
+        (need-run (append (c-flags cc "-O2")
+                    (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-builtin" "-nostdlib" "-static"
+                          (cat "--ld-path=" lld) "-Wl,-e,_start" c obj "-o" bin)) 0)
+        (need-run (list qemu bin) 0)
+        (print "[PASS] layout leaf AArch64 via QEMU: guards, rows and 24,000 oracle cases"))
+      (print "[SKIP] layout leaf AArch64: qemu-aarch64 or ld.lld not found")))
+  0)
+
+;; Validate C and Alien's Wasm32 pointer/word ABI in a zero-import instance.
+(def- wasm32 ((dir str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((node (sh/which "node")) (ld (linker cc "wasm-ld")))
+    (if (and node ld)
+      (let ((c (cat dir "/wasm.c")) (obj (cat dir "/wasm-leaf.o"))
+            (abi (cat dir "/wasm-c.o")) (bin (cat dir "/layout.wasm")))
+        (write-file c (driver))
+        (compile-leaf (source) "wasm32-none" "-Os" obj (cat dir "/layout.h"))
+        (need-run (append (c-flags cc "-O2") (list "--target=wasm32" "-ffreestanding" "-fno-builtin"
+                                                 "-c" c "-o" abi)) 0)
+        (need-run (list ld "--no-entry" "--export=run" obj abi "-o" bin) 0)
+        (need-run (list node "-e"
+                    (cat "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));"
+                         "process.exit(new WebAssembly.Instance(m,{}).exports.run());") bin) 0)
+        (print "[PASS] layout leaf Wasm32 via Node: guards, rows and 24,000 oracle cases"))
+      (print "[SKIP] layout leaf Wasm32: node or wasm-ld not found")))
+  0)
+
+;; Compile job for the shared 8-target audit at level `opt`.
+(def- job ((opt str)) -> (tuple str str (tuple str (list str)) (list str))
+  (vec (source) "am_layout_leaf_s"
+       (vec "am_layout_s_" (list "am_layout_s_flex_positions" "am_layout_s_place_lines")) (list opt)))
+
+;; 8 targets at `opt`: 0 UND, two hidden leaves, headers == am_layout.c, no AArch64 x18/x28 (scanned per opt).
+(def- audit-opt ((dir str) (opt str)) -> i64 (!io !exec !fs-ro)
+  (let* ((specs (oa/target-specs))
+         (bad (oa/run-targets "build/alien" (job opt) dir specs 0))
+         (want (oa/c-protos "am_layout_s_" "ext/touch/core/am_layout.c")))
+    (if (> bad 0) (error (cat "layout leaf object audit failed at " opt)))
+    (if (not (= (len want) 2)) (error "am_layout.c leaf prototype count drift"))
+    (let ((drift (oa/header-drift (job opt) dir specs want)))
+      (if (not (null drift)) (error (cat "--emit-header drift at " opt " on " (at drift 0)))))
+    (if (< (oa/check-a64-regs dir "am_layout_leaf_s") 0)
+      (error (cat "layout leaf AArch64 reserved-register audit failed at " opt)))
+    (print (cat "[PASS] layout leaf 8-target audit " opt ": 0 UND, 2 hidden leaves, --emit-header == am_layout.c"))
+    0))
+
+;; The verifier must accept the Wasm32 object with no shadow stack at all.
+(def- audit-wasm-stack ((dir str) (opt str)) -> i64 (!io !exec)
+  (let ((obj (cat dir "/stack" opt ".o")))
+    (compile-leaf (source) "wasm32-none" opt obj (cat dir "/stack.h"))
+    (need-run (list "build/alien-ir-verify" "--target" "wasm32-none" "--strict-unpriv" "--max-stack-bytes" "0"
+                    "--verify-wasm-fs" obj) 0)
+    (print (cat "[PASS] layout leaf Wasm32 verifier " opt ": --strict-unpriv --max-stack-bytes 0 --verify-wasm-fs"))
+    0))
+
+;; A real shared link of am_layout.c + leaf must neither export nor relocate (PLT/GOT) the private kernels.
+(def- audit-so ((dir str) (cc str)) -> i64 (!io !exec !fs-ro)
+  (let ((re (oa/find-tool "readelf")) (obj (cat dir "/so-leaf.o")) (so (cat dir "/liblayout.so")))
+    (if (not re)
+      (progn (print "[SKIP] layout leaf .so audit: readelf not found") 0)
+      (progn
+        (compile-leaf (source) "x86-64-linux" "-O2" obj (cat dir "/so.h"))
+        (need-run (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-fvisibility=hidden" "-Iext/touch/core"
+                        "ext/touch/core/am_layout.c" obj "-o" so) 0)
+        (if (not (s/contains (need-run (list re "-sW" so) 0) "am_layout_s_place_lines"))
+          (error ".so lost the layout leaf"))
+        (if (or (s/contains (need-run (list re "-rW" so) 0) "am_layout_s_")
+                (s/contains (need-run (list re "--dyn-syms" "-W" so) 0) "am_layout_s_"))
+          (error ".so exports or relocates am_layout_s_*"))
+        (print "[PASS] layout leaf .so: 0 exported and 0 JUMP_SLOT/GLOB_DAT am_layout_s_*")
+        0))))
+
+;; Object-level gates that do not execute the leaf.
+(def- audits ((dir str) (cc str) (target str)) -> i64 (!io !exec !fs-ro)
+  (audit-opt dir "-O2")
+  (audit-opt dir "-Os")
+  (audit-wasm-stack dir "-O2")
+  (audit-wasm-stack dir "-Os")
+  (if (equal target "x86-64-linux") (audit-so dir cc)
+    (progn (print "[SKIP] layout leaf .so audit: x86-64 Linux host required") 0)))
+
+;; Run all available verification legs in one private directory and always clean it up.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((cc (or (sh/getenv "ALIEN_ML_SAN_CC") (sh/which "clang")))
+         (arch (s/trim (need-run (list "uname" "-m") 0)))
+         (os (s/trim (need-run (list "uname" "-s") 0)))
+         (target (cond ((equal os "Darwin") "aarch64-apple-darwin")
+                       ((equal arch "aarch64") "aarch64-linux")
+                       (t "x86-64-linux"))))
+    (if (null cc)
+      (progn (print "[SKIP] layout leaf suite: clang not found") 0)
+      (sh/with-temp-dir "touch-layout-leaf"
+        (lambda (dir) -> i64
+          (audits dir cc target)
+          (native dir cc target)
+          (arm64 dir cc)
+          (wasm32 dir cc)
+          0)))))

@@ -243,9 +243,16 @@
       (progn (print "[SKIP] iOS mock-host suite: clang not found") 0)
       (ios-suite-with-clang dir assets clang-opt))))
 
-;; Compile lib/touch/am_core_leaf_s.aln and am_core_aot_leaf_s.aln once per scratch dir for host target.
+;; Compile the flex and wrap placement leaf for the selected target.
+(def- layout-leaf-build ((label str) (tgt str) (opt str) (extra (list str)) (o str)) -> i64 (!io !exec)
+  (run label
+    (append (list "build/alien" "--alien-s" "--hidden" "--target" tgt)
+            (append extra (list opt "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" o)))))
+
+;; Compile the am_core, am_core_aot and am_layout leaves every core link needs once per scratch dir for the host.
 (def- core-leaf-objs ((dir str)) -> (list str) (!io !exec !fs-ro)
-  (let ((o (cat dir "/am_core_leaf_s.o")) (ao (cat dir "/am_core_aot_leaf_s.o")))
+  (let ((o (cat dir "/am_core_leaf_s.o")) (ao (cat dir "/am_core_aot_leaf_s.o"))
+        (lo (cat dir "/am_layout_leaf_s.o")))
     (if (sh/file-p o) nil
       (run "Compile core Typed Alien-S leaf"
         (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
@@ -254,7 +261,9 @@
       (run "Compile core AOT Typed Alien-S leaf"
         (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
               "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" ao)))
-    (list o ao)))
+    (if (sh/file-p lo) nil
+      (layout-leaf-build "Compile layout Typed Alien-S leaf" (dbm-host-alien-target) "-O2" nil lo))
+    (list o ao lo)))
 
 ;; Compile dev-only lib/touch/am_core_reload_leaf_s.aln once per scratch dir (omitted from release links).
 (def- core-reload-leaf-obj ((dir str)) -> str (!io !exec !fs-ro)
@@ -443,9 +452,15 @@
                          "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_leaf_s.aln" "--out-obj" anim-ios))
                  (if (sh/file-p anim-ios)
                    (audit-object "iOS anim leaf Mach-O format" anim-ios "Mach-O 64-bit" "arm64")
+                   1)))
+         (layout-ios (cat cross-dir "/am_layout_leaf_s_ios.o"))
+         (f14 (+ (layout-leaf-build "iOS arm64 Typed Alien-S layout leaf cross-compile" "aarch64-apple-ios" "-O2"
+                   (list "--minos" "17.0") layout-ios)
+                 (if (sh/file-p layout-ios)
+                   (audit-object "iOS layout leaf Mach-O format" layout-ios "Mach-O 64-bit" "arm64")
                    1))))
     (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f6c (+ f7 (+ f8 (+ f8b (+ f8c (+ f8d (+ f9 (+ f10 (+ f11
-      (+ f12 f13))))))))))))))))))
+      (+ f12 (+ f13 f14)))))))))))))))))))
 
 ;; Resolve `path` through `readlink -f`; fall back to the input when readlink
 ;; is unavailable or fails. Ensures parent-dir($JAVA_HOME derivation) lands
@@ -576,6 +591,7 @@
          (leaf-a64 (cat cross-dir "/am_jni_leaf_s_a64.o"))
          (host-a64 (cat cross-dir "/am_android_leaf_s_a64.o"))
          (anim-a64 (cat cross-dir "/am_anim_leaf_s_a64.o"))
+         (layout-a64 (cat cross-dir "/am_layout_leaf_s_a64.o"))
          (f9 (+ (cross-loop "Android aarch64 PIC cross-compile"
                   "aarch64-linux-android29" "-DALIEN_TOUCH_ANDROID_SHIM" t
                   (cons "ext/touch/android/am_jni_bridge.c"
@@ -588,12 +604,16 @@
                         "-O2" "--verify-ir" "--file" "ext/touch/android/am_android_leaf_s.aln" "--out-obj" host-a64))
                 (run "Android aarch64 Typed Alien-S anim leaf cross-compile"
                   (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29"
-                        "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_leaf_s.aln" "--out-obj" anim-a64))))
+                        "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_leaf_s.aln" "--out-obj" anim-a64))
+                (layout-leaf-build "Android aarch64 Typed Alien-S layout leaf cross-compile" "aarch64-linux-android"
+                  "-O2" (list "--android-api" "29") layout-a64)))
          (f10 (if (= f9 0)
                 (+ (audit-object "Android JNI object format" (cat cross-dir "/obj-0.o") "ELF 64-bit" "ARM aarch64")
                    (+ (audit-object "Android JNI Alien-S leaf object format" leaf-a64 "ELF 64-bit" "ARM aarch64")
                       (+ (audit-object "Android host Alien-S leaf object format" host-a64 "ELF 64-bit" "ARM aarch64")
-                         (audit-object "Android anim Alien-S leaf object format" anim-a64 "ELF 64-bit" "ARM aarch64"))))
+                         (+ (audit-object "Android anim Alien-S leaf object format" anim-a64 "ELF 64-bit" "ARM aarch64")
+                            (audit-object "Android layout Alien-S leaf object format" layout-a64 "ELF 64-bit"
+                              "ARM aarch64")))))
                 1))
          (f11 (if (and (= f1 0) (= f4 0)) (android-hardening java classes dev-dir counter) 1))
          (f12 (if (and (= f2 0) (= f4 0)) (android-hardening java classes rel-dir counter) 1))
@@ -790,6 +810,7 @@
       "lib/touch/am_core_aot_leaf_s.aln"
       "lib/touch/am_core_reload_leaf_s.aln"
       "ext/touch/core/am_anim_leaf_s.aln"
+      "ext/touch/core/am_layout_leaf_s.aln"
       "lib/touch/am_ios_leaf_s.aln"
       "lib/touch/am_jni_leaf_s.aln"
       "ext/touch/android/sdk/am_sdk_leaf_s.aln"
@@ -799,6 +820,8 @@
       "lib/touch/gen_proto_ids.aln"
       "tests/touch/leaf_s/test_core_leaf_s.aln"
       "tests/touch/leaf_s/test_anim_leaf_s.aln"
+      "tests/touch/leaf_s/leaf_obj_audit.aln"
+      "tests/touch/leaf_s/test_layout_leaf_s.aln"
       "tests/touch/leaf_s/test_ios_leaf_s.aln"
       "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures.aln"
       "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_b.aln"
@@ -1038,9 +1061,11 @@
                     1))
              (wasm-dir (cat dir "/wasm32"))
              (_ (sh/mkdir-p wasm-dir))
-             (f12 (cross-loop "core wasm32 freestanding cross-compile"
-                    "wasm32-unknown-unknown" "-DALIEN_TOUCH_RELEASE" nil
-                    (core-srcs) wasm-dir 0 0)))
+             (f12 (+ (cross-loop "core wasm32 freestanding cross-compile"
+                       "wasm32-unknown-unknown" "-DALIEN_TOUCH_RELEASE" nil
+                       (core-srcs) wasm-dir 0 0)
+                     (layout-leaf-build "core wasm32 Typed Alien-S layout leaf cross-compile" "wasm32-none" "-Os" nil
+                       (cat wasm-dir "/am_layout_leaf_s.o")))))
         (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 f12)))))))))))))))
 
 ;; Build tests/touch/<sub>/<name>.aln under strict types with only !io, then run its main; returns failures.
@@ -1814,6 +1839,8 @@
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_core_leaf_s.aln")))
          (f7d (run "am_anim slot-pool Typed Alien-S leaf 8-target/ABI/sanitizer/qemu/Wasm32 suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_anim_leaf_s.aln")))
+         (f7e (run "am_layout flex and wrap placement Typed Alien-S leaf suite"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_layout_leaf_s.aln")))
          (f9 (hygiene pure))
          (f10 (c11-warning-gate r15))
          (f11 (r15-sanitizer-suite r15 assets))
@@ -1824,7 +1851,7 @@
          (f26 (diff-reload-suite r15))
          (f28 (run "R80 ARM64 AOT Milestone 4 adversarial fuzz"
                 (list "build/alien-run" "--no-cache" "tests/touch/aot/test_r80_arm64_m4_fuzz.aln" (cat root "/r80_arm64_m4")))))
-    (+ f4 (+ f5 (+ f7c (+ f7d (+ f9 (+ f10 (+ f11 (+ f14 (+ f24 (+ f26 f28))))))))))))
+    (+ f4 (+ f5 (+ f7c (+ f7d (+ f7e (+ f9 (+ f10 (+ f11 (+ f14 (+ f24 (+ f26 f28)))))))))))))
 
 ;; Shard 4 (disjoint scratch root/r15_s4, root/r48_s4, root/s4_sub): parity, UI v1, MVC, inc_compile, anim, layout_v2, DB.
 ;; Disjointness invariant: root/assets is written ONLY by emit-fixtures before any shard starts and read-only thereafter;

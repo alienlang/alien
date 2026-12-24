@@ -172,7 +172,7 @@
 ;; Native engine binaries
 ;; ---------------------------------------------------------------------------
 
-;; Compile lib/touch/am_ios_leaf_s.aln freshly into out-dir for the host target; fail loudly on error.
+;; Build all host leaves alongside the iOS adapter; stop at the first failed compile.
 (def- ios-leaf-obj ((out-dir str)) -> (? str) (!io !exec)
   (let* ((o (cat out-dir "/am_ios_leaf_s.o"))
          (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
@@ -189,6 +189,7 @@
       (let* ((co (cat out-dir "/am_core_leaf_s.o"))
              (ao (cat out-dir "/am_core_aot_leaf_s.o"))
              (ro (cat out-dir "/am_core_reload_leaf_s.o"))
+             (lo (cat out-dir "/am_layout_leaf_s.o"))
              (res (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                      "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" o) ""))
              (rc2 (if (= (at res 0) 0)
@@ -202,9 +203,13 @@
              (rc4 (if (= (at rc3 0) 0)
                     (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                        "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" ro) "")
-                    rc3)))
-        (if (= (at rc4 0) 0) o
-          (progn (print-err (cat "[ios-leaf] FAILED (rc=" (str (at rc4 0)) "): " (at rc4 2))) nil))))))
+                    rc3))
+             (rc5 (if (= (at rc4 0) 0)
+                    (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                       "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" lo) "")
+                    rc4)))
+        (if (= (at rc5 0) 0) o
+          (progn (print-err (cat "[ios-leaf] FAILED (rc=" (str (at rc5 0)) "): " (at rc5 2))) nil))))))
 
 ;; Helper `core-c-srcs`.
 (def- core-c-srcs ((leaf-o str)) -> (list str)
@@ -219,6 +224,7 @@
         "ext/touch/ios/am_ios_reconciler.c"
         "ext/touch/ios/AMUIKitMockRuntime.c"
         leaf-o
+        (cat (sh/dirname leaf-o) "/am_layout_leaf_s.o")
         (cat (sh/dirname leaf-o) "/am_core_leaf_s.o")
         (cat (sh/dirname leaf-o) "/am_core_aot_leaf_s.o")))
 

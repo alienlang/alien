@@ -58,13 +58,15 @@ t=$(case "$(uname -s):$(uname -m)" in Linux:x86_64) echo x86-64-linux;; Linux:aa
 ./build/alien --alien-s --hidden --target "$t" -O2 --verify-ir --file lib/touch/am_core_leaf_s.aln --out-obj "$scratch/am_core_leaf_s.o"
 ./build/alien --alien-s --hidden --target "$t" -O2 --verify-ir --file lib/touch/am_core_aot_leaf_s.aln --out-obj "$scratch/am_core_aot_leaf_s.o"
 ./build/alien --alien-s --hidden --target "$t" -O2 --verify-ir --file lib/touch/am_core_reload_leaf_s.aln --out-obj "$scratch/am_core_reload_leaf_s.o"
+./build/alien --alien-s --hidden --target "$t" -O2 --verify-ir \
+    --file ext/touch/core/am_layout_leaf_s.aln --out-obj "$scratch/am_layout_leaf_s.o"
 
 # 1. --aot-only C11 binary + fail-closed nm -g symbol audit
 cc -std=c11 -O2 -Wall -Wextra -Werror -DALIEN_TOUCH_AOT_ONLY -DAM_AOT_ONLY=1 -DAB_V17_SHARED_ENGINE=1 -Dalien_browser_vtable=am_aot_vtable \
   -Iext/touch/core -Iext/touch/ios examples/alien_browser/mobile/smoke_v17.c "$scratch/app.c" "$scratch/mobile_v17_engine.o" \
   ext/touch/core/am_ambp_stream.c ext/touch/core/am_codec.c ext/touch/core/am_layout.c \
   ext/touch/core/am_layout_v2.c ext/touch/core/am_primitives.c ext/touch/core/am_reconcile.c \
-  ext/touch/core/am_runtime.c ext/touch/core/am_vm.c \
+  ext/touch/core/am_runtime.c ext/touch/core/am_vm.c "$scratch/am_layout_leaf_s.o" \
   ext/touch/ios/am_ios_reconciler.c ext/touch/ios/AMUIKitMockRuntime.c \
   "$scratch/am_ios_leaf_s.o" "$scratch/am_core_leaf_s.o" "$scratch/am_core_aot_leaf_s.o" -lm -lpthread -o "$scratch/smoke_v17_aot_only"
 syms=$(nm -g "$scratch/smoke_v17_aot_only") || exit 1
@@ -76,7 +78,7 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -DAB_V17_SHARED_ENGINE=1 -Dalien_browser_v
   -Iext/touch/core -Iext/touch/ios examples/alien_browser/mobile/smoke_v17.c "$scratch/app.c" "$scratch/mobile_v17_engine.o" \
   ext/touch/core/am_ambp_stream.c ext/touch/core/am_codec.c ext/touch/core/am_layout.c \
   ext/touch/core/am_layout_v2.c ext/touch/core/am_primitives.c ext/touch/core/am_reconcile.c \
-  ext/touch/core/am_reload.c ext/touch/core/am_runtime.c ext/touch/core/am_vm.c \
+  ext/touch/core/am_reload.c ext/touch/core/am_runtime.c ext/touch/core/am_vm.c "$scratch/am_layout_leaf_s.o" \
   ext/touch/ios/am_ios_reconciler.c ext/touch/ios/AMUIKitMockRuntime.c \
   "$scratch/am_ios_leaf_s.o" "$scratch/am_core_leaf_s.o" "$scratch/am_core_aot_leaf_s.o" "$scratch/am_core_reload_leaf_s.o" -lm -lpthread -o "$scratch/smoke_v17_ambc"
 "$scratch/smoke_v17_ambc" "$scratch/app.ambc"

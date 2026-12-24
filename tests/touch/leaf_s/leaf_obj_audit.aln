@@ -1,0 +1,287 @@
+;;; tests/touch/leaf_s/leaf_obj_audit.aln -- Shared 8-target object audit for Touch Typed Alien-S leaf tests
+;;; (test_anim_leaf_s.aln, test_layout_leaf_s.aln): ELF64 / Mach-O64 / Wasm32 symbol tables (0 UND, exact hidden
+;;; leaf set), --emit-header prototype parity and the AArch64 reserved-register disassembly scan.
+;;; A leaf set is `(prefix names)`; a compile job is `(src stem leaf-set flags)`.
+
+(module leaf_obj_audit
+  (import sh :as sh)
+  (import str :as s)
+  (export find-tool not= target-specs run-targets c-protos header-drift check-a64-regs)
+
+  ;; Probe a host binary on PATH, then the conventional LLVM prefix.
+  (def find-tool ((name str)) -> (? str) (!exec !fs-ro)
+    (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+      (if (= (at r 0) 0)
+        (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
+        (let ((alt (cat "/opt/llvm/bin/" name))) (if (sh/safe-exe-p alt) alt nil)))))
+
+  ;; Read little-endian unsigned 16-bit integer from `bs` at `off`.
+  (def- rd-u16 ((bs str) (off i64)) -> i64
+    (fxor (byte bs off) (fxshl (byte bs (+ off 1)) 8)))
+
+  ;; Read little-endian unsigned 32-bit integer from `bs` at `off`.
+  (def- rd-u32 ((bs str) (off i64)) -> i64
+    (fxor (rd-u16 bs off) (fxshl (rd-u16 bs (+ off 2)) 16)))
+
+  ;; Read a little-endian 64-bit offset (fails closed to -1 above 2^60).
+  (def- rd-u64 ((bs str) (off i64)) -> i64
+    (let ((hi (rd-u32 bs (+ off 4)))) (if (> hi 268435455) -1 (fxor (rd-u32 bs off) (fxshl hi 32)))))
+
+  ;; Index of the first NUL at or after `p` (or `lim`).
+  (def- cstr-end ((bs str) (p i64) (lim i64)) -> i64
+    (if (or (>= p lim) (>= p (len bs)) (= (byte bs p) 0)) p (cstr-end bs (+ p 1) lim)))
+
+  ;; NUL-terminated string at `off` bounded by `lim` ("" when out of range).
+  (def- cstr-at ((bs str) (off i64) (lim i64)) -> str
+    (if (or (< off 0) (>= off lim) (>= off (len bs))) "" (sub bs off (cstr-end bs off lim))))
+
+  ;; True iff string `x` occurs in `xs`.
+  (def- includes ((x str) (xs (list str))) -> bool
+    (and (not (null xs)) (or (equal x (car xs)) (includes x (cdr xs)))))
+
+  ;; Integer inequality (regular Alien has no `!=`).
+  (def not= ((a i64) (b i64)) -> bool (not (= a b)))
+
+  ;; Record leaf `nm` (sans platform prefix) in `seen`; nil on an unknown or duplicate leaf.
+  (def- mark ((lf (tuple str (list str))) (nm str) (seen (list str))) -> (? (list str))
+    (if (or (not (includes nm (at lf 1))) (includes nm seen)) nil (cons nm seen)))
+
+  ;; Walk ELF64 symbols: 0 SHN_UNDEF (beyond the null entry) and every prefixed GLOBAL + STV_HIDDEN.
+  (def- elf-syms ((lf (tuple str (list str))) (bs str) (so i64) (es i64) (n i64) (stro i64) (strl i64)
+    (i i64) (seen (list str))) -> i64
+    (if (>= i n) (if (= (len seen) (len (at lf 1))) 0 -1)
+      (let* ((e (+ so (* i es))) (nm (cstr-at bs (+ stro (rd-u32 bs e)) (+ stro strl)))
+             (bind (fxshr (byte bs (+ e 4)) 4)) (vis (fxand (byte bs (+ e 5)) 3)) (shndx (rd-u16 bs (+ e 6))))
+        (cond
+          ((= shndx 0) -1)
+          ((s/starts-with nm (at lf 0))
+           (let ((ns (if (and (= bind 1) (= vis 2)) (mark lf nm seen) nil)))
+             (if (null ns) -1 (elf-syms lf bs so es n stro strl (+ i 1) ns))))
+          (t (elf-syms lf bs so es n stro strl (+ i 1) seen))))))
+
+  ;; Scan ELF64 section headers from index `i` for SHT_SYMTAB and audit the first one found (-1 if none).
+  (def- elf-shdrs ((lf (tuple str (list str))) (bs str) (sho i64) (she i64) (shn i64) (i i64)) -> i64
+    (if (or (>= i shn) (< sho 0) (> (+ sho (* (+ i 1) she)) (len bs))) -1
+      (let ((h (+ sho (* i she))))
+        (if (not= (rd-u32 bs (+ h 4)) 2) (elf-shdrs lf bs sho she shn (+ i 1))
+          (let* ((so (rd-u64 bs (+ h 24))) (sz (rd-u64 bs (+ h 32))) (es (rd-u64 bs (+ h 56)))
+                 (sh2 (+ sho (* (rd-u32 bs (+ h 40)) she))))
+            (if (and (>= so 0) (>= es 24) (<= (+ so sz) (len bs)) (<= (+ sh2 64) (len bs)))
+              (elf-syms lf bs so es (/ sz es) (rd-u64 bs (+ sh2 24)) (rd-u64 bs (+ sh2 32)) 1 nil)
+              -1))))))
+
+  ;; Locate SHT_SYMTAB in an ELF64 relocatable with machine `mach` and audit it.
+  (def- audit-elf ((lf (tuple str (list str))) (bs str) (mach i64)) -> i64
+    (if (not (and (>= (len bs) 64) (= (rd-u32 bs 0) 1179403647) (= (byte bs 4) 2) (= (rd-u16 bs 16) 1)
+                  (= (rd-u16 bs 18) mach)))
+      -1
+      (elf-shdrs lf bs (rd-u64 bs 40) (rd-u16 bs 58) (rd-u16 bs 60) 0)))
+
+  ;; Walk Mach-O64 nlist_64 entries: 0 N_UNDF and every prefixed N_PEXT|N_EXT|N_SECT.
+  (def- macho-syms ((lf (tuple str (list str))) (bs str) (so i64) (n i64) (stro i64) (strl i64)
+    (i i64) (seen (list str))) -> i64
+    (if (>= i n) (if (= (len seen) (len (at lf 1))) 0 -1)
+      (let* ((e (+ so (* i 16))) (ty (byte bs (+ e 4))) (nm (cstr-at bs (+ stro (rd-u32 bs e)) (+ stro strl))))
+        (cond
+          ((not= (fxand ty 224) 0) (macho-syms lf bs so n stro strl (+ i 1) seen))
+          ((= (fxand ty 14) 0) -1)
+          ((s/starts-with nm (cat "_" (at lf 0)))
+           (let ((ns (if (= ty 31) (mark lf (sub nm 1 (len nm)) seen) nil)))
+             (if (null ns) -1 (macho-syms lf bs so n stro strl (+ i 1) ns))))
+          (t (macho-syms lf bs so n stro strl (+ i 1) seen))))))
+
+  ;; Walk Mach-O load commands from `p` (`k` left) to LC_SYMTAB and audit its symbols (-1 if absent).
+  (def- macho-cmds ((lf (tuple str (list str))) (bs str) (p i64) (k i64)) -> i64
+    (cond
+      ((or (<= k 0) (> (+ p 24) (len bs))) -1)
+      ((= (rd-u32 bs p) 2)
+       (macho-syms lf bs (rd-u32 bs (+ p 8)) (rd-u32 bs (+ p 12)) (rd-u32 bs (+ p 16)) (rd-u32 bs (+ p 20)) 0 nil))
+      (t (macho-cmds lf bs (+ p (let ((c (rd-u32 bs (+ p 4)))) (if (< c 8) 8 c))) (- k 1)))))
+
+  ;; Find LC_SYMTAB in an arm64 MH_OBJECT and audit its symbols.
+  (def- audit-macho ((lf (tuple str (list str))) (bs str)) -> i64
+    (if (not (and (>= (len bs) 32) (= (rd-u32 bs 0) 4277009103) (= (rd-u32 bs 4) 16777228) (= (rd-u32 bs 12) 1)))
+      -1
+      (macho-cmds lf bs 32 (rd-u32 bs 16))))
+
+  ;; Decode an unsigned LEB128 at `p`; returns (value next-pos).
+  (def- uleb ((bs str) (p i64) (sft i64) (acc i64)) -> (tuple i64 i64)
+    (let ((b (byte bs p)))
+      (if (< b 128)
+        (vec (fxor acc (fxshl b sft)) (+ p 1))
+        (uleb bs (+ p 1) (+ sft 7) (fxor acc (fxshl (fxand b 127) sft))))))
+
+  ;; Walk WASM_SYMBOL_TABLE entries: every function symbol defined; prefixed ones global-binding + hidden.
+  (def- wasm-syms ((lf (tuple str (list str))) (bs str) (p i64) (n i64) (seen (list str))) -> i64
+    (if (= n 0) (if (= (len seen) (len (at lf 1))) 0 -1)
+      (let* ((kind (byte bs p)) (fl (uleb bs (+ p 1) 0 0)) (flags (at fl 0)) (q (at fl 1)))
+        (cond
+          ((not= (fxand flags 16) 0) -1)
+          ((= kind 1)
+           (let* ((l (uleb bs q 0 0)) (q2 (+ (at l 1) (at l 0))) (a (uleb bs q2 0 0)) (b (uleb bs (at a 1) 0 0))
+                  (c (uleb bs (at b 1) 0 0)))
+             (wasm-syms lf bs (at c 1) (- n 1) seen)))
+          ((= kind 3) (wasm-syms lf bs (at (uleb bs q 0 0) 1) (- n 1) seen))
+          (t
+           (let* ((ix (uleb bs q 0 0)) (l (uleb bs (at ix 1) 0 0)) (nm (sub bs (at l 1) (+ (at l 1) (at l 0))))
+                  (nx (+ (at l 1) (at l 0))))
+             (if (s/starts-with nm (at lf 0))
+               (let ((ns (if (and (= kind 0) (= (fxand flags 7) 4)) (mark lf nm seen) nil)))
+                 (if (null ns) -1 (wasm-syms lf bs nx (- n 1) ns)))
+               (wasm-syms lf bs nx (- n 1) seen))))))))
+
+  ;; True iff every Wasm import entry from `q` (`k` left) is a memory import (kind 2, limits skipped).
+  (def- wasm-imports-mem ((bs str) (q i64) (k i64)) -> bool
+    (if (= k 0) t
+      (let* ((m (uleb bs q 0 0)) (q1 (+ (at m 1) (at m 0))) (f (uleb bs q1 0 0)) (q2 (+ (at f 1) (at f 0))))
+        (if (not= (byte bs q2) 2) nil
+          (let* ((fl (uleb bs (+ q2 1) 0 0)) (mn (uleb bs (at fl 1) 0 0))
+                 (nx (if (= (fxand (at fl 0) 1) 1) (at (uleb bs (at mn 1) 0 0) 1) (at mn 1))))
+            (wasm-imports-mem bs nx (- k 1)))))))
+
+  ;; Walk `linking` subsections in [r, end) and audit WASM_SYMBOL_TABLE (-1 if absent).
+  (def- wasm-subsecs ((lf (tuple str (list str))) (bs str) (r i64) (end i64)) -> i64
+    (if (>= r end) -1
+      (let* ((ty (byte bs r)) (pl (uleb bs (+ r 1) 0 0)))
+        (if (= ty 8)
+          (let ((c (uleb bs (at pl 1) 0 0))) (wasm-syms lf bs (at c 1) (at c 0) nil))
+          (wasm-subsecs lf bs (+ (at pl 1) (at pl 0)) end)))))
+
+  ;; Walk Wasm sections from `p`: memory-only imports (`ok`) and the linking symtab verdict `rc`.
+  (def- wasm-secs ((lf (tuple str (list str))) (bs str) (p i64) (ok bool) (rc i64)) -> i64
+    (if (>= p (len bs)) (if ok rc -1)
+      (let* ((id (byte bs p)) (sz (uleb bs (+ p 1) 0 0)) (b (at sz 1)) (end (+ b (at sz 0))))
+        (cond
+          ((= id 2) (let ((cn (uleb bs b 0 0)))
+                      (wasm-secs lf bs end (and ok (wasm-imports-mem bs (at cn 1) (at cn 0))) rc)))
+          ((= id 0)
+           (let* ((nl (uleb bs b 0 0)) (q (+ (at nl 1) (at nl 0))))
+             (if (equal (sub bs (at nl 1) q) "linking")
+               (wasm-secs lf bs end ok (wasm-subsecs lf bs (at (uleb bs q 0 0) 1) end))
+               (wasm-secs lf bs end ok rc))))
+          (t (wasm-secs lf bs end ok rc))))))
+
+  ;; Audit a Wasm32 relocatable: only memory imports, linking v2 symtab with exactly the hidden leaf set.
+  (def- audit-wasm ((lf (tuple str (list str))) (bs str)) -> i64
+    (if (not (and (>= (len bs) 8) (= (rd-u32 bs 0) 1836278016) (= (rd-u32 bs 4) 1))) -1
+      (wasm-secs lf bs 8 t -1)))
+
+  ;; Compile and audit one target spec `(tgt extra fmt mach)`; fmt 0 = ELF64, 1 = Mach-O64, 2 = Wasm32. `job` is
+  ;; `(src stem lf flags)`; native targets add --verify-ir (Wasm32 objects are audited, not compiler-verified).
+  (def- run-target ((alien str) (job (tuple str str (tuple str (list str)) (list str))) (wd str)
+                    (sp (tuple str (list str) i64 i64))) -> i64 (!io !exec !fs-ro)
+    (let* ((tgt (at sp 0)) (fmt (at sp 2))
+           (src (at job 0)) (lf (at job 2))
+           (obj (sh/path-join wd (cat (at job 1) "_" tgt ".o")))
+           (hdr (sh/path-join wd (cat (at job 1) "_" tgt ".h")))
+           (vir (if (= fmt 2) nil (list "--verify-ir")))
+           (r (sh/exec-cmd (append (list alien "--alien-s" "--hidden" "--target" tgt)
+                                   (append (append (at job 3) (at sp 1))
+                                           (append vir (list "--emit-header" hdr "--file" src "--out-obj" obj))))
+                           "")))
+      (if (not= (at r 0) 0)
+        (progn (print-err (cat "[FAIL] alien-s compile " tgt ":\n" (at r 2))) -1)
+        (let* ((bs (read-file obj))
+               (a (cond ((= fmt 0) (audit-elf lf bs (at sp 3)))
+                        ((= fmt 1) (audit-macho lf bs))
+                        (t (audit-wasm lf bs)))))
+          (if (= a 0) 0
+          (progn (print-err (cat "[FAIL] binary audit (0 UND + exact hidden leaf set) failed for " tgt)) -1))))))
+
+  ;; Fold trimmed lines `ls` into prototypes starting with `head`; `cur` accumulates until the terminating `;`.
+  (def- protos-loop ((head str) (ls (list str)) (cur str) (acc (list str))) -> (list str)
+    (if (null ls) (reverse acc)
+      (let* ((l (s/trim (car ls)))
+             (c2 (cond ((not (equal cur "")) (cat cur " " l)) ((s/starts-with l head) l) (t ""))))
+        (if (and (not (equal c2 "")) (s/ends-with c2 ";"))
+          (protos-loop head (cdr ls) "" (cons c2 acc))
+          (protos-loop head (cdr ls) c2 acc)))))
+
+  ;; Normalized `int64_t <prefix>*(...);` prototype lines from C text (continuations joined).
+  (def- protos ((prefix str) (txt str)) -> (list str)
+    (protos-loop (cat "int64_t " prefix) (s/split-lines txt) "" nil))
+
+  ;; Prototypes `c-file` declares between its hidden-visibility pragmas.
+  (def c-protos ((prefix str) (c-file str)) -> (list str) (!fs-ro)
+    (let* ((c (read-file c-file))
+           (a (string-find c "#pragma GCC visibility push(hidden)" 0))
+           (b (string-find c "#pragma GCC visibility pop" 0)))
+      (if (or (< a 0) (< b a)) nil (protos prefix (sub c a b)))))
+
+  ;; First target in `specs` whose emitted header prototypes differ from `want` (nil when all match).
+  (def header-drift ((job (tuple str str (tuple str (list str)) (list str))) (wd str)
+                     (specs (list (tuple str (list str) i64 i64))) (want (list str)))
+    -> (? (tuple str (list str) i64 i64)) (!fs-ro)
+    (cond
+      ((null specs) nil)
+      ((equal (protos (at (at job 2) 0) (read-file (sh/path-join wd (cat (at job 1) "_" (at (car specs) 0) ".h"))))
+            want)
+       (header-drift job wd (cdr specs) want))
+      (t (car specs))))
+
+  ;; True iff byte `c` can continue an AArch64 register identifier ([0-9A-Za-z_]).
+  (def- reg-id-char-p ((c i64)) -> bool
+    (or (and (>= c 48) (<= c 57)) (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)) (= c 95)))
+
+  ;; True iff `txt` contains register token `tok` at or after `pos`, not embedded inside a longer identifier.
+  (def- has-reg-token ((txt str) (tok str) (pos i64)) -> bool
+    (let ((i (string-find txt tok pos)))
+      (if (< i 0)
+        nil
+        (let* ((end (+ i (len tok)))
+               (l-ok (or (= i 0) (not (reg-id-char-p (byte txt (- i 1))))))
+               (r-ok (or (>= end (len txt)) (not (reg-id-char-p (byte txt end))))))
+          (if (and l-ok r-ok) t (has-reg-token txt tok (+ i 1)))))))
+
+  ;; First register in `toks` that `txt` references as a whole token (nil when none).
+  (def- first-reg ((txt str) (toks (list str))) -> (? str)
+    (cond ((null toks) nil) ((has-reg-token txt (car toks) 0) (car toks)) (t (first-reg txt (cdr toks)))))
+
+  ;; First reserved register (x18/w18/x28/w28) that `txt` references as a whole token (nil when none).
+  (def- reserved-reg ((txt str)) -> (? str)
+    (first-reg txt (list "x18" "w18" "x28" "w28")))
+
+  ;; Scanner self-test: tab/comma/bracket/end-of-line operands hit; `0x18`, `x180`, `#0x28` do not.
+  (def- reg-scanner-ok () -> bool
+    (and (equal (reserved-reg "  4:\tmov\tx0, x18") "x18") (equal (reserved-reg "blr\tx28\n") "x28")
+         (equal (reserved-reg "cbz\tw18, 0x10") "w18") (equal (reserved-reg "str\tx28, [sp, #8]") "x28")
+         (equal (reserved-reg "ldr\tw0, [x28]") "x28") (equal (reserved-reg "\tw28") "w28")
+         (null (reserved-reg "add\tx0, x1, #0x18\nb\t0x28 <x180>\nmov\tx19, x27"))))
+
+  ;; AArch64 objects in `wd` for targets `ts` (all 5 shipped: Linux, Android, iOS, iOS Simulator, macOS).
+  (def- a64-objs ((wd str) (stem str) (ts (list str))) -> (list str)
+    (if (null ts) nil (cons (sh/path-join wd (cat stem "_" (car ts) ".o")) (a64-objs wd stem (cdr ts)))))
+
+  ;; AArch64 leaf disassembly (ELF + Mach-O) must never touch Apple/Android-reserved x18/w18 or TC register x28/w28.
+  (def check-a64-regs ((wd str) (stem str)) -> i64 (!io !exec !fs-ro)
+    (let ((od (find-tool "llvm-objdump")))
+      (cond
+        ((not (reg-scanner-ok)) (progn (print-err "[FAIL] has-reg-token scanner self-test") -1))
+        ((null od) (progn (print (cat "[SKIP] " stem " AArch64 x18/x28 disasm: llvm-objdump not found")) 1))
+        (t
+         (let* ((objs (a64-objs wd stem (list "aarch64-linux" "aarch64-linux-android" "aarch64-apple-ios"
+                                         "aarch64-apple-ios-sim" "aarch64-apple-darwin")))
+                (r (sh/exec-cmd (cons od (cons "-d" objs)) ""))
+                (hit (reserved-reg (at r 1))))
+           (cond
+             ((or (not= (at r 0) 0) (< (len (s/split-lines (at r 1))) 100))
+              (progn (print-err (cat "[FAIL] llvm-objdump:\n" (at r 2))) -1))
+             ((not (null hit)) (progn (print-err (cat "[FAIL] AArch64 leaf touches " hit)) -1))
+             (t (progn (print (cat "[OK] " stem " (AArch64 disasm, 5 targets: 0 x18/w18/x28/w28 tokens)")) 0))))))))
+
+  ;; The 8 shipped targets: Linux x86-64/AArch64, Android ARM64/x86-64, iOS ARM64/Sim, macOS ARM64, Wasm32.
+  (def target-specs () -> (list (tuple str (list str) i64 i64))
+    (list (vec "x86-64-linux" nil 0 62)
+          (vec "aarch64-linux" nil 0 183)
+          (vec "aarch64-linux-android" (list "--android-api" "28") 0 183)
+          (vec "x86-64-linux-android" (list "--android-api" "28") 0 62)
+          (vec "aarch64-apple-ios" (list "--minos" "17.0") 1 0)
+          (vec "aarch64-apple-ios-sim" (list "--minos" "17.0") 1 0)
+          (vec "aarch64-apple-darwin" (list "--minos" "14.0") 1 0)
+          (vec "wasm32-none" nil 2 0)))
+
+  ;; Compile + audit every spec (no short-circuit, so all failures print); returns the failure count.
+  (def run-targets ((alien str) (job (tuple str str (tuple str (list str)) (list str))) (wd str)
+                    (specs (list (tuple str (list str) i64 i64))) (fails i64)) -> i64 (!io !exec !fs-ro)
+    (if (null specs) fails
+      (run-targets alien job wd (cdr specs) (+ fails (if (< (run-target alien job wd (car specs)) 0) 1 0))))))

@@ -106,6 +106,7 @@
          (core-o (cat dir "/am_core_leaf_s.o"))
          (aot-o (cat dir "/am_core_aot_leaf_s.o"))
          (rl-o (cat dir "/am_core_reload_leaf_s.o"))
+         (lay-o (cat dir "/am_layout_leaf_s.o"))
          (f0 (+ (run "R79 AOT literal pool Alien .o compile"
                   (list "build/alien" "--target" (host-alien-target) "--strict-types" "--caps" "ffi,io,fs-ro,try" "-O2"
                         "--file" "tests/touch/c11/test_r79_aot_str_pool_c.aln" "--out-obj" obj))
@@ -115,10 +116,14 @@
                    (+ (run "am_core_aot_leaf_s compile"
                         (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2" "--verify-ir"
                               "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o))
-                      (run "am_core_reload_leaf_s compile"
-                        (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2" "--verify-ir"
-                              "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o))))))
-         (srcs (append (list obj "tests/touch/touch_test_abi.c" core-o aot-o rl-o (cat dir "/pool601.c")
+                      (+ (run "am_core_reload_leaf_s compile"
+                           (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2" "--verify-ir"
+                                 "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o))
+                         (run "am_layout_leaf_s compile"
+                           (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target)
+                                 "-O2" "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj"
+                                   lay-o)))))))
+         (srcs (append (list obj "tests/touch/touch_test_abi.c" core-o aot-o rl-o lay-o (cat dir "/pool601.c")
                              (cat dir "/bytes10.c") (cat dir "/big10.c"))
                        (core-srcs)))
          (ubsan (cat dir "/r79-str-pool-ubsan"))

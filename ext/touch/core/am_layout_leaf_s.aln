@@ -1,0 +1,82 @@
+;;; Freestanding integer kernels for the Touch layout pass.
+
+;; Clamp overflowing sums to the endpoint indicated by the signs of the operands.
+(def- sat-add ((a i64) (b i64)) -> i64
+  (let ((s i64 (+ a b)))
+    (return (if (< (bit-and (bit-xor a s) (bit-xor b s)) 0)
+                (bit-xor (sar a 63) 0x7fffffffffffffff) s))))
+
+;; Compute only the nonnegative leftover; positive overflow becomes INT64_MAX.
+(def- flex-left ((inner i64) (used i64)) -> i64
+  (if (<= inner used) (return 0))
+  (let ((d i64 (- inner used)))
+    (return (if (< d 0) 0x7fffffffffffffff d))))
+
+;; Emit main-axis offsets, preserving the order of signed saturation in the Q4 sum.
+;; The C entrypoint supplies a u32 count, a u8 justify value and two n-entry arrays.
+(def am_layout_s_flex_positions ((sizes (ptr i64)) (n i64) (inner i64) (gap i64)
+                                 (justify i64) (out (ptr i64 mut))) -> i64
+  (if (= n 0) (return 0))
+  (if (or (u> n 0xffffffff) (ptr-null? sizes) (ptr-null? out)) (return -1))
+  (let* ((last i64 (- n 1))
+         (prod i64 (* gap last))
+         (hi i64 (mulh gap last))
+         (used i64 (if (= hi (sar prod 63)) prod (bit-xor (sar gap 63) 0x7fffffffffffffff)))
+         (i i64 0))
+    (while (< i n)
+      (set! used (call-leaf sat-add used (ptr-load-i64 sizes i)))
+      (set! i (+ i 1)))
+    (let* ((left i64 (call-leaf flex-left inner used))
+           (mode i64 (if (> left 0) justify 0))
+           (slots i64 (cond ((and (= mode 3) (> last 0)) last) ((= mode 4) n)
+                            ((= mode 5) (+ n 1)) (else 1)))
+           ;; BETWEEN with one item keeps one slot; its bonus only reaches the unused trailing position.
+           (space i64 (if (u< (- mode 3) 3) left 0))
+           (q i64 (udiv space slots))
+           (r i64 (- space (* q slots)))
+           ;; Around splits neighboring slots at their midpoints. At i = r - 1, the
+           ;; bonus is one only for even q. Evenly spends its first slot before item 0.
+           (cut i64 (- r (cond ((= mode 4) (bit-and q 1)) ((= mode 5) 1) (else 0))))
+           (edge i64 (+ q (if (> r 0) 1 0)))
+           (pos i64 (cond ((= mode 1) (sar left 1)) ((= mode 2) left)
+                          ((= mode 4) (sar edge 1)) ((= mode 5) edge) (else 0))))
+      (set! i 0)
+      (while (< i n)
+        (ptr-put-i64! out i pos)
+        (let* ((bonus i64 (+ q (if (< i cut) 1 0)))
+               (g i64 (call-leaf sat-add gap bonus))
+               (step i64 (call-leaf sat-add (ptr-load-i64 sizes i) g)))
+          (set! pos (call-leaf sat-add pos step)))
+        (set! i (+ i 1)))))
+  (return 0))
+
+;; Place wrapped lines in traversal order, with stretch remainder assigned in logical order.
+;; The scratch buffer contains n Q4 sizes, then n positions and n adjusted sizes.
+(def am_layout_s_place_lines ((align i64) (wrap i64) (avail i64) (gap i64)
+                            (buf (ptr i64 mut)) (n i64)) -> i64
+  (if (or (= n 0) (u> n 0xffffffff) (ptr-null? buf)) (return 0))
+  (let* ((last i64 (- n 1)) (used i64 (* gap last)) (i i64 0))
+    (while (< i n)
+      (set! used (+ used (ptr-load-i64 buf i)))
+      (set! i (+ i 1)))
+    (let* ((extra i64 (if (> avail used) (- avail used) 0))
+           (slots i64 (if (and (= align 3) (> last 0)) last n))
+           (space i64 (if (u< (- align 3) 3) extra 0))
+           (q i64 (udiv space slots))
+           (r i64 (- space (* q slots)))
+           (pos i64 (cond ((= align 1) (sar extra 1)) ((= align 2) extra) ((= align 4) (sar q 1)) (else 0)))
+           (step i64 (+ gap q))
+           (adjusted i64 (* 2 n))
+           (ord i64 0)
+           (dir i64 (if (= wrap 2) -1 1))
+           (line i64 (if (= wrap 2) last 0)))
+      ;; The unsigned bound stops both directions and proves every indexed access.
+      (while (u< line n)
+        (let* ((size i64 (ptr-load-i64 buf line))
+               (bump i64 (if (< (if (= align 5) line ord) r) 1 0)))
+          (ptr-put-i64! buf (+ n line) pos)
+          (ptr-put-i64! buf (+ adjusted line) (if (= align 5) (+ size (+ q bump)) size))
+          (set! pos (+ pos (+ size (+ step bump)))))
+        (set! line (+ line dir))
+        (set! ord (+ ord 1)))))
+  (return 0))

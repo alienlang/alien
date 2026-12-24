@@ -439,6 +439,13 @@
                                          "-o" (art wd t0 (cat u ".o"))))
                            nil nil 300)))))))
 
+;; Compile job for the hidden am_layout.c Typed Alien-S leaf object.
+(def- touch-layout-leaf-job ((label str) (out str)) -> any !exec
+  (vec label
+       (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-target) "-O2" "--verify-ir"
+             "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" out)
+       nil nil 300))
+
 ;; Compile jobs of one tier: the Stage-0 VM executable, the ml_mobile FP-environment test and each Touch core object.
 (def- compile-specs ((wd str) (t0 Tier)) -> (list any) (!io !exec)
   (core-obj-specs wd t0 (touch-core)
@@ -461,6 +468,7 @@
                             (art wd t0 "am_core_aot_leaf_s.o"))
           (alien-s-leaf-job (cat (tier-name t0) " touch am_core_reload_leaf_s.o") "lib/touch/am_core_reload_leaf_s.aln"
                             (art wd t0 "am_core_reload_leaf_s.o"))
+          (touch-layout-leaf-job (cat (tier-name t0) " touch am_layout_leaf_s.o") (art wd t0 "am_layout_leaf_s.o"))
           (vec (cat (tier-name t0) " ml_mobile ampk_tier_i8mm.o")
                (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "i8mm") (list "-c"
                    "ext/ml_mobile/ampk_tier_i8mm.c"
@@ -512,7 +520,7 @@
                                (cat sdir "/pool601.c") (cat sdir "/bytes10.c") (cat sdir "/big10.c"))
                          (append (core-objs wd t0 (touch-core) nil)
                                  (list (art wd t0 "am_core_leaf_s.o") (art wd t0 "am_core_aot_leaf_s.o")
-                                       (art wd t0 "am_core_reload_leaf_s.o")
+                                       (art wd t0 "am_core_reload_leaf_s.o") (art wd t0 "am_layout_leaf_s.o")
                                        "-lm" "-o" (art wd t0 "test_r79_aot_str_pool_c")))))
          nil nil 300)))
 
@@ -530,7 +538,8 @@
                                    (append srcs
                                            (append (core-objs wd t0 (touch-core) nil)
                                   (list (art wd t0 "am_core_leaf_s.o") (art wd t0 "am_core_aot_leaf_s.o")
-                                                         (art wd t0 "am_core_reload_leaf_s.o")
+                                                         (art wd t0 "am_core_reload_leaf_s.o") (art wd t0
+                                                           "am_layout_leaf_s.o")
                                                          "-lm" "-o" (art wd t0 h))))))
                    nil nil 300)
               acc)))))

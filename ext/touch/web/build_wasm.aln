@@ -350,60 +350,60 @@
 ;; Re-audit changed instructions before updating any compiler/core witness.
 (def- linked-witnesses ((dev bool)) -> (map str (tuple str str))
   (if dev
-    (map "conf_val" (tuple "3742629db058b73994d79e6baa35c7477cdc9dc46fbf5dad14390c0f5e688718"
-                           "3742629db058b73994d79e6baa35c7477cdc9dc46fbf5dad14390c0f5e688718")
-         "dec_direct" (tuple "36b09a7400cdbbaad1fcf475ce0711675a60e0acbb8e067a61df9304ac480400"
-                             "cc0e80772fa34123834f3d3337d9756164dc1832a11aa5d15e3378f08f05c9e4")
-         "dec_generic" (tuple "8cf221865d3f4d39b40997636cf5d08971eaa2e12589a6caa4a8499487b1d79e"
-                              "4127dd8e27447560e21e74a112a6ddd44cabbe23adc2b84e83927d76ee809d0c")
-         "enc_val" (tuple "aa2311cbe740562fb2af0091e52ff8e3ada91a8719c7f06a4bbdb22141dff789"
-                          "ec99129a79ae80cd674986267237a973af15e95ab1cd4d9d75952521f1eca879")
-         "finish_turn" (tuple "82f70f7d00c5f634a0a78e9a8b1ef8f2630895d05af14065b67ff80ea7ac81c3"
-                              "82f70f7d00c5f634a0a78e9a8b1ef8f2630895d05af14065b67ff80ea7ac81c3")
-         "lay_assign_h" (tuple "57eea2442fb2b53dee0100fb77462748d2c2a50423cc13cbce9c6645d98ac3c9"
-                               "57135d9a74f26da9db7b61098761732dcb2d6ec621fa72a41514ad9088ac2a85")
-         "lay_assign_w" (tuple "9a27d8d18fdc8aa0ad32a37b61eb465e033e1be31d979ef27a4961509b62c932"
-                               "9a27d8d18fdc8aa0ad32a37b61eb465e033e1be31d979ef27a4961509b62c932")
-         "lay_fill" (tuple "56988aee7300e4efc5c0fc69d8b46e9d35482b39186b39b1efe6f0d804c43861"
-                           "a1b1efdeda800ade79cabfb385b52426bccec194abe234e40f0ff658272430fc")
-         "lay_round1_iw" (tuple "41589158dea693e29bb3eb63b682aedb00e01d842ae395bbc47fa9db58d9be9b"
-                                "41589158dea693e29bb3eb63b682aedb00e01d842ae395bbc47fa9db58d9be9b")
-         "lay_round2_ih" (tuple "8617221c783551eaa2e6b2f7a0a70423e85553a16224d670d50bac5d5986838c"
-                                "8617221c783551eaa2e6b2f7a0a70423e85553a16224d670d50bac5d5986838c")
-         "mig_synth_default" (tuple "10ae44db1aba26c743a1a521743300a8bcd8a57d233b29f31567eb3d2057d10f"
-                                    "f0113f1487773b51afe46cc929f190140527ae7ef617dbddd7e064f609c5cd17")
-         "mig_val" (tuple "97fedee3bbe13d7a89c1a6566a14018a95d62732d38eb5ecd1883beaa40d7fd2"
-                          "009f40c0fa3ed510ebab2d481c2af0a03351ce6e11b4c293addfa8c039ffdde0")
-         "rec_match_children" (tuple "7c9c6b4ac2ae326961d69603bc9cee21f69923c628be6e2bbbe4fc6671d29430"
-                                     "ceeca862ef44ce2b16d12bd036e0b0fb4382f9701a75414282f2b6edbc9ae1a2")
-         "rec_postorder_from" (tuple "e8fac539400ff5d0b860ad4418a6a04e35302debe899728f37d8cfc5ab84b579"
-                                     "e8fac539400ff5d0b860ad4418a6a04e35302debe899728f37d8cfc5ab84b579")
-         "rec_preorder_from" (tuple "d7e2e3d9a538daef69a7245af3308b46d052353294c7a2c592431b052c2c8dc3"
-                                    "d7e2e3d9a538daef69a7245af3308b46d052353294c7a2c592431b052c2c8dc3")
-         "val_eq_rec" (tuple "a614a3d3d42f7ed51ba9f420d8ae513a9e9eb38530d274171db6e5e3407365b9"
-                             "a55eef69a2eed2db5ed0002a0e20a8a94a65079b72acb39fb8ebd53e2f097ebb"))
-    (map "conf_val" (tuple "766ed25b40a9610f3b5a9d10ef3b1d920537fa0b25f0742b85b03f7f005fc1ed"
-                           "766ed25b40a9610f3b5a9d10ef3b1d920537fa0b25f0742b85b03f7f005fc1ed")
-         "finish_turn" (tuple "912c8e459331b0127a67aed8a421086dc7f19d078526b193118b0eb69e018035"
-                              "912c8e459331b0127a67aed8a421086dc7f19d078526b193118b0eb69e018035")
-         "lay_assign_h" (tuple "57eea2442fb2b53dee0100fb77462748d2c2a50423cc13cbce9c6645d98ac3c9"
-                               "57135d9a74f26da9db7b61098761732dcb2d6ec621fa72a41514ad9088ac2a85")
-         "lay_assign_w" (tuple "9a27d8d18fdc8aa0ad32a37b61eb465e033e1be31d979ef27a4961509b62c932"
-                               "9a27d8d18fdc8aa0ad32a37b61eb465e033e1be31d979ef27a4961509b62c932")
-         "lay_fill" (tuple "67e3e0c71578242ea2bf4334e9b5d4d2258f778f74b005791359b1b67f6b9f86"
-                           "a011ef6724531bf4450baab1b493684a1607230c39ea6dae3fd50ecfc9dac589")
-         "lay_round1_iw" (tuple "41589158dea693e29bb3eb63b682aedb00e01d842ae395bbc47fa9db58d9be9b"
-                                "41589158dea693e29bb3eb63b682aedb00e01d842ae395bbc47fa9db58d9be9b")
-         "lay_round2_ih" (tuple "8617221c783551eaa2e6b2f7a0a70423e85553a16224d670d50bac5d5986838c"
-                                "8617221c783551eaa2e6b2f7a0a70423e85553a16224d670d50bac5d5986838c")
-         "rec_match_children" (tuple "7c9c6b4ac2ae326961d69603bc9cee21f69923c628be6e2bbbe4fc6671d29430"
-                                     "ceeca862ef44ce2b16d12bd036e0b0fb4382f9701a75414282f2b6edbc9ae1a2")
-         "rec_postorder_from" (tuple "e8fac539400ff5d0b860ad4418a6a04e35302debe899728f37d8cfc5ab84b579"
-                                     "e8fac539400ff5d0b860ad4418a6a04e35302debe899728f37d8cfc5ab84b579")
-         "rec_preorder_from" (tuple "d7e2e3d9a538daef69a7245af3308b46d052353294c7a2c592431b052c2c8dc3"
-                                    "d7e2e3d9a538daef69a7245af3308b46d052353294c7a2c592431b052c2c8dc3")
-         "val_eq_rec" (tuple "a614a3d3d42f7ed51ba9f420d8ae513a9e9eb38530d274171db6e5e3407365b9"
-                             "a55eef69a2eed2db5ed0002a0e20a8a94a65079b72acb39fb8ebd53e2f097ebb"))))
+    (map "conf_val" (tuple "4bdc5ed96d5274a159ad1970d338cb14a56ad8dd893af463f6881800cc554349"
+                           "4bdc5ed96d5274a159ad1970d338cb14a56ad8dd893af463f6881800cc554349")
+         "dec_direct" (tuple "617eaec3867a4b7d72ae4a76e286d3f29e66211627dd21c22df0e9bec2e692eb"
+                             "9904e84b37e29281ce5493650218e61e97280904b380d13ae04081de365c3694")
+         "dec_generic" (tuple "d5c646e93bb14992ed4dada55aa4fe1f7e7f29bd6f31443dbd8c7d1ed1b494e9"
+                              "d8226b281a46449462e85b6d330db410c457685f5e9ccec0a7964ab31329a50a")
+         "enc_val" (tuple "4fc67632ca3e0bf217c13e0946f65ba6b28de1f075e81560d9f62444036509a4"
+                          "3e0eebf3bb0fa9bea373739272f69abf31b7f0d3216f8376ed5d210c06a182ba")
+         "finish_turn" (tuple "b18ee115ff6eca61ee2a42f0162ed4caa0b6146f5b605896653a7a0971684b84"
+                              "b18ee115ff6eca61ee2a42f0162ed4caa0b6146f5b605896653a7a0971684b84")
+         "lay_assign_h" (tuple "5966ff9d2ef2f5f61f2e0461ce80444d9438221024fc71be373ba01749b04407"
+                               "4930d03237c3ce6c4998a05978273d62a486972f2ea397192a7bbfd4d22839db")
+         "lay_assign_w" (tuple "53df954e8f8fb742e27a0014ea7883b8728d174a5d4ce86e23cf604ac6b372e5"
+                               "53df954e8f8fb742e27a0014ea7883b8728d174a5d4ce86e23cf604ac6b372e5")
+         "lay_fill" (tuple "2b18348456d24dcffdde19373377663c9fd79d14b97b01cdadc8c6a294ffd913"
+                           "ea904603ac97f5a7602ec4e2b84d40194478c67c0b473ce48b90ac55190cac7c")
+         "lay_round1_iw" (tuple "75238e5ac63ab60779493608f01204bb45a05a83db9ebf436ee582cd1026f520"
+                                "75238e5ac63ab60779493608f01204bb45a05a83db9ebf436ee582cd1026f520")
+         "lay_round2_ih" (tuple "3c7a5fecf4df7fbbe39905da2dbbb0228135e4fe952935c6c0928f401abbcb7a"
+                                "3c7a5fecf4df7fbbe39905da2dbbb0228135e4fe952935c6c0928f401abbcb7a")
+         "mig_synth_default" (tuple "c12794bdb9fca09f39df3649852bafd79c924d980d31a517bbfde33df1e0a8df"
+                                    "e4163e15c96445db05835ef2c9f3d94a8a6ebd490d2bbc2735836e5a708e3545")
+         "mig_val" (tuple "f47d957ad6d17ccda87a292383bbb139075743414c3a428f78d95efdd02d7f26"
+                          "03c51cc61c36442af1c38ac3bd40051eb569176cc9f9626d34ba1511910e903d")
+         "rec_match_children" (tuple "8d16c32f56a78f65640502e660503451efa5fa075c6d4eda06618cadaaeb6bc8"
+                                     "e21dda68bdc76aa6a821e3d3ac70b2fba9790524fc92e12c19a61d2cee68c5f5")
+         "rec_postorder_from" (tuple "51ae65a48e1868a9461c0f214e6cd5792aa0031db95bcd6f456cf017c27edb6e"
+                                     "51ae65a48e1868a9461c0f214e6cd5792aa0031db95bcd6f456cf017c27edb6e")
+         "rec_preorder_from" (tuple "3350aa10c360ab02a49245695713d4b9c94307156200e0e42d1f719fdf3a82df"
+                                    "3350aa10c360ab02a49245695713d4b9c94307156200e0e42d1f719fdf3a82df")
+         "val_eq_rec" (tuple "7b9086552d4d653840ba4ddf933d0b3583cd7c8218967db37a155d3f0ec5e3c0"
+                             "437ae9e78d2f32f01b8b11dd113174a742dd27c15de9592a8ab4bbe28bcd4391"))
+    (map "conf_val" (tuple "0141c406b79aa59451066b73cba9423b8ed7eeea370c05b2bf3545dff7052fe5"
+                           "0141c406b79aa59451066b73cba9423b8ed7eeea370c05b2bf3545dff7052fe5")
+         "finish_turn" (tuple "1d368f8af71cc6c4a4a78bbe349231168c7e3f2751399c2d5650ca4d98ea4c39"
+                              "1d368f8af71cc6c4a4a78bbe349231168c7e3f2751399c2d5650ca4d98ea4c39")
+         "lay_assign_h" (tuple "5966ff9d2ef2f5f61f2e0461ce80444d9438221024fc71be373ba01749b04407"
+                               "4930d03237c3ce6c4998a05978273d62a486972f2ea397192a7bbfd4d22839db")
+         "lay_assign_w" (tuple "53df954e8f8fb742e27a0014ea7883b8728d174a5d4ce86e23cf604ac6b372e5"
+                               "53df954e8f8fb742e27a0014ea7883b8728d174a5d4ce86e23cf604ac6b372e5")
+         "lay_fill" (tuple "c3a98b14b0e6ded7f109b413fd8becc44110f131c08f7eaea7e6c6bcf770f863"
+                           "9deb7aa4d90357c1c8fe9f668d466ac7104f845405ba1288b0a15b279e708b09")
+         "lay_round1_iw" (tuple "75238e5ac63ab60779493608f01204bb45a05a83db9ebf436ee582cd1026f520"
+                                "75238e5ac63ab60779493608f01204bb45a05a83db9ebf436ee582cd1026f520")
+         "lay_round2_ih" (tuple "3c7a5fecf4df7fbbe39905da2dbbb0228135e4fe952935c6c0928f401abbcb7a"
+                                "3c7a5fecf4df7fbbe39905da2dbbb0228135e4fe952935c6c0928f401abbcb7a")
+         "rec_match_children" (tuple "8d16c32f56a78f65640502e660503451efa5fa075c6d4eda06618cadaaeb6bc8"
+                                     "e21dda68bdc76aa6a821e3d3ac70b2fba9790524fc92e12c19a61d2cee68c5f5")
+         "rec_postorder_from" (tuple "51ae65a48e1868a9461c0f214e6cd5792aa0031db95bcd6f456cf017c27edb6e"
+                                     "51ae65a48e1868a9461c0f214e6cd5792aa0031db95bcd6f456cf017c27edb6e")
+         "rec_preorder_from" (tuple "3350aa10c360ab02a49245695713d4b9c94307156200e0e42d1f719fdf3a82df"
+                                    "3350aa10c360ab02a49245695713d4b9c94307156200e0e42d1f719fdf3a82df")
+         "val_eq_rec" (tuple "7b9086552d4d653840ba4ddf933d0b3583cd7c8218967db37a155d3f0ec5e3c0"
+                             "437ae9e78d2f32f01b8b11dd113174a742dd27c15de9592a8ab4bbe28bcd4391"))))
 
 ;; Bind each bounded edge to verified linked instructions under one coherent
 ;; toolchain mask (bit 0 = Clang 21, bit 1 = Clang 23.1.3; rejects any blend).
@@ -456,7 +456,7 @@
 ;; am_reload.c carries the depth-guarded mig_val / mig_synth_default recursion
 ;; linked into the Dev engine.
 (def- bound-sources () -> (list (tuple str str))
-  (list (tuple "am_layout.c" "2dc3e804b73eaccd030dc23132479b3aa433b0297922c6fafb8500e1851c4190")
+  (list (tuple "am_layout.c" "6c27c22738a4d3b5becdf3be2d45b142944541c2aae2e0b682bfb7c75a1b2a71")
         (tuple "am_reconcile.c" "0597caf179d10731dc33ab18987b1c7a08701d54ff1fd09da0f3ebd96a7ddc04")
         (tuple "am_vm.c" "f3b3d0c01b758139f01c26876a0ae30dbf98ba13f36406e5fa759cbf6af9a4b2")
         (tuple "am_codec.c" "212b1116693c816c1a37202ff7c8ae73ab5fad7ef1686edcd68e28af8add12ca")
@@ -651,6 +651,13 @@
                    "--file" (cat core "/am_anim_leaf_s.aln") "--out-obj" obj))
     (list obj)))
 
+;; Both VM variants and the AOT-only core require the hidden layout kernels.
+(def- layout-leaf ((alien str) (core str) (tmp str)) -> str !exec
+  (let ((obj (cat tmp "/am_layout_leaf_s.o")))
+    (command (list alien "--alien-s" "--hidden" "--target" "wasm32-none" "-Os" "--verify-ir"
+                   "--file" (cat core "/am_layout_leaf_s.aln") "--out-obj" obj))
+    obj))
+
 ;; Stage the build privately and publish only after all gates pass.
 (def- build ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (dev bool) (alien str))
   -> i64 (!fs-ro !fs !io !exec !try)
@@ -671,9 +678,11 @@
          (wasm (cat tmp "/" file)))
     (check-bound-sources core (bound-sources))
     (let ((objects (append (compile-files aux-src aux-flags tmp nil)
-                           (append (anim-leaf alien core tmp) (compile-files core-src core-flags tmp nil)))))
+                           (anim-leaf alien core tmp) (list (layout-leaf alien core tmp))
+                           (compile-files core-src core-flags tmp nil))))
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
-                            "--strip-debug" "--merge-data-segments" "--lto-O3" "-o" wasm) objects)))
+                            "--strip-debug" "--compress-relocations" "--merge-data-segments"
+                            "--lto-O3" "-o" wasm) objects)))
   (check-bound-sources core (bound-sources))
   (let* ((audited (read-file wasm))
          (stack (audit audited dev))
@@ -690,7 +699,8 @@
     0)))
 
 ;; Stage the AOT-only core build (am_vm bytecode verifier/interpreter dead-stripped via -DAM_WASM_AOT_ONLY).
-(def- build-aot-core ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str)) -> i64 (!fs-ro !fs !io !exec !try)
+(def- build-aot-core ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (alien str))
+  -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
          (engine (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c"))
          (src (cons (cat web "/am_wasm_aot_exports.c") (prefix-names (cat core "/") engine)))
@@ -702,9 +712,10 @@
          (file "alien_touch_core.wasm")
          (wasm (cat tmp "/" file)))
     (check-bound-sources core (bound-sources))
-    (let ((objects (compile-files src flags tmp nil)))
+    (let ((objects (cons (layout-leaf alien core tmp) (compile-files src flags tmp nil))))
+      ;; Remove padded LEB slots from the mixed C/Alien-S AOT module.
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
-                             "--strip-debug" "--merge-data-segments" "--lto-O3"
+                             "--strip-debug" "--compress-relocations" "--merge-data-segments" "--lto-O3"
                              "-mllvm" "-inline-threshold=-10" "-o" wasm) objects)))
     (check-bound-sources core (bound-sources))
     (let* ((bytes (strip-custom-sections (read-file wasm) t))
@@ -739,11 +750,12 @@
         (cond
           ((equal (at tools 0) "") (print-err "[SKIP] Wasm build: clang with wasm-ld not found") 1)
           ((not gzip) (print-err "[SKIP] Wasm build: gzip not found") 1)
-          ((equal mode "--aot-core")
-           (sh/with-temp-dir "alien-wasm-aot" (lambda ((tmp str)) (build-aot-core web out-dir tmp tools gzip))))
           ((and (not alien) (not (equal env-alien "")))
            (print-err (cat "error: ALIEN_DRIVER is not an executable Alien driver: " env-alien)) 2)
           ((not alien)
            (print-err "[SKIP] Wasm build: build/alien (Typed Alien-S wasm32-none) not found") 1)
+          ((equal mode "--aot-core")
+           (sh/with-temp-dir "alien-wasm-aot"
+             (lambda ((tmp str)) (build-aot-core web out-dir tmp tools gzip (or alien "")))))
           (t (sh/with-temp-dir "alien-wasm"
                (lambda ((tmp str)) (build web out-dir tmp tools gzip (equal mode "--dev") (or alien ""))))))))))

@@ -295,10 +295,11 @@
 (def- join-paths ((root str) (ps (list str))) -> (list str)
   (if (null ps) nil (cons (sh/path-join root (car ps)) (join-paths root (cdr ps)))))
 
-;; Compile core leaves plus the am_anim.c slot-pool leaf once into `wd` (`with-reload` adds `am_core_reload_leaf_s`).
+;; Compile the core, animation and layout leaves once into `wd`; `with-reload` also adds the reload leaf.
 (def- ensure-core-leaves ((root str) (wd str) (with-reload bool)) -> (list str) (!io !exec !fs-ro)
   (let ((co (sh/path-join wd "am_core_leaf_s_host.o"))
         (no (sh/path-join wd "am_anim_leaf_s_host.o"))
+        (yo (sh/path-join wd "am_layout_leaf_s_host.o"))
         (ao (sh/path-join wd "am_core_aot_leaf_s_host.o"))
         (ro (sh/path-join wd "am_core_reload_leaf_s_host.o"))
         (alien (sh/path-join root "build/alien"))
@@ -315,12 +316,17 @@
       (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                   "--file" (sh/path-join root "ext/touch/core/am_anim_leaf_s.aln") "--out-obj" no) "")))
         (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] anim leaf build:\n" (at r 2))) nil)))
+    (if (sh/file-p yo) nil
+      (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                  "--file" (sh/path-join root "ext/touch/core/am_layout_leaf_s.aln") "--out-obj" yo)
+                                    "")))
+        (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] layout leaf build:\n" (at r 2))) nil)))
     (if (or (not with-reload) (sh/file-p ro)) nil
       (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                   "--file" (sh/path-join root "lib/touch/am_core_reload_leaf_s.aln") "--out-obj" ro)
                             "")))
         (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] core reload leaf build:\n" (at r 2))) nil)))
-    (if with-reload (list co ao no ro) (list co ao no))))
+    (if with-reload (list co ao no yo ro) (list co ao no yo))))
 
 ;; Build -shared -fPIC .so in one iOS reconciler build mode and verify 0 JUMP_SLOT & 0 exported am_ios_s_*.
 (def- check-one-so ((cc str) (re str) (root str) (wd str) (obj str)

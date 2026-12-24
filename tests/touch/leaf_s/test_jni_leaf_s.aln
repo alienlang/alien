@@ -210,10 +210,11 @@
   (if (null ps) nil (cons (sh/path-join root (car ps)) (join-paths root (cdr ps)))))
 
 ;; Compile core leaves once into `wd` for host target (dev reload leaf for non-release links, Android host leaf
-;; and its generated JNI wrapper C, which the link line compiles in place) plus the am_anim.c slot-pool leaf.
+;; and its generated JNI wrapper C, which the link line compiles in place) plus the am_anim.c and am_layout.c leaves.
 (def- ensure-core-leaves ((root str) (wd str)) -> (list str) (!io !exec !fs-ro)
   (let ((co (sh/path-join wd "am_core_leaf_s_host.o"))
         (no (sh/path-join wd "am_anim_leaf_s_host.o"))
+        (yo (sh/path-join wd "am_layout_leaf_s_host.o"))
         (ao (sh/path-join wd "am_core_aot_leaf_s_host.o"))
         (ro (sh/path-join wd "am_core_reload_leaf_s_host.o"))
         (ho (sh/path-join wd "am_android_leaf_s_host.o"))
@@ -232,6 +233,11 @@
       (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                   "--file" (sh/path-join root "ext/touch/core/am_anim_leaf_s.aln") "--out-obj" no) "")))
         (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] anim leaf build:\n" (at r 2))) nil)))
+    (if (sh/file-p yo) nil
+      (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                  "--file" (sh/path-join root "ext/touch/core/am_layout_leaf_s.aln") "--out-obj" yo)
+                                    "")))
+        (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] layout leaf build:\n" (at r 2))) nil)))
     (if (sh/file-p ro) nil
       (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                   "--file" (sh/path-join root "lib/touch/am_core_reload_leaf_s.aln") "--out-obj" ro) "")))
@@ -245,7 +251,7 @@
       (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
                                   (sh/path-join root "ext/touch/android/gen_android_leaf_jni.aln") jc) "")))
         (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] Android host leaf JNI wrapper emit:\n" (at r 2))) nil)))
-    (list co ao no ro ho jc)))
+    (list co ao no yo ro ho jc)))
 
 ;; Build -shared -fPIC .so in one JNI build mode and verify 0 JUMP_SLOT & 0 exported am_jni_s_*.
 (def- check-one-so ((cc str) (re str) (root str) (wd str) (obj str)
