@@ -1587,16 +1587,37 @@
     ((member (car (car xs)) '(lbl b bcond cbz cbnz tbz tbnz bl blr br ret brk)) nil)
     (t (xa-be-a64-peep-near-alloc-clo-p (cdr xs) (fx- k 1)))))
 
+;; Fuse adjacent `(fmov-{si,di,sx,dx} rd src); (v-dup-elt {s4,d2} rd rd 0)` into single-insn `v-fmov-{s4,d2}` or `v-dup-gpr`.
+(def- xa-be-a64-peep-try-fmov-dup (ins r1)
+  (if (not (pairp r1)) nil
+    (let ((nx (car r1)))
+      (if (not (and (pairp nx) (eq (car nx) 'v-dup-elt) (equal (nth 4 nx) 0)
+                    (equal (nth 2 nx) (nth 1 ins)) (equal (nth 3 nx) (nth 1 ins))))
+        nil
+        (let ((op (car ins)) (arr (nth 1 nx)) (rd (nth 1 ins)) (src (nth 2 ins)))
+          (cond
+            ((and (eq op 'fmov-si) (eq arr 's4)) (list 'v-fmov-s4 rd src))
+            ((and (eq op 'fmov-di) (eq arr 'd2)) (list 'v-fmov-d2 rd src))
+            ((and (eq op 'fmov-sx) (eq arr 's4)) (list 'v-dup-gpr 's4 rd src))
+            ((and (eq op 'fmov-dx) (eq arr 'd2)) (list 'v-dup-gpr 'd2 rd src))
+            (t nil)))))))
+
 ;; Dispatch group 6 of `xa-be-a64-peep-run-r6` covering the `bcond-far cbz-far cbnz-far tbz-far tb...` through `add-r add-r-lsl` arms, split out to
 ;; respect the function size cap; unmatched keys fall through to `xa-be-a64-peep-run-r6-g7`.
 (def- xa-be-a64-peep-run-r6-g6 (cfg safe-slot-min fpd-env copy-m and-m ext-m kt cmp-sig mvclr-p (edge-m !map) acc ins r1 op slot-m qslot-m fpd1)
   (case op
     ((bcond-far cbz-far cbnz-far tbz-far tbnz-far)
      (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig mvclr-p edge-m (cons ins acc)))
+    ((fmov-dx fmov-sx fmov-di fmov-si)
+     (let ((qsm1 (if (null qslot-m) nil (xa-be-a64-peep-al-del-slot-reg (nth 1 ins) qslot-m nil)))
+           (fd (xa-be-a64-peep-try-fmov-dup ins r1)))
+       (if (not (null fd))
+         (xa-be-a64-peep-run-r6-u (cdr r1) cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons fd acc))
+         (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons ins acc)))))
     ((ldr-d ldur-d ldr-s ldur-s ldr-q ldr-rd ldr-rs ldr-rq
-      fcsel-d fcsel-s fmov-dx fmov-sx scvtf-dx
+      fcsel-d fcsel-s scvtf-dx
       fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8
-      cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 v-movi-b16 fmov-di fmov-si
+      cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2
       v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-tbl1-16b)
      (let ((qsm1 (if (null qslot-m) nil (xa-be-a64-peep-al-del-slot-reg (nth 1 ins) qslot-m nil))))
        (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qsm1 ext-m kt cmp-sig mvclr-p edge-m (cons ins acc))))
@@ -2037,7 +2058,7 @@
     ((fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd
       fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcsel-s fmov-ss fcvt-ds fcvt-sd
       fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8
-      cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 v-movi-b16 fmov-di fmov-si
+      cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si
       v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and
       v-eor v-bsl v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-tbl1-16b
       v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-elt)

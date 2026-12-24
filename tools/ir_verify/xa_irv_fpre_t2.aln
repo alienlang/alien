@@ -2766,7 +2766,7 @@
       v-fcmeq v-fcmgt v-orr v-and v-bsl v-eor
       v-mov v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-sxtl v-addp-d v-faddp-d v-rev32
       v-sha1h v-sha1su1 v-sha256su0 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-addv v-sminv v-smaxv v-dup-gpr v-fsqrt
-      v-ushr v-usra v-sshr v-shl v-dup-elt v-dup-s v-dup-d v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s v-movi0 v-movi-b16) nil)
+      v-ushr v-usra v-sshr v-shl v-dup-elt v-dup-s v-dup-d v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2) nil)
     (else t)))
 
 ;; CT mode over a source file: dump -O1 and -O2 AIR-L/MIR with the compiler, then check both: (pair passed failed).

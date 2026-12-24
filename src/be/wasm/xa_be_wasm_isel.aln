@@ -191,9 +191,7 @@
          (cond
            (boxed (let ((r (xa-be-wasm-static-f64-box bits mc acc))) (cons (xa-be-wasm-conv 126 want (car r)) (cdr r))))
            ((fx= want 124) (cons (xa-obj-wasm-f64-const-bits bits acc) mc))
-           ((fx= want 125)
-            (let ((fb (xa-be-wasm-f32-exact-bits bits)))
-              (cons (if (null fb) (cons 182 (xa-obj-wasm-f64-const-bits bits acc)) (xa-obj-wasm-f32-const-bits fb acc)) mc)))
+           ((fx= want 125) (cons (xa-obj-wasm-f32-const-bits (xa-be-wasm-f32-exact-bits bits) acc) mc))
            ((fx= want 127) (cons (xa-obj-wasm-i32-const (mod bits 4294967296) acc) mc))
            (t (cons (xa-obj-wasm-i64-const bits acc) mc)))))
       ((eq tag 'imm-nil) (cons (xa-be-wasm-conv 126 want (xa-obj-wasm-i64-const 7 acc)) mc))
@@ -1341,6 +1339,21 @@
           (xa-obj-wasm-local-get (get fx "tsb"))
           (xa-obj-wasm-mem 41 3 (fx* 8 (fx+ (get fx "K") j))))))))
 ;; Lower conversion/bit ops with a single operand.
+;; Return exact IEEE-754 RNE f32 u32 bits when `src` is an `imm-f` or treed `(l.bitcast (type f64) (imm-i bits))`, else nil.
+(def xa-be-wasm-cvt-f32-const-bits (src fx)
+  (let ((tg (xa-air-v-op-tag src)))
+    (cond
+      ((eq tg 'imm-f) (xa-be-x64-f64-to-f32-bits (xa-be-a64-imm-f-bits (xa-air-v-op-arg1 src))))
+      ((eq tg 'var)
+       (let ((tr (xa-be-wasm-tree-of (xa-air-v-op-arg1 src) fx)))
+         (if (and (not (null tr)) (equal (str (xa-air-inst-op tr)) "l.bitcast"))
+           (let* ((as (xa-air-inst-args tr))
+                  (a (if (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-type)) (nth 1 as) (car as))))
+             (if (and (not (null a)) (eq (xa-air-v-op-tag a) 'imm-i))
+               (xa-be-x64-f64-to-f32-bits (xa-air-v-op-arg1 a)) nil))
+           nil)))
+      (t nil))))
+
 (def xa-be-wasm-emit-unary (ins op fx mc acc)
   (let* ((args (xa-air-inst-args ins))
          (ty (xa-be-wasm-imm-type args))
@@ -1454,7 +1467,11 @@
        (let* ((f32p (equal dt "f32")) (r (xa-be-wasm-op src 126 nil fx mc acc)))
          (cons (xa-be-wasm-set dn (if f32p 125 124) fx (cons (if f32p 180 185) (car r))) (cdr r))))
       ("l.cvt.f32.f64"
-       (let ((r (xa-be-wasm-op src 124 nil fx mc acc))) (cons (xa-be-wasm-set dn 125 fx (cons 182 (car r))) (cdr r))))
+       (let* ((fb (xa-be-wasm-cvt-f32-const-bits src fx))
+              (r (if (not (null fb))
+                   (cons (xa-obj-wasm-f32-const-bits fb acc) mc)
+                   (let ((r0 (xa-be-wasm-op src 124 nil fx mc acc))) (cons (cons 182 (car r0)) (cdr r0))))))
+         (cons (xa-be-wasm-set dn 125 fx (car r)) (cdr r))))
       ("l.cvt.f64.f32"
        (let ((r (xa-be-wasm-op src 125 nil fx mc acc))) (cons (xa-be-wasm-set dn 124 fx (cons 187 (car r))) (cdr r))))
       (else (error (cat "unsupported on wasm32: " op))))))

@@ -1087,7 +1087,15 @@
     (list "a64-ct-v-and-vm" "xfn_ct_and2" "secret"
       '((lbl "xfn_ct_and2") (fmov-dx 1 0) (v-movi0 2) (v-movi0 3) (v-and b16 3 2 1) (fmov-xd 2 3) (cbz 2 ".L1") (lbl ".L1") (ret)))
     (list "a64-ct-v-fsub-fp-sink" "xfn_ct_fsub1" "floating-point MIR opcode v-fsub"
-      '((lbl "xfn_ct_fsub1") (fmov-dx 1 0) (v-movi0 2) (v-movi0 3) (v-fsub s4 3 1 2) (ret)))))
+      '((lbl "xfn_ct_fsub1") (fmov-dx 1 0) (v-movi0 2) (v-movi0 3) (v-fsub s4 3 1 2) (ret)))
+    (list "a64-ct-v-fmov-s4-nonzero-cbz" "xfn_ct_vfms1" "secret"
+      '((lbl "xfn_ct_vfms1") (v-fmov-s4 1 112) (fmov-xd 2 1) (cbz 2 ".L1") (cbz 0 ".L1") (lbl ".L1") (ret)))
+    (list "a64-ct-v-fmov-d2-nonzero-cbz" "xfn_ct_vfmd1" "secret"
+      '((lbl "xfn_ct_vfmd1") (v-fmov-d2 1 112) (fmov-xd 2 1) (cbz 2 ".L1") (cbz 0 ".L1") (lbl ".L1") (ret)))
+    (list "a64-ct-v-fmov-s4-bad-imm" "xfn_ct_vfms2" "invalid AArch64 FP/SIMD operand in v-fmov-s4"
+      '((lbl "xfn_ct_vfms2") (v-fmov-s4 1 256) (ret)))
+    (list "a64-ct-v-fmov-d2-bad-imm" "xfn_ct_vfmd2" "invalid AArch64 FP/SIMD operand in v-fmov-d2"
+      '((lbl "xfn_ct_vfmd2") (v-fmov-d2 1 256) (ret)))))
 
 ;; Run every AArch64 CT SIMD taint case via `xcb-check-mir`, asserting each rejects with its expected violation substring.
 (def- xav-a64-run-ct-simd-loop ((cases list) (rt-a list) (cnt i64)) -> (values bool i64 (? str))
@@ -2591,6 +2599,67 @@
       (xav-a64-csp-fused-spill-dump "xfn_fsp_n1" nil)
       "stur-x stores the raw i64 value sh into a GC slot")))
 
+;; Positive fixtures for AArch64 NEON `v-fmov-s4` / `v-fmov-d2` (including `v28` to pin GPR write mask = 0 and saved `d8`/`d15`).
+(def- xav-a64-pos-vfmov-cases () -> list
+  (xav-a64-pos-rows "a64-pos-vfmov-" t
+    '(("s4-v28" "xfn_vfmp1" ((v-fmov-s4 28 112)))
+      ("d2-v28" "xfn_vfmp2" ((v-fmov-d2 28 240)))
+      ("cs-saved" "xfn_vfmp3"
+        (fr (sub-i 31 31 32) (stur-d 8 29 -16) (stur-d 15 29 -24)
+            (v-fmov-s4 8 112) (v-fmov-d2 15 240)
+            (ldur-d 8 29 -16) (ldur-d 15 29 -24)))) nil))
+
+;; Negative fixtures for AArch64 NEON `v-fmov-s4` / `v-fmov-d2` (operand bounds/arity and unsaved `v8`/`v15` writes).
+(def- xav-a64-neg-vfmov-cases () -> list
+  (xav-a64-neg-rows "a64-neg-vfmov-" t "invalid fmov immediate operand"
+    '(("s4-imm-hi" "xfn_vfmn1" ((v-fmov-s4 0 256)))
+      ("s4-imm-neg" "xfn_vfmn2" ((v-fmov-s4 0 -1)))
+      ("s4-reg32" "xfn_vfmn3" ((v-fmov-s4 32 112)))
+      ("s4-arity" "xfn_vfmn4" ((v-fmov-s4 0)))
+      ("d2-imm-hi" "xfn_vfmn5" ((v-fmov-d2 0 256)))
+      ("d2-imm-neg" "xfn_vfmn6" ((v-fmov-d2 0 -1)))
+      ("d2-reg32" "xfn_vfmn7" ((v-fmov-d2 32 112)))
+      ("d2-arity" "xfn_vfmn8" ((v-fmov-d2 0 112 0)))
+      ("s4-unsaved-v8" "xfn_vfmn9" ((v-fmov-s4 8 112)) "unrestored callee-saved register(s) mask=128")
+      ("d2-unsaved-v15" "xfn_vfmn10" ((v-fmov-d2 15 112)) "unrestored callee-saved register(s) mask=16384")
+      ("d2-unsaved-v8" "xfn_vfmn11" ((v-fmov-d2 8 112)) "unrestored callee-saved register(s) mask=128")
+      ("s4-unsaved-v15" "xfn_vfmn12" ((v-fmov-s4 15 112)) "unrestored callee-saved register(s) mask=16384")) nil))
+
+;; Pin CT positive source-freedom (`imm8 = 1` with secret `v1`), freestanding `--allow-fp-simd`, and CSP NZCV flag
+;; preservation for `v-fmov-s4` and `v-fmov-d2` (kills every single-row verifier mutant).
+(def- xav-a64-vfmov-unit-err ((rt-a list) (rt-b list)) -> (? str)
+  (let* (((v0 vec) (vec-make 68 'unk))
+         (st0 (put (put (put v0 1 'gcok) 3 (cons 'k 8)) 67 (xav-a64-csp-tmap-entry 0 (map))))
+         (st1 (put st0 67 (xav-a64-csp-step-tmap st0 '(tst-bm 1 0 2) 1 nil (map) (map))))
+         (tm-s4 (xav-a64-csp-step-tmap st1 '(v-fmov-s4 0 112) 2 nil (map) (map)))
+         (tm-d2 (xav-a64-csp-step-tmap st1 '(v-fmov-d2 0 112) 2 nil (map) (map)))
+         (fs-neg (xav-fs-run-rows
+                   (list
+                     (list "a64-fs-neg-vfmov-s4" (xav-fs-a64-v2-dump '((v-fmov-s4 0 112) (movz 0 7 0) (ret)))
+                           nil "forbidden FP/SIMD instruction in freestanding/Alien-S MIR without --allow-fp-simd: v-fmov-s4")
+                     (list "a64-fs-neg-vfmov-d2" (xav-fs-a64-v2-dump '((v-fmov-d2 0 112) (movz 0 7 0) (ret)))
+                           nil "forbidden FP/SIMD instruction in freestanding/Alien-S MIR without --allow-fp-simd: v-fmov-d2"))
+                   rt-b "aarch64" t))
+         (fs-pos (xav-fs-run-rows
+                   (list
+                     (list "a64-fs-pos-vfmov" (xav-fs-a64-v2-dump '((v-fmov-s4 0 112) (v-fmov-d2 1 240) (movz 0 7 0) (ret)))
+                           t nil))
+                   (xav-rt-with-allow-fp-simd rt-b) "aarch64" t))
+         (m-s4 (list (list "xfn_ct_vfms_ok" 0 0 t '((lbl "xfn_ct_vfms_ok") (fmov-dx 1 0) (v-fmov-s4 2 1) (fmov-xd 2 2) (cbz 2 ".L1") (lbl ".L1") (ret)))))
+         (m-d2 (list (list "xfn_ct_vfmd_ok" 0 0 t '((lbl "xfn_ct_vfmd_ok") (fmov-dx 1 0) (v-fmov-d2 2 1) (fmov-xd 2 2) (cbz 2 ".L1") (lbl ".L1") (ret))))))
+    (bind (ok-s4 msg-s4 _vs4) (xcb-check-mir nil m-s4 "xfn_ct_vfms_ok" (list 0) (map) nil rt-a "a64")
+      (bind (ok-d2 msg-d2 _vd2) (xcb-check-mir nil m-d2 "xfn_ct_vfmd_ok" (list 0) (map) nil rt-a "a64")
+        (cond
+          ((or (xav-a64-csp-clob-flags-p 'v-fmov-s4) (xav-a64-csp-clob-flags-p 'v-fmov-d2))
+           "vfmov unit: v-fmov-s4/v-fmov-d2 unexpectedly clobbers NZCV flags")
+          ((or (fx= (get-or tm-s4 200 0) 0) (fx= (get-or tm-d2 200 0) 0))
+           "vfmov unit: v-fmov-s4/v-fmov-d2 cleared tmap[200]")
+          ((not (null fs-neg)) fs-neg)
+          ((not (null fs-pos)) fs-pos)
+          ((null ok-s4) (cat "vfmov CT positive failed (v-fmov-s4): " msg-s4))
+          ((null ok-d2) (cat "vfmov CT positive failed (v-fmov-d2): " msg-d2))
+          (t nil))))))
+
 ;; Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 ;; Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 (def xav-run-a64-selftest ((comp str) (td str) (rt-a list) verbose) -> vec (!fs !exec !try)
@@ -2620,7 +2689,7 @@
                                                           (append (xav-a64-isr-x9-neg-cases)
                                                             (append (xav-a64-neg-frame-link-cases)
                                                               (append (xav-a64-neg-tc-link-cases)
-                                                                (append (xav-a64-neg-r141c-cases) (append (xav-a64-neg-vscr-cases) (append (xav-a64-neg-r159-cases) (append (xav-a64-neg-r159-cases-b) (append (xav-a64-neg-r159b-cases) (append (xav-a64-neg-r159b-cases-b) (append (xav-a64-neg-r159c-cases) (append (xav-a64-neg-r159c-cases-b) (append (xav-a64-neg-r181b-cases) (append (xav-a64-w2-d4a-neg-cases) (append (xav-a64-neg-r191-staged-cases) (append (xav-a64-neg-r191-unwritten-cases) (append (xav-a64-neg-r191b-cd-cases) (append (xav-a64-neg-r191c-cases-a) (append (xav-a64-neg-r191c-cases-b) (append (xav-a64-neg-r191d-cases-a) (append (xav-a64-neg-r191d-cases-b) (append (xav-a64-neg-r191e-cases-a) (append (xav-a64-neg-r191e-cases-b) (append (xav-a64-neg-r191f-cases-a) (append (xav-a64-neg-r191f-cases-b) (append (xav-a64-neg-r191g-cases-a) (append (xav-a64-neg-r191g-cases-b) (append (xav-a64-neg-r191h-cases-a) (append (xav-a64-neg-r191h-cases-b) (append (xav-a64-neg-r191h-cases-c) (append (xav-a64-neg-r191i-cases) (append (xav-a64-neg-m8-interproc-cases) (append (xav-a64-neg-r1074-cases) (append (xav-a64-neg-gfp-guard-cases) (append (xav-a64-neg-h5-sh-cases) (append (xav-a64-csp-neg-lsel-ovf-cases) (append (xav-a64-neg-tag0-pro-cases) (xav-a64-neg-csp-cases)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+                                                                (append (xav-a64-neg-r141c-cases) (append (xav-a64-neg-vscr-cases) (append (xav-a64-neg-r159-cases) (append (xav-a64-neg-r159-cases-b) (append (xav-a64-neg-r159b-cases) (append (xav-a64-neg-r159b-cases-b) (append (xav-a64-neg-r159c-cases) (append (xav-a64-neg-r159c-cases-b) (append (xav-a64-neg-r181b-cases) (append (xav-a64-w2-d4a-neg-cases) (append (xav-a64-neg-r191-staged-cases) (append (xav-a64-neg-r191-unwritten-cases) (append (xav-a64-neg-r191b-cd-cases) (append (xav-a64-neg-r191c-cases-a) (append (xav-a64-neg-r191c-cases-b) (append (xav-a64-neg-r191d-cases-a) (append (xav-a64-neg-r191d-cases-b) (append (xav-a64-neg-r191e-cases-a) (append (xav-a64-neg-r191e-cases-b) (append (xav-a64-neg-r191f-cases-a) (append (xav-a64-neg-r191f-cases-b) (append (xav-a64-neg-r191g-cases-a) (append (xav-a64-neg-r191g-cases-b) (append (xav-a64-neg-r191h-cases-a) (append (xav-a64-neg-r191h-cases-b) (append (xav-a64-neg-r191h-cases-c) (append (xav-a64-neg-r191i-cases) (append (xav-a64-neg-m8-interproc-cases) (append (xav-a64-neg-r1074-cases) (append (xav-a64-neg-gfp-guard-cases) (append (xav-a64-neg-h5-sh-cases) (append (xav-a64-csp-neg-lsel-ovf-cases) (append (xav-a64-neg-tag0-pro-cases) (append (xav-a64-neg-vfmov-cases) (xav-a64-neg-csp-cases))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
         (poss (xav-a64-acr-pos (xav-pol-acr-public)
                 (append (xav-a64-pos-cases)
                   (append (xav-a64-b4-pos-cases)
@@ -2631,14 +2700,14 @@
                             (append (xav-a64-w93-pos-cases)
                               (append (xav-a64-isr-x9-pos-cases)
                                 (append (xav-a64-frame-link-pos-cases)
-                                  (append (xav-a64-tc-link-pos-cases) (append (xav-a64-r141c-pos-cases) (append (xav-a64-r159-pos-cases) (append (xav-a64-r159b-pos-cases) (append (xav-a64-r159c-pos-cases) (append (xav-a64-r181b-pos-cases) (append (xav-a64-w2-d4a-pos-cases) (append (xav-a64-r191-pos-cases) (append (xav-a64-r191d-pos-cases) (append (xav-a64-r191e-pos-cases) (append (xav-a64-r191f-pos-cases) (append (xav-a64-r191g-pos-cases) (append (xav-a64-r191h-pos-cases) (append (xav-a64-pos-r1074-cases) (append (xav-a64-pos-gfp-guard-cases) (append (xav-a64-pos-h5-sh-cases) (append (xav-a64-csp-pos-lsel-ovf-cases) (append (xav-a64-pos-tag0-pro-cases) (xav-a64-csp-pos-cases)))))))))))))))))))))))))))))))
+                                  (append (xav-a64-tc-link-pos-cases) (append (xav-a64-r141c-pos-cases) (append (xav-a64-r159-pos-cases) (append (xav-a64-r159b-pos-cases) (append (xav-a64-r159c-pos-cases) (append (xav-a64-r181b-pos-cases) (append (xav-a64-w2-d4a-pos-cases) (append (xav-a64-r191-pos-cases) (append (xav-a64-r191d-pos-cases) (append (xav-a64-r191e-pos-cases) (append (xav-a64-r191f-pos-cases) (append (xav-a64-r191g-pos-cases) (append (xav-a64-r191h-pos-cases) (append (xav-a64-pos-r1074-cases) (append (xav-a64-pos-gfp-guard-cases) (append (xav-a64-pos-h5-sh-cases) (append (xav-a64-csp-pos-lsel-ovf-cases) (append (xav-a64-pos-tag0-pro-cases) (append (xav-a64-pos-vfmov-cases) (xav-a64-csp-pos-cases))))))))))))))))))))))))))))))))
     (bind (okp np errp) (xav-a64-run-pos-loop poss (xav-a64-csp-legacy-tbls rt-a) (xav-a64-csp-legacy-tbls rt-b) 0)
       (if (null okp)
         (vec nil 0 np nil errp)
         (bind (okn nn errn) (xav-a64-run-neg-loop negs (xav-a64-csp-legacy-tbls rt-a) (xav-a64-csp-legacy-tbls rt-b) 0)
           (if (null okn)
             (vec nil nn np nil errn)
-            (let ((fse (or (xav-a64-mir-fix-unit-err) (xav-run-fs-irv-tests rt-a rt-b))))
+            (let ((fse (or (xav-a64-mir-fix-unit-err) (xav-a64-vfmov-unit-err rt-a rt-b) (xav-run-fs-irv-tests rt-a rt-b))))
               (if (not (null fse))
                 (vec nil nn np nil fse)
                 (let ((rc (xav-a64-csp-run-real comp td rt-a)))

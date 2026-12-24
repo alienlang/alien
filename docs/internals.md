@@ -832,7 +832,7 @@ It stays resident in every process, setting the startup time and memory floor of
   zero-on-disk `.bss` (`xa_qs_cells`, `SHT_NOBITS` in ELF64, `IMAGE_SCN_CNT_UNINITIALIZED_DATA` `.bss` in
   Win64 COFF, and `__DATA,__bss` `S_ZEROFILL` in Mach-O 64) and are materialized once on first access via a
   spin-locked lazy unpacker (`xa_qs_chk` / `xa_qs_fix`), costing neither init time nor GC heap.
-  On AArch64, [`xa-be-a64-qs-routines-ir`](../src/be/a64/xa_be_a64.aln#L1728) uses acquire/release ordering
+  On AArch64, [`xa-be-a64-qs-routines-ir`](../src/be/a64/xa_be_a64.aln#L1735) uses acquire/release ordering
   (`ldar`/`stlr`) and ARMv8.0 `ldaxr`/`stlxr` locking while preserving all registers and NZCV flags across
   frameless leaves and `csel` diamonds.
 - **Prefault helpers**: only a compiler-sized x86-64 DAG (64Ki unpacked cells or more, [`xa-qs-prefault-p`](../src/xa_comp_mod_m4b.aln#L19)) starts the background helpers that prefault the `.bss` cell buffer and first nursery. Smaller tools and AArch64/Mach-O builds unpack lazily without starting a helper process.
@@ -1884,5 +1884,5 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   - Helper-table parity ([`xat-phase0-irv-parity`](../tools/self_test/xa_st_phase0.aln#L2048)): `build/alien-test --only 0` checks bidirectional equality between `src/` (`xa-be-a64-rt-nogc-p`, `xa-air-ffi-nogc-p`, `xa-word-rt-*`, `xa-be-x64-fpx-soft-nogc-p`, `xa-air-rt-bclo-table-*`) and [`tools/ir_verify/`](../tools/ir_verify/).
   - Covered `tools/ir_verify/` tables: `xav-a64-csp-rt-nogc-names`, `xav-rt-strict-noalloc-set`, and `xav-air-builtin-clo-names`.
   - AArch64 `raw-mv`: [`xav-a64-exit-ptr-err`](../tools/ir_verify/xa_irv_a64_frame.aln#L967) rejects call-clobbered dead registers (`cd-m`) on every returned lane including `raw-mv` `x1..x7`, alongside inter-procedural callee live-in argument masks (`xav-a64-arg-masks`) on direct calls and tail branches.
-  - Wasm32 `--verify-ir` (`wasm32-wasi`, `wasm32-web`): runs user AIR checks plus [`xa-be-wasm-verify-ir-mod`](../src/be/wasm/xa_be_wasm_vec_b.aln#L2537) for target-sized shadow-stack frame caps over compacted interference-graph slots and independent binary section/function/code-framing/import/memory/data validation.
+  - Wasm32 `--verify-ir` (`wasm32-wasi`, `wasm32-web`): runs user AIR checks plus [`xa-be-wasm-verify-ir-mod`](../src/be/wasm/xa_be_wasm_vec_b.aln#L2540) for target-sized shadow-stack frame caps over compacted interference-graph slots and independent binary section/function/code-framing/import/memory/data validation.
 - `rt2_symbol_intern_hash_pattern` is skipped on AArch64 (a timing-based self-check under `qemu`), while its deterministic companion `rt2_symbol_intern_hash_safety` runs in every mode.

@@ -391,7 +391,11 @@
     ((v-ushr d2 3 1 7) 1870201891)
     ((v-ins-b1-8 31 31) 1845708799)
     ((v-movi-b16 3 42) 1325524291)
-    ((v-movi-b16 3 255) 1325918179)))
+    ((v-movi-b16 3 255) 1325918179)
+    ((v-fmov-s4 2 112) 1325659650)
+    ((v-fmov-s4 0 240) 1325921792)
+    ((v-fmov-d2 5 120) 1862530821)
+    ((v-fmov-d2 31 255) 1862793215)))
 
 ;; Combined LLVM-sourced NEON encoding table for `xa-be-a64-inst-word` (split into `-a`/`-b` to stay <= 150 LOC).
 (def xa-be-a64-neon-enc-table ()
@@ -406,7 +410,7 @@
     (v-addv s2 0 1) (v-addv d2 0 1) (v-sminv d2 0 1) (v-orr s4 0 1 2)
     (v-fadd b16 0 1 2) (v-fmla h8 0 1 2) (v-add q4 0 1 2) (v-add s4 32 0 0) (v-ushr b16 0 1 0)
     (v-ushr b16 0 1 9) (v-usra d2 0 1 65) (v-sshr b16 0 1 0) (v-shl s4 0 1 32) (v-shl d2 0 1 64)
-    (v-ins-b1-8 32 0) (v-uaddlp-h8 0 32) (v-movi-b16 0 256) (v-movi-b16 32 0) (v-dup-elt d2 0 1 2) (v-dup-elt b16 0 1 16) (v-umov-b 0 1 16)
+    (v-ins-b1-8 32 0) (v-uaddlp-h8 0 32) (v-movi-b16 0 256) (v-movi-b16 32 0) (v-fmov-s4 0 256) (v-fmov-s4 32 0) (v-fmov-s4 0 -1) (v-fmov-d2 0 256) (v-fmov-d2 32 0) (v-fmov-d2 0 -1) (v-dup-elt d2 0 1 2) (v-dup-elt b16 0 1 16) (v-umov-b 0 1 16)
     (v-smov-s 0 1 4) (v-dup-d 0 1 2) (v-movi0 32) (ldr-rq 0 1 2 2) (v-dup-gpr x2 0 1) (v-mov 0 32)
     (v-umov-d 0 1 18014398509481984) (v-umov-b 0 1 144115188075855872) (v-dup-elt d2 0 1 1152921504606846975)))
 
@@ -465,6 +469,8 @@
          (= (k (vec f64 2)) (v.broadcast (type (vec f64 2)) (f 1.5)))
          (v.store (type (vec f64 2)) p (i 48) k)
          (= (h f64) (v.extract (type f64) e (i 1)))
+         (= (kh (vec f64 2)) (v.broadcast (type (vec f64 2)) h))
+         (v.store (type (vec f64 2)) p (i 80) kh)
          (= (s f64) (v.reduce (sym add) (type (vec f64 2)) e))
          (= (dv (vec f64 2)) (v.div e b))
          (= (sq (vec f64 2)) (v.sqrt dv))
@@ -475,7 +481,8 @@
        (attrs (effects read write) noguard)
        (block b0 ((p ptr))
          (= (a (vec f32 4)) (v.load (type (vec f32 4)) p (i 0)))
-         (= (b (vec f32 4)) (v.fma a a a))
+         (= (kf (vec f32 4)) (v.broadcast (type (vec f32 4)) (f 1.5)))
+         (= (b (vec f32 4)) (v.fma a kf a))
          (= (w (vec f64 2)) (v.widen (type (vec f64 2)) b))
          (v.store (type (vec f64 2)) p (i 16) w)
          (= (s f32) (v.reduce (sym add) (type (vec f32 4)) b))
@@ -545,8 +552,8 @@
 
 ;; NEON instruction shapes the lowering of xa-be-a64-neon-selftest-src must produce (`_` = any operand).
 (def xa-be-a64-neon-lower-pats ()
-  '((v-fmla d2 _ _ _) (v-fmul d2 _ _ _) (v-fadd d2 _ _ _) (v-fcmeq d2 _ _ _) (v-movi0 _) (v-dup-d _ _ 1) (v-dup-elt d2 _ 31 0)
-    (v-faddp-d _ _) (v-fmla s4 _ _ _) (v-fcvtl _ _) (v-fcvtl2 30 _) (fcvt-sd _ 31) (v-mul s4 _ _ _)
+  '((v-fmla d2 _ _ _) (v-fmul d2 _ _ _) (v-fadd d2 _ _ _) (v-fcmeq d2 _ _ _) (v-movi0 _) (v-dup-d _ _ 1) (v-fmov-d2 _ 120) (v-dup-elt d2 _ _ 0)
+    (v-faddp-d _ _) (v-fmov-s4 _ 120) (v-fmla s4 _ _ _) (v-fcvtl _ _) (v-fcvtl2 30 _) (fcvt-sd _ 31) (v-mul s4 _ _ _)
     (v-mla s4 _ _ _) (v-add s4 _ _ _) (v-sxtl _ _) (v-smov-s _ _ 2) (v-addv s4 31 _) (v-smov-s _ 31 0)
     (v-dup-gpr b16 _ _) (v-cmeq b16 _ _ _) (v-cmgt b16 _ _ _) (v-orr b16 _ _ _)
     (v-ushr b16 31 _ 7) (v-usra h8 31 31 7) (v-usra s4 31 31 14) (v-usra d2 31 31 28)

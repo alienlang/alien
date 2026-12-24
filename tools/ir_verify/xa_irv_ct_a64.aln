@@ -833,7 +833,7 @@
          (a4 (nth 4 ins))
          (ok (case op
                (v-movi0 (and (fx= al 2) (xca-reg-ok-p a1)))
-               ((v-movi-b16 fmov-di fmov-si) (and (fx= al 3) (xca-reg-ok-p a1) (xca-imm-ok-p a2 0 255)))
+               ((v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si) (and (fx= al 3) (xca-reg-ok-p a1) (xca-imm-ok-p a2 0 255)))
                ((fmov-dd fmov-ss fmov-dx fmov-sx fmov-xd fmov-xs scvtf-dx fcvtzs-xd
                  fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fsqrt-s fneg-s fabs-s fcvt-ds fcvt-sd fcvt-sh fcvt-hs fcmp-d fcmp-s
                  cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8
@@ -886,7 +886,7 @@
       ((fmadd-d fmsub-d fmadd-s fmsub-s) (list (xca-v (nth 2 ins)) (xca-v (nth 3 ins)) (xca-v (nth 4 ins))))
       ((fcmp-d fcmp-s) (list (xca-v (nth 1 ins)) (xca-v (nth 2 ins))))
       ((fmov-dx fmov-sx scvtf-dx) (list (nth 2 ins)))
-      ((v-movi0 v-movi-b16 fmov-di fmov-si) nil)
+      ((v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si) nil)
       (else (list (xca-v (nth 2 ins)))))))
 
 ;; Destination key of an FP/SIMD instruction (GPR for fmov-xd/fmov-xs/fcvtzs-xd/umov/smov), or -1 for fcmp.
@@ -1240,7 +1240,7 @@
   (or (xca-float-op-p op)
       (case op
         ((fmov-dd fmov-dx fmov-xd fmov-ss fmov-sx fmov-xs cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-orr v-and v-eor v-bsl v-mov
-          v-sxtl v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-addp-d v-dup-gpr v-dup-elt v-dup-s v-dup-d v-movi0 v-movi-b16 v-ins-b1-8
+          v-sxtl v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-addp-d v-dup-gpr v-dup-elt v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-ins-b1-8
           v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1
           v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-sdot-s4
           v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-zip1-d v-tbl1-16b) t)

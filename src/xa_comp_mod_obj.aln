@@ -2204,16 +2204,16 @@
 
 (def xa-cli-verify-ir-p () (!io !try)
   (xa-obj-has-arg-p (xa-cli-argv-after-dd) "--verify-ir"))
-;; Split a newline-delimited manifest string into trimmed non-empty file path lines.
-(def- xa-obj-split-lines-loop (s i n cur acc)
+;; Split a newline-delimited manifest string into non-empty file path lines in O(N) via segment slicing.
+(def- xa-obj-split-lines-loop (s i seg n acc)
   (if (fx>= i n)
-    (reverse (if (fx> (len cur) 0) (cons cur acc) acc))
+    (reverse (if (fx> i seg) (cons (sub s seg i) acc) acc))
     (let ((c (char-code-at s i)))
-      (cond
-        ((or (fx= c 10) (fx= c 13))
-         (xa-obj-split-lines-loop s (fx+ i 1) n "" (if (fx> (len cur) 0) (cons cur acc) acc)))
-        (t
-         (xa-obj-split-lines-loop s (fx+ i 1) n (cat cur (sub s i (fx+ i 1))) acc))))))
+      (if (or (fx= c 10) (fx= c 13))
+        (xa-obj-split-lines-loop s (fx+ i 1) (fx+ i 1) n (if (fx> i seg) (cons (sub s seg i) acc) acc))
+        (xa-obj-split-lines-loop s (fx+ i 1) seg n acc)))))
+;; Public O(N) entry splitting manifest string `s` on CR/LF into non-empty lines.
+(def xa-obj-split-lines (s) (xa-obj-split-lines-loop s 0 0 (len s) nil))
 ;; Parse all .aln source files listed in paths and concatenate their S-expression forms in order.
 (def xa-obj-read-forms-loop (paths acc) !fs-ro
   (if (null paths)
@@ -2443,7 +2443,7 @@
          (paths (cond
                   (emit-rt-p nil)
                   ((and (stringp man) (fx> (len man) 0))
-                   (xa-obj-split-lines-loop (read-file man) 0 (len (read-file man)) "" nil))
+                   (xa-obj-split-lines (read-file man)))
                   ((and (stringp fpath) (fx> (len fpath) 0))
                    (list fpath))
                   (t (error "xa-compile-air-obj-cli: missing --file or --aln-manifest"))))

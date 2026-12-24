@@ -2275,16 +2275,8 @@
       (else
        (let ((r (xa-be-wasm-op (car args) 126 nil fx mc (xa-be-wasm-slot-pre sk fx acc))))
          (cons (xa-be-wasm-set-pre d0 sk 126 fx (cons 131 (xa-obj-wasm-i64-const -8 (car r)))) (cdr r)))))))
-;; Fast exact f32 bit pattern for common float constants, avoiding `f64.const + f32.demote_f64` (returns u32 bits or nil).
-(def xa-be-wasm-f32-exact-bits (f64-bits)
-  (cond
-    ((= f64-bits 0) 0)
-    ((= f64-bits -9223372036854775808) 2147483648)
-    ((= f64-bits 4607182418800017408) 1065353216)
-    ((= f64-bits -4616189618054758400) 3212836864)
-    ((= f64-bits 4602678819172646912) 1056964608)
-    ((= f64-bits 4611686018427387904) 1073741824)
-    (t nil)))
+;; Exact IEEE-754 RNE f64->f32 bits: 5B f32.const (+2B splat = 7B, beating 12B demote, 18B v128.const, 14-21B load_splat).
+(def xa-be-wasm-f32-exact-bits (f64-bits) (xa-be-x64-f64-to-f32-bits f64-bits))
 ;; True when this module reaches `rt_b_xa_try` (`!try`).
 (def xa-be-wasm-uses-try-p (mc)
   (let ((c (get mc "caps"))) (and (not (null c)) (not (null (get c "uses-try"))))))

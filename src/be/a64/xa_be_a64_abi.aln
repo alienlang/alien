@@ -2000,7 +2000,7 @@
       v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt
       v-orr v-and v-eor v-bsl v-mov v-fcvtl v-fcvtl2 v-sxtl v-ushr v-usra v-sshr v-shl
       v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-dup-gpr v-dup-elt v-dup-s v-dup-d
-      v-movi0 v-movi-b16 fmov-di fmov-si v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4
+      v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4
       v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d
       v-tbl1-16b v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-rev32
       v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2

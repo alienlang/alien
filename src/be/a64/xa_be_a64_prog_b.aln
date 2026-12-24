@@ -2565,7 +2565,7 @@
     ((fmov-dx fmov-sx scvtf-dx) (xa-be-a64-leaf-ftransfer ins defs 3 '(2) nil t 'fpr nil 0))
     ((fmov-xd fmov-xs fcvtzs-xd) (xa-be-a64-leaf-ftransfer ins defs 3 nil '(2) nil 'gpr nil 0))
     ((v-movi0) (xa-be-a64-leaf-ftransfer ins defs 2 nil nil nil 'fpr nil 0))
-    ((fmov-di fmov-si v-movi-b16) (if (and (numberp (nth 2 ins)) (>= (nth 2 ins) 0) (<= (nth 2 ins) 255))
+    ((fmov-di fmov-si v-movi-b16 v-fmov-s4 v-fmov-d2) (if (and (numberp (nth 2 ins)) (>= (nth 2 ins) 0) (<= (nth 2 ins) 255))
                  (xa-be-a64-leaf-ftransfer ins defs 3 nil nil nil 'fpr nil 0) 'fail))
     ((fcmp-d fcmp-s) (xa-be-a64-leaf-ftransfer ins defs 3 nil '(1 2) nil nil nil 15728640))
     ((fcsel-d fcsel-s) (xa-be-a64-leaf-ftransfer ins defs 5 nil '(2 3) nil 'fpr 4 0))
