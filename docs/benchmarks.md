@@ -2009,12 +2009,12 @@ the 112 scientific and engineering suites live in
 </p>
 
 - **Language baselines (equal-suite geometric mean):**
-  - Fastest native rival per workload: **2.006x** suite geomean (**2.013x** workload geomean). Alien leads on `34/34` suite averages and `158/161` workloads. See [the three trailing workloads and the mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
-  - C `-O3`: **2.044x** (`34/34` suites, `146/149` workloads, `2.050x` workload geomean).
+  - Fastest native rival per workload: **2.012x** suite geomean (**2.019x** workload geomean). Alien leads on `34/34` suite averages and `158/161` workloads. See [the three trailing workloads and the mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
+  - C `-O3`: **2.059x** (`34/34` suites, `146/149` workloads, `2.060x` workload geomean).
   - Rust `-O`: **2.113x** (`20/20` suites, `87/87` workloads, `2.199x` workload geomean).
-  - Go: **3.803x** (`32/32` suites, `140/140` workloads, `3.931x` workload geomean).
-  - Node V8: **10.894x** (`30/30` suites, `126/126` workloads, `10.794x` workload geomean).
-  - Python and its libraries: **19.706x** (`34/35` suites, `153/159` workloads, `14.613x` workload geomean; [FFT and linear algebra](../bench/linalg_fft/README.md) remain Active WIP against NumPy).
+  - Go: **3.788x** (`32/32` suites, `140/140` workloads, `3.924x` workload geomean).
+  - Node V8: **11.528x** (`30/30` suites, `126/126` workloads, `11.953x` workload geomean).
+  - Python and its libraries: **19.610x** (`34/35` suites, `153/159` workloads, `14.566x` workload geomean; [FFT and linear algebra](../bench/linalg_fft/README.md) remain Active WIP against NumPy).
 - **Production library baselines:**
   - OpenSSL `3.5.9`: **1.56x** across 27 workloads.
   - Image codecs: **1.43x** in the [stdlib summary](../bench/stdlib_summary.json) across 23 [exploratory rows](../bench/media/results.json). The [media guide](../bench/media/README.md) reports its matched-arm comparison separately.
@@ -2029,7 +2029,7 @@ the 112 scientific and engineering suites live in
   1.99.1, Go 1.27.3, Node.js v24.19.0, Python 3.14.10; pinned CPU 59, 9 interleaved rounds, every model and
   UNSAT DRAT proof certified): **93.47 ms** total (**1.08x** faster than C `-O3` `100.72 ms`, **1.22x** Rust
   `113.64 ms`, **1.48x** Go `138.27 ms`, **2.77x** Node.js `259.11 ms`, **47.06x** Python `4,399.12 ms`).
-- **Pure-Alien WebAssembly Interpreter ([`bench/wasm/`](../bench/wasm/README.md) · [`results.json`](../bench/wasm/results.json)):** `7/7 #1` wall-time sweep vs Node V8 JIT (**1.27x-60.1x** faster: `cold-rpc` **60.1x**, `reused-rpc` **27.4x**, `tail-recursive` **9.47x**, `float` **2.32x**, `memory` **1.68x**, `mix` **1.64x**, `recursive` **1.27x**).
+- **Pure-Alien WebAssembly Interpreter ([`bench/wasm/`](../bench/wasm/README.md), [`results.json`](../bench/wasm/results.json)):** `7/7 #1` sweep vs Node V8 JIT on both wall time (**20.5x-62.6x** faster, **35.48x** geomean: `tail-recursive` **62.6x**, `cold-rpc` **59.7x**, `recursive` **36.8x**, `reused-rpc` **30.8x**, `float` **30.3x**, `memory` **27.0x**, `mix` **20.5x**) and in-process `inside_ns` (**1.72x-13.50x** faster, **4.09x** geomean: `tail-recursive` **13.50x**, `cold-rpc` **6.61x**, `recursive` **6.59x**, `mix` **3.34x**, `float` **2.85x**, `memory` **1.99x**, `reused-rpc` **1.72x**).
 - **Pure-Alien Zstd ([methodology](../bench/zstd/README.md), [results](../bench/zstd/results.json)):** The reusable `ZCtx` workspace allocates `0.00 B/iter` in steady state. Alien leads on eight of nine workloads against `libzstd 1.5.5`.
   - Fastest C implementation per workload: **1.114x** geometric mean.
   - Reused decompression context (`dctx`): **1.116x** geometric mean.
