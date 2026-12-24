@@ -358,10 +358,6 @@
   ;; SDPA plan-line rewrite
   ;; ---------------------------------------------------------------------------
 
-  ;; Index of the first ':' at or after i, or -1.
-  (def- colon-at ((s str) (i i64)) -> i64
-    (cond ((fx>= i (len s)) -1) ((fx= (byte s i) 58) i) (t (colon-at s (fx+ i 1)))))
-
   ;; True when s[i..] is a non-empty run of decimal digits.
   (def- digits-p ((s str) (i i64)) -> bool
     (and (fx< i (len s)) (digits-from s i)))
@@ -373,7 +369,7 @@
   ;; Register index of a token ending in "r:<n>" (a plain ref or a kernel argument), or -1 (rejects >15 digits to prevent fixnum wrap).
   (def- tok-reg ((tok str)) -> i64
     (let ((n (len tok)))
-      (cond ((and (fx>= n 3) (fx<= (fx- n 2) 15) (_cu/starts-with-p tok "r:") (digits-p tok 2) (fx< (colon-at tok 2) 0))
+      (cond ((and (fx>= n 3) (fx<= (fx- n 2) 15) (_cu/starts-with-p tok "r:") (digits-p tok 2))
              (parse-nat tok 2 0))
             (t (let ((i (last-rref tok (fx- n 1))))
                  (if (or (fx< i 0) (fx> (fx- n (fx+ i 3)) 15)) -1 (parse-nat tok (fx+ i 3) 0)))))))
@@ -413,19 +409,17 @@
   (def- reads-of ((ts (list str)) (acc (list i64))) -> (list i64)
     (if (null ts) acc (let ((r (tok-reg (car ts)))) (reads-of (cdr ts) (if (fx< r 0) acc (cons r acc))))))
 
-  ;; True when every register lies in [lo, hi).
-  (def- all-in-p ((rs (list i64)) (lo i64) (hi i64)) -> bool
-    (cond ((null rs) t) ((and (fx>= (car rs) lo) (fx< (car rs) hi)) (all-in-p (cdr rs) lo hi)) (t nil)))
+  ;; With inside, true when every register lies in [lo, hi); without it, true when none does.
+  (def- in-range-p ((rs (list i64)) (lo i64) (hi i64) (inside bool)) -> bool
+    (cond ((null rs) t)
+          ((eq (and (fx>= (car rs) lo) (fx< (car rs) hi)) inside) (in-range-p (cdr rs) lo hi inside))
+          (t nil)))
 
   ;; True when no line from i on (nor an output) reads a register in [lo, hi).
   (def- unused-after-p ((v (vec str)) (i i64) (lo i64) (hi i64) (outs (list i64))) -> bool
-    (cond ((fx>= i (len v)) (none-in-p outs lo hi))
-          ((none-in-p (line-reads (at v i)) lo hi) (unused-after-p v (fx+ i 1) lo hi outs))
+    (cond ((fx>= i (len v)) (in-range-p outs lo hi nil))
+          ((in-range-p (line-reads (at v i)) lo hi nil) (unused-after-p v (fx+ i 1) lo hi outs))
           (t nil)))
-
-  ;; True when no register lies in [lo, hi).
-  (def- none-in-p ((rs (list i64)) (lo i64) (hi i64)) -> bool
-    (cond ((null rs) t) ((and (fx>= (car rs) lo) (fx< (car rs) hi)) nil) (t (none-in-p (cdr rs) lo hi))))
 
   ;; Rewrites the first SDPA window of a plan: line i "BMM q k b s s d 0 1" (dtype dt operands), certified chain lines
   ;; (cert-p) whose reads stay inside the window, and line j "BMM p v b s d s 0 0" reading the chain result as its first
@@ -448,9 +442,13 @@
              (if (eq (car r) 'ok) r (sdpa-scan v (fx+ i 1) outs dt kid scale cert-p))))
           (t (sdpa-scan v (fx+ i 1) outs dt kid scale cert-p))))
 
-  ;; Parsed tokens of a BMM line, or nil.
+  ;; Split only the eight fields after a "BMM " prefix, whose bytes already fix the verb token.
+  ;; @opt-hot
   (def- bmm-toks ((line str)) -> (list str)
-    (let ((ts (s/split-char line " "))) (if (and (fx= (length ts) 9) (equal (car ts) "BMM")) ts nil)))
+    (if (and (fx>= (len line) 4) (fx= (byte line 0) 66) (fx= (byte line 3) 32)
+             (fx= (byte line 1) 77) (fx= (byte line 2) 77))
+      (let ((ts (s/split-char (sub line 4 (len line)) " "))) (if (fx= (length ts) 8) (cons "BMM" ts) nil))
+      nil))
 
   ;; True for a q @ k^T BMM: "BMM a b B S S D 0 1".
   (def- sdpa-head-p ((line str)) -> bool
@@ -465,7 +463,7 @@
                  ((not (sdpa-shape-ok-p (bmm-toks (at v i)) dt)) (cons 'none "SDPA shape outside the FlashAttention-2 envelope"))
                  (t (cons 'ok (sdpa-emit v i j outs dt kid scale)))))
           ((ext-write-p (cdr (s/split-char (at v j) " "))) (cons 'none "SDPA chain line writes a handle or parameter"))
-          ((and (funcall cert-p (at v j)) (all-in-p (line-reads (at v j)) i j)) (sdpa-try v i (fx+ j 1) outs dt kid scale cert-p))
+          ((and (funcall cert-p (at v j)) (in-range-p (line-reads (at v j)) i j t)) (sdpa-try v i (fx+ j 1) outs dt kid scale cert-p))
           (t (cons 'none "uncertified line in SDPA window"))))
 
   ;; True when line j is "BMM r:<chain register> v B S D S 0 0" matching the head's B, S and D, the probabilities
@@ -499,19 +497,20 @@
            (f (lambda ((r i64)) -> i64 (cond ((fx< r i) r) ((fx= r j) i) ((fx> r j) (fx- r shift)) (t r))))
            (args (list (plan-arg 'r dt (at h 1)) (plan-arg 'r dt (at h 2)) (plan-arg 'r dt (at tl 2)) (plan-arg 'w dt (_cu/rref i))
                        "s:u32:0" "s:u32:0" "s:u32:0" (cat "s:u32:" (str d)) (cat "s:u32:" (str d)) (cat "s:f32:" (plan-f32-scalar scale))))
-           (pre (vec-take v 0 i nil))
-           (mid (list (cat "ALLOC " (str dt) " " (str (fx* (fx* b s) d)) " UNINIT")
-                      (plan-kernel-line kid b 1 (fa/fa-threads dt s) args)))
-           (post (renum-lines (vec-take v (fx+ j 1) (len v) nil) f)))
-      (cons (append pre (append mid post)) (renum-regs outs f))))
+           (post (renum-lines v (fx- (len v) 1) (fx+ j 1) f nil))
+           (mid (cons (cat "ALLOC " (str dt) " " (str (fx* (fx* b s) d)) " UNINIT")
+                      (cons (plan-kernel-line kid b 1 (fa/fa-threads dt s) args) post))))
+      (cons (vec-take v (fx- i 1) mid) (renum-regs outs f))))
 
-  ;; Lines v[a .. b) as a list.
-  (def- vec-take ((v (vec str)) (a i64) (b i64) (acc (list str))) -> (list str)
-    (if (fx>= a b) (reverse acc) (vec-take v (fx+ a 1) b (cons (at v a) acc))))
+  ;; Prepend lines v[0 .. i] directly onto the rewritten tail.
+  ;; @opt-hot
+  (def- vec-take ((v (vec str)) (i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc (vec-take v (fx- i 1) (cons (at v i) acc))))
 
-  ;; Renumbers every line.
-  (def- renum-lines ((ls (list str)) (f (fn (i64) i64))) -> (list str)
-    (if (null ls) nil (cons (plan-renumber-line (car ls) f) (renum-lines (cdr ls) f))))
+  ;; Renumber lines v[lo .. i] downward, without first copying them into a list.
+  ;; @opt-hot
+  (def- renum-lines ((v (vec str)) (i i64) (lo i64) (f (fn (i64) i64)) (acc (list str))) -> (list str)
+    (if (fx< i lo) acc (renum-lines v (fx- i 1) lo f (cons (plan-renumber-line (at v i) f) acc))))
 
   ;; Renumbers output registers.
   (def- renum-regs ((rs (list i64)) (f (fn (i64) i64))) -> (list i64)

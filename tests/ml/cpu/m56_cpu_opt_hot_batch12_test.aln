@@ -1,0 +1,197 @@
+;;; CPU-only regressions for Hopper and AdamW PTX generation plus plan and index builders.
+(import sh :as sh)
+(import sjson :as j)
+(import str :as s)
+(import ml.num :as num)
+(import ml.cuda_hopper_sm90a_isa :as h)
+(import ml.cuda_recsys_adamw_fused :as a)
+(import ml.cuda_recsys_sm90a :as s90)
+(import ml.metal_rt :as mt)
+(import ml.ops_cpu_fuse :as oc)
+(import ml.plan_lt_fuse :as lt)
+(import ml.plan_pattern_fuse :as pp)
+(import ml.plan_sparse_batch :as sp)
+
+;; Keep failure labels visible when launched by the package runner.
+(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "M56: " label))))
+
+;; Sorted target sets for standalone module checks, not the union of a probe's dependencies.
+(def- specs () -> (list any)
+  (list '("cuda_hopper_sm90a_isa" "reg-list-loop")
+        '("cuda_recsys_adamw_fused" "lfor")
+        '("cuda_recsys_sm90a" "acc-reg-list-loop" "emit-wgmma-epi-loop" "zero-acc-loop")
+        '("metal_rt" "f16-loop")
+        '("ops_cpu_fuse" "fwd-range-i64" "rev-range-i64")
+        '("plan_lt_fuse" "index-lines")
+        '("plan_pattern_fuse" "bmm-toks" "renum-lines" "vec-take")
+        '("plan_sparse_batch" "emb-direct-toks" "gnorm-ref-toks" "rwad-ref-toks")))
+
+;; Run the compiler with a private scratch root so leaks cannot be hidden by unrelated jobs.
+(def- jobs ((xs (list any)) (dir str)) -> (list any)
+  (if (null xs) nil
+    (let* ((m (car (car xs))) (path (cat "lib/ml/" m ".aln"))
+           (args (list "./build/alien" "--lib-dir" "lib" "--file" path "-O2" "--check-only" "--fail-on-opt-fallback" "--json")))
+      (cons (vec m args (list (cons "TMPDIR" dir)) nil 180) (jobs (cdr xs) dir)))))
+
+;; Match both name vectors one-to-one. An inlined-only or missing target is not active.
+(def- active ((m str) (xs (list str)) (names any) (states any) (i i64)) -> bool
+  (if (null xs) (and (fx= i (len names)) (fx= i (len states)))
+    (let ((fn (cat "ml." m "/" (car xs))))
+      (and (fx< i (len names)) (fx< i (len states)) (equal fn (at names i))
+           (equal fn (get (at states i) "function")) (equal "active" (get (at states i) "status"))
+           (active m (cdr xs) names states (fx+ i 1))))))
+
+;; Never accept a truncated result list, a compiler error, or an unscoped fallback count.
+(def- verify ((xs (list any)) (rs (list any))) -> bool
+  (if (null xs) (check "extra compiler result" (null rs))
+    (let* ((m (car (car xs))) (_ (check m (pairp rs))) (r (car rs))
+           (_ (check (cat m ": " (at r 3)) (and (equal m (at r 0)) (fx= (at r 1) 0))))
+           (doc (j/decode (at r 2))) (_ (check m (eq (car doc) 'ok))) (on (get (cdr doc) "opt_notes")))
+      (check (cat m " fallback") (fx= (get on "target_bailout_count") 0))
+      (check (cat m " targets") (active m (cdr (car xs)) (get on "targets") (get on "target_status") 0))
+      (verify (cdr xs) (cdr rs)))))
+
+;; Check the directory before cleanup and the path after cleanup.
+(def- opt-gate () -> bool (!io !fs-ro !exec !actors !try)
+  (let ((path (sh/with-temp-dir "m56_opt"
+                (lambda (dir)
+                  (let* ((before (sys-readdir dir)) (xs (specs)) (rs (sh/run-parallel 2 (jobs xs dir))))
+                    (verify xs rs)
+                    (check "compiler TMPDIR leak" (equal before (sys-readdir dir)))
+                    dir)))))
+    (check "scratch removal" (and (stringp path) (not (sh/exists-p path))))))
+
+;; The reference lengths and hash pairs cover every byte of the pre-change output, including final newlines.
+(def- golden ((label str) (s str) (n i64) (a i64) (b i64)) -> bool
+  (check label (and (fx= (len s) n) (equal (num/hash120-mix-str (num/hash120-init) s) (cons a b)))))
+
+;; Embedding tuples with distinct weight handles, so chunk order is visible.
+(def- tuples ((n i64) (acc (list any))) -> (list any) (if (fx<= n 0) acc (tuples (fx- n 1) (cons (list "mean" (cat "h:" (str n)) "r:1" "r:2" "none" "r:4" 100 8 2 4) acc))))
+;; Rowwise-Adagrad tuples with distinct handles.
+(def- rtuples ((n i64) (acc (list any))) -> (list any) (if (fx<= n 0) acc (rtuples (fx- n 1) (cons (list (cat "h:" (str n)) "r:1" "h:2" 100 8) acc))))
+;; Ascending register ids.
+(def- ints ((n i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) acc (ints (fx- n 1) (cons n acc))))
+;; Neutral plan lines around the attention window.
+(def- pre ((n i64) (acc (list str))) -> (list str) (if (fx<= n 0) acc (pre (fx- n 1) (cons "CAST bf16 p:1" acc))))
+;; A register token offset from the window head.
+(def- r ((n i64) (k i64)) -> str (cat "r:" (str (fx+ n k))))
+;; A certified BMM, softmax chain, and BMM window with neutral lines on both sides.
+(def- fix ((n i64)) -> (list str)
+  (append (pre n nil)
+    (list (cat "BMM " (r n -2) " " (r n -1) " 8 64 64 256 0 1") "ALLOC f32 32768"
+          (cat "KERNEL_LAUNCH 11 1 1 1 128 1 1 0 2 r:bf16:" (r n 0) " w:f32:" (r n 1))
+          "ALLOC bf16 32768"
+          (cat "KERNEL_LAUNCH 9 1 1 1 128 1 1 0 2 r:f32:" (r n 1) " w:bf16:" (r n 3))
+          (cat "BMM " (r n 3) " " (r n -1) " 8 64 256 64 0 0"))
+    (pre n nil)))
+;; Certify only allocation and kernel-launch chain lines.
+(def- cert ((l str)) -> bool (or (s/starts-with l "ALLOC ") (s/starts-with l "KERNEL_LAUNCH ")))
+;; Packed lanes in order, without mutating the source vector.
+(def- lanes ((v f32-vec) (i i64) (acc (list f64))) -> (list f64) (if (fx< i 0) acc (lanes v (fx- i 1) (cons (f32-vec-ref v i) acc))))
+;; Pre-change ptx corpus, formatted whole so hashes cover every byte.
+(def- ptx-cases () -> str
+  (cat (format-sexp (s90/recsys-sm90a-all-kernels)) (format-sexp (a/faw-all-kernels "sm_80")) (format-sexp (a/faw-all-kernels "sm_90"))))
+
+;; Pre-change cpu corpus, formatted whole so hashes cover every byte.
+(def- cpu-cases () -> str
+  (cat (format-sexp (list (h/reg-list "%f" 0 0) (h/reg-list "%f" 5 -3) (h/reg-list "%f" 5 1) (h/reg-list "%o" 32 128) (h/reg-list "" -2 5)
+    (h/entry-hdr "k" nil 128 t) (h/entry-hdr "k" '("a" "b" "c") 256 nil) )) (format-sexp (lanes (mt/round-f16-vec (f32-vec-from-list '(0.0 -0.0 1.0 -1.5 65504.0 65520.0 1.0e-8 6.0e-8 3.1415926535 1.0e30))) 9 nil)) (format-sexp (lanes (mt/round-f16-vec (f32-vec-make 0 0.0)) -1 nil)) (format-sexp (list (oc/reflect-pad-indices 0 0 0) (oc/reflect-pad-indices 1 0 0) (oc/reflect-pad-indices 1 3 2) (oc/reflect-pad-indices 5 4 3)
+    (oc/reflect-pad-indices 5 -1 -2) (oc/reflect-pad-indices -3 2 2) (oc/reflect-pad-indices 64 16 15) (oc/conv1d-stride-ids 0 7 0 3 2 nil) (oc/conv1d-stride-ids 2 5 1 3 2 '(9))))))
+
+;; Pre-change plan corpus, formatted whole so hashes cover every byte.
+(def- plan-cases () -> str
+  (cat (format-sexp (list (sp/format-emb-multi-lines nil nil) (sp/format-emb-multi-lines nil (tuples 1 nil)) (sp/format-emb-multi-lines t (tuples 192 nil))
+    (sp/format-emb-multi-lines nil (tuples 193 nil)) (sp/format-rwad-multi-lines "h:9" 0.1 0.0001 0.0 2 nil)
+    (sp/format-rwad-multi-lines "h:9" 0.1 0.0001 0.0 2 (rtuples 385 nil)) (sp/train-gnorm-lines 7 1.5 1 nil nil)
+    (sp/train-gnorm-lines 7 1.5 1 (ints 513 nil) nil) (sp/train-gnorm-lines 7 0.0 0 (ints 512 nil) '("x")))) (format-sexp (list
+    (pp/plan-fuse-sdpa-lines (fix 2) '(7) 'bf16 77 0.0625 cert)
+    (pp/plan-fuse-sdpa-lines (fix 10) '(15) 'bf16 77 0.0625 cert)
+    (pp/plan-fuse-sdpa-lines (fix 2) '(7) 'bf16 77 0.0625 (lambda ((l str)) -> bool nil))
+    (pp/plan-fuse-sdpa-lines (fix 2) '(3 7) 'bf16 77 0.0625 cert)
+    (pp/plan-fuse-sdpa-lines nil nil 'bf16 77 0.0625 cert)
+    (pp/plan-fuse-sdpa-lines '("BMM" "BMM  a b 8 64 64 256 0 1" " BMM a b 8 64 64 256 0 1" "BMMX a b 8 64 64 256 0 1" "") '(0) 'bf16 77 0.0625 cert)
+    (pp/plan-fuse-sdpa-lines (fix 2) '(7) 'bf16 0 0.0625 cert)
+    (pp/plan-fuse-sdpa-lines (fix 2) '(7) 'bf16 77 0.0 cert)
+    (pp/plan-fuse-sdpa-lines (fix 2) '(7) 'f32 77 0.0625 cert))) (format-sexp (list
+    (lt/fuse-plan-lines nil nil nil)
+    (lt/fuse-plan-lines '("GEMM p:0 p:1 8 16 4 0 0" "COPY_STRIDED p:2 2 0 8,16 0,1 128 0 16,1" "EW_BINARY add r:0 r:1" "EW_UNARY relu r:2") '(3) nil)
+    (lt/fuse-plan-lines-typed '("CAST f32 p:0" "GEMM r:0 p:1 8 16 4 0 0" "EW_UNARY silu r:1" "CAST bf16 r:2") '(3) nil (list (cons "p:0" "bf16")))
+    (lt/fuse-plan-lines '("GEMM p:0 h:1 16 32 8 0 0" "KERNEL_LAUNCH 99 1 1 1 32 1 1 0 1 w:f32:h:1" "EW_UNARY relu r:0") '(2) nil)
+    (lt/fuse-plan-lines '("GEMM p:0 p:1 8 16 4 0 0" "EW_UNARY exp p:3" "EW_UNARY relu r:0") '(2) nil)
+    (lt/fuse-plan-lines '("CPU_FUSED 1 r:0" "GEMM p:0 p:1 8 16 4 0 0") '(1) nil)
+    (lt/fuse-plan-lines '("" "  " "GEMM" "GEMM p:0 p:1 99999999999999999999 4 4 0 0" "LT_GEMM drelu_bgrad p:0 p:1 none 8 8 8 0 0") '(0 4) nil)
+    (lt/fuse-plan-lines-typed '("EW_TERNARY where p:0 p:1 p:2" "GEMM r:0 p:3 13 24 40 0 0" "EW_UNARY silu r:1" "CAST f16 r:2") '(3) nil (list (cons "p:0" "bf16") (cons "p:1" "f32") (cons "p:2" "f32")))))))
+
+;; Malformed and unsupported inputs, including their exact error values.
+(def- error-cases () -> str !try
+  (format-sexp (list
+    (xa-try (lambda () (s90/dcn-sm90a-wgmma-fwd-ptx 'f32)))
+    (xa-try (lambda () (s90/moe-sm90a-wgmma-gateup-name 'bf16 'gelu)))
+    (xa-try (lambda () (s90/recsys-fp8-quant-name "sm_70")))
+    (xa-try (lambda () (a/faw-step-ptx "sm_70" 'f32)))
+    (xa-try (lambda () (a/faw-step-ptx "sm_80" 'u8)))
+    (xa-try (lambda () (sp/format-emb-multi-lines nil (append (tuples 3 nil) (list (list "mean"))))))
+    (xa-try (lambda () (sp/format-rwad-multi-lines "h:1" 0.1 0.1 0.0 0 (list (list "h:1"))))))))
+
+;; A real SDPA window whose closing verb can be swapped for a near miss.
+(def- window ((verb str)) -> (list str)
+  (list "CAST bf16 p:1" "CAST bf16 p:1" "BMM r:0 r:1 8 64 64 256 0 1" "ALLOC f32 32768"
+        "KERNEL_LAUNCH 11 1 1 1 128 1 1 0 2 r:bf16:r:2 w:f32:r:3" "ALLOC bf16 32768"
+        "KERNEL_LAUNCH 9 1 1 1 128 1 1 0 2 r:f32:r:3 w:bf16:r:5" (cat verb " r:5 r:1 8 64 256 64 0 0")
+        "CAST bf16 p:1" "CAST bf16 p:1"))
+
+;; Fixnum ends, improper tuples, and planner near misses keep their pre-change results and errors.
+(def- boundaries () -> bool !try
+  (check "reflect min" (equal (oc/reflect-pad-indices -1152921504606846976 1 1) '(1 1152921504606846974)))
+  (check "reflect non-positive" (and (equal (oc/reflect-pad-indices 0 1 1) '(1 -2))
+                                      (equal (oc/reflect-pad-indices -1 1 1) '(1 -3))
+                                      (null (oc/reflect-pad-indices -1152921504606846976 0 0))))
+  (check "regs min empty" (equal (h/reg-list "%x" -1152921504606846976 0) "{}"))
+  (check "regs min one" (equal (h/reg-list "%x" -1152921504606846976 1) "{%x-1152921504606846976}"))
+  (check "regs wrapped" (and (equal (h/reg-list "%x" -1152921504606846975 -1) "{}")
+                              (equal (h/reg-list "%x" 1152921504606846975 1) "{}")
+                              (equal (h/reg-list "%x" 1152921504606846974 1) "{%x1152921504606846974}")))
+  (check "improper emb" (equal (sp/format-emb-multi-lines nil (list '("a" "b" "c" "d" "e" "f" . 42)))
+                               '("EMB_BAG_MULTI 1 a b c d e f nil nil nil nil")))
+  (check "improper emb error" (equal (xa-try (lambda () (sp/format-emb-multi-lines nil (list '("a" . "b")))))
+                                    (vec 'err "Expected string\n")))
+  (check "improper rwad" (equal (sp/format-rwad-multi-lines "h:9" 0.1 0.1 0.0 2 (list '("a" "b" "c" . 42)))
+                                '("ROWWISE_ADAGRAD_MULTI h:9 0.1 0.1 0.0 2 1 a b c nil nil")))
+  (check "improper rwad error" (equal (xa-try (lambda () (sp/format-rwad-multi-lines "h:9" 0.1 0.1 0.0 2 (list '("a" . "b")))))
+                                     (vec 'err "Expected string\n")))
+  (let* ((v (f32-vec-from-list '(3.1415926535 1.5 -0.0))) (r (mt/round-f16-vec v)))
+    (check "f16 lane zero" (and (f64= (f32-vec-ref r 0) 3.140625) (f64= (f32-vec-ref r 1) 1.5)
+                                (not (f64= (f32-vec-ref v 0) 3.140625)))))
+  (check "window fuses" (eq (car (pp/plan-fuse-sdpa-lines (window "BMM") '(7) 'bf16 77 0.0625 cert)) 'ok))
+  (check "BMMX window" (equal (pp/plan-fuse-sdpa-lines (window "BMMX") '(7) 'bf16 77 0.0625 cert)
+                              (cons 'none "no SDPA window")))
+  (check "hint fusion"
+    (let ((r (lt/fuse-plan-lines '("GEMM p:0 p:1 8 16 4 0 0" "FILL f32 128 0"
+                                   "KERNEL_LAUNCH 99 1 1 1 32 1 1 0 3 r:f32:r:0 r:f32:p:2 w:f32:r:1")
+                                 '(1) (list (cons 99 "relu_bias")))))
+      (and (equal (lt/ltfused-lines r) '("LT_GEMM relu_bias p:0 p:1 p:2 8 16 4 0 0 f32"))
+           (equal (lt/ltfused-out-regs r) '(0)) (fx= (lt/ltfused-n-fused r) 1)))))
+
+;; Exact boundaries and errors stay readable even though the corpora above also hash them.
+(def- exact () -> bool !try
+  (check "empty regs" (equal (h/reg-list "%f" 5 -3) "{}"))
+  (check "reflect negative pads" (equal (oc/reflect-pad-indices 5 -1 -2) '(0 1 2 3 4)))
+  (check "chunk boundary" (fx= (length (sp/format-emb-multi-lines nil (tuples 193 nil))) 2))
+  (check "opaque plan" (fx= (lt/ltfused-n-fused (lt/fuse-plan-lines '("CPU_FUSED 1 r:0") '(0) nil)) 0))
+  (check "bad scale" (equal (pp/plan-fuse-sdpa-lines nil nil 'bf16 77 0.0 cert) (cons 'none "bad scale")))
+  (check "bad prec" (equal (xa-try (lambda () (s90/dcn-sm90a-wgmma-fwd-ptx 'f32)))
+                           (vec 'err "ml.cuda_recsys_sm90a: unsupported precision: f32")))
+  (check "bad gdt" (equal (xa-try (lambda () (a/faw-step-ptx "sm_80" 'u8)))
+                          (vec 'err "cuda_recsys_adamw_fused: bad gdt u8")))
+  (boundaries)
+  (golden "errors" (error-cases) 328 512493925628285320 800705926979788546))
+
+;; The runner checks both this marker and the returned zero.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (golden "ptx" (ptx-cases) 491903 1140032470270683255 272388845181337855)
+  (golden "cpu" (cpu-cases) 1350 323680936700486089 437957438559529618)
+  (golden "plans" (plan-cases) 30242 605775474519929695 316151362881841386)
+  (exact)
+  (opt-gate)
+  (print "M56_CPU_OPT_HOT_BATCH12_OK")
+  0)

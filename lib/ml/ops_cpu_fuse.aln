@@ -12,26 +12,19 @@
           sdpa-general-fuse-spec conv1d-fuse-spec conv2d-fuse-spec conv-transpose2d-fuse-spec
           istft-f64-prep rt-cpu-args-p reflect-pad-indices conv1d-stride-ids)
 
-  ;; Prepends elements of rev-xs onto ys in O(1) stack.
-  (def- rev-append-i64 ((rxs (list i64)) (ys (list i64))) -> (list i64)
-    (if (null rxs) ys (rev-append-i64 (cdr rxs) (cons (car rxs) ys))))
+  ;; Prepend a descending range ending at lo by counting upward from its last value.
+  ;; @opt-hot
+  (def- rev-range-i64 ((lo i64) (count i64) (acc (list i64))) -> (list i64)
+    (if (fx<= count 0) acc (rev-range-i64 (fx+ lo 1) (fx- count 1) (cons lo acc))))
 
-  ;; Appends two i64 lists preserving order in O(1) stack.
-  (def- append-i64-ocf ((xs (list i64)) (ys (list i64))) -> (list i64)
-    (rev-append-i64 (reverse xs) ys))
+  ;; Prepend [0, n) by counting downward from n, so a non-positive n never decrements first.
+  ;; @opt-hot
+  (def- fwd-range-i64 ((n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (let ((i (fx- n 1))) (fwd-range-i64 i (cons i acc)))))
 
-  ;; Builds a descending i64 index list [start, start-1, ..., start-count+1] onto acc.
-  (def- rev-range-i64 ((start i64) (count i64) (acc (list i64))) -> (list i64)
-    (if (fx<= count 0) (reverse acc) (rev-range-i64 (fx- start 1) (fx- count 1) (cons start acc))))
-
-  ;; Builds an ascending i64 index list [i, i+1, ..., lim-1] onto acc.
-  (def- fwd-range-i64 ((i i64) (lim i64) (acc (list i64))) -> (list i64)
-    (if (fx>= i lim) (reverse acc) (fwd-range-i64 (fx+ i 1) lim (cons i acc))))
-
-  ;; Builds a 1D reflect-pad index list [pad-l..1, 0..n-1, n-2..n-1-pad-r].
+  ;; Builds a 1D reflect-pad index list [pad-l..1, 0..n-1, n-2..n-1-pad-r] onto one final tail.
   (def reflect-pad-indices ((n i64) (pad-l i64) (pad-r i64)) -> (list i64)
-    (append-i64-ocf (rev-range-i64 pad-l pad-l nil)
-                    (append-i64-ocf (fwd-range-i64 0 n nil) (rev-range-i64 (fx- n 2) pad-r nil))))
+    (rev-range-i64 1 pad-l (fwd-range-i64 n (rev-range-i64 (fx- (fx- n pad-r) 1) pad-r nil))))
 
   ;; Builds strided im2col indices [o*stride + k] for 1D convolution output length lout.
   (def conv1d-stride-ids ((o i64) (lout i64) (k i64) (ks i64) (stride i64) (acc (list i64))) -> (list i64)
