@@ -2029,6 +2029,7 @@
           (list "W5A 6 small ext/ml headers freestanding Typed Alien-S leaves (nm -u, .so, UBSan)" "tests/ml/ffi/m18_w5a_small_headers_fs_test.aln" "M18_W5A_SMALL_HEADERS_FS_PASSED")
           (list "W4A graph/flash/shampoo/mxfp4/cgpatch freestanding Typed Alien-S leaves" "tests/ml/ffi/m18_w4a_graph_flash_shampoo_fs_test.aln" "M18_W4A_GRAPH_FLASH_SHAMPOO_FS_OK")
           (list "W4B sampling/ANN/Whisper/W8A8/Llama-3/HSTU freestanding Typed Alien-S leaves" "tests/ml/ffi/m18_w4b_sampling_ann_whisper_fs_test.aln" "M18_W4B_SAMPLING_ANN_WHISPER_FS_PASSED")
+          (list "ANN scoring, indexing, training and snapshot validation (hidden C-ABI, bit-exact differentials)" "tests/ml/ffi/m18_rt_ann_ops_fs_test.aln" "M18_RT_ANN_OPS_FS_OK")
           (list "W4C MLA/Serve/Omni/Mamba2/Mig/RecSysV2/Qwen3/DCN freestanding leaves" "tests/ml/ffi/m18_w4c_mla_omni_mamba2_fs_test.aln" "M18_W4C_MLA_OMNI_MAMBA2_FS_PASSED")
           (list "C1 Metal freestanding Typed Alien-S leaves + leaf cache + CPU FILL_RAND (nm -u, hidden, UBSan, bit-exact)" "tests/ml/ffi/m18_c1_metal_fill_rand_fs_test.aln" "[PASS] m18_c1_metal_fill_rand_fs_test")
           (list "A100 2,000-step BF16 training soak & 4-GPU lockstep (JSON audit; --live-full)" "tests/ml/m15_a100_long_horizon_train_test.aln" "[PASS] m15_a100_long_horizon_train_test (CPU JSON audit)")

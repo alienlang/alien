@@ -1405,7 +1405,8 @@
     (list (list "ext/ml/kernels/rt_w7_tbe_leaves_a.aln" "auto" "rt_w7_tbe_leaves_a.o")
           (list "ext/ml/kernels/rt_w7_tbe_leaves_b.aln" "auto" "rt_w7_tbe_leaves_b.o")
           (list "ext/ml/kernels/rt_w7_ann_leaves_a.aln" "auto" "rt_w7_ann_leaves_a.o")
-          (list "ext/ml/kernels/rt_w7_ann_leaves_b.aln" "auto" "rt_w7_ann_leaves_b.o"))
+          (list "ext/ml/kernels/rt_w7_ann_leaves_b.aln" "auto" "rt_w7_ann_leaves_b.o")
+          (list "ext/ml/kernels/rt_ann_ops_leaves.aln" "auto" "rt_ann_ops_leaves.o" "" "fp-simd"))
     nil))
 
 ;; Returns true iff batch selector sel includes Wave 9C CUDA RecSys/HSTU/TBE/Top-K fast leaves.
