@@ -901,7 +901,8 @@
                     (if (equal isa "aarch64")
                       '("a64-alien-s" "a64" "a64-o2" "rt-zc-a64-o1" "rt-zc-a64-o2" "air" "a64-test" "w13b-neg")
                       '("x64-alien-s" "air" "air-o2" "air-m4b" "air-m4b-o2" "air-m4b-os" "air-obj" "air-obj-o2"
-                        "rt-zc-o1" "rt-zc-o2" "x64-packed" "alien-s-x64-mldsa65" "fs-x64" "fs-v2" "m4b" "v1pol"
+                        "rt-zc-o1" "rt-zc-o2" "x64-packed" "alien-s-x64-mldsa65" "alien-s-x64-smp-net"
+                        "alien-s-x64-hal-a64" "x64-k1" "fs-x64" "fs-v2" "m4b" "v1pol"
                         "neg" "p" "fx" "nhr" "cli" "v2" "w13b-neg")))))))
 
 ;; Validate MIR dump mode allowlist and standalone x86-64 op 53 authorization before dispatch.
