@@ -21,10 +21,6 @@
   (def- trim ((s str)) -> str
     (let* ((n (len s)) (a (skip-ws s 0 n)) (b (trim-r s n a)))
       (if (fx>= a b) "" (sub s a b))))
-  (def- str-has? ((hay str) (nd str) (i i64) (hn i64) (nn i64)) -> bool
-    (cond ((fx> (fx+ i nn) hn) nil)
-          ((string-eq-at hay i nd) t)
-          (t (str-has? hay nd (fx+ i 1) hn nn))))
   ;; --- 1. Canonical Pinned 41-Tag Allowlist (`#72 sec-dom-mutate-v16-ok`: tag-id in 1..41, 0 = rejected) ---
   ;; Return canonical pinned tag ID (1..41) via `lim/tbl-u8`, or 0 when disallowed.
   (def v16-tag-id ((raw str)) -> i64
@@ -89,15 +85,15 @@
                   ((res/Ok su) (cons 4 (u/safeurl-canonical su))))))))))))
   ;; Sanitize style="..." attribute value (rejects url(), image-set(), src(), @import, expression(), javascript:, comments, escapes).
   (def v16-sanitize-style-val ((raw str)) -> (res/Result str str)
-    (let* ((lo (bytes-ascii-downcase (trim raw))) (n (len lo)))
-      (cond
-        ((fx> n 2048) (res/Err "ERR_LIMIT: style attribute > 2048 B"))
-        ((or (str-has? lo "url(" 0 n 4) (str-has? lo "image-set(" 0 n 10)
-             (str-has? lo "src(" 0 n 4) (str-has? lo "/*" 0 n 2)
-             (str-has? lo "@import" 0 n 7) (str-has? lo "expression(" 0 n 11)
-             (str-has? lo "javascript:" 0 n 11) (str-has? lo "\\" 0 n 1))
-         (res/Err "ERR_SECURITY: disallowed construct in style attribute"))
-        (t (res/Ok (trim raw))))))
+    (let* ((a (skip-ws raw 0 (len raw))) (b (trim-r raw (len raw) a)))
+      (if (fx> (fx- b a) 2048) (res/Err "ERR_LIMIT: style attribute > 2048 B")
+        (let* ((val (sub raw a b)) (lo (bytes-ascii-downcase val)))
+          (if (or (fx>= (string-find lo "url(" 0) 0) (fx>= (string-find lo "image-set(" 0) 0)
+                  (fx>= (string-find lo "src(" 0) 0) (fx>= (string-find lo "/*" 0) 0)
+                  (fx>= (string-find lo "@import" 0) 0) (fx>= (string-find lo "expression(" 0) 0)
+                  (fx>= (string-find lo "javascript:" 0) 0) (fx>= (bytes-find-byte lo 0 92) 0))
+            (res/Err "ERR_SECURITY: disallowed construct in style attribute")
+            (res/Ok val))))))
   ;; Validate dataset key `[a-zA-Z0-9_-]{1,64}` and convert camelCase to `data-<kebab>`.
   (def- ds-key-go ((s str) (i i64) (n i64) (sb !strbuf)) -> (? str)
     (if (fx>= i n)
