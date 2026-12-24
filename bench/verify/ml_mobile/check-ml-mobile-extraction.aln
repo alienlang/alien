@@ -42,7 +42,7 @@
     (t
      (let* ((snap (read-file committed))
             (out (sh/path-join dir (cat tag "_" mod ".lean")))
-            (res (sh/exec-cmd (list alien-lean "--file" src "--module" mod "--out" out) "")))
+            (res (sh/exec-cmd (list alien-lean "--file" src "--module" mod "--import-prelude" "--out" out) "")))
        (cond
          ((not (s/starts-with snap (generated-banner)))
           (cons nil (cat committed " missing alien-lean generated banner")))

@@ -59,8 +59,8 @@
     (rv-entry "alien-prelude" "AlienPrelude" "bench/verify/AlienPrelude.lean"
       nil nil "make crypto-extract")
     (direct-entry "alien-extracted" "bench/verify/verif_targets.aln" "AlienExtracted"
-      "bench/verify/alien_extracted.lean" nil nil (list "bench/verify/alien_proofs.lean")
-      "./build/alien-lean --file bench/verify/verif_targets.aln --module AlienExtracted --out bench/verify/alien_extracted.lean")
+      "bench/verify/alien_extracted.lean" t nil (list "bench/verify/alien_proofs.lean")
+      "./build/alien-lean --file bench/verify/verif_targets.aln --module AlienExtracted --import-prelude --out bench/verify/alien_extracted.lean")
     (direct-entry "contracts-demo" "bench/verify/contracts_demo.aln" "ContractsDemo"
       "bench/verify/contracts_demo.lean" nil nil (list "bench/verify/contracts_demo.lean")
       "./build/alien-lean --file bench/verify/contracts_demo.aln --module ContractsDemo --out bench/verify/contracts_demo.lean")
@@ -477,20 +477,20 @@
       (list "bench/verify/privacy/AlienPicPrivacyCert.lean")
       "make verify-mvc (regenerate bench/verify/privacy/AlienPicPrivacyCert.lean via ap-emit-privacy-lean-cert)")
     (direct-entry "ml-mobile-quant" "lib/ml_mobile/verify_quant.aln" "MlMobileQuantContracts"
-      "bench/verify/ml_mobile/MlMobileQuantContracts.lean" nil
+      "bench/verify/ml_mobile/MlMobileQuantContracts.lean" t
       (list "bench/verify/ml_mobile/check-ml-mobile-extraction.aln")
       (list "bench/verify/ml_mobile/MlMobileQuantProofs.lean")
-      "./build/alien-lean --file lib/ml_mobile/verify_quant.aln --module MlMobileQuantContracts --out bench/verify/ml_mobile/MlMobileQuantContracts.lean")
+      "./build/alien-lean --file lib/ml_mobile/verify_quant.aln --module MlMobileQuantContracts --import-prelude --out bench/verify/ml_mobile/MlMobileQuantContracts.lean")
     (direct-entry "ml-mobile-layout" "lib/ml_mobile/verify_layout.aln" "MlMobileLayoutContracts"
-      "bench/verify/ml_mobile/MlMobileLayoutContracts.lean" nil
+      "bench/verify/ml_mobile/MlMobileLayoutContracts.lean" t
       (list "bench/verify/ml_mobile/check-ml-mobile-extraction.aln")
       (list "bench/verify/ml_mobile/MlMobileLayoutProofs.lean")
-      "./build/alien-lean --file lib/ml_mobile/verify_layout.aln --module MlMobileLayoutContracts --out bench/verify/ml_mobile/MlMobileLayoutContracts.lean")
+      "./build/alien-lean --file lib/ml_mobile/verify_layout.aln --module MlMobileLayoutContracts --import-prelude --out bench/verify/ml_mobile/MlMobileLayoutContracts.lean")
     (direct-entry "ml-mobile-plan" "lib/ml_mobile/verify_plan.aln" "MlMobilePlanContracts"
-      "bench/verify/ml_mobile/MlMobilePlanContracts.lean" nil
+      "bench/verify/ml_mobile/MlMobilePlanContracts.lean" t
       (list "bench/verify/ml_mobile/check-ml-mobile-extraction.aln")
       (list "bench/verify/ml_mobile/MlMobilePlanProofs.lean")
-      "./build/alien-lean --file lib/ml_mobile/verify_plan.aln --module MlMobilePlanContracts --out bench/verify/ml_mobile/MlMobilePlanContracts.lean")
+      "./build/alien-lean --file lib/ml_mobile/verify_plan.aln --module MlMobilePlanContracts --import-prelude --out bench/verify/ml_mobile/MlMobilePlanContracts.lean")
     (script-entry "web-w7-vectors" "tools/scripts/gen-w7-vectors.aln" (list "--check")
       nil
       (list "tests/web/w7_vectors.sexp" "bench/verify/rv_w7_vectors.aln"
@@ -2003,10 +2003,10 @@
       (equal id "os-whole-cert")
       (equal id "audio-rt")))
 
-;; Keep direct extraction inputs identical across the two prelude modes.
-(def- direct-lean-argv ((tool str) (root str) (cs (list str)) (imp-pre bool) (out-p str)) -> (list str)
+;; The manifest fixes the only accepted prelude mode for each direct extraction.
+(def- direct-lean-argv ((tool str) (root str) (cs (list str)) (out-p str)) -> (list str)
   (append (list tool "--file" (sh/path-join root (car cs)) "--module" (nth 1 cs))
-          (if imp-pre (list "--import-prelude") nil) (list "--out" out-p)))
+          (if (equal (nth 3 cs) "1") (list "--import-prelude") nil) (list "--out" out-p)))
 
 ;; Build sh/run-parallel JobSpec list for all selected entries (runs validators strictly from scripts-root).
 (def- build-job-specs ((entries (list CheckEntry)) (root str) (scripts-root str) (lib-dir str)
@@ -2050,7 +2050,7 @@
              tool-path tmp-dir trusted-mode cand-mf dmemo1 (cons spec acc))))
         ((eq k 'direct-lean)
          (let* ((out-p (sh/path-join tmp-dir (cat id ".lean")))
-                (argv (direct-lean-argv alien-lean root cs (equal (nth 3 cs) "1") out-p))
+                (argv (direct-lean-argv alien-lean root cs out-p))
                 (spec (vec id argv envp root 120)))
            (build-job-specs (cdr entries) root scripts-root lib-dir alien-bin runner alien-lean
              tool-path tmp-dir trusted-mode cand-mf dmemo1 (cons spec acc))))
@@ -2091,25 +2091,19 @@
       ((equal (read-regular-file-or out-p "") comm) (cons t ""))
       (t (cons nil (cat comm-rel " drifted from alienpic_privacy.aln"))))))
 
-;; Require successful generation and a nonempty, byte-exact match, even for targeted checks.
-(def- generated-match-p ((argv (list str)) (out-p str) (comm str)) -> bool (!fs-ro !exec !try)
-  (and (fx> (len comm) 0)
-       (fx= (at (sh/exec-timeout 120 nil argv "") 0) 0)
-       (equal comm (read-regular-file-or out-p ""))))
+;; Require successful generation and a nonempty, byte-exact shared prelude.
+(def- fresh-prelude-p ((root str) (tool str) (out-p str)) -> bool (!fs-ro !exec !try)
+  (let ((comm (read-repo-regular-file-or root "bench/verify/AlienPrelude.lean" "")))
+    (and (fx> (len comm) 0)
+         (fx= (at (sh/exec-timeout 120 nil (list tool "--emit-prelude" "--out" out-p) "") 0) 0)
+         (equal comm (read-regular-file-or out-p "")))))
 
-;; Only these inline entries may migrate. Targeted checks need not select alien-prelude itself.
-(def- matches-imported-prelude-p ((e CheckEntry) (root str) (tmp-dir str) (comm str)) -> bool (!io !fs-ro !exec !try)
-  (let ((id (checkentry-id e)) (cs (checkentry-cmd-spec e)))
-    (and (equal (nth 3 cs) "0")
-         (member id (list "alien-extracted" "ml-mobile-quant" "ml-mobile-layout" "ml-mobile-plan"))
-         (let* ((tool (resolve-tool root "alien-lean"))
-                (out-p (sh/path-join tmp-dir (cat id ".import.lean")))
-                (pre-p (sh/path-join tmp-dir (cat id ".prelude.lean")))
-                (pre-rel "bench/verify/AlienPrelude.lean"))
-           (and (generated-match-p (direct-lean-argv tool root cs t out-p) out-p comm)
-                (or (generated-match-p (list tool "--emit-prelude" "--out" pre-p) pre-p
-                      (read-repo-regular-file-or root pre-rel ""))
-                    (progn (print-err (cat id ": " pre-rel " missing or stale vs --emit-prelude")) nil)))))))
+;; A targeted run may select several importers without selecting alien-prelude. Check it once.
+(def- direct-import-p ((entries (list CheckEntry))) -> bool
+  (and (not (null entries))
+       (or (and (eq (checkentry-kind (car entries)) 'direct-lean)
+                (equal (nth 3 (checkentry-cmd-spec (car entries))) "1"))
+           (direct-import-p (cdr entries)))))
 
 ;; Verify direct-lean, direct-lean-prefix, and mvc-privacy-cert outputs after parallel jobs complete.
 (def- evaluate-parallel-results ((results (list any)) (emap (map str CheckEntry)) (root str) (tmp-dir str)
@@ -2132,7 +2126,7 @@
          (let* ((fresh (read-regular-file-or (sh/path-join tmp-dir (cat id ".lean")) ""))
                 (comm-rel (nth 2 (checkentry-cmd-spec e)))
                 (comm (read-repo-regular-file-or root comm-rel "")))
-           (if (and (fx> (len fresh) 0) (or (equal fresh comm) (matches-imported-prelude-p e root tmp-dir comm)))
+           (if (and (fx> (len fresh) 0) (equal fresh comm))
              (evaluate-parallel-results (cdr results) emap root tmp-dir (fx+ pass 1) fails)
              (evaluate-parallel-results (cdr results) emap root tmp-dir pass
                (cons (cat id ": " comm-rel " drifted or symlinked vs fresh alien-lean extraction\n    regenerate: "
@@ -2182,7 +2176,8 @@
 (def- direct-lean-proof-deps ((p str)) -> (pair bool (list (pair str str)))
   (cond
     ((equal p "bench/verify/alien_proofs.lean")
-     (cons t (list (cons "bench/verify/alien_extracted.lean" "alien_extracted"))))
+     (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
+                   (cons "bench/verify/alien_extracted.lean" "alien_extracted"))))
     ((equal p "bench/u64/U64AluProofs.lean")
      (cons t nil))
     ((equal p "bench/verify/os/extract/S1RefinementProofs.lean")
@@ -2194,11 +2189,14 @@
      (cons t (list (cons "bench/verify/os/extract/ExtractedUnified.lean" "ExtractedUnified")
                    (cons "bench/verify/os/extract/UnifiedRefinementProofs.lean" "UnifiedRefinementProofs"))))
     ((equal p "bench/verify/ml_mobile/MlMobileQuantProofs.lean")
-     (cons t (list (cons "bench/verify/ml_mobile/MlMobileQuantContracts.lean" "MlMobileQuantContracts"))))
+     (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
+                   (cons "bench/verify/ml_mobile/MlMobileQuantContracts.lean" "MlMobileQuantContracts"))))
     ((equal p "bench/verify/ml_mobile/MlMobileLayoutProofs.lean")
-     (cons t (list (cons "bench/verify/ml_mobile/MlMobileLayoutContracts.lean" "MlMobileLayoutContracts"))))
+     (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
+                   (cons "bench/verify/ml_mobile/MlMobileLayoutContracts.lean" "MlMobileLayoutContracts"))))
     ((equal p "bench/verify/ml_mobile/MlMobilePlanProofs.lean")
-     (cons t (list (cons "bench/verify/ml_mobile/MlMobilePlanContracts.lean" "MlMobilePlanContracts"))))
+     (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
+                   (cons "bench/verify/ml_mobile/MlMobilePlanContracts.lean" "MlMobilePlanContracts"))))
     ((equal p "bench/verify/vault/OsVaultStateSafety.lean")
      (cons t (list (cons "bench/verify/AlienPrelude.lean" "AlienPrelude")
                    (cons "bench/verify/vault/OsVaultSmExtracted.lean" "OsVaultSmExtracted"))))
@@ -2465,7 +2463,10 @@
                                lean-bin-tool tool-path td trusted-mode cand-mf (map) nil))
                       (emap (index-entries-by-id selected (map)))
                       (par-res (if (null specs) nil (sh/run-parallel jobs specs)))
-                      (ev1 (evaluate-parallel-results par-res emap root td 0 nil))
+                      (pre-errs (if (and (not full-run) (direct-import-p selected)
+                                         (not (fresh-prelude-p root lean-bin-tool (sh/path-join td "AlienPrelude.lean"))))
+                                  (list "bench/verify/AlienPrelude.lean missing or stale vs --emit-prelude") nil))
+                      (ev1 (evaluate-parallel-results par-res emap root td 0 pre-errs))
                       (_rm (sh/rm-rf td))
                       (l-errs (if (and verify-lean (null (cdr ev1)))
                                 (run-affected-lean-verify selected root scripts-root lib-dir runner
