@@ -7,7 +7,7 @@
           f64-chain-hot! f32-chain-hot! f64-binop-hot! f32-binop-hot! hot-fused-at! hot-fused-top!
           hot-op20! hot-op21! hot-op22! hot-op199! hot-op200! hot-op201! hot-op205! hot-op206! hot-op207! hot-op246!
           run-arx-dec-loop! run-mem-load-loop! mem-store-plan run-mem-store-loop! run-fp-dec-loop! run-tail2-loop! run-binrec-self!
-          try-leaf1-i32 eval-narrow-load apply-narrow-store apply-v128-store
+          detect-leaf1-i32 eval-leaf1-i32 try-leaf1-i32 copy-words-fast! eval-narrow-load apply-narrow-store apply-v128-store
           eval-i32-op eval-i64-op eval-flt-op eval-cvt-op)
 
   ;; Fixnum-narrowed i64-vec-ref: lowers inline without rt_b_i64_vec_ref or BigInt fallback and unlocks __pwf.
@@ -529,28 +529,62 @@
       (sput-s (sput-s (sput-s (sput-s s m npc) (fx+ m 1) (fxshr (fxshl fl 29) 29))
                       (fx+ m 2) (fxshr fl 32)) (fx+ m 3) tag)))
 
+  ;; One 32-bit ARX step over untagged u64 x and i using compile-time constant shifts k + rk = 32 (lowers to 1-cycle l.rotr32!).
+  (defmacro arx-step-c (xv iv k rk)
+    `(let ((s# (u64-and (u64+ ,xv ,iv) 4294967295)))
+       (u64-xor (u64-or (u64-shl s# ,k) (u64-shr s# ,rk)) ,iv)))
+
+  ;; Generates the 4x-unrolled untagged u64 body for compile-time constant rotate k + rk = 32 (lowers to 1-cycle rorl!).
+  (defmacro arx-dec1-k-body (self x i end k rk)
+    `(cond
+       ((fx<= (fx+ ,end 4) ,i)
+        (let* ((u0# (u64+ ,i 0))
+               (x1# (arx-step-c ,x u0# ,k ,rk))
+               (u1# (u64- u0# 1))
+               (x2# (arx-step-c x1# u1# ,k ,rk))
+               (u2# (u64- u0# 2))
+               (x3# (arx-step-c x2# u2# ,k ,rk))
+               (u3# (u64- u0# 3))
+               (x4# (arx-step-c x3# u3# ,k ,rk))
+               (nx0# (u64->i64 (u64-and x4# 4294967295)))
+               (nx# (if (fixnump nx0#) nx0# 0)))
+          (,self nx# (fx- ,i 4) ,end)))
+       ((fx> ,i ,end)
+        (let* ((x1# (arx-step-c ,x (u64+ ,i 0) ,k ,rk))
+               (nx0# (u64->i64 (u64-and x1# 4294967295)))
+               (nx# (if (fixnump nx0#) nx0# 0)))
+          (,self nx# (fx- ,i 1) ,end)))
+       (t (fxshr (fxshl ,x 29) 29))))
+
+  ;; Specialized 1-cycle rorl ARX leaves for common rotation widths (k=5, 7, 16) keeping module-private scope.
+  (def- arx-dec1-k5 ((x i64) (i i64) (end i64)) -> i64 (arx-dec1-k-body arx-dec1-k5 x i end 5 27))
+  (def- arx-dec1-k7 ((x i64) (i i64) (end i64)) -> i64 (arx-dec1-k-body arx-dec1-k7 x i end 7 25))
+  (def- arx-dec1-k16 ((x i64) (i i64) (end i64)) -> i64 (arx-dec1-k-body arx-dec1-k16 x i end 16 16))
+
   ;; 4x-unrolled untagged u64 unit-decrement (c==1, i>0) u32 ARX loop leaf (zero tag shifts, zero bare 1-arg u64).
   (def- arx-dec1-go ((x i64) (i i64) (end i64) (k i64) (rk i64)) -> i64
     (cond
       ((fx<= (fx+ end 4) i)
-       (let* ((s0 (u64-and (u64+ x i) 4294967295))
-              (x1 (u64-xor (u64-or (u64-shl s0 k) (u64-shr s0 rk)) i))
-              (i1 (fx- i 1))
-              (s1 (u64-and (u64+ x1 i1) 4294967295))
-              (x2 (u64-xor (u64-or (u64-shl s1 k) (u64-shr s1 rk)) i1))
-              (i2 (fx- i 2))
-              (s2 (u64-and (u64+ x2 i2) 4294967295))
-              (x3 (u64-xor (u64-or (u64-shl s2 k) (u64-shr s2 rk)) i2))
-              (i3 (fx- i 3))
-              (s3 (u64-and (u64+ x3 i3) 4294967295))
-              (x4 (u64-xor (u64-or (u64-shl s3 k) (u64-shr s3 rk)) i3))
+       (let* ((u0 (u64+ i 0))
+              (s0 (u64-and (u64+ x u0) 4294967295))
+              (x1 (u64-xor (u64-or (u64-shl s0 k) (u64-shr s0 rk)) u0))
+              (u1 (u64- u0 1))
+              (s1 (u64-and (u64+ x1 u1) 4294967295))
+              (x2 (u64-xor (u64-or (u64-shl s1 k) (u64-shr s1 rk)) u1))
+              (u2 (u64- u0 2))
+              (s2 (u64-and (u64+ x2 u2) 4294967295))
+              (x3 (u64-xor (u64-or (u64-shl s2 k) (u64-shr s2 rk)) u2))
+              (u3 (u64- u0 3))
+              (s3 (u64-and (u64+ x3 u3) 4294967295))
+              (x4 (u64-xor (u64-or (u64-shl s3 k) (u64-shr s3 rk)) u3))
               (nx0 (u64->i64 (u64-and x4 4294967295)))
               (nx (if (fixnump nx0) nx0 0)))
          (arx-dec1-go nx (fx- i 4) end k rk)))
       ((fx> i end)
-       (let* ((sum (u64-and (u64+ x i) 4294967295))
+       (let* ((u0 (u64+ i 0))
+              (sum (u64-and (u64+ x u0) 4294967295))
               (rot (u64-or (u64-shl sum k) (u64-shr sum rk)))
-              (nx0 (u64->i64 (u64-and (u64-xor rot i) 4294967295)))
+              (nx0 (u64->i64 (u64-and (u64-xor rot u0) 4294967295)))
               (nx (if (fixnump nx0) nx0 0)))
          (arx-dec1-go nx (fx- i 1) end k rk)))
       (t (fxshr (fxshl x 29) 29))))
@@ -566,7 +600,12 @@
         (if (and (fx= li (cref code (fx+ pc 19))) (not (fx= ld li)) (fx= lc li) (fx> i0 0)
                  (or (and (fx= la ld) (fx= lb li)) (and (fx= la li) (fx= lb ld))))
           (let* ((mf (fx/ fuel 13)) (stps (if (fx< i0 mf) i0 mf)) (end (fx- i0 stps))
-                 (x2 (arx-dec1-go (sref st (fx+ fp ld)) i0 end k (fx- 32 k))))
+                 (x0 (sref st (fx+ fp ld)))
+                 (x2 (case k
+                       (5 (arx-dec1-k5 x0 i0 end))
+                       (7 (arx-dec1-k7 x0 i0 end))
+                       (16 (arx-dec1-k16 x0 i0 end))
+                       (else (arx-dec1-go x0 i0 end k (fx- 32 k))))))
             (st-kres (sput-s (sput-s st (fx+ fp ld) x2) (fx+ fp li) end)
                      (if (fx= end 0) (fx+ pc 22) pc) (fx- fuel (fx* stps 13)) 1))
           (st-kres st pc fuel 0)))
@@ -596,6 +635,21 @@
               (st-kres st pc fuel 0)))
           (st-kres st pc fuel 0)))
       (st-kres st pc fuel 0)))
+
+  ;; 4x-unrolled zero-spill positive-s32 store leaf for w0 == 0, 4-aligned i, sh2 >= 2 (1 shared shift per 4 words, zero mask/sext!).
+  (def- mem-store-msx-pos0 ((mem !i32-vec) (i i64) (end i64) (p i64) (c1 i64) (sh2 i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let* ((q (fxshr i sh2))
+              (p1 (fx+ p c1)) (p2 (fx+ p1 c1)) (p3 (fx+ p2 c1))
+              ((m1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set mem i (fxxor p q))
+                                                                   (fx+ i 1) (fxxor p1 q))
+                                                       (fx+ i 2) (fxxor p2 q))
+                                          (fx+ i 3) (fxxor p3 q))))
+         (mem-store-msx-pos0 m1 (fx+ i 4) end (fx+ p3 c1) c1 sh2)))
+      ((fx< i end)
+       (mem-store-msx-pos0 (i32-vec-set mem i (fxxor p (fxshr i sh2))) (fx+ i 1) end (fx+ p c1) c1 sh2))
+      (t mem)))
 
   ;; 4x-unrolled strength-reduced strided aligned i32.store transform leaf for (i * c1) ^ (i >>u sh2) (zero imul!).
   (def- mem-store-msx-go ((mem !i32-vec) (w0 i64) (i i64) (end i64) (p i64) (c1 i64) (sh2 i64)) -> !i32-vec
@@ -637,8 +691,54 @@
 
   ;; Affine !i32-vec strided aligned i32.store loop runner (single !i32-vec return -> 100% zero-COW in place!).
   (def run-mem-store-loop! ((mem !i32-vec) (code i32-vec) (pc i64) (w0 i64) (i0 i64) (i1 i64)) -> !i32-vec
-    (let ((c1 (cu32 code (fx+ pc 8))))
-      (mem-store-msx-go mem w0 i0 i1 (fxand (fx* i0 c1) 4294967295) c1 (fxand (cu32 code (fx+ pc 13)) 31))))
+    (let ((c1 (cu32 code (fx+ pc 8))) (sh2 (fxand (cu32 code (fx+ pc 13)) 31)))
+      (if (and (fx= w0 0) (fx>= i0 0) (fx= (fxand i0 3) 0) (fx> i1 i0) (fx<= i1 2147483647)
+               (fx>= sh2 2) (fx<= c1 (fx/ 2147483647 i1)))
+        (mem-store-msx-pos0 mem i0 i1 (fx* i0 c1) c1 sh2)
+        (mem-store-msx-go mem w0 i0 i1 (fxand (fx* i0 c1) 4294967295) c1 sh2))))
+
+  ;; Canonical counted aligned word copy inside !i32-vec for non-overlapping or d<=s memory.copy.
+  (def- copy-words-canon ((mem !i32-vec) (di i64) (si i64) (i i64) (nw i64)) -> !i32-vec
+    (if (fx>= i nw) mem
+      (copy-words-canon (i32-vec-set mem (fx+ di i) (i32-vec-ref mem (fx+ si i))) di si (fx+ i 1) nw)))
+
+  ;; Fast word-indexed aligned memory.copy helper (delegates unaligned/overlapping-downward cases to copy-up/copy-down).
+  (def copy-words-fast! ((mem !i32-vec) (d i64) (s i64) (n i64)) -> !i32-vec
+    (cond
+      ((and (fx>= n 16) (fx= (fxand d 3) 0) (fx= (fxand s 3) 0) (or (fx<= d s) (fx>= d (fx+ s n))))
+       (let* ((nw (fxshr n 2)) (rem (fxand n 3))
+              ((m1 !i32-vec) (copy-words-canon mem (fxshr d 2) (fxshr s 2) 0 nw)))
+         (if (fx= rem 0) m1 (copy-up m1 (fx+ d (fxshl nw 2)) (fx+ s (fxshl nw 2)) rem))))
+      ((fx<= d s) (copy-up mem d s n))
+      (t (copy-down mem d s n))))
+
+  ;; 4x-unrolled pure f64 decay leaf for x = (x + i) * c1 once y reaches a verified period-P IEEE-754 fixed point.
+  (def- fp-dec1-x-go ((x f64) (c1 f64) (i i64) (end i64)) -> (values i64 i64 i64)
+    (cond
+      ((fx<= (fx+ end 4) i)
+       (let* ((x1 (f64* (f64+ x (f64 i)) c1))
+              (x2 (f64* (f64+ x1 (f64 (fx- i 1))) c1))
+              (x3 (f64* (f64+ x2 (f64 (fx- i 2))) c1))
+              (x4 (f64* (f64+ x3 (f64 (fx- i 3))) c1)))
+         (fp-dec1-x-go x4 c1 (fx- i 4) end)))
+      ((fx> i end)
+       (fp-dec1-x-go (f64* (f64+ x (f64 i)) c1) c1 (fx- i 1) end))
+      ((f64= x x)
+       (let* ((u (f64->bits x)) (rl0 (u64-and u 4294967295)) (rh0 (u64-shr u 32)))
+         (values (if (fixnump rl0) rl0 0) (if (fixnump rh0) rh0 0) 1)))
+      (t (values 0 0 0))))
+
+  ;; Chunked 4096-step wrapper over fp-dec1-x-go (every chunk boundary is congruent mod P <= 1024 for exact NaN replay!).
+  (def- fp-dec1-x-chunked ((x f64) (c1 f64) (i i64) (end i64)) -> (values i64 i64 i64 i64)
+    (if (fx<= i end)
+      (let* ((u (f64->bits x)) (rl0 (u64-and u 4294967295)) (rh0 (u64-shr u 32)))
+        (values (if (fixnump rl0) rl0 0) (if (fixnump rh0) rh0 0) end 1))
+      (let ((tgt (if (fx> (fx- i end) 4096) (fx- i 4096) end)))
+        (bind ((rl i64) (rh i64) (ok i64)) (fp-dec1-x-go x c1 i tgt)
+          (if (fx= ok 1)
+            (fp-dec1-x-chunked (bits->f64 (u64-or rl (u64-shl rh 32))) c1 tgt end)
+            (let* ((u (f64->bits x)) (rl0 (u64-and u 4294967295)) (rh0 (u64-shr u 32)))
+              (values (if (fixnump rl0) rl0 0) (if (fixnump rh0) rh0 0) i 0)))))))
 
   ;; Zero-alloc unit-decrement (step==1, i0>0) dual f64/f32 decay leaf returning (rl rh yb ok) in fixnums (ZERO f64 boxing,
   ;; zero mid-loop NaN branches: NaN is IEEE-754 sticky so checking finiteness once at exit is 100% exact; NaN replays via step loop).
@@ -652,8 +752,9 @@
              (y2 (f32-round (f64* (f32-round (f64+ y (f64 (fxand i mk)))) c2))))
         (fp-dec1-go x2 c1 y2 c2 (fx- i 1) end mk))))
 
-  ;; Chunked speculative wrapper over fp-dec1-go (16-step initial probe, then 4096-step batches) so a first-iteration or
-  ;; mid-loop NaN wastes at most 16 / 4096 host steps before checkpointed replay via fp-dec-addmul-go (zero f64 boxing).
+  ;; Chunked speculative wrapper over fp-dec1-go (16-step initial probe, period-P IEEE-754 f32 fixed-point check, then 4096-step batches).
+  ;; When y reaches an exact bit-identical period-P fixed point (P = mk+1 <= 1024 power of 2, zero NaNs), skips redundant y
+  ;; periods while still executing every f64 iteration of x and the final (< P) remainder steps of both x and y.
   (def- fp-dec1-chunked ((x f64) (c1 f64) (y f64) (c2 f64) (i i64) (end i64) (mk i64) (csz i64))
     -> (values i64 i64 i64 i64 i64)
     (if (fx<= i end)
@@ -661,10 +762,38 @@
         (values (if (fixnump rl0) rl0 0) (if (fixnump rh0) rh0 0) (f64->f32-bits y) end 1))
       (let ((tgt (if (fx> (fx- i end) csz) (fx- i csz) end)))
         (bind ((rl i64) (rh i64) (yb i64) (ok i64)) (fp-dec1-go x c1 y c2 i tgt mk)
-          (if (fx= ok 1)
-            (fp-dec1-chunked (bits->f64 (u64-or rl (u64-shl rh 32))) c1 (f32-bits->f64 yb) c2 tgt end mk 4096)
+          (if (not (fx= ok 1))
             (let* ((u (f64->bits x)) (rl0 (u64-and u 4294967295)) (rh0 (u64-shr u 32)))
-              (values (if (fixnump rl0) rl0 0) (if (fixnump rh0) rh0 0) (f64->f32-bits y) i 0)))))))
+              (values (if (fixnump rl0) rl0 0) (if (fixnump rh0) rh0 0) (f64->f32-bits y) i 0))
+            (let ((x1 (bits->f64 (u64-or rl (u64-shl rh 32)))) (y1 (f32-bits->f64 yb)) (per (fx+ mk 1)))
+              (if (and (fx= csz 16) (fx<= mk 1023) (fx= (fxand mk per) 0) (fx>= (fx- tgt end) (fxshl per 1)))
+                (fp-dec1-try-period x1 c1 y1 c2 tgt end mk per)
+                (fp-dec1-chunked x1 c1 y1 c2 tgt end mk 4096))))))))
+
+  ;; Verifies whether y reaches an exact 32-bit IEEE-754 period-P fixed point over two consecutive periods P = mk + 1.
+  (def- fp-dec1-try-period ((x1 f64) (c1 f64) (y1 f64) (c2 f64) (i1 i64) (end i64) (mk i64) (per i64))
+    -> (values i64 i64 i64 i64 i64)
+    (let ((i2 (fx- i1 per)) (i3 (fx- i1 (fxshl per 1))))
+      (bind ((rl2 i64) (rh2 i64) (yb2 i64) (ok2 i64)) (fp-dec1-go x1 c1 y1 c2 i1 i2 mk)
+        (if (not (fx= ok2 1))
+          (let* ((u (f64->bits x1)) (rl0 (u64-and u 4294967295)) (rh0 (u64-shr u 32)))
+            (values (if (fixnump rl0) rl0 0) (if (fixnump rh0) rh0 0) (f64->f32-bits y1) i1 0))
+          (let ((x2 (bits->f64 (u64-or rl2 (u64-shl rh2 32)))) (y2 (f32-bits->f64 yb2)))
+            (bind ((rl3 i64) (rh3 i64) (yb3 i64) (ok3 i64)) (fp-dec1-go x2 c1 y2 c2 i2 i3 mk)
+              (if (not (fx= ok3 1))
+                (values rl2 rh2 yb2 i2 0)
+                (let ((x3 (bits->f64 (u64-or rl3 (u64-shl rh3 32)))) (y3 (f32-bits->f64 yb3)))
+                  (if (not (fx= yb3 yb2))
+                    (fp-dec1-chunked x3 c1 y3 c2 i3 end mk 4096)
+                    (let* ((tail (fxand (fx- i3 end) mk)) (xend (fx+ end tail)))
+                      (bind ((rlx i64) (rhx i64) (ic i64) (okx i64)) (fp-dec1-x-chunked x3 c1 i3 xend)
+                        (cond
+                          ((not (fx= okx 1)) (values rlx rhx yb3 ic 0))
+                          ((fx= tail 0) (values rlx rhx yb3 end 1))
+                          (t
+                           (bind ((rlf i64) (rhf i64) (ybf i64) (okf i64))
+                                 (fp-dec1-go (bits->f64 (u64-or rlx (u64-shl rhx 32))) c1 y3 c2 xend end mk)
+                             (if (fx= okf 1) (values rlf rhf ybf end 1) (values rlx rhx yb3 xend 0))))))))))))))))
   ;; Zero-alloc general-step dual f64/f32 decay leaf returning (rl rh yb i2 f2_dn) in fixnums (ZERO f64 heap boxing!).
   (def- fp-dec-addmul-go ((x f64) (c1 f64) (y f64) (c2 f64) (i i64) (mk i64) (step i64) (f i64))
     -> (values i64 i64 i64 i64 i64)
@@ -728,11 +857,11 @@
           (st-kres st pc fuel 0)))
       (st-kres st pc fuel 0)))
 
-  ;; 4x-unrolled unit-decrement (c==1, 0 < n0 <= 2^24) tail2 accumulator leaf (zero inner s32 wrap or fuel check).
+  ;; 8x-unrolled unit-decrement (c==1, 0 < n0 <= 2^24) tail2 accumulator leaf (zero inner s32 wrap or fuel check).
   (def- tail2-dec1-go ((n i64) (end i64) (acc i64)) -> i64
     (cond
-      ((fx<= (fx+ end 4) n)
-       (tail2-dec1-go (fx- n 4) end (fx+ acc (fx- (fxshl n 2) 6))))
+      ((fx<= (fx+ end 8) n)
+       (tail2-dec1-go (fx- n 8) end (fx+ acc (fx- (fxshl n 3) 28))))
       ((fx> n end) (tail2-dec1-go (fx- n 1) end (fx+ acc n)))
       (t (fxshr (fxshl acc 29) 29))))
 
@@ -766,32 +895,37 @@
           (st-kres st pc fuel 0)))
       (st-kres st pc fuel 0)))
 
-  ;; Pure register-only 20-slot bit-packed mini-stack binary-recursion leaf (zero memory, zero BCE, leaf-free invariant, exact 15/22/29 fuel!).
-  ;; Always descends shallower child (min(a,b)) and pushes max(a,b) >= cbase; returns (values acc_s32 rem_fuel_or_neg1).
-  (def- binrec-reg-go ((cur i64) (acc i64) (stk0 i64) (stk1 i64) (cnt i64) (cbase i64) (c1 i64) (c2 i64) (f i64))
+  ;; Single-register 5-bit zero-sentinel binary-recursion leaf (1 <= cbase <= arg < 32, c1 <= c2, depth <= 11).
+  ;; Inlines depth-1 (44 fuel) and depth-2 (66 fuel) subtrees on b = cur - c2 without stack push/pop; zero cnt/stk1/min-max!
+  (def- binrec-reg5-go ((cur i64) (acc i64) (stk i64) (cbase i64) (c1 i64) (c2 i64) (f i64))
     -> (values i64 i64)
     (let ((a (fx- cur c1)) (b (fx- cur c2)))
       (cond
-        ((and (fx< a cbase) (fx< b cbase))
+        ((fx< a cbase)
          (if (fx>= f 29)
            (let ((acc2 (fx+ acc (fx+ a b))) (f2 (fx- f 29)))
-             (cond
-               ((fx> cnt 10) (binrec-reg-go (fxand stk1 63) acc2 stk0 (fxshr stk1 6) (fx- cnt 1) cbase c1 c2 f2))
-               ((fx> cnt 0) (binrec-reg-go (fxand stk0 63) acc2 (fxshr stk0 6) stk1 (fx- cnt 1) cbase c1 c2 f2))
-               (t (values (fxshr (fxshl acc2 29) 29) f2))))
+             (if (fx= stk 0)
+               (values (fxshr (fxshl acc2 29) 29) f2)
+               (binrec-reg5-go (fxand stk 31) acc2 (fxshr stk 5) cbase c1 c2 f2)))
            (values 0 -1)))
         ((fx< b cbase)
-         (if (fx>= f 22) (binrec-reg-go a (fx+ acc b) stk0 stk1 cnt cbase c1 c2 (fx- f 22)) (values 0 -1)))
-        ((fx< a cbase)
-         (if (fx>= f 22) (binrec-reg-go b (fx+ acc a) stk0 stk1 cnt cbase c1 c2 (fx- f 22)) (values 0 -1)))
-        ((fx>= f 15)
-         (let ((lo (if (fx< a b) a b)) (hi (if (fx< a b) b a)))
-           (if (fx< cnt 10)
-             (binrec-reg-go lo acc (fxor (fxshl stk0 6) hi) stk1 (fx+ cnt 1) cbase c1 c2 (fx- f 15))
-             (binrec-reg-go lo acc stk0 (fxor (fxshl stk1 6) hi) (fx+ cnt 1) cbase c1 c2 (fx- f 15)))))
-        (t (values 0 -1)))))
+         (if (fx>= f 22) (binrec-reg5-go a (fx+ acc b) stk cbase c1 c2 (fx- f 22)) (values 0 -1)))
+        (t
+         (let ((b1 (fx- b c1)) (b2 (fx- b c2)))
+           (cond
+             ((fx< b1 cbase)
+              (if (fx>= f 44)
+                (binrec-reg5-go a (fx+ acc (fx+ b1 b2)) stk cbase c1 c2 (fx- f 44))
+                (values 0 -1)))
+             ((and (fx< b2 cbase) (fx< (fx- b1 c1) cbase))
+              (if (fx>= f 66)
+                (binrec-reg5-go a (fx+ acc (fx+ b2 (fx+ (fx- b1 c1) (fx- b1 c2)))) stk cbase c1 c2 (fx- f 66))
+                (values 0 -1)))
+             ((fx>= f 15)
+              (binrec-reg5-go b acc (fxor (fxshl stk 5) a) cbase c1 c2 (fx- f 15)))
+             (t (values 0 -1))))))))
 
-  ;; 1-arg additive self-binary-recursion explicit-stack fallback leaf for deep trees (depth > 19, exact 7/15/22 fuel!).
+  ;; 1-arg additive self-binary-recursion explicit-stack fallback leaf for deep trees (depth > 11, exact 7/15/22 fuel!).
   (def- binrec-self-go ((st !i32-vec) (cur i64) (acc i64) (top i64) (sp i64) (cbase i64) (c1 i64) (c2 i64) (f i64)) -> !i32-vec
     (cond
       ((fx< cur cbase)
@@ -837,34 +971,54 @@
                    (fx< tb (i32-vec-len tab0)) (fx= (cref tab0 tb) (cref code (fx+ etgt 15)))
                    (fx= (cref tab0 (fx+ tb 1)) pc) (fx= (cref tab0 (fx+ tb 2)) 1)
                    (fx<= (fx+ fp (fx* (fx+ arg 1) step-s)) maxslots))
-            (cond
-              ((fx<= (fx- arg cbase) (fx* 19 (if (fx> c1 c2) c1 c2)))
-               (bind ((res i64) (fl2 i64)) (binrec-reg-go arg 0 0 0 0 cbase c1 c2 fuel)
-                 (if (fx< fl2 0) (st-kres st 0 0 2) (st-kres st res fl2 1))))
-              ((fx<= (fx+ sp (fx+ arg 1)) (fx- (i32-vec-len st) 8))
-               (binrec-self-go st arg 0 sp sp cbase c1 c2 fuel))
-              (t (st-kres st pc fuel 0)))
+            (let* ((lo-c (if (fx< c1 c2) c1 c2))
+                   (hi-c (if (fx< c1 c2) c2 c1))
+                   (m-off (if (fx< hi-c (fxshl lo-c 1)) hi-c (fxshl lo-c 1))))
+              (cond
+                ((and (fx>= cbase 1) (fx< arg 32) (fx<= (fx- arg (fx+ cbase m-off)) (fx* 11 hi-c)))
+                 (bind ((res i64) (fl2 i64)) (binrec-reg5-go arg 0 0 cbase lo-c hi-c fuel)
+                   (if (fx< fl2 0) (st-kres st 0 0 2) (st-kres st res fl2 1))))
+                ((fx<= (fx+ sp (fx+ arg 1)) (fx- (i32-vec-len st) 8))
+                 (binrec-self-go st arg 0 sp sp cbase lo-c hi-c fuel))
+                (t (st-kres st pc fuel 0))))
             (st-kres st pc fuel 0)))
         (st-kres st pc fuel 0))))
 
-  ;; Direct zero-allocation evaluator for 1-arg i32->i32 single-ALU leaf functions (op 226/241/245/252 + op 10 return 1 1).
-  ;; Returns u32 result in [0, 2^32-1] on hit (exact 4 fuel), or -1 to fall back to invoke-hot-entry.
-  (def try-leaf1-i32 ((code i32-vec) (en i64) (a0 i64) (fuel i64)) -> i64
-    (if (and (fx>= fuel 4) (fx< (fx+ en 7) (i32-vec-len code))
-             (fx= (cref code (fx+ en 5)) 10) (fx= (cref code (fx+ en 6)) 1) (fx= (cref code (fx+ en 7)) 1))
-      (let ((op (cref code en)) (la (cref code (fx+ en 1))) (a (fxand a0 4294967295)))
-        (if (not (fx= la 0))
-          -1
-          (case op
-            (226
-             (let ((rk (cref code (fx+ en 2))) (r0 (cref code (fx+ en 3))))
-               (if (and (fx= rk 32) (not (fx= r0 0))) -1
-                 (i32-alu! (cref code (fx+ en 4)) a (if (fx= rk 32) a (fxand r0 4294967295))))))
-            (241 (if (fx= (cref code (fx+ en 3)) 0) (fxand (fx+ a a) 4294967295) -1))
-            (245 (fxand (fx- a (cu32 code (fx+ en 3))) 4294967295))
-            (252 (fxand a (cu32 code (fx+ en 3))))
-            (else -1))))
+  ;; Precomputes a packed 41-bit descriptor (imm_u32 | (alu << 32) | (self_rhs << 40)) for 1-arg i32->i32 single-ALU leaf
+  ;; functions (op 226/241/245/252 + op 10 return 1 1), or -1 if not a 1-arg leaf (cached once at instantiation!).
+  (def detect-leaf1-i32 ((code i32-vec) (en i64)) -> i64
+    (if (and (fx>= en 0) (fx< (fx+ en 7) (i32-vec-len code))
+             (fx= (cref code (fx+ en 5)) 10) (fx= (cref code (fx+ en 6)) 1) (fx= (cref code (fx+ en 7)) 1)
+             (fx= (cref code (fx+ en 1)) 0))
+      (let ((op (cref code en)))
+        (case op
+          (226
+           (let ((rk (cref code (fx+ en 2))) (r0 (cref code (fx+ en 3))) (alu (cref code (fx+ en 4))))
+             (if (and (fx= rk 32) (not (fx= r0 0))) -1
+               (fxor (fxand r0 4294967295) (fxor (fxshl alu 32) (if (fx= rk 32) 1099511627776 0))))))
+          (241 (if (fx= (cref code (fx+ en 3)) 0) (fxor (fxshl 106 32) 1099511627776) -1))
+          (245 (fxor (cu32 code (fx+ en 3)) (fxshl 107 32)))
+          (252 (fxor (cu32 code (fx+ en 3)) (fxshl 113 32)))
+          (else -1)))
       -1))
+
+  ;; Evaluates a precomputed detect-leaf1-i32 descriptor on i32 arg a0, returning signed s32 (compact Wasm32 + zero code reads!).
+  (def eval-leaf1-i32 ((leaf i64) (a0 i64)) -> i64
+    (let* ((a (fxand a0 4294967295))
+           (b (if (fx>= leaf 1099511627776) a (fxand leaf 4294967295)))
+           (alu (fxand (fxshr leaf 32) 255))
+           (r (case alu
+                (108 (fxand (fx* a b) 4294967295))
+                (106 (fxand (fx+ a b) 4294967295))
+                (107 (fxand (fx- a b) 4294967295))
+                (else (i32-binop alu a b)))))
+      (fxshr (fxshl r 29) 29)))
+
+  ;; Direct zero-allocation evaluator for 1-arg i32->i32 single-ALU leaf functions (exact 4 fuel), or -1 on fallback.
+  (def try-leaf1-i32 ((code i32-vec) (en i64) (a0 i64) (fuel i64)) -> i64
+    (if (fx< fuel 4) -1
+      (let ((leaf (detect-leaf1-i32 code en)))
+        (if (fx< leaf 0) -1 (fxand (eval-leaf1-i32 leaf a0) 4294967295)))))
 
   ;; Pure narrow integer load decoder (opcodes 44..53): returns (nwords lo hi) from already-read lanes.
   (def eval-narrow-load ((l0 i64) (l1 i64) (sh i64) (w i64) (op i64)) -> (values i64 i64 i64)
