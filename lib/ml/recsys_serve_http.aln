@@ -3,7 +3,9 @@
 ;;; Extracted from examples/ml/serve_recsys.aln. Provides the micro-batching worker-pool
 ;;; coordinator (backpressure, two-phase atomic reload, health probes, telemetry) and all
 ;;; HTTP/1.1 endpoint handlers (/v1/predict, /v1/recommend, /v1/reload, /healthz, /readyz,
-;;; /v1/workers, /v1/metrics, /v1/shutdown, /v1/bench-rpc).
+;;; /v1/workers, /metrics, /v1/shutdown, /v1/bench-rpc).
+;;; Instead of calling (make-router ...) and invoking its !dyn closure, pass the request
+;;; first to (route-request req ...) and bind the remaining arguments at the listener.
 
 (module ml.recsys_serve_http
   (import ml.recsys_http1_plain :as http)
@@ -17,7 +19,7 @@
   (import ml.recsys_serve_cli :as rsc)
   (export
     CoordState make-coordstate coord-loop health-timer-loop
-    make-router handle-predict handle-reload handle-healthz
+    route-request handle-predict handle-reload handle-healthz
     handle-readyz handle-workers handle-bench-rpc handle-metrics
     handle-shutdown handle-recommend await-http-reply any-ge-loop)
 
@@ -1494,50 +1496,41 @@
            "allow" allow)
       (rs/format-error-response "method not allowed")))
 
-  ;; Builds the HTTP router dispatching all RecSys serving endpoints with RFC-compliant 405/404 and admin auth.
-  (def make-router ((sched pid) (main-pid pid) (reload-timeout-ms i64) (predict-tmo-ms i64)
-                     (rv-pid (? pid)) (rcfg (? rs/RecommendCfg)) (dim i64)
-                     (admin-enabled bool) (admin-token str) (bundle-root str)) (!io !fs-ro !actors !try !dyn)
-    (lambda ((req map)) -> map
-      (let ((method (get req ':method))
-            (path (get req ':path)))
-        (cond
-          ((equal path "/v1/predict")
-           (if (equal method "POST")
-             (handle-predict req sched predict-tmo-ms)
-             (method-not-allowed "POST")))
-          ((equal path "/v1/recommend")
-           (if (equal method "POST")
-             (handle-recommend req sched rv-pid rcfg dim predict-tmo-ms)
-             (method-not-allowed "POST")))
-          ((equal path "/v1/reload")
-           (if (equal method "POST")
-             (let ((deny (check-admin-auth req admin-enabled admin-token)))
-               (if (not (null deny)) deny (handle-reload req sched reload-timeout-ms bundle-root)))
-             (method-not-allowed "POST")))
-          ((equal path "/healthz")
-           (if (or (equal method "GET") (equal method "HEAD"))
-             (handle-healthz)
-             (method-not-allowed "GET, HEAD")))
-          ((equal path "/readyz")
-           (if (or (equal method "GET") (equal method "HEAD"))
-             (handle-readyz sched)
-             (method-not-allowed "GET, HEAD")))
-          ((equal path "/v1/workers")
-           (if (or (equal method "GET") (equal method "HEAD"))
-             (handle-workers sched) (method-not-allowed "GET, HEAD")))
-          ((equal path "/v1/bench-rpc")
-           (if (equal method "GET") (handle-bench-rpc req sched) (method-not-allowed "GET")))
-          ((equal path "/metrics")
-           (if (or (equal method "GET") (equal method "HEAD"))
-             (handle-metrics req sched)
-             (method-not-allowed "GET, HEAD")))
-          ((equal path "/v1/shutdown")
-           (if (equal method "POST")
-             (let ((deny (check-admin-auth req admin-enabled admin-token)))
-               (if (not (null deny)) deny (handle-shutdown main-pid)))
-             (method-not-allowed "POST")))
-          (t (http/http1-json 404 (rs/format-error-response "not found")))))))
+  ;; Routes one HTTP request to its RecSys endpoint with RFC-compliant 405/404 and admin auth.
+  (def route-request ((req map) (sched pid) (main-pid pid) (reload-timeout-ms i64)
+                       (predict-tmo-ms i64) (rv-pid (? pid)) (rcfg (? rs/RecommendCfg))
+                       (dim i64) (admin-enabled bool) (admin-token str) (bundle-root str))
+    -> map (!io !fs-ro !actors !try)
+    (let* ((method (get req ':method)) (path (get req ':path))
+           (post (equal method "POST"))
+           (read-p (or (equal method "GET") (equal method "HEAD"))))
+      (cond
+        ((equal path "/v1/predict")
+         (if post (handle-predict req sched predict-tmo-ms) (method-not-allowed "POST")))
+        ((equal path "/v1/recommend")
+         (if post
+           (handle-recommend req sched rv-pid rcfg dim predict-tmo-ms)
+           (method-not-allowed "POST")))
+        ((equal path "/healthz")
+         (if read-p (handle-healthz) (method-not-allowed "GET, HEAD")))
+        ((equal path "/readyz")
+         (if read-p (handle-readyz sched) (method-not-allowed "GET, HEAD")))
+        ((equal path "/v1/workers")
+         (if read-p (handle-workers sched) (method-not-allowed "GET, HEAD")))
+        ((equal path "/v1/bench-rpc")
+         (if (equal method "GET") (handle-bench-rpc req sched) (method-not-allowed "GET")))
+        ((equal path "/metrics")
+         (if read-p (handle-metrics req sched) (method-not-allowed "GET, HEAD")))
+        ((or (equal path "/v1/reload") (equal path "/v1/shutdown"))
+         (if (not post)
+           (method-not-allowed "POST")
+           (let ((deny (check-admin-auth req admin-enabled admin-token)))
+             (cond
+               (deny deny)
+               ((equal path "/v1/reload")
+                (handle-reload req sched reload-timeout-ms bundle-root))
+               (t (handle-shutdown main-pid))))))
+        (t (http/http1-json 404 (rs/format-error-response "not found"))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Live two-stage /v1/recommend: retrieval actor (feature preparation + ANN) and ranking
