@@ -2,11 +2,22 @@
 
 Daily engineering summaries of `main` since Alien's initial public snapshot (`9e1daddf40`, `2026-12-02`, `America/Los_Angeles`). Each daily page (~1 page) covers important new features, performance wins, bug fixes and hardening, and formal verification and testing milestones. Every community GitHub PR and issue contributor is credited with their public `@handle` and clickable PR/issue link (with no cap on how many contributors are thanked; inline or cleanly grouped on high-volume days).
 
-**Coverage:** `2026-12-02` through `2026-12-22` (`21` complete days, `6,558` first-parent commits on `main`).
+**Coverage:** `2026-12-02` through `2026-12-23` (`22` complete days, `6,994` first-parent commits on `main`).
 
 ## Daily Entries (Newest First)
 
-- **[2026-12-22](changelog/2026-12-22.md)** (389 commits):
+- **[2026-12-23](changelog/2026-12-23.md)** (435 commits):
+  - Released [v0.1.0](https://github.com/alienlang/alien/releases/tag/v0.1.0) and [v0.1.1](https://github.com/alienlang/alien/releases/tag/v0.1.1) with [prebuilt toolchains](install.md) for Linux and Apple Silicon.
+  - Added a [toolchain MCP server](../tools/scripts/alien-mcp.aln) from [@tuannx](https://github.com/tuannx) ([PR #13](https://github.com/alienlang/alien/pull/13)) and 71 expandable Alien-H examples.
+  - Moved specialized science and engineering packages to [alienlang/alien-sci](https://github.com/alienlang/alien-sci). The smaller core benchmark set finished the day with:
+    - **2.018x** geometric mean speedup over the fastest native rival per workload, weighting suites equally.
+    - **34 of 34** suite averages in Alien's favor.
+    - **158 of 161** workload wins, including an eight-core TSDB query against single-core rivals. On that query, Alien still trailed C on one core and in process wall time.
+    - TAR, eight-core sparse matrix-vector multiplication and one Zstd workload remained Active WIP.
+  - Fixed CSV round trips and signed decimal parsing with contributions from [@diopisemou](https://github.com/diopisemou) ([#10](https://github.com/alienlang/alien/pull/10), [#12](https://github.com/alienlang/alien/pull/12), [#19](https://github.com/alienlang/alien/pull/19)).
+  - Added freestanding Wasm32 verification and shared Lean test runners. See the [full contributor credits](changelog/2026-12-23.md#community-and-project-credits).
+
+- **[2026-12-22](changelog/2026-12-22.md)** (390 commits):
   - Launched **Alien-H (`.al`)** bidirectional Pure-Alien surface syntax, live Wasm32 Playground toggle, and first-listed 10th rendered syntax across `alien-render`, [Tutorial](tutorial.md), and [Language Guide](language-guide.md).
   - Closed [Issue #7](https://github.com/alienlang/alien/issues/7) with Wave 2 ACR overload and supervision guarantees (thanks to [@nshkrdotcom](https://github.com/nshkrdotcom)).
   - Swept C `libzstd`:
