@@ -182,24 +182,29 @@
 
   ;; Link against the full engine and reuse the unmutated POSIX object across all cases.
   (def- run-policy-probe ((root str) (wd str) (cc str) (tag str) (probe str)
-                          (sm (list (vec str))) (cm (list (vec str)))) -> i64 (!io !fs !fs-ro !exec)
+                          (sm (list (vec str))) (cm (list (vec str))) (store-ms (list (vec str))))
+        -> i64 (!io !fs !fs-ro !exec)
     (let* ((dir (sh/path-join root "ext/db_mobile/core")) (inc (cat "-I" dir))
            (exe (sh/path-join wd tag)) (c (cat exe ".c")) (obj (cat c ".o"))
            (posix (cat exe "_posix.o")) (src (cat exe ".aln")) (leaf (cat src ".o"))
            (cb (list cc "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror" inc "-c" c "-o" obj))
            (sb (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" (host-alien-target)
                      "-O2" "--file" src "--out-obj" leaf))
-           (objs (list obj posix (sh/path-join wd "profile_full_native.o") (sh/path-join wd "adm_store_leaf_s.o")
+           (core-o (sh/path-join wd "adm_core_leaf_s.o")) (store-o (sh/path-join wd "adm_store_leaf_s.o"))
+           (objs (list obj posix (sh/path-join wd "profile_full_native.o")
                        (sh/path-join wd "adm_store_posix_leaf_s.o") (sh/path-join wd "adm_core_s.o")
                        (sh/path-join wd "host_codec_native.o") "-pthread" "-lm" "-o" exe))
            (cr (sh/exec-cmd (list cc "-std=c11" inc "-c" (sh/path-join dir "adm_store_posix.c") "-o" posix) ""))
-           (n (str (fx+ (len cm) (len sm))))
-           (normal (cons cc (cons (sh/path-join wd "adm_core_leaf_s.o") objs))))
+           (n (str (+ (len cm) (len sm) (len store-ms))))
+           (normal (cons cc (cons core-o (cons store-o objs)))))
       (cond
         ((not (fx= (at cr 0) 0)) (progn (print-err (cat "[FAIL] " tag " POSIX build: " (at cr 2))) 1))
         ((not (policy-cases probe c cb normal exe tag (list (vec "" "" "0")))) 1)
         ((not (policy-cases (read-file (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")) src sb
-                            (cons cc (cons leaf objs)) exe tag sm)) 1)
+                            (cons cc (cons leaf (cons store-o objs))) exe tag sm)) 1)
+        ((and (not (null store-ms))
+              (not (policy-cases (read-file (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")) src sb
+                                 (cons cc (cons core-o (cons leaf objs))) exe tag store-ms))) 1)
         ((not (policy-cases probe c cb normal exe tag cm)) 1)
         (t (progn (print (cat "[PASS] " tag " " n "/" n " leaf and adapter mutants killed")) 0)))))
 
@@ -384,11 +389,215 @@
           (vec "if (r <= 0) return false;" "if (r <= 0) return true;" "51")
           (vec "n * 224, a->sid," "n * 224, a->sid + 1," "52")))
 
-  ;; Run both policy fixtures from the C core integration runner.
+  ;; Encode the engine reply once for direct leaf checks and the real open adapter.
+  (def- select-wire () -> str
+    (cat "static uint8_t *tail, *last_segment;\n"
+         "static uint8_t *tag32(uint8_t *p, unsigned tag, uint32_t v) {\n"
+         "  *p = tag; adm_put_le32(p+1,v); return p+5;\n}\n"
+         "static uint8_t *tag64(uint8_t *p, int64_t v) {\n"
+         "  *p = 3; adm_put_le64(p+1,(uint64_t)v); return p+9;\n}\n"
+         "static size_t fixture(uint8_t *b, unsigned n, int64_t gen, int64_t schema, int64_t first) {\n"
+         "  uint8_t *p = tag32(tag32(b,7,6),7,8);\n"
+         "  const int64_t fields[] = {1,gen,0,0,256,schema,7,6};\n"
+         "  for (unsigned k=0; k<8; ++k) p = tag64(p,fields[k]);\n"
+         "  *p++ = 0;\n"
+         "  p = tag64(p,3);\n"
+         "  *p++ = 0;\n"
+         "  p = tag32(p,7,n);\n"
+         "  for (unsigned k=0; k<n; ++k) {\n"
+         "    last_segment = p;\n"
+         "    p = tag64(tag32(p,7,7),2);\n"
+         "    p = tag32(p,5,7);\n"
+         "    snprintf((char *)p,8,\"seg-%03u\",k % 1000);\n"
+         "    p = tag64(p+7,4096+k);\n"
+         "    memset(p,0,4);\n"
+         "    p += 4;\n"
+         "  }\n"
+         "  tail = p;\n"
+         "  p = tag64(tag32(tag32(p,7,1),7,5),3);\n"
+         "  *p++ = 0;\n"
+         "  *p++ = 0;\n"
+         "  p = tag64(p,first);\n"
+         "  *p++ = 0;\n"
+         "  return (size_t)(p-b);\n}\n"))
+
+  ;; Cover the byte count, power-of-two transition, capped write span, and validation after the cap.
+  (def- select-index-checks () -> str
+    (cat "static int check_index(void) {\n"
+         "  uint8_t b[20000], rows[449*80]; uint32_t ht[1024];\n"
+         "  int64_t p[14], m[6] = {[5]=71}, io[2];\n"
+         "  size_t n = fixture(b,0,0,0,-2);\n"
+         "  if (adm_s_open_select_plan(b,n,99,p) || p[11] || p[12]) return 55;\n"
+         "  if (p[1] != 99 || p[5] != 1) return 56;\n"
+         "  if (!adm_s_open_select_index(b,n,NULL,0,NULL,p+9,m) || m[0] || m[1]!=1 || m[2]!=-1) return 57;\n"
+         "  if (adm_s_open_select_plan(b,97,99,p) != -1) return 58;\n"
+         "  n = fixture(b,9,4,2,77); p[13]=81;\n"
+         "  if (adm_s_open_select_plan(b,n,99,p) != 848 || p[0]!=1 || p[1]!=4 || p[4]!=256 ||\n"
+         "      p[5]!=2 || p[6]!=7 || p[7]!=6 || p[8]!=3 || p[9]!=98 || p[10]!=9 ||\n"
+         "      p[11]!=720 || p[12]!=32 || p[13]!=81) return 59;\n"
+         "  n = fixture(b,449,4,2,77);\n"
+         "  if (adm_s_open_select_plan(b,n,99,p)!=39936 || p[10]!=449 || p[11]!=35840 || p[12]!=1024) return 60;\n"
+         "  memset(rows,0xcc,sizeof(rows)); memset(ht,0xaa,sizeof(ht));\n"
+         "  if (!adm_s_open_select_index(b,n,rows,35840,ht,p+9,m) || m[0]!=448 || m[1]!=1 || m[2]!=77 ||\n"
+         "      m[3]!=35840 || m[4]!=1024 || m[5]!=71 || rows[35840]!=0xcc) return 61;\n"
+         "  for (unsigned k=0; k<448; ++k) {\n"
+         "    char key[8]; snprintf(key,sizeof(key),\"seg-%03u\",k);\n"
+         "    io[0]=448; io[1]=1024;\n"
+         "    if (!adm_s_seal_lookup_seg_meta(rows,35840,ht,(const uint8_t *)key,7,io) ||\n"
+         "        io[0]!=2 || io[1]!=4096+(int64_t)k) return 62;\n"
+         "  }\n"
+         "  if (adm_s_open_select_index(b,n,rows,35839,ht,p+9,m)) return 63;\n"
+         "  m[0]=71;\n"
+         "  if (adm_s_open_select_index(b,n,rows,35840,NULL,p+9,m) || m[0]!=71) return 64;\n"
+         "  p[12]=1023;\n"
+         "  if (adm_s_open_select_index(b,n,rows,35840,ht,p+9,m)) return 65;\n"
+         "  p[12]=1024; *last_segment=0;\n"
+         "  if (adm_s_open_select_index(b,n,rows,35840,ht,p+9,m)) return 66;\n"
+         "  *last_segment=7; *tail=0;\n"
+         "  if (!adm_s_open_select_index(b,n,rows,35840,ht,p+9,m) || m[1] || m[2]!=-1) return 67;\n"
+         "  return 0;\n}\n"))
+
+  ;; Vary sibling counts at each depth so both packed lanes and every shifted word matter.
+  (def- select-skip-checks () -> str
+    (cat "static size_t nested(uint8_t *b, unsigned depth, int empty) {\n"
+         "  uint8_t *p=b;\n"
+         "  for (unsigned k=0; k<depth; ++k) p=tag32(p,7,k%2+2);\n"
+         "  if (empty) p=tag32(p,7,0); else *p++=0;\n"
+         "  for (unsigned k=depth; k>0; --k) {\n"
+         "    p=tag64(p,42);\n"
+         "    if ((k-1)%2) { p=tag32(p,6,1); *p++=0; }\n"
+         "  }\n"
+         "  return (size_t)(p-b);\n}\n"
+         "static int check_skip(void) {\n"
+         "  uint8_t b[384]={4};\n"
+         "  if (adm_s_mv_skip_one(b,9,0)!=9 || adm_s_mv_skip_one(b,8,0)!=-1) return 72;\n"
+         "  size_t n = nested(b,16,1);\n"
+         "  if (adm_s_mv_skip_one(b,n,0)!=(int64_t)n) return 68;\n"
+         "  if (adm_s_mv_skip_one(b,n-1,0)!=-1) return 69;\n"
+         "  for (unsigned k=0; k<17; ++k) tag32(b+5*k,7,1);\n"
+         "  b[85]=0; n=86;\n"
+         "  if (adm_s_mv_skip_one(b,n,0)!=-1) return 70;\n"
+         "  b[0]=8;\n"
+         "  if (adm_s_mv_skip_one(b,n,0)!=-1) return 71;\n"
+         "  b[0]=4;\n"
+         "  if (adm_s_mv_skip_one(b,16777217,0)!=-1 || adm_s_mv_skip_one(b,n,-1)!=-1) return 73;\n"
+         "  *tag32(b,5,1)='x';\n"
+         "  if (adm_s_mv_skip_one(b,6,0)!=6 || adm_s_mv_skip_one(b,5,0)!=-1) return 84;\n"
+         "  return 0;\n}\n"))
+
+  ;; Run OP-OPEN-SELECT with the actual RPC, C allocation, parser, and admission code.
+  (def- select-adapter-checks () -> str
+    (cat "static size_t fail_size;\n"
+         "static void *select_malloc(size_t n) { return n == fail_size ? NULL : malloc(n); }\n"
+         "static unsigned segment_count;\n"
+         "static bool bad_header, bad_segment;\n"
+         "static int64_t select_reply(int64_t h, void *req, int64_t nr, void *dst, int64_t cap) {\n"
+         "  if (h != 1 || !req || nr < 21 || cap < 128) return -4;\n"
+         "  uint8_t *p=dst; size_t n=fixture(p+16,segment_count,0,0,77);\n"
+         "  if (bad_header) p[16]=0;\n"
+         "  if (bad_segment) *last_segment=0;\n"
+         "  memcpy(p,\"ADMR\\1\\0\\0\\0\",8);\n"
+         "  adm_put_le32(p+8,(uint32_t)(n+20));\n"
+         "  memset(p+12,0,4);\n"
+         "  adm_put_le32(p+16+n,adm_crc32c(p,n+16));\n"
+         "  return (int64_t)(n+20);\n}\n"
+         "static int check_open(void) {\n"
+         "  AdmShell sh = { .adm_mu=PTHREAD_MUTEX_INITIALIZER, .process_mem_budget=4096,\n"
+         "                  .use_r1_direct=true, .direct_caller_mode=true, .thread_running=true,\n"
+         "                  .r1_exec_into=select_reply };\n"
+         "  AdmDbHandle db = {.manifest_gen=99, .store_h={.ed_fd=-1,.heap_budget=256}};\n"
+         "  sh.owner_tid=pthread_self();\n"
+         "  const int expected[]={ADM_OK,ADM_OK,ADM_ERR_CAPACITY_EXCEEDED,ADM_ERR_BAD_RECORD,ADM_ERR_BAD_RECORD};\n"
+         "  for (unsigned k=0; k<sizeof(expected)/sizeof(*expected); ++k) {\n"
+         "    AdmOpenCtx oc={.shell=&sh,.db=&db,.h=&db.store_h,.eh=1};\n"
+         "    segment_count=k!=0; fail_size=k==2 ? 144 : 0; bad_header=k==3; bad_segment=k==4;\n"
+         "    int st=open_phase_select(&oc,NULL);\n"
+         "    open_drop_reply(&oc);\n"
+         "    bool ok=st==expected[k];\n"
+         "    if (k<2) ok=ok && db.manifest_gen==99 && oc.sel_sv==1 && oc.selected[0]==k &&\n"
+         "      oc.selected[1]==1 && oc.selected[2]==77 &&\n"
+         "      (k ? oc.seal_ht==(uint32_t *)(void *)(oc.segments+80) : !oc.seal_ht && !oc.segments);\n"
+         "    free(oc.segments);\n"
+         "    if (!ok) return 74+(int)k;\n"
+         "  }\n"
+         "  pthread_mutex_destroy(&sh.adm_mu);\n"
+         "  return 0;\n}\n"))
+
+  ;; Compile the production C translation unit with only allocation interposed.
+  (def- select-probe ((core str)) -> str
+    (cat "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n#include <stdlib.h>\n"
+         "static void *select_malloc(size_t n);\n#define malloc select_malloc\n" core "\n#undef malloc\n"
+         (select-wire) (select-index-checks) (select-skip-checks) (select-adapter-checks)
+         "static int check(void) {\n"
+         "  int rc=check_index(); if (!rc) rc=check_skip(); if (!rc) rc=check_open();\n"
+         "  if (rc) return rc;\n"
+         "  if (adm_s_open_bind_reply(1,-7,0)!=-7 || adm_s_open_bind_reply(0,-7,-4)!=-7) return 79;\n"
+         "  if (adm_s_open_bind_reply(1,0,0)!=1 || adm_s_open_bind_reply(0,0,0)!=1) return 80;\n"
+         "  if (adm_s_open_bind_reply(1,0,-15)!=0 || adm_s_open_bind_reply(1,0,-4)!=-1) return 81;\n"
+         "  if (adm_s_open_bind_reply(0,0,-4)!=0 || adm_s_open_bind_reply(0,0,-15)!=-16) return 82;\n"
+         "  return adm_s_open_bind_reply(1,0,-9)==-11 ? 0 : 83;\n}\n"
+         "int main(void) { int rc=check(); printf(\"select %d\\n\",rc); return rc!=0; }\n"))
+
+  ;; Each case checks the native diagnostic, not just nonzero termination.
+  (def- select-leaf-mutants () -> (list (vec str))
+    (list (vec "(* rows 2) 16 4096" "(+ 1 (* rows 2)) 16 4096" "55")
+          (vec "(ptr-put-i64! out 1 gen)" "(ptr-put-i64! out 1 0)" "56")
+          (vec "(< (ptr-load-i64 out 5) 1) (ptr-put-i64! out 5 1)"
+               "(< (ptr-load-i64 out 5) 0) (ptr-put-i64! out 5 1)" "56")
+          (vec "(< (ptr-load-i64 out 2) -1)" "(< (ptr-load-i64 out 2) -2)" "57")
+          (vec "(if (< cnt 0) (return -1))\n      (let ((span" "(if (< cnt 0) (return 0))\n      (let ((span" "58")
+          (vec "(ptr-put-i64! out 9 (+ p 5))" "(ptr-put-i64! out 9 (+ p 4))" "57")
+          (vec "(* rows 2) 16 4096" "rows 16 4096" "59")
+          (vec "(if (> cnt 448) 448 cnt)" "(if (> cnt 449) 449 cnt)" "60")
+          (vec "(ptr-put-i64! out 3 span)" "(ptr-put-i64! out 3 0)" "61")
+          (vec "(ptr-put-i64! out 4 (ptr-load-i64 vals 3))" "(ptr-put-i64! out 4 0)" "61")
+          (vec "(put-u64! segs (+ base 72) el)" "(put-u64! segs (+ base 72) sk)" "62")
+          (vec "(> span (len segs))" "(and (> cap 0) (>= span (len segs)))" "61")
+          (vec "(or (slice-null? segs) (ptr-null? ht))" "(slice-null? segs)" "64")
+          (vec "(call-leaf adm_s_cstr64_ht_reindex segs cap 80 ht (ptr-load-i64 out 4))"
+               "(bit-or 1 (call-leaf adm_s_cstr64_ht_reindex segs cap 80 ht (ptr-load-i64 out 4)))" "65")
+          (vec "(while (< i scnt)\n      (if (!= (call-leaf adm_s_rd_list_cnt body blen pos) 7)"
+               "(while (< i cap)\n      (if (!= (call-leaf adm_s_rd_list_cnt body blen pos) 7)" "61")
+          (vec "(if (!= (call-leaf adm_s_rd_list_cnt body blen pos) 7) (return 0))"
+               "(if (!= (call-leaf adm_s_rd_list_cnt body blen pos) 7) (return (if (>= i cap) 1 0)))" "66")
+          (vec "(set! rem (shr s0 32))" "(set! rem (bit-and s0 4294967295))" "68")
+          (vec "(set! s6 s7)" "(set! s6 0)" "68")
+          (vec "(if (>= sp 16)" "(if (>= sp 15)" "68")
+          (vec "(if (> cnt (- n pos))" "(if (>= cnt (- n pos))" "84")
+          (vec "(if (>= sp 16)" "(if (>= sp 17)" "70")
+          (vec "(if (> tag 7) (return -1))" "(if (> tag 7) (return pos))" "71")
+          (vec "(if (< (- n pos) 8)" "(if (<= (- n pos) 8)" "72")
+          (vec "(u> n 16777216)" "(u> n 16777217)" "73")))
+
+  ;; Fail allocation before publishing the index and reject the leaf's failure as a bad record.
+  (def- select-adapter-mutants () -> (list (vec str))
+    (list (vec "if (bytes && !(oc->segments = malloc(bytes)))" "if (!(oc->segments = malloc(bytes)))" "74")
+          (vec "oc->segments + hv[11])" "oc->segments + hv[11] - 4)" "75")
+          (vec "if (bytes && !(oc->segments = malloc(bytes))) return ADM_ERR_CAPACITY_EXCEEDED;"
+               "if (bytes && !(oc->segments = malloc(bytes))) return ADM_ERR_BAD_RECORD;" "76")
+          (vec "if (bytes < 0) return ADM_ERR_BAD_RECORD;" "if (bytes < 0) return ADM_ERR_CAPACITY_EXCEEDED;" "77")
+          (vec "hv + 9, oc->selected))\n        return ADM_ERR_BAD_RECORD;"
+               "hv + 9, oc->selected))\n        return ADM_ERR_CAPACITY_EXCEEDED;" "78")))
+
+  ;; Preserve separate RPC errors and the different optional replies of both transports.
+  (def- select-store-mutants () -> (list (vec str))
+    (list (vec "(if (!= st 0) (return st))\n  (if (= rc 0)" "(if (!= st 0) (return 0))\n  (if (= rc 0)" "79")
+          (vec "(if (= rc 0) (return 1))\n  (return (if (= rc" "(if (= rc 0) (return 0))\n  (return (if (= rc" "80")
+          (vec "(if (!= direct 0) -15 -4)" "(if (!= direct 0) -4 -4)" "81")
+          (vec "(if (!= direct 0) -15 -4)" "(if (!= direct 0) -15 -15)" "82")
+          (vec "(if (!= direct 0) -15 -4)) 0 (call-leaf adm_s_map_status 2 rc)"
+               "(if (!= direct 0) -15 -4)) 0 rc" "81")))
+
+  ;; Run native policy fixtures after the C core integration suite has built the engine and leaves.
   (def run-native-policy-checks ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((core (read-file (sh/path-join root "ext/db_mobile/core/adm_core.c")))
            (r (run-policy-probe root wd cc "revoke" (revoke-probe core)
-                                (revoke-leaf-mutants) (revoke-adapter-mutants))))
-      (if (fx= r 0)
-        (run-policy-probe root wd cc "vector" (vector-probe core) (vector-leaf-mutants) (vector-adapter-mutants))
-        r))))
+                                (revoke-leaf-mutants) (revoke-adapter-mutants) nil))
+           (v (if (fx= r 0)
+                (run-policy-probe root wd cc "vector" (vector-probe core)
+                                  (vector-leaf-mutants) (vector-adapter-mutants) nil)
+                r)))
+      (if (fx= v 0)
+        (run-policy-probe root wd cc "select" (select-probe core)
+                          (select-leaf-mutants) (select-adapter-mutants) (select-store-mutants))
+        v))))

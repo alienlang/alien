@@ -372,6 +372,12 @@
         (return -6)))
     (return -6)))
 
+;; Vector binding is optional only for the transport's explicit unsupported reply.
+(def adm_s_open_bind_reply ((direct i64) (st i64) (rc i64)) -> i64
+  (if (!= st 0) (return st))
+  (if (= rc 0) (return 1))
+  (return (if (= rc (if (!= direct 0) -15 -4)) 0 (call-leaf adm_s_map_status 2 rc))))
+
 ;; A keyring open returns a handle, close returns zero, and buffer operations return a bounded byte count.
 (def adm_s_seal_reply ((kind i64) (rc i64) (cap i64)) -> i64
   (if (= kind 11) (return (if (= rc 0) 0 (call-leaf adm_s_map_status 3 rc))))

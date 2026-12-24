@@ -99,63 +99,57 @@
   (if (or (ptr-null? buf) (< pos 0) (< n 5) (> pos (- n 5)) (!= (at buf pos) 7)) (return -1))
   (return (call-leaf adm_s_p32 buf (+ pos 1))))
 
-;; Read 32-bit packed stack slot idx (0..7) from four 64-bit stack words s0..s3.
-(def adm_s_stk_get ((idx i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64)) -> i64
-  (let* ((wi i64 (shr idx 1)) (w i64 (if (= wi 0) s0 (if (= wi 1) s1 (if (= wi 2) s2 s3)))))
-    (return (if (= (bit-and idx 1) 0) (bit-and w 4294967295) (shr w 32)))))
-
-;; Replace low or high 32-bit lane (hi=0|1) in 64-bit word w with 32-bit value v.
-(def adm_s_pack32 ((w i64) (hi i64) (v i64)) -> i64
-  (let ((v32 i64 (bit-and v 4294967295)))
-    (if (= hi 0) (return (bit-or (bit-and w (bit-not 4294967295)) v32)))
-    (return (bit-or (bit-and w 4294967295) (shl v32 32)))))
-
-;; Skip one Mv value iteratively in buf[pos..n) up to nesting depth 16; returns next pos or -1.
+;; Skip one Mv value. Save two sibling counts per word, shifting only on word boundaries (16 nonempty lists).
 (def adm_s_mv_skip_one ((buf (ptr u8)) (n i64) (pos i64)) -> i64
-  (if (or (ptr-null? buf) (< pos 0) (< n 0) (> n 16777216) (>= pos n)) (return -1))
-  (let* ((sp i64 0) (rem i64 1) (s0 i64 0) (s1 i64 0) (s2 i64 0)
-         (s3 i64 0) (s4 i64 0) (s5 i64 0) (s6 i64 0) (s7 i64 0))
+  (if (or (ptr-null? buf) (u> n 16777216) (u>= pos n)) (return -1))
+  (let ((sp i64 0) (rem i64 1) (s0 i64 0) (s1 i64 0) (s2 i64 0) (s3 i64 0)
+        (s4 i64 0) (s5 i64 0) (s6 i64 0) (s7 i64 0))
     (while (= 1 1)
-      (if (= rem 0)
-        (progn
-          (if (= sp 0) (return pos))
-          (set! sp (- sp 1))
-          (set! rem (if (< sp 8) (call-leaf adm_s_stk_get sp s0 s1 s2 s3)
-                      (call-leaf adm_s_stk_get (- sp 8) s4 s5 s6 s7))))
-        (progn
-          (if (>= pos n) (return -1))
-          (let ((tag i64 (at buf pos)) (p1 i64 (+ pos 1)) (handled i64 0))
-            (set! rem (- rem 1))
-            (if (or (= tag 0) (= tag 1) (= tag 2)) (progn (set! pos p1) (set! handled 1)))
-            (if (and (= handled 0) (or (= tag 3) (= tag 4)))
-              (progn (if (< (- n p1) 8) (return -1)) (set! pos (+ p1 8)) (set! handled 1)))
-            (if (and (= handled 0) (or (= tag 5) (= tag 6)))
-              (progn
-                (if (< (- n p1) 4) (return -1))
-                (let ((sl i64 (call-leaf adm_s_p32 buf p1)) (p2 i64 (+ p1 4)))
-                  (if (> sl (- n p2)) (return -1))
-                  (set! pos (+ p2 sl)) (set! handled 1))))
-            (if (and (= handled 0) (= tag 7))
-              (progn
-                (if (< (- n p1) 4) (return -1))
-                (let ((cnt i64 (call-leaf adm_s_p32 buf p1)) (p2 i64 (+ p1 4)))
-                  (if (> cnt (- n p2)) (return -1))
-                  (set! pos p2)
-                  (if (> cnt 0)
-                    (progn
-                      (if (>= sp 16) (return -1))
-                      (let ((hi i64 (bit-and sp 1)) (wi i64 (shr sp 1)))
-                        (if (= wi 0) (set! s0 (call-leaf adm_s_pack32 s0 hi rem)))
-                        (if (= wi 1) (set! s1 (call-leaf adm_s_pack32 s1 hi rem)))
-                        (if (= wi 2) (set! s2 (call-leaf adm_s_pack32 s2 hi rem)))
-                        (if (= wi 3) (set! s3 (call-leaf adm_s_pack32 s3 hi rem)))
-                        (if (= wi 4) (set! s4 (call-leaf adm_s_pack32 s4 hi rem)))
-                        (if (= wi 5) (set! s5 (call-leaf adm_s_pack32 s5 hi rem)))
-                        (if (= wi 6) (set! s6 (call-leaf adm_s_pack32 s6 hi rem)))
-                        (if (= wi 7) (set! s7 (call-leaf adm_s_pack32 s7 hi rem))))
-                      (set! sp (+ sp 1)) (set! rem cnt)))
-                  (set! handled 1))))
-            (if (= handled 0) (return -1))))))
+      (while (= rem 0)
+        (if (= sp 0) (return pos))
+        (set! sp (- sp 1))
+        (if (!= (bit-and sp 1) 0) (set! rem (shr s0 32))
+          (progn
+            (set! rem (bit-and s0 4294967295))
+            (set! s0 s1)
+            (set! s1 s2)
+            (set! s2 s3)
+            (set! s3 s4)
+            (set! s4 s5)
+            (set! s5 s6)
+            (set! s6 s7))))
+      (if (>= pos n) (return -1))
+      (let ((tag i64 (at buf pos)))
+        (set! pos (+ pos 1))
+        (set! rem (- rem 1))
+        (if (> tag 7) (return -1))
+        (if (>= tag 5)
+          (progn
+            (if (< (- n pos) 4) (return -1))
+            (let ((cnt i64 (call-leaf adm_s_p32 buf pos)))
+              (set! pos (+ pos 4))
+              (if (> cnt (- n pos)) (return -1))
+              (if (!= tag 7) (set! pos (+ pos cnt))
+                (if (> cnt 0)
+                  (progn
+                    (if (>= sp 16) (return -1))
+                    (if (= (bit-and sp 1) 0)
+                      (progn
+                        (set! s7 s6)
+                        (set! s6 s5)
+                        (set! s5 s4)
+                        (set! s4 s3)
+                        (set! s3 s2)
+                        (set! s2 s1)
+                        (set! s1 s0)
+                        (set! s0 rem))
+                      (set! s0 (bit-or (bit-and s0 4294967295) (shl rem 32))))
+                    (set! sp (+ sp 1))
+                    (set! rem cnt))))))
+          (if (>= tag 3)
+            (progn
+              (if (< (- n pos) 8) (return -1))
+              (set! pos (+ pos 8)))))))
     (return -1)))
 
 ;; ---------------------------------------------------------------------------
@@ -170,8 +164,9 @@
          (p3 i64 (call-leaf adm_s_rd_span_into body blen p2 6 out 4)))
     (return (if (or (< p3 0) (!= (ptr-load-i64 out 5) 65536)) 0 1))))
 
-;; Parse OP-OPEN-SELECT header into out[0..9] = {slot,gen,mode,cls,bud,sv,cut,df,act_seq,scnt}; returns pos or -1.
-(def adm_s_parse_open_select_hdr ((body (ptr u8)) (blen i64) (out (ptr i64 mut))) -> i64
+;; OP-OPEN-SELECT: out={slot,gen,mode,cls,bud,sv,cut,df,act_seq,pos,count,row_bytes,buckets}. Return bytes.
+;; Keep the wire count for full validation even when only the first 448 rows fit the temporary name index.
+(def adm_s_open_select_plan ((body (ptr u8)) (blen i64) (gen i64) (out (ptr i64 mut))) -> i64
   (if (or (ptr-null? body) (ptr-null? out)
           (!= (call-leaf adm_s_rd_list_cnt body blen 0) 6)
           (!= (call-leaf adm_s_rd_list_cnt body blen 5) 8)) (return -1))
@@ -183,23 +178,16 @@
     (set! p (call-leaf adm_s_mv_skip_one body blen p))
     (set! p (call-leaf adm_s_rd_i64_into body blen p out 8))
     (set! p (call-leaf adm_s_mv_skip_one body blen p))
-    (let ((scnt i64 (call-leaf adm_s_rd_list_cnt body blen p)))
-      (if (< scnt 0) (return -1))
-      (ptr-put-i64! out 9 scnt) (return (+ p 5)))))
-
-;; Parse one 7-elem OP-OPEN-SELECT segment entry at body[pos..); writes out[0..3]={kind,no,nn,elen}, returns next pos.
-(def adm_s_parse_open_select_seg ((body (ptr u8)) (blen i64) (pos i64) (out (ptr i64 mut))) -> i64
-  (if (or (ptr-null? body) (ptr-null? out) (!= (call-leaf adm_s_rd_list_cnt body blen pos) 7)) (return -1))
-  (let* ((p i64 (call-leaf adm_s_rd_i64_into body blen (+ pos 5) out 0))
-         (p2 i64 (call-leaf adm_s_rd_span_into body blen p 5 out 1))
-         (p3 i64 (call-leaf adm_s_rd_i64_into body blen p2 out 3)))
-    (if (or (< p3 0) (<= (ptr-load-i64 out 2) 0) (>= (ptr-load-i64 out 2) 64) (< (ptr-load-i64 out 3) 0)) (return -1))
-    (let ((k i64 0) (q i64 p3))
-      (while (< k 4)
-        (set! q (call-leaf adm_s_mv_skip_one body blen q))
-        (if (< q 0) (return -1))
-        (set! k (+ k 1)))
-      (return q))))
+    (let* ((cnt i64 (call-leaf adm_s_rd_list_cnt body blen p)) (rows i64 (if (> cnt 448) 448 cnt)))
+      (if (< cnt 0) (return -1))
+      (let ((span i64 (* rows 80)) (buckets i64 (call-leaf adm_s_next_pow2_cap 0 (* rows 2) 16 4096)))
+        (if (< (ptr-load-i64 out 1) 1) (ptr-put-i64! out 1 gen))
+        (if (< (ptr-load-i64 out 5) 1) (ptr-put-i64! out 5 1))
+        (ptr-put-i64! out 9 (+ p 5))
+        (ptr-put-i64! out 10 cnt)
+        (ptr-put-i64! out 11 span)
+        (ptr-put-i64! out 12 buckets)
+        (return (+ span (* buckets 4)))))))
 
 ;; Parse OP-OPEN-END 8-elem body into out[0..9]={eng_w,eng_deg,tslot,mb_o,mb_n,ln_o,ln_n,lh_o,lh_n,need_fence}.
 ;; Preserves decoded prefix fields (eng_w, eng_deg, tslot, mb) on late failure so OP-MANIFEST-FAILED parity holds.
@@ -1736,13 +1724,15 @@
         (return (if (and (or (= a 0) (= a 1)) (u>= b 1) (u<= b 3670016) (>= c 0) (>= d 0)) 1 0)))))
   (return -1))
 
-;; Parse all scnt=vals[1] OP-OPEN-SELECT segment entries at body[vals[0]..) into segs (80 B AdmSealSegEntry, cap=vals[2])
-;; plus trailing logs metadata; writes exact out[0..2]={written_cnt,logs_cnt,log0_first_lsn(-1 if none)}, returns 1 or 0.
-(def adm_s_open_select_parse_segs ((body (ptr u8)) (blen i64) (segs (ptr u8 mut)) (slen i64) (vals (ptr i64)) (out (ptr i64 mut))) -> i64
-  (if (or (ptr-null? body) (< blen 0) (> blen 16777216) (ptr-null? vals) (ptr-null? out)) (return 0))
-  (let ((pos i64 (ptr-load-i64 vals 0)) (scnt i64 (ptr-load-i64 vals 1)) (cap i64 (ptr-load-i64 vals 2))
-        (i i64 0) (wcnt i64 0))
-    (if (or (< pos 0) (< scnt 0) (< cap 0) (> cap 448) (< slen (* cap 80)) (and (> cap 0) (ptr-null? segs))) (return 0))
+;; Validate every segment and index the retained 80-byte rows. vals is the last four words of the select plan.
+;; out={rows,log_count,first_lsn(-1 if absent),row_bytes,buckets}; buffers must match the plan and not overlap.
+(def adm_s_open_select_index ((body (ptr u8)) (blen i64) (segs (slice u8 mut)) (ht (ptr u32 mut))
+                             (vals (ptr i64)) (out (ptr i64 mut))) -> i64
+  (if (or (ptr-null? body) (u> blen 16777216) (ptr-null? vals) (ptr-null? out)) (return 0))
+  (let* ((pos i64 (ptr-load-i64 vals 0)) (scnt i64 (ptr-load-i64 vals 1))
+         (cap i64 (if (> scnt 448) 448 scnt)) (span i64 (* cap 80)) (i i64 0))
+    (if (or (< pos 0) (< scnt 0) (!= span (ptr-load-i64 vals 2)) (> span (len segs))
+            (and (> cap 0) (or (slice-null? segs) (ptr-null? ht)))) (return 0))
     (while (< i scnt)
       (if (!= (call-leaf adm_s_rd_list_cnt body blen pos) 7) (return 0))
       (let ((p0 i64 (+ pos 5)))
@@ -1760,22 +1750,21 @@
                   (if (< q 0) (return 0))
                   (set! k (+ k 1)))
                 (set! pos q)
-                (if (< wcnt cap)
-                  (let ((base i64 (* wcnt 80)) (j i64 0))
+                (if (< i cap)
+                  (let ((base i64 (* i 80)) (j i64 0))
                     (while (< j nn) (put! segs (+ base j) (at body (+ no j))) (set! j (+ j 1)))
                     (put! segs (+ base nn) 0)
-                    (set! j 0)
-                    (while (< j 8)
-                      (put! segs (+ (+ base 64) j) (bit-and (shr sk (shl j 3)) 255))
-                      (put! segs (+ (+ base 72) j) (bit-and (shr el (shl j 3)) 255))
-                      (set! j (+ j 1)))
-                    (set! wcnt (+ wcnt 1)))))))))
+                    (put-u64! segs (+ base 64) sk)
+                    (put-u64! segs (+ base 72) el))))))))
       (set! i (+ i 1)))
-    (ptr-put-i64! out 0 wcnt)
+    (ptr-put-i64! out 0 cap)
     (ptr-put-i64! out 1 0)
     (ptr-put-i64! out 2 -1)
     (call-leaf adm_s_open_logs_into body blen pos out 1)
-    (return 1)))
+    (if (< (ptr-load-i64 out 2) -1) (ptr-put-i64! out 2 -1))
+    (ptr-put-i64! out 3 span)
+    (ptr-put-i64! out 4 (ptr-load-i64 vals 3))
+    (return (if (= cap 0) 1 (call-leaf adm_s_cstr64_ht_reindex segs cap 80 ht (ptr-load-i64 out 4))))))
 
 ;; Look up seal metadata via the shared name index. io={count,hash capacity} becomes {kind,expected length}.
 ;; The bounded probe stays inline here: a non-tail call to adm_s_cstr64_ht_probe grows the live stack.
