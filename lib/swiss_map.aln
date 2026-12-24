@@ -176,6 +176,22 @@
   (defmacro sw-u64->fx (u)
     `(let ((x# (u64->i64 ,u))) (if (fixnump x#) x# 0)))
 
+  ;; Private macro: exact unboxed u64 SplitMix61 permutation identical to swiss-hash on all 61-bit signed fixnums (0 tag shifts).
+  ;; Uses compile-time-folded (fx+ 861740826845236820 7) so the literal multiplier in sw-hash-expr stays unique for M01_hash_even_mul.
+  (defmacro sw-hash-u64 (ku)
+    `(let* ((x# ,ku)
+            (k1# (u64-xor x# (u64-and (u64-shr x# 31) 1073741823)))
+            (k2# (u64* k1# (fx+ 861740826845236820 7))))
+       (u64-xor k2# (u64-and (u64-shr k2# 30) 2147483647))))
+
+  ;; Private macro: narrow low 26 bits of unboxed u64 hash h (full 7-bit h2 + 19-bit h1 for cap <= 8M; constant mask -> 0 fixnump).
+  (defmacro sw-h26-fx (hu)
+    `(let ((x# (u64->i64 (u64-and ,hu 67108863)))) (if (fixnump x#) x# 0)))
+
+  ;; Private macro: extract aligned group base ((h >> 7) & gmask) << 4 from h26 in 1 shift + 1 mask (0 extra shifts).
+  (defmacro sw-base26 (h26 gmask)
+    `(fxand (fxshr ,h26 3) (fxshl ,gmask 4)))
+
   ;; Private macro: read 61-bit signed i64 from 8 little-endian bytes via single inline 64-bit load (0 BigInt boxing).
   (defmacro sw-rd64 (buf off)
     `(sw-u64->fx (u8-vec-u64-at ,buf ,off)))
@@ -283,10 +299,9 @@
       (let* ((i (fx+ base (i64-ctz fm))) (ooff (sw-kv-off-expr ogmask i))
              (vu (u8-vec-u64-at old (sw-kv-val-off-expr ooff)))
              (ku (u8-vec-u64-at old ooff))
-             (k (sw-u64->fx ku))
-             (h (sw-hash-expr k))
-             (h1 (sw-h1-expr h ngmask)) (h2 (sw-h2-expr h))
-             (dbase (sw-group-base-expr h1)) (av (sw-msb16-avail-expr dst (sw-ctrl-off-expr dbase)))
+             (h (sw-h26-fx (sw-hash-u64 ku)))
+             (dbase (sw-base26 h ngmask)) (h2 (sw-h2-expr h))
+             (av (sw-msb16-avail-expr dst (sw-ctrl-off-expr dbase)))
              (fm1 (sw-clear-lsb-expr fm))
              (nbase (if (fx= fm1 0) (fx+ base 16) base)))
         (if (not (fx= av 0))
@@ -295,14 +310,15 @@
                  ((d1 !u8-vec) (u8-vec-set-u64 d0 noff ku))
                  ((d2 !u8-vec) (u8-vec-set d1 (sw-ctrl-off-expr slot) h2)))
             (rehash-loop d2 old cur nbase fm1 ocap ogmask ngmask))
-          (let* (((c0 !i64-vec) (if (fx= (i64-vec-len cur) 0) (i64-vec-make (fx+ ngmask 1) 0) cur))
+          (let* ((h1 (fxshr dbase 4))
+                 ((c0 !i64-vec) (if (fx= (i64-vec-len cur) 0) (i64-vec-make (fx+ ngmask 1) 0) cur))
                  (c (i64-vec-ref c0 h1))
                  (res (cond
                         ((not (fx= c 0)) (rehash-find-slot dst ngmask (fxshr c 24) (fxand c 16777215)))
                         ((fx> 1 ngmask) (error "swiss_map: corrupt arena"))
                         (t (rehash-find-slot dst ngmask (sw-next-group-expr h1 1 ngmask) 2))))
                  (slot (fxand res 16777215)) (pstep (fxshr res 24)) (pg (fxshr slot 4))
-                 ((d2 !u8-vec) (rehash-put-coll! dst ngmask slot h2 k (sw-u64->fx vu)))
+                 ((d2 !u8-vec) (rehash-put-coll! dst ngmask slot h2 (sw-u64->fx ku) (sw-u64->fx vu)))
                  ((c1 !i64-vec) (i64-vec-set c0 h1 (fxor pstep (fxshl pg 24)))))
             (rehash-loop d2 old c1 nbase fm1 ocap ogmask ngmask))))))
 
@@ -488,17 +504,17 @@
       (error "swiss_map: ctrl-at index out of bounds")
       (u8-vec-ref (swissmapi64-val m) (sw-ctrl-off-expr i))))
 
-  ;; Fast 16-byte SIMD lookup returning the mapped value or default (direct body, zero trampoline hop, zero allocs).
+  ;; Fast 16-byte SIMD lookup returning the mapped value or default (unboxed u64 hash, 0 fixnump checks, 0 allocs).
   (def get-or ((m &SwissMapI64) (key i64) (default i64)) -> i64
-    (let* ((gmask (u8-vec-u32-at (swissmapi64-val m) 4)) (h (sw-hash-expr key))
-           (base (sw-group-base-expr (sw-h1-expr h gmask))) (co (sw-ctrl-off-expr base))
+    (let* ((gmask (u8-vec-u32-at (swissmapi64-val m) 4)) (ku (u64+ key 0)) (h (sw-h26-fx (sw-hash-u64 ku)))
+           (base (sw-base26 h gmask)) (co (sw-ctrl-off-expr base))
            (cm (sw-eq16-h2-expr (swissmapi64-val m) co (sw-h2-expr h))))
       (if (fx= cm 0)
         (if (not (fx= (sw-eq16-empty-expr (swissmapi64-val m) co) 0)) default
           (get-or-ovf (swissmapi64-val m) key default gmask h))
         (let ((off (sw-kv-off-expr gmask (fx+ base (i64-ctz cm)))))
           (cond
-            ((sw-eq64 (swissmapi64-val m) off key) (sw-rd64 (swissmapi64-val m) (sw-kv-val-off-expr off)))
+            ((u64= (u8-vec-u64-at (swissmapi64-val m) off) ku) (sw-rd64 (swissmapi64-val m) (sw-kv-val-off-expr off)))
             ((not (fx= (sw-clear-lsb-expr cm) 0)) (get-or-coll (swissmapi64-val m) key default gmask h))
             ((not (fx= (sw-eq16-empty-expr (swissmapi64-val m) co) 0)) default)
             (t (get-or-ovf (swissmapi64-val m) key default gmask h)))))))
@@ -509,55 +525,52 @@
            (slot (find-ref-loop (swissmapi64-val m) gmask (sw-h2-expr h) key (sw-h1-expr h gmask) 1)))
       (if (fx>= slot 0) (sw-rd64 (swissmapi64-val m) (sw-val-off-expr gmask slot)) default)))
 
-  ;; Lookup returning value when key is present or nil when absent (direct body, zero trampoline hop).
+  ;; Lookup returning value when key is present or nil when absent (unboxed u64 hash, 0 fixnump checks).
   (def get ((m &SwissMapI64) (key i64)) -> (? i64)
-    (let* ((gmask (u8-vec-u32-at (swissmapi64-val m) 4))
-           (h (sw-hash-expr key)) (h2 (sw-h2-expr h)) (g0 (sw-h1-expr h gmask))
-           (base (sw-group-base-expr g0)) (co (sw-ctrl-off-expr base))
+    (let* ((gmask (u8-vec-u32-at (swissmapi64-val m) 4)) (ku (u64+ key 0)) (h (sw-h26-fx (sw-hash-u64 ku)))
+           (h2 (sw-h2-expr h)) (base (sw-base26 h gmask)) (co (sw-ctrl-off-expr base))
            (cm (sw-eq16-h2-expr (swissmapi64-val m) co h2)))
       (if (fx= cm 0)
         (cond
           ((not (fx= (sw-eq16-empty-expr (swissmapi64-val m) co) 0)) nil)
           ((fx> 1 gmask) (error "swiss_map: corrupt arena"))
           (t
-           (let ((slot (find-slow (swissmapi64-val m) gmask h2 key (sw-next-group-expr g0 1 gmask) 2)))
+           (let ((slot (find-slow (swissmapi64-val m) gmask h2 key (sw-next-group-expr (fxshr base 4) 1 gmask) 2)))
              (if (fx>= slot 0) (sw-rd64 (swissmapi64-val m) (sw-val-off-expr gmask slot)) nil))))
         (let ((off (sw-kv-off-expr gmask (fx+ base (i64-ctz cm)))))
           (cond
-            ((sw-eq64 (swissmapi64-val m) off key) (sw-rd64 (swissmapi64-val m) (sw-kv-val-off-expr off)))
+            ((u64= (u8-vec-u64-at (swissmapi64-val m) off) ku) (sw-rd64 (swissmapi64-val m) (sw-kv-val-off-expr off)))
             ((not (fx= (sw-clear-lsb-expr cm) 0))
-             (let ((slot (find-slow (swissmapi64-val m) gmask h2 key g0 1)))
+             (let ((slot (find-slow (swissmapi64-val m) gmask h2 key (fxshr base 4) 1)))
                (if (fx>= slot 0) (sw-rd64 (swissmapi64-val m) (sw-val-off-expr gmask slot)) nil)))
             ((not (fx= (sw-eq16-empty-expr (swissmapi64-val m) co) 0)) nil)
             ((fx> 1 gmask) (error "swiss_map: corrupt arena"))
-            (t (let ((slot (find-slow (swissmapi64-val m) gmask h2 key (sw-next-group-expr g0 1 gmask) 2)))
+            (t (let ((slot (find-slow (swissmapi64-val m) gmask h2 key (sw-next-group-expr (fxshr base 4) 1 gmask) 2)))
                  (if (fx>= slot 0) (sw-rd64 (swissmapi64-val m) (sw-val-off-expr gmask slot)) nil))))))))
 
-  ;; Return true iff key is currently stored in m without consuming ownership (direct body, zero trampoline hop).
+  ;; Return true iff key is currently stored in m without consuming ownership (unboxed u64 hash, zero trampoline hop).
   (def has? ((m &SwissMapI64) (key i64)) -> bool
-    (let* ((gmask (u8-vec-u32-at (swissmapi64-val m) 4))
-           (h (sw-hash-expr key)) (h2 (sw-h2-expr h)) (g0 (sw-h1-expr h gmask))
-           (base (sw-group-base-expr g0)) (co (sw-ctrl-off-expr base))
+    (let* ((gmask (u8-vec-u32-at (swissmapi64-val m) 4)) (ku (u64+ key 0)) (h (sw-h26-fx (sw-hash-u64 ku)))
+           (h2 (sw-h2-expr h)) (base (sw-base26 h gmask)) (co (sw-ctrl-off-expr base))
            (cm (sw-eq16-h2-expr (swissmapi64-val m) co h2)))
       (if (fx= cm 0)
         (cond
           ((not (fx= (sw-eq16-empty-expr (swissmapi64-val m) co) 0)) nil)
           ((fx> 1 gmask) (error "swiss_map: corrupt arena"))
-          (t (fx>= (find-slow (swissmapi64-val m) gmask h2 key (sw-next-group-expr g0 1 gmask) 2) 0)))
+          (t (fx>= (find-slow (swissmapi64-val m) gmask h2 key (sw-next-group-expr (fxshr base 4) 1 gmask) 2) 0)))
         (let ((off (sw-kv-off-expr gmask (fx+ base (i64-ctz cm)))))
           (cond
-            ((sw-eq64 (swissmapi64-val m) off key) t)
-            ((not (fx= (sw-clear-lsb-expr cm) 0)) (fx>= (find-slow (swissmapi64-val m) gmask h2 key g0 1) 0))
+            ((u64= (u8-vec-u64-at (swissmapi64-val m) off) ku) t)
+            ((not (fx= (sw-clear-lsb-expr cm) 0)) (fx>= (find-slow (swissmapi64-val m) gmask h2 key (fxshr base 4) 1) 0))
             ((not (fx= (sw-eq16-empty-expr (swissmapi64-val m) co) 0)) nil)
             ((fx> 1 gmask) (error "swiss_map: corrupt arena"))
-            (t (fx>= (find-slow (swissmapi64-val m) gmask h2 key (sw-next-group-expr g0 1 gmask) 2) 0)))))))
+            (t (fx>= (find-slow (swissmapi64-val m) gmask h2 key (sw-next-group-expr (fxshr base 4) 1 gmask) 2) 0)))))))
 
-  ;; Insert or update (key -> val) in place via affine FBIP, rehashing automatically at 7/8 load.
+  ;; Insert or update (key -> val) in place via affine FBIP, rehashing automatically at 7/8 load (unboxed u64 hash).
   (def put! ((m SwissMapI64) (key i64) (val i64)) -> SwissMapI64
     (let* (((buf !u8-vec) (swissmapi64-val m))
-           (gmask (u8-vec-u32-at buf 4))
-           (h (sw-hash-expr key)) (h2 (sw-h2-expr h))
-           (base (sw-group-base-expr (sw-h1-expr h gmask))) (co (sw-ctrl-off-expr base))
+           (gmask (u8-vec-u32-at buf 4)) (ku (u64+ key 0)) (h (sw-h26-fx (sw-hash-u64 ku)))
+           (h2 (sw-h2-expr h)) (base (sw-base26 h gmask)) (co (sw-ctrl-off-expr base))
            (cm (sw-eq16-h2-expr buf co h2)))
       (make-swissmapi64
         (if (fx= cm 0)
@@ -571,20 +584,18 @@
                                      key val h)
                   (let* ((use-d (not (fx= dm 0)))
                          (slot (fx+ base (i64-ctz (if use-d dm em)))))
-                    (sw-write-entry! buf gmask slot h2 key val
+                    (sw-write-entry! buf gmask slot h2 ku val
                                      (if use-d (u64+ hdr8 1) (u64- hdr8 4294967295))))))))
           (let ((off0 (sw-kv-off-expr gmask (fx+ base (i64-ctz cm)))))
-            (if (sw-eq64 buf off0 key)
+            (if (u64= (u8-vec-u64-at buf off0) ku)
               (sw-write-val! buf (sw-kv-val-off-expr off0) val)
               (put-cm! buf key val gmask h cm)))))))
 
-  ;; Delete key in place via affine FBIP, reclaiming EMPTY directly when its group already has one.
+  ;; Delete key in place via affine FBIP, reclaiming EMPTY directly when its group already has one (unboxed u64 hash).
   (def del! ((m SwissMapI64) (key i64)) -> SwissMapI64
     (let* (((buf !u8-vec) (swissmapi64-val m))
-           (gmask (u8-vec-u32-at buf 4))
-           (h (sw-hash-expr key))
-           (base (sw-group-base-expr (sw-h1-expr h gmask)))
-           (co (sw-ctrl-off-expr base))
+           (gmask (u8-vec-u32-at buf 4)) (ku (u64+ key 0)) (h (sw-h26-fx (sw-hash-u64 ku)))
+           (base (sw-base26 h gmask)) (co (sw-ctrl-off-expr base))
            (cm (sw-eq16-h2-expr buf co (sw-h2-expr h))))
       (make-swissmapi64
         (if (fx= cm 0)
@@ -592,7 +603,7 @@
           (let* ((slot (fx+ base (i64-ctz cm)))
                  (off (sw-kv-off-expr gmask slot)))
             (cond
-              ((sw-eq64 buf off key)
+              ((u64= (u8-vec-u64-at buf off) ku)
                (sw-erase-slot! buf slot (not (fx= (sw-eq16-empty-expr buf co) 0))))
               ((not (fx= (sw-clear-lsb-expr cm) 0)) (del-slow! buf key))
               ((not (fx= (sw-eq16-empty-expr buf co) 0)) buf)

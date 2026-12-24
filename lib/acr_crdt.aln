@@ -412,12 +412,17 @@
               (sat-add sum v) (if better k pk) (if better v pv)))
           (prep-vc-loop (cdr ks) vc sb3 pairs cnt sum pk pv)))))
 
+  ;; Single-entry map-fold key extractors (zero map-keys vector/list allocation on 1-entry CRDT maps).
+  (def- pick-i64-key ((_ str) (k str) (_v i64)) -> str k)
+  ;; Single-entry map-fold key extractor for (map str bool) dot sets.
+  (def- pick-bool-key ((_ str) (k str) (_v bool)) -> str k)
+
   ;; Precompute canonical key and vector-clock summary for one MVEntry once before sorting and filtering.
   (def- prep-mventry ((e MVEntry)) -> MVPrep
     (let* ((vc (mventry-vc e))
            (v (mventry-val e)))
       (bind ((cks str) (pairs (list (pair str i64))) (cnt i64) (sum i64) (pk str) (pv i64))
-            (prep-vc-loop (sort-strings (map-keys vc)) vc (strbuf-new (fx+ (fxshl (len vc) 4) 16)) nil 0 0 "" 0)
+            (prep-vc-loop (map-keys vc) vc (strbuf-new (fx+ (fxshl (len vc) 4) 16)) nil 0 0 "" 0)
         (let* (((sb !strbuf) (strbuf-new (fx+ (len cks) (fx+ (len v) 24))))
                ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! sb (len cks)) 58) cks))
                ((sb2 !strbuf) (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! sb1 (len v)) 58) v)))
@@ -523,7 +528,7 @@
   ;; 8. Pure Wire Serialization & Deserialization (Single-!strbuf & Zero-Box)
   ;; ---------------------------------------------------------------------------
 
-  ;; Append a non-negative integer + single delimiter byte directly into !strbuf (zero-div fast paths for 0..9 and 10..99).
+  ;; Append a non-negative integer + single delimiter byte directly into !strbuf (zero-div fast paths for 0..999).
   (def- sb-enc-uint-delim! ((sb !strbuf) (n i64) (delim i64)) -> !strbuf
     (cond
       ((and (fx>= n 0) (fx< n 10))
@@ -532,6 +537,14 @@
        (let* ((q (fxshr (fx* n 52429) 19))
               (r (fx- n (fx* q 10))))
          (strbuf-push-byte! (strbuf-push-u16! sb (fxor (fx+ 48 q) (fxshl (fx+ 48 r) 8))) delim)))
+      ((and (fx>= n 100) (fx< n 1000))
+       (let* ((h (fxshr (fx* n 41944) 22))
+              (rem (fx- n (fx* h 100)))
+              (t1 (fxshr (fx* rem 52429) 19))
+              (u (fx- rem (fx* t1 10))))
+         (strbuf-push-u32! sb (fxor (fx+ 48 h)
+                                (fxor (fxshl (fx+ 48 t1) 8)
+                                  (fxor (fxshl (fx+ 48 u) 16) (fxshl delim 24)))))))
       (t (strbuf-push-byte! (strbuf-push-i64! sb n) delim))))
 
   ;; Append a length-prefixed string "<len>:<bytes>" directly into !strbuf.
@@ -543,7 +556,7 @@
     (sb-enc-uint-delim! sb n 59))
 
   ;; Parse canonical unsigned decimal digits from pos up to delim (-1 = end of string), returning (values next-pos val);
-  ;; next-pos == -1 on empty, leading zero, bad char, or > crdt-fx-cap (1- and 2-digit inline fast paths, zero cons!).
+  ;; next-pos == -1 on empty, leading zero, bad char, or > crdt-fx-cap (1- and 2-digit inline fast paths for both modes).
   (def- dec-uint-until ((s str) (pos i64) (n i64) (delim i64) (acc i64) (ndig i64)) -> (values i64 i64)
     (cond
       ((and (fx= ndig 0) (fx>= delim 0) (fx< (fx+ pos 1) n) (fx= (byte s (fx+ pos 1)) delim))
@@ -553,6 +566,14 @@
        (let ((d0 (fx- (byte s pos) 48)) (d1 (fx- (byte s (fx+ pos 1)) 48)))
          (if (and (fx>= d0 1) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9))
            (values (fx+ pos 3) (fx+ (fx* d0 10) d1))
+           (values -1 0))))
+      ((and (fx= ndig 0) (fx= delim -1) (fx= (fx+ pos 1) n))
+       (let ((d0 (fx- (byte s pos) 48)))
+         (if (and (fx>= d0 0) (fx<= d0 9)) (values n d0) (values -1 0))))
+      ((and (fx= ndig 0) (fx= delim -1) (fx= (fx+ pos 2) n))
+       (let ((d0 (fx- (byte s pos) 48)) (d1 (fx- (byte s (fx+ pos 1)) 48)))
+         (if (and (fx>= d0 1) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9))
+           (values n (fx+ (fx* d0 10) d1))
            (values -1 0))))
       ((fx>= pos n)
        (if (and (fx= delim -1) (fx> ndig 0)) (values pos acc) (values -1 0)))
@@ -602,15 +623,15 @@
       (let ((k (car ks)))
         (sb-enc-i64-map-loop! (cdr ks) m (sb-enc-i64! (sb-enc-str! sb k) (get-or m k 0))))))
 
-  ;; Append a deterministic count-prefixed (map str i64) directly into !strbuf (0-entry & 1-entry zero-sort fast paths!).
+  ;; Append a deterministic count-prefixed (map str i64) directly into !strbuf (0/1-entry zero-alloc + map-keys already sorted).
   (def- sb-enc-i64-map! ((sb !strbuf) (m (map str i64))) -> !strbuf
     (let ((cnt (len m)))
       (cond
         ((fx= cnt 0) (strbuf-push-u16! sb 15152))
         ((fx= cnt 1)
-         (let ((k (car (map-keys m))))
+         (let ((k (map-fold pick-i64-key "" m)))
            (sb-enc-i64! (sb-enc-str! (strbuf-push-u16! sb 15153) k) (get-or m k 0))))
-        (t (sb-enc-i64-map-loop! (sort-strings (map-keys m)) m (sb-enc-i64! sb cnt))))))
+        (t (sb-enc-i64-map-loop! (map-keys m) m (sb-enc-i64! sb cnt))))))
 
   ;; Decode rem entries of a canonical (map str i64) into affine !map: strictly ascending keys, values in [1, cap].
   (def- dec-i64-map-loop ((s str) (pos i64) (n i64) (rem i64) (prev (? str))
@@ -636,13 +657,13 @@
   (def- sb-enc-bool-map-loop! ((ks (list str)) (sb !strbuf)) -> !strbuf
     (if (null ks) sb (sb-enc-bool-map-loop! (cdr ks) (sb-enc-str! sb (car ks)))))
 
-  ;; Append a deterministic count-prefixed (map str bool) set directly into !strbuf (0-entry & 1-entry zero-sort fast paths!).
+  ;; Append a deterministic count-prefixed (map str bool) set directly into !strbuf (0/1-entry zero-alloc + map-keys sorted).
   (def- sb-enc-bool-map! ((sb !strbuf) (m (map str bool))) -> !strbuf
     (let ((cnt (len m)))
       (cond
         ((fx= cnt 0) (strbuf-push-u16! sb 15152))
-        ((fx= cnt 1) (sb-enc-str! (strbuf-push-u16! sb 15153) (car (map-keys m))))
-        (t (sb-enc-bool-map-loop! (sort-strings (map-keys m)) (sb-enc-i64! sb cnt))))))
+        ((fx= cnt 1) (sb-enc-str! (strbuf-push-u16! sb 15153) (map-fold pick-bool-key "" m)))
+        (t (sb-enc-bool-map-loop! (map-keys m) (sb-enc-i64! sb cnt))))))
 
   ;; Check whether wire string s begins with 4-byte magic prefix tag (zero allocation via string-eq-at).
   (def- has-magic ((s str) (tag str)) -> bool
@@ -708,12 +729,12 @@
       (let ((k (car ks)))
         (sb-enc-orset-adds-loop! (cdr ks) adds (sb-enc-bool-map! (sb-enc-str! sb k) (get adds k))))))
 
-  ;; Encode an ORSet to a canonical wire string in a single !strbuf.
+  ;; Encode an ORSet to a canonical wire string in a single !strbuf (map-keys already sorted bytewise).
   (def orset-encode ((os ORSet)) -> str
     (let* ((adds (orset-adds os))
            (tombs (orset-tombstones os))
            (clocks (orset-clocks os))
-           (ks (sort-strings (map-keys adds)))
+           (ks (map-keys adds))
            (est (fx+ (fxshl (fx+ (len adds) (fx+ (len tombs) (len clocks))) 5) 32))
            ((sb0 !strbuf) (sb-enc-i64! (strbuf-push-str! (strbuf-new est) "OR1;") (len adds)))
            ((sb1 !strbuf) (sb-enc-orset-adds-loop! ks adds sb0))
@@ -730,25 +751,28 @@
             (if (or (fx< p2 0) (fx<= seq 0)) (values 0 "") (values seq rep)))))))
 
   ;; Fused single-pass affine FBIP decoder for ORSet adds + canonical disjoint dots + replica clock requirements.
-  ;; Threads all four affine !maps (dm, acc, seen, need) in-place with zero intermediate copies or second-pass scans!
+  ;; Threads all four affine !maps (dm, acc, seen, need) in-place with O(1) len-delta duplicate check (1 seen traversal/dot).
   (def- dec-orset-adds-loop ((s str) (pos i64) (n i64) (rem i64) (prev-k (? str)) (cur-k str)
                              (drem i64) (prev-d (? str)) (dm (!map str bool))
                              (acc (!map str (map str bool))) (seen (!map str bool)) (need (!map str i64))) -> (values i64 (map str (map str bool)) (map str bool) (map str i64))
     (cond
       ((fx> drem 0)
        (bind ((p1 i64) (d str)) (dec-str s pos n)
-         (if (or (fx< p1 0) (not (key-follows prev-d d)) (has seen d))
+         (if (or (fx< p1 0) (not (key-follows prev-d d)))
            (values -1 acc seen need)
-           (bind ((seq i64) (rep str)) (parse-dot d)
-             (if (fx<= seq 0)
-               (values -1 acc seen need)
-               (let* ((cur (get-or need rep 0))
-                      ((dm1 (!map str bool)) (put dm d t))
-                      ((seen1 (!map str bool)) (put seen d t))
-                      ((need1 (!map str i64)) (if (fx> seq cur) (put need rep seq) need)))
-                 (if (fx= drem 1)
-                   (dec-orset-adds-loop s p1 n rem prev-k "" 0 nil (make-map) (put acc cur-k dm1) seen1 need1)
-                   (dec-orset-adds-loop s p1 n rem prev-k cur-k (fx- drem 1) d dm1 acc seen1 need1))))))))
+           (let* ((s0 (len seen))
+                  ((seen1 (!map str bool)) (put seen d t)))
+             (if (fx= (len seen1) s0)
+               (values -1 acc seen1 need)
+               (bind ((seq i64) (rep str)) (parse-dot d)
+                 (if (fx<= seq 0)
+                   (values -1 acc seen1 need)
+                   (let* ((cur (get-or need rep 0))
+                          ((dm1 (!map str bool)) (put dm d t))
+                          ((need1 (!map str i64)) (if (fx> seq cur) (put need rep seq) need)))
+                     (if (fx= drem 1)
+                       (dec-orset-adds-loop s p1 n rem prev-k "" 0 nil (make-map) (put acc cur-k dm1) seen1 need1)
+                       (dec-orset-adds-loop s p1 n rem prev-k cur-k (fx- drem 1) d dm1 acc seen1 need1))))))))))
       ((fx= rem 0) (values pos acc seen need))
       (t
        (bind ((p1 i64) (k str)) (dec-str s pos n)

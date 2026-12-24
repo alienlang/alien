@@ -86,13 +86,22 @@
                nil
                (parse-digits s (fx+ i 1) n (fx+ (fx* acc 10) d)))))))))
 
-  ;; Parse an optionally negative decimal string into a 61-bit fixnum, or nil if invalid/out of range.
+  ;; Parse an optionally negative decimal string into a 61-bit fixnum, or nil if invalid/out of range (inline 1..2-digit fast path).
   (def ets-parse-fixnum ((s str)) -> (? i64)
     (let* ((n (len s))
            (neg (and (fx> n 0) (fx= (byte s 0) 45)))
-           (start (if neg 1 0)))
+           (start (if neg 1 0))
+           (dlen (fx- n start)))
       (cond
-        ((fx>= start n) nil)
+        ((fx<= dlen 0) nil)
+        ((fx= dlen 1)
+         (let ((d0 (fx- (byte s start) 48)))
+           (if (and (fx>= d0 0) (fx<= d0 9)) (if neg (fx- 0 d0) d0) nil)))
+        ((fx= dlen 2)
+         (let ((d0 (fx- (byte s start) 48)) (d1 (fx- (byte s (fx+ start 1)) 48)))
+           (if (and (fx>= d0 0) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9))
+             (let ((v (fx+ (fx* d0 10) d1))) (if neg (fx- 0 v) v))
+             nil)))
         ((and neg (fx= n 20) (equal s "-1152921504606846976")) (ets-fx-min))
         (t
          (let ((mag (parse-digits s start n 0)))
@@ -319,19 +328,26 @@
   (def i64t-find-slot ((tab &i64-vec) (key i64)) -> i64
     (if (fx= key 0)
       (if (fx= (i64-vec-ref tab (it-off-has0)) 1) -2 -1)
-      (let* ((mask (i64-vec-ref tab (it-off-mask)))
-             (seed (i64-vec-ref tab (it-off-seed)))
+      (let* ((mask (fx+ (i64-vec-ref tab (it-off-mask)) 0))
+             (seed (fx+ (i64-vec-ref tab (it-off-seed)) 0))
              (r (i64t-probe tab key (fxand (splitmix61-seeded-m key seed) mask) mask)))
         (if (fx>= r 0) r -1))))
 
-  ;; Retrieve value for key in O(1), or nil if absent.
+  ;; Retrieve value for key in O(1), or nil if absent (peeled probe-0 + high-offset-first BCE + 0-call hit/miss).
   (def i64t-get ((tab &i64-vec) (key i64)) -> (? i64)
     (if (fx= key 0)
-      (if (fx= (i64-vec-ref tab (it-off-has0)) 1) (i64-vec-ref tab (it-off-val0)) nil)
-      (let* ((mask (i64-vec-ref tab (it-off-mask)))
-             (seed (i64-vec-ref tab (it-off-seed)))
-             (r (i64t-probe tab key (fxand (splitmix61-seeded-m key seed) mask) mask)))
-        (if (fx>= r 0) (i64-vec-ref tab (fx+ (fx+ (it-off-slots) (fxshl r 1)) 1)) nil))))
+      (if (fx= (i64-vec-ref tab (it-off-has0)) 1) (fx+ (i64-vec-ref tab (it-off-val0)) 0) nil)
+      (let* ((mask (fx+ (i64-vec-ref tab (it-off-mask)) 0))
+             (seed (fx+ (i64-vec-ref tab (it-off-seed)) 0))
+             (slot (fxand (splitmix61-seeded-m key seed) mask))
+             (off (fx+ (it-off-slots) (fxshl slot 1)))
+             (v0 (fx+ (i64-vec-ref tab (fx+ off 1)) 0))
+             (k (fx+ (i64-vec-ref tab off) 0)))
+        (cond
+          ((fx= k key) v0)
+          ((fx= k 0) nil)
+          (t (let ((r (i64t-probe tab key (fxand (fx+ slot 1) mask) mask)))
+               (if (fx>= r 0) (fx+ (i64-vec-ref tab (fx+ (fx+ (it-off-slots) (fxshl r 1)) 1)) 0) nil)))))))
 
   ;; Return t iff key is currently stored in tab.
   (def i64t-has ((tab &i64-vec) (key i64)) -> bool
@@ -419,15 +435,18 @@
                                                       (it-off-val0) val)
                                          (it-off-cnt) (if (fx= was0 0) (fx+ cnt 1) cnt))))
         (i64-vec-set t1 (it-off-ret0) -2))
-      (let* ((mask (i64-vec-ref tab (it-off-mask)))
-             (seed (i64-vec-ref tab (it-off-seed)))
-             (r (i64t-probe tab key (fxand (splitmix61-seeded-m key seed) mask) mask)))
+      (let* ((mask (fx+ (i64-vec-ref tab (it-off-mask)) 0))
+             (seed (fx+ (i64-vec-ref tab (it-off-seed)) 0))
+             (slot0 (fxand (splitmix61-seeded-m key seed) mask))
+             (k0 (fx+ (i64-vec-ref tab (fx+ (it-off-slots) (fxshl slot0 1))) 0))
+             (r (cond ((fx= k0 key) slot0) ((fx= k0 0) (fx- -1 slot0))
+                      (t (i64t-probe tab key (fxand (fx+ slot0 1) mask) mask)))))
         (if (fx>= r 0)
           (let ((off (fx+ (it-off-slots) (fxshl r 1))))
             (i64-vec-set (i64-vec-set tab (fx+ off 1) val) (it-off-ret0) r))
           (let* ((slot (fx- -1 r))
                  (off (fx+ (it-off-slots) (fxshl slot 1)))
-                 (cnt (i64-vec-ref tab (it-off-cnt)))
+                 (cnt (fx+ (i64-vec-ref tab (it-off-cnt)) 0))
                  ((t1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set tab (fx+ off 1) val)
                                                           off key)
                                              (it-off-cnt) (fx+ cnt 1))))
@@ -750,9 +769,12 @@
             (u8-vec-u32-at slab (fx+ soff 4))
             (u8-vec-u32-at slab (fx+ soff (tag-klen tag))))))))
 
-  ;; Copy rem bytes from borrowed slab[off..off+rem) into !strbuf via 8-byte u64 stores (sb is param 0 for __pwf!).
+  ;; Copy rem bytes from borrowed slab[off..off+rem) into !strbuf via 16B/8B high-offset-first u64 pushes (sb param 0).
   (def- slab-read-sb ((sb !strbuf) (slab &u8-vec) (off i64) (rem i64)) -> str
     (cond
+      ((fx>= rem 16)
+       (let* ((w1 (u8-vec-u64-at slab (fx+ off 8))) (w0 (u8-vec-u64-at slab off)))
+         (slab-read-sb (strbuf-push-u64! (strbuf-push-u64! sb w0) w1) slab (fx+ off 16) (fx- rem 16))))
       ((fx>= rem 8)
        (slab-read-sb (strbuf-push-u64! sb (u8-vec-u64-at slab off)) slab (fx+ off 8) (fx- rem 8)))
       ((fx>= rem 4)
@@ -836,7 +858,7 @@
 
   ;; Locate string key: returns slot >= 0 on hit, or -(empty_slot + 1) < 0 on miss.
   (def strt-find-slot ((meta &i64-vec) (slab &u8-vec) (key str) (h31 i64)) -> i64
-    (let ((mask (i64-vec-ref meta (sm-off-mask)))
+    (let ((mask (fx+ (i64-vec-ref meta (sm-off-mask)) 0))
           (klen (len key)))
       (if (fx< klen (sm-large))
         (strt-probe-small meta slab mask key klen (fxor (fxshl h31 14) klen) (fxand h31 mask))
@@ -845,8 +867,8 @@
   ;; Return the stored value at occupied slot s (zero-copy from bigs for >=1 KiB values; high-offset-first BCE).
   (def strt-slot-val-at ((meta &i64-vec) (slab &u8-vec) (bigs (&vec str)) (s i64)) -> str
     (let* ((moff (fx+ (sm-off-slots) (fxshl s 1)))
-           (soff (i64-vec-ref meta (fx+ moff 1)))
-           (tag (i64-vec-ref meta moff)))
+           (soff (fx+ (i64-vec-ref meta (fx+ moff 1)) 0))
+           (tag (fx+ (i64-vec-ref meta moff) 0)))
       (cond
         ((tag-side-val-p tag)
          (let ((vid (if (tag-large-key-p tag)
@@ -860,9 +882,26 @@
         (t (slab-read-str slab (fx+ soff (tag-klen tag)) (tag-vlen tag))))))
 
   ;; Lookup string key in O(1), returning stored value (zero-copy for >=1 KiB) or nil if absent.
+  ;; Peels probe-0 directly with high-offset-first BCE so hits/empty misses make zero helper calls and load meta once!
   (def strt-get ((meta &i64-vec) (slab &u8-vec) (bigs (&vec str)) (key str) (h31 i64)) -> (? str)
-    (let ((r (strt-find-slot meta slab key h31)))
-      (if (fx>= r 0) (strt-slot-val-at meta slab bigs r) nil)))
+    (let ((klen (len key))
+          (mask (fx+ (i64-vec-ref meta (sm-off-mask)) 0)))
+      (if (fx< klen (sm-large))
+        (let* ((slot (fxand h31 mask))
+               (moff (fx+ (sm-off-slots) (fxshl slot 1)))
+               (soff (fx+ (i64-vec-ref meta (fx+ moff 1)) 0))
+               (tag (fx+ (i64-vec-ref meta moff) 0))
+               (want-hk (fxor (fxshl h31 14) klen)))
+          (cond
+            ((fx= tag 0) nil)
+            ((and (fx= (fxshr tag 14) want-hk) (slab-eq-str slab soff key klen))
+             (if (tag-side-val-p tag)
+               (vec-ref bigs (u8-vec-u32-at slab (fx+ soff klen)))
+               (slab-read-str slab (fx+ soff klen) (tag-vlen tag))))
+            (t (let ((r (strt-probe-small meta slab mask key klen want-hk (fxand (fx+ slot 1) mask))))
+                 (if (fx>= r 0) (strt-slot-val-at meta slab bigs r) nil)))))
+        (let ((r (strt-probe-large meta slab mask key klen h31 (fxand h31 mask))))
+          (if (fx>= r 0) (strt-slot-val-at meta slab bigs r) nil)))))
 
   ;; Return t iff string key is present.
   (def strt-has ((meta &i64-vec) (slab &u8-vec) (key str) (h31 i64)) -> bool
