@@ -78,7 +78,6 @@ int64_t adm_s_seal_pack_seg_hdr(uint8_t *req_base, int64_t req_len, const uint8_
 int64_t adm_s_seal_pack_frame_req(const uint8_t *frame_base, int64_t frame_len, const int64_t *meta, uint8_t *req_base, int64_t req_len);
 int64_t adm_s_next_pow2_cap(int64_t cur_cap, int64_t need, int64_t init_cap, int64_t max_cap);
 int64_t adm_s_admit_check(int64_t cur_s, int64_t add_s, int64_t max_s, int64_t cur_b, int64_t add_b, int64_t budget);
-int64_t adm_s_abi_short_buf_need(int64_t rc, int64_t bias, int64_t max_bytes);
 int64_t adm_s_mapped_collect_staged(const uint8_t *segs_base, int64_t segs_len, int64_t cnt, uint8_t *out_base, int64_t out_len);
 int64_t adm_s_vec_check_retired(const uint8_t *segs_base, int64_t segs_len, const uint8_t *ret_id_base, int64_t ret_id_len, const uint8_t *exp_old, int64_t exp_old_len);
 int64_t adm_s_open_can_defer(int64_t flags, const int64_t *vals);
@@ -141,6 +140,7 @@ int64_t adm_s_read_rc(int64_t got, int64_t bias, int64_t cut, int64_t cap, int64
 int64_t adm_s_classify_abi_reply(int64_t mode, const int64_t *vals, int64_t *out);
 int64_t adm_s_serve_pack_cmd(uint8_t *cmd24_base, int64_t cmd24_len, uint8_t *scratch_base, int64_t scratch_len, const int64_t *vals, const uint8_t *meta);
 int64_t adm_s_ptr_table_op(uint8_t *tab_base, int64_t tab_len, int64_t val, int64_t mode);
+int64_t adm_s_slot_plan(int64_t phase, int64_t a, int64_t b, int64_t hint);
 int64_t adm_s_open_flow_plan(int64_t mode, const uint8_t *buf_base, int64_t buf_len, const int64_t *vals, int64_t *out);
 int64_t adm_s_core_op_plan(int64_t mode, const uint8_t *buf_base, int64_t buf_len, const int64_t *vals, int64_t *out);
 int64_t adm_s_open_select_parse_segs(const uint8_t *body_base, int64_t body_len, uint8_t *segs, int64_t slen, const int64_t *vals, int64_t *out); /* writes exact out[0..2] */

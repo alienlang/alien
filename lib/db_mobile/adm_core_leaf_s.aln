@@ -1160,16 +1160,6 @@
   (if (u> cur_b (- -1 add_b)) (return 0))
   (return (if (u<= (+ cur_b add_b) budget) 1 0)))
 
-;; Decode negative ABI short-buffer rc with bias; returns -1 if not short-buf, 0 if >max_bytes, else needed bytes.
-(def adm_s_abi_short_buf_need ((rc i64) (bias i64) (max_bytes i64)) -> i64
-  (if (or (< bias 0) (<= max_bytes 0)) (return -1))
-  (let ((thresh i64 (- 0 bias)))
-    (if (>= rc thresh) (return -1))
-    (let* ((mag i64 (+ (- 0 (+ rc 1)) 1))
-           (need i64 (- mag bias)))
-      (if (or (= need 0) (u> need max_bytes)) (return 0))
-      (return need))))
-
 ;; Count (len(out)=0) or copy 96-byte stage_names (len(out)>0) of VEC_IMPORT_COPY entries in 224 B AdmMappedSegEntry[].
 (def adm_s_mapped_collect_staged ((segs (slice u8)) (cnt i64) (out (slice u8 mut))) -> i64
   (let ((slen i64 (len segs)) (olen i64 (len out)))
