@@ -1394,10 +1394,11 @@
 (def xa-fs-pack-rodata (ro-entries)
   (if (null ro-entries)
     (list "" nil (map) (map))
-    (let ((ordered (xa-append-fast (xa-fs-ro-pick-al ro-entries 8 nil)
-                     (xa-append-fast (xa-fs-ro-pick-al ro-entries 4 nil)
-                       (xa-append-fast (xa-fs-ro-pick-al ro-entries 2 nil)
-                         (xa-fs-ro-pick-al ro-entries 1 nil))))))
+    (let ((ordered (xa-append-fast (xa-fs-ro-pick-al ro-entries 16 nil)
+                     (xa-append-fast (xa-fs-ro-pick-al ro-entries 8 nil)
+                       (xa-append-fast (xa-fs-ro-pick-al ro-entries 4 nil)
+                         (xa-append-fast (xa-fs-ro-pick-al ro-entries 2 nil)
+                           (xa-fs-ro-pick-al ro-entries 1 nil)))))))
       (xa-fs-pack-ro-loop ordered 0 nil nil (map) (map)))))
 
 ;; Insert `.rodata` symbol offsets shifted by `ro-base` into `lbls` map in O(K), order-independent, for flat `--out-bin`/`--out-elf` encoding.

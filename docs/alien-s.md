@@ -768,23 +768,28 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
       zero libc math calls, zero `gs:`, and zero `x18`/`x28`). On `wasm32-none`, `f64->i64` / `f32->i64` use
       guarded total truncation returning `INT64_MIN` on NaN, infinity, or out-of-range inputs without
       trapping (matching x86-64 and AArch64 bit-for-bit).
-  - Emit relocatable ELF64, Apple ARM64 Mach-O64, or LLVM Wasm32 `.o` objects (`--out-obj`), standalone W^X
-    callable ELF64 leaf containers (`--out-elf` with `--base-addr`, `--phys-addr`, `--entry` on ELF64
-    `*-none` targets only), position-independent flat machine-code binaries (`--out-bin` on native `*-none`
-    targets only), freestanding C99/C11/C++20 headers (`--emit-header`, with
-    `const uint8_t *<name>_base, int64_t <name>_len` for `(slice u8)` and
-    `uint8_t *<name>_base, int64_t <name>_len` for `(slice u8 mut)`, opt-in `--header-size-t` on 64-bit
-    native targets emitting `size_t <name>_len` with `+0 B` object parity and a C11/C++11+
-    `sizeof(size_t) == sizeof(int64_t)` check for `-Wconversion`/`-Wsign-conversion` callers -- callers must
-    pass lengths in `0..INT64_MAX`, as values `> INT64_MAX` are reinterpreted as negative `int64_t` where
-    checked element/subslice/wipe/crc accesses trap fail-closed with zero OOB reads/writes while `(len s)`
-    observes a negative value and `(< i (len s))` loops run 0 times and return normally -- and a built-in
-    C99/C11/C23/C++20/GNU denylist rejecting keywords, `std`, `linux`/`unix`, `<stdint.h>`/`<stddef.h>`
-    including `unreachable`, standard-library functions including `<math.h>`/`<complex.h>` `f`/`l` variants,
-    common standard-header macros/types such as `assert`/`EOF`/`FILE`/`INT_MAX`, and `__`; use
-    `--sym-prefix` for portable collision-free exports against platform/third-party headers), deterministic
-    JSON/S-exp symbol/relocation/SHA-256 manifests (`--emit-symmap`), and canonical post-RA MIR dumps
-    (`--emit-mir` on x86-64/AArch64) in a single invocation. Mach-O targets (`aarch64-apple-none` and hosted
+  - Emit relocatable ELF64, Apple ARM64 Mach-O64, or LLVM Wasm32 `.o` objects (`--out-obj`), standalone
+    strict-W^X callable ELF64 leaf containers (`--out-elf` with `--base-addr`, `--phys-addr`, `--rodata-addr`,
+    `--rodata-phys-addr`, `--entry` on ELF64 `*-none` targets only; stateless images emit a single `RX`
+    `PT_LOAD`, while modules with `.rodata` or `--embed-blob` emit page-aligned strict-W^X multi-segment `RX`
+    + `R` `PT_LOAD`s with canonical 48-bit VA/PA disjointness and exact per-site PC32/ADRP displacement
+    checks, verifiable byte-for-byte via `alien-ir-verify --verify-elf-mir`), position-independent flat
+    machine-code binaries (`--out-bin` on native `*-none` targets only), freestanding C99/C11/C++20 headers
+    (`--emit-header`, with `const uint8_t *<name>_base, int64_t <name>_len` for `(slice u8)` and
+    `uint8_t *<name>_base, int64_t <name>_len` for `(slice u8 mut)`, non-callable
+    `extern const uint8_t <sym>[];` declarations for `(attrs hw-isr)`/`(attrs hw-isr-err)` entries, opt-in
+    `--header-size-t` on 64-bit native targets emitting `size_t <name>_len` with `+0 B` object parity and a
+    C11/C++11+ `sizeof(size_t) == sizeof(int64_t)` check for `-Wconversion`/`-Wsign-conversion` callers --
+    callers must pass lengths in `0..INT64_MAX`, as values `> INT64_MAX` are reinterpreted as negative
+    `int64_t` where checked element/subslice/wipe/crc accesses trap fail-closed with zero OOB reads/writes
+    while `(len s)` observes a negative value and `(< i (len s))` loops run 0 times and return normally --
+    and a built-in C99/C11/C23/C++20/GNU denylist rejecting keywords, `std`, `linux`/`unix`,
+    `<stdint.h>`/`<stddef.h>` including `unreachable`, standard-library functions including
+    `<math.h>`/`<complex.h>` `f`/`l` variants, common standard-header macros/types such as
+    `assert`/`EOF`/`FILE`/`INT_MAX`, and `__`; use `--sym-prefix` for portable collision-free exports against
+    platform/third-party headers), deterministic JSON/S-exp symbol/relocation/SHA-256 manifests
+    (`--emit-symmap`), and canonical post-RA MIR dumps (`--emit-mir` on x86-64/AArch64) in a single
+    invocation. Mach-O targets (`aarch64-apple-none` and hosted
     `--alien-s --target aarch64-apple-{darwin,ios,ios-sim}`) emit Mach-O64 `.o` via `--out-obj`
     (`aarch64-apple-none` also accepts `--out-bin`; `--out-elf` is rejected on all Mach-O targets, and
     hosted `--alien-s` targets reject both `--out-bin` and `--out-elf`). `wasm32-none` emits relocatable
@@ -794,20 +799,44 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
     failing closed on `--out-elf`, `--out-bin`, `--section`, `--leaf-align`, `--header-size-t`,
     `--allow-priv-isa`, `--allow-crc32`, `--emit-mir`, MMIO, atomics, hardware I/O fences, `(attrs isr)`,
     and hosted `wasm32`/`wasm32-wasi` targets).
-  - Support `--quoted-def <d1,d2,...>`, `--section <name>`, `--sym-prefix <pfx>`,
+  - Support `--quoted-def <d1,d2,...>`, repeatable `--embed-blob <sym>=<path>` (binding `(extern-blob sym)`
+    as a read-only `(slice u8)` with compile-time length, validating non-empty regular files `<= 64 MiB`,
+    non-reserved symbols, zero collisions, and path-alias rejection), `--section <name>`, `--sym-prefix <pfx>`,
     `--leaf-align <1|4|16|32|64>`, `--trap-mode <inline|extern|sym:NAME>`, `--hidden` (marks public `def`
     exports `STV_HIDDEN` on ELF64, `N_PEXT` private external on Mach-O64, or `WASM_SYM_VISIBILITY_HIDDEN` on
     `wasm32-none` with `--out-obj`, while `def-` private helpers stay `STB_LOCAL` / non-external `N_SECT` /
     `WASM_SYM_BINDING_LOCAL` and are omitted from `--emit-header`), `--header-size-t` (with `--emit-header`
-    on 64-bit native targets), opt-in `--allow-priv-isa` and `--allow-fp-simd`, and full Tier-B MIR
-    verification via `--verify-ir` (invoking
-    `build/alien-ir-verify --target <target> --strict-unpriv [--allow-priv-isa] [--allow-fp-simd]` on native
-    targets, and the independent Wasm32 object verifier
+    on 64-bit native targets), opt-in `--allow-priv-isa`, `--smap`, and `--allow-fp-simd`, and full Tier-B
+    MIR verification via `--verify-ir` (invoking
+    `build/alien-ir-verify --target <target> --strict-unpriv [--allow-priv-isa] [--smap] [--allow-fp-simd]`
+    on native targets, and the independent Wasm32 object verifier
     `build/alien-ir-verify --target wasm32-none --strict-unpriv --verify-wasm-fs <staged.o>` on
     `wasm32-none`, before atomic publication, supporting full 3-target (`x86-64`, `AArch64`, `Wasm32`)
     independent bounded-recursion and stack-budget certification under `--allow-bounded-recursion` and
     `--max-stack-bytes <B>`; see [`multi-target.md`](multi-target.md)
     and [Freestanding Wasm32 verification](cli-and-tooling.md#freestanding-wasm32-verification)).
+  - **Opt-in `--allow-priv-isa` OS Boot, Hardware ISR, MMU, and FPU/XSAVE Intrinsics:**
+    - **x86-64 (`--target x86-64-none --allow-priv-isa`):** `(x64-sti)`, `(x64-cli)`, `(x64-clac)`,
+      `(x64-pause)`, `(x64-swapgs)`, `(x64-rdflags)`, `(x64-rdsp)`, `(x64-str)`, `(x64-ltr! sel)`,
+      `(x64-lidt! desc10)` / `(x64-lgdt! desc10)` (length `>= 10`), `(x64-rdcr0/2/3/4)`, `(x64-wrcr0/3/4! v)`,
+      `(x64-invlpg! va)`, trusted Ring-0->Ring-3 transitions `(x64-iretq-enter! rip cs rflags rsp ss)` and
+      `(x64-sysretq-enter! rip rflags rsp)` (verifying canonical low-half `(rip >> 47) == 0` and
+      `(rsp >> 47) == 0`, sanitizing `RFLAGS`, and scrubbing unused GPRs including `rbp`), verified
+      ordinary-vector `(attrs hw-isr)` / `(attrs hw-isr-err)` stubs (read-only `(frame (ptr u64))` hardware
+      `IRETQ` frame with read-only `hw-isr-rip`/`cs`/`rflags`/`rsp`/`ss` getters and bounded
+      `hw-isr-set-gpr!` for slots `0..14`, uniform 16-byte stack alignment, 15-GPR push/pop symmetry, `cld` +
+      optional `--smap` `clac`, CS.RPL-conditional `swapgs` + post-branch join `lfence` on entry and exit,
+      `iretq`, `--trap-mode inline` and banned-op closure enforcement, `(isr-addr sym)`, zero `call-leaf` or
+      callable C prototypes), and hardware-authenticated FPU/XSAVE transfers `(x64-fxsave64! buf)` /
+      `(x64-fxrstor64! buf)` / `(x64-xsave64! buf mask)` / `(x64-xrstor64! buf mask)` restricted to call-free
+      integer-only `(attrs fpu-state-transfer)` leaves with `--trap-mode inline` and transitive
+      interprocedural FP/SIMD/MXCSR kill + LICM barriers across wrapper callers.
+    - **AArch64 EL1 (`--target aarch64-none --allow-priv-isa` only; rejected on `aarch64-apple-none`):** 12
+      EL1 system registers (`SCTLR_EL1`, `TCR_EL1`, `MAIR_EL1`, `TTBR0_EL1`, `TTBR1_EL1`, `ELR_EL1`,
+      `SPSR_EL1`, `SP_EL0`, `TPIDR_EL0`, `TPIDR_EL1`, read-only `ESR_EL1`/`FAR_EL1`), local and
+      inner-shareable SMP TLB invalidations `(a64-tlbi-vmalle1)`, `(a64-tlbi-vmalle1is)`,
+      `(a64-tlbi-vae1! va asid)`, `(a64-tlbi-vae1is! va asid)`, `(a64-daifset! imm4)`, `(a64-daifclr! imm4)`,
+      and `(a64-wfe)`.
 - **Related ordinary-Alien freestanding & FFI flags (outside `--alien-s`):**
   - Ordinary Alien `--target wasm32 --lib --wasm-embedded --wasm-reloc` (canonical `wasm32-unknown-unknown`)
     emits a standard LLVM Wasm32 relocatable `.o` (`linking` v2 + `reloc.CODE`) for `wasm-ld` (complementing
@@ -859,19 +888,22 @@ Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers 
 - **Supported in `--alien-s`:** `i64`/`u64`/`usize`/`isize`/`c-ptr` leaves (`i32`/`u32` in `(values T0 T1)` /
   `let-mv` / `struct-layout`), 7..16 flattened ABI words, checked `(slice u8 [mut])` and `(ptr T [mut])`,
   `(slice-null? s)`, overlap-safe GPR-only byte-slice bulk ops (`slice-memcpy!`, `slice-memmove!`,
-  `slice-memset!`, `slice-memcmp`), stack-allocated `local-buf`, `.rodata` constant tables and `(bytes ...)`,
-  `struct-layout` + language-guarded `--emit-struct-defs`, acyclic `call-leaf`, `(values T0 T1)` multi-word
-  scalar returns + typed `let-mv`, opt-in `--allow-bounded-recursion` + `--max-stack-bytes <B>` with full
-  3-target (`x86-64`, `AArch64`, `Wasm32`) independent bounded-recursion verification (`alien-ir-verify
-  --strict-unpriv` on native targets and `--verify-wasm-fs` on `wasm32-none`), `-Os` cost-gated small `def-`
-  inlining + frameless true leaves, signed `/` and `mod` + checked `udiv`/`urem`/`sdiv`/`srem`, hardware
-  `crc32c*`, `secure-wipe!`, checked MMIO + fences + 32/64-bit atomics + `(attrs isr)`, opt-in
-  `--allow-fp-simd` (`f32`/`f64`/`v128`) across x86-64/AArch64/`wasm32-none`, opt-in `--allow-syscall`
-  (`linux-syscall` on Linux/Android, `a64-svc0` on `aarch64-none`, `x64-syscall0` on `x86-64-none`),
-  `--emit-header` / `--header-size-t` / `--hidden`, `--verify-ir` (which invokes `alien-ir-verify
-  --strict-unpriv` internally on native targets), and direct `alien-lean --alien-s` Lean 4 extraction.
+  `slice-memset!`, `slice-memcmp`), stack-allocated `local-buf`, `.rodata` constant tables / `(bytes ...)` /
+  `--embed-blob` `(extern-blob sym)`, `struct-layout` + language-guarded `--emit-struct-defs`, acyclic
+  `call-leaf`, `(values T0 T1)` multi-word scalar returns + typed `let-mv`, opt-in
+  `--allow-bounded-recursion` + `--max-stack-bytes <B>` with full 3-target (`x86-64`, `AArch64`, `Wasm32`)
+  independent bounded-recursion verification (`alien-ir-verify --strict-unpriv` on native targets and
+  `--verify-wasm-fs` on `wasm32-none`), `-Os` cost-gated small `def-` inlining + frameless true leaves,
+  signed `/` and `mod` + checked `udiv`/`urem`/`sdiv`/`srem`, hardware `crc32c*`, `secure-wipe!`, checked
+  MMIO + fences + 32/64-bit atomics + `(attrs isr)`, opt-in `--allow-fp-simd` (`f32`/`f64`/`v128`) across
+  x86-64/AArch64/`wasm32-none`, opt-in `--allow-syscall` (`linux-syscall` on Linux/Android, `a64-svc0` on
+  `aarch64-none`, `x64-syscall0` on `x86-64-none`), opt-in `--allow-priv-isa` OS boot / `(attrs hw-isr)` /
+  `(attrs hw-isr-err)` + `--smap` / `(attrs fpu-state-transfer)` FXSAVE+XSAVE / AArch64 EL1 + SMP TLBI
+  intrinsics, multi-segment strict-W^X `--out-elf` (`--rodata-addr`/`--rodata-phys-addr`) +
+  `--verify-elf-mir`, `--emit-header` / `--header-size-t` / `--hidden`, `--verify-ir` (which invokes
+  `alien-ir-verify --strict-unpriv` internally on native targets and `--verify-wasm-fs` on `wasm32-none`),
+  and direct `alien-lean --alien-s` Lean 4 extraction.
 - **Not yet supported in `--alien-s`:**
   - External C/host function declarations and indirect function-pointer calls (`extern-fn` / `call-indirect`) inside Typed Alien-S modules.
   - Wider SIMD and low-precision lanes (`v256`/`v512`, `f16`/`bf16`, NEON `SDOT`) beyond portable 128-bit `v128`.
   - Cross-module Typed Alien-S imports (`extern-leaf`).
-  - Expanded `--allow-priv-isa` interrupt-handler and bare-metal boot intrinsics.

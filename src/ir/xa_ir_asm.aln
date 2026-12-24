@@ -68,8 +68,9 @@
 (def- xa-op-id-c ((op str)) -> i64
   ;; Keep the highest opcode ID as an explicit `((equal op "...") N)` clause for `sde-extract-x64-max-opcode`.
   (cond
+    ((equal op "clac") 439)
     ((equal op "crc32c-rr") 405)
-    (t (xa-op-id-str op "|cmp-ri:10|cmp-rr:22|cmp-rm:388|cmp-mi32:390|call:9|call-r:59|cpuid:103|cqo:52|cmovcc:76|cvtsi2sd-xr:92|cvttsd2si-rx:93|cvtss2sd-xx:116|cvtsd2ss-xx:117|cmpps-xxi:223|"))))
+    (t (xa-op-id-str op "|cmp-ri:10|cmp-rr:22|cmp-rm:388|cmp-mi32:390|call:9|call-r:59|cpuid:103|cqo:52|cmovcc:76|cvtsi2sd-xr:92|cvttsd2si-rx:93|cvtss2sd-xx:116|cvtsd2ss-xx:117|cmpps-xxi:223|cli:422|cld:423|"))))
 ;; Map the primary 'm'-prefixed x86-64 IR mov/movzx mnemonics to dense integer opcode IDs.
 (def- xa-op-id-m ((op str)) -> i64
   (let ((id (xa-op-id-str-get op "|mov-rr:1|mov-rm:2|mov-mr:3|mov-ri:4|mov-rrip:16|mov-ripr:17|mov-mr8:39|movzx-rm8:38|movzx-rx8:40|mov-xr8:41|mov-rx32:42|"))) (if (fx>= id 0) id (xa-op-id-m2 op))))
@@ -80,14 +81,14 @@
     ((equal op "maxss-xx") 418)
     ((equal op "mulx-rrr") 410)
     ((equal op "mov-xr16") 389)
-    (t (xa-op-id-str op "|mov-xr32:43|mov-rx64:44|mov-xr64:45|mov-rr32:56|mov-rgs:70|mov-gsr:71|mul-r:63|movq-xr:79|movq-rx:80|movdqu-xm:81|mulsd-xx:88|minsd-xx:184|maxsd-xx:185|minss-xx:417|minps-xx:200|minpd-xx:201|maxps-xx:202|maxpd-xx:203|mulpd-xx:100|movsd-xx:94|movsd-xm:95|movsd-mx:96|movupd-xm:97|movupd-mx:98|movss-xm:114|movss-mx:115|mulss-xx:119|mulps-xx:170|movsxd-rx32:120|mov-rm32:135|movsxd-rm32:261|bt-rr:263|mov-mr32:136|movzx-rb:141|mov-mi64:142|movsx-rm16:143|movzx-rm16:245|movzx-rx16:246|mov-rx32-1:247|mov-xr32-1:248|mov-mr16:144|movsx-rr:145|mov-gsi64:150|movdqu-mx:151|movdqa-xx:152|movdqu-xrip:180|"))))
+    (t (xa-op-id-str op "|mov-xr32:43|mov-rx64:44|mov-xr64:45|mov-rr32:56|mov-rgs:70|mov-gsr:71|mul-r:63|movq-xr:79|movq-rx:80|movdqu-xm:81|mulsd-xx:88|minsd-xx:184|maxsd-xx:185|minss-xx:417|minps-xx:200|minpd-xx:201|maxps-xx:202|maxpd-xx:203|mulpd-xx:100|movsd-xx:94|movsd-xm:95|movsd-mx:96|movupd-xm:97|movupd-mx:98|movss-xm:114|movss-mx:115|mulss-xx:119|mulps-xx:170|movsxd-rx32:120|mov-rm32:135|movsxd-rm32:261|bt-rr:263|mov-mr32:136|movzx-rb:141|mov-mi64:142|movsx-rm16:143|movzx-rm16:245|movzx-rx16:246|mov-rx32-1:247|mov-xr32-1:248|mov-mr16:144|movsx-rr:145|mov-gsi64:150|movdqu-mx:151|movdqa-xx:152|movdqu-xrip:180|mov-rcr:433|mov-crr:434|"))))
 ;; Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE/SSSE3 packed ops) to dense opcode IDs.
 (def- xa-op-id-p ((op str)) -> i64
   ;; Keep the highest opcode ID as an explicit `((equal op "...") N)` clause for `sde-extract-x64-max-opcode`.
   (cond
     ((equal op "paddusb-xx") 411)
     ((equal op "psubusb-xx") 412)
-    (t (xa-op-id-str op "|push:18|pop:19|push-i:20|popcnt-rr:69|pause:75|pcmpeqb-xx:82|por-xx:83|pmovmskb-rx:84|punpcklqdq-xx:85|punpckhqdq-xx:153|paddd-xx:154|paddb-xx:179|pcmpgtb-xx:181|paddq-xx:192|psubq-xx:193|pand-xx:195|psubd-xx:199|pcmpgtd-xx:204|pmuludq-xx:205|punpckldq-xx:206|pshufd-xxi:155|pshufb-xx:156|palignr-xxi:157|pxor-xx:168|pmaddwd-xx:217|punpcklbw-xx:218|punpckhbw-xx:219|psraw-xi:220|packssdw-xx:222|pandn-xx:224|psubb-xx:362|pminub-xx:363|pmaxub-xx:364|psadbw-xx:365|"))))
+    (t (xa-op-id-str op "|push:18|pop:19|push-i:20|pushfq:425|popcnt-rr:69|pause:75|pcmpeqb-xx:82|por-xx:83|pmovmskb-rx:84|punpcklqdq-xx:85|punpckhqdq-xx:153|paddd-xx:154|paddb-xx:179|pcmpgtb-xx:181|paddq-xx:192|psubq-xx:193|pand-xx:195|psubd-xx:199|pcmpgtd-xx:204|pmuludq-xx:205|punpckldq-xx:206|pshufd-xxi:155|pshufb-xx:156|palignr-xxi:157|pxor-xx:168|pmaddwd-xx:217|punpcklbw-xx:218|punpckhbw-xx:219|psraw-xi:220|packssdw-xx:222|pandn-xx:224|psubb-xx:362|pminub-xx:363|pmaxub-xx:364|psadbw-xx:365|"))))
 ;; Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs.
 (def- xa-op-id-s ((op str)) -> i64
   ;; Keep the highest opcode ID as an explicit `((equal op "...") N)` clause for `sde-extract-x64-max-opcode`.
@@ -95,7 +96,7 @@
     ((equal op "shlx-rrr") 384)
     ((equal op "shrx-rrr") 385)
     ((equal op "sarx-rrr") 386)
-    (t (xa-op-id-str op "|sub-ri:12|sub-rr:24|sub32-rr:280|sbb-rr:30|shl-ri:34|shr-ri:35|sar-ri:36|shl32-ri:285|shr32-ri:286|syscall:53|shl-rcl:57|shr-rcl:58|sar-rcl:67|subsd-xx:87|subss-xx:413|subpd-xx:194|subps-xx:198|sqrtsd-xx:90|sqrtss-xx:415|sqrtpd-xx:209|sqrtps-xx:320|setcc:140|sha256rnds2-xx:158|sha256msg1-xx:159|sha256msg2-xx:160|sha1rnds4-xxi:239|sha1nexte-xx:240|sha1msg1-xx:241|sha1msg2-xx:242|shufps-xxi:221|"))))
+    (t (xa-op-id-str op "|sub-ri:12|sub-rr:24|sub32-rr:280|sbb-rr:30|shl-ri:34|shr-ri:35|sar-ri:36|shl32-ri:285|shr32-ri:286|syscall:53|shl-rcl:57|shr-rcl:58|sar-rcl:67|subsd-xx:87|subss-xx:413|subpd-xx:194|subps-xx:198|sqrtsd-xx:90|sqrtss-xx:415|sqrtpd-xx:209|sqrtps-xx:320|setcc:140|sha256rnds2-xx:158|sha256msg1-xx:159|sha256msg2-xx:160|sha1rnds4-xxi:239|sha1nexte-xx:240|sha1msg1-xx:241|sha1msg2-xx:242|shufps-xxi:221|sti:421|swapgs:424|sysretq:427|str-r:428|"))))
 ;; Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs.
 (def- xa-op-id-v ((op str)) -> i64
   (let ((id (xa-op-id-str-get op "|vzeroupper:105|vmovupd-ym:106|vmovupd-my:107|vaddpd-yyy:108|vmulpd-yyy:109|vfmadd231pd-yyy:110|vfmadd231sd-xxx:161|vbroadcastsd-ym:111|vextractf128-xyi:112|vpxor-yyy:113|vsubpd-yyy:212|vdivpd-yyy:213|vsqrtpd-yy:214|vfnmadd231sd-xxx:215|vfnmadd231ss-xxx:216|vcvtph2ps-xx:225|vcvtps2ph-xxi:226|"))) (if (fx>= id 0) id (xa-op-id-v2 op))))
@@ -123,12 +124,12 @@
      (case (at op 0)
        (97 (xa-op-id-a op)) (98 (cond ((equal op "bzhi-rrr") 392) (t (xa-op-id-str op "|bsf-rr:78|bsr-rr:139|bswap32:138|bswap64:207|")))) (99 (xa-op-id-c op))
        (100 (xa-op-id-str op "|div-r:65|div-r32:238|divsd-xx:89|divss-xx:414|divpd-xx:208|divps-xx:319|"))
-       (102 (if (equal op "fence") 186 (xa-op-id-bad op))) (104 (if (equal op "hlt") 237 (xa-op-id-bad op)))
-       (105 (xa-op-id-str op "|imul-rr:37|imul-r:64|idiv-r:66|imul-rri:77|imul32-rr:283|imul32-rri:284|in-al-dx:227|in-ax-dx:228|in-eax-dx:229|"))
+       (102 (xa-op-id-str op "|fence:186|fxsave64-m:435|fxrstor64-m:436|")) (104 (if (equal op "hlt") 237 (xa-op-id-bad op)))
+       (105 (xa-op-id-str op "|imul-rr:37|imul-r:64|idiv-r:66|imul-rri:77|imul32-rr:283|imul32-rri:284|in-al-dx:227|in-ax-dx:228|in-eax-dx:229|iretq:426|invlpg-m:432|"))
        (106 (xa-op-id-str op "|jcc:5|jcc-s:6|jmp:7|jmp-s:8|jmp-r:60|"))
        ;; Keep the highest opcode ID as an explicit `((equal op "...") N)` clause for `sde-extract-x64-max-opcode`.
        (107 (cond ((equal op "kmovq-rk") 383) (t (xa-op-id-bad op))))
-       (108 (cond ((equal op "lea32-rm") 288) (t (xa-op-id-str op "|label:0|lea-rm:14|lea-rip:15|lea-sib:148|lea32-sib:287|lock-xadd-mr:72|lock-xchg-mr:73|lock-cmpxchg-mr:74|lock-xadd-mr32:146|lock-cmpxchg-mr32:147|"))))
+       (108 (cond ((equal op "lea32-rm") 288) (t (xa-op-id-str op "|label:0|lea-rm:14|lea-rip:15|lea-sib:148|lea32-sib:287|lock-xadd-mr:72|lock-xchg-mr:73|lock-cmpxchg-mr:74|lock-xadd-mr32:146|lock-cmpxchg-mr32:147|ltr-r:429|lidt-m:430|lgdt-m:431|"))))
        (109 (xa-op-id-m op)) (110 (cond ((equal op "neg-r") 61) ((equal op "not-r") 62) (t (xa-op-id-bad op))))
        (111 (cond ((equal op "or32-rm") 391) (t (xa-op-id-str op "|or-rr:25|or32-rr:281|or-ri:32|out-dx-al:230|out-dx-ax:231|out-dx-eax:232|"))))
        (112 (xa-op-id-p op))
@@ -137,7 +138,8 @@
        (115 (xa-op-id-s op)) (116 (cond ((equal op "test-ri") 13) ((equal op "test-rr") 28) (t (xa-op-id-bad op))))
        (117 (cond ((equal op "ucomisd-xx") 91) ((equal op "ucomiss-xx") 416) ((equal op "unpcklpd-xx") 101) ((equal op "unpckhpd-xx") 102) (t (xa-op-id-bad op))))
        (118 (xa-op-id-v op)) (119 (cond ((equal op "wrgsbase") 178) ((equal op "wrmsr") 234) (t (xa-op-id-bad op))))
-       (120 (xa-op-id-str op "|xor-rr:27|xor-rr32:163|xor-ri:33|xgetbv:104|"))
+       (120 (cond ((equal op "xrstor64-m") 438) ((equal op "xsave64-m") 437)
+                  (t (xa-op-id-str op "|xor-rr:27|xor-rr32:163|xor-ri:33|xgetbv:104|"))))
        (122 (if (equal op "zero-bytes") 49 (xa-op-id-bad op))) (else (xa-op-id-bad op))))))
 ;; Tail-recursively convert any string-head IR instructions into dense numeric-opcode form.
 (def xa-norm-insts-loop (xs acc)
@@ -1211,6 +1213,7 @@
       326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361
       362 363 364 365 366 367 368 369 370 371 373 374 375 376 377 378 379 380 381 382 387 393 394 395 398 399 400 401 402 403 404 406 407 408 409 411 412 413 414 415 416 417 418 420)
      nil)
+    ((421 422 423 424 425 426 427 428 429 430 431 432 433 434 435 436 437 438 439) (xa-gcd-regpos-p3 op))
     (else 'unk)))
 ;; True when register r occupies one of the given operand positions of ins.
 (def- xa-gcd-reg-at-p (ins poss r)
@@ -1818,6 +1821,7 @@
     ((411 412 413 414 415 416 417 418)
      (xa-gas-xx (case op (411 "  paddusb ") (412 "  psubusb ") (413 "  subss ") (414 "  divss ") (415 "  sqrtss ") (416 "  ucomiss ") (417 "  minss ") (else "  maxss ")) (nth 1 ins) (nth 2 ins)))
     (419 (xa-gas-vex-ym-op ins)) (420 (xa-gas-vbcast-yrip ins))
+    ((421 422 423 424 425 426 427 428 429 430 431 432 433 434 435 436 437 438 439) (xa-gas-inst-p3 op ins))
     (else (xa-x64-mir-unknown-err op))))
 ;; Render one normalized x86-64 IR instruction as an Intel-syntax GAS assembly line.
 (def xa-gas-inst (ins)
@@ -1912,79 +1916,7 @@
          (btxt (xa-cat3 "\n.bss\n.p2align 3\nxa_bss_base:\n  .zero " (str bsssize) "\n")))
     (xa-cat5 hdr ctxt dhdr dtxt btxt)))
 ;; Size & raw byte encoding for 32-bit `add r32, imm` (`op 266`, sets 32-bit OF/ZF and zero-extends dst).
-(def xa-add32ri-size ((dst i64) (imm i64)) -> i64
-  (let ((hi (xa-reg-hi dst))) (cond ((xa-i8-fits imm) (fx+ 3 hi)) ((fx= dst 0) 5) (t (fx+ 6 hi)))))
-(def xa-enc-add32ri-raw (dst imm acc)
-  (let* ((d (if (and (numberp dst) (fx>= dst 0) (fx<= dst 15)) dst (error "add32-ri: reg out of range")))
-         (hi (xa-reg-hi d)) (mrm (xa-modrm 3 0 (xa-reg-lo d))))
-    (cond ((xa-i8-fits imm) (if (fx= hi 0) (cons (xa-pk3 131 mrm imm) acc) (cons (xa-pk4 65 131 mrm imm) acc)))
-          ((fx= d 0) (cons (xa-pk1-u32 5 (xa-chk-i32 imm "add32-ri")) acc))
-          ((fx= hi 0) (cons (xa-pk2-u32 129 mrm (xa-chk-i32 imm "add32-ri")) acc))
-          (t (cons (xa-pk3-u32 65 129 mrm (xa-chk-i32 imm "add32-ri")) acc)))))
-;; Exact byte length for 32-bit zero-extending scalar ALU & LEA opcodes `279..288`.
-(def xa-alu32-size (ins) -> i64
-  (let ((op (car ins)))
-    (case op
-      ((279 280 281 282) (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 3 2))
-      (283 (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 4 3))
-      (284 (fx+ (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 1 0) (if (xa-i8-fits (nth 3 ins)) 3 6)))
-      ((285 286) (fx+ (xa-reg-hi (nth 1 ins)) (if (fx= (nth 2 ins) 1) 2 3)))
-      (287 (fx+ (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8) (fx>= (nth 3 ins) 8)) 2 1)
-                (xa-idx-disp-tail-len (nth 2 ins) (nth 5 ins))))
-      (288 (fx+ (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 2 1)
-                (xa-mem-tail-len (nth 2 ins) (nth 3 ins))))
-      (else (xa-x64-mir-unknown-err op)))))
-;; Raw byte encoder for 32-bit zero-extending scalar ALU & LEA opcodes `279..288` (omits REX when all regs < 8).
-(def xa-enc-alu32-raw (ins acc)
-  (let ((op (car ins)))
-    (case op
-      ((279 280 281 282)
-       (let* ((d (xa-chk-reg16 (nth 1 ins) "alu32-rr")) (s (xa-chk-reg16 (nth 2 ins) "alu32-rr"))
-              (opc (case op (279 1) (280 41) (281 9) (else 33)))
-              (r (xa-reg-hi s)) (b (xa-reg-hi d)) (mrm (xa-modrm 3 (xa-reg-lo s) (xa-reg-lo d))))
-         (if (fx= (fxor r b) 0) (cons (xa-pk2 opc mrm) acc) (cons (xa-pk3 (xa-rex 0 r 0 b) opc mrm) acc))))
-      (283
-       (let* ((d (xa-chk-reg16 (nth 1 ins) "imul32-rr")) (s (xa-chk-reg16 (nth 2 ins) "imul32-rr"))
-              (r (xa-reg-hi d)) (b (xa-reg-hi s)) (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))))
-         (if (fx= (fxor r b) 0) (cons (xa-pk3 15 175 mrm) acc) (cons (xa-pk4 (xa-rex 0 r 0 b) 15 175 mrm) acc))))
-      (284
-       (let* ((d (xa-chk-reg16 (nth 1 ins) "imul32-rri")) (s (xa-chk-reg16 (nth 2 ins) "imul32-rri"))
-              (imm (nth 3 ins)) (r (xa-reg-hi d)) (b (xa-reg-hi s))
-              (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))) (rx (not (fx= (fxor r b) 0))))
-         (if (xa-i8-fits imm)
-           (if rx (cons (xa-pk4 (xa-rex 0 r 0 b) 107 mrm imm) acc) (cons (xa-pk3 107 mrm imm) acc))
-           (let ((i32 (xa-chk-i32 imm "imul32-rri")))
-             (if rx (cons (xa-pk3-u32 (xa-rex 0 r 0 b) 105 mrm i32) acc) (cons (xa-pk2-u32 105 mrm i32) acc))))))
-      ((285 286)
-        (let* ((d (xa-chk-reg16 (nth 1 ins) "sh32-ri"))
-               (c0 (nth 2 ins))
-               (c (if (and (numberp c0) (not (f64p c0)) (fx>= c0 1) (fx<= c0 31)) c0 (error "sh32-ri: shift count out of 1..31")))
-               (hi (xa-reg-hi d))
-               (mrm (xa-modrm 3 (if (fx= op 285) 4 5) (xa-reg-lo d))))
-          (cond
-            ((fx= c 1)
-             (if (fx= hi 1) (cons (xa-pk3 65 209 mrm) acc) (cons (xa-pk2 209 mrm) acc)))
-            ((fx= hi 1) (cons (xa-pk4 65 193 mrm c) acc))
-            (t (cons (xa-pk3 193 mrm c) acc)))))
-      (287
-       (let* ((d (xa-chk-reg16 (nth 1 ins) "lea32-sib")) (b (xa-chk-reg16 (nth 2 ins) "lea32-sib"))
-              (i (xa-chk-sib-idx (nth 3 ins) (nth 4 ins)))
-              (rex (xa-rex 0 (xa-reg-hi d) (xa-reg-hi i) (xa-reg-hi b))))
-         (xa-enc-sib-tail-raw (xa-reg-lo d) b i (nth 4 ins) (nth 5 ins)
-           (if (fx= rex 64) (cons (xa-pk1 141) acc) (cons (xa-pk2 rex 141) acc)))))
-      (288 (xa-enc-memop32-raw 141 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
-      (else (xa-x64-mir-unknown-err op)))))
-;; Render Intel-syntax GAS lines for 32-bit zero-extending scalar ALU & LEA opcodes `279..288`.
-(def- xa-gas-alu32 (op ins) -> str
-  (case op
-    ((279 280 281 282 283)
-     (xa-cat5 (case op (279 "  add ") (280 "  sub ") (281 "  or ") (282 "  and ") (else "  imul "))
-       (xa-reg32-name (nth 1 ins)) ", " (xa-reg32-name (nth 2 ins)) "\n"))
-    (284 (xa-cat5 "  imul " (xa-reg32-name (nth 1 ins)) ", " (xa-reg32-name (nth 2 ins)) (xa-cat3 ", " (str (nth 3 ins)) "\n")))
-    ((285 286) (xa-cat5 (if (fx= op 285) "  shl " "  shr ") (xa-reg32-name (nth 1 ins)) ", " (str (nth 2 ins)) "\n"))
-    (287 (xa-cat5 "  lea " (xa-reg32-name (nth 1 ins)) ", " (xa-gas-idxmem-disp (nth 2 ins) (nth 3 ins) (fxshl 1 (nth 4 ins)) (nth 5 ins)) "\n"))
-    (288 (xa-cat5 "  lea " (xa-reg32-name (nth 1 ins)) ", " (xa-gas-mem (nth 2 ins) (nth 3 ins)) "\n"))
-    (else (xa-x64-mir-unknown-err op))))
+;; (`xa-add32ri-size`, `xa-enc-add32ri-raw`, `xa-alu32-size`, `xa-enc-alu32-raw`, `xa-gas-alu32` live in `xa_ir_asm_enc_p3.aln`.)
 ;; True when `disp` fits EVEX compressed `disp8 * (1 << sh)` (`sh = 6` -> `N = 64` for zmm `vmovupd`, `sh = 3` -> `N = 8` for `vbroadcastsd`).
 (def- xa-evex-disp8-p ((disp i64) (sh i64)) -> bool
   (and (fx= (fxand disp (fx- (fxshl 1 sh) 1)) 0) (>= disp (fx- 0 (fxshl 128 sh))) (<= disp (fxshl 127 sh))))

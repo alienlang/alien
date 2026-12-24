@@ -249,9 +249,12 @@
 (def- xa-be-x64-ipra-leaf-set (funcs nhr (m !map)) -> !map
   (cond
     ((null funcs) m)
-    ((and (xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "no-tc") (has nhr (xa-air-fn-name (car funcs)))
-          (xa-be-x64-ipra-int-params-p (xa-air-fn-params (car funcs)))
-          (xa-be-x64-ipra-int-tys-p (xa-air-fn-rets (car funcs))))
+    ((let ((ats (xa-air-fn-attrs (car funcs))))
+       (and (xa-air-v-has-attr-p ats "no-tc") (has nhr (xa-air-fn-name (car funcs)))
+            (not (xa-air-v-has-attr-p ats "fpu-state-transfer"))
+            (not (xa-air-v-has-attr-p ats "fpu-state-transfer-trans"))
+            (xa-be-x64-ipra-int-params-p (xa-air-fn-params (car funcs)))
+            (xa-be-x64-ipra-int-tys-p (xa-air-fn-rets (car funcs)))))
      (xa-be-x64-ipra-leaf-set (cdr funcs) nhr (put m (xa-air-fn-name (car funcs)) t)))
     (t (xa-be-x64-ipra-leaf-set (cdr funcs) nhr m))))
 ;; True for the integer and raw-pointer AIR types that travel in GPRs only.

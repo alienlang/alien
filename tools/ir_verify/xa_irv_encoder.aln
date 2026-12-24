@@ -613,6 +613,8 @@
          (a (xav-push-insts a (131 0 7 8) (131 8 12 15) (131 15 8 0)))
          ;; R5 opcodes 140..145, 148, 150 + indexed ops with displacement
          (a (xav-gen-r5-ops ccs a))
+         ;; Privileged x86-64 opcodes 421..439
+         (a (xav-gen-s3-priv-ops a))
          ;; Final target label + ret (21)
          (a (xav-push-insts a (21) (0 ".Lfar"))))
     (reverse a)))

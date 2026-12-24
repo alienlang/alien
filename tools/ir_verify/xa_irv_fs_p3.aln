@@ -2056,7 +2056,7 @@
 ;; Verify every non-trap call/indirect-call instruction in `imap[i..n)` executes under a verified 16-byte aligned
 ;; stack frame (on x86-64: `rsp - entry_rsp <= -8` and `(d & 15) == 8`; on AArch64: `sp - fp <= 0` and `(s & 15) == 0`;
 ;; rejects unframed calls and unknown SP `s == 2` on BOTH architectures; `syscall`/`svc` do not push onto user stack).
-(def- xav-fs-p3-chk-framed-calls-loop ((arch str) (fn-name str) (imap vec) (sp-at vec) (i i64) (n i64)) -> (values bool str)
+(def- xav-fs-p3-chk-framed-calls-loop ((arch str) (fn-name str) (imap vec) (sp-at vec) (i i64) (n i64) (x64-mod i64)) -> (values bool str)
   (if (fx>= i n)
     (values t "OK")
     (let* ((ins (at imap i)) (op (if (pairp ins) (car ins) nil))
@@ -2069,12 +2069,12 @@
       (if (and is-call (fx< i (vec-len sp-at)))
         (let* ((s (at sp-at i))
                (bad (if is-x64
-                      (and (not (fx= s 3)) (or (fx> s -8) (not (fx= (fxand s 15) 8))))
+                      (and (not (fx= s 3)) (or (fx> s -8) (not (fx= (fxand s 15) x64-mod))))
                       (and (not (fx= s 3)) (or (fx> s 0) (not (fx= (fxand s 15) 0)))))))
           (if bad
             (values nil (cat fn-name "@" (str i) ": non-leaf call executes without 16-byte aligned stack frame"))
-            (xav-fs-p3-chk-framed-calls-loop arch fn-name imap sp-at (fx+ i 1) n)))
-        (xav-fs-p3-chk-framed-calls-loop arch fn-name imap sp-at (fx+ i 1) n)))))
+            (xav-fs-p3-chk-framed-calls-loop arch fn-name imap sp-at (fx+ i 1) n x64-mod)))
+        (xav-fs-p3-chk-framed-calls-loop arch fn-name imap sp-at (fx+ i 1) n x64-mod)))))
 
 ;; Check framed-call discipline across all raw Alien-S entries `fents` and precompute `(values ok err sp-m pad-m imap-m lm-m)` ONCE.
 (def- xav-fs-p3-chk-all-framed-calls ((arch str) fents sp-m pad-m imap-m lm-m) -> (values bool str map map map map)
@@ -2082,6 +2082,7 @@
     (values t "OK" sp-m pad-m imap-m lm-m)
     (let* ((fe (car fents))
            (fn-name (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) "?"))
+           (x64-mod (if (and (equal arch "x64") (pairp fe) (fx>= (xav-list-len fe) 4) (eq (nth 3 fe) 'hw-isr-err)) 0 8))
            (imap (if (and (pairp fe) (fx>= (xav-list-len fe) 5) (pairp (nth 4 fe))) (xav-t2-list-to-vec (nth 4 fe)) (vec)))
            (n (vec-len imap))
            (lm (xav-fs-p3-idx-lbls arch imap 0 n (map))))
@@ -2092,7 +2093,7 @@
             (values ok0 err0 v0 0)))
         (if (not ok-sp)
           (values nil err-sp sp-m pad-m imap-m lm-m)
-          (bind (ok-c err-c) (xav-fs-p3-chk-framed-calls-loop arch fn-name imap sp-at 0 n)
+          (bind (ok-c err-c) (xav-fs-p3-chk-framed-calls-loop arch fn-name imap sp-at 0 n x64-mod)
             (if (not ok-c)
               (values nil err-c sp-m pad-m imap-m lm-m)
               (xav-fs-p3-chk-all-framed-calls arch (cdr fents)

@@ -2043,29 +2043,33 @@
   (if (or (not (fixnump r)) (fx< r 0) (fx>= r 16) (not (null (xav-fp-base-ea r rsp framed fpm)))
           (not (null (xav-fpm-tc-prov fpm r))) (xav-amir-ro-reg-p fpm r) (fx= (fxand um (xav-bitm r)) 0)) -1
     (let ((u (fxand (get ubnds r) 2147483647))) (if (and (fx>= u 1) (fx<= u 1048577)) (fx- u 1) -1))))
-;; Merge x86-64 `fpm[49]` (`nn` bits 0..15, `lt_max` bits 16..31) preserving non-negativity across `ubnd` widening.
+;; Merge x86-64 `fpm[49]` (`nn` bits 0..15, `lt_max` bits 16..31, `gt0` bits 32..47) preserving non-negativity across `ubnd` widening.
 (def xav-amir-merge-nn49 ((mfpm xai-fp-map) (fpm1 xai-fp-map) (fpm2 xai-fp-map) (m1 i64) (m2 i64) (mum i64)) -> xai-fp-map
   (let* ((p1 (get-or fpm1 49 0)) (p2 (get-or fpm2 49 0)) (nm (fxxor mum 65535))
          (mnn (fxand (fxand (fxor (fxand p1 65535) m1) (fxor (fxand p2 65535) m2)) nm))
          (mlt (fxand (fxand (fxor (fxand (fxshr p1 16) 65535) m1) (fxor (fxand (fxshr p2 16) 65535) m2)) nm))
-         (mp (fxor mnn (fxshl mlt 16))) (cur (get-or mfpm 49 0)))
+         (mp (fxor (fxor mnn (fxshl mlt 16)) (fxshl (fxand (fxand (fxshr p1 32) 65535) (fxand (fxshr p2 32) 65535)) 32))) (cur (get-or mfpm 49 0)))
     (cond ((fx= mp cur) mfpm) ((fx= mp 0) (del mfpm 49)) (t (put mfpm 49 mp)))))
-;; Advance x86-64 dynamic `l.alloca` intervals (`fpm[48]`), non-neg/lt-max (`fpm[49]`), and relational slice bounds (`fpm[50..51]`).
+;; Advance x86-64 dynamic `l.alloca` intervals (`fpm[48]`), non-neg/lt-max/gt0 (`fpm[49]`), and relational slice bounds (`fpm[50..51]`).
 (def xav-amir-dyn-al-step ((ins list) (op i64) (rsp i64) (framed bool) (fpm xai-fp-map) (fpm1 xai-fp-map)
                            (ubnds xai-int-int-map) (um i64) (wmask i64) (raw-s-p bool)) -> xai-fp-map
   (if (not raw-s-p) fpm1
-    (let* ((p49 (get-or fpm1 49 0)) (nn0 (fxand p49 65535)) (lt0 (fxand (fxshr p49 16) 65535))
-           (kp (fxxor (fxand (xav-gpr-write-superset ins) 65535) 65535)) (nn1 (fxand nn0 kp)) (lt1 (fxand lt0 kp))
+    (let* ((p49 (get-or fpm1 49 0)) (nn0 (fxand p49 65535)) (lt0 (fxand (fxshr p49 16) 65535)) (gt0 (fxand (fxshr p49 32) 65535))
+           (kp (fxxor (fxand (xav-gpr-write-superset ins) 65535) 65535)) (nn1 (fxand nn0 kp)) (lt1 (fxand lt0 kp)) (gt1 (fxand gt0 kp))
            (d (if (pairp (cdr ins)) (xav-i1 ins) -1)) (rs (if (and (fx= op 1) (fixnump (xav-i2 ins))) (xav-i2 ins) -1))
            (db (if (and (fixnump d) (fx>= d 0) (fx< d 16)) (xav-bitm d) 0))
            (as (if (fx= op 14) (xav-i2 ins) d)) (ak (if (fx= op 14) (xav-i3 ins) (xav-i2 ins)))
            (aok (and (or (fx= op 11) (fx= op 14)) (not (fx= db 0)) (fixnump as) (fx>= as 0) (fx< as 16) (fixnump ak)))
            (nn2 (cond ((and (fx= op 1) (not (fx= db 0)) (fx>= rs 0) (fx< rs 16) (not (fx= (fxand nn0 (xav-bitm rs)) 0))) (fxor nn1 db))
-                      ((and aok (fx= ak 0) (not (fx= (fxand nn0 (xav-bitm as)) 0))) (fxor nn1 db))
-                      ((and aok (fx= ak 1) (not (fx= (fxand (fxor lt0 um) (xav-bitm as)) 0))) (fxor nn1 db)) (t nn1)))
+                      ((and aok (or (and (fx= ak 0) (not (fx= (fxand nn0 (xav-bitm as)) 0))) (and (fx= ak 1) (not (fx= (fxand (fxor lt0 um) (xav-bitm as)) 0)))
+                                    (and (fx= ak -1) (not (fx= (fxand gt0 (xav-bitm as)) 0))))) (fxor nn1 db))
+                      ((and (fx= op 12) (not (fx= db 0)) (equal (xav-i2 ins) 1) (not (fx= (fxand gt0 db) 0))) (fxor nn1 db)) (t nn1)))
            (lt2 (cond ((and (fx= op 1) (not (fx= db 0)) (fx>= rs 0) (fx< rs 16) (not (fx= (fxand lt0 (xav-bitm rs)) 0))) (fxor lt1 db))
                       ((and aok (fx= ak 0) (not (fx= (fxand lt0 (xav-bitm as)) 0))) (fxor lt1 db)) (t lt1)))
-           (p49n (fxor nn2 (fxshl lt2 16))) (f2 (cond ((fx= p49n p49) fpm1) ((fx= p49n 0) (del fpm1 49)) (t (put fpm1 49 p49n))))
+           (gt2 (cond ((and (fx= op 1) (not (fx= db 0)) (fx>= rs 0) (fx< rs 16) (not (fx= (fxand gt0 (xav-bitm rs)) 0))) (fxor gt1 db))
+                      ((and (fx= op 4) (not (fx= db 0)) (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 1) (fx<= (xav-i2 ins) 2147483646)) (fxor gt1 db))
+                      ((and aok (or (and (fx= ak 0) (not (fx= (fxand gt0 (xav-bitm as)) 0))) (and (fx= ak 1) (not (fx= (fxand (fxor lt0 um) (xav-bitm as)) 0))))) (fxor gt1 db)) (t gt1)))
+           (p49n (fxor (fxor nn2 (fxshl lt2 16)) (fxshl gt2 32))) (f2 (cond ((fx= p49n p49) fpm1) ((fx= p49n 0) (del fpm1 49)) (t (put fpm1 49 p49n))))
            (dm0 (get-or f2 48 nil)) (dm1 (xav-amir-dm-del dm0 wmask 0))
            (su0 (get-or fpm 50 nil)) (su1 (xav-amir-rel-step su0 op (if (fixnump d) d -1) rs wmask))
            (re1 (xav-amir-rel-step (get-or fpm 51 nil) op (if (fixnump d) d -1) rs wmask))
@@ -2100,7 +2104,7 @@
 ;; Clear clobbered mask `wcall` from x86-64 `fpm[48..51]` across a call.
 (def xav-amir-dyn-al-call ((fpm xai-fp-map) (wcall i64)) -> xai-fp-map
   (let* ((kp (fxxor (fxand wcall 65535) 65535))
-         (f1 (if (has fpm 49) (let ((n (fxand (get fpm 49) (fxor kp (fxshl kp 16))))) (if (fx= n 0) (del fpm 49) (put fpm 49 n))) fpm))
+         (f1 (if (has fpm 49) (let ((n (fxand (get fpm 49) (fxor (fxor kp (fxshl kp 16)) (fxshl kp 32))))) (if (fx= n 0) (del fpm 49) (put fpm 49 n))) fpm))
          (dm (if (has f1 48) (xav-amir-dm-del (get f1 48) wcall 0) nil))
          (f2 (cond ((not (has f1 48)) f1) ((or (null dm) (fx= (map-len dm) 0)) (del f1 48)) (t (put f1 48 dm))))
          (su (if (has f2 50) (xav-amir-rel-step (get f2 50) 0 -1 -1 wcall) nil))
@@ -2130,16 +2134,17 @@
                (fall-ok (and (not (fx= tblk nb1)) (or (fx>= tblk 0) (xav-trap-label-p (xav-i2 j)))))
                (pr (cond ((fx= tblk nb1) nil)
                          ((and (fx= cop 28) (fixnump (xav-i1 c)) (fx>= (xav-i1 c) 0) (fx< (xav-i1 c) 16) (equal (xav-i1 c) (xav-i2 c)))
-                          (cond ((and fall-ok (equal cc "s")) (cons nb1 (xav-i1 c))) ((and (fx>= tblk 0) (equal cc "ns")) (cons tblk (xav-i1 c))) (t nil)))
+                          (cond ((and fall-ok (equal cc "s")) (cons nb1 (xav-i1 c))) ((and (fx>= tblk 0) (equal cc "ns")) (cons tblk (xav-i1 c)))
+                                ((and fall-ok (equal cc "le")) (cons nb1 (fx+ 16 (xav-i1 c)))) ((and (fx>= tblk 0) (equal cc "g")) (cons tblk (fx+ 16 (xav-i1 c)))) (t nil)))
                          ((and (fx= cop 10) (fixnump (xav-i1 c)) (fx>= (xav-i1 c) 0) (fx< (xav-i1 c) 16) (equal (xav-i2 c) 0))
-                          (cond ((and fall-ok (equal cc "l")) (cons nb1 (xav-i1 c))) ((and (fx>= tblk 0) (equal cc "ge")) (cons tblk (xav-i1 c))) (t nil)))
-                         (t nil))))
+                          (cond ((and fall-ok (equal cc "l")) (cons nb1 (xav-i1 c))) ((and (fx>= tblk 0) (equal cc "ge")) (cons tblk (xav-i1 c)))
+                                ((and fall-ok (equal cc "le")) (cons nb1 (fx+ 16 (xav-i1 c)))) ((and (fx>= tblk 0) (equal cc "g")) (cons tblk (fx+ 16 (xav-i1 c)))) (t nil))) (t nil))))
           (cond
             ((pairp pr)
-             (let ((tb (car pr)) (bit (xav-bitm (cdr pr))))
+             (let* ((tb (car pr)) (rv (cdr pr)) (bit (xav-bitm (if (fx>= rv 16) (fx- rv 16) rv))) (addm (if (fx>= rv 16) (fxor bit (fxshl bit 32)) bit)))
                (xav-list-fold (lambda ((ac list) ed) -> list
                  (if (not (fx= (car ed) tb)) (cons ed ac)
-                   (let* ((es (cdr ed)) (ef (at es 10)) (ef2 (put ef 49 (fxor (get-or ef 49 0) bit))))
+                   (let* ((es (cdr ed)) (ef (at es 10)) (ef2 (put ef 49 (fxor (get-or ef 49 0) addm))))
                      (cons (cons (car ed) (xav-amir-st-cfi-of (xav-amir-mk-st (at es 0) (at es 1) (at es 2) (at es 3) (at es 4)
                              (at es 5) (at es 6) (at es 7) (at es 8) (at es 9) ef2 (at es 11) (at es 12) (at es 13)) es)) ac)))) nil edges)))
             ((and (fx= cop 22) (not (fx= tblk nb1)))

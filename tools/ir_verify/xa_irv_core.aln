@@ -1194,8 +1194,8 @@
      (if (and (fx= alen 3) (xav-lbl-operand-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)))
        nil
        (cat fn-name "@" (str idx) ": invalid mov-ripr operand")))
-    ;; 18,19,57,58,59,60,61,62,63,64,65,66,67,138,207,235,236,238: (op r)
-    ((18 19 57 58 59 60 61 62 63 64 65 66 67 138 207 235 236 238)
+    ;; 18,19,57,58,59,60,61,62,63,64,65,66,67,138,207,235,236,238,428..432,435..438: (op r)
+    ((18 19 57 58 59 60 61 62 63 64 65 66 67 138 207 235 236 238 428 429 430 431 432 435 436 437 438)
      (if (and (fx= alen 2) (xav-reg-ok-p (xav-i1 ins)))
        nil
        (cat fn-name "@" (str idx) ": invalid unary reg operand in op " (str op))))
@@ -1204,11 +1204,23 @@
      (if (and (fx= alen 2) (xav-i32-ok-p (xav-i1 ins)))
        nil
        (cat fn-name "@" (str idx) ": invalid push-i imm32")))
-    ;; 21,50,51,52,53,54,55,68,75,103,104,105,227..234,237: (op)
-    ((21 50 51 52 53 54 55 68 75 103 104 105 227 228 229 230 231 232 233 234 237 243 244)
+    ;; 21,50,51,52,53,54,55,68,75,103,104,105,227..234,237,421..427,439: (op)
+    ((21 50 51 52 53 54 55 68 75 103 104 105 227 228 229 230 231 232 233 234 237 243 244 421 422 423 424 425 426 427 439)
      (if (fx= alen 1)
        nil
        (cat fn-name "@" (str idx) ": unexpected operands on 0-arg op " (str op))))
+    ;; 433/434: mov r64, crN / mov crN, r64
+    (433
+     (if (and (fx= alen 3) (xav-reg-ok-p (xav-i1 ins)) (fixnump (xav-i2 ins))
+              (or (fx= (xav-i2 ins) 0) (fx= (xav-i2 ins) 2) (fx= (xav-i2 ins) 3) (fx= (xav-i2 ins) 4)))
+       nil
+       (cat fn-name "@" (str idx) ": invalid mov-rcr operand")))
+    (434
+     (if (and (fx= alen 3) (fixnump (xav-i1 ins))
+              (or (fx= (xav-i1 ins) 0) (fx= (xav-i1 ins) 3) (fx= (xav-i1 ins) 4))
+              (xav-reg-ok-p (xav-i2 ins)))
+       nil
+       (cat fn-name "@" (str idx) ": invalid mov-crr operand")))
     ;; 34,35,36: (op dst shift0..63)
     ((34 35 36)
      (if (and (fx= alen 3)
@@ -1340,7 +1352,7 @@
 ;; Return true if an instruction terminates a basic block (branch, jump, ret, jmp-r, or trap call).
 (def xav-is-term-inst-p ((ins list)) -> bool
   (let ((op (car ins)))
-    (or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)
+    (or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60) (fx= op 426) (fx= op 427)
         (and (fx= op 9) (pairp (cdr ins)) (xav-trap-label-p (xav-i1 ins))))))
 
 ;; True when MIR instruction `ins` (opcode `op`) can consume unsigned upper bounds: a jump-table dispatch or table
@@ -1490,7 +1502,7 @@
            (if (has l2b k)
              (values (cons (get l2b k) fall) nil nil)
              (values fall nil nil)))))
-      ((fx= op 21)
+      ((or (fx= op 21) (fx= op 426) (fx= op 427))
        (values nil nil nil))
       ((fx= op 60)
        (let ((tlbl (xav-jtbl-label-at imap s last-idx (xav-i1 ins))))

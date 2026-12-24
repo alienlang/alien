@@ -403,6 +403,7 @@
         (210 (if (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)) 'bail (xa-be-x64-dss-scan-ex-u (cdr xs) gc-floor safe-slot-min used-m)))
         (419 (if (xa-op419-uses-gpr-p ins 5) 'bail (xa-be-x64-dss-scan-ex-u (cdr xs) gc-floor safe-slot-min used-m)))
         (211 (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)) 'bail (xa-be-x64-dss-scan-ex-u (cdr xs) gc-floor safe-slot-min used-m)))
+        ((227 228 229 230 231 232 233 234 235 236 237 421 422 423 424 425 426 427 428 429 430 431 432 433 434 435 436 437 438 439) 'bail)
         (else (xa-be-x64-dss-scan-ex-u (cdr xs) gc-floor safe-slot-min used-m))))))
 
 ;; Scan IR for all read/address-taken `[rbp + off]` slots; returns `'bail` if an unaligned negative-rbp access or raw-region `lea` escapes.
@@ -468,7 +469,7 @@
         ((39 136 144 96 115)
          (xa-be-x64-dss-intra-rev rest gc-floor safe-slot-min pin-m
            (if (and (fx= (nth 1 ins) 5) (has dead-m (nth 2 ins))) (del dead-m (nth 2 ins)) dead-m) (cons ins acc) chg))
-        ((0 5 6 7 8 9 15 20 21 51 53 54 55 59 60 63 64 65 66 67 68 71 72 73 74 75 146 147 186 191 267 238 243 244)
+        ((0 5 6 7 8 9 15 20 21 51 53 54 55 59 60 63 64 65 66 67 68 71 72 73 74 75 146 147 186 191 267 227 228 229 230 231 232 233 234 235 236 237 238 243 244 421 422 423 424 425 426 427 428 429 430 431 432 433 434 435 436 437 438 439)
          (xa-be-x64-dss-intra-rev rest gc-floor safe-slot-min pin-m (if (fx= (map-len dead-m) 0) dead-m (map)) (cons ins acc) chg))
         (else (xa-be-x64-dss-intra-rev rest gc-floor safe-slot-min pin-m dead-m (cons ins acc) chg))))))
 
@@ -528,7 +529,7 @@
          (xa-be-x64-dss-split r1 (fx+ bid 1) nil lbl-m (cons (vec (cons ins cur-rev) (list (nth 2 ins)) t) blks)))
         ((or (fx= op 7) (fx= op 8))
          (xa-be-x64-dss-split r1 (fx+ bid 1) nil lbl-m (cons (vec (cons ins cur-rev) (list (nth 1 ins)) nil) blks)))
-        ((or (fx= op 21) (fx= op 60))
+        ((or (fx= op 21) (fx= op 60) (fx= op 426) (fx= op 427))
          (xa-be-x64-dss-split r1 (fx+ bid 1) nil lbl-m (cons (vec (cons ins cur-rev) nil nil) blks)))
         (t (xa-be-x64-dss-split r1 bid (cons ins cur-rev) lbl-m blks))))))
 

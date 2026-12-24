@@ -999,7 +999,7 @@
              (ext-call-p (append (xa-air-ra-tgt-all-caller target) (xa-air-ra-tgt-root target)))
              ((or call-p arena-exit-p safepoint-p arena-enter-p) (xa-air-ra-tgt-all-caller target))
              (in-nurs-p (list "r10" "flags"))
-             ((and x64-p isa-p) (list "rax" "rcx" "rdx" "flags"))
+             ((and x64-p isa-p) (list "rax" "rbx" "rcx" "rdx" "flags"))
              ((and isa-p (or (equal isa-kind "a64-hvc0") (equal isa-kind "a64-smc0")))
               (cons "flags" (xa-air-ra-tgt-all-caller target)))
              ((and isa-p (or (equal isa-kind "a64-rndr") (equal isa-kind "a64-rndrrs")))

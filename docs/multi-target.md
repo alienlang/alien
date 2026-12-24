@@ -128,21 +128,26 @@ Alien supports **16 canonical targets**: 12 hosted native/WebAssembly/AlienOS ta
 - Compile [Typed Alien-S](alien-s.md) leaf modules (`(slice u8 [mut])` and `(ptr u8|u16|u32|u64|i64 [mut])`) directly (`--file` or `--quoted-def <d1,d2,...>`) with zero hosted runtime, zero libc, zero GC, zero TLS (`gs:` / `x28`), zero Apple `x18`, and zero external assembler or linker.
 - Combine `--alien-s --out-obj` with hosted Apple (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim` with `--minos`/`--sdk-version`), Android (`aarch64-linux-android` with `--android-api`), or Linux (`aarch64-linux`, `x86-64-linux`) targets to emit linkable zero-UND Mach-O64 or ELF64 `.o` objects plus C99/C++20 headers (`--emit-header`).
 - Combine supported outputs in one invocation: relocatable ELF64 or Mach-O64 `.o` (`--out-obj`; optional
-  `--section` on ELF64 only; immutable `const-table`/`const-bytes`/`(bytes ...)` payloads placed in `.rodata` or
-  `__TEXT,__const` with PC-relative / `ADRP+ADD` relocations and zero writable `.data` by default; opt-in
-  `--allow-static-mut` module statics add `.bss`/`.data` (Mach-O64 `__DATA,__bss` S_ZEROFILL / `__DATA,__data`,
-  alignment up to 4096) and hosted ELF64 Linux/Android `--allow-tls` adds Local-Exec `.tbss`/`.tdata`, see
+  `--section` on ELF64 only; immutable `const-table`/`const-bytes`/`(bytes ...)`/`--embed-blob` payloads placed
+  in `.rodata` or `__TEXT,__const` with PC-relative / `ADRP+ADD` relocations and zero writable `.data` by
+  default; opt-in `--allow-static-mut` module statics add `.bss`/`.data` (Mach-O64 `__DATA,__bss` S_ZEROFILL /
+  `__DATA,__data`, alignment up to 4096) and hosted ELF64 Linux/Android `--allow-tls` adds Local-Exec
+  `.tbss`/`.tdata`, see
   [Typed Alien-S static storage](alien-s.md#module-level-static-storage-tls-and-wasm32-linear-memory)),
-  standalone W^X callable ELF64 leaf container (`--out-elf` with `--base-addr`, `--phys-addr`, `--entry` on
-  ELF64 `*-none` targets only), position-independent flat machine code (`--out-bin` on `*-none` targets
-  only), freestanding C99/C11/C++20 header (`--emit-header`, `#include <stdint.h>` and
-  `#include <stddef.h>`, emitting `const uint8_t *<name>_base, int64_t <name>_len` for `(slice u8)` and
-  `uint8_t *<name>_base, int64_t <name>_len` for `(slice u8 mut)`, plus opt-in `--header-size-t` to emit
-  `size_t <name>_len` with `+0 B` object-file parity for `-Wconversion`/`-Wsign-conversion` C11/C++20
-  callers passing lengths in `0..INT64_MAX`, where values `> INT64_MAX` are reinterpreted as negative
-  `int64_t` so checked accesses trap fail-closed with zero OOB reads/writes while `(len s)` is negative and
-  `(< i (len s))` loops run 0 times), deterministic JSON/S-exp symbol/relocation/SHA-256 manifest
-  (`--emit-symmap`), and post-RA MIR dump (`--emit-mir`), supporting `-O1`, `-O2`, and `-Os`.
+  standalone strict-W^X 1/2-`PT_LOAD` ELF64 leaf/kernel container (`--out-elf` with `--base-addr`,
+  `--phys-addr`, `--rodata-addr`, `--rodata-phys-addr`, `--embed-blob`, `--entry` on ELF64 `*-none` targets
+  only; default `.rodata` PA tracks `phys-addr + (rodata-addr - base-addr)`), position-independent flat
+  machine code (`--out-bin` on `*-none` targets only), freestanding C99/C11/C++20 header (`--emit-header`,
+  `#include <stdint.h>` and `#include <stddef.h>`, emitting `const uint8_t *<name>_base, int64_t <name>_len`
+  for `(slice u8)` and `uint8_t *<name>_base, int64_t <name>_len` for `(slice u8 mut)`, plus opt-in
+  `--header-size-t` to emit `size_t <name>_len` with `+0 B` object-file parity for
+  `-Wconversion`/`-Wsign-conversion` C11/C++20 callers passing lengths in `0..INT64_MAX`, where values
+  `> INT64_MAX` are reinterpreted as negative `int64_t` so checked accesses trap fail-closed with zero OOB
+  reads/writes while `(len s)` is negative and `(< i (len s))` loops run 0 times;
+  `(attrs hw-isr)`/`(attrs hw-isr-err)` stubs emit non-callable `extern const uint8_t <name>[];`),
+  deterministic JSON/S-exp symbol/relocation/SHA-256 manifest (`--emit-symmap`), and post-RA MIR dump
+  (`--emit-mir`, carrying an authenticated `(fs-elf-manifest-v1 ...)` trailer when `--out-elf` is emitted for
+  `--verify-elf-mir`), supporting `-O1`, `-O2`, and `-Os`.
   Mach-O targets (`aarch64-apple-none` and hosted `--alien-s --target aarch64-apple-{darwin,ios,ios-sim}`)
   emit Mach-O64 `.o` via `--out-obj` (rejecting `--out-elf`, and rejecting `--out-bin` on hosted `--alien-s`
   targets).
@@ -156,9 +161,13 @@ Alien supports **16 canonical targets**: 12 hosted native/WebAssembly/AlienOS ta
   `wasm32-none`, portable baseline SSE2/NEON/Wasm SIMD128 `v128` SIMD locals/computations only, and hardware
   `popcnt`; `--allow-crc32` opts into SSE4.2 / ARMv8.1 HW CRC32C on generic `x86-64-none` and
   `aarch64-none`, while Apple ARM64 targets enable ARMv8.1 CRC32 architecturally), unprivileged AIR/MIR
-  (`--allow-priv-isa` opts into target-matching `l.isa` intrinsics), configurable `--leaf-align` and
-  `--trap-mode inline|extern|sym:NAME`, and full Tier-B MIR verification via `--verify-ir`
-  (`build/alien-ir-verify --target *-none --strict-unpriv [--allow-priv-isa] [--allow-fp-simd] [--allow-crc32] [--allow-syscall] [--allow-static-mut] [--allow-tls]`;
+  (`--allow-priv-isa` opts into target-matching `l.isa` intrinsics, verified `(attrs hw-isr)`/`(attrs hw-isr-err)`
+  interrupt entries with read-only hardware `IRETQ` frames, bounded `hw-isr-set-gpr!`, optional `--smap` `clac`,
+  call-free `(attrs fpu-state-transfer)` FXSAVE/XSAVE leaves, Ring-3 `x64-iretq-enter!`/`x64-sysretq-enter!` with
+  canonical low-half + `RFLAGS` + GPR scrubbing, and AArch64 EL1 sysregs/SMP TLBIs on `aarch64-none`),
+  configurable `--leaf-align` and `--trap-mode inline|extern|sym:NAME`, and full Tier-B MIR + `--verify-elf-mir`
+  verification via `--verify-ir`
+  (`build/alien-ir-verify --target *-none --strict-unpriv [--allow-priv-isa] [--smap] [--allow-fp-simd] [--allow-crc32] [--allow-syscall] [--allow-static-mut] [--allow-tls] [--verify-elf-mir <elf> --air-file <mir>]`;
   `wasm32-none` audits the staged object with `--verify-wasm-fs`; see
   [CLI & Tooling](cli-and-tooling.md#freestanding-typed-alien-s----lean---alien-s-flags)).
 

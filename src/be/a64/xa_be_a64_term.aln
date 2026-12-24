@@ -2537,14 +2537,18 @@
               (not (equal (nth 1 ins) (nth 2 ins))) (not (null (nth 3 ins))))
        errs
        (cons (cat "invalid adr-str-x operand at #" (str idx)) errs)))
-    ((br blr msr-tpidr mrs-tpidr mrs-cntvct dc-cvau dc-cvac dc-civac dc-ivac ic-ivau mrs-ctr-el0)
+    ((br blr msr-tpidr mrs-tpidr mrs-cntvct dc-cvau dc-cvac dc-civac dc-ivac ic-ivau tlbi-vae1 tlbi-vae1is mrs-ctr-el0)
      (if (xa-be-a64-chk-reg31-p (nth 1 ins)) errs (cons (cat "invalid single-reg operand at #" (str idx)) errs)))
     ((mrs-sysreg msr-sysreg)
      (if (and (xa-be-a64-chk-reg31-p (nth 1 ins)) (xa-be-a64-chk-fx-p (nth 2 ins))
               (fx>= (nth 2 ins) 0) (fx<= (nth 2 ins) 32767))
        errs
        (cons (cat "invalid sysreg operand at #" (str idx)) errs)))
-    ((ret nop align8 align16 align16-pad align32 dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb wfi yield clrex) errs)
+    ((msr-daifset msr-daifclr)
+     (if (and (xa-be-a64-chk-fx-p (nth 1 ins)) (fx>= (nth 1 ins) 0) (fx<= (nth 1 ins) 15))
+       errs
+       (cons (cat "invalid daif imm4 at #" (str idx)) errs)))
+    ((ret nop align8 align16 align16-pad align32 dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb wfi wfe tlbi-vmalle1 tlbi-vmalle1is yield clrex) errs)
     ((svc hvc smc brk)
      (if (and (xa-be-a64-chk-fx-p (nth 1 ins)) (fx>= (nth 1 ins) 0) (fx<= (nth 1 ins) 65535))
        errs

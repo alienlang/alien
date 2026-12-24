@@ -24,9 +24,11 @@
 
 ;; Return true when `rt-tbls` carries the `--allow-priv-isa` marker symbol for narrow Typed Alien-S `l.isa` MIR ops.
 (def xav-rt-allow-priv-isa-p ((rt-tbls any)) -> bool
-  (if (pairp rt-tbls)
-    (xav-list-fold (lambda ((acc bool) x) -> bool (or acc (eq x 'allow-priv-isa))) nil rt-tbls)
-    nil))
+  (cond
+    ((vecp rt-tbls) (and (fx> (vec-len rt-tbls) 30) (not (null (at rt-tbls 30)))))
+    ((pairp rt-tbls)
+     (xav-list-fold (lambda ((acc bool) x) -> bool (or acc (eq x 'allow-priv-isa))) nil rt-tbls))
+    (t nil)))
 
 ;; Return `rt-tbls` marked to permit the narrow Typed Alien-S `l.isa` MIR matrix under `--strict-unpriv`.
 (def xav-rt-with-allow-priv-isa ((rt-tbls list)) -> list
@@ -216,38 +218,29 @@
 ;; Opcodes verified against `src/ir/xa_ir_asm.aln`: 1=mov-rr, 4=mov-ri, 10=cmp-ri, 13=test-ri (flag-only),
 ;; 24=sub-rr, 27=xor-rr, 31=and-ri, 35=shr-ri (logical), 36=sar-ri (signed, clears), 141=movzx-rb,
 ;; 163=xor-rr32. All other GPR writes clear via fail-closed `xav-gpr-write-superset`.
-(def xav-ubnd-step-inst ((ins list) (ubnds xai-int-int-map) (um i64)) -> (values xai-int-int-map i64)
+(def xav-ubnd-step-inst ((ins list) (ubnds xai-int-int-map) (um i64) (gt0 i64)) -> (values xai-int-int-map i64)
   (let ((op (car ins)))
     (case op
       ((0 5 6 7 8 10 13 21 22 28 263 60) (values ubnds um))
-      (4
-       (let ((d (xav-i1 ins)) (imm (xav-i2 ins)))
-         (if (and (fixnump imm) (fx>= imm 0) (fx<= imm 2147483646))
-           (values (put ubnds d (fx+ imm 1)) (fxor um (xav-bitm d)))
-           (xav-ubnd-del-reg ubnds um d))))
-      ((24 27 163)
-       (let ((d (xav-i1 ins)))
-         (if (equal d (xav-i2 ins))
-           (values (put ubnds d 1) (fxor um (xav-bitm d)))
-           (xav-ubnd-del-reg ubnds um d))))
-      (1
-       (let ((d (xav-i1 ins)) (s (xav-i2 ins)))
-         (if (not (fx= (fxand um (xav-bitm s)) 0))
-           (values (put ubnds d (get ubnds s)) (fxor um (xav-bitm d)))
-           (xav-ubnd-del-reg ubnds um d))))
-      (11
-       (let ((d (xav-i1 ins)) (k (xav-i2 ins)))
-         (if (and (fixnump k) (fx>= k 0) (not (fx= (fxand um (xav-bitm d)) 0)))
-           (let ((s (fxand (get ubnds d) 2147483647)))
-             (if (fx<= k (fx- 2147483647 s)) (values (put ubnds d (fxor 2147483648 (fx+ s k))) um) (xav-ubnd-del-reg ubnds um d)))
-           (xav-ubnd-del-reg ubnds um d))))
+      (4 (let ((d (xav-i1 ins)) (imm (xav-i2 ins)))
+           (if (and (fixnump imm) (fx>= imm 0) (fx<= imm 2147483646)) (values (put ubnds d (fx+ imm 1)) (fxor um (xav-bitm d))) (xav-ubnd-del-reg ubnds um d))))
+      ((24 27 163) (let ((d (xav-i1 ins)))
+                     (if (equal d (xav-i2 ins)) (values (put ubnds d 1) (fxor um (xav-bitm d))) (xav-ubnd-del-reg ubnds um d))))
+      (1 (let ((d (xav-i1 ins)) (s (xav-i2 ins)))
+           (if (not (fx= (fxand um (xav-bitm s)) 0)) (values (put ubnds d (get ubnds s)) (fxor um (xav-bitm d))) (xav-ubnd-del-reg ubnds um d))))
+      ((11 12)
+       (let* ((d (xav-i1 ins)) (k (xav-i2 ins)) (db (xav-bitm d)) (has-u (not (fx= (fxand um db) 0)))
+              (s (if has-u (fxand (get ubnds d) 2147483647) 0)))
+         (cond ((and (fx= op 11) has-u (fixnump k) (fx>= k 0) (fx<= k (fx- 2147483647 s))) (values (put ubnds d (fxor 2147483648 (fx+ s k))) um))
+               ((and has-u (fx> s 1) (not (fx= (fxand gt0 db) 0)) (or (and (fx= op 12) (equal k 1)) (and (fx= op 11) (equal k -1)))) (values (put ubnds d (fxor (fxand (get ubnds d) 2147483648) (fx- s 1))) um))
+               (t (xav-ubnd-del-reg ubnds um d)))))
       (14
-       (let ((d (xav-i1 ins)) (b (xav-i2 ins)) (k (xav-i3 ins)))
-         (if (and (fixnump b) (fx>= b 0) (fx< b 16) (fixnump k) (fx>= k 0) (not (fx= (fxand um (xav-bitm b)) 0)))
-           (let ((s (fxand (get ubnds b) 2147483647)))
-             (if (fx<= k (fx- 2147483647 s)) (values (put ubnds d (fxor 2147483648 (fx+ s k))) (fxor um (xav-bitm d)))
-               (xav-ubnd-del-reg ubnds um d)))
-           (xav-ubnd-del-reg ubnds um d))))
+       (let* ((d (xav-i1 ins)) (b (xav-i2 ins)) (k (xav-i3 ins))
+              (okb (and (fixnump b) (fx>= b 0) (fx< b 16) (not (fx= (fxand um (xav-bitm b)) 0))))
+              (s (if okb (fxand (get ubnds b) 2147483647) 0)))
+         (cond ((and okb (fixnump k) (fx>= k 0) (fx<= k (fx- 2147483647 s))) (values (put ubnds d (fxor 2147483648 (fx+ s k))) (fxor um (xav-bitm d))))
+               ((and okb (equal k -1) (fx> s 1) (not (fx= (fxand gt0 (xav-bitm b)) 0))) (values (put ubnds d (fxor (fxand (get ubnds b) 2147483648) (fx- s 1))) (fxor um (xav-bitm d))))
+               (t (xav-ubnd-del-reg ubnds um d)))))
       (31
        (let ((d (xav-i1 ins)) (m (xav-i2 ins)))
          (if (and (fixnump m) (fx>= m 0) (fx<= m 2147483646))
@@ -726,7 +719,7 @@
       ((and (not (fx= r allow-elbl-r)) (not (fx= (fxand (get-or fpm 37 0) bit) 0)))
        (cat fn-name "@" (str idx) ": rip-relative label address passed in " (xav-reg-name r) " to "
             (if (null tgt) "<indirect>" (str tgt))))
-      ((and (not (fx= r allow-frame-r)) (has fpm r)
+      ((and (not (fx= r allow-frame-r)) (has fpm r) (fx= (fxand (get-or fpm 56 0) bit) 0)
             (not (and (fx<= allow-frame-r -100)
                       (pairp (xav-amir-al-span r (fx+ allow-frame-r 100) t fpm (get-or fpm 48 nil))))))
        (cat fn-name "@" (str idx) ": frame pointer passed in " (xav-reg-name r) " to "
