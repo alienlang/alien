@@ -350,7 +350,7 @@
       ((not subtree) nil)
       ((_cu/str-in-list? obs-t anc) t)
       ((and (fx> (len obs-t) 0) (fx> (len rec-t) (fx+ (len obs-t) 1))
-            (equal (sub rec-t 0 (len obs-t)) obs-t)
+            (string-eq-at rec-t 0 obs-t)
             (fx= (byte rec-t (len obs-t)) 47)) t)
       (t nil)))
 
@@ -361,7 +361,7 @@
              (hit (and (mut-target-matches? (d18/mutobsv18-target o) (d18/mutrecordv18-target rec) anc (d18/mutobsv18-subtree o))
                        (or (and (equal (d18/mutrecordv18-kind rec) "attributes") (d18/mutobsv18-attrs o))
                            (and (equal (d18/mutrecordv18-kind rec) "childList") (d18/mutobsv18-child-list o)))))
-             (has-slot (fx< (len (d18/mutobsv18-queue o)) (d18/V18-MAX-MUT-RECORDS)))
+             (has-slot (fx< (d18/mutobsv18-count o) (d18/V18-MAX-MUT-RECORDS)))
              (admit (and hit has-slot (fx>= qb 0) (fx<= rec-bytes (fx- (V18-MAX-QUEUED-BYTES) qb)))))
         (notify-obs-go (cdr obs) rec anc rec-bytes (if admit (fx+ qb rec-bytes) qb)
           (cons (if admit (d18/v18-mut-push-record o rec) o) acc)))))

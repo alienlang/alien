@@ -4,7 +4,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, zero `js_vm` import (leaf of acyclic JS-DOM DAG).
 
 (module browser.js_dom_v18
-  (export V18-STORAGE-QUOTA-BYTES V18-STORAGE-PART-QUOTA-BYTES V18-STORAGE-FRAME-BYTES V18-MAX-FORMDATA-ENTRIES V18-MAX-HEADERS V18-MAX-MUT-OBSERVERS V18-MAX-MUT-RECORDS UrlV18 urlv18-origin urlv18-host urlv18-path HeadersV18 FormDataV18 StoragePartKeyV18 make-storagepartkeyv18 storagepartkeyv18-origin StorageIsoV18 storageisov18-key storageisov18-bytes StorageManagerV18 storagemanagerv18-parts MutRecordV18 make-mutrecordv18 mutrecordv18-kind mutrecordv18-target mutrecordv18-attr mutrecordv18-old-val MutObsV18 mutobsv18-target mutobsv18-cb mutobsv18-attrs mutobsv18-child-list mutobsv18-subtree mutobsv18-queue v18-url-parse v18-url-href v18-url-search-get v18-url-search-set v18-headers-new v18-headers-set v18-headers-get v18-headers-delete v18-formdata-new v18-formdata-append v18-formdata-encode v18-storage-new v18-storage-set-for v18-storage-get-for v18-storage-set v18-storage-get v18-storage-remove v18-storage-clear v18-storage-part-key-str v18-storage-mgr-new v18-storage-mgr-set v18-storage-mgr-remove v18-storage-mgr-clear v18-mut-obs-new v18-mut-push-record v18-mut-take-records)
+  (export V18-STORAGE-QUOTA-BYTES V18-STORAGE-PART-QUOTA-BYTES V18-STORAGE-FRAME-BYTES V18-MAX-FORMDATA-ENTRIES V18-MAX-HEADERS V18-MAX-MUT-OBSERVERS V18-MAX-MUT-RECORDS UrlV18 urlv18-origin urlv18-host urlv18-path HeadersV18 FormDataV18 StoragePartKeyV18 make-storagepartkeyv18 storagepartkeyv18-origin StorageIsoV18 storageisov18-key storageisov18-bytes StorageManagerV18 storagemanagerv18-parts MutRecordV18 make-mutrecordv18 mutrecordv18-kind mutrecordv18-target mutrecordv18-attr mutrecordv18-old-val MutObsV18 mutobsv18-target mutobsv18-cb mutobsv18-attrs mutobsv18-child-list mutobsv18-subtree mutobsv18-queue mutobsv18-count v18-url-parse v18-url-href v18-url-search-get v18-url-search-set v18-headers-new v18-headers-set v18-headers-get v18-headers-delete v18-formdata-new v18-formdata-append v18-formdata-encode v18-storage-new v18-storage-set-for v18-storage-get-for v18-storage-set v18-storage-get v18-storage-remove v18-storage-clear v18-storage-part-key-str v18-storage-mgr-new v18-storage-mgr-set v18-storage-mgr-remove v18-storage-mgr-clear v18-mut-obs-new v18-mut-push-record v18-mut-take-records)
   (import result :as res)
   (import browser.limits :as lim)
   (import common_util :as _cu)
@@ -21,13 +21,14 @@
     (origin str) (scheme str) (host str) (port i64)
     (path str) (query (list (pair str str))) (hash str))
   (struct HeadersV18 (entries (map str str)))
-  (struct FormDataV18 (entries (list (pair str str))) (bytes i64))
+  ;; Both append-only queues keep newest first. Reverse only at a FIFO read boundary.
+  (struct FormDataV18 (rev-entries (list (pair str str))) (count i64) (bytes i64))
   ;; Canonical storage partition tuple: `(top_site, origin, is_private, is_session)`.
   (struct StoragePartKeyV18 (top-site str) (origin str) (private bool) (session bool))
   (struct StorageIsoV18 (key StoragePartKeyV18) (entries (map str str)) (bytes i64))
   (struct MutRecordV18 (kind str) (target str) (attr str) (old-val str))
   (struct MutObsV18 (id i64) (target str) (cb str) (attrs bool) (child-list bool)
-                     (subtree bool) (queue (list MutRecordV18)))
+                     (subtree bool) (rev-queue (list MutRecordV18)) (count i64))
   ;; --- RFC 3986 / application/x-www-form-urlencoded escaping (prevents `&` / `=` injection) ---
   (def- unreserved? ((b i64)) -> bool
     (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))
@@ -196,18 +197,17 @@
           (es (headersv18-entries h)))
       (if (has es lo) (make-headersv18 (del es lo)) h)))
   ;; --- FormData (bounded 128 entries / 1 MiB, percent-encoded serializer) ---
-  (def v18-formdata-new () -> FormDataV18 (make-formdatav18 nil 0))
+  (def v18-formdata-new () -> FormDataV18 (make-formdatav18 nil 0 0))
   (def v18-formdata-append ((fd FormDataV18) (k str) (v str)) -> (res/Result FormDataV18 str)
-    (let ((es (formdatav18-entries fd))
+    (let ((n (formdatav18-count fd))
           (nb (fx+ (formdatav18-bytes fd) (fx+ (len k) (len v)))))
       (cond
         ((or (fx= (len k) 0) (fx> (len k) 256)) (res/Err "ERR_INVAL: FormData key length"))
-        ((fx>= (len es) (V18-MAX-FORMDATA-ENTRIES)) (res/Err "ERR_QUOTA: FormData 128-entry cap"))
+        ((fx>= n (V18-MAX-FORMDATA-ENTRIES)) (res/Err "ERR_QUOTA: FormData 128-entry cap"))
         ((fx> nb 1048576) (res/Err "ERR_QUOTA: FormData 1 MiB cap"))
-        (t (res/Ok (make-formdatav18 (append es (list (cons k v))) nb))))))
-  (def- v18-formdata-get ((fd FormDataV18) (k str)) -> str (qget-go (formdatav18-entries fd) k))
+        (t (res/Ok (make-formdatav18 (cons (cons k v) (formdatav18-rev-entries fd)) (fx+ n 1) nb))))))
   (def v18-formdata-encode ((fd FormDataV18)) -> str
-    (format-query-go (formdatav18-entries fd) t (strbuf-new 64)))
+    (format-query-go (reverse (formdatav18-rev-entries fd)) t (strbuf-new 64)))
   ;; --- Origin-Isolated Storage (canonical sec_url origin validation + live partition authorization) ---
   (def- valid-http-origin? ((s str)) -> bool
     (if (or (fx< (len s) 8) (fx> (len s) 512)
@@ -338,15 +338,18 @@
           (make-storagemanagerv18 (del ps pkey) tot1)))))
   ;; --- MutationObserver (bounded <= 16 observers, <= 256 queued records per observer) ---
   (def v18-mut-obs-new ((id i64) (target str) (cb str) (attrs bool) (child-list bool) (subtree bool)) -> MutObsV18
-    (make-mutobsv18 id target cb attrs child-list subtree nil))
+    (make-mutobsv18 id target cb attrs child-list subtree nil 0))
+  ;; Expose records in registration order, including for non-consuming snapshots.
+  (def mutobsv18-queue ((obs MutObsV18)) -> (list MutRecordV18)
+    (reverse (mutobsv18-rev-queue obs)))
   (def v18-mut-push-record ((obs MutObsV18) (rec MutRecordV18)) -> MutObsV18
-    (let ((q (mutobsv18-queue obs)))
-      (if (fx>= (len q) (V18-MAX-MUT-RECORDS))
-        obs
+    (let ((n (mutobsv18-count obs)))
+      (if (fx>= n (V18-MAX-MUT-RECORDS)) obs
         (make-mutobsv18 (mutobsv18-id obs) (mutobsv18-target obs) (mutobsv18-cb obs)
           (mutobsv18-attrs obs) (mutobsv18-child-list obs) (mutobsv18-subtree obs)
-          (append q (list rec))))))
+          (cons rec (mutobsv18-rev-queue obs)) (fx+ n 1)))))
   (def v18-mut-take-records ((obs MutObsV18)) -> (pair (list MutRecordV18) MutObsV18)
-    (cons (mutobsv18-queue obs)
-          (make-mutobsv18 (mutobsv18-id obs) (mutobsv18-target obs) (mutobsv18-cb obs)
-            (mutobsv18-attrs obs) (mutobsv18-child-list obs) (mutobsv18-subtree obs) nil))))
+    (if (fx= (mutobsv18-count obs) 0) (cons nil obs)
+      (cons (mutobsv18-queue obs)
+            (v18-mut-obs-new (mutobsv18-id obs) (mutobsv18-target obs) (mutobsv18-cb obs)
+              (mutobsv18-attrs obs) (mutobsv18-child-list obs) (mutobsv18-subtree obs))))))

@@ -1,0 +1,102 @@
+;;; Run: ./build/alien-run --lib-dir lib tests/browser/test_browser_js_w9b.aln
+;;; VM token lookahead, argument metering, ES6 plain-script identity, style sanitization, and persistent FIFO queues.
+(import result :as res)
+(import browser.limits :as lim)
+(import browser.js_vm :as js)
+(import browser.js_es6_desugar :as es)
+(import browser.js_dom_v15 :as d15)
+(import browser.js_dom_v16 :as d16)
+(import browser.js_dom_v18 :as dom)
+(import browser.js_sched_v18 :as sch)
+
+(def- repeat ((s str) (n i64)) -> str (res/ok-val (d15/v15-str-repeat s n)))
+(def- eval-str ((src str)) -> str
+  (match (js/js-exec-source src (js/js-realm-new (map)) (lim/browser-default-limits))
+    ((res/Err e) e)
+    ((res/Ok pr) (js/js-val-to-str (car pr)))))
+(def- transpile ((s str)) -> str
+  (match (es/v18-es6-desugar s) ((res/Ok out) out) ((res/Err _) "")))
+
+(def- check-vm () -> bool
+  (and (equal (eval-str "let i=3; let j=i++; ++i; j*10+i") "35")
+       (equal (eval-str "let i=3; let j=i\n++i; j*10+i") "34")
+       (equal (eval-str "let f=x=>x+1; let a=[1,2,]; f(a[1])") "3")
+       (equal (eval-str "let f=(x,y)=>x-y; f(9,4,)") "5")
+       (equal (eval-str "let a=null; a?.[0] ?? 42") "42")
+       (equal (eval-str "let f=()=>7; f()") "7")
+       (equal (eval-str "let a=['++','=>','--']; a.join(':')") "++:=>:--")
+       (equal (eval-str "[1,2,3].map(x=>x*2).slice(1).join('-')") "4-6")
+       (equal (eval-str "let i=1; [i++,i++,i].join(',')") "1,2,3")
+       (equal (eval-str (cat "let f=x=>x; f(7," (repeat "0," 63) ")")) "7")
+       (fx>= (string-find (eval-str (cat "let f=x=>x; f(" (repeat "0," 65) ")")) "too many call arguments" 0) 0)
+       (fx>= (string-find (eval-str (cat "let f=x=>x; f(" (repeat "0," 64) "[)")) "SyntaxError" 0) 0)
+       (equal (eval-str (cat "[" (repeat "1," 4096) "].length")) "4096")
+       (fx>= (string-find (eval-str (cat "[" (repeat "1," 4097) "]")) "length exceeds 4096" 0) 0)))
+
+;; With all 64 temp names occupied, <=10 nested loops fall back intact and >=11 fail closed on depth.
+(def- reserve-temps ((i i64) (sb !strbuf)) -> str
+  (if (fx= i 64) (strbuf-to-str sb)
+    (reserve-temps (fx+ i 1) (strbuf-push-str! sb (cat "__v18a0_u" (str i) ";")))))
+(def- check-desugar () -> bool
+  (let* ((src "let a = 'plain'; a + 3;") (large (repeat "x" 65536))
+         (pre (cat "__v18a0;" (reserve-temps 1 (strbuf-new 1024))))
+         (b10 (cat pre (repeat "for(var x of a){" 10) (repeat "}" 10)))
+         (b11 (cat pre (repeat "for(var x of a){" 11) (repeat "}" 11)))
+         (b16 (cat pre (repeat "for(var x of a){" 16) (repeat "}" 16))))
+    (and (equal (transpile src) src)
+         (equal (transpile b10) b10)
+         (equal (es/v18-es6-desugar b11) (res/Err "ES6 desugar depth exceeded"))
+         (equal (es/v18-es6-desugar b16) (res/Err "ES6 desugar depth exceeded"))
+         (equal (transpile large) large)
+         (res/err-p (es/v18-es6-desugar (cat large "x")))
+         (res/err-p (es/v18-es6-desugar "/* unterminated"))
+         (res/err-p (es/v18-es6-desugar "var r = /unterminated"))
+         (equal (eval-str (transpile "let f=x=>x+1; f(4)")) "5")
+         (equal (eval-str (transpile "let f=(a,b)=>{return a+b;}; f(2,3)")) "5")
+         (equal (eval-str (transpile "var s=0;for(var x of [2,3]){s=s+x;}s")) "5")
+         (equal (eval-str (transpile "var n=3; `v=${n+1}`")) "v=4")
+         (equal (res/ok-val (d16/v16-sanitize-style-val "  Color:Red  ")) "Color:Red")
+         (res/err-p (d16/v16-sanitize-style-val "color:red; background:ImAgE-SeT("))
+         (res/err-p (d16/v16-sanitize-style-val (repeat "x" 2049))))))
+
+(def- fill-form ((fd dom/FormDataV18) (n i64)) -> dom/FormDataV18
+  (if (fx= n 0) fd (fill-form (res/ok-val (dom/v18-formdata-append fd "k" "x")) (fx- n 1))))
+(def- check-form () -> bool
+  (let* ((first (res/ok-val (dom/v18-formdata-append (dom/v18-formdata-new) "k" "a+b")))
+         (next (res/ok-val (dom/v18-formdata-append first "k" "c d")))
+         (full (fill-form next 126)))
+    (and (equal (dom/v18-formdata-encode first) "k=a%2Bb")
+         (equal (dom/v18-formdata-encode next) "k=a%2Bb&k=c+d")
+         (equal (dom/v18-formdata-encode full) (cat "k=a%2Bb&k=c+d" (repeat "&k=x" 126)))
+         (res/err-p (dom/v18-formdata-append full "k" "y")))))
+
+(def- notify ((ev sch/EventLoopV18) (n i64)) -> sch/EventLoopV18
+  (if (fx= n 0) ev
+    (notify (sch/v18-sched-notify-mutation ev "attributes" "a/b" "id" (str n)) (fx- n 1))))
+(def- ordered? ((rs (list dom/MutRecordV18)) (n i64)) -> bool
+  (cond
+    ((null rs) (fx= n 0))
+    ((equal (dom/mutrecordv18-old-val (car rs)) (str n))
+     (ordered? (cdr rs) (fx- n 1)))
+    (t nil)))
+(def- check-observer () -> bool
+  (let* ((ev (sch/v18-sched-new "https://a.test" "https://a.test" nil nil))
+         (base (res/ok-val (sch/v18-sched-add-observer ev "a" "x=1;" t nil t)))
+         (full (notify base 256)) (over (notify full 1))
+         (obs (car (sch/eventloopv18-observers over))) (taken (dom/v18-mut-take-records obs))
+         (after (res/ok-val (sch/v18-sched-drain over (js/js-realm-new (map)) (lim/browser-default-limits) nil))))
+    (and (ordered? (car taken) 256) (ordered? (dom/mutobsv18-queue obs) 256)
+         (null (dom/mutobsv18-queue (cdr taken)))
+         (fx= (sch/eventloopv18-queued-bytes full) (sch/eventloopv18-queued-bytes over))
+         (fx= (sch/eventloopv18-queued-bytes base) (sch/eventloopv18-queued-bytes (car after)))
+         (fx= (sch/eventloopv18-steps-used (car after)) 1)
+         (ordered? (dom/mutobsv18-queue (car (sch/eventloopv18-observers (notify (car after) 2)))) 2))))
+
+(def main () -> i64 !io
+  (cond ((not (check-vm)) (progn (print "FAIL: VM\n") 1))
+        ((not (check-desugar)) (progn (print "FAIL: ES6 or style\n") 1))
+        ((not (check-form)) (progn (print "FAIL: FormData\n") 1))
+        ((not (check-observer)) (progn (print "FAIL: MutationObserver\n") 1))
+        (t (progn (print "ALL_TESTS_PASSED\n") 0))))
+
+(def xa-cli-main () -> i64 !io (main))
