@@ -1,7 +1,6 @@
 /**
- * Hardened Wasm32 FFI bridges for AlienDB Mobile (`WasmBridge` + lazy-loaded `WasmSealBridge`).
- * Enforces owned snapshots, (ptr, size) frees, bounds/disjoint checks, trap poisoning, and zeroized
- * scratch while routing profile, ABI, seal request headers, manifest selection and errors through `web_codec.wasm`.
+ * Wasm32 FFI bridges for AlienDB Mobile. Direct callers must initialize the ABI 11 `web_codec.wasm`
+ * with `initWebCodec(...)` from `admp_codec.mjs` before using either bridge outside the SDK.
  */
 import * as C from './admp_codec.mjs';
 const SEAL_MAX_BUF = 68 * 1024 * 1024, { dbErr, zeroSpan, safeFree } = C, toView = C.toOwnedBytes.view;

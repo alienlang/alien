@@ -12,23 +12,6 @@ export const ED_STATE = Object.freeze({
   UNSTABLE: 'unstable', CORRUPT: 'corrupt', GARBAGE: 'garbage',
 });
 const { dbErr, toOwnedBytes, defaultRng, errStr: errMsg, DUR_MODE_NONE, DUR_CLASS_TERM, ADMN_SLOT_BYTES } = C;
-// Op 20 act codes (bit k = act k) each pass of each op may emit, the last being terminal; PLAN_META lists the exact
-// meta files acts 3/4 may name in each (op, pass), keyed op * 100 + pass * 10 + act.
-const PLAN_ACTS = [[0, 2, 4], [128, 262], [0, 40, 2, 4], [92]];
-const PLAN_META = { 213: ['.destroying'], 303: ['.stable'], 304: ['.created', '.stable'] };
-// Fail-closed op 20 reply [0n, acts, next pass, carry] check before any act runs: exact 4-integer pass-p act tuples,
-// indices in [0, n), (op, pass) meta files, a bigint carry, a terminal act (7/8) only last in the last chunk with next
-// pass -1n (and must end OPEN cleanup), else p + 1 (-1n after the last pass), so no reply skips, redoes or cuts a pass.
-function planOk(op, p, r, n, last) {
-  const pa = PLAN_ACTS[op], acts = r[1], int = Number.isInteger;
-  const ok = (e) => Array.isArray(e) && e.length === 4 && int(e[0]) && e[0] === (e[0] & 15) && (pa[p] >> e[0]) & 1
-    && int(e[1]) && (e[0] === 8 || (e[1] >= 0 && e[1] < n)) && int(e[3])
-    && (PLAN_META[op * 100 + p * 10 + e[0]]?.includes(e[2]) ?? int(e[2]));
-  const t = Array.isArray(r) && r.length === 4 && Array.isArray(acts) && acts.every(ok)
-    ? acts.findIndex((e) => e[0] > 6) : -2;
-  return t > -2 && typeof r[3] === 'bigint' && r[2] === BigInt(t < 0 && p < pa.length - 1 ? p + 1 : -1)
-    && (t < 0 ? !(last && op === 1 && p) : last && t === acts.length - 1);
-}
 const bytesToHex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
 const isNotFound = (e) => Boolean(e && (e.name === 'NotFoundError' || e.code === 'ENOENT'));
 const isTypeMis = (e) => Boolean(e && e.name === 'TypeMismatchError');
@@ -379,19 +362,19 @@ export class OpfsAdapter {
       e.destroyRec?.mode ?? 0, e.destroyRec?.cls ?? 0]));
   }
   // Run a Wasm op 20 lifecycle plan (0=CREATE, 1=OPEN, 2=DESTROY, 3=STABILIZE; returns OPEN's selected index): one
-  // call per pass per chunk of 4096 op 19 summaries answers [err, acts, next pass (-1 = done), carry], global indices.
+  // call per pass per chunk of 4096 summaries; the last arg opts into op 51 checks against the full edition count.
   async _execPlan(op, nd, eds, encName) {
     const dc = this._durabilityClass & 0xff;
     for (let p = 0, c = 0, np = -1; p >= 0; p = np) {
       for (let i = 0; i === 0 || i < eds.length; i += 4096) {
         const sums = this._edSums(eds.slice(i, i + 4096)), last = i + 4096 >= eds.length;
-        const r = C.wcCtl(20, [op, dc, sums, null, p, c, i, last]) ?? [6n], e0 = r[0];
+        const r = C.wcCtl(20, [op, dc, sums, null, p, c, i, last, eds.length]) ?? [6n], e0 = r[0];
         if (e0 !== 0n)
           throw dbErr(typeof e0 === 'bigint' ? C.planErrName(Number(e0)) : 'protocol-error', `lifecycle ${op} (${e0})`);
-        if (!planOk(op, p, r, eds.length, last)) throw dbErr('protocol-error', `lifecycle ${op}: bad plan`);
-        [np, c] = [Number(r[2]), r[3]];
-        for (const [act, idx, a0, a1] of r[1]) { // Wasm op 20: JS Numbers, except acts 3/4 name their meta file in a0
-          const ed = eds[idx];
+        np = Number(r[2]);
+        c = r[3];
+        for (let j = 0; j < r[1].length; j++) {
+          const a = r[1][j], act = a[0], idx = a[1], a0 = a[2], a1 = a[3], ed = eds[idx];
           if (act === 1) await this.finishDestroyingEdition(nd, ed, { skipBarrier: Boolean(a0) });
           else if (act === 2) { try { await this.removeGarbageEdition(nd, ed); } catch (e) { if (!a0) throw e; } }
           else if (act === 3) await rmEntry(ed.edDir, a0, `rm ${a0}`);
