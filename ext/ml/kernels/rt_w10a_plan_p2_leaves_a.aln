@@ -1,0 +1,105 @@
+;;; ext/ml/kernels/rt_w10a_plan_p2_leaves_a.aln -- Wave 10A freestanding Typed Alien-S leaves
+;;; for ext/ml/rt_plan.h Pass-2 burn-down (Module A: plan creation preflight and array setup, verb
+;;; classification and plan lookup; prefix w10a_a_*).
+;;;
+;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln --visibility hidden
+;;; with --target x86-64-none / aarch64-none --strict-unpriv --verify-ir (0 UND, 0 relocs).
+
+;; Private byte-comparison helper.
+(def xa-w10a-a-priv-src ()
+  '(
+    ;; True (1) iff buf[off..off+slen) matches ASCII bytes packed in w0/w1/w2 with exact length want.
+    (def- w10a_a_eq_lit ((buf (slice u8)) (off i64) (slen i64) (want i64) (w0 i64) (w1 i64) (w2 i64)) -> i64
+      (if (!= slen want) (return 0))
+      (let ((i i64 0))
+        (while (< i slen)
+          (let* ((word i64 (if (< i 8) w0 (if (< i 16) w1 w2)))
+                 (sh i64 (shl (bit-and i 7) 3))
+                 (wb i64 (bit-and (shr word sh) 255)))
+            (if (!= (at buf (+ off i)) wb) (return 0)))
+          (set! i (+ i 1))))
+      (return 1))))
+
+;; Plan creation preflight, array initialization, and verb classification.
+(def xa-w10a-a-create1-src ()
+  '(
+    ;; Validates raw plan buffer length [1, 268435456], rejects NUL/CR, and finds first free slot in
+    ;; plans_tbl (256 * 8 = 2048 B, slots 1..255). Returns slot_id (1..255), -1 bad len, -2 NUL/CR, -3 full, 0 bad args.
+    (def w10a_a_create_preflight ((raw (slice u8)) (plans_tbl (slice u8))) -> i64
+      (if (or (slice-null? plans_tbl) (< (len plans_tbl) 2048) (and (slice-null? raw) (!= (len raw) 0))) (return 0))
+      (let ((n i64 (len raw)))
+        (if (or (<= n 0) (> n 268435456) (slice-null? raw)) (return -1))
+        ;; 8 bytes per step: (x - 0x01..) & ~x & 0x80.. is non-zero iff x has a zero byte.
+        (let ((i i64 0) (ones i64 72340172838076673) (highs i64 -9187201950435737472))
+          (while (<= i (- n 8))
+            (let* ((w i64 (load-u64 raw i)) (c i64 (bit-xor w 940422246894996749)))
+              (if (!= (bit-and (bit-or (bit-and (- w ones) (bit-xor w -1)) (bit-and (- c ones) (bit-xor c -1))) highs) 0)
+                (return -2)))
+            (set! i (+ i 8)))
+          (while (< i n)
+            (let ((b i64 (at raw i)))
+              (if (or (= b 0) (= b 13)) (return -2)))
+            (set! i (+ i 1))))
+        (let ((s i64 1))
+          (while (< s 256)
+            (if (= (load-u64 plans_tbl (shl s 3)) 0) (return s))
+            (set! s (+ s 1))))
+        (return -3)))
+
+    ;; Initializes out_regs[0..no), is_out[0..k), last_use[0..k), and computes max op line length (min 1).
+    ;; no_k packs (no << 32) | k. Returns max_line (>= 1) or -1 on invalid bounds.
+    (def w10a_a_create_prep_arrays ((hw_out (slice u8)) (hw_lines (slice u8)) (out_regs (slice u8 mut))
+                                    (is_out (slice u8 mut)) (last_use (slice u8 mut)) (no_k i64)) -> i64
+      (let ((no i64 (shr no_k 32)) (k i64 (bit-and no_k 4294967295)))
+        (if (or (< no 0) (> no 4096) (< k 0) (> k 16384)
+                (and (slice-null? hw_out) (!= (len hw_out) 0)) (and (slice-null? hw_lines) (!= (len hw_lines) 0))
+                (and (slice-null? out_regs) (!= (len out_regs) 0)) (and (slice-null? is_out) (!= (len is_out) 0))
+                (and (slice-null? last_use) (!= (len last_use) 0))
+                (< (len hw_out) (shl no 2)) (< (len out_regs) (shl no 2))
+                (< (len hw_lines) (shl k 3)) (< (len is_out) k) (< (len last_use) (shl k 2)))
+          (return -1))
+        (let ((zi i64 0))
+          (while (< zi k)
+            (put! is_out zi 0)
+            (put-u32! last_use (shl zi 2) zi)
+            (set! zi (+ zi 1))))
+        (let ((oi i64 0))
+          (while (< oi no)
+            (let ((r i64 (sar (shl (load-u32 hw_out (shl oi 2)) 32) 32)))
+              (if (or (< r 0) (>= r k)) (return -1))
+              (put-u32! out_regs (shl oi 2) r)
+              (put! is_out r 1))
+            (set! oi (+ oi 1))))
+        (let ((ml i64 1) (li i64 0))
+          (while (< li k)
+            (let ((sl i64 (load-u32 hw_lines (+ (shl li 3) 4))))
+              (if (> sl ml) (set! ml sl)))
+            (set! li (+ li 1)))
+          (return ml))))
+
+    ;; Classifies the plan op verb token at line[off..off+slen) (off_len = (off<<32)|slen):
+    ;; 1=ADAMW_MULTI_STEP, 2=ADAMW_AMP_MULTI_STEP, 3=MUON_GNS_MULTI_STEP, 4=GRAD_NORM_MULTI,
+    ;; 5=EMB_BAG_MULTI, 6=EMB_BAG_BWD_MULTI, 7=ROWWISE_ADAGRAD_MULTI, 0=any other verb, -1=bad bounds.
+    (def w10a_a_classify_verb ((line (slice u8)) (off_len i64)) -> i64
+      (let ((off i64 (shr off_len 32)) (sl i64 (bit-and off_len 4294967295)) (n i64 (len line)))
+        (if (or (slice-null? line) (< n 0) (< off 0) (<= sl 0) (> off n) (> sl (- n off))) (return -1))
+        (if (or (< sl 13) (> sl 21)) (return 0))
+        (if (= sl 16) (if (= (call-leaf w10a_a_eq_lit line off sl 16 6146673894993511489 5784122013484930124 0) 1) (return 1) (return 0)))
+        (if (= sl 20) (if (= (call-leaf w10a_a_eq_lit line off sl 20 5566835442969560129 6866111793728413520 1346720851) 1) (return 2) (return 0)))
+        (if (= sl 19) (if (= (call-leaf w10a_a_eq_lit line off sl 19 6002813827992737101 6007601054342270303 5260628) 1) (return 3) (return 0)))
+        (if (= sl 15) (if (= (call-leaf w10a_a_eq_lit line off sl 15 5931045405344223815 20640360125259597 0) 1) (return 4) (return 0)))
+        (if (= sl 13) (if (= (call-leaf w10a_a_eq_lit line off sl 13 6865527910271438149 314946901325 0) 1) (return 5) (return 0)))
+        (if (= sl 17) (if (= (call-leaf w10a_a_eq_lit line off sl 17 6865527910271438149 6074323788215113538 73) 1) (return 6) (return 0)))
+        (if (= sl 21) (if (= (call-leaf w10a_a_eq_lit line off sl 21 6864984781459246930 6864683553658061889 314946901325) 1) (return 7) (return 0)))
+        (return 0)))))
+
+;; Plan lookup.
+(def xa-w10a-a-create2-src ()
+  '(
+    ;; Validates plan_id > 0, extracts slot = plan_id & 255, checks slot > 0 and non-null entry in
+    ;; plans_tbl (2048 B). Returns slot (1..255) or -1 if invalid/empty.
+    (def w10a_a_plan_lookup_slot ((plans_tbl (slice u8)) (plan_id i64)) -> i64
+      (if (or (slice-null? plans_tbl) (< (len plans_tbl) 2048) (<= plan_id 0)) (return -1))
+      (let ((slot i64 (bit-and plan_id 255)))
+        (if (or (<= slot 0) (= (load-u64 plans_tbl (shl slot 3)) 0)) (return -1))
+        (return slot)))))

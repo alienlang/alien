@@ -2591,6 +2591,7 @@
              (list "Wave 8F Shampoo/SwishLN/Pretrain/Skinny-GEMM/AWQ-GPTQ leaves (m18_w8f)" '("tests/ml/m18_w8f_shampoo_pretrain_fs_test.aln") "M18_W8F_SHAMPOO_PRETRAIN_FS_OK")
              (list "Wave 10D CUDA Shampoo & CG-Patch freestanding Typed Alien-S leaves (m18_w10d_cuda_shampoo_cg_fs_test)" '("tests/ml/m18_w10d_cuda_shampoo_cg_fs_test.aln") "M18_W10D_CUDA_SHAMPOO_CG_FS_OK")
              (list "Wave 10C CUDA optim_guard/interact_bmm/kimi_fp8 freestanding Typed Alien-S leaves (m18_w10c_cuda_attn_opt_fs_test)" '("tests/ml/m18_w10c_cuda_attn_opt_fs_test.aln") "M18_W10C_CUDA_ATTN_OPT_FS_OK")
+             (list "Wave 10A rt_plan.h Pass-2 freestanding Typed Alien-S leaves (m18_w10a_plan_p2_fs_test)" '("tests/ml/m18_w10a_plan_p2_fs_test.aln") "M18_W10A_PLAN_P2_FS_OK")
              (list "Wave 10B Path/PTX/Cluster/RecSysV2 freestanding Typed Alien-S leaves (m18_w10b_path_cluster_fs_test)" '("tests/ml/m18_w10b_path_cluster_fs_test.aln") "M18_W10B_PATH_CLUSTER_FS_OK")
              (list "Wave A H100 W4A16 Pure-Alien PTX & collector cert suite (test_h100_w4a16_pure_aln_cert)" '("tests/ml/test_h100_w4a16_pure_aln_cert.aln") "H100_W4A16_WAVE_A_CERT_PASS")
              (list "Wave B H100 OSS Frameworks Pure-Alien PTX & collector cert suite (test_h100_oss_frameworks_pure_aln_cert)" '("tests/ml/test_h100_oss_frameworks_pure_aln_cert.aln") "H100_OSS_FRAMEWORKS_WAVE_B_CERT_PASS")
