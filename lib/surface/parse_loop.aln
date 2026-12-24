@@ -203,35 +203,35 @@
     (vec nil nil used nil (map) (map) 0 pidx cache4 nil))
 
   ;; Returns the reversed list of lifted helper PNodes in acc.
-  (def acc-helpers ((acc any)) -> any (at acc 0))
+  (def acc-helpers ((acc any)) -> any (vec-ref acc 0))
 
   ;; Returns the reversed list of ALMAP1 loop records in acc.
-  (def acc-recs ((acc any)) -> any (at acc 1))
+  (def acc-recs ((acc any)) -> any (vec-ref acc 1))
 
   ;; Returns the map of allocated helper names in acc.
-  (def acc-used ((acc any)) -> any (at acc 2))
+  (def acc-used ((acc any)) -> any (vec-ref acc 2))
 
   ;; Returns the reversed list of captured variable folded names in acc.
-  (def acc-fvs ((acc any)) -> any (at acc 3))
+  (def acc-fvs ((acc any)) -> any (vec-ref acc 3))
 
   ;; Returns the map of inner binder names seen inside the current loop body.
-  (def acc-binders ((acc any)) -> any (at acc 5))
+  (def acc-binders ((acc any)) -> any (vec-ref acc 5))
 
   ;; Returns the monotonic count of 'lcall placeholders emitted into acc.
-  (def acc-lcall-count ((acc any)) -> i64 (at acc 6))
+  (def acc-lcall-count ((acc any)) -> i64 (vec-ref acc 6))
 
   ;; Returns the per-prefix next-index HAMT map in acc.
-  (def acc-pidx ((acc any)) -> any (at acc 7))
+  (def acc-pidx ((acc any)) -> any (vec-ref acc 7))
 
   ;; Returns the persistent 4-map type property cache in acc.
-  (def acc-cache4 ((acc any)) -> any (at acc 8))
+  (def acc-cache4 ((acc any)) -> any (vec-ref acc 8))
 
   ;; Returns a copy of acc with updated 4-map type property cache c4.
   (def acc-with-cache4 ((acc any) (c4 any)) -> any
     (vec (at acc 0) (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5) (at acc 6) (at acc 7) c4 (at acc 9)))
 
   ;; Returns the list of loop-body TyAst annotations collected in acc (for effect-variable extraction).
-  (def acc-ty-anns ((acc any)) -> any (at acc 9))
+  (def acc-ty-anns ((acc any)) -> any (vec-ref acc 9))
 
   ;; Records a validated loop-body TyAst and updated cache4 in acc.
   (def acc-add-ty-ann ((acc any) (tast any) (c4 any)) -> any
@@ -272,29 +272,29 @@
          (vec "" nil nil (map) nil nil forbid-loop) (map) 0 enum-ctors wild-maps))
 
   ;; Accessors for Env fields.
-  (def env-consts ((e any)) -> any (at e 0))
+  (def env-consts ((e any)) -> any (vec-ref e 0))
   ;; Returns the lazy aliased-module map (alias-fold -> mod-export-consts-map) in e.
-  (def env-alias-mods ((e any)) -> any (at e 1))
+  (def env-alias-mods ((e any)) -> any (vec-ref e 1))
   ;; Returns the value-namespace declaration map (folded -> orig) in e.
-  (def env-val-decls ((e any)) -> any (at e 2))
+  (def env-val-decls ((e any)) -> any (vec-ref e 2))
   ;; Returns the all-declaration name map (folded -> t) in e.
-  (def env-all-decls ((e any)) -> any (at e 3))
+  (def env-all-decls ((e any)) -> any (vec-ref e 3))
   ;; Returns the same-file type definition map for loop capture validation.
-  (def env-type-defs ((e any)) -> any (at e 4))
+  (def env-type-defs ((e any)) -> any (vec-ref e 4))
   ;; Returns the lexical binding map (folded -> #(orig ty-en ty-ast annot-p depth)) in e.
-  (def env-lex ((e any)) -> any (at e 5))
+  (def env-lex ((e any)) -> any (vec-ref e 5))
   ;; Returns the shadowed-value map (folded -> #(binder-orig outer-val-orig)) in e.
-  (def env-shadows ((e any)) -> any (at e 6))
+  (def env-shadows ((e any)) -> any (vec-ref e 6))
   ;; Returns the enclosing scope kind ('top-fn, 'mod-fn, 'impl-fn, 'other) in e.
-  (def env-scope-kind ((e any)) -> sym (at e 7))
+  (def env-scope-kind ((e any)) -> sym (vec-ref e 7))
   ;; Returns enclosing function metadata #(fn-name eff-en eff-nms tparams eparams has-where forbid-loop).
-  (def env-fn-meta ((e any)) -> any (at e 8))
+  (def env-fn-meta ((e any)) -> any (vec-ref e 8))
   ;; Returns the current lexical loop nesting depth (0 outside loops).
-  (def env-loop-depth ((e any)) -> i64 (at e 10))
+  (def env-loop-depth ((e any)) -> i64 (vec-ref e 10))
   ;; Returns the same-scope declared enum variant constructor folded-name HAMT map in e.
-  (def env-enum-ctors ((e any)) -> any (at e 11))
+  (def env-enum-ctors ((e any)) -> any (vec-ref e 11))
   ;; Returns the list of O(1)-shared immutable wildcard-imported module export maps in e.
-  (def env-wild-maps ((e any)) -> any (at e 12))
+  (def env-wild-maps ((e any)) -> any (vec-ref e 12))
 
   ;; Returns a copy of e with updated scope-kind.
   (def env-with-scope ((e any) (sk sym)) -> any

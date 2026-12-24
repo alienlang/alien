@@ -745,6 +745,10 @@
            (nprev (fxor dot-bit (fxand (fxshl (fxand fst 2) 1) 4))))
       (fxor (fxand fst -31) (fxor nprev (fxshl ncnt 3)))))
 
+  ;; Cold stack growth from 64 to 516 i32 slots when S-expression nesting exceeds 63 levels.
+  (def- valid-st-grow ((src i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) dst (valid-st-grow src (i32-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) n)))
+
   ;; Zero-alloc tail-recursive One-Reader syntax validator matching parse-file (parens, quotes, escapes, #(...) dots, depth <= 512).
   (def- valid-sexpr-loop ((s str) (idx i64) (n i64) (top i64) (fdepth i64) (pdepth i64) (st !i32-vec)) -> bool
     (if (fx>= idx n)
@@ -761,8 +765,9 @@
            (let ((nd (fx+ (fx+ fdepth pdepth) 1)))
              (if (fx> nd 512)
                nil
-               (let ((ntop (fx+ top 1)))
-                 (valid-sexpr-loop s next n ntop nd 0 (i32-vec-set st ntop (fxshl fdepth 5)))))))
+               (let* ((ntop (fx+ top 1))
+                      ((st1 !i32-vec) (if (fx< ntop (i32-vec-len st)) st (valid-st-grow st (i32-vec-make 516 0) 0 ntop))))
+                 (valid-sexpr-loop s next n ntop nd 0 (i32-vec-set st1 ntop (fxshl fdepth 5)))))))
           ((fx= cc 41)
            (if (or (fx= top 0) (fx> pdepth 0))
              nil
@@ -776,8 +781,9 @@
            (let ((nd (fx+ (fx+ fdepth pdepth) 1)))
              (if (fx> nd 512)
                nil
-               (let ((ntop (fx+ top 1)))
-                 (valid-sexpr-loop s (fx+ next 1) n ntop nd 0 (i32-vec-set st ntop (fxor 1 (fxshl fdepth 5))))))))
+               (let* ((ntop (fx+ top 1))
+                      ((st1 !i32-vec) (if (fx< ntop (i32-vec-len st)) st (valid-st-grow st (i32-vec-make 516 0) 0 ntop))))
+                 (valid-sexpr-loop s (fx+ next 1) n ntop nd 0 (i32-vec-set st1 ntop (fxor 1 (fxshl fdepth 5))))))))
           ((or (fx= cc 39) (fx= cc 96))
            (let ((np (fx+ pdepth 1)))
              (if (fx> (fx+ fdepth np) 512) nil (valid-sexpr-loop s next n top fdepth np st))))
@@ -805,7 +811,7 @@
            (start (if (and (fx>= n 2) (string-eq-at src 0 "#!"))
                     (let ((nl (bytes-find-byte src 2 10))) (if (fx< nl 0) n (fx+ nl 1)))
                     0)))
-      (valid-sexpr-loop src start n 0 0 0 (i32-vec-make 516 0))))
+      (valid-sexpr-loop src start n 0 0 0 (i32-vec-make 64 0))))
 
   ;; Parses a single S-expression datum in fragment mode (byte-0 #! is NOT a shebang; requires exactly 1 datum).
   (def parse-fragment ((src str)) -> (tuple sym any)

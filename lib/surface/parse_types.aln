@@ -3,6 +3,7 @@
 
 (module surface.parse_types
   (export
+    ParseState
     ps-new ps-new-with-src ps-cur ps-kind ps-text ps-start ps-end ps-line ps-col ps-lead ps-trail
     ps-toks ps-idx ps-len ps-has-pend ps-seek
     ps-depth ps-with-depth ps-next-with-depth ps-skip2-with-depth ps-in-loop ps-with-in-loop
