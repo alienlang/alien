@@ -621,7 +621,7 @@
 ;; Emit minimal Erlang definitions for only the `al_*` Alien semantics helper functions referenced in the rendered module.
 (def xar-erl-render-helpers (body)
   (let ((used (xar-erl-helpers-used body)))
-    (if (null (map-keys used))
+    (if (fx= (map-len used) 0)
       ""
       (cat
         "%% Alien semantics helpers\n\n"

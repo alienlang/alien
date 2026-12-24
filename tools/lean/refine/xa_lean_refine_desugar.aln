@@ -623,7 +623,7 @@
 ;; Is this expression a `case` form? Its key lists are DATUM lists, never calls, so the walker
 ;; must not descend into them.
 (def- xal-t12-case-form-p ((e any)) -> bool
-  (and (pairp e) (xal-proper-list-p e) (fx>= (xal-proper-list-len e) 2) (eq (car e) 'case)))
+  (and (pairp e) (eq (car e) 'case) (fx>= (xal-proper-list-len e) 2)))
 
 ;; Pushes the scrutinee and every clause BODY of a `case` onto the walk stack, skipping the keys.
 (def- xal-t12-push-case ((cls any) (stk (list any))) -> (list any)
@@ -636,8 +636,8 @@
 ;; Is this expression a `match` form?  Its PATTERNS are binder syntax, not calls: `(Wrap m)` names a
 ;; constructor pattern, so descending into it would read a constructor application that is not there.
 (def- xal-t12-match-form-p ((e any)) -> bool
-  (and (pairp e) (xal-proper-list-p e) (fx>= (xal-proper-list-len e) 2)
-       (or (eq (car e) 'match) (eq (car e) 'recv-match))))
+  (and (pairp e) (or (eq (car e) 'match) (eq (car e) 'recv-match))
+       (fx>= (xal-proper-list-len e) 2)))
 
 ;; Pushes only the guard and body of every `match` clause, never its pattern.
 (def- xal-t12-push-match ((cls any) (stk (list any))) -> (list any)
@@ -651,6 +651,8 @@
 
 ;; Collects every compound subexpression of a body, treating `case` key lists and `match` patterns
 ;; as opaque data so a key or pattern named like an operator can never be mistaken for a call.
+;; Heads are tested before lengths: a list of forms is walked cell by cell, and measuring every
+;; suffix of it would be quadratic.
 (def- xal-t12-walk ((stk (list any)) (acc (list any))) -> (list any)
   (if (null stk)
     acc
@@ -661,7 +663,7 @@
          (xal-t12-walk (cons (cadr e) (xal-t12-push-case (cddr e) rem)) (cons e acc)))
         ((xal-t12-match-form-p e)
          (xal-t12-walk (cons (cadr e) (xal-t12-push-match (cddr e) rem)) acc))
-        ((and (pairp e) (xal-proper-list-p e) (symbolp (car e)) (not (null (car e))))
+        ((and (pairp e) (symbolp (car e)) (not (null (car e))) (xal-proper-list-p e))
          (xal-t12-walk (xal-rev-append (cdr e) rem) (cons e acc)))
         ((pairp e) (xal-t12-walk (cons (car e) (cons (cdr e) rem)) acc))
         (t (xal-t12-walk rem acc))))))

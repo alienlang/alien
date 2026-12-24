@@ -289,6 +289,44 @@
     s
     (xar-indent-cont-loop s 0 (len s) pad 0 nil)))
 
+;; Pass `sb` through while its text fits Alien's 64 MiB string cap, else raise the same error
+;; `cat` does (`strbuf-to-str` alone would accept a longer string). O(1).
+(def- xar-sb-lim ((sb !strbuf)) -> !strbuf
+  (if (fx> (strbuf-len sb) 67108864)
+    (error "String length limit exceeded (limit 67108864 bytes)\n")
+    sb))
+
+;; Append `n` copies of `s` onto `sb`.
+(def- xar-sb-push-rep ((sb !strbuf) (s str) (n i64)) -> !strbuf
+  (if (fx<= n 0)
+    sb
+    (xar-sb-push-rep (xar-sb-lim (strbuf-push-str! sb s)) s (fx- n 1))))
+
+;; Append `<pre><item><post>` for each of `items` onto `sb`.
+(def- xar-sb-push-wrapped ((sb !strbuf) (pre str) items (post str)) -> !strbuf
+  (if (null items)
+    sb
+    (let* (((s1 !strbuf) (strbuf-push-str! sb pre))
+           ((s2 !strbuf) (strbuf-push-str! s1 (car items)))
+           ((s3 !strbuf) (strbuf-push-str! s2 post)))
+      (xar-sb-push-wrapped (xar-sb-lim s3) pre (cdr items) post))))
+
+;; Linear left fold `open^n acc mid x1 close ... mid xn close`, e.g. `f(f(a, b), c)`, without
+;; re-copying `acc` per item.
+(def xar-fold-left-wrap ((open str) (mid str) (close str) (acc str) items) -> str
+  (let* (((sb1 !strbuf) (xar-sb-push-rep (strbuf-new 128) open (length items)))
+         ((sb2 !strbuf) (strbuf-push-str! sb1 acc))
+         ((sb3 !strbuf) (xar-sb-push-wrapped sb2 mid items close)))
+    (strbuf-to-str sb3)))
+
+;; Linear right fold of reversed items `ritems` onto `tail`: `open xn sep ... open x1 sep tail
+;; close^n`, e.g. `cons(a, cons(b, t))` for `ritems` (b a), never re-copying the tail.
+(def xar-fold-right-wrap ((open str) (sep str) (close str) ritems (tail str)) -> str
+  (let* (((sb1 !strbuf) (xar-sb-push-wrapped (strbuf-new 128) open (reverse ritems) sep))
+         ((sb2 !strbuf) (strbuf-push-str! sb1 tail))
+         ((sb3 !strbuf) (xar-sb-push-rep sb2 close (length ritems))))
+    (strbuf-to-str sb3)))
+
 ;; Tail-recursively prepend elements of REVS in reverse order onto TAIL.
 (def xar-chain-rev-append ((revs xar-StrList) (tail xar-StrList)) -> xar-StrList
   (if (null revs)

@@ -645,12 +645,9 @@
        (xar-fold-cons-pair rrev rhead)))))
 
 ;; Fold reversed leading elements of a dotted pair onto a rendered tail string via nested `cons(head,
-;; tail)`.
+;; tail)` in linear time.
 (def xar-fold-cons-pair (ritems tail-str)
-  (if (null ritems)
-    tail-str
-    (xar-fold-cons-pair (cdr ritems)
-      (cat "cons(" (car ritems) ", " tail-str ")"))))
+  (xar-fold-right-wrap "cons(" ", " ")" ritems tail-str))
 
 ;; Render a scalar quoted Alien datum into Py/JS/TS/Rust syntax.
 (def- xar-render-quote-atom (q lang) -> str
@@ -773,11 +770,9 @@
       (xar-fx-wrap s)
       s)))
 
-;; Left-fold a floored helper call: (/ a b c) -> al_div(al_div(a, b), c)
+;; Left-fold a floored helper call in linear time: (/ a b c) -> al_div(al_div(a, b), c)
 (def xar-render-helper-fold (fn vals acc)
-  (if (null vals)
-    acc
-    (xar-render-helper-fold fn (cdr vals) (cat fn "(" acc ", " (car vals) ")"))))
+  (xar-fold-left-wrap (cat fn "(") ", " ")" acc vals))
 
 ;; Expand a 3+ operand comparison into pairwise `&&` conjunctions for JS/TS/Rust (Rust forbids chained `<`; JS/TS mis-evaluate them).
 (def- xar-render-cmp-chain ((op str) vals acc) -> str

@@ -195,30 +195,35 @@
     (let ((r (mod off align)))
       (if (fx= r 0) off (fx+ off (fx- align r)))))
 
-  ;; Lays out fields as `(name off width)` triples; returns `(vec total fields)`.
-  (def- layout-fields ((cfg (vec any)) fs (packed bool) (off i64) (maxa i64) acc)
+  ;; Lays out fields as `(name off width)` triples; returns `(vec total fields by-name)` where
+  ;; `by-name` maps a field name to its `(off width)`.
+  (def- layout-fields ((cfg (vec any)) fs (packed bool) (off i64) (maxa i64) acc by-name)
     (if (null fs)
       (let ((tot (if packed off (align-up off maxa))))
-        (if (fx> tot 65536) (ole-fail cfg "struct-layout exceeds 65536 bytes") (vec tot (reverse acc))))
+        (if (fx> tot 65536)
+          (ole-fail cfg "struct-layout exceeds 65536 bytes")
+          (vec tot (reverse acc) by-name)))
       (let* ((f (car fs))
              (ok (if (and (pairp f) (fx= (length f) 2)) t (ole-fail cfg "expected (field type) in struct-layout")))
              (fname (ole-nm (car f)))
-             (dup (if (null (assoc fname acc)) t (ole-fail cfg (cat "duplicate struct field " fname))))
+             (dup (if (not (has by-name fname)) t
+                    (ole-fail cfg (cat "duplicate struct field " fname))))
              (w (field-width cfg (nth 1 f)))
              (fa (if packed 1 w))
              (aoff (align-up off fa)))
         (layout-fields cfg (cdr fs) packed (fx+ aoff w) (if (fx> fa maxa) fa maxa)
-                       (cons (list fname aoff w) acc)))))
+                       (cons (list fname aoff w) acc) (put by-name fname (list aoff w))))))
 
-  ;; Parses `(struct-layout [:packed] Name (field ty) ...)` into `(list name packed total fields)`.
+  ;; Parses `(struct-layout [:packed] Name (field ty) ...)` into
+  ;; `(list name packed total fields by-name)`.
   (def- parse-struct ((cfg (vec any)) form)
     (let* ((rest (cdr form))
            (packed (and (pairp rest) (ole-sym-is-p (car rest) ":packed")))
            (after (if packed (cdr rest) rest)))
       (if (not (and (pairp after) (pairp (cdr after))))
         (ole-fail cfg "malformed struct-layout")
-        (let ((lay (layout-fields cfg (cdr after) packed 0 1 nil)))
-          (list (ole-nm (car after)) packed (at lay 0) (at lay 1))))))
+        (let ((lay (layout-fields cfg (cdr after) packed 0 1 nil (map))))
+          (list (ole-nm (car after)) packed (at lay 0) (at lay 1) (at lay 2))))))
 
   ;; Looks up struct `sname` in the struct map.
   (def- find-struct ((cfg (vec any)) structs (sname str))
@@ -227,8 +232,8 @@
 
   ;; Returns `(off width)` of field `fname` of struct `sname`.
   (def- find-field ((cfg (vec any)) structs (sname str) (fname str))
-    (let ((e (assoc fname (nth 3 (find-struct cfg structs sname)))))
-      (if (null e) (ole-fail cfg (cat "unknown field " fname " in " sname)) (cdr e))))
+    (let ((e (get (nth 4 (find-struct cfg structs sname)) fname)))
+      (if (null e) (ole-fail cfg (cat "unknown field " fname " in " sname)) e)))
 
   ;; Classifies a parameter type: "w" for i64, "ro" for (slice u8), "mut" for (slice u8 mut).
   (def- param-kind ((cfg (vec any)) ty) -> str
@@ -240,37 +245,48 @@
        "mut")
       (t (ole-fail cfg (cat "unsupported parameter type " (format-sexp ty))))))
 
-  ;; Parses a typed parameter list, rejecting duplicates.
-  (def- parse-params ((cfg (vec any)) ps acc)
+  ;; Parses a typed parameter list, rejecting duplicates via the `seen` name set.
+  (def- parse-params ((cfg (vec any)) ps acc seen)
     (if (null ps)
       (reverse acc)
       (let* ((p (car ps))
              (ok (if (and (pairp p) (fx= (length p) 2) (symbolp (car p))) t (ole-fail cfg "malformed parameter")))
              (pn (ole-nm (car p))))
-        (if (not (null (assoc pn acc)))
+        (if (has seen pn)
           (ole-fail cfg (cat "duplicate parameter " pn))
-          (parse-params cfg (cdr ps) (cons (list pn (lean-ident cfg pn) (param-kind cfg (nth 1 p))) acc))))))
+          (parse-params cfg (cdr ps)
+            (cons (list pn (lean-ident cfg pn) (param-kind cfg (nth 1 p))) acc)
+            (put seen pn t))))))
 
   ;; Parses `(def name ((p T) ...) -> i64 body...)` into `(list name params body)`.
   (def- parse-leaf ((cfg (vec any)) form)
     (if (not (and (fx>= (length form) 5) (ole-sym-is-p (nth 3 form) "->") (ole-sym-is-p (nth 4 form) "i64")))
       (ole-fail cfg (cat "malformed leaf " (format-sexp (nth 1 form))))
-      (list (ole-nm (nth 1 form)) (parse-params cfg (nth 2 form) nil) (cdr (cdr (cdr (cdr (cdr form))))))))
+      (list (ole-nm (nth 1 form)) (parse-params cfg (nth 2 form) nil (map))
+            (cdr (cdr (cdr (cdr (cdr form))))))))
 
   ;; Names of the mutable slice parameters of a parsed leaf, in parameter order.
-  (def- mut-params (params)
-    (cond
-      ((null params) nil)
-      ((equal (nth 2 (car params)) "mut") (cons (nth 0 (car params)) (mut-params (cdr params))))
-      (t (mut-params (cdr params)))))
+  (def- mut-params (params acc)
+    (if (null params)
+      (reverse acc)
+      (mut-params (cdr params)
+        (if (equal (nth 2 (car params)) "mut") (cons (nth 0 (car params)) acc) acc))))
 
-  ;; Lean type of a right-nested product of `Slice` components, one per element of `xs`.
-  (def- slice-tuple-type (xs) -> str
-    (if (null (cdr xs)) "Slice" (cat "(Prod Slice " (slice-tuple-type (cdr xs)) ")")))
+  ;; `n` copies of `x` onto `acc`.
+  (def- rep (x (n i64) acc)
+    (if (fx<= n 0) acc (rep x (fx- n 1) (cons x acc))))
+
+  ;; Right-nested Lean product `(Prod A (Prod B C))` of the types `tys` (`Unit` for none);
+  ;; `acc` holds the reversed text so far and `k` the open parentheses.
+  (def- prod-type (tys (k i64) acc) -> str
+    (cond
+      ((null tys) "Unit")
+      ((null (cdr tys)) (bytes-concat (reverse (rep ")" k (cons (car tys) acc)))))
+      (t (prod-type (cdr tys) (fx+ k 1) (cons " " (cons (car tys) (cons "(Prod " acc)))))))
 
   ;; Lean return type of a leaf with mutable slices `muts`: result word followed by updated slices.
   (def- ret-type (muts) -> str
-    (if (null muts) "W" (cat "Prod W " (slice-tuple-type muts))))
+    (if (null muts) "W" (cat "Prod W " (prod-type (rep "Slice" (length muts) nil) 0 nil))))
 
   ;;; --- Environments, contexts and generator state ---
 
@@ -293,32 +309,44 @@
   (def- ctx-loop (ctx exits)
     (vec (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3) "loop" exits (at ctx 6)))
 
+  ;; An environment is #(by-name order next log): `by-name` maps an Alien-S name to its entry
+  ;; #(lean kind), `order` maps each index below `next` back to its name (declaration
+  ;; order) and `log` lists the slices rebound by call-leaf since the last `env-mark`.
+  (def- env-new () (vec (map) (map) 0 nil))
+
   ;; Looks up the visible entry for Alien-S name `x`.
   (def- env-get ((cfg (vec any)) env (x str))
-    (let ((e (assoc x env)))
+    (let ((e (get (at env 0) x)))
       (if (null e) (ole-fail cfg (cat "unbound name " x)) e)))
 
   ;; Replaces the entry for `x` (keeping its position) or appends a new entry.
   (def- env-set (env (x str) (lean str) (kind str))
-    (cond
-      ((null env) (list (list x lean kind)))
-      ((equal (car (car env)) x) (cons (list x lean kind) (cdr env)))
-      (t (cons (car env) (env-set (cdr env) x lean kind)))))
+    (let* ((m (at env 0)) (n (at env 2)) (m1 (put m x (vec lean kind))))
+      (if (has m x)
+        (vec m1 (at env 1) n (at env 3))
+        (vec m1 (put (at env 1) n x) (fx+ n 1) (at env 3)))))
 
-  ;; Removes the entry for `x`.
-  (def- env-del (env (x str))
-    (cond
-      ((null env) nil)
-      ((equal (car (car env)) x) (cdr env))
-      (t (cons (car env) (env-del (cdr env) x)))))
+  ;; `env` with an empty rebinding log.
+  (def- env-mark (env)
+    (vec (at env 0) (at env 1) (at env 2) nil))
 
-  ;; Restores the scope of let-bound `names` after a body.
+  ;; Names of the entries with index below `i`, in declaration order, onto `acc`.
+  (def- env-names (env (i i64) acc)
+    (if (fx<= i 0) acc (env-names env (fx- i 1) (cons (get (at env 1) (fx- i 1)) acc))))
+
+  ;; Restores the scope of let-bound `names` after a body: each shows its `outer` entry again
+  ;; or disappears. Inner scopes are already restored, so the order is `outer`'s.
   (def- env-restore (inner outer names)
+    (vec (restore-names (at inner 0) (at outer 0) names) (at outer 1) (at outer 2)
+         (at inner 3)))
+
+  ;; `env-restore` on the name maps.
+  (def- restore-names (m outer names)
     (if (null names)
-      inner
+      m
       (let* ((x (car names))
-             (o (assoc x outer)))
-        (env-restore (if (null o) (env-del inner x) (env-set inner x (nth 1 o) (nth 2 o))) outer (cdr names)))))
+             (o (get outer x)))
+        (restore-names (if (null o) (del m x) (put m x o)) outer (cdr names)))))
 
   ;; Allocates a fresh SSA Lean name derived from Alien-S name `base`.
   (def- fresh ((cfg (vec any)) (base str) st)
@@ -330,72 +358,138 @@
     (vec (at st 0) (cons code (at st 1))))
 
   ;; Current Lean names of `names` as a list.
-  (def- map-names ((cfg (vec any)) env names)
-    (if (null names) nil (cons (nth 1 (env-get cfg env (car names))) (map-names cfg env (cdr names)))))
+  (def- map-names ((cfg (vec any)) env names acc)
+    (if (null names)
+      (reverse acc)
+      (map-names cfg env (cdr names) (cons (at (env-get cfg env (car names)) 0) acc))))
 
   ;; Comma-separated current Lean names of Alien-S `names`.
   (def- cur-names ((cfg (vec any)) env names) -> str
-    (string-join (map-names cfg env names) ", "))
+    (string-join (map-names cfg env names nil) ", "))
 
   ;; Lean tuple expression of the current values of `names` (`()` for none).
   (def- tuple-of ((cfg (vec any)) env names) -> str
-    (cond
-      ((null names) "()")
-      ((null (cdr names)) (nth 1 (env-get cfg env (car names))))
-      (t (cat "(" (cur-names cfg env names) ")"))))
+    (if (and (pairp names) (null (cdr names)))
+      (at (env-get cfg env (car names)) 0)
+      (cat "(" (cur-names cfg env names) ")")))
 
   ;; Code returning `term` (plus current mutable slices) from the routine or through the loop flow.
-  (def- ret-code (term env ctx) -> str
+  (def- ret-code (term env ctx)
     (let* ((muts (ctx-muts ctx))
-           (tup (if (null muts) (cat "(" term ")") (cat "(" term ", " (cur-names (ctx-cfg ctx) env muts) ")"))))
-      (if (equal (ctx-mode ctx) "fn") (cat "some " tup) (cat "some (Flow.ret " tup ")"))))
+           (tup (if (null muts)
+                  (list "(" term ")")
+                  (list "(" term ", " (cur-names (ctx-cfg ctx) env muts) ")"))))
+      (if (equal (ctx-mode ctx) "fn") (list "some " tup) (list "some (Flow.ret " tup ")"))))
 
   ;; Code leaving the innermost loop normally with its exit tuple.
   (def- exit-code (env ctx) -> str
     (cat "some (Flow.next " (tuple-of (ctx-cfg ctx) env (ctx-exits ctx)) ")"))
 
+  ;;; --- Code ropes ---
+  ;;; Generated code is a rope: nil, a string, a binder `#(name)` or a list of ropes in text
+  ;;; order. Ropes join in O(1); each definition is rendered once, right to left, so a binder
+  ;;; knows whether the code after it (its scope: SSA names are unique) mentions its name.
+
+  ;; Interleaves the ropes `xs` with `sep`.
+  (def- rope-join (xs (sep str) acc)
+    (cond
+      ((null xs) (reverse acc))
+      ((null acc) (rope-join (cdr xs) sep (list (car xs))))
+      (t (rope-join (cdr xs) sep (cons (car xs) (cons sep acc))))))
+
+  ;; Comma-separated binders of the Lean names `names`.
+  (def- binders (names acc)
+    (if (null names)
+      (rope-join (reverse acc) ", " nil)
+      (binders (cdr names) (cons (vec (car names)) acc))))
+
+  ;; Splits the ropes of worklist `stk` into maximal strings and binders, last first. Text
+  ;; above Alien's 64 MiB string cap raises the error of `cat` (a strbuf alone accepts it).
+  (def- rope-segs (stk (sb !strbuf) acc)
+    (if (null stk)
+      (cons (strbuf-to-str sb) acc)
+      (let ((x (car stk)) (more (cdr stk)))
+        (cond
+          ((null x) (rope-segs more sb acc))
+          ((pairp x) (rope-segs (cons (car x) (cons (cdr x) more)) sb acc))
+          ((vecp x) (rope-segs more (strbuf-new 64) (cons x (cons (strbuf-to-str sb) acc))))
+          ((fx> (len x) (fx- 67108864 (strbuf-len sb)))
+           (error "String length limit exceeded (limit 67108864 bytes)\n"))
+          (t (rope-segs more (strbuf-push-str! sb x) acc))))))
+
+  ;; End of the identifier run of `s` starting at `i`.
+  (def- ident-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (lean-id-byte-p (byte s i))) (ident-end s (fx+ i 1) n) i))
+
+  ;; Adds to `used` every identifier of `s` from `i` on, except a dotted component (`dot` tells
+  ;; whether the byte before `i` is a dot), which is part of a longer Lean name.
+  (def- add-idents ((s str) (i i64) (n i64) (dot bool) used)
+    (cond
+      ((fx>= i n) used)
+      ((lean-id-byte-p (byte s i))
+       (let* ((j (ident-end s i n))
+              (x (sub s i j)))
+         (add-idents s j n nil (if (or dot (has used x)) used (put used x t)))))
+      (t (add-idents s (fx+ i 1) n (fx= (byte s i) 46) used))))
+
+  ;; Text pieces of the reversed segments `segs`: a binder missing from `used` (the identifiers
+  ;; of all later text) gets a `_` prefix.
+  (def- resolve-segs (segs used acc)
+    (cond
+      ((null segs) acc)
+      ((vecp (car segs))
+       (let ((x (at (car segs) 0)))
+         (resolve-segs (cdr segs) used (cons (if (has used x) x (cat "_" x)) acc))))
+      (t
+       (let ((x (car segs)))
+         (resolve-segs (cdr segs) (add-idents x 0 (len x) nil used) (cons x acc))))))
+
+  ;; Renders one whole definition.
+  (def- render-rope (r) -> str
+    (bytes-concat (resolve-segs (rope-segs (list r) (strbuf-new 1024) nil) (map) nil)))
+
   ;;; --- Expressions ---
 
-  ;; True for bytes that may precede an identifier byte inside a longer (possibly dotted) Lean name.
-  (def- ident-cont-p ((b i64)) -> bool
-    (or (lean-id-byte-p b) (fx= b 46) (fx= b 39)))
+  ;; Lifted binds form a rope too: nil, one bind #(name call) or a pair of bind ropes, in
+  ;; evaluation order (a mutating call-leaf binds a list of names). Joins two of them in O(1).
+  (def- binds-cat (a b)
+    (cond ((null a) b) ((null b) a) (t (cons a b))))
 
-  ;; True when identifier `x` occurs in `code` delimited by non-identifier bytes.
-  (def- ident-used-p ((x str) (code str) (from i64)) -> bool
-    (let ((k (string-find code x from)))
-      (cond
-        ((fx< k 0) nil)
-        ((and (or (fx= k 0) (not (ident-cont-p (byte code (fx- k 1)))))
-              (or (fx>= (fx+ k (len x)) (len code))
-                  (let ((b (byte code (fx+ k (len x))))) (not (or (lean-id-byte-p b) (fx= b 39))))))
-         t)
-        (t (ident-used-p x code (fx+ k 1))))))
-
-  ;; Prefixes `_` to each binder name of `names` that `code` never references.
-  (def- blank-unused (names (code str))
+  ;; Flattens the bind ropes of worklist `stk` onto `acc`, innermost (last evaluated) first.
+  (def- binds-rev (stk acc)
     (cond
-      ((null names) nil)
-      ((ident-used-p (car names) code 0) (cons (car names) (blank-unused (cdr names) code)))
-      (t (cons (cat "_" (car names)) (blank-unused (cdr names) code)))))
+      ((null stk) acc)
+      ((null (car stk)) (binds-rev (cdr stk) acc))
+      ((vecp (car stk)) (binds-rev (cdr stk) (cons (car stk) acc)))
+      (t (binds-rev (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) acc))))
 
   ;; Wraps `body` code in the lifted binds, innermost last.
-  (def- wrap-binds (binds (body str)) -> str
-    (if (null binds)
+  (def- wrap-binds (binds body)
+    (wrap-rbinds (binds-rev (list binds) nil) body))
+
+  ;; Wraps `body` in the reversed binds `rb`.
+  (def- wrap-rbinds (rb body)
+    (if (null rb)
       body
-      (let* ((b (car binds))
-             (inner (wrap-binds (cdr binds) body))
-             (pat (if (equal (nth 0 b) "mut") (cat "(" (string-join (blank-unused (nth 1 b) inner) ", ") ")")
-                    (car (blank-unused (list (nth 1 b)) inner)))))
-        (cat "Option.bind " (nth 2 b) " (fun " pat " =>\n  " inner ")"))))
+      (let* ((b (car rb))
+             (x (at b 0))
+             (pat (if (pairp x) (list "(" (binders x nil) ")") (vec x))))
+        (wrap-rbinds (cdr rb)
+          (list "Option.bind " (at b 1) " (fun " pat " =>\n  " body ")")))))
 
   ;; Renders lifted binds and a final term as one single-line Option term.
-  (def- opt-term ((cfg (vec any)) binds (term str)) -> str
-    (if (null binds)
-      (cat "some " term)
-      (let ((b (car binds)))
-        (if (equal (nth 0 b) "mut")
-          (ole-fail cfg "a mutating call-leaf may not appear under a short-circuit or conditional operand")
-          (cat "(Option.bind " (nth 2 b) " (fun " (nth 1 b) " => " (opt-term cfg (cdr binds) term) "))")))))
+  (def- opt-term ((cfg (vec any)) binds term)
+    (opt-rterm cfg (binds-rev (list binds) nil) (list "some " term)))
+
+  ;; Wraps the single-line Option term `body` in the reversed binds `rb`.
+  (def- opt-rterm ((cfg (vec any)) rb body)
+    (cond
+      ((null rb) body)
+      ((pairp (at (car rb) 0))
+       (ole-fail cfg (cat "a mutating call-leaf may not appear under a short-circuit or "
+                          "conditional operand")))
+      (t (opt-rterm cfg (cdr rb)
+           (list "(Option.bind " (at (car rb) 1) " (fun " (at (car rb) 0) " => " body "))")))))
 
   ;; Requires expression result type `ty` to be `want`.
   (def- need-ty ((cfg (vec any)) r (want str) (what str))
@@ -416,9 +510,10 @@
       (ole-fail cfg (cat "expected a slice variable, got " (format-sexp x)))
       (let ((v (env-get cfg env (ole-nm x))))
         (cond
-          ((equal (nth 2 v) "w") (ole-fail cfg (cat "expected a slice, got i64 " (ole-nm x))))
-          ((and need-mut (not (equal (nth 2 v) "mut"))) (ole-fail cfg (cat "store to read-only slice " (ole-nm x))))
-          (t (nth 1 v))))))
+          ((equal (at v 1) "w") (ole-fail cfg (cat "expected a slice, got i64 " (ole-nm x))))
+          ((and need-mut (not (equal (at v 1) "mut")))
+           (ole-fail cfg (cat "store to read-only slice " (ole-nm x))))
+          (t (at v 0))))))
 
   ;; Compiles expression `e`.
   (def- gx (e env st ctx)
@@ -427,7 +522,7 @@
         ((int-lit-p e) (vec nil (lit-term e) "w" env st))
         ((symbolp e)
          (let ((v (env-get cfg env (ole-nm e))))
-           (if (equal (nth 2 v) "w") (vec nil (nth 1 v) "w" env st)
+           (if (equal (at v 1) "w") (vec nil (at v 0) "w" env st)
              (ole-fail cfg (cat "slice used as a value: " (ole-nm e))))))
         ((not (pairp e)) (ole-fail cfg (cat "unsupported expression " (format-sexp e))))
         (t (gx-form (ole-nm (car e)) e env st ctx)))))
@@ -464,10 +559,10 @@
          (gx-binop op e "b" env st ctx))
         ((not (null (member op (list "shl" "shr" "sar")))) (gx-shift op e env st ctx))
         ((equal op "if") (gx-if e env st ctx))
-        ((or (equal op "and") (equal op "or")) (gx-andor op (cdr e) env st ctx))
+        ((or (equal op "and") (equal op "or")) (gx-andor op (cdr e) env st ctx nil))
         ((equal op "not")
          (let ((r (need-ty cfg (gx (nth 1 e) env st ctx) "b" "not operand")))
-           (vec (at r 0) (cat "(!" (at r 1) ")") "b" (at r 3) (at r 4))))
+           (vec (at r 0) (list "(!" (at r 1) ")") "b" (at r 3) (at r 4))))
         (t (ole-fail cfg (cat "unsupported Typed Alien-S operator " op))))))
 
   ;; Compiles a checked slice or volatile MMIO load of `w` bytes at offset `off` from `ie`.
@@ -478,19 +573,20 @@
            (sn (slice-name cfg (at ri 3) sl nil))
            (fr (fresh cfg (if mmio "mld" "ld") (at ri 4)))
            (call (if mmio
-                   (cat "(" sn ".mmioLoad " (at ri 1) " " (str w) ")")
-                   (cat "(" sn ".load " (at ri 1) " " (str off) " " (str w) ")"))))
-      (vec (append (at ri 0) (list (list "opt" (at fr 0) call))) (at fr 0) "w" (at ri 3) (at fr 1))))
+                   (list "(" sn ".mmioLoad " (at ri 1) " " (str w) ")")
+                   (list "(" sn ".load " (at ri 1) " " (str off) " " (str w) ")"))))
+      (vec (binds-cat (at ri 0) (vec (at fr 0) call)) (at fr 0) "w" (at ri 3)
+           (at fr 1))))
 
   ;; Lean spelling of a unary ALU operator applied to term `a`.
-  (def- unop-term ((op str) (a str)) -> str
+  (def- unop-term ((op str) a)
     (cond
-      ((equal op "ctz") (cat "(ctz64 " a ")"))
-      ((equal op "clz") (cat "(clz64 " a ")"))
-      ((equal op "popcnt") (cat "(popcnt64 " a ")"))
-      ((equal op "bswap64") (cat "(bswap64 " a ")"))
-      ((equal op "neg") (cat "(-" a ")"))
-      (t (cat "(~~~" a ")"))))
+      ((equal op "ctz") (list "(ctz64 " a ")"))
+      ((equal op "clz") (list "(clz64 " a ")"))
+      ((equal op "popcnt") (list "(popcnt64 " a ")"))
+      ((equal op "bswap64") (list "(bswap64 " a ")"))
+      ((equal op "neg") (list "(-" a ")"))
+      (t (list "(~~~" a ")"))))
 
   ;; Compiles a unary ALU operation.
   (def- gx-unop ((op str) e env st ctx)
@@ -500,26 +596,26 @@
       (vec (at r 0) (unop-term op (at r 1)) "w" (at r 3) (at r 4))))
 
   ;; Lean spelling of a binary operator over terms `a` and `b`.
-  (def- binop-term ((op str) (a str) (b str)) -> str
+  (def- binop-term ((op str) a b)
     (cond
-      ((equal op "+") (cat "(" a " + " b ")"))
-      ((equal op "-") (cat "(" a " - " b ")"))
-      ((equal op "*") (cat "(" a " * " b ")"))
-      ((equal op "umulh") (cat "(umulh " a " " b ")"))
-      ((equal op "mulh") (cat "(mulh " a " " b ")"))
-      ((equal op "bit-and") (cat "(" a " &&& " b ")"))
-      ((equal op "bit-or") (cat "(" a " ||| " b ")"))
-      ((equal op "bit-xor") (cat "(" a " ^^^ " b ")"))
-      ((equal op "=") (cat "(" a " == " b ")"))
-      ((equal op "!=") (cat "(" a " != " b ")"))
-      ((equal op "<") (cat "(BitVec.slt " a " " b ")"))
-      ((equal op "<=") (cat "(BitVec.sle " a " " b ")"))
-      ((equal op ">") (cat "(BitVec.slt " b " " a ")"))
-      ((equal op ">=") (cat "(BitVec.sle " b " " a ")"))
-      ((equal op "u<") (cat "(BitVec.ult " a " " b ")"))
-      ((equal op "u<=") (cat "(BitVec.ule " a " " b ")"))
-      ((equal op "u>") (cat "(BitVec.ult " b " " a ")"))
-      (t (cat "(BitVec.ule " b " " a ")"))))
+      ((equal op "+") (list "(" a " + " b ")"))
+      ((equal op "-") (list "(" a " - " b ")"))
+      ((equal op "*") (list "(" a " * " b ")"))
+      ((equal op "umulh") (list "(umulh " a " " b ")"))
+      ((equal op "mulh") (list "(mulh " a " " b ")"))
+      ((equal op "bit-and") (list "(" a " &&& " b ")"))
+      ((equal op "bit-or") (list "(" a " ||| " b ")"))
+      ((equal op "bit-xor") (list "(" a " ^^^ " b ")"))
+      ((equal op "=") (list "(" a " == " b ")"))
+      ((equal op "!=") (list "(" a " != " b ")"))
+      ((equal op "<") (list "(BitVec.slt " a " " b ")"))
+      ((equal op "<=") (list "(BitVec.sle " a " " b ")"))
+      ((equal op ">") (list "(BitVec.slt " b " " a ")"))
+      ((equal op ">=") (list "(BitVec.sle " b " " a ")"))
+      ((equal op "u<") (list "(BitVec.ult " a " " b ")"))
+      ((equal op "u<=") (list "(BitVec.ule " a " " b ")"))
+      ((equal op "u>") (list "(BitVec.ult " b " " a ")"))
+      (t (list "(BitVec.ule " b " " a ")"))))
 
   ;; Compiles a binary operator evaluating its operands left to right.
   (def- gx-binop ((op str) e (ty str) env st ctx)
@@ -527,7 +623,8 @@
            (ok (arity cfg e 3))
            (ra (need-ty cfg (gx (nth 1 e) env st ctx) "w" op))
            (rb (need-ty cfg (gx (nth 2 e) (at ra 3) (at ra 4) ctx) "w" op)))
-      (vec (append (at ra 0) (at rb 0)) (binop-term op (at ra 1) (at rb 1)) ty (at rb 3) (at rb 4))))
+      (vec (binds-cat (at ra 0) (at rb 0)) (binop-term op (at ra 1) (at rb 1)) ty (at rb 3)
+           (at rb 4))))
 
   ;; Compiles shl/shr/sar with count reduced modulo 64 (folded for literal counts).
   (def- gx-shift ((op str) e env st ctx)
@@ -536,15 +633,17 @@
            (ra (need-ty cfg (gx (nth 1 e) env st ctx) "w" op))
            (cnt (nth 2 e))
            (rb (if (int-lit-p cnt) nil (need-ty cfg (gx cnt (at ra 3) (at ra 4) ctx) "w" op)))
-           (amt (if (int-lit-p cnt) (str (mod (fx+ (mod cnt 64) 64) 64)) (cat "(" (at rb 1) ".toNat % 64)")))
+           (amt (if (int-lit-p cnt)
+                  (str (mod (fx+ (mod cnt 64) 64) 64))
+                  (list "(" (at rb 1) ".toNat % 64)")))
            (a (at ra 1))
            (term (cond
-                   ((equal op "shl") (cat "(" a " <<< " amt ")"))
-                   ((equal op "shr") (cat "(" a " >>> " amt ")"))
-                   (t (cat "(BitVec.sshiftRight " a " " amt ")")))))
+                   ((equal op "shl") (list "(" a " <<< " amt ")"))
+                   ((equal op "shr") (list "(" a " >>> " amt ")"))
+                   (t (list "(BitVec.sshiftRight " a " " amt ")")))))
       (if (null rb)
         (vec (at ra 0) term "w" (at ra 3) (at ra 4))
-        (vec (append (at ra 0) (at rb 0)) term "w" (at rb 3) (at rb 4)))))
+        (vec (binds-cat (at ra 0) (at rb 0)) term "w" (at rb 3) (at rb 4)))))
 
   ;; Compiles a value `if`: lazy branches stay pure terms or lift to one conditional Option bind.
   (def- gx-if (e env st ctx)
@@ -554,87 +653,105 @@
            (ra (need-ty cfg (gx (nth 2 e) (at rc 3) (at rc 4) ctx) "w" "if branch"))
            (rb (need-ty cfg (gx (nth 3 e) (at rc 3) (at ra 4) ctx) "w" "if branch")))
       (if (and (null (at ra 0)) (null (at rb 0)))
-        (vec (at rc 0) (cat "(if " (at rc 1) " then " (at ra 1) " else " (at rb 1) ")") "w" (at rc 3) (at rb 4))
+        (vec (at rc 0) (list "(if " (at rc 1) " then " (at ra 1) " else " (at rb 1) ")") "w"
+             (at rc 3) (at rb 4))
         (let ((fr (fresh cfg "ifv" (at rb 4))))
-          (vec (append (at rc 0)
-                 (list (list "opt" (at fr 0)
-                         (cat "(if " (at rc 1) " then " (opt-term cfg (at ra 0) (at ra 1))
-                              " else " (opt-term cfg (at rb 0) (at rb 1)) ")"))))
+          (vec (binds-cat (at rc 0)
+                 (vec (at fr 0)
+                      (list "(if " (at rc 1) " then " (opt-term cfg (at ra 0) (at ra 1))
+                            " else " (opt-term cfg (at rb 0) (at rb 1)) ")")))
                (at fr 0) "w" (at rc 3) (at fr 1))))))
 
-  ;; Compiles short-circuit `and`/`or` as a right fold; trapping later operands only run when reached.
-  (def- gx-andor ((op str) args env st ctx)
+  ;; Compiles short-circuit `and`/`or`: evaluates the operands left to right onto `rs`, then
+  ;; folds them from the right, so a trapping later operand only runs when reached.
+  (def- gx-andor ((op str) args env st ctx rs)
     (let ((cfg (ctx-cfg ctx)))
-      (cond
-        ((null args) (ole-fail cfg (cat op " needs at least one operand")))
-        ((null (cdr args)) (need-ty cfg (gx (car args) env st ctx) "b" op))
-        (t
-         (let* ((ra (need-ty cfg (gx (car args) env st ctx) "b" op))
-                (rb (gx-andor op (cdr args) (at ra 3) (at ra 4) ctx))
-                (and-p (equal op "and")))
-           (if (null (at rb 0))
-             (vec (at ra 0) (cat "(" (at ra 1) (if and-p " && " " || ") (at rb 1) ")") "b" (at ra 3) (at rb 4))
-             (let* ((fr (fresh cfg "sc" (at rb 4)))
-                    (lazy (opt-term cfg (at rb 0) (at rb 1)))
-                    (term (if and-p
-                            (cat "(if " (at ra 1) " then " lazy " else some false)")
-                            (cat "(if " (at ra 1) " then some true else " lazy ")"))))
-               (vec (append (at ra 0) (list (list "opt" (at fr 0) term))) (at fr 0) "b" (at ra 3) (at fr 1)))))))))
+      (if (null args)
+        (ole-fail cfg (cat op " needs at least one operand"))
+        (let ((r (need-ty cfg (gx (car args) env st ctx) "b" op)))
+          (if (null (cdr args))
+            (andor-fold cfg (equal op "and") rs r)
+            (gx-andor op (cdr args) (at r 3) (at r 4) ctx (cons r rs)))))))
+
+  ;; Folds the reversed operand results `rs` onto the result `rb` of everything after them. The
+  ;; environment is that of the first operand: the later ones may not run.
+  (def- andor-fold ((cfg (vec any)) (and-p bool) rs rb)
+    (if (null rs)
+      rb
+      (let ((ra (car rs)))
+        (andor-fold cfg and-p (cdr rs)
+          (if (null (at rb 0))
+            (vec (at ra 0) (list "(" (at ra 1) (if and-p " && " " || ") (at rb 1) ")") "b"
+                 (at ra 3) (at rb 4))
+            (let* ((fr (fresh cfg "sc" (at rb 4)))
+                   (lazy (opt-term cfg (at rb 0) (at rb 1)))
+                   (term (if and-p
+                           (list "(if " (at ra 1) " then " lazy " else some false)")
+                           (list "(if " (at ra 1) " then some true else " lazy ")"))))
+              (vec (binds-cat (at ra 0) (vec (at fr 0) term)) (at fr 0) "b" (at ra 3)
+                   (at fr 1))))))))
 
   ;; Finds the parsed signature of an already extracted callee.
   (def- find-leaf (ctx (f str))
     (let ((e (get (ctx-leaves ctx) f)))
       (if (null e) (ole-fail (ctx-cfg ctx) (cat "call-leaf to unknown or later leaf " f)) e)))
 
-  ;; Collects (alien-name kind) of every slice argument item.
-  (def- slice-args (items)
-    (cond
-      ((null items) nil)
-      ((equal (nth 0 (car items)) "s") (cons (list (nth 1 (car items)) (nth 2 (car items))) (slice-args (cdr items))))
-      (t (slice-args (cdr items)))))
+  ;; Collects (alien-name kind) of every slice argument of the reversed `ritems`, in order.
+  (def- slice-args (ritems acc)
+    (if (null ritems)
+      acc
+      (slice-args (cdr ritems)
+        (if (equal (nth 0 (car ritems)) "s") (cons (cdr (car ritems)) acc) acc))))
 
   ;; Evaluates call arguments left to right; returns (vec items env st slices binds).
   (def- gx-args (params args env st ctx items binds)
     (let ((cfg (ctx-cfg ctx)))
       (if (null params)
-        (vec (reverse items) env st (slice-args (reverse items)) binds)
+        (vec (reverse items) env st (slice-args items nil) binds)
         (let ((k (nth 2 (car params))) (a (car args)))
           (if (equal k "w")
             (let ((r (need-ty cfg (gx a env st ctx) "w" "call-leaf argument")))
               (gx-args (cdr params) (cdr args) (at r 3) (at r 4) ctx (cons (list "w" (at r 1)) items)
-                (append binds (at r 0))))
+                (binds-cat binds (at r 0))))
             (let ((sn (slice-name cfg env a (equal k "mut"))))
               (gx-args (cdr params) (cdr args) env st ctx (cons (list "s" (ole-nm a) k) items) binds)))))))
 
-  ;; Rejects passing one slice variable twice when either use is mutable.
-  (def- check-alias ((cfg (vec any)) slices)
-    (cond
-      ((null slices) t)
-      ((let ((d (assoc (nth 0 (car slices)) (cdr slices))))
-         (and (not (null d)) (or (equal (nth 1 d) "mut") (equal (nth 1 (car slices)) "mut"))))
-       (ole-fail cfg (cat "slice " (nth 0 (car slices)) " passed twice to one call-leaf with a mutable use")))
-      (t (check-alias cfg (cdr slices)))))
+  ;; Rejects passing one slice variable twice when either use is mutable. Walks the reversed
+  ;; `(name kind)` uses, `next` mapping each name to the kind of its following use; `bad` ends
+  ;; as the first offending name.
+  (def- check-alias ((cfg (vec any)) rslices next (bad str))
+    (if (null rslices)
+      (if (equal bad "") t
+        (ole-fail cfg (cat "slice " bad " passed twice to one call-leaf with a mutable use")))
+      (let* ((x (nth 0 (car rslices))) (k (nth 1 (car rslices))) (d (get next x))
+             (hit (and (not (null d)) (or (equal d "mut") (equal k "mut")))))
+        (check-alias cfg (cdr rslices) (put next x k) (if hit x bad)))))
 
   ;; Lean argument terms of evaluated call items.
-  (def- call-arg-terms ((cfg (vec any)) items env)
-    (cond
-      ((null items) nil)
-      ((equal (nth 0 (car items)) "w") (cons (nth 1 (car items)) (call-arg-terms cfg (cdr items) env)))
-      (t (cons (nth 1 (env-get cfg env (nth 1 (car items)))) (call-arg-terms cfg (cdr items) env)))))
+  (def- call-arg-terms ((cfg (vec any)) items env acc)
+    (if (null items)
+      (reverse acc)
+      (let ((x (nth 1 (car items))))
+        (call-arg-terms cfg (cdr items) env
+          (cons (if (equal (nth 0 (car items)) "w") x (at (env-get cfg env x) 0)) acc)))))
 
   ;; Alien names of the slice arguments passed to mutable callee parameters.
-  (def- mut-args (slices)
-    (cond
-      ((null slices) nil)
-      ((equal (nth 1 (car slices)) "mut") (cons (nth 0 (car slices)) (mut-args (cdr slices))))
-      (t (mut-args (cdr slices)))))
+  (def- mut-args (slices acc)
+    (if (null slices)
+      (reverse acc)
+      (mut-args (cdr slices)
+        (if (equal (nth 1 (car slices)) "mut") (cons (nth 0 (car slices)) acc) acc))))
 
-  ;; Gives every mutated slice a fresh name; returns (vec env st new-names).
+  ;; Gives every mutated slice a fresh name (logged in the environment); returns
+  ;; (vec env st new-names).
   (def- rebind-muts ((cfg (vec any)) muts env st acc)
     (if (null muts)
       (vec env st (reverse acc))
-      (let ((fr (fresh cfg (car muts) st)))
-        (rebind-muts cfg (cdr muts) (env-set env (car muts) (at fr 0) "mut") (at fr 1) (cons (at fr 0) acc)))))
+      (let* ((x (car muts))
+             (fr (fresh cfg x st))
+             (e1 (env-set env x (at fr 0) "mut")))
+        (rebind-muts cfg (cdr muts) (vec (at e1 0) (at e1 1) (at e1 2) (cons x (at e1 3)))
+          (at fr 1) (cons (at fr 0) acc)))))
 
   ;; Compiles `(call-leaf f args...)`; mutable slice arguments are rebound to the callee's returned slices.
   (def- gx-call (e env st ctx)
@@ -647,58 +764,86 @@
            (ra (gx-args params args env st ctx nil nil))
            (env1 (at ra 1))
            (slices (at ra 3))
-           (alias (check-alias cfg slices))
-           (call (cat "(" (lean-ident cfg (nth 0 leaf)) " " (string-join (call-arg-terms cfg (at ra 0) env1) " ") ")"))
-           (muts (mut-args slices))
+           (alias (check-alias cfg (reverse slices) (map) ""))
+           (call (list "(" (lean-ident cfg (nth 0 leaf)) " "
+                       (rope-join (call-arg-terms cfg (at ra 0) env1 nil) " " nil) ")"))
+           (muts (mut-args slices nil))
            (fr (fresh cfg "cl" (at ra 2))))
       (if (null muts)
-        (vec (append (at ra 4) (list (list "opt" (at fr 0) call))) (at fr 0) "w" env1 (at fr 1))
+        (vec (binds-cat (at ra 4) (vec (at fr 0) call)) (at fr 0) "w" env1 (at fr 1))
         (let ((rb (rebind-muts cfg muts env1 (at fr 1) nil)))
-          (vec (append (at ra 4) (list (list "mut" (cons (at fr 0) (at rb 2)) call)))
+          (vec (binds-cat (at ra 4) (vec (cons (at fr 0) (at rb 2)) call))
                (at fr 0) "w" (at rb 0) (at rb 1))))))
 
   ;;; --- Statements ---
 
-  ;; Compiles statement list `ss`, invoking `(funcall k env st)` for normal fall-through.
-  (def- gs (ss env st ctx k)
+  ;; Compiles statement list `ss`, invoking `(funcall k env st)` for normal fall-through. Runs
+  ;; of straight-line statements loop here, their code gathering in `pieces` (`wrap-lines`).
+  (def- gs (ss env st ctx k pieces)
     (cond
-      ((null ss) (funcall k env st))
-      ((and (pairp (car ss)) (ole-sym-is-p (car (car ss)) "progn")) (gs (append (cdr (car ss)) (cdr ss)) env st ctx k))
-      (t (gs1 (car ss) (cdr ss) env st ctx k))))
+      ((null ss) (wrap-code pieces (funcall k env st)))
+      ((and (pairp (car ss)) (ole-sym-is-p (car (car ss)) "progn"))
+       (gs (append (cdr (car ss)) (cdr ss)) env st ctx k pieces))
+      (t
+       (let* ((s (car ss))
+              (op (if (pairp s) (ole-nm (car s))
+                    (ole-fail (ctx-cfg ctx) (cat "unsupported statement " (format-sexp s)))))
+              (r (gs-line op s env st ctx)))
+         (if (null r)
+           (wrap-code pieces (gs1 op s (cdr ss) env st ctx k))
+           (gs (cdr ss) (at r 0) (at r 1) ctx k (cons (at r 2) pieces)))))))
 
-  ;; Compiles one statement followed by the rest of its block.
-  (def- gs1 (s rest env st ctx k)
+  ;; Wraps the code of the result `r` = (vec code st) in the reversed `pieces`.
+  (def- wrap-code (pieces r)
+    (if (null pieces) r (vec (wrap-lines pieces (at r 0)) (at r 1))))
+
+  ;; Byte width of the plain store `op`, negative for a volatile MMIO store, 0 for no store.
+  (def- store-width ((op str) (allow-mmio bool)) -> i64
+    (cond
+      ((equal op "put!") 1)
+      ((equal op "put-u16!") 2)
+      ((equal op "put-u32!") 4)
+      ((equal op "put-u64!") 8)
+      ((not allow-mmio) 0)
+      ((equal op "mmio-put-u8!") -1)
+      ((equal op "mmio-put-u16!") -2)
+      ((equal op "mmio-put-u32!") -4)
+      ((equal op "mmio-put-u64!") -8)
+      (t 0)))
+
+  ;; Compiles a statement that always falls through to (vec env st piece); nil for all others.
+  (def- gs-line ((op str) s env st ctx)
     (let* ((cfg (ctx-cfg ctx))
            (allow-mmio (at cfg 2))
-           (op (if (pairp s) (ole-nm (car s)) (ole-fail cfg (cat "unsupported statement " (format-sexp s)))))
-           (kr (lambda (env2 st2) (gs rest env2 st2 ctx k))))
+           (w (store-width op allow-mmio)))
+      (cond
+        ((not (fx= w 0))
+         (gs-store s (nth 1 s) (nth 2 s) (nth 3 s) 0 (if (fx< w 0) (fx- 0 w) w) 4 (fx< w 0)
+                   env st ctx))
+        ((equal op "set!") (gs-set s env st ctx))
+        ((equal op "field-put!")
+         (let ((fd (find-field cfg (ctx-structs ctx) (ole-nm (nth 1 s)) (ole-nm (nth 2 s)))))
+           (gs-store s (nth 3 s) (nth 4 s) (nth 5 s) (nth 0 fd) (nth 1 fd) 6 nil env st ctx)))
+        ((equal op "call-leaf")
+         (let ((r (gx s env st ctx)))
+           (vec (at r 3) (at r 4) (vec nil nil (at r 0)))))
+        ((and allow-mmio (not (null (member op (list "fence-acq" "fence-rel" "fence-seq")))))
+         (let ((ok (arity cfg s 1))) (vec env st (vec nil nil nil))))
+        (t nil))))
+
+  ;; Compiles one control statement followed by the `rest` of its block.
+  (def- gs1 ((op str) s rest env st ctx k)
+    (let* ((cfg (ctx-cfg ctx))
+           (kr (lambda (env2 st2) (gs rest env2 st2 ctx k nil))))
       (cond
         ((equal op "return")
          (let* ((ok (arity cfg s 2)) (r (need-ty cfg (gx (nth 1 s) env st ctx) "w" "return value")))
            (vec (wrap-binds (at r 0) (ret-code (at r 1) (at r 3) ctx)) (at r 4))))
         ((equal op "if") (gs-if s env st ctx kr))
         ((or (equal op "let") (equal op "let*")) (gs-let s (equal op "let*") env st ctx kr))
-        ((equal op "set!") (gs-set s env st ctx kr))
         ((equal op "while") (gs-while s env st ctx kr))
         ((equal op "break")
          (if (equal (ctx-mode ctx) "loop") (vec (exit-code env ctx) st) (ole-fail cfg "break outside while")))
-        ((and allow-mmio (or (equal op "fence-acq") (equal op "fence-rel") (equal op "fence-seq")))
-         (let ((ok (arity cfg s 1))) (funcall kr env st)))
-        ((equal op "put!") (gs-store s (nth 1 s) (nth 2 s) (nth 3 s) 0 1 4 nil env st ctx kr))
-        ((equal op "put-u16!") (gs-store s (nth 1 s) (nth 2 s) (nth 3 s) 0 2 4 nil env st ctx kr))
-        ((equal op "put-u32!") (gs-store s (nth 1 s) (nth 2 s) (nth 3 s) 0 4 4 nil env st ctx kr))
-        ((equal op "put-u64!") (gs-store s (nth 1 s) (nth 2 s) (nth 3 s) 0 8 4 nil env st ctx kr))
-        ((and allow-mmio (equal op "mmio-put-u8!")) (gs-store s (nth 1 s) (nth 2 s) (nth 3 s) 0 1 4 t env st ctx kr))
-        ((and allow-mmio (equal op "mmio-put-u16!")) (gs-store s (nth 1 s) (nth 2 s) (nth 3 s) 0 2 4 t env st ctx kr))
-        ((and allow-mmio (equal op "mmio-put-u32!")) (gs-store s (nth 1 s) (nth 2 s) (nth 3 s) 0 4 4 t env st ctx kr))
-        ((and allow-mmio (equal op "mmio-put-u64!")) (gs-store s (nth 1 s) (nth 2 s) (nth 3 s) 0 8 4 t env st ctx kr))
-        ((equal op "field-put!")
-         (let ((fd (find-field cfg (ctx-structs ctx) (ole-nm (nth 1 s)) (ole-nm (nth 2 s)))))
-           (gs-store s (nth 3 s) (nth 4 s) (nth 5 s) (nth 0 fd) (nth 1 fd) 6 nil env st ctx kr)))
-        ((equal op "call-leaf")
-         (let* ((r (gx s env st ctx))
-                (body (funcall kr (at r 3) (at r 4))))
-           (vec (wrap-binds (at r 0) (at body 0)) (at body 1))))
         (t (ole-fail cfg (cat "unsupported statement " op))))))
 
   ;; Compiles a statement `if` with optional else; the continuation is emitted into both arms.
@@ -708,54 +853,69 @@
            (ok (if (or (fx= n 3) (fx= n 4)) t (ole-fail cfg "statement if needs 2 or 3 operands")))
            (rc (need-ty cfg (gx (nth 1 s) env st ctx) "b" "if condition"))
            (env1 (at rc 3))
-           (th (gs (list (nth 2 s)) env1 (at rc 4) ctx k))
-           (el (if (fx= n 4) (gs (list (nth 3 s)) env1 (at th 1) ctx k) (funcall k env1 (at th 1)))))
-      (vec (wrap-binds (at rc 0) (cat "if " (at rc 1) " then\n  " (at th 0) "\n  else\n  " (at el 0))) (at el 1))))
+           (th (gs (list (nth 2 s)) env1 (at rc 4) ctx k nil))
+           (el (if (fx= n 4)
+                 (gs (list (nth 3 s)) env1 (at th 1) ctx k nil)
+                 (funcall k env1 (at th 1)))))
+      (vec (wrap-binds (at rc 0)
+             (list "if " (at rc 1) " then\n  " (at th 0) "\n  else\n  " (at el 0)))
+           (at el 1))))
 
-  ;; Alien names bound by a let binding list, rejecting duplicates.
-  (def- let-names ((cfg (vec any)) bs acc)
+  ;; Alien names bound by a let binding list, rejecting duplicates via the `seen` name set
+  ;; (O(1) per binding instead of a linear `member` scan of `acc`).
+  (def- let-names ((cfg (vec any)) bs acc seen)
     (cond
       ((null bs) (reverse acc))
       ((not (and (pairp (car bs)) (fx= (length (car bs)) 3) (symbolp (car (car bs)))
                  (ole-sym-is-p (nth 1 (car bs)) "i64")))
        (ole-fail cfg (cat "let binding must be (name i64 init): " (format-sexp (car bs)))))
-      ((not (null (member (ole-nm (car (car bs))) acc)))
+      ((has seen (ole-nm (car (car bs))))
        (ole-fail cfg (cat "duplicate let binding " (ole-nm (car (car bs))))))
-      (t (let-names cfg (cdr bs) (cons (ole-nm (car (car bs))) acc)))))
+      (t (let ((nm (ole-nm (car (car bs)))))
+           (let-names cfg (cdr bs) (cons nm acc) (put seen nm t))))))
 
-  ;; Copies current slice names of `src` into `dst`.
-  (def- merge-slices (dst src)
-    (cond
-      ((null src) dst)
-      ((equal (nth 2 (car src)) "w") (merge-slices dst (cdr src)))
-      (t (merge-slices (env-set dst (nth 0 (car src)) (nth 1 (car src)) (nth 2 (car src))) (cdr src)))))
+  ;; Copies the current entries of the slices among `names` from `src` into `dst`.
+  (def- sync-slices (names dst src)
+    (if (null names)
+      dst
+      (let ((e (get (at src 0) (car names))))
+        (sync-slices (cdr names)
+          (if (or (null e) (equal (at e 1) "w"))
+            dst
+            (env-set dst (car names) (at e 0) (at e 1)))
+          src))))
 
-  ;; Compiles let initializers; returns (vec env st pieces).
-  (def- let-binds (bs env scope st ctx (seq bool) pieces)
-    (let ((cfg (ctx-cfg ctx)))
-      (if (null bs)
-        (vec env st (reverse pieces))
-        (let* ((b (car bs))
-               (x (ole-nm (car b)))
-               (r (need-ty cfg (gx (nth 2 b) scope st ctx) "w" (cat "initializer of " x)))
-               (scope1 (if seq (at r 3) (merge-slices scope (at r 3))))
-               (env1 (merge-slices env (at r 3)))
-               (fr (fresh cfg x (at r 4)))
-               (line (list (at fr 0) (at r 1)))
-               (env2 (env-set env1 x (at fr 0) "w"))
-               (scope2 (if seq (env-set scope1 x (at fr 0) "w") scope1)))
-          (let-binds (cdr bs) env2 scope2 (at fr 1) ctx seq
-                     (cons (list "let" line) (cons (list "binds" (at r 0)) pieces)))))))
+  ;; Compiles let initializers; returns (vec env st pieces) with one #(lean term binds) piece
+  ;; per binding, last first. `let*` evaluates in the growing environment itself. `let`
+  ;; evaluates in `scope` and copies back into `env` the slices an initializer rebound, plus
+  ;; the previous name `prev` when it hides a slice of `scope`.
+  (def- let-binds (bs env scope st ctx (seq bool) prev pieces)
+    (if (null bs)
+      (vec env st pieces)
+      (let* ((cfg (ctx-cfg ctx))
+             (b (car bs))
+             (x (ole-nm (car b)))
+             (r (need-ty cfg (gx (nth 2 b) (env-mark scope) st ctx) "w"
+                  (cat "initializer of " x)))
+             (scope1 (at r 3))
+             (env1 (sync-slices (at scope1 3) (sync-slices prev env scope1) scope1))
+             (fr (fresh cfg x (at r 4)))
+             (env2 (env-set env1 x (at fr 0) "w")))
+        (let-binds (cdr bs) env2 (if seq env2 scope1) (at fr 1) ctx seq (list x)
+                   (cons (vec (at fr 0) (at r 1) (at r 0)) pieces)))))
 
-  ;; Emits let pieces (lifted binds and let lines) around `body`.
-  (def- wrap-lines (pieces (body str)) -> str
-    (cond
-      ((null pieces) body)
-      ((equal (nth 0 (car pieces)) "let")
-       (let ((inner (wrap-lines (cdr pieces) body))
-             (ln (nth 1 (car pieces))))
-         (cat "let " (car (blank-unused (list (nth 0 ln)) inner)) " : W := " (nth 1 ln) "\n  " inner)))
-      (t (wrap-binds (nth 1 (car pieces)) (wrap-lines (cdr pieces) body)))))
+  ;; `let <name> : W := <term>` line before `body`.
+  (def- let-line ((name str) term body)
+    (list "let " (vec name) " : W := " term "\n  " body))
+
+  ;; Emits the reversed `pieces` #(lean term binds) around `body`: lifted binds, then a let
+  ;; line unless `lean` is nil.
+  (def- wrap-lines (pieces body)
+    (if (null pieces)
+      body
+      (let ((p (car pieces)))
+        (wrap-lines (cdr pieces)
+          (wrap-binds (at p 2) (if (null (at p 0)) body (let-line (at p 0) (at p 1) body)))))))
 
   ;; Compiles `let` (parallel initializers) or `let*` (sequential) with scope restored on fall-through.
   (def- gs-let (s (seq bool) env st ctx k)
@@ -763,28 +923,25 @@
       (if (not (and (fx>= (length s) 3) (or (null (nth 1 s)) (pairp (nth 1 s)))))
         (ole-fail cfg "malformed let")
         (let* ((bs (nth 1 s))
-               (names (let-names cfg bs nil))
-               (r (let-binds bs env env st ctx seq nil))
+               (names (let-names cfg bs nil (map)))
+               (r (let-binds bs env env st ctx seq nil nil))
                (body (gs (cdr (cdr s)) (at r 0) (at r 1) ctx
-                       (lambda (env2 st2) (funcall k (env-restore env2 env names) st2)))))
+                       (lambda (env2 st2) (funcall k (env-restore env2 env names) st2)) nil)))
           (vec (wrap-lines (at r 2) (at body 0)) (at body 1))))))
 
   ;; Compiles `(set! x e)` as an SSA rebinding of `x`.
-  (def- gs-set (s env st ctx k)
+  (def- gs-set (s env st ctx)
     (let* ((cfg (ctx-cfg ctx))
            (ok (arity cfg s 3))
            (x (ole-nm (nth 1 s)))
            (v (env-get cfg env x))
-           (ok2 (if (equal (nth 2 v) "w") t (ole-fail cfg (cat "set! of a slice " x))))
+           (ok2 (if (equal (at v 1) "w") t (ole-fail cfg (cat "set! of a slice " x))))
            (r (need-ty cfg (gx (nth 2 s) env st ctx) "w" "set! value"))
-           (fr (fresh cfg x (at r 4)))
-           (body (funcall k (env-set (at r 3) x (at fr 0) "w") (at fr 1))))
-      (vec (wrap-binds (at r 0) (cat "let " (car (blank-unused (list (at fr 0)) (at body 0))) " : W := " (at r 1) "\n  "
-                                 (at body 0)))
-           (at body 1))))
+           (fr (fresh cfg x (at r 4))))
+      (vec (env-set (at r 3) x (at fr 0) "w") (at fr 1) (vec (at fr 0) (at r 1) (at r 0)))))
 
   ;; Compiles a checked slice or volatile MMIO store of `w` bytes at offset `off`.
-  (def- gs-store (s sl ie ve (off i64) (w i64) (n i64) (mmio bool) env st ctx k)
+  (def- gs-store (s sl ie ve (off i64) (w i64) (n i64) (mmio bool) env st ctx)
     (let* ((cfg (ctx-cfg ctx))
            (ok (arity cfg s n))
            (ri (need-ty cfg (gx ie env st ctx) "w" (if mmio "mmio store index" "store index")))
@@ -792,12 +949,12 @@
            (env1 (at rv 3))
            (sn (slice-name cfg env1 sl t))
            (fr (fresh cfg (ole-nm sl) (at rv 4)))
-           (body (funcall k (env-set env1 (ole-nm sl) (at fr 0) "mut") (at fr 1)))
            (call (if mmio
-                   (cat "(" sn ".mmioStore " (at ri 1) " " (str w) " " (at rv 1) ")")
-                   (cat "(" sn ".store " (at ri 1) " " (str off) " " (str w) " " (at rv 1) ")"))))
-      (vec (wrap-binds (append (append (at ri 0) (at rv 0)) (list (list "opt" (at fr 0) call))) (at body 0))
-           (at body 1))))
+                   (list "(" sn ".mmioStore " (at ri 1) " " (str w) " " (at rv 1) ")")
+                   (list "(" sn ".store " (at ri 1) " " (str off) " " (str w) " " (at rv 1)
+                         ")"))))
+      (vec (env-set env1 (ole-nm sl) (at fr 0) "mut") (at fr 1)
+           (vec nil nil (binds-cat (binds-cat (at ri 0) (at rv 0)) (vec (at fr 0) call))))))
 
   ;;; --- Loops ---
 
@@ -805,56 +962,43 @@
   (def- assigned-names-list (xs acc)
     (if (not (pairp xs)) acc (assigned-names-list (cdr xs) (assigned-names (car xs) acc))))
 
-  ;; Alien names assigned by `set!` anywhere inside statement tree `x`.
+  ;; Set (name -> t map) of Alien names assigned by `set!` anywhere inside statement tree `x`.
   (def- assigned-names (x acc)
     (cond
       ((not (pairp x)) acc)
-      ((and (ole-sym-is-p (car x) "set!") (pairp (cdr x)) (symbolp (nth 1 x))
-            (null (member (ole-nm (nth 1 x)) acc)))
-       (assigned-names-list (cdr (cdr x)) (cons (ole-nm (nth 1 x)) acc)))
+      ((and (ole-sym-is-p (car x) "set!") (pairp (cdr x)) (symbolp (nth 1 x)))
+       (assigned-names-list (cdr (cdr x)) (put acc (ole-nm (nth 1 x)) t)))
       (t (assigned-names-list x acc))))
 
-  ;; Loop exit names: every visible mutable slice plus every visible i64 local the body may assign.
-  (def- loop-exits (env assigned)
-    (cond
-      ((null env) nil)
-      ((or (equal (nth 2 (car env)) "mut")
-           (and (equal (nth 2 (car env)) "w") (not (null (member (nth 0 (car env)) assigned)))))
-       (cons (nth 0 (car env)) (loop-exits (cdr env) assigned)))
-      (t (loop-exits (cdr env) assigned))))
+  ;; Loop exit names among the visible `names`: every mutable slice plus every i64 local the
+  ;; body may assign (`assigned` is the `assigned-names` set).
+  (def- loop-exits ((cfg (vec any)) names env assigned acc)
+    (if (null names)
+      (reverse acc)
+      (let* ((x (car names))
+             (k (at (env-get cfg env x) 1)))
+        (loop-exits cfg (cdr names) env assigned
+          (if (or (equal k "mut") (and (equal k "w") (has assigned x))) (cons x acc) acc)))))
 
   ;; Lean type of one environment entry.
   (def- kind-type ((kind str)) -> str
     (if (equal kind "w") "W" "Slice"))
 
-  ;; Lean type of the exit tuple of `names`.
-  (def- exit-type ((cfg (vec any)) env names) -> str
-    (cond
-      ((null names) "Unit")
-      ((null (cdr names)) (kind-type (nth 2 (env-get cfg env (car names)))))
-      (t (cat "(Prod " (kind-type (nth 2 (env-get cfg env (car names)))) " " (exit-type cfg env (cdr names)) ")"))))
+  ;; Lean types of the entries `names`, in order.
+  (def- name-types ((cfg (vec any)) env names acc)
+    (if (null names)
+      (reverse acc)
+      (name-types cfg env (cdr names)
+        (cons (kind-type (at (env-get cfg env (car names)) 1)) acc))))
 
-  ;; Joins `n` copies of `_` for the fuel-exhausted equation.
-  (def- underscores ((n i64)) -> (list str)
-    (if (fx<= n 0) nil (cons "_" (underscores (fx- n 1)))))
-
-  ;; Lean types of the environment entries, in order.
-  (def- map-kinds (env)
-    (if (null env) nil (cons (kind-type (nth 2 (car env))) (map-kinds (cdr env)))))
-
-  ;; Alien names of the environment entries, in order.
-  (def- map-aliens (env)
-    (if (null env) nil (cons (nth 0 (car env)) (map-aliens (cdr env)))))
-
-  ;; Builds the full text of a fuel-indexed loop helper definition.
-  (def- loop-def-text ((cfg (vec any)) (lname str) env (rett str) (exitt str) (body str)) -> str
-    (let ((tys (string-join (map-kinds env) " -> "))
-          (n (length env)))
-      (cat "def " lname " : Nat -> " tys (if (null env) "" " -> ") "Option (Flow (" rett ") " exitt ")\n"
-           "  | 0" (if (null env) "" ", ") (string-join (underscores n) ", ") " => none\n"
-           "  | " (car (blank-unused (list "xfuel") body)) " + 1" (if (null env) "" ", ")
-           (string-join (blank-unused (map-names cfg env (map-aliens env)) body) ", ") " =>\n"
-           "  " body "\n")))
+  ;; Builds the full code of a fuel-indexed loop helper definition over the visible `names`.
+  (def- loop-def-code ((cfg (vec any)) (lname str) names env (rett str) (exitt str) body)
+    (let ((sep (if (null names) "" ", ")))
+      (list "def " lname " : Nat -> " (string-join (name-types cfg env names nil) " -> ")
+            (if (null names) "" " -> ") "Option (Flow (" rett ") " exitt ")\n"
+            "  | 0" sep (string-join (rep "_" (length names) nil) ", ") " => none\n"
+            "  | " (vec "xfuel") " + 1" sep (binders (map-names cfg env names nil) nil) " =>\n"
+            "  " body "\n")))
 
   ;; Gives every loop exit name a fresh Lean name; returns (vec env st new-names).
   (def- rebind-exits ((cfg (vec any)) names env st acc)
@@ -862,7 +1006,7 @@
       (vec env st (reverse acc))
       (let* ((x (car names))
              (fr (fresh cfg x st)))
-        (rebind-exits cfg (cdr names) (env-set env x (at fr 0) (nth 2 (env-get cfg env x)))
+        (rebind-exits cfg (cdr names) (env-set env x (at fr 0) (at (env-get cfg env x) 1))
                       (at fr 1) (cons (at fr 0) acc)))))
 
   ;; Compiles `(while c body...)`: emits a loop helper and continues after it with the exit state.
@@ -871,60 +1015,78 @@
            (ok (if (fx>= (length s) 2) t (ole-fail cfg "malformed while")))
            (fl (fresh cfg "loop" st))
            (lname (cat (ctx-fn ctx) "." (at fl 0)))
-           (exits (loop-exits env (assigned-names-list (cdr s) nil)))
+           (params (env-names env (at env 2) nil))
+           (exits (loop-exits cfg params env (assigned-names-list (cdr s) (map)) nil))
            (lctx (ctx-loop ctx exits))
-           (params (map-aliens env))
            (rc (need-ty cfg (gx (nth 1 s) env (at fl 1) lctx) "b" "while condition"))
            (bodyr (gs (cdr (cdr s)) (at rc 3) (at rc 4) lctx
-                    (lambda (env2 st2) (vec (cat lname " xfuel " (string-join (map-names cfg env2 params) " ")) st2))))
-           (lbody (wrap-binds (at rc 0) (cat "if " (at rc 1) " then\n  " (at bodyr 0) "\n  else\n  "
-                                            (exit-code (at rc 3) lctx))))
+                    (lambda (env2 st2)
+                      (vec (cat lname " xfuel "
+                                (string-join (map-names cfg env2 params nil) " "))
+                           st2))
+                    nil))
+           (lbody (wrap-binds (at rc 0)
+                    (list "if " (at rc 1) " then\n  " (at bodyr 0) "\n  else\n  "
+                          (exit-code (at rc 3) lctx))))
            (rett (ret-type (ctx-muts ctx)))
-           (text (loop-def-text cfg lname env rett (exit-type cfg env exits) lbody))
-           (st1 (st-add-aux (at bodyr 1) text))
+           (exitt (prod-type (name-types cfg env exits nil) 0 nil))
+           (text (loop-def-code cfg lname params env rett exitt lbody))
+           (st1 (st-add-aux (at bodyr 1) (render-rope text)))
            (rb (rebind-exits cfg exits env st1 nil))
            (after (funcall k (at rb 0) (at rb 1)))
-           (pnames (blank-unused (at rb 2) (at after 0)))
-           (pat (cond ((null exits) "_") ((null (cdr exits)) (car pnames)) (t (cat "(" (string-join pnames ", ") ")"))))
-           (call (cat "(" lname " loopFuel " (string-join (map-names cfg env params) " ") ")")))
-      (vec (cat (if (equal (ctx-mode ctx) "fn") "Flow.done " "Flow.nest ") call " (fun " pat " =>\n  " (at after 0) ")")
+           (pat (cond
+                  ((null exits) "_")
+                  ((null (cdr exits)) (vec (car (at rb 2))))
+                  (t (list "(" (binders (at rb 2) nil) ")"))))
+           (call (cat "(" lname " loopFuel "
+                      (string-join (map-names cfg env params nil) " ") ")")))
+      (vec (list (if (equal (ctx-mode ctx) "fn") "Flow.done " "Flow.nest ") call " (fun " pat
+                 " =>\n  " (at after 0) ")")
            (at after 1))))
 
   ;;; --- Leaves and module ---
 
   ;; Lean binder list of a leaf's parameters.
-  (def- param-binders (params) -> str
+  (def- param-binders (params acc) -> str
     (if (null params)
-      ""
-      (cat " (" (nth 1 (car params)) " : " (kind-type (nth 2 (car params))) ")" (param-binders (cdr params)))))
+      (bytes-concat (reverse acc))
+      (param-binders (cdr params)
+        (cons (cat " (" (nth 1 (car params)) " : " (kind-type (nth 2 (car params))) ")")
+              acc))))
 
   ;; Initial environment of a leaf: its parameters under their sanitized names.
-  (def- map-params (params)
+  (def- map-params (params env)
     (if (null params)
-      nil
-      (cons (list (nth 0 (car params)) (nth 1 (car params)) (nth 2 (car params))) (map-params (cdr params)))))
+      env
+      (map-params (cdr params)
+        (env-set env (nth 0 (car params)) (nth 1 (car params)) (nth 2 (car params))))))
 
   ;; Extracts one leaf into Lean text (auxiliary loop helpers first), given previously extracted `leaves`.
   (def- emit-leaf ((cfg (vec any)) leaf leaves structs) -> str
     (let* ((fname (lean-ident cfg (nth 0 leaf)))
            (params (nth 1 leaf))
-           (muts (mut-params params))
+           (muts (mut-params params nil))
            (ctx (vec leaves structs fname muts "fn" nil cfg))
-           (env (map-params params))
+           (env (map-params params (env-new)))
            (r (gs (nth 2 leaf) env (vec 1 nil) ctx
-                (lambda (env2 st2) (ole-fail cfg (cat "leaf " fname " can fall off its end without return")))))
+                (lambda (env2 st2)
+                  (ole-fail cfg (cat "leaf " fname " can fall off its end without return")))
+                nil))
            (aux (reverse (at (at r 1) 1))))
       (cat (string-join aux "\n")
            (if (null aux) "" "\n")
            "/-- Extracted from Typed Alien-S `(def " (nth 0 leaf) " ...)`. -/\n"
-           "def " fname (param-binders params) " : Option (" (ret-type muts) ") :=\n  " (at r 0) "\n")))
+           "def " fname (param-binders params nil) " : Option (" (ret-type muts) ") :=\n  "
+           (render-rope (at r 0)) "\n")))
 
   ;; Lean list entries of a field table.
-  (def- field-entries (fs)
+  (def- field-entries (fs acc)
     (if (null fs)
-      nil
-      (cons (cat "(\"" (nth 0 (car fs)) "\", " (str (nth 1 (car fs))) ", " (str (nth 2 (car fs))) ")")
-            (field-entries (cdr fs)))))
+      (reverse acc)
+      (field-entries (cdr fs)
+        (cons (cat "(\"" (nth 0 (car fs)) "\", " (str (nth 1 (car fs))) ", "
+                   (str (nth 2 (car fs))) ")")
+              acc))))
 
   ;; Lean text documenting and exposing one struct layout (size and field table).
   (def- emit-struct ((cfg (vec any)) sd) -> str
@@ -933,7 +1095,7 @@
            "def sizeof_" n " : Nat := " (str (nth 2 sd)) "\n\n"
            "/-- Field table of `" (nth 0 sd) "` as (name, offset, width). -/\n"
            "def layout_" n " : List (Prod String (Prod Nat Nat)) :=\n  ["
-           (string-join (field-entries (nth 3 sd)) ", ") "]\n")))
+           (string-join (field-entries (nth 3 sd) nil) ", ") "]\n")))
 
   ;; Walks module forms, extracting structs and leaves in source order; returns (vec structs leaves texts leaf-map).
   (def ole-walk-module ((cfg (vec any)) forms struct-map structs-rev leaf-map leaves-rev texts-rev)
