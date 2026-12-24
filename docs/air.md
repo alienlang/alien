@@ -1789,7 +1789,7 @@ The runtime uses the asm-generic syscall set, which exists on both targets:
   predecessor are barriers, and a site is rewritten only when its skipped guard blocks hold nothing but
   guard computations used inside them.
 - **Short-circuit BCE conjunction guard splitting**
-  ([`xa-air-opt-split-and-guards-fn`](../src/comp/xa_comp_cnt_bce.aln#L937), pre-RA `-O2` non-`-Os` on
+  ([`xa-air-opt-split-and-guards-fn`](../src/comp/xa_comp_cnt_bce.aln#L940), pre-RA `-O2` non-`-Os` on
   x86-64 and AArch64): splits single-use multi-predicate `(br (l.ne/l.eq (l.and (l.zext b1) ...) 0) T F)`
   and `(br (l.and b1 b1) T F)` dispatch guards (up to 32 conjuncts, including single-use `sat_sub`
   `(l.ult x (l.select (l.uge len K) (l.sub len K) 0))` expansion) into short-circuit `br` chains so x86-64

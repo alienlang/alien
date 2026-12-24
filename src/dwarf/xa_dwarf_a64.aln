@@ -484,13 +484,14 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Final link of every AArch64 static ELF: an ordinary build gets `xa-be-a64-link-runtime-packed` unchanged; a module
-;; flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes dbg-ctx)` instead, matching the x86-64 finisher's shape.
+;; flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes dbg-ctx lam-owners)` instead, matching the x86-64
+;; finisher's shape including the pre-shake `xcmdata` lambda-owner map.
 (def xa-dwarf-a64-link (cmod code-chunks rt-data udata jit-note-p)
   (let ((out (if (null (xa-cmod-xcmdbg cmod))
                (xa-be-a64-link-runtime-packed code-chunks rt-data udata jit-note-p)
                (vec 'xa-dwarf-capture (xa-be-a64-link-runtime-parts code-chunks rt-data udata jit-note-p) (xa-cmod-xcmfuns cmod)
                     (let ((tt (xa-cmod-typtbl cmod))) (if (pairp tt) (car tt) nil))
-                    (xa-cmod-xcmdbg cmod)))))
+                    (xa-cmod-xcmdbg cmod) (xa-dw-xcmdata-lam-owners (xa-cmod-xcmdata cmod) (map))))))
     (if (xa-on-cmod-on-p cmod)
       (vec 'xa-on-elf out (xa-on-cmod-get-fns cmod) (xa-on-cmod-get-ev cmod))
       out)))

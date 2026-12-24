@@ -1420,12 +1420,47 @@
   (let* ((fwd (reverse xs)) (r (xa-air-pool-raw-data-loop fwd (map) (map) nil)) (aliases (car r)))
     (if (fx= (map-len aliases) 0) fwd (xa-air-pool-raw-data-aliases (cdr r) aliases nil))))
 
-;; Emit immutable constant pools (`symstrs`, `bigstrs`, `strs`, `xcmdata`) for `mod` ahead of mutable user globals.
-(def- xa-emit-user-data-prefix (mod pool-p)
-  (let* ((rbigs (reverse (xa-cmod-xcmbigord mod))) (rsyms (reverse (xa-cmod-xcmsymord mod))))
+;; True when `lbl` is a lifted-lambda or internal-twin closure label (`<objpfx>[_c<k>_]xclo_lam_*`).
+(def- xa-lam-clo-lbl-p (lbl objpfx) -> bool
+  (let ((pl (len objpfx)) (n (len lbl)))
+    (and (fx>= n (fx+ pl 9)) (or (fx= pl 0) (string-eq-at lbl 0 objpfx))
+         (let ((p (xa-skip-chunk-pfx lbl pl n)))
+           (and (fx>= (fx- n p) 9) (string-eq-at lbl p "xclo_lam_"))))))
+
+;; Drop unreferenced 7-item `xa-rt-data-bclo` records (`align8, label clbl, qdata 10272, ...`) for lifted-lambda
+;; or internal-twin closures (`xclo_lam_*`) whose `clbl` is absent from `live-m`.
+(def- xa-filter-xcmdata-unref-lam-fwd (xs objpfx live-m acc)
+  (if (null xs)
+    acc
+    (let* ((e0 (car xs)) (r1 (cdr xs))
+           (r2 (if (pairp r1) (cdr r1) nil)) (r3 (if (pairp r2) (cdr r2) nil))
+           (r4 (if (pairp r3) (cdr r3) nil)) (r5 (if (pairp r4) (cdr r4) nil))
+           (r6 (if (pairp r5) (cdr r5) nil))
+           (drop-p (and (pairp r6)
+                        (pairp e0) (equal (car e0) 50)
+                        (pairp (car r1)) (equal (car (car r1)) 0) (pairp (cdr (car r1))) (stringp (nth 1 (car r1)))
+                        (pairp (car r2)) (equal (car (car r2)) 46) (pairp (cdr (car r2))) (equal (nth 1 (car r2)) 10272)
+                        (pairp (car r3)) (equal (car (car r3)) 47) (pairp (cdr (car r3))) (stringp (nth 1 (car r3)))
+                        (pairp (car r4)) (equal (car (car r4)) 46) (pairp (cdr (car r4))) (numberp (nth 1 (car r4)))
+                        (pairp (car r5)) (equal (car (car r5)) 46) (pairp (cdr (car r5))) (equal (nth 1 (car r5)) 0)
+                        (pairp (car r6)) (equal (car (car r6)) 46) (pairp (cdr (car r6))) (equal (nth 1 (car r6)) 7)
+                        (xa-lam-clo-lbl-p (nth 1 (car r1)) objpfx)
+                        (not (xa-sb-has-p (nth 1 (car r1)) live-m)))))
+      (if drop-p
+        (xa-filter-xcmdata-unref-lam-fwd (cdr r6) objpfx live-m acc)
+        (xa-filter-xcmdata-unref-lam-fwd r1 objpfx live-m (cons e0 acc))))))
+
+;; Emit immutable constant pools (`symstrs`, `bigstrs`, `strs`, `xcmdata`) for `mod`, shaking unreferenced
+;; `xclo_lam_*` static closure records when `live-m` is active (keeping plain and `-g` `.data` byte-identical).
+(def- xa-emit-user-data-prefix-live (mod pool-p live-m)
+  (let* ((rbigs (reverse (xa-cmod-xcmbigord mod))) (rsyms (reverse (xa-cmod-xcmsymord mod)))
+         (xd0 (xa-cmod-xcmdata mod))
+         (xd (if (not (null live-m))
+               (xa-filter-xcmdata-unref-lam-fwd (reverse xd0) (xa-cmod-xcmobjpfx mod) live-m nil)
+               xd0)))
     (->> nil (xa-emit-data-symstrs rsyms mod) (xa-emit-data-bigstrs rbigs mod)
       (xa-emit-data-strs (reverse (xa-cmod-xcmstrord mod)) mod)
-      (xa-rev-prepend (if pool-p (xa-air-pool-raw-data (xa-cmod-xcmdata mod)) (reverse (xa-cmod-xcmdata mod)))))))
+      (xa-rev-prepend (if pool-p (xa-air-pool-raw-data xd) (reverse xd))))))
 
 ;; Append mutable user global slots (`xa_user_globals_start..end`) after closures/tables so end markers never alias RO pools.
 (def- xa-emit-user-data-globals (mod acc)
@@ -1539,7 +1574,7 @@
 (def xa-build-user-data-opts-live (mod pool-p btbl-p live-m)
   (let* ((exps (xa-host-export-names-for mod))
          (exp-m (if (null live-m) nil (xa-str-list-to-sb exps (map))))
-         (d8b (xa-emit-user-data-prefix mod pool-p))
+         (d8b (xa-emit-user-data-prefix-live mod pool-p live-m))
          (d9a (xa-emit-data-fnclos-sel (xa-cmod-xcmfunord mod) mod exp-m live-m d8b))
          (d9 (xa-emit-data-lam-owner-xens (xa-cmod-xcmfunord mod) mod nil d9a))
          (d11 (xa-emit-exports-table-for exps mod d9))
@@ -1657,7 +1692,7 @@
          (mod2 (if (null kept-flbls) mod (xa-cmod-upd mod :data xdat))))
     (cond
       ((or (null live-m) (not (xa-sb-has-p "xa_exports_table" live-m))) (xa-build-user-data-shaken mod2 live-m))
-      ((null kept-fns) (xa-build-user-data-opts mod2 t t))
+      ((null kept-fns) (xa-build-user-data-opts-live mod2 t t live-m))
       (t
        (let* ((kept-ord (xa-filter-kept-fnames (xa-cmod-xcmfunord mod2) kept-fns nil))
               (find-p (xa-sb-has-p "rt_find_export" live-m)) (keep-bt (or find-p btbl-p))
@@ -1670,7 +1705,7 @@
                                 (ff (xa-emit-fids-set (if (null funs) nil (map-keys funs)) funs (map))))
                            (xa-build-xen-set-lam-owners xdat mod2 (xa-cmod-xcmobjpfx mod2) ord-fids ff xen-set0))
                          xen-set0))
-              (d8b (xa-emit-user-data-prefix mod2 t))
+              (d8b (xa-emit-user-data-prefix-live mod2 t live-m))
               (d9a (if keep-bt
                      (xa-emit-data-fnclos-sel kept-ord mod2 (xa-str-list-to-sb kept-exps (map)) live-m d8b)
                      (xa-emit-data-fnclos-live kept-ord mod2 live-m d8b)))
@@ -1685,8 +1720,8 @@
 ;; Pooled user data shaking dead `xa_exports_table`, `btbl`, `xen_*`, `xclo_*`, and `xa_prof_table` when unreferenced.
 (def xa-build-user-data-shaken (mod live-m)
   (if (or (null live-m) (xa-sb-has-p "xa_exports_table" live-m))
-    (xa-build-user-data-opts mod t t)
-    (let* ((d8b (xa-emit-user-data-prefix mod t))
+    (xa-build-user-data-opts-live mod t t live-m)
+    (let* ((d8b (xa-emit-user-data-prefix-live mod t live-m))
            (d9 (xa-emit-data-lam-owner-xens (xa-cmod-xcmfunord mod) mod live-m
                  (xa-emit-data-fnclos-live (xa-cmod-xcmfunord mod) mod live-m d8b)))
            (d10 (if (xa-sb-has-p "xa_prof_table" live-m) (xa-emit-data-prof-table mod d9) d9)))
