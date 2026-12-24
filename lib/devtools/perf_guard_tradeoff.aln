@@ -1057,10 +1057,11 @@
   ;; True when metric `k` is a Rule 2b whole-binary `.bytes` metric eligible for format-verified `section-transfer` alignment padding.
   (def whole-binary-size-metric-p ((pol any) (k str)) -> bool (and (equal (metric-rule pol k) "rule2b") (s/ends-with k ".bytes")))
   ;; True when metric `k` is eligible for standalone compiler self-size re-baselining under the Maintainer Policy Amendment (`compiler-size-policy:` marker required).
-  ;; Covers compiler self-size (`size.src.loc`, `size.compiler.{text,bytes,data}`) and pure-.aln `size.tools.loc` (with `size.tools_non_aln.loc` strictly excluded as Rule 2a downward-only).
+  ;; Covers compiler self-size (`size.src.loc`, `size.compiler.{text,bytes,rodata,data,bss,dirty_pages}`) and pure-.aln `size.tools.loc` (with `size.tools_non_aln.loc` and all emitted user-program sizes/dirty_pages strictly excluded).
   (def compiler-self-size-metric-p ((k str)) -> bool
     (or (equal k "size.src.loc") (equal k "size.compiler.text") (equal k "size.compiler.bytes")
-        (equal k "size.compiler.data") (equal k "size.tools.loc")))
+        (equal k "size.compiler.rodata") (equal k "size.compiler.data") (equal k "size.compiler.bss")
+        (equal k "size.compiler.dirty_pages") (equal k "size.tools.loc")))
   ;; True when f64 `x` is an exact non-negative integer `<= 2^53 - 1`, the range where every integer is exactly representable.
   (def- exact-count-f64-p ((x f64)) -> bool (and (f64-ok-p x) (f64-ge x 0.0) (f64-le x 9007199254740991.0) (f64= (f64-floor x) x)))
   ;; Exact inclusive `av <= bv x (1 + eps-bp / 10000)` on non-negative integer counts, evaluated as `(av - bv) x 10000 <= bv x eps-bp`.

@@ -29,9 +29,10 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
      `size.rt_templates.bytes`, and `-O2` compile/runtime rows ineligible for compiler-size re-baselining
      and strictly zero-budget-raise outside a reviewed Layer 3 Tradeoff gate).
    - Allow compiler code-size re-baselining ONLY in a **standalone re-baselining commit** raising only the
-     five compiler self-size / pure-`.aln` tools metrics (`size.src.loc`, `size.compiler.text`,
-     `size.compiler.bytes`, `size.compiler.data`, and pure-`.aln` `size.tools.loc`, with
-     `size.tools_non_aln.loc` strictly excluded and frozen at `abs_limit_bytes = 0`; live policy for
+     eight compiler self-size / pure-`.aln` tools metrics (`size.src.loc`,
+     `size.compiler.{text,bytes,rodata,data,bss,dirty_pages}`, and pure-`.aln` `size.tools.loc`, with
+     `size.tools_non_aln.loc` and all emitted user-program sizes and `dirty_pages` strictly excluded, and
+     `size.tools_non_aln.loc` frozen at `abs_limit_bytes = 0`; live policy for
      `budgets.json`) via a 3-LLM-reviewed `Perf-Budget-Raise: <m> <old>-><new> compiler-size-policy:`
      trailer (enforced by both `--score-tradeoff` and `check_pre_push.aln`, with
      `abs_limit_bytes.size.tools.loc` locked) when measured against each metric's pre-growth baseline (last

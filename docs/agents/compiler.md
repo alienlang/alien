@@ -75,10 +75,11 @@ Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this p
     `symbolic_lisp_*`, `app_*_x64` excluding `-Os` `app_media_full_x64`), and `size.rt_templates.bytes`
     allow zero budget raises outside an explicitly reviewed Layer 3 Tradeoff gate (always contrast `-O2`
     speed-vs-size Pareto ROI against `-Os`).
-  - **Compiler code size (ONLY `size.src.loc`, `size.compiler.text`, `size.compiler.bytes`,
-    `size.compiler.data`, and pure-`.aln` `size.tools.loc`, with `size.tools_non_aln.loc` strictly excluded
-    and frozen at `abs_limit_bytes = 0`; live now for `budgets.json`, to be mirrored in `tradeoff.json`):**
-    May grow and be re-baselined in a **standalone re-baselining commit** (raising only those five metrics
+  - **Compiler code size (ONLY `size.src.loc`, `size.compiler.{text,bytes,rodata,data,bss,dirty_pages}`,
+    and pure-`.aln` `size.tools.loc`, with `size.tools_non_aln.loc` and all emitted user-program sizes and
+    `dirty_pages` strictly excluded, and `size.tools_non_aln.loc` frozen at `abs_limit_bytes = 0`; live now
+    for `budgets.json`, to be mirrored in `tradeoff.json`):**
+    May grow and be re-baselined in a **standalone re-baselining commit** (raising only those eight metrics
     in `bench/perf_guard/budgets.json`, keeping `abs_limit_bytes.size.tools.loc` locked) via a
     3-LLM-reviewed `Perf-Budget-Raise: <m> <old>-><new> compiler-size-policy:` trailer (enforced by both
     `--score-tradeoff` and `check_pre_push.aln`) when measured against each metric's pre-growth baseline
