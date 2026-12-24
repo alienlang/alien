@@ -708,8 +708,8 @@
                 (xa-lvf-par-apply-caller-on afn3a kd-ctx loop-p on-p ev0)))
          (out0 (xa-on-v res on-p))
          (out1 (if loop-p (xa-air-opt-outer-avx2-hoist-fn out0) out0))
-         (out (if loop-p (xa-air-opt-narrow-local-f32 (xa-air-opt-l-fold-sib-add-fn out1)
-                          (and kd-ctx (get (car kd-ctx) '__nf32_closed__))) out1)))
+         (closed (and kd-ctx loop-p (get (car kd-ctx) '__nf32_closed__)))
+         (out (if loop-p (xa-air-opt-l-f32k-fn (xa-air-opt-narrow-local-f32 (xa-air-opt-l-fold-sib-add-fn out1) closed) closed) out1)))
     (xa-on-ret out (xa-on-e res on-p) on-p)))
 
 ;; Prescanned M4b fused AIR-L pipeline (wrapper over `xa-air-m4b-opt-l-fn-fused-on`).

@@ -2686,7 +2686,7 @@
       (xa-air-f32c-drop-iv iv (fx+ i 1) n drop-m (if drop acc (cons ins acc)) (or chg drop)))))
 
 ;; Delete folded `l.cvt.f32.f64` instructions across `blks[b..nb)` using `drop-m`.
-(def- xa-air-f32c-drop-blks ((blks vec) (b i64) (nb i64) drop-m acc)
+(def xa-air-f32c-drop-blks ((blks vec) (b i64) (nb i64) drop-m acc)
   (if (fx>= b nb)
     (xa-air-list-to-vec (reverse acc))
     (let* ((blk (vec-ref blks b))
