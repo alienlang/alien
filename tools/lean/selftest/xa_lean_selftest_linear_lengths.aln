@@ -1,4 +1,4 @@
-;;; xa_lean_selftest_t21c.aln -- Focused positive and negative self-tests for Wave-T21 Pillar C in alien-lean.
+;;; xa_lean_selftest_linear_lengths.aln -- Focused positive and negative self-tests for Wave-T21 Pillar C in alien-lean.
 ;;; Verifies linear length extraction, 0-sorry prelude lemmas, proof-carrying checked builtin calls,
 ;;; C1/C2/C7/C8/C10 fail-closed extraction rejections, and live Lean 4.36.0 kernel refutations when lean is present.
 

@@ -1,4 +1,4 @@
-;;; xa_lean_selftest_t18b.aln -- Wave-T18 Pillar B self-test suite for alien-lean: pure monomorphization of
+;;; xa_lean_selftest_effect_traits.aln -- Wave-T18 Pillar B self-test suite for alien-lean: pure monomorphization of
 ;;; effect-parameterized traits, parameterized impls with :where effects, reachability-based (--roots aware)
 ;;; fail-closed extraction checks on impure instances and dyn/pack-dyn, forged pure instance rejection, and
 ;;; live Lean 4 kernel verification (0 sorry, 0 sorryAx, 0 warnings) plus kernel-refuted non-vacuity checks.

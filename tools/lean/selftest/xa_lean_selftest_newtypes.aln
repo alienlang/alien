@@ -1,4 +1,4 @@
-;;; xa_lean_selftest_t21a.aln -- Wave-T21 Pillar A self-test suite for alien-lean:
+;;; xa_lean_selftest_newtypes.aln -- Wave-T21 Pillar A self-test suite for alien-lean:
 ;;; - Typed Lean path emits `structure Userid where val : Int` WITHOUT any proof field, carrying
 ;;;   refinements as implicit obligations on parameters, returns, constructors, updaters, and nested struct fields.
 ;;; - Untyped `AVal` path is erased to the base value (zero `AVal.rawStruct` / `__struct_userid` tags).

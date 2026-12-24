@@ -4,7 +4,7 @@
 ;;; ============================================================================
 ;;; All three features are modelled as a FRONTEND DESUGARING into the existing,
 ;;; already-verified `requires` / `ensures` contract pipeline (see
-;;; `xa_lean_t12_pass.aln`).  This shard holds only the pure grammar recognizers,
+;;; `xa_lean_refine_desugar.aln`).  This shard holds only the pure grammar recognizers,
 ;;; the `(symset ...)` internal kind and the small substitution helpers they need,
 ;;; so the pass and the kind resolver in `xa_lean_values.aln` share one reading of
 ;;; the surface syntax.  Every recognizer returns nil for anything it does not

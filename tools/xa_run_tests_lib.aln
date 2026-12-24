@@ -2,11 +2,47 @@
 ;;; Keep entries in submission order. The driver supplies the environment and executes the jobs.
 
 (module xa_run_tests_lib
-  (export XrtLibJobSpec xrt-fmt-check-bench-files xrt-fmt-check-test-files
+  (import sh :as sh)
+  (import str :as s)
+  (export XrtLibJobSpec xrt-entry-kind xrt-fmt-check-tool-files xrt-fmt-check-bench-files xrt-fmt-check-test-files
           xrt-wave1-lib-jobs xrt-compression-manifest)
 
   ;; A command label, repository-relative script path, and ordered script arguments.
   (type XrtLibJobSpec (tuple str str (list str)))
+
+  ;; Report the path for both a vanished entry and a failed lookup (e.g. a readable but unsearchable directory).
+  (def xrt-entry-kind (path) (!fs-ro !try)
+    (let ((r (xa-try (lambda () (sys-lstat path)))))
+      (if (and (eq (at r 0) 'ok) (pairp (at r 1))) (fxand (nth 2 (at r 1)) 61440)
+        (error (cat "cannot lstat entry: " path)))))
+
+  ;; Classify each entry once without following links. Only standalone trees directly under tools/ are excluded.
+  (def- xrt-tool-shard-files-loop (repo dir entries dirs work acc) (!fs-ro !try)
+    (if (null entries)
+      (xrt-tool-dirs repo (append (reverse dirs) work) acc)
+      (let ((name (car entries)) (rest (cdr entries)))
+        (if (or (s/starts-with name ".")
+                (and (equal dir "tools") (or (equal name "cli") (equal name "scripts") (equal name "bootstrap") (equal name "ci"))))
+          (xrt-tool-shard-files-loop repo dir rest dirs work acc)
+          (let* ((rel (sh/path-join dir name)) (kind (xrt-entry-kind (sh/path-join repo rel))))
+            (cond
+              ((fx= kind 16384) (xrt-tool-shard-files-loop repo dir rest (cons rel dirs) work acc))
+              ((and (fx= kind 32768) (s/starts-with name "xa_") (s/ends-with name ".aln"))
+               (xrt-tool-shard-files-loop repo dir rest dirs work (cons rel acc)))
+              (t (xrt-tool-shard-files-loop repo dir rest dirs work acc))))))))
+
+  ;; Visit sorted files before sorted subdirectories, distinguishing empty directories from failed reads.
+  (def- xrt-tool-dirs (repo work acc) (!fs-ro !try)
+    (if (null work) (reverse acc)
+      (let* ((dir (car work)) (entries (sys-readdir-result (sh/path-join repo dir))))
+        (if (numberp entries) (error (cat "cannot read " dir " (errno " (str entries) ")"))
+          (xrt-tool-shard-files-loop repo dir (s/sort-strings entries) nil (cdr work) acc)))))
+
+  ;; Include top-level xa_*.aln files and nested shards through the same checked traversal.
+  (def xrt-fmt-check-tool-files (repo) (!fs-ro !try)
+    (if (fx= (xrt-entry-kind (sh/path-join repo "tools")) 16384)
+      (xrt-tool-dirs repo (list "tools") nil)
+      (error "symlink or non-directory tools root")))
 
   ;; Formatter manifest for benchmark sources, in the runner's original order.
   (def xrt-fmt-check-bench-files () -> (list str)

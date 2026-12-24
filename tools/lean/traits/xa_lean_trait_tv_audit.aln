@@ -1,4 +1,4 @@
-;;; tools/lean/xa_lean_t9c_ext.aln -- Wave-T9C soundness checks and caller-TV flow audit for alien-lean
+;;; tools/lean/traits/xa_lean_trait_tv_audit.aln -- Wave-T9C soundness checks and caller-TV flow audit for alien-lean
 ;;; Concatenated into build/xa_lean_all.aln (Makefile LEAN_MODULES).
 
 ;; True when any element of `xs` satisfies `xal-t9c-dynamic-ann-p`.

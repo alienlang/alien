@@ -1,4 +1,4 @@
-;;; xa_lean_t21a.aln -- Wave-T21 Pillar A (zero-cost nominal newtypes) support for alien-lean.
+;;; xa_lean_newtypes.aln -- Wave-T21 Pillar A (zero-cost nominal newtypes) support for alien-lean.
 ;;; Accepts both raw `(newtype ...)` source forms and the compiler `--macroexpand` carrier
 ;;; `(struct Name (field (__xa_ntbase Base)))` at top level and inside `(module ...)` bodies.
 ;;; - Typed Lean path: emits `structure <Name> where <field> : <Base>` WITHOUT any proof field;
