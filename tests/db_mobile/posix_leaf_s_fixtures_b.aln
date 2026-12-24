@@ -4,11 +4,11 @@
 ;;; man_plan / log_step / row_push tables (Alien models, also checked against the retired adm_s_ed_fast_slot_plan,
 ;;; adm_s_store_policy, and adm_s_store_log_update vectors), their bridges and guard pages, the adm_store_posix.c
 ;;; whitebox for the reworked adapter paths (each against a verbatim copy of the retired C where one exists), and the
-;;; W13H/W13S leaf and C adapter mutant lists.
+;;; W13H/W13S leaf and C adapter mutant lists. W14F adds ordered retirement, marker and bounded read coverage.
 (module posix_leaf_s_fixtures_b
   (import posix_leaf_s_fixtures :as pf)
   (export h-tables h-bridge h-guard h-wb h-leaf-mutants h-c-mutants n-tables n-bridge n-guard n-wb n-leaf-mutants
-          n-c-mutants)
+          n-c-mutants f-leaf-mutants f-c-mutants)
 
   ;; ---------------------------------------------------------------------------
   ;; Wave 13H: the edition evidence + verdict table (each expectation from an Alien model of the retired
@@ -689,8 +689,7 @@
           (vec "lk 4 accepted" "(> lk 3)) (return 2))" "(> lk 4)) (return 2))"
                "w13h ed_verdict case 478 got 6 want 2")))
 
-  ;; Wave 13H C adapter mutants of adm_store_posix.c (label, fragment occurring exactly once, replacement, and the
-  ;; exact first "[FAIL] posix_leaf_s w12z+w13c+w13h+w13s check <n>" code the slim whitebox driver must print for it).
+  ;; Wave 13H adapter mutants: label, unique fragment, replacement and exact first whitebox failure code.
   (def h-c-mutants () -> (list (vec any))
     (list (vec "open drops the different-boot .write-failed flag" "&out->had_diff_boot_wf" "&(bool){false}" "593")
           (vec "a non-regular log-1.adml reads readable" "(S_ISREG(lst.st_mode) ? 2 : 1)"
@@ -717,17 +716,16 @@
                "AT_SYMLINK_NOFOLLOW) < 0) return false;\n    if (S_ISREG" "586")
           (vec "a non-regular .write-failed reads stale" "if (S_ISREG(st.st_mode) && read_disk_wf_boot_cmp"
                "if (!S_ISREG(st.st_mode) || read_disk_wf_boot_cmp" "585")
-          (vec "fresh intents run before the intent checks" "for (size_t pass = 0; pass < 3u; pass++) {"
-               "for (size_t q = 0, pass = 1u; q < 3u; pass = (++q == 1u) ? 0u : 2u) {" "523")
-          (vec "the inherited intent check never runs"
-               "check_active_intent_quarantine(store, ed_fd, enc_name, classes[i].ed_id)))"
-               "false))" "522")
-          (vec "a failed intent check does not refuse"
-               "                st = ADM_ERR_PERSIST_FAILED;\n            close_fd_p(&ed_fd);"
-               "                (void)0;\n            close_fd_p(&ed_fd);" "522")
-          (vec "no edition is ever finished" "if (pass == 2u)" "if (pass == 3u)" "527")
-          (vec "a failed pass keeps going" "for (size_t i = 0; i < ed_cnt && st == ADM_OK; i++) {\n            bool chk"
-               "for (size_t i = 0; i < ed_cnt; i++) {\n            bool chk" "522")
+          (vec "fresh intents run before the intent checks" "int i = ops[p] & 63, op = ops[p] >> 6;"
+               (cat "int q = p < 2 && end > 1 && ops[0] < 64 && ops[1] / 64 == 1 ? 1 - p : p;\n"
+                    "        int i = ops[q] & 63, op = ops[q] >> 6;") "523")
+          (vec "the inherited intent check never runs" "check_active_intent_quarantine(store, ed_fd, name, r->ed_id)"
+               "false" "522")
+          (vec "a failed intent check does not refuse" "name, r->ed_id)) st = ADM_ERR_PERSIST_FAILED;"
+               "name, r->ed_id)) st = ADM_OK;" "522")
+          (vec "no edition is ever finished" "else st = finish_destruction(store, nd->root_fd"
+               "else if (op == 4) st = finish_destruction(store, nd->root_fd" "527")
+          (vec "a failed pass keeps going" "p < end && st == ADM_OK; p++" "p < end; p++" "522")
           (vec "delete ignores the prepared flag" "h->mutation_prepared, a0, a1, a2 };" "1, a0, a1, a2 };" "531")
           (vec "a poisoned handle passes the guard" "{ sub, h->poisoned, h->writable," "{ sub, 0, h->writable," "540")
           (vec "write_file skips its guard" "    if (st == ADM_OK) st = cache_get_fd(h, fname, true, create_if_missing"
@@ -1026,15 +1024,83 @@
          "  return 0;\n"
          "}\n"))
 
-  ;; The whole W13S C bridge and its n_run runner.
+  ;; Compare each byte with the retired S9 loops, including unused output, all action strings up to length eight,
+  ;; all lengths through 64 with uniform and interleaved actions, and every bad action at every input offset.
+  (def- f-bridge () -> str
+    (cat "/* Return the operation count and the expected bytes from the three independent S9 passes. */\n"
+         "static int f_ref(const uint8_t *a, int n, uint8_t *ops) {\n"
+         "  int p = 0;\n"
+         "  for (int i = 0; i < n; i++) if (a[i] & 1) ops[p++] = (uint8_t)i;\n"
+         "  for (int i = 0; i < n; i++) if (a[i] & 2) ops[p++] = (uint8_t)(64 + i);\n"
+         "  for (int i = 0; i < n; i++) ops[p++] = (uint8_t)((a[i] & 4 ? 128 : 192) + i);\n"
+         "  return p;\n"
+         "}\n"
+         "/* Compare a single ordered plan with canaries on both sides. */\n"
+         "static int f_plan(uint8_t *a, int n, int id) {\n"
+         "  uint8_t have[130], want[130], copy[64];\n"
+         "  w_fill(have, 130);\n"
+         "  w_fill(want, 130);\n"
+         "  w_copy(copy, a, n);\n"
+         "  int count = f_ref(a, n, want + 1);\n"
+         "  int64_t got = adm_sp_s_retire(a, n, have + 1, 2 * n);\n"
+         "  W_EQ(\"w14f count\", id, got, count);\n"
+         "  W_EQ(\"w14f order\", id, w_same(have, want, 130), 1);\n"
+         "  W_EQ(\"w14f input\", id, w_same(copy, a, n), 1);\n"
+         "  return 0;\n"
+         "}\n"
+         "/* Map each pair of bits to one legal destroy_actions result. */\n"
+         "static uint8_t f_action(int k) {\n"
+         "  return k == 3 ? 9 : (uint8_t)(2 << k);\n"
+         "}\n"
+         "/* Reject malformed input without publishing even a prefix. */\n"
+         "static int f_run(void) {\n"
+         "  uint8_t a[65], ops[130], blank[130];\n"
+         "  w_fill(ops, 130);\n"
+         "  w_fill(blank, 130);\n"
+         "  for (int i = 0; i < 65; i++) a[i] = 4;\n"
+         "  W_EQ(\"w14f bounds\", 0, adm_sp_s_retire(NULL, 0, ops, 0), -1);\n"
+         "  W_EQ(\"w14f bounds\", 1, adm_sp_s_retire(a, 0, NULL, 0), -1);\n"
+         "  W_EQ(\"w14f bounds\", 2, adm_sp_s_retire(a, -1, ops, 128), -1);\n"
+         "  W_EQ(\"w14f bounds\", 3, adm_sp_s_retire(a, 65, ops, 130), -1);\n"
+         "  W_EQ(\"w14f bounds\", 4, adm_sp_s_retire(a, 0, ops, -1), -1);\n"
+         "  W_EQ(\"w14f bounds\", 5, adm_sp_s_retire(a, 64, ops, 127), -1);\n"
+         "  W_EQ(\"w14f bounds\", 6, adm_sp_s_retire(a, INT64_MIN, ops, 128), -1);\n"
+         "  W_EQ(\"w14f bounds\", 7, adm_sp_s_retire(a, INT64_MAX, ops, 128), -1);\n"
+         "  for (int i = 0; i < 64; i++) a[i] = 9;\n"
+         "  for (int i = 0; i < 64; i++) {\n"
+         "    for (int v = 0; v < 256; v++) {\n"
+         "      if (v == 2 || v == 4 || v == 8 || v == 9) continue;\n"
+         "      a[i] = (uint8_t)v;\n"
+         "      int64_t got = adm_sp_s_retire(a, 64, ops, 130);\n"
+         "      W_EQ(\"w14f invalid\", 256 * i + v, got, -1);\n"
+         "      W_EQ(\"w14f untouched\", 256 * i + v, w_same(ops, blank, 130), 1);\n"
+         "    }\n"
+         "    a[i] = 9;\n"
+         "  }\n"
+         "  for (int n = 0; n <= 64; n++) {\n"
+         "    int cases = n <= 8 ? 1 << (2 * n) : 8;\n"
+         "    for (int j = 0; j < cases; j++) {\n"
+         "      for (int i = 0; i < n; i++) {\n"
+         "        int k = n <= 8 ? j >> (2 * i) : j < 4 ? j : i + j;\n"
+         "        a[i] = f_action(k & 3);\n"
+         "      }\n"
+         "      int rc = f_plan(a, n, n * 100000 + j);\n"
+         "      if (rc) return rc;\n"
+         "    }\n"
+         "  }\n"
+         "  return 0;\n"
+         "}\n"))
+
+  ;; The W13S and W14F C bridges and their common runner.
   (def n-bridge () -> str
-    (cat (n-bridge-a) (n-bridge-b)
+    (cat (n-bridge-a) (n-bridge-b) (f-bridge)
          "static int n_run(void) {\n"
          "  int rc = n_run_man();\n"
          "  if (rc == 0) rc = n_run_row();\n"
          "  if (rc == 0) rc = n_run_log();\n"
          "  if (rc == 0) rc = n_run_edge();\n"
          "  if (rc == 0) rc = n_run_diff();\n"
+         "  if (rc == 0) rc = f_run();\n"
          "  return rc;\n"
          "}\n"))
 
@@ -1058,6 +1124,12 @@
          "  if (got != 1) return w_bad(\"w13s guard row_push\", 0, got, 1);\n"
          "  got = adm_sp_s_row_push(g_nr, 256, 2, 64, d + 1, 1);\n"
          "  if (got != 2) return w_bad(\"w13s guard row_push\", 1, got, 2);\n"
+         "  uint8_t *top = m + pg;\n"
+         "  for (int i = 1; i <= 64; i++) top[-i] = 9;\n"
+         "  W_EQ(\"w14f guard\", 0, adm_sp_s_retire(top - 64, 64, m, 128), 128);\n"
+         "  w_copy(m, top - 64, 64);\n"
+         "  W_EQ(\"w14f guard\", 1, adm_sp_s_retire(m, 64, top - 128, 128), 128);\n"
+         "  W_EQ(\"w14f guard\", 2, adm_sp_s_retire(m, 64, top - 127, 127), -1);\n"
          "  return 0;\n"
          "}\n"))
 
@@ -1375,15 +1447,15 @@
          "  uint8_t b[8] = { 0 };\n"
          "  size_t n = 0u;\n"
          "  int e = 0;\n"
-         "  if (rc == 0 && (read_fd_into(fd, b, 4u, true, &n) != 0 || n != 4u)) rc = 681;\n"
+         "  if (rc == 0 && (pread_all(fd, b, 4, k_off_cur, &n, NULL) != 0 || n != 4)) rc = 681;\n"
          "  if (rc == 0 && memcmp(b, \"0123\", 4u) != 0) rc = 681;\n"
          "  if (rc == 0 && (pread_all(fd, b, 4u, 1u, &n, &e) != 0 || memcmp(b, \"1234\", 4u) != 0)) rc = 682;\n"
-         "  if (rc == 0 && (read_fd_into(fd, b, 4u, true, &n) != 0 || memcmp(b, \"4567\", 4u) != 0)) rc = 683;\n"
-         "  if (rc == 0 && (read_fd_into(fd, b, 4u, false, &n) != 0 || n != 2u)) rc = 684;\n"
+         "  if (rc == 0 && (pread_all(fd, b, 4, k_off_cur, &n, NULL) != 0 || memcmp(b, \"4567\", 4))) rc = 683;\n"
+         "  if (rc == 0 && (pread_all(fd, b, 4, k_off_cur, &n, NULL) != 1 || n != 2)) rc = 684;\n"
          "  if (rc == 0 && memcmp(b, \"89\", 2u) != 0) rc = 684;\n"
-         "  if (rc == 0 && read_fd_into(fd, b, 1u, true, NULL) != -1) rc = 685; /* EOF is short of an exact read */\n"
+         "  if (rc == 0 && pread_all(fd, b, 1, k_off_cur, NULL, NULL) != 1) rc = 685; /* EOF */\n"
          "  if (rc == 0 && (pread_all(fd, b, 4u, (uint64_t)INT64_MAX, &n, &e) != -1 || e != EOVERFLOW)) rc = 686;\n"
-         "  if (rc == 0 && (read_fd_into(dfd, b, 4u, false, &n) != -1)) rc = 687; /* EISDIR */\n"
+         "  if (rc == 0 && pread_all(dfd, b, 4, k_off_cur, &n, NULL) != -1) rc = 687; /* EISDIR */\n"
          "  if (fd >= 0) close(fd);\n"
          "  if (dfd >= 0) close(dfd);\n"
          "  return rc;\n"
@@ -1455,9 +1527,132 @@
          "  return 0;\n"
          "}\n"))
 
-  ;; All W13S whitebox C (after the whitebox prelude, z-wb, q-wb, and h-wb) and its wb_w13s runner.
+  ;; Real S4 recovery must stop before deleting an inherited marker on a quarantined boot. S9 still checks
+  ;; unmap quarantine first. Compare marker and small-engine reads at each length around the probe threshold.
+  (def- f-wb () -> str
+    (cat "/* S4 recovery, including a blocked inherited intent, garbage removal and a live-edition refusal. */\n"
+         "static int f_recover(AdmStore *st) {\n"
+         "  const char *name = \"w14fr\", *id = \"fedcba9876543210\";\n"
+         "  char p[1400], eid[17], enc[241];\n"
+         "  adm_store_reset_faults(st);\n"
+         "  st->faults.override_class = ADM_DUR_CLASS_TERM;\n"
+         "  z_boot(st, 2, \"\");\n"
+         "  if (adm_encode_name(name, enc, sizeof(enc)) != ADM_OK) return 710;\n"
+         "  snprintf(p, sizeof(p), \"%s/%s\", st->root_path, enc);\n"
+         "  if (mk(p) || h_mk_destroying(st, name, id, true)) return 710;\n"
+         "  if (h_create(st, name, eid) != ADM_ERR_PERSIST_FAILED) return 711;\n"
+         "  if (!h_path(st, name, id, \".intent-failed-x\", p, sizeof(p)) || unlink(p)) return 712;\n"
+         "  if (!h_path(st, name, k_zid, NULL, p, sizeof(p)) || mk(p)) return 712;\n"
+         "  if (h_create(st, name, eid) != ADM_OK) return 713;\n"
+         "  if (h_size(st, name, id, NULL) >= 0 || h_size(st, name, k_zid, NULL) >= 0) return 714;\n"
+         "  if (h_create(st, name, eid) != ADM_ERR_EXISTS) return 715;\n"
+         "  if (h_size(st, name, eid, \".stable\") <= 0) return 716;\n"
+         "  adm_store_mark_unmap_quarantine(st, enc, eid);\n"
+         "  if (adm_store_destroy_name(st, name) != ADM_ERR_IO) return 717;\n"
+         "  if (h_size(st, name, eid, \".destroying\") >= 0) return 718;\n"
+         "  adm_store_reset_faults(st);\n"
+         "  return 0;\n"
+         "}\n"
+         "/* Drive both callers with the same contents. Oversize markers give cap + 1, engine files give size. */\n"
+         "static int f_reads(AdmStore *st, int fd) {\n"
+         "  const char *file = \"seg-2-0.adms\";\n"
+         "  uint8_t bytes[70], buf[70];\n"
+         "  AdmStoreHandle h;\n"
+         "  handle_init(&h, st);\n"
+         "  h.ed_fd = fd;\n"
+         "  for (size_t i = 0; i < sizeof(bytes); i++) bytes[i] = (uint8_t)(1 + i);\n"
+         "  for (size_t len = 0; len <= 68; len++) {\n"
+         "    int w = openat(fd, file, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);\n"
+         "    if (w < 0) return 720;\n"
+         "    ssize_t put = write(w, bytes, len);\n"
+         "    close(w);\n"
+         "    if (put != (ssize_t)len) return 720;\n"
+         "    for (size_t cap = 0; cap <= 68; cap++) {\n"
+         "      size_t got = 999;\n"
+         "      uint64_t size = 999;\n"
+         "      memset(buf, 0, sizeof(buf));\n"
+         "      if (read_file_bounded(st, fd, file, buf, cap, &got) != READ_OK) return 721;\n"
+         "      if (got != (len > cap ? cap + 1 : len) || buf[cap]) return 722;\n"
+         "      if (len <= cap && memcmp(buf, bytes, len)) return 723;\n"
+         "      memset(buf, 0, sizeof(buf));\n"
+         "      AdmStatus rc = adm_store_handle_read_small_ro(&h, file, 68, buf, cap, &size, &got);\n"
+         "      if (rc != (len > cap ? ADM_ERR_CAPACITY_EXCEEDED : ADM_OK)) return 724;\n"
+         "      if (size != len || got != (len > cap ? 0 : len) || buf[cap] || memcmp(bytes, buf, got)) return 725;\n"
+         "      if (len > 0 && adm_store_handle_read_small_ro(&h, file, len - 1, buf, cap, &size, &got)\n"
+         "          != ADM_ERR_CORRUPT) return 726;\n"
+         "      if (len && (size || got)) return 727;\n"
+         "    }\n"
+         "  }\n"
+         "  return 0;\n"
+         "}\n"
+         "/* Replacement flush counts and quarantine routing for stabilization and fresh intent failures. */\n"
+         "static int f_markers(AdmStore *s, int fd) {\n"
+         "  const char *id = \"0123456789abcdef\", *name = \"w14fm\";\n"
+         "  AdmDestroyRec intent;\n"
+         "  if (touch_at(fd, \".stable\") || touch_at(fd, \".destroying\")) return 730;\n"
+         "  adm_store_reset_faults(s);\n"
+         "  if (write_ed_marker(s, fd, name, id, 1, 1, 1, \"stabilize-dir\", true, NULL)) return 731;\n"
+         "  if (s->faults.flush_dir_count != 2 || s->faults.flush_file_count != 1) return 732;\n"
+         "  s->faults.fail_op = ADM_FAULT_DIR_FLUSH;\n"
+         "  s->faults.fail_match_name = \"destroying-dir\";\n"
+         "  AdmStatus rc = write_ed_marker(s, fd, name, id, 1, 1, 0, \"destroying-dir\", true, &intent);\n"
+         "  if (rc != ADM_ERR_PERSIST_FAILED || s->faults.flush_dir_count != 4) return 733;\n"
+         "  if (!adm_store_is_intent_quarantined(s, name, id) || adm_store_is_data_quarantined(s, name, id))\n"
+         "    return 734;\n"
+         "  s->faults.fail_op = ADM_FAULT_FILE_FLUSH;\n"
+         "  s->faults.fail_match_name = \".stable\";\n"
+         "  rc = write_ed_marker(s, fd, name, id, 1, 1, 1, \"stabilize-dir\", true, NULL);\n"
+         "  if (rc != ADM_ERR_PERSIST_FAILED || !adm_store_is_data_quarantined(s, name, id)) return 735;\n"
+         "  static const char *const tag[2] = { \"unlink-torn-stable\", \"unlink-invalid-destroying\" };\n"
+         "  static const char *const leaf[2] = { \".stable\", \".destroying\" };\n"
+         "  for (int i = 0; i < 2; i++) {\n"
+         "    adm_store_reset_faults(s);\n"
+         "    if (touch_at(fd, leaf[i])) return 738;\n"
+         "    s->faults.fail_op = ADM_FAULT_DIR_FLUSH;\n"
+         "    s->faults.fail_match_name = tag[i];\n"
+         "    rc = write_ed_marker(s, fd, name, id, 1, 1, 0, i ? \"destroying-dir\" : \"stabilize-dir\", true,\n"
+         "                         i ? &intent : NULL);\n"
+         "    if (rc != ADM_ERR_PERSIST_FAILED || faccessat(fd, leaf[i], F_OK, 0) == 0) return 736 + i;\n"
+         "  }\n"
+         "  adm_store_reset_faults(s);\n"
+         "  return 0;\n"
+         "}\n"
+         "/* S9 plans FULL and TERM for an edition with no valid slot; a failed barrier keeps that fresh intent. */\n"
+         "static int f_fresh(AdmStore *s) {\n"
+         "  const char *name = \"w14fi\";\n"
+         "  char p[1400], eid[17], enc[241];\n"
+         "  uint8_t buf[512];\n"
+         "  AdmDestroyRec r;\n"
+         "  adm_store_reset_faults(s);\n"
+         "  s->faults.override_class = ADM_DUR_CLASS_TERM;\n"
+         "  if (adm_encode_name(name, enc, sizeof(enc)) != ADM_OK || h_create(s, name, eid) != ADM_OK) return 745;\n"
+         "  s->faults.fail_op = ADM_FAULT_DIR_FLUSH;\n"
+         "  s->faults.fail_match_name = \"edition-dir\";\n"
+         "  if (adm_store_destroy_name(s, name) != ADM_ERR_PERSIST_FAILED) return 746;\n"
+         "  adm_store_reset_faults(s);\n"
+         "  if (!h_path(s, name, eid, \".destroying\", p, sizeof(p))) return 747;\n"
+         "  int fd = open(p, O_RDONLY | O_CLOEXEC);\n"
+         "  ssize_t n = (fd < 0) ? -1 : read(fd, buf, sizeof(buf));\n"
+         "  if (fd >= 0) close(fd);\n"
+         "  if (n <= 0 || adm_admd_decode(buf, (size_t)n, eid, enc, &r) != ADM_OK) return 748;\n"
+         "  return (r.mode == ADM_DUR_MODE_FULL && r.cls == ADM_DUR_CLASS_TERM) ? 0 : 749;\n"
+         "}\n"
+         "/* No descriptor leak across the retirement and bounded read paths. */\n"
+         "static int wb_w14f(AdmStore *s, const char *tree) {\n"
+         "  int before = z_nfds();\n"
+         "  int fd = z_dir(tree, \"w14f\");\n"
+         "  if (fd < 0 || before < 0) return 740;\n"
+         "  int rc = f_recover(s);\n"
+         "  if (!rc) rc = f_reads(s, fd);\n"
+         "  if (!rc) rc = f_markers(s, fd);\n"
+         "  if (!rc) rc = f_fresh(s);\n"
+         "  close(fd);\n"
+         "  return rc ? rc : z_nfds() == before ? 0 : 741;\n"
+         "}\n"))
+
+  ;; W13S and W14F whitebox C and their shared runner.
   (def n-wb () -> str
-    (cat (n-wb-plan) (n-wb-pick) (n-wb-log) (n-wb-near) (n-wb-del)
+    (cat (n-wb-plan) (n-wb-pick) (n-wb-log) (n-wb-near) (n-wb-del) (f-wb)
          "/* Every W13S whitebox part, in order. */\n"
          "static int wb_w13s(AdmStore *st, const char *tree) {\n"
          "  int rc = wb_w13s_plan(tree);\n"
@@ -1467,6 +1662,7 @@
          "  if (rc == 0) rc = wb_w13s_read(tree);\n"
          "  if (rc == 0) rc = wb_w13s_del(st, tree);\n"
          "  if (rc == 0) rc = wb_w13s_premap(st);\n"
+         "  if (rc == 0) rc = wb_w14f(st, tree);\n"
          "  return rc;\n"
          "}\n"))
 
@@ -1531,8 +1727,7 @@
           (vec "an append never moves the end" "(put-u64! r 16 (+ eoff flen))" "(put-u64! r 16 eoff)"
                "w13s log_step table case 19 got 0 want 1")))
 
-  ;; Wave 13S C adapter mutants of adm_store_posix.c (label, fragment occurring exactly once, replacement, and the
-  ;; exact first "[FAIL] posix_leaf_s w12z+w13c+w13h+w13s check <n>" code the slim whitebox driver must print for it).
+  ;; Wave 13S adapter mutants: label, unique fragment, replacement and exact first whitebox failure code.
   (def n-c-mutants () -> (list (vec any))
     (list (vec "a writable open is not recorded" "p->m[k][0] = (fd >= 0) ? 5 : 1;" "p->m[k][0] = 1;" "451")
           (vec "every failed open reads as absent" "p->m[k][0] = (errno == ENOENT) ? 2 : 0;" "p->m[k][0] = 2;" "602")
@@ -1584,4 +1779,50 @@
                "702")
           (vec "a discarded premmap stays mapped"
                "if (h->premmap_base != NULL) (void)munmap(h->premmap_base, h->premmap_len);"
-               "if (h->premmap_base != NULL) (void)h;" "704"))))
+               "if (h->premmap_base != NULL) (void)h;" "704")))
+
+  ;; Exact raw exit 3 plus the first divergent plan length, byte sequence or rejection in the freestanding bridge.
+  (def f-leaf-mutants () -> (list (vec any))
+    (list (vec "null actions accepted" "(slice-null? a) (slice-null? ops)" "(slice-null? ops)"
+               "w14f bounds case 0 got 0 want -1")
+          (vec "null plan accepted" "(slice-null? ops) (u> n 64)" "(u> n 64)" "w14f bounds case 1 got 0 want -1")
+          (vec "negative length accepted" "(u> n 64)" "(> n 64)" "w14f bounds case 2 got 0 want -1")
+          (vec "index spills into opcode" "(u> n 64)" "(u> n 65)" "w14f bounds case 3 got 65 want -1")
+          (vec "negative capacity accepted" "(< (len ops) (* 2 n))" "(u< (len ops) (* 2 n))"
+               "w14f bounds case 4 got 0 want -1")
+          (vec "last row not checked" "(while (< i n)\n      (let ((v i64 (at a i)))"
+               "(while (< i (- n 1))\n      (let ((v i64 (at a i)))" "w14f invalid case 16128 got 127 want -1")
+          (vec "zero action allowed" "(!= v 2) (!= v 4)" "(!= v 0) (!= v 2) (!= v 4)"
+               "w14f invalid case 0 got 127 want -1")
+          (vec "bare check allowed" "(!= v 8) (!= v 9)" "(!= v 1) (!= v 8) (!= v 9)"
+               "w14f invalid case 1 got 128 want -1")
+          (vec "mixed check and write allowed" "(!= v 8) (!= v 9)" "(!= v 3) (!= v 8) (!= v 9)"
+               "w14f invalid case 3 got 129 want -1")
+          (vec "final pass missing" "(while (< pass 3)" "(while (< pass 2)" "w14f count case 100000 got 1 want 2")
+          (vec "write intent missing" "(shl 1 pass)" "1" "w14f count case 100000 got 1 want 2")
+          (vec "wrong check bit" "(shl 1 pass)" "(shl 2 pass)" "w14f order case 100000 got 0 want 1")
+          (vec "finish as garbage" "(!= v 4)) 3 pass" "(!= v 2)) 3 pass" "w14f order case 100000 got 0 want 1")
+          (vec "garbage as inherited" "(!= v 4)) 3 pass" "(!= v 0)) 3 pass" "w14f order case 100001 got 0 want 1")
+          (vec "wrong opcode shift" "(shl kind 6)" "(shl kind 5)" "w14f order case 100000 got 0 want 1")
+          (vec "edition zero reused" "(+ (shl kind 6) i)" "(shl kind 6)" "w14f order case 200000 got 0 want 1")
+          (vec "last index wraps" "(+ (shl kind 6) i)" "(+ (shl kind 6) (bit-and i 31))"
+               "w14f order case 3300000 got 0 want 1")))
+
+  ;; Exact raw exit 1 and first whitebox rejection of incorrect S4/S9 routing, marker durability and EOF handling.
+  (def f-c-mutants () -> (list (vec any))
+    (list (vec "skip S4 preflight" "act[i] & 8, !create" "act[i] & 8, true" "711")
+          (vec "S4 skips the old editions" "retire_editions(&nd, &batch, true)" "ADM_OK" "423")
+          (vec "skip unmap quarantine" "!create && i < n" "false && i < n" "717")
+          (vec "skip replacement unlink" "st = replace ? safe_unlinkat" "st = false ? safe_unlinkat" "731")
+          (vec "skip torn marker sync" "if (present && sync && flush_dir_fd" "if (false && sync && flush_dir_fd" "732")
+          (vec "dir sync failure routed to data" "if (intent) record_intent_quarantine(s, fd"
+               "if (!intent) record_intent_quarantine(s, fd" "734")
+          (vec "marker file flush failure ignored" "if (failed || (st == ADM_OK && sync" "if ((st == ADM_OK && sync"
+               "735")
+          (vec "short reads report full" "return done != len;" "return 0;" "684")
+          (vec "over-cap markers truncated" "got = max_len + 1;" "got = max_len;" "722")
+          (vec "short probe skips size" "*out_size = *out_read = fg;" "*out_read = fg;" "725")
+          (vec "fresh intent swaps mode and class" "mc[2 * i], mc[2 * i + 1]" "mc[2 * i + 1], mc[2 * i]" "749")
+          (vec "replacement unlink sync failure reads as done"
+               "flush_dir_fd(s, fd, tag, NULL) < 0) return ADM_ERR_PERSIST_FAILED;"
+               "flush_dir_fd(s, fd, tag, NULL) < 0) return ADM_OK;" "736"))))
