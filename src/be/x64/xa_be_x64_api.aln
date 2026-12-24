@@ -1883,7 +1883,7 @@
   (if (null xs) (list um km bcm rc)
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
       (cond
-        ((or (fx= op 59) (fx= op 60) (fx= op 53) (fx= op 180)
+        ((or (fx= op 59) (fx= op 60) (fx= op 53) (fx= op 180) (fx= op 420)
              (and (fx= op 9) (xa-be-x64-peep-local-lbl-p (nth 1 ins)))) nil)
         ;; `(1 0 src)` (src != 0) before canonical terminal epilogue overwrites `%rax` without reading it;
         ;; mark `src` in BOTH `um` and `bcm` so `src` is never treated as a free or rematerializable register.
