@@ -91,7 +91,8 @@
 
 ;; Literals for create_decimal and Decimal(): underscores, specials with and without valid payloads, spacing.
 (def- edge-literals () -> (vec str)
-  #("1_000" "1__000" "_1" "1_" "1._2" "1e_2" "1e1_0" "nan" "NaN123" "nanfoo" "sNaN12" "snanx" "snan_1" "nan_1" "inf"
+  #(" __-_12.30_ " "_+1_2" "_-0.00" "_-N_a_N1" "_ 1" "_+_" "__" "_--2"
+    "1_000" "1__000" "_1" "1_" "1._2" "1e_2" "1e1_0" "nan" "NaN123" "nanfoo" "sNaN12" "snanx" "snan_1" "nan_1" "inf"
     "Infinity" "-infinity" "infx" " 12.50 " "1_000.000_1" "+.5" "-0e-5" "1e+" "1.2.3" "0x10" "1e999999999999" "--1" "1E-1000026"))
 
 ;; Exponents for the power edge cases: huge, tiny, negative, beyond 2^64 and non-integral.

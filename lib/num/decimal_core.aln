@@ -680,21 +680,20 @@
             (if (fx>= acc 110000000000000000) 1100000000000000000 (fx+ (fx* acc 10) (fx- b 48))) t)
           (values nil 0)))))
 
-  ;; True when s[i, n) is a special value: inf, infinity, or nan / snan with an all-digit payload (underscores
-  ;; in the payload only when us is set, as Decimal() accepts and create_decimal rejects).
-  (def- special-p ((s str) (i i64) (n i64) (us bool)) -> bool
+  ;; Match a normalized infinity or NaN with an optional all-digit payload.
+  (def- special-p ((s str) (i i64) (n i64)) -> bool
     (and (fx< i n)
          (let ((c (fxor (byte s i) 32)))
            (and (or (fx= c 105) (fx= c 110) (fx= c 115))
                 (let ((l (string-downcase (sub s i n))))
                   (or (equal l "inf") (equal l "infinity")
-                      (and (string-eq-at l 0 "nan") (payload-p l 3 us))
-                      (and (string-eq-at l 0 "snan") (payload-p l 4 us))))))))
+                      (and (string-eq-at l 0 "nan") (payload-p l 3))
+                      (and (string-eq-at l 0 "snan") (payload-p l 4))))))))
 
-  ;; True when l[i..] holds only digits (and underscores when us is set).
-  (def- payload-p ((l str) (i i64) (us bool)) -> bool
+  ;; True when the normalized NaN payload consists entirely of digits.
+  (def- payload-p ((l str) (i i64)) -> bool
     (or (fx>= i (len l))
-        (and (or (and (fx>= (byte l i) 48) (fx<= (byte l i) 57)) (and us (fx= (byte l i) 95))) (payload-p l (fx+ i 1) us))))
+        (and (fx>= (byte l i) 48) (fx<= (byte l i) 57) (payload-p l (fx+ i 1)))))
 
   ;; s[i, n) without its underscores (CPython ignores them anywhere in a numeric string).
   (def- drop-underscores ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -719,17 +718,22 @@
     (let ((n0 (len s)))
       (if (fx> n0 (declimits-max-chars lim)) (values "decimal: limit: string too long" 0 0 0 1)
         (let* ((i0 (if us (skip-ws s 0 n0) 0)) (n (if us (trim-end s i0 n0) n0))
-               (sgn (if (and (fx< i0 n) (fx= (byte s i0) 45)) 1 0))
-               (i1 (if (and (fx< i0 n) (or (fx= (byte s i0) 45) (fx= (byte s i0) 43))) (fx+ i0 1) i0))
-               (has-us (fx>= (bytes-find-byte-in s i1 n 95) 0)))
+               (has-us (fx>= (bytes-find-byte-in s i0 n 95) 0)))
           (cond
-            ((and has-us (not us)) (values "decimal: InvalidOperation: invalid literal" 0 0 0 1))
-            ((special-p s i1 n us)
-             (if (and (fx>= maxpay 0) (fx> (payload-digits (string-downcase (sub s i1 n))) maxpay))
-               (values "decimal: InvalidOperation: invalid literal" 0 0 0 1)
-               (values "decimal: Special: Infinity and NaN are not representable" 0 0 0 1)))
-            (has-us (let ((t2 (drop-underscores s i1 n (strbuf-new (fx- n i1))))) (parse-body lim t2 0 (len t2) sgn)))
-            (t (parse-body lim s i1 n sgn)))))))
+            ((not has-us) (parse-clean lim s i0 n maxpay))
+            ((not us) (values "decimal: InvalidOperation: invalid literal" 0 0 0 1))
+            (t (let ((clean (drop-underscores s i0 n (strbuf-new (fx- n i0)))))
+                 (parse-clean lim clean 0 (len clean) maxpay))))))))
+
+  ;; Recognize the sign and special values after underscore removal, without trimming whitespace again.
+  (def- parse-clean ((lim DecLimits) (s str) (i i64) (n i64) (maxpay i64)) -> (values str i64 int int i64)
+    (let* ((sgn (if (and (fx< i n) (fx= (byte s i) 45)) 1 0))
+           (j (if (and (fx< i n) (or (fx= (byte s i) 45) (fx= (byte s i) 43))) (fx+ i 1) i)))
+      (if (special-p s j n)
+        (if (and (fx>= maxpay 0) (fx> (payload-digits (string-downcase (sub s j n))) maxpay))
+          (values "decimal: InvalidOperation: invalid literal" 0 0 0 1)
+          (values "decimal: Special: Infinity and NaN are not representable" 0 0 0 1))
+        (parse-body lim s j n sgn))))
 
   ;; Parses the unsigned body s[i, n): coefficient, then an optional exponent part.
   (def- parse-body ((lim DecLimits) (s str) (i i64) (n i64) (sgn i64)) -> (values str i64 int int i64)
