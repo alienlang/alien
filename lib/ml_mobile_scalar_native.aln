@@ -1,0 +1,38 @@
+;;; Freestanding binary32 dot product for the portable tier. Packed integer paths need widening SIMD.
+
+;; Process eight products per iteration and retain the scalar tier's pairwise reduction order.
+(def xa-mlm-scalar-e10-src ()
+  '(;; Exact 0-ULP 8-partial pairwise dot product, with a scalar tail.
+    (def ampk_scalar_e10_dot_f32 ((x (slice f32)) (y (slice f32))) -> f32
+      (if (or (> (len x) 268435456) (> (len y) 268435456)) (return 0.0))
+      (let ((n i64 (len x)) (e i64 0)
+            (p0 f32 0.0) (p1 f32 0.0) (p2 f32 0.0) (p3 f32 0.0)
+            (p4 f32 0.0) (p5 f32 0.0) (p6 f32 0.0) (p7 f32 0.0))
+        (if (< (len y) n) (set! n (len y)))
+        (let ((lo v128 (v128-splat-f32 0.0)) (hi v128 (v128-splat-f32 0.0)))
+          (while (<= (+ e 8) n)
+            (let ((i i64 (bit-and e 268435455)) (j i64 (bit-and (+ e 4) 268435455)))
+              (if (and (>= (len x) 4) (>= (len y) 4)
+                       (not (u> i (- (len x) 4))) (not (u> i (- (len y) 4)))
+                       (not (u> j (- (len x) 4))) (not (u> j (- (len y) 4))))
+                (progn
+                  (set! lo (v128-f32x4-add lo (v128-f32x4-mul (load-v128 x i) (load-v128 y i))))
+                  (set! hi (v128-f32x4-add hi (v128-f32x4-mul (load-v128 x j) (load-v128 y j)))))))
+            (set! e (+ e 8)))
+          (set! p0 (v128-f32x4-extract lo 0)) (set! p1 (v128-f32x4-extract lo 1))
+          (set! p2 (v128-f32x4-extract lo 2)) (set! p3 (v128-f32x4-extract lo 3))
+          (set! p4 (v128-f32x4-extract hi 0)) (set! p5 (v128-f32x4-extract hi 1))
+          (set! p6 (v128-f32x4-extract hi 2)) (set! p7 (v128-f32x4-extract hi 3)))
+        (while (< e n)
+          (let ((ek i64 (bit-and e 268435455)))
+            (if (or (>= ek (len x)) (>= ek (len y))) (break))
+            (let ((t0 f32 (f32* (load-f32 x ek) (load-f32 y ek))) (m i64 (bit-and e 7)))
+              (if (= m 0) (set! p0 (f32+ p0 t0))
+                (if (= m 1) (set! p1 (f32+ p1 t0))
+                  (if (= m 2) (set! p2 (f32+ p2 t0))
+                    (if (= m 3) (set! p3 (f32+ p3 t0))
+                      (if (= m 4) (set! p4 (f32+ p4 t0))
+                        (if (= m 5) (set! p5 (f32+ p5 t0))
+                          (if (= m 6) (set! p6 (f32+ p6 t0)) (set! p7 (f32+ p7 t0)))))))))))
+          (set! e (+ e 1)))
+        (return (f32+ (f32+ (f32+ p0 p1) (f32+ p2 p3)) (f32+ (f32+ p4 p5) (f32+ p6 p7))))))))

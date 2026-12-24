@@ -1,0 +1,167 @@
+;; Freestanding symbol, visibility, relocation, and Metal link audit for the four Wave E10 FP leaves.
+(module test_fp_symbols
+  (export audit)
+  (import sh :as sh)
+  (import str :as s)
+  (import mlm_test_common :as tc)
+
+  ;; Ignore only blank lines and archive member headings in llvm-nm's name-only output.
+  (def- names-ok ((lines (list str)) (prefix str) (archive bool) (seen bool)) -> bool
+    (if (null lines) seen
+      (let ((name (s/trim (car lines))))
+        (cond
+          ((or (equal name "") (and archive (s/ends-with name ".o:"))) (names-ok (cdr lines) prefix archive seen))
+          ((s/starts-with name prefix) (names-ok (cdr lines) prefix archive t))
+          (t nil)))))
+
+  ;; Check all external definitions, including data and hidden symbols. A missing or empty object fails.
+  (def- globals ((nm str) (path str) (apple bool) (archive bool)) -> bool (!io !exec)
+    (let* ((r (sh/exec-cmd (list nm "-g" "--defined-only" "--just-symbol-name" path) ""))
+           (ok (and (fx= (at r 0) 0) (names-ok (s/split-lines (at r 1)) (if apple "_ampk_" "ampk_") archive nil))))
+      (if (not ok) (print-err (cat "[FAIL] external definitions: " path "\n" (at r 1) (at r 2))))
+      ok))
+
+  ;; Verify zero undefined symbols via llvm-nm -u.
+  (def- zero-und ((nm str) (path str)) -> bool (!io !exec)
+    (let* ((r (sh/exec-cmd (list nm "-u" path) ""))
+           (ok (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) ""))))
+      (if (not ok) (print-err (cat "[FAIL] undefined symbols in FP leaf: " path "\n" (at r 1) (at r 2))))
+      ok))
+
+  ;; Check one relocation record against the strict per-target freestanding allowlist.
+  (def- reloc-line-ok ((line str) (kind str)) -> bool
+    (let ((t0 (s/trim line)))
+      (cond
+        ((or (equal t0 "") (s/contains t0 "file format ") (s/starts-with t0 "RELOCATION RECORDS")
+             (s/starts-with t0 "OFFSET")) t)
+        (t (let ((ws (s/split-ws t0)))
+             (if (fx< (len ws) 3)
+               nil
+               (let ((ty (cadr ws)) (val (nth 2 ws)))
+                 (cond
+                   ((equal kind "elf-x64")
+                    (and (equal ty "R_X86_64_PC32") (s/starts-with val ".rodata")))
+                   ((equal kind "elf-a64")
+                    (and (or (equal ty "R_AARCH64_ADR_PREL_PG_HI21") (equal ty "R_AARCH64_ADD_ABS_LO12_NC"))
+                         (s/starts-with val ".rodata")))
+                   ((equal kind "macho")
+                    (or (and (equal ty "ARM64_RELOC_BRANCH26")
+                             (or (s/starts-with val "_ampk_") (s/starts-with val "l_xa_")))
+                        (and (or (equal ty "ARM64_RELOC_PAGE21") (equal ty "ARM64_RELOC_PAGEOFF12"))
+                             (s/starts-with val "l_xa_"))))
+                   ((equal kind "wasm")
+                    (or (equal ty "R_WASM_FUNCTION_INDEX_LEB")
+                        (equal ty "R_WASM_MEMORY_ADDR_SLEB")
+                        (equal ty "R_WASM_MEMORY_ADDR_LEB")))
+                   (t nil)))))))))
+
+  ;; Verify every relocation line in llvm-objdump -r output matches the allowlist.
+  (def- relocs-ok-loop ((lines (list str)) (kind str)) -> bool
+    (or (null lines) (and (reloc-line-ok (car lines) kind) (relocs-ok-loop (cdr lines) kind))))
+
+  ;; Audit relocations of one FP leaf object for target kind ("elf-x64", "elf-a64", "macho", "wasm").
+  (def- check-relocs ((od str) (path str) (kind str)) -> bool (!io !exec)
+    (let* ((r (sh/exec-cmd (list od "-r" path) ""))
+           (ok (and (fx= (at r 0) 0) (relocs-ok-loop (s/split-lines (at r 1)) kind))))
+      (if (not ok) (print-err (cat "[FAIL] disallowed relocation in FP leaf (" kind "): " path "\n" (at r 1) (at r 2))))
+      ok))
+
+  ;; Verify every global symbol in llvm-objdump -t is .hidden with ampk_/_ampk_ prefix (ELF/Mach-O).
+  (def- symtab-hidden-loop ((lines (list str)) (pfx str) (seen bool)) -> bool
+    (if (null lines) seen
+      (let* ((t0 (s/trim (car lines))) (ws (s/split-ws t0)))
+        (cond
+          ((or (equal t0 "") (s/contains t0 "file format ") (equal t0 "SYMBOL TABLE:"))
+           (symtab-hidden-loop (cdr lines) pfx seen))
+          ((and (fx>= (len ws) 2) (equal (cadr ws) "g"))
+           (let ((n (len ws)))
+             (if (and (fx>= n 4) (equal (nth (fx- n 2) ws) ".hidden") (s/starts-with (nth (fx- n 1) ws) pfx))
+               (symtab-hidden-loop (cdr lines) pfx t)
+               nil)))
+          ((s/contains t0 "*UND*") nil)
+          (t (symtab-hidden-loop (cdr lines) pfx seen))))))
+
+  ;; Verify hidden visibility of all global definitions in ELF64 / Mach-O 64 object path.
+  (def- check-hidden ((od str) (path str) (apple bool)) -> bool (!io !exec)
+    (let* ((r (sh/exec-cmd (list od "-t" path) ""))
+           (ok (and (fx= (at r 0) 0) (symtab-hidden-loop (s/split-lines (at r 1)) (if apple "_ampk_" "ampk_") nil))))
+      (if (not ok) (print-err (cat "[FAIL] non-hidden or non-ampk_ global in FP leaf: " path "\n" (at r 1) (at r 2))))
+      ok))
+
+  ;; Verify individual leaf bindings, not just the archive's public index.
+  (def- check-objs ((nm str) (dir str) (objs (list str)) (apple bool)) -> bool (!io !exec)
+    (or (null objs)
+        (and (globals nm (sh/path-join dir (car objs)) apple nil) (check-objs nm dir (cdr objs) apple))))
+
+  ;; Audit each FP leaf object for 0 UND, ampk_ globals, allowlisted relocs, and hidden vis / 0 memory.grow.
+  (def- audit-fp-objs ((nm str) (od str) (objs (list str)) (kind str)) -> bool (!io !fs-ro !exec)
+    (if (null objs) t
+      (let* ((p (car objs)) (apple (equal kind "macho")) (wasm (equal kind "wasm"))
+             (ok (and (zero-und nm p)
+                      (globals nm p apple nil)
+                      (check-relocs od p kind)
+                      (if wasm
+                        (fx= (tc/wasm-mem-grow-count (read-file p)) 0)
+                        (check-hidden od p apple)))))
+        (and ok (audit-fp-objs nm od (cdr objs) kind)))))
+
+  ;; Build and audit all four FP leaves for one non-Apple target (ELF x86-64, ELF AArch64, Wasm32).
+  (def- target-check ((dir str) (nm str) (od str) (tgt str) (pfx str) (kind str)) -> bool (!io !fs-ro !exec)
+    (let* ((r (tc/build-e10-leaves-pfx tgt "all" dir pfx)) (objs (cdr r)))
+      (and (fx= (at (car r) 0) 0) (audit-fp-objs nm od objs kind))))
+
+  ;; Force every math entry point into a dead-stripped link, even where a particular profile uses fewer.
+  (def- math-roots ((names (list str))) -> (list str)
+    (if (null names) nil
+      (cons "-u" (cons (cat "_ampk_math_e10_" (car names) "_f32") (math-roots (cdr names))))))
+
+  ;; No SDK is needed to link the freestanding portion of each Metal archive.
+  (def- metal-link ((ar str) (ld str) (nm str) (base str) (os str) (ver str) (objs (list str))) -> bool (!io !exec)
+    (let* ((lib (cat base ".a")) (out (cat base ".dylib"))
+           (a (sh/exec-cmd (append (list ar "rcs" lib) objs) ""))
+           (roots (math-roots (list "sqrt" "exp" "expdiff" "log" "log10" "silu" "gelu" "silu_swiglu_row")))
+           (args (list ld "-arch" "arm64" "-platform_version" os ver ver "-dylib" "-dead_strip" "-o" out))
+           (l (if (fx= (at a 0) 0) (sh/exec-cmd (append args roots (list lib)) "") a))
+           (r (if (fx= (at l 0) 0) (sh/exec-cmd (list nm "--defined-only" "--just-symbol-name" out) "") l)))
+      (and (fx= (at r 0) 0) (present roots (cat "\n" (at r 1) "\n")))))
+
+  ;; Match whole symbols rather than accepting a prefix of a different math function.
+  (def- present ((roots (list str)) (text str)) -> bool
+    (or (null roots) (and (s/contains text (cat "\n" (cadr roots) "\n")) (present (cddr roots) text))))
+
+  ;; Verify each input's deployment target before linking. A linker can silently retag the output.
+  (def- tags ((od str) (objs (list str)) (os str) (ver str)) -> bool (!exec)
+    (if (null objs) t
+      (let ((r (sh/exec-cmd (list od "--macho" "--private-headers" (car objs)) "")))
+        (and (fx= (at r 0) 0) (s/contains (at r 1) (cat "platform " os "\n"))
+             (s/contains (at r 1) (cat "minos " ver "\n")) (tags od (cdr objs) os ver)))))
+
+  ;; Exercise freestanding audit + Metal text and full profile links for macOS 14 / iOS 15.
+  (def- apple-check ((dir str) (nm str) (od str) (ar str) (ld str) (os str) (ver str)) -> bool (!io !fs-ro !exec)
+    (let* ((target (if (equal os "ios") "aarch64-apple-ios" "aarch64-apple-darwin"))
+           (r (tc/build-e10-leaves-pfx target "all" dir os)) (objs (cdr r)) (base (cat dir "/" os)))
+      (and (fx= (at (car r) 0) 0) (audit-fp-objs nm od objs "macho") (tags od objs os ver)
+           (metal-link ar ld nm (cat base "-text") os ver (tc/e10-prof-objs objs "text"))
+           (metal-link ar ld nm (cat base "-full") os ver objs))))
+
+  ;; Run after the shipped library audit has built the exact Makefile objects.
+  (def audit ((dir str)) -> i64 (!io !fs-ro !exec)
+    (let* ((nm (tc/find-llvm-bin "LLVM_NM" "llvm-nm")) (od (tc/find-llvm-bin "LLVM_OBJDUMP" "llvm-objdump"))
+           (ar (tc/find-llvm-bin "LLVM_AR" "llvm-ar")) (ld (tc/find-llvm-bin "LD64_LLD" "ld64.lld"))
+           (ship (cat dir "/shipped")) (apple (equal (car (tc/host-os-arch)) "Darwin")))
+      (cond
+        ((null nm) (tc/skip "FP global bindings: llvm-nm not found"))
+        ((or (names-ok (list "ampk_ok" "samp_sift_down") "ampk_" t nil)
+             (not (check-objs nm ship (tc/e10-member-names) apple))
+             (not (globals nm (cat ship "/libampk.a") apple t)))
+         (print-err "[FAIL] FP leaf or archive symbol bindings") 1)
+        ((null od) (tc/skip "FP freestanding audit: llvm-objdump not found"))
+        ((not (and (target-check dir nm od "x86-64-none" "fp_x64_" "elf-x64")
+                   (target-check dir nm od "aarch64-none" "fp_a64_" "elf-a64")
+                   (target-check dir nm od "wasm32-none" "fp_w32_" "wasm")))
+         (print-err "[FAIL] FP freestanding audit on ELF x86-64, ELF AArch64, or Wasm32") 1)
+        ((or (null ar) (null ld)) (tc/skip "Metal math link: llvm-ar or ld64.lld not found"))
+        ((and (apple-check dir nm od ar ld "macos" "14.0") (apple-check dir nm od ar ld "ios" "15.0"))
+         (print (cat "[PASS] freestanding FP audit (5 targets x4 objs + libampk.a): 0 UND, allowlisted relocs,"
+                     " hidden ampk_ globals, Mach-O minos & Metal text/full links")) 0)
+        (t (print-err "[FAIL] Metal FP object tags, bindings, relocs, or text/full math link") 1)))))

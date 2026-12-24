@@ -167,7 +167,7 @@
     (xfree x)
     (if (fx< checked 0)
       1
-      (progn (print (cat "[PASS] layout1 parity: " (cat (str checked) " Q4_0 and Q8_0 rows bit-exact with layout0"))) 0))))
+      (progn (print (cat "[PASS] layout1 parity: " (str checked) " Q4_0 and Q8_0 rows bit-exact with layout0")) 0))))
 
 ;; Quantize m=3 token vectors into contiguous a8 buffers and populate pointer array ap; returns rng or -1.
 (def- prep-l2-tokens ((t-idx i64) (m i64) (x int) (a8 int) (ap int) (rng i64)) -> i64 (!ffi)
@@ -603,7 +603,7 @@
          (fill-ramp-logits lg 0 v)
          (ffi-write-i32 lg (fx* pos 4) (car bs))
          (let* ((z (ffi-null-ptr))
-                (rc (c-sample-core lg v z z 0 0 sc 207 s-buf out-tok err-buf)))
+                (rc (c-sample-core lg v z z 0 0 sc 6221 s-buf out-tok err-buf)))
            (if (not (fx= rc 5))
              (progn
                (print-err (cat "[FAIL] greedy missed non-finite v="
@@ -611,7 +611,20 @@
                nil)
              (check-greedy-nonfin v pos (cdr bs) lg sc s-buf out-tok err-buf)))))))
 
-;; Verify zero-write greedy fast-path across vocab sizes {1,3,4,7,8,9,17} using exact v*4 B logit buffers.
+;; Check ties across adjacent blocks and the scalar tail. Oversized vocabularies must fail before reading logits.
+(def- block-winners ((lg int) (sc int) (params int) (out int) (err int)) -> bool (!ffi)
+  (let ((z (ffi-null-ptr)))
+    (ffi-write-f32 lg 1020 8.0)
+    (ffi-write-f32 lg 1024 8.0)
+    (ffi-write-f32 lg 2048 8.0)
+    (and (= (c-sample-core lg 513 z z 0 0 sc 6221 params out err) 0) (= (ffi-read-i32 out 0) 255)
+         (progn (ffi-write-f32 lg 2044 9.0)
+           (and (= (c-sample-core lg 513 z z 0 0 sc 6221 params out err) 0) (= (ffi-read-i32 out 0) 511)))
+         (progn (ffi-write-f32 lg 2048 10.0)
+           (and (= (c-sample-core lg 513 z z 0 0 sc 6221 params out err) 0) (= (ffi-read-i32 out 0) 512)))
+         (= (c-sample-core lg 134217729 z z 0 0 sc 1627389970 params out err) 1))))
+
+;; Verify zero-write greedy sampling with exact v*4 byte logits, including two full blocks and a tail.
 (def- check-greedy-vs ((vs (list i64)) (sc int) (s-buf int) (out-tok int) (err-buf int)) -> bool (!io !ffi)
   (if (null vs)
     t
@@ -622,14 +635,15 @@
                nil
                (let* ((z (ffi-null-ptr))
                       (_ (fill-tie-logits lg 0 v))
-                      (_ (ffi-memset sc 165 207))
+                      (_ (ffi-memset sc 165 6221))
                       (_ (ffi-write-i32 out-tok 0 -1))
-                      (rc (c-sample-core lg v z z 0 0 sc 207 s-buf out-tok err-buf))
+                      (rc (c-sample-core lg v z z 0 0 sc 6221 s-buf out-tok err-buf))
                       (tok (ffi-read-i32 out-tok 0)))
                  (cond
                    ((or (not (fx= rc 0)) (not (fx= tok 0)))
-                    (progn (print-err (cat "[FAIL] greedy -0/+0 tie v=" (cat (str v) (cat " got tok=" (str tok))))) nil))
-                   ((not (check-sc-untouched sc 0 207)) nil)
+                    (progn (print-err (cat "[FAIL] greedy -0/+0 tie v=" (str v) " got tok=" (str tok))) nil))
+                   ((and (= v 513) (not (block-winners lg sc s-buf out-tok err-buf))) nil)
+                   ((not (check-sc-untouched sc 0 6221)) nil)
                    ((and (fx= v 9) (not (check-greedy-v9 sc s-buf out-tok err-buf))) nil)
                    ((not (check-greedy-nonfin v 0 (list 2143289345 2139095041 2139095040 4286578688)
                                               lg sc s-buf out-tok err-buf)) nil)
@@ -646,9 +660,10 @@
 (def- check-sample-fail-closed ((s-buf int) (out-tok int) (err-buf int)) -> bool (!io !ffi)
   (let* ((p "3f800000 40000000")
          (n (len p))
+         (_ (write-sampling s-buf 0.0 0 1.0 0.0 1.0 0 0))
          (ok-hit (fx>= (exec-sample-case -1 p 0 n 2 0 0 0 0 1 s-buf out-tok err-buf nil) 0))
          (bad-tok (fx< (exec-sample-case -1 p 0 n 2 0 0 0 0 0 s-buf out-tok err-buf nil) 0))
-         (bad-rc (fx< (exec-sample-case -1 p 0 n 2 0 0 0 1 1 s-buf out-tok err-buf nil) 0)))
+         (bad-rc (fx< (exec-sample-case -1 p 0 n 2 0 0 0 5 1 s-buf out-tok err-buf nil) 0)))
     (if (and ok-hit bad-tok bad-rc)
       t
       (progn (print-err "[FAIL] sampler oracle fail-closed self-check") nil))))
@@ -664,17 +679,17 @@
            (cnt (if (and (equal (car t0) "COUNT") (fx>= (cdr t1) 0)) (parse-int (car t1)) (cons nil 0))))
       (if (not (and (car cnt) (fx> (cdr cnt) 0)))
         (progn (print-err (cat "[FAIL] sampler bad COUNT header in " path)) 1)
-        (let* ((sc (xalloc 207))
+        (let* ((sc (xalloc 6221))
                (s-buf (xalloc 48))
                (out-tok (xalloc 4))
                (err-buf (xalloc 16))
                (ok
                  (if (or (= sc 0) (= s-buf 0) (= out-tok 0) (= err-buf 0))
                    nil
-                   (let* ((ok1 (run-sample-cases 0 (cdr cnt) raw (cdr t1) n s-buf out-tok err-buf))
+                   (let* ((ok0 (check-sample-fail-closed s-buf out-tok err-buf))
+                          (ok1 (if ok0 (run-sample-cases 0 (cdr cnt) raw (cdr t1) n s-buf out-tok err-buf) nil))
                           (_ (if ok1 (write-sampling s-buf 0.0 0 1.0 0.0 1.0 0 0) nil)))
-                     (and ok1 (check-sample-fail-closed s-buf out-tok err-buf)
-                          (check-greedy-vs (list 1 3 4 7 8 9 17) sc s-buf out-tok err-buf))))))
+                     (and ok1 (check-greedy-vs (list 1 3 4 7 8 9 17 513) sc s-buf out-tok err-buf))))))
           (xfree err-buf)
           (xfree out-tok)
           (xfree s-buf)

@@ -11,6 +11,8 @@
           mk-assigns mk-flags prod-flags base-flags
           host-os-arch host-alien-target host-link-libs host-isa host-isa-feat host-dotprod host-i8mm native-tiers
           opt-list find-lld find-wasm-clang find-wasm-ld wasm-compile-objs build-open-native-pair
+          build-fs-core-pair fs-core-objs build-e10-leaves build-e10-leaves-pfx
+          e10-prof-objs e10-shipping-objs e10-member-names fs-member-names fp-link-a64 fp-link-wasm
           build-metal-native-obj build-metal-e3-obj build-metal-apple-e3-obj open-native-objs
           audit-freestanding-targets obj-symtab-hidden-ok-p find-llvm-bin view-obj layout-obj
           strip-index first-diff at-list compare-verdicts
@@ -27,7 +29,8 @@
   ;; The single file of a one-file group from a suite's suite-inputs table.
   (def input-from ((g str) (t0 (list (pair str (list str))))) -> str
     (let ((fs (inputs-from g t0)))
-      (if (and (pairp fs) (null (cdr fs))) (car fs) (error (cat "input group " (cat g " must list exactly one file"))))))
+      (if (and (pairp fs) (null (cdr fs))) (car fs) (error (cat "input group " (cat g
+          " must list exactly one file"))))))
 
   ;; Checks return their failure count plus one skip mark per [SKIP] line they print (failure counts stay far
   ;; below 2^20).
@@ -182,7 +185,8 @@
   (def- first-wasm-clang ((cands (list str)) (probe str) (obj str)) -> (? str) (!io !exec)
     (cond
       ((null cands) nil)
-      ((fx= (at (sh/exec-cmd (list (car cands) "--target=wasm32-unknown-unknown" "-ffreestanding" "-c" probe "-o" obj) "") 0) 0) (car cands))
+      ((fx= (at (sh/exec-cmd (list (car cands) "--target=wasm32-unknown-unknown" "-ffreestanding" "-c" probe "-o" obj)
+          "") 0) 0) (car cands))
       (t (first-wasm-clang (cdr cands) probe obj))))
 
   ;; The wasm-ld linker: $WASM_LD, else wasm-ld on PATH, else nil.
@@ -190,7 +194,8 @@
 
   ;; Compile each C source for wasm32-unknown-unknown into dir using prefix for object names; returns
   ;; (objects . first failing result or nil).
-  (def wasm-compile-objs ((cl str) (srcs (list str)) (dir str) (prefix str)) -> (pair (list str) (? (vec any))) (!io !fs-ro !exec)
+  (def wasm-compile-objs ((cl str) (srcs (list str)) (dir str) (prefix str)) -> (pair (list str) (? (vec any))) (!io
+      !fs-ro !exec)
     (wasm-objs-loop cl (base-flags) srcs dir prefix nil))
 
   ;; Compile loop for wasm-compile-objs.
@@ -199,7 +204,8 @@
     (if (null srcs)
       (cons (reverse acc) nil)
       (let* ((o (cat dir (cat "/" (cat prefix (cat (sh/basename (car srcs)) ".o")))))
-             (c (sh/exec-cmd (cons cl (append flags (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-O2" "-c" (car srcs) "-o" o))) "")))
+             (c (sh/exec-cmd (cons cl (append flags (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-O2" "-c"
+                 (car srcs) "-o" o))) "")))
         (if (fx= (at c 0) 0) (wasm-objs-loop cl flags (cdr srcs) dir prefix (cons o acc)) (cons nil c)))))
 
   ;; The verdict part of each harness line (dropping its leading record index).
@@ -225,26 +231,33 @@
              (diff (first-diff got want 0)))
         (cond
           ((not (fx= (at r 0) 0))
-           (print-err (cat "[FAIL] " (cat suite (cat " " (cat label (cat " harness exit " (cat (str (at r 0)) (cat ": " (at r 2))))))))) 1)
+           (print-err (cat "[FAIL] " (cat suite (cat " " (cat label (cat " harness exit " (cat (str (at r 0)) (cat ": "
+               (at r 2))))))))) 1)
           ((not (fx= (len got) (len want)))
-           (print-err (cat "[FAIL] " (cat suite (cat " " (cat label (cat ": " (cat (str (len got)) (cat " verdicts for " (cat (str (len want)) " fixtures"))))))))) 1)
+           (print-err (cat "[FAIL] " (cat suite (cat " " (cat label (cat ": " (cat (str (len got)) (cat " verdicts for "
+               (cat (str (len want)) " fixtures"))))))))) 1)
           ((fx>= diff 0)
-           (print-err (cat "[FAIL] " (cat suite (cat " " (cat label (cat ": fixture " (cat (str diff) (cat " C " (cat (at-list got diff) (cat " Alien " (at-list want diff)))))))))))
+           (print-err (cat "[FAIL] " (cat suite (cat " " (cat label (cat ": fixture " (cat (str diff) (cat " C " (cat
+               (at-list got diff) (cat " Alien " (at-list want diff)))))))))))
            1)
-          (t (print (cat "[PASS] " (cat suite (cat " checkers agree " (cat label (cat ": " (cat (str (len want)) " fixtures, same verdict, rule and location"))))))) 0)))))
+          (t (print (cat "[PASS] " (cat suite (cat " checkers agree " (cat label (cat ": " (cat (str (len want))
+              " fixtures, same verdict, rule and location"))))))) 0)))))
 
   ;; One guard-page canary: the harness runs in dir with core dumps disabled and must die with SIGSEGV (139) or
   ;; SIGBUS (135 or 138); returns failures.
   (def canary-run ((suite str) (label str) (dir str) (argv (list str))) -> i64 (!io !exec)
     (let ((rc (at (sh/exec-in-dir dir nil (append (list "sh" "-c" "ulimit -c 0 && exec \"$@\"" "canary") argv) "") 0)))
       (if (or (fx= rc 139) (fx= rc 135) (fx= rc 138))
-        (progn (print (cat "[PASS] " (cat suite (cat " guard canary " (cat label (cat ": the guard page faults (exit " (cat (str rc) ")"))))))) 0)
-        (progn (print-err (cat "[FAIL] " (cat suite (cat " guard canary " (cat label (cat ": exit " (cat (str rc) ", want a fault on the guard page"))))))) 1))))
+        (progn (print (cat "[PASS] " (cat suite (cat " guard canary " (cat label (cat ": the guard page faults (exit "
+            (cat (str rc) ")"))))))) 0)
+        (progn (print-err (cat "[FAIL] " (cat suite (cat " guard canary " (cat label (cat ": exit " (cat (str rc)
+            ", want a fault on the guard page"))))))) 1))))
 
   ;; The source with its single occurrence of old replaced by new, or nil when old does not occur exactly once.
   (def mutate-source ((src str) (old str) (new str)) -> (? str)
     (let ((i (string-find src old 0)))
-      (if (or (fx< i 0) (fx>= (string-find src old (fx+ i 1)) 0)) nil (cat (sub src 0 i) (cat new (sub src (fx+ i (len old)) (len src)))))))
+      (if (or (fx< i 0) (fx>= (string-find src old (fx+ i 1)) 0)) nil (cat (sub src 0 i) (cat new (sub src (fx+ i (len
+          old)) (len src)))))))
 
   ;; The failures of one validator mutant's run: 0 only when the harness completed and reported a record whose
   ;; verdict differs from the expected one (exit 1 with its record line); a pass, a crash or any other exit fails.
@@ -253,8 +266,10 @@
       (cond
         ((and (fx= rc 1) (s/contains (at r 2) "[FAIL] format harness: record")) 0)
         ((fx= rc 0) (print-err (cat "[FAIL] " (cat what " survives: no fixture detects it"))) 1)
-        ((fx>= rc 128) (print-err (cat "[FAIL] " (cat what (cat " crashed the harness (exit " (cat (str rc) "): a mutation must change a verdict"))))) 1)
-        (t (print-err (cat "[FAIL] " (cat what (cat " ended the harness with exit " (cat (str rc) (cat ": " (at r 2))))))) 1))))
+        ((fx>= rc 128) (print-err (cat "[FAIL] " (cat what (cat " crashed the harness (exit " (cat (str rc)
+            "): a mutation must change a verdict"))))) 1)
+        (t (print-err (cat "[FAIL] " (cat what (cat " ended the harness with exit " (cat (str rc) (cat ": " (at r
+            2))))))) 1))))
 
   ;; The systemd-run prefix that caps a child's memory at 4 GiB, or nil when the host cannot run it.
   (def memory-cap () -> (list str) (!io !fs-ro !exec)
@@ -262,9 +277,11 @@
       (if (and (not (null sr)) (fx= (at (sh/exec-cmd (append argv (list "true")) "") 0) 0)) argv nil)))
 
   ;; Check that every (name . value) in consts and every AMPK_CHK_<name> in rules matches hdr-text; returns failures.
-  (def check-header-constants ((suite str) (hdr-text str) (consts (list (pair str i64))) (rules (list (pair str i64)))) -> i64 !io
+  (def check-header-constants ((suite str) (hdr-text str) (consts (list (pair str i64))) (rules (list (pair str i64))))
+      -> i64 !io
     (let ((bad (fx+ (constants-loop suite hdr-text consts "") (constants-loop suite hdr-text rules "AMPK_CHK_"))))
-      (if (fx= bad 0) (print (cat "[PASS] " (cat suite " constants: the packer, the checker and the fixtures use the C header's values"))) nil)
+      (if (fx= bad 0) (print (cat "[PASS] " (cat suite
+          " constants: the packer, the checker and the fixtures use the C header's values"))) nil)
       bad))
 
   ;; Compare each (name . value) with the C header text.
@@ -274,7 +291,8 @@
       (let* ((name (cat prefix (car (car cs)))) (v (header-value h name)))
         (fx+ (if (fx= v (cdr (car cs)))
                0
-               (progn (print-err (cat "[FAIL] " (cat suite (cat " constants: " (cat name (cat " is " (cat (str v) (cat " in the header, " (str (cdr (car cs)))))))))) ) 1))
+               (progn (print-err (cat "[FAIL] " (cat suite (cat " constants: " (cat name (cat " is " (cat (str v) (cat
+                   " in the header, " (str (cdr (car cs)))))))))) ) 1))
              (constants-loop suite h (cdr cs) prefix)))))
 
   ;; The value a C header gives a name ("#define NAME v" or "NAME = v", decimal or hex), or -1 when absent.
@@ -381,9 +399,11 @@
   (def- insn-skip ((b str) (i i64) (n i64)) -> i64
     (let ((op (byte b i)) (j (fx+ i 1)))
       (cond
-        ((or (fx<= op 1) (fx= op 5) (fx= op 11) (fx= op 15) (fx= op 26) (fx= op 27) (fx= op 209) (and (fx>= op 69) (fx<= op 196))) j)
+        ((or (fx<= op 1) (fx= op 5) (fx= op 11) (fx= op 15) (fx= op 26) (fx= op 27) (fx= op 209) (and (fx>= op 69) (fx<=
+            op 196))) j)
         ((and (fx>= op 2) (fx<= op 4)) (blocktype-skip b j n))
-        ((or (fx= op 12) (fx= op 13) (fx= op 16) (fx= op 18) (and (fx>= op 32) (fx<= op 38)) (and (fx>= op 63) (fx<= op 66)) (fx= op 210))
+        ((or (fx= op 12) (fx= op 13) (fx= op 16) (fx= op 18) (and (fx>= op 32) (fx<= op 38)) (and (fx>= op 63) (fx<= op
+            66)) (fx= op 210))
          (leb-skip b j n 0))
         ((or (fx= op 17) (fx= op 19)) (leb2-skip b j n))
         ((fx= op 14) (br-table-skip b j n))
@@ -471,10 +491,99 @@
                                  "--out-obj" obj) "")))
       (if (fx= (at r 0) 0) obj (error (cat "slab layout " tgt ": " (at r 1) (at r 2))))))
 
-  ;; Return the built freestanding native object paths in archive order.
-  (def open-native-objs ((dir str)) -> (list str)
+  ;; Map mlm target string to Wave E10 Alien-S --target string.
+  (def- e10-target ((tgt str)) -> str
+    (cond
+      ((or (equal tgt "x86_64-linux") (equal tgt "x86-64-linux") (equal tgt "x86-64-none")) "x86-64-none")
+      ((or (equal tgt "aarch64-linux") (equal tgt "aarch64-none")) "aarch64-none")
+      ((or (equal tgt "aarch64-apple-darwin") (equal tgt "aarch64-apple-ios")
+           (equal tgt "aarch64-apple-ios-sim") (equal tgt "aarch64-apple-none")) tgt)
+      ((or (equal tgt "wasm32") (equal tgt "wasm32-none")) "wasm32-none")
+      (t "")))
+
+  ;; Return all ten freestanding Alien-S archive member names in build/ml_mobile/libampk.a.
+  (def fs-member-names () -> (list str)
+    (append (list "open_native_fits.o" "open_native_proc.o" "metal_meta_native.o"
+                  "metal_e3_native.o" "host_e3_native.o" "ampk_view_s.o")
+            (e10-member-names)))
+
+  ;; Use the link list itself for both the member and binding audits.
+  (def e10-member-names () -> (list str)
+    (e10-paths "" (e10-specs-for "all")))
+
+  ;; Return Wave E10 (src qdef basename) specs for profile ("all", "shipping", "text", "scalar", "vision", "speech").
+  (def- e10-specs-for ((prof str)) -> (list (list str))
+    (let ((sc (list "lib/ml_mobile_scalar_native.aln" "xa-mlm-scalar-e10-src" "scalar_e10_native.o"))
+          (sm (list "lib/ml_mobile_sample_native.aln" "xa-mlm-sample-e10-src" "sample_e10_native.o"))
+          (ma (list "lib/ml_mobile_math_native.aln" "xa-mlm-math-e10-src" "math_e10_native.o"))
+          (vi (list "lib/ml_mobile_vision_native.aln" "xa-mlm-vision-e10-src" "vision_e10_native.o")))
+      (cond
+        ((equal prof "scalar") (list sc ma))
+        ((or (equal prof "text") (equal prof "speech")) (list sc ma sm))
+        (t (list sc ma sm vi)))))
+
+  ;; Compile one list of Wave E10 leaves into dir with filename prefix pfx; returns (rc-vec . objs).
+  (def- build-e10-loop ((specs (list (list str))) (etgt str) (dir str) (pfx str) (acc (list str)))
+    -> (pair (vec any) (list str)) (!io !fs-ro !exec)
+    (if (null specs)
+      (cons (vec 0 "" "") (reverse acc))
+      (let* ((sp (car specs))
+             (out (cat dir (cat "/" (cat pfx (nth 2 sp)))))
+             (minos (cond ((s/starts-with etgt "aarch64-apple-ios") (list "--minos" "15.0"))
+                          ((equal etgt "aarch64-apple-darwin") (list "--minos" "14.0")) (t nil)))
+             (args (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" etgt "--hidden" "-Os"
+                         "--file" (nth 0 sp) "--quoted-def" (nth 1 sp) "--out-obj" out))
+             (r (sh/exec-cmd (append args minos) "")))
+        (if (fx= (at r 0) 0)
+          (build-e10-loop (cdr specs) etgt dir pfx (cons out acc))
+          (cons r nil)))))
+
+  ;; Build Wave E10 FP/SIMD leaves with prefix pfx for target tgt and profile prof into dir; returns (rc-vec . objs).
+  (def build-e10-leaves-pfx ((tgt str) (prof str) (dir str) (pfx str)) -> (pair (vec any) (list str)) (!io !fs-ro !exec)
+    (let ((etgt (e10-target tgt)))
+      (if (fx= (len etgt) 0)
+        (cons (vec 1 "" (cat "unsupported E10 target: " tgt)) nil)
+        (build-e10-loop (e10-specs-for prof) etgt dir pfx nil))))
+
+  ;; Build Wave E10 FP/SIMD leaf objects for target tgt and profile prof into dir; returns (rc-vec . objs).
+  (def build-e10-leaves ((tgt str) (prof str) (dir str)) -> (pair (vec any) (list str)) (!io !fs-ro !exec)
+    (build-e10-leaves-pfx tgt prof dir ""))
+
+  ;; Derive link paths from the same specs that produced them.
+  (def- e10-paths ((dir str) (specs (list (list str)))) -> (list str)
+    (if (null specs) nil (cons (sh/path-join dir (nth 2 (car specs))) (e10-paths dir (cdr specs)))))
+
+  ;; Reuse the full build across footprint links.
+  (def e10-shipping-objs ((dir str)) -> (list str)
+    (e10-paths dir (e10-specs-for "shipping")))
+
+  ;; Shipping order: scalar, math, sample, vision.
+  (def e10-prof-objs ((e10 (list str)) (prof str)) -> (list str)
+    (cond
+      ((equal prof "kernels") (list (car e10) (nth 1 e10)))
+      ((or (equal prof "text") (equal prof "speech")) (list (car e10) (nth 1 e10) (nth 2 e10)))
+      (t e10)))
+
+  ;; Link one stripped AArch64 footprint .so with optional core fs objs and Wave E10 profile objs.
+  (def fp-link-a64 ((lld str) (out str) (fsc (list str)) (e10 (list str)) (prof str) (objs (list str)))
+    -> (vec any) (!io !fs-ro !exec)
+    (let ((all (append fsc (append (e10-prof-objs e10 prof) objs))))
+      (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" out) all)) "")))
+
+  ;; Link one stripped Wasm32 footprint .wasm with exports, C objs, and Wave E10 profile objs.
+  (def fp-link-wasm ((wbase (list str)) (exps (list str)) (out str) (objs (list str))
+                     (e10 (list str)) (prof str)) -> (vec any) (!io !fs-ro !exec)
+    (let ((all (append objs (e10-prof-objs e10 prof))))
+      (sh/exec-cmd (append (append wbase exps) (cons "-o" (cons out all))) "")))
+
+  ;; Return the six core freestanding native object paths (open, metal, host, PLAN geometry) in dir.
+  (def fs-core-objs ((dir str)) -> (list str)
     (list (cat dir "/open_native_fits.o") (cat dir "/open_native_proc.o") (cat dir "/metal_meta_native.o")
           (cat dir "/metal_e3_native.o") (cat dir "/host_e3_native.o") (cat dir "/ampk_view_s.o")))
+
+  ;; Hosted integration tests link all the same native objects as the archive.
+  (def open-native-objs ((dir str)) -> (list str)
+    (append (fs-core-objs dir) (e10-paths dir (e10-specs-for "all"))))
 
   ;; Compile freestanding Typed Alien-S metal_meta_native.o from src for target tgt into out.
   (def build-metal-native-obj ((src str) (tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
@@ -483,11 +592,12 @@
   ;; Compile freestanding Typed Alien-S metal_e3_native.o (portable) or metal_apple_e3_native.o (Apple probes/ops).
   (def build-metal-e3-obj ((tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
     (build-open-leaf-one "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" tgt out))
+  ;; Build the Apple-only Metal probes separately from the portable metadata leaf.
   (def build-metal-apple-e3-obj ((tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
     (build-open-leaf-one "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-apple-src" tgt out))
 
-  ;; Compile all portable freestanding Typed Alien-S native objects into dir for target tgt.
-  (def build-open-native-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
+  ;; Compile only the six core portable freestanding Typed Alien-S native objects into dir for target tgt.
+  (def build-fs-core-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
     (let* ((r1 (build-open-leaf-one src "xa-mlm-open-fits-src" tgt (cat dir "/open_native_fits.o")))
            (r2 (if (fx= (at r1 0) 0)
                  (build-open-leaf-one src "xa-mlm-open-proc-src" tgt (cat dir "/open_native_proc.o")) r1))
@@ -500,17 +610,25 @@
         (build-open-leaf-one "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-view-src" tgt (cat dir "/ampk_view_s.o"))
         r5)))
 
-  ;; Locate an LLVM binutil via env-var override, PATH, system PATH, or /opt/llvm/bin; returns path or nil.
+  ;; Compile ten freestanding objects (6 core + 4 FP/SIMD) into dir for target tgt.
+  (def build-open-native-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
+    (let ((r (build-fs-core-pair src msrc tgt dir)))
+      (if (fx= (at r 0) 0) (car (build-e10-leaves tgt "all" dir)) r)))
+
+  ;; Locate an LLVM binutil via env-var override, PATH, system PATH, $LLVM_BIN, or /opt/llvm/bin; returns path or nil.
   (def find-llvm-bin ((env-name str) (name str)) -> (? str) (!fs-ro !exec)
-    (let ((ev (if (fx> (len env-name) 0) (sh/getenv-or env-name "") ""))
-          (pw (sh/which name))
-          (sw (sh/sys-which name))
-          (opt (cat "/opt/llvm/bin/" name)))
+    (let* ((ev (if (fx> (len env-name) 0) (sh/getenv-or env-name "") ""))
+           (pw (sh/which name))
+           (sw (sh/sys-which name))
+           (lb (sh/getenv-or "LLVM_BIN" ""))
+           (lbp (if (fx> (len lb) 0) (cat lb (cat "/" name)) ""))
+           (opt (cat "/opt/llvm/bin/" name)))
       (cond
         ((and (fx> (len ev) 0) (sh/exec-p ev)) ev)
         ((and (fx> (len ev) 0) (not (null (sh/which ev)))) (sh/which ev))
         ((not (null pw)) pw)
         ((not (null sw)) sw)
+        ((and (fx> (len lbp) 0) (sh/exec-p lbp)) lbp)
         ((sh/exec-p opt) opt)
         (t nil))))
 
@@ -556,10 +674,15 @@
     (or (fx= c 32) (fx= c 9) (fx= c 44) (fx= c 40) (fx= c 41)
         (fx= c 91) (fx= c 93) (fx= c 123) (fx= c 125) (fx= c 33) (fx= c 58)))
 
-  ;; True iff lowercased x86-64 register atom is a scalar GP / %rip / %cs register (rejects xmm/ymm/zmm/mm/k/tmm/st/fs/gs).
+  ;; True iff lowercased x86-64 register atom is a scalar GP / %rip / %cs register (rejects
+  ;; xmm/ymm/zmm/mm/k/tmm/st/fs/gs).
   (def- x64-gp-reg-p ((tok str)) -> bool
     (s/contains
-      " %rax %rbx %rcx %rdx %rsi %rdi %rbp %rsp %r8 %r9 %r10 %r11 %r12 %r13 %r14 %r15 %eax %ebx %ecx %edx %esi %edi %ebp %esp %r8d %r9d %r10d %r11d %r12d %r13d %r14d %r15d %ax %bx %cx %dx %si %di %bp %sp %r8w %r9w %r10w %r11w %r12w %r13w %r14w %r15w %al %bl %cl %dl %ah %bh %ch %dh %sil %dil %bpl %spl %r8b %r9b %r10b %r11b %r12b %r13b %r14b %r15b %rip %cs "
+      (cat " %rax %rbx %rcx %rdx %rsi %rdi %rbp %rsp %r8 %r9 %r10 %r11 %r12 %r13 %r14"
+           " %r15 %eax %ebx %ecx %edx %esi %edi %ebp %esp %r8d %r9d %r10d %r11d %r12d"
+           " %r13d %r14d %r15d %ax %bx %cx %dx %si %di %bp %sp %r8w %r9w %r10w %r11w"
+           " %r12w %r13w %r14w %r15w %al %bl %cl %dl %ah %bh %ch %dh %sil %dil %bpl"
+           " %spl %r8b %r9b %r10b %r11b %r12b %r13b %r14b %r15b %rip %cs ")
       (cat " " (cat tok " "))))
 
   ;; True iff lowercased atom is a valid signed/unsigned immediate, displacement, or branch target address.
@@ -589,7 +712,8 @@
         ((fx<= n 0) nil)
         ((and (fx>= n 2) (or (fx= (byte tok 0) 120) (fx= (byte tok 0) 119)) (digits-le-p tok 1 n 0 30)) t)
         ((s/contains
-           " sp wsp xzr wzr lr fp lsl lsr asr ror uxtb uxth uxtw uxtx sxtb sxth sxtw sxtx eq ne cs hs cc lo mi pl vs vc hi ls ge lt gt le al nv "
+           (cat " sp wsp xzr wzr lr fp lsl lsr asr ror uxtb uxth uxtw uxtx sxtb sxth sxtw"
+                " sxtx eq ne cs hs cc lo mi pl vs vc hi ls ge lt gt le al nv ")
            (cat " " (cat tok " ")))
          t)
         (t (imm-atom-p tok nil)))))
@@ -667,7 +791,8 @@
           ((and (fx>= c 65) (fx<= c 70)) (parse-hex-u64 s0 (fx+ i 1) n (fx+ (fxshl acc 4) (fx- c 55))))
           (t -1)))))
 
-  ;; Count decoded instruction bytes in the raw-bytes column between ':' and '\t' of llvm-objdump -d --disassemble-zeroes.
+  ;; Count decoded instruction bytes in the raw-bytes column between ':' and '\t' of llvm-objdump -d
+  ;; --disassemble-zeroes.
   ;; x86-64: each token is 2 hex chars (1 byte); AArch64: single 8-hex-char word (4 bytes). Returns -1 if malformed.
   (def- raw-insn-bytes-len ((raw str) (is-x64 bool)) -> i64
     (let ((toks (s/split-ws (s/trim raw))))
@@ -943,7 +1068,8 @@
           (elf64-find-global-sym b soff sent (fx/ ssz sent) 1 toff stroff soff)))))
 
   ;; Recursive search for first STB_GLOBAL entry in ELF64 symtab.
-  (def- elf64-find-global-sym ((b str) (off i64) (ent i64) (cnt i64) (i i64) (toff i64) (stroff i64) (sym0 i64)) -> (list i64)
+  (def- elf64-find-global-sym ((b str) (off i64) (ent i64) (cnt i64) (i i64) (toff i64) (stroff i64) (sym0 i64)) ->
+      (list i64)
     (if (fx>= i cnt)
       nil
       (let* ((p (fx+ off (fx* i ent)))
@@ -1072,7 +1198,7 @@
            (r5 (if (fx= (at r4 0) 0)
                  (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                     "--src" src "--quoted-def" "xa-mlm-open-fits-src"
-                                    "--target" "aarch64-none" "--format" "elf64" "--visibility" "hidden" "--out" a64) "")
+                                  "--target" "aarch64-none" "--format" "elf64" "--visibility" "hidden" "--out" a64) "")
                  r4)))
       (if (not (fx= (at r5 0) 0))
         nil
@@ -1124,7 +1250,8 @@
   ;; Verify one built freestanding object has 0 UND symbols, 0 relocations, 0 FP/SIMD/SVE/unknown instructions
   ;; (fail-closed scalar-int + scalar-operand allowlist), binary-verified hidden visibility, and exact Mach-O
   ;; LC_BUILD_VERSION (for Apple targets). Returns (fails . skips).
-  (def- check-fs-obj ((src str) (tgt str) (obj str) (lnm (? str)) (gnm (? str)) (lod (? str))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (def- check-fs-obj ((src str) (tgt str) (obj str) (lnm (? str)) (gnm (? str)) (lod (? str))) -> (pair i64 i64) (!io
+      !fs-ro !exec)
     (let* ((r (check-fs-obj-raw tgt obj lnm gnm lod))
            (und-bad (fx> (nth 0 r) 0))
            (fp-bad (fx> (nth 1 r) 0))
@@ -1137,7 +1264,8 @@
       (if fp-bad (print-err (cat "[FAIL] freestanding disallowed/FP/SIMD instruction in " (cat src (cat " " tgt)))) nil)
       (if vis-bad (print-err (cat "[FAIL] freestanding non-hidden global symbol in " (cat src (cat " " tgt)))) nil)
       (if rel-bad (print-err (cat "[FAIL] freestanding unexpected relocation in " (cat src (cat " " tgt)))) nil)
-      (if macho-bad (print-err (cat "[FAIL] freestanding Mach-O platform/minos mismatch in " (cat src (cat " " tgt)))) nil)
+      (if macho-bad (print-err (cat "[FAIL] freestanding Mach-O platform/minos mismatch in " (cat src (cat " " tgt))))
+          nil)
       (cons f sk)))
 
   ;; True when b is a valid Mach-O 64 MH_OBJECT for the requested arch with exact header flags word `want-flags`.
@@ -1197,7 +1325,7 @@
   ;; Returns (fails . skips).
   (def- fs-macho-dead-strip-check ((src str) (dir str) (lnm (? str)) (lod (? str)))
     -> (pair i64 i64) (!io !fs !fs-ro !exec)
-    (let ((lld (sh/sys-which "ld64.lld"))
+    (let ((lld (find-llvm-bin "LD64_LLD" "ld64.lld"))
           (cc (sh/sys-which "clang")))
       (if (or (null lld) (null cc) (null lnm) (null lod))
         (progn
@@ -1365,6 +1493,7 @@
   ;; Number of memory.grow instructions in a WebAssembly binary module's code, decoded without any external tool, or
   ;; -1 when the module (magic, version, sections, bodies, instruction immediates) does not decode.
   (def wasm-mem-grow-count ((b str)) -> i64
-    (if (or (fx< (len b) 8) (not (equal (sub b 0 8) (bytes-concat (list (bytes-byte 0) "asm" (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))))
+    (if (or (fx< (len b) 8) (not (equal (sub b 0 8) (bytes-concat (list (bytes-byte 0) "asm" (bytes-byte 1) (bytes-byte
+        0) (bytes-byte 0) (bytes-byte 0))))))
       -1
       (sections-grows b 8 (len b) 0))))

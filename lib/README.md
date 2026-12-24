@@ -1373,15 +1373,18 @@ Opt-in full-stack machine learning extension under `lib/ml/` (with optional nati
 
 ### `ml_mobile`
 
-28 opt-in modules of the [on-device ML runtime](../docs/designs/ml/alien-ml-mobile-design.md) (22 pure
-`--caps none --strict-types` modules plus `open_native` and `metal_native` (freestanding Typed Alien-S
-`--strict-unpriv`), `pack_io_common` (`!fs,!fs-ro`), `gguf_pack_io` (`!fs,!fs-ro`),
-`whisper_pack_io` (`!fs,!fs-ro`), and `rt` (`!ffi`)), separate from the `ml.*` extension:
+The [on-device ML runtime](../docs/designs/ml/alien-ml-mobile-design.md) is separate from the `ml.*` extension.
+Its pure modules use `--caps none --strict-types`. The packer I/O modules use `!fs,!fs-ro` and `rt` uses `!ffi`.
+Native builds use `--strict-unpriv` for integer-only leaves and `--allow-fp-simd` for floating-point kernels.
 
 - References, Alien-native kernels & Unicode tables (8): [`ml_mobile.ref_numerics`](ml_mobile/ref_numerics.aln) (CPU numerics contract), [`ml_mobile.kernels_q8`](ml_mobile/kernels_q8.aln) (pure Alien-native `Q8_0` Layout-0 dot product and GEMV kernels with native `f16-bits->f32` widening and 4-wide `i32-vec` SIMD), [`ml_mobile.ref_layout`](ml_mobile/ref_layout.aln) (layout 1/2/3 repacking), [`ml_mobile.ref_sample`](ml_mobile/ref_sample.aln) (binary64 Philox sampler), [`ml_mobile.tok_unicode`](ml_mobile/tok_unicode.aln) (pinned Unicode category ranges), [`ml_mobile.ref_tok`](ml_mobile/ref_tok.aln) (byte-level BPE & pre-tokenizer reference), [`ml_mobile.ref_speech`](ml_mobile/ref_speech.aln) (bit-exact Whisper STFT/mel/conv/attention/logit-rules & Silero VAD v5 LSTM reference), [`ml_mobile.ref_vision`](ml_mobile/ref_vision.aln) (bit-exact AMPK-RS1 fixed-point resize, SigLIP/CLIP vision ops and an IMAGE_ENCODE plan interpreter).
 - AMPK container & plan validators (5): [`ml_mobile.ampk_defs`](ml_mobile/ampk_defs.aln), [`ml_mobile.ampk_format`](ml_mobile/ampk_format.aln), [`ml_mobile.ampk_check`](ml_mobile/ampk_check.aln), [`ml_mobile.ampk_plan_check`](ml_mobile/ampk_plan_check.aln), [`ml_mobile.ampk_plan_ops_check`](ml_mobile/ampk_plan_ops_check.aln).
 - Streaming GGUF/ggml/safetensors packers & planner (9): [`ml_mobile.pack_io_common`](ml_mobile/pack_io_common.aln) (shared streaming XXH64 and bounded `fd-pread`/`fd-pwrite`/atomic-rename I/O helpers), [`ml_mobile.gguf_stream`](ml_mobile/gguf_stream.aln), [`ml_mobile.packer_plan`](ml_mobile/packer_plan.aln), [`ml_mobile.gguf_pack_io`](ml_mobile/gguf_pack_io.aln) (`fd-pread`/`fd-pwrite` bounded-memory streaming file packer, plus the file-backed `.safetensors` vision entry point for checkpoints above the 64 MiB `read-file` limit), [`ml_mobile.ggml_stream`](ml_mobile/ggml_stream.aln) (streaming whisper.cpp ggml reader/writer), [`ml_mobile.packer_speech`](ml_mobile/packer_speech.aln) (Whisper + Silero VAD v5 ggml-to-AMPK packer), [`ml_mobile.whisper_pack_io`](ml_mobile/whisper_pack_io.aln) (standalone opt-in bounded-memory tiled `fd-pread`/`fd-pwrite` Whisper file packer for > 64 MiB checkpoints and tensors, tiny through large-v3-turbo), [`ml_mobile.safetensors_stream`](ml_mobile/safetensors_stream.aln) (strict streaming `.safetensors` reader/writer, exact F16/BF16 widening and the GGUF reference Q8_0 quantizer), [`ml_mobile.packer_vision`](ml_mobile/packer_vision.aln) (SigLIP base patch16 224 + CLIP ViT-B/32 `.safetensors`-to-AMPK packer).
 - Extracted Lean 4 contract sources (3): [`ml_mobile.verify_quant`](ml_mobile/verify_quant.aln), [`ml_mobile.verify_layout`](ml_mobile/verify_layout.aln), [`ml_mobile.verify_plan`](ml_mobile/verify_plan.aln).
+- Floating-point and SIMD leaves (4): [`ml_mobile_sample_native`](ml_mobile_sample_native.aln) selects tokens,
+  [`ml_mobile_scalar_native`](ml_mobile_scalar_native.aln) handles scalar-tier kernels,
+  [`ml_mobile_vision_native`](ml_mobile_vision_native.aln) processes images and pools embeddings, and
+  [`ml_mobile_math_native`](ml_mobile_math_native.aln) supplies binary32 math for inference and Metal parity checks.
 - Native FFI bindings & freestanding Typed Alien-S leaves (5): [`ml_mobile.rt`](ml_mobile/rt.aln)
   (generation-checked handle-table FFI over `libampk.a`, `--caps ffi`),
   [`ml_mobile.open_native`](ml_mobile/open_native.aln) (freestanding Typed Alien-S `--strict-unpriv` six-region
