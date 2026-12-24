@@ -444,7 +444,8 @@
 
 ;; Run ampk_sample_core on one parsed CASE with exact-size libc buffers; returns next pos or -1.
 (def- exec-sample-case ((idx i64) (s str) (p0 i64) (n i64) (v i64) (hm i64) (hl i64) (p64 int)
-                        (exp-rc i64) (exp-tok i64) (s-buf int) (out-tok int) (err-buf int)) -> i64 (!io !ffi)
+                        (exp-rc i64) (exp-tok i64) (s-buf int) (out-tok int) (err-buf int) (verbose bool)) -> i64
+  (!io !ffi)
   (let* ((sc-sz (fx+ (fx* 12 v) (fxshr (fx+ v 7) 3)))
          (logits (xalloc (fx* v 4)))
          (mask (if (fx= hm 1) (xalloc (fxshr (fx+ v 7) 3)) 0))
@@ -455,12 +456,12 @@
                         (or (fx= hl 0) (not (= hist 0)))))
          (res
            (if (not alloc-ok)
-             (progn (print-err (cat "[FAIL] sampler OOM at case " (str idx))) -1)
+             (progn (if verbose (print-err (cat "[FAIL] sampler OOM at case " (str idx))) nil) -1)
              (let* ((p1 (read-logits s p0 n 0 v logits))
                     (p2 (cond ((fx< p1 0) -1) ((fx= hm 0) p1) (t (read-mask s p1 n 0 v mask))))
                     (p3 (if (fx< p2 0) -1 (read-hist s p2 n 0 hl hist))))
                (if (fx< p3 0)
-                 (progn (print-err (cat "[FAIL] sampler bad payload at case " (str idx))) -1)
+                 (progn (if verbose (print-err (cat "[FAIL] sampler bad payload at case " (str idx))) nil) -1)
                  (let* ((_ (ffi-write-i32 out-tok 0 -1))
                         (mptr (if (fx= hm 0) (ffi-null-ptr) mask))
                         (hptr (if (fx= hl 0) (ffi-null-ptr) hist))
@@ -468,12 +469,14 @@
                         (got-tok (ffi-read-i32 out-tok 0)))
                    (if (or (not (fx= rc exp-rc)) (and (fx= rc 0) (not (fx= got-tok exp-tok))))
                      (progn
-                       (print-err (cat "[FAIL] sampler case "
-                                       (cat (str idx) (cat ": got rc=" (cat (str rc) (cat " tok="
-                                            (cat (str got-tok) (cat " want rc=" (cat (str exp-rc)
-                                                 (cat " tok=" (str exp-tok))))))))))))
+                       (if verbose
+                         (print-err (cat "[FAIL] sampler case "
+                                         (cat (str idx) (cat ": got rc=" (cat (str rc) (cat " tok="
+                                              (cat (str got-tok) (cat " want rc=" (cat (str exp-rc)
+                                                   (cat " tok=" (str exp-tok)))))))))))
+                         nil)
                        -1)
-                     p3))))))
+                     p3)))))))
     (xfree scratch)
     (xfree hist)
     (xfree mask)
@@ -513,7 +516,7 @@
             (write-sampling s-buf (cdr temp) (cdr top-k) (cdr top-p) (cdr min-p) (cdr rp) (cdr s-lo) (cdr s-hi))
             (exec-sample-case idx s p0 n (cdr vocab) (cdr hmask) (cdr hlen)
                               (+ (* (cdr p-hi) 4294967296) (cdr p-lo))
-                              (cdr exp-rc) (cdr exp-tok) s-buf out-tok err-buf)))))))
+                              (cdr exp-rc) (cdr exp-tok) s-buf out-tok err-buf t)))))))
 
 ;; Loop through all count cases in sampler_vectors.txt and confirm no trailing tokens remain.
 (def- run-sample-cases ((i i64) (cnt i64) (s str) (pos i64) (n i64) (s-buf int) (out-tok int) (err-buf int))
@@ -639,6 +642,17 @@
   (let ((st (sys-stat path)))
     (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (fx= (c-access path 4) 0))))
 
+;; Self-check that exec-sample-case returns < 0 on token or rc mismatch (guards against silent-pass bugs).
+(def- check-sample-fail-closed ((s-buf int) (out-tok int) (err-buf int)) -> bool (!io !ffi)
+  (let* ((p "3f800000 40000000")
+         (n (len p))
+         (ok-hit (fx>= (exec-sample-case -1 p 0 n 2 0 0 0 0 1 s-buf out-tok err-buf nil) 0))
+         (bad-tok (fx< (exec-sample-case -1 p 0 n 2 0 0 0 0 0 s-buf out-tok err-buf nil) 0))
+         (bad-rc (fx< (exec-sample-case -1 p 0 n 2 0 0 0 1 1 s-buf out-tok err-buf nil) 0)))
+    (if (and ok-hit bad-tok bad-rc)
+      t
+      (progn (print-err "[FAIL] sampler oracle fail-closed self-check") nil))))
+
 ;; --sample mode: verify every vector in sampler_vectors.txt and zero-write greedy fast-path invariants.
 (def- run-sample ((path str)) -> i64 (!io !fs-ro !ffi)
   (if (not (regular-readable-p path))
@@ -659,7 +673,8 @@
                    nil
                    (let* ((ok1 (run-sample-cases 0 (cdr cnt) raw (cdr t1) n s-buf out-tok err-buf))
                           (_ (if ok1 (write-sampling s-buf 0.0 0 1.0 0.0 1.0 0 0) nil)))
-                     (and ok1 (check-greedy-vs (list 1 3 4 7 8 9 17) sc s-buf out-tok err-buf))))))
+                     (and ok1 (check-sample-fail-closed s-buf out-tok err-buf)
+                          (check-greedy-vs (list 1 3 4 7 8 9 17) sc s-buf out-tok err-buf))))))
           (xfree err-buf)
           (xfree out-tok)
           (xfree s-buf)
