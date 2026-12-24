@@ -2175,7 +2175,7 @@
                   (list op (get lmap (nth 1 ins))))
                  ((and (or (fx= op 5) (fx= op 6)) (stringp (nth 2 ins)) (has lmap (nth 2 ins)))
                   (list op (nth 1 ins) (get lmap (nth 2 ins))))
-                 ((and (or (fx= op 15) (fx= op 16) (fx= op 180)) (stringp (nth 2 ins)) (has lmap (nth 2 ins)))
+                 ((and (or (fx= op 15) (fx= op 16) (fx= op 180) (fx= op 420)) (stringp (nth 2 ins)) (has lmap (nth 2 ins)))
                   (error (cat "xa-md-intern-local-lbls: RIP-relative ref to internal label " (cat (nth 2 ins) (cat " in " fname)))))
                  ((and (or (fx= op 17) (fx= op 47)) (stringp (nth 1 ins)) (has lmap (nth 1 ins)))
                   (error (cat "xa-md-intern-local-lbls: RIP-relative/quad ref to internal label " (cat (nth 1 ins) (cat " in " fname)))))
@@ -2195,7 +2195,7 @@
 
 ;; True when `ins` is a RIP-relative/quad op (15/16/17/47/180) carrying a numeric local label ID (including op 47 base label).
 (def xa-md-rip-num-lbl-p (ins op)
-  (or (and (or (fx= op 15) (fx= op 16) (fx= op 180)) (numberp (nth 2 ins)))
+  (or (and (or (fx= op 15) (fx= op 16) (fx= op 180) (fx= op 420)) (numberp (nth 2 ins)))
       (and (or (fx= op 17) (fx= op 47)) (numberp (nth 1 ins)))
       (and (fx= op 47) (pairp (cdr (cdr ins))) (numberp (nth 2 ins)))))
 

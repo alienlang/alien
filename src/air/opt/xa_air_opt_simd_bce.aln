@@ -1948,7 +1948,7 @@
   (xa-air-sbce-a64-base-ptr-ir-ex ir nil t))
 
 ;;; ============================================================================
-;;; 5. Wave-4K: x86-64 AVX2 Memory-Operand Op (419) and Adjacent Folding
+;;; 5. Wave-4K: x86-64 AVX2 Memory-Operand Op (419), RIP Broadcast (420), and Adjacent Folding
 ;;; ============================================================================
 
 ;; True when op-419 `kind` is an FMA3 variant (`6..8` `ps` or `18..20` `pd`) that also reads `dst`.
@@ -2051,6 +2051,193 @@
            (tail (if (xa-op419-cmp-p k) (cat ", " (cat (str (xa-op419-cmp-imm sub)) "\n")) "\n")))
       (xa-cat5 (cat mn sfx) (xa-ymm-name d) ", " (xa-cat4 (xa-ymm-name s1) ", " mem tail) ""))))
 
+;; Packed 5-byte VEX3 + opcode + ModRM header for `vbroadcast-yrip` `(420 ymm lbl kind)`, failing closed on invalid `ymm`/`kind`.
+(def- xa-vbcast-yrip-hdr ((ymm i64) kind) -> i64
+  (let* ((y (xa-chk-reg16 ymm "vbcast-yrip"))
+         (opc (cond ((equal kind 0) 24) ((equal kind 1) 25)
+                    (t (error (cat "vbroadcast-yrip kind out of range 0..1: " (str kind)))))))
+    (xa-pk5 196 (xa-vex-b1 (xa-reg-hi y) 0 2) (xa-vex-b2-pp 0 0 1 1) opc (xa-modrm 0 (xa-reg-lo y) 5))))
+
+;; Encode 9-byte VEX3 `vbroadcastss/sd ymm, [rip+disp32]` (op 420) with 0 placeholder disp32 for external relocation.
+(def xa-enc-vbcast-yrip-ext ((ymm i64) (kind i64) acc)
+  (cons (xa-pk-u32 0) (cons (xa-vbcast-yrip-hdr ymm kind) acc)))
+
+;; Encode 9-byte VEX3 `vbroadcastss/sd ymm, [rip+disp32]` (op 420) against resolved target virtual address `dst`.
+(def- xa-enc-vbcast-yrip-dst ((ymm i64) lbl (kind i64) (dst i64) (vaddr i64) acc)
+  (let ((hdr (xa-vbcast-yrip-hdr ymm kind)) (disp (fx- dst (fx+ vaddr 9))))
+    (if (not (xa-i32-fits disp)) (error (cat "vbroadcast-yrip disp32 overflow for " (str lbl)))
+      (cons (xa-pk-u32 disp) (cons hdr acc)))))
+
+;; Raw-IR encoder for `vbroadcast-yrip` `(420 ymm lbl kind)`.
+(def xa-enc-vbcast-yrip-raw (ins vaddr lbls acc)
+  (let* ((lbl (nth 2 ins)) (dst (xa-lbl-get-val lbl lbls)))
+    (if (null dst) (error (cat "Undefined label in vbroadcast-yrip: " (str lbl)))
+      (xa-enc-vbcast-yrip-dst (nth 1 ins) lbl (nth 3 ins) dst vaddr acc))))
+
+;; Streaming encoder for `vbroadcast-yrip` `(420 ymm lbl kind)` (records forward PC32 patch when label is not yet defined).
+(def xa-stream-enc-vbcast-yrip (ins vaddr lbls acc)
+  (let* ((ymm (nth 1 ins)) (lbl (nth 2 ins)) (kind (nth 3 ins))
+         (dst (xa-lbl-get-val lbl lbls)))
+    (if (null dst)
+      (cons (cons lbl (fx+ vaddr 9)) (cons (xa-vbcast-yrip-hdr ymm kind) acc))
+      (xa-enc-vbcast-yrip-dst ymm lbl kind dst vaddr acc))))
+
+;; Relocatable object encoder for `vbroadcast-yrip` (op 420) with PC32 relocation at `pos + 5`.
+(def xa-obj-x64-enc-vbcast-yrip (ins pos sz text-m data-m bss-m ext-m roots-v bytes-acc rels-acc)
+  (let* ((hdr (xa-vbcast-yrip-hdr (nth 1 ins) (nth 3 ins)))
+         (lbl (nth 2 ins))
+         (skind (xa-obj-x64-classify-lbl lbl text-m data-m bss-m ext-m))
+         (local-p (and (eq skind 'text) (not (stringp lbl)) (not (xa-obj-x64-cross-p roots-v pos (get text-m lbl)))))
+         (disp (if local-p (fx- (get text-m lbl) (fx+ pos sz)) 0))
+         (nb (cons (xa-pk-u32 disp) (cons hdr bytes-acc)))
+         (nr (if local-p rels-acc (cons (list (fx+ pos 5) 'x64-pc32 skind lbl 0 (fx+ pos sz)) rels-acc))))
+    (cons nb nr)))
+
+;; Render `vbroadcast-yrip` `(420 ymm lbl kind)` in Intel-syntax GAS.
+(def xa-gas-vbcast-yrip (ins) -> str
+  (let ((k (nth 3 ins)))
+    (if (not (or (equal k 0) (equal k 1)))
+      (error (cat "vbroadcast-yrip kind out of range 0..1: " (str k)))
+      (let ((ss-p (fx= k 0)))
+        (xa-cat5 (if ss-p "  vbroadcastss " "  vbroadcastsd ")
+          (xa-ymm-name (nth 1 ins))
+          (if ss-p ", dword ptr [rip + " ", qword ptr [rip + ")
+          (xa-gas-lbl (nth 2 ins)) "]\n")))))
+
+;; Clear the `cmod` op-420 `.rodata` pool dedup map `" ?w4k_vbc"` whenever `:data` is reset to `nil` (zero-alloc when already nil).
+(def xa-cmod-clear-vbc (cm)
+  (let ((ut (xa-cmod-utbl cm)))
+    (if (null (xa-sb-get-val " ?w4k_vbc" ut)) cm
+      (xa-cmod-set-utbl cm (xa-sb-put " ?w4k_vbc" nil ut)))))
+
+;; Conservative single-instruction backward transfer proving `r11` is dead before `ins` given `dead-after`
+;; (fail-closed `nil` on branches/jumps/unknown ops, `rt_tail_guard*`, `rt_err_i64_r*`, and unit-local calls).
+(def- xa-be-x64-jit-r11-bwd-step (ins (dead-after bool) local-lbls) -> bool
+  (let ((op (car ins)))
+    (cond
+      ((fx= op 21) t)
+      ((fx= op 9)
+       (let ((tgt (nth 1 ins)))
+         (and (xa-be-x64-ext-kills-r11-p tgt local-lbls)
+              (not (and (fx>= (len tgt) 12) (string-eq-at tgt 0 "rt_err_i64_r"))))))
+      ((or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 59) (fx= op 60)) nil)
+      ((or (fx= op 0) (fx= op 51) (fx= op 191) (fx= op 267) (fx= op 420)) dead-after)
+      (t (let ((u (xa-be-x64-lv-step ins 0 nil nil nil 61759))
+               (a (xa-be-x64-lv-step ins 131071 nil nil nil 61759)))
+           (cond
+             ((or (fx= u 131071) (not (fx= (fxand u 2048) 0))) nil)
+             ((fx= (fxand a 2048) 0) t)
+             (t dead-after)))))))
+
+;; Tail-recursive O(N) backward pass over `(reverse insts)` building parallel `r11`-dead-after flags.
+(def- xa-be-x64-jit-r11-dead-rev (rxs (dead-after bool) local-lbls acc)
+  (if (null rxs) acc
+    (xa-be-x64-jit-r11-dead-rev (cdr rxs)
+      (xa-be-x64-jit-r11-bwd-step (car rxs) dead-after local-lbls) local-lbls (cons dead-after acc))))
+
+;; Fast zero-alloc prescan: true iff `xs` contains any op `420`.
+(def- xa-be-x64-jit-has-420-p (xs) -> bool
+  (cond
+    ((null xs) nil)
+    ((fx= (car (car xs)) 420) t)
+    (t (xa-be-x64-jit-has-420-p (cdr xs)))))
+
+;; Precompute O(N) per-instruction `r11`-dead-after flags for `insts` (zero-alloc `nil` when no op 420 exists).
+(def xa-be-x64-jit-r11-dead-flags (insts local-lbls)
+  (if (xa-be-x64-jit-has-420-p insts)
+    (xa-be-x64-jit-r11-dead-rev (reverse insts) nil local-lbls nil)
+    nil))
+
+;; Rewrite an external RIP-relative SIMD load/broadcast (`180` or `420`) against `addr`/`jitvbase`, failing closed
+;; on invalid op-420 `kind` (must be fixnum `0` or `1`) or far op-420 with live `r11`.
+(def xa-be-x64-jit-rw-rip-simd (ins (r11-dead-p bool) addr jitvbase next-id ven-map ven-rev acc)
+  (let* ((op (car ins)) (reg (nth 1 ins))
+         (k (if (and (fx= op 420) (pairp (cdr (cdr (cdr ins))))) (nth 3 ins) nil)))
+    (cond
+      ((and (fx= op 420) (not (and (xa-air-s3-fixnum-p k) (or (fx= k 0) (fx= k 1)))))
+       (error (cat "x86-64 JIT far vbroadcast-yrip invalid kind: " (str k))))
+      ((xa-be-x64-jit-rel32-safe-p addr jitvbase) (list (cons ins acc) next-id ven-map ven-rev))
+      ((and (fx= op 420) (not r11-dead-p))
+       (error "x86-64 JIT far vbroadcast-yrip with live r11 unsupported"))
+      (t (let ((mop (cond ((fx= op 180) 81) ((fx= k 0) 126) (t 111))))
+           (list (cons (list mop reg 11 0) (cons (list 4 11 addr) acc)) next-id ven-map ven-rev))))))
+
+;; True when `s[i..n)` consists strictly of ASCII decimal digits.
+(def- xa-w4k-digits-p ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t (let ((c (at s i))) (and (fx>= c 48) (fx<= c 57) (xa-w4k-digits-p s (fx+ i 1) n)))))
+
+;; True when `lbl` ends with `<pfx><digits>` at index 0 or right after `_` (bare or XAO/chunk-prefixed pool label).
+(def- xa-be-x64-t2-ro-pfx-p ((lbl str) (pfx str)) -> bool
+  (let* ((p (string-find lbl pfx 0)) (st (fx+ p (len pfx))) (n (len lbl)))
+    (and (fx>= p 0) (or (fx= p 0) (fx= (at lbl (fx- p 1)) 95))
+         (fx< st n) (xa-w4k-digits-p lbl st n))))
+
+;; True when `lbl` names an immutable x86-64 FP/SIMD constant pool slot (`xbx_f32k_`/`xbx_dfk_`/`xbx_vb16_`/`xbx_fk_`/`xbx_df64_`).
+(def- xa-be-x64-t2-ro-pool-lbl-p (lbl) -> bool
+  (and (stringp lbl)
+       (or (xa-be-x64-t2-ro-pfx-p lbl "xbx_f32k_") (xa-be-x64-t2-ro-pfx-p lbl "xbx_dfk_")
+           (xa-be-x64-t2-ro-pfx-p lbl "xbx_vb16_") (xa-be-x64-t2-ro-pfx-p lbl "xbx_fk_")
+           (xa-be-x64-t2-ro-pfx-p lbl "xbx_df64_"))))
+
+;; Index prefix of reversed `xcmdata` down to `stop` into `lbl -> lo` map in O(D) for read-only FP/SIMD pool entries
+;; (`(50)(0 lbl)(46 lo)` 1-qword op-420 and `(50)(0 lbl)(46 lo)(46 hi)` 2-qword op-180 records only).
+(def xa-be-x64-t2-index-rodata-prefix (xs stop acc)
+  (if (or (null xs) (eq xs stop)) acc
+    (let ((d0 (car xs)) (r1 (cdr xs)))
+      (cond
+        ((and (pairp d0) (eq (car d0) 46) (numberp (cadr d0))
+              (pairp r1) (not (eq r1 stop)) (pairp (car r1)) (eq (car (car r1)) 0)
+              (xa-be-x64-t2-ro-pool-lbl-p (cadr (car r1)))
+              (pairp (cdr r1)) (not (eq (cdr r1) stop)) (equal (car (cdr r1)) '(50)))
+         (let ((lbl (cadr (car r1))))
+           (xa-be-x64-t2-index-rodata-prefix (cdr (cdr r1)) stop (if (has acc lbl) acc (put acc lbl (cadr d0))))))
+        ((and (pairp d0) (eq (car d0) 46)
+              (pairp r1) (not (eq r1 stop)) (pairp (car r1)) (eq (car (car r1)) 46) (numberp (cadr (car r1)))
+              (pairp (cdr r1)) (not (eq (cdr r1) stop)) (pairp (car (cdr r1))) (eq (car (car (cdr r1))) 0)
+              (xa-be-x64-t2-ro-pool-lbl-p (cadr (car (cdr r1))))
+              (pairp (cdr (cdr r1))) (not (eq (cdr (cdr r1)) stop)) (equal (car (cdr (cdr r1))) '(50)))
+         (let ((lbl (cadr (car (cdr r1)))))
+           (xa-be-x64-t2-index-rodata-prefix (cdr (cdr (cdr r1))) stop (if (has acc lbl) acc (put acc lbl (cadr (car r1)))))))
+        (t (xa-be-x64-t2-index-rodata-prefix r1 stop acc))))))
+
+;; Build O(D) `lbl -> lo` index across all 1-qword and 2-qword rodata pool entries in reversed `xcmdata`.
+(def xa-be-x64-t2-index-rodata (xs acc)
+  (xa-be-x64-t2-index-rodata-prefix xs nil acc))
+
+;; Format `(rodata (LBL BITS) ...)` rows for rodata labels referenced by ops 180/420 in `insts` using O(1) lookup in `ro-m`.
+(def xa-be-x64-t2-fmt-rodata-rows (insts ro-m seen acc)
+  (if (null insts) (bytes-concat (reverse acc))
+    (let ((ins (car insts)))
+      (if (and (pairp ins) (or (equal (car ins) 180) (equal (car ins) 420))
+               (pairp (cdr ins)) (pairp (cdr (cdr ins))) (stringp (nth 2 ins)))
+        (let ((lbl (nth 2 ins)))
+          (if (and (not (has seen lbl)) (has ro-m lbl))
+            (xa-be-x64-t2-fmt-rodata-rows (cdr insts) ro-m (put seen lbl t)
+              (cons (bytes-concat (list " (" (xa-ir-sexp-esc lbl) " " (str (get ro-m lbl)) ")")) acc))
+            (xa-be-x64-t2-fmt-rodata-rows (cdr insts) ro-m seen acc)))
+        (xa-be-x64-t2-fmt-rodata-rows (cdr insts) ro-m seen acc)))))
+
+;; Emit deduplicated 8-byte `.rodata` pool slot `lo` under prefix `pfx` and 1-insn `vbroadcastss/sd dx, [rip+lbl]` (op 420) in O(1).
+;; Pool map lives in `cmod`'s `utbl` under `" ?w4k_vbc"` (cleared at every `:data nil` reset via `xa-cmod-clear-vbc`).
+(def xa-be-x64-emit-pool-vbcast (lo pfx dx kind st)
+  (let* ((cm0 (nth 2 st))
+         (ut0 (xa-cmod-utbl cm0))
+         (pm0 (if (null (xa-cmod-xcmdata cm0)) nil (xa-sb-get-val " ?w4k_vbc" ut0)))
+         (key (cat pfx (str lo)))
+         (hit (if (mapp pm0) (get pm0 key) nil)))
+    (if (not (null hit))
+      (xa-be-x64-emit (list 420 dx hit kind) st)
+      (let* ((lp (xa-be-x64-new-data-lbl pfx st))
+             (lbl (car lp))
+             (st1 (cdr lp))
+             (cm1 (->> (nth 2 st1)
+                    (xa-cmod-emit-data (list 50))
+                    (xa-cmod-emit-data (list 0 lbl))
+                    (xa-cmod-emit-data (list 46 lo))))
+             (pm1 (put (if (mapp pm0) pm0 (map)) key lbl))
+             (cm2 (xa-cmod-set-utbl cm1 (xa-sb-put " ?w4k_vbc" pm1 (xa-cmod-utbl cm1)))))
+        (xa-be-x64-emit (list 420 dx lbl kind) (list (nth 0 st1) (nth 1 st1) cm2))))))
+
 ;; ---- Post-RA O(N) Adjacent-Only AVX2 Memory-Operand Folding (`xa-be-x64-fold-avx2-mem`) ----
 
 ;; Fast zero-alloc prescan: true iff `xs` contains any foldable 256-bit vector load (`106`, `121`, `127`, or `210` `k=2|3`).
@@ -2129,7 +2316,7 @@
 (def- xa-w4k-dead-ymm-rw (ins) -> i64
   (let ((op (car ins)))
     (case op
-      ((106 111 121 126 127 134 171) (fxshl 1 (fx+ 16 (nth 1 ins))))
+      ((106 111 121 126 127 134 171 420) (fxshl 1 (fx+ 16 (nth 1 ins))))
       (180 (let ((d (nth 1 ins))) (fxor (fxshl 1 d) (fxshl 1 (fx+ 16 d)))))
       (210 (let ((d (nth 1 ins))) (if (fx>= (nth 6 ins) 2) (fxshl 1 (fx+ 16 d)) (fxor (fxshl 1 d) (fxshl 1 (fx+ 16 d))))))
       ((167 214 323) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (fx+ 16 (nth 1 ins)))))
@@ -2212,3 +2399,21 @@
   (if (not (xa-w4k-has-vload256-p ir)) ir
     (let ((r (xa-w4k-fold-loop ir (xa-w4k-build-lbl-map ir (map)) nil nil)))
       (if (car r) (cdr r) ir))))
+
+;; Append Lean 4 `RawEncCheck` items for Wave-4K op 419 (`vex-ym-op`), failing closed on invalid operands.
+(def xa-lean-push-op419 (ins acc)
+  (if (not (xa-op419-valid-p ins))
+    (xa-lean-push-invalid 419 acc)
+    (let ((a1 (xa-lean-push-regreg 419 (nth 1 ins) (nth 2 ins) acc)))
+      (if (fx= (nth 4 ins) -1)
+        (xa-lean-push-regmem 419 (nth 1 ins) (nth 3 ins) (nth 5 ins) a1)
+        (xa-lean-push-sib 419 (nth 1 ins) (nth 3 ins) (nth 4 ins) (nth 6 ins) (nth 5 ins) a1)))))
+
+;; Append Lean 4 `RawEncCheck` items for Wave-4K op 420 (`vbroadcast-yrip`), failing closed on invalid operands.
+(def xa-lean-push-op420 (ins va tbl acc)
+  (let ((k (nth 3 ins)))
+    (if (and (fx= (xa-list-len ins) 4) (numberp (nth 1 ins)) (not (f64p (nth 1 ins)))
+             (fx>= (nth 1 ins) 0) (fx<= (nth 1 ins) 15)
+             (numberp k) (not (f64p k)) (or (fx= k 0) (fx= k 1)))
+      (xa-lean-push-br 420 (nth 2 ins) (+ va 9) tbl (xa-lean-push-regreg 420 (nth 1 ins) (nth 1 ins) acc))
+      (xa-lean-push-invalid 420 acc))))

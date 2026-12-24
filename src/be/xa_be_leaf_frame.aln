@@ -1171,7 +1171,7 @@
       (case op
         ((0 5 6 7 8 21 51 191 267 10 13 22 28 91 3 39 136 144 142 41 43 45 188 248 96 115
           83 85 86 87 88 89 90 94 95 114 116 117 152 154 155 156 168 184 185 195 196 197 199 79 92 263
-          105 113 127 128 129 164 165 166 174 210 211 250 252 259 273 274 275 339 340 342 343 372 387 388 389 419) nil)
+          105 113 127 128 129 164 165 166 174 210 211 250 252 259 273 274 275 339 340 342 343 372 387 388 389 419 420) nil)
         ((63 64 65 66) (list 0 2))
         ((52) (list 2))
         ((76 140 145) (list (nth 2 ins)))
@@ -1290,6 +1290,7 @@
                 (xa-be-leaf-prov-idx-ok-p pt (get pt (nth 3 ins)) (get pt (nth 4 ins)) (nth 5 ins)
                   (xa-be-leaf-x64-sib-sc ins op) 32 nil ffi-p))
             pt 'fail))
+         (420 pt)
          ((3 39 136 144 142 96 115 128 340)
           (xa-be-leaf-prov-st-mem pt (get pt (nth 1 ins)) (nth 2 ins) (xa-be-leaf-x64-mem-sz ins op)
             (and (or (fx= op 3) (fx= op 39) (fx= op 136) (fx= op 144)) (xa-be-leaf-prov-tracked-p (get pt (nth 3 ins)))) ffi-p))
@@ -1403,7 +1404,7 @@
     (if (not (numberp op)) 0
       (case op
         ((339 340 342 343 372) 2)
-        ((105 113 127 128 129 164 165 166 174 250 252 259 273 274 275 387 419) 1)
+        ((105 113 127 128 129 164 165 166 174 250 252 259 273 274 275 387 419 420) 1)
         ((210 211) (let ((k (nth 6 ins))) (cond ((or (not (numberp k)) (f64p k) (< k 0) (> k (if (fx= op 211) 10 8))) 0) ((fx>= k 9) 0) ((fx= k 8) 1) ((fx>= k 4) 2) ((fx>= k 2) 1) (t 0))))
         (else 0)))))
 ;; True when x86-64 MIR instruction `ins` requires an AVX2 or AVX-512 feature guard.
