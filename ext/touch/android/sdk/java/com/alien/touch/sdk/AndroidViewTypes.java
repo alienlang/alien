@@ -400,7 +400,10 @@ final class AndroidViewTypes {
         System.arraycopy(typo, 0, pool.plan, 0, 10);
         int mask = poolTypoOp(pool.plan, 17, b != null && tv.getTypeface() != face ? 1 : 0,
             b != null ? 1 : 0, b != null && tv.getTextColors() != b.defaultColors ? 1 : 0);
-        if ((mask & ~127) != 256 || (b == null && (mask & 16) != 0) || (mask & 36) == 36) {
+        long drift = 0; // Op 17 never rewrites theme words 0..2 or size words 3..4.
+        for (int i = 0; i < 5; i++) drift |= pool.plan[i] ^ typo[i];
+        if ((mask & ~127) != 256 || (mask & (b == null ? 16 : 1)) != 0 || (mask & (typo[2] < 0 ? 4 : 32)) != 0
+                || ((mask & 64) != 0) != (face != null && (mask & 2) != 0) || drift != 0) {
             throw new UnsatisfiedLinkError("Invalid SDK typography reset");
         }
         System.arraycopy(pool.plan, 0, typo, 0, 10);
@@ -500,16 +503,11 @@ final class AndroidViewTypes {
         if (v.isPressed()) v.setPressed(false);
         if ((flags & DIRTY_ENABLED) != 0) v.setEnabled(true);
         if ((flags & DIRTY_ALPHA) != 0) v.setAlpha(1f);
-        if (b != null) {
-            resetButtonZ(b, flags);
-        } else if ((flags & DIRTY_Z) != 0) {
-            v.setElevation(0f);
-            v.setTranslationZ(0f);
-        }
+        resetZ(v, b, flags);
         if ((flags & DIRTY_TRANSLATE_X) != 0) v.setTranslationX(0f);
         if ((flags & DIRTY_TRANSLATE_Y) != 0) v.setTranslationY(0f);
         if ((flags & DIRTY_ROTATION) != 0) v.setRotation(0f);
-        if ((flags & DIRTY_SCALE) != 0) { v.setScaleX(1f); v.setScaleY(1f); }
+        if ((flags & DIRTY_SCALE) != 0) setScale(v, 1f);
         if ((flags & DIRTY_PIVOT) != 0) v.resetPivot();
         if ((flags & DIRTY_DESCRIPTION) != 0) v.setContentDescription(null);
         if ((flags & DIRTY_A11Y_IMPORTANCE) != 0) v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
@@ -531,22 +529,25 @@ final class AndroidViewTypes {
         if (v.getParent() instanceof ViewGroup) ((ViewGroup) v.getParent()).removeView(v);
     }
 
-    static void resetButtonZ(PooledButton b, int flags) {
-        // The button theme can change Z on press, even without a protocol setter.
-        StateListAnimator animator = b.getStateListAnimator();
-        if ((flags & DIRTY_Z) == 0 && (animator == null
-                || (b.getElevation() == b.defaultElevation && b.getTranslationZ() == b.defaultTranslationZ))) {
-            return;
-        }
-        // Forget the last matched state so the theme can reapply its Z on attach.
-        if (animator != null) {
-            b.setStateListAnimator(null);
-        }
-        b.setElevation(b.defaultElevation);
-        b.setTranslationZ(b.defaultTranslationZ);
-        if (animator != null) {
-            b.setStateListAnimator(animator);
-        }
+    static void setScale(View v, float scale) {
+        v.setScaleX(scale);
+        v.setScaleY(scale);
+    }
+
+    static boolean zChanged(View v) {
+        PooledButton b = v instanceof PooledButton ? (PooledButton) v : null;
+        return v.getElevation() != (b == null ? 0f : b.defaultElevation)
+            || v.getTranslationZ() != (b == null ? 0f : b.defaultTranslationZ);
+    }
+
+    private static void resetZ(View v, PooledButton b, int flags) {
+        // Press animations can change Z without a prop. Forget their match so the theme reapplies on attach.
+        StateListAnimator animator = b == null ? null : b.getStateListAnimator();
+        if ((flags & DIRTY_Z) == 0 && (animator == null || !zChanged(v))) return;
+        if (animator != null) b.setStateListAnimator(null);
+        v.setElevation(b == null ? 0f : b.defaultElevation);
+        v.setTranslationZ(b == null ? 0f : b.defaultTranslationZ);
+        if (animator != null) b.setStateListAnimator(animator);
     }
 
     static void retireScrollView(AlienScrollView sv) {
