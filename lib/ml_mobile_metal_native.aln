@@ -45,12 +45,9 @@
       (op_code u16) (op_flags u16) (op_pad u32)
       (v0 u32) (v1 u32) (v2 u32) (v3 u32) (v4 u32) (v5 u32)
       (i0 u32) (i1 u32) (ip2 u64) (ip3 u64) (f0_bits u32) (op_end u32))
-    ;; View entry (32 B), memplan buffer entry (32 B), tensor entry (64 B), span entry (16 B).
+    ;; View entry (32 B) and memplan buffer entry (32 B).
     (struct-layout M3View (target u32) (pad0 u32) (off u64) (stride u32) (pad1 u32) (rows u32) (pad2 u32))
     (struct-layout M3BufEnt (pad0 u64) (off u64) (p1 u64) (p2 u64))
-    (struct-layout M3TenEnt
-      (pad0 u32) (dt u16) (lay u16) (p1 u32) (sp_id u32) (d0 u32) (p2 u32) (p3 u64)
-      (qoff u64) (p4 u64) (soff u64) (ssize u64))
     ;; Post-step validation & footprint HWM block for ampk_mtl_e5_post_step (40 B).
     (struct-layout M5PostIo
       (fp0 u64) (fp1 u64) (step_bytes u64)
@@ -59,8 +56,7 @@
     (struct-layout M6LogitsHdr
       (row_off u64) (gpu_off u64) (r4_off u64) (log_off u64)
       (row_str u32) (n u32) (v1_vid u32) (nspans u32)
-      (w_sp_out u32) (gx_out u32) (pad0 u64))
-    (struct-layout M3SpanEnt (off u64) (sz u64))))
+      (w_sp_out u32) (gx_out u32) (pad0 u64))))
 
 ;; Portable Metal metadata & footprint leaves (shared by ampk_metal_meta.c and ampk_metal.m).
 (def- xa-mlm-metal-e3-meta-portable ()
@@ -74,18 +70,17 @@
           (if (and (u> fp-after fp-before) (u> (- fp-after fp-before) lim)) (return 1))
           (return 0))))
 
-    ;; Zero ampk_metal_open_stats (104 B) and populate scalar fields (io32: active@0, reason@8, obj_c@16, residual@24).
-    (def ampk_mtl_e3_fill_stats_hdr ((st (slice u8 mut)) (qe (slice u8)) (io32 (slice u8))) -> i64
-      (if (or (< (len st) 104) (< (len io32) 32)) (return 0))
+    ;; Zero ampk_metal_open_stats (104 B) and populate its scalar fields from register arguments.
+    (def ampk_mtl_e3_fill_stats_hdr ((st (slice u8 mut)) (qe (slice u8)) (active0 i64) (reason0 i64)
+                                     (objc0 i64) (res i64)) -> i64
+      (if (< (len st) 104) (return 0))
       (let ((i i64 0))
         (while (< i 104)
           (if (or (< i 0) (>= i (len st))) (break))
           (put! st i 0)
           (set! i (+ i 1))))
-      (let ((active i64 (bit-and (field-get M3U64 v io32 0) 4294967295))
-            (reason i64 (bit-and (field-get M3U64 v io32 8) 4294967295))
-            (objc i64 (bit-and (field-get M3U64 v io32 16) 4294967295))
-            (res i64 (field-get M3U64 v io32 24)))
+      (let ((active i64 (bit-and active0 4294967295)) (reason i64 (bit-and reason0 4294967295))
+            (objc i64 (bit-and objc0 4294967295)))
         (field-put! M3OpenStats active st 0 active)
         (field-put! M3OpenStats profile st 0
           (if (and (!= active 0) (>= (len qe) 120)) (field-get M3QualEnt profile qe 0) 0))
@@ -95,11 +90,9 @@
         (if (>= (len qe) 120) (field-put! M3OpenStats allowance st 0 (field-get M3QualEnt allowance qe 0)))
         (return 1)))
 
-    ;; Pure-integer IEEE-754 binary32 argmax over logits[0..4*vocab) (0 FP instructions, never touches MXCSR/FPCR).
-    ;; Monotonic u32 order key maps finite f32s to [0x00800000..0xFF7FFFFF] with -0.0f == +0.0f -> 0x80000000.
-    ;; Writes best_idx@0 (u32) and best_bits@4 (u32) into out8; returns 0=ok, -1=arg/empty, -2=nonfinite.
-    (def ampk_mtl_e3_argmax_f32_bits ((logits (slice u8)) (out8 (slice u8 mut)) (vocab i64)) -> i64
-      (if (or (<= vocab 0) (> vocab 134217728) (< (len out8) 8) (< (len logits) (shl vocab 2))) (return -1))
+    ;; Return integer-only argmax as index | (bits << 32), with -0 equal to +0 and -1/-2 for bad/nonfinite input.
+    (def ampk_mtl_e3_argmax_f32_bits ((logits (slice u8)) (vocab i64)) -> i64
+      (if (or (<= vocab 0) (> vocab 134217728) (< (len logits) (shl vocab 2))) (return -1))
       (let ((bk i64 0) (bv i64 0) (bi i64 0) (i i64 0) (off i64 0))
         (while (and (< i vocab) (>= off 0) (< off 536870912) (<= (+ off 4) (len logits)))
           (let ((u i64 (load-u32 logits off)))
@@ -109,9 +102,7 @@
                 (if (> k bk) (progn (set! bk k) (set! bv u) (set! bi i))))))
           (set! i (+ i 1))
           (set! off (+ off 4)))
-        (put-u32! out8 0 (bit-and bi 4294967295))
-        (put-u32! out8 4 (bit-and bv 4294967295))
-        (return 0)))))
+        (return (bit-or bi (shl bv 32)))))))
 
 ;; Apple Metal probe verification leaves (ampk_metal.m).
 (def- xa-mlm-metal-e3-probe ()
@@ -210,7 +201,7 @@
             (set! k (+ k 1))))
         (return 1)))))
 
-;; Metal buffer & tensor view resolvers (replaces mtl_buf_view, mtl_ten_view).
+;; Metal buffer view resolver (tensor views resolve inside op_pass2 and e6_prep_logits).
 (def- xa-mlm-metal-e3-views ()
   '(;; Resolve validated buffer view (io24 in: r2_off@0, vid@8; out: off@0, stride@8).
     (def ampk_mtl_e3_resolve_buf_view ((views (slice u8)) (memplan (slice u8)) (io24 (slice u8 mut))) -> i64
@@ -228,40 +219,7 @@
               (if (or (< bo 0) (> (+ bo 32) mn)) (return 0))
               (field-put! M3U64 v io24 0 (+ (+ r2 (field-get M3BufEnt off memplan bo)) voff))
               (field-put! M3U64 v io24 8 vstr)
-              (return 1))))))
-
-    ;; Resolve validated tensor view (io56 in: vid@0; out: span@0, wq@8, ws@16, dt@24, lay@32, d0@40, rows@48).
-    (def ampk_mtl_e3_resolve_ten_view ((views (slice u8)) (ten-sec (slice u8)) (io56 (slice u8 mut))) -> i64
-      (if (or (< (len io56) 56) (< (len ten-sec) 16)) (return 0))
-      (let ((vid i64 (field-get M3U64 v io56 0)) (vn i64 (len views)) (tn i64 (len ten-sec)))
-        (if (or (< vid 0) (> vid 134217728)) (return 0))
-        (let ((vo i64 (* vid 32)))
-          (if (or (< vo 0) (> (+ vo 32) vn)) (return 0))
-          (let ((raw-t i64 (field-get M3View target views vo)))
-            (if (!= (shr raw-t 31) 1) (return 0))
-            (let ((tid i64 (bit-and raw-t 2147483647))
-                  (nt i64 (field-get M3U32 v ten-sec 0)) (ns i64 (field-get M3U32 v ten-sec 4)))
-              (if (or (>= tid nt) (> tid 134217728) (> nt 134217728) (> ns 134217728)) (return 0))
-              (let ((to i64 (+ 16 (* tid 64))))
-                (if (or (< to 0) (> (+ to 64) tn)) (return 0))
-                (let ((sp-id i64 (field-get M3TenEnt sp_id ten-sec to))
-                      (lay i64 (field-get M3TenEnt lay ten-sec to))
-                      (qoff i64 (field-get M3TenEnt qoff ten-sec to))
-                      (soff i64 (field-get M3TenEnt soff ten-sec to))
-                      (ssize i64 (field-get M3TenEnt ssize ten-sec to)))
-                  (if (or (>= sp-id ns) (> sp-id 134217728)) (return 0))
-                  (let ((so i64 (+ (+ 16 (* nt 64)) (* sp-id 16))))
-                    (if (or (< so 0) (> (+ so 16) tn)) (return 0))
-                    (let ((sp-off i64 (field-get M3SpanEnt off ten-sec so))
-                          (voff i64 (if (= lay 0) (field-get M3View off views vo) 0)))
-                      (field-put! M3U64 v io56 0 sp-id)
-                      (field-put! M3U64 v io56 8 (- (+ qoff voff) sp-off))
-                      (field-put! M3U64 v io56 16 (if (!= ssize 0) (- soff sp-off) 0))
-                      (field-put! M3U64 v io56 24 (field-get M3TenEnt dt ten-sec to))
-                      (field-put! M3U64 v io56 32 lay)
-                      (field-put! M3U64 v io56 40 (field-get M3TenEnt d0 ten-sec to))
-                      (field-put! M3U64 v io56 48 (field-get M3View rows views vo))
-                      (return 1))))))))))))
+              (return 1))))))))
 
 ;; Pass 1 of Metal STEP op decode: given views, memplan, and dsc[328 B] (M3OpArgs@0..144, model
 ;; scalars@144..232, dispatch outputs@232..264, raw 64-byte PLAN op@264..328), zeroes M3OpArgs@0..144,
@@ -438,49 +396,7 @@
           (set! slot (+ slot 1)))
         (return 1))))))
 
-;; Build both QUANT_A8 (qa@0..144) and MATMUL_DECODE (a@144..288) op_args for terminal LOGITS.
-;; in72 (ampk_mtl_e3_logits_in): row_off@0, gpu_off@8, r4_off@16, log_off@24, row_str@32(u32), n@36(u32),
-;; dt@40(u32), d0@44(u32), d1@48(u32), lay@52(u32), wq@56(u64), ws@64(u64) -> total 72 B.
-(def- xa-mlm-metal-e3-logits ()
-  '((def ampk_mtl_e3_build_logits_args ((in72 (slice u8)) (out288 (slice u8 mut))) -> i64
-      (if (or (< (len in72) 72) (< (len out288) 288)) (return 0))
-      (let ((z i64 0))
-        (while (< z 288) (if (or (< z 0) (>= z (len out288))) (break)) (put! out288 z 0) (set! z (+ z 1))))
-      (let ((row-off i64 (load-u64 in72 0)) (gpu-off i64 (load-u64 in72 8))
-            (r4-off i64 (load-u64 in72 16)) (log-off i64 (load-u64 in72 24))
-            (row-str i64 (load-u32 in72 32)) (n i64 (load-u32 in72 36))
-            (dt i64 (load-u32 in72 40)) (d0 i64 (load-u32 in72 44))
-            (d1 i64 (load-u32 in72 48)) (lay i64 (load-u32 in72 52))
-            (wq i64 (load-u64 in72 56)) (ws i64 (load-u64 in72 64)))
-        (let ((is32 i64 (if (or (= dt 2) (= dt 8)) 1 0)))
-          (let ((qstr i64 (if (= is32 1) (* (shr d0 5) 36) (* (shr d0 8) 276))))
-            (field-put! M3OpArgs status_off out288 0 gpu-off)
-            (field-put! M3OpArgs in0_off out288 0 (+ row-off (* (- n 1) row-str)))
-            (field-put! M3OpArgs out_off out288 0 r4-off)
-            (field-put! M3OpArgs in0_stride out288 0 (bit-and row-str 4294967295))
-            (field-put! M3OpArgs out_stride out288 0 (bit-and qstr 4294967295))
-            (field-put! M3OpArgs op out288 0 5)
-            (field-put! M3OpArgs flags out288 0 (if (= is32 1) 1 2))
-            (field-put! M3OpArgs n_rows out288 0 1)
-            (field-put! M3OpArgs dim0 out288 0 (bit-and d0 4294967295))
-            (field-put! M3OpArgs status_off out288 144 gpu-off)
-            (field-put! M3OpArgs in0_off out288 144 r4-off)
-            (field-put! M3OpArgs out_off out288 144 log-off)
-            (field-put! M3OpArgs wq_off out288 144 wq)
-            (field-put! M3OpArgs ws_off out288 144 ws)
-            (field-put! M3OpArgs in0_stride out288 144 (bit-and qstr 4294967295))
-            (field-put! M3OpArgs out_stride out288 144 (bit-and (shl d1 2) 4294967295))
-            (field-put! M3OpArgs op out288 144 21)
-            (field-put! M3OpArgs flags out288 144 65536)
-            (field-put! M3OpArgs n_rows out288 144 1)
-            (field-put! M3OpArgs dim0 out288 144 (bit-and d0 4294967295))
-            (field-put! M3OpArgs dim1 out288 144 (bit-and d1 4294967295))
-            (field-put! M3OpArgs dt out288 144 (bit-and dt 4294967295))
-            (field-put! M3OpArgs layout out288 144 (bit-and lay 4294967295))
-            (return (shr (+ d1 15) 4))))))))
-
-;; Fill synthetic open-probe input/weight buffers: mode 0 = prims ib[256], 1 = Q8_0[4*34],
-;; 2 = Q4_K[4*144], 3 = Q6_K[4*210], 4 = Q4_0[4*18]+bias, 5 = subnormals[32], 6 = KV[64], 7 = MUL[64].
+;; Fill shipped synthetic probe buffers for modes 0..6 (prims, Q8_0, Q4_K, Q6_K, Q4_0+bias, subnormals, KV).
 (def- xa-mlm-metal-e3-fill-probe ()
   '((def ampk_mtl_e3_fill_probe_buf ((wb (slice u8 mut)) (mode i64)) -> i64
       (if (= mode 0)
@@ -576,44 +492,6 @@
               (set! i (+ i 1)) (set! off (+ off 4))))
           (if (and (= mode 6) (>= (len wb) 384))
             (progn (put-u32! wb 24 947916800) (put-u32! wb 280 3095400448)))
-          (return 1)))
-      (if (= mode 7)
-        (progn
-          (if (< (len wb) 1408) (return 0))
-          (let ((i i64 0) (off i64 0))
-            (while (and (< i 32) (>= off 0) (< off 128) (<= (+ off 4) (len wb)))
-              (put-u32! wb off 1065353216)
-              (let ((o2 i64 (+ 1280 off)))
-                (if (and (>= o2 0) (<= o2 1404) (<= (+ o2 4) (len wb))) (put-u32! wb o2 1065353216)))
-              (set! i (+ i 1)) (set! off (+ off 4))))
-          (put-u32! wb 0 2147483649) (put-u32! wb 1280 2122317824)
-          (return 1)))
-      ;; mode 8: Class-2 HEAD_RMSNORM input (x0@0..128: [2^-127,0..], wf@128..256: [1.0f..]).
-      (if (= mode 8)
-        (progn
-          (if (< (len wb) 256) (return 0))
-          (let ((i i64 0) (off i64 0))
-            (while (and (< i 32) (>= off 0) (< off 128) (<= (+ off 4) (len wb)))
-              (put-u32! wb off (if (= i 0) 4194304 0))
-              (let ((o2 i64 (+ 128 off)))
-                (if (and (>= o2 0) (<= o2 252) (<= (+ o2 4) (len wb))) (put-u32! wb o2 1065353216)))
-              (set! i (+ i 1)) (set! off (+ off 4))))
-          (return 1)))
-      ;; mode 9: Class-2 fused-RoPE KV_WRITE input (kf@0..128, vu@128..256, ct@256..320, st@320..384).
-      (if (= mode 9)
-        (progn
-          (if (< (len wb) 384) (return 0))
-          (let ((i i64 0) (off i64 0))
-            (while (and (< i 32) (>= off 0) (< off 128) (<= (+ off 4) (len wb)))
-              (put-u32! wb off (if (= (bit-and i 1) 1) 3204448256 1061158912))
-              (let ((o2 i64 (+ 128 off)))
-                (if (and (>= o2 0) (<= o2 252) (<= (+ o2 4) (len wb)))
-                  (put-u32! wb o2 (if (= i 0) 2147483649 1048576000))))
-              (if (< i 16)
-                (let ((oc i64 (+ 256 off)) (os i64 (+ 320 off)))
-                  (if (and (>= oc 0) (<= oc 316) (<= (+ oc 4) (len wb))) (put-u32! wb oc 1061997773))
-                  (if (and (>= os 0) (<= os 380) (<= (+ os 4) (len wb))) (put-u32! wb os 1058642330))))
-              (set! i (+ i 1)) (set! off (+ off 4))))
           (return 1)))
       (return 0))))
 
@@ -1083,6 +961,68 @@
             (set! j (+ j 1)) (set! off (+ off 4))))
         (return 1)))))
 
+;; Wave E11 FTZ probe inputs, generated as exact binary32 bits with integer arithmetic only. A positive dyadic
+;; mm / 2^s with z = clz(mm) encodes as ((189 - s - z) << 23) + (mm << (z - 40)): the implicit bit carries into
+;; the exponent field. Only bit 0 of a sign expression survives (shl _ 31) under the 32-bit mask.
+(def- xa-mlm-metal-e11-host ()
+  '(;; Fill the 24-word FTZ five-tuple probe input, or return 0 on a short slice.
+    (def ampk_mtl_e11_ftz_p5 ((out (slice u8 mut))) -> i64
+      (if (< (len out) 96) (return 0))
+      (put-u64! out 0 2305843009750564864) (put-u64! out 8 8388608)
+      (put-u64! out 16 36028797035741184) (put-u64! out 24 2269814214879084544)
+      (put-u64! out 32 36028801322319872) (put-u64! out 40 36028798084317183)
+      (put-u64! out 48 2305843001160630273) (put-u64! out 56 9151314442821042176)
+      (put-u64! out 64 4303355904) (put-u64! out 72 -9223372034707292159)
+      (put-u64! out 80 612994912425666) (put-u64! out 88 2147555010)
+      (return 1))
+
+    ;; Fill trace-normal FTZ vectors (x = +-(4 + i%16)/16, y = +-(5 + (i+3)%16)/16, w = 1 + i/64, b = (i%8 - 4)/32,
+    ;; cos = 0.8, sin = 0.6); an empty wq slice skips the optional Q8_0 weight bytes 7*i - 100.
+    (def ampk_mtl_e11_ftz_vectors ((x (slice u8 mut)) (y (slice u8 mut)) (w (slice u8 mut))
+                                   (b (slice u8 mut)) (wq (slice u8 mut)) (ct (slice u8 mut))
+                                   (st (slice u8 mut))) -> i64
+      (if (or (< (len x) 1024) (< (len y) 128) (< (len w) 128) (< (len b) 128)
+              (and (> (len wq) 0) (< (len wq) 34)) (< (len ct) 64) (< (len st) 64)) (return 0))
+      (let ((i i64 0) (off i64 0))
+        (while (and (< i 256) (>= off 0) (< off 1024) (<= (+ off 4) (len x)))
+          (let* ((mm i64 (+ 4 (bit-and i 15))) (z i64 (clz mm)))
+            (put-u32! x off (bit-and 4294967295 (bit-or (shl i 31) (+ (shl (- 185 z) 23) (shl mm (- z 40)))))))
+          (set! i (+ i 1)) (set! off (+ off 4))))
+      (let ((i i64 0) (off i64 0))
+        (while (and (< i 32) (>= off 0) (< off 128) (<= (+ off 4) (len y))
+                    (<= (+ off 4) (len w)) (<= (+ off 4) (len b)))
+          (let* ((mm i64 (+ 5 (bit-and (+ i 3) 15))) (z i64 (clz mm)))
+            (put-u32! y off (bit-and 4294967295
+                              (bit-or (shl (shr i 1) 31) (+ (shl (- 185 z) 23) (shl mm (- z 40)))))))
+          (put-u32! w off (bit-and 4294967295 (bit-or 1065353216 (shl i 17))))
+          (let* ((k i64 (bit-and i 7)) (neg i64 (if (< k 4) 1 0))
+                 (mm i64 (if (< k 4) (- 4 k) (- k 4))) (z i64 (clz mm)))
+            (put-u32! b off (if (= mm 0) 0 (bit-and 4294967295
+                                             (bit-or (shl neg 31) (+ (shl (- 184 z) 23) (shl mm (- z 40))))))))
+          (if (and (>= (+ i 2) 0) (< (+ i 2) (len wq)))
+            (put! wq (+ i 2) (bit-and (- (* i 7) 100) 255)))
+          (if (< i 16)
+            (progn (if (<= (+ off 4) (len ct)) (put-u32! ct off 1061997773))
+                   (if (<= (+ off 4) (len st)) (put-u32! st off 1058642330))))
+          (set! i (+ i 1)) (set! off (+ off 4))))
+      (return 1))
+
+    ;; Fill one trace-normal KV row: K = +-(2 + (7*pos + 3*j + q8)%16)/32 and V = -+(2 + (5*pos + 11*j + 1)%16)/32,
+    ;; both signed by the parity of pos + j, or return 0 on short slices.
+    (def ampk_mtl_e11_ftz_kv_row ((pos i64) (q8 i64) (kv (slice u8 mut)) (vv (slice u8 mut))) -> i64
+      (if (or (< (len kv) 128) (< (len vv) 128)) (return 0))
+      (let ((j i64 0) (off i64 0))
+        (while (and (< j 32) (>= off 0) (< off 128) (<= (+ off 4) (len kv)) (<= (+ off 4) (len vv)))
+          (let* ((odd i64 (+ pos j))
+                 (a i64 (+ 2 (bit-and (+ (+ (* pos 7) (* j 3)) q8) 15))) (za i64 (clz a))
+                 (b i64 (+ 2 (bit-and (+ (+ (* pos 5) (* j 11)) 1) 15))) (zb i64 (clz b)))
+            (put-u32! kv off (bit-and 4294967295
+                               (bit-or (shl odd 31) (+ (shl (- 184 za) 23) (shl a (- za 40))))))
+            (put-u32! vv off (bit-and 4294967295
+                               (bit-or (shl (+ odd 1) 31) (+ (shl (- 184 zb) 23) (shl b (- zb 40)))))))
+          (set! j (+ j 1)) (set! off (+ off 4))))
+      (return 1))))
+
 ;; Portable Metal metadata leaves (ampk_metal_meta.c + ampk_metal.m) -> metal_e3_native.o.
 (def xa-mlm-metal-e3-meta-src ()
   (append (xa-mlm-metal-e3-layouts) (xa-mlm-metal-e3-meta-portable)))
@@ -1091,7 +1031,7 @@
 ;; -> metal_apple_e3_native.o (also linked into test_metal_host.aln for full Linux/Valgrind testing).
 (def xa-mlm-metal-e3-apple-src ()
   (append (xa-mlm-metal-e3-layouts) (xa-mlm-metal-e3-probe) (xa-mlm-metal-e3-views)
-          (xa-mlm-metal-e3-op-p1) (xa-mlm-metal-e3-op-p2) (xa-mlm-metal-e3-logits)
+          (xa-mlm-metal-e3-op-p1) (xa-mlm-metal-e3-op-p2)
           (xa-mlm-metal-e3-fill-probe) (xa-mlm-metal-e4-math-probes)
           (xa-mlm-metal-e4-probe-ops-a) (xa-mlm-metal-e4-probe-ops-b)
-          (xa-mlm-metal-e5-host) (xa-mlm-metal-e6-host) (xa-mlm-metal-e7-host)))
+          (xa-mlm-metal-e5-host) (xa-mlm-metal-e6-host) (xa-mlm-metal-e7-host) (xa-mlm-metal-e11-host)))

@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include "ampk.h"
 #include "ampk_metal_abi.h"
-#include "ampk_validate.h"
+#include "ampk_internal.h"
 #if defined(__has_include)
 #if __has_include("ampk_metal_msl.h")
 #include "ampk_metal_msl.h"
@@ -50,12 +50,7 @@ typedef struct { const char *device_model_prefix, *gpu_family, *os_build; uint64
 typedef struct { uint32_t active, profile, fallback_reason, object_created; uint64_t residual_bytes, step_metal_bytes; char gpu_family[32], os_build[32]; uint64_t allowance_bytes; } ampk_metal_open_stats;
 typedef struct { int active; const char *device_model, *os_build; int is_ios_on_mac, has_override_entry, skip_msl_hash_check, has_live_device_mock; uint32_t live_gpu_family; const char *live_device_name; ampk_metal_qual_entry override_entry; const ampk_metal_qual_entry *custom_table; size_t custom_table_count; } ampk_metal_test_env;
 typedef void (*ampk_metal_create_cb_fn)(void *ctx); typedef int (*ampk_metal_footprint_hook_fn)(void *ctx, uint64_t *out_bytes);
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(__wasm__)
-#define AMPK_MTL_INTERNAL __attribute__((visibility("hidden")))
-#else
-#define AMPK_MTL_INTERNAL
-#endif
-#define M_I AMPK_MTL_INTERNAL
+#define M_I AMPK_INTERNAL
 M_I const ampk_metal_qual_entry *ampk_metal_qual_table(size_t *out_count);
 M_I int ampk_metal_qual_entry_valid(const ampk_metal_qual_entry *e);
 M_I int ampk_metal_test_get_live_device_mock(uint32_t *out_fam, const char **out_name);
@@ -77,44 +72,30 @@ typedef struct {
     ampk_mtl_op_args a; uint64_t r2_off, r3_off, r0_gpu_off, kv_layer_stride, kv_side_stride, kv_head_stride;
     uint32_t kv_row_bytes, emb, heads, kvh, hd, rope_mode, kv_fmt, pos, n_rows, pad_m, pipe, gx, gy, tx, w_sp, aux_sp, w_vid, aux_vid; uint8_t op64[64];
 } ampk_mtl_e3_op_desc;
-typedef struct { uint64_t row_off, gpu_off, r4_off, log_off; uint32_t row_str, n, dt, d0, d1, lay; uint64_t wq, ws; } ampk_mtl_e3_logits_in;
 typedef struct { ampk_mtl_op_args a; uint32_t pipe, gx, tx, pad; } ampk_mtl_e4_probe_pkt;
 typedef struct { uint64_t fp0, fp1, step_bytes; uint32_t vocab, cached_valid, cached_idx, pad; } ampk_mtl_e5_post_io;
 typedef struct { ampk_mtl_op_args pair[2]; uint64_t row_off, gpu_off, r4_off, log_off; uint32_t row_str, n, v1_vid, nspans, w_sp_out, gx_out; uint64_t pad0; } ampk_mtl_e6_logits_io;
-#define M_FN AMPK_MTL_INTERNAL int64_t
-#define M_C const void *, int64_t
-#define M_M void *, int64_t
-M_FN ampk_mtl_init_check_bufs(M_C, M_M, int64_t, int64_t); M_FN ampk_mtl_e3_fp_over_limit(int64_t, int64_t, int64_t, int64_t); M_FN ampk_mtl_e3_fill_stats_hdr(M_M, M_C, M_C);
-M_FN ampk_mtl_e3_argmax_f32_bits(M_C, M_M, int64_t);       M_FN ampk_mtl_e3_verify_ftz_probe(M_C, M_C);
-M_FN ampk_mtl_e3_verify_class2_mul(M_C, int64_t);          M_FN ampk_mtl_e3_prep_argmax_probe(M_M, M_M, int64_t, int64_t);      M_FN ampk_mtl_e3_verify_prims_probe(M_C, M_C);
-M_FN ampk_mtl_e3_resolve_buf_view(M_C, M_C, M_M);          M_FN ampk_mtl_e3_resolve_ten_view(M_C, M_C, M_M);                    M_FN ampk_mtl_e3_op_pass1(M_C, M_C, M_M);
-M_FN ampk_mtl_e3_op_pass2(M_C, M_C, M_M);                  M_FN ampk_mtl_e3_build_logits_args(M_C, M_M);                        M_FN ampk_mtl_e3_fill_probe_buf(M_M, int64_t);
-M_FN ampk_mtl_e4_fill_math_probe(M_M, int64_t);            M_FN ampk_mtl_e4_verify_math_probe(M_C, int64_t);                    M_FN ampk_mtl_e4_probe_op_a(M_M, int64_t, int64_t);
-M_FN ampk_mtl_e4_probe_op_b(M_M, int64_t, int64_t);        M_FN ampk_mtl_e5_encode_argmax_args(M_M, int64_t, int64_t, int64_t, int64_t); M_FN ampk_mtl_e5_post_step(M_C, M_M, int64_t);
-M_FN ampk_mtl_e5_prep_op_meta(M_C, M_C, M_M);              M_FN ampk_mtl_e6_prep_logits(M_C, M_C, M_M);                         M_FN ampk_mtl_e6_span_slice(M_C, int64_t, M_M);
-M_FN ampk_mtl_e6_plan_slice(M_C, int64_t, int64_t, M_M);   M_FN ampk_mtl_e6_fill_probe_common(M_M, M_M);                        M_FN ampk_mtl_e7_verify_class1_kv(M_C);
-M_FN ampk_mtl_e7_prep_class2(M_M, M_M, int64_t);           M_FN ampk_mtl_e7_verify_class2_kv(M_C);                              M_FN ampk_mtl_e7_fill_matmul_xf(M_M, int64_t);
-#undef M_M
-#undef M_C
-#undef M_FN
+AMPK_INTERNAL int64_t
+    ampk_mtl_str_op(AMPK_RO, AMPK_RO, int64_t), ampk_mtl_str_copy(AMPK_RW, AMPK_RO),
+    ampk_mtl_entry_valid(AMPK_RO, AMPK_RO, int64_t), ampk_mtl_lookup_op(AMPK_RW, int64_t, int64_t, int64_t),
+    ampk_mtl_prefix_budget(AMPK_RO, AMPK_RW, AMPK_RO), ampk_mtl_plan_gate(AMPK_RO, AMPK_RO, AMPK_RO, AMPK_RO, AMPK_RW,
+        int64_t, int64_t, int64_t, int64_t, int64_t, int64_t),
+    ampk_mtl_init_check_bufs(AMPK_RO, AMPK_RW, int64_t, int64_t), ampk_mtl_e3_argmax_f32_bits(AMPK_RO, int64_t),
+    ampk_mtl_e3_fp_over_limit(int64_t, int64_t, int64_t, int64_t), ampk_mtl_e3_verify_ftz_probe(AMPK_RO, AMPK_RO),
+    ampk_mtl_e3_fill_stats_hdr(AMPK_RW, AMPK_RO, int64_t, int64_t, int64_t, int64_t),
+    ampk_mtl_e3_verify_class2_mul(AMPK_RO, int64_t), ampk_mtl_e3_prep_argmax_probe(AMPK_RW, AMPK_RW, int64_t, int64_t),
+    ampk_mtl_e3_verify_prims_probe(AMPK_RO, AMPK_RO), ampk_mtl_e3_resolve_buf_view(AMPK_RO, AMPK_RO, AMPK_RW),
+    ampk_mtl_e3_op_pass1(AMPK_RO, AMPK_RO, AMPK_RW), ampk_mtl_e3_op_pass2(AMPK_RO, AMPK_RO, AMPK_RW),
+    ampk_mtl_e3_fill_probe_buf(AMPK_RW, int64_t), ampk_mtl_e4_fill_math_probe(AMPK_RW, int64_t),
+    ampk_mtl_e4_verify_math_probe(AMPK_RO, int64_t), ampk_mtl_e4_probe_op_a(AMPK_RW, int64_t, int64_t),
+    ampk_mtl_e4_probe_op_b(AMPK_RW, int64_t, int64_t),
+    ampk_mtl_e5_encode_argmax_args(AMPK_RW, int64_t, int64_t, int64_t, int64_t),
+    ampk_mtl_e5_post_step(AMPK_RO, AMPK_RW, int64_t), ampk_mtl_e5_prep_op_meta(AMPK_RO, AMPK_RO, AMPK_RW),
+    ampk_mtl_e6_prep_logits(AMPK_RO, AMPK_RO, AMPK_RW), ampk_mtl_e6_span_slice(AMPK_RO, int64_t, AMPK_RW),
+    ampk_mtl_e6_plan_slice(AMPK_RO, int64_t, int64_t, AMPK_RW), ampk_mtl_e6_fill_probe_common(AMPK_RW, AMPK_RW),
+    ampk_mtl_e7_verify_class1_kv(AMPK_RO), ampk_mtl_e7_prep_class2(AMPK_RW, AMPK_RW, int64_t),
+    ampk_mtl_e7_verify_class2_kv(AMPK_RO), ampk_mtl_e7_fill_matmul_xf(AMPK_RW, int64_t), ampk_mtl_e11_ftz_p5(AMPK_RW),
+    ampk_mtl_e11_ftz_kv_row(int64_t, int64_t, AMPK_RW, AMPK_RW),
+    ampk_mtl_e11_ftz_vectors(AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RW);
 #endif
-static inline void ampk_metal_probe_ftz_p5(uint32_t out_p5[24]) {
-    static const uint32_t k_p5[24] = {
-        0x20000000u, 0x20000000u, 0x00800000u, 0x00000000u, 0x01000000u, 0x00800000u, 0xA0000000u, 0x1F800000u,
-        0x00800000u, 0x00800001u, 0x3F7FFFFFu, 0x00800000u, 0x20000001u, 0x1FFFFFFEu, 0x00400000u, 0x7F000000u,
-        0x00800000u, 0x00000001u, 0x80000001u, 0x80000000u, 0x000116C2u, 0x00022D84u, 0x800116C2u, 0x00000000u };
-    for (uint32_t i = 0u; i < 24u; i++) out_p5[i] = k_p5[i];
-}
-static inline void ampk_metal_probe_ftz_vectors(float *x_in, float *y_in, float *w_f32, float *b_f32, uint8_t *w_q8, float *cos_t, float *sin_t) {
-    for (uint32_t i = 0u; i < 256u; i++) x_in[i] = ((i & 1u) ? -1.0f : 1.0f) * (0.25f + (float)(i & 15u) * 0.0625f);
-    for (uint32_t i = 0u; i < 32u; i++) {
-        y_in[i] = ((i & 2u) ? -1.0f : 1.0f) * (0.3125f + (float)((i + 3u) & 15u) * 0.0625f);
-        w_f32[i] = 1.0f + (float)i * 0.015625f; b_f32[i] = -0.125f + (float)(i & 7u) * 0.03125f;
-        if (w_q8) w_q8[2u + i] = (uint8_t)(int8_t)((int32_t)(i * 7u) - 100);
-    }
-    for (uint32_t i = 0u; i < 16u; i++) { cos_t[i] = 0.8f; sin_t[i] = 0.6f; }
-}
-static inline void ampk_metal_probe_ftz_kv_row(uint32_t pos, int q8, float *kv, float *vv) {
-    for (uint32_t j = 0u; j < 32u; j++) { uint32_t a0 = (pos * 7u + j * 3u + (uint32_t)q8) & 15u, b0 = (pos * 5u + j * 11u + 1u) & 15u; kv[j] = (((pos + j) & 1u) ? -1.0f : 1.0f) * (0.0625f + (float)a0 * 0.03125f); vv[j] = (((pos + j + 1u) & 1u) ? -1.0f : 1.0f) * (0.0625f + (float)b0 * 0.03125f); }
-}
 #endif /* AMPK_METAL_H */

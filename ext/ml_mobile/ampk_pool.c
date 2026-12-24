@@ -65,7 +65,6 @@ _Static_assert(sizeof(_Atomic uint32_t) == sizeof(uint32_t) && _Alignof(_Atomic 
 #endif
 enum { AMPK_POOL_MAX_WORKERS = 64u, AMPK_POOL_FAST_SPINS = 2048u, AMPK_POOL_OVERSUB_SPINS = 32u, AMPK_POOL_MAX_TIME_SPINS = 2097152u };
 #define AMPK_POOL_SPIN_NS 250000ull
-AMPK_INTERNAL int64_t ampk_pool_e7_spin_expired(int64_t spins, int64_t fast, int64_t bud, int64_t now, void *t0, int64_t tl);
 static inline void ampk_cpu_pause(void) {
 #if defined(__aarch64__) && defined(__has_builtin)
 #if __has_builtin(__builtin_arm_yield)
@@ -145,8 +144,7 @@ static int detect_big_cores(uint32_t need_cores, cpu_set_t *out_mask) {
         } if (found) found = (fmax > fmin);
     }
     if (!found) return 0;
-    AMPK_MEMSET(out_mask, 0, sizeof(*out_mask)); AMPK_MEMCPY(out_mask, &need_cores, sizeof(need_cores));
-    return (int)ampk_pool_e3_select_big_tiers(cpus, na * 4, freqs, na * 8, out_mask, (int64_t)sizeof(*out_mask));
+    return (int)ampk_pool_e3_select_big_tiers(cpus, na * 4, freqs, na * 8, out_mask, sizeof *out_mask, need_cores);
 }
 static inline void pool_sig_done(ampk_pool *p, int r) { _Atomic uint32_t *a = r ? &p->ready_cnt : &p->done_seq; A_ADD(a, 1u, seq_cst); futex_wake(a, 1); }
 #else
@@ -168,7 +166,10 @@ void ampk_pool_record_sp(void *pm, uint32_t tid, uintptr_t leaf) {
 static inline int pool_call_task(ampk_pool *p, uint32_t t, uint32_t b, uint32_t e) { int rc = p->fn(p->ctx, t, b, e); if (rc != AMPK_OK) A_ST(&p->err_flag, 1u, relaxed); return rc; }
 static int pool_exec_chunks(ampk_pool *p, uint32_t tid) {
     uint32_t total = p->total_items, chunk = p->dyn_chunk;
-    if (!chunk) { uint32_t nt = p->n_threads, q = total / nt, r = total % nt, b = tid * q + (tid < r ? tid : r), e = b + q + (tid < r); return b < e ? pool_call_task(p, tid, b, e) : AMPK_OK; }
+    if (!chunk) {
+        uint64_t r = (uint64_t)ampk_pool_e11_plan(total, p->n_threads, tid, 0);
+        uint32_t b = (uint32_t)r, e = (uint32_t)(r >> 32); return b < e ? pool_call_task(p, tid, b, e) : AMPK_OK;
+    }
     if (p->static_n) { int rc = pool_call_task(p, tid, tid * p->static_n, (tid + 1u) * p->static_n); if (rc != AMPK_OK) return rc; }
     while (!A_LD(&p->err_flag, relaxed) && A_LD(&p->next_item, relaxed) < (uint64_t)total) {
         uint64_t b64 = A_ADD(&p->next_item, (uint64_t)chunk, relaxed); if (b64 >= (uint64_t)total) break;
@@ -218,8 +219,10 @@ size_t ampk_pool_struct_bytes(uint32_t t) { return (t > 1u) ? (size_t)((sizeof(a
 _Static_assert(AMPK_POOL_MAX_WORKERS == 64u && _Alignof(ampk_pool) == 64u && AMPK_MIN_WORKER_STACK == 65536u && AMPK_POOL_OVERSUB_SPINS == 32u && AMPK_POOL_FAST_SPINS == 2048u && AMPK_POOL_SPIN_NS == 250000ull && AMPK_POOL_MAX_TIME_SPINS == 2097152u && sizeof(uint64_t) == 8u, "host_native pool pin");
 int ampk_pool_init(void *mem, uint32_t eff_t, size_t stack_b, int dis_pin, uint32_t *out_used) {
     if (eff_t <= 1u) { if (out_used) *out_used = 0u; return AMPK_OK; }
-    uint64_t cfg[2] = {0u, 0u}; if (!ampk_pool_e4_init_cfg((int64_t)(uintptr_t)mem, (int64_t)eff_t, (int64_t)stack_b, (int64_t)detect_avail_cpus(), cfg, 16)) return AMPK_ERR_ARG;
-    ampk_pool *p = (ampk_pool *)mem; AMPK_MEMSET(p, 0, sizeof(*p)); p->n_threads = eff_t; p->disable_pinning = dis_pin; p->fast_spins = (uint32_t)cfg[0]; p->spin_budget_ns = cfg[1]; uint32_t w = eff_t - 1u;
+    int64_t cfg = ampk_pool_e4_init_cfg((int64_t)(uintptr_t)mem, eff_t, stack_b, detect_avail_cpus());
+    ampk_pool *p = (ampk_pool *)mem; uint32_t w = eff_t - 1u; if (!cfg) return AMPK_ERR_ARG;
+    AMPK_MEMSET(p, 0, sizeof *p); p->n_threads = eff_t; p->disable_pinning = dis_pin;
+    p->fast_spins = (uint32_t)cfg; p->spin_budget_ns = (uint64_t)cfg >> 32;
 #if defined(AMPK_USE_FUTEX)
     if (!dis_pin) p->has_big_mask = detect_big_cores(eff_t, &p->big_mask);
 #else
@@ -248,8 +251,8 @@ static int pool_run_impl(void *pm, uint32_t tot, ampk_par_task_fn fn, void *ctx,
     ampk_pool *p = (ampk_pool *)pm; if (!p || p->n_threads <= 1u || tot <= 1u) return fn(ctx, 0u, 0u, tot);
     p->fn = fn; p->ctx = ctx; p->total_items = tot; p->static_n = p->dyn_chunk = 0u;
     if (dyn && tot > p->n_threads) {
-        uint32_t nt = p->n_threads, sn = (tot >> 1) / nt, send = sn * nt, den = 3u * nt, dc = (uint32_t)(((uint64_t)(tot - send) + den - 1u) / den);
-        p->static_n = sn; p->dyn_chunk = dc ? dc : 1u; A_ST(&p->next_item, (uint64_t)send, relaxed);
+        uint64_t pl = (uint64_t)ampk_pool_e11_plan(tot, p->n_threads, 0, 1); p->dyn_chunk = (uint32_t)(pl >> 32);
+        p->static_n = (uint32_t)pl; A_ST(&p->next_item, (uint64_t)p->static_n * p->n_threads, relaxed);
     }
     A_ST(&p->err_flag, 0u, relaxed); ampk_gen_val_t ng = A_LD(&p->gen, relaxed) + 1u; if (!ng) ng = 1u; A_ST(&p->gen, ng, seq_cst);
     if (A_LD(&p->work_waiters, seq_cst)) { POOL_LOCK(p); pool_wake_work(p); POOL_UNLOCK(p); }

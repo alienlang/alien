@@ -59,7 +59,6 @@ _Static_assert(sizeof(void *) == 8u && sizeof(ffi_slot) == 24u && P(ffi_slot, mo
                AMPK_M_AUDIO_WINDOW == 92u && AMPK_META_PREFIX_BYTES >= 96u && AMPK_KIND_WHISPER == 2 && AMPK_KIND_VAD == 3 && AMPK_KIND_VISION == 4,
                "host_native FFI ABI pin");
 #undef P
-AMPK_INTERNAL int64_t ampk_ffi_e8_media_arg(int64_t mode, int64_t kind, int64_t flag1, int64_t ptr_nz, int64_t n, int64_t lim);
 static void ffi_clear_err(void) { (void)ffi_record_msg(0, ""); }
 static int32_t ffi_record_err(int rc, const ampk_err *e) { return ffi_record_msg(rc, (e && e->message) ? e->message : ""); }
 FFI_NOINLINE int64_t ffi_finish64(int32_t s, int rc, const ampk_err *e, int64_t v) {
@@ -70,12 +69,11 @@ FFI_NOINLINE int64_t ffi_finish64(int32_t s, int rc, const ampk_err *e, int64_t 
 static inline int32_t ffi_finish(int32_t s, int rc, const ampk_err *e, int32_t v) { return (int32_t)ffi_finish64(s, rc, e, (int64_t)v); }
 FFI_NOINLINE int32_t ffi_release_msg(int32_t s, int rc, const char *m) { ampk_err e = {rc, m}; return (int32_t)ffi_finish64(s, rc, &e, 0); }
 FFI_NOINLINE int32_t slot_lookup_op(int32_t h, int do_close, ampk_model **out_m, int32_t *out_slot) {
-    uint64_t out16[2] = {0u, 0u}; FFI_LOCK();
-    int64_t st = ampk_ffi_e3_slot_op(g_slots, (int64_t)sizeof(g_slots), out16, 16, (int64_t)h, do_close ? 2 : 1);
-    FFI_UNLOCK();
-    if (st) return ffi_record_msg(AMPK_ERR_ARG, st == 1 ? "invalid handle" : st == 2 ? "closed or stale handle"
-        : do_close ? "cannot close handle while call is in flight" : "handle busy in concurrent call");
-    *out_m = (ampk_model *)(uintptr_t)out16[0]; if (!do_close && out_slot) *out_slot = (int32_t)out16[1];
+    FFI_LOCK(); int64_t st = ampk_ffi_e3_slot_op(g_slots, sizeof g_slots, h, do_close ? 2 : 1); FFI_UNLOCK();
+    if ((uint64_t)st <= 3u) /* not a sign test: AArch64 TBI/MTE pointer tags may set bit 63 */
+        return ffi_record_msg(AMPK_ERR_ARG, st == 1 ? "invalid handle" : st == 2 ? "closed or stale handle"
+            : do_close ? "cannot close handle while call is in flight" : "handle busy in concurrent call");
+    *out_m = (ampk_model *)(uintptr_t)st; if (out_slot) *out_slot = (h & 127) - 1;
     return AMPK_OK;
 }
 #define FFI_ACQ(h, m, s) ampk_model *m = NULL; int32_t s = 0, _acq = slot_lookup_op((h), 0, &(m), &(s)); if (_acq != AMPK_OK) return _acq
@@ -83,9 +81,9 @@ int32_t ampk_ffi_open(const char *path, uint32_t wmode, uint32_t max_ctx, uint32
     ampk_open_opts opts = {.weights = wmode, .max_ctx = max_ctx, .threads = threads, .memory_ceiling = ceil_b, .disable_avail_check = dis_av};
     ampk_model *m = NULL; ampk_err e = {0, NULL}; int rc = ampk_open_path(path, &opts, &m, &e);
     if (rc != AMPK_OK) return ffi_record_err(rc, &e);
-    FFI_LOCK(); int32_t h = (int32_t)ampk_ffi_e3_slot_op(g_slots, (int64_t)sizeof(g_slots), NULL, 0, (int64_t)(uintptr_t)m, 0); FFI_UNLOCK();
+    FFI_LOCK(); int64_t h = ampk_ffi_e3_slot_op(g_slots, sizeof g_slots, (int64_t)(uintptr_t)m, 0); FFI_UNLOCK();
     if (!h) { ampk_close(m); return ffi_record_msg(AMPK_ERR_MEMORY, "FFI handle table full"); }
-    ffi_clear_err(); return h;
+    ffi_clear_err(); return (int32_t)h;
 }
 int32_t ampk_ffi_close(int32_t h) { ampk_model *m = NULL; int32_t a = slot_lookup_op(h, 1, &m, NULL); if (a != AMPK_OK) return a; ampk_close(m); ffi_clear_err(); return 0; }
 FFI_NOINLINE const char *ffi_check_hex_u32s(const char *x, int32_t n, float *d, const char *b, const char *l) {

@@ -52,12 +52,9 @@
                 (set! hp (+ hp 1)))
               (return 0))))))
 
-    ;; Handle table ops on g_slots[64] (24 B stride: model@0, gen@8, busy@12, retired@16) under caller lock:
-    ;; mode 0 = alloc (arg = model ptr, returns packed handle or 0 if full),
-    ;; mode 1 = acquire (arg = handle, writes model@0, slot@8 in out16, returns 0=ok/1=inv/2=stale/3=busy),
-    ;; mode 2 = close (arg = handle, writes model@0 in out16, returns 0=ok/1=inv/2=stale/3=busy).
-    (def ampk_ffi_e3_slot_op ((slots (slice u8 mut)) (out16 (slice u8 mut)) (arg i64) (mode i64)) -> i64
-      (if (> (len slots) 1048576) (return (if (= mode 0) 0 1)))
+    ;; Handle ops under the caller lock: mode 0 allocates (handle, or 0 when full); acquire (1) and close (2) return
+    ;; the model pointer, or 1=invalid/2=stale/3=busy. No pointer is below 4, so tagged addresses stay valid.
+    (def ampk_ffi_e3_slot_op ((slots (slice u8 mut)) (arg i64) (mode i64)) -> i64
       (if (= mode 0)
         (let ((i i64 0) (off i64 0))
           (if (= arg 0) (return 0))
@@ -73,9 +70,9 @@
             (set! i (+ i 1))
             (set! off (+ off 24)))
           (return 0)))
-      (if (or (<= arg 0) (< (len out16) 16)) (return 1))
+      (if (<= arg 0) (return 1))
       (let ((slot i64 (- (bit-and arg 127) 1)) (gen i64 (shr arg 7)))
-        (if (or (< slot 0) (> slot 40000) (= gen 0)) (return 1))
+        (if (or (< slot 0) (= gen 0)) (return 1))
         (let ((off i64 (* slot 24)))
           (if (and (>= off 0) (<= off 1048576) (<= (+ off 24) (len slots)))
             (let ((m i64 (load-u64 slots off))
@@ -83,8 +80,6 @@
                   (busy i64 (load-u32 slots (+ off 12))))
               (if (or (= m 0) (!= sg gen)) (return 2))
               (if (!= busy 0) (return 3))
-              (put-u64! out16 0 m)
-              (put-u64! out16 8 slot)
               (if (= mode 2)
                 (progn
                   (put-u64! slots off 0)
@@ -92,7 +87,7 @@
                     (put-u32! slots (+ off 16) 1)
                     (put-u32! slots (+ off 8) (bit-and (+ sg 1) 4294967295))))
                 (put-u32! slots (+ off 12) 1))
-              (return 0)))
+              (return m)))
           (return 1))))))
 
 ;; Pool leaves: sysfs path formatter, cpu_set_t collector, and deterministic worst-case O(n)
@@ -143,15 +138,13 @@
           (set! c (+ c 1)))
         (return n)))
 
-    ;; Deterministic worst-case O(n) big-core tier selector over parallel u32 cpus[n] and u64 freqs[n] (read-only).
-    ;; Skips 0 and UINT64_MAX (matching baseline ampk_pool.c ceiling), finds the exact need-th largest threshold
-    ;; via 64-bit MSB bitwise binary search on the answer space (O(64*n) = O(n), O(1) space, 0 array writes),
-    ;; then runs one tie-inclusive mask sweep. Reads need_cores from out_mask[0..4]; returns 1 iff need <= picked < n.
-    (def ampk_pool_e3_select_big_tiers ((cpus (slice u8)) (freqs (slice u8)) (out-mask (slice u8 mut))) -> i64
+    ;; Select big cores in O(n) by MSB threshold search, skipping 0 and UINT64_MAX; 1 iff need <= picked < n.
+    (def ampk_pool_e3_select_big_tiers ((cpus (slice u8)) (freqs (slice u8))
+                                        (out-mask (slice u8 mut)) (need i64)) -> i64
       (if (or (> (len freqs) 32768) (> (len cpus) 32768) (> (len out-mask) 1024)) (return 0))
       (let ((n i64 (shr (len freqs) 3)))
         (if (or (< (len out-mask) 8) (< (len cpus) (shl n 2)) (> n 4096)) (return 0))
-        (let ((need i64 (load-u32 out-mask 0)))
+        (let ((need i64 (bit-and need 4294967295)))
           (if (or (<= n need) (<= need 0)) (return 0))
           (let ((z i64 0)) (while (< z (len out-mask)) (put! out-mask z 0) (set! z (+ z 1))))
           (let ((thresh i64 0) (bit i64 63))
@@ -209,44 +202,34 @@
           (put-u64! out24 0 al) (put-u64! out24 8 lead) (put-u64! out24 16 trail)
           (return 1))))
 
-    ;; Validate pool init args & choose spin budget into out16 (fast_spins@0 u32, spin_ns@8 u64).
-    ;; Rejects unsigned stack_b < 65536 (0 <= stack_b < 65536); stack_b >= 2^63 passes to pthread -> ERR_MEMORY.
-    (def ampk_pool_e4_init_cfg ((mem-addr i64) (eff-t i64) (stack-b i64) (avail-cpus i64)
-                                (out16 (slice u8 mut))) -> i64
-      (if (or (< (len out16) 16) (= mem-addr 0) (> eff-t 64) (!= (bit-and mem-addr 63) 0)
+    ;; Pack the validated pool spin budget, letting huge stack sizes reach pthread; 0 rejects the arguments.
+    (def ampk_pool_e4_init_cfg ((mem-addr i64) (eff-t i64) (stack-b i64) (avail-cpus i64)) -> i64
+      (if (or (= mem-addr 0) (> eff-t 64) (!= (bit-and mem-addr 63) 0)
               (and (>= stack-b 0) (< stack-b 65536)))
         (return 0))
-      (if (> eff-t avail-cpus)
-        (progn (put-u32! out16 0 32) (put-u64! out16 8 0))
-        (progn (put-u32! out16 0 2048) (put-u64! out16 8 250000)))
-      (return 1))
+      (return (if (> eff-t avail-cpus) 32 (bit-or 2048 (shl 250000 32)))))
 
-    ;; Pack 4 binary32 sampling bits (in28: temp@0, top_k@4, top_p@8, min_p@12, rp@16, slo@20, shi@24)
-    ;; into LP64 ampk_sampling[48 B] via pure-integer IEEE-754 f32->f64 widening (0 FP instructions).
+    ;; Widen four binary32 sampling fields into LP64 ampk_sampling with integer arithmetic only. Fields sit at
+    ;; in28 offsets 0, 8, 12, 16 and land at twice that offset; top_k (4 -> 8) and the seed (20 -> 40) copy through.
     (def ampk_ffi_e4_sampling_bits ((in28 (slice u8)) (out48 (slice u8 mut))) -> i64
       (if (or (< (len in28) 28) (< (len out48) 48)) (return 0))
-      (put-u32! out48 8 (load-u32 in28 4))
-      (put-u32! out48 12 0)
-      (put-u64! out48 40 (bit-or (load-u32 in28 20) (shl (load-u32 in28 24) 32)))
-      (let ((k i64 0))
-        (while (< k 4)
-          (let ((ioff i64 (if (= k 0) 0 (if (= k 1) 8 (if (= k 2) 12 16))))
-                (ooff i64 (if (= k 0) 0 (if (= k 1) 16 (if (= k 2) 24 32)))))
-            (let ((u i64 (load-u32 in28 ioff)))
-              (let ((sign i64 (shl (bit-and (shr u 31) 1) 63))
-                    (exp i64 (bit-and (shr u 23) 255))
-                    (frac i64 (bit-and u 8388607)) (res i64 0))
+      (put-u64! out48 8 (load-u32 in28 4))
+      (put-u64! out48 40 (load-u64 in28 20))
+      (let ((off i64 0))
+        (while (and (>= off 0) (<= off 16))
+          (let ((u i64 (load-u32 in28 off)))
+            (let ((exp i64 (bit-and (shr u 23) 255)) (frac i64 (bit-and u 8388607)))
+              (let ((e i64 (+ exp 896)))
                 (if (= exp 0)
-                  (if (= frac 0) (set! res sign)
-                    (let ((e i64 897))
-                      (while (= (bit-and frac 8388608) 0) (set! frac (shl frac 1)) (set! e (- e 1)))
-                      (set! res (bit-or sign (bit-or (shl e 52) (shl (bit-and frac 8388607) 29))))))
-                  (if (= exp 255)
-                    (let ((np i64 (if (!= frac 0) (bit-or (shl 1 51) (shl frac 29)) 0)))
-                      (set! res (bit-or sign (bit-or (shl 2047 52) np))))
-                    (set! res (bit-or sign (bit-or (shl (+ exp 896) 52) (shl frac 29))))))
-                (put-u64! out48 ooff res))))
-          (set! k (+ k 1))))
+                  (if (= frac 0) (set! e 0)
+                    (let ((sh i64 (- (clz frac) 40)))
+                      (set! e (- 897 sh))
+                      (set! frac (bit-and (shl frac sh) 8388607)))))
+                (if (= exp 255)
+                  (progn (set! e 2047) (if (!= frac 0) (set! frac (bit-or frac 4194304)))))
+                (put-u64! out48 (shl off 1)
+                  (bit-or (shl (shr u 31) 63) (bit-or (shl e 52) (shl frac 29)))))))
+          (set! off (+ off (if (= off 0) 8 4)))))
       (return 1))))
 
 ;; Wave E5 host FFI slice-bounds leaf (atom-safe, 0 OOB traps, 0 FP/SIMD).
@@ -259,7 +242,7 @@
       (let ((bn i64 (len buf)))
         (if (= mode 0)
           (progn
-            (if (or (!= c 0) (< bn 0) (> bn 2147483647)) (return -1))
+            (if (or (!= c 0) (u< 2147483647 bn)) (return -1))
             (if (= b 0) (return bn))
             (return (if (and (>= a 0) (< a bn)) (at buf a) -1))))
         (if (= mode 1)
@@ -370,7 +353,20 @@
                        (if (or (u< 4095 (- n 1)) (u< 4095 (- lim 1))) 1 0))))
         (return (shl bad 1))))))
 
+;; Wave E11 pool chunk planning leaf.
+(def- xa-mlm-host-e11 ()
+  '(;; Plan pool work for u32 total/nt. dyn=0 packs tid's balanced [begin, end) as begin | end << 32, or 0 when
+    ;; tid >= nt. dyn=1 packs guided static items per worker (half the work) | ceil(rest / (3 * nt)) << 32.
+    (def ampk_pool_e11_plan ((total i64) (nt i64) (tid i64) (dyn i64)) -> i64
+      (if (or (= nt 0) (u< 1 dyn)) (return 0))
+      (let* ((q i64 (udiv (shr total dyn) nt)) (r i64 (- total (* q nt))))
+        (if (= dyn 1)
+          (return (bit-or q (shl (udiv (+ (udiv (+ r 2) 3) (- nt 1)) nt) 32))))
+        (if (not (u< tid nt)) (return 0))
+        (let ((b i64 (+ (* tid q) (if (< tid r) tid r))))
+          (return (bit-or b (shl (+ (+ b q) (if (< tid r) 1 0)) 32))))))))
+
 ;; Combined freestanding Typed Alien-S source compiled via build_fs_leaf_obj.aln into host_e3_native.o.
 (def xa-mlm-host-e3-src ()
   (append (xa-mlm-host-e3-ffi) (xa-mlm-host-e3-pool) (xa-mlm-host-e4-open)
-          (xa-mlm-host-e5) (xa-mlm-host-e6) (xa-mlm-host-e7) (xa-mlm-host-e8)))
+          (xa-mlm-host-e5) (xa-mlm-host-e6) (xa-mlm-host-e7) (xa-mlm-host-e8) (xa-mlm-host-e11)))

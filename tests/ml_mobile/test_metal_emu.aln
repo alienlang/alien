@@ -188,20 +188,22 @@
 ;; Build one Pure-Alien + thin C++17 MSL bridge binary (dir/bin_TAG) with one C/C++ compiler pair; returns the
 ;; build result #(rc out err).
 (def- build-msl-bin ((cxx str) (cc str) (bridge str) (aln-o str) (extra (list str)) (kpath str) (dir str) (tag str))
-  -> (vec any) (!io !exec)
+  -> (vec any) (!io !fs-ro !exec)
   (let* ((sc-obj (cat dir (cat "/scalar_" (cat tag ".o"))))
          (c1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
                                 "-fno-lto" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
                                 "-c" "ext/ml_mobile/ampk_tier_scalar.c" "-o" sc-obj) ""))
+         (ap-obj (cat dir "/metal_apple_e3_native.o"))
+         (c2 (if (fx= (at c1 0) 0) (tc/build-metal-apple-e3-obj (tc/host-alien-target) ap-obj) c1))
          (bin (cat dir (cat "/bin_" tag)))
          (def-k (cat "-DMSL_FILE=\"" (cat kpath "\"")))
-         (tail (append (list bridge sc-obj aln-o) (append (tc/host-link-libs) (list "-lm" "-o" bin)))))
-    (if (fx= (at c1 0) 0)
+         (tail (append (list bridge sc-obj aln-o ap-obj) (append (tc/host-link-libs) (list "-lm" "-o" bin)))))
+    (if (fx= (at c2 0) 0)
       (sh/exec-cmd (cons cxx (append (list "-std=c++17" "-ffp-contract=off" "-fno-fast-math"
                                            "-fno-lto" "-Wall" "-Wextra" "-Werror" "-Wno-attributes"
                                            "-pthread" "-Iext/ml_mobile" "-Itests/ml_mobile" def-k)
                                      (append extra tail))) "")
-      c1)))
+      c2)))
 
 ;; Build and run a Pure-Alien + thin C++17 MSL bridge binary with one C++ compiler; returns (fails . skips).
 (def- run-msl-harness ((label str) (cxx (? str)) (cc (? str)) (bridge str) (aln-c (vec any)) (aln-o str)
