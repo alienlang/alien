@@ -114,31 +114,29 @@
     (ptr-put-i64! io 2 (if (and (!= arg 0) (!= kind 10)) 1 arg))
     (return 0)))
 
-;; Scalar entrypoint result map for kind 0..10, core rc, raw scalar `v` (u64 bits), and io[0] = out width from
-;; adm_jni_s_call_pre: io[0] = value to write (free-space clamps u64 to i64 max), io[1] = Java result (mmap 1/0,
-;; mapped clamped u32 count or -1, else rc), io[2] = Java result when the write fails. Return a signed region count
-;; (+1 int, -1 long, 0 on error or no output), or 0 with io[1] = io[2] = -1 on a bad kind.
-(def adm_jni_s_call_post ((kind i64) (rc i64) (v i64) (io (ptr i64 mut))) -> i64
+;; Map the widened core return (negative on failure, unsigned count for mapped) and long output v. Replace
+;; width with the long payload, success result and write-failure result. Class writes directly from the int frame.
+;; Return the JNI region count: +1 int, -1 long, 0 on error or no output. Mapped never writes a region.
+(def adm_jni_s_call_post ((kind i64) (raw i64) (v i64) (io (ptr i64 mut))) -> i64
   (if (ptr-null? io) (return 0))
-  (if (or (< kind 0) (> kind 10))
+  (if (u> kind 10)
     (progn
       (ptr-put-i64! io 1 -1)
       (ptr-put-i64! io 2 -1)
       (return 0)))
   (let ((fl i64 (table-ref AdmJniCallFlags kind))
         (w i64 (ptr-load-i64 io 0))
-        (res i64 rc)
-        (cnt i64 (bit-and v 4294967295)))
-    (if (= kind 5) (set! res (if (> rc 0) 1 0)))
+        (res i64 raw))
+    (if (= kind 5) (set! res (if (> raw 0) 1 0)))
     (if (= kind 9)
       (set! res
         (cond
-          ((!= rc 0) -1)
-          ((> cnt 2147483647) 2147483647)
-          (t cnt))))
+          ((< raw 0) -1)
+          ((> raw 2147483647) 2147483647)
+          (t raw))))
     (ptr-put-i64! io 0 (if (and (= kind 3) (< v 0)) 9223372036854775807 v))
     (ptr-put-i64! io 1 res)
     (let ((wfail i64 (if (!= (bit-and fl 64) 0) -16 res)))
       (ptr-put-i64! io 2 (if (!= (bit-and fl 128) 0) -1 wfail))
-      (if (or (!= rc 0) (u> w 2)) (return 0))
+      (if (or (!= raw 0) (= kind 9) (u> w 2)) (return 0))
       (return (if (= w 2) -1 w)))))
