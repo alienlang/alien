@@ -157,9 +157,14 @@
         (t (let ((v (true-pixel s (fx+ p (fx* x (fxshr bits 3))) bits m keep-alpha)))
              (raster sp tab m indices keep-alpha (c/put-rgba out i v) (fx+ x 1) y p (fx+ i 4)))))))
 
-  ;; 16-byte SSSE3/NEON/SIMD128 PSHUFB mask converting 4 BGR24 pixels (12 B) -> 4 RGB0 pixels (16 B).
+  ;; 16-byte PSHUFB/TBL mask ([2,1,0,128, 5,4,3,128, 8,7,6,128, 11,10,9,128]) for 4 BGR24 -> 4 RGB0 pixels,
+  ;; packed as 4 little-endian u32 words (avoids a quoted cons-list / align16 static-quote slab in media_ffi).
   (def- bgr24-shuf-mask () -> u8-vec
-    (u8-vec-from-list '(2 1 0 128 5 4 3 128 8 7 6 128 11 10 9 128)))
+    (let* (((m0 !u8-vec) (u8-vec-make 16 0))
+           ((m1 !u8-vec) (u8-vec-set-u32 m0 0 2147483906))
+           ((m2 !u8-vec) (u8-vec-set-u32 m1 4 2147681285))
+           ((m3 !u8-vec) (u8-vec-set-u32 m2 8 2147878664)))
+      (u8-vec-set-u32 m3 12 2148076043)))
 
   ;; 6-register-param 16-pixel-unrolled SIMD BGR24->RGB0 row loop (4 inline pshufb/tbl/swizzle per 16 px).
   (def- bgr24-row16 ((s str) (mask u8-vec) (p-lim i64) (p i64) (d i64) (out !u8-vec)) -> !u8-vec
