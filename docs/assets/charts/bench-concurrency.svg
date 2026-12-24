@@ -132,5 +132,5 @@
   <rect x="430.0" y="557.5" width="354.0" height="9.5" rx="3" fill="#b45309"/>
   <rect x="430.0" y="582.0" width="354.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
   <text x="607.0" y="596.0" text-anchor="middle" font-size="9.2" font-weight="700" fill="#0f766e">56% faster: Go · 40% Node.js · 88% Erlang · 98% C/Rust</text>
-  <text x="22" y="632.0" font-size="9.8" fill="#6e7781">Source: bench/acr/conc_bench/results.json (8247cacde1) · 50k live fanout &amp; VmHWM RSS in table below</text>
+  <text x="22" y="632.0" font-size="9.8" fill="#6e7781">Source: bench/acr/conc_bench/results.json (91b2476e24) · 50k live fanout &amp; VmHWM RSS in table below</text>
 </svg>
