@@ -191,17 +191,18 @@
           ((and (fx= b 62) (fx= i (fx- p5 2))) (hdr-ok-end s (fx+ i 1) p5 n dp))
           (t -1)))))
 
-  ;; Extract cached literal `(def[-] name params -> ret-ty` header prefix once at cold init ("" when untyped/threaded/complex).
+  ;; Extract cached literal `(def[-] name params -> ret-ty` header prefix once at cold init (out-of-line for compact Wasm32).
   (def- cached-hdr ((raw str)) -> str
-    (let* ((n (len raw))
-           (p4 (if (and (fx>= n 10) (string-eq-at raw 0 "(def")
-                        (let ((b4 (byte raw 4))) (or (fx= b4 32) (and (fx= b4 45) (fx= (byte raw 5) 32)))))
-                 (string-find raw " -> " 5) -1))
-           (p5 (fx+ p4 4))
-           (e5 (if (and (fx> p4 0) (fx< p5 n)) (hdr-ok-end raw 0 p5 n 0) -1)))
-      (if (fx> e5 p5)
-        (let ((bp (skip-trivia raw e5 n))) (if (and (fx< bp n) (fx= (byte raw bp) 40)) (sub raw 0 e5) ""))
-        "")))
+    (if (fx< (len raw) 0) (cached-hdr "")
+      (let* ((n (len raw))
+             (p4 (if (and (fx>= n 10) (string-eq-at raw 0 "(def")
+                          (let ((b4 (byte raw 4))) (or (fx= b4 32) (and (fx= b4 45) (fx= (byte raw 5) 32)))))
+                   (string-find raw " -> " 5) -1))
+             (p5 (fx+ p4 4))
+             (e5 (if (and (fx> p4 0) (fx< p5 n)) (hdr-ok-end raw 0 p5 n 0) -1)))
+        (if (fx> e5 p5)
+          (let ((bp (skip-trivia raw e5 n))) (if (and (fx< bp n) (fx= (byte raw bp) 40)) (sub raw 0 e5) ""))
+          ""))))
 
   ;; Fill flat affine CachedForm vector from raw forms and frontend declaration indices.
   (def- fill-cached-forms ((forms (list TopForm)) (env fe/FeEnv) (fns (list fe/MirFn)) (i i64)
@@ -374,10 +375,17 @@
     (if (null ps) dst
       (let ((p (car ps))) (vec-patch-loop (put dst (car p) (cdr p)) (cdr ps)))))
 
-  ;; Clone non-empty vector src and apply deferred (idx . val) patches in place (zero work when empty).
+  ;; Apply 1-2 deferred (idx . val) patches via runtime SIMD vec-set (zero vec-clone-loop!).
+  (def- (vec-set-patches a) ((src (vec a)) (ps (list (pair i64 a)))) -> (vec a)
+    (if (null ps) src (let ((p (car ps))) (vec-set-patches (vec-set src (car p) (cdr p)) (cdr ps)))))
+
+  ;; Clone non-empty vector src and apply deferred (idx . val) patches (fast SIMD vec-set for 1-2 patches -> zero loop!).
   (def- (vec-clone-patch a) ((src (vec a)) (ps (list (pair i64 a)))) -> (vec a)
     (let ((n (vec-len src)))
-      (if (or (fx= n 0) (null ps)) src (vec-patch-loop (vec-clone-loop (vec-make n (vec-ref src 0)) src 0 n) ps))))
+      (cond
+        ((or (fx= n 0) (null ps)) src)
+        ((or (null (cdr ps)) (null (cdr (cdr ps)))) (vec-set-patches src ps))
+        (t (vec-patch-loop (vec-clone-loop (vec-make n (vec-ref src 0)) src 0 n) ps)))))
 
   ;; Invalidate any 4-form chunk containing a patched form position (dst FIRST -> PWF!).
   (def- invalidate-chunks ((dst (!vec str)) (ps (list (pair i64 CachedForm))) (nc i64)) -> (vec str)
@@ -392,25 +400,33 @@
         old
         (invalidate-chunks (vec-clone-loop (vec-make nc "") old 0 nc) ps nc))))
 
-  ;; Lower/emit only a slot whose source changed and whose declaration still matches.
-  (def- stage-one ((sess IncSession) (new TopForm) (old CachedForm) (pos i64)
-                   (edit StagedEdit)) -> (res/Option StagedEdit)
-    (let ((idx (cachedform-fn-idx old)))
-      (if (fx< idx 0) (res/None)
-        (let ((raw (topform-raw new)) (nm (cachedform-fn-name old)) (hdr (cachedform-hdr old)))
-          (match (fe/fe-lower-cached-body raw hdr nm (incsession-env sess) idx)
-            ((res/Err _) (res/None))
-            ((res/Ok fn)
-             (if (not (fe/fe-init-schema-stable? (incsession-meta sess) fn)) (res/None)
-               (match (bc/bc-compile-one-fn-fast fn (stagededit-pools edit))
-                 ((res/Err _) (res/None))
-                 ((res/Ok fp)
-                  (let ((nhdr (if (and (fx> (len hdr) 0) (string-eq-at raw 0 hdr)) hdr (cached-hdr raw))))
-                    (res/Some (make-stagededit
-                                (cons (cons pos (make-cachedform new idx nm nhdr))
-                                      (stagededit-form-patches edit))
-                                (cons (cons idx (car fp)) (stagededit-fn-patches edit)) (cdr fp)
-                                (cons idx (stagededit-changed edit))))))))))))))
+  ;; Single shared path staging one changed function at src[start..n): tries direct cached-header parse first (skipping scan-form-fast),
+  ;; falling back to scan-form-end + fe-lower-single-def on header change, ->>, |, or multi-body forms (compact Wasm32!).
+  (def- stage-changed ((sess IncSession) (src str) (start i64) (n i64) (old CachedForm) (pos i64)
+                       (edit StagedEdit)) -> (? (pair i64 StagedEdit))
+    (let* ((idx (cachedform-fn-idx old)) (nm (cachedform-fn-name old)) (hdr (cachedform-hdr old))
+           (hl (len hdr)) (hp (fx+ start hl))
+           (po (if (and (fx> hl 0) (fx< hp n) (string-eq-at src start hdr)
+                        (let ((c (byte src hp))) (or (fx= c 32) (fx= c 10) (fx= c 9) (fx= c 13))))
+                 (sx/parse-body-from src hp) nil))
+           (end1 (if (null po) -1 (sx/parseout-next po)))
+           (raw1 (if (fx> end1 0) (sub src start end1) ""))
+           (fast-ok (and (fx> end1 0) (fx< (string-find raw1 "->>" hl) 0) (fx< (bytes-find-byte raw1 hl 124) 0)))
+           (end (if fast-ok end1 (scan-form-end src start n 0 0 0))))
+      (if (fx< end 0) nil
+        (let* ((raw (if fast-ok raw1 (sub src start end)))
+               (fn (if (and fast-ok (not (null po)))
+                     (fe/fe-lower-parsed-body (sx/parseout-expr po) nm (incsession-env sess) idx)
+                     (match (fe/fe-lower-single-def raw (incsession-env sess) idx) ((res/Ok f) f) ((res/Err _) nil)))))
+          (if (or (null fn) (not (fe/fe-init-schema-stable? (incsession-meta sess) fn))) nil
+            (match (bc/bc-compile-one-fn-fast fn (stagededit-pools edit))
+              ((res/Err _) nil)
+              ((res/Ok fp)
+               (let ((nhdr (if (or fast-ok (and (fx> hl 0) (string-eq-at raw 0 hdr))) hdr (cached-hdr raw))))
+                 (cons end (make-stagededit
+                             (cons (cons pos (make-cachedform (make-topform start end raw "") idx nm nhdr)) (stagededit-form-patches edit))
+                             (cons (cons idx (car fp)) (stagededit-fn-patches edit)) (cdr fp)
+                             (cons idx (stagededit-changed edit))))))))))))
 
   ;; Recognize unchanged forms by coarse 4-form AVX2 chunk compare, falling back to per-form string-eq-at.
   ;; Byte equality proves both hash and closing offset of all skipped forms without scanning trivia or parens.
@@ -434,11 +450,8 @@
                   (stage-edits sess forms chunks nc src (fx+ start (len raw)) n (fx+ i 1) nf edit))
                  ((or (fx< (cachedform-fn-idx old) 0) (not (fx= (byte src start) 40))) (res/None))
                  (t
-                  (let ((end (scan-form-end src start n 0 0 0)))
-                    (if (fx< end 0) (res/None)
-                      (match (stage-one sess (make-topform start end (sub src start end) "") old i edit)
-                        ((res/None) (res/None))
-                        ((res/Some e) (stage-edits sess forms chunks nc src end n (fx+ i 1) nf e))))))))))))))
+                  (let ((st (stage-changed sess src start n old i edit)))
+                    (if (null st) (res/None) (stage-edits sess forms chunks nc src (car st) n (fx+ i 1) nf (cdr st)))))))))))))
 
   ;; Encode only newly appended strings as AMDP (len:u32, raw bytes) records (sb FIRST -> PWF!).
   (def- delta-strings! ((sb !strbuf) (off-tbl str) (raw str) (i i64) (n i64)) -> !strbuf
