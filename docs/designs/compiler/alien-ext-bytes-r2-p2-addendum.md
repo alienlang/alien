@@ -39,7 +39,11 @@
 
 ## 2. Part 1: Standalone `ADMH v1` Zero-Copy HNSW Vector `ext-bytes` `mmap` View (`VectorSegView`)
 
-- **Exact `ADMH v1` layout reuse (`lib/db_mobile/vector_seg_view.aln` over [`vector_seg.aln`](../../../lib/db_mobile/vector_seg.aln) / [`admv-decode`](../../../lib/db_mobile/vector_seg.aln#L1335)):** 80 B header -> canonical `f32`/`f64` vector section -> CSR graph (`levels`, `l0_off`/`l0_nbr`, `up_off`/`up_nbr`) -> PK section (`node_pks` 24 B + strictly-ascending `sorted_pk_ord` 12 B) -> tombstone bitmap -> 4 B LE CRC32C trailer.
+- **Exact `ADMH v1` layout reuse (`lib/db_mobile/vector_seg_view.aln` over
+  [`vector_seg.aln`](../../../lib/db_mobile/vector_seg.aln) /
+  [`admv-decode`](../../../lib/db_mobile/vector_seg.aln#L1316)):** 80 B header -> canonical `f32`/`f64` vector section
+  -> CSR graph (`levels`, `l0_off`/`l0_nbr`, `up_off`/`up_nbr`) -> PK section (`node_pks` 24 B + strictly-ascending
+  `sorted_pk_ord` 12 B) -> tombstone bitmap -> 4 B LE CRC32C trailer.
 - **Fail-closed open (`admh-open-view-ext`):** Length preflight (`84..67,108,864 B`) -> in-place hardware CRC32C -> checked u60 header & section bounds + zero padding gaps -> single-pass `levels` /`up-base` (`40 KiB` `i32-vec` ), exact `tomb_off` popcount, and global `node_pks <-> sorted_pk_ord` bijection certification. Default `certify-lanes = false` validates visited CSR edges (incl. duplicate edges) & lanes lazily;
   `ADM_VEC_IMPORT_CERTIFY_LANES` (and legacy `action 26` ) certifies all lanes + CSR upfront.
 - **Distance evaluation & 3-regime filtered CSR planner ([`vector.aln`](../../../lib/db_mobile/vector.aln)):** Separate canonical `f32` (`flags=0`) vs pre-demotion `f64` (`flags=1`) validators (enforced unconditionally on `vec-rebuild-shards` and clean export); bit-identical `vc/vec-scalar-dist` for `exact = true` and final ANN rescoring; reusable `1.25 KiB` visited bitset, bridge-node traversal through tombstoned/disallowed nodes,
