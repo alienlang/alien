@@ -1,0 +1,460 @@
+;; Generate deterministic vision inputs and verify independent image and quantization goldens.
+(module test_vision_vectors
+  (export at-i bytes->hex bytes->hexc check-q8-golden check-resize check-safetensors det-rgb f32s->hex gen-f32s gen-mat
+      hexn ints->hex mat->hex nzero pinf qnan rep-str resize-cases words->bytes)
+
+  (import str :as s)
+  (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.ref_numerics :as rn)
+  (import ml_mobile.ref_vision :as rv)
+  (import ml_mobile.safetensors_stream :as st)
+
+  ;; ---- Formatting, PRNG and image helpers ----
+
+  ;; Hex digit for 0..15.
+  (def- hx ((n i64)) -> str (sub "0123456789abcdef" n (fx+ n 1)))
+
+  ;; Unsigned value as n hex digits (most significant first).
+  (def hexn ((v i64) (n i64) (acc (list str))) -> str
+    (if (fx<= n 0) (bytes-concat acc) (hexn (fxshr v 4) (fx- n 1) (cons (hx (fxand v 15)) acc))))
+
+  ;; Space-separated 8-digit hex bit patterns of binary32 values.
+  (def f32s->hex ((xs (list f64)) (acc (list str))) -> str
+    (if (null xs) (string-join (reverse acc) " ") (f32s->hex (cdr xs) (cons (hexn (rn/f32-bits (car xs)) 8 nil) acc))))
+
+  ;; Flattened rows as hex.
+  (def mat->hex ((rs (list (list f64)))) -> str (f32s->hex (flatten rs nil) nil))
+
+  ;; Concatenation of rows.
+  (def- flatten ((rs (list (list f64))) (acc (list f64))) -> (list f64)
+    (if (null rs) acc (flatten (cdr rs) (append acc (car rs)))))
+
+  ;; Space-separated 2-digit hex bytes of s.
+  (def bytes->hex ((b str)) -> str (string-join (bytes-hex-loop b 0 (len b) nil) " "))
+
+  ;; Loop of bytes->hex.
+  (def- bytes-hex-loop ((b str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc) (bytes-hex-loop b (fx+ i 1) n (cons (hexn (byte b i) 2 nil) acc))))
+
+  ;; Space-separated hex bytes of a fixnum list.
+  (def ints->hex ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs) (string-join (reverse acc) " ") (ints->hex (cdr xs) (cons (hexn (car xs) 2 nil) acc))))
+
+  ;; Deterministic LCG step (mod 2^32).
+  (def- lcg ((st0 i64)) -> i64 (fxand (fx+ (fx* st0 1664525) 1013904223) 4294967295))
+
+  ;; n deterministic binary32 values uniform in [-sc, sc): (values . next seed).
+  (def gen-f32s ((n i64) (sc f64) (st0 i64) (acc (list f64))) -> (pair (list f64) i64)
+    (if (fx<= n 0)
+      (cons (reverse acc) st0)
+      (let ((s1 (lcg st0)))
+        (gen-f32s (fx- n 1) sc s1 (cons (rn/r32 (f64* sc (f64/ (f64 (fx- (fxand (fxshr s1 8) 65535) 32768)) 32768.0)))
+            acc)))))
+
+  ;; r x c deterministic matrix.
+  (def gen-mat ((r i64) (c i64) (sc f64) (st0 i64) (acc (list (list f64)))) -> (pair (list (list f64)) i64)
+    (if (fx<= r 0)
+      (cons (reverse acc) st0)
+      (let ((g (gen-f32s c sc st0 nil))) (gen-mat (fx- r 1) c sc (cdr g) (cons (car g) acc)))))
+
+  ;; Deterministic RGB8 generator matching rt_vision_e2e.aln / rt_vision_a64.aln: top byte of LCG, padding 0xEE.
+  (def det-rgb ((w i64) (h i64) (stride i64) (seed i64)) -> str
+    (bytes-concat (rgb-rows w 0 h stride seed nil)))
+
+  ;; Rows y .. h - 1 of det-rgb.
+  (def- rgb-rows ((w i64) (y i64) (h i64) (stride i64) (s0 i64) (acc (list str))) -> (list str)
+    (if (fx>= y h)
+      (reverse acc)
+      (let ((r (rgb-row (fx* 3 w) stride 0 s0 nil))) (rgb-rows w (fx+ y 1) h stride (car r) (cons (cdr r) acc)))))
+
+  ;; One row of det-rgb: (next seed . bytes).
+  (def- rgb-row ((n i64) (stride i64) (x i64) (s0 i64) (acc (list str))) -> (pair i64 str)
+    (cond ((fx>= x stride) (cons s0 (bytes-concat (reverse acc))))
+          ((fx< x n) (let ((s1 (lcg s0))) (rgb-row n stride (fx+ x 1) s1 (cons (bytes-byte (fxshr s1 24)) acc))))
+          (t (rgb-row n stride (fx+ x 1) s0 (cons (bytes-byte 238) acc)))))
+
+  ;; Canonical quiet NaN binary32 value.
+  (def qnan () -> f64 (rn/f32-from-bits 2143289344))
+
+  ;; Positive infinity binary32 value.
+  (def pinf () -> f64 (rn/f32-from-bits 2139095040))
+
+  ;; Negative zero binary32 value.
+  (def nzero () -> f64 (rn/f32-from-bits 2147483648))
+
+  ;; ---- Pure checks: .safetensors reader ----
+
+  ;; The verdict of parsing b: "" when accepted, else the error message.
+  (def- st-verdict ((b str)) -> str
+    (let ((r (st/st-parse-header b))) (if (car r) "" (car (cdr r)))))
+
+  ;; A file whose header JSON is js (length-prefixed exactly) followed by n zero data bytes.
+  (def- st-raw ((js str) (n i64)) -> str (cat (ad/le64 (len js)) (cat js (ad/zeros n))))
+
+  ;; One tensor member JSON.
+  (def- tj ((name str) (dt str) (shape str) (b i64) (e i64)) -> str
+    (bytes-concat (list "\"" name "\":{\"dtype\":\"" dt "\",\"shape\":" shape ",\"data_offsets\":[" (str b) "," (str e)
+        "]}")))
+
+  ;; (label . expected substring) negative cases: each must be rejected with a message containing the substring.
+  (def- st-neg-cases () -> (list (pair str (pair str str)))
+    (let ((a (tj "x" "F32" "[1]" 0 4)))
+      (list (cons "truncated length" (cons (ad/zeros 5) "truncated safetensors header length"))
+            (cons "oversized length" (cons (cat (ad/le64 100000001) "{}") "out of range"))
+            (cons "truncated header" (cons (cat (ad/le64 40) "{\"x\":1}") "truncated safetensors header"))
+            (cons "not an object" (cons (st-raw "[1]" 0) "must be a JSON object"))
+            (cons "missing brace" (cons (st-raw (cat "{" a) 4) "truncated safetensors header object"))
+            (cons "trailing garbage" (cons (st-raw (cat "{" (cat a "}x")) 4) "trailing bytes"))
+            (cons "duplicate key" (cons (st-raw (cat "{" (cat a (cat "," (cat (tj "x" "F32" "[1]" 4 8) "}")))) 8)
+                "duplicate safetensors header key: x"))
+            (cons "duplicate field" (cons (st-raw
+                "{\"x\":{\"dtype\":\"F32\",\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" 4)
+                "duplicate safetensors tensor field dtype in tensor: x"))
+            (cons "unknown field" (cons (st-raw
+                "{\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4],\"extra\":1}}" 4)
+                "unknown safetensors tensor field extra in tensor: x"))
+            (cons "missing field" (cons (st-raw "{\"x\":{\"dtype\":\"F32\",\"shape\":[1]}}" 0)
+                "lacks dtype, shape or data_offsets: x"))
+            (cons "leading zero" (cons (st-raw (cat "{" (cat (tj "x" "F32" "[01]" 0 4) "}")) 4)
+                "malformed safetensors tensor field value in tensor: x"))
+            (cons "negative" (cons (st-raw (cat "{" (cat (tj "x" "F32" "[-1]" 0 4) "}")) 4) "in tensor: x"))
+            (cons "fraction" (cons (st-raw (cat "{" (cat (tj "x" "F32" "[1.0]" 0 4) "}")) 4) "in tensor: x"))
+            (cons "exponent" (cons (st-raw (cat "{" (cat (tj "x" "F32" "[1e0]" 0 4) "}")) 4) "in tensor: x"))
+            (cons "too large" (cons (st-raw (cat "{" (cat (tj "x" "F32" "[281474976710656]" 0 4) "}")) 4)
+                "integer >= 2^48 in tensor: x"))
+            (cons "bad utf8" (cons (st-raw (cat "{\"" (cat (bytes-byte 255) "\":{}}")) 0) "not valid UTF-8"))
+            (cons "lone surrogate" (cons (st-raw (cat "{" (cat (tj "\\ud800" "F32" "[1]" 0 4) "}")) 4)
+                "malformed safetensors header key"))
+            (cons "overlap" (cons (st-raw (cat "{" (cat a (cat "," (cat (tj "y" "F32" "[1]" 2 6) "}")))) 8)
+                "overlap, leave a hole or run backwards at tensor: y"))
+            (cons "hole" (cons (st-raw (cat "{" (cat a (cat "," (cat (tj "y" "F32" "[1]" 8 12) "}")))) 12)
+                "overlap, leave a hole or run backwards at tensor: y"))
+            (cons "backwards" (cons (st-raw (cat "{" (cat (tj "x" "F32" "[0]" 4 0) "}")) 0) "at tensor: x"))
+            (cons "out of bounds" (cons (st-raw (cat "{" (cat a "}")) 2) "runs past the end of the file: x"))
+            (cons "uncovered tail" (cons (st-raw (cat "{" (cat a "}")) 8) "do not cover the whole data section"))
+            (cons "byte length" (cons (st-raw (cat "{" (cat (tj "x" "F32" "[2]" 0 4) "}")) 4)
+                "does not match dtype and shape for tensor: x"))
+            (cons "unknown dtype" (cons (st-raw (cat "{" (cat (tj "w.bias" "Q4" "[1]" 0 4) "}")) 4)
+                "unknown safetensors dtype Q4 in tensor: w.bias"))
+            (cons "metadata non-string" (cons (st-raw (cat "{\"__metadata__\":{\"a\":1}," (cat a "}")) 4)
+                "values must be strings"))
+            (cons "leading whitespace" (cons (st-raw " {}" 0) "must be a JSON object starting at its first byte"))
+            (cons "rank 9" (cons (st-raw (cat "{" (cat (tj "x" "F32" "[1,1,1,1,1,1,1,1,1]" 0 4) "}")) 4)
+                "safetensors tensor rank > 8: x"))
+            (cons "rank scan cap" (cons (st-raw (cat "{" (cat (tj "x" "F32" (cat "[" (cat (rep-str "1," 9) "x]")) 0 4)
+                "}")) 4) "safetensors tensor rank > 8: x"))
+            (cons "rank 100000" (cons (st-raw (cat "{" (cat (tj "x" "F32" (cat "[" (cat (rep-str "1," 99999) "1]")) 0 4)
+                "}")) 4) "safetensors tensor rank > 8: x"))
+            (cons "3 offsets" (cons (st-raw "{\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4,x]}}" 4)
+                "data_offsets must hold 2 integers: x"))
+            (cons "1 offset" (cons (st-raw "{\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0]}}" 4)
+                "data_offsets must hold 2 integers: x"))
+            (cons "overflow shape zero last" (cons (st-raw (cat "{" (cat (tj "x" "F32" "[1000000000,1000000000,0]" 0 0)
+                "}")) 0) "does not match dtype and shape for tensor: x"))
+            (cons "overflow shape zero first" (cons (st-raw (cat "{" (cat (tj "x" "F32" "[0,1000000000,1000000000]" 0 0)
+                "}")) 0) "does not match dtype and shape for tensor: x")))))
+
+  ;; n copies of s concatenated.
+  (def rep-str ((s0 str) (n i64)) -> str (bytes-concat (rep-strs s0 n nil)))
+
+  ;; List of n copies of s.
+  (def- rep-strs ((s0 str) (n i64) (acc (list str))) -> (list str) (if (fx<= n 0) acc (rep-strs s0 (fx- n 1) (cons s0
+      acc))))
+
+  ;; Bytes lo .. hi - 1 as a string.
+  (def- byte-run ((lo i64) (hi i64) (acc (list str))) -> str
+    (if (fx>= lo hi) (bytes-concat (reverse acc)) (byte-run (fx+ lo 1) hi (cons (bytes-byte lo) acc))))
+
+  ;; Metadata whose values need every JSON escape: a line feed and all 32 control bytes plus a quote and a backslash.
+  (def- escape-metadata () -> (list (pair str str))
+    (list (cons "format" "pt") (cons "note" "a\nb") (cons (cat "c\tk" (bytes-byte 1)) (cat (byte-run 0 32 nil)
+        "\"\\"))))
+
+  ;; Labels of negative cases that were accepted or failed with the wrong message.
+  (def- st-neg-bad ((cs (list (pair str (pair str str)))) (acc (list str))) -> (list str)
+    (if (null cs)
+      (reverse acc)
+      (let ((v (st-verdict (car (cdr (car cs))))))
+        (st-neg-bad (cdr cs) (if (or (equal v "") (not (s/contains v (cdr (cdr (car cs)))))) (cons (cat (car (car cs))
+            (cat ": " v)) acc) acc)))))
+
+  ;; Round trip, escapes, metadata, scalars, int64 buffers and exact F16/BF16 widening.
+  (def- st-round-trip-error () -> (? str)
+    (let* ((f32v (bytes-concat (list (ad/le32 1065353216) (ad/le32 3221225472))))
+           (ws (list (st/make-stwritetensor "a.weight" "F32" (list 2 1) f32v)
+                     (st/make-stwritetensor "q\"uote\\d" "F16" (list 2) (cat (ad/le16 15360) (ad/le16 49152)))
+                     (st/make-stwritetensor "bf" "BF16" (list 2) (cat (ad/le16 16256) (ad/le16 49152)))
+                     (st/make-stwritetensor "s" "F32" nil (ad/le32 1065353216))
+                     (st/make-stwritetensor "ids" "I64" (list 1 2) (ad/zeros 16))
+                     (st/make-stwritetensor (cat "ctl" (byte-run 1 32 nil)) "F32" (list 1) (ad/le32 0))))
+           (f (st/st-write ws (escape-metadata)))
+           (r (st/st-parse-header f)) (h (cdr (cdr r))))
+      (cond
+        ((null h) (cat "round trip rejected: " (car (cdr r))))
+        ((not (fx= (fxand (fx- (stheader-doff h) 8) 7) 0)) "header not padded to 8 bytes")
+        ((not (equal (st/stheader-metadata h) (escape-metadata))) "metadata with control bytes did not round-trip")
+        ((null (st/st-find-tensor h (cat "ctl" (byte-run 1 32 nil))))
+            "tensor name with control bytes did not round-trip")
+        ((not (fx= (len (st/stheader-tensors h)) 6)) "tensor count")
+        (t (let* ((tq (st/st-find-tensor h "q\"uote\\d")) (tb (st/st-find-tensor h "bf")) (ti (st/st-find-tensor h
+            "ids"))
+                  (rf (if (null tq) (cons nil (cons "" "")) (st/st-read-f32 (st/st-buf-reader f) tq)))
+                  (rb (if (null tb) (cons nil (cons "" "")) (st/st-read-f32 (st/st-buf-reader f) tb)))
+                  (ri (if (null ti) (cons t (cons "" "")) (st/st-read-f32 (st/st-buf-reader f) ti))))
+             (cond
+               ((or (null tq) (not (equal (cdr (cdr rf)) f32v))) "escaped F16 name or exact F16 widening failed")
+               ((not (equal (cdr (cdr rb)) f32v)) "exact BF16 widening failed")
+               ((or (car ri) (not (s/contains (car (cdr ri)) "unsupported safetensors dtype I64 for tensor: ids")))
+                   "I64 read not refused by name")
+               ((or (car (st/st-widen-f32 "bad_f32" "F32" "abc")) (car (st/st-widen-f32 "bad_f16" "F16" "x"))
+                    (car (st/st-widen-f32 "bad_bf16" "BF16" "xyz")) (car (st/f32-bytes-to-f16 "xx"))
+                    (st/q8-0-scales-finite-p (cat (ad/zeros 34) "x")))
+                "misaligned safetensors byte length not refused cleanly")
+               (t nil)))))))
+
+  ;; Data offset of a parsed header (8 + N).
+  (def- stheader-doff ((h st/StHeader)) -> i64 (st/stheader-data-offset h))
+
+  ;; The .safetensors reader suite.
+  (def check-safetensors () -> i64 !io
+    (let ((bad (st-neg-bad (st-neg-cases) nil)) (rt (st-round-trip-error)))
+      (cond
+        ((not (null bad)) (progn (print-err (cat "[FAIL] vision safetensors negatives: " (string-join bad "; "))) 1))
+        ((not (null rt)) (progn (print-err (cat "[FAIL] vision safetensors round trip: " rt)) 1))
+        (t (progn (print (cat
+            (cat "[PASS] vision safetensors reader: round trip (escaped names, metadata"
+                 " with every control byte, scalar, I64, ")
+                              (cat "exact F16/BF16 widening) and " (cat (str (len (st-neg-cases)))
+                                  (cat " malformed headers rejected (leading whitespace, rank > 8 and 3 offsets"
+                                       " while scanning) naming the tensor")))))
+                  0)))))
+
+  ;; ---- Pure checks: Q8_0 golden blocks (numpy oracle of gguf-py's Q8_0.quantize_blocks) ----
+
+  ;; (input binary32 bits . expected Q8_0 block hex) for five blocks.
+  (def- q8-golden () -> (list (pair (list i64) str))
+    (list (cons (q8-in-a) "082481899199a1a9b1b9c0c8d0d8e0e8f0f8000810182028303840474f575f676f77")
+          (cons (q8-in-b) "083081899199a1a9b1b9c0c8d0d8e0e8f0f8000810182028303840474f575f676f77")
+          (cons (rep-int 32 0) "00000000000000000000000000000000000000000000000000000000000000000000")
+          (cons (q8-in-d) "9b1a8116a93ed267fa8d22b54bde7306992ec257ea7f12a53ace63f6891eb147da6f")
+          (cons (q8-in-e) "d61881abd6002a557f81abd6002a557f81abd6002a557f81abd6002a557f81abd600")))
+
+  ;; n copies of v.
+  (def- rep-int ((n i64) (v i64)) -> (list i64) (if (fx<= n 0) nil (cons v (rep-int (fx- n 1) v))))
+
+  ;; Block a: (j - 16) / 8.
+  (def- q8-in-a () -> (list i64) (map-j 0 (lambda ((j i64)) -> i64 (rn/f32-bits (f64/ (f64 (fx- j 16)) 8.0))) nil))
+
+  ;; Block b: j - 16 (roundf(63.5) = 64 is exercised).
+  (def- q8-in-b () -> (list i64) (map-j 0 (lambda ((j i64)) -> i64 (rn/f32-bits (f64 (fx- j 16)))) nil))
+
+  ;; Block d: f32(((j * 37) mod 64 - 31.5) * f32(0.013)).
+  (def- q8-in-d () -> (list i64)
+    (map-j 0 (lambda ((j i64)) -> i64 (rn/f32-bits (rn/r32-mul (f64- (f64 (fxmod (fx* j 37) 64)) 31.5) (rn/r32 0.013))))
+        nil))
+
+  ;; Block e: f32(f32(0.1) * (j mod 7)) - f32(0.3).
+  (def- q8-in-e () -> (list i64)
+    (map-j 0 (lambda ((j i64)) -> i64 (rn/f32-bits (rn/r32-sub (rn/r32-mul (rn/r32 0.1) (f64 (fxmod j 7))) (rn/r32
+        0.3)))) nil))
+
+  ;; f applied to j .. 31.
+  (def- map-j ((j i64) (f (fn (i64) i64)) (acc (list i64))) -> (list i64)
+    (if (fx>= j 32) (reverse acc) (map-j (fx+ j 1) f (cons (funcall f j) acc))))
+
+  ;; Little-endian bytes of u32 words.
+  (def words->bytes ((ws (list i64))) -> str (bytes-concat (wb-loop ws nil)))
+
+  ;; Loop of words->bytes.
+  (def- wb-loop ((ws (list i64)) (acc (list str))) -> (list str)
+    (if (null ws) (reverse acc) (wb-loop (cdr ws) (cons (ad/le32 (car ws)) acc))))
+
+  ;; Contiguous lowercase hex of bytes.
+  (def bytes->hexc ((b str)) -> str (bytes-concat (bytes-hex-loop b 0 (len b) nil)))
+
+  ;; Verify Q8_0 quantizer propagates NaN/Inf to non-finite F16 scales and handles subnormals without overflowing
+  ;; roundf.
+  (def- check-q8-nonfinite () -> (list str)
+    (let* ((qnan 2143289344)
+           (pinf 2139095040)
+           (one 1065353216)
+           (subn 1)
+           (z30 (rep-int 30 0))
+           (q-mix-nan (st/q8-0-quantize-row (words->bytes (cons one (cons qnan z30))) 0 1))
+           (q-all-nan (st/q8-0-quantize-row (words->bytes (rep-int 32 qnan)) 0 1))
+           (q-mix-inf (st/q8-0-quantize-row (words->bytes (cons one (cons pinf z30))) 0 1))
+           (q-inf-nan (st/q8-0-quantize-row (words->bytes (cons pinf (cons qnan z30))) 0 1))
+           (q-subn (st/q8-0-quantize-row (words->bytes (cons subn (cons (fxor subn 2147483648) z30))) 0 1))
+           (b1 (if (and (not (st/q8-0-scales-finite-p q-mix-nan)) (fx= (ad/u16 q-mix-nan 0) 32256)) nil (list
+               "mix-nan")))
+           (b2 (if (and (not (st/q8-0-scales-finite-p q-all-nan)) (fx= (ad/u16 q-all-nan 0) 32256)) b1 (cons "all-nan"
+               b1)))
+           (b3 (if (and (not (st/q8-0-scales-finite-p q-mix-inf)) (fx= (ad/u16 q-mix-inf 0) 31744)) b2 (cons "mix-inf"
+               b2)))
+           (b4 (if (and (not (st/q8-0-scales-finite-p q-inf-nan)) (fx= (ad/u16 q-inf-nan 0) 32256)) b3 (cons "inf-nan"
+               b3))))
+      (if (st/q8-0-scales-finite-p q-subn) b4 (cons "subnormal" b4))))
+
+  ;; The Q8_0 golden suite.
+  (def check-q8-golden () -> i64 !io
+    (let ((bad (append (q8-bad (q8-golden) 0 nil) (check-q8-nonfinite))))
+      (if (null bad)
+        (progn (print
+            (cat "[PASS] vision Q8_0 quantizer: 5 GGUF reference blocks (incl. roundf(63.5)"
+                 " = 64 and a zero block) + NaN/Inf/subnormal checks match oracle")) 0)
+        (progn (print-err (cat "[FAIL] vision Q8_0 quantizer golden blocks: " (string-join bad "; "))) 1))))
+
+  ;; Indices of golden blocks the quantizer gets wrong.
+  (def- q8-bad ((cs (list (pair (list i64) str))) (i i64) (acc (list str))) -> (list str)
+    (if (null cs)
+      (reverse acc)
+      (let ((got (bytes->hexc (st/q8-0-quantize-row (words->bytes (car (car cs))) 0 1))))
+        (q8-bad (cdr cs) (fx+ i 1) (if (equal got (cdr (car cs))) acc (cons (cat (str i) "=" got) acc))))))
+
+  ;; ---- Pure checks: AMPK-RS1 golden pixels and a PIL-equivalent binary64 model ----
+
+  ;; Pinned RGB_IN bytes of a 6 x 4 det-rgb image (seed 7) at image_size 4 for SigLIP and CLIP (CLIP's shortest edge is
+  ;; already 4, so its golden bytes are exactly the centre crop, columns 1 .. 4, of the source, checked independently).
+  (def- golden-pixels () -> (list (pair i64 str))
+    (list (cons 7
+        (cat "7f 9b bb a0 14 5c bd c8 82 a5 af 7d 75 94 85 be 3a 68 ce 1d 4e 8a 8a 14"
+             " 9b b6 48 83 92 55 40 f3 8c 41 84 c4 86 5b 1a 9a 90 22 7c a6 c7 a9 74 87"))
+          (cons 8
+              (cat "ed 0c db 5c 0d 11 fb f9 88 73 8c 9a 7b 17 bf d5 5b 2d fb 1f 74 74 1b 1d"
+                   " 97 5a 50 83 b6 4f 28 df a0 61 ff 7c 6f 2d 00 b1 c2 25 8b bd e2 5f 68 a3"))))
+
+  ;; Golden pixel mismatches as labels.
+  (def- golden-bad ((cs (list (pair i64 str))) (acc (list str))) -> (list str)
+    (if (null cs)
+      (reverse acc)
+      (let* ((r (rv/ref-resize (car (car cs)) 4 (det-rgb 6 4 18 7) 6 4 18)) (got (if (null r) "nil" (bytes->hex r))))
+        (golden-bad (cdr cs) (if (equal got (cdr (car cs))) acc (cons (cat "arch " (cat (str (car (car cs))) (cat ": "
+            got))) acc))))))
+
+  ;; PIL bicubic (a = -0.5) filter in binary64.
+  (def- pil-cubic ((x0 f64)) -> f64
+    (let ((x (if (f64< x0 0.0) (f64- 0.0 x0) x0)))
+      (cond ((f64< x 1.0) (f64+ (f64* (f64- (f64* 1.5 x) 2.5) (f64* x x)) 1.0))
+            ((f64< x 2.0) (f64* (f64- (f64* (f64+ (f64* (f64- x 5.0) x) 8.0) x) 4.0) -0.5))
+            (t 0.0))))
+
+  ;; PIL precompute_coeffs + normalize_coeffs_8bpc for output index o of an n -> big axis: (xmin . Q22 coefs).
+  (def- pil-coefs ((n i64) (big i64) (o i64)) -> (pair i64 (list i64))
+    (let* ((scale (f64/ (f64 n) (f64 big))) (fs (if (f64< scale 1.0) 1.0 scale)) (sup (f64* 2.0 fs))
+           (center (f64* (f64+ (f64 o) 0.5) scale)) (ss (f64/ 1.0 fs))
+           (xmin0 (f64->int (f64+ (f64- center sup) 0.5))) (xmin (if (fx< xmin0 0) 0 xmin0))
+           (xmax0 (f64->int (f64+ (f64+ center sup) 0.5))) (xmax (if (fx> xmax0 n) n xmax0))
+           (ws (pil-w xmin xmax center ss nil)) (ww (sum-f ws 0.0)))
+      (cons xmin (pil-fix ws ww nil))))
+
+  ;; Raw binary64 weights of taps x .. xmax - 1.
+  (def- pil-w ((x i64) (xmax i64) (center f64) (ss f64) (acc (list f64))) -> (list f64)
+    (if (fx>= x xmax) (reverse acc) (pil-w (fx+ x 1) xmax center ss (cons (pil-cubic (f64* (f64+ (f64- (f64 x) center)
+        0.5) ss)) acc))))
+
+  ;; Sum of a float list.
+  (def- sum-f ((xs (list f64)) (acc f64)) -> f64 (if (null xs) acc (sum-f (cdr xs) (f64+ acc (car xs)))))
+
+  ;; PIL's normalize-then-fix: k / ww scaled by 2^22 and truncated after adding +-0.5.
+  (def- pil-fix ((ws (list f64)) (ww f64) (acc (list i64))) -> (list i64)
+    (if (null ws)
+      (reverse acc)
+      (let* ((k (if (f64= ww 0.0) (car ws) (f64/ (car ws) ww))) (v (f64* k 4194304.0)))
+        (pil-fix (cdr ws) ww (cons (f64->int (if (f64< k 0.0) (f64- v 0.5) (f64+ v 0.5))) acc)))))
+
+  ;; PIL clip8.
+  (def- clip8 ((v i64)) -> i64 (if (fx<= v 0) 0 (let ((q (fxshr v 22))) (if (fx> q 255) 255 q))))
+
+  ;; Tap sum of a byte accessor over coefficients.
+  (def- tsum ((src str) (p i64) (step i64) (ks (list i64)) (acc i64)) -> i64
+    (if (null ks) acc (tsum src (fx+ p step) step (cdr ks) (fx+ acc (fx* (byte src p) (car ks))))))
+
+  ;; PIL-model resize of (arch, s): horizontal pass into an h x s x 3 byte image, then vertical, then crop.
+  (def- pil-resize ((arch i64) (s i64) (rgb str) (w i64) (h i64) (stride i64)) -> str
+    (let* ((g (rv/vis-geometry arch s w h)) (fw (car g)) (fh (cadr g)) (x0 (car (cdr (cdr g)))) (y0 (car (cdr (cdr (cdr
+        g)))))
+           (cols (pil-cols w fw x0 0 s nil))
+           (hb (bytes-concat (pil-hrows rgb stride cols 0 h nil))))
+      (bytes-concat (pil-vrows hb (fx* 3 s) h fh y0 0 s nil))))
+
+  ;; Column coefficients of crop columns j .. s - 1.
+  (def- pil-cols ((w i64) (fw i64) (x0 i64) (j i64) (s i64) (acc (list (pair i64 (list i64))))) -> (list (pair i64 (list
+      i64)))
+    (if (fx>= j s) (reverse acc) (pil-cols w fw x0 (fx+ j 1) s (cons (pil-coefs w fw (fx+ x0 j)) acc))))
+
+  ;; Horizontal pass of rows y .. h - 1.
+  (def- pil-hrows ((rgb str) (stride i64) (cols (list (pair i64 (list i64)))) (y i64) (h i64) (acc (list str))) -> (list
+      str)
+    (if (fx>= y h) (reverse acc) (pil-hrows rgb stride cols (fx+ y 1) h (cons (pil-hrow rgb (fx* y stride) cols nil)
+        acc))))
+
+  ;; One horizontally resampled row.
+  (def- pil-hrow ((rgb str) (base i64) (cols (list (pair i64 (list i64)))) (acc (list str))) -> str
+    (if (null cols)
+      (bytes-concat (reverse acc))
+      (let ((p (fx+ base (fx* 3 (car (car cols))))) (ks (cdr (car cols))))
+        (pil-hrow rgb base (cdr cols) (cons (bytes-concat (list (bytes-byte (clip8 (tsum rgb p 3 ks 2097152)))
+            (bytes-byte (clip8 (tsum rgb (fx+ p 1) 3 ks 2097152)))
+                                  (bytes-byte (clip8 (tsum rgb (fx+ p 2) 3 ks 2097152))))) acc)))))
+
+  ;; Vertical pass of crop rows r .. s - 1 over the horizontally resampled image hb (rows rb bytes apart).
+  (def- pil-vrows ((hb str) (rb i64) (h i64) (fh i64) (y0 i64) (r i64) (s i64) (acc (list str))) -> (list str)
+    (if (fx>= r s)
+      (reverse acc)
+      (let ((c (pil-coefs h fh (fx+ y0 r))))
+        (pil-vrows hb rb h fh y0 (fx+ r 1) s (cons (pil-vrow hb rb (car c) (cdr c) 0 nil) acc)))))
+
+  ;; One vertical output row.
+  (def- pil-vrow ((hb str) (rb i64) (ymin i64) (ks (list i64)) (b i64) (acc (list str))) -> str
+    (if (fx>= b rb) (bytes-concat (reverse acc)) (pil-vrow hb rb ymin ks (fx+ b 1) (cons (bytes-byte (clip8 (tsum hb
+        (fx+ (fx* ymin rb) b) rb ks 2097152))) acc))))
+
+  ;; Largest absolute byte difference and the count of equal bytes of two equal-length strings.
+  (def- byte-diff ((a str) (b str) (i i64) (mx i64) (eq i64)) -> (pair i64 i64)
+    (if (fx>= i (len a))
+      (cons mx eq)
+      (let ((d (fx- (byte a i) (byte b i))))
+        (byte-diff a b (fx+ i 1) (if (fx> (fxabs d) mx) (fxabs d) mx) (if (fx= d 0) (fx+ eq 1) eq)))))
+
+  ;; Absolute value of a fixnum.
+  (def- fxabs ((x i64)) -> i64 (if (fx< x 0) (fx- 0 x) x))
+
+  ;; (arch s w h stride seed) resize cases shared by the PIL check and the differential vectors.
+  (def resize-cases () -> (list (list i64))
+    (list (list 7 16 37 23 116 1) (list 7 16 16 16 48 2) (list 7 16 5 3 15 3) (list 7 16 200 9 600 4) (list 7 7 64 64
+        192 5)
+          (list 8 16 37 23 111 6) (list 8 16 23 37 70 7) (list 8 16 16 40 50 8) (list 8 16 300 5 900 9) (list 8 16 1 1 3
+              10)
+          (list 8 8 1000 10 3000 11) (list 7 8 3 1000 9 12)))
+
+  ;; The AMPK-RS1 vs PIL-model suite: golden pixels plus every resize case within 1 of PIL's binary64 coefficients.
+  (def check-resize () -> i64 !io
+    (let ((gb (golden-bad (golden-pixels) nil)) (pr (pil-loop (resize-cases) 0 0 0 nil)))
+      (cond
+        ((not (null gb)) (progn (print-err (cat "[FAIL] vision golden pixels: " (string-join gb "; "))) 1))
+        ((not (null (cdr (cdr pr)))) (progn (print-err (cat "[FAIL] vision AMPK-RS1 vs PIL model: " (string-join (cdr
+            (cdr pr)) "; "))) 1))
+        (t (progn (print (cat
+            (cat "[PASS] vision resize: pinned golden pixels (SigLIP, CLIP) and AMPK-RS1"
+                 " within 1 of PIL's binary64 bicubic on ")
+                              (cat (str (len (resize-cases))) (cat " cases (" (cat (str (car pr)) (cat " of " (cat (str
+                                  (car (cdr pr))) " bytes identical)")))))))
+                  0)))))
+
+  ;; Accumulate PIL comparisons: (equal . (total . failures)).
+  (def- pil-loop ((cs (list (list i64))) (eq i64) (tot i64) (k i64) (bad (list str))) -> (pair i64 (pair i64 (list
+      str)))
+    (if (null cs)
+      (cons eq (cons tot (reverse bad)))
+      (let* ((c (car cs)) (arch (car c)) (s (cadr c)) (w (at-i c 2)) (h (at-i c 3)) (str0 (at-i c 4)) (rgb (det-rgb w h
+          str0 (at-i c 5)))
+             (a (rv/ref-resize arch s rgb w h str0)) (b (pil-resize arch s rgb w h str0)))
+        (if (null a)
+          (pil-loop (cdr cs) eq tot (fx+ k 1) (cons (cat "case " (cat (str k) " tap bound")) bad))
+          (let ((d (byte-diff a b 0 0 0)))
+            (pil-loop (cdr cs) (fx+ eq (cdr d)) (fx+ tot (len a)) (fx+ k 1)
+                      (if (fx> (car d) 1) (cons (cat "case " (cat (str k) (cat " max diff " (str (car d))))) bad)
+                          bad)))))))
+
+  ;; Element i of a fixnum list.
+  (def at-i ((xs (list i64)) (i i64)) -> i64 (if (fx<= i 0) (car xs) (at-i (cdr xs) (fx- i 1)))))

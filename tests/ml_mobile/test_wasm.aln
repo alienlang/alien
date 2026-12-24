@@ -37,7 +37,8 @@
         (cons "ext/ml_mobile/ampk_tok.c" "-Oz")))
 
 ;; Compile (src . opt) wasm32 units in exact link order; returns (objs . err-or-nil).
-(def- compile-spec ((cl str) (us (list (pair str str))) (extra (list str)) (relaxed bool) (dir str) (tag str) (acc (list str)))
+(def- compile-spec ((cl str) (us (list (pair str str))) (extra (list str)) (relaxed bool) (dir str) (tag str) (acc (list
+    str)))
   -> (pair (list str) (? (vec any))) (!io !fs-ro !exec)
   (if (null us)
     (cons (reverse acc) nil)
@@ -123,7 +124,8 @@
                     (gs/make-ggufkv "llama.attention.head_count_kv" 4 0 kvh t "" 0 nil nil)
                     (gs/make-ggufkv "llama.context_length" 4 0 128 t "" 0 nil nil)
                     (gs/make-ggufkv "llama.attention.key_length" 4 0 hd t "" 0 nil nil)
-                    (gs/make-ggufkv "llama.attention.layer_norm_rms_epsilon" 6 0 0 nil "" (rn/f32-bits (rn/r32 1.0e-5)) nil nil)
+                    (gs/make-ggufkv "llama.attention.layer_norm_rms_epsilon" 6 0 0 nil "" (rn/f32-bits (rn/r32 1.0e-5))
+                        nil nil)
                     (gs/make-ggufkv "llama.rope.freq_base" 6 0 0 nil "" (rn/f32-bits (rn/r32 500000.0)) nil nil)
                     (gs/make-ggufkv "tokenizer.ggml.model" 8 0 0 nil "gpt2" 0 nil nil)
                     (gs/make-ggufkv "tokenizer.ggml.tokens" 9 8 0 nil "" 0 toks nil)
@@ -135,10 +137,14 @@
                    (gs/make-ggufwritetensor "output_norm.weight" (list emb) 0 (make-f32-pos emb 23 nil))
                    (gs/make-ggufwritetensor "rope_freqs.weight" (list (fx/ hd 2)) 0 (make-f32-pos (fx/ hd 2) 29 nil))
                    (gs/make-ggufwritetensor "blk.0.attn_norm.weight" (list emb) 0 (make-f32-pos emb 31 nil))
-                   (gs/make-ggufwritetensor "blk.0.attn_q.weight" (list emb (fx* heads hd)) 2 (make-q4-seq (fx* (fx* heads hd) 2) 37 nil))
-                   (gs/make-ggufwritetensor "blk.0.attn_k.weight" (list emb (fx* kvh hd)) 2 (make-q4-seq (fx* (fx* kvh hd) 2) 41 nil))
-                   (gs/make-ggufwritetensor "blk.0.attn_v.weight" (list emb (fx* kvh hd)) 2 (make-q4-seq (fx* (fx* kvh hd) 2) 43 nil))
-                   (gs/make-ggufwritetensor "blk.0.attn_output.weight" (list (fx* heads hd) emb) 2 (make-q4-seq (fx* emb 2) 47 nil))
+                   (gs/make-ggufwritetensor "blk.0.attn_q.weight" (list emb (fx* heads hd)) 2 (make-q4-seq (fx* (fx*
+                       heads hd) 2) 37 nil))
+                   (gs/make-ggufwritetensor "blk.0.attn_k.weight" (list emb (fx* kvh hd)) 2 (make-q4-seq (fx* (fx* kvh
+                       hd) 2) 41 nil))
+                   (gs/make-ggufwritetensor "blk.0.attn_v.weight" (list emb (fx* kvh hd)) 2 (make-q4-seq (fx* (fx* kvh
+                       hd) 2) 43 nil))
+                   (gs/make-ggufwritetensor "blk.0.attn_output.weight" (list (fx* heads hd) emb) 2 (make-q4-seq (fx* emb
+                       2) 47 nil))
                    (gs/make-ggufwritetensor "blk.0.ffn_norm.weight" (list emb) 0 (make-f32-pos emb 53 nil))
                    (gs/make-ggufwritetensor "blk.0.ffn_gate.weight" (list emb ffn) 2 (make-q4-seq (fx* ffn 2) 59 nil))
                    (gs/make-ggufwritetensor "blk.0.ffn_up.weight" (list emb ffn) 2 (make-q4-seq (fx* ffn 2) 61 nil))
@@ -150,7 +156,8 @@
     (if (car pr) (cons t ap) (cons nil (cdr pr)))))
 
 ;; Compile a list of C units for wasm32 with per-unit ISA flags.
-(def- compile-units ((cl str) (us (list str)) (opt str) (extra (list str)) (relaxed bool) (dir str) (tag str) (acc (list str)))
+(def- compile-units ((cl str) (us (list str)) (opt str) (extra (list str)) (relaxed bool) (dir str) (tag str) (acc (list
+    str)))
   -> (pair (list str) (? (vec any))) (!io !fs-ro !exec)
   (if (null us)
     (cons (reverse acc) nil)
@@ -183,7 +190,8 @@
          (want-wasi (list "wasi_snapshot_preview1.fd_filestat_get:function"
                           "wasi_snapshot_preview1.fd_pread:function")))
     (if (and (car is) (null (cdr is)) (car ir) (null (cdr ir)) (car iw) (equal (cdr iw) want-wasi))
-      (progn (print "[PASS] wasm import audit (pure Alien): simd128=0, relaxed=0, wasi=2 (fd_filestat_get, fd_pread)") 0)
+      (progn (print "[PASS] wasm import audit (pure Alien): simd128=0, relaxed=0, wasi=2 (fd_filestat_get, fd_pread)")
+          0)
       (progn (print-err "[FAIL] wasm import audit failed on shipping modules") 1))))
 
 ;; Verify each shipping wasm module contains EXACTLY ONE memory.grow instruction (Sections 7.5 & 7.9), through
@@ -196,10 +204,12 @@
                                (s/contains (at d1 2) "cannot find target")
                                (s/contains (at d1 2) "format not recognized"))))))
     (if use-dec
-      (let ((c1 (tc/wasm-mem-grow-count (read-file ws))) (c2 (tc/wasm-mem-grow-count (read-file wr))) (c3 (tc/wasm-mem-grow-count (read-file ww))))
+      (let ((c1 (tc/wasm-mem-grow-count (read-file ws))) (c2 (tc/wasm-mem-grow-count (read-file wr))) (c3
+          (tc/wasm-mem-grow-count (read-file ww))))
         (if (and (fx= c1 1) (fx= c2 1) (fx= c3 1))
           (progn (print "[PASS] wasm single memory.grow audit (built-in decoder): SIMD128=1, Relaxed-SIMD=1, WASI=1") 0)
-          (progn (print-err (cat "[FAIL] wasm single memory.grow audit (built-in decoder): simd=" (cat (str c1) (cat " relaxed=" (cat (str c2) (cat " wasi=" (str c3)))))))
+          (progn (print-err (cat "[FAIL] wasm single memory.grow audit (built-in decoder): simd=" (cat (str c1) (cat
+              " relaxed=" (cat (str c2) (cat " wasi=" (str c3)))))))
                  1)))
       (let* ((d2 (sh/exec-cmd (list od "-d" wr) ""))
              (d3 (sh/exec-cmd (list od "-d" ww) ""))
@@ -211,7 +221,8 @@
           (progn (print-err (cat "[FAIL] wasm single memory.grow audit: simd=" (cat (str c1)
                                  (cat " relaxed=" (cat (str c2) (cat " wasi=" (str c3))))))) 1))))))
 
-;; Native C units compiled fresh in scratch dir for the isolated scalar oracle (no dependency on build/ml_mobile/libampk.a).
+;; Native C units compiled fresh in scratch dir for the isolated scalar oracle (no dependency on
+;; build/ml_mobile/libampk.a).
 (def- native-oracle-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tier_dotprod.c"
         "ext/ml_mobile/ampk_tier_i8mm.c" "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
@@ -227,19 +238,23 @@
       (cons nil "no native C compiler")
       (let* ((src (cat dir "/native_oracle.c"))
              (bin (cat dir "/native_oracle"))
-             (_ (write-file src (cat "#include \"ampk.h\"\n#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n"
+             (_ (write-file src (cat
+                 "#include \"ampk.h\"\n#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n"
                                      "int main(int argc, char **argv) {\n"
-                                     "  (void)argc; ampk_open_opts o; memset(&o, 0, sizeof(o)); o.threads = 1; o.disable_avail_check = 1;\n"
+                                  (cat "  (void)argc; ampk_open_opts o; memset(&o, 0, sizeof(o)); o.threads = 1;"
+                                       " o.disable_avail_check = 1;\n")
                                      "  o.memory_ceiling = 256ull<<20; o.force_tier = \"scalar\";\n"
                                      "  ampk_model *m = NULL; ampk_err e = {0, NULL};\n"
                                      "  if (ampk_open_path(argv[1], &o, &m, &e) != AMPK_OK) return 1;\n"
                                      "  const char *p = \"hello hi 1234'S jeho<|eot_id|>\";\n"
                                      "  int32_t ids[64], n = 0;\n"
-                                     "  if (ampk_tokenize(m, (const uint8_t *)p, strlen(p), 1u, ids, 64, &n, &e) != AMPK_OK) return 2;\n"
+                                  (cat "  if (ampk_tokenize(m, (const uint8_t *)p, strlen(p), 1u, ids, 64, &n,"
+                                       " &e) != AMPK_OK) return 2;\n")
                                      "  if (ampk_prefill(m, ids, n, &e) != AMPK_OK) return 3;\n"
                                      "  int32_t v = 0; const float *lg = ampk_logits(m, &v);\n"
                                      "  uint64_t h = 14695981039346656037ull;\n"
-                                     "  for (int32_t i = 0; i < v; i++) { uint32_t u = 0; memcpy(&u, lg + i, 4); h ^= (uint64_t)u; h *= 1099511628211ull; }\n"
+                                  (cat "  for (int32_t i = 0; i < v; i++) { uint32_t u = 0; memcpy(&u, lg + i,"
+                                       " 4); h ^= (uint64_t)u; h *= 1099511628211ull; }\n")
                                      "  printf(\"%016llx\\n\", (unsigned long long)h); ampk_close(m); return 0;\n"
                                      "}\n")))
              (c0 (tc/build-open-native-pair (input-of "open-native") (input-of "metal-native")
@@ -247,7 +262,7 @@
              (c (if (fx= (at c0 0) 0)
                   (sh/exec-cmd (cons cl (append (tc/prod-flags)
                                                 (append (cons "-O2" (cons src (tc/open-native-objs dir)))
-                                                        (append (native-oracle-srcs) (list "-pthread" "-lm" "-o" bin))))) "")
+                                  (append (native-oracle-srcs) (list "-pthread" "-lm" "-o" bin))))) "")
                   c0))
              (r (if (fx= (at c 0) 0) (sh/exec-cmd (list bin llama-p) "") c)))
         (if (fx= (at r 0) 0) (cons t (s/trim (at r 1))) (cons nil (cat (at r 1) (at r 2))))))))
@@ -387,11 +402,13 @@
              (tot (fx+ (fx+ f-art (fx+ s0 s1)) (fx+ s2 s3))))
         (if (fx> (tc/fails-of tot) 0)
           (progn (print-err "[FAIL] wasm: artifact check failed") 1)
-          (progn (print (cat "[PASS-WITH-SKIPS] wasm: " (cat (str (tc/skips-of tot)) " skipped check(s) above are NOT verified"))) 0)))
+          (progn (print (cat "[PASS-WITH-SKIPS] wasm: " (cat (str (tc/skips-of tot))
+              " skipped check(s) above are NOT verified"))) 0)))
       (let* ((f-fl (list "-ffunction-sections" "-fdata-sections" "-msimd128"))
              (c-s (compile-spec cl (wasm-text-spec) f-fl nil dir "s" nil))
              (c-r (if (null (cdr c-s))
-                    (compile-spec cl (cons (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "-Os") (wasm-text-spec)) f-fl t dir "r" nil)
+                    (compile-spec cl (cons (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "-Os") (wasm-text-spec)) f-fl
+                        t dir "r" nil)
                     c-s))
              (c-w (if (null (cdr c-r))
                     (compile-spec cl (list (cons "ext/ml_mobile/ampk_wasi.c" "-Oz")) f-fl nil dir "w" nil)
@@ -402,18 +419,21 @@
              (lbase (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2"
                           (tc/view-obj "wasm32-none" dir)
                           (tc/layout-obj (input-of "open-native") "wasm32-none" dir)))
-             (s-objs (car c-s))
-             (r-objs (car c-r))
-             (ls (let ((ce (cdr c-w)))
-                   (if (null ce)
-                     (sh/exec-cmd (cons ld (append lbase (append (wasm-exports) (append (list "-o" ws) s-objs)))) "")
-                     ce)))
+             (e10r (let ((ce (cdr c-w)))
+                     (if (null ce) (tc/build-e10-leaves-pfx "wasm32-none" "text" dir "wasm_") (cons ce nil))))
+             (e10w (cdr e10r))
+             (s-objs (append (car c-s) e10w))
+             (r-objs (append (car c-r) e10w))
+             (ls (if (fx= (at (car e10r) 0) 0)
+                   (sh/exec-cmd (cons ld (append lbase (append (wasm-exports) (append (list "-o" ws) s-objs)))) "")
+                   (car e10r)))
              (lr (if (fx= (at ls 0) 0)
                    (sh/exec-cmd (cons ld (append lbase (append (wasm-exports) (append (list "-o" wr) r-objs)))) "")
                    ls))
              (lw (if (fx= (at lr 0) 0)
                    (sh/exec-cmd (cons ld (append lbase
-                                                 (append (append (wasm-exports) (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8"))
+                                  (append (append (wasm-exports) (list "--export=ampk_wasi_open_fd"
+                                      "--export=ampk_wasi_load_image_rgb8"))
                                                          (append (list "-o" ww) (append s-objs (car c-w)))))) "")
                    lr)))
         (if (not (fx= (at lw 0) 0))
@@ -430,7 +450,25 @@
               (let* ((nd (sh/which "node"))
                      (f-go (if (null nd)
                              0
-                             (let* ((js "const M=require('./ext/ml_mobile/ampk_wasm_loader.js');const mem=new WebAssembly.Memory({initial:1});const i=new M.AmpkInstance({exports:{memory:mem,ampk_wasm_ctl_buf:()=>0,ampk_wasm_stage:()=>1024}},'wasm_simd128',1<<20);const ord=[];let v=7;const o={get memoryCeiling(){ord.push('mc');return 1<<18;},get maxCtx(){ord.push('ctx');return v;},get backend(){ord.push('be');return 0;},get marginBytes(){ord.push('mg');v=99;return 0;},get disableAvailCheck(){ord.push('da');return false;},get disableThreadPinning(){ord.push('dp');return false;},get maxInput(){ord.push('mi');return 0;},get forceTier(){ord.push('ft');return undefined;},get metalProfilePolicy(){ord.push('mp');return 1;}};i._writeOpts(o);const dv=new DataView(mem.buffer);const got=dv.getUint32(4,true),mp=dv.getUint32(48,true);let k=0,err=0;try{i._writeOpts({get metalProfilePolicy(){return [1,1,0.5][k++]??0;}});}catch(e){err=e.code;}if(got!==7||mp!==1||err!==1||ord.join(',')!=='mc,mc,ctx,be,mg,mg,da,dp,mi,ft,mp,mp,mp,mp,mp,mp'){console.error('bad',got,mp,err,ord);process.exit(1);}")
+                             (let* ((js
+                                 (cat "const M=require('./ext/ml_mobile/ampk_wasm_loader.js');const mem=new"
+                                      " WebAssembly.Memory({initial:1});const i=new"
+                                      " M.AmpkInstance({exports:{memory:mem,ampk_wasm_ctl_buf:()=>0,ampk_wasm_s"
+                                      "tage:()=>1024}},'wasm_simd128',1<<20);const ord=[];let v=7;const o={get"
+                                      " memoryCeiling(){ord.push('mc');return 1<<18;},get"
+                                      " maxCtx(){ord.push('ctx');return v;},get backend(){ord.push('be');return"
+                                      " 0;},get marginBytes(){ord.push('mg');v=99;return 0;},get"
+                                      " disableAvailCheck(){ord.push('da');return false;},get"
+                                      " disableThreadPinning(){ord.push('dp');return false;},get"
+                                      " maxInput(){ord.push('mi');return 0;},get"
+                                      " forceTier(){ord.push('ft');return undefined;},get"
+                                      " metalProfilePolicy(){ord.push('mp');return 1;}};i._writeOpts(o);const"
+                                      " dv=new DataView(mem.buffer);const"
+                                      " got=dv.getUint32(4,true),mp=dv.getUint32(48,true);let"
+                                      " k=0,err=0;try{i._writeOpts({get metalProfilePolicy(){return"
+                                      " [1,1,0.5][k++]??0;}});}catch(e){err=e.code;}if(got!==7||mp!==1||err!==1"
+                                      "||ord.join(',')!=='mc,mc,ctx,be,mg,mg,da,dp,mi,ft,mp,mp,mp,mp,mp,mp'){co"
+                                      "nsole.error('bad',got,mp,err,ord);process.exit(1);}"))
                                     (r (sh/exec-cmd (list nd "-e" js) "")))
                                (if (fx= (at r 0) 0)
                                  (progn (print "[PASS] wasm loader _writeOpts getter evaluation order") 0)
@@ -448,5 +486,6 @@
                      (skips (tc/skips-of tot)))
                 (cond
                   ((fx> fails 0) (print-err (cat "[FAIL] wasm: " (cat (str fails) " check(s) failed"))) 1)
-                  ((fx> skips 0) (print (cat "[PASS-WITH-SKIPS] wasm: " (cat (str skips) " skipped check(s) above are NOT verified"))) 0)
+                  ((fx> skips 0) (print (cat "[PASS-WITH-SKIPS] wasm: " (cat (str skips)
+                      " skipped check(s) above are NOT verified"))) 0)
                   (t (print "[PASS] wasm: all checks passed, 0 skipped") 0))))))))))

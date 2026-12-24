@@ -2392,6 +2392,8 @@ MLM_DIR := ext/ml_mobile
 MLM_BUILD := build/ml_mobile
 MLM_FS_TARGET := $(if $(filter aarch64 arm64,$(HOST_ARCH)),aarch64-none,$(if $(filter x86_64 amd64,$(HOST_ARCH)),x86-64-none,unsupported))
 MLM_FS_FORMAT := $(if $(DARWIN_HOST),macho64,elf64)
+MLM_FP_TARGET := $(if $(DARWIN_HOST),aarch64-apple-darwin,$(MLM_FS_TARGET))
+MLM_FP_LEAVES := math sample scalar vision
 MLM_FS_MINOS := $(if $(DARWIN_HOST),--platform macos --minos $(MACOS_MINOS),)
 MLM_ISA :=
 MLM_ISA_DOTPROD :=
@@ -2452,6 +2454,7 @@ $(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_D
 	$(MLM_DIR)/ampk_tier_dotprod.c $(MLM_DIR)/ampk_tier_i8mm.c $(MLM_DIR)/ampk_fenv.c \
 	$(wildcard $(MLM_DIR)/*.h) lib/ml_mobile/open_native.aln lib/ml_mobile/metal_native.aln \
 	lib/ml_mobile_host_native.aln lib/ml_mobile_metal_native.aln $(MLM_DIR)/ampk_view_s.aln \
+	$(MLM_FP_LEAVES:%=lib/ml_mobile_%_native.aln) \
 	ext/ml/kernels/build_fs_leaf_obj.aln build/alien build/alien-ir-verify build/alien-run Makefile
 	@if [ "$(MLM_FS_TARGET)" = unsupported ]; then echo "ERROR: ml-mobile-runtime unsupported host arch: $(HOST_ARCH)" >&2; exit 1; fi
 	mkdir -p $(MLM_BUILD)
@@ -2474,11 +2477,17 @@ $(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_D
 	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src $(MLM_DIR)/ampk_view_s.aln \
 		--quoted-def xa-mlm-view-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) \
 		$(MLM_FS_MINOS) --visibility hidden --optimize-size --out $(MLM_BUILD)/ampk_view_s.o
+	for u in $(MLM_FP_LEAVES); do \
+		build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
+			$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file lib/ml_mobile_$${u}_native.aln \
+			--quoted-def xa-mlm-$$u-e10-src --out-obj $(MLM_BUILD)/$${u}_e10_native.o || exit 1; \
+	done
 	rm -f $@
 	$(AR) rcs $@ $(MLM_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_COLD_UNITS:%=$(MLM_BUILD)/%.o) \
 		$(MLM_BUILD)/ampk_tier_dotprod.o $(MLM_BUILD)/ampk_tier_i8mm.o $(MLM_BUILD)/ampk_fenv.o \
 		$(MLM_BUILD)/open_native_fits.o $(MLM_BUILD)/open_native_proc.o $(MLM_BUILD)/metal_meta_native.o \
-		$(MLM_BUILD)/metal_e3_native.o $(MLM_BUILD)/host_e3_native.o $(MLM_BUILD)/ampk_view_s.o
+		$(MLM_BUILD)/metal_e3_native.o $(MLM_BUILD)/host_e3_native.o $(MLM_BUILD)/ampk_view_s.o \
+		$(MLM_FP_LEAVES:%=$(MLM_BUILD)/%_e10_native.o)
 
 # Run the Alien-ML mobile (ml_mobile) domain gate: every suite of tests/ml_mobile/manifest.txt in parallel
 # (manifest, strict pure builds, alien-fmt, size caps, bit-exact kernels, build audits, container). MLM_TEST_ARGS=--fast

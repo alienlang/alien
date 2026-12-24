@@ -32,6 +32,7 @@
 ;;; Usage: test_speech.aln [--fast|--full|--emit] SCRATCH_DIR
 
 (import sh :as sh)
+(import test_speech_vectors :as sv)
 (import str :as s)
 (import ml.math_pure :as mp)
 (import ml_mobile.ampk_defs :as ad)
@@ -66,366 +67,6 @@
 ;; Lookup single input path from suite-inputs.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
 
-;; ---- Hex, PRNG, and vector formatting helpers ----
-
-;; Format unsigned 32-bit integer as 8-char lowercase hex.
-(def- hex32 ((v i64)) -> str
-  (let ((hx "0123456789abcdef"))
-    (hex-nibble-loop hx v 28 nil)))
-
-;; Recursive nibble encoder for hex32.
-(def- hex-nibble-loop ((hx str) (v i64) (sh0 i64) (acc (list str))) -> str
-  (if (fx< sh0 0)
-    (bytes-concat (reverse acc))
-    (let ((d (fxand (fxshr v sh0) 15)))
-      (hex-nibble-loop hx v (fx- sh0 4) (cons (sub hx d (fx+ d 1)) acc)))))
-
-;; Format unsigned byte as 2-char lowercase hex.
-(def- hex8 ((v i64)) -> str
-  (let* ((hx "0123456789abcdef") (hi (fxand (fxshr v 4) 15)) (lo (fxand v 15)))
-    (cat (sub hx hi (fx+ hi 1)) (sub hx lo (fx+ lo 1)))))
-
-;; Join list of f64 values as space-separated 32-bit IEEE-754 hex bit patterns.
-(def- f32s->hex ((xs (list f64)) (acc (list str))) -> str
-  (if (null xs)
-    (string-join (reverse acc) " ")
-    (f32s->hex (cdr xs) (cons (hex32 (rn/f32-bits (rn/r32 (car xs)))) acc))))
-
-;; Flatten 2D list of f64 rows into space-separated hex bit patterns.
-(def- mat->hex ((rs (list (list f64))) (acc (list str))) -> str
-  (if (null rs) (string-join (reverse acc) " ") (mat->hex (cdr rs) (cons (f32s->hex (car rs) nil) acc))))
-
-;; Format integer byte list as space-separated 2-char hex tokens.
-(def- u8s->hex ((bs (list i64)) (acc (list str))) -> str
-  (if (null bs) (string-join (reverse acc) " ") (u8s->hex (cdr bs) (cons (hex8 (car bs)) acc))))
-
-;; Flatten 3D cache [kvh][t_src][bytes] into space-separated hex bytes.
-(def- cache-side->hex ((side (list (list (list i64)))) (acc (list str))) -> str
-  (if (null side)
-    (string-join (reverse acc) " ")
-    (cache-side->hex (cdr side) (cons (cache-head->hex (car side) nil) acc))))
-
-;; Flatten one head [t_src][bytes] into space-separated hex bytes.
-(def- cache-head->hex ((hd (list (list i64))) (acc (list str))) -> str
-  (if (null hd) (string-join (reverse acc) " ") (cache-head->hex (cdr hd) (cons (u8s->hex (car hd) nil) acc))))
-
-;; Join integer list with spaces.
-(def- ints->str ((xs (list i64)) (acc (list str))) -> str
-  (if (null xs) (string-join (reverse acc) " ") (ints->str (cdr xs) (cons (str (car xs)) acc))))
-
-;; Deterministic 32-bit LCG step.
-(def- lcg ((st i64)) -> i64 (fxand (fx+ (fx* st 1664525) 1013904223) 4294967295))
-
-;; Generate n deterministic binary32 floats scaled by sc; returns (list . next-seed).
-(def- gen-f32s ((n i64) (sc f64) (st i64) (acc (list f64))) -> (pair (list f64) i64)
-  (if (fx<= n 0)
-    (cons (reverse acc) st)
-    (let* ((s1 (lcg st))
-           (v (rn/r32 (f64* (f64 (fx- (fxand (fxshr s1 16) 255) 128)) sc))))
-      (gen-f32s (fx- n 1) sc s1 (cons v acc)))))
-
-;; Generate r x c deterministic binary32 matrix; returns (rows . next-seed).
-(def- gen-mat ((r i64) (c i64) (sc f64) (st i64) (acc (list (list f64)))) -> (pair (list (list f64)) i64)
-  (if (fx<= r 0)
-    (cons (reverse acc) st)
-    (let ((row (gen-f32s c sc st nil)))
-      (gen-mat (fx- r 1) c sc (cdr row) (cons (car row) acc)))))
-
-;; Generate n non-negative binary32 floats (e.g. STFT power or mel filters).
-(def- gen-pos-f32s ((n i64) (sc f64) (st i64) (acc (list f64))) -> (pair (list f64) i64)
-  (if (fx<= n 0)
-    (cons (reverse acc) st)
-    (let* ((s1 (lcg st)) (v (rn/r32 (f64* (f64 (fxand (fxshr s1 16) 255)) sc))))
-      (gen-pos-f32s (fx- n 1) sc s1 (cons v acc)))))
-
-;; Generate r x c non-negative binary32 matrix.
-(def- gen-pos-mat ((r i64) (c i64) (sc f64) (st i64) (acc (list (list f64)))) -> (pair (list (list f64)) i64)
-  (if (fx<= r 0)
-    (cons (reverse acc) st)
-    (let ((row (gen-pos-f32s c sc st nil)))
-      (gen-pos-mat (fx- r 1) c sc (cdr row) (cons (car row) acc)))))
-
-;; Canonical quiet NaN binary32 value.
-(def- qnan () -> f64 (rn/f32-from-bits 2143289344))
-
-;; Negative zero binary32 value (-0.0f).
-(def- nzero () -> f64 (rn/f32-from-bits 2147483648))
-
-;; ---- Pure differential vector generators (driven by lib/ml_mobile/ref_speech.aln) ----
-
-;; Build REFLECT_PAD, RELU, SIGMOID, MAGNITUDE, CONCAT, and COPY differential cases.
-(def- build-elem-cases () -> (list str)
-  (let* ((r-in (car (gen-f32s 12 0.05 11 nil)))
-         (r-out (rs/ref-reflect-pad r-in 3 5 nil))
-         ;; whisper.cpp's log_mel_spectrogram padding: reflect left, zero right (wider than the input here).
-         (r-zr (rs/ref-reflect-pad r-in 3 15 t))
-         (r-nan (cons (qnan) (cdr r-in)))
-         (relu-in (list (rn/r32 -3.5) (nzero) 0.0 (rn/r32 0.25) (rn/r32 -1.0e-6) (rn/r32 7.25)))
-         (relu-out (cdr (rs/ref-relu relu-in)))
-         (sig-in (list (rn/r32 -100.0) (rn/r32 -8.5) (rn/r32 -0.75) (nzero) 0.0 (rn/r32 0.5) (rn/r32 4.25) (rn/r32 80.0)))
-         (sig-out (cdr (rs/ref-sigmoid sig-in)))
-         (mag-in (list 0.0 0.0 (rn/r32 3.0) (rn/r32 -4.0) (rn/r32 -1.5) (rn/r32 2.25) (rn/r32 1.0e-18) (rn/r32 2.0e-18)))
-         (mag-out (cdr (rs/ref-magnitude mag-in)))
-         (mag-ovf (list (rn/r32 1.0e20) (rn/r32 1.0e20) 1.0 1.0))
-         (ca (car (gen-f32s 5 0.1 29 nil))) (cb (car (gen-f32s 7 0.1 37 nil)))
-         (cc (rs/ref-concat ca cb))
-         (cp (rs/ref-copy cc 0 12)))
-    (list
-      (cat "REFLECT_PAD 12 3 5 0 0\n" (cat (f32s->hex r-in nil) (cat "\n" (f32s->hex r-out nil))))
-      (cat "REFLECT_PAD 12 3 15 1 0\n" (cat (f32s->hex r-in nil) (cat "\n" (f32s->hex r-zr nil))))
-      (cat "REFLECT_PAD 12 3 5 0 5\n" (f32s->hex r-nan nil))
-      (cat "RELU 6 0\n" (cat (f32s->hex relu-in nil) (cat "\n" (f32s->hex relu-out nil))))
-      (cat "RELU 2 5\n" (f32s->hex (list 1.0 (qnan)) nil))
-      (cat "SIGMOID 8 0\n" (cat (f32s->hex sig-in nil) (cat "\n" (f32s->hex sig-out nil))))
-      (cat "SIGMOID 2 5\n" (f32s->hex (list (qnan) 0.0) nil))
-      (cat "MAGNITUDE 4 0\n" (cat (f32s->hex mag-in nil) (cat "\n" (f32s->hex mag-out nil))))
-      (cat "MAGNITUDE 2 5\n" (f32s->hex mag-ovf nil))
-      (cat "CONCAT 5 7\n" (cat (f32s->hex ca nil) (cat "\n" (cat (f32s->hex cb nil) (cat "\n" (f32s->hex cc nil))))))
-      (cat "COPY 12\n" (cat (f32s->hex cc nil) (cat "\n" (f32s->hex cp nil)))))))
-
-;; Build STFT_POWER (n=3 static AND n=4 packed twiddles), MEL_LOG (+ NaN weight), CONV1D, and LSTM cases.
-(def- build-dsp-cases () -> (list str)
-  (let* ((pcm (car (gen-f32s 1040 0.008 101 nil)))
-         (hann (rs/hann400))
-         (tw (rs/fft400-twiddles))
-         (stft-ref (cdr (rs/ref-stft-power pcm hann nil 5)))
-         (stft-tw (cdr (rs/ref-stft-power pcm hann tw 5)))
-         (_ (if (not (equal stft-ref stft-tw)) (error "ref-stft-power default != packed twiddles") nil))
-         ;; MEL_LOG: 3 frames x 201 bins -> 8 mel bins (wide dynamic range + NaN mel-filter negative)
-         (mpw0 (gen-pos-mat 3 201 0.001 202 nil))
-         (mpw (cons (cons 0.0 (cdr (car (car mpw0)))) (cdr (car mpw0))))
-         (mmw (car (gen-pos-mat 8 201 0.0005 303 nil)))
-         (mout (cdr (rs/ref-mel-log mpw mmw)))
-         (mmw-nan (cons (cons (qnan) (cdr (car mmw))) (cdr mmw)))
-         ;; CONV1D plain (stride 1) & biased (stride 2)
-         (cx (car (gen-mat 7 5 0.05 404 nil)))
-         (cw (car (gen-mat 4 15 0.03 505 nil)))
-         (cb (car (gen-f32s 4 0.05 606 nil)))
-         (co-plain (cdr (rs/ref-conv1d cx cw nil 5 4 3 1 0)))
-         (co-bias (cdr (rs/ref-conv1d cx cw cb 5 4 3 2 0)))
-         ;; Zero-padded (AMPK_OPF_CONV_PAD1) stride 1 and stride 2, as the Whisper encoder convolutions run.
-         (co-p1 (cdr (rs/ref-conv1d cx cw cb 5 4 3 1 1)))
-         (co-p2 (cdr (rs/ref-conv1d cx cw nil 5 4 3 2 1)))
-         ;; NaN in input row 7, which no output frame reads (in 8, k 3, stride 2 -> rows 0..6): still NONFINITE.
-         (cx8 (append cx (list (cons (qnan) (cdr (car cx))))))
-         ;; LSTM unbiased, biased, and gate-overflow negative
-         (lx (car (gen-f32s 6 0.08 707 nil)))
-         (lh (car (gen-f32s 4 0.06 708 nil)))
-         (lc (car (gen-f32s 4 0.06 709 nil)))
-         (lw (car (gen-mat 16 10 0.04 710 nil)))
-         (lb (car (gen-f32s 16 0.05 711 nil)))
-         (lo0 (cdr (rs/ref-lstm lx lh lc lw nil 4)))
-         (lo1 (cdr (rs/ref-lstm lx lh lc lw lb 4)))
-         (lw-ovf (cons (cons (rn/r32 1.0e38) (cdr (car lw))) (cdr lw)))
-         (lx-ovf (cons (rn/r32 1.0e10) (cdr lx))))
-    (list
-      (cat "STFT_POWER 5 3 0\n" (cat (f32s->hex pcm nil) (cat "\n" (cat (f32s->hex hann nil) (cat "\n" (mat->hex stft-ref nil))))))
-      (cat "STFT_POWER 5 4 0\n" (cat (f32s->hex pcm nil) (cat "\n" (cat (f32s->hex hann nil)
-                                     (cat "\n" (cat (f32s->hex (append (car tw) (cdr tw)) nil) (cat "\n" (mat->hex stft-tw nil))))))))
-      (cat "STFT_POWER 1 3 5\n" (cat (f32s->hex (cons (qnan) (cdr (car (gen-f32s 400 0.01 99 nil)))) nil) (cat "\n" (f32s->hex hann nil))))
-      (cat "MEL_LOG 3 201 8 0\n" (cat (mat->hex mpw nil) (cat "\n" (cat (mat->hex mmw nil) (cat "\n" (mat->hex mout nil))))))
-      (cat "MEL_LOG 3 201 8 5\n" (cat (mat->hex mpw nil) (cat "\n" (mat->hex mmw-nan nil))))
-      (cat "CONV1D 5 4 3 1 7 5 0 0 0\n" (cat (mat->hex cx nil) (cat "\n" (cat (mat->hex cw nil) (cat "\n" (mat->hex co-plain nil))))))
-      (cat "CONV1D 5 4 3 2 7 3 1 0 0\n" (cat (mat->hex cx nil) (cat "\n" (cat (mat->hex cw nil)
-                                           (cat "\n" (cat (f32s->hex cb nil) (cat "\n" (mat->hex co-bias nil))))))))
-      (cat "CONV1D 5 4 3 1 7 7 1 1 0\n" (cat (mat->hex cx nil) (cat "\n" (cat (mat->hex cw nil)
-                                           (cat "\n" (cat (f32s->hex cb nil) (cat "\n" (mat->hex co-p1 nil))))))))
-      (cat "CONV1D 5 4 3 2 7 4 0 1 0\n" (cat (mat->hex cx nil) (cat "\n" (cat (mat->hex cw nil) (cat "\n" (mat->hex co-p2 nil))))))
-      (cat "CONV1D 5 4 3 2 8 3 0 0 5\n" (cat (mat->hex cx8 nil) (cat "\n" (mat->hex cw nil))))
-      (cat "LSTM 6 4 0 0\n" (cat (f32s->hex lx nil) (cat "\n" (cat (f32s->hex (append lh lc) nil)
-                                 (cat "\n" (cat (mat->hex lw nil) (cat "\n" (cat (f32s->hex (car lo0) nil) (cat "\n" (f32s->hex (cdr lo0) nil))))))))))
-      (cat "LSTM 6 4 1 0\n" (cat (f32s->hex lx nil) (cat "\n" (cat (f32s->hex (append lh lc) nil)
-                                 (cat "\n" (cat (mat->hex lw nil) (cat "\n" (cat (f32s->hex lb nil)
-                                           (cat "\n" (cat (f32s->hex (car lo1) nil) (cat "\n" (f32s->hex (cdr lo1) nil))))))))))))
-      (cat "LSTM 6 4 0 5\n" (cat (f32s->hex lx-ovf nil) (cat "\n" (cat (f32s->hex (append lh lc) nil) (cat "\n" (mat->hex lw-ovf nil)))))))))
-
-;; Build FULL_ATTN (>64 tile) and CROSS_KV + CROSS_ATTN (F16 and Q8_0, >64 tile) differential cases.
-(def- build-attn-cases () -> (list str)
-  (let* ((sc-fa (rn/r32 0.25))
-         (fq (car (gen-mat 66 32 0.04 801 nil)))
-         (fk (car (gen-mat 66 16 0.04 802 nil)))
-         (fv (car (gen-mat 66 16 0.04 803 nil)))
-         (fo (cdr (rs/ref-full-attn fq fk fv 4 2 8 sc-fa)))
-         ;; NaN in one V row: the attention output turns non-finite, so both sides fail AMPK_ERR_NONFINITE.
-         (fv-nan (cons (cons (qnan) (cdr (car fv))) (cdr fv)))
-         (fo-nan (rs/ref-full-attn fq fk fv-nan 4 2 8 sc-fa))
-         (_ (if (not (fx= (car fo-nan) 5)) (error "ref-full-attn NaN V did not fail NONFINITE") nil))
-         ;; CROSS_KV + CROSS_ATTN (F16 and Q8_0) crossing 64-pos tile boundary (t_src=67, hd=32, kvh=1, heads=2)
-         (sc-ca (rn/r32 0.176776695))
-         (ck (car (gen-mat 67 32 0.03 901 nil)))
-         (cv (car (gen-mat 67 32 0.03 902 nil)))
-         (cq (car (gen-mat 3 64 0.03 903 nil)))
-         (kv16 (cdr (rs/ref-cross-kv ck cv 1 32 1)))
-         (ca16 (cdr (rs/ref-cross-attn cq (car kv16) (cdr kv16) 2 1 32 1 sc-ca)))
-         (kv8 (cdr (rs/ref-cross-kv ck cv 1 32 8)))
-         (ca8 (cdr (rs/ref-cross-attn cq (car kv8) (cdr kv8) 2 1 32 8 sc-ca))))
-    (list
-      (bytes-concat (list "FULL_ATTN 66 4 2 8 " (hex32 (rn/f32-bits sc-fa)) " 0\n"
-                          (mat->hex fq nil) "\n" (mat->hex fk nil) "\n" (mat->hex fv nil) "\n" (mat->hex fo nil)))
-      (bytes-concat (list "FULL_ATTN 66 4 2 8 " (hex32 (rn/f32-bits sc-fa)) " 5\n"
-                          (mat->hex fq nil) "\n" (mat->hex fk nil) "\n" (mat->hex fv-nan nil)))
-      (bytes-concat (list "CROSS_KV_ATTN 3 67 2 1 32 1 " (hex32 (rn/f32-bits sc-ca)) "\n"
-                          (mat->hex ck nil) "\n" (mat->hex cv nil) "\n" (mat->hex cq nil) "\n"
-                          (cache-side->hex (car kv16) nil) " " (cache-side->hex (cdr kv16) nil) "\n"
-                          (mat->hex ca16 nil)))
-      (bytes-concat (list "CROSS_KV_ATTN 3 67 2 1 32 8 " (hex32 (rn/f32-bits sc-ca)) "\n"
-                          (mat->hex ck nil) "\n" (mat->hex cv nil) "\n" (mat->hex cq nil) "\n"
-                          (cache-side->hex (car kv8) nil) " " (cache-side->hex (cdr kv8) nil) "\n"
-                          (mat->hex ca8 nil))))))
-
-;; Format one LOGIT_RULES case from WhisperMeta, history, and logits.
-(def- fmt-lr-case ((wm rs/WhisperMeta) (hist (list i64)) (logits (list f64))) -> str
-  (let* ((res (rs/ref-logit-rules logits hist wm))
-         (rc (car res)) (ls (rs/whispermeta-langs wm))
-         (hdr (bytes-concat (list "LOGIT_RULES " (str (rs/whispermeta-vocab wm)) " "
-                                  (if (rs/whispermeta-multilingual wm) "1 " "0 ")
-                                  (str (rs/whispermeta-eot wm)) " " (str (rs/whispermeta-sot wm)) " "
-                                  (str (rs/whispermeta-prev wm)) " " (str (rs/whispermeta-nots wm)) " "
-                                  (str (rs/whispermeta-blank wm)) " " (str (rs/whispermeta-first-ts wm)) " "
-                                  (str (rs/whispermeta-transcribe wm)) " " (str (rs/whispermeta-translate wm)) " "
-                                  (if (rs/whispermeta-suppress-blank wm) "1 " "0 ")
-                                  (if (rs/whispermeta-suppress-nst wm) "1 " "0 ")
-                                  (str (rs/whispermeta-max-init-ts-ticks wm)) " " (str (len ls)) " "
-                                  (str (len hist)) " " (str rc) "\n"
-                                  (if (null ls) "" (cat (ints->str ls nil) "\n"))
-                                  (if (null hist) "" (cat (ints->str hist nil) "\n"))
-                                  (f32s->hex logits nil)))))
-    (if (fx= rc 0) (cat hdr (cat "\n" (u8s->hex (cdr res) nil))) hdr)))
-
-;; Format one GRAMMAR case from WhisperMeta and history.
-(def- fmt-gram-case ((wm rs/WhisperMeta) (hist (list i64))) -> str
-  (let ((gs (rs/ref-whisper-grammar-check hist wm))
-        (ls (rs/whispermeta-langs wm)))
-    (bytes-concat (list "GRAMMAR " (str (rs/whispermeta-vocab wm)) " "
-                        (if (rs/whispermeta-multilingual wm) "1 " "0 ")
-                        (str (rs/whispermeta-eot wm)) " " (str (rs/whispermeta-sot wm)) " "
-                        (str (rs/whispermeta-prev wm)) " " (str (rs/whispermeta-nots wm)) " "
-                        (str (rs/whispermeta-blank wm)) " " (str (rs/whispermeta-first-ts wm)) " "
-                        (str (rs/whispermeta-transcribe wm)) " " (str (rs/whispermeta-translate wm)) " "
-                        (str (len ls)) " " (str (len hist)) " "
-                        (if (rs/grammarstate-ok gs) "1 " "0 ") (str (rs/grammarstate-state gs)) " "
-                        (if (rs/grammarstate-no-timestamps gs) "1\n" "0\n")
-                        (if (null ls) "" (cat (ints->str ls nil) "\n"))
-                        (if (null hist) "" (ints->str hist nil))))))
-
-;; Replace logits[lo..hi) with constant value v.
-(def- fill-range-f ((xs (list f64)) (i i64) (lo i64) (hi i64) (v f64) (acc (list f64))) -> (list f64)
-  (if (null xs)
-    (reverse acc)
-    (fill-range-f (cdr xs) (fx+ i 1) lo hi v (cons (if (and (fx>= i lo) (fx< i hi)) v (car xs)) acc))))
-
-;; Build all LOGIT_RULES and GRAMMAR differential cases covering every whisper.cpp branch.
-(def- build-whisper-rule-cases () -> (list str)
-  (let* (;; Synthetic vocab 64: text 0..39 (blank=32), eot=40, sot=41, en=42, de=43, tl=44, tr=45, prev=46, nots=47, ts=48..63
-         (w-en (rs/make-whispermeta 64 nil 40 41 46 47 32 48 0 0 nil 0 t nil 10 nil nil))
-         (w-en0 (rs/make-whispermeta 64 nil 40 41 46 47 32 48 0 0 nil 0 nil nil 10 nil nil))
-         (w-mu (rs/make-whispermeta 64 t 40 41 46 47 32 48 45 44 nil 0 t nil 10 (list 42 43) nil))
-         (lg-base (car (gen-f32s 64 0.02 999 nil)))
-         ;; Case A: timestamps dominate text (ts logits = 2.0, text logits <= 2.5 -> logsumexp(16 * e^2) = 2+ln(16) ~ 4.77 > 2.5)
-         (lg-ts-dom (fill-range-f lg-base 0 48 64 (rn/r32 2.0) nil))
-         ;; Case B: text dominates timestamps (text[5] = 8.0, ts logits = 1.0 -> logsumexp ~ 3.77 <= 8.0)
-         (lg-txt-dom (fill-range-f (fill-range-f lg-base 0 48 64 (rn/r32 1.0) nil) 0 5 6 (rn/r32 8.0) nil))
-         (lg-nan (cons (qnan) (cdr lg-base)))
-         (lr-cases
-          (list (fmt-lr-case w-en nil lg-base)
-                (fmt-lr-case w-mu (list 41) lg-base)
-                (fmt-lr-case w-mu (list 41 42) lg-base)
-                (fmt-lr-case w-en (list 46 3) lg-base)
-                (fmt-lr-case w-en (list 41) lg-base)
-                (fmt-lr-case w-mu (list 41 42 45) lg-base)
-                (fmt-lr-case w-en (list 46 3 4 41) lg-base)
-                (fmt-lr-case w-en (list 41 47) lg-base)
-                (fmt-lr-case w-en0 (list 41 47) lg-base)
-                (fmt-lr-case w-en (list 41 50) lg-base)
-                (fmt-lr-case w-en (list 41 50 5) lg-txt-dom)
-                (fmt-lr-case w-en (list 41 50 5) lg-ts-dom)
-                (fmt-lr-case w-en (list 41 50 5 55) lg-txt-dom)
-                (fmt-lr-case w-en (list 41 50 5 55 55) lg-txt-dom)
-                (fmt-lr-case w-en (list 41 47 5 40) lg-base)
-                (fmt-lr-case w-en (list 41) lg-nan)))
-         (gold (fmt-gold-cases (golden-lr-cases) nil))
-         (g-cases
-          (list (fmt-gram-case w-en nil) (fmt-gram-case w-en (list 41)) (fmt-gram-case w-en (list 41 47 5 40))
-                (fmt-gram-case w-en (list 46 2 50 41 50 5 40)) (fmt-gram-case w-en (list 5))
-                (fmt-gram-case w-en (list 46 46)) (fmt-gram-case w-en (list 41 5 47))
-                (fmt-gram-case w-en (list 41 40 5)) (fmt-gram-case w-mu (list 41 42 45 47 3))
-                (fmt-gram-case w-mu (list 41 43 44 50 3 52 40)) (fmt-gram-case w-mu (list 41 45))
-                (fmt-gram-case w-mu (list 41 42 47)) (fmt-gram-case w-mu (list 41 42 45 42)))))
-    (append lr-cases (append gold g-cases))))
-
-;; One whisper.cpp greedy-path mask fixture: the eligible ids expected for (meta, history, logits), or the
-;; error code when rc is non-zero.
-(struct LrGold (label str) (wm rs/WhisperMeta) (hist (list i64)) (logits (list f64)) (want (list i64)) (rc i64))
-
-;; Integer range [lo, hi) as an ascending list.
-(def- iota ((lo i64) (hi i64)) -> (list i64)
-  (if (fx>= lo hi) nil (cons lo (iota (fx+ lo 1) hi))))
-
-;; The eligible token ids of a LOGIT_MASK byte list (bit id & 7 of byte id >> 3), ascending.
-(def- mask-ids ((bs (list i64)) (base i64) (vocab i64) (acc (list i64))) -> (list i64)
-  (if (null bs)
-    (reverse acc)
-    (mask-ids (cdr bs) (fx+ base 8) vocab (mask-byte-ids (car bs) base 0 vocab acc))))
-
-;; Push the set bits of one mask byte (ids base .. base + 7 below vocab) onto acc in ascending order.
-(def- mask-byte-ids ((b i64) (base i64) (bit i64) (vocab i64) (acc (list i64))) -> (list i64)
-  (if (or (fx>= bit 8) (fx>= (fx+ base bit) vocab))
-    acc
-    (mask-byte-ids b base (fx+ bit 1) vocab (if (fx= (fxand (fxshr b bit) 1) 0) acc (cons (fx+ base bit) acc)))))
-
-;; whisper.cpp greedy-path (whisper_process_logits) mask fixtures on vocab 64 (text 0..39, blank 32, eot 40, sot 41,
-;; prev 46, nots 47, timestamps 48..63), each eligible set derived by hand from whisper.cpp's rules; text-dominant
-;; logits put 8.0 on id 5 and 1.0 on every timestamp, timestamp-dominant ones 2.0 on every timestamp.
-(def- golden-lr-cases () -> (list LrGold)
-  (let* ((w-en (rs/make-whispermeta 64 nil 40 41 46 47 32 48 0 0 nil 0 t nil 10 nil nil))
-         (w-t0 (rs/make-whispermeta 64 nil 40 41 46 47 32 48 0 0 nil 0 t nil 0 nil nil))
-         (w-nst (rs/make-whispermeta 64 nil 40 41 46 47 32 48 0 0 nil 0 t t 10 nil nil))
-         (base (car (gen-f32s 64 0.02 999 nil)))
-         (txt (fill-range-f (fill-range-f base 0 48 64 (rn/r32 1.0) nil) 0 5 6 (rn/r32 8.0) nil))
-         (tsd (fill-range-f base 0 48 64 (rn/r32 2.0) nil))
-         (text-first (append (iota 0 32) (iota 33 40))))
-    (list (make-lrgold "first position, ticks 10, text wins" w-en (list 41) txt (append text-first (iota 48 59)) 0)
-          (make-lrgold "first position, ticks 10, timestamps win" w-en (list 41) tsd (iota 48 59) 0)
-          (make-lrgold "first position, ticks 0 (cap off), timestamps win" w-t0 (list 41) tsd (iota 48 64) 0)
-          (make-lrgold "first position, ticks 0 (cap off), text wins" w-t0 (list 41) txt (append text-first (iota 48 64)) 0)
-          (make-lrgold "same timestamp may repeat after text" w-en (list 41 50 5 55 7) txt (append (iota 0 41) (iota 55 64)) 0)
-          (make-lrgold "open pair masks text, timestamps win over eot" w-en (list 41 50 5 55) txt (iota 55 64) 0)
-          (make-lrgold "closed pair masks every timestamp" w-en (list 41 50 5 55 55) txt (iota 0 41) 0)
-          (make-lrgold "<|0.00|> alone sets no monotonic floor" w-en (list 41 48 5) txt (append (iota 0 41) (iota 48 64)) 0)
-          (make-lrgold "logsumexp masks text mid-segment" w-en (list 41 50 5) tsd (iota 50 64) 0)
-          (make-lrgold "non-speech suppression unsupported" w-nst (list 41) txt nil 2))))
-
-;; Format every golden fixture as a LOGIT_RULES diff-ops case, so C11 runs them too.
-(def- fmt-gold-cases ((cs (list LrGold)) (acc (list str))) -> (list str)
-  (if (null cs)
-    (reverse acc)
-    (let ((c (car cs)))
-      (fmt-gold-cases (cdr cs) (cons (fmt-lr-case (lrgold-wm c) (lrgold-hist c) (lrgold-logits c)) acc)))))
-
-;; The label of the first golden fixture ref_speech gets wrong, or nil.
-(def- first-bad-gold ((cs (list LrGold))) -> (? str)
-  (if (null cs)
-    nil
-    (let* ((c (car cs)) (r (rs/ref-logit-rules (lrgold-logits c) (lrgold-hist c) (lrgold-wm c))))
-      (if (or (not (fx= (car r) (lrgold-rc c)))
-              (and (fx= (car r) 0) (not (equal (mask-ids (cdr r) 0 64 nil) (lrgold-want c)))))
-        (lrgold-label c)
-        (first-bad-gold (cdr cs))))))
-
-;; Check every golden LOGIT_RULES fixture against ref_speech (C runs the same cases through diff-ops).
-(def- check-logit-golden () -> i64 !io
-  (let ((bad (first-bad-gold (golden-lr-cases))))
-    (if (null bad)
-      (progn (print (cat "[PASS] speech LOGIT_RULES whisper.cpp golden masks: " (cat (str (len (golden-lr-cases))) " fixtures (first-position text vs timestamps, max_initial_ts ticks 0 and 10, same-timestamp monotonicity, open/closed pairs, logsumexp, suppress_nst refused)"))) 0)
-      (progn (print-err (cat "[FAIL] speech LOGIT_RULES golden mask: " bad)) 1))))
-
-;; Write all differential op cases to path; returns total case count.
-(def- emit-diff-vectors ((path str)) -> i64 !fs
-  (let* ((cases (append (build-elem-cases) (append (build-dsp-cases) (append (build-attn-cases) (build-whisper-rule-cases)))))
-         (body (cat "COUNT " (cat (str (len cases)) (cat "\n" (cat (string-join cases "\n") "\n"))))))
-    (write-file path body)
-    (len cases)))
-
 ;; ---- Package mutation helpers (malformed Whisper META tails & fault injection) ----
 
 ;; Replace 4 bytes at byte offset off inside string s and recompute header XXH64 hash at offset 56.
@@ -459,7 +100,8 @@
          (raw (cat (sub raw0 0 56) (cat (ad/le32 2143289344) (sub raw0 60 (len raw0)))))
          (pr (gm/ggml-parse-whisper raw))
          (m (cdr (cdr pr)))
-         (pk (if (and (car pr) (not (null m))) (ps/pack-ggml-whisper m (gm/ggml-buf-reader raw) 0 1 8 2 1600) (cons nil "parse fail"))))
+         (pk (if (and (car pr) (not (null m))) (ps/pack-ggml-whisper m (gm/ggml-buf-reader raw) 0 1 8 2 1600) (cons nil
+             "parse fail"))))
     (if (car pk) (cdr pk) (error (cat "failed packing whisper fault: " (cdr pk))))))
 
 ;; Build a Silero VAD v5 ggml that succeeds with non-zero state on zero PCM, then overflows LSTM gate on non-zero PCM.
@@ -490,7 +132,8 @@
          (raw (gm/ggml-write-vad (gm/ggml-vad-hparams-for 16 16 16 16 16 16) ts))
          (pr (gm/ggml-parse-vad raw))
          (m (cdr (cdr pr)))
-         (pk (if (and (car pr) (not (null m))) (ps/pack-ggml-vad m (gm/ggml-buf-reader raw) 1) (cons nil "parse fail"))))
+         (pk (if (and (car pr) (not (null m))) (ps/pack-ggml-vad m (gm/ggml-buf-reader raw) 1) (cons nil
+             "parse fail"))))
     (if (car pk) (cdr pk) (error (cat "failed packing vad ovf: " (cdr pk))))))
 
 ;; Repeat 32-bit little-endian word n times.
@@ -509,8 +152,10 @@
          (wq51 (gm/ggml-write-whisper hp 8 201 mel toks
                  (list (gm/make-ggmlwritetensor "decoder.blocks.0.mlp.0.weight" (list 64 64) 7 (ad/zeros 128)))))
          (vhp (gm/ggml-vad-hparams-for 16 16 16 16 16 16))
-         (vq50 (gm/ggml-write-vad vhp (list (gm/make-ggmlwritetensor "_model.decoder.rnn.weight_ih" (list 64 64) 6 (ad/zeros 128)))))
-         (vq51 (gm/ggml-write-vad vhp (list (gm/make-ggmlwritetensor "_model.encoder.0.reparam_conv.weight" (list 3 16 16) 7 (ad/zeros 128)))))
+         (vq50 (gm/ggml-write-vad vhp (list (gm/make-ggmlwritetensor "_model.decoder.rnn.weight_ih" (list 64 64) 6
+             (ad/zeros 128)))))
+         (vq51 (gm/ggml-write-vad vhp (list (gm/make-ggmlwritetensor "_model.encoder.0.reparam_conv.weight" (list 3 16
+             16) 7 (ad/zeros 128)))))
          (r1 (gm/ggml-parse-whisper wq50)) (r2 (gm/ggml-parse-whisper wq51))
          (r3 (gm/ggml-parse-vad vq50)) (r4 (gm/ggml-parse-vad vq51))
          (hp-wide (gm/make-ggmlwhisperhparams 12000 4 64 2 1 32 64 2 1 8 1))
@@ -522,17 +167,22 @@
          ;; Hostile n_vocab=262144 with n_tokens=50257 (< n_vocab) must fail closed in O(1) before vocab fill!
          (w-std-dos (bytes-concat (list (ad/le32 (gm/ggml-magic)) (ad/le32 262144) (ad/le32 4) (ad/le32 64)
                                         (ad/le32 2) (ad/le32 1) (ad/le32 32) (ad/le32 64) (ad/le32 2)
-                                        (ad/le32 1) (ad/le32 8) (ad/le32 1) (ad/le32 8) (ad/le32 201) mel (ad/le32 50257))))
+                                  (ad/le32 1) (ad/le32 8) (ad/le32 1) (ad/le32 8) (ad/le32 201) mel (ad/le32 50257))))
          (r6 (gm/ggml-parse-whisper w-std-dos))
-         (ok (and (not (car r1)) (s/contains (car (cdr r1)) "Q5_0") (s/contains (car (cdr r1)) "encoder.blocks.0.attn.query.weight")
-                  (not (car r2)) (s/contains (car (cdr r2)) "Q5_1") (s/contains (car (cdr r2)) "decoder.blocks.0.mlp.0.weight")
-                  (not (car r3)) (s/contains (car (cdr r3)) "Q5_0") (s/contains (car (cdr r3)) "_model.decoder.rnn.weight_ih")
-                  (not (car r4)) (s/contains (car (cdr r4)) "Q5_1") (s/contains (car (cdr r4)) "_model.encoder.0.reparam_conv.weight")
+         (ok (and (not (car r1)) (s/contains (car (cdr r1)) "Q5_0") (s/contains (car (cdr r1))
+             "encoder.blocks.0.attn.query.weight")
+                  (not (car r2)) (s/contains (car (cdr r2)) "Q5_1") (s/contains (car (cdr r2))
+                      "decoder.blocks.0.mlp.0.weight")
+                  (not (car r3)) (s/contains (car (cdr r3)) "Q5_0") (s/contains (car (cdr r3))
+                      "_model.decoder.rnn.weight_ih")
+                  (not (car r4)) (s/contains (car (cdr r4)) "Q5_1") (s/contains (car (cdr r4))
+                      "_model.encoder.0.reparam_conv.weight")
                   (not (car r5)) (s/contains (car (cdr r5)) "128-id cap") (fx< dt-wide 1000)
                   (not (car r6)) (s/contains (car (cdr r6)) "51865..51894"))))
     (if ok
       (progn (print "[PASS] speech ggml negatives: Q5_0, Q5_1, and wide-gap Whisper vocab cap rejected in O(N)") 0)
-      (progn (print-err (cat "[FAIL] speech ggml negatives: " (cat (car (cdr r1)) (cat " | " (cat (car (cdr r2)) (cat " | " (cat (car (cdr r3)) (cat " | " (cat (car (cdr r4)) (cat " | " (car (cdr r5)))))))))))) 1))))
+      (progn (print-err (cat "[FAIL] speech ggml negatives: " (cat (car (cdr r1)) (cat " | " (cat (car (cdr r2)) (cat
+          " | " (cat (car (cdr r3)) (cat " | " (cat (car (cdr r4)) (cat " | " (car (cdr r5)))))))))))) 1))))
 
 ;; Builds a hostile 12000-token Whisper vocab with wide (eot, first_ts) and language gaps.
 (def- synth-wide-gap-toks ((i i64) (nv i64) (acc (list str))) -> (list str)
@@ -579,7 +229,7 @@
 
 ;; Emit all Wave 5 speech fixtures and differential vectors into dir; returns case count.
 (def- emit-speech-fixtures ((dir str)) -> i64 !fs
-  (let* ((nv (emit-diff-vectors (cat dir "/diff_vectors.txt")))
+  (let* ((nv (sv/emit-diff-vectors (cat dir "/diff_vectors.txt")))
          (w-en (pack-synth-whisper nil 8 1 1 1600))
          (w-mu (pack-synth-whisper t 1 0 8 1600))
          (w-30 (pack-synth-whisper nil 1 0 1 480000))
@@ -592,7 +242,8 @@
          (k-blank (find-meta-key w-en 9)) (k-fts (find-meta-key w-en 10)) (k-solm (find-meta-key w-en 15))
          (prev-id (ad/u32 w-en (cdr k-prev))) (fts-id (ad/u32 w-en (cdr k-fts)))
          (k-par (find-meta-key w-en 16))
-         (b1 (patch-u32-rehash w-en (car k-nots) 4))           ;; key 8 (NOTS) -> 4 (BOS): valid tail, Whisper parse misses NOTS
+         (b1 (patch-u32-rehash w-en (car k-nots) 4))
+             ;; key 8 (NOTS) -> 4 (BOS): valid tail, Whisper parse misses NOTS
          (b2 (patch-u32-rehash w-en (car k-nots) 5))           ;; duplicate key 5 (EOT)
          (b3 (patch-u32-rehash w-en (cdr k-sot) prev-id))      ;; colliding sot == prev
          (b4 (patch-u32-rehash w-en (cdr k-nots) fts-id))      ;; control id >= first_ts
@@ -601,7 +252,8 @@
          (b7 (patch-u32-rehash w-en (fx+ (cdr k-par) 4) 1))    ;; PARAMS suppress_nst = 1 (unsupported in v1)
          (tok-slot (pkg-section-slot-off w-en 6 0 (ad/u32 w-en 12)))
          ;; Negative control: valid META tail + container but missing TOKENIZER section (hits family-4 TOKENIZER check).
-         (b-notok (patch-u32-rehash (patch-u32-rehash (patch-u32-rehash w-en tok-slot 99) (fx+ tok-slot 4) 1) (fx+ 640 168) 0)))
+         (b-notok (patch-u32-rehash (patch-u32-rehash (patch-u32-rehash w-en tok-slot 99) (fx+ tok-slot 4) 1) (fx+ 640
+             168) 0)))
     (write-file (cat dir "/whisper_en_f16kv.ampk") w-en)
     (write-file (cat dir "/whisper_multi_q8kv.ampk") w-mu)
     (write-file (cat dir "/whisper_30s.ampk") w-30)
@@ -682,12 +334,14 @@
     (reverse acc)
     (let* ((t0 (car ts)) (off (gm/ggmltensor-offset t0)))
       (ggml-write-list raw (cdr ts)
-                       (cons (gm/make-ggmlwritetensor (gm/ggmltensor-name t0) (gm/ggmltensor-dims t0) (gm/ggmltensor-dtype t0)
+                       (cons (gm/make-ggmlwritetensor (gm/ggmltensor-name t0) (gm/ggmltensor-dims t0)
+                           (gm/ggmltensor-dtype t0)
                                                       (sub raw off (fx+ off (gm/ggmltensor-nbytes t0))))
                              acc)))))
 
 ;; Replace the write record named name by (dims dtype raw).
-(def- with-tensor ((ws (list gm/GgmlWriteTensor)) (name str) (dims (list i64)) (dt i64) (raw str)) -> (list gm/GgmlWriteTensor)
+(def- with-tensor ((ws (list gm/GgmlWriteTensor)) (name str) (dims (list i64)) (dt i64) (raw str)) -> (list
+    gm/GgmlWriteTensor)
   (cond
     ((null ws) nil)
     ((equal (gm/ggmlwritetensor-name (car ws)) name)
@@ -696,7 +350,8 @@
 
 ;; The payload of the write record named name ("" when absent).
 (def- tensor-raw ((ws (list gm/GgmlWriteTensor)) (name str)) -> str
-  (cond ((null ws) "") ((equal (gm/ggmlwritetensor-name (car ws)) name) (gm/ggmlwritetensor-raw (car ws))) (t (tensor-raw (cdr ws) name))))
+  (cond ((null ws) "") ((equal (gm/ggmlwritetensor-name (car ws)) name) (gm/ggmlwritetensor-raw (car ws))) (t
+      (tensor-raw (cdr ws) name))))
 
 ;; ---- Silero STFT basis interleaving (official split cos/sin order -> MAGNITUDE pairs) ----
 
@@ -739,18 +394,22 @@
          (raw (ps/build-synth-vad-ggml nb 16 16 16 16 16 0 t))
          (pr (gm/ggml-parse-vad raw))
          (m (cdr (cdr pr)))
-         (pk (if (and (car pr) (not (null m))) (ps/pack-ggml-vad m (gm/ggml-buf-reader raw) 1) (cons nil (car (cdr pr)))))
+         (pk (if (and (car pr) (not (null m))) (ps/pack-ggml-vad m (gm/ggml-buf-reader raw) 1) (cons nil (car (cdr
+             pr)))))
          (basis (if (car pk) (pkg-tensor-rows (cdr pk) 0 256) nil))
          (bad (if (null basis) "package" (first-bad-dft-frame basis nb 0 4))))
     (if (null bad)
-      (progn (print "[PASS] speech Silero STFT basis: split cos/sin rows interleaved so CONV1D + MAGNITUDE match an independent DFT on 4 frames x 16 bins") 0)
-      (progn (print-err (cat "[FAIL] speech Silero STFT basis interleave: " (cat bad (if (car pk) "" (cat " " (cdr pk)))))) 1))))
+      (progn (print
+          (cat "[PASS] speech Silero STFT basis: split cos/sin rows interleaved so CONV1D"
+               " + MAGNITUDE match an independent DFT on 4 frames x 16 bins")) 0)
+      (progn (print-err (cat "[FAIL] speech Silero STFT basis interleave: " (cat bad (if (car pk) "" (cat " " (cdr
+          pk)))))) 1))))
 
 ;; The first frame index (as a string) whose STFT magnitudes disagree with the f64 DFT, or nil.
 (def- first-bad-dft-frame ((basis (list (list f64))) (nb i64) (i i64) (n i64)) -> (? str)
   (if (fx>= i n)
     nil
-    (let* ((frame (car (gen-f32s 256 0.01 (fx+ 4242 (fx* 97 i)) nil)))
+    (let* ((frame (car (sv/gen-f32s 256 0.01 (fx+ 4242 (fx* 97 i)) nil)))
            (cv (rs/ref-conv1d (list frame) basis nil 256 (fx* 2 nb) 1 1 0))
            (mg (if (fx= (car cv) 0) (rs/ref-magnitude (car (cdr cv))) (cons 1 nil))))
       (if (and (fx= (car mg) 0) (close-p (cdr mg) (dft-mags frame 0 nb nil) 0.0001))
@@ -806,7 +465,8 @@
                    (acc (list (list f64)))) -> (list (list f64))
   (if (fx>= i nf)
     (reverse acc)
-    (wcpp-frames pd cs sn mels (fx+ i 1) nf (cons (wcpp-mel-row (wcpp-powers pd cs sn (fx* 160 i) 0 nil) mels nil) acc))))
+    (wcpp-frames pd cs sn mels (fx+ i 1) nf (cons (wcpp-mel-row (wcpp-powers pd cs sn (fx* 160 i) 0 nil) mels nil)
+        acc))))
 
 ;; Largest value of a matrix.
 (def- mat-max ((rows (list (list f64))) (mx f64)) -> f64
@@ -859,7 +519,8 @@
   (if (fx>= k 3)
     acc
     (let ((r (fx+ r0 k)))
-      (wcpp-patch xv n r0 (fx+ k 1) cin (append acc (if (or (fx< r 0) (fx>= r n)) (zeros-f cin nil) (pvec-ref xv r)))))))
+      (wcpp-patch xv n r0 (fx+ k 1) cin (append acc (if (or (fx< r 0) (fx>= r n)) (zeros-f cin nil) (pvec-ref xv
+          r)))))))
 
 ;; n f64 zeros.
 (def- zeros-f ((n i64) (acc (list f64))) -> (list f64)
@@ -867,17 +528,18 @@
 
 ;; Every output channel of one frame.
 (def- wcpp-conv-outs ((patch (list f64)) (w (list (list f64))) (b (list f64)) (acc (list f64))) -> (list f64)
-  (if (null w) (reverse acc) (wcpp-conv-outs patch (cdr w) (cdr b) (cons (f64+ (car b) (dot-f64 (car w) patch 0.0)) acc))))
+  (if (null w) (reverse acc) (wcpp-conv-outs patch (cdr w) (cdr b) (cons (f64+ (car b) (dot-f64 (car w) patch 0.0))
+      acc))))
 
 ;; The packer's Whisper front end through ref_speech (bit-exact with C via diff-ops) against whisper.cpp's f64
 ;; equations on a full window: zero right edge, frames centred on 160 * i, exactly 2 * T_src frames in the max - 8
 ;; floor, zero-padded k3 convolutions; plus the packed plan's geometry.
 (def- check-whisper-frontend () -> i64 !io
   (let* ((nf 8) (aw 1280) (nm 8) (emb 6)
-         (pcm (car (gen-f32s aw 0.004 31337 nil)))
-         (mels (car (gen-pos-mat nm 201 0.0005 4141 nil)))
-         (w1 (car (gen-mat emb (fx* 3 nm) 0.05 5151 nil))) (b1 (car (gen-f32s emb 0.05 5252 nil)))
-         (w2 (car (gen-mat emb (fx* 3 emb) 0.05 5353 nil))) (b2 (car (gen-f32s emb 0.05 5454 nil)))
+         (pcm (car (sv/gen-f32s aw 0.004 31337 nil)))
+         (mels (car (sv/gen-pos-mat nm 201 0.0005 4141 nil)))
+         (w1 (car (sv/gen-mat emb (fx* 3 nm) 0.05 5151 nil))) (b1 (car (sv/gen-f32s emb 0.05 5252 nil)))
+         (w2 (car (sv/gen-mat emb (fx* 3 emb) 0.05 5353 nil))) (b2 (car (sv/gen-f32s emb 0.05 5454 nil)))
          (st (rs/ref-stft-power (rs/ref-reflect-pad pcm 200 200 t) (rs/hann400) nil nf))
          (ml (rs/ref-mel-log (cdr st) mels))
          (c1 (rs/ref-conv1d (cdr ml) w1 b1 nm emb 3 1 1))
@@ -890,20 +552,27 @@
                   (close-mat-p (cdr ml) wm 0.0001) (close-mat-p (cdr c1) wc1 0.0001) (close-mat-p (cdr c2) wc2 0.0001)))
          (pf (check-whisper-plan)))
     (cond
-      ((not ok) (print-err "[FAIL] speech Whisper front end: ref log-mel/conv pipeline differs from whisper.cpp's equations") 1)
+      ((not ok) (print-err
+          "[FAIL] speech Whisper front end: ref log-mel/conv pipeline differs from whisper.cpp's equations") 1)
       ((not (null pf)) (print-err (cat "[FAIL] speech Whisper front-end plan: " pf)) 1)
-      (t (print "[PASS] speech Whisper front end: log-mel (reflect 200 left, zero right, 2*T_src frames centred on 160*i, max-8 floor) and PAD1 k3 convs (stride 1 -> 2*T_src, stride 2 -> T_src) match whisper.cpp equations; packed plan uses exactly these ops") 0))))
+      (t (print
+          (cat "[PASS] speech Whisper front end: log-mel (reflect 200 left, zero right,"
+               " 2*T_src frames centred on 160*i, max-8 floor) and PAD1 k3 convs (stride"
+               " 1 -> 2*T_src, stride 2 -> T_src) match whisper.cpp equations; packed"
+               " plan uses exactly these ops")) 0))))
 
 ;; Why the packed synthetic Whisper AUDIO_ENCODE plan does not use whisper.cpp's front-end geometry, or nil.
 (def- check-whisper-plan () -> (? str)
   (let* ((raw (ps/build-synth-whisper-ggml 1 1 64 2 4 32 8 256 1 nil))
          (pr (gm/ggml-parse-whisper raw))
          (m (cdr (cdr pr)))
-         (pk (if (and (car pr) (not (null m))) (ps/pack-ggml-whisper m (gm/ggml-buf-reader raw) 0 1 8 2 0) (cons nil "parse")))
+         (pk (if (and (car pr) (not (null m))) (ps/pack-ggml-whisper m (gm/ggml-buf-reader raw) 0 1 8 2 0) (cons nil
+             "parse")))
          (pkg (if (car pk) (cdr pk) "")))
     (cond
       ((not (car pk)) (cat "pack failed: " (cdr pk)))
-      ((not (equal (plan-ops-with pkg 16) (list (cons 16 (list 1280 200 200 0 0 0))))) "REFLECT_PAD is not (1280, 200, 200, zero right)")
+      ((not (equal (plan-ops-with pkg 16) (list (cons 16 (list 1280 200 200 0 0 0)))))
+          "REFLECT_PAD is not (1280, 200, 200, zero right)")
       ((not (equal (plan-ops-with pkg 23) (list (cons 0 (list 8 0 0 0 0 0))))) "STFT_POWER is not 2 * T_src = 8 frames")
       ((not (equal (plan-ops-with pkg 24) (list (cons 0 (list 8 0 0 0 0 0))))) "MEL_LOG is not 2 * T_src = 8 frames")
       ((not (equal (plan-ops-with pkg 25) (list (cons 20 (list 8 64 3 1 8 8)) (cons 20 (list 64 64 3 2 8 4)))))
@@ -956,11 +625,13 @@
                        (list (fx+ 50256 d) (fx+ 50257 d) (fx+ 50359 d) (fx+ 50360 d) (fx+ 50362 d) (fx+ 50363 d) 220)))
            "eot/sot/startoflm/startofprev/notimestamps/<|0.00|>/blank ids differ from whisper.cpp")
           ((not (equal (rs/whispermeta-multilingual wm) multi)) "multilingual flag wrong")
-          ((and multi (not (equal (list (rs/whispermeta-translate wm) (rs/whispermeta-transcribe wm) (len (rs/whispermeta-langs wm))
+          ((and multi (not (equal (list (rs/whispermeta-translate wm) (rs/whispermeta-transcribe wm) (len
+              (rs/whispermeta-langs wm))
                                         (car (rs/whispermeta-langs wm)))
                                   (list 50358 50359 99 50259))))
            "multilingual translate/transcribe/language ids differ from whisper.cpp")
-          ((not (and (equal (nth-str toks (fx+ 50357 d)) "<|translate|>") (equal (nth-str toks (fx+ 50358 d)) "<|transcribe|>")
+          ((not (and (equal (nth-str toks (fx+ 50357 d)) "<|translate|>") (equal (nth-str toks (fx+ 50358 d))
+              "<|transcribe|>")
                      (equal (nth-str toks (fx+ 50361 d)) "<|nospeech|>") (equal (nth-str toks (fx+ 50363 d)) "<|0.00|>")
                      (equal (nth-str toks (fx+ 51863 d)) "<|30.00|>")))
            "special token strings misplaced")
@@ -994,8 +665,10 @@
          (n-cdup (car (gm/ggml-parse-whisper (custom-whisper-256 t 194))))
          (n-msolm (car (gm/ggml-parse-whisper (custom-ov-whisper (list (cons 5 "<|startoflm|>"))))))
          (n-ptr (car (gm/ggml-parse-whisper (custom-ov-whisper (list (cons 194 "<|transcribe|>"))))))
-         (n-dtr (car (gm/ggml-parse-whisper (custom-ov-whisper (list (cons 194 "<|transcribe|>") (cons 195 "<|transcribe|>"))))))
-         (n-dnsp (car (gm/ggml-parse-whisper (custom-ov-whisper (list (cons 194 "<|nospeech|>") (cons 195 "<|nospeech|>"))))))
+         (n-dtr (car (gm/ggml-parse-whisper (custom-ov-whisper (list (cons 194 "<|transcribe|>") (cons 195
+             "<|transcribe|>"))))))
+         (n-dnsp (car (gm/ggml-parse-whisper (custom-ov-whisper (list (cons 194 "<|nospeech|>") (cons 195
+             "<|nospeech|>"))))))
          (n-mnsp (car (gm/ggml-parse-whisper (custom-ov-whisper (list (cons 5 "<|nospeech|>"))))))
          (tok-48m (ps/build-whisper-tokenizer (rep-tok-list 262144 (ad/zeros 256) nil)))
          (n-t48m (or (car tok-48m) (not (s/contains (cdr tok-48m) "48 MiB"))))
@@ -1007,7 +680,12 @@
       ((not (null e-mu)) (print-err (cat "[FAIL] speech multilingual standard vocab: " e-mu)) 1)
       ((or n1 n2 n3 n4 n-d n-l n-f n-h n-j n-cdup n-msolm n-ptr n-dtr n-dnsp n-mnsp n-t48m n-tcap few)
        (print-err "[FAIL] speech malformed Whisper vocab/tokenizer/tensor-cap accepted") 1)
-      (t (print "[PASS] speech Whisper standard vocab: en (50256 & 50257+eot: eot 50256, translate 50357, <|0.00|> 50363) and multilingual (eot 50257, translate 50358, <|0.00|> 50364) ids match whisper.cpp; malformed, misplaced/partial/dup-special, >48 MiB tokenizer & >16384-tensor variants refused") 0))))
+      (t (print
+          (cat "[PASS] speech Whisper standard vocab: en (50256 & 50257+eot: eot 50256,"
+               " translate 50357, <|0.00|> 50363) and multilingual (eot 50257, translate"
+               " 50358, <|0.00|> 50364) ids match whisper.cpp; malformed,"
+               " misplaced/partial/dup-special, >48 MiB tokenizer & >16384-tensor"
+               " variants refused")) 0))))
 
 ;; Build a `n`-byte deterministic non-zero finite pattern by doubling `unit` (8-byte finite F16/F32 stripe).
 (def- repeat-unit ((unit str) (n i64)) -> str
@@ -1063,7 +741,8 @@
                (chunk (if (fx= off 0) (cat (sub raw 0 56) (cat (ad/zeros 8) (sub raw 64 (len raw)))) raw)))
           (verify-ampk-xxh64-loop fd (fx+ off step) (fx- rem step) (pic/xxh-update st chunk)))))))
 
-;; Locate the F16 tensor with dims `(emb, nv)` in AMPK `TENSORS` (kind=2) + `WEIGHTS` (kind=3) and return its file offset.
+;; Locate the F16 tensor with dims `(emb, nv)` in AMPK `TENSORS` (kind=2) + `WEIGHTS` (kind=3) and return its file
+;; offset.
 (def- ampk-tok-emb-file-off ((fd i64) (p1152 str) (emb i64) (nv i64)) -> i64 !fs-ro
   (let* ((cnt (ad/u32 p1152 12))
          (ti (ad/kind-index p1152 2 0 cnt))
@@ -1086,7 +765,8 @@
          (fx+ woff (ad/u64-at ent 32)))
         (t (scan-tok-emb-off fd base woff (fx+ i 1) nt emb nv))))))
 
-;; Write a 1-enc/1-dec Whisper F16 ggml with non-zero finite stripe payloads (`emb=768` small 76 MiB, `emb=1280` turbo 127 MiB).
+;; Write a 1-enc/1-dec Whisper F16 ggml with non-zero finite stripe payloads (`emb=768` small 76 MiB, `emb=1280` turbo
+;; 127 MiB).
 (def- write-big-whisper-ggml ((path str) (emb i64) (heads i64) (nm i64) (nv i64)) -> bool !fs
   (let* ((ffn (fx* emb 4)) (tsrc 4) (tmax 32)
          (hp (gm/make-ggmlwhisperhparams nv tsrc emb heads 1 tmax emb heads 1 nm 1))
@@ -1193,10 +873,12 @@
          (out-eq (cat dir "/stream_wh_eq.ampk"))
          (in-f16 (cat dir "/stream_wh_f16.bin")) (out-f16 (cat dir "/stream_wh_f16.ampk"))
          (_w1 (write-file in-q8 raw-q8)) (_w2 (write-file in-f16 raw-f16)) (_weq (write-file out-eq raw-q8))
-         (rm-q8 (if (and (car p-q8) (not (null m-q8))) (ps/pack-ggml-whisper m-q8 (gm/ggml-buf-reader raw-q8) 1 1 8 2 0) (cons nil "parse")))
+         (rm-q8 (if (and (car p-q8) (not (null m-q8))) (ps/pack-ggml-whisper m-q8 (gm/ggml-buf-reader raw-q8) 1 1 8 2 0)
+             (cons nil "parse")))
          (rf-q8 (wio/pack-ggml-whisper-file in-q8 out-q8 1 1 8 2 0))
          (rf-eq (wio/pack-ggml-whisper-file in-q8 out-eq 1 1 8 2 0))
-         (rm-f16 (if (and (car p-f16) (not (null m-f16))) (ps/pack-ggml-whisper m-f16 (gm/ggml-buf-reader raw-f16) 0 8 8 2 0) (cons nil "parse")))
+         (rm-f16 (if (and (car p-f16) (not (null m-f16))) (ps/pack-ggml-whisper m-f16 (gm/ggml-buf-reader raw-f16) 0 8 8
+             2 0) (cons nil "parse")))
          (rf-f16 (wio/pack-ggml-whisper-file in-f16 out-f16 0 8 8 2 0))
          (g-dir (wio/pack-ggml-whisper-file in-q8 dir 0 1 8 2 0))
          (g-same (wio/pack-ggml-whisper-file in-q8 in-q8 0 1 8 2 0))
@@ -1222,9 +904,10 @@
          (over-hp (gm/make-ggmlwhisperhparams 51864 4 2080 16 1 32 2080 16 1 8 1))
          (over-raw (gm/ggml-write-whisper over-hp 8 201 (ad/zeros (fx* 8 804))
                                           (append (base-vocab 0 50256 nil) (list "<|endoftext|>"))
-                                          (list (gm/make-ggmlwritetensor "decoder.ln.bias" (list 2080) 0 (ad/zeros 8320)))))
+                                  (list (gm/make-ggmlwritetensor "decoder.ln.bias" (list 2080) 0 (ad/zeros 8320)))))
          (over-p (gm/ggml-parse-whisper over-raw)) (over-m (cdr (cdr over-p)))
-         (over-r (if (and (car over-p) (not (null over-m))) (ps/whisper-plan-stream over-m 0 1 8 2 0) (cons t (cons "bad" nil))))
+         (over-r (if (and (car over-p) (not (null over-m))) (ps/whisper-plan-stream over-m 0 1 8 2 0) (cons t (cons
+             "bad" nil))))
          (leaked (has-tmp-leak-p (sys-readdir dir))))
     (cond
       ((or (not (car rm-q8)) (not (car rf-q8)) (not (equal (read-file out-q8) (cdr rm-q8))))
@@ -1243,8 +926,10 @@
       ((or (car over-r) (not (s/contains (car (cdr over-r)) "2048-channel cap")))
        (print-err "[FAIL] speech stream emb=2080 > 2048 was not refused with 2048-channel cap") 1)
       (leaked (print-err "[FAIL] speech stream packer leaked sibling .ampk.tmp file") 1)
-      (t (print (cat "[PASS] speech streaming packer: Q8_0 L1 & F16 L0 parity, file/param guards + 0 leaks, non-zero 76 MiB F16 ("
-                     (cat (str (cdr big-v)) (cat " B) + 1280-dim turbo (" (cat (str (cdr tbo-v)) " B) XXH64 + payload verified"))))) 0))))
+      (t (print (cat
+          "[PASS] speech streaming packer: Q8_0 L1 & F16 L0 parity, file/param guards + 0 leaks, non-zero 76 MiB F16 ("
+                     (cat (str (cdr big-v)) (cat " B) + 1280-dim turbo (" (cat (str (cdr tbo-v))
+                         " B) XXH64 + payload verified"))))) 0))))
 
 ;; Hostile-input regression checks for ref_speech attention/KV/logit-rules, 61-bit wraparound,
 ;; ragged inner rows, and gguf-tensor-bytes zero dims.
@@ -1319,7 +1004,8 @@
        (print-err "[FAIL] pack_io_common: same-canon-path-p failed symlinked-parent-dir or loop check") 1)
       ((or (car g-alias) (car g-dotdot) (not intact))
        (print-err "[FAIL] pack_io_common: symlinked-parent-dir output aliased/clobbered input checkpoint") 1)
-      (t (print "[PASS] pack_io_common guards: bad-fd/neg-off/61-bit-overflow & symlinked-parent-dir aliasing refused") 0))))
+      (t (print "[PASS] pack_io_common guards: bad-fd/neg-off/61-bit-overflow & symlinked-parent-dir aliasing refused")
+          0))))
 
 ;; Lookup override token string for index `i` in `ovs`, or nil.
 (def- ov-lookup ((ovs (list (pair i64 str))) (i i64)) -> (? str)
@@ -1403,7 +1089,8 @@
                                      (gm/ggmlwhispermodel-tokens m) ws))
          (pr (gm/ggml-parse-whisper raw))
          (m2 (cdr (cdr pr))))
-    (if (and (car pr) (not (null m2))) (ps/pack-ggml-whisper m2 (gm/ggml-buf-reader raw) 0 1 8 2 0) (cons nil (car (cdr pr))))))
+    (if (and (car pr) (not (null m2))) (ps/pack-ggml-whisper m2 (gm/ggml-buf-reader raw) 0 1 8 2 0) (cons nil (car (cdr
+        pr))))))
 
 ;; encoder.conv{1,2}.bias as convert-pt-to-ggml.py writes it ((1, n), the synthetic default), as (n) and as (n, 1)
 ;; all pack, a (2, n / 2) bias is refused by name, and a meta asking for non-speech suppression is refused.
@@ -1412,7 +1099,8 @@
          (m (cdr (cdr (gm/ggml-parse-whisper raw))))
          (ws (if (null m) nil (ggml-write-list raw (gm/ggmlwhispermodel-tensors m) nil)))
          (b1 (tensor-raw ws "encoder.conv1.bias"))
-         (dims-ok (and (not (null m)) (equal (dims-of (gm/ggmlwhispermodel-tensors m) "encoder.conv1.bias") (list 1 64))))
+         (dims-ok (and (not (null m)) (equal (dims-of (gm/ggmlwhispermodel-tensors m) "encoder.conv1.bias") (list 1
+             64))))
          (p-11 (if (null m) (cons nil "parse") (ps/pack-ggml-whisper m (gm/ggml-buf-reader raw) 0 1 8 2 0)))
          (p-1d (if (null m) (cons nil "") (pack-whisper-ws m (with-tensor ws "encoder.conv1.bias" (list 64) 0 b1))))
          (p-n1 (if (null m) (cons nil "") (pack-whisper-ws m (with-tensor ws "encoder.conv2.bias" (list 64 1) 0 b1))))
@@ -1420,8 +1108,12 @@
          (p-nst (if (null m) (cons t "") (pack-nst-whisper m raw))))
     (if (and dims-ok (car p-11) (car p-1d) (car p-n1) (not (car p-bad)) (s/contains (cdr p-bad) "encoder.conv1.bias")
              (not (car p-nst)))
-      (progn (print "[PASS] speech Whisper official ggml shapes: encoder conv biases (1, n) [convert-pt-to-ggml.py], (n) and (n, 1) pack; (2, n/2) and suppress_nst refused") 0)
-      (progn (print-err (cat "[FAIL] speech Whisper official ggml shapes: " (cat (cdr p-11) (cat " | " (cat (cdr p-1d) (cat " | " (cdr p-bad))))))) 1))))
+      (progn (print
+          (cat "[PASS] speech Whisper official ggml shapes: encoder conv biases (1, n)"
+               " [convert-pt-to-ggml.py], (n) and (n, 1) pack; (2, n/2) and suppress_nst"
+               " refused")) 0)
+      (progn (print-err (cat "[FAIL] speech Whisper official ggml shapes: " (cat (cdr p-11) (cat " | " (cat (cdr p-1d)
+          (cat " | " (cdr p-bad))))))) 1))))
 
 ;; Pack the parsed synthetic Whisper model with a meta that turns non-speech suppression on.
 (def- pack-nst-whisper ((m gm/GgmlWhisperModel) (raw str)) -> (pair bool str)
@@ -1491,7 +1183,11 @@
       ((not (null hdr-bad)) (print-err (cat "[FAIL] speech Silero ggml header mutation accepted: " (car hdr-bad))) 1)
       (legacy (print-err "[FAIL] speech Silero legacy headerless ggml accepted") 1)
       ((not (null shape-bad)) (print-err (cat "[FAIL] speech Silero malformed tensor accepted: " shape-bad)) 1)
-      (t (print "[PASS] speech Silero official ggml: convert-silero-vad-to-ggml.py header (silero-16k, v5, 512/64, 4 k3 layers, LSTM, final conv) + 0-dim bias pack; 7 header mutations, legacy layout, [256,2,d] basis, short biases/output and header/tensor mismatch refused") 0))))
+      (t (print
+          (cat "[PASS] speech Silero official ggml: convert-silero-vad-to-ggml.py header"
+               " (silero-16k, v5, 512/64, 4 k3 layers, LSTM, final conv) + 0-dim bias"
+               " pack; 7 header mutations, legacy layout, [256,2,d] basis, short"
+               " biases/output and header/tensor mismatch refused")) 0))))
 
 ;; The first malformed-tensor variant that packs anyway (or nil); each must parse and then fail to pack.
 (def- vad-shape-accepts ((hp gm/GgmlVadHparams) (ws (list gm/GgmlWriteTensor)) (basis str)) -> (? str)
@@ -1511,12 +1207,18 @@
                     196800))
          (gguf-hi-pk (ps/pack-ggml-vad gguf-hi (gm/ggml-buf-reader (ad/zeros 196800)) 1))
          (gguf-empty (gm/ggml-parse-vad (cat "GGUF" (ad/le32 3) (ad/le64 0) (ad/le64 0))))
-         (cases (list (cons "basis 0-dim scalar" (pack-vad-ws hp (with-tensor ws "_model.stft.forward_basis_buffer" nil 0 (ad/zeros 4))))
-                      (cons "basis [256, 2, 32]" (pack-vad-ws hp (with-tensor ws "_model.stft.forward_basis_buffer" (list 256 2 32) 1 (cat basis basis))))
-                      (cons "bias_ih 60 floats" (pack-vad-ws hp (with-tensor ws "_model.decoder.rnn.bias_ih" (list 60) 0 (ad/zeros 240))))
-                      (cons "encoder.0 bias 15 floats" (pack-vad-ws hp (with-tensor ws "_model.encoder.0.reparam_conv.bias" (list 15) 0 (ad/zeros 60))))
-                      (cons "decoder.2.weight 17 values" (pack-vad-ws hp (with-tensor ws "_model.decoder.decoder.2.weight" (list 17) 1 (ad/zeros 34))))
-                      (cons "decoder.2.bias 2 floats" (pack-vad-ws hp (with-tensor ws "_model.decoder.decoder.2.bias" (list 2) 0 (ad/zeros 8))))
+         (cases (list (cons "basis 0-dim scalar" (pack-vad-ws hp (with-tensor ws "_model.stft.forward_basis_buffer" nil
+             0 (ad/zeros 4))))
+                      (cons "basis [256, 2, 32]" (pack-vad-ws hp (with-tensor ws "_model.stft.forward_basis_buffer"
+                          (list 256 2 32) 1 (cat basis basis))))
+                      (cons "bias_ih 60 floats" (pack-vad-ws hp (with-tensor ws "_model.decoder.rnn.bias_ih" (list 60) 0
+                          (ad/zeros 240))))
+                      (cons "encoder.0 bias 15 floats" (pack-vad-ws hp (with-tensor ws
+                          "_model.encoder.0.reparam_conv.bias" (list 15) 0 (ad/zeros 60))))
+                      (cons "decoder.2.weight 17 values" (pack-vad-ws hp (with-tensor ws
+                          "_model.decoder.decoder.2.weight" (list 17) 1 (ad/zeros 34))))
+                      (cons "decoder.2.bias 2 floats" (pack-vad-ws hp (with-tensor ws "_model.decoder.decoder.2.bias"
+                          (list 2) 0 (ad/zeros 8))))
                       (cons "header hid 32 vs tensors 16" (pack-vad-ws (vad-hp-with hp "hid") ws))
                       (cons "GGUF c0=1025 > 1024"
                             (cons t (cons (or (car gguf-hi-pk) (not (s/contains (cdr gguf-hi-pk) "channels 1..1024")))
@@ -1541,8 +1243,11 @@
 ;; refuses, and refuses bad_wmeta_2's duplicate key exactly as the C tail validator does.
 (def- check-meta-tail-mirror ((dir str)) -> i64 (!io !fs-ro)
   (if (and (null (meta-tail-of (cat dir "/whisper_en_f16kv.ampk"))) (null (meta-tail-of (cat dir "/bad_wmeta_1.ampk")))
-           (null (meta-tail-of (cat dir "/bad_wmeta_7.ampk"))) (not (null (meta-tail-of (cat dir "/bad_wmeta_2.ampk")))))
-    (progn (print "[PASS] speech META tail mirror: af/meta-tail-error agrees with ampk_validate_meta_tail on the Whisper tail and bad_wmeta_1/2/7") 0)
+           (null (meta-tail-of (cat dir "/bad_wmeta_7.ampk"))) (not (null (meta-tail-of (cat dir
+               "/bad_wmeta_2.ampk")))))
+    (progn (print
+        (cat "[PASS] speech META tail mirror: af/meta-tail-error agrees with"
+             " ampk_validate_meta_tail on the Whisper tail and bad_wmeta_1/2/7")) 0)
     (progn (print-err "[FAIL] speech META tail mirror: af/meta-tail-error disagrees with the C tail validator") 1)))
 
 ;; Build libampk.a and the native Alien rt_ffi_e2e, then drive rt-audio-encode / rt-vad-step / rt-vad-reset on the
@@ -1551,28 +1256,35 @@
   (let ((mk (sh/sys-which "make")))
     (cond
       ((null mk) (tc/skip "speech alien ffi e2e: make not found"))
-      ((not (sh/file-p (input-of "rt-mod"))) (progn (print-err "[FAIL] speech alien ffi e2e: lib/ml_mobile/rt.aln missing") 1))
+      ((not (sh/file-p (input-of "rt-mod"))) (progn (print-err
+          "[FAIL] speech alien ffi e2e: lib/ml_mobile/rt.aln missing") 1))
       (t (let* ((arch (cat dir "/archive"))
                 (mr (sh/exec-cmd (list mk (cat "MLM_BUILD=" arch) "ml-mobile-runtime") ""))
                 (bin (cat dir "/rt_ffi_speech"))
                 (al (if (fx= (at mr 0) 0)
-                      (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io" "--file" (input-of "rt-e2e")
-                                         "--link-exe" bin "--link-lib" "ampk" "--link-dir" arch "--link-lib" "pthread") "")
+                      (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io" "--file"
+                          (input-of "rt-e2e")
+                                  "--link-exe" bin "--link-lib" "ampk" "--link-dir" arch "--link-lib" "pthread") "")
                       mr))
                 (rr (if (fx= (at al 0) 0)
-                      (sh/exec-cmd (list bin "--speech" (cat dir "/whisper_en_f16kv.ampk") (cat dir "/vad_biased.ampk") "1600" "191") "")
+                      (sh/exec-cmd (list bin "--speech" (cat dir "/whisper_en_f16kv.ampk") (cat dir "/vad_biased.ampk")
+                          "1600" "191") "")
                       al))
                 (out (at rr 1)))
            (if (and (fx= (at rr 0) 0) (equal (shost/extract-field out "whisper_hash=") (car (s/split-char sig-en ":")))
-                    (equal (shost/extract-field out "whisper_dec=") (shost/sig-dec-part sig-en)) (equal (shost/extract-field out "vad_h100=") v100))
-             (progn (print (cat "[PASS] speech alien ffi e2e: rt-audio-encode/rt-vad-step/rt-vad-reset match rt_speech_e2e.aln (" (cat (s/trim out) ")"))) 0)
+                    (equal (shost/extract-field out "whisper_dec=") (shost/sig-dec-part sig-en)) (equal
+                        (shost/extract-field out "vad_h100=") v100))
+             (progn (print (cat
+                 "[PASS] speech alien ffi e2e: rt-audio-encode/rt-vad-step/rt-vad-reset match rt_speech_e2e.aln (" (cat
+                 (s/trim out) ")"))) 0)
              (progn (print-err (cat "[FAIL] speech alien ffi e2e: " (cat out (at rr 2)))) 1)))))))
 
 ;; Count `memory.grow` instruction lines in llvm-objdump output.
 (def- count-mem-grow ((ls (list str)) (acc i64)) -> i64
   (if (null ls)
     acc
-    (count-mem-grow (cdr ls) (fx+ acc (if (and (s/contains (car ls) "\tmemory.grow") (not (s/starts-with (s/trim (car ls)) "#"))) 1 0)))))
+    (count-mem-grow (cdr ls) (fx+ acc (if (and (s/contains (car ls) "\tmemory.grow") (not (s/starts-with (s/trim (car
+        ls)) "#"))) 1 0)))))
 
 ;; Static Section 7.5 audit of the speech wasm module: exactly one memory.grow (llvm-objdump when it supports
 ;; wasm32, otherwise the built-in decoder of mlm_test_common).
@@ -1590,7 +1302,8 @@
       (let ((c (tc/wasm-mem-grow-count (read-file wasm-p))))
         (if (fx= c 1)
           (progn (print (cat "[PASS] speech wasm single memory.grow audit (built-in decoder): " (cat bn " = 1"))) 0)
-          (progn (print-err (cat "[FAIL] speech wasm single memory.grow audit (built-in decoder) " (cat bn (cat ": " (str c))))) 1)))
+          (progn (print-err (cat "[FAIL] speech wasm single memory.grow audit (built-in decoder) " (cat bn (cat ": "
+              (str c))))) 1)))
       (let ((c (if (fx= (at d 0) 0) (count-mem-grow (s/split-lines (at d 1)) 0) -1)))
         (if (fx= c 1)
           (progn (print (cat "[PASS] speech wasm single memory.grow audit: " (cat bn " = 1"))) 0)
@@ -1608,9 +1321,14 @@
       (t (let* ((tgt (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-fno-stack-protector"))
                 (bin (cat dir "/speech_a64")) (fenv (cat dir "/a64_fenv.o"))
                 (dp (cat dir "/a64_dp.o")) (i8 (cat dir "/a64_i8.o"))
-                (c0 (sh/exec-cmd (cons cl (append (tc/prod-flags) (append tgt (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv)))) ""))
-                (c1 (if (fx= (at c0 0) 0) (sh/exec-cmd (cons cl (append (tc/prod-flags) (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod" "-ffreestanding" "-fno-stack-protector" "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))) "") c0))
-                (c2 (if (fx= (at c1 0) 0) (sh/exec-cmd (cons cl (append (tc/prod-flags) (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod+i8mm" "-ffreestanding" "-fno-stack-protector" "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))) "") c1))
+                (c0 (sh/exec-cmd (cons cl (append (tc/prod-flags) (append tgt (list "-frounding-math" "-c"
+                    "ext/ml_mobile/ampk_fenv.c" "-o" fenv)))) ""))
+                (c1 (if (fx= (at c0 0) 0) (sh/exec-cmd (cons cl (append (tc/prod-flags) (list
+                    "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod" "-ffreestanding" "-fno-stack-protector" "-c"
+                    "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))) "") c0))
+                (c2 (if (fx= (at c1 0) 0) (sh/exec-cmd (cons cl (append (tc/prod-flags) (list
+                    "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod+i8mm" "-ffreestanding" "-fno-stack-protector"
+                    "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))) "") c1))
                 (alno (cat dir "/a64_sp_aln.o"))
                 (c2b (if (fx= (at c2 0) 0)
                        (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir"
@@ -1619,41 +1337,52 @@
                        c2))
                 (srcs (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
                             "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
-                            "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c" "ext/ml_mobile/ampk_ops_speech.c"
+                            "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
+                                "ext/ml_mobile/ampk_ops_speech.c"
                             "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
                             "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c"
                             "ext/ml_mobile/ampk_whisper.c" (input-of "a64-bridge") (input-of "nolibc")))
-                (c3 (if (fx= (at c2b 0) 0)
-                      (sh/exec-cmd
-                        (cons cl (append (tc/prod-flags)
-                                         (append tgt (list "-DAMPK_A64_BRIDGE_SPEECH" "-DAMPK_SPEECH_STRONG=1"
-                                                           "-Itests/ml_mobile" "-nostdlib" "-static"
-                                                           (cat "--ld-path=" lld))
-                                                 (append srcs (list alno (tc/view-obj "aarch64-linux" dir)
-                                                                    (tc/layout-obj (input-of "open-native")
-                                                                                   "aarch64-linux" dir)
-                                                                    dp i8 fenv "-o" bin))))) "")
-                      c2b)))
+                (e10r (if (fx= (at c2b 0) 0)
+                        (tc/build-e10-leaves-pfx "aarch64-none" "speech" dir "spa64_") (cons c2b nil)))
+                (c3 (if (fx= (at (car e10r) 0) 0)
+                      (let ((tail (append (cdr e10r)
+                                          (list alno (tc/view-obj "aarch64-linux" dir)
+                                                (tc/layout-obj (input-of "open-native") "aarch64-linux" dir)
+                                                dp i8 fenv "-o" bin))))
+                        (sh/exec-cmd (cons cl (append (tc/prod-flags)
+                                                      (append tgt (list "-DAMPK_A64_BRIDGE_SPEECH"
+                                                                        "-DAMPK_SPEECH_STRONG=1"
+                                                                        "-Itests/ml_mobile"
+                                                                        "-nostdlib" "-static" (cat "--ld-path=" lld))
+                                                              (append srcs tail)))) ""))
+                      (car e10r))))
            (if (not (fx= (at c3 0) 0))
              (progn (print-err (cat "[FAIL] speech AArch64 build: " (at c3 2))) 1)
-             (let* ((wen (cat dir "/whisper_en_f16kv.ampk")) (wmu (cat dir "/whisper_multi_q8kv.ampk")) (vb (cat dir "/vad_biased.ampk"))
+             (let* ((wen (cat dir "/whisper_en_f16kv.ampk")) (wmu (cat dir "/whisper_multi_q8kv.ampk")) (vb (cat dir
+                 "/vad_biased.ampk"))
                     (fp (sh/exec-cmd (list qemu "-cpu" "max" bin "--check-fpcr") ""))
                     (ffp (if (and (fx= (at fp 0) 0) (not (fx< (string-find (at fp 1) "[PASS] a64-speech-fpcr" 0) 0)))
                            0
                            (progn (print-err (cat "[FAIL] a64 speech fpcr check: " (cat (at fp 1) (at fp 2)))) 1)))
                     (bad (sh/exec-cmd (list qemu "-cpu" "max" bin "bogus" wen "scalar") ""))
-                    (fbad (if (fx= (at bad 0) 2) 0 (progn (print-err (cat "[FAIL] a64 bogus mode expected exit 2, got " (str (at bad 0)))) 1)))
+                    (fbad (if (fx= (at bad 0) 2) 0 (progn (print-err (cat "[FAIL] a64 bogus mode expected exit 2, got "
+                        (str (at bad 0)))) 1)))
                     (f (fx+ (fx+ ffp fbad)
                             (fx+ (check-a64-tiers qemu bin "whisper" wen (list "scalar" "neon" "dotprod" "i8mm") sig-en)
-                                 (fx+ (check-a64-tiers qemu bin "whisper" wmu (list "scalar" "neon" "dotprod" "i8mm") sig-mu)
-                                      (check-a64-tiers qemu bin "vad" vb (list "scalar" "neon" "dotprod" "i8mm") v100))))))
+                                 (fx+ (check-a64-tiers qemu bin "whisper" wmu (list "scalar" "neon" "dotprod" "i8mm")
+                                     sig-mu)
+                                  (check-a64-tiers qemu bin "vad" vb (list "scalar" "neon" "dotprod" "i8mm") v100))))))
                (if (fx= f 0)
                  (if (equal sig-en "")
                    (progn
-                     (print "[PASS] speech AArch64 E2E parity: scalar, neon, dotprod and i8mm 4-tier self-consistent on Whisper (en+multi) and Silero VAD")
+                     (print
+                         (cat "[PASS] speech AArch64 E2E parity: scalar, neon, dotprod and i8mm 4-tier"
+                              " self-consistent on Whisper (en+multi) and Silero VAD"))
                      (tc/skip "speech AArch64 host parity: unsupported host target for Alien native object link"))
                    (progn
-                     (print "[PASS] speech AArch64 E2E parity: scalar, neon, dotprod and i8mm bit-exact with x86-64 on Whisper (en+multi) and Silero VAD")
+                     (print
+                         (cat "[PASS] speech AArch64 E2E parity: scalar, neon, dotprod and i8mm"
+                              " bit-exact with x86-64 on Whisper (en+multi) and Silero VAD"))
                      0))
                  f))))))))
 
@@ -1662,12 +1391,14 @@
   (cond
     ((null tiers) 0)
     ((equal want "")
-     (let ((r (shost/run-pass-ext (cat "a64 " (cat mode (cat " " (car tiers)))) (list qemu "-cpu" "max" bin mode pkg (car tiers)))))
+     (let ((r (shost/run-pass-ext (cat "a64 " (cat mode (cat " " (car tiers)))) (list qemu "-cpu" "max" bin mode pkg
+         (car tiers)))))
        (if (not (car r))
          1
          (let ((w0 (shost/extract-field (cdr r) "sig=")))
            (if (fx= (len w0) 0) 1 (check-a64-tiers qemu bin mode pkg (cdr tiers) w0))))))
-    (t (fx+ (shost/check-field-ext (cat "a64 " (cat mode (cat " " (car tiers)))) (list qemu "-cpu" "max" bin mode pkg (car tiers)) "sig=" want)
+    (t (fx+ (shost/check-field-ext (cat "a64 " (cat mode (cat " " (car tiers)))) (list qemu "-cpu" "max" bin mode pkg
+        (car tiers)) "sig=" want)
             (check-a64-tiers qemu bin mode pkg (cdr tiers) want)))))
 
 ;; Compile one list of wasm32 C units with -msimd128; returns (objs . err-res-or-nil).
@@ -1733,13 +1464,19 @@
                          re)))
                 (wasm-r (cat dir "/ampk_speech_relaxed.wasm"))
                 (wasm-w (cat dir "/ampk_speech_wasi.wasm"))
-                (lk (if (fx= (at wco 0) 0) (sh/exec-cmd (cons wld (append exps (append (list "-o" wasm-p) (car co)))) "") wco))
+                (e10wr (if (fx= (at wco 0) 0)
+                         (tc/build-e10-leaves-pfx "wasm32-none" "speech" dir "spw32_") (cons wco nil)))
+                (e10w (cdr e10wr))
+                (lk (if (fx= (at (car e10wr) 0) 0)
+                      (sh/exec-cmd (cons wld (append exps (append (list "-o" wasm-p) (append (car co) e10w)))) "")
+                      (car e10wr)))
                 (lkr (if (fx= (at lk 0) 0)
-                       (sh/exec-cmd (cons wld (append exps (append (list "-o" wasm-r) (car rco)))) "")
+                       (sh/exec-cmd (cons wld (append exps (append (list "-o" wasm-r) (append (car rco) e10w)))) "")
                        lk))
+                (wexps (append exps (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8")))
+                (wobjs (append (car co) (append e10w (list (cat dir "/wsp_wasi.o")))))
                 (lkw (if (fx= (at lkr 0) 0)
-                       (sh/exec-cmd (cons wld (append (append exps (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8"))
-                                                      (append (list "-o" wasm-w) (append (car co) (list (cat dir "/wsp_wasi.o")))))) "")
+                       (sh/exec-cmd (cons wld (append wexps (append (list "-o" wasm-w) wobjs))) "")
                        lkr)))
            (if (not (fx= (at lkw 0) 0))
              (progn (print-err (cat "[FAIL] speech wasm32 link: " (at lkw 2))) 1)
@@ -1748,10 +1485,12 @@
                     (args (list drv (input-of "loader") wasm-p wasm-r wasm-w (cat dir "/whisper_en_f16kv.ampk")
                                 (cat dir "/whisper_multi_q8kv.ampk") (cat dir "/vad_biased.ampk")
                                 en-fnv en-dec mu-fnv mu-dec vad-fnv)))
-               (fx+ (fx+ (check-speech-wasm-grow wasm-p) (fx+ (check-speech-wasm-grow wasm-r) (check-speech-wasm-grow wasm-w)))
+               (fx+ (fx+ (check-speech-wasm-grow wasm-p) (fx+ (check-speech-wasm-grow wasm-r) (check-speech-wasm-grow
+                   wasm-w)))
                     (fx+ (run-wasm-js "node" nd args) (run-wasm-js "bun" bn args))))))))))
 
-;; Compile speech Relaxed-SIMD objects in exact size_report.aln order (-mrelaxed-simd on relaxed tier; -DAMPK_WASM_RELAXED_BUILD on tiers/cpu).
+;; Compile speech Relaxed-SIMD objects in exact size_report.aln order (-mrelaxed-simd on relaxed tier;
+;; -DAMPK_WASM_RELAXED_BUILD on tiers/cpu).
 (def- wasm-speech-rel-objs ((cl str) (us (list (pair str str))) (dir str) (acc (list str)))
   -> (pair (list str) (? (vec any))) (!io !fs-ro !exec)
   (if (null us)
@@ -1759,7 +1498,8 @@
     (let* ((src (car (car us))) (opt (cdr (car us)))
            (o (cat dir (cat "/wspr_" (cat (sh/basename src) ".o"))))
            (xfl (cond ((s/contains src "relaxed") (list "-mrelaxed-simd"))
-                      ((or (s/contains src "ampk_tiers") (s/contains src "ampk_cpu")) (list "-DAMPK_WASM_RELAXED_BUILD"))
+                      ((or (s/contains src "ampk_tiers") (s/contains src "ampk_cpu")) (list
+                          "-DAMPK_WASM_RELAXED_BUILD"))
                       (t nil)))
            (c (sh/exec-cmd (cons cl (append (tc/base-flags)
                                             (append (list "--target=wasm32-unknown-unknown" "-ffreestanding"
@@ -1771,9 +1511,11 @@
 (def- report-sp-js-lines ((name str) (ls (list str)) (acc i64)) -> i64 !io
   (cond ((null ls) acc)
         ((s/starts-with (car ls) "[SKIP] ")
-         (report-sp-js-lines name (cdr ls) (fx+ acc (tc/skip (cat "speech wasm32 under " (cat name (cat ": " (sub (car ls) 7 (len (car ls))))))))))
+         (report-sp-js-lines name (cdr ls) (fx+ acc (tc/skip (cat "speech wasm32 under " (cat name (cat ": " (sub (car
+             ls) 7 (len (car ls))))))))))
         ((s/starts-with (car ls) "[PASS] ")
-         (progn (print (cat "[PASS] speech wasm32 E2E under " (cat name (cat ": " (sub (car ls) 7 (len (car ls))))))) (report-sp-js-lines name (cdr ls) acc)))
+         (progn (print (cat "[PASS] speech wasm32 E2E under " (cat name (cat ": " (sub (car ls) 7 (len (car ls)))))))
+             (report-sp-js-lines name (cdr ls) acc)))
         (t (report-sp-js-lines name (cdr ls) acc))))
 
 ;; Execute the WebAssembly speech driver under one JS engine (node or bun).
@@ -1792,14 +1534,18 @@
           "let [ld, wm, wmr, wmw, wen, wmu, vbp, enFnv, enDec, muFnv, muDec, vadFnv] = process.argv.slice(2);\n"
           "const AmpkWasm = req(path.resolve(ld));\n"
           "function pcm(n, seed) { const f = new Float32Array(n); let s = seed >>> 0;\n"
-          "  for (let i = 0; i < n; i++) { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; f[i] = (((s >>> 16) & 1023) - 512) * 0.00125; } return f; }\n"
+          (cat "  for (let i = 0; i < n; i++) { s = (Math.imul(s, 1664525) + 1013904223)"
+               " >>> 0; f[i] = (((s >>> 16) & 1023) - 512) * 0.00125; } return f; }\n")
           "function fnvU32s(u32) { let h = 14695981039346656037n, P = 1099511628211n, M = (1n << 64n) - 1n;\n"
-          "  for (let i = 0; i < u32.length; i++) { h = ((h ^ BigInt(u32[i])) * P) & M; } return h.toString(16).padStart(16, '0'); }\n"
+          (cat "  for (let i = 0; i < u32.length; i++) { h = ((h ^ BigInt(u32[i])) * P) &"
+               " M; } return h.toString(16).padStart(16, '0'); }\n")
           "function fail(m) { console.error('[FAIL] wasm_speech: ' + m); process.exit(1); }\n"
           "async function runSpeech(wPath, tier) {\n"
           "  const wBytes = new Uint8Array(fs.readFileSync(wPath));\n"
-          "  const rt = await AmpkWasm.instantiate({ [tier]: wBytes, simd128: wBytes }, { forceModule: tier, memoryCeiling: 128 * 1024 * 1024 });\n"
-          "  for (const [tag, p, hdr, wFnv, wDec] of [['en', wen, [191], enFnv, enDec], ['mu', wmu, [187, 188, 191], muFnv, muDec]]) {\n"
+          (cat "  const rt = await AmpkWasm.instantiate({ [tier]: wBytes, simd128: wBytes"
+               " }, { forceModule: tier, memoryCeiling: 128 * 1024 * 1024 });\n")
+          (cat "  for (const [tag, p, hdr, wFnv, wDec] of [['en', wen, [191], enFnv,"
+               " enDec], ['mu', wmu, [187, 188, 191], muFnv, muDec]]) {\n")
           "    await rt.open(new Uint8Array(fs.readFileSync(p)), { memoryCeiling: 128 * 1024 * 1024 });\n"
           "    const m0 = rt.memoryBytes();\n"
           "    rt.audioEncode(pcm(1600, 0x13579BDF)); rt.prefill(hdr);\n"
@@ -1809,46 +1555,73 @@
           "    let tokOk = false; try { rt.tokenize('hi', false); } catch (e) { tokOk = (e && e.code === 4); }\n"
           "    if (!tokOk) fail(tier + ' tokenize on Whisper must fail UNSUPPORTED (4)');\n"
           "    if (rt.memoryBytes() !== m0) fail(tier + ' memory.grow occurred during Whisper inference');\n"
-          "    if (wFnv === '-') { if (tag === 'en') { enFnv = gotFnv; enDec = dec.join(','); } else { muFnv = gotFnv; muDec = dec.join(','); } }\n"
-          "    else if (gotFnv !== wFnv || dec.join(',') !== wDec) fail(tier + ' Whisper parity mismatch: ' + gotFnv + ' ' + dec.join(','));\n"
+          (cat "    if (wFnv === '-') { if (tag === 'en') { enFnv = gotFnv; enDec ="
+               " dec.join(','); } else { muFnv = gotFnv; muDec = dec.join(','); } }\n")
+          (cat "    else if (gotFnv !== wFnv || dec.join(',') !== wDec) fail(tier + '"
+               " Whisper parity mismatch: ' + gotFnv + ' ' + dec.join(','));\n")
           "    rt.close();\n"
           "  }\n"
           "  await rt.open(new Uint8Array(fs.readFileSync(vbp)), { memoryCeiling: 128 * 1024 * 1024 });\n"
           "  const mv0 = rt.memoryBytes(); const f32 = new Float32Array(1); const u32 = new Uint32Array(f32.buffer);\n"
           "  function run100() { const out = new Uint32Array(100); for (let i = 0; i < 100; i++) {\n"
-          "    f32[0] = rt.vadStep(pcm(512, (0x9E3779B9 + Math.imul(i, 7919)) >>> 0)); out[i] = u32[0]; } return fnvU32s(out); }\n"
+          (cat "    f32[0] = rt.vadStep(pcm(512, (0x9E3779B9 + Math.imul(i, 7919)) >>>"
+               " 0)); out[i] = u32[0]; } return fnvU32s(out); }\n")
           "  const vh1 = run100(); rt.vadReset(); const vh2 = run100();\n"
           "  if (rt.memoryBytes() !== mv0) fail(tier + ' memory.grow occurred during VAD inference');\n"
           "  if (vh1 !== vh2) fail(tier + ' VAD reset repeatability mismatch');\n"
-          "  if (vadFnv === '-') vadFnv = vh1; else if (vh1 !== vadFnv) fail(tier + ' VAD parity mismatch: ' + vh1 + ' vs ' + vadFnv);\n"
+          (cat "  if (vadFnv === '-') vadFnv = vh1; else if (vh1 !== vadFnv) fail(tier +"
+               " ' VAD parity mismatch: ' + vh1 + ' vs ' + vadFnv);\n")
           "  rt.close();\n"
           "}\n"
           "await runSpeech(wm, 'simd128');\n"
           "let relTag = 'relaxed skipped (engine lacks relaxed SIMD)';\n"
-          "if (AmpkWasm.detectWasmTier() === 'relaxed') { await runSpeech(wmr, 'relaxed'); relTag = 'relaxed'; } else console.log('[SKIP] wasm_speech relaxed: engine lacks WebAssembly relaxed SIMD');\n"
+          (cat "if (AmpkWasm.detectWasmTier() === 'relaxed') { await runSpeech(wmr,"
+               " 'relaxed'); relTag = 'relaxed'; } else console.log('[SKIP] wasm_speech"
+               " relaxed: engine lacks WebAssembly relaxed SIMD');\n")
           "{ const fds = new Map(); let mem = null;\n"
           "  const imp = { wasi_snapshot_preview1: {\n"
-          "    fd_filestat_get: (fd, b) => { const d = fds.get(fd); if (!d) return 8; const dv = new DataView(mem.buffer); new Uint8Array(mem.buffer, b, 64).fill(0); dv.setUint8(b + 16, 4); dv.setBigUint64(b + 32, BigInt(d.length), true); return 0; },\n"
-          "    fd_pread: (fd, iov, n, off, np) => { const d = fds.get(fd); if (!d) return 8; const dv = new DataView(mem.buffer); let o = Number(off), tot = 0;\n"
-          "      for (let i = 0; i < n; i++) { const bp = dv.getUint32(iov + 8 * i, true), bl = dv.getUint32(iov + 8 * i + 4, true); const a = Math.max(0, Math.min(bl, d.length - o));\n"
-          "        if (a > 0) new Uint8Array(mem.buffer, bp, a).set(d.subarray(o, o + a)); o += a; tot += a; } dv.setUint32(np, tot, true); return 0; } } };\n"
-          "  const rt = await AmpkWasm.instantiate({ simd128: new Uint8Array(fs.readFileSync(wmw)) }, { forceModule: 'simd128', memoryCeiling: 128 * 1024 * 1024, imports: imp }); mem = rt.e.memory;\n"
+          (cat "    fd_filestat_get: (fd, b) => { const d = fds.get(fd); if (!d) return"
+               " 8; const dv = new DataView(mem.buffer); new Uint8Array(mem.buffer, b,"
+               " 64).fill(0); dv.setUint8(b + 16, 4); dv.setBigUint64(b + 32,"
+               " BigInt(d.length), true); return 0; },\n")
+          (cat "    fd_pread: (fd, iov, n, off, np) => { const d = fds.get(fd); if (!d)"
+               " return 8; const dv = new DataView(mem.buffer); let o = Number(off), tot"
+               " = 0;\n")
+          (cat "      for (let i = 0; i < n; i++) { const bp = dv.getUint32(iov + 8 * i,"
+               " true), bl = dv.getUint32(iov + 8 * i + 4, true); const a = Math.max(0,"
+               " Math.min(bl, d.length - o));\n")
+          (cat "        if (a > 0) new Uint8Array(mem.buffer, bp, a).set(d.subarray(o, o"
+               " + a)); o += a; tot += a; } dv.setUint32(np, tot, true); return 0; } }"
+               " };\n")
+          (cat "  const rt = await AmpkWasm.instantiate({ simd128: new"
+               " Uint8Array(fs.readFileSync(wmw)) }, { forceModule: 'simd128',"
+               " memoryCeiling: 128 * 1024 * 1024, imports: imp }); mem = rt.e.memory;\n")
           "  const e = rt.e, ctl = rt._ctl, ep = ctl + 64, mp = ctl + 228;\n"
-          "  for (const [fd, p, hdr, wFnv, wDec] of [[3, wen, [191], enFnv, enDec], [4, wmu, [187, 188, 191], muFnv, muDec]]) {\n"
+          (cat "  for (const [fd, p, hdr, wFnv, wDec] of [[3, wen, [191], enFnv, enDec],"
+               " [4, wmu, [187, 188, 191], muFnv, muDec]]) {\n")
           "    fds.set(fd, new Uint8Array(fs.readFileSync(p)));\n"
-          "    if (e.ampk_wasi_open_fd(fd, rt._writeOpts({}, 128 * 1024 * 1024), mp, ep) !== 0) fail('WASI Whisper open: ' + rt._errMsg());\n"
+          (cat "    if (e.ampk_wasi_open_fd(fd, rt._writeOpts({}, 128 * 1024 * 1024), mp,"
+               " ep) !== 0) fail('WASI Whisper open: ' + rt._errMsg());\n")
           "    rt._m = rt._dv().getUint32(mp, true); const m0 = rt.memoryBytes();\n"
           "    rt.audioEncode(pcm(1600, 0x13579BDF)); rt.prefill(hdr);\n"
           "    const lg = rt.logits(); const gotFnv = fnvU32s(new Uint32Array(lg.buffer, lg.byteOffset, lg.length));\n"
           "    const dec = []; for (let i = 0; i < 4; i++) dec.push(rt.decode({ temperature: 0 }));\n"
-          "    if (rt.memoryBytes() !== m0 || gotFnv !== wFnv || dec.join(',') !== wDec) fail('WASI Whisper parity/grow failed'); rt.close();\n"
+          (cat "    if (rt.memoryBytes() !== m0 || gotFnv !== wFnv || dec.join(',') !=="
+               " wDec) fail('WASI Whisper parity/grow failed'); rt.close();\n")
           "  }\n"
           "  fds.set(5, new Uint8Array(fs.readFileSync(vbp)));\n"
-          "  if (e.ampk_wasi_open_fd(5, rt._writeOpts({}, 128 * 1024 * 1024), mp, ep) !== 0) fail('WASI speech open: ' + rt._errMsg());\n"
-          "  rt._m = rt._dv().getUint32(mp, true); const mv0 = rt.memoryBytes(); const f32 = new Float32Array(1); const u32 = new Uint32Array(f32.buffer);\n"
-          "  const out = new Uint32Array(100); for (let i = 0; i < 100; i++) { f32[0] = rt.vadStep(pcm(512, (0x9E3779B9 + Math.imul(i, 7919)) >>> 0)); out[i] = u32[0]; }\n"
-          "  if (rt.memoryBytes() !== mv0 || fnvU32s(out) !== vadFnv) fail('WASI speech VAD parity/grow failed'); rt.close(); }\n"
-          "console.log('[PASS] wasm_speech simd128 + ' + relTag + ' + wasi Whisper (en+multi) + Silero VAD bit-exact, 0 memory.grow after open');\n")))
+          (cat "  if (e.ampk_wasi_open_fd(5, rt._writeOpts({}, 128 * 1024 * 1024), mp,"
+               " ep) !== 0) fail('WASI speech open: ' + rt._errMsg());\n")
+          (cat "  rt._m = rt._dv().getUint32(mp, true); const mv0 = rt.memoryBytes();"
+               " const f32 = new Float32Array(1); const u32 = new"
+               " Uint32Array(f32.buffer);\n")
+          (cat "  const out = new Uint32Array(100); for (let i = 0; i < 100; i++) {"
+               " f32[0] = rt.vadStep(pcm(512, (0x9E3779B9 + Math.imul(i, 7919)) >>> 0));"
+               " out[i] = u32[0]; }\n")
+          (cat "  if (rt.memoryBytes() !== mv0 || fnvU32s(out) !== vadFnv) fail('WASI"
+               " speech VAD parity/grow failed'); rt.close(); }\n")
+          (cat "console.log('[PASS] wasm_speech simd128 + ' + relTag + ' + wasi Whisper"
+               " (en+multi) + Silero VAD bit-exact, 0 memory.grow after open');\n"))))
 
 ;; Entry point (supports --emit DIR for tests/tooling/run_sanitizers_test.aln, --fast DIR, --full DIR).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
@@ -1861,19 +1634,21 @@
          (_mk (sh/mkdir-p dir))
          (nv (emit-speech-fixtures dir)))
     (if emit-only
-      (progn (print (cat "[PASS] speech fixtures written (" (cat (str nv) " diff cases + synthetic Whisper & Silero VAD packages)"))) 0)
+      (progn (print (cat "[PASS] speech fixtures written (" (cat (str nv)
+          " diff cases + synthetic Whisper & Silero VAD packages)"))) 0)
       (let* ((f-ggml (check-ggml-negatives))
-             (f-real (fx+ (fx+ (check-logit-golden) (check-vad-dft-basis))
+             (f-real (fx+ (fx+ (sv/check-logit-golden) (check-vad-dft-basis))
                           (fx+ (fx+ (check-whisper-frontend) (check-std-vocab-ids))
                                (fx+ (fx+ (check-whisper-official-shapes) (check-vad-official-format))
                                     (fx+ (check-meta-tail-mirror dir)
                                          (fx+ (check-speech-hostile)
-                                              (fx+ (check-whisper-stream-file dir) (check-pack-io-common-guards dir))))))))
+                                  (fx+ (check-whisper-stream-file dir) (check-pack-io-common-guards dir))))))))
              (rc-h (shost/check-speech-header-constants (input-of "rt-speech")))
              (is-linux (equal (car (tc/host-os-arch)) "Linux"))
              (cl-opt (or (sh/sys-which "clang") (sh/sys-which "cc")))
              (gcc-raw (sh/sys-which "gcc"))
-             (gcc-opt (if (and (not (null gcc-raw)) (not (s/contains (at (sh/exec-cmd (list gcc-raw "--version") "") 1) "clang"))) gcc-raw nil))
+             (gcc-opt (if (and (not (null gcc-raw)) (not (s/contains (at (sh/exec-cmd (list gcc-raw "--version") "") 1)
+                 "clang"))) gcc-raw nil))
              (cl (if (null cl-opt) "" cl-opt)))
         (cond
           ((not (fx= rc-h 0)) 1)
@@ -1883,7 +1658,8 @@
                   (skips (tc/skips-of tot)))
              (if (fx> fails 0)
                (progn (print-err (cat "[FAIL] speech: " (cat (str fails) " check(s) failed"))) 1)
-               (progn (print (cat "[PASS-WITH-SKIPS] speech: all executed differential, Whisper, VAD, AArch64 and Wasm checks passed ("
+               (progn (print (cat
+                   "[PASS-WITH-SKIPS] speech: all executed differential, Whisper, VAD, AArch64 and Wasm checks passed ("
                                   (cat (str skips) " skipped check(s) above are NOT verified)"))) 0))))
           (t (let* ((ao (shost/build-rt-speech-obj (input-of "rt-speech") (input-of "open-native")
                                                    (input-of "metal-native") dir))
@@ -1897,23 +1673,32 @@
                          (tot (fx+ (fx+ f-ggml f-real) (fx+ fn (fx+ fa64 fwasm)))))
                     (if (fx> (tc/fails-of tot) 0)
                       (progn (print-err (cat "[FAIL] speech: " (cat (str (tc/fails-of tot)) " check(s) failed"))) 1)
-                      (progn (print (cat "[PASS-WITH-SKIPS] speech: all executed differential, Whisper, VAD, AArch64 and Wasm checks passed ("
-                                         (cat (str (tc/skips-of tot)) " skipped check(s) above are NOT verified)"))) 0))))
-                 (t (let* ((b-cl (shost/build-speech-hosted cl "-O2" nil is-linux (input-of "harness") (input-of "interpose") rt-obj dir "clang"))
-                           (b-ub (shost/build-speech-hosted cl "-O2" (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined") nil (input-of "harness") (input-of "interpose") rt-obj dir "ubsan"))
-                           (b-gc (if (null gcc-opt) (cons nil "") (shost/build-speech-hosted gcc-opt "-O2" nil nil (input-of "harness") (input-of "interpose") rt-obj dir "gcc"))))
+                      (progn (print (cat
+                          (cat "[PASS-WITH-SKIPS] speech: all executed differential, Whisper, VAD,"
+                               " AArch64 and Wasm checks passed (")
+                                  (cat (str (tc/skips-of tot)) " skipped check(s) above are NOT verified)"))) 0))))
+                 (t (let* ((b-cl (shost/build-speech-hosted cl "-O2" nil is-linux (input-of "harness") (input-of
+                     "interpose") rt-obj dir "clang"))
+                           (b-ub (shost/build-speech-hosted cl "-O2" (list "-fsanitize=undefined"
+                               "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined") nil (input-of "harness")
+                               (input-of "interpose") rt-obj dir "ubsan"))
+                           (b-gc (if (null gcc-opt) (cons nil "") (shost/build-speech-hosted gcc-opt "-O2" nil nil
+                               (input-of "harness") (input-of "interpose") rt-obj dir "gcc"))))
                       (if (or (not (car b-cl)) (not (car b-ub)) (and (not (null gcc-opt)) (not (car b-gc))))
                         1
                         (let* ((e-cl (cdr b-cl))
                                (e-ub (cdr b-ub))
                                (e-gc (cdr b-gc))
-                               (rc (shost/run-core-checks dir e-cl e-ub e-gc (car b-gc) is-linux cl (input-of "harness") rt-obj (input-of "whisper-c") (input-of "ops-speech-c")))
-                               (rw (shost/run-whisper-matrix dir e-cl e-ub e-gc (car b-gc) full cl (input-of "harness") rt-obj is-linux))
+                               (rc (shost/run-core-checks dir e-cl e-ub e-gc (car b-gc) is-linux cl (input-of "harness")
+                                   rt-obj (input-of "whisper-c") (input-of "ops-speech-c")))
+                               (rw (shost/run-whisper-matrix dir e-cl e-ub e-gc (car b-gc) full cl (input-of "harness")
+                                   rt-obj is-linux))
                                (ws (cdr rw))
                                (s-en (at ws 0)) (f-en (at ws 1)) (s-mu (at ws 2)) (f-mu (at ws 3))
                                (v100 (car (cdr rc))) (vfnv (cdr (cdr rc)))
                                (fa64 (run-a64-speech dir s-en s-mu v100))
-                               (fwasm (run-wasm-speech dir f-en (shost/sig-dec-part s-en) f-mu (shost/sig-dec-part s-mu) vfnv))
+                               (fwasm (run-wasm-speech dir f-en (shost/sig-dec-part s-en) f-mu (shost/sig-dec-part s-mu)
+                                   vfnv))
                                (fffi (run-ffi-speech dir s-en v100))
                                (tot (fx+ (fx+ f-ggml f-real) (fx+ (car rc) (fx+ (car rw) (fx+ fa64 (fx+ fwasm fffi))))))
                                (fails (tc/fails-of tot))
@@ -1921,6 +1706,10 @@
                           (cond
                             ((fx> fails 0) (print-err (cat "[FAIL] speech: " (cat (str fails) " check(s) failed"))) 1)
                             ((fx> skips 0)
-                             (print (cat "[PASS-WITH-SKIPS] speech: all executed differential, Whisper, VAD, AArch64 and Wasm checks passed ("
+                             (print (cat
+                                 (cat "[PASS-WITH-SKIPS] speech: all executed differential, Whisper, VAD,"
+                                      " AArch64 and Wasm checks passed (")
                                          (cat (str skips) " skipped check(s) above are NOT verified)"))) 0)
-                            (t (print "[PASS] speech: all differential, Whisper, VAD, AArch64 and Wasm checks passed, 0 skipped") 0))))))))))))))
+                            (t (print
+                                (cat "[PASS] speech: all differential, Whisper, VAD, AArch64 and Wasm checks"
+                                     " passed, 0 skipped")) 0))))))))))))))
