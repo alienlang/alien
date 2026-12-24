@@ -1,26 +1,266 @@
 {
   "c_sanitizers": "n/a (system bzip2/xz CLI)",
-  "cpu": 14,
+  "cpu": 132,
   "input_bytes": 2097152,
   "input_sha256": "df7c986c5f3a61e43ddc98ec7595ef12ba91fc3c93aee8580bf7500c3857c817",
   "results": [
-    {"format":"bzip2","implementation":"Alien","median_ms":97.616558,"median_ns":97616558,"median_us":97616,"mib_s":20,"operation":"enc","output_bytes":114493,"samples_ns":[96092170,96703856,97616558,99964032,96349219,98948435,97740345]},
-    {"format":"bzip2","implementation":"CLI","median_ms":205.931775,"median_ns":205931775,"median_us":205931,"mib_s":9,"operation":"enc","output_bytes":115219,"samples_ns":[200555854,202232514,206332682,204462280,205931775,211213191,206890677]},
-    {"format":"bzip2","implementation":"Alien","median_ms":25.695017,"median_ns":25695017,"median_us":25695,"mib_s":77,"operation":"dec","output_bytes":2097152,"samples_ns":[24207815,24539207,26643984,25631840,26035933,25695017,29255818]},
-    {"format":"bzip2","implementation":"CLI","median_ms":51.226325,"median_ns":51226325,"median_us":51226,"mib_s":39,"operation":"dec","output_bytes":2097152,"samples_ns":[51287857,47643360,49877163,51226325,53636815,49940057,54049721]},
-    {"format":"bzip2","implementation":"Python","median_ms":240.460438,"median_ns":240460438,"median_us":240460,"mib_s":8,"operation":"enc","output_bytes":115219,"samples_ns":[237698245,236588054,248345546,241624930,240460438,238746141,242973012]},
-    {"format":"bzip2","implementation":"Python","median_ms":73.307249,"median_ns":73307249,"median_us":73307,"mib_s":27,"operation":"dec","output_bytes":2097152,"samples_ns":[69810474,71009300,80748007,77173714,72670546,73307249,100171466]},
-    {"format":"bzip2","implementation":"Go stdlib","median_ms":58.769657,"median_ns":58769657,"median_us":58769,"mib_s":34,"operation":"dec","output_bytes":2097152,"samples_ns":[57108441,60811098,70360668,79863437,58769657,58627301,57917127]},
-    {"format":"xz","implementation":"Alien","median_ms":13.187418,"median_ns":13187418,"median_us":13187,"mib_s":151,"operation":"enc","output_bytes":29548,"samples_ns":[11973640,14815533,16617462,12776085,13187418,12202516,13934890]},
-    {"format":"xz","implementation":"CLI","median_ms":27.672912,"median_ns":27672912,"median_us":27672,"mib_s":72,"operation":"enc","output_bytes":29988,"samples_ns":[30202603,26375417,34514140,26725767,28234743,26627278,27672912]},
-    {"format":"xz","implementation":"Alien","median_ms":11.020127,"median_ns":11020127,"median_us":11020,"mib_s":181,"operation":"dec","output_bytes":2097152,"samples_ns":[9579345,11208361,11968943,10251283,10903910,11985398,11020127]},
-    {"format":"xz","implementation":"CLI","median_ms":12.994586,"median_ns":12994586,"median_us":12994,"mib_s":153,"operation":"dec","output_bytes":2097152,"samples_ns":[12929838,11898667,15013543,12800872,12994586,14478713,13055798]},
-    {"format":"xz","implementation":"Python","median_ms":47.419151,"median_ns":47419151,"median_us":47419,"mib_s":42,"operation":"enc","output_bytes":29988,"samples_ns":[46253846,47038053,61224634,47419151,48223650,50537112,47144054]},
-    {"format":"xz","implementation":"Python","median_ms":34.762045,"median_ns":34762045,"median_us":34762,"mib_s":57,"operation":"dec","output_bytes":2097152,"samples_ns":[34308458,34389001,35202013,35312579,34762045,34739821,35969534]}
+    {
+      "format": "bzip2",
+      "implementation": "Alien",
+      "median_ms": 87.850209,
+      "median_ns": 87850209,
+      "median_us": 87850,
+      "mib_s": 22,
+      "operation": "enc",
+      "output_bytes": 114493,
+      "samples_ns": [
+        89285005,
+        80991815,
+        87850209,
+        88134588,
+        91033777,
+        80031366,
+        85243261
+      ]
+    },
+    {
+      "format": "bzip2",
+      "implementation": "CLI",
+      "median_ms": 191.466662,
+      "median_ns": 191466662,
+      "median_us": 191466,
+      "mib_s": 10,
+      "operation": "enc",
+      "output_bytes": 115219,
+      "samples_ns": [
+        194429084,
+        191867097,
+        191301021,
+        191466662,
+        214602971,
+        183327465,
+        184479042
+      ]
+    },
+    {
+      "format": "bzip2",
+      "implementation": "Alien",
+      "median_ms": 21.432769,
+      "median_ns": 21432769,
+      "median_us": 21432,
+      "mib_s": 93,
+      "operation": "dec",
+      "output_bytes": 2097152,
+      "samples_ns": [
+        26903627,
+        20118793,
+        21061307,
+        22983068,
+        26029838,
+        21432769,
+        20210937
+      ]
+    },
+    {
+      "format": "bzip2",
+      "implementation": "CLI",
+      "median_ms": 47.229749,
+      "median_ns": 47229749,
+      "median_us": 47229,
+      "mib_s": 42,
+      "operation": "dec",
+      "output_bytes": 2097152,
+      "samples_ns": [
+        48643318,
+        44030354,
+        45212417,
+        52600974,
+        53889749,
+        47229749,
+        46918770
+      ]
+    },
+    {
+      "format": "bzip2",
+      "implementation": "Python",
+      "median_ms": 214.235235,
+      "median_ns": 214235235,
+      "median_us": 214235,
+      "mib_s": 9,
+      "operation": "enc",
+      "output_bytes": 115219,
+      "samples_ns": [
+        255738313,
+        210223660,
+        246365863,
+        214235235,
+        219071838,
+        207796825,
+        209005837
+      ]
+    },
+    {
+      "format": "bzip2",
+      "implementation": "Python",
+      "median_ms": 69.833069,
+      "median_ns": 69833069,
+      "median_us": 69833,
+      "mib_s": 28,
+      "operation": "dec",
+      "output_bytes": 2097152,
+      "samples_ns": [
+        74989183,
+        65671566,
+        71754790,
+        69833069,
+        64965351,
+        147639785,
+        68160853
+      ]
+    },
+    {
+      "format": "bzip2",
+      "implementation": "Go stdlib",
+      "median_ms": 54.502913,
+      "median_ns": 54502913,
+      "median_us": 54502,
+      "mib_s": 36,
+      "operation": "dec",
+      "output_bytes": 2097152,
+      "samples_ns": [
+        56973334,
+        51947717,
+        54424966,
+        54502913,
+        54175010,
+        95057411,
+        58707778
+      ]
+    },
+    {
+      "format": "xz",
+      "implementation": "Alien",
+      "median_ms": 10.504679,
+      "median_ns": 10504679,
+      "median_us": 10504,
+      "mib_s": 190,
+      "operation": "enc",
+      "output_bytes": 29548,
+      "samples_ns": [
+        11331948,
+        10504679,
+        10751582,
+        9536938,
+        10209904,
+        11566892,
+        10026860
+      ]
+    },
+    {
+      "format": "xz",
+      "implementation": "CLI",
+      "median_ms": 23.121467,
+      "median_ns": 23121467,
+      "median_us": 23121,
+      "mib_s": 86,
+      "operation": "enc",
+      "output_bytes": 29988,
+      "samples_ns": [
+        23953613,
+        22185995,
+        24108526,
+        22686389,
+        26157360,
+        23121467,
+        22153205
+      ]
+    },
+    {
+      "format": "xz",
+      "implementation": "Alien",
+      "median_ms": 8.321744,
+      "median_ns": 8321744,
+      "median_us": 8321,
+      "mib_s": 240,
+      "operation": "dec",
+      "output_bytes": 2097152,
+      "samples_ns": [
+        8321744,
+        9250506,
+        8754938,
+        8350547,
+        8237216,
+        7961950,
+        8312995
+      ]
+    },
+    {
+      "format": "xz",
+      "implementation": "CLI",
+      "median_ms": 11.378578,
+      "median_ns": 11378578,
+      "median_us": 11378,
+      "mib_s": 175,
+      "operation": "dec",
+      "output_bytes": 2097152,
+      "samples_ns": [
+        12186198,
+        11380042,
+        11343196,
+        11378578,
+        12326429,
+        11236203,
+        10514305
+      ]
+    },
+    {
+      "format": "xz",
+      "implementation": "Python",
+      "median_ms": 42.600024,
+      "median_ns": 42600024,
+      "median_us": 42600,
+      "mib_s": 46,
+      "operation": "enc",
+      "output_bytes": 29988,
+      "samples_ns": [
+        42600024,
+        43175474,
+        46855940,
+        41734897,
+        46187420,
+        39572253,
+        41855405
+      ]
+    },
+    {
+      "format": "xz",
+      "implementation": "Python",
+      "median_ms": 30.881533,
+      "median_ns": 30881533,
+      "median_us": 30881,
+      "mib_s": 64,
+      "operation": "dec",
+      "output_bytes": 2097152,
+      "samples_ns": [
+        32637763,
+        30881533,
+        36750334,
+        30731617,
+        35781700,
+        27196920,
+        30609397
+      ]
+    }
   ],
   "rounds": 7,
   "suite": "bzip2_xz",
-  "tool_versions": {"alien":"-O2 --strict-types","bzip2":"bzip2, a block-sorting file compressor.  Version 1.0.8, 13-Jul-2019.","go":"go version go1.27.4 (Red Hat 1.27.4-1.el9) linux/amd64","python":"Python 3.12.15","xz":"xz (XZ Utils) 5.2.5"},
-  "uptime_after": "22:47:22 up 19 days,  4:51,  6 users,  load average: 19.28, 35.15, 52.44",
-  "uptime_before": "22:47:15 up 19 days,  4:51,  6 users,  load average: 20.23, 35.87, 52.86"
+  "tool_versions": {
+    "alien": "-O2 --strict-types",
+    "bzip2": "bzip2, a block-sorting file compressor.  Version 1.0.8, 13-Jul-2019.",
+    "go": "go version go1.27.4 (Red Hat 1.27.4-1.el9) linux/amd64",
+    "python": "Python 3.12.15",
+    "xz": "xz (XZ Utils) 5.2.5"
+  },
+  "uptime_after": "03:14:25 up  5:26,  0 users,  load average: 61.29, 60.19, 58.91",
+  "uptime_before": "03:14:18 up  5:26,  0 users,  load average: 59.97, 59.91, 58.81"
 }

@@ -2009,12 +2009,12 @@ the 112 scientific and engineering suites live in
 </p>
 
 - **Language baselines (equal-suite geometric mean):**
-  - Fastest native rival per workload: **2.036x** suite geomean (**2.036x** workload geomean). Alien leads on `34/34` suite averages and `158/161` workloads. See [the three trailing workloads and the mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
-  - C `-O3`: **2.084x** (`34/34` suites, `146/149` workloads, `2.079x` workload geomean).
-  - Rust `-O`: **2.137x** (`20/20` suites, `87/87` workloads, `2.216x` workload geomean).
-  - Go: **3.846x** (`32/32` suites, `140/140` workloads, `3.964x` workload geomean).
-  - Node V8: **11.757x** (`30/30` suites, `126/126` workloads, `12.154x` workload geomean).
-  - Python and its libraries: **19.884x** (`34/35` suites, `153/159` workloads, `14.733x` workload geomean; [FFT and linear algebra](../bench/linalg_fft/README.md) remain Active WIP against NumPy).
+  - Fastest native rival per workload: **2.048x** suite geomean (**2.046x** workload geomean). Alien leads on `34/34` suite averages and `158/161` workloads. See [the three trailing workloads and the mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
+  - C `-O3`: **2.096x** (`34/34` suites, `146/149` workloads, `2.090x` workload geomean).
+  - Rust `-O`: **2.157x** (`20/20` suites, `87/87` workloads, `2.235x` workload geomean).
+  - Go: **3.884x** (`32/32` suites, `140/140` workloads, `3.991x` workload geomean).
+  - Node V8: **11.891x** (`30/30` suites, `126/126` workloads, `12.287x` workload geomean).
+  - Python and its libraries: **20.164x** (`34/35` suites, `153/159` workloads, `14.843x` workload geomean; [FFT and linear algebra](../bench/linalg_fft/README.md) remain Active WIP against NumPy).
 - **Production library baselines:**
   - OpenSSL `3.5.9`: **1.56x** across 27 workloads.
   - Image codecs: **1.43x** in the [stdlib summary](../bench/stdlib_summary.json) across 23 [exploratory rows](../bench/media/results.json). The [media guide](../bench/media/README.md) reports its matched-arm comparison separately.
