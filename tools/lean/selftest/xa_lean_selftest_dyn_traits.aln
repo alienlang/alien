@@ -1,4 +1,4 @@
-;;; xa_lean_selftest_t21.aln -- Wave-T21 Pillar D self-test suite for alien-lean (docs/WAVE-T21-DESIGN.md Sections
+;;; xa_lean_selftest_dyn_traits.aln -- Wave-T21 Pillar D self-test suite for alien-lean (docs/WAVE-T21-DESIGN.md Sections
 ;;; 5.1 to 5.5 and 10.2) over the shared corpus of `tools/verify/xa_verify_t21.aln`: every positive is extracted and
 ;;; checked live by Lean 4 (0 sorry, 0 sorryAx, standard axioms only); every kernel negative is generated live and must
 ;;; fail exactly at its named contract theorem, next to a companion file (the same extraction with that theorem

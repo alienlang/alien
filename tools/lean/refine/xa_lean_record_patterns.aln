@@ -1,4 +1,4 @@
-;;; xa_lean_t18a.aln -- alien-lean Wave-T18 Pillar A: record patterns, type patterns, typed `match` and the optional
+;;; xa_lean_record_patterns.aln -- alien-lean Wave-T18 Pillar A: record patterns, type patterns, typed `match` and the optional
 ;;; binding forms (`if-some`, `when-some`, `if-match`, `when-match`).
 ;;;
 ;;; The same source pre-pass as alien-verify (run first by xal-translate-program-roots) repeats the expander's
@@ -8,7 +8,7 @@
 ;;; the untyped `Option Bool` pattern conditions (`aMapHasB` / `aMapGet` for records, `aIsFix61` for i64, the class
 ;;; predicates for the rest), evaluates each arm's defaults after its structural tests in written order (a trapping
 ;;; default yields its `AVal.err`), and turns a typed match's fallthrough into `AVal.err "Match failure"`.
-;;; Concatenated after xa_lean_t15.aln into build/xa_lean_all.aln (Makefile LEAN_MODULES).
+;;; Concatenated after xa_lean_record_traits.aln into build/xa_lean_all.aln (Makefile LEAN_MODULES).
 
 ;; A bindable name: a symbol other than nil and t.
 (def- xal-t18a-name-sym-p (x) -> bool

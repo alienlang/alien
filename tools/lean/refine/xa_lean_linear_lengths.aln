@@ -1,4 +1,4 @@
-;;; xa_lean_t21c.aln -- Wave-T21 Pillar C linear length arithmetic and vector builtins for alien-lean.
+;;; xa_lean_linear_lengths.aln -- Wave-T21 Pillar C linear length arithmetic and vector builtins for alien-lean.
 ;;; Parses and normalizes linear length expressions in vector signatures, emits anchored linear
 ;;; requires/ensures facts (failing closed with C10 on unmodelled float-lane anchors or self-anchor
 ;;; divisibility), supplies the Lean 4 prelude definitions and 0-sorry length lemmas for aVecAppend,

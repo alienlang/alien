@@ -1,7 +1,7 @@
-;;; xa_lean_t18b.aln -- Wave-T18 Pillar B proof-tool parity for alien-lean: effect-polymorphic traits,
+;;; xa_lean_effect_traits.aln -- Wave-T18 Pillar B proof-tool parity for alien-lean: effect-polymorphic traits,
 ;;; concrete and parameterized impl effect bindings, variance-directed :where constraints, reachability-based
 ;;; (--roots aware) fail-closed checks on impure trait instances and dyn/pack-dyn types, and pure monomorphization.
-;;; Loaded after tools/lean/xa_lean_t15.aln in LEAN_MODULES.
+;;; Loaded after tools/lean/traits/xa_lean_record_traits.aln in LEAN_MODULES.
 
 ;;; ============================================================================
 ;;; Section 1: Effect tokens, normalization, subset/variance, and formatting

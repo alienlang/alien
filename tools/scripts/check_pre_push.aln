@@ -2155,7 +2155,7 @@
                  (any-pure-gpu-trigger-p (list "tools/scripts/check-pure-aln-gpu.aln")) (any-pure-gpu-trigger-p (list "Makefile"))
                  (not (any-pure-gpu-trigger-p (list "lib/str.aln" "docs/README.md")))
                  (any-lean-extract-trigger-p (list "lib/wasm_checked.aln")) (any-lean-extract-trigger-p (list "lib/result.aln"))
-                 (any-lean-extract-trigger-p (list "tools/scripts/gen-w7-vectors.aln")) (any-lean-extract-trigger-p (list "tools/lean/xa_lean_prelude.aln"))
+                 (any-lean-extract-trigger-p (list "tools/scripts/gen-w7-vectors.aln")) (any-lean-extract-trigger-p (list "tools/lean/prelude/xa_lean_prelude.aln"))
                  (any-lean-extract-trigger-p (list "tools/scripts/os_lean_extract_core.aln"))
                  (any-lean-extract-trigger-p (list "bench/verify/db/AlienDbExtracted.lean"))
                  (not (any-lean-extract-trigger-p (list "docs/cli-and-tooling.md" "tests/regress/x.aln")))

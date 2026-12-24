@@ -1,4 +1,4 @@
-;;; xa_lean_mv.aln -- alien-lean multiple-value boxing pre-pass.
+;;; xa_lean_multi_value.aln -- alien-lean multiple-value boxing pre-pass.
 ;;;
 ;;; In already macro-expanded top-level code, a `(def f params -> (values i64 .. i64) body)` (n >= 2, one body
 ;;; form, no effects) whose tails are `values` or same-arity calls to boxed definitions is

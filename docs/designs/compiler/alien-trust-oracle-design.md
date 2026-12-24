@@ -112,7 +112,7 @@ Implemented in `tools/scripts/alien_cache_oracle.aln` (`--seed`, `--cases`, `--c
 - **Hardened Lean execution & scanner:** Copy raw `alien_opt_rules.lean` once into private `0700` `<opt_dir>` (compiling unmodified `.olean` while auditing a separate normalized `opt_rules_audit.lean` ). Invoke vetted `realpath(<prefix>)/bin/lean` under `ulimit -f 32768` (`16 MiB` hard cap), `env -i ... LC_ALL=C`, `-j1`, and `-DwarningAsError=true`. Add `ofReduceBool`, `ofReduceNat`, `reduceBool`, `reduceNat`, and `trustCompiler`
   to `xac-lean-forbidden-tok-p`.
 - **Inherited T15 soundness fix & exact obligation inventory:**
-  - Fix `xal-t15-emit-methods` (`tools/lean/xa_lean_t15.aln`, `+25 LOC`) so contracted trait `impl` methods inherit parent trait `requires`/`ensures`.
+  - Fix `xal-t15-emit-methods` (`tools/lean/traits/xa_lean_record_traits.aln`, `+25 LOC`) so contracted trait `impl` methods inherit parent trait `requires`/`ensures`.
   - `xac-verify-prune-check` verifies `unpruned_obligation_ids == pruned_obligation_ids` across all four definition heads (`def`/`def-`/`defun`/`defun-local`), trait/impl methods, `law`/`bidi-law`, and `verify-theorem`.
   - `build/alien-lean --obligations-out <path>` emits structured rows `(kind, lean-thm-name, sorted-source-qual-ids, family, type-bindings)`. `lib/trust_verdict.aln` ports exact naming closures (`tv-lean-ident`, `tv-zenc`, `tv-t9c-ty-key`, `tv-t15-tkey`, `tv-t15-cs-vars`, `tv-air-ty-comp` ) to verify full rows by canonical structured identity (no `_` -splitting of mangled AIR names), cross-checking emitted AIR symbols for
     trait/impl and constrained generics and asserting exact 1-to-1 equality with Lean `#print axioms` reports.
@@ -157,7 +157,7 @@ Every mutation gate in Layers A, B, and C enforces `planned > 0 && executed == p
 - **Existing files (strictly within `tools/size_ratchet.sexp` `3,000 LOC` / `150 LOC/fn` / `0` waivers):**
   - `tools/alien_cli/xa_cli_core.aln` (`+8 LOC` -> `2,963`), `xa_cli_verify.aln` (`+185 LOC`), `xa_cli_compile_b.aln` (`+15 LOC`), `xa_cli_bundle.aln` (`+35 LOC`), `tools/xa_cli.aln` (`+10 LOC`).
   - `tools/xao_linker/xa_xao_build*.aln` & `xa_xao_interfaces.aln` (`+24 LOC` total for `ALIEN_CACHE_TRACE`).
-  - `tools/lean/{xa_lean_contracts,xa_lean_pipeline,xa_lean_t15}.aln` & `tools/xa_lean.aln` (`+73 LOC` for `--obligations-out` and `xal-t15-emit-methods`).
+  - `tools/lean/{typed/xa_lean_contracts,boxed/xa_lean_pipeline,traits/xa_lean_record_traits}.aln` & `tools/xa_lean.aln` (`+73 LOC` for `--obligations-out` and `xal-t15-emit-methods`).
   - `tools/opt/xa_opt_lean.aln` (`+15 LOC` for `O(1)` suffix map); `bench/verify/run_verify.aln` (`+20 LOC` for `rv-lean-argv`).
 - **New modules:** `bench/verify/tcb_profiles_v1.json`, `lib/trust_verdict.aln` (`<= 1,760 LOC`, zero imports), `tools/alien_cli/xa_cli_verdict.aln` (`<= 920 LOC`), `tools/scripts/verify_verdict_sidecars.aln` (`<= 580 LOC`), `tools/scripts/alien_cache_oracle.aln` (`<= 1,800 LOC`), and `tests/trust/{run_trust_gates,cache_oracle_test,verdict_sidecar_test,mutate_verify_gate,mutate_lean_gate,mutate_ir_verify_gate}.aln`.
 - **Sync lists:** Update `Makefile` `CLI_MODULES`, `tests/alien_s/run_alien_s_num_selftest.aln`, `tests/multi_target/elf_stream_and_acr_android_r16_test.aln`, `tools/scripts/check-test-hygiene.aln`, `tools/xa_run_tests.aln`, `tools/xa_run_tests_lib.aln`, and CI workflow files.
