@@ -517,22 +517,27 @@
       dst
       (emit-inv-word! (i32-vec-set dst k (fx+ base (i64-ctz inv))) base (fxand inv (fx- inv 1)) (fx+ k 1))))
 
-  ;; Extract <= 32 complement docs directly from PsDense words[0..nw) without allocating any dense bitmap (dst at param 0).
+  ;; Extract <= 32 complement docs directly from PsDense words[0..nws) over [0..nw) without allocating any dense bitmap.
   (def- comp-dense-tiny! ((dst !i32-vec) (ws i64-vec) (w i64) (nws i64) (last-w i64) (tmask i64) (k i64)) -> i32-vec
+    (comp-dense-tiny-tail! dst ws w (imin last-w nws) nws last-w tmask k))
+
+  ;; Tail handler for comp-dense-tiny! finishing interior [w..lim0) and remaining words [lim0..last-w].
+  (def- comp-dense-tiny-tail! ((dst !i32-vec) (ws i64-vec) (w i64) (lim0 i64) (nws i64) (last-w i64)
+                               (tmask i64) (k i64)) -> i32-vec
     (cond
-      ((fx> w last-w) dst)
-      ((and (fx< w last-w) (fx< w nws))
+      ((fx< w lim0)
        (let ((inv (fxand (fxxor (ps/WP60-MASK60) (i64-vec-ref ws w)) (ps/WP60-MASK60))))
          (if (fx= inv 0)
-           (comp-dense-tiny! dst ws (fx+ w 1) nws last-w tmask k)
-           (comp-dense-tiny! (emit-inv-word! dst (fx* w 60) inv k) ws (fx+ w 1) nws last-w tmask (fx+ k (i64-popcnt inv))))))
+           (comp-dense-tiny-tail! dst ws (fx+ w 1) lim0 nws last-w tmask k)
+           (comp-dense-tiny-tail! (emit-inv-word! dst (fx* w 60) inv k) ws (fx+ w 1) lim0 nws last-w tmask (fx+ k (i64-popcnt inv))))))
+      ((fx> w last-w) dst)
       (t
        (let* ((lim (if (fx= w last-w) tmask (ps/WP60-MASK60)))
               (src (if (fx< w nws) (i64-vec-ref ws w) 0))
               (inv (fxand (fxxor lim src) lim)))
          (if (fx= inv 0)
-           (comp-dense-tiny! dst ws (fx+ w 1) nws last-w tmask k)
-           (comp-dense-tiny! (emit-inv-word! dst (fx* w 60) inv k) ws (fx+ w 1) nws last-w tmask (fx+ k (i64-popcnt inv))))))))
+           (comp-dense-tiny-tail! dst ws (fx+ w 1) lim0 nws last-w tmask k)
+           (comp-dense-tiny-tail! (emit-inv-word! dst (fx* w 60) inv k) ws (fx+ w 1) lim0 nws last-w tmask (fx+ k (i64-popcnt inv))))))))
 
   ;; Extract <= 32 complement docs directly from PsWp60 (cs, ws) over [0..nw) without any dense allocation (dst at param 0).
   (def- comp-wp60-tiny! ((dst !i32-vec) (cs i32-vec) (ws i64-vec) (ci i64) (nc i64) (w i64) (last-w i64) (tmask i64) (k i64)) -> i32-vec
@@ -563,23 +568,25 @@
       ((and (fx< i n) (fx= (i32-vec-ref docs i) d)) (comp-tiny-tiny! dst docs (fx+ i 1) n (fx+ d 1) u))
       (t (comp-tiny-tiny! (i32-vec-set dst (fx- d i) d) docs i n (fx+ d 1) u))))
 
+  ;; 6-GP-param zero-TLS interior scan of PsWp60 counting (cnt, full, stop-i) while cs[i] < last-w (full Loop BCE!).
+  (def- comp-wp60-stats-in ((cs i32-vec) (ws i64-vec) (i i64) (last-w i64) (cnt i64) (full i64)) -> (values i64 i64 i64)
+    (cond
+      ((fx>= i (i32-vec-len cs)) (values cnt full i))
+      ((fx< (i32-vec-ref cs i) last-w)
+       (let* ((w (fxand (i64-vec-ref ws i) (ps/WP60-MASK60)))
+              (nf (if (fx= w (ps/WP60-MASK60)) (fx+ full 1) full)))
+         (comp-wp60-stats-in cs ws (fx+ i 1) last-w (fx+ cnt (i64-popcnt w)) nf)))
+      (t (values cnt full i))))
+
   ;; Read-only scan of PsWp60 over [0..last-w] counting (cnt, full-in-u, last-ci <= last-w) in O(nc) with 0 alloc.
-  ;; Exits immediately once cs[i] == last-w (strictly increasing cs), eliminating per-iter last-w branch in the hot loop.
   (def- comp-wp60-stats ((cs i32-vec) (ws i64-vec) (i i64) (nc i64) (last-w i64) (tmask i64)
                          (cnt i64) (full i64) (last-ci i64)) -> (values i64 i64 i64)
-    (if (fx>= i nc)
-      (values cnt full last-ci)
-      (let ((c (i32-vec-ref cs i)))
-        (cond
-          ((fx< c last-w)
-           (let* ((w (fxand (i64-vec-ref ws i) (ps/WP60-MASK60)))
-                  (nf (if (fx= w (ps/WP60-MASK60)) (fx+ full 1) full)))
-             (comp-wp60-stats cs ws (fx+ i 1) nc last-w tmask (fx+ cnt (i64-popcnt w)) nf i)))
-          ((fx= c last-w)
-           (let* ((w (fxand (i64-vec-ref ws i) tmask))
-                  (nf (if (fx= w tmask) (fx+ full 1) full)))
-             (values (fx+ cnt (i64-popcnt w)) nf i)))
-          (t (values cnt full last-ci))))))
+    (bind ((c0 i64) (f0 i64) (si i64)) (comp-wp60-stats-in cs ws i last-w cnt full)
+      (if (and (fx< si nc) (fx= (i32-vec-ref cs si) last-w))
+        (let* ((w (fxand (i64-vec-ref ws si) tmask))
+               (nf (if (fx= w tmask) (fx+ f0 1) f0)))
+          (values (fx+ c0 (i64-popcnt w)) nf si))
+        (values c0 f0 (if (fx> si i) (fx- si 1) last-ci)))))
 
   ;; Find last non-zero inverted chunk <= w of PsWp60 scanning backwards from (w, ci) (stops on first gap/partial).
   (def- comp-wp60-last-nz ((cs i32-vec) (ws i64-vec) (ci i64) (w i64) (last-w i64) (tmask i64)) -> i64
@@ -592,20 +599,52 @@
            (comp-wp60-last-nz cs ws (fx- ci 1) (fx- w 1) last-w tmask)
            w)))))
 
+  ;; 5-GP-param zero-TLS gap emitter filling ocs/ows[k..] with full WP60-MASK60 chunks for w in [w..wend).
+  (def- comp-fill-gap-k! ((ocs !i32-vec) (ows !i64-vec) (w i64) (wend i64) (k i64)) -> (values i32-vec i64-vec)
+    (if (fx>= w wend)
+      (values ocs ows)
+      (comp-fill-gap-k! (i32-vec-set ocs k w) (i64-vec-set ows k (ps/WP60-MASK60)) (fx+ w 1) wend (fx+ k 1))))
+
+  ;; Tight interior loop for comp-wp60-to-wp60! over [w..last-w) where lim == WP60-MASK60 (peels gaps & last-w!).
+  (def- comp-wp60-in! ((ocs !i32-vec) (ows !i64-vec) (cs i32-vec) (ws i64-vec) (ci i64) (nc i64)
+                       (w i64) (last-w i64) (tmask i64) (k i64)) -> (values i32-vec i64-vec)
+    (cond
+      ((fx>= w last-w)
+       (if (fx> w last-w)
+         (values ocs ows)
+         (let* ((hit (and (fx< ci nc) (fx= (i32-vec-ref cs ci) last-w)))
+                (src (if hit (i64-vec-ref ws ci) 0))
+                (inv (fxand (fxxor tmask src) tmask)))
+           (if (fx= inv 0)
+             (values ocs ows)
+             (values (i32-vec-set ocs k last-w) (i64-vec-set ows k inv))))))
+      ((fx>= ci nc)
+       (if (fx= tmask 0)
+         (comp-fill-gap-k! ocs ows w last-w k)
+         (let ((ke (fx+ k (fx- last-w w))))
+           (comp-fill-gap-k! (i32-vec-set ocs ke last-w) (i64-vec-set ows ke tmask) w last-w k))))
+      (t
+       (let ((c (i32-vec-ref cs ci)))
+         (cond
+           ((fx< c w) (comp-wp60-in! ocs ows cs ws (fx+ ci 1) nc w last-w tmask k))
+           ((fx> c w)
+            (let ((wend (imin c last-w)))
+              (if (fx< (fx- wend w) 4)
+                (comp-wp60-in! (i32-vec-set ocs k w) (i64-vec-set ows k (ps/WP60-MASK60)) cs ws ci nc (fx+ w 1) last-w tmask (fx+ k 1))
+                (comp-wp60-in! (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set ocs k w) (fx+ k 1) (fx+ w 1)) (fx+ k 2) (fx+ w 2)) (fx+ k 3) (fx+ w 3))
+                               (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set ows k (ps/WP60-MASK60)) (fx+ k 1) (ps/WP60-MASK60)) (fx+ k 2) (ps/WP60-MASK60)) (fx+ k 3) (ps/WP60-MASK60))
+                               cs ws ci nc (fx+ w 4) last-w tmask (fx+ k 4)))))
+           (t
+            (let ((inv (fxand (fxxor (ps/WP60-MASK60) (i64-vec-ref ws ci)) (ps/WP60-MASK60))))
+              (if (fx= inv 0)
+                (comp-wp60-in! ocs ows cs ws (fx+ ci 1) nc (fx+ w 1) last-w tmask k)
+                (comp-wp60-in! (i32-vec-set ocs k w) (i64-vec-set ows k inv)
+                               cs ws (fx+ ci 1) nc (fx+ w 1) last-w tmask (fx+ k 1))))))))))
+
   ;; Fill sparse PsWp60 (ocs, ows) directly from inverted chunks of PsWp60 over [0..last-w] (ocs at param 0 -> __pwf).
   (def- comp-wp60-to-wp60! ((ocs !i32-vec) (ows !i64-vec) (cs i32-vec) (ws i64-vec) (ci i64) (nc i64)
                             (w i64) (last-w i64) (tmask i64) (k i64)) -> (values i32-vec i64-vec)
-    (if (fx> w last-w)
-      (values ocs ows)
-      (let* ((lim (if (fx= w last-w) tmask (ps/WP60-MASK60)))
-             (hit (and (fx< ci nc) (fx= (i32-vec-ref cs ci) w)))
-             (src (if hit (i64-vec-ref ws ci) 0))
-             (inv (fxand (fxxor lim src) lim))
-             (ci1 (if hit (fx+ ci 1) ci)))
-        (if (fx= inv 0)
-          (comp-wp60-to-wp60! ocs ows cs ws ci1 nc (fx+ w 1) last-w tmask k)
-          (comp-wp60-to-wp60! (i32-vec-set ocs k w) (i64-vec-set ows k inv)
-                              cs ws ci1 nc (fx+ w 1) last-w tmask (fx+ k 1))))))
+    (comp-wp60-in! ocs ows cs ws ci nc w last-w tmask k))
 
   ;; Hot branch-free interior scan of PsDense[0..lim0) where every word uses WP60-MASK60 and is in bounds (full Loop BCE!).
   (def- comp-dense-stats-in ((ws i64-vec) (w i64) (lim0 i64) (cc i64) (nzc i64) (last-c i64)) -> (values i64 i64 i64)
@@ -1270,8 +1309,9 @@
   ;; Narrow an already-bounded unsigned 32-bit u64 result (< 2^32) to i64 without BigInt boxing.
   (defmacro u64-fix (x) `(let ((u# ,x)) (if (fixnump u#) (fx+ u# 0) 0)))
 
-  ;; Pack unsigned 32-bit integer in [0, 2^32 - 1] into signed i32 range [-2^31, 2^31 - 1].
-  (defmacro u32->s32 (u) `(let ((v# ,u)) (if (fx>= v# 2147483648) (fx- v# 4294967296) v#)))
+  ;; Branchless 2-op sign extension of unsigned 32-bit integer in [0, 2^32 - 1] into signed i32 [-2^31, 2^31 - 1].
+  ;; Eliminates 50/50 branch mispredicts on random IEEE-754 mantissa bit 31 in sa-write-f64! and sa-write-u32!.
+  (defmacro u32->s32 (u) `(fx- (fxxor ,u 2147483648) 2147483648))
 
   ;; Read unsigned 32-bit word from i32-vec lane idx.
   (defmacro sa-read-u32 (v idx) `(fxand (i32-vec-ref ,v ,idx) 4294967295))
@@ -1279,12 +1319,12 @@
   ;; Write unsigned 32-bit word into affine !i32-vec lane idx.
   (defmacro sa-write-u32! (v idx u) `(i32-vec-set ,v ,idx (u32->s32 ,u)))
 
-  ;; Unboxed IEEE-754 f64 read from 2 consecutive i32-vec lanes [idx, idx+1].
+  ;; Unboxed IEEE-754 f64 read from 2 consecutive i32-vec lanes [idx, idx+1] (zero bare 1-arg u64 calls!).
   (defmacro sa-read-f64 (v idx)
     `(let* ((o# ,idx)
             (lo# (fxand (i32-vec-ref ,v o#) 4294967295))
             (hi# (fxand (i32-vec-ref ,v (fx+ o# 1)) 4294967295)))
-       (bits->f64 (u64-or (u64 lo#) (u64-shl (u64 hi#) 32)))))
+       (bits->f64 (u64-or (u64-and lo# 4294967295) (u64-shl hi# 32)))))
 
   ;; Unboxed IEEE-754 f64 in-place store into 2 consecutive affine !i32-vec lanes [idx, idx+1].
   (defmacro sa-write-f64! (v idx x)
@@ -1360,14 +1400,21 @@
         (i32-vec-set (i32-vec-set dst doff cid1) (fx+ doff 1) slot)
         (sa-dir-ins! dst cid1 slot (fxand (fx+ b 1) dmask) dmask))))
 
-  ;; Re-index all n-chunks densely stored slots [s..n-chunks) into grown directory of dst.
+  ;; Re-index all n-chunks densely stored slots [s..nc) into grown directory of dst, stepping cbase by +196 (0 imul)
+  ;; and inlining the dominant empty first-probe write (skips sa-dir-ins! call on >75% of chunks).
   ;; @opt-hot
-  (def- sa-rehash-dense! ((dst !i32-vec) (pbase i64) (s i64) (nc i64) (dmask i64)) -> !i32-vec
+  (def- sa-rehash-dense! ((dst !i32-vec) (cbase i64) (s i64) (nc i64) (dmask i64)) -> !i32-vec
     (if (fx>= s nc)
       dst
-      (let* ((cid (i32-vec-ref dst (fx+ pbase (fx* s (sa-chunk-lanes)))))
-             (b0 (sa-hash-cid cid dmask)))
-        (sa-rehash-dense! (sa-dir-ins! dst (fx+ cid 1) s b0 dmask) pbase (fx+ s 1) nc dmask))))
+      (let* ((cid (i32-vec-ref dst cbase))
+             (cid1 (fx+ cid 1))
+             (b0 (sa-hash-cid cid dmask))
+             (doff (fx+ 8 (fxshl b0 1))))
+        (if (fx= (i32-vec-ref dst doff) 0)
+          (sa-rehash-dense! (i32-vec-set (i32-vec-set dst doff cid1) (fx+ doff 1) s)
+            (fx+ cbase (sa-chunk-lanes)) (fx+ s 1) nc dmask)
+          (sa-rehash-dense! (sa-dir-ins! dst cid1 s (fxand (fx+ b0 1) dmask) dmask)
+            (fx+ cbase (sa-chunk-lanes)) (fx+ s 1) nc dmask)))))
 
   ;; Shared ScoreAccum arena reallocator: grows directory to ndcap and/or chunk pool to nccap in one copy.
   (def- sa-grow-to! ((v !i32-vec) (nc i64) (pbase i64) (ndcap i64) (nccap i64) (grow-d bool)) -> !i32-vec
