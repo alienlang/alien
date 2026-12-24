@@ -8,6 +8,10 @@
 ;;; truncated (and sign-extended for signed int) before it is tested. HANDLE and SOCKET values never
 ;;; reach the portable runtime: they live in a 4096-entry PAL fd table and the runtime sees small fds.
 ;;;
+;;; Runtime strings are UTF-8. Paths, the working directory, the executable name, and the
+;;; command line cross the Win32 boundary as UTF-16 through the `W` entry points, so they never
+;;; depend on the process ANSI code page.
+;;;
 ;;; rt_pal_futex_table layout (8192 zero-initialized bytes): [0,512) SRWLOCK[64], [512,1024)
 ;;; CONDITION_VARIABLE[64] (SRWLOCK_INIT / CONDITION_VARIABLE_INIT are all zero, so no runtime init),
 ;;; 1032 QPC frequency, 1040 WSAStartup state, [1048,1456) WSADATA, 1568 fd table pointer,
@@ -54,9 +58,10 @@
     (parse-s "rt_pal_map_os_errno" ((e i64)) (i64) (attrs noguard no-tc)
       "(routine \"rt_pal_map_os_errno\" ((e i64)) -> (i64) (attrs noguard no-tc) (if (== e 0) (ret 0))
       (if (or (== e 2) (== e 3)) (ret 2)) (if (== e 4) (ret 24)) (if (or (== e 5) (== e 32)) (ret 13))
-      (if (== e 6) (ret 9)) (if (or (== e 8) (== e 14)) (ret 12)) (if (== e 87) (ret 22))
+      (if (== e 6) (ret 9)) (if (or (== e 8) (== e 14)) (ret 12))
+      (if (or (== e 87) (== e 1113)) (ret 22)) (if (== e 123) (ret 2)) (if (== e 206) (ret 36))
       (if (or (== e 80) (== e 183)) (ret 17)) (if (or (== e 109) (== e 232)) (ret 32)) ($x14 (== e 112) 28)
-      ($x14 (or (== e 122) (== e 206)) 34) (if (== e 145) (ret 39)) (if (== e 267) (ret 20))
+      ($x14 (== e 122) 34) (if (== e 145) (ret 39)) (if (== e 267) (ret 20))
       (if (or (== e 258) (== e 1460) (== e 10060)) (ret 110)) (if (== e 10004) (ret 4)) (if (== e 10009) (ret 9))
       (if (== e 10013) (ret 13)) (if (== e 10014) (ret 14)) (if (== e 10022) (ret 22)) (if (== e 10024) (ret 24))
       (if (== e 10035) (ret 11)) (if (== e 10036) (ret 115)) (if (== e 10037) (ret 114)) (if (== e 10038) (ret 88))
@@ -154,8 +159,8 @@
             ($x13 trunc_f (set! access (or (if (== amode 2) 2147483648 0) 1048580)) (set! kind 3)))
           (if (and (!= creat 0) (!= trunc_f 0)) (set! disp 2) ($x12 creat (set! disp 4) ($x12 trunc_f (set! disp 5)))))
         ($x9
-          (h (call-ext-raw "CreateFileA" 0 path access 7 0 disp 128 0))
-          ($x14 (== h -1) (call "rt_pal_neg_errno"))
+          (h (call "rt_win_create_file" path access disp 128))
+          ($x14 (and (< h 0) (> h -4096)) h)
           ($x9 (fd (call "rt_win_fd_alloc" h kind)) (if (< fd 0) (call-ext-raw-void "CloseHandle" 0 h)) (ret fd)))))
     (parse-s "rt_pal_close" ((fd i64)) (i64) (attrs noguard)
       "(routine \"rt_pal_close\" ((fd i64)) i64 (if (and (>= fd 0) (< fd 3)) ($x9 (h (call \"rt_win_fd_to_handle\" fd))
@@ -204,46 +209,277 @@
           ($x9
             (ok (zext i64 (trunc i32 (call-ext-raw "WriteFile" 0 h buf cnt (ptr->i64 nw) 0))))
             ($x14 (== ok 0) (call "rt_pal_neg_errno"))
-            (ret ($x29 nw 0))))))
+            (ret ($x29 nw 0))))))))
+
+;; Convert paths between runtime UTF-8 and Win32 UTF-16; open and query files via `W` entry
+;; points.
+(def- xa-air-rt-pal-win-wide-paths ()
+  '(
+    ;; Decode UTF-8 C string `src` into `n` WCHARs at `w`; returns the WCHAR count including
+    ;; the NUL, or 0 on malformed input or a short buffer (n = 0 only measures).
+    (parse-s "rt_win_decode" (($x7 src w n)) (i64) (attrs noguard no-tc)
+      "(routine \"rt_win_decode\" (($x7 src w n)) -> (i64) (attrs noguard no-tc)
+        (ret (sext i64 (trunc i32
+          (call-ext-raw \"MultiByteToWideChar\" 0 65001 8 src -1 w n)))))")
+    ;; Decode path `src` into the 520-WCHAR scratch `sb`, or a VirtualAlloc block when it is
+    ;; longer. Returns the WCHAR pointer (release with rt_win_wfree) or -errno: -22 for
+    ;; malformed UTF-8, -36 past the 32767-WCHAR Win32 path limit.
+    (parse-s "rt_win_wpath" (($x7 src sb)) (i64) (attrs noguard no-tc)
+      "(routine \"rt_win_wpath\" (($x7 src sb)) -> (i64) (attrs noguard no-tc)
+        (if (> (call \"rt_win_decode\" src sb 520) 0) (ret sb))
+        (if (!= (trunc i32 (call-ext-raw \"GetLastError\" 0)) 122) (ret -22))
+        (let ((n i64 (call \"rt_win_decode\" src 0 0)))
+          (if (<= n 0) (ret -22))
+          (if (> n 32768) (ret -36))
+          (let ((w i64 (call \"rt_pal_mmap_anon_raw\" (shl n 1))))
+            (if (< w 0) (ret w))
+            (if (> (call \"rt_win_decode\" src w n) 0) (ret w))
+            (call-ext-raw-void \"VirtualFree\" 0 w 0 32768)
+            (ret -22))))")
+    ;; Release a rt_win_wpath result unless it is the caller's stack scratch `sb`.
+    (routine "rt_win_wfree" (($x7 w sb)) -> () (attrs noguard no-tc)
+      (if (!= w sb) (call-ext-raw-void "VirtualFree" 0 w 0 32768))
+      (ret))
+    ;; CreateFileW on a UTF-8 path with full sharing; returns the HANDLE or -errno (a HANDLE is
+    ;; never in [-4095, -1]).
+    (parse-s "rt_win_create_file" (($x7 path access disp flags)) (i64) (attrs noguard)
+      "(routine \"rt_win_create_file\" (($x7 path access disp flags)) i64
+        (let* ((sb i64 (ptr->i64 (alloca 1040))) (w i64 (call \"rt_win_wpath\" path sb)))
+          (if (< w 0) (ret w))
+          (let ((h i64 (call-ext-raw \"CreateFileW\" 0 w access 7 0 disp flags 0)))
+            (if (== h -1) (set! h (call \"rt_pal_neg_errno\")))
+            (call-void \"rt_win_wfree\" w sb)
+            (ret h))))")
+    ;; Encode NUL-terminated UTF-16 `w` as UTF-8 into buf[0..buflen), buflen > 0; returns the
+    ;; byte count including the NUL, or -errno (-34 when buf is too small).
+    (parse-s "rt_win_put_utf8" (($x7 w buf buflen)) (i64) (attrs noguard)
+      "(routine \"rt_win_put_utf8\" (($x7 w buf buflen)) i64
+        (let* ((cap i64 (if (> buflen 2147483647) 2147483647 buflen))
+            (r i64 (sext i64 (trunc i32
+              (call-ext-raw \"WideCharToMultiByte\" 0 65001 128 w -1 buf cap 0 0)))))
+          (if (> r 0) (ret r))
+          (ret (call \"rt_pal_neg_errno\"))))")
+    ;; Write the working directory (kind 0) or the executable path (kind 1) as UTF-8 into
+    ;; buf[0..buflen), growing the UTF-16 buffer from stack scratch until Win32 stops
+    ;; truncating. Returns the byte count including the NUL, or -errno.
+    (parse-s "rt_win_query_path" (($x7 kind buf buflen)) (i64) (attrs noguard)
+      "(routine \"rt_win_query_path\" (($x7 kind buf buflen)) i64
+        (if (<= buflen 0) (ret -34))
+        (let* ((sb i64 (ptr->i64 (alloca 1040))) (w i64 sb) (cap i64 520) (res i64 -36))
+          (while (<= cap 66560)
+            (let ((n i64 (if (== kind 0)
+                    (zext i64 (trunc i32 (call-ext-raw \"GetCurrentDirectoryW\" 0 cap w)))
+                    (zext i64 (trunc i32 (call-ext-raw \"GetModuleFileNameW\" 0 0 w cap))))))
+              (if (== n 0) (progn (set! res (call \"rt_pal_neg_errno\")) (break)))
+              (if (< n cap)
+                (progn (set! res (call \"rt_win_put_utf8\" w buf buflen)) (break))))
+            (call-void \"rt_win_wfree\" w sb)
+            (set! cap (shl cap 1))
+            (set! w (call \"rt_pal_mmap_anon_raw\" (shl cap 1)))
+            (if (< w 0) (ret w)))
+          (call-void \"rt_win_wfree\" w sb)
+          (ret res)))")))
+
+;; Fill the canonical 48-byte PAL stat struct: i32 mode, i32 0, then i64 size, mtime_sec,
+;; mtime_nsec, ino, and dev.
+(def- xa-air-rt-pal-win-stat ()
+  '(
+    ;; Stat a file without disk metadata (pipe, console, socket): `mode`, every other field
+    ;; zero.
+    (routine "rt_win_stat_plain" (($x7 mode out_i)) i64
+      (memset (i64->ptr out_i) (trunc i8 0) 48)
+      ($x51 out_i 0 (trunc i32 mode))
+      (ret 0))
+    ;; Fill `out_i` from the attributes and write time that BY_HANDLE_FILE_INFORMATION and
+    ;; WIN32_FILE_ATTRIBUTE_DATA hold at the same offsets. Dividing the unsigned 100 ns
+    ;; FILETIME before rebasing keeps 0 <= mtime_nsec < 1e9 for 1601..1969 times and cannot
+    ;; overflow.
+    (parse-s "rt_win_stat_put" ((ip ptr) ($x7 link size ino dev out_i)) (i64) (attrs noguard)
+      "(routine \"rt_win_stat_put\" ((ip ptr) ($x7 link size ino dev out_i)) i64
+        (let* ((out ptr (i64->ptr out_i)) (ft i64 ($x28 ($x29 ip 24) 32 ($x29 ip 20)))
+            (mode i64 (if (!= link 0) 41471 (if (!= (and ($x29 ip 0) 16) 0) 16877 33188))))
+          (store i32 out 0 (trunc i32 mode)) (store i32 out 4 (trunc i32 0))
+          ($x3 out 8 size 16 (- (udiv ft 10000000) 11644473600)
+            24 (* (urem ft 10000000) 100) 32 ino 40 dev)
+          (ret 0)))")
+    ;; Stat an open HANDLE. With `nofollow`, a reparse point is a link only when its tag names
+    ;; another file (symlink or junction, IsReparseTagNameSurrogate); deduplicated and
+    ;; cloud-backed files are reparse points too, but they are ordinary files.
+    (parse-s "rt_win_stat_handle" (($x7 h nofollow out_i)) (i64) (attrs noguard)
+      "(routine \"rt_win_stat_handle\" (($x7 h nofollow out_i)) i64
+        (let ((ip ptr (alloca 56)) (tp ptr (alloca 8)) (link i64 0)
+            (ty i64 (zext i64 (trunc i32 (call-ext-raw \"GetFileType\" 0 h)))))
+          (if (== ty 2) (tailcall \"rt_win_stat_plain\" 8630 out_i))
+          (if (== ty 3) (tailcall \"rt_win_stat_plain\" 4534 out_i))
+          (if (== (trunc i32
+                (call-ext-raw \"GetFileInformationByHandle\" 0 h (ptr->i64 ip))) 0)
+            (ret (call \"rt_pal_neg_errno\")))
+          (if (and (!= nofollow 0) (!= (and ($x29 ip 0) 1024) 0))
+            (progn
+              (set! link 1)
+              (if (!= (trunc i32
+                    (call-ext-raw \"GetFileInformationByHandleEx\" 0 h 9 (ptr->i64 tp) 8)) 0)
+                (set! link (and ($x29 tp 4) 536870912)))))
+          (ret (call \"rt_win_stat_put\" ip link ($x28 ($x29 ip 32) 32 ($x29 ip 36))
+            ($x28 ($x29 ip 44) 32 ($x29 ip 48)) ($x29 ip 28) out_i))))")
+    ;; Stat a path through a metadata-only handle.
+    (parse-s "rt_win_stat_open" (($x7 path nofollow out_i)) (i64) (attrs noguard)
+      "(routine \"rt_win_stat_open\" (($x7 path nofollow out_i)) i64
+        (let ((h i64 (call \"rt_win_create_file\" path 128 3
+                (if (!= nofollow 0) 35651584 33554432))))
+          (if (and (< h 0) (> h -4096)) (ret h))
+          (let ((rc i64 (call \"rt_win_stat_handle\" h nofollow out_i)))
+            (call-ext-raw-void \"CloseHandle\" 0 h)
+            (ret rc))))")
+    ;; Stat a path. When the file exists but cannot be opened or queried (access denied,
+    ;; exclusive sharing), GetFileAttributesExW still answers, except that it cannot follow a
+    ;; reparse point.
     (parse-s "rt_pal_stat" (($x7 path nofollow out_i)) (i64) (attrs noguard)
-      "(routine \"rt_pal_stat\" (($x7 path nofollow out_i)) i64 (let ((fad ptr (alloca 40))) ($x9
-      (ok (zext i64 (trunc i32 (call-ext-raw \"GetFileAttributesExA\" 0 path 0 (ptr->i64 fad)))))
-      ($x14 (== ok 0) (call \"rt_pal_neg_errno\")) (let*
-      (($x2 attrs ($x29 fad 0) sz_hi ($x29 fad 28) sz_lo ($x29 fad 32) sz ($x28 sz_hi 32 sz_lo) ft_lo ($x29 fad 20)
-      ft_hi ($x29 fad 24) ft ($x28 ft_hi 32 ft_lo) unix_100ns (- ft 116444736000000000) mtime_ns (* unix_100ns 100) mode
-      ($x12 (and attrs 16) 16877 33188)) (op ptr (i64->ptr out_i))) ($x3 op 0 sz 8 mode 16 mtime_ns) (ret 0)))))")
+      "(routine \"rt_pal_stat\" (($x7 path nofollow out_i)) i64
+        (let ((ip ptr (alloca 40)) (sb i64 (ptr->i64 (alloca 1040))) (link i64 0)
+            (rc i64 (call \"rt_win_stat_open\" path nofollow out_i)))
+          (if (or (== rc 0) (== rc -2)) (ret rc))
+          (let ((w i64 (call \"rt_win_wpath\" path sb)))
+            (if (< w 0) (ret w))
+            (if (== (trunc i32
+                  (call-ext-raw \"GetFileAttributesExW\" 0 w 0 (ptr->i64 ip))) 0)
+              (set! link -1))
+            (call-void \"rt_win_wfree\" w sb))
+          (if (== link 0) (set! link (and ($x29 ip 0) 1024)))
+          (if (or (< link 0) (and (!= link 0) (== nofollow 0))) (ret rc))
+          (ret (call \"rt_win_stat_put\" ip link
+            ($x28 ($x29 ip 28) 32 ($x29 ip 32)) 0 0 out_i))))")
     (routine "rt_pal_fstat" (($x7 fd out_i))
       i64
-      ($x13 (call "rt_win_fd_kind" fd) (ret -9))
-      (let
-        ((h i64 (call "rt_win_fd_to_handle" fd)) (szp ptr (alloca 8)))
-        (store i64 szp 0 0)
-        ($x9
-          (ok (zext i64 (trunc i32 (call-ext-raw "GetFileSizeEx" 0 h (ptr->i64 szp)))))
-          ($x14 (== ok 0) (call "rt_pal_neg_errno"))
-          (let ((op ptr (i64->ptr out_i))) ($x3 op 0 (load i64 szp 0) 8 33188 16 0) (ret 0)))))))
+      ($x9 (k (call "rt_win_fd_kind" fd))
+        ($x13 k (ret -9))
+        (if (== k 2) (tailcall "rt_win_stat_plain" 49663 out_i))
+        (ret (call "rt_win_stat_handle" (call "rt_win_fd_to_handle" fd) 0 out_i))))))
+
+;; Decode the process command line once at startup and serve `cli-args` from it.
+(def- xa-air-rt-pal-win-argv ()
+  '(
+    ;; Load the WCHAR at byte offset `off` of `p`.
+    (routine "rt_win_wc" (($x7 p off)) -> (i64) (attrs noguard no-tc)
+      (ret (zext i64 (load i16 (i64->ptr p) off))))
+    ;; Split command line `p` into NUL-terminated UTF-16 arguments at `d` by the UCRT rules,
+    ;; storing the argument count at `cnt`; returns the end of the output. argv[0] takes
+    ;; backslashes literally. Later arguments halve backslashes before a quote, and `\"\"`
+    ;; inside quotes is a literal quote.
+    (parse-s "rt_win_split_argv" (($x7 p d cnt)) (i64) (attrs noguard no-tc)
+      "(routine \"rt_win_split_argv\" (($x7 p d cnt)) -> (i64) (attrs noguard no-tc)
+        (let (($x2 argc 1 q 0 c 1))
+          (while (!= c 0)
+            (set! c (call \"rt_win_wc\" p 0))
+            (if (== c 34) (set! q (xor q 1))
+              (progn
+                (if (and (== q 0) (or (== c 32) (== c 9))) (set! c 0))
+                (store i16 (i64->ptr d) 0 (trunc i16 c)) (set! d (+ d 2))))
+            (if (!= c 0) (set! p (+ p 2))))
+          (while (== 1 1)
+            (set! c (call \"rt_win_wc\" p 0))
+            (if (or (== c 32) (== c 9)) (progn (set! p (+ p 2)) (continue)))
+            (if (== c 0) (break))
+            (set! argc (+ argc 1))
+            (while (!= c 0)
+              (let (($x2 bs 0 lit 1))
+                (while (== (call \"rt_win_wc\" p 0) 92) (set! bs (+ bs 1)) (set! p (+ p 2)))
+                (set! c (call \"rt_win_wc\" p 0))
+                (if (== c 34)
+                  (progn
+                    (if (== (and bs 1) 0)
+                      (if (and (!= q 0) (== (call \"rt_win_wc\" p 2) 34)) (set! p (+ p 2))
+                        (progn (set! lit 0) (set! q (xor q 1)))))
+                    (set! bs (shr bs 1))))
+                (while (> bs 0)
+                  (store i16 (i64->ptr d) 0 (trunc i16 92))
+                  (set! d (+ d 2)) (set! bs (- bs 1)))
+                (if (and (== q 0) (or (== c 32) (== c 9))) (set! c 0))
+                (if (!= lit 0)
+                  (progn (store i16 (i64->ptr d) 0 (trunc i16 c)) (set! d (+ d 2))))
+                (if (!= c 0) (set! p (+ p 2))))))
+          (store i64 (i64->ptr cnt) 0 argc)
+          (ret d)))")
+    ;; Replace the C runtime's ANSI argv with UTF-8 strings decoded from GetCommandLineW. One
+    ;; process-lifetime block holds the pointers (argc <= 1 + n/2, plus NULL), the split UTF-16
+    ;; (<= n + 1 WCHARs), and the UTF-8 (<= 3 bytes per WCHAR). Unpaired surrogates become
+    ;; U+FFFD so that a program always starts; any other failure keeps the C runtime's argv.
+    (parse-s "rt_win_init_argv" () nil (attrs noguard no-tc)
+      "(routine \"rt_win_init_argv\" () -> () (attrs noguard no-tc)
+        (let (($x2 p (call-ext-raw \"GetCommandLineW\" 0) n 0))
+          (while (!= (call \"rt_win_wc\" p (shl n 1)) 0) (set! n (+ n 1)))
+          (let ((blk i64 (call \"rt_pal_mmap_anon_raw\" (+ (* n 9) 32))) (cp ptr (alloca 8)))
+            (if (< blk 0) (ret))
+            (let* (($x2 w (+ blk (+ (shl n 2) 16)) u (+ w (+ (shl n 1) 2))
+                  m (shr (- (call \"rt_win_split_argv\" p w (ptr->i64 cp)) w) 1))
+                (argc i64 (load i64 cp 0)))
+              (if (<= (sext i64 (trunc i32 (call-ext-raw
+                      \"WideCharToMultiByte\" 0 65001 0 w m u (+ (* n 3) 3) 0 0))) 0)
+                (progn (call-ext-raw-void \"VirtualFree\" 0 blk 0 32768) (ret)))
+              (set! n 0)
+              (while (< n argc)
+                (storex i64 (i64->ptr blk) n 8 0 u)
+                (while (!= ($x5 (i64->ptr u) 0) 0) (set! u (+ u 1)))
+                (set! u (+ u 1)) (set! n (+ n 1)))
+              ($x45 (sym-addr \"rt_cli_argc\") 0 argc)
+              ($x45 (sym-addr \"rt_cli_argv\") 0 blk)
+              (ret)))))")
+    ;; List the arguments after the first `--` (COFF programs start from a C main, which has no
+    ;; `--` pre-scan to fill rt_user_cli_list).
+    (parse-s "rt_win_cli_args" () (val) nil
+      "(routine \"rt_win_cli_args\" () -> (val)
+        (let (($x2 k ($x6 (sym-addr \"rt_cli_argc\") 0) i 1)
+            (av i64 ($x6 (sym-addr \"rt_cli_argv\") 0)) (acc val (nil)))
+          (while (and (< i k)
+                   (== (call \"rt_cli_cstr_eq_str\" (loadx i64 (i64->ptr av) i 8 0)
+                     (data \"rt_d_w1s_fl_dd\")) 0))
+            (set! i (+ i 1)))
+          (set! k (- k 1))
+          (while (> k i)
+            (let ((s val (call \"rt_w1s_str_from_cstr\" (loadx i64 (i64->ptr av) k 8 0))))
+              (set! acc (call \"rt_b_cons\" s acc))
+              (set! k (- k 1))))
+          (ret acc)))")))
 
 ;; Wrap Windows path operations and descriptor flags; stub unsupported calls.
 (def- xa-air-rt-pal-win-paths-and-flags ()
   '(
-    (routine "rt_pal_mkdir" (($x7 path mode)) i64
-      ($x9
-        (ok (zext i64 (trunc i32 (call-ext-raw "CreateDirectoryA" 0 path 0))))
-        (if (== ok 0) (ret (call "rt_pal_neg_errno")) (ret 0))))
-    (routine "rt_pal_unlink" ((path i64)) i64
-      ($x9
-        (ok (zext i64 (trunc i32 (call-ext-raw "DeleteFileA" 0 path))))
-        (if (== ok 0) (ret (call "rt_pal_neg_errno")) (ret 0))))
-    (routine "rt_pal_rename" (($x7 src dst)) i64
-      ($x9
-        (ok (zext i64 (trunc i32 (call-ext-raw "MoveFileExA" 0 src dst 1))))
-        (if (== ok 0) (ret (call "rt_pal_neg_errno")) (ret 0))))
+    (parse-s "rt_pal_mkdir" (($x7 path mode)) (i64) (attrs noguard)
+      "(routine \"rt_pal_mkdir\" (($x7 path mode)) i64
+        (let* ((sb i64 (ptr->i64 (alloca 1040))) (w i64 (call \"rt_win_wpath\" path sb))
+            (rc i64 0))
+          (if (< w 0) (ret w))
+          (if (== (trunc i32 (call-ext-raw \"CreateDirectoryW\" 0 w 0)) 0)
+            (set! rc (call \"rt_pal_neg_errno\")))
+          (call-void \"rt_win_wfree\" w sb)
+          (ret rc)))")
+    (parse-s "rt_pal_unlink" ((path i64)) (i64) (attrs noguard)
+      "(routine \"rt_pal_unlink\" ((path i64)) i64
+        (let* ((sb i64 (ptr->i64 (alloca 1040))) (w i64 (call \"rt_win_wpath\" path sb))
+            (rc i64 0))
+          (if (< w 0) (ret w))
+          (if (== (trunc i32 (call-ext-raw \"DeleteFileW\" 0 w)) 0)
+            (set! rc (call \"rt_pal_neg_errno\")))
+          (call-void \"rt_win_wfree\" w sb)
+          (ret rc)))")
+    (parse-s "rt_pal_rename" (($x7 src dst)) (i64) (attrs noguard)
+      "(routine \"rt_pal_rename\" (($x7 src dst)) i64
+        (let* ((sb i64 (ptr->i64 (alloca 1040))) (sb2 i64 (ptr->i64 (alloca 1040)))
+            (w i64 (call \"rt_win_wpath\" src sb)))
+          (if (< w 0) (ret w))
+          (let* ((w2 i64 (call \"rt_win_wpath\" dst sb2)) (rc i64 w2))
+            (if (>= w2 0)
+              (progn
+                (set! rc 0)
+                (if (== (trunc i32 (call-ext-raw \"MoveFileExW\" 0 w w2 1)) 0)
+                  (set! rc (call \"rt_pal_neg_errno\")))
+                (call-void \"rt_win_wfree\" w2 sb2)))
+            (call-void \"rt_win_wfree\" w sb)
+            (ret rc))))")
     (routine "rt_pal_getcwd" (($x7 buf buflen)) i64
-      ($x9 (n (zext i64 (trunc i32 (call-ext-raw "GetCurrentDirectoryA" 0 buflen buf))))
-        ($x14 (== n 0) (call "rt_pal_neg_errno")) (if (>= n buflen) (ret -34)) (ret (+ n 1))))
+      (tailcall "rt_win_query_path" 0 buf buflen))
     (routine "rt_pal_self_exe" (($x7 buf buflen)) i64
-      ($x9 (n (zext i64 (trunc i32 (call-ext-raw "GetModuleFileNameA" 0 0 buf buflen))))
-        ($x14 (== n 0) (call "rt_pal_neg_errno")) (if (>= n buflen) (ret -34)) (ret n)))
+      ($x9 (n (call "rt_win_query_path" 1 buf buflen)) (ret (if (> n 0) (- n 1) n))))
     (routine "rt_pal_readlink" (($x7 path buf buflen)) i64 (ret -38))
     (routine "rt_pal_chmod" (($x7 path mode)) i64 (ret -38))
     (routine "rt_pal_fcntl_cloexec" ((fd i64)) i64 (ret 0))
@@ -583,8 +819,8 @@
     (parse-s "rt_pal_sys_faccessat2" (($x7 dirfd path mode flags)) (i64) (attrs noguard)
       "(routine \"rt_pal_sys_faccessat2\" (($x7 dirfd path mode flags)) i64 ($x8
       (acc (or (if (!= (and mode 1) 0) 32 0) (or (if (!= (and mode 4) 0) 1 0) (if (!= (and mode 2) 0) 2 0)))
-       h (call-ext-raw \"CreateFileA\" 0 path acc 7 0 3 33554432 0))
-      ($x14 (== h -1) (call \"rt_pal_neg_errno\"))
+       h (call \"rt_win_create_file\" path acc 3 33554432))
+      ($x14 (and (< h 0) (> h -4096)) h)
       (call-ext-raw-void \"CloseHandle\" 0 h) (ret 0)))")
     (routine "rt_pal_sys_faccessat" (($x7 dirfd path mode flags)) i64
       (tailcall "rt_pal_sys_faccessat2" dirfd path mode flags))
@@ -765,6 +1001,9 @@
     (xa-append-fast (xa-air-rt-pal-win-futex))
     (xa-append-fast (xa-air-rt-pal-win-process-and-threads))
     (xa-append-fast (xa-air-rt-pal-win-paths-and-flags))
+    (xa-append-fast (xa-air-rt-pal-win-argv))
+    (xa-append-fast (xa-air-rt-pal-win-stat))
+    (xa-append-fast (xa-air-rt-pal-win-wide-paths))
     (xa-append-fast (xa-air-rt-pal-win-fd-io))
     (xa-append-fast (xa-air-rt-pal-win-fd-table))
     (xa-append-fast (xa-air-rt-pal-win-core))))
