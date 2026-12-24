@@ -1511,6 +1511,90 @@
           (progn (run-scroll-polish-a node-bin) (run-scroll-polish-b node-bin)))
         0))))
 
+;; Probe each width from the original plan, first by id alone, then by shared key under a fresh id.
+(def- run-plan-width-tests ((node-bin str)) -> i64 !exec
+  (let* ((code (cat "import('./ext/touch/web/am_web_measure.mjs').then(({TextMeasurer})=>{"
+                    "const m=new TextMeasurer({segmenter:null,ctx:{measureText:s=>({width:s.length*100})}});"
+                    "function probe(text,limit,from,widths){"
+                    "const plan=(id,w)=>m.planFor(id,text,224,400,limit,w), out=[[],[]];"
+                    "m.clear();const start=plan(1,from).lines.join('|');"
+                    "for(const width of widths){m.clear();const p=plan(1,from), pin=plan(1,width);"
+                    "m.recent.set(p.ckey,p);const shared=plan(2,width);"
+                    "[pin,shared].forEach((r,i)=>out[i].push(r===p?'hit':r.lines.join('|')));}"
+                    "return [start,...out];}"
+                    "const w=330*16,min=300*16,wide=800*16,text='abc def',"
+                    "widths=[w,w-1,min,min-1,w+1,wide,0,-1,536870911,0x7fffffff,Infinity];"
+                    "console.log(JSON.stringify([probe(text,0,w,widths),probe(text,1,w,widths),"
+                    "probe('abc',1,w,widths),probe(text,0,0,[wide,w])]));})"))
+         (r (h/run-json-shim (list node-bin "-e" code) "" "planFor widths")))
+    (check-plan-widths (at r 0) "multi" "ab|c|de|f" "abc|def" "abc def")
+    (check-plan-widths (at r 1) "truncated" "ab" "abc" "abc def")
+    (check-plan-widths (at r 2) "single" "ab" "abc" "abc")
+    (w/chk-eq-s (at (at r 3) 0) "abc def" "unconstrained start")
+    (h/chk-svec (at (at r 3) 1) (list "hit" "abc|def") 0 "unconstrained pin")
+    (h/chk-svec (at (at r 3) 2) (list "hit" "abc|def") 0 "unconstrained shared")
+    8))
+
+;; Require identity through the inclusive fit interval, then fresh lines on either side and at no limit.
+(def- check-plan-widths ((rows (vec any)) (label str) (below str) (above str) (full str)) -> bool
+  (let ((want (list "hit" "hit" "hit" below above full full full full full full)))
+    (w/chk-eq-s (at rows 0) above (cat label " start"))
+    (h/chk-svec (at rows 1) want 0 (cat label " pin"))
+    (h/chk-svec (at rows 2) want 0 (cat label " shared"))))
+
+;; Warm plans from either cache must equal a fresh wrap, and a measured width must reuse its measured plan.
+(def- run-plan-reuse-tests ((node-bin str)) -> i64 !exec
+  (let* ((code (cat "import('./ext/touch/web/am_web_measure.mjs').then(({TextMeasurer})=>{"
+                    "const make=f=>new TextMeasurer({segmenter:null,ctx:{measureText:s=>({width:f(s)})}});"
+                    "const mono=make(s=>s.length*10),swash=make(s=>s.length*10+(s.endsWith('f')?30:0));"
+                    "const view=p=>JSON.stringify([p.lines,p.wQ4,p.hQ4,p.lineH,p.ckey]);"
+                    "const pair=(m,text,limit,from,to)=>{m.clear();const cold=m.wrap(text,224,400,to,limit);"
+                    "const p=m.planFor(1,text,224,400,limit,from),pin=m.planFor(1,text,224,400,limit,to);"
+                    "m.clear();m.recent.set(p.ckey,p);const shared=m.planFor(2,text,224,400,limit,to);"
+                    "return [cold.lines.join('|'),...[pin,shared].map(r=>view(r)===view(cold)?'same':'stale')];};"
+                    "const reused=(p,text,limit)=>mono.planFor(1,text,224,400,limit,p.wQ4)===p?'hit':'miss';"
+                    "const measured=(text,hex)=>{mono.clear();"
+                    "const a=mono.measureAmmq(Uint8Array.from(Buffer.from(hex,'hex')),1);"
+                    "const [p]=mono.recent.values();"
+                    "return new DataView(a.buffer,a.byteOffset).getInt32(28,true)===p.wQ4?reused(p,text,0):'bad';};"
+                    "const title=()=>{mono.clear();const p=mono.wrap('ab\\nabcdef',224,400,1600,1);"
+                    "mono.recent.set(p.ckey,p);return reused(p,'ab\\nabcdef',1);};"
+                    "console.log(JSON.stringify([pair(mono,'abc  def\\nx',0,640,480),"
+                    "pair(mono,'abc  def\\nx',3,640,480),pair(mono,'bb  aaaa',0,640,480),"
+                    "pair(swash,'af x yyyy',0,800,640),pair(mono,'   ',0,100,0),"
+                    "pair(mono,'   ',0,100,640),pair(mono,'   ',0,640,0),"
+                    "[measured('abc def','" (w/ammq 1 1 640 "abc def") "'),"
+                    "measured('abc  def\\nx','" (w/ammq 1 1 640 "abc  def\nx") "'),title()]]));})"))
+         (r (h/run-json-shim (list node-bin "-e" code) "" "planFor reuse")))
+    (check-plan-reuse (at r 0) "abc|def|x" "double space")
+    (check-plan-reuse (at r 1) "abc|def|x" "double space, three lines")
+    (check-plan-reuse (at r 2) "bb|aaa|a" "long word after spaces")
+    (check-plan-reuse (at r 3) "a|f x|yyyy" "narrower than a measured prefix")
+    (check-plan-reuse (at r 4) "   " "blank, zero width")
+    (check-plan-reuse (at r 5) "   " "blank, wider")
+    (check-plan-reuse (at r 6) "   " "blank, fit to zero")
+    (h/chk-svec (at r 7) (list "hit" "hit" "hit") 0 "measure then frame")
+    8))
+
+;; Require the cold lines, then agreement through the id cache and the shared cache.
+(def- check-plan-reuse ((row (vec any)) (lines str) (label str)) -> bool
+  (h/chk-svec row (list lines "same" "same") 0 label))
+
+;; A long run of hanging spaces must not be rescanned per space. Count trimmed characters instead of timing.
+(def- run-wrap-linear-tests ((node-bin str)) -> i64 !exec
+  (let* ((code (cat "import('./ext/touch/web/am_web_measure.mjs').then(({TextMeasurer})=>{"
+                    "const m=new TextMeasurer({segmenter:null,ctx:{measureText:s=>({width:s.length*10})}});"
+                    "let cost=0;for(const k of ['trim','trimStart','trimEnd']){const f=String.prototype[k];"
+                    "String.prototype[k]=function(){cost+=this.length;return f.call(this);};}"
+                    "const text='a'+' '.repeat(16000)+'b';"
+                    "console.log(JSON.stringify([1,0].map(limit=>{cost=0;const p=m.wrap(text,224,400,160,limit);"
+                    "return [p.lines.join('|'),String(p.lo),String(p.wQ4),"
+                    "cost<=4*text.length?'linear':'trimmed '+cost];})));})"))
+         (r (h/run-json-shim (list node-bin "-e" code) "" "wrap trailing spaces")))
+    (h/chk-svec (at r 0) (list "a" "160" "160" "linear") 0 "hanging spaces, one line")
+    (h/chk-svec (at r 1) (list "a|b" "160" "160" "linear") 0 "hanging spaces, unlimited")
+    2))
+
 ;; Print every line in list xs.
 (def- print-all ((xs (list str))) -> bool !io
   (if (null xs) t (progn (print (car xs)) (print-all (cdr xs)))))
@@ -1538,11 +1622,15 @@
              (n6 (run-native-tests node-bin))
              (n7a (ds/run-modal-tests node-bin))
              (n7b (ds/run-scroll-anim-measure-tests node-bin root))
+             (n7c (run-plan-width-tests node-bin))
+             (n7d (run-plan-reuse-tests node-bin))
+             (n7e (run-wrap-linear-tests node-bin))
              (n8 (ds/run-dev-client-tests node-bin))
              (n9 (ds/run-sw-tests node-bin))
              (n10 (run-reconciler-and-wave-tests node-bin))
              (st11 (w/run-static-gates node-bin root))
-             (pass (w/t-sum (list n1 n2 n3a n3b n4 n5a n5b n5c n5d n5e n5f n6 n7a (car n7b) n8 n9 n10 (car st11)) 0))
+             (pass (w/t-sum (list n1 n2 n3a n3b n4 n5a n5b n5c n5d n5e n5f n6 n7a (car n7b)
+                                  n7c n7d n7e n8 n9 n10 (car st11)) 0))
              (skip (cdr n7b)))
         (print-all (cdr st11))
         (print (cat "golden vectors verified: " (str golden)))
