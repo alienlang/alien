@@ -1,0 +1,257 @@
+;;; tests/ml/m18_w8d_gap_policy_s.aln -- Freestanding zero-GC Typed Alien-S scenario table and verdict policy
+;;; for post-W8D AllToAll, setup, poison capture DMA cleanup and collective drain probes.
+;;;
+;;; Compiled via `alien --alien-s --hidden -O2 --verify-ir --out-obj` (0 UND, STV_HIDDEN) and linked into
+;;; m18_w8d_teardown_probes_test.aln. All scenario encoding, expected error codes, poison rules, and
+;;; invariant checks live here; the C harness provides only a thin ABI adapter over the shared mock controls.
+;;;
+;;; Encodings (all i64):
+;;;   kind: 0=A2A, 1=SETUP_AG, 2=CAPTURED_A2A, 3=PREFLIGHT, 4=EXEC
+;;;   sub:  A2A verb (0=a2a, 1=a2a_v, 2=a2a_f32q, 3=direct) or SETUP caller (0=cap, 1=hostred, 2=dma, 3=oneshot)
+;;;         PREFLIGHT/EXEC caller (0=direct preflight, 1=allocating AllReduce, 2=barrier)
+;;;   fail: 0=none, 1=HtoD, 2=launch, 3=DtoH, 4=member, 5=reject after barrier memset
+;;;   mode: 0=runs25, 1=until-abort, 2=never, 3=no-query-api, 4=stream-fault, 5=never+no-query
+;;;   code: 0=OK, 1=ERR_DIST_NCCL, 2=ERR_CUDA, 3=ERR_SESSION_POISONED, 4=ERR_DIST_GROUP_ABORTED, 5=OTHER
+
+;; Computes expected poison flag (0 or 1) from scenario parameters.
+(def- policy-want-poison ((kind i64) (fail i64) (mode i64) (cpu i64)) -> i64
+  (if (= kind 2)
+    (return 0))
+  (if (and (= kind 3) (or (= fail 1) (= fail 3)))
+    (return 0))
+  (if (or (= kind 0) (>= kind 3))
+    (progn
+      (if (!= cpu 0)
+        (return 0))
+      (if (< mode 2)
+        (return 0))
+      (if (or (!= fail 0) (= mode 2) (= mode 4))
+        (return 1))
+      (return 0)))
+  (if (and (!= fail 1) (>= mode 2))
+    (return 1))
+  (return 0))
+
+;; Computes expected operation error code enum (0..4) from scenario parameters and poison flag.
+(def- policy-want-op ((kind i64) (sub i64) (fail i64) (want-poison i64)) -> i64
+  (if (= kind 2)
+    (return 1))
+  (if (!= want-poison 0)
+    (return 3))
+  (if (= fail 0)
+    (return 0))
+  (if (and (or (and (= kind 1) (= sub 3)) (= kind 3)) (or (= fail 1) (= fail 3)))
+    (return 2))
+  (return 1))
+
+;; Writes one decoded 8-word (64-byte) scenario descriptor into out[0..64); returns 0 or -1.
+(def- write-spec ((out (slice u8 mut)) (kind i64) (sub i64) (fail i64)
+                  (mode i64) (cpu i64) (sib i64)) -> i64
+  (if (< (len out) 64)
+    (return -1))
+  (let* ((wp i64 (call-leaf policy-want-poison kind fail mode cpu))
+         (wop i64 (call-leaf policy-want-op kind sub fail wp)))
+    (put-u64! out 0 kind)
+    (put-u64! out 8 sub)
+    (put-u64! out 16 fail)
+    (put-u64! out 24 mode)
+    (put-u64! out 32 cpu)
+    (put-u64! out 40 sib)
+    (put-u64! out 48 wp)
+    (put-u64! out 56 wop)
+    (return 0)))
+
+;; Decodes setup-sweep index offset rel in [0..48) into (caller, fail, mode) and writes spec.
+(def- decode-setup-sweep ((rel i64) (out (slice u8 mut))) -> i64
+  (let ((caller i64 0)
+        (k i64 rel))
+    (while (>= k 12)
+      (set! k (- k 12))
+      (set! caller (+ caller 1)))
+    (if (= k 0)
+      (return (call-leaf write-spec out 1 caller 1 0 0 0)))
+    (if (<= k 6)
+      (return (call-leaf write-spec out 1 caller 2 (- k 1) 0 0)))
+    (return (call-leaf write-spec out 1 caller 3 (- k 6) 0 0))))
+
+;; Five launch sites x six stream modes. Keep an unrelated sibling pending on runs25.
+(def- decode-collective ((rel i64) (out (slice u8 mut))) -> i64
+  (if (< rel 30)
+    (let ((site i64 0) (mode i64 rel))
+      (while (>= mode 6)
+        (set! mode (- mode 6))
+        (set! site (+ site 1)))
+      (let ((sib i64 (if (= mode 0) 1 0)))
+        (if (< site 3)
+          (return (call-leaf write-spec out 3 site 2 mode 0 sib)))
+        (return (call-leaf write-spec out 4 (- site 2) 2 mode 0 sib)))))
+  ;; CPU has no stream. A successful launch that stalls must use the normal wait first.
+  (if (< rel 32)
+    (return (call-leaf write-spec out (if (= rel 30) 3 4) 1 2 0 1 0)))
+  (if (< rel 34)
+    (return (call-leaf write-spec out (if (= rel 32) 3 4) 1 0 2 0 0)))
+  ;; Synchronous copy failures must not require a query API. Barrier queues a memset even on clean rejection.
+  (if (< rel 36)
+    (return (call-leaf write-spec out 3 0 (if (= rel 34) 1 3) 3 0 0)))
+  (return (call-leaf write-spec out 4 2 (if (= rel 36) 5 0) 0 0 0)))
+
+(def w8d_gap_case_count () -> i64
+  (return (+ (+ 88 38) 4)))
+
+;; Decodes scenario idx into out[0..64) as 8 i64 words; returns 0 on success or -1.
+(def w8d_gap_case_spec ((idx i64) (out (slice u8 mut))) -> i64
+  (if (or (< idx 0) (>= idx (call-leaf w8d_gap_case_count)) (< (len out) 64))
+    (return -1))
+  ;; 126..129: staging fails before launch. Without a query API, a needless drain would poison.
+  (if (>= idx 126)
+    (return (call-leaf write-spec out 1 (- idx 126) 1 3 0 0)))
+  (if (>= idx 88)
+    (return (call-leaf decode-collective (- idx 88) out)))
+  ;; 0..7: controls (A2A CUDA verbs, A2A CPU, Setup callers)
+  (if (< idx 3)
+    (return (call-leaf write-spec out 0 idx 0 0 0 0)))
+  (if (= idx 3)
+    (return (call-leaf write-spec out 0 0 0 0 1 0)))
+  (if (< idx 8)
+    (return (call-leaf write-spec out 1 (- idx 4) 0 0 0 0)))
+  ;; 8..12: primary reported repros (A2A launch, Setup DtoH readback)
+  (if (= idx 8)
+    (return (call-leaf write-spec out 0 0 2 0 0 0)))
+  (if (< idx 13)
+    (return (call-leaf write-spec out 1 (- idx 9) 3 0 0 0)))
+  ;; 13..21: A2A verb/CPU variants, captured graph refusal, sibling-work isolation
+  (if (< idx 15)
+    (return (call-leaf write-spec out 0 (- idx 12) 2 0 0 0)))
+  (if (= idx 15)
+    (return (call-leaf write-spec out 0 0 2 0 1 0)))
+  (if (= idx 16)
+    (return (call-leaf write-spec out 2 0 2 0 0 0)))
+  (if (= idx 17)
+    (return (call-leaf write-spec out 0 0 2 0 0 1)))
+  (if (< idx 22)
+    (return (call-leaf write-spec out 1 (- idx 18) 3 0 0 1)))
+  ;; 22..32: A2A launch (modes 1..5) and member Recv (modes 0..5)
+  (if (< idx 27)
+    (return (call-leaf write-spec out 0 0 2 (- idx 21) 0 0)))
+  (if (< idx 33)
+    (return (call-leaf write-spec out 0 0 4 (- idx 27) 0 0)))
+  ;; 33..80: Setup callers x (HtoD, launch modes 0..5, DtoH modes 1..5)
+  (if (< idx 81)
+    (return (call-leaf decode-setup-sweep (- idx 33) out)))
+  ;; 81..85: success-path rt_nccl_wait timeout (mode=never)
+  (if (= idx 81)
+    (return (call-leaf write-spec out 0 0 0 2 0 0)))
+  (if (< idx 86)
+    (return (call-leaf write-spec out 1 (- idx 82) 0 2 0 0)))
+  ;; 86..87: raw error code on recoverable and undrainable AllToAll failures.
+  (return (call-leaf write-spec out 0 3 2 (if (= idx 86) 0 2) 0 0)))
+
+;; Checks captured-graph refusal invariants; returns 0 on pass or failure bitmask.
+(def- check-captured-verdict ((obs (slice u8))) -> i64
+  (let* ((op-code i64 (load-u64 obs 0))
+         (replay-code i64 (load-u64 obs 8))
+         (poisoned i64 (load-u64 obs 40))
+         (launched i64 (load-u64 obs 120))
+         (mask i64 0))
+    (if (!= op-code 1)
+      (set! mask (bit-or mask 1)))
+    (if (!= replay-code 4)
+      (set! mask (bit-or mask 2)))
+    (if (!= launched 0)
+      (set! mask (bit-or mask 4)))
+    (if (!= poisoned 0)
+      (set! mask (bit-or mask 8)))
+    (return mask)))
+
+;; Collective obs words 12..15: teardown deadline, handle delta, ms since abort (-1 if absent), target calls.
+(def- check-collective ((spec (slice u8)) (obs (slice u8))) -> i64
+  (let* ((fail i64 (load-u64 spec 16))
+         (mode i64 (load-u64 spec 24))
+         (want-op i64 (load-u64 spec 56))
+         (drain i64 (load-u64 obs 112))
+         (mask i64 0))
+    (if (!= (load-u64 obs 120) (if (= fail 1) 0 1))
+      (set! mask (bit-or mask 2048)))
+    (if (!= (load-u64 obs 104) 0)
+      (set! mask (bit-or mask 4096)))
+    (if (or (and (= want-op 0) (>= drain 0)) (and (!= want-op 0) (< drain 0)))
+      (set! mask (bit-or mask 8192)))
+    ;; The 60 s wait override must not stretch the 10 s drain or leak into the normal 200 ms wait.
+    (if (and (= mode 2) (!= drain 10000))
+      (set! mask (bit-or mask 16384)))
+    (if (or (!= (load-u64 obs 96) 0) (and (= mode 2) (= fail 0) (< (load-u64 obs 16) 10200)))
+      (set! mask (bit-or mask 32768)))
+    ;; A rejected barrier still owes the single queued millisecond of memset.
+    (if (and (= fail 5) (!= drain 1))
+      (set! mask (bit-or mask 65536)))
+    (return mask)))
+
+;; Evaluates all post-W8D regression invariants for one scenario; returns 0 on pass or failure bitmask.
+;; spec[0..64): kind, sub, fail, mode, cpu, sib, want_poison, want_op
+;; obs[0..128): op_code, dest_code, dt_ms, busy, dest_busy, poisoned, dest_poisoned,
+;;              early_free, host_hot, heap_hot, hang, sib_ok, free_cnt, heap_free_cnt, host_free_cnt, extra
+(def w8d_gap_check_verdict ((spec (slice u8)) (obs (slice u8))) -> i64
+  (if (or (< (len spec) 64) (< (len obs) 128))
+    (return -1))
+  (let ((kind i64 (load-u64 spec 0)))
+    (if (= kind 2)
+      (return (call-leaf check-captured-verdict obs)))
+    (let* ((sub i64 (load-u64 spec 8))
+           (wp i64 (load-u64 spec 48))
+           (wop i64 (load-u64 spec 56))
+           (wdest i64 (if (!= wp 0) 3 0))
+           (op-code i64 (load-u64 obs 0))
+           (dest-code i64 (load-u64 obs 8))
+           (dt-ms i64 (load-u64 obs 16))
+           (busy i64 (load-u64 obs 24))
+           (dest-busy i64 (load-u64 obs 32))
+           (poisoned i64 (load-u64 obs 40))
+           (dest-poisoned i64 (load-u64 obs 48))
+           (early-free i64 (load-u64 obs 56))
+           (host-hot i64 (load-u64 obs 64))
+           (heap-hot i64 (load-u64 obs 72))
+           (hang i64 (load-u64 obs 80))
+           (sib-ok i64 (load-u64 obs 88))
+           (free-cnt i64 (load-u64 obs 96))
+           (heap-free-cnt i64 (load-u64 obs 104))
+           (host-free-cnt i64 (load-u64 obs 112))
+           (extra i64 (load-u64 obs 120))
+           (mask i64 0))
+      (if (>= kind 3)
+        (set! mask (call-leaf check-collective spec obs)))
+      (if (!= op-code wop)
+        (set! mask (bit-or mask 1)))
+      (if (!= dest-code wdest)
+        (set! mask (bit-or mask 2)))
+      (if (or (< dt-ms 0) (> dt-ms 10300))
+        (set! mask (bit-or mask 4)))
+      (if (and (!= busy 0) (= poisoned 0) (!= op-code 0))
+        (set! mask (bit-or mask 8)))
+      (if (and (!= dest-busy 0) (= dest-poisoned 0))
+        (set! mask (bit-or mask 16)))
+      (if (or (!= poisoned wp) (!= dest-poisoned wp))
+        (set! mask (bit-or mask 32)))
+      (if (!= early-free 0)
+        (set! mask (bit-or mask 64)))
+      (if (!= host-hot 0)
+        (set! mask (bit-or mask 128)))
+      (if (!= heap-hot 0)
+        (set! mask (bit-or mask 256)))
+      (if (!= hang 0)
+        (set! mask (bit-or mask 512)))
+      (if (= sib-ok 0)
+        (set! mask (bit-or mask 1024)))
+      ;; A failed first receive must stop the group after exactly one send.
+      (if (and (= kind 0) (or (<= extra 0) (and (= (load-u64 spec 16) 4) (!= extra 1))))
+        (set! mask (bit-or mask 2048)))
+      ;; The hook must see the capture stage. Healthy failures release both stage and device scratch.
+      (if (and (= kind 1) (= sub 0)
+               (or (<= extra 0) (and (= wp 0) (!= wop 0) (or (!= heap-free-cnt extra) (<= free-cnt 0)))))
+        (set! mask (bit-or mask 32768)))
+      (if (and (= kind 1) (!= wp 0) (<= sub 2) (!= free-cnt 0))
+        (set! mask (bit-or mask 4096)))
+      (if (and (= kind 1) (!= wp 0) (= sub 0) (!= heap-free-cnt 0))
+        (set! mask (bit-or mask 8192)))
+      (if (and (= kind 1) (!= wp 0) (or (= sub 1) (= sub 2)) (!= host-free-cnt 0))
+        (set! mask (bit-or mask 16384)))
+      (return mask))))
