@@ -429,17 +429,15 @@
   (def dequant-q4-g32 ((q (pair u8-vec f32-vec)) (n i64) (k i64)) -> f32-vec
     (dq4-loop (car q) (cdr q) (f32-vec-make (fx* n k) 0.0) 0 (fx* n k)))
 
-  ;; Rounds every lane to the nearest IEEE binary16 value (RNE).
-  (def- f16-loop ((v !f32-vec) (i i64) (n i64)) -> f32-vec
-    (if (fx>= i n) v (f16-loop (f32-vec-set v i (bc/bits-to-f16 (bc/f16-to-bits (f32-vec-ref v i)))) (fx+ i 1) n)))
+  ;; Round directly into fresh storage without boxing the source lanes into a list.
+  ;; @opt-hot
+  (def- f16-loop ((src f32-vec) (out !f32-vec) (i i64) (n i64)) -> f32-vec
+    (if (fx>= i n) out
+      (f16-loop src (f32-vec-set out i (bc/bits-to-f16 (bc/f16-to-bits (f32-vec-ref src i)))) (fx+ i 1) n)))
 
-  ;; Copy of fv with every lane rounded to binary16.
+  ;; Copy of fv with every lane rounded to binary16 (RNE).
   (def round-f16-vec ((fv f32-vec)) -> f32-vec
-    (f16-loop (f32-vec-from-list (f32-list fv 0 (f32-vec-len fv) nil)) 0 (f32-vec-len fv)))
-
-  ;; Lanes [i, n) of fv as a list (accumulated in reverse then restored).
-  (def- f32-list ((fv f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
-    (if (fx>= i n) (reverse acc) (f32-list fv (fx+ i 1) n (cons (f32-vec-ref fv i) acc))))
+    (let ((n (f32-vec-len fv))) (f16-loop fv (f32-vec-make n 0.0) 0 n)))
 
   ;; Replaces a linear weight by its round trip through fmt ('f32, 'f16, 'q8, 'q4).
   (def- dequant-w ((fmt sym) (w f32-vec) (n i64) (k i64)) -> f32-vec

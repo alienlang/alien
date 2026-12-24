@@ -80,10 +80,6 @@
     (let ((r (tok-reg-split tok)))
       (if (and (not (null r)) (equal (car r) "r:")) (cdr r) -1)))
 
-  ;; Indexes the tokenized lines by register.
-  (def- index-lines ((lines (list str)) (i i64) (acc any)) -> any
-    (if (null lines) acc (index-lines (cdr lines) (fx+ i 1) (put acc i (s/split-ws (car lines))))))
-
   ;; Adds one use per register token after the verb, recording last and first (> reg) consumer lines.
   (def- count-toks ((toks (list str)) (i i64) (cnt any) (cm any) (fc any)) -> (list any)
     (if (null toks)
@@ -95,11 +91,15 @@
                  (fc1 (if (and (fx> i ri) (not (has fc ri))) (put fc ri i) fc)))
             (count-toks (cdr toks) i (put cnt ri (fx+ (map-get-or cnt ri 0) 1)) (put cm ri i) fc1))))))
 
-  ;; Counts the uses of every line in [i, n).
-  (def- count-lines ((tab any) (i i64) (n i64) (acc (list any))) -> (list any)
-    (if (fx>= i n)
-      acc
-      (count-lines tab (fx+ i 1) n (count-toks (cdr (map-get-or tab i nil)) i (at acc 0) (at acc 1) (at acc 2)))))
+  ;; Tokenize each line once while counting uses, inferring dtypes, and prefixing barriers.
+  ;; @opt-hot
+  (def- index-lines ((lines (list str)) (i i64) (tab any) (cnt any) (cm any) (fc any) (dm any) (bp any) (bar i64)) -> (list any)
+    (if (null lines)
+      (list tab cnt cm fc dm (put bp i bar) i)
+      (let* ((tk (s/split-ws (car lines))) (u (count-toks (cdr tk) i cnt cm fc)) (dt (line-dt tk dm)))
+        (index-lines (cdr lines) (fx+ i 1) (put tab i tk) (car u) (cadr u) (at u 2)
+                     (if (equal dt "") dm (put dm (_cu/rref i) dt)) (put bp i bar)
+                     (if (barrier-line-p tk) (fx+ bar 1) bar)))))
 
   ;; Marks the output registers as never fusable intermediates.
   (def- bump-outs ((regs (list i64)) (cnt any)) -> any
@@ -231,20 +231,11 @@
     (or (s/starts-with ep "bgradb") (s/starts-with ep "bgrada")
         (s/starts-with ep "drelu_bgrad") (s/starts-with ep "dgelu_bgrad")))
 
-  ;; True when line j may update memory in place (non-pure verb, in-place LT_GEMM epilogue, or KERNEL_LAUNCH write).
-  (def- barrier-line-p ((c Lc) (j i64)) -> bool
-    (let ((tk (ln c j)))
-      (or (null tk)
-          (not (pure-verb-p (car tk)))
-          (and (equal (car tk) "LT_GEMM") (fx>= (length tk) 2) (lt-inplace-ep-p (cadr tk)))
-          (write-tok-p (cdr tk)))))
-
-  ;; Prefix count of barrier lines: bpref[j] = number of barriers in [0, j) for j in 0..n (one O(L) pass).
-  (def- bar-prefix ((c Lc) (j i64) (acc i64) (mp any)) -> any
-    (let ((mp1 (put mp j acc)))
-      (if (fx>= j (lc-n c))
-        mp1
-        (bar-prefix c (fx+ j 1) (if (barrier-line-p c j) (fx+ acc 1) acc) mp1))))
+  ;; True when a tokenized line may update memory in place (non-pure verb, in-place LT_GEMM epilogue, or KERNEL_LAUNCH write).
+  (def- barrier-line-p ((tk (list str))) -> bool
+    (or (null tk) (not (pure-verb-p (car tk)))
+        (and (equal (car tk) "LT_GEMM") (pairp (cdr tk)) (lt-inplace-ep-p (cadr tk)))
+        (write-tok-p (cdr tk))))
 
   ;; Smallest (or, with big, largest) line index of a non-empty list.
   (def- extreme ((is (list i64)) (big bool) (acc i64)) -> i64
@@ -389,34 +380,29 @@
          (map-get-or dm (cadr tk) ""))
         (t ""))))
 
-  ;; Propagates known register dtypes forward across lines [i, n).
-  (def- infer-dts ((tab any) (i i64) (n i64) (dm any)) -> any
-    (if (fx>= i n)
-      dm
-      (let ((dt (line-dt (map-get-or tab i nil) dm)))
-        (infer-dts tab (fx+ i 1) n (if (equal dt "") dm (put dm (_cu/rref i) dt))))))
-
   ;; Fuses GEMM + bias + activation plan-line chains into LT_GEMM ops with known operand dtypes (ref . dt-str) pairs.
   ;; When a GEMM operand dtype is known to be f32 (or widened via CAST f32), silu and trailing CASTs fuse bit-exactly;
   ;; otherwise only bias/relu/relu_bias (no trailing CAST) fuse so 16-bit rounding semantics are always preserved.
   (def fuse-plan-lines-typed ((lines (list str)) (out-regs (list i64)) (hints (list any)) (dtypes (list any))) -> LtFused
-    (let* ((n (length lines))
-           (opaque (opaque-p lines))
-           (tab (index-lines lines 0 (map)))
-           (uses (if opaque (list (map) (map) (map)) (count-lines tab 0 n (list (map) (map) (map)))))
-           (dm (if opaque (map) (infer-dts tab 0 n (dt-map dtypes (map)))))
-           (c (make-lc tab (bump-outs out-regs (at uses 0)) (at uses 1) (at uses 2) (if opaque 0 n) (hint-map hints (map)) dm))
-           (bpref (if opaque (map) (bar-prefix c 0 0 (map))))
-           (fs (scan-fusions c 0 bpref (map) nil)))
-      (if (null fs)
+    (let ((hm (hint-map hints (map))))
+      (if (opaque-p lines)
         (make-ltfused lines out-regs 0)
-        (let* ((mp (fusion-maps fs (map) (map)))
-               (nm (renumber (car mp) 0 n 0 (map)))
-               (new-lines (emit-lines c (car mp) (cdr mp) nm 0 nil))
-               (new-outs (remap-outs out-regs nm nil)))
-          (if (or (null new-lines) (and (null new-outs) (not (null out-regs))))
+        (let ((dm (dt-map dtypes (map))))
+          (if (null lines)
             (make-ltfused lines out-regs 0)
-            (make-ltfused new-lines new-outs (length fs)))))))
+            (let* ((ix (index-lines lines 0 (map) (map) (map) (map) dm (map) 0))
+                   (n (at ix 6))
+                   (c (make-lc (car ix) (bump-outs out-regs (cadr ix)) (at ix 2) (at ix 3) n hm (at ix 4)))
+                   (fs (scan-fusions c 0 (at ix 5) (map) nil)))
+              (if (null fs)
+                (make-ltfused lines out-regs 0)
+                (let* ((mp (fusion-maps fs (map) (map)))
+                       (nm (renumber (car mp) 0 n 0 (map)))
+                       (new-lines (emit-lines c (car mp) (cdr mp) nm 0 nil))
+                       (new-outs (remap-outs out-regs nm nil)))
+                  (if (or (null new-lines) (and (null new-outs) (not (null out-regs))))
+                    (make-ltfused lines out-regs 0)
+                    (make-ltfused new-lines new-outs (length fs)))))))))))
 
   ;; Fuses GEMM + bias + activation plan-line chains into LT_GEMM ops (see fuse-plan-lines-typed). hints is a
   ;; list of (kernel-id . epilogue) pairs naming KERNEL_LAUNCH kernels y[i] = act(x[i] + bias[i % N]) with

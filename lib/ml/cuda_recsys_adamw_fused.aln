@@ -137,13 +137,10 @@
   ;; Join lines with newline separators.
   (def- join-nl ((ls (list str))) -> str (if (null ls) "" (string-join ls "\n")))
 
-  ;; Tail-recursive range builder concatenating (f i) for i in [lo, hi).
-  (def- lfor-acc ((i i64) (hi i64) (f (fn (i64) (list str))) (acc (list str))) -> (list str)
-    (if (fx>= i hi) (reverse acc)
-      (lfor-acc (fx+ i 1) hi f (append (reverse (funcall f i)) acc))))
-  ;; Map-append helper for integer index ranges [lo, hi).
-  (def- lfor ((lo i64) (hi i64) (f (fn (i64) (list str)))) -> (list str)
-    (lfor-acc lo hi f nil))
+  ;; Concatenate f(i) for i below hi downward onto the final tail, reversing no lines.
+  ;; @opt-hot
+  (def- lfor ((hi i64) (f (fn (i64) (list str))) (acc (list str))) -> (list str)
+    (if (fx<= hi 0) acc (lfor (fx- hi 1) f (append (funcall f (fx- hi 1)) acc))))
   ;; Count occurrences of "bra.uni" in emitted PTX (must be 0).
   (def faw-bra-uni-count ((ptx str)) -> i64 (_cu/count-sub-lp ptx "bra.uni" 0 0))
   ;; PTX header matching target arch (sm_80 -> 7.8, sm_90 -> 8.0 for native FP8 cvt).
@@ -154,24 +151,21 @@
             ".address_size 64" "")))
   ;; Emit Alien runtime pointer+length parameter pairs.
   (def- ptr-params ((names (list str))) -> (list str)
-    (lfor 0 (len names) (lambda ((i i64))
-      (let ((nm (at names i)))
-        (list (cat "  .param .u64 p_" nm "_ptr,")
-              (cat "  .param .u64 p_" nm "_len,"))))))
+    (if (null names) nil
+      (cons (cat "  .param .u64 p_" (car names) "_ptr,")
+            (cons (cat "  .param .u64 p_" (car names) "_len,") (ptr-params (cdr names))))))
 
   ;; Emit trailing scalar parameters (last parameter omits trailing comma).
   (def- scalar-params ((specs (list (pair str str)))) -> (list str)
-    (let ((m (len specs)))
-      (lfor 0 m (lambda ((i i64))
-        (let* ((sp (at specs i))
-               (sep (if (fx= i (fx- m 1)) "" ",")))
-          (list (cat "  .param ." (car sp) " p_" (cdr sp) sep)))))))
+    (if (null specs) nil
+      (cons (cat "  .param ." (car (car specs)) " p_" (cdr (car specs)) (if (null (cdr specs)) "" ","))
+            (scalar-params (cdr specs)))))
   ;; Load pointer+length pairs into %rd(base+i) and %rd(base+len(names)+i).
   (def- ld-ptrs ((names (list str)) (base i64)) -> (list str)
     (let ((k (len names)))
-      (lfor 0 k (lambda ((i i64))
+      (lfor k (lambda ((i i64))
         (let ((nm (at names i)))
-          (u/il (cat "ld.param.u64 %rd" (str (fx+ base i)) ", [p_" nm "_ptr]|ld.param.u64 %rd" (str (fx+ base (fx+ k i))) ", [p_" nm "_len]")))))))
+          (u/il (cat "ld.param.u64 %rd" (str (fx+ base i)) ", [p_" nm "_ptr]|ld.param.u64 %rd" (str (fx+ base (fx+ k i))) ", [p_" nm "_len]")))) nil)))
 
   ;; Check blockDim == (bx, 1, 1) and initialize %p0 fail-closed trap flag.
   (def- chk-block ((bx i64)) -> (list str)
@@ -307,14 +301,14 @@
           (if (eq gdt 'f32)
             (append
               (list "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd26];")
-              (lfor 0 4 (lambda ((j i64)) (gnorm-acc-1 (cat "%f" (str j))))))
+              (lfor 4 (lambda ((j i64)) (gnorm-acc-1 (cat "%f" (str j)))) nil))
             (append
               (list "  ld.global.v4.u32 {%r12, %r13, %r14, %r15}, [%rd26];")
               (unpack-half2-f32 gdt "%r12" "%f0" "%f1")
               (unpack-half2-f32 gdt "%r13" "%f2" "%f3")
               (unpack-half2-f32 gdt "%r14" "%f4" "%f5")
               (unpack-half2-f32 gdt "%r15" "%f6" "%f7")
-              (lfor 0 8 (lambda ((j i64)) (gnorm-acc-1 (cat "%f" (str j)))))))
+              (lfor 8 (lambda ((j i64)) (gnorm-acc-1 (cat "%f" (str j)))) nil)))
           (u/il (cat "add.u64 %rd24, %rd24, %rd22; bra L_GN_VL|L_GN_VT:|shl.b64 %rd24, %rd23, " (str vsh) "; add.u64 %rd24, %rd24, %rd21; bra L_GN_SL|"
                      "L_GN_SCAL:|mov.u64 %rd24, %rd21|L_GN_SL:|setp.ge.u64 %p3, %rd24, %rd20; @%p3 bra L_GN_RED|shl.b64 %rd25, %rd24, " (str esh)
                      "; add.u64 %rd26, %rd0, %rd25"))
@@ -440,7 +434,7 @@
                    "add.u64 %rd26, %rd2, %rd25; ld.global.v4.f32 {%f8, %f9, %f10, %f11}, [%rd26]|"
                    "add.u64 %rd26, %rd3, %rd25; ld.global.v4.f32 {%f12, %f13, %f14, %f15}, [%rd26]|@%p14 bra L_SV_STORE|shl.b64 %rd27, %rd24, " (str gsh) "; add.u64 %rd26, %rd1, %rd27"))
         (ld-grad4-f32 gdt "%rd26")
-        (lfor 0 4 (lambda ((j i64)) (adamw-math-1 j)))
+        (lfor 4 (lambda ((j i64)) (adamw-math-1 j)) nil)
         (u/il (cat "L_SV_STORE:|add.u64 %rd26, %rd6, %rd25; st.global.v4.f32 [%rd26], {%f0, %f1, %f2, %f3}|"
                    "add.u64 %rd26, %rd7, %rd25; st.global.v4.f32 [%rd26], {%f8, %f9, %f10, %f11}|"
                    "add.u64 %rd26, %rd8, %rd25; st.global.v4.f32 [%rd26], {%f12, %f13, %f14, %f15}|@!%p10 bra L_SV_NO_BF16|"
