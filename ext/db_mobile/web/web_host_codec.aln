@@ -1,7 +1,7 @@
 ;;; Pure-Alien Wasm32 host binary codecs, CRC32C, ADMP/ADMK/ADMT/ADMD/ADMF/ADMN/ADML/ADMS/ADMB/ADRS
 ;;; validators, and error/option classifiers for the AlienDB Mobile Web SDK.
 (module web_host_codec
-  (export write-u32-le! copy-b! canon-i61-ok-p canon-i61-val
+  (export write-u32-le! copy-b! copy-label canon-i61-ok-p canon-i61-val
           web-crc32c-update web-error-code-id web-abi-err-id web-seal-err-id web-err-str
           web-proto-query web-parse-opt web-admp-validate web-admp-frame web-check-str
           web-encode-name web-is-protected-file web-parse-log-seq web-seg-kind web-check-adml-frame
@@ -30,10 +30,7 @@
 
   ;; Write a 32-bit unsigned little-endian integer v to ptr+off.
   (def write-u32-le! ((ptr int) (off i64) (v i64)) -> i64 !ffi
-    (ffi-write-u8 ptr off (fxand v 255))
-    (ffi-write-u8 ptr (fx+ off 1) (fxand (fxshr v 8) 255))
-    (ffi-write-u8 ptr (fx+ off 2) (fxand (fxshr v 16) 255))
-    (ffi-write-u8 ptr (fx+ off 3) (fxand (fxshr v 24) 255))
+    (ffi-write-i32 ptr off (fx- (fxxor (fxand v 4294967295) 2147483648) 2147483648))
     0)
 
   ;; Copy n bytes from src+soff into dst+doff (shared by the ctl, OPFS and segment modules).
@@ -50,10 +47,7 @@
 
   ;; Decode a canonical signed 61-bit LE integer at ptr+off (caller verified canon-i61-ok-p).
   (def canon-i61-val ((ptr int) (off i64)) -> i64 !ffi
-    (let ((lo (ffi-read-u32 ptr off)) (hi (ffi-read-u32 ptr (fx+ off 4))))
-      (if (fx= (fxand hi 4026531840) 0)
-        (fxor lo (fxshl hi 32))
-        (fx+ -1152921504606846976 (fxor lo (fxshl (fxand hi 268435455) 32))))))
+    (ffi-read-i64-fx ptr off))
 
   ;; True iff byte b is a UTF-8 continuation byte (0x80..0xBF).
   (def- utf8-cont-p ((b i64)) -> bool
@@ -137,100 +131,101 @@
         ((fx= s32 0) (ffi-crc32c ptr n))
         (t (ffi-crc32c-update s32 ptr n)))))
 
-  ;; Map an ADMR status code to a dense error-code ID matching step_codec.aln, engine.aln, and query.aln.
+  ;; Compile numeric status IDs into a byte-indexed literal.
+  (defmacro bytes (&rest ids)
+    (let ((go (lambda (self xs acc)
+                (if (null xs) (bytes-concat (reverse acc))
+                  (self self (cdr xs) (cons (bytes-byte (car xs)) acc))))))
+      (go go ids nil)))
+
+  ;; Dense ADMR status groups, indexed by the low part of the wire code; 21 is the protocol-error fallback.
   (def web-error-code-id ((status i64)) -> i64
     (cond
-      ((or (fx= status 901) (fx= status 910) (fx= status 101) (fx= status 201) (fx= status 202)) 1)
-      ((or (fx= status 902) (fx= status 903) (fx= status 106) (fx= status 206)) 2)
-      ((fx= status 904) 3) ((fx= status 905) 4) ((fx= status 906) 5) ((fx= status 907) 6) ((fx= status 908) 7)
-      ((or (fx= status 909) (fx= status 105)) 8) ((fx= status 911) 9)
-      ((or (fx= status 912) (fx= status 103)) 10) ((fx= status 913) 11)
-      ((or (fx= status 914) (fx= status 112) (fx= status 207) (and (fx>= status 401) (fx<= status 412))) 12)
-      ((fx= status 102) 13) ((fx= status 104) 14) ((or (fx= status 107) (fx= status 109)) 15)
-      ((fx= status 108) 16) ((fx= status 110) 17) ((or (fx= status 111) (fx= status 1)) 18)
-      ((or (fx= status 113) (fx= status 203) (fx= status 204) (fx= status 205)) 19)
-      ((fx= status 114) 20) (t 21)))
+      ((and (fx>= status 101) (fx<= status 114))
+       (byte (bytes 1 13 10 14 8 2 15 16 15 17 18 12 19 20) (fx- status 101)))
+      ((and (fx>= status 201) (fx<= status 207)) (byte (bytes 1 1 19 19 19 2 12) (fx- status 201)))
+      ((and (fx>= status 401) (fx<= status 412)) 12)
+      ((and (fx>= status 901) (fx<= status 914))
+       (byte (bytes 1 2 2 3 4 5 6 7 8 1 9 10 11 12) (fx- status 901)))
+      ((fx= status 1) 18)
+      (t 21)))
 
   ;; Map a negative Wasm engine ABI error code (-1..-9) to a dense error ID (0..7, or 8 unknown).
   (def web-abi-err-id ((rc i64)) -> i64
-    (cond
-      ((fx= rc -1) 0) ((fx= rc -2) 1) ((fx= rc -4) 2) ((fx= rc -5) 3)
-      ((fx= rc -6) 4) ((fx= rc -7) 5) ((fx= rc -8) 6) ((fx= rc -9) 7) (t 8)))
+    (if (and (fx>= rc -9) (fx<= rc -1)) (byte (bytes 0 1 8 2 3 4 5 6 7) (fx- -1 rc)) 8))
 
   ;; Map a negative Wasm seal FFI error code to a dense error class ID (0..5).
   (def web-seal-err-id ((rc i64)) -> i64
     (cond
-      ((or (fx= rc -1) (fx= rc -18)) 0)
-      ((or (fx= rc -2) (fx= rc -3) (fx= rc -6) (fx= rc -19)) 1)
-      ((or (fx= rc -7) (fx= rc -8) (fx= rc -20)) 2)
-      ((or (fx= rc -104) (fx= rc -105)) 3)
-      ((or (fx= rc -101) (fx= rc -102) (fx= rc -103)) 4)
+      ((and (fx>= rc -20) (fx<= rc -1)) (byte (bytes 0 1 1 5 5 1 2 2 5 5 5 5 5 5 5 5 5 0 1 2) (fx- -1 rc)))
+      ((and (fx>= rc -105) (fx<= rc -101)) (if (fx<= rc -104) 3 4))
       (t 5)))
 
-  ;; Return ADMR status error code string for id 0..21.
-  (def- status-err-name ((id i64)) -> str
-    (cond
-      ((fx= id 1) "bad-argument") ((fx= id 2) "invalid-state") ((fx= id 3) "unsupported-profile")
-      ((fx= id 4) "durability-unavailable") ((fx= id 5) "schema-too-new") ((fx= id 6) "schema-older")
-      ((fx= id 7) "index-unavailable") ((fx= id 8) "handle-poisoned") ((fx= id 9) "duplicate-key")
-      ((fx= id 10) "not-found") ((fx= id 11) "busy") ((fx= id 12) "database-corrupt")
-      ((fx= id 13) "schema-error") ((fx= id 14) "read-only") ((fx= id 15) "maintenance-required")
-      ((fx= id 16) "persist-backlog") ((fx= id 17) "storage-full") ((fx= id 18) "capacity-exceeded")
-      ((fx= id 19) "limit-exceeded") ((fx= id 20) "internal-error") (t "protocol-error")))
+  ;; Pack one vocabulary as a u16 offset directory followed by contiguous UTF-8. Last entry is the fallback.
+  (defmacro labels (&rest texts)
+    (let ((go (lambda (self xs off acc)
+                (let ((next (cons (cat (bytes-byte (fxand off 255)) (bytes-byte (fxshr off 8))) acc)))
+                  (if (null xs) (bytes-concat (reverse next))
+                    (self self (cdr xs) (+ off (len (car xs))) next))))))
+      (cat (go go texts (* 2 (+ 1 (len texts))) nil) (bytes-concat texts))))
 
-  ;; Return ADMP protocol error message for code 1..16.
-  (def- proto-err-msg ((c i64)) -> str
-    (cond
-      ((fx= c 1) "admp: message over the size limit") ((fx= c 2) "admp: bad message length")
-      ((fx= c 3) "admp: bad magic") ((fx= c 4) "admp: unsupported version")
-      ((fx= c 5) "admp: CRC32C mismatch") ((fx= c 6) "admp: unknown operation or status")
-      ((fx= c 7) "admp: truncated value") ((fx= c 8) "admp: unknown value tag")
-      ((fx= c 9) "admp: integer outside the signed 61-bit range") ((fx= c 10) "admp: non-finite f64")
-      ((fx= c 11) "admp: string is not valid UTF-8") ((fx= c 12) "admp: list longer than 65,536 values")
-      ((fx= c 13) "admp: nesting deeper than 8 levels") ((fx= c 14) "admp: decoding would exceed the heap budget")
-      ((fx= c 15) "admp: trailing bytes after the body") ((fx= c 16) "admp: unencodable value")
-      (t "admp: protocol error")))
+  ;; Decode a trusted literal's u16 byte offset.
+  (def- label-off ((s str) (i i64)) -> i64
+    (fx+ (byte s i) (fxshl (byte s (fx+ i 1)) 8)))
 
-  ;; Return "code|message" for ABI error code rc (-1..-9).
-  (def- abi-err-text ((rc i64)) -> str
-    (let ((id (web-abi-err-id rc)))
-      (cond
-        ((fx= id 0) "handle-poisoned|bad handle") ((fx= id 1) "bad-argument|invalid buffer span")
-        ((fx= id 2) "bad-argument|integer outside i61 range") ((fx= id 3) "protocol-error|no response pending")
-        ((fx= id 4) "protocol-error|response still pending") ((fx= id 5) "handle-poisoned|handle is poisoned")
-        ((fx= id 6) "locked|handle busy") ((fx= id 7) "capacity-exceeded|handle table full")
-        (t "protocol-error|unexpected ABI error"))))
+  ;; Copy the indexed label directly to the host without allocating a substring.
+  (def- label ((out int) (cap i64) (id i64) (s str)) -> i64 !ffi
+    (let* ((last (fx- (byte s 0) 4))
+           (i (if (or (fx< id 0) (fx>= id (fxshr last 1))) last (fx* id 2)))
+           (start (label-off s i)) (n (fx- (label-off s (fx+ i 2)) start)))
+      (if (or (fx> n cap) (ffi-ptr-null? out)) -1
+        (progn
+          (copy-label out s start 0 n)
+          n))))
 
-  ;; Return "code|message" for seal error code rc.
-  (def- seal-err-text ((rc i64)) -> str
-    (let ((id (web-seal-err-id rc)))
-      (cond
-        ((fx= id 0) "unsupported-profile|unsupported seal cipher suite or domain")
-        ((fx= id 1) "wrong-key|invalid or wrong key")
-        ((fx= id 2) "auth-failed|authentication or rollback check failed")
-        ((fx= id 3) "capacity-exceeded|seal capacity exceeded")
-        ((fx= id 4) "bad-argument|invalid seal FFI argument")
-        (t "database-corrupt|sealed data corrupt"))))
+  ;; Copy a checked literal span with no terminator.
+  (def copy-label ((out int) (s str) (off i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn
+        (ffi-write-u8 out i (byte s (fx+ off i)))
+        (copy-label out s off (fx+ i 1) n))))
 
   ;; Write UTF-8 code/label string to out[0..cap) for kind 0=status, 1=proto, 2=abi, 3=seal, 4=mode, 5=cls, 6=ed,
   ;; 7=OPFS lifecycle plan error (op 20 err / act 8 index).
   (def web-err-str ((kind i64) (code i64) (out int) (cap i64)) -> i64 !ffi
-    (write-bytes-fit out cap
-      (cond
-        ((fx= kind 0) (status-err-name (web-error-code-id code)))
-        ((fx= kind 1) (proto-err-msg code))
-        ((fx= kind 2) (abi-err-text code))
-        ((fx= kind 3) (seal-err-text code))
-        ((fx= kind 4) (cond ((fx= code 0) "none") ((fx= code 1) "normal") ((fx= code 2) "full") (t "unknown")))
-        ((fx= kind 5)
-         (cond ((fx= code 0) "none") ((fx= code 1) "termination-safe") ((fx= code 2) "power-safe") (t "unknown")))
-        ((fx= kind 6)
-         (cond ((fx= code 0) "destroying") ((fx= code 1) "unreadable-metadata") ((fx= code 2) "stable")
-               ((fx= code 3) "unstable") ((fx= code 4) "corrupt") ((fx= code 5) "garbage") (t "corrupt")))
-        ((fx= kind 7)
-         (cond ((fx= code 2) "exists") ((fx= code 3) "not-found") ((fx= code 4) "database-corrupt")
-               ((fx= code 5) "durability-unavailable") (t "persist-failed")))
-        (t "protocol-error"))))
+    (cond
+      ((fx= kind 1)
+       (label out cap (if (fx> code 0) (fx- code 1) -1)
+              (labels "admp: message over the size limit" "admp: bad message length" "admp: bad magic"
+                      "admp: unsupported version" "admp: CRC32C mismatch" "admp: unknown operation or status"
+                      "admp: truncated value" "admp: unknown value tag" "admp: integer outside the signed 61-bit range"
+                      "admp: non-finite f64" "admp: string is not valid UTF-8" "admp: list longer than 65,536 values"
+                      "admp: nesting deeper than 8 levels" "admp: decoding would exceed the heap budget"
+                      "admp: trailing bytes after the body" "admp: unencodable value" "admp: protocol error")))
+      ((fx= kind 2)
+       (label out cap (web-abi-err-id code)
+              (labels "handle-poisoned|bad handle" "bad-argument|invalid buffer span"
+                      "bad-argument|integer outside i61 range" "protocol-error|no response pending"
+                      "protocol-error|response still pending" "handle-poisoned|handle is poisoned"
+                      "locked|handle busy" "capacity-exceeded|handle table full"
+                      "protocol-error|unexpected ABI error")))
+      ((fx= kind 3)
+       (label out cap (web-seal-err-id code)
+              (labels "unsupported-profile|unsupported seal cipher suite or domain" "wrong-key|invalid or wrong key"
+                      "auth-failed|authentication or rollback check failed" "capacity-exceeded|seal capacity exceeded"
+                      "bad-argument|invalid seal FFI argument" "database-corrupt|sealed data corrupt")))
+      ((fx= kind 4) (label out cap code (labels "none" "normal" "full" "unknown")))
+      ((fx= kind 5) (label out cap code (labels "none" "termination-safe" "power-safe" "unknown")))
+      ((fx= kind 6) (label out cap code (labels "destroying" "unreadable-metadata" "stable" "unstable"
+                                               "corrupt" "garbage" "corrupt")))
+      ((fx= kind 7) (label out cap (if (fx>= code 2) (fx- code 2) -1) (labels "exists" "not-found" "database-corrupt"
+                                                       "durability-unavailable" "persist-failed")))
+      (t (label out cap (if (fx= kind 0) (fx- (web-error-code-id code) 1) -1)
+                (labels "bad-argument" "invalid-state" "unsupported-profile" "durability-unavailable"
+                        "schema-too-new" "schema-older" "index-unavailable" "handle-poisoned" "duplicate-key"
+                        "not-found" "busy" "database-corrupt" "schema-error" "read-only" "maintenance-required"
+                        "persist-backlog" "storage-full" "capacity-exceeded" "limit-exceeded" "internal-error"
+                        "protocol-error")))))
 
   ;; Dispatch protocol scalar queries: 0=admq_wasm_budget, 1=admq_op_valid, 2=admr_status_valid, 3=durability_valid.
   (def web-proto-query ((kind i64) (a i64) (b i64)) -> i64

@@ -1,6 +1,6 @@
 ;;; Pure-Alien Wasm32 unified ADMP-value control dispatcher (`adm_web_ctl`) for AlienDB Mobile Web SDK.
 ;;; Reads raw Mv argument lists in-place from linear memory (zero GC copy for 64 KiB ADMN slots),
-;;; dispatches all 34 probe/codec/OPFS/policy/planner/protocol/stats ops, and encodes Mv or MvRec responses into out.
+;;; dispatches probe/codec/OPFS/policy/planner/protocol/stats/seal ops, and encodes Mv or MvRec responses into out.
 (module web_host_ctl
   (export web-ctl web-ctl-i)
   (import web_host_codec :as wc)
@@ -34,19 +34,12 @@
 
   ;; Return byte offset of element idx inside MvList at ptr[list-off..end), or -1 if OOB/truncated.
   (def- mv-at ((ptr int) (end i64) (list-off i64) (idx i64)) -> i64 !ffi
-    (if (or (fx< list-off 0) (fx> (fx+ list-off 5) end) (not (fx= (ffi-read-u8 ptr list-off) 7)))
-      -1
-      (let ((cnt (ffi-read-u32 ptr (fx+ list-off 1))))
-        (if (or (fx< idx 0) (fx>= idx cnt))
-          -1
-          (let ((r (mv-skip-n ptr end (fx+ list-off 5) idx 0)))
-            (if (and (fx>= r 0) (fx< r end)) r -1))))))
+    (if (or (fx< idx 0) (not (list-ge-p ptr end list-off (fx+ idx 1)))) -1
+      (let ((r (mv-skip-n ptr end (fx+ list-off 5) idx 0))) (if (fx< r end) r -1))))
 
   ;; Read tag-3 i64 at ptr[off..end), or fb if not an i64.
   (def- mv-i64 ((ptr int) (end i64) (off i64) (fb i64)) -> i64 !ffi
-    (if (and (fx>= off 0) (fx<= (fx+ off 9) end) (fx= (ffi-read-u8 ptr off) 3) (wc/canon-i61-ok-p ptr (fx+ off 1)))
-      (wc/canon-i61-val ptr (fx+ off 1))
-      fb))
+    (if (mv-int-p ptr end off) (wc/canon-i61-val ptr (fx+ off 1)) fb))
 
   ;; Read the JS Number (MvF64) at ptr[off..end) as an int: sat = nil -> exactly integral |v| < 2^53 (-0 as 0);
   ;; sat = t -> v >= 0 truncated toward zero, saturating at U60_MAX (+Infinity too). NaN, other tags or OOB -> fb.
@@ -104,11 +97,7 @@
 
   ;; Return payload pointer for tag-5/6 at ptr[off..end), or 0 on null/other/OOB.
   (def- mv-sp-ptr ((ptr int) (end i64) (off i64)) -> int !ffi
-    (if (and (fx>= off 0) (fx<= (fx+ off 5) end)
-             (let ((tg (ffi-read-u8 ptr off))) (or (fx= tg 5) (fx= tg 6)))
-             (fx<= (ffi-read-u32 ptr (fx+ off 1)) (fx- end (fx+ off 5))))
-      (ffi-ptr-add ptr (fx+ off 5))
-      0))
+    (if (fx< (mv-sp-len ptr end off) 0) 0 (ffi-ptr-add ptr (fx+ off 5))))
 
   ;; Return byte length for tag-5/6 at ptr[off..end), or -1 on null/other/OOB.
   (def- mv-sp-len ((ptr int) (end i64) (off i64)) -> i64 !ffi
@@ -130,21 +119,28 @@
     (if (or (fx< p 0) (fx> (fx+ p 9) cap) (not (fixnump v))) -1
       (progn (ffi-write-u8 out p 3) (ffi-write-i64 out (fx+ p 1) v) (fx+ p 9))))
 
+  ;; Write the common five-byte list, record or u32 representation after checking the whole span.
+  (def- mw-word ((out int) (cap i64) (p i64) (tag i64) (v i64)) -> i64 !ffi
+    (if (or (fx< p 0) (fx> (fx+ p 5) cap)) -1
+      (progn
+        (ffi-write-u8 out p tag)
+        (wc/write-u32-le! out (fx+ p 1) v)
+        (fx+ p 5))))
+
   ;; Write MvList header (tag 7 + u32 cnt) at out+p; returns next offset or -1 on overflow.
   (def- mw-list ((out int) (cap i64) (p i64) (cnt i64)) -> i64 !ffi
-    (if (or (fx< p 0) (fx> (fx+ p 5) cap)) -1
-      (progn (ffi-write-u8 out p 7) (wc/write-u32-le! out (fx+ p 1) cnt) (fx+ p 5))))
+    (mw-word out cap p 7 cnt))
 
   ;; Write MvStr(5) or MvBytes(6) header + n copied bytes from src at out+p; returns next offset or -1.
   (def- mw-span ((out int) (cap i64) (p i64) (tag i64) (src int) (n i64)) -> i64 !ffi
     (if (or (fx< p 0) (fx< n 0) (fx> (fx+ p (fx+ 5 n)) cap)) -1
       (progn (ffi-write-u8 out p tag) (wc/write-u32-le! out (fx+ p 1) n)
-             (if (fx> n 0) (wc/copy-b! out (fx+ p 5) src 0 0 n) 0) (fx+ p (fx+ 5 n)))))
+             (wc/copy-b! out (fx+ p 5) src 0 0 n)
+             (fx+ p (fx+ 5 n)))))
 
   ;; Write MvRec header (tag 8 + u32 field count) at out+p; returns next offset or -1 on overflow.
   (def- mw-rec ((out int) (cap i64) (p i64) (cnt i64)) -> i64 !ffi
-    (if (or (fx< p 0) (fx> (fx+ p 5) cap)) -1
-      (progn (ffi-write-u8 out p 8) (wc/write-u32-le! out (fx+ p 1) cnt) (fx+ p 5))))
+    (mw-word out cap p 8 cnt))
 
   ;; Comma-separated MvRec key blob; adjacent runs back kv-items field lists (any substring hit is byte-exact).
   (defmacro key-blob ()
@@ -160,18 +156,13 @@
     (let ((off (string-find (key-blob) k 0)))
       (if (or (< off 0) (> (len k) 255)) (error (cat "web_host_ctl: unknown MvRec key " k)) (+ (* off 256) (len k)))))
 
-  ;; Copy key-blob bytes s[off..off+n) into out+p one byte at a time (zero allocation).
-  (def- copy-key! ((out int) (p i64) (s str) (off i64) (i i64) (n i64)) -> i64 !ffi
-    (if (fx>= i n)
-      0
-      (progn (ffi-write-u8 out (fx+ p i) (byte s (fx+ off i))) (copy-key! out p s off (fx+ i 1) n))))
-
   ;; Write key-blob literal id (from K; MvRec field key or constant value) as MvStr at out+p; returns next or -1.
   (def- mw-lit ((out int) (cap i64) (p i64) (id i64)) -> i64 !ffi
     (let ((n (fxand id 255)))
       (if (or (fx< p 0) (fx> (fx+ p (fx+ 5 n)) cap)) -1
         (progn (ffi-write-u8 out p 5) (wc/write-u32-le! out (fx+ p 1) n)
-               (copy-key! out (fx+ p 5) (key-blob) (fxshr id 8) 0 n) (fx+ p (fx+ 5 n))))))
+               (wc/copy-label (ffi-ptr-add out (fx+ p 5)) (key-blob) (fxshr id 8) 0 n)
+               (fx+ p (fx+ 5 n))))))
 
   ;; Return the byte length of the key starting at blob offset off before the next comma within rem bytes.
   (def- key-len ((s str) (off i64) (i i64) (rem i64)) -> i64
@@ -179,8 +170,7 @@
 
   ;; Write MvU32 (tag 9 + u32 LE, decoded as a JS Number) holding v in [0, 2^32) at out+p; returns next or -1.
   (def- mw-num ((out int) (cap i64) (p i64) (v int)) -> i64 !ffi
-    (if (or (not (fixnump v)) (fx< p 0) (fx> (fx+ p 5) cap) (fx< v 0) (fx> v 4294967295)) -1
-      (progn (ffi-write-u8 out p 9) (wc/write-u32-le! out (fx+ p 1) v) (fx+ p 5))))
+    (if (or (not (fixnump v)) (fx< v 0) (fx> v 4294967295)) -1 (mw-word out cap p 9 v)))
 
   ;; Write MvRec field k = MvInt v at out+p; returns next offset or -1.
   (def- kv-i64 ((out int) (cap i64) (p i64) (k i64) (v int)) -> i64 !ffi
@@ -250,13 +240,13 @@
         (let ((tot (fx+ 20 (fx+ edl (fx+ nml bdl)))))
           (ffi-zeroize! sc 20)
           (ffi-write-u8 sc 0 b0) (ffi-write-u8 sc 1 cls)
-          (ffi-write-u8 sc 4 (fxand edl 255)) (ffi-write-u8 sc 5 (fxshr edl 8))
-          (ffi-write-u8 sc 6 (fxand nml 255)) (ffi-write-u8 sc 7 (fxshr nml 8))
+          (ffi-write-u16 sc 4 edl)
+          (ffi-write-u16 sc 6 nml)
           (ffi-write-u64 sc 8 hb)
-          (ffi-write-u8 sc 16 (fxand bdl 255)) (ffi-write-u8 sc 17 (fxshr bdl 8))
-          (if (fx> edl 0) (wc/copy-b! sc 20 edp 0 0 edl) 0)
-          (if (fx> nml 0) (wc/copy-b! sc (fx+ 20 edl) nmp 0 0 nml) 0)
-          (if (fx> bdl 0) (wc/copy-b! sc (fx+ 20 (fx+ edl nml)) bdp 0 0 bdl) 0)
+          (ffi-write-u16 sc 16 bdl)
+          (wc/copy-b! sc 20 edp 0 0 edl)
+          (wc/copy-b! sc (fx+ 20 edl) nmp 0 0 nml)
+          (wc/copy-b! sc (fx+ 20 (fx+ edl nml)) bdp 0 0 bdl)
           (let ((rl (wc/web-rec-encode kind sc tot (ffi-ptr-add out 5) (fx- cap 5))))
             (if (fx< rl 1) -1 (progn (ffi-write-u8 out 0 6) (wc/write-u32-le! out 1 rl) (fx+ 5 rl))))))))
 
@@ -277,12 +267,10 @@
         (mw-null out cap 0)
         (let ((elen (fx+ 4 (fx+ edl nml)))
               (tmp (ffi-ptr-add sc 320)))
-          (ffi-write-u8 sc 0 (fxand edl 255))
-          (ffi-write-u8 sc 1 (fxshr edl 8))
-          (ffi-write-u8 sc 2 (fxand nml 255))
-          (ffi-write-u8 sc 3 (fxshr nml 8))
-          (if (fx> edl 0) (wc/copy-b! sc 4 edp 0 0 edl) 0)
-          (if (fx> nml 0) (wc/copy-b! sc (fx+ 4 edl) nmp 0 0 nml) 0)
+          (ffi-write-u16 sc 0 edl)
+          (ffi-write-u16 sc 2 nml)
+          (wc/copy-b! sc 4 edp 0 0 edl)
+          (wc/copy-b! sc (fx+ 4 edl) nmp 0 0 nml)
           (cond
             ((not (fx= (wc/web-rec-decode kind bp bl sc elen tmp 512) 0))
              (mw-null out cap 0))
@@ -331,9 +319,9 @@
           (ffi-zeroize! pkt 32)
           (wc/write-u32-le! pkt 0 fl) (ffi-write-u8 pkt 4 (fxand ac 255)) (ffi-write-u8 pkt 5 (fxand scl 255))
           (ffi-write-u8 pkt 6 edl) (ffi-write-u8 pkt 7 nml) (ffi-write-u64 pkt 8 l1sz)
-          (ffi-write-u8 pkt 16 (fxand dl 255)) (ffi-write-u8 pkt 17 (fxshr dl 8))
-          (ffi-write-u8 pkt 18 (fxand cl 255)) (ffi-write-u8 pkt 19 (fxshr cl 8))
-          (ffi-write-u8 pkt 20 (fxand tl 255)) (ffi-write-u8 pkt 21 (fxshr tl 8))
+          (ffi-write-u16 pkt 16 dl)
+          (ffi-write-u16 pkt 18 cl)
+          (ffi-write-u16 pkt 20 tl)
           (ffi-write-u8 pkt 22 (if h0 1 0)) (ffi-write-u8 pkt 23 (if h1 1 0))
           (if (and (fx>= l1l 6) (fx<= l1l 404)) (progn (wc/copy-b! pkt 24 l1p 0 0 6) (ffi-write-u8 pkt 30 1) 0) 0)
           (let* ((p 32)
@@ -400,16 +388,14 @@
         ((fx>= k 10) fcur)
         ((or (fx< v 0) (fx> v (if (fx= k 0) 5 255))) -1)
         (t (ffi-write-u8 dst (fx+ o k) v)
-           (pack-ed-fields in n (mv-skip in n fcur 0) (fx+ k 1) dst o)))))
+           (pack-ed-fields in n (fx+ fcur 9) (fx+ k 1) dst o)))))
 
   ;; Pack the cnt (>= 10)-field edition MvLists at cur into 12B structs at dst in one forward pass (fields read in
   ;; place, fields past 10 skipped once); returns the cursor past the list or -1.
   (def- pack-eds-loop ((in int) (n i64) (cur i64) (i i64) (cnt i64) (dst int)) -> i64 !ffi
     (cond
       ((fx>= i cnt) cur)
-      ((or (fx< cur 0) (fx> (fx+ cur 5) n) (not (fx= (ffi-read-u8 in cur) 7))
-           (fx< (ffi-read-u32 in (fx+ cur 1)) 10))
-       -1)
+      ((not (list-ge-p in n cur 10)) -1)
       (t
        (let ((f (pack-ed-fields in n (fx+ cur 5) 0 dst (fx* i 12))))
          (pack-eds-loop in n (mv-skip-n in n f (fx- (ffi-read-u32 in (fx+ cur 1)) 10) 1) (fx+ i 1) cnt dst)))))
@@ -552,8 +538,8 @@
   ;; Dispatch ops 0..10 (ABI probe, strings, enums, scalar queries, ADML frame check).
   (def- ctl-lo ((op i64) (in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
     (cond
-      ;; Op 0: ABI 8 requires OPEN segment reads and batched replay (38/39); 23 is retired.
-      ((fx= op 0) (mw-num out cap 0 8))
+      ;; Op 0: ABI 9 requires seal FFI header framing in addition to OPEN reads and batched replay.
+      ((fx= op 0) (mw-num out cap 0 9))
       ((fx= op 1)
        (let ((rl (wc/web-err-str (arg-int in n 0 -1) (arg-int in n 1 0) (ffi-ptr-add out 5) (fx- cap 5))))
          (if (fx< rl 0) -1 (progn (ffi-write-u8 out 0 5) (wc/write-u32-le! out 1 rl) (fx+ 5 rl)))))
@@ -703,10 +689,7 @@
 
   ;; Resolve string enum kind at ptr[off..end) via web-rpc-enum; returns enum >= 0 or -1.
   (def- mv-enum ((kind i64) (ptr int) (end i64) (off i64)) -> i64 !ffi
-    (if (and (fx>= off 0) (fx<= (fx+ off 5) end) (fx= (ffi-read-u8 ptr off) 5))
-      (let ((n (ffi-read-u32 ptr (fx+ off 1))))
-        (if (fx<= n (fx- end (fx+ off 5))) (wr/web-rpc-enum kind (ffi-ptr-add ptr (fx+ off 5)) n) -1))
-      -1))
+    (if (mv-str-p ptr end off) (wr/web-rpc-enum kind (ffi-ptr-add ptr (fx+ off 5)) (ffi-read-u32 ptr (fx+ off 1))) -1))
 
   ;; Copy k consecutive raw Mv values starting at in[off] into out+p as one span; returns new p or -1 on
   ;; error/overflow.
@@ -937,13 +920,48 @@
           (kv-items in n (if sp (fx+ s2 5) -2)
                     (K "cutLsn,nextLsn,manifestGen,activeLogSeq,liveBytes,dirtySubscriptions") out cap p)))))
 
+  ;; Encode a seal prefix: Q = u60, I = u32, L = slot length, M = replay mode, S = salt24, N = counted name.
+  ;; Only fixed layouts reach this cursor. The longest is 24 + 4 + 16 * 32 = 540 bytes.
+  (def- seal-fields ((in int) (n i64) (cur i64) (fmt str) (i i64) (cnt i64) (sc int) (p i64)) -> i64 !ffi
+    (if (fx= i cnt)
+      (if (fx= cur n) p -1)
+      (let* ((k (byte fmt i)) (q (fx= k 81)) (name (fx= k 78)))
+        (if (not (or name (fx= k 83)))
+          (let ((v (if q (mv-int in n cur -1) (mv-f64-int in n cur nil -1)))
+                (mx (cond (q (dbt/DB-U60-MAX)) ((fx= k 76) 65536) ((fx= k 77) 2) (t 4294967295))))
+            (if (or (fx< v 0) (fx> v mx)) -1
+              (progn
+                (if q (ffi-write-u64 sc p v) (wc/write-u32-le! sc p v))
+                (seal-fields in n (fx+ cur 9) fmt (fx+ i 1) cnt sc (fx+ p (if q 8 4))))))
+          (let* ((l (mv-sp-len in n cur)) (dst (if name (fx+ p 4) p)))
+            (if (or (fx< l 0) (not (fx= (ffi-read-u8 in cur) (if name 5 6)))
+                    (if name (fx> l 64) (not (fx= l 24)))) -1
+              (progn
+                (if name (wc/write-u32-le! sc p l) 0)
+                (wc/copy-b! sc dst in (fx+ cur 5) 0 l)
+                (seal-fields in n (fx+ (fx+ cur 5) l) fmt (fx+ i 1) cnt sc (fx+ dst l)))))))))
+
+  ;; Ops 40..43,45..47: manifest seal/select, segment seal/open, frame seal, WAL replay and sync seal.
+  ;; Check exact arity (manifest count follows 5 list + 5 span + 24 salt bytes) before publishing any output.
+  (def- seal-prefix ((op i64) (in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
+    (let* ((fmt (cond ((fx= op 40) "SIQSQSQSQSQSQSQSQSQSQSQSQSQSQSQSQS") ((fx= op 41) "LL")
+                      ((fx= op 42) "SIN") ((fx= op 43) "N") ((fx= op 45) "QSQQI")
+                      ((fx= op 46) "QSQQQQMI") (t "S")))
+           (cnt (if (list-ge-p in n 0 1) (ffi-read-u32 in 1) 0)))
+      (if (or (fx= cnt 0) (fx> cnt (len fmt))
+              (not (fx= cnt (if (fx= op 40) (fx+ 2 (fx* 2 (mv-f64-int in n 34 nil -1))) (len fmt)))))
+        -1
+        (mw-span out cap 0 6 sc (seal-fields in n 5 fmt 0 cnt sc 0)))))
+
   ;; Fast-path integer control dispatch (0..3: proto-query; parse-opt lives in ctl ops 34/37).
   (def web-ctl-i ((kind i64) (a i64) (b i64)) -> i64
-    (if (and (fx>= kind 0) (fx<= kind 3)) (wc/web-proto-query kind a b) -1))
+    (wc/web-proto-query kind a b))
 
   ;; Scratch prefix bytes op may write (op 20 wipes its own variable-size plan); web-ctl zeroizes it on every return.
   (def- sc-used ((op i64)) -> i64
     (cond
+      ((fx= op 40) 540)
+      ((and (fx> op 40) (fx<= op 47) (not (fx= op 44))) 96)
       ((fx= op 19) 136320) ((fx= op 12) 832) ((fx= op 39) 20) ((fx= op 11) 512)
       ((or (fx= op 13) (fx= op 15) (fx= op 16) (fx= op 17)) 32) ((fx= op 3) 24) ((or (fx= op 10) (fx= op 24)) 16)
       (t 0)))
@@ -957,6 +975,7 @@
       ((fx<= op 38) (ctl-proto op in-ptr in-len out cap))
       ((fx= op 39) (ctl-replay in-ptr in-len sc out cap))
       ((fx= op 44) (shape-stats in-ptr in-len out cap))
+      ((fx<= op 47) (seal-prefix op in-ptr in-len sc out cap))
       (t -1)))
 
   ;; Unified C-ABI control entrypoint: decodes the op's MvList (op 44: the raw stats body, also an MvList) at
@@ -967,8 +986,8 @@
   ;; before returning (the host only wipes scratch after failed calls). The in, sc and out spans must be pairwise
   ;; non-overlapping: ops read input while writing scratch and output.
   (def web-ctl ((op i64) (in-ptr int) (in-len i64) (sc int) (out int) (cap i64)) -> i64 !ffi
-    (if (or (ffi-ptr-null? in-ptr) (ffi-ptr-null? sc) (ffi-ptr-null? out) (fx<= in-len 0) (fx< cap 16))
-      -1
-      (let ((r (ctl-route op in-ptr in-len sc out cap)))
+    (if (ffi-ptr-null? sc) -1
+      (let ((r (if (or (ffi-ptr-null? in-ptr) (ffi-ptr-null? out) (fx<= in-len 0) (fx< cap 16)) -1
+                 (ctl-route op in-ptr in-len sc out cap))))
         (ffi-zeroize! sc (sc-used op))
         r))))
