@@ -10,11 +10,19 @@
   ((plan c-ptr) (pllen u64) (mem c-ptr) (mlen u64) (ten c-ptr) (tlen u64) (pi c-ptr) (work c-ptr) (r1-ws u32)
    (diag c-ptr)) -> i32)
 
-;; Return the 16-byte-aligned slice of the static arena for slot, clearing the two structs as each run starts.
+;; Return the 16-byte-aligned slice of the static arena for slot when bytes fits its pinned extent, or 0.
 (def- arena-slot ((slot i64) (bytes i64)) -> int !ffi
-  (let ((p (ffi-ptr-add (x-arena) (at (vec 0 1152 1066128 7357728 7390768 7391344) slot))))
-    (if (fx>= slot 4) (ffi-memset p 0 bytes) nil)
-    p))
+  (if (or (fx< slot 0) (fx>= slot 6) (fx<= bytes 0))
+    0
+    (let* ((offs (vec 0 1152 1066128 7357728 7390768 7391344 7391360))
+           (off (at offs slot))
+           (cap (fx- (at offs (fx+ slot 1)) off))
+           (base (x-arena)))
+      (if (or (= base 0) (fx> bytes cap))
+        0
+        (let ((p (ffi-ptr-add base off)))
+          (if (fx>= slot 4) (ffi-memset p 0 bytes) nil)
+          p)))))
 
 ;; ILP32 ampk_validate_plan_full: size_t is u32.
 (def- plan-full ((plan int) (pllen i64) (mem int) (mlen i64) (ten int) (tlen i64) (pi int) (work int)
