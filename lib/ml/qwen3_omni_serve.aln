@@ -42,9 +42,11 @@
   ;; Helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Joins command tokens, unwraps results, zero-allocates (shared helpers of qwen3_omni_enc).
+  ;; Join command tokens.
   (def- j ((xs (list any))) -> str (oe/omni-j xs))
+  ;; Unwrap a runtime result with operation context.
   (def- ok! ((what str) (r (pair sym any))) -> any (oe/omni-ok! what r))
+  ;; Allocate a zero-filled runtime buffer.
   (def- zalloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try) (oe/omni-zalloc! sess dt n))
 
   ;; Repeats integer v n times.
@@ -73,7 +75,9 @@
 
   ;; Projection widths.
   (def- q-width ((c oe/OmniConfig)) -> i64 (fx* (oe/omniconfig-t-heads c) (oe/omniconfig-t-hd c)))
+  ;; Width of a single key or value projection.
   (def- kv-width ((c oe/OmniConfig)) -> i64 (fx* (oe/omniconfig-t-kv c) (oe/omniconfig-t-hd c)))
+  ;; Width of the packed attention projection.
   (def- qkv-width ((c oe/OmniConfig)) -> i64 (fx+ (q-width c) (fx* 2 (kv-width c))))
 
   ;; Thinker decoder layer tensor name.
@@ -88,21 +92,20 @@
   ;; Synthetic checkpoint (HF Qwen3-Omni names) for unit & parity tests
   ;; ---------------------------------------------------------------------------
 
-  ;; Expert specs e..ne-1 of layer l.
-  (def- expert-specs ((c oe/OmniConfig) (l i64) (e i64) (acc (list any))) -> (list any)
-    (if (fx>= e (oe/omniconfig-t-experts c))
-      acc
-      (let* ((d (oe/omniconfig-t-dim c)) (mf (oe/omniconfig-t-mffn c)) (pfx (cat "mlp.experts." (str e) ".")))
-        (expert-specs c l (fx+ e 1)
-                      (append acc (list (list (lname l (cat pfx "gate_proj.weight")) (list mf d) 0.0 0.02)
-                                        (list (lname l (cat pfx "up_proj.weight")) (list mf d) 0.0 0.02)
-                                        (list (lname l (cat pfx "down_proj.weight")) (list d mf) 0.0 0.01)))))))
+  ;; Prepend each expert triplet without copying any earlier layers or experts.
+  ;; @opt-hot
+  (def- expert-specs ((c oe/OmniConfig) (base str) (n i64) (acc (list any))) -> (list any)
+    (if (fx<= n 0) acc
+      (let* ((e (fx- n 1)) (pfx (cat base (str e) ".")) (d (oe/omniconfig-t-dim c)) (mf (oe/omniconfig-t-mffn c))
+             (down (cons (list (cat pfx "down_proj.weight") (list d mf) 0.0 0.01) acc))
+             (up (cons (list (cat pfx "up_proj.weight") (list mf d) 0.0 0.02) down)))
+        (expert-specs c base e (cons (list (cat pfx "gate_proj.weight") (list mf d) 0.0 0.02) up)))))
 
-  ;; Decoder layer specs l..n-1.
-  (def- lm-layer-specs ((c oe/OmniConfig) (l i64) (acc (list any))) -> (list any)
-    (if (fx>= l (oe/omniconfig-t-layers c))
-      acc
-      (let* ((d (oe/omniconfig-t-dim c)) (hd (oe/omniconfig-t-hd c))
+  ;; Count down so only the fixed nine-spec prefix is ever appended.
+  ;; @opt-hot
+  (def- lm-layer-specs ((c oe/OmniConfig) (n i64) (acc (list any))) -> (list any)
+    (if (fx<= n 0) acc
+      (let* ((l (fx- n 1)) (d (oe/omniconfig-t-dim c)) (hd (oe/omniconfig-t-hd c))
              (ps (list (list (lname l "input_layernorm.weight") (list d) 1.0 0.05)
                        (list (lname l "post_attention_layernorm.weight") (list d) 1.0 0.05)
                        (list (lname l "self_attn.q_proj.weight") (list (q-width c) d) 0.0 0.02)
@@ -112,7 +115,7 @@
                        (list (lname l "self_attn.q_norm.weight") (list hd) 1.0 0.05)
                        (list (lname l "self_attn.k_norm.weight") (list hd) 1.0 0.05)
                        (list (lname l "mlp.gate.weight") (list (oe/omniconfig-t-experts c) d) 0.0 0.05))))
-        (lm-layer-specs c (fx+ l 1) (expert-specs c l 0 (append acc ps))))))
+        (lm-layer-specs c l (append ps (expert-specs c (lname l "mlp.experts.") (oe/omniconfig-t-experts c) acc))))))
 
   ;; Writes a synthetic HF-layout Qwen3-Omni Thinker checkpoint to path: (ok . bytes).
   (def omni-make-random-checkpoint! ((sess rt/RtSession) (c oe/OmniConfig) (path str) (seed i64))
@@ -121,11 +124,10 @@
       (if (eq (car b) 'err)
         b
         (let* ((wid (cdr b)) (d (oe/omniconfig-t-dim c)) (v (oe/omniconfig-t-vocab c))
+               (tail (list (list "thinker.model.norm.weight" (list d) 1.0 0.05) (list "thinker.lm_head.weight" (list v d) 0.0 0.02)))
                (all (append (oe/omni-enc-param-specs c)
-                            (append (list (list "thinker.model.embed_tokens.weight" (list v d) 0.0 0.02))
-                                    (append (lm-layer-specs c 0 nil)
-                                            (list (list "thinker.model.norm.weight" (list d) 1.0 0.05)
-                                                  (list "thinker.lm_head.weight" (list v d) 0.0 0.02))))))
+                            (cons (list "thinker.model.embed_tokens.weight" (list v d) 0.0 0.02)
+                                  (lm-layer-specs c (oe/omniconfig-t-layers c) tail))))
                (_e (rt/rt-epoch-push sess))
                (r (xa-try (lambda ()
                             (oe/omni-gen-specs! sess wid all seed 0)
@@ -348,30 +350,29 @@
           (t (grid-pos r (fx+ cc 1) lh lw b
                        (list (cons b (nth 0 acc)) (cons (fx+ b r) (nth 1 acc)) (cons (fx+ b cc) (nth 2 acc)))))))
 
-  ;; Appends k consecutive indices i..i+k-1 to a reversed list.
-  (def- push-range ((i i64) (k i64) (acc (list i64))) -> (list i64)
-    (if (fx<= k 0) acc (push-range (fx+ i 1) (fx- k 1) (cons i acc))))
+  ;; Skip the image tokens while recording their indices, even for a truncated prompt.
+  (def- skip-image ((xs (list i64)) (i i64) (k i64) (acc (list i64))) -> (pair (list i64) (list i64))
+    (if (fx<= k 0) (cons xs acc) (skip-image (if xs (cdr xs) nil) (fx+ i 1) (fx- k 1) (cons i acc))))
 
-  ;; Walks prompt ids: st = (t h w audio-idx img-idx) reversed lists, cur = next text position.
-  (def- rope-walk ((c oe/OmniConfig) (ids (list i64)) (i i64) (cur i64) (lh i64) (lw i64) (st (list any))) -> (list any)
+  ;; Thread reversed axes separately instead of allocating a five-cell state per token.
+  ;; @opt-hot
+  (def- rope-walk ((c oe/OmniConfig) (ids (list i64)) (size i64) (i i64) (cur i64) (lh i64) (lw i64)
+                   (ts (list i64)) (hs (list i64)) (ws (list i64)) (audio (list i64)) (image (list i64))) -> (list any)
     (if (null ids)
-      (list st cur)
-      (let ((tk (car ids)))
+      (list (_cu/rev-onto ts (_cu/rev-onto hs (reverse ws))) (reverse audio) (reverse image) (fx- cur size))
+      (let ((tk (car ids)) (tt (cons cur ts)) (hh (cons cur hs)) (ww (cons cur ws)))
         (cond
           ((and (fx= tk (oe/omniconfig-vis-start c)) (not (null (cdr ids))) (fx= (car (cdr ids)) (oe/omniconfig-img-tok c)))
            (let* ((n (fx* lh lw)) (b (fx+ cur 1))
-                  (g (grid-pos 0 0 lh lw b (list (cons cur (nth 0 st)) (cons cur (nth 1 st)) (cons cur (nth 2 st))))))
-             (rope-walk c (_cu/drop-n (cdr ids) n) (fx+ i (fx+ 1 n)) (fx+ b (if (fx> lh lw) lh lw)) lh lw
-                        (list (nth 0 g) (nth 1 g) (nth 2 g) (nth 3 st) (push-range (fx+ i 1) n (nth 4 st))))))
-          (t (rope-walk c (cdr ids) (fx+ i 1) (fx+ cur 1) lh lw
-                        (list (cons cur (nth 0 st)) (cons cur (nth 1 st)) (cons cur (nth 2 st))
-                              (if (fx= tk (oe/omniconfig-audio-tok c)) (cons i (nth 3 st)) (nth 3 st)) (nth 4 st))))))))
+                  (g (grid-pos 0 0 lh lw b (list tt hh ww))) (im (skip-image (cdr ids) (fx+ i 1) n image)))
+             (rope-walk c (car im) size (fx+ i (fx+ 1 n)) (fx+ b (if (fx> lh lw) lh lw)) lh lw
+                        (car g) (nth 1 g) (nth 2 g) audio (cdr im))))
+          (t (rope-walk c (cdr ids) size (fx+ i 1) (fx+ cur 1) lh lw tt hh ww
+                        (if (fx= tk (oe/omniconfig-audio-tok c)) (cons i audio) audio) image))))))
 
   ;; (pos-3d-flat audio-indices image-indices rope-delta) for ids with an optional lh x lw merged image grid.
   (def omni-rope-index ((c oe/OmniConfig) (ids (list i64)) (lh i64) (lw i64)) -> (list any)
-    (let* ((w (rope-walk c ids 0 0 lh lw (list nil nil nil nil nil))) (st (car w)))
-      (list (append (reverse (nth 0 st)) (append (reverse (nth 1 st)) (reverse (nth 2 st))))
-            (reverse (nth 3 st)) (reverse (nth 4 st)) (fx- (nth 1 w) (length ids)))))
+    (if (null ids) (list nil nil nil 0) (rope-walk c ids (length ids) 0 0 lh lw nil nil nil nil nil)))
 
   ;; ---------------------------------------------------------------------------
   ;; Engine (static decode batch, paged BF16 KV, MRoPE deltas, CUDA Graph)

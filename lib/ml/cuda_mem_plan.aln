@@ -64,25 +64,17 @@
     (if (null tokens) (reverse acc)
       (decode-tokens (cdr tokens) (cons (decode-token (car tokens)) acc))))
 
-  ;; Tokenize the generated batch once, so analysis and rewriting share its refs.
+  ;; Leave operations in last-use order; only the forward pass needs a reversal.
   (def- decode-batch ((lines (list str)) (acc (list Tokens))) -> (list Tokens)
-    (if (null lines) (reverse acc)
+    (if (null lines) acc
       (decode-batch (cdr lines) (cons (decode-tokens (s/split-char (car lines) 32) nil) acc))))
 
-  ;; Collect output registers into a small set so uses pinning never indexes a store by a list payload directly.
-  (def- pin-outputs-map ((outputs (list i64)) (acc (map i64 bool))) -> (map i64 bool)
-    (if (null outputs) acc
-      (pin-outputs-map (cdr outputs) (put acc (car outputs) t))))
-
-  ;; Pin every output register in flat !i64-vec uses to batch-commit end using pure index loop i in 0..n-1.
-  (def- pin-outputs-loop ((pinned (map i64 bool)) (i i64) (n i64) (uses !i64-vec)) -> !i64-vec
-    (if (fx>= i n) uses
-      (pin-outputs-loop pinned (fx+ i 1) n (if (has pinned i) (i64-vec-set uses i n) uses))))
-
-  ;; Pin the output register and every tensor alias of it until batch commit in flat !i64-vec uses.
+  ;; Pin only valid output registers. Repeated pins write the same commit index.
+  ;; @opt-hot
   (def- pin-outputs ((outputs (list i64)) (n i64) (uses !i64-vec)) -> !i64-vec
     (if (null outputs) uses
-      (pin-outputs-loop (pin-outputs-map outputs (map)) 0 n uses)))
+      (let ((r (car outputs)))
+        (pin-outputs (cdr outputs) n (if (or (fx< r 0) (fx>= r n)) uses (i64-vec-set uses r n))))))
 
   ;; Record the last reference to each storage value while walking backwards in flat !i64-vec uses.
   (def- note-uses ((tokens Tokens) (i i64) (n i64) (uses !i64-vec)) -> !i64-vec
@@ -292,14 +284,14 @@
   (def rewrite-batch ((lines (list str)) (outputs (list i64)) (kernels (map str i64))) -> (pair (list i64) (list str))
     (let* ((n (len lines))
            (ops (decode-batch lines nil))
-           (uses (last-uses (reverse ops) (fx- n 1) n (pin-outputs outputs n (i64-vec-make n -1))))
+           (uses (last-uses ops (fx- n 1) n (pin-outputs outputs n (i64-vec-make n -1))))
            (kf (classify-kernels kernels))
            (kinds (car kf))
            (fallbacks (cdr kf))
            ((layouts0 (!vec (? Layout))) (vec-make n nil))
            ((expiry0 (!vec (list i64))) (vec-make (fx+ n 1) nil))
            ((regs0 !i64-vec) (i64-vec-make n -1))
-           (plan (assign-slots ops 0 n 0 uses kinds fallbacks layouts0 expiry0 regs0 nil)))
+           (plan (assign-slots (reverse ops) 0 n 0 uses kinds fallbacks layouts0 expiry0 regs0 nil)))
       (cons (remap-outputs outputs n (car plan) nil) (cdr plan))))
 
   ;; Match runtime storage widths, including half types outside scalar GPU IR.
@@ -331,7 +323,7 @@
   (def estimate-batch-peak ((lines (list str)) (outputs (list i64))) -> i64
     (let* ((n (len lines))
            (ops (decode-batch lines nil))
-           (uses (last-uses (reverse ops) (fx- n 1) n (pin-outputs outputs n (i64-vec-make n -1))))
+           (uses (last-uses ops (fx- n 1) n (pin-outputs outputs n (i64-vec-make n -1))))
            ((layouts0 (!vec (? Layout))) (vec-make n nil))
            ((releases0 !i64-vec) (i64-vec-make (fx+ n 1) 0)))
-      (estimate-peak ops 0 n uses layouts0 releases0 0 0))))
+      (estimate-peak (reverse ops) 0 n uses layouts0 releases0 0 0))))

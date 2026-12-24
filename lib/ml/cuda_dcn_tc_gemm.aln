@@ -515,22 +515,24 @@
                (k-p1 (kspec (dcn-tc-bwd-prep-name dt t v2) (dcn-tc-bwd-prep-ptx dt t v2) 256 0)))
           (if (fx= (dcntccfg-layers c) 1) (list k-fwd k-dx2 k-p0) (list k-fwd k-dx k-dx2 k-p0 k-p1))))))
 
-  ;; Builds layer parameter keys ("w.0" "b.0" ...).
-  (def- layer-param-keys ((i i64) (l i64) (pre-w str) (pre-b str) (acc (list str))) -> (list str)
-    (if (fx>= i l) (reverse acc)
-      (layer-param-keys (fx+ i 1) l pre-w pre-b (cons (cat pre-b (str i)) (cons (cat pre-w (str i)) acc)))))
+  ;; Prepend weight/bias pairs from the last layer, sharing each decimal suffix.
+  ;; @opt-hot
+  (def- layer-param-keys ((n i64) (pre-w str) (pre-b str) (acc (list str))) -> (list str)
+    (if (fx<= n 0) acc
+      (let* ((i (fx- n 1)) (s (str i)))
+        (layer-param-keys i pre-w pre-b (cons (cat pre-w s) (cons (cat pre-b s) acc))))))
 
   ;; Ordered input keys expected by dcn-tc-plan-compile!.
   (def dcn-tc-input-keys ((c DcnTcCfg)) -> (list str)
-    (let ((_c (check-cfg! "dcn-tc-input-keys" c)))
-      (append (list "x0") (if (dcntccfg-train c) (list "d_out") nil)
-              (layer-param-keys 0 (dcntccfg-layers c) "w." "b." nil))))
+    (let* ((_c (check-cfg! "dcn-tc-input-keys" c))
+           (ks (layer-param-keys (dcntccfg-layers c) "w." "b." nil)))
+      (cons "x0" (if (dcntccfg-train c) (cons "d_out" ks) ks))))
 
   ;; Ordered output keys produced by dcn-tc-plan-compile!.
   (def dcn-tc-output-keys ((c DcnTcCfg)) -> (list str)
     (let ((_c (check-cfg! "dcn-tc-output-keys" c)))
       (if (not (dcntccfg-train c)) (list "out")
-        (append (list "out" "dx0") (layer-param-keys 0 (dcntccfg-layers c) "dw." "db." nil)))))
+        (cons "out" (cons "dx0" (layer-param-keys (dcntccfg-layers c) "dw." "db." nil))))))
 
   ;; Emits the L-layer DCN-V2 forward pass.
   (def- emit-dcn-fwd-layers ((c DcnTcCfg) (kids (map str i64)) (refs (map str str)) (i i64)
