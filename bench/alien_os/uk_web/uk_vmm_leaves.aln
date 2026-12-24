@@ -1349,31 +1349,42 @@
             (if (>= v nq)
               (set! cnt (call-leaf vmm_pf_push out cnt (+ 10551296 (shl v 17)) 131072)))))
         ;; Per-queue boot working set of this vCPU's contiguous owned queue block (matching vmm_partition_devs):
-        ;; rings/hash (32 KiB), zero-copy TX owner/tail page (zc_init), first RX/TX DMA buffers, and first conn headers.
-        (let* ((base i64 (udiv nq ncpu))
+        ;; multi-vCPU poll mode (is_halt == 0 && ncpu >= 2) prefaults one 2 MiB-aligned THP span per queue covering
+        ;; rings, hash, RXB, TXB, and the first 53 connections plus ZC metadata/templates (avoiding mid-run EPT
+        ;; faults), while halt mode and 1-vCPU poll keep the minimal cold-start working set.
+        (let* ((bulk_pf i64 (if (and (= (bit-and (shr mapp 8) 1) 0) (>= ncpu 2)) 1 0))
+               (base i64 (udiv nq ncpu))
                (rem i64 (urem nq ncpu))
                (k i64 (+ (* v base) (if (< v rem) v rem)))
                (khi i64 (+ k (+ base (if (< v rem) 1 0))))
                (nc i64 (if (= nq 1) 4 2)))
           (while (< k khi)
             (let ((qb i64 (+ qgpa (shl k 23))))
-              (set! cnt (call-leaf vmm_pf_push out cnt qb 32768))
-              (set! cnt (call-leaf vmm_pf_push out cnt (+ qb 8192000) 4096))
-              (set! cnt (call-leaf vmm_pf_push out cnt (+ qb 65536) 32768))
-              (set! cnt (call-leaf vmm_pf_push out cnt (+ qb 589824) 16384))
-              (let ((c i64 0))
-                (while (< c nc)
-                  (set! cnt (call-leaf vmm_pf_push out cnt (bit-and (+ (+ qb 1114112) (* c 18432)) (bit-not 4095)) 4096))
-                  (set! c (+ c 1)))))
+              (if (= bulk_pf 1)
+                (progn
+                  (set! cnt (call-leaf vmm_pf_push out cnt qb 2097152))
+                  (set! cnt (call-leaf vmm_pf_push out cnt (+ qb 8192000) 24576)))
+                (progn
+                  (set! cnt (call-leaf vmm_pf_push out cnt qb 32768))
+                  (set! cnt (call-leaf vmm_pf_push out cnt (+ qb 8192000) 4096))
+                  (set! cnt (call-leaf vmm_pf_push out cnt (+ qb 65536) 32768))
+                  (set! cnt (call-leaf vmm_pf_push out cnt (+ qb 589824) 16384))
+                  (let ((c i64 0))
+                    (while (< c nc)
+                      (set! cnt (call-leaf vmm_pf_push out cnt (bit-and (+ (+ qb 1114112) (* c 18432)) (bit-not 4095)) 4096))
+                      (set! c (+ c 1)))))))
             (set! k (+ k 1))))
-        ;; Per-vCPU heap boot working set (both halt and poll modes, P4): prefaults [hb, hb+672 KiB) and
-        ;; [hb+896 KiB, hb+896 KiB+hi_sz), where HTTP uses 128 KiB (vCPU 0: 800 KiB) / 96 KiB (others: 768 KiB)
-        ;; (-74% on 1v, -71% on 4v vs 3 MiB / 2.5 MiB) and KV uses 928 KiB (1600 KiB total). The unused
-        ;; [hb+672 KiB, hb+896 KiB) gap is never prefaulted; post-ready backfill covers the tail (vmm_lazy_bounds).
-        (let* ((hi_sz i64 (if (= amode 1) 950272 (if (= v 0) 131072 98304)))
+        ;; Per-vCPU heap boot working set: multi-vCPU poll mode prefaults 6 MiB (3 x 2 MiB THP pages) in parallel
+        ;; across all vCPUs (both I/O and SPSC helpers), eliminating mid-run K-M-BACKFILL MMIO exits and EPT page
+        ;; faults during GC semi-space flips; halt mode and 1-vCPU poll keep the lean P4 split working set.
+        (let* ((bulk_pf i64 (if (and (= (bit-and (shr mapp 8) 1) 0) (>= ncpu 2)) 1 0))
+               (hi_sz i64 (if (= amode 1) 950272 (if (= v 0) 131072 98304)))
                (hb i64 (+ (+ 12582912 (shl nq 23)) (shl v 26))))
-          (set! cnt (call-leaf vmm_pf_push out cnt hb 688128))
-          (set! cnt (call-leaf vmm_pf_push out cnt (+ hb 917504) hi_sz))))
+          (if (= bulk_pf 1)
+            (set! cnt (call-leaf vmm_pf_push out cnt hb 6291456))
+            (progn
+              (set! cnt (call-leaf vmm_pf_push out cnt hb 688128))
+              (set! cnt (call-leaf vmm_pf_push out cnt (+ hb 917504) hi_sz))))))
       (if (= v 0) (progn
         (set! cnt (call-leaf vmm_pf_push out cnt 4097 20480))
         (let ((u i64 0))
@@ -1392,23 +1403,25 @@
             (set! k (+ k 1)))))))
     (return cnt)))
 
-;; Post-ready idle heap backfill of vCPU v for ELF guests (both halt and poll modes, P4): starts at
-;; hb+896 KiB+hi_sz (matching vmm_build_prefault_list; the unused [hb+672 KiB, hb+896 KiB) gap stays unprefaulted)
-;; and ends at hb+3 MiB / 2.5 MiB (halt) or hb+4 MiB (poll, matching guest WARM-CAP-PAGES so batch prefault avoids
-;; single-page EPT faults). Writes [start, end) and the 64 KiB chunk size as 3 u64 into out, or zeroes for flat
-;; kernels. cfg is vmm_build_prefault_list's. Returns 0 or -1.
+;; Post-ready idle heap backfill of vCPU v for ELF guests: in halt mode (hb+3 MiB / 2.5 MiB) and 1-vCPU poll
+;; (hb+4 MiB, matching guest WARM-CAP-PAGES), starts at hb+896 KiB+hi_sz (the unused [hb+672 KiB, hb+896 KiB) gap
+;; stays unprefaulted) and backfills in 64 KiB chunks. Multi-vCPU poll (is_halt == 0 && ncpu >= 2) bulk-prefaults
+;; 6 MiB at boot in parallel, so start == end == hb+6 MiB (one initial 0xf4 probe replies done=2, zero bulk exits).
+;; Writes [start, end) and the 64 KiB chunk size as 3 u64 into out, or zeroes for flat kernels. Returns 0 or -1.
 (def vmm_lazy_bounds ((cfg (slice u8)) (v i64) (out (slice u8 mut))) -> i64
   (if (or (< (len cfg) 56) (< (len out) 24) (< v 0) (>= v 8)) (return -1))
   (put-u64! out 0 0)
   (put-u64! out 8 0)
   (put-u64! out 16 65536)
   (if (= (load-u64 cfg 0) 0) (return 0))
-  (let* ((mapp i64 (load-u64 cfg 48))
+  (let* ((ncpu i64 (load-u64 cfg 8))
+         (mapp i64 (load-u64 cfg 48))
          (is_halt i64 (bit-and (shr mapp 8) 1))
+         (bulk_pf i64 (if (and (= is_halt 0) (>= ncpu 2)) 1 0))
          (hi_sz i64 (if (= (bit-and mapp 255) 1) 950272 (if (= v 0) 131072 98304)))
          (hb i64 (+ (+ (load-u64 cfg 24) (shl (load-u64 cfg 16) 23)) (shl v 26)))
-         (end_off i64 (if (= is_halt 1) (if (= v 0) 3145728 2621440) 4194304)))
-    (put-u64! out 0 (+ (+ hb 917504) hi_sz))
+         (end_off i64 (if (= is_halt 1) (if (= v 0) 3145728 2621440) (if (= bulk_pf 1) 6291456 4194304))))
+    (put-u64! out 0 (if (= bulk_pf 1) (+ hb end_off) (+ (+ hb 917504) hi_sz)))
     (put-u64! out 8 (+ hb end_off))
     (return 0)))
 
@@ -2329,7 +2342,8 @@ VHOST_NET_SET_BACKEND")
     (return want)))
 
 ;; Vendor MMIO read 0xf4: schedule at most one poll backfill step when EPT prefault is available (avail != 0).
-;; Reply 0 idle / unavailable (guest falls back to its own EPT warmer, cursor untouched), 1 more, 2 last chunk.
+;; Reply 0 unavailable / unconfigured (guest falls back to its own EPT warmer, cursor untouched), 1 more,
+;; 2 done (last chunk or already bulk-prefaulted with start == end > 0).
 (def vmm_poll_backfill ((lazy (slice u8 mut)) (data (slice u8 mut)) (avail i64)) -> i64
   (if (or (< (len data) 4) (< (len lazy) 24)) (return -1))
   (if (= avail 0)
@@ -2337,7 +2351,11 @@ VHOST_NET_SET_BACKEND")
       (put-u32! data 0 0)
       (return 0)))
   (let ((n i64 (call-leaf vmm_lazy_step lazy)))
-    (put-u32! data 0 (cond ((= n 0) 0) ((u< (load-u64 lazy 0) (load-u64 lazy 8)) 1) (t 2)))
+    (put-u32! data 0
+      (cond
+        ((= n 0) (if (> (load-u64 lazy 8) 0) 2 0))
+        ((u< (load-u64 lazy 0) (load-u64 lazy 8)) 1)
+        (t 2)))
     (return n)))
 
 ;;; ---- Exit dispatch and telemetry ----

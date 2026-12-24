@@ -423,7 +423,9 @@
          (check-kv-table-pure-exact work)
          (check-ready-claim-wrap-partial-zc work)
          (check-rx-wrap-and-window-reopen-ack work)
-         (check-rx-duplicate-and-unowned-trap work))))
+         (check-rx-duplicate-and-unowned-trap work)
+         (check-zc-tso-template-parity work)
+         (check-local-w4-fallback-guards work))))
 
 ;; Host-linked unit test of the AlienOS PAL page allocator (uk_os.o): recycled pages (whole, partial-middle and
 ;; multi-page) come back strictly zeroed after being dirtied and freed, while a virgin page above the fresh
@@ -1109,18 +1111,21 @@
            "    (ffi-write-u64 c 48 0)\n"
            "    (let* ((l0 (lazy-bounds c 56 0 lz 24)) (p0s (r64 lz 0)) (p0e (r64 lz 8)) (p0c (r64 lz 16))\n"
            "           (l1 (lazy-bounds c 56 1 lz 24)) (p1s (r64 lz 0)) (p1e (r64 lz 8))\n"
-           "           (_h (ffi-write-u64 c 48 256))\n"
+           "           (_p1v (progn (ffi-write-u64 c 8 1) (ffi-write-u64 c 16 1)))\n"
+           "           (l1v (lazy-bounds c 56 0 lz 24)) (s1v (r64 lz 0)) (e1v (r64 lz 8))\n"
+           "           (_r4 (progn (ffi-write-u64 c 8 4) (ffi-write-u64 c 16 4) (ffi-write-u64 c 48 256)))\n"
            "           (lh (lazy-bounds c 56 1 lz 24)) (hs (r64 lz 0)) (he (r64 lz 8))\n"
            "           (_f (ffi-write-u64 c 0 0))\n"
            "           (lf (lazy-bounds c 56 0 lz 24)) (fs (r64 lz 0)) (fe (r64 lz 8))\n"
-           "           (hb0 46137344) (hb1 113246208))\n"
+           "           (hb0 46137344) (hb1 113246208) (hb1v 20971520))\n"
            "      (cond ((not (equal s1 w1)) 90)\n"
            "            ((not (and (> nd 0) (has sd \" first_kvm_run_to_entry_us=1500.0 \") (has sd \" boot_us=106200.0\\n\"))) 99)\n"
            "            ((not (and (> n2 0) (has s2 \" vhost_join_us=0.0 first_kvm_run_to_entry_us=0.0 guest_vnet_us=0.0 guest_net_us=0.0 guest_app_init_us=0.0 \"))) 91)\n"
            "            ((not (and (> n3 0) (has s3 \" first_kvm_run_to_entry_us=-1.0 guest_vnet_us=-1.0 guest_net_us=-1.0 \"))) 92)\n"
            "            ((not (fx= (fmt-boot o 511 v 88 vj 16 tb 64 2000) -1)) 93)\n"
-           "            ((not (and (fx= l0 0) (fx= p0s (fx+ hb0 1048576)) (fx= p0e (fx+ hb0 4194304)) (fx= p0c 65536))) 94)\n"
-           "            ((not (and (fx= l1 0) (fx= p1s (fx+ hb1 1015808)) (fx= p1e (fx+ hb1 4194304)))) 95)\n"
+           "            ((not (and (fx= l0 0) (fx= p0s (fx+ hb0 6291456)) (fx= p0e (fx+ hb0 6291456)) (fx= p0c 65536))) 94)\n"
+           "            ((not (and (fx= l1 0) (fx= p1s (fx+ hb1 6291456)) (fx= p1e (fx+ hb1 6291456))\n"
+           "                       (fx= l1v 0) (fx= s1v (fx+ hb1v 1048576)) (fx= e1v (fx+ hb1v 4194304)))) 95)\n"
            "            ((not (and (fx= lh 0) (fx= hs (fx+ hb1 1015808)) (fx= he (fx+ hb1 2621440)))) 96)\n"
            "            ((not (and (fx= lf 0) (fx= fs 0) (fx= fe 0))) 97)\n"
            "            ((not (and (fx= (mmio-exit vr 96 bp 4096 d 8 244 0 cli 608 -1) 2)\n"
@@ -1219,13 +1224,14 @@
            "          ((not (and (fx= (offload 8 2 -1) 1) (fx= (offload 8 0 0) 0)\n"
            "                     (fx= (offload 8 2 0) -1) (fx= (offload -2 0 -1) -1) (fx= (offload -1 0 -1) -1))) 24) (t 0))))\n"
            "(def exits () -> i64 !ffi\n"
-           "  (let ((l (alloc 1 24)) (d (alloc 1 8)) (c (alloc 1 608)))\n"
-           "    (w l 0 4096) (w l 8 16384) (w l 16 8192) (w c 24 1) (w c 32 1)\n"
+           "  (let ((l (alloc 1 24)) (l0 (alloc 1 24)) (d (alloc 1 8)) (c (alloc 1 608)))\n"
+           "    (w l 0 4096) (w l 8 16384) (w l 16 8192) (w l0 16 65536) (w c 24 1) (w c 32 1)\n"
            "    (cond ((not (and (fx= (backfill l 24 d 3 1) -1) (fx= (r l 0) 4096)\n"
            "                     (progn (w d 0 99) (fx= (backfill l 24 d 4 0) 0)) (fx= (r d 0) 0) (fx= (r l 0) 4096)\n"
            "                     (fx= (backfill l 24 d 4 1) 8192) (fx= (r d 0) 1) (fx= (r l 0) 12288)\n"
            "                     (fx= (backfill l 24 d 4 1) 4096) (fx= (r d 0) 2) (fx= (r l 0) 16384)\n"
-           "                     (fx= (backfill l 24 d 4 1) 0) (fx= (r d 0) 0))) 30)\n"
+           "                     (fx= (backfill l 24 d 4 1) 0) (fx= (r d 0) 2)\n"
+           "                     (progn (w d 0 99) (fx= (backfill l0 24 d 4 1) 0)) (fx= (r d 0) 0))) 30)\n"
            "          ((not (and (fx= (port-exit d 1 1 233 1 1 c 608) 1) (fx= (port-exit d 3 1 234 4 1 c 608) 0)\n"
            "                     (fx= (port-exit d 4 1 234 4 1 c 608) 4)\n"
            "                     (progn (w d 0 257) (fx= (port-exit d 4 1 234 4 1 c 608) 2))\n"
@@ -1319,22 +1325,26 @@
            "       (or (and (fx= (fxand (ffi-read-i64-fx o (fxshl i 4)) -2) g)\n"
            "                (or (fx<= sz 0) (fx= (ffi-read-i64-fx o (fx+ (fxshl i 4) 8)) sz)))\n"
            "           (has-rng o (fx+ i 1) k g sz))))\n"
-           ";; True when o[0..k) contains queue bases for all contiguous queues q in [qlo, qhi).\n"
-           "(def has-qs ((o i64) (k i64) (q i64) (qhi i64)) -> bool !ffi\n"
+           ";; True when o[0..k) contains queue bases and exact ZC metadata spans for all queues q in [qlo, qhi).\n"
+           "(def has-qs ((o i64) (k i64) (q i64) (qhi i64) (qsz i64) (zcsz i64)) -> bool !ffi\n"
            "  (or (fx>= q qhi)\n"
-           "      (and (has-rng o 0 k (fx+ 12582912 (fxshl q 23)) 32768)\n"
-           "           (has-qs o k (fx+ q 1) qhi))))\n"
+           "      (let ((qb (fx+ 12582912 (fxshl q 23))))\n"
+           "        (and (has-rng o 0 k qb qsz)\n"
+           "             (has-rng o 0 k (fx+ qb 8192000) zcsz)\n"
+           "             (has-qs o k (fx+ q 1) qhi qsz zcsz)))))\n"
            ";; Collects vCPUs v..nv-1 into all[n..), checking heap shard, contiguous queue block, and SPSC ownership.\n"
            "(def collect ((m i64) (c i64) (o i64) (all i64) (v i64) (nv i64) (nq i64) (am i64) (n i64)) -> i64 !ffi\n"
            "  (if (fx>= v nv) n\n"
            "    (let* ((k (pf-list m 640 c 56 v o 4096))\n"
+           "           (bulk-pf (and (fx< am 256) (fx>= nv 2)))\n"
            "           (base (fx/ nq nv)) (rem (fxmod nq nv))\n"
            "           (qlo (fx+ (fx* v base) (if (fx< v rem) v rem)))\n"
            "           (qhi (fx+ qlo (fx+ base (if (fx< v rem) 1 0))))\n"
            "           (hb (fx+ (fx+ 12582912 (fxshl nq 23)) (fxshl v 26)))\n"
            "           (hi-sz (if (fx= (fxand am 255) 1) 950272 (if (fx= v 0) 131072 98304)))\n"
-           "           (heap-ok (and (has-rng o 0 k hb 688128) (has-rng o 0 k (fx+ hb 917504) hi-sz)))\n"
-           "           (q-ok (has-qs o k qlo qhi))\n"
+           "           (heap-ok (if bulk-pf (has-rng o 0 k hb 6291456)\n"
+           "                      (and (has-rng o 0 k hb 688128) (has-rng o 0 k (fx+ hb 917504) hi-sz))))\n"
+           "           (q-ok (has-qs o k qlo qhi (if bulk-pf 2097152 32768) (if bulk-pf 24576 4096)))\n"
            "           (spsc-ok (cond ((fx>= nq nv) t)\n"
            "                          ((fx= v 0) (has-rng o 0 k 10489856 8192))\n"
            "                          ((fx>= v nq) (has-rng o 0 k (fx+ 10551296 (fxshl v 17)) 131072))\n"
@@ -1348,14 +1358,17 @@
            "        (t (let ((lo1 (ffi-read-i64-fx all (fxshl i 4))) (hi1 (ffi-read-i64-fx all (fx+ (fxshl i 4) 8)))\n"
            "                 (lo2 (ffi-read-i64-fx all (fxshl j 4))) (hi2 (ffi-read-i64-fx all (fx+ (fxshl j 4) 8))))\n"
            "             (if (or (fx<= hi1 lo2) (fx<= hi2 lo1)) (disjoint all i (fx+ j 1) n) nil)))))\n"
-           ";; Checks one (nv, nq, app mode | halt << 8) layout; 0 on success (P4: both poll and halt use 2 split heap ranges).\n"
+           ";; Checks one (nv, nq, app mode | halt << 8) layout; 0 on success.\n"
            "(def case1 ((m i64) (c i64) (o i64) (all i64) (nv i64) (nq i64) (am i64)) -> i64 !ffi\n"
            "  (ffi-write-u64 c 0 1) (ffi-write-u64 c 8 nv) (ffi-write-u64 c 16 nq) (ffi-write-u64 c 24 12582912)\n"
            "  (ffi-write-u64 c 32 0) (ffi-write-u64 c 40 0) (ffi-write-u64 c 48 am)\n"
            "  (let* ((n (collect m c o all 0 nv nq am 0))\n"
+           "         (bulk-pf (and (fx< am 256) (fx>= nv 2)))\n"
            "         (nc (if (fx= nq 1) 4 2))\n"
            "         (spsc-ex (if (fx< nq nv) (fx+ 1 (fx- nv nq)) 0))\n"
-           "         (want (fx+ (fx+ (fx+ (fx+ 4 nv) (fx* nq (fx+ 4 nc))) (fx* nv 2)) spsc-ex)))\n"
+           "         (q-per (if bulk-pf 2 (fx+ 4 nc)))\n"
+           "         (h-per (if bulk-pf 1 2))\n"
+           "         (want (fx+ (fx+ (fx+ (fx+ 4 nv) (fx* nq q-per)) (fx* nv h-per)) spsc-ex)))\n"
            "    (cond ((fx< n 0) 1) ((not (fx= n want)) 2) ((not (disjoint all 0 1 n)) 3)\n"
            "          ((not (fx= (pf-list m 640 c 56 nv o 4096) 0)) 4)\n"
            "          ((not (fx= (pf-list m 640 c 56 -1 o 4096) 0)) 5)\n"
@@ -1722,7 +1735,14 @@
            "         (_u0 (aos-spush s 2097152 o0 10 0 1 0))\n"
            "         (o1 (aos-pick s 2097152 2 3 5))\n"
            "         (_u1 (aos-spush s 2097152 o1 11 1 1 0))\n"
+           "         ;; Depth-2 pipelining (qmax = 2): both rings have q=1, so second wave fills ring 0 then ring 1 before returning -1.\n"
            "         (o2 (aos-pick s 2097152 2 3 5))\n"
+           "         (rr-after-o2 (ffi-read-i64-fx s (fx+ 4096 (fx+ (fxshl 2 8) 192))))\n"
+           "         (_u2 (aos-spush s 2097152 o2 12 2 1 0))\n"
+           "         (o3 (aos-pick s 2097152 2 3 5))\n"
+           "         (rr-after-o3 (ffi-read-i64-fx s (fx+ 4096 (fx+ (fxshl 2 8) 192))))\n"
+           "         (_u3 (aos-spush s 2097152 o3 13 3 1 0))\n"
+           "         (o4 (aos-pick s 2097152 2 3 5))\n"
            "         (_f0 (aos-sfin s 2097152 0 0 64))\n"
            "         (still-full (aos-pick s 2097152 2 3 5))\n"
            "         (hit (aos-spoll s 2097152 2 3 5))\n"
@@ -1735,10 +1755,21 @@
            "         (_d0 (aos-sack s 2097152 0))\n"
            "         (again (aos-pick s 2097152 2 3 5))\n"
            "         (h-half (uaw/should-halt-p t nil 0 t nil s 2097152 2 3 5))\n"
+           "         (_f0b (aos-sfin s 2097152 0 1 64))\n"
+           "         (_d0b (aos-sack s 2097152 0))\n"
+           "         ;; Idle-first check: ring 0 is now idle (q=0) while ring 1 has q=2 -> pick must prefer idle ring 0.\n"
+           "         (pref-idle (aos-pick s 2097152 2 3 5))\n"
            "         (_f1 (aos-sfin s 2097152 1 0 64))\n"
            "         (hit1 (aos-spoll s 2097152 2 3 5))\n"
            "         (_d1 (aos-sack s 2097152 1))\n"
+           "         (_f1b (aos-sfin s 2097152 1 1 64))\n"
+           "         (_d1b (aos-sack s 2097152 1))\n"
            "         (h-done (uaw/should-halt-p t nil 0 t nil s 2097152 2 3 5))\n"
+           "         ;; Seed RR cursor on depth-1 ring 0 while ring 1 is idle (q=0) -> must pick idle ring 1 (kills q==0->q<2).\n"
+           "         (s4 (c-calloc 1 2097152))\n"
+           "         (_s4p (aos-spush s4 2097152 0 77 0 1 0))\n"
+           "         (_s4r (ffi-write-u64 s4 (fx+ 4096 (fx+ (fxshl 2 8) 192)) 0))\n"
+           "         (seed-idle (aos-pick s4 2097152 2 3 5))\n"
            "         ;; 3. Non-orphan (3v1q, 6v2q), non-SPSC (4v4q), and OOB checks\n"
            "         (s2 (c-calloc 1 2097152))\n"
            "         (q31a (aos-pick s2 2097152 0 1 3))\n"
@@ -1751,7 +1782,8 @@
            "         (oob1 (aos-pick s3 2097152 -1 3 5))\n"
            "         (oob2 (aos-pick s3 2097152 3 3 5)))\n"
            "    (cond ((not (and (fx= p0 3) (fx= p1 4) (fx= p0b 3) (fx= p1b 4))) 1)\n"
-           "          ((not (and (fx= o0 0) (fx= o1 1) (fx= o2 -1) (fx= still-full -1) (fx= again 0))) 2)\n"
+           "          ((not (and (fx= o0 0) (fx= o1 1) (fx= o2 0) (fx= rr-after-o2 1) (fx= o3 1) (fx= rr-after-o3 0)\n"
+           "                     (fx= o4 -1) (fx= still-full -1) (fx= again 0) (fx= pref-idle 0) (fx= seed-idle 1))) 2)\n"
            "          ((not (and (not h-inf) (not h-half) h-done)) 3)\n"
            "          ((not (and (fx= q31a 1) (fx= q31b 2) (fx= q62a 2) (fx= q62b 3))) 4)\n"
            "          ((not (and (fx= q44 -1) (fx= oob1 -1) (fx= oob2 -1))) 5)\n"
@@ -2089,6 +2121,152 @@
            "          ((not (and (fx>= w2 0) (sig-p w2) (fx= (fxand w2 127) 4))) 3)\n"
            "          ((not (and (fx>= w3 0) (not (sig-p w3)) (exit-p w3) (fx= (fxand (fxshr w3 8) 255) 132))) 4)\n"
            "          (t 0))))\n")
+      (list (cat work "/uk_os.o")))))
+
+;; Production-linked unit test (`uk_os.o`) verifying byte-for-byte parity of all 66 wire header bytes
+;; (`virtio_net_hdr` including gso_type=1 / gso_size=mss, Eth, IPv4, TCP, pseudo-csum), TX descriptor chaining,
+;; and TSO/offload stats counters (`K-S-TSO`, `K-S-TSOB`, `K-S-TXOFF`, `K-S-ZCTX`, `K-S-TX`, `K-S-TXB`) between
+;; the `K-CONN-TPL` ZC TSO fast path and the generic slow path across mss (1460), mss+1 (1461), 14070, and 16384.
+(def- check-zc-tso-template-parity ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w7/zc-tso-template-parity"
+    (host-unit-app work "zc_tso_tpl_unit"
+      (cat "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c k-cnew \"conn_new\" ((q i64) (ql i64) (pip i64) (pp i64)) -> i64)\n"
+           "(extern-c k-tpl \"conn_tpl_init\" ((q i64) (ql i64) (c i64)) -> i64)\n"
+           "(extern-c k-emit \"tcp_emit\" ((q i64) (ql i64) (c i64) (sf i64) (doff i64) (plen i64)) -> i64)\n"
+           "(def- init-q ((q i64) (use-tpl bool) (plen i64)) -> i64 !ffi\n"
+           "  (ffi-write-u64 q 32 369100810) (ffi-write-u64 q 48 12582912) (ffi-write-u64 q 72 19088743)\n"
+           "  (ffi-write-u64 q 120 42) (ffi-write-u64 q 184 41030) (ffi-write-u64 q 1280 2083)\n"
+           "  (ffi-write-u64 q 1288 128) (ffi-write-u64 q 1512 1) (ffi-write-u64 q 112 256)\n"
+           "  (ffi-write-u64 q 144 1) (ffi-write-u16 q 30720 0)\n"
+           "  (ffi-write-u16 q 31232 0) (ffi-write-u16 q 31234 1) (ffi-write-u16 q 31236 2)\n"
+           "  (ffi-write-u16 q (fx+ 31232 510) 0) (ffi-write-u16 q (fx+ 31232 508) 1)\n"
+           "  (let ((c (k-cnew q 8388608 167772161 51234)))\n"
+           "    (ffi-write-u64 q (fx+ c 0) 2) (ffi-write-u64 q (fx+ c 24) 2203318222337)\n"
+           "    (ffi-write-u64 q (fx+ c 32) 305419896) (ffi-write-u64 q (fx+ c 72) 1460)\n"
+           "    (ffi-write-u64 q (fx+ c 80) plen) (ffi-write-u64 q (fx+ c 256) 0)\n"
+           "    (if use-tpl (k-tpl q 8388608 c))\n"
+           "    c))\n"
+           "(def- eq-bytes ((a i64) (b i64) (i i64) (n i64)) -> bool !ffi\n"
+           "  (or (fx>= i n)\n"
+           "      (and (fx= (ffi-read-u8 a i) (ffi-read-u8 b i))\n"
+           "           (eq-bytes a b (fx+ i 1) n))))\n"
+           "(def- check-len ((plen i64)) -> i64 !ffi\n"
+           "  (let* ((qf (c-calloc 1 8388608)) (qs (c-calloc 1 8388608))\n"
+           "         (cf (init-q qf t plen)) (cs (init-q qs nil plen))\n"
+           "         (sf (fxor (fxshl 24 32) 286331153))\n"
+           "         (rf (k-emit qf 8388608 cf sf 0 plen))\n"
+           "         (rs (k-emit qs 8388608 cs sf 0 plen))\n"
+           "         (tso (if (fx> plen 1460) 1 0))\n"
+           "         (tbf (fx+ qf 589824)) (tbs (fx+ qs 589824)))\n"
+           "    (cond ((not (and (fx= rf 0) (fx= rs 0))) 1)\n"
+           "          ((not (eq-bytes tbf tbs 0 66)) 2)\n"
+           "          ((not (and (fx= (ffi-read-u8 tbf 1) tso) (fx= (ffi-read-u16 tbf 4) (if (fx= tso 1) 1460 0)))) 3)\n"
+           "          ((not (and (= (ffi-read-u64 qf 1408) (ffi-read-u64 qs 1408)) (= (ffi-read-u64 qf 1408) tso)\n"
+           "                     (= (ffi-read-u64 qf 1464) (ffi-read-u64 qs 1464)) (= (ffi-read-u64 qf 1464) (if (fx= tso 1) plen 0))\n"
+           "                     (= (ffi-read-u64 qf 1416) (ffi-read-u64 qs 1416)) (= (ffi-read-u64 qf 1416) 1)\n"
+           "                     (= (ffi-read-u64 qf 1528) (ffi-read-u64 qs 1528)) (= (ffi-read-u64 qf 1528) tso)\n"
+           "                     (= (ffi-read-u64 qf 264) (ffi-read-u64 qs 264)) (= (ffi-read-u64 qf 488) (ffi-read-u64 qs 488)))) 4)\n"
+           "          ((not (and (eq-bytes (fx+ qf 16384) (fx+ qs 16384) 0 32)\n"
+           "                     (= (ffi-read-u64 qf (fx+ cf 312)) (ffi-read-u64 qs (fx+ cs 312)))\n"
+           "                     (= (ffi-read-u16 qf 8192000) (ffi-read-u16 qs 8192000))\n"
+           "                     (= (ffi-read-u16 qf 8192512) (ffi-read-u16 qs 8192512)))) 5)\n"
+           "          (t 0))))\n"
+           "(def main () -> i64 !ffi\n"
+           "  (let ((r1 (check-len 1460)) (r2 (check-len 1461)) (r3 (check-len 14070)) (r4 (check-len 16384)))\n"
+           "    (cond ((not (fx= r1 0)) (fx+ 10 r1)) ((not (fx= r2 0)) (fx+ 20 r2))\n"
+           "          ((not (fx= r3 0)) (fx+ 30 r3)) ((not (fx= r4 0)) (fx+ 40 r4)) (t 0))))\n")
+      (list (cat work "/uk_os.o")))))
+
+;; Production-linked unit test (`uk_os.o` + `uk_alienweb.aln`) verifying `try-local-w4-fast` / `try-local-w4-fast-fn`:
+;; (1) TX backpressure (< 14000 B free) skips rendering completely (`status == 0`, `render-calls == 0`, Opus L5),
+;; (2) one-shot throwing render-fn (throws call 1, 200 on call 2) is contained by `xa-try`, invokes renderer ONCE
+;;     (`render-calls == 1`), returns `status == -1`, writes HTTP 500 + `connection: close`, and marks `closed == t`
+;;     (never falling through to `step-mv3` for a second invocation, Astra M1),
+;; (3) exact-fit rejection (14000 B free, response > 14000 B) returns `status == 0` and writes 0 TX bytes,
+;; (4) full-fit returns `status == 1`, writes exact `head0 + body` to TXB, and returns the committed H1Conn directly
+;;     with `handled` incremented 1 -> 2 (Opus L-A).
+(def- check-local-w4-fallback-guards ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w7/local-w4-fallback-guards"
+    (host-unit-app work "local_w4_fb_unit"
+      (cat "(import web.types :as wt)\n"
+           "(import web.h1 :as h1)\n"
+           "(import bench_web_handlers :as bwh)\n"
+           "(import uk_alienweb :as uaw)\n"
+           "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c c-mmap \"mmap\" ((a i64) (n u64) (p i32) (f i32) (fd i32) (o i64)) -> i64)\n"
+           "(extern-c k-cnew \"conn_new\" ((q i64) (ql i64) (pip i64) (pp i64)) -> i64)\n"
+           "(extern-c aos-setcur \"aos_tcp_set_cur\" ((q i64) (ql i64) (slot i64)) -> i64)\n"
+           "(def main () -> i64 (!ffi !try)\n"
+           "  (let* ((q (c-mmap 0 8388608 3 98 -1 0))\n"
+           "         (_q0 (progn (ffi-write-u64 q 48 q) (ffi-write-u64 q 144 1) (ffi-write-u16 q 30720 0)))\n"
+           "         (c0 (k-cnew q 8388608 167772161 41000))\n"
+           "         (_st (progn (ffi-write-u64 q (fx+ c0 0) 2) (aos-setcur q 8388608 0)))\n"
+           "         (opts (h1/default-h1-opts)) (credit (h1/default-h1-credit))\n"
+           "         (hh (bwh/html-hdrs)) (r (bwh/make-bench-router))\n"
+           "         (handler (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp\n"
+           "                    (bwh/bench-http-handler r \"\" (bwh/w1-sec-hdrs) (bwh/json-hdrs) hh req env)))\n"
+           "         (conn0 (h1/web-h1-conn-new 0 0 1 \"10.0.0.1\" 1000 opts))\n"
+           "         (req-s \"GET /table/1 HTTP/1.1\\r\\nHost: bench.local:18080\\r\\n\\r\\n\")\n"
+           "         ;; Prime HdrCache on conn0 via one normal H1 step.\n"
+           "         (sr (h1/web-h1-conn-step conn0 credit opts req-s 0 (len req-s) nil 1000 0 handler\n"
+           "               (lambda ((s str) (off i64) (cnt i64)) -> i64 cnt)))\n"
+           "         (conn1 (h1/h1stepres-conn sr))\n"
+           "         (cr1 (h1/h1stepres-credit sr))\n"
+           "         (calls (c-calloc 1 16)))\n"
+           "    ;; 1. Backpressure (< 14000 B room): pre-check must return status=0 without invoking render-fn.\n"
+           "    (ffi-write-u64 q (fx+ c0 80) 3000)\n"
+           "    (mv-let (st1 _nc1 _cr1 cl1 _f1)\n"
+           "      (uaw/try-local-w4-fast-fn q 8388608 q 0 2 conn1 cr1 opts 2000 hh\n"
+           "        (lambda ((pg i64)) -> wt/WebResp\n"
+           "          (ffi-write-u64 calls 0 (fx+ (ffi-read-i64-fx calls 0) 1))\n"
+           "          (bwh/w4-page-resp hh (vec (cons \"page\" (str pg))))))\n"
+           "      (let ((c-bp (ffi-read-i64-fx calls 0))\n"
+           "            (tl-bp (ffi-read-i64-fx q (fx+ c0 80))))\n"
+           "        (if (not (and (fx= st1 0) (not cl1) (fx= c-bp 0) (fx= tl-bp 3000)))\n"
+           "          1\n"
+           "          (progn\n"
+           "            ;; 2. One-shot throwing render-fn: invoked ONCE, returns status=-1, writes 500 + close, closed=t.\n"
+           "            (ffi-write-u64 q (fx+ c0 80) 0)\n"
+           "            (ffi-write-u64 q (fx+ c0 256) 0)\n"
+           "            (mv-let (st2 _nc2 _cr2 cl2 _f2)\n"
+           "              (uaw/try-local-w4-fast-fn q 8388608 q 0 2 conn1 cr1 opts 2000 hh\n"
+           "                (lambda ((pg i64)) -> wt/WebResp\n"
+           "                  (let ((n (fx+ (ffi-read-i64-fx calls 8) 1)))\n"
+           "                    (ffi-write-u64 calls 8 n)\n"
+           "                    (if (fx= n 1)\n"
+           "                      (error \"one-shot-boom\")\n"
+           "                      (bwh/w4-page-resp hh (vec (cons \"page\" (str pg))))))))\n"
+           "              (let* ((c-err (ffi-read-i64-fx calls 8))\n"
+           "                     (tl-err (ffi-read-i64-fx q (fx+ c0 80)))\n"
+           "                     (w500 (if (fx> tl-err 0) (ffi-read-str (fx+ q (fx+ c0 2048)) tl-err) \"\")))\n"
+           "                (if (not (and (fx= st2 -1) cl2 (fx= c-err 1) (fx> tl-err 64)\n"
+           "                              (fx= (string-find w500 \"HTTP/1.1 500 Internal Server Error\\r\\n\" 0) 0)\n"
+           "                              (fx> (string-find w500 \"connection: close\\r\\n\" 0) 0)))\n"
+           "                  2\n"
+           "                  (progn\n"
+           "                    ;; 3. Exact-fit guard (txlen=2384 -> room=14000, response ~14196 > 14000): status=0.\n"
+           "                    (ffi-write-u64 q (fx+ c0 80) 2384)\n"
+           "                    (mv-let (st3 _nc3 _cr3 cl3 _f3)\n"
+           "                      (uaw/try-local-w4-fast q 8388608 q 0 2 conn1 cr1 opts 2000 hh)\n"
+           "                      (let ((tl-ef (ffi-read-i64-fx q (fx+ c0 80))))\n"
+           "                        (if (not (and (fx= st3 0) (not cl3) (fx= tl-ef 2384)))\n"
+           "                          3\n"
+           "                          (progn\n"
+           "                            ;; 4. Full-fit (txlen=0): writes head0+body AND returns committed H1Conn (handled 1->2).\n"
+           "                            (ffi-write-u64 q (fx+ c0 80) 0)\n"
+           "                            (ffi-write-u64 q (fx+ c0 256) 0)\n"
+           "                            (mv-let (st4 nc4 _cr4 cl4 _f4)\n"
+           "                              (uaw/try-local-w4-fast q 8388608 q 0 2 conn1 cr1 opts 2000 hh)\n"
+           "                              (let* ((tl-ok (ffi-read-i64-fx q (fx+ c0 80)))\n"
+           "                                     (wire (ffi-read-str (fx+ q (fx+ c0 2048)) tl-ok)))\n"
+           "                                (if (not (and (fx= st4 1) (not cl4) (fx> tl-ok 14000)\n"
+           "                                              (fx= (string-find wire \"HTTP/1.1 200 OK\\r\\n\" 0) 0)\n"
+           "                                              (fx> (string-find wire \"Page 2\" 0) 0)\n"
+           "                                              (fx= (h1/h1conn-handled conn1) 1)\n"
+           "                                              (fx= (h1/h1conn-handled nc4) 2)))\n"
+           "                                  4\n"
+           "                                  0)))))))))))))))))\n")
       (list (cat work "/uk_os.o")))))
 
 ;; ---------------------------------------------------------------------------------------------------------
@@ -2429,6 +2607,111 @@
               c)))
     (and (= (at c 0) 0) (= (at l 0) 0))))
 
+;; Pure-Alien pipelined slow-reader TCP probe (`pipe_slow OUT`): sets SO_RCVBUF=4096 and SO_RCVTIMEO=10s, connects to
+;; 10.0.0.22:18080, sends 3 pipelined GET /table/1..3 requests without draining, pauses 30 ms, drains in 2 KiB chunks
+;; spaced by 2 ms, unconditionally validates all 3 "HTTP/1.1 200 OK" status lines, Content-Length headers, exact body
+;; concatenation (41808 bytes), and 0 trailing stream bytes, then writes the concatenated bodies to OUT.
+(def- prep-pipe-slow ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((src (cat "(extern-c c-socket \"socket\" ((dom i32) (ty i32) (proto i32)) -> i32)\n"
+                   "(extern-c c-setsockopt \"setsockopt\" ((fd i32) (lvl i32) (opt i32) (val i64) (vl u32)) -> i32)\n"
+                   "(extern-c c-connect \"connect\" ((fd i32) (sa i64) (sl u32)) -> i32)\n"
+                   "(extern-c c-send \"send\" ((fd i32) (buf i64) (n u64) (fl i32)) -> i64)\n"
+                   "(extern-c c-recv \"recv\" ((fd i32) (buf i64) (n u64) (fl i32)) -> i64)\n"
+                   "(extern-c c-close \"close\" ((fd i32)) -> i32)\n"
+                   "(extern-c c-usleep \"usleep\" ((us u32)) -> i32)\n"
+                   "(def- send-all ((fd i64) (buf i64) (off i64) (rem i64)) -> bool !ffi\n"
+                   "  (if (fx<= rem 0) t\n"
+                   "    (let ((n (c-send fd (fx+ buf off) rem 0)))\n"
+                   "      (if (fx<= n 0) nil (send-all fd buf (fx+ off n) (fx- rem n))))))\n"
+                   "(def- recv-slow ((fd i64) (buf i64) (acc (list str))) -> (? str) !ffi\n"
+                   "  (let ((n (c-recv fd buf 2048 0)))\n"
+                   "    (cond ((fx< n 0) nil)\n"
+                   "          ((fx= n 0) (string-join (reverse acc) \"\"))\n"
+                   "          (t (progn (c-usleep 2000) (recv-slow fd buf (cons (ffi-read-str buf n) acc)))))))\n"
+                   "(def- parse-dec ((s str) (i i64) (end i64) (acc i64) (ndig i64)) -> i64\n"
+                   "  (if (fx>= i end) (if (fx> ndig 0) acc -1)\n"
+                   "    (let ((b (byte s i)))\n"
+                   "      (cond ((and (fx>= b 48) (fx<= b 57))\n"
+                   "             (if (or (fx>= ndig 9) (fx> acc 100000000)) -1\n"
+                   "               (parse-dec s (fx+ i 1) end (fx+ (fx* acc 10) (fx- b 48)) (fx+ ndig 1))))\n"
+                   "            ((and (fx= ndig 0) (or (fx= b 32) (fx= b 9))) (parse-dec s (fx+ i 1) end acc 0))\n"
+                   "            (t -1)))))\n"
+                   "(def- cl-hdr-p ((hdr str) (p i64) (end i64) (k i64)) -> bool\n"
+                   "  (let ((pat \"content-length:\"))\n"
+                   "    (cond ((fx>= k 15) t)\n"
+                   "          ((fx>= (fx+ p k) end) nil)\n"
+                   "          (t (let* ((b (byte hdr (fx+ p k)))\n"
+                   "                    (lb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))\n"
+                   "               (if (fx= lb (byte pat k)) (cl-hdr-p hdr p end (fx+ k 1)) nil))))))\n"
+                   "(def- scan-cl ((hdr str) (p i64) (cnt i64) (val i64)) -> i64\n"
+                   "  (if (fx>= p (len hdr)) (if (fx= cnt 1) val -1)\n"
+                   "    (let* ((nl (string-find hdr \"\\r\\n\" p))\n"
+                   "           (e (if (fx>= nl 0) nl (len hdr)))\n"
+                   "           (np (if (fx>= nl 0) (fx+ nl 2) (len hdr))))\n"
+                   "      (if (cl-hdr-p hdr p e 0)\n"
+                   "        (let ((v (parse-dec hdr (fx+ p 15) e 0 0)))\n"
+                   "          (if (or (fx< v 0) (fx>= cnt 1)) -1 (scan-cl hdr np (fx+ cnt 1) v)))\n"
+                   "        (scan-cl hdr np cnt val)))))\n"
+                   "(def- parse-cl ((hdr str)) -> i64\n"
+                   "  (let ((nl (string-find hdr \"\\r\\n\" 0)))\n"
+                   "    (if (fx< nl 0) -1 (scan-cl hdr (fx+ nl 2) 0 -1))))\n"
+                   "(def- parse-resps ((raw str) (pos i64) (rem i64) (acc (list str))) -> (? str)\n"
+                   "  (if (fx<= rem 0)\n"
+                   "    (if (fx= pos (len raw)) (string-join (reverse acc) \"\") nil)\n"
+                   "    (let ((e (string-find raw \"\\r\\n\\r\\n\" pos)))\n"
+                   "      (if (fx< e 0) nil\n"
+                   "        (let* ((hdr (sub raw pos e))\n"
+                   "               (ok-st (fx= (string-find hdr \"HTTP/1.1 200 OK\\r\\n\" 0) 0))\n"
+                   "               (cl (parse-cl hdr))\n"
+                   "               (b0 (fx+ e 4))\n"
+                   "               (b1 (fx+ b0 cl)))\n"
+                   "          (if (and ok-st (fx= cl 13936) (fx<= b1 (len raw)))\n"
+                   "            (parse-resps raw b1 (fx- rem 1) (cons (sub raw b0 b1) acc))\n"
+                   "            nil))))))\n"
+                   "(def main () -> i64 (!io !fs !ffi)\n"
+                   "  (let* ((args (cdr (sys-argv)))\n"
+                   "         (outp (if (null args) \"\" (car args)))\n"
+                   "         (fd (c-socket 2 1 0))\n"
+                   "         (rv (ffi-alloc-buf 8))\n"
+                   "         (tv (ffi-alloc-buf 16))\n"
+                   "         (sa (ffi-alloc-buf 16))\n"
+                   "         (req (cat \"GET /table/1 HTTP/1.1\\r\\nHost: bench.local:18080\\r\\n\\r\\n\"\n"
+                   "                   \"GET /table/2 HTTP/1.1\\r\\nHost: bench.local:18080\\r\\n\\r\\n\"\n"
+                   "                   \"GET /table/3 HTTP/1.1\\r\\nHost: bench.local:18080\\r\\nConnection: close\\r\\n\\r\\n\"))\n"
+                   "         (rlen (len req))\n"
+                   "         (sbuf (ffi-alloc-buf rlen))\n"
+                   "         (rbuf (ffi-alloc-buf 2048)))\n"
+                   "    (if (or (fx= (len outp) 0) (fx< fd 0)) 1\n"
+                   "      (progn\n"
+                   "        (ffi-write-u64 rv 0 4096)\n"
+                   "        (ffi-write-u64 tv 0 10)\n"
+                   "        (ffi-write-u64 tv 8 0)\n"
+                   "        (ffi-write-u16 sa 0 2)\n"
+                   "        (ffi-write-u16 sa 2 41030)\n"
+                   "        (ffi-write-u16 sa 4 10)\n"
+                   "        (ffi-write-u16 sa 6 5632)\n"
+                   "        (ffi-write-bytes sbuf rlen req)\n"
+                   "        (cond ((not (fx= (c-setsockopt fd 1 8 rv 4) 0)) (progn (c-close fd) 2))\n"
+                   "              ((not (fx= (c-setsockopt fd 1 20 tv 16) 0)) (progn (c-close fd) 3))\n"
+                   "              ((not (fx= (c-connect fd sa 16) 0)) (progn (c-close fd) 4))\n"
+                   "              ((not (send-all fd sbuf 0 rlen)) (progn (c-close fd) 5))\n"
+                   "              (t (progn\n"
+                   "                   (c-usleep 30000)\n"
+                   "                   (let ((raw (recv-slow fd rbuf nil)))\n"
+                   "                     (c-close fd)\n"
+                   "                     (if (null raw) 6\n"
+                   "                       (let ((bodies (parse-resps raw 0 3 nil)))\n"
+                   "                         (if (or (null bodies) (not (fx= (len bodies) 41808))) 7\n"
+                   "                           (progn (write-file outp bodies) 0))))))))))))\n"))
+         (_w (write-file (cat work "/pipe_slow.aln") src))
+         (c (sh/exec-timeout 60 nil (list "build/alien" "--target" "x86-64-linux" "--out-obj"
+                                          (cat work "/pipe_slow.o") "--file" (cat work "/pipe_slow.aln")) nil))
+         (l (if (= (at c 0) 0)
+              (sh/exec-timeout 60 nil (list (sh/which "gcc") (cat work "/pipe_slow.o") "-lpthread" "-lm" "-o"
+                                            (cat work "/pipe_slow")) nil)
+              c)))
+    (and (= (at c 0) 0) (= (at l 0) 0))))
+
 ;; Checks one layout of the RX-starvation suite: 3 W1 loads after UDP floods, the planned kick mode / busyloop, at
 ;; least one full RX ring of flood frames received (drop_ip >= 256), deferred TX kicks (kick_skip > 0) in kick mode 1
 ;; and an active adaptive idle spin (spin_hit + spin_miss > 0) with --spin-us 500.
@@ -2492,7 +2775,7 @@
 (def- aw-spsc-script () -> str
   (cat "set -u; ip link set lo up && ip tuntap add dev tap0 mode tap multi_queue vnet_hdr && "
        "ip addr add 10.0.0.1/24 dev tap0 && ip link set tap0 up || exit 9; R=0; "
-       "VMM=$1; ELF=$2; LG=$3; LIN=$4; PFX=$5; "
+       "VMM=$1; ELF=$2; LG=$3; LIN=$4; PFX=$5; PIPE=$6; "
        "ALIEN_ACR_WORKERS=2 \"$LIN\" -- http 18081 > \"$PFX.lin\" 2>&1 & LP=$!; i=0; "
        "while ! grep -q READY \"$PFX.lin\" 2>/dev/null; do "
        "  i=$((i+1)); [ $i -gt 400 ] && { kill $LP 2>/dev/null; echo NO_READY_LIN; exit 8; }; sleep 0.025; done; "
@@ -2501,6 +2784,8 @@
        "LOADGEN_HOST=127.0.0.1 \"$LG\" w4 18081 1 30 > \"$PFX.lin3h.lg\" 2>&1 || R=1; "
        "curl -fsS --http1.1 -o /dev/null -o \"$PFX.linbig\" http://127.0.0.1:18081/table/1 http://127.0.0.1:18081/table/100000000 || R=1; "
        "echo \"BIG_lin bytes=$(wc -c < \"$PFX.linbig\" | tr -d ' ') sha=$(sha256sum \"$PFX.linbig\" | awk '{print $1}')\"; "
+       "curl -fsS --http1.1 http://127.0.0.1:18081/table/1 http://127.0.0.1:18081/table/2 http://127.0.0.1:18081/table/3 > \"$PFX.linslow\" || R=1; "
+       "echo \"SLOW_lin bytes=$(wc -c < \"$PFX.linslow\" | tr -d ' ') sha=$(sha256sum \"$PFX.linslow\" | awk '{print $1}')\"; "
        "kill $LP 2>/dev/null; wait $LP 2>/dev/null || true; "
        "sed 's/^/LG_lin3_/' \"$PFX.lin3.lg\"; sed 's/^/LG_lin6_/' \"$PFX.lin6.lg\"; "
        "sed 's/^/LG_lin3h_/' \"$PFX.lin3h.lg\"; "
@@ -2510,7 +2795,16 @@
        "    --ip 10.0.0.22 --port 18080 --mode \"$MD\" --app-mode http > \"$PFX.$TAG\" 2>&1 & VP=$!; i=0; "
        "  while [ $(grep -o 'UK_READY vcpu=[0-9]*' \"$PFX.$TAG\" 2>/dev/null | sort -u | wc -l) -lt \"$C\" ]; do "
        "    i=$((i+1)); [ $i -gt 400 ] && { kill $VP; echo NO_READY_$TAG; R=1; return; }; sleep 0.025; done; "
-       "  LOADGEN_HOST=10.0.0.22 \"$LG\" w4 18080 \"$CL\" \"$N\" > \"$PFX.$TAG.lg\" 2>&1 || R=1; "
+       "  if [ \"$TAG\" = 5v3q ]; then "
+       "    curl -fsS --http1.1 --limit-rate 16k http://10.0.0.22:18080/table/1 http://10.0.0.22:18080/table/2 http://10.0.0.22:18080/table/3 > \"$PFX.5v3q.slow\" & SP=$!; "
+       "    \"$PIPE\" \"$PFX.5v3q.pipe\" & PP=$!; "
+       "    LOADGEN_HOST=10.0.0.22 \"$LG\" w4 18080 \"$CL\" \"$N\" > \"$PFX.$TAG.lg\" 2>&1 || R=1; "
+       "    wait $SP || R=1; wait $PP || R=1; "
+       "    echo \"SLOW_5v3q bytes=$(wc -c < \"$PFX.5v3q.slow\" | tr -d ' ') sha=$(sha256sum \"$PFX.5v3q.slow\" | awk '{print $1}')\"; "
+       "    echo \"PIPE_5v3q bytes=$(wc -c < \"$PFX.5v3q.pipe\" | tr -d ' ') sha=$(sha256sum \"$PFX.5v3q.pipe\" | awk '{print $1}')\"; "
+       "  else "
+       "    LOADGEN_HOST=10.0.0.22 \"$LG\" w4 18080 \"$CL\" \"$N\" > \"$PFX.$TAG.lg\" 2>&1 || R=1; "
+       "  fi; "
        "  curl -fsS --http1.1 -o /dev/null -o \"$PFX.$TAG.big\" http://10.0.0.22:18080/table/1 http://10.0.0.22:18080/table/100000000 || R=1; "
        "  echo \"BIG_${TAG} bytes=$(wc -c < \"$PFX.$TAG.big\" | tr -d ' ') sha=$(sha256sum \"$PFX.$TAG.big\" | awk '{print $1}')\"; "
        ;; Allow two 50 ms credit-report ticks after the last client closes, outside the timed workload.
@@ -2642,11 +2936,23 @@
                 " rst=" (str (stat-sum st "rst_tx" 0)) " full=" (str (stat-sum st "tx_full" 0))
                 " cred=" (str (stat-sum hp "cred_final" 0))))))
 
-;; Validate all four poll topologies and 3v1q halt latency.
+;; Validate all four poll topologies, 5v3q slow-reader & pipelined backpressure parity, and 3v1q halt latency.
 (def- check-w6-spsc ((r any)) -> bool !io
-  (let ((ls (s/split-lines (cat (at r 2) (at r 3)))))
+  (let* ((ls (s/split-lines (cat (at r 2) (at r 3))))
+         (sl (filter-s ls "SLOW_5v3q " "bytes="))
+         (pl (filter-s ls "PIPE_5v3q " "bytes="))
+         (sr (filter-s ls "SLOW_lin " "bytes="))
+         (sl-b (if (null sl) -1 (field-int (car sl) "bytes")))
+         (pl-b (if (null pl) -1 (field-int (car pl) "bytes")))
+         (sr-b (if (null sr) -1 (field-int (car sr) "bytes")))
+         (sl-s (if (null sl) "" (field-str (car sl) "sha")))
+         (pl-s (if (null pl) "" (field-str (car pl) "sha")))
+         (sr-s (if (null sr) "" (field-str (car sr) "sha"))))
     (and (spsc-ok "w6/spsc-3v1q-w4" ls "3v1q" 3 1 "lin3" 480 0)
          (spsc-ok "w6/spsc-5v3q-w4" ls "5v3q" 5 3 "lin6" 960 0)
+         (check "w7/spsc-5v3q-slow-reader-parity"
+                (and (> sl-b 40000) (= sl-b sr-b) (= pl-b sr-b) (> (len sl-s) 0) (equal sl-s sr-s) (equal pl-s sr-s))
+                (cat "slow=" (str sl-b) "/" (str sr-b) " pipe=" (str pl-b) "/" (str sr-b) " sha=" sl-s "/" pl-s "/" sr-s))
          (spsc-ok "w6/spsc-6v2q-w4" ls "6v2q" 6 2 "lin6" 960 0)
          (spsc-ok "w7/spsc-7v1q-w4" ls "7v1q" 7 1 "lin6" 960 0)
          (spsc-ok "w6/spsc-3v1q-halt-w4-latency" ls "3v1qh" 3 1 "lin3h" 30 1000)
@@ -2755,6 +3061,7 @@
          (check-loadgen-cpu-mask work)
          (check "w3/prep-security-fixtures" (prep-security-fixtures work) "fixture build failed")
          (check "w4/prep-udp-burst" (prep-udp-burst work) "udp_burst build failed")
+         (check "w7/prep-pipe-slow" (prep-pipe-slow work) "pipe_slow build failed")
          (let* ((jobs (list (suite-job work "poll" 1 1) (suite-job work "halt" 1 1)
                             (suite-job work "poll" 4 1) (suite-job work "halt" 4 1)
                             (suite-job work "halt" 1 0)
@@ -2777,7 +3084,7 @@
                             (vec "w6-spsc" (list "unshare" "-n" "/bin/sh" "-c" (aw-spsc-script) "sh"
                                                  (cat work "/uk_vmm") (cat work "/uk_alienweb.elf")
                                                  (cat work "/loadgen") (cat work "/bench_web_alien")
-                                                 (cat work "/w6-spsc"))
+                                                 (cat work "/w6-spsc") (cat work "/pipe_slow"))
                                  nil nil 300)))
                 (rs (sh/run-parallel 10 jobs)))
            (and (suites-ok (list (nth 0 rs) (nth 1 rs) (nth 2 rs) (nth 3 rs) (nth 4 rs)) specs)

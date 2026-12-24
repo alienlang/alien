@@ -329,9 +329,9 @@
         (cnt+! q K-S-TXB plen)
         (return 0)))
 
-    ;; Precomputes the 64-byte non-TSO CSUM-offload TX header template for connection `c` at K-CONN-TPL + idx*64:
-    ;; bytes 0..49 hold virtio_net_hdr (12 B) + Ethernet (14 B) + IPv4 (20 B) + TCP sport/dport (4 B); bytes 50..51
-    ;; hold valid=1, 52..55 ip_csum_base, 56..59 tcp_pseudo_base, and 60..63 (gen + 1) low 32 bits.
+    ;; Precomputes the 64-byte CSUM-offload TX header template (non-TSO and ZC TSO) for connection `c` at
+    ;; K-CONN-TPL + idx*64: bytes 0..49 hold virtio_net_hdr (12 B) + Ethernet (14 B) + IPv4 (20 B) + TCP sport/dport
+    ;; (4 B); bytes 50..51 hold valid=1, 52..55 ip_csum_base, 56..59 tcp_pseudo_base, and 60..63 (gen + 1) low 32 bits.
     (def conn_tpl_init ((q (slice u8 mut)) (c i64)) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
       (win! q c K-CS)
@@ -420,8 +420,8 @@
                    (idx i64 (load-u64 q (+ c K-CF-IDX)))
                    (tpl i64 (+ K-CONN-TPL (shl idx 6)))
                    (gen-tag i64 (bit-and (+ (load-u64 q (+ c K-CF-GEN)) 1) 4294967295)))
-              ;; Fast path: non-SYN, non-TSO, CSUM-offload segment with valid precomputed 64-byte header template.
-              (if (and (= thl 20) (= tso 0) (!= (bit-and feat K-F-CSUM) 0)
+              ;; Fast path: non-SYN CSUM-offload segment (non-TSO or ZC TSO) with valid precomputed 64-byte header template.
+              (if (and (= thl 20) (or (= tso 0) (= zcf 1)) (!= (bit-and feat K-F-CSUM) 0)
                        (>= idx 0) (< idx K-NCONN)
                        (= (load-u16 q (+ tpl 50)) 1) (= (load-u32 q (+ tpl 60)) gen-tag))
                 (let* ((ipid i64 (bit-and (+ (load-u64 q K-H-IPID) 1) 65535))
@@ -454,14 +454,21 @@
                                           (bswap32! (load-u64 q (+ c K-CF-RNXT)))))
                   (put-u32! q (+ tb 58) (bit-or 80 (bit-or (shl flags 8) (shl wndw 16))))
                   (put-u32! q (+ tb 62) pf)
-                  (if (> plen 0)
-                    (let* ((tail-room i64 (- K-CF-TXCAP pos))
-                           (p1 i64 (if (< plen tail-room) plen tail-room)))
-                      (call-leaf copy_fwd q (+ tb 66) (+ ring pos) p1)
-                      (if (> plen p1)
-                        (progn
-                          (call-leaf copy_fwd q (+ (+ tb 66) p1) ring (- plen p1))
-                          (cnt! q K-S-TXWRAP)))))
+                  (if (= tso 1)
+                    (progn
+                      (put! q (+ tb 1) 1)
+                      (put-u16! q (+ tb 4) mss)
+                      (call-leaf tx_head_zc q id pd (+ ring pos) plen idx)
+                      (cnt! q K-S-TSO)
+                      (cnt+! q K-S-TSOB plen))
+                    (if (> plen 0)
+                      (let* ((tail-room i64 (- K-CF-TXCAP pos))
+                             (p1 i64 (if (< plen tail-room) plen tail-room)))
+                        (call-leaf copy_fwd q (+ tb 66) (+ ring pos) p1)
+                        (if (> plen p1)
+                          (progn
+                            (call-leaf copy_fwd q (+ (+ tb 66) p1) ring (- plen p1))
+                            (cnt! q K-S-TXWRAP))))))
                   (cnt! q K-S-TXOFF))
                 (let* ((pip i64 (load-u64 q (+ c K-CF-PIP)))
                        (pmac i64 (load-u64 q (+ c K-CF-PMAC)))
