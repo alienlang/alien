@@ -1,0 +1,756 @@
+;;; tests/ml/ffi/m18_c8b_tts_oracle_leaves.aln
+;;; Test-only Typed Alien-S differential oracle for Wave C8B TTS freestanding leaves
+;;; (ext/ml/kernels/rt_c8b_tts_leaves.aln).
+;;;
+;;; Holds all convertible TTS oracle logic: golden 64-byte descriptor reconstruction,
+;;; full-byte descriptor/padding verification, surrounding canary fill & verification,
+;;; alignment/short-buffer preservation checks, BF16 RNE reference rounding, f32
+;;; tolerance checks, and test vectors with reference models pinned to pre-port results
+;;; for mega_reg_find, mega_table_plan, mega_prep, pack_args, and RoPE/resample edge cases.
+;;; Compiled via `alien --alien-s --allow-fp-simd --hidden --verify-ir -O2 --out-obj`.
+
+;; ---------------------------------------------------------------------------
+;; Golden verb catalog (all 35 TTS_* verbs) and negative/near-miss verb names
+;; ---------------------------------------------------------------------------
+
+;; Pipe-delimited names of all 35 TTS_* verbs in canonical order (indices 0..34).
+(const-bytes k_tts_verb_names
+  "TTS_PREPARE|TTS_ZERO|TTS_SET_I32|TTS_ROPE_TABLE|TTS_RESAMPLE_TAPS|TTS_WAV_SAVE|TTS_GEMV|TTS_ATTN|TTS_SAMPLE|TTS_FRAME_EMBED|TTS_ADVANCE|TTS_GATHER|TTS_SILU|TTS_ADD_ROWS|TTS_ADD_RMSNORM|TTS_SWIGLU|TTS_RVQ|TTS_IM2COL|TTS_RMSNORM_F32|TTS_ROPE_F32|TTS_CODEC_ATTN|TTS_SWIGLU_F32|TTS_SCALE_ADD|TTS_GELU|TTS_DWCONV_LN|TTS_FINAL_CONV|TTS_RESAMPLE|TTS_CONV_WPREP|TTS_TCONV_WPREP|TTS_CB_NORM|TTS_SNAKE_PREP|TTS_COPY_COLS|TTS_BF16_TO_F32|TTS_MEGA_TABLE|TTS_MEGA|")
+
+;; Expected verb ID for each of the 35 TTS_* verbs (100 for TTS_PREPARE, 1..34 otherwise).
+(const-table k_tts_verb_id (array u8 35)
+  (100 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34))
+
+;; Minimum valid arg count (na = ntoks - 3) for each of the 35 TTS_* verbs.
+(const-table k_tts_verb_min_na (array u8 35)
+  (0 1 3 6 1 4 18 22 19 12 3 7 2 6 7 4 9 9 6 6 6 4 5 2 8 8 5 5 8 6 5 7 3 3 24))
+
+;; Maximum valid arg count (na = ntoks - 3) for each of the 35 TTS_* verbs.
+(const-table k_tts_verb_max_na (array u8 35)
+  (0 1 18 6 1 4 18 22 19 12 3 7 2 6 7 4 9 9 6 6 6 4 5 2 8 8 5 5 8 6 5 7 3 240 24))
+
+;; Pipe-delimited unknown, truncated, wrong-case, and near-miss verb names (10 entries).
+(const-bytes k_tts_bad_verb_names
+  "|TTS_|TTS_X|TTS_NOPE|OTHER|tts_gemv|TTS_GEM|TTS_GEMV2|TTS_PREPARE_X|TTS_MEGA_TABL|")
+
+;; ---------------------------------------------------------------------------
+;; Golden 64-byte C8bTtsVerbSpec tables for all 27 device verbs (vid 6..32)
+;; Transcribed directly from the pre-port C switch golden bindings.
+;; ---------------------------------------------------------------------------
+
+;; 11-byte fixed headers for device verbs vid=6..32 (27 x 11 = 297 bytes):
+;; (verb_id, plan_op, n_slots, n_ints, i64_tok, u64_tok, f0_tok, f1_tok, f_flags, ar_mode, n_params).
+(const-table k_tts_spec_hdr (array u8 297)
+  (6 3 8 9 255 255 16 255 1 1 16
+   7 4 11 9 255 255 18 19 5 0 21
+   8 5 4 12 255 5 4 9 6 2 18
+   9 6 7 5 255 255 255 255 0 0 11
+   10 7 2 1 255 255 255 255 0 0 3
+   11 8 3 4 255 255 255 255 0 3 5
+   12 11 1 0 1 255 255 255 0 7 2
+   13 8 3 3 255 255 255 255 0 4 5
+   14 9 4 2 255 255 6 255 1 3 6
+   15 10 2 2 255 255 255 255 0 3 4
+   16 12 4 5 255 255 255 255 0 0 7
+   17 13 4 5 255 255 255 255 0 0 9
+   18 9 3 2 255 255 5 255 1 4 5
+   19 14 3 3 255 255 255 255 0 0 6
+   20 15 2 3 255 255 5 255 1 0 6
+   21 10 2 2 255 255 255 255 0 4 4
+   22 16 3 1 3 255 255 255 0 6 5
+   23 11 1 0 1 255 255 255 0 8 2
+   24 17 6 2 255 255 255 255 0 0 8
+   25 18 6 2 255 255 255 255 0 0 8
+   26 19 3 2 255 255 255 255 0 0 5
+   27 20 2 3 255 255 255 255 0 5 5
+   28 20 4 4 255 255 255 255 0 4 8
+   29 21 3 2 255 255 5 255 1 0 6
+   30 22 4 1 255 255 255 255 0 0 5
+   31 23 2 5 255 255 255 255 0 0 6
+   32 24 2 0 2 255 255 255 0 6 3))
+
+;; Packed active slot token indices for device verbs 6..32 (99 bytes total).
+(const-table k_tts_spec_slots (array u8 99)
+  (0 1 3 7 8 9 10 17
+   0 2 3 4 5 7 8 9 10 11 20
+   0 10 15 17
+   0 1 3 5 6 8 10
+   0 1
+   0 1 3
+   0
+   1 2 0
+   0 1 2 3
+   0 1
+   0 3 4 7
+   0 1 7 8
+   0 1 2
+   0 4 5
+   0 1
+   0 1
+   0 1 2
+   0
+   0 1 4 5 6 7
+   0 1 4 5 6 7
+   0 1 4
+   0 1
+   0 1 2 3
+   0 1 2
+   0 1 2 3
+   0 2
+   0 1))
+
+;; Starting byte offset in k_tts_spec_slots for each device verb d = vid - 6.
+(const-table k_tts_slot_off (array u16 27)
+  (0 8 19 23 30 32 35 36 39 43 45 49 53 56 59 61 63 66 67 73 79 82 84 88 91 95 97))
+
+;; Packed active int token indices for device verbs 6..32 (89 bytes total).
+(const-table k_tts_spec_ints (array u8 89)
+  (2 4 5 6 11 12 13 14 15
+   1 6 12 13 14 15 16 17 21
+   1 2 3 6 7 8 11 12 13 14 16 18
+   2 4 7 9 11
+   2
+   2 5 6 4
+   3 4 5
+   4 5
+   2 3
+   1 2 5 6 8
+   2 3 4 5 6
+   3 4
+   1 2 3
+   2 3 4
+   2 3
+   4
+   2 3
+   2 3
+   2 3
+   2 3 4
+   4 5 6 7
+   3 4
+   4
+   1 3 4 5 6))
+
+;; Starting byte offset in k_tts_spec_ints for each device verb d = vid - 6.
+(const-table k_tts_int_off (array u16 27)
+  (0 9 18 30 35 36 40 40 43 45 47 52 57 59 62 65 67 68 68 70 72 74 77 81 83 84 89))
+
+;; Packed active kernel parameter binding codes for device verbs 6..32 (189 bytes total).
+(const-table k_tts_spec_params (array u8 189)
+  (12 14 22 23 3 4 5 6 0 24 25 26 27 28 42 7
+   0 20 1 2 3 4 21 5 6 7 8 9 22 23 24 25 26 27 42 43 10
+   0 20 21 22 42 41 23 24 25 43 1 26 27 28 29 2 30 3
+   0 1 20 2 21 3 4 22 5 23 6
+   0 1 20
+   0 1 20 13 22
+   0 44
+   2 0 1 20 22
+   0 1 2 3 21 42
+   0 1 20 21
+   11 20 1 2 22 23 3
+   0 1 20 21 22 23 24 2 3
+   0 1 2 21 42
+   0 20 21 22 1 2
+   0 1 20 21 22 42
+   0 1 20 21
+   0 1 2 40 20
+   0 40
+   0 1 20 21 2 3 4 5
+   0 1 20 21 2 3 4 5
+   0 1 20 21 2
+   0 1 20 21 22
+   0 1 2 3 20 21 22 23
+   0 1 2 20 21 42
+   0 1 2 3 20
+   11 1 21 22 23 24
+   0 1 40))
+
+;; Starting byte offset in k_tts_spec_params for each device verb d = vid - 6.
+(const-table k_tts_param_off (array u16 27)
+  (0 16 37 55 66 69 74 76 81 87 91 98 107 112 118 124 128 133 135 143 151 156 161 169 175 180 186))
+
+;; ---------------------------------------------------------------------------
+;; Test vector tables for mega_table_plan, mega_reg_find, mega_prep, RoPE, pack_args
+;; ---------------------------------------------------------------------------
+
+;; Exhaustive mega_table_plan vectors: 20 triples (na, off, tab_numel) = 60 i64s.
+;; Preserves all 18 donor hostile/boundary cases plus 2 extra boundary checks.
+(const-table k_mega_table_cases (array i64 60)
+  (-9223372036854775808 0 9223372036854775807
+   -9223372036854775807 0 9223372036854775807
+   9223372036854775807 0 9223372036854775807
+   3 9223372036854775807 9223372036854775807
+   642 9223372036854775168 9223372036854775807
+   3 -9223372036854775808 9223372036854775807
+   -5 0 9223372036854775807
+   2 0 9223372036854775807
+   643 0 9223372036854775807
+   3 640 9223372036854775807
+   3 641 9223372036854775807
+   642 1 9223372036854775807
+   3 0 -9223372036854775808
+   3 0 0
+   10 0 8
+   10 635 640
+   642 0 640
+   3 639 640
+   3 0 1
+   642 0 639))
+
+;; Exhaustive mega_reg_find vectors: 9 tuples (tlen, live_mask, tab, create, fill_all) = 45 i64s.
+(const-table k_mega_reg_cases (array i64 45)
+  (64 3 20 0 0
+   64 1 20 1 0
+   64 255 99 1 0
+   64 255 99 0 0
+   64 255 99 1 1
+   64 254 99 1 1
+   63 3 20 0 0
+   0 3 20 1 0
+   -1 3 20 1 0))
+
+;; Hostile and invalid RoPE cases: 16 tuples (maxp, half, theta_bits, bf, clen, slen) = 96 i64s.
+;; Covers zero/neg dims, half>256, theta<=1/NaN/Inf, bad bf, short out_c/out_s, and P61/P62 wrap.
+(const-table k_rope_bad_cases (array i64 96)
+  (0 64 1176256512 0 32768 32768
+   -1 64 1176256512 0 32768 32768
+   4 0 1176256512 0 64 64
+   4 257 1176256512 0 4096 4096
+   4 4 1065353216 0 64 64
+   4 4 1056964608 0 64 64
+   4 4 0 0 64 64
+   4 4 3240099840 0 64 64
+   4 4 2143289344 0 64 64
+   4 4 2139095040 0 64 64
+   4 4 1176256512 2 64 64
+   4 4 1176256512 -1 64 64
+   4 4 1176256512 0 63 64
+   4 4 1176256512 1 32 31
+   2305843009213693952 1 1176256512 0 9223372036854775807 9223372036854775807
+   4611686018427387904 2 1176256512 1 9223372036854775807 9223372036854775807))
+
+;; Base 18-element TTS_MEGA dims vector (tl=2, cl=1 => total = 44 + 20 + 10 = 74).
+(const-table k_mega_base_dims (array i64 18)
+  (256 256 2 2 16 256 256 2 1 16 64 4 4 0 0 1 0 42))
+
+;; mega_prep test cases: 15 tuples (dlen, flen, splen, tl, cl, reg_n, f_mut_idx, f_mut_bits) = 120 i64s.
+;; f_mut_idx < 0 keeps default valid floats {0.0, 0.0, 1.0, 1e-5, 1.0}; >= 0 overrides float[f_mut_idx].
+(const-table k_mega_prep_cases (array i64 120)
+  (144 20 160 2 1 74 -1 0
+   144 20 160 2 1 74 0 3212836864
+   144 20 160 2 1 74 0 2147483648
+   144 20 160 2 1 74 1 2147483648
+   144 20 160 2 1 74 1 2143289344
+   144 20 160 2 1 74 2 0
+   144 20 160 2 1 74 3 3072837036
+   144 20 160 2 1 74 4 2139095040
+   144 20 176 0 0 44 -1 0
+   144 20 160 -1 1 74 -1 0
+   144 20 160 2 -1 74 -1 0
+   144 20 160 30 30 644 -1 0
+   144 20 160 2 1 75 -1 0
+   143 20 160 2 1 74 -1 0
+   144 19 160 2 1 74 -1 0))
+
+;; pack_args test cases: 24 tuples
+;; (vid, splen, ivlen, i64v, u64v, f0_bits, f1_bits, ds2_pres, arlen) = 216 i64s.
+;; Covers all 9 ar_mode values (0..8), all float-bound flags (1,2,4,5,6), NaN/Inf/-0.0,
+;; u64v 32-bit boundary, ds2_pres 0/1, short buffers, and oversized output buffer.
+(const-table k_pack_args_cases (array i64 216)
+  (6 64 96 0 0 1065353216 0 1 144
+   6 64 96 0 0 1065353216 0 0 160
+   6 64 96 0 0 0 0 1 144
+   6 64 96 0 0 2143289344 0 1 144
+   7 64 96 0 0 1065353216 1065353216 0 144
+   7 64 96 0 0 1065353216 0 0 144
+   7 64 96 0 0 1065353216 2139095040 0 144
+   8 64 96 0 42 0 1065353216 0 144
+   8 64 96 0 42 2147483648 1065353216 0 144
+   8 64 96 0 4294967295 0 1065353216 0 144
+   8 64 96 0 4294967296 0 1065353216 0 144
+   8 64 96 0 42 3184315597 1065353216 0 144
+   8 64 96 0 42 0 0 0 144
+   11 64 96 0 0 0 0 0 144
+   13 64 96 0 0 0 0 0 144
+   27 64 96 0 0 0 0 0 144
+   22 64 96 777 0 0 0 0 144
+   32 64 96 888 0 0 0 0 144
+   12 64 96 999 0 0 0 0 144
+   23 64 96 1234 0 0 0 0 144
+   6 63 96 0 0 1065353216 0 1 144
+   6 64 95 0 0 1065353216 0 1 144
+   6 64 96 0 0 1065353216 0 1 143
+   6 64 96 0 0 1065353216 0 1 -1))
+
+;; ---------------------------------------------------------------------------
+;; Canary fill & verification helpers
+;; ---------------------------------------------------------------------------
+
+;; Computes deterministic canary byte for buffer position i and fill pattern seed:
+;; 0=0x00, 1=0xFF, 2=0xEE, 3=0x55, 4=0xAA, 5+=position-dependent non-uniform pattern.
+(def- canary_byte ((i i64) (seed i64)) -> i64
+  (if (= seed 0) (return 0))
+  (if (= seed 1) (return 255))
+  (if (= seed 2) (return 238))
+  (if (= seed 3) (return 85))
+  (if (= seed 4) (return 170))
+  (return (bit-and (+ (+ 61 (* i 37)) (* seed 19)) 255)))
+
+;; Fills every byte of buf with the deterministic canary pattern for seed.
+(def tts_test_fill_canary ((buf (slice u8 mut)) (seed i64)) -> i64
+  (let ((i i64 0) (n i64 (len buf)))
+    (while (< i n)
+      (put! buf i (call-leaf canary_byte i seed))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Verifies that all bytes outside [lo, hi) in buf still match canary_byte(i, seed).
+;; Pass lo == hi (e.g. 0, 0) to verify that the entire buffer is untouched.
+;; Returns 0 on match, or (-1000 - i) at the first corrupted byte index i.
+(def tts_test_check_canary ((buf (slice u8)) (lo i64) (hi i64) (seed i64)) -> i64
+  (let ((i i64 0) (n i64 (len buf)))
+    (while (< i n)
+      (if (or (< i lo) (>= i hi))
+        (let ((want i64 (call-leaf canary_byte i seed)))
+          (if (!= (at buf i) want) (return (- -1000 i)))))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; ---------------------------------------------------------------------------
+;; Verb catalog extraction and golden 64-byte C8bTtsVerbSpec verification
+;; ---------------------------------------------------------------------------
+
+;; Copies the idx-th pipe-delimited string from table s into dst and returns its length, or -1.
+(def- copy_pipe_item ((s (slice u8)) (idx i64) (dst (slice u8 mut))) -> i64
+  (if (< idx 0) (return -1))
+  (let ((pos i64 0) (n i64 (len s)) (cur i64 0))
+    (while (and (< pos n) (< cur idx))
+      (if (= (at s pos) 124) (set! cur (+ cur 1)))
+      (set! pos (+ pos 1)))
+    (if (!= cur idx) (return -1))
+    (let ((out_len i64 0))
+      (while (and (< pos n) (!= (at s pos) 124))
+        (if (>= out_len (len dst)) (return -1))
+        (put! dst out_len (at s pos))
+        (set! out_len (+ out_len 1))
+        (set! pos (+ pos 1)))
+      (if (and (< pos n) (= (at s pos) 124)) (return out_len))
+      (return -1))))
+
+;; Exports the idx-th TTS verb name (0..34) into name_out and writes 3 i64s (vid, min_na, max_na)
+;; into meta_out (24 B). Returns name length on success, or -1 when idx is out of range.
+(def tts_test_verb_info ((idx i64) (name_out (slice u8 mut)) (meta_out (slice u8 mut))) -> i64
+  (if (or (< idx 0) (>= idx 35) (< (len meta_out) 24)) (return -1))
+  (let ((nlen i64 (call-leaf copy_pipe_item k_tts_verb_names idx name_out)))
+    (if (< nlen 0) (return -1))
+    (put-u64! meta_out 0 (at k_tts_verb_id idx))
+    (put-u64! meta_out 8 (at k_tts_verb_min_na idx))
+    (put-u64! meta_out 16 (at k_tts_verb_max_na idx))
+    (return nlen)))
+
+;; Exports the idx-th unknown/negative verb name (0..9) into name_out. Returns length or -1.
+(def tts_test_bad_verb_info ((idx i64) (name_out (slice u8 mut))) -> i64
+  (if (or (< idx 0) (>= idx 10)) (return -1))
+  (let ((nlen i64 (call-leaf copy_pipe_item k_tts_bad_verb_names idx name_out)))
+    (return nlen)))
+
+;; Verifies header bytes buf[off..off+11), pad0 byte 11 == 0, and pad1 bytes 56..63 == 0.
+(def- chk_spec_hdr_pad ((d i64) (buf (slice u8)) (off i64)) -> i64
+  (let ((hb i64 (* d 11)) (i i64 0))
+    (while (< i 11)
+      (if (!= (at buf (+ off i)) (at k_tts_spec_hdr (+ hb i))) (return (- -200 i)))
+      (set! i (+ i 1)))
+    (if (!= (at buf (+ off 11)) 0) (return -211))
+    (set! i 56)
+    (while (< i 64)
+      (if (!= (at buf (+ off i)) 0) (return (- -200 i)))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Verifies slot_tok bytes 12..22 (active entries match golden + token bound < na; tail == 0).
+(def- chk_spec_slots ((d i64) (ns i64) (na i64) (buf (slice u8)) (off i64) (chk_toks i64)) -> i64
+  (let ((so i64 (at k_tts_slot_off d)) (i i64 0))
+    (while (< i 11)
+      (let ((want i64 (if (< i ns) (at k_tts_spec_slots (+ so i)) 0))
+            (got i64 (at buf (+ off (+ 12 i)))))
+        (if (!= got want) (return (- -212 i)))
+        (if (and (!= chk_toks 0) (< i ns) (>= got na)) (return (- -300 i))))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Verifies int_tok bytes 23..34 (active entries match golden + token bound < na; tail == 0).
+(def- chk_spec_ints ((d i64) (ni i64) (na i64) (buf (slice u8)) (off i64) (chk_toks i64)) -> i64
+  (let ((io i64 (at k_tts_int_off d)) (i i64 0))
+    (while (< i 12)
+      (let ((want i64 (if (< i ni) (at k_tts_spec_ints (+ io i)) 0))
+            (got i64 (at buf (+ off (+ 23 i)))))
+        (if (!= got want) (return (- -223 i)))
+        (if (and (!= chk_toks 0) (< i ni) (>= got na)) (return (- -350 i))))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Verifies p_code bytes 35..55 (active entries match golden; unused tail bytes == 0).
+(def- chk_spec_params ((d i64) (np i64) (buf (slice u8)) (off i64)) -> i64
+  (let ((po i64 (at k_tts_param_off d)) (i i64 0))
+    (while (< i 21)
+      (let ((want i64 (if (< i np) (at k_tts_spec_params (+ po i)) 0))
+            (got i64 (at buf (+ off (+ 35 i)))))
+        (if (!= got want) (return (- -235 i))))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Verifies all 64 descriptor bytes at buf[off..off+64) (including pad0, unused tails, and
+;; pad1[0..7]), active token bounds against arity na, and surrounding canaries.
+(def- check_written_spec ((vid i64) (na i64) (buf (slice u8)) (off i64) (seed i64) (chk_toks i64)) -> i64
+  (if (or (< vid 6) (> vid 32) (< off 0) (> (+ off 64) (len buf))) (return -10))
+  (let ((cr i64 (call-leaf tts_test_check_canary buf off (+ off 64) seed)))
+    (if (!= cr 0) (return cr)))
+  (let* ((d i64 (- vid 6))
+         (r0 i64 (call-leaf chk_spec_hdr_pad d buf off)))
+    (if (!= r0 0) (return r0))
+    (let* ((ns i64 (at buf (+ off 2)))
+           (ni i64 (at buf (+ off 3)))
+           (np i64 (at buf (+ off 10)))
+           (r1 i64 (call-leaf chk_spec_slots d ns na buf off chk_toks)))
+      (if (!= r1 0) (return r1))
+      (let ((r2 i64 (call-leaf chk_spec_ints d ni na buf off chk_toks)))
+        (if (!= r2 0) (return r2)))
+      (let ((r3 i64 (call-leaf chk_spec_params d np buf off)))
+        (if (!= r3 0) (return r3)))
+      (if (!= chk_toks 0)
+        (let ((k i64 4))
+          (while (< k 8)
+            (let ((tk i64 (at buf (+ off k))))
+              (if (and (!= tk 255) (>= tk na)) (return (- -380 k))))
+            (set! k (+ k 1)))))
+      (return 0))))
+
+;; Full differential checker for c8b_tts_verb_spec_by_id (mode==0) and c8b_tts_classify_verb (mode==1).
+;; For mode==0: id_or_idx is raw vid; na is ignored.
+;; For mode==1: id_or_idx is verb index 0..34, or -1 for unknown/short verb (expected rc==0).
+;; Always checks return code, full 64-byte descriptor (including pad0 and pad1[0..7]), token bounds,
+;; and leading/trailing canary or complete short-buffer preservation. Returns 0 on pass.
+(def tts_test_check_spec ((id_or_idx i64) (na i64) (rc i64) (buf (slice u8))
+                          (off i64) (olen i64) (seed i64) (mode i64)) -> i64
+  (if (= mode 0)
+    (progn
+      (if (or (< olen 64) (< id_or_idx 6) (> id_or_idx 32))
+        (progn
+          (if (!= rc -1) (return -1))
+          (let ((cr i64 (call-leaf tts_test_check_canary buf 0 0 seed)))
+            (return cr))))
+      (if (!= rc 0) (return -2))
+      (let ((wr i64 (call-leaf check_written_spec id_or_idx 0 buf off seed 0)))
+        (return wr))))
+  (if (or (< id_or_idx 0) (>= id_or_idx 35) (< olen 64))
+    (progn
+      (if (!= rc 0) (return -3))
+      (let ((cr i64 (call-leaf tts_test_check_canary buf 0 0 seed)))
+        (return cr))))
+  (let* ((vid i64 (at k_tts_verb_id id_or_idx))
+         (lo i64 (at k_tts_verb_min_na id_or_idx))
+         (hi i64 (at k_tts_verb_max_na id_or_idx)))
+    (if (or (< na lo) (> na hi))
+      (progn
+        (if (!= rc -1) (return -4))
+        (let ((cr i64 (call-leaf tts_test_check_canary buf 0 0 seed)))
+          (return cr))))
+    (if (!= rc vid) (return -5))
+    (if (or (< vid 6) (> vid 32))
+      (let ((cr i64 (call-leaf tts_test_check_canary buf 0 0 seed)))
+        (return cr)))
+    (if (!= rc (at buf off)) (return -6))
+    (let ((wr i64 (call-leaf check_written_spec vid na buf off seed 1)))
+      (return wr))))
+
+;; ---------------------------------------------------------------------------
+;; IEEE-754 f32/BF16 reference helpers for RoPE and resample differential checks
+;; ---------------------------------------------------------------------------
+
+;; BF16 round-to-nearest-even reference from IEEE-754 f32 bits (quiet NaN preserved).
+(def tts_test_ref_bf16 ((f32_bits i64)) -> i64
+  (let ((u i64 (bit-and f32_bits 4294967295)))
+    (if (u> (bit-and u 2147483647) 2139095040)
+      (return (bit-and (bit-or (shr u 16) 64) 65535)))
+    (let ((bias i64 (+ 32767 (bit-and (shr u 16) 1))))
+      (return (bit-and (shr (+ u bias) 16) 65535)))))
+
+;; Verifies count f32 values in got against ref within tolerance tol_bits (f32 bits), rejecting NaN/Inf.
+;; Returns 0 on pass, or (-10000 - i) on first mismatch at element i.
+(def tts_test_check_f32_tol ((got (slice u8)) (ref (slice u8)) (count i64) (tol_bits i64)) -> i64
+  (if (or (< count 0) (< (len got) (shl count 2)) (< (len ref) (shl count 2))) (return -1))
+  (let ((tol f64 (f32->f64 (bits->f32 (bit-and tol_bits 4294967295))))
+        (i i64 0))
+    (while (< i count)
+      (let* ((gb i64 (load-u32 got (shl i 2)))
+             (rb i64 (load-u32 ref (shl i 2))))
+        (if (or (= (bit-and gb 2139095040) 2139095040) (= (bit-and rb 2139095040) 2139095040))
+          (return (- -10000 i)))
+        (let ((diff f64 (f64-abs (f64- (f32->f64 (bits->f32 gb)) (f32->f64 (bits->f32 rb))))))
+          (if (= (f64-le diff tol) 0) (return (- -10000 i)))))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Verifies count BF16 u16 values in bf16_buf match tts_test_ref_bf16(f32_buf[i]) bit-for-bit.
+(def tts_test_check_bf16_match ((f32_buf (slice u8)) (bf16_buf (slice u8)) (count i64)) -> i64
+  (if (or (< count 0) (< (len f32_buf) (shl count 2)) (< (len bf16_buf) (shl count 1))) (return -1))
+  (let ((i i64 0))
+    (while (< i count)
+      (let ((want i64 (call-leaf tts_test_ref_bf16 (load-u32 f32_buf (shl i 2))))
+            (got i64 (load-u16 bf16_buf (shl i 1))))
+        (if (!= got want) (return (- -20000 i))))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Exports the idx-th hostile/invalid RoPE case (0..15) as 6 i64s into meta_out (48 B).
+;; Returns 1 if idx is valid, 0 when exhausted, or -1 on short meta_out.
+(def tts_test_rope_bad_case ((idx i64) (meta_out (slice u8 mut))) -> i64
+  (if (< (len meta_out) 48) (return -1))
+  (if (or (< idx 0) (>= idx 16)) (return 0))
+  (let ((b i64 (* idx 6)) (i i64 0))
+    (while (< i 6)
+      (put-u64! meta_out (shl i 3) (at k_rope_bad_cases (+ b i)))
+      (set! i (+ i 1)))
+    (return 1)))
+
+;; ---------------------------------------------------------------------------
+;; Reference checks for mega_reg_find, mega_table_plan, mega_prep and pack_args
+;; ---------------------------------------------------------------------------
+
+;; Fold one status followed by the accepted bytes in ABI order. The caller pins the result to the
+;; original C formulas so matching errors in the model and the production leaf cannot cancel out.
+(def tts_test_fold ((state i64) (rc i64) (out (slice u8))) -> i64
+  (let ((h i64 (* (bit-xor state rc) 1099511628211)) (i i64 0))
+    (while (< i (len out))
+      (set! h (* (bit-xor h (at out i)) 1099511628211))
+      (set! i (+ i 1)))
+    (return h)))
+
+;; Model the table geometry accepted by c8b_tts_mega_table_plan.
+(def- ref_mega_table_plan ((na i64) (off i64) (numel i64)) -> i64
+  (if (or (< na 3) (> na 642) (< off 0) (> off 640)) (return -1))
+  (let ((nh i64 (- na 2)))
+    (if (or (> (+ off nh) 640) (< numel (+ off nh))) (return -1))
+    (return nh)))
+
+;; Exports the idx-th mega_table_plan case (0..19) as 4 i64s (na, off, numel, want) into meta_out.
+(def tts_test_mega_table_case ((idx i64) (meta_out (slice u8 mut))) -> i64
+  (if (< (len meta_out) 32) (return -1))
+  (if (or (< idx 0) (>= idx 20)) (return 0))
+  (let* ((b i64 (* idx 3))
+         (na i64 (at k_mega_table_cases b))
+         (off i64 (at k_mega_table_cases (+ b 1)))
+         (numel i64 (at k_mega_table_cases (+ b 2)))
+         (want i64 (call-leaf ref_mega_table_plan na off numel)))
+    (put-u64! meta_out 0 na)
+    (put-u64! meta_out 8 off)
+    (put-u64! meta_out 16 numel)
+    (put-u64! meta_out 24 want)
+    (return 1)))
+
+;; Model registry hits and first-free selection for c8b_tts_mega_reg_find.
+(def- ref_mega_reg_find ((tabs (slice u8)) (tlen i64) (live_mask i64) (tab i64) (create i64)) -> i64
+  (if (< tlen 64) (return -1))
+  (let ((free_slot i64 -1) (i i64 0))
+    (while (< i 8)
+      (let ((tv i64 (load-u64 tabs (shl i 3)))
+            (live i64 (bit-and (shr live_mask i) 1)))
+        (if (and (= tv tab) (!= live 0)) (return i))
+        (if (and (< free_slot 0) (or (= tv 0) (= live 0))) (set! free_slot i)))
+      (set! i (+ i 1)))
+    (if (and (!= create 0) (>= free_slot 0)) (return (+ 8 free_slot)))
+    (return -1)))
+
+;; Exports the idx-th mega_reg_find case (0..8): fills 64B tabs_out and writes 5 i64s
+;; (tlen, live_mask, tab, create, want) into meta_out (40 B). Returns 1 valid, 0 done.
+(def tts_test_mega_reg_case ((idx i64) (tabs_out (slice u8 mut)) (meta_out (slice u8 mut))) -> i64
+  (if (or (< (len tabs_out) 64) (< (len meta_out) 40)) (return -1))
+  (if (or (< idx 0) (>= idx 9)) (return 0))
+  (let* ((b i64 (* idx 5))
+         (tlen i64 (at k_mega_reg_cases b))
+         (lmask i64 (at k_mega_reg_cases (+ b 1)))
+         (tab i64 (at k_mega_reg_cases (+ b 2)))
+         (create i64 (at k_mega_reg_cases (+ b 3)))
+         (fill_all i64 (at k_mega_reg_cases (+ b 4)))
+         (i i64 0))
+    (while (< i 8)
+      (let ((val i64 (if (!= fill_all 0) (* (+ i 1) 10) (if (= i 0) 10 (if (= i 1) 20 0)))))
+        (put-u64! tabs_out (shl i 3) val))
+      (set! i (+ i 1)))
+    (let ((want i64 (call-leaf ref_mega_reg_find tabs_out tlen lmask tab create)))
+      (put-u64! meta_out 0 tlen)
+      (put-u64! meta_out 8 lmask)
+      (put-u64! meta_out 16 tab)
+      (put-u64! meta_out 24 create)
+      (put-u64! meta_out 32 want)
+      (return 1))))
+
+;; Returns 1 iff f32 bits are finite and strictly positive (> 0.0f).
+(def- ref_f32_pos ((bits i64)) -> i64
+  (let* ((u i64 (bit-and bits 4294967295))
+         (ex i64 (bit-and u 2139095040))
+         (mag i64 (bit-and u 2147483647)))
+    (return (if (and (= (bit-and u 2147483648) 0) (!= ex 2139095040) (!= mag 0)) 1 0))))
+
+;; Returns 1 iff f32 bits are finite and non-negative (>= 0.0f, including -0.0f).
+(def- ref_f32_nonneg ((bits i64)) -> i64
+  (let* ((u i64 (bit-and bits 4294967295))
+         (ex i64 (bit-and u 2139095040))
+         (mag i64 (bit-and u 2147483647)))
+    (if (= ex 2139095040) (return 0))
+    (return (if (or (= (bit-and u 2147483648) 0) (= mag 0)) 1 0))))
+
+;; Builds the idx-th mega_prep case (0..14): populates dims_out (144 B), f32s_out (20 B),
+;; and 4 i64s (dlen, flen, reg_n, splen) in meta_out (32 B). Returns 1 valid, 0 done.
+(def tts_test_mega_prep_build ((idx i64) (dims_out (slice u8 mut))
+                               (f32s_out (slice u8 mut)) (meta_out (slice u8 mut))) -> i64
+  (if (or (< (len dims_out) 144) (< (len f32s_out) 20) (< (len meta_out) 32)) (return -1))
+  (if (or (< idx 0) (>= idx 15)) (return 0))
+  (let ((i i64 0))
+    (while (< i 18)
+      (put-u64! dims_out (shl i 3) (at k_mega_base_dims i))
+      (set! i (+ i 1))))
+  ;; Default valid f32s: {0.0f, 0.0f, 1.0f, 1e-5f (0x3727c5ac), 1.0f}
+  (put-u32! f32s_out 0 0)
+  (put-u32! f32s_out 4 0)
+  (put-u32! f32s_out 8 1065353216)
+  (put-u32! f32s_out 12 925353388)
+  (put-u32! f32s_out 16 1065353216)
+  (let* ((b i64 (* idx 8))
+         (dlen i64 (at k_mega_prep_cases b))
+         (flen i64 (at k_mega_prep_cases (+ b 1)))
+         (splen i64 (at k_mega_prep_cases (+ b 2)))
+         (tl i64 (at k_mega_prep_cases (+ b 3)))
+         (cl i64 (at k_mega_prep_cases (+ b 4)))
+         (reg_n i64 (at k_mega_prep_cases (+ b 5)))
+         (fmi i64 (at k_mega_prep_cases (+ b 6)))
+         (fmb i64 (at k_mega_prep_cases (+ b 7))))
+    (put-u64! dims_out 24 tl)
+    (put-u64! dims_out 64 cl)
+    (if (and (>= fmi 0) (< fmi 5)) (put-u32! f32s_out (shl fmi 2) fmb))
+    (put-u64! meta_out 0 dlen)
+    (put-u64! meta_out 8 flen)
+    (put-u64! meta_out 16 reg_n)
+    (put-u64! meta_out 24 splen)
+    (return 1)))
+
+;; Verifies c8b_tts_mega_prep result rc, full 160-byte out_sp content, and surrounding canaries
+;; (or complete buffer preservation on error/short-length). Returns 0 on pass.
+(def tts_test_mega_prep_check ((idx i64) (rc i64) (dims (slice u8)) (f32s (slice u8))
+                               (buf (slice u8)) (off i64) (splen i64) (seed i64)) -> i64
+  (if (or (< idx 0) (>= idx 15) (< (len dims) 144) (< (len f32s) 20)) (return -1))
+  (let* ((b i64 (* idx 8))
+         (dlen i64 (at k_mega_prep_cases b))
+         (flen i64 (at k_mega_prep_cases (+ b 1)))
+         (tl i64 (load-u64 dims 24))
+         (cl i64 (load-u64 dims 64))
+         (reg_n i64 (at k_mega_prep_cases (+ b 5)))
+         (bad_sz i64 (if (or (< dlen 144) (< flen 20) (< splen 160)) 1 0))
+         (bad_lc i64 (if (or (< tl 0) (< cl 0) (> tl 640) (> cl 640)) 1 0))
+         (tot i64 (if (= bad_lc 0) (+ 44 (+ (* 10 tl) (* 10 cl))) -1)))
+    (if (or (!= bad_sz 0) (!= bad_lc 0) (< tot 44) (> tot 640) (!= reg_n tot))
+      (progn
+        (if (!= rc -1) (return -2))
+        (let ((cr i64 (call-leaf tts_test_check_canary buf 0 0 seed)))
+          (return cr))))
+    (if (!= rc tot) (return -3))
+    (if (or (< off 0) (> (+ off 160) (len buf))) (return -4))
+    (let ((cr i64 (call-leaf tts_test_check_canary buf off (+ off 160) seed)))
+      (if (!= cr 0) (return cr)))
+    (let ((i i64 0))
+      (while (< i 18)
+        (if (!= (load-u64 buf (+ off (shl i 3))) (load-u64 dims (shl i 3))) (return (- -400 i)))
+        (set! i (+ i 1))))
+    (let ((f_ok i64 (if (and (!= (call-leaf ref_f32_nonneg (load-u32 f32s 0)) 0)
+                             (!= (call-leaf ref_f32_nonneg (load-u32 f32s 4)) 0)
+                             (!= (call-leaf ref_f32_pos (load-u32 f32s 8)) 0)
+                             (!= (call-leaf ref_f32_pos (load-u32 f32s 12)) 0)
+                             (!= (call-leaf ref_f32_pos (load-u32 f32s 16)) 0))
+                      1 0)))
+      (if (!= (load-u64 buf (+ off 144)) f_ok) (return -420))
+      (if (!= (load-u64 buf (+ off 152)) reg_n) (return -421))
+      (return 0))))
+
+;; Exports the idx-th pack_args case (0..23): fills iv_out (96 B = {1..12}) and writes 9 i64s
+;; (vid, splen, ivlen, i64v, u64v, f0_bits, f1_bits, ds2_pres, arlen) into meta_out (72 B).
+(def tts_test_pack_args_build ((idx i64) (iv_out (slice u8 mut)) (meta_out (slice u8 mut))) -> i64
+  (if (or (< (len iv_out) 96) (< (len meta_out) 72)) (return -1))
+  (if (or (< idx 0) (>= idx 24)) (return 0))
+  (let ((i i64 0))
+    (while (< i 12)
+      (put-u64! iv_out (shl i 3) (+ i 1))
+      (set! i (+ i 1))))
+  (let ((b i64 (* idx 9)) (k i64 0))
+    (while (< k 9)
+      (put-u64! meta_out (shl k 3) (at k_pack_args_cases (+ b k)))
+      (set! k (+ k 1)))
+    (return 1)))
+
+;; Returns 0 if pack_args case idx must succeed, or -1 if it must be rejected.
+(def- ref_pack_args_ok ((idx i64) (sp (slice u8))) -> i64
+  (let* ((b i64 (* idx 9))
+         (splen i64 (at k_pack_args_cases (+ b 1)))
+         (ivlen i64 (at k_pack_args_cases (+ b 2)))
+         (f0 i64 (at k_pack_args_cases (+ b 5)))
+         (f1 i64 (at k_pack_args_cases (+ b 6)))
+         (arlen i64 (at k_pack_args_cases (+ b 8))))
+    (if (or (< splen 64) (< ivlen 96) (< arlen 144)) (return -1))
+    (let* ((f0t i64 (at sp 6))
+           (f1t i64 (at sp 7))
+           (ff i64 (at sp 8)))
+      (if (!= f0t 255)
+        (progn
+          (if (and (!= (bit-and ff 1) 0) (= (call-leaf ref_f32_pos f0) 0)) (return -1))
+          (if (and (!= (bit-and ff 2) 0) (= (call-leaf ref_f32_nonneg f0) 0)) (return -1))))
+      (if (and (!= f1t 255) (!= (bit-and ff 4) 0) (= (call-leaf ref_f32_pos f1) 0)) (return -1))
+      (return 0))))
+
+;; Computes the expected k-th i64 word (0..17) of RtTtsArgsDesc for pack_args case idx.
+(def- ref_pack_args_word ((k i64) (idx i64) (sp (slice u8)) (iv (slice u8))) -> i64
+  (if (= k 0) (return (at sp 1)))
+  (let* ((b i64 (* idx 9))
+         (i64v i64 (at k_pack_args_cases (+ b 3)))
+         (u64v i64 (at k_pack_args_cases (+ b 4)))
+         (ds2 i64 (at k_pack_args_cases (+ b 7)))
+         (ni i64 (at sp 3))
+         (arm i64 (at sp 9)))
+    (if (or (= arm 0) (= arm 1) (= arm 2))
+      (progn
+        (if (and (= arm 1) (= k 10)) (return ds2))
+        (if (and (= arm 2) (= k 13)) (return (if (u<= u64v 4294967295) 1 0)))
+        (if (and (>= k 1) (<= k ni) (<= k 12)) (return (load-u64 iv (shl (- k 1) 3))))
+        (return 0)))
+    (if (or (= arm 3) (= arm 4) (= arm 5))
+      (progn
+        (if (= k 1) (return (if (= arm 4) 1 0)))
+        (if (and (= arm 5) (= k 5)) (return 1))
+        (if (and (>= k 2) (< (- k 2) ni) (< (- k 2) 12)) (return (load-u64 iv (shl (- k 2) 3))))
+        (return 0)))
+    (if (= arm 6)
+      (progn
+        (if (= k 1) (return i64v))
+        (if (and (= k 2) (> ni 0)) (return (load-u64 iv 0)))
+        (return 0)))
+    (if (= k 1) (return (if (= arm 8) 1 0)))
+    (if (= k 2) (return i64v))
+    (return 0)))
+
+;; Verifies c8b_tts_pack_args return code, all 144 bytes (18 i64 words) of output ar, and
+;; surrounding canaries (or complete buffer preservation on error/short-length). Returns 0 on pass.
+(def tts_test_pack_args_check ((idx i64) (rc i64) (sp (slice u8)) (iv (slice u8))
+                               (buf (slice u8)) (off i64) (seed i64)) -> i64
+  (if (or (< idx 0) (>= idx 24) (< (len sp) 64) (< (len iv) 96)) (return -1))
+  (let ((want_rc i64 (call-leaf ref_pack_args_ok idx sp)))
+    (if (!= rc want_rc) (return -2))
+    (if (!= want_rc 0)
+      (let ((cr i64 (call-leaf tts_test_check_canary buf 0 0 seed)))
+        (return cr)))
+    (if (or (< off 0) (> (+ off 144) (len buf))) (return -3))
+    (let ((cr i64 (call-leaf tts_test_check_canary buf off (+ off 144) seed)))
+      (if (!= cr 0) (return cr)))
+    (let ((k i64 0))
+      (while (< k 18)
+        (let ((want i64 (call-leaf ref_pack_args_word k idx sp iv))
+              (got i64 (load-u64 buf (+ off (shl k 3)))))
+          (if (!= got want) (return (- -500 k))))
+        (set! k (+ k 1))))
+    (return 0)))

@@ -2635,7 +2635,8 @@
              (list "Wave C7B freestanding Typed Alien-S interact+recsys leaves (m18_c7b)" '("tests/ml/ffi/m18_c7b_interact_recsys_fs_test.aln") "M18_C7B_INTERACT_RECSYS_FS_OK")
              (list "OSS Wave 4B GPU TBE Philox-4x32-10 SR suite (m18_w4b)" '("tests/ml/recsys/m18_w4b_gpu_tbe_sr_test.aln") "M18_W4B_GPU_TBE_SR_PASSED")
              (list "Wave 8D NCCL/TP4/EP8/8GPU freestanding Typed Alien-S leaves (m18_w8d_nccl_tp_ep_fs_test)" '("tests/ml/m18_w8d_nccl_tp_ep_fs_test.aln") "M18_W8D_NCCL_TP_EP_FS_OK")
-             (list "Wave 8D bounded teardown & no-ncclCommDestroy probes (m18_w8d_teardown_probes_test)" '("tests/ml/m18_w8d_teardown_probes_test.aln") "M18_W8D_TEARDOWN_PROBES_OK")))
+             (list "Wave 8D bounded teardown & no-ncclCommDestroy probes (m18_w8d_teardown_probes_test)" '("tests/ml/m18_w8d_teardown_probes_test.aln") "M18_W8D_TEARDOWN_PROBES_OK")
+             (list "Wave C8B Conv1D/TTS/Whisper/Omni/Omni-Talker freestanding leaves (m18_c8b)" '("tests/ml/ffi/m18_c8b_audio_omni_tts_fs_test.aln") "M18_C8B_AUDIO_OMNI_TTS_FS_OK")))
          (fsm-job (vec (vec "Pure-Alien AlienFSM smoke, adversarial ABI & fuzz suite (ext/ml/fsm)" "DIFFERENTIAL FUZZING COMPLETE")
                        (list "/bin/sh" "-c"
                              "set -eu; if ! command -v make >/dev/null 2>&1; then echo '[SKIP] ext/ml/fsm: make not found'; echo '[SKIP-SUITE] ext/ml/fsm: make not found'; exit 0; fi; d=$(mktemp -d); trap 'rm -rf -- \"$d\"' EXIT; make -C ext/ml/fsm BUILD_DIR=\"$d\" test test-adversarial fuzz")

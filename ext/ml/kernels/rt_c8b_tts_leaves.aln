@@ -1,0 +1,721 @@
+;;; ext/ml/kernels/rt_c8b_tts_leaves.aln -- Freestanding zero-UND hidden Typed Alien-S leaves
+;;; for ext/ml/rt_cuda_tts.h (Wave C8B Module 2, 8 hidden c8b_tts_* exports).
+;;;
+;;; Implements pure IEEE-754 f64 RoPE table generation (f32 and RNE bf16), 2-phase 64-tap
+;;; windowed-sinc 24k->16k resampling filterbank generation, TTS_MEGA registry lookup/allocation,
+;;; TTS_MEGA_TABLE / TTS_MEGA preparation & validation, and complete 35-verb TTS_* classification
+;;; + kernel parameter binding table generation.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--visibility hidden --allow-fp-simd
+;;; --strict-unpriv --verify-ir, 0 UND, 0 relocs across x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O64).
+
+;; Flat C-ABI struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_tts.h).
+(def xa-c8b-tts-layout-src ()
+  '(
+    ;; Mirror of RtTtsMegaSpecDesc (160 bytes = 20 x i64).
+    (struct-layout C8bTtsMegaSpec
+      (td i64) (tf i64) (tnh i64) (tl i64) (tv i64)
+      (cd i64) (cf i64) (cnh i64) (cl i64) (cv i64)
+      (max_ctx i64) (max_frames i64) (top_k i64) (eos i64)
+      (sup_lo i64) (sup_hi i64) (min_new i64) (seed i64)
+      (flags i64) (reg_n i64))
+
+    ;; Compact 64-byte TTS device verb schema & kernel param-binding descriptor.
+    (struct-layout C8bTtsVerbSpec
+      (verb_id u8) (plan_op u8) (n_slots u8) (n_ints u8)
+      (i64_tok u8) (u64_tok u8) (f0_tok u8) (f1_tok u8)
+      (f_flags u8) (ar_mode u8) (n_params u8) (pad0 u8))))
+
+;; Pure IEEE-754 f64 transcendental helpers (zero libc, full 53-bit f64 accuracy) and BF16 RNE packer.
+(def xa-c8b-tts-math-src ()
+  '(
+    ;; Full-precision IEEE-754 f64 sin (want_cos==0) or cos (want_cos!=0) via 3-part Cody-Waite reduction.
+    (def- c8b_tts_sincos ((x f64) (want_cos i64)) -> f64
+      (let* ((inv_pi2 f64 0.63661977236758134307553505349006)
+             (scaled f64 (f64* x inv_pi2))
+             (adj f64 (if (= (f64-ge scaled 0.0) 1) (f64+ scaled 0.5) (f64- scaled 0.5)))
+             (ki i64 (f64->i64 adj))
+             (kf f64 (i64->f64 ki))
+             (pi2_hi f64 (bits->f64 4609753056924401664))
+             (pi2_mid f64 (bits->f64 4454258360616747008))
+             (pi2_lo f64 (bits->f64 4297306550709743731))
+             (r f64 (f64- (f64- (f64- x (f64* kf pi2_hi)) (f64* kf pi2_mid)) (f64* kf pi2_lo)))
+             (r2 f64 (f64* r r))
+             (q0 i64 (bit-and ki 3))
+             (q i64 (if (!= want_cos 0) (bit-and (+ q0 1) 3) q0))
+             (use_cos i64 (bit-and q 1))
+             (neg i64 (bit-and (shr q 1) 1))
+             (p f64 0.0))
+        (if (= use_cos 0)
+          (progn
+            (set! p -7.6471637318198164759e-13)
+            (set! p (f64+ 1.6059043836821614599e-10 (f64* r2 p)))
+            (set! p (f64+ -2.5052108385441718775e-8 (f64* r2 p)))
+            (set! p (f64+ 2.7557319223985890653e-6 (f64* r2 p)))
+            (set! p (f64+ -0.00019841269841269841270 (f64* r2 p)))
+            (set! p (f64+ 0.0083333333333333333333 (f64* r2 p)))
+            (set! p (f64+ -0.16666666666666666667 (f64* r2 p)))
+            (set! p (f64* r (f64+ 1.0 (f64* r2 p)))))
+          (progn
+            (set! p 4.7794773323873852974e-14)
+            (set! p (f64+ -1.1470745597729724714e-11 (f64* r2 p)))
+            (set! p (f64+ 2.0876756987868098979e-9 (f64* r2 p)))
+            (set! p (f64+ -2.7557319223985890653e-7 (f64* r2 p)))
+            (set! p (f64+ 2.4801587301587301587e-5 (f64* r2 p)))
+            (set! p (f64+ -0.0013888888888888888889 (f64* r2 p)))
+            (set! p (f64+ 0.041666666666666666667 (f64* r2 p)))
+            (set! p (f64+ -0.5 (f64* r2 p)))
+            (set! p (f64+ 1.0 (f64* r2 p)))))
+        (return (if (!= neg 0) (f64-neg p) p))))
+
+    ;; Full-precision IEEE-754 f64 natural logarithm ln(x) for positive finite normal x.
+    (def- c8b_tts_ln ((x f64)) -> f64
+      (let* ((b i64 (f64->bits x))
+             (e i64 (- (shr b 52) 1023))
+             (mb i64 (bit-or (bit-and b 4503599627370495) 4607182418800017408))
+             (m0 f64 (bits->f64 mb))
+             (big i64 (f64-ge m0 1.41421356237309504880))
+             (m f64 (if (!= big 0) (f64* m0 0.5) m0))
+             (ek i64 (if (!= big 0) (+ e 1) e))
+             (tv f64 (f64/ (f64- m 1.0) (f64+ m 1.0)))
+             (t2 f64 (f64* tv tv))
+             (p f64 0.058823529411764705882))
+        (set! p (f64+ 0.066666666666666666667 (f64* t2 p)))
+        (set! p (f64+ 0.076923076923076923077 (f64* t2 p)))
+        (set! p (f64+ 0.090909090909090909091 (f64* t2 p)))
+        (set! p (f64+ 0.11111111111111111111 (f64* t2 p)))
+        (set! p (f64+ 0.14285714285714285714 (f64* t2 p)))
+        (set! p (f64+ 0.2 (f64* t2 p)))
+        (set! p (f64+ 0.33333333333333333333 (f64* t2 p)))
+        (set! p (f64+ 1.0 (f64* t2 p)))
+        (return (f64+ (f64* (f64* 2.0 tv) p) (f64* (i64->f64 ek) 0.69314718055994530941723212145818)))))
+
+    ;; Full-precision IEEE-754 f64 exp(x) for |x| <= 700.
+    (def- c8b_tts_exp ((x f64)) -> f64
+      (let* ((inv_ln2 f64 1.44269504088896340735992468100189)
+             (sc f64 (f64* x inv_ln2))
+             (adj f64 (if (= (f64-ge sc 0.0) 1) (f64+ sc 0.5) (f64- sc 0.5)))
+             (ki i64 (f64->i64 adj))
+             (kf f64 (i64->f64 ki))
+             (ln2_hi f64 (bits->f64 4604418534311723008))
+             (ln2_lo f64 (bits->f64 4461442080421002358))
+             (r f64 (f64- (f64- x (f64* kf ln2_hi)) (f64* kf ln2_lo)))
+             (p f64 2.0876756987868098979e-9))
+        (if (< ki -1022) (return 0.0))
+        (if (> ki 1023) (return (bits->f64 9218868437227405312)))
+        (set! p (f64+ 2.5052108385441718775e-8 (f64* r p)))
+        (set! p (f64+ 2.7557319223985890653e-7 (f64* r p)))
+        (set! p (f64+ 2.7557319223985890653e-6 (f64* r p)))
+        (set! p (f64+ 2.4801587301587301587e-5 (f64* r p)))
+        (set! p (f64+ 0.00019841269841269841270 (f64* r p)))
+        (set! p (f64+ 0.0013888888888888888889 (f64* r p)))
+        (set! p (f64+ 0.0083333333333333333333 (f64* r p)))
+        (set! p (f64+ 0.041666666666666666667 (f64* r p)))
+        (set! p (f64+ 0.16666666666666666667 (f64* r p)))
+        (set! p (f64+ 0.5 (f64* r p)))
+        (set! p (f64+ 1.0 (f64* r p)))
+        (set! p (f64+ 1.0 (f64* r p)))
+        (return (f64* p (bits->f64 (shl (+ ki 1023) 52))))))
+
+    ;; Rounds IEEE-754 f32 bits to BF16 u16 (round-to-nearest-even, quiet NaN preserved as 0x7FC0).
+    (def- c8b_tts_f32_to_bf16 ((u i64)) -> i64
+      (let ((b i64 (bit-and u 4294967295)))
+        (if (u> (bit-and b 2147483647) 2139095040)
+          (return (bit-or (shr b 16) 64)))
+        (return (bit-and (shr (+ b (+ 32767 (bit-and (shr b 16) 1))) 16) 65535))))
+
+    ;; Returns 1 iff IEEE-754 f32 bits represent a finite value > 0.0f.
+    (def- c8b_tts_f32_pos ((bits i64)) -> i64
+      (let* ((u i64 (bit-and bits 4294967295))
+             (neg i64 (bit-and u 2147483648))
+             (ex i64 (bit-and u 2139095040))
+             (mag i64 (bit-and u 2147483647)))
+        (return (if (and (= neg 0) (!= ex 2139095040) (!= mag 0)) 1 0))))
+
+    ;; Returns 1 iff IEEE-754 f32 bits represent a finite value >= 0.0f (including -0.0f).
+    (def- c8b_tts_f32_nonneg ((bits i64)) -> i64
+      (let* ((u i64 (bit-and bits 4294967295))
+             (neg i64 (bit-and u 2147483648))
+             (ex i64 (bit-and u 2139095040))
+             (mag i64 (bit-and u 2147483647)))
+        (if (= ex 2139095040) (return 0))
+        (return (if (or (= neg 0) (= mag 0)) 1 0))))))
+
+;; Public table generators + TTS_MEGA helpers.
+(def xa-c8b-tts-host-src ()
+  '(
+    ;; Fills RoPE cos/sin tables [maxp][half] as f32 (bf==0) or RNE bf16 (bf==1).
+    ;; Returns 0 on success, -1 on invalid arguments or undersized buffers.
+    (def c8b_tts_fill_rope_table ((maxp i64) (half i64) (theta_bits i64) (bf i64)
+                                  (out_c (slice u8 mut)) (out_s (slice u8 mut))) -> i64
+      (if (or (< maxp 1) (< half 1) (> half 256) (and (!= bf 0) (!= bf 1))) (return -1))
+      (let* ((u i64 (bit-and theta_bits 4294967295))
+             (ex i64 (bit-and u 2139095040)))
+        (if (= ex 2139095040) (return -1))
+        (let ((theta f64 (f32->f64 (bits->f32 u))))
+          (if (= (f64-gt theta 1.0) 0) (return -1))
+          (if (!= (umulh maxp half) 0) (return -1))
+          (let* ((n i64 (* maxp half))
+                 (esz i64 (if (!= bf 0) 2 4)))
+            (if (or (< n 1) (!= (umulh n esz) 0)) (return -1))
+            (let ((nb i64 (* n esz)))
+              (if (or (< nb 0) (< (len out_c) nb) (< (len out_s) nb)) (return -1))
+              (let* ((ln_theta f64 (call-leaf c8b_tts_ln theta))
+                     (denom f64 (i64->f64 (* 2 half)))
+                     (f i64 0))
+                (while (< f half)
+                  (let* ((ex_arg f64 (f64-neg (f64* ln_theta (f64/ (i64->f64 (* 2 f)) denom))))
+                         (inv_f f32 (f64->f32 (call-leaf c8b_tts_exp ex_arg)))
+                         (p i64 0))
+                    (while (< p maxp)
+                      (let* ((ang f64 (f32->f64 (f32* inv_f (i64->f32 p))))
+                             (cv f32 (f64->f32 (call-leaf c8b_tts_sincos ang 1)))
+                             (sv f32 (f64->f32 (call-leaf c8b_tts_sincos ang 0)))
+                             (cb i64 (f32->bits cv))
+                             (sb i64 (f32->bits sv))
+                             (idx i64 (+ (* p half) f)))
+                        (if (!= bf 0)
+                          (progn
+                            (put-u16! out_c (shl idx 1) (call-leaf c8b_tts_f32_to_bf16 cb))
+                            (put-u16! out_s (shl idx 1) (call-leaf c8b_tts_f32_to_bf16 sb)))
+                          (progn
+                            (put-u32! out_c (shl idx 2) cb)
+                            (put-u32! out_s (shl idx 2) sb))))
+                      (set! p (+ p 1))))
+                  (set! f (+ f 1)))
+                (return 0)))))))
+
+    ;; Computes 2-phase x 64-tap windowed-sinc 24kHz->16kHz resampling filterbank (128 f32s = 512 bytes).
+    ;; Returns 0 on success, -1 if out is shorter than 512 bytes.
+    (def c8b_tts_fill_resample_taps ((out (slice u8 mut))) -> i64
+      (if (< (len out) 512) (return -1))
+      (let* ((pi f64 3.14159265358979323846)
+             (fc f64 (f64/ 7600.0 24000.0))
+             (two_fc f64 (f64* 2.0 fc))
+             (two_pi_fc f64 (f64* (f64* 2.0 pi) fc))
+             (ph i64 0))
+        (while (< ph 2)
+          (let ((sum f64 0.0) (i i64 0))
+            (while (< i 64)
+              (let* ((dt f64 (f64- (f64+ (f64* 0.5 (i64->f64 ph)) 31.0) (i64->f64 i)))
+                     (arg f64 (f64* two_pi_fc dt))
+                     (sinc f64 (if (= (f64-eq dt 0.0) 1) 1.0 (f64/ (call-leaf c8b_tts_sincos arg 0) arg)))
+                     (win f64 (if (= (f64-ge (f64-abs dt) 32.0) 1)
+                                0.0
+                                (f64+ 0.5 (f64* 0.5 (call-leaf c8b_tts_sincos (f64/ (f64* pi dt) 32.0) 1)))))
+                     (v f64 (f64* (f64* two_fc sinc) win)))
+                (set! sum (f64+ sum v)))
+              (set! i (+ i 1)))
+            (set! i 0)
+            (while (< i 64)
+              (let* ((dt f64 (f64- (f64+ (f64* 0.5 (i64->f64 ph)) 31.0) (i64->f64 i)))
+                     (arg f64 (f64* two_pi_fc dt))
+                     (sinc f64 (if (= (f64-eq dt 0.0) 1) 1.0 (f64/ (call-leaf c8b_tts_sincos arg 0) arg)))
+                     (win f64 (if (= (f64-ge (f64-abs dt) 32.0) 1)
+                                0.0
+                                (f64+ 0.5 (f64* 0.5 (call-leaf c8b_tts_sincos (f64/ (f64* pi dt) 32.0) 1)))))
+                     (v f64 (f64/ (f64* (f64* two_fc sinc) win) sum))
+                     (off i64 (shl (+ (* ph 64) i) 2)))
+                (put-u32! out off (f32->bits (f64->f32 v))))
+              (set! i (+ i 1))))
+          (set! ph (+ ph 1)))
+        (return 0)))
+
+    ;; Searches 8-slot RtTtsMegaReg handle table (tabs = 64 B, live_mask = 8-bit bitmask of live handles).
+    ;; Returns 0..7 on existing match, 8..15 on free/evictable slot when create!=0, or -1 if none.
+    (def c8b_tts_mega_reg_find ((tabs (slice u8)) (live_mask i64) (tab i64) (create i64)) -> i64
+      (if (< (len tabs) 64) (return -1))
+      (let ((free_idx i64 -1) (i i64 0))
+        (while (< i 8)
+          (let ((tv i64 (load-u64 tabs (shl i 3)))
+                (alive i64 (bit-and (shr live_mask i) 1)))
+            (if (and (= tv tab) (!= alive 0)) (return i))
+            (if (and (< free_idx 0) (or (= tv 0) (= alive 0))) (set! free_idx i)))
+          (set! i (+ i 1)))
+        (if (and (!= create 0) (>= free_idx 0)) (return (+ 8 free_idx)))
+        (return -1)))
+
+    ;; Validates TTS_MEGA_TABLE arguments: na (total args), off, and table u64 slot numel.
+    ;; Returns nh = na - 2 on success, or -1 on invalid bounds (na and off are bounded before any arithmetic).
+    (def c8b_tts_mega_table_plan ((na i64) (off i64) (tab_numel i64)) -> i64
+      (if (or (< na 3) (> na 642) (< off 0) (> off 640)) (return -1))
+      (let* ((nh i64 (- na 2))
+             (end i64 (+ off nh)))
+        (if (or (> end 640) (< tab_numel end)) (return -1))
+        (return nh)))
+
+    ;; Validates TTS_MEGA dims (18 x i64 = 144 B: td..top_k, eos, sup_lo, sup_hi, min_new, seed)
+    ;; and 5 f32 bits (20 B: temp, cp_temp, rep, eps, scale) against reg_n, packing C8bTtsMegaSpec (160 B).
+    ;; Returns total table entries (44..640) on success, or -1 on invalid tl/cl/total/reg_n.
+    (def c8b_tts_mega_prep ((dims (slice u8)) (f32s (slice u8)) (reg_n i64) (out_sp (slice u8 mut))) -> i64
+      (if (or (< (len dims) 144) (< (len f32s) 20) (< (len out_sp) 160)) (return -1))
+      (let* ((tl i64 (load-u64 dims 24))
+             (cl i64 (load-u64 dims 64)))
+        (if (or (< tl 0) (< cl 0) (> tl 640) (> cl 640)) (return -1))
+        (let ((total i64 (+ 44 (+ (* 10 tl) (* 10 cl)))))
+          (if (or (< total 44) (> total 640) (!= reg_n total)) (return -1))
+          (let ((i i64 0))
+            (while (< i 18)
+              (put-u64! out_sp (shl i 3) (load-u64 dims (shl i 3)))
+              (set! i (+ i 1))))
+          (let* ((f_ok i64 (if (and (!= (call-leaf c8b_tts_f32_nonneg (load-u32 f32s 0)) 0)
+                                    (!= (call-leaf c8b_tts_f32_nonneg (load-u32 f32s 4)) 0)
+                                    (!= (call-leaf c8b_tts_f32_pos (load-u32 f32s 8)) 0)
+                                    (!= (call-leaf c8b_tts_f32_pos (load-u32 f32s 12)) 0)
+                                    (!= (call-leaf c8b_tts_f32_pos (load-u32 f32s 16)) 0))
+                             1 0)))
+            (field-put! C8bTtsMegaSpec flags out_sp 0 f_ok)
+            (field-put! C8bTtsMegaSpec reg_n out_sp 0 reg_n)
+            (return total)))))))
+
+;; Shared C8bTtsVerbSpec writers and packed-ASCII verb-name matcher.
+(def xa-c8b-tts-verb-util-src ()
+  '(
+    ;; Helper: writes fixed header + zeroes rest of 64-byte C8bTtsVerbSpec.
+    (def- tts_spec_init ((out (slice u8 mut)) (vid i64) (pop i64) (nsl i64) (ni i64)
+                         (i64t i64) (u64t i64) (f0t i64) (f1t i64) (ff i64) (arm i64) (np i64)) -> i64
+      (if (< (len out) 64) (return -1))
+      ;; The first 8 field stores cover bytes 0..7, so zeroing starts at byte 8.
+      (let ((k i64 8))
+        (while (< k 64) (put-u64! out k 0) (set! k (+ k 8))))
+      (field-put! C8bTtsVerbSpec verb_id out 0 vid)
+      (field-put! C8bTtsVerbSpec plan_op out 0 pop)
+      (field-put! C8bTtsVerbSpec n_slots out 0 nsl)
+      (field-put! C8bTtsVerbSpec n_ints out 0 ni)
+      (field-put! C8bTtsVerbSpec i64_tok out 0 i64t)
+      (field-put! C8bTtsVerbSpec u64_tok out 0 u64t)
+      (field-put! C8bTtsVerbSpec f0_tok out 0 f0t)
+      (field-put! C8bTtsVerbSpec f1_tok out 0 f1t)
+      (field-put! C8bTtsVerbSpec f_flags out 0 ff)
+      (field-put! C8bTtsVerbSpec ar_mode out 0 arm)
+      (field-put! C8bTtsVerbSpec n_params out 0 np)
+      (return 0))
+
+    ;; Helper: compares slice suffix s[4..n) against packed 8-byte ASCII chunks (len <= 16).
+    (def- tts_eq4 ((s (slice u8)) (want_n i64) (w0 i64) (w1 i64)) -> i64
+      (if (!= (len s) want_n) (return 0))
+      (let ((i i64 4))
+        (while (< i want_n)
+          (let* ((k i64 (- i 4))
+                 (want_b i64 (if (< k 8) (bit-and (shr w0 (shl k 3)) 255)
+                               (bit-and (shr w1 (shl (- k 8) 3)) 255))))
+            (if (!= (at s i) want_b) (return 0)))
+          (set! i (+ i 1))))
+      (return 1))
+
+    ;; Helper: writes packed up-to-8 bytes from a u64 word into out[base..base+cnt).
+    ;; One 8- or 4-byte store covers the leading bytes and the loop writes the rest.
+    (def- tts_put_bytes ((out (slice u8 mut)) (base i64) (cnt i64) (w i64)) -> i64
+      (if (= cnt 8) (progn (put-u64! out base w) (return 0)))
+      (let ((i i64 0))
+        (if (>= cnt 4) (progn (put-u32! out base (bit-and w 4294967295)) (set! i 4)))
+        (while (< i cnt)
+          (put! out (+ base i) (bit-and (shr w (shl i 3)) 255))
+          (set! i (+ i 1))))
+      (return 0))))
+
+;; Device verb schemas & param bindings, ids 6..15: LM decode-step kernels and BF16 layer ops.
+(def xa-c8b-tts-spec-lm-src ()
+  '(
+    ;; Emits the spec for LM decode-step verbs 6..10 (GEMV, ATTN, SAMPLE, FRAME_EMBED, ADVANCE).
+    ;; Returns 0 ok, -1 if vid is outside the group or len(out) < 64.
+    (def- tts_spec_lm_decode ((out (slice u8 mut)) (vid i64)) -> i64
+      (if (< (len out) 64) (return -1))
+      (let ((_r i64 0))
+      ;; 6: TTS_GEMV
+      (if (= vid 6)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 6 3 8 9 255 255 16 255 1 1 16))
+          ;; slots: 0,1,3,7,8,9,10,17
+          (set! _r (call-leaf tts_put_bytes out 12 8 1227803778493907200))
+          ;; ints: 2,4,5,6,11,12,13,14,15
+          (set! _r (call-leaf tts_put_bytes out 23 8 1012478732713395202))
+          (put! out 31 15)
+          ;; p_code[0..15]: 12,14,22,23,3,4,5,6,0,24,25,26,27,28,42,7
+          (set! _r (call-leaf tts_put_bytes out 35 8 433757350429855244))
+          (set! _r (call-leaf tts_put_bytes out 43 8 516256010014889984))
+          (return 0)))
+      ;; 7: TTS_ATTN
+      (if (= vid 7)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 7 4 11 9 255 255 18 19 5 0 21))
+          ;; slots: 0,2,3,4,5,7,8,9,10,11,20
+          (set! _r (call-leaf tts_put_bytes out 12 8 650777864278573568))
+          (set! _r (call-leaf tts_put_bytes out 20 3 1313546))
+          ;; ints: 1,6,12,13,14,15,16,17,21
+          (set! _r (call-leaf tts_put_bytes out 23 8 1229499251294995969))
+          (put! out 31 21)
+          ;; p_code[0..20]: 0,20,1,2,3,4,21,5,6,7,8,9,22,23,24,25,26,27,42,43,10
+          (set! _r (call-leaf tts_put_bytes out 35 8 366203355665601536))
+          (set! _r (call-leaf tts_put_bytes out 43 8 1808220633797494534))
+          (set! _r (call-leaf tts_put_bytes out 51 5 43673852698))
+          (return 0)))
+      ;; 8: TTS_SAMPLE
+      (if (= vid 8)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 8 5 4 12 255 5 4 9 6 2 18))
+          ;; slots: 0,10,15,17
+          (set! _r (call-leaf tts_put_bytes out 12 4 286198272))
+          ;; ints: 1,2,3,6,7,8,11,12,13,14,16,18
+          (set! _r (call-leaf tts_put_bytes out 23 8 867796179457606145))
+          (set! _r (call-leaf tts_put_bytes out 31 4 303042061))
+          ;; p_code[0..17]: 0,20,21,22,42,41,23,24,25,43,1,26,27,28,29,2,30,3
+          (set! _r (call-leaf tts_put_bytes out 35 8 1735901442110460928))
+          (set! _r (call-leaf tts_put_bytes out 43 8 152308865126443801))
+          (set! _r (call-leaf tts_put_bytes out 51 2 798))
+          (return 0)))
+      ;; 9: TTS_FRAME_EMBED
+      (if (= vid 9)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 9 6 7 5 255 255 255 255 0 0 11))
+          ;; slots: 0,1,3,5,6,8,10
+          (set! _r (call-leaf tts_put_bytes out 12 7 2823571714015488))
+          ;; ints: 2,4,7,9,11
+          (set! _r (call-leaf tts_put_bytes out 23 5 47396094978))
+          ;; p_code[0..10]: 0,1,20,2,21,3,4,22,5,23,6
+          (set! _r (call-leaf tts_put_bytes out 35 8 1586396357505319168))
+          (set! _r (call-leaf tts_put_bytes out 43 3 399109))
+          (return 0)))
+      ;; 10: TTS_ADVANCE
+      (if (= vid 10)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 10 7 2 1 255 255 255 255 0 0 3))
+          (put! out 12 0) (put! out 13 1) (put! out 23 2)
+          (put! out 35 0) (put! out 36 1) (put! out 37 20)
+          (return 0)))
+      (return -1)))
+
+    ;; Emits the spec for LM BF16 layer-op verbs 11..15 (GATHER, SILU, ADD_ROWS, ADD_RMSNORM, SWIGLU).
+    ;; Returns 0 ok, -1 if vid is outside the group or len(out) < 64.
+    (def- tts_spec_lm_layer ((out (slice u8 mut)) (vid i64)) -> i64
+      (if (< (len out) 64) (return -1))
+      (let ((_r i64 0))
+      ;; 11: TTS_GATHER
+      (if (= vid 11)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 11 8 3 4 255 255 255 255 0 3 5))
+          (put! out 12 0) (put! out 13 1) (put! out 14 3)
+          (set! _r (call-leaf tts_put_bytes out 23 4 67503362))
+          ;; p_code: 0,1,20,13,22
+          (set! _r (call-leaf tts_put_bytes out 35 5 94708695296))
+          (return 0)))
+      ;; 12: TTS_SILU
+      (if (= vid 12)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 12 11 1 0 1 255 255 255 0 7 2))
+          (put! out 12 0) (put! out 35 0) (put! out 36 44)
+          (return 0)))
+      ;; 13: TTS_ADD_ROWS
+      (if (= vid 13)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 13 8 3 3 255 255 255 255 0 4 5))
+          (put! out 12 1) (put! out 13 2) (put! out 14 0)
+          (put! out 23 3) (put! out 24 4) (put! out 25 5)
+          ;; p_code: 2,0,1,20,22
+          (set! _r (call-leaf tts_put_bytes out 35 5 94824890370))
+          (return 0)))
+      ;; 14: TTS_ADD_RMSNORM
+      (if (= vid 14)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 14 9 4 2 255 255 6 255 1 3 6))
+          (set! _r (call-leaf tts_put_bytes out 12 4 50462976))
+          (put! out 23 4) (put! out 24 5)
+          ;; p_code: 0,1,2,3,21,42
+          (set! _r (call-leaf tts_put_bytes out 35 6 46269733142784))
+          (return 0)))
+      ;; 15: TTS_SWIGLU
+      (if (= vid 15)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 15 10 2 2 255 255 255 255 0 3 4))
+          (put! out 12 0) (put! out 13 1) (put! out 23 2) (put! out 24 3)
+          (set! _r (call-leaf tts_put_bytes out 35 4 353632512))
+          (return 0)))
+      (return -1)))))
+
+;; Device verb schemas & param bindings, ids 16..26: f32 codec transformer, ConvNeXt and output stages.
+(def xa-c8b-tts-spec-codec-src ()
+  '(
+    ;; Emits the spec for codec transformer verbs 16..21 (RVQ, IM2COL, RMSNORM_F32, ROPE_F32, CODEC_ATTN,
+    ;; SWIGLU_F32). Returns 0 ok, -1 if vid is outside the group or len(out) < 64.
+    (def- tts_spec_codec_xform ((out (slice u8 mut)) (vid i64)) -> i64
+      (if (< (len out) 64) (return -1))
+      (let ((_r i64 0))
+      ;; 16: TTS_RVQ
+      (if (= vid 16)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 16 12 4 5 255 255 255 255 0 0 7))
+          ;; slots: 0,3,4,7; ints: 1,2,5,6,8
+          (set! _r (call-leaf tts_put_bytes out 12 4 117703424))
+          (set! _r (call-leaf tts_put_bytes out 23 5 34460729857))
+          ;; p_code: 11,20,1,2,22,23,3
+          (set! _r (call-leaf tts_put_bytes out 35 7 869808220476427))
+          (return 0)))
+      ;; 17: TTS_IM2COL
+      (if (= vid 17)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 17 13 4 5 255 255 255 255 0 0 9))
+          ;; slots: 0,1,7,8; ints: 2,3,4,5,6
+          (set! _r (call-leaf tts_put_bytes out 12 4 134676736))
+          (set! _r (call-leaf tts_put_bytes out 23 5 25853952770))
+          ;; p_code: 0,1,20,21,22,23,24,2,3
+          (set! _r (call-leaf tts_put_bytes out 35 8 150895971127263488))
+          (put! out 43 3)
+          (return 0)))
+      ;; 18: TTS_RMSNORM_F32
+      (if (= vid 18)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 18 9 3 2 255 255 5 255 1 4 5))
+          (put! out 12 0) (put! out 13 1) (put! out 14 2)
+          (put! out 23 3) (put! out 24 4)
+          ;; p_code: 0,1,2,21,42
+          (set! _r (call-leaf tts_put_bytes out 35 5 180741079296))
+          (return 0)))
+      ;; 19: TTS_ROPE_F32
+      (if (= vid 19)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 19 14 3 3 255 255 255 255 0 0 6))
+          (put! out 12 0) (put! out 13 4) (put! out 14 5)
+          (put! out 23 1) (put! out 24 2) (put! out 25 3)
+          ;; p_code: 0,20,21,22,1,2
+          (set! _r (call-leaf tts_put_bytes out 35 6 2203688702976))
+          (return 0)))
+      ;; 20: TTS_CODEC_ATTN
+      (if (= vid 20)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 20 15 2 3 255 255 5 255 1 0 6))
+          (put! out 12 0) (put! out 13 1)
+          (put! out 23 2) (put! out 24 3) (put! out 25 4)
+          ;; p_code: 0,1,20,21,22,42
+          (set! _r (call-leaf tts_put_bytes out 35 6 46274331279616))
+          (return 0)))
+      ;; 21: TTS_SWIGLU_F32
+      (if (= vid 21)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 21 10 2 2 255 255 255 255 0 4 4))
+          (put! out 12 0) (put! out 13 1) (put! out 23 2) (put! out 24 3)
+          (set! _r (call-leaf tts_put_bytes out 35 4 353632512))
+          (return 0)))
+      (return -1)))
+
+    ;; Emits the spec for codec ConvNeXt and output verbs 22..26 (SCALE_ADD, GELU, DWCONV_LN, FINAL_CONV,
+    ;; RESAMPLE). Returns 0 ok, -1 if vid is outside the group or len(out) < 64.
+    (def- tts_spec_codec_conv ((out (slice u8 mut)) (vid i64)) -> i64
+      (if (< (len out) 64) (return -1))
+      (let ((_r i64 0))
+      ;; 22: TTS_SCALE_ADD
+      (if (= vid 22)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 22 16 3 1 3 255 255 255 0 6 5))
+          (put! out 12 0) (put! out 13 1) (put! out 14 2) (put! out 23 4)
+          ;; p_code: 0,1,2,40,20
+          (set! _r (call-leaf tts_put_bytes out 35 5 86570565888))
+          (return 0)))
+      ;; 23: TTS_GELU
+      (if (= vid 23)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 23 11 1 0 1 255 255 255 0 8 2))
+          (put! out 12 0) (put! out 35 0) (put! out 36 40)
+          (return 0)))
+      ;; 24: TTS_DWCONV_LN / 25: TTS_FINAL_CONV
+      (if (or (= vid 24) (= vid 25))
+        (progn
+          (set! _r (call-leaf tts_spec_init out vid (if (= vid 24) 17 18) 6 2 255 255 255 255 0 0 8))
+          ;; slots: 0,1,4,5,6,7; ints: 2,3
+          (set! _r (call-leaf tts_put_bytes out 12 6 7722435346688))
+          (put! out 23 2) (put! out 24 3)
+          ;; p_code: 0,1,20,21,2,3,4,5
+          (set! _r (call-leaf tts_put_bytes out 35 8 361417177574932736))
+          (return 0)))
+      ;; 26: TTS_RESAMPLE
+      (if (= vid 26)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 26 19 3 2 255 255 255 255 0 0 5))
+          (put! out 12 0) (put! out 13 1) (put! out 14 4)
+          (put! out 23 2) (put! out 24 3)
+          ;; p_code: 0,1,20,21,2
+          (set! _r (call-leaf tts_put_bytes out 35 5 8943567104))
+          (return 0)))
+      (return -1)))))
+
+;; Device verb schemas & param bindings, ids 27..32: weight prep and conversion, plus the by-id dispatcher.
+(def xa-c8b-tts-spec-src ()
+  '(
+    ;; Emits the spec for weight-prep, copy and cast verbs 27..32 (CONV_WPREP, TCONV_WPREP, CB_NORM, SNAKE_PREP,
+    ;; COPY_COLS, BF16_TO_F32). Returns 0 ok, -1 if vid is outside the group or len(out) < 64.
+    (def- tts_spec_prep ((out (slice u8 mut)) (vid i64)) -> i64
+      (if (< (len out) 64) (return -1))
+      (let ((_r i64 0))
+      ;; 27: TTS_CONV_WPREP
+      (if (= vid 27)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 27 20 2 3 255 255 255 255 0 5 5))
+          (put! out 12 0) (put! out 13 1)
+          (put! out 23 2) (put! out 24 3) (put! out 25 4)
+          ;; p_code: 0,1,20,21,22
+          (set! _r (call-leaf tts_put_bytes out 35 5 94842913024))
+          (return 0)))
+      ;; 28: TTS_TCONV_WPREP
+      (if (= vid 28)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 28 20 4 4 255 255 255 255 0 4 8))
+          (set! _r (call-leaf tts_put_bytes out 12 4 50462976))
+          (set! _r (call-leaf tts_put_bytes out 23 4 117835012))
+          ;; p_code: 0,1,2,3,20,21,22,23
+          (set! _r (call-leaf tts_put_bytes out 35 8 1663540288053969152))
+          (return 0)))
+      ;; 29: TTS_CB_NORM
+      (if (= vid 29)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 29 21 3 2 255 255 5 255 1 0 6))
+          (put! out 12 0) (put! out 13 1) (put! out 14 2)
+          (put! out 23 3) (put! out 24 4)
+          ;; p_code: 0,1,2,20,21,42
+          (set! _r (call-leaf tts_put_bytes out 35 6 46270018355456))
+          (return 0)))
+      ;; 30: TTS_SNAKE_PREP
+      (if (= vid 30)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 30 22 4 1 255 255 255 255 0 0 5))
+          (set! _r (call-leaf tts_put_bytes out 12 4 50462976))
+          (put! out 23 4)
+          ;; p_code: 0,1,2,3,20
+          (set! _r (call-leaf tts_put_bytes out 35 5 85949808896))
+          (return 0)))
+      ;; 31: TTS_COPY_COLS
+      (if (= vid 31)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 31 23 2 5 255 255 255 255 0 0 6))
+          (put! out 12 0) (put! out 13 2)
+          (set! _r (call-leaf tts_put_bytes out 23 5 25853952769))
+          ;; p_code: 11,1,21,22,23,24
+          (set! _r (call-leaf tts_put_bytes out 35 6 26487433789707))
+          (return 0)))
+      ;; 32: TTS_BF16_TO_F32
+      (if (= vid 32)
+        (progn
+          (set! _r (call-leaf tts_spec_init out 32 24 2 0 2 255 255 255 0 6 3))
+          (put! out 12 0) (put! out 13 1)
+          (put! out 35 0) (put! out 36 1) (put! out 37 40)
+          (return 0)))
+      (return -1)))
+
+    ;; Populates 64-byte C8bTtsVerbSpec for device verb id in {6..32}. Returns 0 ok, -1 invalid id/len.
+    (def c8b_tts_verb_spec_by_id ((vid i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 64) (return -1))
+      (if (or (< vid 6) (> vid 32)) (return -1))
+      ;; Test rc after the call: the freestanding x86-64 MIR audit rejects conditional tail jumps to a leaf.
+      (let ((rc i64 (cond
+                      ((<= vid 10) (call-leaf tts_spec_lm_decode out vid))
+                      ((<= vid 15) (call-leaf tts_spec_lm_layer out vid))
+                      ((<= vid 21) (call-leaf tts_spec_codec_xform out vid))
+                      ((<= vid 26) (call-leaf tts_spec_codec_conv out vid))
+                      (t (call-leaf tts_spec_prep out vid)))))
+        (return (if (= rc 0) 0 -1))))))
+
+;; TtsArgs packer for device verbs + complete 35-verb TTS_* classifier (emits the 27 device verb specs).
+(def xa-c8b-tts-verbs-src ()
+  '(
+    ;; Validates float bounds per sp.f_flags and packs RtTtsArgsDesc (144 B) per sp.ar_mode.
+    ;; iv holds 12 x i64 (96 B). Returns 0 ok, -1 invalid float bound or buffer size.
+    (def c8b_tts_pack_args ((sp (slice u8)) (iv (slice u8)) (i64v i64) (u64v i64)
+                            (f0_bits i64) (f1_bits i64) (ds2_pres i64) (ar (slice u8 mut))) -> i64
+      (if (or (< (len sp) 64) (< (len iv) 96) (< (len ar) 144)) (return -1))
+      (let* ((f0t i64 (field-get C8bTtsVerbSpec f0_tok sp 0))
+             (f1t i64 (field-get C8bTtsVerbSpec f1_tok sp 0))
+             (ff i64 (field-get C8bTtsVerbSpec f_flags sp 0))
+             (ni i64 (field-get C8bTtsVerbSpec n_ints sp 0))
+             (arm i64 (field-get C8bTtsVerbSpec ar_mode sp 0)))
+        (if (!= f0t 255)
+          (progn
+            (if (and (!= (bit-and ff 1) 0) (= (call-leaf c8b_tts_f32_pos f0_bits) 0)) (return -1))
+            (if (and (!= (bit-and ff 2) 0) (= (call-leaf c8b_tts_f32_nonneg f0_bits) 0)) (return -1))))
+        (if (and (!= f1t 255) (!= (bit-and ff 4) 0) (= (call-leaf c8b_tts_f32_pos f1_bits) 0))
+          (return -1))
+        (let ((z i64 0))
+          (while (< z 144) (put-u64! ar z 0) (set! z (+ z 8))))
+        (put-u64! ar 0 (field-get C8bTtsVerbSpec plan_op sp 0))
+        (if (or (= arm 0) (= arm 1) (= arm 2))
+          (let ((i i64 0))
+            (while (and (< i ni) (< i 12))
+              (put-u64! ar (+ 8 (shl i 3)) (load-u64 iv (shl i 3)))
+              (set! i (+ i 1)))
+            (if (= arm 1) (put-u64! ar 80 ds2_pres))
+            (if (= arm 2) (put-u64! ar 104 (if (u<= u64v 4294967295) 1 0)))
+            (return 0)))
+        (if (or (= arm 3) (= arm 4) (= arm 5))
+          (let ((i i64 0))
+            (put-u64! ar 8 (if (= arm 4) 1 0))
+            (while (and (< i ni) (< i 12))
+              (put-u64! ar (+ 16 (shl i 3)) (load-u64 iv (shl i 3)))
+              (set! i (+ i 1)))
+            (if (= arm 5) (put-u64! ar 40 1))
+            (return 0)))
+        (if (= arm 6)
+          (progn
+            (put-u64! ar 8 i64v)
+            (if (> ni 0) (put-u64! ar 16 (load-u64 iv 0)))
+            (return 0)))
+        (put-u64! ar 8 (if (= arm 8) 1 0))
+        (put-u64! ar 16 i64v)
+        (return 0)))
+
+    ;; Classifies all 35 TTS_* verbs with arg count na = ntoks - 3:
+    ;; 0 = not TTS_* or unknown; -1 = arity mismatch (ERR_PARSE); 100 = TTS_PREPARE;
+    ;; 1..34 = matched RT_TTS_V_* id (and writes 64-byte C8bTtsVerbSpec to out_spec for device verbs 6..32).
+    (def c8b_tts_classify_verb ((verb (slice u8)) (na i64) (out_spec (slice u8 mut))) -> i64
+      (let ((n i64 (len verb)))
+        (if (or (< n 5) (< (len out_spec) 64)) (return 0))
+        ;; Prefix "TTS_" (84, 84, 83, 95)
+        (if (or (!= (at verb 0) 84) (!= (at verb 1) 84) (!= (at verb 2) 83) (!= (at verb 3) 95))
+          (return 0))
+        (let ((vid i64 0) (need i64 -99))
+          ;; TTS_PREPARE (11)
+          (if (!= (call-leaf tts_eq4 verb 11 19512213866107472 0) 0) (progn (set! vid 100) (set! need 0)))
+          ;; TTS_ZERO (8), TTS_SET_I32 (11), TTS_ROPE_TABLE (14), TTS_RESAMPLE_TAPS (17), TTS_WAV_SAVE (12)
+          (if (!= (call-leaf tts_eq4 verb 8 1330791770 0) 0) (progn (set! vid 1) (set! need 1)))
+          (if (!= (call-leaf tts_eq4 verb 11 14130139060520275 0) 0) (progn (set! vid 2) (set! need -1)))
+          (if (!= (call-leaf tts_eq4 verb 14 4774189848150953810 17740) 0) (progn (set! vid 3) (set! need 6)))
+          (if (!= (call-leaf tts_eq4 verb 17 4993454379585717586 357828744287) 0) (progn (set! vid 4) (set! need 1)))
+          (if (!= (call-leaf tts_eq4 verb 12 4996252662951723351 0) 0) (progn (set! vid 5) (set! need 4)))
+          ;; TTS_GEMV (8), TTS_ATTN (8), TTS_SAMPLE (10), TTS_FRAME_EMBED (15), TTS_ADVANCE (11)
+          (if (!= (call-leaf tts_eq4 verb 8 1447904583 0) 0) (progn (set! vid 6) (set! need 18)))
+          (if (!= (call-leaf tts_eq4 verb 8 1314149441 0) 0) (progn (set! vid 7) (set! need 22)))
+          (if (!= (call-leaf tts_eq4 verb 10 76194067071315 0) 0) (progn (set! vid 8) (set! need 19)))
+          (if (!= (call-leaf tts_eq4 verb 15 5567961265566995014 4474178) 0) (progn (set! vid 9) (set! need 12)))
+          (if (!= (call-leaf tts_eq4 verb 11 19495776775717953 0) 0) (progn (set! vid 10) (set! need 3)))
+          ;; TTS_GATHER (10), TTS_SILU (8), TTS_ADD_ROWS (12), TTS_ADD_RMSNORM (15), TTS_SWIGLU (10)
+          (if (!= (call-leaf tts_eq4 verb 10 90457519702343 0) 0) (progn (set! vid 11) (set! need 7)))
+          (if (!= (call-leaf tts_eq4 verb 8 1431062867 0) 0) (progn (set! vid 12) (set! need 2)))
+          (if (!= (call-leaf tts_eq4 verb 12 6005355843326067777 0) 0) (progn (set! vid 13) (set! need 6)))
+          (if (!= (call-leaf tts_eq4 verb 15 5643939774206329921 5067343) 0) (progn (set! vid 14) (set! need 7)))
+          (if (!= (call-leaf tts_eq4 verb 10 93786101864275 0) 0) (progn (set! vid 15) (set! need 4)))
+          ;; TTS_RVQ (7), TTS_IM2COL (10), TTS_RMSNORM_F32 (15), TTS_ROPE_F32 (12), TTS_CODEC_ATTN (14)
+          (if (!= (call-leaf tts_eq4 verb 7 5330514 0) 0) (progn (set! vid 16) (set! need 9)))
+          (if (!= (call-leaf tts_eq4 verb 10 83903313497417 0) 0) (progn (set! vid 17) (set! need 9)))
+          (if (!= (call-leaf tts_eq4 verb 15 6867235507379850578 3289926) 0) (progn (set! vid 18) (set! need 6)))
+          (if (!= (call-leaf tts_eq4 verb 12 3617312300707368786 0) 0) (progn (set! vid 19) (set! need 6)))
+          (if (!= (call-leaf tts_eq4 verb 14 6071238515201691459 20052) 0) (progn (set! vid 20) (set! need 6)))
+          ;; TTS_SWIGLU_F32 (14), TTS_SCALE_ADD (13), TTS_GELU (8), TTS_DWCONV_LN (13), TTS_FINAL_CONV (14)
+          (if (!= (call-leaf tts_eq4 verb 14 5070865491544332115 12851) 0) (progn (set! vid 21) (set! need 4)))
+          (if (!= (call-leaf tts_eq4 verb 13 4918317019302019923 68) 0) (progn (set! vid 22) (set! need 5)))
+          (if (!= (call-leaf tts_eq4 verb 8 1431061831 0) 0) (progn (set! vid 23) (set! need 2)))
+          (if (!= (call-leaf tts_eq4 verb 13 5503212164007286596 78) 0) (progn (set! vid 24) (set! need 8)))
+          (if (!= (call-leaf tts_eq4 verb 14 5711513533553723718 22094) 0) (progn (set! vid 25) (set! need 8)))
+          ;; TTS_RESAMPLE (12), TTS_CONV_WPREP (14), TTS_TCONV_WPREP (15), TTS_CB_NORM (11), TTS_SNAKE_PREP (14)
+          (if (!= (call-leaf tts_eq4 verb 12 4993454379585717586 0) 0) (progn (set! vid 26) (set! need 5)))
+          (if (!= (call-leaf tts_eq4 verb 14 5931336776228425539 20549) 0) (progn (set! vid 27) (set! need 5)))
+          (if (!= (call-leaf tts_eq4 verb 15 5789200670293705556 5260626) 0) (progn (set! vid 28) (set! need 8)))
+          (if (!= (call-leaf tts_eq4 verb 11 21764073777480259 0) 0) (progn (set! vid 29) (set! need 6)))
+          (if (!= (call-leaf tts_eq4 verb 14 5931345460466896467 20549) 0) (progn (set! vid 30) (set! need 5)))
+          ;; TTS_COPY_COLS (13), TTS_BF16_TO_F32 (15), TTS_MEGA_TABLE (14), TTS_MEGA (8)
+          (if (!= (call-leaf tts_eq4 verb 13 5498687746842054467 83) 0) (progn (set! vid 31) (set! need 7)))
+          (if (!= (call-leaf tts_eq4 verb 15 6867800724671120962 3289926) 0) (progn (set! vid 32) (set! need 3)))
+          (if (!= (call-leaf tts_eq4 verb 14 4774189848083252557 17740) 0) (progn (set! vid 33) (set! need -2)))
+          (if (!= (call-leaf tts_eq4 verb 8 1095189837 0) 0) (progn (set! vid 34) (set! need 24)))
+          (if (= vid 0) (return 0))
+          (if (or (and (>= need 0) (!= na need))
+                  (and (= need -1) (or (< na 3) (> na 18)))
+                  (and (= need -2) (or (< na 3) (> na 240))))
+            (return -1))
+          (if (and (>= vid 6) (<= vid 32))
+            (let ((_sp i64 (call-leaf c8b_tts_verb_spec_by_id vid out_spec))) (set! need _sp)))
+          (return vid))))))

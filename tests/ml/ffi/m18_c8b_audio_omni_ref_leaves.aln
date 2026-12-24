@@ -1,0 +1,531 @@
+;;; Test-only Typed Alien-S oracle for the Whisper, Omni and talker C8B leaves.
+;;; The C11 shim owns ABI calls and independent libm references. No runtime imports or .rodata:
+;;; verb names and golden bytes are little-endian immediates, not data from the production leaves.
+;;; Operations 1..3 classify Whisper, Omni and talker; 4..5 decode WAV; 6 rejects mel sizes;
+;;; 7 checks MoE, 8 plans W4, 9 checks talker floats and 10 rejects an invalid audio position width.
+
+;; AoCase is 344 bytes: arguments and rc, input at 80, words at 176, expected at 208, output at 272, guard at 336.
+(def xa-c8bt-ao-record-src ()
+  '(
+    ;; The nine scalar slots match the longest call (Whisper WAV), omitting the two pointers.
+    (struct-layout AoArgs
+      (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (want i64))
+
+    ;; Start expected and actual output with identical poison, including bytes beyond each short slice.
+    (def- ar_reset ((r (slice u8 mut))) -> i64
+      (let ((i i64 0))
+        (while (< i 344)
+          (put-u64! r i (if (< i 208) 0 0xeeeeeeeeeeeeeeee))
+          (set! i (+ i 8))))
+      (return 0))
+
+    ;; A return-only case leaves the full output untouched unless a later writer sets expected bytes.
+    (def- ar_args ((r (slice u8 mut)) (op i64) (rc i64) (a i64) (b i64) (c i64) (d i64) (e i64)) -> i64
+      (field-put! AoArgs a0 r 0 a)
+      (field-put! AoArgs a1 r 0 b)
+      (field-put! AoArgs a2 r 0 c)
+      (field-put! AoArgs a3 r 0 d)
+      (field-put! AoArgs a4 r 0 e)
+      (field-put! AoArgs want r 0 rc)
+      (return op))
+
+    ;; Omni takes ntoks, not na. Derive length from the zero-padded ASCII name, not the classifier result.
+    (def- ar_verb ((r (slice u8 mut)) (op i64) (na i64) (rc i64) (a i64) (b i64) (c i64) (d i64)) -> i64
+      (put-u64! r 80 a) (put-u64! r 88 b) (put-u64! r 96 c) (put-u64! r 104 d)
+      (let ((n i64 0))
+        (while (!= (at r (+ n 80)) 0) (set! n (+ n 1)))
+        (return (call-leaf ar_args r op rc n (if (= op 2) (+ na 3) na) 0 0 0))))
+
+    ;; The old text formatter checked variable prefixes. Pin counts, every token and zero padding as well.
+    (def- ar_spec ((r (slice u8 mut)) (a i64) (b i64) (c i64) (d i64)) -> i64
+      (put-u64! r 208 a) (put-u64! r 216 b) (put-u64! r 224 c) (put-u64! r 232 d)
+      (return 0))
+
+    ;; Talker has a second 32-byte block for dimensions, float tokens and parameter codes.
+    (def- ar_tail ((r (slice u8 mut)) (a i64) (b i64) (c i64) (d i64)) -> i64
+      (put-u64! r 240 a) (put-u64! r 248 b) (put-u64! r 256 c) (put-u64! r 264 d)
+      (return 0))))
+
+;; Whisper: eight header fields, then parameter codes.
+(def xa-c8bt-ao-wh-src ()
+  '(
+    ;; Golden rows from the pre-port C switches. Each comment gives the original logical fields.
+    (def- ar_wh ((r (slice u8 mut)) (j i64)) -> i64
+      ;; WHISPER_AUDIO_FRAME: 1,2,0,3,0,0,0,0/p0,1,10,11,12
+      (if (= j 0)
+        (progn (call-leaf ar_spec r 0x3000201 0xc0b0a010005 0 0)
+               (return (call-leaf ar_verb r 1 5 1 0x5f52455053494857 0x52465f4f49445541 0x454d41 0))))
+      ;; WHISPER_DFT_POWER: 2,2,0,1,0,0,0,0/p0,1,17
+      (if (= j 1)
+        (progn (call-leaf ar_spec r 0x1000202 0x11010003 0 0)
+               (return (call-leaf ar_verb r 1 3 2 0x5f52455053494857 0x45574f505f544644 0x52 0))))
+      ;; WHISPER_LOG_MEL_NORM: 3,2,0,3,0,0,0,0/p0,8,10,11,12,15
+      (if (= j 2)
+        (progn (call-leaf ar_spec r 0x3000203 0xf0c0b0a080006 0 0)
+               (return (call-leaf ar_verb r 1 5 3 0x5f52455053494857 0x5f4c454d5f474f4c 0x4d524f4e 0))))
+      ;; WHISPER_CONV1D_WPREP: 4,2,0,3,0,0,0,0/p0,1,10,11,12
+      (if (= j 3)
+        (progn (call-leaf ar_spec r 0x3000204 0xc0b0a010005 0 0)
+               (return (call-leaf ar_verb r 1 5 4 0x5f52455053494857 0x575f4431564e4f43 0x50455250 0))))
+      ;; WHISPER_IM2COL_CONV1: 5,2,0,3,0,0,0,0/p0,1,10,11,12
+      (if (= j 4)
+        (progn (call-leaf ar_spec r 0x3000205 0xc0b0a010005 0 0)
+               (return (call-leaf ar_verb r 1 5 5 0x5f52455053494857 0x435f4c4f43324d49 0x31564e4f 0))))
+      ;; WHISPER_GELU_IM2COL_S2: 6,2,0,3,0,0,0,0/p0,1,10,11,12
+      (if (= j 5)
+        (progn (call-leaf ar_spec r 0x3000206 0xc0b0a010005 0 0)
+               (return (call-leaf ar_verb r 1 5 6 0x5f52455053494857 0x324d495f554c4547 0x32535f4c4f43 0))))
+      ;; WHISPER_GELU_EXACT: 7,2,0,1,1,0,0,0/p0,1,17
+      (if (= j 6)
+        (progn (call-leaf ar_spec r 0x101000207 0x11010003 0 0)
+               (return (call-leaf ar_verb r 1 3 7 0x5f52455053494857 0x4158455f554c4547 0x5443 0))))
+      ;; WHISPER_GELU_ADD_POS: 8,3,0,3,0,0,0,0/p0,1,2,10,11,15
+      (if (= j 7)
+        (progn (call-leaf ar_spec r 0x3000308 0xf0b0a02010006 0 0)
+               (return (call-leaf ar_verb r 1 6 8 0x5f52455053494857 0x4444415f554c4547 0x534f505f 0))))
+      ;; WHISPER_LAYERNORM_F16: 9,7,38,2,0,1,1,0/p0,1,2,3,4,5,6,10,11,18
+      (if (= j 8)
+        (progn (call-leaf ar_spec r 0x1010002260709 0x60504030201000a 0x120b0a 0)
+               (return (call-leaf ar_verb r 1 10 9 0x5f52455053494857 0x524f4e524559414c 0x3631465f4d 0))))
+      ;; WHISPER_SPLIT_QKV_BHSD: 10,4,0,4,0,0,0,0/p0,1,2,3,10,11,12,15
+      (if (= j 9)
+        (progn (call-leaf ar_spec r 0x400040a 0xc0b0a0302010008 0xf 0)
+               (return (call-leaf ar_verb r 1 8 10 0x5f52455053494857 0x4b515f54494c5053 0x445348425f56 0))))
+      ;; WHISPER_SPLIT_KV_BHSD: 11,3,0,4,0,0,0,0/p0,1,2,10,11,12,15
+      (if (= j 10)
+        (progn (call-leaf ar_spec r 0x400030b 0xf0c0b0a02010007 0 0)
+               (return (call-leaf ar_verb r 1 7 11 0x5f52455053494857 0x564b5f54494c5053 0x445348425f 0))))
+      ;; WHISPER_BHSD_TO_BSD: 12,2,0,4,0,0,0,0/p0,1,10,11,12,15
+      (if (= j 11)
+        (progn (call-leaf ar_spec r 0x400020c 0xf0c0b0a010006 0 0)
+               (return (call-leaf ar_verb r 1 6 12 0x5f52455053494857 0x5f4f545f44534842 0x445342 0))))
+      ;; WHISPER_ENC_ATTN_F16: 13,4,0,4,0,1,0,0/p0,1,2,3,15,12,18
+      (if (= j 12)
+        (progn (call-leaf ar_spec r 0x1000400040d 0x120c0f0302010007 0 0)
+               (return (call-leaf ar_verb r 1 9 13 0x5f52455053494857 0x4e5454415f434e45 0x3631465f 0))))
+      ;; WHISPER_DEC_EMBED_LN: 14,8,0,4,0,1,1,0/p0,1,2,3,4,5,6,7,10,11,12,13,18
+      (if (= j 13)
+        (progn (call-leaf ar_spec r 0x101000400080e 0x60504030201000d 0x120d0c0b0a07 0)
+               (return (call-leaf ar_verb r 1 13 14 0x5f52455053494857 0x45424d455f434544 0x4e4c5f44 0))))
+      ;; WHISPER_SELF_ATTN_DECODE: 15,5,0,4,0,1,0,0/p0,1,2,3,4,10,11,12,18
+      (if (= j 14)
+        (progn (call-leaf ar_spec r 0x1000400050f 0xb0a040302010009 0x120c 0)
+               (return (call-leaf ar_verb r 1 10 15 0x5f52455053494857 0x5454415f464c4553 0x45444f4345445f4e 0))))
+      ;; WHISPER_CROSS_ATTN_DECODE: 16,5,16,5,0,1,0,0/p0,1,2,3,4,10,11,12,14,18
+      (if (= j 15)
+        (progn (call-leaf ar_spec r 0x10005100510 0xb0a04030201000a 0x120e0c 0)
+               (return (call-leaf ar_verb r 1 11 16 0x5f52455053494857 0x54415f53534f5243 0x444f4345445f4e54 0x45))))
+      ;; WHISPER_F16_GEMM_SMALLM: 17,4,4,4,0,0,0,0/p0,1,2,3,10,11,15,13
+      (if (= j 16)
+        (progn (call-leaf ar_spec r 0x4040411 0xf0b0a0302010008 0xd 0)
+               (return (call-leaf ar_verb r 1 8 17 0x5f52455053494857 0x4d4d45475f363146 0x4d4c4c414d535f 0))))
+      ;; WHISPER_ARGMAX_STEP: 18,4,12,5,0,0,0,0/p0,1,2,3,10,11,12,13,15,16
+      (if (= j 17)
+        (progn (call-leaf ar_spec r 0x50c0412 0xc0b0a030201000a 0x100f0d 0)
+               (return (call-leaf ar_verb r 1 9 18 0x5f52455053494857 0x535f58414d475241 0x504554 0))))
+      ;; WHISPER_CAST_F16_TO_F32: 19,2,0,1,1,0,0,0/p0,1,17
+      (if (= j 18)
+        (progn (call-leaf ar_spec r 0x101000213 0x11010003 0 0)
+               (return (call-leaf ar_verb r 1 3 19 0x5f52455053494857 0x3631465f54534143 0x3233465f4f545f 0))))
+      ;; WHISPER_RANDN_F16: 20,1,0,1,0,2,0,0/p0,17,10,18,19
+      (if (= j 19)
+        (progn (call-leaf ar_spec r 0x20001000114 0x13120a110005 0 0)
+               (return (call-leaf ar_verb r 1 4 20 0x5f52455053494857 0x31465f4e444e4152 0x36 0))))
+      ;; WHISPER_POS_SET: 21,1,0,1,0,0,0,0/p0,20
+      (if (= j 20)
+        (progn (call-leaf ar_spec r 0x1000115 0x140002 0 0)
+               (return (call-leaf ar_verb r 1 2 21 0x5f52455053494857 0x5445535f534f50 0 0))))
+      ;; WHISPER_POS_ADVANCE: 21,1,0,1,0,0,0,1/p0,20
+      (if (= j 21)
+        (progn (call-leaf ar_spec r 0x100000001000115 0x140002 0 0)
+               (return (call-leaf ar_verb r 1 2 21 0x5f52455053494857 0x415644415f534f50 0x45434e 0))))
+      (return -1))))
+
+;; Omni: launch headers and both parameter streams. Return IDs differ from W4 opcodes.
+(def xa-c8bt-ao-om-src ()
+  '(
+    ;; Golden rows from the pre-port C switches. Each comment gives the original logical fields.
+    (def- ar_om ((r (slice u8 mut)) (j i64)) -> i64
+      ;; OMNI_MEL: 1,4,3,0,8,0,1,10,3,34/p0,10,1,2,11,12/q2,20,3
+      (if (= j 0)
+        (progn (call-leaf ar_spec r 0x306000800030401 0x2010a0022030a01 0xc0b 0x31402)
+               (return (call-leaf ar_verb r 2 7 1 0x4c454d5f494e4d4f 0 0 0))))
+      ;; OMNI_AUDIO_CONV1: 2,4,4,2,7,0,0,0,4,0/p0,10,11,12,20,1,2,3,21,22,13/q
+      (if (= j 1)
+        (progn (call-leaf ar_spec r 0xb000702040402 0xc0b0a0000040000 0xd161503020114 0)
+               (return (call-leaf ar_verb r 2 8 2 0x4455415f494e4d4f 0x31564e4f435f4f49 0 0))))
+      ;; OMNI_IM2COL_S2: 3,2,5,3,8,0,0,0,2,0/p0,1,11,12,13,20,21,14/q
+      (if (= j 2)
+        (progn (call-leaf ar_spec r 0x8000803050203 0xc0b010000020000 0xe15140d 0)
+               (return (call-leaf ar_verb r 2 7 3 0x324d495f494e4d4f 0x32535f4c4f43 0 0))))
+      ;; OMNI_FEAT_CF: 4,2,4,4,8,0,0,0,2,0/p0,1,11,12,13/q
+      (if (= j 3)
+        (progn (call-leaf ar_spec r 0x5000804040204 0xc0b010000020000 0xd 0)
+               (return (call-leaf ar_verb r 2 6 4 0x4145465f494e4d4f 0x46435f54 0 0))))
+      ;; OMNI_AUDIO_POS: 5,1,3,5,8,0,0,0,1,0/p0,10,11,12,30/q
+      (if (= j 4)
+        (progn (call-leaf ar_spec r 0x5000805030105 0xc0b0a0000010000 0x1e 0)
+               (return (call-leaf ar_verb r 2 4 5 0x4455415f494e4d4f 0x534f505f4f49 0 0))))
+      ;; OMNI_WIN_ATTN: 6,4,4,6,7,1,0,0,4,0/p0,1,2,3,10,12,13,30/q
+      (if (= j 5)
+        (progn (call-leaf ar_spec r 0x8010706040406 0x302010000040000 0x1e0d0c0a 0)
+               (return (call-leaf ar_verb r 2 8 6 0x4e49575f494e4d4f 0x4e5454415f 0 0))))
+      ;; OMNI_MOE_GROUP: 8,3,3,7,8,2,0,0,3,0/p0,1,2,20,11/q
+      (if (= j 6)
+        (progn (call-leaf ar_spec r 0x5020807030308 0x1402010000030000 0xb 0)
+               (return (call-leaf ar_verb r 2 6 7 0x454f4d5f494e4d4f 0x50554f52475f 0 0))))
+      ;; OMNI_MOE_W4_GU: 9,6,5,8,7,1,0,0,6,0/p0,1,2,3,4,5,11,12,14,20/q
+      (if (= j 7)
+        (progn (call-leaf ar_spec r 0xa010708050609 0x302010000060000 0x140e0c0b0504 0)
+               (return (call-leaf ar_verb r 2 11 8 0x454f4d5f494e4d4f 0x55475f34575f 0 0))))
+      ;; OMNI_MOE_W4_DOWN: 10,8,5,9,7,1,10,8,7,98/p0,1,2,3,4,5,6,11,12,20/q6,7,11,14
+      (if (= j 8)
+        (progn (call-leaf ar_spec r 0x40a01070905080a 0x30201006207080a 0x140c0b060504 0xe0b0706)
+               (return (call-leaf ar_verb r 2 13 9 0x454f4d5f494e4d4f 0x4e574f445f34575f 0 0))))
+      ;; OMNI_VIT_POS: 11,2,5,11,8,0,0,0,2,0/p0,1,10,11,12,13,14/q
+      (if (= j 9)
+        (progn (call-leaf ar_spec r 0x700080b05020b 0xb0a010000020000 0xe0d0c 0)
+               (return (call-leaf ar_verb r 2 7 10 0x5449565f494e4d4f 0x534f505f 0 0))))
+      (return -1))))
+
+;; Talker: header, slots, integers, plan indices, floats and parameter codes.
+(def xa-c8bt-ao-ot-src ()
+  '(
+    ;; Golden rows from the pre-port C switches. Each comment gives the original logical fields.
+    (def- ar_ot ((r (slice u8 mut)) (j i64)) -> i64
+      ;; OT_ATTN_DEC: 0,0,255,0,1/s0,1,2,3,4,5,6,7,8,9,16/i10,11,12,13/d0,1,2,3/f14,15/p0,1,2,3,4,5,6,7,8,9,20,21,22,23,42,43,10
+      (if (= j 0)
+        (progn (call-leaf ar_spec r 0x10200ff040b0000 0x504030201000411 0xc0b0a1009080706 0x10000000000000d)
+               (call-leaf ar_tail r 0xe00000000000302 0x50403020100000f 0x1716151409080706 0xa2b2a)
+               (return (call-leaf ar_verb r 3 17 1 0x5f4e5454415f544f 0x434544 0 0))))
+      ;; OT_MOE_ROUTE: 1,1,255,0,2/s0,1,2,3,8,9,10,11/i4,5,6/d0,1,2/f7/p0,1,2,3,20,21,22,42,4,5,6,7
+      (if (= j 1)
+        (progn (call-leaf ar_spec r 0x20100ff03080101 0x90803020100030c 0x605040000000b0a 0x100000000000000)
+               (call-leaf ar_tail r 0x700000000000002 0x1514030201000000 0x70605042a16 0)
+               (return (call-leaf ar_verb r 3 12 2 0x525f454f4d5f544f 0x4554554f 0 0))))
+      ;; OT_MOE_DEC_GU: 2,2,255,0,0/s0,1,2,3,4,10/i5,6,7,8,9/d0,1,2,3,4/f/p0,1,2,3,4,20,21,22,23,24,5
+      (if (= j 2)
+        (progn (call-leaf ar_spec r 0xff05060202 0xa0403020100050b 0x706050000000000 0x100000000000908)
+               (call-leaf ar_tail r 0x40302 0x1404030201000000 0x518171615 0)
+               (return (call-leaf ar_verb r 3 11 3 0x445f454f4d5f544f 0x55475f4345 0 0))))
+      ;; OT_MOE_DEC_DOWN: 3,3,255,0,0/s0,1,2,3,4,5,6,12/i7,8,9,10,11/d0,1,2,3,4/f/p0,1,2,3,4,5,6,20,21,22,23,24,7
+      (if (= j 3)
+        (progn (call-leaf ar_spec r 0xff05080303 0x50403020100050d 0x908070000000c06 0x100000000000b0a)
+               (call-leaf ar_tail r 0x40302 0x504030201000000 0x7181716151406 0)
+               (return (call-leaf ar_verb r 3 13 4 0x445f454f4d5f544f 0x4e574f445f4345 0 0))))
+      ;; OT_ROUTE_ROWS: 4,4,255,0,0/s0,4,5,6/i1,2,3,7/d0,1,2,3/f/p0,20,21,22,1,2,3,23
+      (if (= j 4)
+        (progn (call-leaf ar_spec r 0xff04040404 0x60504000408 0x302010000000000 0x100000000000007)
+               (call-leaf ar_tail r 0x302 0x201161514000000 0x1703 0)
+               (return (call-leaf ar_verb r 3 8 5 0x4554554f525f544f 0x53574f525f 0 0))))
+      ;; OT_MOE_GU: 5,5,255,0,0/s0,1,2,3,4/i5,6,7,8,9/d0,1,2,3,4/f/p0,1,2,3,4,31,32,34,41
+      (if (= j 5)
+        (progn (call-leaf ar_spec r 0xff05050505 0x4030201000509 0x706050000000000 0x100000000000908)
+               (call-leaf ar_tail r 0x40302 0x1f04030201000000 0x292220 0)
+               (return (call-leaf ar_verb r 3 10 6 0x475f454f4d5f544f 0x55 0 0))))
+      ;; OT_MOE_DOWN: 6,6,255,0,0/s0,1,2,3,4,5/i6,7,8,9,10/d0,1,2,3,4/f/p0,1,2,3,4,5,31,32,41
+      (if (= j 6)
+        (progn (call-leaf ar_spec r 0xff05060606 0x504030201000509 0x807060000000000 0x100000000000a09)
+               (call-leaf ar_tail r 0x40302 0x504030201000000 0x29201f 0)
+               (return (call-leaf ar_verb r 3 11 7 0x445f454f4d5f544f 0x4e574f 0 0))))
+      ;; OT_MOE_COMBINE: 7,7,255,0,0/s0,1,2,3,4/i5,6,7/d0,1,2/f/p0,1,2,3,4,21,22
+      (if (= j 7)
+        (progn (call-leaf ar_spec r 0xff03050707 0x4030201000307 0x706050000000000 0x100000000000000)
+               (call-leaf ar_tail r 0x2 0x1504030201000000 0x16 0)
+               (return (call-leaf ar_verb r 3 8 8 0x435f454f4d5f544f 0x454e49424d4f 0 0))))
+      ;; OT_CP_INPUT: 8,8,255,0,0/s0,1,2,4,6,9/i3,5,7,8/d0,1,2,3/f/p0,1,2,20,3,21,4,22,23,5
+      (if (= j 8)
+        (progn (call-leaf ar_spec r 0xff04060808 0x90604020100040a 0x705030000000000 0x100000000000008)
+               (call-leaf ar_tail r 0x302 0x1503140201000000 0x5171604 0)
+               (return (call-leaf ar_verb r 3 10 9 0x4e495f50435f544f 0x545550 0 0))))
+      ;; OT_FRAME_EMBED: 9,9,255,0,0/s0,1,3,5,6,8,9,11,13/i2,4,7,10,12/d0,1,2,3,4/f/p0,1,20,2,21,3,4,22,5,6,23,7,24,8
+      (if (= j 9)
+        (progn (call-leaf ar_spec r 0xff05090909 0x80605030100050e 0x7040200000d0b09 0x100000000000c0a)
+               (call-leaf ar_tail r 0x40302 0x315021401000000 0x818071706051604 0)
+               (return (call-leaf ar_verb r 3 14 10 0x454d4152465f544f 0x4445424d455f 0 0))))
+      ;; OT_SAMPLE: 10,10,5,2,3/s0,10,14,16/i1,2,6,7,8,11,12,13,15/d0,1,3,4,5,6,7,8,9/f3,4,9/p0,20,21,42,43,40,22,23,24,44,1,25,26,27,2,3
+      (if (= j 10)
+        (progn (call-leaf ar_spec r 0x303020509040a0a 0x100e0a000a10 0x602010000000000 0x1000f0d0c0b0807)
+               (call-leaf ar_tail r 0x309080706050403 0x282b2a1514000904 0x1b1a19012c181716 0x302)
+               (return (call-leaf ar_verb r 3 17 11 0x4c504d41535f544f 0x45 0 0))))
+      ;; OT_C2W_EMBED: 11,11,255,0,0/s0,3,6/i1,2,4,5,7,8/d0,1,2,3,4,5/f/p0,20,21,1,22,23,2,25
+      (if (= j 11)
+        (progn (call-leaf ar_spec r 0xff06030b0b 0x603000608 0x402010000000000 0x100000000080705)
+               (call-leaf ar_tail r 0x5040302 0x1716011514000000 0x1902 0)
+               (return (call-leaf ar_verb r 3 9 12 0x455f5732435f544f 0x4445424d 0 0))))
+      (return -1))))
+
+;; Special verb arities and unknown names, including both ends of the variable LOAD_W4 interval.
+(def xa-c8bt-ao-special-src ()
+  '(
+    ;; No descriptor is written for a host operation, parse error or unknown verb.
+    (def- ar_special ((r (slice u8 mut)) (j i64)) -> i64
+      (cond
+        ((= j 0) (return (call-leaf ar_verb r 1 0 100 0x5f52455053494857 0x45524150455250 0 0))) ;; WHISPER_PREPARE
+        ((= j 1) (return (call-leaf ar_verb r 1 1 -1 0x5f52455053494857 0x45524150455250 0 0))) ;; WHISPER_PREPARE
+        ((= j 2) (return (call-leaf ar_verb r 1 1 101 0x5f52455053494857 0x4f52455a 0 0))) ;; WHISPER_ZERO
+        ((= j 3) (return (call-leaf ar_verb r 1 2 -3 0x5f52455053494857 0x4f52455a 0 0))) ;; WHISPER_ZERO
+        ((= j 4) (return (call-leaf ar_verb r 1 2 0 0x5f52455053494857 0x45504f4e 0 0))) ;; WHISPER_NOPE
+        ((= j 5) (return (call-leaf ar_verb r 1 2 102 0x5f52455053494857 0x4c4241545f4c454d 0x5345 0))) ;; WHISPER_MEL_TABLES
+        ((= j 6) (return (call-leaf ar_verb r 1 4 103 0x5f52455053494857 0x44414f4c5f564157 0x3233465f 0))) ;; WHISPER_WAV_LOAD_F32
+        ((= j 7) (return (call-leaf ar_verb r 2 0 100 0x4552505f494e4d4f 0x45524150 0 0))) ;; OMNI_PREPARE
+        ((= j 8) (return (call-leaf ar_verb r 2 4 104 0x414f4c5f494e4d4f 0x34575f44 0 0))) ;; OMNI_LOAD_W4
+        ((= j 9) (return (call-leaf ar_verb r 2 3 -2 0x414f4c5f494e4d4f 0x34575f44 0 0))) ;; OMNI_LOAD_W4
+        ((= j 10) (return (call-leaf ar_verb r 2 11 104 0x414f4c5f494e4d4f 0x34575f44 0 0))) ;; OMNI_LOAD_W4
+        ((= j 11) (return (call-leaf ar_verb r 2 12 -2 0x414f4c5f494e4d4f 0x34575f44 0 0))) ;; OMNI_LOAD_W4
+        ((= j 12) (return (call-leaf ar_verb r 2 0 -1 0x504f4e5f494e4d4f 0x45 0 0))) ;; OMNI_NOPE
+        ((= j 13) (return (call-leaf ar_verb r 2 2 101 0x5641575f494e4d4f 0x44414f4c5f 0 0))) ;; OMNI_WAV_LOAD
+        ((= j 14) (return (call-leaf ar_verb r 2 5 102 0x4c454d5f494e4d4f 0x535245544c49465f 0 0))) ;; OMNI_MEL_FILTERS
+        ((= j 15) (return (call-leaf ar_verb r 2 10 103 0x414f4c5f494e4d4f 0x414c5f454f4d5f44 0x34575f524559 0))) ;; OMNI_LOAD_MOE_LAYER_W4
+        ((= j 16) (return (call-leaf ar_verb r 3 0 100 0x41504552505f544f 0x4552 0 0))) ;; OT_PREPARE
+        ((= j 17) (return (call-leaf ar_verb r 3 99 -1 0x41504552505f544f 0x4552 0 0))) ;; OT_PREPARE
+        (t (return -1))))))
+
+;; Keep the separate arity probes, including repeated calls that also have a binding row.
+(def xa-c8bt-ao-classify-src ()
+  '(
+    ;; Device rows are ordered by family, not by opcode (two Whisper rows share opcode 21).
+    (def- ar_device ((r (slice u8 mut)) (j i64) (bad_count i64)) -> i64
+      (let ((op i64 0))
+        (cond
+          ((< j 22) (set! op (call-leaf ar_wh r j)))
+          ((< j 32) (set! op (call-leaf ar_om r (- j 22))))
+          (t (set! op (call-leaf ar_ot r (- j 32)))))
+        (if (= bad_count 0) (return op))
+        ;; Reuse only the name for invalid arities. The entire descriptor must remain poisoned.
+        (let ((k i64 0))
+          (while (< k 64)
+            (put-u64! r (+ 208 k) (load-u64 r (+ 272 k)))
+            (set! k (+ k 8))))
+        (field-put! AoArgs a1 r 0 (if (= op 2) (+ bad_count 3) bad_count))
+        (field-put! AoArgs want r 0 (if (= op 3) -1 -2))
+        (return op)))
+
+    ;; DFT_POWER too short, both LOG_MEL_NORM forms, POS_ADVANCE, CROSS_ATTN_DECODE and MOE_W4_DOWN.
+    (def- ar_classify ((r (slice u8 mut)) (i i64)) -> i64
+      (cond
+        ((< i 44) (return (call-leaf ar_device r i 0)))
+        ((< i 88) (return (call-leaf ar_device r (- i 44) 99)))
+        ((< i 106) (return (call-leaf ar_special r (- i 88))))
+        ((= i 106) (return (call-leaf ar_device r 1 2)))
+        ((= i 107) (return (call-leaf ar_wh r 2)))
+        ((= i 108) (call-leaf ar_wh r 2) (field-put! AoArgs a1 r 0 6) (return 1))
+        ((= i 109) (return (call-leaf ar_wh r 21)))
+        ((= i 110) (return (call-leaf ar_wh r 15)))
+        ((= i 111) (return (call-leaf ar_om r 8)))
+        (t (return (call-leaf ar_ot r (- i 112))))))))
+
+;; Fixed WAV goldens deliberately do not call any production conversion helpers.
+(def xa-c8bt-ao-wav-src ()
+  '(
+    ;; Record Whisper's complete scalar argument list, including both signed slice lengths.
+    (def- ar_pcm ((r (slice u8 mut)) (rc i64) (size i64) (off i64) (frame i64) (fmt i64)
+                  (ch i64) (bits i64) (lim i64) (ns i64) (cap i64)) -> i64
+      (field-put! AoArgs a5 r 0 bits)
+      (field-put! AoArgs a6 r 0 lim)
+      (field-put! AoArgs a7 r 0 ns)
+      (field-put! AoArgs a8 r 0 cap)
+      (return (call-leaf ar_args r 4 rc size off frame fmt ch)))
+
+    ;; PCM16 extremes and cancellation, f32 NaN/Inf filtering and an offset stereo PCM32 frame.
+    (def- ar_wav ((r (slice u8 mut)) (j i64)) -> i64
+      (if (< j 2)
+        (progn
+          (put-u64! r 80 0xc00040007fff8000)
+          (put-u64! r 216 0)
+          (if (= j 0)
+            (progn
+              ;; (-1 + 32767/32768) / 2 = -2^-16, followed by cancellation and two zero pads.
+              (put-u64! r 208 0xb7800000)
+              (return (call-leaf ar_pcm r 0 8 0 4 1 2 16 2 4 16))))
+          (put-u64! r 208 0x3f7ffe00bf800000)
+          (put-u64! r 216 0xbf0000003f000000)
+          (return (call-leaf ar_args r 5 0 8 0 4 1 16))))
+      (if (< j 4)
+        (progn
+          (put-u64! r 80 0x7f8000007fc00000)
+          (put-u32! r 88 0xbf000000)
+          (put-u64! r 208 0)
+          (put-u32! r 216 0xbf000000)
+          (if (= j 2) (return (call-leaf ar_pcm r 0 12 0 4 3 1 32 3 3 16)))
+          (return (call-leaf ar_args r 5 0 12 0 3 3 16))))
+      ;; (-2^31 + (2^31 - 1)) / 2^32 = -2^-32. Rounding either channel to f32 first loses the low bit.
+      (put-u64! r 88 0x7fffffff80000000)
+      (put-u32! r 208 0xaf800000)
+      (return (call-leaf ar_pcm r 0 16 8 8 1 2 32 1 1 4)))
+
+    ;; Force every signed bound, span and product edge from the C hostile Whisper matrix.
+    (def- ar_wh_bounds ((r (slice u8 mut)) (j i64)) -> i64
+      (let ((mx i64 0x7fffffffffffffff) (mn i64 (shl 1 63)) (p i64 (shl 1 61)) (q i64 (shl 1 62)))
+        (cond
+          ((= j 0) (return (call-leaf ar_pcm r -1 64 mx 4 1 1 32 2 2 64)))
+          ((= j 1) (return (call-leaf ar_pcm r -1 64 (- mx 7) 4 1 1 32 2 2 64)))
+          ((= j 2) (return (call-leaf ar_pcm r -1 64 65 4 1 1 32 0 0 64)))
+          ((= j 3) (return (call-leaf ar_pcm r -1 64 0 mx 1 p 32 1 1 64)))
+          ((= j 4) (return (call-leaf ar_pcm r -1 64 0 mx 1 q 16 1 1 64)))
+          ((= j 5) (return (call-leaf ar_pcm r -1 64 0 (shl 1 32) 1 1 32 (shl 1 31) (shl 1 31) 64)))
+          ((= j 6) (return (call-leaf ar_pcm r -1 64 0 q 1 1 32 2 2 64)))
+          ((= j 7) (return (call-leaf ar_pcm r -1 64 0 4 1 1 32 1 p 64)))
+          ((= j 8) (return (call-leaf ar_pcm r -1 64 0 4 1 1 32 0 (+ p 1) 64)))
+          ((= j 9) (return (call-leaf ar_pcm r -1 64 0 4 1 1 32 1 q 64)))
+          ((= j 10) (return (call-leaf ar_pcm r -1 -1 0 4 1 1 32 0 0 64)))
+          ((= j 11) (return (call-leaf ar_pcm r -1 64 0 4 1 1 32 0 0 -1)))
+          ((= j 12) (return (call-leaf ar_pcm r -1 64 -1 4 1 1 32 1 1 64)))
+          ((= j 13) (return (call-leaf ar_pcm r -1 64 0 mn 1 1 32 1 1 64)))
+          ((= j 14) (return (call-leaf ar_pcm r -1 64 0 4 1 1 32 mn 1 64)))
+          ((= j 15) (return (call-leaf ar_pcm r -1 64 0 4 1 1 32 1 mn 64)))
+          (t (return (call-leaf ar_pcm r -1 64 0 4 1 mn 32 1 1 64))))))
+
+    ;; Omni WAV input and output spans, followed by mel count and byte-size overflow.
+    (def- ar_om_bounds ((r (slice u8 mut)) (j i64)) -> i64
+      (let ((mx i64 0x7fffffffffffffff) (mn i64 (shl 1 63)) (p i64 (shl 1 61)) (q i64 (shl 1 62)))
+        (cond
+          ((= j 0) (return (call-leaf ar_args r 5 -1 64 mx 1 1 64)))
+          ((= j 1) (return (call-leaf ar_args r 5 -1 64 (- mx 3) 1 3 64)))
+          ((= j 2) (return (call-leaf ar_args r 5 -1 64 0 q 1 64)))
+          ((= j 3) (return (call-leaf ar_args r 5 -1 64 0 p 3 64)))
+          ((= j 4) (return (call-leaf ar_args r 5 -1 mx 0 p 1 64)))
+          ((= j 5) (return (call-leaf ar_args r 5 -1 64 0 mx 3 64)))
+          ((= j 6) (return (call-leaf ar_args r 5 -1 -1 0 1 1 64)))
+          ((= j 7) (return (call-leaf ar_args r 5 -1 64 0 1 1 -4)))
+          ((= j 8) (return (call-leaf ar_args r 5 -1 64 mn 1 1 64)))
+          ((= j 9) (return (call-leaf ar_args r 5 -1 64 62 1 3 64)))
+          ((= j 10) (return (call-leaf ar_args r 6 -1 q 4 16000 8000 64)))
+          ((= j 11) (return (call-leaf ar_args r 6 -1 p 2 16000 8000 64)))
+          ((= j 12) (return (call-leaf ar_args r 6 -1 mx 1024 16000 8000 64)))
+          ((= j 13) (return (call-leaf ar_args r 6 -1 400 128 16000 8000 -1)))
+          ((= j 14) (return (call-leaf ar_args r 6 -1 mx 1 16000 8000 64)))
+          (t (return (call-leaf ar_args r 6 -1 mn 4 16000 8000 64))))))))
+
+;; Independent tensor metadata, valid byte offsets, and hostile input generators.
+(def xa-c8bt-ao-tensors-src ()
+  '(
+    ;; Gate and up matrices share a shape; the down matrix is transposed.
+    (def- ar_shapes ((r (slice u8 mut)) (u i64) (d i64)) -> i64
+      (let ((k i64 80))
+        (while (< k 176)
+          (put-u64! r k 2)
+          (put-u64! r (+ k 16) (if (= k 144) d u))
+          (put-u64! r (+ k 24) (if (= k 144) u d))
+          (set! k (+ k 32))))
+      (return 0))
+
+    ;; Six invalid word patterns for each independently varied stream, then two exponent boundary controls.
+    (def- ar_word ((b i64)) -> i64
+      (if (< b 4) (return (shl 1 (+ 60 b))))
+      (if (= b 4) (return -1))
+      (if (= b 5) (return (+ (shl 1 61) 1)))
+      (return (shl 1 60)))
+
+    ;; All working shapes are 256 by 512. Only the expert index and the four strides vary.
+    (def- ar_offsets ((r (slice u8 mut)) (j i64)) -> i64
+      (call-leaf ar_shapes r 256 512)
+      (if (= j 0)
+        (progn
+          (put-u64! r 176 100) (put-u64! r 184 200) (put-u64! r 192 10) (put-u64! r 200 20)
+          (put-u64! r 208 1200) (put-u64! r 216 120) (put-u64! r 224 2400) (put-u64! r 232 240)
+          (put-u64! r 240 32768) (put-u64! r 248 32768)
+          (return (call-leaf ar_args r 7 0 256 512 3 0 0))))
+      (let* ((w i64 (udiv (- j 1) 8)) (b i64 (urem (- j 1) 8))
+             (e i64 (if (< b 6) 8 (if (= b 6) 0x7fffffffffffffff 1))) (k i64 0))
+        (while (< k 6)
+          (if (< k 4) (put-u64! r (+ 176 (* k 8)) (if (= k w) (call-leaf ar_word b) 8)))
+          ;; Preserve all six canaries, not just the field whose stride was corrupted.
+          (put-u64! r (+ 272 (* k 8)) 7)
+          (put-u64! r (+ 208 (* k 8)) 7)
+          (set! k (+ k 1)))
+        (if (= b 7)
+          (progn
+            ;; One expert fits: the selected stride yields 2^62 bytes. Output order is GU, scales, down, scales.
+            (put-u64! r 208 32) (put-u64! r 216 32) (put-u64! r 224 32) (put-u64! r 232 32)
+            (let ((slot i64 (if (= w 1) 2 (if (= w 2) 1 w))))
+              (put-u64! r (+ 208 (* 8 slot)) (shl 1 62)))
+            (put-u64! r 240 32768) (put-u64! r 248 32768)))
+        (return (call-leaf ar_args r 7 (if (= b 7) 0 -1) 256 512 e 0 0))))
+
+    ;; Matching metadata forces evaluation of both launch counts instead of early shape rejection.
+    (def- ar_dims ((r (slice u8 mut)) (j i64)) -> i64
+      (let ((u i64 256) (d i64 256))
+        (if (= j 0) (set! u (shl 1 62)))
+        (if (= j 1) (set! d (shl 1 62)))
+        (if (= j 2) (progn (set! u (shl 1 33)) (set! d (shl 1 32))))
+        (if (= j 3) (progn (set! u (shl 1 32)) (set! d (shl 1 33))))
+        (if (= j 4) (progn (set! u 0x7fffffffffffffff) (set! d u)))
+        (if (= j 5) (set! u (shl 1 63)))
+        (call-leaf ar_shapes r u d)
+        (put-u64! r 176 1) (put-u64! r 184 1) (put-u64! r 192 1) (put-u64! r 200 1)
+        (return (call-leaf ar_args r 7 -1 u d 1 0 0))))
+
+    ;; Two W4 tensors agree on K or disagree only on the final dimension.
+    (def- ar_w4 ((r (slice u8 mut)) (j i64)) -> i64
+      (put-u64! r 80 2) (put-u64! r 96 128) (put-u64! r 104 512) (put-u64! r 112 131072)
+      (put-u64! r 120 2) (put-u64! r 128 1) (put-u64! r 136 256)
+      (put-u64! r 144 (if (= j 0) 512 256)) (put-u64! r 152 262144)
+      (if (= j 0) (progn (put-u64! r 208 384) (put-u64! r 216 512) (put-u64! r 224 262144)))
+      (return (call-leaf ar_args r 8 (- 0 j) 2 0 0 0 0)))
+
+    ;; Talker inputs are f32 bit patterns: epsilon, 1/8, probabilities 0.95 and 1.01, multiplier 1.1.
+    ;; Also exercise mode 2, signed zero and infinity.
+    (def- ar_floats ((r (slice u8 mut)) (j i64)) -> i64
+      (cond
+        ((= j 0) (return (call-leaf ar_args r 9 1 0 0 0 0 0)))
+        ((= j 1) (return (call-leaf ar_args r 9 1 1 0x3727c5ac 0x3e000000 0 0)))
+        ((= j 2) (return (call-leaf ar_args r 9 0 1 0 0x3e000000 0 0)))
+        ((= j 3) (return (call-leaf ar_args r 9 1 3 0x3f733333 0 0x3f8ccccd 0)))
+        ((= j 4) (return (call-leaf ar_args r 9 0 3 0x3f8147ae 0 0x3f8ccccd 0)))
+        ((= j 5) (return (call-leaf ar_args r 9 0 3 0x7fc00000 0 0x3f8ccccd 0)))
+        ((= j 6) (return (call-leaf ar_args r 9 1 2 0x3f800000 0 0 0)))
+        ((= j 7) (return (call-leaf ar_args r 9 0 2 0x80000000 0 0 0)))
+        ((= j 8) (return (call-leaf ar_args r 9 1 3 0x3f800000 0x80000000 0x3f800000 0)))
+        (t (return (call-leaf ar_args r 9 0 3 0x3f800000 0 0x7f800000 0)))))))
+
+;; The only entry points linked into the differential C caller.
+(def xa-c8bt-ao-api-src ()
+  '(
+    ;; Fill one self-contained call. Zero terminates enumeration; malformed requests fail before any write.
+    (def c8bt_ao_case ((i i64) (r (slice u8 mut))) -> i64
+      (if (or (< i 0) (< (len r) 344)) (return -1))
+      (if (>= i 214) (return 0))
+      (call-leaf ar_reset r)
+      (cond
+        ((< i 124) (return (call-leaf ar_classify r i)))
+        ((< i 129) (return (call-leaf ar_wav r (- i 124))))
+        ((< i 146) (return (call-leaf ar_wh_bounds r (- i 129))))
+        ((< i 162) (return (call-leaf ar_om_bounds r (- i 146))))
+        ((< i 195) (return (call-leaf ar_offsets r (- i 162))))
+        ((< i 201) (return (call-leaf ar_dims r (- i 195))))
+        ((< i 203) (return (call-leaf ar_w4 r (- i 201))))
+        ((< i 213) (return (call-leaf ar_floats r (- i 203))))
+        (t (return (call-leaf ar_args r 10 -1 2 0 0 0 0)))))
+
+    ;; Wrong rc returns 1. A mismatched byte (including padding or guard) returns its output offset plus 2.
+    (def c8bt_ao_check ((r (slice u8)) (rc i64)) -> i64
+      (if (< (len r) 344) (return -1))
+      (if (!= rc (field-get AoArgs want r 0)) (return 1))
+      (let ((k i64 0))
+        (while (< k 72)
+          (if (!= (at r (+ 272 k)) (if (< k 64) (at r (+ 208 k)) 238)) (return (+ 2 k)))
+          (set! k (+ k 1))))
+      (return 0))
+
+    ;; Test both filterbank layouts against C libm breakpoints. Preserve each C formula's rounding order.
+    ;; Return a one-based element index for the first mismatch, including a NaN.
+    (def c8bt_ao_mel ((omni i64) (fb (slice f32)) (hz (slice f64))) -> i64
+      (if (or (!= (len fb) 25728) (!= (len hz) 130) (< omni 0) (> omni 1)) (return -1))
+      (let ((m i64 0))
+        (while (< m 128)
+          (let ((a f64 (load-f64 hz m)) (b f64 (load-f64 hz (+ m 1))) (c f64 (load-f64 hz (+ m 2))) (k i64 0))
+            (if (or (= (f64-lt a b) 0) (= (f64-lt b c) 0)) (return -1))
+            (while (< k 201)
+              (let* ((f f64 (f64/ (f64* 8000.0 (i64->f64 k)) 200.0))
+                     (lo f64 (f64/ (f64- f a) (f64- b a)))
+                     (hi f64 (f64/ (f64- c f) (f64- c b)))
+                     (v f64 (if (= (f64-lt lo hi) 1) lo hi))
+                     (w f64 (if (= (f64-gt v 0.0) 1) v 0.0))
+                     (ref f64 (if (= omni 1) (f64/ (f64* w 2.0) (f64- c a)) (f64* w (f64/ 2.0 (f64- c a)))))
+                     (i i64 (if (= omni 1) (+ (* k 128) m) (+ (* m 201) k)))
+                     (diff f32 (f32- (load-f32 fb i) (f64->f32 ref))))
+                (if (= (f32-le (f32-abs diff) (f32 1e-6)) 0) (return (+ i 1))))
+              (set! k (+ k 1))))
+          (set! m (+ m 1))))
+      (return 0))))
