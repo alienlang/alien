@@ -240,7 +240,6 @@
 ;;;         Cosine/IP/L2, and tests/stdlib/text/search_hostile_test.aln (--strict-types --caps io,try, crafted hostile snapshots,
 ;;;         cycles, NaN/Inf, truncation sweeps, and mutation fuzzer) in every mode and on AArch64.
 
-
 ;;;   xlsx  doc.xlsx, doc.xlsx_write and doc.xlsx_formula pure OOXML .xlsx reader/writer and formula DAG evaluator:
 ;;;         zero-caps strict compile checks, pure unit/round-trip/formula suite (tests/stdlib/formats/xlsx_test.aln, --strict-types
 ;;;         --caps none) across all modes and AArch64 -O2 under qemu-aarch64, review regression suite
@@ -1317,9 +1316,18 @@
     (cat name "_a64") (cat name " build aarch64 -O2") (list "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none") file
     (cat name " aarch64 -O2 (qemu-aarch64)") "main" "ALL_TESTS_PASSED" tally))
 
+;; Runs one compiled WASI binary under Node WASI via canonical run-strict-marker-check, failing closed if missing.
+(def- run-wasi-bin-strict (repo-dir node runner wasm desc tally) (!io !fs-ro !exec)
+  (if (sh/file-p wasm)
+    (run-strict-marker-check repo-dir desc (list node runner wasm) nil "ALL_TESTS_PASSED" tally)
+    (progn
+      (print (cat "[FAIL] " desc ": missing compiled wasm " wasm))
+      (cons (car tally) (fx+ (cdr tally) 1)))))
+
 ;; Build one strict pure suite for wasm32-wasip1 at -O1 and -O2 with extra compiler flags and run under Node WASI.
 (def run-pure-wasm32-opts (repo-dir alien tmp-dir name file extra-flags suffix tag tally) (!io !fs !exec)
-  (if (pkg-fast-p) tally
+  (if (pkg-fast-p)
+    tally
     (let ((node (sh/sys-which "node")))
       (if (null node)
         (progn
@@ -1342,25 +1350,32 @@
                            "if(lp){const m=new Uint8Array(e.memory.buffer);"
                            "console.error(new TextDecoder().decode(m.subarray(lp,m.indexOf(0,lp))));process.exit(2);}"
                            "process.exitCode=rc;})"
-                           ".catch(e=>{console.error(e&&e.message?e.message:e);process.exit(3);});\n")))
-               (t1 (run-marker-check repo-dir (cat name " build wasm32" suffix " -O1")
-                     (append (list alien "-O1" "--target" "wasm32-wasip1")
-                             (append extra-flags
-                                     (list "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" wsrc "--out-obj" w1)))
-                     nil nil tally))
-               (t2 (if (sh/file-p w1)
-                     (run-marker-check repo-dir (cat name " wasm32" suffix " -O1 (node wasi)") (list node runner w1)
-                       nil "ALL_TESTS_PASSED" t1)
-                     t1))
-               (t3 (run-marker-check repo-dir (cat name " build wasm32" suffix " -O2")
-                     (append (list alien "-O2" "--target" "wasm32-wasip1")
-                             (append extra-flags
-                                     (list "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" wsrc "--out-obj" w2)))
-                     nil nil t2)))
-          (if (sh/file-p w2)
-            (run-marker-check repo-dir (cat name " wasm32" suffix " -O2 (node wasi)") (list node runner w2)
-              nil "ALL_TESTS_PASSED" t3)
-            t3))))))
+                           ".catch(e=>{console.error(e&&e.message?e.message:e);process.exit(3);});\n"))))
+          (->> tally
+            (run-marker-check repo-dir
+              (cat name " build wasm32" suffix " -O1")
+              (append (list alien "-O1" "--target" "wasm32-wasip1")
+                      (append extra-flags
+                              (list "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" wsrc "--out-obj" w1)))
+              nil
+              nil)
+            (run-wasi-bin-strict repo-dir
+              node
+              runner
+              w1
+              (cat name " wasm32" suffix " -O1 (node wasi)"))
+            (run-marker-check repo-dir
+              (cat name " build wasm32" suffix " -O2")
+              (append (list alien "-O2" "--target" "wasm32-wasip1")
+                      (append extra-flags
+                              (list "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" wsrc "--out-obj" w2)))
+              nil
+              nil)
+            (run-wasi-bin-strict repo-dir
+              node
+              runner
+              w2
+              (cat name " wasm32" suffix " -O2 (node wasi)"))))))))
 
 ;; Build one strict pure suite for wasm32-wasip1 at -O1 and -O2 and run both under Node WASI when available.
 (def run-pure-wasm32 (repo-dir alien tmp-dir name file tally) (!io !fs !exec)
@@ -3795,8 +3810,10 @@
     ;; Section diff: text.diff compiles with zero caps, its pure suite in every mode and on AArch64, and the wall-clock
     ;; guard (10000-line files with 100 edits diffed in under 50 ms, adversarial inputs bounded by the limits).
     (sec "diff" '((ra run-opt-fallback-dual "text.diff_myers (12 @opt-hot)" "lib/text/diff_myers.aln") (rat run-pdf-compiles ("text.diff"))
-      (ra run-opt-fallback-dual "text.diff_fast (7 @opt-hot)" "lib/text/diff_fast.aln")
+      (ra run-opt-fallback-dual "text.diff_fast (8 @opt-hot)" "lib/text/diff_fast.aln")
       (ra run-modes "diff --strict-types --caps none" "tests/stdlib/text/diff_test.aln" strict "ALL_TESTS_PASSED" all)
+      (ra run-modes "diff_wasi --strict-types --caps none" "tests/stdlib/text/diff_wasi_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-wasm32-compact "diff_wasi" "tests/stdlib/text/diff_wasi_test.aln")
       (rat run-a64-file nil "[SKIP] diff aarch64 -O2: qemu-aarch64 not found" "diff_a64" "diff build aarch64 -O2"
         ("-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none") "tests/stdlib/text/diff_test.aln" "diff aarch64 -O2 (qemu-aarch64)" "main"
         "ALL_TESTS_PASSED")
@@ -3917,6 +3934,7 @@
     ;; members, deep arrays and 65,537-child containers < 1 ms to 2 s) and the escape-heavy builder heap bound
     ;; (tests/stdlib/formats/jsonpath_mem_test.aln: PEAK_LIVE <= 96 MiB per case).
     (sec "jsonpath" '((rat run-pdf-compiles ("jtools.jsonpath"))
+      (ra run-opt-fallback-dual "jtools.jsonpath" "lib/jtools/jsonpath.aln") (ra run-opt-fallback-dual "jtools.jsonpath_codec" "lib/jtools/jsonpath_codec.aln")
       (r run-marker-check "jsonpath_diff compiles standalone with --caps none --strict-types -O1"
         (alien "--caps" "none" "--strict-types" "-O1" "--lib-dir" "lib" "--file" "lib/jtools/jsonpath_diff.aln" "--bin" (tmp "jsonpath_diff_o1")) nil nil)
       (r run-marker-check "jsonpath_diff compiles standalone with --caps none --strict-types -O2"
@@ -3924,7 +3942,8 @@
       (r run-marker-check "jsonpath_diff compiles standalone with --acr --strict-types -O2"
         (alien "--acr" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/jtools/jsonpath_diff.aln" "--out-elf" (tmp "jsonpath_diff_acr")) nil nil)
       (ra run-modes "jsonpath --strict-types --caps none" "tests/stdlib/formats/jsonpath_test.aln" strict "ALL_TESTS_PASSED" all)
-      (rat run-pure-a64 "jsonpath" "tests/stdlib/formats/jsonpath_test.aln")
+      (ra run-modes "jsonpath_wasi --strict-types --caps none" "tests/stdlib/formats/jsonpath_wasi_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-wasm32-compact "jsonpath_wasi" "tests/stdlib/formats/jsonpath_wasi_test.aln") (rat run-pure-a64 "jsonpath" "tests/stdlib/formats/jsonpath_test.aln")
       (ra run-modes "jsonpath_dos query, copy and equality bombs within budget" "tests/stdlib/formats/jsonpath_dos_time.aln"
         ("--strict-types" "--caps" "io") "JPATH_DOS_OK" (o1 o2))
       (ra run-modes "jsonpath_diff_dos linear diff work on same-valued members, deep arrays and wide containers"
@@ -4015,8 +4034,10 @@
     ;; Section graphql: zero-caps compile check of graphql, its strict suite in every mode and on AArch64, and the
     ;; DoS timing guard (alias explosion, nesting, directive flood and block-string bombs under 5 ms, cycle ring under 15 ms).
     (sec "graphql" '((rat run-pdf-compiles ("query.graphql"))
+      (ra run-opt-fallback-dual "query.graphql" "lib/query/graphql.aln") (ra run-opt-fallback-dual "query.graphql_print" "lib/query/graphql_print.aln")
+      (ra run-opt-fallback-dual "query.graphql_validate" "lib/query/graphql_validate.aln")
       (ra run-modes "graphql --strict-types --caps none" "tests/graphql_test.aln" strict "ALL_TESTS_PASSED" all)
-      (rat run-pure-a64 "graphql" "tests/graphql_test.aln")
+      (rat run-pure-a64 "graphql" "tests/graphql_test.aln") (rat run-pure-wasm32-compact "graphql" "tests/graphql_test.aln")
       (ra run-modes "graphql bombs < 5 ms, cycle ring < 15 ms and parse/print throughput" "tests/stdlib/formats/graphql_dos_time.aln"
         ("--strict-types" "--caps" "io") "GQL_DOS_OK" (o1 o2))))
     ;; Section asn1: strict zero-capability conformance on x86-64, AArch64, and Wasm32 compact/no-tail-call,
