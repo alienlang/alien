@@ -317,16 +317,38 @@
   (def os-net-ipv6-pmtu-mss ((on-link bool) (ifc-mtu i64)) -> i64
     (v6a/os-net-v6-pmtu-mss (if on-link 1 0) ifc-mtu))
 
-  ;; Accumulate big-endian 16-bit one's-complement sum over s[i..n) in 4-byte strides.
-  (def- csum-sum-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  ;; Accumulate little-endian 32-bit words over s[i..end) in 16-byte strides (high-offset-first BCE, zero bswap).
+  (def- csum-sum-le-chunk ((s str) (i i64) (end i64) (acc i64)) -> i64
     (cond
-      ((fx<= (fx+ i 4) n)
-       (let ((w (bytes-u32be-at s i)))
-         (csum-sum-loop s (fx+ i 4) n (fx+ acc (fx+ (fxshr w 16) (fxand w 65535))))))
-      ((fx<= (fx+ i 2) n)
-       (csum-sum-loop s (fx+ i 2) n (fx+ acc (bytes-u16be-at s i))))
-      ((fx< i n) (fx+ acc (fxshl (byte s i) 8)))
+      ((fx<= (fx+ i 16) end)
+       (let* ((w3 (bytes-u32-at s (fx+ i 12)))
+              (w2 (bytes-u32-at s (fx+ i 8)))
+              (w1 (bytes-u32-at s (fx+ i 4)))
+              (w0 (bytes-u32-at s i)))
+         (csum-sum-le-chunk s (fx+ i 16) end (fx+ acc (fx+ (fx+ w0 w1) (fx+ w2 w3))))))
+      ((fx<= (fx+ i 4) end)
+       (csum-sum-le-chunk s (fx+ i 4) end (fx+ acc (bytes-u32-at s i))))
+      ((fx<= (fx+ i 2) end)
+       (csum-sum-le-chunk s (fx+ i 2) end (fx+ acc (bytes-u16-at s i))))
+      ((fx< i end) (fx+ acc (byte s i)))
       (t acc)))
+
+  ;; Fold a < 2^58 little-endian one's-complement sum into a big-endian 16-bit sum (0..65535).
+  (def- csum-le-to-be16 ((le i64)) -> i64
+    (let* ((s1 (fx+ (fxand le 4294967295) (fxshr le 32)))
+           (s2 (fx+ (fxand s1 65535) (fxshr s1 16)))
+           (s3 (fx+ (fxand s2 65535) (fxshr s2 16)))
+           (s4 (fx+ (fxand s3 65535) (fxshr s3 16))))
+      (fxor (fxshl (fxand s4 255) 8) (fxshr s4 8))))
+
+  ;; Accumulate big-endian 16-bit one's-complement sum over s[i..n) using 16B zero-bswap LE strides (chunked at 16 MiB).
+  (def- csum-sum-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let* ((rem (fx- n i))
+             (end (if (fx> rem 16777216) (fx+ i 16777216) n))
+             (be16 (csum-le-to-be16 (csum-sum-le-chunk s i end 0))))
+        (csum-sum-loop s end n (fx+ acc be16)))))
 
   ;; Fold one's-complement accumulator to 16-bit complement (exact for sums < 2^48, i.e., buffers up to ~8.5 GiB).
   (def- csum-fold ((acc i64)) -> i64
@@ -412,7 +434,7 @@
             ((or (fx< ulen 8) (not (fx= ulen plen))) (res/Err "ERR_NET_PROTO"))
             ((not (v6a/os-net-v6-hdr-ok 6 (IPV6-NEXT-UDP) (IPV6-TX-HOP-LIMIT) csum))
              (res/Err "ERR_NET_PROTO"))
-            ((not (fx= (os-net-ipv6-pseudo-checksum src-ip dst-ip (IPV6-NEXT-UDP) (sub payload 0 ulen)) 0))
+            ((not (fx= (os-net-ipv6-pseudo-checksum src-ip dst-ip (IPV6-NEXT-UDP) payload) 0))
              (res/Err "ERR_NET_PROTO"))
             (t (res/Ok (make-ipv6udpdatagram src-ip dst-ip sport dport ulen csum
                                              (sub payload 8 ulen)))))))))

@@ -79,19 +79,19 @@
   ;; Private unboxed 8-byte u64 SWAR classifiers (nonzero iff any of the 8 lanes fails; lowest bad lane exact under i64-ctz).
   (defmacro ascii8-bad (x)
     `(let ((a8--x ,x))
-       (u64-and (u64-or a8--x (u64-or (u64- a8--x (u64 (h1-u64-splat 32))) (u64+ a8--x (u64 (h1-u64-splat 1)))))
-                (u64 (h1-u64-splat 128)))))
+       (u64-and (u64-or a8--x (u64-or (u64- a8--x (h1-u64-splat 32)) (u64+ a8--x (h1-u64-splat 1))))
+                (h1-u64-splat 128))))
 
   ;; Private 8-byte u64 SWAR target-byte classifier (VCHAR 0x21..0x7E excluding '#' 0x23).
   (defmacro vchar8-bad (x)
     `(let* ((v8--x ,x)
-            (v8--h (u64-xor v8--x (u64 (h1-u64-splat 35)))))
+            (v8--h (u64-xor v8--x (h1-u64-splat 35))))
        (u64-and
          (u64-or v8--x
-                 (u64-or (u64- v8--x (u64 (h1-u64-splat 33)))
-                         (u64-or (u64+ v8--x (u64 (h1-u64-splat 1)))
-                                 (u64- v8--h (u64 (h1-u64-splat 1))))))
-         (u64 (h1-u64-splat 128)))))
+                 (u64-or (u64- v8--x (h1-u64-splat 33))
+                         (u64-or (u64+ v8--x (h1-u64-splat 1))
+                                 (u64- v8--h (h1-u64-splat 1)))))
+         (h1-u64-splat 128))))
 
   ;; Private 4-byte u32 SWAR classifiers for 4..7B tails.
   (defmacro ascii4-bad (x)
@@ -116,17 +116,21 @@
     (if (fx>= i end) i
       (let ((b (byte s i))) (if (and (fx>= b 32) (fx<= b 126)) (scan-ascii-1 s (fx+ i 1) end) i))))
 
-  ;; Unboxed stride-8 u64 SWAR scanner for printable ASCII (0x20..0x7E) with 4B u32 tail + i64-ctz direct hit.
+  ;; Unboxed 8B/16B u64 SWAR scanner for printable ASCII (0x20..0x7E) with 4B u32 tail + i64-ctz direct hit.
   (def- scan-ascii-8 ((s str) (i i64) (lim i64) (end i64)) -> i64
     (if (fx> i lim)
       (if (fx<= (fx+ i 4) end)
         (let ((bad4 (ascii4-bad (bytes-u32-at s i))))
           (if (fx= bad4 0) (scan-ascii-1 s (fx+ i 4) end) (fx+ i (fxshr (i64-ctz bad4) 3))))
         (scan-ascii-1 s i end))
-      (let ((bad (ascii8-bad (bytes-u64-at s i))))
-        (if (u64= bad (u64 0))
-          (scan-ascii-8 s (fx+ i 8) lim end)
-          (fx+ i (fxshr (i64-ctz bad) 3))))))
+      (let ((b0 (ascii8-bad (bytes-u64-at s i))))
+        (if (not (u64= b0 0))
+          (fx+ i (fxshr (i64-ctz b0) 3))
+          (let ((i8 (fx+ i 8)))
+            (if (fx<= i8 lim)
+              (let ((b1 (ascii8-bad (bytes-u64-at s i8))))
+                (if (u64= b1 0) (scan-ascii-8 s (fx+ i 16) lim end) (fx+ i8 (fxshr (i64-ctz b1) 3))))
+              (scan-ascii-8 s i8 lim end)))))))
 
   ;; Scans contiguous printable ASCII (0x20..0x7E) from i to end using stride-8 u64 SWAR + i64-ctz.
   (def- scan-ascii-field ((s str) (i i64) (end i64)) -> i64
@@ -145,17 +149,21 @@
           (scan-vchars-1 s (fx+ i 1) end)
           i))))
 
-  ;; Stride-8 u64 SWAR scanner for request-target bytes (VCHAR except '#') with u32 tail.
+  ;; Unboxed 8B/16B u64 SWAR scanner for request-target bytes (VCHAR except '#') with u32 tail.
   (def- scan-vchars-8 ((s str) (i i64) (lim i64) (end i64)) -> i64
     (if (fx> i lim)
       (if (fx<= (fx+ i 4) end)
         (let ((bad4 (vchar4-bad (bytes-u32-at s i))))
           (if (fx= bad4 0) (scan-vchars-1 s (fx+ i 4) end) (fx+ i (fxshr (i64-ctz bad4) 3))))
         (scan-vchars-1 s i end))
-      (let ((bad (vchar8-bad (bytes-u64-at s i))))
-        (if (u64= bad (u64 0))
-          (scan-vchars-8 s (fx+ i 8) lim end)
-          (fx+ i (fxshr (i64-ctz bad) 3))))))
+      (let ((b0 (vchar8-bad (bytes-u64-at s i))))
+        (if (not (u64= b0 0))
+          (fx+ i (fxshr (i64-ctz b0) 3))
+          (let ((i8 (fx+ i 8)))
+            (if (fx<= i8 lim)
+              (let ((b1 (vchar8-bad (bytes-u64-at s i8))))
+                (if (u64= b1 0) (scan-vchars-8 s (fx+ i 16) lim end) (fx+ i8 (fxshr (i64-ctz b1) 3))))
+              (scan-vchars-8 s i8 lim end)))))))
 
   ;; Scans contiguous request-target bytes (VCHAR except '#') from i to end via u64 SWAR.
   (def- scan-vchars ((s str) (i i64) (end i64)) -> i64
@@ -166,13 +174,13 @@
   (def- skip-field-words ((s str) (i i64) (end i64)) -> i64
     (if (fx> (fx+ i 8) end) i
       (let* ((x (bytes-u64-at s i))
-             (c01 (u64 (h1-u64-splat 1)))
-             (a (u64-and x (u64 (h1-u64-splat 224))))
-             (d (u64-xor x (u64 (h1-u64-splat 127))))
+             (c01 (h1-u64-splat 1))
+             (a (u64-and x (h1-u64-splat 224)))
+             (d (u64-xor x (h1-u64-splat 127)))
              (hit (u64-and (u64-or (u64-and (u64- a c01) (u64-not a))
                                    (u64-and (u64- d c01) (u64-not d)))
-                           (u64 (h1-u64-splat 128)))))
-        (if (u64= hit (u64 0))
+                           (h1-u64-splat 128))))
+        (if (u64= hit 0)
           (skip-field-words s (fx+ i 8) end)
           (fx+ i (fxshr (i64-ctz hit) 3))))))
 
@@ -195,11 +203,11 @@
   (def- all-vchar-8 ((s str) (i i64) (lim i64)) -> bool
     (cond
       ((fx<= (fx+ i 8) lim)
-       (if (u64= (u64-or (vchar8-bad (bytes-u64-at s i)) (vchar8-bad (bytes-u64-at s (fx+ i 8)))) (u64 0))
+       (if (u64= (u64-or (vchar8-bad (bytes-u64-at s (fx+ i 8))) (vchar8-bad (bytes-u64-at s i))) 0)
          (all-vchar-8 s (fx+ i 16) lim)
          nil))
       ((fx> i lim) t)
-      ((u64= (vchar8-bad (bytes-u64-at s i)) (u64 0)) t)
+      ((u64= (vchar8-bad (bytes-u64-at s i)) 0) t)
       (t nil)))
 
   ;; True iff every byte in s[i .. end) is a valid RFC 9112 request-target byte (VCHAR != '#').
@@ -207,20 +215,20 @@
     (let ((rem (fx- end i)))
       (cond
         ((fx< rem 4) (fx= (scan-vchars-1 s i end) end))
-        ((fx< rem 8) (fx= (fxor (vchar4-bad (bytes-u32-at s i)) (vchar4-bad (bytes-u32-at s (fx- end 4)))) 0))
-        ((fx<= rem 16) (u64= (u64-or (vchar8-bad (bytes-u64-at s i)) (vchar8-bad (bytes-u64-at s (fx- end 8)))) (u64 0)))
-        ((u64= (vchar8-bad (bytes-u64-at s (fx- end 8))) (u64 0)) (all-vchar-8 s i (fx- end 8)))
+        ((fx< rem 8) (fx= (fxor (vchar4-bad (bytes-u32-at s (fx- end 4))) (vchar4-bad (bytes-u32-at s i))) 0))
+        ((fx<= rem 16) (u64= (u64-or (vchar8-bad (bytes-u64-at s (fx- end 8))) (vchar8-bad (bytes-u64-at s i))) 0))
+        ((u64= (vchar8-bad (bytes-u64-at s (fx- end 8))) 0) (all-vchar-8 s i (fx- end 8)))
         (t nil))))
 
   ;; Unboxed 16-byte/8-byte (u64) SWAR loop for printable ASCII (0x20..0x7E), falling back on HTAB/obs-text.
   (def- all-ascii-8 ((s str) (i i64) (lim i64) (end i64)) -> bool
     (cond
       ((fx<= (fx+ i 8) lim)
-       (if (u64= (u64-or (ascii8-bad (bytes-u64-at s i)) (ascii8-bad (bytes-u64-at s (fx+ i 8)))) (u64 0))
+       (if (u64= (u64-or (ascii8-bad (bytes-u64-at s (fx+ i 8))) (ascii8-bad (bytes-u64-at s i))) 0)
          (all-ascii-8 s (fx+ i 16) lim end)
          (all-field-bytes-go s i end t)))
       ((fx> i lim) t)
-      ((u64= (ascii8-bad (bytes-u64-at s i)) (u64 0)) t)
+      ((u64= (ascii8-bad (bytes-u64-at s i)) 0) t)
       (t (all-field-bytes-go s i end t))))
 
   ;; Returns t when every byte in s[i .. end) satisfies field-byte? (fast 2-word u64 check for <= 16B, u32 for 4..7B).
@@ -231,12 +239,12 @@
          (let ((p (scan-ascii-1 s i end)))
            (if (fx>= p end) t (let ((b (byte s p))) (if (or (fx= b 9) (fx>= b 128)) (all-field-bytes-go s p end t) nil)))))
         ((fx< rem 8)
-         (if (fx= (fxor (ascii4-bad (bytes-u32-at s i)) (ascii4-bad (bytes-u32-at s (fx- end 4)))) 0)
+         (if (fx= (fxor (ascii4-bad (bytes-u32-at s (fx- end 4))) (ascii4-bad (bytes-u32-at s i))) 0)
            t (all-field-bytes-go s i end t)))
         ((fx<= rem 16)
-         (if (u64= (u64-or (ascii8-bad (bytes-u64-at s i)) (ascii8-bad (bytes-u64-at s (fx- end 8)))) (u64 0))
+         (if (u64= (u64-or (ascii8-bad (bytes-u64-at s (fx- end 8))) (ascii8-bad (bytes-u64-at s i))) 0)
            t (all-field-bytes-go s i end t)))
-        ((u64= (ascii8-bad (bytes-u64-at s (fx- end 8))) (u64 0))
+        ((u64= (ascii8-bad (bytes-u64-at s (fx- end 8))) 0)
          (all-ascii-8 s i (fx- end 8) end))
         (t (all-field-bytes-go s i end t)))))
 
@@ -340,7 +348,6 @@
   (def- rskip-ows ((s str) (start i64) (end i64)) -> i64
     (if (and (fx> end start) (ows? (byte s (fx- end 1)))) (rskip-ows s start (fx- end 1)) end))
 
-  ;; Compact 256-byte LUT scanner for RFC 9110 tchar bytes (tiny ~100 B code size, 1 load + 1 cmp/byte, zero movabs).
   ;; Compact 256-byte LUT scanner for RFC 9110 tchar bytes (~100 B L1i footprint).
   (def- scan-tchars-1 ((s str) (i i64) (end i64)) -> i64
     (if (and (fx< i end) (tchar-byte? (byte s i))) (scan-tchars-1 s (fx+ i 1) end) i))
@@ -524,15 +531,15 @@
   ;; Zero-borrow 8-byte u64 SWAR predicate: true iff all 8 octets are lowercase DNS host bytes [a-z0-9.-].
   (defmacro host-dns8-ok? (x)
     `(let* ((hd--x ,x)
-            (hd--xhi (u64-or hd--x (u64 9259542123273814144)))
-            (hd--xlo (u64-and hd--x (u64 9187201950435737471)))
-            (hd--az (u64-and (u64- hd--xhi (u64 7016996765293437281)) (u64- (u64 18085043209519168250) hd--xlo)))
-            (hd--d45 (u64-and (u64- hd--xhi (u64 3255307777713450285)) (u64- (u64 13382931975044184505) hd--xlo)))
-            (hd--t (u64-xor hd--x (u64 3399988123389603631)))
-            (hd--is47 (u64-and (u64- hd--t (u64 72340172838076673)) (u64-not hd--t))))
+            (hd--xhi (u64-or hd--x 9259542123273814144))
+            (hd--xlo (u64-and hd--x 9187201950435737471))
+            (hd--az (u64-and (u64- hd--xhi 7016996765293437281) (u64- 18085043209519168250 hd--xlo)))
+            (hd--d45 (u64-and (u64- hd--xhi 3255307777713450285) (u64- 13382931975044184505 hd--xlo)))
+            (hd--t (u64-xor hd--x 3399988123389603631))
+            (hd--is47 (u64-and (u64- hd--t 72340172838076673) (u64-not hd--t))))
        (u64= (u64-and (u64-and (u64-or hd--az (u64-and hd--d45 (u64-not hd--is47))) (u64-not hd--x))
-                      (u64 9259542123273814144))
-             (u64 9259542123273814144))))
+                      9259542123273814144)
+             9259542123273814144)))
 
   ;; Single-byte LUT tail scanner for DNS reg-name bytes [A-Za-z0-9.-] (~100 B L1i footprint).
   (def- scan-host-dns-1 ((s str) (p i64) (end i64)) -> i64
@@ -565,8 +572,8 @@
       (cond
         ((fx<= n 0) t)
         ((and (fx>= n 8) (fx<= n 16)
-              (host-dns8-ok? (bytes-u64-at s start))
-              (host-dns8-ok? (bytes-u64-at s (fx- end 8))))
+              (host-dns8-ok? (bytes-u64-at s (fx- end 8)))
+              (host-dns8-ok? (bytes-u64-at s start)))
          t)
         ((fx= (byte s start) 91)
          (let ((rb (find-byte-in s (fx+ start 1) end 93)))
@@ -1075,9 +1082,9 @@
            (max-cr (if (fx< max-line hdr-max-cr) max-line hdr-max-cr)))
       (cond
         ((and (fx>= n 17) (fx>= max-cr 15)
-              (u64= (bytes-u64-at raw 0) (u64 3543824036068086856))
-              (u64= (bytes-u64-at raw 8) (u64 957946345412375072))
-              (fx= (byte raw 16) 10))
+              (fx= (byte raw 16) 10)
+              (u64= (bytes-u64-at raw 8) 957946345412375072)
+              (u64= (bytes-u64-at raw 0) 3543824036068086856))
          (values 17 "HTTP/1.1" 200 "OK"))
         ((or (fx< n 14) (fx< max-cr 12)) (values -1 "" 0 ""))
         (t
@@ -1205,27 +1212,27 @@
            ((67)
             (let ((w0 (bytes-u64-at raw i)))
               (cond
-                ((u64= w0 (u64 7598807758576447299))
+                ((u64= w0 7598807758576447299)
                  (cond
                    ((and (fx<= (fx+ i 24) n)
-                         (u64= (bytes-u64-at raw (fx+ i 8)) (u64 8098991015672311407))
-                         (u64= (bytes-u64-at raw (fx+ i 16)) (u64 724346674325774637)))
+                         (u64= (bytes-u64-at raw (fx+ i 16)) 724346674325774637)
+                         (u64= (bytes-u64-at raw (fx+ i 8)) 8098991015672311407))
                     (parse-hdrs-bounded raw (fx+ i 24) n lim1 (fxor (fx- st 4096) 256) (cons (quote ("Connection" . "keep-alive")) acc)))
                    ((and (fx<= (fx+ i 19) n)
-                         (u64= (bytes-u64-at raw (fx+ i 8)) (u64 8317986209774857839))
-                         (u64= (bytes-u64-at raw (fx+ i 11)) (u64 724346661541536544)))
+                         (u64= (bytes-u64-at raw (fx+ i 11)) 724346661541536544)
+                         (u64= (bytes-u64-at raw (fx+ i 8)) 8317986209774857839))
                     (parse-hdrs-bounded raw (fx+ i 19) n lim1 (fxor (fx- st 4096) 128) (cons (quote ("Connection" . "close")) acc)))
                    (t (values 4 nil i st 0 nil))))
-                ((and (u64= w0 (u64 3275364211029339971)) (fx<= (fx+ i 26) n)
-                      (u64= (bytes-u64-at raw (fx+ i 8)) (u64 7310503530311219540))
-                      (u64= (bytes-u64-at raw (fx+ i 16)) (u64 7955997335093212280))
-                      (u64= (bytes-u64-at raw (fx+ i 18)) (u64 724356513961635887)))
+                ((and (u64= w0 3275364211029339971) (fx<= (fx+ i 26) n)
+                      (u64= (bytes-u64-at raw (fx+ i 18)) 724356513961635887)
+                      (u64= (bytes-u64-at raw (fx+ i 16)) 7955997335093212280)
+                      (u64= (bytes-u64-at raw (fx+ i 8)) 7310503530311219540))
                  (parse-hdrs-bounded raw (fx+ i 26) n lim1 (fx- st 4096) (cons (quote ("Content-Type" . "text/plain")) acc)))
-                ((u64= w0 (u64 2322280061311348547))
+                ((u64= w0 2322280061311348547)
                  (let* ((v0 (fx+ i 8)) (le (scan-ascii-field raw v0 n)))
                    (if (and (fx< (fx+ le 1) n) (fx= (bytes-u16-at raw le) 2573))
-                     (let* ((vs (if (and (fx< v0 le) (ows? (byte raw v0))) (skip-ows raw (fx+ v0 1) le) v0))
-                            (ve (if (and (fx> le vs) (ows? (byte raw (fx- le 1)))) (rskip-ows raw vs (fx- le 1)) le)))
+                     (let* ((vs (if (and (fx< v0 le) (fx= (byte raw v0) 32)) (skip-ows raw (fx+ v0 1) le) v0))
+                            (ve (if (and (fx> le vs) (fx= (byte raw (fx- le 1)) 32)) (rskip-ows raw vs (fx- le 1)) le)))
                        (parse-hdrs-bounded raw (fx+ le 2) n lim1 (fx- st 4096) (cons (cons "Cookie" (sub raw vs ve)) acc)))
                      (values 4 nil i st 0 nil))))
                 (t (let ((c (scan-tchars-1 raw i n)))
@@ -1236,17 +1243,17 @@
                            (let* ((v0 (if (and (fx< (fx+ c 1) n) (fx= (byte raw (fx+ c 1)) 32)) (fx+ c 2) (fx+ c 1)))
                                   (le (scan-ascii-field raw v0 n)))
                              (if (and (fx< (fx+ le 1) n) (fx= (bytes-u16-at raw le) 2573))
-                               (let* ((vs (if (and (fx< v0 le) (ows? (byte raw v0))) (skip-ows raw (fx+ v0 1) le) v0))
-                                      (ve (if (and (fx> le vs) (ows? (byte raw (fx- le 1)))) (rskip-ows raw vs (fx- le 1)) le)))
+                               (let* ((vs (if (and (fx< v0 le) (fx= (byte raw v0) 32)) (skip-ows raw (fx+ v0 1) le) v0))
+                                      (ve (if (and (fx> le vs) (fx= (byte raw (fx- le 1)) 32)) (rskip-ows raw vs (fx- le 1)) le)))
                                  (parse-hdrs-bounded raw (fx+ le 2) n lim1 (fx- st 4096) (cons (cons (sub raw i c) (sub raw vs ve)) acc)))
                                (values 4 nil i st 0 nil)))))
                        (values 4 nil i st 0 nil)))))))
            ((84)
             (if (and (fx<= (fx+ i 28) n)
-                     (u64= (bytes-u64-at raw i) (u64 8243107338930713172))
-                     (u64= (bytes-u64-at raw (fx+ i 8)) (u64 7956000646299010349))
-                     (u64= (bytes-u64-at raw (fx+ i 16)) (u64 7741253900696566375))
-                     (u64= (bytes-u64-at raw (fx+ i 20)) (u64 724345501833393512)))
+                     (u64= (bytes-u64-at raw (fx+ i 20)) 724345501833393512)
+                     (u64= (bytes-u64-at raw (fx+ i 16)) 7741253900696566375)
+                     (u64= (bytes-u64-at raw (fx+ i 8)) 7956000646299010349)
+                     (u64= (bytes-u64-at raw i) 8243107338930713172))
               (cond ((not (fx= (fxand st 2) 0)) (values 2 nil 0 0 0 "http1: Transfer-Encoding not allowed in HTTP/1.0"))
                     ((not (fx= (fxand st 4) 0)) (values 2 nil 0 0 0 "http1: Transfer-Encoding not allowed in 1xx or 204 response"))
                     ((not (fx= (fxand st 64) 0)) (values 2 nil 0 0 0 "http1: conflicting Transfer-Encoding and Content-Length headers"))
@@ -1255,20 +1262,20 @@
               (values 4 nil i st 0 nil)))
            ((65)
             (if (and (fx<= (fx+ i 26) n)
-                     (u64= (bytes-u64-at raw i) (u64 2322296583949083457))
-                     (u64= (bytes-u64-at raw (fx+ i 8)) (u64 8386093285582598241))
-                     (u64= (bytes-u64-at raw (fx+ i 16)) (u64 7957705966486450025))
-                     (u64= (bytes-u64-at raw (fx+ i 18)) (u64 724356540033281902)))
+                     (u64= (bytes-u64-at raw (fx+ i 18)) 724356540033281902)
+                     (u64= (bytes-u64-at raw (fx+ i 16)) 7957705966486450025)
+                     (u64= (bytes-u64-at raw (fx+ i 8)) 8386093285582598241)
+                     (u64= (bytes-u64-at raw i) 2322296583949083457))
               (parse-hdrs-bounded raw (fx+ i 26) n lim1 (fx- st 4096) (cons (quote ("Accept" . "application/json")) acc))
               (values 4 nil i st 0 nil)))
            ((85)
             (if (and (fx<= (fx+ i 12) n)
-                     (u64= (bytes-u64-at raw i) (u64 7306880583880504149))
-                     (u64= (bytes-u64-at raw (fx+ i 4)) (u64 2322296575359402285)))
+                     (u64= (bytes-u64-at raw (fx+ i 4)) 2322296575359402285)
+                     (u64= (bytes-u64-at raw i) 7306880583880504149))
               (let* ((v0 (fx+ i 12)) (le (scan-ascii-field raw v0 n)))
                 (if (and (fx< (fx+ le 1) n) (fx= (bytes-u16-at raw le) 2573))
-                  (let* ((vs (if (and (fx< v0 le) (ows? (byte raw v0))) (skip-ows raw (fx+ v0 1) le) v0))
-                         (ve (if (and (fx> le vs) (ows? (byte raw (fx- le 1)))) (rskip-ows raw vs (fx- le 1)) le)))
+                  (let* ((vs (if (and (fx< v0 le) (fx= (byte raw v0) 32)) (skip-ows raw (fx+ v0 1) le) v0))
+                         (ve (if (and (fx> le vs) (fx= (byte raw (fx- le 1)) 32)) (rskip-ows raw vs (fx- le 1)) le)))
                     (parse-hdrs-bounded raw (fx+ le 2) n lim1 (fx- st 4096) (cons (cons "User-Agent" (sub raw vs ve)) acc)))
                   (values 4 nil i st 0 nil)))
               (values 4 nil i st 0 nil)))
@@ -1281,8 +1288,8 @@
                     (let* ((v0 (if (and (fx< (fx+ c 1) n) (fx= (byte raw (fx+ c 1)) 32)) (fx+ c 2) (fx+ c 1)))
                            (le (scan-ascii-field raw v0 n)))
                       (if (and (fx< (fx+ le 1) n) (fx= (bytes-u16-at raw le) 2573))
-                        (let* ((vs (if (and (fx< v0 le) (ows? (byte raw v0))) (skip-ows raw (fx+ v0 1) le) v0))
-                               (ve (if (and (fx> le vs) (ows? (byte raw (fx- le 1)))) (rskip-ows raw vs (fx- le 1)) le)))
+                        (let* ((vs (if (and (fx< v0 le) (fx= (byte raw v0) 32)) (skip-ows raw (fx+ v0 1) le) v0))
+                               (ve (if (and (fx> le vs) (fx= (byte raw (fx- le 1)) 32)) (rskip-ows raw vs (fx- le 1)) le)))
                           (parse-hdrs-bounded raw (fx+ le 2) n lim1 (fx- st 4096) (cons (cons (sub raw i c) (sub raw vs ve)) acc)))
                         (values 4 nil i st 0 nil)))))
                 (values 4 nil i st 0 nil)))))))))
@@ -1480,18 +1487,18 @@
         (cond
           ((and (fx<= cur 1048540) (eq name "Connection") (eq val "keep-alive"))
            (fmt-emit-hdrs-lex (cdr hdrs) (fx+ st 98304) cl-val body trailers
-                              (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (u64 7598807758576447299)) (u64 8098991015672311407)) (u64 724346674325774637))))
+                              (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (u64-or 7598807758576447299 0)) (u64-or 8098991015672311407 0)) (u64-or 724346674325774637 0))))
           ((and (fx<= cur 1048540) (eq name "Transfer-Encoding") (eq val "chunked"))
            (cond ((not (fx= (fxand st 512) 0)) (fmt-sb-err sb "http1: conflicting Transfer-Encoding and Content-Length headers"))
                  ((not (fx= (fxand st 128) 0)) (fmt-sb-err sb "http1: duplicate chunked in Transfer-Encoding"))
                  (t (fmt-emit-hdrs-lex (cdr hdrs) (fxor (fx+ st 114688) 448) cl-val body trailers
-                                       (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (u64 8243107338930713172)) (u64 7956000646299010349)) (u64 7741253900696566375)) 168649829)))))
+                                       (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (u64-or 8243107338930713172 0)) (u64-or 7956000646299010349 0)) (u64-or 7741253900696566375 0)) 168649829)))))
           ((and (fx<= cur 1048540) (eq name "Content-Type") (eq val "text/plain"))
            (fmt-emit-hdrs-lex (cdr hdrs) (fx+ st 106496) cl-val body trailers
-                              (strbuf-push-u16! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (u64 3275364211029339971)) (u64 7310503530311219540)) (u64 7955997335093212280)) 2573)))
+                              (strbuf-push-u16! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (u64-or 3275364211029339971 0)) (u64-or 7310503530311219540 0)) (u64-or 7955997335093212280 0)) 2573)))
           ((and (fx<= cur 1048540) (eq name "Accept") (eq val "application/json"))
            (fmt-emit-hdrs-lex (cdr hdrs) (fx+ st 106496) cl-val body trailers
-                              (strbuf-push-u16! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (u64 2322296583949083457)) (u64 8386093285582598241)) (u64 7957705966486450025)) 2573)))
+                              (strbuf-push-u16! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (u64-or 2322296583949083457 0)) (u64-or 8386093285582598241 0)) (u64-or 7957705966486450025 0)) 2573)))
           (t
            (let* ((nlen (string-length name)) (vlen (string-length val))
                   (nb (fx+ cur (fx+ (fx+ nlen vlen) 4))))
@@ -1510,12 +1517,12 @@
                    ((eq name "Cookie")
                     (if (all-field-bytes-loop val 0 vlen)
                       (fmt-emit-hdrs-lex (cdr hdrs) st-nb cl-val body trailers
-                                         (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u64! sb (u64 2322280061311348547)) val) 2573))
+                                         (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u64! sb (u64-or 2322280061311348547 0)) val) 2573))
                       (fmt-sb-err sb "http1: invalid control character in header value")))
                    ((eq name "User-Agent")
                     (if (all-field-bytes-loop val 0 vlen)
                       (fmt-emit-hdrs-lex (cdr hdrs) st-nb cl-val body trailers
-                                         (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u32! (strbuf-push-u64! sb (u64 7306880583880504149)) 540701806) val) 2573))
+                                         (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u32! (strbuf-push-u64! sb (u64-or 7306880583880504149 0)) 540701806) val) 2573))
                       (fmt-sb-err sb "http1: invalid control character in header value")))
                    ((and (not (fx= nlen 4)) (not (fx= nlen 10)) (not (fx= nlen 14)) (not (fx= nlen 17))
                          (fx> nlen 0) (all-tchar-loop name 0 nlen))
@@ -1622,7 +1629,7 @@
     (let ((blen (string-length body)))
       (cond
         ((and (eq version "HTTP/1.1") (fx= status 200) (eq reason "OK") (fx<= blen 16384) (null trailers))
-         (let (((s1 !strbuf) (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new (fx+ blen 196)) (u64 3543824036068086856)) (u64 957946345412375072)) 10)))
+         (let (((s1 !strbuf) (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new (fx+ blen 196)) (u64-or 3543824036068086856 0)) (u64-or 957946345412375072 0)) 10)))
            (strbuf-to-str (fmt-emit-hdrs-lex headers (fxor 24 (fxshl 17 12)) 0 body trailers s1))))
         ((and (not (eq version "HTTP/1.1")) (not (valid-http-version? version))) (fmt-err "http1: unsupported or malformed HTTP version"))
         ((or (< status 100) (> status 599)) (fmt-err "http1: HTTP status code out of 100..599 range"))
@@ -1641,7 +1648,7 @@
                                                              (fxor (if allow-body 8 0) (fxshl start-len 12))))))
                     ((s0 !strbuf) (strbuf-new cap))
                     ((s1 !strbuf) (if (and (not is-10) (fx= status 200) (eq reason "OK"))
-                                    (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64! s0 (u64 3543824036068086856)) (u64 957946345412375072)) 10)
+                                    (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64! s0 (u64-or 3543824036068086856 0)) (u64-or 957946345412375072 0)) 10)
                                     (strbuf-push-u16! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-str! s0 version) 32) status) 32) reason) 2573)))
                     ((s2 !strbuf) (fmt-emit-hdrs-lex headers st0 0 body trailers s1)))
                (strbuf-to-str s2))))))))

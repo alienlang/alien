@@ -394,13 +394,80 @@
                 (and (fx> (len s) 1) (fx= (byte s 0) 33)))))
         (t nil))))
 
+  ;; True iff hd may break multi-line inside a flat list of max width kmax; keep in sync with emit-list-contents below.
+  (def- block-head-for-kmax-p ((hd str) (kmax i64)) -> bool
+    (let ((n (len hd)))
+      (if (fx= n 0) nil
+        (case (byte hd 0)
+          (98 (equal hd "bind"))
+          (99 (or (equal hd "cond") (equal hd "case") (and (fx> kmax 72) (equal hd "catch-return"))))
+          (100 (or (equal hd "def") (equal hd "def-") (equal hd "defun") (equal hd "defun-local")))
+          (105 (or (equal hd "impl")
+                   (and (fx> kmax 72) (or (equal hd "if") (equal hd "if-some") (equal hd "if-match")))))
+          (108 (or (and (fx> kmax 64) (or (equal hd "let*") (equal hd "let")))
+                   (and (fx> kmax 72) (equal hd "lambda"))))
+          (109 (or (equal hd "module") (equal hd "match")))
+          (112 (or (and (fx> kmax 64) (equal hd "par-let"))
+                   (and (fx> kmax 72) (equal hd "progn"))))
+          (116 (equal hd "trait"))
+          (119 (and (fx> kmax 72) (or (equal hd "when-some") (equal hd "when-match") (equal hd "with-arena"))))
+          (else nil)))))
+
+  ;; True iff node (already proven comment-free and <= kmax cols) contains no breaking list head or non-flat atom.
+  (def- flat-safe-node-p ((node any) (kmax i64)) -> bool
+    (let ((k (vec-ref node 0)) (p (vec-ref node 1)))
+      (cond
+        ((eq k 'atom) (atom-flat-p p))
+        ((eq k 'quote) (flat-safe-node-p p kmax))
+        ((eq k 'list) (and (not (block-head-for-kmax-p (head-atom p) kmax)) (flat-safe-list-p p kmax)))
+        ((eq k 'vec) (flat-safe-list-p p kmax))
+        ((eq k 'dotted) (and (flat-safe-list-p (car p) kmax) (flat-safe-node-p (cdr p) kmax)))
+        ((eq k 'raw) t)
+        (t nil))))
+
+  ;; True iff every EmitNode in items satisfies flat-safe-node-p for width bound kmax.
+  (def- flat-safe-list-p ((items (list any)) (kmax i64)) -> bool
+    (if (null items) t (and (flat-safe-node-p (car items) kmax) (flat-safe-list-p (cdr items) kmax))))
+
+  ;; Emits a proven flat comment-free EmitNode directly into affine !strbuf (zero EmitState/chunk allocations).
+  (def- emit-flat-node-sb ((node any) (sb !strbuf)) -> !strbuf
+    (let ((k (vec-ref node 0)) (p (vec-ref node 1)))
+      (cond
+        ((eq k 'atom)
+         (if (fx= (len p) 1) (strbuf-push-byte! sb (byte p 0)) (strbuf-push-str! sb p)))
+        ((eq k 'list)
+         (strbuf-push-byte! (emit-flat-list-sb p t (strbuf-push-byte! sb 40)) 41))
+        ((eq k 'quote)
+         (emit-flat-node-sb p (strbuf-push-byte! sb 39)))
+        ((eq k 'vec)
+         (strbuf-push-byte! (emit-flat-list-sb p t (strbuf-push-u16! sb 10275)) 41))
+        ((eq k 'dotted)
+         (let* (((s1 !strbuf) (emit-flat-list-sb (car p) t (strbuf-push-byte! sb 40)))
+                ((s2 !strbuf) (strbuf-push-str! s1 " . ")))
+           (strbuf-push-byte! (emit-flat-node-sb (cdr p) s2) 41)))
+        ((eq k 'raw)
+         (let* ((raw-str (strip-trailing-cr (at p 0)))
+                (safe-str (if (equal raw-str ".") "|.|" raw-str)))
+           (strbuf-push-str! sb safe-str)))
+        (t sb))))
+
+  ;; Emits a proven flat comment-free list of EmitNodes separated by single spaces directly into !strbuf.
+  (def- emit-flat-list-sb ((items (list any)) (first bool) (sb !strbuf)) -> !strbuf
+    (if (null items)
+      sb
+      (let (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 32))))
+        (emit-flat-list-sb (cdr items) nil (emit-flat-node-sb (car items) s1)))))
+
   ;; Emits elements of items separated by single spaces on the current line (threading proven flat width bound kmax).
   (def- emit-inline-items ((items (list any)) (first bool) (indent i64) (kmax i64) (st EmitState)) -> EmitState
-    (if (null items)
-      st
-      (let* ((st1 (if first st (push-flat " " st)))
-             (st2 (emit-node (car items) indent kmax st1)))
-        (emit-inline-items (cdr items) nil indent kmax st2))))
+    (cond
+      ((null items) st)
+      ((and first (null (emitstate-src-idx st)) (fx> kmax 0) (fx<= kmax 80) (flat-safe-list-p items kmax))
+       (push-flat (strbuf-to-str (emit-flat-list-sb items t (strbuf-new kmax))) st))
+      (t
+       (let* ((st1 (if first st (push-flat " " st)))
+              (st2 (emit-node (car items) indent kmax st1)))
+         (emit-inline-items (cdr items) nil indent kmax st2)))))
 
   ;; Emits each element of items on its own line indented by child-indent.
   (def- emit-block-items ((items (list any)) (child-indent i64) (st EmitState)) -> EmitState
