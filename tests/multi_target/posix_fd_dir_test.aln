@@ -1369,13 +1369,17 @@
   (or (equal sym "___error") (equal sym "_fdopendir") (equal sym "_readdir")
       (equal sym "_closedir") (equal sym "_close") (equal sym "_mmap") (equal sym "_munmap")))
 
-;; Return true iff `cur` (`bl _closedir`) is immediately preceded by loading `dirp-slot` (or `dirp-sp`) into `x0`.
-(def- a64-closedir-arg-ok-p ((insns (vec any)) (cur i64) (dirp-slot str) (dirp-sp str)) -> bool
+;; Return true iff `cur` (`bl _closedir`) is immediately preceded by loading `dirp-slot`/`dirp-sp` or moving live `dirp-reg` into `x0`.
+(def- a64-closedir-arg-ok-p ((insns (vec any)) (cur i64) (dirp-slot str) (dirp-sp str) (dirp-reg str)) -> bool
   (and (fx> cur 0)
        (let ((pr (at insns (fx- cur 1))))
-         (and (or (equal (at pr 1) "ldur") (equal (at pr 1) "ldr"))
-              (equal (insn-op pr 0) "x0")
-              (a64-slot-match-p (insn-op pr 1) dirp-slot dirp-sp)))))
+         (or (and (or (equal (at pr 1) "ldur") (equal (at pr 1) "ldr"))
+                  (equal (insn-op pr 0) "x0")
+                  (a64-slot-match-p (insn-op pr 1) dirp-slot dirp-sp))
+             (and (fx> (len dirp-reg) 0)
+                  (equal (at pr 1) "mov")
+                  (equal (insn-op pr 0) "x0")
+                  (equal (insn-op pr 1) dirp-reg))))))
 
 ;; Return true iff straight-line entry starting at `i` calls `bl` with exact relocation `sym` (preserving `x0`/`x1`).
 (def- a64-entry-calls-reloc-p ((insns (vec any)) (relocs (map str str)) (i i64) (steps i64)
@@ -1520,12 +1524,13 @@
          (i-clw (at ctx 8))
          (dirp-slot (at ctx 11))
          (dirp-sp (at ctx 12))
-         (mode (at ctx 14)))
+         (mode (at ctx 14))
+         (dirp-fwd (if (and (fx> (vec-len ctx) 16) (not (fx= cur (at ctx 16)))) (at ctx 15) "")))
     (if (fx> (len rel) 0)
       (let* ((f0 (if (a64-allowed-ext-reloc-p rel) 0 64))
              (f1 (if (equal rel "_readdir") (fxor f0 4) f0))
              (f2 (if (equal rel "_closedir")
-                   (fxor (fxor f1 8) (if (a64-closedir-arg-ok-p insns cur dirp-slot dirp-sp) 0 16))
+                   (fxor (fxor f1 8) (if (a64-closedir-arg-ok-p insns cur dirp-slot dirp-sp dirp-fwd) 0 16))
                    f1)))
         (if (equal rel "_close") (fxor f2 32) f2))
       (let* ((t0 (pc-idx pc-map (op-branch-pc (insn-op ins 0))))
@@ -2021,14 +2026,23 @@
                               (equal (insn-op (at insns (fx+ i-ffail 3)) 1) fd-reg)
                               (a64-bl-wraps-reloc-p insns pc-map relocs (fx+ i-ffail 4) "_close" t nil)
                               (a64-block-tagged-err-ret-p insns pc-map relocs (fx+ i-ffail 5) fdop-err-reg "" "" "" nil)))
+         (i-mm0 (if (and (fx>= i-succ 0) (fx> i-rd i-succ))
+                  (find-a64-mmap-wrap insns pc-map relocs (fx+ i-succ 3) i-rd)
+                  -1))
+         (i-ble0 (if (fx>= i-mm0 0) (find-insn-range insns (fx+ i-mm0 1) i-rd "b.le" "" "") -1))
+         (i-bhi0 (if (fx>= i-ble0 0) (find-insn-range insns (fx+ i-ble0 1) i-rd "b.hi" "" "") -1))
+         (dirp-fwd (if (and (fx>= i-bhi0 0) (a64-callee-saved-x-p dirp-reg)
+                            (a64-w2-reg-unwritten-p insns (fx+ i-fdop 2) i-bhi0 dirp-reg))
+                     dirp-reg
+                     ""))
          (ctx0 (vec i-entry i-trap i-entry -1 i-tc i-cbz i-pre-err i-emap i-clw
-                 tc-slot tc-sp dirp-slot dirp-sp fd-reg 0))
+                 tc-slot tc-sp dirp-slot dirp-sp fd-reg 0 dirp-fwd i-cl))
          (ctx (if (and ok-fdop-eintr ok-disjoint ok-ffail-close
                        (a64-tc65520-clear-at-p insns i-succ tc-slot)
                        (a64-tc65520-clear-at-p insns i-ffail tc-slot))
                 (check-darwin-clear-dominance insns pc-map relocs sym-map ctx0 i-fdop i-succ i-ffail i-rd i-cl)
                 nil)))
-    (if (null ctx) nil (vec dirp-slot dirp-sp tc-slot frame-sz ctx i-succ))))
+    (if (null ctx) nil (vec dirp-slot dirp-sp tc-slot frame-sz ctx i-succ dirp-fwd))))
 
 ;; Find first `bl` in `insns[lo..hi)` wrapping `_mmap`, or -1.
 (def- find-a64-mmap-wrap ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
@@ -2057,7 +2071,7 @@
 ;; `#(loop-cap-slot loop-cap-sp loop-buf-slot loop-buf-sp i-oom loop-cap-reg)` or nil.
 (def- check-darwin-init-mmap-oom ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
                                   (i-succ i64) (i-rd-err i64) (dirp-slot str) (dirp-sp str)
-                                  (frame-sz i64)) -> any
+                                  (dirp-fwd str) (frame-sz i64)) -> any
   (let* ((n (vec-len insns))
          (i-mm (find-a64-mmap-wrap insns pc-map relocs (fx+ i-succ 3) i-rd-err))
          (i-ble (if (fx>= i-mm 0) (find-insn-range insns (fx+ i-mm 1) i-rd-err "b.le" "" "") -1))
@@ -2076,9 +2090,7 @@
                             (o2 (at insns (fx+ i-oom1 2)))
                             (o3 (at insns (fx+ i-oom1 3)))
                             (o4 (at insns (fx+ i-oom1 4))))
-                        (and (or (equal (at o0 1) "ldur") (equal (at o0 1) "ldr"))
-                             (equal (insn-op o0 0) "x0")
-                             (a64-slot-match-p (insn-op o0 1) dirp-slot dirp-sp)
+                        (and (a64-closedir-arg-ok-p insns (fx+ i-oom1 1) dirp-slot dirp-sp dirp-fwd)
                              (equal (at o1 1) "bl") (equal (insn-reloc relocs o1) "_closedir")
                              (equal (at o2 1) "mov") (equal (insn-op o2 0) "x0") (equal (insn-op o2 1) "#-12")
                              (equal (at o3 1) "lsl") (equal (insn-op o3 0) "x0")
@@ -2200,6 +2212,7 @@
          (frame-sz (at finfo 3))
          (ctx (at finfo 4))
          (i-succ (at finfo 5))
+         (dirp-fwd (at finfo 6))
          (i-entry (at ctx 0))
          (fn-hi (at ctx 3))
          (i-rd-err (find-a64-bl-reloc insns relocs (fx- i-rd 8) i-rd "___error"))
@@ -2207,7 +2220,7 @@
          (ok-rd-dirp (and (fx> i-rd 0) (equal (at (at insns (fx- i-rd 1)) 1) "ldur")
                           (equal (insn-op (at insns (fx- i-rd 1)) 0) "x0")
                           (a64-slot-match-p (insn-op (at insns (fx- i-rd 1)) 1) dirp-slot dirp-sp)))
-         (ok-cl-dirp (a64-closedir-arg-ok-p insns i-cl dirp-slot dirp-sp))
+         (ok-cl-dirp (a64-closedir-arg-ok-p insns i-cl dirp-slot dirp-sp ""))
          (i-eof (if (and (fx< (fx+ i-rd 1) n) (equal (at (at insns (fx+ i-rd 1)) 1) "cbz")
                          (equal (insn-op (at insns (fx+ i-rd 1)) 0) "x0"))
                   (pc-idx pc-map (op-branch-pc (insn-op (at insns (fx+ i-rd 1)) 1)))
@@ -2235,7 +2248,7 @@
                          (not (vis-has-p (cdr r-n-no-rde) i-rd))))
          (ok-rd-eintr (and (fx>= i-rd-err 0) ok-rd-z ok-rd-dirp ok-cl-dirp (fx= i-rt i-rd-err) ok-rd-dom))
          (mminfo (if ok-rd-eintr
-                   (check-darwin-init-mmap-oom insns pc-map relocs i-succ i-rd-err dirp-slot dirp-sp frame-sz)
+                   (check-darwin-init-mmap-oom insns pc-map relocs i-succ i-rd-err dirp-slot dirp-sp dirp-fwd frame-sz)
                    nil))
          (i-cbz-eof (fx+ i-rb 1))
          (i-eof-skip (if (and (fx>= i-rb 0) (fx< i-cbz-eof n)

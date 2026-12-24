@@ -463,15 +463,16 @@
             (t (xa-be-a64-peep-build-cmpbr r1 back-m m))))
         (xa-be-a64-peep-build-cmpbr r1 back-m m)))))
 
-;; Upgrade a 6- or 7-element `cfg` vector to a 9-element vector carrying `cmpbr-m`, `user-fn-p` (`xfn_*` entry),
-;; and `stk16-allow` (`0` when absent or blocked) once at `peep-run-r6` entry.
+;; Upgrade a 6-, 7-, or 8-element `cfg` vector to a 10-element vector carrying `cmpbr-m`, `user-fn-p` (`xfn_*` entry),
+;; `stk16-allow` (`0` when absent or blocked), and `gc-floor` (`-1000000000` fail-closed when absent) once at `peep-run-r6` entry.
 ;; Only `xfn_*` functions run strictly after `_start` and `xa_init_program` finish initializing `rt_val_t`/`rt_val_empty_str`/`xsym_*`/`xbig_*`.
 (def- xa-be-a64-peep-cfg-upgrade (xs (cfg vec))
   (let ((user-fn-p (and (pairp xs) (eq (car (car xs)) 'lbl) (stringp (cadr (car xs)))
                         (xa-be-a64-str-pfx-p (cadr (car xs)) "xfn_")))
-        (stk16-allow (if (fx> (vec-len cfg) 6) (vec-ref cfg 6) 0)))
+        (stk16-allow (if (fx> (vec-len cfg) 6) (vec-ref cfg 6) 0))
+        (gc-floor (if (fx> (vec-len cfg) 7) (vec-ref cfg 7) -1000000000)))
     (vec (vec-ref cfg 0) (vec-ref cfg 1) (vec-ref cfg 2) (vec-ref cfg 3) (vec-ref cfg 4) (vec-ref cfg 5)
-      (xa-be-a64-peep-build-cmpbr xs (vec-ref cfg 3) (map)) user-fn-p stk16-allow)))
+      (xa-be-a64-peep-build-cmpbr xs (vec-ref cfg 3) (map)) user-fn-p stk16-allow gc-floor)))
 
 ;; Try statically threading an unconditional `(b tgt)` through a forward `cmp-i; bcond` or `cbz`/`cbnz` label using `kt`.
 (def- xa-be-a64-peep-thread-cmpbr (tgt kt cmpbr-m flag-m)
@@ -519,7 +520,7 @@
       (let* ((rc (get rm0 old-tgt))
              (rm1 (if (equal rc 1) (del rm0 old-tgt) rm0))
              (rm2 (if (xa-be-x64-peep-local-lbl-p new-tgt) (put rm1 new-tgt (if (has rm1 new-tgt) 2 1)) rm1)))
-        (vec rm2 (vec-ref cfg 1) (vec-ref cfg 2) (vec-ref cfg 3) (vec-ref cfg 4) (vec-ref cfg 5) (vec-ref cfg 6) (vec-ref cfg 7) (vec-ref cfg 8))))))
+        (vec rm2 (vec-ref cfg 1) (vec-ref cfg 2) (vec-ref cfg 3) (vec-ref cfg 4) (vec-ref cfg 5) (vec-ref cfg 6) (vec-ref cfg 7) (vec-ref cfg 8) (vec-ref cfg 9))))))
 
 ;; Look up known low-3-bit tag `0..7` for GPR `r` (treating `xzr=31` as 0), or nil if unknown.
 (def- xa-be-a64-peep-reg-tag (r kt)
@@ -920,7 +921,7 @@
 (def xa-be-a64-peep-run-r6-u (xs cfg safe-slot-min fpd-env fpd copy-m and-m slot-m0 qslot-m0 ext-m kt cmp-sig mvclr-p (edge-m !map) acc)
   (cond
     ((null xs) (reverse acc))
-    ((and (null acc) (fx<= (vec-len cfg) 7))
+    ((and (null acc) (fx<= (vec-len cfg) 8))
      (xa-be-a64-peep-run-r6-u xs (xa-be-a64-peep-cfg-upgrade xs cfg) safe-slot-min fpd-env fpd
        copy-m and-m slot-m0 qslot-m0 ext-m kt cmp-sig mvclr-p edge-m acc))
     (t
@@ -985,7 +986,7 @@
                (let* ((cm1 (cons (cons d s) (if (null copy-m) nil (xa-be-a64-peep-al-del-copy d copy-m nil))))
                       (am1 (if (null and-m) nil (xa-be-a64-peep-al-del-and d and-m nil)))
                       (fp-ref (fx= s 29))
-                      (sm1 (cond (fp-ref nil) ((null slot-m) nil) (t (xa-be-a64-peep-al-del-slot-reg d slot-m nil))))
+                      (sm1 (cond (fp-ref nil) ((null slot-m) nil) (t (xa-be-a64-peep-al-mov-slot d s slot-m))))
                       (qsm1 (if fp-ref nil qslot-m))
                       (sext (if (null ext-m) nil (xa-air-ra-alist-get-int s ext-m)))
                       (em0 (if (null ext-m) nil (xa-be-a64-peep-al-del-ext d ext-m nil)))
@@ -1510,7 +1511,7 @@
            (if (and (equal rn 29) (fx< rt 31) (fx< off 0) (fx>= off safe-slot-min))
              (let ((cached (if (null slot-m) nil (xa-air-ra-alist-get-int off slot-m))))
                (cond
-                 ((and (not (null cached)) (fx= cached rt))
+                 ((and (not (null cached)) (or (fx= cached rt) (xa-be-a64-peep-slot-has-pair-p off rt slot-m)))
                   (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig mvclr-p edge-m acc))
                  ((not (null cached))
                   (xa-be-a64-peep-run-r6-u (xa-cl3 'mov-rr rt cached r1) cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig mvclr-p edge-m acc))
@@ -1533,6 +1534,8 @@
     (stur-x
      (let ((rt (nth 1 ins)) (rn (nth 2 ins)) (off (nth 3 ins)))
        (cond
+         ((equal rn 31)
+          (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m nil nil ext-m kt cmp-sig nil edge-m (cons ins acc)))
          ((not (equal rn 29))
           (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig nil edge-m (cons ins acc)))
          ((and (fx< off 0) (fx>= off safe-slot-min))
@@ -1565,6 +1568,8 @@
     (stur-q
      (let ((rt (nth 1 ins)) (rn (nth 2 ins)) (off (nth 3 ins)))
        (cond
+         ((equal rn 31)
+          (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m nil nil ext-m kt cmp-sig nil edge-m (cons ins acc)))
          ((not (equal rn 29))
           (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig nil edge-m (cons ins acc)))
          ((and (fx< off 0) (fx>= off safe-slot-min))
@@ -1659,21 +1664,21 @@
           (if mvclr-p
             (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig t edge-m acc)
             (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig t edge-m (cons ins acc))))
-         ((equal rn 29)
+         ((or (equal rn 29) (equal rn 31))
           (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m nil nil ext-m kt cmp-sig mvclr-p edge-m (cons ins acc)))
          (t
           (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig nil edge-m (cons ins acc))))))
     ((str-w stur-w str-h stur-h str-b stur-b str-d stur-d str-s stur-s str-q)
-     (if (not (equal (nth 2 ins) 29))
+     (if (not (or (equal (nth 2 ins) 29) (equal (nth 2 ins) 31)))
        (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig nil edge-m (cons ins acc))
        (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m nil nil ext-m kt cmp-sig mvclr-p edge-m (cons ins acc))))
-    ;; [Xn, Xm] stores address the frame whenever either register is x29, so they drop the slot caches then.
+    ;; [Xn, Xm] stores address the frame whenever base is x29/sp or index is x29, so they drop the slot caches then.
     ((str-rx str-rw str-rh str-rb str-rd str-rs str-rq)
-     (if (or (equal (nth 2 ins) 29) (equal (nth 3 ins) 29))
+     (if (or (equal (nth 2 ins) 29) (equal (nth 2 ins) 31) (equal (nth 3 ins) 29))
        (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m nil nil ext-m kt cmp-sig nil edge-m (cons ins acc))
        (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig nil edge-m (cons ins acc))))
     ((stp-off stp-d-off stp-q-off)
-     (if (not (equal (nth 3 ins) 29))
+     (if (not (or (equal (nth 3 ins) 29) (equal (nth 3 ins) 31)))
        (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig nil edge-m (cons ins acc))
        (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m nil nil ext-m kt cmp-sig mvclr-p edge-m (cons ins acc))))
     ((movz movn)
@@ -1916,8 +1921,11 @@
     (bl
      (let* ((tgt (cadr ins))
             (sv-m (vec-ref cfg 4))
+            (gc-fl (if (fx> (vec-len cfg) 9) (vec-ref cfg 9) -1000000000))
+            (sm1 (if (or (null slot-m) (xa-be-a64-peep-fpd-call-esc-p fpd-env)) nil
+                   (xa-be-a64-peep-al-keep-cs-slot slot-m 23 gc-fl nil)))
             (mv1 (or (xa-be-a64-peep-rt-sv-p tgt) (and (not (null sv-m)) (not (eq sv-m t)) (has sv-m tgt)))))
-       (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 nil nil nil nil nil (xa-be-a64-peep-kt-bl kt) nil mv1 edge-m (cons ins acc))))
+       (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 nil nil sm1 nil nil (xa-be-a64-peep-kt-bl kt) nil mv1 edge-m (cons ins acc))))
     ((fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fmov-dd
       fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fmov-ss fcvt-ds fcvt-sd)
      (let ((qsm1 (if (null qslot-m) nil (xa-be-a64-peep-al-del-slot-reg (nth 1 ins) qslot-m nil))))
@@ -2014,7 +2022,7 @@
       cbz-far cbnz-far tbz-far tbnz-far br
       dc-cvau dc-cvac dc-civac dc-ivac ic-ivau msr-tpidr msr-sysreg)
      (xa-be-a64-peep-gbit (cadr ins)))
-    ((lslv lsrv asrv adds-r subs-r add-ext sub-ext
+    ((lslv lsrv asrv adds-r subs-r add-ext sub-ext adc adcs crc32cb crc32ch crc32cw crc32cx
       add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
       bic-r orn-r and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
       smulh umulh sdiv udiv udiv32 rorv rorv32 csinc csinv csneg

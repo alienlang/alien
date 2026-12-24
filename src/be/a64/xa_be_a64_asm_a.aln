@@ -72,6 +72,36 @@
     al
     (xa-be-a64-peep-al-del-slot-reg-loop r al acc)))
 
+;; True when `al` contains the exact `(off . reg)` pair.
+(def xa-be-a64-peep-slot-has-pair-p ((off i64) (reg i64) (al xa-be-a64-reg-pair-list)) -> bool
+  (cond
+    ((null al) nil)
+    ((and (fx= (car (car al)) off) (fx= (cdr (car al)) reg)) t)
+    (t (xa-be-a64-peep-slot-has-pair-p off reg (cdr al)))))
+
+;; Copy any `(off . s)` stack-slot entries to `(off . d)` on `(mov-rr d s)` so overwriting `s` keeps `d` cached.
+(def- xa-be-a64-peep-al-copy-slot-reg ((d i64) (s i64) (al xa-be-a64-reg-pair-list) (acc xa-be-a64-reg-pair-list)) -> xa-be-a64-reg-pair-list
+  (if (null al)
+    acc
+    (let ((p (car al)))
+      (xa-be-a64-peep-al-copy-slot-reg d s (cdr al)
+        (if (fx= (cdr p) s) (cons (cons (car p) d) acc) acc)))))
+
+;; Keep only callee-saved raw GPR (`lo..25`) entries for non-GC stack slots (`off < gc-floor`) across a `bl` call.
+(def xa-be-a64-peep-al-keep-cs-slot ((al xa-be-a64-reg-pair-list) (lo i64) (gc-floor i64) (acc xa-be-a64-reg-pair-list)) -> xa-be-a64-reg-pair-list
+  (if (null al)
+    acc
+    (let* ((p (car al)) (r (cdr p)))
+      (xa-be-a64-peep-al-keep-cs-slot (cdr al) lo gc-floor
+        (if (and (fx>= r lo) (fx<= r 25) (fx< (car p) gc-floor)) (cons p acc) acc)))))
+
+;; Update `slot-m` across `(mov-rr d s)`: drop stale `d` entries, then mirror every `(off . s)` onto `d` (`d < 29`).
+(def xa-be-a64-peep-al-mov-slot ((d i64) (s i64) (al xa-be-a64-reg-pair-list)) -> xa-be-a64-reg-pair-list
+  (let ((sm0 (xa-be-a64-peep-al-del-slot-reg d al nil)))
+    (if (and (fx< d 29) (not (fx= d s)) (xa-be-a64-peep-al-has-slot-reg-p s sm0))
+      (xa-be-a64-peep-al-copy-slot-reg d s sm0 sm0)
+      sm0)))
+
 ;; Read-only presence check for offset `off` in slot cache alist.
 (def (xa-be-a64-peep-al-has-slot-off-p v) ((off i64) (al (xa-be-a64-alist i64 v))) -> bool
   (cond ((null al) nil) ((fx= (car (car al)) off) t) (t (xa-be-a64-peep-al-has-slot-off-p off (cdr al)))))
@@ -1871,7 +1901,10 @@
          (xs2 (if (null r1)
                 xs1
                 (let ((r2 (xa-be-a64-peep-pair-ldst-loop-chg xs1 xs1 fp-only x16-ok x17-ok)))
-                  (if (null r2) xs1 r2))))
+                  (if (null r2)
+                    xs1
+                    (let ((r3 (xa-be-a64-peep-pair-ldst-loop-chg r2 r2 fp-only x16-ok x17-ok)))
+                      (if (null r3) r2 r3))))))
          (xs3 (if (and (not fp-only) (xa-be-a64-peep-has-rq-p xs2))
                 (xa-be-a64-peep-pair-rq-loop xs2 (map) (not (xa-be-a64-peep-x16-ue-p xs2 nil)) nil)
                 xs2))
@@ -1990,8 +2023,8 @@
   (if (or (null cmp-sig) (and (not (fx= d (nth 1 cmp-sig))) (not (fx= d (nth 2 cmp-sig))))) cmp-sig nil))
 
 ;; Frame-address tracking for `[x29+off]` slot forwarding: `fpd` masks the GPRs `x0..x28` that may hold an address
-;; computed from x29. A store through such a register can overwrite any frame slot, so it must drop the slot caches.
-;; Pointers at a constant offset below `safe-slot-min` (the `l.alloca` area) are excluded exactly like those slots.
+;; computed from x29 or SP, including `l.alloca` pointers below `safe-slot-min` (never dropping provenance on
+;; out-of-range offsets). A store through such a register can overwrite any frame slot, so it drops the slot caches.
 
 ;; Sets (when `derived-p`) or clears GPR `d` in the mask `fpd` (x29, x30, SP and XZR are never tracked).
 (def- xa-be-a64-peep-fpd-set (d derived-p fpd)
@@ -2000,18 +2033,17 @@
 ;; True when GPR operand `r` is x29 itself or may hold an x29-derived frame address per `fpd`.
 (def- xa-be-a64-peep-fpd-src-p (r fpd) (or (fx= r 29) (not (fx= (fxand fpd (xa-be-a64-peep-gbit r)) 0))))
 
-;; True when the single-source ALU result of `ins` may be a frame address: its source is derived, or it is x29 and
-;; the result is not provably `x29 + k` with `k < ssm` (an `l.alloca` buffer, outside the forwarded slot range).
-(def- xa-be-a64-peep-fpd-alu1-p (ins op fpd ssm)
+;; True when the single-source ALU result of `ins` may be a frame address: its source is x29, SP (for SP-reading
+;; add/sub/mov ops), or already marked frame-derived in `fpd`. Never drops provenance on out-of-range offsets because
+;; subsequent `add`/`sub` or indexed stores can re-enter the forwarded spill range.
+(def- xa-be-a64-peep-fpd-alu1-p (ins op fpd)
   (let ((s (nth 2 ins)))
     (cond
-      ((not (fx= s 29)) (not (fx= (fxand fpd (xa-be-a64-peep-gbit s)) 0)))
-      ((eq op 'mov-rr) (fx>= 0 ssm))
-      ((or (eq op 'add-i) (eq op 'adds-i)) (fx>= (nth 3 ins) ssm))
-      ((or (eq op 'sub-i) (eq op 'subs-i)) (fx>= (fx- 0 (nth 3 ins)) ssm))
-      ((or (eq op 'add-i12) (eq op 'adds-i12)) (fx>= (fx* (nth 3 ins) 4096) ssm))
-      ((or (eq op 'sub-i12) (eq op 'subs-i12)) (fx>= (fx- 0 (fx* (nth 3 ins) 4096)) ssm))
-      (t t))))
+      ((fx= s 29) t)
+      ((and (fx= s 31)
+            (case op ((mov-rr add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12) t) (else nil)))
+       t)
+      (t (not (fx= (fxand fpd (xa-be-a64-peep-gbit s)) 0))))))
 
 ;; Mask entering label `l` per tracker env `(vec in-m gbr gcall addr-m entry esc)`: direct-branch sources, `br` sources
 ;; at non-entry non-local or address-taken labels, and call sources (catch-handler entries) at address-taken labels.
@@ -2034,15 +2066,17 @@
       ((mov-rr mvn-r mvn-w neg-r clz rbit rev rev32 ror-i32 ror-i64
         add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12
         and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm)
-       (xa-be-a64-peep-fpd-set (nth 1 ins) (xa-be-a64-peep-fpd-alu1-p ins op fpd ssm) fpd))
+       (xa-be-a64-peep-fpd-set (nth 1 ins) (xa-be-a64-peep-fpd-alu1-p ins op fpd) fpd))
       (movk (xa-be-a64-peep-fpd-set (nth 1 ins) (xa-be-a64-peep-fpd-src-p (nth 1 ins) fpd) fpd))
       ((add-r sub-r adds-r subs-r add-ext sub-ext
         add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
         and-r bic-r orr-r eor-r orn-r
         and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
-        mul smulh umulh sdiv udiv udiv32 lslv lsrv asrv rorv rorv32 csel csinc csinv csneg adc)
+        mul smulh umulh sdiv udiv udiv32 lslv lsrv asrv rorv rorv32 csel csinc csinv csneg adc adcs
+        crc32cb crc32ch crc32cw crc32cx)
        (xa-be-a64-peep-fpd-set (nth 1 ins)
-         (or (xa-be-a64-peep-fpd-src-p (nth 2 ins) fpd) (xa-be-a64-peep-fpd-src-p (nth 3 ins) fpd))
+         (or (xa-be-a64-peep-fpd-src-p (nth 2 ins) fpd) (xa-be-a64-peep-fpd-src-p (nth 3 ins) fpd)
+             (and (or (eq op 'add-ext) (eq op 'sub-ext)) (fx= (nth 2 ins) 31)))
          fpd))
       ((madd msub)
        (xa-be-a64-peep-fpd-set (nth 1 ins)
@@ -2084,19 +2118,26 @@
        fpd)
       (else 536870911))))
 
-;; True when store `ins` addresses memory through a base or index register that may hold an x29-derived address.
+;; True when store `ins` addresses memory through a frame-derived register (or direct `x29`/`sp` on indexed stores).
 (def xa-be-a64-peep-fpd-store-hit-p (ins fpd)
   (case (car ins)
     ((str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-d stur-d str-s stur-s str-q stur-q
       stlr-x stlr-w stlr-h stlr-b)
      (not (fx= (fxand fpd (xa-be-a64-peep-gbit (nth 2 ins))) 0)))
     ((str-rx str-rw str-rh str-rb str-rd str-rs str-rq)
-     (not (fx= (fxand fpd (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins)))) 0)))
+     (or (equal (nth 2 ins) 29) (equal (nth 2 ins) 31) (equal (nth 3 ins) 29)
+         (not (fx= (fxand fpd (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins)))) 0))))
     ((stp-off stp-pre stp-d-off stp-q-off stlxr-x stlxr-w stlxr-h stlxr-b
       casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
       swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
      (not (fx= (fxand fpd (xa-be-a64-peep-gbit (nth 3 ins))) 0)))
     (else nil)))
+
+;; True when any frame-derived pointer may have escaped to memory or a callee per `fpd-env`.
+(def xa-be-a64-peep-fpd-call-esc-p (fpd-env) -> bool
+  (and (not (null fpd-env))
+       (or (vec-ref fpd-env 5)
+           (not (fx= (vec-ref fpd-env 2) 0)))))
 
 ;; True when storing data register `r` through base `b` may let a frame address escape: a derived register anywhere, or
 ;; x29 itself into this frame (via x29, SP or a derived base). The runtime alone reloads x29 kept in TC/catch records.
@@ -2106,12 +2147,15 @@
     ((not (fx= r 29)) nil)
     (t (or (fx= b 29) (fx= b 31) (not (fx= (fxand fpd (xa-be-a64-peep-gbit b)) 0))))))
 
-;; True when `ins` lets a frame address escape to memory, FP/SIMD or TPIDR where a later load could return it; the
-;; `stp x29, x30, [sp]` frame-record save is exempt (it holds the caller's frame pointer).
+;; True when `ins` lets a frame address escape to memory, a callee (`bl`/`blr`), FP/SIMD, or TPIDR where a later
+;; load or callee could mutate the frame or return the address; `stp x29, x30, [sp]` is exempt.
 (def- xa-be-a64-peep-fpd-escape-p (ins fpd)
   (case (car ins)
-    ((str-x stur-x str-w stur-w str-h stur-h str-b stur-b stlr-x stlr-w stlr-h stlr-b str-rx str-rw str-rh str-rb)
+    ((str-x stur-x str-w stur-w str-h stur-h str-b stur-b stlr-x stlr-w stlr-h stlr-b)
      (xa-be-a64-peep-fpd-esc-data-p (nth 1 ins) (nth 2 ins) fpd))
+    ((str-rx str-rw str-rh str-rb)
+     (or (xa-be-a64-peep-fpd-esc-data-p (nth 1 ins) (nth 2 ins) fpd)
+         (xa-be-a64-peep-fpd-esc-data-p (nth 1 ins) (nth 3 ins) fpd)))
     ((stlxr-x stlxr-w stlxr-h stlxr-b casal-x casal-w casal-h casal-b)
      (xa-be-a64-peep-fpd-esc-data-p (nth 2 ins) (nth 3 ins) fpd))
     ((ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
@@ -2123,6 +2167,7 @@
     ((adr-str-x msr-tpidr msr-sysreg) (xa-be-a64-peep-fpd-src-p (nth 1 ins) fpd))
     ((fmov-dx fmov-sx scvtf-dx) (xa-be-a64-peep-fpd-src-p (nth 2 ins) fpd))
     (v-dup-gpr (xa-be-a64-peep-fpd-src-p (nth 3 ins) fpd))
+    ((bl blr) (not (fx= (fxand fpd 536674303) 0)))
     (svc (not (fx= (fxand fpd (if (and (pairp (cdr (cdr ins))) (eq (nth 2 ins) 'a64-svc0)) 271 319)) 0)))
     (else nil)))
 
@@ -2197,23 +2242,31 @@
         ((mov-rr mvn-r mvn-w neg-r clz rbit rev rev32 ror-i32 ror-i64
           add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12
           and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm)
-         (if (and (fx= (nth 2 ins) 29) (fx< (cadr ins) 29) (xa-be-a64-peep-fpd-alu1-p ins op 0 ssm))
+         (if (and (fx< (cadr ins) 29) (or (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 31))
+                  (xa-be-a64-peep-fpd-alu1-p ins op 0))
            t
            (xa-be-a64-peep-fpd-may-derive-p (cdr xs) ssm)))
         ((add-r sub-r adds-r subs-r add-ext sub-ext
           add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
           and-r bic-r orr-r eor-r orn-r
           and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
-          mul smulh umulh sdiv udiv udiv32 lslv lsrv asrv rorv rorv32 csel csinc csinv csneg adc)
-         (if (and (fx< (cadr ins) 29) (or (fx= (nth 2 ins) 29) (fx= (nth 3 ins) 29)))
+          mul smulh umulh sdiv udiv udiv32 lslv lsrv asrv rorv rorv32 csel csinc csinv csneg adc adcs
+          crc32cb crc32ch crc32cw crc32cx)
+         (if (and (fx< (cadr ins) 29)
+                  (or (fx= (nth 2 ins) 29) (fx= (nth 3 ins) 29)
+                      (and (or (eq op 'add-ext) (eq op 'sub-ext)) (fx= (nth 2 ins) 31))))
            t
            (xa-be-a64-peep-fpd-may-derive-p (cdr xs) ssm)))
         ((madd msub)
          (if (and (fx< (cadr ins) 29) (or (fx= (nth 2 ins) 29) (fx= (nth 3 ins) 29) (fx= (nth 4 ins) 29)))
            t
            (xa-be-a64-peep-fpd-may-derive-p (cdr xs) ssm)))
-        ((str-x stur-x str-w stur-w str-h stur-h str-b stur-b stlr-x stlr-w stlr-h stlr-b str-rx str-rw str-rh str-rb)
+        ((str-x stur-x str-w stur-w str-h stur-h str-b stur-b stlr-x stlr-w stlr-h stlr-b)
          (if (and (fx= (cadr ins) 29) (or (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 31)))
+           t
+           (xa-be-a64-peep-fpd-may-derive-p (cdr xs) ssm)))
+        ((str-rx str-rw str-rh str-rb)
+         (if (and (fx= (cadr ins) 29) (or (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 31) (fx= (nth 3 ins) 29)))
            t
            (xa-be-a64-peep-fpd-may-derive-p (cdr xs) ssm)))
         ((stlxr-x stlxr-w stlxr-h stlxr-b casal-x casal-w casal-h casal-b)

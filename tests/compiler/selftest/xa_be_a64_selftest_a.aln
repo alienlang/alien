@@ -1279,7 +1279,7 @@
                                (list 'lbl ".Lrev_fp_out")
                                (list 'str-x 31 28 224)
                                (list 'ret))))
-         ;;        an `l.alloca` pointer (constant offset below `safe-slot-min`) is excluded like the alloca slots themselves
+         ;;        an out-of-range `x29` offset (`sub-i 2 29 128`) stays frame-tainted so later re-entry/stores invalidate slots
          (rev-fp-alloca (xa-be-a64-peephole-ex
                           (list (list 'lbl "rev_fp_alloca")
                                 (list 'sub-i 2 29 128)
@@ -1338,7 +1338,7 @@
                 (xa-be-a64-ir-has-exact-op-p rev-fp-cs (list 'ldur-x 0 29 -16))
                 (xa-be-a64-ir-has-exact-op-p rev-fp-br (list 'ldur-x 0 29 -16))
                 (xa-be-a64-ir-has-exact-op-p rev-fp-catch (list 'ldur-x 0 29 -16))
-                (not (xa-be-a64-ir-has-exact-op-p rev-fp-alloca (list 'ldur-x 0 29 -16)))
+                (xa-be-a64-ir-has-exact-op-p rev-fp-alloca (list 'ldur-x 0 29 -16))
                 (xa-be-a64-ir-has-exact-op-p rev-fp-alloca (list 'ldur-x 5 29 -16))
                 (not (xa-be-a64-ir-has-exact-op-p rev-fp-heap (list 'ldur-x 0 29 -16))))))
     rev-ok))
@@ -2405,3 +2405,220 @@
          (lin (xa-be-a64-peep-live-solve (nth 0 sp) (nth 1 sp) (map) 477626369 nil 8))
          (rw (xa-be-a64-pp-hoist-base-off ir (nth 1 sp) lin nil nil nil)))
     (if (eq rw ir) nil rw)))
+
+;; Count occurrences of `ins` equal to `pat` in `ir`.
+(def- xa-be-a64-r2-cnt-eq (ir pat acc)
+  (if (null ir) acc (xa-be-a64-r2-cnt-eq (cdr ir) pat (if (equal (car ir) pat) (fx+ acc 1) acc))))
+
+;; Audit every `(ins dst)` entry: `live-ud` must model `dst` in `def` (or fail closed with `536870911` / `movk`),
+;; and `xa-be-a64-fwd-stack-reload-ex` must NEVER elide a reload of `dst` after `ins`.
+(def- xa-be-a64-r2-gpr-audit (xs)
+  (if (null xs)
+    t
+    (let* ((e (car xs)) (ins (car e)) (dst (cdr e))
+           (ud (xa-be-a64-peep-live-ud ins 0 0 nil))
+           (ud-ok (or (fx= ud 536870911) (eq (car ins) 'movk)
+                      (not (fx= (fxand (fxshr ud 29) (fxshl 1 dst)) 0))))
+           (ir (list '(lbl "f") (list 'ldur-x dst 29 -16) ins (list 'ldur-x dst 29 -16) '(ret)))
+           (out (xa-be-a64-fwd-stack-reload-ex ir -64 nil -8))
+           (fsrx-ok (fx= (xa-be-a64-r2-cnt-eq out (list 'ldur-x dst 29 -16) 0) 2)))
+      (if (and ud-ok fsrx-ok)
+        (xa-be-a64-r2-gpr-audit (cdr xs))
+        (error (cat "r2-gpr-audit failed on " (format-sexp ins)))))))
+
+;; Comprehensive Round-2 soundness selftest for `xa-be-a64-fwd-stack-reload-ex`, `xa-be-a64-peephole-core-sv-bp3`,
+;; `xa-be-a64-promote-local-spills`, and `xa-be-a64-peep-live-ud` completeness across all GPR-writing AArch64 ops.
+(def xa-be-a64-r2-spill-soundness-selftest ()
+  (let* ((gpr-ops
+           (list
+             (cons '(movz 10 1 0) 10) (cons '(movn 10 1 0) 10) (cons '(movk 10 1 1) 10) (cons '(mov-rr 10 1) 10)
+             (cons '(add-r 10 1 2) 10) (cons '(adds-r 10 1 2) 10) (cons '(sub-r 10 1 2) 10) (cons '(subs-r 10 1 2) 10)
+             (cons '(adc 10 1 2) 10) (cons '(adcs 10 1 2) 10)
+             (cons '(crc32cb 10 1 2) 10) (cons '(crc32ch 10 1 2) 10) (cons '(crc32cw 10 1 2) 10) (cons '(crc32cx 10 1 2) 10)
+             (cons '(add-r-lsl 10 1 2 1) 10) (cons '(add-r-lsr 10 1 2 1) 10) (cons '(add-r-asr 10 1 2 1) 10)
+             (cons '(sub-r-lsl 10 1 2 1) 10) (cons '(sub-r-lsr 10 1 2 1) 10) (cons '(sub-r-asr 10 1 2 1) 10)
+             (cons '(and-r-lsl 10 1 2 1) 10) (cons '(and-r-lsr 10 1 2 1) 10) (cons '(and-r-asr 10 1 2 1) 10)
+             (cons '(orr-r-lsl 10 1 2 1) 10) (cons '(orr-r-lsr 10 1 2 1) 10) (cons '(orr-r-asr 10 1 2 1) 10)
+             (cons '(eor-r-lsl 10 1 2 1) 10) (cons '(eor-r-lsr 10 1 2 1) 10) (cons '(eor-r-asr 10 1 2 1) 10)
+             (cons '(add-ext 10 1 2) 10) (cons '(sub-ext 10 1 2) 10)
+             (cons '(add-i 10 1 4) 10) (cons '(add-i12 10 1 4) 10) (cons '(sub-i 10 1 4) 10) (cons '(sub-i12 10 1 4) 10)
+             (cons '(adds-i 10 1 4) 10) (cons '(adds-i12 10 1 4) 10) (cons '(subs-i 10 1 4) 10) (cons '(subs-i12 10 1 4) 10)
+             (cons '(and-r 10 1 2) 10) (cons '(bic-r 10 1 2) 10) (cons '(orr-r 10 1 2) 10) (cons '(eor-r 10 1 2) 10)
+             (cons '(orn-r 10 1 2) 10) (cons '(mvn-r 10 1) 10) (cons '(mvn-w 10 1) 10) (cons '(neg-r 10 1) 10)
+             (cons '(and-bm 10 1 0 2) 10) (cons '(orr-bm 10 1 0 2) 10) (cons '(eor-bm 10 1 0 2) 10)
+             (cons '(and-bm0 10 1 0 2) 10) (cons '(orr-bm0 10 1 0 2) 10) (cons '(eor-bm0 10 1 0 2) 10)
+             (cons '(mul 10 1 2) 10) (cons '(madd 10 1 2 3) 10) (cons '(msub 10 1 2 3) 10)
+             (cons '(smulh 10 1 2) 10) (cons '(umulh 10 1 2) 10) (cons '(sdiv 10 1 2) 10) (cons '(udiv 10 1 2) 10) (cons '(udiv32 10 1 2) 10)
+             (cons '(lslv 10 1 2) 10) (cons '(lsrv 10 1 2) 10) (cons '(asrv 10 1 2) 10) (cons '(rorv 10 1 2) 10) (cons '(rorv32 10 1 2) 10)
+             (cons '(ror-i32 10 1 3) 10) (cons '(ror-i64 10 1 3) 10) (cons '(ubfm 10 1 0 31) 10) (cons '(sbfm 10 1 0 31) 10)
+             (cons '(clz 10 1) 10) (cons '(rbit 10 1) 10) (cons '(rev 10 1) 10) (cons '(rev32 10 1) 10)
+             (cons '(csel 10 1 2 "eq") 10) (cons '(csinc 10 1 2 "eq") 10) (cons '(csinv 10 1 2 "eq") 10) (cons '(csneg 10 1 2 "eq") 10)
+             (cons '(cset 10 "eq") 10)
+             (cons '(ldur-x 10 1 0) 10) (cons '(ldr-x 10 1 0) 10) (cons '(ldur-w 10 1 0) 10) (cons '(ldr-w 10 1 0) 10)
+             (cons '(ldursw-x 10 1 0) 10) (cons '(ldrsw-x 10 1 0) 10) (cons '(ldur-h 10 1 0) 10) (cons '(ldr-h 10 1 0) 10)
+             (cons '(ldursh-x 10 1 0) 10) (cons '(ldrsh-x 10 1 0) 10) (cons '(ldur-b 10 1 0) 10) (cons '(ldr-b 10 1 0) 10)
+             (cons '(ldursb-x 10 1 0) 10) (cons '(ldrsb-x 10 1 0) 10)
+             (cons '(ldr-rx 10 1 2 0) 10) (cons '(ldr-rw 10 1 2 0) 10) (cons '(ldrsw-rx 10 1 2 0) 10)
+             (cons '(ldr-rh 10 1 2 0) 10) (cons '(ldrsh-rx 10 1 2 0) 10) (cons '(ldr-rb 10 1 2 0) 10) (cons '(ldrsb-rx 10 1 2 0) 10)
+             (cons '(ldp-off 10 11 1 0) 10) (cons '(ldp-off 11 10 1 0) 10) (cons '(ldp-post 10 11 31 2) 10)
+             (cons '(ldar-x 10 1) 10) (cons '(ldaxr-x 10 1) 10) (cons '(stlxr-x 10 1 2) 10)
+             (cons '(ldar-w 10 1) 10) (cons '(ldaxr-w 10 1) 10) (cons '(stlxr-w 10 1 2) 10)
+             (cons '(ldar-h 10 1) 10) (cons '(ldaxr-h 10 1) 10) (cons '(stlxr-h 10 1 2) 10)
+             (cons '(ldar-b 10 1) 10) (cons '(ldaxr-b 10 1) 10) (cons '(stlxr-b 10 1 2) 10)
+             (cons '(casal-x 10 1 2) 10) (cons '(casal-w 10 1 2) 10) (cons '(casal-h 10 1 2) 10) (cons '(casal-b 10 1 2) 10)
+             (cons '(ldaddal-x 1 10 2) 10) (cons '(ldaddal-w 1 10 2) 10) (cons '(ldaddal-h 1 10 2) 10) (cons '(ldaddal-b 1 10 2) 10)
+             (cons '(swpal-x 1 10 2) 10) (cons '(swpal-w 1 10 2) 10) (cons '(swpal-h 1 10 2) 10) (cons '(swpal-b 1 10 2) 10)
+             (cons '(ldsetal-x 1 10 2) 10) (cons '(ldsetal-w 1 10 2) 10) (cons '(ldclral-x 1 10 2) 10) (cons '(ldclral-w 1 10 2) 10)
+             (cons '(fmov-xd 10 0) 10) (cons '(fmov-xs 10 0) 10) (cons '(fcvtzs-xd 10 0) 10)
+             (cons '(v-umov-b 10 0 0) 10) (cons '(v-umov-h 10 0 0) 10) (cons '(v-umov-s 10 0 0) 10) (cons '(v-umov-d 10 0 0) 10)
+             (cons '(v-smov-b 10 0 0) 10) (cons '(v-smov-h 10 0 0) 10) (cons '(v-smov-s 10 0 0) 10)
+             (cons '(mrs-ctr-el0 10) 10) (cons '(mrs-tpidr 10) 10) (cons '(mrs-cntvct 10) 10) (cons '(mrs-sysreg 10 0) 10)
+             (cons '(adr-lbl 10 "x") 10) (cons '(adr-lbl-add 10 "x" 0) 10) (cons '(adr-ldr-x 10 "x") 10) (cons '(adr-str-x 1 10 "x") 10)
+             (cons '(svc 0) 0) (cons '(hvc 0) 10) (cons '(smc 0) 10) (cons '(raw-u32 3573751839) 10)))
+         ;; Exact live-ud modeling for adc/adcs/crc32c* (use = r1|r2 = 6, def = r10 = 1024)
+         (want-ud (fxor 6 (fxshl 1024 29)))
+         (exact-ok (and (fx= (xa-be-a64-peep-live-ud '(adc 10 1 2) 0 0 nil) want-ud)
+                        (fx= (xa-be-a64-peep-live-ud '(adcs 10 1 2) 0 0 nil) want-ud)
+                        (fx= (xa-be-a64-peep-live-ud '(crc32cb 10 1 2) 0 0 nil) want-ud)
+                        (fx= (xa-be-a64-peep-live-ud '(crc32ch 10 1 2) 0 0 nil) want-ud)
+                        (fx= (xa-be-a64-peep-live-ud '(crc32cw 10 1 2) 0 0 nil) want-ud)
+                        (fx= (xa-be-a64-peep-live-ud '(crc32cx 10 1 2) 0 0 nil) want-ud)))
+         ;; Frame-pointer writes (`x29`/`sp`) must clear fsrx slot cache
+         (fp-w1 (xa-be-a64-fwd-stack-reload-ex '((lbl "f") (ldur-x 10 29 -16) (ldr-x 29 28 344) (ldur-x 10 29 -16) (ret)) -64 nil -8))
+         (fp-w2 (xa-be-a64-fwd-stack-reload-ex '((lbl "f") (ldur-x 10 29 -16) (ldp-off 29 30 29 0) (ldur-x 10 29 -16) (ret)) -64 nil -8))
+         (fp-w3 (xa-be-a64-fwd-stack-reload-ex '((lbl "f") (ldur-x 10 29 -16) (add-i 31 31 16) (ldur-x 10 29 -16) (ret)) -64 nil -8))
+         (fp-w4 (xa-be-a64-fwd-stack-reload-ex '((lbl "f") (ldur-x 10 29 -16) (mov-rr 29 31) (ldur-x 10 29 -16) (ret)) -64 nil -8))
+         (fp-ok (and (fx= (xa-list-len fp-w1) 5) (fx= (xa-list-len fp-w2) 5)
+                     (fx= (xa-list-len fp-w3) 5) (fx= (xa-list-len fp-w4) 5)))
+         ;; GC slots (>= gc-floor) MUST reload after collecting bl; raw slots (< gc-floor) forward
+         (gc-ir '((lbl "f") (ldur-x 23 29 -16) (ldur-x 24 29 -48) (bl "rt_b_cons") (ldur-x 23 29 -16) (ldur-x 24 29 -48) (ret)))
+         (gc-fsrx (xa-be-a64-fwd-stack-reload-ex gc-ir -64 t -40))
+         (gc-r6 (xa-be-a64-peephole-core-sv-bp3 gc-ir -64 nil nil nil nil nil nil -40))
+         (gc-def (xa-be-a64-peephole-core-sv-bp2 gc-ir -64 nil nil nil nil nil nil))
+         (gc-ok (and (fx= (xa-be-a64-r2-cnt-eq gc-fsrx '(ldur-x 23 29 -16) 0) 2)
+                     (fx= (xa-be-a64-r2-cnt-eq gc-fsrx '(ldur-x 24 29 -48) 0) 1)
+                     (fx= (xa-be-a64-r2-cnt-eq gc-r6 '(ldur-x 23 29 -16) 0) 2)
+                     (fx= (xa-be-a64-r2-cnt-eq gc-r6 '(ldur-x 24 29 -48) 0) 1)
+                     (fx= (xa-be-a64-r2-cnt-eq gc-def '(ldur-x 23 29 -16) 0) 2)
+                     (fx= (xa-be-a64-r2-cnt-eq gc-def '(ldur-x 24 29 -48) 0) 2)))
+         ;; promote-local-spills must keep ALL29 live at br / svc / non-local tailcall, while promoting before noreturn trap
+         (pls-br '((lbl "f") (ldur-x 16 29 -48) (add-r 0 0 16) (ldur-x 16 29 -48) (add-r 1 1 16) (br 16)))
+         (pls-svc '((lbl "f") (ldur-x 16 29 -48) (add-r 1 1 16) (ldur-x 16 29 -48) (add-r 2 2 16) (movz 16 0 0) (svc 0) (add-r 0 0 8) (add-r 0 0 10) (ret)))
+         (pls-tc '((lbl "f") (ldur-x 16 29 -48) (add-r 0 0 16) (ldur-x 16 29 -48) (add-r 1 1 16) (movz 16 0 0) (b "xfn_ext_tc")))
+         (pls-trap '((lbl "f") (ldur-x 16 29 -48) (add-r 0 0 16) (ldur-x 16 29 -48) (add-r 0 0 16) (movz 16 0 0) (b "rt_prim_oob")))
+         (pls-ok (and (equal (xa-be-a64-promote-local-spills pls-br -64 nil nil) pls-br)
+                      (equal (xa-be-a64-promote-local-spills pls-svc -64 nil nil) pls-svc)
+                      (equal (xa-be-a64-promote-local-spills pls-tc -64 nil nil) pls-tc)
+                      (fx= (xa-list-len (xa-be-a64-promote-local-spills pls-trap -64 nil nil)) 6))))
+    (and (xa-be-a64-r2-gpr-audit gpr-ops) exact-ok fp-ok gc-ok pls-ok (xa-be-a64-r3-soundness-selftest))))
+
+;; Return the tail of `xs` immediately after the `k`-th occurrence of `pat`, or nil.
+(def- xa-be-a64-r3-after-nth (xs pat (k i64))
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) pat) (if (fx<= k 1) (cdr xs) (xa-be-a64-r3-after-nth (cdr xs) pat (fx- k 1))))
+    (t (xa-be-a64-r3-after-nth (cdr xs) pat k))))
+
+;; True when `xs` contains an `(ldur-x|ldr-x _ 29 off)` with `off >= floor` and `off < -8`.
+(def- xa-be-a64-r3-has-gc-reload-p (xs (floor i64)) -> bool
+  (cond
+    ((null xs) nil)
+    ((let ((ins (car xs)))
+       (and (or (eq (car ins) 'ldur-x) (eq (car ins) 'ldr-x))
+            (equal (nth 2 ins) 29) (numberp (nth 3 ins))
+            (fx< (nth 3 ins) -8) (fx>= (nth 3 ins) floor)))
+     t)
+    (t (xa-be-a64-r3-has-gc-reload-p (cdr xs) floor))))
+
+;; Frame-alias, upper-64 SIMD zeroing, `x29` write boundary, XZR, safety guards, and `gc-floor` call-site pins.
+(def xa-be-a64-r3-soundness-selftest ()
+  (let* (;; x29-derived & sp-derived alias stores must invalidate both fsrx and promote-local-spills
+         (h1-fsrx-fp '((lbl "f") (stur-x 0 29 -16) (sub-i 2 29 16) (str-x 1 2 0) (ldur-x 0 29 -16) (ret)))
+         (h1-fsrx-sp '((lbl "f") (stur-x 0 29 -16) (add-i 2 31 16) (str-x 1 2 0) (ldur-x 0 29 -16) (ret)))
+         (h1-pls-fp '((lbl "f") (ldur-x 16 29 -16) (add-r 0 0 16) (sub-i 2 29 16) (str-x 1 2 0) (ldur-x 16 29 -16) (add-r 0 0 16) (ret)))
+         (h1-pls-sp '((lbl "f") (ldur-x 16 29 -16) (add-r 0 0 16) (add-i 2 31 16) (str-x 1 2 0) (ldur-x 16 29 -16) (add-r 0 0 16) (ret)))
+         (h1-ok (and (equal (xa-be-a64-fwd-stack-reload-ex h1-fsrx-fp -64 nil -8) h1-fsrx-fp)
+                     (equal (xa-be-a64-fwd-stack-reload-ex h1-fsrx-sp -64 nil -8) h1-fsrx-sp)
+                     (equal (xa-be-a64-promote-local-spills h1-pls-fp -64 nil nil) h1-pls-fp)
+                     (equal (xa-be-a64-promote-local-spills h1-pls-sp -64 nil nil) h1-pls-sp)))
+         ;; Never elide ldur-d after stur-d (ldur-d zeroes bits [127:64]); ldur-d -> ldur-d still forwards
+         (h2-st '((lbl "f") (v-movi-b16 3 42) (stur-d 3 29 -16) (ldur-d 3 29 -16) (v-umov-d 0 3 1) (ret)))
+         (h2-ld '((lbl "f") (ldur-d 3 29 -16) (add-i 0 0 1) (ldur-d 3 29 -16) (ret)))
+         (h2-ok (and (equal (xa-be-a64-fwd-stack-reload-ex h2-st -64 nil -8) h2-st)
+                     (fx= (xa-list-len (xa-be-a64-fwd-stack-reload-ex h2-ld -64 nil -8)) 4)))
+         ;; sub-r / add-r writing x29 must terminate local spill promotion segments
+         (m1-sub '((lbl "f") (ldur-x 16 29 -16) (add-r 0 0 16) (sub-r 29 29 1) (ldur-x 16 29 -16) (add-r 0 0 16) (ret)))
+         (m1-add '((lbl "f") (ldur-x 16 29 -16) (add-r 0 0 16) (add-r 29 29 1) (ldur-x 16 29 -16) (add-r 0 0 16) (ret)))
+         (m1-ok (and (equal (xa-be-a64-promote-local-spills m1-sub -64 nil nil) m1-sub)
+                     (equal (xa-be-a64-promote-local-spills m1-add -64 nil nil) m1-add)))
+         ;; fuse3-lsl-rx and fold-lsl-rx must reject destination XZR (31)
+         (m2-xzr '((lbl "f") (ubfm 31 1 61 60) (add-i 4 4 1) (ldr-rx 0 0 31 0) (ret)))
+         (m2-ok (and (equal (xa-be-a64-peephole-core-sv-bp3 m2-xzr -64 nil nil nil nil nil nil -8) m2-xzr)
+                     (null (xa-be-a64-peep-fold-lsl-rx 31 1 3 '(ldr-rx 0 0 31 0) t))))
+         ;; 5 peephole/promotion safety guard pins (806, 778, 1276, 1196, 1295)
+         (g806 '((lbl "f") (cmp-r 1 2) (cset 3 "lt") (cmp-i 3 0) (add-i 4 4 1) (csel 0 5 6 "ne") (cmp-i 1 0) (csel 1 4 3 "eq") (ret)))
+         (g778 '((lbl "f") (cmp-r 1 2) (cset 3 "lt") (cmp-i 3 0) (add-i 4 4 1) (csel 0 5 6 "ne") (cset 7 "eq") (add-r 1 4 7) (ret)))
+         (g778b '((lbl "f") (cmp-r 1 2) (cset 3 "lt") (cmp-i 3 0) (add-i 4 4 1) (csel 0 5 6 "ne") (cset 7 "eq") (str-x 7 0 0) (ret)))
+         (g1276 '((lbl "f") (ubfm 3 4 61 60) (str-rx 0 1 3 0) (add-r 0 0 3) (ret)))
+         (g1196 '((lbl "f") (ldur-x 16 29 -48) (add-r 0 0 16) (ldur-x 16 29 -48) (stur-x 16 29 -64) (ret)))
+         (g1295 '((lbl "f") (ubfm 9 4 61 60) (add-i 4 4 1) (ldr-rx 0 1 9 0) (ret)))
+         (m3-ok (and (equal (xa-be-a64-peephole-core-sv-bp3 g806 -64 nil nil nil nil nil nil -8) g806)
+                     (null (xa-be-a64-peep-bwd-fuse-cset-mid 3 "lt" (cddr (cdr g778)) '(0 0 0 0 0 0) nil t))
+                     (equal (xa-be-a64-peephole-core-sv-bp3 g778b -64 nil nil nil nil nil nil -8) g778b)
+                     (equal (xa-be-a64-peephole-core-sv-bp3 g1276 -64 nil nil nil nil nil nil -8) g1276)
+                     (equal (xa-be-a64-promote-local-spills g1196 -64 nil nil) g1196)
+                     (equal (xa-be-a64-peephole-core-sv-bp3 g1295 -64 nil nil nil nil nil nil -8) g1295)))
+         ;; Pin real `gc-floor` call site in `xa-be-a64-compile-air-fn-sv-ipra`: spilled GC root `p0` is loaded
+         ;; into callee-saved `x23` (`l.val.bits p0`) before collecting `bl rt_b_cons`; post-`bl` reload of `p0` MUST stay.
+         (l1-src (cat "(air-module r3_gc_pin (func pin_gc ((a val) (b val) (c val) (d val) (e val) (f val)) -> (i64) "
+                      "(attrs opt-size (effects read write alloc move hp trap div) (caps)) "
+                      "(block entry ((a val) (b val) (c val) (d val) (e val) (f val)) "
+                      "(= (p0 val) (call.rt (sym rt_b_cons) a b)) (= (p1 val) (call.rt (sym rt_b_cons) c d)) "
+                      "(= (r0 i64) (l.val.bits p0)) (= (p2 val) (call.rt (sym rt_b_cons) e f)) "
+                      "(= (p3 val) (call.rt (sym rt_b_cons) p2 p0)) (= (p4 val) (call.rt (sym rt_b_cons) p3 p1)) "
+                      "(= (rp i64) (l.val.bits p4)) (= (s0 i64) (l.add r0 rp)) (ret s0))))"))
+         (l1-pr (xa-air-parse-str l1-src))
+         (l1-cr (if (car l1-pr) (xa-be-a64-compile-mod-opts (cdr l1-pr) (map) (xa-cmod-new) nil t) (xa-air-err "l1")))
+         (l1-ir (if (xa-air-err-p l1-cr) nil (car (nth 0 (cdr l1-cr)))))
+         (l1-tail (if (null l1-ir) nil (xa-be-a64-r3-after-nth l1-ir '(bl "rt_b_cons") 3)))
+         (l1-ok (and (not (null l1-tail)) (xa-be-a64-r3-has-gc-reload-p l1-tail -48)))
+         (r4-ok (xa-be-a64-r4-soundness-selftest)))
+    (if (and h1-ok h2-ok m1-ok m2-ok m3-ok l1-ok r4-ok)
+      t
+      (error (cat "r3-soundness-selftest failed: "
+               (format-sexp (list 'h1 h1-ok 'h2 h2-ok 'm1 m1-ok 'm2 m2-ok 'm3 m3-ok 'l1 l1-ok 'r4 r4-ok)))))))
+
+;; Round-4 soundness pins: indexed `x29` store (`str x1,[x2,x29]`), frame-ptr escape to mutating `bl`,
+;; and out-of-range `x29` offset re-entry (`sub x2,x29,#128; add x2,x2,#112; str x1,[x2]`).
+(def- xa-be-a64-r4-soundness-selftest () -> bool
+  (let* (;; H1: indexed store with x29 as index reg must invalidate fsrx, peephole-core, and promote-local-spills
+         (h1-fsrx '((lbl "f") (stur-x 0 29 -16) (movn 2 15 0) (str-rx 1 2 29 0) (ldur-x 0 29 -16) (ret)))
+         (h1-pls '((lbl "f") (ldur-x 16 29 -16) (add-r 0 0 16) (movn 2 15 0) (str-rx 1 2 29 0)
+                   (ldur-x 16 29 -16) (add-r 0 0 16) (ret)))
+         (h1-ok (and (equal (xa-be-a64-fwd-stack-reload-ex h1-fsrx -64 nil -8) h1-fsrx)
+                     (equal (xa-be-a64-peephole-core-sv-bp3 h1-fsrx -64 nil nil nil nil nil nil -8) h1-fsrx)
+                     (equal (xa-be-a64-promote-local-spills h1-pls -64 nil nil) h1-pls)))
+         ;; H2: escaped frame pointer across `bl` must invalidate non-GC cached slots in both fsrx and peephole-core,
+         ;; and a callee returning an escaped frame pointer in `x0` keeps `x0` tainted so a store through `x0` drops
+         ;; slot caches, while normal `bl` with no frame-derived address still preserves non-GC callee-saved slots
+         (h2-bl '((lbl "f") (stur-x 23 29 -16) (sub-i 0 29 16) (bl "mut") (ldur-x 23 29 -16) (mov-rr 0 23) (ret)))
+         (h2-bl2 '((lbl "f") (sub-i 0 29 16) (bl "reg") (stur-x 23 29 -16) (bl "mut") (ldur-x 23 29 -16) (mov-rr 0 23) (ret)))
+         (h2-bl-ret '((lbl "f") (sub-i 0 29 16) (bl "id") (ldur-x 3 29 -16) (str-x 23 0 0) (ldur-x 3 29 -16) (ret)))
+         (h2-bl-ret-peep '((lbl "f") (sub-i 0 29 16) (bl "id") (str-x 23 0 0) (ldur-x 3 29 -16) (ret)))
+         (h2-clean '((lbl "f") (stur-x 23 29 -16) (mov-rr 0 24) (bl "pure") (ldur-x 23 29 -16) (mov-rr 0 23) (ret)))
+         (h2-ok (and (equal (xa-be-a64-fwd-stack-reload-ex h2-bl -64 nil -8) h2-bl)
+                     (equal (xa-be-a64-peephole-core-sv-bp3 h2-bl -64 nil nil nil nil nil nil -8) h2-bl)
+                     (equal (xa-be-a64-fwd-stack-reload-ex h2-bl2 -64 nil -8) h2-bl2)
+                     (equal (xa-be-a64-peephole-core-sv-bp3 h2-bl2 -64 nil nil nil nil nil nil -8) h2-bl2)
+                     (equal (xa-be-a64-fwd-stack-reload-ex h2-bl-ret -64 nil -8) h2-bl-ret)
+                     (equal (xa-be-a64-peephole-core-sv-bp3 h2-bl-ret -64 nil nil nil nil nil nil -8) h2-bl-ret-peep)
+                     (fx= (xa-be-a64-r2-cnt-eq (xa-be-a64-fwd-stack-reload-ex h2-clean -64 nil -8) '(ldur-x 23 29 -16) 0) 0)
+                     (fx= (xa-be-a64-r2-cnt-eq (xa-be-a64-peephole-core-sv-bp3 h2-clean -64 nil nil nil nil nil nil -8) '(ldur-x 23 29 -16) 0) 0)))
+         ;; H3: out-of-range x29 offset re-entering spill range via subsequent add must stay tainted in fpd
+         (h3-fsrx '((lbl "f") (stur-x 0 29 -16) (sub-i 2 29 128) (add-i 2 2 112) (str-x 1 2 0) (ldur-x 0 29 -16) (ret)))
+         (h3-pls '((lbl "f") (ldur-x 16 29 -16) (add-r 0 0 16) (sub-i 2 29 128) (add-i 2 2 112) (str-x 1 2 0)
+                   (ldur-x 16 29 -16) (add-r 0 0 16) (ret)))
+         (h3-ok (and (equal (xa-be-a64-fwd-stack-reload-ex h3-fsrx -64 nil -8) h3-fsrx)
+                     (equal (xa-be-a64-peephole-core-sv-bp3 h3-fsrx -64 nil nil nil nil nil nil -8) h3-fsrx)
+                     (equal (xa-be-a64-promote-local-spills h3-pls -64 nil nil) h3-pls))))
+    (and h1-ok h2-ok h3-ok)))

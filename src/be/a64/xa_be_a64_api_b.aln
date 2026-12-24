@@ -910,8 +910,11 @@
                 ((and any-fp (not (null cs-used))) ir)
                 ((null cs-used)
                  ;; Zero callee-saved regs (Case B or zero-cs Case A): emit pre-pro + frameless hot + bridged cold!
-                 (xa-append-fast pre-pro
-                   (xa-be-a64-ccsw-emit-items items fr pro any-fp nil nil (map) (map) nil)))
+                 (let ((res (xa-append-fast pre-pro
+                              (xa-be-a64-ccsw-emit-items items fr pro any-fp nil nil (map) (map) nil))))
+                   (if (and (xa-cmod-opt-size-p cmod)
+                            (fx> (xa-be-a64-sw-insn-cnt res 0) (xa-be-a64-sw-insn-cnt ir 0)))
+                     ir res)))
                 (t
                  (let* ((counted-p (xa-be-a64-fr-counted-p fr))
                         (cs-gc (if counted-p (xa-be-a64-ccsw-cs-list (fxand all-mask 7864320) 19 nil) nil))
@@ -931,8 +934,17 @@
                             (cold-live-m (xa-be-a64-ccsw-solve-cold-lives rest cs-mask cs-off-m cold-lbl-m call-use-m raw-mv-p)))
                        (if (null cold-live-m)
                          ir
-                         (xa-append-fast pre-pro
-                           (xa-be-a64-ccsw-emit-items items fr pro nil cs-gc cs-raw remap-m cold-live-m nil)))))))))))))))
+                         (let ((res (xa-append-fast pre-pro
+                                      (xa-be-a64-ccsw-emit-items items fr pro nil cs-gc cs-raw remap-m cold-live-m nil))))
+                           (if (and (xa-cmod-opt-size-p cmod)
+                                    (fx> (xa-be-a64-sw-insn-cnt res 0) (xa-be-a64-sw-insn-cnt ir 0)))
+                             ir res)))))))))))))))
+
+;; Count real AArch64 machine instructions in `xs`, ignoring 0-byte `lbl` and `air-mark` items.
+(def- xa-be-a64-sw-insn-cnt (xs (acc i64)) -> i64
+  (if (null xs) acc
+    (let ((op (car (car xs))))
+      (xa-be-a64-sw-insn-cnt (cdr xs) (if (or (eq op 'lbl) (eq op 'air-mark)) acc (fx+ acc 1))))))
 
 ;; Early-exit AArch64 prologue shrink-wrapping: hoists pure entry checks, temp-renamed checks (`x10..x15, x8`),
 ;; framed-target prefix branches, direct/1-hop-split/2-way/inverted-split early exits, and pure entry loops above
@@ -977,7 +989,9 @@
                             (xa-be-a64-sw-try-pure-loop pre-pro pro rest ex2-m x16-ok x17-ok cmod)
                             nil)))
               (if (not (null ploop))
-                ploop
+                (if (and (xa-cmod-opt-size-p cmod)
+                         (fx> (xa-be-a64-sw-insn-cnt (car ploop) 0) (xa-be-a64-sw-insn-cnt ir 0)))
+                  (cons ir cmod) ploop)
                 (let ((cand-m1 (if (null cand-m)
                                  (xa-be-a64-sw-prefix-cands rest (map) (map) forbid-wm nil nil nil nil)
                                  cand-m)))
@@ -1025,7 +1039,9 @@
                                                     (xa-cl2 'b blbl (xa-append-fast join-orig (xa-cl2 'lbl blbl tail0)))))
                                        (ir1 (xa-append-fast pre-pro
                                               (xa-append-fast pfx-rw (xa-append-fast pro-with-fl after-pro)))))
-                                  (cons ir1 cmod2))
+                                  (if (and (xa-cmod-opt-size-p cmod)
+                                           (fx> (xa-be-a64-sw-insn-cnt ir1 0) (xa-be-a64-sw-insn-cnt ir 0)))
+                                    (cons ir cmod) (cons ir1 cmod2)))
                                 (let* ((dead-m (xa-be-a64-sw-dead-lbls (map-keys href-m) href-m ref-m fall-m clean-m (map)))
                                        (rem1 (if (fx> (map-len dead-m) 0)
                                                (xa-be-a64-sw-drop-dead-exits rem0 dead-m nil nil)
@@ -1034,7 +1050,9 @@
                                        (body1 (if (null restores1) tail (xa-append-fast restores1 tail)))
                                        (ir1 (xa-append-fast pre-pro
                                               (xa-append-fast pfx-rw (xa-append-fast pro-with-fl body1)))))
-                                  (cons ir1 cmod1))))))))))))))))))
+                                  (if (and (xa-cmod-opt-size-p cmod)
+                                           (fx> (xa-be-a64-sw-insn-cnt ir1 0) (xa-be-a64-sw-insn-cnt ir 0)))
+                                    (cons ir cmod) (cons ir1 cmod1)))))))))))))))))))
 
 ;; Allocate one direct string alias label (`xjtb_*`) for an edge-copy-free jump-table target block.
 (def- xa-be-a64-jtbl-reg-bref (bref0 air-fn ctx0 jmap cmod)
@@ -2391,7 +2409,8 @@
                               (not (and no-tc-p (mapp (xa-be-a64-fr-alloca-map fr)) (fx> (map-len (xa-be-a64-fr-alloca-map fr)) 0))))
                        (xa-air-sbce-a64-base-ptr-ir-ex ir-pre0 single-ret-p raw-mv-p) ir-pre0))
              (no-stk16-p (and (mapp data-map) (has data-map 'xa-leaf-no-stk16-fwd)))
-             (ir-peep (if isr-p ir-pre (xa-be-a64-peephole-core-sv-bp2 ir-pre safe-slot-min has-sw call-use-m sv-m raw-mv-p bp-lbls no-stk16-p)))
+             (gc-floor (if (xa-be-a64-fr-counted-p fr) (fx- -8 (fx* 8 (xa-be-a64-fr-n-tot fr))) -8))
+             (ir-peep (if isr-p ir-pre (xa-be-a64-peephole-core-sv-bp3 ir-pre safe-slot-min has-sw call-use-m sv-m raw-mv-p bp-lbls no-stk16-p gc-floor)))
              (ir-tco (if (or isr-p raw-mv-p leaf-cabi-p) ir-peep (xa-be-a64-peep-sibling-tco ir-peep fr has-fp sv-m)))
              (ir-rcs (if (or isr-p leaf-cabi-p) ir-tco (xa-be-a64-remap-callee-saved-ex ir-tco fr clo-self-vids has-fp call-use-m raw-mv-p)))
              (ir-dss (if isr-p ir-rcs (xa-be-a64-dead-slot-stores ir-rcs fr safe-slot-min has-fp)))
@@ -2419,8 +2438,9 @@
                         (xa-be-a64-dedup-trap-stubs ir-list0)))
              (ir-dts (if (or isr-p (not (xa-be-a64-post-diet-p cmod1 air-l-fn)))
                        ir-dts0
-                       (xa-be-a64-post-diet ir-dts0 (xa-be-a64-fn-lbl fname fn-lbl-map) air-l-fn
-                         (or leaf-cabi-p ev-p (xa-air-dt-unsafe-p blks 0 nblks)))))
+                       (xa-be-a64-post-diet-ex ir-dts0 (xa-be-a64-fn-lbl fname fn-lbl-map) air-l-fn
+                         (or leaf-cabi-p ev-p (xa-air-dt-unsafe-p blks 0 nblks))
+                         leaf-cabi-p safe-slot-min call-use-m raw-mv-p (xa-be-a64-fr-counted-p fr) gc-floor)))
              (ir-list (if isr-p ir-dts (xa-be-a64-peep-strip-ft-b ir-dts)))
              (min-guard (if (xa-be-a64-fr-frameless-p fr) 0 (fx+ tot-bytes 16)))
              (chk (if check-p
@@ -2442,7 +2462,7 @@
               (vec air-l-fn mfn ra-res emit-ord fn-lbl-map (car emr) (car em) vmap loc-map blk-lbl-map
                 (xa-be-a64-own-chain ev-p (if ev-p (cdr (xa-be-a64-ev-split (car emr) -1 -1 nil nil nil nil)) nil)
                   (list (car em) ir-pre ir-peep ir-tco ir-rcs ir-dss ir-trim ir-ccsw (car sw-res) ir-scm ir-thr ir-post
-                    ir-pair ir-relo ir-pp ir-list))
+                    ir-pair ir-relo ir-pp ir-list0 ir-dts ir-list))
                 nil fr nil))))))))
 
 ;; Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target and optional `sv-m`.

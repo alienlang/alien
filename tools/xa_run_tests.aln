@@ -28,13 +28,10 @@
 (type xrt-str-set (map str bool))
 ;; Map from worker actor PID to boolean live-monitor membership.
 (type xrt-pid-set (map pid bool))
-
 ;; Map from worker actor PID to its active indexed job item.
 (type xrt-active-map (map pid xrt-idx-job))
-
 ;; Map from 0-based submission index to settled timed job result.
 (type xrt-res-map (map i64 xrt-job-res))
-
 ;; Immutable runner configuration map.
 (type xrt-cfg (map str any))
 
@@ -1820,6 +1817,7 @@
       (xrt-cmd-job "lib-thread-trim" "" (xrt-aln-script repo "tests/multi_target/lib_thread_trim_test.aln" nil) env wd 180)
       (xrt-cmd-job "gc-trim-ring-rss" "" (xrt-aln-script repo "tests/multi_target/gc_trim_ring_rss_test.aln" nil) env wd 180)
       (xrt-cmd-job "a64-os-size-and-tramp" "" (xrt-aln-script repo "tests/multi_target/a64_os_size_and_tramp_test.aln" nil) env wd 180)
+      (xrt-cmd-job "a64-os-spill-density" "" (xrt-aln-script repo "tests/multi_target/a64_os_spill_density_test.aln" nil) env wd 180)
       (xrt-cmd-job "crypto-cabi-zero-copy" "" (xrt-aln-script repo "tests/crypto/cabi_zero_copy_test.aln" nil) env wd 240)
       (xrt-cmd-job "alien-s-s3-syscall" "" (xrt-aln-script repo "tests/multi_target/alien_s_s3_syscall_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-freestanding-core" "" (xrt-aln-script repo "tests/multi_target/alien_s_freestanding_core_test.aln" nil) env wd 180)
