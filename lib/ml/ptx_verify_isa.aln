@@ -14,13 +14,20 @@
           mma-sp-sel-err cvt-ops-err v8-ops-err st-async-ops-err misc-ops-err dp4a-ops-ok-p warp-mask-ok-p
           extra-ops-err)
   ;; Advances i by step (+1 or -1) past ASCII whitespace (space, tab, LF, CR).
+  ;; @opt-hot
   (def- skip-ws ((s str) (i i64) (lim i64) (step i64)) -> i64
     (if (if (fx> step 0) (fx>= i lim) (fx<= i lim)) i
       (let ((b (byte s (if (fx> step 0) i (fx- i 1)))))
         (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (skip-ws s (fx+ i step) lim step) i))))
+  ;; Normalizes i exactly as sub does: negative counts back from n, then both ends clamp into [0, n].
+  (def- sub-idx ((i i64) (n i64)) -> i64
+    (cond ((fx< i 0) (if (fx< (fx+ n i) 0) 0 (fx+ n i))) ((fx> i n) n) (t i)))
+  ;; Trims (sub s lo hi) in place, copying only the surviving span (s itself when nothing is trimmed).
+  (def- trim-range ((s str) (lo i64) (hi i64)) -> str
+    (let* ((n (len s)) (l (sub-idx lo n)) (h (sub-idx hi n)) (a (skip-ws s l h 1)) (b (skip-ws s h l -1)))
+      (cond ((fx>= a b) "") ((and (fx= a 0) (fx= b n)) s) (t (sub s a b)))))
   ;; Trims leading and trailing ASCII whitespace from s.
-  (def trim-s ((s str)) -> str
-    (let* ((n (len s)) (lo (skip-ws s 0 n 1)) (hi (skip-ws s n 0 -1))) (if (fx>= lo hi) "" (sub s lo hi))))
+  (def trim-s ((s str)) -> str (trim-range s 0 (len s)))
   ;; Scans forward to the end of a whitespace/semicolon-delimited PTX token.
   (def tok-end ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) i (let ((b (byte s i))) (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 59)) i (tok-end s (fx+ i 1) n)))))
@@ -107,11 +114,12 @@
   ;; Returns t iff any modifier in mods starts with prefix pfx.
   (def has-pfx-mod-p ((mods (list str)) (pfx str)) -> bool
     (cond ((null mods) nil) ((pfx-p (car mods) pfx) t) (t (has-pfx-mod-p (cdr mods) pfx))))
-  ;; Returns t iff every byte of s[j..n) is an ASCII digit.
-  (def- digits-rest-p ((s str) (j i64) (n i64)) -> bool
-    (cond ((fx>= j n) t) ((and (fx>= (byte s j) 48) (fx<= (byte s j) 57)) (digits-rest-p s (fx+ j 1) n)) (t nil)))
+  ;; Returns t iff every byte of s[j..n) lies in [lo..hi] (decimal, octal, and binary digit runs).
+  ;; @opt-hot
+  (def- bytes-in-p ((s str) (j i64) (n i64) (lo i64) (hi i64)) -> bool
+    (if (fx>= j n) t (let ((b (byte s j))) (and (fx>= b lo) (fx<= b hi) (bytes-in-p s (fx+ j 1) n lo hi)))))
   ;; Returns t iff s[i..n) is a non-empty run of ASCII digits.
-  (def- digits-p ((s str) (i i64) (n i64)) -> bool (and (fx< i n) (digits-rest-p s i n)))
+  (def- digits-p ((s str) (i i64) (n i64)) -> bool (and (fx< i n) (bytes-in-p s i n 48 57)))
   ;; Returns t iff m is an MMA shape modifier m<digits>n<digits>k<digits>.
   (def- mma-shape-mod-p ((m str)) -> bool
     (let* ((n (len m)) (np (string-find m "n" 0)) (kp (string-find m "k" 0)))
@@ -188,6 +196,9 @@
                 (or (str-in-p "cg" all-mods) (str-in-p "ca" all-mods))))
           (t nil)))
   ;; Scans modifiers in one linear pass checking allowlist, opcode kind, cache/L2 legality, duplicates, caps, and order.
+  ;; Seen stays a map because mma shape modifiers aren't bounded by the allowlist, while only the category
+  ;; this token increments can newly break its cap, so no iteration re-walks the limits list.
+  ;; @opt-hot
   (def- ptx-mods-scan ((mods (list str)) (all-mods (list str)) (root str) (mset any) (kind sym) (seen any)
                        (c-ty i64) (c-sp i64) (c-ord i64) (c-sc i64) (c-rnd i64) (c-vec i64) (c-cac i64) (c-cmp i64)
                        (lim (list i64))) -> bool
@@ -216,10 +227,12 @@
              (n-ty (if (eq c 'ty) (fx+ c-ty 1) c-ty)) (n-sp (if (eq c 'space) (fx+ c-sp 1) c-sp))
              (n-ord (if (eq c 'order) (fx+ c-ord 1) c-ord)) (n-sc (if (eq c 'scope) (fx+ c-sc 1) c-sc))
              (n-rnd (if (eq c 'rnd) (fx+ c-rnd 1) c-rnd)) (n-vec (if (eq c 'vec) (fx+ c-vec 1) c-vec))
-             (n-cac (if (eq c 'cache) (fx+ c-cac 1) c-cac)) (n-cmp (if (eq c 'cmp) (fx+ c-cmp 1) c-cmp)))
-        (and allow (not dup-bad) (not ord-bad)
-             (fx<= n-ty (nth 1 lim)) (fx<= n-sp (nth 2 lim)) (fx<= n-ord (nth 3 lim)) (fx<= n-sc (nth 4 lim))
-             (fx<= n-rnd (nth 5 lim)) (fx<= n-vec (nth 6 lim)) (fx<= n-cac (nth 7 lim)) (fx<= n-cmp (nth 8 lim))
+             (n-cac (if (eq c 'cache) (fx+ c-cac 1) c-cac)) (n-cmp (if (eq c 'cmp) (fx+ c-cmp 1) c-cmp))
+             (cap-ok (cond ((eq c 'ty) (fx<= n-ty (nth 1 lim))) ((eq c 'space) (fx<= n-sp (nth 2 lim)))
+                           ((eq c 'order) (fx<= n-ord (nth 3 lim))) ((eq c 'scope) (fx<= n-sc (nth 4 lim)))
+                           ((eq c 'rnd) (fx<= n-rnd (nth 5 lim))) ((eq c 'vec) (fx<= n-vec (nth 6 lim)))
+                           ((eq c 'cache) (fx<= n-cac (nth 7 lim))) ((eq c 'cmp) (fx<= n-cmp (nth 8 lim))) (t t))))
+        (and allow cap-ok (not dup-bad) (not ord-bad)
              (ptx-mods-scan (cdr mods) all-mods root mset kind (put seen m t)
                             n-ty n-sp n-ord n-sc n-rnd n-vec n-cac n-cmp lim)))))
   ;; Returns t iff mods is one of the exact legal Blackwell tcgen05.* instruction forms (cta_group::1 or cta_group::2).
@@ -293,10 +306,10 @@
                  ((and (equal dt "bf16x2") (equal st "ue8m0x2")) has-rn)
                  (t nil)))))))
   ;; Returns t iff every token in xs is in allowed with no duplicates.
-  (def- mods-subset-uniq-p ((xs (list str)) (allowed (list str)) (seen any)) -> bool
+  (def- mods-subset-uniq-p ((xs (list str)) (allowed (list str)) (seen (list str))) -> bool
     (if (null xs) t
       (let ((m (car xs)))
-        (and (str-in-p m allowed) (not (has seen m)) (mods-subset-uniq-p (cdr xs) allowed (put seen m t))))))
+        (and (str-in-p m allowed) (not (str-in-p m seen)) (mods-subset-uniq-p (cdr xs) allowed (cons m seen))))))
   ;; Returns t iff rank token rk is 3d, 4d, or 5d (required for TMA im2col/im2col_no_offs).
   (def- tma-im2col-rank-p ((rk str)) -> bool (str-in-p rk '("3d" "4d" "5d")))
   ;; Checks optional TMA mode (omitted=tile, tile, or im2-mode on 3d..5d), comp, & tail hints.
@@ -304,12 +317,12 @@
                             (comp str) (tail-ok (list str))) -> bool
     (cond
       ((null rest) nil)
-      ((equal (car rest) comp) (mods-subset-uniq-p (cdr rest) tail-ok (map)))
+      ((equal (car rest) comp) (mods-subset-uniq-p (cdr rest) tail-ok nil))
       ((and (not (null (cdr rest)))
             (or (equal (car rest) "tile")
                 (and (equal (car rest) im2-mode) (tma-im2col-rank-p rk)))
             (equal (nth 1 rest) comp))
-       (mods-subset-uniq-p (cdr (cdr rest)) tail-ok (map)))
+       (mods-subset-uniq-p (cdr (cdr rest)) tail-ok nil))
       (t nil)))
   ;; Returns t iff mods is an exact positional Hopper/Blackwell TMA cp[.reduce].async.bulk op
   ;; (optional .tile; load-only lead or tail .cta_group::1/::2, never both groups).
@@ -553,15 +566,19 @@
                     (ptx-mods-scan mods mods root mset kind (map) 0 0 0 0 0 0 0 0 (ptx-op-limits root)))))))
   ;; Feature floors for cvt/mma/bf16/cluster/cache/wide ops (empirically verified against ptxas 12.9 & 13.5).
   (def- ptx-floor-err-a ((root str) (mods (list str)) (v i64) (tgt str) (sm i64)) -> any
-    (let* ((fp8 (or (has-pfx-mod-p mods "e4m3") (has-pfx-mod-p mods "e5m2")))
-           (fp46 (or (has-pfx-mod-p mods "e2m1") (has-pfx-mod-p mods "e2m3") (has-pfx-mod-p mods "e3m2") (has-pfx-mod-p mods "ue8m0")))
+    (let* ((fp8 (and (str-in-p root '("cvt" "mma")) (or (has-pfx-mod-p mods "e4m3") (has-pfx-mod-p mods "e5m2"))))
+           (fp46 (and (equal root "cvt") (or (has-pfx-mod-p mods "e2m1") (has-pfx-mod-p mods "e2m3")
+                                             (has-pfx-mod-p mods "e3m2") (has-pfx-mod-p mods "ue8m0"))))
            (bw-tgt (str-in-p tgt '("sm_100a" "sm_100f" "sm_103a")))
-           (has-bf16 (or (str-in-p "bf16" mods) (str-in-p "bf16x2" mods)))
+           (has-bf16 (and (or (fx< sm 80) (str-in-p root '("cvt" "add" "sub" "mul" "setp" "tanh" "ex2" "red" "atom")))
+                          (or (str-in-p "bf16" mods) (str-in-p "bf16x2" mods))))
            (n (length mods))
            (cvt-dt (if (and (equal root "cvt") (fx>= n 2)) (nth (fx- n 2) mods) ""))
            (cvt-st (if (and (equal root "cvt") (fx>= n 2)) (nth (fx- n 1) mods) ""))
-           (evict-p (or (has-pfx-mod-p mods "L1::evict_") (has-pfx-mod-p mods "L2::evict_") (str-in-p "L1::no_allocate" mods)))
-           (l2p (or (str-in-p "L2::64B" mods) (str-in-p "L2::128B" mods) (str-in-p "L2::256B" mods))))
+           (hint-floor (or (fx< v 74) (fx< sm 80)))
+           (evict-p (and hint-floor (or (has-pfx-mod-p mods "L1::evict_") (has-pfx-mod-p mods "L2::evict_")
+                                        (str-in-p "L1::no_allocate" mods) (str-in-p "L2::cache_hint" mods)
+                                        (str-in-p "L2::64B" mods) (str-in-p "L2::128B" mods) (str-in-p "L2::256B" mods)))))
       (cond ((and fp46 (equal root "cvt") (or (fx< v 86) (not bw-tgt)))
              "Oracle 2: e2m1/e2m3/e3m2/ue8m0 cvt requires .version >= 8.6 and .target sm_100a/sm_100f/sm_103a")
             ((and fp8 (equal root "cvt")
@@ -591,7 +608,7 @@
                   (or (fx< v 78) (fx< sm 90)))
              "Oracle 2: .cluster scope / shared::cluster / mapa requires .version >= 7.8 and sm_90+")
             ((and (str-in-p "shared::cta" mods) (fx< v 78)) "Oracle 2: shared::cta requires .version >= 7.8")
-            ((and (or evict-p (str-in-p "L2::cache_hint" mods) l2p) (or (fx< v 74) (fx< sm 80)))
+            ((and evict-p hint-floor)
              "Oracle 2: L1/L2 eviction, cache_hint, and prefetch hints require .version >= 7.4 and sm_80+")
             ((and (or (equal root "fence") (str-in-p "acquire" mods) (str-in-p "release" mods)
                       (str-in-p "relaxed" mods) (str-in-p "acq_rel" mods)
@@ -718,6 +735,7 @@
                        (equal (nth 3 mods) "global")
                        (not (str-in-p "bulk" mods)) (not (has-pfx-mod-p mods "mbarrier")))))))
   ;; Counts top-level comma-separated non-empty operands in s[i..n) outside matched '{...}' and '[...]', returning -1 on malformed syntax.
+  ;; @opt-hot
   (def- count-ops-go ((s str) (i i64) (n i64) (stk (list i64)) (has-ch bool) (cnt i64)) -> i64
     (if (fx>= i n) (if (or (not (null stk)) (not has-ch)) -1 (fx+ cnt 1))
       (let ((b (byte s i)))
@@ -731,8 +749,8 @@
   (def ptx-op-count ((body str) (oe i64)) -> i64
     (let ((bn (len body)))
       (if (or (fx<= bn 0) (not (fx= (byte body (fx- bn 1)) 59))) -1
-        (let ((rest (trim-s (sub body oe (fx- bn 1)))))
-          (if (fx= (len rest) 0) 0 (count-ops-go rest 0 (len rest) nil nil 0))))))
+        (let* ((hi (fx- bn 1)) (l (sub-idx oe bn)) (lo (skip-ws body l hi 1)) (en (skip-ws body hi l -1)))
+          (if (fx>= lo en) 0 (count-ops-go body lo en nil nil 0))))))
   ;; Minimum required operand count for a validated PTX opcode (rejects operandless ld/st/mov/add/bra/etc.).
   (def ptx-min-ops ((root str) (mods (list str)) (op str)) -> i64
     (cond
@@ -770,21 +788,12 @@
     (if (and (fx> j 1) (fx>= (byte tok (fx- j 1)) 48) (fx<= (byte tok (fx- j 1)) 57))
       (reg-bank-base tok (fx- j 1)) (sub tok 0 j)))
   ;; Returns t iff every byte in s[i..n) is an ASCII hex digit.
+  ;; @opt-hot
   (def- hex-digits-p ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
       (let ((b (byte s i)))
         (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102)))
           (hex-digits-p s (fx+ i 1) n) nil))))
-  ;; Returns t iff every byte in s[i..n) is an ASCII octal digit '0'..'7'.
-  (def- oct-digits-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let ((b (byte s i)))
-        (if (and (fx>= b 48) (fx<= b 55)) (oct-digits-p s (fx+ i 1) n) nil))))
-  ;; Returns t iff every byte in s[i..n) is an ASCII binary digit '0'..'1'.
-  (def- bin-digits-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let ((b (byte s i)))
-        (if (or (fx= b 48) (fx= b 49)) (bin-digits-p s (fx+ i 1) n) nil))))
   ;; Returns the index of the first non-digit byte of s at or after i (n when s[i..n) is all digits).
   (def- digits-end ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits-end s (fx+ i 1) n) i))
@@ -816,8 +825,8 @@
                    ((and (fx> m 2) (or (fx= (byte s (fx+ st 1)) 120) (fx= (byte s (fx+ st 1)) 88)))
                     (hex-digits-p s (fx+ st 2) en))
                    ((and (fx> m 2) (or (fx= (byte s (fx+ st 1)) 98) (fx= (byte s (fx+ st 1)) 66)))
-                    (bin-digits-p s (fx+ st 2) en))
-                   (t (oct-digits-p s (fx+ st 1) en))))
+                    (bytes-in-p s (fx+ st 2) en 48 49))
+                   (t (bytes-in-p s (fx+ st 1) en 48 55))))
             (t (digits-p s st en)))))
   ;; Records one declarator item ("%name" or "%name<N>") of a ".reg .<ty>" line with O(1) bank/scalar overlap tracking.
   (def- record-reg-item ((ty str) (item str) (rtypes any)) -> any
@@ -908,11 +917,12 @@
           (if (or (pfx-p ty "v4:") (and (fx< lane 2) (pfx-p ty "v2:")))
             (sub ty 3 (len ty)) "")))))
   ;; Splits top-level comma-separated operands in s[pos..end) into a list of trimmed operand strings.
+  ;; @opt-hot
   (def split-ops-csv ((s str) (pos i64) (end i64) (acc (list str))) -> (list str)
     (let ((cm (string-find s "," pos)))
       (if (or (fx< cm 0) (fx>= cm end))
-        (reverse (cons (trim-s (sub s pos end)) acc))
-        (split-ops-csv s (fx+ cm 1) end (cons (trim-s (sub s pos cm)) acc)))))
+        (reverse (cons (trim-range s pos end) acc))
+        (split-ops-csv s (fx+ cm 1) end (cons (trim-range s pos cm) acc)))))
   ;; Returns t iff tok is a declared 32-bit int/bit register or (when allow-imm is t) a valid PTX integer immediate.
   (def- int32-op-ok-p ((tok str) (allow-imm bool) (rtypes any)) -> bool
     (if (pfx-p tok "%")
@@ -937,15 +947,16 @@
           ((equal ty "b128") 128)
           (t 0)))
   ;; Splits top-level comma-separated operands in s[pos..end) outside matched '{...}' and '[...]'.
+  ;; @opt-hot
   (def split-top-ops-go ((s str) (i i64) (st i64) (end i64) (dep i64) (acc (list str))) -> (list str)
     (if (fx>= i end)
-      (let ((seg (trim-s (sub s st end))))
+      (let ((seg (trim-range s st end)))
         (reverse (if (fx> (len seg) 0) (cons seg acc) acc)))
       (let ((b (byte s i)))
         (cond ((or (fx= b 123) (fx= b 91)) (split-top-ops-go s (fx+ i 1) st end (fx+ dep 1) acc))
               ((or (fx= b 125) (fx= b 93)) (split-top-ops-go s (fx+ i 1) st end (fx- dep 1) acc))
               ((and (fx= b 44) (fx= dep 0))
-               (split-top-ops-go s (fx+ i 1) (fx+ i 1) end 0 (cons (trim-s (sub s st i)) acc)))
+               (split-top-ops-go s (fx+ i 1) (fx+ i 1) end 0 (cons (trim-range s st i) acc)))
               (t (split-top-ops-go s (fx+ i 1) st end dep acc))))))
   ;; Returns t iff tok is a declared register of bit width w in rtypes.
   (def- reg-bits-ok-p ((tok str) (w i64) (rtypes any)) -> bool
@@ -953,14 +964,13 @@
   ;; Returns t iff every token in xs is a declared register of bit width w in rtypes.
   (def- all-reg-bits-p ((xs (list str)) (w i64) (rtypes any)) -> bool
     (cond ((null xs) t) ((reg-bits-ok-p (car xs) w rtypes) (all-reg-bits-p (cdr xs) w rtypes)) (t nil)))
+  ;; Returns the trimmed inner text of s when delimited by lo/hi, else "".
+  (def- undelim ((s str) (lo i64) (hi i64)) -> str
+    (let ((n (len s))) (if (and (fx>= n 3) (fx= (byte s 0) lo) (fx= (byte s (fx- n 1)) hi)) (trim-range s 1 (fx- n 1)) "")))
   ;; Returns inner text of a bracketed operand "[inner]" or "" if not bracketed.
-  (def unbracket ((s str)) -> str
-    (let ((n (len s)))
-      (if (and (fx>= n 3) (fx= (byte s 0) 91) (fx= (byte s (fx- n 1)) 93)) (trim-s (sub s 1 (fx- n 1))) "")))
+  (def unbracket ((s str)) -> str (undelim s 91 93))
   ;; Returns inner text of a braced operand "{inner}" or "" if not braced.
-  (def unbrace ((s str)) -> str
-    (let ((n (len s)))
-      (if (and (fx>= n 3) (fx= (byte s 0) 123) (fx= (byte s (fx- n 1)) 125)) (trim-s (sub s 1 (fx- n 1))) "")))
+  (def unbrace ((s str)) -> str (undelim s 123 125))
   ;; Returns t iff tok is a declared integer/bit register of bit width w (32, 64, or 0 for 32/64; rejects float/pred).
   (def reg-int-bits-ok-p ((tok str) (w i64) (rtypes any)) -> bool
     (let ((ty (lookup-reg-ty tok rtypes)))
@@ -969,23 +979,18 @@
                  ((fx= w 64) (str-in-p ty '("b64" "u64" "s64")))
                  ((fx= w 0) (str-in-p ty '("b32" "u32" "s32" "b64" "u64" "s64")))
                  (t nil)))))
-  ;; Returns t iff s is a bracketed base or base+offset whose base register is an integer/bit register of width w (or 32/64 when w=0).
-  (def bracket-reg-ok-p ((s str) (w i64) (rtypes any)) -> bool
+  ;; Checks a bracketed base+offset: integer/bit register of width w (32/64 when w=0), plus a symbol base when sym-ok.
+  (def- bracket-ok-p ((s str) (w i64) (rtypes any) (sym-ok bool)) -> bool
     (let ((in (unbracket s)))
       (if (fx= (len in) 0) nil
-        (let* ((pl (string-find in "+" 0))
-               (base (if (fx> pl 0) (trim-s (sub in 0 pl)) in))
-               (off-ok (or (fx< pl 0) (int-imm-p (trim-s (sub in (fx+ pl 1) (len in)))))))
-          (and off-ok (fx< (reg-lane-index base) 0) (reg-int-bits-ok-p base w rtypes))))))
-  ;; Returns t iff s is a bracketed memory operand with integer/bit reg or valid symbol base and optional int offset.
-  (def- bracket-mem-ok-p ((s str) (w i64) (rtypes any)) -> bool
-    (let ((in (unbracket s)))
-      (if (fx= (len in) 0) nil
-        (let* ((pl (string-find in "+" 0))
-               (base (if (fx> pl 0) (trim-s (sub in 0 pl)) in))
-               (off-ok (or (fx< pl 0) (int-imm-p (trim-s (sub in (fx+ pl 1) (len in)))))))
+        (let* ((pl (string-find in "+" 0)) (base (if (fx> pl 0) (trim-range in 0 pl) in))
+               (off-ok (or (fx< pl 0) (int-imm-p (trim-range in (fx+ pl 1) (len in))))))
           (and off-ok (fx< (reg-lane-index base) 0)
-               (or (reg-int-bits-ok-p base w rtypes) (valid-sym-ident-p base)))))))
+               (or (reg-int-bits-ok-p base w rtypes) (and sym-ok (valid-sym-ident-p base))))))))
+  ;; Returns t iff s is a bracketed base or base+offset whose base register is an integer/bit register of width w.
+  (def bracket-reg-ok-p ((s str) (w i64) (rtypes any)) -> bool (bracket-ok-p s w rtypes nil))
+  ;; Returns t iff s is a bracketed memory operand with integer/bit reg or valid symbol base and optional int offset.
+  (def- bracket-mem-ok-p ((s str) (w i64) (rtypes any)) -> bool (bracket-ok-p s w rtypes t))
   ;; Validates exact operand arity, positions, brackets/braces, and integer/bit register classes for every tcgen05 form.
   (def tcgen05-ops-err ((mods (list str)) (body str) (oe i64) (rtypes any)) -> any
     (let* ((subop (if (null mods) "" (car mods)))
@@ -1136,6 +1141,10 @@
           (t (has-cluster-sreg-op-p (cdr ops)))))
   ;; Validates exact operands and target floors for setmaxnreg, barrier.cluster, fence, mapa, remote mbarrier.arrive, and special registers.
   (def extra-ops-err ((root str) (mods (list str)) (body str) (oe i64) (rtypes any) (v i64) (sm i64)) -> any
+    ;; Only cluster special registers and five roots can fail here; do not split operands for the rest.
+    (if (not (or (str-in-p root '("setmaxnreg" "barrier" "fence" "mapa" "mbarrier"))
+                 (and (equal root "mov") (fx= (length mods) 1))
+                 (and (or (fx< v 78) (fx< sm 90)) (fx>= (string-find body "%cluster_" 0) 0)))) nil
     (let* ((ops (split-top-ops-go body oe oe (fx- (len body) 1) 0 nil))
            (nops (length ops)))
       (cond
@@ -1173,7 +1182,7 @@
            (if (and (fx> sb 0) (fx> want 0) (not (fx= sb want)))
              (cat "Oracle 2: mov." (car mods) " special register width mismatch: " body)
              nil)))
-        (t nil))))
+        (t nil)))))
   ;; Returns t iff every token in xs satisfies intw-op-ok-p for bit width bits.
   (def- all-intw-ops-p ((xs (list str)) (bits i64) (allow-imm bool) (rtypes any)) -> bool
     (cond ((null xs) t)
