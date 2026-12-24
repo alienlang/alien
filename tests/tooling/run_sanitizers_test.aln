@@ -472,6 +472,8 @@
                             (art wd t0 "am_core_leaf_s.o"))
           (alien-s-leaf-job (cat (tier-name t0) " touch am_core_aot_leaf_s.o") "lib/touch/am_core_aot_leaf_s.aln"
                             (art wd t0 "am_core_aot_leaf_s.o"))
+          (alien-s-leaf-job (cat (tier-name t0) " touch am_codec_leaf_s.o") "ext/touch/core/am_codec_leaf_s.aln"
+                            (art wd t0 "am_codec_leaf_s.o"))
           (alien-s-leaf-job (cat (tier-name t0) " touch am_core_reload_leaf_s.o") "lib/touch/am_core_reload_leaf_s.aln"
                             (art wd t0 "am_core_reload_leaf_s.o"))
           (touch-kernel-job wd t0 "am_layout_leaf_s")
@@ -534,7 +536,7 @@
                                        (art wd t0 "am_core_reload_leaf_s.o") (art wd t0 "am_layout_leaf_s.o")
                                        (art wd t0 "am_reconcile_leaf_s.o")
                                        (art wd t0 "am_reload_leaf_s.o")
-                                       (art wd t0 "am_vm_leaf_s.o")
+                                       (art wd t0 "am_vm_leaf_s.o") (art wd t0 "am_codec_leaf_s.o")
                                        "-lm" "-o" (art wd t0 "test_r79_aot_str_pool_c")))))
          nil nil 300)))
 
@@ -557,7 +559,7 @@
                                                          (art wd t0 "am_reconcile_leaf_s.o")
                                                          (art wd t0 "am_reload_leaf_s.o")
                                                          (art wd t0 "am_vm_leaf_s.o")
-                                                         "-lm" "-o" (art wd t0 h))))))
+                                                         (art wd t0 "am_codec_leaf_s.o") "-lm" "-o" (art wd t0 h))))))
                    nil nil 300)
               acc)))))
 

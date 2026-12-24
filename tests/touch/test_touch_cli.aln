@@ -276,12 +276,17 @@
          (vf (if (= (at df 0) 0)
                (sh/exec-cmd (list "./build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                   "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vm-o) "")
-               df)))
-    (if (not (= (at vf 0) 0))
-      vf
+               df))
+         (codec-o (cat out "_codec_leaf_s.o"))
+         (cf (if (= (at vf 0) 0)
+               (sh/exec-cmd (list "./build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+                                  "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec-o) "")
+               vf)))
+    (if (not (= (at cf 0) 0))
+      cf
       (sh/exec-cmd (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                  "-DAM_TEST_WITH_POSIX" "-Iext/touch/core")
-                           (list obj "tests/touch/touch_test_abi.c" core-o aot-o rl-o lay-o rec-o delta-o vm-o)
+                           (list obj "tests/touch/touch_test_abi.c" core-o aot-o rl-o lay-o rec-o delta-o codec-o vm-o)
                            (core-sources) (list "-o" out)) ""))))
 
 ;; Release guard, -O1 parity build, hardening suite (malformed AMBC -22, FIFO key, 16-RST eviction,

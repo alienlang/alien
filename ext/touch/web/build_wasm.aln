@@ -348,6 +348,8 @@
 ;; holds (tuple clang21-sha clang23-sha), and bodies() requires ONE coherent
 ;; toolchain column to match every witnessed function (no mixed-version blends).
 ;; Re-audit changed instructions before updating any compiler/core witness.
+;; Both lay_fill columns cover the am_codec leaf link: locals and byte reloads move; the depth guard, self call
+;; and stack bound do not.
 (def- linked-witnesses ((dev bool)) -> (map str (tuple str str))
   (if dev
     (map "conf_val" (tuple "4bdc5ed96d5274a159ad1970d338cb14a56ad8dd893af463f6881800cc554349"
@@ -364,8 +366,8 @@
                                "03c12023c7beba0ec54fea7b657a91450005d04e8f2c0518e87a3cbf3d8bba7a")
          "lay_assign_w" (tuple "4e8b4aff80e86497d20efa7fd427558c30a600d133752cbc2ace617957230cd8"
                                "4e8b4aff80e86497d20efa7fd427558c30a600d133752cbc2ace617957230cd8")
-         "lay_fill" (tuple "2b831f543c2f5b203db0caf8876f7e0da9d42af6e4c47d31854e02db2689b033"
-                           "379904b54103e6e8767243f9677523e09b4141f27834c5caa0a505d40cc92621")
+         "lay_fill" (tuple "6dd302a5d35b1fa465cd7e68f5a9eefd6e89cc026a45a9145efc73fdc89b201f"
+                           "508cfc10858a729fefb7c4dd5bc51a72769702cf0c5f73afee572fc4ab61ef38")
          "lay_intrinsic" (tuple "b388c85e8134e033890b6b23c120690de7d7b54f7888dd0a1f1ae2787466ca13"
                                 "90493643d46bb2b43dd709bf21234d524eb5d19cb99664b7af2050e982242171")
          "mig_synth_default" (tuple "c12794bdb9fca09f39df3649852bafd79c924d980d31a517bbfde33df1e0a8df"
@@ -386,8 +388,8 @@
                                "03c12023c7beba0ec54fea7b657a91450005d04e8f2c0518e87a3cbf3d8bba7a")
          "lay_assign_w" (tuple "4e8b4aff80e86497d20efa7fd427558c30a600d133752cbc2ace617957230cd8"
                                "4e8b4aff80e86497d20efa7fd427558c30a600d133752cbc2ace617957230cd8")
-         "lay_fill" (tuple "cb5f35cf12b0a7019f02f12ff6436f500b122d4396f083566ba63ffed62ea422"
-                           "533a12087b5b558359154a68933a1629b34f3281ef54383ff4e7654a9c8d06f1")
+         "lay_fill" (tuple "d7f0a52aa117cdc0e43134b38c42ed72662a8d26ce9f68a8697a2b21a1b9a9fd"
+                           "7fae0004f110aed8e7260a9a83622a5e8faeeb3a522703c8b5c5079b80f0fdb2")
          "lay_intrinsic" (tuple "b388c85e8134e033890b6b23c120690de7d7b54f7888dd0a1f1ae2787466ca13"
                                 "90493643d46bb2b43dd709bf21234d524eb5d19cb99664b7af2050e982242171")
          "rec_postorder_from" (tuple "51ae65a48e1868a9461c0f214e6cd5792aa0031db95bcd6f456cf017c27edb6e"
@@ -453,7 +455,7 @@
   (list (tuple "am_layout.c" "dd1352dfdd883eccd3b54dd0e6695627d9a298fd7ec20f41c1cee2153bea06a5")
         (tuple "am_reconcile.c" "96d0e74ee775075c5114467a252bc2d2f170d9509239d09eea131dae17aa1fd1")
         (tuple "am_vm.c" "93ca037c55b53e2acf678071a24a731d8a53651a8a84b9e545e372f51fea6568")
-        (tuple "am_codec.c" "212b1116693c816c1a37202ff7c8ae73ab5fad7ef1686edcd68e28af8add12ca")
+        (tuple "am_codec.c" "b7cd4e71c670c6b0dcfded35d19913419bf640f686f25658935e4c36f8a497d3")
         (tuple "am_reload.c" "54345c1ca672f543ede63373148aa1258fcbc2644c348521b2b94b82056d05f0")))
 
 ;; Reject unreviewed source drift before relying on any finite recursion bound.
@@ -656,7 +658,8 @@
 
 ;; Keep the VM and AOT core lists identical.
 (def- core-leaves ((alien str) (core str) (tmp str)) -> (list str) !exec
-  (list (core-leaf alien core tmp "am_layout_leaf_s") (core-leaf alien core tmp "am_reconcile_leaf_s")))
+  (list (core-leaf alien core tmp "am_layout_leaf_s") (core-leaf alien core tmp "am_reconcile_leaf_s")
+        (core-leaf alien core tmp "am_codec_leaf_s")))
 
 ;; Dev-only patch validation must not enter the release or AOT-core links.
 (def- reload-leaf ((alien str) (core str) (tmp str)) -> (list str) !exec

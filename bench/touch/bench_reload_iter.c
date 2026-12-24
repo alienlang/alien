@@ -22,14 +22,14 @@
  * shim ONLY; it uses the host-side mutual-HMAC helpers to produce a valid
  * request every trial so the timing reflects the actual work.
  * Build:
- *   Compile the am_ios, am_core, am_core_aot, am_core_reload, am_anim, am_layout, am_reload, am_reconcile
- *   and am_vm leaves with `build/alien --alien-s --hidden --target x86-64-linux -O2 --verify-ir`.
+ *   Compile the am_ios, am_core, am_core_aot, am_core_reload, am_anim, am_codec, am_layout, am_reload,
+ *   am_reconcile and am_vm leaves with `build/alien --alien-s --hidden --target x86-64-linux -O2 --verify-ir`.
  *   clang -std=c11 -O2 -Wall -Wextra -Werror \
  *     -Iext/touch/core -Iext/touch/ios \
  *     bench/touch/bench_reload_iter.c ext/touch/core/am_*.c \
  *     ext/touch/ios/am_ios_reconciler.c ext/touch/ios/AMUIKitMockRuntime.c \
  *     am_ios_leaf_s.o am_core_leaf_s.o am_core_aot_leaf_s.o am_core_reload_leaf_s.o \
- *     am_anim_leaf_s.o am_layout_leaf_s.o am_reload_leaf_s.o \
+ *     am_anim_leaf_s.o am_codec_leaf_s.o am_layout_leaf_s.o am_reload_leaf_s.o \
  *     am_reconcile_leaf_s.o am_vm_leaf_s.o -o bench-reload-iter
  */
 #define _POSIX_C_SOURCE 200809L

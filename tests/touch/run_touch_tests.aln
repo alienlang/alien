@@ -252,7 +252,8 @@
 ;; Compile the hidden core leaves once per scratch dir for the host.
 (def- core-leaf-objs ((dir str)) -> (list str) (!io !exec !fs-ro)
   (let ((o (cat dir "/am_core_leaf_s.o")) (ao (cat dir "/am_core_aot_leaf_s.o"))
-        (lo (cat dir "/am_layout_leaf_s.o")) (rec (cat dir "/am_reconcile_leaf_s.o")))
+        (lo (cat dir "/am_layout_leaf_s.o")) (rec (cat dir "/am_reconcile_leaf_s.o"))
+        (co (cat dir "/am_codec_leaf_s.o")))
     (if (sh/file-p o) nil
       (run "Compile core Typed Alien-S leaf"
         (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
@@ -267,7 +268,11 @@
       (run "Compile reconcile Typed Alien-S leaf"
         (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
               "--file" "ext/touch/core/am_reconcile_leaf_s.aln" "--out-obj" rec)))
-    (list o ao lo rec)))
+    (if (sh/file-p co) nil
+      (run "Compile codec Typed Alien-S leaf"
+        (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-Os" "--verify-ir"
+              "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" co)))
+    (list o ao lo rec co)))
 
 ;; Compile the dev-only authentication and delta validation leaves once per scratch dir.
 (def- core-reload-leaf-objs ((dir str)) -> (list str) (!io !exec !fs-ro)
@@ -843,6 +848,7 @@
       "lib/touch/am_core_reload_leaf_s.aln"
       "ext/touch/core/am_reload_leaf_s.aln"
       "ext/touch/core/am_anim_leaf_s.aln"
+      "ext/touch/core/am_codec_leaf_s.aln"
       "ext/touch/core/am_layout_leaf_s.aln"
       "ext/touch/core/am_reconcile_leaf_s.aln"
       "ext/touch/core/am_vm_leaf_s.aln"
@@ -855,6 +861,7 @@
       "lib/touch/gen_proto_ids.aln"
       "tests/touch/leaf_s/test_core_leaf_s.aln"
       "tests/touch/leaf_s/test_reload_leaf_s.aln"
+      "tests/touch/leaf_s/test_codec_leaf_s.aln"
       "tests/touch/leaf_s/test_anim_leaf_s.aln"
       "tests/touch/leaf_s/leaf_obj_audit.aln"
       "tests/touch/leaf_s/test_layout_leaf_s.aln"
@@ -1545,7 +1552,7 @@
 (def- ambp-stream-alien () -> (list str)
   (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/unit/test_ambp_stream.aln"))
 
-;; Checks whether assembly text references bare or Mach-O-prefixed libc memcpy/memcmp symbols.
+;; Checks whether assembly text references bare or Mach-O-prefixed libc memcpy/memcmp/memmove symbols.
 (def- asm-has-libc-mem? ((asm str)) -> bool
   (or (>= (string-find asm "\tmemcpy" 0) 0)
       (>= (string-find asm " memcpy" 0) 0)
@@ -1554,7 +1561,11 @@
       (>= (string-find asm "\tmemcmp" 0) 0)
       (>= (string-find asm " memcmp" 0) 0)
       (>= (string-find asm "\t_memcmp" 0) 0)
-      (>= (string-find asm " _memcmp" 0) 0)))
+      (>= (string-find asm " _memcmp" 0) 0)
+      (>= (string-find asm "\tmemmove" 0) 0)
+      (>= (string-find asm " memmove" 0) 0)
+      (>= (string-find asm "\t_memmove" 0) 0)
+      (>= (string-find asm " _memmove" 0) 0)))
 
 ;; Verify -Os AOT-only C11 builds (default, -DAM_NATIVE_OUTLINE_HELPERS, and mixed -O2/-Os link) under -Wmissing-prototypes.
 (def- aot-only-os-gate ((dir str) (cc str) (core-ios (list str))) -> i64 (!io !exec !fs-ro)
@@ -1598,7 +1609,10 @@
          (neg-ok (and (asm-has-libc-mem? "\tcall\tmemcpy@PLT\n")
                       (asm-has-libc-mem? "\tbl _memcpy\n")
                       (asm-has-libc-mem? "\tb\t_memcmp\n")
-                      (not (asm-has-libc-mem? "\tcall\tam_memcpy.isra.0\n"))))
+                      (asm-has-libc-mem? "\tjmp\tmemmove@PLT\n")
+                      (asm-has-libc-mem? "\tbl _memmove\n")
+                      (not (asm-has-libc-mem? "\tcall\tam_memcpy.isra.0\n"))
+                      (not (asm-has-libc-mem? "\tcall\tam_memmove.isra.0\n"))))
          (r4
            (cond
              ((not neg-ok)
@@ -1608,7 +1622,7 @@
              ((= c4 0)
               (if (asm-has-libc-mem? (read-file fs-s))
                 (progn
-                  (print "[FAIL] freestanding -Os am_codec.c referenced libc memcpy/memcmp")
+                  (print "[FAIL] freestanding -Os am_codec.c referenced libc memcpy/memcmp/memmove")
                   1)
                 0))
              (t c4))))
@@ -1793,17 +1807,22 @@
                         1))
                   (cl-o (cat dir "/am_core_leaf_s_a64.o"))
                   (al-o (cat dir "/am_core_aot_leaf_s_a64.o"))
+                  (codec-o (cat dir "/am_codec_leaf_s_a64.o"))
                   (c5b (if (= c5 0)
                          (+ (run "Compile am_core_leaf_s.aln (AArch64)"
                               (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux" "-O2" "--verify-ir"
                                     "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" cl-o))
                             (run "Compile am_core_aot_leaf_s.aln (AArch64)"
                               (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux" "-O2" "--verify-ir"
-                                    "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" al-o)))
+                                    "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" al-o))
+                            (run "Compile am_codec_leaf_s.aln (AArch64)"
+                              (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux" "-Os" "--verify-ir"
+                                    "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec-o)))
                          1))
                   (lk (if (= c5b 0)
                         (run "Link test_arm64_struct_vec_parity (AArch64 static)"
-                          (list lld "-static" "--gc-sections" "-e" "_start" drv-o a64-o c11-o vm-o cd-o rt-o cl-o al-o "-o" bin))
+                          (list lld "-static" "--gc-sections" "-e" "_start"
+                                drv-o a64-o c11-o vm-o cd-o rt-o cl-o al-o codec-o "-o" bin))
                         1))
                   (qr (if (= lk 0)
                         (run "Run test_arm64_struct_vec_parity under qemu-aarch64"
@@ -1875,6 +1894,8 @@
                (list "build/alien-run" "--no-cache" "tests/touch/test_wave2_aot_reload.aln" wave2-aot)))
          (f7c (run "Core Typed Alien-S leaf 5-target/ABI/sanitizer suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_core_leaf_s.aln")))
+         (fcodec (run "Codec leaf parity and exact-exit mutants"
+                   (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_codec_leaf_s.aln")))
          (f7d (run "am_anim slot-pool Typed Alien-S leaf 8-target/ABI/sanitizer/qemu/Wasm32 suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_anim_leaf_s.aln")))
          (f7e (run "am_layout flex and wrap placement Typed Alien-S leaf suite"
@@ -1896,7 +1917,7 @@
          (f26 (diff-reload-suite r15))
          (f28 (run "R80 ARM64 AOT Milestone 4 adversarial fuzz"
                 (list "build/alien-run" "--no-cache" "tests/touch/aot/test_r80_arm64_m4_fuzz.aln" (cat root "/r80_arm64_m4")))))
-    (+ f4 f5 f7c f7d f7e f7f f7g f7h f9 f10 f11 f14 f24 f26 f28)))
+    (+ fcodec f4 f5 f7c f7d f7e f7f f7g f7h f9 f10 f11 f14 f24 f26 f28)))
 
 ;; Shard 4 (disjoint scratch root/r15_s4, root/r48_s4, root/s4_sub): parity, UI v1, MVC, inc_compile, anim, layout_v2, DB.
 ;; Disjointness invariant: root/assets is written ONLY by emit-fixtures before any shard starts and read-only thereafter;

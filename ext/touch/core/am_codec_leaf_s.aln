@@ -1,0 +1,106 @@
+;;; AlienTouch AMEV v1 event admission and byte grammars shared by native widgets.
+
+;; Fixed-width prefix of AmEvRec; its string pointer crosses the ABI separately.
+(struct-layout AmCodecEvent
+  (kind u8)
+  (str_len u16)
+  (target_node_id u32)
+  (handler_id u32)
+  (timestamp_ms u32)
+  (arg0 i64)
+  (arg1 i32)
+  (arg2 i32)
+  (arg3 i32)
+  (arg4 i32)
+  (arg1_u u32)
+  (arg3_u u32)
+  (arg4_u u32)
+  (aux_seq u32))
+
+;; Share one byte loop for IDs (0), routes (1) and NUL detection (2); mode values are pinned in C.
+(def am_codec_s_scan ((s (slice u8)) (limit i64) (mode i64)) -> i64
+  (if (or (slice-null? s) (u> mode 2)) (return 0))
+  (let ((i i64 0) (prev i64 0))
+    (if (= mode 1)
+      (progn
+        (if (or (<= (len s) 0) (> (len s) 2048) (!= (at s 0) 47)) (return 0))
+        (if (= (len s) 1) (return 1))
+        (set! i 1)
+        ;; The first slash cannot be followed by another slash.
+        (set! prev 47))
+      (if (and (= mode 0) (or (<= (len s) 0) (> (len s) limit))) (return 0)))
+    (while (< i (len s))
+      (let ((c i64 (at s i)))
+        (if (= mode 2)
+          (if (= c 0) (return 1))
+          (progn
+            (if (= c 47)
+              (if (or (= mode 0) (= prev 47)) (return 0))
+              (if (not (or (= c 95) (= c 45) (u<= (- c 48) 9)
+                           (if (= mode 0) (= c 46) (u<= (- c 65) 25))
+                           (u<= (- c 97) 25))) (return 0)))
+            (set! prev c))))
+      (set! i (+ i 1)))
+    (return (if (or (= mode 2) (= prev 47)) 0 1))))
+
+;; The requested axis must have the right sign and dominate the other by 2:1.
+(def- am-codec-swipe ((dir i64) (x i64) (y i64) (ms i64)) -> i64
+  (if (or (u> (- dir 1) 3) (u> (- ms 1) 499)) (return -1))
+  (let* ((axis i64 (if (<= dir 2) x y))
+         (cross i64 (if (<= dir 2) y x))
+         (primary i64 (if (= (bit-and dir 1) 1) (- 0 axis) axis))
+         (other i64 (if (< cross 0) (- 0 cross) cross)))
+    (if (or (< primary 768) (< primary (+ other other))) (return -1))
+    (return 0)))
+
+;; Check per-kind fields after profile, string admission and UTF-8 have passed in the decoder.
+(def am_codec_s_event ((r (slice u8)) (s (slice u8)) (profile i64)) -> i64
+  (if (or (slice-null? r) (< (len r) (sizeof AmCodecEvent))) (return -1))
+  (let* ((kind i64 (field-get AmCodecEvent kind r 0))
+         (mask i64 (shl 1 kind)) (aux i64 (field-get AmCodecEvent aux_seq r 0)))
+    (if (u> kind 19) (return -1))
+    ;; Only VIEWPORT, SCROLL and INSETS use aux_seq.
+    (if (and (= (bit-and mask 0x2042) 0) (!= aux 0)) (return -1))
+    ;; Legacy permits arbitrary targets and arguments for LONG_PRESS, NAV_POP, TIMER and EFFECT_RESULT.
+    (if (and (= profile 0) (!= (bit-and mask 0x388) 0)) (return 0))
+    (let ((node i64 (field-get AmCodecEvent target_node_id r 0))
+          (handler i64 (field-get AmCodecEvent handler_id r 0)))
+      ;; VIEWPORT, NAV_POP, TIMER, EFFECT_RESULT, INSETS, DEEP_LINK and LIFECYCLE are global.
+      (if (and (!= (bit-and mask 0x86382) 0) (!= (bit-or node handler) 0)) (return -1))
+      ;; LONG_PRESS, SWIPE, REFRESH, PINCH, PAN, DOUBLE_TAP and NATIVE_EVENT are bound.
+      (if (and (!= (bit-and mask 0x79808) 0) (or (= node 0) (= handler 0))) (return -1)))
+    (let ((a i64 (field-get AmCodecEvent arg0 r 0))
+          (b i64 (field-get AmCodecEvent arg1 r 0))
+          (c i64 (field-get AmCodecEvent arg2 r 0))
+          (e i64 (field-get AmCodecEvent arg4_u r 0)))
+      ;; SWIPE, PAN and DOUBLE_TAP use a signed 30-bit q4 horizontal coordinate.
+      (if (and (!= (bit-and mask 0x30800) 0) (!= (shr (+ a 536870912) 30) 0)) (return -1))
+      ;; SCROLL, SWIPE, PINCH, PAN and DOUBLE_TAP use a signed q4 vertical coordinate.
+      (if (and (!= (bit-and mask 0x38840) 0) (!= (shr (+ c 536870912) 30) 0)) (return -1))
+      (if (!= (bit-and mask 0x2002) 0)
+        (progn
+          (if (or (u> (- aux 1) 4294967038)
+                  (!= (shr (bit-or (bit-or b c) (field-get AmCodecEvent arg3 r 0)) 29) 0)) (return -1))
+          (if (= kind 1)
+            (if (or (u> (- a 16) 112) (u> e 536870911)) (return -1))
+            (if (!= (bit-or a e) 0) (return -1)))))
+      ;; These records reserve arg4 rather than carrying phase, timing or geometry.
+      (if (and (!= (bit-and mask 0xe5088) 0) (!= e 0)) (return -1))
+      (if (and (!= (bit-and mask 0x18000) 0) (u> e 3)) (return -1))
+      (if (and (= kind 6) (or (u> a 1099511627776) (< b 0))) (return -1))
+      (if (and (= kind 5) (u> b 1)) (return -1))
+      (if (and (= kind 15) (or (u> (- a 16) 4080) (!= (shr (+ b 536870912) 30) 0))) (return -1))
+      (if (and (= kind 17) (!= b 0)) (return -1))
+      (if (and (= kind 7) (or (!= (bit-or a c) 0) (u>= b 8))) (return -1))
+      (if (and (!= (bit-and mask 0x81008) 0) (!= (bit-or b c) 0)) (return -1))
+      (if (and (= kind 12) (u> (- a 1024) 536869887)) (return -1))
+      (if (and (= kind 19) (u> a 4)) (return -1))
+      (if (and (= kind 3) (!= a 0)) (return -1))
+      ;; After the string admission check, only NATIVE_EVENT and DEEP_LINK inspect the span here.
+      (if (and (= kind 14)
+               (or (!= (bit-or (bit-or a b) c) 0) (= (call-leaf am_codec_s_scan s 0 1) 0))) (return -1))
+      (if (and (= kind 18)
+               (or (!= (shr (+ a 2147483648) 32) 0) (> (len s) 4096)
+                   (!= (call-leaf am_codec_s_scan s 0 2) 0))) (return -1))
+      (if (= kind 11) (return (call-leaf am-codec-swipe b a c e)))
+      (return 0))))

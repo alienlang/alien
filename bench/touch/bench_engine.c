@@ -13,16 +13,15 @@
  * byte-for-byte identical traces for every workload tested here.
  *
  * Build:
- *   Compile the am_ios, am_core, am_core_aot, am_core_reload, am_anim, am_layout, am_reconcile and am_vm
- *   leaves with `build/alien --alien-s --hidden --target x86-64-linux -O2 --verify-ir`, and the
+ *   Compile the am_ios, am_core, am_core_aot, am_core_reload, am_anim, am_codec, am_layout, am_reconcile
+ *   and am_vm leaves with `build/alien --alien-s --hidden --target x86-64-linux -O2 --verify-ir`, and the
  *   am_reload leaf with the same command at `-Os`.
  *   clang -std=c11 -O2 -Wall -Wextra -Werror \
  *     -Iext/touch/core -Iext/touch/ios \
- *     bench/touch/bench_engine.c \
- *     ext/touch/core/am_*.c \
+ *     bench/touch/bench_engine.c ext/touch/core/am_*.c \
  *     ext/touch/ios/am_ios_reconciler.c ext/touch/ios/AMUIKitMockRuntime.c \
  *     am_ios_leaf_s.o am_core_leaf_s.o am_core_aot_leaf_s.o am_core_reload_leaf_s.o \
- *     am_anim_leaf_s.o am_layout_leaf_s.o am_reload_leaf_s.o \
+ *     am_anim_leaf_s.o am_codec_leaf_s.o am_layout_leaf_s.o am_reload_leaf_s.o \
  *     am_reconcile_leaf_s.o am_vm_leaf_s.o -o bench-engine
  *
  *   (add -DALIEN_TOUCH_RELEASE to compile the Alien AOT arm's release build;

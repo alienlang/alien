@@ -315,10 +315,15 @@
          (vf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                 "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vm-o) ""))
          (_ (check (= (at vf 0) 0) (cat "Wave 1C am_vm_leaf_s compile failed: " (at vf 2))))
+         (codec-o (cat dir "/am_codec_leaf_s.o"))
+         (cf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+                                "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec-o) ""))
+         (_ (check (= (at cf 0) 0) (cat "Wave 1C am_codec_leaf_s compile failed: " (at cf 2))))
          (common (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
                        "ext/touch/core/am_layout.c" "ext/touch/core/am_layout_v2.c"
                        "ext/touch/core/am_primitives.c" "ext/touch/core/am_reconcile.c"
-                       "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c" core-o aot-o rl-o lay-o rec-o delta-o vm-o))
+                       "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"
+                       core-o aot-o rl-o lay-o rec-o delta-o codec-o vm-o))
          (_ (write-file c-p (c11-amdp-tape-probe-src)))
          (comp (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Iext/touch/core" c-p "ext/touch/core/am_reload.c")
                                     (append common (list "-o" bin-p))) ""))
