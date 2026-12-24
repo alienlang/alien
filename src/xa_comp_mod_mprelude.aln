@@ -37,8 +37,8 @@
           (xa-xao-scan-mod-exps (string-downcase (str (nth 1 f))) (cdr (cdr f)) acc))
         (xa-xao-unit-mod-exports (cdr forms) acc)))))
 
-;; Build the per-unit mangling map (`name -> __xam_p<uid>_<name>`) for pure private helpers (`def-`/`defun-local`).
-(def- xa-xao-collect-priv-rmap (forms uid rmap)
+;; Build the per-unit mangling map (`name -> __xam_p<uid>_<name>`) for pure private (`pub-p = nil`) or public (`pub-p = t`) defs.
+(def- xa-xao-collect-rmap (forms uid pub-p rmap)
   (if (null (pairp forms))
     rmap
     (let* ((f (car forms))
@@ -47,14 +47,14 @@
                  nil)))
       (if (not (null fn))
         (let ((hn (string-downcase (str (car f)))))
-          (if (or (equal hn "def-") (equal hn "defun-local"))
+          (if (if pub-p (or (equal hn "def") (equal hn "defun")) (or (equal hn "def-") (equal hn "defun-local")))
             (let* ((sig (xa-split-defun-sig (cdr (cdr (cdr f))))) (nm (string-downcase (str fn))))
               (if (nth 2 sig)
-                (xa-xao-collect-priv-rmap (cdr forms) uid rmap)
+                (xa-xao-collect-rmap (cdr forms) uid pub-p rmap)
                 (let ((mangled (sym (cat "__xam_p" (cat (str uid) (cat "_" nm))))))
-                  (xa-xao-collect-priv-rmap (cdr forms) uid (xa-avl-put nm mangled rmap)))))
-            (xa-xao-collect-priv-rmap (cdr forms) uid rmap)))
-        (xa-xao-collect-priv-rmap (cdr forms) uid rmap)))))
+                  (xa-xao-collect-rmap (cdr forms) uid pub-p (xa-avl-put nm mangled rmap)))))
+            (xa-xao-collect-rmap (cdr forms) uid pub-p rmap)))
+        (xa-xao-collect-rmap (cdr forms) uid pub-p rmap)))))
 
 ;; CPS helper alpha-renaming elements of a proper or dotted list during cross-unit XAO macro prelude mangling.
 (def- xa-xao-arw-list (xs rmap lex kstk)
@@ -280,25 +280,6 @@
 (def- xa-xao-mac-exported-p (mf mod-exps)
   (let* ((mnm (string-downcase (str (nth 1 mf)))) (sl (string-find mnm "/" 0)))
     (if (< sl 0) t (not (null (xa-avl-get mnm mod-exps))))))
-
-;; Build the mangling map (`name -> __xam_p<uid>_<name>`) for pure public functions across XAO units.
-(def- xa-xao-collect-pub-rmap (forms uid rmap)
-  (if (null (pairp forms))
-    rmap
-    (let* ((f (car forms))
-           (fn (if (and (pairp f) (xa-asm-proper-list-p f) (symbolp (car f)) (>= (xa-list-len f) 4))
-                 (xa-def-hdr-name (nth 1 f))
-                 nil)))
-      (if (not (null fn))
-        (let ((hn (string-downcase (str (car f)))))
-          (if (or (equal hn "def") (equal hn "defun"))
-            (let* ((sig (xa-split-defun-sig (cdr (cdr (cdr f))))) (nm (string-downcase (str fn))))
-              (if (nth 2 sig)
-                (xa-xao-collect-pub-rmap (cdr forms) uid rmap)
-                (let ((mangled (sym (cat "__xam_p" (cat (str uid) (cat "_" nm))))))
-                  (xa-xao-collect-pub-rmap (cdr forms) uid (xa-avl-put nm mangled rmap)))))
-            (xa-xao-collect-pub-rmap (cdr forms) uid rmap)))
-        (xa-xao-collect-pub-rmap (cdr forms) uid rmap)))))
 
 ;; Copy entries for `ks` from one AVL map into another.
 (def- xa-xao-merge-avl-keys (ks src dst)
@@ -578,8 +559,8 @@
                         (xa-mod-ifm-mods (xa-xao-other-mod-metas u0 outer-mods nil) nil)
                         nil))
            (um0 (if hasm (xa-mod-enforce-privs (xa-expand-modules-with-mods-opt u0 outer-types seed-mods nil)) u0))
-           (priv-rmap (xa-xao-collect-priv-rmap um0 uid nil))
-           (pub-rmap1 (xa-xao-collect-pub-rmap um0 uid pub-rmap)))
+           (priv-rmap (xa-xao-collect-rmap um0 uid nil nil))
+           (pub-rmap1 (xa-xao-collect-rmap um0 uid t pub-rmap)))
       (xa-xao-pass1a-units (cdr units) (+ uid 1) pub-rmap1
         (xa-cl5 uid mod-exps um0 priv-rmap hasm uinfo-acc) outer-types outer-mods))))
 
@@ -676,7 +657,7 @@
                                 (let ((pal (cdr (xa-xao-collect-pub-aliases sib-h pub-raw nil nil))))
                                   (xa-append-fast (xa-air-opt-par-strip-idx sib-h nil) (xa-xao-strip-alias-defs pal nil)))))
                    (um (xa-xao-expand-priv-mod-macs-with um0 mod-exps sib-forms))
-                   (priv-rmap1 (if (eq um um0) priv-rmap0 (xa-xao-collect-priv-rmap um uid nil))))
+                   (priv-rmap1 (if (eq um um0) priv-rmap0 (xa-xao-collect-rmap um uid nil nil))))
               (xa-xao-pass1b-wave (cdr uinfos) pub-rmap0 hmap tmap pub-raw pending force pend-acc t
                 (xa-cl5 uid mod-exps um priv-rmap1 hasm acc)))))))))
 
@@ -685,7 +666,7 @@
   (if (null uinfos)
     (cons pub-rmap (reverse acc))
     (let* ((ui (car uinfos)) (uid (nth 0 ui)) (um (nth 2 ui)))
-      (xa-xao-pass1b-finish (cdr uinfos) (xa-xao-collect-pub-rmap um uid pub-rmap)
+      (xa-xao-pass1b-finish (cdr uinfos) (xa-xao-collect-rmap um uid t pub-rmap)
         (xa-cl4 uid (nth 1 ui) um (nth 3 ui) acc)))))
 
 ;; Iterate Pass-1b waves in dependency order, re-indexing expanded supplier helpers between waves so a private macro
@@ -963,29 +944,6 @@
         (xa-xao-pick-top-calls (cdr forms) mgset (cons f acc))
         (xa-xao-pick-top-calls (cdr forms) mgset acc)))))
 
-;; Validate and collect exported `defmacro` forms produced by expanding macro-generating calls in a unit.
-(def- xa-xao-pick-gen-macs (forms uid mod-exps rmap mset acc)
-  (if (null forms)
-    (cons mset acc)
-    (let ((f (car forms)))
-      (if (xa-umac-form-is-defmacro-p f)
-        (if (or (null (xa-asm-proper-list-p f)) (< (xa-list-len f) 4) (null (symbolp (nth 1 f))))
-          (error "Malformed defmacro: expected (defmacro name (params...) body...)")
-          (let* ((mnm (string-downcase (str (nth 1 f)))) (body (cdr (cdr (cdr f)))))
-            (cond
-              ((xa-umac-reserved-p mnm) (error (cat "Cannot define defmacro with reserved name: " mnm)))
-              ((not (null (xa-avl-get mnm mset))) (error (cat "Duplicate defmacro: " mnm)))
-              ((and (pairp (cdr body)) (xa-umac-cap-spec-p (car body)))
-               (error (cat "defmacro must be pure; capability annotations are not allowed on " mnm)))
-              (t
-               (let ((_pchk (xa-umac-parse-params-loop (nth 2 f) nil nil mnm)))
-                 (if (xa-xao-mac-exported-p f mod-exps)
-                   (let ((nf (xa-xao-arw-mac-form f rmap)))
-                     (xa-xao-pick-gen-macs (cdr forms) uid mod-exps rmap
-                       (xa-avl-put mnm t mset) (cons (cons uid nf) acc)))
-                   (xa-xao-pick-gen-macs (cdr forms) uid mod-exps rmap mset acc)))))))
-        (xa-xao-pick-gen-macs (cdr forms) uid mod-exps rmap mset acc)))))
-
 ;; Expand top-level macro-generating calls across all XAO units to harvest dynamically generated cross-unit `defmacro`s.
 (def- xa-xao-harvest-macgen-units (uinfos mgset base-forms base-mset rmaps mset acc) !jit
   (if (null uinfos)
@@ -1005,7 +963,7 @@
             (let* ((out (xa-xao-after-sep (cdr res)))
                    (rhit (xa-avl-get (str uid) rmaps))
                    (urmap (if (null rhit) nil (cdr rhit)))
-                   (pk (xa-xao-pick-gen-macs out uid mod-exps urmap mset acc)))
+                   (pk (xa-xao-collect-unit-macs out uid mod-exps urmap mset acc)))
               (xa-xao-harvest-macgen-units (cdr uinfos) mgset base-forms base-mset rmaps (car pk) (cdr pk)))))))))
 
 ;; Strip type/refinement wrappers from a parameter list to build forwarding alias definitions.
@@ -1029,28 +987,26 @@
 (def- xa-xao-alias-call (msym ps pargs)
   (if (< (xa-rest-marker-idx ps 0) 0) (cons msym pargs) (cons 'apply (cons msym pargs))))
 
+;; Build one `(xao-pre-alias huid onm fdef)` forwarding stub record from `(huid onm params msym)` info.
+(def- xa-xao-mk-pre-alias (info onm)
+  (let* ((ps (xa-xao-param-names-only (nth 2 info) nil))
+         (pargs (xa-xao-param-args-only (nth 2 info) nil))
+         (fdef (list 'def (sym onm) ps (xa-xao-alias-call (nth 3 info) ps pargs))))
+    (list 'xao-pre-alias (nth 0 info) onm fdef)))
+
 ;; Generate `xao-pre-alias` forwarding stubs for public helpers referenced by macro-generating macros.
 (def xa-xao-collect-mg-pub-syms (syms pub-raw seen extra-todo aliases)
-  (if (null syms)
-    (list seen extra-todo aliases)
+  (if (null syms) (list seen extra-todo aliases)
     (let ((nm (car syms)))
       (if (not (null (xa-avl-get nm seen)))
         (xa-xao-collect-mg-pub-syms (cdr syms) pub-raw seen extra-todo aliases)
         (let ((hit (xa-avl-get nm pub-raw)))
           (if (null hit)
             (xa-xao-collect-mg-pub-syms (cdr syms) pub-raw seen extra-todo aliases)
-            (let* ((info (cdr hit))
-                   (huid (nth 0 info))
-                   (onm (nth 1 info))
-                   (ps (xa-xao-param-names-only (nth 2 info) nil))
-                   (pargs (xa-xao-param-args-only (nth 2 info) nil))
-                   (msym (nth 3 info))
-                   (fdef (list 'def (sym onm) ps (xa-xao-alias-call msym ps pargs)))
-                   (aitem (list 'xao-pre-alias huid onm fdef)))
-              (xa-xao-collect-mg-pub-syms (cdr syms) pub-raw
-                (xa-avl-put nm t seen)
-                (cons (cons nil (string-downcase (str msym))) extra-todo)
-                (cons aitem aliases)))))))))
+            (let ((info (cdr hit)))
+              (xa-xao-collect-mg-pub-syms (cdr syms) pub-raw (xa-avl-put nm t seen)
+                (cons (cons nil (string-downcase (str (nth 3 info)))) extra-todo)
+                (cons (xa-xao-mk-pre-alias info (nth 1 info)) aliases)))))))))
 
 ;; Collect public helper forwarding aliases across all macro-generating macros.
 (def- xa-xao-collect-mg-pub (tmacs mgset pub-raw seen extra-todo aliases)
@@ -1065,8 +1021,7 @@
 
 ;; Generate `xao-pre-alias` forwarding stubs for unambiguous unit-private helpers referenced by macro-generating macros.
 (def xa-xao-collect-mg-priv-syms (syms muid priv-raw pub-raw seen priv-owners extra-todo aliases)
-  (if (null syms)
-    (list seen priv-owners extra-todo aliases)
+  (if (null syms) (list seen priv-owners extra-todo aliases)
     (let* ((nm (car syms)) (phit (xa-avl-get (cat (str muid) (cat ":" nm)) priv-raw)))
       (if (or (null phit) (not (null (xa-avl-get nm pub-raw))))
         (xa-xao-collect-mg-priv-syms (cdr syms) muid priv-raw pub-raw seen priv-owners extra-todo aliases)
@@ -1076,18 +1031,10 @@
              (error (cat "Ambiguous cross-unit private macro-generator helper: " nm)))
             ((not (null (xa-avl-get nm seen)))
              (xa-xao-collect-mg-priv-syms (cdr syms) muid priv-raw pub-raw seen priv-owners extra-todo aliases))
-            (t
-             (let* ((onm (nth 1 info))
-                    (ps (xa-xao-param-names-only (nth 2 info) nil))
-                    (pargs (xa-xao-param-args-only (nth 2 info) nil))
-                    (msym (nth 3 info))
-                    (fdef (list 'def (sym onm) ps (xa-xao-alias-call msym ps pargs)))
-                    (aitem (list 'xao-pre-alias huid onm fdef)))
-               (xa-xao-collect-mg-priv-syms (cdr syms) muid priv-raw pub-raw
-                 (xa-avl-put nm t seen)
-                 (xa-avl-put nm huid priv-owners)
-                 (cons (cons nil (string-downcase (str msym))) extra-todo)
-                 (cons aitem aliases))))))))))
+            (t (xa-xao-collect-mg-priv-syms (cdr syms) muid priv-raw pub-raw
+                 (xa-avl-put nm t seen) (xa-avl-put nm huid priv-owners)
+                 (cons (cons nil (string-downcase (str (nth 3 info)))) extra-todo)
+                 (cons (xa-xao-mk-pre-alias info (nth 1 info)) aliases)))))))))
 
 ;; Collect private helper forwarding aliases across all macro-generating macros.
 (def- xa-xao-collect-mg-priv (tmacs mgset priv-raw pub-raw seen priv-owners extra-todo aliases)
@@ -1139,14 +1086,8 @@
             (let ((hit (xa-avl-get onm pub-raw)))
               (if (or (null hit) (not (equal (nth 0 (cdr hit)) (car it))))
                 (xa-xao-collect-pub-aliases (cdr helpers) pub-raw seen acc)
-                (let* ((info (cdr hit))
-                       (huid (nth 0 info))
-                       (ps (xa-xao-param-names-only (nth 2 info) nil))
-                       (pargs (xa-xao-param-args-only (nth 2 info) nil))
-                       (msym (nth 3 info))
-                       (fdef (list 'def (sym onm) ps (xa-xao-alias-call msym ps pargs)))
-                       (aitem (list 'xao-pre-alias huid onm fdef)))
-                  (xa-xao-collect-pub-aliases (cdr helpers) pub-raw (xa-avl-put onm t seen) (cons aitem acc)))))))
+                (xa-xao-collect-pub-aliases (cdr helpers) pub-raw (xa-avl-put onm t seen)
+                  (cons (xa-xao-mk-pre-alias (cdr hit) onm) acc))))))
         (xa-xao-collect-pub-aliases (cdr helpers) pub-raw seen acc)))))
 
 ;; Encode the outer namespace as plain reader data: module flattening needs names/arities, not an AVL object.
@@ -2152,7 +2093,8 @@
 ;; Run fused AIR-H opt -> H-to-L -> AIR-L opt with optional `on-p`, `no-sb2-p`, `no-l-inl-p`, `no-ipa-p`, and `o2-opt`.
 (def- xa-air-opt-hl-fns-opts-on-sb-ipa (fns0 data-kinds0 mod-data (min-n i64) (min-w i64) on-p no-sb2-p no-l-inl-p no-ipa-p o2-opt)
   (let* ((wcr (xa-air-wproof-certify-fns-opt fns0 data-kinds0)) (fns (car wcr)) (data-kinds (cdr wcr))
-         (kd-ctx (if (and (not no-ipa-p) (or (xa-air-opt-par-any-loop-opt-p fns) (xa-air-opt-kd-any-cand-p fns)))
+         (lo-p (xa-air-opt-par-any-loop-opt-p fns))
+         (kd-ctx (if (and (not no-ipa-p) (or lo-p (xa-air-opt-kd-any-cand-p fns)))
                    (xa-air-opt-kd-collect-seeds fns mod-data) nil))
          (tg (xa-air-opt-par-tag-all fns 0 nil 0)) (n (nth 1 tg))
          (rpre (if (or (fx< n min-n) (fx< (nth 2 tg) min-w))
@@ -2163,8 +2105,8 @@
                         (xs (xa-air-opt-par-strip-idx (cdr m) nil)))
                    (if on-p (xa-on-unzip-list xs nil nil) xs))))
          (pre0 (xa-on-v rpre on-p)) (pre (if (and (mapp data-kinds) (get data-kinds 'wasm-compact)) (xa-air-ptw-wc-mask-f16 pre0 nil) pre0))
-         (ev1 (xa-on-e rpre on-p)) (ptw-pre (if (or (eq o2-opt 'o1) (eq o2-opt 'os)) pre (xa-air-ptw-mod-pass-safe pre mod-data)))
-         (ev-ptw (if on-p (xa-on-record-ptw-twins pre ptw-pre ev1) nil))
+         (ev1 (xa-on-e rpre on-p)) (ptw-pre (if (or (not lo-p) (eq o2-opt 'o1) (eq o2-opt 'os)) pre (xa-air-ptw-mod-pass-safe pre mod-data)))
+         (ev-ptw (if on-p (if (eq ptw-pre pre) ev1 (xa-on-record-ptw-twins pre ptw-pre ev1)) nil))
          (rpost (xa-air-ptw-post-fns-data-opts-ipa ptw-pre mod-data on-p no-l-inl-p no-ipa-p)))
     (xa-on-ret (xa-on-v rpost on-p) (xa-on-cat ev-ptw (xa-on-e rpost on-p)) on-p)))
 ;; Run fused AIR-H opt -> H-to-L -> AIR-L opt with optional opt-notes `on-p`.
@@ -2551,33 +2493,29 @@
 (def xa-dump-air-a64-insts (insts)
   (if (null insts) "()" (xa-dump-air-a64-insts-loop insts (cons "(\n" nil))))
 
+;; Format one serialized AArch64 MIR dump entry `(fn-lbl n-gc tot-bytes noguard insts jtbls ev-str)`.
+(def- xa-dump-air-a64-fmt-entry (afn fn-lbl-map old-data ir-list new-cmod meta ev-str)
+  (let* ((flbl (xa-be-a64-fn-lbl (xa-air-fn-name afn) fn-lbl-map))
+         (jtbls (xa-dump-air-mir-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map) nil)))
+    (xa-cat5
+      (xa-cat5 "(" (xa-ir-sexp-esc flbl) " " (str (nth 1 meta)) " ")
+      (str (nth 2 meta))
+      (if (xa-air-v-has-attr-p (xa-air-fn-attrs afn) "noguard") " t\n" " nil\n")
+      (xa-dump-air-a64-insts ir-list)
+      (xa-cat4 " " (xa-dump-air-mir-jtbls-sexp jtbls) ev-str ")\n"))))
+
 ;; Compile each AIR-L function to symbolic AArch64 MIR (with module no-heap-regs facts `nhr`, nil to disable) and
 ;; serialize `(fn-lbl n-gc tot-bytes noguard insts jtbls)`.
 (def xa-dump-air-a64-fns-loop (funcs fn-lbl-map data-map cmod target sv-m nhr acc)
   (if (null funcs)
     (xa-join-rev (cons ")" acc))
-    (let* ((afn (car funcs))
-           (old-data (xa-cmod-xcmdata cmod))
+    (let* ((afn (car funcs)) (old-data (xa-cmod-xcmdata cmod))
            (res (xa-be-a64-compile-fn-with-tgt-sv-nhr afn fn-lbl-map data-map cmod nil t target sv-m nhr)))
-      (if (xa-air-err-p res)
-        (error (cdr res))
-        (let* ((payload (cdr res))
-               (ir-list (nth 0 payload))
-               (new-cmod (nth 1 payload))
-               (meta (nth 2 payload))
-               (n-gc-slots (nth 1 meta))
-               (tot-bytes (nth 2 meta))
-               (noguard-p (xa-air-v-has-attr-p (xa-air-fn-attrs afn) "noguard"))
-               (flbl (xa-be-a64-fn-lbl (xa-air-fn-name afn) fn-lbl-map))
-               (jtbls (xa-dump-air-mir-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map) nil))
-               (entry (xa-cat5
-                        (xa-cat5 "(" (xa-ir-sexp-esc flbl) " " (str n-gc-slots) " ")
-                        (str tot-bytes)
-                        (if noguard-p " t\n" " nil\n")
-                        (xa-dump-air-a64-insts ir-list)
-                        (xa-cat4 " " (xa-dump-air-mir-jtbls-sexp jtbls)
-                          (xa-be-a64-mir-dump-ev-data afn ir-list (xa-cmod-xcmdata new-cmod)) ")\n"))))
-          (xa-dump-air-a64-fns-loop (cdr funcs) fn-lbl-map data-map new-cmod target sv-m nhr (cons entry acc)))))))
+      (if (xa-air-err-p res) (error (cdr res))
+        (let* ((pl (cdr res)) (ir (nth 0 pl)) (nc (nth 1 pl))
+               (entry (xa-dump-air-a64-fmt-entry afn fn-lbl-map old-data ir nc (nth 2 pl)
+                        (xa-be-a64-mir-dump-ev-data afn ir (xa-cmod-xcmdata nc)))))
+          (xa-dump-air-a64-fns-loop (cdr funcs) fn-lbl-map data-map nc target sv-m nhr (cons entry acc)))))))
 
 ;; Evidence-bound variant of xa-dump-air-a64-fns-loop for a `-v2` dump with AIR-L: each function is compiled with
 ;; xa-be-a64-compile-fn-ev, so its entry carries the `csp-v1` binding to the compiled AIR-L function; returns
@@ -2585,24 +2523,13 @@
 (def- xa-dump-air-a64-fns-ev-loop (funcs fn-lbl-map data-map cmod target sv-m nhr acc fns)
   (if (null funcs)
     (cons acc (reverse fns))
-    (let* ((afn (car funcs))
-           (old-data (xa-cmod-xcmdata cmod))
+    (let* ((afn (car funcs)) (old-data (xa-cmod-xcmdata cmod))
            (res (xa-be-a64-compile-fn-ev afn fn-lbl-map data-map cmod target sv-m nhr)))
-      (if (xa-air-err-p res)
-        (error (cdr res))
-        (let* ((payload (cdr res))
-               (ir-list (nth 0 payload))
-               (new-cmod (nth 1 payload))
-               (flbl (xa-be-a64-fn-lbl (xa-air-fn-name afn) fn-lbl-map))
-               (jtbls (xa-dump-air-mir-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map) nil))
-               (entry (xa-cat5
-                        (xa-cat5 "(" (xa-ir-sexp-esc flbl) " " (str (nth 1 (nth 2 payload))) " ")
-                        (str (nth 2 (nth 2 payload)))
-                        (if (xa-air-v-has-attr-p (xa-air-fn-attrs afn) "noguard") " t\n" " nil\n")
-                        (xa-dump-air-a64-insts ir-list)
-                        (xa-cat4 " " (xa-dump-air-mir-jtbls-sexp jtbls) (nth 3 payload) ")\n"))))
-          (xa-dump-air-a64-fns-ev-loop (cdr funcs) fn-lbl-map data-map new-cmod target sv-m nhr (cons entry acc)
-            (cons (nth 4 payload) fns)))))))
+      (if (xa-air-err-p res) (error (cdr res))
+        (let* ((pl (cdr res)) (nc (nth 1 pl))
+               (entry (xa-dump-air-a64-fmt-entry afn fn-lbl-map old-data (nth 0 pl) nc (nth 2 pl) (nth 3 pl))))
+          (xa-dump-air-a64-fns-ev-loop (cdr funcs) fn-lbl-map data-map nc target sv-m nhr (cons entry acc)
+            (cons (nth 4 pl) fns)))))))
 
 ;; Lower and optimize a module through AIR-H, AIR-L, and AArch64 MIR for optional target triple `tgt-str` and Apple
 ;; `minos-str`, serializing `(xa-air-a64-mir-dump-v2 <mode> <air-h> <air-l> <mir-fns> [(a64-target <triple> <minos>)])`.
