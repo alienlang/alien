@@ -16,7 +16,7 @@
     build-qtoks extract-qtok-at split-last-qtok filter-prefix-terms lookup-seg-range sum-range-terms cache-est-bytes
     f64-finite-p add-pref-ord fill-terms-vec add-top200-one top200-doc-terms rev-pref-map seg-pref12-bytes-upper
     sums-to-avgs ascii-lower-space-p scan-ascii-tok-end count-ascii-toks popcount32 bitset-count
-    collect-stream-rows heap-sift-down! heap-build! heap-scan-top! heap-sort-asc! heap-top-k64! hp-unpack-ords!
+    collect-stream-rows heap-sift-down! heap-build! heap-scan-top! heap-sort-asc! heap-top-k64! hp-unpack-ords! build-top200-32!
     merge-sort-by sort-term-pairs gallop-i32-lb select-topk-by push-zeros! push-uvarint! uvarint-hdr-len push-i61!)
 
   ;; Byte-lexicographic string comparison tail over `[i..m)` where `m = min(na, nb)` (single bound check per byte).
@@ -696,6 +696,118 @@
   (def hp-unpack-ords! ((out !i32-vec) (hp &i64-vec) (i i64) (tc i64) (tlo i64)) -> !i32-vec
     (if (fx>= i tc) out
       (hp-unpack-ords! (i32-vec-set out (fx+ tlo i) (fxand (i64-vec-ref hp i) 268435455)) hp (fx+ i 1) tc tlo)))
+
+  ;; 0-BCE gap-insertion shift helper for 30-bit packed i32 keys `hp[0..256)` (`len(hp) >= 256`, 0 tag/overflow/bounds checks!).
+  (def- hp32-gap-shift! ((hp !i32-vec) (j i64) (gap i64) (key i64)) -> !i32-vec
+    (if (or (fx< j 0) (fx< (i32-vec-len hp) 256))
+      (i32-vec-set hp (fxand (fx+ j gap) 255) key)
+      (let ((vj (i32-vec-ref hp (fxand j 255))))
+        (if (fx<= vj key) (i32-vec-set hp (fxand (fx+ j gap) 255) key)
+          (hp32-gap-shift! (i32-vec-set hp (fxand (fx+ j gap) 255) vj) (fx- j gap) gap key)))))
+
+  ;; Single Shell/insertion pass over 30-bit packed `!i32-vec hp[i..n)`.
+  (def- hp32-gap-pass! ((hp !i32-vec) (i i64) (n i64) (gap i64)) -> !i32-vec
+    (if (fx>= i n) hp
+      (let ((k (i32-vec-ref hp i)))
+        (hp32-gap-pass! (hp32-gap-shift! hp (fx- i gap) gap k) (fx+ i 1) n gap))))
+
+  ;; Ciura-gap Shell sort (`23, 10, 4, 1`) on L1d-hot 30-bit `!i32-vec hp[0..n)` (`n <= 256`, 800 B fits in 13 cache lines!).
+  (def- hp32-shell! ((hp !i32-vec) (n i64)) -> !i32-vec
+    (let* (((h0 !i32-vec) (if (fx> n 23) (hp32-gap-pass! hp 23 n 23) hp))
+           ((h1 !i32-vec) (if (fx> n 10) (hp32-gap-pass! h0 10 n 10) h0))
+           ((h2 !i32-vec) (if (fx> n 4) (hp32-gap-pass! h1 4 n 4) h1)))
+      (hp32-gap-pass! h2 1 n 1)))
+
+  ;; 0-BCE Floyd's bottom-up sift-up on 4-ary max-heap `!i32-vec hp` (`len(hp) >= 256`) from leaf hole `i` bounded at `root`.
+  (def- hp32-sift-up! ((hp !i32-vec) (i i64) (root i64) (k0 i64)) -> !i32-vec
+    (if (or (fx<= i root) (fx< (i32-vec-len hp) 256))
+      (i32-vec-set hp (fxand i 255) k0)
+      (let* ((p (fxshr (fx- i 1) 2)) (kp (i32-vec-ref hp (fxand p 255))))
+        (if (fx>= kp k0) (i32-vec-set hp (fxand i 255) k0)
+          (hp32-sift-up! (i32-vec-set hp (fxand i 255) kp) p root k0)))))
+
+  ;; 0-BCE Floyd's bottom-up 4-ary hole sift-down on 30-bit `!i32-vec hp[root..hsz)` (`len(hp) >= 256`, 0 imul/jo, 0 BCE!).
+  (def- heap-sift32! ((hp !i32-vec) (i i64) (root i64) (hsz i64) (k0 i64)) -> !i32-vec
+    (let ((c0 (fx+ (fxshl i 2) 1)))
+      (cond
+        ((or (fx>= c0 hsz) (fx< (i32-vec-len hp) 256)) (hp32-sift-up! hp i root k0))
+        ((fx< (fx+ c0 3) hsz)
+         (let* ((v0 (i32-vec-ref hp (fxand c0 255))) (v1 (i32-vec-ref hp (fxand (fx+ c0 1) 255)))
+                (v2 (i32-vec-ref hp (fxand (fx+ c0 2) 255))) (v3 (i32-vec-ref hp (fxand (fx+ c0 3) 255)))
+                (a0 (if (fx> v1 v0) (fx+ c0 1) c0)) (m0 (if (fx> v1 v0) v1 v0))
+                (a1 (if (fx> v3 v2) (fx+ c0 3) (fx+ c0 2))) (m1 (if (fx> v3 v2) v3 v2))
+                (bc (if (fx> m1 m0) a1 a0)) (kb (if (fx> m1 m0) m1 m0)))
+           (heap-sift32! (i32-vec-set hp (fxand i 255) kb) bc root hsz k0)))
+        (t
+         (let* ((v0 (i32-vec-ref hp (fxand c0 255)))
+                (c1 (fx+ c0 1)) (v1 (if (fx< c1 hsz) (i32-vec-ref hp (fxand c1 255)) v0))
+                (a0 (if (fx> v1 v0) c1 c0)) (m0 (if (fx> v1 v0) v1 v0))
+                (c2 (fx+ c0 2)) (v2 (if (fx< c2 hsz) (i32-vec-ref hp (fxand c2 255)) m0))
+                (bc (if (fx> v2 m0) c2 a0)) (kb (if (fx> v2 m0) v2 m0)))
+           (heap-sift32! (i32-vec-set hp (fxand i 255) kb) bc root hsz k0))))))
+
+  ;; Pack pords[lo..lo+tc) as `(o2r[ord] << 15) | ord` into reusable `!i32-vec hp[0..tc)` (`nd <= 32767`).
+  (def- hp32-pack! ((hp !i32-vec) (pords &i32-vec) (o2r &i32-vec) (lo i64) (i i64) (tc i64)) -> !i32-vec
+    (if (fx>= i tc) hp
+      (let ((ord (i32-vec-ref pords (fx+ lo i))))
+        (hp32-pack! (i32-vec-set hp i (fxor (fxshl (i32-vec-ref o2r ord) 15) ord)) pords o2r lo (fx+ i 1) tc))))
+
+  ;; Bottom-up 4-ary heapify 30-bit packed `!i32-vec hp[0..tc)`.
+  (def- hp32-build! ((hp !i32-vec) (i i64) (tc i64)) -> !i32-vec
+    (if (fx< i 0) hp
+      (let ((k (i32-vec-ref hp i))) (hp32-build! (heap-sift32! hp i i tc k) (fx- i 1) tc))))
+
+  ;; Stream pords[i..hi) into 30-bit packed 4-ary max-heap `!i32-vec hp[0..tc)` keeping `tc` smallest `o2r[ord]`.
+  (def- hp32-scan! ((hp !i32-vec) (pords &i32-vec) (o2r &i32-vec) (i i64) (hi i64) (tc i64) (top-r i64)) -> !i32-vec
+    (if (fx>= i hi) hp
+      (let* ((ord (i32-vec-ref pords i)) (ro (i32-vec-ref o2r ord)))
+        (if (fx>= ro top-r)
+          (hp32-scan! hp pords o2r (fx+ i 1) hi tc top-r)
+          (let* (((hp1 !i32-vec) (heap-sift32! hp 0 0 tc (fxor (fxshl ro 15) ord)))
+                 (ntop (fxshr (i32-vec-ref hp1 0) 15)))
+            (hp32-scan! hp1 pords o2r (fx+ i 1) hi tc ntop))))))
+
+  ;; Heapsort 30-bit packed 4-ary max-heap `!i32-vec hp[0..end)` ascending in place (branchless cmov sift!).
+  (def- hp32-sort! ((hp !i32-vec) (end i64)) -> !i32-vec
+    (if (fx<= end 1) hp
+      (let* ((last (fx- end 1)) (v0 (i32-vec-ref hp 0)) (vl (i32-vec-ref hp last)))
+        (hp32-sort! (heap-sift32! (i32-vec-set hp last v0) 0 0 last vl) last))))
+
+  ;; Unpack sorted 30-bit keys `hp[0..tc)` into `!i32-vec out[tlo..tlo+tc)`.
+  (def- hp32-unpack! ((out !i32-vec) (hp &i32-vec) (i i64) (tc i64) (tlo i64)) -> !i32-vec
+    (if (fx>= i tc) out
+      (hp32-unpack! (i32-vec-set out (fx+ tlo i) (fxand (i32-vec-ref hp i) 32767)) hp (fx+ i 1) tc tlo)))
+
+  ;; Select & sort top-tc smallest-rank ordinals for all prefixes `p..np12-1` using 0-BCE 30-bit `!i32-vec` heap
+  ;; when `len(o2r) <= 32767` and `tc <= 256`; falls back cleanly to exact 64-bit `heap-top-k64!` otherwise.
+  (def build-top200-32! ((tords !i32-vec) (hp !i32-vec) (p i64) (np12 i64) (p12-poff i32-vec)
+                         (p12-pords i32-vec) (p12-toff i32-vec) (o2r i32-vec)) -> i32-vec
+    (cond
+      ((fx>= p np12) tords)
+      ((fx< (i32-vec-len hp) 256)
+       (build-top200-32! tords (i32-vec-make 256 0) p np12 p12-poff p12-pords p12-toff o2r))
+      (t
+       (let* ((lo (i32-vec-ref p12-poff p)) (hi (i32-vec-ref p12-poff (fx+ p 1)))
+              (tlo (i32-vec-ref p12-toff p)) (tc (fx- (i32-vec-ref p12-toff (fx+ p 1)) tlo))
+              (n (fx- hi lo)))
+         (if (or (fx> tc 256) (fx> (i32-vec-len o2r) 32767))
+           (let ((h64 (heap-top-k64! (i64-vec-make tc 0) p12-pords o2r lo hi tc)))
+             (build-top200-32! (hp-unpack-ords! tords h64 0 tc tlo) hp (fx+ p 1) np12 p12-poff p12-pords p12-toff o2r))
+           (let (((hp1 !i32-vec)
+                  (if (fx<= tc 0) hp
+                    (let (((h0 !i32-vec) (hp32-pack! hp p12-pords o2r lo 0 tc)))
+                      (cond
+                        ((fx<= tc 1)
+                         (if (fx<= n 1) h0
+                           (let ((t0 (fxshr (i32-vec-ref h0 0) 15)))
+                             (hp32-scan! h0 p12-pords o2r (fx+ lo 1) hi 1 t0))))
+                        ((and (fx<= n tc) (fx<= tc 16)) (hp32-gap-pass! h0 1 tc 1))
+                        ((fx<= n tc) (hp32-shell! h0 tc))
+                        (t (let* (((h1 !i32-vec) (hp32-build! h0 (fxshr (fx- tc 2) 2) tc))
+                                  (t1 (fxshr (i32-vec-ref h1 0) 15))
+                                  ((h2 !i32-vec) (hp32-scan! h1 p12-pords o2r (fx+ lo tc) hi tc t1)))
+                             (if (fx<= tc 128) (hp32-shell! h2 tc) (hp32-sort! h2 tc)))))))))
+             (build-top200-32! (hp32-unpack! tords hp1 0 tc tlo) hp1 (fx+ p 1) np12 p12-poff p12-pords p12-toff o2r)))))))
 
   ;; Heapsort max-heap `hp[0..hsz)` in-place into ascending `o2r[ord]` order (100% tail-recursive).
   (def heap-sort-asc! ((hp !i32-vec) (end i64) (o2r i32-vec)) -> !i32-vec

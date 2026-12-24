@@ -330,14 +330,21 @@
       (oid-cmp-words a 0 b)
       (bytes-cmp-safe a 0 (len a) b 0 (len b) 0)))
 
+  ;; Pre-spaced Git object header prefix ("blob ", "tree ", "commit ", "tag ") avoiding an extra strbuf push per hash.
+  (def- obj-type-hdr-pfx ((kind GitObjType)) -> str
+    (match kind
+      ((GitCommit) "commit ")
+      ((GitTree) "tree ")
+      ((GitBlob) "blob ")
+      ((GitTag) "tag ")))
+
   ;; Build the canonical Git object header "<type> <size>\0" for kind and payload byte length n.
   (def- make-obj-header ((kind GitObjType) (n i64)) -> str
-    (let* (((sb0 !strbuf) (strbuf-new 32))
-           ((sb1 !strbuf) (strbuf-push-str! sb0 (obj-type-name kind)))
-           ((sb2 !strbuf) (strbuf-push-byte! sb1 32))
-           ((sb3 !strbuf) (strbuf-push-i64! sb2 n))
-           ((sb4 !strbuf) (strbuf-push-byte! sb3 0)))
-      (strbuf-to-str sb4)))
+    (let* (((sb0 !strbuf) (strbuf-new 24))
+           ((sb1 !strbuf) (strbuf-push-str! sb0 (obj-type-hdr-pfx kind)))
+           ((sb2 !strbuf) (strbuf-push-i64! sb1 n))
+           ((sb3 !strbuf) (strbuf-push-byte! sb2 0)))
+      (strbuf-to-str sb3)))
 
   ;; Compute the raw 20-byte Git SHA-1 OID for an object of kind and payload data without copying data.
   (def git-hash-object ((kind GitObjType) (data str)) -> str

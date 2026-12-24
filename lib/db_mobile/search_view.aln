@@ -898,8 +898,11 @@
                     (invert-ranked! ranked 0 nk (i32-vec-make nd 0))))))
       (bind (_tgt p12-toff top-tot)
             (init-top-targets p12-poff 0 np12 (i32-vec-make np12 0) (i32-vec-make (fx+ np12 1) 0) 0)
-        (let* ((p12-tords (build-top200-heap-loop (i32-vec-make top-tot 0) (i64-vec-make (TOP-SHORT-CAP) 0)
-                                                  0 np12 p12-poff p12-pords p12-toff o2r))
+        (let* ((p12-tords (if (and (fx<= nd 32767) (fx<= (TOP-SHORT-CAP) 256))
+                            (su/build-top200-32! (i32-vec-make top-tot 0) (i32-vec-make 256 0)
+                                                 0 np12 p12-poff p12-pords p12-toff o2r)
+                            (build-top200-heap-loop (i32-vec-make top-tot 0) (i64-vec-make (TOP-SHORT-CAP) 0)
+                                                    0 np12 p12-poff p12-pords p12-toff o2r)))
                (cs (make-compactseg seg-id nf nd nt np12 rk-has rk-col rk-desc nd
                                     pks hr rv norms dsums dto dttids sterms poff pords fast2 ptfp pflat mtf mdl
                                     p12-ks p12-poff p12-pords p12-toff p12-tords (map) (map))))

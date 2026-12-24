@@ -24,14 +24,14 @@
     `(let* ((_x ,x) (_nx (f64- 0.0 _x))) (if (f64< _x _nx) _nx _x)))
 
   ;; 2x-unrolled exact Kahan summation with BCE-eligible (fx>= i n2) guard and zero register-swap spills.
-  (def- mass-2x ((sum f64) (carry f64) (a f64-vec) (i i64) (n2 i64)) -> (values f64 f64)
+  (def- mass-2x ((sum f64) (carry f64) (a &f64-vec) (i i64) (n2 i64)) -> (values f64 f64)
     (if (fx>= i n2) (values sum carry)
       (let* ((y0 (f64- (f64-vec-ref a i) carry)) (s0 (f64+ sum y0)) (c0 (f64- (f64- s0 sum) y0))
              (y1 (f64- (f64-vec-ref a (fx+ i 1)) c0)) (s1 (f64+ s0 y1)) (c1 (f64- (f64- s1 s0) y1)))
         (mass-2x s1 c1 a (fx+ i 2) n2))))
 
   ;; Exact Kahan sum over a[0..n) with BCE-eligible 2x main loop and 1-lane tail.
-  (def- mass ((sum f64) (carry f64) (a f64-vec) (i i64) (n i64)) -> f64
+  (def- mass ((sum f64) (carry f64) (a &f64-vec) (i i64) (n i64)) -> f64
     (let ((n2 (fx+ i (fxand (fx- n i) -2))))
       (bind ((s f64) (c f64)) (mass-2x sum carry a i n2)
         (if (fx< n2 n) (f64+ s (f64- (f64-vec-ref a n2) c)) s))))
@@ -54,20 +54,20 @@
   (def- divide ((a !f64-vec) (c f64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) a (divide (f64-vec-set a i (f64/ (f64-vec-ref a i) c)) c (fx+ i 1) n)))
 
-  ;; 2x-unrolled exact Kahan L1 with BCE-eligible (fx>= i n2) guard.
-  (def- l1-2x ((s f64) (err f64) (a f64-vec) (b f64-vec) (i i64) (n2 i64)) -> (values f64 f64)
+  ;; 2x-unrolled exact Kahan L1 over borrowed vectors a and b with BCE-eligible (fx>= i n2) guard.
+  (def- l1-b-2x ((s f64) (err f64) (a &f64-vec) (b &f64-vec) (i i64) (n2 i64)) -> (values f64 f64)
     (if (fx>= i n2) (values s err)
       (let* ((i1 (fx+ i 1))
              (y0 (f64- (fabsv (f64- (f64-vec-ref a i) (f64-vec-ref b i))) err))
              (s0 (f64+ s y0)) (e0 (f64- (f64- s0 s) y0))
              (y1 (f64- (fabsv (f64- (f64-vec-ref a i1) (f64-vec-ref b i1))) e0))
              (s1 (f64+ s0 y1)) (e1 (f64- (f64- s1 s0) y1)))
-        (l1-2x s1 e1 a b (fx+ i 2) n2))))
+        (l1-b-2x s1 e1 a b (fx+ i 2) n2))))
 
-  ;; Exact Kahan L1 residual over a[0..n) and b[0..n).
-  (def- l1 ((s f64) (err f64) (a f64-vec) (b f64-vec) (i i64) (n i64)) -> f64
+  ;; Exact Kahan L1 residual over borrowed vectors a[i..n) and b[i..n).
+  (def- l1 ((s f64) (err f64) (a &f64-vec) (b &f64-vec) (i i64) (n i64)) -> f64
     (let ((n2 (fx+ i (fxand (fx- n i) -2))))
-      (bind ((sum f64) (e f64)) (l1-2x s err a b i n2)
+      (bind ((sum f64) (e f64)) (l1-b-2x s err a b i n2)
         (if (fx< n2 n) (f64+ sum (f64- (fabsv (f64- (f64-vec-ref a n2) (f64-vec-ref b n2))) e)) sum))))
 
   ;; Counts zero-strength dangling vertices once before iterative power steps.
@@ -201,99 +201,22 @@
              (rank-w-scatter out (f64/ (f64* alpha (f64-vec-ref cur u)) (f64-vec-ref d u))
                alpha off adj w d cur (fx+ u 1) n end hi))))))
 
-  ;; Fused 4x-unrolled bit-exact Kahan mass(nxt) and L1(cur, nxt) in one cache sweep.
-  (def- rank-mass-l1-4x ((ms f64) (mc f64) (ls f64) (lc f64) (cur &f64-vec) (nxt &f64-vec)
-                         (i i64) (n4 i64)) -> (values f64 f64 f64 f64)
-    (if (fx>= i n4) (values ms mc ls lc)
-      (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
-             (x0 (f64-vec-ref nxt i))
-             (my0 (f64- x0 mc)) (ms0 (f64+ ms my0)) (mc0 (f64- (f64- ms0 ms) my0))
-             (ly0 (f64- (fabsv (f64- (f64-vec-ref cur i) x0)) lc)) (ls0 (f64+ ls ly0)) (lc0 (f64- (f64- ls0 ls) ly0))
-             (x1 (f64-vec-ref nxt i1))
-             (my1 (f64- x1 mc0)) (ms1 (f64+ ms0 my1)) (mc1 (f64- (f64- ms1 ms0) my1))
-             (ly1 (f64- (fabsv (f64- (f64-vec-ref cur i1) x1)) lc0)) (ls1 (f64+ ls0 ly1)) (lc1 (f64- (f64- ls1 ls0) ly1))
-             (x2 (f64-vec-ref nxt i2))
-             (my2 (f64- x2 mc1)) (ms2 (f64+ ms1 my2)) (mc2 (f64- (f64- ms2 ms1) my2))
-             (ly2 (f64- (fabsv (f64- (f64-vec-ref cur i2) x2)) lc1)) (ls2 (f64+ ls1 ly2)) (lc2 (f64- (f64- ls2 ls1) ly2))
-             (x3 (f64-vec-ref nxt i3))
-             (my3 (f64- x3 mc2)) (ms3 (f64+ ms2 my3)) (mc3 (f64- (f64- ms3 ms2) my3))
-             (ly3 (f64- (fabsv (f64- (f64-vec-ref cur i3) x3)) lc2)) (ls3 (f64+ ls2 ly3)) (lc3 (f64- (f64- ls3 ls2) ly3)))
-        (rank-mass-l1-4x ms3 mc3 ls3 lc3 cur nxt (fx+ i 4) n4))))
-
-  ;; Scalar tail for fused bit-exact Kahan mass(nxt) and L1(cur, nxt) over remaining 0..3 elements.
-  (def- rank-mass-l1-tail ((ms f64) (mc f64) (ls f64) (lc f64) (cur &f64-vec) (nxt &f64-vec)
-                           (i i64) (n i64)) -> (values f64 f64)
-    (if (fx>= i n) (values ms ls)
-      (let* ((x (f64-vec-ref nxt i))
-             (my (f64- x mc)) (ms1 (f64+ ms my)) (mc1 (f64- (f64- ms1 ms) my))
-             (ly (f64- (fabsv (f64- (f64-vec-ref cur i) x)) lc)) (ls1 (f64+ ls ly)) (lc1 (f64- (f64- ls1 ls) ly)))
-        (rank-mass-l1-tail ms1 mc1 ls1 lc1 cur nxt (fx+ i 1) n))))
-
-  ;; 2x-unrolled exact Kahan L1 over borrowed vectors cur and nxt (used after rare normalization fallback).
-  (def- l1-b-2x ((s f64) (err f64) (a &f64-vec) (b &f64-vec) (i i64) (n2 i64)) -> (values f64 f64)
-    (if (fx>= i n2) (values s err)
-      (let* ((i1 (fx+ i 1))
-             (y0 (f64- (fabsv (f64- (f64-vec-ref a i) (f64-vec-ref b i))) err))
-             (s0 (f64+ s y0)) (e0 (f64- (f64- s0 s) y0))
-             (y1 (f64- (fabsv (f64- (f64-vec-ref a i1) (f64-vec-ref b i1))) e0))
-             (s1 (f64+ s0 y1)) (e1 (f64- (f64- s1 s0) y1)))
-        (l1-b-2x s1 e1 a b (fx+ i 2) n2))))
-
-  ;; Exact Kahan L1 over borrowed vectors a[0..n) and b[0..n).
-  (def- l1-b ((a &f64-vec) (b &f64-vec) (n i64)) -> f64
-    (let ((n2 (fxand n -2)))
-      (bind ((sum f64) (e f64)) (l1-b-2x 0.0 0.0 a b 0 n2)
-        (if (fx< n2 n) (f64+ sum (f64- (fabsv (f64- (f64-vec-ref a n2) (f64-vec-ref b n2))) e)) sum))))
-
   ;; Sums dangling mass from a borrowed vector in exact Kahan order (self-tail-recursive).
   (def- dangling-b ((sum f64) (err f64) (ids i32-vec) (a &f64-vec) (i i64) (m i64)) -> f64
     (if (fx>= i m) sum
       (let* ((y (f64- (f64-vec-ref a (i32-vec-ref ids i)) err)) (next (f64+ sum y)))
         (dangling-b next (f64- (f64- next sum) y) ids a (fx+ i 1) m))))
 
-  ;; Sums dangling mass from a read-only candidate vector during convergence certification.
-  (def- dangling-ro ((sum f64) (err f64) (ids i32-vec) (a f64-vec) (i i64) (m i64)) -> f64
-    (if (fx>= i m) sum
-      (let* ((y (f64- (f64-vec-ref a (i32-vec-ref ids i)) err)) (next (f64+ sum y)))
-        (dangling-ro next (f64- (f64- next sum) y) ids a (fx+ i 1) m))))
-
-  ;; Unit-weight scatter from a read-only vector for the single final certification pass.
-  (def- rank-unit-ro ((x f64) (alpha f64) (off i32-vec) (adj i32-vec) (d f64-vec) (a f64-vec)
-                      (u i64) (n i64) (p i64) (end i64) (out !f64-vec)) -> f64-vec
-    (cond
-      ((fx< p end)
-       (let ((v (i32-vec-ref adj p)))
-         (rank-unit-ro x alpha off adj d a u n (fx+ p 1) end (f64-vec-set out v (f64+ (f64-vec-ref out v) x)))))
-      ((fx>= u n) out)
-      (t (let ((hi (i32-vec-ref off (fx+ u 1))))
-           (if (fx= end hi) (rank-unit-ro x alpha off adj d a (fx+ u 1) n end hi out)
-             (rank-unit-ro (f64/ (f64* alpha (f64-vec-ref a u)) (f64-vec-ref d u))
-               alpha off adj d a (fx+ u 1) n end hi out))))))
-
-  ;; Weighted scatter from a read-only vector for the single final certification pass.
-  (def- rank-w-ro ((scale f64) (alpha f64) (off i32-vec) (adj i32-vec) (w f64-vec) (d f64-vec) (a f64-vec)
-                   (u i64) (n i64) (p i64) (end i64) (out !f64-vec)) -> f64-vec
-    (cond
-      ((fx< p end)
-       (let ((v (i32-vec-ref adj p)))
-         (rank-w-ro scale alpha off adj w d a u n (fx+ p 1) end
-           (f64-vec-set out v (f64+ (f64-vec-ref out v) (f64* scale (f64-vec-ref w p)))))))
-      ((fx>= u n) out)
-      (t (let ((hi (i32-vec-ref off (fx+ u 1))))
-           (if (fx= end hi) (rank-w-ro scale alpha off adj w d a (fx+ u 1) n end hi out)
-             (rank-w-ro (f64/ (f64* alpha (f64-vec-ref a u)) (f64-vec-ref d u))
-               alpha off adj w d a (fx+ u 1) n end hi out))))))
-
   ;; Evaluates one raw unnormalized step on a read-only candidate to certify convergence.
   (def- rank-raw-verify ((ctx RankCtx) (a f64-vec) (n i64)) -> f64-vec
     (let* ((dang (rankctx-dang ctx)) (alpha (rankctx-alpha ctx))
-           (dm (dangling-ro 0.0 0.0 dang a 0 (len dang)))
+           (dm (dangling-b 0.0 0.0 dang a 0 (len dang)))
            (base (f64+ (f64- 1.0 alpha) (f64* alpha dm)))
            ((seed !f64-vec) (if (rankctx-uniform ctx) (fill-const (f64-vec-make n 0.0) (f64* base (rankctx-inv-n ctx)) 0 n)
                               (scaled (f64-vec-make n 0.0) base (rankctx-pref ctx) 0 n))))
       (if (rankctx-unit ctx)
-        (rank-unit-ro 0.0 alpha (rankctx-off ctx) (rankctx-adj ctx) (rankctx-d ctx) a 0 n 0 0 seed)
-        (rank-w-ro 0.0 alpha (rankctx-off ctx) (rankctx-adj ctx) (rankctx-w ctx) (rankctx-d ctx) a 0 n 0 0 seed))))
+        (rank-unit-range seed alpha (rankctx-off ctx) (rankctx-adj ctx) a 0 n)
+        (rank-w-scatter seed 0.0 alpha (rankctx-off ctx) (rankctx-adj ctx) (rankctx-w ctx) (rankctx-d ctx) a 0 n 0 0))))
 
   ;; Builds safe positive divisor vector safe-d[u] = (d[u] > 0 ? d[u] : 1.0) so AVX-512 vdivpd stays branchless and finite.
   (def- build-safe-d! ((out !f64-vec) (d &f64-vec) (i i64) (n i64)) -> f64-vec
@@ -406,19 +329,23 @@
         (t (rank-w-scatter seed 0.0 alpha (rankctx-off ctx) (rankctx-adj ctx)
              (rankctx-w ctx) (rankctx-d ctx) cur 0 n 0 0)))))
 
-  ;; 4-accumulator independent-chain L1(cur, nxt) over [0..n4) (4x IPC; exact mass still uses f64-vec-sum).
-  (def- l1-4! ((cur &f64-vec) (nxt &f64-vec) (i i64) (n4 i64) (d0 f64) (d1 f64) (d2 f64) (d3 f64)) -> f64
+  ;; 4-accumulator early-exit L1(cur, nxt) over [0..n4): since every |cur[i]-nxt[i]| >= 0, exits as soon as
+  ;; partial sum exceeds thresh (1.01*tol), eliminating 99%+ of L1 memory sweeps on non-converged PageRank steps!
+  (def- l1-4! ((cur &f64-vec) (nxt &f64-vec) (i i64) (n4 i64) (thresh f64)
+               (d0 f64) (d1 f64) (d2 f64) (d3 f64)) -> f64
     (if (fx>= i n4)
       (f64+ (f64+ d0 d1) (f64+ d2 d3))
       (let* ((a0 (f64-vec-ref cur i)) (b0 (f64-vec-ref nxt i))
              (a1 (f64-vec-ref cur (fx+ i 1))) (b1 (f64-vec-ref nxt (fx+ i 1)))
              (a2 (f64-vec-ref cur (fx+ i 2))) (b2 (f64-vec-ref nxt (fx+ i 2)))
-             (a3 (f64-vec-ref cur (fx+ i 3))) (b3 (f64-vec-ref nxt (fx+ i 3))))
-        (l1-4! cur nxt (fx+ i 4) n4
-          (f64+ d0 (f64- (if (f64> a0 b0) a0 b0) (if (f64< a0 b0) a0 b0)))
-          (f64+ d1 (f64- (if (f64> a1 b1) a1 b1) (if (f64< a1 b1) a1 b1)))
-          (f64+ d2 (f64- (if (f64> a2 b2) a2 b2) (if (f64< a2 b2) a2 b2)))
-          (f64+ d3 (f64- (if (f64> a3 b3) a3 b3) (if (f64< a3 b3) a3 b3)))))))
+             (a3 (f64-vec-ref cur (fx+ i 3))) (b3 (f64-vec-ref nxt (fx+ i 3)))
+             (s0 (f64+ d0 (f64- (if (f64> a0 b0) a0 b0) (if (f64< a0 b0) a0 b0))))
+             (s1 (f64+ d1 (f64- (if (f64> a1 b1) a1 b1) (if (f64< a1 b1) a1 b1))))
+             (s2 (f64+ d2 (f64- (if (f64> a2 b2) a2 b2) (if (f64< a2 b2) a2 b2))))
+             (s3 (f64+ d3 (f64- (if (f64> a3 b3) a3 b3) (if (f64< a3 b3) a3 b3))))
+             (tot (f64+ (f64+ s0 s1) (f64+ s2 s3))))
+        (if (f64> tot thresh) tot
+          (l1-4! cur nxt (fx+ i 4) n4 thresh s0 s1 s2 s3)))))
 
   ;; Scalar tail for L1(cur, nxt) over remaining 0..3 lanes.
   (def- l1-tail ((cur &f64-vec) (nxt &f64-vec) (i i64) (n i64) (d f64)) -> f64
@@ -426,7 +353,7 @@
       (let ((a (f64-vec-ref cur i)) (b (f64-vec-ref nxt i)))
         (l1-tail cur nxt (fx+ i 1) n (f64+ d (f64- (if (f64> a b) a b) (if (f64< a b) a b)))))))
 
-  ;; Self-tail-recursive PageRank loop for n >= 64 using L1d-tiled scatter + 4-acc L1 + exact f64-vec-sum mass.
+  ;; Self-tail-recursive PageRank loop for n >= 64 using L1d-tiled scatter + early-exit L1 + exact f64-vec-sum mass.
   (def- rank-iter-fast ((n i64) (ctx RankCtx) (iter i64) (cur !f64-vec) (nxt !f64-vec) (scl !f64-vec))
     -> (r/Result Ranking str)
     (let* (((sc1 !f64-vec) (if (fx> (i32-vec-len (rankctx-tedges ctx)) 0) (rank-prep-scale! ctx n cur scl) scl))
@@ -435,11 +362,13 @@
            (need-div (and (f64< 0.0 tot) (or (f64< tot 0.9999999999999) (f64> tot 1.0000000000001))))
            ((o2 !f64-vec) (if need-div (divide o1 tot 0 n) o1))
            (n4 (fxand n -4))
-           (diff1 (l1-tail cur o2 n4 n (l1-4! cur o2 0 n4 0.0 0.0 0.0 0.0)))
            (tol (rankctx-tol ctx))
+           (thresh (f64* 1.01 tol))
+           (diff0 (l1-4! cur o2 0 n4 thresh 0.0 0.0 0.0 0.0))
+           (diff1 (if (f64> diff0 thresh) diff0 (l1-tail cur o2 n4 n diff0)))
            (steps (rankctx-steps ctx)))
       (cond
-        ((and (f64< diff1 (f64* 1.01 tol)) (f64< (l1-b cur o2 n) tol))
+        ((and (f64< diff1 thresh) (f64< (l1 0.0 0.0 cur o2 0 n) tol))
          (let* ((a cur) (raw (rank-raw-verify ctx a n)) (res (l1 0.0 0.0 a raw 0 n))
                 (msv (mass 0.0 0.0 a 0 n)))
            (cond ((and (f64< res tol) (f64< 0.9999999999999 msv) (f64< msv 1.0000000000001))
@@ -452,24 +381,22 @@
   ;; Self-tail-recursive PageRank power iteration loop for small graphs (n < 64, exact Kahan per step).
   (def- rank-iter ((n i64) (ctx RankCtx) (iter i64) (cur !f64-vec) (nxt !f64-vec)) -> (r/Result Ranking str)
     (let* (((o1 !f64-vec) (rank-step-scatter ctx n cur nxt (f64-vec-make 0 0.0)))
-           (n4 (fxand n -4)))
-      (bind ((ms f64) (mc f64) (ls f64) (lc f64)) (rank-mass-l1-4x 0.0 0.0 0.0 0.0 cur o1 0 n4)
-        (bind ((tot f64) (diff0 f64)) (rank-mass-l1-tail ms mc ls lc cur o1 n4 n)
-          (let* ((need-div (and (not (f64= tot 1.0)) (f64< 0.0 tot)))
-                 ((o2 !f64-vec) (if need-div (divide o1 tot 0 n) o1))
-                 (diff (if need-div (l1-b cur o2 n) diff0))
-                 (tol (rankctx-tol ctx))
-                 (steps (rankctx-steps ctx)))
-            (cond
-              ((f64< diff tol)
-               (let* ((a cur) (raw (rank-raw-verify ctx a n)) (res (l1 0.0 0.0 a raw 0 n))
-                      (msv (mass 0.0 0.0 a 0 n)))
-                 (cond ((and (f64< res tol) (f64< 0.9999999999999 msv) (f64< msv 1.0000000000001))
-                        (r/Ok (make-ranking a res iter)))
-                       ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
-                       (t (rank-iter n ctx (fx+ iter 1) o2 (f64-vec-make n 0.0))))))
-              ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
-              (t (rank-iter n ctx (fx+ iter 1) o2 cur))))))))
+           (tot (mass 0.0 0.0 o1 0 n))
+           (need-div (and (not (f64= tot 1.0)) (f64< 0.0 tot)))
+           ((o2 !f64-vec) (if need-div (divide o1 tot 0 n) o1))
+           (diff (l1 0.0 0.0 cur o2 0 n))
+           (tol (rankctx-tol ctx))
+           (steps (rankctx-steps ctx)))
+      (cond
+        ((f64< diff tol)
+         (let* ((a cur) (raw (rank-raw-verify ctx a n)) (res (l1 0.0 0.0 a raw 0 n))
+                (msv (mass 0.0 0.0 a 0 n)))
+           (cond ((and (f64< res tol) (f64< 0.9999999999999 msv) (f64< msv 1.0000000000001))
+                  (r/Ok (make-ranking a res iter)))
+                 ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
+                 (t (rank-iter n ctx (fx+ iter 1) o2 (f64-vec-make n 0.0))))))
+        ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
+        (t (rank-iter n ctx (fx+ iter 1) o2 cur)))))
 
   ;; Personalized PageRank uses the normalized preference for teleportation and dangling mass.
   (def (graph-ppr a) ((raw a) (preferences f64-vec) (damping f64) (tol f64) (steps int)) -> (r/Result Ranking str)
@@ -722,236 +649,11 @@
     (if (or (fx>= s stop) (not (fx= (i32-vec-ref off s) (i32-vec-ref off (fx+ s 1))))) s
       (next-noniso off (fx+ s 1) stop)))
 
-  ;; Copies off[0..n] into io[13312..13312+n] once per worker/block so bfs-flat-16k drops off from GP params!
-  (def- copy-off-to-io ((io !i32-vec) (off i32-vec) (i i64) (n1 i64)) -> !i32-vec
-    (if (fx>= i n1) io (copy-off-to-io (i32-vec-set io (fx+ 13312 i) (i32-vec-ref off i)) off (fx+ i 1) n1)))
-
-  ;; Copies adj[0..m) into an 8192-lane buffer once per Brandes run so all 2*m <= 8192 graphs hit 0-BCE bfs-flat-16k-8k.
-  (def- copy-adj-8k ((src i32-vec) (i i64) (m i64) (dst !i32-vec)) -> i32-vec
-    (if (fx>= i m) dst (copy-adj-8k src (fx+ i 1) m (i32-vec-set dst i (i32-vec-ref src i)))))
-
-  ;; Returns adj directly when len(adj) >= 8192, else pads once to 8192 lanes for 0-BCE masked indexing in bfs-flat-16k-8k.
-  (def- adj-for-8k ((adj i32-vec)) -> i32-vec
-    (let ((m (len adj))) (if (fx>= m 8192) adj (copy-adj-8k adj 0 m (i32-vec-make 8192 0)))))
-
-  ;; 0-BCE variant of bfs-flat-16k for graphs with len(adj) >= 8192 and off[n] <= 8192 (zero per-vertex adj BCE preheader!).
-  (def- bfs-flat-16k-8k ((io !i32-vec) (adj i32-vec) (p i64) (end i64) (nd-ush i64) (dpt i64)) -> !i32-vec
-    (cond
-      ((fx< (i32-vec-len io) 16384) io)
-      ((fx< (i32-vec-len adj) 8192) io)
-      ((fx< p end)
-       (let* ((v (fxand (i32-vec-ref adj (fxand p 8191)) 1023))
-              (dv (fxand (i32-vec-ref io v) 2047))
-              (nd (fxand (fxshr nd-ush 24) 2047))
-              (u-sh (fxand nd-ush 4192256))
-              (tail (fxand dpt 4095))
-              (dp (fxand (fxshr dpt 12) 16383))
-              (nv (if (fx< dv nd) dv nd))
-              (delta (fx+ (if (fx>= dv nd) 4096 0) (if (fx> dv nd) 1 0))))
-         (bfs-flat-16k-8k (i32-vec-set (i32-vec-set (i32-vec-set io v nv) tail v) dp (fx+ u-sh v))
-           adj (fx+ p 1) end nd-ush (fx+ dpt delta))))
-      (t
-       (let* ((tail (fxand dpt 4095)) (dp (fxand (fxshr dpt 12) 16383))
-              (nd-old (fxshr nd-ush 24)) (head (i32-vec-ref io 16379)) (n (i32-vec-ref io 16381))
-              (done (cond
-                      ((fx>= head tail) t)
-                      ((not (fx= tail (fxshl n 1))) nil)
-                      (t (let* ((hv (fxand (i32-vec-ref io head) 1023))
-                                (tv (fxand (i32-vec-ref io (fxand (fx- tail 1) 4095)) 1023)))
-                           (fx= (i32-vec-ref io hv) (i32-vec-ref io tv)))))))
-         (if done
-           (let* ((lbase (fx+ (fxshl n 1) 1))
-                  (k (fxand (fx+ lbase (fxshl nd-old 1)) 16383))
-                  ((io1 !i32-vec) (i32-vec-set (i32-vec-set io k head) (fxand (fx+ k 1) 16383) dp)))
-             (i32-vec-set (i32-vec-set (i32-vec-set io1 16380 nd-old) 16382 dp) 16383 tail))
-           (let* ((u (fxand (i32-vec-ref io head) 1023))
-                  (du (i32-vec-ref io u)) (nnd (fx+ du 1))
-                  (lbase (fx+ (fxshl n 1) 1))
-                  ((io1 !i32-vec)
-                   (if (fx= nnd nd-old) io
-                     (let ((k (fxand (fx+ lbase (fxshl du 1)) 16383)))
-                       (i32-vec-set (i32-vec-set io k head) (fxand (fx+ k 1) 16383) dp))))
-                  ((io2 !i32-vec) (i32-vec-set io1 16379 (fx+ head 1)))
-                  (lo (i32-vec-ref io2 (fx+ 13312 u))) (hi (i32-vec-ref io2 (fx+ 13313 u))))
-             (bfs-flat-16k-8k io2 adj lo hi (fxor (fxshl nnd 24) (fxshl u 11)) dpt)))))))
-
-  ;; 6-GP-param zero-spill __pwf BRANCHLESS 0-BCE BFS shortest-path DAG builder for n <= 1024 & len(io) == 16384.
-  ;; Reads off[u] from io[13312+u] (copied once per block!), freeing a GP param for loop-invariant nd-ush = (nd<<24)|(u<<11)!
-  ;; dpt = (dp << 12) | tail; io[16379]=head, io[16380]=max_d, io[16381]=n, io[16382]=out_dp, io[16383]=out_tail.
-  ;; Layer table in io[2n+1..4n+5]: layer_q[d] at io[2n+1+2d], layer_dp[d] at io[2n+2+2d]; dbase = 4n+6.
-  (def- bfs-flat-16k ((io !i32-vec) (adj i32-vec) (p i64) (end i64) (nd-ush i64) (dpt i64)) -> !i32-vec
-    (cond
-      ((fx< (i32-vec-len io) 16384) io)
-      ((fx< p end)
-       (let* ((v (fxand (i32-vec-ref adj p) 1023))
-              (dv (fxand (i32-vec-ref io v) 2047))
-              (nd (fxand (fxshr nd-ush 24) 2047))
-              (u-sh (fxand nd-ush 4192256))
-              (tail (fxand dpt 4095))
-              (dp (fxand (fxshr dpt 12) 16383))
-              (nv (if (fx< dv nd) dv nd))
-              (delta (fx+ (if (fx>= dv nd) 4096 0) (if (fx> dv nd) 1 0))))
-         (bfs-flat-16k (i32-vec-set (i32-vec-set (i32-vec-set io v nv) tail v) dp (fx+ u-sh v))
-           adj (fx+ p 1) end nd-ush (fx+ dpt delta))))
-      (t
-       (let* ((tail (fxand dpt 4095)) (dp (fxand (fxshr dpt 12) 16383))
-              (nd-old (fxshr nd-ush 24)) (head (i32-vec-ref io 16379)) (n (i32-vec-ref io 16381))
-              (done (cond
-                      ((fx>= head tail) t)
-                      ((not (fx= tail (fxshl n 1))) nil)
-                      (t (let* ((hv (fxand (i32-vec-ref io head) 1023))
-                                (tv (fxand (i32-vec-ref io (fxand (fx- tail 1) 4095)) 1023)))
-                           (fx= (i32-vec-ref io hv) (i32-vec-ref io tv)))))))
-         (if done
-           (let* ((lbase (fx+ (fxshl n 1) 1))
-                  (k (fxand (fx+ lbase (fxshl nd-old 1)) 16383))
-                  ((io1 !i32-vec) (i32-vec-set (i32-vec-set io k head) (fxand (fx+ k 1) 16383) dp)))
-             (i32-vec-set (i32-vec-set (i32-vec-set io1 16380 nd-old) 16382 dp) 16383 tail))
-           (let* ((u (fxand (i32-vec-ref io head) 1023))
-                  (du (i32-vec-ref io u)) (nnd (fx+ du 1))
-                  (lbase (fx+ (fxshl n 1) 1))
-                  ((io1 !i32-vec)
-                   (if (fx= nnd nd-old) io
-                     (let ((k (fxand (fx+ lbase (fxshl du 1)) 16383)))
-                       (i32-vec-set (i32-vec-set io k head) (fxand (fx+ k 1) 16383) dp))))
-                  ((io2 !i32-vec) (i32-vec-set io1 16379 (fx+ head 1)))
-                  (lo (i32-vec-ref io2 (fx+ 13312 u))) (hi (i32-vec-ref io2 (fx+ 13313 u))))
-             (bfs-flat-16k io2 adj lo hi (fxor (fxshl nnd 24) (fxshl u 11)) dpt)))))))
-
-  ;; 2x-unrolled 4-GP zero-branch flat forward sigma pass over packed (u<<11)|v DAG edges io[k..end) (0-BCE on work).
-  (def- sig-fwd-flat-2x ((work !f64-vec) (io &i32-vec) (k i64) (end2 i64)) -> !f64-vec
-    (if (or (fx>= k end2) (fx< (f64-vec-len work) 2048)) work
-      (let* ((e0 (i32-vec-ref io k)) (u0 (fxand (fxshr e0 11) 1023)) (v0 (fxand e0 1023))
-             ((w1 !f64-vec) (f64-vec-set work v0 (f64+ (f64-vec-ref work v0) (f64-vec-ref work u0))))
-             (e1 (i32-vec-ref io (fx+ k 1))) (u1 (fxand (fxshr e1 11) 1023)) (v1 (fxand e1 1023)))
-        (sig-fwd-flat-2x (f64-vec-set w1 v1 (f64+ (f64-vec-ref w1 v1) (f64-vec-ref w1 u1))) io (fx+ k 2) end2))))
-
-  ;; Forward sigma over io[k..end) using 2x main loop + 1-edge tail.
-  (def- sig-fwd-flat-2k ((work !f64-vec) (io &i32-vec) (k i64) (end i64)) -> !f64-vec
-    (let* ((end2 (fx+ k (fxand (fx- end k) -2)))
-           ((w1 !f64-vec) (sig-fwd-flat-2x work io k end2)))
-      (if (fx< end2 end)
-        (let* ((e (i32-vec-ref io end2)) (u (fxand (fxshr e 11) 1023)) (v (fxand e 1023)))
-          (f64-vec-set w1 v (f64+ (f64-vec-ref w1 v) (f64-vec-ref w1 u))))
-        w1)))
-
-  ;; 2x-unrolled 4-GP zero-branch flat reverse layer edge sweep: dep[u] += cv[v] (0-BCE on work!).
-  (def- dep-edge-flat-2x ((work !f64-vec) (io &i32-vec) (k i64) (end2 i64)) -> !f64-vec
-    (if (or (fx>= k end2) (fx< (f64-vec-len work) 3072)) work
-      (let* ((e0 (i32-vec-ref io k)) (du0 (fx+ 2048 (fxand (fxshr e0 11) 1023)))
-             (cv0 (f64-vec-ref work (fx+ 1024 (fxand e0 1023))))
-             ((w1 !f64-vec) (f64-vec-set work du0 (f64+ (f64-vec-ref work du0) cv0)))
-             (e1 (i32-vec-ref io (fx+ k 1))) (du1 (fx+ 2048 (fxand (fxshr e1 11) 1023)))
-             (cv1 (f64-vec-ref w1 (fx+ 1024 (fxand e1 1023)))))
-        (dep-edge-flat-2x (f64-vec-set w1 du1 (f64+ (f64-vec-ref w1 du1) cv1)) io (fx+ k 2) end2))))
-
-  ;; Reverse layer edge sweep over io[k..end) using 2x main loop + 1-edge tail.
-  (def- dep-edge-flat-1k ((work !f64-vec) (io &i32-vec) (k i64) (end i64)) -> !f64-vec
-    (let* ((end2 (fx+ k (fxand (fx- end k) -2)))
-           ((w1 !f64-vec) (dep-edge-flat-2x work io k end2)))
-      (if (fx< end2 end)
-        (let* ((e (i32-vec-ref io end2)) (du (fx+ 2048 (fxand (fxshr e 11) 1023)))
-               (cv (f64-vec-ref w1 (fx+ 1024 (fxand e 1023)))))
-          (f64-vec-set w1 du (f64+ (f64-vec-ref w1 du) cv)))
-        w1)))
-
-  ;; Zero-branch layer vertex finalizer: sets cv[u] = (1 + sig[u]*dep[u])/sig[u] and stores dep[u] = sig[u]*dep[u].
-  (def- dep-layer-fin-1k ((work !f64-vec) (io &i32-vec) (q i64) (qend i64)) -> !f64-vec
-    (if (or (fx>= q qend) (fx< (f64-vec-len work) 3072)) work
-      (let* ((u (fxand (i32-vec-ref io q) 1023))
-             (su (f64-vec-ref work u)) (du (fx+ 2048 u))
-             (d (f64* su (f64-vec-ref work du)))
-             ((w1 !f64-vec) (f64-vec-set (f64-vec-set work (fx+ 1024 u) (f64/ (f64+ 1.0 d) su)) du d)))
-        (dep-layer-fin-1k w1 io (fx+ q 1) qend))))
-
-  ;; Zeroes work[0..n) (sig) and work[2048..2048+n) (dep) for reached vertices io[q..tail) in one BCE + PWF loop.
-  (def- reset-flat-1k ((work !f64-vec) (io &i32-vec) (q i64) (tail i64)) -> !f64-vec
-    (if (or (fx>= q tail) (fx< (f64-vec-len work) 3072)) work
-      (let ((v (fxand (i32-vec-ref io q) 1023)))
-        (reset-flat-1k (f64-vec-set (f64-vec-set work v 0.0) (fx+ 2048 v) 0.0) io (fx+ q 1) tail))))
-
-  ;; Branchless accumulation of work[2048+u] into out[base+u] for io[q..stop) (zero branch misses, bit-exact for d >= 0.0!).
-  (def- bt-add-flat-1k ((out !f64-vec) (io &i32-vec) (work &f64-vec) (base i64) (q i64) (stop i64)) -> !f64-vec
-    (if (or (fx>= q stop) (fx< (f64-vec-len work) 3072)) out
-      (let* ((u (fxand (i32-vec-ref io q) 1023)) (d (f64-vec-ref work (fx+ 2048 u))) (pos (fx+ base u)))
-        (bt-add-flat-1k (f64-vec-set out pos (f64+ (f64-vec-ref out pos) d)) io work base (fx+ q 1) stop))))
-
-  ;; Sets leaf layer cv[v] = 1.0 / sig[v] for io[q..tail) in work[1024+v] (0-BCE on work!).
-  (def- set-leaves-flat-1k ((work !f64-vec) (io &i32-vec) (q i64) (tail i64)) -> !f64-vec
-    (if (or (fx>= q tail) (fx< (f64-vec-len work) 3072)) work
-      (let* ((v (fxand (i32-vec-ref io q) 1023)) (c (f64/ 1.0 (f64-vec-ref work v))))
-        (set-leaves-flat-1k (f64-vec-set work (fx+ 1024 v) c) io (fx+ q 1) tail))))
-
-  ;; Walks BFS layers L = d_max - 1 down to 1 using zero-branch flat edge + vertex sweeps (only ~4 iterations/source!).
-  (def- dep-layers-1k ((work !f64-vec) (io &i32-vec) (lbase i64) (d i64)) -> !f64-vec
-    (if (fx<= d 0) work
-      (let* ((k0 (fx+ lbase (fxshl d 1)))
-             (q0 (i32-vec-ref io k0)) (dp0 (i32-vec-ref io (fx+ k0 1)))
-             (q1 (i32-vec-ref io (fx+ k0 2))) (dp1 (i32-vec-ref io (fx+ k0 3)))
-             ((w1 !f64-vec) (dep-edge-flat-1k work io dp0 dp1))
-             ((w2 !f64-vec) (dep-layer-fin-1k w1 io q0 q1)))
-        (dep-layers-1k w2 io lbase (fx- d 1)))))
-
   ;; Exact multiplicity overflow check over all reached vertices io[k..end).
   (def- bt-sig-ok? ((work &f64-vec) (io &i32-vec) (k i64) (tail i64)) -> bool
     (or (fx>= k tail)
         (and (f64< (f64-vec-ref work (i32-vec-ref io k)) 1e300)
              (bt-sig-ok? work io (fx+ k 1) tail))))
-
-  ;; Self-tail-recursive 3-phase flat-layer Brandes DAG runner for 64 < n <= 1024 (O(1) stack on Wasm32!).
-  ;; 100% branchless BFS + zero-branch flat forward sigma + zero-branch layer-flat backprop!
-  (def- bt-dag-run ((st BtState) (adj i32-vec) (s0 i64) (b0 i64) (blk-end i64)
-                    (io !i32-vec) (work !f64-vec) (blk !f64-vec) (out !f64-vec)) -> (r/Result f64-vec str)
-    (let* ((off (btstate-off st))
-           (n (btstate-n st))
-           (n1 (fx+ n 1))
-           (lo (i32-vec-ref off s0))
-           (hi (i32-vec-ref off (fx+ s0 1)))
-           (lbase (fx+ (fxshl n 1) 1))
-           (dbase (fx+ (fxshl n 2) 6))
-           ((io0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set
-                             (i32-vec-set io s0 0) n s0) lbase n) (fx+ lbase 1) dbase) 16379 n1) 16381 n))
-           ((io1 !i32-vec)
-            (if (and (fx>= (i32-vec-len adj) 8192) (fx<= (i32-vec-ref off n) 8192))
-              (bfs-flat-16k-8k io0 adj lo hi (fxor (fxshl 1 24) (fxshl s0 11)) (fxor (fxshl dbase 12) n1))
-              (bfs-flat-16k io0 adj lo hi (fxor (fxshl 1 24) (fxshl s0 11)) (fxor (fxshl dbase 12) n1))))
-           (max-d (i32-vec-ref io1 16380))
-           (dp-end (i32-vec-ref io1 16382))
-           (tail (i32-vec-ref io1 16383))
-           (stop (i32-vec-ref io1 (fx+ lbase (fxshl max-d 1))))
-           ((w0 !f64-vec) (f64-vec-set work s0 1.0))
-           ((w1 !f64-vec) (sig-fwd-flat-2k w0 io1 dbase dp-end)))
-      (if (not (bt-sig-ok? w1 io1 n tail))
-        (r/Err "graph: shortest-path multiplicity exceeds numeric range")
-        (let* (((w2 !f64-vec) (if (fx<= (fx- stop 1) n) w1
-                                (let (((wl !f64-vec) (if (fx< stop tail) (set-leaves-flat-1k w1 io1 stop tail) w1)))
-                                  (dep-layers-1k wl io1 lbase (fx- max-d 1)))))
-               ((b1 !f64-vec) (if (fx<= (fx- stop 1) n) blk (bt-add-flat-1k blk io1 w2 b0 n1 stop)))
-               ((w3 !f64-vec) (reset-flat-1k w2 io1 n tail))
-               ((io2 !i32-vec) (reset-bt-io io1 n tail n1))
-               (s1 (next-noniso off (fx+ s0 1) (btstate-stop st))))
-          (cond
-            ((fx< s1 blk-end)
-             (bt-dag-run st adj s1 (fx+ b0 (fx* (fx- s1 s0) (btstate-stride st))) blk-end io2 w3 b1 out))
-            ((fx= blk-end (btstate-stop st))
-             (if (fx= (len out) 0) (r/Ok b1) (r/Ok (add-row b1 0 0 n out))))
-            (t
-             (let* (((o1 !f64-vec) (add-row b1 0 0 n out))
-                    (s2 (next-noniso off blk-end (btstate-stop st))))
-               (if (fx>= s2 (btstate-stop st))
-                 (r/Ok o1)
-                 (let* ((be0 (fx+ (fxand s2 -64) 64))
-                        (be1 (if (fx< be0 (btstate-stop st)) be0 (btstate-stop st)))
-                        ((b2 !f64-vec) (fill-const b1 0.0 0 n)))
-                   (bt-dag-run st adj s2 0 be1 io2 w3 b2 o1))))))))))
-
-  ;; Processes unweighted betweenness for sources [s, stop) using the flat-layer DAG fast path (64 < n <= 1024).
-  (def- bt-dag-range ((st BtState) (adj i32-vec) (s i64) (base i64)
-                      (io !i32-vec) (work !f64-vec) (out !f64-vec)) -> (r/Result f64-vec str)
-    (let* ((off (btstate-off st)) (n (btstate-n st)) (s0 (next-noniso off s (btstate-stop st))))
-      (if (fx>= s0 (btstate-stop st)) (r/Ok out)
-        (bt-dag-run st (adj-for-8k adj) s0 (fx+ base (fx* (fx- s0 s) (btstate-stride st))) (btstate-stop st)
-          (copy-off-to-io io off 0 (fx+ n 1)) work out (f64-vec-make 0 0.0)))))
 
   ;; Marks last-layer leaf vertices queue[i..tail) with work[n+v] = 1.0/sig[v] (general recorded-DAG path, n > 64).
   (def- set-bt-leaves ((work !f64-vec) (io &i32-vec) (i i64) (tail i64) (n i64)) -> !f64-vec
@@ -1041,27 +743,18 @@
           (bfs-bt-dag 1.0 off adj (i32-vec-ref off s0) (i32-vec-ref off (fx+ s0 1)) 1
             (fxor (fxshl n1 26) n1) dbase st io1 (f64-vec-set work s0 1.0) out)))))
 
-  ;; Serial canonical 64-source blocked runner for n > 128 (mode: 2=flat-16k, 1=recorded-DAG, 0=tight-memory; bit-identical to 8c!).
+  ;; Serial canonical 64-source blocked runner for n > 128 (mode: 1=recorded-DAG, 0=tight-memory; bit-identical to 8c!).
   (def- bt-dag-blocked-1c ((off i32-vec) (adj i32-vec) (n i64) (s i64) (mode i64) (io-sz i64) (wk-sz i64)
                            (out !f64-vec)) -> (r/Result f64-vec str)
-    (cond
-      ((fx= mode 2)
-       (let ((s0 (next-noniso off s n)))
-         (if (fx>= s0 n) (r/Ok out)
-           (let* ((be0 (fx+ (fxand s0 -64) 64)) (be1 (if (fx< be0 n) be0 n))
-                  (adj8 (adj-for-8k adj))
-                  ((io0 !i32-vec) (copy-off-to-io (i32-vec-make io-sz (fx+ n 1)) off 0 (fx+ n 1))))
-             (bt-dag-run (make-btstate off adj8 n n 0) adj8 s0 0 be1
-               io0 (f64-vec-make wk-sz 0.0) (f64-vec-make n 0.0) out)))))
-      ((fx>= s n) (r/Ok out))
-      (t (let* ((e0 (fx+ s 64)) (e (if (fx< e0 n) e0 n))
-                (st (make-btstate off adj n e 0))
-                ((io0 !i32-vec) (i32-vec-make io-sz (fx+ n 1)))
-                ((wk0 !f64-vec) (f64-vec-make wk-sz 0.0))
-                ((blk0 !f64-vec) (f64-vec-make n 0.0)))
-           (match (if (fx= mode 1) (bt-dag-gen-range st adj s 0 io0 wk0 blk0) (bt-unweighted-range st adj s 0 io0 wk0 blk0))
-             ((r/Err err) (r/Err err))
-             ((r/Ok blk) (bt-dag-blocked-1c off adj n e mode io-sz wk-sz (add-row blk 0 0 n out))))))))
+    (if (fx>= s n) (r/Ok out)
+      (let* ((e0 (fx+ s 64)) (e (if (fx< e0 n) e0 n))
+             (st (make-btstate off adj n e 0))
+             ((io0 !i32-vec) (i32-vec-make io-sz (fx+ n 1)))
+             ((wk0 !f64-vec) (f64-vec-make wk-sz 0.0))
+             ((blk0 !f64-vec) (f64-vec-make n 0.0)))
+        (match (if (fx= mode 1) (bt-dag-gen-range st adj s 0 io0 wk0 blk0) (bt-unweighted-range st adj s 0 io0 wk0 blk0))
+          ((r/Err err) (r/Err err))
+          ((r/Ok blk) (bt-dag-blocked-1c off adj n e mode io-sz wk-sz (add-row blk 0 0 n out)))))))
 
   ;; Accumulates one source's dependencies work[2u+1] into out[base+u] for the tight-memory/general path.
   (def- bt-add-all-out ((out !f64-vec) (io &i32-vec) (work &f64-vec) (base i64) (i i64) (tail i64)) -> !f64-vec
@@ -1178,24 +871,10 @@
           (bfs-cl-all off adj (i32-vec-ref off s0) (i32-vec-ref off (fx+ s0 1)) 1 (fx+ n 1) (fx+ n 1)
             st s0 (fx+ k (fxshl (fx- s0 s) 1)) (i32-vec-set (i32-vec-set io s0 0) n s0) out)))))
 
-  ;; Adds one packed source dependency row into the global betweenness accumulator using 4x unrolling.
-  (def- add-row-4 ((rows &f64-vec) (base i64) (i i64) (n4 i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i n4) out
-      (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3)) (b (fx+ base i))
-             ((o1 !f64-vec) (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64-vec-ref rows b))))
-             ((o2 !f64-vec) (f64-vec-set o1 i1 (f64+ (f64-vec-ref o1 i1) (f64-vec-ref rows (fx+ b 1)))))
-             ((o3 !f64-vec) (f64-vec-set o2 i2 (f64+ (f64-vec-ref o2 i2) (f64-vec-ref rows (fx+ b 2))))))
-        (add-row-4 rows base (fx+ i 4) n4 (f64-vec-set o3 i3 (f64+ (f64-vec-ref o3 i3) (f64-vec-ref rows (fx+ b 3))))))))
-
-  ;; Finishes the remaining 0..3 lanes of a packed source dependency row.
-  (def- add-row-tail ((rows &f64-vec) (base i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i n) out
-      (add-row-tail rows base (fx+ i 1) n (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64-vec-ref rows (fx+ base i)))))))
-
-  ;; Adds one packed source dependency row into the global betweenness accumulator.
+  ;; Adds one packed source dependency row into out[i..n) from rows[base+i..base+n).
   (def- add-row ((rows &f64-vec) (base i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (let ((n4 (fxand n -4)))
-      (add-row-tail rows base n4 n (add-row-4 rows base i n4 out))))
+    (if (fx>= i n) out
+      (add-row rows base (fx+ i 1) n (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64-vec-ref rows (fx+ base i)))))))
 
   ;; Folds all source rows returned by one worker chunk in strict increasing source order.
   (def- fold-chunk ((rows f64-vec) (c i64) (cnt i64) (n i64) (out !f64-vec)) -> !f64-vec
@@ -1226,31 +905,33 @@
                                   (fold-chunk rows 0 cnt n out)))))
            (fold-bt-wave jobs res (fx+ i 1) n blk-mode o1))))))
 
-  ;; Schedules chunked parallel waves for unweighted betweenness (mode: 2=flat-16k, 1=recorded-DAG, 0=tight-memory; bit-exact 1c parity).
-  (def- bt-unweighted-par ((off i32-vec) (adj i32-vec) (n i64) (s i64) (workers i64) (chunk i64)
+  ;; Schedules chunked parallel waves for unweighted betweenness (mode: 2=bp56-blocks, 1=recorded-DAG, 0=tight-memory; bit-exact 1c parity).
+  (def- bt-unweighted-par ((off i32-vec) (adj i32-vec) (n i64) (s i64) (lim i64) (workers i64) (chunk i64)
                            (mode i64) (blk-mode bool) (out !f64-vec)) -> (r/Result f64-vec str)
-    (if (fx>= s n) (r/Ok out)
-      (let* ((rem (fx- n s)) (need (fx/ (fx+ rem (fx- chunk 1)) chunk))
+    (if (fx>= s lim) (r/Ok out)
+      (let* ((rem (fx- lim s)) (need (fx/ (fx+ rem (fx- chunk 1)) chunk))
              (k (if (fx< workers need) workers need))
-             (js (chunk-jobs s n chunk 0 k (vec-make k (cons 0 0))))
-             (io-sz (cond ((fx= mode 2) 16384) ((fx= mode 1) (fx+ (fx+ (fx* 3 n) 4) (len adj))) (t (fx+ (fx* 2 n) 2))))
-             (wk-sz (cond ((fx= mode 2) 3072) ((fx= mode 1) (fx* 3 n)) (t (fxshl n 1))))
+             (js (chunk-jobs s lim chunk 0 k (vec-make k (cons 0 0))))
+             (io-sz (if (fx= mode 1) (fx+ (fx+ (fx* 3 n) 4) (len adj)) (fx+ (fx* 2 n) 2)))
+             (wk-sz (if (fx= mode 1) (fx* 3 n) (fxshl n 1)))
              (res (pmap-vec
                     (lambda ((jb (pair i64 i64))) -> (r/Result f64-vec str)
-                      (let* ((a (car jb)) (b (cdr jb)) (strd (if blk-mode 0 n))
+                      (let* ((a (car jb)) (b (cdr jb))
                              (osz (if blk-mode n (fx* (fx- b a) n)))
-                             (st (make-btstate off adj n b strd))
-                             ((io0 !i32-vec) (i32-vec-make io-sz (fx+ n 1)))
-                             ((wk0 !f64-vec) (f64-vec-make wk-sz 0.0))
                              ((o0 !f64-vec) (f64-vec-make osz 0.0)))
-                        (cond
-                          ((fx= mode 2) (bt-dag-range st adj a 0 io0 wk0 o0))
-                          ((fx= mode 1) (bt-dag-gen-range st adj a 0 io0 wk0 o0))
-                          (t (bt-unweighted-range st adj a 0 io0 wk0 o0)))))
+                        (if (fx= mode 2)
+                          (bp-run-blocks! off adj n a b n 0
+                            (i64-vec-make (fx+ (fx* 35 n) 2) 0) (f64-vec-make (fx+ (fx+ (fx* 168 n) n) 1) 0.0) o0)
+                          (let* ((st (make-btstate off adj n b (if blk-mode 0 n)))
+                                 ((io0 !i32-vec) (i32-vec-make io-sz (fx+ n 1)))
+                                 ((wk0 !f64-vec) (f64-vec-make wk-sz 0.0)))
+                            (if (fx= mode 1)
+                              (bt-dag-gen-range st adj a 0 io0 wk0 o0)
+                              (bt-unweighted-range st adj a 0 io0 wk0 o0))))))
                     js))
              (err (first-bt-err res 0)))
         (if (not (null err)) (r/Err err)
-          (bt-unweighted-par off adj n (cdr (at js (fx- k 1))) workers chunk mode blk-mode
+          (bt-unweighted-par off adj n (cdr (at js (fx- k 1))) lim workers chunk mode blk-mode
             (fold-bt-wave js res 0 n blk-mode out))))))
 
   ;; Unpacks one worker's closeness pairs into the classic and harmonic planes of out.
@@ -1328,47 +1009,232 @@
            (fair (fx/ (fx+ n (fx- w 1)) w)))
       (if (fx< fair c0) (if (fx< fair 1) 1 fair) c0)))
 
+  ;; ---- 56-source SIMD Bit-Parallel Brandes (undirected unweighted, 64 < n <= 2048, bit-exact 1c == 8c) ----
+
+  ;; Zeroes i64-vec slice a[i..end) in place.
+  (def- bp-zero-i64! ((a !i64-vec) (i i64) (end i64)) -> !i64-vec
+    (if (fx>= i end) a (bp-zero-i64! (i64-vec-set a i 0) (fx+ i 1) end)))
+
+  ;; Accumulates 1 active neighbor row src[s0..s0+56) into nursery 56-lane L1d row.
+  (def- bp-row-add1! ((row !f64-vec) (src &f64-vec) (s0 i64) (k i64)) -> !f64-vec
+    (if (fx>= k 56) row
+      (bp-row-add1! (f64-vec-set row k (f64+ (f64-vec-ref row k) (f64-vec-ref src (fx+ s0 k)))) src s0 (fx+ k 1))))
+
+  ;; Accumulates 3 active neighbor rows into nursery 56-lane L1d row in strict left-to-right order (6 GP params, 0 spills).
+  (def- bp-row-add3! ((row !f64-vec) (src &f64-vec) (s0 i64) (s1 i64) (s2 i64) (k i64)) -> !f64-vec
+    (if (fx>= k 56) row
+      (bp-row-add3! (f64-vec-set row k
+                      (f64+ (f64+ (f64+ (f64-vec-ref row k) (f64-vec-ref src (fx+ s0 k)))
+                                  (f64-vec-ref src (fx+ s1 k)))
+                            (f64-vec-ref src (fx+ s2 k))))
+        src s0 s1 s2 (fx+ k 1))))
+
+  ;; Batched 3-neighbor vectorized pull over adj[p..end) into pre-zeroed nursery 56-lane L1d row.
+  (def- bp-pull-u! ((row !f64-vec) (buf &f64-vec) (bm &i64-vec) (adj &i32-vec)
+                    (p i64) (end i64) (fv i64) (lbase i64) (src0 i64)
+                    (cnt i64) (s0 i64) (s1 i64)) -> !f64-vec
+    (if (fx>= p end)
+      (cond
+        ((fx= cnt 0) row)
+        ((fx= cnt 1) (bp-row-add1! row buf s0 0))
+        (t           (bp-row-add1! (bp-row-add1! row buf s0 0) buf s1 0)))
+      (let* ((u (i32-vec-ref adj p))
+             (m (fxand fv (i64-vec-ref bm (fx+ lbase u)))))
+        (if (fx= m 0)
+          (bp-pull-u! row buf bm adj (fx+ p 1) end fv lbase src0 cnt s0 s1)
+          (let ((su (fx+ src0 (fx* u 56))))
+            (cond
+              ((fx= cnt 0) (bp-pull-u! row buf bm adj (fx+ p 1) end fv lbase src0 1 su s1))
+              ((fx= cnt 1) (bp-pull-u! row buf bm adj (fx+ p 1) end fv lbase src0 2 s0 su))
+              (t (bp-pull-u! (bp-row-add3! row buf s0 s1 su 0)
+                   buf bm adj (fx+ p 1) end fv lbase src0 0 0 0))))))))
+
+  ;; Bit-parallel BFS edge scatter ORing 56-source frontier mask fu into bm[n + adj[p]].
+  (def- bp-scatter-bm! ((bm !i64-vec) (adj &i32-vec) (p i64) (end i64) (fu i64) (n i64)) -> !i64-vec
+    (if (fx>= p end) bm
+      (let ((nv (fx+ n (i32-vec-ref adj p))))
+        (bp-scatter-bm! (i64-vec-set bm nv (fxor (i64-vec-ref bm nv) fu)) adj (fx+ p 1) end fu n))))
+
+  ;; Sweeps all active vertices in layer d during 56-source bit-parallel BFS.
+  (def- bp-level-edges! ((bm !i64-vec) (off &i32-vec) (adj &i32-vec) (u i64) (n i64) (cbase i64)) -> !i64-vec
+    (if (fx>= u n) bm
+      (let ((fu (i64-vec-ref bm (fx+ cbase u))))
+        (if (fx= fu 0)
+          (bp-level-edges! bm off adj (fx+ u 1) n cbase)
+          (bp-level-edges! (bp-scatter-bm! bm adj (i32-vec-ref off u) (i32-vec-ref off (fx+ u 1)) fu n)
+            off adj (fx+ u 1) n cbase)))))
+
+  ;; Advances visited masks, populates lay[d+1], clears nxt[0..n), and records non-empty bitmask at bm[len-1].
+  (def- bp-level-adv! ((bm !i64-vec) (v i64) (n i64) (nbase i64) (any i64)) -> !i64-vec
+    (if (fx>= v n)
+      (i64-vec-set bm (fx- (i64-vec-len bm) 1) any)
+      (let* ((nv (fx+ n v))
+             (raw (i64-vec-ref bm nv))
+             (vv (i64-vec-ref bm v))
+             (nw (fxand raw (fxxor vv -1))))
+        (bp-level-adv! (i64-vec-set (i64-vec-set (i64-vec-set bm v (fxor vv nw)) nv 0) (fx+ nbase v) nw)
+          (fx+ v 1) n nbase (fxor any nw)))))
+
+  ;; Runs 56-source bit-parallel BFS for dmax in 0..maxd-1 (0..31 when maxd=32); writes dmax at bm[len-2], or -1 if eccentricity >= maxd.
+  (def- bp-bfs-all! ((bm !i64-vec) (off &i32-vec) (adj &i32-vec) (n i64) (d i64) (maxd i64)) -> !i64-vec
+    (let* ((cbase (fx* (fx+ d 2) n))
+           (nbase (fx+ cbase n))
+           ((bm1 !i64-vec) (bp-level-edges! bm off adj 0 n cbase))
+           ((bm2 !i64-vec) (bp-level-adv! bm1 0 n nbase 0))
+           (any (i64-vec-ref bm2 (fx- (i64-vec-len bm2) 1))))
+      (cond
+        ((fx= any 0) (i64-vec-set bm2 (fx- (i64-vec-len bm2) 2) d))
+        ((fx>= (fx+ d 1) maxd) (i64-vec-set bm2 (fx- (i64-vec-len bm2) 2) -1))
+        (t (bp-bfs-all! bm2 off adj n (fx+ d 1) maxd)))))
+
+  ;; Commits active sigma lanes from row into dst and sigAll, setting overflow sentinel at buf[ovf-idx] if >= 1e300.
+  (def- bp-commit-row! ((buf !f64-vec) (row &f64-vec) (d1 i64) (d2 i64) (m i64) (ovf-idx i64)) -> !f64-vec
+    (if (fx= m 0) buf
+      (let* ((k (i64-ctz m)) (val (f64-vec-ref row k))
+             ((b1 !f64-vec) (if (f64< val 1e300) buf (f64-vec-set buf ovf-idx -1.0))))
+        (bp-commit-row! (f64-vec-set (f64-vec-set b1 (fx+ d1 k) val) (fx+ d2 k) val) row d1 d2 (fxand m (fx- m 1)) ovf-idx))))
+
+  ;; Zeroes only the active 56-lane rows of buffer offset b0 that belong to layer lbase.
+  (def- bp-clear-lvl! ((buf !f64-vec) (bm &i64-vec) (u i64) (n i64) (lbase i64) (b0 i64)) -> !f64-vec
+    (cond
+      ((fx>= u n) buf)
+      ((fx= (i64-vec-ref bm (fx+ lbase u)) 0)
+       (bp-clear-lvl! buf bm (fx+ u 1) n lbase b0))
+      (t
+       (let ((s (fx+ b0 (fx* u 56))))
+         (bp-clear-lvl! (fill-const buf 0.0 s (fx+ s 56)) bm (fx+ u 1) n lbase b0)))))
+
+  ;; Finalizes vertex u's reverse Brandes dependencies for active bits m and accumulates into block slot out-u.
+  (def- bp-rev-fin! ((buf !f64-vec) (row &f64-vec) (cvb i64) (sigb i64) (out-u i64) (m i64) (acc f64)) -> !f64-vec
+    (if (fx= m 0)
+      (f64-vec-set buf out-u (f64+ (f64-vec-ref buf out-u) acc))
+      (let* ((k (i64-ctz m)) (su (f64-vec-ref buf (fx+ sigb k)))
+             (du (f64* su (f64-vec-ref row k))))
+        (bp-rev-fin! (f64-vec-set buf (fx+ cvb k) (f64/ (f64+ 1.0 du) su))
+          row cvb sigb out-u (fxand m (fx- m 1)) (f64+ acc du)))))
+
+  ;; Unified level sweeper for forward sigma (fwd=t) and reverse backprop/leaf init (fwd=nil; pull-base < 0 skips pull).
+  (def- bp-lvl! ((buf !f64-vec) (row !f64-vec) (bm &i64-vec) (off &i32-vec) (adj &i32-vec)
+                 (v i64) (n i64) (act-base i64) (pull-base i64) (src0 i64) (dst0 i64) (nb i64) (fwd bool)) -> !f64-vec
+    (if (fx>= v n) buf
+      (let ((fv (i64-vec-ref bm (fx+ act-base v))))
+        (if (fx= fv 0)
+          (bp-lvl! buf row bm off adj (fx+ v 1) n act-base pull-base src0 dst0 nb fwd)
+          (let* (((r0 !f64-vec) (fill-const row 0.0 0 56))
+                 ((r1 !f64-vec) (if (fx< pull-base 0) r0
+                                  (bp-pull-u! r0 buf bm adj (i32-vec-ref off v) (i32-vec-ref off (fx+ v 1)) fv pull-base src0 0 0 0)))
+                 (vb (fx* v 56)) (sig0 (fxshl nb 1)) (out0 (fx+ sig0 nb))
+                 ((b1 !f64-vec) (if fwd
+                                  (bp-commit-row! buf r1 (fx+ dst0 vb) (fx+ sig0 vb) fv (fx+ out0 n))
+                                  (bp-rev-fin! buf r1 (fx+ dst0 vb) (fx+ sig0 vb) (fx+ out0 v) fv 0.0))))
+            (bp-lvl! b1 r1 bm off adj (fx+ v 1) n act-base pull-base src0 dst0 nb fwd))))))
+
+  ;; Unified forward (fwd=t: d=0..dmax-1) and reverse (fwd=nil: d=dmax..1) level sweep clearing transient buffers.
+  (def- bp-sweep-all! ((buf !f64-vec) (bm &i64-vec) (off &i32-vec) (adj &i32-vec)
+                       (n i64) (d i64) (dmax i64) (src0 i64) (dst0 i64) (nb i64) (fwd bool)) -> !f64-vec
+    (if (if fwd (fx>= d dmax) (fx<= d 0))
+      (bp-clear-lvl! buf bm 0 n (if fwd (fx* (fx+ dmax 2) n) (fx* 3 n)) src0)
+      (let* ((cbase (fx* (fx+ d 2) n))
+             (act (if fwd (fx+ cbase n) cbase))
+             (pull (cond (fwd cbase) ((fx= d dmax) -1) (t (fx+ cbase n))))
+             ((b1 !f64-vec) (bp-lvl! buf (f64-vec-make 56 0.0) bm off adj 0 n act pull src0 dst0 nb fwd))
+             ((b2 !f64-vec) (if (fx< pull 0) b1 (bp-clear-lvl! b1 bm 0 n pull src0))))
+        (bp-sweep-all! b2 bm off adj n (if fwd (fx+ d 1) (fx- d 1)) dmax dst0 src0 nb fwd))))
+
+  ;; Seeds 56-source batch [s0..s0+cnt) into vis bm[0..n) and lay[0] bm[2n..3n).
+  (def- bp-seed-bm! ((bm !i64-vec) (s0 i64) (k i64) (cnt i64) (n i64)) -> !i64-vec
+    (if (fx>= k cnt) bm
+      (let ((s (fx+ s0 k)) (bit (fxshl 1 k)))
+        (bp-seed-bm! (i64-vec-set (i64-vec-set bm s bit) (fx+ (fxshl n 1) s) bit) s0 (fx+ k 1) cnt n))))
+
+  ;; Seeds sigma = 1.0 for sources [s0..s0+cnt) into buf0 and sigAll.
+  (def- bp-seed-buf! ((buf !f64-vec) (s0 i64) (k i64) (cnt i64) (sig0 i64)) -> !f64-vec
+    (if (fx>= k cnt) buf
+      (let ((idx (fx+ (fx* (fx+ s0 k) 56) k)))
+        (bp-seed-buf! (f64-vec-set (f64-vec-set buf idx 1.0) (fx+ sig0 idx) 1.0) s0 (fx+ k 1) cnt sig0))))
+
+  ;; Runs canonical 56-source blocks [b..bend) into either cumulative out (stride=0) or per-block slice out (stride=n).
+  ;; Falls back seamlessly to exact bt-unweighted-range on any block whose eccentricity reaches 32.
+  (def- bp-run-blocks! ((off i32-vec) (adj i32-vec) (n i64) (b i64) (bend i64) (stride i64) (opos i64)
+                        (bm !i64-vec) (buf !f64-vec) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx>= b bend) (r/Ok out)
+      (let* ((s0 (fx* b 56)) (rem (fx- n s0)) (cnt (if (fx< rem 56) rem 56))
+             (nb (fx* n 56)) (sig0 (fxshl nb 1)) (out0 (fx+ sig0 nb)) (ovf-idx (fx+ out0 n))
+             ((bm0 !i64-vec) (bp-seed-bm! bm s0 0 cnt n))
+             ((bm1 !i64-vec) (bp-bfs-all! bm0 off adj n 0 32))
+             (dmax (i64-vec-ref bm1 (fx- (i64-vec-len bm1) 2))))
+        (if (fx< dmax 0)
+          (let* ((st (make-btstate off adj n (fx+ s0 cnt) 0))
+                 ((bm2 !i64-vec) (bp-zero-i64! bm1 0 (fx* 35 n))))
+            (match (bt-unweighted-range st adj s0 0 (i32-vec-make (fx+ (fx* 2 n) 2) (fx+ n 1))
+                     (f64-vec-make (fxshl n 1) 0.0) (f64-vec-make n 0.0))
+              ((r/Err e) (r/Err e))
+              ((r/Ok blk)
+               (let (((o1 !f64-vec) (add-row blk (fx- 0 opos) opos (fx+ opos n) out)))
+                 (bp-run-blocks! off adj n (fx+ b 1) bend stride (fx+ opos stride) bm2 buf o1)))))
+          (let* (((b0 !f64-vec) (bp-seed-buf! buf s0 0 cnt sig0))
+                 ((b1 !f64-vec) (bp-sweep-all! b0 bm1 off adj n 0 dmax 0 nb nb t)))
+            (if (f64< (f64-vec-ref b1 ovf-idx) 0.0)
+              (r/Err "graph: shortest-path multiplicity exceeds numeric range")
+              (let* (((b2 !f64-vec) (if (fx= dmax 0) b1 (bp-sweep-all! b1 bm1 off adj n dmax dmax nb 0 nb nil)))
+                     ((o1 !f64-vec) (add-row b2 (fx- out0 opos) opos (fx+ opos n) out))
+                     ((b3 !f64-vec) (fill-const b2 0.0 out0 ovf-idx))
+                     ((bm2 !i64-vec) (bp-zero-i64! (bp-zero-i64! bm1 0 n) (fxshl n 1) (fx* (fx+ dmax 3) n))))
+                (bp-run-blocks! off adj n (fx+ b 1) bend stride (fx+ opos stride) bm2 b3 o1))))))))
+
   ;; Plans bounded source jobs only after accepting the graph's packed lanes.
   (def- centrality-checked ((g g/AnalyticsGraph) (weighted bool) (workers int) (counts bool)) -> (r/Result f64-vec str)
     (let* ((off (g/graph-offsets g)) (adj (g/graph-neighbors g)) (ws (g/graph-weights g))
            (n (fx- (len off) 1)) (w (if (fixnump workers) workers 0))
            (length (if counts n (fx* 2 n))) (with-weights (and weighted (fx> (len ws) 0)))
            (per-source (if with-weights (fx+ (fx* 7 n) 64) (fx* 6 n)))
-           (max-cells (g/graphanalyticslimits-max-cells (g/graph-limits g))))
+           (max-cells (g/graphanalyticslimits-max-cells (g/graph-limits g)))
+           (undir (g/graph-undirected? g))
+           (nblk (fx/ (fx+ n 55) 56))
+           ;; Worker-count-independent bp56 gate (210n+64 includes 5n+2 high-diameter fallback cells): guarantees bit-exact 1c == Nc at every max-cells!
+           (bp-per (fx+ (fx* 210 n) 64))
+           (bp-ok (and counts (not with-weights) undir (fx> n 64) (fx<= n 2048) (<= (fx+ bp-per n) max-cells))))
       (cond ((or (fx< w 1) (fx> w 64)) (r/Err "graph: invalid worker count"))
             ((> (fx* per-source (if (fx< n w) n w)) max-cells)
              (r/Err "graph: shortest-path workspace exceeds allocation limits"))
             ((fx= 0 (len adj)) (r/Ok (f64-vec-make length 0.0)))
             (with-weights (sources-w off adj ws n 0 counts w (f64-vec-make length 0.0)))
+            (bp-ok
+             (let* ((nbw (if (fx< w nblk) w nblk))
+                    (mc (if (fixnump max-cells) max-cells 0))
+                    (avail-bp (fx- mc (fx+ (fx* nblk n) n)))
+                    (max-bpw (if (fx> avail-bp 0) (fx/ avail-bp bp-per) 0))
+                    (eff-w (if (fx< nbw max-bpw) nbw max-bpw)))
+               (if (fx>= eff-w 2)
+                 (bt-unweighted-par off adj n 0 nblk eff-w (fx/ (fx+ nblk (fx- eff-w 1)) eff-w) 2 nil (f64-vec-make n 0.0))
+                 (bp-run-blocks! off adj n 0 nblk 0 0
+                   (i64-vec-make (fx+ (fx* 35 n) 2) 0)
+                   (f64-vec-make (fx+ (fx+ (fx* 168 n) n) 1) 0.0)
+                   (f64-vec-make n 0.0)))))
             ((and counts (fx= w 1))
              (let* ((blk-ok (and (fx> n 128) (<= (fx+ (fx* 6 n) 2) max-cells)))
-                    (flat-ok (and (fx> n 64) (fx<= n 1024) (fx<= (fx+ (fx+ (fxshl n 2) 8) (len adj)) 13310)
-                                  (<= (fx+ 19456 (if blk-ok (fxshl n 1) n)) max-cells)))
                     (dag-io (fx+ (fx+ (fx* 3 n) 4) (len adj)))
                     (dag-ok (and (fx> n 64) (fx<= (fxshl n 1) 67108860)
                                  (<= (fx+ (fx+ dag-io (fx* 3 n)) (if blk-ok (fxshl n 1) n)) max-cells)))
-                    (mode (cond (flat-ok 2) (dag-ok 1) (t 0)))
-                    (io-sz (cond (flat-ok 16384) (dag-ok dag-io) (t (fx+ (fx* 2 n) 2))))
-                    (wk-sz (cond (flat-ok 3072) (dag-ok (fx* 3 n)) (t (fxshl n 1)))))
+                    (mode (if dag-ok 1 0))
+                    (io-sz (if dag-ok dag-io (fx+ (fx* 2 n) 2)))
+                    (wk-sz (if dag-ok (fx* 3 n) (fxshl n 1))))
                (cond
                  (blk-ok (bt-dag-blocked-1c off adj n 0 mode io-sz wk-sz (f64-vec-make n 0.0)))
-                 (flat-ok (bt-dag-range (make-btstate off adj n n 0) adj 0 0 (i32-vec-make 16384 (fx+ n 1)) (f64-vec-make 3072 0.0) (f64-vec-make n 0.0)))
                  (dag-ok (bt-dag-gen-range (make-btstate off adj n n 0) adj 0 0 (i32-vec-make dag-io (fx+ n 1)) (f64-vec-make (fx* 3 n) 0.0) (f64-vec-make n 0.0)))
                  (t (bt-unweighted-range (make-btstate off adj n n 0) adj 0 0 (i32-vec-make (fx+ (fx* 2 n) 2) (fx+ n 1)) (f64-vec-make (fxshl n 1) 0.0) (f64-vec-make n 0.0))))))
             (counts
              (let* ((nw (if (fx< n w) n w))
-                    (flat-ok (and (fx> n 64) (fx<= n 1024) (fx<= (fx+ (fx+ (fxshl n 2) 8) (len adj)) 13310)
-                                  (<= (fx+ (fx* (fx+ 19456 n) nw) n) max-cells)))
                     (dag-ps (fx+ (fx+ (fx* 6 n) 4) (len adj)))
                     (dag-ok (and (fx> n 64) (fx<= (fxshl n 1) 67108860)
                                  (<= (fx+ (fx* (fx+ dag-ps n) nw) n) max-cells)))
-                    (mode (cond (flat-ok 2) (dag-ok 1) (t 0)))
+                    (mode (if dag-ok 1 0))
                     (blk-mode (and (fx> n 128) (<= (fx+ (fx* 6 n) 2) max-cells)))
-                    (ps (cond (flat-ok 19456) (dag-ok dag-ps) (t per-source)))
+                    (ps (if dag-ok dag-ps per-source))
                     (mc (if (fixnump max-cells) max-cells 0))
                     (avail (if (fx> mode 0) (fx- mc n) mc))
                     (chunk (if blk-mode 64 (chunk-size n (if (fx> mode 0) nw w) ps avail))))
-               (bt-unweighted-par off adj n 0 w chunk mode blk-mode (f64-vec-make n 0.0))))
+               (bt-unweighted-par off adj n 0 n w chunk mode blk-mode (f64-vec-make n 0.0))))
             ((fx= w 1)
              (let ((pairs (cl-unweighted-range (make-btstate off adj n n 0) adj 0 0
                             (i32-vec-make (fx* 2 n) -1) (f64-vec-make (fx* 2 n) 0.0))))
