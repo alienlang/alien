@@ -16,6 +16,7 @@
 (import db.types :as dt)
 (import db.rowpack :as rp)
 (import json :as json)
+(import json_scan :as jscan)
 (import web.types :as wt)
 (import web.router :as wr)
 (import web.html :as wh)
@@ -1392,6 +1393,52 @@
          (chk "ipv6-reject-trailing-colon" (not (funcall ok "1:2:3:4:5:6:7:")))
          (chk "ipv6-reject-oob" (not (wt/valid-ipv6-lit-p "::1" -1 3))))))
 
+;; Verify non-acyclic sentinel symbols ('___never-tag, '___never-attr) terminate immediately without self-recursion.
+(def- test-html-never-sentinels () -> bool
+  (let* ((sb-tag (wh/html-sb-finish (wh/html-sb-open (wh/html-builder-new) '___never-tag)))
+         (sb-attr (wh/html-sb-finish (wh/html-sb-attr (wh/html-sb-open (wh/html-builder-new) 'div) '___never-attr "v")))
+         (el-tag (wh/html-render (wh/h-el '___never-tag nil (list (wh/h-text "x")))))
+         (el-attr (wh/html-render (wh/h-el 'div (list (wh/AAttr '___never-attr "v")) nil))))
+    (and (chk "never-tag-not-allowed" (not (wh/html-tag-allowed-p '___never-tag)))
+         (chk "never-tag-sb-empty" (equal (wh/safehtml-bytes sb-tag) ""))
+         (chk "never-tag-el-empty" (equal el-tag ""))
+         (chk "never-attr-patch-rejected" (not (wh/html-patch-attr-ok-p 'div "___never-attr" "v")))
+         (chk "never-attr-sb-dropped" (equal (wh/safehtml-bytes sb-attr) "<div></div>"))
+         (chk "never-attr-el-dropped" (equal el-attr "<div></div>")))))
+
+;; Verify json_scan/json-valid-p matches (car (json/json-parse s)) across RFC 8259 edge cases and limits.
+(def- jvp-rep ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (jvp-rep s (fx- n 1) (strbuf-push-str! sb s))))
+
+(def- jvp-check-list ((xs (list str))) -> bool
+  (if (null xs) t
+    (let* ((s (car xs)) (want (car (json/json-parse s))) (got (jscan/json-valid-p s)))
+      (and (chk (cat "json-valid-p parity: " (if (fx> (len s) 32) (sub s 0 32) s)) (eq got want))
+           (jvp-check-list (cdr xs))))))
+
+(def- test-json-valid-p-parity () -> bool
+  (let* ((d128 (cat (jvp-rep "[" 128 (strbuf-new 128)) (jvp-rep "]" 128 (strbuf-new 128))))
+         (d128-val (cat (jvp-rep "[" 128 (strbuf-new 128)) "1" (jvp-rep "]" 128 (strbuf-new 128))))
+         (d129 (cat (jvp-rep "[" 129 (strbuf-new 129)) (jvp-rep "]" 129 (strbuf-new 129))))
+         (o128 (cat (jvp-rep "{\"a\":" 128 (strbuf-new 640)) "1" (jvp-rep "}" 128 (strbuf-new 128))))
+         (o129 (cat (jvp-rep "{\"a\":" 129 (strbuf-new 645)) "1" (jvp-rep "}" 129 (strbuf-new 129))))
+         (i4300 (jvp-rep "9" 4300 (strbuf-new 4300)))
+         (i4301 (jvp-rep "9" 4301 (strbuf-new 4301)))
+         (bad-utf8 (cat "\"" (bytes-byte 192) (bytes-byte 128) "\""))
+         (bad-ctl (cat "\"" (bytes-byte 10) "\""))
+         (cases (list "" " " "null" "true" "false" "tru" "fals" "nul" "null 1" " 0 " "-0" "01" "-01"
+                      "1." ".1" "-." "-" "1e" "1e+" "1e-" "1e0" "1.5E-2" "1e309" "-1e309" "1e-400"
+                      "\"\"" "\"hello\"" "\"a\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\"" "\"\\uD83D\\uDE00\""
+                      "\"\\uD83D\"" "\"\\uDE00\"" "\"\\uD83D\\u0041\"" "\"\\x41\"" "\"\\u123\"" "\"unterminated"
+                      bad-utf8 bad-ctl "[]" "[1,2,3]" "[1,]" "[,1]" "[1 2]" "[1" "{}" "{\"a\":1,\"b\":[true,null]}"
+                      "{\"a\":1,}" "{1:2}" "{\"a\"}" "{\"a\":}" "{\"a\":1 \"b\":2}"
+                      d128 d128-val d129 o128 o129 i4300 i4301)))
+    (and (jvp-check-list cases)
+         (chk "json-valid-p d128 ok" (jscan/json-valid-p d128))
+         (chk "json-valid-p d129 rejected" (not (jscan/json-valid-p d129)))
+         (chk "json-valid-p i4300 ok" (jscan/json-valid-p i4300))
+         (chk "json-valid-p i4301 rejected" (not (jscan/json-valid-p i4301))))))
+
 ;; Run pure web primitives and immutable batch transaction regressions.
 (def main () -> i64
   (if (and (test-batch-overwrites nil)
@@ -1403,6 +1450,8 @@
            (test-router-fast-root-diet)
            (test-router-o1-stack-and-range-bounds)
            (test-html-xss)
+           (test-html-never-sentinels)
+           (test-json-valid-p-parity)
            (test-html-fast-escape-urls)
            (test-html-dx-embed-stack)
            (test-html-depth-128-o1-stack)
