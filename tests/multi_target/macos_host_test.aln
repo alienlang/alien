@@ -8,13 +8,16 @@
 ;;; unchanged Linux defaults, and the macOS portability of tools/bootstrap/stage0_vm.c.
 ;;; On a macOS Apple Silicon host it also checks the native toolchain: Mach-O build/alien-compiler `--call`, default
 ;;; `--bin` and `--acr --bin` links, and live stat/readdir/par-let/sys-exec runs.
-;;; Usage: build/alien-run --lib-dir lib tests/multi_target/macos_host_test.aln [--no-skip] [--heavy]
+;;; Every host also runs macho_call_checks: `--call` of macOS executables vs the packed ELF.
+;;; Usage: build/alien-run --lib-dir lib tests/multi_target/macos_host_test.aln [flags]
+;;;   --no-skip: fail on SKIP (macOS). --call-only: run only macho_call_checks.
 ;;;   --heavy (Linux + qemu-aarch64): build the dispatcher-enabled compiler as an AArch64 ELF and check it emits the
 ;;;   same Mach-O compiler object as build/alien-compiler (the cross-built stage1 the macOS bootstrap links).
 
 (import sh :as sh)
 (import runner_fixtures :only (count-substr-from has-substr-p))
 (import mt_test_helpers :only (exec-argv file-nonempty-p tally3-check tally3-skip-reason))
+(import macho_call_checks :only (mcc-run))
 
 ;; True when every needle occurs in haystack.
 (def mh-all-p ((haystack str) (needles (list str))) -> bool
@@ -889,6 +892,19 @@
         (if same nil (print-err (cat (nth 2 r2) (nth 2 r3))))
         (tally3-check st0 "AArch64 dispatcher compiler (qemu) emits the identical -O2 Mach-O compiler object" same)))))
 
+;; Every check group except macho_call_checks.
+(def- mh-all ((tmp str) (st0 (list i64)) (macos bool)) -> (list i64) (!io !fs !exec !try)
+  (let* ((s1 (mh-common tmp st0 macos))
+         (s2 (mh-stage0 tmp (mh-dispatch tmp s1 macos)))
+         (s2b (mh-entropy tmp (mh-prelude-check s2)))
+         (s3 (if macos
+               (mh-macos-live tmp (mh-macos tmp s2b))
+               (mh-emu tmp (tally3-skip-reason s2b
+                             (cat "native macOS toolchain (Mach-O compiler, --bin, "
+                                  "--acr --bin, live runs)")
+                             "not a macOS Apple Silicon host")))))
+    (if (and (not macos) (not (null (member "--heavy" (sys-argv))))) (mh-heavy tmp s3) s3)))
+
 ;; Entry point: run the suite in a private temp directory and exit non-zero on failure (or SKIP under --no-skip).
 (def xa-cli-main () (!io !fs !exec !try)
   (print "=== macOS Apple Silicon host support checks ===")
@@ -896,14 +912,9 @@
     (if (null tmp)
       (progn (print "  [FAIL] cannot create a temporary directory") 1)
       (let* ((macos (mh-macos-host-p))
-             (s1 (mh-common tmp (list 0 0 0) macos))
-             (s2 (mh-stage0 tmp (mh-dispatch tmp s1 macos)))
-             (s2b (mh-entropy tmp (mh-prelude-check s2)))
-             (s3 (if macos
-                   (mh-macos-live tmp (mh-macos tmp s2b))
-                   (mh-emu tmp (tally3-skip-reason s2b "native macOS toolchain (Mach-O compiler, --bin, --acr --bin, live runs)"
-                                 "not a macOS Apple Silicon host"))))
-             (st (if (and (not macos) (not (null (member "--heavy" (sys-argv))))) (mh-heavy tmp s3) s3)))
+             (st (if (null (member "--call-only" (sys-argv)))
+                   (mh-all tmp (mcc-run tmp (list 0 0 0) macos) macos)
+                   (mcc-run tmp (list 0 0 0) macos))))
         (sh/rm-rf tmp)
         (print (cat "=== macos_host_test: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st)) " SKIP=" (str (nth 2 st))
                     " ==="))

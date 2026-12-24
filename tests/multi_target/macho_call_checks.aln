@@ -1,0 +1,453 @@
+;;; tests/multi_target/macho_call_checks.aln -- `--call` of macOS programs vs the packed ELF
+;;; Run by tests/multi_target/macos_host_test.aln (alone with --call-only).
+;;; Every host: the instruction pattern of `_main` with and without `--cli-dispatch`, the
+;;; validation of that flag, the objects `build/alien` links for --link-exe, and their sizes.
+;;; Linux with clang, lld and qemu-aarch64: links the real Mach-O objects against a libSystem
+;;; shim over Linux system calls, maps them with a small loader, and compares stdout, stderr
+;;; and exit code of each `--call` with the AArch64 ELF of the same source.
+;;; macOS: runs the native executables.
+
+(module macho_call_checks
+  (import sh :as sh)
+  (import runner_fixtures :only (has-substr-p))
+  (import mt_test_helpers
+    :only (exec-argv find-qemu-a64-or-nil rd-u32 tally3-check tally3-skip-reason))
+  (export mcc-run)
+
+  ;; One return value of every printable kind, functions with parameters, output and an error.
+  (def- mcc-src-all () -> str
+    (cat "(def r-i64 () -> i64 -42)\n"
+         "(def r-str () -> str \"a\\\"b\\n\")\n"
+         "(def r-true () -> bool t)\n"
+         "(def r-nil () nil)\n"
+         "(def r-list () (list 1 \"two\" 'three 4.5 nil))\n"
+         "(def r-flt () -> f64 2.5)\n"
+         "(def r-big () 123456789012345678901234567890)\n"
+         "(def r-vec () (vec 1 \"x\"))\n"
+         "(def r-map () (put (map) \"k\" 1))\n"
+         "(def r-add ((a i64) (b i64)) -> i64 (+ a b))\n"
+         "(def r-id (x) x)\n"
+         "(def r-pair (x y) (list x y))\n"
+         "(def r-print () -> i64 !io (print \"printed\") 7)\n"
+         "(def r-err () (error \"boom\"))\n"
+         "(def main () -> str \"MAIN_OK\")\n"))
+
+  ;; Zero-arity modules, which link the smaller argument parsers and result writers of the ELF.
+  (def- mcc-src-scalar () -> str "(def other () -> i64 7)\n(def main () -> str \"S\\t1\")\n")
+
+  ;; A pair-free module with a parameter: the ELF's middle-sized result writer.
+  (def- mcc-src-nopair () -> str
+    "(def inc ((n i64)) -> i64 (+ n 1))\n(def main () -> i64 5)\n")
+
+  ;; A zero-arity module whose result needs the full writer.
+  (def- mcc-src-zero () -> str "(def main () (list 1.5 'a (list 99999999999999999999)))\n")
+
+  ;; Zero-arity modules that keep the full apply helper, and with it the detailed arity error.
+  (def- mcc-src-apply () -> str
+    "(def main () (list (apply (car (list + *)) (list 1 2 3))))\n")
+
+  ;; Like mcc-src-apply, for the thread pool.
+  (def- mcc-src-par () -> str
+    "(def main () -> f64 2.5)\n(def fut () (force (future (lambda () 1))))\n")
+
+  ;; A program that owns its command line, so `--call` is an ordinary argument.
+  (def- mcc-src-cli () -> str
+    (cat "(def xa-cli-main () !io (print (format-sexp (cdr (sys-argv)))) 5)\n"
+         "(def main () \"never\")\n"))
+
+  ;; A C-style `main` whose integer result is the exit code of a run without `--call`.
+  (def- mcc-src-bare () -> str "(def main () -> i64 !io (print \"bare\") 7)\n")
+
+  ;; A program with neither entry point.
+  (def- mcc-src-demo () -> str "(def demo () -> str \"DEMO\")\n")
+
+  ;; A JIT host (it defines the compiler hook), which links the whole runtime by name.
+  (def- mcc-src-jit () -> str
+    "(def xa-jit-compile (forms) forms)\n(def main () -> str \"JIT\")\n")
+
+  ;; Enough zero-arity definitions, plus tail, to take the parallel large-program object path.
+  (def- mcc-src-big ((tail str) (i i64) (acc (list str))) -> str
+    (if (fx= i 2100)
+      (bytes-concat (cons tail acc))
+      (mcc-src-big tail (fx+ i 1)
+        (cons (cat "(def f" (str i) " () -> i64 " (str i) ")\n") acc))))
+
+  ;; Expected `(argv stdout rc)` rows of mcc-src-all.
+  (def- mcc-rows-all () -> (list any)
+    '((("--call" "main") "\"MAIN_OK\"\n" 0) (("--call" "main" "--raw") "MAIN_OK" 0)
+      (("--raw" "--call" "r-str") "a\"b\n" 0) (("--call" "r-str") "\"a\\\"b\\n\"\n" 0)
+      (("--call" "r-i64") "-42\n" 0) (("--call" "r-i64" "--raw") "-42\n" 0)
+      (("--call" "r-true") "t\n" 0) (("--call" "r-nil") "nil\n" 0)
+      (("--call" "r-list") "(1 \"two\" three 4.5 nil)\n" 0) (("--call" "r-flt") "2.5\n" 0)
+      (("--call" "r-big") "123456789012345678901234567890\n" 0)
+      (("--call" "r-vec") "#(1 \"x\")\n" 0)
+      (("--call" "r-map") "#<map:1>\n" 0) (("--call" "r-print") "printed\n7\n" 0)
+      (("--call" "r-err") "" 1) (("--call" "nope") "" 1) (("--call") "" 2)
+      (("--call" "main" "--bogus") "" 2) (("--call" "r-add") "" 1)
+      (("--call" "r-i64" "--call" "r-nil") "nil\n" 0)
+      (("--call" "main" "--" "--call" "r-nil") "\"MAIN_OK\"\n" 0)
+      (("--call" "r-add" "--args" "(40 2)") "42\n" 0)
+      (("--call" "r-id" "--args" "((a \"b\" 1.5 99999999999999999999))")
+       "(a \"b\" 1.5 99999999999999999999)\n" 0)
+      (("--call" "r-pair" "--args" "(1 2)" "--raw") "(1 2)\n" 0)
+      (("--call" "r-pair" "--arg" "x" "--int-arg" "-7") "(\"x\" -7)\n" 0)
+      (("--call" "r-id" "--int-arg" "x1") "" 2) (("--call" "r-id" "--args" "(1) (2)") "" 1)
+      (("--gc-size" "65536" "--call" "main") "\"MAIN_OK\"\n" 0)
+      (("--call" "r-id" "--arg" "--raw") "\"--raw\"\n" 0)
+      (("--arg" "--" "--call" "r-id") "\"--\"\n" 0)
+      (("--call" "r-pair" "--args" "(1)" "--args" "(2)") "(1 2)\n" 0)
+      (("--call" "r-id" "--file-arg" "@/f.txt") "\"(q 1)\\n\"\n" 0)
+      (("--call" "r-id" "--file-arg2" "@/f.txt" "--raw") "(q 1)\n" 0)
+      (("--call" "r-id" "--aln-file-arg" "@/f.txt") "((q 1))\n" 0)
+      (("--call" "r-id" "--aln-manifest" "@/m.txt") "((q 1))\n" 0)
+      (("--format-program" "--call" "r-id" "--aln-file-arg" "@/f.txt") "(q 1)\n" 0)
+      (("--format-program" "--raw" "--call" "r-id" "--aln-file-arg" "@/f.txt") "(q 1)\n" 0)
+      (("--call" "main" "--out" "@/res") "" 0 "\"MAIN_OK\"")
+      (("--call" "main" "--out-elf" "@/res") "" 0 "MAIN_OK")
+      (("--call" "r-id" "--arg" "4142" "--out-elf-hex" "@/res") "" 0 "AB")))
+
+  ;; `(source object-flags rows)` programs, rows as in mcc-rows-all.
+  (def- mcc-programs () -> (list any)
+    (list (list "all" (mcc-src-all) nil (mcc-rows-all))
+          (list "all-O2" (mcc-src-all) (list "-O2")
+            '((("--call" "main") "\"MAIN_OK\"\n" 0) (("--call" "r-err") "" 1)
+              (("--call" "r-pair" "--args" "(1.5 (a))") "(1.5 (a))\n" 0)))
+          (list "scalar" (mcc-src-scalar) (list "-Os")
+            '((("--call" "main") "\"S\\t1\"\n" 0) (("--call" "main" "--raw") "S\t1" 0)
+              (("--call" "other") "7\n" 0) (("--call" "main" "--args" "()") "\"S\\t1\"\n" 0)
+              (("--call" "main" "--args" "(1)") "" 1)
+              (("--call" "main" "--out" "@/res") "" 0 "\"S\\t1\"")))
+          (list "nopair" (mcc-src-nopair) nil
+            '((("--call" "main") "5\n" 0) (("--call" "inc" "--args" "(41)") "42\n" 0)
+              (("--call" "inc" "--args" "(1.5)") "" 1)))
+          (list "zero" (mcc-src-zero) nil
+            '((("--call" "main") "(1.5 a (99999999999999999999))\n" 0)
+              (("--call" "main" "--arg" "x") "" 1)))
+          (list "apply" (mcc-src-apply) nil
+            '((("--call" "main") "(6)\n" 0) (("--call" "main" "--arg" "z") "" 1)))
+          (list "par" (mcc-src-par) nil
+            '((("--call" "main") "2.5\n" 0) (("--call" "main" "--arg" "z") "" 1)
+              (("--call" "main" "--int-arg" "1") "" 1)))
+          (list "cli" (mcc-src-cli) nil
+            '((("--call" "main") "(\"--call\" \"main\")\n" 5) (() "nil\n" 5)))
+          (list "big" (mcc-src-big (mcc-src-apply) 0 nil) nil
+            '((("--call" "main") "(6)\n" 0) (("--call" "main" "--arg" "z") "" 1)
+              (("--call" "f2099") "2099\n" 0)))))
+
+  ;; Rows checked against the expected values only: an ELF twin does nothing without `--call`,
+  ;; and compiling the JIT hosts twice is slow.
+  (def- mcc-c-main-programs () -> (list any)
+    (list (list "bare" (mcc-src-bare) nil
+            '((() "bare\n" 7) (("x" "--y") "bare\n" 7) (("--" "--call" "main") "bare\n" 7)
+              (("--call" "main") "bare\n7\n" 0)))
+          (list "jit" (mcc-src-jit) nil '((("--call" "main") "\"JIT\"\n" 0)))
+          (list "big-jit" (mcc-src-big (mcc-src-jit) 0 nil) nil
+            '((("--call" "f7") "7\n" 0)))
+          (list "demo" (mcc-src-demo) nil '((() "" 0) (("--call" "demo") "\"DEMO\"\n" 0)))))
+
+  ;; Compile src-path to a Mach-O object at obj with extra flags; returns (rc out err).
+  (def- mcc-obj ((entry str) (src-path str) (obj str) (flags (list str))) -> (list any) !exec
+    (exec-argv (append (list "build/alien-compiler" "--call" entry "--" "--target"
+                             "aarch64-apple-darwin" "--out-obj" obj "--file" src-path)
+                 flags)))
+
+  ;; Classify the instruction words of the first function (`_main`) of a Mach-O object up to
+  ;; `ret`: `bl`, `cbnz0+<words>` (cbnz x0), `tst7` (tst x0, #7), `movz0` (movz x0, #0) or `.`.
+  (def- mcc-main-ops ((obj str) (p i64) (acc (list str))) -> str
+    (let ((w (rd-u32 obj p)))
+      (if (fx= w 3596551104)
+        (bytes-concat (reverse acc))
+        (mcc-main-ops obj (fx+ p 4)
+          (cons (cond
+                  ((fx= (fxand w 4227858432) 2483027968) "bl ")
+                  ((fx= (fxand w 4278190111) 3036676096)
+                   (cat "cbnz0+" (str (fxshr (fxand w 16777184) 5)) " "))
+                  ((fx= w 4064282655) "tst7 ")
+                  ((fx= w 3531603968) "movz0 ")
+                  (t ". "))
+            acc)))))
+
+  ;; mcc-main-ops of the object at path (section header 0 holds the __text offset).
+  (def- mcc-main-ops-of ((path str)) -> str (!fs-ro !try)
+    (let ((r (xa-try (lambda () (read-file path)))))
+      (if (and (eq (at r 0) 'ok) (fx> (len (at r 1)) 184))
+        (mcc-main-ops (at r 1) (rd-u32 (at r 1) 152) nil)
+        "unreadable")))
+
+  ;; `_main` calls the dispatcher and skips the entry call when it returned nonzero.
+  (def- mcc-dispatches-p ((path str)) -> bool (!fs-ro !try)
+    (has-substr-p (mcc-main-ops-of path) "bl bl cbnz0+2 bl tst7 "))
+
+  ;; `_main` has no dispatcher: the entry call follows the initializers and no cbnz exists.
+  (def- mcc-plain-main-p ((path str)) -> bool (!fs-ro !try)
+    (let ((ops (mcc-main-ops-of path)))
+      (and (has-substr-p ops "bl bl bl bl tst7 ") (not (has-substr-p ops "cbnz0")))))
+
+  ;; True when both files have the same bytes.
+  (def- mcc-same-p ((a str) (b str)) -> bool !exec
+    (fx= (nth 0 (exec-argv (list "cmp" "-s" a b))) 0))
+
+  ;; Entry-stub instruction pattern and `--cli-dispatch` validation of the object compilers.
+  (def- mcc-stub ((d str) (st0 (list i64))) -> (list i64) (!io !fs !exec !try)
+    (let* ((src (cat d "/pr.aln")) (cli (cat d "/cli.aln")) (demo (cat d "/demo.aln"))
+           (e "xa-compile-air-obj-cli") (f (list "--cli-dispatch"))
+           (_w (write-file src (mcc-src-scalar))) (_w2 (write-file cli (mcc-src-cli)))
+           (_w3 (write-file demo (mcc-src-demo)))
+           (_o1 (mcc-obj e src (cat d "/on.o") f)) (_o2 (mcc-obj e src (cat d "/off.o") nil))
+           (_o3 (mcc-obj e cli (cat d "/con.o") f)) (_o4 (mcc-obj e cli (cat d "/coff.o") nil))
+           (_o5 (mcc-obj e demo (cat d "/demo.o") f))
+           (_o6 (mcc-obj "xa-acr-compile-a64-obj-cli" src (cat d "/acr.o") f))
+           (_o7 (mcc-obj e src (cat d "/hid.o") (cons "--hidden" f)))
+           (r-lib (mcc-obj e src (cat d "/bad.o") (cons "--lib" f)))
+           (r-elf (mcc-obj e src (cat d "/bad.o") (cons "--target" (cons "aarch64-linux" f))))
+           (msg "--cli-dispatch requires aarch64-apple-darwin without --lib")
+           (s1 (tally3-check st0 "_main (and --hidden, --acr): bl dispatcher; cbnz x0; bl main"
+                 (and (mcc-dispatches-p (cat d "/on.o")) (mcc-dispatches-p (cat d "/hid.o"))
+                      (mcc-dispatches-p (cat d "/acr.o"))
+                      (not (mcc-same-p (cat d "/on.o") (cat d "/hid.o"))))))
+           (demo-ops (mcc-main-ops-of (cat d "/demo.o")))
+           (s2 (tally3-check s1 "_main without a main function: bl dispatcher; cbnz x0; x0 = 0"
+                 (has-substr-p demo-ops "bl bl cbnz0+2 movz0 tst7 ")))
+           (s3 (tally3-check s2 "no dispatcher without --cli-dispatch or with xa-cli-main"
+                 (and (mcc-plain-main-p (cat d "/off.o")) (mcc-plain-main-p (cat d "/coff.o"))
+                      (mcc-same-p (cat d "/con.o") (cat d "/coff.o"))))))
+      (tally3-check s3 "--cli-dispatch is refused for --lib and for non-macOS targets"
+        (and (not (fx= (nth 0 r-lib) 0)) (has-substr-p (nth 2 r-lib) msg)
+             (not (fx= (nth 0 r-elf) 0)) (has-substr-p (nth 2 r-elf) msg)))))
+
+  ;; A fake linker driver that publishes the staged object as the linked output.
+  (def- mcc-cc-src () -> str
+    (cat "#!/bin/sh\no=; i=; p=\nfor a; do\n  case $p in -o) o=$a;; esac\n"
+         "  case $a in *.o) i=$a;; esac\n  p=$a\ndone\ncp -- \"$i\" \"$o\"\n"))
+
+  ;; stdout of the compiler function fn applied to the elements of the list args.
+  (def- mcc-fn ((fn str) (args str)) -> str !exec
+    (nth 1 (exec-argv (list "build/alien-compiler" "--call" fn "--args" args))))
+
+  ;; Linux-only checks: a Linux --link-exe (with the fake $CC of mcc-cli) gets no macOS flag,
+  ;; and unit checks of entry-stub helpers that the native macOS compiler does not export.
+  (def- mcc-units ((d str) (st0 (list i64))) -> (list i64) (!io !exec)
+    (let* ((roots "xa-obj-a64-darwin-main-roots")
+           (plain (mcc-fn "xa-be-a64-emit-darwin-main"
+                    "(\"e\" (\"n\" \"aarch64\" \"darwin\" \"macho64\" \"_\" 1 0 (\"x\")))"))
+           (r (exec-argv (list "/usr/bin/env" (cat "CC=" d "/cc") "build/alien" "--target"
+                               "x86-64-linux" "--file" (cat d "/pr.aln") "--link-exe"
+                               (cat d "/x5"))))
+           (s0 (tally3-check st0 "build/alien --link-exe for x86-64-linux still compiles"
+                 (fx= (nth 0 r) 0)))
+           (s1 (tally3-check s0 "a target tag keeps every other descriptor slot"
+                 (equal (mcc-fn "xa-tgt-with-tag" "((0 1 2 3 4 5 6 (\"a\") 8) \"t\")")
+                   "(0 1 2 3 4 5 6 (\"t\" \"a\") 8)\n")))
+           (s2 (tally3-check s1 "only macOS executables root the entry-stub routines"
+                 (and (equal (mcc-fn roots "(nil nil t (\"r\"))") "(\"r\")\n")
+                      (equal (mcc-fn roots "(t t t (\"r\"))") "(\"r\")\n")
+                      (equal (mcc-fn roots "(t nil nil (\"r\"))")
+                        "(\"rt_sigaction_ign_pipe\" \"r\")\n")))))
+      (tally3-check s2 "the default Darwin _main has neither the dispatcher nor its label"
+        (and (has-substr-p plain "(bl \"e\") (tst-bm 0 0 2)")
+             (not (has-substr-p plain "darwin_main_ret"))))))
+
+  ;; Object bytes of src compiled with flags fl, or -1 when it does not compile.
+  (def- mcc-size ((d str) (nm str) (src str) (fl (list str))) -> i64 (!io !fs !exec !try)
+    (let* ((p (cat d "/" nm)) (_w (write-file (cat p ".aln") src))
+           (r (mcc-obj "xa-compile-air-obj-cli" (cat p ".aln") p fl)))
+      (if (fx= (nth 0 r) 0) (len (read-file p)) -1)))
+
+  ;; Small modules link the ELF's compact argument parsers and result writers, and an object
+  ;; without the dispatcher links neither.
+  (def- mcc-sizes ((d str) (st0 (list i64))) -> (list i64) (!io !fs !exec !try)
+    (let* ((f (list "--cli-dispatch")) (s1 (mcc-size d "z1" (mcc-src-scalar) f))
+           (s2 (mcc-size d "z2" (mcc-src-zero) f)) (s3 (mcc-size d "z3" (mcc-src-nopair) f))
+           (s4 (mcc-size d "z4" (mcc-src-nopair) nil)))
+      (tally3-check st0
+        (cat "object sizes stay compact: " (str s1) " " (str s2) " " (str s3) ", " (str s4)
+             " B")
+        (and (fx> s1 0) (fx< s1 24000) (fx> s2 0) (fx< s2 100000)
+             (fx> s3 0) (fx< s3 126000) (fx> s4 0) (fx< s4 50000)))))
+
+  ;; `build/alien` links macOS executables with the dispatcher; other outputs stay plain.
+  (def- mcc-cli ((d str) (st0 (list i64))) -> (list i64) (!io !fs !exec !try)
+    (let* ((cc (cat d "/cc")) (src (cat d "/pr.aln"))
+           (_w (write-file cc (mcc-cc-src)))
+           (_c (exec-argv (list "/bin/chmod" "700" cc)))
+           (cmd (list "/usr/bin/env" (cat "CC=" cc) "build/alien" "--target"
+                      "aarch64-apple-darwin" "--file" src))
+           (_1 (exec-argv (append cmd (list "--link-exe" (cat d "/x1")))))
+           (_2 (exec-argv (append cmd (list "--acr" "--link-exe" (cat d "/x2")))))
+           (_3 (exec-argv (append cmd (list "--out-obj" (cat d "/x3")))))
+           (r4 (exec-argv (append cmd (list "--link-shared" (cat d "/x4.dylib")))))
+           (s1 (tally3-check st0 "build/alien --link-exe (and --acr) links a dispatching _main"
+                 (and (mcc-dispatches-p (cat d "/x1")) (mcc-dispatches-p (cat d "/x2"))))))
+      (tally3-check s1 "build/alien --out-obj and --link-shared keep the plain macOS objects"
+        (and (mcc-plain-main-p (cat d "/x3")) (fx= (nth 0 r4) 0)
+             (not (has-substr-p (mcc-main-ops-of (cat d "/x4.dylib")) "tst7"))))))
+
+  ;; C source of the libSystem symbols a Mach-O executable imports, over Linux system calls.
+  (def- mcc-shim-c () -> str
+    (cat (mcc-sys-c)
+         "static int en; int*__error(void){return &en;}\n"
+         "static L r(L v){if(v<0&&v>-4096){en=(int)-v;return -1;}return v;}\n"
+         "void*mmap(void*a,U n,int p,int f,int fd,L o){return(void*)r(sc(222,(L)a,n,p,"
+         "(f&19)|(f&4096?32:0),fd,o));}\n"
+         "int munmap(void*a,U n){return r(sc(215,(L)a,n,0,0,0,0));} int madvise(void*a,U n,"
+         "int k){return 0;}\n"
+         "L write(int f,const void*b,U n){return r(sc(64,f,(L)b,n,0,0,0));}\n"
+         "L read(int f,void*b,U n){return r(sc(63,f,(L)b,n,0,0,0));} int close(int f){return "
+         "r(sc(57,f,0,0,0,0,0));}\n"
+         "int openat(int d,const char*p,int f,...){__builtin_va_list v;__builtin_va_start(v,"
+         "f);int m=__builtin_va_arg(v,int);\n"
+         " return r(sc(56,-100,(L)p,(f&3)|(f&512?64:0)|(f&1024?512:0),m,0,0));}\n"
+         "int fchmod(int f,unsigned short m){return r(sc(52,f,m,0,0,0,0));} void _exit(int c){"
+         "for(;;)sc(94,c,0,0,0,0,0);}\n"
+         "int fstat(int f,void*s){L b[16];char*d=s;L q=r(sc(80,f,(L)b,0,0,0,0));for(int i=0;"
+         "i<144;i++)d[i]=0;\n"
+         " *(unsigned short*)(d+4)=((unsigned*)b)[4];*(L*)(d+96)=b[6];return q;}\n"
+         "int getrlimit(int k,U*v){v[0]=v[1]=~0UL>>1;return 0;} int setrlimit(int k,const "
+         "U*v){return 0;}\n"
+         "int sigaction(int s,const void*a,void*o){return 0;} int pthread_mutex_init(void*m,"
+         "void*a){return 0;}\n"
+         "int pthread_cond_init(void*m,void*a){return 0;} int pthread_mutex_destroy(void*m){"
+         "return 0;}\n"
+         "int pthread_cond_destroy(void*m){return 0;} void*pthread_self(void){return &en;}\n"
+         "static char*top; U pthread_get_stacksize_np(void*t){return 4UL<<20;}\n"
+         "void*pthread_get_stackaddr_np(void*t){"
+         "if(!top)top=(char*)(((U)__builtin_frame_address(0)+65535)&~65535UL);return top;}\n"))
+
+  ;; Shared raw Linux AArch64 system call helper.
+  (def- mcc-sys-c () -> str
+    (cat "typedef long L; typedef unsigned long U; typedef unsigned W;\n"
+         "static L sc(L n,L a,L b,L c,L d,L e,L f){register L x8 __asm__(\"x8\")=n,x0 "
+         "__asm__(\"x0\")=a,x1 __asm__(\"x1\")=b,\n"
+         " x2 __asm__(\"x2\")=c,x3 __asm__(\"x3\")=d,x4 __asm__(\"x4\")=e,x5 "
+         "__asm__(\"x5\")=f;\n"
+         " __asm__ volatile(\"svc #0\":\"+r\"(x0):\"r\"(x8),\"r\"(x1),\"r\"(x2),\"r\"(x3),"
+         "\"r\"(x4),\"r\"(x5):\"memory\");return x0;}\n"))
+
+  ;; C source of a static AArch64 Linux loader: map every segment of argv[1] at its address,
+  ;; then run LC_MAIN with the remaining arguments and exit with its result.
+  (def- mcc-load-c () -> str
+    (cat (mcc-sys-c)
+         "static char h[65536];\n"
+         "__attribute__((noreturn)) void go(L*sp){char**av=(char**)(sp+1);L fd=sc(56,-100,"
+         "(L)av[1],0,0,0,0);U base=0,ent=0;\n"
+         " sc(63,fd,(L)h,65536,0,0,0);char*c=h+32;if(*(W*)h!=0xfeedfacf)sc(94,99,0,0,0,0,0);\n"
+         " for(W i=0;i<*(W*)(h+16);i++,c+=*(W*)(c+4)){U*q=(U*)(c+24);"
+         "if(*(W*)c==0x80000028)ent=*(U*)(c+8);\n"
+         "  if(*(W*)c!=0x19||!*(W*)(c+56)||!q[1])continue;if(!q[2])base=q[0];\n"
+         "  if((U)sc(222,q[0],(q[1]+16383)&~16383UL,7,0x32,-1,0)!=q[0])sc(94,98,0,0,0,0,0);\n"
+         "  for(U g=0;g<q[3];){L w=sc(67,fd,q[0]+g,q[3]-g,q[2]+g,0,0);if(w<=0)break;g+=w;}}\n"
+         " __asm__ volatile(\"dsb ish\\n isb\");sc(94,((int(*)(L,char**))(base+ent))(sp[0]-1,"
+         "av+1),0,0,0,0,0);for(;;);}\n"
+         "__attribute__((naked,noreturn)) void _start(void){__asm__(\"mov x0,sp\\n b go\");}"
+         "\n"))
+
+  ;; Build the shim object and the loader; returns `(qemu loader ld64)` or nil (no tools).
+  (def- mcc-emu-tools ((d str)) -> any (!io !fs !fs-ro !exec)
+    (let* ((cc (sh/which "clang")) (ld (sh/which "ld.lld"))
+           (ld64 (sh/which "ld64.lld")) (q (find-qemu-a64-or-nil)))
+      (if (or (null cc) (null ld) (null ld64) (null q))
+        nil
+        (let* ((fl (list "-O1" "-ffreestanding" "-fno-builtin" "-fno-stack-protector" "-w"
+                         "-c"))
+               (_a (write-file (cat d "/shim.c") (mcc-shim-c)))
+               (_b (write-file (cat d "/load.c") (mcc-load-c)))
+               (r1 (exec-argv (append (list cc "-target" "arm64-apple-macos14") fl
+                                      (list (cat d "/shim.c") "-o" (cat d "/shim.o")))))
+               (r2 (exec-argv (append (list cc "-target" "aarch64-linux-gnu") fl
+                                      (list (cat d "/load.c") "-o" (cat d "/load.o")))))
+               (r3 (exec-argv (list ld "-static" "-o" (cat d "/load") (cat d "/load.o")))))
+          (print-err (cat (nth 2 r1) (nth 2 r2) (nth 2 r3)))
+          (list q (cat d "/load") ld64)))))
+
+  ;; Replace a leading `@/` of every argument with the scratch directory.
+  (def- mcc-args ((xs (list str)) (d str)) -> (list str)
+    (if (null xs)
+      nil
+      (let ((a (car xs)))
+        (cons (if (and (fx> (len a) 1) (equal (sub a 0 2) "@/")) (cat d (sub a 1 (len a))) a)
+          (mcc-args (cdr xs) d)))))
+
+  ;; Run argv, then read and remove the result file; returns (rc stdout stderr file-or-nil).
+  (def- mcc-exec ((argv (list str)) (d str)) -> (list any) (!fs !exec !try)
+    (let* ((r (exec-argv argv)) (p (cat d "/res"))
+           (f (if (sh/file-p p) (at (xa-try (lambda () (read-file p))) 1) nil)))
+      (if (null f) nil (sys-unlink p))
+      (list (nth 0 r) (nth 1 r) (nth 2 r) f)))
+
+  ;; `(argv result)` of the rows whose run differs from the expected values or, when elf is
+  ;; given, from the ELF run.
+  (def- mcc-bad-rows ((rows (list any)) (exe (list str)) (elf (list str)) (d str)
+                      (acc (list any))) -> (list any) (!fs !exec !try)
+    (if (null rows)
+      (reverse acc)
+      (let* ((row (car rows)) (args (mcc-args (nth 0 row) d))
+             (r (mcc-exec (append exe args) d))
+             (want-f (if (null (cdr (cddr row))) nil (nth 3 row)))
+             (ok (and (equal (nth 0 r) (nth 2 row)) (equal (nth 1 r) (nth 1 row))
+                      (equal (nth 3 r) want-f)
+                      (or (null elf) (equal r (mcc-exec (append elf args) d))))))
+        (mcc-bad-rows (cdr rows) exe elf d (if ok acc (cons (list (nth 0 row) r) acc))))))
+
+  ;; Build the program at src as a macOS executable exe: the real object plus the shim when
+  ;; tools is non-nil, else the native `--bin`. Returns (rc out err).
+  (def- mcc-build ((src str) (exe str) (fl (list str)) (tools any) (d str)) -> (list any) !exec
+    (if (null tools)
+      (exec-argv (append (list "build/alien" "--file" src "--bin" exe) fl))
+      (let* ((o (cat exe ".o"))
+             (c (mcc-obj "xa-compile-air-obj-cli" src o (cons "--cli-dispatch" fl))))
+        (if (fx= (nth 0 c) 0)
+          (exec-argv (list (nth 2 tools) "-arch" "arm64" "-platform_version" "macos" "14.0"
+                           "14.0" "-no_fixup_chains" "-undefined" "dynamic_lookup" "-o" exe o
+                           (cat d "/shim.o")))
+          c))))
+
+  ;; Build and run each program: through the loader on Linux (tools non-nil), else natively.
+  (def- mcc-run-programs ((ps (list any)) (elf-p bool) (tools any) (d str) (st (list i64)))
+      -> (list i64) (!io !fs !exec !try)
+    (if (null ps)
+      st
+      (let* ((p (car ps)) (nm (nth 0 p)) (exe (cat d "/" nm)) (src (cat exe ".aln"))
+             (_w (write-file src (nth 1 p))) (elf (cat exe ".elf"))
+             (b (mcc-build src exe (nth 2 p) tools d))
+             (cmp-p (and elf-p (not (null tools))))
+             (e (if cmp-p
+                  (exec-argv (append (list "build/alien" "--target" "aarch64-linux" "--file"
+                                           src "--bin" elf) (nth 2 p)))
+                  (list 0 "" "")))
+             (run (if (null tools) (list exe) (list (nth 0 tools) (nth 1 tools) exe)))
+             (bad (if (and (fx= (nth 0 b) 0) (fx= (nth 0 e) 0))
+                    (mcc-bad-rows (nth 3 p) run (if cmp-p (list (nth 0 tools) elf) nil) d nil)
+                    (list (nth 2 b) (nth 2 e)))))
+        (if (null bad) nil (print-err (cat "  [DIFF] " nm ": " (format-sexp bad))))
+        (mcc-run-programs (cdr ps) elf-p tools d
+          (tally3-check st
+            (cat "Mach-O " nm ": " (str (mcc-len (nth 3 p))) " command lines, expected results"
+                 (if cmp-p " equal to the AArch64 ELF" ""))
+            (null bad))))))
+
+  ;; argv[0] is never read as a flag: run the "all" program as files named `--` and `--raw`.
+  (def- mcc-argv0 ((tools any) (d str) (st (list i64))) -> (list i64) (!io !exec)
+    (let* ((sh (cat "cd \"$1\" && for n in -- --raw; do cp -- ./all \"./$n\" && "
+                    "\"$2\" ./load \"$n\" --call main || exit 1; done"))
+           (r (exec-argv (list "/bin/sh" "-c" sh "_" d (nth 0 tools)))))
+      (tally3-check st "Mach-O argv[0] named `--` or `--raw` is not a flag"
+        (and (fx= (nth 0 r) 0) (equal (nth 1 r) "\"MAIN_OK\"\n\"MAIN_OK\"\n")))))
+
+  ;; Length of a list.
+  (def- mcc-len ((xs (list any))) -> i64 (if (null xs) 0 (fx+ 1 (mcc-len (cdr xs)))))
+
+  ;; Run the whole group in the scratch directory `tmp`.
+  (def mcc-run ((tmp str) (st0 (list i64)) (macos bool)) -> (list i64)
+      (!io !fs !fs-ro !exec !try)
+    (let* ((d (cat tmp "/call")) (_m (exec-argv (list "/bin/mkdir" "-m" "700" "-p" d)))
+           (_f (write-file (cat d "/f.txt") "(q 1)\n"))
+           (_g (write-file (cat d "/m.txt") (cat d "/f.txt\n")))
+           (s1 (mcc-cli d (mcc-sizes d (mcc-stub d st0))))
+           (s2 (if macos s1 (mcc-units d s1)))
+           (tools (if macos nil (mcc-emu-tools d))))
+      (if (and (not macos) (null tools))
+        (tally3-skip-reason s2 "executed Mach-O --call parity with the AArch64 ELF"
+          "needs clang, ld.lld, ld64.lld and qemu-aarch64")
+        (let ((s3 (mcc-run-programs (mcc-c-main-programs) nil tools d
+                    (mcc-run-programs (mcc-programs) t tools d s2))))
+          (if macos s3 (mcc-argv0 tools d s3)))))))
