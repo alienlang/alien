@@ -570,31 +570,20 @@
   (def- str-eq-w ((s str) (tgt str) (tn i64) (w0 i64) (w1 i64) (w2 i64)) -> bool
     (or (eq s tgt)
         (and (fx= (string-length s) tn)
-             (cond
-               ((fx= tn 4) (fx= (bytes-u32-at s 0) w0))
-               ((and (fx> tn 4) (fx<= tn 8)) (and (fx= (bytes-u32-at s 0) w0) (fx= (bytes-u32-at s (fx- tn 4)) w1)))
-               ((and (fx> tn 8) (fx<= tn 12))
-                (and (fx= (bytes-u32-at s 0) w0) (fx= (bytes-u32-at s 4) w1) (fx= (bytes-u32-at s (fx- tn 4)) w2)))
-               (t (string-eq-at s 0 tgt))))))
+             (cond ((fx= tn 4) (fx= (bytes-u32-at s 0) w0))
+                   ((and (fx> tn 4) (fx<= tn 8)) (and (fx= (bytes-u32-at s 0) w0) (fx= (bytes-u32-at s (fx- tn 4)) w1)))
+                   ((and (fx> tn 8) (fx<= tn 12)) (and (fx= (bytes-u32-at s 0) w0) (fx= (bytes-u32-at s 4) w1) (fx= (bytes-u32-at s (fx- tn 4)) w2)))
+                   (t (string-eq-at s 0 tgt))))))
 
   ;; Concrete zero-closure single-table filter predicate ADT for direct inline scan evaluation.
-  (data FastPred
-    (FpTrue)
-    (FpStrEq (col i64) (tgt str) (tn i64) (w0 i64) (w1 i64) (w2 i64) (neg bool) (aff i64))
+  (data FastPred (FpTrue) (FpStrEq (col i64) (tgt str) (tn i64) (w0 i64) (w1 i64) (w2 i64) (neg bool) (aff i64))
     (FpStrOr2 (col i64) (t1 str) (n1 i64) (a0 i64) (a1 i64) (a2 i64) (t2 str) (n2 i64) (b0 i64) (b1 i64) (b2 i64) (af1 i64) (af2 i64))
-    (FpIntCmp (op i64) (col i64) (ci i64) (cf f64) (aff i64))
-    (FpRealCmp (op i64) (col i64) (cr f64) (aff i64))
-    (FpAnd2 (a FastPred) (b FastPred))
-    (FpAnd3 (a FastPred) (b FastPred) (c FastPred))
-    (FpClo (f (fn ((vec SqlValue)) bool))))
+    (FpIntCmp (op i64) (col i64) (ci i64) (cf f64) (aff i64)) (FpRealCmp (op i64) (col i64) (cr f64) (aff i64))
+    (FpAnd2 (a FastPred) (b FastPred)) (FpAnd3 (a FastPred) (b FastPred) (c FastPred)) (FpClo (f (fn ((vec SqlValue)) bool))))
 
   ;; Extracts 3 overlapping u32 words of a 4..12 byte literal for fast word-level equality without rt_b_string_eq_at.
   (def- str-words3 ((s str) (n i64)) -> (values i64 i64 i64)
-    (values (if (fx>= n 4) (bytes-u32-at s 0) 0)
-      (cond
-        ((fx> n 8) (bytes-u32-at s 4))
-        ((fx> n 4) (bytes-u32-at s (fx- n 4)))
-        (t 0))
+    (values (if (fx>= n 4) (bytes-u32-at s 0) 0) (cond ((fx> n 8) (bytes-u32-at s 4)) ((fx> n 4) (bytes-u32-at s (fx- n 4))) (t 0))
       (if (and (fx> n 8) (fx<= n 12)) (bytes-u32-at s (fx- n 4)) 0)))
 
   ;; Compiles one single-table predicate AST node into a concrete FastPred (precomputes u32 words for 4..12B strings).
@@ -662,45 +651,40 @@
 
   ;; Compiles single-table filter conjuncts into a concrete FastPred tree.
   (def- mk-fast-pred ((fconds (list (BExpr SqlValue))) (env Ctx)) -> FastPred
-    (cond
-      ((null fconds) (FpTrue))
-      ((null (cdr fconds)) (sql-compile-fp (car fconds) env))
-      ((null (cdr (cdr fconds))) (FpAnd2 (sql-compile-fp (car fconds) env) (sql-compile-fp (cadr fconds) env)))
-      ((null (cdr (cdr (cdr fconds))))
-       (FpAnd3 (sql-compile-fp (car fconds) env) (sql-compile-fp (cadr fconds) env) (sql-compile-fp (car (cddr fconds)) env)))
-      (t (FpClo (lambda ((r (vec SqlValue))) -> bool (all-true fconds r env))))))
+    (cond ((null fconds) (FpTrue)) ((null (cdr fconds)) (sql-compile-fp (car fconds) env))
+          ((null (cdr (cdr fconds))) (FpAnd2 (sql-compile-fp (car fconds) env) (sql-compile-fp (cadr fconds) env)))
+          ((null (cdr (cdr (cdr fconds)))) (FpAnd3 (sql-compile-fp (car fconds) env) (sql-compile-fp (cadr fconds) env) (sql-compile-fp (car (cddr fconds)) env)))
+          (t (FpClo (lambda ((r (vec SqlValue))) -> bool (all-true fconds r env))))))
 
   ;; Extracts driving base-table filter conjuncts along a 0..2 SrcJoin spine (matches prepare-fused-join).
   (def- fused-base-conds ((s (Src SqlValue))) -> (list (BExpr SqlValue))
-    (match s
-      ((SrcJoin _ l _ _ _ _ _ _ _ _) (fused-base-conds l))
-      ((SrcFilter (SrcTable _ nil _ _) fc) fc)
-      (_ nil)))
+    (match s ((SrcJoin _ l _ _ _ _ _ _ _ _) (fused-base-conds l)) ((SrcFilter (SrcTable _ nil _ _) fc) fc) (_ nil)))
 
   ;; Compiles single-table filter conjuncts into a closure wrapping FastPred (for generic scan/filter callers).
   (def- mk-pred-env ((fconds (list (BExpr SqlValue))) (env Ctx)) -> (fn ((vec SqlValue)) bool)
     (let ((fp (mk-fast-pred fconds env)))
       (lambda ((r (vec SqlValue))) -> bool (sql-eval-fp fp r))))
 
-  ;; Rows produced by a source (fuses SrcFilter over SrcTable into a single-pass filtered block scan).
-  (def- src-rows ((s (Src SqlValue)) (env Ctx)) -> (list (vec SqlValue))
+  ;; Rows produced by a source with optional column mask (-1 boxes all cols; mask>=0 skips unreferenced ColBank cols).
+  (def- src-rows-m ((s (Src SqlValue)) (env Ctx) (mask i64)) -> (list (vec SqlValue))
     (match s
-      ((SrcNone) (list (vec)))
-      ((SrcPlan p) (run-plan p env))
+      ((SrcNone) (list (vec))) ((SrcPlan p) (run-plan p env))
       ((SrcTable name lookup lkcol lkaff)
-       (let* ((tb (find-table (ctx-schema env) name))
-              (ix (if (and (pairp lookup) (fx> (table-live tb) 0)) (find-index (table-indexes tb) lkcol) nil)))
-         (if ix (index-probe-rows tb ix (ev (car lookup) (vec) env) lkaff) (table-scan-rows vcompare tb))))
+       (let* ((tb (find-table (ctx-schema env) name)) (ix (if (and (pairp lookup) (fx> (table-live tb) 0)) (find-index (table-indexes tb) lkcol) nil)))
+         (if ix (index-probe-rows tb ix (ev (car lookup) (vec) env) lkaff) (table-scan-rows-mask vcompare tb mask))))
       ((SrcFilter s0 fconds)
-       (match s0
-         ((SrcTable name lookup lkcol lkaff)
-          (let* ((tb (find-table (ctx-schema env) name))
-                 (ix (if (and (pairp lookup) (fx> (table-live tb) 0)) (find-index (table-indexes tb) lkcol) nil)))
-            (if ix
-              (filter-rows (index-probe-rows tb ix (ev (car lookup) (vec) env) lkaff) fconds env nil)
-              (table-scan-filter vcompare tb (mk-pred-env fconds env)))))
-         (_ (filter-rows (src-rows s0 env) fconds env nil))))
-      ((SrcJoin kind l r lw rw lk rk ka conds probe) (join-rows kind l r lw rw lk rk ka conds probe env))))
+       (let ((m2 (if (fx< mask 0) -1 (bexprs-col-mask fconds mask))))
+         (match s0
+           ((SrcTable name lookup lkcol lkaff)
+            (let* ((tb (find-table (ctx-schema env) name)) (ix (if (and (pairp lookup) (fx> (table-live tb) 0)) (find-index (table-indexes tb) lkcol) nil)))
+              (if ix (filter-rows (index-probe-rows tb ix (ev (car lookup) (vec) env) lkaff) fconds env nil)
+                (let ((cm (rowstore-cm (table-rows tb))) (cb (table-colbank tb)))
+                  (if cb (bind (cok crows) (col-try-filter-rows tb cb fconds sql-ext-const (if cm (colmat-mk-i cm) sql-int) (if cm (colmat-mk-r cm) sql-real) sql-text (SqlNull))
+                           (if cok crows (table-scan-filter-mask vcompare tb (mk-pred-env fconds env) m2)))
+                    (table-scan-filter-mask vcompare tb (mk-pred-env fconds env) m2))))))
+           (_ (filter-rows (src-rows-m s0 env m2) fconds env nil)))))
+      ((SrcJoin kind l r lw rw lk rk ka conds probe) (join-rows kind l r lw rw lk rk ka conds probe env mask))))
+  (def- src-rows ((s (Src SqlValue)) (env Ctx)) -> (list (vec SqlValue)) (src-rows-m s env -1))
 
   ;; Key of a row for hash joins (nil when a key part is NULL; fast-paths 1-column join key without reverse).
   (def- join-key ((ks (list (BExpr SqlValue))) (affs (list i64)) (row (vec SqlValue)) (env Ctx) (acc (list SqlValue))) -> (? (list SqlValue))
@@ -722,11 +706,10 @@
   (def- jout-add ((o (Jout SqlValue)) (row (vec SqlValue)) (env Ctx)) -> (Jout SqlValue)
     (eval-jout-add o row (lambda ((n i64)) -> bool (check-rows n env))))
 
-  ;; Fast direct IntUniqIndex join probe loop: uses contiguous [lo..hi] range and optional pre-filtered flat rflat vector.
-  (def- join-int-probe ((kind i64) (lrows (list (vec SqlValue))) (rrows (RowStore SqlValue)) (rflat (vec (vec SqlValue)))
+  ;; Fast direct IntUniqIndex join probe loop: uses contiguous [lo..hi] range, optional rflat, and rmask column pruning!
+  (def- join-int-probe ((kind i64) (lrows (list (vec SqlValue))) (rrows (RowStore SqlValue)) (rflat (vec (vec SqlValue))) (rmask i64)
                         (nrow (vec SqlValue)) (lk0 (BExpr SqlValue)) (lk-col i64) (ka0 i64) (lo i64) (hi i64) (ents (map i64 i64))
-                        (rconds (list (BExpr SqlValue))) (conds (list (BExpr SqlValue)))
-                        (env Ctx) (maxr i64)) -> (list (vec SqlValue))
+                        (rconds (list (BExpr SqlValue))) (conds (list (BExpr SqlValue))) (env Ctx) (maxr i64)) -> (list (vec SqlValue))
     (eval-join-int-probe-fn kind lrows
       (lambda ((lrow (vec SqlValue))) -> (? (vec SqlValue))
         (let* ((lv (if (fx>= lk-col 0) (at lrow lk-col) (ev lk0 lrow env)))
@@ -735,10 +718,9 @@
                      ((SqlNull) -1)
                      (_ (let ((kn (int-probe-key lv ka0))) (if kn (int-idx-get-m lo hi ents (int64-v kn)) -1))))))
           (if (fx>= sl 0)
-            (let ((rrow (if (fx> (vec-len rflat) 0) (at rflat sl) (rs-ref rrows sl))))
+            (let ((rrow (if (fx> (vec-len rflat) 0) (at rflat sl) (rs-ref-mask rrows sl rmask))))
               (if (and (fx> (vec-len rrow) 0) (or (fx> (vec-len rflat) 0) (null rconds) (all-true rconds rrow env)))
-                (let ((row (vcat-vec lrow rrow)))
-                  (if (or (null conds) (all-true conds row env)) row nil))
+                (let ((row (vcat-vec lrow rrow))) (if (or (null conds) (all-true conds row env)) row nil))
                 nil))
             nil)))
       nrow maxr (lambda ((m str)) -> bool (fail m)) nil 0))
@@ -784,52 +766,38 @@
       ((SrcFilter (SrcTable name _l _c _a) fs) (values (find-table (ctx-schema env) name) fs))
       (_ (values nil nil))))
 
-  ;; Rows of a join: runs an index probe when the right side is a base table with a usable index, else hash/nested loop.
+  ;; Rows of a join: propagates column mask into both sides and runs index probe or hash/nested loop.
   (def- join-rows ((kind i64) (l (Src SqlValue)) (r (Src SqlValue)) (lw i64) (rw i64) (lk (list (BExpr SqlValue))) (rk (list (BExpr SqlValue))) (ka (list i64))
-                   (conds (list (BExpr SqlValue))) (probe i64) (env Ctx)) -> (list (vec SqlValue))
-    (let ((lrows (src-rows l env)))
-      (bind (rok r1 _rem) (if (fx= kind 2) (eval-core-consts nil r env) (values t r nil))
-        (if (not rok)
-          (join-loop kind lrows nil rw nil ka nil conds (map) nil nil env (make-jout nil 0 0))
-          (bind (ptb rconds) (if (fx>= probe 0) (probe-target r1 env) (values nil nil))
-            (let ((pix (if ptb (find-index (table-indexes ptb) probe) nil)))
-              (if (and ptb pix)
-                (match pix
-                  ((IntUniqIndex _n _c _a lo hi _nh ents)
-                   (let* ((lk0 (car lk)) (lk-col (match lk0 ((BCol dp idx _af) (if (fx= dp 0) idx -1)) (_ -1)))
-                          (nrow (if (fx= kind 2) (null-row rw) (vec))) (rrows (table-rows ptb)) (rlen (rs-len rrows))
-                          (rflat (if (and (fx> rlen 0) (fx<= rlen 16384) (list-len-gt lrows rlen))
-                                   (pvec-filter-flat rrows (mk-pred-env rconds env) (pairp rconds)) (vec))))
-                     (join-int-probe kind lrows rrows rflat nrow lk0 lk-col (car ka) lo hi ents rconds conds env (env-maxrows env))))
-                  (_ (join-loop kind lrows nil rw lk ka rconds conds (map) pix ptb env (make-jout nil 0 0))))
-                (let ((rrows (src-rows r1 env)))
-                  (join-loop kind lrows rrows rw lk ka nil conds (if (null lk) (map) (build-hash rrows rk ka env (map))) nil nil env (make-jout nil 0 0))))))))))
+                   (conds (list (BExpr SqlValue))) (probe i64) (env Ctx) (mask i64)) -> (list (vec SqlValue))
+    (bind (rok r1 _rem) (if (fx= kind 2) (eval-core-consts nil r env) (values t r nil))
+      (bind (ptb rconds) (if (and rok (fx>= probe 0)) (probe-target r1 env) (values nil nil))
+        (bind (lmask rmask) (join-col-masks mask lw rw lk rk rconds conds)
+          (let ((lrows (src-rows-m l env lmask)))
+            (if (not rok)
+              (join-loop kind lrows nil rw nil ka nil conds (map) nil nil env (make-jout nil 0 0))
+              (let ((pix (if ptb (find-index (table-indexes ptb) probe) nil)))
+                (if (and ptb pix)
+                  (match pix
+                    ((IntUniqIndex _n _c _a lo hi _nh ents)
+                     (let* ((lk0 (car lk)) (lk-col (match lk0 ((BCol dp idx _af) (if (fx= dp 0) idx -1)) (_ -1)))
+                            (nrow (if (fx= kind 2) (null-row rw) (vec))) (rrows (table-rows ptb)) (rlen (rs-len rrows))
+                            (rflat (if (and (fx> rlen 0) (fx<= rlen 16384) (list-len-gt lrows rlen))
+                                     (pvec-filter-flat rrows (mk-pred-env rconds env) (pairp rconds)) (vec))))
+                       (join-int-probe kind lrows rrows rflat rmask nrow lk0 lk-col (car ka) lo hi ents rconds conds env (env-maxrows env))))
+                    (_ (join-loop kind lrows nil rw lk ka rconds conds (map) pix ptb env (make-jout nil 0 0))))
+                  (let ((rrows (src-rows-m r1 env rmask)))
+                    (join-loop kind lrows rrows rw lk ka nil conds (if (null lk) (map) (build-hash rrows rk ka env (map))) nil nil env (make-jout nil 0 0)))))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Uncorrelated subquery hoisting
-  ;; ---------------------------------------------------------------------------
-
-  ;; Wraps a bool as SqlBool for generic hoisting callbacks.
+  ;; Uncorrelated subquery hoisting callbacks.
   (def- mk-sql-bool ((b bool)) -> SqlValue (SqlBool b))
-
-  ;; Hoisted expressions, skipping the walk when none holds a subquery.
   (def- hoist-maybe ((es (list (BExpr SqlValue))) (env Ctx)) -> (list (BExpr SqlValue))
     (eval-hoist-maybe es env run-plan run-exists-plan run-scalar-plan mk-sql-bool null-p bind-cmp-key))
-
-  ;; Aggregate specifications with hoisted arguments.
   (def- hoist-specs ((ss (list (AggSpec SqlValue))) (env Ctx) (acc (list (AggSpec SqlValue)))) -> (list (AggSpec SqlValue))
     (eval-hoist-specs ss env run-plan run-exists-plan run-scalar-plan mk-sql-bool null-p bind-cmp-key acc))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Grouping, aggregates, sorting and query evaluation
-  ;; ---------------------------------------------------------------------------
-
   ;; Classifies a boxed 64-bit integer for streaming sum/avg/total without allocating on 61-bit fixnums.
   (def- int-num-info ((n Int64)) -> (values i64 i64 f64 (? Box64))
-    (let ((x (int64-v n)))
-      (if (and (>= x -1152921504606846976) (<= x 1152921504606846975))
-        (values 1 x (f64 x) nil)
-        (values 3 0 (f64 x) (make-box64 x)))))
+    (let ((x (int64-v n))) (if (and (>= x -1152921504606846976) (<= x 1152921504606846975)) (values 1 x (f64 x) nil) (values 3 0 (f64 x) (make-box64 x)))))
 
   ;; Numeric classification for streaming sum/avg/total: (0=null, 1=fixnum-int, 2=real, 3=wide-int64).
   (def- agg-num-info ((v SqlValue)) -> (values i64 i64 f64 (? Box64))
@@ -1237,41 +1205,52 @@
                    (lambda ((_v SqlValue) (_ka i64)) -> i64 0) int-probe-key2 env ev ev-arith-plain vkey agg-scalar-key
                    agg-int-key sql-text-of agg-num-fast agg-num-i64 agg-num-f64 agg-val-f64 null-p agg-num-info
                    vcompare mk-sql-null mk-sql-int64 sql-real vcat-vec))
-  ;; Dispatches slim concrete fused GROUP BY for fast-mode 1..3 queries; delegates all other streamable shapes/misses to sql_agg/try-fused-agg.
+  ;; Extracts constant scalar kind/value from SqlValue for ColBank predicate/spec compilation (1=i64, 2=f64, 3=str, 0=other).
+  (def- sql-ext-const ((v SqlValue)) -> (values i64 i64 f64 str)
+    (match v
+      ((SqlInt n) (let ((i (int64-v n))) (if (and (fixnump i) (fx>= i -9007199254740991) (fx<= i 9007199254740991)) (values 1 i 0.0 "") (values 0 0 0.0 ""))))
+      ((SqlReal r) (if (f64= (f64- r r) 0.0) (values 2 0 r "") (values 0 0 0.0 "")))
+      ((SqlText s) (values 3 0 0.0 s))
+      (_ (values 0 0 0.0 ""))))
+
+  ;; Dispatches unboxed ColBank GROUP BY first, then concrete RowStore fused GROUP BY, then generic sql_agg fallback.
   (def- sql-try-fused-agg ((src (Src SqlValue)) (gb (list (BExpr SqlValue))) (specs (list (AggSpec SqlValue))) (env Ctx))
                           -> (values bool (list (vec SqlValue)))
-    (bind (ok fp cfg)
-          (prepare-fused-agg src (ctx-schema env) gb specs (env-maxrows env)
-                             (lambda ((cs (list (BExpr SqlValue)))) -> (fn ((vec SqlValue)) bool) (mk-pred-env cs env))
-                             int-probe-key2 env ev ev-arith-plain vkey agg-scalar-key agg-int-key sql-text-of
-                             agg-num-fast agg-num-i64 agg-num-f64 agg-val-f64 null-p agg-num-info
-                             vcompare mk-sql-null mk-sql-int64 sql-real vcat-vec)
-      (if (or (not ok) (null fp) (null cfg)) (values nil nil)
-        (let* ((nb (fusedplan-nb fp)) (tl (fusedplan-tail fp)) (ns (aggcfg-ns cfg)) (gm (aggcfg-gmode cfg))
-               (cap 64) (sz (if (fx> ns 0) (fx* cap ns) 1)) (st0 (make-aggst 0 cap nil nil))
-               (blk0 (if (fx> nb 0) (pvec-ref (fusedplan-blocks fp) 0) tl)) (bi0 (if (fx> nb 0) 0 nb))
-               (fpred (mk-fast-pred (fused-base-conds src) env)) (fe (build-fused-env fp fpred cfg))
-               (fm (sqlfusedenv-fast-mode fe)) (bsz (fx+ 2 (fxshl sz 1))))
-          (cond
-            ((fx> sz 33554432) (fail "aggregate memory limit exceeded"))
-            ((and (fx= nb 0) (fx= (vec-len tl) 0)) (values t nil))
-            ((and (fx= gm 1) (fx> fm 0) (fx>= (sqlfusedenv-c0 fe) 0))
-             (bind (fok fres) (sql-fused-1 (fxshl bi0 8) 0 blk0 fe st0 (i32-vec-make 1024 -1) (i64-vec-make bsz 0) (f64-vec-make bsz 0.0))
-               (if fok (values t fres) (sql-try-fused-agg-gen src gb specs env))))
-            ((and (fx= gm 2) (fx> fm 0) (fx>= (sqlfusedenv-c0 fe) 0) (fx>= (sqlfusedenv-c1 fe) 0))
-             (bind (found fb fj fr0 fr1 fr2 rc0) (sql-fused-first bi0 0 (vec-len blk0) blk0 0 fp fpred)
-               (if (not found) (values t nil)
-                 (let* ((sblk (if (fx< fb nb) (pvec-ref (fusedplan-blocks fp) fb) tl)) (fbij (fxor (fxshl fb 8) fj)))
-                   (bind (k0 _i0 _s0) (agg-scalar-key (vr-at fr0 fr1 fr2 (sqlfusedenv-w0 fe) (sqlfusedenv-w01 fe) (sqlfusedenv-c0 fe)))
-                     (bind (k1 _i1 _s1) (agg-scalar-key (vr-at fr0 fr1 fr2 (sqlfusedenv-w0 fe) (sqlfusedenv-w01 fe) (sqlfusedenv-c1 fe)))
-                       (bind (fok fres)
-                             (cond ((and (fx= k0 2) (fx= k1 2))
-                                    (sql-fused-2ss fbij rc0 sblk fe st0 (vec-make 256 "") (vec-make 256 "") (i32-vec-make 256 -1) (map) (i64-vec-make bsz 0) (f64-vec-make bsz 0.0)))
-                                   ((and (fx= k0 1) (fx= k1 2))
-                                    (sql-fused-2is fbij rc0 sblk fe st0 (i64-vec-make 256 0) (vec-make 256 "") (i32-vec-make 256 -1) (map) (i64-vec-make bsz 0) (f64-vec-make bsz 0.0)))
-                                   (t (values nil nil)))
-                         (if fok (values t fres) (sql-try-fused-agg-gen src gb specs env)))))))))
-            (t (sql-try-fused-agg-gen src gb specs env)))))))
+    (bind (cok crows) (col-try-agg src (ctx-schema env) gb specs (env-maxrows env) sql-ext-const
+                                   (lambda ((m str)) -> bool (progn (fail m) nil)) vcompare sql-int sql-real sql-text (SqlNull))
+      (if cok (values t crows)
+        (bind (ok fp cfg)
+              (prepare-fused-agg src (ctx-schema env) gb specs (env-maxrows env)
+                                 (lambda ((cs (list (BExpr SqlValue)))) -> (fn ((vec SqlValue)) bool) (mk-pred-env cs env))
+                                 int-probe-key2 env ev ev-arith-plain vkey agg-scalar-key agg-int-key sql-text-of
+                                 agg-num-fast agg-num-i64 agg-num-f64 agg-val-f64 null-p agg-num-info
+                                 vcompare mk-sql-null mk-sql-int64 sql-real vcat-vec)
+          (if (or (not ok) (null fp) (null cfg)) (values nil nil)
+            (let* ((nb (fusedplan-nb fp)) (tl (fusedplan-tail fp)) (ns (aggcfg-ns cfg)) (gm (aggcfg-gmode cfg))
+                   (cap 64) (sz (if (fx> ns 0) (fx* cap ns) 1)) (st0 (make-aggst 0 cap nil nil))
+                   (blk0 (if (fx> nb 0) (pvec-ref (fusedplan-blocks fp) 0) tl)) (bi0 (if (fx> nb 0) 0 nb))
+                   (fpred (mk-fast-pred (fused-base-conds src) env)) (fe (build-fused-env fp fpred cfg))
+                   (fm (sqlfusedenv-fast-mode fe)) (bsz (fx+ 2 (fxshl sz 1))))
+              (cond
+                ((fx> sz 33554432) (fail "aggregate memory limit exceeded"))
+                ((and (fx= nb 0) (fx= (vec-len tl) 0)) (values t nil))
+                ((and (fx= gm 1) (fx> fm 0) (fx>= (sqlfusedenv-c0 fe) 0))
+                 (bind (fok fres) (sql-fused-1 (fxshl bi0 8) 0 blk0 fe st0 (i32-vec-make 1024 -1) (i64-vec-make bsz 0) (f64-vec-make bsz 0.0))
+                   (if fok (values t fres) (sql-try-fused-agg-gen src gb specs env))))
+                ((and (fx= gm 2) (fx> fm 0) (fx>= (sqlfusedenv-c0 fe) 0) (fx>= (sqlfusedenv-c1 fe) 0))
+                 (bind (found fb fj fr0 fr1 fr2 rc0) (sql-fused-first bi0 0 (vec-len blk0) blk0 0 fp fpred)
+                   (if (not found) (values t nil)
+                     (let* ((sblk (if (fx< fb nb) (pvec-ref (fusedplan-blocks fp) fb) tl)) (fbij (fxor (fxshl fb 8) fj)))
+                       (bind (k0 _i0 _s0) (agg-scalar-key (vr-at fr0 fr1 fr2 (sqlfusedenv-w0 fe) (sqlfusedenv-w01 fe) (sqlfusedenv-c0 fe)))
+                         (bind (k1 _i1 _s1) (agg-scalar-key (vr-at fr0 fr1 fr2 (sqlfusedenv-w0 fe) (sqlfusedenv-w01 fe) (sqlfusedenv-c1 fe)))
+                           (bind (fok fres)
+                                 (cond ((and (fx= k0 2) (fx= k1 2))
+                                        (sql-fused-2ss fbij rc0 sblk fe st0 (vec-make 256 "") (vec-make 256 "") (i32-vec-make 256 -1) (map) (i64-vec-make bsz 0) (f64-vec-make bsz 0.0)))
+                                       ((and (fx= k0 1) (fx= k1 2))
+                                        (sql-fused-2is fbij rc0 sblk fe st0 (i64-vec-make 256 0) (vec-make 256 "") (i32-vec-make 256 -1) (map) (i64-vec-make bsz 0) (f64-vec-make bsz 0.0)))
+                                       (t (values nil nil)))
+                             (if fok (values t fres) (sql-try-fused-agg-gen src gb specs env)))))))))
+                (t (sql-try-fused-agg-gen src gb specs env)))))))))
 
   ;; Evaluates BArith (+,-,*) directly on virtual joined row (r0, r1, r2) without vcat-vec.
   (def- sql-ev-arith-vrow ((e (BExpr SqlValue)) (r0 (vec SqlValue)) (r1 (vec SqlValue)) (r2 (vec SqlValue)) (w0 i64) (w01 i64)) -> (values i64 i64 f64)
@@ -1444,40 +1423,56 @@
   (def- run-core-lim ((c (CorePlan SqlValue)) (skip i64) (take i64) (dist-ok bool) (env Ctx)) -> (list (vec SqlValue))
     (match c
       ((CorePlan src width where agg gb specs having outs nout dist vals)
-       (if (pairp vals)
-         (progn
-           (check-rows (length vals) env)
-           (let* ((v1 (if (fx> skip 0) (drop-list vals skip) vals))
-                  (v2 (if (fx>= take 0) (take-n v1 take nil) v1)))
-             (values-rows v2 env nil)))
-         (bind (ok src1 wh1) (eval-core-consts where src env)
-           (if (and ok agg (pairp having) (having-const-false-p having env))
-             nil
-             (bind (fh fposts)
-                   (if (and ok agg (null wh1)) (sql-try-fused-agg src1 gb specs env) (values nil nil))
-               (let* ((rows (if fh nil
-                              (let* ((srows (if ok (src-rows src1 env) nil))
-                                     (rs (if (null srows) nil (filter-rows srows (hoist-maybe wh1 env) env nil))))
-                                (progn (check-rows (length rs) env) rs))))
-                      (out (cond
-                             (agg
-                              (let* ((posts0 (if fh fposts
-                                               (let ((gb2 (if (null rows) gb (hoist-maybe gb env)))
-                                                     (specs2 (if (null rows) specs (hoist-specs specs env nil))))
-                                                 (if (and (pairp rows) (streamable-specs-p specs2))
-                                                   (stream-group-agg rows gb2 specs2 env ev ev-arith-plain vkey agg-scalar-key agg-int-key sql-text-of
-                                                                     agg-num-fast agg-num-i64 agg-num-f64 agg-val-f64 null-p agg-num-info
-                                                                     vcompare mk-sql-null mk-sql-int64 sql-real vcat-vec)
-                                                   (group-posts (if (null gb2) (list rows) (group-rows rows gb2 env)) width specs2 env nil)))))
-                                     (posts (if (or (null posts0) (null having)) posts0 (filter-rows posts0 (hoist-maybe having env) env nil)))
-                                     (p1 (if (fx> skip 0) (drop-list posts skip) posts))
-                                     (p2 (if (fx>= take 0) (take-n p1 take nil) p1)))
-                                (if (null p2) nil (project-rows p2 (hoist-maybe outs env) env nil))))
-                             ((null rows) nil)
-                             (t (let* ((r1 (if (fx> skip 0) (drop-list rows skip) rows))
-                                       (r2 (if (fx>= take 0) (take-n r1 take nil) r1)))
-                                  (if (null r2) nil (project-rows r2 (hoist-maybe outs env) env nil)))))))
-                 (if (and dist dist-ok) (eval-dedupe out nout vkey (map) nil) out)))))))))
+        (if (pairp vals)
+          (progn
+            (check-rows (length vals) env)
+            (let* ((v1 (if (fx> skip 0) (drop-list vals skip) vals))
+                   (v2 (if (fx>= take 0) (take-n v1 take nil) v1)))
+              (values-rows v2 env nil)))
+          (bind (ok src1 wh1) (eval-core-consts where src env)
+            (if (and ok agg (pairp having) (having-const-false-p having env))
+              nil
+              (bind (fh fposts)
+                (cond
+                  ((and ok agg (null wh1)) (sql-try-fused-agg src1 gb specs env))
+                  ((and ok (not agg) dist dist-ok (null wh1) (fx= skip 0) (fx< take 0) (pairp outs) (null (cdr outs)))
+                   (col-try-distinct src1 (ctx-schema env) (car outs) (env-maxrows env) sql-ext-const (lambda ((m str)) -> bool (progn (fail m) nil)) sql-int sql-text))
+                  ((and ok (not agg) (not dist))
+                   (bind (pok prows)
+                     (if (null wh1) (col-try-project src1 (ctx-schema env) outs skip take (env-maxrows env) sql-ext-const (lambda ((m str)) -> bool (progn (fail m) nil)) sql-int sql-real sql-text (SqlNull)) (values nil nil))
+                     (cond
+                       (pok (values t prows))
+                       ((fx>= take 0)
+                        (let* ((fc (match src1 ((SrcFilter _ f) f) (_ nil))) (cmask (core-col-mask wh1 fc nil nil nil outs)))
+                          (bind (lok lrows) (col-scan-lim-mask src1 (ctx-schema env) cmask (pairp wh1) (mk-pred-env (if (null wh1) fc (append fc wh1)) env) skip take (env-maxrows env))
+                            (if lok (values t (project-rows lrows outs env nil)) (values nil nil)))))
+                       (t (values nil nil)))))
+                  (t (values nil nil)))
+                (if (and fh (not agg)) fposts
+                  (let* ((rows (if fh nil
+                                 (let* ((cmask (core-col-mask wh1 nil gb specs having outs))
+                                        (srows (if ok (src-rows-m src1 env cmask) nil))
+                                        (rs (if (null srows) nil (filter-rows srows (hoist-maybe wh1 env) env nil))))
+                                   (progn (check-rows (length rs) env) rs))))
+                         (out (cond
+                                (agg
+                                 (let* ((posts0 (if fh fposts
+                                                  (let ((gb2 (if (null rows) gb (hoist-maybe gb env)))
+                                                        (specs2 (if (null rows) specs (hoist-specs specs env nil))))
+                                                    (if (and (pairp rows) (streamable-specs-p specs2))
+                                                      (stream-group-agg rows gb2 specs2 env ev ev-arith-plain vkey agg-scalar-key agg-int-key sql-text-of
+                                                                        agg-num-fast agg-num-i64 agg-num-f64 agg-val-f64 null-p agg-num-info
+                                                                        vcompare mk-sql-null mk-sql-int64 sql-real vcat-vec)
+                                                      (group-posts (if (null gb2) (list rows) (group-rows rows gb2 env)) width specs2 env nil)))))
+                                        (posts (if (or (null posts0) (null having)) posts0 (filter-rows posts0 (hoist-maybe having env) env nil)))
+                                        (p1 (if (fx> skip 0) (drop-list posts skip) posts))
+                                        (p2 (if (fx>= take 0) (take-n p1 take nil) p1)))
+                                   (if (null p2) nil (project-rows p2 (hoist-maybe outs env) env nil))))
+                                ((null rows) nil)
+                                (t (let* ((r1 (if (fx> skip 0) (drop-list rows skip) rows))
+                                          (r2 (if (fx>= take 0) (take-n r1 take nil) r1)))
+                                     (if (null r2) nil (project-rows r2 (hoist-maybe outs env) env nil)))))))
+                    (if (and dist dist-ok) (eval-dedupe out nout vkey (map) nil) out))))))))))
 
   ;; Rows of a VALUES list.
   (def- values-rows ((vals (list (list (BExpr SqlValue)))) (env Ctx) (acc (list (vec SqlValue)))) -> (list (vec SqlValue))
@@ -1520,27 +1515,30 @@
            (if (fx= c 0) (sql-row-cmp a b (cdr keys)) c))))))
 
   ;; Attempts zero-materialization fused RowStore -> 0..2 IntUniqIndex INNER JOIN -> Project -> !vec Top-K.
-  (def- sql-try-fused-topk ((c (CorePlan SqlValue)) (sort (list SortKey)) (sort-need i64) (env Ctx))
-                           -> (values bool (list (vec SqlValue)))
+  (def- sql-try-fused-topk ((c (CorePlan SqlValue)) (sort (list SortKey)) (sort-need i64) (env Ctx)) -> (values bool (list (vec SqlValue)))
     (match c
       ((CorePlan src _w where agg _gb _sp _hv outs _no dist vals)
-       (if (or agg dist (pairp vals) (fx< sort-need 1) (fx> sort-need 512) (agg-has-sub outs))
-         (values nil nil)
-         (bind (ok src1 wh1) (eval-core-consts where src env)
-           (cond
-             ((not ok) (values t nil))
-             ((pairp wh1) (values nil nil))
-             (t (bind (jok fp) (prepare-fused-join src1 (ctx-schema env) (env-maxrows env)
-                                                   (lambda ((cs (list (BExpr SqlValue)))) -> (fn ((vec SqlValue)) bool) (mk-pred-env cs env))
-                                                   agg-num-i64 int-probe-key2)
-                  (if (or (not jok) (null fp))
-                    (values nil nil)
-                    (let* ((nb (fusedplan-nb fp)) (tl (fusedplan-tail fp))
-                           (blk0 (if (fx> nb 0) (pvec-ref (fusedplan-blocks fp) 0) tl)) (bi0 (if (fx> nb 0) 0 nb))
-                           (rcmp (lambda ((a (vec SqlValue)) (b (vec SqlValue))) -> i64 (sql-row-cmp a b sort)))
-                           (tc (build-topk-cfg fp (mk-fast-pred (fused-base-conds src1) env) (apply vec outs) sort sort-need rcmp env)))
-                      (values t (if (and (fx= nb 0) (fx= (vec-len tl) 0)) nil
-                                  (sql-fused-topk-lp (fxshl bi0 8) 0 0 blk0 tc (vec-make sort-need (cons (vec) 0)))))))))))))))
+        (if (or agg dist (pairp vals) (fx< sort-need 1) (fx> sort-need 512) (agg-has-sub outs))
+          (values nil nil)
+          (bind (ok src1 wh1) (eval-core-consts where src env)
+            (cond
+              ((not ok) (values t nil))
+              ((pairp wh1) (values nil nil))
+              (t (let ((ov (apply vec outs)))
+                   (bind (cok crows) (col-try-topk src1 (ctx-schema env) ov sort sort-need (env-maxrows env) sql-ext-const
+                                                   (lambda ((m str)) -> bool (progn (fail m) nil)) sql-int sql-real sql-text (SqlNull)
+                                                   (lambda ((r (vec SqlValue))) -> (vec SqlValue) (project-row outs r env)))
+                     (if cok (values t crows)
+                       (bind (jok fp) (prepare-fused-join src1 (ctx-schema env) (env-maxrows env)
+                                                          (lambda ((cs (list (BExpr SqlValue)))) -> (fn ((vec SqlValue)) bool) (mk-pred-env cs env))
+                                                          agg-num-i64 int-probe-key2)
+                         (if (or (not jok) (null fp)) (values nil nil)
+                           (let* ((nb (fusedplan-nb fp)) (tl (fusedplan-tail fp))
+                                  (blk0 (if (fx> nb 0) (pvec-ref (fusedplan-blocks fp) 0) tl)) (bi0 (if (fx> nb 0) 0 nb))
+                                  (rcmp (lambda ((a (vec SqlValue)) (b (vec SqlValue))) -> i64 (sql-row-cmp a b sort)))
+                                  (tc (build-topk-cfg fp (mk-fast-pred (fused-base-conds src1) env) ov sort sort-need rcmp env)))
+                             (values t (if (and (fx= nb 0) (fx= (vec-len tl) 0)) nil
+                                         (sql-fused-topk-lp (fxshl bi0 8) 0 0 blk0 tc (vec-make sort-need (cons (vec) 0))))))))))))))))))
 
   ;; Rows of a query plan (width = its column count).
   (def- run-plan ((p (Plan SqlValue)) (env Ctx)) -> (list (vec SqlValue))
@@ -1587,8 +1585,11 @@
                      (posts (if (or (null posts0) (null having)) posts0 (filter-rows-limit posts0 (hoist-maybe having env) env need 0 nil))))
                 (length posts)))))
          (t (bind (ok src1 wh1) (eval-core-consts where src env)
-              (let ((srows (if ok (src-rows src1 env) nil)))
-                (length (if (null srows) nil (filter-rows-limit srows (hoist-maybe wh1 env) env need 0 nil))))))))))
+              (if (not ok) 0
+                (bind (eok ecnt) (if (null wh1) (col-exists-count src1 (ctx-schema env) need sql-ext-const) (values nil 0))
+                  (if eok ecnt
+                    (let ((srows (src-rows-m src1 env (bexprs-col-mask wh1 0))))
+                      (length (if (null srows) nil (filter-rows-limit srows (hoist-maybe wh1 env) env need 0 nil)))))))))))))
 
   ;; Evaluates an EXISTS subquery without computing unreturned result columns, DISTINCT, ORDER BY or rows past match.
   (def- run-exists-plan ((p (Plan SqlValue)) (env Ctx)) -> bool
@@ -1788,11 +1789,11 @@
                  (lambda ((i i64)) -> SqlValue (default-value (at cols i) env))
                  (lambda ((i i64) (v SqlValue)) -> SqlValue (apply-col-aff v (col-aff (at cols i)))) nil)))
 
-  ;; Inserts source rows one by one (each checked against the rows before it).
+  ;; Inserts source rows in order via chunk-batched table-insert-batch (O(1) per 512-row chunk on ColBank!).
+  (def- prep-insert-rows ((cols (vec Column)) (pos (list i64)) (rows (list (vec SqlValue))) (env Ctx) (acc (list (vec SqlValue)))) -> (list (vec SqlValue))
+    (if (null rows) (reverse acc) (prep-insert-rows cols pos (cdr rows) env (cons (insert-row cols pos (car rows) env) acc))))
   (def- insert-all ((tb (Table SqlValue Int64)) (pos (list i64)) (rows (list (vec SqlValue))) (env Ctx)) -> (Table SqlValue Int64)
-    (if (null rows)
-      tb
-      (insert-all (table-insert null-p vkey sql-int-p to-int int64-v make-int64 sql-int-of tb (insert-row (table-cols tb) pos (car rows) env)) pos (cdr rows) env)))
+    (if (null rows) tb (table-insert-batch null-p vkey sql-int-p to-int int64-v make-int64 sql-int-of tb (prep-insert-rows (table-cols tb) pos rows env nil))))
 
   ;; Converts one literal expression directly to a typed SqlValue for column affinity aff (skips intermediate structs).
   (def- lit-aff-val ((e Expr) (aff i64)) -> SqlValue
@@ -1854,9 +1855,14 @@
       (eval-updated-rows slots pos exprs (lambda ((sl i64)) -> (vec SqlValue) (rs-ref rs sl))
                          (lambda ((ci i64) (e (BExpr SqlValue)) (old (vec SqlValue))) -> SqlValue (apply-col-aff (ev e old env) (col-aff (at cols ci)))) acc)))
 
-  ;; Applies row replacements in order.
+  ;; Applies row replacements in order (uses chunk-batched ColBank updates when updating multiple rows).
   (def- update-all ((tb (Table SqlValue Int64)) (slots (list i64)) (rows (list (vec SqlValue)))) -> (Table SqlValue Int64)
-    (if (null slots) tb (update-all (table-update null-p vkey sql-int-p to-int int64-v tb (car slots) (car rows)) (cdr slots) (cdr rows))))
+    (table-update-batch null-p vkey sql-int-p to-int int64-v tb slots rows))
+
+  ;; Fast DML slot resolver: O(1) IntUniqIndex probe on id=const, unboxed ColPred scan on ColBank, else table-matching-slots.
+  (def- dml-slots ((tb (Table SqlValue Int64)) (conds (list (BExpr SqlValue))) (env Ctx)) -> (list i64)
+    (let ((pred (lambda ((r (vec SqlValue))) -> bool (all-true conds r env))))
+      (bind (ok sl) (col-try-matching-slots tb conds sql-ext-const pred) (if ok sl (table-matching-slots vcompare tb pred)))))
 
   ;; Removes rows in order.
   (def- delete-all ((tb (Table SqlValue Int64)) (slots (list i64))) -> (Table SqlValue Int64)
@@ -1901,55 +1907,44 @@
                    (ucx (sql-bind-context sc (list (table-scope tb aliased alias)) (len (table-cols tb)))))
               (bind (wb r1) (bind-list where ucx nil lim)
                 (bind (bexprs _r2) (bind-list exprs ucx nil r1)
-                  (let* ((conds (split-and-list wb nil))
-                         (slots (table-matching-slots vcompare tb (lambda ((r (vec SqlValue))) -> bool (all-true conds r env)))))
+                  (let* ((conds (split-and-list wb nil)) (slots (dml-slots tb conds env)))
                     (values (db-with db (schema-put sc (update-all tb slots (updated-rows tb slots pos bexprs env nil)))) (no-rows (length slots))))))))
            ((SDelete tname aliased alias where)
             (let* ((tb (find-table sc tname)) (lim (check-exprs-weight where (schema-tbl-fn sc) (table-colset tb)))
                    (dcx (sql-bind-context sc (list (table-scope tb aliased alias)) (len (table-cols tb)))))
               (bind (wb _r1) (bind-list where dcx nil lim)
-                (let* ((conds (split-and-list wb nil))
-                       (slots (table-matching-slots vcompare tb (lambda ((r (vec SqlValue))) -> bool (all-true conds r env)))))
+                (let* ((conds (split-and-list wb nil)) (slots (dml-slots tb conds env)))
                   (values (db-with db (schema-put sc (delete-all tb slots))) (no-rows (length slots))))))))))))
 
   ;; Evaluated VALUES rows of an INSERT (each must supply one value per target column), threading the node budget.
   (def- insert-values ((rows (list (list Expr))) (pos (list i64)) (tname str) (listed bool) (cx (Bctx SqlValue)) (env Ctx)
                        (acc (list (vec SqlValue))) (rem i64)) -> (list (vec SqlValue))
-    (if (null rows)
-      (reverse acc)
+    (if (null rows) (reverse acc)
       (let ((n (length (car rows))))
         (if (not (fx= n (length pos)))
-          (fail (if listed
-                  (cat (str n) " values for " (str (length pos)) " columns")
+          (fail (if listed (cat (str n) " values for " (str (length pos)) " columns")
                   (cat "table " tname " has " (str (length pos)) " columns but " (str n) " values were supplied")))
           (bind (bs r1) (bind-list (car rows) cx nil rem)
             (insert-values (cdr rows) pos tname listed cx env (cons (project-row bs (vec) env) acc) r1))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Public API
-  ;; ---------------------------------------------------------------------------
-
-  ;; Prepends one (no-rows c) SqlResult per coalesced INSERT statement count in cs onto acc.
+  ;; Public API: prepends one (no-rows c) SqlResult per coalesced INSERT statement count in cs onto acc.
   (def- push-no-rows ((cs (list i64)) (acc (list SqlResult))) -> (list SqlResult)
     (if (null cs) acc (push-no-rows (cdr cs) (cons (no-rows (car cs)) acc))))
 
   ;; Streams statements one at a time inside an atomic catch-return boundary with coalesced fast-INSERT & lazy caches.
   (def- exec-stream ((src str) (pos i64) (mx i64) (db SqlDb) (params (vec SqlValue)) (icache (vec SqlValue))
                      (scache (vec str)) (vcache (vec SqlValue)) (acc (list SqlResult))) -> SqlRun
-    (if (fx>= pos (len src))
-      (make-sqlrun db (reverse acc))
+    (if (fx>= pos (len src)) (make-sqlrun db (reverse acc))
       (match db
         ((SqlDb sc _s mr _md)
          (bind (ok sc2 cnts nxt0 ic-n sc-n vc-n)
-               (try-fast-insert-multi src pos sc mr null-p vkey sql-int-p to-int int64-v make-int64 sql-int-of sql-int sql-real sql-text (SqlNull) icache scache vcache)
+               (try-fast-insert-multi src pos sc mr null-p vkey sql-int-p to-int int64-v make-int64 sql-int-of sql-int sql-real sql-text sql-ext-const (SqlNull) icache scache vcache)
            (if ok
              (let ((ic2 (if (and (fx= (vec-len ic-n) 0) (fx< nxt0 (len src)))
-                          (if (fx> (len src) 65536) (make-bulk-cache sql-int sql-real (SqlNull))
-                            (make-int-cache 0 512 sql-int (vec-make 512 (SqlNull)))) ic-n)))
+                          (if (fx> (len src) 65536) (make-bulk-cache sql-int sql-real (SqlNull)) (make-int-cache 0 512 sql-int (vec-make 512 (SqlNull)))) ic-n)))
                (exec-stream src nxt0 mx (db-with db sc2) params ic2 sc-n vc-n (push-no-rows (reverse cnts) acc)))
              (let ((one (step-one-slow src pos mx db params)))
-               (if (step-done one)
-                 (make-sqlrun (step-db one) (reverse acc))
+               (if (step-done one) (make-sqlrun (step-db one) (reverse acc))
                  (exec-stream src (step-next one) (step-mx one) (step-db one) params ic-n sc-n vc-n (cons (step-res one) acc))))))))))
 
   ;; Executes a script atomically with positional parameters (?, ?N, $N), or without parameters.

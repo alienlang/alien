@@ -311,13 +311,15 @@
   (def lb-up ((st !i64-vec) (eb i64) (n i64) (key i64) (g i64) (step i64)) -> !i64-vec
     (let ((r (up-gallop st eb n key g step))) (wr st (hx r2) r)))
 
-  ;; The lb-up loop (module-private, rd-fx + exact step-1 bracket avoids re-probing hi).
+  ;; The lb-up loop (module-private, rd-fx + exact step-1/step-2 inline checks avoid 1-element lb-loop calls).
   (def- up-gallop ((st &i64-vec) (eb i64) (n i64) (key i64) (g i64) (step i64)) -> i64
     (let ((hi (fx+ g step)))
       (cond
         ((fx>= hi n) (lb-loop st eb (fx+ g 1) (fx- (fx- n 1) g) key))
         ((fx>= (rd-fx st (fx+ eb (fxshl hi 1))) key)
-         (if (fx= step 1) hi (lb-loop st eb (fx+ g 1) (fx- step 1) key)))
+         (cond ((fx= step 1) hi)
+               ((fx= step 2) (let ((m (fx+ g 1))) (if (fx< (rd-fx st (fx+ eb (fxshl m 1))) key) hi m)))
+               (t (lb-loop st eb (fx+ g 1) (fx- step 1) key))))
         (t (up-gallop st eb n key hi (fxshl step 1))))))
 
   ;; Lower bound search continued downward from slot g (key[g] >= key, so the answer lies in [0, g]).
@@ -326,7 +328,9 @@
       (cond
         ((fx< lo 0) (lb-loop st eb 0 g key))
         ((fx< (rd-fx st (fx+ eb (fxshl lo 1))) key)
-         (if (fx= step 1) g (lb-loop st eb (fx+ lo 1) (fx- step 1) key)))
+         (cond ((fx= step 1) g)
+               ((fx= step 2) (let ((m (fx+ lo 1))) (if (fx< (rd-fx st (fx+ eb (fxshl m 1))) key) g m)))
+               (t (lb-loop st eb (fx+ lo 1) (fx- step 1) key))))
         (t (lb-down st eb key lo (fxshl step 1))))))
 
   ;; Lower bound over the n sorted entries at eb seeded by guessed slot g in [0, n): checks g and +/-1 inline before gallop.

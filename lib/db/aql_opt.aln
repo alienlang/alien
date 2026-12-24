@@ -55,8 +55,8 @@
   ;; Track each relation's output offset and a proven ascending key (or -1).
   (struct Node (physical Physical) (explain Explain) (layout (map i64 i64)) (ndv (map i64 i64)) (width i64) (sorted i64))
 
-  ;; Projection is in caller order, independent of chosen join order.
-  (struct Planned (snap st/DbSnap) (root Node) (project (list i64)))
+  ;; Projection is in caller order, with pre-resolved table map for live single-PK lookups.
+  (struct Planned (snap st/DbSnap) (root Node) (project (list i64)) (id-p bool) (pk-rows (? (map i64 dbt/DbRow))) (pk-key i64) (pk-where aq/AqlPred))
 
   ;; Find a schema column by name, returning -1 for a missing declaration.
   (def- col-pos ((cols (list dbt/ColDef)) (name str) (i i64)) -> i64
@@ -422,9 +422,15 @@
       (if (or (null ns) (not (edge-valid es (apply vec ns)))) (res/Err (dbt/DbErrRange "invalid join graph"))
          (let ((root (enumerate nil ns es)))
            (if (or (null root) (not (columns-valid cols (node-width root)))) (res/Err (dbt/DbErrRange "invalid projection"))
-             (let ((order (source-order ns (node-layout root) 0 nil)))
-               (res/Ok (make-planned (catalog-snap c) root
-                         (if (null cols) order (project-order cols (apply vec order) nil))))))))))
+             (let* ((snap (catalog-snap c)) (order (source-order ns (node-layout root) 0 nil))
+                    (proj (if (null cols) order (project-order cols (apply vec order) nil)))
+                    (id-p (id-proj-p proj 0 (node-width root))))
+               (match (node-physical root)
+                 ((Leaf r (UsePk lo hi))
+                  (let* ((td (if (fx= lo hi) (get (st/dbsnap-tables snap) (relation-table r)) nil))
+                         (pkr (if (null td) nil (st/tabledata-rows td))))
+                    (res/Ok (make-planned snap root proj id-p pkr lo (relation-where r)))))
+                 (_ (res/Ok (make-planned snap root proj id-p nil 0 (aq/AqlTrue)))))))))))
 
   ;; Explain a plan without executing it.
   (def aql-explain ((p Planned)) -> Explain (node-explain (planned-root p)))
@@ -562,20 +568,18 @@
   ;; Execute the physical tree against the root used to plan it (O(1)-stack iterative worklist).
   (def- execute ((snap st/DbSnap) (n Node)) -> (list (vec dbt/DbVal)) (execute-loop snap (list (EwEval n)) nil))
 
-  ;; Execute a plan and project in logical column order via AQL (direct fast path for single-leaf PK lookup and identity proj).
+  ;; Execute a plan and project in logical column order via AQL (uses pre-resolved table map for live PkLookup).
   (def aql-opt-execute ((p Planned)) -> (list (vec dbt/DbVal))
-    (let* ((snap (planned-snap p)) (root (planned-root p)) (proj (planned-project p)) (w (node-width root))
-           (id-p (or (and (fx= w 2) (pairp proj) (fx= (car proj) 0) (pairp (cdr proj)) (fx= (car (cdr proj)) 1) (null (cddr proj)))
-                     (id-proj-p proj 0 w))))
-      (match (node-physical root)
-        ((Leaf r (UsePk lo hi))
-         (if (fx= lo hi)
-           (let ((row (aq/aql-pk snap (relation-table r) lo)))
-             (cond ((or (null row) (not (pred-ok-1 (relation-where r) row))) nil)
-                   ((and (fx= (len row) w) id-p) (list row))
-                   (t (aq/aql-project (list row) proj))))
-           (let ((rows (execute snap root))) (if (and id-p (rows-width-p rows w)) rows (aq/aql-project rows proj)))))
-        (_ (let ((rows (execute snap root))) (if (and id-p (rows-width-p rows w)) rows (aq/aql-project rows proj)))))))
+    (let ((pkr (planned-pk-rows p)))
+      (if (not (null pkr))
+        (let ((row (get pkr (planned-pk-key p))))
+          (if (null row) nil
+            (let ((vs (dbt/dbrow-vals row)))
+              (cond ((not (pred-ok-1 (planned-pk-where p) vs)) nil)
+                    ((and (planned-id-p p) (fx= (len vs) (node-width (planned-root p)))) (list vs))
+                    (t (aq/aql-project (list vs) (planned-project p)))))))
+        (let* ((root (planned-root p)) (w (node-width root)) (rows (execute (planned-snap p) root)))
+          (if (and (planned-id-p p) (rows-width-p rows w)) rows (aq/aql-project rows (planned-project p)))))))
 
   ;; Estimate predicate selectivity against analyzed table statistics (used by opt-in multimodal planners).
   (def aql-opt-selectivity ((s AqlStats) (p aq/AqlPred)) -> f64 (selectivity s p)))
