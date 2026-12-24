@@ -1510,7 +1510,7 @@
             (< (check-header-parity (cat inc "/am_jni_leaf_s.h") hdr) 0)
             (< (bridge/bridge-plan-runs cmd link wd host-file host "JNI wrapper mutant killed: pending exception"
                                         (bridge/wrapper-mutants)) 0)
-            (< (bridge/bridge-plan-runs cmd link wd cfile csrc "JNI bridge mutant killed: AMDP length guard"
+            (< (bridge/bridge-plan-runs cmd link wd cfile csrc "JNI bridge mutant killed:"
                                         (bridge/bridge-guard-mutants)) 0)) -1
       (bridge/bridge-plan-runs cmd link wd leaf src killed (bridge/bridge-plan-mutants)))))
 
