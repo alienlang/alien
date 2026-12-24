@@ -1160,27 +1160,21 @@
   (if (u> cur_b (- -1 add_b)) (return 0))
   (return (if (u<= (+ cur_b add_b) budget) 1 0)))
 
-;; Count (len(out)=0) or copy 96-byte stage_names (len(out)>0) of VEC_IMPORT_COPY entries in 224 B AdmMappedSegEntry[].
-(def adm_s_mapped_collect_staged ((segs (slice u8)) (cnt i64) (out (slice u8 mut))) -> i64
-  (let ((slen i64 (len segs)) (olen i64 (len out)))
-    (if (or (< slen 0) (< olen 0) (<= cnt 0) (!= (umulh cnt 224) 0) (u> (* cnt 224) slen)) (return 0))
-    (let ((w i64 0) (i i64 0))
-      (while (< i cnt)
-        (let ((base i64 (* i 224)))
-          (if (and (= (at segs base) 1) (!= (at segs (+ base 97)) 0))
-            (if (= olen 0)
-              (set! w (+ w 1))
-              (if (<= (+ (* w 96) 96) olen)
-                (let ((k i64 0) (db i64 (* w 96)))
-                  (while (< k 95)
-                    (let ((ch i64 (at segs (+ (+ base 97) k))))
-                      (put! out (+ db k) ch)
-                      (if (= ch 0) (break)))
-                    (set! k (+ k 1)))
-                  (put! out (+ db 95) 0)
-                  (set! w (+ w 1)))))))
-        (set! i (+ i 1)))
-      (return w))))
+;; 0 permits unlink, -1 retains a tracked token, -21 quarantines on RPC, unmap or strict cleanup failure.
+(def adm_s_revoke_plan ((rpc i64) (rc i64) (strict i64)) -> i64
+  (if (!= rpc 0) (return -21))
+  (if (= rc 0) (return 0))
+  (return (if (or (!= strict 0) (= rc -13)) -21 -1)))
+
+;; Resume after the last hit in the locked mapping table. Only named import copies belong to the engine.
+(def adm_s_next_staged ((segs (slice u8)) (start i64)) -> i64
+  (let ((i i64 start))
+    (while (u< i 448)
+      (let ((base i64 (* i 224)))
+        (if (> (+ base 224) (len segs)) (return -1))
+        (if (and (= (at segs base) 1) (!= (at segs (+ base 97)) 0)) (return i)))
+      (set! i (+ i 1)))
+    (return -1)))
 
 ;; Verify retired vector import id against mapped_segs and optional expected old map id (exp_old=NULL,len=0 iff !had_old); returns 1 or 0.
 (def adm_s_vec_check_retired ((segs (slice u8)) (ret_id (slice u8)) (exp_old (ptr u8)) (exp_old_len i64)) -> i64

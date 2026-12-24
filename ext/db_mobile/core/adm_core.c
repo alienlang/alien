@@ -561,28 +561,19 @@ static __attribute__((noinline)) int32_t shell_call_ext(AdmShell *sh, AdmCallFn 
     return shell_rpc(sh, &(AdmRpc){ .op = ADM_CMD_EXT_CALL, .ptr = arg, .fn = fn }, NULL, out_rc);
 }
 
-typedef struct { uint64_t tag; uint32_t flags; } ExtForceRevokeArg;
-typedef struct { int64_t slot_tok; } ExtRevokeOneArg;
+typedef struct { uint64_t tag; int64_t slot_tok; bool strict, on_worker; const char *stage; } ExtRevokeArg;
 typedef struct { int64_t engine_handle, inc_id; } ExtVecBindArg;
 
-static int64_t ext_cb_force_revoke_tag(AdmShell *sh, void *varg) {
+static int64_t ext_cb_revoke(AdmShell *sh, void *varg) {
     (void)sh;
 #ifndef ADM_NO_NATIVE_ENGINE
-    ExtForceRevokeArg *a = (ExtForceRevokeArg *)varg;
-    return (int64_t)alien_ext_bytes_force_revoke_tag(a->tag, a->flags);
-#else
-    (void)varg; return 0;
-#endif
-}
-
-static int64_t ext_cb_unpin_and_revoke(AdmShell *sh, void *varg) {
-    (void)sh;
-#ifndef ADM_NO_NATIVE_ENGINE
-    ExtRevokeOneArg *a = (ExtRevokeOneArg *)varg;
+    ExtRevokeArg *a = varg;
+    if (a->tag) return alien_ext_bytes_force_revoke_tag(a->tag, ADM_EXT_BYTES_REVOKE_QUAR);
     (void)alien_ext_bytes_unpin(a->slot_tok);
-    return (int64_t)alien_ext_bytes_revoke(a->slot_tok);
+    return alien_ext_bytes_revoke(a->slot_tok);
 #else
-    (void)varg; return 0;
+    (void)varg;
+    return 0;
 #endif
 }
 
@@ -591,29 +582,18 @@ static int64_t ext_cb_vec_bind_inc(AdmShell *sh, void *varg) {
     return (sh && sh->r1_vec_bind_inc) ? sh->r1_vec_bind_inc(a->engine_handle, a->inc_id) : ADM_ABI_ERR_BAD_HANDLE;
 }
 
-static int32_t vec_revoke_token_and_cleanup(AdmDbHandle *db, int64_t slot_tok,
-                                            bool is_copy, const char *stage_name, bool on_worker) {
-    if (db == NULL || slot_tok <= 0) return ADM_OK;
-    int64_t rrc = -1;
-    int32_t cst = ADM_OK;
-    if (on_worker) {
-#ifndef ADM_NO_NATIVE_ENGINE
-        (void)alien_ext_bytes_unpin(slot_tok);
-        rrc = (int64_t)alien_ext_bytes_revoke(slot_tok);
-#else
-        rrc = 0;
-#endif
-    } else {
-        ExtRevokeOneArg rarg = { slot_tok };
-        cst = shell_call_ext(db->shell, ext_cb_unpin_and_revoke, &rarg, &rrc);
-    }
-    if (cst != ADM_OK || rrc != 0) {
-        if (cst != ADM_OK || rrc == ADM_EXT_BYTES_ERR_UNMAP_FAIL) {
-            db_mark_unmap_quar(&db->store_h, db->shell ? &db->shell->store : NULL);
-        }
-        return ADM_ERR_UNMAP_FAILED;
-    }
-    if (is_copy && stage_name != NULL && stage_name[0] != '\0') adm_store_vec_unlink_staged(&db->store_h, stage_name);
+/* Only the worker may bypass RPC. Strict cleanup has no tracked token left to retry. */
+static int32_t ext_revoke(AdmDbHandle *db, ExtRevokeArg *a) {
+    if (!a->tag && a->slot_tok <= 0) return ADM_OK;
+    int64_t rc = -1;
+    int32_t rpc = ADM_OK;
+    if (a->on_worker) rc = ext_cb_revoke(db->shell, a);
+    else rpc = shell_call_ext(db->shell, ext_cb_revoke, a, &rc);
+    if (a->tag) atomic_store_explicit(&db->mapped_seg_count, 0, memory_order_release);
+    int64_t plan = adm_s_revoke_plan(rpc, rc, a->strict);
+    if (plan == ADM_ERR_UNMAP_FAILED) db_mark_unmap_quar(&db->store_h, &db->shell->store);
+    if (plan) return ADM_ERR_UNMAP_FAILED;
+    if (a->stage && *a->stage) adm_store_vec_unlink_staged(&db->store_h, a->stage);
     return ADM_OK;
 }
 
@@ -711,44 +691,18 @@ static bool vec_heap_record_sid(AdmDbHandle *db, int64_t sid, int64_t bytes) {
     return true;
 }
 
-/* Force-revoke all host mappings belonging to db->db_incarnation_tag BEFORE releasing flock.
- * Heap-allocates staged_to_unlink when needed (zero 43 KB stack array, Opus L7); quarantines edition
- * if revoke cannot run or returns an error. */
+/* Revoke before releasing flock. The unpublished or locked handle owns the rows, not the revoked mappings. */
 static int32_t ext_db_force_revoke_all(AdmDbHandle *db) {
-    if (db == NULL || db->shell == NULL || !db->shell->use_r1_direct || db->db_incarnation_tag == 0u) {
-        return ADM_OK;
-    }
+    if (!db || !db->shell || !db->shell->use_r1_direct || !db->db_incarnation_tag) return ADM_OK;
     db->lazy_adapt_base = NULL;
     db->lazy_adapt_len = 0u;
-    uint32_t cur_n = atomic_load_explicit(&db->mapped_seg_count, memory_order_relaxed);
-    if (cur_n > ADM_MAX_SEG_META) cur_n = ADM_MAX_SEG_META;
-    int64_t slen = (int64_t)((size_t)cur_n * sizeof(*db->mapped_segs));
-    uint32_t staged_cnt = (cur_n > 0u && db->mapped_segs != NULL)
-        ? (uint32_t)adm_s_mapped_collect_staged((const uint8_t *)db->mapped_segs, slen, (int64_t)cur_n, NULL, 0) : 0u;
-    char (*staged_to_unlink)[96] = NULL;
-    if (staged_cnt > 0u) {
-        staged_to_unlink = (char (*)[96])calloc(staged_cnt, 96u);
-        staged_cnt = (staged_to_unlink != NULL)
-            ? (uint32_t)adm_s_mapped_collect_staged((const uint8_t *)db->mapped_segs, slen, (int64_t)cur_n,
-                                                    (uint8_t *)staged_to_unlink, (int64_t)((size_t)staged_cnt * 96u))
-            : 0u;
-    }
-    ExtForceRevokeArg arg;
-    arg.tag = db->db_incarnation_tag;
-    arg.flags = ADM_EXT_BYTES_REVOKE_QUAR;
-    int64_t rc = 0;
-    int32_t cst = shell_call_ext(db->shell, ext_cb_force_revoke_tag, &arg, &rc);
-    atomic_store_explicit(&db->mapped_seg_count, 0u, memory_order_release);
-    if (cst != ADM_OK || rc != 0) {
-        free(staged_to_unlink);
-        db_mark_unmap_quar(&db->store_h, &db->shell->store);
-        return ADM_ERR_UNMAP_FAILED;
-    }
+    int64_t n = atomic_load_explicit(&db->mapped_seg_count, memory_order_relaxed);
+    int32_t st = ext_revoke(db, &(ExtRevokeArg){ .tag = db->db_incarnation_tag, .strict = true });
+    if (st || !db->mapped_segs) return st;
     /* Strict may_unlink separation: unlink ONLY engine-owned vec_staging/ copies AFTER confirmed revoke == 0. */
-    for (uint32_t i = 0u; i < staged_cnt; i++) {
-        adm_store_vec_unlink_staged(&db->store_h, staged_to_unlink[i]);
-    }
-    free(staged_to_unlink);
+    int64_t i = -1;
+    while ((i = adm_s_next_staged((const uint8_t *)db->mapped_segs, n * 224, i + 1)) >= 0)
+        adm_store_vec_unlink_staged(&db->store_h, db->mapped_segs[i].stage_name);
     return ADM_OK;
 }
 
@@ -804,9 +758,8 @@ static int64_t ext_cb_map_register_attach(AdmShell *sh, void *varg) {
     int64_t rv[3] = { has_err ? 1 : 0, arc, (arc >= (int64_t)ADM_ADMP_MIN_BYTES) ? (int64_t)adm_get_le32(rbuf + 12u) : 0 }, ro = 0;
     int32_t mst2 = (int32_t)adm_s_classify_abi_reply(2, rv, &ro);
     if (mst2 != ADM_OK) {
-        (void)alien_ext_bytes_unpin(tok);
-        int32_t rev = alien_ext_bytes_revoke(tok);
-        int64_t ev[5] = { 0, has_err ? 1 : 0, (int64_t)mst2, (int64_t)rev, arc }, eo[3] = {0};
+        int64_t rev = ext_cb_revoke(sh, &(ExtRevokeArg){ .slot_tok = tok });
+        int64_t ev[5] = { 0, has_err, mst2, rev, arc }, eo[3] = {0};
         (void)adm_s_core_lifecycle_plan(2, ev, eo);
         if (eo[1] != 0) db_mark_unmap_quar(a->store_h, NULL);
         a->out_status = (int32_t)eo[0];
@@ -844,19 +797,18 @@ _Static_assert(sizeof(AdmMappedSegEntry) == 224u && offsetof(AdmMappedSegEntry, 
                "AdmMappedSegEntry layout");
 
 /* Revoke and remove one mapped segment or vector import by name BEFORE unlinkat (S6 invariant).
- * Uses unified vec_revoke_token_and_cleanup (Opus M2; Sol #3). */
+ * ext_revoke borrows the stage name until the synchronous handoff finishes. */
 static int32_t db_revoke_mapped_seg_by_name(AdmDbHandle *db, const uint8_t *name, size_t len) {
     uint32_t cur_n = atomic_load_explicit(&db->mapped_seg_count, memory_order_relaxed);
     int64_t idx = adm_s_mapped_find_name((const uint8_t *)db->mapped_segs, cur_n * 224LL, cur_n, name, (int64_t)len);
     if (idx < 0) return ADM_OK;
-    uint32_t i = (uint32_t)idx;
-    db->lazy_adapt_base = NULL; db->lazy_adapt_len = 0u;
-    bool is_copy = (db->mapped_segs[i].map_kind == ADM_MAP_KIND_VEC_IMPORT_COPY);
-    char stg[96];
-    snprintf(stg, sizeof(stg), "%s", db->mapped_segs[i].stage_name);
-    int32_t vst = vec_revoke_token_and_cleanup(db, db->mapped_segs[i].slot_tok, is_copy, stg, false);
+    AdmMappedSegEntry *row = &db->mapped_segs[idx];
+    db->lazy_adapt_base = NULL;
+    db->lazy_adapt_len = 0u;
+    const char *stage = row->map_kind == ADM_MAP_KIND_VEC_IMPORT_COPY ? row->stage_name : NULL;
+    int32_t vst = ext_revoke(db, &(ExtRevokeArg){ .slot_tok = row->slot_tok, .stage = stage });
     if (vst != ADM_OK) return vst;
-    db->mapped_segs[i] = db->mapped_segs[cur_n - 1u];
+    *row = db->mapped_segs[cur_n - 1u];
     atomic_store_explicit(&db->mapped_seg_count, cur_n - 1u, memory_order_release);
     return ADM_OK;
 }
@@ -1899,9 +1851,8 @@ static int32_t db_attach_mapped_seg_locked(AdmShell *sh, AdmDbHandle *db, AdmSto
     int64_t ar = adm_s_core_lifecycle_plan(2, av, NULL);
     if (ar <= 0) return (int32_t)ar;
     if (!db_record_mapped_seg(db, fname, marg.out_slot_tok)) {
-        ExtRevokeOneArg rarg = { marg.out_slot_tok }; int64_t rrc = -1;
-        if (shell_call_ext(sh, ext_cb_unpin_and_revoke, &rarg, &rrc) != ADM_OK || rrc != 0) { db_mark_unmap_quar(h, &sh->store); return ADM_ERR_UNMAP_FAILED; }
-        return ADM_ERR_CAPACITY_EXCEEDED;
+        int32_t st = ext_revoke(db, &(ExtRevokeArg){ .slot_tok = marg.out_slot_tok, .strict = true });
+        return st ? st : ADM_ERR_CAPACITY_EXCEEDED;
     }
     if (!is_ckpt && marg.out_adapt_base != NULL) { db->lazy_adapt_base = marg.out_adapt_base; db->lazy_adapt_len = marg.out_adapt_len; db->lazy_adapt_reads = 0u; }
     if (did_mmap != NULL) *did_mmap = true;
@@ -3283,7 +3234,8 @@ int32_t adm_db_sync_open(AdmDbHandle *h, int32_t dir, const uint8_t *in, size_t 
     return sync_crypt(h, 9, dir, in, n, NULL, out, cap, len);
 }
 
-/* Reuse the opened input buffer for the reply. Reserve pending storage before committing either sync operation. */
+/* Seal the reply in place inside the consumed ADMR buffer.
+ * Reserve pending storage before committing either sync operation. */
 static int32_t sync_sealed(AdmDbHandle *h, bool pass, int32_t role, const char *peer, const uint8_t *in, size_t n,
                            int64_t a, int64_t b, uint8_t *out, size_t cap, size_t *len, int32_t *kind, int32_t *skew) {
     int64_t plan[] = { pass, role, (int64_t)n, a, b }, dir[2];
@@ -3559,7 +3511,8 @@ static int64_t ext_cb_vec_mmap(AdmShell *sh, void *varg) {
         a->out_slot_tok = tok;
         return cls >= 0 ? 0 : -1;
     }
-    if (vec_revoke_token_and_cleanup(a->db, tok, a->copy_mode, a->stage_name, true) == ADM_OK) a->out_revoked_clean = true;
+    ExtRevokeArg rev = { .slot_tok = tok, .on_worker = true, .stage = a->copy_mode ? a->stage_name : NULL };
+    if (ext_revoke(a->db, &rev) == ADM_OK) a->out_revoked_clean = true;
     else { a->out_slot_tok = tok; a->out_status = ADM_ERR_UNMAP_FAILED; }
     return (arc < 0) ? arc : -1;
 #else
@@ -3696,7 +3649,8 @@ static int32_t vec_commit_locked(ExtVecArg *a, int64_t *live, int64_t *shards) {
     if (act & 1) return db_poison_handle_locked(h);
     int32_t rc = ADM_OK;
     if (act & 4) {
-        rc = vec_revoke_token_and_cleanup(h, a->out_slot_tok, a->copy_mode, a->stage_name, false);
+        ExtRevokeArg rev = { .slot_tok = a->out_slot_tok, .stage = a->copy_mode ? a->stage_name : NULL };
+        rc = ext_revoke(h, &rev);
         if (rc != ADM_OK) (void)vec_record_map(a);
     }
     if (act & 8) (void)vec_heap_record_sid(h, a->sid, -1);
