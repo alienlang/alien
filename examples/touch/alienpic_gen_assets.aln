@@ -1142,9 +1142,8 @@
       (t (render-photo-5 buf)))))
 
 ;; Encode rendered 640x480 RGB buffer and write PNG atomically to path.
-(def- save-photo ((dir str) (idx i64)) -> i64 (!fs !fs-ro !io !try)
-  (let* ((path (cat dir "/photo_" (str idx) ".png"))
-         (raw (render-photo-by-idx idx)))
+(def- save-photo ((path str) (idx i64)) -> i64 (!fs !fs-ro !io !try)
+  (let ((raw (render-photo-by-idx idx)))
     (match (img/image-make (img-w) (img-h) 3 8 raw)
       ((res/Err msg) (progn (print-err (cat "alienpic_gen_assets: " msg)) 1))
       ((res/Ok im)
@@ -1159,8 +1158,12 @@
 (def- gen-all ((dir str) (i i64)) -> i64 (!fs !fs-ro !io !try)
   (if (fx>= i 6)
     0
-    (let ((rc (save-photo dir i)))
-      (if (not (fx= rc 0)) rc (gen-all dir (fx+ i 1))))))
+    (let ((path (cat dir "/photo_" (str i) ".png")))
+      ;; Preserve the original 512-byte buffer contract, including the terminating NUL.
+      (if (fx>= (len path) 512)
+        (progn (print-err "alienpic_gen_assets: output path too long") 1)
+        (let ((rc (save-photo path i)))
+          (if (fx= rc 0) (gen-all dir (fx+ i 1)) rc))))))
 
 ;; CLI entry point: writes photo_0.png .. photo_5.png into argv[1] (default ".").
 (def xa-cli-main () -> i64 (!fs !fs-ro !io !try)

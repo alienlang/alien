@@ -403,7 +403,7 @@
            (l2 (rd-line ofd 1000))
            (wa (/ (- (p-ns-now) t1) 1000))
            (ok (and ok1 (fx= rn 0) (car l2) (starts-with? (cdr l2) "W ") (< wd 5000) (< wa 5000))))
-      (if (not (tcheck ok "inotify direct/atomic watch (<5ms)"))
+      (if (not (tcheck ok "stat-first direct/atomic watch (<5ms)"))
         (print-err (cat "  wake direct=" (str wd) " atomic=" (str wa) " us"))
         (print (cat "  wake_direct_us=" (str wd) " wake_atomic_us=" (str wa))))
       0)))

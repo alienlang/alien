@@ -1,6 +1,9 @@
 #!/usr/bin/env alien-run
 (import sh :as sh)
 (import str :as s)
+(import image :as img)
+(import png :as png)
+(import result :as res)
 
 ;; Accumulate failures so an APK setup error does not hide a broken watch loop.
 (def- check ((ok bool) (label str)) -> i64 !io
@@ -1361,8 +1364,55 @@
          (nefs-file-atomic-checks bin d timeout)
          (nefs-long-name-checks bin d)))))
 
+;; Compare row-major quadrant means, allowing one level for float and area-filter rounding.
+(def- photo-colors-match ((small img/Image) (want (vec i64)) (i i64)) -> bool
+  (if (fx= i 12) t
+    (let ((delta (fx- (img/image-byte-at small i) (at want i))))
+      (and (fx>= delta -1) (fx<= delta 1) (photo-colors-match small want (fx+ i 1))))))
+
+;; Decode through lib/png so filtering and compression choices are not part of the golden.
+(def- photo-matches ((raw str) (want (vec i64))) -> bool
+  (match (png/png-decode-image raw)
+    ((res/Err _) nil)
+    ((res/Ok im)
+     (and (fx= (img/image-width im) 640) (fx= (img/image-height im) 480)
+          (fx= (img/image-channels im) 3) (fx= (img/image-depth im) 8)
+          (match (img/image-resize-area im 2 2)
+            ((res/Err _) nil)
+            ((res/Ok small) (photo-colors-match small want 0)))))))
+
+;; Check each named scene separately so a missing or reordered photo identifies itself.
+(def- check-photos ((dir str) (goldens (list (vec i64))) (i i64)) -> i64 (!io !fs-ro)
+  (if (null goldens) 0
+    (let* ((path (cat dir "/photo_" (str i) ".png"))
+           (ok (and (sh/file-p path) (photo-matches (read-file path) (car goldens)))))
+      (+ (check ok (cat "AlienPic scene parity: " path)) (check-photos dir (cdr goldens) (fx+ i 1))))))
+
+;; Exercise the original 511/512-byte path boundary in a real directory using redundant slashes.
+(def- alienpic-checks ((dir str) (timeout str)) -> i64 (!io !fs-ro !exec)
+  (let* ((bin (cat dir "/generate"))
+         (build (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "-O2" "--file"
+                                   "examples/touch/alienpic_gen_assets.aln" "--bin" bin) "")))
+    (if (not (= (at build 0) 0)) (result "compile AlienPic generator" build nil)
+      (let* ((prefix (cat "." (s/repeat "/" 498)))
+             (cmd (list timeout "120" "./generate"))
+             (bad (sh/exec-in-dir dir nil (append cmd (list (cat prefix "/"))) ""))
+             (rejected (result "AlienPic rejects 512-byte path before writing" bad
+                               (and (= (at bad 0) 1) (equal (at bad 1) "")
+                                    (equal (at bad 2) "alienpic_gen_assets: output path too long\n")
+                                    (not (sh/exists-p (cat dir "/photo_0.png"))))))
+             (good (sh/exec-in-dir dir nil (append cmd (list prefix)) "")))
+        (+ rejected (result "AlienPic accepts 511-byte path" good (= (at good 0) 0))
+           ;; Quadrant RGB means from the six original C-rendered PNGs.
+           (check-photos dir (list (vec 34 108 138 54 102 152 21 66 95 26 73 95)
+                                   (vec 121 66 81 119 59 76 129 67 58 116 58 54)
+                                   (vec 33 35 56 29 40 59 48 60 72 36 53 88)
+                                   (vec 41 45 88 36 38 83 33 64 95 48 61 97)
+                                   (vec 81 76 104 85 76 98 181 149 116 185 147 115)
+                                   (vec 28 138 189 31 140 191 25 77 120 34 79 121)) 0))))))
+
 ;; Execute all CLI, push-hub, Android client, Web HUD and smoke gates inside one scratch directory.
-(def- run-all ((out str) (timeout str) (cc (? str))) -> i64 (!io !fs !fs-ro !exec)
+(def- run-all ((out str) (timeout str) (cc (? str))) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((cli (cat out "/touch-cli")) (app "examples/touch/counter.aln")
          (product (cat out "/CLI artifacts"))
          (_ (sh/mkdir-p product))
@@ -1379,13 +1429,14 @@
              (w (web-diag-hud-check))
              (vh (if (= b 0) (dev-host-vm-checks out (cat product "/reference.ambc")) 1))
              (ne (native-eject-fs-checks out timeout))
+             (photos (sh/with-temp-dir "alienpic" (lambda ((dir str)) (alienpic-checks dir timeout))))
              (d (if (null cc) (progn (print "[SKIP] CLI dev and smoke: cc not found") 0)
                   (+ (reload-app cli app out timeout) (reload-app-multi cli app out timeout)
                      (failed-host cli app timeout)
                      (if (= b 0) (external-reload cli app out (cat product "/reference.ambc") cc timeout) 1)
                      (multitarget-fanout cli app out timeout)
                      (smoke cli (cat out "/smoke"))))))
-        (if (= (+ b c wa dbr ao ipd k a j w vh ne d) 0) 0 1)))))
+        (if (= (+ b c wa dbr ao ipd k a j w vh ne photos d) 0) 0 1)))))
 
 ;; Accept an optional caller-owned scratch directory and bound live subprocesses.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; examples/touch/touch_dev_daemon.aln -- Sub-5 ms In-the-Zone resident dev daemon.
-;;; Keeps touch.inc_compile IncSession hot in RAM, wakes on kernel inotify/kqueue
-;;; events from touch_dev_posix push-hub, compiles touched functions in <0.5 ms,
-;;; and broadcasts AMDV v1 frames (FULL_AMBC, DELTA_AMDP, REPLAY_AMBC, or
+;;; Keeps touch.inc_compile IncSession hot in RAM, wakes on stat and content changes
+;;; reported by the touch_dev_posix.aln push hub, compiles touched functions in <0.5 ms,
+;;; and broadcasts AMDV v2 frames (FULL_AMBC, DELTA_AMDP, REPLAY_AMBC, or
 ;;; non-destructive DIAG_ERR) to all connected iOS / Android / Web dev hosts over
 ;;; persistent TCP. With --replay every successful edit ships the full AMBC as
 ;;; REPLAY_AMBC, so each host re-runs its recorded AmDevTape gestures against it.
