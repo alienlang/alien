@@ -109,7 +109,7 @@
     (let ((n (len raw)))
       (cond ((not (and (fixnump primary) (fx>= primary 0) (fx< primary n)
                        (s/textidx-budget? limits (fx- n 1) n))) (r/Err "textidx: invalid BWT shape or limits"))
-            ((fx= n 1) (if (fx= (at raw 0) 0) (r/Ok (u8-vec-make 0 0)) (r/Err "textidx: invalid sentinel placeholder")))
+            ((fx= n 1) (if (fx= (if (stringp raw) (byte raw 0) (u8-vec-ref raw 0)) 0) (r/Ok (u8-vec-make 0 0)) (r/Err "textidx: invalid sentinel placeholder")))
             ((not (s/textidx-budget? limits (fx- n 1) 258)) (r/Err "textidx: inverse BWT exceeds limits"))
             (t (let* ((p (if (fixnump primary) primary -1)) (x (packed raw)))
                  (if (not (fx= (u8-vec-ref x p) 0)) (r/Err "textidx: invalid sentinel placeholder")
@@ -205,18 +205,23 @@
     (if (fx>= i width) cp
       (copy-cp-row (put cp (fx+ base i) (i32-vec-ref running i)) running base (fx+ i 1) width)))
 
-  ;; 6-GP-param 2-way L3 MLP slot-BWT builder (bwt at param 0 -> __pwf; p == 0 handled via compact 1-step branch).
+  ;; 6-GP-param 4-way L3 MLP slot-BWT builder (bwt at param 0 -> __pwf; overlaps 4 independent random text loads!).
   (def- fill-bwt-2x ((bwt !u8-vec) (x u8-vec) (sa i32-vec) (lanes i32-vec) (i i64) (primary i64)) -> (values u8-vec i64)
     (let ((n (len sa)))
       (cond
-        ((fx<= (fx+ i 2) n)
+        ((fx<= (fx+ i 4) n)
          (let ((p0 (i32-vec-ref sa i))
-               (p1 (i32-vec-ref sa (fx+ i 1))))
+               (p1 (i32-vec-ref sa (fx+ i 1)))
+               (p2 (i32-vec-ref sa (fx+ i 2)))
+               (p3 (i32-vec-ref sa (fx+ i 3))))
            (cond
-             ((and (fx> p0 0) (fx> p1 0))
-              (let ((s0 (i32-vec-ref lanes (fx+ (u8-vec-ref x (fx- p0 1)) 1)))
-                    (s1 (i32-vec-ref lanes (fx+ (u8-vec-ref x (fx- p1 1)) 1))))
-                (fill-bwt-2x (put (put bwt (fx+ i 1) s0) (fx+ i 2) s1) x sa lanes (fx+ i 2) primary)))
+             ((and (fx> p0 0) (fx> p1 0) (fx> p2 0) (fx> p3 0))
+              (let* ((b0 (u8-vec-ref x (fx- p0 1))) (b1 (u8-vec-ref x (fx- p1 1)))
+                     (b2 (u8-vec-ref x (fx- p2 1))) (b3 (u8-vec-ref x (fx- p3 1)))
+                     (s0 (i32-vec-ref lanes (fx+ b0 1))) (s1 (i32-vec-ref lanes (fx+ b1 1)))
+                     (s2 (i32-vec-ref lanes (fx+ b2 1))) (s3 (i32-vec-ref lanes (fx+ b3 1))))
+                (fill-bwt-2x (put (put (put (put bwt (fx+ i 1) s0) (fx+ i 2) s1) (fx+ i 3) s2) (fx+ i 4) s3)
+                  x sa lanes (fx+ i 4) primary)))
              ((fx= p0 0) (fill-bwt-2x bwt x sa lanes (fx+ i 1) (fx+ i 1)))
              (t
               (fill-bwt-2x (put bwt (fx+ i 1) (i32-vec-ref lanes (fx+ (u8-vec-ref x (fx- p0 1)) 1)))
@@ -225,8 +230,9 @@
         (t
          (let ((p (i32-vec-ref sa i)))
            (if (fx= p 0)
-             (values bwt (fx+ i 1))
-             (values (put bwt (fx+ i 1) (i32-vec-ref lanes (fx+ (u8-vec-ref x (fx- p 1)) 1))) primary)))))))
+             (fill-bwt-2x bwt x sa lanes (fx+ i 1) (fx+ i 1))
+             (fill-bwt-2x (put bwt (fx+ i 1) (i32-vec-ref lanes (fx+ (u8-vec-ref x (fx- p 1)) 1)))
+               x sa lanes (fx+ i 1) primary)))))))
 
   ;; Single-loop 2-byte branchless L1 checkpoint builder over 255-padded slot-BWT (running has 256 slots; 255 sentinel harmless!).
   (def- fill-cp64-blocks ((cp !i32-vec) (running !i32-vec) (bwt u8-vec) (rows2 i64) (i i64) (ww i64)) -> i32-vec
@@ -307,28 +313,30 @@
                 (fx+ start (occ-cp rank slot b lo))
                 (fx+ start (occ-cp rank slot b hi)))))))))
 
-  ;; Record 2-lane i32 [prefix-count, mask32] suffix samples (smask >= 0 => pow2 bitmask; smask < 0 => mod (-smask)).
+  ;; Record 2-lane i32 [prefix-count, mask32] suffix samples with 4x all-miss quad skip for pow2 strides (smask >= 0).
   (def- build-samples-loop ((sa i32-vec) (smask i64) (i i64) (j i64) (base i64) (mask i64)
                             (marks !i32-vec) (pos !i32-vec)) -> (values i32-vec i32-vec)
     (let ((n (len sa)))
-      (if (fx= i n)
-        (if (fx= (fxand n 31) 31) (values marks pos)
-          (let ((blk2 (fxshl (fxshr n 5) 1)))
-            (values (put (put marks blk2 base) (fx+ blk2 1) mask) pos)))
-        (let* ((p (i32-vec-ref sa i))
-               (row (fx+ i 1))
-               (bit (fxand row 31))
-               (keep (fx= (if (fx>= smask 0) (fxand p smask) (fxmod p (fx- 0 smask))) 0)))
-          (cond
-            ((fx= bit 31)
-             (let* ((blk2 (fxshl (fxshr row 5) 1))
-                    (nm (if keep (fxor mask -2147483648) mask))
-                    ((pos1 !i32-vec) (if keep (put pos j p) pos))
-                    (nj (if keep (fx+ j 1) j)))
-               (build-samples-loop sa smask row nj nj 0 (put (put marks blk2 base) (fx+ blk2 1) nm) pos1)))
-            (keep
-             (build-samples-loop sa smask row (fx+ j 1) base (fxor mask (fxshl 1 bit)) marks (put pos j p)))
-            (t (build-samples-loop sa smask row j base mask marks pos)))))))
+      (cond
+        ((and (fx>= smask 0) (fx<= (fx+ i 4) n) (fx<= (fxand (fx+ i 1) 31) 27)
+              (not (fx= (fxand (i32-vec-ref sa i) smask) 0))
+              (not (fx= (fxand (i32-vec-ref sa (fx+ i 1)) smask) 0))
+              (not (fx= (fxand (i32-vec-ref sa (fx+ i 2)) smask) 0))
+              (not (fx= (fxand (i32-vec-ref sa (fx+ i 3)) smask) 0)))
+         (build-samples-loop sa smask (fx+ i 4) j base mask marks pos))
+        ((fx= i n)
+         (if (fx= (fxand n 31) 31) (values marks pos)
+           (let ((blk2 (fxshl (fxshr n 5) 1))) (values (put (put marks blk2 base) (fx+ blk2 1) mask) pos))))
+        (t
+         (let* ((p (i32-vec-ref sa i)) (row (fx+ i 1)) (bit (fxand row 31))
+                (keep (fx= (if (fx>= smask 0) (fxand p smask) (fxmod p (fx- 0 smask))) 0)))
+           (cond
+             ((fx= bit 31)
+              (let* ((blk2 (fxshl (fxshr row 5) 1)) (nm (if keep (fxor mask -2147483648) mask))
+                     ((pos1 !i32-vec) (if keep (put pos j p) pos)) (nj (if keep (fx+ j 1) j)))
+                (build-samples-loop sa smask row nj nj 0 (put (put marks blk2 base) (fx+ blk2 1) nm) pos1)))
+             (keep (build-samples-loop sa smask row (fx+ j 1) base (fxor mask (fxshl 1 bit)) marks (put pos j p)))
+             (t (build-samples-loop sa smask row j base mask marks pos))))))))
 
   ;; Seed row zero (virtual empty suffix at text length n) then build compact 2-lane i32 suffix sample table.
   (def- build-samples ((sa i32-vec) (stride i64) (marks !i32-vec) (pos !i32-vec)) -> Samples
