@@ -1,0 +1,214 @@
+;;; lib/game/rollback_session.aln -- Zero-GC rollback frame-sync buffer for the AlienGames web host.
+;;; All state lives in a caller-owned block of rbs-words 32-bit words, so the host can hold one block per
+;;; peer and stage it into linear memory around each call. Ring slot and rollback target math come from the
+;;; Lean-verified lib/game/rollback.aln; this module adds peer input merging, authoritative and predicted
+;;; input rings, the confirmed/prune/desync state machine and resimulation input planning. The host
+;;; sanitizes inputs before staging them.
+;;; Ticks are unsigned 32-bit and stop at 0xfffffffe (0xffffffff means none; 2.27 years at 60 Hz).
+;;; An input record is 5 words: keys-down, keys-pressed, ptr-x, ptr-y, ptr-flags.
+
+(module game.rollback_session
+  (import game.rollback :as rb)
+  (export rbs-words rbs-init rbs-advance rbs-prune
+          rbs-begin rbs-end rbs-accept rbs-fail rbs-rewind rbs-resim)
+
+  ;; State block word offsets (the JS shell mirrors 0-9):
+  ;; 0 current tick, 1 confirmed tick, 2 prune floor, 3 expired gaps, 4 desynced, 5 failed tick
+  ;; (0xffffffff = none), 6 prune cursor, 7 highest remote tick (0xffffffff = none), 8 auth count,
+  ;; 9 last known remote input, 14 last pruned input, 19 resimulation carry input,
+  ;; 24 local ring (16 x 5), 104 predicted ring (16 x [live, input]), 200 auth ring (64 x [live, tick, input]).
+  (def rbs-words () -> i64 648)
+
+  (def- gw ((p int) (i i64)) -> i64 !ffi
+    (ffi-read-u32 p (fxshl i 2)))
+
+  (def- sw ((p int) (i i64) (v i64)) -> i64 !ffi
+    (ffi-write-i32 p (fxshl i 2) v)
+    0)
+
+  ;; Signed view of an unsigned 32-bit word.
+  (def- s32 ((u i64)) -> i64
+    (if (fx>= u 2147483648) (fx- u 4294967296) u))
+
+  ;; Copy one 5-word input record from sp[si..] to dp[di..].
+  (def- copy-in ((dp int) (di i64) (sp int) (si i64)) -> i64 !ffi
+    (sw dp di (gw sp si))
+    (sw dp (fx+ di 1) (gw sp (fx+ si 1)))
+    (sw dp (fx+ di 2) (gw sp (fx+ si 2)))
+    (sw dp (fx+ di 3) (gw sp (fx+ si 3)))
+    (sw dp (fx+ di 4) (gw sp (fx+ si 4))))
+
+  (def- in-equal-at? ((a int) (ai i64) (b int) (bi i64)) -> bool !ffi
+    (and (fx= (gw a ai) (gw b bi))
+         (fx= (gw a (fx+ ai 1)) (gw b (fx+ bi 1)))
+         (fx= (gw a (fx+ ai 2)) (gw b (fx+ bi 2)))
+         (fx= (gw a (fx+ ai 3)) (gw b (fx+ bi 3)))
+         (fx= (gw a (fx+ ai 4)) (gw b (fx+ bi 4)))))
+
+  ;; floor((u + v + 1) / 2) for signed words within [-1e6, 1e6] (JS Math.round of the mean).
+  (def- mean-round ((u i64) (v i64)) -> i64
+    (fx- (fxshr (fx+ (fx+ (s32 u) (s32 v)) 4000001) 1) 2000000))
+
+  (def- combine-at ((a int) (ai i64) (b int) (bi i64) (out int)) -> i64 !ffi
+    (sw out 0 (fxor (gw a ai) (gw b bi)))
+    (sw out 1 (fxor (gw a (fx+ ai 1)) (gw b (fx+ bi 1))))
+    (sw out 2 (mean-round (gw a (fx+ ai 2)) (gw b (fx+ bi 2))))
+    (sw out 3 (mean-round (gw a (fx+ ai 3)) (gw b (fx+ bi 3))))
+    (sw out 4 (fxor (gw a (fx+ ai 4)) (gw b (fx+ bi 4)))))
+
+  ;; Default input record (idle keys, pointer at the 360x640 rest position).
+  (def- put-default ((p int) (i i64)) -> i64 !ffi
+    (sw p i 0) (sw p (fx+ i 1) 0) (sw p (fx+ i 2) 180) (sw p (fx+ i 3) 480) (sw p (fx+ i 4) 0))
+
+  (def- zero-words ((p int) (i i64) (e i64)) -> i64 !ffi
+    (if (fx>= i e) 0 (progn (sw p i 0) (zero-words p (fx+ i 1) e))))
+
+  (def- init-local ((st int) (slot i64)) -> i64 !ffi
+    (if (fx>= slot 16)
+      0
+      (progn (put-default st (fx+ 24 (fx* slot 5)))
+             (init-local st (fx+ slot 1)))))
+
+  (def rbs-init ((st int)) -> i64 !ffi
+    (zero-words st 0 (rbs-words))
+    (sw st 5 4294967295)
+    (sw st 7 4294967295)
+    (put-default st 9)
+    (put-default st 14)
+    (init-local st 0))
+
+  ;; Word offset of the auth ring entry that may hold tick.
+  (def- auth-off ((tick i64)) -> i64
+    (fx+ 200 (fx* (fxand tick 63) 7)))
+
+  (def- auth-has? ((st int) (tick i64)) -> bool !ffi
+    (let ((o (auth-off tick)))
+      (and (fx= (gw st o) 1) (fx= (gw st (fx+ o 1)) tick))))
+
+  ;; Advance the confirmed tick over contiguous authoritative inputs, never past a failed rollback.
+  (def rbs-advance ((st int)) -> i64 !ffi
+    (let ((c (gw st 1)))
+      (if (and (fx< c (gw st 0)) (fx< c (gw st 5)) (auth-has? st c))
+        (progn (sw st 1 (fx+ c 1)) (rbs-advance st))
+        0)))
+
+  ;; Retire ticks below floor, remembering the newest pruned input and flagging unconfirmed gaps.
+  (def- prune-to ((st int) (floor i64)) -> i64 !ffi
+    (let ((k (gw st 6)))
+      (if (fx>= k floor)
+        0
+        (progn
+          (sw st 6 (fx+ k 1))
+          (cond
+            ((auth-has? st k)
+             (progn (copy-in st 14 st (fx+ (auth-off k) 2))
+                    (sw st (auth-off k) 0)
+                    (sw st 8 (fx- (gw st 8) 1))))
+            ((fx>= k (gw st 1))
+             (progn (sw st 3 (fx+ (gw st 3) 1))
+                    (sw st 4 1)))
+            (t 0))
+          (prune-to st floor)))))
+
+  ;; Drop stale auth slots below floor (only reachable when the prune cursor was set ahead of floor).
+  (def- sweep-auth ((st int) (i i64) (floor i64)) -> i64 !ffi
+    (if (fx>= i 64)
+      0
+      (let ((o (fx+ 200 (fx* i 7))))
+        (if (and (fx= (gw st o) 1) (fx< (gw st (fx+ o 1)) floor))
+          (progn (sw st o 0) (sw st 8 (fx- (gw st 8) 1)))
+          0)
+        (sweep-auth st (fx+ i 1) floor))))
+
+  (def rbs-prune ((st int)) -> i64 !ffi
+    (let* ((cur (gw st 0))
+           (floor (if (fx> cur 16) (fx- cur 16) 0)))
+      (sw st 2 floor)
+      (prune-to st floor)
+      (if (fx> (gw st 8) 32) (sweep-auth st 0 floor) 0)))
+
+  ;; Predict tick's remote input (authoritative if known, else carry without its pressed edges), record
+  ;; the prediction and write the merged peer input to out.
+  (def- plan-tick ((st int) (tick i64) (carry i64) (out int)) -> i64 !ffi
+    (let* ((slot (rb/rb-slot tick))
+           (pred (fx+ 104 (fx* slot 6)))
+           (known (auth-has? st tick)))
+      (sw st pred 1)
+      (copy-in st (fx+ pred 1) st (if known (fx+ (auth-off tick) 2) carry))
+      (if known 0 (sw st (fx+ pred 2) 0))
+      (combine-at st (fx+ 24 (fx* slot 5)) st (fx+ pred 1) out)))
+
+  ;; Record the local input for the current tick and write the merged input to simulate to out.
+  ;; Returns -1 without touching anything once the tick space is exhausted.
+  (def rbs-begin ((st int) (local-in int) (out int)) -> i64 !ffi
+    (let ((tick (gw st 0)))
+      (if (fx>= tick 4294967294)
+        -1
+        (progn (copy-in st (fx+ 24 (fx* (rb/rb-slot tick) 5)) local-in 0)
+               (plan-tick st tick 9 out)
+               0))))
+
+  ;; Commit the simulated tick.
+  (def rbs-end ((st int)) -> i64 !ffi
+    (sw st 0 (fx+ (gw st 0) 1))
+    (rbs-advance st)
+    (rbs-prune st))
+
+  ;; Accept one authoritative remote input. Returns 1 when it contradicts an already simulated tick.
+  (def rbs-accept ((st int) (tick i64) (in int)) -> i64 !ffi
+    (let* ((cur (gw st 0))
+           (min-keep (if (fx> cur 16) (fx- cur 16) 0)))
+      (if (or (fx< tick min-keep) (fx> tick (fx+ cur 16)) (fx> tick 4294967294) (auth-has? st tick))
+        0
+        (let ((o (auth-off tick))
+              (hi (gw st 7))
+              (pred (fx+ 104 (fx* (rb/rb-slot tick) 6))))
+          (if (fx= (gw st o) 0) (sw st 8 (fx+ (gw st 8) 1)) 0)
+          (sw st o 1)
+          (sw st (fx+ o 1) tick)
+          (copy-in st (fx+ o 2) in 0)
+          (if (or (fx= hi 4294967295) (fx> tick hi))
+            (progn (sw st 7 tick) (copy-in st 9 in 0))
+            0)
+          (if (and (fx< tick cur)
+                   (not (and (fx= (gw st pred) 1) (in-equal-at? st (fx+ pred 1) in 0))))
+            1 0)))))
+
+  ;; The snapshot for target is gone: flag the desync and stop confirmation before it.
+  (def rbs-fail ((st int) (target i64)) -> i64 !ffi
+    (sw st 4 1)
+    (if (fx< target (gw st 5)) (sw st 5 target) 0)
+    (rbs-advance st))
+
+  ;; Seed the resimulation carry with the newest authoritative input before target.
+  (def- seek-carry ((st int) (pt i64) (lo i64)) -> i64 !ffi
+    (cond ((fx< pt lo) (copy-in st 19 st 14))
+          ((auth-has? st pt) (copy-in st 19 st (fx+ (auth-off pt) 2)))
+          (t (seek-carry st (fx- pt 1) lo))))
+
+  (def rbs-rewind ((st int) (target i64)) -> i64 !ffi
+    (seek-carry st (fx- target 1) (if (fx> target 16) (fx- target 16) 0)))
+
+  ;; Plan one resimulated tick (call rbs-rewind first, then ticks in ascending order).
+  (def rbs-resim ((st int) (tick i64) (out int)) -> i64 !ffi
+    (if (auth-has? st tick) (copy-in st 19 st (fx+ (auth-off tick) 2)) 0)
+    (plan-tick st tick 19 out))
+
+  ;; Wasm32 C ABI (i32 ticks and words arrive sign-extended, so mask them back to unsigned).
+  (def- u32 ((v i64)) -> i64
+    (fxand v 4294967295))
+
+  (def- w-accept ((st int) (tick i64) (in int)) -> i64 !ffi (rbs-accept st (u32 tick) in))
+  (def- w-fail ((st int) (tick i64)) -> i64 !ffi (rbs-fail st (u32 tick)))
+  (def- w-rewind ((st int) (tick i64)) -> i64 !ffi (rbs-rewind st (u32 tick)))
+  (def- w-resim ((st int) (tick i64) (out int)) -> i64 !ffi (rbs-resim st (u32 tick) out))
+
+  (export-c "ag_wc_rbs_init" rbs-init ((st c-ptr)) -> i32)
+  (export-c "ag_wc_rbs_advance" rbs-advance ((st c-ptr)) -> i32)
+  (export-c "ag_wc_rbs_prune" rbs-prune ((st c-ptr)) -> i32)
+  (export-c "ag_wc_rbs_begin" rbs-begin ((st c-ptr) (in c-ptr) (out c-ptr)) -> i32)
+  (export-c "ag_wc_rbs_end" rbs-end ((st c-ptr)) -> i32)
+  (export-c "ag_wc_rbs_accept" w-accept ((st c-ptr) (tick i32) (in c-ptr)) -> i32)
+  (export-c "ag_wc_rbs_fail" w-fail ((st c-ptr) (tick i32)) -> i32)
+  (export-c "ag_wc_rbs_rewind" w-rewind ((st c-ptr) (tick i32)) -> i32)
+  (export-c "ag_wc_rbs_resim" w-resim ((st c-ptr) (tick i32) (out c-ptr)) -> i32))

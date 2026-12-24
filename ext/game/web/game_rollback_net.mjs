@@ -1,33 +1,24 @@
-// ext/game/web/game_rollback_net.mjs -- Thin rollback netcode & WebRTC P2P shell delegating
-// slot/target/FNV-1a math to shared Pure-Alien Wasm32 webCore (lib/game/rollback.aln + web_core.aln).
+// ext/game/web/game_rollback_net.mjs -- Thin rollback netcode & WebRTC P2P shell. Input merging, frame-sync
+// rings and the confirmed/prune/desync state machine run in Pure-Alien (lib/game/rollback_session.aln
+// inside alien_games_web_core.wasm); this shell owns JS input coercion, the host, snapshots and transport.
 import * as hostMod from './alien_game_host.mjs';
 const { encodeAgin } = hostMod;
-const webCore = hostMod.webCore ?? null;
+// The rollback kernel has no JS twin: give a slow first core load a longer second try before failing closed.
+const core = hostMod.webCore ?? await import('./game_share.mjs').then((m) => m.loadWebCoreWith({ timeoutMs: 15000 })).catch(() => null);
+function wc() {
+  if (typeof core?.ex?.ag_wc_rbs_init !== 'function') throw new Error('AlienGames rollback requires a current alien_games_web_core.wasm');
+  return core;
+}
 
 export const RB_MAX_WINDOW = 16;
+const RB_MAX_TICK = 0xfffffffe;
+const ST_WORDS = 648; // rbs-words in lib/game/rollback_session.aln
 const toU32 = (v) => (Number.isFinite(v) && v > 0 ? Math.min(0xffffffff, Math.floor(v)) >>> 0 : 0);
 
-export function rbSlot(tick) {
-  const u = toU32(tick);
-  return webCore ? (webCore.ex.ag_wc_rb_slot(u | 0) >>> 0) : (u & (RB_MAX_WINDOW - 1));
-}
-export function rbTargetClamped(confirmed, current, mispred) {
-  const conf = toU32(confirmed), cur = toU32(current), mis = toU32(mispred);
-  if (webCore) return webCore.ex.ag_wc_rb_target(conf | 0, cur | 0, mis | 0) >>> 0;
-  const minWin = cur > RB_MAX_WINDOW ? cur - RB_MAX_WINDOW : 0;
-  const lo = Math.min(cur, Math.max(conf, minWin));
-  return Math.max(lo, Math.min(cur, mis));
-}
-export function hashBytes32(bytes) {
-  if (!bytes || !bytes.length) return 0;
-  if (webCore && bytes.length <= webCore.bufCap) {
-    new Uint8Array(webCore.ex.memory.buffer, webCore.bufPtr, bytes.length).set(bytes);
-    return webCore.ex.ag_wc_fnv1a(webCore.bufPtr, bytes.length) >>> 0;
-  }
-  let h = 0x811c9dc5;
-  for (let i = 0; i < bytes.length; i++) h = Math.imul(h ^ bytes[i], 0x01000193) >>> 0;
-  return h >>> 0;
-}
+// webCore staging buffer layout: [session state | local or remote input | merged input].
+const inPtr = (i) => wc().bufPtr + ST_WORDS * 4 + i * 20; // 5 words per record
+const readInput = (w) => ({ keysDown: w[0] >>> 0, keysPressed: w[1] >>> 0, ptrX: w[2], ptrY: w[3], ptrFlags: w[4] >>> 0 });
+const readAt = (p) => readInput(new Int32Array(core.ex.memory.buffer, p, 5));
 export function sanitizeInput(raw) {
   const s = raw && typeof raw === 'object' ? raw : {}, px = Number(s.ptrX), py = Number(s.ptrY);
   return {
@@ -37,86 +28,92 @@ export function sanitizeInput(raw) {
     ptrFlags: (s.ptrFlags | 0) >>> 0,
   };
 }
-export function inputEqual(a, b) {
-  if (!a || !b) return false;
-  const ca = sanitizeInput(a), cb = sanitizeInput(b);
-  return ca.keysDown === cb.keysDown && ca.keysPressed === cb.keysPressed &&
-         ca.ptrX === cb.ptrX && ca.ptrY === cb.ptrY && ca.ptrFlags === cb.ptrFlags;
+function packInput(s) { // s is a sanitizeInput record, read from the caller exactly once
+  const p = inPtr(0);
+  new Int32Array(core.ex.memory.buffer, p, 5).set([s.keysDown, s.keysPressed, s.ptrX, s.ptrY, s.ptrFlags]);
+  return p;
 }
-export function combinePeerInputs(localIn, remoteIn) {
-  const l = sanitizeInput(localIn), r = sanitizeInput(remoteIn);
-  return {
-    keysDown: (l.keysDown | r.keysDown) >>> 0, keysPressed: (l.keysPressed | r.keysPressed) >>> 0,
-    ptrX: Math.round((l.ptrX + r.ptrX) * 0.5), ptrY: Math.round((l.ptrY + r.ptrY) * 0.5),
-    ptrFlags: (l.ptrFlags | r.ptrFlags) >>> 0, vw: 360, vh: 640, touches: [],
-  };
+const mergedAt = (p) => ({ ...readAt(p), vw: 360, vh: 640, touches: [] });
+// Stage a session state block, run one kernel step and copy the block back (synchronous, so peers never interleave).
+function step(st, name, ...args) {
+  const { ex, bufPtr } = wc();
+  new Int32Array(ex.memory.buffer, bufPtr, ST_WORDS).set(st);
+  const rc = ex[name](bufPtr, ...args);
+  st.set(new Int32Array(ex.memory.buffer, bufPtr, ST_WORDS));
+  return rc;
 }
 
+export function rbSlot(tick) { return wc().ex.ag_wc_rb_slot(toU32(tick) | 0) >>> 0; }
+export function rbTargetClamped(confirmed, current, mispred) {
+  return wc().ex.ag_wc_rb_target(toU32(confirmed) | 0, toU32(current) | 0, toU32(mispred) | 0) >>> 0;
+}
+export function hashBytes32(bytes) {
+  if (!bytes || !bytes.length) return 0;
+  const { ex, bufPtr, bufCap } = wc();
+  if (bytes.length > bufCap) { let h = 0x811c9dc5; for (let i = 0; i < bytes.length; i++) h = Math.imul(h ^ bytes[i], 0x01000193) >>> 0; return h; }
+  new Uint8Array(ex.memory.buffer, bufPtr, bytes.length).set(bytes);
+  return ex.ag_wc_fnv1a(bufPtr, bytes.length) >>> 0;
+}
 export class AlienRollbackSession {
   constructor(host, peerId = 0) {
-    this.host = host; this.peerId = peerId; this.currentTick = 0; this.confirmedTick = 0;
-    this.pruneFloor = 0; this.expiredGaps = 0; this.desynced = false; this._failedTick = Infinity;
+    this.host = host; this.peerId = peerId; this.st = new Int32Array(ST_WORDS); step(this.st, 'ag_wc_rbs_init');
     this.snapRing = new Array(RB_MAX_WINDOW).fill(null);
     this.snapTicks = new Uint32Array(RB_MAX_WINDOW); this.snapValid = new Uint8Array(RB_MAX_WINDOW);
-    this.localRing = new Array(RB_MAX_WINDOW).fill(null); this.remotePredRing = new Array(RB_MAX_WINDOW).fill(null);
-    this.remoteAuth = new Map(); this._pruneCursor = 0; this._lastPrunedAuth = sanitizeInput(null);
-    this.highestRemoteTick = -1; this.lastKnownRemote = sanitizeInput(null);
     this.rollbackCount = 0; this.totalResimSteps = 0; this.maxResimSteps = 0;
     this.lastFrame = null; this.lastStateHash = 0; this._opChain = Promise.resolve();
   }
+  get desynced() { return this.st[4] !== 0; }
+  get highestRemoteTick() { return this.st[7] === -1 ? -1 : this.st[7] >>> 0; }
+  get remoteAuth() { return { size: this.st[8] }; }
+  get lastKnownRemote() { return readInput(this.st.subarray(9, 14)); }
   _enqueue(fn) { const run = this._opChain.then(fn, fn); this._opChain = run.catch(() => {}); return run; }
+  _saveSnap(tick) {
+    const slot = rbSlot(tick), snap = this.host.snapshot();
+    if (snap) { this.snapRing[slot] = snap; this.snapTicks[slot] = tick >>> 0; this.snapValid[slot] = 1; }
+    return snap;
+  }
+  _rehash() { const snap = this.host.snapshot(); if (snap) this.lastStateHash = hashBytes32(snap); }
   captureBootSnapshot() {
-    const snap = this.host.snapshot();
-    if (snap) { this.snapRing[0] = snap; this.snapTicks[0] = 0; this.snapValid[0] = 1; this.lastStateHash = hashBytes32(snap); }
+    const snap = this._saveSnap(0);
+    if (snap) this.lastStateHash = hashBytes32(snap);
   }
   stepLocal(localInput) { return this._enqueue(() => this._stepLocalImpl(localInput)); }
   async _stepLocalImpl(localInput) {
-    const t = this.currentTick, slot = rbSlot(t), snap = this.host.snapshot();
-    if (snap) { this.snapRing[slot] = snap; this.snapTicks[slot] = t >>> 0; this.snapValid[slot] = 1; }
-    const clean = sanitizeInput(localInput); this.localRing[slot] = clean;
-    const rem = this.remoteAuth.has(t) ? this.remoteAuth.get(t) : { ...this.lastKnownRemote, keysPressed: 0 };
-    this.remotePredRing[slot] = rem;
-    this.lastFrame = await this.host.stepAndRender(combinePeerInputs(clean, rem), 16667);
-    this.currentTick = t + 1; this._advanceConfirmed(); this._pruneOldAuth();
-    const after = this.host.snapshot(); if (after) this.lastStateHash = hashBytes32(after);
-    return { tick: t, input: clean, frame: this.lastFrame };
+    const t = this.currentTick;
+    if (t >= RB_MAX_TICK) throw new RangeError('rollback tick space exhausted'); // before touching the snapshot ring
+    this._saveSnap(t);
+    const input = sanitizeInput(localInput);
+    step(this.st, 'ag_wc_rbs_begin', packInput(input), inPtr(1));
+    this.lastFrame = await this.host.stepAndRender(mergedAt(inPtr(1)), 16667);
+    step(this.st, 'ag_wc_rbs_end');
+    this._rehash();
+    return { tick: t, input, frame: this.lastFrame };
   }
   receiveRemoteBundle(bundle) { return this._enqueue(() => this._receiveRemoteBundleImpl(bundle)); }
   async _receiveRemoteBundleImpl(bundle) {
     if (!Array.isArray(bundle) || !bundle.length) return 0;
     let earliest = -1;
-    const minKeep = Math.max(0, this.currentTick - RB_MAX_WINDOW);
     for (let bi = 0; bi < Math.min(bundle.length, RB_MAX_WINDOW * 2); bi++) {
       const pkt = bundle[bi];
-      if (!pkt || !Number.isInteger(pkt.tick) || pkt.tick < 0 || !pkt.input || typeof pkt.input !== 'object') continue;
-      const t = pkt.tick; if (t < minKeep || t > this.currentTick + RB_MAX_WINDOW || this.remoteAuth.has(t)) continue;
-      const clean = sanitizeInput(pkt.input);
-      this.remoteAuth.set(t, clean);
-      if (t > this.highestRemoteTick) { this.highestRemoteTick = t; this.lastKnownRemote = clean; }
-      if (t < this.currentTick && !inputEqual(this.remotePredRing[rbSlot(t)], clean)) {
-        if (earliest < 0 || t < earliest) earliest = t;
-      }
+      if (!pkt || !Number.isInteger(pkt.tick) || pkt.tick < 0 || pkt.tick > RB_MAX_TICK || !pkt.input || typeof pkt.input !== 'object') continue;
+      const t = pkt.tick;
+      let remote;
+      try { remote = sanitizeInput(pkt.input); } catch (_) { continue; } // a hostile packet must not drop its bundle
+      if (step(this.st, 'ag_wc_rbs_accept', t | 0, packInput(remote)) === 1 && (earliest < 0 || t < earliest)) earliest = t;
     }
-    this._pruneOldAuth();
-    if (earliest < 0) { this._advanceConfirmed(); return 0; }
+    step(this.st, 'ag_wc_rbs_prune');
+    if (earliest < 0) { step(this.st, 'ag_wc_rbs_advance'); return 0; }
     const target = rbTargetClamped(this.confirmedTick, this.currentTick, earliest), tSlot = rbSlot(target), snap = this.snapRing[tSlot];
     if (!snap || !this.snapValid[tSlot] || this.snapTicks[tSlot] !== (target >>> 0) || this.host.restore(snap) !== 0) {
-      this.desynced = true;
-      if (target < this._failedTick) this._failedTick = target;
-      this._advanceConfirmed();
+      step(this.st, 'ag_wc_rbs_fail', target | 0);
       return 0;
     }
-    let steps = 0, lastRem = this._lastPrunedAuth;
-    for (let pt = target - 1; pt >= Math.max(0, target - RB_MAX_WINDOW); pt--) {
-      if (this.remoteAuth.has(pt)) { lastRem = this.remoteAuth.get(pt); break; }
-    }
+    step(this.st, 'ag_wc_rbs_rewind', target | 0);
+    let steps = 0;
     for (let rt = target; rt < this.currentTick; rt++) {
-      const s = rbSlot(rt), curSnap = this.host.snapshot();
-      if (curSnap) { this.snapRing[s] = curSnap; this.snapTicks[s] = rt >>> 0; this.snapValid[s] = 1; }
-      const loc = this.localRing[s] || sanitizeInput(null);
-      const rem = this.remoteAuth.has(rt) ? (lastRem = this.remoteAuth.get(rt)) : { ...lastRem, keysPressed: 0 };
-      this.remotePredRing[s] = rem;
-      const combined = combinePeerInputs(loc, rem);
+      this._saveSnap(rt);
+      step(this.st, 'ag_wc_rbs_resim', rt | 0, inPtr(1));
+      const combined = mergedAt(inPtr(1));
       let usedFast = false;
       if (rt + 1 < this.currentTick && this.host.slabs && this.host.ex) {
         try {
@@ -130,25 +127,14 @@ export class AlienRollbackSession {
     }
     this.rollbackCount++; this.totalResimSteps += steps;
     if (steps > this.maxResimSteps) this.maxResimSteps = steps;
-    this._advanceConfirmed(); this._pruneOldAuth();
-    const after = this.host.snapshot(); if (after) this.lastStateHash = hashBytes32(after);
+    step(this.st, 'ag_wc_rbs_advance'); step(this.st, 'ag_wc_rbs_prune');
+    this._rehash();
     return steps;
   }
-  _advanceConfirmed() {
-    while (this.confirmedTick < this.currentTick && this.confirmedTick < this._failedTick && this.remoteAuth.has(this.confirmedTick)) this.confirmedTick++;
-  }
-  _pruneOldAuth() {
-    this.pruneFloor = this.currentTick > RB_MAX_WINDOW ? this.currentTick - RB_MAX_WINDOW : 0;
-    while (this._pruneCursor < this.pruneFloor) {
-      const k = this._pruneCursor++;
-      const v = this.remoteAuth.get(k);
-      if (v) { this._lastPrunedAuth = v; this.remoteAuth.delete(k); }
-      else if (k >= this.confirmedTick) { this.expiredGaps++; this.desynced = true; }
-    }
-    if (this.remoteAuth.size > RB_MAX_WINDOW * 2) {
-      for (const k of this.remoteAuth.keys()) if (k < this.pruneFloor) this.remoteAuth.delete(k);
-    }
-  }
+}
+// Unsigned 32-bit session counters stored in the state block.
+for (const [name, i] of [['currentTick', 0], ['confirmedTick', 1], ['pruneFloor', 2], ['expiredGaps', 3], ['_pruneCursor', 6]]) {
+  Object.defineProperty(AlienRollbackSession.prototype, name, { get() { return this.st[i] >>> 0; }, set(v) { this.st[i] = v; } });
 }
 
 export class SimulatedNetworkLink {
