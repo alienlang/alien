@@ -4,17 +4,17 @@
 (import sh :as sh)
 (import str :as s)
 
-;; One extraction target: Lean module, checked-in file, source module, alien-lean roots and the source declaration
-;; heads to slice (nil extracts the whole module). Kept equal to the rv-crypto-modules table of run_verify.aln.
-(struct Target (module str) (lean str) (source str) (roots str) (heads (list str)))
+;; One extraction target: Lean module, checked-in file, source module, alien-lean roots, typed flag, and slice heads
+;; (nil extracts the whole module). Kept equal to the rv-crypto-modules table of run_verify.aln.
+(struct Target (module str) (lean str) (source str) (roots str) (typed bool) (heads (list str)))
 
 ;; The two extracted bridges: the AES S-box circuit and plane helpers, and the Poly1305 clamp, multiply-reduce
 ;; and freeze limbs (crypto.aln as a whole is outside the extractor's subset, so only those blocks are read).
 (def- targets () -> (list Target)
   (list (make-target "AesCtExtracted" "bench/verify/crypto/AesCtExtracted.lean" "lib/crypto_aes_ct.aln"
-          "aes-ct-sub-word,shift-rows,rot-r1,rot-r2,mix-out,rcon-next" nil)
+          "aes-ct-sub-word,shift-rows,rot-r1,rot-r2,mix-out,rcon-next" t nil)
         (make-target "Poly1305Extracted" "bench/verify/crypto/Poly1305Extracted.lean" "lib/crypto.aln"
-          "poly1305-clamp-limb,poly1305-mulred-limb,poly1305-freeze-limb"
+          "poly1305-clamp-limb,poly1305-mulred-limb,poly1305-freeze-limb" nil
           (list "  (def- poly1305-clamp-limb " "  (defmacro poly1305-mulred " "  (def- poly1305-mulred-limb "
                 "  (def- poly1305-freeze-limb "))))
 
@@ -60,11 +60,10 @@
       (let ((r1 (sh/exec-cmd (list alien "--expand-macros" "--file" input "--lib-dir" "lib" "--out" expanded) "")))
         (if (not (fx= (at r1 0) 0))
           (progn (print-err (cat "alien --expand-macros failed on " (target-source tg) ": " (at r1 1) (at r1 2))) 1)
-          (let* ((args (if (typed-check-p (target-lean tg) rewrite)
-                         (list tool "--typed" "--file" expanded "--roots" (target-roots tg) "--module"
-                               (target-module tg) "--import-prelude" "--out" output)
-                         (list tool "--file" expanded "--roots" (target-roots tg) "--module" (target-module tg)
-                               "--import-prelude" "--out" output)))
+          (let* ((use-typed (or (target-typed tg) (typed-check-p (target-lean tg) rewrite)))
+                 (base (list tool "--file" expanded "--roots" (target-roots tg) "--module" (target-module tg)
+                             "--import-prelude"))
+                 (args (append base (if use-typed (list "--typed") nil) (list "--out" output)))
                  (r2 (sh/exec-cmd args "")))
             (if (fx= (at r2 0) 0)
               (compare-lean tg (sh/read-file-or output "") rewrite)

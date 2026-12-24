@@ -3628,16 +3628,16 @@
          "lib/ml/ocp_mxfp_cdna4_contracts.aln" nil)
     (vec "AlienTypedPrelude" 'support-lib "bench/verify/AlienTypedPrelude.lean" nil nil)
     (vec "AlienSimp" 'tactic-pack "bench/verify/AlienSimp.lean" nil nil)
-    (vec "Field25519Extracted" 'extracted "bench/verify/crypto/Field25519Extracted.lean" "lib/crypto_field25519.aln"
+    (vec "Field25519Extracted" 'extracted-typed "bench/verify/crypto/Field25519Extracted.lean" "lib/crypto_field25519.aln"
          "fp-add,fp-sub,fp-mul,fp-square,fp-a24,fp-select,fp-chain250,fp-inv,ct-eq-mask")
     (vec "Field25519Proofs" 'proof "bench/verify/crypto/Field25519Proofs.lean" nil nil)
-    (vec "Scalar25519Extracted" 'extracted "bench/verify/crypto/Scalar25519Extracted.lean"
+    (vec "Scalar25519Extracted" 'extracted-typed "bench/verify/crypto/Scalar25519Extracted.lean"
          "lib/crypto_scalar25519.aln" "cond-add-l,sub-l-borrow,muladd-inner")
     (vec "Ed25519Proofs" 'proof "bench/verify/crypto/Ed25519Proofs.lean" nil nil)
-    (vec "MlKemNttExtracted" 'extracted "bench/verify/crypto/MlKemNttExtracted.lean" "lib/crypto_mlkem_ntt.aln"
+    (vec "MlKemNttExtracted" 'extracted-typed "bench/verify/crypto/MlKemNttExtracted.lean" "lib/crypto_mlkem_ntt.aln"
          "mlkem-q,montgomery-reduce,barrett-reduce,fqmul,compress-d,decompress-d")
     (vec "MlKemProofs" 'proof "bench/verify/crypto/MlKemProofs.lean" nil nil)
-    (vec "AesCtExtracted" 'extracted "bench/verify/crypto/AesCtExtracted.lean" "lib/crypto_aes_ct.aln"
+    (vec "AesCtExtracted" 'extracted-typed "bench/verify/crypto/AesCtExtracted.lean" "lib/crypto_aes_ct.aln"
          "aes-ct-sub-word,shift-rows,rot-r1,rot-r2,mix-out,rcon-next")
     (vec "ChaChaGhashAesProofs" 'proof "bench/verify/crypto/ChaChaGhashAesProofs.lean" nil nil)
     (vec "Poly1305Extracted" 'extracted "bench/verify/crypto/Poly1305Extracted.lean" "lib/crypto.aln"
@@ -3820,7 +3820,7 @@
     (vec "EbmlCheckedExtracted" 'extracted-typed "bench/verify/ebml_checked/EbmlCheckedExtracted.lean"
          "lib/ebml_checked.aln"
          "@manifest:bench/verify/ebml_checked/ebml_roots.txt")
-    (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
+    (vec "MlDsaNttExtracted" 'extracted-typed "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
          (list "  (def mldsa-q " "  (def sign-mask " "  (def eq-mask " "  (def select-mask " "  (def- signed32 "
@@ -3831,7 +3831,7 @@
     (vec "PrivacyPolicyExtracted" 'extracted-typed "bench/verify/privacy/PrivacyPolicyExtracted.lean" "lib/privacy/policy.aln"
          (rv-privacy-roots))
     (vec "PrivacySafety" 'proof "bench/verify/privacy/PrivacySafety.lean" nil nil)
-    (vec "P256Extracted" 'extracted "bench/verify/crypto/P256Extracted.lean" "lib/crypto_p256.aln"
+    (vec "P256Extracted" 'extracted-typed "bench/verify/crypto/P256Extracted.lean" "lib/crypto_p256.aln"
          (cat "p256-fe-add,p256-fe-sub,p256-fe-neg,p256-fe-mul,p256-fe-sqr,p256-fe-cond-sel,p256-scalar-add-n,"
               "p256-scalar-mul-n,fe-addl,fe-mulk,fe-one,fe-r2,fe-b,fe-r3,fe-sqrs,fe-pow-x30,fe-pow-x32,fe-sqrt,"
               "fe-from-mont,fe-to-mont,fe-lt-p,fe-eq,limbs-eq,ct-eq-mask,ct-zero-mask,limb-at,odd-digit,divsteps,"
@@ -4594,7 +4594,7 @@
 
 ;; Extract the supported TLS/QUIC suite parameters, sequence and nonce guards, and pure state updates.
 (def rv-tls-quic-extraction ()
-  (vec "TlsQuicKeyScheduleExtracted" 'extracted "bench/verify/crypto/TlsQuicKeyScheduleExtracted.lean"
+  (vec "TlsQuicKeyScheduleExtracted" 'extracted-typed "bench/verify/crypto/TlsQuicKeyScheduleExtracted.lean"
        (cat "lib/acr_tls_crypto.aln,lib/acr_tls_msg.aln,lib/acr_tls_pqc.aln,lib/acr_tls.aln,"
             "lib/acr_quic_crypto.aln,lib/acr_quic_wire.aln,lib/acr_quic_tx.aln")
        (cat "tls-cipher-key-len,tls-cipher-hash-len,tls-key-cipher,tls-seq-ok,tls-seq-next,tls-seq-zero,"
@@ -4624,7 +4624,7 @@
 ;; Extract pure sans-I/O TLS 1.3 (HRR/mTLS/record/suite/limit) and sans-I/O QUIC constants and guards
 ;; directly from lib/acr_tls_sansio_core.aln and lib/acr_quic_sansio_core.aln.
 (def rv-tls-sansio-extraction ()
-  (vec "TlsSansIoExtracted" 'extracted "bench/verify/crypto/TlsSansIoExtracted.lean"
+  (vec "TlsSansIoExtracted" 'extracted-typed "bench/verify/crypto/TlsSansIoExtracted.lean"
        "lib/acr_tls_sansio_core.aln,lib/acr_quic_sansio_core.aln"
        (cat "sansio-cs-aes128-gcm,sansio-cs-aes256-gcm,sansio-cs-chacha20,"
             "sansio-suite-gcm,sansio-suite-chacha,sansio-limit-gcm,sansio-limit-chacha,"
@@ -4658,7 +4658,7 @@
 ;; 64-bit nonce-monotonicity / exhaustion guards, big-endian bswap32, cipher/hash/slot mappings,
 ;; and handshake pattern wire-overhead functions directly from lib/noise.aln.
 (def rv-noise-extraction ()
-  (vec "NoiseExtracted" 'extracted "bench/verify/crypto/NoiseExtracted.lean"
+  (vec "NoiseExtracted" 'extracted-typed "bench/verify/crypto/NoiseExtracted.lean"
        "lib/noise.aln"
        (cat "noise-max-message-len,noise-max-transport-plaintext,noise-max-prologue-len,u32-max,"
             "hash-len,cipher-alg-valid?,nonce-halves-valid?,nonce-exhausted?,bswap32,"

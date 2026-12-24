@@ -1,10 +1,12 @@
--- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)
+-- Mechanically extracted from pure Alien by alien-lean --typed (Lean 4 Init only)
 import AlienPrelude
+import AlienTypedPrelude
 
 namespace Scalar25519Extracted
 
 set_option linter.unusedVariables false
 set_option linter.unusedSectionVars false
+set_option linter.unusedSimpArgs false
 
 open AlienPrelude
 variable [AValModel]
@@ -29,5 +31,12 @@ def crypto_scalar25519_sub_l_borrow (fuel : Nat) (__xal_var_s : AVal) (__xal_var
     (aGuardTy ((aIsI64VecLen 13) __xal_var_s) __xal_var_s (aGuard (aIn61 __xal_var_i) (aGuard (aIn61 __xal_var_borrow) (aRet61 (if aTruth (aFxEq __xal_var_i (AVal.int 13)) then __xal_var_borrow else (let __xal_var_li := (if aTruth (aFxEq __xal_var_i (AVal.int 0)) then (AVal.int 1430509) else (if aTruth (aFxEq __xal_var_i (AVal.int 1)) then (AVal.int 1626855) else (if aTruth (aFxEq __xal_var_i (AVal.int 2)) then (AVal.int 1442968) else (if aTruth (aFxEq __xal_var_i (AVal.int 3)) then (AVal.int 997804) else (if aTruth (aFxEq __xal_var_i (AVal.int 4)) then (AVal.int 1960495) else (if aTruth (aFxEq __xal_var_i (AVal.int 5)) then (AVal.int 683900) else (if aTruth (aFxEq __xal_var_i (AVal.int 12)) then (AVal.int 1) else (AVal.int 0)))))))); (let __xal_var_diff := (aFxAdd (aFxSub (aAt __xal_var_s __xal_var_i) __xal_var_li) __xal_var_borrow); (crypto_scalar25519_sub_l_borrow fuel __xal_var_s (aFxAdd __xal_var_i (AVal.int 1)) (aFxShr __xal_var_diff (AVal.int 21))))))))))
 
 end
+
+namespace AlienNative
+
+-- [alien-lean --typed] omitted Scalar25519Extracted.AlienNative.crypto_scalar25519_cond_add_l: unsupported parameter or return type
+-- [alien-lean --typed] omitted Scalar25519Extracted.AlienNative.crypto_scalar25519_muladd_inner: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted Scalar25519Extracted.AlienNative.crypto_scalar25519_sub_l_borrow: unclassified or mutual recursive loop
+end AlienNative
 
 end Scalar25519Extracted

@@ -51,14 +51,9 @@
       (update (progn (print-err (cat "[FAIL] cannot write " path)) 1))
       (else (progn (print-err (cat "[FAIL] " path " is stale or hand-edited (rerun with --generate)")) 1)))))
 
-;; True when --check inspects a file already migrated to alien-lean --typed (one-way transition prep).
-(def- typed-check-p ((path str) (update bool)) -> bool (!fs-ro !try)
-  (and (not update) (s/contains (sh/read-file-or path "") "\nimport AlienTypedPrelude\n")))
-
 ;; Slice the module, expand its macros with build/alien, extract with build/alien-lean, then compare.
 (def- extract ((alien str) (lean str) (dir str) (update bool)) -> i64 (!io !fs !exec !try)
-  (let* ((path "bench/verify/crypto/P256Extracted.lean")
-         (src (sh/read-file-or "lib/crypto_p256.aln" ""))
+  (let* ((src (sh/read-file-or "lib/crypto_p256.aln" ""))
          (slice (blocks (s/split-lines src) (source-heads) nil nil))
          (input (sh/path-join dir "P256Extracted.slice.aln"))
          (expanded (sh/path-join dir "P256Extracted.expanded.aln"))
@@ -68,15 +63,12 @@
       (let ((r1 (sh/exec-cmd (list alien "--expand-macros" "--file" input "--lib-dir" "lib" "--out" expanded) "")))
         (if (not (fx= (at r1 0) 0))
           (progn (print-err (cat "[FAIL] alien --expand-macros: " (at r1 1) (at r1 2))) 1)
-          (let* ((args (if (typed-check-p path update)
-                         (list lean "--typed" "--file" expanded "--roots" (roots) "--module" "P256Extracted"
-                               "--import-prelude" "--out" out)
-                         (list lean "--file" expanded "--roots" (roots) "--module" "P256Extracted"
-                               "--import-prelude" "--out" out)))
-                 (r2 (sh/exec-cmd args "")))
+          (let ((r2 (sh/exec-cmd (list lean "--file" expanded "--roots" (roots) "--module" "P256Extracted"
+                                       "--typed" "--import-prelude" "--out" out)
+                                 "")))
             (if (not (fx= (at r2 0) 0))
               (progn (print-err (cat "[FAIL] alien-lean P256Extracted: " (at r2 1) (at r2 2))) 1)
-              (compare path (sh/read-file-or out "") update))))))))
+              (compare "bench/verify/crypto/P256Extracted.lean" (sh/read-file-or out "") update))))))))
 
 ;; Use the repository tools from the checkout root and fail closed when either one is missing.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)

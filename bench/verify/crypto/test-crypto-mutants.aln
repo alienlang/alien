@@ -556,23 +556,24 @@
       "missing manifest reference file")))
 
 ;; Import only regular Lean sources (plus reviewed coverage manifest), not stale build products.
-(def- copy-sources ((base str) (files (list str)) (mods (list str))) -> bool (!fs !try)
+(def- copy-sources ((from str) (base str) (files (list str)) (mods (list str))) -> bool (!fs !try)
   (if (null files) t
-    (let* ((f (car files)) (src (cat "bench/verify/crypto/" f)))
+    (let* ((f (car files)) (src (cat from "/" f)))
       (and (or (not (s/ends-with f "Extracted.lean")) (member (sub f 0 (fx- (len f) 5)) mods))
            (or (not (or (s/ends-with f ".lean") (equal f "crypto_coverage_manifest.txt")))
-               (and (not (sh/symlink-p src)) (sh/write-atomic (cat base "/" f) (read-file src) 384)))
-           (copy-sources base (cdr files) mods)))))
+               (and (not (sh/symlink-p src)) (sh/file-p src) (sh/write-atomic (cat base "/" f) (read-file src) 384)))
+           (copy-sources from base (cdr files) mods)))))
 
 ;; All inputs are copied, never linked. The compiled verifier detects this checkout via verif_targets.aln.
 (def- snapshot ((dir str)) -> bool (!fs !exec !try)
-  (let* ((r (sh/exec-timeout 120 nil (list "build/alien" "-O0" "--lib-dir" "lib" "--file" "bench/verify/run_verify.aln"
+  (let* ((base (crypto-base dir)) (crypto "bench/verify/crypto")
+         (r (sh/exec-timeout 120 nil (list "build/alien" "-O0" "--lib-dir" "lib" "--file" "bench/verify/run_verify.aln"
                                           "--bin" (cat dir "/rv")) "")))
     (require-ok (and (fx= (at r 0) 0) (sh/copy-tree "lib" (cat dir "/lib"))
-                     (sh/mkdir-p (cat dir "/bench/verify/crypto"))
+                     (sh/mkdir-p base)
                      (sh/copy-tree "bench/verify/verif_targets.aln" (cat dir "/bench/verify/verif_targets.aln"))
-                     (copy-sources (cat dir "/bench/verify/crypto") (sys-readdir "bench/verify/crypto") (modules (probes) nil))
-                     (sh/write-atomic (cat dir "/bench/verify/crypto/AlienPrelude.lean") (read-file "bench/verify/AlienPrelude.lean") 384))
+                     (copy-sources crypto base (sys-readdir crypto) (modules (probes) nil))
+                     (copy-sources "bench/verify" base (list "AlienPrelude.lean" "AlienTypedPrelude.lean") nil))
       (cat "snapshot: " (at r 1) (at r 2)))))
 
 ;; The same registry handles complete source modules, expanded macros and multi-source slices.
@@ -597,9 +598,11 @@
                   (list "alien" "alien-compiler" "alien-lean")))
              (a (sh/exec-in-dir dir nil (list "./build/alien" "--expand-macros" "--file" "lib/crypto_mlkem_ntt.aln"
                                               "--lib-dir" "lib" "--out" expanded) ""))
-             (b (sh/exec-in-dir dir nil (list "./build/alien-lean" "--file" expanded "--roots" roots "--module" mod
-                                              "--import-prelude" "--out" out) ""))
-             (_ (require-ok (and (fx= (at a 0) 0) (fx= (at b 0) 0) (not (equal original (read-file out)))) "narrowed extraction"))
+             (typed (s/contains text "\"--typed\""))
+             (args (list "./build/alien-lean" "--file" expanded "--roots" roots "--module" mod "--import-prelude"))
+             (b (sh/exec-in-dir dir nil (append args (if typed (list "--typed") nil) (list "--out" out)) ""))
+             (_ (require-ok (and (fx= (at a 0) 0) (fx= (at b 0) 0) (not (equal original (read-file out)))
+                                 (equal typed (s/contains original "import AlienTypedPrelude"))) "narrowed extraction"))
              (r (sh/exec-in-dir dir nil (list (sh/abs-path "build/alien-run") "--lib-dir" "lib" driver "--check") "")))
         (require-ok (and (sh/write-atomic out original 384) (fx= (at r 0) 1) (s/contains (at r 2) "required mlkem-q root"))
           (cat "missing-root control: " (at r 1) (at r 2)))))))
@@ -811,7 +814,8 @@
   (let* ((deps (list "ChaChaGhashAesProofs" "Field25519Proofs" "MlKemProofs" "Poly1305Proofs" "Ed25519Proofs"))
          (_ (require-ok (and (fx= (len mods) 11) (fx= (len (probes)) 15)) "incomplete probe inventory"))
          (_ (mapcar (lambda ((m str)) (clean dir m)) mods))
-         (_ (check-jobs lean (list (job lean base base "AlienPrelude" "AlienPrelude" t)) nil)))
+         (_ (check-jobs lean (list (job lean base base "AlienPrelude" "AlienPrelude" t)) nil))
+         (_ (check-jobs lean (list (job lean base base "AlienTypedPrelude" "AlienTypedPrelude" t)) nil)))
     (check-jobs lean (mapcar (lambda ((m str)) (job lean base base m m t)) (append deps mods)) nil)))
 
 ;; Check identical frozen clauses before mutation and after restoring the clean sources.
