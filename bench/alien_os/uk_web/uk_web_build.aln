@@ -195,7 +195,8 @@
          (_d (sh/mkdir-p app-dir))
          (_e (expand-s-sources (os-files) t os-src))
          (_c1 (write-file (cat app-dir "/bench_web_handlers.aln") (read-file "bench/web/bench_web_handlers.aln")))
-         (_c2 (write-file app-src (read-file "bench/alien_os/uk_web/uk_alienweb.aln")))
+         (_c2 (write-file (cat app-dir "/uk_h1_fast.aln") (read-file "bench/alien_os/uk_web/uk_h1_fast.aln")))
+         (_c3 (write-file app-src (read-file "bench/alien_os/uk_web/uk_alienweb.aln")))
          (gcsz (if (> (len gc-size) 0) gc-size "524288"))
          (aw-cmd (list alien "--target" "x86-64-alienos" "--lib" "--strict-types" "-O2" "--verify-ir"
                        "--lib-dir" "lib" "--gc-size" gcsz "--file" app-src "--out-obj" app-obj)))

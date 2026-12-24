@@ -1,0 +1,391 @@
+;;; tests/os/uk_h1_fast_test.aln -- Deterministic differential & unit tests for bench/alien_os/uk_web/uk_h1_fast.aln.
+;;; Covers web-h1-conn-step-mv3 lockstep parity (full writes, 97B partial writes, max-ka exhaustion, RespHtml 2-span
+;;; writes, and all 128 KA-CL-TAILS body lengths 0..127 + 128 boundary), web-h1-conn-try-fast-get,
+;;; web-h1-conn-has-cached-hdrs, web-h1-conn-cached-head, web-h1-conn-commit-fast, web-h1-conn-finish-partial,
+;;; and web-h1-conn-finish-partial-close.
+;;; Run (default + --strict-types, -O1 / -O2 / -O2 --gc-size 65536):
+;;;   ./build/alien --lib-dir lib --lib-dir bench/alien_os/uk_web --strict-types -O2 --file tests/os/uk_h1_fast_test.aln --run main
+
+(import result :as res)
+(import web.types :as wt)
+(import web.html :as wh)
+(import web.h1 :as h1)
+(import uk_h1_fast :as ukf)
+
+;; Abort immediately on the first failing assertion.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "uk_h1_fast_test FAIL: " label))))
+
+;; Build an n-byte ASCII string filled with 'a'..'z' cycling.
+(def- make-body ((n i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (make-body n (fx+ i 1) (strbuf-push-byte! sb (fx+ 97 (fxmod i 26))))))
+
+;; Shared static response headers for cached-header fast-path testing (pointer identity checked by HdrCache).
+(def- json-hdrs () -> (list (pair str str))
+  '(("content-type" . "application/json") ("x-test" . "ok")))
+
+;; Shared pointer-identical HTML response headers so consecutive RespHtml requests hit the 2-span write3-fn path.
+(def- html-hdrs () -> (list (pair str str))
+  '(("content-type" . "text/html; charset=utf-8") ("x-html" . "1")))
+
+;; Handler covering W1 JSON, W8a KV, W4 SafeHtml (pointer-identical hh 2-span RespHtml), /len/<n>,
+;; /created (201), /hints (103 Early Hints), /crash (handler panic), and 404.
+(def- make-handler ((jh (list (pair str str))) (hh (list (pair str str)))) -> (fn (wt/WebReq wt/ReqEnv) wt/WebResp)
+  (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+    (let ((p (wt/webreq-path req)))
+      (cond
+        ((equal p "/kv/42")
+         (wt/make-webresp 200 jh nil (wt/RespBytes "{\"k\":42,\"v\":\"val-00042\"}") nil))
+        ((equal p "/api/items/42/score")
+         (wt/make-webresp 200 jh nil (wt/RespBytes (cat "{\"id\":42,\"q\":\"" (wt/webreq-raw-query req) "\"}")) nil))
+        ((equal p "/page/w4")
+         (wt/make-webresp 200 hh nil
+           (wt/RespHtml (wh/html-render-id-table-safe "Page " 4 100 12 "User #" "" "/u/" 0 "" "view")) nil))
+        ((equal p "/created")
+         (wt/make-webresp 201 jh nil (wt/RespBytes "{\"created\":true}") nil))
+        ((equal p "/nocontent")
+         (wt/make-webresp 204 jh nil (wt/RespBytes "") nil))
+        ((equal p "/hints")
+         (wt/resp-with-early-hints (wt/make-webresp 200 jh nil (wt/RespBytes "hinted") nil)
+           (match (wt/early-hint-link "</app.css>; rel=preload; as=style")
+             ((res/Ok eh) (list eh))
+             ((res/Err _) nil))))
+        ((equal p "/crash") (error "handler boom"))
+        ((and (fx>= (len p) 5) (string-eq-at p 0 "/len/"))
+         (let ((n (wt/parse-nonneg-i64-strict (sub p 5 (len p)))))
+           (if (null n) (wt/resp-text 400 "bad len")
+             (wt/make-webresp 200 jh nil (wt/RespBytes (make-body n 0 (strbuf-new n))) nil))))
+        (t (wt/resp-text 404 "not found"))))))
+
+;; Packed web-h1-conn-step-mv flags of a step result (bit 0 want-tx, 1 want-credit, 2 closed, 3 freed-credit).
+(def- mv-flags ((sr h1/H1StepRes)) -> i64
+  (fxor (fxor (if (h1/h1stepres-want-tx sr) 1 0) (if (h1/h1stepres-want-credit sr) 2 0))
+        (fxor (if (h1/h1stepres-closed sr) 4 0) (if (h1/h1stepres-freed-credit sr) 8 0))))
+
+;; Non-capturing full writer (returns requested length).
+(def- full-w1 () -> (fn (str i64 i64) i64)
+  (lambda ((s str) (off i64) (n i64)) -> i64 n))
+
+;; Non-capturing 3-span full writer (returns combined length).
+(def- full-w3 () -> (fn (str str str) i64)
+  (lambda ((a str) (b str) (c str)) -> i64 (fx+ (len a) (fx+ (len b) (len c)))))
+
+;; Capped 1-span writer returning min(n, cap).
+(def- cap-w1 ((cap i64)) -> (fn (str i64 i64) i64)
+  (lambda ((s str) (off i64) (n i64)) -> i64 (if (fx> n cap) cap n)))
+
+;; Capped 3-span writer returning min(len(a)+len(b)+len(c), cap).
+(def- cap-w3 ((cap i64)) -> (fn (str str str) i64)
+  (lambda ((a str) (b str) (c str)) -> i64
+    (let ((tot (fx+ (len a) (fx+ (len b) (len c))))) (if (fx> tot cap) cap tot))))
+
+;; Lockstep parity check for ukf/web-h1-conn-step-mv3 against h1/web-h1-conn-step across a request sequence.
+(def- mv3-lockstep ((label str) (ca h1/H1Conn) (cra h1/H1Credit) (cb h1/H1Conn) (crb h1/H1Credit) (opts h1/H1Opts)
+                    (reqs (list str)) (i i64) (now-ns i64) (env wt/ReqEnv)
+                    (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))
+                    (wfn (fn (str i64 i64) i64)) (w3fn (fn (str str str) i64))) -> bool !try
+  (if (null reqs)
+    t
+    (let* ((wire (car reqs))
+           (sr (h1/web-h1-conn-step ca cra opts wire 0 (len wire) nil now-ns 0 handler wfn)))
+      (mv-let (cb1 crb1 consumed fl hcalls)
+        (ukf/web-h1-conn-step-mv3 cb crb opts wire 0 (len wire) nil now-ns env handler wfn w3fn)
+        (let ((ca1 (h1/h1stepres-conn sr)) (cra1 (h1/h1stepres-credit sr)) (lb (cat label " step " (str i))))
+          (chk (cat lb " consumed") (fx= consumed (h1/h1stepres-consumed sr)))
+          (chk (cat lb " flags") (fx= fl (mv-flags sr)))
+          (chk (cat lb " handler calls") (fx= hcalls (h1/h1stepres-handler-calls sr)))
+          (chk (cat lb " credit") (and (fx= (h1/h1credit-used-bytes crb1) (h1/h1credit-used-bytes cra1))
+                                       (fx= (h1/h1credit-ctrl-used crb1) (h1/h1credit-ctrl-used cra1))))
+          (chk (cat lb " conn state")
+            (and (fx= (h1/h1conn-phase cb1) (h1/h1conn-phase ca1))
+                 (fx= (h1/h1conn-handled cb1) (h1/h1conn-handled ca1))
+                 (fx= (h1/h1conn-held-credit cb1) (h1/h1conn-held-credit ca1))
+                 (fx= (h1/h1conn-cache-bytes cb1) (h1/h1conn-cache-bytes ca1))
+                 (fx= (h1/h1conn-tx-pending-bytes cb1) (h1/h1conn-tx-pending-bytes ca1))
+                 (eq (h1/h1conn-backpressured cb1) (h1/h1conn-backpressured ca1))
+                 (fx= (h1/h1conn-deadline-ns cb1) (h1/h1conn-deadline-ns ca1))))
+          (mv3-lockstep label ca1 cra1 cb1 crb1 opts (cdr reqs) (fx+ i 1) now-ns env handler wfn w3fn))))))
+
+;; Verify byte-for-byte wire parity for every body length n in lo..hi:
+;; lengths 1..127 hit the static KA-CL-TAILS 3-span fast path, 0 exercises the zero-length fallback,
+;; and 128 exercises the non-table boundary.
+(def- check-ka-cl-tails-loop ((lo i64) (hi i64) (ca h1/H1Conn) (cra h1/H1Credit) (cb h1/H1Conn) (crb h1/H1Credit)
+                              (opts-cap h1/H1Opts) (opts-live h1/H1Opts) (now-ns i64) (env wt/ReqEnv)
+                              (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool !try
+  (if (fx> lo hi)
+    t
+    (let* ((req (cat "GET /len/" (str lo) " HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n"))
+           (sr (h1/web-h1-conn-step ca cra opts-cap req 0 (len req) nil now-ns 0 handler (full-w1)))
+           (want (h1/h1stepres-tx-out sr))
+           (lb (cat "ka-cl-tail len=" (str lo)))
+           (w1-chk (lambda ((s str) (off i64) (n i64)) -> i64
+                     (chk (cat lb " w1 wire exact") (equal (sub s off (fx+ off n)) want))
+                     n))
+           (w3-chk (lambda ((a str) (b str) (c str)) -> i64
+                     (chk (cat lb " w3 wire exact") (equal (cat a b c) want))
+                     (fx+ (len a) (fx+ (len b) (len c))))))
+      (mv-let (cb1 crb1 consumed fl hcalls)
+        (ukf/web-h1-conn-step-mv3 cb crb opts-live req 0 (len req) nil now-ns env handler w1-chk w3-chk)
+        (let ((ca1 (h1/h1stepres-conn sr)) (cra1 (h1/h1stepres-credit sr)))
+          (chk (cat lb " consumed") (fx= consumed (len req)))
+          (chk (cat lb " flags 0") (fx= fl 0))
+          (chk (cat lb " hcalls") (fx= hcalls 1))
+          (chk (cat lb " handled") (fx= (h1/h1conn-handled cb1) (h1/h1conn-handled ca1)))
+          (check-ka-cl-tails-loop (fx+ lo 1) hi ca1 cra1 cb1 crb1 opts-cap opts-live now-ns env handler))))))
+
+;; Verify consecutive warm RespHtml requests with pointer-identical headers invoke write3-fn directly
+;; (both full 2-span write AND 97-byte partial write + clean drain), forbidding fallback to write-fn on the write step.
+(def- test-warm-resphtml-mv3 ((hh (list (pair str str)))
+                              (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool !try
+  (let* ((opts-cap (h1/make-h1opts 100 5000 30000 30000 65536 262144 262144 nil t))
+         (opts-live (h1/make-h1opts 100 5000 30000 30000 65536 262144 262144 nil nil))
+         (env0 (h1/web-h1-env-at nil 2000000 1700000000))
+         (w4 "GET /page/w4 HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         ;; Reference wire bytes from h1/web-h1-conn-step on warm /page/w4.
+         (ra0 (h1/web-h1-conn-step (h1/web-h1-conn-new 0 60 60 "127.0.0.1" 1000000 opts-cap)
+                (h1/default-h1-credit) opts-cap w4 0 (len w4) nil 2000000 0 handler (full-w1)))
+         (ra1 (h1/web-h1-conn-step (h1/h1stepres-conn ra0) (h1/h1stepres-credit ra0)
+                opts-cap w4 0 (len w4) nil 2000000 0 handler (full-w1)))
+         (want (h1/h1stepres-tx-out ra1))
+         ;; Abort if fallback write-fn is invoked when the 2-span RespHtml write3-fn path must fire.
+         (w1-forbid (lambda ((_s str) (_off i64) (_n i64)) -> i64
+                      (error "uk_h1_fast_test FAIL: warm RespHtml fell back to write-fn instead of write3-fn")))
+         (w3-full-chk (lambda ((a str) (b str) (c str)) -> i64
+                        (chk "warm RespHtml full b empty" (equal b ""))
+                        (chk "warm RespHtml full head+body nonempty" (and (fx> (len a) 0) (fx> (len c) 0)))
+                        (chk "warm RespHtml full exact wire" (equal (cat a c) want))
+                        (fx+ (len a) (len c))))
+         (w3-part97-chk (lambda ((a str) (b str) (c str)) -> i64
+                          (chk "warm RespHtml part97 b empty" (equal b ""))
+                          (chk "warm RespHtml part97 exact wire" (equal (cat a c) want))
+                          97)))
+    ;; Warm connection on pointer-identical hh with first /page/w4 request.
+    (mv-let (c1 cr1 _cons0 _fl0 _hc0)
+      (ukf/web-h1-conn-step-mv3 (h1/web-h1-conn-new 0 61 61 "127.0.0.1" 1000000 opts-live)
+        (h1/default-h1-credit) opts-live w4 0 (len w4) nil 2000000 env0 handler (full-w1) (full-w3))
+      (chk "warm RespHtml cached hdrs match hh" (ukf/web-h1-conn-has-cached-hdrs c1 hh))
+      ;; 2nd consecutive warm RespHtml (full write): must invoke w3-full-chk (w1-forbid aborts on fallback).
+      (mv-let (c2 cr2 cons2 fl2 hc2)
+        (ukf/web-h1-conn-step-mv3 c1 cr1 opts-live w4 0 (len w4) nil 2000000 env0 handler w1-forbid w3-full-chk)
+        (chk "warm RespHtml full consumed" (fx= cons2 (len w4)))
+        (chk "warm RespHtml full flags 0" (fx= fl2 0))
+        (chk "warm RespHtml full hcalls 1" (fx= hc2 1))
+        (chk "warm RespHtml full handled +1" (fx= (h1/h1conn-handled c2) (fx+ (h1/h1conn-handled c1) 1)))
+        ;; 3rd consecutive warm RespHtml (97B partial write): must invoke w3-part97-chk and queue exact remainder.
+        (mv-let (c3 cr3 cons3 fl3 hc3)
+          (ukf/web-h1-conn-step-mv3 c2 cr2 opts-live w4 0 (len w4) nil 2000000 env0 handler w1-forbid w3-part97-chk)
+          (chk "warm RespHtml part97 consumed" (fx= cons3 (len w4)))
+          (chk "warm RespHtml part97 want-tx bit" (fx= (fxand fl3 1) 1))
+          (chk "warm RespHtml part97 hcalls 1" (fx= hc3 1))
+          (chk "warm RespHtml part97 pending bytes" (fx= (h1/h1conn-tx-pending-bytes c3) (fx- (len want) 97)))
+          ;; Drain remaining bytes in two chunks (head remainder + body) and verify clean return to idle.
+          (let ((tail-want (sub want 97 (len want)))
+                (dr-head (h1/web-h1-conn-step c3 cr3 opts-cap "" 0 0 nil 2100000 0 handler (full-w1))))
+            (chk "warm RespHtml part97 drain wire exact" (equal (h1/h1stepres-tx-out dr-head) tail-want))
+            (chk "warm RespHtml part97 drain pending 0"
+              (fx= (h1/h1conn-tx-pending-bytes (h1/h1stepres-conn dr-head)) 0))
+            (chk "warm RespHtml part97 drain idle phase 0"
+              (fx= (h1/h1conn-phase (h1/h1stepres-conn dr-head)) 0))))))))
+
+;; Test all mv3 lockstep modes (full, capped 97B partial, max-ka exhaustion, KA-CL-TAILS table, and 0..128 parity).
+(def- test-mv3-lockstep ((handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool !try
+  (let* ((opts (h1/default-h1-opts))
+         (opts-cap (h1/make-h1opts 1000 5000 30000 30000 65536 262144 262144 nil t))
+         (opts-live (h1/make-h1opts 1000 5000 30000 30000 65536 262144 262144 nil nil))
+         (opts-ka3 (h1/make-h1opts 3 5000 30000 30000 65536 262144 262144 t nil))
+         (env0 (h1/web-h1-env-at nil 2000000 1700000000))
+         (tails (ukf/KA-CL-TAILS))
+         (_t0 (chk "KA-CL-TAILS len 128" (fx= (len tails) 128)))
+         (_t1 (chk "KA-CL-TAILS[0] exact" (equal (at tails 0) "0\r\nconnection: keep-alive\r\n\r\n")))
+         (_t2 (chk "KA-CL-TAILS[127] exact" (equal (at tails 127) "127\r\nconnection: keep-alive\r\n\r\n")))
+         (w8 "GET /kv/42 HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         (w1a "GET /api/items/42/score?a=1 HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         (w1b "GET /api/items/42/score HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         (w4 "GET /page/w4 HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         (hd "HEAD /page/w4 HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         (hnt "GET /hints HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         (crash "GET /crash HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         (nf "GET /missing HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         (seq (list w8 w8 w1a w1b w4 w4 w8 nf w1a w4 w4 (cat w8 w1b w8) w8 hd w8 hnt w8 crash))
+         (_1 (mv3-lockstep "mv3-full"
+               (h1/web-h1-conn-new 0 44 44 "127.0.0.1" 1000000 opts) (h1/default-h1-credit)
+               (h1/web-h1-conn-new 0 44 44 "127.0.0.1" 1000000 opts) (h1/default-h1-credit)
+               opts seq 0 2000000 env0 handler (full-w1) (full-w3)))
+         ;; Drain each 97B partial write before the next w8 so the second w8 short-writes the RespBytes 3-span path.
+         (_2 (mv3-lockstep "mv3-partial97"
+               (h1/web-h1-conn-new 0 45 45 "127.0.0.1" 1000000 opts) (h1/default-h1-credit)
+               (h1/web-h1-conn-new 0 45 45 "127.0.0.1" 1000000 opts) (h1/default-h1-credit)
+               opts (list w8 "" "" w8 "" "" w1a "" "" w8 "" "" w8 w4 "" "" "" w4 "" "" "" w1a "" w8)
+               0 2000000 env0 handler (cap-w1 97) (cap-w3 97)))
+         (_3 (mv3-lockstep "mv3-maxka3"
+               (h1/web-h1-conn-new 0 46 46 "127.0.0.1" 1000000 opts-ka3) (h1/default-h1-credit)
+               (h1/web-h1-conn-new 0 46 46 "127.0.0.1" 1000000 opts-ka3) (h1/default-h1-credit)
+               opts-ka3 (list w8 w1a w8 w8) 0 2000000 env0 handler (full-w1) (full-w3)))
+         ;; Warm both connections on jh before sweeping body lengths 0..128 (1..127 hit KA-CL-TAILS fast path).
+         (wa (h1/web-h1-conn-step (h1/web-h1-conn-new 0 47 47 "127.0.0.1" 1000000 opts-cap)
+               (h1/default-h1-credit) opts-cap w8 0 (len w8) nil 2000000 0 handler (full-w1))))
+    (mv-let (wb crb0 _c _f _h)
+      (ukf/web-h1-conn-step-mv3 (h1/web-h1-conn-new 0 47 47 "127.0.0.1" 1000000 opts-live)
+        (h1/default-h1-credit) opts-live w8 0 (len w8) nil 2000000 env0 handler (full-w1) (full-w3))
+      (check-ka-cl-tails-loop 0 128 (h1/h1stepres-conn wa) (h1/h1stepres-credit wa) wb crb0
+        opts-cap opts-live 2000000 env0 handler))))
+
+;; Test SPSC fast helpers: try-fast-get, has-cached-hdrs, cached-head, commit-fast, finish-partial, finish-partial-close.
+(def- test-spsc-fast-helpers ((jh (list (pair str str)))
+                              (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool !try
+  (let* ((opts (h1/make-h1opts 10 5000 30000 30000 65536 262144 4096 nil nil))
+         (opts-cap (h1/make-h1opts 10 5000 30000 30000 65536 262144 4096 nil t))
+         (opts-ka1 (h1/make-h1opts 2 5000 30000 30000 65536 262144 4096 nil nil))
+         (env0 (h1/web-h1-env-at nil 2000000 1700000000))
+         (c0 (h1/web-h1-conn-new 0 50 50 "127.0.0.1" 1000000 opts))
+         (cr0 (h1/default-h1-credit))
+         (w8 "GET /kv/42 HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         (w1q "GET /api/items/42/score?x=9 HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         (post-req "POST /kv/42 HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         (other-hdrs (list (cons "content-type" "application/json") (cons "x-test" "other"))))
+    ;; Cold conn has no cached hdrs and try-fast-get returns nil.
+    (chk "cold try-fast-get nil" (null (ukf/web-h1-conn-try-fast-get c0 opts w8 (len w8) nil)))
+    (chk "cold has-cached-hdrs nil" (not (ukf/web-h1-conn-has-cached-hdrs c0 jh)))
+    (chk "cold cached-head nil" (null (ukf/web-h1-conn-cached-head c0 opts jh 23)))
+    ;; Warm the connection with one keep-alive request so hm0, base-req, and HdrCache are populated.
+    (mv-let (c1 cr1 _cons _fl _hc)
+      (ukf/web-h1-conn-step-mv3 c0 cr0 opts w8 0 (len w8) nil 2000000 env0 handler (full-w1) (full-w3))
+      (let ((r-hit (ukf/web-h1-conn-try-fast-get c1 opts w1q (len w1q) nil)))
+        (chk "warm try-fast-get hit" (not (null r-hit)))
+        (chk "warm try-fast-get path" (if (null r-hit) nil (equal (wt/webreq-path r-hit) "/api/items/42/score")))
+        (chk "warm try-fast-get query" (if (null r-hit) nil (equal (wt/webreq-raw-query r-hit) "x=9")))
+        (chk "warm try-fast-get peer-fin nil" (null (ukf/web-h1-conn-try-fast-get c1 opts w8 (len w8) t)))
+        (chk "warm try-fast-get capture-tx nil" (null (ukf/web-h1-conn-try-fast-get c1 opts-cap w8 (len w8) nil)))
+        (chk "warm try-fast-get max-ka exhausted nil" (null (ukf/web-h1-conn-try-fast-get c1 opts-ka1 w8 (len w8) nil)))
+        (chk "warm try-fast-get POST nil" (null (ukf/web-h1-conn-try-fast-get c1 opts post-req (len post-req) nil)))
+        ;; Cached-header checks: exact pointer match succeeds, distinct list / empty / negative / over-max-resp fail.
+        (chk "warm has-cached-hdrs hit" (ukf/web-h1-conn-has-cached-hdrs c1 jh))
+        (chk "warm has-cached-hdrs distinct-list miss" (not (ukf/web-h1-conn-has-cached-hdrs c1 other-hdrs)))
+        (chk "warm has-cached-hdrs empty miss" (not (ukf/web-h1-conn-has-cached-hdrs c1 nil)))
+        (let ((hd (ukf/web-h1-conn-cached-head c1 opts jh 23)))
+          (chk "warm cached-head hit" (not (null hd)))
+          (chk "warm cached-head status+cl"
+            (if (null hd) nil
+              (and (string-eq-at hd 0 "HTTP/1.1 200 OK\r\n")
+                   (fx>= (string-find hd "content-length: 23\r\nconnection: keep-alive\r\n\r\n" 0) 0))))
+          (chk "warm cached-head neg blen nil" (null (ukf/web-h1-conn-cached-head c1 opts jh -1)))
+          (chk "warm cached-head over max-resp nil" (null (ukf/web-h1-conn-cached-head c1 opts jh 4096)))
+          (chk "warm cached-head distinct hdrs nil" (null (ukf/web-h1-conn-cached-head c1 opts other-hdrs 23)))
+          ;; commit-fast bumps handled and advances idle deadline.
+          (let ((c2 (ukf/web-h1-conn-commit-fast c1 opts 5000000)))
+            (chk "commit-fast handled +1" (fx= (h1/h1conn-handled c2) (fx+ (h1/h1conn-handled c1) 1)))
+            (chk "commit-fast phase 0" (fx= (h1/h1conn-phase c2) 0))
+            (chk "commit-fast deadline" (fx= (h1/h1conn-deadline-ns c2) (fx+ 5000000 (fx* 30000 1000000))))
+            ;; finish-partial queues remainder (closed=nil, freed=nil, backpressured=t) and drains back to idle.
+            (let ((wire (cat (if (null hd) "" hd) "{\"k\":42,\"v\":\"val-00042\"}")))
+              (mv-let (cp crp clp frp) (ukf/web-h1-conn-finish-partial c2 cr1 opts 6000000 wire 16)
+                (chk "finish-partial not closed" (not clp))
+                (chk "finish-partial not freed" (not frp))
+                (chk "finish-partial handled +1" (fx= (h1/h1conn-handled cp) (fx+ (h1/h1conn-handled c2) 1)))
+                (chk "finish-partial pending bytes" (fx= (h1/h1conn-tx-pending-bytes cp) (fx- (len wire) 16)))
+                (let ((dr (h1/web-h1-conn-step cp crp opts "" 0 0 nil 6100000 0 handler (full-w1))))
+                  (chk "finish-partial drain phase 0" (fx= (h1/h1conn-phase (h1/h1stepres-conn dr)) 0))
+                  (chk "finish-partial drain pending 0" (fx= (h1/h1conn-tx-pending-bytes (h1/h1stepres-conn dr)) 0))
+                  (chk "finish-partial drain not closed" (not (h1/h1stepres-closed dr)))))
+              ;; finish-partial with w < 0 fails closed immediately.
+              (mv-let (_ce _cre cle _fre) (ukf/web-h1-conn-finish-partial c2 cr1 opts 6200000 wire -1)
+                (chk "finish-partial neg-w closed" cle))
+              ;; finish-partial-close queues remainder with close-after=t and closes on drain.
+              (let ((err-wire "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 5\r\nconnection: close\r\n\r\nerror"))
+                (mv-let (cc crc clc frc) (ukf/web-h1-conn-finish-partial-close c2 cr1 opts 7000000 err-wire 10)
+                  (chk "finish-partial-close not yet closed" (not clc))
+                  (chk "finish-partial-close not freed" (not frc))
+                  (chk "finish-partial-close handled +1" (fx= (h1/h1conn-handled cc) (fx+ (h1/h1conn-handled c2) 1)))
+                  (chk "finish-partial-close pending bytes" (fx= (h1/h1conn-tx-pending-bytes cc) (fx- (len err-wire) 10)))
+                  (let ((drc (h1/web-h1-conn-step cc crc opts "" 0 0 nil 7100000 0 handler (full-w1))))
+                    (chk "finish-partial-close drain closed" (h1/h1stepres-closed drc))
+                    (chk "finish-partial-close drain pending 0"
+                      (fx= (h1/h1conn-tx-pending-bytes (h1/h1stepres-conn drc)) 0))))))))))))
+
+;; Pin rx-off > 0, peer-fin=t on warm mv3, and status != 200 / bodyless HEAD / early-hints guards on cached-hdrs/head.
+(def- test-mv3-edge-guards ((jh (list (pair str str)))
+                            (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp))) -> bool !try
+  (let* ((opts (h1/make-h1opts 100 5000 30000 30000 65536 262144 262144 nil nil))
+         (env0 (h1/web-h1-env-at nil 2000000 1700000000))
+         (w8 "GET /kv/42 HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         (padded (cat "XXXX" w8))
+         (req201 "GET /created HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         (req204 "GET /nocontent HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         (req-hnt "GET /hints HTTP/1.1\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         ;; 1. Warm rx-off > 0 and peer-fin=t lockstep parity with web-h1-conn-step.
+         (wa0 (h1/web-h1-conn-step (h1/web-h1-conn-new 0 70 70 "127.0.0.1" 1000000 opts)
+                (h1/default-h1-credit) opts w8 0 (len w8) nil 2000000 0 handler (full-w1))))
+    (mv-let (wb0 crb0 _c0 _f0 _h0)
+      (ukf/web-h1-conn-step-mv3 (h1/web-h1-conn-new 0 70 70 "127.0.0.1" 1000000 opts)
+        (h1/default-h1-credit) opts w8 0 (len w8) nil 2000000 env0 handler (full-w1) (full-w3))
+      (let ((sa1 (h1/web-h1-conn-step (h1/h1stepres-conn wa0) (h1/h1stepres-credit wa0)
+                   opts padded 4 (len w8) nil 2000000 0 handler (full-w1))))
+        (mv-let (cb1 crb1 cons1 fl1 hc1)
+          (ukf/web-h1-conn-step-mv3 wb0 crb0 opts padded 4 (len w8) nil 2000000 env0 handler (full-w1) (full-w3))
+          (chk "rx-off>0 consumed" (fx= cons1 (h1/h1stepres-consumed sa1)))
+          (chk "rx-off>0 flags" (fx= fl1 (mv-flags sa1)))
+          (chk "rx-off>0 hcalls" (fx= hc1 (h1/h1stepres-handler-calls sa1)))
+          (chk "rx-off>0 handled" (fx= (h1/h1conn-handled cb1) (h1/h1conn-handled (h1/h1stepres-conn sa1))))
+          ;; peer-fin=t on warm fast-GET must match web-h1-conn-step (closes cleanly after response).
+          (let ((sa2 (h1/web-h1-conn-step (h1/h1stepres-conn sa1) (h1/h1stepres-credit sa1)
+                       opts w8 0 (len w8) t 2000000 0 handler (full-w1))))
+            (mv-let (cb2 _crb2 cons2 fl2 hc2)
+              (ukf/web-h1-conn-step-mv3 cb1 crb1 opts w8 0 (len w8) t 2000000 env0 handler (full-w1) (full-w3))
+              (chk "peer-fin consumed" (fx= cons2 (h1/h1stepres-consumed sa2)))
+              (chk "peer-fin flags" (fx= fl2 (mv-flags sa2)))
+              (chk "peer-fin hcalls" (fx= hc2 (h1/h1stepres-handler-calls sa2)))
+              (chk "peer-fin closed" (fx= (fxand fl2 4) 4))
+              (chk "peer-fin phase" (fx= (h1/h1conn-phase cb2) (h1/h1conn-phase (h1/h1stepres-conn sa2)))))))))
+    ;; 2. Status != 200 (201) with identical jh must NOT pass has-cached-hdrs or cached-head.
+    (mv-let (c201 _cr201 _c1 _f1 _h1)
+      (ukf/web-h1-conn-step-mv3 (h1/web-h1-conn-new 0 71 71 "127.0.0.1" 1000000 opts)
+        (h1/default-h1-credit) opts req201 0 (len req201) nil 2000000 env0 handler (full-w1) (full-w3))
+      (chk "status 201 has-cached-hdrs nil" (not (ukf/web-h1-conn-has-cached-hdrs c201 jh)))
+      (chk "status 201 cached-head nil" (null (ukf/web-h1-conn-cached-head c201 opts jh 16))))
+    ;; 3. Bodyless 204 with identical jh sets hdrcache-bodyless=t and must NOT pass has-cached-hdrs or cached-head.
+    (mv-let (c204 _cr204 _c2 _f2 _h2)
+      (ukf/web-h1-conn-step-mv3 (h1/web-h1-conn-new 0 72 72 "127.0.0.1" 1000000 opts)
+        (h1/default-h1-credit) opts req204 0 (len req204) nil 2000000 env0 handler (full-w1) (full-w3))
+      (chk "bodyless 204 hc-bodyless" (h1/hdrcache-bodyless (h1/h1conncore-hc (h1/h1conn-core c204))))
+      (chk "bodyless 204 has-cached-hdrs nil" (not (ukf/web-h1-conn-has-cached-hdrs c204 jh)))
+      (chk "bodyless 204 cached-head nil" (null (ukf/web-h1-conn-cached-head c204 opts jh 0))))
+    ;; 4. Response with 103 Early Hints (status 200) must NOT pass has-cached-hdrs or cached-head even with exact cached hs.
+    (mv-let (chnt _crhnt _c3 _f3 _h3)
+      (ukf/web-h1-conn-step-mv3 (h1/web-h1-conn-new 0 73 73 "127.0.0.1" 1000000 opts)
+        (h1/default-h1-credit) opts req-hnt 0 (len req-hnt) nil 2000000 env0 handler (full-w1) (full-w3))
+      (let* ((hc (h1/h1conncore-hc (h1/h1conn-core chnt)))
+             (chs (h1/hdrcache-hs hc)))
+        (chk "early-hints status 200" (fx= (h1/hdrcache-status hc) 200))
+        (chk "early-hints hc-hints non-empty" (fx> (len (h1/hdrcache-hints hc)) 0))
+        (chk "early-hints has-cached-hdrs nil" (not (ukf/web-h1-conn-has-cached-hdrs chnt chs)))
+        (chk "early-hints cached-head nil" (null (ukf/web-h1-conn-cached-head chnt opts chs 6)))))
+    ;; 5. Warm GET with Content-Length: 3 followed by head-only request must NOT fast-GET (try-fast-get=nil, mv3 hcalls=0).
+    (let* ((cl-head "GET /kv/42 HTTP/1.1\r\nHost: ex.com\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\n")
+           (cl-full (cat cl-head "abc"))
+           (sa0 (h1/web-h1-conn-step (h1/web-h1-conn-new 0 74 74 "127.0.0.1" 1000000 opts)
+                  (h1/default-h1-credit) opts cl-full 0 (len cl-full) nil 2000000 0 handler (full-w1))))
+      (mv-let (cb0 crb0 _c4 _f4 _h4)
+        (ukf/web-h1-conn-step-mv3 (h1/web-h1-conn-new 0 74 74 "127.0.0.1" 1000000 opts)
+          (h1/default-h1-credit) opts cl-full 0 (len cl-full) nil 2000000 env0 handler (full-w1) (full-w3))
+        (chk "cl>0 try-fast-get nil" (null (ukf/web-h1-conn-try-fast-get cb0 opts cl-head (len cl-head) nil)))
+        (let ((sa1 (h1/web-h1-conn-step (h1/h1stepres-conn sa0) (h1/h1stepres-credit sa0)
+                     opts cl-head 0 (len cl-head) nil 2000000 0 handler (full-w1))))
+          (mv-let (cb1 _crb1 cons1 fl1 hc1)
+            (ukf/web-h1-conn-step-mv3 cb0 crb0 opts cl-head 0 (len cl-head) nil 2000000 env0 handler (full-w1) (full-w3))
+            (chk "cl>0 mv3 hcalls=0" (fx= hc1 0))
+            (chk "cl>0 mv3 matches step hcalls" (fx= hc1 (h1/h1stepres-handler-calls sa1)))
+            (chk "cl>0 mv3 matches step consumed" (fx= cons1 (h1/h1stepres-consumed sa1)))
+            (chk "cl>0 mv3 matches step flags" (fx= fl1 (mv-flags sa1)))
+            (chk "cl>0 mv3 matches step phase" (fx= (h1/h1conn-phase cb1) (h1/h1conn-phase (h1/h1stepres-conn sa1))))))))))
+
+;; Run all uk_h1_fast differential and unit checks.
+(def main () -> str !try
+  (let* ((jh (json-hdrs))
+         (hh (html-hdrs))
+         (handler (make-handler jh hh)))
+    (test-mv3-lockstep handler)
+    (test-warm-resphtml-mv3 hh handler)
+    (test-spsc-fast-helpers jh handler)
+    (test-mv3-edge-guards jh handler)
+    "PASS uk_h1_fast_test"))

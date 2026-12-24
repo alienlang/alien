@@ -2,7 +2,7 @@
 
 (module json_scan
   (export scan-plain utf8-len scan-utf8 valid-utf8-p valid-utf8-range-p strbuf-push-json-f64!
-          swar8-u64 swar8-hit swar8-eq swar8-range)
+          json-valid-p swar8-u64 swar8-hit swar8-eq swar8-range)
 
   ;; Replicates byte c (0..255) across all 8 lanes of a u64 using fixnum immediates (zero BigInt boxing).
   (defmacro swar8-u64 (c)
@@ -266,4 +266,143 @@
                      (if (fx= r 0) (strbuf-push-u16! o1 12334) (push-frac6! (strbuf-push-byte! o1 46) r 100000)))
                    (strbuf-push-str! out (f64->str x)))))
               (t (strbuf-push-str! out (f64->str x)))))
-          (strbuf-push-str! out (f64->str x)))))))
+          (strbuf-push-str! out (f64->str x))))))
+
+  ;; Skip RFC 8259 whitespace (0x20, 0x09, 0x0A, 0x0D) starting at i.
+  (def- jv-ws ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i
+      (let ((b (byte s i)))
+        (if (or (fx= b 32) (fx= b 10) (fx= b 13) (fx= b 9)) (jv-ws s (fx+ i 1) n) i))))
+
+  ;; Decode one hex nibble at byte b, or -1 if invalid.
+  (def- jv-hex ((b i64)) -> i64
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55)) (t -1)))
+
+  ;; Decode four hex digits s[i..i+4) as a 16-bit code unit, or -1 if out of range or invalid.
+  (def- jv-hex4 ((s str) (i i64) (n i64)) -> i64
+    (if (fx> (fx+ i 4) n) -1
+      (let ((h0 (jv-hex (byte s i))) (h1 (jv-hex (byte s (fx+ i 1))))
+            (h2 (jv-hex (byte s (fx+ i 2)))) (h3 (jv-hex (byte s (fx+ i 3)))))
+        (if (or (fx< h0 0) (fx< h1 0) (fx< h2 0) (fx< h3 0)) -1
+          (fxor (fxshl h0 12) (fxor (fxshl h1 8) (fxor (fxshl h2 4) h3)))))))
+
+  ;; Validate a JSON string starting at the byte AFTER the opening '"'; returns index past closing '"' or -1.
+  ;; Enforces RFC 8259 escapes, strict UTF-16 surrogate pairs, and RFC 3629 UTF-8 via scan-plain/utf8-step.
+  (def- jv-str ((s str) (i i64) (n i64)) -> i64
+    (let ((j (scan-plain s i n)))
+      (if (fx>= j n) -1
+        (let ((b (byte s j)))
+          (cond
+            ((fx= b 34) (fx+ j 1))
+            ((fx= b 92)
+             (if (fx>= (fx+ j 1) n) -1
+               (let ((e (byte s (fx+ j 1))))
+                 (cond
+                   ((or (fx= e 34) (fx= e 92) (fx= e 47) (fx= e 98) (fx= e 102) (fx= e 110) (fx= e 114) (fx= e 116))
+                    (jv-str s (fx+ j 2) n))
+                   ((fx= e 117)
+                    (let ((u1 (jv-hex4 s (fx+ j 2) n)))
+                      (cond
+                        ((fx< u1 0) -1)
+                        ((and (fx>= u1 55296) (fx<= u1 56319))
+                         (if (and (fx<= (fx+ j 12) n) (fx= (byte s (fx+ j 6)) 92) (fx= (byte s (fx+ j 7)) 117))
+                           (let ((u2 (jv-hex4 s (fx+ j 8) n)))
+                             (if (and (fx>= u2 56320) (fx<= u2 57343)) (jv-str s (fx+ j 12) n) -1))
+                           -1))
+                        ((and (fx>= u1 56320) (fx<= u1 57343)) -1)
+                        (t (jv-str s (fx+ j 6) n)))))
+                   (t -1)))))
+            ((fx>= b 128) (let ((k (utf8-step s j n b))) (if (fx= k 0) -1 (jv-str s (fx+ j k) n))))
+            (t -1))))))
+
+  ;; Advance past ASCII decimal digits [0-9] starting at i.
+  (def- jv-digits ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte s i))) (and (fx>= b 48) (fx<= b 57)))) (jv-digits s (fx+ i 1) n) i))
+
+  ;; Validate a strict RFC 8259 number at start (matching json/json-parse: <= 4300 int digits, finite f64).
+  (def- jv-num ((s str) (start i64) (n i64)) -> i64
+    (let* ((i0 (if (and (fx< start n) (fx= (byte s start) 45)) (fx+ start 1) start)))
+      (if (fx>= i0 n) -1
+        (let* ((b0 (byte s i0))
+               (i1 (cond ((fx= b0 48) (fx+ i0 1))
+                         ((and (fx>= b0 49) (fx<= b0 57)) (jv-digits s (fx+ i0 1) n))
+                         (t -1))))
+          (if (fx< i1 0) -1
+            (let* ((has-frac (and (fx< i1 n) (fx= (byte s i1) 46)))
+                   (i2 (if has-frac (jv-digits s (fx+ i1 1) n) i1)))
+              (if (and has-frac (fx= i2 (fx+ i1 1))) -1
+                (let* ((has-exp (and (fx< i2 n) (let ((eb (byte s i2))) (or (fx= eb 101) (fx= eb 69)))))
+                       (es (if has-exp
+                             (let ((e1 (fx+ i2 1)))
+                               (if (and (fx< e1 n) (let ((sb (byte s e1))) (or (fx= sb 43) (fx= sb 45)))) (fx+ e1 1) e1))
+                             i2))
+                       (i3 (if has-exp (jv-digits s es n) i2)))
+                  (cond
+                    ((and has-exp (fx= i3 es)) -1)
+                    ((or has-frac has-exp)
+                     (let* ((fv (f64 (sub s start i3))) (d (f64- fv fv)))
+                       (if (f64= d d) i3 -1)))
+                    ((fx> (fx- i1 i0) 4300) -1)
+                    (t i3))))))))))
+
+  ;; Validate object key string + optional ws + ':' starting at quote index qp; returns index after ':' or -1.
+  (def- jv-key ((s str) (qp i64) (n i64)) -> i64
+    (if (or (fx>= qp n) (not (fx= (byte s qp) 34))) -1
+      (let ((kn (jv-str s (fx+ qp 1) n)))
+        (if (fx< kn 0) -1
+          (let ((cp (jv-ws s kn n)))
+            (if (and (fx< cp n) (fx= (byte s cp) 58)) (fx+ cp 1) -1))))))
+
+  ;; Strictly self-tail-recursive O(1)-stack RFC 8259 validator matching json/json-parse (max nesting depth 128).
+  ;; phase: 0 = expect value, 1 = after value; stk entries: 0 = array, 1 = object.
+  (def- jv-vm ((s str) (p i64) (n i64) (depth i64) (phase i64) (stk (list i64))) -> bool
+    (if (fx= phase 0)
+      (let ((p0 (jv-ws s p n)))
+        (if (fx>= p0 n) nil
+          (let ((b (byte s p0)))
+            (cond
+              ((fx= b 34) (let ((nx (jv-str s (fx+ p0 1) n))) (if (fx< nx 0) nil (jv-vm s nx n depth 1 stk))))
+              ((fx= b 123)
+               (if (fx>= depth 128) nil
+                 (let ((p1 (jv-ws s (fx+ p0 1) n)))
+                   (cond
+                     ((fx>= p1 n) nil)
+                     ((fx= (byte s p1) 125) (jv-vm s (fx+ p1 1) n depth 1 stk))
+                     (t (let ((vp (jv-key s p1 n)))
+                          (if (fx< vp 0) nil (jv-vm s vp n (fx+ depth 1) 0 (cons 1 stk)))))))))
+              ((fx= b 91)
+               (if (fx>= depth 128) nil
+                 (let ((p1 (jv-ws s (fx+ p0 1) n)))
+                   (cond
+                     ((fx>= p1 n) nil)
+                     ((fx= (byte s p1) 93) (jv-vm s (fx+ p1 1) n depth 1 stk))
+                     (t (jv-vm s p1 n (fx+ depth 1) 0 (cons 0 stk)))))))
+              ((and (fx= b 116) (fx<= (fx+ p0 4) n) (string-eq-at s p0 "true")) (jv-vm s (fx+ p0 4) n depth 1 stk))
+              ((and (fx= b 102) (fx<= (fx+ p0 5) n) (string-eq-at s p0 "false")) (jv-vm s (fx+ p0 5) n depth 1 stk))
+              ((and (fx= b 110) (fx<= (fx+ p0 4) n) (string-eq-at s p0 "null")) (jv-vm s (fx+ p0 4) n depth 1 stk))
+              ((or (fx= b 45) (and (fx>= b 48) (fx<= b 57)))
+               (let ((nx (jv-num s p0 n))) (if (fx< nx 0) nil (jv-vm s nx n depth 1 stk))))
+              (t nil)))))
+      (let ((j (jv-ws s p n)))
+        (cond
+          ((null stk) (fx= j n))
+          ((fx>= j n) nil)
+          ((fx= (car stk) 0)
+           (let ((b (byte s j)))
+             (cond ((fx= b 93) (jv-vm s (fx+ j 1) n (fx- depth 1) 1 (cdr stk)))
+                   ((fx= b 44) (jv-vm s (fx+ j 1) n depth 0 stk)) (t nil))))
+          (t
+           (let ((b (byte s j)))
+             (cond
+               ((fx= b 125) (jv-vm s (fx+ j 1) n (fx- depth 1) 1 (cdr stk)))
+               ((fx= b 44)
+                (let ((vp (jv-key s (jv-ws s (fx+ j 1) n) n)))
+                  (if (fx< vp 0) nil (jv-vm s vp n depth 0 stk))))
+               (t nil))))))))
+
+  ;; Zero-AST-allocation strict RFC 8259 JSON validator (exact parity with json/json-parse: depth <= 128,
+  ;; integer literals <= 4300 digits, finite f64 numbers, strict UTF-8 and UTF-16 surrogate pairs, O(1) stack).
+  (def json-valid-p ((s str)) -> bool
+    (if (fx< (len s) 0) (json-valid-p s) (jv-vm s 0 (len s) 0 0 nil))))

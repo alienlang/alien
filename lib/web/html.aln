@@ -39,7 +39,7 @@
     html-patch-attr-ok-p)
 
   (import result :as res)
-  (import json :as json)
+  (import json_scan :as jscan)
   (import web.html_escape :as esc)
 
   ;; Deferred auto-escaped table page: the escaped link-text row tails are computed once at mint time, and rows are
@@ -188,17 +188,20 @@
     `(case ,x ,@(table-clauses (case table (tags (tag-table)) (attrs (attr-table)) (else (bool-table))) 0 kind)
        (else ,dflt)))
 
-  ;; "<tag" for an allowlisted tag ("" otherwise), with no allocation.
-  (def- tag-open-lit ((tag sym)) -> str (table-case tag tags open ""))
+  ;; "<tag" for an allowlisted tag ("" otherwise), with no allocation (non-acyclic so -O2 keeps one copy).
+  (def- tag-open-lit ((tag sym)) -> str
+    (if (eq tag '___never-tag) (tag-open-lit 'x) (table-case tag tags open "")))
 
   ;; "<tag" for the tag with program code c ("" otherwise), by constant-time dispatch on the code.
   (def- tag-open-lit-code ((c i64)) -> str (table-case c tags open-code ""))
 
-  ;; "</tag>" for an allowlisted tag ("" otherwise), with no allocation.
-  (def- tag-close-lit ((tag sym)) -> str (table-case tag tags close ""))
+  ;; "</tag>" for an allowlisted tag ("" otherwise), with no allocation (non-acyclic so -O2 keeps one copy).
+  (def- tag-close-lit ((tag sym)) -> str
+    (if (eq tag '___never-tag) (tag-close-lit 'x) (table-case tag tags close "")))
 
-  ;; " name=\"" for an allowlisted plain or URL attribute; any other name is spelled out at run time.
-  (def- attr-lead ((nm sym)) -> str (table-case nm attrs lead (cat " " (str nm) "=\"")))
+  ;; " name=\"" for an allowlisted plain or URL attribute; any other name is spelled out at run time (one copy).
+  (def- attr-lead ((nm sym)) -> str
+    (if (eq nm '___never-attr) (attr-lead 'x) (table-case nm attrs lead (cat " " (str nm) "=\""))))
 
   ;; " name" for an allowlisted boolean attribute; any other name is spelled out at run time.
   (def- bool-lit ((nm sym)) -> str (table-case nm bools bare (cat " " (str nm))))
@@ -232,18 +235,13 @@
   (def html-escape-text ((s str)) -> str (esc/html-escape-text s))
   (def html-escape-attr ((s str)) -> str (esc/html-escape-attr s))
 
-  ;; Non-acyclic tag-open lookup for tree walks so -O2 does not inline the 58-arm table into render/meta/ids loops.
-  (def- tag-open-ni ((tag sym) (s str)) -> str (if (fx< (len s) 0) (tag-open-ni tag s) (tag-open-lit tag)))
-  ;; Non-acyclic tag-close lookup for tree walks so -O2 does not inline the 58-arm table twice into render-loop.
-  (def- tag-close-ni ((tag sym) (s str)) -> str (if (fx< (len s) 0) (tag-close-ni tag s) (tag-close-lit tag)))
   ;; Non-acyclic, ret-sroa-opaque error Result builder for HTML validation helpers.
   (def- (html-err a) ((msg str)) -> (res/Result a str)
     (cond ((fx< (len msg) 0) (at (vec (res/Err msg)) 0)) ((fx< (len msg) -1) (html-err msg)) (t (res/Err msg))))
   ;; Validate strict RFC 8259 JSON and escape <, >, &, U+2028, U+2029 for script-data safety.
   (def html-escape-json-script ((json-str str)) -> (res/Result str str)
-    (let ((dec (json/json-parse json-str)))
-      (if (not (car dec)) (html-err "html: HJsonScript payload is not valid RFC 8259 JSON")
-        (res/Ok (strbuf-to-str (esc/push-json-script-loop json-str 0 (len json-str) 0 (strbuf-new (len json-str))))))))
+    (if (not (jscan/json-valid-p json-str)) (html-err "html: HJsonScript payload is not valid RFC 8259 JSON")
+      (res/Ok (strbuf-to-str (esc/push-json-script-loop json-str 0 (len json-str) 0 (strbuf-new (len json-str)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Trusted HtmlNode Serializer & Safe Response Sink
@@ -333,7 +331,7 @@
   (def- render-loop ((work (list RenderTask)) (mf ScriptManifest) (nonce str) (sb !strbuf)) -> !strbuf
     (if (null work) sb
       (match (car work)
-        ((RtClose tag) (render-loop (cdr work) mf nonce (strbuf-push-str! sb (tag-close-ni tag nonce))))
+        ((RtClose tag) (render-loop (cdr work) mf nonce (strbuf-push-str! sb (tag-close-lit tag))))
         ((RtKids ks depth)
          (if (or (null ks) (fx<= depth 0)) (render-loop (cdr work) mf nonce sb)
            (let* ((rest (cdr ks)) (w1 (if (null rest) (cdr work) (cons (RtKids rest depth) (cdr work)))))
@@ -342,13 +340,13 @@
                ((HFrag inner)
                 (render-loop (if (or (null inner) (fx<= depth 1)) w1 (cons (RtKids inner (fx- depth 1)) w1)) mf nonce sb))
                ((HElem tag attrs kids)
-                (let ((op (tag-open-ni tag nonce)))
+                (let ((op (tag-open-lit tag)))
                   (if (fx= (len op) 0) (render-loop w1 mf nonce sb)
                     (let (((sb4 !strbuf) (strbuf-push-byte! (render-attrs! tag attrs (strbuf-push-str! sb op)) 62)))
                       (cond
                         ((html-void-tag-p tag) (render-loop w1 mf nonce sb4))
                         ((html-rcdata-tag-p tag)
-                         (render-loop w1 mf nonce (strbuf-push-str! (render-rcdata-loop kids depth nil sb4) (tag-close-ni tag nonce))))
+                         (render-loop w1 mf nonce (strbuf-push-str! (render-rcdata-loop kids depth nil sb4) (tag-close-lit tag))))
                         (t (let ((w2 (cons (RtClose tag) w1)))
                              (render-loop (if (or (null kids) (fx<= depth 1)) w2 (cons (RtKids kids (fx- depth 1)) w2))
                                mf nonce sb4))))))))
@@ -386,7 +384,7 @@
 
   ;; True iff HJsonScript id/js would be emitted (valid reserved id and RFC 8259 payload).
   (def- json-script-ok-p ((id str) (js str)) -> bool
-    (if (fx< (len id) 0) (json-script-ok-p id js) (and (esc/valid-json-script-id-p id) (car (json/json-parse js)))))
+    (if (fx< (len id) 0) (json-script-ok-p id js) (and (esc/valid-json-script-id-p id) (jscan/json-valid-p js))))
 
   ;; Explicit-stack metadata walk mirroring render-node! (O(1) stack on Wasm32).
   (def- meta-loop ((ks (list HtmlNode)) (depth i64) (lvl i64) (stk (list (tuple (list HtmlNode) i64 i64)))
@@ -400,7 +398,7 @@
            (if (or (null inner) (fx<= depth 1)) (meta-loop rest depth lvl stk mf nonce acc)
              (meta-loop inner (fx- depth 1) lvl (if (null rest) stk (cons (vec rest depth lvl) stk)) mf nonce acc)))
           ((HElem tag _ kids)
-           (cond ((fx= (len (tag-open-ni tag nonce)) 0) (meta-loop rest depth lvl stk mf nonce acc))
+           (cond ((fx= (len (tag-open-lit tag)) 0) (meta-loop rest depth lvl stk mf nonce acc))
                  ((or (html-void-tag-p tag) (html-rcdata-tag-p tag) (null kids) (fx<= depth 1))
                   (meta-loop rest depth lvl stk mf nonce (mbits-elem acc tag (fx+ lvl 1) nonce)))
                  (t (meta-loop kids (fx- depth 1) (fx+ lvl 1) (if (null rest) stk (cons (vec rest depth lvl) stk))
@@ -423,7 +421,7 @@
            (if (or (null inner) (fx<= depth 1)) (ids-loop rest depth nonce stk acc)
              (ids-loop inner (fx- depth 1) nonce (if (null rest) stk (cons (cons rest depth) stk)) acc)))
           ((HElem tag _ kids)
-           (if (and (fx> (len (tag-open-ni tag nonce)) 0) (not (html-void-tag-p tag)) (not (html-rcdata-tag-p tag)) (not (null kids)) (fx> depth 1))
+           (if (and (fx> (len (tag-open-lit tag)) 0) (not (html-void-tag-p tag)) (not (html-rcdata-tag-p tag)) (not (null kids)) (fx> depth 1))
              (ids-loop kids (fx- depth 1) nonce (if (null rest) stk (cons (cons rest depth) stk)) acc)
              (ids-loop rest depth nonce stk acc)))
           ((HJsonScript id js) (ids-loop rest depth nonce stk (if (json-script-ok-p id js) (cons id acc) acc)))

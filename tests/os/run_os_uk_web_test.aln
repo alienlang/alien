@@ -2749,6 +2749,7 @@
                 (cat (at v 1) (at v 2)))
          (check-elf-security work)
          (check-elf-linker work)
+         (check-uk-h1-fast)
          (check-gen-readme work)
          (check-cpu-mask-converter)
          (check-loadgen-cpu-mask work)
@@ -2961,12 +2962,22 @@
                      (s/contains w4-sec-line "[Active WIP (optimization in progress)]"))
                 (cat "rcn=" (str (at r-cn 0)) " rcv=" (str (at r-cv 0)) " neg=" cn-hl-line " pos=" w4-hl-line)))))
 
+;; Run deterministic differential and unit tests for bench/alien_os/uk_web/uk_h1_fast.aln.
+(def- check-uk-h1-fast () -> bool (!fs-ro !exec !io !try)
+  (let ((r (sh/exec-timeout 180 nil
+             (list "build/alien" "--lib-dir" "lib" "--lib-dir" "bench/alien_os/uk_web"
+                   "--strict-types" "-O2" "--file" "tests/os/uk_h1_fast_test.aln" "--run" "main")
+             nil)))
+    (check "w7/uk-h1-fast-unit" (and (= (at r 0) 0) (s/contains (at r 1) "PASS uk_h1_fast_test"))
+      (cat (at r 1) (at r 2)))))
+
 ;; Run KVM-free build (no Go required), static ELF security, pure-Alien linker, ring unit, and gen_readme checks.
 (def- run-kvm-free-only ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (let ((b (sh/exec-timeout 900 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/uk_web_build.aln" work "--no-go") nil)))
     (and (check "build/guest-elf-vmm-no-go" (and (= (at b 0) 0) (s/contains (at b 1) "UK-BUILD PASS")) (cat (at b 1) (at b 2)))
          (check-elf-security work)
          (check-elf-linker work)
+         (check-uk-h1-fast)
          (check-gen-readme work)
          (check-cpu-mask-converter))))
 

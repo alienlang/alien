@@ -178,16 +178,21 @@
          ((fx= k# 7) (strbuf-push-u56! ,sb (bytes-u56-at s# rs#)))
          (t (strbuf-push-slice! ,sb s# rs# (fx+ rs# k#))))))
 
-  ;; Little-endian u64 word of the 1..7 bytes of short string s (n = len s), zero-extended (0x00 is not special).
-  (defmacro short-word (s n)
-    `(let ((s# ,s) (n# ,n))
-       (cond
-         ((fx= n# 1) (u64 (byte s# 0)))
-         ((fx< n# 4) (u64 (if (fx= n# 2) (bytes-u16-at s# 0) (fxor (bytes-u16-at s# 0) (fxshl (byte s# 2) 16)))))
-         ((fx= n# 4) (u64 (bytes-u32-at s# 0)))
-         ((fx= n# 5) (u64 (fxor (bytes-u32-at s# 0) (fxshl (byte s# 4) 32))))
-         ((fx= n# 6) (u64 (fxor (bytes-u32-at s# 0) (fxshl (bytes-u16-at s# 4) 32))))
-         (t (u64 (bytes-u56-at s# 0))))))
+  ;; Non-boxing 8-byte SWAR mask at s[pos..pos+8) (takes unboxed str+i64, returns unboxed i64; zero BigInt boxing).
+  (def- html-special-mask64-at ((s str) (pos i64)) -> i64
+    (if (fx< (len s) 0) (html-special-mask64-at s pos) (html-special-mask64 (bytes-u64-at s pos))))
+
+  ;; Non-boxing SWAR mask for 1..7 byte short string s (n = len s; fits in unboxed 56-bit i64, zero BigInt boxing).
+  (def- html-special-mask64-short ((s str) (n i64)) -> i64
+    (if (fx< (len s) 0) (html-special-mask64-short s n)
+      (html-special-mask64
+        (u64 (cond
+               ((fx= n 1) (byte s 0))
+               ((fx< n 4) (if (fx= n 2) (bytes-u16-at s 0) (fxor (bytes-u16-at s 0) (fxshl (byte s 2) 16))))
+               ((fx= n 4) (bytes-u32-at s 0))
+               ((fx= n 5) (fxor (bytes-u32-at s 0) (fxshl (byte s 4) 32)))
+               ((fx= n 6) (fxor (bytes-u32-at s 0) (fxshl (bytes-u16-at s 4) 32)))
+               (t (bytes-u56-at s 0)))))))
 
   ;; SWAR HTML text escaper for short spans (a 1..7 byte string is one zero-extended window): walks s in 8-byte
   ;; unboxed u64 windows (the last one overlapping, with already scanned bytes masked off), escapes every special byte
@@ -206,38 +211,23 @@
             (else (strbuf-push-u16! (strbuf-push-u32! sb1 846734118) 15159)))))
       (let ((j (fx+ w0 8)))
         (cond
-          ((fx>= j n) (flush-short! s rs n sb))
-          ((fx<= (fx+ j 8) n) (push-text-swar! s rs j (html-special-mask64 (bytes-u64-at s j)) n sb))
+          ((fx>= j n) (flush-run! s rs n sb))
+          ((fx<= (fx+ j 8) n) (push-text-swar! s rs j (html-special-mask64-at s j) n sb))
           (t
            (let ((w1 (fx- n 8)))
              (push-text-swar! s rs w1
-               (fxand (html-special-mask64 (bytes-u64-at s w1)) (fx- 0 (fxshl 1 (fxshl (fx- j w1) 3)))) n sb)))))))
+               (fxand (html-special-mask64-at s w1) (fx- 0 (fxshl 1 (fxshl (fx- j w1) 3)))) n sb)))))))
 
   ;; Escape the short tail s[i..n) (0 <= i < n, n = len s, n - i < 32) via push-text-swar! with preloaded first window.
   (def- push-text-span! ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
     (cond
-      ((fx<= (fx+ i 8) n) (push-text-swar! s i i (html-special-mask64 (bytes-u64-at s i)) n sb))
+      ((fx<= (fx+ i 8) n) (push-text-swar! s i i (html-special-mask64-at s i) n sb))
       ((fx>= n 8)
        (let ((w1 (fx- n 8)))
-         (push-text-swar! s i w1 (fxand (html-special-mask64 (bytes-u64-at s w1)) (fx- 0 (fxshl 1 (fxshl (fx- i w1) 3)))) n sb)))
+         (push-text-swar! s i w1 (fxand (html-special-mask64-at s w1) (fx- 0 (fxshl 1 (fxshl (fx- i w1) 3)))) n sb)))
       (t
-       (let ((m0 (html-special-mask64 (short-word s n))))
+       (let ((m0 (html-special-mask64-short s n)))
          (push-text-swar! s i 0 (if (fx= i 0) m0 (fxand m0 (fx- 0 (fxshl 1 (fxshl i 3))))) n sb)))))
-
-  ;; Private zero-tag-guard HTML text escaper for internal callers (eliminates exported strbuf-push-html-text! + push-text-span!
-  ;; call overhead & ACR reduction checks on hot loops).
-  (def- push-text-fast! ((sb !strbuf) (s str)) -> !strbuf
-    (let ((n (len s)))
-      (cond
-        ((fx= n 0) sb)
-        ((fx< n 8) (push-text-swar! s 0 0 (html-special-mask64 (short-word s n)) n sb))
-        ((fx< n 32) (push-text-swar! s 0 0 (html-special-mask64 (bytes-u64-at s 0)) n sb))
-        (t
-         (let ((p (bytes-find-html-special s 0)))
-           (if (fx< p 0)
-             (strbuf-push-str! sb s)
-             (push-text-loop s (fx+ p 1) n
-               (push-entity! (if (fx= p 0) sb (flush-run! s 0 p sb)) (byte s p)))))))))
 
   ;; Stream HTML-escaped text for s[i..n) into !strbuf using SIMD bytes-find-html-special to skip long clean spans.
   (def- push-text-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
@@ -254,7 +244,17 @@
   ;; Stream HTML-escaped text directly into !strbuf with zero intermediate string allocations: short text (< 32 bytes)
   ;; is escaped inline via SWAR windows, longer text skips clean spans via SIMD bytes-find-html-special.
   (def strbuf-push-html-text! ((sb !strbuf) (s str)) -> !strbuf
-    (push-text-fast! sb s))
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) sb)
+        ((fx< n 8) (push-text-swar! s 0 0 (html-special-mask64-short s n) n sb))
+        ((fx< n 32) (push-text-swar! s 0 0 (html-special-mask64-at s 0) n sb))
+        (t
+         (let ((p (bytes-find-html-special s 0)))
+           (if (fx< p 0)
+             (strbuf-push-str! sb s)
+             (push-text-loop s (fx+ p 1) n
+               (push-entity! (if (fx= p 0) sb (flush-run! s 0 p sb)) (byte s p)))))))))
 
   ;; True iff 7-byte word w contains no C0 control byte (<= 31).
   (def- no-c0-word-p ((w i64)) -> bool
@@ -281,16 +281,22 @@
          (find-c0-bytes s i (fx+ i 7))))
       (t (find-c0-bytes s i end))))
 
-  ;; SIMD scan for the first C0 (<= 31) byte in s[i..end); falls back to SWAR when many UTF-8/backslash bytes appear.
-  (def- find-c0-simd ((s str) (i i64) (end i64) (skips i64)) -> i64
+  ;; SIMD16 scan over s[i..end) using bytes-find-json-special (falls back to 7-byte SWAR after 4 skips to stay O(n)):
+  ;; - When bs is nil (attribute stripping): returns the exact first C0 (<= 31) byte index in s[i..end), or end if none.
+  ;; - When bs is t (URL bad-byte predicate): detects C0 (<= 31) and backslash (92) in s[i..end) via SIMD16, may also
+  ;;   detect DEL (127) during SWAR fallback (returning an index < end, not necessarily exact first), and relies on the
+  ;;   caller (url-has-bad-fast-p) for the separate DEL check when SIMD16 reaches end.
+  (def- find-c0-simd ((s str) (i i64) (end i64) (bs bool) (skips i64)) -> i64
     (if (fx>= i end)
       end
       (let ((p (bytes-find-json-special s i end)))
-        (cond
-          ((fx>= p end) end)
-          ((fx<= (byte s p) 31) p)
-          ((fx>= skips 4) (find-c0-swar s (fx+ p 1) end))
-          (t (find-c0-simd s (fx+ p 1) end (fx+ skips 1)))))))
+        (if (fx>= p end)
+          end
+          (let ((b (byte s p)))
+            (cond
+              ((or (fx<= b 31) (and bs (fx= b 92))) p)
+              ((fx>= skips 4) (if bs (if (url-bad-swar-p s (fx+ p 1) end) (fx+ p 1) end) (find-c0-swar s (fx+ p 1) end)))
+              (t (find-c0-simd s (fx+ p 1) end bs (fx+ skips 1)))))))))
 
   ;; Byte index of the first C0 (<= 31) or DEL (127) byte in s[i..end), or -1 if none.
   (def- find-ctl-bytes ((s str) (i i64) (end i64)) -> i64
@@ -332,7 +338,7 @@
       (if (fx>= next-c0 end)
         (flush-run! s i end sb)
         (let ((ni (fx+ next-c0 1)))
-          (push-attr-span-loop! s ni end (find-c0-simd s ni end 0) next-del (flush-run! s i next-c0 sb))))
+          (push-attr-span-loop! s ni end (find-c0-simd s ni end nil 0) next-del (flush-run! s i next-c0 sb))))
       (let ((ni (fx+ next-del 1)))
         (push-attr-span-loop! s ni end next-c0 (find-del s ni end) (flush-run! s i next-del sb)))))
 
@@ -341,27 +347,16 @@
     (cond
       ((fx>= i end) sb)
       ((fx< (fx- end i) 32) (push-attr-span-swar! s i end sb))
-      (t (push-attr-span-loop! s i end (find-c0-simd s i end 0) (find-del s i end) sb))))
+      (t (push-attr-span-loop! s i end (find-c0-simd s i end nil 0) (find-del s i end) sb))))
 
   ;; Inline byte-by-byte HTML attribute escaper for short spans (< 16 B): strips C0/DEL and escapes the 5 specials.
   (def- push-attr-tail! ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (let ((b (byte s i)))
-        (cond
-          ((fx> b 62)
-           (if (fx= b 127)
-             (push-attr-tail! s (fx+ i 1) n sb)
-             (push-attr-tail! s (fx+ i 1) n (strbuf-push-byte! sb b))))
-          ((fx<= b 31) (push-attr-tail! s (fx+ i 1) n sb))
-          (t
-           (case b
-             (60 (push-attr-tail! s (fx+ i 1) n (strbuf-push-u32! sb 997485606)))
-             (62 (push-attr-tail! s (fx+ i 1) n (strbuf-push-u32! sb 997484326)))
-             (38 (push-attr-tail! s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-u32! sb 1886216486) 59)))
-             (34 (push-attr-tail! s (fx+ i 1) n (strbuf-push-u16! (strbuf-push-u32! sb 1869967654) 15220)))
-             (39 (push-attr-tail! s (fx+ i 1) n (strbuf-push-u16! (strbuf-push-u32! sb 846734118) 15159)))
-             (else (push-attr-tail! s (fx+ i 1) n (strbuf-push-byte! sb b)))))))))
+    (if (fx>= i n) sb
+      (let* ((b (byte s i))
+             ((sb1 !strbuf) (cond ((or (fx<= b 31) (fx= b 127)) sb)
+                                  ((or (fx= b 60) (fx= b 62) (fx= b 38) (fx= b 34) (fx= b 39)) (push-entity! sb b))
+                                  (t (strbuf-push-byte! sb b)))))
+        (push-attr-tail! s (fx+ i 1) n sb1))))
 
   ;; Index of first C0 (<= 31), DEL (127), or HTML special byte in short s[i..n), or -1 if all bytes are clean.
   (def- find-attr-short ((s str) (i i64) (n i64)) -> i64
@@ -402,7 +397,7 @@
                  (if (fx< c 0)
                    (strbuf-push-str! sb s)
                    (push-attr-span-swar! s (fx+ c 1) n (flush-run! s 0 c sb))))
-               (let ((c0 (find-c0-simd s 0 n 0))
+               (let ((c0 (find-c0-simd s 0 n nil 0))
                      (del (find-del s 0 n)))
                  (if (and (fx>= c0 n) (fx>= del n))
                    (strbuf-push-str! sb s)
@@ -437,24 +432,11 @@
          t))
       (t (html-url-has-bad-byte-p u i n))))
 
-  ;; True iff u[i..n) contains C0 (<= 31) or backslash (92) via SIMD bytes-find-json-special.
-  (def- url-c0-bs-simd-p ((u str) (i i64) (n i64) (skips i64)) -> bool
-    (if (fx>= i n)
-      nil
-      (let ((p (bytes-find-json-special u i n)))
-        (if (fx>= p n)
-          nil
-          (let ((b (byte u p)))
-            (cond
-              ((or (fx<= b 31) (fx= b 92)) t)
-              ((fx>= skips 4) (url-bad-swar-p u (fx+ p 1) n))
-              (t (url-c0-bs-simd-p u (fx+ p 1) n (fx+ skips 1)))))))))
-
   ;; True iff u[0..n) contains any C0 (<= 31), DEL (127), or backslash (92) byte.
   (def- url-has-bad-fast-p ((u str) (n i64)) -> bool
     (if (fx< n 32)
       (url-bad-swar-p u 0 n)
-      (or (url-c0-bs-simd-p u 0 n 0) (fx>= (bytes-find-byte-in u 0 n 127) 0))))
+      (or (fx< (find-c0-simd u 0 n t 0) n) (fx>= (bytes-find-byte-in u 0 n 127) 0))))
 
   ;; Compact 12-op 8-byte u64 SWAR sufficient cleanliness filter: zero => all 8 bytes in [40..126] excluding <, >, \ (and ^, |, ~).
   ;; Any nonzero falls back to the exact bad-byte + escape path (0 false positives across all 2^64 words).
@@ -504,49 +486,36 @@
         ((or (fx= b0 35) (fx= b0 63)) 1)
         (t -1))))
 
-  ;; Inline loop-free 8-byte u64 SWAR cleanliness check for "https://" URLs of length 8..32 sharing all 5 SWAR constants.
-  (defmacro https-short-clean-p (u n)
-    `(let ((hs--hi (u64 (esc-u64-splat 128))) (hs--lo40 (u64 (esc-u64-splat 40))) (hs--one (u64 (esc-u64-splat 1)))
-           (hs--m9d (u64 (esc-u64-splat 157))) (hs--m1c (u64 (esc-u64-splat 28))))
-       (cond
-         ((fx<= ,n 16)
-          (u64= (u64-and (url-clean-u64-bad-k (bytes-u64-at ,u (fx- ,n 8)) hs--lo40 hs--one hs--m9d hs--m1c) hs--hi) (u64 0)))
-         ((fx<= ,n 24)
-          (u64= (u64-and (u64-or (url-clean-u64-bad-k (bytes-u64-at ,u 8) hs--lo40 hs--one hs--m9d hs--m1c)
-                                 (url-clean-u64-bad-k (bytes-u64-at ,u (fx- ,n 8)) hs--lo40 hs--one hs--m9d hs--m1c))
-                         hs--hi) (u64 0)))
-         (t
-          (u64= (u64-and (u64-or (u64-or (url-clean-u64-bad-k (bytes-u64-at ,u 8) hs--lo40 hs--one hs--m9d hs--m1c)
-                                         (url-clean-u64-bad-k (bytes-u64-at ,u 16) hs--lo40 hs--one hs--m9d hs--m1c))
-                                 (url-clean-u64-bad-k (bytes-u64-at ,u (fx- ,n 8)) hs--lo40 hs--one hs--m9d hs--m1c))
-                         hs--hi) (u64 0))))))
+  ;; Append "#blocked-url" (12 bytes) via two inline word stores.
+  (def- push-blocked-url! ((sb !strbuf)) -> !strbuf
+    (strbuf-push-u32! (strbuf-push-u64! sb (u64 7234306451255878179)) 1819440429))
 
   ;; Single-pass validated URL emitter into !strbuf (output equals html-safe-url + attr escaping).
   (def strbuf-push-safe-url! ((sb !strbuf) (u str)) -> !strbuf
     (let ((n (len u)))
       (if (fx= n 0)
-        (strbuf-push-u32! (strbuf-push-u64! sb (u64 7234306451255878179)) 1819440429)
+        (push-blocked-url! sb)
         (let ((b0 (byte u 0)))
           (cond
             ((and (fx>= n 8) (u64= (bytes-u64-at u 0) (u64 3400000511170344040)))
              (cond
-               ((if (fx<= n 32) (https-short-clean-p u n) (url-clean-swar-p u 8 n)) (strbuf-push-str! sb u))
-               ((url-has-bad-fast-p u n) (strbuf-push-u32! (strbuf-push-u64! sb (u64 7234306451255878179)) 1819440429))
+               ((url-clean-swar-p u 8 n) (strbuf-push-str! sb u))
+               ((url-has-bad-fast-p u n) (push-blocked-url! sb))
                (t (strbuf-push-html-text! sb u))))
             ((not (or (fx= b0 104) (fx= b0 47) (fx= b0 72) (fx= b0 109) (fx= b0 77) (fx= b0 46) (fx= b0 35) (fx= b0 63)))
-             (strbuf-push-u32! (strbuf-push-u64! sb (u64 7234306451255878179)) 1819440429))
+             (push-blocked-url! sb))
             (t
              (let ((plen (url-scheme-prefix-len u n)))
                (cond
-                 ((fx< plen 0) (strbuf-push-str! sb "#blocked-url"))
+                 ((fx< plen 0) (push-blocked-url! sb))
                  ((and (fx>= n 8) (url-clean-swar-p u plen n)) (strbuf-push-str! sb u))
                  ((fx< n 16)
                   (let ((cls (url-short-class u 0 n 0)))
                     (cond
-                      ((fx>= cls 2) (strbuf-push-str! sb "#blocked-url"))
+                      ((fx>= cls 2) (push-blocked-url! sb))
                       ((fx= cls 1) (strbuf-push-html-text! sb u))
                       (t (strbuf-push-str! sb u)))))
-                 ((url-has-bad-fast-p u n) (strbuf-push-str! sb "#blocked-url"))
+                 ((url-has-bad-fast-p u n) (push-blocked-url! sb))
                  (t (strbuf-push-html-text! sb u))))))))))
 
   ;; Escape text for HTML text context; text with no special byte is returned unchanged (zero copy).
@@ -599,7 +568,7 @@
                 (if (fx< c 0)
                   s
                   (strbuf-to-str (push-attr-span-swar! s (fx+ c 1) n (flush-run! s 0 c (strbuf-new n))))))
-              (let ((c0 (find-c0-simd s 0 n 0))
+              (let ((c0 (find-c0-simd s 0 n nil 0))
                     (del (find-del s 0 n)))
                 (if (and (fx>= c0 n) (fx>= del n))
                   s
