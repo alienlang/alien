@@ -13,6 +13,14 @@ enum { AMS_BORDER_W = 0x800, AMS_SHADOW = 0x1000, AMS_RADIUS = 0x2000, AMS_CONTI
        AMS_SYNC = 0x10000 };
 #define CHROME_ID(n) ((n).chromeBits & AMC_ID_MASK)
 
+/* One count-limited cache; name may be nil. */
+static NSCache *newCache(NSUInteger count, NSString *name) {
+  NSCache *c = [NSCache new];
+  c.countLimit = count;
+  if (name) c.name = name;
+  return c;
+}
+
 /* Cached (font, attributes) bag for one (fid, fw, fs) tuple, keyed (fid << 48) | ((u16)fw << 32) | (u32)fs with zero
  * collisions. Main-thread only (ui_measure, applyFont); Dynamic Type flushes the NSCache, a nil cache still builds. */
 static NSDictionary<NSAttributedStringKey, id> *measureAttrsFor(AMUIKitViewController *vc, uint16_t fid, int32_t fw,
@@ -39,8 +47,7 @@ static NSCache<NSString *, UIImage *> *photoAssetCache(void) {
   static NSCache<NSString *, UIImage *> *cache = nil;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
-    cache = [NSCache new];
-    cache.countLimit = 256;
+    cache = newCache(256, nil);
     cache.totalCostLimit = 64 * 1024 * 1024;
   });
   return cache;
@@ -51,10 +58,7 @@ static NSCache<NSString *, UIImage *> *photoAssetCache(void) {
  * cached under "sf:<symbol>:<pt>:<weight>" in a main-thread cache disjoint from photoAssetCache() bundle asset IDs. */
 static UIImage *sfTemplate(NSString *icon, BOOL burst) {
   static NSCache<NSString *, UIImage *> *sfCache = nil;
-  if (!sfCache) {
-    sfCache = [[NSCache alloc] init];
-    sfCache.countLimit = 64;
-  }
+  if (!sfCache) sfCache = newCache(64, nil);
   NSData *d = [icon dataUsingEncoding:NSUTF8StringEncoding];
   uint8_t kb[160];
   int64_t r = d ? am_uikit_s_sf_symbol(d.bytes, (int64_t)d.length, burst ? 1 : 0, kb, (int64_t)sizeof kb) : -1;
@@ -81,11 +85,14 @@ static void cachePhoto(UIImage *img, NSString *key) {
 
 /* iOS 15+ pre-decoded display bitmap off the main thread (falls back to the raw image). */
 static UIImage *preparedForDisplay(UIImage *raw) {
-  if (@available(iOS 15.0, *)) {
-    UIImage *prep = [raw imageByPreparingForDisplay];
-    if (prep) return prep;
-  }
+  if (@available(iOS 15.0, *)) return [raw imageByPreparingForDisplay] ?: raw;
   return raw;
+}
+
+/* Bundled JPEG path for key, else its PNG path, else nil. */
+static NSString *bundledPhotoPath(NSString *key) {
+  return [[NSBundle mainBundle] pathForResource:key ofType:@"jpg"]
+             ?: [[NSBundle mainBundle] pathForResource:key ofType:@"png"];
 }
 
 /* Pre-decode upcoming bundled photo_NNN assets off the main thread on image transitions/cache misses
@@ -101,7 +108,6 @@ static void prefetchBundledPhotoSiblings(NSString *assetId) {
   static NSInteger lastPrefetchedBase = -1;
   if (baseIdx == lastPrefetchedBase) return;
   lastPrefetchedBase = baseIdx;
-  NSCache<NSString *, UIImage *> *cache = photoAssetCache();
   static NSMutableSet<NSString *> *missingKeys = nil;
   static dispatch_queue_t q = nil; /* main thread only, like lastPrefetchedBase; missingKeys lives on q */
   if (!q)
@@ -114,9 +120,8 @@ static void prefetchBundledPhotoSiblings(NSString *assetId) {
       int64_t kl = am_uikit_s_photo_next(pk, off, kb, (int64_t)sizeof(kb));
       NSString *key = kl > 0 ? [[NSString alloc] initWithBytes:kb length:(NSUInteger)kl encoding:NSASCIIStringEncoding]
                              : nil;
-      if (!key || [cache objectForKey:key] || [missingKeys containsObject:key]) continue;
-      NSString *bp = [[NSBundle mainBundle] pathForResource:key ofType:@"jpg"];
-      if (!bp) bp = [[NSBundle mainBundle] pathForResource:key ofType:@"png"];
+      if (!key || [photoAssetCache() objectForKey:key] || [missingKeys containsObject:key]) continue;
+      NSString *bp = bundledPhotoPath(key);
       UIImage *raw = bp ? [UIImage imageWithContentsOfFile:bp] : nil;
       if (!raw) {
         if (missingKeys.count < 256) [missingKeys addObject:key];
@@ -268,9 +273,8 @@ static void applyChromeRootTheme(AMUIKitViewController *vc, AMUIKitNode *n, BOOL
     vc.overrideUserInterfaceStyle = st;
     __weak AMUIKitViewController *wvc = vc;
     dispatch_async(dispatch_get_main_queue(), ^{
-      AMUIKitViewController *svc = wvc;
-      svc.themeSwitching = NO;
-      [svc setNeedsStatusBarAppearanceUpdate];
+      wvc.themeSwitching = NO;
+      [wvc setNeedsStatusBarAppearanceUpdate];
     });
   }
   vc.view.backgroundColor = canvas;
