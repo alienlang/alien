@@ -253,37 +253,32 @@ export class OpfsAdapter {
     if (typeof this._storage?.getDirectory !== 'function') throw dbErr('unsupported-platform', 'OPFS unavailable');
     return await this._getDir(await this._storage.getDirectory(), OPFS_ROOT_DIR, cr, 'database-corrupt', 'root');
   }
-  async _withReadSync(d, fn, f) {
-    const op = await openSyncHandle(d, fn, { soft: true }); if (op.kind !== 'ok') return op;
-    try { return f(op.sh); } catch (e) { return { kind: 'unreadable', err: e }; } finally { closeQuiet(op.sh); }
+  _openRead(d, fn) { return openSyncHandle(d, fn, { soft: true }); }
+  _closeRead(sh) { closeQuiet(sh); }
+  async _readFileVal(d, fn, opts = null, off = null, maxL = null) {
+    const op = await this._openRead(d, fn);
+    if (op.kind !== 'ok') return op;
+    try {
+      const { sh } = op, sz = sh.getSize();
+      if (opts === 'stat') return { kind: 'size', size: sz };
+      const ex = typeof opts === 'number' ? opts : opts?.exactBytes, mx = opts?.maxBytes;
+      const skip = (ex != null && sz !== ex) || (mx != null && sz > mx);
+      const n = off === null ? sz : Math.max(0, Math.min(maxL, sz - off));
+      const bytes = this._readSh(sh, off ?? 0, skip ? 0 : n);
+      if (bytes === null) return { kind: 'unreadable' };
+      return off === null ? { kind: 'ok', bytes, actualSize: sz }
+        : { kind: 'ok', bytes, totalSize: sz, done: off + bytes.length >= sz };
+    } catch (err) { return { kind: 'unreadable', err }; }
+    finally { closeQuiet(op.sh); }
   }
-  _readFileVal(d, fn, opts = null) {
-    const ex = typeof opts === 'number' ? opts : (opts?.exactBytes ?? null), mx = opts?.maxBytes ?? null;
-    return this._withReadSync(d, fn, (sh) => {
-      const sz = sh.getSize();
-      if ((ex !== null && sz !== ex) || (mx !== null && sz > mx))
-        return { kind: 'ok', bytes: new Uint8Array(0), actualSize: sz };
-      const b = this._readSh(sh, 0, sz, sz);
-      return b === null ? { kind: 'unreadable' } : { kind: 'ok', bytes: b, actualSize: sz };
-    });
+  _readSh(sh, off, n, buf) {
+    try {
+      const b = !buf ? new Uint8Array(n) : buf.length === n ? buf : buf.subarray(0, n);
+      return !n || sh.read(b, { at: off }) === n ? b : null;
+    } catch { return null; }
   }
-  _readSh(sh, off, maxL, sz) {
-    if (off >= sz) return new Uint8Array(0);
-    const w = Math.min(maxL, sz - off), b = new Uint8Array(w);
-    return sh.read(b, { at: off }) === w ? b : null;
-  }
-  async _openChunkReader(d, fn) {
-    const op = await openSyncHandle(d, fn, { soft: true }); if (op.kind !== 'ok') return op;
-    const { sh } = op, totalSize = sh.getSize();
-    return { kind: 'ok', totalSize, close: () => closeQuiet(sh), readAt: (o, n) => this._readSh(sh, o, n, totalSize) };
-  }
-  _readFileChunk(d, fn, off, maxL) {
-    return this._withReadSync(d, fn, (sh) => {
-      const sz = sh.getSize(), b = this._readSh(sh, off, maxL, sz);
-      return b === null ? { kind: 'unreadable' } : { kind: 'ok', bytes: b, totalSize: sz, done: off + b.length >= sz };
-    });
-  }
-  _statFileVal(d, fn) { return this._withReadSync(d, fn, (sh) => ({ kind: 'size', size: sh.getSize() })); }
+  _readFileChunk(d, fn, off, maxL) { return this._readFileVal(d, fn, null, off, maxL); }
+  _statFileVal(d, fn) { return this._readFileVal(d, fn, 'stat'); }
   async _listDirVal(d) {
     try { const files = []; for await (const [n] of d.entries()) files.push(n); return { kind: 'ok', files }; }
     catch (err) { return { kind: 'unreadable', err }; }

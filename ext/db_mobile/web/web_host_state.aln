@@ -4,7 +4,7 @@
 (module web_host_state
   (export web-classify-edition web-resolve-destroy-gate web-plan-open-policy web-plan-seal-log-window
           web-check-ckpt-chunk web-admission-check web-clamp-free-space web-check-sync-policy
-          web-check-sync-policy-i web-plan-editions web-log-dur-lost web-seal-ring-plan
+          web-check-sync-policy-i web-plan-editions web-log-dur-lost
           web-open-opts-validate)
   (import db.types :as dbt)
   (import db_mobile.segment :as sg)
@@ -209,28 +209,6 @@
       (t
        (let ((eff (if (fx>= prev-lost from-lsn) (fx+ prev-lost 1) from-lsn)))
          (ffi-write-u64 out 0 eff) (ffi-write-u64 out 8 to-lsn) 1))))
-
-  ;; Find log sequence seq in packed 24B-entry ring[i..n-logs); returns matching index or -1.
-  (def- ring-find-seq ((ring int) (i i64) (n i64) (seq i64)) -> i64 !ffi
-    (cond
-      ((fx>= i n) -1)
-      ((let ((v (ffi-read-u64 ring (fx* i 24)))) (and (fixnump v) (fx= v seq))) i)
-      (t (ring-find-seq ring (fx+ i 1) n seq))))
-
-  ;; Lookup seq in 24B-entry seal log ring and compute replay window into 24B out (0:req, 8:end, 16:endRec, 20:idx).
-  (def web-seal-ring-plan ((seq int) (n-logs i64) (ring int) (ring-len i64) (dur-front int)
-                           (out int) (out-cap i64)) -> i64 !ffi
-    (if (or (ffi-ptr-null? ring) (ffi-ptr-null? out) (fx< out-cap 24) (fx<= n-logs 0) (fx> n-logs 16)
-            (fx< ring-len (fx* n-logs 24)) (not (fixnump seq)) (not (fixnump dur-front)))
-      -1
-      (let ((idx (ring-find-seq ring 0 n-logs seq)))
-        (if (fx< idx 0)
-          -1
-          (let* ((has-n (if (fx< (fx+ idx 1) n-logs) 1 0))
-                 (cur-end (ffi-read-u64 ring (fx+ (fx* idx 24) 16)))
-                 (nxt-f (if (fx= has-n 1) (ffi-read-u64 ring (fx+ (fx* (fx+ idx 1) 24) 8)) 0))
-                 (rc (web-plan-seal-log-window has-n cur-end nxt-f dur-front out 20)))
-            (if (not (fx= rc 0)) -1 (progn (wc/write-u32-le! out 20 idx) 0)))))))
 
   ;; Validate open options (openVerify, segFormat, sealed/v2 guard) and open writability policy in one call.
   (def web-open-opts-validate ((is-sealed i64) (ov i64) (sf i64) (quar i64) (unst i64)
