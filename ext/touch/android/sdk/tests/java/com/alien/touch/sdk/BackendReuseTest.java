@@ -255,17 +255,17 @@ public final class BackendReuseTest extends Instrumentation {
         backend.destroyView(3);
     }
 
+    /** Use the same identity index as the backend, including an untracked child. */
     private void testChromeImageTintRestore(Context context) {
         FrameLayout group = new FrameLayout(context);
-        AmProtocol.LongObjMap<AndroidViewTypes.NodeRecord> map =
-            new AmProtocol.LongObjMap<AndroidViewTypes.NodeRecord>(8);
+        java.util.IdentityHashMap<View, AndroidViewTypes.NodeRecord> map = new java.util.IdentityHashMap<>();
 
         /* Tracked icon without authored fgColor: tint sets DIRTY_IMAGE_TINT, restore clears both. */
         ImageView iconNoFg = new ImageView(context);
         AndroidViewTypes.NodeRecord recNoFg =
             new AndroidViewTypes.NodeRecord(iconNoFg, AmProtocol.VIEW_IMAGE);
         recNoFg.isIcon = true;
-        map.put(1L, recNoFg);
+        map.put(iconNoFg, recNoFg);
         group.addView(iconNoFg);
 
         /* Tracked icon with authored fgColor: restore re-applies authored color and keeps DIRTY_IMAGE_TINT. */
@@ -275,7 +275,7 @@ public final class BackendReuseTest extends Instrumentation {
         recAuthored.isIcon = true;
         recAuthored.hasFgColor = true;
         recAuthored.fgColorArgb = 0xFF112233;
-        map.put(2L, recAuthored);
+        map.put(iconAuthored, recAuthored);
         group.addView(iconAuthored);
 
         /* Tracked non-icon photo: M3 chrome tint skips it completely. */
@@ -283,14 +283,14 @@ public final class BackendReuseTest extends Instrumentation {
         AndroidViewTypes.NodeRecord recPhoto =
             new AndroidViewTypes.NodeRecord(photo, AmProtocol.VIEW_IMAGE);
         recPhoto.isIcon = false;
-        map.put(3L, recPhoto);
+        map.put(photo, recPhoto);
         group.addView(photo);
 
         /* Untracked ImageView: tint and clear fallback work without a NodeRecord. */
         ImageView untracked = new ImageView(context);
         group.addView(untracked);
 
-        AndroidViewChromeStyle.tintM3Children(group, 0xFF1D192B, AndroidViewTypes.M3_TINT_LIGHT, map);
+        AndroidViewChromeStyle.walkChrome(group, 0xFF1D192B, AndroidViewTypes.M3_TINT_LIGHT, map, null, 1);
         check(iconNoFg.getImageTintList() == AndroidViewTypes.M3_TINT_LIGHT
             && (recNoFg.dirtyFlags & AndroidViewTypes.DIRTY_IMAGE_TINT) != 0,
             "M3 tint sets M3_TINT_LIGHT and DIRTY_IMAGE_TINT on tracked icon");
