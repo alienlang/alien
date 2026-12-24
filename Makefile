@@ -2737,7 +2737,7 @@ verify-zstd: build/alien-compiler build/alien build/alien-lean build/alien-run
 	for req in $(ZSTD_LEAN_FILES) bench/verify/zstd/zstd_roots.txt bench/verify/zstd/ZstdFseHuffContract.txt bench/verify/zstd/ZstdSeqFrameContract.txt; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/zstd/check-zstd-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite zstd; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/zstd/ZstdFseHuffProof.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/zstd/ZstdSeqFrameProof.lean; \
 	./bench/verify/zstd/test-zstd-mutants.aln --lean "$$LEAN_BIN"
@@ -2755,10 +2755,10 @@ verify-codec: build/alien-compiler build/alien build/alien-lean build/alien-run
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-codec requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(CODEC_LEAN_FILES) bench/verify/codec/codec_roots.txt bench/verify/codec/check-codec-extraction.aln bench/verify/codec/test-codec-mutants.aln; do \
+	for req in $(CODEC_LEAN_FILES) bench/verify/codec/codec_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/codec/test-codec-mutants.aln; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/codec/check-codec-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite codec; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/codec/CodecEmitExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/codec/CodecEmitProof.lean; \
 	./bench/verify/codec/test-codec-mutants.aln --lean "$$LEAN_BIN"
@@ -2776,10 +2776,10 @@ verify-f32-math: build/alien-compiler build/alien build/alien-lean build/alien-r
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-f32-math requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(F32_MATH_LEAN_FILES) bench/verify/f32_math/f32_math_roots.txt bench/verify/f32_math/check-f32-math-extraction.aln bench/verify/f32_math/test-f32-math-mutants.aln; do \
+	for req in $(F32_MATH_LEAN_FILES) bench/verify/f32_math/f32_math_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/f32_math/test-f32-math-mutants.aln; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/f32_math/check-f32-math-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite f32-math; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/f32_math/F32MathExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/f32_math/F32MathProof.lean; \
 	./bench/verify/f32_math/test-f32-math-mutants.aln --lean "$$LEAN_BIN"
@@ -2807,10 +2807,10 @@ verify-swiss-map: build/alien-compiler build/alien build/alien-lean build/alien-
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-swiss-map requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(SWISS_MAP_LEAN_FILES) bench/verify/swiss_map/swiss_roots.txt bench/verify/swiss_map/check-swiss-extraction.aln bench/verify/run-mutants.aln bench/verify/swiss_map/mutants.sexp; do \
+	for req in $(SWISS_MAP_LEAN_FILES) bench/verify/swiss_map/swiss_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/swiss_map/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/swiss_map/check-swiss-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite swiss-map; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/swiss_map/SwissMapExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/swiss_map/SwissMapProof.lean; \
 	./bench/verify/run-mutants.aln --suite swiss --lean "$$LEAN_BIN"
@@ -2829,10 +2829,10 @@ verify-wire-checked: build/alien-compiler build/alien build/alien-lean build/ali
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-wire-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(WIRE_CHECKED_LEAN_FILES) bench/verify/wire_checked/wire_roots.txt bench/verify/wire_checked/check-wire-extraction.aln bench/verify/run-mutants.aln bench/verify/wire_checked/mutants.sexp; do \
+	for req in $(WIRE_CHECKED_LEAN_FILES) bench/verify/wire_checked/wire_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/wire_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/wire_checked/check-wire-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite wire-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/wire_checked/WireCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/wire_checked/WireCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite wire --lean "$$LEAN_BIN" --jobs $(WIRE_MUTANT_JOBS)
@@ -2850,10 +2850,10 @@ verify-dns-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-dns-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(DNS_CHECKED_LEAN_FILES) bench/verify/dns_checked/dns_roots.txt bench/verify/dns_checked/check-dns-extraction.aln bench/verify/run-mutants.aln bench/verify/dns_checked/mutants.sexp; do \
+	for req in $(DNS_CHECKED_LEAN_FILES) bench/verify/dns_checked/dns_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/dns_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/dns_checked/check-dns-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite dns-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/dns_checked/DnsCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/dns_checked/DnsCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite dns --lean "$$LEAN_BIN" --jobs 8
@@ -2871,10 +2871,10 @@ verify-ws-checked: build/alien-compiler build/alien build/alien-lean build/alien
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-ws-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(WS_CHECKED_LEAN_FILES) bench/verify/ws_checked/ws_roots.txt bench/verify/ws_checked/check-ws-extraction.aln bench/verify/run-mutants.aln bench/verify/ws_checked/mutants.sexp; do \
+	for req in $(WS_CHECKED_LEAN_FILES) bench/verify/ws_checked/ws_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/ws_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/ws_checked/check-ws-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite ws-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/ws_checked/WsCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/ws_checked/WsCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite ws --lean "$$LEAN_BIN" --jobs 8
@@ -2893,10 +2893,10 @@ verify-asn1-checked: build/alien-compiler build/alien build/alien-lean build/ali
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-asn1-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(ASN1_CHECKED_LEAN_FILES) bench/verify/asn1_checked/asn1_roots.txt bench/verify/asn1_checked/check-asn1-extraction.aln bench/verify/run-mutants.aln bench/verify/asn1_checked/mutants.sexp; do \
+	for req in $(ASN1_CHECKED_LEAN_FILES) bench/verify/asn1_checked/asn1_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/asn1_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/asn1_checked/check-asn1-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite asn1-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/asn1_checked/Asn1CheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/asn1_checked/Asn1CheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite asn1 --lean "$$LEAN_BIN" --jobs $(ASN1_MUTANT_JOBS)
@@ -2915,10 +2915,10 @@ verify-quic-checked: build/alien-compiler build/alien build/alien-lean build/ali
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-quic-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(QUIC_CHECKED_LEAN_FILES) bench/verify/quic_checked/quic_roots.txt bench/verify/quic_checked/check-quic-extraction.aln bench/verify/run-mutants.aln bench/verify/quic_checked/mutants.sexp; do \
+	for req in $(QUIC_CHECKED_LEAN_FILES) bench/verify/quic_checked/quic_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/quic_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/quic_checked/check-quic-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite quic-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/quic_checked/QuicCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/quic_checked/QuicCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite quic --lean "$$LEAN_BIN" --jobs $(QUIC_MUTANT_JOBS)
@@ -2937,10 +2937,10 @@ verify-tls13-checked: build/alien-compiler build/alien build/alien-lean build/al
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-tls13-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(TLS13_CHECKED_LEAN_FILES) bench/verify/tls13_checked/tls13_roots.txt bench/verify/tls13_checked/check-tls13-extraction.aln bench/verify/run-mutants.aln bench/verify/tls13_checked/mutants.sexp; do \
+	for req in $(TLS13_CHECKED_LEAN_FILES) bench/verify/tls13_checked/tls13_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/tls13_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/tls13_checked/check-tls13-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite tls13-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/tls13_checked/Tls13CheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/tls13_checked/Tls13CheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite tls13 --lean "$$LEAN_BIN" --jobs $(TLS13_MUTANT_JOBS)
@@ -2959,10 +2959,10 @@ verify-http2-checked: build/alien-compiler build/alien build/alien-lean build/al
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-http2-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(HTTP2_CHECKED_LEAN_FILES) bench/verify/http2_checked/http2_roots.txt bench/verify/http2_checked/check-http2-extraction.aln bench/verify/run-mutants.aln bench/verify/http2_checked/mutants.sexp; do \
+	for req in $(HTTP2_CHECKED_LEAN_FILES) bench/verify/http2_checked/http2_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/http2_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/http2_checked/check-http2-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite http2-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/http2_checked/Http2CheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/http2_checked/Http2CheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite http2 --lean "$$LEAN_BIN" --jobs $(HTTP2_MUTANT_JOBS)
@@ -2981,10 +2981,10 @@ verify-cbor-checked: build/alien-compiler build/alien build/alien-lean build/ali
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-cbor-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(CBOR_CHECKED_LEAN_FILES) bench/verify/cbor_checked/cbor_roots.txt bench/verify/cbor_checked/check-cbor-extraction.aln bench/verify/run-mutants.aln bench/verify/cbor_checked/mutants.sexp; do \
+	for req in $(CBOR_CHECKED_LEAN_FILES) bench/verify/cbor_checked/cbor_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/cbor_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/cbor_checked/check-cbor-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite cbor-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/cbor_checked/CborCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/cbor_checked/CborCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite cbor --lean "$$LEAN_BIN" --jobs $(CBOR_MUTANT_JOBS)
@@ -3003,10 +3003,10 @@ verify-proto-checked: build/alien-compiler build/alien build/alien-lean build/al
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-proto-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(PROTO_CHECKED_LEAN_FILES) bench/verify/proto_checked/proto_roots.txt bench/verify/proto_checked/check-proto-extraction.aln bench/verify/run-mutants.aln bench/verify/proto_checked/mutants.sexp; do \
+	for req in $(PROTO_CHECKED_LEAN_FILES) bench/verify/proto_checked/proto_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/proto_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/proto_checked/check-proto-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite proto-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/proto_checked/ProtoCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/proto_checked/ProtoCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite proto --lean "$$LEAN_BIN" --jobs $(PROTO_MUTANT_JOBS)
@@ -3025,10 +3025,10 @@ verify-msgpack-checked: build/alien-compiler build/alien build/alien-lean build/
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-msgpack-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(MSGPACK_CHECKED_LEAN_FILES) bench/verify/msgpack_checked/msgpack_roots.txt bench/verify/msgpack_checked/check-msgpack-extraction.aln bench/verify/run-mutants.aln bench/verify/msgpack_checked/mutants.sexp; do \
+	for req in $(MSGPACK_CHECKED_LEAN_FILES) bench/verify/msgpack_checked/msgpack_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/msgpack_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/msgpack_checked/check-msgpack-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite msgpack-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/msgpack_checked/MsgpackCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/msgpack_checked/MsgpackCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite msgpack --lean "$$LEAN_BIN" --jobs $(MSGPACK_MUTANT_JOBS)
@@ -3047,10 +3047,10 @@ verify-jwt-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-jwt-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(JWT_CHECKED_LEAN_FILES) bench/verify/jwt_checked/jwt_roots.txt bench/verify/jwt_checked/check-jwt-extraction.aln bench/verify/run-mutants.aln bench/verify/jwt_checked/mutants.sexp; do \
+	for req in $(JWT_CHECKED_LEAN_FILES) bench/verify/jwt_checked/jwt_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/jwt_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/jwt_checked/check-jwt-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite jwt-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/jwt_checked/JwtCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/jwt_checked/JwtCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite jwt --lean "$$LEAN_BIN" --jobs $(JWT_MUTANT_JOBS)
@@ -3071,10 +3071,10 @@ verify-http1-checked: build/alien-compiler build/alien build/alien-lean build/al
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-http1-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(HTTP1_CHECKED_LEAN_FILES) bench/verify/http1_checked/http1_roots.txt bench/verify/http1_checked/check-http1-extraction.aln bench/verify/run-mutants.aln bench/verify/http1_checked/mutants.sexp; do \
+	for req in $(HTTP1_CHECKED_LEAN_FILES) bench/verify/http1_checked/http1_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/http1_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/http1_checked/check-http1-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite http1-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/http1_checked/Http1CheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/http1_checked/Http1CheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite http1 --lean "$$LEAN_BIN" --jobs $(HTTP1_MUTANT_JOBS)
@@ -3093,10 +3093,10 @@ verify-uri-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-uri-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(URI_CHECKED_LEAN_FILES) bench/verify/uri_checked/uri_roots.txt bench/verify/uri_checked/check-uri-extraction.aln bench/verify/run-mutants.aln bench/verify/uri_checked/mutants.sexp; do \
+	for req in $(URI_CHECKED_LEAN_FILES) bench/verify/uri_checked/uri_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/uri_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/uri_checked/check-uri-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite uri-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/uri_checked/UriCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/uri_checked/UriCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite uri --lean "$$LEAN_BIN" --jobs $(URI_MUTANT_JOBS)
@@ -3115,10 +3115,10 @@ verify-pem-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-pem-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(PEM_CHECKED_LEAN_FILES) bench/verify/pem_checked/pem_roots.txt bench/verify/pem_checked/check-pem-extraction.aln bench/verify/run-mutants.aln bench/verify/pem_checked/mutants.sexp; do \
+	for req in $(PEM_CHECKED_LEAN_FILES) bench/verify/pem_checked/pem_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/pem_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/pem_checked/check-pem-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite pem-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/pem_checked/PemCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/pem_checked/PemCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite pem --lean "$$LEAN_BIN" --jobs $(PEM_MUTANT_JOBS)
@@ -3137,10 +3137,10 @@ verify-x509-checked: build/alien-compiler build/alien build/alien-lean build/ali
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-x509-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(X509_CHECKED_LEAN_FILES) bench/verify/x509_checked/x509_roots.txt bench/verify/x509_checked/check-x509-extraction.aln bench/verify/run-mutants.aln bench/verify/x509_checked/mutants.sexp; do \
+	for req in $(X509_CHECKED_LEAN_FILES) bench/verify/x509_checked/x509_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/x509_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/x509_checked/check-x509-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite x509-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/x509_checked/X509CheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/x509_checked/X509CheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite x509 --lean "$$LEAN_BIN" --jobs $(X509_MUTANT_JOBS)
@@ -3159,10 +3159,10 @@ verify-cose-checked: build/alien-compiler build/alien build/alien-lean build/ali
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-cose-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(COSE_CHECKED_LEAN_FILES) bench/verify/cose_checked/cose_roots.txt bench/verify/cose_checked/check-cose-extraction.aln bench/verify/run-mutants.aln bench/verify/cose_checked/mutants.sexp; do \
+	for req in $(COSE_CHECKED_LEAN_FILES) bench/verify/cose_checked/cose_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/cose_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/cose_checked/check-cose-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite cose-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/cose_checked/CoseCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/cose_checked/CoseCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite cose --lean "$$LEAN_BIN" --jobs $(COSE_MUTANT_JOBS)
@@ -3181,10 +3181,10 @@ verify-multipart-checked: build/alien-compiler build/alien build/alien-lean buil
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-multipart-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(MULTIPART_CHECKED_LEAN_FILES) bench/verify/multipart_checked/multipart_roots.txt bench/verify/multipart_checked/check-multipart-extraction.aln bench/verify/run-mutants.aln bench/verify/multipart_checked/mutants.sexp; do \
+	for req in $(MULTIPART_CHECKED_LEAN_FILES) bench/verify/multipart_checked/multipart_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/multipart_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/multipart_checked/check-multipart-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite multipart-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/multipart_checked/MultipartCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/multipart_checked/MultipartCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite multipart --lean "$$LEAN_BIN" --jobs $(MULTIPART_MUTANT_JOBS)
@@ -3203,10 +3203,10 @@ verify-ssh-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-ssh-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(SSH_CHECKED_LEAN_FILES) bench/verify/ssh_checked/ssh_roots.txt bench/verify/ssh_checked/check-ssh-extraction.aln bench/verify/run-mutants.aln bench/verify/ssh_checked/mutants.sexp; do \
+	for req in $(SSH_CHECKED_LEAN_FILES) bench/verify/ssh_checked/ssh_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/ssh_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/ssh_checked/check-ssh-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite ssh-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/ssh_checked/SshCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/ssh_checked/SshCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite ssh --lean "$$LEAN_BIN" --jobs $(SSH_MUTANT_JOBS)
@@ -3225,10 +3225,10 @@ verify-elf-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-elf-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(ELF_CHECKED_LEAN_FILES) bench/verify/elf_checked/elf_roots.txt bench/verify/elf_checked/check-elf-extraction.aln bench/verify/run-mutants.aln bench/verify/elf_checked/mutants.sexp; do \
+	for req in $(ELF_CHECKED_LEAN_FILES) bench/verify/elf_checked/elf_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/elf_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/elf_checked/check-elf-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite elf-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/elf_checked/ElfCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/elf_checked/ElfCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite elf --lean "$$LEAN_BIN" --jobs $(ELF_MUTANT_JOBS)
@@ -3247,10 +3247,10 @@ verify-png-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-png-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(PNG_CHECKED_LEAN_FILES) bench/verify/png_checked/png_roots.txt bench/verify/png_checked/check-png-extraction.aln bench/verify/run-mutants.aln bench/verify/png_checked/mutants.sexp; do \
+	for req in $(PNG_CHECKED_LEAN_FILES) bench/verify/png_checked/png_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/png_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/png_checked/check-png-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite png-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/png_checked/PngCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/png_checked/PngCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite png --lean "$$LEAN_BIN" --jobs $(PNG_MUTANT_JOBS) --fuzz-iters 500000
@@ -3269,10 +3269,10 @@ verify-tar-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-tar-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(TAR_CHECKED_LEAN_FILES) bench/verify/tar_checked/tar_roots.txt bench/verify/tar_checked/check-tar-extraction.aln bench/verify/run-mutants.aln bench/verify/tar_checked/mutants.sexp; do \
+	for req in $(TAR_CHECKED_LEAN_FILES) bench/verify/tar_checked/tar_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/tar_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/tar_checked/check-tar-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite tar-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/tar_checked/TarCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/tar_checked/TarCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite tar --lean "$$LEAN_BIN" --jobs $(TAR_MUTANT_JOBS)
@@ -3291,10 +3291,10 @@ verify-zip-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-zip-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(ZIP_CHECKED_LEAN_FILES) bench/verify/zip_checked/zip_roots.txt bench/verify/zip_checked/check-zip-extraction.aln bench/verify/run-mutants.aln bench/verify/zip_checked/mutants.sexp; do \
+	for req in $(ZIP_CHECKED_LEAN_FILES) bench/verify/zip_checked/zip_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/zip_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/zip_checked/check-zip-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite zip-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/zip_checked/ZipCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/zip_checked/ZipCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite zip --lean "$$LEAN_BIN" --jobs $(ZIP_MUTANT_JOBS)
@@ -3313,10 +3313,10 @@ verify-gzip-checked: build/alien-compiler build/alien build/alien-lean build/ali
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-gzip-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(GZIP_CHECKED_LEAN_FILES) bench/verify/gzip_checked/gzip_roots.txt bench/verify/gzip_checked/check-gzip-extraction.aln bench/verify/run-mutants.aln bench/verify/gzip_checked/mutants.sexp; do \
+	for req in $(GZIP_CHECKED_LEAN_FILES) bench/verify/gzip_checked/gzip_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/gzip_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/gzip_checked/check-gzip-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite gzip-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/gzip_checked/GzipCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/gzip_checked/GzipCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite gzip --lean "$$LEAN_BIN" --jobs $(GZIP_MUTANT_JOBS) --fuzz-iters 500000
@@ -3335,10 +3335,10 @@ verify-bmp-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-bmp-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(BMP_CHECKED_LEAN_FILES) bench/verify/bmp_checked/bmp_roots.txt bench/verify/bmp_checked/check-bmp-extraction.aln bench/verify/run-mutants.aln bench/verify/bmp_checked/mutants.sexp; do \
+	for req in $(BMP_CHECKED_LEAN_FILES) bench/verify/bmp_checked/bmp_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/bmp_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/bmp_checked/check-bmp-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite bmp-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/bmp_checked/BmpCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/bmp_checked/BmpCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite bmp --lean "$$LEAN_BIN" --jobs $(BMP_MUTANT_JOBS) --fuzz-iters 500000
@@ -3357,10 +3357,10 @@ verify-xz-checked: build/alien-compiler build/alien build/alien-lean build/alien
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-xz-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(XZ_CHECKED_LEAN_FILES) bench/verify/xz_checked/xz_roots.txt bench/verify/xz_checked/check-xz-extraction.aln bench/verify/run-mutants.aln bench/verify/xz_checked/mutants.sexp; do \
+	for req in $(XZ_CHECKED_LEAN_FILES) bench/verify/xz_checked/xz_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/xz_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/xz_checked/check-xz-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite xz-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/xz_checked/XzCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/xz_checked/XzCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite xz --lean "$$LEAN_BIN" --jobs $(XZ_MUTANT_JOBS) --fuzz-iters 500000
@@ -3400,10 +3400,10 @@ verify-gif-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-gif-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(GIF_CHECKED_LEAN_FILES) bench/verify/gif_checked/gif_roots.txt bench/verify/gif_checked/check-gif-extraction.aln bench/verify/run-mutants.aln bench/verify/gif_checked/mutants.sexp; do \
+	for req in $(GIF_CHECKED_LEAN_FILES) bench/verify/gif_checked/gif_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/gif_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/gif_checked/check-gif-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite gif-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/gif_checked/GifCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/gif_checked/GifCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite gif --lean "$$LEAN_BIN" --jobs $(GIF_MUTANT_JOBS) --fuzz-iters 500000
@@ -3422,10 +3422,10 @@ verify-wav-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-wav-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(WAV_CHECKED_LEAN_FILES) bench/verify/wav_checked/wav_roots.txt bench/verify/wav_checked/check-wav-extraction.aln bench/verify/run-mutants.aln bench/verify/wav_checked/mutants.sexp; do \
+	for req in $(WAV_CHECKED_LEAN_FILES) bench/verify/wav_checked/wav_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/wav_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/wav_checked/check-wav-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite wav-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/wav_checked/WavCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/wav_checked/WavCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite wav --lean "$$LEAN_BIN" --jobs $(WAV_MUTANT_JOBS) --fuzz-iters 500000
@@ -3444,10 +3444,10 @@ verify-webp-checked: build/alien-compiler build/alien build/alien-lean build/ali
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-webp-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(WEBP_CHECKED_LEAN_FILES) bench/verify/webp_checked/webp_roots.txt bench/verify/webp_checked/check-webp-extraction.aln bench/verify/run-mutants.aln bench/verify/webp_checked/mutants.sexp; do \
+	for req in $(WEBP_CHECKED_LEAN_FILES) bench/verify/webp_checked/webp_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/webp_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/webp_checked/check-webp-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite webp-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/webp_checked/WebpCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/webp_checked/WebpCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite webp --lean "$$LEAN_BIN" --jobs $(WEBP_MUTANT_JOBS) --fuzz-iters 500000
@@ -3466,10 +3466,10 @@ verify-zstd-checked: build/alien-compiler build/alien build/alien-lean build/ali
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-zstd-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(ZSTD_CHECKED_LEAN_FILES) bench/verify/zstd_checked/zstd_roots.txt bench/verify/zstd_checked/check-zstd-extraction.aln bench/verify/run-mutants.aln bench/verify/zstd_checked/mutants.sexp; do \
+	for req in $(ZSTD_CHECKED_LEAN_FILES) bench/verify/zstd_checked/zstd_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/zstd_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/zstd_checked/check-zstd-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite zstd-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/zstd_checked/ZstdCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/zstd_checked/ZstdCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite zstd --lean "$$LEAN_BIN" --jobs $(ZSTD_MUTANT_JOBS) --fuzz-iters 500000
@@ -3488,10 +3488,10 @@ verify-lz4-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-lz4-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(LZ4_CHECKED_LEAN_FILES) bench/verify/lz4_checked/lz4_roots.txt bench/verify/lz4_checked/check-lz4-extraction.aln bench/verify/run-mutants.aln bench/verify/lz4_checked/mutants.sexp; do \
+	for req in $(LZ4_CHECKED_LEAN_FILES) bench/verify/lz4_checked/lz4_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/lz4_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/lz4_checked/check-lz4-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite lz4-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/lz4_checked/Lz4CheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/lz4_checked/Lz4CheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite lz4 --lean "$$LEAN_BIN" --jobs $(LZ4_MUTANT_JOBS) --fuzz-iters 500000
@@ -3510,10 +3510,10 @@ verify-flac-checked: build/alien-compiler build/alien build/alien-lean build/ali
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-flac-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(FLAC_CHECKED_LEAN_FILES) bench/verify/flac_checked/flac_roots.txt bench/verify/flac_checked/check-flac-extraction.aln bench/verify/run-mutants.aln bench/verify/flac_checked/mutants.sexp; do \
+	for req in $(FLAC_CHECKED_LEAN_FILES) bench/verify/flac_checked/flac_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/flac_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/flac_checked/check-flac-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite flac-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/flac_checked/FlacCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/flac_checked/FlacCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite flac --lean "$$LEAN_BIN" --jobs $(FLAC_MUTANT_JOBS) --fuzz-iters 500000
@@ -3532,10 +3532,10 @@ verify-jpeg-checked: build/alien-compiler build/alien build/alien-lean build/ali
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-jpeg-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(JPEG_CHECKED_LEAN_FILES) bench/verify/jpeg_checked/jpeg_roots.txt bench/verify/jpeg_checked/check-jpeg-extraction.aln bench/verify/run-mutants.aln bench/verify/jpeg_checked/mutants.sexp; do \
+	for req in $(JPEG_CHECKED_LEAN_FILES) bench/verify/jpeg_checked/jpeg_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/jpeg_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/jpeg_checked/check-jpeg-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite jpeg-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/jpeg_checked/JpegCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/jpeg_checked/JpegCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite jpeg --lean "$$LEAN_BIN" --jobs $(JPEG_MUTANT_JOBS) --fuzz-iters 500000
@@ -3554,10 +3554,10 @@ verify-bzip2-checked: build/alien-compiler build/alien build/alien-lean build/al
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-bzip2-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(BZIP2_CHECKED_LEAN_FILES) bench/verify/bzip2_checked/bzip2_roots.txt bench/verify/bzip2_checked/check-bzip2-extraction.aln bench/verify/run-mutants.aln bench/verify/bzip2_checked/mutants.sexp; do \
+	for req in $(BZIP2_CHECKED_LEAN_FILES) bench/verify/bzip2_checked/bzip2_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/bzip2_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/bzip2_checked/check-bzip2-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite bzip2-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/bzip2_checked/Bzip2CheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/bzip2_checked/Bzip2CheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite bzip2 --lean "$$LEAN_BIN" --jobs $(BZIP2_MUTANT_JOBS) --fuzz-iters 500000
@@ -3576,10 +3576,10 @@ verify-ttf-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-ttf-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(TTF_CHECKED_LEAN_FILES) bench/verify/ttf_checked/ttf_roots.txt bench/verify/ttf_checked/check-ttf-extraction.aln bench/verify/run-mutants.aln bench/verify/ttf_checked/mutants.sexp; do \
+	for req in $(TTF_CHECKED_LEAN_FILES) bench/verify/ttf_checked/ttf_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/ttf_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/ttf_checked/check-ttf-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite ttf-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/ttf_checked/TtfCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/ttf_checked/TtfCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite ttf --lean "$$LEAN_BIN" --jobs $(TTF_MUTANT_JOBS) --fuzz-iters 500000
@@ -3598,10 +3598,10 @@ verify-pe-checked: build/alien-compiler build/alien build/alien-lean build/alien
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-pe-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(PE_CHECKED_LEAN_FILES) bench/verify/pe_checked/pe_roots.txt bench/verify/pe_checked/check-pe-extraction.aln bench/verify/run-mutants.aln bench/verify/pe_checked/mutants.sexp; do \
+	for req in $(PE_CHECKED_LEAN_FILES) bench/verify/pe_checked/pe_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/pe_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/pe_checked/check-pe-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite pe-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/pe_checked/PeCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/pe_checked/PeCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite pe --lean "$$LEAN_BIN" --jobs $(PE_MUTANT_JOBS) --fuzz-iters 500000
@@ -3620,10 +3620,10 @@ verify-snappy-checked: build/alien-compiler build/alien build/alien-lean build/a
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-snappy-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(SNAPPY_CHECKED_LEAN_FILES) bench/verify/snappy_checked/snappy_roots.txt bench/verify/snappy_checked/check-snappy-extraction.aln bench/verify/run-mutants.aln bench/verify/snappy_checked/mutants.sexp; do \
+	for req in $(SNAPPY_CHECKED_LEAN_FILES) bench/verify/snappy_checked/snappy_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/snappy_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/snappy_checked/check-snappy-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite snappy-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/snappy_checked/SnappyCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/snappy_checked/SnappyCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite snappy --lean "$$LEAN_BIN" --jobs $(SNAPPY_MUTANT_JOBS) --fuzz-iters 500000
@@ -3642,10 +3642,10 @@ verify-macho-checked: build/alien-compiler build/alien build/alien-lean build/al
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-macho-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(MACHO_CHECKED_LEAN_FILES) bench/verify/macho_checked/macho_roots.txt bench/verify/macho_checked/check-macho-extraction.aln bench/verify/run-mutants.aln bench/verify/macho_checked/mutants.sexp; do \
+	for req in $(MACHO_CHECKED_LEAN_FILES) bench/verify/macho_checked/macho_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/macho_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/macho_checked/check-macho-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite macho-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/macho_checked/MachoCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/macho_checked/MachoCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite macho --lean "$$LEAN_BIN" --jobs $(MACHO_MUTANT_JOBS) --fuzz-iters 500000
@@ -3664,10 +3664,10 @@ verify-sqlite-checked: build/alien-compiler build/alien build/alien-lean build/a
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-sqlite-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(SQLITE_CHECKED_LEAN_FILES) bench/verify/sqlite_checked/sqlite_roots.txt bench/verify/sqlite_checked/check-sqlite-extraction.aln bench/verify/run-mutants.aln bench/verify/sqlite_checked/mutants.sexp; do \
+	for req in $(SQLITE_CHECKED_LEAN_FILES) bench/verify/sqlite_checked/sqlite_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/run-mutants.aln bench/verify/sqlite_checked/mutants.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/sqlite_checked/check-sqlite-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite sqlite-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/sqlite_checked/SqliteCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/sqlite_checked/SqliteCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite sqlite --lean "$$LEAN_BIN" --jobs $(SQLITE_MUTANT_JOBS) --fuzz-iters 500000
@@ -3686,10 +3686,10 @@ verify-ogg-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-ogg-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(OGG_CHECKED_LEAN_FILES) bench/verify/ogg_checked/ogg_roots.txt bench/verify/ogg_checked/check-ogg-extraction.aln bench/verify/ogg_checked/test-ogg-mutants.aln; do \
+	for req in $(OGG_CHECKED_LEAN_FILES) bench/verify/ogg_checked/ogg_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/ogg_checked/test-ogg-mutants.aln; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/ogg_checked/check-ogg-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite ogg-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/ogg_checked/OggCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/ogg_checked/OggCheckedProof.lean; \
 	./bench/verify/ogg_checked/test-ogg-mutants.aln --lean "$$LEAN_BIN" --jobs $(OGG_MUTANT_JOBS) --fuzz-iters 500000
@@ -3708,10 +3708,10 @@ verify-mp4-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-mp4-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(MP4_CHECKED_LEAN_FILES) bench/verify/mp4_checked/mp4_roots.txt bench/verify/mp4_checked/check-mp4-extraction.aln bench/verify/mp4_checked/test-mp4-mutants.aln; do \
+	for req in $(MP4_CHECKED_LEAN_FILES) bench/verify/mp4_checked/mp4_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/mp4_checked/test-mp4-mutants.aln; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/mp4_checked/check-mp4-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite mp4-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/mp4_checked/Mp4CheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/mp4_checked/Mp4CheckedProof.lean; \
 	./bench/verify/mp4_checked/test-mp4-mutants.aln --lean "$$LEAN_BIN" --jobs $(MP4_MUTANT_JOBS) --fuzz-iters 500000
@@ -3730,10 +3730,10 @@ verify-pcap-checked: build/alien-compiler build/alien build/alien-lean build/ali
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-pcap-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(PCAP_CHECKED_LEAN_FILES) bench/verify/pcap_checked/pcap_roots.txt bench/verify/pcap_checked/check-pcap-extraction.aln bench/verify/pcap_checked/test-pcap-mutants.aln; do \
+	for req in $(PCAP_CHECKED_LEAN_FILES) bench/verify/pcap_checked/pcap_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/pcap_checked/test-pcap-mutants.aln; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/pcap_checked/check-pcap-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite pcap-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/pcap_checked/PcapCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/pcap_checked/PcapCheckedProof.lean; \
 	./bench/verify/pcap_checked/test-pcap-mutants.aln --lean "$$LEAN_BIN" --jobs $(PCAP_MUTANT_JOBS) --fuzz-iters 500000
@@ -3752,10 +3752,10 @@ verify-net-pkt-checked: build/alien-compiler build/alien build/alien-lean build/
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-net-pkt-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
-	for req in $(NET_PKT_CHECKED_LEAN_FILES) bench/verify/net_pkt_checked/net_pkt_roots.txt bench/verify/net_pkt_checked/check-net-pkt-extraction.aln bench/verify/net_pkt_checked/test-net-pkt-mutants.aln; do \
+	for req in $(NET_PKT_CHECKED_LEAN_FILES) bench/verify/net_pkt_checked/net_pkt_roots.txt bench/verify/check-lean-extraction.aln bench/verify/extraction_manifest.txt bench/verify/net_pkt_checked/test-net-pkt-mutants.aln; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	./bench/verify/net_pkt_checked/check-net-pkt-extraction.aln --check; \
+	./bench/verify/check-lean-extraction.aln --suite net-pkt-checked; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/net_pkt_checked/NetPktCheckedExtracted.lean; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/net_pkt_checked/NetPktCheckedProof.lean; \
 	./bench/verify/net_pkt_checked/test-net-pkt-mutants.aln --lean "$$LEAN_BIN" --jobs $(NET_PKT_MUTANT_JOBS) --fuzz-iters 500000
@@ -3834,7 +3834,7 @@ verify-db: build/alien-compiler build/alien build/alien-lean build/alien-verify 
 	[ -f bench/verify/db/AlienDbExtractedContract.txt ] || { echo "ERROR: missing bench/verify/db/AlienDbExtractedContract.txt" >&2; exit 1; }; \
 	build/alien --strict-types --caps none --file tests/db/verify_txns.aln --verify-native --json; \
 	build/alien --strict-types --caps none --file tests/db/verify_txns.aln --verify --json; \
-	./bench/verify/db/check-db-extraction.aln --check; \
+	./bench/verify/run_verify.aln --check-crypto-extraction AlienDbExtracted; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/db/AlienDbSafety.lean; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/db/AlienDbExtractedProof.lean
 

@@ -130,7 +130,7 @@ build/alien -O2 --lib-dir lib --file tests/db/graph_test.aln --run main
 build/alien --strict-types --caps none --file tests/db/verify_txns.aln --verify-native --json
 build/alien --strict-types --caps none --file tests/db/verify_txns.aln --verify --json
 build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/db/AlienDbSafety.lean
-./bench/verify/db/check-db-extraction.aln --check   # 0-drift gate: AlienDbExtracted.lean == fresh alien-lean output
+./bench/verify/run_verify.aln --check-crypto-extraction AlienDbExtracted   # 0-drift gate: AlienDbExtracted.lean == fresh alien-lean output
 build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/db/AlienDbExtractedProof.lean
 
 # 7. Native -O2 relational, AlienGraph entity-link, and 8-shard ACR benchmarks

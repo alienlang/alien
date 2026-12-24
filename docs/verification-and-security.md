@@ -769,7 +769,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Files:** 3
   - **Public Theorems:** 424
   - **Total Theorems:** 626
-  - **Make Target / Notes:** `make verify-db` (via `verify-domains`; `AlienDbSafety.lean` 356 public / 510 total + `AlienDbExtractedProof.lean` 68 public / 116 total, imports `AlienPrelude.lean`, frozen `AlienDbSafetyContract.txt` & `AlienDbExtractedContract.txt` verified in a clean Lean scope, extracted/prelude shadow rejection, and [`check-db-extraction.aln`](../bench/verify/db/check-db-extraction.aln) 0-drift gate; regenerate via `./bench/verify/run_verify.aln --db-extract`)
+  - **Make Target / Notes:** `make verify-db` (via `verify-domains`; `AlienDbSafety.lean` 356 public / 510 total + `AlienDbExtractedProof.lean` 68 public / 116 total, imports `AlienPrelude.lean`, frozen `AlienDbSafetyContract.txt` & `AlienDbExtractedContract.txt` verified in a clean Lean scope, extracted/prelude shadow rejection, and [`run_verify.aln --check-crypto-extraction AlienDbExtracted`](../bench/verify/run_verify.aln) 0-drift gate; regenerate via `./bench/verify/run_verify.aln --db-extract`)
 - **AlienDB Mobile Safety & Convergence:**
   - **Directory / Files:** [`bench/verify/db_mobile/`](../bench/verify/db_mobile/) ([`DbMobileExtracted.lean`](../bench/verify/db_mobile/DbMobileExtracted.lean), [`DbMobileExtractedProof.lean`](../bench/verify/db_mobile/DbMobileExtractedProof.lean), [`DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean))
   - **Files:** 3
@@ -1211,7 +1211,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-codec` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 22 roots from
     [`lib/codec_emit.aln`](../lib/codec_emit.aln) via
-    [`check-codec-extraction.aln`](../bench/verify/codec/check-codec-extraction.aln), Init-only Lean 4.36.0
+    [`check-lean-extraction.aln --suite codec`](../bench/verify/check-lean-extraction.aln), Init-only Lean 4.36.0
     proofs covering exact LZ4 block wire-byte round-trip (`lz4_wire_roundtrip_exact`), standalone
     multi-token exact size & 67,107,129-byte bound (`extracted_lz4_size_exact_and_bounded`), periodic
     overlapping match equivalence, extension-byte continuation non-zero lemma, 61-bit fixnum no-wrap
@@ -1378,7 +1378,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-f32-math` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 12 production Ziv roots from
     [`lib/f32_math.aln`](../lib/f32_math.aln) via
-    [`check-f32-math-extraction.aln`](../bench/verify/f32_math/check-f32-math-extraction.aln), Init-only
+    [`check-lean-extraction.aln --suite f32-math`](../bench/verify/check-lean-extraction.aln), Init-only
     Lean 4.36.0 proofs covering 3-binade Ziv midpoint soundness including lower-binade ULP halving
     (`ziv_rounding_soundness_across_binades`, `ziv_scalar_bits_select_refines_rne`,
     `ziv_dual_select_refines_rne_across_binades`), 100% `#print axioms`-audited, plus 19/19 real-production
@@ -1393,7 +1393,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-swiss-map` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 29 single-source production
     roots from [`lib/swiss_map.aln`](../lib/swiss_map.aln) via
-    [`check-swiss-extraction.aln`](../bench/verify/swiss_map/check-swiss-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite swiss-map`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs covering 61-bit SplitMix61 hash bijectivity (`swiss_hash_bijective`), exact sentinel tag
     pinning (`ctrl_sentinels_pinned`), control-byte partition and MSB availability
     (`ctrl_states_disjoint_partition`, `ctrl_msb_iff_avail`), extracted 16-bit mask combinators and
@@ -1419,7 +1419,7 @@ promotion into `.github/workflows/multi-target.yml`).
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 55 production roots from
     [`lib/wasm_checked.aln`](../lib/wasm_checked.aln) and
     [`lib/hpack_checked.aln`](../lib/hpack_checked.aln) via
-    [`check-wire-extraction.aln`](../bench/verify/wire_checked/check-wire-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite wire-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs covering 5-byte-bounded Wasm32 LEB128 u32/s32 size bounds, round-trip, overlong/5th-byte
     rejection, and arbitrary-byte decode soundness (`wasm_leb_u32_size_bounds`, `wasm_leb_u32_roundtrip`,
     `wasm_leb_u32_rejects_overlong`, `wasm_leb_u32_decode_sound`, `wasm_leb_s32_roundtrip`,
@@ -1447,7 +1447,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-dns-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 57 production roots from
     [`lib/dns_checked.aln`](../lib/dns_checked.aln) reusing `codec_emit/check-lit-span` via
-    [`check-dns-extraction.aln`](../bench/verify/dns_checked/check-dns-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite dns-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs covering label-tag classification (`dns_label_tag_partition`), 12-byte header round-trip,
     checked emitter, truncation, bounds, strict-Z, and minimum-bytes guards (`dns_header_roundtrip`,
     `dns_emit_header_checked_sound`, `dns_header_truncation_fail_closed`, `dns_header_read_bounds`,
@@ -1482,7 +1482,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-ws-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 27 production roots from
     [`lib/ws_checked.aln`](../lib/ws_checked.aln) reusing `codec_emit/check-lit-span` via
-    [`check-ws-extraction.aln`](../bench/verify/ws_checked/check-ws-extraction.aln), Init-only Lean 4.36.0
+    [`check-lean-extraction.aln --suite ws-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean 4.36.0
     proofs covering opcode allowlist, control-opcode characterization, full 3-bit RSV negotiation subset
     iff, and RFC 6455 + IANA close-code allowlist completeness (`ws_opcode_allowlist_exact`,
     `ws_control_opcode_exact`, `ws_rsv_rejection_exact`, `ws_close_code_allowlist_complete`), canonical
@@ -1510,7 +1510,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-asn1-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 66 production roots from
     [`lib/asn1_checked.aln`](../lib/asn1_checked.aln) via
-    [`check-asn1-extraction.aln`](../bench/verify/asn1_checked/check-asn1-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite asn1-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (43 public / 108 total in `Asn1CheckedProof.lean` plus 8 extracted `*_spec` theorems in
     `Asn1CheckedExtracted.lean`) covering X.690 Section 10.2 / X.680 Table 1 universal tags `1..30`
     excluding reserved `15` (universal tags `0` and `> 30` fail closed) and short/minimal high-form tag
@@ -1548,7 +1548,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-quic-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 55 production roots from
     [`lib/quic_checked.aln`](../lib/quic_checked.aln) via
-    [`check-quic-extraction.aln`](../bench/verify/quic_checked/check-quic-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite quic-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (41 public / 84 total in `QuicCheckedProof.lean` plus 5 extracted `*_spec` theorems in
     `QuicCheckedExtracted.lean`) covering 62-bit two-limb arithmetic validity, comparison, overflow-checked
     addition, `2^60` cap, and non-underflowing subtraction (`quic_u62_valid_iff`, `quic_u62_le_iff_val`,
@@ -1594,7 +1594,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-tls13-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 71 production roots from
     [`lib/tls13_checked.aln`](../lib/tls13_checked.aln) reusing `codec_emit/check-lit-span` via
-    [`check-tls13-extraction.aln`](../bench/verify/tls13_checked/check-tls13-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite tls13-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (52 public / 124 total in `Tls13CheckedProof.lean` plus 13 extracted `*_spec` theorems in
     `Tls13CheckedExtracted.lean`) covering record/handshake/hostname/HRR-random predicate exactness
     (`tls13_record_type_valid_exact`, `tls13_hs_type_valid_exact`, `tls13_hostname_byte_exact`,
@@ -1642,7 +1642,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-http2-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 33 production roots from
     [`lib/http2_checked.aln`](../lib/http2_checked.aln) via
-    [`check-http2-extraction.aln`](../bench/verify/http2_checked/check-http2-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite http2-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (55 public / 89 total in `Http2CheckedProof.lean` plus 5 extracted `*_spec` theorems in
     `Http2CheckedExtracted.lean`) covering `MAX_FRAME_SIZE` `[16384..16777215]` exactness
     (`http2_valid_max_frame_size_exact`), 24-byte RFC 9113 connection preface matching and encoding
@@ -1688,7 +1688,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-cbor-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 108 production roots from
     [`lib/cbor_checked.aln`](../lib/cbor_checked.aln) via
-    [`check-cbor-extraction.aln`](../bench/verify/cbor_checked/check-cbor-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite cbor-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs against independent textbook RFC 8949 and RFC 3629 specifications covering canonical
     shortest AI (`cbor_canon_ai_iff`), MT 7 simple value validity (`cbor_simple_valid_iff`), independent
     semantic IEEE 754 binary16/32/64 shortest-float representability & canonical NaN `0x7E00`
@@ -1721,7 +1721,7 @@ promotion into `.github/workflows/multi-target.yml`).
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 44 production roots from
     [`lib/proto_checked.aln`](../lib/proto_checked.aln) and shared RFC 3629 UTF-8 from
     [`lib/cbor_checked.aln`](../lib/cbor_checked.aln) via
-    [`check-proto-extraction.aln`](../bench/verify/proto_checked/check-proto-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite proto-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs against independent textbook Protobuf v2/v3 specifications covering field-number range &
     reserved `19000..19999` (`proto_field_valid_iff`), wire types `0..5` (`proto_wire_valid_iff`), canonical
     1..10-byte varint & 1..5-byte tag sizes (`proto_varint_size_bounds`, `proto_tag_size_bounds`),
@@ -1748,7 +1748,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-msgpack-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 68 production roots from
     [`lib/msgpack_checked.aln`](../lib/msgpack_checked.aln) via
-    [`check-msgpack-extraction.aln`](../bench/verify/msgpack_checked/check-msgpack-extraction.aln),
+    [`check-lean-extraction.aln --suite msgpack-checked`](../bench/verify/check-lean-extraction.aln),
     Init-only Lean 4.36.0 proofs (35 public / 105 total in `MsgpackCheckedProof.lean` plus 5 extracted
     `*_spec` theorems in `MsgpackCheckedExtracted.lean`) covering complete 256-byte format partition
     (`msgpack_format_byte_partition`), hard rejection of unused `0xc1` (`msgpack_err_0xc1_hard_reject`),
@@ -1783,7 +1783,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-jwt-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 65 production roots from
     [`lib/jwt_checked.aln`](../lib/jwt_checked.aln) via
-    [`check-jwt-extraction.aln`](../bench/verify/jwt_checked/check-jwt-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite jwt-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (37 public / 100 total in `JwtCheckedProof.lean` plus 10 extracted `*_spec` theorems in
     `JwtCheckedExtracted.lean`) covering RFC 4648 Section 5 strict unpadded Base64URL bijection,
     trailing-bit non-malleability, error propagation, and exact encode/decode inverse
@@ -1817,7 +1817,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-http1-checked` (also run by `make verify` and `make
     check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 118
     production roots from [`lib/http1_checked.aln`](../lib/http1_checked.aln) via
-    [`check-http1-extraction.aln`](../bench/verify/http1_checked/check-http1-extraction.aln),
+    [`check-lean-extraction.aln --suite http1-checked`](../bench/verify/check-lean-extraction.aln),
     Init-only Lean 4.36.0 proofs (32 public / 60 total in `Http1CheckedProof.lean` plus 28
     extracted `*_spec` theorems in `Http1CheckedExtracted.lean`). **Universal theorems:** RFC
     9110/9112 token, VCHAR, field-value, CTL rejection, and hex grammar
@@ -1865,7 +1865,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-uri-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 85 production roots from
     [`lib/uri_checked.aln`](../lib/uri_checked.aln) via
-    [`check-uri-extraction.aln`](../bench/verify/uri_checked/check-uri-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite uri-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (38 public / 81 total in `UriCheckedProof.lean` plus 14 extracted `*_spec` theorems in
     `UriCheckedExtracted.lean`). **Universal theorems:** metadata error clearing, flags `0..31` bounds,
     direct `-into` soundness, wrapper propagation, cap monotonicity, reused-metadata overwrite independence
@@ -1905,7 +1905,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-pem-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 93 production roots from
     [`lib/pem_checked.aln`](../lib/pem_checked.aln) via
-    [`check-pem-extraction.aln`](../bench/verify/pem_checked/check-pem-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite pem-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (25 public / 59 total in `PemCheckedProof.lean` plus 12 extracted `*_spec` theorems in
     `PemCheckedExtracted.lean`, proving termination of all 18 recursive loops). **Universal theorems:**
     metadata init, RFC 4648 Standard Base64 bijection and illegal-byte rejection, non-malleable zero
@@ -1941,7 +1941,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-x509-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 125 production roots from
     [`lib/x509_checked.aln`](../lib/x509_checked.aln) via
-    [`check-x509-extraction.aln`](../bench/verify/x509_checked/check-x509-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite x509-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (22 public / 55 total in `X509CheckedProof.lean` plus 16 extracted `*_spec` theorems in
     `X509CheckedExtracted.lean`). **Universal theorems:** metadata init/clearing, `flags` `0..7` bounds, DER
     length, universal-tag (forbidding X.680 reserved `0x0F`, constructed universal primitives `0x2C`/`0x25`,
@@ -1992,7 +1992,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-cose-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 107 production roots from
     [`lib/cose_checked.aln`](../lib/cose_checked.aln) via
-    [`check-cose-extraction.aln`](../bench/verify/cose_checked/check-cose-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite cose-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (30 public / 36 total in `CoseCheckedProof.lean` plus 10 extracted `*_spec` theorems in
     `CoseCheckedExtracted.lean`). **Universal theorems:** stale-slot metadata clearing, strict `flags`
     `0..15` and `alg-mask` `1..1023` rejection, OOB span / `max-payload` and empty-input rejection, 61-bit
@@ -2035,7 +2035,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-multipart-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 110 production roots from
     [`lib/multipart_checked.aln`](../lib/multipart_checked.aln) via
-    [`check-multipart-extraction.aln`](../bench/verify/multipart_checked/check-multipart-extraction.aln),
+    [`check-lean-extraction.aln --suite multipart-checked`](../bench/verify/check-lean-extraction.aln),
     Init-only Lean 4.36.0 proofs (34 public / 46 total in `MultipartCheckedProof.lean` plus 12 extracted
     `*_spec` theorems in `MultipartCheckedExtracted.lean`). **Universal theorems:** strict `flags` `0..15`
     characterization, RFC 2046 `bcharsnospace`/`bchars` byte-class characterization, boundary `1..70` length
@@ -2081,7 +2081,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-ssh-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 103 production roots from
     [`lib/ssh_checked.aln`](../lib/ssh_checked.aln) via
-    [`check-ssh-extraction.aln`](../bench/verify/ssh_checked/check-ssh-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite ssh-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (33 public / 46 total in `SshCheckedProof.lean` plus 6 extracted `*_spec` theorems in
     `SshCheckedExtracted.lean`). **Universal theorems:** `flags`/block-size/MAC-length bounds, 61-bit
     bounded addition, metadata init and stale-slot clearing, Terrapin (CVE-2023-48795) strict-KEX message
@@ -2119,7 +2119,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-elf-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 82 production roots from
     [`lib/elf_checked.aln`](../lib/elf_checked.aln) via
-    [`check-elf-extraction.aln`](../bench/verify/elf_checked/check-elf-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite elf-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (83 public / 183 total in `ElfCheckedProof.lean` plus 6 extracted `*_spec` theorems in
     `ElfCheckedExtracted.lean`: 4 for the `elf64-validate` and encoder loops and 2,
     `elf_checked_kimg_pair_scan_spec` and `elf_checked_kimg_scan_spec`, for the kernel-image loops;
@@ -2181,7 +2181,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-png-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 53 typed production roots from
     [`lib/png_checked.aln`](../lib/png_checked.aln) via
-    [`check-png-extraction.aln`](../bench/verify/png_checked/check-png-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite png-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs with `0` `AValModel` and `0` `eval*_eq` (20 public / 36 total in `PngCheckedProof.lean`
     plus 2 extracted `*_spec` termination theorems `png_checked_crc32_loop_spec` and
     `png_checked_scan_chunks_loop_spec` in `PngCheckedExtracted.lean`). **Universal theorems (19 + 2
@@ -2223,7 +2223,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-tar-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 89 production roots from
     [`lib/tar_checked.aln`](../lib/tar_checked.aln) via
-    [`check-tar-extraction.aln`](../bench/verify/tar_checked/check-tar-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite tar-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (28 public / 46 total in `TarCheckedProof.lean` with `0` `AValModel` references, plus 13
     extracted `*_spec` termination theorems in `TarCheckedExtracted.lean` which carries
     `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`). **Universal theorems (13 + 13
@@ -2263,7 +2263,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-zip-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 80 production roots from
     [`lib/zip_checked.aln`](../lib/zip_checked.aln) via
-    [`check-zip-extraction.aln`](../bench/verify/zip_checked/check-zip-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite zip-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (27 public / 84 total in `ZipCheckedProof.lean` with `0` `AValModel` references, plus 8
     extracted `*_spec` termination theorems in `ZipCheckedExtracted.lean` which carries
     `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`). **Universal theorems (16 + 8
@@ -2302,7 +2302,7 @@ promotion into `.github/workflows/multi-target.yml`).
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 59 production roots from
     bounded multi-pass `O(n)` [`lib/gzip_checked.aln`](../lib/gzip_checked.aln) (`FHCRC` rereads header
     bytes; stored validation and encoders scan payload bytes for checksum + copy) via
-    [`check-gzip-extraction.aln`](../bench/verify/gzip_checked/check-gzip-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite gzip-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (24 public / 57 total in `GzipCheckedProof.lean` with `0` `AValModel` references and `0`
     `eval*_eq`, plus 11 extracted `*_spec` termination theorems in `GzipCheckedExtracted.lean`).
     **Universal theorems (20 + 11 `*_spec`):** `flags` `0..31` bounds and 16/32-bit word ranges
@@ -2360,7 +2360,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-gif-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 45 typed production roots from
     [`lib/gif_checked.aln`](../lib/gif_checked.aln) via
-    [`check-gif-extraction.aln`](../bench/verify/gif_checked/check-gif-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite gif-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (23 public / 34 total in `GifCheckedProof.lean` with `0` `AValModel` references, plus 5
     extracted `*_spec` termination theorems `gif_checked_clear_short_meta_loop_spec`,
     `gif_checked_scan_lzw_subblocks_spec`, `gif_checked_scan_ext_subblocks_spec`,
@@ -2413,7 +2413,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-wav-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 41 typed production roots from
     [`lib/wav_checked.aln`](../lib/wav_checked.aln) via
-    [`check-wav-extraction.aln`](../bench/verify/wav_checked/check-wav-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite wav-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (22 public / 69 total in `WavCheckedProof.lean` with `0` `AValModel` references, plus 3
     extracted `*_spec` termination theorems `wav_checked_clear_short_meta_loop_spec`,
     `wav_checked_scan_chunks_loop_spec`, and `wav_checked_copy_pcm_loop_spec` in `WavCheckedExtracted.lean`
@@ -2457,7 +2457,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-bmp-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 50 production roots from
     [`lib/bmp_checked.aln`](../lib/bmp_checked.aln) via
-    [`check-bmp-extraction.aln`](../bench/verify/bmp_checked/check-bmp-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite bmp-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (22 public / 76 total in `BmpCheckedProof.lean` with `0` `AValModel` references and `0`
     `eval*_eq`, plus 6 extracted recursive-loop `*_spec` theorems `bmp_checked_clear_short_meta_loop_spec`,
     `bmp_checked_rle_abs_pal_ok_p_spec`, `bmp_checked_rle_validate_loop_spec`,
@@ -2513,7 +2513,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-webp-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 39 typed production roots from
     [`lib/webp_checked.aln`](../lib/webp_checked.aln) via
-    [`check-webp-extraction.aln`](../bench/verify/webp_checked/check-webp-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite webp-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (23 public / 75 total in `WebpCheckedProof.lean` with `0` `AValModel` references and
     `0 eval*_eq`, plus 3 extracted recursive-loop `*_spec` theorems
     `webp_checked_clear_short_meta_loop_spec`, `webp_checked_scan_anmf_loop_spec`, and
@@ -2578,7 +2578,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-zstd-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 46 typed production roots from
     [`lib/zstd_checked.aln`](../lib/zstd_checked.aln) via
-    [`check-zstd-extraction.aln`](../bench/verify/zstd_checked/check-zstd-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite zstd-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (22 public / 66 total in `ZstdCheckedProof.lean` with `0` `AValModel` references and
     `0 eval*_eq`, plus 5 extracted recursive-loop `*_spec` spec theorems
     `zstd_checked_clear_short_meta_loop_spec`, `zstd_checked_pow2_mul_spec`,
@@ -2638,7 +2638,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-lz4-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 60 typed production roots from
     [`lib/lz4_checked.aln`](../lib/lz4_checked.aln) via
-    [`check-lz4-extraction.aln`](../bench/verify/lz4_checked/check-lz4-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite lz4-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (23 public / 77 total in `Lz4CheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
     `0 sorry`, and `0` custom axioms, plus 9 extracted `*_spec` termination theorems
     `lz4_checked_clear_short_meta_spec`, `lz4_checked_xxh_tail_loop_spec`,
@@ -2705,7 +2705,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-flac-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 52 typed production roots from
     [`lib/flac_checked.aln`](../lib/flac_checked.aln) via
-    [`check-flac-extraction.aln`](../bench/verify/flac_checked/check-flac-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite flac-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (23 public / 79 total in `FlacCheckedProof.lean` with `0` `AValModel` references and
     `0 eval*_eq`, plus 11 extracted recursive-loop `*_spec` theorems in `FlacCheckedExtracted.lean` whose
     termination is checked by Lean `termination_by`/`decreasing_by` and which carries `variable [AValModel]`
@@ -2770,7 +2770,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-jpeg-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 73 typed production roots from
     [`lib/jpeg_checked.aln`](../lib/jpeg_checked.aln) via
-    [`check-jpeg-extraction.aln`](../bench/verify/jpeg_checked/check-jpeg-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite jpeg-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (26 public / 73 total in `JpegCheckedProof.lean` with `0` `AValModel` references, plus 12
     extracted `*_spec` termination theorems in `JpegCheckedExtracted.lean` which carries
     `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`). Covers undersized `< 12`-slot `meta`
@@ -2798,7 +2798,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-bzip2-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 42 typed production roots from
     [`lib/bzip2_checked.aln`](../lib/bzip2_checked.aln) via
-    [`check-bzip2-extraction.aln`](../bench/verify/bzip2_checked/check-bzip2-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite bzip2-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (24 public / 51 total in `Bzip2CheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
     `0 sorry`, and `0` custom axioms, plus 9 extracted `*_spec` termination theorems
     `bzip2_checked_clear_short_meta_loop_spec`, `bzip2_checked_crc32_loop_spec`,
@@ -2859,7 +2859,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-xz-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 61/61 production roots from
     [`lib/xz_checked.aln`](../lib/xz_checked.aln) via
-    [`check-xz-extraction.aln`](../bench/verify/xz_checked/check-xz-extraction.aln), Init-only Lean 4.36.0
+    [`check-lean-extraction.aln --suite xz-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean 4.36.0
     proofs (`23` public = `19` universal + `4` concrete `witness_*` / `93` total in `XzCheckedProof.lean`
     with `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, `0` custom axioms, plus `15` public / `15` total
     extracted recursive-loop `*_spec` theorems in `XzCheckedExtracted.lean` whose termination is checked by
@@ -2920,7 +2920,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-ttf-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 69 typed production roots from
     [`lib/ttf_checked.aln`](../lib/ttf_checked.aln) via
-    [`check-ttf-extraction.aln`](../bench/verify/ttf_checked/check-ttf-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite ttf-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (24 public = 20 universal + 4 concrete `witness_*` / 111 total in `TtfCheckedProof.lean`
     with `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, and `0` custom axioms, plus 15 public / 15 total
     extracted `*_spec` theorems in `TtfCheckedExtracted.lean` whose recursive termination is checked by Lean
@@ -2983,7 +2983,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-pe-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 57 typed production roots from
     [`lib/pe_checked.aln`](../lib/pe_checked.aln) via
-    [`check-pe-extraction.aln`](../bench/verify/pe_checked/check-pe-extraction.aln), Init-only Lean 4.36.0
+    [`check-lean-extraction.aln --suite pe-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean 4.36.0
     proofs (28 public / 89 total in `PeCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and
     `0` custom axioms, plus 9 extracted `*_spec` termination theorems
     `pe_checked_clear_short_meta_loop_spec`, `pe_checked_scan_secs_loop_spec`,
@@ -3041,7 +3041,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-snappy-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 47 typed production roots from
     [`lib/snappy_checked.aln`](../lib/snappy_checked.aln) via
-    [`check-snappy-extraction.aln`](../bench/verify/snappy_checked/check-snappy-extraction.aln), Init-only
+    [`check-lean-extraction.aln --suite snappy-checked`](../bench/verify/check-lean-extraction.aln), Init-only
     Lean 4.36.0 proofs (`25` public = `20` universal + `5` concrete `witness_*` / `77` total in
     `SnappyCheckedProof.lean` with `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, and `0` custom axioms, plus
     `7` public / `7` total extracted `*_spec` termination theorems in `SnappyCheckedExtracted.lean` whose
@@ -3099,7 +3099,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-macho-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 60 typed production roots from
     [`lib/macho_checked.aln`](../lib/macho_checked.aln) via
-    [`check-macho-extraction.aln`](../bench/verify/macho_checked/check-macho-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite macho-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (27 public / 110 total in `MachoCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
     `0 sorry`, and `0` custom axioms, plus 8 extracted `*_spec` termination theorems
     `macho_checked_clear_short_meta_loop_spec`, `macho_checked_validate_sects_loop_spec`,
@@ -3166,7 +3166,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-sqlite-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 45 typed production roots from
     [`lib/sqlite_checked.aln`](../lib/sqlite_checked.aln) via
-    [`check-sqlite-extraction.aln`](../bench/verify/sqlite_checked/check-sqlite-extraction.aln), Init-only
+    [`check-lean-extraction.aln --suite sqlite-checked`](../bench/verify/check-lean-extraction.aln), Init-only
     Lean 4.36.0 proofs (`24` public = `23` universal + `1` concrete `sqlite_concrete_witnesses_and_canary` /
     `83` total in `SqliteCheckedProof.lean` with `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, and `0` custom
     axioms, plus `9` public / `9` total extracted recursive-loop `*_spec` theorems in
@@ -3228,7 +3228,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-ogg-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 47 typed production
     roots from [`lib/ogg_checked.aln`](../lib/ogg_checked.aln) via
-    [`check-ogg-extraction.aln`](../bench/verify/ogg_checked/check-ogg-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite ogg-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (`24` public / `80` total in `OggCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
     `0 sorry`, and `0` custom axioms, plus `15` public / `15` total in `OggCheckedExtracted.lean`: `6`
     extracted `*_spec` termination theorems `ogg_checked_clear_short_meta_loop_spec`,
@@ -3292,7 +3292,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-mp4-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 75 typed production
     roots from [`lib/mp4_checked.aln`](../lib/mp4_checked.aln) via
-    [`check-mp4-extraction.aln`](../bench/verify/mp4_checked/check-mp4-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite mp4-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (24 public / 60 total in `Mp4CheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
     `0 sorry`, and `0` custom axioms, plus 25 public / 25 total in `Mp4CheckedExtracted.lean`: 15 extracted
     `*_spec` termination theorems checked by Lean `termination_by`/`decreasing_by` and 10 `*_aval_bridge`
@@ -3356,7 +3356,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-pcap-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 54 typed production
     roots from [`lib/pcap_checked.aln`](../lib/pcap_checked.aln) via
-    [`check-pcap-extraction.aln`](../bench/verify/pcap_checked/check-pcap-extraction.aln), Init-only Lean
+    [`check-lean-extraction.aln --suite pcap-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (26 public / 91 total in `PcapCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
     `0 sorry`, and `0` custom axioms, plus 12 public / 12 total in `PcapCheckedExtracted.lean`: 5 extracted
     `*_spec` termination theorems `pcap_checked_clear_short_meta_loop_spec`,
@@ -3436,7 +3436,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-net-pkt-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 51 typed production
     roots from [`lib/net_pkt_checked.aln`](../lib/net_pkt_checked.aln) via
-    [`check-net-pkt-extraction.aln`](../bench/verify/net_pkt_checked/check-net-pkt-extraction.aln),
+    [`check-lean-extraction.aln --suite net-pkt-checked`](../bench/verify/check-lean-extraction.aln),
     Init-only Lean 4.36.0 proofs (`27` public / `102` total in `NetPktCheckedProof.lean` with `0`
     `AValModel`, `0 eval*_eq`, `0 sorry`, and `0` custom axioms, plus `16` public / `16` total in
     `NetPktCheckedExtracted.lean`: `6` extracted `*_spec` termination theorems
