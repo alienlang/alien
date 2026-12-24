@@ -46,4 +46,5 @@
       (t (field-errors b field (cdr errors)))))
 
   (def (form-field-errors a) ((b html/SafeHtmlBuilder) (cs (core/Changeset a)) (field str)) -> html/SafeHtmlBuilder
-    (field-errors b field (core/changeset-errors cs))))
+    (let ((es (core/changeset-errors cs)))
+      (if (null es) b (field-errors b field es)))))
