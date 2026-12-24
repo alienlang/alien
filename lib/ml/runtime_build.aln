@@ -6,8 +6,11 @@
   (import str :as s)
   (import sh :as sh)
   (import san_probe :as sp)
-  (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays emit-ptx-overlays-into w2-leaf-flags build-w5a-leaves w5a-leaf-flags
-          build-c1-leaf-objs c1-leaf-flags compute-rt-src-hash cpu-leaf-link-flags cpu-leaf-link-flags-at cpu-leaf-cache-key cpu-leaf-defs cpu-leaf-objs overlay-compile-flags with-cpu-leaves)
+  (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays emit-ptx-overlays-into
+          w2-leaf-flags leaf-define-flags leaf-obj-paths build-w5a-leaves w5a-leaf-flags
+          build-c1-leaf-objs c1-leaf-flags compute-rt-src-hash cpu-leaf-link-flags
+          cpu-leaf-link-flags-at cpu-leaf-cache-key cpu-leaf-defs cpu-leaf-objs
+          overlay-compile-flags with-cpu-leaves)
 
   ;; True iff directory entry e is a runtime *.{c,h,m} source.
   (def- c-source-ext-p ((e str)) -> bool
@@ -121,8 +124,10 @@
   (def- host-isa-tag () -> str !fs-ro
     (if (not (sh/file-p "/proc/cpuinfo"))
       "isa=unknown"
-      (let* ((flag-line-p (lambda ((l str)) -> bool (or (s/starts-with l "flags") (s/starts-with l "Features"))))
-             (line (list-head-or (keep-if flag-line-p (s/split-lines (read-file "/proc/cpuinfo")) nil) ""))
+      (let* ((ls (s/split-lines (read-file "/proc/cpuinfo")))
+             (line (list-head-or (keep-if (lambda ((l str)) -> bool
+                                            (or (s/starts-with l "flags")
+                                                (s/starts-with l "Features"))) ls nil) ""))
              (isa (s/sort-strings (keep-if isa-flag-p (s/split-ws line) nil))))
         (cat "isa=" (string-join isa ",")))))
 
@@ -692,16 +697,19 @@
            (_mk (sh/mkdir-p dir)))
       (emit-ptx-overlays-into repo-root dir "w2+w4")))
 
-  ;; Only the object paths of every freestanding leaf (for a separate link step that has no C source argument).
-  ;; Raises on a leaf build failure so a harness never links without the CPU verbs.
+  ;; Only the object paths of every freestanding leaf (raises on leaf build failure).
   (def cpu-leaf-objs ((repo-root str)) -> (list str) (!fs !fs-ro !exec)
-    (keep-if (lambda ((f str)) -> bool (not (s/starts-with f "-D"))) (ok-or-raise "cpu-leaf-objs: " (all-leaf-flags repo-root)) nil))
-
-  ;; Drops the object-file paths (*.o) from an overlay flag list, keeping the -D/-I flags. Overlay emitters append the host
-  ;; leaf objects to their flags, so a -c / -S / -E compile (gcc refuses -o with several files) and any cross-target or
-  ;; non-runtime compile must splice this list; only a link that really needs the CPU verbs takes the full list.
+    (leaf-obj-paths (ok-or-raise "cpu-leaf-objs: " (all-leaf-flags repo-root))))
+  ;; Compile-only and cross-target builds keep all options but drop host objects.
   (def overlay-compile-flags ((flags (list str))) -> (list str)
-    (keep-if (lambda ((f str)) -> bool (not (s/ends-with f ".o"))) flags nil))
+    (keep-if (lambda ((x str)) -> bool (not (s/ends-with x ".o"))) flags nil))
+  ;; Only the preprocessor definitions for the selected leaves.
+  (def leaf-define-flags ((flags (list str))) -> (list str)
+    (keep-if (lambda ((x str)) -> bool (s/starts-with x "-D")) flags nil))
+  ;; The builder emits object paths as nonempty positional arguments.
+  (def leaf-obj-paths ((flags (list str))) -> (list str)
+    (keep-if (lambda ((x str)) -> bool (and (fx> (len x) 0) (not (s/starts-with x "-"))))
+             flags nil))
 
   ;; True when some argv element is one of flags.
   (def- argv-has-any-p (argv (flags (list str))) -> bool
