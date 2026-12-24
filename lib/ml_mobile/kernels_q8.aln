@@ -57,8 +57,7 @@
 
   ;; Accumulate rem Layout-0 Q8_0 blocks in 2-block parity pairs via unboxed `f32-round`, returning binary32 bits.
   (def- dot-lp ((w u8-vec) (a u8-vec) (wb i64) (ab i64) (rem i64) (acc0 f64) (acc1 f64)) -> i64
-    (cond
-      ((fx>= rem 2)
+    (if (fx>= rem 2)
        (let* ((isum0 (block-isum-loop w (fx+ wb 2) a (fx+ ab 4) 0 0))
               (isum1 (block-isum-loop w (fx+ wb 36) a (fx+ ab 40) 0 0))
               (term0 (f32-round (f64* (f64 isum0) (f64* (f16-bits->f32 (u8-vec-u16-at w wb))
@@ -66,13 +65,16 @@
               (term1 (f32-round (f64* (f64 isum1) (f64* (f16-bits->f32 (u8-vec-u16-at w (fx+ wb 34)))
                                                         (f16-bits->f32 (u8-vec-u16-at a (fx+ ab 36))))))))
          (dot-lp w a (fx+ wb 68) (fx+ ab 72) (fx- rem 2)
-                 (f32-round (f64+ acc0 term0)) (f32-round (f64+ acc1 term1)))))
-      ((fx= rem 1)
-       (let* ((isum0 (block-isum-loop w (fx+ wb 2) a (fx+ ab 4) 0 0))
-              (term0 (f32-round (f64* (f64 isum0) (f64* (f16-bits->f32 (u8-vec-u16-at w wb))
-                                                        (f16-bits->f32 (u8-vec-u16-at a ab)))))))
-         (f64->f32-bits (f64+ (f32-round (f64+ acc0 term0)) acc1))))
-      (t (f64->f32-bits (f64+ acc0 acc1)))))
+                 (f32-round (f64+ acc0 term0)) (f32-round (f64+ acc1 term1))))
+       ;; Reuse the block kernel for the odd tail without cloning the paired loop's SIMD body.
+       (let ((sum0 (if (fx= rem 1)
+                     (let* ((isum (q8-0-block-isum w (fx+ wb 2) a (fx+ ab 4)))
+                            (dw (f16-bits->f32 (u8-vec-u16-at w wb)))
+                            (da (f16-bits->f32 (u8-vec-u16-at a ab)))
+                            (term (f32-round (f64* (f64 isum) (f64* dw da)))))
+                       (f32-round (f64+ acc0 term)))
+                     acc0)))
+         (f64->f32-bits (f64+ sum0 acc1)))))
 
   ;; Zero-alloc Q8_0 row dot starting at byte offset w-base, writing the exact binary32 sum into out[slot].
   (def q8-0-dot-row-into! ((w u8-vec) (w-base i64) (a u8-vec) (nb i64) (out !f32-vec) (slot i64)) -> !f32-vec
@@ -118,14 +120,15 @@
     -> (pair i32-vec i32-vec)
     (cond
       ((fx< dst end)
+       ;; Move bit 7 or 15 to the fixnum sign bit (60), then sign-extend the high byte.
        (let* ((w (u8-vec-u16-at raw src))
-              ((q1 !i32-vec) (i32-vec-set qs dst (fx- (fxxor (fxand w 255) 128) 128)))
-              ((q2 !i32-vec) (i32-vec-set q1 (fx+ dst 1) (fx- (fxxor (fxshr w 8) 128) 128))))
+              ((q1 !i32-vec) (i32-vec-set qs dst (fxshr (fxshl w 53) 53)))
+              ((q2 !i32-vec) (i32-vec-set q1 (fx+ dst 1) (fxshr (fxshl w 45) 53))))
          (unp-blk raw (fx+ src 2) hdr nb (fx+ dst 2) end q2 sc)))
-      ((fx>= (fxshr dst 5) nb) (cons qs sc))
+      ((fx<= nb 0) (cons qs sc))
       (t
        (let (((sc1 !i32-vec) (i32-vec-set sc (fxshr dst 5) (u8-vec-u16-at raw src))))
-         (unp-blk raw (fx+ src hdr) hdr nb dst (fx+ dst 32) qs sc1)))))
+         (unp-blk raw (fx+ src hdr) hdr (fx- nb 1) dst (fx+ dst 32) qs sc1)))))
 
   ;; Unpack one Q8_0 row (nb blocks at w[w-base..)) into read-only i32-vec quants (32*nb) and scales (nb).
   (def q8-0-unpack-q8-row! ((w u8-vec) (w-base i64) (nb i64) (qs !i32-vec) (sc !i32-vec)) -> (pair i32-vec i32-vec)

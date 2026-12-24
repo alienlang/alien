@@ -38,18 +38,19 @@
   ;; 1. Schema Migration & Deterministic 24-Photo Alien Catalog Seeding
   ;; ---------------------------------------------------------------------------
 
-  ;; Creates each schema in order, stopping at the first error (one shared create-table call site).
-  (def- create-tables-loop ((tx st/DbTxn) (ss (list dbt/TableSchema))) -> (res/Result st/DbTxn dbt/DbErr)
-    (if (null ss)
+  ;; Build each schema only when its turn arrives. A failed migration never builds later tables.
+  (def- create-tables-loop ((tx st/DbTxn) (builders (list (fn () dbt/TableSchema))))
+    -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null builders)
       (res/Ok tx)
-      (match (st/db-txn-create-table tx (car ss))
+      (match (st/db-txn-create-table tx (funcall (car builders)))
         ((res/Err e) (res/Err e))
-        ((res/Ok t1) (create-tables-loop t1 (cdr ss))))))
+        ((res/Ok t1) (create-tables-loop t1 (cdr builders))))))
 
   ;; Creates AlienPic tables 10..14 (photos, comments, likes, follows, idempotency ledger).
   (def ap-create-tables ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
-    (create-tables-loop tx (list (aps/photo-schema) (aps/comment-schema) (aps/like-schema)
-                                 (aps/follow-schema) (aps/idem-schema))))
+    (create-tables-loop tx (list aps/photo-schema aps/comment-schema aps/like-schema
+                                 aps/follow-schema aps/idem-schema)))
 
   ;; Copy of photo ph with a new likes count and row version.
   (def- photo-with-counts ((ph aps/Photo) (cnt i64) (ver i64)) -> aps/Photo
