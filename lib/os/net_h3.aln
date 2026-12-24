@@ -336,12 +336,13 @@
       (let (((s1 !strbuf) (strbuf-push-byte! sb (fxor 128 (fxand rem 127)))))
         (push-pref-int-cont s1 (fxshr rem 7)))))
 
-  ;; Append prefix integer with leading tag bits and prefix mask to sb.
+  ;; Append prefix integer with leading tag bits and prefix mask to sb (1-byte & 2-byte fast paths).
   (def- push-pref-int ((sb !strbuf) (tag i64) (mask i64) (val i64)) -> !strbuf
-    (if (fx< val mask)
-      (strbuf-push-byte! sb (fxor tag val))
-      (let (((s1 !strbuf) (strbuf-push-byte! sb (fxor tag mask))))
-        (push-pref-int-cont s1 (fx- val mask)))))
+    (cond
+      ((fx< val mask) (strbuf-push-byte! sb (fxor tag val)))
+      ((fx< val (fx+ mask 128)) (strbuf-push-u16! sb (fxor (fxor tag mask) (fxshl (fx- val mask) 8))))
+      (t (let (((s1 !strbuf) (strbuf-push-byte! sb (fxor tag mask))))
+           (push-pref-int-cont s1 (fx- val mask))))))
 
   ;; True iff byte c is a lowercase RFC 9110 tchar (no uppercase A..Z) via two unboxed bitmasks.
   (def- lower-tchar-p ((c i64)) -> bool
@@ -356,27 +357,34 @@
   (def- lower-token-tail ((s str) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t) ((lower-tchar-p (byte s i)) (lower-token-tail s (fx+ i 1) n)) (t nil)))
 
-  ;; 8-byte carry-free SWAR check for lowercase RFC 9110 HTTP token over s[st..n) (overlapping final 8B word + ctz skip).
+  ;; Carry-free 8-byte SWAR bad-mask: non-zero iff any byte in u64 word w is not lowercase [a-z] or '-'.
+  (defmacro h3-ltok-bad-u64 (w)
+    `(let* ((ht--w ,w) (ht--ds (u64-xor ht--w (u64* 72340172838076673 45))))
+       (u64-and (u64-or ht--w (u64-and (u64-or (u64+ ht--w 361700864190383365) (u64-not (u64+ ht--w (u64* 72340172838076673 31))))
+                                       (u64+ ht--ds (u64* 72340172838076673 127))))
+                (u64-shl 72340172838076673 7))))
+
+  ;; 8-byte carry-free SWAR check for lowercase RFC 9110 HTTP token over s[st..n) (unboxed u64 + overlapping tail).
   (def- lower-token-loop ((s str) (st i64) (i i64) (n i64)) -> bool
     (let ((lim8 (fx- n 8)))
       (cond
         ((fx>= i n) t)
         ((fx<= i lim8)
-         (let* ((w (bytes-u64-at s i)) (ds (u64-xor w (u64* 72340172838076673 45)))
-                (bad (u64-and (u64-or w (u64-and (u64-or (u64+ w 361700864190383365) (u64-not (u64+ w (u64* 72340172838076673 31))))
-                                                 (u64+ ds (u64* 72340172838076673 127))))
-                              (u64-shl 72340172838076673 7))))
+         (let ((bad (h3-ltok-bad-u64 (bytes-u64-at s i))))
            (if (u64= bad 0)
              (lower-token-loop s st (fx+ i 8) n)
              (let ((q (fx+ i (fxshr (i64-ctz bad) 3))))
                (if (lower-tchar-p (byte s q)) (lower-token-loop s st (fx+ q 1) n) nil)))))
-        ((fx>= lim8 st)
-         (let* ((w (bytes-u64-at s lim8)) (ds (u64-xor w (u64* 72340172838076673 45)))
-                (bad (u64-and (u64-or w (u64-and (u64-or (u64+ w 361700864190383365) (u64-not (u64+ w (u64* 72340172838076673 31))))
-                                                 (u64+ ds (u64* 72340172838076673 127))))
-                              (u64-shl 72340172838076673 7))))
-           (if (u64= bad 0) t (lower-token-tail s i n))))
+        ((fx>= lim8 st) (if (u64= (h3-ltok-bad-u64 (bytes-u64-at s lim8)) 0) t (lower-token-tail s i n)))
         (t (lower-token-tail s i n)))))
+
+  ;; Fast straight-line 8..16 B overlapping u64 SWAR entry for lowercase RFC 9110 token s[st..en).
+  (def- lower-token-range-p ((s str) (st i64) (en i64)) -> bool
+    (let ((slen (fx- en st)))
+      (if (and (fx>= slen 8) (fx<= slen 16)
+               (u64= (u64-or (h3-ltok-bad-u64 (bytes-u64-at s st)) (h3-ltok-bad-u64 (bytes-u64-at s (fx- en 8)))) 0))
+        t
+        (lower-token-loop s st st en))))
 
   ;; True iff field name is a connection-specific HTTP/1.1 header forbidden in HTTP/3 (RFC 9114 4.2).
   (def- h3-conn-hdr-forbidden-p ((name str) (val str)) -> bool
@@ -397,35 +405,39 @@
     (if (fx>= i en) t
       (let ((c (byte s i))) (if (or (fx= c 9) (and (fx>= c 32) (fx<= c 126))) (h3-val-tail s (fx+ i 1) en) nil))))
 
-  ;; 8-byte carry-free SWAR loop validating printable ASCII (32..126) over s[st..en) (overlapping final 8B word + ctz skip).
+  ;; Carry-free 8-byte SWAR bad-mask: non-zero iff any byte in u64 word w is outside printable ASCII 32..126.
+  (defmacro h3-val-bad-u64 (w)
+    `(let ((hv--w ,w))
+       (u64-and (u64-or (u64-or hv--w (u64+ hv--w 72340172838076673))
+                        (u64-not (u64+ hv--w (u64* 72340172838076673 96))))
+                (u64-shl 72340172838076673 7))))
+
+  ;; 8-byte carry-free SWAR loop validating printable ASCII (32..126) over s[st..en) (unboxed u64 + overlapping tail).
   (def- h3-val-swar-loop ((s str) (st i64) (i i64) (en i64)) -> bool
     (let ((lim8 (fx- en 8)))
       (cond
         ((fx>= i en) t)
         ((fx<= i lim8)
-         (let* ((w (bytes-u64-at s i))
-                (bad (u64-and (u64-or (u64-or w (u64+ w 72340172838076673))
-                                      (u64-not (u64+ w (u64* 72340172838076673 96))))
-                              (u64-shl 72340172838076673 7))))
+         (let ((bad (h3-val-bad-u64 (bytes-u64-at s i))))
            (if (u64= bad 0)
              (h3-val-swar-loop s st (fx+ i 8) en)
              (let ((q (fx+ i (fxshr (i64-ctz bad) 3))))
                (if (fx= (byte s q) 9) (h3-val-swar-loop s st (fx+ q 1) en) nil)))))
-        ((fx>= lim8 st)
-         (let* ((w (bytes-u64-at s lim8))
-                (bad (u64-and (u64-or (u64-or w (u64+ w 72340172838076673))
-                                      (u64-not (u64+ w (u64* 72340172838076673 96))))
-                              (u64-shl 72340172838076673 7))))
-           (if (u64= bad 0) t (h3-val-tail s i en))))
+        ((fx>= lim8 st) (if (u64= (h3-val-bad-u64 (bytes-u64-at s lim8)) 0) t (h3-val-tail s i en)))
         (t (h3-val-tail s i en)))))
 
-  ;; Closed-world RFC 9110 ASCII field-value predicate over s[st..en).
+  ;; Closed-world RFC 9110 ASCII field-value predicate over s[st..en) with straight-line 8..16 B overlapping u64 SWAR fast path.
   (def- h3-field-val-range-p ((s str) (st i64) (en i64)) -> bool
     (if (fx>= st en)
       t
       (let ((b0 (byte s st)) (bl (byte s (fx- en 1))))
-        (and (not (fx= b0 32)) (not (fx= b0 9)) (not (fx= bl 32)) (not (fx= bl 9))
-             (h3-val-swar-loop s st st en)))))
+        (if (or (fx= b0 32) (fx= b0 9) (fx= bl 32) (fx= bl 9))
+          nil
+          (let ((slen (fx- en st)))
+            (if (and (fx>= slen 8) (fx<= slen 16)
+                     (u64= (u64-or (h3-val-bad-u64 (bytes-u64-at s st)) (h3-val-bad-u64 (bytes-u64-at s (fx- en 8)))) 0))
+              t
+              (h3-val-swar-loop s st st en)))))))
 
   ;; Validate an HTTP/3 header name (pseudo-header or lowercase RFC 9110 token) and field value.
   (def- h3-header-valid-p ((name str) (val str)) -> bool
@@ -436,7 +448,7 @@
                ((fx= (byte name 0) 58)
                 (or (equal name ":status") (equal name ":method") (equal name ":scheme")
                     (equal name ":authority") (equal name ":path")))
-               (t (lower-token-loop name 0 0 nlen)))))
+               (t (lower-token-range-p name 0 nlen)))))
       (and n-ok (not (h3-conn-hdr-forbidden-p name val)) (h3-field-val-range-p val 0 (len val)))))
 
   ;; Decode a QPACK string literal (raw or RFC 7541 Huffman; non-acyclic cold path).
@@ -478,9 +490,11 @@
               (if (fx= (fxand b 64) 0)
                 (res/Err (abi/net-err-proto))
                 (let* ((v0 (fxand b 63))
-                       (ip (if (fx< v0 63) nil (decode-pref-int-cont block (fx+ off 1) n 63 0)))
-                       (idx (cond ((fx< v0 63) v0) ((null ip) -1) (t (car ip))))
-                       (nxt (cond ((fx< v0 63) (fx+ off 1)) ((null ip) n) (t (cdr ip)))))
+                       (p1 (fx+ off 1))
+                       (b1 (if (and (fx= v0 63) (fx< p1 n)) (byte block p1) 128))
+                       (ip (if (and (fx= v0 63) (fx>= b1 128)) (decode-pref-int-cont block p1 n 63 0) nil))
+                       (idx (cond ((fx< v0 63) v0) ((fx< b1 128) (fx+ 63 b1)) ((null ip) -1) (t (car ip))))
+                       (nxt (cond ((fx< v0 63) p1) ((fx< b1 128) (fx+ off 2)) ((null ip) n) (t (cdr ip)))))
                   (if (or (fx< idx 0) (fx> idx 98))
                     (res/Err (abi/net-err-proto))
                     (let* ((nm (at names idx))
@@ -495,9 +509,11 @@
               (if (fx= (fxand b 16) 0)
                 (res/Err (abi/net-err-proto))
                 (let* ((v0 (fxand b 15))
-                       (ip (if (fx< v0 15) nil (decode-pref-int-cont block (fx+ off 1) n 15 0)))
-                       (idx (cond ((fx< v0 15) v0) ((null ip) -1) (t (car ip))))
-                       (voff (cond ((fx< v0 15) (fx+ off 1)) ((null ip) n) (t (cdr ip)))))
+                       (p1 (fx+ off 1))
+                       (b1 (if (and (fx= v0 15) (fx< p1 n)) (byte block p1) 128))
+                       (ip (if (and (fx= v0 15) (fx>= b1 128)) (decode-pref-int-cont block p1 n 15 0) nil))
+                       (idx (cond ((fx< v0 15) v0) ((fx< b1 128) (fx+ 15 b1)) ((null ip) -1) (t (car ip))))
+                       (voff (cond ((fx< v0 15) p1) ((fx< b1 128) (fx+ off 2)) ((null ip) n) (t (cdr ip)))))
                   (if (or (fx< idx 0) (fx> idx 98))
                     (res/Err (abi/net-err-proto))
                     (let* ((nm (at names idx))
@@ -523,20 +539,23 @@
                                                   (cons (cons nm vl) acc))))))))))))
              ;; Literal field line with literal name: 0 0 1 N H len(3+).
              ((fx= (fxand b 224) 32)
-              ;; Zero-alloc fast path for non-Huffman literal name + non-Huffman literal value.
+              ;; Zero-alloc fast path for non-Huffman literal name (inline 1-byte continuation < 135 B) + non-Huffman value.
               (let* ((nh (fxand b 8))
                      (nl0 (fxand b 7))
+                     (p1 (fx+ off 1))
+                     (b1 (if (and (fx= nh 0) (fx= nl0 7) (fx< p1 n)) (byte block p1) 128))
                      (np-fast (and (fx= nh 0) (fx< nl0 7)))
-                     (nc (if (and (fx= nh 0) (fx= nl0 7)) (decode-pref-int-cont block (fx+ off 1) n 7 0) nil))
-                     (nlen (cond (np-fast nl0) ((null nc) -1) (t (car nc))))
-                     (nst (cond (np-fast (fx+ off 1)) ((null nc) n) (t (cdr nc))))
+                     (np-b1 (and (fx= nh 0) (fx= nl0 7) (fx< b1 128)))
+                     (nc (if (and (fx= nh 0) (fx= nl0 7) (fx>= b1 128)) (decode-pref-int-cont block p1 n 7 0) nil))
+                     (nlen (cond (np-fast nl0) (np-b1 (fx+ 7 b1)) ((null nc) -1) (t (car nc))))
+                     (nst (cond (np-fast p1) (np-b1 (fx+ off 2)) ((null nc) n) (t (cdr nc))))
                      (nen (fx+ nst nlen)))
                 (if (and (fx= nh 0) (fx>= nlen 0) (fx<= nlen rem-b) (fx< nen n) (fx< (byte block nen) 127))
                   (let* ((vl0 (byte block nen)) (vst (fx+ nen 1)) (ven (fx+ vst vl0))
                          (vcap (fx- rem-b nlen))
                          (nb0 (if (fx> nlen 0) (byte block nst) 0)))
                     (if (or (fx= nlen 0) (fx> ven n) (fx> vl0 vcap)
-                            (and (not (fx= nb0 58)) (not (lower-token-loop block nst nst nen)))
+                            (and (not (fx= nb0 58)) (not (lower-token-range-p block nst nen)))
                             (not (h3-field-val-range-p block vst ven)))
                       (res/Err (abi/net-err-proto))
                       (let* ((nm (sub block nst nen)) (vl (sub block vst ven))

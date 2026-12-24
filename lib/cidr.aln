@@ -93,55 +93,69 @@
                        (if (or (fx< d2 0) (fx> d2 9)) -1
                          (let ((v2 (fx+ (fx* v1 10) d2))) (if (fx> v2 max) -1 v2))))))))))))))
 
-  ;; Read one IPv4 octet (1..3 digits + '.' terminator) from s[i..hi) via 1x u32 load; returns (val<<4)|adv (adv=2..4) or -1.
-  (def- v4-oct-dot ((s str) (i i64) (hi i64)) -> i64
-    (if (fx< (fx- hi i) 4)
-      -1
-      (let* ((w (bytes-u32-at s i)) (d0 (fx- (fxand w 255) 48)))
-        (if (or (fx< d0 0) (fx> d0 9)) -1
-          (let ((b1 (fxand (fxshr w 8) 255)))
-            (cond
-              ((fx= b1 46) (fxor (fxshl d0 4) 2))
-              ((fx= d0 0) -1)
-              (t (let ((d1 (fx- b1 48)))
-                   (if (or (fx< d1 0) (fx> d1 9)) -1
-                     (let ((v1 (fx+ (fx* d0 10) d1)) (b2 (fxand (fxshr w 16) 255)))
-                       (if (fx= b2 46)
-                         (fxor (fxshl v1 4) 3)
-                         (let ((d2 (fx- b2 48)))
-                           (if (or (fx< d2 0) (fx> d2 9)) -1
-                             (let ((v2 (fx+ (fx* v1 10) d2)))
-                               (if (and (fx<= v2 255) (fx= (fxshr w 24) 46))
-                                 (fxor (fxshl v2 4) 4)
-                                 -1)))))))))))))))
+  ;; Fast IPv4 octet + '.' reader when caller proved i + 4 <= len(s) (zero length check); returns (val<<4)|adv (2..4) or -1.
+  (def- v4-oct-dot-w ((w i64)) -> i64
+    (let ((d0 (fx- (fxand w 255) 48)))
+      (if (or (fx< d0 0) (fx> d0 9)) -1
+        (let ((b1 (fxand (fxshr w 8) 255)))
+          (cond
+            ((fx= b1 46) (fxor (fxshl d0 4) 2))
+            ((fx= d0 0) -1)
+            (t (let ((d1 (fx- b1 48)))
+                 (if (or (fx< d1 0) (fx> d1 9)) -1
+                   (let ((v1 (fx+ (fx* d0 10) d1)) (b2 (fxand (fxshr w 16) 255)))
+                     (if (fx= b2 46)
+                       (fxor (fxshl v1 4) 3)
+                       (let ((d2 (fx- b2 48)))
+                         (if (or (fx< d2 0) (fx> d2 9)) -1
+                           (let ((v2 (fx+ (fx* v1 10) d2)))
+                             (if (and (fx<= v2 255) (fx= (fxshr w 24) 46))
+                               (fxor (fxshl v2 4) 4)
+                               -1))))))))))))))
+
+  ;; Fast 1..3-digit final IPv4 octet (0..255) decoder for s[lo..hi) (single byte-0 load, no max arg).
+  (def- v4-last-oct ((s str) (lo i64) (hi i64)) -> i64
+    (let ((n (fx- hi lo)))
+      (if (or (fx< n 1) (fx> n 3)) -1
+        (let ((d0 (fx- (byte s lo) 48)))
+          (cond
+            ((or (fx< d0 0) (fx> d0 9)) -1)
+            ((fx= n 1) d0)
+            ((fx= d0 0) -1)
+            (t (let ((d1 (fx- (byte s (fx+ lo 1)) 48)))
+                 (if (or (fx< d1 0) (fx> d1 9)) -1
+                   (let ((v1 (fx+ (fx* d0 10) d1)))
+                     (if (fx= n 2) v1
+                       (let ((d2 (fx- (byte s (fx+ lo 2)) 48)))
+                         (if (or (fx< d2 0) (fx> d2 9)) -1
+                           (let ((v2 (fx+ (fx* v1 10) d2))) (if (fx<= v2 255) v2 -1))))))))))))))
+
+  ;; Pack four decimal octets non-recursively from pre-loaded first u32 word w0 (hi - lo in 7..15).
+  (def- v4-word-w0 ((s str) (lo i64) (hi i64) (w0 i64)) -> i64
+    (let ((r0 (v4-oct-dot-w w0)))
+      (if (fx< r0 0) -1
+        (let* ((i1 (fx+ lo (fxand r0 15)))
+               (r1 (if (fx<= (fx+ i1 4) hi) (v4-oct-dot-w (bytes-u32-at s i1)) -1)))
+          (if (fx< r1 0) -1
+            (let* ((i2 (fx+ i1 (fxand r1 15)))
+                   (rem2 (fx- hi i2))
+                   (r2 (cond
+                         ((fx>= rem2 4) (v4-oct-dot-w (bytes-u32-at s i2)))
+                         ((fx= rem2 3)
+                          (let ((d0 (fx- (byte s i2) 48)))
+                            (if (and (fx>= d0 0) (fx<= d0 9) (fx= (byte s (fx+ i2 1)) 46))
+                              (fxor (fxshl d0 4) 2) -1)))
+                         (t -1))))
+              (if (fx< r2 0) -1
+                (let ((v3 (v4-last-oct s (fx+ i2 (fxand r2 15)) hi)))
+                  (if (fx< v3 0) -1
+                    (fxor (fxshl (fxshr r0 4) 24)
+                      (fxor (fxshl (fxshr r1 4) 16) (fxor (fxshl (fxshr r2 4) 8) v3))))))))))))
 
   ;; Pack four decimal octets non-recursively, rejecting empty and leading-zero components (supports arbitrary lo).
   (def- v4-word ((s str) (lo i64) (hi i64)) -> i64
     (let ((n (fx- hi lo)))
-      (if (or (fx< n 7) (fx> n 15))
-        -1
-        (let ((r0 (v4-oct-dot s lo hi)))
-          (if (fx< r0 0)
-            -1
-            (let* ((i1 (fx+ lo (fxand r0 15)))
-                   (r1 (v4-oct-dot s i1 hi)))
-              (if (fx< r1 0)
-                -1
-                (let* ((i2 (fx+ i1 (fxand r1 15)))
-                       (rem2 (fx- hi i2))
-                       (r2
-                         (cond
-                           ((fx>= rem2 4) (v4-oct-dot s i2 hi))
-                           ((fx= rem2 3)
-                            (let ((d0 (fx- (byte s i2) 48)))
-                              (if (and (fx>= d0 0) (fx<= d0 9) (fx= (byte s (fx+ i2 1)) 46))
-                                (fxor (fxshl d0 4) 2) -1)))
-                           (t -1))))
-                  (if (fx< r2 0) -1
-                    (let ((v3 (decimal s (fx+ i2 (fxand r2 15)) hi 255)))
-                      (if (fx< v3 0) -1
-                        (fxor (fxshl (fxshr r0 4) 24)
-                          (fxor (fxshl (fxshr r1 4) 16) (fxor (fxshl (fxshr r2 4) 8) v3))))))))))))))
+      (if (or (fx< n 7) (fx> n 15)) -1 (v4-word-w0 s lo hi (bytes-u32-at s lo)))))
 
   ;; Parse a bounded IPv4 prefix without copying the address out of a CIDR string.
   (def- parse-v4-span ((s str) (end i64)) -> (res/Result IpAddr str)
@@ -153,20 +167,16 @@
   (def (ipv4-parse a) ((s a)) -> (res/Result IpAddr str)
     (if (stringp s) (parse-v4-span (str s) (len s)) (res/Err "cidr: invalid IPv4 address")))
 
-  ;; Unpack n (1..8) left-aligned pre-:: hextets shifted into (top, ph, pl) into four u32 limbs.
+  ;; Unpack n >= 5 pre-:: hextets from 48-bit shift registers into four u32 limbs (n=1..4 handled by v6-pre4 + v6-gap4).
   (def- v6-unpack-pre ((n i64) (top i64) (ph i64) (pl i64)) -> (values i64 i64 i64 i64)
     (case n
-      (1 (values (fxshl pl 16) 0 0 0))
-      (2 (values pl 0 0 0))
-      (3 (values (fxshr pl 16) (fxshl (fxand pl 65535) 16) 0 0))
-      (4 (values (fxor (fxshl (fxand ph 65535) 16) (fxshr pl 32)) (fxand pl 4294967295) 0 0))
       (5 (values (fxand ph 4294967295) (fxshr pl 16) (fxshl (fxand pl 65535) 16) 0))
       (6 (values (fxshr ph 16) (fxor (fxshl (fxand ph 65535) 16) (fxshr pl 32)) (fxand pl 4294967295) 0))
       (7 (values (fxor (fxshl (fxand top 65535) 16) (fxshr ph 32)) (fxand ph 4294967295)
            (fxshr pl 16) (fxshl (fxand pl 65535) 16)))
       (else (values top (fxshr ph 16) (fxor (fxshl (fxand ph 65535) 16) (fxshr pl 32)) (fxand pl 4294967295)))))
 
-  ;; Combine n1 (1..7) pre-:: hextets in (top, ph, pl) with post-:: tail parsed after `::` starting at `j2`.
+  ;; Combine n1 (5..7) pre-:: hextets in (top, ph, pl) with post-:: tail parsed after `::` starting at `j2`.
   (def- v6-finish-gap ((s str) (j2 i64) (end i64) (ntop i64) (ph i64) (pl i64)) -> (values i64 i64 i64 i64)
     (let ((n1 (fxand ntop 15)))
       (if (fx>= n1 8)
@@ -217,41 +227,42 @@
         (if (fx< w 0) (values -1 0 0 0)
           (values (fxshr ph 16) (fxor (fxshl (fxand ph 65535) 16) (fxshr pl 32)) (fxand pl 4294967295) w)))))
 
+  ;; Decode one IPv6 hextet at s[i..end) via 4-byte LUT fast path or 1..3-byte tail; returns val|(sep<<16)|(j<<18) or -1.
+  (def- v6-read-hextet ((s str) (i i64) (end i64) (lut str)) -> i64
+    (if (fx< (fx- end i) 4)
+      (v6-read-tail s i end lut)
+      (let* ((w (bytes-u32-at s i))
+             (d0 (byte lut (fxand w 255)))
+             (d1 (byte lut (fxand (fxshr w 8) 255)))
+             (d2 (byte lut (fxand (fxshr w 16) 255)))
+             (d3 (byte lut (fxshr w 24))))
+        (cond
+          ((fx= (fxand (fxor (fxor d0 d1) (fxor d2 d3)) 64) 0)
+           (let ((val (fx- (fx+ (fxshl d0 12) (fx+ (fxshl d1 8) (fx+ (fxshl d2 4) d3))) 209712))
+                 (j (fx+ i 4)))
+             (cond
+               ((fx= j end) (fxor val (fxshl j 18)))
+               ((fx= (byte s j) 58) (fxor val (fxor 65536 (fxshl j 18))))
+               (t -1))))
+          ((fx>= d0 64) -1)
+          ((fx= d1 64) (fxor (fx- d0 48) (fxor 65536 (fxshl (fx+ i 1) 18))))
+          ((fx= d1 65) 131072)
+          ((fx>= d1 64) -1)
+          ((fx= d2 64) (fxor (fx- (fx+ (fxshl d0 4) d1) 816) (fxor 65536 (fxshl (fx+ i 2) 18))))
+          ((fx= d2 65) 131072)
+          ((fx>= d2 64) -1)
+          ((fx= d3 64)
+           (fxor (fx- (fx+ (fxshl d0 8) (fx+ (fxshl d1 4) d2)) 13104)
+             (fxor 65536 (fxshl (fx+ i 3) 18))))
+          ((fx= d3 65) 131072)
+          (t -1)))))
+
   ;; Unified 6-register zero-alloc IPv6 scanner for both pre-:: (bit 4 of st = 0) and post-:: (bit 4 of st = 1).
-  ;; Fast-paths 4-digit hex hextets with a single bit-6 mask test (all 4 LUT loads in parallel, 1 branch).
   (def- v6-scan-loop ((s str) (i i64) (end i64) (st i64) (ph i64) (pl i64)) -> (values i64 i64 i64 i64)
     (let ((is-post (not (fx= (fxand st 16) 0))))
       (if (and is-post (fx= (fxand st 15) 0))
         (values -1 0 0 0)
-        (let* ((lut (v6-lut-str!))
-               (pk
-                 (if (fx< (fx- end i) 4)
-                   (v6-read-tail s i end lut)
-                   (let* ((w (bytes-u32-at s i))
-                          (d0 (byte lut (fxand w 255)))
-                          (d1 (byte lut (fxand (fxshr w 8) 255)))
-                          (d2 (byte lut (fxand (fxshr w 16) 255)))
-                          (d3 (byte lut (fxshr w 24))))
-                     (cond
-                       ((fx= (fxand (fxor (fxor d0 d1) (fxor d2 d3)) 64) 0)
-                        (let ((val (fx- (fx+ (fxshl d0 12) (fx+ (fxshl d1 8) (fx+ (fxshl d2 4) d3))) 209712))
-                              (j (fx+ i 4)))
-                          (cond
-                            ((fx= j end) (fxor val (fxshl j 18)))
-                            ((fx= (byte s j) 58) (fxor val (fxor 65536 (fxshl j 18))))
-                            (t -1))))
-                       ((fx>= d0 64) -1)
-                       ((fx= d1 64) (fxor (fx- d0 48) (fxor 65536 (fxshl (fx+ i 1) 18))))
-                       ((fx= d1 65) 131072)
-                       ((fx>= d1 64) -1)
-                       ((fx= d2 64) (fxor (fx- (fx+ (fxshl d0 4) d1) 816) (fxor 65536 (fxshl (fx+ i 2) 18))))
-                       ((fx= d2 65) 131072)
-                       ((fx>= d2 64) -1)
-                       ((fx= d3 64)
-                        (fxor (fx- (fx+ (fxshl d0 8) (fx+ (fxshl d1 4) d2)) 13104)
-                          (fxor 65536 (fxshl (fx+ i 3) 18))))
-                       ((fx= d3 65) 131072)
-                       (t -1))))))
+        (let ((pk (v6-read-hextet s i end (v6-lut-str!))))
           (if (fx< pk 0) (values -1 0 0 0)
             (let ((sep (fxand (fxshr pk 16) 3)))
               (if (fx= sep 2)
@@ -281,13 +292,46 @@
                             ((fx>= n1 8) (values -1 0 0 0))
                             (t (v6-scan-loop s j1 end ntop2 nph npl)))))))))))))))
 
+  ;; Fast post-:: finisher when pre-:: has n1 (1..4) hextets already packed in final network-order (pw0, pw1).
+  ;; Fast-paths empty tail (`::`) and single 1..4-hex-digit tail (`::1`, `::1a`, `::abcd`) without entering v6-scan-loop!
+  (def- v6-gap4 ((s str) (j2 i64) (end i64) (n1 i64) (pw0 i64) (pw1 i64)) -> (values i64 i64 i64 i64)
+    (let ((rem (fx- end j2)))
+      (cond
+        ((fx= rem 0) (values pw0 pw1 0 0))
+        ((fx<= rem 4)
+         (let ((pk (v6-read-hextet s j2 end (v6-lut-str!))))
+           (if (and (fx>= pk 0) (fx= (fxand (fxshr pk 16) 3) 0))
+             (values pw0 pw1 0 (fxand pk 65535))
+             (bind ((q0 i64) (q1 i64) (q2 i64) (q3 i64)) (v6-scan-loop s j2 end (fxor 16 (fx- 7 n1)) 0 0)
+               (if (fx< q0 0) (values -1 0 0 0) (values (fxor pw0 q0) (fxor pw1 q1) q2 q3))))))
+        (t
+         (bind ((q0 i64) (q1 i64) (q2 i64) (q3 i64)) (v6-scan-loop s j2 end (fxor 16 (fx- 7 n1)) 0 0)
+           (if (fx< q0 0) (values -1 0 0 0) (values (fxor pw0 q0) (fxor pw1 q1) q2 q3)))))))
+
+  ;; Fast 6-register pre-:: scanner for first 1..4 hextets directly into final network-order (w0, w1);
+  ;; zero 48-bit shift-register math, zero v6-unpack-pre, zero is-post checks; hands off to v6-scan-loop at n==4.
+  (def- v6-pre4 ((s str) (i i64) (end i64) (n i64) (w0 i64) (w1 i64)) -> (values i64 i64 i64 i64)
+    (let ((pk (v6-read-hextet s i end (v6-lut-str!))))
+      (if (or (fx< pk 0) (not (fx= (fxand (fxshr pk 16) 3) 1)))
+        (values -1 0 0 0)
+        (let* ((val (fxand pk 65535))
+               (j1 (fx+ (fxshr pk 18) 1))
+               (n1 (fx+ n 1))
+               (nw0 (cond ((fx= n 0) (fxshl val 16)) ((fx= n 1) (fxor w0 val)) (t w0)))
+               (nw1 (cond ((fx= n 2) (fxshl val 16)) ((fx= n 3) (fxor w1 val)) (t w1))))
+          (cond
+            ((fx= j1 end) (values -1 0 0 0))
+            ((fx= (byte s j1) 58) (v6-gap4 s (fx+ j1 1) end n1 nw0 nw1))
+            ((fx< n1 4) (v6-pre4 s j1 end n1 nw0 nw1))
+            (t (v6-scan-loop s j1 end 4 (fxshr nw0 16) (fxor (fxshl (fxand nw0 65535) 32) nw1))))))))
+
   ;; Parse IPv6 span s[lo..hi) (2 <= hi-lo <= 45) in registers with zero heap allocs; returns w0=-1 on error.
   (def- v6-parse-regs ((s str) (lo i64) (hi i64)) -> (values i64 i64 i64 i64)
     (if (fx= (byte s lo) 58)
       (if (fx= (byte s (fx+ lo 1)) 58)
         (if (fx= (fx- hi lo) 2) (values 0 0 0 0) (v6-scan-loop s (fx+ lo 2) hi 23 0 0))
         (values -1 0 0 0))
-      (v6-scan-loop s lo hi 0 0 0)))
+      (v6-pre4 s lo hi 0 0 0)))
 
   ;; Parse IPv6 within [0, end) reusing the zero-alloc register parser.
   (def- parse-v6-span ((text str) (end i64)) -> (res/Result IpAddr str)
@@ -410,24 +454,34 @@
                  (t (values -1 -1)))
                (if (fx< p 0) (put buf 0 -1)
                  (let ((an (fx- slash lo)))
-                   (cond
-                     ((or (fx< an 2) (fx> an 45)) (put buf 0 -1))
-                     ((early-colon-span? s lo an)
-                      (bind ((w0 i64) (w1 i64) (w2 i64) (w3 i64)) (v6-parse-regs s lo slash)
-                        (if (fx< w0 0) (put buf 0 -1)
-                          (bind ((nw0 i64) (nw1 i64) (nw2 i64) (nw3 i64))
-                            (cond
-                              ((fx<= p 32) (values (if (fx= p 0) 0 (mask32! w0 p)) 0 0 0))
-                              ((fx<= p 64) (values w0 (mask32! w1 (fx- p 32)) 0 0))
-                              ((fx<= p 96) (values w0 w1 (mask32! w2 (fx- p 64)) 0))
-                              (t (values w0 w1 w2 (if (fx< p 128) (mask32! w3 (fx- p 96)) w3))))
-                            (put (put (put (put (put (put (put (put (put (put buf 0 128) 1 w0) 2 w1) 3 w2) 4 w3) 5 p) 6 nw0) 7 nw1) 8 nw2) 9 nw3)))))
-                     ((and (fx<= p 32) (fx>= an 7) (fx<= an 15))
-                      (let ((word (v4-word s lo slash)))
-                        (if (fx< word 0) (put buf 0 -1)
-                          (let ((nw0 (if (fx= p 0) 0 (mask32! word p))))
-                            (put (put (put (put (put (put (put (put (put (put buf 0 32) 1 word) 2 0) 3 0) 4 0) 5 p) 6 nw0) 7 0) 8 0) 9 0)))))
-                     (t (put buf 0 -1)))))))))))
+                   (if (or (fx< an 2) (fx> an 45))
+                     (put buf 0 -1)
+                     (let* ((fw (if (fx>= an 4) (bytes-u32-at s lo) 0))
+                            (is-v6
+                              (if (fx>= an 4)
+                                (or (and (fx> an 4) (fx= (byte s (fx+ lo 4)) 58))
+                                    (let ((ec--x (fxxor fw 976894522)))
+                                      (not (fx= (fxand (fxand (fx- ec--x 16843009) (fxxor ec--x 2155905152)) 2155905152) 0))))
+                                (or (fx= (byte s lo) 58)
+                                    (fx= (byte s (fx+ lo 1)) 58)
+                                    (and (fx> an 2) (fx= (byte s (fx+ lo 2)) 58))))))
+                       (cond
+                         (is-v6
+                          (bind ((w0 i64) (w1 i64) (w2 i64) (w3 i64)) (v6-parse-regs s lo slash)
+                            (if (fx< w0 0) (put buf 0 -1)
+                              (bind ((nw0 i64) (nw1 i64) (nw2 i64) (nw3 i64))
+                                (cond
+                                  ((fx<= p 32) (values (if (fx= p 0) 0 (mask32! w0 p)) 0 0 0))
+                                  ((fx<= p 64) (values w0 (mask32! w1 (fx- p 32)) 0 0))
+                                  ((fx<= p 96) (values w0 w1 (mask32! w2 (fx- p 64)) 0))
+                                  (t (values w0 w1 w2 (if (fx< p 128) (mask32! w3 (fx- p 96)) w3))))
+                                (put (put (put (put (put (put (put (put (put (put buf 0 128) 1 w0) 2 w1) 3 w2) 4 w3) 5 p) 6 nw0) 7 nw1) 8 nw2) 9 nw3)))))
+                         ((and (fx<= p 32) (fx>= an 7) (fx<= an 15))
+                          (let ((word (v4-word-w0 s lo slash fw)))
+                            (if (fx< word 0) (put buf 0 -1)
+                              (let ((nw0 (if (fx= p 0) 0 (mask32! word p))))
+                                (put (put (put (put (put (put (put (put (put (put buf 0 32) 1 word) 2 0) 3 0) 4 0) 5 p) 6 nw0) 7 0) 8 0) 9 0)))))
+                         (t (put buf 0 -1)))))))))))))
 
   ;; Zero-alloc CIDR overlap check between raw masked network (width, nw0..nw3, p) and a Cidr probe b.
   (def cidr-overlaps-raw? ((width i64) (nw0 i64) (nw1 i64) (nw2 i64) (nw3 i64) (p i64) (b Cidr)) -> bool
