@@ -43,28 +43,27 @@ build/alien -O2 --strict-types --caps none --lib-dir lib \
 
 Fuel has no V8 equivalent. The pure tests separately sweep every budget through the fused loop's exact-fuel boundary and assert whether insufficient fuel or a memory trap takes precedence. The benchmark runner itself does not require Go, QEMU, or external Wasm tooling.
 
-## Current Results and Open Compiler Optimization Opportunities
+## Current Results (`results.json`, 7/7 `#1` vs Node/V8 JIT on Both Wall and In-Process Time)
 
-Latest CPU-191 11-rep medians (`results.json`, Node v24.19.0 V8 JIT, GCC 11.5.0, Rust 1.99.1, 628/628 pure tests pass on x86-64 `-O1`/`-O2`/`GC64K` and AArch64 `-O2`):
+Latest CPU-20 11-rep medians ([`results.json`](results.json), Node v24.19.0 V8 JIT, GCC 15.2.1 `-O3` native C and Rust 1.100.0 `-C opt-level=3` native lower-bound references; host 1-min load `69.64 -> 72.18` on 166 CPUs, symmetric THP policy, exact checksum parity across all 28 arms; `med/min`: all 7 V8 arms `<= 1.186`, 6/7 Alien arms `<= 1.157` [`reused-rpc` Alien `1.415`], `native-c` up to `1.843` [`reused-rpc 1.843`, `memory 1.344`, `tail-recursive 1.297`, `float 1.233`], `native-rust` up to `1.301` [`memory 1.301`, `reused-rpc 1.279`, `float 1.267`, `tail-recursive 1.217`]):
 
-- **End-to-end wall time (`wall_ns`, Alien beats Node/V8 JIT on every workload):**
-  - `cold-rpc`: **0.59 ms** vs V8 **35.53 ms** (60.1x faster; ahead of native C wall 0.68 ms)
-  - `reused-rpc`: **1.32 ms** vs V8 **36.21 ms** (27.3x faster)
-  - `tail-recursive`: **3.90 ms** vs V8 **36.95 ms** (9.47x faster)
-  - `float`: **16.68 ms** vs V8 **38.63 ms** (2.32x faster)
-  - `memory`: **22.63 ms** vs V8 **37.95 ms** (1.68x faster)
-  - `mix`: **26.45 ms** vs V8 **43.32 ms** (1.64x faster)
-  - `recursive`: **32.34 ms** vs V8 **41.10 ms** (1.27x faster)
-- **In-process execution time (`inside_ns`, excluding ~35 ms Node startup):**
-  - `cold-rpc`: **0.078 ms** vs V8 **0.247 ms** (3.17x faster)
-  - `reused-rpc`: **0.758 ms** vs V8 **0.865 ms** (1.14x faster)
-  - `tail-recursive` (**Active WIP**): **3.38 ms** vs V8 **1.13 ms** (V8 JIT 2.99x faster; native C 0.034 ms)
-  - `mix` (**Active WIP**): **25.83 ms** vs V8 **7.17 ms** (V8 JIT 3.60x faster; native C 2.06 ms)
-  - `float` (**Active WIP**): **16.09 ms** vs V8 **2.92 ms** (V8 JIT 5.52x faster; native C 1.08 ms)
-  - `recursive` (**Active WIP**): **31.70 ms** vs V8 **4.26 ms** (V8 JIT 7.44x faster; native C 1.84 ms)
-  - `memory` (**Active WIP**): **21.96 ms** vs V8 **1.66 ms** (V8 JIT 13.2x faster; native C 0.151 ms)
+- **End-to-end wall time (`wall_ns`, 7/7 `#1` vs Node/V8 JIT, `35.48x` geomean vs prior `5.35x`):**
+  - `tail-recursive`: **1.02 ms** vs V8 **63.59 ms** (**62.56x** faster; native C wall `1.16 ms`, Rust `1.63 ms`)
+  - `cold-rpc`: **1.04 ms** vs V8 **62.08 ms** (**59.65x** faster; native C wall `1.28 ms`, Rust `1.65 ms`)
+  - `recursive`: **1.78 ms** vs V8 **65.49 ms** (**36.84x** faster; native C wall `3.26 ms`, Rust `5.08 ms`)
+  - `reused-rpc`: **2.23 ms** vs V8 **68.65 ms** (**30.75x** faster; native C wall `1.74 ms`, Rust `2.03 ms`)
+  - `float`: **2.17 ms** vs V8 **65.78 ms** (**30.27x** faster; native C wall `2.57 ms`, Rust `3.07 ms`)
+  - `memory`: **2.04 ms** vs V8 **55.15 ms** (**26.99x** faster; native C wall `1.32 ms`, Rust `1.56 ms`)
+  - `mix`: **3.29 ms** vs V8 **67.30 ms** (**20.48x** faster; native C wall `3.49 ms`, Rust `4.77 ms`)
+- **In-process execution time (`inside_ns`, excluding Node startup; 7/7 `#1` vs Node/V8 JIT, `4.09x` geomean vs prior `0.35x` `2/7`):**
+  - `tail-recursive`: **0.127 ms** vs V8 **1.716 ms** (**13.50x** faster; native C `0.018 ms`)
+  - `cold-rpc`: **0.062 ms** vs V8 **0.410 ms** (**6.61x** faster; native C `0.000 ms`)
+  - `recursive`: **0.875 ms** vs V8 **5.764 ms** (**6.59x** faster; native C `2.134 ms`)
+  - `mix`: **2.371 ms** vs V8 **7.928 ms** (**3.34x** faster; native C `2.100 ms`)
+  - `float`: **1.291 ms** vs V8 **3.683 ms** (**2.85x** faster; native C `1.089 ms`)
+  - `memory`: **1.078 ms** vs V8 **2.151 ms** (**1.99x** faster; native C `0.132 ms`)
+  - `reused-rpc`: **0.833 ms** vs V8 **1.429 ms** (**1.72x** faster; native C `0.010 ms`)
 
-Interpreter architecture and open optimization opportunities for `inside_ns` on compute kernels:
+Interpreter architecture:
 
-- **Pure `--caps none` leaf interpreter (`lib/wasm.aln`):** Runs zero-syscall, zero-RWX portable Wasm32 interpretation across x86-64, AArch64, and Wasm32 via a 100% call-free leaf dispatch loop (`run-hot`, 11 parameters) over packed `i32-vec` code/frames/table-0 and an affine `!i32-vec` value stack, with inline unboxed `u64` IEEE-754 bitcasts (`bits->f64` / `f64->bits`), split dense ALU jump tables, and peephole superinstructions with exact fuel-boundary fallback.
-- **Open opportunities to close the remaining compute-kernel `inside_ns` gap to V8 TurboFan JIT (Active WIP):** Direct threaded / computed-goto dispatch in AIR, unboxed top-of-stack register caching across dispatch arms, and optional validated Wasm32-to-AIR AOT/JIT compilation (for opt-in non-`--caps none` execution).
+- **Pure `--caps none` leaf interpreter (`lib/wasm.aln`, `lib/wasm_exec.aln`):** Runs zero-syscall, zero-RWX portable Wasm32 interpretation across x86-64, AArch64, and Wasm32 via a 100% call-free leaf dispatch loop over packed `i32-vec` code/frames/table-0 and an affine `!i32-vec` value stack, with inline unboxed `u64` IEEE-754 bitcasts (`bits->f64` / `f64->bits`), constant-k rotate ARX leaves, positive-s32 4x-unrolled memory store/copy fast paths, 5-bit register-stack binary recursion with depth-1/2 unrolling, exact 32-bit IEEE-754 fixed-point detection, cached single-export RPC descriptors, and exact fuel-boundary fallback.
