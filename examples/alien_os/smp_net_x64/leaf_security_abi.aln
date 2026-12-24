@@ -37,7 +37,7 @@
   (extern-c c-mprotect "mprotect" ((addr c-ptr) (len u64) (prot i32)) -> i32)
   (extern-c c-readlink "readlink" ((path c-str) (buf c-ptr) (sz u64)) -> i64)
   (extern-c c-sigaction "sigaction" ((sig i32) (act c-ptr) (old c-ptr)) -> i32)
-  (extern-c c-call-raw "lsec_call_raw"
+  (extern-c c-call-raw "lb_call6"
     ((fn u64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i64)
   (extern-c c-fflush "fflush" ((stream c-ptr)) -> i32)
   (extern-c c-fork "fork" () -> i32)
@@ -75,7 +75,7 @@
   ;; Maximum unsigned 64-bit integer.
   (def u64-max () -> int 18446744073709551615)
 
-  ;; Leaf dispatch IDs matching leaf_security_shim.c.
+  ;; Leaf dispatch IDs shared by the wrapper parser and C twin dispatch.
   (def lid-pte-encode () -> i64 0)
   ;; Leaf ID for obj_init.
   (def lid-obj-init () -> i64 1)

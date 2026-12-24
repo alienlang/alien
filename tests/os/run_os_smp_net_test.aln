@@ -414,7 +414,7 @@
 ;; Compiles and runs vnet_unit_test.aln against vmm_vnet.h to verify VirtIO 1.2 status, ring disjointness, and descriptor checks.
 (def- check-vnet-unit ((work str)) -> sym (!fs-ro !exec !io)
   (let ((cc (sh/which "cc"))
-        (hdr "examples/alien_os/smp_net_x64/vmm_vnet.h")
+        (adapter "examples/alien_os/smp_net_x64/kvm_smp_net.c")
         (src "examples/alien_os/smp_net_x64/vnet_unit_test.aln"))
     (cond
       ((null cc) (skip "vmm_vnet.h VirtIO 1.2 unit tests" "cc not found"))
@@ -424,16 +424,15 @@
               (aln-o (cat work "/vnet_unit_test.o"))
               (bin (cat work "/vnet_unit_test"))
               (b-c (sh/exec-timeout 60 nil
-                     (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" "-D_GNU_SOURCE"
-                           "-DALIEN_OS_VNET_EXPORT" "-include" "errno.h" "-include" "stdio.h"
-                           "-I" "examples/alien_os/smp_net_x64"
-                           "-x" "c" "-c" hdr "-o" vnet-o) nil))
+                     (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" "-DALIEN_OS_VNET_EXPORT"
+                           "-iquote" work "-c" adapter "-o" vnet-o) nil))
               (b-a (if (fx= (at b-c 0) 0)
                      (sh/exec-timeout 60 nil
                        (list "./build/alien" "--strict-types" "--out-obj" aln-o "--file" src) nil)
                      b-c))
               (b (if (fx= (at b-a 0) 0)
-                   (sh/exec-timeout 60 nil (list cc aln-o vnet-o "-pthread" "-lm" "-o" bin) nil)
+                   (sh/exec-timeout 60 nil (list cc aln-o vnet-o (cat work "/vmm-vnet-leaves.o")
+                                          (cat work "/ksn_policy.o") "-pthread" "-lm" "-o" bin) nil)
                    b-a)))
          (if (not (fx= (at b 0) 0))
            (report nil "vmm_vnet.h VirtIO 1.2 unit tests" (cat "build failed: " (at b 2)))
@@ -500,7 +499,8 @@
                      b-a))
               (b (if (fx= (at b-c 0) 0)
                    (sh/exec-timeout 60 nil
-                     (list cc "-no-pie" aln-o shim-o (cat work "/net_c.o") "-lm" "-pthread" "-o" bin) nil)
+                     (list cc "-no-pie" aln-o shim-o (cat work "/leaf_bench_shim.o")
+                           (cat work "/net_c.o") "-lm" "-pthread" "-o" bin) nil)
                    b-c)))
          (if (not (fx= (at b 0) 0))
            (report nil (leaf-security-name) (cat "build failed: " (at b 2)))
@@ -1096,7 +1096,7 @@
              (_ (write-file src (leaf-regress-c)))
              (cc (sh/exec-timeout 60 nil
                    (list cc-bin "-std=c11" "-O2" "-no-pie" "-I" "examples/alien_os/smp_net_x64"
-                         src (cat work "/net_c.o") "-o" bin)
+                         src (cat work "/net_c.o") (cat work "/vmm-vnet-leaves.o") "-o" bin)
                    nil))
              (run (if (fx= (at cc 0) 0)
                     (sh/exec-timeout 30 nil

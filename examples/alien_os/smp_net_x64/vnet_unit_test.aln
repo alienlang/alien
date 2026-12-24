@@ -1,6 +1,8 @@
 ;;; Pure-Alien host unit tests for vmm_vnet.h VirtIO-MMIO v2 protocol, ring placement,
 ;;; DMA aperture isolation, backpressure recovery, and descriptor validation.
 
+(extern-c c-handle-io "handle_io" ((run c-ptr) (extent i64) (snapshot c-ptr)) -> i64)
+(extern-c c-validate "ksn_elf_validate_loads" ((img c-ptr) (size i64) (entry i64)) -> i64)
 (extern-c c-vnet-bind "vnet_abi_bind" ((base c-ptr)) -> void)
 (extern-c c-vnet-init-dev "vnet_init_dev"
   ((v c-ptr) (dma c-ptr) (base u64) (sz u64) (fd i32) (poll i32)) -> void)
@@ -436,6 +438,21 @@
          (f (chk f (and (fx= (c-recv-nb peer-fd got 128) 60)
                         (fx= (ffi-read-u8 got 0) 171)
                         (fx= (ffi-read-u8 got 59) 171)) "chained TX bytes match"))
+         ;; One notify, two distinct heads, and both cursors advance through 0xffff.
+         (_ (c-set-q v 1 65535 65535))
+         (_ (ffi-write-u16 ram (fx+ (tx-used) 2) 65535))
+         (_ (ffi-memset (ffi-ptr-add ram (fx+ (tx-buf) 128)) 0 72))
+         (_ (ffi-write-u8 ram (fx+ (tx-buf) 140) 42))
+         (_ (put-desc ram (tx-desc) 2 (fx+ (tx-buf) 128) 72 0 0))
+         (_ (post-avail ram (tx-avail) 65535 0 0))
+         (_ (post-avail ram (tx-avail) 0 2 1))
+         (f (chk f (and (fx= (c-wr v (vm-queue-notify) 1) 0) (not (broken? v))
+                        (= (c-field v 2) 3) (= (c-field v 7) 1) (= (c-field v 8) 1)
+                        (= (ffi-read-u16 ram (fx+ (tx-used) 2)) 1)
+                        (= (ffi-read-u32 ram (fx+ (tx-used) 4)) 2)
+                        (fx= (c-recv-nb peer-fd got 128) 60) (= (ffi-read-u8 got 0) 171)
+                        (fx= (c-recv-nb peer-fd got 128) 60) (= (ffi-read-u8 got 0) 42)
+                        (fx= (c-recv-nb peer-fd got 128) -1)) "TX wrap drains each posted head once in order"))
          (_ (c-vnet-destroy v))
          (f (expect-tx-broken v ram dev-fd (tx-buf) 0 0 0 "zero-len TX descriptor rejected" f))
          (f (expect-tx-broken v ram dev-fd (tx-buf) (fx+ (vnet-hdr-sz) (fx+ (vnet-frame-max) 1)) 0 0
@@ -697,7 +714,57 @@
     (ffi-free-buf frame 60)
     f))
 
-;; Entry point running all 7 vmm_vnet.h unit test groups and printing VNET-UNIT PASS.
+;; A KVM exit can name bytes only after the fixed header. Exercise offset wrap,
+;; the widened product and the exact end point through the production Linux adapter.
+(def- test-io-snapshot ((run int) (f0 i64)) -> i64 (!io !ffi)
+  (let ((snap (ffi-ptr-add run 4096)))
+    (ffi-memset run 0 4112)
+    (ffi-write-u8 run 32 1)
+    (ffi-write-u8 run 33 2)
+    (ffi-write-u16 run 34 1540)
+    (write-u32-le run 36 1)
+    (ffi-write-u64 run 40 4094)
+    (let* ((f (chk f0 (and (= (c-handle-io run 4096 snap) 1) (= (ffi-read-u64 snap 8) 4094)
+                           (= (ffi-read-u16 snap 2) 1540)) "shutdown at exact extent"))
+           (f (chk f (= (c-handle-io run 4095 snap) -2) "shutdown crosses extent"))
+           (_ (ffi-write-u64 run 40 18446744073709551615))
+           (f (chk f (= (c-handle-io run 4096 snap) -2) "wrapped I/O offset"))
+           (_ (ffi-write-u64 run 40 2351))
+           (f (chk f (= (c-handle-io run 4096 snap) -2) "I/O inside kvm_run header"))
+           (_ (ffi-write-u64 run 40 2352))
+           (_ (write-u32-le run 36 2147483649))
+           (f (chk f (= (c-handle-io run 4096 snap) -2) "size times count exceeds u32"))
+           (_ (write-u32-le run 36 0))
+           (f (chk f (= (c-handle-io run 4096 snap) -1) "zero I/O count"))
+           (_ (write-u32-le run 36 1))
+           (_ (ffi-write-u8 run 32 2)))
+      (chk f (= (c-handle-io run 4096 snap) -1) "invalid I/O direction"))))
+
+;; Fill a bounded ELF program header array with one-byte, readable PT_LOADs.
+(def- fill-loads ((img int) (off i64)) -> bool !ffi
+  (if (fx>= off 3648) t
+    (progn
+      (write-u32-le img off 1)
+      (write-u32-le img (fx+ off 4) 4)
+      (ffi-write-u64 img (fx+ off 24) 4096)
+      (ffi-write-u64 img (fx+ off 40) 1)
+      (fill-loads img (fx+ off 56)))))
+
+;; Exercise the last of 64 span slots without booting synthetic ELF data. The
+;; complementary loader rejects these overlapping spans before any actual boot.
+(def- test-load-window ((img int) (f0 i64)) -> i64 (!io !ffi)
+  (ffi-memset img 0 4096)
+  (ffi-write-u64 img 32 64)
+  (ffi-write-u16 img 56 64)
+  (fill-loads img 64)
+  (let* ((f (chk f0 (= (c-validate img 3648 0) 0) "last ELF span fits"))
+         (f (chk f (= (c-validate img 3647 0) -1) "short final program header"))
+         (_ (write-u32-le img 3596 5))
+         (f (chk f (= (c-validate img 3648 0) -6) "last ELF span permission conflict"))
+         (_ (ffi-write-u16 img 56 65)))
+    (chk f (= (c-validate img 4096 0) -1) "reject a 65th program header")))
+
+;; Run the host policy and device groups before reporting success.
 (def main () -> i64 (!fs-ro !io !ffi)
   (if (not (bind-vnet-blob)) 2
     (let* ((ram (ffi-alloc-buf (ram-sz)))
@@ -707,7 +774,9 @@
         (progn (c-vnet-free v) (ffi-free-buf fds 16) (ffi-free-buf ram (ram-sz)) 2)
         (let* ((sv0 (read-u32-le fds 0))
                (sv1 (read-u32-le fds 4))
-               (f (test-status-and-queues v ram sv0 0))
+               (f (test-io-snapshot ram 0))
+               (f (test-load-window ram f))
+               (f (test-status-and-queues v ram sv0 f))
                (f (test-tx-backpressure v ram f))
                (f (test-tx-descriptors v ram sv0 sv1 f))
                (f (test-rx-descriptors v ram sv0 f))

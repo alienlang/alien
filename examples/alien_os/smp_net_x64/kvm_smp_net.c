@@ -1,7 +1,4 @@
-/* Minimal /dev/kvm VMM C boundary shim for AlienOS SMP + VirtIO-Net (x86-64).
- * CLI, ELF/PVH, VM/vCPU/CPUID/regs, COM1, KVM_RUN, VirtIO-Net/watchdog threads, and wire client
- * live in Pure Alien (kvm_smp_net_*.aln + smp_host_emit.aln) + dual-arch Typed Alien-S leaves.
- * Retains only formal-anchored ELF/IO/VirtIO checks and compile-time ABI locks. */
+/* Linux header, pthread and socket ABI adapters for the Typed Alien-S VMM. */
 #define _GNU_SOURCE
 #include <elf.h>
 #include <errno.h>
@@ -12,20 +9,15 @@
 #include <sched.h>
 #include <signal.h>
 #include <stddef.h>
-#include <stdio.h>
-#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 
+#include "ksn_policy.h"
 #include "smp_net.h"
 #include "vmm_vnet.h"
-
-extern void ksn_aln_vm_finish(int code, const char *why);
-extern int ksn_aln_com1_io(int port, int out, uint8_t *data, uint32_t size, uint32_t count);
-extern int ksn_aln_shutdown_io(const uint8_t *data);
 
 #define ELF_MAX_PHDRS 64
 
@@ -67,10 +59,7 @@ typedef struct {
   char why[256];
 } Vm;
 
-typedef struct {
-  uint64_t lo, hi, file_hi, pg_lo, pg_hi, off;
-  uint32_t flags;
-} ElfSpan;
+typedef loadspan ElfSpan;
 
 typedef struct {
   uint64_t size, entry;
@@ -168,131 +157,84 @@ _Static_assert(
         KVM_EXIT_SHUTDOWN == 8 && KVM_EXIT_INTR == 10,
     "Vm/Opts/Com1/ElfSpan/Vnet/kvm_run ABI must match kvm_smp_net_*.aln and smp_host_emit.aln");
 
-Vm vm;
-Com1 com1 = {.lock = PTHREAD_MUTEX_INITIALIZER};
-Vnet vnet;
-Opts opt;
-ElfImage kimg;
-static inline void vm_finish(int code, const char *why) { ksn_aln_vm_finish(code, why); }
+_Static_assert(sizeof(Vm) == 392 && sizeof(Com1) == 1024 && sizeof(ElfImage) == 3608 &&
+                   offsetof(struct kvm_run, io.direction) == 32 &&
+                   offsetof(struct kvm_run, io.size) == 33 && offsetof(struct kvm_run, io.port) == 34 &&
+                   offsetof(struct kvm_run, io.count) == 36 &&
+                   offsetof(struct kvm_run, io.data_offset) == 40 && KVM_EXIT_IO_IN == 0 &&
+                   KVM_EXIT_IO_OUT == 1 && PT_LOAD == 1 && PF_R == 4 && (PF_W | PF_X) == 3,
+               "VMM storage and input policy must match Linux x86-64");
+_Static_assert(G_NET + NET_LEN <= G_RAM_SIZE, "net DMA aperture must fit guest RAM");
+_Static_assert(NET_DMA_OFF == NET_RXD && NET_DMA_OFF % 4096 == 0,
+               "the DMA aperture starts at the first ring");
 
-/* Formal-anchored PT_LOAD permission, RAM/DMA/domain-pool bounds, and 4 KiB page W^X validator. */
-static const char *elf_check_load(const Elf64_Phdr *ph, const ElfSpan *spans, int nspans,
-                                  ElfSpan *s) {
-  memset(s, 0, sizeof *s);
-  if (!ph->p_memsz)
-    return NULL;
-  if (!(ph->p_flags & PF_R))
-    return "PT_LOAD without PF_R";
-  uint64_t a = ph->p_paddr;
-  if (a >= G_RAM_SIZE || ph->p_memsz > G_RAM_SIZE - a)
-    return "PT_LOAD out of guest RAM";
-  uint64_t end = a + ph->p_memsz;
-  if (a < G_NET + NET_LEN && end > G_NET)
-    return "PT_LOAD overlaps the virtio-net DMA region";
-  if (end > G_DOM_POOL)
-    return "PT_LOAD beyond the kernel image window (domain pool)";
-  s->lo = a;
-  s->hi = end;
-  s->file_hi = a + ph->p_filesz;
-  s->pg_lo = a & ~0xfffull;
-  s->pg_hi = (end + 0xfffull) & ~0xfffull;
-  s->off = ph->p_offset;
-  s->flags = ph->p_flags;
-  for (int j = 0; j < nspans; ++j) {
-    if (s->pg_lo < spans[j].pg_hi && spans[j].pg_lo < s->pg_hi &&
-        ((s->flags ^ spans[j].flags) & (PF_W | PF_X)))
-      return "PT_LOAD segments with different W/X permissions share a 4 KiB page";
-  }
-  return NULL;
+extern int64_t vnet_aln_tx_next(Vnet *, size_t, uint8_t *, size_t, VnetTx *, size_t);
+extern int64_t vnet_aln_rx(Vnet *, size_t, uint8_t *, size_t, const uint8_t *, size_t);
+extern int64_t vnet_aln_write(Vnet *, size_t, uint8_t *, size_t, uint64_t, uint64_t);
+
+#ifdef ALIEN_OS_VNET_EXPORT
+static const uint8_t *vnet_b;
+void vnet_abi_bind(const uint8_t *b) { vnet_b = b; }
+#define vnet_ext_call                                                                              \
+  ((int64_t (*)(Vnet *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))(uintptr_t)(vnet_b + 24u))
+#else
+extern int64_t vnet_ext_call(Vnet *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+#endif
+
+void vnet_init_dev(Vnet *v, uint8_t *dma, uint64_t dma_base, uint64_t dma_size, int fd,
+                   int poll_mode) {
+  pthread_mutex_init(&v->lock, NULL);
+  vnet_ext_call(v, 5, (uintptr_t)dma, dma_base, dma_size,
+                ((uint64_t)(uint32_t)poll_mode << 32) | (uint32_t)fd);
 }
 
-const char *ksn_elf_validate_loads(const uint8_t *img, uint64_t size, uint64_t entry) {
-  ElfImage *k = &kimg;
-  k->size = size;
-  k->entry = entry;
-  k->nspans = 0;
-  Elf64_Ehdr eh;
-  memcpy(&eh, img, sizeof eh);
-  for (int i = 0; i < eh.e_phnum; ++i) {
-    Elf64_Phdr ph;
-    memcpy(&ph, img + eh.e_phoff + (uint64_t)i * sizeof ph, sizeof ph);
-    if (ph.p_offset > k->size || ph.p_filesz > k->size - ph.p_offset)
-      return "phdr file span out of bounds";
-    if (ph.p_type != PT_LOAD)
-      continue;
-    ElfSpan s;
-    const char *bad = elf_check_load(&ph, k->spans, k->nspans, &s);
-    if (bad)
-      return bad;
-    if (s.hi > s.lo)
-      k->spans[k->nspans++] = s;
-  }
-  return NULL;
+void vnet_init_net_region(Vnet *v, uint8_t *net, uint64_t net_gpa, int fd, int poll_mode) {
+  vnet_init_dev(v, net + NET_DMA_OFF, net_gpa + NET_DMA_OFF, NET_LEN - NET_DMA_OFF, fd, poll_mode);
 }
 
-/* Formal-anchored KVM_EXIT_IO metadata, bounds, shutdown port, COM1 width, and deny-by-default
- * policy. */
-int handle_io(int i) {
-  struct kvm_run *run = vm.run[i];
-  uint32_t size = run->io.size, count = run->io.count;
-  if ((run->io.direction != KVM_EXIT_IO_IN && run->io.direction != KVM_EXIT_IO_OUT) ||
-      (size != 1 && size != 2 && size != 4) || count == 0) {
-    vm_finish(1, "invalid KVM_EXIT_IO metadata");
-    return -1;
+/* Alien-S cannot call the external send bridge. Resume only after it publishes completion. */
+int vnet_tx_drain(Vnet *v) {
+  VnetTx tx;
+  tx.left = UINT16_MAX;
+  for (int sent = 0;; ++sent) {
+    int64_t n = vnet_aln_tx_next(v, sizeof *v, v->dma, v->dma_size, &tx, sizeof tx);
+    if (n <= 0 || vnet_ext_call(v, 6, (uintptr_t)tx.data, n, tx.head, 0) != 0)
+      return sent;
   }
-  uint64_t total = (uint64_t)size * count;
-  if (run->io.data_offset < sizeof *run || run->io.data_offset > vm.run_size ||
-      total > vm.run_size - run->io.data_offset) {
-    vm_finish(1, "KVM_EXIT_IO data out of kvm_run bounds");
-    return -1;
-  }
-  uint8_t *data = (uint8_t *)run + run->io.data_offset;
-  uint16_t port = run->io.port;
-  int out = run->io.direction == KVM_EXIT_IO_OUT;
-  if (port == G_SHUTDOWN_PORT) {
-    if (!out || size != 2 || count != 1) {
-      vm_finish(1, "invalid shutdown port access (want one 16-bit OUT)");
-      return -1;
-    }
-    return ksn_aln_shutdown_io(data);
-  }
-  if (port >= 0x3f8 && port <= 0x3ff) {
-    if (size != 1) {
-      vm_finish(1, "COM1 access wider than one byte");
-      return -1;
-    }
-    return ksn_aln_com1_io(port, out, data, size, count);
-  }
-  fprintf(stderr, "kvm_smp_net: vcpu %d %s of unmodeled I/O port %#x (size %u, count %u)\n", i,
-          out ? "write" : "read", port, size, count);
-  vm_finish(1, "access to an unmodeled I/O port");
-  return -1;
 }
 
-/* ---- Formal-anchored VirtIO-Net locked operations ---- */
-void ksn_vnet_tx_locked(void) {
-  pthread_mutex_lock(&vnet.lock);
-  vnet_tx_drain(&vnet);
-  pthread_mutex_unlock(&vnet.lock);
+int vnet_rx_deliver(Vnet *v, const uint8_t *frame, size_t n) {
+  return (int)vnet_aln_rx(v, sizeof *v, v->dma, v->dma_size, frame, n);
 }
-int ksn_vnet_rx_locked(const uint8_t *f, size_t n) {
-  pthread_mutex_lock(&vnet.lock);
-  int rrc = vnet_rx_deliver(&vnet, f, (size_t)n);
-  pthread_mutex_unlock(&vnet.lock);
-  return rrc;
+
+int vnet_write_reg(Vnet *v, uint64_t off, uint32_t val) {
+  int rc = (int)vnet_aln_write(v, sizeof *v, v->dma, v->dma_size, off, val);
+  if (rc == 1) {
+    vnet_tx_drain(v);
+    return 0;
+  }
+  return rc;
 }
-int ksn_vnet_poll_step(const uint8_t *f, size_t n, int have) {
-  pthread_mutex_lock(&vnet.lock);
-  int rrc = have ? vnet_rx_deliver(&vnet, f, n) : 0;
-  int did = rrc > 0;
-  if (vnet_tx_drain(&vnet) > 0)
-    did = 1;
-  pthread_mutex_unlock(&vnet.lock);
-  return did | ((rrc != 0) << 1);
+
+#ifdef ALIEN_OS_VNET_EXPORT
+_Static_assert(NET_RXD == 0x1000ULL && NET_RXA == 0x1400ULL && NET_RXU == 0x1800ULL &&
+                   NET_TXD == 0x2000ULL && NET_TXA == 0x2400ULL && NET_TXU == 0x2800ULL &&
+                   0x4000ULL >= NET_DMA_OFF && 0x8000ULL >= NET_DMA_OFF &&
+                   NET_DMA_OFF == 0x1000ULL && NET_TXB == 0x23000ULL && NET_LEN == 0x43000ULL &&
+                   G_NET == 0x1800000ULL,
+               "unit-test rings use the guest's net-region layout");
+extern uintptr_t vnet_aln_gpa(Vnet *, size_t, uint64_t, uint64_t);
+uint8_t *vnet_gpa(Vnet *v, uint64_t a, uint64_t n) {
+  return (uint8_t *)vnet_aln_gpa(v, sizeof *v, a, n);
 }
-void ksn_init_vnet(const int *sv) {
-  _Static_assert(G_NET + NET_LEN <= G_RAM_SIZE, "net DMA aperture must fit guest RAM");
-  _Static_assert(NET_DMA_OFF == NET_RXD && NET_DMA_OFF % 4096 == 0,
-                 "the DMA aperture starts at the first ring");
-  vnet_init_net_region(&vnet, vm.ram + G_NET, G_NET, sv[0], opt.poll_mode);
+int vnet_abi_tx_drain(Vnet *v) { return vnet_tx_drain(v); }
+uint32_t vnet_abi_rd(Vnet *v, uint64_t off) { return (uint32_t)vnet_ext_call(v, 2, off, 0, 0, 0); }
+#endif
+
+/* Snapshot the anonymous Linux UAPI record once for both policy and dispatch. */
+int64_t handle_io(const struct kvm_run *run, int64_t extent, void *snapshot) {
+  _Static_assert(sizeof(run->io) == 16, "vCPU I/O snapshot size");
+  const __typeof__(run->io) io = run->io;
+  __builtin_memcpy(snapshot, &io, sizeof io);
+  return ksn_io_policy(io.direction, io.size, io.port, io.count, io.data_offset, extent);
 }

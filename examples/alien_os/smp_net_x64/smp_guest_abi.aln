@@ -1,0 +1,126 @@
+;;; Build-only x86-64 ABI witness. Compile with the production xa-sk-hw-src,
+;;; xa-sk2-leaves-a-src and xa-sk-dom-src definitions, never link this check into either guest.
+;;; The header checks pin macro values; kernel.ld checks the linked Ring-0 buffer strides.
+
+;; Check the actual table writers against packed hardware records and the scheduler's frame ABI.
+(def xa-smp-guest-abi-src ()
+  '(;; Dedicated zero-filled records for this single-shot probe; they never enter a guest image.
+    (static-buf pcs 768 :align 64)
+    (static-buf gdt 64)
+    (static-buf tss 104)
+    (static-buf args 40)
+    (static-buf idt 4096)
+    (static-buf exc 256)
+    (static-buf misc 40)
+    (static-buf sched 8192)
+
+    ;; The last eight bytes are cache-line tail padding. kernel.ld checks the 64-byte base.
+    (struct-layout GuestCpu
+      (self u64) (cpu u64) (apic u64) (cr3 u64) (online u64) (timer_on u64) (stopped u64)
+      (gs_ok u64) (prot_ok u64) (seen_cmd u64) (cr0 u64) (cr4 u64) (efer u64) (prot_gen u64)
+      (tick_cycles u64) (ticks u64) (shoot_ipis u64) (faults u64) (kicks u64) (dirty_traps u64)
+      (dirty_faults u64) (scratch0 u64) (scratch1 u64) (padding u64))
+
+    ;; Hardware TSS and interrupt gate use byte packing, including the unaligned RSP0.
+    (struct-layout :packed GuestTss
+      (reserved0 u32) (rsp0 u64) (rsp1 u64) (rsp2 u64) (reserved1 u64)
+      (ist1 u64) (ist2 u64) (ist3 u64) (ist4 u64) (ist5 u64) (ist6 u64) (ist7 u64)
+      (reserved2 u64) (reserved3 u16) (iomap u16))
+    (struct-layout :packed GuestGate
+      (lo u16) (selector u16) (ist u8) (kind u8) (mid u16) (hi u32) (reserved u32))
+
+    ;; PVH start_info and the exact in-place scheduler context, from the low address up.
+    (struct-layout GuestPvh
+      (magic u32) (version u32) (flags u32) (nr_modules u32) (modlist_paddr u64)
+      (cmdline_paddr u64) (rsdp_paddr u64) (memmap_paddr u64) (memmap_entries u32) (reserved u32))
+    (struct-layout GuestFrame
+      (r15 u64) (r14 u64) (r13 u64) (r12 u64) (r11 u64) (r10 u64) (r9 u64) (r8 u64)
+      (rbp u64) (rdi u64) (rsi u64) (rdx u64) (rcx u64) (rbx u64) (rax u64)
+      (vector u64) (err u64) (rip u64) (cs u64) (rflags u64) (rsp u64) (ss u64))
+
+    ;; Pin every per-CPU field consumed by the GS, protection, IRQ and scheduler paths.
+    (def- check_cpu () -> i64
+      (if (or (!= (sizeof GuestCpu) 192) (!= (* 4 (sizeof GuestCpu)) 768)
+              (!= (offsetof GuestCpu self) 0) (!= (offsetof GuestCpu cpu) 8)
+              (!= (offsetof GuestCpu apic) 16) (!= (offsetof GuestCpu cr3) 24)
+              (!= (offsetof GuestCpu online) 32) (!= (offsetof GuestCpu timer_on) 40)
+              (!= (offsetof GuestCpu stopped) 48) (!= (offsetof GuestCpu gs_ok) 56)
+              (!= (offsetof GuestCpu prot_ok) 64) (!= (offsetof GuestCpu seen_cmd) 72)
+              (!= (offsetof GuestCpu cr0) 80) (!= (offsetof GuestCpu cr4) 88)
+              (!= (offsetof GuestCpu efer) 96) (!= (offsetof GuestCpu prot_gen) 104)
+              (!= (offsetof GuestCpu tick_cycles) 112) (!= (offsetof GuestCpu ticks) 120)
+              (!= (offsetof GuestCpu shoot_ipis) 128) (!= (offsetof GuestCpu faults) 136)
+              (!= (offsetof GuestCpu kicks) 144) (!= (offsetof GuestCpu dirty_traps) 152)
+              (!= (offsetof GuestCpu dirty_faults) 160) (!= (offsetof GuestCpu scratch0) 168)
+              (!= (offsetof GuestCpu scratch1) 176))
+        (return 1))
+      (let ((off i64 (* 3 (sizeof GuestCpu))))
+        (if (!= (call-leaf sk2_aln_percpu_op pcs 3 1234 0 0) 0) (return 2))
+        (if (!= (field-get GuestCpu self pcs off) 1234) (return 3))
+        (if (!= (call-leaf sk2_aln_percpu_op pcs 7 1234 1234 3) 0) (return 4))
+        (if (!= (field-get GuestCpu gs_ok pcs off) 1) (return 5))
+        (field-put! GuestCpu scratch1 pcs off 5678)
+        (if (!= (call-leaf sk2_aln_percpu_op pcs 11 0 0 0) 5678) (return 6)))
+      (return 0))
+
+    ;; Test the real TSS writer with distinct stack addresses, not only a size calculation.
+    (def- check_tss () -> i64
+      (if (or (!= (sizeof GuestTss) 104) (!= (offsetof GuestTss rsp0) 4)
+              (!= (offsetof GuestTss ist1) 36) (!= (offsetof GuestTss ist2) 44)
+              (!= (offsetof GuestTss ist3) 52) (!= (offsetof GuestTss iomap) 102))
+        (return 7))
+      (put-u64! args 8 0x12345000)
+      (put-u64! args 16 0x2000)
+      (put-u64! args 24 0x3000)
+      (put-u64! args 32 0x4000)
+      (if (!= (call-leaf sk_aln_init_cpu_tables gdt tss args) 0) (return 8))
+      (if (or (!= (field-get GuestTss rsp0 tss 0) 0x12345000)
+              (!= (field-get GuestTss ist1 tss 0) 0x2000)
+              (!= (field-get GuestTss ist2 tss 0) 0x3000)
+              (!= (field-get GuestTss ist3 tss 0) 0x4000)
+              (!= (field-get GuestTss iomap tss 0) (sizeof GuestTss)))
+        (return 9))
+      (return 0))
+
+    ;; Pin the NMI target, gate attributes and disjoint NMI, double-fault and IRQ stack choices.
+    (def- check_idt () -> i64
+      (if (or (!= (sizeof GuestGate) 16) (!= (* 256 (sizeof GuestGate)) 4096)) (return 10))
+      (put-u64! exc 16 0x123456789abc)
+      (if (!= (call-leaf sk_aln_init_idt idt exc misc) 0) (return 11))
+      (let ((nmi i64 (* 2 (sizeof GuestGate))))
+        (if (or (!= (field-get GuestGate lo idt nmi) 0x9abc)
+                (!= (field-get GuestGate mid idt nmi) 0x5678)
+                (!= (field-get GuestGate hi idt nmi) 0x1234)
+                (!= (field-get GuestGate selector idt nmi) 0x18)
+                (!= (field-get GuestGate kind idt nmi) 0x8e)
+                (!= (field-get GuestGate ist idt nmi) 3)
+                (!= (field-get GuestGate ist idt (* 8 (sizeof GuestGate))) 1)
+                (!= (field-get GuestGate ist idt (* 48 (sizeof GuestGate))) 2))
+          (return 12)))
+      (return 0))
+
+    ;; The two SWAPGS tests use CS after two and zero normalization words, respectively.
+    (def guest_abi_check () -> i64
+      (if (or (!= (offsetof GuestPvh magic) 0) (!= (offsetof GuestPvh cmdline_paddr) 24)
+              (!= (sizeof GuestPvh) 56) (!= (sizeof GuestFrame) 176)
+              (!= (offsetof GuestFrame r15) 0) (!= (offsetof GuestFrame rax) 112)
+              (!= (offsetof GuestFrame vector) 120) (!= (offsetof GuestFrame err) 128)
+              (!= (offsetof GuestFrame rip) 136) (!= (offsetof GuestFrame cs) 144)
+              (!= (offsetof GuestFrame rflags) 152) (!= (offsetof GuestFrame rsp) 160)
+              (!= (offsetof GuestFrame ss) 168))
+        (return 13))
+      (if (!= (call-leaf sk_aln_dom_ctx sched 16 0x40000000 0) -1) (return 14))
+      ;; Cross-check the last domain slot against the actual Ring-3 context initializer.
+      (if (!= (call-leaf sk_aln_dom_ctx sched 15 0x40000000 1) 0) (return 15))
+      (let ((base i64 (+ (* 15 256) 80)))
+        (if (or (!= (field-get GuestFrame rip sched base) 0x40000000)
+                (!= (field-get GuestFrame cs sched base) 0x2b)
+                (!= (field-get GuestFrame rflags sched base) (bit-or 0x202 (bit-or (shl 1 10) (shl 1 18))))
+                (!= (field-get GuestFrame rsp sched base) (+ 0x40002000 4096))
+                (!= (field-get GuestFrame ss sched base) 0x23))
+          (return 16)))
+      (let ((cpu i64 (call-leaf check_cpu)))
+        (if (!= cpu 0) (return cpu)))
+      (let ((tss i64 (call-leaf check_tss)))
+        (if (!= tss 0) (return tss)))
+      (return (call-leaf check_idt)))))

@@ -1,4 +1,4 @@
-/* Minimal C-ABI indirect-call shim and Linux ABI locks for leaf_security_test.aln. */
+/* Compile-only Linux header checks. The security harness and benchmark share lb_call6. */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stddef.h>
@@ -16,9 +16,3 @@ _Static_assert(sizeof(struct stat) == 144u && offsetof(struct stat, st_size) == 
                    offsetof(struct sigaction, sa_flags) == 136u &&
                    offsetof(siginfo_t, si_addr) == 16u,
                "Linux x86-64 stat/mmap/prctl/sigaction ABI must match leaf_security_abi.aln");
-
-int64_t lsec_call_raw(uint64_t fn, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4,
-                      int64_t a5) {
-  return ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(uintptr_t)fn)(
-      a0, a1, a2, a3, a4, a5);
-}

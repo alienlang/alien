@@ -1,10 +1,8 @@
 /* AlienOS SMP + VirtIO-Net guest: Xen PVH 32-bit entry, the real-mode AP startup trampoline, the
  * uniform 22-quadword trap frame stubs (with SWAPGS for Ring-3 entries) and the Ring-3 domain code.
  * Flag discipline: the BSP and every AP load RFLAGS = 2 (AC, DF, IF, TF, NT and IOPL clear) as soon as they have
- * a stack, and every trap stub clears RFLAGS.AC and DF before any Ring-0 C code runs, so a Ring-3 domain that sets
- * them (u_spin and u_count do, on purpose) can never leak them into the kernel. */
-
-#include "smp_net.h"
+ * a stack, and every trap stub clears RFLAGS.AC and DF before calling any kernel leaf. Typed Alien-S starts
+ * at the x86-64 ABI, after the mode switch, segment reload and bootstrap stack setup (smp_guest_entry.aln). */
 
 .section .note.Xen,"a",@note
 .balign 4
@@ -36,7 +34,8 @@ boot32:
     jne boot_reject
     mov %ebx, boot_info
 
-    /* Kernel tables: PML4[0] -> PDPT; PDPT[0] -> 1 GiB of global 2 MiB supervisor pages;
+    /* CR3 must be usable before any x86-64 leaf can run. Clear all four contiguous pages explicitly.
+     * Kernel tables: PML4[0] -> PDPT; PDPT[0] -> 1 GiB of global 2 MiB supervisor pages;
      * PDPT[3] -> the uncached 3..4 GiB device window (virtio-mmio, LAPIC). */
     xor %eax, %eax
     mov $kernel_pml4, %edi
@@ -96,7 +95,7 @@ boot_reject:
     jmp 6b
 
 .code64
-boot64:
+.macro INIT_SEGMENTS
     mov $0x10, %ax
     mov %ax, %ds
     mov %ax, %es
@@ -104,6 +103,9 @@ boot64:
     xor %eax, %eax
     mov %ax, %fs
     mov %ax, %gs
+.endm
+boot64:
+    INIT_SEGMENTS
     lea kstack_top0(%rip), %rsp
     xor %ebp, %ebp
     call kernel_main
@@ -112,23 +114,13 @@ boot64:
 /* AP long-mode entry: index the per-CPU kernel stack by the LAPIC id and enter ap_main(apic_id). */
 .global ap64
 ap64:
-    mov $0x10, %ax
-    mov %ax, %ds
-    mov %ax, %es
-    mov %ax, %ss
-    xor %eax, %eax
-    mov %ax, %fs
-    mov %ax, %gs
-    movabs $0xfee00020, %rbx
-    mov (%rbx), %edi
-    shr $24, %edi
-    cmp $4, %edi
-    jae 7f
-    lea kstacks(%rip), %rsp
-    mov %edi, %eax
-    inc %eax
-    shl $14, %rax             /* 16 KiB per CPU */
-    add %rax, %rsp
+    INIT_SEGMENTS
+    lea ap_boot_stack_top(%rip), %rsp
+    mov $0xfee00000, %edi
+    mov $4096, %esi
+    call guest_ap_stack       /* SysV pair: RAX = APIC ID, RDX = checked top offset */
+    mov %eax, %edi
+    lea kstacks(%rdx), %rsp   /* no Typed Alien-S stack switch primitive */
     xor %ebp, %ebp
     call ap_main
 7:  cli
@@ -136,7 +128,7 @@ ap64:
     jmp 7b
 
 /* ---- AP startup trampoline: SIPI vector 0x08 starts it in real mode at 0x0800:0000 ----
- * Every AP uses the one ap_boot_stack_top in .bss (for the call to enter_long_mode32) until ap64 switches
+ * Every AP uses the one ap_boot_stack_top in .bss for enter_long_mode32 and guest_ap_stack until ap64 switches
  * to its own kernel stack, keeping the trampoline page strictly read/execute. Safe because smp_boot starts
  * APs one at a time and waits for percpu[c].online before sending the next INIT/SIPI. */
 .section .ap_tramp,"ax",@progbits
@@ -191,60 +183,31 @@ isr_\vec:
     jmp trap_common
 .endm
 
-/* NMIs are fatal for this guest. A dedicated IST and a lock-free, GS-independent shutdown
- * path are safe even when one interrupts the common stub during a SWAPGS transition. */
+/* IST3 may interrupt SWAPGS. Do not use hw-isr's CS-based SWAPGS or assume CLAC support.
+ * Reset AC and DF without touching GS. Five hardware words leave RSP = 8 mod 16. */
 .global isr_2
 isr_2:
-    mov $G_SHUTDOWN_PORT, %dx
-    mov $G_SHUTDOWN_NMI, %ax
-    outw %ax, %dx
-    cli
-1:  hlt
-    jmp 1b
+    pushq $2
+    popfq
+    push %rax                 /* align the call; no return into the interrupted frame */
+    call guest_fatal_nmi
+    ud2
 
-ISR_NOERR 0
-ISR_NOERR 1
-ISR_NOERR 3
-ISR_NOERR 4
-ISR_NOERR 5
-ISR_NOERR 6
-ISR_NOERR 7
-ISR_ERR 8
-ISR_NOERR 9
-ISR_ERR 10
-ISR_ERR 11
-ISR_ERR 12
-ISR_ERR 13
-ISR_ERR 14
-ISR_NOERR 15
-ISR_NOERR 16
-ISR_ERR 17
-ISR_NOERR 18
-ISR_NOERR 19
-ISR_NOERR 20
-ISR_ERR 21
-ISR_NOERR 22
-ISR_NOERR 23
-ISR_NOERR 24
-ISR_NOERR 25
-ISR_NOERR 26
-ISR_NOERR 27
-ISR_NOERR 28
-ISR_ERR 29                   /* #VC pushes an error code: a dedicated stub keeps the frame layout exact */
-ISR_ERR 30                   /* #SX pushes an error code */
-ISR_NOERR 31
-ISR_NOERR 48
-ISR_NOERR 64
-ISR_NOERR 65
-ISR_NOERR 255
+.irp vec, 0,1,3,4,5,6,7,9,15,16,18,19,20,22,23,24,25,26,27,28,31,48,64,65,255
+    ISR_NOERR \vec
+.endr
+/* Includes #VC (29) and #SX (30): the hardware already pushed their error word. */
+.irp vec, 8,10,11,12,13,14,17,21,29,30
+    ISR_ERR \vec
+.endr
 .global isr_other
 isr_other:
     pushq $0
     pushq $256
     jmp trap_common
 
-/* The entry CS decides SWAPGS on the way in; the (possibly rewritten) frame's CS decides it on the way out,
- * so a tick that switches between a Ring-3 domain and the CPU's Ring-0 idle context keeps GS consistent. */
+/* Typed hw-isr forbids frame escape and writes to the IRETQ words. The scheduler replaces the full
+ * 22-word frame in place, including CS. Decide SWAPGS independently using entry and replacement CS. */
 trap_common:
     testb $3, 24(%rsp)
     jz 1f
@@ -294,7 +257,8 @@ trap_common:
 /* ---- Ring-3 domain code: one shared read/execute page mapped at U_CODE in every domain ----
  * u_spin and u_count first set RFLAGS.DF and RFLAGS.AC (both are writable at CPL 3; CR0.AM is clear, so AC only
  * matters to SMAP in Ring 0). Every timer tick that interrupts them therefore enters the kernel with both set,
- * which the sched command uses to prove the trap stubs clear them before C code runs. */
+ * which the sched command uses to prove the trap stubs clear them before dispatch. These fixed-VA
+ * witnesses run without a calling ABI and must keep their exact fault instructions and flags. */
 .macro DIRTY_FLAGS
     std
     pushfq
@@ -368,38 +332,10 @@ kboot_uvas:
     .quad 0x40000000 + (u_dirty_gp - user_code_start)
     .quad 0x40000000 + (u_umip - user_code_start)
 
-.section .data,"aw",@progbits
-.balign 8
-boot_gdt:
-    .quad 0
-    .quad 0x00cf9a000000ffff
-    .quad 0x00cf92000000ffff
-    .quad 0x00af9a000000ffff
-boot_gdt_end:
+/* The 32-bit GDTR, like the tables above, needs a linker relocation, not a literal initializer. */
 boot_gdt_ptr:
-    .word boot_gdt_end - boot_gdt - 1
+    .word 4 * 8 - 1
     .long boot_gdt
-.global boot_info
-boot_info: .long 0
 boot_reject_msg: .asciz "AlienOS smp-net: bad PVH boot info\n"
 
-.section .bss,"aw",@nobits
-.balign 4096
-.global kernel_pml4, kernel_pdpt, kernel_pd, kernel_pd_mmio
-kernel_pml4: .skip 4096
-kernel_pdpt: .skip 4096
-kernel_pd: .skip 4096
-kernel_pd_mmio: .skip 4096
-.balign 16
-.skip 1024
-bsp_boot_stack_top:
-.balign 16
-.skip 1024
-ap_boot_stack_top:
-.balign 4096
-.global kstacks, kstack_top0
-kstacks:
-    .skip 16384
-kstack_top0:
-    .skip 16384 * 3
 .section .note.GNU-stack,"",@progbits

@@ -6,7 +6,7 @@
 
   (import kvm_smp_net_kvm :as kvm)
 
-  (extern-c c-elf-validate-loads "ksn_elf_validate_loads" ((img c-ptr) (sz u64) (entry u64)) -> c-ptr)
+  (extern-c c-elf-validate-loads "ksn_elf_validate_loads" ((img c-ptr) (sz i64) (entry i64)) -> i64)
   (extern-c c-init-signals "ksn_init_signals" () -> i32)
   (extern-c c-get-ptrs "ksn_get_ptrs" ((out c-ptr)) -> void)
   (extern-c c-signal "signal" ((sig i32) (fn u64)) -> u64)
@@ -140,12 +140,22 @@
           (let ((eok (or exec-ok (and (not (fx= (fxand fl 1) 0)) (>= entry lo) (< entry fhi)))))
             (check-spans-and-entry spans (fx+ j 1) n entry eok))))))
 
-  ;; Run C formal-anchored PT_LOAD validator followed by Pure-Alien PT_LOAD & entry checks.
+  ;; Decode the unboxed policy result without passing a pointer to static data across the ABI.
+  (def- load-error ((code int)) -> str
+    (cond
+      ((= code -1) "phdr file span out of bounds")
+      ((= code -2) "PT_LOAD without PF_R")
+      ((= code -3) "PT_LOAD out of guest RAM")
+      ((= code -4) "PT_LOAD overlaps the virtio-net DMA region")
+      ((= code -5) "PT_LOAD beyond the kernel image window (domain pool)")
+      ((= code -6) "PT_LOAD segments with different W/X permissions share a 4 KiB page")
+      (t "invalid PT_LOAD")))
+
+  ;; Validate spans in Typed Alien-S before the complementary PT_LOAD and entry checks.
   (def- validate-all-loads ((img int) (sz i64) (phoff i64) (phnum i64) (entry i64)) -> (pair str i64) !ffi
-    (let ((err-p (c-elf-validate-loads img sz entry)))
-      (if (not (= err-p 0))
-        (let ((es (ffi-read-cstr err-p 128)))
-          (cons (if (stringp es) es "invalid PT_LOAD") 0))
+    (let ((code (c-elf-validate-loads img sz entry)))
+      (if (not (= code 0))
+        (cons (load-error code) 0)
         (let ((pe (check-loads-phdrs img phoff 0 phnum)))
           (if (fx> (len pe) 0)
             (cons pe 0)
