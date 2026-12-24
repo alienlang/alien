@@ -2,8 +2,9 @@
 ;;; Apple SDK or Objective-C runtime, so clang compiles the gnustep-1.9 ARC ABI with legacy dispatch against the small
 ;;; runtime below (class registration, ivar layout, message lookup, retain / release, weak slots and associations),
 ;;; and the host code under test is cut verbatim from the shipped sources: AMUIKitSheetDelegate and
-;;; bindSheetDismissal, the host's dismissPresentation:, am_ios_host_send_dismiss_modal and TouchKit's overriding
-;;; presentationControllerDidAttemptToDismiss: (which never calls super). The real am_uikit_s_dismiss leaf is linked.
+;;; bindSheetDismissal, ui_present and dropModals, the host's dismissSheet and dismissPresentation:,
+;;; am_ios_host_send_dismiss_modal and TouchKit's sheet and button overrides. Real addPresChrome controls exercise
+;;; both leaf objects and the pop path.
 ;;; Every mutant must end with its exact check id as exit status.
 
 (module ios_uikit_leaf_s_sheet
@@ -108,15 +109,61 @@
       "void objc_storeStrong(void **slot, void *o) {\n"
       "  void *old = *slot;\n  *slot = objc_retain(o);\n  objc_release(old);\n}\n"
       "void *objc_retainAutoreleasedReturnValue(void *o) { return objc_retain(o); }\n"
-      "static void *pool[256];\nstatic long pooled;\n"
+      "static void *pool[1024];\nstatic long pooled;\n"
       "void *objc_autoreleasePoolPush(void) { return (void *)pooled; }\n"
       "void objc_autoreleasePoolPop(void *mark) { while (pooled > (long)mark) objc_release(pool[--pooled]); }\n"
       "void *objc_autoreleaseReturnValue(void *o) {\n"
-      "  if (pooled == 256) abort();\n  return pool[pooled++] = o;\n}\n"
+      "  if (pooled == 1024) abort();\n  return pool[pooled++] = o;\n}\n"
       "void *objc_retainAutoreleaseReturnValue(void *o) { return objc_autoreleaseReturnValue(objc_retain(o)); }\n"
+      "void *_NSConcreteGlobalBlock[32];\nvoid *objc_retainBlock(void *o) { return o; }\n"
+      "void objc_enumerationMutation(void *o) { (void)o; abort(); }\n"
+      "void *objc_getAssociatedObject(void *o, const void *key) {\n"
+      "  (void)key;\n  Obj *e = entry(o);\n  return e ? e->assoc : NULL;\n}\n"
+      "int is_dismiss(Sel *s) { return s && !strcmp(s->name, \"dismissPresentation:\"); }\n"
       "void objc_setAssociatedObject(void *o, const void *key, void *value, int policy) {\n"
       "  Obj *e = entry(o);\n  (void)key; (void)policy;\n"
       "  if (e) objc_storeStrong(&e->assoc, value);\n}\n"))
+
+  ;; Minimal view tree with real control targets, distinct card and backdrop parents, and a detachable window.
+  (def- views () -> str
+    (cat
+      "@class NSString, AMUIKitNode;\nextern int is_dismiss(SEL);\n"
+      "typedef struct { struct { double width, height; } size; } CGRect;\n"
+      "#define CGRectMake(x,y,w,h) ((CGRect){{w,h}})\n#define S(s,n) nil\n"
+      "#define CGAffineTransformIdentity 0\ntypedef int UIViewAutoresizing;\nenum { UIControlStateNormal, UIControlEventTouchUpInside, AMFlexible,\n"
+      "  NSTextAlignmentCenter, NO = 0, YES = 1 };\n"
+      "@interface UIColor : NSObject\n+ (id)colorWithWhite:(double)w alpha:(double)a;\n"
+      "+ (id)systemBackgroundColor;\n+ (id)secondarySystemBackgroundColor;\n@end\n"
+      "@implementation UIColor\n+ (id)colorWithWhite:(double)w alpha:(double)a { return nil; }\n"
+      "+ (id)systemBackgroundColor { return nil; }\n+ (id)secondarySystemBackgroundColor { return nil; }\n@end\n"
+      "@interface UIView : NSObject { @public __unsafe_unretained UIView *superview; NSInteger tag;\n"
+      "  UIView *children[3]; int count; BOOL attached; }\n"
+      "- (UIView *)superview;\n- (id)window;\n- (NSInteger)tag;\n- (void)setTag:(NSInteger)t;\n"
+      "- (BOOL)isDescendantOfView:(UIView *)v;\n- (instancetype)initWithFrame:(CGRect)r;\n"
+      "- (void)addSubview:(UIView *)v;\n- (UIView *)layer;\n- (void)setCornerRadius:(double)r;\n"
+      "- (id)tintColor;\n- (CGRect)bounds;\n- (void)setFrame:(CGRect)r;\n- (void)removeFromSuperview;\n"
+      "- (void)setAccessibilityViewIsModal:(BOOL)m;\n- (void)setTransform:(int)t;\n"
+      "- (void)setBackgroundColor:(id)c;\n- (void)setAutoresizingMask:(int)m;\n@end\n"
+      "@implementation UIView\n- (UIView *)superview { return superview; }\n"
+      "- (id)window { return attached ? self : superview.window; }\n"
+      "- (instancetype)initWithFrame:(CGRect)r { return self; }\n"
+      "- (void)addSubview:(UIView *)v {\n  children[count++] = v;\n  v->superview = self;\n}\n"
+      "- (UIView *)layer { return self; }\n- (void)setCornerRadius:(double)r {}\n- (id)tintColor { return nil; }\n"
+      "- (CGRect)bounds { return (CGRect){{390, 844}}; }\n- (void)setFrame:(CGRect)r {}\n"
+      "- (void)setBackgroundColor:(id)c {}\n- (void)setAutoresizingMask:(int)m {}\n"
+      "- (void)setTag:(NSInteger)t { tag = t; }\n- (NSInteger)tag { return tag; }\n"
+      "- (void)removeFromSuperview {\n  superview = nil;\n  attached = NO;\n}\n"
+      "- (void)setAccessibilityViewIsModal:(BOOL)m {}\n- (void)setTransform:(int)t {}\n"
+      "- (BOOL)isDescendantOfView:(UIView *)v {\n"
+      "  for (UIView *c = self; c; c = c->superview) if (c == v) return 1;\n  return 0;\n}\n@end\n"
+      "@interface UILabel : UIView\n- (void)setTextAlignment:(int)a;\n- (void)setText:(NSString *)s;\n@end\n"
+      "@implementation UILabel\n- (void)setTextAlignment:(int)a {}\n- (void)setText:(NSString *)s {}\n@end\n"
+      "@interface UIButton : UIView { @public __unsafe_unretained id target; SEL action; int events; }\n"
+      "- (void)setTitleColor:(id)c forState:(int)s;\n- (void)setTitle:(NSString *)t forState:(int)s;\n"
+      "- (void)addTarget:(id)t action:(SEL)a forControlEvents:(int)e;\n@end\n@implementation UIButton\n"
+      "- (void)setTitleColor:(id)c forState:(int)s {}\n- (void)setTitle:(NSString *)t forState:(int)s {}\n"
+      "- (void)addTarget:(id)t action:(SEL)a forControlEvents:(int)e {\n"
+      "  target = t;\n  action = a;\n  events = e;\n}\n@end\n"))
 
   ;; The UIKit / host surface the extracted code touches.
   (def- mocks () -> str
@@ -128,32 +175,40 @@
       "extern void objc_setAssociatedObject(id o, const void *key, id value, int policy);\n"
       "#define OBJC_ASSOCIATION_RETAIN_NONATOMIC 1\n#define assertMain(x) ((void)0)\n#define nil ((id)0)\n"
       "__attribute__((objc_root_class)) @interface NSObject { @public Class isa; }\n"
-      "+ (id)new;\n+ (Class)class;\n- (BOOL)isKindOfClass:(Class)c;\n@end\n"
+      "+ (id)alloc;\n+ (id)new;\n+ (Class)class;\n- (BOOL)isKindOfClass:(Class)c;\n@end\n"
       "@implementation NSObject\n"
       "+ (id)new { return (__bridge_transfer id)amrt_alloc((__bridge void *)self); }\n"
+      "+ (id)alloc { return [self new]; }\n"
       "+ (Class)class { return self; }\n"
       "- (BOOL)isKindOfClass:(Class)c {\n"
       "  struct S { void *isa; struct S *sup; } *k = *(struct S **)(__bridge void *)self;\n"
       "  while (k && k != (__bridge struct S *)c) k = k->sup;\n  return k != NULL;\n}\n@end\n"
       "@protocol UISheetPresentationControllerDelegate\n@end\n"
-      "@interface UIView : NSObject { @public __unsafe_unretained UIView *superview; NSInteger tag; }\n"
-      "- (UIView *)superview;\n- (id)window;\n- (NSInteger)tag;\n- (BOOL)isDescendantOfView:(UIView *)v;\n@end\n"
-      "@implementation UIView\n- (UIView *)superview { return superview; }\n- (id)window { return nil; }\n"
-      "- (NSInteger)tag { return tag; }\n- (BOOL)isDescendantOfView:(UIView *)v {\n"
-      "  for (UIView *c = self; c; c = c->superview) if (c == v) return 1;\n  return 0;\n}\n@end\n"
-      "@interface UIButton : UIView\n@end\n@implementation UIButton\n@end\n"
+      "struct FE { unsigned long state; __unsafe_unretained id *items; unsigned long *mutations, extra[5]; };\n"
+      (views)
       "@interface Views : NSObject { @public id o[4]; NSUInteger count; }\n"
-      "- (NSUInteger)count;\n- (id)objectAtIndexedSubscript:(NSUInteger)i;\n@end\n"
+      "- (NSUInteger)count;\n- (id)lastObject;\n- (id)objectAtIndexedSubscript:(NSUInteger)i;\n"
+      "- (void)addObject:(id)x;\n- (void)removeLastObject;\n- (void)removeAllObjects;\n@end\n"
       "@implementation Views\n- (NSUInteger)count { return count; }\n"
-      "- (id)objectAtIndexedSubscript:(NSUInteger)i { return o[i]; }\n@end\n"
-      "@interface UIViewController : NSObject\n- (UIView *)view;\n@end\n"
-      "@implementation UIViewController\n- (UIView *)view { return nil; }\n@end\n"
+      "- (id)lastObject { return count ? o[count - 1] : nil; }\n"
+      "- (id)objectAtIndexedSubscript:(NSUInteger)i { return o[i]; }\n- (void)addObject:(id)x { o[count++] = x; }\n"
+      "- (void)removeLastObject { o[--count] = nil; }\n- (void)removeAllObjects { while (count) o[--count] = nil; }\n"
+      "- (unsigned long)countByEnumeratingWithState:(struct FE *)st objects:(__unsafe_unretained id *)b\n"
+      "                                      count:(unsigned long)n {\n  static unsigned long same;\n"
+      "  if (st->state) return 0;\n  st->state = 1;\n  st->items = b;\n  st->mutations = &same;\n"
+      "  for (unsigned long i = 0; i < count; i++) b[i] = o[i];\n  return count;\n}\n@end\n"
+      "@interface UIViewController : NSObject\n- (UIView *)view;\n- (id)presentingViewController;\n"
+      "- (void)dismissViewControllerAnimated:(BOOL)a completion:(id)c;\n@end\n"
+      "@implementation UIViewController\n- (UIView *)view { return nil; }\n- (id)presentingViewController { return nil; }\n"
+      "- (void)dismissViewControllerAnimated:(BOOL)a completion:(id)c {}\n@end\n"
       "@interface UIPresentationController : NSObject\n@property(nonatomic, weak) id delegate;\n"
       "- (UIViewController *)presentedViewController;\n@end\n"
       "@implementation UIPresentationController\n@synthesize delegate = _delegate;\n"
       "- (UIViewController *)presentedViewController { return nil; }\n@end\n"
       "@protocol Swipe\n- (void)presentationControllerDidAttemptToDismiss:(UIPresentationController *)pc;\n@end\n"
-      "struct AmIosHost { uint32_t committed_view_epoch; struct { uint32_t present_count; } live; };\n"
+      "struct AmIosHost { uint32_t committed_view_epoch; struct { uint32_t present_count; } live;\n"
+      "  uint32_t committed_frame_seq; };\n"
+      "static int on_owner_thread(const AmIosHost *h) { return h != NULL; }\n"
       "static int sends, dispatched, pops;\nstatic int32_t sent_depth, sent_ep;\n"
       "static int owner_status(const AmIosHost *h) { return h ? AM_OK : AM_ERR_INVALID; }\n"
       "static int send_event(AmIosHost *h, uint8_t ev, uint32_t id, uint32_t hd, uint32_t ts, int64_t a0,\n"
@@ -163,9 +218,14 @@
       "  if (ev == AM_EV_NAV_POP) { ++sends; sent_depth = a1; sent_ep = a3; }\n"
       "  return AM_OK;\n}\n"
       "uint32_t am_ios_host_view_epoch(const AmIosHost *h) { return h->committed_view_epoch; }\n"
-      "@interface AMUIKitViewController : NSObject {\n"
-      "@public\n  AmIosHost *_alienHost;\n  Views *_modalViews;\n  uint32_t _presIds[8];\n"
-      "  UIPresentationController *sheet;\n}\n"
+      "@interface AMUIKitViewController : UIViewController {\n"
+      "@public\n  AmIosHost *_alienHost;\n  Views *_modalViews, *_presentedSheets;\n"
+      "  uint32_t _presIds[8], _presEpochs[8];\n  UIPresentationController *sheet;\n  UIView *_loaded;\n}\n"
+      "@property(nonatomic) uint32_t uiProfile;\n- (uint32_t)presentationEpoch;\n- (Views *)modalViews;\n"
+      "- (Views *)presentedSheets;\n- (UIView *)rootNodeView;\n- (UIView *)viewIfLoaded;\n"
+      "- (NSInteger)topPresentationTag;\n- (UIView *)topPresentationOverlay;\n"
+      "- (UIViewController *)topPresentationSheet;\n- (uint64_t)activeInstanceId;\n"
+      "- (void)dismissSheet:(UIViewController *)sc instance:(uint64_t)n epoch:(uint32_t)e depth:(uint32_t)d;\n"
       "- (AmIosHost *)alienHost;\n- (void)dispatchCommittedEffects;\n- (void)dismissPresentation:(UIButton *)s;\n"
       "@end\n"))
 
@@ -173,43 +233,469 @@
   (def- kit-head () -> str
     (cat
       "@interface AMTouchKitOriginTag : NSObject\n@property(nonatomic) uint32_t screenId, resultingDepth, viewEpoch;\n"
-      "@property(nonatomic, weak) UIView *owningView;\n@end\n@implementation AMTouchKitOriginTag\n"
-      "@synthesize screenId = _s, resultingDepth = _d, viewEpoch = _e, owningView = _v;\n@end\n"
-      "static char kAMTouchKitOriginTagKey;\n"
-      "#define objc_getAssociatedObject(v, k) ((void)(v), (void)(k), (AMTouchKitOriginTag *)nil)\n"
-      "#define kAMTouchKitOriginTagKey (&kAMTouchKitOriginTagKey)\n"
-      "@interface Kit : AMUIKitViewController\n"
+      "@property(nonatomic, weak) UIView *owningView;\n@property(nonatomic) uint64_t instanceId;\n@end\n"
+      "@implementation AMTouchKitOriginTag\n@synthesize instanceId = _i;\n"
+      "@synthesize screenId = _s, resultingDepth = _d, viewEpoch = _e, owningView = _v;\n"
+      "- (instancetype)initWithScreenId:(uint32_t)s resultingDepth:(uint32_t)d viewEpoch:(uint32_t)e\n"
+      "                     owningView:(UIView *)v {\n  extern int tags;\n  ++tags;\n"
+      "  _s = s;\n  _d = d;\n  _e = e;\n  _v = v;\n"
+      "  return self;\n}\n@end\n"
+      "static const void *kAMTouchKitOriginTagKey = &kAMTouchKitOriginTagKey;\n"
+      "extern id objc_getAssociatedObject(id o, const void *key);\n"
+      "int tags;\nstatic int flushes, asks, change;\nstatic long long supplied = -1;\nstatic uint64_t instance = 7;\n"
+      "static __unsafe_unretained Views *gone;\nstatic AmIosHost *late;\n"
+      "static __unsafe_unretained UIView *drain_view;\nstatic __unsafe_unretained UIView *drain_home;\n"
+      "@interface Kit : AMUIKitViewController\n- (uint64_t)activeInstanceId;\n"
+      "- (uint32_t (^)(void))tkCommittedTopScreenProvider;\n- (void)tkFlushPendingInput;\n"
       "- (AMTouchKitOriginTag *)tkFindOriginTagForView:(UIView *)view;\n"
+      "- (BOOL)requestSerializedOriginPop:(uint32_t)s resultingDepth:(uint32_t)d;\n"
       "- (BOOL)requestSerializedOriginPop:(uint32_t)s resultingDepth:(uint32_t)d originViewEpoch:(uint32_t)e;\n"
+      "- (AMTouchKitOriginTag *)stampOriginTagOnView:(UIView *)v screenId:(uint32_t)s resultingDepth:(uint32_t)d\n"
+      "                                   viewEpoch:(uint32_t)e;\n- (AMTouchKitOriginTag *)tkSyncPlainOverlayTags;\n"
+      "- (BOOL)tkPopOrigin:(AMTouchKitOriginTag *)t from:(id)o;\n"
       "@end\n"))
+
+  ;; Pending work can replace the screen, change depth, reset the runtime or detach the overlay before dispatch;
+  ;; changes 6 and 7 detach or reparent the sender's view during the drain, 8 detaches it from the provider, 9
+  ;; re-attaches it, 11 empties the stack, 12 replaces the native sheet, 13 removes it, 14 presents a host stack
+  ;; during the drain, 15 removes it from the provider and 16 commits from the provider. `asks` counts provider calls.
+  (def- kit-input () -> str
+    (cat
+      "- (uint64_t)activeInstanceId { return instance; }\n"
+      "- (uint32_t (^)(void))tkCommittedTopScreenProvider {\n"
+      "  if (supplied < 0) return nil;\n"
+      "  return ^{\n    ++asks;\n    if (change == 8) drain_view->attached = NO;\n"
+      "    if (change == 16) ++late->committed_view_epoch;\n    if (change == 18) commit_sheet();\n"
+      "    if (change == 15) gone->count = 0;\n    return (uint32_t)supplied;\n  };\n}\n"
+      "- (void)tkFlushPendingInput {\n  ++flushes;\n"
+      "  if (change == 1) ++_presIds[1];\n"
+      "  if (change == 2) ++_alienHost->committed_view_epoch;\n"
+      "  if (change == 3) ++instance;\n"
+      "  if (change == 4) _modalViews->o[1] = [UIView new];\n"
+      "  if (change == 5) _modalViews->count = 1;\n"
+      "  if (change == 6) drain_view->attached = NO;\n"
+      "  if (change == 7) drain_view->superview = drain_home;\n"
+      "  if (change == 9) drain_view->attached = YES;\n"
+      "  if (change == 11) _modalViews->count = 0;\n"
+      "  if (change == 12) _presentedSheets->o[0] = [Presented new];\n"
+      "  if (change == 13) {\n    _modalViews->count = 1;\n    _presentedSheets->count = 0;\n  }\n"
+      "  if (change == 14) _modalViews->count = 2;\n  if (change == 17) commit_sheet();\n}\n"))
+
+  ;; k = 0 Dismiss, 1 Back, 2 backdrop. Use the actual chrome factory and its installed action and target.
+  (def- kit-taps () -> str
+    (cat
+      "static void fire(UIButton *b) {\n"
+      "  if (b->events == UIControlEventTouchUpInside && is_dismiss(b->action))\n"
+      "    [b->target dismissPresentation:b];\n}\n"
+      "static int tap(int k, uint32_t sid) {\n"
+      "  int z = sid ? 0 : 40;\n"
+      "  AmIosHost host = {31, {2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
+      "  stamp_pres(vc, 31);\n"
+      "  Views *v = [Views new];\n  vc->_modalViews = v;\n  v->count = 2;\n"
+      "  UIView *ov = [UIView new];\n  ov->attached = YES;\n  v->o[0] = [UIView new];\n  v->o[1] = ov;\n"
+      "  vc->_presIds[0] = 88;\n  vc->_presIds[1] = sid;\n"
+      "  AmIosPresentation e = {.screen_id = sid, .pres_kind = k == 1 ? AM_PRES_NAV : AM_PRES_ALERT};\n"
+      "  double L[12];\n  AMUIKitNode *n = k == 1 ? nil : (AMUIKitNode *)(id)ov;\n"
+      "  UIView *card = addPresChrome(vc, ov, n, &e, 1, L);\n"
+      "  UIButton *b = (UIButton *)(k == 2 ? ov->children[0] : card->children[1]);\n"
+      "  long long want = ((long long)sid << 4) | 2;\n"
+      "  CHK([b isKindOfClass:UIButton.class] && b->target == vc && b.tag == want, 13 + z + k);\n"
+      "  int before = sends, effects = dispatched, queued = flushes;\n  uint64_t born = instance;\n"
+      "  change = 0;\n  supplied = -1;\n  fire(b);\n"
+      "  CHK(sends == before + 1 && dispatched == effects + 1 && flushes == queued + 1, 16 + z + k);\n"
+      "  CHK(sent_depth == 1 && sent_ep == 31, 19 + z);\n"
+      "  if (!sid) return 0;\n"
+      "  UIView *parent = b->superview;\n  queued = flushes;\n"
+      "  ov->attached = NO;\n  drain_view = ov;\n  change = 9;\n  fire(b);\n  ov->attached = YES;\n"
+      "  CHK(sends == before + 1 && flushes == queued, 81);\n"
+      "  b->superview = v->o[0];\n  b->superview->attached = YES;\n  drain_view = (UIView *)b;\n"
+      "  drain_home = parent;\n  change = 7;\n  fire(b);\n  b->superview = parent;\n"
+      "  CHK(sends == before + 1 && flushes == queued, 82);\n"
+      "  change = 0;\n  drain_view = nil;\n  drain_home = nil;\n"
+      "  ov->attached = NO;\n  fire(b);\n  ov->attached = YES;\n  CHK(sends == before + 1 && flushes == queued, 20);\n"
+      "  queued = flushes;\n  b->tag ^= 16;\n  fire(b);\n  b->tag ^= 16;\n"
+      "  CHK(sends == before + 1 && flushes == queued, 21);\n"
+      "  b->superview = v->o[0];\n  fire(b);\n  b->superview = parent;\n"
+      "  CHK(sends == before + 1 && flushes == queued, 22);\n"
+      "  supplied = 88;\n  fire(b);\n  CHK(sends == before + 1, 23);\n  supplied = -1;\n"
+      "  for (change = 1; change <= 5; ++change) {\n"
+      "    fire(b);\n    CHK(sends == before + 1 && dispatched == effects + 1, 23 + change);\n"
+      "    vc->_presIds[1] = sid;\n    host.committed_view_epoch = 31;\n"
+      "    v->o[1] = ov;\n    v->count = 2;\n    instance = born;\n  }\n"
+      "  change = 0;\n  CHK(![vc requestSerializedOriginPop:sid resultingDepth:0 originViewEpoch:31], 29);\n"
+      "  CHK([vc requestSerializedOriginPop:sid resultingDepth:1 originViewEpoch:31], 30);\n"
+      "  CHK(sends == before + 2 && dispatched == effects + 2, 31);\n  return 0;\n}\n"))
+
+  ;; A presented controller and its presentation controller, so a sheet swipe can find a stamped origin.
+  (def- kit-sheet-mocks () -> str
+    (cat
+      "@interface Presented : UIViewController { @public UIView *root; }\n@end\n"
+      "@implementation Presented\n- (UIView *)view { return root; }\n@end\n"
+      "@interface Pres : UIPresentationController { @public Presented *shown; }\n@end\n"
+      "@implementation Pres\n- (UIViewController *)presentedViewController { return shown; }\n@end\n"))
+
+  ;; Epochs, live host tag against provider, screen 0, and origins that go stale before or during the drain.
+  (def- kit-revalidate () -> str
+    (cat
+      "static int revalidate(void) {\n"
+      "  AmIosHost host = {30, {2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
+      "  Views *v = [Views new];\n  vc->_modalViews = v;\n  v->count = 2;\n"
+      "  UIView *low = [UIView new], *ov = [UIView new];\n  low->attached = YES;\n  ov->attached = YES;\n"
+      "  v->o[0] = low;\n  v->o[1] = ov;\n  vc->_presIds[0] = 88;\n  vc->_presIds[1] = 22;\n"
+      "  UIButton *b = [UIButton new];\n  [ov addSubview:b];\n  b.tag = (22 << 4) | 2;\n"
+      "  stamp_pres(vc, 31); /* layout stamps the origin before epoch 31 is published */\n"
+      "  [vc tkSyncPlainOverlayTags];\n  host.committed_view_epoch = 31;\n"
+      "  change = 0;\n  supplied = -1;\n  int before = sends;\n  [vc dismissPresentation:b];\n"
+      "  CHK(sends == before + 1 && sent_ep == 31, 60);\n"
+      "  drain_home = low;\n  supplied = 22;\n  before = sends;\n"
+      "  for (change = 6; change <= 8; ++change) {\n"
+      "    drain_view = change == 7 ? (UIView *)b : ov;\n    int asked = asks;\n    [vc dismissPresentation:b];\n"
+      "    CHK(sends == before, 65 + change);\n"
+      "    CHK(asks - asked == (change == 8), 89); /* detached by the drain: the provider is never asked */\n"
+      "    ov->attached = YES;\n    b->superview = ov;\n  }\n"
+      "  change = 0;\n  ++instance; /* the stamped overlay outlives its runtime instance */\n"
+      "  int queued = flushes;\n  [vc dismissPresentation:b];\n  CHK(sends == before && flushes == queued, 67);\n"
+      "  v->o[1] = [NSObject new]; /* native sheet: live host tag, no overlay */\n"
+      "  queued = flushes;\n  int asked = asks;\n"
+      "  CHK(![vc requestSerializedOriginPop:22 resultingDepth:0 originViewEpoch:31] && sends == before &&\n"
+      "      flushes == queued && asks == asked, 61);\n"
+      "  CHK([vc requestSerializedOriginPop:22 resultingDepth:1 originViewEpoch:31] && sends == before + 1, 62);\n"
+      "  supplied = 33;\n"
+      "  CHK(![vc requestSerializedOriginPop:33 resultingDepth:1 originViewEpoch:31], 63);\n"
+      "  vc->_presIds[1] = 0;\n  supplied = 0;\n  before = sends;\n"
+      "  CHK(![vc requestSerializedOriginPop:0 resultingDepth:0 originViewEpoch:31] &&\n"
+      "      [vc requestSerializedOriginPop:0 resultingDepth:1 originViewEpoch:31] && sends == before + 1, 64);\n"
+      "  v->count = 0;\n  before = sends;\n"
+      "  CHK(![vc requestSerializedOriginPop:0 resultingDepth:0 originViewEpoch:31], 65);\n"
+      "  supplied = -1;\n"
+      "  CHK(![vc requestSerializedOriginPop:0 resultingDepth:0 originViewEpoch:31] && sends == before, 65);\n"
+      "  supplied = 44; /* an app-owned stack behind the provider */\n"
+      "  CHK([vc requestSerializedOriginPop:44 resultingDepth:0 originViewEpoch:31], 66);\n"
+      "  Presented *shown = [Presented new];\n  Pres *pc = [Pres new];\n  pc->shown = shown;\n"
+      "  UIView *root = [UIView new];\n  root->attached = YES;\n  shown->root = root;\n"
+      "  v->count = 2;\n  vc->_presIds[1] = 22;\n  supplied = -1;\n"
+      "  [vc stampOriginTagOnView:root screenId:22 resultingDepth:1 viewEpoch:31];\n"
+      "  before = sends;\n  [(id<Swipe>)vc presentationControllerDidAttemptToDismiss:pc];\n"
+      "  CHK(sends == before + 1, 69);\n"
+      "  change = 6;\n  drain_view = root;\n  [(id<Swipe>)vc presentationControllerDidAttemptToDismiss:pc];\n"
+      "  CHK(sends == before + 1, 70);\n  root->attached = YES;\n"
+      "  change = 0;\n  ++instance;\n  queued = flushes;\n"
+      "  [(id<Swipe>)vc presentationControllerDidAttemptToDismiss:pc];\n"
+      "  CHK(sends == before + 1 && flushes == queued, 68);\n"
+      "  drain_view = nil;\n  drain_home = nil;\n  return 0;\n}\n"))
+
+  ;; A host-owned native sheet swiped under TouchKit: the same serialized path, bound to that sheet and the runtime
+  ;; instance that presented it. Then empty stacks and native sheets refuse without draining or allocating a tag.
+  (def- kit-stock-sheet () -> str
+    (cat
+      "static int stock(void) {\n"
+      "  AmIosHost host = {31, {2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
+      "  stamp_pres(vc, 31);\n  Views *v = [Views new], *s = [Views new];\n"
+      "  vc->_modalViews = v;\n  vc->_presentedSheets = s;\n"
+      "  Presented *sc = [Presented new];\n  Pres *sp = [Pres new];\n  sp->shown = sc;\n"
+      "  v->count = 2;\n  v->o[0] = [UIView new];\n  v->o[1] = [NSObject new];\n"
+      "  vc->_presIds[0] = 88;\n  vc->_presIds[1] = 22;\n  s->count = 1;\n  s->o[0] = sc;\n"
+      "  uint64_t born = instance;\n  supplied = -1;\n  change = 0;\n"
+      "  bindSheetDismissal(sp, vc, 31, 1);\n"
+      "  int before = sends, queued = flushes;\n  swipe(sp);\n"
+      "  CHK(sends == before + 1 && flushes == queued + 1 && sent_depth == 1 && sent_ep == 31, 75);\n"
+      "  supplied = 88;\n  swipe(sp);\n  CHK(sends == before + 1, 76);\n  supplied = -1;\n"
+      "  s->o[0] = [Presented new]; /* a same-epoch replacement at the same screen and depth */\n"
+      "  queued = flushes;\n  int made = tags;\n  swipe(sp);\n"
+      "  CHK(sends == before + 1 && flushes == queued && tags == made, 77);\n  s->o[0] = sc;\n"
+      "  ++instance;\n  swipe(sp);\n  CHK(sends == before + 1 && flushes == queued && tags == made, 78);\n"
+      "  instance = born;\n"
+      "  change = 12;\n  swipe(sp);\n  CHK(sends == before + 1 && flushes == queued + 1, 79);\n  s->o[0] = sc;\n"
+      "  change = 13;\n  swipe(sp);\n  CHK(sends == before + 1, 80);\n  v->count = 2;\n  s->count = 1;\n"
+      "  supplied = 22; /* a host-owned request whose sheet the drain removes never falls back to the provider */\n"
+      "  change = 11;\n  int asked = asks;\n"
+      "  CHK(![vc requestSerializedOriginPop:22 resultingDepth:1 originViewEpoch:31] && sends == before + 1 &&\n"
+      "      asks == asked, 72);\n"
+      "  change = 0;\n  supplied = -1;\n  made = tags;\n  UIButton *b = [UIButton new];\n"
+      "  queued = flushes;\n  [vc dismissPresentation:b];\n"
+      "  CHK(![vc tkSyncPlainOverlayTags] && sends == before + 1 && flushes == queued, 83);\n"
+      "  v->count = 2;\n"
+      "  CHK(![vc tkSyncPlainOverlayTags] && ![vc stampOriginTagOnView:nil screenId:22 resultingDepth:1 viewEpoch:31]\n"
+      "      && tags == made, 84);\n"
+      "  return 0;\n}\n"))
+
+  ;; Rejections that must cost nothing: no drain, no provider call, no send and no origin tag. Covers a nil sheet, a
+  ;; native sheet beneath a plain overlay, stale sheet depth and epoch, a stale-epoch attached sender, then stacks
+  ;; that change during the drain or from the provider.
+  (def- kit-guards () -> str
+    (cat
+      "#define MARK() (s0 = sends, f0 = flushes, a0 = asks, t0 = tags)\n"
+      "#define QUIET(id) CHK(sends == s0 && flushes == f0 && asks == a0 && tags == t0, id)\n"
+      "static int guards(void) {\n"
+      "  AmIosHost host = {31, {2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
+      "  stamp_pres(vc, 31);\n  Views *v = [Views new], *s = [Views new];\n"
+      "  vc->_modalViews = v;\n  vc->_presentedSheets = s;\n"
+      "  Presented *sc = [Presented new];\n  Pres *sp = [Pres new];\n  sp->shown = sc;\n"
+      "  UIView *ov = [UIView new];\n  ov->attached = YES;\n  UIButton *b = [UIButton new];\n"
+      "  [ov addSubview:b];\n  b.tag = (22 << 4) | 2;\n"
+      "  v->count = 2;\n  v->o[0] = [NSObject new];\n  v->o[1] = ov;\n  vc->_presIds[0] = 88;\n"
+      "  vc->_presIds[1] = 22;\n  s->count = 1;\n  s->o[0] = sc;\n"
+      "  change = 0;\n  supplied = 22;\n  int s0, f0, a0, t0;\n"
+      "  MARK();\n  [vc dismissSheet:nil instance:instance epoch:31 depth:1]; /* plain overlay on top */\n"
+      "  QUIET(85);\n"
+      "  v->o[1] = [NSObject new];\n  s->o[0] = [Presented new]; /* a replacement sheet on top */\n"
+      "  MARK();\n  [vc dismissSheet:nil instance:instance epoch:31 depth:1];\n  QUIET(86);\n"
+      "  s->count = 0; /* no tracked sheet: nil must not read as a programmatic request */\n"
+      "  MARK();\n  [vc dismissSheet:nil instance:instance epoch:31 depth:1];\n  QUIET(87);\n"
+      "  s->count = 1;\n  s->o[0] = sc;\n  v->o[1] = ov;\n"
+      "  for (int depth = 0; depth < 2; ++depth) { /* a sheet beneath a plain overlay is not the top */\n"
+      "    bindSheetDismissal(sp, vc, 31, depth);\n    MARK();\n    swipe(sp);\n    QUIET(90 + depth);\n  }\n"
+      "  v->o[1] = [NSObject new];\n  bindSheetDismissal(sp, vc, 31, 0);\n  MARK();\n  swipe(sp);\n  QUIET(92);\n"
+      "  bindSheetDismissal(sp, vc, 30, 1);\n  MARK();\n  swipe(sp);\n  QUIET(93);\n"
+      "  bindSheetDismissal(sp, vc, 31, 1);\n  MARK();\n  swipe(sp);\n"
+      "  CHK(sends == s0 + 1 && flushes == f0 + 1 && asks == a0 + 1 && tags == t0 + 1, 96);\n"
+      "  v->o[1] = ov;\n  (void)[vc tkSyncPlainOverlayTags];\n"
+      "  stamp_pres(vc, 32); /* a newer presentation commit than the attached sender's origin */\n"
+      "  MARK();\n  [vc dismissPresentation:b];\n  QUIET(88);\n  stamp_pres(vc, 31);\n"
+      "  v->o[1] = [NSObject new];\n  v->count = 0;\n  s->count = 0;\n  supplied = 44;\n"
+      "  change = 14; /* a host stack presented during the drain wins over the provider */\n"
+      "  MARK();\n"
+      "  CHK(![vc requestSerializedOriginPop:44 resultingDepth:0 originViewEpoch:31] && sends == s0 &&\n"
+      "      flushes == f0 + 1 && asks == a0, 94);\n"
+      "  supplied = 22;\n  gone = v;\n  change = 15; /* the provider removes the host stack */\n  MARK();\n"
+      "  CHK(![vc requestSerializedOriginPop:22 resultingDepth:1 originViewEpoch:31] && sends == s0 &&\n"
+      "      asks == a0 + 1, 95);\n"
+      "  change = 0;\n  supplied = -1;\n  gone = nil;\n  return 0;\n}\n"))
+
+  ;; A custom sheet whose attached view carries the same screen, depth, epoch and instance as the host's own top view
+  ;; cannot pop it, over an overlay (97) or a native sheet (98); the host's top view itself still can.
+  (def- kit-foreign () -> str
+    (cat
+      "static int foreign(void) {\n"
+      "  AmIosHost host = {31, {2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
+      "  stamp_pres(vc, 31);\n  Views *v = [Views new], *s = [Views new];\n"
+      "  vc->_modalViews = v;\n  vc->_presentedSheets = s;\n"
+      "  UIView *ov = [UIView new], *own = [UIView new], *custom = [UIView new];\n"
+      "  ov->attached = YES;\n  own->attached = YES;\n  custom->attached = YES;\n"
+      "  v->count = 2;\n  v->o[0] = [NSObject new];\n  v->o[1] = ov;\n  vc->_presIds[0] = 88;\n"
+      "  vc->_presIds[1] = 22;\n  Presented *sc = [Presented new], *shown = [Presented new];\n"
+      "  Pres *pc = [Pres new];\n  pc->shown = shown;\n  sc->root = own;\n  change = 0;\n  supplied = 22;\n"
+      "  [vc stampOriginTagOnView:custom screenId:22 resultingDepth:1 viewEpoch:31];\n"
+      "  [vc stampOriginTagOnView:own screenId:22 resultingDepth:1 viewEpoch:31];\n"
+      "  (void)[vc tkSyncPlainOverlayTags];\n  int s0, f0, a0, t0;\n"
+      "  for (int native = 0; native < 2; ++native) {\n"
+      "    v->o[1] = native ? [NSObject new] : ov;\n    s->count = native;\n    s->o[0] = sc;\n"
+      "    shown->root = custom;\n    MARK();\n"
+      "    [(id<Swipe>)vc presentationControllerDidAttemptToDismiss:pc];\n    QUIET(97 + native);\n"
+      "    shown->root = native ? own : ov;\n    MARK();\n"
+      "    [(id<Swipe>)vc presentationControllerDidAttemptToDismiss:pc];\n"
+      "    CHK(sends == s0 + 1 && flushes == f0 + 1 && asks == a0 + 1 && tags == t0, 99);\n  }\n"
+      "  supplied = -1;\n  return 0;\n}\n"))
+
+  ;; An app-owned stack: the host owns no presentation and its presentation epoch trails the committed view. An attached
+  ;; button stamped on an ancestor (100) or itself (101) drains once, asks the provider once and sends once. Unstamped,
+  ;; stale-epoch and detached buttons cost nothing, and a foreign button cannot pop a host overlay or native sheet.
+  (def- kit-owned () -> str
+    (cat
+      "static int owned(void) {\n"
+      "  AmIosHost host = {31, {2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
+      "  Views *v = [Views new], *s = [Views new];\n  vc->_modalViews = v;\n  vc->_presentedSheets = s;\n"
+      "  UIView *root = [UIView new], *stale = [UIView new];\n  root->attached = YES;\n  stale->attached = YES;\n"
+      "  UIButton *b = [UIButton new], *own = [UIButton new], *bare = [UIButton new], *old = [UIButton new];\n"
+      "  [root addSubview:b];\n  [stale addSubview:old];\n  own->attached = YES;\n  bare->attached = YES;\n"
+      "  [vc stampOriginTagOnView:root screenId:44 resultingDepth:0 viewEpoch:31];\n"
+      "  [vc stampOriginTagOnView:own screenId:44 resultingDepth:0 viewEpoch:31];\n"
+      "  [vc stampOriginTagOnView:stale screenId:44 resultingDepth:0 viewEpoch:30];\n"
+      "  change = 0;\n  supplied = 44;\n  int s0, f0, a0, t0;\n"
+      "  for (int k = 0; k < 2; ++k) {\n"
+      "    sent_depth = sent_ep = -1;\n    MARK();\n    [vc dismissPresentation:k ? own : b];\n"
+      "    CHK(sends == s0 + 1 && flushes == f0 + 1 && asks == a0 + 1 && tags == t0, 100 + k);\n"
+      "    CHK(sent_depth == 0 && sent_ep == 31, 100 + k);\n  }\n"
+      "  MARK();\n  [vc dismissPresentation:bare];\n  QUIET(102);\n"
+      "  MARK();\n  [vc dismissPresentation:old];\n  QUIET(103);\n"
+      "  root->attached = NO;\n  MARK();\n  [vc dismissPresentation:b];\n  QUIET(104);\n"
+      "  UIView *ov = [UIView new], *mine = [UIView new];\n  ov->attached = YES;\n  mine->attached = YES;\n"
+      "  [mine addSubview:b];\n  [vc stampOriginTagOnView:mine screenId:22 resultingDepth:1 viewEpoch:31];\n"
+      "  v->count = 2;\n  v->o[0] = [NSObject new];\n  v->o[1] = ov;\n  vc->_presIds[0] = 88;\n"
+      "  vc->_presIds[1] = 22;\n  s->o[0] = [Presented new];\n  stamp_pres(vc, 31);\n"
+      "  (void)[vc tkSyncPlainOverlayTags];\n  supplied = 22;\n"
+      "  for (int k = 0; k < 4; ++k) { /* overlay, then native sheet, without and with the host's top tag */\n"
+      "    v->o[1] = k < 2 ? ov : [NSObject new];\n    s->count = k >= 2;\n    b.tag = k & 1 ? (22 << 4) | 2 : 0;\n"
+      "    MARK();\n    [vc dismissPresentation:b];\n    QUIET(105);\n  }\n"
+      "  supplied = -1;\n  return 0;\n}\n"))
+
+  ;; A commit that leaves the presentation stack alone advances only the committed epoch. A host overlay button (106
+  ;; through a plain view, 108) and a native sheet swipe (109) still pop, sending that epoch; a commit during the drain
+  ;; (110) or from the provider (111) is refused. A plain app view dismisses like a button (107).
+  (def- kit-current () -> str
+    (cat
+      "static int current(void) {\n"
+      "  AmIosHost host = {31, {2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
+      "  Views *v = [Views new], *s = [Views new];\n  vc->_modalViews = v;\n  vc->_presentedSheets = s;\n"
+      "  UIView *ov = [UIView new], *plain = [UIView new], *mine = [UIView new];\n  ov->attached = YES;\n"
+      "  mine->attached = YES;\n  [ov addSubview:plain];\n  UIButton *b = [UIButton new];\n  [ov addSubview:b];\n"
+      "  plain.tag = b.tag = (22 << 4) | 2;\n  v->count = 2;\n  v->o[0] = [NSObject new];\n  v->o[1] = ov;\n"
+      "  vc->_presIds[0] = 88;\n  vc->_presIds[1] = 22;\n  stamp_pres(vc, 31);\n"
+      "  (void)[vc tkSyncPlainOverlayTags];\n  change = 0;\n  supplied = -1;\n  int s0, f0, a0, t0;\n"
+      "  MARK();\n  [vc dismissPresentation:(UIButton *)plain];\n"
+      "  CHK(sends == s0 + 1 && flushes == f0 + 1 && sent_depth == 1 && sent_ep == 31, 106);\n"
+      "  host.committed_view_epoch = 32; /* not a presentation commit */\n  MARK();\n  [vc dismissPresentation:b];\n"
+      "  CHK(sends == s0 + 1 && flushes == f0 + 1 && sent_depth == 1 && sent_ep == 32, 108);\n"
+      "  change = 2;\n  MARK();\n  [vc dismissPresentation:b];\n  CHK(sends == s0 && flushes == f0 + 1, 110);\n"
+      "  supplied = 22;\n  change = 16;\n  late = &host;\n  MARK();\n  [vc dismissPresentation:b];\n"
+      "  CHK(sends == s0 && flushes == f0 + 1 && asks == a0 + 1, 111);\n  change = 0;\n  supplied = -1;\n"
+      "  Presented *sc = [Presented new];\n  Pres *sp = [Pres new];\n  sp->shown = sc;\n"
+      "  v->o[1] = [NSObject new];\n  s->count = 1;\n  s->o[0] = sc;\n  bindSheetDismissal(sp, vc, 31, 1);\n"
+      "  MARK();\n  swipe(sp);\n"
+      "  CHK(sends == s0 + 1 && flushes == f0 + 1 && sent_ep == host.committed_view_epoch, 109);\n"
+      "  v->count = 0;\n  s->count = 0;\n  supplied = 44;\n  host.committed_view_epoch = 31;\n"
+      "  [vc stampOriginTagOnView:mine screenId:44 resultingDepth:0 viewEpoch:31];\n"
+      "  MARK();\n  [vc dismissPresentation:(UIButton *)mine];\n"
+      "  CHK(sends == s0 + 1 && flushes == f0 + 1 && asks == a0 + 1 && sent_depth == 0, 107);\n"
+      "  MARK();\n  [vc dismissPresentation:(UIButton *)[NSObject new]];\n  QUIET(107);\n"
+      "  supplied = -1;\n  return 0;\n}\n"))
+
+  ;; The two-argument request on a host stack survives a commit that leaves the stack alone and sends the committed
+  ;; epoch (112). A wrong depth, an explicit committed epoch and a commit during the drain or from the provider are
+  ;; refused (113). On an app-owned stack it carries the committed epoch, not the trailing presentation one (114).
+  (def- kit-two-arg () -> str
+    (cat
+      "static int two_arg(void) {\n"
+      "  AmIosHost host = {32, {2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
+      "  Views *v = [Views new];\n  vc->_modalViews = v;\n  v->count = 2;\n"
+      "  v->o[0] = [NSObject new];\n  v->o[1] = [NSObject new];\n  vc->_presIds[0] = 88;\n  vc->_presIds[1] = 22;\n"
+      "  stamp_pres(vc, 31); /* the later commit 32 left the stack alone */\n"
+      "  change = 0;\n  supplied = -1;\n  int s0, f0, a0, t0;\n"
+      "  MARK();\n  CHK([vc requestSerializedOriginPop:22 resultingDepth:1], 112);\n"
+      "  CHK(sends == s0 + 1 && flushes == f0 + 1 && sent_depth == 1 && sent_ep == 32, 112);\n"
+      "  MARK();\n  CHK(![vc requestSerializedOriginPop:22 resultingDepth:0], 113);\n"
+      "  CHK(![vc requestSerializedOriginPop:22 resultingDepth:1 originViewEpoch:32], 113);\n"
+      "  CHK(sends == s0 && flushes == f0 && asks == a0, 113);\n"
+      "  change = 2;\n  CHK(![vc requestSerializedOriginPop:22 resultingDepth:1], 113);\n"
+      "  CHK(sends == s0 && flushes == f0 + 1, 113);\n"
+      "  supplied = 22;\n  change = 16;\n  late = &host;\n  MARK();\n"
+      "  CHK(![vc requestSerializedOriginPop:22 resultingDepth:1], 113);\n"
+      "  CHK(sends == s0 && flushes == f0 + 1 && asks == a0 + 1, 113);\n"
+      "  v->count = 0;\n  change = 0;\n  supplied = 44;\n  MARK();\n"
+      "  CHK([vc requestSerializedOriginPop:44 resultingDepth:0], 114);\n"
+      "  CHK(sends == s0 + 1 && sent_depth == 0 && sent_ep == host.committed_view_epoch, 114);\n"
+      "  supplied = -1;\n  return 0;\n}\n"))
+
+  ;; The surface the real ui_present / dropModals need; overlays get real chrome and native sheets the real
+  ;; delegate. commit_sheet is an incremental frame: same view epoch, next frame, a native sheet for screen 701.
+  (def- kit-present () -> str
+    (cat
+      "#define VC(c) ((__bridge AMUIKitViewController *)(c))\n#define N(vc, nid) ((AMUIKitNode *)(id)(vc))\n"
+      "#define PS_VAL(n, p) 0\n#define hostAllowsMotion(vc) NO\n#define animateNav(...) ((void)0)\n"
+      "static Pres *last_pc;\nstatic __unsafe_unretained AMUIKitViewController *framed;\n"
+      "static void pushOverlay(AMUIKitViewController *vc, AMUIKitNode *n, const AmIosPresentation *e, uint32_t i,\n"
+      "                        uint8_t r) {\n"
+      "  UIView *o = [UIView new];\n  double L[12];\n  o->attached = YES;\n"
+      "  (void)addPresChrome(vc, o, nil, e, i, L);\n  [vc->_modalViews addObject:o];\n}\n"
+      "static BOOL presentNativeSheet(AMUIKitViewController *vc, AMUIKitNode *n, uint32_t i, uint32_t ep) {\n"
+      "  Presented *sc = [Presented new];\n  last_pc = [Pres new];\n  last_pc->shown = sc;\n"
+      "  bindSheetDismissal(last_pc, vc, ep, i);\n  [vc->_presentedSheets addObject:sc];\n"
+      "  [vc->_modalViews addObject:[NSObject new]];\n  return YES;\n}\n"))
+
+  (def- kit-commit () -> str
+    (cat
+      "static void commit_sheet(void) {\n"
+      "  static const AmIosPresentation es[1] = {{.screen_id = 701, .root_node_id = 1, .pres_kind = AM_PRES_SHEET}};\n"
+      "  ++late->committed_frame_seq;\n  late->live.present_count = 1;\n"
+      "  (void)ui_present((__bridge void *)framed, es, 1, late->committed_view_epoch);\n}\n"))
+
+  ;; Kept entries keep the epoch that pushed them: after push then pop (115..117) and a title-only commit (118) the
+  ;; lower Back button still pops, sending the committed epoch. A rebuild retires the old button and sheet (119).
+  (def- kit-levels () -> str
+    (cat
+      "static UIButton *back_of(UIView *overlay) { return (UIButton *)overlay->children[0]->children[1]; }\n"
+      "static int levels(void) {\n"
+      "  static const AmIosPresentation nav[2] = {{.screen_id = 88, .root_node_id = 1, .pres_kind = AM_PRES_NAV},\n"
+      "                                           {.screen_id = 22, .root_node_id = 2, .pres_kind = AM_PRES_NAV}};\n"
+      "  static const AmIosPresentation other[1] = {{.screen_id = 33, .root_node_id = 3, .pres_kind = AM_PRES_NAV}};\n"
+      "  static const AmIosPresentation up[1] = {{.screen_id = 44, .root_node_id = 4, .pres_kind = AM_PRES_SHEET}};\n"
+      "  AmIosHost host = {31, {2}, 1};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
+      "  Views *v = [Views new], *s = [Views new];\n  vc->_modalViews = v;\n  vc->_presentedSheets = s;\n"
+      "  void *c = (__bridge void *)vc;\n  int s0, f0, a0, t0;\n  change = 0;\n  supplied = -1;\n"
+      "  CHK(ui_present(c, nav, 1, 31) == AM_OK && v->count == 1, 115);\n  (void)[vc tkSyncPlainOverlayTags];\n"
+      "  host.committed_view_epoch = 32;\n  CHK(ui_present(c, nav, 2, 32) == AM_OK && v->count == 2, 115);\n"
+      "  (void)[vc tkSyncPlainOverlayTags];\n  MARK();\n  [vc dismissPresentation:back_of(v->o[1])];\n"
+      "  CHK(sends == s0 + 1 && sent_depth == 1 && sent_ep == 32 && vc.presentationEpoch == 32, 116);\n"
+      "  host.committed_view_epoch = 33;\n  CHK(ui_present(c, nav, 1, 33) == AM_OK && v->count == 1, 117);\n"
+      "  (void)[vc tkSyncPlainOverlayTags];\n  MARK();\n  [vc dismissPresentation:back_of(v->o[0])];\n"
+      "  CHK(sends == s0 + 1 && sent_depth == 0 && sent_ep == 33 && vc->_presEpochs[1] == 0, 117);\n"
+      "  host.committed_view_epoch = 34; /* title-only */\n  CHK(ui_present(c, nav, 1, 34) == AM_OK, 118);\n"
+      "  (void)[vc tkSyncPlainOverlayTags];\n  MARK();\n  [vc dismissPresentation:back_of(v->o[0])];\n"
+      "  CHK(sends == s0 + 1 && sent_depth == 0 && sent_ep == 34, 118);\n"
+      "  UIButton *old = back_of(v->o[0]);\n  host.committed_view_epoch = 35;\n"
+      "  CHK(ui_present(c, other, 1, 35) == AM_OK, 119);\n  MARK();\n  [vc dismissPresentation:old];\n  QUIET(119);\n"
+      "  vc.uiProfile = AM_PROFILE_UI_V1;\n  vc->_loaded = [UIView new];\n  vc->_loaded->attached = YES;\n"
+      "  host.committed_view_epoch = 36;\n  CHK(ui_present(c, up, 1, 36) == AM_OK && s->count == 1, 119);\n"
+      "  Pres *stale = last_pc;\n  MARK();\n  swipe(stale);\n  CHK(sends == s0 + 1 && sent_ep == 36, 119);\n"
+      "  host.committed_view_epoch = 37;\n  CHK(ui_present(c, up, 1, 37) == AM_OK && s->count == 1, 119);\n"
+      "  MARK();\n  swipe(stale);\n  QUIET(119);\n"
+      "  CHK(ui_present(c, up, 0, 37) == AM_OK && !v->count && !vc->_presEpochs[0] && !vc.presentationEpoch, 119);\n"
+      "  last_pc = nil;\n  return 0;\n}\n"))
+
+  ;; An app-owned stack whose drain (120) or provider (121) commits an incremental frame presenting a native sheet
+  ;; for the same screen at the same epoch: the old tap must not pop it. The new sheet's own swipe still does (122).
+  (def- kit-frames () -> str
+    (cat
+      "static int frames(int by) {\n"
+      "  AmIosHost host = {1, {0}, 1};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
+      "  Views *v = [Views new], *s = [Views new];\n  vc->_modalViews = v;\n  vc->_presentedSheets = s;\n"
+      "  vc.uiProfile = AM_PROFILE_UI_V1;\n  vc->_loaded = [UIView new];\n  vc->_loaded->attached = YES;\n"
+      "  UIView *own = [UIView new];\n  own->attached = YES;\n  UIButton *b = [UIButton new];\n"
+      "  [own addSubview:b];\n  [vc stampOriginTagOnView:own screenId:701 resultingDepth:0 viewEpoch:1];\n"
+      "  int s0, f0, a0, t0;\n  supplied = 701;\n  late = &host;\n  framed = vc;\n  change = 17 + by;\n"
+      "  MARK();\n  [vc dismissPresentation:b];\n"
+      "  CHK(sends == s0 && v->count == 1 && s->count == 1, 120 + by);\n"
+      "  CHK(host.committed_view_epoch == 1 && host.committed_frame_seq == 2, 120 + by);\n"
+      "  change = 0;\n  MARK();\n  swipe(last_pc);\n"
+      "  CHK(sends == s0 + 1 && sent_depth == 0 && sent_ep == 1, 122);\n"
+      "  last_pc = nil;\n  framed = nil;\n  supplied = -1;\n  return 0;\n}\n"))
 
   ;; Exit status is the failed check id.
   (def- driver () -> str
     (cat
       "#define CHK(c, id) do { if (!(c)) { printf(\"SHEET FAIL %d line %d\\n\", id, __LINE__); return id; } } "
       "while (0)\n"
+      "static void stamp_pres(AMUIKitViewController *vc, uint32_t ep) {\n"
+      "  for (int i = 0; i < 8; i++) vc->_presEpochs[i] = ep;\n}\n"
       "static void swipe(UIPresentationController *sp) {\n"
       "  [(id<Swipe>)sp.delegate presentationControllerDidAttemptToDismiss:sp];\n}\n"
+      (kit-taps)
+      (kit-revalidate)
+      (kit-stock-sheet)
+      (kit-guards)
+      (kit-foreign)
+      (kit-owned)
+      (kit-current)
+      (kit-two-arg)
+      (kit-levels)
+      (kit-frames)
+      "@interface Stock : AMUIKitViewController\n@end\n@implementation Stock\n"
+      "- (void)presentationControllerDidAttemptToDismiss:(UIPresentationController *)pc { ++pops; }\n@end\n"
       "static int sheets(void) {\n"
       "  AmIosHost host = {7, {2}};\n"
-      "  UIPresentationController *sp = [UIPresentationController new];\n"
+      "  Pres *sp = [Pres new];\n"
       "  @autoreleasepool {\n"
-      "    Kit *kit = [Kit new];\n"
-      "    kit->_alienHost = &host;\n"
-      "    sp.delegate = kit;\n"
+      "    Stock *vc = [Stock new];\n    Views *s = [Views new];\n    Presented *sc = [Presented new];\n"
+      "    vc->_alienHost = &host;\n    vc->_presentedSheets = s;\n    s->count = 1;\n    s->o[0] = sc;\n"
+      "    sp->shown = sc;\n    sp.delegate = vc;\n    vc->sheet = sp; /* host -> sheet -> delegate */\n"
       "    swipe(sp);\n"
-      "    CHK(sends == 0 && pops == 0, 2); /* the override is live and swallows an untagged sheet */\n"
-      "    kit->sheet = sp;\n"
-      "    bindSheetDismissal(sp, kit, 7, 1);\n"
+      "    CHK(sends == 0 && pops == 1, 2); /* the override is live */\n"
+      "    bindSheetDismissal(sp, vc, 7, 1);\n"
       "    swipe(sp);\n"
-      "    CHK(sends == 1 && dispatched == 1 && pops == 0, 3);\n"
+      "    CHK(sends == 1 && dispatched == 1 && pops == 1, 3);\n"
       "    CHK(sent_depth == 1 && sent_ep == 7, 4);\n"
       "    host.committed_view_epoch = 8;\n"
       "    swipe(sp);\n"
       "    CHK(sends == 1, 5);\n"
-      "    bindSheetDismissal(sp, kit, 8, 3);\n"
+      "    bindSheetDismissal(sp, vc, 8, 3);\n"
       "    swipe(sp);\n"
       "    CHK(sends == 1, 6);\n"
+      "    bindSheetDismissal(sp, vc, 8, 1);\n"
+      "    s->o[0] = [Presented new]; /* rebuilt at the same epoch and depth */\n"
+      "    swipe(sp);\n"
+      "    CHK(sends == 1, 74);\n"
+      "    s->o[0] = sc;\n"
+      "    bindSheetDismissal(sp, vc, 8, 3);\n"
       "  }\n"
       "  swipe(sp); /* the host is gone: nil host, no send */\n"
       "  CHK(sends == 1, 7);\n"
@@ -248,6 +734,18 @@
       "  @autoreleasepool { r = sheets(); }\n"
       "  if (r == 0) CHK(amrt_live() == 0, 8); /* no cycle: host, controller and delegate are all released */\n"
       "  if (r == 0) @autoreleasepool { r = overlays(); }\n"
+      "  for (int k = 0; !r && k < 3; k++) @autoreleasepool { r = tap(k, UINT32_MAX); }\n"
+      "  for (int k = 0; !r && k < 3; k++) @autoreleasepool { r = tap(k, 0); }\n"
+      "  if (r == 0) @autoreleasepool { r = revalidate(); }\n"
+      "  if (r == 0) @autoreleasepool { r = stock(); }\n"
+      "  if (r == 0) @autoreleasepool { r = guards(); }\n"
+      "  if (r == 0) @autoreleasepool { r = foreign(); }\n"
+      "  if (r == 0) @autoreleasepool { r = owned(); }\n"
+      "  if (r == 0) @autoreleasepool { r = current(); }\n"
+      "  if (r == 0) @autoreleasepool { r = two_arg(); }\n"
+      "  if (r == 0) @autoreleasepool { r = levels(); }\n"
+      "  for (int by = 0; !r && by < 2; by++) @autoreleasepool { r = frames(by); }\n"
+      "  if (r == 0) CHK(amrt_live() == 0, 32);\n"
       "  if (r == 0) printf(\"[PASS] sheet dismissal dispatch\\n\");\n"
       "  return r;\n}\n"))
 
@@ -256,6 +754,15 @@
     (let* ((a (s/index-of text head))
            (rest (if (< a 0) "" (sub text a (len text)))))
       (if (< a 0) "" (cat (sub rest 0 (s/index-of rest "\n")) "\n"))))
+
+  ;; The method of `text` starting with `head`, up to the next method or @end, or "".
+  (def- method-of ((text str) (head str)) -> str
+    (let* ((a (s/index-of text head))
+           (rest (if (< a 0) "" (sub text (+ a 1) (len text))))
+           (m (s/index-of rest "\n- ("))
+           (e (s/index-of rest "\n@end"))
+           (b (if (or (< m 0) (and (>= e 0) (< e m))) e m)))
+      (if (or (< a 0) (< b 0)) "" (sub text a (+ (+ a b) 2)))))
 
   ;; The block of `text` from `head` through the next closing brace in column one, or "".
   (def- block-of ((text str) (head str)) -> str
@@ -278,43 +785,148 @@
            (to (s/index-of p "static void bindSheetDismissal("))
            (host (list (if (and (>= from 0) (> to from)) (sub p from to) "")
                        (block-of p "static void bindSheetDismissal(")))
-           (base (list (line-of ev "int am_ios_host_send_dismiss_modal(")
+           (base (list (line-of ev "uint32_t am_ios_host_frame_seq(")
+                       (line-of ev "int am_ios_host_send_dismiss_modal(")
                        (block-of m "static UIView *asView(id x) {")
                        (line-of m "static uint32_t viewEpoch(")))
-           (dismiss (block-of m "- (void)dismissPresentation:(UIButton *)sender {"))
+           (methods (list (block-of m "- (NSInteger)topPresentationTag {")
+                          (block-of m "- (UIView *)topPresentationOverlay {")
+                          (block-of m "- (void)dismissPresentation:(UIButton *)sender {")
+                          (block-of m "- (UIViewController *)topPresentationSheet {")
+                          (line-of m "- (uint64_t)activeInstanceId ")
+                          (block-of m "- (uint32_t)presentationEpoch {")
+                          (block-of m "- (void)dismissSheet:")))
+           (chrome (list (block-of p "static UIButton *dismissControl(") (block-of p "static UIView *addPresChrome(")))
+           (stack (list (block-of m "static void dropModals(") (block-of p "static int ui_present(")))
            (over (list (line-of kit "- (AMTouchKitOriginTag *)tkFindOriginTagForView:")
-                       (line-of kit "- (void)presentationControllerDidAttemptToDismiss:"))))
-      (if (or (< (s/index-of p "    bindSheetDismissal(sp, vc, ep, i);\n") 0) (equal dismiss "")
-              (not (every-cut (append host (append base over)))))
+                       (method-of kit "- (void)presentationControllerDidAttemptToDismiss:")
+                       (method-of kit "- (AMTouchKitOriginTag *)tkTag:")
+                       (method-of kit (cat "- (AMTouchKitOriginTag *)stampOriginTagOnView:(UIView *)view "
+                                           "screenId:(uint32_t)sid resultingDepth:(uint32_t)depth "
+                                           "viewEpoch:(uint32_t)ep {"))
+                       (method-of kit "- (AMTouchKitOriginTag *)tkSyncPlainOverlayTags {")
+                       (method-of kit (cat "- (BOOL)requestSerializedOriginPop:(uint32_t)originScreenId "
+                                           "resultingDepth:(uint32_t)depth {"))
+                       (method-of kit "- (BOOL)requestSerializedOriginPop:(uint32_t)sid ")
+                       (method-of kit "- (void)dismissSheet:")
+                       (method-of kit "- (BOOL)tkLive:")
+                       (method-of kit "- (BOOL)tkPopOrigin:")
+                       (method-of kit "- (void)dismissPresentation:(id)sender {"))))
+      (if (or (< (s/index-of p "    bindSheetDismissal(sp, vc, ep, i);\n") 0)
+              (not (s/contains (read-file (sh/path-join ios "AMUIKitHost.h")) "#if !__has_feature(objc_arc)\n#error"))
+              (not (every-cut (append host (append base (append methods (append chrome (append stack over))))))))
         ""
         (cat (mocks) (apply cat base)
-             "@implementation AMUIKitViewController\n"
+             "@implementation AMUIKitViewController\n@synthesize uiProfile = _uiProfile;\n"
+             "- (Views *)modalViews { return _modalViews; }\n- (Views *)presentedSheets { return _presentedSheets; }\n"
+             "- (UIView *)rootNodeView { return nil; }\n- (UIView *)viewIfLoaded { return _loaded; }\n"
              "- (AmIosHost *)alienHost { return _alienHost; }\n"
              "- (void)dispatchCommittedEffects { ++dispatched; }\n"
-             dismiss "@end\n"
-             (apply cat host) (kit-head)
-             "@implementation Kit\n"
-             "- (BOOL)requestSerializedOriginPop:(uint32_t)s resultingDepth:(uint32_t)d "
-             "originViewEpoch:(uint32_t)e {\n  (void)s; (void)d; (void)e;\n  ++pops;\n  return 1;\n}\n"
+             (apply cat methods) "@end\n"
+             "#define attachPresentedBody(vc,n,card,frame) ((void)0)\n"
+             (apply cat chrome) (apply cat host) (kit-head) (kit-sheet-mocks) (kit-present) (apply cat stack)
+             (kit-commit)
+             "@implementation Kit\n" (kit-input)
              (apply cat over) "@end\n"
              (driver)))))
 
   ;; (name exit-status old new): each rewrite of the extracted host code must fail exactly that check.
   (def- mutants () -> (list (vec str))
+    (let* ((veto "(provider && provider() != t.screenId) || ")
+           (seen "![self tkLive:t from:origin over:overlay hosted:hosted at:at]")
+           (packed "((uint64_t)am_ios_host_view_epoch(self.alienHost) << 32 | am_ios_host_frame_seq(self.alienHost))")
+           (live (cat "if (" seen ") return NO;\n  "))
+           (flush "[self tkFlushPendingInput];")
+           (guard "!sc || sc != self.topPresentationSheet || self"))
     (list (vec "sheet delegate is the host" "3" "  sp.delegate = d;" "  sp.delegate = (id)vc;")
           (vec "sheet delegate not retained" "3"
                "if (sp) objc_setAssociatedObject(sp, &key, d, OBJC_ASSOCIATION_RETAIN_NONATOMIC);" "")
           (vec "sheet depth dropped" "4" "((uint64_t)ep << 32) | i;" "((uint64_t)ep << 32);")
-          (vec "sheet sends the live epoch" "5" "(uint32_t)(_token >> 32), (uint32_t)_token"
-               "am_ios_host_view_epoch(vc.alienHost), (uint32_t)_token")
+          (vec "sheet sends the live epoch" "5" "epoch:(uint32_t)(_token >> 32)"
+               "epoch:am_ios_host_view_epoch(_host.alienHost)")
           (vec "stale epoch admitted" "5" "(ep != h->committed_view_epoch || " "(")
           (vec "depth bound dropped" "6" " || depth > h->live.present_count" "")
           (vec "sheet delegate holds the host" "8" "__weak AMUIKitViewController *_host;"
                "AMUIKitViewController *_host;")
-          (vec "overlay ancestry dropped" "10" "if (!overlay || ![sender isDescendantOfView:overlay]) return;"
-               "if (!overlay) return;")
+          (vec "overlay ancestry dropped" "10" "if (!overlay || ![sender isDescendantOfView:overlay]) return;\n  (void)"
+               "if (!overlay) return;\n  (void)")
           (vec "overlay screen id ignored" "11"
-               "am_uikit_s_dismiss(_presIds, (int64_t)_modalViews.count, sender.tag)" "(sender.tag & 15) - 1")))
+               "am_uikit_s_dismiss(_presIds, (int64_t)_modalViews.count, sender.tag)" "(sender.tag & 15) - 1")
+          (vec "Dismiss stale slot" "13" "dismissControl(vc, tag, n ?" "dismissControl(vc, n ? 0 : tag, n ?")
+          (vec "Back stale slot" "14" "dismissControl(vc, tag, n ?" "dismissControl(vc, n ? tag : 0, n ?")
+          (vec "backdrop stale slot" "15" "dismissControl(vc, tag, @\"\")" "dismissControl(vc, 0, @\"\")")
+          (vec "TouchKit loses overlay tag" "16" "top ? [self tkSyncPlainOverlayTags]"
+               "top ? objc_getAssociatedObject(self.topPresentationOverlay, kAMTouchKitOriginTagKey)")
+          (vec "TouchKit skips queue" "16" flush "")
+          (vec "TouchKit sender checked only after drain" "81" (cat live flush) flush)
+          (vec "TouchKit ignores window" "81" "[(UIView *)origin window] && " "")
+          (vec "TouchKit stale tag" "21" " || (top && [(UIView *)sender tag] != top)" "")
+          (vec "TouchKit wrong ancestor" "82" "[origin isDescendantOfView:t.owningView]" "1")
+          (vec "TouchKit provider veto" "23" veto "")
+          (vec "TouchKit reset" "26" " || t.instanceId != self.activeInstanceId" "")
+          (vec "TouchKit reused id" "27" "overlay != self.topPresentationOverlay || " "")
+          (vec "TouchKit provider asked for a detached sender" "89" (cat flush "\n  " live) (cat flush "\n  "))
+          (vec "TouchKit pop depth" "29" " || (top & 15) != t.resultingDepth + 1L" "")
+          (vec "TouchKit screen 0 unstamped" "56" "if (ex || !ep" "if (ex || !sid || !ep")
+          (vec "TouchKit screen 0 refused" "56" "|| !t.viewEpoch" "|| !t.screenId || !t.viewEpoch")
+          (vec "TouchKit commits epoch for view epoch" "60" "viewEpoch:self.presentationEpoch];"
+               "viewEpoch:am_ios_host_view_epoch(self.alienHost)];")
+          (vec "TouchKit provider overrides host tag" "61" "top && ((top >> 4)" "overlay && ((top >> 4)")
+          (vec "TouchKit screen 0 on empty stack" "65" "(!provider || !t.screenId)" "(!provider)")
+          (vec "TouchKit refuses provider stack" "66" " && (!provider || !t.screenId)" "")
+          (vec "TouchKit rebinds a stale origin" "67" "if (ex || !ep"
+               "ex.instanceId = self.activeInstanceId; if (ex || !ep")
+          (vec "TouchKit checks sender only before drain" "71" flush (cat flush "\n  origin = nil;"))
+          (vec "TouchKit checks sender before provider" "73" (cat veto seen) (cat seen " || (" veto "0)"))
+          (vec "TouchKit removed sheet falls back to provider" "72" "(hosted || top ?" "(top ?")
+          (vec "TouchKit ignores a stack presented by the drain" "94" "top && ((top >> 4)" "hosted && ((top >> 4)")
+          (vec "TouchKit stale origin epoch" "88" "hosted || top ? self.presentationEpoch"
+               "hosted || top ? (self.presentationEpoch ? t.viewEpoch : 0)")
+          (vec "TouchKit nil sheet reads as programmatic" "87" guard "sc != self.topPresentationSheet || self")
+          (vec "TouchKit retired sheet allocates an origin" "77" guard "!sc || self")
+          (vec "TouchKit non-top sheet admitted" "91" " || self.topPresentationOverlay || !top" " || !top")
+          (vec "TouchKit stale sheet depth allocates" "92" " || (top & 15) != depth + 1L" "")
+          (vec "TouchKit stale sheet instance allocates" "78" " || inst != self.activeInstanceId || ep" " || ep")
+          (vec "TouchKit stale sheet epoch allocates" "93" " || ep != self.presentationEpoch" "")
+          (vec "TouchKit stamps a nil view" "84" " || !view" "")
+          (vec "TouchKit foreign sheet pops the host overlay" "97"
+               "t.owningView == (overlay ?: self.topPresentationSheet.view ?: t.owningView)" "1")
+          (vec "TouchKit foreign sheet pops the host native sheet" "98"
+               "overlay ?: self.topPresentationSheet.view ?: t.owningView" "overlay ?: t.owningView")
+          (vec "TouchKit refuses app-owned buttons" "100" "(top && [(UIView *)sender tag] != top)"
+               "(![(UIView *)sender tag] || [(UIView *)sender tag] != top)")
+          (vec "TouchKit app button reads only itself" "100" ": [self tkFindOriginTagForView:sender]"
+               ": objc_getAssociatedObject(sender, kAMTouchKitOriginTagKey)")
+          (vec "TouchKit app stack pinned to the presentation epoch" "66" "am_ios_host_view_epoch(self.alienHost))"
+               "self.presentationEpoch)")
+          (vec "TouchKit stale app origin epoch" "103" ": am_ios_host_view_epoch(self.alienHost))" ": t.viewEpoch)")
+          (vec "TouchKit refuses non-button senders" "106" "isKindOfClass:UIView.class] || (top"
+               "isKindOfClass:UIButton.class] || (top")
+          (vec "TouchKit sends the presentation epoch" "108" "(uint32_t)(at >> 32)," "t.viewEpoch,")
+          (vec "TouchKit two-argument pop pins the committed epoch" "112"
+               "originViewEpoch:self.topPresentationTag ? " "originViewEpoch:0 ? ")
+          (vec "TouchKit two-argument pop pins the presentation epoch" "114"
+               "originViewEpoch:self.topPresentationTag ? " "originViewEpoch:1 ? ")
+          (vec "stock sheet identity dropped" "74" "!sc || sc != self.topPresentationSheet || inst" "inst")
+          (vec "sheet instance not bound" "75" "d->_inst = vc.activeInstanceId;" "")
+          (vec "TouchKit sheet swipe not serialized" "75"
+               (cat "[self tkPopOrigin:[self tkTag:(uint32_t)(top >> 4) depth:depth epoch:ep view:nil instance:inst] "
+                    "from:sc];")
+               "(void)sc; (void)inst; am_ios_host_send_dismiss_modal(self.alienHost, ep, depth, 0);")
+          (vec "TouchKit sheet replaced by the drain admitted" "79" "origin == self.topPresentationSheet;"
+               "origin != nil;")
+          (vec "push epoch not recorded" "116" "vc->_presEpochs[i] = ep; /* kept" "/* kept")
+          (vec "getter reads the bottom entry" "116" "_presEpochs[n - 1]" "_presEpochs[0]")
+          (vec "kept entries restamped" "117" "dropModals(vc, keep);"
+               "dropModals(vc, keep);\n  for (NSUInteger k = 0; k < keep; k++) vc->_presEpochs[k] = ep;")
+          (vec "dropped entry keeps its epoch" "117" "vc->_presEpochs[vc.modalViews.count] = 0;" "")
+          (vec "title-only commit restamped" "118" "dropModals(vc, keep);"
+               "dropModals(vc, keep);\n  for (NSUInteger k = 0; (pl & 0x100) && depth == keep && k < keep; k++) vc->_presEpochs[k] = ep;")
+          (vec "TouchKit ignores a frame committed during the drain" "120" (cat "at != " packed)
+               "(at >> 32) != am_ios_host_view_epoch(self.alienHost)")
+          (vec "TouchKit captures the frame after the drain" "120" flush (cat flush "\n  at = (at >> 32 << 32) | am_ios_host_frame_seq(self.alienHost);"))
+          (vec "TouchKit ignores a frame committed by the provider" "121" (cat veto seen)
+               (cat veto "![self tkLive:t from:origin over:overlay hosted:hosted at:" packed "]")))))
 
   ;; Compile `src` against the runtime and the real leaf, then return the raw (status stdout stderr).
   (def- build-run ((cc (list str)) (wd str) (name str) (src str) (objs (list str))) -> (list any) (!io !fs !exec)
@@ -322,7 +934,8 @@
            (o (sh/path-join wd (cat name ".o")))
            (x (sh/path-join wd name))
            (_w (write-file m src))
-           (c (sh/exec-cmd (append cc (list "-x" "objective-c" "-fobjc-runtime=gnustep-1.9" "-fobjc-arc" "-Xclang"
+           (c (sh/exec-cmd (append cc (list "-x" "objective-c" "-fobjc-runtime=gnustep-1.9" "-fobjc-arc"
+                                            "-fblocks" "-Xclang"
                                             "-fobjc-dispatch-method=legacy" "-Wno-objc-root-class" "-c" m "-o" o))
                            ""))
            (l (if (= (at c 0) 0) (sh/exec-cmd (append cc (append (cons o objs) (list "-lm" "-o" x))) "") c)))
@@ -365,17 +978,18 @@
            (c (sh/exec-cmd (append full (append strict (list rt-o))) ""))
            (p (sh/exec-cmd (append (cons cc flags) (append strict (list plain-o))) ""))
            (src (sheet-source root))
+           (rec (s/replace-all leaf "am_uikit_leaf_s_" "am_ios_leaf_s_"))
            (r (cond ((equal src "") (list -1 "" "a shipped dismissal source block is missing"))
                     ((not (= (at c 0) 0)) (list -1 "" (at c 2)))
                     ((not (= (at p 0) 0)) (list -1 "" (at p 2)))
-                    (t (build-run full wd "sheet_dismiss" src (list rt-o leaf))))))
+                    (t (build-run full wd "sheet_dismiss" src (list rt-o leaf rec))))))
       (cond
         ((not (and (= (at r 0) 0) (s/contains (at r 1) "[PASS] sheet dismissal dispatch")))
          (progn (print-err (cat "[FAIL] sheet dismissal dispatch (exit " (str (at r 0)) "):\n" (at r 1) (at r 2)))
                 -1))
-        ((not (= (mutant-loop (cons cc flags) wd src (list plain-o leaf) (mutants) 0 0) 0)) -1)
+        ((not (= (mutant-loop (cons cc flags) wd src (list plain-o leaf rec) (mutants) 0 0) 0)) -1)
         (t (progn (print (cat "[OK] test_ios_leaf_s sheet dismissal dispatch: overriding subclass, captured epoch / "
-                              "depth, ancestry, screen id, no leak" (if san " [ASan+UBSan]" "")))
+                              "depth, Dismiss, Back, backdrop, stale inputs, no leak" (if san " [ASan+UBSan]" "")))
                   0)))))
 
   ;; 0 passed, 1 skipped (needs Linux clang), -1 failed. `leaf` is the host am_uikit_leaf_s object. A clang with a

@@ -75,14 +75,14 @@
 (def- cstr-at ((bs str) (off i64) (lim i64)) -> str
   (if (or (fx< off 0) (fx>= off lim)) "" (sub bs off (cstr-end bs off lim))))
 
-;; Return the canonical list of all 24 expected `am_ios_s_*` Typed Alien-S leaf symbol names.
+;; Return the canonical list of all 25 expected `am_ios_s_*` Typed Alien-S leaf symbol names.
 (def- expected-leaf-names () -> (list str)
   (list "am_ios_s_index_get" "am_ios_s_index_op" "am_ios_s_index_rehash" "am_ios_s_grow_cap"
         "am_ios_s_pending_rm" "am_ios_s_pending_op" "am_ios_s_node_find" "am_ios_s_tree_walk"
         "am_ios_s_node_life" "am_ios_s_children_op" "am_ios_s_node_op" "am_ios_s_sat_add"
         "am_ios_s_validate_lazy" "am_ios_s_pass1_prop" "am_ios_s_pass1_scroll" "am_ios_s_check_present"
         "am_ios_s_validate_misc" "am_ios_s_ammq_op" "am_ios_s_utf8_ok" "am_ios_s_valid_uri"
-        "am_ios_s_dl_op" "am_ios_s_amev_write" "am_ios_s_event_op" "am_ios_s_present"))
+        "am_ios_s_dl_op" "am_ios_s_amev_write" "am_ios_s_event_op" "am_ios_s_present" "am_ios_s_modal_tag"))
 
 ;; Return the 61 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
 (def- expected-uikit-names () -> (list str)
@@ -1149,9 +1149,12 @@
     "}\n"
     "/* Removed onAnimDisplayLink hero bounds / center / radius / alpha clamps. */\n"
     "static void ref_hero(const MirrorHero *hr, double o[6]) {\n"
-    "  CGFloat hw = FMAX(0.0, (CGFloat)hr->w), hh = FMAX(0.0, (CGFloat)hr->h);\n"
+    "  /* Materialize CGFloat before clamping: AArch64 clang 17 can fold a signaling NaN into a float max. */\n"
+    "  volatile CGFloat w = hr->w, h = hr->h, r = hr->radius, a = hr->opacity;\n"
+    "  CGFloat hw = FMAX(0.0, w), hh = FMAX(0.0, h);\n"
     "  o[0] = hw; o[1] = hh; o[2] = (CGFloat)hr->x + hw * 0.5; o[3] = (CGFloat)hr->y + hh * 0.5;\n"
-    "  o[4] = FMAX(0.0, (CGFloat)hr->radius); o[5] = FMAX(0.0, FMIN(1.0, (CGFloat)hr->opacity));\n"
+    "  o[4] = FMAX(0.0, r);\n"
+    "  o[5] = FMAX(0.0, FMIN(1.0, a));\n"
     "}\n"))
 
 ;; am_uikit_s_* parity driver C source (differential checks + fail-closed guards, part 1).
@@ -1680,13 +1683,13 @@
                 (list 0 "" "")
                 (sh/exec-cmd (append (list cxx "-std=c++20" "-x" "c++") (append base (list tu))) ""))))
     (cond
-      ((not (and (fx= (len rp) 24) (fx= (len up) 61)))
-       (progn (print-err (cat "[FAIL] expected 24 + 61 declarations, got " (str (len rp)) " + " (str (len up)))) -1))
+      ((not (and (fx= (len rp) 25) (fx= (len up) 61)))
+       (progn (print-err (cat "[FAIL] expected 25 + 61 declarations, got " (str (len rp)) " + " (str (len up)))) -1))
       ((not (fx= miss 0))
        (progn (print-err (cat "[FAIL] leaf header: " (str miss) " prototype mismatch(es) in am_ios_leaf_s.h")) -1))
       ((not (and (fx= (at r99 0) 0) (fx= (at r11 0) 0) (fx= (at rxx 0) 0)))
        (progn (print-err (cat "[FAIL] leaf header redeclaration:\n" (at r99 2) (at r11 2) (at rxx 2))) -1))
-      (t (progn (print (cat "[OK] test_ios_leaf_s --emit-header == am_ios_leaf_s.h (24 reconciler + 61 UIKit, "
+      (t (progn (print (cat "[OK] test_ios_leaf_s --emit-header == am_ios_leaf_s.h (25 reconciler + 61 UIKit, "
                             (if (null cxx) "C99/C11)" "C99/C11/C++20)")))
                 (if (null cxx) (progn (print "[SKIP] C++20 header: clang++ not found") 1) 0))))))
 
@@ -2170,7 +2173,7 @@
         (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
                (hdr (sh/path-join wd "am_ios_leaf_s_x86-64-linux.h"))
                (names (leaf-set (expected-leaf-names) (map)))
-               (s1 (if (fx= (len names) 24) (leaf-targets alien src wd specs names nil) -1))
+               (s1 (if (fx= (len names) 25) (leaf-targets alien src wd specs names nil) -1))
                (s1b (if (fx>= s1 0) (check-elf-hi-bit-reject wd names) -1))
                (s2 (if (fx>= s1b 0)
                      (audit-targets wd "am_ios_leaf_s_" specs 0)
@@ -2180,7 +2183,7 @@
           (cond
             ((or (fx< s1 0) (fx< s1b 0) (fx< s2 0) (fx< s3 0) (fx< s4 0)) 1)
             ((fx= (fx+ s1 (fx+ s1b (fx+ s2 (fx+ s3 s4)))) 0)
-             (progn (print (cat "[PASS] test_ios_leaf_s (7 ELF64+Mach-O64 targets, 0 UND, 24 hidden, 0 x18/x28,"
+             (progn (print (cat "[PASS] test_ios_leaf_s (7 ELF64+Mach-O64 targets, 0 UND, 25 hidden, 0 x18/x28,"
                                 " 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM + mock parity + AArch64 C11;"
                                 " am_uikit_leaf_s 7 targets, 61 hidden, AMC + SF header scans,"
                                 " header + hosted + qemu parity)"))

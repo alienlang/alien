@@ -495,6 +495,11 @@
       (return 0)))
   (return -1))
 
+;; A modal control identifies the top of its stack prefix. Zero is never a valid one-based slot.
+(def am_ios_s_modal_tag ((ids (ptr u32)) (count i64)) -> i64
+  (if (or (ptr-null? ids) (< count 1) (> count 8)) (return 0))
+  (return (bit-or (shl (ptr-load-u32 ids (- count 1)) 4) count)))
+
 ;; Read an unaligned little-endian id after checking the complete entry header.
 (def- ios_pres_id ((buf (ptr u8)) (p i64)) -> i64
   (return (bit-or (bit-or (at buf p) (shl (at buf (+ p 1)) 8))
@@ -527,14 +532,12 @@
     (return depth)))
 
 ;; Misc validators: 0=ops_ok, 1=patch_hdr, 2=ammq_hdr, 3=sticky_sections, 4=empty_noop_patch.
-(def am_ios_s_validate_misc ((buf (ptr u8)) (blen i64) (a i64) (b i64) (c i64) (mode i64)) -> i64
+(def am_ios_s_validate_misc ((buf (slice u8)) (a i64) (b i64) (c i64) (mode i64)) -> i64
   (if (= mode 0)
     (let ((i i64 0))
-      (if (or (ptr-null? buf) (< blen 96)) (return 0))
+      (if (or (slice-null? buf) (< (len buf) 96)) (return 0))
       (while (< i 96)
-        (let ((j i64 0) (nz i64 0))
-          (while (< j 8) (set! nz (bit-or nz (at buf (+ i j)))) (set! j (+ j 1)))
-          (if (= nz 0) (return 0)))
+        (if (= (load-u64 buf i) 0) (return 0))
         (set! i (+ i 8)))
       (return 1)))
   (if (= mode 1)
@@ -544,41 +547,25 @@
         (return (if (and (= nrst 0) (= ep lep) (= seq (bit-and (+ lseq 1) 4294967295))) 0 -1)))))
   (if (= mode 2)
     (progn
-      (if (or (ptr-null? buf) (< blen 24)) (return -15))
-      (let ((mag i64 (bit-or (bit-or (at buf 0) (shl (at buf 1) 8)) (bit-or (shl (at buf 2) 16) (shl (at buf 3) 24))))
-            (ver i64 (bit-or (at buf 4) (shl (at buf 5) 8)))
-            (gen i64 (bit-or (bit-or (at buf 16) (shl (at buf 17) 8)) (bit-or (shl (at buf 18) 16) (shl (at buf 19) 24))))
-            (cnt i64 (bit-or (bit-or (at buf 20) (shl (at buf 21) 8)) (bit-or (shl (at buf 22) 16) (shl (at buf 23) 24))))
-            (tok i64 0) (k i64 0))
-        (while (< k 8) (set! tok (bit-or tok (shl (at buf (+ 8 k)) (shl k 3)))) (set! k (+ k 1)))
-        (if (or (!= mag 1364020545) (!= ver 1) (!= tok a) (!= gen b) (> cnt 512)) (return -15))
-        (return cnt))))
+      (if (or (slice-null? buf) (< (len buf) 24) (!= (load-u32 buf 0) 1364020545) (!= (load-u16 buf 4) 1)
+              (!= (load-u64 buf 8) a) (!= (load-u32 buf 16) b)) (return -15))
+      (let ((cnt i64 (load-u32 buf 20))) (return (if (> cnt 512) -15 cnt)))))
   (if (= mode 3)
     (progn
       (if (or (< b -70368744177664) (> b 70368744177664) (< a 0)) (return -1))
       (if (= a 0) (return 0))
-      (if (or (ptr-null? buf) (> a 4096) (< blen (* a 24))) (return -1))
+      (if (or (slice-null? buf) (> a 4096) (< (len buf) (* a 24))) (return -1))
       (let ((i i64 0) (prev i64 -70368744177664))
         (while (< i a)
-          (let ((off i64 (* i 24)) (tp i64 0) (hh i64 0) (k i64 0))
-            (while (< k 8)
-              (set! tp (bit-or tp (shl (at buf (+ (+ off 8) k)) (shl k 3))))
-              (set! hh (bit-or hh (shl (at buf (+ (+ off 16) k)) (shl k 3))))
-              (set! k (+ k 1)))
+          (let* ((off i64 (* i 24)) (tp i64 (load-u64 buf (+ off 8))) (hh i64 (load-u64 buf (+ off 16))))
             (if (or (< tp -70368744177664) (> tp 70368744177664) (< hh 0) (> hh 1000000000) (and (> i 0) (< tp prev))) (return -1))
             (set! prev tp))
           (set! i (+ i 1)))
         (return 1))))
   (if (= mode 4)
-    (progn
-      (if (or (ptr-null? buf) (!= blen 20) (= c 0)) (return 0))
-      (let ((mag i64 (bit-or (bit-or (at buf 0) (shl (at buf 1) 8)) (bit-or (shl (at buf 2) 16) (shl (at buf 3) 24))))
-            (ver i64 (bit-or (at buf 4) (shl (at buf 5) 8)))
-            (fl i64 (bit-or (at buf 6) (shl (at buf 7) 8)))
-            (ep i64 (bit-or (bit-or (at buf 8) (shl (at buf 9) 8)) (bit-or (shl (at buf 10) 16) (shl (at buf 11) 24))))
-            (sq i64 (bit-or (bit-or (at buf 12) (shl (at buf 13) 8)) (bit-or (shl (at buf 14) 16) (shl (at buf 15) 24))))
-            (cn i64 (bit-or (bit-or (at buf 16) (shl (at buf 17) 8)) (bit-or (shl (at buf 18) 16) (shl (at buf 19) 24)))))
-        (return (if (and (= mag 1346522433) (= ver 1) (= fl 0) (= ep a) (= sq b) (= cn 0)) 1 0)))))
+    (return (if (and (not (slice-null? buf)) (= (len buf) 20) (!= c 0) (= (load-u32 buf 0) 1346522433)
+                     (= (load-u16 buf 4) 1) (= (load-u16 buf 6) 0) (= (load-u32 buf 8) a)
+                     (= (load-u32 buf 12) b) (= (load-u32 buf 16) 0)) 1 0)))
   (return -1))
 
 ;; AMMQ/AMMR op: qp>=0 decode item; -512<=qp<0 write AMMR item; qp==-1000 write 24B AMMR header(meta[4]={rd,tok,gen,cnt}).
