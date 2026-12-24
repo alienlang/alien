@@ -914,10 +914,11 @@
   (if (null fents)
     (values nil masks cfgs mvmap edges icache xrefs)
     (let* ((bopts (if (fx>= (xav-list-len bx) 4) (or (nth 3 bx) 0) 0))
+           (bopts0 (if (pairp bopts) (car bopts) bopts))
            (berr (xav-amir-fn-bounds-err (car fents) (if (pairp llmaps) (car llmaps) nil) (nth 0 bx) (nth 1 bx) (nth 2 bx) bopts)))
       (if (not (null berr))
         (values berr masks cfgs mvmap edges icache xrefs)
-        (bind (m1 c1 v1 e1 i1 x1) (xav-amir-interproc-fn (car fents) masks cfgs mvmap edges icache xrefs (not (fx= (fxand bopts 4) 0)))
+        (bind (m1 c1 v1 e1 i1 x1) (xav-amir-interproc-fn (car fents) masks cfgs mvmap edges icache xrefs (not (fx= (fxand bopts0 4) 0)))
           (xav-amir-interproc-init (cdr fents) (if (pairp llmaps) (cdr llmaps) nil) bx m1 c1 v1 e1 i1 x1))))))
 
 ;; One inter-procedural least-fixed-point pass of the argument masks over the summaries `cfgs`: (values masks chg).
@@ -1251,7 +1252,9 @@
 (def xav-amir-compute-interproc ((fents list) (llmaps list) (bx list))
   -> (values (? str) xai-str-int-map xai-str-int-map map xai-str-set map xai-str-int-map)
   (bind (berr masks0 cfgs mvmap edges icache xrefs)
-    (xav-amir-interproc-init fents llmaps bx (xav-amir-arg-masks-seed fents (map)) nil (map) nil (map) nil)
+    (xav-amir-interproc-init fents llmaps bx
+      (xav-amir-arg-masks-seed fents (xav-x64-seed-ext-amasks (if (and (fx>= (xav-list-len bx) 4) (pairp (nth 3 bx))) (cdr (nth 3 bx)) nil)))
+      nil (map) nil (map) nil)
     (if (not (null berr))
       (values berr (map) (map) (map) (map) (map) (map))
       (let* ((nf (xav-list-len fents))
@@ -1896,8 +1899,8 @@
          (bind (qb1 inq2) (xav-a64-sa-wl-enq (get-or callers nm nil) smap qb inq1)
            (xav-a64-arg-wl qf1 qb1 inq2 smap callers (put masks nm nv) order (fx- fuel 1))))))))
 
-;; Entry argument masks (x0..x7) of every function of the liveness CFGs `cfgs` (`(name . cfg)` pairs) in linear time.
-(def xav-a64-arg-masks ((cfgs list)) -> xai-str-int-map
+;; Entry argument masks (x0..x7) of every function of `cfgs`, seeding optional allowlisted `extern-leaf` masks `ext-m`.
+(def xav-a64-arg-masks-ext ((cfgs list) ext-m) -> xai-str-int-map
   (let ((cfgm (xav-list-fold (lambda ((acc map) c) -> map (if (pairp (cdr c)) (put acc (car c) (cdr c)) acc)) (map) cfgs))
         (smap (xav-list-fold (lambda ((acc map) c) -> map
                                (if (pairp (cdr c))
@@ -1906,8 +1909,11 @@
                 (map) cfgs)))
     (bind (order callers) (xav-a64-cg-order-callers cfgs cfgm)
       (let ((inq0 (xav-list-fold (lambda ((acc xai-str-set) nm) -> xai-str-set (put acc nm t)) (map) order))
-            (m0 (xav-list-fold (lambda ((acc xai-str-int-map) nm) -> xai-str-int-map (put acc nm 0)) (map) order)))
+            (m0 (xav-list-fold (lambda ((acc xai-str-int-map) nm) -> xai-str-int-map (put acc nm 0)) (xav-a64-seed-ext-amasks ext-m) order)))
         (xav-a64-arg-wl order nil inq0 smap callers m0 order (fx+ 64 (fx* 16 (xav-list-len order))))))))
+
+;; Entry argument masks (x0..x7) of every function of the liveness CFGs `cfgs` (`(name . cfg)` pairs) in linear time.
+(def xav-a64-arg-masks ((cfgs list)) -> xai-str-int-map (xav-a64-arg-masks-ext cfgs nil))
 
 ;; Number of argument registers x0..x(K-1) up to the last one x0..x7 mask `m` holds.
 (def- xav-a64-arity-need ((m i64)) -> i64
@@ -2960,18 +2966,4 @@
         (bind (w1 s1) (xav-a64-sa-rat-push (nth 6 cfg) cfgm (cdr wl) seen)
           (xav-a64-sa-rat-dfs w1 cfgm s1))))))
 
-;; Compute the set of functions in `ataken` or transitively reachable from `ataken` via direct transfers / `adr-lbl`.
-(def xav-a64-sa-reach-ataken ((ataken map) (cfgm map)) -> xai-str-set
-  (let* ((seeds (map-keys ataken))
-         (s0 (xav-list-fold (lambda ((m xai-str-set) (nm str)) -> xai-str-set (put m nm t)) (map) seeds)))
-    (xav-a64-sa-rat-dfs seeds cfgm s0)))
-
-;; Merge `rno` TC sink slots `ts-n` into `tr-r`'s read mask while locking direct-sink bits (`33..41`, `42..50`, `59`) to `ts-r`.
-(def xav-a64-sa-tr-add-oc ((tr-r i64) (ts-r i64) (ts-n i64)) -> i64
-  (let* ((lo33 (fxor (fxand tr-r 8589934591) (fxand ts-n 8589934591)))
-         (hr (fxand (fxshr tr-r 51) 255)) (hn (fxand (fxshr ts-n 51) 255))
-         (hm (if (fx> hn hr) hn hr))
-         (lo-r (fxand ts-r 255)) (hi-r (fxand (fxshr ts-r 8) 255))
-         (nowc (if (and (not (fx= (fxand lo33 4294967296) 0)) (fx= (fxand ts-r 4294967296) 0)) 576460752303423488 0)))
-    (fxor lo33 (fxor (fxshl hm 51) (fxor (fxor 2199023255552 (fxshl lo-r 33))
-                                    (fxor (fxor 1125899906842624 (fxshl hi-r 42)) nowc))))))
+;; (`xav-a64-sa-reach-ataken` and `xav-a64-sa-tr-add-oc` live in `tools/xa_ir_verify.aln`.)

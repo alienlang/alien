@@ -207,23 +207,86 @@ Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/air/rt
   - `(slice-memcmp a a-off b b-off n) -> i64`: unsigned bytewise lexicographical compare returning `<0`, `0`, or `>0`.
   - All four reject non-`u8` slices fail-closed, preserve `local-buf` alloca provenance through `--verify-ir`, and enforce 32-bit `<= 2^32` address bounds on `wasm32-none`.
 
-### Acyclic Leaf Calls, Multi-Word Returns, and Opt-In Bounded Recursion
+### Acyclic Leaf Calls (`call-leaf`), Multi-Word Returns, Bounded Recursion, and Cross-Module Linking (`extern-leaf`)
 
-- **Call form:** `(call-leaf callee arg ...)` invokes another Typed Alien-S leaf defined in the same module.
+- **Call form:** `(call-leaf callee arg ...)` invokes either another Typed Alien-S leaf defined in the same
+  module or an external leaf declared via `(extern-leaf ...)` in a separately compiled `.o` module.
 - **Multi-word scalar returns (`(values T0 T1)` and typed `let-mv`):**
   - Internal `def-` leaves may return any 2-word scalar pair `(values T0 T1)` over `{i64, u64, i32, u32, usize, isize, f32, f64, c-ptr, (ptr ...)}` across x86-64 (`rax`/`rdx`/`xmm0`/`xmm1`), AArch64 (`x0`/`x1`/`d0`/`d1`), and `wasm32-none` (emitting the `+multivalue` target feature). Callers bind results via `(let-mv ((a T0) (b T1)) (call-leaf callee ...) body...)` with strict signedness and type matching.
   - Exported native `def` leaves support homogeneous 64-bit pairs (`{i64, u64, usize, isize, c-ptr, ptr} x 2` or `(values f64 f64)`), emitting C-ABI `typedef struct <sym>_ret_t { ... v0; ... v1; } <sym>_ret_t;` in `--emit-header`. Exported `(values ...)` returns are rejected fail-closed on `wasm32-none` (use `def-` internally or out-pointer parameters at the C-ABI boundary).
 - **Opt-in whole-entry bounded recursion (`--allow-bounded-recursion`, `--max-stack-bytes <B>`):**
-  - Without `--allow-bounded-recursion`, direct and mutual recursion cycles are rejected statically.
+  - Without `--allow-bounded-recursion`, direct and mutual recursion cycles are rejected statically within each module.
   - With `--allow-bounded-recursion`, cyclic call-graph SCCs are accepted only when every SCC member is a non-exported `def-` carrying `(attrs (max-depth N))` (`1 <= N <= 64`, never combined with `isr`), takes a trailing immutable unshadowed `i64`/`u64` depth parameter (`<= 15` user ABI words), increments exact `(+ depth 1)` on every intra-SCC edge (verified on both source AST and lowered SSA AIR-L), enters through a single entry symbol initialized with literal `0`, never escapes via `leaf-addr`, and satisfies the whole-entry worst-case stack budget `(N + 2) * max_scc_frame + caller_prefix + downstream <= --max-stack-bytes` (default `65536`, charging `N + 2` activations to cover depths `0..N` plus the trapping activation at `N + 1`, over-alignment padding, and x86-64 external trap-call return addresses).
   - On `wasm32-none`, bounded recursion also certifies both activation depth and linear shadow-stack bytes and restores `__stack_pointer` cleanly before every Alien-emitted trap (bounds, depth, narrowing, wraparound, and division by zero), so caught Alien traps leak zero shadow-stack bytes. Raw caller-supplied `(ptr ...)` addresses pointing outside Wasm linear memory trap directly inside the Wasm engine per the caller pointer contract without running Alien trap epilogues.
   - Note on `local-buf` across recursive calls: a `local-buf` pointer may remain live in a callee-saved register across a `call-leaf` (including recursive calls) when the callee does not read or escape that callee-saved register before overwriting it and every indexed access to the `local-buf` is proven disjoint from spilled callee-saved registers and depth slots; otherwise read any needed bytes into scalar locals before the call.
+- **Cross-module external leaf declaration (`--out-obj` only):**
+  - Direct form: `(extern-leaf name ((p1 ty1) ...) -> ret-ty)` declares an external Typed Alien-S leaf whose
+    link symbol is `name`.
+  - Aliased form: `(extern-leaf local-name "link_sym" ((p1 ty1) ...) -> ret-ty)` binds `local-name` to an
+    explicit external link symbol `"link_sym"` (preserving exact ASCII case, e.g., when the defining module
+    was compiled with `--sym-prefix`).
+  - Uses the exact same type/ABI/mutability/alias rules as local `def` leaves (`<= 16` flattened GPR parameter
+    words, `<= 8` FP parameter registers, `i64`/`u64`/`f32`/`f64`, `(slice u8|f32|f64 [mut])`,
+    `(ptr u8|u16|u32|u64|i64|f32|f64 [mut])`, and `--allow-fp-simd` gating).
+  - Emits standard relocatable external symbol references (`R_X86_64_PLT32` on ELF64 x86-64, `R_AARCH64_CALL26`
+    on ELF64 AArch64, and `ARM64_RELOC_BRANCH26` with `_`-prefixed `N_UNDF|N_EXT` symbols on Apple Mach-O64)
+    only for external leaves actually referenced by emitted code; unused `extern-leaf` declarations emit zero
+    `UND` symbols and never appear in `--emit-header`.
+  - **Link-time ABI/signature enforcement (`--emit-leaf-sigs`):** Regular freestanding objects without
+    `--emit-leaf-sigs` or `extern-leaf` pay +0 bytes and +0 companion symbols. Passing `--emit-leaf-sigs` on an
+    exporting module (or compiling a module that declares `extern-leaf`) emits a zero-size hidden companion
+    symbol `xa_leafsig_<emit_sym>_<sha256_16>` keyed by canonical parameter kinds (including element types and
+    `ro`/`mut` qualifiers) and return type (`.bss` offset 0 size 0 `STT_NOTYPE` `STV_HIDDEN` on ELF64 so it
+    never shadows `emit_sym` in `gdb`/`llvm-symbolizer`/`llvm-objdump` or `.dynsym` while linking cleanly
+    across GNU `ld.bfd`, `gold`, and `lld` in static, `-fPIE -pie`, and `-shared -Wl,-z,defs` modes; `N_PEXT`
+    `N_ALT_ENTRY` on Mach-O64). Every importing module referencing an `extern-leaf` emits a linker-enforced
+    dependency on that exact companion (`R_X86_64_NONE` / `R_AARCH64_NONE` on ELF64 with zero extra `.text`
+    bytes; per-caller-atom unreachable `brk #0` + `b` `ARM64_RELOC_BRANCH26` stub inside the calling leaf's own
+    subsection on Mach-O64 so `ld64.lld -dead_strip` cannot strip the check while keeping the call alive).
+    Mismatched declarations (such as `(slice u8 mut)` vs `(slice f32 mut)`) or definers compiled without
+    `--emit-leaf-sigs` fail closed at link time with an undefined `xa_leafsig_*` reference across executables,
+    `-fPIE -pie`, `ar` static archives, Android NDK, and Mach-O `-dylib`; because the companion is hidden,
+    `extern-leaf` definers must be linked into the same static link unit or DSO (cross-DSO imports across
+    separate `.so` files do not resolve the hidden companion), and when linking ELF shared libraries (`-shared`),
+    pass `-Wl,-z,defs` (`--no-undefined`) because GNU ld and lld permit undefined symbols in DSOs by default.
+  - `--hidden` applies only to defined globals of the module (`STV_HIDDEN` / `N_PEXT`), leaving external `UND`
+    imports linkable across separately compiled `.o` objects or static archives (`ar`).
+  - Conservatively propagates synchronization effects (`sync`), preserves full ABI caller-saved register
+    clobbers (never IPRA-narrowed), forbids `(attrs isr)` on `extern-leaf` and forbids `(attrs isr)` leaves
+    from calling external leaves, requires strict C/linker identifiers `[A-Za-z][A-Za-z0-9_]*`, rejects
+    reserved namespaces (`rt_`, `_`, `xa_`, `m4b_`, `acr_`, `xfn_`, `xfn:`, `alien_`, `xbx_`, `xjtbl_`,
+    `xstr_`, `xglb_`, `xpc_`, `l_xa_`, `main`) plus post-`--sym-prefix` `xa_leafsig_` collisions and
+    local-leaf/`.rodata`/`--trap-mode` collisions, rejects combining module-level static storage
+    (`static-buf`/`static-data`/`static-i64`/`static-u32`) with `extern-leaf` or `--emit-leaf-sigs`, and fails
+    closed on `--out-elf`, `--out-bin`, `wasm32-none`, hosted `wasm32`, Win64, and direct `--lean --alien-s`
+    extraction.
+  - **Tier-B opt-in trust boundary (`--verify-ir` + `--allow-extern-leaf`):** Under `--verify-ir`,
+    `build/alien` NEVER auto-approves `(extern-leaf ...)` declarations from the source file. The integrator
+    must explicitly pass `--allow-extern-leaf <sym[:ngpr[:gpr|fp[:nfp]]],...>` (every allowlisted symbol is
+    part of the TCB). `build/alien` reads `--file` once into an immutable private snapshot (zero TOCTOU
+    re-read), cross-checks every source `(extern-leaf ...)` against the caller's allowlist (failing closed on
+    any unauthorized symbol, GPR/FP count mismatch, return-class mismatch, or malformed/empty/over-budget
+    `--quoted-def`), and forwards exact `sym:ngpr:gpr|fp:nfp` specs to `alien-ir-verify --strict-unpriv`, which
+    enforces raw-only Alien-S gating, exact Tier-2 stack-argument slots, 16-byte framed/unframed SP alignment,
+    GPR + XMM caller-saved liveness (including implicit FP call/tail-jmp args) and return-register class
+    binding, closed ISR boundaries, and `.rodata`/`local-buf` non-escape across registers, Tier-2 stack slots,
+    and local wrappers.
 - **Compile-time safety checks:**
   - Inherits the module leaf `<= 16` flattened ABI word cap (6 register words + up to 10 ordered stack words on x86-64; 8 register words + up to 8 ordered stack words on AArch64; sibling tail-call elimination is disabled for `fs-stack` callees).
   - Allows narrowing `(slice u8 mut) -> (slice u8)` automatically, while rejecting `(slice u8) -> (slice u8 mut)`.
+  - Across separately compiled `.o` modules linked via `extern-leaf`, whole-program acyclicity, no-GC behavior,
+    and total cross-module stack depth are link-time trust assumptions, while `(attrs isr)` leaves stay isolated
+    by the ISR-to-extern ban.
   - Rejects passing the same mutable slice variable twice as `(slice u8 mut)` in one call (preventing same-parameter mutable aliasing).
 - **Lowering:** Compiles to `call.rt` with `(nogc t)` and zero MIR safepoints on both x86-64 and AArch64.
 - **Size optimization (`-Os`) & frameless true leaves:** Under `-Os`, cost-gated small `def-` inlining (`(sites - 1) * callee_size <= sites * call_cost`, excluding recursive, address-taken, `local-buf`, ISA-incompatible, and Wasm32 32-bit-narrowed callees) runs with post-inline AIR verification/auditing, RA spill-increase and byte-size abort guards, and dead-callee pruning. Call-free, non-ISR, zero-alloca, zero-spill true leaves elide frame prologues/epilogues on x86-64 and AArch64 (preserving full frame records on all non-leaves), and AArch64 ELF inline OOB stubs fold into range-gated branches (`< 28 KiB` for `tbz`/`tbnz`, `< 900 KiB` for `b.cond`/`cbz`/`cbnz`).
+- **Verification suite:**
+  [`tests/multi_target/freestanding/alien_s_xmod_call_leaf_test.aln`](../tests/multi_target/freestanding/alien_s_xmod_call_leaf_test.aln)
+  verifies separate compilation, linking (`ld`/`clang`/`ar`/`ld.lld`/`ld64.lld`), native x86-64 and
+  `qemu-aarch64` execution, ELF64/Mach-O64 relocations and link-time ABI signature enforcement,
+  `--hidden`/`--sym-prefix`/`--emit-header`/`--verify-ir`/`--allow-extern-leaf`, fail-closed
+  `wasm32-none`/Win64 `--alien-s` rejection (plus hosted Win64 COFF `extern-c` regression), and exhaustive
+  fail-closed compile-time and IR-verifier negatives.
 
 ```lisp
 ;; Fixed 32-byte capability slot and bounds-check-elided lookup using sar-scaled entry count.
@@ -689,7 +752,9 @@ On x86-64, all portable runtime routines (including Typed Alien-S runtime leaves
 
 Every unprivileged Typed Alien-S systems module is checked mechanically by `build/alien-ir-verify --strict-unpriv` ([`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln), [`tools/ir_verify/xa_irv_mir_policy.aln`](../tools/ir_verify/xa_irv_mir_policy.aln)), which enforces:
 
-- Zero GC safepoints, zero `val`/tagged-heap operations, zero allocation, and zero forbidden runtime/FFI/capability calls.
+- Zero GC safepoints, zero `val`/tagged-heap operations, zero allocation, and zero forbidden
+  runtime/FFI/capability calls (external `extern-leaf` calls fail closed unless explicitly authorized via
+  `--allow-extern-leaf`, and every allowlisted symbol is part of the TCB).
 - Fail-closed rejection of privileged ISA opcodes (`in`/`out`, `rdmsr`/`wrmsr`, `hlt`, AArch64 system instructions) in unprivileged dumps.
 - Frame, callee-saved register, and jump-table bounds discipline across both x86-64 and AArch64 (tested against 1,058 x86-64 and 874 AArch64 negative exploit fixtures in `alien-ir-verify --self-test`).
 - For freestanding linked KVM/bare-metal images, build drivers additionally audit final linked `.alien.leaves` bytes against expected symbol maps, zero indirect calls, zero constant-pool leaks, and zero unexpected SIMD/FP opcodes.

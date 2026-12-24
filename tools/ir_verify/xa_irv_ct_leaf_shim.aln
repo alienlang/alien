@@ -2959,3 +2959,5 @@
         ((and saw-st (not saw-inc) (eq op 'add-i) (equal (xav-i1 ins) ir) (equal (xav-i2 ins) ir) (equal (xav-i3 ins) 8))
          (xav-a64-zinit-body-base v (fx+ i 1) be ir base t t lea-b lea-d))
         (t -1)))))
+
+;; (Typed Alien-S Cross-Module `extern-leaf` IR-Verifier Allowlist Helpers live in `tools/xa_ir_verify.aln`.)

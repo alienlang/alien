@@ -45,12 +45,13 @@
   (not (null (xav-rt-tbl rt-tbls 29 nil))))
 
 ;; Reject raw x86-64 op 53 under --strict-unpriv or in standalone MIR without --allow-syscall.
-(def xav-amir-op53-err ((fn-name str) (idx i64) (strict-p bool) (bopts i64)) -> (? str)
-  (cond
-    ((and strict-p (fx= (fxand bopts 4) 0)) (cat fn-name "@" (str idx) ": forbidden raw syscall under --strict-unpriv"))
-    ((and (not (fx= (fxand bopts 8) 0)) (fx= (fxand bopts 4) 0))
-     (cat fn-name "@" (str idx) ": raw syscall in standalone MIR dump requires --strict-unpriv --allow-syscall"))
-    (t nil)))
+(def xav-amir-op53-err ((fn-name str) (idx i64) (strict-p bool) bopts) -> (? str)
+  (let ((b (if (pairp bopts) (car bopts) bopts)))
+    (cond
+      ((and strict-p (fx= (fxand b 4) 0)) (cat fn-name "@" (str idx) ": forbidden raw syscall under --strict-unpriv"))
+      ((and (not (fx= (fxand b 8) 0)) (fx= (fxand b 4) 0))
+       (cat fn-name "@" (str idx) ": raw syscall in standalone MIR dump requires --strict-unpriv --allow-syscall"))
+      (t nil))))
 
 ;; Keep syscall-specific dead-read checks out of functions that do not execute raw syscalls.
 (def xav-amir-fn-has-syscall-p (insts) -> bool
@@ -1228,7 +1229,7 @@
 ;; rsp/rbp/r12/r13 (53199, fail closed).
 (def- xav-amir-user-callee-mask (tgt (rt-tbls any)) -> i64
   (let ((amap (xav-rt-tbl rt-tbls 7 nil)))
-    (if (and (not (null amap)) (has amap tgt)) (get amap tgt) 53199)))
+    (if (and (not (null amap)) (has amap tgt)) (get amap tgt) (xav-rt-x64-ext-arg-mask tgt rt-tbls))))
 
 ;; Required stack-scratch byte span in `rdi` for the raw-pointer vector software helpers (48 for FMA, 32 for f16
 ;; narrow, 16 for f16 widen), or 0 for every other routine.
@@ -1458,10 +1459,13 @@
            (let* ((cm (xav-amir-user-callee-mask tgt rt-tbls))
                   (e1 (if clean "" (xav-amir-check-mask-regs cm 0 fpm dm tgt
                         (if (and (fx= op 9) raw-s (xav-flag-pm (at st 2) 1)) (fx- (at st 0) 100) -1)
-                        (if raw-s -3 -1) -1 fn-name idx))))
-             (if (or (not (equal e1 "")) (not raw-s))
-               e1
-               (xav-amir-s-call-param-err cm 0 st tgt (xav-rt-tbl rt-tbls 27 nil) rt-tbls fn-name idx))))))
+                        (if raw-s -3 -1) -1 fn-name idx)))
+                  (ex (if (and (equal e1 "") raw-s) (xav-amir-call-xmm-arg-err tgt fpm rt-tbls fn-name idx) "")))
+             (cond
+               ((not (equal e1 "")) e1)
+               ((not (equal ex "")) ex)
+               ((not raw-s) "")
+               (t (xav-amir-s-call-param-err cm 0 st tgt (xav-rt-tbl rt-tbls 27 nil) rt-tbls fn-name idx)))))))
       ((equal tgt "rt_arena_unwind_to")
        ;; Legitimate compiler calls live inside the structurally verified `xav-amir-catch-arena-unwind-p` block
        ;; which bypasses `xav-amir-step-call`; any standalone call to `rt_arena_unwind_to` is rejected.
@@ -1519,10 +1523,7 @@
       (let* ((mvraw (xav-cd-mv cd))
              (mvk (fxand mvraw 7))
              (rmex (xav-rt-raw-mv-extra-mask rt-tbls fn-name))
-             (e0 (cond
-                   ((xav-rt-raw-s-p rt-tbls) (xav-fs-p3-raw-s-ret-err st rt-tbls fn-name idx))
-                   ((xav-str-ends-with-p fn-name "$f64") "")
-                   (t (xav-amir-check-arg-reg 0 fpm dm "<return>" -1 -1 -1 fn-name idx)))))
+             (e0 (xav-amir-ret-prov-r0-err st rt-tbls fn-name idx)))
         (cond
           ((not (equal e0 "")) e0)
           ((not (fx= (fxand mvraw 8) 0))
@@ -2854,32 +2855,7 @@
               "other than its unmodified entry closure"))))
     (t (xav-amir-entry-edges-err (cdr edges)))))
 
-;; Collect `fn-name -> extra-gpr-ret-mask` (`rdx=4`, `rcx=2`, `r8=256`) for bound AIR-L `raw-mv` entries with >= 2 GPR lanes.
-(def- xav-t2-raw-mv-extra-loop (fents pos-afns fmap (acc xai-str-int-map)) -> xai-str-int-map
-  (if (not (pairp fents))
-    acc
-    (let* ((fe (car fents))
-           (pafn (if (pairp pos-afns) (car pos-afns) nil))
-           (next-p (if (pairp pos-afns) (cdr pos-afns) nil))
-           (fn-name (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) nil)))
-      (if (not (stringp fn-name))
-        (xav-t2-raw-mv-extra-loop (cdr fents) next-p fmap acc)
-        (bind (ok _msg afn) (xav-t2-bind-one-air-fn fe fn-name fmap pafn t)
-          (let* ((parts (if (and ok (not (null afn))) (xav-t2-air-fn-parts afn) nil))
-                 (conv (if (null parts) "legacy" (xav-t2-air-conv (nth 2 parts))))
-                 (em (if (xav-t2-conv-has-p conv "raw-mv")
-                       (xav-amir-mv-need-mask (xav-t2-raw-mv-gpr-count (nth 1 parts) 0))
-                       0)))
-            (xav-t2-raw-mv-extra-loop (cdr fents) next-p fmap
-              (if (fx> em 0) (put acc fn-name em) acc))))))))
-
-;; Map each bound AIR-L `raw-mv` MIR function with >= 2 GPR return lanes to its extra GPR return mask (`rdx/rcx/r8`).
-(def xav-t2-raw-mv-extra-mask-map (fents lmod) -> xai-str-int-map
-  (let ((afns (if (null lmod) nil (xav-t2-lmod-funcs lmod))))
-    (if (or (null afns) (not (pairp fents)))
-      (map)
-      (xav-t2-raw-mv-extra-loop fents (if (fx= (xav-list-len fents) (xav-list-len afns)) afns nil)
-        (xav-t2-air-fn-map afns (map)) (map)))))
+;; (`xav-t2-raw-mv-extra-loop` and `xav-t2-raw-mv-extra-mask-map` live in `tools/ir_verify/xa_irv_wasm_fs_br.aln`.)
 
 ;; Collect `fn-name -> AIR-L rets` for every bound `raw-mv` function in `fents`.
 (def- xav-t2-rmv-rets-loop (fents pos-afns fmap (acc (map str list))) -> (map str list)

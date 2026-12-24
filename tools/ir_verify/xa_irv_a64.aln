@@ -1094,29 +1094,7 @@
 (def- xav-a64-fp-cs-bit (r) -> i64
   (if (and (fixnump r) (fx>= r 8) (fx<= r 15)) (xav-bit (fx- r 1)) 0))
 
-;; Return the bit of FP/SIMD register `r` (0..31), or 0.
-(def- xav-a64-vbit (r) -> i64
-  (if (and (fixnump r) (fx>= r 0) (fx<= r 31)) (xav-bit r) 0))
-
-;; Return the bitmask of FP/SIMD destination registers v0..v31 written by `ins` (scalar FP ops, FP loads, NEON lane and
-;; vector ops, `fmov-dx`/`scvtf-dx`/`v-dup-gpr` from a GPR); `bl`/`blr` count none here.
-(def xav-a64-fp-dest-mask ((ins list)) -> i64
-  (case (car ins)
-    ;; the most frequent (integer) opcodes first (case tests its keys in order)
-    ((add-i mov-rr stp-off movz stur-x adr-lbl-add str-x lbl sub-i ldur-x bl bcond ldp-off cmp-i b ldr-x cmp-r and-bm) 0)
-    ((fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmov-dd fmov-dx scvtf-dx fsqrt-s fneg-s fabs-s fmov-ss fmov-sx fcvt-ds fcvt-sd fcvt-sh fcvt-hs cnt-8b addv-8b
-              fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha256h v-sha256h2 v-sha256su1
-              fmadd-d fmadd-s fmsub-d fmsub-s fcsel-d fcsel-s ldr-d ldr-s ldr-q ldur-d ldur-s ldur-q ldr-rd ldr-rs ldr-rq
-              v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-rev32 v-sha1h v-sha1su1 v-sha256su0 v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si
-              v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-sdot-s4 v-zip1-d v-tbl1-16b
-              v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2)
-     (xav-a64-vbit (xav-i1 ins)))
-    ((ldp-d-off ldp-q-off) (fxor (xav-a64-vbit (xav-i1 ins)) (xav-a64-vbit (xav-i2 ins))))
-    ((v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-bsl
-            v-addv v-sminv v-smaxv v-dup-gpr v-ushr v-usra v-sshr v-shl v-dup-elt v-fdiv v-fsqrt)
-     (xav-a64-vbit (xav-i2 ins)))
-    (v-eor (xav-a64-vbit (if (fx= (xav-list-len ins) 4) (xav-i1 ins) (xav-i2 ins))))
-    (else 0)))
+;; (`xav-a64-vbit` and `xav-a64-fp-dest-mask` live in `tools/ir_verify/xa_irv_wasm_fs_br.aln`.)
 
 ;; Return the d8..d15 `cs-dirty` bits (7..14) for the FP/SIMD destinations of `ins` (xav-a64-fp-dest-mask).
 (def- xav-a64-fp-cs-wmask ((ins list)) -> i64
@@ -1152,7 +1130,7 @@
 ;; Advance `fsa-m` (FP/SIMD registers holding bits of a static label address): a GPR-to-FP move or conversion of a
 ;; `sa-m` register, an FP load of a tainted own stack/TC word, and any FP compute op with a tainted source taint their
 ;; destination; other writes clean it, and calls keep v8..v15 plus any callee-returned `fsa`.
-(def- xav-a64-step-fsa ((ins list) (st vec) (csa i64)) -> i64
+(def xav-a64-step-fsa ((ins list) (st vec) (csa i64) (raw-s-p bool)) -> i64
   (let ((op (car ins))
         (f (at st 28)))
     (case op
@@ -1171,11 +1149,12 @@
                            (v-dup-gpr (not (fx= (fxand sa-all (xav-a64-reg-bit (xav-i3 ins) nil)) 0)))
                            ((ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off)
                             (let* ((b (nth (if (or (eq op 'ldp-d-off) (eq op 'ldp-q-off)) 3 2) ins))
-                                   (ro-f64 (xav-a64-ro-load-ok-p ins (get-or (at st 13) b 0) (at st 6) (at st 7)))
+                                   (ro-f64 (or (xav-a64-ro-load-ok-p ins (get-or (at st 13) b 0) (at st 6) (at st 7))
+                                               (and raw-s-p (fx>= b 0) (fx< b 28) (not (fx= (fxand (get-or (at st 13) 15038 0) (xav-bit b)) 0)))))
                                    (b-t (if ro-f64 0 (xav-a64-reg-bit b nil)))
                                    (i-t (if (fx>= (xav-a64-dyn-index ins) 0) (xav-a64-reg-bit (xav-i3 ins) nil) 0)))
                               (or (and (not ro-f64)
-                                       (or (xav-a64-load-reads-sa-p ins st)
+                                       (or (xav-a64-load-reads-sa-p ins st raw-s-p)
                                            (and (fx> (map-len (at st 23)) 0) (xav-a64-load-reads-hi-p ins st))))
                                   (not (fx= (fxand sa-all (fxor b-t i-t)) 0)))))
                            (else (not (fx= (fxand f (xav-a64-fp-src-mask ins)) 0))))))
@@ -1707,7 +1686,7 @@
 ;; 30..59 imprecise `clo-gen` union from indirect `blr`/`rt_call_clo`/`rt_b_funcall`/`rt_b_apply` calls): stores through
 ;; either half are rejected (xav-a64-check-store), and loads through low `sa-m` propagate taint and block closure
 ;; eligibility (xav-a64-load-elig-p).
-(def- xav-a64-step-sa ((ins list) (st vec) (wmask i64) (csa i64) (xstr-b bool)) -> i64
+(def xav-a64-step-sa ((ins list) (st vec) (wmask i64) (csa i64) (xstr-b bool) (raw-s-p bool)) -> i64
   (let* ((op (car ins))
          (sa-raw (at st 25))
          (w30 (fxand wmask 1073741823)))
@@ -1754,10 +1733,10 @@
                      (eq op 'ldp-off) (equal (xav-i3 ins) 29) (at st 1)
                      (fx>= (fx+ (at st 3) (fx* 8 (xav-i4 ins))) (at st 0)))
               0
-              (xav-a64-step-sa-ldp ins st sa0 sa hi0 hi w30)))
+              (xav-a64-step-sa-ldp-ex ins st sa0 sa hi0 hi w30 raw-s-p)))
            ((fx>= lm 0)
             (let* ((lm1 (if xstr-b (fxand lm (fxxor (xav-a64-reg-bit (xav-i2 ins) nil) 2147483647)) lm))
-                   (l-sa (or (not (fx= (fxand lm1 sa) 0)) (and (not xstr-b) (xav-a64-load-reads-sa-p ins st))))
+                   (l-sa (or (not (fx= (fxand lm1 sa) 0)) (and (not xstr-b) (xav-a64-load-reads-sa-p ins st raw-s-p))))
                    (l-hi (or (not (fx= (fxand lm1 hi) 0))
                              (and (not xstr-b) (fx> (map-len (at st 23)) 0) (xav-a64-load-reads-hi-p ins st)))))
               (fxor (if l-sa (fxor sa0 w30) sa0) (fxshl (if l-hi (fxor hi0 w30) hi0) 30))))
@@ -1784,8 +1763,9 @@
 
 ;; True when load `ins` may read a static-address tainted word of the own frame or thread context: an overlapping tainted
 ;; stack or TC word, a frame read below sp (a callee's stale data), or a register-offset load whose base or index is a
-;; frame/stack/TC pointer (narrow indexed loads from a clean own-frame `stk-ptrs` base with no bit-2 `sa` in `eslots` stay clean).
-(def- xav-a64-load-reads-sa-p ((ins list) (st vec)) -> bool
+;; frame/stack/TC pointer (narrow indexed loads from a clean own-frame `stk-ptrs` base with no bit-2 `sa` in `eslots` stay clean;
+;; bounded dynamic `l.alloca` loads in raw Alien-S check only their proven `[boff, hi)` extent).
+(def- xav-a64-load-reads-sa-p ((ins list) (st vec) (raw-s-p bool)) -> bool
   (let* ((op (car ins))
          (w (xav-a64-load-width op))
          (di (xav-a64-dyn-index ins)))
@@ -1793,13 +1773,17 @@
       ((fx= w 0) nil)
       ((fx>= di 0)
        (let* ((b (xav-i2 ins))
+              (di-fp (and (fx< di 31) (xav-a64-frame-ptr-reg-p di st)))
               (clean-own-lbuf (and (or (eq op 'ldr-rb) (eq op 'ldr-rh) (eq op 'ldr-rw))
                                    (fx< b 28) (has (at st 15) b) (not (has (at st 14) b))
                                    (fx= (fxand (fxor (at st 16) (fxor (at st 17) (fxor (at st 18) (at st 19)))) (xav-bit b)) 0)
-                                   (not (and (fx< di 31) (xav-a64-frame-ptr-reg-p di st)))
+                                   (not di-fp)
                                    (not (xav-fs-p3-eslots-has-bit-p (at st 23) 2)))))
-         (and (not clean-own-lbuf)
-              (or (fx= b 31) (xav-a64-frame-ptr-reg-p b st) (and (fx< di 31) (xav-a64-frame-ptr-reg-p di st))))))
+         (cond
+           (clean-own-lbuf nil)
+           ((and raw-s-p (xav-a64-s-alloca-reg-p b st) (not di-fp))
+            (xav-a64-alloca-dyn-load-sa-p ins st b di w))
+           (t (or (fx= b 31) (xav-a64-frame-ptr-reg-p b st) di-fp)))))
       (t
        (let ((b (if (or (eq op 'ldp-off) (eq op 'ldp-post) (eq op 'ldp-d-off) (eq op 'ldp-q-off)) (xav-i3 ins) (xav-i2 ins)))
              (off (xav-a64-load-off ins)))
@@ -1824,14 +1808,7 @@
       ((and (or (eq op 'stp-off) (eq op 'stp-pre)) (fx= w (fx+ elo 8))) (xav-i2 ins))
       (t -1))))
 
-;; True when a GPR store `ins` writes a static-address tainted data register (`sa`) into memory (Rt, and Rt2 of a pair).
-(def xav-a64-store-data-sa-p ((ins list) (sa i64)) -> bool
-  (case (car ins)
-    ((str-x str-w str-h str-b stur-x stur-w stur-h stur-b str-rx str-rw str-rh str-rb)
-     (not (fx= (fxand sa (xav-a64-reg-bit (xav-i1 ins) nil)) 0)))
-    ((stp-off stp-pre)
-     (not (fx= (fxand sa (fxor (xav-a64-reg-bit (xav-i1 ins) nil) (xav-a64-reg-bit (xav-i2 ins) nil))) 0)))
-    (else nil)))
+;; (`xav-a64-store-data-sa-p` lives in `tools/xa_ir_verify.aln`.)
 
 ;; True when x9 of `st` is a guarded closure that is no static closure record: no static-label-address taint (sa-m),
 ;; which every `adr-lbl` / `adr-lbl-add` result carries, so a 40-byte record without captured slots never becomes the
@@ -1845,7 +1822,7 @@
   (let ((op (car ins)))
     (cond
       ((eq op 'bl)
-       (let ((pe (xav-a64-target-policy-err (xav-i1 ins) fn-entries strict-p fn-name idx)))
+       (let ((pe (if (xav-a64-ext-leaf-ok-p (xav-i1 ins) ctx) "" (xav-a64-target-policy-err (xav-i1 ins) fn-entries strict-p fn-name idx))))
          (if (equal pe "") (xav-a64-sink-err (xav-i1 ins) st fn-entries ctx fn-name idx) pe)))
       ((eq op 'blr)
        (let* ((bad0 (fxand 255 (fxor (xav-a64-all-ptr-mask st) (at st 33))))
@@ -2786,7 +2763,8 @@
                                (and (fx>= (vec-len (at ctx 9)) 18) (has (at (at ctx 9) 17) fn-name))
                                (if (and (fx>= (vec-len (at ctx 9)) 19) (mapp (at (at ctx 9) 18))) (get-or (at (at ctx 9) 18) fn-name nil) nil)
                                (if (fx> (vec-len ctx) 13) (at ctx 13) nil) (if (and (fx> (vec-len ctx) 13) (vecp (at ctx 13))) (xav-a64-precompute-zinit-bmap imap bmap l2b) nil)
-                               (if (fx> (vec-len ctx) 15) (at ctx 15) 0) el1-ok))
+                               (if (fx> (vec-len ctx) 15) (at ctx 15) 0) el1-ok
+                               (if (fx> (vec-len ctx) 17) (at ctx 17) nil)))
                         (bind (okc msgc)
                           (if (and ok has-crc (not static-crc32)) (xav-a64-crc32-check-opt fn-name imap bmap l2b jtbl-m ctx) (values ok msg))
                           (bind (ok1 msg1) (if okc (xav-a64-csp-check fent imap cfg lmod) (values okc msgc))
@@ -2877,24 +2855,26 @@
                             (xav-a64-env-roots cfgs entries strict-p))
                           (let* ((cfgm (xav-list-fold (lambda ((acc map) c) -> map (if (pairp (cdr c)) (put acc (car c) (cdr c)) acc))
                                          (map) cfgs))
-                                 (am1 (if (and (null am)
-                                               (xav-list-fold (lambda ((acc bool) c) -> bool
-                                                                (or acc (and (pairp (cdr c))
-                                                                             (xav-a64-any-in-set-p (nth 6 (cdr c)) cfgm))))
-                                                 nil cfgs))
-                                        (xav-a64-arg-masks cfgs) am))
                                  (mv-sets (xav-a64-build-mv-sets cfgs cfgm))
                                  (v2-p (equal (nth 1 (xav-mir-dump-root-of form "a64")) 2)))
                             (bind (tb-ok tb-msg static-crc32)
                               (xav-a64-bind-target-crc32 form rt-tbls)
                               (if (not tb-ok)
                                 (values nil (cat "[" mode " A64-MIR] " tb-msg) (fx+ nf-h nf-l) 0 0)
-                                (bind (rmv-m t2-pm)
-                                  (xav-t2-a64-air-maps mir-fns lmod)
+                                (bind (rmv-m t2-pm) (xav-t2-a64-air-maps mir-fns lmod)
                                   (let* ((raw-s-p (xav-a64-raw-alien-s-dump-p mode hmod lmod mir-fns entries rt-tbls))
                                          (rmv-m1 (if raw-s-p (xav-fs-p3-a64-raw-mv-map mir-fns rmv-m) rmv-m))
-                                         (s-sum (if raw-s-p (xav-a64-compute-s-esc mir-fns sys-kill rmv-m1) nil))
-                                         (sa-info (xav-a64-build-sa-ret cfgs cfgm mv-sets rmv-m1 mir-fns lmod (not (null s-sum))))
+                                         (ext-m (if (and strict-p raw-s-p) (xav-rt-ext-leaves rt-tbls) nil))
+                                         (s-sum (if raw-s-p (xav-a64-compute-s-esc-ext mir-fns ext-m (xav-rt-allow-fp-simd-p rt-tbls) sys-kill rmv-m1) nil))
+                                         (am1 (cond ((not (null ext-m)) (xav-a64-arg-masks-ext cfgs ext-m))
+                                                    ((and (null am)
+                                                          (xav-list-fold (lambda ((acc bool) c) -> bool
+                                                                           (or acc (and (pairp (cdr c))
+                                                                                        (xav-a64-any-in-set-p (nth 6 (cdr c)) cfgm))))
+                                                            nil cfgs))
+                                                     (xav-a64-arg-masks cfgs))
+                                                    (t am)))
+                                         (sa-info (xav-a64-build-sa-ret-ext cfgs cfgm mv-sets rmv-m1 mir-fns lmod ext-m raw-s-p))
                                          (sys-info
                                            (cond
                                              (allow-sys
@@ -2902,19 +2882,19 @@
                                              ((and (fx>= (xav-list-len form) 6) (xav-dump-syscall-abi-elem-p (nth 5 form)))
                                               -1)
                                              (t 0)))
-                                         (sn-gc (let ((s0 (xav-rt-strict-noalloc-set))) (if (xav-rt-tsan-atomics-p rt-tbls) (put s0 "__xa_tsan_on" t) s0)))
-                                         (ctx (vec am1 rmv-m1 cfgm nil mv-sets t2-pm 1 nil nil sa-info (xav-t2-raw-mv-set mir-fns lmod) allow-priv static-crc32 s-sum (xav-rt-allow-fp-simd-p rt-tbls) sys-info (xav-a64-rt-el1-ok-p rt-tbls))))
-                                    (bind (apfix rpfix clofix) (xav-a64-gc-mir-fix-mod mir-fns lmod cfgm sn-gc)
+                                         (sn (let ((s0 (xav-rt-strict-noalloc-with-ext rt-tbls s-sum))) (if (xav-rt-tsan-atomics-p rt-tbls) (put s0 "__xa_tsan_on" t) s0)))
+                                         (ctx (vec am1 rmv-m1 cfgm nil mv-sets (xav-a64-seed-ext-t2-pm t2-pm rt-tbls s-sum) 1 nil nil sa-info (xav-t2-raw-mv-set mir-fns lmod) allow-priv static-crc32 s-sum (xav-rt-allow-fp-simd-p rt-tbls) sys-info (xav-a64-rt-el1-ok-p rt-tbls) ext-m)))
+                                    (bind (apfix rpfix clofix) (xav-a64-gc-mir-fix-mod mir-fns lmod cfgm sn)
                                       (bind (ok-m msg-m mf mi)
                                         (if (and allow-sys (null s-sum)) (values nil "--allow-syscall requires closed, no-TC Alien-S MIR" 0 0)
                                           (xav-a64-verify-fns-loop mir-fns entries strict-p roots cfgm ctx 0 0
                                             (put (xav-a64-csp-prep-form-fix form lmod mir-fns rt-tbls rpfix apfix clofix) 11 (if (not (null s-sum)) (if (xav-rt-allow-fp-simd-p rt-tbls) 'fp t) nil))))
                                         (if (not ok-m)
                                           (values nil (xav-a64-mir-fail-msg mir-fns lmod v2-p mode msg-m) (fx+ nf-h nf-l) mf mi)
-                                          (bind (ok-t2 msg-t2) (if (or (not (null s-sum)) (and (equal mode "a64-alien-s") (null hmod) (null lmod))) (xav-raw-s-t2-verify-mod-p3 "a64" mir-fns v2-p (if (null am1) (xav-a64-arg-masks cfgs) am1) s-sum (xav-rt-allow-fp-simd-p rt-tbls) (xav-rt-p3-br-policy rt-tbls)) (xav-a64-tier2-verify-mod mir-fns lmod v2-p))
+                                          (bind (ok-t2 msg-t2) (if (or (not (null s-sum)) (and (equal mode "a64-alien-s") (null hmod) (null lmod))) (xav-raw-s-t2-verify-mod-p3 "a64" mir-fns v2-p (if (not (null am1)) am1 (xav-a64-arg-masks cfgs)) s-sum (xav-rt-allow-fp-simd-p rt-tbls) ext-m (xav-rt-p3-br-policy rt-tbls)) (xav-a64-tier2-verify-mod mir-fns lmod v2-p))
                                             (if (not ok-t2)
                                               (values nil (cat "[" mode " A64-MIR-T2] " msg-t2) (fx+ nf-h nf-l) mf mi)
-                                              (bind (ok-gc msg-gc) (xav-a64-gc-r14-verify-mod-fix mir-fns lmod cfgm sn-gc apfix rpfix clofix)
+                                              (bind (ok-gc msg-gc) (xav-a64-gc-r14-verify-mod-fix mir-fns lmod cfgm sn apfix rpfix clofix)
                                                 (if (not ok-gc)
                                                   (values nil (cat "[" mode " A64-MIR-GC] " msg-gc) (fx+ nf-h nf-l) mf mi)
                                                   (values t "OK" (fx+ nf-h nf-l) mf mi)))))))))))))))))))))))))))

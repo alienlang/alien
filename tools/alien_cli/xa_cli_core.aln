@@ -1959,6 +1959,7 @@
       (equal a "--lib-prefix") (equal a "--lib-tc") (equal a "--rt-from") (equal a "--android-api")
       (equal a "--minos") (equal a "--sdk-version") (equal a "--link-lib") (equal a "--link-dir")
       (equal a "--debug-prefix-map") (equal a "--quoted-def") (equal a "--embed-blob") (equal a "--source")
+      (equal a "--allow-extern-leaf")
       (equal a "--gc-size") (equal a "--gc-max-heap")
       (equal a "--pgo-profile") (equal a "--pgo-emit-marks") (equal a "--pgo-anchor")
       (equal a "--lean-out") (equal a "--out") (equal a "--render-out") (equal a "--render")))
@@ -2019,6 +2020,7 @@
         ((equal a "--debug-prefix-map") (xac-take-link-arg a rest opts "debug-prefix-map-rev"))
         ((equal a "--quoted-def") (xac-take-rep-str a rest opts "quoted-defs-rev"))
         ((equal a "--embed-blob") (xac-take-rep-str a rest opts "embed-blobs-rev"))
+        ((equal a "--allow-extern-leaf") (xac-take-rep-str a rest opts "allow-extern-leaf-rev"))
         ((equal a "--source") (xac-take-rep-str a rest opts "sources-rev"))
         ((equal a "--gc-size") (xac-take-gc-size a rest opts))
         ((equal a "--gc-max-heap") (xac-take-gc-bytes a rest opts "gc-max-heap"))
@@ -2973,19 +2975,4 @@
                          (xac-warn-rep " " c1 nil) (xac-warn-rep "^" w2 nil) "\n")))))
       (xac-warn-format-text file src (cdr ws) plain (cons txt acc)))))
 
-;; Serialize located warnings as a JSON array string `[{...},...]`.
-(def xac-warn-json-array ((file str) (ws (list vec)) (acc xac-StrList)) -> str
-  (if (null ws)
-    (cat "[" (bytes-concat (reverse acc)) "]")
-    (let* ((w (car ws))
-           (item (bytes-concat
-                   (list
-                     (if (null acc) "" ",")
-                     "{\"kind\":" (xac-json-str (at w 0))
-                     ",\"message\":" (xac-json-str (at w 2))
-                     ",\"file\":" (xac-json-str file)
-                     ",\"line\":" (str (at w 3))
-                     ",\"col\":" (str (at w 4))
-                     ",\"symbol\":" (xac-json-str (at w 1))
-                     "}"))))
-      (xac-warn-json-array file (cdr ws) (cons item acc)))))
+;; (`xac-warn-json-array` lives in `tools/alien_cli/xa_cli_warn_unreach.aln`.)

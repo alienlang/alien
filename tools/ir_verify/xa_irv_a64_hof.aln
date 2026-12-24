@@ -825,6 +825,7 @@
          (sa-zero (and (fx= (at st 25) 0) (fx= csa 0) (fx= (at st 28) 0)))
          (lw (if (and sa-zero (not pure-alu) (not (eq op 'mov-rr)) (not (eq op 'add-i)))
                (xav-a64-load-width op) 0))
+         (raw-s-p (and (fx> (vec-len ctx) 14) (vecp (at ctx 14))))
          (nsa (cond
                 ((fx= w30 0) (at st 25))
                 ((and sa-zero (fx= lw 0) (not (eq op 'adr-lbl)) (not (eq op 'adr-lbl-add))) 0)
@@ -832,10 +833,11 @@
                                  (or (and (or (eq op 'ldr-rb) (eq op 'ldr-rx) (eq op 'ldr-rw) (eq op 'ldr-rh))
                                           (xav-a64-ro-load-ok-p ins (get-or (at st 13) (xav-i2 ins) 0) (at st 6) (at st 7)))
                                      (xav-a64-main-vec-len-ld-p op ins st ctx idx)
-                                     (xav-a64-s-clean-load-p op ins st ctx fn-name)))))
+                                     (xav-a64-s-clean-load-p op ins st ctx fn-name))
+                                 raw-s-p)))
                      (xav-a64-vlen-call-cleanse-sa op ins st ctx idx nsa0)))))
          (nfsa (if (and sa-zero (or (not (fx= w30 0)) (fx= lw 0)))
-                 0 (xav-a64-step-fsa ins st csa)))
+                 0 (xav-a64-step-fsa ins st csa raw-s-p)))
          (nsys (xav-a64-step-sys-d op ins st wmask is-call ctx))
          (nst0 (xav-a64-mk-st nsp nfr nfps nfpo ndirty nsaves nub num nhp-pre
                  hp-cand nhp-rem clo-m clofn-m nconsts ntc nstk nunk nctop nccand ncrec f2b nx9s
@@ -862,37 +864,7 @@
 
 ;; Drop `hi`-only taint from a `mov-rr` copy before an `and-bm` tag test or from a framed `ldur-x`/`ldr-x` reload slot
 ;; (`eslots` bit 16, refusing to drop bit 16 when `xtry` bit 32 is set unless `both-p`).
-(def xav-a64-st-drop-slot-from-ld ((st vec) (imap vec) (j i64) (r i64) (both-p bool)) -> vec
-  (if (or (fx< j 0) (fx< r 0) (fx>= r 30))
-    st
-    (let ((ins0 (at imap j)))
-      (cond
-        ((and (eq (car ins0) 'mov-rr) (equal (xav-i2 ins0) r)
-              (fixnump (xav-i1 ins0)) (fx>= (xav-i1 ins0) 0) (fx< (xav-i1 ins0) 30)
-              (fx< (fx+ j 1) (vec-len imap))
-              (let ((n1 (at imap (fx+ j 1))))
-                (and (eq (car n1) 'and-bm) (not (equal (xav-i1 n1) (xav-i1 ins0))))))
-         (xav-a64-st-drop-hi st (xav-i1 ins0)))
-        ((not (at st 1)) st)
-        (t
-         (let ((ins
-                 (cond
-                   ((and (or (eq (car ins0) 'ldur-x) (eq (car ins0) 'ldr-x)) (equal (xav-i1 ins0) r) (equal (xav-i2 ins0) 29))
-                    ins0)
-                   ((and (fx>= j 2) (eq (car ins0) 'bcond) (eq (car (at imap (fx- j 1))) 'cmp-i))
-                    (at imap (fx- j 2)))
-                   (t ins0))))
-           (if (and (or (eq (car ins) 'ldur-x) (eq (car ins) 'ldr-x))
-                    (equal (xav-i1 ins) r) (equal (xav-i2 ins) 29) (fixnump (xav-i3 ins)) (fx< (xav-i3 ins) 0))
-             (let* ((w (fx+ (at st 3) (xav-i3 ins)))
-                    (es (at st 23))
-                    (ov (get-or es w 0))
-                    (clr (if both-p 18 16)))
-               (if (or (fx= (fxand ov clr) 0) (and (not both-p) (not (fx= (fxand ov 32) 0))))
-                 st
-                 (let ((nv (fxand ov (fxxor clr 127))))
-                   (put (xav-a64-st-clone st) 23 (if (fx= nv 0) (del es w) (put es w nv))))))
-             st)))))))
+;; (`xav-a64-st-drop-slot-from-ld` lives in `tools/ir_verify/xa_irv_wasm_fs_br.aln`.)
 
 ;; Reject a closure dispatcher call (`rt_call_clo`, `rt_b_funcall`, `rt_b_apply`) when arity-scoped `clo-stin != 0` and
 ;; any staged argument word matching `clo-stin` / `clo-stin-nt5` (or FP/TC) carries static-label taint.
@@ -1105,7 +1077,11 @@
                                (let ((tr7 (at sv 7))) (fxor (fxand tr7 8589934591) (fxshl (fxand (fxshr tr7 51) 255) 51)))
                                8589934591))
                       (tcin (if (xav-a64-tcf-hits-rd-p (at st 24) tr-sv) 512 0))
-                      (in10 (fxor sa8 (fxor fin tcin)))
+                      ;; An accepted raw Alien-S call cannot return a label from `x0..x7`: the escape summary covers those.
+                      ;; It does not cover `d1..d7` and `d8..d31` on return, so a label in any FP register stays an input.
+                      (in10 (if (and (fx> (vec-len ctx) 14) (vecp (at ctx 14)) (has (at (at ctx 14) 0) tgt))
+                                fin
+                                (fxor sa8 (fxor fin tcin))))
                       (x1-gen-only (if (and (not (fx= (fxand (at sv 0) 2) 0))
                                             (fx= (fxand (fxand (fxshr (at sv 1) 10) 1023) in10) 0))
                                      2199023255552 0))

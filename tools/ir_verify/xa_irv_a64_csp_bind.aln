@@ -2862,40 +2862,7 @@
            (if (fx>= sr 0) (values sr (xav-i2 p1)) (values -1 -1))))
         (t (values -1 -1))))))
 
-;; Per-register `sa-m` (both halves) reload transfer for `ldp-off` / `ldp-post` so taint on one 8-byte stack/TC word
-;; never smears onto its pair neighbor and `eslots` bit 16 restores into `hi` half.
-(def xav-a64-step-sa-ldp ((ins list) (st vec) (sa0 i64) (sa i64) (hi0 i64) (hi i64) (w30 i64)) -> i64
-  (let* ((op (car ins))
-         (b (xav-i3 ins))
-         (bb (if (and (fx>= b 0) (fx< b 30)) (xav-bit b) 0))
-         (nhi-b (if (not (fx= (fxand bb hi) 0)) (fxor hi0 w30) hi0)))
-    (if (not (fx= (fxand bb sa) 0))
-      (fxor (fxor sa0 w30) (fxshl nhi-b 30))
-      (let* ((r1 (xav-i1 ins)) (r2 (xav-i2 ins))
-             (m1 (if (and (fx>= r1 0) (fx< r1 30)) (xav-bit r1) 0))
-             (m2 (if (and (fx>= r2 0) (fx< r2 30)) (xav-bit r2) 0))
-             (off (if (eq op 'ldp-off) (fx* 8 (xav-i4 ins)) 0)))
-        (bind (is-stk boff) (xav-a64-stk-base-off b st)
-          (if is-stk
-            (let* ((lo (fx+ boff off))
-                   (es (at st 23))
-                   (s1 (or (fx< lo (at st 0)) (xav-a64-word-bit-overlap-p es lo (fx+ lo 8) 2)))
-                   (s2 (or (fx< (fx+ lo 8) (at st 0)) (xav-a64-word-bit-overlap-p es (fx+ lo 8) (fx+ lo 16) 2)))
-                   (h1 (xav-a64-word-bit-overlap-p es lo (fx+ lo 8) 16))
-                   (h2 (xav-a64-word-bit-overlap-p es (fx+ lo 8) (fx+ lo 16) 16)))
-              (fxor (fxor sa0 (fxor (if s1 m1 0) (if s2 m2 0)))
-                (fxshl (fxor nhi-b (fxor (if h1 m1 0) (if h2 m2 0))) 30)))
-            (bind (is-tc toff) (xav-a64-tc-base-off b (at st 14))
-              (if is-tc
-                (let* ((lo (fx+ toff off))
-                       (tcf (at st 24))
-                       (sent (has tcf -16))
-                       (s1 (or (xav-a64-word-bit-overlap-p tcf lo (fx+ lo 8) 2)
-                               (and sent (xav-a64-tc-wr-overlap-p lo (fx+ lo 8)))))
-                       (s2 (or (xav-a64-word-bit-overlap-p tcf (fx+ lo 8) (fx+ lo 16) 2)
-                               (and sent (xav-a64-tc-wr-overlap-p (fx+ lo 8) (fx+ lo 16))))))
-                  (fxor (fxor sa0 (fxor (if s1 m1 0) (if s2 m2 0))) (fxshl nhi-b 30)))
-                (fxor sa0 (fxshl nhi-b 30))))))))))
+;; (`xav-a64-step-sa-ldp-ex` lives in `tools/xa_ir_verify.aln`.)
 
 ;; Evaluate a precomputed 6-element summary `sv` at a call site with caller's 10-bit `sa` input mask `in10` in O(1),
 ;; returning packed 41-bit `(g-ret-8 | (f-ret-32 << 8) | (tc-out << 40))`.

@@ -211,7 +211,7 @@
 ;; Round n up to a multiple of align (power of two).
 (def xa-obj-elf-align (n align) (let ((mask (fx- align 1))) (fxand (fx+ n mask) (fx- 0 align))))
 
-;; Map logical section symbol (text, data, bss, rodata) to its ELF64 section header index (1..4; outlined).
+;; Map logical section symbol (text, data, bss, rodata) to its ELF64 section header index (1..4).
 (def- xa-obj-elf-sec-shndx (sec)
   (cond
     ((null sec) (xa-obj-elf-sec-shndx 'text))
@@ -310,6 +310,8 @@
          (nextoff (xa-obj-tr-nextoff r))
          (delta (if (fx> nextoff off) (fx- nextoff off) 4)))
     (cond
+      ((and (or (eq kind 'elf-none) (equal kind "elf-none")) (or (eq skind 'ext) (equal skind "ext")) (fx= off 0))
+       (list 0 (xa-obj-elf-resolve-ext sname ext-idx-m) 0 0))
       ((or (< off 0) (> (+ off 4) text-sz))
        (error (cat "xa-obj-elf-emit: x86-64 text reloc offset out of bounds: " (str off))))
       ((or (eq kind 'x64-plt32) (equal kind "x64-plt32"))
@@ -950,7 +952,7 @@
                (r4 (cdr r3)) (stt (xa-obj-elf-sym-type (car r4)))
                (dnm (if (and (fx= bind 0) (pairp (cdr r4))) (car (cdr r4)) nm))
                (mp (if (null gc) nil (xa-obj-elf-gc-map-pos sh0 off0 off0 gc)))
-               (shndx (if (null gc) sh0 (car mp))) (off (if (null gc) off0 (cdr mp)))
+               (shndx (if (null mp) sh0 (car mp))) (off (if (null mp) off0 (cdr mp)))
                (sec-end (if (and (not (null gc)) (fx= sh0 1))
                           (let ((k (fx- shndx (at gc 0))))
                             (if (fx< (fx+ k 1) (at gc 1)) (i64-vec-ref (at gc 3) (fx+ k 1)) (at gc 2)))
@@ -1017,6 +1019,7 @@
 ;; Map an AArch64 relocation kind to `(rtype . allow-ext-p)`, failing closed on unsupported kinds.
 (def- xa-obj-elf-a64-kind-info (kind)
   (cond
+    ((or (eq kind 'elf-none) (equal kind "elf-none")) (cons 0 t))
     ((or (eq kind 'a64-call26) (equal kind "a64-call26")) (cons 283 t))
     ((or (eq kind 'a64-jump26) (equal kind "a64-jump26")) (cons 282 t))
     ((or (eq kind 'a64-adrp) (equal kind "a64-adrp")) (cons 275 t))
@@ -1758,26 +1761,7 @@
         (if (and (fx= sh want-sec) (stringp nm) (not (xa-obj-dot-lbl-p nm)) (or override-p (not (has m off))))
           (put m off nm) m)))))
 
-;; Find the smallest unused suffixed section name `base_k` starting from cursor `k >= 2`, returning `(name . next-k)`.
-(def- xa-obj-elf-gc-uniq-name (base used k)
-  (let ((cand (cat base "_" (str k))))
-    (if (has used cand) (xa-obj-elf-gc-uniq-name base used (fx+ k 1)) (cons cand (fx+ k 1)))))
-
-;; Allocate unique section names `pfx + sym` for indices `i..n-1` of `roots-v` in O(N) amortized time via `next-m`.
-(def- xa-obj-elf-gc-sec-names (roots-v i n pfx nm-m used next-m acc)
-  (if (fx>= i n) (apply vec (reverse acc))
-    (let* ((off (i64-vec-ref roots-v i)) (raw0 (get nm-m off)) (raw (if (pairp raw0) (car raw0) raw0))
-           (base (cat pfx (if (stringp raw) raw (cat "s" (str i)))))
-           (hit (has used base))
-           (pr (if hit (xa-obj-elf-gc-uniq-name base used (or (get next-m base) 2)) nil))
-           (nm (if hit (car pr) base))
-           (next-m1 (if hit (put next-m base (cdr pr)) next-m)))
-      (xa-obj-elf-gc-sec-names roots-v (fx+ i 1) n pfx nm-m (put used nm t) next-m1 (cons nm acc)))))
-
-;; Pack one 24-byte `Elf64_Rela` entry as a flat byte string (outlined to avoid 4x inline bloat).
-(def- xa-obj-elf-rela24 (off rtype sidx ra)
-  (if (null off) (xa-obj-elf-rela24 0 0 0 0)
-    (bytes-concat (list (bytes-u64 off) (bytes-u32 rtype) (bytes-u32 sidx) (xa-obj-elf-u64-str ra)))))
+;; (`xa-obj-elf-gc-uniq-name`, `xa-obj-elf-gc-sec-names`, and `xa-obj-elf-rela24` live in `src/ir/xa_ir_asm_enc_p3.aln`.)
 
 ;; Partition `text-str` across `K` encoder-proven atoms, each prefixed with the NOP pad up to its origin `torig[k]`.
 (def- xa-obj-elf-gc-slice-text (text-str text-sz is-a64 k k-tot troots torig acc-s)
@@ -1815,20 +1799,22 @@
                ((null gc) text-sz)
                ((fx< (fx+ k 1) (at gc 1)) (i64-vec-ref (at gc 3) (fx+ k 1)))
                (t text-sz)))
-           (end-i (if (and is-x64 (numberp nextoff) (fx> nextoff (fx+ off 4))) nextoff (fx+ off 4)))
+           (none-p (or (eq kind 'elf-none) (equal kind "elf-none")))
+           (end-i (if none-p off (fx+ off (if (and is-x64 (numberp nextoff) (fx> nextoff (fx+ off 4))) (fx- nextoff off) 4))))
            (_sb (if (or (fx> end-i sec-end)
-                        (and is-x64 (not (null gc)) (fx<= off (i64-vec-ref (at gc 3) k))))
+                        (and is-x64 (not none-p) (not (null gc)) (fx<= off (i64-vec-ref (at gc 3) k))))
                   (error (cat "xa-obj-elf-emit: text reloc instruction crosses .text.* slice boundary: " (str off))) t))
            (lo (if (null gc) off (fx- off (i64-vec-ref (at gc 5) k))))
            (ki (if is-x64
-                 (cond ((or (eq kind 'x64-plt32) (equal kind "x64-plt32")) (cons 4 t))
+                 (cond (none-p (cons 0 t))
+                       ((or (eq kind 'x64-plt32) (equal kind "x64-plt32")) (cons 4 t))
                        ((or (eq kind 'x64-pc32) (equal kind "x64-pc32")) (cons 2 t))
                        (t (error (cat "xa-obj-elf-emit: unsupported x86-64 text reloc kind: " (str kind)))))
                  (xa-obj-elf-a64-kind-info kind)))
            (rtype (car ki))
            (sname (xa-obj-tr-sname r))
            (tg (xa-obj-elf-gc-target (xa-obj-tr-skind r) sname (xa-obj-tr-addend r) gc local-m ext-idx-m (cdr ki)))
-           (ra (- (cdr tg) (if is-x64 (if (fx> nextoff off) (fx- nextoff off) 4) 0)))
+           (ra (if none-p 0 (- (cdr tg) (if is-x64 (if (fx> nextoff off) (fx- nextoff off) 4) 0))))
            (_a
              (cond
                (is-x64 nil)
