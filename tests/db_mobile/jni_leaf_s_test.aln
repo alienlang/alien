@@ -1066,6 +1066,8 @@
     "  CHK(adm_jni_s_wipe_inputs(272, NULL, 16, NULL, 96) == 0, 230);\n"
     "  g_null_case = 7;\n"
     "  CHK(adm_jni_s_wipe_aligned(NULL, 8, NULL) == 0, 245);\n"
+    "  g_null_case = 8;\n"
+    "  CHK(adm_jni_s_publish_post(129, NULL, 44) == -1 && adm_jni_s_publish_post(0, NULL, 44) == -1, 72);\n"
     "  signal(SIGSEGV, SIG_DFL);\n"
     "  signal(SIGBUS, SIG_DFL);\n"
     "  return 0;\n"
@@ -1401,9 +1403,37 @@
     "  return 0;\n"
     "}\n"))
 
-;; Unit test C source part 2: pure argument validators, retired modes, and the ordered suite runner.
+;; Unit test C source part 2: publication, pure argument validators, retired modes, and the ordered suite runner.
 (def- unit-c-part2 () -> str
   (cat
+    "/* Compare the entire frame and guards to the former C publication rule, including unaligned bases. */\n"
+    "static int test_publish_post(void) {\n"
+    "  _Alignas(8) uint8_t got[sizeof(AdmJniCall) + 24], want[sizeof(got)];\n"
+    "  const int64_t prefix = offsetof(AdmJniCall, status) + sizeof(((AdmJniCall *)0)->status);\n"
+    "  for (int slot = 1; slot <= 129; ++slot) {\n"
+    "    /* First and last generations of each DB slot, then a full table. */\n"
+    "    int64_t h = slot <= 64 ? 128 + slot : slot <= 128 ? INT64_MAX - 127 + (slot - 64) : 0;\n"
+    "    for (int off = 8; off < 16; ++off) {\n"
+    "      for (int64_t n = -1; n <= (int64_t)sizeof(AdmJniCall); ++n) {\n"
+    "        memset(got, 0xa5, sizeof(got));\n"
+    "        memcpy(want, got, sizeof(got));\n"
+    "        int64_t rc = adm_jni_s_publish_post(h, got + off, n);\n"
+    "        if (n < prefix) {\n"
+    "          CHK(rc == ADM_ERR_BAD_ARG && !memcmp(got, want, sizeof(got)), 73);\n"
+    "        } else if (h) {\n"
+    "          memset(want + off + offsetof(AdmJniCall, pin.shell), 0, sizeof(AdmShell *));\n"
+    "          CHK(rc == ADM_OK, 74);\n"
+    "          CHK(!memcmp(got, want, sizeof(got)), 75);\n"
+    "        } else {\n"
+    "          memset(want + off + offsetof(AdmJniCall, status[1]), 0, 2 * sizeof(int32_t));\n"
+    "          CHK(rc == ADM_ERR_CAPACITY_EXCEEDED, 76);\n"
+    "          CHK(!memcmp(got, want, sizeof(got)), 77);\n"
+    "        }\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  return 0;\n"
+    "}\n"
     "/* The pre-Wave-13V check_jbytes_len rule: a length in [min, max], or a NULL array (length 0) when min is 0. */\n"
     "static int64_t ref_req_len(int64_t n, int64_t plan) {\n"
     "  int64_t min = (plan & 1) != 0 ? 1 : 0, max = 16777216 - ((plan & 1) != 0 ? 0 : 20);\n"
@@ -1471,6 +1501,8 @@
     "  if (r) return r;\n"
     "  r = test_shell_plans(); if (r) return r;\n"
     "  r = test_shell_pre(); if (r) return r;\n"
+    "  r = test_publish_post();\n"
+    "  if (r) return r;\n"
     "  r = test_bytes_post();\n"
     "  if (r) return r;\n"
     "  r = test_seal_plan();\n"
@@ -2065,6 +2097,23 @@
         (vec "(call-leaf adm_jni_s_publish st a1 a0 io)" "(call-leaf adm_jni_s_publish st a0 a1 io)" "170"
              "SLOT MISMATCH i=2 op=3 got=0 want=0 same=0" "lib")))
 
+;; Force early and late frame bounds, a lost high handle bit, and each missed or misplaced cleanup store.
+(def- publish-mutants () -> (list (vec str))
+  (list (vec "(slice-null? frame)" "(= (len frame) -1)" "185" "NULL SLICE TRAP case=8")
+        (vec "(< (len frame) 44)" "(< (len frame) 43)" "73" "")
+        (vec "(< (len frame) 44)" "(<= (len frame) 44)" "74" "")
+        (vec "(!= handle 0)" "(= handle 0)" "74" "")
+        (vec "(!= handle 0)" "(> handle 129)" "74" "")
+        (vec "(!= handle 0)" "(and (!= handle 0) (<= handle 2147483647))" "74" "")
+        (vec "      (put-u64! frame 8 0)\n" "" "75" "")
+        (vec "(put-u64! frame 8 0)" "(put-u32! frame 8 0)" "75" "")
+        (vec "(put-u64! frame 8 0)" "(put-u64! frame 16 0)" "75" "")
+        (vec "(put-u32! frame 40 0)\n  (return -11)" "(put-u32! frame 40 0)\n  (return -16)" "76" "")
+        (vec "  (put-u32! frame 36 0)\n" "" "77" "")
+        (vec "  (put-u32! frame 40 0)\n" "" "77" "")
+        (vec "(put-u32! frame 36 0)" "(put-u32! frame 32 0)" "77" "")
+        (vec "(put-u32! frame 40 0)" "(put-u64! frame 8 0)" "77" "")))
+
 ;; Preserve the request-length witnesses in the shell leaf and check both pin choices and both volatile loops.
 (def- pin-mutants () -> (list (vec str))
   (list (vec "(req i64 (bit-and plan 1))" "(req i64 0)" "57" "REQ LEN n=0 plan=513 got=0 want=-1")
@@ -2124,9 +2173,9 @@
              "TABLE step=31 got=129" "lib")
         (vec "    (if (u> g 72057594037927935) (return 0))\n" "" "179" "TABLE step=31 got=-9223372036854775807" "lib")
         (vec "(u> g 72057594037927935)" "(u>= g 72057594037927935)" "179" "TABLE step=30 got=0" "lib")
-        (vec "(if (= h 0) (return 0))\n          (field-put! AdmJniShell" "(field-put! AdmJniShell" "179"
+        (vec "(if (= h 0) (return 0))\n            (field-put! AdmJniShell" "(field-put! AdmJniShell" "179"
              "TABLE step=32 got=0" "lib")
-        (vec "(if (= h 0) (return 0))\n              (field-put! AdmJniDb" "(field-put! AdmJniDb" "179"
+        (vec "(if (= h 0) (return 0))\n                (field-put! AdmJniDb" "(field-put! AdmJniDb" "179"
              "TABLE step=31 got=0" "lib")
         (vec "(if (= g 0) (set! g 1))" "(if (= g 0) (set! g 2))" "173" "TABLE step=1 got=257" "lib")
         (vec "(bit-or (shl g 7) (+ idx 1))" "(bit-or (shl g 7) idx)" "170"
@@ -2155,7 +2204,7 @@
              "170" "SLOT MISMATCH i=49 op=3 got=1 want=0 same=1" "lib")
         (vec "              (field-put! AdmJniDb resp st off 0)\n" "" "170"
              "SLOT MISMATCH i=560 op=3 got=274877386884 want=274877386884 same=0" "lib")
-        (vec "(field-put! AdmJniShell in_flight st so (- inf 1))\n              (field-put! AdmJniShell open"
+        (vec "(field-put! AdmJniShell in_flight st so (- inf 1))\n                (field-put! AdmJniShell open"
              "(field-put! AdmJniShell open" "170"
              "SLOT MISMATCH i=70 op=3 got=274877383809 want=274877383809 same=0" "lib")
         (vec "(+ (field-get AdmJniShell open_dbs st so) 1)" "(+ (field-get AdmJniShell open_dbs st so) 2)" "170"
@@ -2372,7 +2421,7 @@
                                           (list (cat "-I" inc-core) (cat "-I" inc-and))
                                           (vec (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln")
                                                (sh/path-join root "ext/db_mobile/android/adm_jni_shell_leaf_s.aln"))
-                                          (append (pin-mutants) (cleanup-mutants)
+                                          (append (publish-mutants) (pin-mutants) (cleanup-mutants)
                                                   (slot-leaf-mutants-a) (slot-leaf-mutants-b)
                                                   (region-mutants) (post-mutants) (leaf-mutants) (open-leaf-mutants)
                                                   (lib-leaf-mutants))

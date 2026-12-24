@@ -1,6 +1,4 @@
-/* Private internal prototypes for the Typed Alien-S leaves (`lib/db_mobile/adm_jni_leaf_s.aln` and
- * `ext/db_mobile/android/adm_jni_shell_leaf_s.aln`) called by `ext/db_mobile/android/adm_jni.c`.
- * Internal to `ext/db_mobile/android/adm_jni.c`; never export from `libaliendb_mobile.so`. */
+/* Private Typed Alien-S ABI for adm_jni.c. Never export these leaves from libaliendb_mobile.so. */
 #ifndef ADM_JNI_LEAF_S_H
 #define ADM_JNI_LEAF_S_H
 #include <stdint.h>
@@ -35,6 +33,15 @@ typedef struct {
     uint8_t key[3][ADM_SEAL_KEY_BYTES];
     AdmSealKeyConfig cfg;
 } AdmJniSealKeys;
+/* Publication borrows only the pin and status prefix. The rest belongs to the synchronous caller. */
+typedef struct {
+    AdmJniPin pin;
+    int32_t status[3]; /* rc/class, writable/aux, degraded/skew */
+    uint8_t *req;
+    size_t req_len, resp_len;
+    AdmJniSealKeys keys;
+    char name[128];
+} AdmJniCall;
 #define JNI_FIELD(T, f, off, w) (offsetof(T, f) == (off) && sizeof(((const T *)0)->f) == (w))
 #define JNI_WORD(T, f, i) JNI_FIELD(T, f, 8u * (i), 8u)
 #define JNI_OPT(f, off) JNI_FIELD(AdmOpenOptsV2, f, off, 4u)
@@ -42,6 +49,7 @@ typedef struct {
 _Static_assert(sizeof(AdmJniPin) == 32u && JNI_WORD(AdmJniPin, handle, 0) && JNI_WORD(AdmJniPin, shell, 1) &&
                JNI_WORD(AdmJniPin, dbh, 1) && JNI_WORD(AdmJniPin, resp, 2) && JNI_WORD(AdmJniPin, is_shell, 3),
                "AdmJniPin must match the four slot-op words");
+_Static_assert(JNI_FIELD(AdmJniCall, pin, 0, 32) && JNI_FIELD(AdmJniCall, status, 32, 12), "Publish ABI");
 _Static_assert(sizeof(AdmOpenOptsV2) == 40u && ADM_OPEN_OPTS_V2_VERSION == 2u && JNI_OPT(struct_size, 0) &&
                JNI_OPT(abi_version, 4) && JNI_OPT(require_writable, 8) && JNI_OPT(mmap_override, 12) &&
                JNI_OPT(open_verify, 32) && JNI_OPT(seg_format_override, 36) &&
@@ -64,10 +72,12 @@ ADM_JNI_LEAF adm_jni_s_slot_op(uint8_t *st_base, int64_t st_len, int64_t op, int
 /* Nonempty name or bridge store_id/query_tag. */
 enum { ADM_JNI_STR_NAME = -1, ADM_JNI_STR_STORE_ID, ADM_JNI_STR_TAG };
 enum { ADM_JNI_CHK_SH_CREATE = 5, ADM_JNI_CHK_JSTR = 9, ADM_JNI_CHK_RAND_LEN = 11 };
+ADM_JNI_LEAF adm_jni_s_valid_utf8_no_nul(const uint8_t *s_base, int64_t s_len);
+ADM_JNI_LEAF adm_jni_s_valid_bridge_ident(const uint8_t *s_base, int64_t s_len, int64_t allow_tag);
 ADM_JNI_LEAF adm_jni_s_valid_jstr(const uint8_t *s_base, int64_t s_len, int64_t mode);
 ADM_JNI_LEAF adm_jni_s_check_args(int64_t mode, int64_t a, int64_t b, int64_t c);
-/* Steps consumed by the host. Input wipe policy stays private to the leaf. */
 ADM_JNI_LEAF adm_jni_s_pin_plan(int64_t n, int64_t plan);
+/* Steps consumed by the host. Input wipe policy stays private to the leaf. */
 enum { ADM_JNI_PLAN_REQ = 1, ADM_JNI_PLAN_NAME = 2,
        ADM_JNI_PLAN_SEAL = 256, ADM_JNI_PLAN_RESP = 512, ADM_JNI_PLAN_DEFS = 1024 };
 ADM_JNI_LEAF adm_jni_s_wipe(uint8_t *buf_base, int64_t buf_len);
@@ -84,6 +94,7 @@ ADM_JNI_LEAF adm_jni_s_bytes_pre(int64_t kind, int64_t out_len, int64_t arg, int
 enum { ADM_JNI_OPEN_PLAIN = 1, ADM_JNI_OPEN_OPTS, ADM_JNI_OPEN_SEALED };
 ADM_JNI_LEAF adm_jni_s_open_pre(uint8_t *u_base, int64_t u_len, int64_t mode, int64_t out_len,
                                 int64_t req_w, int64_t mmap, int64_t verify, int64_t fmt, int64_t *io);
+ADM_JNI_LEAF adm_jni_s_publish_post(int64_t handle, uint8_t *frame_base, int64_t frame_len);
 ADM_JNI_LEAF adm_jni_s_seal_plan(uint64_t *k, int64_t k_len, int64_t *lens, int64_t group_id, int64_t min_gen);
 /* Scalar flag-table indices: shell pins 0..5, DB pins 6..10. */
 enum {

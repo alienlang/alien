@@ -1,9 +1,4 @@
-/*
- * ext/db_mobile/android/adm_jni.c -- Thin C11 JNI shell for AlienDB Mobile Android.
- *
- * adm_jni_leaf_s.aln owns string validation, slot lifetimes, loss frames and byte response verdicts.
- * adm_jni_shell_leaf_s.aln plans pinned calls and result writes and wipes secrets. C runs JNI, locks and core calls.
- */
+/* AlienDB Mobile Android: JNI, locks and core calls. Typed Alien-S owns slot and call plans. */
 
 #define _POSIX_C_SOURCE 200809L
 
@@ -30,19 +25,8 @@ typedef struct {
     jlong      group_id, min_gen;
 } AdmJniKeyArgs;
 
-/* Resources acquired by call_begin, plus the core's byte output. */
-typedef struct {
-    AdmJniPin      pin;
-    uint8_t       *req;
-    size_t         req_len, resp_len;
-    jint           status[3]; /* rc, writable/aux, degraded/skew; scalar calls reuse status[0] for class */
-    AdmJniSealKeys keys;
-    char           name[128];
-} AdmJniCall;
-
-/* JNI and core constants mirrored in the adm_jni_s_* leaves. The private header pins the frame layouts. */
-_Static_assert(sizeof(uintptr_t) == 8u && sizeof(size_t) == 8u && sizeof(void *) == 8u &&
-               sizeof(bool) == 1u && sizeof(jint) == 4u && sizeof(jlong) == 8u && ADM_BRIDGE_MAX_NAME_BYTES == 64u &&
+_Static_assert(sizeof(uintptr_t) == 8u && sizeof(size_t) == 8u && sizeof(void *) == 8u && sizeof(bool) == 1u &&
+               _Generic((jint *)0, int32_t *: 1, default: 0) && ADM_BRIDGE_MAX_NAME_BYTES == 64u &&
                ADM_ADMR_MAX_BYTES == 4194304u && ADM_U60_MAX == UINT64_C(1152921504606846975) &&
                ADM_SEAL_KEY_BYTES == 32u && ADM_SEAL_DB_ID_BYTES == 32u &&
                ADM_OK == 0 && ADM_ERR_BAD_ARG == -1 && ADM_ERR_BAD_RECORD == -2 && ADM_ERR_LOCKED == -5 &&
@@ -66,8 +50,7 @@ static ADM_SHARED int64_t locked_op(int64_t op, int64_t handle, int64_t *io) {
     return r;
 }
 
-/* Core durability-lost callback (the core never holds g_adm_jni_mu while calling it): user_ctx is the DB handle, so a
- * callback that outlives its slot matches no generation and records nothing. */
+/* The core calls without the table lock. A stale callback's DB handle matches no generation. */
 static void adm_jni_dur_lost_cb(void *user_ctx, uint64_t from_lsn, uint64_t to_lsn) {
     int64_t range[2] = { (int64_t)from_lsn, (int64_t)to_lsn };
     (void)locked_op(ADM_JNI_LOSS_RECORD, (int64_t)(uintptr_t)user_ctx, range);
@@ -85,8 +68,7 @@ static ADM_SHARED jsize jarray_len(JNIEnv *env, jobject arr) {
     return pending(env) ? -2 : n;
 }
 
-/* Java arrays cannot resize. Positive counts write ints, negative counts write longs. Even a skipped status
- * write must report a pending exception so the caller can roll back a published handle. */
+/* +n ints, -n longs. Even a skipped write reports a pending exception for handle rollback. */
 static ADM_SHARED bool write_region(JNIEnv *env, jobject arr, jsize n, const void *vals) {
     if (pending(env)) return false;
     if (n == 0) return true;
@@ -146,11 +128,12 @@ static ADM_SHARED int32_t call_begin(JNIEnv *env, AdmJniCall *c, int32_t rc, int
         }
     }
     rc = (int32_t)locked_op(op, handle, (int64_t *)&c->pin);
-    if (rc == ADM_OK && (plan & ADM_JNI_PLAN_RESP) != 0 && c->pin.resp == NULL) {
+    if (rc != ADM_OK) return rc;
+    if ((plan & ADM_JNI_PLAN_RESP) != 0 && c->pin.resp == NULL) {
         c->pin.resp = malloc(ADM_ADMR_MAX_BYTES);
-        if (c->pin.resp == NULL) rc = ADM_ERR_CAPACITY_EXCEEDED;
+        if (c->pin.resp == NULL) return ADM_ERR_CAPACITY_EXCEEDED;
     }
-    if (rc != ADM_OK || n == 0) return rc;
+    if (!n) return ADM_OK;
     c->req = malloc((size_t)n);
     if (c->req == NULL) return ADM_ERR_CAPACITY_EXCEEDED;
     c->req_len = (size_t)n;
@@ -204,19 +187,12 @@ static jlong open_db_common(JNIEnv *env, jlong shell_handle, jstring db_name, jb
     WIPE_INPUTS(c, io[1]); /* before publishing the handle or registering its callback */
     jlong handle = 0;
     if (rc == ADM_OK) {
-        /* A published handle consumes the shell pin (in_flight to open_dbs); pub[1] returns this thread's owner id. */
         int64_t pub[2] = { (int64_t)(uintptr_t)dbh, 0 };
-        handle = (jlong)locked_op(ADM_JNI_DB_PUBLISH, c.pin.handle, pub);
+        handle = locked_op(ADM_JNI_DB_PUBLISH, c.pin.handle, pub);
         g_thread_owner = pub[1];
-        if (handle != 0) {
-            c.pin.shell = NULL;
-            (void)adm_db_set_durability_lost_cb(dbh, adm_jni_dur_lost_cb, (void *)(uintptr_t)handle);
-        } else {
-            /* Close dbh while shell in_flight is still held so concurrent nativeShellDestroy cannot UAF the shell. */
-            (void)adm_db_close(dbh);
-            rc = ADM_ERR_CAPACITY_EXCEEDED;
-            c.status[1] = c.status[2] = 0;
-        }
+        rc = (int32_t)adm_jni_s_publish_post(handle, (uint8_t *)&c, sizeof(c));
+        if (rc == ADM_OK) (void)adm_db_set_durability_lost_cb(dbh, adm_jni_dur_lost_cb, (void *)(uintptr_t)handle);
+        else (void)adm_db_close(dbh); /* still pinned against concurrent shell destroy */
     }
     c.status[0] = rc;
     call_end(&c);
@@ -246,8 +222,7 @@ static int32_t bytes_core(ByteOp kind, AdmJniCall *c, jint arg, jlong x, jlong y
     }
 }
 
-/* Shared byte-op path for DB-pinned ops and shell-pinned DB creates, driven by the adm_jni_s_bytes_pre plan for
- * `kind`: `name` is the peer id or DB name, x/y the step args or heap budget, and ka the sealed-create keys. */
+/* DB operations and shell-pinned creates share the same call frame and byte result plan. */
 static jbyteArray bytes_op(JNIEnv *env, jlong handle, ByteOp kind, jint arg, jstring name, jbyteArray req,
                            jlong x, jlong y, const AdmJniKeyArgs *ka, jintArray out) {
     int64_t plan[5] = { 0 };

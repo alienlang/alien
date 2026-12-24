@@ -81,17 +81,17 @@
 ;; Slot op 0: store shell pointer `sh` in the first free shell slot, whose counts are zero (a destroy needs both at
 ;; zero); returns its handle, or 0 for a NULL shell, a full table (which takes no generation), or spent generations.
 (def- adm_jni_s_install ((st (slice u8 mut)) (sh i64)) -> i64
-  (let ((i i64 0) (off i64 0))
+  (let ((i i64 0))
     (if (or (= sh 0) (< (len st) 4496)) (return 0))
     (while (< i 16)
-      (if (= (field-get AdmJniShell handle st off) 0)
-        (let ((h i64 (call-leaf adm_jni_s_new_handle st i)))
-          (if (= h 0) (return 0))
-          (field-put! AdmJniShell ptr st off sh)
-          (field-put! AdmJniShell handle st off h)
-          (return h)))
-      (set! i (+ i 1))
-      (set! off (+ off 24)))
+      (let ((off i64 (* i 24)))
+        (if (= (field-get AdmJniShell handle st off) 0)
+          (let ((h i64 (call-leaf adm_jni_s_new_handle st i)))
+            (if (= h 0) (return 0))
+            (field-put! AdmJniShell ptr st off sh)
+            (field-put! AdmJniShell handle st off h)
+            (return h))))
+      (set! i (+ i 1)))
     (return 0)))
 
 ;; Slot op 3: publish DB pointer io[0] for `owner` under the pinned shell handle `sh`. A zero `owner` first claims the
@@ -100,8 +100,8 @@
 ;; loss (close begin and close end guarantee it). A missing owner, NULL DB, stale or unpinned shell, full table, or
 ;; spent generations return 0 and leave the shell and the generation alone.
 (def- adm_jni_s_publish ((st (slice u8 mut)) (owner i64) (sh i64) (io (ptr i64 mut))) -> i64
-  (if (< (len st) 4496) (return 0))
-  (let ((last i64 (load-u64 st 4488)) (dbh i64 (ptr-load-i64 io 0)) (own i64 owner) (i i64 0) (off i64 384))
+  (if (or (ptr-null? io) (< (len st) 4496)) (return 0))
+  (let ((last i64 (load-u64 st 4488)) (dbh i64 (ptr-load-i64 io 0)) (own i64 owner) (i i64 0))
     (if (and (= own 0) (!= last -1))
       (progn
         (set! own (+ last 1))
@@ -112,25 +112,25 @@
       (let ((inf i64 (field-get AdmJniShell in_flight st so)))
         (if (= inf 0) (return 0))
         (while (< i 64)
-          (if (= (field-get AdmJniDb handle st off) 0)
-            (let ((h i64 (call-leaf adm_jni_s_new_handle st i)))
-              (if (= h 0) (return 0))
-              (field-put! AdmJniDb ptr st off dbh)
-              (field-put! AdmJniDb resp st off 0)
-              (field-put! AdmJniDb owner st off own)
-              (field-put! AdmJniDb shell st off sh)
-              (field-put! AdmJniDb handle st off h)
-              (field-put! AdmJniShell in_flight st so (- inf 1))
-              (field-put! AdmJniShell open_dbs st so (+ (field-get AdmJniShell open_dbs st so) 1))
-              (return h)))
-          (set! i (+ i 1))
-          (set! off (+ off 64)))
+          (let ((off i64 (+ 384 (* i 64))))
+            (if (= (field-get AdmJniDb handle st off) 0)
+              (let ((h i64 (call-leaf adm_jni_s_new_handle st i)))
+                (if (= h 0) (return 0))
+                (field-put! AdmJniDb ptr st off dbh)
+                (field-put! AdmJniDb resp st off 0)
+                (field-put! AdmJniDb owner st off own)
+                (field-put! AdmJniDb shell st off sh)
+                (field-put! AdmJniDb handle st off h)
+                (field-put! AdmJniShell in_flight st so (- inf 1))
+                (field-put! AdmJniShell open_dbs st so (+ (field-get AdmJniShell open_dbs st so) 1))
+                (return h))))
+          (set! i (+ i 1)))
         (return 0)))))
 
 ;; Consume a loss once. Close replaces the entire three-word frame (including the old DB and response pointers)
 ;; with {lost, from, to}; poll leaves the frame untouched on a miss and forwards only the range on a hit.
 (def- adm_jni_s_take_loss ((st (slice u8 mut)) (off i64) (op i64) (io (ptr i64 mut))) -> i64
-  (if (or (u> off 4416) (< (len st) 4496)) (return -1))
+  (if (or (ptr-null? io) (u> off 4416) (< (len st) 4496)) (return -1))
   (let ((lost i64 (field-get AdmJniDb lost st off)))
     (if (and (= lost 0) (= op 10)) (return 0))
     (field-put! AdmJniDb lost st off 0)
