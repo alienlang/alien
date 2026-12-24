@@ -397,6 +397,7 @@
                    ("rt_w1s_helper_reap" . "rt_pal_futex_table_destroy")
                    ("rt_w1s_prefault_nursery" . "rt_freeze_noop")
                    ("rt_w1s_prefault_init" . "rt_aot_jit_unwind")
+                   ("rt_w1s_arena_grow_pf" . "rt_aot_jit_unwind")
                    ("rt_w1s_nursery_grow_pf" . "rt_aot_jit_unwind")
                    ("rt_w1s_exit_detach" . "rt_freeze_noop"))
                  a2)))
@@ -598,6 +599,7 @@
                               ("rt_w1s_helper_reap" . "rt_aot_jit_unwind")
                               ("rt_w1s_prefault_nursery" . "rt_freeze_noop")
                               ("rt_w1s_prefault_init" . "rt_aot_jit_unwind")
+                              ("rt_w1s_arena_grow_pf" . "rt_aot_jit_unwind")
                               ("rt_w1s_nursery_grow_pf" . "rt_aot_jit_unwind")
                               ("rt_w1s_exit_detach" . "rt_freeze_noop"))))))
                (cond

@@ -455,6 +455,8 @@
 (def- xa-air-rt-core-vec-io-part-4 ()
   '(
     (routine "rt_b_error_str" ((msg val)) -> () (attrs noguard noreturn)
+      (impl (static (progn)) (wasm32 (progn)) (freestanding (progn))
+        (portable (store i64 (i64->ptr (+ (tc-load base) 73984)) 0 0)))
       (if (!= (and (val->i64 msg) 7) 2) (set! msg (data "rt_d_msg_error")))
       (if (or (!= (tc-load sandbox) 0) (!= (load i64 (i64->ptr (+ (tc-load base) 63392)) 0) 0))
         (tailcall "rt_fatal_str" msg))
@@ -566,7 +568,7 @@
   envp 0)0)(while(== 1 1)(let((ent i64(loadx i64(i64->ptr envp)idx 8 0)))(if(== ent 0)(break))($x11(==($x5(
   i64->ptr ent)0)65)($x12(call\"rt_cli_env_prefix_eq1\"ent(data\"rt_d_env_gcstats\")15)(set! flags(or flags
   1)))($x12(call\"rt_cli_env_prefix_eq1\"ent(data\"rt_d_env_profjson\")19)(set! flags(or flags 2)))($x12(
-  call\"rt_cli_env_prefix_eq1\"ent(data\"rt_d_env_noavx2\")14)(set! flags(or flags 4))))($x23 idx 1)))(ret
+  call\"rt_cli_env_prefix_eq1\"ent(data\"rt_d_env_noavx2\")14)(set! flags(or flags 4)))($x12(call\"rt_cli_env_prefix_eq1\"ent(data\"rt_d_env_noprefault\")18)($x48(+(sym-addr\"rt_slab_pool\")128)0 1)))($x23 idx 1)))(ret
   flags)))")))
 
 ;; Returns M4a core vector ops, f64 boxing, polymorphic len/at/put stubs, S-exp formatter, print, and error routines.

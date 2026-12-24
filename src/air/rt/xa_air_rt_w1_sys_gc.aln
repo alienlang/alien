@@ -406,51 +406,49 @@
           (if (or (!= (sys prlimit64 0 res 0 (ptr->i64 rl)) 0) (u< (load i64 rl 0) need)) (ret 0))
           (set! res (if (== res 9) 2 0)))
         (ret 1)))
-    ;; Ask for 2 MiB transparent huge pages (MADV_HUGEPAGE, 14) on [base + skip, base + sz) when skip >= 0, commit pages
-    ;; via MADV_POPULATE_WRITE (23) on Linux x86-64 when skip == -1, or issue madvise(..., -skip) on [base, base + sz)
-    ;; when skip < -1 (e.g. -15 -> MADV_NOHUGEPAGE). Skips non-Linux targets, Tier-1 sandboxes (sandbox == 2),
-    ;; ACR green-actor/main TCs (TC+122888/123000 != 0), and --sandbox-worker processes (rt_opt_sbworker != 0).
+    ;; Ask for 2 MiB transparent huge pages (MADV_HUGEPAGE, 14) on [base + skip, base + sz) when skip >= 0, commit
+    ;; inward-page-aligned pages via MADV_POPULATE_WRITE (23) on Linux x86-64/AArch64 when skip == -1 (best-effort,
+    ;; ignoring EINVAL on kernels < 5.14, honoring ALIEN_NO_PREFAULT=1 in static binaries), or issue madvise(..., -skip)
+    ;; on [base, base + sz) when skip < -1 (e.g. -15 -> MADV_NOHUGEPAGE). Skips non-Linux targets, Tier-1 sandboxes
+    ;; (sandbox == 2), ACR green-actor/main TCs (TC+122888/123000 != 0), and --sandbox-worker (rt_opt_sbworker != 0).
     (routine "rt_w1s_thp_hint" ((base i64) (sz i64) (skip i64)) -> ()
       (attrs noguard)
       (impl
         (linux-kernel
-          (impl
-            (x86-64
-              (let* ((ta ptr (i64->ptr (+ (tc-load base) 122880)))
-                     (neg b1 (< skip 0))
-                     (sk i64 (select neg 0 skip))
-                     (adv i64 (select neg (- 0 skip) 14)))
-                (if (and (u> sz sk) (or (!= skip -1) (u<= sz 71307264)) (!= (tc-load sandbox) 2)
-                         (== (or (load i64 ta 8)
-                                 (or (load i64 ta 120)
-                                     (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0))) 0))
-                  (sys-void madvise (+ base sk) (- sz sk) (select (== skip -1) 23 adv)))))
-            (portable
-              (if (!= skip -1)
-                (let ((adv i64 14))
-                  (if (< skip 0) (progn (set! adv (- 0 skip)) (set! skip 0)))
-                  (if (and (u> sz skip) (!= (tc-load sandbox) 2))
-                    (let ((ta ptr (i64->ptr (+ (tc-load base) 122880))))
-                      (if (== (or (load i64 ta 8)
-                                  (or (load i64 ta 120)
-                                      (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0))) 0)
-                        (sys-void madvise (+ base skip) (- sz skip) adv)))))))))
+          (let ((ta ptr (i64->ptr (+ (tc-load base) 122880)))
+                (lo i64 (+ base skip))
+                (hi i64 (+ base sz))
+                (adv i64 14))
+            (if (or (== (tc-load sandbox) 2)
+                    (!= (or (load i64 ta 8)
+                            (or (load i64 ta 120)
+                                (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0))) 0))
+              (ret))
+            (if (< skip 0)
+              (if (== skip -1)
+                (progn
+                  (impl (static (if (!= (load i64 (i64->ptr (sym-addr "rt_slab_pool")) 128) 0) (ret)))
+                    (portable (progn)))
+                  (impl
+                    (aarch64 (set! lo (and (+ base 16383) -16384)) (set! hi (and hi -16384)))
+                    (portable (set! lo (and (+ base 4095) -4096)) (set! hi (and hi -4096))))
+                  (if (u> (- hi lo) 71307264) (ret))
+                  (set! adv 23))
+                (progn (set! lo base) (set! adv (- 0 skip)))))
+            (if (u> hi lo) (sys-void madvise lo (- hi lo) adv))))
         (portable (ret))))
-    ;; Demand-driven 2 MiB virgin old-gen write-populate step on main thread (returns next watermark or -1 at `oe`).
+    ;; Demand-driven 2 MiB virgin old-gen write-populate step on static Linux main thread (returns next watermark or -1).
     (routine "rt_w1s_old_pf_step" ((tp i64) (oe i64)) -> (i64)
       (attrs noguard)
       (impl
-        (linux-kernel
+        (static
           (impl
-            (x86-64
-              (if (!= (tc-load non-main) 0) (ret -1))
-              (let* ((p0 i64 (and (+ tp 4095) -4096))
-                     (rem i64 (if (u> oe p0) (- oe p0) 0))
-                     (chunk i64 (if (u> rem 2097152) 2097152 rem)))
-                (if (u< chunk 65536) (ret -1))
-                (call-void "rt_w1s_thp_hint" p0 chunk -1)
-                (let ((nxt i64 (+ p0 chunk)))
-                  (ret (if (u>= nxt oe) -1 nxt)))))
+            (linux-kernel
+              (let ((rem i64 (- oe tp)))
+                (if (or (!= (tc-load non-main) 0) (u<= oe tp) (u< rem 65536)) (ret -1))
+                (let ((big b1 (u> rem 2097152)))
+                  (call-void "rt_w1s_thp_hint" tp (select big 2097152 rem) -1)
+                  (ret (select big (+ tp 2097152) -1)))))
             (portable (ret -1))))
         (portable (ret -1))))
     ;; Huge-page hint (rt_w1s_thp_hint) for a GC heap region [base, base + (sz & -4)) that collections fill front to
@@ -520,6 +518,21 @@
 ;; Part 3 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 6 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-part-03 ()
   '(
+    ;; Background helper prefault for >= 4 MiB arena-growth reservation extension, keeping TC+73760 page-aligned.
+    ;; Aliased to `rt_aot_jit_unwind` in non-daemon binaries and compact objects (matching `rt_w1s_nursery_grow_pf`).
+    (parse-s "rt_w1s_arena_grow_pf" ((need i64) (nne i64)) () (attrs noguard)
+      "(routine \"rt_w1s_arena_grow_pf\" ((need i64) (nne i64)) -> () (attrs noguard) ($x8
+      (tcb (tc-load base) t73 (+ tcb 73760) hwm ($x6 t73 0))
+      (if (and (== (or (or (tc-load sandbox) (tc-load non-main)) (or
+      (load i64 (i64->ptr (sym-addr \"rt_opt_sbworker\")) 0)
+      (or (load i64 (i64->ptr (+ tcb 122888)) 0) (load i64 (i64->ptr (+ tcb 123000)) 0)))) 0)
+      (== (call \"rt_w1s_env_flag1\" (data \"rt_d_w1s_env_noprefault\") 18) 0))
+      (let ((pm i64 4095) (am i64 -4096)) (impl (aarch64 (set! pm 16383) (set! am -16384)) (portable (progn)))
+      ($x8 (pf_lo0 (and (+ (+ need 262144) pm) am)
+      pf_lo (if (u> hwm pf_lo0) (and (+ hwm pm) am) pf_lo0) pf_cap (+ pf_lo 67108864)
+      pf_hi (and (if (u< pf_cap nne) pf_cap nne) am))
+      ($x11 (and (u> pf_lo0 need) (u< pf_lo pf_hi)) (store i64 (i64->ptr t73) 0 pf_hi)
+      ($x9 (_pid (call \"rt_w1s_helper_spawn\" 1 pf_lo pf_hi)) (ret))))))))")
     (parse-s "rt_w1s_arena_grow_at" ((need i64)) (i64) (attrs noguard)
       "(routine \"rt_w1s_arena_grow_at\" ((need i64)) -> (i64) (attrs noguard) (if (== (tc-load sandbox) 2) (ret 0))
       ($x8 (ns (tc-load nursery-start) ne (tc-load nursery-end) step (tc-load nursery-size)
@@ -536,13 +549,7 @@
       (base_e (+ ns step) tail (- nne base_e) ts (if (and (u> nne base_e) (u> tail 262144)) tail 262144))
       (while (and (u< ts step) (u< ts rem)) (set! ts (shl ts 1))) ($x23 nne (if (u> ts step) step ts)))
       (while (u< nne need) ($x23 nne step))))) ($x15 (u> nne re) nne re) (tc-store nursery-end nne) (hl-set nne)
-      (if (and (u>= (- need ne) 4194304) (== (or (or (tc-load sandbox) (tc-load non-main)) (or
-      (load i64 (i64->ptr (sym-addr \"rt_opt_sbworker\")) 0)
-      (or (load i64 (i64->ptr (+ tcb 122888)) 0) (load i64 (i64->ptr (+ tcb 123000)) 0)))) 0)
-      (== (call \"rt_w1s_env_flag1\" (data \"rt_d_w1s_env_noprefault\") 18) 0)) ($x8 (pf_lo0 (+ need 262144)
-      pf_lo (if (u> hwm pf_lo0) hwm pf_lo0) pf_cap (+ pf_lo 67108864) pf_hi (if (u< pf_cap nne) pf_cap nne))
-      ($x11 (and (u> pf_lo0 need) (u< pf_lo pf_hi)) (store i64 (i64->ptr t73) 0 pf_hi)
-      ($x9 (_pid (call \"rt_w1s_helper_spawn\" 1 pf_lo pf_hi)) (ret 1))))) (ret 1)))))")
+      (if (u>= (- need ne) 4194304) (call-void \"rt_w1s_arena_grow_pf\" need nne)) (ret 1)))))")
     (routine "rt_w1s_clamp_cap" ((sz i64))
       i64
       (let ((mcap i64 (call "rt_w1s_max_heap_cap"))) (ret (if (and (> mcap 0) (u< mcap sz)) mcap sz))))
@@ -1231,7 +1238,7 @@
           (call-void "rt_w1s_sbin_mark_in" tab m))))
    ))
 
-;; Compact exact-size slab pool (72 MiB single-thread + 1 oversized slot <= 128 MiB / 193 MiB multicore cap) aliased when arena slabs are unreachable.
+;; Compact exact-size slab pool (<= 64 slabs / <= 72 MiB single-thread & --lib + 1 oversized slot <= 128 MiB / 193 MiB static multicore cap) aliased when arena slabs are unreachable.
 (def- xa-air-rt-w1s-slab-pool-noar ()
   '(
     (parse-s "rt_w1s_slab_pool_op_noar" (($x7 op a b)) (i64) (attrs noguard no-tc)
@@ -1245,9 +1252,9 @@
       (cnt (load i64 p 8) tot (load i64 p 16) hd (load i64 p 24)) ($x13 op ($x9 (prev 0 cur hd) (while (!= cur 0)
       ($x9 (nxt (load i64 (i64->ptr cur) 0)) ($x11 (== (load i64 (i64->ptr cur) 8) a)
       ($x13 prev (store i64 p 24 nxt) (store i64 (i64->ptr prev) 0 nxt)) ($x3 p 8 (- cnt 1) 16 (- tot a)) (set! res cur)
-      (break)) ($x10 prev cur cur nxt)))) (if (== op 1) ($x9 (cap 75497472 mcnt 32) (impl (static (let
-      ((par b1 (> (load-acq i64 (i64->ptr (sym-addr \"rt_pool_nworkers\")) 0) 0)))
-      ($x10 cap (select par 202375168 75497472) mcnt (select par 64 32)))) (portable (progn))) (if (u> b 134217728)
+      (break)) ($x10 prev cur cur nxt)))) (if (== op 1) ($x9 (cap 75497472 mcnt 64) (impl (static (if
+      (> (load-acq i64 (i64->ptr (sym-addr \"rt_pool_nworkers\")) 0) 0) (set! cap 202375168))) (portable (progn)))
+      (if (u> b 134217728)
       (progn ($x3 (i64->ptr a) 0 0 8 b) (set! ev_h a)) (progn (while
       (and (!= hd 0) (or (>= cnt mcnt) (u> (+ tot b) cap))) ($x9
       (nxt (load i64 (i64->ptr hd) 0) eb (load i64 (i64->ptr hd) 8)) (store i64 (i64->ptr hd) 0 ev_h)
@@ -1267,7 +1274,9 @@
 
 ;; Bounded process-wide large-slab reuse pool: intrusive LIFO list, guarded TC drop, bucketing, and worker (non-main == 2) direct alloc.
 ;; Layout of rt_slab_pool (544 B 16B-aligned in .bss): [0]=lock, [8]=cnt, [16]=total_bytes, [24]=head ([m+0]=next, [m+8]=bytes
-;; inside exclusively owned dead slabs), [64]=arena_epoch_gen (separate cache line for rt_w1d_arena_epoch_get). cnt is strictly bounded (<=32 single-thread/--lib, <=64 static multicore), so
+;; inside exclusively owned dead slabs), [64]=arena_epoch_gen (separate cache line for rt_w1d_arena_epoch_get),
+;; [128]=no_prefault (separate read-mostly cache line set by rt_cli_env_telemetry when ALIEN_NO_PREFAULT=1).
+;; cnt is strictly bounded (<=64, <=72 MiB single-thread/--lib + 1 oversized slot <=128 MiB, <=193 MiB static multicore), so
 ;; O(1)-bounded traversal keeps rt_w1s_slab_pool_op compact for every compiled binary while eliminating mmap/munmap churn.
 (def- xa-air-rt-w1s-slab-pool ()
   (append (xa-air-rt-w1s-slab-pool-noar)
@@ -1286,9 +1295,9 @@
       ($x11 (and (u>= eb a) (u<= eb lim) (u< eb bb)) ($x10 bp prev bc cur bb eb) (if (== eb a) (break)))
       ($x10 prev cur cur nxt))) ($x11 (!= bc 0) ($x9 (bn (load i64 (i64->ptr bc) 0))
       ($x13 bp (store i64 p 24 bn) (store i64 (i64->ptr bp) 0 bn)) ($x3 p 8 (- cnt 1) 16 (- tot bb)) (set! res bc))))
-      (if (== op 1) ($x9 (cap 75497472 mcnt 32) (impl (static (let
-      ((par b1 (> (load-acq i64 (i64->ptr (sym-addr \"rt_pool_nworkers\")) 0) 0)))
-      ($x10 cap (select par 202375168 75497472) mcnt (select par 64 32)))) (portable (progn))) (if (u> b 134217728)
+      (if (== op 1) ($x9 (cap 75497472 mcnt 64) (impl (static (if
+      (> (load-acq i64 (i64->ptr (sym-addr \"rt_pool_nworkers\")) 0) 0) (set! cap 202375168))) (portable (progn)))
+      (if (u> b 134217728)
       (progn ($x3 (i64->ptr a) 0 0 8 b) (set! ev_h a)) ($x8 (mcap (select (u> cap 134217728) cap 134217728)
       kt a kcnt 1 ktot b kov (select (u> b 37748736) b 0) cur hd)
       (store i64 (i64->ptr a) 8 b) (while (!= cur 0) ($x8 (nxt (load i64 (i64->ptr cur) 0)
@@ -1342,10 +1351,12 @@
     ;; or direct mmap on miss so large worker returns avoid nursery fault + snapshot memcpy, or >=12 MiB..512 MiB on
     ;; regular threads with 64-byte element alignment (`m[16]=0`, `obj = m + 48`, element 0 at `m + 64`, 0 mod 64 for
     ;; zero-split AVX-512/AVX2 loads and stores), object-bounded interior 2 MiB THP hints, exact-object
-    ;; MADV_POPULATE_WRITE on fresh <=68 MiB x86-64 regular-thread vecs, header bit 1 exclusive-LOS tag for regular
-    ;; packed vecs, adaptive LOS GC pressure max(24 MiB, (old_live + surviving_los)/2), and one non-fatal zero-mmap
-    ;; LOS sweep retry on mmap OOM when slabs are held). Opts out ACR green actors (TC+122888), ACR workers (TC+122904),
-    ;; and ACR native main (TC+123000) so linear-send mremap stays zero-copy. Returns (m+48)|fresh, or 0.
+    ;; MADV_POPULATE_WRITE on fresh <=68 MiB Linux x86-64/AArch64 regular-thread packed vecs (pool workers omit
+    ;; populate so parallel threads fault under per-VMA locks without mmap_lock serialization or sparse RSS blowup),
+    ;; header bit 1 exclusive-LOS tag for regular packed vecs, adaptive LOS GC pressure max(24 MiB, (old_live +
+    ;; surviving_los)/2), and one non-fatal zero-mmap LOS sweep retry on mmap OOM when slabs are held). Opts out ACR
+    ;; green actors (TC+122888), ACR workers (TC+122904), and ACR native main (TC+123000) so linear-send mremap stays
+    ;; zero-copy. Returns (m+48)|fresh, or 0.
     (routine "rt_w1s_worker_slab_alloc" (($x7 totb sub n))
       ->
       (i64)
@@ -1395,7 +1406,9 @@
                             (progn
                               (call-void "rt_w1s_thp_hint" m (and (+ totb 48) -2097152) 0)
                               (if (and (not w2) (!= sub 16))
-                                (call-void "rt_w1s_thp_hint" m (and (+ totb 4151) -4096) -1)))
+                                (impl
+                                  (aarch64 (call-void "rt_w1s_thp_hint" m (and (+ totb 16439) -16384) -1))
+                                  (portable (call-void "rt_w1s_thp_hint" m (and (+ totb 4151) -4096) -1)))))
                             (store i64 (i64->ptr m) (+ totb 48) 0))
                           (let ((mp ptr (i64->ptr m)) (fl i64 4))
                             (if (and (not w2) (!= sub 16)) (set! fl 6))

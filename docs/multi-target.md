@@ -742,7 +742,7 @@ Every `--lib` artifact exports 6 core lifecycle functions on all targets, plus 1
 
 ```c
 uint32_t    <pfx>alien_abi_version(void);       /* Returns 1 */
-int32_t     <pfx>alien_lib_init(void);          /* 0 = ok, -1 = failed (idempotent) */
+int32_t     <pfx>alien_lib_init(void);          /* 0 = ok, -1 = failed (transient OOM/stack-overflow retries; permanent errors latch) */
 int32_t     <pfx>alien_lib_thread_detach(void); /* 0 = ok, -1 = busy (reentrant/handles/ext-bytes) or TLS error */
 int64_t     <pfx>alien_lib_thread_trim(void);   /* Idle/memory-pressure trim: >= 0 advised bytes, -1 uninit/active/OOM (0 idle no-op on Win64) */
 int32_t     <pfx>alien_lib_shutdown(void);      /* 0 = ok, -1 = active attached threads remain */
@@ -771,6 +771,35 @@ The POSIX lifecycle details below apply to Linux and Apple. Win64 uses Windows T
 
 - **Thread safety & reentrancy:**
   - Calling `<pfx>alien_lib_init()` explicitly is recommended, though the first `export-c` call initializes lazily.
+  - **Transient OOM / stack-overflow init retry:** if `<pfx>alien_lib_init()` (or lazy init on first export)
+    fails with a runtime-internal transient allocation/OOM or stack-overflow error (futex-table init, TC
+    allocation, or runtime `rt_gc_oom` / stack overflow flagged in `TC+73984` during top-level init), the
+    runtime rolls back partial mappings, perm slabs, FFI slabs, `rt_ffi_state_root`, `rt_multicore_active`,
+    `xa_const_globals`/`xa_mut_globals` slots (resetting `xa_qs_state = 0` on Win64/AArch64 static-quote
+    entry), and resets init state to `0` (in `--lib-shared-rt`, atomically rolling back partial permanent-heap
+    bumps, newly mapped perm slabs, `xf_leaf` memo writes, and LOS refcounts under `rt_perm_lock` inside
+    `rt_lib_freeze_mod_range`, unlinking the module descriptor, and waking waiters with
+    abort status) while keeping `<pfx>alien_last_error()` populated until a subsequent retry succeeds
+    (`rc == 0`). On a claiming success (`st == 0 -> 1` in standalone `--lib`), the runtime clears
+    `rt_lib_init_errbuf` (updating `rt_lib_leaf_gate` bit 1). In `--lib-shared-rt`, every module init
+    error (including pre-claim failures such as re-entrant/cyclic init, `pthread_key_create` failure, and
+    waiter-park OOM) records its owning module descriptor pointer alongside `rt_lib_init_errbuf`
+    (`rt_lib_leaf_gate+8`, reset to `0` by non-module errors and shared shutdown). A module init success
+    (`irc == 0` or `mst == 2`) clears `rt_lib_init_errbuf` and `rt_lib_leaf_gate` bit 1 only when the
+    recorded error owner equals that module's `desc`, and always clears the caller's thread-local error
+    state (`TC+70048`, decrementing `rt_lib_err_active` when active), so initializing or retrying module A
+    never erases another concurrently failed module B's process-wide init error, while recovering fast
+    leaf exports (`rt_lib_leaf_gate == 1`) as soon as the owning module succeeds. In
+    standalone `--lib`, an already-initialized `st == 1` call returns `0` immediately without altering an
+    attached thread's existing `TC+70048` error. Retrying re-runs top-level init forms. Classification uses
+    the runtime-internal `TC+73984` flag (cleared on every init attempt and every user `(error ...)` /
+    non-transient trap, never text matching), so user init errors such as `(error "Out of memory: ...")` or
+    `(error "Stack overflow...")`, thread-spawn/pool initialization failures during top-level init (`Thread
+    spawn/pool error`, including `mmap` `-ENOMEM` when spawning actors or fork-join pools inside top-level
+    init -- initialize actors/pools lazily from an `export-c` entrypoint after init succeeds if
+    transient-OOM retry is required), and stuck-thread `-3` rollback failures stay permanently latched at
+    `-1`. Note also that `ALIEN_NO_PREFAULT=1` is a static-CLI flag (`rt_cli_env_telemetry`) and is not read
+    by `--lib` objects.
   - Each calling OS thread lazily attaches a private TC in `pthread_key_t` (lock-free on hot paths, cleaned up on thread exit), supporting synchronous reentrant `C -> Alien -> C -> Alien` calls and GC across C frames.
   - **Async-signal reentry is excluded:** invoking any Alien `export-c` symbol, callback trampoline, or lifecycle function from an asynchronous signal handler (especially on a thread already inside the library) is unsupported and Undefined Behavior.
 - **Fault containment:**

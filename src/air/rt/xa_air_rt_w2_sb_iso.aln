@@ -79,6 +79,9 @@
   $x45(+ tc 312)0 0)(sys-void munmap node 33554432)(impl(wasm32(progn))(portable($x45(+ tc 77384)0(+($x6(+ tc 77384)0)1))))))(ret msg)))")
     (parse-s "rt_fatal_str" ((msg val)) nil (attrs noguard noreturn)
       "(routine\"rt_fatal_str\"((msg val))-> nil(attrs noguard noreturn)(call-void\"rt_restore_heap_regs\")(
+  impl(static(progn))(wasm32(progn))(freestanding(progn))(portable(if(and(!=(val->i64 msg)(val->i64(data
+  \"rt_d_msg_gc_oom\")))(!=(val->i64 msg)(val->i64(data\"rt_d_msg_stk_ovf\"))))(store i64(i64->ptr(+(tc-load
+  base)73984))0 0))))(
   let((sb i64(tc-load sandbox)))($x12 sb(let((tc ptr(i64->ptr(tc-load base))))(tc-store stack-limit 0)($x11(
   == sb 2)(store i64 tc 416(hp-get))($x9(orig_hl(load i64 tc 368))(if(!= orig_hl 0)(hl-set orig_hl))))(if(==
   sb 3)($x9(node(val->i64(tc-load jit-chain)))($x15(and(!= node 0)(!= node(load i64 tc 63408)))msg(call
@@ -88,7 +91,8 @@
   0)))(sys-void exit_group 1)(ret)))))(tailcall\"rt_fatal_str_ex\"msg 0))")
     (parse-s "rt_b_error" ((argc i64) (argv ptr)) nil (attrs noguard noreturn)
       "(routine\"rt_b_error\"((argc i64)(argv ptr))-> nil(attrs noguard noreturn)(let((av i64(ptr->i64 argv)
-  ))(call-void\"rt_restore_heap_regs\")(let((sb i64(tc-load sandbox)))($x16(== sb 0)
+  ))(call-void\"rt_restore_heap_regs\")(impl(static(progn))(wasm32(progn))(freestanding(progn))(portable(
+  store i64(i64->ptr(+(tc-load base)73984))0 0)))(let((sb i64(tc-load sandbox)))($x16(== sb 0)
   \"rt_w2s_error_uncaught\"argc(i64->ptr av))($x16(<= argc 0)\"rt_fatal_str\"(data\"rt_d_msg_error\"))($x16(
   > argc 1)\"rt_w2s_error_join_fatal\"argc(i64->ptr av))(let*((msg val(load val(i64->ptr av)0))(tg i64(and(
   val->i64 msg)7)))(if(== tg 2)(tailcall\"rt_fatal_str\"msg))($x16(and(== sb 2)(!= tg 0)(!= tg 3)(!= tg 7))
@@ -133,6 +137,8 @@
     (routine "rt_sb_stack_err" nil -> nil
       (attrs noguard noreturn)
       ($x16 (== (tc-load sandbox) 2) "rt_fatal_str" (data "rt_d_w2s_msg_sb_stack"))
+      (impl (static (progn)) (wasm32 (progn)) (freestanding (progn))
+        (portable (store i64 (i64->ptr (+ (tc-load base) 73984)) 0 1)))
       (tailcall "rt_fatal_str" (data "rt_d_msg_stk_ovf")))
     (routine "rt_sandbox_stack_err" nil -> nil
       (attrs noguard noreturn)
@@ -637,6 +643,8 @@
   '(
     (parse-s "rt_err_val" ((msg val)) nil (attrs noguard noreturn)
       "(routine\"rt_err_val\"((msg val))-> nil(attrs noguard noreturn)(call-void\"rt_restore_heap_regs\")(
+  impl(static(progn))(wasm32(progn))(freestanding(progn))(portable(store i64(i64->ptr(+(tc-load base)73984)
+  )0 0)))(
   let((sb i64(tc-load sandbox)))(if(== sb 0)(progn($x9(act_catch($x6(tc-load base)63392))(call-void
   \"rt_w2s_jev_memo_end\")($x12 act_catch(let((emsg val(call\"rt_w2s_error_part\"msg))(av ptr(alloca 8)))(
   store val av 0 emsg)(let((_ign val(call-rt\"rt_jit_invoke_tramp\"act_catch 1(ptr->i64 av)0 0 0 0)))(

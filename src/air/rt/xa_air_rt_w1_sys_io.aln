@@ -264,12 +264,8 @@
       (let ((p i64 (call "rt_w1s_pfree_large_alloc" sz)))
         (impl
           (linux-kernel
-            (impl
-              (x86-64
-                (if (and (u>= sz 1048576) (u>= p (tc-load old-start)) (u<= (+ p sz) (tc-load old-end)))
-                  (let ((lo i64 (and (+ p 4095) -4096)))
-                    (call-void "rt_w1s_thp_hint" lo (- (and (+ (+ p sz) 4095) -4096) lo) -1))))
-              (portable (progn))))
+            (if (and (u>= sz 1048576) (u>= p (tc-load old-start)) (u<= (+ p sz) (tc-load old-end)))
+              (call-void "rt_w1s_thp_hint" p sz -1)))
           (portable (progn)))
         (ret p)))
     (parse-s "rt_w1s_str_alloc_large" (($x7 nbytes file_snapshot)) (val) nil
