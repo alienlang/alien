@@ -5,7 +5,9 @@
 - [Executive Summary](#executive-summary)
 - [What We Built in Pure Alien](#what-we-built-in-pure-alien)
 - [Experiment A: Deterministic Edit-Verify Micro-Loop Benchmark](#experiment-a-deterministic-edit-verify-micro-loop-benchmark)
+- [Experiment A (Phase 2 Refresh): Split Stock CLI + ACR Daemon, Batch RPC, MCP, and Visual/Structured Diffs](#experiment-a-phase-2-refresh-split-stock-cli--acr-daemon-batch-rpc-mcp-and-visualstructured-diffs)
 - [Experiment B: End-to-End Multi-Model Real Agent A/B Benchmark](#experiment-b-end-to-end-multi-model-real-agent-ab-benchmark)
+- [Experiment C: Large Multi-Section App Scaling & Real Agent A/B Benchmark (1,200+ LOC, 200+ Functions)](#experiment-c-large-multi-section-app-scaling--real-agent-ab-benchmark-1200-loc-200-functions)
 - [Qualitative Behavioral Findings Across All 16 Runs](#qualitative-behavioral-findings-across-all-16-runs)
 - [Honest Caveats, Overhead Modes, and Where Hot-Reload Helped Little or Hurt](#honest-caveats-overhead-modes-and-where-hot-reload-helped-little-or-hurt)
 - [Recommendations and Next Steps](#recommendations-and-next-steps)
@@ -24,6 +26,12 @@ The short answer is **yes, with a clear Amdahl's Law split between micro-loop la
   - **End-to-end wall-clock time (including LLM reasoning):** Arm B (`alien-dev`) beat Arm A on **7 of 8 matched pairs** (**4/4** on Gemini 4 Neon, **3/4** on Claude Opus 5.5), reducing total wall clock across all 8 pairs from **2,592.0 s** to **2,085.0 s** (**1.24x total speedup**, **1.20x geometric mean**, **1.21x median**; **1.32x geomean / 1.39x total** on Gemini 4 Neon, peaking at **1.88x** on deep-scroll Touch UI; **1.09x geomean / 1.21x median** on Claude Opus 5.5, with one honest loss on Opus Task 3 at **0.73x**).
   - **Token and tool-call efficiency (the largest end-to-end agent win):** Arm B cut total input tokens from **17.10 M** to **10.00 M** (**1.71x fewer overall**, **1.68x geomean**; **3.18x fewer** on Gemini 4 Neon from **8.97 M** to **2.82 M**, peaking at **5.74x fewer** on Task 3 and **5.56x fewer** on Task 1), cut output tokens by **1.42x** (**229.7 k** down to **161.6 k**), and cut total tool calls by **1.26x** (**240** down to **191**).
 - **Why micro-loop gains (795x) compress into 1.20x to 1.88x end-to-end wall-clock gains:** In real LLM coding loops, model thinking and generation account for roughly **85% to 95%** of total wall clock. Hot-reload speeds up end-to-end agent work most dramatically when stateful `reload` + automatic layout/contrast/a11y `inspect` + `snapshot`/`replay` + `export-test` eliminate extra reasoning turns, throwaway verification scripts, and custom physics simulators.
+
+- **Phase 2 micro-loop and scaling gains (split stock CLI `build/alien-dev` + ACR daemon `build/alien-dev-daemon`, `batch`, `serve-mcp`, `--diff-only`, visual diffs, and `AMDP` live bridge):**
+  - Splitting the CLI client (stock `-O2`) from the resident epoll daemon (`--acr -O2`) cut per-verb CLI cycle latency by **8.7x to 29.8x** vs Phase 1's single ACR binary: **10.56 ms** (Touch, down from **314.65 ms**), **11.30 ms** (Game, down from **197.03 ms**), and **14.25 ms** (Browser, down from **91.06 ms**).
+  - Adding `alien-dev batch` cut CLI cycles further to **4.47 ms to 6.33 ms**, and native MCP (`alien-dev serve-mcp`) brought reload+inspect-diff cycles down to **2.30 ms to 3.20 ms** median across all three modes.
+  - On a **1,310 LOC / 223-function** Touch app (Experiment C1), `serve-mcp` `batch([reload, inspect(diff_only=true)])` completed in **5.22 ms** median (**1,817.1x** faster than cold `-O0` AOT driver compile at **9,491.8 ms**, **7.51x** faster than prebuilt cold relaunch at **39.25 ms**), recompiling only **1 of 223 functions** in **3.23 ms** and shrinking structured inspect payload size by **174.52x** (**125,829 B** down to **721 B**).
+  - On a **1,213 LOC / 206-function** multi-tab Touch super-app with 6 layout and state bugs (Experiment C2, 2 frontier models x 2 arms = 4 runs, **4/4** hidden oracle ALL-PASS), the iterative test-driven model (`gpt-6.3-astra`) finished **1.36x faster** (**24m 25s** vs **33m 16s**, **39% fewer tool steps**), while the analytical single-pass model (`claude-opus-5-6`) was wall-clock tied (**18m 12s** vs **17m 29s**, **0.96x**) because LLM reasoning dominated both arms.
 
 ## What We Built in Pure Alien
 
@@ -82,6 +90,31 @@ We measured **N = 20** consecutive edit-verify cycles across all three visual mo
 - **Persistent `serve-stdio` (Arm B2) vs Prebuilt Cold Relaunch (Arm A2):** **3.00x geometric mean speedup** (**1.26x** Touch, **4.92x** Game, **4.35x** Browser).
 - **Resident CLI Daemon (Arm B1, `--acr -O2`) vs Cold AOT Compile (Arm A1):** **62.1x geometric mean speedup** (**31.2x** Touch, **65.3x** Game, **117.4x** Browser).
 - **Stock non-ACR CLI Daemon comparison (measured prior to enabling `--acr` nonblocking sockets on a second Linux x86-64 test host):** Arm B1 CLI cycles ran in **21.16 ms** (Touch), **30.83 ms** (Game), and **58.36 ms** (Browser) (**365.3x geomean** vs Arm A1; **0.86x geomean** vs Arm A2), while Arm B2 `serve-stdio` ran in **10.54 ms**, **7.72 ms**, and **12.02 ms** (**1,238.1x geomean** vs Arm A1; **2.92x geomean** vs Arm A2). This isolates the exact **~10 to 70 ms per short-lived CLI process** cost of `--acr` runtime initialization and confirms that persistent `serve-stdio` JSON-RPC is strictly faster under both builds.
+
+## Experiment A (Phase 2 Refresh): Split Stock CLI + ACR Daemon, Batch RPC, MCP, and Visual/Structured Diffs
+
+Phase 2 resolved Phase 1's per-CLI `--acr` startup bottleneck by splitting the tooling into a fast stock `-O2` CLI client (`build/alien-dev`, `~2.75 ms` warm Unix-socket RPC) and a resident `--acr -O2` nonblocking epoll daemon (`build/alien-dev-daemon`), while adding single-RPC `alien-dev batch`, native JSON-RPC 2.0 MCP (`alien-dev serve-mcp`), O(1) structured scene diffs (`inspect --diff-only`), side-by-side visual diff PNGs (`capture --diff-against`), 6-frame replay filmstrips (`replay --filmstrip`), and `AMDP` live device/browser preview (`amdp-export`, `amdp-push`, `preview`).
+
+### Refreshed Micro-Loop Latencies (`N = 20` cycles x 3 modes, reload + inspect cycle)
+
+- **Touch UI (`390x844`):**
+  - Split CLI per-verb (`reload` + `inspect`): median **10.56 ms** (p95 **18.13 ms**, **29.8x faster** than Phase 1's **314.65 ms** ACR CLI cycle).
+  - Split CLI `batch` (`[{"cmd":"reload"},{"cmd":"inspect","diff_only":true}]`): median **5.83 ms** (p95 **13.10 ms**).
+  - Persistent MCP (`serve-mcp` `alien_dev_batch`): median **2.30 ms** (p95 **5.13 ms**).
+  - Structured inspect payload size: **1,437 B** full JSON vs **642 B** `--diff-only` (**2.24x** smaller on a compact 2-widget app).
+  - Visual diff capture (`capture --diff-against`): median **10.33 ms**; 6-frame `replay --filmstrip`: **28.32 ms**.
+- **AlienGame 2D (`640x360`):**
+  - Split CLI per-verb (`reload` + `inspect`): median **11.30 ms** (p95 **24.90 ms**, **17.4x faster** than Phase 1's **197.03 ms** ACR CLI cycle).
+  - Split CLI `batch`: median **4.47 ms** (p95 **5.24 ms**).
+  - Persistent MCP (`serve-mcp`): median **2.65 ms** (p95 **15.40 ms**).
+  - Structured inspect payload size: **1,185 B** full JSON vs **498 B** `--diff-only` (**2.38x** smaller).
+  - Visual diff capture (`capture --diff-against`): median **7.99 ms**; 6-frame `replay --filmstrip`: **36.47 ms**.
+- **AlienBrowser Canvas (`800x450`):**
+  - Split CLI per-verb (`reload` + `inspect`): median **14.25 ms** (p95 **50.20 ms**, **6.4x faster** than Phase 1's **91.06 ms** ACR CLI cycle).
+  - Split CLI `batch`: median **6.33 ms** (p95 **17.35 ms**).
+  - Persistent MCP (`serve-mcp`): median **3.20 ms** (p95 **16.07 ms**).
+  - Structured inspect payload size: **1,092 B** full JSON vs **648 B** `--diff-only` (**1.69x** smaller).
+  - Visual diff capture (`capture --diff-against`): median **15.64 ms**; 6-frame `replay --filmstrip`: **40.28 ms**.
 
 ## Experiment B: End-to-End Multi-Model Real Agent A/B Benchmark
 
@@ -148,6 +181,49 @@ We ran **8 matched pairs (16 independent real agent runs)** spanning **2 frontie
 - **Measured hot-reload command latency (Arm B):** Resident `alien-dev reload` + `inspect` completed in **~0.02 s to 0.06 s** with zero driver recompile.
 - **Estimated share of end-to-end wall clock:** Across the 200 s to 580 s Experiment B runs, direct build/relaunch/verify command execution represented roughly **5% to 15%** of Arm A wall clock and **< 2%** of Arm B wall clock, while **LLM reasoning and code generation accounted for 85% to 95%** of total wall time. The bulk of Arm B's **507 s** wall-clock savings and **7.10 M** input-token savings came from eliminating extra debugging turns, library-source reads, and hand-rolled test/physics harnesses.
 
+## Experiment C: Large Multi-Section App Scaling & Real Agent A/B Benchmark (1,200+ LOC, 200+ Functions)
+
+Experiment C evaluates Phase 2 `alien-dev` on larger multi-section Touch UI applications where cold compile/relaunch costs, scene-tree inspect sizes, and multi-screen navigation complexity scale up by an order of magnitude.
+
+### Experiment C1: Deterministic Multi-Function Scaling Sweep (`N = 15` hot-reload cycles per scale)
+
+Each benchmark mutates 1 card function (`render-card-0`) inside a multi-section Touch UI app (`10` cards per section) and compares cold `-O0` AOT driver compile, prebuilt cold binary relaunch + full inspect, and Phase 2 `alien-dev serve-mcp` `alien_dev_batch([reload, inspect(diff_only=true)])`:
+
+- **Small (`10` cards, `1` section, `75` LOC, `14` functions):**
+  - Cold `-O0` AOT compile: **10,159.6 ms**; Prebuilt cold relaunch + inspect: **2.24 ms** median.
+  - Phase 2 `serve-mcp` batch: **0.58 ms** median (**0.80 ms** p95; internal reload **251 us**, `recompiled_fns = 1`).
+  - Speedup: **17,566.7x** vs cold AOT, **3.87x** vs prebuilt cold relaunch.
+  - Inspect payload: **6,971 B** full vs **716 B** diff (**9.74x** byte reduction).
+- **Medium (`60` cards, `6` sections, `400` LOC, `69` functions):**
+  - Cold `-O0` AOT compile: **10,389.9 ms**; Prebuilt cold relaunch + inspect: **9.39 ms** median.
+  - Phase 2 `serve-mcp` batch: **1.81 ms** median (**3.42 ms** p95; internal reload **978 us**, `recompiled_fns = 1`).
+  - Speedup: **5,738.8x** vs cold AOT, **5.19x** vs prebuilt cold relaunch.
+  - Inspect payload: **38,061 B** full vs **719 B** diff (**52.94x** byte reduction).
+- **Large (`200` cards, `20` sections, `1,310` LOC, `223` functions):**
+  - Cold `-O0` AOT compile: **9,491.8 ms**; Prebuilt cold relaunch + inspect: **39.25 ms** median.
+  - Phase 2 `serve-mcp` batch: **5.22 ms** median (**9.87 ms** p95; internal reload **3,225 us**, `recompiled_fns = 1`).
+  - Speedup: **1,817.1x** vs cold AOT, **7.51x** vs prebuilt cold relaunch.
+  - Inspect payload: **125,829 B** full vs **721 B** diff (**174.52x** byte reduction).
+- **Scaling takeaway:** Prebuilt cold relaunch time grew **17.5x** (`2.24 ms -> 39.25 ms`) and full inspect JSON grew **18.1x** (`6.97 KB -> 125.8 KB`) across the `10 -> 200` card sweep. Incremental Touch `AMDP` recompilation kept `recompiled_fns = 1` across all scales, widening the speedup over prebuilt cold relaunch from **3.87x** to **7.51x**, while `--diff-only` kept the inspect payload flat at **~720 B** (**174.52x** smaller at 200 cards, saving ~30k context tokens per inspect turn for LLM agents).
+
+### Experiment C2: Real Multi-Model Agent A/B on 1,213-LOC Multi-Tab Operations Super-App
+
+We ran **2 matched pairs (4 independent real agent runs)** spanning **2 frontier models** (`gpt-6.3-astra` and `claude-opus-5-6`) on a **1,213-line, 206-function** multi-screen Touch UI super-app (`180` cards across `18` sections, `Feed` and `Alerts` tabs, and a `Modal` overlay) containing 6 bugs (dead `Alerts` tab handler `99`, truncated header text `TEXT_TRUNCATED`, Feed card #002 `CLIPPED_VIEWPORT`, Alerts card #092 `30 px` `SMALL_TOUCH_TARGET`, `Like` resetting `tab = 0`, and modal `Close` leaving `modal = 1`), plus a standalone `regression_test.aln` deliverable verified by a hidden oracle:
+
+- **Hidden Oracle Strict ALL-PASS Rate:** **4/4 (100%)** across both models and both arms, with every arm's standalone `regression_test.aln` also exiting `0`.
+- **Pair 1 (`gpt-6.3-astra`, iterative test-driven workflow):**
+  - Control Arm A (no `alien-dev`, `alien-run` + `run_cold.aln`): **33m 16s** (**1,996 s**), **62** tool steps (compiled and debugged 4 throwaway `.aln` probes plus a hand-written regression harness), **8** app lines changed, hidden oracle **PASS (6/6)**.
+  - Treatment Arm B (Phase 2 `alien-dev`): **24m 25s** (**1,465 s**), **38** tool steps (used live `start`/`inspect`/`input tap`/`export-test` directly, strengthening the exported tape with per-step assertions), **8** app lines changed, hidden oracle **PASS (6/6)**.
+  - Delta: **1.36x faster wall clock** (saving **8m 51s / 26.6%**), **38.7% fewer tool steps** (**38** vs **62**).
+- **Pair 2 (`claude-opus-5-6`, analytical single-file workflow):**
+  - Control Arm A (no `alien-dev`, `alien-run` + `run_cold.aln`): **17m 29s** (**1,049 s**), **15** tool steps, **6** app lines changed, hidden oracle **PASS (6/6)**.
+  - Treatment Arm B (Phase 2 `alien-dev`): **18m 12s** (**1,092 s**), **17** tool steps (also ran live negative-control mutation checks against the exported tape), **6** app lines changed, hidden oracle **PASS (6/6)**.
+  - Delta: **0.96x wall clock** (statistically tied, **+43 s / +4.1%**), **17** vs **15** tool steps.
+- **Experiment C2 behavioral findings and honest caveats:**
+  - Consistent with Experiment B, `alien-dev` produces the biggest end-to-end speedup (**1.36x**, **-39% steps**) when an agent relies on iterative live probing and negative-control testing (`gpt-6.3-astra`), whereas when a model solves a single-file app analytically in one pass (`claude-opus-5-6`), LLM thinking time (~17 min) dominates both arms.
+  - Both Arm B agents independently observed that `alien-dev export-test` currently emits assertions only on the final frame of a recorded tape, prompting both to add per-turn intermediate state assertions manually to catch transient modal open/close regressions. Adding `export-test --assert-every-turn` is a high-ROI follow-up.
+  - All 4 runs independently spotted that the synthetic benchmark generator passed `make-style` bounds in `(w h min-w min-h max-w max-h)` order instead of runtime `(w h min-w max-w min-h max-h)` order, which caused the runtime to render card #092's button taller than declared and required static comparison in addition to runtime lint to verify the 30 px declaration fix.
+
 ## Qualitative Behavioral Findings Across All 16 Runs
 
 - **Deep-scroll stateful UI debugging (`Task 1`):** Arm B (`gemini_t1_armB`) scrolled to `y = 1200`, opened the modal once, inspected all **48** lint warnings at that exact deep state, edited `feed_app.aln`, hot-reloaded (`incremental-mir`, **4** functions recompiled) without losing `scroll = 1200` or `modal-open = 1`, saw `lint_count` drop `48 -> 0` immediately, and used `export-test` as its regression scaffold. Arm A (`gemini_t1_armA`) spent **20** `read` calls and **4.19 M** input tokens studying Touch layout internals and hand-debugging a custom verification script (**1.88x slower**).
@@ -164,6 +240,9 @@ We ran **8 matched pairs (16 independent real agent runs)** spanning **2 frontie
 
 ## Recommendations and Next Steps
 
-- **Expose `alien-dev serve-stdio` as a persistent MCP or harness tool:** Eliminates per-verb CLI fork/ACR startup overhead, bringing every agent edit-inspect-capture cycle down to **9 to 27 ms** (**795x** faster than cold AOT) with direct structured JSON and inline PNG/GIF feedback.
-- **Guide agents to batch checks and trust `export-test`:** Adding concise agent guidance recommending `serve-stdio` (or batched checks) and using `export-test` directly avoids firing 100+ separate CLI processes or rewriting an already-exported regression test.
-- **Extend live device/browser mirroring (`--mirror`):** The current private `0600` `--mirror` snapshot directory already supports watching `frame.png` + `inspect.json` live during agent iteration; pairing it with Web/Wasm32, iOS Simulator, and Android emulator live preview lets developers watch agents hot-reload UIs in real time.
+- **Completed in Phase 2 (`9b1b2c45`):**
+  - Split stock `-O2` CLI (`build/alien-dev`) and resident `--acr -O2` epoll daemon (`build/alien-dev-daemon`), cutting CLI cycles by **6.4x to 29.8x**.
+  - Added single-RPC `alien-dev batch`, native JSON-RPC 2.0 MCP (`alien-dev serve-mcp`), O(1) structured `--diff-only` inspect (**174.52x** payload reduction at 200 cards), side-by-side visual diff PNGs (`capture --diff-against`), 6-frame replay filmstrips (`replay --filmstrip`), and `AMDP` live Web/iOS/Android preview (`amdp-export`, `amdp-push`, `preview`).
+- **Next high-ROI follow-ups (Phase 3):**
+  - Add `export-test --assert-every-turn` so exported regression tests automatically check typed state and `lint_count == 0` at every intermediate tap/step (directly addressing the gap flagged by both Arm B agents in Experiment C2).
+  - Add multi-file project hot-reload watching (`--watch-dir`) so multi-module Alien workspaces trigger automatic incremental reloads without explicit per-file CLI commands.
