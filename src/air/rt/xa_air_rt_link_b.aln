@@ -120,7 +120,7 @@
     ((let ((nm (car refs)))
        (and (stringp nm) (fx>= (len nm) 8) (string-eq-at nm 0 "rt_")
             (xa-set-has nm
-              " rt_intern_buf rt_intern_buf_ptr rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_str_range_to_sym_raw rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest ")))
+              " rt_intern_buf rt_intern_buf_ptr rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_str_range_to_sym_raw rt_b_parse_lisp rt_clo_parse_lisp rt_b_try_parse_lisp rt_clo_try_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest rt_wire_decode rt_clo_wire_decode rt_b_eval rt_clo_eval ")))
      t)
     (t (xa-air-rt-refs-use-sym-p (cdr refs)))))
 
@@ -131,9 +131,25 @@
     ((let ((nm (car refs)))
        (and (stringp nm) (fx>= (len nm) 8) (string-eq-at nm 0 "rt_")
             (xa-set-has nm
-              " rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_str_range_to_sym_raw rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest ")))
+              " rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_str_range_to_sym_raw rt_b_parse_lisp rt_clo_parse_lisp rt_b_try_parse_lisp rt_clo_try_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest rt_wire_decode rt_clo_wire_decode rt_b_eval rt_clo_eval ")))
      t)
     (t (xa-air-rt-refs-use-hot-sym-p (cdr refs)))))
+
+;; True when any symbol in `refs` can populate per-thread R1 library handles (`TC+73696`).
+(def xa-air-rt-refs-use-hnd-p (refs)
+  (cond
+    ((null refs) nil)
+    ((let ((nm (car refs)))
+       (and (stringp nm) (or (equal nm "rt_ffi_handle_new") (equal nm "rt_clo_ffi_handle_new"))))
+     t)
+    (t (xa-air-rt-refs-use-hnd-p (cdr refs)))))
+
+;; Append R1 library handle-scanner noop aliases onto `acc` when `hnd-p` is nil.
+(def xa-air-rt-append-nohnd-alts (hnd-p acc)
+  (if hnd-p acc
+    (cons '("rt_w1s_gc_scan_hnd_minor" . "rt_freeze_noop")
+      (cons '("rt_w1s_gc_scan_hnd_2gen" . "rt_freeze_noop")
+        (cons '("rt_w1s_fwd_hnd" . "rt_freeze_noop") acc)))))
 
 ;; True when any symbol in `refs` can create an `ext-bytes` or `mut-bytes` handle (including host-registered `--lib` views).
 (def- xa-air-rt-refs-use-eb-p (refs)
@@ -268,7 +284,7 @@
     (t (xa-air-rt-append-dc-alts-impl cmod r1 r2 no-ext-big-p lib-p acc))))
 
 ;; Append closed-world generic-CLI zero-arity and scalar-result aliases onto `acc`.
-(def- xa-air-rt-append-cli-zero-alts (u-all cmod cli-main-p all-zero-p has-repl-p scalar-p cli-args-p ubits acc)
+(def- xa-air-rt-append-cli-zero-alts (u-all cmod cli-main-p all-zero-p has-repl-p scalar-p no-ret-pair-p cli-args-p ubits acc)
   (let* ((a0 (if (or cli-main-p has-repl-p) acc (cons '("rt_cli_run_repl" . "rt_err_arity") acc)))
          (a1 (if (or cli-main-p (not all-zero-p))
                a0
@@ -302,7 +318,7 @@
     (cond
       ((and (not cli-main-p) all-zero-p scalar-p)
        (cons '("rt_cli_emit_result" . "rt_cli_emit_result_scalar") a1))
-      ((and (not cli-main-p) (xa-air-m4b-exports-no-ret-pair-p cmod))
+      ((and (not cli-main-p) no-ret-pair-p)
        (cons '("rt_cli_emit_result" . "rt_cli_emit_result_nopair") a1))
       (t a1))))
 
@@ -311,19 +327,29 @@
   (cond ((null quos) nil) ((xa-qs-static-p (cdr (car quos))) t) (t (xa-qs-any-static-p (cdr quos)))))
 
 ;; Build symbol-interning and lazy-bucket aliases for standalone ELFs.
-(def- xa-air-rt-elf-sym-alts (no-sym-p st-sym-p daemon-p ubits u-both extra-roots cmod a3e)
+(def- xa-air-rt-elf-sym-alts (no-sym-p st-sym-p no-dyn-sym-p daemon-p ubits u-both extra-roots cmod a3e)
   (cond
     (no-sym-p
      (let ((s0 (cons '("rt_intern_buf" . "rt_intern_t_only")
-                 (cons '("rt_intern_init" . "rt_intern_t_only")
-                   (cons '("rt_w1s_gc_sweep_syms_2gen" . "rt_freeze_noop")
-                     (cons '("rt_sym_cache_clr" . "rt_freeze_noop")
-                       (cons '("rt_w2p_sym_young_clear" . "rt_freeze_noop") a3e)))))))
+                 (cons '("rt_intern_buf_ptr" . "rt_intern_t_only")
+                   (cons '("rt_intern_init" . "rt_intern_t_only")
+                     (cons '("rt_w1s_gc_sweep_syms_2gen" . "rt_freeze_noop")
+                       (cons '("rt_sym_cache_clr" . "rt_freeze_noop")
+                         (cons '("rt_w2p_sym_young_clear" . "rt_freeze_noop") a3e))))))))
        (if (and (not daemon-p) (fx= (fxand ubits 1024) 0)
                 (not (xa-air-rt-refs-use-hash-p u-both))
                 (not (xa-air-rt-refs-use-hash-p extra-roots)))
          (cons '("rt_w1s_init_heap" . "rt_w1s_map_nursery") s0)
          s0)))
+    (no-dyn-sym-p
+     (cons '("rt_intern_init" . "rt_st_intern_init")
+       (cons '("rt_w1s_init_heap" . "rt_w1s_init_heap_st")
+         (cons '("rt_intern_buf" . "rt_st_intern_init")
+           (cons '("rt_intern_buf_ptr" . "rt_st_intern_init")
+             (cons '("rt_w2p_sym_ensure" . "rt_lib_stop_threads_nopar")
+               (cons '("rt_w2p_sym_drain_find" . "rt_lib_stop_threads_nopar")
+                 (cons '("rt_sym_cache_clr" . "rt_freeze_noop")
+                   (cons '("rt_w2p_sym_young_clear" . "rt_freeze_noop") a3e)))))))))
     (st-sym-p
      (let ((s1 (cons '("rt_intern_buf" . "rt_st_intern_buf_ptr")
                  (cons '("rt_intern_buf_ptr" . "rt_st_intern_buf_ptr")
@@ -436,14 +462,22 @@
          (scalar-p (and (not par-p) (not try-p) (not clo-p) (not arena-p) no-consts
                         (fx= (fxand ubits 16383) 0) (fx= (fxand ubits 16384) 0)
                         (xa-air-rt-cli-min-u-refs-ok-p u-both)))
-         (a3e (xa-air-rt-append-cli-zero-alts u-both cmod cli-main-p all-zero-eff has-repl-p scalar-p cli-args-p ubits a3d))
+         (no-ret-pair-p (and (not cli-main-p) (or (and all-zero-eff scalar-p) (xa-air-m4b-exports-no-ret-pair-p cmod))))
+         (a3e (xa-air-rt-append-cli-zero-alts u-both cmod cli-main-p all-zero-eff has-repl-p scalar-p no-ret-pair-p cli-args-p ubits a3d))
          (no-sym-p (and (not par-p) (not try-p) (or cli-main-p all-zero-eff)
                         (not (null cmod)) (null (xa-cmod-xcmsymord cmod))
                         (not (xa-air-rt-refs-use-sym-p u-both))))
          (st-sym-p (and (not no-sym-p) (not par-p) (not (xa-air-rt-refs-use-hot-sym-p u-both))))
-         (a3f0 (xa-air-rt-elf-sym-alts no-sym-p st-sym-p daemon-p ubits u-both extra-roots cmod a3e))
+         (no-dyn-sym-p (and st-sym-p (not try-p) (not daemon-p) (not (null cmod))
+                            (or cli-main-p (and all-zero-eff no-ret-pair-p))
+                            (fx= (fxand ubits0 16384) 0) (fx= (fxand ebits 16384) 0)
+                            (not (xa-air-rt-in-list-p "rt_w2s_jit_cli_exec" extra-roots))))
+         (a3f0 (xa-air-rt-elf-sym-alts no-sym-p st-sym-p no-dyn-sym-p daemon-p ubits u-both extra-roots cmod a3e))
+         (hnd-p (or (xa-air-rt-refs-use-hnd-p u-both) (xa-air-rt-refs-use-hnd-p extra-roots)))
+         (acr-p (or (xa-air-rt-refs-use-acr-p u-both) (xa-air-rt-refs-use-acr-p extra-roots)))
+         (a3f1 (xa-air-rt-append-nohnd-alts hnd-p (if acr-p a3f0 (cons '("rt_w2s_alloc_acr_large" . "rt_lib_stop_threads_nopar") a3f0))))
          (a3f (cons '("rt_w1s_gc_scan_mod_list_minor" . "rt_freeze_noop")
-                (cons '("rt_w1s_gc_scan_mod_list_2gen" . "rt_freeze_noop") a3f0)))
+                (cons '("rt_w1s_gc_scan_mod_list_2gen" . "rt_freeze_noop") a3f1)))
          (a3g (cond
                 ((or par-p (not no-qs)) a3f)
                 ((and no-consts scalar-p) (cons '("rt_freeze_const_globals" . "rt_freeze_noop") a3f))
@@ -464,7 +498,7 @@
              (a4 (cond
                    ((fx= (fxand bits 1) 0) (xa-append-fast (xa-air-rt-no-flt-elf-alts) a3i))
                    ((and (fx= (fxand ubits 1) 0) (xa-air-m4b-exports-no-arg-flt-p cmod))
-                    (cons '("rt_f64_parse_str" . "rt_f64_parse_str_diet")
+                    (cons '("rt_f64_parse_str" . "rt_f64_parse_box0")
                       (xa-append-fast (xa-air-rt-no-flt-except-parse-alts) a3i)))
                    ((fx= (fxand ubits 1) 0)
                     (cons '("rt_f64_parse_str" . "rt_f64_parse_str_diet")
@@ -655,10 +689,14 @@
                          (cons '("rt_w1s_rem_compact" . "rt_lib_stop_threads_nopar") a2b1)))))
              (if (or arena-p rem-fast-p) r0 (cons '("rt_rem_slot" . "rt_rem_slot_nomut") r0))))
          (a2c0 (if (or lib-p has-ffi par-p try-p) a2b (cons '("rt_fatal_str" . "rt_fatal_str_plain") a2b)))
+         (acr-p (or (xa-air-rt-refs-use-acr-p u-refs) (xa-air-rt-refs-use-acr-p extra-roots)))
+         (a2c1 (xa-air-rt-append-nohnd-alts
+                 (or all-val-p (xa-air-rt-refs-use-hnd-p u-refs) (xa-air-rt-refs-use-hnd-p extra-roots))
+                 (if acr-p a2c0 (cons '("rt_w2s_alloc_acr_large" . "rt_lib_stop_threads_nopar") a2c0))))
          (a2c (if (xa-air-rt-in-list-p "rt_lib_shared_init_mod" extra-roots)
-                a2c0
+                a2c1
                 (cons '("rt_w1s_gc_scan_mod_list_minor" . "rt_freeze_noop")
-                  (cons '("rt_w1s_gc_scan_mod_list_2gen" . "rt_freeze_noop") a2c0))))
+                  (cons '("rt_w1s_gc_scan_mod_list_2gen" . "rt_freeze_noop") a2c1))))
          (flt-p (or ffi-flt-p (not (fx= (fxand bits0 1) 0)) (xa-cmod-has-static-f64-p cmod)))
          (bits (if flt-p (fxor bits0 1) bits0))
          (no-consts (and (not (null cmod)) (null (xa-cmod-xcmsymord cmod))
@@ -1379,12 +1417,14 @@
            (xa-air-rt-scalar-ty-p (cdr (cdr thit)))
            (xa-air-rt-all-scalar-tys-p (car (cdr thit)))))))
 
-;; Record lowercased parameter or binder symbol names from `vs` (plain symbols or `(var ...)` pairs) into `m`.
+;; Record lowercased parameter or binder symbol names from `vs` (plain symbols, `(var ...)` pairs, or dotted rest) into `m`.
 (def- xa-air-rt-kara-bind-vars (vs m)
-  (if (not (pairp vs)) m
-    (let* ((it (car vs))
-           (sy (cond ((symbolp it) it) ((and (pairp it) (symbolp (car it))) (car it)) (t nil))))
-      (xa-air-rt-kara-bind-vars (cdr vs) (if (null sy) m (xa-sb-put (string-downcase (str sy)) t m))))))
+  (cond
+    ((symbolp vs) (xa-sb-put (string-downcase (str vs)) t m))
+    ((not (pairp vs)) m)
+    (t (let* ((it (car vs))
+              (sy (cond ((symbolp it) it) ((and (pairp it) (symbolp (car it))) (car it)) (t nil))))
+         (xa-air-rt-kara-bind-vars (cdr vs) (if (null sy) m (xa-sb-put (string-downcase (str sy)) t m)))))))
 
 ;; Scan expression worklist `stk` for BigInt-growing ops (`*`/`+`/`-`) and non-scalar-sig user calls.
 ;; Rejects any local/parameter variable call (including `let`-bound lambdas and shadowed builtins) or unknown head.
@@ -1616,6 +1656,114 @@
                 (string-eq-at nm 0 "rt_b_xa_jit"))))
      nil)
     (t (xa-air-rt-no-big-grow-refs-p (cdr refs)))))
+
+;; Return the last element of a proper non-empty list, or `nil`.
+(def- xa-air-rt-last-expr (xs)
+  (cond ((not (pairp xs)) nil) ((not (pairp (cdr xs))) (car xs)) (t (xa-air-rt-last-expr (cdr xs)))))
+
+;; Push tail expressions of `cond` clauses `cls` onto strict-bool worklist `stk`; returns `(cons ok stk)`.
+(def- xa-air-rt-sbool-push-cond (cls lvars stk)
+  (cond
+    ((null cls) (cons t stk))
+    ((not (pairp cls)) (cons nil nil))
+    (t (let ((cl (car cls)))
+         (if (or (not (pairp cl)) (not (xa-air-proper-list-p cl)))
+           (cons nil nil)
+           (let ((te (if (pairp (cdr cl)) (xa-air-rt-last-expr (cdr cl)) (car cl))))
+             (xa-air-rt-sbool-push-cond (cdr cls) lvars (cons (cons te lvars) stk))))))))
+
+;; Push tail expressions of `case` arms `cls` onto strict-bool worklist `stk`; returns `(cons ok stk)`.
+(def- xa-air-rt-sbool-push-case (cls lvars stk)
+  (cond
+    ((null cls) (cons t stk))
+    ((not (pairp cls)) (cons nil nil))
+    (t (let ((cl (car cls)))
+         (if (or (not (pairp cl)) (not (xa-air-proper-list-p cl)))
+           (cons nil nil)
+           (let ((te (if (pairp (cdr cl)) (xa-air-rt-last-expr (cdr cl)) nil)))
+             (xa-air-rt-sbool-push-case (cdr cls) lvars (cons (cons te lvars) stk))))))))
+
+;; Push every expression in proper list `es` onto strict-bool worklist `stk` under `lvars`; returns `(cons ok stk)`.
+(def- xa-air-rt-sbool-push-all (es lvars stk)
+  (cond
+    ((null es) (cons t stk))
+    ((not (pairp es)) (cons nil nil))
+    (t (xa-air-rt-sbool-push-all (cdr es) lvars (cons (cons (car es) lvars) stk)))))
+
+;; True when `(s args)` is a verified runtime boolean predicate call with exact matching arity (always returns `t`/`nil`).
+(def- xa-air-rt-sbool-builtin-p (s args)
+  (let ((ac (xa-kv-code s
+              " null:1 not:1 pairp:1 numberp:1 integerp:1 fixnump:1 stringp:1 symbolp:1 vecp:1 pvecp:1 mapp:1 pidp:1 slicep:1 f64p:1 i64-vecp:1 f64-vecp:1 f32-vecp:1 i32-vecp:1 u8-vecp:1 strbufp:1 ext-bytes-p:1 mut-bytes-p:1 functionp:1 futurep:1 secret-slot-live-p:1 eq:2 equal:2 map-has:2 has:2 slice-eq:2 ext-bytes-eq:2 string-eq-at:3 bytes-span-eq:3 ext-bytes-eq-str-at:3 u8-vec-eq-range:5 fx=:2 fx<:2 fx>:2 fx<=:2 fx>=:2 f64=:2 f64<:2 f64>:2 =:2 <:2 >:2 <=:2 >=:2 ")))
+    (and (fx>= ac 49) (fx<= ac 57) (xa-air-proper-list-p args) (fx= (xa-list-len args) (fx- ac 48)))))
+
+;; Tail-recursive strict-boolean tail-expression verifier over worklist `stk` (`(expr . lvars)` items).
+;; Returns `(cons t seen1)` iff every reachable tail value is provably `t` or `nil` (never a pair), else `(cons nil seen)`.
+(def- xa-air-rt-sbool-loop (stk funs seen)
+  (if (null stk)
+    (cons t seen)
+    (let* ((it (car stk)) (e (car it)) (lvars (cdr it)) (rem (cdr stk)))
+      (cond
+        ((or (null e) (and (eq e t) (not (xa-sb-has-p "t" lvars)))) (xa-air-rt-sbool-loop rem funs seen))
+        ((or (not (pairp e)) (not (symbolp (car e)))) (cons nil seen))
+        (t (let* ((s0 (string-downcase (str (car e))))
+                  (s (if (and (fx>= (len s0) 7) (equal (sub s0 0 7) "__xa_b_")) (sub s0 7 (len s0)) s0))
+                  (args (cdr e)))
+             (cond
+               ((and (equal s0 s) (xa-sb-has-p s lvars)) (cons nil seen))
+               ((equal s "if")
+                (if (not (and (xa-air-proper-list-p args) (pairp args) (pairp (cdr args))
+                              (or (null (cdr (cdr args))) (null (cdr (cdr (cdr args)))))))
+                  (cons nil seen)
+                  (let* ((thn (nth 1 args))
+                         (els (if (pairp (cdr (cdr args))) (nth 2 args) nil)))
+                    (xa-air-rt-sbool-loop (cons (cons thn lvars) (cons (cons els lvars) rem)) funs seen))))
+               ((equal s "cond")
+                (let ((r (xa-air-rt-sbool-push-cond args lvars rem)))
+                  (if (car r) (xa-air-rt-sbool-loop (cdr r) funs seen) (cons nil seen))))
+               ((and (equal s "case") (pairp args))
+                (let ((r (xa-air-rt-sbool-push-case (cdr args) lvars rem)))
+                  (if (car r) (xa-air-rt-sbool-loop (cdr r) funs seen) (cons nil seen))))
+               ((equal s "and")
+                (cond
+                  ((not (xa-air-proper-list-p args)) (cons nil seen))
+                  ((null args) (xa-air-rt-sbool-loop rem funs seen))
+                  (t (xa-air-rt-sbool-loop (cons (cons (xa-air-rt-last-expr args) lvars) rem) funs seen))))
+               ((equal s "or")
+                (let ((r (xa-air-rt-sbool-push-all args lvars rem)))
+                  (if (car r) (xa-air-rt-sbool-loop (cdr r) funs seen) (cons nil seen))))
+               ((or (equal s "progn") (equal s "with-arena"))
+                (if (not (xa-air-proper-list-p args)) (cons nil seen)
+                  (xa-air-rt-sbool-loop (cons (cons (xa-air-rt-last-expr args) lvars) rem) funs seen)))
+               ((and (or (equal s "let") (equal s "let*")) (pairp args)
+                     (xa-air-proper-list-p args) (xa-air-proper-list-p (car args)))
+                (let ((lv1 (xa-air-rt-kara-bind-vars (car args) lvars)))
+                  (xa-air-rt-sbool-loop (cons (cons (xa-air-rt-last-expr (cdr args)) lv1) rem) funs seen)))
+               ((and (or (equal s "bind") (equal s "mv-let")) (pairp args) (pairp (cdr args))
+                     (xa-air-proper-list-p args) (xa-air-proper-list-p (car args)))
+                (let ((lv1 (xa-air-rt-kara-bind-vars (car args) lvars)))
+                  (xa-air-rt-sbool-loop (cons (cons (xa-air-rt-last-expr (cdr (cdr args))) lv1) rem) funs seen)))
+               ;; Consult user module definitions BEFORE builtins so shadowed predicate names fail closed.
+               ((and (equal s0 s) (xa-sb-has-p s funs))
+                (if (xa-sb-has-p s seen)
+                  (xa-air-rt-sbool-loop rem funs seen)
+                  (let* ((rec (xa-sb-get-val s funs))
+                         (lv1 (xa-air-rt-kara-bind-vars (if (pairp rec) (nth 2 rec) nil) (map)))
+                         (bdy (if (pairp rec) (nth 3 rec) nil)))
+                    (if (not (xa-air-proper-list-p bdy))
+                      (cons nil seen)
+                      (xa-air-rt-sbool-loop (cons (cons (xa-air-rt-last-expr bdy) lv1) rem) funs (xa-sb-put s t seen))))))
+               ((xa-air-rt-sbool-builtin-p s args) (xa-air-rt-sbool-loop rem funs seen))
+               (t (cons nil seen)))))))))
+
+;; Memoized strict-bool verifier returning `(cons ok seen1)` across all module exports in O(M + N) total visits.
+(def xa-air-rt-fn-strict-bool-memo (nm funs seen)
+  (if (xa-sb-has-p nm seen)
+    (cons t seen)
+    (let ((rec (xa-sb-get-val nm funs)))
+      (if (or (not (pairp rec)) (not (xa-air-proper-list-p (nth 3 rec))))
+        (cons nil seen)
+        (let ((lv (xa-air-rt-kara-bind-vars (nth 2 rec) (map))))
+          (xa-air-rt-sbool-loop (list (cons (xa-air-rt-last-expr (nth 3 rec)) lv)) funs (xa-sb-put nm t seen)))))))
 
 ;; Static reachability body of `xa-air-rt-append-dc-alts` for non-`-Os` builds with no quoted BigInts or parallelism.
 (def- xa-air-rt-append-dc-alts-impl (cmod r1 r2 no-ext-big-p lib-p acc)
@@ -1995,11 +2143,14 @@
                          (call-void "rt_rem_slot" slot (val->i64 val_v)))
                        (ret v)))))) a2))))
 
-;; Standalone non-JIT ELF alt map: appends `xa-air-rt-no-arena-slab-elf-alts` when `with-arena` is unreachable.
+;; Standalone non-JIT ELF alt map: appends `xa-air-rt-no-arena-slab-elf-alts` and handle-scanner noops when unused.
 (def xa-air-rt-standalone-jit-alts-for (u-refs u-all roots)
-  (if (or (xa-air-rt-refs-use-arena-p u-refs) (xa-air-rt-refs-use-arena-p u-all) (xa-air-rt-refs-use-arena-p roots))
-    (xa-air-rt-standalone-jit-alts)
-    (xa-append-fast (xa-air-rt-no-arena-slab-elf-alts) (xa-air-rt-standalone-jit-alts))))
+  (let ((a0 (if (or (xa-air-rt-refs-use-arena-p u-refs) (xa-air-rt-refs-use-arena-p u-all) (xa-air-rt-refs-use-arena-p roots))
+              (xa-air-rt-standalone-jit-alts)
+              (xa-append-fast (xa-air-rt-no-arena-slab-elf-alts) (xa-air-rt-standalone-jit-alts)))))
+    (xa-air-rt-append-nohnd-alts
+      (or (xa-air-rt-refs-use-hnd-p u-refs) (xa-air-rt-refs-use-hnd-p u-all) (xa-air-rt-refs-use-hnd-p roots))
+      a0)))
 
 ;; Collect every `(with-arena ...)` body expression list reachable anywhere inside `stk` (skips quoted literals).
 (def- xa-air-rt-collect-arena-bodies (stk acc)

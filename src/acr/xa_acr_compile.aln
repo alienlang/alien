@@ -801,7 +801,8 @@
          (sst2a (nth 1 rpr))
          (sst2 (list (car sst2a)
                      (xa-m4b-apply-zero-stub-lbls
-                       (xa-append-fast (xa-air-rt-no-arena-slab-elf-alts) (xa-air-rt-nonjit-sb-alts))
+                       (xa-append-fast (xa-air-rt-no-arena-slab-elf-alts)
+                         (xa-air-rt-append-nohnd-alts nil (xa-air-rt-nonjit-sb-alts)))
                        (nth 1 sst2a))
                      (nth 2 sst2a)))
          (bclo-refs (xa-air-m4b-merge-bclos bclo-refs0
