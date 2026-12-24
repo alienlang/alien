@@ -1,0 +1,339 @@
+;;; tests/ml/core/m12_rt_verb_bounds_test.aln -- Line and verb framing bounds for the ML runtime daemon.
+;;;
+;;; The socket keeps one line cap for every verb (RT_MAX_LINE_BYTES, LF included). A big-extension
+;;; family prefix such as L3_ only routes a validated verb to the handlers that may need the
+;;; 64 KiB reply buffer, so this suite checks the two bounds where a client can see them: verbs
+;;; are [A-Z][A-Z0-9_]*, at most 64 bytes, and never end in an underscore, while exact handlers
+;;; still refuse prefix spoofs and legitimate lines still fit right up to the cap. Error precedence
+;;; matters as much as the bounds: a malformed verb mid-staged-upload must still abort and poison
+;;; the torn in-place update, an over-limit EXT_MULTI op stays ERR_INVALID_ARG, and a malformed
+;;; SHM_* token over the raw FFI RPC is ERR_PARSE rather than ERR_UNSUPPORTED.
+;;;
+;;; Run from the repo root, using ALIEN_ML_RT_BIN when the runner supplies a shared daemon, or
+;;; ALIEN_ML_VERB_BOUNDS_ASAN=1 to build and test the ASan+UBSan daemon instead. Set
+;;; ALIEN_ML_RT_LIB_DIR to a directory holding a freshly built libalien_ml_rt.so to also run the
+;;; linked FFI driver (tests/ml/m13_ffi_inproc_rt_test.aln builds that library and always runs it):
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/core/m12_rt_verb_bounds_test.aln --run main
+
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+(import result :as r)
+(import ml.runtime_build :as rb)
+(import ml.runtime_bulk :as bulk)
+(import ml_core_pure_helpers :only (check))
+
+;; The socket line cap from rt_common.h, LF included.
+(def- max-line () -> i64 16777216)
+
+;; Sends wire as one write and returns the reply line without its LF.
+(def- rpc! ((fd i64) (label str) (wire str)) -> str (!net !try)
+  (let ((wr (xa-try (lambda () (unix-write-bounded fd wire 60000)))))
+    (check (cat label ": write failed: " (str (at wr 1))) (and (eq (at wr 0) 'ok) (not (null (at wr 1)))))
+    (let ((rd (xa-try (lambda () (unix-read-line-bounded fd 16777216 60000)))))
+      (check (cat label ": read failed: " (str (at rd 1)))
+             (and (eq (at rd 0) 'ok) (stringp (at rd 1))))
+      (s/rstrip-nl (at rd 1)))))
+
+;; Sends wire and requires want in the reply, naming the whole reply when it is missing.
+(def- expect! ((fd i64) (label str) (wire str) (want str)) -> str (!net !try)
+  (let ((reply (rpc! fd label wire)))
+    (check (cat label ": wanted " want ", got " reply) (s/contains reply want))
+    reply))
+
+;; Runs (label wire want) cases in order on one connection.
+(def- run-cases! ((fd i64) (cases (list (list str)))) -> bool (!net !try)
+  (if (null cases)
+    t
+    (let ((c (car cases)))
+      (expect! fd (nth 0 c) (nth 1 c) (nth 2 c))
+      (run-cases! fd (cdr cases)))))
+
+;; A verb of exactly n bytes in the L3 family, or a shorter prefix of it when n is below three.
+(def- l3-verb ((n i64)) -> str
+  (if (fx>= n 3) (cat "L3_" (s/repeat "A" (fx- n 3))) (sub "L3_" 0 n)))
+
+;; Sweeps every verb length around the cap: a bare prefix and anything over 64 bytes is malformed,
+;; while the lengths in between reach the exact L3 handler and are refused there as unknown.
+(def- sweep-lengths! ((fd i64) (n i64)) -> bool (!net !try)
+  (if (fx> n 130)
+    t
+    (let ((want (cond ((fx< n 3) "ERR_PARSE unknown verb")
+                      ((or (fx= n 3) (fx> n 64)) "malformed or overlong verb")
+                      (t "unknown L3 verb"))))
+      (expect! fd (cat "verb length " (str n)) (cat "V1 7 " (l3-verb n) "\n") want)
+      (sweep-lengths! fd (fx+ n 1)))))
+
+;; Puts each hostile byte in turn inside an otherwise well-formed big verb. Bytes that end or
+;; corrupt the line itself get the framing error; the rest get the verb error.
+(def- sweep-bad-bytes! ((fd i64) (bs (list i64))) -> bool (!net !try)
+  (if (null bs)
+    t
+    (let* ((b (car bs))
+           (want (cond ((fx= b 0) "NUL byte not allowed")
+                       ((fx= b 13) "CR not allowed")
+                       (t "malformed or overlong verb"))))
+      (expect! fd (cat "verb byte " (str b))
+               (cat "V1 7 L3_PRE" (bytes-byte b) "PARE\n") want)
+      (sweep-bad-bytes! fd (cdr bs)))))
+
+;; Ordinary, legitimate and hostile requests that must all leave the same connection usable.
+(def- verb-cases () -> (list (list str))
+  (let ((bad "malformed or overlong verb")
+        (unk "ERR_PARSE unknown verb")
+        (hdr "expected V1 <req_id> <VERB>"))
+    (list
+      (list "ping" "V1 1 PING\n" "OK 1 PONG")
+      (list "big verb, LF delimiter" "V1 2 SAFETENSORS_STAT\n" "OK 2 open_files=0")
+      (list "big verb, space delimiter" "V1 3 SAFETENSORS_STAT   \n" "OK 3 open_files=0")
+      (list "big verb, tab delimiters" (cat "V1" (bytes-byte 9) "4" (bytes-byte 9) "SAFETENSORS_STAT\n")
+            "OK 4 open_files=0")
+      (list "longest verb in the tree" "V1 5 DN_ADD_GATED_SHARED_ZCRMSNORM_BF16\n" "expects 11 arguments")
+      (list "leading whitespace still frames" "   V1 6 PING\n" "OK 6 PONG")
+      ;; Exact handlers, not the family prefix, decide what runs.
+      (list "big spoof, suffix" "V1 7 L3_PREPAREX\n" "unknown L3 verb")
+      (list "big spoof, extra word" "V1 7 SAFETENSORS_STATEXTRA\n" "unknown SAFETENSORS verb")
+      (list "big spoof, digits" "V1 7 L3_PREPARE123\n" "unknown L3 verb")
+      (list "bulk spoof" "V1 7 UPLOAD_MULTIX 1\n" unk)
+      (list "bulk spoof, download" "V1 7 DOWNLOAD_MULTIX 1\n" unk)
+      (list "fp8 spoof" "V1 7 FP8_NO_SUCH_VERB 1\n" unk)
+      (list "cpu spoof" "V1 7 CPU_NO_SUCH_VERB 1\n" unk)
+      ;; The last big handler and a late ordinary one, so a dropped chain entry would show here.
+      (list "last big handler" "V1 7 HSTUP_NO_SUCH_VERB\n" "unknown HSTUP verb")
+      (list "late ordinary handler" "V1 7 SP24_GEMM_BF16\n" "SP24_GEMM_{BF16,FP16} expects")
+      ;; Truncated and short verbs are ordinary unknown verbs, with no read past the token.
+      (list "one byte" "V1 7 A\n" unk)
+      (list "truncated big family" "V1 7 L3\n" unk)
+      (list "truncated safetensors" "V1 7 SAFETENSOR\n" unk)
+      (list "truncated llama3" "V1 7 LLAMA\n" unk)
+      ;; Bare prefixes and malformed spellings never reach a dispatcher.
+      (list "bare L3 prefix" "V1 7 L3_\n" bad)
+      (list "bare safetensors prefix" "V1 7 SAFETENSORS_\n" bad)
+      (list "bare ann prefix" "V1 7 ANN_\n" bad)
+      (list "trailing underscore" "V1 7 L3_PREPARE_\n" bad)
+      (list "lowercase" "V1 7 L3_prepare\n" bad)
+      (list "hyphen" "V1 7 L3-PREPARE\n" bad)
+      (list "dot" "V1 7 L3.PREPARE\n" bad)
+      (list "colon" "V1 7 L3:PREPARE\n" bad)
+      (list "digit first" "V1 7 3L_PREPARE\n" bad)
+      (list "underscore first" "V1 7 _L3_PREPARE\n" bad)
+      (list "multibyte" (cat "V1 7 L3_" (bytes-byte 195) (bytes-byte 169) "\n") bad)
+      (list "del byte" (cat "V1 7 L3_" (bytes-byte 127) "X\n") bad)
+      ;; Framing errors keep their existing texts.
+      (list "empty line" "\n" hdr)
+      (list "whitespace only" "   \t  \n" hdr)
+      (list "missing verb" "V1 7\n" hdr)
+      (list "missing id and verb" "V1\n" hdr)
+      (list "bad version" "V2 7 PING\n" hdr)
+      (list "bad req id" "V1 x PING\n" "invalid req_id")
+      (list "nul after verb" (cat "V1 7 PING " (bytes-byte 0) "\n") "NUL byte not allowed")
+      (list "crlf" (cat "V1 7 PING" (bytes-byte 13) "\n") "CR not allowed")
+      ;; EXT_MULTI applies the same verb bound to every batched operation.
+      (list "ext_multi big verb" "V1 8 EXT_MULTI SAFETENSORS_STAT\n" "OK 8 1")
+      (list "ext_multi spoof" "V1 8 EXT_MULTI L3_PREPAREX\n" "unknown L3 verb")
+      (list "ext_multi bare prefix" "V1 8 EXT_MULTI L3_\n" bad)
+      (list "ext_multi hyphen" "V1 8 EXT_MULTI L3-PREPARE\n" bad)
+      (list "ext_multi second op" "V1 8 EXT_MULTI SAFETENSORS_STAT ; L3_\n" bad)
+      (list "ping after hostile cases" "V1 9 PING\n" "OK 9 PONG"))))
+
+;; Sends head padded with spaces to the largest line the socket accepts, LF included in the cap.
+(def- expect-at-cap! ((fd i64) (label str) (head str) (want str)) -> bool (!net !try)
+  (let ((wire (cat head (s/repeat " " (fx- (fx- (max-line) 1) (len head))) "\n")))
+    (check (cat label ": wire is exactly the cap") (fx= (len wire) (max-line)))
+    (expect! fd label wire want)
+    t))
+
+;; Opens a connection, sends a line that cannot fit, and requires the cap error and a close. The
+;; bounded reader returns nil for both EOF and a timeout, so the elapsed time is what tells them
+;; apart: a timeout cannot answer before its own 30 s deadline, while a close answers at once.
+(def- expect-over-cap! ((sock str) (label str) (head str)) -> bool (!io !net !try)
+  (let* ((fd (unix-connect sock))
+         (wire (cat head (s/repeat " " (fx- (max-line) (len head)))))
+         (_n (check (cat label ": wire fills the buffer with no LF") (fx= (len wire) (max-line))))
+         (_r (expect! fd label wire "ERR 0 0 ERR_PARSE line exceeds max bytes"))
+         (t0 (sys-time-ns))
+         (after (xa-try (lambda () (unix-read-line-bounded fd 4096 30000))))
+         (elapsed-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (_c (unix-close fd)))
+    (check (cat label ": daemon closes the over-cap connection (EOF, not a timeout, after "
+                (str elapsed-ms) " ms: " (str after) ")")
+           (and (eq (at after 0) 'ok) (null (at after 1)) (fx< elapsed-ms 30000)))))
+
+;; Two lines in one write, then one line split across many small writes.
+(def- pipelined-and-fragmented! ((fd i64)) -> bool (!net !try)
+  (let ((_w (unix-write-bounded fd "V1 20 PING\nV1 21 SAFETENSORS_STAT\n" 60000))
+        (r1 (s/rstrip-nl (unix-read-line-bounded fd 4096 60000)))
+        (r2 (s/rstrip-nl (unix-read-line-bounded fd 4096 60000))))
+    (check (cat "pipelined first reply: " r1) (equal r1 "OK 20 PONG"))
+    (check (cat "pipelined second reply: " r2) (s/contains r2 "OK 21 open_files=0"))
+    (write-pieces! fd "V1 22 SAFETENSORS_STAT\n" 0)
+    (let ((r3 (s/rstrip-nl (unix-read-line-bounded fd 4096 60000))))
+      (check (cat "fragmented reply: " r3) (s/contains r3 "OK 22 open_files=0")))))
+
+;; Writes wire one byte at a time from index i.
+(def- write-pieces! ((fd i64) (wire str) (i i64)) -> bool !net
+  (if (fx>= i (len wire))
+    t
+    (progn
+      (unix-write-bounded fd (sub wire i (fx+ i 1)) 60000)
+      (write-pieces! fd wire (fx+ i 1)))))
+
+;; The batch-limit policy gate outranks verb grammar: op 4097 is ERR_INVALID_ARG even when its
+;; verb is malformed, while exactly 4096 well-formed ops still run.
+(def- ext-multi-limit! ((fd i64)) -> bool (!net !try)
+  (let ((ops (s/repeat "SAFETENSORS_STAT ; " 4095)))
+    (expect! fd "ext_multi at the batch limit"
+             (cat "V1 35 EXT_MULTI " ops "SAFETENSORS_STAT\n") "OK 35 4096")
+    (expect! fd "ext_multi over the limit, malformed verb"
+             (cat "V1 36 EXT_MULTI " ops "SAFETENSORS_STAT ; L3_bad!\n")
+             "ERR_INVALID_ARG EXT_MULTI op 4096: batch limit exceeded (max 4096)")
+    (expect! fd "ext_multi over the limit, overlong verb"
+             (cat "V1 37 EXT_MULTI " ops "SAFETENSORS_STAT ; L3_" (s/repeat "A" 62) "\n")
+             "ERR_INVALID_ARG EXT_MULTI op 4096: batch limit exceeded (max 4096)")
+    t))
+
+;; Unwraps a typed success value or fails the suite with the library's own message.
+(def- (value a) ((x (r/Result a str))) -> a
+  (match x ((r/Ok v) v) ((r/Err msg) (error msg))))
+
+;; Writes one stamped MLB1 frame into the daemon's sealed upload arena.
+(def- arena-frame! ((dir str) (frame str) (ticket i64)) -> bool !fs
+  (let* ((fd (fd-open (cat dir "/bulk-arena-in.bin") 2 0))
+         (_o (check "upload arena opens" (fx>= fd 0)))
+         (w (fd-pwrite fd (cat (bytes-u32 ticket) (bytes-u32 (fxshr ticket 32)) frame) 0))
+         (_c (fd-close fd)))
+    (check "arena write is complete" (fx= w (fx+ 8 (len frame))))))
+
+;; A malformed verb is still an unrelated verb. Sending one after the first part of a staged
+;; in-place upload must abort the upload and poison the session, because the target already holds
+;; part of the new bytes; the continuation that would have committed it must not succeed. This
+;; poisons the daemon for good, so it runs last, and it needs the Linux sealed arena.
+(def- staged-into-abort! ((fd i64) (dir str)) -> bool (!io !fs !net !try)
+  (let ((reserve (rpc! fd "reserve upload arena" "V1 50 UPLOAD_MULTI_RESERVE in\n")))
+    (if (s/contains reserve "ERR_UNSUPPORTED")
+      (progn (print "[SKIP] staged in-place abort: sealed bulk arena unavailable on this host") t)
+      (let* ((_r (check (cat "reserve upload arena: " reserve) (s/starts-with reserve "OK 50")))
+             (alloc (expect! fd "staged target" "V1 51 ALLOC u8 1000\n" "OK 51 "))
+             (h (s/parse-int-strict (nth 2 (s/split-ws alloc))))
+             (_h (check (cat "staged target handle: " alloc) (not (null h))))
+             (frame (value (bulk/rt-pack-multi (list (bulk/make-bulktensor "u8" 1000 (s/repeat "x" 1000))) (list h))))
+             (n (len frame))
+             (ticket (fx+ (sys-time-ns) 1000))
+             (_w (arena-frame! dir frame ticket))
+             (into (cat "UPLOAD_MULTI_INTO_ARENA " (str n) " " (str ticket))))
+        ;; 540 is the 40-byte header plus half the payload, so bytes really land in the target.
+        (expect! fd "staged first part" (cat "V1 52 " into " 540\n") "OK 52")
+        (expect! fd "overlong verb mid-staged-upload"
+                 (cat "V1 53 L3_" (s/repeat "A" 62) "\n")
+                 "ERR 53 0 ERR_SESSION_POISONED session is poisoned")
+        (expect! fd "staged continuation cannot commit" (cat "V1 54 " into "\n")
+                 "ERR 54 0 ERR_SESSION_POISONED session is poisoned")
+        (expect! fd "ping stays poisoned" "V1 55 PING\n" "ERR 55 0 ERR_SESSION_POISONED")
+        (expect! fd "malformed verb stays poisoned" "V1 56 L3_bad!\n"
+                 "ERR 56 0 ERR_SESSION_POISONED session is poisoned")
+        t))))
+
+;; The whole socket suite against one daemon, ending with a clean shutdown on a fresh connection.
+(def- run-suite! ((sock str) (dir str)) -> bool (!io !fs !net !try)
+  (let ((fd (unix-connect sock)))
+    (run-cases! fd (verb-cases))
+    (sweep-lengths! fd 1)
+    (sweep-bad-bytes! fd (list 0 1 8 11 13 27 33 45 46 47 58 59 61 91 92 96 97 123 127 128 200 255))
+    ;; A megabyte of verb is refused from its header length, and the connection stays in frame.
+    (expect! fd "megabyte big verb"
+             (cat "V1 30 L3_" (s/repeat "A" 1048576) "\n") "malformed or overlong verb")
+    (expect! fd "megabyte ext_multi verb"
+             (cat "V1 31 EXT_MULTI L3_" (s/repeat "A" 1048576) "\n") "malformed or overlong verb")
+    (expect! fd "ping after megabyte verbs" "V1 32 PING\n" "OK 32 PONG")
+    (expect-at-cap! fd "big line at the cap" "V1 33 SAFETENSORS_STAT" "OK 33 open_files=0")
+    (expect-at-cap! fd "ordinary line at the cap" "V1 34 PING" "OK 34 PONG")
+    (ext-multi-limit! fd)
+    (pipelined-and-fragmented! fd)
+    (unix-close fd)
+    ;; Neither a big family nor an ordinary verb gets a byte more than the one cap.
+    (expect-over-cap! sock "big line over the cap" "V1 40 L3_PREPARE")
+    (expect-over-cap! sock "ordinary line over the cap" "V1 41 PING")
+    (let ((fd2 (unix-connect sock)))
+      (expect! fd2 "ping after over-cap closes" "V1 42 PING\n" "OK 42 PONG")
+      (expect! fd2 "big verb after over-cap closes" "V1 43 SAFETENSORS_STAT\n" "OK 43 open_files=0")
+      (expect! fd2 "no leaked handles" "V1 44 INFO\n" "active_handles=0")
+      (staged-into-abort! fd2 dir)
+      (expect! fd2 "shutdown" "V1 45 SHUTDOWN\n" "OK 45 BYE")
+      (unix-close fd2)
+      t)))
+
+;; Resolves the daemon to test, or "" after declaring a skip when this host cannot build one.
+(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec)
+  (let ((asan (equal (sh/getenv-or "ALIEN_ML_VERB_BOUNDS_ASAN" "0") "1"))
+        (override (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (and (not asan) (fx> (len override) 0))
+      override
+      (let ((b (rb/build-daemon "." asan)))
+        (cond
+          ((eq (car b) 'ok) (str (cdr b)))
+          ((or (eq (car b) 'no-cc) (eq (car b) 'no-sanitizer))
+           (tk/skip-suite! "m12_rt_verb_bounds_test" (str (cdr b)))
+           "")
+          (t (error (cat "m12_rt_verb_bounds_test: daemon build failed: " (str (cdr b))))))))))
+
+;; Rejects sanitizer reports in the daemon's stderr, whatever else it chose to log.
+(def- check-log-clean! ((log str)) -> bool !fs-ro
+  (let ((text (if (sh/file-p log) (read-file log) "")))
+    (check (cat "daemon stderr carries no sanitizer report: " text)
+           (not (or (s/contains text "AddressSanitizer") (s/contains text "runtime error:")
+                    (s/contains text "LeakSanitizer") (s/contains text "sanitizer"))))))
+
+;; Stops a daemon the suite did not shut down, so a failure cannot hang in proc-wait.
+(def- stop-daemon! ((pid-file str)) -> bool (!fs-ro !exec)
+  (let ((pid (if (sh/file-p pid-file) (s/trim (read-file pid-file)) "")))
+    (if (fx> (len pid) 0) (sh/exec-cmd (list "kill" pid) "") nil)
+    t))
+
+;; Links the shared native FFI driver against the caller's freshly built libalien_ml_rt.so and
+;; runs it, so the raw RPC SHM_* prefix check faces the same malformed verbs as the socket. The
+;; driver also runs unconditionally in m13, which builds that library; here a supplied directory
+;; that holds no library fails closed rather than skipping quietly.
+(def- run-ffi-driver! ((tmp str)) -> bool (!io !fs-ro !exec)
+  (let ((lib-dir (sh/getenv-or "ALIEN_ML_RT_LIB_DIR" "")))
+    (if (fx= (len lib-dir) 0)
+      (progn
+        (print "[SKIP] FFI verb bounds: ALIEN_ML_RT_LIB_DIR not set (m13_ffi_inproc_rt_test always runs the driver)")
+        t)
+      (let* ((_l (check (cat "libalien_ml_rt.so in " lib-dir)
+                        (sh/file-p (sh/path-join lib-dir "libalien_ml_rt.so"))))
+             (exe (sh/path-join tmp "ml_ffi_native_driver"))
+             (cr (sh/exec-cmd (list "build/alien" "--lib-dir" "lib"
+                                    "--file" "tests/ml/fixtures/ml_ffi_native_driver.aln"
+                                    "--link-exe" exe "--link-lib" "alien_ml_rt" "--link-dir" lib-dir) ""))
+             (_b (check (cat "FFI driver link: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
+             (r (sh/exec-timeout 300 (list (cons "LD_LIBRARY_PATH" lib-dir)) (list exe) "")))
+        (check (cat "FFI verb bounds driver: " (at r 1) (at r 2))
+               (and (fx= (at r 0) 0) (s/contains (at r 1) "ML_FFI_NATIVE_OK")))))))
+
+;; Starts one CPU daemon with stderr captured, runs the suite, and requires a clean exit.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let ((bin (resolve-daemon!)))
+    (if (fx= (len bin) 0)
+      0
+      (let* ((tmp (sh/mktemp-dir "m12-verb-bounds-"))
+             (log (sh/path-join tmp "daemon.err"))
+             (pid-file (sh/path-join tmp "daemon.pid"))
+             (ph (proc-spawn (list "/bin/sh" "-c" "printf '%s\\n' \"$$\" >\"$3\"; exec \"$1\" --backend cpu 2>\"$2\""
+                                   "--" bin log pid-file)))
+             (ready (proc-read-line ph))
+             (_r (check (cat "daemon READY line: " (str ready)) (stringp ready)))
+             (parts (s/split-ws (s/trim ready)))
+             (_p (check (cat "daemon READY shape: " ready)
+                        (and (fx= (len parts) 4) (equal (car parts) "READY"))))
+             (res (xa-try (lambda () (and (run-suite! (nth 1 parts) (nth 2 parts)) (run-ffi-driver! tmp)))))
+             (_stop (if (eq (at res 0) 'err) (stop-daemon! pid-file) t))
+             (rc (proc-wait ph))
+             (_log (check-log-clean! log))
+             (_rm (sh/rm-rf tmp)))
+        (cond
+          ((eq (at res 0) 'err) (tk/fail! (str (at res 1))))
+          ((not (fx= rc 0)) (tk/fail! (cat "daemon exited " (str rc) " after SHUTDOWN")))
+          (t (progn
+               (print "[PASS] verb bounds, error precedence, staged-upload poisoning, framing and the one line cap")
+               (print "M12_RT_VERB_BOUNDS_PASSED")
+               0)))))))

@@ -1,4 +1,5 @@
 ;;; Linked Alien integration test for the in-process runtime clients.
+(import str :as s)
 (import ml.runtime_ffi :as rtf)
 (import ml.rt_ffi_gpu :as gpu)
 (import ml.cuda_optim_ffi :as opt)
@@ -33,9 +34,40 @@
                 (rtf/rtf-jagged-bmm! sess 1 2 3 4 'invalid 'bf16 64 8 nil nil 1.0 1.0)
                 "invalid Tensor Core BMM format")))
 
+;; Runs (label wire want) raw-RPC cases in order on one in-process session.
+(def- check-raw-cases ((sess rtf/RtFfiSession) (cases (list (list str)))) -> bool !ffi
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (reply (ffi-ok (rtf/rtf-raw-rpc sess (nth 1 c)))))
+      (if (s/contains reply (nth 2 c))
+        (check-raw-cases sess (cdr cases))
+        (error (cat (nth 0 c) ": wanted " (nth 2 c) ", got " reply))))))
+
+;; A malformed SHM_* token is not a transport verb. The raw FFI prefix check must let handle_line
+;; answer ERR_PARSE, while every valid SHM_* verb still gets ERR_UNSUPPORTED in-process.
+(def- check-verb-bounds ((sess rtf/RtFfiSession)) -> bool !ffi
+  (let ((bad "ERR_PARSE malformed or overlong verb")
+        (unsup "ERR_UNSUPPORTED SHM transport verbs are not available in-process"))
+    (check-raw-cases sess
+      (list (list "valid SHM verb" "V1 1 SHM_INIT 4194304" unsup)
+            (list "valid SHM verb at 64 bytes" (cat "V1 2 SHM_" (s/repeat "A" 60)) unsup)
+            (list "SHM verb at 65 bytes" (cat "V1 3 SHM_" (s/repeat "A" 61)) bad)
+            (list "malformed SHM spelling" "V1 4 SHM_bad!" bad)
+            (list "bare SHM prefix" "V1 5 SHM_" bad)
+            (list "trailing underscore SHM" "V1 6 SHM_INIT_" bad)
+            (list "valid SHM, bad req id" "V1 x SHM_ENTER" "ERR_PARSE invalid req_id")
+            (list "malformed SHM, bad req id" "V1 x SHM_bad!" "ERR_PARSE invalid req_id")
+            (list "batched valid SHM" "V1 7 EXT_MULTI SHM_INIT"
+                  "ERR_UNSUPPORTED EXT_MULTI op 0 (SHM_INIT): SHM transport verbs are not available in-process")
+            (list "batched malformed SHM" "V1 8 EXT_MULTI SHM_bad!"
+                  "ERR_PARSE EXT_MULTI op 0 (SHM_bad!): malformed or overlong verb")
+            (list "ping after SHM cases" "V1 9 PING" "OK 9 PONG")))))
+
 ;; Checks the last input handle in the 4096-wide typed direct runner.
 (def- check-plan () -> bool (!ffi !fs)
   (let* ((sess (ffi-ok (rtf/rtf-start "cpu" 1)))
+         (_verbs (check-verb-bounds sess))
          (_jagged (check-jagged sess))
          (h (ffi-ok (rtf/rtf-upload-bytes sess "f32" 1 (bytes-u32 1065353216))))
          (pid (ffi-ok (rtf/rtf-plan-create sess 4096 (list 0) (list "EW_UNARY relu p:4095"))))

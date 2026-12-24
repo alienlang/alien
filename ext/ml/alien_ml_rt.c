@@ -3,9 +3,7 @@
 #include "rt_cublas.h"
 #include "rt_cublaslt.h"
 #include "rt_cuda_kernels.h"
-/* CR1-W1 begin */
 #include "rt_cpu_bf16.h"
-/* CR1-W1 end */
 #include "rt_neon_ops.h"
 #include "rt_metal_ops.h"
 #include "rt_vulkan_dispatch.h" /* public types only in legacy single-TU builds */
@@ -13,14 +11,10 @@
 #include "rt_qdecode.h"
 #include "rt_ops.h"
 #include "rt_gemm.h"
-/* CR1-W3 begin */
 #include "rt_cpu_fused_ops.h"
-/* CR1-W3 end */
 #include "rt_tbe_ops.h"
 #include "rt_dyn_emb.h"
-/* CR1-W2 begin */
 #include "rt_interact_ops.h"
-/* CR1-W2 end */
 #include "rt_dist.h"
 #include "rt_cuda_sm90a_wgmma.h"
 #include "rt_cuda_flash_b128.h"
@@ -39,7 +33,7 @@
 #include "rt_cuda_vit_fused.h"
 #include "rt_cuda_recsys_v2.h"
 #include "rt_cuda_optim.h"
-#include "rt_cuda_optim_guard.h" /* CR11-W3 */
+#include "rt_cuda_optim_guard.h"
 #include "rt_cuda_quant.h"
 #include "rt_cuda_paged_attn.h"
 #include "rt_cuda_kv_quant.h"
@@ -47,9 +41,7 @@
 #include "rt_cuda_sampling.h"
 #include "rt_cuda_quant_w4_turbo.h"
 #include "rt_shm.h"
-/* CR1-W4 begin */
 #include "rt_ann_ops.h"
-/* CR1-W4 end */
 
 #ifndef ALIEN_ML_HAVE_W7_RT_LEAVES
 #error "ext/ml/alien_ml_rt.c requires -DALIEN_ML_HAVE_W7_RT_LEAVES and rt_daemon_leaves_{wire,compute,batch,rpc}.o (Wave 7-RT)"
@@ -553,9 +545,7 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
     void *host_ptr = NULL;
     CUdeviceptr dev_ptr = 0;
     uint64_t metal_h = 0;
-    /* CR1-W3 begin */
     bool from_arena = false;
-    /* CR1-W3 end */
     bool from_ext_out = false;
 
     if (st->is_cuda) {
@@ -588,7 +578,6 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
     } else if (st->is_metal) {
         if (!rt_mtl_slot_alloc(st, nbytes, zero_init, &host_ptr, &metal_h, errbuf, errsz)) return -1;
     } else {
-        /* CR1-W3 begin */
         void *ab_ptr = st->arena_bind_ptr;
         st->arena_bind_ptr = NULL;
         st->arena_bind_nbytes = 0;
@@ -606,7 +595,6 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
             }
             st->host_allocs++;
         }
-        /* CR1-W3 end */
     }
 
     /* Do not consume the slot if the allocation above failed. */
@@ -622,10 +610,8 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
     s->is_cuda = st->is_cuda;
     s->is_kv_pool = false;
     s->is_vocab = false;
-    /* CR1-W3 begin */
     s->arena_owned = from_arena;
     if (from_arena) st->arena_live_slots++;
-    /* CR1-W3 end */
     s->is_mmap = false;
     s->mmap_writable = false;
     s->is_readonly = false; s->is_optim_state = false;
@@ -875,7 +861,6 @@ static void rt_free_slot_idx(RtState *st, int slot) {
     rt_emb_hist_reset_handle(st, rt_make_handle(slot, s->gen), true);
     if (s->dl_pin) rt_dl_detach(st, s);
     if (!s->is_view) { if (st->active_bytes >= s->nbytes) st->active_bytes -= s->nbytes; else st->active_bytes = 0; }
-    /* CR1-W3 begin */
     if (s->is_external) {
         void (*ext_fn)(void *) = s->ext_free_fn;
         void *ext_ctx = s->ext_free_ctx;
@@ -935,7 +920,6 @@ static void rt_free_slot_idx(RtState *st, int slot) {
         rt_host_free(st, s->host_ptr, s->alloc_bytes);
         s->host_ptr = NULL;
     }
-    /* CR1-W3 end */
     if (s->is_cuda && s->dev_ptr != 0) {
         rt_cuda_free_dev(st, s->dev_ptr, s->alloc_bytes);
         s->dev_ptr = 0;
@@ -1244,17 +1228,13 @@ static void rt_cleanup_all_ex(RtState *st, int srv_fd, int cli_fd, bool release_
     else rt_dist_cleanup_owner(st); /* in-process context closing while others stay live */
     rt_fsdp_p2p_unload(st);
     rt_pool_destroy(&st->pool);
-    /* CR1-W2 begin */
     rt_tbe_scratch_free(st);
-    /* CR1-W2 end */
     rt_qgemm_scratch_free(st);
     rt_qd_scratch_free(st);
     rt_hstu_scratch_free(st);
     rt_bf16_ws_free(st);
-    /* CR1-W4 begin */
     if (release_globals) rt_ann_release_all();
     else rt_ann_release_owner(st);
-    /* CR1-W4 end */
     if (release_globals) rt_dyn_emb_release_all();
     else rt_dyn_emb_release_owner(st);
     rt_kernels_cleanup(st);
@@ -1278,7 +1258,7 @@ static void rt_cleanup_all_ex(RtState *st, int srv_fd, int cli_fd, bool release_
         st->cu.sampling_teardown = rt_serving_teardown;
     }
     rt_sk_chain_teardown(st);
-    rt_og_chain_teardown(st); /* CR11-W3 */
+    rt_og_chain_teardown(st);
     rt_kvx_cleanup(st);
     rt_mig_cleanup(st);
     rt_q3ep_cleanup(st);
@@ -1683,9 +1663,7 @@ static bool rt_cuda_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg 
  * Unified Compute Op Executor (Standalone + BATCH_RUN)
  * ------------------------------------------------------------------------- */
 
-/* CR1-W5 begin */
 #include "rt_featprep_ops.h"
-/* CR1-W5 end */
 /* Fused CPU_* Transformer/optimizer verbs (needs resolve_ref above). */
 #include "rt_cpu_fused_verbs.h"
 
@@ -1793,12 +1771,10 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         if (fr != 0) return fr > 0;
         return E_ERR("ERR_PARSE", "unknown compute verb");
     }
-    /* CR1-W5 begin */
     if (fp_verb(verb)) {
         FpRpc rpc = {st, in_batch, reg_h, cur_op, E_OUT};
         return fp_exec(&rpc, toks, ntoks);
     }
-    /* CR1-W5 end */
     W7TokBuf tb;
     if (!w7_pack_toks(&tb, toks, ntoks)) return E_ERR("ERR_OOM", "compute op token buffer OOM");
     W7CompReq req;
@@ -2107,7 +2083,7 @@ static bool rt_batch_ensure_op_toks(RtBatchScratch *bs, size_t need) {
     return true;
 }
 
-/* CR3-W1: true when a successful batch TOPK_F32 stored indices into a caller tensor. The op was
+/* True when a successful batch TOPK_F32 stored indices into a caller tensor. The op was
  * validated (0 <= K <= N, indices[B*K]), so it wrote exactly when B*K > 0 and the destination is
  * a handle; an empty TOPK, or one into a batch register, mutates nothing outside the batch. */
 static bool rt_batch_topk_wrote_ext(char **toks, int ntoks) {
@@ -2459,7 +2435,7 @@ RT_NOINLINE static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_i
             }
             step_ok = exec_compute_op(st, op_toks[i], op_ntoks[i], true, reg_h, (int)i,
                                       &out_h, errcode, errbuf, sizeof(errbuf));
-            /* CR3-W1: TOPK_F32 writes its indices into an existing tensor; once it stored into a
+            /* TOPK_F32 writes its indices into an existing tensor; once it stored into a
              * caller handle (not a batch register) a later failure must poison the session. */
             if (step_ok && v[0] == 'T' && strcmp(v, "TOPK_F32") == 0 && rt_batch_topk_wrote_ext(op_toks[i], op_ntoks[i]))
                 mutated_external = true;
@@ -3328,8 +3304,28 @@ static void rt_cgraph_prepare_all(RtState *st) {
     rt_cuda_grammar_prepare_capture(st);
 }
 
+/* A wire verb is one header token, not a line prefix: check its explicit length before any
+ * dispatcher scans it. The longest verb in the tree is 34 bytes, so 64 leaves room to grow while
+ * an arbitrarily long token cannot buy strlen walks, dispatcher work, or the big reply buffer.
+ * Verbs are [A-Z][A-Z0-9_]* and never end in '_', which also refuses a bare prefix like "L3_". */
+#define RT_MAX_VERB_BYTES 64u
+static bool rt_verb_bytes_ok(const char *v, size_t n) {
+    if (!v || n == 0 || n > RT_MAX_VERB_BYTES || v[n - 1] == '_') return false;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)v[i];
+        if (!((c >= 'A' && c <= 'Z') || (i && ((c >= '0' && c <= '9') || c == '_')))) return false;
+    }
+    return true;
+}
+/* The same check for a NUL-terminated token, scanning at most one byte past the cap. */
+static bool rt_verb_token_ok(const char *v) { return v && rt_verb_bytes_ok(v, strnlen(v, RT_MAX_VERB_BYTES + 1u)); }
+
+/* The 23 family prefixes only route a validated verb to the chain that may need the
+ * RT_ST_PAYLOAD reply buffer. They grant no larger line, and each handler still matches the whole
+ * verb exactly. The leaf returns -1 for a hostile slice, so only an explicit 1 is a match. */
 static bool rt_is_big_ext_verb(const char *verb) {
-    return w7rt_is_big_ext_verb((const uint8_t *)verb, (int64_t)strlen(verb)) != 0;
+    size_t n = verb ? strnlen(verb, RT_MAX_VERB_BYTES + 1u) : 0u;
+    return rt_verb_bytes_ok(verb, n) && w7rt_is_big_ext_verb((const uint8_t *)verb, (int64_t)n) == 1;
 }
 
 static void rt_daemon_fp8_lt_teardown(void *vp) {
@@ -3453,6 +3449,17 @@ static int rt_cuda_fp8_rpc_try_dispatch(RtState *st, const char *verb, char **to
                                      req.iargs[0], req.iargs[1], req.iargs[2], errcode, errbuf, errsz) ? 1 : -1;
 }
 
+/* One extension dispatcher: 1 handled, -1 handled with an error, 0 not its verb. */
+typedef int (*RtExtFn)(RtState *, const char *, char **, int, char *, size_t, char *, char *, size_t);
+static int rt_try_ext_chain(const RtExtFn *fns, size_t n, RtState *st, const char *verb, char **toks, int ntoks,
+                            char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
+    for (size_t i = 0; i < n; ++i) {
+        int dr = fns[i](st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+        if (dr != 0) return dr;
+    }
+    return 0;
+}
+
 /* Out-of-line big-payload extension chain so its locals never inflate rt_try_ext_dispatch's stack. */
 RT_NOINLINE static int rt_try_big_ext_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                                char *big_payload, size_t bpsz,
@@ -3465,30 +3472,20 @@ RT_NOINLINE static int rt_try_big_ext_dispatch(RtState *st, const char *verb, ch
     }
     int dr = rt_safetensors_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_l3am_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_llama3_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_mamba2_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_serve_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_mla_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_mw_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_kimi_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_deepseek_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_llama4_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_qwen3_tp8_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_mig_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_kvx_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_llama3_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_qwen3_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_ep8t_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_awq_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_vlm_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_qwen3_vl_tp8_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_flux_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_video_dit_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_deltanet_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_nvfp4_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_ann_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_vitf_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_hstup_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+    if (dr == 0) {
+        static const RtExtFn fns[] = {
+            rt_cuda_llama3_try_dispatch, rt_cuda_mamba2_try_dispatch, rt_cuda_serve_try_dispatch,
+            rt_cuda_mla_try_dispatch, rt_cuda_mw_try_dispatch, rt_cuda_kimi_try_dispatch,
+            rt_cuda_deepseek_try_dispatch, rt_cuda_llama4_try_dispatch, rt_cuda_qwen3_tp8_try_dispatch,
+            rt_mig_try_dispatch, rt_kvx_try_dispatch, rt_llama3_try_dispatch,
+            rt_cuda_qwen3_try_dispatch, rt_cuda_ep8t_try_dispatch, rt_cuda_awq_try_dispatch,
+            rt_cuda_vlm_try_dispatch, rt_cuda_qwen3_vl_tp8_try_dispatch, rt_cuda_flux_try_dispatch,
+            rt_cuda_video_dit_try_dispatch, rt_cuda_deltanet_try_dispatch, rt_cuda_nvfp4_try_dispatch,
+            rt_cuda_ann_try_dispatch, rt_cuda_vitf_try_dispatch, rt_cuda_hstup_try_dispatch,
+        };
+        dr = rt_try_ext_chain(fns, sizeof(fns) / sizeof(fns[0]), st, verb, toks, ntoks,
+                              big_payload, bpsz, errcode, errbuf, errsz);
+    }
     return dr;
 }
 
@@ -3541,30 +3538,24 @@ RT_NOINLINE static int rt_try_cuda_ext_dispatch(RtState *st, const char *verb, c
         if (dr < 0 && st->cu.is_capturing) rt_cgraph_mark_failed(st);
     }
     if (dr == 0) dr = rt_cuda_vit_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_sp24_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_w8a8_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_mxfp4_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_qs_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_rq_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_grammar_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_jba_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_jagged_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_whisper_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_tts_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_omni_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_omni_talker_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_conv1d_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_8gpu_scale_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_moe_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_pretrain_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_dcn_prod_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
-    if (dr == 0) dr = rt_cuda_interact_bmm_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) {
+        static const RtExtFn fns[] = {
+            rt_cuda_sp24_try_dispatch, rt_cuda_w8a8_try_dispatch, rt_cuda_mxfp4_try_dispatch,
+            rt_cuda_qs_try_dispatch, rt_cuda_rq_try_dispatch, rt_cuda_grammar_try_dispatch,
+            rt_jba_try_dispatch, rt_cuda_jagged_try_dispatch, rt_cuda_whisper_try_dispatch,
+            rt_cuda_tts_try_dispatch, rt_cuda_omni_try_dispatch, rt_cuda_omni_talker_try_dispatch,
+            rt_cuda_conv1d_try_dispatch, rt_cuda_8gpu_scale_try_dispatch, rt_cuda_moe_try_dispatch,
+            rt_cuda_pretrain_try_dispatch, rt_cuda_dcn_prod_try_dispatch, rt_cuda_interact_bmm_try_dispatch,
+        };
+        dr = rt_try_ext_chain(fns, sizeof(fns) / sizeof(fns[0]), st, verb, toks, ntoks,
+                              payload, psz, errcode, errbuf, errsz);
+    }
     if (dr == 0) dr = rt_cuda_rl_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_4d_parallel_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_async_ckpt_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_etbe_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr < 0) rt_track_shared_error(st);
-    if (dr == 0) { /* CR11-W3 */
+    if (dr == 0) {
         dr = rt_og_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
         if (dr < 0 && st->cu.is_capturing) rt_cgraph_mark_failed(st);
     }
@@ -3576,6 +3567,9 @@ RT_NOINLINE static int rt_try_ext_dispatch(RtState *st, const char *verb, char *
                                            char *payload, size_t psz, char *big_payload, size_t bpsz,
                                            char *errcode, char *errbuf, size_t errsz) {
     if (rt_is_big_ext_verb(verb)) {
+        /* Some handlers (e.g. rt_cuda_kimi_try_dispatch) write payload[0] before checking the verb fully. */
+        if (!big_payload || bpsz < RT_ST_PAYLOAD)
+            return rt_op_err(errcode, errbuf, errsz, "ERR_INTERNAL", "big extension reply buffer is missing"), -1;
         int dr = rt_try_big_ext_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr != 0) return dr;
     }
@@ -3620,14 +3614,17 @@ static bool rt_ext_multi_exec(RtState *st, char *t0, char *t1, char *rest, int *
             char payload[128] = {0}, sub_code[64] = {0}, sub_buf[256] = {0};
             big_payload[0] = '\0';
             int dr = -1;
-            int64_t gate = w7rt_ext_multi_gate((const uint8_t *)verb, (int64_t)strlen(verb),
-                                               (int64_t)idx, st->poisoned ? 1 : 0, st->is_inproc ? 1 : 0);
+            /* Batch limit first: an over-limit op is ERR_INVALID_ARG even if its verb is malformed. */
+            int64_t gate = idx >= RT_EXT_MULTI_MAX_OPS ? 2 : !rt_verb_token_ok(verb) ? 5
+                           : w7rt_ext_multi_gate((const uint8_t *)verb, (int64_t)strlen(verb),
+                                                 (int64_t)idx, st->poisoned ? 1 : 0, st->is_inproc ? 1 : 0);
             if (gate == 2) {
                 free(big_payload);
                 st->ext_multi_depth--;
                 return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "EXT_MULTI op %d: batch limit exceeded (max %d)", idx, RT_EXT_MULTI_MAX_OPS);
             }
-            if (gate == 1) { strcpy(sub_code, "ERR_SESSION_POISONED"); snprintf(sub_buf, sizeof(sub_buf), "session is poisoned"); }
+            if (gate == 5) { strcpy(sub_code, "ERR_PARSE"); snprintf(sub_buf, sizeof(sub_buf), "malformed or overlong verb"); }
+            else if (gate == 1) { strcpy(sub_code, "ERR_SESSION_POISONED"); snprintf(sub_buf, sizeof(sub_buf), "session is poisoned"); }
             else if (gate == 3) { strcpy(sub_code, "ERR_UNSUPPORTED"); snprintf(sub_buf, sizeof(sub_buf), "SHM transport verbs are not available in-process"); }
             else if (gate != 0) { strcpy(sub_code, "ERR_PARSE"); snprintf(sub_buf, sizeof(sub_buf), "verb not allowed in EXT_MULTI"); }
             else if (rt_ext_verb_uses_mmap(st, verb, toks, n + 2)) {
@@ -3668,7 +3665,6 @@ RT_NOINLINE static void handle_ext_multi(RtState *st, int fd, uint64_t req_id, c
     send_ok(fd, req_id, reply);
 }
 
-/* CR11-W5 begin */
 /* Appends the cu_pool cap / reclaim and zero-copy CUDA Graph patch counters (space-led) to buf. */
 static void rt_info_append_cg_pool(const RtState *st, char *payload, size_t sz) {
     size_t used = strlen(payload);
@@ -3766,8 +3762,6 @@ static void rt_handle_cu_pool(RtState *st, int fd, uint64_t req_id, int64_t vid,
     rt_cu_pool_reply(st, fd, req_id, freed);
 }
 
-/* CR11-W5 end */
-
 /* Out-of-line INFO handler so its PATH_MAX * 2 + 4096 reply buffer does not inflate handle_line. */
 RT_NOINLINE static void rt_handle_info_verb(RtState *st, int fd, uint64_t req_id) {
     char payload[PATH_MAX * 2 + 4096];
@@ -3792,7 +3786,7 @@ RT_NOINLINE static void rt_handle_info_verb(RtState *st, int fd, uint64_t req_id
     int fa4_ready = 0;
     uint64_t fa4_fwd_bf16 = 0, fa4_fwd_fp8 = 0, fa4_bwd_bf16 = 0, fa4_fwd_b256 = 0;
     rt_fa4_sm100_info(st, &fa4_ready, &fa4_fwd_bf16, &fa4_fwd_fp8, &fa4_bwd_bf16, &fa4_fwd_b256);
-    /* CR11-W5: pool / patch counters go before the two trailing path fields clients parse last. */
+    /* Pool / patch counters go before the two trailing path fields clients parse last. */
     char cg_pool[768] = {0}, f_batch[32], f_ctrl[32], f_load[32];
     rt_info_append_cg_pool(st, cg_pool, sizeof(cg_pool));
     snprintf(f_batch, sizeof(f_batch), "%.6f", st->last_batch_ms);
@@ -3843,15 +3837,11 @@ RT_NOINLINE static void rt_handle_info_verb(RtState *st, int fd, uint64_t req_id
         g_hrg.n_colls, g_hrg.n_bytes, g_hrg.n_chunks, g_hrg.n_fallbacks, (uint64_t)g_hrg.env_bytes,
         model ? model->step_replays : 0u, (uint64_t)(model ? model->oneshot_req : (int64_t)0),
         (uint64_t)(int64_t)(model ? model->spec : 0),
-        /* CR1-W3 begin */
         st->host_allocs, st->arena_slot_reuses, (uint64_t)st->arena_total_bytes,
-        /* CR1-W3 end */
         (uint64_t)st->host_pool_bytes, (uint64_t)(int64_t)(st->is_cuda ? 0 : 1),
         (uint64_t)(int64_t)has_avx512, (uint64_t)(int64_t)RT_CPU_HAS_AVX512_BF16, st->qd_fast_hits,
-        /* CR1-W2 begin */
         (uint64_t)(int64_t)rt_pool_default_threads(&st->pool), (uint64_t)(int64_t)(st->pool.initialized ? st->pool.nthreads : 0),
         (uint64_t)rt_tbe_scratch_bytes(st), (uint64_t)rt_qgemm_scratch_bytes(st)
-        /* CR1-W2 end */
     };
     payload[0] = '\0';
     W7TokBuf stb;
@@ -4175,12 +4165,12 @@ RT_NOINLINE static bool rt_handle_plan_dist_tbe_verbs(RtState *st, int fd, uint6
         }
         st->plans[plan_id & (RT_MAX_PLANS - 1)] = NULL;
         st->plan_mmap[plan_id & (RT_MAX_PLANS - 1)].plan_id = 0;
-        /* CR9-W3: a failed join of an async replay quarantines the plan's device memory. */
+        /* A failed join of an async replay quarantines the plan's device memory. */
         if (!rt_plan_free_with_cg(st, pl)) return R_ERR("ERR_SESSION_POISONED", "session poisoned; plan CUDA Graph storage quarantined");
         send_ok(fd, req_id, NULL);
         return true;
     }
-    /* CR11-W5: PLAN_CG_PATCH, CU_POOL_TRIM, CU_POOL_CAP, CU_POOL_STATS. */
+    /* PLAN_CG_PATCH, CU_POOL_TRIM, CU_POOL_CAP, CU_POOL_STATS. */
     if (vid == 33) { rt_handle_plan_cg_patch(st, fd, req_id, toks, ntoks); return true; }
     if (vid == 6 || vid == 7 || vid == 8) { rt_handle_cu_pool(st, fd, req_id, vid, toks, ntoks); return true; }
     if (vid == 32) {
@@ -4311,7 +4301,6 @@ RT_NOINLINE static bool rt_handle_plan_dist_tbe_verbs(RtState *st, int fd, uint6
             int64_t active_rows = 0;
             int sr_mode = (tk == 2) ? (int)tr.iargs[5] : 0;
             char errcode[64] = {0}, errbuf[256] = {0};
-            /* CR2-W3 begin */
             if (st->is_cuda) {
                 if (!rt_cuda_tbe_bwd_direct(st, sw, sa, sd, rt_lookup_handle(st, tr.h[3]), rt_lookup_handle(st, tr.h[4]),
                                             rt_lookup_handle(st, tr.h[5]), spsw, tr.iargs[0], tr.iargs[1], tr.iargs[2],
@@ -4331,7 +4320,6 @@ RT_NOINLINE static bool rt_handle_plan_dist_tbe_verbs(RtState *st, int fd, uint6
                                                            &out_w_h, &out_acc_h, &active_rows, E_BUF);
                 if (!ok) return R_ERR(errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
             }
-            /* CR2-W3 end */
             send_ok_u64_pair(fd, req_id, out_w_h, out_acc_h);
             return true;
         }
@@ -4341,11 +4329,9 @@ RT_NOINLINE static bool rt_handle_plan_dist_tbe_verbs(RtState *st, int fd, uint6
             if (tr.err == -3) return R_ERR("ERR_INVALID_ARG", "TBE_QUANT_PACK format must be 4, 8, or fp8");
             uint64_t out_q_h = 0, out_p_h = 0;
             char errcode[64] = {0}, errbuf[256] = {0};
-            /* CR2-W3 begin */
             bool packed = st->is_cuda
                               ? rt_cuda_op_tbe_quant_pack(st, sw, tr.iargs[0], tr.iargs[1], (int)tr.iargs[2], &out_q_h, &out_p_h, E_BUF)
                               : rt_op_tbe_quant_pack(st, sw, tr.iargs[0], tr.iargs[1], (int)tr.iargs[2], &out_q_h, &out_p_h, E_BUF);
-            /* CR2-W3 end */
             if (!packed) return R_ERR(errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
             send_ok_u64_pair(fd, req_id, out_q_h, out_p_h);
             return true;
@@ -4384,7 +4370,15 @@ static bool handle_line(RtState *st, int fd, char *line) {
     char *t0 = line + hdr.t0_off, *t1 = line + hdr.t1_off, *t2 = line + hdr.t2_off, *rest = line + hdr.rest_off;
     uint64_t req_id = hdr.req_id;
     const char *verb = t2;
-    /* CR11-W5: reclaim returned graph blocks on the next ordinary verb. Pool eviction joins
+    /* Bound the verb from the header's length before a guard or dispatcher scans it. It is still
+     * unrelated, and "" gives rt_bulk_stage_guard exactly a malformed verb's flags (only exact
+     * valid verbs set its other bits), so a staged in-place upload still aborts and poisons. */
+    if (hdr.t2_len < 0 || !rt_verb_bytes_ok(verb, (size_t)hdr.t2_len)) {
+        rt_bulk_stage_guard(st, "");
+        return R_ERR(st->poisoned ? "ERR_SESSION_POISONED" : "ERR_PARSE",
+                     st->poisoned ? "session is poisoned" : "malformed or overlong verb");
+    }
+    /* Reclaim returned graph blocks on the next ordinary verb. Pool eviction joins
      * unrelated streams and must not run before a scoped teardown's deadline starts. */
     if (st->cu_pool_cap_bytes && st->cu_pool_bytes > st->cu_pool_cap_bytes &&
         !V_IS("DIST_DESTROY") && !V_IS("DIST_P2P_AR_FREE")) rt_cu_pool_enforce_cap(st);
@@ -4724,7 +4718,6 @@ static bool handle_line(RtState *st, int fd, char *line) {
     if (rt_handle_io_verbs(st, fd, req_id, vid, toks, ntoks)) return true;
     if (rt_handle_kernel_verbs(st, fd, req_id, vid, toks, ntoks)) return true;
     if (rt_handle_plan_dist_tbe_verbs(st, fd, req_id, vid, verb, toks, ntoks)) return true;
-    /* CR1-W4 begin */
     if (rt_ext_verb_uses_mmap(st, verb, toks, ntoks)) return R_ERR("ERR_INVALID_ARG", RT_MMAP_OP_ERR);
     {
         char ann_payload[512] = {0}, errcode[64] = {0}, errbuf[256] = {0};
@@ -4748,13 +4741,13 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
     }
-    /* CR1-W4 end */
 
     {
         if (ntoks == 3 && V_IS("CGRAPH_BEGIN")) rt_cgraph_prepare_all(st);
         char ext_payload[512] = {0}, errcode[64] = {0}, errbuf[256] = {0};
-        char *big_payload = rt_is_big_ext_verb(verb) ? (char *)calloc(1, RT_ST_PAYLOAD) : NULL;
-        if (rt_is_big_ext_verb(verb) && !big_payload) return R_ERR("ERR_OOM", "extension reply buffer allocation failed");
+        bool big = rt_is_big_ext_verb(verb);
+        char *big_payload = big ? (char *)calloc(1, RT_ST_PAYLOAD) : NULL;
+        if (big && !big_payload) return R_ERR("ERR_OOM", "extension reply buffer allocation failed");
         int dr = rt_try_ext_dispatch(st, verb, toks, ntoks, ext_payload, sizeof(ext_payload),
                                      big_payload, big_payload ? RT_ST_PAYLOAD : 0u,
                                      E_BUF);
@@ -4849,7 +4842,7 @@ int main(int argc, char **argv) {
     st->deterministic = env_det && strcmp(env_det, "1") == 0;
     const char *env_tf32 = getenv("ALIEN_ML_TF32");
     st->tf32 = env_tf32 && strcmp(env_tf32, "1") == 0;
-    rt_cu_pool_cap_from_env(st); /* CR11-W5 */
+    rt_cu_pool_cap_from_env(st);
 
     char errbuf[256] = {0};
     if (metal && !rt_mtl_init(st, device_id, errbuf, sizeof(errbuf))) return rt_mtl_fail_no_metal(st, errbuf);
@@ -4949,11 +4942,16 @@ int main(int argc, char **argv) {
             buf[used] = '\0';
 
             size_t start_off = 0;
+            bool frame_bad = false;
             while (running) {
                 W7ScanLineOut sc;
                 int64_t st_r = w7rt_scan_recv_line((const uint8_t *)buf, (int64_t)used, (int64_t)scan_off,
                                                    (int64_t)used, (uint8_t *)&sc, (int64_t)sizeof(sc));
-                if (st_r <= 0) {
+                /* The scanner only fails or points outside buf[0..used) if its inputs stop matching
+                 * this loop's invariants. Drop the connection rather than rescanning it forever. */
+                frame_bad = st_r < 0 || (st_r > 0 && (sc.nl_pos < 0 || (uint64_t)sc.nl_pos < scan_off ||
+                                                      (uint64_t)sc.nl_pos >= used || sc.status < 1 || sc.status > 3));
+                if (st_r <= 0 || frame_bad) {
                     if (st_r == 0) {
                         if (sc.status == 2) pend_nul = true;
                         else if (sc.status == 3) pend_cr = true;
@@ -4978,8 +4976,10 @@ int main(int argc, char **argv) {
             if (rem > 0 && start_off > 0) memmove(buf, buf + start_off, rem);
             used = rem;
             scan_off = (scan_off >= start_off) ? (scan_off - start_off) : 0u;
-            if (used >= RT_MAX_LINE_BYTES) {
-                send_err(cli_fd, 0, 0, "ERR_PARSE", "line exceeds max bytes");
+            /* One cap for every verb, LF included: at most RT_MAX_LINE_BYTES - 1 bytes of line. */
+            if (frame_bad || used >= RT_MAX_LINE_BYTES) {
+                send_err(cli_fd, 0, 0, frame_bad ? "ERR_INTERNAL" : "ERR_PARSE",
+                         frame_bad ? "line scanner failed" : "line exceeds max bytes");
                 break;
             }
         }
