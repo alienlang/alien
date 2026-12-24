@@ -89,7 +89,7 @@ const char *dt_sym_name(int32_t i) { return (i >= 0 && i < dt_sym_count()) ? g_d
 uint64_t dt_sym_addr(int32_t i) { return (i >= 0 && i < dt_sym_count()) ? (uint64_t)(uintptr_t)g_dt_syms[i].fn : 0u; }
 int32_t dt_quant(const void *t, int32_t is256, const void *x, uint32_t k, void *out) {
     const ampk_tier *p = (const ampk_tier *)t;
-    return is256 ? p->quant_a8_256((const float *)x, k, (uint8_t *)out) : p->quant_a8_32((const float *)x, k, (uint8_t *)out);
+    return (is256 ? p->quant_a8_256 : p->quant_a8_32)(x, k, out);
 }
 uint32_t dt_dot1(const void *t, int32_t op, const void *a, const void *b, uint32_t n) {
     const ampk_tier *p = (const ampk_tier *)t;
@@ -101,13 +101,11 @@ uint32_t dt_dot1(const void *t, int32_t op, const void *a, const void *b, uint32
 }
 uint32_t dt_dot_l3(const void *t, int32_t is_q6, const void *q, const void *h, const void *a, uint32_t nb) {
     const ampk_tier *p = (const ampk_tier *)t;
-    return ampk_f32_bits(is_q6 ? p->dot_q6_k_l3((const uint8_t *)q, (const uint8_t *)h, (const uint8_t *)a, nb)
-                               : p->dot_q4_k_l3((const uint8_t *)q, (const uint8_t *)h, (const uint8_t *)a, nb));
+    return ampk_f32_bits((is_q6 ? p->dot_q6_k_l3 : p->dot_q4_k_l3)(q, h, a, nb));
 }
 void dt_dot_l1(const void *t, int32_t is_q4, const void *q, const void *s, const void *a, uint32_t nb, void *out) {
     const ampk_tier *p = (const ampk_tier *)t;
-    if (is_q4) p->dot_q4_0_l1((const uint8_t *)q, (const uint8_t *)s, (const uint8_t *)a, nb, (float *)out);
-    else p->dot_q8_0_l1((const uint8_t *)q, (const uint8_t *)s, (const uint8_t *)a, nb, (float *)out);
+    (is_q4 ? p->dot_q4_0_l1 : p->dot_q8_0_l1)(q, s, a, nb, out);
 }
 void dt_dot_mt(const void *t, int32_t op, const void *q, const void *s, const void *ap, uint32_t m, uint32_t nb, void *out) {
     const ampk_tier *p = (const ampk_tier *)t; const uint8_t *const *a = (const uint8_t *const *)ap;
@@ -125,13 +123,11 @@ void dt_dot_q8_l2_rg(const void *t, const void *q, const void *s, uint32_t qrg, 
 }
 void dt_dot_qk_mt(const void *t, int32_t is_q6, const void *h, uint32_t hs, const void *q, uint32_t qs,
                   const void *ap, uint32_t m, uint32_t nb, void *out) {
-    const ampk_tier *p = (const ampk_tier *)t; const uint8_t *const *a = (const uint8_t *const *)ap;
-    if (is_q6) p->dot_q6_k_mt((const uint8_t *)h, hs, (const uint8_t *)q, qs, a, m, nb, (float *)out);
-    else p->dot_q4_k_mt((const uint8_t *)h, hs, (const uint8_t *)q, qs, a, m, nb, (float *)out);
+    const ampk_tier *p = t;
+    (is_q6 ? p->dot_q6_k_mt : p->dot_q4_k_mt)(h, hs, q, qs, ap, m, nb, out);
 }
 void dt_dot_qk_4r(const void *t, int32_t is_q6, const void *h, uint32_t hs, uint32_t hrs, const void *q, uint32_t qs,
                   uint32_t qrs, uint32_t nrg, const void *ap, uint32_t m, uint32_t nb, void *out) {
-    const ampk_tier *p = (const ampk_tier *)t; const uint8_t *const *a = (const uint8_t *const *)ap;
-    if (is_q6) p->dot_q6_k_4r((const uint8_t *)h, hs, hrs, (const uint8_t *)q, qs, qrs, nrg, a, m, nb, (float *)out);
-    else p->dot_q4_k_4r((const uint8_t *)h, hs, hrs, (const uint8_t *)q, qs, qrs, nrg, a, m, nb, (float *)out);
+    const ampk_tier *p = t;
+    (is_q6 ? p->dot_q6_k_4r : p->dot_q4_k_4r)(h, hs, hrs, q, qs, qrs, nrg, ap, m, nb, out);
 }

@@ -124,6 +124,17 @@
 (def- tok-blob-loop ((i i64) (acc (list str))) -> str
   (if (fx>= i 256) (bytes-concat (reverse acc)) (tok-blob-loop (fx+ i 1) (cons (bytes-byte i) acc))))
 
+;; Llama tokenizer with all byte tokens, one merge (a, b) -> 256 "ab", and 257 "abc" with no merge path, so
+;; tokenizing "abc" only reaches 257 through the whole-vocabulary index the loader builds.
+(def- build-merge-tokenizer () -> str
+  (bytes-concat
+    (list (bytes-concat (list (ad/le32 1) (ad/le32 258) (ad/le32 1) (ad/le32 (tu/unicode-range-count))
+                              (ad/le32 261) (ad/le32 0) (ad/le32 0) (ad/le32 0)))
+          (tok-tab-loop 0 nil)
+          (bytes-concat (list (ad/le32 256) (ad/le32 2) (ad/le32 0) (ad/le32 258) (ad/le32 3) (ad/le32 0)
+                              (ad/le32 97) (ad/le32 98) (ad/le32 256) (ad/le32 0)))
+          (tu/unicode-ranges-bytes) (tok-blob-loop 0 nil) "ababc")))
+
 ;; Build deterministic RoPE cos/sin tables for tmax rows x half cols (exact unit vectors via (1, 0) / (0.8, 0.6) cycle).
 (def- build-rope-tables ((tmax i64) (half i64)) -> (pair str str)
   (let ((c-vals (list 1.0 0.8 0.6 0.0 -0.6 -0.8 -1.0 -0.6))
@@ -700,6 +711,34 @@
          (pkg (af/pack-ampk-full (af/make-ampkspec name meta tspecs plan mp (if tok (build-byte-tokenizer 1) "") nil))))
     (if (car pkg) (cdr pkg) (error (cat "failed to pack " failure " pkg: " (cdr pkg))))))
 
+;; Tiny Llama package with the merge tokenizer and a valid META tail naming 257 as an EOS id. Opening it runs
+;; the META tail and loaded-section validators and builds the uint32_t vocabulary index in the model slab.
+(def- build-merge-pkg () -> str
+  (let* ((tspecs (list (af/make-ampktensor 0 0 (list 32 258) 0 (const-f32-bytes (fx* 258 32) 0.1 nil) "")
+                       (af/make-ampktensor 0 0 (list 32 258) 0 (const-f32-bytes (fx* 258 32) 0.01 nil) "")))
+         (bufs (list (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1032 6)
+                     (af/make-ampkbuffer t 1152 320 6) (af/make-ampkbuffer t 1472 3129 6)
+                     (af/make-ampkbuffer t 4608 1572864 6) (af/make-ampkbuffer nil 1577472 1024 6)))
+         (roles (small-text-roles t))
+         (views (list (tview 0 128 128 258) (tview 1 128 128 258) (bview 0 4) (bview 5 128)))
+         (ops (list (af/make-ampkop 1 0 (list 0 2 3) nil 0 0)
+                    (af/make-ampkop 19 0 (list 3 3) (list 0) 0 0)
+                    (af/make-ampkop 20 0 (list 3 3) (list 0 0) (rn/f32-bits 0.17677669529663687) 0)
+                    (af/make-ampkop 21 0 (list 3 1) nil 0 0)))
+         (tail (bytes-concat (list (ad/le32 1) (ad/le32 3) (ad/le32 16) (ad/le32 4) (ad/le32 257))))
+         (meta (af/meta-section
+                 (list (cons 0 1) (cons 4 1) (cons 16 (len bufs)) (cons 20 (len roles))
+                       (cons 24 1) (cons 28 (len ops)) (cons 32 (len views))
+                       (cons 36 1) (cons 44 32) (cons 48 64) (cons 52 1) (cons 56 1) (cons 60 32)
+                       (cons 64 258) (cons 68 80) (cons 72 8) (cons 76 1) (cons 80 1)
+                       (cons 84 (rn/f32-bits 10000.0)) (cons 164 1) (cons 172 4)
+                       (cons 176 (rn/f32-bits 1.0e-5)))
+                 1578496 tail))
+         (plan (af/plan-section (list (af/make-ampkprogram 1 0 (len ops))) views ops))
+         (mp (af/memplan-section 1578496 bufs roles))
+         (pkg (af/pack-ampk-full (af/make-ampkspec "test-merges" meta tspecs plan mp (build-merge-tokenizer) nil))))
+    (if (car pkg) (cdr pkg) (error (cat "failed to pack merge pkg: " (cdr pkg))))))
+
 ;; Row 0 of EMBED holds qNaN; row 1 is finite.
 (def- build-nan-pkg () -> str
   (build-small-text-pkg "test-nan-w1" "nan" (small-text-embed 2143289344) 'none nil nil))
@@ -1191,7 +1230,7 @@
 
 ;; Run AArch64 freestanding E2E parity across scalar, neon, dotprod and i8mm under qemu-aarch64.
 (def- run-a64-e2e ((llama-p str) (llama2-p str) (q8kv-p str) (kq3-p str) (g5f-p str) (g5q-p str)
-                   (ref-a str) (ref-b str) (ref-k str) (ref-g5f str) (ref-g5q str) (dir str))
+                   (merge-p str) (ref-a str) (ref-b str) (ref-k str) (ref-g5f str) (ref-g5q str) (dir str))
   -> i64 (!io !fs !fs-ro !exec)
   (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
     (cond
@@ -1256,7 +1295,10 @@
                                      (fx+ (check-e2e-sig "a64 gqa5 q8 neon" (list qemu "-cpu" "max" bin g5q-p "neon") ref-g5q)
                                           (fx+ (check-e2e-sig "a64 gqa5 q8 dotprod" (list qemu "-cpu" "max" bin g5q-p "dotprod") ref-g5q)
                                                (check-e2e-sig "a64 gqa5 q8 i8mm" (list qemu "-cpu" "max" bin g5q-p "i8mm") ref-g5q)))))))
-                  (f (fx+ f1 f2)))
+                  (rm (run-expect-marker "a64 merges" "[PASS] a64-merges"
+                                         (list qemu "-cpu" "max" bin "--check-merges" merge-p)))
+                  (_pm (if (car rm) (print (cdr rm)) nil))
+                  (f (fx+ (fx+ f1 f2) (if (car rm) 0 1))))
              (if (fx= f 0)
                (print "[PASS] runtime AArch64 E2E parity: scalar, neon, dotprod and i8mm match x86-64 bit for bit on Llama L1/L2 (smmla prefill + sdot decode), Q8_0 KV, Q4_K/Q6_K L3, and GQA5 (qpk=5) F16/Q8_0 models")
                nil)
@@ -1288,6 +1330,7 @@
          (g5f-res (build-gqa5-pkg 1))
          (g5q-res (build-gqa5-pkg 8))
          (nan-bytes (build-nan-pkg))
+         (merge-bytes (build-merge-pkg))
          (btok-bytes (build-bad-tok-pkg))
          (btail-bytes (build-bad-tail-pkg 3 256))
          (bwkey-bytes (build-bad-tail-pkg 5 3))
@@ -1306,6 +1349,7 @@
          (_w2i (write-file (cat dir "/synth_gqa5_q8.ampk") (car g5q-res)))
          (_w2j (write-file (cat dir "/gqa5_ref.txt") (cat (cdr g5f-res) (cat "\n" (cat (cdr g5q-res) "\n")))))
          (_w3 (write-file (cat dir "/synth_nan.ampk") nan-bytes))
+         (_w3b (write-file (cat dir "/synth_merges.ampk") merge-bytes))
          (_w4 (write-file (cat dir "/bad_tok.ampk") btok-bytes))
          (_w5 (write-file (cat dir "/bad_tail.ampk") btail-bytes))
          (_w5b (write-file (cat dir "/bad_tail_wkey.ampk") bwkey-bytes))
@@ -1323,7 +1367,8 @@
                   (ac/v-ok-p (ac/check-package p2-bytes nil))
                   (ac/v-ok-p (ac/check-package (car g5f-res) nil))
                   (ac/v-ok-p (ac/check-package (car g5q-res) nil))
-                  (ac/v-ok-p (ac/check-package nan-bytes nil)))))
+                  (ac/v-ok-p (ac/check-package nan-bytes nil))
+                  (ac/v-ok-p (ac/check-package merge-bytes nil)))))
     (cons ok nv)))
 
 ;; Build a list of n copies of bool v for sampler mask regression checks.
@@ -1406,6 +1451,7 @@
          (p0-p (cat dir "/pad261_l0.ampk"))
          (p2-p (cat dir "/pad261_l2.ampk"))
          (nan-p (cat dir "/synth_nan.ampk"))
+         (merge-p (cat dir "/synth_merges.ampk"))
          (btok-p (cat dir "/bad_tok.ampk"))
          (btail-p (cat dir "/bad_tail.ampk"))
          (bwkey-p (cat dir "/bad_tail_wkey.ampk"))
@@ -1508,7 +1554,7 @@
                          (run-gqa5-native abin aubin (if (car ba-gcc) (cdr ba-gcc) "") g5f-p g5q-p (car g5-refs) (cadr g5-refs))
                          (cons 0 (cons "" ""))))
                   (fa64 (if has-al
-                          (run-a64-e2e llama-p llama2-p q8kv-p kq3-p g5f-p g5q-p
+                          (run-a64-e2e llama-p llama2-p q8kv-p kq3-p g5f-p g5q-p merge-p
                                        sig-a sig-b sig-k (car (cdr rg5)) (cdr (cdr rg5)) dir)
                           0))
                   (fcg (if has-al (run-cgroup-evidence abin llama-p) 0))

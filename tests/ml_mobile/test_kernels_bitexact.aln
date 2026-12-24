@@ -1340,7 +1340,7 @@
                      " -z stack-size=262144 --gc-sections"
                      " --export=hx_puts --export=hx_wasm_buffer --export=hx_wasm_capacity"
                      " --export=hx_wasm_arg_buffer --export=hx_scratch_base --export=hx_scratch_cap"
-                     " --export=hx_stack_low --export=kh_guarded --export=kh_guarded_free"
+                     " --export=hx_stack_low --export=hx_guarded --export=hx_guarded_free"
                      " --export=hx_buf_alloc --export=hx_buf_free --export=kh_ap_bytes --export=kh_ap_set"
                      " --export=ampk_find_tier"
                      " --export=kh_fenv_begin --export=kh_fenv_end --export=kh_quant --export=kh_dot_qa"

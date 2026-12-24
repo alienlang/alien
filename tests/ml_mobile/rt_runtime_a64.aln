@@ -18,6 +18,8 @@
           ((q c-ptr) (s c-ptr) (ap c-ptr) (m u64) (nb u64) (out c-ptr)) -> void)
 (extern-c x-dot-f16-4x3 "ampk_dot_f16_f32_4x3" ((w c-ptr) (ws u64) (xp c-ptr) (n u64) (out c-ptr)) -> void)
 (extern-c x-expdiff-row "ampk_expdiff_row_f32" ((sc c-ptr) (m-t f32) (tlen u32)) -> void)
+(extern-c x-tokenize "ampk_tokenize"
+  ((m c-ptr) (txt c-str) (len u64) (flags u32) (out c-ptr) (cap i32) (out-n c-ptr) (err c-ptr)) -> i32)
 ;; Two extern C forwarders from tests/ml_mobile/mlm_a64_bridge.c (-DAMPK_A64_BRIDGE_RUNTIME).
 (extern-c x-dot-f16 "a64_dot_f16_f32" ((w c-ptr) (x c-ptr) (n u64)) -> u32)
 (extern-c x-expdiff "a64_expdiff_f32" ((a u32) (b u32)) -> u32)
@@ -310,11 +312,49 @@
     (a/c-guarded-free x 1536)
     rc))
 
-;; Freestanding AArch64 whole-model E2E entry point (usage: runtime_a64_test <pkg> <tier> | --check-guards).
+;; True iff the int32 tokens at out, from index i, are exactly ids.
+(def- tok-ids-eq ((out int) (ids (list i64)) (i i64)) -> bool !ffi
+  (or (null ids) (and (fx= (ffi-read-i32 out (fx* i 4)) (car ids)) (tok-ids-eq out (cdr ids) (fx+ i 1)))))
+
+;; True iff tokenizing text on m succeeds and yields exactly ids.
+(def- tok-eq ((m int) (text str) (ids (list i64)) (out int) (out-n int)) -> bool !ffi
+  (and (fx= (x-tokenize m text (len text) 0 out 4 out-n 0) 0)
+       (fx= (ffi-read-i32 out-n 0) (len ids))
+       (tok-ids-eq out ids 0)))
+
+;; True iff m carries the merge fixture and runs it: "ab" merges, "abd" applies that merge inside a longer
+;; piece, "abc" reaches the token with no merge path only through the vocabulary index, and prefill runs.
+(def- merge-model-ok ((m int) (out int) (out-n int)) -> bool !ffi
+  (and (not (= m 0))
+       (fx= (a/c-meta32 m 64) 258)
+       (fx= (a/c-meta32 m 164) 1)
+       (tok-eq m "ab" (list 256) out out-n)
+       (tok-eq m "abd" (list 256 100) out out-n)
+       (tok-eq m "abc" (list 257) out out-n)
+       (progn (ffi-write-i32 out 0 257) (fx= (a/c-prefill m out 1) 0))))
+
+;; Open the merge fixture twice in one process, so the second open must release the first mapping and build the
+;; vocabulary index again in fresh untyped storage. Neither model pointer is used after the next open.
+(def- run-check-merges ((pkg str)) -> i64 (!io !ffi)
+  (let* ((tr (a/c-find-tier "scalar")) (out (a/c-guarded 16)) (out-n (a/c-buf-alloc 4))
+         (rc (cond
+               ((or (= out 0) (= out-n 0) (not (a/c-tier-valid tr "scalar")))
+                (progn (print-err "[FAIL] a64 merges setup") 1))
+               ((not (merge-model-ok (a/c-open-pkg pkg tr) out out-n))
+                (progn (print-err "[FAIL] a64 merges first open") 1))
+               ((not (merge-model-ok (a/c-open-pkg pkg tr) out out-n))
+                (progn (print-err "[FAIL] a64 merges reopen") 1))
+               (t (progn (print "[PASS] a64-merges vocab=258 merges=1 reopen=1 index=257") 0)))))
+    (a/c-buf-free out-n 4)
+    (a/c-guarded-free out 16)
+    rc))
+
+;; Freestanding AArch64 E2E entry (usage: runtime_a64_test <pkg> <tier> | --check-guards | --check-merges <pkg>).
 (def main () -> i64 (!io !ffi)
   (let ((av (sys-argv)))
     (cond
       ((and (fx= (len av) 2) (equal (a/nth-str av 1) "--check-guards")) (run-check-guards))
+      ((and (fx= (len av) 3) (equal (a/nth-str av 1) "--check-merges")) (run-check-merges (a/nth-str av 2)))
       ((not (fx= (len av) 3)) (progn (print-err "usage: runtime_a64_test <pkg> <tier>") 2))
       (t
        (let* ((pkg (a/nth-str av 1))

@@ -26,7 +26,7 @@ void hx_puts(int fd, const char *s) {
     }
 }
 
-long hx_read_file(const char *path, char **out) {
+int64_t hx_read_file(const char *path, char **out) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
     size_t len = 0;
@@ -46,10 +46,10 @@ long hx_read_file(const char *path, char **out) {
     close(fd);
     g_file[len] = '\0';
     *out = g_file;
-    return (long)len;
+    return (int64_t)len;
 }
 
-static void *hx_guarded_impl(size_t bytes, int lead) {
+static void *hx_guarded_impl(uint64_t bytes, int lead) {
     long page = sysconf(_SC_PAGESIZE);
     if (page <= 0) return 0;
     size_t pg = (size_t)page;
@@ -65,11 +65,11 @@ static void *hx_guarded_impl(size_t bytes, int lead) {
     return lead ? base + pg : base + data - bytes;
 }
 
-void *hx_guarded(size_t bytes) { return hx_guarded_impl(bytes, 0); }
-void *hx_guarded_lead(size_t bytes) { return hx_guarded_impl(bytes, 1); }
+void *hx_guarded(uint64_t bytes) { return hx_guarded_impl(bytes, 0); }
+void *hx_guarded_lead(uint64_t bytes) { return hx_guarded_impl(bytes, 1); }
 void *hx_alloc_untyped(size_t bytes) { return hx_guarded_impl(bytes, 0); }
 
-void hx_guarded_free(void *ptr, size_t bytes, int lead) {
+void hx_guarded_free(void *ptr, uint64_t bytes, int lead) {
     if (!ptr) return;
     long page = sysconf(_SC_PAGESIZE);
     if (page <= 0) return;

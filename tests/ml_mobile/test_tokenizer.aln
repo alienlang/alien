@@ -603,7 +603,7 @@
                             " --export=hx_puts --export=hx_wasm_buffer --export=hx_wasm_capacity"
                             " --export=hx_wasm_arg_buffer --export=hx_scratch_base --export=hx_scratch_cap"
                             " --export=hx_stack_low --export=hx_buf_alloc --export=hx_buf_free"
-                            " --export=tk_setup_model --export=tk_err_msg"
+                            " --export=tk_reset_meta --export=tk_validate --export=tk_bind --export=tk_err_msg"
                             " --export=tk_tokenize --export=tk_token_bytes --export=tk_trie_ptr"
                             " --export=tk_info --export=tk_ip_ctrl"))))
                 (l (if (fx= (at ca 0) 0)

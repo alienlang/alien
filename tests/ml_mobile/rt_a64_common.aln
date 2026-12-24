@@ -180,7 +180,7 @@
   (def c-fpcr-set ((v i64)) -> void !ffi (x-fpcr-set v))
   ;; Compute exact binary32 (float)v * f32(scale-bits) inside ampk_fenv_call, returning IEEE u32 bits.
   (def c-scale-f32 ((v i64) (scale-bits i64)) -> i64 !ffi (x-scale-f32 v scale-bits))
-  ;; Open and validate an AMPK package into the freestanding static slab.
+  ;; Open and validate an AMPK package into fresh untyped mapped storage, replacing any earlier model.
   (def c-open-pkg ((path str) (tr int)) -> int !ffi (x-open-pkg path tr))
   ;; Read a bounds-checked 32-bit META field at byte offset key.
   (def c-meta32 ((m int) (key i64)) -> i64 !ffi (x-meta32 m key))
