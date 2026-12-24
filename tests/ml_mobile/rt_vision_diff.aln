@@ -7,7 +7,7 @@
   (import rt_mini_diff :as md)
   (export cmd-diff-ops)
 
-  (extern-c c-vis-exec-raw "ampk_wb_vis_exec_op" ((e c-ptr)) -> i32)
+  (extern-c c-exec-image "ampk_exec_image_encode" ((m c-ptr)) -> i32)
   (extern-c c-vis-ws-size "ampk_wb_vis_ws_size" ((s u32)) -> u64)
   (extern-c c-vis-resize-raw "ampk_vis_resize"
             ((arch u32) (s u32) (ws c-ptr) (ws-sz u64) (row c-ptr) (ctx c-ptr)
@@ -41,7 +41,7 @@
   ;; Pack one PLAN op record in Pure Alien and execute it via image_encode.
   (def- c-vis-exec-op ((e int) (op i64) (fl i64) (n-ops i64) (vs int) (ints int) (f0-bits i64)) -> i64 (!ffi)
     (if (not (fx= (md/mini-write-op e op fl n-ops vs ints f0-bits) 0))
-      (c-vis-exec-raw e)
+      (let ((m (md/mini-program e 2))) (if (= m 0) (md/k-err-arg) (c-exec-image m)))
       (md/k-err-arg)))
 
   ;; Mirrored vision diff-ops opcodes, flags, and META offsets (pinned in vision_harness.c).

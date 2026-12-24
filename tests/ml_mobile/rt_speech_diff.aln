@@ -5,23 +5,26 @@
 (module rt_speech_diff
   (import rt_ffi_common :as fc)
   (import rt_mini_diff :as md)
-  (export cmd-diff-ops)
+  (export cmd-diff-ops whisper-meta)
 
-  (extern-c c-sp-wm "ampk_wb_sp_wm" ((m c-ptr)) -> c-ptr)
-  (extern-c c-sp-exec-raw "ampk_wb_sp_exec_op" ((e c-ptr) (is-audio u32)) -> i32)
-  (extern-c c-sp-cross-attn "ampk_wb_sp_cross_attn"
-            ((e c-ptr) (v0 u32) (v1 u32) (sc u32) (nq u32)) -> i32)
+  (extern-c c-exec-audio "ampk_exec_audio_encode" ((m c-ptr)) -> i32)
+  (extern-c c-exec-vad "ampk_exec_vad_step" ((m c-ptr)) -> i32)
+  (extern-c c-sp-cross-attn "ampk_wb_sp_cross_attn" ((m c-ptr) (views c-ptr) (sc u32) (nq u32)) -> i32)
   (extern-c c-exec-logit-rules "ampk_exec_logit_rules" ((m c-ptr) (hlen u32)) -> i32)
   (extern-c c-grammar-state "ampk_whisper_grammar_state"
             ((wm c-ptr) (hist c-ptr) (len u32) (out-hl c-ptr) (out-hn c-ptr)) -> u32)
   (extern-c c-grammar-accept "ampk_whisper_grammar_accept"
             ((wm c-ptr) (hist c-ptr) (cur-len u32) (add c-ptr) (n-add u32)) -> i32)
 
+  ;; Borrow the embedded Whisper metadata from a live or miniature model (pinned by mlm_mini_env.h).
+  (def whisper-meta ((m int)) -> int !ffi (if (= m 0) 0 (ffi-ptr-add m 2476)))
+
   ;; Pack one PLAN op record in Pure Alien and execute it via audio_encode or vad_step.
   (def- c-sp-exec-op ((e int) (is-audio i64) (op i64) (fl i64) (n-ops i64)
                       (vs int) (ints int) (f0-bits i64)) -> i64 (!ffi)
     (if (not (fx= (md/mini-write-op e op fl n-ops vs ints f0-bits) 0))
-      (c-sp-exec-raw e is-audio)
+      (let* ((vad (fx= is-audio 0)) (m (md/mini-program e (if vad 1 0))))
+        (cond ((= m 0) (md/k-err-arg)) (vad (c-exec-vad m)) (t (c-exec-audio m))))
       (md/k-err-arg)))
 
   ;; Mirrored speech diff-ops opcodes, flags, META offsets, and role ids (pinned in speech_harness.c).
@@ -528,7 +531,9 @@
                                        (md/write-u32-6 ints 0 0 0 0 0 0)
                                        (and (md/check-rc "CROSS_KV" (c-sp-exec-op e 1 (op-cross-kv) 0 2 vs ints 0) 0)
                                             (md/check-u8-exact "CROSS_KV" pekv wkv ekv-sz)
-                                            (md/check-rc "CROSS_ATTN" (c-sp-cross-attn e v2 v3 sc-u nq) 0)
+                                            (md/mini-view-pair e vs v2 v3)
+                                            (md/check-rc "CROSS_ATTN"
+                                                         (c-sp-cross-attn (md/mini-model e) vs sc-u nq) 0)
                                             (md/check-u32-bits "CROSS_ATTN" po wo qn))))))))
                 (fc/xfree wkv)
                 (fc/xfree wo)
@@ -554,7 +559,7 @@
   ;; Validate and populate mini_env->m.wm (1096-byte ampk_whisper_meta pinned in speech_harness.c); returns 1 or 0.
   (def- sp-set-wm ((e int) (multi i64) (eot i64) (sot i64) (prev i64) (nots i64) (blank i64) (fts i64)
                    (tr i64) (tl i64) (sb i64) (sn i64) (mit i64) (vocab i64) (nl i64) (langs int)) -> i64 (!ffi)
-    (let ((wm (if (= e 0) 0 (c-sp-wm (md/mini-model e)))))
+    (let ((wm (whisper-meta (md/mini-model e))))
       (if (or (= wm 0) (< vocab 1) (> vocab 65536) (< nl 0) (> nl 128) (and (> nl 0) (= langs 0))
               (not (md/u32-p multi)) (not (md/u32-p tr)) (not (md/u32-p tl))
               (not (md/u32-p sb)) (not (md/u32-p sn)) (< eot 0) (< blank 0) (< mit 0)
@@ -701,7 +706,7 @@
                            (md/mini-init e)
                            (if (fx= (sp-set-wm e multi eot sot prev nots blank fts tr tl 0 0 0 vocab nlang langs) 0)
                              (md/bad-bounds "GRAMMAR")
-                             (let* ((wm (c-sp-wm (md/mini-model e)))
+                             (let* ((wm (whisper-meta (md/mini-model e)))
                                     (_z0 (ffi-write-i32 outs 0 0))
                                     (_z1 (ffi-write-i32 outs 4 0))
                                     (st (c-grammar-state wm hist hlen outs (ffi-ptr-add outs 4)))
