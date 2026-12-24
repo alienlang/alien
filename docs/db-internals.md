@@ -208,11 +208,11 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
     - Change-stream watermark monotonicity, exact dedup, quorum/high-water gating, fail-closed gaps, and leaderless-window rediscovery (10).
     - `dw_dist_htap` vector watermarks plus `ADBE` suite dispatch, header-bound HKDF info, zero key/salt rejection, fixnum length guard, unique chunk nonces, and anti-rollback (10).
 - **Extracted-Code Lean 4 Proofs**
-  - **Artifacts**: `bench/verify/db/AlienDbExtracted.lean` (extracted by `alien-lean` from 11 shipped `lib/db` modules), `bench/verify/db/AlienDbExtractedProof.lean`, `bench/verify/db/check-db-extraction.aln`
+  - **Artifacts**: `bench/verify/db/AlienDbExtracted.lean` (extracted by `alien-lean` from 11 shipped `lib/db` modules), `bench/verify/db/AlienDbExtractedProof.lean`, `run_verify.aln --check-crypto-extraction AlienDbExtracted`
   - **Proof count & audit**: **68 sealed public theorems** (`48` private lemmas, `116` total; `0 sorry`, Init-only, every public theorem `#print axioms` audited) stated directly over the extracted Alien definitions with no hand-written model in between.
   - **Scope (storage & edge):** `backup_enc` `ADBE` v1 bounds; `embed_wasm_wal` `ADBW` v2/v3 frame and overflow bounds; `types` u60/i61 caps; `pager_wb` `APG1` `fixp`/`layout_word` injectivity; `pager_vacuum` error-code distinctness; `pager_inline` entry/word bounds.
   - **Scope (HTAP, Wasm & cluster):** `dw_dist_htap` `ShardRange` ownership and disjointness; `embed_reactive_core` PAL buffer disjointness and 128-bit sum; `embed_wasm_accounts` row-count cap and linear-memory bounds; `acr_dist_alnr` interval routing and `move-ranges`; `sql_render` SQLi identifier whitelist.
-  - **Drift gate**: `check-db-extraction.aln --check` re-runs `alien-lean` and fails on any byte drift; `make verify-db` runs it before checking both Lean files.
+  - **Drift gate**: `run_verify.aln --check-crypto-extraction AlienDbExtracted` re-runs `alien-lean` and fails on any byte drift; `make verify-db` runs it before checking both Lean files.
 - **Deterministic Crash Simulation & Live Jepsen**
   - **Artifacts**: `tests/db/run_db_tests.aln`, `tests/db/w11_dist_alnr_jepsen_test.aln`
   - **Scope & Guarantee**: **100 deterministic `ChaosDisk` crash seeds** (power loss, torn WAL tails, bit flips, EIO fencing) plus a live multi-process `ALNR` Jepsen suite (real `kill -9`, 2PC recovery, quorum replication, and failover).

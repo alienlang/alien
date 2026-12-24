@@ -238,6 +238,7 @@
                      "dns_sec" "/dnssec" "/dns/sec" "/sec" "_sec")))
         (equal-any-p p (list "Makefile" "lib/non_aln_scope.aln" "bench/perf_guard/tradeoff.json" "tools/scripts/check_pre_push.aln"
                 "tools/scripts/check_perf_guard.aln" "bench/verify/check-lean-extraction.aln" "tools/scripts/check-lean-extraction.aln"
+                "bench/verify/extraction_manifest.txt"
                 "tools/scripts/check-test-hygiene.aln" "tools/scripts/check-ml-rt-size.aln" "tools/scripts/sync-doc-links.aln")) (s/ends-with lo ".lean"))))
 ;; True when path p is a generated benchmark result/summary/chart/README artifact under bench/ (outside bench/perf_guard/ and bench/verify/). Uses a strict positive allowlist for canonical generated outputs (`README.md`, `*.svg`, `results.json`, `*_results.json`, `*_summary.json`, `*_report.json`, `*_measurements.json`, `*_timings*.json`) while rejecting specs, verifier metadata, oracle/pin/fixture/config paths (in BOTH directory and filename components), and SHA-256-audited ML parity scorecards (`bench/ml/results_*.json`) so all integrity inputs stay review-gated.
 (def- bench-data-doc-p ((p str)) -> bool (let* ((lo (ascii-lower p)) (base (path-base lo)))

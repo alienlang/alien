@@ -25,7 +25,8 @@ claim. Debt includes uncoupled models and dead lemmas; allow no additions and dr
 - **`extracted` (`@alien-proof: extracted`):** Mechanically extracted straight from the live `.aln`
   or Typed Alien-S source via `build/alien-lean` / `alien --lean`, guarded by `make check-lean-extraction`
   ([`bench/verify/check-lean-extraction.aln`](../../bench/verify/check-lean-extraction.aln)) and
-  `make verify-provenance` alongside per-suite freshness checks (`check-*-extraction.aln`,
+  `make verify-provenance` alongside per-suite freshness checks (`check-lean-extraction.aln --suite <name>` over
+  `bench/verify/extraction_manifest.txt`, the remaining custom `check-*-extraction.aln` scripts,
   `make verify-alien-s-extract`, `make verify-os-extract`, `make verify-os-unified-extract`,
   `make verify-codec`, `make verify-*-checked`) so any drift between production `.aln` code and checked
   `.lean` fails CI immediately.
