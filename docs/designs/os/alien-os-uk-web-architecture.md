@@ -1,6 +1,6 @@
-# AlienOS KVM Web Unikernel & AArch64 Architecture Summary (Waves 1-6)
+# AlienOS KVM Web Unikernel & AArch64 Architecture Summary (Waves 1-7)
 
-Status: shipped Wave 5B+6 architecture summary consolidating `bench/alien_os/uk_web/`. For the original
+Status: shipped Wave 7 (7A+7B+7C+7D) architecture summary consolidating `bench/alien_os/uk_web/`. For the original
 hosted-target specification see [`alien-os-target.md`](alien-os-target.md); for live benchmark
 numbers and reproduction commands see
 [`bench/alien_os/uk_web/README.md`](../../../bench/alien_os/uk_web/README.md); for the W4
@@ -11,7 +11,7 @@ EL1/EL0 AArch64 capstone design see
 
 ## 1. Hosted Guest Architecture (`x86-64-alienos` & `aarch64-alienos`)
 
-- **Two-object zero-C guest split:** `uk_alienweb.elf` (`700,512 B`) contains `0` C and `0`
+- **Two-object zero-C guest split:** `uk_alienweb.elf` (`719,320 B`) contains `0` C and `0`
   hand-written assembly. Pure-Alien [`uk_elf_link.aln`](../../../bench/alien_os/uk_web/uk_elf_link.aln)
   statically links two compiler-emitted ELF64 objects into 3 disjoint 4 KiB-aligned W^X `PT_LOAD`
   segments (`R E` `.text` at `0x400000`, `R` `.rodata` at `0x700000`, `RW` `.data/.bss` at
@@ -34,12 +34,24 @@ EL1/EL0 AArch64 capstone design see
   - Per-vCPU `64 MiB` lossless `O(log P)` segment-tree bitmap heap shards keep a monotonic fresh
     high-water page so only recycled pages are zeroed (`pal_zero_pages` checks bounds once per range,
     emitting zero per-store bounds checks); `512 KiB` L2-resident guest nursery plus a 2-slot old-gen
-    ping-pong ring curb major-GC churn (live 5-round Wave 5B+6 `results.json` on the `700,512 B` ELF,
-    `uk_vmm` `90,816 B`, host loadavg `75.80 -> 56.36`, THP `madvise`, median `0` drops/retx, max `0`
-    `tx_full`, `0` checksum mismatches across all 40 arms on W1/W8a and all 39 non-Go arms on W4 with
-    `go-4` W4 self-consistent on `&#34;` escaping: recycled pages zeroed dropped from `265,368 ->
-    38,040 KiB` W1 and `234,648 -> 13,464 KiB` W4, while 1-core peak RSS rose from Wave 4's `8.80 ->
-    11.53 MiB` W1 and `9.01 -> 9.55 MiB` W4).
+    ping-pong ring curb major-GC churn (live 5-round Wave 7 `results.json` on the `719,320 B` ELF,
+    `uk_vmm` `96,256 B`, host loadavg `101.30 -> 102.02` (~50% host load), THP `madvise`, median `0`
+    drops/retx, max `0` `tx_full`, `0` checksum mismatches across all 40 arms on W1/W8a and all 39
+    non-Go arms on W4 with `go-4` W4 self-consistent on `&#34;` escaping: recycled pages zeroed
+    dropped from `265,368 -> 38,040 KiB` W1 and `234,648 -> 7,320 KiB` W4, with 1-core peak RSS
+    `9.63 MiB` W1 and `9.02 MiB` W4). Balanced Wave 7 vs prior Wave 5B+6 (`39e30422d0`) sweep notes:
+    8-core W4 jumped to `272,210 req/s` (`aw-5v3q-spsc-8c`, `+48.4%` vs prior `183,410`; `1.12x`
+    Linux `alienweb-8` `244,094`), and 8-core W1 reached `909,224 req/s` (`aw-2v6q-poll-8c`, `+27.0%`
+    vs prior best 8c arm `aw-4v-poll-8c` `715,829`, `+56.7%` vs prior noisy `aw-2v6q-poll-8c`
+    `580,186`; `1.01x` `alienweb-8` `896,270`). In this sweep, which ran at higher host load (`101.30
+    -> 102.02` vs `75.80 -> 56.36`), 9 of 12 workload/core budgets had lower absolute median RPS
+    (`-1.1%` to `-14.6%`): most rivals also fell, though AlienOS fell more than its rivals on 2-core
+    W1 (`-13.7%` vs `-9.8%` to `+1.1%`, shifting 2c W1 to Active WIP at `311,039` vs
+    `alienweb-veth-2` `314,474`, `0.99x`) and on 2-core and 4-core W8a (`-13.3%` and `-14.6%`), so
+    observed regressions cannot be attributed solely to the code changes. The 8c W4, 8c W1, and 1c W4
+    leads over Linux `alienweb` have overlapping IQRs, and multi-vCPU poll THP bulk prefault trades
+    higher peak RSS and multi-vCPU cold-start latency (`aw-4v-poll-8c` W1 RSS `22.31 -> 34.76 MiB`;
+    `aw-2v6q-poll-8c` W1 `first200_ms` `7.59 -> 14.68 ms`, `prefault` `1.37 -> 5.64 ms`).
   - `alienos_pal_getrandom` runs a per-vCPU RFC 8439 ChaCha20 fast-key-erasure DRBG seeded by host
     `getrandom(2)` in `PAL_META` before `KVM_RUN`.
   - Keep-alive request handling takes 2 fused `aos_*` crossings (`aos_tcp_tx_claim_cur` +
@@ -49,23 +61,26 @@ EL1/EL0 AArch64 capstone design see
     scheduler turn, `K-H-RDY` non-sleep in `vnet_rings_pending`/`aos_idle_halt`, and SPSC inflight
     halt suppression so clock refresh, timeouts, credit waiters, higher CIDs, quiet sibling timers,
     and helper completions never starve.
-- **SafeHtml 8-byte `u64` SWAR streaming (`html-special-mask64`):** `html-render-id-table-safe` and
+- **SafeHtml 8-byte `u64` SWAR streaming (`html-special-mask64`) & Wave 7C-2 `IdTablePlan`:**
+  `html-render-id-table-safe`, `html-compile-id-table-plan`, `html-render-id-table-plan-safe`, and
   `lib/web/html_escape.aln` combine an exact 8-byte `u64` SWAR special-byte mask
   (`html-special-mask64`, single-instruction logical immediates on AArch64 with fail-closed non-zero
-  fallback), multiply-shift packed `i64` digit words (`strbuf-push-i64-fast!`), one-time
-  primary/alternate URL classification (`O(URL + rows)`), a cumulative `16 MiB` streaming cap, and
+  fallback), a 200-byte read-only `DIGITS2` LUT with decimal-width-partitioned 5-arg zero-spill
+  2-row-unrolled primary loops and 6-arg chunked mixed-stride loops, isolated zero-copy FBIP
+  `sb-freeze-id-table` (`rt_fbip_strbuf_to_str`), one-time primary/alternate URL classification
+  (`O(URL + rows)`), a cumulative `16 MiB` streaming cap, and opaque effect-sealed `IdTablePlan` plus
   unforgeable tag-checked `SafeDigits`/`SafeUrlPrefix` tokens.
 
 ## 2. Pure-`.aln` VMM Boundary & VirtIO Data-Plane Invariants
 
 - **Razor-thin C shim (`<= 870` LOC) + 109 `--strict-unpriv` Alien-S functions:**
-  [`uk_vmm.c`](../../../bench/alien_os/uk_web/uk_vmm.c) (`862` LOC, `0` lines over 120 cols,
+  [`uk_vmm.c`](../../../bench/alien_os/uk_web/uk_vmm.c) (`864` LOC, `0` lines over 120 cols,
   `gcc` and `clang -std=gnu11 -O2 -Wall -Wextra -Werror` clean) retains only KVM, `vhost-net`, TAP,
   rtnetlink, pthread, and signal syscalls, guarded by `_Static_assert` ABI checks (`kvm_regs`,
   `kvm_msrs`, `kvm_msr_entry`, `bpf_attr`, `sockaddr_un`, `vhost_vring_addr`, ioctl codes, and
   prefault errno values). All pure VMM logic lives in `109` `--strict-unpriv` Typed Alien-S functions
   (`105` exported leaves) in [`uk_vmm_leaves.aln`](../../../bench/alien_os/uk_web/uk_vmm_leaves.aln)
-  (`2,387` LOC): CLI/IP parsing, guest memory layout (rejecting flat `nqueues < ncpu` while
+  (`2,416` LOC): CLI/IP parsing, guest memory layout (rejecting flat `nqueues < ncpu` while
   supporting ELF SPSC worker layouts), linear-time ELF64 validation (the full-read fallback copies
   `PT_LOAD` bytes from the already-validated image buffer so post-validation file swaps cannot reach
   guest RAM), 4-level W^X page tables, `vmm_plan_vhost_prepare`/`vmm_plan_vhost_start` ioctl plans,
@@ -125,19 +140,23 @@ EL1/EL0 AArch64 capstone design see
 
 ## 4. Cold-Start Anatomy
 
-- **Strict 1-core cold-from-zero (`first200_ms`, live 5-round Wave 5B+6 `results.json` on the
-  `700,512 B` ELF, `uk_vmm` `90,816 B`, host loadavg `75.80 -> 56.36`, THP `madvise`):**
-  `aw-1v-halt-1c` reaches its first complete HTTP 200 in `5.51 ms` (W1, VMM `UK_READY` `3.56 ms`;
-  `2.86x` faster than `--prefault 0` at `15.77 ms`) and `9.04 ms` on W8a (improved from Wave 4's
-  `9.74 ms`, while W8a VMM `UK_READY` rose from `5.88 -> 6.54 ms`) vs `45.21 ms` for Linux
-  `alienweb-1` (`8.21x` faster) and `5.47 ms` for 4-core `go-4`. Separately reported parked-VM
-  `warm_wake_ms` (idle in `HLT` for `100 ms`) is `0.75 ms` (`[0.70..0.98]`).
-- **Nested-KVM kernel floor (Wave 5B+6 `results.json` on the `700,512 B` ELF):** W1 median VMM
-  `UK_READY` (`3.56 ms`, down from `7.62 ms` in Wave 4) is dominated by host KVM setup:
-  `KVM_CREATE_VM` + memory slot (`0.83 ms`) plus `KVM_CREATE_VCPU` (`1.06 ms`) = `1.88 ms`
-  (`52.8%`, unrounded sum `1.8815 / 3.5610 ms`), plus parallel `prefault` (`0.48 ms`). All
-  guest-side boot stages together take `0.42 ms`: `uk_main` prologue `0.06 ms`, BCFG virtio-net
-  `0.27 ms`, and ARP/ready `0.09 ms`.
+- **Strict 1-core cold-from-zero (`first200_ms`, live 5-round Wave 7 `results.json` on the
+  `719,320 B` ELF, `uk_vmm` `96,256 B`, host loadavg `101.30 -> 102.02`, THP `madvise`):**
+  `aw-1v-halt-1c` reaches its first complete HTTP 200 in `9.36 ms` (W1, up from `5.51 ms` in the
+  quieter prior sweep; VMM `UK_READY` `6.89 ms`; `2.26x` faster than `--prefault 0` at `21.17 ms`),
+  `9.34 ms` on W8a (`5.59x` faster than `--prefault 0` at `52.20 ms`; note `first200_ms` is the
+  median of 5 independent cold boots, one per round, spread not recorded, sensitive to host load,
+  measuring `1.59x` in the quieter prior run), and `8.23 ms` on W4, vs `64.99 ms` for Linux
+  `alienweb-1` (`6.94x` faster) and `6.45 ms` for 4-core `go-4`. Separately reported parked-VM
+  `warm_wake_ms` (idle in `HLT` for `100 ms`) is `0.77 ms` (`[0.74..1.23]`).
+- **Nested-KVM kernel floor (Wave 7 `results.json` on the `719,320 B` ELF):** W1 median VMM
+  `UK_READY` (`6.89 ms`) is dominated by host KVM setup: cumulative timestamps from VMM `main` reach
+  `3.80 ms` at memory-slot registration complete (vCPU creation precedes memory-slot registration)
+  and `3.88 ms` at vCPU boot-register setup complete (`KVM_SET_REGS`, `+0.08 ms` delta; `56.3%` of
+  `6.89 ms`), plus `0.53 ms` parallel `prefault`. All four guest-side boot phase medians before
+  `aos-ready` sum to `0.74 ms`: `uk_main` prologue `0.07 ms`, BCFG virtio-net `0.24 ms`, ARP/net
+  barrier `0.13 ms`, and `guest_app_init` (`uk_boot_guest_app_init_ms`, router + W4 plan; KV skipped
+  on W1) `0.30 ms`.
 - **Cold-start engineering levers:**
   - **Parallel per-vCPU boot prefault (`vmm_build_prefault_list`):** zero-preserving
     `MADV_POPULATE_WRITE` (skipping loader-written `p_filesz` pages) + checked
@@ -174,14 +193,14 @@ EL1/EL0 AArch64 capstone design see
   [`uk_a64_pal.aln`](../../../bench/alien_os/uk_web/uk_a64_pal.aln) (`--target aarch64-none`) and the
   isolated 2-syscall Linux-user launcher
   [`uk_a64_linux_entry.aln`](../../../bench/alien_os/uk_web/uk_a64_linux_entry.aln) via
-  `uk_elf_link.aln` into a `430,808 B` static AArch64 ELF.
+  `uk_elf_link.aln` into a `433,416 B` static AArch64 ELF.
   - Audited invariants: `0` `svc` and `0` `tpidr_el0` across HTTP+PAL objects (`2` exact `svc #0`
     instructions in the launcher only), `0` unresolved symbols, bit-for-bit SHA-256 wire parity vs
     native x86-64 for W1 (`209 B`), W8a (`169 B`), and W4 (`14,070 B`) under `qemu-aarch64`, live GC
-    and PAL page recycling (`nursery=65536`: `minor=101`, `major=27`, `mmap=29`, `munmap=54`,
-    `recycled_pages_zeroed=2496`), and uncaught Alien error mapping to process exit `1`.
-  - Full `uk_alienweb.aln` also compiles cleanly for `aarch64-alienos` (`667,280 B` object, `.text`
-    `433,356 B`, `-26.0%` vs `x86-64-alienos` `.text` `585,592 B` / `777,256 B` object, `0`
+    and PAL page recycling (`nursery=65536`: `minor=76`, `major=10`, `mmap=12`, `munmap=20`,
+    `recycled_pages_zeroed=864`), and uncaught Alien error mapping to process exit `1`.
+  - Full `uk_alienweb.aln` also compiles cleanly for `aarch64-alienos` (`687,760 B` object, `.text`
+    `450,396 B`, `-25.3%` vs `x86-64-alienos` `.text` `603,029 B` / `797,552 B` object, `0`
     `svc`/`tpidr_el0`, 32B/iter NEON in `rt_w1x_html_special_sse`).
 - **EL1 / GICv3 / VirtIO-MMIO bring-up checklist for full AArch64 KVM (`uk_web` Wave 7):**
   - **Guest arch primitives (`uk_os_a64.o`):** replace x86-64-only primitives in

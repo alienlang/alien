@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; bench/alien_os/uk_web/gen_readme.aln -- Mechanically regenerate bench/alien_os/uk_web/README.md
-;;; from Wave 5B+6 results.json and pinned Wave 3 results.json (git show 45ba45df8a:bench/alien_os/uk_web/results.json).
-;;; Usage: build/alien-run --lib-dir lib bench/alien_os/uk_web/gen_readme.aln W5B6_JSON W3_JSON OUT_README
+;;; from Wave 7 results.json and pinned Wave 3 results.json (git show 45ba45df8a:bench/alien_os/uk_web/results.json).
+;;; Usage: build/alien-run --lib-dir lib bench/alien_os/uk_web/gen_readme.aln W7_JSON W3_JSON OUT_README
 
 (import str :as s)
 (import sjson :as json)
@@ -357,21 +357,33 @@
              (f2 uk1-f2) " ms** (VMM `UK_READY` " (f2 (req-pos! uk1 "uk_boot_ready_ms" "uk-1v-halt-1c/w1"))
              " ms); Linux `c-1` " (f2 c1-f2) " ms, `go-4` (4-core reference) " (f2 g4-f2)
              " ms, `alienweb-1` " (f2 al1-f2) " ms, `node-4` (4-core reference) " (f2 n4-f2) " ms.")
-        (cat "- **Prefault counterfactual ablation (`--prefault 1` vs `--prefault 0`):** enabling zero-preserving host-touch (`MADV_POPULATE_WRITE`) + `KVM_PRE_FAULT_MEMORY` (with post-ready lazy 64 KiB heap backfill in both halt and poll modes) cut `aw-1v-halt-1c` cold `first200_ms` from "
+        (cat "- **Prefault counterfactual ablation (`--prefault 1` vs `--prefault 0`; `first200_ms` is the median of 5 independent cold boots, one per round, spread not recorded, sensitive to host load):** enabling zero-preserving host-touch (`MADV_POPULATE_WRITE`) + `KVM_PRE_FAULT_MEMORY` (with post-ready lazy 64 KiB heap backfill in both halt and poll modes) cut `aw-1v-halt-1c` cold `first200_ms` from "
              (f2 np1-f2) " ms to **" (f2 aw1-f2) " ms** on W1 ("
              (ratio-s np1-f2 aw1-f2) " faster; VMM `UK_READY` "
              (f2 (req-pos! np1 "uk_boot_ready_ms" "aw-1v-halt-1c-nopf/w1")) " ms -> "
              (f2 (req-pos! aw1 "uk_boot_ready_ms" "aw-1v-halt-1c/w1")) " ms) and from "
              (f2 np8-f2) " ms to **" (f2 aw8-f2) " ms** on W8a ("
              (ratio-s np8-f2 aw8-f2) " faster).")
-        (cat "- **1-vCPU AlienWeb-on-AlienOS boot phase breakdown (W1 median, from VMM `main`):** "
-             "`KVM_CREATE_VM` + memory slot " (f2 (req-nonneg! aw1 "uk_boot_kvm_vm_ms" "aw-1v-halt-1c/w1")) " ms, `KVM_CREATE_VCPU` "
-             (f2 (req-nonneg! aw1 "uk_boot_vcpu_created_ms" "aw-1v-halt-1c/w1")) " ms, parallel `prefault` "
-             (f2 (req-nonneg! aw1 "uk_boot_prefault_ms" "aw-1v-halt-1c/w1")) " ms, `uk_main` prologue (entry stamp to boot-parameter reads; router and KV table init complete before `aos-ready`, reported as `guest_app_init_us` in `UK_BOOT`) "
-             (f2 (req-nonneg! aw1 "uk_boot_guest_kv_ms" "aw-1v-halt-1c/w1")) " ms, virtio-net bring-up "
-             (f2 (req-nonneg! aw1 "uk_boot_guest_vnet_ms" "aw-1v-halt-1c/w1")) " ms, ARP/ready "
-             (f2 (req-nonneg! aw1 "uk_boot_guest_net_ms" "aw-1v-halt-1c/w1")) " ms (total VMM ready "
-             (f2 (req-pos! aw1 "uk_boot_ready_ms" "aw-1v-halt-1c/w1")) " ms).")
+        (let* ((vm-ms (req-nonneg! aw1 "uk_boot_kvm_vm_ms" "aw-1v-halt-1c/w1"))
+               (vc-ms (req-nonneg! aw1 "uk_boot_vcpu_created_ms" "aw-1v-halt-1c/w1"))
+               (_chk-ord (req-le! vm-ms vc-ms "aw-1v-halt-1c/w1.boot_milestones_ms"))
+               (vc-delta (- vc-ms vm-ms))
+               (pf-ms (req-nonneg! aw1 "uk_boot_prefault_ms" "aw-1v-halt-1c/w1"))
+               (g-pro (req-nonneg! aw1 "uk_boot_guest_kv_ms" "aw-1v-halt-1c/w1"))
+               (g-vn (req-nonneg! aw1 "uk_boot_guest_vnet_ms" "aw-1v-halt-1c/w1"))
+               (g-net (req-nonneg! aw1 "uk_boot_guest_net_ms" "aw-1v-halt-1c/w1"))
+               (g-app (req-nonneg! aw1 "uk_boot_guest_app_init_ms" "aw-1v-halt-1c/w1"))
+               (g-tot (+ g-pro (+ g-vn (+ g-net g-app)))))
+          (cat "- **1-vCPU AlienWeb-on-AlienOS boot phase breakdown (W1 median):** "
+               "cumulative host milestones from VMM `main`: memory-slot registration complete " (f2 vm-ms)
+               " ms (vCPU creation precedes memory-slot registration), vCPU boot-register setup complete (`KVM_SET_REGS`) "
+               (f2 vc-ms) " ms (+" (f2 vc-delta)
+               " ms); parallel `prefault` duration " (f2 pf-ms)
+               " ms; guest phases before `aos-ready`: `uk_main` prologue " (f2 g-pro)
+               " ms, virtio-net bring-up " (f2 g-vn) " ms, ARP/net barrier " (f2 g-net)
+               " ms, `guest_app_init` (router + W4 plan; KV skipped on W1) " (f2 g-app)
+               " ms (sum of four guest phase medians " (f2 g-tot)
+               " ms; total VMM `UK_READY` " (f2 (req-pos! aw1 "uk_boot_ready_ms" "aw-1v-halt-1c/w1")) " ms)."))
         (cat "- **Separately reported parked-VM `warm_wake_ms` (never conflated with cold-from-zero boot):** "
              "an already-booted `aw-1v-halt-1c` VM parked idle in `HLT` for 100 ms answers a fresh TCP connect + W1 HTTP 200 in **"
              (f2 ww-med) " ms** median `[" (f2 ww-p25) ".." (f2 ww-p75) "]`."))
@@ -405,11 +417,11 @@
              (f0 (req-pos! sz "alienweb" "sizes_bytes")) " B; Linux `bench_web_c` "
              (f0 (req-pos! sz "c" "sizes_bytes")) " B; Linux `bench_web_go` "
              (f0 (req-pos! sz "go" "sizes_bytes")) " B.")
-        (cat "- **Wave 5B+6 measured baseline:** Artifact sizes, throughput, cold-start, warm-wake, and peak RSS figures above are live 5-round Wave 5B+6 measurements (`uk_alienweb.elf` "
+        (cat "- **Wave 7 (7A+7B+7C+7D) measured baseline:** Artifact sizes, throughput, cold-start, warm-wake, and peak RSS figures above are live 5-round Wave 7 measurements (`uk_alienweb.elf` "
              (f0 (req-pos! sz "uk_alienweb_elf" "sizes_bytes")) " B, `uk_vmm` "
              (f0 (req-pos! sz "uk_vmm" "sizes_bytes")) " B; host loadavg `"
              (mstr doc "loadavg_before") "` -> `" (mstr doc "loadavg_after")
-             "`, THP `" (mstr doc "thp_enabled") "`, pinned to CPUs 0-47).")
+             "`, THP `" (mstr doc "thp_enabled") "`, 20 idle-picked CPUs).")
         (cat "- **Peak RSS (`VmHWM`) and per-vCPU PAL heap:** "
              "`aw-1v-halt-1c` W1 **" (f2 (/ (req-pos! aw1w1 "srv_hwm_kib" "aw-1v-halt-1c/w1") 1024.0)) " MiB** (PAL heap HWM "
              (f0 (req-pos! aw1w1 "uk_heap_hwm_kib" "aw-1v-halt-1c/w1")) " KiB, "
@@ -443,27 +455,27 @@
   (let ((m (if (mapp doc) (get-or doc "arm_cores" nil) nil)))
     (if (mapp m) (len m) 0)))
 
-;; Wave 4-6 knock-out summary (numbers derived from the Wave 5B+6 results document).
+;; Wave 4-7 knock-out summary (numbers derived from the Wave 7 results document).
 (def- wave4-section ((cells any)) -> str
   (let* ((w1 (req-cell! cells "aw-1v-halt-1c" "w1"))
          (w4 (req-cell! cells "aw-1v-halt-1c" "w4")))
     (string-join
       (list
-        "## Wave 4-6 knock-outs"
+        "## Wave 4-7 knock-outs"
         ""
         "- **Batched VirtIO bring-up, 2-crossing fused `aos_*` hot loop, and 3-span zero-concat TX:** one BCFG vendor-register commit replaces 47 boot MMIO exits; async TAP bring-up and parallel per-vCPU boot prefault overlap VM/vCPU setup; and Wave 5B+6 cuts keep-alive request handling from 4 to 2 fused `aos_*` crossings (`aos_tcp_tx_claim_cur` + `aos_tcp_step_done_any`) with 3-span zero-concat TX (`tx-write3-cur` + `web-h1-conn-step-mv3`)."
-        (cat "- **PAL fresh-page zero elision and check-free bulk zeroing:** each per-vCPU heap shard keeps a monotonic fresh high-water page (the end of the highest run ever allocated); every page above it is still virgin, and leftmost-fit always starts a run at or below it (it may skip too-short free holes below it, which hold recycled pages), so only the recycled part of each run is zeroed (virgin guest RAM is host `MAP_ANONYMOUS` memory, prefaulted only with zero-preserving `MADV_POPULATE_WRITE` / `KVM_PRE_FAULT_MEMORY`). `pal_zero_pages` checks the word range once and masks each 64-byte group base, so its 8 `u64` stores carry zero per-store range checks (previously 8 checks per 64 B). A host-linked unit test dirties, frees and re-allocates whole, partial-middle, multi-page and fragmented-hole ranges (a run that skips a too-short hole and straddles the high-water page) and proves recycled pages come back zeroed while virgin pages are left untouched. `aw-1v-halt-1c` zeroes "
+        (cat "- **PAL fresh-page zero elision and check-free bulk zeroing:** each per-vCPU heap shard keeps a monotonic fresh high-water page (the end of the highest run ever allocated); every page above it is still virgin, and leftmost-fit always starts a run at or below it (it may skip too-short free holes below it, which hold recycled pages), so only the recycled part of each run is zeroed (virgin guest RAM is host `MAP_ANONYMOUS` memory, prefaulted only with zero-preserving `MADV_POPULATE_WRITE` / `KVM_PRE_FAULT_MEMORY`). `pal_zero_pages` checks the word range once and masks each 512-byte group base, so its 64 `u64` stores carry zero per-store range checks (previously 64 checks per 512 B). A host-linked unit test dirties, frees and re-allocates whole, partial-middle, multi-page and fragmented-hole ranges (a run that skips a too-short hole and straddles the high-water page) and proves recycled pages come back zeroed while virgin pages are left untouched. `aw-1v-halt-1c` zeroes "
              (f0 (req-nonneg! w1 "uk_heap_zeroed_kib" "aw-1v-halt-1c/w1")) " KiB (W1) and "
              (f0 (req-nonneg! w4 "uk_heap_zeroed_kib" "aw-1v-halt-1c/w4")) " KiB (W4) of recycled pages over a full run.")
         (cat "- **512 KiB guest GC nursery (sweep of 256 KiB..8 MiB):** the nursery stays L2-resident inside the guest, cutting W4 server CPU per page and peak RSS (`aw-1v-halt-1c` W1 "
              (f2 (/ (req-pos! w1 "srv_hwm_kib" "aw-1v-halt-1c/w1") 1024.0)) " MiB, W4 "
              (f2 (/ (req-pos! w4 "srv_hwm_kib" "aw-1v-halt-1c/w4") 1024.0)) " MiB). Linux `bench_web_alien` keeps its default nursery.")
-        "- **8-byte `u64` SWAR HTML escaping (`html-special-mask64`) and packed integer formatting (shared `lib/web/html_escape.aln`):** Wave 5B+6 upgrades shared HTML escaping with an exact 8-byte `u64` SWAR special-byte mask and multiply-shift packed `i64` digit formatting (`strbuf-push-i64-fast!`) with byte-identical output, so every W4 checksum is unchanged while speeding up both AlienOS and Linux `alienweb`."
-        "- **Zero-copy TX lifetime and RX-repost kicks:** each connection counts its in-flight zero-copy TX frames (O(1) per completion, no descriptor scans); every TX-ring writer is back-pressured while such a frame is in flight, even after an early ACK, and a closed connection slot stays quarantined until its last frame completes. Every RX repost kicks the device unless it muted notifications, so a burst that drains the RX ring (for example a UDP flood) can no longer starve it; live KVM regression tests cover both."
-        "- **Asymmetric poll and Wave 6 guest-RAM SPSC render-worker topologies:** `aw-3v1h-poll-4c`, `aw-6v2h-poll-8c`, and `aw-7v1h-poll-8c` share vhost cores, while Wave 6 adds lock-free guest-RAM SPSC render-worker pools (`aw-3v1q-spsc-4c`, `aw-5v3q-spsc-8c`, `aw-6v2q-spsc-8c`) where dedicated helper vCPUs own zero TAP queues and render W4 HTML pages into 32 KiB guest-RAM slabs for the I/O vCPUs.")
+        "- **8-byte `u64` SWAR HTML escaping, `IdTablePlan`, `DIGITS2` partitioned loops, and zero-copy `sb-freeze-id-table` (shared `lib/web/html_escape.aln` + `lib/web/html.aln`):** Wave 5B+6 adds an exact 8-byte `u64` SWAR special-byte mask (`html-special-mask64`) and packed integer formatting (`strbuf-push-i64-fast!`), and Wave 7C-2 adds pre-validated immutable `IdTablePlan`, 200-byte `DIGITS2` decimal-width-partitioned 2-row-unrolled loops, and isolated in-place FBIP `strbuf` freezing (`rt_fbip_strbuf_to_str`), preserving byte-identical W4 checksums while speeding up both AlienOS and Linux `alienweb`."
+        "- **Zero-copy TX lifetime, ZC TSO templates, and RX-repost kicks:** each connection counts its in-flight zero-copy TX frames (O(1) per completion, no descriptor scans) and uses pre-built 64-byte TCP/IP TSO header templates; every TX-ring writer is back-pressured while such a frame is in flight, even after an early ACK, and a closed connection slot stays quarantined until its last frame completes. Every RX repost kicks the device unless it muted notifications, so a burst that drains the RX ring (for example a UDP flood) can no longer starve it; live KVM regression tests cover both."
+        "- **Asymmetric poll, Wave 6+7D depth-2 SPSC render-worker pools, THP bulk prefault, and fast local W4 fallback:** `aw-3v1h-poll-4c`, `aw-6v2h-poll-8c`, and `aw-7v1h-poll-8c` share vhost cores, while Wave 6+7D lock-free depth-2 guest-RAM SPSC render-worker pools (`aw-3v1q-spsc-4c`, `aw-5v3q-spsc-8c`, `aw-6v2q-spsc-8c`) and multi-vCPU THP bulk heap prefault let dedicated helper vCPUs render W4 HTML pages directly into pinned guest-RAM TX buffers (falling back to 32 KiB per-slot slabs when needed), with single-parse `try-local-w4-fast-fn` fallback on the I/O vCPU when helper rings are busy.")
       "\n")))
 
-;; Generate the full README.md content from the Wave 5B+6 and pinned Wave 3 JSON documents.
+;; Generate the full README.md content from the Wave 7 and pinned Wave 3 JSON documents.
 (def- render-readme ((w3-doc any) (w2-doc any)) -> str !fs-ro
   (let* ((w3 (if (mapp w3-doc) (get-or w3-doc "cells" nil) nil))
          (w2 (if (mapp w2-doc) (get-or w2-doc "cells" nil) nil))
@@ -473,13 +485,13 @@
          (u-ex (req-pos! cal "user_mmio_exit_ns" "calibration"))
          (h-sy (req-pos! cal "host_syscall_ns" "calibration"))
          (tsc-k (req-pos! cal "tsc_khz" "calibration")))
-    (if (not (mapp w3)) (error "gen_readme: missing required top-level Wave 5B+6 cells map"))
+    (if (not (mapp w3)) (error "gen_readme: missing required top-level Wave 7 cells map"))
     (validate-w3-doc! w3-doc w3)
     (string-join
       (list
         "# AlienWeb on AlienOS vs Linux (`/dev/kvm` + vhost-net)"
         ""
-        "Since Wave 3 the KVM web unikernel runs **AlienOS below AlienWeb** (`aw-*`) instead of Wave 2's hand-written Typed Alien-S HTTP server (`uk-*`, kept as a ceiling reference): real, ordinary GC-managed Alien code (`lib/web/h1.aln` + shared `bench/web/bench_web_handlers.aln`) compiled with the general-purpose hosted `x86-64-alienos` target (`--lib --strict-types -O2 --verify-ir`), statically linked by the pure-Alien ELF64 linker (`uk_elf_link.aln`) onto the freestanding Typed Alien-S Ring-0 AlienOS kernel (`uk_os.o`: 13-function AlienOS PAL, VirtIO-Net, and AlienNet TCP/IP). Zero C and zero hand-written assembly run in the guest. Wave 5B+6 (below) builds on Wave 4 with 2-crossing fused `aos_*` keep-alive dispatch, 3-span zero-concat TX, 8-byte `u64` SWAR HTML escaping, parallel per-vCPU prefault + async TAP bring-up, fail-closed multi-vCPU TSC interval-skew checks, and pure-Alien guest-RAM SPSC render workers (`aw-3v1q-spsc-4c`, `aw-5v3q-spsc-8c`, `aw-6v2q-spsc-8c`); every headline row is compared with the best pinned Wave 3 (`45ba45df8a`) arm of the same budget. Raw per-round data: [`results.json`](results.json). Design specification: [`docs/designs/os/alien-os-target.md`](../../../docs/designs/os/alien-os-target.md)."
+        "Since Wave 3 the KVM web unikernel runs **AlienOS below AlienWeb** (`aw-*`) instead of Wave 2's hand-written Typed Alien-S HTTP server (`uk-*`, kept as a ceiling reference): real, ordinary GC-managed Alien code (`lib/web/h1.aln` + shared `bench/web/bench_web_handlers.aln`) compiled with the general-purpose hosted `x86-64-alienos` target (`--lib --strict-types -O2 --verify-ir`), statically linked by the pure-Alien ELF64 linker (`uk_elf_link.aln`) onto the freestanding Typed Alien-S Ring-0 AlienOS kernel (`uk_os.o`: 13-function AlienOS PAL, VirtIO-Net, and AlienNet TCP/IP). Zero C and zero hand-written assembly run in the guest. Wave 7 (7A+7B+7C+7D, below) builds on Waves 4-6 with 2-crossing fused `aos_*` keep-alive dispatch, 3-span zero-concat TX, ZC TSO header templates, 8-byte `u64` SWAR HTML escaping, pre-compiled `IdTablePlan` + `DIGITS2` partitioned 2-row-unrolled loops + zero-copy `sb-freeze-id-table`, multi-vCPU THP bulk prefault + async TAP bring-up, fail-closed multi-vCPU TSC interval-skew checks, depth-2 pure-Alien guest-RAM SPSC render workers (`aw-3v1q-spsc-4c`, `aw-5v3q-spsc-8c`, `aw-6v2q-spsc-8c`), and single-parse local W4 fallback; every headline row is compared with the best pinned Wave 3 (`45ba45df8a`) arm of the same budget. Raw per-round data: [`results.json`](results.json). Design specification: [`docs/designs/os/alien-os-target.md`](../../../docs/designs/os/alien-os-target.md)."
         ""
         "## Headline comparison (equal reserved host cores)"
         ""
@@ -534,7 +546,7 @@
         ""
         "## Exit costs, Linux veth control, and hardware ceiling analysis"
         ""
-        (cat "- **Nested-KVM exit calibration:** in-kernel MMIO exit (ioeventfd) **"
+        (cat "- **Nested-KVM exit calibration (5-boot median; measured in a separate follow-up run on the same host and commit after the 120-cell sweep, whose load averages and CPU list describe the main sweep):** in-kernel MMIO exit (ioeventfd) **"
              (f1 k-ex) " ns**, userspace MMIO exit **"
              (f1 u-ex) " ns**, vs host `getppid` syscall **"
              (f1 h-sy) " ns** (TSC " (f0 tsc-k) " kHz).")
@@ -597,7 +609,7 @@
                (f1 aw8-cpu) " us/req vs " (f1 al8-cpu)
                " us/req on Linux `alienweb-8`), and `" ba8-w8 "` reaches "
                (f2 (/ aw8-w8 uk8-w8)) "x of `uk-4v-poll` on W8a (standalone nested-KVM in-kernel MMIO exit latency measures " (f1 ex-ratio)
-               "x host `getppid` latency; see `results.json` for per-round counters and vhost/loadgen overhead). On cold start, `--prefault 1` "
+               "x host `getppid` latency; see `results.json` for per-round throughput arrays (`rps_raw`) and aggregated per-cell telemetry). On cold start, `--prefault 1` "
                pf-dir " strict 1-core W1 `first200_ms` by "
                (f2 (/ npf-f2 aw1-f2)) "x (" (f2 npf-f2) " ms -> " (f2 aw1-f2) " ms, "
                (f2 al-ratio) "x " al-dir " Linux `alienweb-1` at " (f2 al1-f2)

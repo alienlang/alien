@@ -710,21 +710,47 @@
       (run-rounds arms wls (+ r 1) rounds work sc vc lc nsp quick
                   (run-wls (if odd (reverse wls) wls) rot r work sc vc lc nsp quick cells)))))
 
-;; Exit-cost calibration boot: in-kernel and userspace MMIO exit cycles plus host syscall reference.
-(def- calibrate ((work str) (sc (list str)) (vc (list str)) (lc (list str)) (nsp str)) -> (map str any) (!fs-ro !exec)
+;; Single exit-cost calibration boot: returns (list syscall-ns khz kexit-cyc uexit-cyc kexit-ns uexit-ns).
+(def- calibrate-once ((work str) (sc (list str)) (vc (list str)) (lc (list str)) (nsp str)) -> (list f64) (!fs-ro !exec)
   (let* ((cmd (append (arm-cmd "uk-1v-poll" "w8" work sc vc nsp) (list "--calibrate" "1")))
          (out (run! (append (list "env" (cat "LOADGEN_HOST=" (guest-ip)) "taskset" "-c" (string-join lc ",")
                                   (cat work "/loadgen") "bench" "w8" (str (port)) "1" "64" "/kv/1")
                             cmd)
                     120))
-         (cal (car (lines-with out "UK_CAL")))
-         (khz (fnum cal "tsc_khz")))
+         (cal-ls (lines-with out "UK_CAL"))
+         (host-ls (lines-with out "UK_HOST")))
+    (if (null cal-ls) (error "calibrate-once: missing UK_CAL line"))
+    (if (null host-ls) (error "calibrate-once: missing UK_HOST line"))
+    (let* ((cal (car cal-ls))
+           (host (car host-ls))
+           (khz (fnum cal "tsc_khz"))
+           (kcyc (fnum cal "kexit_cyc"))
+           (ucyc (fnum cal "uexit_cyc"))
+           (sy (fnum host "syscall_ns")))
+      (if (not (> khz 0.0)) (error (cat "calibrate-once: missing or non-positive tsc_khz in: " cal)))
+      (if (not (> kcyc 0.0)) (error (cat "calibrate-once: missing or non-positive kexit_cyc in: " cal)))
+      (if (not (> ucyc 0.0)) (error (cat "calibrate-once: missing or non-positive uexit_cyc in: " cal)))
+      (if (not (> sy 0.0)) (error (cat "calibrate-once: missing or non-positive syscall_ns in: " host)))
+      (list sy khz kcyc ucyc (/ (* 1000000.0 kcyc) khz) (/ (* 1000000.0 ucyc) khz)))))
+
+;; Collect n calibration boots into 6 parallel metric lists.
+(def- calibrate-loop ((i i64) (n i64) (work str) (sc (list str)) (vc (list str)) (lc (list str)) (nsp str)
+                      (sys (list f64)) (khzs (list f64)) (kcycs (list f64)) (ucycs (list f64))
+                      (knss (list f64)) (unss (list f64))) -> (map str any) (!fs-ro !exec)
+  (if (>= i n)
     (pairs-map
-      (list "host_syscall_ns" (fnum (car (lines-with out "UK_HOST")) "syscall_ns") "tsc_khz" khz
-            "kernel_mmio_exit_cyc" (fnum cal "kexit_cyc") "user_mmio_exit_cyc" (fnum cal "uexit_cyc")
-            "kernel_mmio_exit_ns" (/ (* 1000000.0 (fnum cal "kexit_cyc")) khz)
-            "user_mmio_exit_ns" (/ (* 1000000.0 (fnum cal "uexit_cyc")) khz))
-      (map))))
+      (list "host_syscall_ns" (quant sys 1 2) "tsc_khz" (quant khzs 1 2)
+            "kernel_mmio_exit_cyc" (quant kcycs 1 2) "user_mmio_exit_cyc" (quant ucycs 1 2)
+            "kernel_mmio_exit_ns" (quant knss 1 2) "user_mmio_exit_ns" (quant unss 1 2))
+      (map))
+    (let ((s (calibrate-once work sc vc lc nsp)))
+      (calibrate-loop (+ i 1) n work sc vc lc nsp
+                      (cons (nth 0 s) sys) (cons (nth 1 s) khzs) (cons (nth 2 s) kcycs)
+                      (cons (nth 3 s) ucycs) (cons (nth 4 s) knss) (cons (nth 5 s) unss)))))
+
+;; 5-boot median exit-cost calibration: in-kernel and userspace MMIO exit cycles/ns plus host syscall reference.
+(def- calibrate ((work str) (sc (list str)) (vc (list str)) (lc (list str)) (nsp str)) -> (map str any) (!fs-ro !exec)
+  (calibrate-loop 0 5 work sc vc lc nsp nil nil nil nil nil nil))
 
 ;; Separately reported parked-VM warm_wake_ms: boots one aw-1v-halt-1c VM, warms ARP, parks it idle in HLT for
 ;; 100 ms between probes, and measures end-to-end fresh TCP connect + W1 HTTP 200 validation (zero warmup)
