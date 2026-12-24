@@ -85,6 +85,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   checked-codec methodology inspired by [anthropics/rattle](https://github.com/anthropics/rattle).
 - Added [Redis and Valkey RESP2/RESP3 checked framing](../lib/resp_checked.aln) with resumable pipelines and
   canonical request encoders, using the same methodology.
+- Added [checked PDF 1.0-2.0 classic framing](../lib/pdf_checked.aln) and a minimal PDF 1.4 encoder.
+  The [mechanically extracted proof suite](../bench/verify/pdf_checked/) uses a clean-room
+  checked-codec methodology inspired by [anthropics/rattle](https://github.com/anthropics/rattle).
 
 - **API change:** `ets-size`, `ets-expire-now`, `ets-i64-size` and `ets-i64-expire-now` in
   [`acr_ets`](../lib/acr_ets.aln) now return `(? i64)`: `nil` when a shard is unavailable, never a

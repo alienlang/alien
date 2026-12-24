@@ -3859,6 +3859,9 @@
     (vec "EbmlCheckedExtracted" 'extracted-typed "bench/verify/ebml_checked/EbmlCheckedExtracted.lean"
          "lib/ebml_checked.aln"
          "@manifest:bench/verify/ebml_checked/ebml_roots.txt")
+    (vec "PdfCheckedExtracted" 'extracted-typed "bench/verify/pdf_checked/PdfCheckedExtracted.lean"
+         "lib/pdf_checked.aln"
+         "@manifest:bench/verify/pdf_checked/pdf_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted-typed "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -12444,6 +12447,15 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict ebml_checked Init-only allowlist")))
          ((null (member "EbmlCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import EbmlCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "PdfCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "PdfCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict pdf_checked Init-only allowlist")))
+         ((null (member "PdfCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import PdfCheckedExtracted'")))
          (t (cons 'ok nil)))))
     (t (rv-check-model-imports raw label))))
 

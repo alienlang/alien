@@ -61,3 +61,4 @@ parquet-checked|roots|bench/verify/parquet_checked/parquet_roots.txt|typed
 ebml-checked|roots|bench/verify/ebml_checked/ebml_roots.txt|typed
 ml-mobile-typed|roots|bench/verify/ml_mobile/typed_roots.txt|typed
 resp-checked|roots|bench/verify/resp_checked/resp_roots.txt|typed
+pdf-checked|roots|bench/verify/pdf_checked/pdf_roots.txt|typed

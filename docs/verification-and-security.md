@@ -690,13 +690,13 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**426** Lean 4 proof files prove **16,313 public / 23,095 total deduplicated theorems** with
+**428** Lean 4 proof files prove **16,374 public / 23,183 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
-([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 149
+([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 150
 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`,
 `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed
 `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode`
@@ -709,7 +709,7 @@ promotion into `.github/workflows/multi-target.yml`).
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked
   Wire/DNS/WebSocket/ASN.1/QUIC/TLS
-  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML/RESP/PostgreSQL/MQTT
+  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML/RESP/PostgreSQL/MQTT/PDF
   Codecs & TV x86-64 / Validators:** `make verify-acr`, `make verify-tv`, `make verify-ml`,
   `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`,
   `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-dns-checked`,
@@ -727,7 +727,7 @@ promotion into `.github/workflows/multi-target.yml`).
   `make verify-pe-checked`, `make verify-snappy-checked`, `make verify-macho-checked`,
   `make verify-sqlite-checked`, `make verify-ogg-checked`, `make verify-mp4-checked`,
   `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-rtp-rtcp-checked`,
-  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-pgwire-checked`, `make verify-tv-x86`, `make verify-tv-validators`
+  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU,
   AlienVLM, AlienDW-GPU & Typed Extraction Support/Pilots:** `make verify-os`, `make verify-os-extract`,
@@ -4024,6 +4024,44 @@ promotion into `.github/workflows/multi-target.yml`).
     With complete demuxed Opus packets, `+noparse+nofillin` avoids a redundant parser flush; require
     empty error-level stderr, 648 decoded samples per channel and 2592 PCM bytes. Clean-room checked-wire
     pattern inspired by [`anthropics/rattle`](https://github.com/anthropics/rattle).
+- **Checked PDF 1.0-2.0 classic framing and minimal PDF 1.4 encoder:**
+  - **Directory / Files:** [`bench/verify/pdf_checked/`](../bench/verify/pdf_checked/) (`PdfCheckedExtracted`, `PdfCheckedProof`)
+  - **Files:** 2
+  - **Public Theorems:** 61
+  - **Total Theorems:** 88
+  - **Make Target / Notes:** `make verify-pdf-checked` (also in `make verify` and `make check`) pins
+    Lean 4.36.0 and checks byte-identical extraction via
+    [`check-lean-extraction.aln --suite pdf-checked`](../bench/verify/check-lean-extraction.aln)
+    of all 115 roots of [`lib/pdf_checked.aln`](../lib/pdf_checked.aln), checked codec 51.
+    `PdfCheckedExtracted.lean` contains 8 AVal bridges and 27 `*_spec` fuel-bound lemmas: each lemma restates the
+    nonnegative fuel assumption. Lean checks termination of the corresponding recursive `def`s
+    separately via `termination_by` and `decreasing_by`.
+    [PdfCheckedProof.lean](../bench/verify/pdf_checked/PdfCheckedProof.lean) contributes 26 public / 53
+    total theorems, including private helpers. The **20 universal contracts** cover flags, header
+    recognition, argument and size checks, `%%EOF` and trailing bytes, line-framed `startxref`, classic
+    xref entries and subsection bounds, trailer keys and direct `/Size` and `/Prev` integers, the root
+    anchor, decreasing incremental offsets, encryption, active-name and URI policy, metadata, wrapper
+    agreement, errors, encoder preflight, untouched destinations on error and surrounding bytes on success.
+    The lexical contract specifies PDF whitespace, hex digits, xref EOLs, literal escapes, comment and
+    hex-string skips, mixed-container errors, root generations and the primary `startxref` gap.
+    The **6 concrete witnesses** cover the 329-byte encoder round-trip under flags `14`, a PDF 2.0
+    preamble and trailing whitespace, `/Encrypt` vs `/EncryptFoo`, `/JS` vs `/JSTest`, and escaped
+    `/J#53` and malformed `/JS#zz` vs benign `/x#zz`, plus xref and revision boundaries.
+    They do not prove a universal round-trip. The entry budget spans the whole `/Prev` chain.
+    Each successive `/Size` must satisfy `older <= newer`; slot 6 reports the primary `/Size`.
+    The base table must include free object zero with generation 65535. Its next pointer must be below
+    the section's `/Size` and cannot point to a live entry there. Ascending and descending runs need
+    no rescan; mixed orders allow 32 probes inside the prior object range per section, then fail with `-5`.
+    The primary trailer may precede
+    `startxref` only by whitespace or comments. Nested arrays and dictionaries share a 60-level cap,
+    including the trailer itself. Offset checks conservatively treat a preceding percent sign on the
+    same line as a comment. The validator checks classic framing, not compressed xref or object streams, rendering or safety of
+    decoded content. The raw policy scan can match names inside binary data.
+    The [mutant gate](../bench/verify/pdf_checked/test-pdf-mutants.aln) re-extracts 100 production
+    mutations across all 26 public companion theorems. Each must fail directly within its pinned theorem;
+    inherited proof holes, promoted warnings and resource exhaustion do not count. The property fuzzer
+    exercises 21 scenario buckets in 500,000 iterations. Clean-room pattern inspired by
+    [anthropics/rattle](https://github.com/anthropics/rattle).
 - **AlienServe-Scale Multi-GPU Tensor Parallelism (Sharding, Staging Slab & Collective Protocol Models):**
   - **Directory / Files:** [`bench/verify/serve_scale/`](../bench/verify/serve_scale/) (`TpShardArenaProofs`, `TpCollectiveProtocolProofs`)
   - **Files:** 2
@@ -4087,9 +4125,9 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-browser-render` (also run by `make verify` and `make check`; Tier-1 mechanically extracted Lean 4.36.0 proofs over zero-import pure [`lib/browser/render_math.aln`](../lib/browser/render_math.aln) with 42 mirrored production kernels = 21 direct 1-to-1 full-definition mirrors plus 21 structurally pinned compound/sub-AST kernels and 0 unpinned standalone exports, mechanically pinned with strict export uniqueness, per-file exact qualified helper checks, anti-shadowing checks, full ordered signatures, and O(N) structural AST checks across 35 production function pins in 10 `lib/browser/*.aln` modules plus 7 resolved-import pins and 5 transitive helper pins in `lib/common_util.aln` and `lib/browser/limits.aln` by [`bench/verify/browser/check-browser-render-extraction.aln`](../bench/verify/browser/check-browser-render-extraction.aln), verifying CSS number and math-expression bit packing, exact `10^8` scanner overflow threshold, box sizing and min/max clamping against exact mathematical percentages, Q4 floor/span clipping, 8-byte-headroom `fill-end`/`u64-lane?` guard equivalence and zero-trap `AVal` bounds, sc=2 text and card-band guards establishing all admission invariants (`min_p <= plen`, text-range, width/height, `w = tw`, exact `band-lo`/`band-hi`, and `body1` row-length invariants), and `div255`/gradient/alpha-blend ranges and monotonicity; `0 sorry`, `0` custom axioms, paired with differential production parity and exhaustive 16,777,216/16,777,216 byte-triple `v15-blend-channel`, 65,536/65,536 byte-pair `v15-eff-opacity`, and 65,026/65,026 `[0..65025]` `v15-div255-exact` oracle checks in [`tests/browser/test_browser_render_math.aln`](../tests/browser/test_browser_render_math.aln))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **426**
-  - **Public Theorems:** **16,313**
-  - **Total Theorems:** **23,095**
+  - **Files:** **428**
+  - **Public Theorems:** **16,374**
+  - **Total Theorems:** **23,183**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

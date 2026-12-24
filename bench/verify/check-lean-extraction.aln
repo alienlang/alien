@@ -331,7 +331,10 @@
       (list "bench/verify/ebml_checked/EbmlCheckedProof.lean"))
     (suite-entry "resp-checked" "roots" "typed" (list "bench/verify/resp_checked/RespCheckedExtracted.lean")
       (list "lib/resp_checked.aln" "bench/verify/resp_checked/resp_roots.txt")
-      (list "bench/verify/resp_checked/RespCheckedProof.lean"))))
+      (list "bench/verify/resp_checked/RespCheckedProof.lean"))
+    (suite-entry "pdf-checked" "roots" "typed" (list "bench/verify/pdf_checked/PdfCheckedExtracted.lean")
+      (list "lib/pdf_checked.aln" "bench/verify/pdf_checked/pdf_roots.txt")
+      (list "bench/verify/pdf_checked/PdfCheckedProof.lean"))))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
