@@ -1954,32 +1954,7 @@
          (if (and (not (null st)) (not (fx= (fxand (nth 2 st) 61440) 16384)))
            (cat "refusing non-directory dSYM path: " p)
            nil)))))
-;; Resolve running `alien` binary path IN-PROCESS (`/proc/self/exe` via `sys-readlink`, else `argv[0]` via `xac-realpath` / `$PATH`).
-(def xac-on-self-exe () -> any (!io !fs-ro !exec !try)
-  (let ((r (xa-try (lambda () (sys-readlink "/proc/self/exe")))))
-    (if (and (eq (at r 0) 'ok) (stringp (at r 1)) (xac-abs-path-p (at r 1)))
-      (at r 1)
-      (let* ((av (sys-argv))
-             (a0 (if (pairp av) (car av) "")))
-        (cond
-          ((not (and (stringp a0) (fx> (len a0) 0))) nil)
-          ((fx>= (string-find a0 "/" 0) 0) (xac-realpath a0))
-          (t (xac-on-find-in-path a0 (or (xac-getenv "PATH") ""))))))))
-;; Search colon-separated `path-env` for executable `name`, returning canonical path or `nil`.
-(def- xac-on-find-in-path ((name str) (path-env str)) -> any (!fs-ro !try)
-  (xac-on-find-in-path-loop name path-env 0 (len path-env)))
-;; Loop helper scanning `$PATH` entries for `name`.
-(def- xac-on-find-in-path-loop ((name str) (pe str) (i i64) (n i64)) -> any (!fs-ro !try)
-  (if (fx> i n)
-    nil
-    (let* ((j (string-find pe ":" i))
-           (e (if (fx< j 0) n j))
-           (dir (if (fx= e i) "." (sub pe i e)))
-           (cand (xac-path-join dir name)))
-      (cond
-        ((xac-executable-p cand) (or (xac-realpath cand) cand))
-        ((fx< j 0) nil)
-        (t (xac-on-find-in-path-loop name pe (fx+ j 1) n))))))
+
 ;; Canonical normalized path key for existing OR non-existent `p` via in-process `xac-realpath-missing` (zero forks!).
 (def- xac-on-canon-path ((p str)) -> str (!fs-ro !try)
   (or (xac-realpath-missing p) p))
@@ -2457,7 +2432,7 @@
 ;; Collect Phase A known consumed inputs (entry, manifest, imports, `-g` runtime sources, `--opt-laws`, explicit link libs, direct tools).
 (def xac-on-phase-a-inputs ((opts xac-Opts) (compiler str) (self-dir str) (link-tool any) (dsym-tool any)) -> xac-StrList (!io !fs-ro !exec !try)
   (let* ((acc0 (list compiler))
-         (self-exe (xac-on-self-exe))
+         (self-exe (xac-real-self-exe (list-head-or (sys-argv) "")))
          (acc1 (if (stringp self-exe) (cons self-exe acc0) acc0))
          (acc2 (if (stringp link-tool) (cons link-tool acc1) acc1))
          (acc3 (if (stringp dsym-tool) (cons dsym-tool acc2) acc2))
