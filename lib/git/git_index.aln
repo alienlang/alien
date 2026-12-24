@@ -167,29 +167,80 @@
   (def- valid-index-path? ((raw str) (start i64) (end i64)) -> bool
     (and (fx< start end) (valid-index-path-loop raw start end)))
 
-  ;; Local inline NUL-padding check for 0..7 trailing DIRC entry bytes (avoids cross-module calls).
-  (def- check-nul-inline ((raw str) (i i64) (end i64)) -> bool
+  ;; 8-byte u64 SWAR loop verifying raw[i..end) has zero NUL, zero "//", zero "/.", and no leading/trailing '/' or leading '.'.
+  ;; Returns t iff guaranteed valid with zero embedded NUL; returns nil on dotfiles or errors (caller falls back to exact parser).
+  (def- swar-name-clean? ((raw str) (i i64) (end i64) (prev-sl i64)) -> bool
     (cond
-      ((fx>= i end) t)
-      ((not (fx= (byte raw i) 0)) nil)
-      (t (check-nul-inline raw (fx+ i 1) end))))
+      ((fx<= (fx+ i 8) end)
+       (let* ((w (bytes-u64-at raw i))
+              (mz (u64-and (u64-and (u64- w 72340172838076673) (u64-not w)) 9259542123273814144))
+              (xsl (u64-xor w 3399988123389603631))
+              (x2 (u64-and xsl 18374403900871474942))
+              (m2 (u64-and (u64-and (u64- x2 72340172838076673) (u64-not x2)) 9259542123273814144))
+              (msl (u64-and m2 (u64-not (u64-shl xsl 7))))
+              (psl (u64-or (u64-shl msl 8) prev-sl)))
+         (if (not (u64= (u64-or mz (u64-and psl m2)) 0))
+           nil
+           (let ((nxt-sl (u64-shr msl 56)))
+             (swar-name-clean? raw (fx+ i 8) end (if (fixnump nxt-sl) nxt-sl 0))))))
+      ((fx< i end)
+       (let ((b (byte raw i)))
+         (cond
+           ((fx= b 0) nil)
+           ((and (not (fx= prev-sl 0)) (or (fx= b 46) (fx= b 47))) nil)
+           (t (swar-name-clean? raw (fx+ i 1) end (if (fx= b 47) 128 0))))))
+      (t (fx= prev-sl 0))))
 
-  ;; Decode one DIRC v2/v3 entry starting at pos, returning (values entry next-pos err-msg) with zero Result/pair boxing.
-  (def- decode-one-entry ((raw str) (version i64) (pos i64) (data-end i64)) -> (values (? GitIndexEntry) i64 str)
+  ;; O(1) word-level check that all bytes in raw[nul..next-pos) are zero (span is strictly 1..8, raw[nul] == 0).
+  (defmacro check-nul-pad-fast (raw nul next-pos)
+    `(let ((sp# (fx- ,next-pos ,nul)))
+       (cond
+         ((fx= sp# 1) t)
+         ((fx= sp# 8) (u64= (bytes-u64-at ,raw ,nul) 0))
+         ((fx>= sp# 4) (and (fx= (bytes-u32-at ,raw ,nul) 0) (fx= (bytes-u32-at ,raw (fx- ,next-pos 4)) 0)))
+         (t (and (fx= (bytes-u16-at ,raw ,nul) 0) (fx= (bytes-u16-at ,raw (fx- ,next-pos 2)) 0))))))
+
+  ;; Extract high 32 bits of a big-endian u64 word as fixnum.
+  (defmacro u64be-hi (w)
+    `(let ((v# (u64-shr ,w 32))) (if (fixnump v#) v# 0)))
+
+  ;; Extract low 32 bits of a big-endian u64 word as fixnum.
+  (defmacro u64be-lo (w)
+    `(let ((v# (u64-and ,w 4294967295))) (if (fixnump v#) v# 0)))
+
+  ;; Inline GitIndexEntry constructor using 5 coalesced u64-bswap loads after oid/nm slicing (zero GC-live int spills).
+  (defmacro build-index-entry-m (raw pos flags ext-flags oid nm)
+    `(let* ((p# ,pos) (fl# ,flags) (ef# ,ext-flags)
+            (w0# (u64-bswap (bytes-u64-at ,raw p#)))
+            (w1# (u64-bswap (bytes-u64-at ,raw (fx+ p# 8))))
+            (w2# (u64-bswap (bytes-u64-at ,raw (fx+ p# 16))))
+            (w3# (u64-bswap (bytes-u64-at ,raw (fx+ p# 24))))
+            (w4# (u64-bswap (bytes-u64-at ,raw (fx+ p# 32))))
+            (mode# (u64be-hi w3#)))
+       (make-gitindexentry
+         (u64be-hi w0#) (u64be-lo w0#)
+         (u64be-hi w1#) (u64be-lo w1#)
+         (u64be-hi w2#) (u64be-lo w2#)
+         mode# (if (fx= mode# 33188) "100644" (obj/tree-mode-format mode#))
+         (u64be-lo w3#) (u64be-hi w4#) (u64be-lo w4#)
+         ,oid fl# (fxand (fxshr fl# 12) 3)
+         (not (fx= (fxand fl# 32768) 0))
+         (not (fx= (fxand ef# 16384) 0))
+         (not (fx= (fxand ef# 8192) 0))
+         ,nm)))
+
+  ;; Exact slow path for dotfiles, v3 extended flags, >=4095-byte names, or malformed DIRC entries.
+  (def- decode-entry-slow ((raw str) (version i64) (pos i64) (data-end i64)) -> (values (? GitIndexEntry) i64 str)
     (if (fx> pos (fx- data-end 62))
       (values nil -1 "git: truncated index entry")
       (let* ((flags (bytes-u16be-at raw (fx+ pos 60)))
-             (assume-valid (not (fx= (fxand flags 32768) 0)))
              (extended (not (fx= (fxand flags 16384) 0)))
-             (stage (fxand (fxshr flags 12) 3))
              (nlen-flag (fxand flags 4095)))
         (cond
           ((and extended (fx= version 2)) (values nil -1 "git: extended flag set in index v2"))
           ((and extended (fx> pos (fx- data-end 64))) (values nil -1 "git: truncated index v3 extended flags"))
           (t
            (let* ((ext-flags (if extended (bytes-u16be-at raw (fx+ pos 62)) 0))
-                  (skip-wt (not (fx= (fxand ext-flags 16384) 0)))
-                  (intent-add (not (fx= (fxand ext-flags 8192) 0)))
                   (name-start (if extended (fx+ pos 64) (fx+ pos 62)))
                   (nul (bytes-find-byte-in raw name-start data-end 0)))
              (if (fx< nul 0)
@@ -198,53 +249,61 @@
                       (len-ok (if (fx< nlen-flag 4095)
                                 (fx= actual-len nlen-flag)
                                 (fx>= actual-len 4095)))
-                      (padded-len (fxand (fx+ (fx- nul pos) 8) -8))
-                      (next-pos (fx+ pos padded-len)))
+                      (next-pos (fx+ pos (fxand (fx+ (fx- nul pos) 8) -8))))
                  (cond
                    ((not len-ok) (values nil -1 "git: index entry name length mismatch"))
                    ((not (valid-index-path? raw name-start nul)) (values nil -1 "git: unsafe index entry pathname"))
                    ((fx> next-pos data-end) (values nil -1 "git: truncated index entry padding"))
-                   ((not (check-nul-inline raw (fx+ nul 1) next-pos))
+                   ((not (check-nul-pad-fast raw nul next-pos))
                     (values nil -1 "git: non-zero index entry padding byte"))
                    (t
-                    (let* ((mode (bytes-u32be-at raw (fx+ pos 24)))
-                           (ent (make-gitindexentry
-                                  (bytes-u32be-at raw pos)
-                                  (bytes-u32be-at raw (fx+ pos 4))
-                                  (bytes-u32be-at raw (fx+ pos 8))
-                                  (bytes-u32be-at raw (fx+ pos 12))
-                                  (bytes-u32be-at raw (fx+ pos 16))
-                                  (bytes-u32be-at raw (fx+ pos 20))
-                                  mode
-                                  (if (fx= mode 33188) "100644" (obj/tree-mode-format mode))
-                                  (bytes-u32be-at raw (fx+ pos 28))
-                                  (bytes-u32be-at raw (fx+ pos 32))
-                                  (bytes-u32be-at raw (fx+ pos 36))
-                                  (sub raw (fx+ pos 40) (fx+ pos 60))
-                                  flags stage assume-valid skip-wt intent-add
-                                  (sub raw name-start nul))))
-                      (values ent next-pos ""))))))))))))
+                    (let* ((oid (sub raw (fx+ pos 40) (fx+ pos 60)))
+                           (nm (sub raw name-start nul)))
+                      (values (build-index-entry-m raw pos flags ext-flags oid nm) next-pos ""))))))))))))
 
-  ;; Reverses rev-acc into wire order while populating evec[0..cnt) and checking ascending order in one fused pass.
-  (def- rev-to-evec ((xs (list GitIndexEntry)) (i i64) (fwd (list GitIndexEntry))
-                     (ev (!vec GitIndexEntry)) (next-nm str) (has-next bool) (sorted bool))
-    -> (tuple (list GitIndexEntry) (vec GitIndexEntry) bool)
-    (if (null xs)
-      (vec fwd ev sorted)
-      (let* ((e (car xs))
-             (nm (gitindexentry-name e))
-             (ok (and sorted (or (not has-next) (fx<= (str-cmp nm next-nm) 0)))))
-        (rev-to-evec (cdr xs) (fx- i 1) (cons e fwd) (put ev i e) nm t ok))))
+  ;; Build wire-order list from populated evec in one tight 3-param downward nursery loop (0 reversed cons cells!).
+  (def- evec->list ((ev (vec GitIndexEntry)) (i i64) (acc (list GitIndexEntry))) -> (list GitIndexEntry)
+    (if (fx<= i 0)
+      acc
+      (evec->list ev (fx- i 1) (cons (at ev (fx- i 1)) acc))))
 
-  ;; Zero-spill 6-param entry parser accumulating reversed list in nursery (zero write barriers, zero Result/pair boxing!).
-  (def- parse-entries ((raw str) (version i64) (pos i64) (data-end i64) (left i64)
-                       (acc (list GitIndexEntry))) -> (res/Result (pair (list GitIndexEntry) i64) str)
-    (if (fx= left 0)
-      (res/Ok (cons acc pos))
-      (mv-let (ent nxt err) (decode-one-entry raw version pos data-end)
-        (if (null ent)
-          (res/Err err)
-          (parse-entries raw version nxt data-end (fx- left 1) (cons ent acc))))))
+  ;; Placeholder dummy entry for direct affine evec pre-allocation (overwritten for every i in [0, cnt)).
+  (def- dummy-entry () -> GitIndexEntry
+    (make-gitindexentry 0 0 0 0 0 0 0 "" 0 0 0 "" 0 0 nil nil nil ""))
+
+  ;; 6-param fused direct-to-evec DIRC parser (isv packs idx:28 | v3:1 | sorted:1; zero reversed list alloc!).
+  (def- parse-entries-vec ((ev (!vec GitIndexEntry)) (raw str) (pos i64) (data-end i64)
+                           (isv i64) (prev-nm str))
+    -> (res/Result (tuple (vec GitIndexEntry) i64 bool) str)
+    (let ((idx (fxshr isv 2))
+          (cnt (len ev)))
+      (if (fx>= idx cnt)
+        (res/Ok (vec ev pos (not (fx= (fxand isv 1) 0))))
+        (let* ((can-fast (fx<= pos (fx- data-end 64)))
+               (flags (if can-fast (bytes-u16be-at raw (fx+ pos 60)) 16384))
+               (nlen (fxand flags 4095))
+               (ns (fx+ pos 62))
+               (nul (fx+ ns nlen))
+               (next-pos (fx+ pos (fxand (fx+ (fx- nul pos) 8) -8))))
+          (if (and can-fast (fx= (fxand flags 16384) 0) (fx> nlen 0) (fx< nlen 4095)
+                   (fx<= next-pos data-end) (fx= (byte raw nul) 0)
+                   (swar-name-clean? raw ns nul 128)
+                   (check-nul-pad-fast raw nul next-pos))
+            (let* ((oid (sub raw (fx+ pos 40) (fx+ pos 60)))
+                   (nm (sub raw ns nul))
+                   (ent (build-index-entry-m raw pos flags 0 oid nm))
+                   (still-s (and (not (fx= (fxand isv 1) 0))
+                                 (or (fx= idx 0) (fx<= (str-cmp-at prev-nm nm 0 (len prev-nm) nlen) 0))))
+                   (nisv (fxor (fxshl (fx+ idx 1) 2) (fxor (fxand isv 2) (if still-s 1 0)))))
+              (parse-entries-vec (put ev idx ent) raw next-pos data-end nisv nm))
+            (mv-let (ent nxt err) (decode-entry-slow raw (if (fx= (fxand isv 2) 0) 2 3) pos data-end)
+              (if (null ent)
+                (res/Err err)
+                (let* ((nm (gitindexentry-name ent))
+                       (still-s (and (not (fx= (fxand isv 1) 0))
+                                     (or (fx= idx 0) (fx<= (str-cmp-at prev-nm nm 0 (len prev-nm) (len nm)) 0))))
+                       (nisv (fxor (fxshl (fx+ idx 1) 2) (fxor (fxand isv 2) (if still-s 1 0)))))
+                  (parse-entries-vec (put ev idx ent) raw nxt data-end nisv nm)))))))))
 
   ;; Parse a Git DIRC index v2 or v3 binary buffer under lim, verifying its trailing SHA-1 when enabled.
   (def index-parse-with ((raw str) (lim obj/GitLimits)) -> (res/Result GitIndex str)
@@ -254,8 +313,8 @@
         ((fx< n 32) (res/Err "git: truncated index file"))
         ((not (bytes-span-eq raw 0 "DIRC")) (res/Err "git: bad index magic"))
         (t
-         (let ((ver (obj/be32-at raw 4))
-               (cnt (obj/be32-at raw 8))
+         (let ((ver (bytes-u32be-at raw 4))
+               (cnt (bytes-u32be-at raw 8))
                (data-end (fx- n 20))
                (sha (sub raw (fx- n 20) n)))
            (cond
@@ -265,18 +324,19 @@
              ((and (obj/gitlimits-verify-checksums cl)
                    (not (equal (ch/sha1-span raw 0 data-end) sha)))
               (res/Err "git: index sha1 checksum mismatch"))
+             ((fx= cnt 0)
+              (match (parse-extensions raw 12 data-end 0 nil)
+                ((res/Err m) (res/Err m))
+                ((res/Ok exts) (res/Ok (make-gitindexraw ver nil 0 exts sha (vec) t)))))
              (t
-              (match (parse-entries raw ver 12 data-end cnt nil)
+              (match (parse-entries-vec (vec-make cnt (dummy-entry)) raw 12 data-end (if (fx= ver 3) 3 1) "")
                 ((res/Err m) (res/Err m))
                 ((res/Ok ep)
-                 (match (parse-extensions raw (cdr ep) data-end 0 nil)
+                 (match (parse-extensions raw (at ep 1) data-end 0 nil)
                    ((res/Err m) (res/Err m))
                    ((res/Ok exts)
-                    (let ((rxs (car ep)))
-                      (if (null rxs)
-                        (res/Ok (make-gitindexraw ver nil cnt exts sha (vec) t))
-                        (let ((tup (rev-to-evec rxs (fx- cnt 1) nil (vec-make cnt (car rxs)) "" nil t)))
-                          (res/Ok (make-gitindexraw ver (at tup 0) cnt exts sha (at tup 1) (at tup 2)))))))))))))))))
+                    (let ((ev (at ep 0)))
+                      (res/Ok (make-gitindexraw ver (evec->list ev cnt nil) cnt exts sha ev (at ep 2)))))))))))))))
 
   ;; Parse a Git DIRC index v2 or v3 binary buffer using default-limits.
   (def index-parse ((raw str)) -> (res/Result GitIndex str)
