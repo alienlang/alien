@@ -35,6 +35,8 @@
           softmax-inplace-f32v
           silu-f32v-into
           silu-f64v-into
+          unary-f32v-into
+          unary-f64v-into
           gelu-exact
           gelu-tanh
           Activation
@@ -1186,6 +1188,76 @@
   ;; Computes exact SiLU over flat f64-vec src[0..n) returning a flat f64-vec (bit-exact to silu(x)).
   (def silu-f64v-into ((src f64-vec) (n i64) (dst !f64-vec)) -> f64-vec
     (silu-f64v-loop src 0 n dst))
+
+  ;; 2x-unrolled inline exp loop over flat f32-vec src[i..n) into dst (0 ULP diff, zero boxing).
+  (def- exp-f32v-loop ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (cond
+      ((fx<= (fx+ i 2) n)
+       (let* ((e0 (exp-inline-const (f32-vec-ref src i)))
+              (e1 (exp-inline-const (f32-vec-ref src (fx+ i 1))))
+              ((d1 !f32-vec) (f32-vec-set dst i e0))
+              ((d2 !f32-vec) (f32-vec-set d1 (fx+ i 1) e1)))
+         (exp-f32v-loop src (fx+ i 2) n d2)))
+      ((fx< i n) (exp-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (exp-inline-const (f32-vec-ref src i)))))
+      (t dst)))
+
+  ;; 2x-unrolled inline exp loop over flat f64-vec src[i..n) into dst (0 ULP diff, zero boxing).
+  (def- exp-f64v-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (cond
+      ((fx<= (fx+ i 2) n)
+       (let* ((e0 (exp-inline-const (f64-vec-ref src i)))
+              (e1 (exp-inline-const (f64-vec-ref src (fx+ i 1))))
+              ((d1 !f64-vec) (f64-vec-set dst i e0))
+              ((d2 !f64-vec) (f64-vec-set d1 (fx+ i 1) e1)))
+         (exp-f64v-loop src (fx+ i 2) n d2)))
+      ((fx< i n) (exp-f64v-loop src (fx+ i 1) n (f64-vec-set dst i (exp-inline-const (f64-vec-ref src i)))))
+      (t dst)))
+
+  ;; Unboxed transcendental loops over flat f32-vec src[i..n) into dst (op-id dispatched once outside loop).
+  (def- log-f32v-loop ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst (log-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (log-k (f32-vec-ref src i))))))
+  (def- tanh-f32v-loop ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst (tanh-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (tanh-k (f32-vec-ref src i))))))
+  (def- sigmoid-f32v-loop ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst (sigmoid-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (sigmoid-k (f32-vec-ref src i))))))
+  (def- gelu-f32v-loop ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst (gelu-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (gelu-exact-k (f32-vec-ref src i))))))
+  (def- trig-f32v-loop ((src f32-vec) (shift i64) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst (trig-f32v-loop src shift (fx+ i 1) n (f32-vec-set dst i (trig-k (f32-vec-ref src i) shift)))))
+
+  ;; Unboxed transcendental loops over flat f64-vec src[i..n) into dst (op-id dispatched once outside loop).
+  (def- log-f64v-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (log-f64v-loop src (fx+ i 1) n (f64-vec-set dst i (log-k (f64-vec-ref src i))))))
+  (def- tanh-f64v-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (tanh-f64v-loop src (fx+ i 1) n (f64-vec-set dst i (tanh-k (f64-vec-ref src i))))))
+  (def- sigmoid-f64v-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (sigmoid-f64v-loop src (fx+ i 1) n (f64-vec-set dst i (sigmoid-k (f64-vec-ref src i))))))
+  (def- gelu-f64v-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (gelu-f64v-loop src (fx+ i 1) n (f64-vec-set dst i (gelu-exact-k (f64-vec-ref src i))))))
+  (def- trig-f64v-loop ((src f64-vec) (shift i64) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (trig-f64v-loop src shift (fx+ i 1) n (f64-vec-set dst i (trig-k (f64-vec-ref src i) shift)))))
+
+  ;; Evaluates flat f32-vec transcendental op (0=exp 1=log 2=tanh 3=sigmoid 4=gelu 5=sin 6=cos) into dst.
+  (def unary-f32v-into ((op-id i64) (src f32-vec) (n i64) (dst !f32-vec)) -> f32-vec
+    (cond
+      ((fx= op-id 0) (exp-f32v-loop src 0 n dst))
+      ((fx= op-id 1) (log-f32v-loop src 0 n dst))
+      ((fx= op-id 2) (tanh-f32v-loop src 0 n dst))
+      ((fx= op-id 3) (sigmoid-f32v-loop src 0 n dst))
+      ((fx= op-id 4) (gelu-f32v-loop src 0 n dst))
+      ((fx= op-id 5) (trig-f32v-loop src 0 0 n dst))
+      (t (trig-f32v-loop src 1 0 n dst))))
+
+  ;; Evaluates flat f64-vec transcendental op (0=exp 1=log 2=tanh 3=sigmoid 4=gelu 5=sin 6=cos) into dst.
+  (def unary-f64v-into ((op-id i64) (src f64-vec) (n i64) (dst !f64-vec)) -> f64-vec
+    (cond
+      ((fx= op-id 0) (exp-f64v-loop src 0 n dst))
+      ((fx= op-id 1) (log-f64v-loop src 0 n dst))
+      ((fx= op-id 2) (tanh-f64v-loop src 0 n dst))
+      ((fx= op-id 3) (sigmoid-f64v-loop src 0 n dst))
+      ((fx= op-id 4) (gelu-f64v-loop src 0 n dst))
+      ((fx= op-id 5) (trig-f64v-loop src 0 0 n dst))
+      (t (trig-f64v-loop src 1 0 n dst))))
 
   ;; Computes SiLU (Swish-1) activation x * sigmoid(x) to <= 1.5 ULP, handling +/-inf without NaN.
   (def silu ((x f64)) -> f64

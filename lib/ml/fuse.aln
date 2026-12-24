@@ -1175,9 +1175,10 @@
       spans))
 
   ;; Indexes motif contractions once; pointwise claims update the same snapshot incrementally.
-  (def- index-pattern-quotient ((anchors (list i64)) (member->group any) (nmap vec) (adj any) (spans (list (pair i64 i64)))) -> any
+  (def- index-pattern-quotient ((anchors (list i64)) (member->group any) (nmap vec) (adj any) (spans (list (pair i64 i64))))
+    -> (values any (list (pair i64 i64)))
     (if (null anchors)
-      (cons adj spans)
+      (values adj spans)
       (let* ((i (car anchors))
              (ids (get member->group i)))
         (index-pattern-quotient (cdr anchors) member->group nmap
@@ -1557,9 +1558,9 @@
 
   ;; Iterative 3-color DFS post-order topological sort (O(1) call stack, exact cycle detection).
   (def- topo-dfs-loop ((stk (list (pair sym i64))) (smap any) (prod any)
-                       (vis any) (ord (list FusedStep))) -> (pair sym any)
+                       (vis any) (ord (list FusedStep))) -> (values sym any)
     (if (null stk)
-      (ok (rev-any ord nil))
+      (values 'ok (rev-any ord nil))
       (let* ((fr (car stk))
              (rest (cdr stk))
              (sidx (cdr fr)))
@@ -1569,7 +1570,7 @@
           ((not (has smap sidx)) (topo-dfs-loop rest smap prod vis ord))
           ((has vis sidx)
            (if (eq (get vis sidx) 'visiting)
-             (err "fuse-graph: cycle detected in quotient graph")
+             (values 'err "fuse-graph: cycle detected in quotient graph")
              (topo-dfs-loop rest smap prod vis ord)))
           (t
            (let* ((st (get smap sidx))
@@ -1588,11 +1589,11 @@
   ;; Returns (ok sorted-steps) or (err msg) if a cycle exists.
   (def- topo-sort-steps ((steps (list FusedStep))) -> (pair sym any)
     (let* ((maps (build-step-maps steps (map) (map)))
-           (stk0 (push-step-enters (rev-any steps nil) nil))
-           (r (topo-dfs-loop stk0 (nth 0 maps) (nth 1 maps) (map) nil)))
-      (if (not (ok-p r))
-        r
-        (ok (renumber-steps (cdr r) 0 nil)))))
+           (stk0 (push-step-enters (rev-any steps nil) nil)))
+      (bind (tag val) (topo-dfs-loop stk0 (nth 0 maps) (nth 1 maps) (map) nil)
+        (if (not (eq tag 'ok))
+          (cons tag val)
+          (ok (renumber-steps val 0 nil))))))
 
   ;; Classifies the physical footprint of a contiguous value relative to the output.
   (def- cpu-layout ((dims (list i64)) (rows i64) (cols i64)) -> i64
@@ -1815,9 +1816,9 @@
 
   ;; Rewrites nodes in topological order to bypass identity copies and flatten nested concats.
   (def- rewrite-concat-copy-loop ((nodes (list gr/MlNode)) (nv vec) (cuda-p bool)
-                                  (amap any) (rmap any) (acc (list gr/MlNode))) -> (pair any (list gr/MlNode))
+                                  (amap any) (rmap any) (acc (list gr/MlNode))) -> (values any (list gr/MlNode))
     (if (null nodes)
-      (cons amap (rev-any acc nil))
+      (values amap (rev-any acc nil))
       (let* ((n (car nodes))
              (idx (gr/mlnode-idx n))
              (ins0 (remap-alias-idxs (gr/mlnode-input-idxs n) amap nil))
@@ -1867,19 +1868,17 @@
   ;; Pure graph pre-pass eliminating identity copies/concats and flattening nested same-axis concats.
   (def- fuse-concat-copy-graph ((g gr/MlGraph) (cuda-p bool)) -> (list any)
     (let* ((nodes (gr/mlgraph-nodes g))
-           (nv (build-node-vec nodes))
-           (rw (rewrite-concat-copy-loop nodes nv cuda-p (map) (map) nil))
-           (amap (car rw))
-           (new-nodes (cdr rw))
-           (new-outs (remap-alias-idxs (gr/mlgraph-output-idxs g) amap nil))
-           (new-nv (build-node-vec new-nodes))
-           (live (mark-live-nodes new-outs new-nv (map)))
-           (dead-claimed (mark-dead-ops new-nodes live (map)))
-           (live-nodes (filter-live-nodes new-nodes live nil))
-           (new-g (gr/make-mlgraph (gr/mlgraph-name g) (gr/mlgraph-version g)
-                                   (gr/mlgraph-input-specs g) new-nodes new-outs
-                                   (gr/mlgraph-fast-math g) (gr/mlgraph-cache-key g))))
-      (list new-g dead-claimed live-nodes)))
+           (nv (build-node-vec nodes)))
+      (bind (amap new-nodes) (rewrite-concat-copy-loop nodes nv cuda-p (map) (map) nil)
+        (let* ((new-outs (remap-alias-idxs (gr/mlgraph-output-idxs g) amap nil))
+               (new-nv (build-node-vec new-nodes))
+               (live (mark-live-nodes new-outs new-nv (map)))
+               (dead-claimed (mark-dead-ops new-nodes live (map)))
+               (live-nodes (filter-live-nodes new-nodes live nil))
+               (new-g (gr/make-mlgraph (gr/mlgraph-name g) (gr/mlgraph-version g)
+                                       (gr/mlgraph-input-specs g) new-nodes new-outs
+                                       (gr/mlgraph-fast-math g) (gr/mlgraph-cache-key g))))
+          (list new-g dead-claimed live-nodes)))))
 
   ;; True when every user reads v through its source: a pointwise-cluster member's kernel, or a
   ;; dropped concat that reads v as a broadcast scalar part (a CR8 concat store reads its parts as inputs).
@@ -1928,17 +1927,17 @@
            (pat-res (match-patterns-loop (rev-any nodes nil) nmap counts out-set claimed0 (map) (map)))
            (claimed1 (nth 0 pat-res))
            (pmap (nth 1 pat-res))
-           (mg1 (nth 2 pat-res))
-           (q1 (index-pattern-quotient (map-keys pmap) mg1 nmap (map) nil))
-           (users (index-node-users live-nodes))
-           (ext0 (if (and cuda-p bwd-p)
-                   (cfb/with-pw6 (cfb/make-ext live-nodes nmap counts out-set)
-                                 (pw-members (nth 1 (find-pw-clusters-loop nil nodes users nmap counts out-set claimed1
-                                                                           (map) (car q1) (cdr q1)))))
-                   nil))
-           (ext (if (null ext0) nil
-                  (cfb/with-stores ext0 (stored-slices ext0 live-nodes nmap users out-set claimed1 (map)))))
-           (pw-res (find-pw-clusters-loop ext nodes users nmap counts out-set claimed1 (map) (car q1) (cdr q1)))
+           (mg1 (nth 2 pat-res)))
+      (bind (q1-adj q1-spans) (index-pattern-quotient (map-keys pmap) mg1 nmap (map) nil)
+        (let* ((users (index-node-users live-nodes))
+               (ext0 (if (and cuda-p bwd-p)
+                       (cfb/with-pw6 (cfb/make-ext live-nodes nmap counts out-set)
+                                     (pw-members (nth 1 (find-pw-clusters-loop nil nodes users nmap counts out-set claimed1
+                                                                               (map) q1-adj q1-spans))))
+                       nil))
+               (ext (if (null ext0) nil
+                      (cfb/with-stores ext0 (stored-slices ext0 live-nodes nmap users out-set claimed1 (map)))))
+               (pw-res (find-pw-clusters-loop ext nodes users nmap counts out-set claimed1 (map) q1-adj q1-spans))
            (pw-map (nth 1 pw-res))
            (claimed2 (if (cfb/ext-cuda-p ext) (claim-read-through (rev-any live-nodes nil) nmap users out-set pw-map ext (nth 0 pw-res))
                        (nth 0 pw-res)))
@@ -1952,7 +1951,7 @@
             (let* ((steps (cdr sr))
                    (kernels (nth 1 res))
                    (launches (nth 2 res)))
-              (ok (make-fusedplan g1 steps unfused launches kernels))))))))
+              (ok (make-fusedplan g1 steps unfused launches kernels))))))))))
 
   ;; Optimizes and fuses portable RMSNorm, Softmax and pointwise regions of a captured graph.
   (def fuse-graph ((g gr/MlGraph)) -> (pair sym any)

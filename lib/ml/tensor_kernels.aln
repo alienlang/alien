@@ -1225,6 +1225,22 @@
              ((dst1 !f32-vec) (mp/softmax-row-f32v xv base mx d dst)))
         (sm-rows-f32v xv (fx+ r 1) m d dst1))))
 
+  ;; Computes 4 Q.K dot products for p in [q-off..end) directly into sc[j..j+3] (4-wide AVX2 lv3, 2x fewer Q loads).
+  (def- sdpa-dot4-f32v ((qv f32-vec) (kv f32-vec) (p i64) (end i64) (d0 i64) (d1 i64) (d2 i64) (d3 i64)
+                        (s0 f64) (s1 f64) (s2 f64) (s3 f64) (scale32 f64) (j i64) (sc !f32-vec)) -> !f32-vec
+    (if (fx>= p end)
+      (f32-vec-set
+        (f32-vec-set
+          (f32-vec-set (f32-vec-set sc j (f64* (f32-round s0) scale32)) (fx+ j 1) (f64* (f32-round s1) scale32))
+          (fx+ j 2) (f64* (f32-round s2) scale32))
+        (fx+ j 3) (f64* (f32-round s3) scale32))
+      (let ((q0 (f32-vec-ref qv p)))
+        (sdpa-dot4-f32v qv kv (fx+ p 1) end d0 d1 d2 d3
+                        (f64+ s0 (f64* q0 (f32-vec-ref kv (fx+ p d0))))
+                        (f64+ s1 (f64* q0 (f32-vec-ref kv (fx+ p d1))))
+                        (f64+ s2 (f64* q0 (f32-vec-ref kv (fx+ p d2))))
+                        (f64+ s3 (f64* q0 (f32-vec-ref kv (fx+ p d3)))) scale32 j sc))))
+
   ;; Computes 2 Q.K dot products for p in [q-off..end) directly into sc[j..j+1] (4-wide AVX2 lv3, zero fallbacks).
   (def- sdpa-dot2-f32v ((qv f32-vec) (kv f32-vec) (p i64) (end i64) (d0 i64) (d1 i64)
                         (s0 f64) (s1 f64) (scale32 f64) (j i64) (sc !f32-vec)) -> !f32-vec
@@ -1241,10 +1257,15 @@
       (sdpa-dot1-f32v qv kv q-off k-off (fx+ p 1) d
                       (f64+ acc (f64* (f32-vec-ref qv (fx+ q-off p)) (f32-vec-ref kv (fx+ k-off p)))))))
 
-  ;; Computes scaled f32 scores sc[0..lim) for one SDPA query row (2-key lv3 AVX2 dot, zero alloc).
+  ;; Computes scaled f32 scores sc[0..lim) for one SDPA query row (4-key lv3 AVX2 dot, zero alloc).
   (def- sdpa-scores-row ((qv f32-vec) (kv f32-vec) (q-off i64) (k-base i64) (j i64) (lim i64)
                          (d i64) (scale32 f64) (sc !f32-vec)) -> !f32-vec
     (cond
+      ((fx<= (fx+ j 4) lim)
+       (let* ((d0 (fx- (fx+ k-base (fx* j d)) q-off))
+              (d1 (fx+ d0 d)) (d2 (fx+ d1 d))
+              ((s4 !f32-vec) (sdpa-dot4-f32v qv kv q-off (fx+ q-off d) d0 d1 d2 (fx+ d2 d) 0.0 0.0 0.0 0.0 scale32 j sc)))
+         (sdpa-scores-row qv kv q-off k-base (fx+ j 4) lim d scale32 s4)))
       ((fx<= (fx+ j 2) lim)
        (let* ((k0 (fx+ k-base (fx* j d)))
               (d0 (fx- k0 q-off))
@@ -1378,48 +1399,55 @@
         (let* ((v (if (f64-vecp pv) pv (pvec->f64-vec pv))) (n (f64-vec-len v)))
           (mp/silu-f64v-into v n (f64-vec-make n 0.0))))))
 
-  ;; Flat f32-vec neg/abs/rsqrt/transcendental unary loop (zero pvec boxing).
-  (def- un-f32v-loop ((op sym) (src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+  ;; Vectorized flat f32-vec neg/abs/rsqrt loops (16-wide AVX-512 / 8-wide AVX2, 0 ULP bit-exact).
+  (def- un-f32-neg ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst (un-f32-neg src (fx+ i 1) n (f32-vec-set dst i (f64* -1.0 (f32-vec-ref src i))))))
+  (def- un-f32-abs ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst
-      (let* ((x (f32-vec-ref src i))
-             (r (case op
-                  (neg (num/f64-neg x))
-                  (abs (num/f64-abs x))
-                  (rsqrt (mp/rsqrt x))
-                  (exp (mp/exp x))
-                  (log (mp/log x))
-                  (tanh (mp/tanh x))
-                  (sigmoid (mp/sigmoid x))
-                  (gelu (mp/gelu-exact x))
-                  (sin (mp/sin x))
-                  (else (mp/cos x)))))
-        (un-f32v-loop op src (fx+ i 1) n (f32-vec-set dst i r)))))
+      (let ((x (f32-vec-ref src i)))
+        (un-f32-abs src (fx+ i 1) n (f32-vec-set dst i (if (f64< x 0.0) (f64* -1.0 x) (f64+ x 0.0)))))))
+  (def- un-f32-rsqrt ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i n) dst (un-f32-rsqrt src (fx+ i 1) n (f32-vec-set dst i (f64/ 1.0 (f64sqrt (f32-vec-ref src i)))))))
 
-  ;; Flat f64-vec neg/abs/rsqrt/transcendental unary loop (zero pvec boxing).
-  (def- un-f64v-loop ((op sym) (src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+  ;; Vectorized flat f64-vec neg/abs/rsqrt loops (8-wide AVX-512 / 4-wide AVX2, 0 ULP bit-exact).
+  (def- un-f64-neg ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (un-f64-neg src (fx+ i 1) n (f64-vec-set dst i (f64* -1.0 (f64-vec-ref src i))))))
+  (def- un-f64-abs ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= i n) dst
       (let* ((x (f64-vec-ref src i))
-             (r (case op
-                  (neg (num/f64-neg x))
-                  (abs (num/f64-abs x))
-                  (rsqrt (mp/rsqrt x))
-                  (exp (mp/exp x))
-                  (log (mp/log x))
-                  (tanh (mp/tanh x))
-                  (sigmoid (mp/sigmoid x))
-                  (gelu (mp/gelu-exact x))
-                  (sin (mp/sin x))
-                  (else (mp/cos x)))))
-        (un-f64v-loop op src (fx+ i 1) n (f64-vec-set dst i r)))))
+             (r (if (f64= x x) (let ((nx (f64- 0.0 x)) (px (f64+ x 0.0))) (if (f64> px nx) px nx)) x)))
+        (un-f64-abs src (fx+ i 1) n (f64-vec-set dst i r)))))
+  (def- un-f64-rsqrt ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (un-f64-rsqrt src (fx+ i 1) n (f64-vec-set dst i (f64/ 1.0 (f64sqrt (f64-vec-ref src i)))))))
 
   ;; DCE-friendly flat unary callback for neg/abs/rsqrt/exp/log/tanh/sigmoid/gelu/sin/cos (0 Wasm32 bytes when unused).
   (def eval-unary-flat-cb ((pvs (list any)) (args (list any))) -> any
     (let ((pv (car pvs)) (op (car args)) (dt (cadr args)))
       (if (eq dt 'f32)
-        (let* ((v (pure-buf->f32-vec pv)) (n (f32-vec-len v)))
-          (un-f32v-loop op v 0 n (f32-vec-make n 0.0)))
-        (let* ((v (if (f64-vecp pv) pv (pvec->f64-vec pv))) (n (f64-vec-len v)))
-          (un-f64v-loop op v 0 n (f64-vec-make n 0.0))))))
+        (let* ((v (pure-buf->f32-vec pv)) (n (f32-vec-len v)) ((d !f32-vec) (f32-vec-make n 0.0)))
+          (case op
+            (neg (un-f32-neg v 0 n d))
+            (abs (un-f32-abs v 0 n d))
+            (rsqrt (un-f32-rsqrt v 0 n d))
+            (exp (mp/unary-f32v-into 0 v n d))
+            (log (mp/unary-f32v-into 1 v n d))
+            (tanh (mp/unary-f32v-into 2 v n d))
+            (sigmoid (mp/unary-f32v-into 3 v n d))
+            (gelu (mp/unary-f32v-into 4 v n d))
+            (sin (mp/unary-f32v-into 5 v n d))
+            (else (mp/unary-f32v-into 6 v n d))))
+        (let* ((v (if (f64-vecp pv) pv (pvec->f64-vec pv))) (n (f64-vec-len v)) ((d !f64-vec) (f64-vec-make n 0.0)))
+          (case op
+            (neg (un-f64-neg v 0 n d))
+            (abs (un-f64-abs v 0 n d))
+            (rsqrt (un-f64-rsqrt v 0 n d))
+            (exp (mp/unary-f64v-into 0 v n d))
+            (log (mp/unary-f64v-into 1 v n d))
+            (tanh (mp/unary-f64v-into 2 v n d))
+            (sigmoid (mp/unary-f64v-into 3 v n d))
+            (gelu (mp/unary-f64v-into 4 v n d))
+            (sin (mp/unary-f64v-into 5 v n d))
+            (else (mp/unary-f64v-into 6 v n d)))))))
 
   ;; 4-row parallel AVX2 lv3 widened f64 sum over 4 consecutive f32-vec rows (0 ULP diff vs sequential f64+).
   (def- sum4-f32v-lv3 ((xv f32-vec) (j i64) (end i64) (d i64) (d2 i64) (d3 i64)

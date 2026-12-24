@@ -245,12 +245,18 @@
       ((not (eq (ten/tensor-dtype x) (ten/tensor-dtype y)))
        (error "t-where: branch tensors must have matching dtypes"))
       (t
-       (let* ((sh-xy (broadcast-shape "t-where" (ten/tensor-shape x) (ten/tensor-shape y)))
+       (let* ((dt (ten/tensor-dtype x))
+              (sh-xy (broadcast-shape "t-where" (ten/tensor-shape x) (ten/tensor-shape y)))
               (out-sh (broadcast-shape "t-where" (ten/tensor-shape cond-t) sh-xy))
               (ce (maybe-expand cond-t out-sh))
               (xe (maybe-expand x out-sh))
-              (ye (maybe-expand y out-sh)))
-         (ten/make-op-tensor-raw 'where (ten/tensor-dtype x) out-sh (list ce xe ye) '())))))
+              (ye (maybe-expand y out-sh))
+              (ins (list ce xe ye))
+              (out (ten/make-op-tensor-raw 'where dt out-sh ins '()))
+              (n (shf/fast-shape-numel out-sh)))
+         (if (and (or (eq dt 'f32) (eq dt 'f64)) (fx<= n 33554432))
+           (with-pure-cb out p1k/eval-where-cb ins (list dt n))
+           out)))))
   ;; Linear algebra
   ;; Fast matmul output shape for common valid rank-2/3/4 patterns; nil defers to fast-shape-matmul.
   (def- fast-matmul-out-shape ((sa (list i64)) (sb (list i64))) -> (? (list i64))
@@ -313,11 +319,24 @@
         ((not (_cu/float-dtype-p dta))
          (error "t-matmul: requires floating-point tensors"))
         (t
-         (let* ((fast-out (fast-matmul-out-shape (ten/tensor-shape a) (ten/tensor-shape b)))
+         (let* ((sa (ten/tensor-shape a))
+                (sb (ten/tensor-shape b))
+                (fast-out (fast-matmul-out-shape sa sb))
                 (out-shape (if (null fast-out)
-                             (car (unwrap-shape "t-matmul" (shf/fast-shape-matmul (ten/tensor-shape a) (ten/tensor-shape b))))
-                             fast-out)))
-           (ten/make-op-tensor 'matmul dta out-shape (list a b) '()))))))
+                             (car (unwrap-shape "t-matmul" (shf/fast-shape-matmul sa sb)))
+                             fast-out))
+                (ins (list a b))
+                (out (ten/make-op-tensor 'matmul dta out-shape ins '())))
+           (if (and (eq dta 'f64)
+                    (pairp sa) (pairp (cdr sa)) (null (cddr sa))
+                    (pairp sb) (pairp (cdr sb)) (null (cddr sb))
+                    (pairp (ten/tensor-node out)) (eq (cadr (ten/tensor-node out)) 'matmul))
+             (let ((m (car sa)) (k (cadr sa)) (n (cadr sb)))
+               (if (and (fx>= m 4) (fx>= k 4) (fx>= n 8)
+                        (fx<= (fx* m n) 33554432) (fx<= (fx* m k) 33554432) (fx<= (fx* k n) 33554432))
+                 (with-pure-cb out p1k/eval-matmul-r4-cb ins (list dta m k n))
+                 out))
+             out))))))
   ;; 3D batched matrix multiplication (B, M, K) @ (B, K, N) -> (B, M, N).
   (def t-bmm ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
     (let* ((dta (ten/tensor-dtype a))
@@ -503,9 +522,17 @@
       ((not (int-index-dtype-p (ten/tensor-dtype ids)))
        (error "t-embedding: ids must have integer dtype ('i32 or 'i64)"))
       (t
-       (let* ((out-shape (append-i64 (ten/tensor-shape ids) (cdr (ten/tensor-shape table)))))
+       (let* ((dt (ten/tensor-dtype table))
+              (tsh (ten/tensor-shape table))
+              (out-shape (append-i64 (ten/tensor-shape ids) (cdr tsh))))
          (if (shf/fast-shape-valid-p out-shape)
-           (ten/make-op-tensor-raw 'gather (ten/tensor-dtype table) out-shape (list table ids) '())
+           (let* ((ins (list table ids))
+                  (out (ten/make-op-tensor-raw 'gather dt out-shape ins '()))
+                  (out-n (shf/fast-shape-numel out-shape)))
+             (if (and (or (eq dt 'f32) (eq dt 'f64)) (fx<= out-n 33554432) (fx<= (ten/tensor-numel table) 33554432))
+               (with-pure-cb out p1k/eval-gather-cb ins
+                             (list dt (car tsh) (shf/fast-shape-numel (cdr tsh)) (ten/tensor-numel ids)))
+               out))
            (error "t-embedding: output shape overflow"))))))
   ;; Scatters and adds src rows into a zero-initialized (rows, cols) Tensor at idx positions.
   (def t-scatter-add ((rows i64) (idx ten/Tensor) (src ten/Tensor)) -> ten/Tensor
@@ -527,9 +554,27 @@
         ((not (_cu/cpu-shape-eq (take-i64 src-sh idx-rank) idx-sh))
          (error "t-scatter-add: src leading dimensions must match idx shape"))
         (t
-         (let* ((cols (sh/shape-numel (_cu/drop-n src-sh idx-rank))))
-           (ten/make-op-tensor 'scatter-add (ten/tensor-dtype src) (list rows cols)
-                               (list idx src) (list rows)))))))
+         (let* ((dt (ten/tensor-dtype src))
+                (cols (shf/fast-shape-numel (_cu/drop-n src-sh idx-rank)))
+                (ins (list idx src))
+                (out (ten/make-op-tensor 'scatter-add dt (list rows cols) ins (list rows))))
+           (if (and (or (eq dt 'f32) (eq dt 'f64))
+                    (fx<= (shf/fast-shape-numel (list rows cols)) 33554432)
+                    (fx<= (ten/tensor-numel src) 33554432))
+             (with-pure-cb out p1k/eval-scatter-add-cb ins (list dt rows cols (ten/tensor-numel idx)))
+             out))))))
+  ;; Computes product of dimensions before axis (single i64 return -> 0 ret_sroa clones).
+  (def- concat-prod-before ((sh (list i64)) (dim i64) (ax i64) (acc i64)) -> i64
+    (if (or (null sh) (fx>= dim ax)) acc
+      (concat-prod-before (cdr sh) (fx+ dim 1) ax (fx* acc (car sh)))))
+  ;; Computes product of dimensions after axis (single i64 return -> 0 ret_sroa clones).
+  (def- concat-prod-after ((sh (list i64)) (dim i64) (ax i64) (acc i64)) -> i64
+    (if (null sh) acc
+      (concat-prod-after (cdr sh) (fx+ dim 1) ax (if (fx> dim ax) (fx* acc (car sh)) acc))))
+  ;; Collects axis dimension of each input tensor in reverse then reverses (tail-recursive, 0 bailouts).
+  (def- concat-axis-lens ((ts (list ten/Tensor)) (ax i64) (acc (list i64))) -> (list i64)
+    (if (null ts) (reverse acc)
+      (concat-axis-lens (cdr ts) ax (cons (_cu/nth-i64 (ten/tensor-shape (car ts)) ax) acc))))
   ;; Checks shape compatibility except along norm-axis and returns s1[norm-axis] in one pass, or -1 on mismatch.
   ;; @opt-hot
   (def- concat-axis-dim ((s0 (list i64)) (s1 (list i64)) (dim i64) (norm-axis i64) (ax-dim i64)) -> i64
@@ -567,7 +612,14 @@
           (let* ((total-dim (concat-validate-loop inputs dt ref-sh norm-axis 0))
                  (out-shape (set-nth-i64 ref-sh norm-axis total-dim)))
             (if (shf/fast-shape-valid-p out-shape)
-              (ten/make-op-tensor-raw 'concat dt out-shape inputs (list norm-axis))
+              (let* ((out (ten/make-op-tensor-raw 'concat dt out-shape inputs (list norm-axis)))
+                     (out-n (shf/fast-shape-numel out-shape)))
+                (if (and (or (eq dt 'f32) (eq dt 'f64)) (fx<= out-n 33554432))
+                  (let ((outer (concat-prod-before ref-sh 0 norm-axis 1))
+                        (inner (concat-prod-after ref-sh 0 norm-axis 1)))
+                    (with-pure-cb out p1k/eval-concat-cb inputs
+                                  (list dt outer inner (concat-axis-lens inputs norm-axis nil) out-n)))
+                  out))
               (error "t-concat: output shape overflow")))))))
   ;; Creates an (s, s) causal attention mask with -inf above diagonal and 0.0 on/below.
   (def t-tril-mask ((s i64) (dtype sym)) -> ten/Tensor

@@ -925,10 +925,9 @@
                 (matmul-w8a16-cols a wf ws bias hmax hidx lmax lidx row-hl r 0 n k out))))
         (matmul-w8a16-rows a wf ws bias (fx+ r 1) m n k out1))))
 
-  ;; Scans row A[ab..ab+k) for hi (|v| >= 1) and lo (|v| < 1) band extrema with zero allocation.
-  (def- w8a16-find-ext ((a f64-vec) (ab i64) (j i64) (hmax f64) (hidx i64) (lmax f64) (lidx i64))
-    -> (values f64 i64 f64 i64)
-    (if (fx< j 0) (values hmax hidx lmax lidx)
+  ;; Scans row A[ab..ab+k) for hi (|v| >= 1) and lo (|v| < 1) band extrema; returns packed (hi+1)<<30 | (lo+1).
+  (def- w8a16-find-ext ((a f64-vec) (ab i64) (j i64) (hmax f64) (hidx i64) (lmax f64) (lidx i64)) -> i64
+    (if (fx< j 0) (fxor (fxshl (fx+ hidx 1) 30) (fx+ lidx 1))
       (let* ((v (f64-vec-ref a (fx+ ab j)))
              (abv (if (f64< v 0.0) (f64- 0.0 v) v)))
         (if (not (f64< abv 1.0))
@@ -994,27 +993,33 @@
                           (hm !f64-vec) (lm !f64-vec) (hi !i64-vec) (li !i64-vec)
                           (hbuf !f64-vec) (lbuf !f64-vec)) -> (values i64 f64-vec f64-vec i64-vec i64-vec f64-vec f64-vec)
     (if (fx>= r r1) (values flags hm lm hi li hbuf lbuf)
-      (let ((ab (fx* r k)) (ri (fx- r r0)) (rb (fx* (fx- r r0) k)))
-        (bind (hmax hidx lmax lidx) (w8a16-find-ext a ab (fx- k 1) 0.0 0 0.0 0)
-          (let* (((hm1 !f64-vec) (f64-vec-set hm ri hmax))
-                 ((lm1 !f64-vec) (f64-vec-set lm ri lmax))
-                 ((hi1 !i64-vec) (i64-vec-set hi ri hidx))
-                 ((li1 !i64-vec) (i64-vec-set li ri lidx))
-                 (has-h (not (f64= hmax 0.0))) (has-l (not (f64= lmax 0.0)))
-                 (nf (fxor flags (fxor (if has-h 1 0) (if has-l 2 0)))))
-            (cond
-              ((and (not has-h) (not has-l))
-               (w8a16-prep-block a r0 (fx+ r 1) r1 k nf hm1 lm1 hi1 li1 hbuf lbuf))
-              ((not has-h)
-               (let (((lb1 !f64-vec) (w8a16-fill-band1 a ab rb 0 k lmax lbuf)))
-                 (w8a16-prep-block a r0 (fx+ r 1) r1 k nf hm1 lm1 hi1 li1 hbuf lb1)))
-              ((not has-l)
-               (let (((hb1 !f64-vec) (w8a16-fill-band1 a ab rb 0 k hmax hbuf)))
-                 (w8a16-prep-block a r0 (fx+ r 1) r1 k nf hm1 lm1 hi1 li1 hb1 lbuf)))
-              (t
-               (let (((hb1 !f64-vec) (w8a16-fill-band2-hi a ab rb 0 k hmax hbuf))
-                     ((lb1 !f64-vec) (w8a16-fill-band2-lo a ab rb 0 k lmax lbuf)))
-                 (w8a16-prep-block a r0 (fx+ r 1) r1 k nf hm1 lm1 hi1 li1 hb1 lb1)))))))))
+      (let* ((ab (fx* r k)) (ri (fx- r r0)) (rb (fx* (fx- r r0) k))
+             (pk (w8a16-find-ext a ab (fx- k 1) 0.0 -1 0.0 -1))
+             (hidx0 (fx- (fxshr pk 30) 1))
+             (lidx0 (fx- (fxand pk 1073741823) 1))
+             (hmax (if (fx< hidx0 0) 0.0 (let ((hv (f64-vec-ref a (fx+ ab hidx0)))) (if (f64< hv 0.0) (f64- 0.0 hv) hv))))
+             (lmax (if (fx< lidx0 0) 0.0 (let ((lv (f64-vec-ref a (fx+ ab lidx0)))) (if (f64< lv 0.0) (f64- 0.0 lv) lv))))
+             (hidx (if (fx< hidx0 0) 0 hidx0))
+             (lidx (if (fx< lidx0 0) 0 lidx0))
+             ((hm1 !f64-vec) (f64-vec-set hm ri hmax))
+             ((lm1 !f64-vec) (f64-vec-set lm ri lmax))
+             ((hi1 !i64-vec) (i64-vec-set hi ri hidx))
+             ((li1 !i64-vec) (i64-vec-set li ri lidx))
+             (has-h (not (f64= hmax 0.0))) (has-l (not (f64= lmax 0.0)))
+             (nf (fxor flags (fxor (if has-h 1 0) (if has-l 2 0)))))
+        (cond
+          ((and (not has-h) (not has-l))
+           (w8a16-prep-block a r0 (fx+ r 1) r1 k nf hm1 lm1 hi1 li1 hbuf lbuf))
+          ((not has-h)
+           (let (((lb1 !f64-vec) (w8a16-fill-band1 a ab rb 0 k lmax lbuf)))
+             (w8a16-prep-block a r0 (fx+ r 1) r1 k nf hm1 lm1 hi1 li1 hbuf lb1)))
+          ((not has-l)
+           (let (((hb1 !f64-vec) (w8a16-fill-band1 a ab rb 0 k hmax hbuf)))
+             (w8a16-prep-block a r0 (fx+ r 1) r1 k nf hm1 lm1 hi1 li1 hb1 lbuf)))
+          (t
+           (let (((hb1 !f64-vec) (w8a16-fill-band2-hi a ab rb 0 k hmax hbuf))
+                 ((lb1 !f64-vec) (w8a16-fill-band2-lo a ab rb 0 k lmax lbuf)))
+             (w8a16-prep-block a r0 (fx+ r 1) r1 k nf hm1 lm1 hi1 li1 hb1 lb1)))))))
 
   ;; Prescales hi-band (|v| >= 1) of A[ab..ab+k) into dst[rb..rb+k), writing 0.0 for lo elements.
   (def- w8a16-fill-band2-hi ((a f64-vec) (ab i64) (rb i64) (j i64) (k i64) (hmax f64) (dst !f64-vec)) -> !f64-vec
