@@ -2000,12 +2000,12 @@ the 112 scientific and engineering suites live in
 </p>
 
 - **Language baselines (equal-suite geometric mean):**
-  - Fastest native rival per workload: **2.007x**. Alien leads on `34/34` suite averages and `155/161` workloads. See [the six trailing workloads and the mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
-  - C `-O3`: **2.049x** (`34/34` suites).
-  - Rust `-O`: **2.138x** (`20/20` suites).
-  - Go: **3.820x** (`32/32` suites).
-  - Node V8: **11.090x** (`30/30` suites).
-  - Python and its libraries: **19.945x** (`34/35` suites; [FFT and linear algebra](../bench/linalg_fft/README.md) remain Active WIP against NumPy).
+  - Fastest native rival per workload: **2.006x** suite geomean (**2.013x** workload geomean). Alien leads on `34/34` suite averages and `158/161` workloads. See [the three trailing workloads and the mixed-core TSDB comparison](why-alien-is-fast.md#core-benchmark-gaps).
+  - C `-O3`: **2.044x** (`34/34` suites, `146/149` workloads, `2.050x` workload geomean).
+  - Rust `-O`: **2.113x** (`20/20` suites, `87/87` workloads, `2.199x` workload geomean).
+  - Go: **3.803x** (`32/32` suites, `140/140` workloads, `3.931x` workload geomean).
+  - Node V8: **10.894x** (`30/30` suites, `126/126` workloads, `10.794x` workload geomean).
+  - Python and its libraries: **19.706x** (`34/35` suites, `153/159` workloads, `14.613x` workload geomean; [FFT and linear algebra](../bench/linalg_fft/README.md) remain Active WIP against NumPy).
 - **Production library baselines:**
   - OpenSSL `3.5.9`: **1.56x** across 27 workloads.
   - Image codecs: **1.43x** in the [stdlib summary](../bench/stdlib_summary.json) across 23 [exploratory rows](../bench/media/results.json). The [media guide](../bench/media/README.md) reports its matched-arm comparison separately.

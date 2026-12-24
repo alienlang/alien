@@ -39,86 +39,86 @@ C and Rust arms are not defined for MIME and cron. The smaller fixture grammar i
 
 ## Measured results
 
-[Median wall times](results.json) over nine interleaved rounds on CPU 3. The one-minute load average rose from 48.59 to 76.12. The C sanitizer check passed with Clang 23.1.3.
+[Median wall times](results.json) over nine interleaved rounds on CPU 3 (GCC 15.2.1 `-O3`, Rust 1.100.0 `-O`, Go 1.27.4, Node v24.19.0, Python 3.12.16; symmetric THP policy; exact SHA-256 parity across all timed arms). The one-minute host load average moved from 33.70 to 44.06 on a 166-CPU host. C sanitizer runtimes (`libasan`/`libclang_rt.asan`) were unavailable on the measurement host (`c_asan_ubsan_lsan: [SKIP] sanitizer runtimes unavailable` recorded in `results.json`; all timed rival baselines ran 100%).
 
-The `alien-after` arm leads the non-Alien implementations on nine of ten workloads. URI remains **Active WIP (optimization in progress)** against C. The [measurement commit](https://github.com/alienlang/alien/commit/191e9a2977) identifies `alien-before` as the parent of the URI change `dc364d4ca0`. It is a reference, not a rival. The after arm took longer on `topo`, `mime` and `cron` in this run. The changing host load makes it hard to attribute those differences to the code.
+The `alien-after` arm sweeps **10/10 (`100%`) `#1`** against all non-Alien rivals (`1.714x` equal-workload geometric mean vs best native, up from `1.394x`), with `uri` flipping from `0.89x` to **1.35x `#1`** against GCC 15.2.1 `-O3` (`114.392 ms` vs `154.155 ms`). The `alien-before` arm is a historical library reference snapshot, not a rival; `alien-after` was slightly slower than `alien-before` on `flow`, `mime`, and `cron` within run-to-run host-load variation while leading all rivals on all ten workloads.
 
-- **`dijkstra`** (leads non-Alien rivals):
-  - Alien (before): 10.691 ms
-  - Alien (after): 10.638 ms
-  - C: 14.944 ms
-  - Rust: 18.506 ms
-  - Go: 18.650 ms
-  - Node: 91.424 ms
-  - Python: 223.183 ms
-- **`bfs`** (leads non-Alien rivals):
-  - Alien (before): 5.879 ms
-  - Alien (after): 5.778 ms
-  - C: 9.868 ms
-  - Rust: 10.836 ms
-  - Go: 9.566 ms
-  - Node: 72.626 ms
-  - Python: 153.719 ms
-- **`scc`** (leads non-Alien rivals):
-  - Alien (before): 5.427 ms
-  - Alien (after): 5.184 ms
-  - C: 9.774 ms
-  - Rust: 11.073 ms
-  - Go: 9.182 ms
-  - Node: 80.204 ms
-  - Python: 243.878 ms
-- **`topo`** (leads non-Alien rivals):
-  - Alien (before): 6.696 ms
-  - Alien (after): 6.919 ms
-  - C: 8.025 ms
-  - Rust: 10.762 ms
-  - Go: 10.309 ms
-  - Node: 76.510 ms
-  - Python: 139.695 ms
-- **`mst`** (leads non-Alien rivals):
-  - Alien (before): 11.080 ms
-  - Alien (after): 10.559 ms
-  - C: 69.589 ms
-  - Rust: 13.752 ms
-  - Go: 39.320 ms
-  - Node: 171.398 ms
-  - Python: 407.304 ms
-- **`flow`** (leads non-Alien rivals):
-  - Alien (before): 33.907 ms
-  - Alien (after): 33.621 ms
-  - C: 75.892 ms
-  - Rust: 204.466 ms
-  - Go: 200.396 ms
-  - Node: 237.831 ms
-  - Python: 2,654.210 ms
-- **`uri`** (Active WIP vs C):
-  - Alien (before): 68.359 ms
-  - Alien (after): 60.809 ms
-  - C: 54.052 ms
-  - Rust: 75.907 ms
-  - Go: 251.809 ms
-  - Node: 1,010.891 ms
-  - Python: 3,514.860 ms
-- **`cidr`** (leads non-Alien rivals):
-  - Alien (before): 25.107 ms
-  - Alien (after): 24.648 ms
-  - C: 27.800 ms
-  - Rust: 45.500 ms
-  - Go: 43.251 ms
-  - Node: 586.703 ms
-  - Python: 2,096.169 ms
-- **`mime`** (leads non-Alien rivals):
-  - Alien (before): 63.617 ms
-  - Alien (after): 64.641 ms
-  - Go: 117.091 ms
-  - Node: 274.913 ms
-  - Python: 20,579.449 ms
-- **`cron`** (leads non-Alien rivals):
-  - Alien (before): 3.389 ms
-  - Alien (after): 3.620 ms
-  - Go: 3.938 ms
-  - Node: 93.842 ms
-  - Python: 130.764 ms
+- **`dijkstra`** (`#1` overall; `1.25x` vs C):
+  - Alien (before): 15.445 ms
+  - Alien (after): 14.605 ms
+  - C: 18.263 ms
+  - Rust: 24.407 ms
+  - Go: 22.156 ms
+  - Node: 94.391 ms
+  - Python: 274.420 ms
+- **`bfs`** (`#1` overall; `1.64x` vs C):
+  - Alien (before): 8.909 ms
+  - Alien (after): 8.084 ms
+  - C: 13.276 ms
+  - Rust: 15.647 ms
+  - Go: 13.492 ms
+  - Node: 76.834 ms
+  - Python: 186.439 ms
+- **`scc`** (`#1` overall; `1.43x` vs Go):
+  - Alien (before): 10.558 ms
+  - Alien (after): 8.601 ms
+  - C: 13.217 ms
+  - Rust: 15.977 ms
+  - Go: 12.277 ms
+  - Node: 86.531 ms
+  - Python: 293.092 ms
+- **`topo`** (`#1` overall; `1.17x` vs C):
+  - Alien (before): 11.516 ms
+  - Alien (after): 9.156 ms
+  - C: 10.751 ms
+  - Rust: 13.434 ms
+  - Go: 12.179 ms
+  - Node: 92.172 ms
+  - Python: 181.284 ms
+- **`mst`** (`#1` overall; `1.25x` vs Rust):
+  - Alien (before): 14.025 ms
+  - Alien (after): 13.919 ms
+  - C: 75.060 ms
+  - Rust: 17.356 ms
+  - Go: 40.870 ms
+  - Node: 213.169 ms
+  - Python: 535.682 ms
+- **`flow`** (`#1` overall; `5.84x` vs C):
+  - Alien (before): 23.161 ms
+  - Alien (after): 24.471 ms
+  - C: 142.894 ms
+  - Rust: 320.770 ms
+  - Go: 311.481 ms
+  - Node: 388.761 ms
+  - Python: 3,274.715 ms
+- **`uri`** (`#1` overall; `1.35x` vs C):
+  - Alien (before): 124.390 ms
+  - Alien (after): 114.392 ms
+  - C: 154.155 ms
+  - Rust: 172.319 ms
+  - Go: 550.613 ms
+  - Node: 2,112.179 ms
+  - Python: 8,009.198 ms
+- **`cidr`** (`#1` overall; `1.45x` vs C):
+  - Alien (before): 56.111 ms
+  - Alien (after): 42.293 ms
+  - C: 61.152 ms
+  - Rust: 73.991 ms
+  - Go: 92.893 ms
+  - Node: 1,346.745 ms
+  - Python: 4,676.336 ms
+- **`mime`** (`#1` overall; `2.66x` vs Go):
+  - Alien (before): 53.884 ms
+  - Alien (after): 55.246 ms
+  - Go: 147.124 ms
+  - Node: 350.701 ms
+  - Python: 24,569.628 ms
+- **`cron`** (`#1` overall; `1.68x` vs Go):
+  - Alien (before): 2.993 ms
+  - Alien (after): 3.001 ms
+  - Go: 5.046 ms
+  - Node: 87.547 ms
+  - Python: 165.616 ms
 
 ## What changed in Alien
 

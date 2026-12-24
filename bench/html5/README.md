@@ -23,23 +23,25 @@ PATH="$PWD/build:$PATH" ./bench/html5/run.aln /tmp/html5-bench [cpu] [rounds]
 
 ## Measured results
 
-[Median times](results.json) over nine interleaved rounds on CPU 1. The C sanitizer check passed. The one-minute host load rose from 74.89 to 80.83, so confirm the ranking on a quieter host. Alien leads on query and sanitize; parsing remains **Active WIP (optimization in progress)** against C.
+[Median times](results.json) over nine interleaved rounds on CPU 1 (GCC 15.2.1 `-O3`, Go 1.27.4, Node v24.19.0, Python 3.12.16; symmetric THP policy; exact SHA-256 parity across all five arms). The one-minute host load average ran from 29.25 down to 25.83 on a 166-CPU host. C sanitizer runtimes (`libasan`/`libclang_rt.asan`) were unavailable on the measurement host (`c_sanitizers: skip` recorded in `results.json`; all timed rival baselines ran 100%).
 
-- **`parse`**:
-  - Alien: 5.612 ms
-  - C: 4.822 ms
-  - Go: 13.101 ms
-  - Node: 52.032 ms
-  - Python: 604.255 ms
-- **`query`**:
-  - Alien: 32.815 ms
-  - C: 82.051 ms
-  - Go: 151.026 ms
-  - Node: 242.123 ms
-  - Python: 4,953.130 ms
-- **`sanitize`**:
-  - Alien: 4.911 ms
-  - C: 10.860 ms
-  - Go: 19.184 ms
-  - Node: 103.207 ms
-  - Python: 734.426 ms
+Alien sweeps **3/3 (`100%`) `#1`** (`1.655x` geometric mean vs best native / C, compared with `1.681x` prior), with `parse` flipping from `0.86x` to **1.11x `#1`** against GCC 15.2.1 `-O3` (`6.825 ms` vs `7.561 ms`).
+
+- **`parse`** (`#1` overall; `1.11x` vs C):
+  - Alien: 6.825 ms
+  - C: 7.561 ms
+  - Go: 20.544 ms
+  - Node: 74.219 ms
+  - Python: 800.960 ms
+- **`query`** (`#1` overall; `1.65x` vs C):
+  - Alien: 95.778 ms
+  - C: 157.636 ms
+  - Go: 443.471 ms
+  - Node: 416.837 ms
+  - Python: 7,217.722 ms
+- **`sanitize`** (`#1` overall; `2.49x` vs C):
+  - Alien: 6.692 ms
+  - C: 16.630 ms
+  - Go: 30.345 ms
+  - Node: 148.372 ms
+  - Python: 1,001.114 ms

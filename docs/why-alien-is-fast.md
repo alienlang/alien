@@ -597,11 +597,8 @@ Low-level compiler and kernel tuning normally stalls when subtle miscompilations
 
 ### Core benchmark gaps
 
-Alien leads on 34 of 34 suite averages in the [standard library summary](../bench/stdlib_summary.json), but not on every workload. These six of 161 comparisons trail the fastest native rival and remain **Active WIP (optimization in progress)**. Ratios are rival time divided by Alien time; below `1.00x` means the rival is faster.
+Alien leads on 34 of 34 suite averages in the [standard library summary](../bench/stdlib_summary.json), but not on every workload. These three of 161 comparisons trail the fastest native rival and remain **Active WIP (optimization in progress)**. Ratios are rival time divided by Alien time; below `1.00x` means the rival is faster.
 
-- [Graph and protocol libraries](../bench/graphnet/README.md), URI: `0.889x` vs C by wall time.
-- [HTTP/2](../bench/h2_ws/README.md), HPACK: `0.992x` vs C by wall time, a near-tie. Alien leads on frames and WebSockets.
-- [HTML5](../bench/html5/README.md), parsing: `0.859x` vs C. This run needs confirmation under lower load.
 - [Archives](../bench/netarch/README.md), TAR: `0.891x` vs `libarchive`. Alien leads on both ZIP workloads.
 - [Sparse matrix-vector multiplication](../bench/scicomp/README.md), eight cores: `0.820x` vs C with OpenMP.
 - [Zstd](../bench/zstd/README.md), `pages_64k_l3_nocheck`: `0.976x` vs the allocating C decoder.
@@ -850,8 +847,9 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       [`4.56x` C / `6.14x` Rust], all 18 arms `med/min <= 1.050`), `plasma_mhd` (`3/3 #1`, CPU 22, `3.22x`
       suite geomean: `brio` `2.46` [`4.54x` Rust / `5.52x` C], `vay` `8.57` [`4.03x` C / `4.17x` Rust],
       `disp` `1.72 ms` [`1.82x` C / `2.15x` Rust], all 18 arms `med/min <= 1.031`), `textfmt` (`4/4 #1`, CPU
-      6, 7 reps, Clang 21.1.0 C ASan+UBSan clean, `1.53x` wall suite geomean: `yaml` `6.30` [`1.41x` C],
-      `toml` `5.84` [`1.83x` C], `xml` `8.24` [`1.31x` C], `markdown` `4.89 ms` [`1.63x` C]), `pelec_motor`
+      6, 7 reps, C sanitizer runtime unavailable on host [skipped], `1.26x` wall / `1.76x` op suite geomean:
+      `yaml` `8.21` [`1.23x` C wall / `1.40x` op], `toml` `8.16` [`1.45x` C wall / `2.11x` op], `xml` `9.91`
+      [`1.20x` C wall / `1.56x` op], `markdown` `6.88 ms` [`1.19x` Rust wall / `2.10x` op]), `pelec_motor`
       (`3/3 #1`, CPU 66, `3.43x` suite geomean: converter `25.06` [`4.73x` Rust / `5.90x` C], inverter
       `2.63` [`1.24x` C / `1.39x` Rust], IPMSM `8.93` [`6.89x` C / `6.97x` Rust], all 18 arms
       `med/min <= 1.065`), `nurbs` (`3/3 #1`, CPU 66, `2.41x` suite geomean: `surface_grid` `5.49` [`1.69x`
