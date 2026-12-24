@@ -996,8 +996,8 @@
                  (let ((mant (fx+ (fx* acc 10) f1)))
                    (values t (cond
                                ((and (fx= f1 0) (not (fx= aff 5)) (not (fx= aff 1)))
-                                (if (and (fx< acc 3072) (fx< acc iclen)) (at icache acc) (funcall mk-int acc)))
-                               ((and (fx= acc 0) (fx= iclen 3173)) (at icache (fx+ 3072 (fx* f1 10))))
+                                (if (and (fx< acc 5120) (fx< acc iclen)) (at icache acc) (funcall mk-int acc)))
+                               ((and (fx= acc 0) (fx= iclen 5221)) (at icache (fx+ 5120 (fx* f1 10))))
                                (t (funcall mk-real (if (fx= mant 0) 0.0 (f64/ (f64 mant) 10.0)))))
                            p2)))
                 (t
@@ -1006,8 +1006,8 @@
                      (let ((mant (fx+ (fx* acc 100) (fx+ (fx* f1 10) f2))))
                        (values t (cond
                                    ((and (fx= f1 0) (fx= f2 0) (not (fx= aff 5)) (not (fx= aff 1)))
-                                    (if (and (fx< acc 3072) (fx< acc iclen)) (at icache acc) (funcall mk-int acc)))
-                                   ((and (fx= acc 0) (fx= iclen 3173)) (at icache (fx+ 3072 mant)))
+                                    (if (and (fx< acc 5120) (fx< acc iclen)) (at icache acc) (funcall mk-int acc)))
+                                   ((and (fx= acc 0) (fx= iclen 5221)) (at icache (fx+ 5120 mant)))
                                    (t (funcall mk-real (if (fx= mant 0) 0.0 (f64/ (f64 mant) 100.0)))))
                                (fx+ dot 3)))
                      (fi-scan-num-full s i0 n aff mk-int mk-real mk-text dflt))))))
@@ -1018,7 +1018,7 @@
   (def- (fi-scan-num v) ((s str) (i i64) (n i64) (aff i64) (icache (vec v))
                          (mk-int (fn (i64) v)) (mk-real (fn (f64) v)) (mk-text (fn (str) v)) (dflt v))
                         -> (values bool v i64)
-    (let* ((b0 (byte s i)) (iclen (vec-len icache)) (ilim (if (fx= iclen 3173) 3072 iclen)))
+    (let* ((b0 (byte s i)) (iclen (vec-len icache)) (ilim (if (fx= iclen 5221) 5120 iclen)))
       (if (and (fx>= b0 48) (fx<= b0 57) (fx< (fx+ i 1) n) (not (fx= aff 2)))
         (let ((d0 (fx- b0 48)) (b1 (byte s (fx+ i 1))))
           (cond
@@ -1205,15 +1205,15 @@
   (def (make-int-cache v) ((i i64) (n i64) (mk-int (fn (i64) v)) (dst (!vec v))) -> (vec v)
     (if (fx>= i n) dst (make-int-cache (fx+ i 1) n mk-int (vec-set dst i (funcall mk-int i)))))
 
-  ;; Fills slots [3072..3173) with exact hundredths 0.00..1.00 (bit-exact with f64/ mant 10.0 and 100.0).
+  ;; Fills slots [5120..5221) with exact hundredths 0.00..1.00 (bit-exact with f64/ mant 10.0 and 100.0).
   (def- (fill-real-cache v) ((k i64) (mk-real (fn (f64) v)) (dst (!vec v))) -> (vec v)
     (if (fx> k 100) dst
       (fill-real-cache (fx+ k 1) mk-real
-        (vec-set dst (fx+ 3072 k) (funcall mk-real (if (fx= k 0) 0.0 (f64/ (f64 k) 100.0)))))))
+        (vec-set dst (fx+ 5120 k) (funcall mk-real (if (fx= k 0) 0.0 (f64/ (f64 k) 100.0)))))))
 
-  ;; Builds a 3173-slot bulk INSERT cache: [0..3072) small integers + [3072..3173) exact hundredths 0.00..1.00.
+  ;; Builds a 5221-slot bulk INSERT cache: [0..5120) small integers + [5120..5221) exact hundredths 0.00..1.00.
   (def (make-bulk-cache v) ((mk-int (fn (i64) v)) (mk-real (fn (f64) v)) (dflt v)) -> (vec v)
-    (fill-real-cache 0 mk-real (make-int-cache-mut 0 3072 mk-int (vec-make 3173 dflt))))
+    (fill-real-cache 0 mk-real (make-int-cache-mut 0 5120 mk-int (vec-make 5221 dflt))))
 
   ;; Affine inner helper for make-bulk-cache keeping dst unique across int and real fill phases.
   (def- (make-int-cache-mut v) ((i i64) (n i64) (mk-int (fn (i64) v)) (dst (!vec v))) -> (!vec v)
