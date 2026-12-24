@@ -1,7 +1,6 @@
 package com.alien.touch.sdk;
 
 import android.animation.ValueAnimator;
-import android.app.Activity;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
@@ -9,7 +8,6 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Paint;
 import android.graphics.Typeface;
-import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
@@ -24,8 +22,6 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
-import android.view.Window;
-import android.view.WindowInsetsController;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
@@ -54,6 +50,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -62,6 +59,8 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+
+import static android.view.ViewGroup.LayoutParams.MATCH_PARENT;
 
 /**
  * AlienTouch android.view backend: q4 AlienLayoutViewGroup layout, virtualized rebased LAZY_LIST, SCROLL_VIEW,
@@ -144,7 +143,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
     private final FrameLayout rootContainer;
     private final FrameLayout mainLayer;
     private final AndroidViewModalPresenter modalPresenter;
-    private final java.util.IdentityHashMap<View, NodeRecord> viewToNode = new java.util.IdentityHashMap<>();
+    private final IdentityHashMap<View, NodeRecord> viewToNode = new IdentityHashMap<>();
     private final HashMap<Key, Integer> committedImageRefCounts = new HashMap<>();
     private final Object assetCacheLock = new Object();
 
@@ -241,12 +240,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
             View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
 
         rootContainer.removeAllViews();
-        rootContainer.addView(mainLayer, new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        rootContainer.addView(modalLayer, new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        rootContainer.addView(transitionOverlayLayer, new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        rootContainer.addView(mainLayer, new FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
+        rootContainer.addView(modalLayer, new FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
+        rootContainer.addView(transitionOverlayLayer, new FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
 
         this.modalPresenter = new AndroidViewModalPresenter(
             context, rootContainer, mainLayer, modalLayer, transitionOverlayLayer, this);
@@ -266,9 +262,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         this.density = newDensity;
         this.fontScale = newFontScale;
         this.scaledDensity = newDensity * newFontScale;
-        if (changed) {
-            measureTextCache.clear();
-        }
+        if (changed) measureTextCache.clear();
         drawableIdCache.clear();
         return changed;
     }
@@ -276,18 +270,12 @@ public final class AndroidViewBackend implements AlienViewBackend {
     /** Resolve a drawable resource ID with an O(1) cache (misses cached as 0); an "icon:<name>" asset ID (icon)
      * maps to ic_<name> without per-bind String normalization on cache hits. */
     private int resolveDrawableId(String key, boolean icon) {
-        if (key == null || key.isEmpty()) {
-            return 0;
-        }
+        if (key == null || key.isEmpty()) return 0;
         Integer cached = drawableIdCache.get(key);
-        if (cached != null) {
-            return cached.intValue();
-        }
+        if (cached != null) return cached.intValue();
         String resName = icon ? "ic_" + key.substring(5).replace('.', '_') : key;
         int resId = context.getResources().getIdentifier(resName, "drawable", context.getPackageName());
-        if (drawableIdCache.size() >= MAX_DRAWABLE_ID_CACHE) {
-            drawableIdCache.clear();
-        }
+        if (drawableIdCache.size() >= MAX_DRAWABLE_ID_CACHE) drawableIdCache.clear();
         drawableIdCache.put(key, Integer.valueOf(resId));
         return resId;
     }
@@ -412,12 +400,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
             missingAssetCache.clear();
             assetBitmapCache.evictAll();
         }
-        if (decodeExec != null) {
-            decodeExec.shutdownNow();
-        }
-        if (prefetchExec != null) {
-            prefetchExec.shutdownNow();
-        }
+        if (decodeExec != null) decodeExec.shutdownNow();
+        if (prefetchExec != null) prefetchExec.shutdownNow();
         pendingAssetNodes.clear();
         tintedChromeNodes.clear();
         trimViewPools(true);
@@ -461,15 +445,11 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
     /** Test the node and its ancestors for tinted chrome, stopping before the root container. */
     private boolean inTintedChrome(NodeRecord rec) {
-        if (tintedChromeNodes.isEmpty()) {
-            return false;
-        }
+        if (rec == null || tintedChromeNodes.isEmpty()) return false;
         View v = rec.view;
         while (!AndroidViewTypes.isTintedChrome(rec)) {
             android.view.ViewParent parent = v == null ? null : v.getParent();
-            if (!(parent instanceof View) || parent == rootContainer) {
-                return false;
-            }
+            if (!(parent instanceof View) || parent == rootContainer) return false;
             v = (View) parent;
             rec = viewToNode.get(v);
         }
@@ -477,127 +457,122 @@ public final class AndroidViewBackend implements AlienViewBackend {
     }
 
     private void markBackgroundDirty(long nodeId, NodeRecord rec) {
-        if (applyBatchDepth > 0) {
-            if (!rec.hasFlag(TextMeasureCache.NF_BG_DIRTY)) {
-                rec.setFlag(TextMeasureCache.NF_BG_DIRTY, true);
-                dirtyBackgroundNodes.add(nodeId);
-            }
-            return;
+        if (applyBatchDepth <= 0) {
+            AndroidViewChromeStyle.applyBackground(rec, viewPool);
+        } else if (!rec.hasFlag(TextMeasureCache.NF_BG_DIRTY)) {
+            rec.setFlag(TextMeasureCache.NF_BG_DIRTY, true);
+            dirtyBackgroundNodes.add(nodeId);
         }
-        AndroidViewChromeStyle.applyBackground(rec, viewPool);
     }
 
-    private void flushDirtyBackgrounds() {
-        if (dirtyBackgroundNodes.isEmpty()) {
-            return;
-        }
-        int cap = dirtyBackgroundNodes.capacity();
+    /** Drain in order. The tint index holds only tinted nodes: no op 10, one visited set per publish. */
+    private void flushNodes(AmProtocol.LongSet ids) {
+        if (ids.isEmpty()) return;
+        boolean tinting = ids == tintedChromeNodes;
+        IdentityHashMap<View, Boolean> visited = tinting ? new IdentityHashMap<>() : null;
+        ColorStateList tint = isDarkSurface ? AndroidViewTypes.M3_TINT_DARK : AndroidViewTypes.M3_TINT_LIGHT;
+        int cap = ids.capacity();
         for (int i = 0; i < cap; i++) {
-            if (!dirtyBackgroundNodes.isSlotOccupied(i)) continue;
-            NodeRecord rec = nodes.get(dirtyBackgroundNodes.keyAt(i));
-            if (rec != null && rec.hasFlag(TextMeasureCache.NF_BG_DIRTY)) {
-                AndroidViewChromeStyle.applyBackground(rec, viewPool);
+            if (!ids.isSlotOccupied(i)) continue;
+            long id = ids.keyAt(i);
+            NodeRecord rec = nodes.get(id);
+            if (rec == null) continue;
+            if (ids == dirtyBackgroundNodes) {
+                if (rec.hasFlag(TextMeasureCache.NF_BG_DIRTY)) AndroidViewChromeStyle.applyBackground(rec, viewPool);
+            } else if (tinting) {
+                AndroidViewChromeStyle.walkChrome(rec.view, tint.getDefaultColor(), tint, viewToNode, visited,
+                    1, null, 0L);
+            } else if (rec.view instanceof ImageView && !rec.isIcon && rec.assetId != null
+                    && !rec.assetId.isEmpty() && !rec.assetId.startsWith("icon:")) {
+                loadBundledAssetAsync(id, rec, rec.assetId);
             }
         }
-        dirtyBackgroundNodes.clear();
+        if (!tinting) ids.clear();
     }
 
     @Override
     public void beginApplyBatch() {
         checkUiThread();
-        applyBatchDepth++;
-    }
-
-    private void flushPendingAssetLoads() {
-        if (pendingAssetNodes.isEmpty()) return;
-        int cap = pendingAssetNodes.capacity();
-        for (int i = 0; i < cap; i++) {
-            if (!pendingAssetNodes.isSlotOccupied(i)) continue;
-            long nodeId = pendingAssetNodes.keyAt(i);
-            NodeRecord rec = nodes.get(nodeId);
-            if (rec != null && rec.view instanceof ImageView && !rec.isIcon
-                    && rec.assetId != null && !rec.assetId.isEmpty()
-                    && !rec.assetId.startsWith("icon:")) {
-                loadBundledAssetAsync(nodeId, rec, rec.assetId);
-            }
-        }
-        pendingAssetNodes.clear();
+        // Saturate: the leaf rejects a wrapped depth, blocking abort and publish.
+        if (applyBatchDepth != Integer.MAX_VALUE) applyBatchDepth++;
     }
 
     @Override
     public void endApplyBatch() {
         checkUiThread();
-        if (applyBatchDepth > 0) {
-            applyBatchDepth--;
+        applyBatch(planBatch(0));
+    }
+
+    /** Scalar 13 without side effects: end (0), abort (1), publish (2). */
+    private long planBatch(int mode) {
+        long plan = TextMeasureCache.scalarOp(6, 13, applyBatchDepth, mode, 0, 0);
+        // End pops exactly one level.
+        if (plan != (mode == 1 ? 255 : mode == 0 && applyBatchDepth > 1 ? 255L + applyBatchDepth : 256)) {
+            throw new UnsatisfiedLinkError("Invalid SDK batch plan");
         }
-        if (applyBatchDepth == 0) {
-            flushDirtyBackgrounds();
-            flushPendingAssetLoads();
-        }
+        return plan;
+    }
+
+    private void applyBatch(long plan) {
+        applyBatchDepth = (int) Math.max(0, plan - 256);
+        if (applyBatchDepth != 0) return;
+        if (plan == 255) pendingAssetNodes.clear();
+        flushNodes(dirtyBackgroundNodes);
+        if (plan == 256) flushNodes(pendingAssetNodes);
     }
 
     /** Move rec from its chrome role (state[NS_CHROME_ROLE]) to role id newId (0 = none); visited spans a re-theme. */
-    private void applyChromeRole(long nodeId, NodeRecord rec, int newId,
-                                 java.util.IdentityHashMap<View, Boolean> visited) {
+    private boolean applyChromeRole(long nodeId, NodeRecord rec, int newId, String role,
+                                    IdentityHashMap<View, Boolean> visited) {
         int oldId = rec.chromeRoleId();
         int otherTinted = (tintedChromeNodes.size() > (tintedChromeNodes.contains(nodeId) ? 1 : 0)) ? 1 : 0;
         int tr = (int) TextMeasureCache.scalarOp(5, oldId, newId, otherTinted, 0, 0);
-        if ((tr & 1) != 0) {
-            AndroidViewChromeStyle.clearM3ChildTints(rec.view, viewToNode);
-        }
-        if ((tr & 2) != 0) {
-            AndroidViewChromeStyle.restoreAppChromeProps(rec, oldId);
-        }
-        if ((tr & 4) != 0) {
-            tintedChromeNodes.add(nodeId);
-        }
-        if ((tr & 8) != 0) {
-            tintedChromeNodes.remove(nodeId);
-        }
-        if ((tr & 16) != 0) {
-            chromeDirty = true;
-        }
+        /* Plan every reply before the stamp: a rejected write changes nothing. */
+        long lightPlan = newId == 1 ? planTheme(false) : 0, darkPlan = newId == 1 ? planTheme(true) : 0;
+        int clear = (tr & 1) != 0 ? AndroidViewChromeStyle.walkPlan(1, 0) : 0;
+        final long seq = role == null ? rec.roleSeq : ++rec.roleSeq;
+        if (role != null) rec.a11yRole = role;
+        AndroidViewChromeStyle.walkChrome(rec.view, 0, null, viewToNode, null, clear, rec, seq);
+        if ((tr & 2) != 0 && rec.roleSeq == seq) AndroidViewChromeStyle.restoreAppChromeProps(rec, oldId);
+        /* A callback destroyed the node or wrote a newer role. */
+        if (rec.roleSeq != seq) return false;
+        if ((tr & 4) != 0) tintedChromeNodes.add(nodeId);
+        if ((tr & 8) != 0) tintedChromeNodes.remove(nodeId);
+        if ((tr & 16) != 0) chromeDirty = true;
         boolean flush = (tr & 32) != 0;
         if ((tr & 64) != 0) {
             flush |= AndroidViewChromeStyle.applyChromeRole(
-                rec, newId, isDarkSurface, density, this, viewToNode, visited);
+                rec, newId, isDarkSurface, lightPlan, darkPlan, density, this, viewToNode, visited);
         } else {
             rec.state[TextMeasureCache.NS_CHROME_ROLE] = 0L;
         }
-        if (flush) {
-            markBackgroundDirty(nodeId, rec);
-        }
+        if (flush && rec.roleSeq == seq) markBackgroundDirty(nodeId, rec);
+        return rec.roleSeq == seq;
     }
 
-    void syncSystemBarsForTheme(boolean dark) {
-        boolean changed = (!hasThemeInit || isDarkSurface != dark);
+    /** Scalar 12, no side effects: a theme's opaque signed navigation surface ARGB. */
+    long planTheme(boolean dark) {
+        long plan = TextMeasureCache.scalarOp(6, 12, dark ? 1 : 0, 0, 0, 0);
+        if (plan >> 24 != -1) throw new UnsatisfiedLinkError("Invalid SDK theme plan");
+        return plan;
+    }
+
+    /** Compare with the live latch: a callback may have re-themed since the preflight. */
+    void applyThemePlan(boolean dark, long plan) {
+        if (hasThemeInit && isDarkSurface == dark) return;
         hasThemeInit = true;
         isDarkSurface = dark;
-        if (!changed) {
-            return;
-        }
-        int navColor = dark ? 0xFF1D1B20 : 0xFFF3EDF7;
-        rootContainer.setBackgroundColor(navColor);
-        if (context instanceof Activity && Build.VERSION.SDK_INT >= 30) {
-            Window win = ((Activity) context).getWindow();
-            if (win != null && win.getDecorView() != null) {
-                WindowInsetsController ctrl = win.getDecorView().getWindowInsetsController();
-                if (ctrl != null) {
-                    int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-                    ctrl.setSystemBarsAppearance(dark ? 0 : mask, mask);
-                }
-            }
-        }
+        rootContainer.setBackgroundColor((int) plan);
+        AndroidViewTypes.setBarAppearance(context, dark);
         chromeDirty = true;
         int cap = nodes.capacity();
         /* Re-theme every chrome role but chrome:root (id 1), which drives this sync; one visited set keeps the
          * nested tint walks O(N) (all tinted roles share the theme's tint). */
-        java.util.IdentityHashMap<View, Boolean> visited = new java.util.IdentityHashMap<>();
+        IdentityHashMap<View, Boolean> visited = new IdentityHashMap<>();
         for (int i = 0; i < cap; i++) {
             if (!nodes.isSlotOccupied(i)) continue;
             NodeRecord r = nodes.valueAt(i);
-            if (r != null && r.chromeRoleId() > 1) applyChromeRole(nodes.keyAt(i), r, r.chromeRoleId(), visited);
+            if (r != null && r.chromeRoleId() > 1) applyChromeRole(nodes.keyAt(i), r, r.chromeRoleId(), null, visited);
         }
     }
 
@@ -638,9 +613,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
                     @Override
                     public void afterTextChanged(Editable s) {
-                        if (st.suppressCallback || st.rev[3] == 0L || textChangeListener == null) {
-                            return;
-                        }
+                        if (st.suppressCallback || st.rev[3] == 0L || textChangeListener == null) return;
                         textChangeListener.onTextChange(id, st.rev[3], s.toString(), st.rev[4]);
                     }
                 });
@@ -675,8 +648,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 host.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
                 AlienScrollView sv = new AlienScrollView(
                     context, this, id, kind == AmProtocol.VIEW_LAZY_LIST, ++nextScrollBindIncarnation);
-                host.addView(sv, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                host.addView(sv, new FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
                 svRef = sv;
                 v = host;
                 break;
@@ -693,9 +665,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             }
         }
-        if (nodes.get(id) != null) {
-            destroyView(id);
-        }
+        if (nodes.get(id) != null) destroyView(id);
         if (v.getId() == View.NO_ID) v.setId(View.generateViewId());
         NodeRecord rec = viewPool.obtainRecord(v, kind);
         rec.scrollView = svRef;
@@ -703,6 +673,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
         rec.toggle = tgRef;
         nodes.put(id, rec);
         viewToNode.put(v, rec);
+        /* Teardown callbacks may have recreated id as tinted chrome. */
+        tintedChromeNodes.remove(id);
     }
 
     @Override
@@ -735,6 +707,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
      * job, callbacks, animations, scroll fling, and input echo. */
     private void retireNode(NodeRecord rec) {
         rec.incarnation = 0L;
+        rec.roleSeq++;
         if (rec.kind == AmProtocol.VIEW_NATIVE) destroyNativeHostedView(rec);
         if (rec.kind == AmProtocol.VIEW_IMAGE) cancelAndUnpinNodeImage(rec);
         AndroidViewChromeStyle.cancelLongPress(uiHandler, rec);
@@ -751,16 +724,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
         if (rec.textField != null) {
             rec.textField.suppressCallback = true;
             rec.textField.desiredFocused = false;
-            if (rec.view instanceof EditText) {
-                ((EditText) rec.view).clearComposingText();
-            }
+            if (rec.view instanceof EditText) ((EditText) rec.view).clearComposingText();
         }
-        if (rec.toggle != null) {
-            rec.toggle.suppressCallback = true;
-        }
-        if (rec.view.hasFocus()) {
-            rec.view.clearFocus();
-        }
+        if (rec.toggle != null) rec.toggle.suppressCallback = true;
+        if (rec.view.hasFocus()) rec.view.clearFocus();
     }
 
     @Override
@@ -791,10 +758,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
     @Override
     public void onCandidateAborted() {
         checkUiThread();
-        applyBatchDepth = 0;
-        pendingAssetNodes.clear();
         /* Flush staged background writes so views match NodeRecord even if the caller never calls clearAll(). */
-        flushDirtyBackgrounds();
+        applyBatch(planBatch(1));
         modalPresenter.onCandidateAborted();
         for (int i = 0; i < dirtyImageCount; i++) {
             NodeRecord rec = nodes.get(dirtyImageIds[i]);
@@ -809,46 +774,33 @@ public final class AndroidViewBackend implements AlienViewBackend {
     @Override
     public void onCommitPublished(final long codeEpoch, final long viewEpoch, final long frameSeq) {
         checkUiThread();
+        /* Reject before the epochs, staged images or any view callback. */
+        final long plan = planBatch(2);
         liveCodeEpoch = codeEpoch;
         liveViewEpoch = viewEpoch;
         /* Each publish commits its staged images and runs its own nav / focus pass at once, so a later abort keeps
          * them; a nested one (from a view callback) leaves its queued entries to the outer step 3. */
         if (publishingCommit) {
-            publishCommit(false);
+            publishCommit(false, plan);
             return;
         }
         publishingCommit = true;
         try {
-            publishCommit(true);
+            publishCommit(true, plan);
         } finally {
             publishingCommit = false;
         }
     }
 
     /** Step 3 enqueues under the live epochs, which a nested publish may advance. */
-    private void publishCommit(boolean owner) {
+    private void publishCommit(boolean owner, long plan) {
         Throwable thrown = null;
         try {
             thrown = commitDirtyImages();
-            applyBatchDepth = 0;
-            flushDirtyBackgrounds();
-            flushPendingAssetLoads();
+            applyBatch(plan);
             if (chromeDirty) {
                 chromeDirty = false;
-                if (!tintedChromeNodes.isEmpty()) {
-                    final ColorStateList tintList = isDarkSurface
-                        ? AndroidViewTypes.M3_TINT_DARK : AndroidViewTypes.M3_TINT_LIGHT;
-                    final int tint = tintList.getDefaultColor();
-                    final java.util.IdentityHashMap<View, Boolean> visited = new java.util.IdentityHashMap<>();
-                    final int tcap = tintedChromeNodes.capacity();
-                    for (int i = 0; i < tcap; i++) {
-                        if (!tintedChromeNodes.isSlotOccupied(i)) continue;
-                        NodeRecord r = nodes.get(tintedChromeNodes.keyAt(i));
-                        if (AndroidViewTypes.isTintedChrome(r)) {
-                            AndroidViewChromeStyle.walkChrome(r.view, tint, tintList, viewToNode, visited, 1);
-                        }
-                    }
-                }
+                flushNodes(tintedChromeNodes);
             }
             modalPresenter.launchPendingNavTransitionOverlay();
             modalPresenter.onCommitPublished();
@@ -1034,12 +986,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
     private ViewGroup resolveChildHost(long parentId) {
         NodeRecord rec = nodes.get(parentId);
-        if (rec == null) {
-            return null;
-        }
-        if (rec.scrollView != null) {
-            return rec.scrollView.surface;
-        }
+        if (rec == null) return null;
+        if (rec.scrollView != null) return rec.scrollView.surface;
         return (rec.view instanceof ViewGroup) ? (ViewGroup) rec.view : null;
     }
 
@@ -1047,14 +995,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
     public void insertChild(long parentId, long childId, int index) {
         checkUiThread();
         NodeRecord parentRec = nodes.get(parentId);
-        if (parentRec != null && inTintedChrome(parentRec)) {
-            chromeDirty = true;
-        }
+        if (inTintedChrome(parentRec)) chromeDirty = true;
         ViewGroup vg = resolveChildHost(parentId);
         NodeRecord childRec = nodes.get(childId);
-        if (vg == null || childRec == null) {
-            return;
-        }
+        if (vg == null || childRec == null) return;
         View childView = childRec.view;
         AndroidViewTypes.detach(childView);
         /* removeView can reenter: attach only if both bindings still hold and child is still unparented. */
@@ -1070,12 +1014,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
         ViewGroup vg = resolveChildHost(parentId);
         NodeRecord childRec = nodes.get(childId);
         if (vg != null && childRec != null) {
-            boolean wasInTintedChrome = !AndroidViewTypes.isTintedChrome(childRec)
-                && parentRec != null && inTintedChrome(parentRec);
+            boolean wasInTintedChrome = !AndroidViewTypes.isTintedChrome(childRec) && inTintedChrome(parentRec);
             vg.removeView(childRec.view);
-            if (wasInTintedChrome) {
-                AndroidViewChromeStyle.clearM3ChildTints(childRec.view, viewToNode);
-            }
+            if (wasInTintedChrome) AndroidViewChromeStyle.clearM3ChildTints(childRec.view, viewToNode);
         }
     }
 
@@ -1144,17 +1085,19 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
     }
 
+    private AlienScrollView scrollViewOf(long nodeId) {
+        NodeRecord rec = nodes.get(nodeId);
+        return (rec != null) ? rec.scrollView : null;
+    }
+
     @Override
     public void setListWindow(long nodeId, long listId, long totalItems, int itemHQ4,
                               long firstIdx, long endIdx, long logicalBaseYQ4,
                               long windowOriginYQ4, long restoreScrollYQ4,
                               long scrollGen, long jumpSeq) {
         checkUiThread();
-        NodeRecord rec = nodes.get(nodeId);
-        AlienScrollView sv = (rec != null) ? rec.scrollView : null;
-        if (sv == null) {
-            return;
-        }
+        AlienScrollView sv = scrollViewOf(nodeId);
+        if (sv == null) return;
         /* Saturating content height, surface bounds, scrollGen/jumpSeq watermarks, and the physical offset
          * (restoreScrollYQ4 - logicalBaseYQ4) are planned and installed in am_sdk_s_list_window_op. */
         int physPx = TextMeasureCache.scrollHostOp(sv.ss, 5, totalItems, itemHQ4, logicalBaseYQ4, windowOriginYQ4,
@@ -1179,38 +1122,30 @@ public final class AndroidViewBackend implements AlienViewBackend {
     /** Commit a logical offset (mode 0 = jumpSeq-gated, 1 = restore, 2 = committed restore) and scroll to it. */
     private void scrollToLogical(long nodeId, long yQ4, long jumpSeq, int mode) {
         checkUiThread();
-        NodeRecord rec = nodes.get(nodeId);
-        AlienScrollView sv = (rec != null) ? rec.scrollView : null;
+        AlienScrollView sv = scrollViewOf(nodeId);
         int physPx = (sv != null) ? sv.hostOp(0, yQ4, jumpSeq, mode) : -1;
-        if (sv != null && physPx >= 0) {
-            sv.scrollPhysicalSuppressed(physPx, true, false);
-        }
+        if (physPx >= 0) sv.scrollPhysicalSuppressed(physPx, true, false);
     }
 
     @Override
     public long getScrollBindIncarnation(long nodeId) {
         checkUiThread();
-        NodeRecord rec = nodes.get(nodeId);
-        return (rec != null && rec.scrollView != null) ? rec.scrollView.bindIncarnation : 0L;
+        AlienScrollView sv = scrollViewOf(nodeId);
+        return (sv != null) ? sv.bindIncarnation : 0L;
     }
 
     @Override
     public void ackScroll(long nodeId, long scrollGen, long sampleSeq, long committedLogicalYQ4) {
         checkUiThread();
-        NodeRecord rec = nodes.get(nodeId);
-        if (rec != null && rec.scrollView != null) {
-            rec.scrollView.hostOp(6, scrollGen, committedLogicalYQ4, 0L);
-        }
+        AlienScrollView sv = scrollViewOf(nodeId);
+        if (sv != null) sv.hostOp(6, scrollGen, committedLogicalYQ4, 0L);
     }
 
     /** Programmatically align mounted ScrollView with a logical offset under callback suppression. */
     public boolean syncScrollViewPosition(long nodeId, long logicalYQ4) {
         checkUiThread();
-        NodeRecord rec = nodes.get(nodeId);
-        AlienScrollView sv = (rec != null) ? rec.scrollView : null;
-        if (sv == null) {
-            return false;
-        }
+        AlienScrollView sv = scrollViewOf(nodeId);
+        if (sv == null) return false;
         int physPx = sv.hostOp(0, logicalYQ4, 0L, 3);
         if (physPx >= 0) {
             sv.scrollPhysicalSuppressed(physPx, false, false);
@@ -1500,9 +1435,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             if (f != null) {
                 try { f.destroy(hv); } catch (RuntimeException ignored) {}
             }
-            if (rec.view instanceof ViewGroup) {
-                ((ViewGroup) rec.view).removeView(hv);
-            }
+            if (rec.view instanceof ViewGroup) ((ViewGroup) rec.view).removeView(hv);
         }
     }
 
@@ -1531,8 +1464,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         try {
             View hv = f.create(rec.nativeKind, rec.nativeConfig, emitter);
             if (hv != null && rec.view instanceof ViewGroup) {
-                ((ViewGroup) rec.view).addView(hv, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                ((ViewGroup) rec.view).addView(hv, new FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
                 rec.nativeHostedView = hv;
             }
         } catch (RuntimeException ignored) {
@@ -1631,9 +1563,11 @@ public final class AndroidViewBackend implements AlienViewBackend {
             }
         } else if (propId >= 1 && propId <= AmProtocol.PROP_SHEET_DETENT && propId != AmProtocol.PROP_FIELD_ID) {
             long[] out = propId == AmProtocol.PROP_BG_RGBA || propId == AmProtocol.PROP_IMAGE_FIT ? propOut : null;
+            boolean root = propId == AmProtocol.PROP_BG_RGBA && rec.chromeRoleId() == 1;
+            long lightPlan = root ? planTheme(false) : 0, darkPlan = root ? planTheme(true) : 0;
             int act = TextMeasureCache.styleOp(rec.state, propId, value, density, out);
             if ((act & ~255) != 256) throw new UnsatisfiedLinkError("Invalid SDK style plan");
-            if ((act & 2) != 0) syncSystemBarsForTheme(propOut[1] != 0L);
+            if ((act & 2) != 0) applyThemePlan(propOut[1] != 0L, propOut[1] != 0L ? darkPlan : lightPlan);
             if ((act & 1) != 0) markBackgroundDirty(id, rec);
             if ((act & 16) != 0) {
                 if (v.getZ() != (float) value) v.setZ(value);
@@ -1805,10 +1739,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 }
                 break;
             case AmProtocol.PROP_A11Y_ROLE:
-                rec.a11yRole = text;
                 /* O(1) prefix guard: a plain role passes id 0 without a role-id JNI crossing or UTF-8 scan. */
                 boolean chrome = text.startsWith("chrome:");
-                applyChromeRole(id, rec, chrome ? TextMeasureCache.chromeRoleId(text) : 0, null);
+                if (!applyChromeRole(id, rec, chrome ? TextMeasureCache.chromeRoleId(text) : 0, text, null)) break;
                 if (!chrome) {
                     if (profile == AmProtocol.PROFILE_WAVE3_V1) {
                         AndroidViewChromeStyle.applyWave3Accessibility(profile, rec);
@@ -1818,8 +1751,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                         if (box.getChildCount() == 0) {
                             ProgressBar pb = new ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal);
                             pb.setIndeterminate(true);
-                            box.addView(pb, new ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                            box.addView(pb, new ViewGroup.LayoutParams(MATCH_PARENT, MATCH_PARENT));
                             rec.setFlag(TextMeasureCache.NF_HAS_SYNTH_CHILD, true);
                         }
                     }
@@ -1870,9 +1802,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 View v = rec.view;
                 PooledButton pb = (v instanceof PooledButton) ? (PooledButton) v : null;
                 v.setTranslationZ(pb != null ? pb.defaultTranslationZ : 0f);
-                if (resetElev) {
-                    v.setElevation(pb != null ? pb.defaultElevation : 0f);
-                }
+                if (resetElev) v.setElevation(pb != null ? pb.defaultElevation : 0f);
                 AndroidViewChromeStyle.updateZDirty(rec);
             }
         } else if (AmProtocol.isProfileI32Prop(profile, propId)) {
@@ -1975,9 +1905,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
         if (TextMeasureCache.isSimpleSingleLineLtr(s)) {
             int desiredPx = (int) Math.ceil(paint.measureText(s));
-            if (desiredPx <= maxPx) {
-                return measuredQ4(Math.max(1, desiredPx), cachedSingleLineHeightPx, maxWidthQ4);
-            }
+            if (desiredPx <= maxPx) return measuredQ4(Math.max(1, desiredPx), cachedSingleLineHeightPx, maxWidthQ4);
         }
         int desiredPx = (int) Math.ceil(Layout.getDesiredWidth(s, paint));
         int layoutWidthPx = Math.min(maxPx, Math.max(1, desiredPx));

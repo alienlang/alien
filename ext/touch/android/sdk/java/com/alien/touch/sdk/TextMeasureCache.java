@@ -89,6 +89,9 @@ final class TextMeasureCache {
         if (poolTypoOp(new long[13], 18, 0, 0, 0) != 0x400200) {
             throw new UnsatisfiedLinkError("Incompatible SDK animation plan");
         }
+        if (scalarOp(6, 13, 3, 0, 0, 0) != 258) {
+            throw new UnsatisfiedLinkError("Incompatible SDK decoration plan");
+        }
     }
 
     @SuppressWarnings("restricted")

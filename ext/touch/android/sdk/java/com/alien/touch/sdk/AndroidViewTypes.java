@@ -269,6 +269,8 @@ final class AndroidViewTypes {
         ProgressBar refreshSpinner;
         String a11yLabel;
         String a11yRole;
+        /* Role stamp: reset() keeps it, so a recycled record never repeats one. */
+        long roleSeq;
         boolean isIcon;
         boolean hasFgColor;
         int fgColorArgb;
@@ -586,6 +588,17 @@ final class AndroidViewTypes {
         }
     }
 
+    /** Light at startup, then set by each chrome:root theme change. */
+    static void setBarAppearance(Context context, boolean dark) {
+        if (Build.VERSION.SDK_INT < 30 || !(context instanceof Activity)) return;
+        Window window = ((Activity) context).getWindow();
+        View decor = window == null ? null : window.getDecorView();
+        WindowInsetsController ctrl = decor == null ? null : decor.getWindowInsetsController();
+        int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+            | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+        if (ctrl != null) ctrl.setSystemBarsAppearance(dark ? 0 : mask, mask);
+    }
+
     /** Cached M3 active-chrome tint lists (avoids per-commit PorterDuffColorFilter allocation). */
     static final ColorStateList M3_TINT_DARK = ColorStateList.valueOf(0xFFE8DEF8);
     static final ColorStateList M3_TINT_LIGHT = ColorStateList.valueOf(0xFF1D192B);
@@ -873,16 +886,7 @@ final class AndroidViewTypes {
             rootContainer.setLayoutParams(new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             setContentView(rootContainer);
-            if (Build.VERSION.SDK_INT >= 30) {
-                Window window = getWindow();
-                View decor = (window != null) ? window.getDecorView() : null;
-                WindowInsetsController ctrl = (decor != null) ? decor.getWindowInsetsController() : null;
-                if (ctrl != null) {
-                    int lightMask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-                    ctrl.setSystemBarsAppearance(lightMask, lightMask);
-                }
-            }
+            setBarAppearance(this, false);
             AlienJniBridge.loadLibrary();
             backend = new AndroidViewBackend(this, rootContainer);
             host = new AlienTouchHost(0, backend, slabTier());
