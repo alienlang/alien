@@ -56,16 +56,18 @@
   (def- mem-sym-p ((k sym) (xs (list sym))) -> bool
     (cond ((null xs) nil) ((eq k (car xs)) t) (t (mem-sym-p k (cdr xs)))))
 
-  ;; Tail-recursively sanitizes bytes [i..n) of identifier s into PTX-safe characters.
-  (def- ptx-ident-go ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n) (string-join (reverse acc) "")
+  ;; Copy only spans between substitutions; already-safe names need no allocation.
+  ;; @opt-hot
+  (def- ptx-ident-go ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> str
+    (if (fx>= i n) (if (null acc) s (string-join (reverse (cons (sub s start n) acc)) ""))
       (let* ((c (byte s i))
              (ok-c (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
                        (and (fx>= c 97) (fx<= c 122)) (fx= c 95))))
-        (ptx-ident-go s (fx+ i 1) n (cons (if ok-c (string-ref s i) "_") acc)))))
+        (if ok-c (ptx-ident-go s (fx+ i 1) n start acc)
+          (ptx-ident-go s (fx+ i 1) n (fx+ i 1) (cons "_" (cons (sub s start i) acc)))))))
 
   ;; Converts an Alien identifier into a valid PTX identifier replacing non-ident bytes with '_'.
-  (def ptx-ident ((s str)) -> str (ptx-ident-go s 0 (len s) nil))
+  (def ptx-ident ((s str)) -> str (ptx-ident-go s 0 (len s) 0 nil))
 
   ;; Returns t iff s is a reserved PTX keyword or lone underscore unusable as a bare PTX symbol.
   (def- ptx-reserved-kw-p ((s str)) -> bool
@@ -78,7 +80,7 @@
 
   ;; Returns t iff s is a non-empty legal PTX identifier (ASCII [A-Za-z_][A-Za-z0-9_]*, non-reserved).
   (def- valid-ptx-sym-p ((s any)) -> bool
-    (and (stringp s) (fx> (len s) 0) (equal (ptx-ident s) s)
+    (and (stringp s) (fx> (len s) 0) (eq (ptx-ident s) s)
          (let ((c0 (byte s 0))) (not (and (fx>= c0 48) (fx<= c0 57))))
          (not (ptx-reserved-kw-p s))))
 
@@ -116,13 +118,17 @@
 
   ;; --- Runtime route, PTX JIT, CUBIN, and P2P admission structs and rules (PAG-5) ---
 
+  ;; Physical capabilities and driver limits used by route admission.
   (struct DeviceCaps
     (backend-kind sym) (cc-major i64) (cc-minor i64) (sm-count i64) (driver-version i64)
     (max-ptx-isa i64) (max-smem-optin i64) (has-tma-api bool) (has-launch-ex bool)
     (has-flash-b128 bool) (env-disable-sm90a bool) (env-disable-fa4 bool))
 
+  ;; Launch requirements for a candidate route.
   (struct RouteMeta (route-kind sym) (req-smem-bytes i64) (needs-launch-ex bool))
+  ;; PTX image identity, ISA floor and associated route.
   (struct PtxBundleMeta (image-kind sym) (ptx-target sym) (min-ptx-isa i64) (key-sha256 str) (route-meta RouteMeta))
+  ;; Native image identity and required device architecture.
   (struct CubinMeta (image-kind sym) (cc-major i64) (cc-minor i64) (key-sha256 str) (route-meta RouteMeta))
 
   ;; Evaluates authoritative request route eligibility against probed device capabilities (PAG-5 Step 1).
@@ -381,6 +387,7 @@
     (if (null es) acc (scan-exprs (cdr es) (scan-expr (car es) acc))))
 
   ;; Scans a list of statements into (min-ver . uses-v2).
+  ;; @opt-hot
   (def- scan-stmts ((ss (list any)) (acc (pair i64 bool))) -> (pair i64 bool)
     (if (null ss) acc
       (let* ((s (car ss)) (tag (ir/stmt-tag s))
@@ -388,7 +395,7 @@
                    ((eq tag 's-mma-sync)
                     (let ((req (cond ((or (mem-sym-p (nth 2 s) '(e4m3 e5m2)) (mem-sym-p (nth 3 s) '(e4m3 e5m2))) 84)
                                      ((nth 10 s) 71) (t 70))))
-                      (scan-expr (nth 11 s) (scan-exprs (append (nth 6 s) (append (nth 7 s) (nth 8 s))) (merge-scan acc req t)))))
+                      (scan-expr (nth 11 s) (scan-exprs (nth 8 s) (scan-exprs (nth 7 s) (scan-exprs (nth 6 s) (merge-scan acc req t)))))))
                    ((eq tag 's-ldmatrix) (scan-expr (nth 4 s) (merge-scan acc 70 t)))
                    ((eq tag 's-e2m1-decode4) (scan-expr (nth 5 s) (merge-scan acc 70 t)))
                    ((eq tag 's-cp-async-v2) (scan-exprs (list (nth 4 s) (nth 6 s)) (merge-scan acc 70 t)))
@@ -402,7 +409,7 @@
                    ((eq tag 's-load-global-vec) (scan-expr (nth 4 s) acc))
                    ((eq tag 's-store-global-vec) (scan-exprs (cons (nth 4 s) (nth 5 s)) acc))
                    ((eq tag 's-cp-async) (scan-exprs (list (nth 3 s) (nth 5 s)) acc))
-                   ((eq tag 's-mma-m16n8k16) (scan-exprs (append (nth 1 s) (append (nth 2 s) (nth 3 s))) acc))
+                   ((eq tag 's-mma-m16n8k16) (scan-exprs (nth 3 s) (scan-exprs (nth 2 s) (scan-exprs (nth 1 s) acc))))
                    ((eq tag 's-if) (scan-stmts (nth 3 s) (scan-stmts (nth 2 s) (scan-expr (nth 1 s) acc))))
                    ((eq tag 's-while) (scan-stmts (nth 2 s) (scan-expr (nth 1 s) acc))) (t acc))))
         (scan-stmts (cdr ss) a1))))
@@ -626,6 +633,7 @@
 
   ;; --- Complete sm_80/sm_89 PTX module emitter (zero .local, exact min .version) ---
 
+  ;; Emission state with per-class counters, symbol maps and reversed PTX lines.
   (struct Sm80State
     (target sym) (warp-aligned bool) (regs any) (n-lbl i64) (vars any) (slices any)
     (smems any) (smem-syms any) (reg-arrays any) (ra-decls (list str)) (ext-decls (list str)) (lines (list str))
@@ -1300,6 +1308,7 @@
         (t (err (cat "unsupported sm80 statement tag: " (str tag)))))))
 
   ;; Emits a list of statements sequentially in sm80 module mode.
+  ;; @opt-hot
   (def- sm80-emit-stmts ((st Sm80State) (ss (list any))) -> (pair sym any)
     (if (null ss) (ok st) (with-ok ((st1 (sm80-emit-stmt st (car ss)))) (sm80-emit-stmts st1 (cdr ss)))))
 
@@ -1372,6 +1381,7 @@
                                             " " psym) acc)))))))))
 
   ;; Emits prologue parameter loads into Sm80State.
+  ;; @opt-hot
   (def- sm80-prologue ((st Sm80State) (ps (list ir/GirParam))) -> Sm80State
     (if (null ps) st
       (let* ((p (car ps)) (nm (ir/girparam-name p)) (id (ptx-ident nm)) (k (ir/girparam-kind p)) (ty (ir/girparam-elem-ty p)))

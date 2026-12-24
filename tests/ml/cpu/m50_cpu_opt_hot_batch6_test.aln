@@ -1,0 +1,363 @@
+;;; tests/ml/cpu/m50_cpu_opt_hot_batch6_test.aln -- Batch 6 CPU @opt-hot and Big-O verification suite.
+;;; Locks in the exact active target set and 0 target fallbacks for 36 hot kernels in 8 pure-Alien GPU
+;;; modules, plus byte-length and hash pins taken from the pre-optimization outputs, exact diagnostics,
+;;; error precedence, edge cases, scaling checks, and an isolated TMPDIR with 0 leaks.
+;;;
+;;; Run:
+;;;   ./build/alien -O2 --lib-dir lib --file tests/ml/cpu/m50_cpu_opt_hot_batch6_test.aln --run main
+
+(import sh :as sh)
+(import sjson :as j)
+(import ml.gpu_ir :as ir)
+(import ml.ptx_emit :as pe)
+(import ml.ptx_emit_sm80 :as sm80)
+(import ml.ptx_verify_isa :as isa)
+(import ml.ptx_verify_o2 :as o2)
+(import ml.gpu_verify :as gv)
+(import ml.gpu_verify_v2 :as gv2)
+(import ml.cuda_flash_attn_plan :as fa)
+
+;; Fails with a clear diagnostic when cond-val is false.
+(def- chk ((label str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "M50_BATCH6_FAIL: " label))))
+
+;; Expected (file targets max-standalone-bailouts) specs; only the FlashAttention planner keeps its
+;; pre-existing closure bailouts from generic line generators, capped at the base count.
+(def- opt-hot-specs () -> (list any)
+  (list (vec "lib/ml/gpu_ir.aln" (list "ml.gpu_ir/fmt-stmts" "ml.gpu_ir/smem-bytes-loop") 0)
+        (vec "lib/ml/ptx_emit.aln"
+             (list "ml.ptx_emit/collect-stmts-lens" "ml.ptx_emit/emit-prologue-params"
+                   "ml.ptx_emit/emit-stmts" "ml.ptx_emit/parse-reg-num") 0)
+        (vec "lib/ml/ptx_emit_sm80.aln"
+             (list "ml.ptx_emit_sm80/ptx-ident-go" "ml.ptx_emit_sm80/scan-stmts"
+                   "ml.ptx_emit_sm80/sm80-emit-stmts" "ml.ptx_emit_sm80/sm80-prologue") 0)
+        (vec "lib/ml/ptx_verify_isa.aln"
+             (list "ml.ptx_verify_isa/bytes-in-p" "ml.ptx_verify_isa/count-ops-go" "ml.ptx_verify_isa/hex-digits-p"
+                   "ml.ptx_verify_isa/ptx-mods-scan" "ml.ptx_verify_isa/skip-ws" "ml.ptx_verify_isa/split-ops-csv"
+                   "ml.ptx_verify_isa/split-top-ops-go") 0)
+        (vec "lib/ml/ptx_verify_o2.aln"
+             (list "ml.ptx_verify_o2/build-cfg-blocks" "ml.ptx_verify_o2/cfg-step-insns" "ml.ptx_verify_o2/collect-regs"
+                   "ml.ptx_verify_o2/find-live-reg" "ml.ptx_verify_o2/scan-ptx" "ml.ptx_verify_o2/split-ptx-lines") 0)
+        (vec "lib/ml/gpu_verify.aln"
+             (list "ml.gpu_verify/alias-dfs-loop" "ml.gpu_verify/check-alias-rmw-loop"
+                   "ml.gpu_verify/check-smem-loop" "ml.gpu_verify/verify-stmts") 0)
+        (vec "lib/ml/gpu_verify_v2.aln"
+             (list "ml.gpu_verify_v2/v2-check-stmts" "ml.gpu_verify_v2/v2-prescan-ext" "ml.gpu_verify_v2/v2-ptx-ident-go"
+                   "ml.gpu_verify_v2/v2-static-smem-layout-go" "ml.gpu_verify_v2/vc-row-ok-p") 0)
+        (vec "lib/ml/cuda_flash_attn_plan.aln"
+             (list "ml.cuda_flash_attn_plan/for-acc" "ml.cuda_flash_attn_plan/inline-vec-body"
+                   "ml.cuda_flash_attn_plan/scalar-body" "ml.cuda_flash_attn_plan/split-regs") 49)))
+
+;; Builds parallel sh/run-parallel jobs for --fail-on-opt-fallback --json checks.
+(def- make-opt-jobs ((specs (list any)) (acc (list any))) -> (list any)
+  (if (null specs) (reverse acc)
+    (let* ((m (at (car specs) 0))
+           (argv (list "./build/alien" "--lib-dir" "lib" "--file" m "-O2" "--check-only"
+                       "--fail-on-opt-fallback" "--json")))
+      (make-opt-jobs (cdr specs) (cons (vec m argv nil nil 120) acc)))))
+
+;; True when string s appears in JSON-decoded string vector v[i..n).
+(def- vec-has-str-p ((s str) (v any) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) nil) ((equal (at v i) s) t) (t (vec-has-str-p s v (fx+ i 1) n))))
+
+;; True when every expected name in exp appears in JSON-decoded vector tgts.
+(def- exp-in-vec-p ((exp (list str)) (tgts any) (n i64)) -> bool
+  (cond ((null exp) t) ((vec-has-str-p (car exp) tgts 0 n) (exp-in-vec-p (cdr exp) tgts n)) (t nil)))
+
+;; True when every element of JSON-decoded vector tgts[i..n) appears in expected list exp.
+(def- vec-in-exp-p ((tgts any) (i i64) (n i64) (exp (list str))) -> bool
+  (cond ((fx>= i n) t) ((member (at tgts i) exp) (vec-in-exp-p tgts (fx+ i 1) n exp)) (t nil)))
+
+;; True when every entry of JSON target_status[i..n) reports status == "active".
+(def- all-active-status-p ((ts any) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((equal (get (at ts i) "status") "active") (all-active-status-p ts (fx+ i 1) n)) (t nil)))
+
+;; Verifies subprocess rc, exact active target set and count, 0 target fallbacks, and the standalone cap.
+(def- check-opt-results ((specs (list any)) (res (list any)) (tot i64)) -> i64 !io
+  (if (or (null specs) (null res)) tot
+    (let* ((sp (car specs)) (m (at sp 0)) (exp-t (at sp 1)) (cap (at sp 2))
+           (r (car res)) (rc (at r 1)) (out (at r 2)) (err (at r 3)) (dec (j/decode out)))
+      (chk (cat m " --fail-on-opt-fallback rc=" (str rc) " err=" err) (fx= rc 0))
+      (chk (cat m " valid json") (and (pairp dec) (eq (car dec) 'ok)))
+      (let* ((on (get (cdr dec) "opt_notes")) (tb (get on "target_bailout_count"))
+             (bcnt (get on "bailout_count")) (tgts (get on "targets")) (nt (len tgts))
+             (ts (get on "target_status")) (nts (len ts)))
+        (chk (cat m " target_bailout_count=0") (fx= tb 0))
+        (chk (cat m " standalone bailouts within base cap") (fx<= bcnt cap))
+        (chk (cat m " exact target count") (fx= nt (len exp-t)))
+        (chk (cat m " exact target_status count") (fx= nts nt))
+        (chk (cat m " all target_status active") (all-active-status-p ts 0 nts))
+        (chk (cat m " exact target names (exp<=got)") (exp-in-vec-p exp-t tgts nt))
+        (chk (cat m " exact target names (got<=exp)") (vec-in-exp-p tgts 0 nt exp-t))
+        (print (cat "  [PASS] @opt-hot gate: " m " -> " (str nt) " active targets, 0 fallbacks"))
+        (check-opt-results (cdr specs) (cdr res) (fx+ tot nt))))))
+
+;; Renders an ok/err result the same way the base-vs-candidate probes did.
+(def- res-s ((r any)) -> str
+  (if (eq (car r) 'ok) (if (stringp (cdr r)) (cdr r) (format-sexp (cdr r))) (cat "ERR:" (str (cdr r)))))
+
+;; Polynomial byte hash of s[i..n); small enough that h * 33 never wraps a fixnum.
+(def- hash-go ((s str) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (hash-go s (fx+ i 1) n (fxmod (fx+ (fx* h 33) (byte s i)) 2147483647))))
+
+;; Pins the exact byte length and hash that the pre-optimization code produced for s.
+(def- pin ((label str) (s str) (n i64) (h i64)) -> bool
+  (chk (cat label " byte pin len=" (str (len s)) " hash=" (str (hash-go s 0 (len s) 5381)))
+       (and (fx= (len s) n) (fx= (hash-go s 0 (len s) 5381) h))))
+
+;; Global index shared by the generated kernels.
+(def- idx () -> any (ir/e-cast 'i64 'i32 (ir/e-coord 'tid-x)))
+
+;; Generated load, add, global-store, and shared-store statements.
+(def- stmts ((i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n) (reverse acc)
+    (let ((v (cat "v" (str i))))
+      (stmts (fx+ i 1) n
+        (cons (ir/s-store-shared "tile" 'f32 (ir/e-coord 'tid-x) (ir/e-var 'f32 v))
+        (cons (ir/s-store-global "y" 'f32 (idx) (ir/e-var 'f32 v))
+        (cons (ir/s-let v 'f32 (ir/e-binop 'f32 'add (ir/e-load-global 'f32 "x" (idx)) (ir/e-lit 'f32 1.5))) acc)))))))
+
+;; Main generated kernel, checked or unchecked.
+(def- kernel ((n i64) (checked bool)) -> ir/GirKernel
+  (ir/make-girkernel "probe-kernel" (list (ir/make-girparam "x" 'slice-ro 'f32) (ir/make-girparam "y" 'slice-mut 'f32)
+                                          (ir/make-girparam "h" 'slice-ro 'u16) (ir/make-girparam "n" 'scalar 'i32))
+    128 1 1 (list (ir/make-girsmem "tile" 'f32 128)) nil checked (stmts 0 n nil)))
+
+;; Kernel covering widening u16 loads, atomics, shared loads, and slice lengths.
+(def- extra-kernel ((checked bool)) -> ir/GirKernel
+  (ir/make-girkernel "extra" (list (ir/make-girparam "h" 'slice-ro 'u16) (ir/make-girparam "o" 'slice-mut 'u16)
+                                   (ir/make-girparam "y" 'slice-mut 'f32) (ir/make-girparam "x" 'slice-ro 'f32))
+    32 1 1 (list (ir/make-girsmem "tile" 'f32 32)) nil checked
+    (list (ir/s-let "a" 'u32 (ir/e-load-global 'u32 "h" (idx)))
+          (ir/s-store-global "o" 'u32 (idx) (ir/e-var 'u32 "a"))
+          (ir/s-let "b" 'f32 (ir/e-atomic-add 'f32 "y" (idx) (ir/e-lit 'f32 1.0)))
+          (ir/s-atomic-add-void "y" 'f32 (idx) (ir/e-var 'f32 "b"))
+          (ir/s-store-shared "tile" 'f32 (ir/e-coord 'tid-x) (ir/e-var 'f32 "b"))
+          (ir/s-let "c" 'f32 (ir/e-load-shared 'f32 "tile" (ir/e-coord 'tid-x)))
+          (ir/s-let "d" 'i64 (ir/e-slice-len "x")))))
+
+;; Deeply nested control flow with empty branches, so chunk joining cannot recopy bodies.
+(def- nest ((d i64) (n i64)) -> (list any)
+  (if (fx<= d 0) (stmts 0 n nil)
+    (list (ir/s-if (ir/e-binop 'bool 'lt (ir/e-coord 'tid-x) (ir/e-lit 'i32 d)) (nest (fx- d 1) n) (stmts 0 3 nil) nil)
+          (ir/s-while (ir/e-binop 'bool 'lt (ir/e-coord 'tid-x) (ir/e-lit 'i32 9)) (stmts 0 2 nil) t)
+          (ir/s-if (ir/e-lit 'bool 1) nil nil t) (ir/s-while (ir/e-lit 'bool 0) nil nil))))
+
+;; Exact gpu_ir probe output from the base code.
+(def- dump-gpu-ir () -> str
+  (let ((k (ir/girkernel-with-body (kernel 0 t) (nest 24 40))))
+    (cat (ir/gir-format k) "\n" (ir/gir-format (kernel 0 nil)) "\n" (str (ir/gir-smem-bytes k)) " " (str (ir/gir-block-size k)))))
+
+;; Exact ptx_emit probe output: checked, unchecked, u16 and atomic forms, and an empty body.
+(def- dump-ptx-emit () -> str
+  (cat (res-s (pe/emit-ptx (kernel 12 t) 'sm_80)) (res-s (pe/emit-ptx (kernel 12 nil) 'sm_80))
+  (res-s (pe/emit-ptx (extra-kernel t) 'sm_80)) (res-s (pe/emit-ptx (extra-kernel nil) 'sm_80)) (res-s (pe/emit-ptx (kernel 0 nil) 'sm_90))))
+
+;; Sanitized identifiers, clean and dirty, in generated order.
+(def- idents ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join acc ",") (idents (fx+ i 1) n (cons (sm80/ptx-ident (cat "clean_name_" (str i) "-bad.name!x")) acc))))
+
+;; Exact sm80 probe output from the base code.
+(def- dump-sm80 () -> str
+  (cat (res-s (sm80/emit-ptx-sm80-module (kernel 12 nil) 'sm_80 t)) (res-s (sm80/emit-ptx-sm80-module (extra-kernel nil) 'sm_89 t)) (idents 0 20 nil)
+  " " (str (sm80/min-ptx-version-code (kernel 3 nil) 'sm_80 t))))
+
+;; Alias parameter pairs aI (read-only) and bI (mutable).
+(def- params ((i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n) (reverse acc) (params (fx+ i 1) n (cons (ir/make-girparam (cat "b" (str i)) 'slice-mut 'f32) (cons (ir/make-girparam (cat "a" (str i)) 'slice-ro 'f32) acc)))))
+
+;; Alias declarations in parameter order, which fixes diagnostic precedence.
+(def- aliases ((i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n) (reverse acc) (aliases (fx+ i 1) n (cons (cons (cat "a" (str i)) (cat "b" (str i))) acc))))
+
+;; Twelve same-index accesses per aliased slice: high fanout for the representative check.
+(def- astmts ((i i64) (n i64) (j i64) (acc (list any))) -> (list any)
+  (cond ((fx>= i n) (reverse acc)) ((fx>= j 12) (astmts (fx+ i 1) n 0 acc))
+    (t (let ((v (cat "v" (str i) "_" (str j))))
+      (astmts i n (fx+ j 1) (cons (ir/s-store-global (cat "b" (str i)) 'f32 (idx) (ir/e-var 'f32 v))
+        (cons (ir/s-let v 'f32 (ir/e-load-global 'f32 (cat "a" (str i)) (idx))) acc)))))))
+
+;; Aliased kernel, optionally breaking one slice with a different index at the end.
+(def- ak ((bad i64)) -> ir/GirKernel
+  (let ((b (astmts 0 24 0 nil)))
+    (ir/make-girkernel "alias-k" (params 0 24 nil) 128 1 1 nil (aliases 0 24 nil) t
+      (if (fx= bad 0) b (append b (list (ir/s-store-global (cat "b" (str bad)) 'f32 (ir/e-lit 'i64 (cons 3 0)) (ir/e-lit 'f32 1.0))))))))
+
+;; Exact gpu_verify probe output from the base code.
+(def- dump-gpu-verify () -> str
+  (cat (res-s (gv/verify-kernel (ak 0))) "\n" (res-s (gv/verify-kernel (ak 5))) "\n" (res-s (gv/verify-kernel (ak 23))) "\n" (res-s (gv/verify-kernel (kernel 8 t)))))
+
+;; Exact gpu_verify_v2 probe output from the base code.
+(def- dump-v2 () -> str
+  (cat (res-s (gv2/verify-kernel-v2 (kernel 8 nil) 'sm_80 70)) "\n" (res-s (gv2/verify-kernel-v2 (extra-kernel nil) 'sm_80 70))
+  "\n" (str (gv2/v2-static-smem-layout-bytes (ir/girkernel-smem (kernel 1 nil)))) " " (format-sexp (gv2/verify-coord-recycle-matrix-p 1 2 (list (list 1 0) (list 0 0)) (list 7 8) 8 3 t 4 5 nil 0 2 2))))
+
+;; Generated PTX instruction lines with loads, stores, conversions, and arithmetic.
+(def- lines ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (let ((a (str (fxmod i 60))) (b (str (fxmod (fx+ i 1) 60))))
+      (lines (fx+ i 1) n
+        (cons (cat "  st.global.f32 [%rdu1+" (str (fx* 4 i)) "], %f" b ";")
+        (cons (cat "  fma.rn.f32 %f" b ", %f" a ", 0f3F800000, %f" a ";")
+        (cons (cat "  ld.global.f32 %f" a ", [%rdu0+" (str (fx* 4 i)) "];")
+        (cons (cat "  add.u32 %ru" b ", %ru" a ", " (str i) ";")
+        (cons (cat "  cvt.s64.u32 %rd" a ", %ru" a ";") acc)))))))))
+
+;; Complete valid PTX module around the generated lines, ending in a drained cp.async.
+(def- ptx ((n i64)) -> str
+  (string-join (append (list ".version 7.0" ".target sm_80" ".address_size 64" ""
+    ".visible .entry probe(" "    .param .u64 p_x," "    .param .u64 p_y" ")" ".maxntid 128, 1, 1" "{" "  .shared .align 16 .b8 smem_tile[512];"
+    "  .reg .pred %p<8>;" "  .reg .u32 %ru<64>;" "  .reg .s64 %rd<64>;" "  .reg .u64 %rdu<8>;" "  .reg .f32 %f<64>;"
+    "  ld.param.u64 %rdu0, [p_x];" "  ld.param.u64 %rdu1, [p_y];" "  mov.u32 %ru0, %tid.x;")
+    (lines 0 n nil) (list "  bar.sync 0;" "  mov.u32 %ru1, smem_tile;" "  cp.async.cg.shared.global [%ru1], [%rdu0], 16;" "  cp.async.commit_group;" "  cp.async.wait_group 0;" "  ret;" "}")) "\n"))
+
+;; Builds the modifier allowlist set once, as the Oracle does.
+(def- mset ((xs (list str)) (m any)) -> any (if (null xs) m (mset (cdr xs) (put m (car xs) t))))
+
+;; Every ISA verdict for one line, in one string.
+(def- one ((l str) (ms any) (rt any)) -> str
+  (let* ((b (isa/trim-s l)) (oe (isa/tok-end b 0 (len b))) (op (sub b 0 oe)) (parts (isa/split-op op 0 nil)) (root (car parts)) (mods (cdr parts)))
+    (cat (str (isa/ptx-op-parts-ok-p root mods ms)) (str (isa/ptx-op-count b oe)) (str (isa/ptx-min-ops root mods op))
+         (format-sexp (isa/ptx-floor-err root mods 70 "sm_80" 80)) (format-sexp (isa/extra-ops-err root mods b oe rt 70 80))
+         (format-sexp (isa/split-top-ops-go b oe oe (fx- (len b) 1) 0 nil)))))
+
+;; ISA verdicts for a line list.
+(def- go ((ls (list str)) (ms any) (rt any) (acc (list str))) -> str
+  (if (null ls) (string-join acc "|") (go (cdr ls) ms rt (cons (one (car ls) ms rt) acc))))
+
+;; Register declarations the ISA probe validates against.
+(def- rt () -> any (isa/record-reg-decl ".reg .f32 %f<64>;" (isa/record-reg-decl ".reg .u64 %rdu<8>;" (isa/record-reg-decl ".reg .u32 %ru<64>;" (map)))))
+
+;; Exact ptx_verify_isa probe output, including cluster, duplicate-type, and mapa diagnostics.
+(def- dump-isa () -> str
+  (cat (go (append (lines 0 12 nil) (list "  mov.u32 %ru0, %cluster_ctarank;" "  add.f32.f32 %f0, %f0, %f0;" "  ld.global.f32 %f0;" "  fence.sc.gpu;" "  mapa.shared::cluster.u32 %ru0, %ru1, 0;")) (mset (isa/ptx-mod-list) (map)) (rt) nil)
+  "\n" (format-sexp (list (isa/trim-s "  x  ") (isa/parse-ptx-uint "0x1F") (isa/parse-ptx-uint "017") (isa/parse-ptx-uint "0b101") (isa/ptx-op-count "add.f32 %f0, {%f1, %f2};" 7) (isa/ptx-op-count "x;" -1) (isa/unbracket "[ %r0+8 ]") (isa/unbrace "{ %f0 }")))))
+
+;; Exact Oracle 2 probe output across ISA, structural, and C-ABI modes.
+(def- dump-o2 () -> str
+  (let ((s (ptx 20))) (cat s "\n" (res-s (o2/verify-lowered-ptx-isa s)) "\n" (res-s (o2/verify-lowered-ptx-structure s))
+  "\n" (res-s (o2/verify-lowered-ptx-cabi s)) "\n" (res-s (o2/verify-lowered-ptx-isa ""))
+  "\n" (res-s (o2/verify-lowered-ptx-isa (cat s "\n  bogus.f32 %f0;")))
+  "\n" (res-s (o2/strip-ptx-comments "a //x\nb /*y*/ c /* unclosed")))))
+
+;; FlashAttention and Session kernels in the base probe.
+(def- flash-work () -> str
+  (fa/fa-ptx-module (list (fa/fa16-fwd-ptx 'bf16 64 256 'ol) (fa/fa32-fwd-ptx 64 256 'ol t)
+  (fa/fa16-bwd-ptx 'f16 33 128 'g) (fa/emb-ln-fwd-ptx 'bf16 64 256 'both t) (fa/colsum-ptx 'f32))))
+
+;; Exact FlashAttention probe output: attention, Session, BCE, head, pool, and parameter lists.
+(def- dump-flash () -> str
+  (cat (flash-work) "\n" (fa/fa-ptx-module (list (fa/fa32-bwd-ptx 33 64 'p t) (fa/pack-qkv-ptx 'f32 'bf16)
+  (fa/res-mean-concat-ptx 'bf16 17 t) (fa/bce-ptx) (fa/head-bwd-ptx) (fa/pool-bwd-ptx) (fa/ln-bwd-emb-ptx 17 64 t)))
+  "\n" (format-sexp (list (fa/fa-fwd-params 'bf16 'ml nil) (fa/fa-bwd-params 'f32 'p t) (fa/f32-hex 1.5) (fa/fa-threads 'bf16 33)))))
+
+;; Byte pins for all eight modules, each taken from the pre-optimization probe.
+(def- test-pins () -> bool !io
+  (pin "gpu_ir" (dump-gpu-ir) 55682 657408148)
+  (pin "ptx_emit" (dump-ptx-emit) 27156 1987521039)
+  (pin "ptx_emit_sm80" (dump-sm80) 11068 618627244)
+  (pin "ptx_verify_isa" (dump-isa) 2243 1026792992)
+  (pin "ptx_verify_o2" (dump-o2) 3906 1158179180)
+  (pin "gpu_verify" (dump-gpu-verify) 53098 989934672)
+  (pin "gpu_verify_v2" (dump-v2) 3150 1708293388)
+  (pin "cuda_flash_attn_plan" (dump-flash) 1371544 1282410916)
+  (print "  [PASS] all 8 modules match base byte length and hash pins")
+  t)
+
+;; True when r is an error carrying exactly msg.
+(def- err-is ((r any) (msg str)) -> bool (and (eq (car r) 'err) (equal (cdr r) msg)))
+
+;; Edge cases and exact diagnostics the hashes alone would not explain.
+(def- test-edges () -> bool !io
+  (let* ((clean "already_clean_1") (s (ptx 4))
+         (both (ir/girkernel-with-body (ak 5)
+                 (append (ir/girkernel-body (ak 5))
+                         (list (ir/s-store-global "b23" 'f32 (ir/e-lit 'i64 (cons 3 0)) (ir/e-lit 'f32 1.0)))))))
+    (chk "ident clean is verbatim" (eq (sm80/ptx-ident clean) clean))
+    (chk "ident dirty" (equal (sm80/ptx-ident "-a.b!") "_a_b_"))
+    (chk "ident empty" (equal (sm80/ptx-ident "") ""))
+    (chk "trim identity" (eq (isa/trim-s clean) clean))
+    (chk "trim blanks" (equal (isa/trim-s " \t\n") ""))
+    (chk "op count empty" (fx= (isa/ptx-op-count "ret;" 3) 0))
+    (chk "op count malformed brace" (fx= (isa/ptx-op-count "add.f32 %f0, {%f1];" 7) -1))
+    (chk "op count no semicolon" (fx= (isa/ptx-op-count "ret" 3) -1))
+    (chk "split keeps empty operand" (equal (isa/split-ops-csv "a,,b" 0 4 nil) (list "a" "" "b")))
+    (chk "extra ops skips ordinary root" (null (isa/extra-ops-err "add" (list "f32") "add.f32 %f0, %f0, %f0;" 7 (rt) 70 80)))
+    (chk "extra ops cluster exact"
+         (equal (isa/extra-ops-err "mov" (list "u32") "mov.u32 %ru0, %cluster_ctarank;" 7 (rt) 70 80)
+                "Oracle 2: %cluster_ctarank/%cluster_nctarank requires .version >= 7.8 and sm_90+: mov.u32 %ru0, %cluster_ctarank;"))
+    (chk "alias diagnostic order follows declarations"
+         (err-is (gv/verify-kernel both)
+                 "alias same-index RMW violation for (a5 b5): loads and stores must use identical index expressions"))
+    (chk "malformed statement exact"
+         (err-is (gv/verify-kernel (ir/girkernel-with-body (kernel 0 t) (list (cons 's-let 7)))) "malformed statement node"))
+    (chk "o2 NUL exact" (err-is (o2/verify-lowered-ptx-isa (cat s (bytes-byte 0))) "Oracle 2: empty PTX text or embedded NUL byte"))
+    (chk "o2 unclosed comment exact"
+         (err-is (o2/strip-ptx-comments "x /* y") "Oracle 2: unclosed block comment in PTX"))
+    (chk "op count negative start" (fx= (isa/ptx-op-count "abc;" -2) 1))
+    (chk "op count negative comma" (fx= (isa/ptx-op-count "a,;" -2) -1))
+    (chk "split csv negative start" (equal (isa/split-ops-csv "abc;" -1 4 nil) (list ";")))
+    (chk "split csv negative end" (equal (isa/split-ops-csv "abc;" 0 -1 nil) (list "abc")))
+    (chk "split top negative start" (equal (isa/split-top-ops-go "abc;" 0 -2 4 0 nil) (list "c;")))
+    (chk "split top negative end" (equal (isa/split-top-ops-go "abc;" 0 0 -1 0 nil) (list "abc")))
+    (chk "unchecked parameterless malformed kernel returns err"
+         (err-is (pe/emit-ptx (ir/make-girkernel "bad" nil 32 1 1 nil nil nil
+                                (list (ir/s-store-global "nope" 'f32 (ir/e-lit 'i64 (cons 0 0)) (ir/e-lit 'f32 1.0))
+                                      (list 's-let "v" 'f32 7))) 'sm_80)
+                 "unknown slice in store-global: nope"))
+    (chk "flash shape guard" (and (fa/fa-shape-ok-p 'bf16 64 256) (not (fa/fa-shape-ok-p 'bf16 65 256)) (not (fa/fa-shape-ok-p 'f32 64 96))))
+    (chk "flash index guard" (and (fa/fa-index-ok-p 100 256 256) (not (fa/fa-index-ok-p 4294967296 1 0))))
+    (print "  [PASS] edges, exact diagnostics, and alias error precedence")
+    t))
+
+;; Distinct mma shape modifiers, which the finite modifier allowlist doesn't bound.
+(def- shapes ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc) (shapes (fx+ i 1) n (cons (cat "m" (str (fx+ i 1)) "n8k16") acc))))
+
+;; Larger inputs stay linear in practice and produce exact structural counts.
+(def- test-scaling () -> bool !io
+  (let* ((deep (ir/gir-format (ir/girkernel-with-body (kernel 0 t) (nest 60 30))))
+         (isa-big (go (lines 0 1200 nil) (mset (isa/ptx-mod-list) (map)) (rt) nil))
+         (big (ptx 700))
+         (mods (append (list "sync" "aligned") (shapes 0 4096 nil) (list "f32")))
+         (mma-ptx (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry p()\n.maxntid 32, 1, 1\n{\n"
+                       "  .reg .f32 %f<8>;\n  mma." (string-join mods ".") " %f0, %f1, %f2, %f3;\n  ret;\n}")))
+    (chk "deep nested format" (fx> (len deep) 100000))
+    (chk "isa 6000 lines" (fx> (len isa-big) 50000))
+    (chk "o2 3500 instructions isa" (eq (car (o2/verify-lowered-ptx-isa big)) 'ok))
+    (chk "o2 3500 instructions cabi" (eq (car (o2/verify-lowered-ptx-cabi big)) 'ok))
+    (chk "v2 160 statements" (eq (car (gv2/verify-kernel-v2 (kernel 160 nil) 'sm_80 70)) 'ok))
+    (chk "alias fanout" (eq (car (gv/verify-kernel (ak 0))) 'ok))
+    (chk "4096 distinct mma shapes scan" (isa/ptx-op-parts-ok-p "mma" mods (mset (isa/ptx-mod-list) (map))))
+    (chk "4096 distinct mma shapes Oracle" (eq (car (o2/verify-lowered-ptx-isa mma-ptx)) 'ok))
+    (print "  [PASS] scaling: deep nesting, 6000 ISA lines, 3500 Oracle instructions")
+    t))
+
+;; Writes generated PTX inside an isolated temp dir and proves the dir is gone afterwards.
+(def- test-tmpdir () -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((tmp-ref (vec ""))
+         (ok-p (sh/with-temp-dir "m50_ptx"
+                 (lambda (td)
+                   (vec-set tmp-ref 0 td)
+                   (let ((p (sh/path-join td "probe.ptx")))
+                     (chk "tmp write" (sh/write-atomic p (ptx 8) 384))
+                     (chk "tmp readback verifies" (eq (car (o2/verify-lowered-ptx-structure (read-file p))) 'ok))
+                     t)))))
+    (chk "tmp-dir ok" ok-p)
+    (chk "tmp-dir cleaned (0 leak)" (not (sh/exists-p (at tmp-ref 0))))
+    (print "  [PASS] isolated TMPDIR, 0 leaks")
+    t))
+
+;; Runs the parallel @opt-hot gates, byte pins, edges, scaling, and the 0-leak check.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (print "=== M50 Batch 6 Pure-Alien GPU @opt-hot & Big-O Gate ===")
+  (let* ((specs (opt-hot-specs))
+         (res (sh/run-parallel 4 (make-opt-jobs specs nil)))
+         (tot (check-opt-results specs res 0)))
+    (chk "exact 36 active @opt-hot targets across 8 Batch 6 modules" (fx= tot 36))
+    (test-pins)
+    (test-edges)
+    (test-scaling)
+    (test-tmpdir)
+    (print "M50_CPU_OPT_HOT_BATCH6_OK")
+    0))

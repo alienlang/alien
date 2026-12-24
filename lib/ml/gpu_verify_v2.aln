@@ -1078,7 +1078,7 @@
   ;; Single O(I) pre-pass collecting distinct variable names mutated across a kernel (for loop fixpoint fuel).
   (def- v2-count-muts ((ss any) (acc any)) -> any
     (if (not (pairp ss)) acc
-      (let* ((s (car ss)) (tag (if (node-p s) (car s) nil)) (n (if (node-p s) (length s) 0))
+      (let* ((s (car ss)) (ok (node-p s)) (tag (if ok (car s) nil)) (n (if ok (length s) 0))
              (a1 (cond ((and (eq tag 's-set) (fx= n 4) (stringp (nth 1 s))) (put acc (nth 1 s) t))
                        ((and (eq tag 's-mma-m16n8k16) (fx= n 5) (plist-p (nth 4 s))) (keys-into (nth 4 s) acc))
                        ((and (eq tag 's-mma-sync) (fx= n 12) (plist-p (nth 9 s))) (keys-into (nth 9 s) acc))
@@ -1107,6 +1107,7 @@
                             j2)))
                  (v2-loop-fp s cx (v2state-with-fp-rem j3 (fx- (v2state-fp-rem j) 1)) (fx- fuel 1) (fx+ iter 1)))))))
   ;; Tail-recursively sanitizes bytes [i..n) of identifier s into PTX-safe characters [A-Za-z0-9_].
+  ;; @opt-hot
   (def- v2-ptx-ident-go ((s str) (i i64) (n i64) (acc (list str))) -> str
     (if (fx>= i n) (string-join (reverse acc) "")
       (let* ((c (byte s i))
@@ -1235,6 +1236,7 @@
           ((eq tag 's-e2m1-decode4) (v2-check-e2m1 s cx st))
           (t (cons 'err (cat "unknown GIR statement tag: " (str tag))))))))
   ;; Validates a statement list, threading V2State.
+  ;; @opt-hot
   (def- v2-check-stmts ((ss (list any)) (cx V2Ctx) (st V2State)) -> (pair sym any)
     (if (null ss) (cons 'ok st) (let ((r (v2-check-stmt (car ss) cx st))) (if (eq (car r) 'ok) (v2-check-stmts (cdr ss) cx (cdr r)) r))))
   ;; Builds (param-map uniform-set decl-map): pmap maps name -> (kind . elem-ty), scalar params are uniform
@@ -1254,7 +1256,7 @@
   (def- v2-smems ((ss any) (acc any) (syms any)) -> any
     (cond ((null ss) (cons acc syms))
           ((or (not (pairp ss)) (not (ir/girsmem-p (car ss))) (not (stringp (ir/girsmem-name (car ss))))
-               (fx= (len (v2-ptx-ident (ir/girsmem-name (car ss)))) 0)
+               (fx= (len (ir/girsmem-name (car ss))) 0)
                (not (ir/v2-ty-p (ir/girsmem-elem-ty (car ss))))
                (fx<= (ir/ty-bytes (ir/girsmem-elem-ty (car ss))) 0)
                (not (int-p (ir/girsmem-count (car ss)))) (<= (ir/girsmem-count (car ss)) 0))
@@ -1264,6 +1266,7 @@
                  (v2-smems (cdr ss) (put acc nm (list (ir/girsmem-elem-ty g) (ir/ty-bytes (ir/girsmem-elem-ty g)) (ir/girsmem-count g)))
                            (put syms sn t)))))))
   ;; Pre-checks all s-extern-smem declarations across the whole kernel body for duplicates or static SMEM collisions.
+  ;; @opt-hot
   (def- v2-prescan-ext ((ss any) (smap any) (seen any)) -> any
     (if (not (pairp ss)) (cons 'ok seen)
       (let ((s (car ss)))
@@ -1313,6 +1316,7 @@
   ;; --- T3_core: SMEM opt-in & exact 4-subpartition occupancy + setmaxnreg bounds ---
 
   ;; Computes exact aligned static SMEM byte total matching ptx_emit_sm80:sm80-static-smems, or -1 on invalid entry.
+  ;; @opt-hot
   (def- v2-static-smem-layout-go ((ss any) (off i64)) -> i64
     (cond ((null ss) off)
           ((or (not (pairp ss)) (not (ir/girsmem-p (car ss)))) -1)
@@ -1428,6 +1432,7 @@
          (fx= drain-seq reset-seq) col-k-cleared row-k-all-zero stream-id-match))
   ;; Scans one matrix row i from column j: exactly n non-negative integer entries, zero column-k entry when
   ;; i != k, and all-zero entries when i == k. O(n) per row.
+  ;; @opt-hot
   (def- vc-row-ok-p ((row any) (i i64) (j i64) (k i64) (n i64)) -> bool
     (cond ((null row) (fx= j n))
           ((or (fx>= j n) (not (pairp row)) (not (int-p (car row))) (< (car row) 0)) nil)

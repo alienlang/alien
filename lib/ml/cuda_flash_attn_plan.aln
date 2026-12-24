@@ -80,13 +80,13 @@
   (def- cat-lines ((xs (list (list str)))) -> (list str)
     (_cu/cat-acc (reverse xs) nil))
 
-  ;; Concatenates (gen i) for i in [0, n).
-  (def- for-n ((n i64) (gen (fn (i64) (list str)))) -> (list str)
-    (cat-lines (for-acc 0 n gen nil)))
+  ;; Concatenates (gen i) for i in [0, n); chunks stay newest-first into cat-acc, so nothing reverses twice.
+  (def- for-n ((n i64) (gen (fn (i64) (list str)))) -> (list str) (_cu/cat-acc (for-acc 0 n gen nil) nil))
 
-  ;; Tail loop of for-n.
+  ;; Tail loop of for-n, accumulating chunks newest-first.
+  ;; @opt-hot
   (def- for-acc ((i i64) (n i64) (gen (fn (i64) (list str))) (acc (list (list str)))) -> (list (list str))
-    (if (fx>= i n) (reverse acc) (for-acc (fx+ i 1) n gen (cons (funcall gen i) acc))))
+    (if (fx>= i n) acc (for-acc (fx+ i 1) n gen (cons (funcall gen i) acc))))
 
   ;; Log2 of a power of two.
   (def- lg ((x i64)) -> i64
@@ -242,6 +242,9 @@
   (def- dec-of ((s str) (i i64) (acc i64)) -> i64
     (if (fx>= i (len s)) acc (dec-of s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
 
+  ;; True when s starts with p, checked in place without copying a prefix per line.
+  (def- pfx-p ((s str) (p str)) -> bool (and (fx<= (len p) (len s)) (string-eq-at s 0 p)))
+
   ;; (base . byte offset) of the first "[base+off]" / "[base]" operand of s at or after i.
   (def- addr-at ((s str) (i i64)) -> (pair str i64)
     (let* ((a (string-find s "[" i)) (in (sub s (fx+ a 1) (string-find s "]" a))) (p (string-find in "+" 0)))
@@ -251,14 +254,15 @@
   (def- adr ((a (pair str i64)) (k i64)) -> str
     (cat "[" (car a) "+" (str (fx+ (cdr a) k)) "]"))
 
-  ;; Splits a ", "-separated register list (reversed onto acc), in order.
-  (def- split-regs ((s str) (acc (list str))) -> (list str)
-    (let ((i (string-find s ", " 0)))
-      (if (fx< i 0) (reverse (cons s acc)) (split-regs (sub s (fx+ i 2) (len s)) (cons (sub s 0 i) acc)))))
+  ;; Splits s[i..] on ", " (reversed onto acc), copying each register once and never the suffix.
+  ;; @opt-hot
+  (def- split-regs ((s str) (i i64) (acc (list str))) -> (list str)
+    (let ((j (string-find s ", " i)))
+      (if (fx< j 0) (reverse (cons (sub s i (len s)) acc)) (split-regs s (fx+ j 2) (cons (sub s i j) acc)))))
 
   ;; Registers of the "{r0, r1, ...}" operand of s.
   (def- brace-regs ((s str)) -> (list str)
-    (let ((a (string-find s "{" 0))) (split-regs (sub s (fx+ a 1) (string-find s "}" a)) nil)))
+    (let ((a (string-find s "{" 0))) (split-regs (sub s (fx+ a 1) (string-find s "}" a)) 0 nil)))
 
   ;; The text after the last ", " of s at or after i.
   (def- last-op ((s str) (i i64)) -> str
@@ -299,23 +303,25 @@
   ;; (16-bit data) or 4-byte (f32) accesses with the same predicate, registers and zero fill.
   (def- scalar-line ((l str) (n i64)) -> (list str)
     (let* ((s (sub l 2 (fx- (len l) 1))) (pp (if (fx= (byte s 0) 64) (sub s 0 (fx+ (string-find s " " 0) 1)) ""))
-           (b (sub s (len pp) (len s))))
+           (b (sub s (len pp) (len s))) (c (if (fx> (len b) 0) (byte b 0) 0)))
       (cond
-        ((_cu/starts-with-p b "cp.async.cg.shared.global ")
+        ((not (or (fx= c 99) (fx= c 108) (fx= c 115))) (list l))
+        ((pfx-p b "cp.async.cg.shared.global ")
          (if (equal pp "") (cp-scalar b n) (error "fa scalar path: predicated cp.async")))
-        ((_cu/starts-with-p b "ld.global.nc.v4.f32 ") (f32-split pp b 4 nil))
-        ((_cu/starts-with-p b "ld.global.nc.v2.f32 ") (f32-split pp b 2 nil))
-        ((_cu/starts-with-p b "st.global.v4.f32 ") (f32-split pp b 4 t))
-        ((_cu/starts-with-p b "st.global.v2.f32 ") (f32-split pp b 2 t))
-        ((or (_cu/starts-with-p b "st.global.v4.b32 ") (_cu/starts-with-p b "st.global.b32 ")) (st-halves pp b))
-        ((_cu/starts-with-p b "ld.global.nc.b32 ") (ld-halves pp b))
-        ((or (_cu/starts-with-p b "ld.global.") (_cu/starts-with-p b "st.global.") (_cu/starts-with-p b "cp.async.cg"))
-         (if (or (_cu/starts-with-p b "ld.global.f32 ") (_cu/starts-with-p b "ld.global.nc.f32 ") (_cu/starts-with-p b "st.global.f32 ")
-                 (_cu/starts-with-p b "st.global.b16 ") (_cu/starts-with-p b "ld.global.nc.b16 ") (_cu/starts-with-p b "red.global."))
+        ((pfx-p b "ld.global.nc.v4.f32 ") (f32-split pp b 4 nil))
+        ((pfx-p b "ld.global.nc.v2.f32 ") (f32-split pp b 2 nil))
+        ((pfx-p b "st.global.v4.f32 ") (f32-split pp b 4 t))
+        ((pfx-p b "st.global.v2.f32 ") (f32-split pp b 2 t))
+        ((or (pfx-p b "st.global.v4.b32 ") (pfx-p b "st.global.b32 ")) (st-halves pp b))
+        ((pfx-p b "ld.global.nc.b32 ") (ld-halves pp b))
+        ((or (pfx-p b "ld.global.") (pfx-p b "st.global.") (pfx-p b "cp.async.cg"))
+         (if (or (pfx-p b "ld.global.f32 ") (pfx-p b "ld.global.nc.f32 ") (pfx-p b "st.global.f32 ")
+                 (pfx-p b "st.global.b16 ") (pfx-p b "ld.global.nc.b16 ") (pfx-p b "red.global."))
            (list l) (error (cat "fa scalar path: unhandled access " b))))
         (t (list l)))))
 
   ;; Scalar form of body lines from line n (accumulated reversed in acc).
+  ;; @opt-hot
   (def- scalar-body ((ls (list str)) (n i64) (acc (list str))) -> (list str)
     (if (null ls) (reverse acc) (scalar-body (cdr ls) (fx+ n 1) (_cu/rev-prepend (scalar-line (car ls) n) acc))))
 
@@ -327,17 +333,18 @@
 
   ;; Wraps one v4/v2 f32 global access in a CTA-uniform %p127 branch over its scalar split (labels Lfv_s<n> / Lfv_e<n>).
   (def- inline-vec-line ((l str) (n i64)) -> (list str)
-    (if (or (fx< (len l) 3) (not (_cu/starts-with-p l "  "))) (list l)
+    (if (or (fx< (len l) 3) (not (pfx-p l "  "))) (list l)
       (let* ((s (sub l 2 (fx- (len l) 1))) (pp (if (fx= (byte s 0) 64) (sub s 0 (fx+ (string-find s " " 0) 1)) ""))
-             (b (sub s (len pp) (len s))) (ls (cat "Lfv_s" (str n))) (le (cat "Lfv_e" (str n))))
-        (cond
-          ((or (_cu/starts-with-p b "ld.global.nc.v4.f32 ") (_cu/starts-with-p b "ld.global.nc.v2.f32 ")
-               (_cu/starts-with-p b "st.global.v4.f32 ") (_cu/starts-with-p b "st.global.v2.f32 "))
-           (append (list (_cu/ins (cat "@!%p127 bra.uni " ls)) l (_cu/ins (cat "bra.uni " le)) (cat ls ":"))
-                   (scalar-line l n) (list (cat le ":"))))
-          (t (list l))))))
+             (b (sub s (len pp) (len s))) (c (if (fx> (len b) 0) (byte b 0) 0)))
+        (if (not (and (or (fx= c 108) (fx= c 115))
+                      (or (pfx-p b "ld.global.nc.v4.f32 ") (pfx-p b "ld.global.nc.v2.f32 ")
+                          (pfx-p b "st.global.v4.f32 ") (pfx-p b "st.global.v2.f32 ")))) (list l)
+          (let ((ls (cat "Lfv_s" (str n))) (le (cat "Lfv_e" (str n))))
+            (append (list (_cu/ins (cat "@!%p127 bra.uni " ls)) l (_cu/ins (cat "bra.uni " le)) (cat ls ":"))
+                    (scalar-line l n) (list (cat le ":"))))))))
 
   ;; Single-body inline-guarded form of body lines from index n (accumulated reversed in acc).
+  ;; @opt-hot
   (def- inline-vec-body ((ls (list str)) (n i64) (acc (list str))) -> (list str)
     (if (null ls) (reverse acc) (inline-vec-body (cdr ls) (fx+ n 1) (_cu/rev-prepend (inline-vec-line (car ls) n) acc))))
 
@@ -563,19 +570,17 @@
           ((eq k 'f32) (cons (_cu/ins (cat "ld.param.f32 %f0, [p_" n "]")) (load-params (cdr ps) ri ui)))
           (t (append (ld-ptr n (_cu/rg "rd" ri)) (load-params (cdr ps) (fx+ ri 1) ui)))))))
 
+  ;; Register of slice (u32=nil) or u32 argument name, counting only arguments of that class from i.
+  (def- param-reg ((ps (list any)) (name str) (i i64) (u32 bool)) -> str
+    (cond ((null ps) (if u32 "%r0" "%rd0"))
+          ((not (if u32 (eq (car (car ps)) 'u32) (not (or (eq (car (car ps)) 'u32) (eq (car (car ps)) 'f32)))))
+           (param-reg (cdr ps) name i u32))
+          ((equal (cdr (car ps)) name) (_cu/rg (if u32 "r" "rd") i))
+          (t (param-reg (cdr ps) name (fx+ i 1) u32))))
   ;; Index (1-based %rd number) of slice argument name in ps, or 0.
-  (def- slice-reg ((ps (list any)) (name str) (i i64)) -> str
-    (cond ((null ps) "%rd0")
-          ((or (eq (car (car ps)) 'u32) (eq (car (car ps)) 'f32)) (slice-reg (cdr ps) name i))
-          ((equal (cdr (car ps)) name) (_cu/rg "rd" i))
-          (t (slice-reg (cdr ps) name (fx+ i 1)))))
-
+  (def- slice-reg ((ps (list any)) (name str) (i i64)) -> str (param-reg ps name i nil))
   ;; Register of u32 argument name (%r100 + its position among u32 args).
-  (def- u32-reg ((ps (list any)) (name str) (i i64)) -> str
-    (cond ((null ps) "%r0")
-          ((not (eq (car (car ps)) 'u32)) (u32-reg (cdr ps) name i))
-          ((equal (cdr (car ps)) name) (_cu/rg "r" i))
-          (t (u32-reg (cdr ps) name (fx+ i 1)))))
+  (def- u32-reg ((ps (list any)) (name str) (i i64)) -> str (param-reg ps name i t))
 
   ;; Element-count checks of the slices of FlashAttention argument list ps (all: the whole list): row blocks of q / k /
   ;; v / do / o / dqkv at their strides and column offsets, l = rows, m / g = heads * d, bias = nb.
