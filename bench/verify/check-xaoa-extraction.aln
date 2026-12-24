@@ -88,6 +88,111 @@
   (let ((p (string-find s old 0)))
     (if (fx< p 0) nil (cat (sub s 0 p) nw (sub s (fx+ p (len old)) (len s))))))
 
+;; Infrastructure or placeholder output anywhere in either stream invalidates the whole run.
+;; Substrings also cover maxHeartbeats, deterministic timeout, quoted sorry and sorryAx.
+(def- invalid-output? ((diag str)) -> bool
+  (let ((d (string-downcase diag)))
+    (or (s/contains d "unknown module") (s/contains d "no such file") (s/contains d "unknown import")
+        (s/contains d "heartbeat") (s/contains d "timeout") (s/contains d "timed out")
+        (s/contains d "deep recursion") (s/contains d "maxrecdepth") (s/contains d "maximum recursion")
+        (s/contains d "excessive memory") (s/contains d "not enough memory") (s/contains d "memory exhausted")
+        (s/contains d "cannot allocate memory") (s/contains d "memory limit exceeded") (s/contains d "out of memory")
+        (s/contains d "std::bad_alloc") (s/contains d "stack overflow") (s/contains d "interrupted")
+        (s/contains d "aborting") (s/contains d "aborted") (s/contains d "segmentation fault")
+        (s/contains d "segfault") (s/contains d "killed") (s/contains d "sorry")
+        (s/contains d "warning:") (s/contains d "linter."))))
+
+;; Match plain or named errors at file:line:column, never text embedded in a warning.
+;; Only accept locations in the handwritten proof, not in the mutated extraction.
+(def- proof-error? ((ln str) (prefix str) (lo i64) (hi i64)) -> bool
+  (and (s/starts-with ln prefix)
+       (let* ((start (len prefix)) (sep (string-find ln ":" start))
+              (end (if (< sep 0) -1 (string-find ln ":" (+ sep 1)))))
+         (and (> sep start) (<= (- sep start) 9) (> end (+ sep 1))
+              (or (string-eq-at ln end ": error:") (string-eq-at ln end ": error("))
+              (s/digits-p (sub ln (+ sep 1) end))
+              (let ((row (sub ln start sep)))
+                (and (s/digits-p row) (>= (int row) lo) (<= (int row) hi)))))))
+
+;; Reject off-target errors even if Lean subsequently reports cascading proof failures.
+(def- proof-errors? ((lines (list str)) (prefix str) (lo i64) (hi i64) (hit bool)) -> bool
+  (if (null lines) hit
+    (let ((ln (car lines)))
+      (cond
+        ((proof-error? ln prefix lo hi) (proof-errors? (cdr lines) prefix lo hi t))
+        ((or (s/contains ln ": error:") (s/contains ln ": error(")) nil)
+        (t (proof-errors? (cdr lines) prefix lo hi hit))))))
+
+;; Lean returns 1 for a rejected proof. Success, signals and all other statuses are non-kills.
+(def- direct-kill? ((rc i64) (out str) (err str) (file str) (lo i64) (hi i64)) -> bool
+  (and (= rc 1)
+       (let ((diag (cat out "\n" err)))
+         (and (not (invalid-output? diag))
+              (proof-errors? (s/split-lines diag) (cat file ":") lo hi nil)))))
+
+;; Require clean diagnostics on both streams even if Lean exits successfully.
+(def- clean-lean? ((rc i64) (out str) (err str)) -> bool
+  (let ((diag (string-downcase (cat out "\n" err))))
+    (and (= rc 0) (not (invalid-output? diag)) (not (s/contains diag "error:")) (not (s/contains diag "error(")))))
+
+;; Exercise the compiled classifier, including mixed streams and a warning containing error text.
+(def- diagnostic-controls? () -> bool
+  (let* ((p "xaoa_checked_proof.lean") (at-pos (cat p ":8:2: ")) (hit (cat at-pos "error: unsolved goals"))
+         (named "error(lean.unknownIdentifier): unknown identifier")
+         (cascade (cat p ":360:2: error: unsolved goals")))
+    (and (direct-kill? 1 hit "" p 8 9) (direct-kill? 1 "" hit p 8 9)
+         (not (direct-kill? 1 (cat p ":242:14: " named) cascade p 335 400))
+         (not (direct-kill? 1 (cat "Other.lean:1:1: " named "\n" cascade) "" p 335 400))
+         (direct-kill? 1 (cat p ":360:2: " named) "" p 335 400)
+         (not (clean-lean? 0 named "")) (not (clean-lean? 0 "" named))
+         (not (direct-kill? 0 hit "" p 8 9)) (not (direct-kill? 2 hit "" p 8 9))
+         (not (direct-kill? 124 hit "" p 8 9)) (not (direct-kill? 137 hit "" p 8 9))
+         (not (direct-kill? 1 hit "unknown module 'AlienPrelude'" p 8 9))
+         (not (direct-kill? 1 "maxHeartbeats" hit p 8 9)) (not (direct-kill? 1 hit "KiLLeD" p 8 9))
+         (not (direct-kill? 1 hit "declaration uses `sorry`" p 8 9))
+         (not (direct-kill? 1 "sorryAx" hit p 8 9))
+         (not (direct-kill? 1 (cat at-pos "warning: nested: error: unsolved goals") "" p 8 9))
+         (not (direct-kill? 1 (cat p ":8:x: error: unsolved goals") "" p 8 9))
+         (not (direct-kill? 1 (cat "other/" hit) "" p 8 9)) (not (direct-kill? 1 hit "" p 9 10)))))
+
+;; Use the same isolated module search path and warning policy for every Lean invocation.
+(def- run-lean ((exe str) (dir str) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-timeout 120 (list (cons "LEAN_PATH" dir))
+                   (append (list exe "-j1" "-DwarningAsError=true") args) ""))
+
+;; Require a clean exit and clean diagnostics for each prelude and the unmutated proof.
+(def- run-clean-lean? ((exe str) (dir str) (args (list str))) -> bool (!fs-ro !exec !io)
+  (let ((r (run-lean exe dir args)))
+    (if (clean-lean? (at r 0) (at r 1) (at r 2))
+      t
+      (progn (print-err (cat "[FAIL] Lean control rc=" (str (at r 0)) ": " (at r 1) "\n" (at r 2))) nil))))
+
+;; Do not rely on pre-existing oleans or allow a failed import to kill a mutant.
+(def- compile-prelude? ((exe str) (dir str) (name str)) -> bool (!fs-ro !exec !io)
+  (let ((obj (sh/path-join dir (cat name ".olean"))))
+    (and (run-clean-lean? exe dir (list "-R" "bench/verify" "-o" obj (cat "bench/verify/" name ".lean")))
+         (sh/file-p obj))))
+
+;; Lean inserts recovery placeholders after a failed tactic. Omit only the reporting commands
+;; in mutant copies; keep all proofs and audit the unmodified control with every #print intact.
+(def- check-mutant? ((exe str) (dir str) (nm str) (proof str)) -> bool (!io !fs !exec !try)
+  (let* ((file (sh/path-join dir "xaoa_checked_proof.lean"))
+         (end (string-find proof "\n-- END EXTRACTED XAOA_CHECKED\n" 0))
+         (start (if (< end 0) -1 (string-find proof "\ntheorem " end)))
+         (audit (if (< start 0) -1 (string-find proof "\n#print axioms " start))))
+    (if (or (<= start 0) (<= audit start))
+      (progn (print-err "[FAIL] missing XAOA theorem or audit boundary") nil)
+      (let* ((body (sub proof 0 audit))
+             (tail (s/replace-all (sub proof audit (len proof)) "\n#print axioms " "\n-- #print axioms "))
+             (lo (+ 1 (length (s/split-lines (sub proof 0 start)))))
+             (hi (length (s/split-lines body))))
+        (if (not (sh/write-atomic file (cat body tail) 384))
+          (progn (print-err (cat "[FAIL] cannot write " file)) nil)
+          (let ((r (run-lean exe dir (list file))))
+            (if (direct-kill? (at r 0) (at r 1) (at r 2) file lo hi)
+              (progn (print (cat "  [KILLED] mutant " nm " (direct proof error, rc=1)")) t)
+              (progn (print-err (cat "[FAIL] " nm " not killed, rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) nil))))))))
+
 ;; Run planted-fault mutation suite: each mutant of `tools/xao_linker/xa_xao_checked.aln` MUST fail Lean verification.
 (def- run-mutants-loop ((ms list) (src-raw str) (proof-raw str) (lean-bin str) (exe-lean str) (dir str) (idx i64)) -> i64 (!io !fs !exec !try)
   (if (null ms)
@@ -98,22 +203,18 @@
         (progn (print-err (cat "[FAIL] mutant pattern not found for " nm)) 1)
         (let* ((mp (sh/path-join dir (cat "mut_" (str idx) ".aln")))
                (mo (sh/path-join dir (cat "mut_" (str idx) "_ext.lean")))
-               (mf (sh/path-join dir (cat "mut_" (str idx) "_proof.lean")))
-               (_w1 (sh/write-atomic mp mut-src 384))
-               (r1 (sh/exec-cmd (list lean-bin "--file" mp "--roots" (xaoa-roots)
-                                      "--module" "XaoaCheckedProof" "--import-prelude" "--out" mo) "")))
-          (if (not (fx= (at r1 0) 0))
-            (progn (print-err (cat "[FAIL] alien-lean failed on mutant " nm ": " (at r1 2))) 1)
-            (let ((spliced (splice-extracted proof-raw (sh/read-file-or mo ""))))
-              (if (null spliced)
-                (progn (print-err "[FAIL] cannot splice mutant proof") 1)
-                (let* ((_w2 (sh/write-atomic mf spliced 384))
-                       (r2 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" (sh/abs-path "bench/verify"))
-                                              exe-lean "-DwarningAsError=true" mf) "")))
-                  (if (fx= (at r2 0) 0)
-                    (progn (print-err (cat "[FAIL] mutant SURVIVED Lean proof: " nm)) 1)
-                    (progn (print (cat "  [KILLED] mutant " nm))
-                           (run-mutants-loop (cdr ms) src-raw proof-raw lean-bin exe-lean dir (fx+ idx 1)))))))))))))
+               (r1 (if (sh/write-atomic mp mut-src 384)
+                     (sh/exec-cmd (list lean-bin "--file" mp "--roots" (xaoa-roots)
+                                        "--module" "XaoaCheckedProof" "--import-prelude" "--out" mo) "")
+                     (vec 1 "" "source write failed")))
+               (fresh (sh/read-file-or mo ""))
+               (spliced (splice-extracted proof-raw fresh)))
+          (cond
+            ((not (= (at r1 0) 0)) (progn (print-err (cat "[FAIL] alien-lean on " nm ": " (at r1 2))) 1))
+            ((or (equal fresh "") (null spliced) (equal spliced proof-raw))
+             (progn (print-err (cat "[FAIL] missing or unchanged mutant extraction: " nm)) 1))
+            ((not (check-mutant? exe-lean dir nm spliced)) 1)
+            (t (run-mutants-loop (cdr ms) src-raw proof-raw lean-bin exe-lean dir (fx+ idx 1)))))))))
 
 ;; Real production planted-fault mutations of `tools/xao_linker/xa_xao_checked.aln`.
 (def- run-mutants ((lean-bin str) (dir str)) -> i64 (!io !fs !exec !try)
@@ -132,9 +233,17 @@
              (list "sym-sentinel-allow-nonzero-addend" "(if (and (= addend 0) (or (= pkind 1) (= pkind 2) (= pkind 5))) 0 -48)" "(if (or (= pkind 1) (= pkind 2) (= pkind 5)) 0 -48)")
              (list "header-allow-reserved-flag-bit10" "(<= flags 1023)" "(<= flags 2047)")
              (list "dspan-allow-dedup-marker-with-keep" "(= fl 64)" "(= fl 80)"))))
-    (if (null exe-lean)
-      (progn (print-err "[FAIL] lean binary not found for --check-mutants") 1)
-      (run-mutants-loop mutants src-raw proof-raw lean-bin exe-lean dir 0))))
+    (cond
+      ((null exe-lean) (progn (print-err "[FAIL] lean binary not found for --check-mutants") 1))
+      ((not (diagnostic-controls?)) (progn (print-err "[FAIL] mutant diagnostic self-controls") 1))
+      ((not (= (run-check lean-bin dir nil) 0)) 1)
+      ((not (and (compile-prelude? exe-lean dir "AlienPrelude")
+                 (or (not (s/contains proof-raw "import AlienTypedPrelude"))
+                     (compile-prelude? exe-lean dir "AlienTypedPrelude"))
+                 (run-clean-lean? exe-lean dir (list "bench/verify/xaoa_checked_proof.lean"))))
+       (progn (print-err "[FAIL] unmutated positive control failed; no mutants run") 1))
+      (t (progn (print "[PASS] diagnostic self-controls and unmutated Lean positive control (rc=0)")
+                (run-mutants-loop mutants src-raw proof-raw lean-bin exe-lean dir 0))))))
 
 ;; CLI entry point (`--check`, `--update`, or `--check-mutants`).
 (def xa-cli-main () -> i64 (!io !fs !exec !try)

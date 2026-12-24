@@ -619,7 +619,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **406** Lean 4 proof files prove **15,138 public / 21,729 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **406** Lean 4 proof files prove **15,139 public / 21,730 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
 ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 138
@@ -719,17 +719,18 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Core Extracted Targets, Checked `XAOA` Codec & C Model:**
   - **Directory / Files:** [`bench/verify/`](../bench/verify/) (`contracts_demo.lean`, `c_model_proofs.lean`, `alien_extracted.lean`, `alien_proofs.lean`, `xaoa_checked_proof.lean`)
   - **Files:** 5
-  - **Public Theorems:** 66
-  - **Total Theorems:** 71
+  - **Public Theorems:** 67
+  - **Total Theorems:** 72
   - **Make Target / Notes:** `make verify` (Workload 5: 0+17+8, prelude deduplicated in
     `AlienPrelude.lean`), `make verify-contracts` (13, via `verify-domains`), and `make verify-xaoa-checked`
-    (28 public / 33 total Init-only Lean 4.36.0 theorems mechanically extracted from
+    (29 public / 34 total Init-only Lean 4.36.0 theorems mechanically extracted from
     [`tools/xao_linker/xa_xao_checked.aln`](../tools/xao_linker/xa_xao_checked.aln) via
     [`check-xaoa-extraction.aln`](../bench/verify/check-xaoa-extraction.aln), proving 124-byte / 28-section
     `XAOA` header bounds (flag bits 0..9, reserved 10..31), zeroed relocation slots 11/12, non-overlapping
     `fspan`/`dspan` partitions (incl. the explicit `is_addr_insignificant` dedup marker), Section-27
-    `xis_use` framing, and strictly half-open `XREL2` records; `0 sorry`, 100% `#print axioms`-audited,
-    10/10 planted mutants killed). Scope: the proofs cover the 30 extracted per-record predicates only;
+    `xis_use` framing, strictly half-open `XREL2` records, and four-byte alignment of local AArch64
+    call and jump targets after applying the addend; `0 sorry`, 100% `#print axioms`-audited,
+    10/10 planted mutants killed after a clean unmutated control). Scope: the proofs cover the 30 extracted per-record predicates only;
     the Alien adapter glue (record loop, overlap / ADRP-template / all-records-owned checks), the linker's
     symbolic winner selection, Section-27 provider matching, and encoder/decoder round trips are not
     extracted and are witnessed by T3 (`tests/multi_target/stdlib_xao10_xis_test.aln`) production tests and
@@ -3663,8 +3664,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **406**
-  - **Public Theorems:** **15,138**
-  - **Total Theorems:** **21,729**
+  - **Public Theorems:** **15,139**
+  - **Total Theorems:** **21,730**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
