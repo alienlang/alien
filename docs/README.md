@@ -10,6 +10,7 @@ generated examples under `docs/rendered/` preserve source filenames). Historical
 
 ## Getting Started & Language
 
+- **[Install Alien](install.md)**: Supported hosts, prebuilt tools, SHA-256 verification, source builds and uninstall instructions.
 - **[Language Intro](language-intro.md)**: Highlights, execution and checking continuum, AIR compiler pipeline across 12 canonical targets, runnable walkthroughs, and quickstart.
 - **[Beginner Tutorial](tutorial.md)**: Hands-on 7-lesson Expense Ledger walkthrough in [`examples/tutorial/`](../examples/tutorial/) with live rendered Python, TypeScript, Rust, Go, JS, Erlang, C++, Swift, and Kotlin views.
 - **[Language Guide](language-guide.md)**: Syntax, reader rules, gradual and strict static typing (`--strict-types`), ADTs/structs/exhaustive `match`, 3-layer error handling, affine uniqueness (`!T`), scoped arenas, modules, hygienic macros, and coding best practices.

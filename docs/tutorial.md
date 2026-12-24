@@ -11,7 +11,7 @@ duplicating the reference manual.
 
 ## Prerequisites
 
-- **Build the toolchain once** from the repository root (`make`), or try Alien with zero install in the [Live Browser Playground](https://alienlang.github.io/alien/playground/) (includes a live `S-expr (.aln)` / `Alien-H (.al)` syntax toggle powered by Pure-Alien Wasm32).
+- **[Build the toolchain from source](install.md#build-from-source)** for the repository examples below, or try Alien with zero install in the [Live Browser Playground](https://alienlang.github.io/alien/playground/) (includes a live `S-expr (.aln)` / `Alien-H (.al)` syntax toggle powered by Pure-Alien Wasm32).
 - **Run every lesson automatically:** `make test-tutorial` (executes [`tests/tooling/tutorial_examples_test.aln`](../tests/tooling/tutorial_examples_test.aln), also wired into `make examples`).
 - **Optional writeable braces syntax (Alien-H, `.al`):** Prefer curly braces and infix operators over
   S-expressions? Build the Pure-Alien bidirectional transpiler once (`make build/alien-surface`), convert

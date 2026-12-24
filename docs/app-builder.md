@@ -5,7 +5,7 @@ Build applications in Alien **progressively**: start with a 25-line single-targe
 Every tier is strictly opt-in at the module level: apps that stop at Level 0 or Level 1 pay zero boilerplate and pull in zero warehouse or ML code.
 
 > **Start here, then dive deeper:**
-> [AlienMVC User Guide](mvc.md) · [Verified Privacy Guide](privacy.md) · [AlienDB User Guide](db.md) · [AlienDW User Guide](dw.md) · [Alien-ML User Guide](ml.md) · [AlienTouch Guide](touch.md) · [AlienOS API](os.md)
+> [Install Alien](install.md) | [AlienMVC User Guide](mvc.md) · [Verified Privacy Guide](privacy.md) · [AlienDB User Guide](db.md) · [AlienDW User Guide](dw.md) · [Alien-ML User Guide](ml.md) · [AlienTouch Guide](touch.md) · [AlienOS API](os.md)
 
 ---
 
