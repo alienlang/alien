@@ -1270,7 +1270,7 @@
 (def- unit-bytes-post () -> str
   (cat
     "static int post_ok(int k, int ran, int64_t rc, int64_t n, int buf) {\n"
-    "  int64_t p[5] = {0, 0, 0, 0, -73};\n"
+    "  int64_t p[6] = {0, 0, 0, 0, 0, -73};\n"
     "  if (adm_jni_s_bytes_pre(k, 3, 0, 0, 0, p) != 0) return 0;\n"
     "  int oom = k == 1 || k == 3 ? ADM_ERR_UNKNOWN_OUTCOME : ADM_ERR_CAPACITY_EXCEEDED;\n"
     "  int big = k >= 4 && k <= 7 ? ADM_ERR_CAPACITY_EXCEEDED : ADM_ERR_BAD_RECORD;\n"
@@ -1279,12 +1279,13 @@
     "    if (n < 0 || n > 4194304) want = big;\n"
     "    else if (n > 0 && !buf) want = oom;\n"
     "  }\n"
-    "  int64_t got = adm_jni_s_bytes_post(rc, ran, n, buf, p);\n"
+    "  uint8_t byte = 1; /* The plan checks presence only, even on oversized lengths. */\n"
+    "  int64_t got = adm_jni_s_bytes_post(rc, ran, n, buf ? &byte : NULL, p);\n"
     "  return got == want && p[0] == (ran && k == 5 ? 4194304 : 0) && p[1] == oom && p[2] == big &&\n"
-    "         p[3] == (k == 6 || k == 7 ? 3 : 1) && p[4] == -73;\n"
+    "         p[3] == (k == 6 || k == 7 ? 3 : 1) && p[4] == 0 && p[5] == -73;\n"
     "}\n"
     "static int test_bytes_post(void) {\n"
-    "  CHK(adm_jni_s_bytes_post(0, 1, 0, 1, NULL) == -1, 190);\n"
+    "  CHK(adm_jni_s_bytes_post(0, 1, 0, NULL, NULL) == -1, 190);\n"
     "  CHK(post_ok(0, 0, -16, 0, 0), 191);\n"
     "  CHK(post_ok(0, 1, 1, 0, 1), 192);\n"
     "  CHK(post_ok(0, 1, 0, 4194305, 0), 193);\n"
@@ -1399,21 +1400,32 @@
 (def- unit-c-part3 () -> str
   (cat
     "#include \"adm_core.h\"\n"
-    "static int test_shell_plans(void) {\n"
-    "  int64_t io[3] = {0, 0, 0};\n"
+    "static int ref_bytes_plan(int64_t k, int64_t *plan) {\n"
+    "  if (k < 0 || k > 9) return -1;\n"
     "  static const int64_t fl[10] = {513, 513, 512, 513, 537, 585, 518, 551, 643, 907};\n"
     "  static const int64_t oom[10] = {-11, -14, -11, -14, -11, -11, -11, -11, -11, -11};\n"
     "  static const int64_t ovs[10] = {-2, -2, -2, -2, -11, -11, -11, -11, -2, -2};\n"
+    "  plan[0] = fl[k];\n"
+    "  plan[1] = oom[k];\n"
+    "  plan[2] = ovs[k];\n"
+    "  return 0;\n"
+    "}\n"
+    "static int test_shell_plans(void) {\n"
+    "  int64_t io[5], want[3];\n"
     "  for (int k = 0; k < 10; k++) {\n"
-    "    int64_t pr = adm_jni_s_bytes_plan(k, io);\n"
-    "    if (pr != 0 || io[0] != fl[k] || io[1] != oom[k] || io[2] != ovs[k]) {\n"
+    "    int64_t pr = adm_jni_s_bytes_pre(k, 3, 0, 0, 0, io);\n"
+    "    ref_bytes_plan(k, want);\n"
+    "    if (pr != 0 || memcmp(io, want, sizeof(want))) {\n"
     "      fprintf(stderr, \"PLAN kind=%d got=%lld,%lld,%lld\\n\", k, (long long)io[0], (long long)io[1],\n"
     "              (long long)io[2]);\n"
     "    }\n"
-    "    CHK(pr == 0 && io[0] == fl[k] && io[1] == oom[k] && io[2] == ovs[k], 85);\n"
+    "    CHK(pr == 0 && !memcmp(io, want, sizeof(want)), 85);\n"
     "  }\n"
-    "  CHK(adm_jni_s_bytes_plan(-1, io) == -1 && adm_jni_s_bytes_plan(10, io) == -1, 86);\n"
-    "  CHK(adm_jni_s_bytes_plan(0, NULL) == -1, 87);\n"
+    "  CHK(adm_jni_s_bytes_pre(-1, 3, 0, 0, 0, io) == -1, 86);\n"
+    "  CHK(adm_jni_s_bytes_pre(10, 3, 0, 0, 0, io) == -1, 86);\n"
+    "  CHK(adm_jni_s_bytes_pre(0, 3, 0, 0, 0, NULL) == -1, 87);\n"
+    "  CHK(adm_jni_s_bytes_pre(1, 1, 255, 0, 0, io) == 0 && io[4] == 1, 218);\n"
+    "  CHK(adm_jni_s_bytes_pre(4, 1, -7, 0, 0, io) == 0 && io[4] == -7, 219);\n"
     "  AdmOpenOptsV2 u;\n"
     "  uint8_t *ub = (uint8_t *)&u;\n"
     "  int64_t us = (int64_t)sizeof(u), w[2] = {9, 9};\n"
@@ -1443,15 +1455,13 @@
     "  CHK(adm_jni_s_seal_plan(kw, 160, l3, 0, -1) == -1 && adm_jni_s_seal_plan(kw, 160, l3, -1, 0) == -1, 111);\n"
     "  return 0;\n}\n\n"))
 
-;; Unit test C source part 4: reference models of the pre-Wave-10O adm_jni.c byte-op and open preambles, the
-;; pre-Wave-12P create_db_common heap precheck, and the pre-Wave-13O open plan (built on the independent lib leaf
-;; adm_jni_s_bytes_plan and the legacy_chk modes 3 and 6).
+;; Reference the original byte, heap and open checks using independent byte-plan constants and legacy_chk modes 3 and 6.
 (def- unit-c-part4-ref () -> str
   (cat
     "static int64_t ref_bytes_pre(int64_t kind, int64_t out_len, int64_t role, int64_t x, int64_t y,\n"
     "                             int64_t *plan, int64_t *w) {\n"
     "  *w = 0;\n"
-    "  if (adm_jni_s_bytes_plan(kind, plan) != 0) return -1;\n"
+    "  if (ref_bytes_plan(kind, plan) != 0) return -1;\n"
     "  if (out_len < 0) return -1;\n"
     "  int64_t n = (plan[0] & 4) != 0 ? 3 : 1;\n"
     "  *w = out_len >= n ? n : (out_len > 0);\n"
@@ -1478,9 +1488,10 @@
     "  return pick[(r >> 2) & 15u];\n"
     "}\n"
     "static int chk_bytes_pre(int64_t k, int64_t ol, int64_t ro, int64_t x, int64_t y) {\n"
-    "  int64_t io[4] = {-7, -7, -7, -7}, rp[3] = {-7, -7, -7}, rw = -7;\n"
+    "  int64_t io[5] = {-7, -7, -7, -7, -7}, rp[3] = {-7, -7, -7}, rw = -7;\n"
     "  int64_t got = adm_jni_s_bytes_pre(k, ol, ro, x, y, io), want = ref_bytes_pre(k, ol, ro, x, y, rp, &rw);\n"
-    "  if (got == want && io[3] == rw && (k < 0 || k > 9 || (io[0] == rp[0] && io[1] == rp[1] && io[2] == rp[2]))) {\n"
+    "  int64_t arg = k == 1 ? ro != 0 : ro;\n"
+    "  if (got == want && io[3] == rw && (k < 0 || k > 9 || (!memcmp(io, rp, sizeof(rp)) && io[4] == arg))) {\n"
     "    return 0;\n"
     "  }\n"
     "  fprintf(stderr, \"BYTES PRE k=%lld ol=%lld ro=%lld x=%lld y=%lld got=%lld,%lld want=%lld,%lld\\n\",\n"
@@ -1518,7 +1529,7 @@
   (cat
     (unit-c-part4-ref)
     "static int test_shell_pre(void) {\n"
-    "  int64_t p[4] = { 0 };\n"
+    "  int64_t p[5] = { 0 };\n"
     "  AdmOpenOptsV2 opts;\n"
     "  uint8_t *o = (uint8_t *)&opts;\n"
     "  CHK(adm_jni_s_bytes_pre(2, -2, 0, 0, 0, p) == -1 && p[3] == 0, 211);\n"
@@ -1545,7 +1556,7 @@
     "    CHK(chk_open_pre((k & 3) + 1, ol, a & 3, b & 3, c & 3) == 0, 123);\n"
     "  }\n"
     "  /* Fail-closed edges: NULL io, bad kind/mode, short arrays, and exact width/plan values. */\n"
-    "  int64_t io[4] = {9, 9, 9, 9}, w[2] = {9, 9};\n"
+    "  int64_t io[5] = {9, 9, 9, 9, 9}, w[2] = {9, 9};\n"
     "  AdmOpenOptsV2 u;\n"
     "  uint8_t *ub = (uint8_t *)&u;\n"
     "  CHK(adm_jni_s_bytes_pre(0, 3, 0, 0, 0, NULL) == -1, 206);\n"
@@ -1722,13 +1733,15 @@
     "}\n"
     "static int chk_call_pre(int64_t k, int64_t env, int64_t live, int64_t ol, int64_t arg) {\n"
     "  int64_t io[3] = {-7, -7, -7}, db = -7, w = -7;\n"
-    "  int64_t got = adm_jni_s_call_pre(k, env, live, ol, arg, io);\n"
-    "  int64_t want = ref_call_pre(k, env, live, ol, arg, &db, &w);\n"
+    "  int64_t n = live ? ol : -2;\n"
+    "  int64_t got = adm_jni_s_call_pre(k, env, n, arg, io);\n"
+    "  int64_t want = ref_call_pre(k, env, n >= 0, n, arg, &db, &w);\n"
     "  /* Wave 13V: io[1] is the call plan: a DB pin (0) or shell pin (128), plus the DB-name copy (2) for destroy-db\n"
-    "     alone; io[2] belongs to adm_jni_s_call_post. */\n"
+    "     alone; io[2] supplies the scalar argument until the result map replaces it. */\n"
     "  int64_t plan = k < 0 || k > 10 || db != 0 ? 0 : 128;\n"
     "  if (k == 0) plan |= 2;\n"
-    "  if (got == want && io[0] == w && io[1] == plan && io[2] == -7) return 0;\n"
+    "  int64_t value = want ? -7 : k == 10 ? arg : arg != 0;\n"
+    "  if (got == want && io[0] == w && io[1] == plan && io[2] == value) return 0;\n"
     "  fprintf(stderr, \"CALL PRE k=%lld env=%lld live=%lld ol=%lld arg=%lld \"\n"
     "          \"got=%lld,%lld,%lld want=%lld,%lld,%lld\\n\",\n"
     "          (long long)k, (long long)env, (long long)live, (long long)ol, (long long)arg, (long long)got,\n"
@@ -1754,6 +1767,10 @@
   (cat
     (unit-c-part6-ref)
     "static int test_scalar_call(void) {\n"
+    "  int64_t args[3];\n"
+    "  CHK(adm_jni_s_call_pre(4, 1, 0, 255, args) == 0 && args[2] == 1, 220);\n"
+    "  CHK(adm_jni_s_call_pre(7, 1, 0, 0, args) == 0 && args[2] == 0, 221);\n"
+    "  CHK(adm_jni_s_call_pre(10, 1, 0, 2, args) == 0 && args[2] == 2, 222);\n"
     "  static const int64_t ov[6] = {INT64_MIN, -1, 0, 1, 2, INT64_MAX};\n"
     "  static const int64_t av[7] = {INT32_MIN, -1, 0, 1, 2, 3, INT32_MAX};\n"
     "  static const int64_t rv[6] = {-17, -16, -1, 0, 1, 2};\n"
@@ -1776,16 +1793,16 @@
     "  }\n"
     "  /* Fail-closed edges: NULL io, bad kinds, and exact value/result maps. */\n"
     "  int64_t io[3] = {9, 9, 9};\n"
-    "  CHK(adm_jni_s_call_pre(1, 1, 1, 1, 0, NULL) == -1 && adm_jni_s_call_post(1, 0, 0, NULL) == 0, 154);\n"
-    "  CHK(adm_jni_s_call_pre(11, 1, 1, 1, 0, io) == -1 && io[0] == 0 && io[1] == 0, 155);\n"
-    "  CHK(adm_jni_s_call_pre(-1, 1, 1, 1, 0, io) == -1 && io[0] == 0 && io[1] == 0, 155);\n"
-    "  CHK(adm_jni_s_call_pre(0, 1, 1, 0, 0, io) == 0 && io[0] == 0 && io[1] == 130, 157);\n"
+    "  CHK(adm_jni_s_call_pre(1, 1, 1, 0, NULL) == -1 && adm_jni_s_call_post(1, 0, 0, NULL) == 0, 154);\n"
+    "  CHK(adm_jni_s_call_pre(11, 1, 1, 0, io) == -1 && io[0] == 0 && io[1] == 0, 155);\n"
+    "  CHK(adm_jni_s_call_pre(-1, 1, 1, 0, io) == -1 && io[0] == 0 && io[1] == 0, 155);\n"
+    "  CHK(adm_jni_s_call_pre(0, 1, 0, 0, io) == 0 && io[0] == 0 && io[1] == 130, 157);\n"
     "  io[0] = 2;\n"
     "  CHK(adm_jni_s_call_post(11, 0, 5, io) == 0 && io[0] == 2 && io[1] == -1 && io[2] == -1, 156);\n"
     "  CHK(adm_jni_s_call_post(-1, 0, 5, io) == 0 && io[0] == 2 && io[1] == -1 && io[2] == -1, 156);\n"
-    "  CHK(adm_jni_s_call_pre(10, 0, 0, 0, 2, io) == 0 && io[0] == 0 && io[1] == 0, 157);\n"
-    "  CHK(adm_jni_s_call_pre(6, 1, 1, 1, 0, io) == 0 && io[0] == 2 && io[1] == 0, 157);\n"
-    "  CHK(adm_jni_s_call_pre(2, 1, 1, 5, 0, io) == 0 && io[0] == 1 && io[1] == 128, 157);\n"
+    "  CHK(adm_jni_s_call_pre(10, 0, -2, 2, io) == 0 && io[0] == 0 && io[1] == 0, 157);\n"
+    "  CHK(adm_jni_s_call_pre(6, 1, 1, 0, io) == 0 && io[0] == 2 && io[1] == 0, 157);\n"
+    "  CHK(adm_jni_s_call_pre(2, 1, 5, 0, io) == 0 && io[0] == 1 && io[1] == 128, 157);\n"
     "  CHK(adm_jni_s_call_post(3, 0, -1, io) == 1 && io[0] == INT64_MAX && io[1] == 0 && io[2] == -16, 158);\n"
     "  CHK(adm_jni_s_call_post(9, 0, 0x1FFFFFFFFLL, io) == 0 && io[1] == INT32_MAX, 158);\n"
     "  CHK(adm_jni_s_call_post(9, -1, 3, io) == 0 && io[1] == -1, 158);\n"
@@ -1842,7 +1859,12 @@
              "CALL PRE k=7 env=0 live=0 ol=-9223372036854775808 arg=-2147483648 got=0,0,128 want=0,0,0")
         (vec "(or (< arg 1) (> arg 2))" "(or (< arg 1) (> arg 3))" "150"
              "CALL PRE k=10 env=0 live=0 ol=-9223372036854775808 arg=3 got=0,0,0 want=-1,0,0")
-        (vec "(!= has_env 0) (= live 0)" "(= live 0)" "150"
+        (vec "(if (= kind 1) (if (!= arg 0) 1 0) arg)" "arg" "218" "")
+        (vec "(if (= kind 1) (if (!= arg 0) 1 0) arg)" "(if (!= arg 0) 1 0)" "219" "")
+        (vec "(if (and (!= arg 0) (!= kind 10)) 1 arg)" "arg" "220" "")
+        (vec "(and (!= arg 0) (!= kind 10))" "(!= kind 10)" "221" "")
+        (vec "(and (!= arg 0) (!= kind 10))" "(!= arg 0)" "222" "")
+        (vec "(!= has_env 0) (< out_len 0)" "(< out_len 0)" "150"
              "CALL PRE k=4 env=0 live=0 ol=-9223372036854775808 arg=-2147483648 got=-1,0,128 want=0,0,128")
         (vec "(and (= kind 3) (< v 0))" "(and (= kind 3) (< v -1))" "151"
              "CALL POST k=3 rc=-17 v=-1 w=0 got=0,-1,-17,-16 want=0,9223372036854775807,-17,-16")
@@ -1957,9 +1979,9 @@
         (vec "(u> n 4194304)" "(u> n 4194305)" "193" "" "lib")
         (vec "(u> n 4194304)" "(u>= n 4194304)" "194" "" "lib")
         (vec "(u> n 4194304)" "(> n 4194304)" "195" "" "lib")
-        (vec "(and (!= n 0) (= has_buf 0))" "(= has_buf 0)" "196" "" "lib")
-        (vec "(= has_buf 0)) (ptr-load-i64 io 1)" "(= has_buf 0)) (ptr-load-i64 io 2)" "197" "" "lib")
-        (vec "(and (!= n 0) (= has_buf 0))" "(= n 1)" "198" "" "lib")
+        (vec "(and (!= n 0) (ptr-null? buf))" "(ptr-null? buf)" "196" "" "lib")
+        (vec "(ptr-null? buf)) (ptr-load-i64 io 1)" "(ptr-null? buf)) (ptr-load-i64 io 2)" "197" "" "lib")
+        (vec "(and (!= n 0) (ptr-null? buf))" "(= n 1)" "198" "" "lib")
         (vec "(and (!= ran 0) (!= wipe 0))" "(!= wipe 0)" "199" "" "lib")
         (vec "(!= wipe 0)) 4194304" "(!= wipe 0)) 4194303" "200" "" "lib")
         (vec "(!= ran 0) (!= wipe 0)" "(!= ran 0) (!= n 0) (!= wipe 0)" "201" "" "lib")
