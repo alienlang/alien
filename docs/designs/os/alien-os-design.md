@@ -125,7 +125,7 @@ Fixed-layout records over normal-RAM/wire/IPC byte slices in a Typed Alien-S mod
 
 ## 4. Proposed Verifier Hardening (Phase V1: This PR; Phase V2: Roadmap)
 
-V1 closes two soundness gaps of `alien-ir-verify` ([`docs/internals.md`](../../internals.md)) in new shards `tools/ir_verify/xa_irv_mir_policy.aln` and `tools/ir_verify/xa_irv_tests_policy.aln`.
+V1 closes two soundness gaps of `alien-ir-verify` ([`docs/internals.md`](../../internals.md)) in new shards `tools/ir_verify/xa_irv_mir_policy.aln` and `tests/ir_verify/xa_irv_tests_policy.aln`.
 
 ### 4.1 V1.1 Jump-Table Ordered Slot Manifest & Index-Bounds Verification (`xjtbl_*`)
 
@@ -204,7 +204,7 @@ Measured status ([`bench/alien_os/README.md`](../../../bench/alien_os/README.md#
 
 - **Design & Docs:** `docs/designs/os/alien-os-design.md`, `docs/alien-s.md`, `docs/internals.md` (synced `#L` links, zero em dashes, zero Meta strings).
 - **Typed Alien-S (S1)**, cap 3,000 LOC / 150 fn: `src/air/rt/xa_air_rt_expand.aln` 839 -> ~1,250; `src/air/rt/xa_air_rt.aln` 2,381 -> ~2,470; `src/air/rt/xa_air_rt_link.aln` and `src/be/a64/xa_be_a64_abi.aln` +~5 each.
-- **MIR Verifier (V1)**, cap 3,000 LOC / 150 fn: NEW `tools/ir_verify/xa_irv_mir_policy.aln`, `tools/ir_verify/xa_irv_tests_policy.aln` (<= 700 LOC each); hooks in `xa_irv_mir.aln`, `xa_irv_mir_step.aln`, `xa_irv_selftest.aln`, `src/xa_comp_mod_mprelude.aln`, `Makefile` (`IR_VERIFY_MODULES`).
+- **MIR Verifier (V1)**, cap 3,000 LOC / 150 fn: NEW `tools/ir_verify/xa_irv_mir_policy.aln`, `tests/ir_verify/xa_irv_tests_policy.aln` (<= 700 LOC each); hooks in `xa_irv_mir.aln`, `xa_irv_mir_step.aln`, `xa_irv_selftest.aln`, `src/xa_comp_mod_mprelude.aln`, `Makefile` (`IR_VERIFY_MODULES`).
 - **Native Alien-S OS Tests**, cap 3,000 / 2,000 LOC: `tests/alien_s_os_selftest.aln`, `tests/alien_s/run_alien_s_os_selftest.aln`, `tests/alien_s/alien_s_typed_selftest.aln` (x86-64 AND AArch64 `qemu-aarch64`).
 - **S1 Differential Fuzz**, cap 3,000 LOC: `tests/alien_s_s1_fuzz_test.aln`, `tests/run_alien_s_s1_fuzz.aln`, `tests/alien_s_s1_fuzz_ref.c`; o0/opt/fast-RA ELFs on both targets vs `gcc -O2` + `clang` ASan/UBSan.
 - **S2/P1c Differential Fuzz**, cap 3,000 LOC: `tests/alien_s/alien_s_s2_p1c_fuzz.aln`, `tests/alien_s/run_alien_s_s2_p1c_fuzz.aln`; 2,048 leaves x 16 inputs, o0/opt/fast/peep ELFs vs generated `gcc -O2` and ASan/UBSan oracles, strict MMIO access counts, transitive sync call effects, `S2P1C_MUTANT` mutation-score mode.
