@@ -1043,7 +1043,7 @@
             (xa-air-rt-s-expr-b1 x op exp-ty env fs)))
          (at-unchecked
           (if (xa-air-rt-s-form-p x 3)
-            (let* ((sl (xa-air-rt-s-slice (nth 1 x) env)) (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs)))
+            (let* ((sl (xa-fs-s3-no-unchecked (xa-air-rt-s-slice (nth 1 x) env) (nth 1 x))) (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs)))
               (cons 'i64 (list 'zext 'i64 (list 'load 'i8 (car sl) idx))))
             (xa-air-rt-s-expr-b1 x op exp-ty env fs)))
          (field-get
@@ -1080,6 +1080,7 @@
             (xa-air-rt-s-expr-b1 x op exp-ty env fs)))
          (else
           (cond
+            ((xa-fs-s3-expr-op-p op) (xa-fs-s3-expand-expr x env fs))
             ((xa-air-rt-s-fp-expr-op-p op) (xa-air-rt-s-expand-fp-expr x env fs))
             ((xa-air-rt-s-isa-expr-p op) (cons 'i64 (xa-air-rt-s-expand-isa-expr x env fs)))
             ((xa-air-rt-s-syscall-op-p op) (cons 'i64 (xa-air-rt-s-expand-syscall x op env fs)))
@@ -1733,6 +1734,7 @@
          (if (fx= n 1) (list (list 'fence (cond ((eq op 'fence-acq) 'io-acq) ((eq op 'fence-rel) 'io-rel) (t 'io-seq))) fs nil brk)
            (error "Alien-S: unsupported statement or wrong operand count")))
         (else (cond ((xa-air-rt-s-fp-stmt-op-p op) (xa-air-rt-s-expand-fp-stmt x env fs brk))
+                    ((xa-fs-s3-stmt-op-p op) (xa-fs-s3-expand-stmt x env fs brk))
                     ((xa-air-rt-s-isa-stmt-p op) (list (xa-air-rt-s-expand-isa-stmt x env fs) fs nil brk))
                     (t (error "Alien-S: unsupported statement or wrong operand count"))))))))
 
@@ -2546,7 +2548,7 @@
              (ret-ty (nth 1 info))
              (kinds (nth 2 info))
              (_isr (if (and (xa-sb-get-val "xa-s-isr" env) (not callee-isr))
-                     (error (cat "Alien-S: ISR leaf cannot call non-ISR leaf " cnm)) t))
+                     (error (cat "Alien-S: ISR leaf cannot call non-ISR leaf " cnm)) (xa-fs-s3-check-isr-args callee-isr args env cnm)))
              (syncs (xa-sb-get-val "xa-s-syncs" env))
              (sync-p (eq (xa-sb-get-val cnm syncs) 'sync))
              (op (cond
@@ -2564,7 +2566,7 @@
          (error "Alien-S: expected (struct-layout ...), (const-table ...), (const-bytes ...), or (def ...) in module"))
         ((eq (car f) 'struct-layout)
          (xa-air-rt-s-scan-mod (cdr forms) (xa-air-rt-s-parse-struct f stbl) ftbl edges defs names))
-        ((or (eq (car f) 'const-table) (eq (car f) 'const-bytes))
+        ((or (eq (car f) 'const-table) (eq (car f) 'const-bytes) (xa-fs-s3-decl-p f))
          (xa-air-rt-s-scan-mod (cdr forms) stbl ftbl edges defs names))
         ((and (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (xa-list-len f) 6)
               (xa-air-proper-list-p (nth 2 f)) (eq (nth 3 f) '->) (xa-air-rt-s-scalar-ty-p (nth 4 f)))
@@ -2580,7 +2582,7 @@
              (xa-sb-put nm dep edges) (cons f defs) (cons nm names))))
         (t (error "Alien-S: expected (struct-layout ...), (const-table ...), (const-bytes ...), or (def name (params...) -> i64|u64|f32|f64 ...) in module"))))))
 ;; Expands a typed Alien-S leaf with explicit struct-layout, sibling-leaf, rodata, and `-Os` tables into a noguard routine form.
-(def- xa-air-rt-s-expand-in (form stbl ftbl syncs ctbl lmap opt-size allow-sys)
+(def- xa-air-rt-s-expand-in (form stbl ftbl syncs ctbl lmap opt-size allow-sys sctx)
   (if (not (and (pairp form) (xa-air-proper-list-p form) (fx>= (xa-list-len form) 6)
                 (or (eq (car form) 'def) (eq (car form) 'def-))
                 (xa-air-proper-list-p (nth 2 form)) (eq (nth 3 form) '->) (xa-air-rt-s-scalar-ty-p (nth 4 form))))
@@ -2599,9 +2601,9 @@
            (env3a (if isr-p (xa-sb-put "xa-s-isr" t env2a) env2a))
            (env3 (if opt-size (xa-sb-put "xa-s-opt-size" opt-size env3a) env3a))
            (_lbchk (xa-air-rt-s-scan-lbufs src env3 0))
-           (hro (if (and (null ctbl) (null lmap))
-                  (list env3 nil nil)
-                  (xa-air-rt-s-hoist-ro-scan src ctbl lmap env3 nil nil (map))))
+           (hro (xa-fs-s3-hoist src sctx (if (and (null ctbl) (null lmap))
+                                           (list env3 nil nil)
+                                           (xa-air-rt-s-hoist-ro-scan src ctbl lmap env3 nil nil (map)))))
            (env (nth 0 hro))
            (fs0 (nth 1 hro))
            (ro-binds (nth 2 hro))
@@ -2620,16 +2622,18 @@
       ;; Module leaves use the raw scalar ABI. Standalone runtime leaves keep Alien's multiple-value protocol.
       (append (list 'routine name (nth 1 p) '-> (list ret-ty) rattrs) stmts))))
 ;; Expands a single standalone typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form.
-(def xa-air-rt-s-expand (form) (xa-air-rt-s-expand-in form nil nil nil nil nil nil nil))
+(def xa-air-rt-s-expand (form) (xa-air-rt-s-expand-in form nil nil nil nil nil nil nil nil))
 ;; Expands all def forms in a scanned module into routine ASTs in declaration order.
-(def- xa-air-rt-s-expand-defs (defs stbl ftbl syncs ctbl lmap opt-size allow-sys acc)
+(def- xa-air-rt-s-expand-defs (defs stbl ftbl syncs ctbl lmap opt-size allow-sys sctx acc)
   (if (null defs)
     (reverse acc)
-    (xa-air-rt-s-expand-defs (cdr defs) stbl ftbl syncs ctbl lmap opt-size allow-sys
-      (cons (xa-air-rt-s-expand-in (car defs) stbl ftbl syncs ctbl lmap opt-size allow-sys) acc))))
-;; Expand a native Typed Alien-S module with driver-validated syscall permission and size policy.
-(def xa-air-rt-s-expand-mod-native (forms opt-size allow-sys)
-  (let* ((ro (xa-air-rt-s-collect-rodata forms))
+    (xa-air-rt-s-expand-defs (cdr defs) stbl ftbl syncs ctbl lmap opt-size allow-sys sctx
+      (cons (xa-air-rt-s-expand-in (car defs) stbl ftbl syncs ctbl lmap opt-size allow-sys sctx) acc))))
+;; Expands a typed Alien-S module with driver-validated syscall permission and freestanding static context `sctx`.
+(def xa-air-rt-s-expand-mod-st (forms opt-size allow-sys sctx)
+  (let* ((_st (if (and (null sctx) (xa-fs-s3-has-statics-p forms))
+                (error "Alien-S: static-buf/static-data/static-i64/static-u32 require the freestanding Typed Alien-S compiler") t))
+         (ro (xa-air-rt-s-collect-rodata forms))
          (ctbl (nth 1 ro))
          (lmap (nth 2 ro))
          (sc (xa-air-rt-s-scan-mod forms (map) (map) (map) nil nil))
@@ -2638,8 +2642,11 @@
          (edges (nth 2 sc))
          (defs (nth 3 sc))
          (names (nth 4 sc))
-         (syncs (xa-air-rt-s-check-dag names edges (map))))
-    (xa-air-rt-s-expand-defs defs stbl ftbl syncs ctbl lmap opt-size allow-sys nil)))
+         (syncs (xa-air-rt-s-check-dag names edges (map)))
+         (sctx1 (xa-fs-s3-with-psums sctx defs ftbl)))
+    (xa-air-rt-s-expand-defs defs stbl ftbl syncs ctbl lmap opt-size allow-sys sctx1 nil)))
+;; Expand a native Typed Alien-S module with driver-validated syscall permission and size policy.
+(def xa-air-rt-s-expand-mod-native (forms opt-size allow-sys) (xa-air-rt-s-expand-mod-st forms opt-size allow-sys nil))
 ;; Expand without a native syscall capability (used by proof extraction and runtime leaves).
 (def xa-air-rt-s-expand-mod-opts (forms opt-size) (xa-air-rt-s-expand-mod-native forms opt-size nil))
 ;; Expands a typed Alien-S module containing `struct-layout`, `const-table`, `const-bytes`, and `def` leaves.

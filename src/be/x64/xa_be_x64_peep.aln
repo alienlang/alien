@@ -2,10 +2,7 @@
 ;;; Shard of the x86-64 AIR-L backend kit (src/be/x64/xa_be_x64.aln holds the module overview and shard list);
 ;;; pure Stage-0, xa-be-x64- namespace.
 
-;;; ============================================================================
-;;; 8. Public Compilation API (compile-fn & compile-mod)
-;;; ============================================================================
-
+;;; ---- 8. Public Compilation API (compile-fn & compile-mod) ----
 ;; Return true if GPR `r` appears as destination or source in register-copy alist `al`.
 (def- xa-be-x64-peep-al-has-copy-p (r al)
   (cond ((null al) nil) ((or (fx= (car (car al)) r) (fx= (cdr (car al)) r)) t) (t (xa-be-x64-peep-al-has-copy-p r (cdr al)))))
@@ -877,7 +874,7 @@
           (xa-be-x64-peep-run-ex-u r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m (list 'test-rr a b) back-m edge-cm (cons ins acc))))))
     (15
      (let* ((r (cadr ins)) (lbl (nth 2 ins))
-            (fold (and (pairp r1) (fx= (car (car r1)) 2) (fx= (nth 1 (car r1)) r) (fx= (nth 2 (car r1)) r) (fx= (nth 3 (car r1)) 0)))
+            (fold (and (pairp r1) (fx= (car (car r1)) 2) (fx= (nth 1 (car r1)) r) (fx= (nth 2 (car r1)) r) (fx= (nth 3 (car r1)) 0) (not (xa-fs-s3-nofold-lbl-p lbl))))
             (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy r copy-m nil)))
             (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and r and-m nil)))
             (sm1 (xa-be-x64-peep-al-xfer-slot-reg r copy-m slot-m))

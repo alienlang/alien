@@ -334,8 +334,8 @@
 (def xwt-cases () -> list
   (xwt-flat (list (xwt-cases-obj) (xwt-cases-sym) (xwt-cases-decode) (xwt-cases-frame) (xwt-cases-data) (xwt-cases-stack)
                   (xwt-cases-merge) (xwt-cases-merge-b) (xwt-cases-reach) (xwt-cases-gates) (xwt-cases-trap-budget)
-                  (xwt-cases-def-trap) (xwt-cases-def-trap-neg) (xwt-cases-bulk) (xwt-cases-linked) (xwt-cases-limits)
-                  (xwt-cases-names))
+                  (xwt-cases-def-trap) (xwt-cases-def-trap-neg) (xwt-cases-bulk) (xwt-cases-r4) (xwt-cases-r5)
+                  (xwt-cases-r6-h1) (xwt-cases-r6-h2) (xwt-cases-linked) (xwt-cases-limits) (xwt-cases-names))
             nil))
 
 ;; Symbol-binding cases: `BINDING_WEAK` and `WASM_SYM_EXPORTED` are rejected on every symbol kind.
@@ -661,6 +661,36 @@
       (vec "obj undefined data symbol with addend -1 (negstore.o)" (xwt-obj-undef-data -1) ext "undefined data symbol x is forbidden")
       (vec "obj undefined data symbol with addend 0" (xwt-obj-undef-data 0) ext "undefined data symbol x is forbidden")
       (vec "obj undefined data symbol without --allow-extern-c" (xwt-obj-undef-data 0) nil "undefined data symbol x is forbidden")
+      (vec "obj __heap_base value read (wasm-heap-base)" (xwt-obj-heap-base (list 65 (vec 4 0 3 0) 173 11) 16) nil nil)
+      (vec "obj store through __heap_base" (xwt-obj-heap-base (list 65 (vec 4 0 3 0) 65 0 54 2 0 66 7 11) 16) nil
+           "memory access through undefined data symbol __heap_base")
+      (vec "obj load through __heap_base + 0 (i32.add)" (xwt-obj-heap-base (list 65 (vec 4 0 3 0) 65 0 106 41 3 0 11) 16) nil
+           "memory access through undefined data symbol __heap_base")
+      (vec "obj load through __heap_base | 0 (i32.or)" (xwt-obj-heap-base (list 65 (vec 4 0 3 0) 65 0 114 41 3 0 11) 16) nil
+           "memory access through undefined data symbol __heap_base")
+      (vec "obj load through __heap_base extend+wrap" (xwt-obj-heap-base (list 65 (vec 4 0 3 0) 173 167 41 3 0 11) 16) nil
+           "memory access through undefined data symbol __heap_base")
+      (vec "obj load through __heap_base local.set/get" (xwt-obj-heap-base (list 65 (vec 4 0 3 0) 33 0 32 0 41 3 0 11) 16) nil
+           "memory access through undefined data symbol __heap_base")
+      (vec "obj load through __heap_base local.tee/get" (xwt-obj-heap-base (list 65 (vec 4 0 3 0) 34 0 26 32 0 41 3 0 11) 16) nil
+           "memory access through undefined data symbol __heap_base")
+      (vec "obj load through __heap_base select" (xwt-obj-heap-base (list 65 (vec 4 0 3 0) 65 0 32 0 27 41 3 0 11) 16) nil
+           "memory access through undefined data symbol __heap_base")
+      (vec "obj load through __heap_base loop back-edge local"
+           (xwt-obj-heap-base (list 3 64 32 0 41 3 0 26 65 (vec 4 0 3 0) 33 0 32 0 13 0 11 66 7 11) 16) nil
+           "memory access through undefined data symbol __heap_base")
+      (vec "obj load through __heap_base returned from callee"
+           (xwt-obj (list 65 (vec 4 0 3 0) 173 11)
+                    (xwt-framed-with (list 65 0 16 (vec 0 0 0) 167 41 3 0 33 1 32 0 65 32 106 36 (xwt-gsp) 32 1 11))
+                    nil (list (append (list 1 16) (xwt-name "__heap_base"))) 0 (xwt-feats-base) nil 2) nil
+           "memory access through undefined data symbol __heap_base")
+      (vec "obj store through rodata + 0 (i32.add)"
+           (xwt-obj-ro (list 65 (vec 4 0 3) 65 0 106 65 5 54 2 0 66 7 11)) nil
+           "read-only data symbol ro")
+      (vec "obj __heap_base with a nonzero addend" (xwt-obj-heap-base (list 65 (vec 4 0 3 8) 173 11) 16) nil
+           "relocation against undefined data symbol __heap_base")
+      (vec "obj hidden __heap_base import" (xwt-obj-heap-base (list 65 (vec 4 0 3 0) 173 11) 20) nil
+           "undefined data symbol __heap_base is forbidden")
       (vec "obj unrelocated block type index" (xwt-obj-leaf (list 65 0 2 1 11 26 66 7 11)) nil "lack relocations")
       (vec "obj unrelocated padded block type index" (xwt-obj-leaf (list 65 0 2 (vec 99 1 0) 11 26 66 7 11)) nil "lack relocations")
       (vec "obj R_WASM_TYPE_INDEX_LEB block type index" (xwt-obj-leaf (list 65 0 2 (vec 6 1 1) 11 26 66 7 11)) nil nil)
@@ -825,6 +855,11 @@
   (xwt-obj (list 65 (vec 4 0 3 ad) 65 0 54 2 0 66 7 11) (xwt-framed-items) nil (list (append (list 1 16) (xwt-name "x"))) 0
            (xwt-feats-base) nil 2))
 
+;; Object whose leaf body `leaf` relocates `R_WASM_MEMORY_ADDR_SLEB` against undefined data symbol 3 `__heap_base` with
+;; symbol flags `fl` (16 = plain undefined import).
+(def- xwt-obj-heap-base ((leaf list) (fl i64)) -> str
+  (xwt-obj leaf (xwt-framed-items) nil (list (append (list 1 fl) (xwt-name "__heap_base"))) 0 (xwt-feats-base) nil 2))
+
 ;; `n` copies of byte `x` prepended onto `acc`.
 (def- xwt-rep ((x i64) (n i64) (acc list)) -> list
   (if (fx<= n 0) acc (xwt-rep x (fx- n 1) (cons x acc))))
@@ -874,6 +909,369 @@
     (vec "linked 1000 parameters + 49001 locals" (xwt-wide 1000 0 1 49001) nil "function declares more than 50000 locals")
     (vec "linked 1000 parameters + 49000 locals" (xwt-wide 1000 0 1 49000) nil nil)
     (vec "linked 4000 functions with 1000 parameters" (xwt-wide 1000 1 4000 0) nil nil)))
+
+;; Helper building a multi-function relocatable object with optional mutable i32 global `slot` (`has-glob`, global 1)
+;; and either `__heap_base` (`ro-p` nil) or `.rodata.ro` (`ro-p` t). For `n` functions: fn syms are `0..n-1`, SP is
+;; sym `n`, data sym (`__heap_base`/`ro`) is sym `n+1`, and (when `has-glob`) global `slot` is sym `n+2`.
+(def- xwt-obj-r4-fns ((bodies list) (ftys list) (ro-p bool) (has-glob bool) (xtypes list) (xfeats list)) -> str
+  (let* ((cr (xwt-code bodies 0 t))
+         (mem (append (xwt-name "env") (append (xwt-name "__linear_memory") (list 2 0 1))))
+         (sp (append (xwt-name "env") (append (xwt-name "__stack_pointer") (list 3 127 1))))
+         (fsyms (xwt-r4-fsyms 0 (xwt-len bodies) nil))
+         (dsym (if ro-p (append (list 1 2) (append (xwt-name "ro") (list 0 0 8)))
+                 (append (list 1 16) (xwt-name "__heap_base"))))
+         (tail-syms (if has-glob (list (list 2 16 0) dsym (append (list 2 2 1) (xwt-name "slot")))
+                      (list (list 2 16 0) dsym)))
+         (syms (xwt-vec (append fsyms tail-syms)))
+         (si (append (list 1) (append (xwt-name ".rodata.ro") (list 0 0))))
+         (xlink (if ro-p (append (list 5) (append (xwt-uleb (xwt-len si)) si)) nil))
+         (tlist (append (list (list 96 0 1 126) (list 96 1 127 1 127) (list 96 0 0)) xtypes))
+         (feats (append (xwt-feats-base) xfeats))
+         (ci (if has-glob 4 3)))
+    (xwt-module
+      (xwt-drop-nil
+        (list (xwt-sec 1 (xwt-vec tlist))
+              (xwt-sec 2 (xwt-vec (list mem sp)))
+              (xwt-sec 3 (cons (xwt-len ftys) ftys))
+              (if has-glob (xwt-sec 6 (list 1 127 1 65 0 11)) nil)
+              (xwt-sec 10 (at cr 0))
+              (if ro-p (xwt-sec 11 (xwt-vec (list (list 0 65 0 11 8 1 2 3 4 5 6 7 8)))) nil)
+              (xwt-custom "linking" (append (list 2 8) (append (xwt-uleb (xwt-len syms)) (append syms xlink))))
+              (xwt-custom "reloc.CODE" (append (list ci) (append (xwt-uleb (xwt-len (at cr 1))) (xwt-relocs (at cr 1) nil))))
+              (xwt-custom "target_features" (xwt-vec feats)))
+        nil))))
+
+;; Function symbol entries `f0 .. fn-1` (first `n-1` local, last global).
+(def- xwt-r4-fsyms ((i i64) (n i64) (acc list)) -> list
+  (if (fx>= i n) (reverse acc)
+    (xwt-r4-fsyms (fx+ i 1) n (cons (append (list 0 (if (fx= (fx+ i 1) n) 0 2)) (append (xwt-uleb i) (xwt-name (cat "f" (str i))))) acc))))
+
+;; Repeat byte `v` `n` times.
+(def- xwt-rep ((v i64) (n i64) (acc list)) -> list
+  (if (fx<= n 0) acc (xwt-rep v (fx- n 1) (cons v acc))))
+
+;; Build `n` `i32.const 0` instructions (`65 0` repeated `n` times).
+(def- xwt-zeros ((n i64) (acc list)) -> list
+  (if (fx<= n 0) acc (xwt-zeros (fx- n 1) (cons 65 (cons 0 acc)))))
+
+;; Build a 35-function acyclic call chain object `f0 -> f1 -> ... -> f34` (tests bottom-up convergence in 1 pass).
+(def- xwt-obj-chain35 ((i i64) (n i64) (bds list) (ftys list)) -> str
+  (if (fx>= i n)
+    (xwt-obj-r4-fns (reverse bds) (reverse ftys) nil nil nil nil)
+    (let ((body (if (fx= (fx+ i 1) n)
+                  (list 32 0 11)
+                  (list 32 0 16 (vec 0 (fx+ i 1) (fx+ i 1)) 11))))
+      (xwt-obj-chain35 (fx+ i 1) n (cons (vec (list 0) body) bds) (cons 1 ftys)))))
+
+;; Build a single-function body containing `n` sequential back-edge re-entering loops (tests per-loop budget).
+(def- xwt-loops70 ((n i64) (acc list)) -> list
+  (if (fx<= n 0) (append acc (list 32 1 11))
+    (xwt-loops70 (fx- n 1) (append (list 3 64 32 0 33 1 32 0 13 0 11) acc))))
+
+;; R4 regressions: `v128.load*_lane` provenance (C2), loop param `pmask` back-edge (H2), global.set param provenance
+;; (H3), `call_indirect`/`return_call_indirect`/foreign import args (H4), param index >= 61 (M1), reverse-order
+;; interprocedural and loop-carried double relocation (M2), and 35-fn chain + 70-loop stateless precision (M3).
+(def- xwt-cases-r4 () -> list
+  (let* ((fp (list "--allow-fp-simd"))
+         (sm (list "--allow-static-mut"))
+         (ext (list "--allow-extern-c" "none"))
+         (puts-fl (list "--allow-extern-c" "puts:i32->i32"))
+         (simd-f (list (cons 43 (xwt-name "simd128"))))
+         (mv-f (list (cons 43 (xwt-name "multivalue"))))
+         (tc-f (list (cons 43 (xwt-name "tail-call"))))
+         (d1 (vec 4 0 2 0)) (d2 (vec 4 0 3 0)) (d3 (vec 4 0 4 0))
+         (gl2 (vec 7 1 4)) (gl3 (vec 7 1 5))
+         (cl0 (vec 0 0 0)) (cl1 (vec 0 1 1))
+         (ty66 (append (list 96 66) (append (xwt-rep 127 66 nil) (list 1 127))))
+         (args65 (xwt-zeros 65 nil))
+         (ci-imp (list (vec "env" "__indirect_function_table" 1 (list 112 0 1))))
+         (ci-si (append (list 1) (append (xwt-name ".rodata.ro") (list 0 0))))
+         (ci-ro (xwt-obj-d (list 65 (vec 4 0 4) 65 0 17 (vec 6 1 0) (vec 20 0 3) 26 66 7 11) (xwt-framed-items)
+                           ci-imp (list (list 5 16 0) (append (list 1 2) (append (xwt-name "ro") (list 0 0 8)))) 0
+                           (xwt-feats-base) (append (list 5) (append (xwt-uleb (xwt-len ci-si)) ci-si)) 2
+                           (list (list 0 65 0 11 8 1 2 3 4 5 6 7 8)) nil nil))
+         (rci-hb (xwt-obj-d (list 65 (vec 4 0 4 0) 65 0 19 (vec 6 1 0) (vec 20 0 3) 11) (xwt-framed-items)
+                            ci-imp (list (list 5 16 0) (append (list 1 16) (xwt-name "__heap_base"))) 0
+                            (append (xwt-feats-base) tc-f) nil 2 nil nil nil))
+         (imp-ro (xwt-obj-d (list 65 (vec 4 0 4) 16 (vec 0 0 3) 26 66 7 11) (xwt-framed-items)
+                            (list (vec "env" "puts" 0 (list 1)))
+                            (list (list 0 16 0) (append (list 1 2) (append (xwt-name "ro") (list 0 0 8)))) 0
+                            (xwt-feats-base) (append (list 5) (append (xwt-uleb (xwt-len ci-si)) ci-si)) 2
+                            (list (list 0 65 0 11 8 1 2 3 4 5 6 7 8)) nil nil))
+         (hb-msg "memory access through undefined data symbol __heap_base")
+         (ro-msg "read-only data symbol ro")
+         (dbl-msg "double-relocate one access"))
+    (list
+      (vec "obj C2 v128.load8_lane preserves __heap_base provenance"
+           (xwt-obj-r4-fns (list (vec (list 0) (list 65 0 65 d1 253 17 253 84 0 0 0 253 27 1 40 2 0 173 11)))
+                           (list 0) nil nil nil simd-f)
+           fp hb-msg)
+      (vec "obj C2 v128.load32_lane preserves .rodata provenance into store"
+           (xwt-obj-r4-fns (list (vec (list 0) (list 65 0 65 d1 253 17 253 86 2 0 0 253 27 1 65 1 54 2 0 66 7 11)))
+                           (list 0) t nil nil simd-f)
+           fp ro-msg)
+      (vec "obj H2 loop param back-edge carrying __heap_base param"
+           (xwt-obj-r4-fns (list (vec (list 1 1 127) (list 65 0 3 (vec 6 1 1) 34 1 40 2 0 26 32 0 32 1 69 13 0 11 11))
+                                 (vec (list 0) (list 65 d2 16 cl0 173 11)))
+                           (list 1 0) nil nil nil mv-f)
+           nil "carried into loop parameters by a back-edge")
+      (vec "obj H2 loop param back-edge carrying .rodata param"
+           (xwt-obj-r4-fns (list (vec (list 1 1 127) (list 65 0 3 (vec 6 1 1) 34 1 65 1 54 2 0 32 0 32 1 69 13 0 11 11))
+                                 (vec (list 0) (list 65 d2 16 cl0 173 11)))
+                           (list 1 0) t nil nil mv-f)
+           nil "carried into loop parameters by a back-edge")
+      (vec "obj H3 same-fn global.set __heap_base param -> load"
+           (xwt-obj-r4-fns (list (vec (list 0) (list 32 0 36 gl2 35 gl2 40 2 0 11))
+                                 (vec (list 0) (list 65 d2 16 cl0 173 11)))
+                           (list 1 0) nil t nil nil)
+           sm hb-msg)
+      (vec "obj H3 same-fn global.set .rodata param -> store"
+           (xwt-obj-r4-fns (list (vec (list 0) (list 32 0 36 gl2 35 gl2 65 1 54 2 0 65 0 11))
+                                 (vec (list 0) (list 65 d2 16 cl0 173 11)))
+                           (list 1 0) t t nil nil)
+           sm ro-msg)
+      (vec "obj H3 cross-fn global.set __heap_base param -> reader load"
+           (xwt-obj-r4-fns (list (vec (list 0) (list 32 0 36 gl3 65 0 11))
+                                 (vec (list 0) (list 35 gl3 40 2 0 173 11))
+                                 (vec (list 0) (list 65 d3 16 cl0 26 16 cl1 11)))
+                           (list 1 0 0) nil t nil nil)
+           sm hb-msg)
+      (vec "obj H3 cross-fn global.set .rodata param -> reader store"
+           (xwt-obj-r4-fns (list (vec (list 0) (list 32 0 36 gl3 65 0 11))
+                                 (vec (list 0) (list 35 gl3 65 1 54 2 0 66 7 11))
+                                 (vec (list 0) (list 65 d3 16 cl0 26 16 cl1 11)))
+                           (list 1 0 0) t t nil nil)
+           sm ro-msg)
+      (vec "obj H4 call_indirect with .rodata arg" ci-ro ext ro-msg)
+      (vec "obj H4 return_call_indirect with __heap_base arg" rci-hb ext hb-msg)
+      (vec "obj H4 foreign import with .rodata arg" imp-ro puts-fl ro-msg)
+      (vec "obj M1 param index 65 __heap_base deref"
+           (xwt-obj-r4-fns (list (vec (list 0) (list 32 65 40 2 0 11))
+                                 (vec (list 0) (append args65 (list 65 d2 16 cl0 173 11))))
+                           (list 3 0) nil nil (list ty66) nil)
+           nil hb-msg)
+      (vec "obj M1 param index 65 .rodata store"
+           (xwt-obj-r4-fns (list (vec (list 0) (list 32 65 65 1 54 2 0 65 0 11))
+                                 (vec (list 0) (append args65 (list 65 d2 16 cl0 173 11))))
+                           (list 3 0) t nil (list ty66) nil)
+           nil ro-msg)
+      (vec "obj M2 reverse-order callee-return double relocation"
+           (xwt-obj-r4-fns (list (vec (list 0) (list 65 0 16 cl1 40 2 (vec 3 0 3 0) 173 11))
+                                 (vec (list 0) (list 65 d2 11)))
+                           (list 0 1) t nil nil nil)
+           nil dbl-msg)
+      (vec "obj M2 reverse-order caller-param double relocation"
+           (xwt-obj-r4-fns (list (vec (list 0) (list 32 0 40 2 (vec 3 0 3 0) 11))
+                                 (vec (list 0) (list 65 d2 16 cl0 173 11)))
+                           (list 1 0) t nil nil nil)
+           nil dbl-msg)
+      (vec "obj M2 loop-carried double relocation"
+           (xwt-obj-r4-fns (list (vec (list 1 1 127) (list 3 64 32 0 40 2 (vec 3 0 2 0) 26 65 d1 33 0 32 0 13 0 11 66 7 11)))
+                           (list 0) t nil nil nil)
+           nil dbl-msg)
+      (vec "obj M3 35-function acyclic call chain passes" (xwt-obj-chain35 0 35 nil nil) nil nil)
+      (vec "obj M3 70-loop function passes"
+           (xwt-obj-r4-fns (list (vec (list 1 1 127) (xwt-loops70 70 nil))) (list 1) nil nil nil nil)
+           nil nil))))
+
+;; Helper building a single-function relocatable object with an 8-byte `.data.st` or `.bss.st` static symbol (sym 2)
+;; and optional mutable i32 global `slot` (global 1, sym 3).
+(def- xwt-obj-r5-static ((body vec) (fty i64) (seg-nm str) (has-glob bool) (xtypes list) (xfeats list)) -> str
+  (let* ((cr (xwt-code (list body) 0 t))
+         (mem (append (xwt-name "env") (append (xwt-name "__linear_memory") (list 2 0 1))))
+         (sp (append (xwt-name "env") (append (xwt-name "__stack_pointer") (list 3 127 1))))
+         (fsym (append (list 0 0 0) (xwt-name "f0")))
+         (dsym (append (list 1 2) (append (xwt-name "st") (list 0 0 8))))
+         (tail-syms (if has-glob (list (list 2 16 0) dsym (append (list 2 2 1) (xwt-name "slot")))
+                      (list (list 2 16 0) dsym)))
+         (syms (xwt-vec (cons fsym tail-syms)))
+         (si (append (list 1) (append (xwt-name seg-nm) (list 0 0))))
+         (xlink (append (list 5) (append (xwt-uleb (xwt-len si)) si)))
+         (tlist (append (list (list 96 0 1 126) (list 96 1 127 1 126) (list 96 1 127 1 127)) xtypes))
+         (feats (append (xwt-feats-base) xfeats))
+         (ci (if has-glob 4 3)))
+    (xwt-module
+      (xwt-drop-nil
+        (list (xwt-sec 1 (xwt-vec tlist))
+              (xwt-sec 2 (xwt-vec (list mem sp)))
+              (xwt-sec 3 (list 1 fty))
+              (if has-glob (xwt-sec 6 (list 1 127 1 65 0 11)) nil)
+              (xwt-sec 10 (at cr 0))
+              (xwt-sec 11 (xwt-vec (list (list 0 65 0 11 8 0 0 0 0 0 0 0 0))))
+              (xwt-custom "linking" (append (list 2 8) (append (xwt-uleb (xwt-len syms)) (append syms xlink))))
+              (xwt-custom "reloc.CODE" (append (list ci) (append (xwt-uleb (xwt-len (at cr 1))) (xwt-relocs (at cr 1) nil))))
+              (xwt-custom "target_features" (xwt-vec feats)))
+        nil))))
+
+;; R5 Astra H1 regressions: identity-preserving provenance transfers (`local.set`/`local.tee`/`local.get`,
+;; `global.set`/`global.get`, `select`, `loop` params) must preserve exact offset/width bounds on `.data` and `.bss`
+;; static symbols (8-byte load at offset +4 of an 8-byte symbol is rejected; in-bounds controls pass).
+(def- xwt-cases-r5 () -> list
+  (let* ((sm (list "--allow-static-mut"))
+         (mv-f (list (cons 43 (xwt-name "multivalue"))))
+         (st-r (vec 4 0 2 0))
+         (gl-r (vec 7 1 3))
+         (oob "overruns data symbol st"))
+    (list
+      (vec "obj R5 H1 .data local.set/get i64.load offset=4 OOB"
+           (xwt-obj-r5-static (vec (list 1 1 127) (list 65 st-r 33 0 32 0 41 3 4 11)) 0 ".data.st" nil nil nil)
+           sm oob)
+      (vec "obj R5 H1 .bss local.set/get i64.load offset=4 OOB"
+           (xwt-obj-r5-static (vec (list 1 1 127) (list 65 st-r 33 0 32 0 41 3 4 11)) 0 ".bss.st" nil nil nil)
+           sm oob)
+      (vec "obj R5 H1 .data local.tee/get i64.load offset=4 OOB"
+           (xwt-obj-r5-static (vec (list 1 1 127) (list 65 st-r 34 0 26 32 0 41 3 4 11)) 0 ".data.st" nil nil nil)
+           sm oob)
+      (vec "obj R5 H1 .data global.set/get i64.load offset=4 OOB"
+           (xwt-obj-r5-static (vec (list 0) (list 65 st-r 36 gl-r 35 gl-r 41 3 4 11)) 0 ".data.st" t nil nil)
+           sm oob)
+      (vec "obj R5 H1 .data select i64.load offset=4 OOB"
+           (xwt-obj-r5-static (vec (list 0) (list 65 st-r 32 0 32 0 27 41 3 4 11)) 1 ".data.st" nil nil nil)
+           sm oob)
+      (vec "obj R5 H1 .data loop param i64.load offset=4 OOB"
+           (xwt-obj-r5-static (vec (list 0) (list 65 st-r 3 (vec 6 1 1) 41 3 4 11 11)) 0 ".data.st" nil nil mv-f)
+           sm oob)
+      (vec "obj R5 H1 .data local.set/get i64.load offset=0 in-bounds control"
+           (xwt-obj-r5-static (vec (list 1 1 127) (list 65 st-r 33 0 32 0 41 3 0 11)) 0 ".data.st" nil nil nil)
+           sm nil)
+      (vec "obj R5 H1 .bss local.set/get i64.load offset=0 in-bounds control"
+           (xwt-obj-r5-static (vec (list 1 1 127) (list 65 st-r 33 0 32 0 41 3 0 11)) 0 ".bss.st" nil nil nil)
+           sm nil)
+      (vec "obj R5 H1 .data local.set/get i32.load offset=4 in-bounds control"
+           (xwt-obj-r5-static (vec (list 1 1 127) (list 65 st-r 33 0 32 0 40 2 4 173 11)) 0 ".data.st" nil nil nil)
+           sm nil))))
+
+;; Multi-function relocatable object with an 8-byte `.data.st` or `.bss.st` static symbol (sym `n+1`, where `n` is
+;; the number of defined functions `f0..fn-1`, SP is sym `n`, optional mutable i32 global `slot` is sym `n+2`).
+;; Types: 0 `()->(i64)`, 1 `(i32)->(i32)`, 2 `(i32)->(i64)`.
+(def- xwt-obj-r6-fns ((bodies list) (ftys list) (seg-nm str) (has-glob bool)) -> str
+  (let* ((cr (xwt-code bodies 0 t))
+         (mem (append (xwt-name "env") (append (xwt-name "__linear_memory") (list 2 0 1))))
+         (sp (append (xwt-name "env") (append (xwt-name "__stack_pointer") (list 3 127 1))))
+         (fsyms (xwt-r4-fsyms 0 (xwt-len bodies) nil))
+         (dsym (append (list 1 2) (append (xwt-name "st") (list 0 0 8))))
+         (tail-syms (if has-glob (list (list 2 16 0) dsym (append (list 2 2 1) (xwt-name "slot")))
+                      (list (list 2 16 0) dsym)))
+         (syms (xwt-vec (append fsyms tail-syms)))
+         (si (append (list 1) (append (xwt-name seg-nm) (list 0 0))))
+         (xlink (append (list 5) (append (xwt-uleb (xwt-len si)) si)))
+         (tlist (list (list 96 0 1 126) (list 96 1 127 1 127) (list 96 1 127 1 126)))
+         (ci (if has-glob 4 3)))
+    (xwt-module
+      (xwt-drop-nil
+        (list (xwt-sec 1 (xwt-vec tlist))
+              (xwt-sec 2 (xwt-vec (list mem sp)))
+              (xwt-sec 3 (cons (xwt-len ftys) ftys))
+              (if has-glob (xwt-sec 6 (list 1 127 1 65 0 11)) nil)
+              (xwt-sec 10 (at cr 0))
+              (xwt-sec 11 (xwt-vec (list (list 0 65 0 11 8 0 0 0 0 0 0 0 0))))
+              (xwt-custom "linking" (append (list 2 8) (append (xwt-uleb (xwt-len syms)) (append syms xlink))))
+              (xwt-custom "reloc.CODE" (append (list ci) (append (xwt-uleb (xwt-len (at cr 1))) (xwt-relocs (at cr 1) nil))))
+              (xwt-custom "target_features" (xwt-vec (xwt-feats-base))))
+        nil))))
+
+;; R6 Astra H1 regressions: relocated memarg (`R_WASM_MEMORY_ADDR_LEB`) must preserve known constant bases across
+;; direct, `local.set`/`local.tee`/`local.get`, `global.set`/`global.get`, `select`, and `loop` back-edge transfers
+;; on both `.data` and `.bss` (base=0 passes; base=4 overruns an 8-byte symbol on `i64.load`).
+(def- xwt-cases-r6-h1 () -> list
+  (let* ((sm (list "--allow-static-mut"))
+         (ma (vec 3 0 2 0)) (gl (vec 7 1 3)) (oob "overruns data symbol st"))
+    (list
+      (vec "obj R6 H1 .data direct relocated memarg base=0 pos"
+           (xwt-obj-r5-static (vec (list 0) (list 65 0 41 3 ma 11)) 0 ".data.st" nil nil nil) sm nil)
+      (vec "obj R6 H1 .bss direct relocated memarg base=0 pos"
+           (xwt-obj-r5-static (vec (list 0) (list 65 0 41 3 ma 11)) 0 ".bss.st" nil nil nil) sm nil)
+      (vec "obj R6 H1 .data direct relocated memarg base=4 OOB"
+           (xwt-obj-r5-static (vec (list 0) (list 65 4 41 3 ma 11)) 0 ".data.st" nil nil nil) sm oob)
+      (vec "obj R6 H1 .bss direct relocated memarg base=4 OOB"
+           (xwt-obj-r5-static (vec (list 0) (list 65 4 41 3 ma 11)) 0 ".bss.st" nil nil nil) sm oob)
+      (vec "obj R6 H1 .data local.set/get relocated memarg base=0 pos"
+           (xwt-obj-r5-static (vec (list 1 1 127) (list 65 0 33 0 32 0 41 3 ma 11)) 0 ".data.st" nil nil nil) sm nil)
+      (vec "obj R6 H1 .bss local.set/get relocated memarg base=0 pos"
+           (xwt-obj-r5-static (vec (list 1 1 127) (list 65 0 33 0 32 0 41 3 ma 11)) 0 ".bss.st" nil nil nil) sm nil)
+      (vec "obj R6 H1 .data local.set/get relocated memarg base=4 OOB"
+           (xwt-obj-r5-static (vec (list 1 1 127) (list 65 4 33 0 32 0 41 3 ma 11)) 0 ".data.st" nil nil nil) sm oob)
+      (vec "obj R6 H1 .bss local.set/get relocated memarg base=4 OOB"
+           (xwt-obj-r5-static (vec (list 1 1 127) (list 65 4 33 0 32 0 41 3 ma 11)) 0 ".bss.st" nil nil nil) sm oob)
+      (vec "obj R6 H1 .data local.tee relocated memarg base=4 OOB"
+           (xwt-obj-r5-static (vec (list 1 1 127) (list 65 4 34 0 26 32 0 41 3 ma 11)) 0 ".data.st" nil nil nil) sm oob)
+      (vec "obj R6 H1 .bss local.tee relocated memarg base=0 pos"
+           (xwt-obj-r5-static (vec (list 1 1 127) (list 65 0 34 0 26 32 0 41 3 ma 11)) 0 ".bss.st" nil nil nil) sm nil)
+      (vec "obj R6 H1 .data global.set/get relocated memarg base=0 pos"
+           (xwt-obj-r5-static (vec (list 0) (list 65 0 36 gl 35 gl 41 3 ma 11)) 0 ".data.st" t nil nil) sm nil)
+      (vec "obj R6 H1 .bss global.set/get relocated memarg base=0 pos"
+           (xwt-obj-r5-static (vec (list 0) (list 65 0 36 gl 35 gl 41 3 ma 11)) 0 ".bss.st" t nil nil) sm nil)
+      (vec "obj R6 H1 .data global.set/get relocated memarg base=4 OOB"
+           (xwt-obj-r5-static (vec (list 0) (list 65 4 36 gl 35 gl 41 3 ma 11)) 0 ".data.st" t nil nil) sm oob)
+      (vec "obj R6 H1 .bss global.set/get relocated memarg base=4 OOB"
+           (xwt-obj-r5-static (vec (list 0) (list 65 4 36 gl 35 gl 41 3 ma 11)) 0 ".bss.st" t nil nil) sm oob)
+      (vec "obj R6 H1 .data select relocated memarg base=0 pos"
+           (xwt-obj-r5-static (vec (list 0) (list 65 0 32 0 32 0 27 41 3 ma 11)) 1 ".data.st" nil nil nil) sm nil)
+      (vec "obj R6 H1 .bss select relocated memarg base=0 pos"
+           (xwt-obj-r5-static (vec (list 0) (list 65 0 32 0 32 0 27 41 3 ma 11)) 1 ".bss.st" nil nil nil) sm nil)
+      (vec "obj R6 H1 .data select relocated memarg base=4 OOB"
+           (xwt-obj-r5-static (vec (list 0) (list 65 4 32 0 32 0 27 41 3 ma 11)) 1 ".data.st" nil nil nil) sm oob)
+      (vec "obj R6 H1 .bss select relocated memarg base=4 OOB"
+           (xwt-obj-r5-static (vec (list 0) (list 65 4 32 0 32 0 27 41 3 ma 11)) 1 ".bss.st" nil nil nil) sm oob)
+      (vec "obj R6 H1 .data loop back-edge relocated memarg base=0 pos"
+           (xwt-obj-r5-static (vec (list 1 1 127) (list 65 0 33 0 3 64 32 0 41 3 ma 26 65 0 33 0 32 0 13 0 11 66 7 11))
+                              0 ".data.st" nil nil nil) sm nil)
+      (vec "obj R6 H1 .bss loop back-edge relocated memarg base=0 pos"
+           (xwt-obj-r5-static (vec (list 1 1 127) (list 65 0 33 0 3 64 32 0 41 3 ma 26 65 0 33 0 32 0 13 0 11 66 7 11))
+                              0 ".bss.st" nil nil nil) sm nil)
+      (vec "obj R6 H1 .data loop back-edge relocated memarg base=4 OOB"
+           (xwt-obj-r5-static (vec (list 1 1 127) (list 65 0 33 0 3 64 32 0 41 3 ma 26 65 4 33 0 32 0 13 0 11 66 7 11))
+                              0 ".data.st" nil nil nil) sm oob)
+      (vec "obj R6 H1 .bss loop back-edge relocated memarg base=4 OOB"
+           (xwt-obj-r5-static (vec (list 1 1 127) (list 65 0 33 0 3 64 32 0 41 3 ma 26 65 4 33 0 32 0 13 0 11 66 7 11))
+                              0 ".bss.st" nil nil nil) sm oob))))
+
+;; R6 Astra H2 regressions: direct-call summaries must preserve exact identity-return provenance AND parameter
+;; access extents `(width, offset, wr)` across single calls and call chains on both `.data` and `.bss`.
+(def- xwt-cases-r6-h2 () -> list
+  (let* ((sm (list "--allow-static-mut"))
+         (st2 (vec 4 0 3 0)) (st3 (vec 4 0 4 0)) (ma2 (vec 3 0 3 0))
+         (c0 (vec 0 0 0)) (c1 (vec 0 1 1))
+         (id (vec (list 0) (list 32 0 11)))
+         (id2 (vec (list 0) (list 32 0 16 c0 11)))
+         (ld0 (vec (list 0) (list 32 0 41 3 0 11)))
+         (ld4 (vec (list 0) (list 32 0 41 3 4 11)))
+         (mid-ld (vec (list 0) (list 32 0 16 c0 11)))
+         (ldma (vec (list 0) (list 32 0 41 3 ma2 11)))
+         (oob "overruns data symbol st"))
+    (list
+      (vec "obj R6 H2 .data identity-wrapper return +0 pos"
+           (xwt-obj-r6-fns (list id (vec (list 0) (list 65 st2 16 c0 41 3 0 11))) (list 1 0) ".data.st" nil) sm nil)
+      (vec "obj R6 H2 .bss identity-wrapper return +0 pos"
+           (xwt-obj-r6-fns (list id (vec (list 0) (list 65 st2 16 c0 41 3 0 11))) (list 1 0) ".bss.st" nil) sm nil)
+      (vec "obj R6 H2 .data identity-wrapper return +4 OOB"
+           (xwt-obj-r6-fns (list id (vec (list 0) (list 65 st2 16 c0 41 3 4 11))) (list 1 0) ".data.st" nil) sm oob)
+      (vec "obj R6 H2 .bss identity-wrapper return +4 OOB"
+           (xwt-obj-r6-fns (list id (vec (list 0) (list 65 st2 16 c0 41 3 4 11))) (list 1 0) ".bss.st" nil) sm oob)
+      (vec "obj R6 H2 .data 2-hop identity-wrapper chain +4 OOB"
+           (xwt-obj-r6-fns (list id id2 (vec (list 0) (list 65 st3 16 c1 41 3 4 11))) (list 1 1 0) ".data.st" nil) sm oob)
+      (vec "obj R6 H2 .bss 2-hop identity-wrapper chain +4 OOB"
+           (xwt-obj-r6-fns (list id id2 (vec (list 0) (list 65 st3 16 c1 41 3 4 11))) (list 1 1 0) ".bss.st" nil) sm oob)
+      (vec "obj R6 H2 .data identity-wrapper const base=4 memarg OOB"
+           (xwt-obj-r6-fns (list id (vec (list 0) (list 65 4 16 c0 41 3 ma2 11))) (list 1 0) ".data.st" nil) sm oob)
+      (vec "obj R6 H2 .bss identity-wrapper const base=4 memarg OOB"
+           (xwt-obj-r6-fns (list id (vec (list 0) (list 65 4 16 c0 41 3 ma2 11))) (list 1 0) ".bss.st" nil) sm oob)
+      (vec "obj R6 H2 .data direct-callee load +0 pos"
+           (xwt-obj-r6-fns (list ld0 (vec (list 0) (list 65 st2 16 c0 11))) (list 2 0) ".data.st" nil) sm nil)
+      (vec "obj R6 H2 .bss direct-callee load +0 pos"
+           (xwt-obj-r6-fns (list ld0 (vec (list 0) (list 65 st2 16 c0 11))) (list 2 0) ".bss.st" nil) sm nil)
+      (vec "obj R6 H2 .data direct-callee load +4 OOB"
+           (xwt-obj-r6-fns (list ld4 (vec (list 0) (list 65 st2 16 c0 11))) (list 2 0) ".data.st" nil) sm oob)
+      (vec "obj R6 H2 .bss direct-callee load +4 OOB"
+           (xwt-obj-r6-fns (list ld4 (vec (list 0) (list 65 st2 16 c0 11))) (list 2 0) ".bss.st" nil) sm oob)
+      (vec "obj R6 H2 .data 2-hop direct-callee load +4 OOB"
+           (xwt-obj-r6-fns (list ld4 mid-ld (vec (list 0) (list 65 st3 16 c1 11))) (list 2 2 0) ".data.st" nil) sm oob)
+      (vec "obj R6 H2 .bss 2-hop direct-callee load +4 OOB"
+           (xwt-obj-r6-fns (list ld4 mid-ld (vec (list 0) (list 65 st3 16 c1 11))) (list 2 2 0) ".bss.st" nil) sm oob)
+      (vec "obj R6 H2 .data direct-callee relocated memarg base=4 OOB"
+           (xwt-obj-r6-fns (list ldma (vec (list 0) (list 65 4 16 c0 11))) (list 2 0) ".data.st" nil) sm oob)
+      (vec "obj R6 H2 .bss direct-callee relocated memarg base=0 pos"
+           (xwt-obj-r6-fns (list ldma (vec (list 0) (list 65 0 16 c0 11))) (list 2 0) ".bss.st" nil) sm nil))))
 
 ;; Linked-module cases (start, shared memory, tables, indirect calls, exports, globals, trap import, re-exports).
 (def- xwt-cases-linked () -> list

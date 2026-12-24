@@ -94,39 +94,45 @@ Alien supports **16 canonical targets**: 12 hosted native/WebAssembly/AlienOS ta
   - **Accepted Aliases:** `wasm32-unknown-none`
   - **Object Format:** `WebAssembly` relocatable `.o` (`linking` v2 `WASM_SYMBOL_TABLE` + `WASM_SEGMENT_INFO` + `reloc.CODE` + `target_features`)
   - **Symbol Prefix:** *(none; optional `--sym-prefix`)*
-  - **Default Mode & Target Restrictions:** Typed Alien-S only (`--target wasm32-none` or
-    `--alien-s --target wasm32-none [--lib --freestanding] --out-obj <path.o>`); zero Wasm host/WASI
-    imports, zero GC, zero `memory.grow`, zero TC overhead; exact Clang Wasm32 C-ABI parity for scalar and
-    memory signatures (pointers = `i32`, slices = `(i32, i64)`, `i64`/`u64` = `i64`, opt-in scalar `f32` =
-    `0x7D` and `f64` = `0x7C` with up to 8 FP parameters; `v128` = `0x7B` values are SIMD128
+  - **Default Mode & Target Restrictions:** Typed Alien-S only (`--target wasm32-none` or `--alien-s --target
+    wasm32-none [--lib --freestanding] --out-obj <path.o>`); zero Wasm host/WASI imports, zero GC, zero
+    `memory.grow` (unless `--allow-wasm-grow` admits `(wasm-memory-grow pages)`), zero TC overhead; module-level
+    static storage (`--allow-static-mut`, at most 4194304 bytes of `static-buf` per module) emits per-symbol
+    `.bss.<sym>` / `.data.<sym>` data segments addressed by `R_WASM_MEMORY_ADDR_SLEB`, and `(wasm-heap-base)` /
+    `(wasm-memory-size)` read the linker `__heap_base` and `memory.size`; exact Clang Wasm32 C-ABI parity for
+    scalar and memory signatures (pointers = `i32`, slices = `(i32, i64)`, `i64`/`u64` = `i64`, opt-in scalar
+    `f32` = `0x7D` and `f64` = `0x7C` with up to 8 FP parameters; `v128` = `0x7B` values are SIMD128
     locals/computations only and cross the C/Wasm boundary via memory rather than ABI parameters or returns;
     `env.__stack_pointer` imported only for `local-buf` frames, leaf `local-buf` frames do not mutate
     `__stack_pointer` and non-leaf `local-buf` frames restore it before direct explicit traps, per-constant
-    `.rodata.<sym>` segments); hosts catching traps from any callee (even one call level deep) inside a
-    non-leaf `local-buf` frame or from engine-level memory faults must follow standard Wasm C ABI
-    `__stack_pointer` reset semantics (and use `slice-null?` for NULL-base slices since linear address `0`
-    is mapped); compiler-checked bounds, NULL-ptr, arithmetic, and 32-bit address-wraparound traps (literal
-    and dynamic offsets) route through `--trap-mode`, `(/ INT64_MIN -1)` wraps to `INT64_MIN` and
-    `(mod INT64_MIN -1)` returns `0`, `f64->i64` / `f32->i64` return `INT64_MIN` on NaN/Inf/overflow without
-    engine traps, sign and payload bits of NaN arithmetic results are engine- and host-defined per the
-    WebAssembly spec (so TurboFan NaN bit patterns may differ from Liftoff or x86-64 while non-NaN IEEE-754
-    results, Liftoff on x86-64 hosts, conversions, compares, min/max, neg/abs, and loads/stores match
-    bit-for-bit), and functions exceeding 50,000 Wasm locals fail closed at compile time; linkable directly
-    with `wasm-ld --gc-sections` alongside Clang/Rust `.o` files (including `-msimd128` objects via
-    `+simd128` in `target_features` when `v128` is used); supports `--hidden`, `--emit-header`,
-    `--emit-symmap`, `--trap-mode`, `--quoted-def`, `--allow-fp-simd` (`popcnt`, unboxed `f32`/`f64`
-    scalars, and portable `v128` SIMD128 locals; fails closed without `--allow-fp-simd`), `-O1`/`-O2`/`-Os`,
-    and `--verify-ir` (independent [`--verify-wasm-fs`](cli-and-tooling.md#freestanding-wasm32-verification)
-    audit of the staged `.o`: imports, tables, frames, call graph, and relocations under CLI policy);
-    fails closed on `--out-elf`, `--out-bin`, `--section`, `--leaf-align`, `--header-size-t`,
-    `--allow-priv-isa`, `--allow-crc32`, `--emit-mir`, MMIO, atomics, hardware I/O fences, and `(attrs isr)`
+    `.rodata.<sym>` segments); hosts catching traps from any callee (even one call level deep) inside a non-leaf
+    `local-buf` frame or from engine-level memory faults must follow standard Wasm C ABI `__stack_pointer` reset
+    semantics (and use `slice-null?` for NULL-base slices since linear address `0` is mapped); compiler-checked
+    bounds, NULL-ptr, arithmetic, and 32-bit address-wraparound traps (literal and dynamic offsets) route
+    through `--trap-mode`, `(/ INT64_MIN -1)` wraps to `INT64_MIN` and `(mod INT64_MIN -1)` returns `0`,
+    `f64->i64` / `f32->i64` return `INT64_MIN` on NaN/Inf/overflow without engine traps, sign and payload bits
+    of NaN arithmetic results are engine- and host-defined per the WebAssembly spec (so TurboFan NaN bit
+    patterns may differ from Liftoff or x86-64 while non-NaN IEEE-754 results, Liftoff on x86-64 hosts,
+    conversions, compares, min/max, neg/abs, and loads/stores match bit-for-bit), and functions exceeding 50,000
+    Wasm locals fail closed at compile time; linkable directly with `wasm-ld --gc-sections` alongside Clang/Rust
+    `.o` files (including `-msimd128` objects via `+simd128` in `target_features` when `v128` is used); supports
+    `--hidden`, `--emit-header`, `--emit-symmap`, `--trap-mode`, `--quoted-def`, `--allow-fp-simd` (`popcnt`,
+    unboxed `f32`/`f64` scalars, and portable `v128` SIMD128 locals; fails closed without `--allow-fp-simd`),
+    `-O1`/`-O2`/`-Os`, and `--verify-ir` (independent
+    [`--verify-wasm-fs`](cli-and-tooling.md#freestanding-wasm32-verification) audit of the staged `.o`: imports,
+    tables, frames, call graph, and relocations under CLI policy); fails closed on `--out-elf`, `--out-bin`,
+    `--section`, `--leaf-align`, `--header-size-t`, `--allow-priv-isa`, `--allow-crc32`, `--emit-mir`, MMIO,
+    atomics, hardware I/O fences, and `(attrs isr)`
 
 **Freestanding & native Typed Alien-S targets (`x86-64-none`, `aarch64-none`, `aarch64-apple-none`, `wasm32-none`, and `--alien-s --out-obj`):**
 - Compile [Typed Alien-S](alien-s.md) leaf modules (`(slice u8 [mut])` and `(ptr u8|u16|u32|u64|i64 [mut])`) directly (`--file` or `--quoted-def <d1,d2,...>`) with zero hosted runtime, zero libc, zero GC, zero TLS (`gs:` / `x28`), zero Apple `x18`, and zero external assembler or linker.
 - Combine `--alien-s --out-obj` with hosted Apple (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim` with `--minos`/`--sdk-version`), Android (`aarch64-linux-android` with `--android-api`), or Linux (`aarch64-linux`, `x86-64-linux`) targets to emit linkable zero-UND Mach-O64 or ELF64 `.o` objects plus C99/C++20 headers (`--emit-header`).
-- Combine supported outputs in one invocation: relocatable ELF64 or Mach-O64 `.o` (`--out-obj`;
-  optional `--section` on ELF64 only; immutable `const-table`/`const-bytes`/`(bytes ...)` payloads placed in
-  `.rodata` or `__TEXT,__const` with PC-relative / `ADRP+ADD` relocations and zero writable `.data`),
+- Combine supported outputs in one invocation: relocatable ELF64 or Mach-O64 `.o` (`--out-obj`; optional
+  `--section` on ELF64 only; immutable `const-table`/`const-bytes`/`(bytes ...)` payloads placed in `.rodata` or
+  `__TEXT,__const` with PC-relative / `ADRP+ADD` relocations and zero writable `.data` by default; opt-in
+  `--allow-static-mut` module statics add `.bss`/`.data` (Mach-O64 `__DATA,__bss` S_ZEROFILL / `__DATA,__data`,
+  alignment up to 4096) and hosted ELF64 Linux/Android `--allow-tls` adds Local-Exec `.tbss`/`.tdata`, see
+  [Typed Alien-S static storage](alien-s.md#module-level-static-storage-tls-and-wasm32-linear-memory)),
   standalone W^X callable ELF64 leaf container (`--out-elf` with `--base-addr`, `--phys-addr`, `--entry` on
   ELF64 `*-none` targets only), position-independent flat machine code (`--out-bin` on `*-none` targets
   only), freestanding C99/C11/C++20 header (`--emit-header`, `#include <stdint.h>` and
@@ -152,7 +158,7 @@ Alien supports **16 canonical targets**: 12 hosted native/WebAssembly/AlienOS ta
   `aarch64-none`, while Apple ARM64 targets enable ARMv8.1 CRC32 architecturally), unprivileged AIR/MIR
   (`--allow-priv-isa` opts into target-matching `l.isa` intrinsics), configurable `--leaf-align` and
   `--trap-mode inline|extern|sym:NAME`, and full Tier-B MIR verification via `--verify-ir`
-  (`build/alien-ir-verify --target *-none --strict-unpriv [--allow-priv-isa] [--allow-fp-simd] [--allow-crc32] [--allow-syscall]`;
+  (`build/alien-ir-verify --target *-none --strict-unpriv [--allow-priv-isa] [--allow-fp-simd] [--allow-crc32] [--allow-syscall] [--allow-static-mut] [--allow-tls]`;
   `wasm32-none` audits the staged object with `--verify-wasm-fs`; see
   [CLI & Tooling](cli-and-tooling.md#freestanding-typed-alien-s----lean---alien-s-flags)).
 

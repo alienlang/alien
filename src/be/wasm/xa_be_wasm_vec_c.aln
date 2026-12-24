@@ -908,23 +908,6 @@
     ((xa-be-wasm-v128-ty-p mty) 16)
     (t (error (cat "freestanding wasm32-none: unsupported memory type " (str mty))))))
 
-;; Compute log2 alignment (0/1/2/3) for `.rodata` segment byte alignment `a` (1/2/4/8).
-(def- xa-fs-wasm-p2align (a)
-  (cond ((fx= a 8) 3) ((fx= a 4) 2) ((fx= a 2) 1) ((fx= a 1) 0)
-        (t (error (cat "freestanding wasm32-none: unsupported .rodata alignment " (str a))))))
-
-;; Plan per-entry `.rodata.<sym>` segments from `(list (sym align raw) ...)`.
-;; Returns `(list segs-fwd ro-map total-vaddr)` where each seg is `(list sym align p2a raw vaddr idx)`.
-(def- xa-fs-wasm-plan-ro (entries idx vaddr acc rm)
-  (if (null entries)
-    (list (reverse acc) rm vaddr)
-    (let* ((e (car entries)) (sym (nth 0 e)) (al (nth 1 e)) (raw (nth 2 e))
-           (v (xa-air-rt-s-align-up vaddr al))
-           (p2a (xa-fs-wasm-p2align al))
-           (seg (list sym al p2a raw v idx)))
-      (xa-fs-wasm-plan-ro (cdr entries) (fx+ idx 1) (fx+ v (len raw))
-        (cons seg acc) (put rm sym (list idx v (len raw) sym))))))
-
 ;; Build leaf-name -> `(list leaf-idx param-vts ret-vt emit-nm)` map in O(N).
 (def- xa-fs-wasm-build-fn-map (leaves idx allow-fp m)
   (if (null leaves)
@@ -1851,9 +1834,10 @@
                (t (error (cat "freestanding wasm32-none: unsupported AIR-L op " op)))))
     ((122 116) (if (or (equal op "l.zext") (equal op "l.trunc")) (xa-fs-wasm-emit-unary op args d0 dt fx acc)
                  (error (cat "freestanding wasm32-none: unsupported AIR-L op " op))))
-    (105 (if (equal op "l.i64.to.ptr")
-           (let ((dvt (xa-fs-wasm-air-vt dt afp))) (xa-fs-wasm-set-dst d0 dvt fx (xa-fs-wasm-push-op (car args) dvt fx acc)))
-           (error (cat "freestanding wasm32-none: unsupported AIR-L op " op))))
+    (105 (cond ((equal op "l.i64.to.ptr")
+                (let ((dvt (xa-fs-wasm-air-vt dt afp))) (xa-fs-wasm-set-dst d0 dvt fx (xa-fs-wasm-push-op (car args) dvt fx acc))))
+               ((equal op "l.isa") (xa-fs-wasm-emit-isa ins args d0 fx acc))
+               (t (error (cat "freestanding wasm32-none: unsupported AIR-L op " op)))))
     (102 (cond ((equal op "l.fadd") (xa-fs-wasm-emit-fbin args d0 dt 160 146 fx acc))
                ((equal op "l.fsub") (xa-fs-wasm-emit-fbin args d0 dt 161 147 fx acc))
                ((equal op "l.fmul") (xa-fs-wasm-emit-fbin args d0 dt 162 148 fx acc))
@@ -1903,6 +1887,17 @@
                   (if (null d0) (xa-obj-wasm-drop a1) (xa-fs-wasm-set-dst d0 rvt fx a1)))))
             (error (cat "freestanding wasm32-none: unsupported AIR-L op " op))))
       (else (error (cat "freestanding wasm32-none: unsupported AIR-L op " op))))))
+
+;; Lower a wasm32-none `l.isa`: `memory.size 0` (zero-extended) or `memory.grow 0` after a `0..65535` page trap
+;; check, sign-extending the `i32` result so a failed grow returns `-1`.
+(def- xa-fs-wasm-emit-isa (ins args d0 fx acc)
+  (let* ((ka (xa-air-v-get-attr (xa-air-inst-attrs ins) "isa"))
+         (kind (if (and (pairp ka) (stringp (cdr ka))) (cdr ka) "")))
+    (cond
+      ((equal kind "wasm-memory-size") (xa-fs-wasm-set-dst d0 126 fx (cons 173 (cons 0 (cons 63 acc)))))
+      ((equal kind "wasm-memory-grow")
+       (xa-fs-wasm-set-dst d0 126 fx (cons 172 (cons 0 (cons 64 (xa-fs-wasm-narrow-u32-max (car args) 65535 fx acc))))))
+      (t (error (cat "freestanding wasm32-none: unsupported l.isa " kind))))))
 
 ;; Lower all instructions `i..n-1` of one AIR-L block; `bp` is the block's guard/affine plan.
 ;; Folded pure defs (`fx["dfr"]`) and dead pure defs (`uc == nil`) are skipped cleanly.
@@ -2696,20 +2691,20 @@
            (a1 (xa-fs-wasm-name emit (xa-obj-wasm-uleb (fx+ fbase idx) (xa-obj-wasm-uleb flags (cons 0 acc))))))
       (xa-fs-wasm-enc-leaf-syms (cdr leaves) (fx+ idx 1) fbase hidden-p a1 (put smap idx emit)))))
 
-;; Encode `WASM_SYMBOL_TABLE` entries for `.rodata` local data symbols.
+;; Encode `WASM_SYMBOL_TABLE` entries for `.rodata` and static data symbols (local, exported, or hidden).
 (def- xa-fs-wasm-enc-ro-syms (segs si acc smap)
   (if (null segs)
     (cons acc smap)
-    (let* ((sg (car segs)) (sym (nth 0 sg)) (raw (nth 3 sg)) (seg-i (nth 5 sg))
+    (let* ((sg (car segs)) (raw (nth 3 sg)) (seg-i (nth 5 sg))
            (a1 (xa-obj-wasm-uleb (len raw) (xa-obj-wasm-uleb 0
-                 (xa-obj-wasm-uleb seg-i (xa-fs-wasm-name sym (xa-obj-wasm-uleb 2 (cons 1 acc))))))))
-      (xa-fs-wasm-enc-ro-syms (cdr segs) (fx+ si 1) a1 (put smap si sym)))))
+                 (xa-obj-wasm-uleb seg-i (xa-fs-wasm-name (nth 8 sg) (xa-obj-wasm-uleb (nth 7 sg) (cons 1 acc))))))))
+      (xa-fs-wasm-enc-ro-syms (cdr segs) (fx+ si 1) a1 (put smap si (nth 8 sg))))))
 
 ;; Encode `WASM_SEGMENT_INFO` subsection entries for `.rodata` segments.
 (def- xa-fs-wasm-enc-seg-info (segs acc)
   (if (null segs)
     acc
-    (let* ((sg (car segs)) (nm (cat ".rodata." (nth 0 sg))) (p2a (nth 2 sg)))
+    (let* ((sg (car segs)) (nm (nth 6 sg)) (p2a (nth 2 sg)))
       (xa-fs-wasm-enc-seg-info (cdr segs) (xa-obj-wasm-uleb 0 (xa-obj-wasm-uleb p2a (xa-fs-wasm-name nm acc)))))))
 
 ;; Encode `reloc.CODE` entries (`(rtype off sym-idx addend)`), plus symmap 4-tuples `(off rtype sym-name addend)`.
@@ -2784,11 +2779,13 @@
 
 ;; Compile verified Typed Alien-S AIR-L module `lmod` into a standard LLVM Wasm32 relocatable `.o` object.
 ;; Returns `(list obj-bytes code-bytes has-oob lay r4s)`.
-(def xa-fs-wasm-compile-mod (lmod leaves ro-raw trap-mode trap-sym hidden-p allow-fp)
+(def xa-fs-wasm-compile-mod (lmod leaves ro-raw trap-mode trap-sym hidden-p allow-fp hb-src-p)
   (let* ((ext-p (not (eq trap-mode 'inline)))
          (opt-sz (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "opt-size"))
          (ro-plan (xa-fs-wasm-plan-ro ro-raw 0 0 nil (map)))
-         (ro-segs (nth 0 ro-plan)) (ro-map (nth 1 ro-plan)) (ro-tot (nth 2 ro-plan))
+         (ro-segs (nth 0 ro-plan)) (ro-tot (nth 2 ro-plan))
+         (hb-p (and hb-src-p (xa-fs-s3-wasm-uses-hb-p (xa-air-mod-funcs lmod))))
+         (ro-map (if hb-p (put (nth 1 ro-plan) "__heap_base" (list (xa-list-len ro-segs) 0 0 "__heap_base")) (nth 1 ro-plan)))
          (has-ro (pairp ro-segs))
          (fn-map (xa-fs-wasm-build-fn-map leaves 0 allow-fp (map)))
          (lfuncs (xa-air-mod-funcs lmod))
@@ -2808,7 +2805,7 @@
          (trap-si (if need-tr n-defs -1))
          (sp-si (if has-sp (fx+ n-defs (if need-tr 1 0)) -1))
          (ro-sb (fx+ (fx+ n-defs (if need-tr 1 0)) (if has-sp 1 0)))
-         (n-syms (fx+ ro-sb (xa-list-len ro-segs)))
+         (n-syms (fx+ (fx+ ro-sb (xa-list-len ro-segs)) (if hb-p 1 0)))
          (tinfo (xa-fs-wasm-build-types leaves need-tr has-chk allow-fp))
          (trap-ti (nth 0 tinfo)) (fn-tis (nth 1 tinfo)) (types-fwd (nth 2 tinfo))
          (code-cnt-rev (xa-obj-wasm-uleb n-defs nil))
@@ -2829,7 +2826,10 @@
          (sm1 (if need-tr (put sm0 trap-si trap-sym) sm0))
          (st2 (if has-sp (xa-obj-wasm-uleb 0 (xa-obj-wasm-uleb 16 (cons 2 st1))) st1))
          (sm2 (if has-sp (put sm1 sp-si "__stack_pointer") sm1))
-         (rsym (xa-fs-wasm-enc-ro-syms ro-segs ro-sb st2 sm2))
+         (rsym0 (xa-fs-wasm-enc-ro-syms ro-segs ro-sb st2 sm2))
+         (rsym (if hb-p (cons (xa-fs-wasm-name "__heap_base" (xa-obj-wasm-uleb 16 (cons 1 (car rsym0))))
+                              (put (cdr rsym0) (fx+ ro-sb (xa-list-len ro-segs)) "__heap_base"))
+                 rsym0))
          (link0 (xa-fs-wasm-subsec 8 (car rsym) (xa-obj-wasm-uleb 2 nil)))
          (link1 (if has-ro (xa-fs-wasm-subsec 5 (xa-fs-wasm-enc-seg-info ro-segs (xa-obj-wasm-uleb (xa-list-len ro-segs) nil)) link0) link0))
          (code-sec-idx (if has-ro 4 3))

@@ -1430,6 +1430,9 @@
                   (r4 (list off 4 trap-sym -4)))
              (xa-fs-x64-enc-reloc-loop (cdr r1) (fx+ pos 7) lbls ext-p trap-sym ro-off-m
                (cons call-ud2 chunks-acc) (cons tr trels-acc) (cons r4 r4-acc)))))
+        ((and (fx= op 15) (stringp (nth 2 ins)) (pairp (get ro-off-m (nth 2 ins))))
+         (let ((e (xa-fs-s3-x64-enc (nth 1 ins) (nth 2 ins) (nth 1 (get ro-off-m (nth 2 ins))) pos)))
+           (xa-fs-x64-enc-reloc-loop r1 (fx+ pos 7) lbls ext-p trap-sym ro-off-m (cons (nth 0 e) chunks-acc) (cons (nth 1 e) trels-acc) (cons (nth 2 e) r4-acc))))
         ((and (fx= op 15) (stringp (nth 2 ins)) (has ro-off-m (nth 2 ins)))
          (let* ((reg (nth 1 ins)) (sym (nth 2 ins)) (off (fx+ pos 3))
                 (ro-off (get ro-off-m sym))
@@ -1461,6 +1464,7 @@
               (fx= (char-code-at code off) 0) (fx= (char-code-at code (fx+ off 1)) 0)
               (fx= (char-code-at code (fx+ off 2)) 0) (fx= (char-code-at code (fx+ off 3)) 0))
          (xa-fs-x64-verify-relocs (cdr r4s) code trap-sym))
+        ((and (fx= rt 23) (xa-fs-s3-x64-site-ok-p code rt off)) (xa-fs-x64-verify-relocs (cdr r4s) code trap-sym))
         (t (error "freestanding: x86-64 relocation site-opcode binding check failed"))))))
 
 ;; Encode AArch64 flattened stream emitting relocations for external traps (`CALL26`) and `.rodata` `adr-lbl` (`ADRP`+`ADD_LO12`).
@@ -1475,6 +1479,9 @@
                 (r4 (list pos 283 trap-sym 0)))
            (xa-fs-a64-enc-reloc-loop (cdr xs) (fx+ pos 4) lbls ext-p trap-sym ro-off-m
              (cons (bytes-u32 2483027968) chunks-acc) (cons tr trels-acc) (cons r4 r4-acc))))
+        ((and (eq op 'adr-lbl) (stringp (nth 2 ins)) (pairp (get ro-off-m (nth 2 ins))))
+         (let ((e (xa-fs-s3-a64-enc (fxand (nth 1 ins) 31) (nth 2 ins) (nth 1 (get ro-off-m (nth 2 ins))) pos)))
+           (xa-fs-a64-enc-reloc-loop (cdr xs) (fx+ pos 8) lbls ext-p trap-sym ro-off-m (cons (nth 0 e) chunks-acc) trels-acc (cons (nth 2 e) (cons (nth 1 e) r4-acc)))))
         ((and (eq op 'adr-lbl) (stringp (nth 2 ins)) (has ro-off-m (nth 2 ins)))
          (let* ((rd (fxand (nth 1 ins) 31)) (sym (nth 2 ins)) (ro-off (get ro-off-m sym))
                 (w0 (bytes-u32 (fxor 2415919104 rd)))
@@ -1505,6 +1512,7 @@
         ((and (fx= rt 277) (fx>= off 0) (fx<= (fx+ off 4) (len code))
               (fx= (fxand (xa-macho-u32-at code off) 4294966272) 2432696320))
          (xa-fs-a64-verify-relocs (cdr r4s) code trap-sym))
+        ((xa-fs-s3-a64-site-ok-p code rt off) (xa-fs-a64-verify-relocs (cdr r4s) code trap-sym))
         (t (error "freestanding: AArch64 relocation site-opcode binding check failed"))))))
 
 ;; Build descending 4 KiB x86-64 stack-clash probes `[rbp - 4096]`, `[rbp - 8192]`, ..., down to `[rsp]`.
@@ -1627,7 +1635,7 @@
 (def xa-fs-encode-authoritative-ro (flat-ir total-sz isa leaf-align has-oob trap-mode trap-sym ro-pack need-flat)
   (let* ((is-x64 (equal isa "x86-64"))
          (ext-p (and has-oob (not (eq trap-mode 'inline))))
-         (ro-bytes (nth 0 ro-pack)) (ro-off-m (nth 2 ro-pack)) (has-ro (fx> (len ro-bytes) 0))
+         (ro-bytes (nth 0 ro-pack)) (ro-off-m (nth 2 ro-pack)) (has-ro (or (fx> (len ro-bytes) 0) (fx> (xa-list-len ro-pack) 4)))
          (oob-off (if (and has-oob (eq trap-mode 'inline)) total-sz nil))
          (full-ir (if (and has-oob (eq trap-mode 'inline))
                     (xa-append-fast flat-ir

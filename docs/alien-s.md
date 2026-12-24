@@ -21,11 +21,12 @@
 3. [Surface Language Reference](#surface-language-reference)
 4. [Multi-Leaf Modules: `struct-layout` and `call-leaf`](#multi-leaf-modules-struct-layout-and-call-leaf)
 5. [Bounds-Check Elimination and Leaf Codegen](#bounds-check-elimination-and-leaf-codegen)
-6. [Checked MMIO and hardware fences](#checked-mmio-and-hardware-fences)
-7. [Checked 64-Bit Atomic Slice Operations and ISR Leaves](#checked-64-bit-atomic-slice-operations-and-isr-leaves)
-8. [Privileged and ISA Intrinsics](#privileged-and-isa-intrinsics)
-9. [Real-World Leaf Patterns and Verified Performance](#real-world-leaf-patterns-and-verified-performance)
-10. [Compilation Pipeline, Runtime Integration, and Verification](#compilation-pipeline-runtime-integration-and-verification)
+6. [Module-Level Static Storage, TLS, and Wasm32 Linear Memory](#module-level-static-storage-tls-and-wasm32-linear-memory)
+7. [Checked MMIO and hardware fences](#checked-mmio-and-hardware-fences)
+8. [Checked 64-Bit Atomic Slice Operations and ISR Leaves](#checked-64-bit-atomic-slice-operations-and-isr-leaves)
+9. [Privileged and ISA Intrinsics](#privileged-and-isa-intrinsics)
+10. [Real-World Leaf Patterns and Verified Performance](#real-world-leaf-patterns-and-verified-performance)
+11. [Compilation Pipeline, Runtime Integration, and Verification](#compilation-pipeline-runtime-integration-and-verification)
 
 ---
 
@@ -275,6 +276,175 @@ Typed Alien-S closes the gap with `gcc -O3` without disabling safety checks by c
 - **Intra-module IPRA clobber masks:** Leaves compiled earlier in the same module record the exact caller-saved GPRs and XMM clobber bit (bit 16) their final code writes ([`xa-be-x64-ipra-ir-mask`](../src/be/x64/xa_be_x64_api_b.aln)), so later callers preserve all untouched caller-saved registers across `call-leaf` without spilling (any unaudited op or untracked XMM write falls back conservatively to the full caller-saved set).
 - **Compact `noguard` leaf codegen & layout (`src/be/x64/xa_be_x64_isel_c.aln`, `src/be/x64/xa_be_x64_peep.aln`):** 64-bit `bt` bit-test branch fusion (`bt-rr` + `jb`/`jae`), REX-free 32-bit `mov` encoding for low GPRs, volatile-safe R2 store-to-load forwarding, bitfield/byte-store/ALU peepholes, shallow-DAG block ordering (`nb >= 80`), dead callee-saved `push`/`pop` stripping, single-`mov` trampoline tail-merging, compact loop-latch tail-duplication, and 16-byte backedge loop alignment.
 - **32-byte hot-leaf alignment (`align32`):** Module-internal leaves align on 32-byte boundaries (and Ring-0 KVM handlers align on 64-byte cache lines) to avoid front-end decode starvation.
+
+---
+
+## Module-Level Static Storage, TLS, and Wasm32 Linear Memory
+
+Freestanding and `--alien-s` modules may declare module-level state. Leaves stay stateless by default: every static
+declaration is mutable and is rejected unless the module is compiled with `--allow-static-mut`, so existing
+`--strict-unpriv` modules and verifier runs keep their fail-closed zero-`.data`/`.bss` contract unchanged. Immutable
+tables keep using `const-table` / `const-bytes` in `.rodata`.
+
+```lisp
+(static-buf page 4096 :align 4096)                        ; .bss, page aligned, (slice u8 mut) of length 4096
+(static-buf ring 64 :align 64 :export)                    ; exported: STB_GLOBAL+STV_HIDDEN / N_EXT|N_PEXT
+(static-data lut (array u32 4) (1 2 3 0xFFFFFFFF))        ; .data, typed table: table-ref / table-set! / len
+(static-i64 hits 0 :atomic)                               ; .bss word, only static-atomic-* may touch it
+(static-u32 mode 7)                                       ; .data word, static-get / static-set!
+(static-i64 per-thread 0 :tls)                            ; .tbss Local-Exec TLS (hosted ELF64 Linux/Android only)
+
+(def count ((n i64)) -> i64
+  (put! page 0 1)                                         ; BCE proves (len page) == 4096
+  (table-set! lut 3 (+ (table-ref lut 3) 0))              ; unsigned index + u32 value range checks
+  (return (static-atomic-xadd! hits n)))
+```
+
+### Declarations
+
+- **`(static-buf name size [:align N] [:section "s"] [:mut] [:export])`:** a mutable zero-initialized buffer
+  (`:mut` is optional sugar); `1 <= size <= 67108864`; `:align` is a power of two in `1..4096` (default `16`). It is
+  always emitted as zero-fill storage (`SHT_NOBITS`, `SHF_ALLOC|SHF_WRITE`; Mach-O64 `__DATA,__bss` `S_ZEROFILL`;
+  Wasm32 `.bss.<name>` segment), never as materialized zero bytes, and `name` is a borrowed `(slice u8 mut)` with
+  compile-time length `size` and proven base alignment.
+- **`(static-data name (array elem N) (v0 ...) [:align N] [:section "s"] [:mut] [:export])`:** a mutable initialized
+  array; `elem` is `u8|u16|u32|u64|i64|f32|f64` (`f32`/`f64` need `--allow-fp-simd`), exactly `N` literal
+  initializers, `1 <= N * sizeof(elem) <= 4194304`, default alignment `max(16, sizeof(elem))`, placed in `.data`
+  (Mach-O64 `__DATA,__data`, Wasm32 `.data.<name>`). `u8` data binds as a byte slice, `f32`/`f64` data as a typed
+  float slice, and `u16`/`u32`/`u64`/`i64` data as a typed table read with `(table-ref t i)` and written with
+  `(table-set! t i v)` (unsigned index check against `N`, unsigned value range check for `u16`/`u32`).
+- **`(static-i64 name init [:align N] [:atomic] [:tls] [:export])` / `(static-u32 ...)`:** one naturally aligned word
+  (`:align` may only raise the natural `8`/`4`). `init == 0` goes to `.bss` (`.tbss` with `:tls`), other values to
+  `.data` (`.tdata`).
+- **`:section "name"` (ELF64 only, strict allowlist):** `static-buf` may use `.bss.<name>` or `.alien.<name>`
+  (zero-fill `SHT_NOBITS`), `static-data` may use `.data.<name>` or `.alien.<name>` (`SHT_PROGBITS`), with
+  `[.A-Za-z0-9_-]` names of 2..64 bytes. Everything else is rejected, explicitly including `.data.rel.ro*`,
+  `.bss.rel.ro*`, `.preinit_array`, `.init_array`, `.fini_array`, `.text*`, `.rodata*`, and TLS sections; one
+  `.alien.<name>` section cannot mix zero-fill and initialized statics. When a module declares statics, the code
+  `--section` may not live under `.data`, `.bss`, `.rodata`, `.tdata`, `.tbss`, or `.alien` (no RWE output section).
+  Every emitted section is checked `!(SHF_WRITE && SHF_EXECINSTR)` before the object is published.
+- **Names and visibility:** names are `[A-Za-z][A-Za-z0-9_.-]*`, may not use compiler/runtime prefixes (`rt_`,
+  `xa_`, `xbx_`, `xglb_`, `xstr_`, `xsd_`, `xfn_`, `acr_`, `m4b_`, `alien_`, `_`, ...), and every static object symbol
+  (module-private or exported) must differ from every leaf symbol (after `--sym-prefix`), `const-table` /
+  `const-bytes` / `struct-layout` name, other static, `rt_prim_oob`, `__heap_base`, and the `--trap-mode` symbol.
+  Statics are module-private (`STB_LOCAL`, non-external `N_SECT`, `WASM_SYM_BINDING_LOCAL`) unless `:export`, which
+  is always non-preemptible hidden external linkage independent of `--hidden`: `STB_GLOBAL` + `STV_HIDDEN` (ELF64),
+  `N_EXT|N_PEXT` (Mach-O64), `WASM_SYM_VISIBILITY_HIDDEN` (Wasm32), named with `--sym-prefix`. An exported static
+  links across objects within one image; other DSOs reach it only through exported leaves, so a checked static slice
+  can never be interposed by a definition with a different extent or alignment.
+
+### Accessors, Atomics, and ISR Exclusivity
+
+- `(static-get w)` / `(static-set! w v)` read and write a non-`:atomic` static word; on `static-u32` the store traps
+  unless `0 <= v <= 0xFFFFFFFF`.
+- `:atomic` words are exclusive: plain `static-get` / `static-set!` are rejected on them, and
+  `(static-atomic-load-acq w)`, `(static-atomic-store-rel! w v)`, `(static-atomic-cas! w expected desired)`,
+  `(static-atomic-xadd! w delta)`, `(static-atomic-fetch-or! w mask)`, and `(static-atomic-fetch-and! w mask)` accept
+  only `:atomic` words. `static-u32` range-checks `store-rel` and both `cas` operands exactly like the slice atomics;
+  `xadd`/`or`/`and` wrap modulo 2^32. Static atomics carry the `sync` effect bit through `call-leaf`, and are rejected
+  on `wasm32-none` (no Wasm threads).
+- Static buffers and `u8` data are ordinary slices: `at`, `put!`, `load-u16..64`, `put-u16..64!`, `field-get`,
+  `mmio-*`, slice atomics, `slice-sub`, and `call-leaf` arguments all work, with the constant length and base
+  alignment fed into difference-constraint BCE and the MMIO/atomic alignment proofs (a constant in-bounds aligned
+  static access compiles to zero bounds or alignment checks). `at-unchecked` is rejected on any static-derived slice.
+  At `-O2`, static storage may alias every compatible slice and pointer view regardless of mutability.
+- **ISR exclusivity:** module-private plain statics are single-threaded, non-ISR state. `:tls` statics are never
+  reachable from `(attrs isr)` leaves, a static referenced by both `(attrs isr)` leaves and normal leaves must be an
+  `:atomic` word, and no static-derived slice (mutable or read-only, including `slice-sub` views) may be passed to an
+  `(attrs isr)` callee through `call-leaf`. The hidden static-word bindings cannot be spelled in source.
+
+### Addressing, Relocations, and Thread-Local Storage
+
+- **x86-64 ELF64:** `lea r, [rip + sec + off]` with `R_X86_64_PC32` against the section symbol (`-4` addend) for
+  every static, module-private or exported, so objects link into non-PIE, `-fPIE -pie`, and `-shared -Wl,-z,defs`
+  images with zero text relocations and no GOT indirection.
+- **AArch64 ELF64:** `ADRP + ADD` (`R_AARCH64_ADR_PREL_PG_HI21` + `R_AARCH64_ADD_ABS_LO12_NC`).
+- **Apple ARM64 Mach-O64:** `ADRP + ADD` with `ARM64_RELOC_PAGE21` + `ARM64_RELOC_PAGEOFF12` against the static's
+  symbol (resolved by MIR label to the exact symbol-table index).
+- **Wasm32:** `i32.const <addr>` with a padded `R_WASM_MEMORY_ADDR_SLEB` relocation against the `.bss.<name>` /
+  `.data.<name>` data symbol in `linking` v2 (`R_WASM_MEMORY_ADDR_LEB` memarg offsets for direct loads). Wasm32
+  objects have no zero-fill sections, so a module's `static-buf` storage is capped at 4194304 bytes; larger heaps use
+  `(wasm-heap-base)` and `(wasm-memory-grow pages)`.
+- **`:tls` (Local-Exec only):** requires `--allow-tls` and `--allow-static-mut` (`--tls-model local-exec` is
+  accepted and is the only model), and is accepted only on hosted ELF64 Linux/Android `--alien-s` targets
+  (`x86_64-linux`, `aarch64-linux`, `aarch64-linux-android` with `--android-api 29` or newer). TLS words live in
+  `.tbss`/`.tdata` (`SHF_TLS`, `STT_TLS`; AArch64 TLS sections align to at least 64 bytes so `PT_TLS` keeps Bionic's
+  alignment). x86-64 reads the thread pointer with `mov r, fs:[0]` and adds the `R_X86_64_TPOFF32` offset with a
+  flag-preserving `lea r, [r + disp32]`; AArch64 uses `mrs r, TPIDR_EL0` plus `ADD lsl #12` / `ADD` with
+  `R_AARCH64_TLSLE_ADD_TPREL_HI12` / `R_AARCH64_TLSLE_ADD_TPREL_LO12_NC`. TLS relocations target the static's exact
+  `STT_TLS` symbol. Local-Exec objects must be linked into the main executable (static, non-PIE, or PIE); `-shared`
+  links fail at link time by design. TLS is rejected on `*-none` targets, Apple Mach-O64 (Darwin TLV),
+  `wasm32-none`, inside `(attrs isr)` leaves, and with `--out-elf`/`--out-bin`.
+- **Outputs:** static storage requires `--out-obj` (flat `--out-elf`/`--out-bin` images have no loader for
+  `.bss`/`.data`). Modules without statics emit byte-identical objects whether or not the capability flags are passed.
+
+### Wasm32 Linear-Memory Intrinsics (`--target wasm32-none`)
+
+- `(wasm-heap-base)` returns the linker-defined `__heap_base` address (an undefined `WASM_SYM_UNDEFINED` data
+  symbol, `i32` zero-extended to `i64`). `alien-ir-verify --verify-wasm-fs` admits exactly this undefined data
+  symbol as a zero-addend value read and rejects direct, stack/register, local-variable, global, and call-propagated
+  memory-access bases derived from it (memory-stored allocator metadata is not tracked through linear memory);
+  `--verify-ir` on `wasm32-none` passes `--allow-static-mut` / `--allow-wasm-grow` through to that object audit.
+- `(wasm-memory-size)` emits `memory.size 0` (zero-extended pages).
+- `(wasm-memory-grow pages)` requires `--allow-wasm-grow`, traps unless `0 <= pages <= 65535`, emits
+  `memory.grow 0`, and sign-extends the result so a failed grow returns `-1`. Without the flag `wasm32-none` keeps
+  its zero-`memory.grow` invariant.
+
+### Verification Contract
+
+- `--emit-mir` appends `(sdata-table ("label" "section" size align (flags... (off N) (sym "name"))) ...)` to the MIR
+  dump. `alien-ir-verify --strict-unpriv --allow-static-mut [--allow-tls --tls-model local-exec --android-api N]`
+  validates every row (static label namespace, mutable `rw` kind, allowlisted section for its kind, size, alignment,
+  and offset consistency, TLS section agreement, the Android API 29 TLS gate, and canonical per-section ordering with
+  exact non-overlap arithmetic) and binds every `lea-rip` / `adr-lbl` reference to a declared row (forged or
+  undeclared static symbols and static labels used by any other instruction are rejected).
+- A fail-closed forward dataflow then runs over every function of the module. Registers and frame slots carry
+  abstract values (untracked integer; integer interval with a value id, a power-of-two alignment, and a symbolic
+  upper bound such as `off <= 64 - n`; static pointer `row + [lo, hi]`; tainted static-derived value; or frame
+  address). Frame slots are keyed by their offset from the entry stack pointer, so `rsp`/`rbp` (and `sp`/`x29`)
+  aliases share one slot map, and every store invalidates the tracked slots its bytes overlap. Blocks are visited in
+  reverse postorder with a deduplicated dirty set, and only loop heads widen (compare-immediate and loop-invariant
+  register thresholds, capped per head).
+- Branch edges refine both operands of register-vs-register compares (signed, unsigned, and sign tests), `test`
+  alignment guards, `tbz`/`tbnz #63`, and `subs`; a compare fact dies as soon as either compared register is
+  overwritten. Every memory access whose base or index is static-derived (base+displacement, x86-64 SIB, AArch64
+  register-indexed and pair forms) must be proven inside `[0, size)` with exact non-wrapping arithmetic (symbolic
+  bounds cancel for `slice-sub` views). Atomics need an offset alignment and a row alignment of at least their
+  width, so `(atomic-xadd-u64! b (* i 8) 1)` and runtime-guarded offsets verify; `:atomic` words admit only
+  full-width offset-0 accesses (`mov` of the word's width or a `lock` / acquire / release / exclusive form).
+- Static pointers never escape to untracked memory, FP/SIMD registers (GPR-to-FP moves and FP reloads of spilled
+  pointers fail), unknown or indirect callees, or any caller-saved register at a `ret`; the compiler zeroes the
+  caller-saved registers a static-bearing leaf wrote with a static-derived value before each `ret` (and turns such
+  a leaf's x86-64 tail jumps into `call` + scrub + `ret`). A frame that held a static pointer may not have its
+  address escape.
+- Functions are summarized bottom-up in Kahn order over the acyclic call graph (live-in registers, clobbers, and
+  caller-frame reads, writes, and escapes over every path). A call or tail call that hands static- or frame-derived
+  values to an in-module callee (in registers, outgoing stack slots, or a caller frame the callee reads) re-analyzes
+  the callee in exactly that context, memoized per context: the callee's own accesses, escapes, and laundering
+  returns are checked against the real rows, its exit values flow back with exact provenance, and an `(attrs isr)`
+  callee reached directly or transitively rejects static arguments. Static slices passed in registers, on the
+  stack, or split across both must carry a length that keeps them inside the row. ISR functions may not reference
+  `:tls` rows or call non-ISR functions, and only `:atomic` rows may be shared between ISR and normal functions.
+  Verified static addresses are then handed to the Tier-B pass as opaque raw data words.
+- At compile time the same rules apply transitively: a static-rooted slice (including `slice-sub` views) may not be
+  passed into any callee parameter that reaches an `(attrs isr)` leaf or an `at-unchecked` access across the module
+  call DAG.
+- `--verify-ir` also passes the staged object to `alien-ir-verify --obj-file`, which independently decodes the
+  ELF64 or Mach-O64 object with every header, table, string, and relocation offset bounds-checked: only allowlisted
+  sections with exact flags may appear (no `SHT_REL`/`RELR`/`CREL`, `SHF_EXCLUDE`, extra executable sections, or
+  executable `.note.GNU-stack`; Mach-O sections limited to `__TEXT,__text`, `__TEXT,__const`, and declared
+  `__DATA,__data`/`__DATA,__bss`, with no duplicates, no relocations outside `__text`, and alignment shifts of at
+  most 12); zero-fill rows must be `SHT_NOBITS` / `S_ZEROFILL` and data rows `PROGBITS` with `SHF_WRITE|SHF_ALLOC`
+  (plus `SHF_TLS` for TLS); each row's symbol must have the right kind (`STT_OBJECT` / `STT_TLS`), value, size,
+  section, and binding (`STB_LOCAL`, or `STB_GLOBAL`+`STV_HIDDEN` / `N_EXT|N_PEXT` for `:export`), and no undeclared
+  symbol may live in a static section; and every relocation against static storage must be an ISA-gated direct or
+  Local-Exec form (never GOT) bound to the row's `:tls` flag, target a declared row base, sit on the expected
+  instruction bytes (`lea [rip+0]`, `ADRP`/`ADD`, flag-preserving `mov fs:[0]` + `lea`, `mrs TPIDR_EL0` + `ADD`),
+  pair AArch64 `HI`/`LO` halves, and match the verified MIR reference count per row. The decoder indexes sections,
+  symbols, and relocations in vectors and hash maps, so its cost is linear in their total count.
+- The freestanding object writers re-read every emitted ELF64/Mach-O64 object (header, `.text` bytes, W^X flags,
+  and exact relocation tuples) before publishing it.
+- `alien-lean --alien-s` rejects every static declaration fail-closed (stateful leaves are not extracted).
 
 ---
 
@@ -666,6 +836,10 @@ build/alien --lean --alien-s --standalone-leaves --import-prelude \
 
 Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers in pure `.aln`, keeping C reserved for the Stage-0 bootstrapper ([`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c)).
 
+- **Module-level state:** `static-buf` / `static-data` / `static-i64` / `static-u32` storage with exclusive
+  static atomics, Local-Exec `:tls` on hosted ELF64 Linux/Android, Wasm32 `wasm-heap-base` /
+  `wasm-memory-size` / opt-in `wasm-memory-grow`, and `alien-ir-verify --allow-static-mut --obj-file` (see
+  [Module-Level Static Storage](#module-level-static-storage-tls-and-wasm32-linear-memory)).
 - **Supported in `--alien-s`:** `i64`/`u64` leaves, 7..16 flattened ABI words, checked `(slice u8 [mut])`
   and `(ptr T [mut])`, `(slice-null? s)`, stack-allocated `local-buf`, `.rodata` constant tables and
   `(bytes ...)`, `struct-layout`, acyclic `call-leaf`, signed `/` and `mod` + checked
@@ -677,7 +851,6 @@ Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers 
   `alien-lean --alien-s` Lean 4 extraction.
 - **Not yet supported in `--alien-s`:**
   - External C/host function declarations and indirect function-pointer calls (`extern-fn` / `call-indirect`) inside Typed Alien-S modules.
-  - Writable `.bss` / `.data` module-static buffers and globals alongside existing `.rodata` tables.
   - Wider SIMD and low-precision lanes (`v256`/`v512`, `f16`/`bf16`, NEON `SDOT`) beyond portable 128-bit `v128`.
   - Cross-module Typed Alien-S imports, multi-return values, and bounded recursion (bounded recursion is unsupported today, and `alien-ir-verify --verify-wasm-fs --allow-bounded-recursion` fails closed).
   - Expanded `--allow-priv-isa` interrupt-handler and bare-metal boot intrinsics.
