@@ -215,33 +215,50 @@
                     (r16-resolve-ties arr1 s3 x i cnt (fx- budget (fx+ rc 1))))))))))
         ((fx>= i cnt) (put arr last budget))
         (t
-         (let ((t0 (r16-skip-unique arr x (fx+ i 1) cnt (u8-vec-u32-at x (i32-vec-ref arr i)))))
+         (let ((t0 (r16-skip-unique arr x (fx+ i 1) cnt (u8-vec-u56-at x (i32-vec-ref arr i)))))
            (if (fx>= t0 cnt)
              (put arr last budget)
              (let* ((p0 (i32-vec-ref arr t0))
-                    (j (r16-tie-end8 arr x p0 (fx+ t0 2) cnt)))
-               (if (fx<= (fx- j t0) 10)
-                 (let* (((a1 !i32-vec) (sfx-ins arr x 8 t0 (fx+ t0 1) (fx- j 1) budget))
-                        (rem (i32-vec-ref a1 last)))
-                   (if (fx<= rem 0) a1 (r16-resolve-ties a1 stk x j cnt rem)))
-                 (r16-resolve-ties arr (mkq-push stk t0 (fx- j 1) 8) x j cnt budget)))))))))
+                    (k56 (u8-vec-u56-at x p0))
+                    (b7 (u8-vec-ref x (fx+ p0 7)))
+                    (j (r16-tie-end8 arr x k56 b7 (fx+ t0 2) cnt))
+                    (tlen (fx- j t0)))
+               (cond
+                 ((fx= tlen 2)
+                  (let* ((p1 (i32-vec-ref arr (fx+ t0 1))) (n (len x)) (lim8 (fx- n 8))
+                         (pa (fx+ p0 8)) (pb (fx+ p1 8))
+                         (c (if (and (fx<= pa lim8) (fx<= pb lim8))
+                              (let ((ka (u64-bswap (u8-vec-u64-at x pa))) (kb (u64-bswap (u8-vec-u64-at x pb))))
+                                (cond ((u64< ka kb) -1) ((u64> ka kb) 1) (t (sfx-cmp-lim x n lim8 p0 p1 16 2))))
+                              (sfx-cmp-lim x n lim8 p0 p1 8 1))))
+                    (if (fx= c 0)
+                      (put arr last 0)
+                      (let ((rem1 (fx- budget (if (fx< c 0) (fx- 0 c) c))))
+                        (if (fx<= rem1 0)
+                          (put arr last 0)
+                          (r16-resolve-ties (if (fx> c 0) (put (put arr t0 p1) (fx+ t0 1) p0) arr) stk x j cnt rem1))))))
+                 ((fx<= tlen 10)
+                  (let* (((a1 !i32-vec) (sfx-ins arr x 8 t0 (fx+ t0 1) (fx- j 1) budget))
+                         (rem (i32-vec-ref a1 last)))
+                    (if (fx<= rem 0) a1 (r16-resolve-ties a1 stk x j cnt rem))))
+                 (t (r16-resolve-ties arr (mkq-push stk t0 (fx- j 1) 8) x j cnt budget))))))))))
 
-  ;; Zero-alloc 5-reg-param singleton scanner: checks 4B u32 prefix first, only loading bytes 4..7 on 4B match.
-  (def- r16-skip-unique ((arr &i32-vec) (x u8-vec) (i i64) (cnt i64) (klo i64)) -> i64
+  ;; Zero-alloc 5-reg-param singleton scanner: checks 7-byte u56 fixnum prefix first (64x fewer false positives than u32!).
+  (def- r16-skip-unique ((arr &i32-vec) (x u8-vec) (i i64) (cnt i64) (kprev i64)) -> i64
     (if (fx>= i cnt) cnt
-      (let* ((p (i32-vec-ref arr i)) (lo (u8-vec-u32-at x p)))
-        (if (and (fx= lo klo)
-                 (fx= (u8-vec-u32-at x (fx+ p 4)) (u8-vec-u32-at x (fx+ (i32-vec-ref arr (fx- i 1)) 4))))
+      (let* ((p (i32-vec-ref arr i)) (k (u8-vec-u56-at x p)))
+        (if (and (fx= k kprev)
+                 (fx= (u8-vec-ref x (fx+ p 7)) (u8-vec-ref x (fx+ (i32-vec-ref arr (fx- i 1)) 7))))
           (fx- i 1)
-          (r16-skip-unique arr x (fx+ i 1) cnt lo)))))
+          (r16-skip-unique arr x (fx+ i 1) cnt k)))))
 
-  ;; Advances j while arr[j] shares exact 8-byte prefix with p0 (single u64 load per element).
-  (def- r16-tie-end8 ((arr &i32-vec) (x u8-vec) (p0 i64) (j i64) (m i64)) -> i64
-    (cond
-      ((fx>= j m) j)
-      ((u64= (u8-vec-u64-at x (i32-vec-ref arr j)) (u8-vec-u64-at x p0))
-       (r16-tie-end8 arr x p0 (fx+ j 1) m))
-      (t j)))
+  ;; Advances j while arr[j] shares exact 8-byte prefix (k56, b7) with p0 (zero x[p0] reload inside loop!).
+  (def- r16-tie-end8 ((arr &i32-vec) (x u8-vec) (k56 i64) (b7 i64) (j i64) (m i64)) -> i64
+    (if (fx>= j m) j
+      (let ((p (i32-vec-ref arr j)))
+        (if (and (fx= (u8-vec-u56-at x p) k56) (fx= (u8-vec-ref x (fx+ p 7)) b7))
+          (r16-tie-end8 arr x k56 b7 (fx+ j 1) m)
+          j))))
 
   ;; Inserts the <= 4 rare EOF LMS positions (p > n - 8, remaining len <= 7 -> <= 8 cmp steps/elem) into sorted arr[0..cnt..m).
   ;; Per-insert budget 16*cnt + 16 (<= 33.6M, fits i32) strictly exceeds max possible 8*cnt steps for n <= 4,194,304.
@@ -285,26 +302,34 @@
              (sais-bytes x))))
         (t (sais-bytes x)))))
 
-  ;; 2-byte word-unrolled descending byte classifier (compact Wasm32, zero len(x) load in loop, zero LICM spills).
+  ;; 4-byte word-unrolled descending byte classifier (halves loop iterations, u8-vec loads/bounds, and rsb packing).
   (def- classify-u8 ((counts !i32-vec) (lms !i32-vec) (x u8-vec) (p i64) (lo i64) (rsb i64)) -> i32-vec
     (cond
-      ((fx>= p 1)
-       (let* ((w (u8-vec-u16-at x (fx- p 1)))
-              (a1 (fxshr w 8)) (rb0 (fxand rsb 255)) (rs0 (fxshr rsb 8))
-              (s1 (fxand (fxshr (fx- (fx- a1 rb0) rs0) 60) 1)) (r1 (fxand rs0 (fxxor s1 1)))
-              ((c1 !i32-vec) (put counts a1 (fx+ (i32-vec-ref counts a1) 1)))
-              (lo1 (fx- lo r1)) ((l1 !i32-vec) (if (fx= r1 1) (put lms lo1 (fx+ p 1)) lms))
+      ((fx>= p 3)
+       (let* ((w (u8-vec-u32-at x (fx- p 3)))
+              (a3 (fxshr w 24)) (rb0 (fxand rsb 255)) (rs0 (fxshr rsb 8))
+              (s3 (fxand (fxshr (fx- (fx- a3 rb0) rs0) 60) 1)) (r3 (fxand rs0 (fxxor s3 1)))
+              ((c1 !i32-vec) (put counts a3 (fx+ (i32-vec-ref counts a3) 1)))
+              (lo1 (fx- lo r3)) ((l1 !i32-vec) (if (fx= r3 1) (put lms lo1 (fx+ p 1)) lms))
+              (a2 (fxand (fxshr w 16) 255))
+              (s2 (fxand (fxshr (fx- (fx- a2 a3) s3) 60) 1)) (r2 (fxand s3 (fxxor s2 1)))
+              ((c2 !i32-vec) (put c1 a2 (fx+ (i32-vec-ref c1 a2) 1)))
+              (lo2 (fx- lo1 r2)) ((l2 !i32-vec) (if (fx= r2 1) (put l1 lo2 p) l1))
+              (a1 (fxand (fxshr w 8) 255))
+              (s1 (fxand (fxshr (fx- (fx- a1 a2) s2) 60) 1)) (r1 (fxand s2 (fxxor s1 1)))
+              ((c3 !i32-vec) (put c2 a1 (fx+ (i32-vec-ref c2 a1) 1)))
+              (lo3 (fx- lo2 r1)) ((l3 !i32-vec) (if (fx= r1 1) (put l2 lo3 (fx- p 1)) l2))
               (a0 (fxand w 255))
               (s0 (fxand (fxshr (fx- (fx- a0 a1) s1) 60) 1)) (r0 (fxand s1 (fxxor s0 1)))
-              ((c2 !i32-vec) (put c1 a0 (fx+ (i32-vec-ref c1 a0) 1)))
-              (lo2 (fx- lo1 r0)) ((l2 !i32-vec) (if (fx= r0 1) (put l1 lo2 p) l1)))
-         (classify-u8 c2 l2 x (fx- p 2) lo2 (fxor (fxshl s0 8) a0))))
-      ((fx= p 0)
-       (let* ((a (u8-vec-ref x 0)) (rb (fxand rsb 255)) (rs (fxshr rsb 8))
+              ((c4 !i32-vec) (put c3 a0 (fx+ (i32-vec-ref c3 a0) 1)))
+              (lo4 (fx- lo3 r0)) ((l4 !i32-vec) (if (fx= r0 1) (put l3 lo4 (fx- p 2)) l3)))
+         (classify-u8 c4 l4 x (fx- p 4) lo4 (fxor (fxshl s0 8) a0))))
+      ((fx>= p 0)
+       (let* ((a (u8-vec-ref x p)) (rb (fxand rsb 255)) (rs (fxshr rsb 8))
               (is-s (fxand (fxshr (fx- (fx- a rb) rs) 60) 1)) (rlms (fxand rs (fxxor is-s 1)))
               ((c1 !i32-vec) (put counts a (fx+ (i32-vec-ref counts a) 1)))
-              (nlo (fx- lo rlms)) ((l1 !i32-vec) (if (fx= rlms 1) (put lms nlo 1) lms)))
-         (suffix-order-run x (len x) nlo (len l1) l1 c1)))
+              (nlo (fx- lo rlms)) ((l1 !i32-vec) (if (fx= rlms 1) (put lms nlo (fx+ p 1)) lms)))
+         (classify-u8 c1 l1 x (fx- p 1) nlo (fxor (fxshl is-s 8) a))))
       (t (suffix-order-run x (len x) lo (len lms) lms counts))))
 
   ;; Final S-type induction (sa at param 0 -> __pwf, descends j=last..0 directly without extra sub/len checks).

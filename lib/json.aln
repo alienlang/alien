@@ -262,58 +262,44 @@
        (14 100000000000000.0) (else 1000000000000000.0)))
 
   ;; Clinger's fast path for a plain decimal of at most 15 significant digits with no exponent: single bytes-u32-at load
-  ;; handles 1..3 fractional digits (e.g. .74, .875) with 1 bounds check and a single shared box/sign return site.
+  ;; handles 1..3 fractional digits (e.g. .09, .74, .875) with zero redundant byte loads after 1..2-digit fractions.
   (def- (parse-float-fast v) ((s str) (start i64) (i1 i64) (dot i64) (acc i64) (n i64) (neg bool)) -> (values bool v i64)
-    (let ((f0 (fx+ dot 1))
-          (room (fx- 15 (fx- dot i1))))
-      (if (or (fx<= room 0) (fx>= f0 n))
+    (let ((f0 (fx+ dot 1)) (room (fx- 15 (fx- dot i1))))
+      (if (or (fx<= room 0) (fx>= f0 n) (not (digit-p (byte s f0))))
         (parse-number-slow s start i1 dot n)
-        (bind ((sp i64) (sa i64))
-          (cond
-            ((and (fx>= room 2) (fx<= (fx+ dot 4) n))
-             (let* ((w (bytes-u32-at s dot))
-                    (d0 (fx- (fxand (fxshr w 8) 255) 48)))
-               (if (or (fx< d0 0) (fx> d0 9))
-                 (values -1 0)
-                 (let* ((b1 (fxand (fxshr w 16) 255)) (d1 (fx- b1 48)) (m1 (fx+ (fx* acc 10) d0)))
-                   (cond
-                     ((and (fx>= d1 0) (fx<= d1 9))
-                      (let* ((b2 (fxshr w 24)) (d2 (fx- b2 48)) (m2 (fx+ (fx* m1 10) d1)))
-                        (cond
-                          ((and (fx>= d2 0) (fx<= d2 9))
-                           (if (fx< room 3)
-                             (values -1 0)
-                             (let ((m3 (fx+ (fx* m2 10) d2)) (p4 (fx+ dot 4)))
-                               (if (fx>= p4 n)
-                                 (values -4 m3)
-                                 (let ((b3 (byte s p4)))
-                                   (cond
-                                     ((or (fx= b3 101) (fx= b3 69)) (values -1 0))
-                                     ((digit-p b3) (values p4 m3))
-                                     (t (values -4 m3))))))))
-                          ((or (fx= b2 101) (fx= b2 69)) (values -1 0))
-                          (t (values -3 m2)))))
-                     ((or (fx= b1 101) (fx= b1 69)) (values -1 0))
-                     (t (values -2 m1)))))))
-            ((digit-p (byte s f0)) (values f0 acc))
-            (t (values -1 0)))
-          (if (fx= sp -1)
-            (parse-number-slow s start i1 dot n)
-            (bind ((m i64) (e i64))
-              (cond
-                ((fx= sp -4) (values sa (fx+ dot 4)))
-                ((fx= sp -3) (values sa (fx+ dot 3)))
-                ((fx= sp -2) (values sa (fx+ dot 2)))
-                (t
-                 (let ((lim (if (fx< (fx+ f0 room) n) (fx+ f0 room) n)))
-                   (bind ((m0 i64) (e0 i64)) (scan-int-fast s sp lim sa)
-                     (if (and (fx< e0 n) (let ((b (byte s e0))) (or (digit-p b) (fx= b 101) (fx= b 69))))
-                       (values 0 -1)
-                       (values m0 e0))))))
-              (if (fx< e 0)
-                (parse-number-slow s start i1 dot n)
-                (let ((fv (f64/ (f64 m) (pow10-f64 (fx- e f0)))))
-                  (values t (json-node (if neg (f64* -1.0 fv) fv)) e)))))))))
+        (let ((lim (if (fx< (fx+ f0 room) n) (fx+ f0 room) n)))
+          (bind ((m i64) (e i64))
+            (if (and (fx>= room 2) (fx<= (fx+ dot 4) n))
+              (let* ((w (bytes-u32-at s dot)) (m1 (fx+ (fx* acc 10) (fx- (fxand (fxshr w 8) 255) 48)))
+                     (b1 (fxand (fxshr w 16) 255)) (d1 (fx- b1 48)))
+                (cond
+                  ((and (fx>= d1 0) (fx<= d1 9))
+                   (let* ((m2 (fx+ (fx* m1 10) d1)) (b2 (fxshr w 24)) (d2 (fx- b2 48)))
+                     (cond
+                       ((and (fx>= d2 0) (fx<= d2 9))
+                        (if (fx< room 3) (values 0 -1)
+                          (let ((m3 (fx+ (fx* m2 10) d2)) (p4 (fx+ dot 4)))
+                            (if (fx>= p4 n)
+                              (values m3 p4)
+                              (let ((b3 (byte s p4)))
+                                (cond
+                                  ((or (fx= b3 101) (fx= b3 69)) (values 0 -1))
+                                  ((digit-p b3)
+                                   (bind ((m0 i64) (e0 i64)) (scan-int-fast s p4 lim m3)
+                                     (if (and (fx< e0 n) (let ((b (byte s e0))) (or (digit-p b) (fx= b 101) (fx= b 69))))
+                                       (values 0 -1) (values m0 e0))))
+                                  (t (values m3 p4))))))))
+                       ((or (fx= b2 101) (fx= b2 69)) (values 0 -1))
+                       (t (values m2 (fx+ dot 3))))))
+                  ((or (fx= b1 101) (fx= b1 69)) (values 0 -1))
+                  (t (values m1 (fx+ dot 2)))))
+              (bind ((m0 i64) (e0 i64)) (scan-int-fast s f0 lim acc)
+                (if (and (fx< e0 n) (let ((b (byte s e0))) (or (digit-p b) (fx= b 101) (fx= b 69))))
+                  (values 0 -1) (values m0 e0))))
+            (if (fx< e 0)
+              (parse-number-slow s start i1 dot n)
+              (let ((fv (f64/ (f64 m) (pow10-f64 (fx- e f0)))))
+                (values t (json-node (if neg (f64* -1.0 fv) fv)) e))))))))
 
   ;; Expands the post-digit dispatch after scanning an integer prefix acc ending at pos: returns fixnum directly on
   ;; delimiters, or dispatches to Clinger float / slow number parser on '.', 'e', 'E', or overflow digit.
@@ -387,61 +373,102 @@
              (bind ((acc i64) (i2 i64)) (scan-int-fast s (fx+ i1 1) lim d0)
                (finish-num s start i1 i2 acc n neg))))))))
 
-  ;; Non-negative RFC 8259 numeric fast path using one bytes-u32-at load for the first 4 bytes; precondition: i < n and
-  ;; s[i] is ASCII digit '0'..'9' (1 bounds check for 1..4+ digit ints and 1..3-digit decimal prefixes).
+  ;; Non-negative RFC 8259 numeric fast path using one bytes-u32-at load (1-digit before SWAR; 4-digit avoids 4plus).
   (def- (parse-pos-number v) ((s str) (i i64) (n i64)) -> (values bool v i64)
     (if (fx> (fx+ i 4) n)
       (parse-num-cold s i i n nil)
-      (let* ((w (bytes-u32-at s i)) (b0 (fxand w 255)))
-        (if (and (fx= b0 48) (digit-p (fxand (fxshr w 8) 255)))
-          (values nil (json-node "leading zero in JSON number") i)
-          (bind ((acc i64) (pos i64) (nb i64))
-            (cond
-              ((fx= b0 48) (values 0 (fx+ i 1) (fxand (fxshr w 8) 255)))
-              ((swar-4d-ok? w) (parse-digits-4plus s i n w))
-              (t
-               (let ((d0 (fx- b0 48)) (b1 (fxand (fxshr w 8) 255)))
-                 (if (not (digit-p b1)) (values d0 (fx+ i 1) b1)
-                   (let ((a1 (fx+ (fx* d0 10) (fx- b1 48))) (b2 (fxand (fxshr w 16) 255)))
-                     (if (not (digit-p b2)) (values a1 (fx+ i 2) b2)
-                       (values (fx+ (fx* a1 10) (fx- b2 48)) (fx+ i 3) (fxshr w 24))))))))
-            (cond
-              ((fx= nb 46) (parse-float-fast s i i pos acc n nil))
-              ((or (fx= nb 101) (fx= nb 69) (digit-p nb)) (parse-number-slow s i i pos n))
-              (t (values t (json-node acc) pos))))))))
+      (let* ((w (bytes-u32-at s i))
+             (b0 (fxand w 255))
+             (b1 (fxand (fxshr w 8) 255)))
+        (cond
+          ((not (digit-p b1))
+           (cond
+             ((fx= b1 46) (parse-float-fast s i i (fx+ i 1) (fx- b0 48) n nil))
+             ((or (fx= b1 101) (fx= b1 69)) (parse-number-slow s i i (fx+ i 1) n))
+             (t (values t (json-node (fx- b0 48)) (fx+ i 1)))))
+          ((fx= b0 48)
+           (values nil (json-node "leading zero in JSON number") i))
+          (t
+           (bind ((acc i64) (pos i64) (nb i64))
+             (if (swar-4d-ok? w)
+               (let ((p4 (fx+ i 4)))
+                 (if (fx>= p4 n)
+                   (values (swar-4d-val w) p4 -1)
+                   (let ((b4 (byte s p4)))
+                     (if (digit-p b4)
+                       (parse-digits-4plus s i n w)
+                       (values (swar-4d-val w) p4 b4)))))
+               (let ((a2 (fx+ (fx* (fx- b0 48) 10) (fx- b1 48))) (b2 (fxand (fxshr w 16) 255)))
+                 (if (not (digit-p b2)) (values a2 (fx+ i 2) b2)
+                   (values (fx+ (fx* a2 10) (fx- b2 48)) (fx+ i 3) (fxshr w 24)))))
+             (cond
+               ((fx= nb 46) (parse-float-fast s i i pos acc n nil))
+               ((or (fx= nb 101) (fx= nb 69) (digit-p nb)) (parse-number-slow s i i pos n))
+               (t (values t (json-node acc) pos)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Array & Object parser
   ;; ---------------------------------------------------------------------------
 
-  ;; Parses one array element and the byte after it: (values ok val next more), inlining short strings, compact objects & `,`/']'.
+  ;; Parses one array element and the byte after it: (values ok val next more), inlining short strings & compact `,`/']'.
   (def- (array-item v) ((s str) (i i64) (n i64) (du i64)) -> (values bool v i64 bool)
     (let ((b0 (if (fx< i n) (byte s i) -1)))
       (bind ((ok bool) val (next i64))
         (cond
-          ((fx= b0 34)
-           (bind ((sok bool) (st str) (sn i64)) (parse-short-str-or s i n)
-             (values sok (json-node st) sn)))
+          ((fx= b0 34) (bind ((sok bool) (st str) (sn i64)) (parse-short-str-or s i n) (values sok (json-node st) sn)))
           ((and (fx>= b0 48) (fx<= b0 57)) (parse-pos-number s i n))
           ((and (fx= b0 123) (fx< du 22) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 34))
            (parse-object-first s (fx+ i 1) n (fx+ du 2)))
           (t (parse-value s i n (fx+ du 2))))
         (if (not ok)
           (values nil val next nil)
-          (let ((b0 (if (fx< next n) (byte s next) -1)))
+          (let ((b1 (if (fx< next n) (byte s next) -1)))
             (cond
-              ((fx= b0 44)
-               (let ((nx (fx+ next 1)))
-                 (values t val (if (and (fx< nx n) (fx> (byte s nx) 32)) nx (skip-ws-slow s nx n)) t)))
-              ((fx= b0 93) (values t val (fx+ next 1) nil))
+              ((fx= b1 44) (let ((nx (fx+ next 1))) (values t val (if (and (fx< nx n) (fx> (byte s nx) 32)) nx (skip-ws-slow s nx n)) t)))
+              ((fx= b1 93) (values t val (fx+ next 1) nil))
               (t
-               (let* ((j (if (fx> b0 32) next (skip-ws-slow s next n)))
-                      (b (if (fx< j n) (byte s j) -1)))
+               (let* ((j (if (fx> b1 32) next (skip-ws-slow s next n))) (b (if (fx< j n) (byte s j) -1)))
                  (cond
                    ((fx= b 44) (values t val (skip-ws s (fx+ j 1) n) t))
                    ((fx= b 93) (values t val (fx+ j 1) nil))
                    ((fx< b 0) (values nil (json-node "unterminated JSON array") j nil))
                    (t (values nil (json-node "expected ',' or ']' in JSON array") j nil)))))))))))
+
+  ;; Shared 1-copy exit/separator handler for parse-obj-array (handles `]`, whitespace, mixed elements, and errors).
+  (def- (obj-arr-end v) ((s str) (nk i64) (n i64) (vs (vec v)) (du i64)) -> (values bool v i64)
+    (cond
+      ((fx< (len s) 0) (obj-arr-end s nk n vs du))
+      ((and (fx< nk n) (fx= (byte s nk) 93)) (values t (json-node vs) (fx+ nk 1)))
+      (t
+       (let* ((j (skip-ws-slow s nk n)) (b (if (fx< j n) (byte s j) -1)))
+         (cond
+           ((fx= b 93) (values t (json-node vs) (fx+ j 1)))
+           ((fx= b 44) (let ((cnt (vec-len vs))) (parse-array-loop s (skip-ws s (fx+ j 1) n) n (vec-to-rev-list vs 0 cnt nil) cnt du)))
+           ((fx< b 0) (values nil (json-node "unterminated JSON array") j))
+           (t (values nil (json-node "expected ',' or ']' in JSON array") j)))))))
+
+  ;; Compile-time 1..8 unroller for parse-obj-array calling 4-param parse-object-first directly (zero array-item calls).
+  (defmacro obj-arr-unroll (k maxk pos vs)
+    (let* ((ks (str k)) (ok (sym (cat "oa--ok" ks))) (vv (sym (cat "oa--v" ks))) (nk (sym (cat "oa--n" ks)))
+           (all (append vs (list vv))))
+      (if (fx= k maxk)
+        `(bind ((,ok bool) ,vv (,nk i64)) (parse-object-first s ,pos n du2)
+           (cond
+             ((not ,ok) (values nil ,vv ,nk))
+             ((and (fx< ,nk n) (fx= (byte s ,nk) 93)) (values t (json-node (vec ,@all)) (fx+ ,nk 1)))
+             ((and (fx<= (fx+ ,nk 4) n) (fx= (fxand (bytes-u32-at s ,nk) 16777215) 2259756))
+              (parse-array-loop s (fx+ ,nk 1) n (list ,@(reverse all)) ,(fx+ k 1) du))
+             (t (obj-arr-end s ,nk n (vec ,@all) du))))
+        `(bind ((,ok bool) ,vv (,nk i64)) (parse-object-first s ,pos n du2)
+           (cond
+             ((not ,ok) (values nil ,vv ,nk))
+             ((and (fx<= (fx+ ,nk 4) n) (fx= (fxand (bytes-u32-at s ,nk) 16777215) 2259756))
+              (obj-arr-unroll ,(fx+ k 1) ,maxk (fx+ ,nk 2) ,all))
+             (t (obj-arr-end s ,nk n (vec ,@all) du)))))))
+
+  ;; Zero-cons 1..8 unrolled object-array fast path calling parse-object-first directly (zero array-item wrapper calls).
+  (def- (parse-obj-array v) ((s str) (i i64) (n i64) (du i64)) -> (values bool v i64)
+    (let ((du2 (fx+ du 2))) (obj-arr-unroll 0 7 i ())))
 
   ;; Fills fresh unique dst[idx..0] backwards from reversed element list acc in one zero-alloc pass (no reverse, no
   ;; apply vec, no old-gen write barriers).
@@ -450,8 +477,7 @@
       (let ((done dst)) done)
       (fill-rev-vec (cdr acc) (put dst idx (car acc)) (fx- idx 1))))
 
-  ;; Parses the elements after the first eight, consing them onto acc (newest first) while counting cnt, then fills the
-  ;; exact final vector in a single backwards pass at ']'.
+  ;; Parses elements past the first eight, consing them onto acc (newest first) while counting cnt, then fills dst at ']'.
   (def- (parse-array-loop v) ((s str) (i i64) (n i64) (acc (list v)) (cnt i64) (du i64)) -> (values bool v i64)
     (bind ((ok bool) val (next i64) (more bool)) (array-item s i n du)
       (cond
@@ -459,49 +485,23 @@
         (more (parse-array-loop s next n (cons val acc) (fx+ cnt 1) du))
         (t (values t (json-node (fill-rev-vec acc (vec-make (fx+ cnt 1) val) (fx- cnt 1))) next)))))
 
-  ;; Parses a non-empty array whose first element starts at i. Up to eight elements are built with one direct inlined
-  ;; vec call; longer arrays cons onto a counted list and finish in one backwards pass via fill-rev-vec.
+  ;; Compile-time 1..8 unroller for general non-empty JSON arrays (zero cons cells for length <= 8).
+  (defmacro arr-unroll (k maxk pos vs)
+    (let* ((ks (str k)) (ok (sym (cat "ar--ok" ks))) (vv (sym (cat "ar--v" ks)))
+           (nk (sym (cat "ar--n" ks))) (mk (sym (cat "ar--m" ks))) (all (append vs (list vv))))
+      `(bind ((,ok bool) ,vv (,nk i64) (,mk bool)) (array-item s ,pos n du)
+         (cond
+           ((not ,ok) (values nil ,vv ,nk))
+           ((not ,mk) (values t (json-node (vec ,@all)) ,nk))
+           (t ,(if (fx= k maxk)
+                 `(parse-array-loop s ,nk n (list ,@(reverse all)) ,(fx+ k 1) du)
+                 `(arr-unroll ,(fx+ k 1) ,maxk ,nk ,all)))))))
+
+  ;; Parses a non-empty array whose first element starts at i, routing compact `{"` object arrays to parse-obj-array.
   (def- (parse-array v) ((s str) (i i64) (n i64) (du i64)) -> (values bool v i64)
-    (bind ((ok0 bool) v0 (n0 i64) (m0 bool)) (array-item s i n du)
-      (cond
-        ((not ok0) (values nil v0 n0))
-        ((not m0) (values t (json-node (vec v0)) n0))
-        (t
-         (bind ((ok1 bool) v1 (n1 i64) (m1 bool)) (array-item s n0 n du)
-           (cond
-             ((not ok1) (values nil v1 n1))
-             ((not m1) (values t (json-node (vec v0 v1)) n1))
-             (t
-              (bind ((ok2 bool) v2 (n2 i64) (m2 bool)) (array-item s n1 n du)
-                (cond
-                  ((not ok2) (values nil v2 n2))
-                  ((not m2) (values t (json-node (vec v0 v1 v2)) n2))
-                  (t
-                   (bind ((ok3 bool) v3 (n3 i64) (m3 bool)) (array-item s n2 n du)
-                     (cond
-                       ((not ok3) (values nil v3 n3))
-                       ((not m3) (values t (json-node (vec v0 v1 v2 v3)) n3))
-                       (t
-                        (bind ((ok4 bool) v4 (n4 i64) (m4 bool)) (array-item s n3 n du)
-                          (cond
-                            ((not ok4) (values nil v4 n4))
-                            ((not m4) (values t (json-node (vec v0 v1 v2 v3 v4)) n4))
-                            (t
-                             (bind ((ok5 bool) v5 (n5 i64) (m5 bool)) (array-item s n4 n du)
-                               (cond
-                                 ((not ok5) (values nil v5 n5))
-                                 ((not m5) (values t (json-node (vec v0 v1 v2 v3 v4 v5)) n5))
-                                 (t
-                                  (bind ((ok6 bool) v6 (n6 i64) (m6 bool)) (array-item s n5 n du)
-                                    (cond
-                                      ((not ok6) (values nil v6 n6))
-                                      ((not m6) (values t (json-node (vec v0 v1 v2 v3 v4 v5 v6)) n6))
-                                      (t
-                                       (bind ((ok7 bool) v7 (n7 i64) (m7 bool)) (array-item s n6 n du)
-                                         (cond
-                                           ((not ok7) (values nil v7 n7))
-                                           ((not m7) (values t (json-node (vec v0 v1 v2 v3 v4 v5 v6 v7)) n7))
-                                           (t (parse-array-loop s n7 n (list v7 v6 v5 v4 v3 v2 v1 v0) 8 du))))))))))))))))))))))))))
+    (if (and (fx< (fx+ i 1) n) (fx< du 22) (fx= (byte s i) 123) (fx= (byte s (fx+ i 1)) 34))
+      (parse-obj-array s (fx+ i 1) n du)
+      (arr-unroll 0 7 i ())))
 
   ;; Cold whitespace/error continuation after a parsed object key (non-acyclic, 1 shared copy).
   (def- (parse-colon-val-slow v) ((s str) (k-next i64) (n i64) (du i64)) -> (values bool v i64)
@@ -546,7 +546,7 @@
           ((fx< b 0) (values -1 "unterminated JSON object" j))
           (t (values -1 "expected ',' or '}' in JSON object" j))))))
 
-  ;; Non-loop first-member object parser: zero LICM prologue spills, zero dup-key check, direct rt_b_map_put for 1-key '}' objects.
+  ;; Non-loop first-member object parser: zero LICM spills, 100% tailcall to 5-reg parse-object-loop, direct 1-key map-put.
   (def- (parse-object-first v) ((s str) (i i64) (n i64) (du i64)) -> (values bool v i64)
     (bind ((kok bool) (key str) (k-next i64)) (parse-short-str-or s i n)
       (if (not kok) (values nil (json-node key) k-next)
@@ -564,7 +564,7 @@
                      ((fx= tag 0) (let (((e (map str v)) (map))) (values t (json-node (map-put e key val)) pos)))
                      (t (values nil (json-node msg) pos))))))))))))
 
-  ;; Hot object-member loop for keys 2..N (strictly self-tail-recursive for O(1) Wasm32 --wasm-no-tail-call stack, ','-first).
+  ;; Hot object-member loop for keys 2..N (strictly 5-reg self-tail-recursive for O(1) Wasm32 stack, zero spills!).
   (def- (parse-object-loop v) ((s str) (i i64) (n i64) (m (!map str v)) (du i64)) -> (values bool v i64)
     (bind ((kok bool) (key str) (k-next i64)) (parse-short-str-or s i n)
       (cond
@@ -1076,51 +1076,44 @@
   (def- fail-with ((out !strbuf) (code i64)) -> !strbuf
     (strbuf-push-byte! (strbuf-clear! out) code))
 
-  ;; Cold fallback for write-single-open-key when the key needs escaping or is > 5 bytes (1 shared copy).
+  ;; Cold fallback for write-map-single when the key needs escaping or is > 5 bytes (1 shared copy).
   (def- write-single-key-slow ((ks str) (out !strbuf)) -> !strbuf
     (if (fx< (len ks) 0)
       (write-single-key-slow ks out)
       (let (((o1 !strbuf) (write-quoted ks (strbuf-push-byte! out 123))))
         (if (fx= (strbuf-len o1) 1) o1 (strbuf-push-byte! o1 58)))))
 
-  ;; Emits `{"<ks>":` for a 1-key map with 1..2 inline stores via O(1) length jump table on clean 0..5B ASCII keys.
-  (def- write-single-open-key ((ks str) (out !strbuf)) -> !strbuf
-    (case (len ks)
-      (0 (strbuf-push-u32! out 975315579))
-      (1 (let ((b0 (byte ks 0)))
-           (if (plain-ascii-byte? b0)
-             (strbuf-push-byte! (strbuf-push-u32! out (fxor 8827 (fxor (fxshl b0 16) 570425344))) 58)
-             (write-single-key-slow ks out))))
-      (2 (let ((w0 (bytes-u16-at ks 0)))
-           (if (fx= (swar-bad-u32 (fxor w0 1094778880)) 0)
-             (strbuf-push-u16! (strbuf-push-u32! out (fxor 8827 (fxshl w0 16))) 14882)
-             (write-single-key-slow ks out))))
-      (3 (let ((w0 (fxor (bytes-u16-at ks 0) (fxshl (byte ks 2) 16))))
-           (if (fx= (swar-bad-u32 (fxor w0 1090519040)) 0)
-             (strbuf-push-u56! out (fxor 8827 (fxor (fxshl w0 16) 16362932044562432)))
-             (write-single-key-slow ks out))))
-      (4 (let ((w0 (bytes-u32-at ks 0)))
-           (if (fx= (swar-bad-u32 w0) 0)
-             (strbuf-push-u64! out (u64-or 8827 (u64-or (u64-shl (u64-and w0 4294967295) 16) (u64-shl 14882 48))))
-             (write-single-key-slow ks out))))
-      (5 (let ((w0 (bytes-u32-at ks 0)) (b4 (byte ks 4)))
-           (if (and (fx= (swar-bad-u32 w0) 0) (plain-ascii-byte? b4))
-             (strbuf-push-byte!
-               (strbuf-push-u64! out
-                 (u64-or 8827 (u64-or (u64-shl (u64-and w0 4294967295) 16) (u64-or (u64-shl b4 48) (u64-shl 34 56)))))
-               58)
-             (write-single-key-slow ks out))))
-      (else (write-single-key-slow ks out))))
-
-  ;; Emits a 1-key map in one HAMT traversal via map-fold with inline short-key and zero-rt-strbuf-len scalar fast paths.
-  (def- (write-map-single k v sh) ((m (map k v)) (off sh) (depth i64) (out !strbuf)) -> !strbuf
-    (let ((kv (map-fold single-kv-fn nil m)))
+  ;; Emits a 1-key map in one HAMT traversal via map-fold: leading comma establishes one shared wr_slow proof for key + value!
+  (def- (write-map-single k v sh) ((m (map k v)) (off sh) (depth i64) (comma bool) (out !strbuf)) -> !strbuf
+    (let ((kv (map-fold single-kv-fn nil m))
+          ((o0 !strbuf) (if comma (strbuf-push-byte! out 44) out)))
       (if (null kv)
-        (strbuf-push-u16! out 32123)
-        (let* ((rk (car kv))
-               (mv (cdr kv))
-               (ks (if (stringp rk) rk (str rk)))
-               ((o1 !strbuf) (write-single-open-key ks out)))
+        (strbuf-push-u16! o0 32123)
+        (let* ((rk (car kv)) (mv (cdr kv)) (ks (if (stringp rk) rk (str rk)))
+               ((o1 !strbuf)
+                (case (len ks)
+                  (1 (let ((b0 (byte ks 0)))
+                       (if (plain-ascii-byte? b0)
+                         (strbuf-push-byte! (strbuf-push-u32! o0 (fxor 8827 (fxor (fxshl b0 16) 570425344))) 58)
+                         (write-single-key-slow ks o0))))
+                  (2 (let ((w0 (bytes-u16-at ks 0)))
+                       (if (fx= (swar-bad-u32 (fxor w0 1094778880)) 0)
+                         (strbuf-push-u16! (strbuf-push-u32! o0 (fxor 8827 (fxshl w0 16))) 14882)
+                         (write-single-key-slow ks o0))))
+                  (3 (let ((w0 (fxor (bytes-u16-at ks 0) (fxshl (byte ks 2) 16))))
+                       (if (fx= (swar-bad-u32 (fxor w0 1090519040)) 0)
+                         (strbuf-push-u56! o0 (fxor 8827 (fxor (fxshl w0 16) 16362932044562432)))
+                         (write-single-key-slow ks o0))))
+                  (4 (let ((w0 (bytes-u32-at ks 0)))
+                       (if (fx= (swar-bad-u32 w0) 0)
+                         (strbuf-push-u64! o0 (u64-or 8827 (u64-or (u64-shl (u64-and w0 4294967295) 16) 4188910603407982592)))
+                         (write-single-key-slow ks o0))))
+                  (5 (let ((w0 (bytes-u32-at ks 0)) (b4 (byte ks 4)))
+                       (if (and (fx= (swar-bad-u32 w0) 0) (plain-ascii-byte? b4))
+                         (strbuf-push-byte!
+                           (strbuf-push-u64! o0 (u64-or 8827 (u64-or (u64-shl (u64-and w0 4294967295) 16) (u64-or (u64-shl b4 48) (u64-shl 34 56))))) 58)
+                         (write-single-key-slow ks o0))))
+                  (else (write-single-key-slow ks o0)))))
           (cond
             ((fx= (strbuf-len o1) 1) o1)
             ((stringp mv)
@@ -1133,6 +1126,7 @@
              (strbuf-push-byte!
                (strbuf-push-u32! o1 (if (or (eq mv 'json-true) (eq mv t)) 1702195828 1819047278)) 125))
             ((eq mv 'json-false) (strbuf-push-u16! (strbuf-push-u32! o1 1936482662) 32101))
+            ((f64p mv) (strbuf-push-byte! (scan/strbuf-push-json-f64! mv o1) 125))
             (t (let (((o2 !strbuf) (write-val mv depth off o1))) (after-child o2 (strbuf-push-byte! o2 125)))))))))
 
   ;; Expands the step after a child write into builder o: a failed child leaves only its code byte (kept), a builder
@@ -1185,73 +1179,62 @@
           (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! out 34) s) 34)
           (write-escape-loop s 0 j n (fx> n 65536) (strbuf-push-byte! out 34))))))
 
-  ;; Appends s as a JSON string literal using fused inline word stores for <=8B clean ASCII and SIMD for longer spans.
+  ;; Appends s as a JSON string literal using O(1) case 0..8 jump table (single SWAR per word) and SIMD for longer spans.
   (def- write-quoted ((s str) (out !strbuf)) -> !strbuf
     (let ((n (len s)))
-      (cond
-        ((fx= n 0) (strbuf-push-u16! out 8738))
-        ((and (fx> n 65536) (fx> (fx+ n (strbuf-len out)) 67108864)) (fail-with out 3))
-        ((fx<= n 3)
-         (cond
-           ((fx= n 1)
-            (let ((b0 (byte s 0)))
-              (if (plain-ascii-byte? b0) (strbuf-push-byte! (strbuf-push-u16! out (fxor 34 (fxshl b0 8))) 34)
-                (write-quoted-from s 0 n out))))
-           ((fx= n 2)
-            (let* ((w0 (bytes-u16-at s 0)) (m0 (swar-bad-u32 (fxor w0 1094778880))))
-              (if (fx= m0 0) (strbuf-push-u32! out (fxor 34 (fxor (fxshl w0 8) 570425344)))
-                (write-quoted-from s (fxshr (i64-ctz m0) 3) n out))))
-           (t
-            (let* ((w0 (fxor (bytes-u16-at s 0) (fxshl (byte s 2) 16)))
-                   (m0 (swar-bad-u32 (fxor w0 1090519040))))
-              (if (fx= m0 0) (strbuf-push-byte! (strbuf-push-u32! out (fxor 34 (fxshl w0 8))) 34)
-                (write-quoted-from s (fxshr (i64-ctz m0) 3) n out))))))
-        ((fx<= n 6)
-         (let* ((w0 (bytes-u32-at s 0)) (w1 (bytes-u32-at s (fx- n 4)))
-                (m0 (swar-bad-u32 w0)) (m1 (swar-bad-u32 w1)))
-           (if (fx= (fxor m0 m1) 0)
-             (cond
-               ((fx= n 4)
-                (strbuf-push-u16! (strbuf-push-u32! out (fxor 34 (fxand (fxshl w0 8) 4294967295)))
-                                  (fxor (fxshr w0 24) 8704)))
-               ((fx= n 5)
-                (strbuf-push-u56! out
-                  (fxor 34 (fxor (fxshl w0 8) (fxor (fxshl (fxshr w1 24) 40) 9570149208162304)))))
-               (t
-                (strbuf-push-u64! out
-                  (u64-or 34 (u64-or (u64-shl (u64-and w0 4294967295) 8)
-                    (u64-or (u64-shl (fxshr w1 16) 40) (u64-shl 34 56)))))))
-             (let ((j (if (not (fx= m0 0)) (fxshr (i64-ctz m0) 3) (fx+ (fx- n 4) (fxshr (i64-ctz m1) 3)))))
-               (write-quoted-from s j n out)))))
-        ((fx= n 7)
-         (let* ((w0 (bytes-u56-at s 0)) (m0 (swar-bad-u64 (u64-or w0 (u64-shl 65 56)))))
-           (if (u64= m0 0) (strbuf-push-byte! (strbuf-push-u64! out (u64-or 34 (u64-shl w0 8))) 34)
-             (write-quoted-from s (fxshr (i64-ctz m0) 3) n out))))
-        ((fx= n 8)
-         (let* ((w0 (bytes-u64-at s 0)) (m0 (swar-bad-u64 w0)))
+      (case n
+        (0 (strbuf-push-u16! out 8738))
+        (1 (let ((b0 (byte s 0)))
+             (if (plain-ascii-byte? b0) (strbuf-push-byte! (strbuf-push-u16! out (fxor 34 (fxshl b0 8))) 34)
+               (write-quoted-from s 0 1 out))))
+        (2 (let* ((w0 (bytes-u16-at s 0)) (m0 (swar-bad-u32 (fxor w0 1094778880))))
+             (if (fx= m0 0) (strbuf-push-u32! out (fxor 34 (fxor (fxshl w0 8) 570425344)))
+               (write-quoted-from s (fxshr (i64-ctz m0) 3) 2 out))))
+        (3 (let* ((w0 (fxor (bytes-u16-at s 0) (fxshl (byte s 2) 16))) (m0 (swar-bad-u32 (fxor w0 1090519040))))
+             (if (fx= m0 0) (strbuf-push-byte! (strbuf-push-u32! out (fxor 34 (fxshl w0 8))) 34)
+               (write-quoted-from s (fxshr (i64-ctz m0) 3) 3 out))))
+        (4 (let* ((w0 (bytes-u32-at s 0)) (m0 (swar-bad-u32 w0)))
+             (if (fx= m0 0)
+               (strbuf-push-u16! (strbuf-push-u32! out (fxor 34 (fxand (fxshl w0 8) 4294967295))) (fxor (fxshr w0 24) 8704))
+               (write-quoted-from s (fxshr (i64-ctz m0) 3) 4 out))))
+        ((5 6 7)
+         (let* ((w64 (cond
+                       ((fx= n 5) (u64-or (u64-and (bytes-u32-at s 0) 4294967295) (u64-or (u64-shl (byte s 4) 32) 4702110954207313920)))
+                       ((fx= n 6) (u64-or (u64-and (bytes-u32-at s 0) 4294967295) (u64-or (u64-shl (bytes-u16-at s 4) 32) 4702039485951508480)))
+                       (t (u64-or (bytes-u56-at s 0) 4683743612465315840))))
+                (m0 (swar-bad-u64 w64)))
            (if (u64= m0 0)
-             (strbuf-push-u16! (strbuf-push-u64! out (u64-or 34 (u64-shl w0 8)))
-                               (u64->i64 (u64-or (u64-shr w0 56) 8704)))
+             (cond
+               ((fx= n 5) (strbuf-push-u56! out (u64-or 34 (u64-or (u64-shl (u64-and w64 1099511627775) 8) 9570149208162304))))
+               ((fx= n 6) (strbuf-push-u64! out (u64-or 34 (u64-or (u64-shl (u64-and w64 281474976710655) 8) (u64-shl 34 56)))))
+               (t (strbuf-push-byte! (strbuf-push-u64! out (u64-or 34 (u64-shl (u64-and w64 72057594037927935) 8))) 34)))
              (write-quoted-from s (fxshr (i64-ctz m0) 3) n out))))
-        ;; Compact 9..14B inline 2-word u64 fast path (zero bare 1-arg u64 calls, zero rt_fbip_strbuf_push_str).
-        ((fx<= n 14)
-         (let* ((w0 (bytes-u64-at s 0)) (w1 (bytes-u64-at s (fx- n 8)))
-                (m0 (swar-bad-u64 w0)) (m1 (swar-bad-u64 w1)))
-           (if (u64= (u64-or m0 m1) 0)
-             (let* (((o1 !strbuf) (strbuf-push-u64! out (u64-or 34 (u64-shl w0 8))))
-                    (k (fx- n 6))
-                    (tw (u64-or (u64-shr w1 (fxshl (fx- 15 n) 3)) (u64-shl 34 (fxshl (fx- n 7) 3)))))
-               (cond
-                 ((fx= k 8) (strbuf-push-u64! o1 tw))
-                 ((fx= k 7) (strbuf-push-u56! o1 (u64-and tw 72057594037927935)))
-                 ((fx>= k 4)
-                  (let (((o2 !strbuf) (strbuf-push-u32! o1 (u64-and tw 4294967295))))
-                    (cond ((fx= k 4) o2) ((fx= k 5) (strbuf-push-byte! o2 34))
-                          (t (strbuf-push-u16! o2 (u64-and (u64-shr tw 32) 65535))))))
-                 (t (strbuf-push-byte! (strbuf-push-u16! o1 (u64-and tw 65535)) 34))))
-             (let ((j (if (not (u64= m0 0)) (fxshr (i64-ctz m0) 3) (fx+ (fx- n 8) (fxshr (i64-ctz m1) 3)))))
-               (write-quoted-from s j n out)))))
-        (t (write-quoted-from s (bytes-find-json-special s 0 n) n out)))))
+        (8 (let* ((w0 (bytes-u64-at s 0)) (m0 (swar-bad-u64 w0)))
+             (if (u64= m0 0)
+               (strbuf-push-u16! (strbuf-push-u64! out (u64-or 34 (u64-shl w0 8)))
+                                 (u64->i64 (u64-or (u64-shr w0 56) 8704)))
+               (write-quoted-from s (fxshr (i64-ctz m0) 3) 8 out))))
+        (else
+         (cond
+           ((and (fx> n 65536) (fx> (fx+ n (strbuf-len out)) 67108864)) (fail-with out 3))
+           ((fx<= n 14)
+            (let* ((w0 (bytes-u64-at s 0)) (w1 (bytes-u64-at s (fx- n 8)))
+                   (m0 (swar-bad-u64 w0)) (m1 (swar-bad-u64 w1)))
+              (if (u64= (u64-or m0 m1) 0)
+                (let* (((o1 !strbuf) (strbuf-push-u64! out (u64-or 34 (u64-shl w0 8))))
+                       (k (fx- n 6))
+                       (tw (u64-or (u64-shr w1 (fxshl (fx- 15 n) 3)) (u64-shl 34 (fxshl (fx- n 7) 3)))))
+                  (cond
+                    ((fx= k 8) (strbuf-push-u64! o1 tw))
+                    ((fx= k 7) (strbuf-push-u56! o1 (u64-and tw 72057594037927935)))
+                    ((fx>= k 4)
+                     (let (((o2 !strbuf) (strbuf-push-u32! o1 (u64-and tw 4294967295))))
+                       (cond ((fx= k 4) o2) ((fx= k 5) (strbuf-push-byte! o2 34))
+                             (t (strbuf-push-u16! o2 (u64-and (u64-shr tw 32) 65535))))))
+                    (t (strbuf-push-byte! (strbuf-push-u16! o1 (u64-and tw 65535)) 34))))
+                (let ((j (if (not (u64= m0 0)) (fxshr (i64-ctz m0) 3) (fx+ (fx- n 8) (fxshr (i64-ctz m1) 3)))))
+                  (write-quoted-from s j n out)))))
+           (t (write-quoted-from s (bytes-find-json-special s 0 n) n out)))))))
 
   ;; Appends a quoted member name and its colon; a failed name write leaves only its code byte.
   (def- write-key ((key str) (out !strbuf)) -> !strbuf
@@ -1272,19 +1255,26 @@
     `(let ((wi--v (json-node ,raw-val)))
        (if (fixnump wi--v) (strbuf-push-i64! ,out wi--v) (write-bigint wi--v ,out ""))))
 
-  ;; Appends elements i.. of v after its opening bracket, inlining string and 1-key map elements (zero json-node alloc at -O1).
+  ;; Appends elements i.. of v after its opening bracket, using vec-ref, inline strbuf-len, and fused comma+1-key-map.
+  ;; Checks the 64 MiB builder cap at loop entry and closing bracket while keeping each child's error sentinel inline.
   (def- (write-vec-loop a sh) ((v (JsonArr a)) (i i64) (n i64) (depth i64) (eshape sh) (out !strbuf)) -> !strbuf
-    (if (fx>= i n)
-      (strbuf-push-byte! out 93)
-      (let* (((o1 !strbuf) (if (fx= i 0) out (strbuf-push-byte! out 44)))
-             (el (at v i))
-             ((o2 !strbuf)
-              (cond
-                ((stringp el) (write-quoted el o1))
-                ((and (mapp el) (fx< depth 12) (fx= (len el) 1))
-                 (write-map-single el (inherit-off eshape) (fx+ depth 1) o1))
-                (t (write-val el depth eshape o1)))))
-        (after-child o2 (write-vec-loop v (fx+ i 1) n depth eshape o2)))))
+    (cond
+      ((fx> (strbuf-len out) 67108864) (fail-with out 3))
+      ((fx>= i n) (strbuf-push-byte! out 93))
+      (t
+       (let ((el (vec-ref v i)) (nx (fx+ i 1)))
+         (cond
+           ((stringp el)
+            (let* (((o1 !strbuf) (if (fx= i 0) out (strbuf-push-byte! out 44)))
+                   ((o2 !strbuf) (write-quoted el o1)))
+              (if (fx= (strbuf-len o2) 1) o2 (write-vec-loop v nx n depth eshape o2))))
+           ((and (mapp el) (fx< depth 12) (fx= (len el) 1))
+            (let (((o2 !strbuf) (write-map-single el (inherit-off eshape) (fx+ depth 1) (fx> i 0) out)))
+              (if (fx= (strbuf-len o2) 1) o2 (write-vec-loop v nx n depth eshape o2))))
+           (t
+            (let* (((o1 !strbuf) (if (fx= i 0) out (strbuf-push-byte! out 44)))
+                   ((o2 !strbuf) (write-val el depth eshape o1)))
+              (if (fx= (strbuf-len o2) 1) o2 (write-vec-loop v nx n depth eshape o2)))))))))
 
   ;; Classifies map keys for one pass: 0 when every key is a plain <=64 KiB string needing no escape (copied as is),
   ;; 1 when every key is valid UTF-8 text, 2 when a non-string or invalid UTF-8 key needs the coercing writer.
@@ -1368,8 +1358,18 @@
   (defmacro inherit-off (shape)
     `(let ((io--s ,shape)) (if (eq (json-node io--s) 'off) io--s (json-node nil))))
 
+  ;; Word-sized prefix emitter for 13..16B shaped keys and general fallback (inlined by -O2).
+  (def- write-pref-long! ((out !strbuf) (pref str) (pn i64)) -> !strbuf
+    (case pn
+      (13 (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-u64! out (bytes-u64-at pref 0)) (bytes-u32-at pref 8)) (byte pref 12)))
+      (14 (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-u64! out (bytes-u64-at pref 0)) (bytes-u32-at pref 8)) (bytes-u16-at pref 12)))
+      (15 (strbuf-push-u56! (strbuf-push-u64! out (bytes-u64-at pref 0)) (bytes-u56-at pref 8)))
+      (16 (strbuf-push-u64! (strbuf-push-u64! out (bytes-u64-at pref 0)) (bytes-u64-at pref 8)))
+      (else (strbuf-push-str! out pref))))
+
   ;; Closed-world 6-register-param shaped plain-ASCII map emitter (out at param 0, single loop back-edge, zero rt_b_strbuf_len!).
   ;; ind packs (i | (n << 16) | (depth << 36)) with n <= 65535; (fx+ ind 1) advances i in 1 instruction.
+  ;; Prefixes 6..12B inline directly below; 13..16B+ delegate to write-pref-long! above.
   (def- (write-members-shaped v sh) ((out !strbuf) (m (map str v)) (kvec (vec str)) (pvec (vec str)) (cvec (vec sh))
                                      (ind i64)) -> !strbuf
     (if (fx> (strbuf-len out) 67108864)
@@ -1585,7 +1585,7 @@
              ((fx>= depth 128) (fail-with out 1))
              ((fx>= depth 12) (write-deep-vm val depth 0 nil out))
              ((fx= k 0) (strbuf-push-u16! out 32123))
-             ((fx= k 1) (write-map-single val (inherit-off shape) (fx+ depth 1) out))
+             ((fx= k 1) (write-map-single val (inherit-off shape) (fx+ depth 1) nil out))
              (t
               (let ((sv0 (json-node shape)) (d1 (fx+ depth 1)))
                 (if (and (fx<= k 65535) (vecp sv0) (fx>= (len sv0) 6) (eq (at sv0 0) 'json--mshape)
@@ -1618,14 +1618,14 @@
 
   ;; O(1) bounded byte estimate for arrays >= 8 elems: zero-alloc est-bytes for n < 64, shape-of (+37.5%) for n >= 64.
   (def- (est-vec-cap a) ((v (JsonArr a)) (d1 i64)) -> i64
-    (let* ((n (len v)) (large (fx>= n 64))
+    (let* ((n (vec-len v)) (large (fx>= n 64))
            (eb (if large
-                 (bind (_s0 (b0 i64) (_r0 i64)) (shape-of (at v 0) d1 8 64)
-                   (bind (_s1 (b1 i64) (_r1 i64)) (shape-of (at v (fxshr n 1)) d1 8 64)
-                     (bind (_s2 (b2 i64) (_r2 i64)) (shape-of (at v (fx- n 1)) d1 8 64)
+                 (bind (_s0 (b0 i64) (_r0 i64)) (shape-of (vec-ref v 0) d1 8 64)
+                   (bind (_s1 (b1 i64) (_r1 i64)) (shape-of (vec-ref v (fxshr n 1)) d1 8 64)
+                     (bind (_s2 (b2 i64) (_r2 i64)) (shape-of (vec-ref v (fx- n 1)) d1 8 64)
                        (let ((m1 (if (fx< b1 b0) b1 b0))) (if (fx< b2 m1) b2 m1)))))
-                 (let* ((b0 (est-bytes (at v 0) d1)) (b1 (est-bytes (at v (fxshr n 1)) d1)) (b2 (est-bytes (at v (fx- n 1)) d1))
-                        (m1 (if (fx< b1 b0) b1 b0)))
+                 (let* ((b0 (est-bytes (vec-ref v 0) d1)) (b1 (est-bytes (vec-ref v (fxshr n 1)) d1))
+                        (b2 (est-bytes (vec-ref v (fx- n 1)) d1)) (m1 (if (fx< b1 b0) b1 b0)))
                    (if (fx< b2 m1) b2 m1)))))
       (if (and (fx> eb 0) (fx<= eb 65536))
         (let* ((re (fx* n (fx+ eb 1)))
@@ -1816,9 +1816,14 @@
           (t
            (let* ((e (byte s (fx+ j 1))) ((o1 !strbuf) (if (fx> j i) (strbuf-push-slice! out s i j) out))
                   (nx (fx+ j 2))
-                  (ch (case e (34 34) (92 92) (47 47) (98 8) (102 12) (110 10) (114 13) (116 9) (else -1))))
+                  (ch (cond ((fx= e 34) 34) ((fx= e 110) 10) ((fx= e 92) 92) ((fx= e 116) 9) ((fx= e 114) 13)
+                            ((fx= e 47) 47) ((fx= e 98) 8) ((fx= e 102) 12) (t -1))))
              (cond
-               ((fx>= ch 0) (parse-str-sb s nx (scan-str-stop s nx n) n (strbuf-push-byte! o1 ch)))
+               ((fx>= ch 0)
+                (let (((o2 !strbuf) (strbuf-push-byte! o1 ch)))
+                  (if (and (fx< nx n) (fx= (byte s nx) 34))
+                    (values t (strbuf-to-str o2) (fx+ nx 1))
+                    (parse-str-sb s nx (scan-str-stop s nx n) n o2))))
                ((fx= e 117)
                 (bind ((cp i64) (emsg str) (nxu i64)) (parse-str-u-escape s j n)
                   (if (fx< cp 0) (values nil emsg nxu)
@@ -1939,11 +1944,6 @@
                 (t (error "String length limit exceeded (limit 67108864 bytes)\n"))))
         o1)))
 
-  ;; Word-sized prefix emitter for 13..16B shaped keys and general fallback (inlined by -O2).
-  (def- write-pref-long! ((out !strbuf) (pref str) (pn i64)) -> !strbuf
-    (case pn
-      (13 (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-u64! out (bytes-u64-at pref 0)) (bytes-u32-at pref 8)) (byte pref 12)))
-      (14 (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-u64! out (bytes-u64-at pref 0)) (bytes-u32-at pref 8)) (bytes-u16-at pref 12)))
-      (15 (strbuf-push-u56! (strbuf-push-u64! out (bytes-u64-at pref 0)) (bytes-u56-at pref 8)))
-      (16 (strbuf-push-u64! (strbuf-push-u64! out (bytes-u64-at pref 0)) (bytes-u64-at pref 8)))
-      (else (strbuf-push-str! out pref)))))
+  ;; Cold helper converting prefix vector vs into reversed list for obj-arr-end (0 hot-path alloc/code).
+  (def- (vec-to-rev-list v) ((vs (vec v)) (i i64) (n i64) (acc (list v))) -> (list v)
+    (if (fx>= i n) acc (vec-to-rev-list vs (fx+ i 1) n (cons (vec-ref vs i) acc)))))

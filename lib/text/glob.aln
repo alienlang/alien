@@ -47,7 +47,8 @@
     (mid-kind i64) (mid-lit str) (mid-lit2 str))
 
   ;; Compiled glob pattern holding brace-expanded branches, single-branch/fast-mode/word-reject metadata, and limits.
-  ;; fast-mode: 0=generic, 1=u32-prefix, 2=u32-suffix, 3=u16-suffix, 4=u32-prefix+u32-suffix, 5=2-byte-tail-mask, 6=1-byte-tail-mask.
+  ;; fast-mode: 0=generic, 1=u32-pfx, 2=u32-sfx, 3=u16-sfx, 4=u32-pfx+u32-sfx, 5=2B-tail-mask, 6=1B-tail-mask,
+  ;; 7=u32-pfx+u16-sfx, 8=exact44, 9=exact-mid5, 10=exact-head, 11=exact-tail-ns, 12/13=2-branch 3B/4B sfx (in head/tail-u32).
   (struct Glob
     (pattern str) (branches (vec GlobBranch)) (single (? GlobBranch)) (common-pfx str) (common-b0 i64)
     (min-len i64) (tail-lo i64) (tail-hi i64)
@@ -826,11 +827,13 @@
         (4 t)
         (5 (if (and (fx>= (fx- mid-s1 mid-s0) 256) (not (prefilter-range? br s start end))) nil
              (let* ((ml (globbranch-mid-lit br)) (mln (len ml)) (mlen (fx- mid-s1 mid-s0)))
-               (and (fx>= mlen mln)
-                    (or (and (fx= (byte s mid-s0) (byte ml 0)) (string-eq-at s mid-s0 ml))
-                        (and (fx> mlen mln)
-                             (let ((f (string-find s (globbranch-mid-lit2 br) mid-s0)))
-                               (and (fx>= f 0) (fx<= (fx+ f (fx+ mln 1)) mid-s1)))))))))
+               (if (fx< mlen mln) nil
+                 (let ((f (string-find s ml mid-s0)))
+                   (cond
+                     ((or (fx< f 0) (fx> (fx+ f mln) mid-s1)) nil)
+                     ((or (fx= f mid-s0) (fx= (byte s (fx- f 1)) 47)) t)
+                     (t (let ((f2 (string-find s (globbranch-mid-lit2 br) f)))
+                          (and (fx>= f2 0) (fx<= (fx+ f2 (fx+ mln 1)) mid-s1))))))))))
         (6 (let* ((ml (globbranch-mid-lit br)) (ls (last-slash-in s mid-s0 (fx- mid-s1 1)))
                   (seg0 (if (fx< ls mid-s0) mid-s0 (fx+ ls 1))))
              (and (fx>= (fx- mid-s1 seg0) (len ml)) (string-eq-at s seg0 ml))))
@@ -1015,10 +1018,24 @@
                                                 (fx= (globbranch-head-len single) 0)
                                                 (fx>= tln 4) (fx= (globbranch-tail-len single) tln)
                                                 (fx= (globbranch-mid-kind single) 2)))
+                            (pair-sfx-len
+                              (if (and (fx= nb 2) (not icase))
+                                (let* ((b0 (vec-ref br-vec 0)) (b1 (vec-ref br-vec 1))
+                                       (k0 (globbranch-kind b0)) (k1 (globbranch-kind b1))
+                                       (m0 (globbranch-mid-kind b0)) (m1 (globbranch-mid-kind b1))
+                                       (l0 (len (globbranch-tail-lit b0))) (l1 (len (globbranch-tail-lit b1))))
+                                  (if (and (fx>= k0 2) (fx>= k1 2) (fx= (globbranch-head-len b0) 0) (fx= (globbranch-head-len b1) 0)
+                                           (or (fx= m0 1) (fx= m0 4)) (or (fx= m1 1) (fx= m1 4))
+                                           (fx= (globbranch-tail-len b0) l0) (fx= (globbranch-tail-len b1) l1)
+                                           (fx= l0 l1) (or (fx= l0 3) (fx= l0 4)))
+                                    l0 0))
+                                0))
                             (fmode (cond
                                      (exact44 8)
                                      (exact-head 10)
                                      (exact-tail-ns 11)
+                                     ((fx= pair-sfx-len 3) 12)
+                                     ((fx= pair-sfx-len 4) 13)
                                      ((and (fx>= hu32 0) (fx>= tu32 0)) 4)
                                      ((and (fx>= hu32 0) (fx>= tu16 0)) 7)
                                      ((fx>= hu32 0) 1)
@@ -1028,8 +1045,18 @@
                                      ((fx>= tlo 0) 6)
                                      (exact-mid5 9)
                                      (t 0)))
-                            (tw (if (or (fx= fmode 3) (fx= fmode 7)) tu16 tu32)))
-                       (res/Ok (make-glob pattern br-vec single cpfx cb0 ml tlo thi0 fmode hu32 tw t2lo t2hi0
+                            (hw (cond
+                                  ((fx= fmode 12) (let ((s0 (globbranch-tail-lit (vec-ref br-vec 0))))
+                                                    (fxor (bytes-u16-at s0 0) (fxshl (byte s0 2) 16))))
+                                  ((fx= fmode 13) (bytes-u32-at (globbranch-tail-lit (vec-ref br-vec 0)) 0))
+                                  (t hu32)))
+                            (tw (cond
+                                  ((fx= fmode 12) (let ((s1 (globbranch-tail-lit (vec-ref br-vec 1))))
+                                                    (fxor (bytes-u16-at s1 0) (fxshl (byte s1 2) 16))))
+                                  ((fx= fmode 13) (bytes-u32-at (globbranch-tail-lit (vec-ref br-vec 1)) 0))
+                                  ((or (fx= fmode 3) (fx= fmode 7)) tu16)
+                                  (t tu32))))
+                       (res/Ok (make-glob pattern br-vec single cpfx cb0 ml tlo thi0 fmode hw tw t2lo t2hi0
                                           max-path icase lit-sep)))))))))))))
 
   ;; Compiles a glob pattern with custom clamped GlobOpts.
@@ -1085,19 +1112,34 @@
                               (fx= (bytes-u32-at path (fx- plen 4)) (glob-tail-u32 g))) 2 0))
                   (10 (if (fx= (bytes-u32-at path 0) (glob-head-u32 g))
                         (let* ((sbr (glob-single g)) (hl (if (null sbr) "" (globbranch-head-lit sbr))) (hll (len hl)))
-                          (if (and (not (null sbr)) (or (fx= hll 4) (lit-eq-at? path 0 hl hll))) 2 0))
+                          (if (and (not (null sbr))
+                                   (cond
+                                     ((fx= hll 4) t)
+                                     ((fx<= hll 8) (fx= (bytes-u32-at path (fx- hll 4)) (bytes-u32-at hl (fx- hll 4))))
+                                     (t (lit-eq-at? path 0 hl hll)))) 2 0))
                         0))
                   (11 (if (fx= (bytes-u32-at path (fx- plen 4)) (glob-tail-u32 g))
                         (let* ((sbr (glob-single g)) (tl (if (null sbr) "" (globbranch-tail-lit sbr))) (tll (len tl)))
-                          (if (and (not (null sbr)) (or (fx= tll 4) (lit-eq-at? path (fx- plen tll) tl tll))
+                          (if (and (not (null sbr))
+                                   (cond
+                                     ((fx= tll 4) t)
+                                     ((fx<= tll 8) (fx= (bytes-u32-at path (fx- plen tll)) (bytes-u32-at tl 0)))
+                                     (t (lit-eq-at? path (fx- plen tll) tl tll)))
                                    (no-slash-range? path 0 (fx- plen tll))) 2 0))
                         0))
+                  (12 (let ((w (fxor (bytes-u16-at path (fx- plen 3)) (fxshl (byte path (fx- plen 1)) 16))))
+                        (if (or (fx= w (glob-head-u32 g)) (fx= w (glob-tail-u32 g))) 2 0)))
+                  (13 (let ((w (bytes-u32-at path (fx- plen 4))))
+                        (if (or (fx= w (glob-head-u32 g)) (fx= w (glob-tail-u32 g))) 2 0)))
                   (9 (let ((sbr (glob-single g)))
                        (if (null sbr) 0
                          (let* ((ml (globbranch-mid-lit sbr)) (mln (len ml)))
-                           (if (and (fx>= plen mln)
-                                    (or (and (fx= (byte path 0) (byte ml 0)) (string-eq-at path 0 ml))
-                                        (and (fx> plen mln) (fx>= (string-find path (globbranch-mid-lit2 sbr) 0) 0)))) 2 0)))))
+                           (if (fx< plen mln) 0
+                             (let ((f (string-find path ml 0)))
+                               (cond
+                                 ((fx< f 0) 0)
+                                 ((or (fx= f 0) (fx= (byte path (fx- f 1)) 47)) 2)
+                                 (t (if (fx>= (string-find path (globbranch-mid-lit2 sbr) f) 0) 2 0)))))))))
                   (4 (if (and (fx= (bytes-u32-at path 0) (glob-head-u32 g))
                               (fx= (bytes-u32-at path (fx- plen 4)) (glob-tail-u32 g))) 1 0))
                   (7 (if (and (fx= (bytes-u32-at path 0) (glob-head-u32 g))
@@ -1107,8 +1149,9 @@
                                 (or (fx< tlo 0) (not (mask95-miss! (byte path (fx- plen 1)) tlo (glob-tail-hi g)))))) 1 0))
                   (2 (if (fx= (bytes-u32-at path (fx- plen 4)) (glob-tail-u32 g)) 1 0))
                   (3 (if (fx= (bytes-u16-at path (fx- plen 2)) (glob-tail-u32 g)) 1 0))
-                  (5 (if (and (not (mask95-miss! (byte path (fx- plen 1)) (glob-tail-lo g) (glob-tail-hi g)))
-                              (not (mask95-miss! (byte path (fx- plen 2)) (glob-tail2-lo g) (glob-tail2-hi g)))) 1 0))
+                  (5 (let ((w16 (bytes-u16-at path (fx- plen 2))))
+                       (if (and (not (mask95-miss! (fxshr w16 8) (glob-tail-lo g) (glob-tail-hi g)))
+                                (not (mask95-miss! (fxand w16 255) (glob-tail2-lo g) (glob-tail2-hi g)))) 1 0)))
                   (6 (if (and (fx> plen 0) (not (mask95-miss! (byte path (fx- plen 1)) (glob-tail-lo g) (glob-tail-hi g)))) 1 0))
                   (else (let ((cb0 (glob-common-b0 g))) (if (or (fx< cb0 0) (and (fx> plen 0) (fx= (byte path 0) cb0))) 1 0))))))
           (cond
