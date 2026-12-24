@@ -1,26 +1,26 @@
 {
   "c_sanitizers": "n/a (system bzip2/xz CLI)",
-  "cpu": 99,
+  "cpu": 14,
   "input_bytes": 2097152,
   "input_sha256": "df7c986c5f3a61e43ddc98ec7595ef12ba91fc3c93aee8580bf7500c3857c817",
   "results": [
-    {"format":"bzip2","implementation":"Alien","median_ms":89.799276,"median_ns":89799276,"median_us":89799,"mib_s":22,"operation":"enc","output_bytes":114493,"samples_ns":[91932731,89583710,89799276,101181146,90735226,89141585,89652824]},
-    {"format":"bzip2","implementation":"CLI","median_ms":189.249923,"median_ns":189249923,"median_us":189249,"mib_s":10,"operation":"enc","output_bytes":115219,"samples_ns":[255591343,189249923,184979199,193983525,191348455,178970375,179368424]},
-    {"format":"bzip2","implementation":"Alien","median_ms":28.583329,"median_ns":28583329,"median_us":28583,"mib_s":69,"operation":"dec","output_bytes":2097152,"samples_ns":[35069061,29217935,27910896,28583329,28964062,26888054,27568929]},
-    {"format":"bzip2","implementation":"CLI","median_ms":52.577221,"median_ns":52577221,"median_us":52577,"mib_s":38,"operation":"dec","output_bytes":2097152,"samples_ns":[71008212,52681798,52577221,52630781,50848636,49397339,49507496]},
-    {"format":"bzip2","implementation":"Python","median_ms":224.036819,"median_ns":224036819,"median_us":224036,"mib_s":8,"operation":"enc","output_bytes":115219,"samples_ns":[236763025,247756038,224036819,221034625,225535366,210056184,218551694]},
-    {"format":"bzip2","implementation":"Python","median_ms":79.195028,"median_ns":79195028,"median_us":79195,"mib_s":25,"operation":"dec","output_bytes":2097152,"samples_ns":[84535295,75752080,80767727,79195028,82718707,75910599,75793292]},
-    {"format":"bzip2","implementation":"Go stdlib","median_ms":59.336827,"median_ns":59336827,"median_us":59336,"mib_s":33,"operation":"dec","output_bytes":2097152,"samples_ns":[60965040,59336827,59164306,60414430,66983888,58322358,55736371]},
-    {"format":"xz","implementation":"Alien","median_ms":11.541639,"median_ns":11541639,"median_us":11541,"mib_s":173,"operation":"enc","output_bytes":29548,"samples_ns":[11541639,11522141,11619116,11805377,11923206,11359677,10442864]},
-    {"format":"xz","implementation":"CLI","median_ms":23.31589,"median_ns":23315890,"median_us":23315,"mib_s":85,"operation":"enc","output_bytes":29988,"samples_ns":[23315890,22856419,23485807,24252593,27822441,23044362,23168869]},
-    {"format":"xz","implementation":"Alien","median_ms":11.996837,"median_ns":11996837,"median_us":11996,"mib_s":166,"operation":"dec","output_bytes":2097152,"samples_ns":[12864855,11996837,11755152,13091916,11928653,11376190,12950383]},
-    {"format":"xz","implementation":"CLI","median_ms":15.853227,"median_ns":15853227,"median_us":15853,"mib_s":126,"operation":"dec","output_bytes":2097152,"samples_ns":[15131169,14586437,16249604,17531155,14723805,15853227,15987880]},
-    {"format":"xz","implementation":"Python","median_ms":46.754457,"median_ns":46754457,"median_us":46754,"mib_s":42,"operation":"enc","output_bytes":29988,"samples_ns":[45588321,45529122,55815731,48137592,47221030,46754457,45529642]},
-    {"format":"xz","implementation":"Python","median_ms":37.399932,"median_ns":37399932,"median_us":37399,"mib_s":53,"operation":"dec","output_bytes":2097152,"samples_ns":[36576242,37128183,45090351,41718370,38139968,37125159,37399932]}
+    {"format":"bzip2","implementation":"Alien","median_ms":97.616558,"median_ns":97616558,"median_us":97616,"mib_s":20,"operation":"enc","output_bytes":114493,"samples_ns":[96092170,96703856,97616558,99964032,96349219,98948435,97740345]},
+    {"format":"bzip2","implementation":"CLI","median_ms":205.931775,"median_ns":205931775,"median_us":205931,"mib_s":9,"operation":"enc","output_bytes":115219,"samples_ns":[200555854,202232514,206332682,204462280,205931775,211213191,206890677]},
+    {"format":"bzip2","implementation":"Alien","median_ms":25.695017,"median_ns":25695017,"median_us":25695,"mib_s":77,"operation":"dec","output_bytes":2097152,"samples_ns":[24207815,24539207,26643984,25631840,26035933,25695017,29255818]},
+    {"format":"bzip2","implementation":"CLI","median_ms":51.226325,"median_ns":51226325,"median_us":51226,"mib_s":39,"operation":"dec","output_bytes":2097152,"samples_ns":[51287857,47643360,49877163,51226325,53636815,49940057,54049721]},
+    {"format":"bzip2","implementation":"Python","median_ms":240.460438,"median_ns":240460438,"median_us":240460,"mib_s":8,"operation":"enc","output_bytes":115219,"samples_ns":[237698245,236588054,248345546,241624930,240460438,238746141,242973012]},
+    {"format":"bzip2","implementation":"Python","median_ms":73.307249,"median_ns":73307249,"median_us":73307,"mib_s":27,"operation":"dec","output_bytes":2097152,"samples_ns":[69810474,71009300,80748007,77173714,72670546,73307249,100171466]},
+    {"format":"bzip2","implementation":"Go stdlib","median_ms":58.769657,"median_ns":58769657,"median_us":58769,"mib_s":34,"operation":"dec","output_bytes":2097152,"samples_ns":[57108441,60811098,70360668,79863437,58769657,58627301,57917127]},
+    {"format":"xz","implementation":"Alien","median_ms":13.187418,"median_ns":13187418,"median_us":13187,"mib_s":151,"operation":"enc","output_bytes":29548,"samples_ns":[11973640,14815533,16617462,12776085,13187418,12202516,13934890]},
+    {"format":"xz","implementation":"CLI","median_ms":27.672912,"median_ns":27672912,"median_us":27672,"mib_s":72,"operation":"enc","output_bytes":29988,"samples_ns":[30202603,26375417,34514140,26725767,28234743,26627278,27672912]},
+    {"format":"xz","implementation":"Alien","median_ms":11.020127,"median_ns":11020127,"median_us":11020,"mib_s":181,"operation":"dec","output_bytes":2097152,"samples_ns":[9579345,11208361,11968943,10251283,10903910,11985398,11020127]},
+    {"format":"xz","implementation":"CLI","median_ms":12.994586,"median_ns":12994586,"median_us":12994,"mib_s":153,"operation":"dec","output_bytes":2097152,"samples_ns":[12929838,11898667,15013543,12800872,12994586,14478713,13055798]},
+    {"format":"xz","implementation":"Python","median_ms":47.419151,"median_ns":47419151,"median_us":47419,"mib_s":42,"operation":"enc","output_bytes":29988,"samples_ns":[46253846,47038053,61224634,47419151,48223650,50537112,47144054]},
+    {"format":"xz","implementation":"Python","median_ms":34.762045,"median_ns":34762045,"median_us":34762,"mib_s":57,"operation":"dec","output_bytes":2097152,"samples_ns":[34308458,34389001,35202013,35312579,34762045,34739821,35969534]}
   ],
   "rounds": 7,
   "suite": "bzip2_xz",
-  "tool_versions": {"alien":"-O2 --strict-types","bzip2":"bzip2, a block-sorting file compressor.  Version 1.0.8, 13-Jul-2019.","go":"go version go1.27.4 (Red Hat 1.27.4-1.el9) linux/amd64","python":"Python 3.12.16","xz":"xz (XZ Utils) 5.2.5"},
-  "uptime_after": "08:27:45 up  4:53,  0 users,  load average: 33.40, 35.14, 40.67",
-  "uptime_before": "08:27:37 up  4:53,  0 users,  load average: 35.80, 35.64, 40.89"
+  "tool_versions": {"alien":"-O2 --strict-types","bzip2":"bzip2, a block-sorting file compressor.  Version 1.0.8, 13-Jul-2019.","go":"go version go1.27.4 (Red Hat 1.27.4-1.el9) linux/amd64","python":"Python 3.12.15","xz":"xz (XZ Utils) 5.2.5"},
+  "uptime_after": "22:47:22 up 19 days,  4:51,  6 users,  load average: 19.28, 35.15, 52.44",
+  "uptime_before": "22:47:15 up 19 days,  4:51,  6 users,  load average: 20.23, 35.87, 52.86"
 }

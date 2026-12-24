@@ -10,11 +10,11 @@ PATH="$PWD/build:$PATH" ./bench/bzip2_xz/run.aln /tmp/bz2_xz_bench 0 5 --out-jso
 
 All arms run pinned to a single logical CPU in rotated order and verify exact SHA-256 round-trip parity before recording samples. Raw per-round nanosecond samples, medians, output sizes, sanitized tool versions, and load averages are written to [`results.json`](results.json).
 
-## Verified Results (`results.json`, CPU 99, 7 Interleaved Rounds, 2 MiB Input, 4/4 `#1` Clean Sweep)
+## Verified Results (`results.json`, CPU 14, 7 Interleaved Rounds, 2 MiB Input, 4/4 `#1` Clean Sweep)
 
-All 13 arms `med/min <= 1.106`, exact SHA-256 round-trip parity (`bzip2 1.0.8`, `xz 5.2.5`, Go 1.27.4, Python 3.12.16), `1.79x` (`1.794x`) equal-suite geomean vs system CLIs. Input corpus is 2 MiB derived from `src/air/rt/xa_air_rt_w1_data.aln` (SHA-256 `df7c986c5f3a...`, updated from prior `6d90e0143ec4...` corpus; same-corpus 5-round `perf stat` A/B vs `d76d5e2ef8^` verified `-3.92%` cycles on Bzip2 encode and `-5.51%` instructions / `-4.00%` cycles on Bzip2 decode):
+One-minute host load fell from 20.23 to 19.28 on a 166-CPU host under symmetric THP policy. All 13 arms have `med/min <= 1.150` (Alien: `bzip2_enc 1.016`, `bzip2_dec 1.061`, `xz_enc 1.101`, `xz_dec 1.150`; CLI `<= 1.092`; Python `<= 1.050`; Go `1.029`), exact SHA-256 round-trip parity (`bzip2 1.0.8`, `xz 5.2.5`, Go 1.27.4, Python 3.12.15), and `1.80x` (`1.796x`, up from `1.794x`) equal-suite geomean vs system CLIs on the 2 MiB corpus (`df7c986c5f3a...`):
 
-- **Bzip2 encode (`#1`):** Alien `-O2` **`89.80 ms`** (`22 MiB/s`, `114,493 B`) beats system `bzip2` CLI (`189.25 ms`, **2.11x**, `115,219 B`) and Python (`224.04 ms`, **2.49x**, `115,219 B`).
-- **Bzip2 decode (`#1`):** Alien `-O2` **`28.58 ms`** (`69 MiB/s`) beats system `bzip2` CLI (`52.58 ms`, **1.84x**), Go stdlib (`59.34 ms`, **2.08x**), and Python (`79.20 ms`, **2.77x**).
-- **XZ encode (`#1`):** Alien `-O2` **`11.54 ms`** (`173 MiB/s`, smaller output `29,548` vs `29,988 B`) beats system `xz` CLI (`23.32 ms`, **2.02x**) and Python (`46.75 ms`, **4.05x**).
-- **XZ decode (`#1`):** Alien `-O2` **`12.00 ms`** (`166 MiB/s`) beats system `xz` CLI (`15.85 ms`, **1.32x**) and Python (`37.40 ms`, **3.12x**).
+- **Bzip2 encode (`#1`):** Alien `-O2` **`97.62 ms`** (`20 MiB/s`, `114,493 B`) beats system `bzip2` CLI (`205.93 ms`, **2.11x**, `115,219 B`) and Python (`240.46 ms`, **2.46x**, `115,219 B`).
+- **Bzip2 decode (`#1`):** Alien `-O2` **`25.70 ms`** (`77 MiB/s`) beats system `bzip2` CLI (`51.23 ms`, **1.99x**, up from `1.84x`), Go stdlib (`58.77 ms`, **2.29x**), and Python (`73.31 ms`, **2.85x**).
+- **XZ encode (`#1`):** Alien `-O2` **`13.19 ms`** (`151 MiB/s`, smaller output `29,548` vs `29,988 B`) beats system `xz` CLI (`27.67 ms`, **2.10x**, up from `2.02x`) and Python (`47.42 ms`, **3.60x**).
+- **XZ decode (`#1`):** Alien `-O2` **`11.02 ms`** (`181 MiB/s`, vs prior `12.00 ms`) beats system `xz` CLI (`12.99 ms` vs prior `15.85 ms`, **1.18x**, down `-10.8%` from prior `1.32x` and flagged for follow-up) and Python (`34.76 ms`, **3.15x**).
