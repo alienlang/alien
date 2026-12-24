@@ -147,16 +147,17 @@
            ((fx< d 33554432) (fx+ 128 (fxand (fxshr exp 20) 31)))
            (t (w-bkt-ovf)))))))
 
-  ;; Copy n words from src into dst in place (4x-unrolled).
-  (def- copy-words ((src &i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
+  ;; Copy n words from src into dst in place (4x-unrolled, dst param 0 for __pwf, high-offset-first BCE).
+  (def- copy-words ((dst !i64-vec) (src &i64-vec) (i i64) (n i64)) -> !i64-vec
     (cond
       ((fx<= (fx+ i 4) n)
        (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
-              ((d1 !i64-vec) (i64-vec-set dst i (i64-vec-ref src i)))
-              ((d2 !i64-vec) (i64-vec-set d1 i1 (i64-vec-ref src i1)))
-              ((d3 !i64-vec) (i64-vec-set d2 i2 (i64-vec-ref src i2))))
-         (copy-words src (i64-vec-set d3 i3 (i64-vec-ref src i3)) (fx+ i 4) n)))
-      ((fx< i n) (copy-words src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n))
+              (v3 (i64-vec-ref src i3)) (v2 (i64-vec-ref src i2)) (v1 (i64-vec-ref src i1)) (v0 (i64-vec-ref src i))
+              ((d1 !i64-vec) (i64-vec-set dst i3 v3))
+              ((d2 !i64-vec) (i64-vec-set d1 i2 v2))
+              ((d3 !i64-vec) (i64-vec-set d2 i1 v1)))
+         (copy-words (i64-vec-set d3 i v0) src (fx+ i 4) n)))
+      ((fx< i n) (copy-words (i64-vec-set dst i (i64-vec-ref src i)) src (fx+ i 1) n))
       (t dst)))
 
   ;; Double the timing-wheel node pool capacity while preserving all live bucket links and indices.
@@ -166,18 +167,18 @@
         (error "acr_ets_wheel: pool capacity exceeded")
         (let* ((ncap (fxshl pcap 1))
                (old-words (fx+ (w-off-pool) (fxshl pcap 2)))
-               ((nw !i64-vec) (copy-words w (i64-vec-make (fx+ (w-off-pool) (fxshl ncap 2)) 0) 0 old-words)))
+               ((nw !i64-vec) (copy-words (i64-vec-make (fx+ (w-off-pool) (fxshl ncap 2)) 0) w 0 old-words)))
           (i64-vec-set nw (w-off-pcap) ncap)))))
 
-  ;; Link node nid at the head of bucket bkt and mark its level occupancy bitmap bit.
+  ;; Link node nid at the head of bucket bkt and mark its level occupancy bitmap bit (high-offset-first BCE).
   (def- wheel-link ((w !i64-vec) (nid i64) (bkt i64) (ht i64) (exp i64)) -> !i64-vec
     (let* ((b-off (fx+ (w-off-buckets) bkt))
            (old-head (i64-vec-ref w b-off))
            (nb (node-base nid))
-           ((w1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set w nb exp)
-                                                                (fx+ nb 1) -1)
-                                                   (fx+ nb 2) old-head)
-                                       (fx+ nb 3) (pack-meta bkt ht)))
+           ((w1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set w (fx+ nb 3) (pack-meta bkt ht))
+                                                                (fx+ nb 2) old-head)
+                                                   (fx+ nb 1) -1)
+                                       nb exp))
            ((w2 !i64-vec) (if (fx>= old-head 0)
                             (i64-vec-set w1 (fx+ (node-base old-head) 1) nid)
                             w1))
@@ -224,12 +225,12 @@
                ((w1 !i64-vec) (if (fx>= plen pcap) (wheel-grow w) w)))
           (i64-vec-set (i64-vec-set w1 (w-off-plen) (fx+ plen 1)) (w-off-ret0) plen)))))
 
-  ;; Push detached node nid onto the freelist.
+  ;; Push detached node nid onto the freelist (high-offset-first BCE).
   (def- wheel-free-node ((w !i64-vec) (nid i64)) -> !i64-vec
     (let* ((fh (i64-vec-ref w (w-off-free)))
            (nb (node-base nid)))
-      (i64-vec-set (i64-vec-set (i64-vec-set w (fx+ nb 2) fh)
-                                (fx+ nb 3) (pack-meta (w-bkt-none) -1))
+      (i64-vec-set (i64-vec-set (i64-vec-set w (fx+ nb 3) (pack-meta (w-bkt-none) -1))
+                                (fx+ nb 2) fh)
                    (w-off-free) nid)))
 
   ;; Unlink a pending expired node nid from the doubly-linked W-EXP-HEAD list in O(1).
@@ -295,18 +296,18 @@
              (lo-mask (fx- (fxshl 1 (fx+ hi 1)) 1)))
         (fxor hi-mask lo-mask))))
 
-  ;; Walk a detached bucket chain with register-hoisted (eh, ec, live), writing header counters once at chain end.
+  ;; Walk a detached bucket chain with register-hoisted (eh, ec, live) and high-offset-first BCE, writing headers once at end.
   (def- drain-chain-loop ((w !i64-vec) (nid i64) (now i64) (eh i64) (ec i64) (live i64)) -> !i64-vec
     (if (fx< nid 0)
       (i64-vec-set (i64-vec-set (i64-vec-set w (w-off-exp-head) eh) (w-off-exp-cnt) ec) (w-off-live) live)
       (let* ((nb (node-base nid))
-             (exp (i64-vec-ref w nb))
+             (ht (meta-ht (i64-vec-ref w (fx+ nb 3))))
              (nxt (i64-vec-ref w (fx+ nb 2)))
-             (ht (meta-ht (i64-vec-ref w (fx+ nb 3)))))
+             (exp (i64-vec-ref w nb)))
         (if (fx<= exp now)
-          (let* (((w1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set w (fx+ nb 1) -1)
+          (let* (((w1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set w (fx+ nb 3) (pack-meta (w-bkt-exp) ht))
                                                           (fx+ nb 2) eh)
-                                             (fx+ nb 3) (pack-meta (w-bkt-exp) ht)))
+                                             (fx+ nb 1) -1))
                  ((w1b !i64-vec) (if (fx>= eh 0) (i64-vec-set w1 (fx+ (node-base eh) 1) nid) w1)))
             (drain-chain-loop w1b nxt now nid (fx+ ec 1) (if (fx> live 0) (fx- live 1) 0)))
           (let* ((bkt (bucket-for now exp))
@@ -381,8 +382,8 @@
       (if (fx< eh 0)
         (i64-vec-set (i64-vec-set w (w-off-ret0) -1) (w-off-ret1) -1)
         (let* ((nb (node-base eh))
-               (nxt (i64-vec-ref w (fx+ nb 2)))
                (ht (meta-ht (i64-vec-ref w (fx+ nb 3))))
+               (nxt (i64-vec-ref w (fx+ nb 2)))
                (ec (i64-vec-ref w (w-off-exp-cnt)))
                ((w0 !i64-vec) (if (fx>= nxt 0) (i64-vec-set w (fx+ (node-base nxt) 1) -1) w))
                ((w1 !i64-vec) (i64-vec-set (i64-vec-set w0 (w-off-exp-head) nxt)

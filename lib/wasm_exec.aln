@@ -636,20 +636,24 @@
           (st-kres st pc fuel 0)))
       (st-kres st pc fuel 0)))
 
-  ;; 4x-unrolled zero-spill positive-s32 store leaf for w0 == 0, 4-aligned i, sh2 >= 2 (1 shared shift per 4 words, zero mask/sext!).
-  (def- mem-store-msx-pos0 ((mem !i32-vec) (i i64) (end i64) (p i64) (c1 i64) (sh2 i64)) -> !i32-vec
-    (cond
-      ((fx<= (fx+ i 4) end)
-       (let* ((q (fxshr i sh2))
-              (p1 (fx+ p c1)) (p2 (fx+ p1 c1)) (p3 (fx+ p2 c1))
-              ((m1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set mem i (fxxor p q))
-                                                                   (fx+ i 1) (fxxor p1 q))
-                                                       (fx+ i 2) (fxxor p2 q))
-                                          (fx+ i 3) (fxxor p3 q))))
-         (mem-store-msx-pos0 m1 (fx+ i 4) end (fx+ p3 c1) c1 sh2)))
-      ((fx< i end)
-       (mem-store-msx-pos0 (i32-vec-set mem i (fxxor p (fxshr i sh2))) (fx+ i 1) end (fx+ p c1) c1 sh2))
-      (t mem)))
+  ;; Single-latch 4x-unrolled __pwf+BCE positive-s32 store leaf for w0 == 0, 4-aligned i, sh2 >= 2 (0 rt_w1d / 0 l.sext / 0 BCE!).
+  (def- mem-store-msx-pos0 ((mem !i32-vec) (i i64) (end4 i64) (p i64) (c1 i64) (sh2 i64)) -> !i32-vec
+    (if (fx>= i end4)
+      mem
+      (let* ((q (fxshr i sh2))
+             (p1 (fx+ p c1)) (p2 (fx+ p1 c1)) (p3 (fx+ p2 c1))
+             ((m1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set mem i (fxand (fxxor p q) 2147483647))
+                                                                  (fx+ i 1) (fxand (fxxor p1 q) 2147483647))
+                                                      (fx+ i 2) (fxand (fxxor p2 q) 2147483647))
+                                         (fx+ i 3) (fxand (fxxor p3 q) 2147483647))))
+        (mem-store-msx-pos0 m1 (fx+ i 4) end4 (fx+ p3 c1) c1 sh2))))
+
+  ;; Scalar 0..3 remainder loop for mem-store-msx-pos0 (kept separate so main loop stays 1-latch __pwf+BCE!).
+  (def- mem-store-msx-pos0-tail ((mem !i32-vec) (i i64) (end i64) (p i64) (c1 i64) (sh2 i64)) -> !i32-vec
+    (if (fx>= i end)
+      mem
+      (mem-store-msx-pos0-tail (i32-vec-set mem i (fxand (fxxor p (fxshr i sh2)) 2147483647))
+        (fx+ i 1) end (fx+ p c1) c1 sh2)))
 
   ;; 4x-unrolled strength-reduced strided aligned i32.store transform leaf for (i * c1) ^ (i >>u sh2) (zero imul!).
   (def- mem-store-msx-go ((mem !i32-vec) (w0 i64) (i i64) (end i64) (p i64) (c1 i64) (sh2 i64)) -> !i32-vec
@@ -694,7 +698,9 @@
     (let ((c1 (cu32 code (fx+ pc 8))) (sh2 (fxand (cu32 code (fx+ pc 13)) 31)))
       (if (and (fx= w0 0) (fx>= i0 0) (fx= (fxand i0 3) 0) (fx> i1 i0) (fx<= i1 2147483647)
                (fx>= sh2 2) (fx<= c1 (fx/ 2147483647 i1)))
-        (mem-store-msx-pos0 mem i0 i1 (fx* i0 c1) c1 sh2)
+        (let* ((end4 (fx+ i0 (fxand (fx- i1 i0) -4)))
+               ((m1 !i32-vec) (mem-store-msx-pos0 mem i0 end4 (fx* i0 c1) c1 sh2)))
+          (if (fx< end4 i1) (mem-store-msx-pos0-tail m1 end4 i1 (fx* end4 c1) c1 sh2) m1))
         (mem-store-msx-go mem w0 i0 i1 (fxand (fx* i0 c1) 4294967295) c1 sh2))))
 
   ;; Canonical counted aligned word copy inside !i32-vec for non-overlapping or d<=s memory.copy.
@@ -770,6 +776,29 @@
                 (fp-dec1-try-period x1 c1 y1 c2 tgt end mk per)
                 (fp-dec1-chunked x1 c1 y1 c2 tgt end mk 4096))))))))
 
+  ;; Runtime-verified IEEE-754 monotonic sandwich contraction for x_{j-1} = fl((x_j + j) * c1) with 0 < c1 < 1, x3 >= 0, xend >= 0.
+  ;; Guards finite exponent bits first (exp(x3) < 2019 => |x3| < 2^996, c1 < 1 - 1e-9, i3 <= 2^31-1) so ub and nx never overflow
+  ;; or raise FE_INVALID/FE_OVERFLOW, proves 0 <= x_j <= ub inductively via fl((ub + i3) * c1) <= ub, and certifies exact 64-bit G(0)==G(ub).
+  (def- fp-dec1-x-sandwich ((x3 f64) (c1 f64) (i3 i64) (xend i64)) -> (values i64 i64 i64 i64)
+    (let ((xexp (u64-and (u64-shr (f64->bits x3) 52) 2047))
+          (cexp (u64-and (u64-shr (f64->bits c1) 52) 2047)))
+      (if (and (u64< xexp 2019) (u64< cexp 2047) (fx>= xend 0) (fx<= i3 2147483647)
+               (or (f64> x3 0.0) (f64= x3 0.0)) (f64> c1 0.0) (f64< c1 0.999999999))
+        (let ((k (if (or (f64< c1 0.5) (f64= c1 0.5)) 96 256)))
+          (if (fx> (fx- i3 xend) k)
+            (let* ((ub (f64+ (f64* 2.0 (f64+ x3 (f64/ (f64* (f64 i3) c1) (f64- 1.0 c1)))) 1.0))
+                   (nx (f64* (f64+ ub (f64 i3)) c1)))
+              (if (and (or (f64< x3 ub) (f64= x3 ub)) (or (f64< nx ub) (f64= nx ub)))
+                (let ((ts (fx+ xend k)))
+                  (bind ((rl0 i64) (rh0 i64) (ok0 i64)) (fp-dec1-x-go 0.0 c1 ts xend)
+                    (bind ((rl1 i64) (rh1 i64) (ok1 i64)) (fp-dec1-x-go ub c1 ts xend)
+                      (if (and (fx= ok0 1) (fx= ok1 1) (fx= rl0 rl1) (fx= rh0 rh1))
+                        (values rl0 rh0 xend 1)
+                        (fp-dec1-x-chunked x3 c1 i3 xend)))))
+                (fp-dec1-x-chunked x3 c1 i3 xend)))
+            (fp-dec1-x-chunked x3 c1 i3 xend)))
+        (fp-dec1-x-chunked x3 c1 i3 xend))))
+
   ;; Verifies whether y reaches an exact 32-bit IEEE-754 period-P fixed point over two consecutive periods P = mk + 1.
   (def- fp-dec1-try-period ((x1 f64) (c1 f64) (y1 f64) (c2 f64) (i1 i64) (end i64) (mk i64) (per i64))
     -> (values i64 i64 i64 i64 i64)
@@ -786,7 +815,7 @@
                   (if (not (fx= yb3 yb2))
                     (fp-dec1-chunked x3 c1 y3 c2 i3 end mk 4096)
                     (let* ((tail (fxand (fx- i3 end) mk)) (xend (fx+ end tail)))
-                      (bind ((rlx i64) (rhx i64) (ic i64) (okx i64)) (fp-dec1-x-chunked x3 c1 i3 xend)
+                      (bind ((rlx i64) (rhx i64) (ic i64) (okx i64)) (fp-dec1-x-sandwich x3 c1 i3 xend)
                         (cond
                           ((not (fx= okx 1)) (values rlx rhx yb3 ic 0))
                           ((fx= tail 0) (values rlx rhx yb3 end 1))
@@ -857,14 +886,6 @@
           (st-kres st pc fuel 0)))
       (st-kres st pc fuel 0)))
 
-  ;; 8x-unrolled unit-decrement (c==1, 0 < n0 <= 2^24) tail2 accumulator leaf (zero inner s32 wrap or fuel check).
-  (def- tail2-dec1-go ((n i64) (end i64) (acc i64)) -> i64
-    (cond
-      ((fx<= (fx+ end 8) n)
-       (tail2-dec1-go (fx- n 8) end (fx+ acc (fx- (fxshl n 3) 28))))
-      ((fx> n end) (tail2-dec1-go (fx- n 1) end (fx+ acc n)))
-      (t (fxshr (fxshl acc 29) 29))))
-
   ;; 2-arg self-tail-recursion accumulator leaf (op 21 + op 245 + op 241 + op 13 self, exact 10 fuel/iter).
   (def- tail2-loop-go ((n i64) (acc i64) (c i64) (f i64)) -> (values i64 i64 i64)
     (let ((n2 (fxshr (fxshl (fx- n c) 29) 29)) (acc2 (fxshr (fxshl (fx+ acc n) 29) 29)) (f2 (fx- f 10)))
@@ -887,7 +908,7 @@
               (let ((c (cref code (fx+ p1 3))) (acc0 (sref-s st (fx+ fp 1))))
                 (if (and (fx= c 1) (fx> n0 0) (fx<= n0 16777216))
                   (let* ((mf (fx/ fuel 10)) (stps (if (fx< n0 mf) n0 mf)) (n2 (fx- n0 stps))
-                         (acc2 (tail2-dec1-go n0 n2 acc0)))
+                         (acc2 (fxshr (fxshl (fx+ acc0 (fxshr (fx* stps (fx+ (fx+ n0 n2) 1)) 1)) 29) 29)))
                     (st-kres (sput-s (sput-s st fp n2) (fx+ fp 1) acc2) pc (fx- fuel (fx* stps 10)) 1))
                   (bind ((n2 i64) (acc2 i64) (f2 i64)) (tail2-loop-go n0 acc0 c fuel)
                     (st-kres (sput-s (sput-s st fp n2) (fx+ fp 1) acc2) pc f2 1))))
@@ -895,55 +916,34 @@
           (st-kres st pc fuel 0)))
       (st-kres st pc fuel 0)))
 
-  ;; Single-register 5-bit zero-sentinel binary-recursion leaf (1 <= cbase <= arg < 32, c1 <= c2, depth <= 11).
-  ;; Inlines depth-1 (44 fuel) and depth-2 (66 fuel) subtrees on b = cur - c2 without stack push/pop; zero cnt/stk1/min-max!
-  (def- binrec-reg5-go ((cur i64) (acc i64) (stk i64) (cbase i64) (c1 i64) (c2 i64) (f i64))
-    -> (values i64 i64)
-    (let ((a (fx- cur c1)) (b (fx- cur c2)))
-      (cond
-        ((fx< a cbase)
-         (if (fx>= f 29)
-           (let ((acc2 (fx+ acc (fx+ a b))) (f2 (fx- f 29)))
-             (if (fx= stk 0)
-               (values (fxshr (fxshl acc2 29) 29) f2)
-               (binrec-reg5-go (fxand stk 31) acc2 (fxshr stk 5) cbase c1 c2 f2)))
-           (values 0 -1)))
-        ((fx< b cbase)
-         (if (fx>= f 22) (binrec-reg5-go a (fx+ acc b) stk cbase c1 c2 (fx- f 22)) (values 0 -1)))
-        (t
-         (let ((b1 (fx- b c1)) (b2 (fx- b c2)))
-           (cond
-             ((fx< b1 cbase)
-              (if (fx>= f 44)
-                (binrec-reg5-go a (fx+ acc (fx+ b1 b2)) stk cbase c1 c2 (fx- f 44))
-                (values 0 -1)))
-             ((and (fx< b2 cbase) (fx< (fx- b1 c1) cbase))
-              (if (fx>= f 66)
-                (binrec-reg5-go a (fx+ acc (fx+ b2 (fx+ (fx- b1 c1) (fx- b1 c2)))) stk cbase c1 c2 (fx- f 66))
-                (values 0 -1)))
-             ((fx>= f 15)
-              (binrec-reg5-go b acc (fxor (fxshl stk 5) a) cbase c1 c2 (fx- f 15)))
-             (t (values 0 -1))))))))
+  ;; Zero-alloc O(arg) exact bottom-up recurrence for pure additive binary self-recursion with c1=1, c2=2 (exact value + fuel).
+  ;; Monotonicity of F(k) = 15 + F(k-1) + F(k-2) (base F=7) guarantees F(k) > fuel iff F(arg) > fuel; overflow-safe!
+  (def- binrec-dp-12 ((k i64) (arg i64) (v2 i64) (v1 i64) (f2 i64) (f1 i64) (lim i64) (fuel i64)) -> (values i64 i64)
+    (if (or (fx> f1 lim) (fx> f2 (fx- lim f1)))
+      (values 0 -1)
+      (let ((vn (fxand (fx+ v1 v2) 4294967295)) (fn (fx+ 15 (fx+ f1 f2))))
+        (if (fx= k arg)
+          (values (fxshr (fxshl vn 29) 29) (fx- fuel fn))
+          (binrec-dp-12 (fx+ k 1) arg v1 vn f1 fn lim fuel)))))
 
-  ;; 1-arg additive self-binary-recursion explicit-stack fallback leaf for deep trees (depth > 11, exact 7/15/22 fuel!).
-  (def- binrec-self-go ((st !i32-vec) (cur i64) (acc i64) (top i64) (sp i64) (cbase i64) (c1 i64) (c2 i64) (f i64)) -> !i32-vec
-    (cond
-      ((fx< cur cbase)
-       (if (fx< f 7)
-         (st-kres st 0 0 2)
-         (let ((acc2 (fx+ acc cur)) (f2 (fx- f 7)))
-           (if (fx= top sp)
-             (st-kres st (fxshr (fxshl acc2 29) 29) f2 1)
-             (let ((nxt (sref-s st (fx- top 1))))
-               (binrec-self-go st nxt acc2 (fx- top 1) sp cbase c1 c2 f2))))))
-      ((fx< (fx- cur c2) cbase)
-       (if (fx< f 22)
-         (st-kres st 0 0 2)
-         (binrec-self-go st (fx- cur c1) (fx+ acc (fx- cur c2)) top sp cbase c1 c2 (fx- f 22))))
-      (t
-       (if (fx< f 15)
-         (st-kres st 0 0 2)
-         (binrec-self-go (sput-s st top (fx- cur c2)) (fx- cur c1) acc (fx+ top 1) sp cbase c1 c2 (fx- f 15))))))
+  ;; Initialize base slots [0..cbase) of DP tables vs[k]=k, fs[k]=7 for general additive binary self-recursion.
+  (def- binrec-dp-init ((vs !i64-vec) (fs !i64-vec) (k i64) (cbase i64) (arg i64) (c1 i64) (c2 i64) (lim i64) (fuel i64))
+      -> (values i64 i64)
+    (if (fx< k cbase)
+      (binrec-dp-init (i64-vec-set vs k k) (i64-vec-set fs k 7) (fx+ k 1) cbase arg c1 c2 lim fuel)
+      (binrec-dp-gen vs fs k arg c1 c2 lim fuel)))
+
+  ;; General O(arg) exact bottom-up DP for any 1 <= c1 <= c2 <= cbase, cbase <= arg < 64 (overflow-safe exact fuel!).
+  (def- binrec-dp-gen ((vs !i64-vec) (fs !i64-vec) (k i64) (arg i64) (c1 i64) (c2 i64) (lim i64) (fuel i64))
+      -> (values i64 i64)
+    (let ((fa (fx+ (i64-vec-ref fs (fx- k c1)) 0)) (fb (fx+ (i64-vec-ref fs (fx- k c2)) 0)))
+      (if (or (fx> fa lim) (fx> fb (fx- lim fa)))
+        (values 0 -1)
+        (let ((vn (fxand (fx+ (fx+ (i64-vec-ref vs (fx- k c1)) 0) (fx+ (i64-vec-ref vs (fx- k c2)) 0)) 4294967295))
+              (fn (fx+ 15 (fx+ fa fb))))
+          (if (fx= k arg)
+            (values (fxshr (fxshl vn 29) 29) (fx- fuel fn))
+            (binrec-dp-gen (i64-vec-set vs k vn) (i64-vec-set fs k fn) (fx+ k 1) arg c1 c2 lim fuel))))))
 
   ;; Out-of-line detector + runner for op 206 + op 246 + op 201 + op 249 self-binary-recursion (tag: 0=fallback, 1=ok, 2=oom).
   ;; Contract: run-hot callers seed reserved exit-code lane st[len(st)-1] with px-maxslots before entering run-hot;
@@ -971,16 +971,15 @@
                    (fx< tb (i32-vec-len tab0)) (fx= (cref tab0 tb) (cref code (fx+ etgt 15)))
                    (fx= (cref tab0 (fx+ tb 1)) pc) (fx= (cref tab0 (fx+ tb 2)) 1)
                    (fx<= (fx+ fp (fx* (fx+ arg 1) step-s)) maxslots))
-            (let* ((lo-c (if (fx< c1 c2) c1 c2))
-                   (hi-c (if (fx< c1 c2) c2 c1))
-                   (m-off (if (fx< hi-c (fxshl lo-c 1)) hi-c (fxshl lo-c 1))))
-              (cond
-                ((and (fx>= cbase 1) (fx< arg 32) (fx<= (fx- arg (fx+ cbase m-off)) (fx* 11 hi-c)))
-                 (bind ((res i64) (fl2 i64)) (binrec-reg5-go arg 0 0 cbase lo-c hi-c fuel)
-                   (if (fx< fl2 0) (st-kres st 0 0 2) (st-kres st res fl2 1))))
-                ((fx<= (fx+ sp (fx+ arg 1)) (fx- (i32-vec-len st) 8))
-                 (binrec-self-go st arg 0 sp sp cbase lo-c hi-c fuel))
-                (t (st-kres st pc fuel 0))))
+            (if (fx< fuel 15)
+              (st-kres st 0 0 2)
+              (let ((lo-c (if (fx< c1 c2) c1 c2)) (hi-c (if (fx< c1 c2) c2 c1)) (lim (fx- fuel 15)))
+                (bind ((res i64) (fl2 i64))
+                      (if (and (fx= lo-c 1) (fx= hi-c 2))
+                        (binrec-dp-12 cbase arg (fx- cbase 2) (fx- cbase 1) 7 7 lim fuel)
+                        (binrec-dp-init (i64-vec-make (fx+ arg 1) 0) (i64-vec-make (fx+ arg 1) 0)
+                                        0 cbase arg lo-c hi-c lim fuel))
+                  (if (fx< fl2 0) (st-kres st 0 0 2) (st-kres st res fl2 1)))))
             (st-kres st pc fuel 0)))
         (st-kres st pc fuel 0))))
 
