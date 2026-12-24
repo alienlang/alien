@@ -940,6 +940,18 @@
       (xa-air-m4b-finish-unified-jit-elf (car fpr0) (cdr fpr0) top-fn top-cres0 bclo-refs jit-syms jit-note-p id-base rt-off)
       (xa-air-m4b-finish-unified-jit-waves rest0 wsz (if (fx> nb0 0) 0 upad0)
         (car fpr0) (cdr fpr0) top-fn top-task bclo-refs jit-syms jit-note-p id-base rt-off))))
+;; Derive worker facts from the complete module before splitting it. Keep the closure token on the
+;; shared context through precollection so both pre-optimized and ordinary workers see the same proof.
+(def xa-air-m4b-par-ptw-ctx (cmod prof wcr mod-data flm kd on-p pre-jit-p data-refs)
+  (let* ((o2 (xa-cmod-o2-p cmod))
+         (ptw (if (and o2 (null prof))
+                (xa-air-pwf-ptw-par-prep-kd (car wcr) (cdr wcr) mod-data flm kd on-p
+                  (and (not pre-jit-p) (null data-refs) (xa-air-nf32-standalone-p cmod))) (list (car wcr) nil nil nil nil)))
+         (kd1 (if (and (nth 4 ptw) (pairp kd)) (cons (put (car kd) '__nf32_closed__ (nth 4 ptw)) (cdr kd)) kd))
+         (kd2 (if (and o2 (nth 1 ptw) (pairp kd1))
+                (cons (put (car kd1) '__ro_fns__ (xa-air-pwf-ro-fns (nth 1 ptw) (map))) (cdr kd1)) kd1)))
+    (cons ptw (xa-lvf-par-attach-kd kd2 ptw (cdr wcr) cmod prof flm on-p))))
+
 ;; Compile already-lowered AIR-H functions in a parallel fused pipeline (LPT chunks + single-wave RT overlap when JIT),
 ;; overlapping `bclo-tbl`, deferred `chk`, and (at `-O2`) `ipa-hrel` behind user codegen with exact hit recompilation.
 (def xa-air-m4b-finish-hmod-par (cmod0 top-fn prof hfuncs-in mod-data chk) (!fs-ro !try)
@@ -961,10 +973,8 @@
                    (o2-p (xa-air-opt-kd-collect-seeds (car wcr) mod-data))
                    (t (xa-air-m4b-kd-scan-only (car wcr) mod-data))))
          (on-p (xa-on-cmod-on-p cmod0))
-         (ptw (if (and o2-p (null prof)) (xa-air-pwf-ptw-par-prep-kd (car wcr) data-kinds mod-data fn-lbl-map0 kd-ctx on-p) (list (car wcr) nil nil nil)))
-         (kd-ctx (if (and o2-p (not (null (nth 1 ptw))) (pairp kd-ctx))
-                   (cons (put (car kd-ctx) '__ro_fns__ (xa-air-pwf-ro-fns (nth 1 ptw) (map))) (cdr kd-ctx)) kd-ctx))
-         (lvsl-r (xa-lvf-par-attach-kd kd-ctx ptw data-kinds cmod0 prof fn-lbl-map0 on-p))
+         (prep (xa-air-m4b-par-ptw-ctx cmod0 prof wcr mod-data fn-lbl-map0 kd-ctx on-p pre-jit-p (cdr cmod-d-sc)))
+         (ptw (car prep)) (lvsl-r (cdr prep))
          (kd-ctx (car lvsl-r)) (lvsl-cands (cdr lvsl-r))
          (reg-fns (if (null (nth 2 ptw)) hfuncs0 (xa-append-fast hfuncs0 (nth 2 ptw))))
          (fn-lbl-map1 (xa-air-reg-lifted-lams-loop reg-fns fn-lbl-map0 0))
@@ -2298,15 +2308,16 @@
           (if ok
             (xa-air-pwf-ptw-fwd-push (cdr cs) (cons c wl) fmap (put sel c t) seen1 (fx- budget 1))
             (xa-air-pwf-ptw-fwd-push (cdr cs) wl fmap sel seen1 budget)))))))
-;; Selective module-wide PTW pre-pass for parallel M4b `-O2` builds with optional inline opt-notes (`on-p`), returning `(list rem-hfns ptw-lfns kept-twins ev)`.
-(def xa-air-pwf-ptw-par-prep-kd (hfuncs data-kinds mod-data flm0 kd-ctx on-p)
-  (let* ((sc (xa-air-pwf-ptw-scan-all hfuncs (map) (map) nil)) (seeds (nth 2 sc)))
-    (if (null seeds) (list hfuncs nil nil nil)
+;; Carry the pre-partition proof to both the cross-call pass and the late per-worker local fold.
+(def xa-air-pwf-ptw-par-prep-kd (hfuncs data-kinds mod-data flm0 kd-ctx on-p standalone)
+  (let* ((sc (xa-air-pwf-ptw-scan-module hfuncs (map) (map) nil (if (eq standalone t) (xa-air-nf32-policy) nil) nil))
+         (seeds (nth 2 sc)) (closed (xa-air-nf32-closed sc)))
+    (if (null seeds) (list hfuncs nil nil nil closed)
       (let* ((all-m (nth 0 sc))
              (sel0 (xa-air-pwf-ptw-bfs seeds (nth 1 sc) all-m flm0 (map)))
              (sel (if (fx= (map-len sel0) 0) sel0
                     (xa-air-pwf-ptw-fwd-bfs (map-keys sel0) (xa-air-wproof-fn-map-add hfuncs (map)) sel0 sel0 256))))
-        (if (fx= (map-len sel) 0) (list hfuncs nil nil nil)
+        (if (fx= (map-len sel) 0) (list hfuncs nil nil nil closed)
           (let* ((pt (xa-air-pwf-ptw-part hfuncs sel nil nil))
                  (esc0 (xa-air-pwf-ptw-esc-data mod-data (map)))
                  (pfns (if (eq esc0 'overflow)
@@ -2335,21 +2346,21 @@
                  (pre (xa-on-v rpre on-p))
                  (ev0 (xa-on-e rpre on-p))
                  (mid (xa-air-ptw-mod-pass-safe pre mod-data)))
-            (if (eq mid pre) (list (cdr pt) (xa-air-ipa-svnm-promote-x64 pre) nil ev0)
+            (if (eq mid pre) (list (cdr pt) (xa-air-ipa-svnm-promote-x64 pre) nil ev0 closed)
               (let ((keep (xa-air-pwf-ptw-chained mid (xa-air-pwf-ptw-twin-set mid all-m (map)) (map))))
-                (if (fx= (map-len keep) 0) (list (cdr pt) (xa-air-ipa-svnm-promote-x64 pre) nil ev0)
+                (if (fx= (map-len keep) 0) (list (cdr pt) (xa-air-ipa-svnm-promote-x64 pre) nil ev0 closed)
                   (let* ((mk (xa-air-pwf-ptw-filter-mark mid all-m keep (xa-air-wproof-fn-map-add pre (map)) nil nil))
                          (ev1 (if on-p (xa-on-record-ptw-twins pre (cdr mk) ev0) nil))
-                         (mk0 (if (eq esc0 'overflow) (car mk)
-                                (let ((ext-esc (xa-air-pwf-ext-refs-hfns (cdr pt) esc0)))
-                                  (xa-air-pwf-ipa-ptw-sub (car mk) keep mod-data ext-esc))))
+                         (ext-esc (if (eq esc0 'overflow) nil (xa-air-pwf-ext-refs-hfns (cdr pt) esc0)))
+                         (mk0 (if (null ext-esc) (car mk) (xa-air-pwf-ipa-ptw-sub (car mk) keep mod-data ext-esc)))
                          (lfns0 (xa-air-ipa-svnm-promote-x64 mk0))
                          (r3i (xa-air-opt-r3-inl-pwf-fns-on lfns0 on-p))
-                         (lfns1 (xa-on-v r3i on-p)))
-                    (list (cdr pt) lfns1 (cdr mk) (xa-on-cat ev1 (xa-on-e r3i on-p)))))))))))))
+                         (lfns1 (xa-on-v r3i on-p))
+                         (lfns2 (if ext-esc (xa-air-opt-narrow-f32-mod lfns1 ext-esc 'partition closed) lfns1)))
+                    (list (cdr pt) lfns2 (cdr mk) (xa-on-cat ev1 (xa-on-e r3i on-p)) closed)))))))))))
 ;; Selective module-wide PTW pre-pass with optional opt-notes `on-p` (wrapper over `xa-air-pwf-ptw-par-prep-kd`).
 (def xa-air-pwf-ptw-par-prep-on (hfuncs data-kinds mod-data flm0 on-p)
-  (xa-air-pwf-ptw-par-prep-kd hfuncs data-kinds mod-data flm0 nil on-p))
+  (xa-air-pwf-ptw-par-prep-kd hfuncs data-kinds mod-data flm0 nil on-p nil))
 ;; Selective module-wide PTW pre-pass for parallel M4b `-O2` builds (wrapper over `xa-air-pwf-ptw-par-prep-on`).
 (def xa-air-pwf-ptw-par-prep (hfuncs data-kinds mod-data flm0)
   (xa-air-pwf-ptw-par-prep-on hfuncs data-kinds mod-data flm0 nil))

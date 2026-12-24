@@ -1790,7 +1790,7 @@
           (put sub (xa-air-v-dst-name (car dsts)) (xa-air-v-op-arg1 (car args))))
         (xa-air-w13b-collect-unbox-insts insts (fx+ i 1) n pset sub)))))
 ;; Update or add an attribute `(k v)` in attribute list `attrs`.
-(def- xa-air-w13b-put-attr (attrs k v acc)
+(def xa-air-w13b-put-attr (attrs k v acc)
   (cond
     ((null attrs) (reverse (cons (list k v) acc)))
     ((and (pairp (car attrs)) (equal (str (car (car attrs))) k))
@@ -1994,7 +1994,7 @@
                (nblk (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) bparams ninsts ntm (xa-air-blk-attrs blk))))
           (xa-air-w13b-rw-blks blks (fx+ b 1) nb pset sub pm-self promo-m abi-m vt (nth 2 ur) t (cons nblk acc)))))))
 ;; Build `abi-m` (`callee-name -> (convs (params ...) (rets ...))`) from finalized `v2m` and `rmvm`.
-(def- xa-air-w13b-build-abi-map (funcs v2m rmvm acc)
+(def xa-air-w13b-build-abi-map (funcs v2m rmvm acc)
   (if (null funcs) acc
     (let* ((fn (car funcs)) (nm (xa-air-fn-name fn))
            (v2e (xa-air-w13b-mget v2m nm)) (rmve (xa-air-w13b-mget rmvm nm)))
@@ -2006,7 +2006,7 @@
                (abiv (list convs (cons 'params preps) (cons 'rets rreps))))
           (xa-air-w13b-build-abi-map (cdr funcs) v2m rmvm (put acc nm abiv)))))))
 ;; Rewrite every function in `funcs` with W13-B attributes, promoted f64 params, and call-site `(attr abi ...)` clauses.
-(def- xa-air-w13b-rw-fns (funcs v2m rmvm abi-m acc)
+(def xa-air-w13b-rw-fns (funcs v2m rmvm abi-m acc)
   (if (null funcs) (reverse acc)
     (let* ((fn (car funcs)) (nm (xa-air-fn-name fn)) (v2e (xa-air-w13b-mget v2m nm)) (rmve (xa-air-w13b-mget rmvm nm))
            (blks (xa-air-fn-blocks fn)) (pchg (and (not (null v2e)) (not (eq v2e t))))
