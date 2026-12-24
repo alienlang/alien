@@ -5,7 +5,8 @@
   (import rt_ffi_common :as fc)
   (export k-view-tensor k-dt-f32 k-dt-f16 k-dt-q8-0 k-a8-32-bytes k-kind-vision k-err-arg
           u32-p wr-u32 mini-new mini-free mini-init mini-model mini-meta32 mini-add-buf mini-add-ten mini-add-view
-          mini-write-op mini-set-role model-meta32 model-role model-role-size ip-enabled ip-arm ip-total
+          mini-write-op mini-program mini-view-pair mini-set-role model-meta32 model-role model-role-size
+          ip-enabled ip-arm ip-total
           mini-builder-selftest bview tview ok-p check-rc bad-bounds fill-bytes
           slurp-seekable-fd tok-eof-p tok-next-word tok-next-u32 tok-next-i32 tok-next-hex32 tok-next-hex8
           read-hex-u32s read-hex-u8s read-i32s read-u32s check-u32-bits check-u8-exact
@@ -13,16 +14,11 @@
 
   (extern-c c-lseek "lseek" ((fd i32) (off i64) (whence i32)) -> i64)
   (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
-  (extern-c c-calloc "calloc" ((nm u64) (sz u64)) -> c-ptr)
-  (extern-c c-free "free" ((p c-ptr)) -> void)
   (extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
-  (extern-c c-mini-size "ampk_wb_mini_size" () -> u64)
-  (extern-c c-mini-init "ampk_wb_mini_init" ((e c-ptr)) -> void)
-  (extern-c c-mini-set-role "ampk_wb_mini_set_role" ((e c-ptr) (role u32) (ptr c-ptr) (sz u64)) -> i32)
-  (extern-c c-model-meta32 "ampk_wb_model_meta32" ((m c-ptr) (key u32)) -> u32)
-  (extern-c c-model-role "ampk_wb_model_role" ((m c-ptr) (role u32)) -> c-ptr)
-  (extern-c c-model-role-size "ampk_wb_model_role_size" ((m c-ptr) (role u32)) -> u64)
-  (extern-c c-ip-ctrl "ampk_wb_interpose_ctrl" ((op i32) (ca c-ptr) (cm c-ptr) (ct c-ptr)) -> u64)
+  (extern-c c-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
+  (extern-c c-ip-enabled "ampk_wb_has_interpose" () -> i32)
+  (extern-c c-ip-arm "ampk_interpose_arm" ((on i32)) -> void)
+  (extern-c c-ip-total "ampk_interpose_total" ((ca c-ptr) (cm c-ptr) (ct c-ptr)) -> u64)
 
   ;; AMPK_VIEW_TENSOR flag bit (0x80000000u) from ext/ml_mobile/ampk_plan.h.
   (def k-view-tensor () -> i64 2147483648)
@@ -107,19 +103,40 @@
     (wr-u32 p (fx+ off 4) (fxand (fxshr v 32) 4294967295))
     0)
 
-  ;; Allocate a fresh zeroed white-box mini_env on the C heap.
-  (def mini-new () -> int (!ffi) (c-calloc 1 (c-mini-size)))
+  ;; The header, model and all seven regions occupy one untyped allocation. See mlm_mini_env.h for layout pins.
+  (def- mini-size () -> i64 2234024)
 
-  ;; Release a white-box mini_env allocated by mini-new.
-  (def mini-free ((e int)) -> i64 (!ffi) (if (= e 0) 0 (progn (c-free e) 0)))
+  ;; Allocate a zeroed slab with no declared element type for the kernel's float and integer scratch.
+  (def mini-new () -> int !ffi (fc/xalloc (mini-size)))
 
-  ;; Reset mini_env fields, wire internal pointers, and set plan.programs = 1 for a new single-op test case.
-  (def mini-init ((e int)) -> i64 (!ffi)
-    (if (= e 0)
-      0
-      (progn
-        (c-mini-init e)
-        (wr-u32 (ffi-read-ptr e (k-hdr-plan)) 0 1)
+  ;; Release the whole slab including its model and borrowed regions.
+  (def mini-free ((e int)) -> i64 !ffi (fc/xfree e))
+
+  ;; Bind each region once, sharing its address between the builder and the production model.
+  (def- bind-region ((e int) (m int) (slot i64) (field i64) (off i64)) -> int !ffi
+    (let ((p (ffi-ptr-add e off)))
+      (ffi-write-ptr e slot p)
+      (ffi-write-ptr m field p)
+      p))
+
+  ;; Reset the one-op fixture. The prefix inspector and the execution engine must see the same META bytes.
+  (def mini-init ((e int)) -> i64 !ffi
+    (if (= e 0) 0
+      (let* ((_ (c-memset e 0 (mini-size)))
+             (m (mini-model e))
+             (meta (bind-region e m (k-hdr-meta) 2112 3880))
+             (plan (bind-region e m (k-hdr-plan) 2128 4920)))
+        (bind-region e m (k-hdr-tensors) 2120 4392)
+        (bind-region e m (k-hdr-memplan) 2136 5528)
+        (bind-region e m (k-hdr-r2) 2144 5800)
+        (bind-region e m (k-hdr-weights) 48 1185448)
+        (ffi-write-ptr m 672 meta)
+        (ffi-write-ptr m 2160 (ffi-ptr-add e 1054376))
+        (ffi-write-u64 m 792 131072)
+        (ffi-write-u64 m 56 (k-slab-bytes))
+        (ffi-write-ptr m 2400 (c-find-tier "scalar"))
+        (wr-u32 m 12 1)
+        (wr-u32 plan 0 1)
         0)))
 
   ;; Write a little-endian u32 META field into mini_env->meta[0..512); returns 1 on success, else 0.
@@ -242,6 +259,24 @@
             (wr-u32 o 56 f0-bits)
             1)))))
 
+  ;; Select the pinned (first_op, op_count) pair for audio, VAD or image. Never dispatch a detached PLAN.
+  (def mini-program ((e int) (program i64)) -> int !ffi
+    (let ((m (mini-model e)))
+      (if (or (= m 0) (< program 0) (> program 2) (= (ffi-read-ptr m 2128) 0)
+              (not (= (ffi-read-ptr m 2128) (ffi-read-ptr e (k-hdr-plan)))))
+        0
+        (let ((off (fx+ 2448 (fx* program 8))))
+          (wr-u32 m off 0)
+          (wr-u32 m (fx+ off 4) 1)
+          m))))
+
+  ;; Reuse the caller's operand storage for cross-attention only after checking both live view IDs.
+  (def mini-view-pair ((e int) (vs int) (a i64) (b i64)) -> bool !ffi
+    (and (not (= e 0)) (not (= vs 0)) (not (= (ffi-read-ptr (mini-model e) 2128) 0))
+         (let ((nv (ffi-read-i64 e (k-hdr-nview))))
+           (and (<= nv (k-max-view)) (>= a 0) (< a nv) (>= b 0) (< b nv)
+                (progn (write-u32-2 vs a b) t)))))
+
   ;; Write INT64_MAX (0x7FFFFFFFFFFFFFFF) in little-endian bytes at e + off for corrupt-cursor testing.
   (def- write-i64-max ((e int) (off i64)) -> i64 (!ffi)
     (ffi-write-u8 e off 255)
@@ -280,7 +315,8 @@
                    (fx= (mini-add-buf e 4 0) -1)
                    (fx= (mini-add-ten e 0 4 1 16 0) -1)
                    (fx= (mini-add-view e 0 1 4 4) -1)
-                   (fx= (mini-write-op e 0 0 0 vs 0 0) 0))))
+                   (fx= (mini-write-op e 0 0 0 vs 0 0) 0)
+                   (= (mini-program e 0) 0) (not (mini-view-pair e vs 0 0)))))
         (if (not pre-ok)
           nil
           (progn
@@ -292,6 +328,12 @@
               (wr-u32 vs 0 0)
               (let* ((rej-ok
                        (and (fx= m0 1) (fx= b0 0) (fx= t0 0) (fx= v0 0)
+                            (= (mini-program e -1) 0) (= (mini-program e 3) 0)
+                            (not (mini-view-pair e vs 0 1)) (not (mini-view-pair e vs -1 0))
+                            (fx= (mini-set-role e 13 vs 4) 1)
+                            (fx= (mini-set-role e 14 vs 4) 0) (fx= (mini-set-role e -1 vs 4) 0)
+                            (fx= (mini-set-role e 4294967309 0 0) 0)
+                            (= (model-role (mini-model e) 13) vs) (= (model-role-size (mini-model e) 13) 4)
                             (fx= (mini-meta32 e 508 19088743) 1)
                             (fx= (model-meta32 (mini-model e) 508) 19088743)
                             (fx= (mini-meta32 e 509 1) 0)
@@ -318,35 +360,45 @@
                            (and (fx= (mini-add-buf e 4 0) -1)
                                 (fx= (mini-add-ten e 0 4 1 16 0) -1))))))
                 (mini-init e)
-                cur-ok)))))))
+                (and cur-ok (= (model-role (mini-model e) 13) 0)
+                     (= (model-role-size (mini-model e) 13) 0)))))))))
 
   ;; Return pointer to the embedded ampk_model inside mini_env (offsetof(mini_env, m) == 88 pinned in mlm_mini_env.h).
   (def mini-model ((e int)) -> int (!ffi) (if (= e 0) 0 (ffi-ptr-add e 88)))
 
-  ;; Bind a role slot pointer and byte extent inside mini_env; returns non-zero on success.
-  (def mini-set-role ((e int) (role i64) (ptr int) (sz i64)) -> i64 (!ffi)
-    (c-mini-set-role e role ptr sz))
+  ;; Check the full-width index before computing either array offset, including for real opened models.
+  (def- role-valid ((m int) (role i64)) -> bool (and (not (= m 0)) (>= role 0) (<= role 13)))
+
+  ;; Bind a borrowed role pointer and its extent without narrowing the role to a C unsigned integer.
+  (def mini-set-role ((e int) (role i64) (ptr int) (sz i64)) -> i64 !ffi
+    (let ((m (mini-model e)))
+      (if (or (not (role-valid m role)) (< sz 0)) 0
+        (progn
+          (ffi-write-ptr m (fx+ 2176 (fx* role 8)) ptr)
+          (ffi-write-u64 m (fx+ 2288 (fx* role 8)) sz)
+          1))))
 
   ;; Read a u32 META prefix field at byte offset key from an ampk_model, or 0 on NULL/OOB.
   (def model-meta32 ((m int) (key i64)) -> i64 (!ffi)
-    (if (or (< key 0) (> key 508)) 0 (c-model-meta32 m key)))
+    (if (or (= m 0) (< key 0) (> key 508)) 0
+      (let ((meta (ffi-read-ptr m 672))) (if (= meta 0) 0 (ffi-read-u32 meta key)))))
 
   ;; Return role_ptr[role] from an ampk_model, or 0 on NULL/OOB.
   (def model-role ((m int) (role i64)) -> int (!ffi)
-    (if (or (< role 0) (> role 13)) 0 (c-model-role m role)))
+    (if (role-valid m role) (ffi-read-ptr m (fx+ 2176 (fx* role 8))) 0))
 
   ;; Return role_size[role] in bytes from an ampk_model, or 0 on NULL/OOB.
   (def model-role-size ((m int) (role i64)) -> int (!ffi)
-    (if (or (< role 0) (> role 13)) 0 (c-model-role-size m role)))
+    (if (role-valid m role) (ffi-read-u64 m (fx+ 2288 (fx* role 8))) 0))
 
-  ;; Return 1 when alloc_interpose is compiled into the harness binary, else 0.
-  (def ip-enabled () -> i64 (!ffi) (if (not (= (c-ip-ctrl 0 0 0 0) 0)) 1 0))
+  ;; Only report measurements when the linker supplied the real interposer.
+  (def ip-enabled () -> i64 !ffi (c-ip-enabled))
+
+  ;; Read total events and the allocation, mapping and thread counters together.
+  (def ip-total ((ca int) (cm int) (ct int)) -> int !ffi (c-ip-total ca cm ct))
 
   ;; Arm (on=1) or disarm (on=0) the hot-interval allocation interposer.
-  (def ip-arm ((on i64)) -> i64 (!ffi) (progn (c-ip-ctrl (if (not (fx= on 0)) 1 2) 0 0 0) 0))
-
-  ;; Return total interposed hot-interval events and store per-kind counts in ca/cm/ct.
-  (def ip-total ((ca int) (cm int) (ct int)) -> int (!ffi) (c-ip-ctrl 3 ca cm ct))
+  (def ip-arm ((on i64)) -> i64 !ffi (c-ip-arm (if (fx= on 0) 0 1)) 0)
 
   ;; Read exactly want bytes from fd starting at off via pread(2); returns true iff all bytes were read.
   (def- pread-all-loop ((fd i64) (buf int) (off i64) (rem i64)) -> bool (!ffi)
