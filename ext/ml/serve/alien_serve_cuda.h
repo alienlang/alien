@@ -105,7 +105,7 @@ typedef struct {
     int32_t max_kv_len;                 /* Max KV length across decode rows (for Split-K sizing) */
     int32_t num_fsm_binds;              /* Stream-ordered FSM slot bind/unbind updates (<= AS_MAX_BATCH) */
     int32_t fsm_active;                 /* 1 if any active sequence holds a GPU-resident FSM schema */
-    int32_t spec_k;                     /* 0 = normal; 1..AS_SPEC_MAX_K = in-graph spec verify (K draft + 1 bonus) */
+    int32_t spec_k;                     /* 0 = normal; TP=1 only: 1..AS_SPEC_MAX_K (K draft + 1 bonus) */
     int32_t spec_draft_tokens[AS_SPEC_MAX_K]; /* Proposed draft tokens d_0..d_{K-1} */
     float   spec_draft_probs[AS_SPEC_MAX_K];  /* Proposal q(d_j) in (0, 1] (1.0f for deterministic lookup) */
 
@@ -238,7 +238,7 @@ int64_t as_ffi_spec_get_accepted_tok(int64_t handle, int64_t slot, int64_t idx);
 typedef struct {
     uint32_t struct_size;          /* Must equal sizeof(AsTpConfig) */
     uint32_t abi_version;          /* Must equal AS_TP_ABI_VERSION (1) */
-    int32_t  tp_size;              /* Pure-Alien engine: strictly 1 */
+    int32_t  tp_size;              /* Pure-Alien engine: 1 or 2 */
     int32_t  transport_mode;       /* AS_TP_TRANSPORT_{AUTO,P2P,HOST,DMA} */
     int32_t  enable_mb_overlap;    /* Tri-state: -1=auto, 0=disabled, 1=enabled */
     int32_t  num_device_ids;       /* 0 = auto [0..tp_size-1], else must equal tp_size */
@@ -286,7 +286,7 @@ int32_t as_engine_verify_tp_parity(
     int32_t*  out_nonfinite_count
 );
 
-/* Quiescent diagnostic: verify AWQ dequant for any projection (0=qkv,1=o,2=gate_up,3=down) across all ranks */
+/* Quiescent AWQ dequant (0=qkv,1=o,2=gate_up,3=down). TP=1 only; negative on TP>1. */
 float as_engine_verify_awq_proj(
     AsEngine*    eng,
     int32_t      layer_idx,
@@ -296,8 +296,8 @@ float as_engine_verify_awq_proj(
     int32_t      cols
 );
 
-/* Quiescent diagnostic: production AWQ GEMM dispatch (GEMV / Marlin V4 / dequant+cuBLASLt) for M rows,
- * x_fp32 [M, K_full] -> y_out [M, N_full] (full unsharded TP=1 layout); returns 0 on success. M in [1, 512]. */
+/* Quiescent AWQ GEMM, M in [1,512]: x_fp32 [M,K_full] -> y_out [M,N_full].
+ * TP=1 only; returns 0 on success, negative on TP>1. */
 int32_t as_engine_verify_awq_gemm(
     AsEngine*    eng,
     int32_t      layer_idx,
@@ -307,7 +307,7 @@ int32_t as_engine_verify_awq_gemm(
     float*       y_out
 );
 
-/* Additive diagnostic: self-test outcomes; all 0 (not run) while tp_size is fail-closed to 1 */
+/* TP self-test outcomes; all 0 (not run) for TP=1 */
 int32_t as_engine_get_tp_selftest_info(
     AsEngine* eng,
     int32_t*  out_u64_atomic_ok,
@@ -335,7 +335,7 @@ int32_t as_engine_test_sample_rows(
 /* Clear a retired/preempted/aborted seq_slot from host block-table mirror & decrement phys_ref */
 int32_t as_engine_clear_seq_slot(AsEngine* eng, int32_t seq_slot);
 
-/* Flat-int64 FFI helpers for the Pure-Alien (.aln) TP control plane (tp_size 1) */
+/* Flat-int64 FFI helpers for the Pure-Alien TP control plane (tp_size 1 or 2) */
 int64_t as_ffi_create_tp(
     const char* model_dir,
     int64_t     mem_util_milli,

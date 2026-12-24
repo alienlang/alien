@@ -7,37 +7,86 @@
   (import as_cuda_ffi :as cu)
   (import as_quar :as quar)
   (import as_ptx_all :as ptx)
-  (export as-pin-all-modules as-launch-step-kernels
-          as-launch-verify-awq-dequant as-launch-verify-awq-gemm)
+  (export as-pin-all-modules as-pin-ampere! as-launch-step-kernels
+          as-launch-rank-setup as-launch-rank-prefix as-launch-one-layer-part1 as-launch-one-layer-part2
+          as-launch-res-norm-tp as-launch-rank-head-lm as-launch-verify-awq-dequant as-launch-verify-awq-gemm
+          as-graph-bucket-info as-max-prefill-q as-cdiv)
 
   ;; Ceil integer division (a + b - 1) / b for positive b.
-  (def- cdiv ((a i64) (b i64)) -> i64
+  (def as-cdiv ((a i64) (b i64)) -> i64
     (if (fx<= a 0) 1 (fx/ (fx+ a (fx- b 1)) b)))
+
+  ;; Internal alias for ceil integer division.
+  (def- cdiv ((a i64) (b i64)) -> i64 (as-cdiv a b))
 
   ;; True iff device compute capability is strictly Hopper sm_90a (maj == 9 && min == 0).
   (def- is-sm90a? ((eng int)) -> bool !ffi
     (and (fx= (cu/eng-i32 eng (cu/ENG_ARCH_MAJ)) 9)
          (fx= (cu/eng-i32 eng (cu/ENG_ARCH_MIN)) 0)))
 
-  ;; Pins arch-keyed PTX modules into h100_cu_driver.c (sm_80 -> 1..3; sm_90a -> 4..7) with zero collisions.
-  (def as-pin-all-modules ((eng int) (st int)) -> i64 !ffi
-    (let* ((is90 (is-sm90a? eng))
-           (arch (if is90 'sm_90a 'sm_80))
+  ;; True iff Hopper sm_90a is BOTH reported by device attributes AND verified by the fail-closed k_probe_sm90a_feat probe.
+  (def- is-sm90a-active? ((eng int)) -> bool !ffi
+    (and (is-sm90a? eng) (not (fx= (cu/eng-i32 eng (cu/ENG_SM90A_FEAT)) 0))))
+
+  ;; Only a completed zero readback is a capability miss. Execution faults invalidate the stream.
+  (def- probe-sm90a-feat! ((eng int) (mp int) (st int)) -> i64 !ffi
+    (let* ((scr (+ eng (cu/ENG_SCR)))
+           (dev (cu/eng-i32 eng (cu/ENG_DEV_ID)))
+           (dr (quar/alloc! scr dev 4)))
+      (if (not (fx= (car dr) 0)) -2
+        (let* ((dp (cdr dr))
+               (r0 (cu/cu-memset-async dp 0 4 st))
+               (r1 (if (fx= r0 0)
+                     (progn (cu/karg-u64 eng 0 dp)
+                            (cu/klaunch eng mp "k_probe_sm90a_feat" 1 1 1 32 1 1 0 st))
+                     r0))
+               (sr (if (fx= r1 0) (cu/wait-stream! eng st) r1))
+               (r2 (if (fx= sr 0) (cu/cu-dtoh-sync scr dp 4) sr))
+               (feat (if (fx= r2 0) (ffi-read-i32 scr 0) 0)))
+          (if (fx= sr 0) (quar/free-q! scr dev dp 4) (cu/eng-park! eng dp 4))
+          (cond ((not (fx= r2 0)) -24) ((fx= feat 1) 1) ((fx= feat 0) 0) (t -24))))))
+
+  ;; Publish a complete architecture bundle only. A partial JIT must not mix module handles.
+  (def- pin-bundle! ((eng int) (st int) (is90 bool)) -> i64 !ffi
+    (let* ((arch (if is90 'sm_90a 'sm_80))
            (b (if is90 4 1))
            (tc (cu/as-drv-pin-mod b (ptx/as-core-ptx-str arch) st))
            (tp (if (> tc 0) (cu/as-drv-pin-mod (fx+ b 1) (ptx/as-proj-ptx-str arch) st) -1))
            (ta (if (> tp 0) (cu/as-drv-pin-mod (fx+ b 2) (ptx/as-attn-ptx-str arch) st) -1))
            (th (if (and (> ta 0) is90) (cu/as-drv-pin-mod 7 (ptx/as-hopper-ptx-str) st) 0)))
       (if (or (<= ta 0) (and is90 (<= th 0))) -1
-        (progn
-          (cu/eng-set-u64 eng (cu/ENG_MOD_CORE) tc)
-          (cu/eng-set-u64 eng (cu/ENG_MOD_PROJ) tp)
-          (cu/eng-set-u64 eng (cu/ENG_MOD_ATTN) ta)
-          (cu/eng-set-u64 eng (cu/ENG_MOD_HOP) th)
-          0))))
+        (let ((feat (if is90 (probe-sm90a-feat! eng tp st) 0)))
+          (cond
+            ((fx< feat 0) feat) ((and is90 (fx= feat 0)) -1)
+            (t (cu/eng-set-u64 eng (cu/ENG_MOD_CORE) tc)
+               (cu/eng-set-u64 eng (cu/ENG_MOD_PROJ) tp)
+               (cu/eng-set-u64 eng (cu/ENG_MOD_ATTN) ta)
+               (cu/eng-set-u64 eng (cu/ENG_MOD_HOP) th)
+               (cu/eng-set-i32 eng (cu/ENG_SM90A_FEAT) feat)
+               0))))))
 
-  ;; Launches pre-graph host-dynamic setup: k_apply_block_deltas and single-thread k_apply_fsm_binds.
-  ;; Kept outside captured CUDA Graphs so per-step KV deltas and FSM bindings never force re-capture.
+  ;; Repin the entire bundle when only one TP rank passed its Hopper probe.
+  (def as-pin-ampere! ((eng int)) -> i64 !ffi (pin-bundle! eng (cu/eng-u64 eng (cu/ENG_STREAM)) nil))
+
+  ;; Unsupported sm_90a JIT falls back to the disjoint sm_80 cache slots on the same stream.
+  (def as-pin-all-modules ((eng int) (st int)) -> i64 !ffi
+    (let ((rc (if (is-sm90a? eng) (pin-bundle! eng st t) -1)))
+      (if (fx= rc -1) (pin-bundle! eng st nil) rc)))
+
+  ;; Maps decode token count need (1..256) to canonical CUDA Graph bucket (bucket_idx . B_bucket), or (-1 . need).
+  (def as-graph-bucket-info ((need i64)) -> (pair i64 i64)
+    (cond
+      ((fx<= need 0) (cons -1 need))
+      ((fx<= need 1) (cons 0 1)) ((fx<= need 2) (cons 1 2))
+      ((fx<= need 4) (cons 2 4)) ((fx<= need 8) (cons 3 8))
+      ((fx<= need 12) (cons 4 12)) ((fx<= need 16) (cons 5 16))
+      ((fx<= need 24) (cons 6 24)) ((fx<= need 32) (cons 7 32))
+      ((fx<= need 48) (cons 8 48)) ((fx<= need 64) (cons 9 64))
+      ((fx<= need 96) (cons 10 96)) ((fx<= need 128) (cons 11 128))
+      ((fx<= need 192) (cons 12 192)) ((fx<= need 256) (cons 13 256))
+      (t (cons -1 need))))
+
+  ;; Keep dynamic block deltas and FSM binds outside the single-rank graph cache.
   (def- launch-pre-graph-setup ((eng int) (ddesc int) (ndel i64) (nfsm i64) (st int)) -> i64 !ffi
     (let* ((mc (cu/eng-u64 eng (cu/ENG_MOD_CORE)))
            (use-tp (not (fx= (cu/eng-i32 eng (cu/ENG_USE_TP)) 0)))
@@ -46,42 +95,50 @@
                    (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DBT)))
                    (cu/karg-u64 eng 1 ddesc)
                    (cu/klaunch eng mc "k_apply_block_deltas" (cdiv ndel 256) 1 1 256 1 1 0 st))
-                 0)))
-      (if (and (fx= r0 0) (fx> nfsm 0) (not use-tp))
-        (progn
-          (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DFSM_SID)))
-          (cu/karg-u64 eng 1 (cu/eng-u64 eng (cu/ENG_DFSM_ST)))
-          (cu/karg-u64 eng 2 (cu/eng-u64 eng (cu/ENG_DFSM_TAB)))
-          (cu/karg-u64 eng 3 ddesc)
-          (cu/klaunch eng mc "k_apply_fsm_binds" 1 1 1 32 1 1 0 st))
-        r0)))
+                 0))
+           (r1 (if (and (fx= r0 0) (fx> nfsm 0) (not use-tp))
+                 (progn
+                   (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DFSM_SID)))
+                   (cu/karg-u64 eng 1 (cu/eng-u64 eng (cu/ENG_DFSM_ST)))
+                   (cu/karg-u64 eng 2 (cu/eng-u64 eng (cu/ENG_DFSM_TAB)))
+                   (cu/karg-u64 eng 3 ddesc)
+                   (cu/klaunch eng mc "k_apply_fsm_binds" 1 1 1 32 1 1 0 st))
+                 r0)))
+      r1))
 
-  ;; Launches token embedding lookup (k_embed_tokens or k_tp_embed_tokens); safe inside CUDA Graph capture.
-  (def- launch-embed ((eng int) (ddesc int) (prev-samp int) (ntok i64) (st int)) -> i64 !ffi
+  ;; TP=2 captures fixed-grid setup with embedding; TP=1 passes zero counts after dynamic setup.
+  (def as-launch-rank-setup ((eng int) (ddesc int) (dmeta int) (prev-flag int) (prev-samp int)
+                            (ntok i64) (ndel i64) (nfsm i64) (st int)) -> i64 !ffi
     (let* ((mc (cu/eng-u64 eng (cu/ENG_MOD_CORE)))
            (h (cu/info-i32 eng 8))
            (v (cu/info-i32 eng 32))
-           (use-tp (not (fx= (cu/eng-i32 eng (cu/ENG_USE_TP)) 0))))
-      (if use-tp
-        (progn
-          (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DHID)))
-          (cu/karg-u64 eng 1 (cu/eng-u64 eng (cu/ENG_DEMBED)))
-          (cu/karg-u64 eng 2 ddesc)
-          (cu/karg-u64 eng 3 (cu/eng-u64 eng (cu/ENG_DTP_META)))
-          (cu/karg-u64 eng 4 (cu/eng-u64 eng (cu/ENG_DTP_FLAGS)))
-          (cu/karg-u64 eng 5 prev-samp)
-          (cu/karg-u64 eng 6 (cu/eng-u64 eng (cu/ENG_DTP_ABORT)))
-          (cu/karg-i32 eng 7 h) (cu/karg-i32 eng 8 v)
-          (cu/karg-u64 eng 9 5000000000) (cu/karg-i32 eng 10 0) (cu/karg-i32 eng 11 ntok)
-          (cu/klaunch eng mc "k_tp_embed_tokens" (if (fx> ntok 0) ntok 1) 1 1 256 1 1 0 st))
-        (progn
-          (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DHID)))
-          (cu/karg-u64 eng 1 (cu/eng-u64 eng (cu/ENG_DEMBED)))
-          (cu/karg-u64 eng 2 ddesc)
-          (cu/karg-u64 eng 3 prev-samp)
-          (cu/karg-i32 eng 4 h) (cu/karg-i32 eng 5 v)
-          (cu/karg-i32 eng 6 0) (cu/karg-i32 eng 7 ntok)
-          (cu/klaunch eng mc "k_embed_tokens" (if (fx> ntok 0) ntok 1) 1 1 256 1 1 0 st)))))
+           (use-tp (not (fx= (cu/eng-i32 eng (cu/ENG_USE_TP)) 0)))
+           (tmo-ns (fx* (let ((tm (cu/eng-i32 eng (cu/ENG_TP_TIMEOUT_MS)))) (if (fx> tm 0) tm 5000)) 1000000))
+           (hab (let ((ha (cu/eng-u64 eng (cu/ENG_H_ABORT)))) (if (= ha 0) (cu/eng-u64 eng (cu/ENG_DTP_ABORT)) ha)))
+           (r1 (if use-tp (launch-pre-graph-setup eng ddesc ndel nfsm st) 0)))
+      (cond
+        ((not (fx= r1 0)) r1)
+        (use-tp
+         (progn
+           (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DHID)))
+           (cu/karg-u64 eng 1 (cu/eng-u64 eng (cu/ENG_DEMBED)))
+           (cu/karg-u64 eng 2 ddesc)
+           (cu/karg-u64 eng 3 dmeta)
+           (cu/karg-u64 eng 4 prev-flag)
+           (cu/karg-u64 eng 5 prev-samp)
+           (cu/karg-u64 eng 6 hab)
+           (cu/karg-i32 eng 7 h) (cu/karg-i32 eng 8 v)
+           (cu/karg-u64 eng 9 tmo-ns) (cu/karg-i32 eng 10 0) (cu/karg-i32 eng 11 ntok)
+           (cu/klaunch eng mc "k_tp_embed_tokens" (if (fx> ntok 0) ntok 1) 1 1 256 1 1 0 st)))
+        (t
+         (progn
+           (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DHID)))
+           (cu/karg-u64 eng 1 (cu/eng-u64 eng (cu/ENG_DEMBED)))
+           (cu/karg-u64 eng 2 ddesc)
+           (cu/karg-u64 eng 3 prev-samp)
+           (cu/karg-i32 eng 4 h) (cu/karg-i32 eng 5 v)
+           (cu/karg-i32 eng 6 0) (cu/karg-i32 eng 7 ntok)
+           (cu/klaunch eng mc "k_embed_tokens" (if (fx> ntok 0) ntok 1) 1 1 256 1 1 0 st))))))
 
   ;; Launches k_bf16_to_f16_vec converting src[m * k] BF16 -> ENG_DXF16 FP16 before FP16 AWQ kernels.
   (def- launch-bf16-to-f16 ((eng int) (src int) (n-elem i64) (st int)) -> i64 !ffi
@@ -104,7 +161,7 @@
           (progn
             (cu/karg-u64 eng 0 dst) (cu/karg-u64 eng 1 dp) (cu/karg-u64 eng 2 ddesc)
             (cu/karg-i32 eng 3 m) (cu/karg-i32 eng 4 n) (cu/karg-i32 eng 5 sk)
-            (cu/klaunch eng mc "k_marlin_splitk_reduce" (cdiv n 256) m 1 256 1 1 0 st))))))
+            (cu/klaunch eng mc "k_marlin_splitk_reduce" (cdiv n 1024) m 1 256 1 1 0 st))))))
 
   ;; Launches one BF16 linear projection (distinct weight pointer w-bf16, with split-K reduce when sk > 1).
   (def- launch-proj-bf16 ((eng int) (dst int) (src int) (w-bf16 int) (ddesc int)
@@ -128,64 +185,99 @@
          (cu/karg-i32 eng 6 n) (cu/karg-i32 eng 7 k)
          (cu/klaunch eng mp "k_bf16_gemv_tc_1_4" (cdiv n 64) (cdiv m 16) 1 256 1 1 0 st)))))
 
-  ;; Launches one AWQ INT4 linear projection (BF16->FP16 convert, distinct qw/marlin/sz ptrs, split-K reduce).
+  ;; Launches vectorized M=1 AWQ GEMV directly from BF16 activations (with 20-band FP64 + TwoSum exact cold fallback).
+  ;; Hopper sm_90a verified (is-sm90a-active?): K<=4096 || (N>=8192 && K>=8192) -> sm90a_2, else indep_2.
+  ;; Ampere sm_80 / PTX-JIT fallback: (N>=16384 && K>=8192) || (N>=8192 && K<=4096) -> collab_4; N>=8192 -> indep_2; else indep_4.
+  (def- launch-awq-m1 ((eng int) (dst int) (src int) (qw int) (szr int) (n i64) (k i64) (st int)) -> i64 !ffi
+    (let* ((mp (cu/eng-u64 eng (cu/ENG_MOD_PROJ)))
+           (is90 (is-sm90a-active? eng))
+           (fn (cond
+                 (is90 (if (or (fx<= k 4096) (and (fx>= n 8192) (fx>= k 8192)))
+                         "k_awq_gemv_m1_hfma2_sm90a_2"
+                         "k_awq_gemv_m1_hfma2_indep_2"))
+                 ((or (and (fx>= n 16384) (fx>= k 8192)) (and (fx>= n 8192) (fx<= k 4096)))
+                  "k_awq_gemv_m1_hfma2_collab_4")
+                 ((fx>= n 8192) "k_awq_gemv_m1_hfma2_indep_2")
+                 (t "k_awq_gemv_m1_hfma2_indep_4")))
+           (gx (cond
+                 ((equal fn "k_awq_gemv_m1_hfma2_sm90a_2") (cdiv n 2))
+                 ((equal fn "k_awq_gemv_m1_hfma2_collab_4") (cdiv n 4))
+                 ((equal fn "k_awq_gemv_m1_hfma2_indep_2") (cdiv n 8))
+                 (t (cdiv n 16)))))
+      (cu/karg-u64 eng 0 dst) (cu/karg-u64 eng 1 src)
+      (cu/karg-u64 eng 2 qw) (cu/karg-u64 eng 3 szr)
+      (cu/karg-i32 eng 4 n) (cu/karg-i32 eng 5 k)
+      (cu/klaunch eng mp fn gx 1 1 128 1 1 0 st)))
+
+  ;; Empirically tuned Wave 3 Hopper sm_90a AWQ RS-WGMMA split-K selector (group-aligned, clamped to K/128).
+  (def- hopper-awq-splitk ((m i64) (n i64) (k i64)) -> i64
+    (let* ((max-g (let ((g (fx/ k 128))) (if (fx> g 1) g 1)))
+           (want (cond
+                   ((fx> m 128) 1)
+                   ((fx<= m 16) (if (fx<= n 8192) 8 4))
+                   ((fx<= m 32) (if (fx<= n 8192) 4 2))
+                   ((fx<= m 64) (if (fx<= n 8192) 4 1))
+                   ((fx<= n 5120) 3)
+                   ((fx<= n 8192) 2)
+                   (t 1))))
+      (if (fx< want max-g) want max-g)))
+
+  ;; Launches one AWQ INT4 linear projection (Wave 2B M=1 BF16-native GEMV, Wave 3 Hopper sm_90a BF16-native
+  ;; RS-WGMMA+TMA for M>=2 with zero BF16->FP16 pass, or Marlin V4/V7 on Ampere/fallback, with split-K reduce).
   (def- launch-proj-awq ((eng int) (dst int) (src int) (rec int) (poff i64) (ddesc int)
                          (m i64) (n i64) (k i64) (st int)) -> i64 !ffi
-    (let* ((is90 (is-sm90a? eng))
-           (sk (cu/leaf-sel-splitk m n k (cu/AS_QUANT_AWQ_INT4) (if is90 1 0)))
-           (mp (cu/eng-u64 eng (cu/ENG_MOD_PROJ)))
-           (mh (cu/eng-u64 eng (cu/ENG_MOD_HOP)))
-           (dp (cu/eng-u64 eng (cu/ENG_DPART)))
-           (d16 (cu/eng-u64 eng (cu/ENG_DXF16)))
+    (let* ((is90 (is-sm90a-active? eng))
            (qw (ffi-read-u64 rec poff))
-           (qmar (ffi-read-u64 rec (fx+ poff 24)))
-           (szc (ffi-read-u64 rec (fx+ poff 32)))
-           (szr (ffi-read-u64 rec (fx+ poff 40)))
-           (rc (launch-bf16-to-f16 eng src (fx* m k) st)))
-      (cond
-        ((not (fx= rc 0)) rc)
-        ((and is90 (fx>= m 32))
-         (let* ((tmx (+ eng (cu/ENG_TMAP_X)))
-                (scr (+ eng (cu/ENG_SCR)))
-                (bn (if (fx>= m 128) 128 64))
-                (bm (cond ((fx>= m 128) 128) ((fx>= m 64) 64) (t 32)))
-                (box-m (if (fx= bm 32) 32 64))
-                (fn (cond ((fx= bn 128) "k_awq_hopper_wgmma_bn128_128")
-                          ((fx= bm 64) "k_awq_hopper_wgmma_bn64_64")
-                          (t "k_awq_hopper_wgmma_bn64_32")))
-                (e1 (cu/cu-tmap-encode tmx 6 d16 k m 64 box-m scr)))
-           (if (not (fx= e1 0)) -1
-             (progn
-               (cu/karg-slice eng 0 dst (fx* m n))
-               (cu/karg-slice eng 2 dp (fx* (fx* m n) sk))
-               (cu/karg-slice eng 4 qmar (fx* (fx* (fx/ k 32) n) 4))
-               (cu/karg-slice eng 6 szc (fx* (fx/ k 128) n))
-               (cu/karg-slice eng 8 ddesc 44828)
-               (cu/karg-i32 eng 10 m) (cu/karg-i32 eng 11 n)
-               (cu/karg-i32 eng 12 k) (cu/karg-i32 eng 13 sk)
-               (cu/karg-ptr-ref eng 14 tmx)
-               (let ((r (cu/klaunch eng mh fn (cdiv n bn) (cdiv m bm) sk (if (fx= bn 128) 256 128) 1 1 0 st)))
-                 (if (fx= r 0) (launch-splitk-reduce eng dst ddesc m n sk st) r))))))
-        ((fx= m 1)
-         (cu/karg-u64 eng 0 dst) (cu/karg-u64 eng 1 dp)
-         (cu/karg-u64 eng 2 d16) (cu/karg-u64 eng 3 qw) (cu/karg-u64 eng 4 szr)
-         (cu/karg-i32 eng 5 n) (cu/karg-i32 eng 6 k) (cu/karg-i32 eng 7 sk)
-         (let ((r (cu/klaunch eng mp "k_awq_gemv_m1_hfma2_2" (cdiv n 8) sk 1 128 1 1 0 st)))
-           (if (fx= r 0) (launch-splitk-reduce eng dst ddesc 1 n sk st) r)))
-        (t
-         (let* ((is-bn64 (and (fx> m 32) (fx<= m 48)))
-                (bn (if is-bn64 64 128))
-                (mt (cond ((fx<= m 16) 1) ((fx<= m 32) 2) ((fx<= m 48) 3) (t 4)))
-                (fn (cond ((fx<= m 16) "k_awq_marlin_v4_1")
-                          ((fx<= m 32) "k_awq_marlin_v4_2")
-                          ((fx<= m 48) "k_awq_marlin_v7_bn64_3")
-                          (t "k_awq_marlin_v4_4"))))
-           (cu/karg-u64 eng 0 dst) (cu/karg-u64 eng 1 dp)
-           (cu/karg-u64 eng 2 d16) (cu/karg-u64 eng 3 qmar) (cu/karg-u64 eng 4 szc)
-           (cu/karg-u64 eng 5 ddesc)
-           (cu/karg-i32 eng 6 m) (cu/karg-i32 eng 7 n) (cu/karg-i32 eng 8 k) (cu/karg-i32 eng 9 sk)
-           (let ((r (cu/klaunch eng mp fn (cdiv n bn) (cdiv m (fx* mt 16)) sk 128 1 1 0 st)))
-             (if (fx= r 0) (launch-splitk-reduce eng dst ddesc m n sk st) r)))))))
+           (szr (ffi-read-u64 rec (fx+ poff 40))))
+      (if (fx= m 1)
+        (launch-awq-m1 eng dst src qw szr n k st)
+        (let* ((mp (cu/eng-u64 eng (cu/ENG_MOD_PROJ)))
+               (mh (cu/eng-u64 eng (cu/ENG_MOD_HOP)))
+               (dp (cu/eng-u64 eng (cu/ENG_DPART)))
+               (qmar (ffi-read-u64 rec (fx+ poff 24)))
+               (szc (ffi-read-u64 rec (fx+ poff 32))))
+          (if (and is90 (not (= mh 0)) (fx>= m 2))
+            (let* ((want (hopper-awq-splitk m n k))
+                   (fit (fx/ (cu/eng-sized eng (cu/ENG_DPART)) (fx* (fx* m n) 4)))
+                   (sk (cond ((fx< fit 2) 1) ((fx< fit want) fit) (t want)))
+                   (tmx (+ eng (cu/ENG_TMAP_X)))
+                   (scr (+ eng (cu/ENG_SCR)))
+                   (bn (if (fx> m 64) 128 64))
+                   (bm (cond ((fx> m 64) 128) ((fx> m 32) 64) ((fx> m 16) 32) (t 16)))
+                   (fn (cond ((fx= bn 128) "k_awq_hopper_wgmma_bn128_128")
+                             ((fx= bm 64) "k_awq_hopper_wgmma_bn64_64")
+                             ((fx= bm 32) "k_awq_hopper_wgmma_bn64_32")
+                             (t "k_awq_hopper_wgmma_bn64_16")))
+                   (e1 (cu/cu-tmap-encode tmx 9 src k m 64 bm scr)))
+              (if (not (fx= e1 0)) -1
+                (progn
+                  (cu/karg-slice eng 0 dst (fx* m n))
+                  (cu/karg-slice eng 2 dp (if (fx= sk 1) 0 (fx* (fx* m n) sk)))
+                  (cu/karg-slice eng 4 qmar (fx* (fx* (fx/ k 32) n) 4))
+                  (cu/karg-slice eng 6 szc (fx* (fx/ k 128) n))
+                  (cu/karg-slice eng 8 ddesc 44828)
+                  (cu/karg-i32 eng 10 m) (cu/karg-i32 eng 11 n)
+                  (cu/karg-i32 eng 12 k) (cu/karg-i32 eng 13 sk)
+                  (cu/karg-ptr-ref eng 14 tmx)
+                  (let ((r (cu/klaunch eng mh fn (cdiv n bn) (cdiv m bm) sk (if (fx= bn 128) 256 128) 1 1 0 st)))
+                    (if (fx= r 0) (launch-splitk-reduce eng dst ddesc m n sk st) r)))))
+            (let* ((sk (cu/leaf-sel-splitk m n k (cu/AS_QUANT_AWQ_INT4) 0))
+                   (d16 (cu/eng-u64 eng (cu/ENG_DXF16)))
+                   (rc (launch-bf16-to-f16 eng src (fx* m k) st)))
+              (if (not (fx= rc 0)) rc
+                (let* ((is-bn64 (and (fx> m 32) (fx<= m 48)))
+                       (bn (if is-bn64 64 128))
+                       (mt (cond ((fx<= m 16) 1) ((fx<= m 32) 2) ((fx<= m 48) 3) (t 4)))
+                       (fn (cond ((fx<= m 16) "k_awq_marlin_v4_1")
+                                 ((fx<= m 32) "k_awq_marlin_v4_2")
+                                 ((fx<= m 48) "k_awq_marlin_v7_bn64_3")
+                                 (t "k_awq_marlin_v4_4"))))
+                  (cu/karg-u64 eng 0 dst) (cu/karg-u64 eng 1 dp)
+                  (cu/karg-u64 eng 2 d16) (cu/karg-u64 eng 3 qmar) (cu/karg-u64 eng 4 szc)
+                  (cu/karg-u64 eng 5 ddesc)
+                  (cu/karg-i32 eng 6 m) (cu/karg-i32 eng 7 n) (cu/karg-i32 eng 8 k) (cu/karg-i32 eng 9 sk)
+                  (let ((r (cu/klaunch eng mp fn (cdiv n bn) (cdiv m (fx* mt 16)) sk 128 1 1 0 st)))
+                    (if (fx= r 0) (launch-splitk-reduce eng dst ddesc m n sk st) r))))))))))
 
   ;; Dispatches one linear projection for layer record rec at poff (BF16 or AWQ INT4).
   (def- launch-layer-proj ((eng int) (dst int) (src int) (rec int) (poff i64) (ddesc int)
@@ -195,10 +287,10 @@
       (launch-proj-bf16 eng dst src (ffi-read-u64 rec poff) ddesc m n k st)))
 
   ;; Computes max prefill query length across prefill_tok_len[0..npref) for exact grid_y = ceil(max_q/16).
-  (def- max-prefill-q ((hdesc int) (i i64) (npref i64) (acc i64)) -> i64 !ffi
+  (def as-max-prefill-q ((hdesc int) (i i64) (npref i64) (acc i64)) -> i64 !ffi
     (if (fx>= i npref) acc
       (let ((tl (ffi-read-i32 hdesc (fx+ 69740 (fx* i 4)))))
-        (max-prefill-q hdesc (fx+ i 1) npref (if (fx> tl acc) tl acc)))))
+        (as-max-prefill-q hdesc (fx+ i 1) npref (if (fx> tl acc) tl acc)))))
 
   ;; True iff the decode rows of a step run the cascade (shared-prefix) path: forced (is_pure_decode == 2) or > 16 rows.
   (def- want-cascade? ((ndec i64) (pure i64)) -> bool (and (fx> ndec 0) (or (fx= pure 2) (fx> ndec 16))))
@@ -206,7 +298,7 @@
   ;; Launches k_detect_shared_prefix ONCE per step (it reads only the block table and the descriptor, which no layer kernel
   ;; writes), right after the descriptor / block-table setup and BEFORE the layer loop, like the legacy forward pass:
   ;; every layer's cascade kernels then read the same d_shared_blks. 0 when the step has no cascade decode rows.
-  (def- launch-prefix-detect ((eng int) (ddesc int) (ndec i64) (pure i64) (st int)) -> i64 !ffi
+  (def as-launch-rank-prefix ((eng int) (ddesc int) (ndec i64) (pure i64) (st int)) -> i64 !ffi
     (if (not (want-cascade? ndec pure)) 0
       (progn
         (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DSHARED)))
@@ -281,47 +373,80 @@
           (cu/karg-i32 eng 5 nq) (cu/karg-i32 eng 6 nkv) (cu/karg-f32 eng 7 scale)
           (cu/klaunch eng ma "k_paged_flash_prefill_gqa4" nq (cdiv max-q 16) npref 128 1 1 0 st)))))
 
-  ;; Launches residual add + RMSNorm (TP or single-GPU) using distinct hidden/proj/norm buffers and weight w.
-  (def- launch-res-norm ((eng int) (ddesc int) (w-ln int) (ntok i64) (h i64) (eps f64) (st int)) -> i64 !ffi
-    (let ((mc (cu/eng-u64 eng (cu/ENG_MOD_CORE)))
-          (use-tp (not (fx= (cu/eng-i32 eng (cu/ENG_USE_TP)) 0))))
-      (if use-tp
-        (progn
-          (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DNORM)))
-          (cu/karg-u64 eng 1 (cu/eng-u64 eng (cu/ENG_DHID)))
-          (cu/karg-u64 eng 2 (cu/eng-u64 eng (cu/ENG_DPROJ)))
-          (cu/karg-u64 eng 3 (cu/eng-u64 eng (cu/ENG_DTP_STAGE)))
-          (cu/karg-u64 eng 4 w-ln) (cu/karg-u64 eng 5 ddesc)
-          (cu/karg-i32 eng 6 0) (cu/karg-i32 eng 7 ntok) (cu/karg-i32 eng 8 ntok)
-          (cu/karg-i32 eng 9 ntok) (cu/karg-i32 eng 10 ntok)
-          (cu/karg-i32 eng 11 h) (cu/karg-i32 eng 12 0) (cu/karg-i32 eng 13 2)
-          (cu/karg-f32 eng 14 eps) (cu/karg-u64 eng 15 0)
-          (cu/klaunch eng mc "k_add_multi_rmsnorm" ntok 1 1 256 1 1 0 st))
-        (progn
-          (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DNORM)))
-          (cu/karg-u64 eng 1 0)
-          (cu/karg-u64 eng 2 (cu/eng-u64 eng (cu/ENG_DHID)))
-          (cu/karg-u64 eng 3 (cu/eng-u64 eng (cu/ENG_DPROJ)))
-          (cu/karg-u64 eng 4 w-ln) (cu/karg-u64 eng 5 ddesc)
-          (cu/karg-i32 eng 6 h) (cu/karg-f32 eng 7 eps)
-          (cu/klaunch eng mc "k_add_rmsnorm" ntok 1 1 256 1 1 0 st)))))
+  ;; Launches TP=2 collective reduction + residual add + RMSNorm (or AllReduce-only when w-ln == 0):
+  ;; fused? == t -> k_tp_ar_add_rmsnorm over ENG_FUSED_PTRS; fused? == nil -> k_add_multi_rmsnorm (or k_add_multi_only)
+  ;; reading local-proj and peer-recv over [row-off .. row-off + row-lim).
+  (def as-launch-res-norm-tp ((eng int) (ddesc int) (local-proj int) (peer-recv int) (w-ln int)
+                              (row-off i64) (row-lim i64) (m-exec i64) (fused? bool) (st int)) -> i64 !ffi
+    (let* ((mc (cu/eng-u64 eng (cu/ENG_MOD_CORE)))
+           (h (cu/info-i32 eng 8))
+           (eps (cu/info-f32 eng 72))
+           (rk (cu/eng-i32 eng (cu/ENG_TP_RANK)))
+           (mfr (let ((v (cu/eng-i32 eng (cu/ENG_MAX_FUSED)))) (if (fx> v 0) v (cu/AS_TP_MAX_FUSED_ROWS))))
+           (tmo-ns (fx* (let ((tm (cu/eng-i32 eng (cu/ENG_TP_TIMEOUT_MS)))) (if (fx> tm 0) tm 5000)) 1000000))
+           (hab (let ((ha (cu/eng-u64 eng (cu/ENG_H_ABORT)))) (if (= ha 0) (cu/eng-u64 eng (cu/ENG_DTP_ABORT)) ha))))
+      (cond
+        (fused?
+         (cu/karg-u64 eng 0 (if (= w-ln 0) 0 (cu/eng-u64 eng (cu/ENG_DNORM))))
+         (cu/karg-u64 eng 1 (cu/eng-u64 eng (cu/ENG_DHID)))
+         (cu/karg-u64 eng 2 local-proj)
+         (cu/karg-u64 eng 3 w-ln)
+         (cu/karg-ptr-ref eng 4 (+ eng (cu/ENG_FUSED_PTRS)))
+         (cu/karg-u64 eng 5 (cu/eng-u64 eng (cu/ENG_DTP_EPOCH)))
+         (cu/karg-u64 eng 6 hab)
+         (cu/karg-u64 eng 7 ddesc)
+         (cu/karg-i32 eng 8 0) (cu/karg-i32 eng 9 m-exec) (cu/karg-i32 eng 10 m-exec)
+         (cu/karg-i32 eng 11 mfr) (cu/karg-i32 eng 12 h) (cu/karg-i32 eng 13 rk) (cu/karg-i32 eng 14 2)
+         (cu/karg-f32 eng 15 eps) (cu/karg-u64 eng 16 tmo-ns)
+         (cu/klaunch eng mc "k_tp_ar_add_rmsnorm" (if (fx> m-exec 0) m-exec 1) 1 1 256 1 1 0 st))
+        ((= w-ln 0)
+         (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DHID)))
+         (cu/karg-u64 eng 1 local-proj)
+         (cu/karg-u64 eng 2 peer-recv)
+         (cu/karg-u64 eng 3 ddesc)
+         (cu/karg-i32 eng 4 row-off) (cu/karg-i32 eng 5 row-lim)
+         (cu/karg-i32 eng 6 0) (cu/karg-i32 eng 7 m-exec) (cu/karg-i32 eng 8 m-exec)
+         (cu/karg-i32 eng 9 h) (cu/karg-i32 eng 10 rk) (cu/karg-i32 eng 11 2)
+         (cu/karg-u64 eng 12 (cu/eng-u64 eng (cu/ENG_DTP_ABORT)))
+         (cu/klaunch eng mc "k_add_multi_only" (if (fx> row-lim 0) row-lim 1) 1 1 256 1 1 0 st))
+        (t
+         (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DNORM)))
+         (cu/karg-u64 eng 1 (cu/eng-u64 eng (cu/ENG_DHID)))
+         (cu/karg-u64 eng 2 local-proj)
+         (cu/karg-u64 eng 3 peer-recv)
+         (cu/karg-u64 eng 4 w-ln) (cu/karg-u64 eng 5 ddesc)
+         (cu/karg-i32 eng 6 row-off) (cu/karg-i32 eng 7 row-lim)
+         (cu/karg-i32 eng 8 0) (cu/karg-i32 eng 9 m-exec) (cu/karg-i32 eng 10 m-exec)
+         (cu/karg-i32 eng 11 h) (cu/karg-i32 eng 12 rk) (cu/karg-i32 eng 13 2)
+         (cu/karg-f32 eng 14 eps) (cu/karg-u64 eng 15 (cu/eng-u64 eng (cu/ENG_DTP_ABORT)))
+         (cu/klaunch eng mc "k_add_multi_rmsnorm" (if (fx> row-lim 0) row-lim 1) 1 1 256 1 1 0 st)))))
 
-  ;; Launches one transformer layer l with its own distinct norm, QKV, O, gate_up, down, and KV pointers.
-  (def- launch-one-layer ((eng int) (l i64) (max-q i64) (ddesc int) (ntok i64) (ndec i64)
-                          (npref i64) (pure i64) (st int)) -> i64 !ffi
+  ;; Launches residual add + RMSNorm for TP=1.
+  (def- launch-res-norm ((eng int) (ddesc int) (w-ln int) (ntok i64) (h i64) (eps f64) (st int)) -> i64 !ffi
+    (let ((mc (cu/eng-u64 eng (cu/ENG_MOD_CORE))))
+      (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DNORM)))
+      (cu/karg-u64 eng 1 0)
+      (cu/karg-u64 eng 2 (cu/eng-u64 eng (cu/ENG_DHID)))
+      (cu/karg-u64 eng 3 (cu/eng-u64 eng (cu/ENG_DPROJ)))
+      (cu/karg-u64 eng 4 w-ln) (cu/karg-u64 eng 5 ddesc)
+      (cu/karg-i32 eng 6 h) (cu/karg-f32 eng 7 eps)
+      (cu/klaunch eng mc "k_add_rmsnorm" ntok 1 1 256 1 1 0 st)))
+
+  ;; First half of layer l (QKV -> RoPE+KV -> Attn -> O-proj into dst-o); assumes ENG_DNORM already holds input norm
+  ;; (for l == 0 runs k_rmsnorm first). Reused by both TP=1 and TP=2.
+  (def as-launch-one-layer-part1 ((eng int) (l i64) (max-q i64) (ddesc int) (m-exec i64)
+                                  (ndec i64) (npref i64) (pure i64) (dst-o int) (do-in-norm bool) (st int)) -> i64 !ffi
     (let* ((mc (cu/eng-u64 eng (cu/ENG_MOD_CORE)))
            (rec (+ (cu/eng-u64 eng (cu/ENG_H_LAYERS)) (fx* l (cu/AS_LAYER_REC_BYTES))))
            (h (cu/info-i32 eng 8))
-           (ffn (cu/info-i32 eng 12))
            (tp (ffi-read-i32 (+ eng (cu/ENG_TP_INFO)) 8))
            (nq-l (fx/ (cu/info-i32 eng 20) tp))
            (nkv-l (fx/ (cu/info-i32 eng 24) tp))
            (qd-l (fx* nq-l 128))
            (qkv-n (fx* (fx+ nq-l (fx* 2 nkv-l)) 128))
-           (ffn-l (fx/ ffn tp))
            (eps (cu/info-f32 eng 72))
            (kv-l (ffi-read-u64 rec (cu/LYR_KV)))
-           (r1 (if (fx= l 0)
+           (r1 (if do-in-norm
                  (progn
                    (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DNORM)))
                    (cu/karg-u64 eng 1 0)
@@ -329,12 +454,12 @@
                    (cu/karg-u64 eng 3 (ffi-read-u64 rec (cu/LYR_IN_LN)))
                    (cu/karg-u64 eng 4 ddesc)
                    (cu/karg-i32 eng 5 h) (cu/karg-f32 eng 6 eps)
-                   (cu/karg-i32 eng 7 0) (cu/karg-i32 eng 8 ntok)
-                   (cu/klaunch eng mc "k_rmsnorm" ntok 1 1 256 1 1 0 st))
-                 (launch-res-norm eng ddesc (ffi-read-u64 rec (cu/LYR_IN_LN)) ntok h eps st)))
+                   (cu/karg-i32 eng 7 0) (cu/karg-i32 eng 8 m-exec)
+                   (cu/klaunch eng mc "k_rmsnorm" m-exec 1 1 256 1 1 0 st))
+                 0))
            (r2 (if (fx= r1 0)
                  (launch-layer-proj eng (cu/eng-u64 eng (cu/ENG_DQKV)) (cu/eng-u64 eng (cu/ENG_DNORM))
-                                    rec (cu/LYR_QKV) ddesc ntok qkv-n h st)
+                                    rec (cu/LYR_QKV) ddesc m-exec qkv-n h st)
                  r1))
            (r3 (if (fx= r2 0)
                  (progn
@@ -348,34 +473,46 @@
                    (cu/karg-u64 eng 7 ddesc)
                    (cu/karg-i32 eng 8 nq-l) (cu/karg-i32 eng 9 nkv-l)
                    (cu/karg-f32 eng 10 eps) (cu/karg-i32 eng 11 0)
-                   (cu/klaunch eng mc "k_qknorm_rope_kv_scatter" ntok (fx+ nq-l nkv-l) 1 64 1 1 0 st))
+                   (cu/klaunch eng mc "k_qknorm_rope_kv_scatter" m-exec (fx+ nq-l nkv-l) 1 64 1 1 0 st))
                  r2))
-           (r4 (if (fx= r3 0) (launch-attn eng kv-l max-q ddesc ndec npref pure st) r3))
-           (r5 (if (fx= r4 0)
-                 (launch-layer-proj eng (cu/eng-u64 eng (cu/ENG_DPROJ)) (cu/eng-u64 eng (cu/ENG_DATTN))
-                                    rec (cu/LYR_O) ddesc ntok h qd-l st)
-                 r4))
-           (r6 (if (fx= r5 0)
-                 (launch-res-norm eng ddesc (ffi-read-u64 rec (cu/LYR_POST_LN)) ntok h eps st)
-                 r5))
-           (r7 (if (fx= r6 0)
-                 (launch-layer-proj eng (cu/eng-u64 eng (cu/ENG_DFFN)) (cu/eng-u64 eng (cu/ENG_DNORM))
-                                    rec (cu/LYR_GATE_UP) ddesc ntok (fx* ffn-l 2) h st)
-                 r6))
+           (r4 (if (fx= r3 0) (launch-attn eng kv-l max-q ddesc ndec npref pure st) r3)))
+      (if (not (fx= r4 0)) r4
+        (launch-layer-proj eng dst-o (cu/eng-u64 eng (cu/ENG_DATTN)) rec (cu/LYR_O) ddesc m-exec h qd-l st))))
+
+  ;; Second half of layer l (Gate+Up -> SiLU*Mul -> Down-proj into dst-d); assumes ENG_DNORM holds post-attn norm.
+  (def as-launch-one-layer-part2 ((eng int) (l i64) (ddesc int) (m-exec i64) (dst-d int) (st int)) -> i64 !ffi
+    (let* ((mc (cu/eng-u64 eng (cu/ENG_MOD_CORE)))
+           (rec (+ (cu/eng-u64 eng (cu/ENG_H_LAYERS)) (fx* l (cu/AS_LAYER_REC_BYTES))))
+           (h (cu/info-i32 eng 8))
+           (tp (ffi-read-i32 (+ eng (cu/ENG_TP_INFO)) 8))
+           (ffn-l (fx/ (cu/info-i32 eng 12) tp))
+           (r7 (launch-layer-proj eng (cu/eng-u64 eng (cu/ENG_DFFN)) (cu/eng-u64 eng (cu/ENG_DNORM))
+                                  rec (cu/LYR_GATE_UP) ddesc m-exec (fx* ffn-l 2) h st))
            (r8 (if (fx= r7 0)
                  (progn
                    (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DMLP)))
                    (cu/karg-u64 eng 1 0)
                    (cu/karg-u64 eng 2 (cu/eng-u64 eng (cu/ENG_DFFN)))
                    (cu/karg-u64 eng 3 ddesc)
-                   (cu/karg-i32 eng 4 ffn-l) (cu/karg-i32 eng 5 0) (cu/karg-i32 eng 6 ntok)
-                   (cu/klaunch eng mc "k_silu_mul" (cdiv ffn-l 256) ntok 1 256 1 1 0 st))
+                   (cu/karg-i32 eng 4 ffn-l) (cu/karg-i32 eng 5 0) (cu/karg-i32 eng 6 m-exec)
+                   (cu/klaunch eng mc "k_silu_mul" (cdiv ffn-l 256) m-exec 1 256 1 1 0 st))
                  r7)))
       (if (not (fx= r8 0)) r8
-        (launch-layer-proj eng (cu/eng-u64 eng (cu/ENG_DPROJ)) (cu/eng-u64 eng (cu/ENG_DMLP))
-                           rec (cu/LYR_DOWN) ddesc ntok h ffn-l st))))
+        (launch-layer-proj eng dst-d (cu/eng-u64 eng (cu/ENG_DMLP)) rec (cu/LYR_DOWN) ddesc m-exec h ffn-l st))))
 
-  ;; Tail-recursively executes ALL transformer layers [l..nl) (max-q = the step's max prefill length, computed once).
+  ;; Launches one TP=1 transformer layer l with its own distinct norm, QKV, O, gate_up, down, and KV pointers.
+  (def- launch-one-layer ((eng int) (l i64) (max-q i64) (ddesc int) (ntok i64) (ndec i64)
+                          (npref i64) (pure i64) (st int)) -> i64 !ffi
+    (let* ((rec (+ (cu/eng-u64 eng (cu/ENG_H_LAYERS)) (fx* l (cu/AS_LAYER_REC_BYTES))))
+           (h (cu/info-i32 eng 8))
+           (eps (cu/info-f32 eng 72))
+           (dproj (cu/eng-u64 eng (cu/ENG_DPROJ)))
+           (r0 (if (fx= l 0) 0 (launch-res-norm eng ddesc (ffi-read-u64 rec (cu/LYR_IN_LN)) ntok h eps st)))
+           (r1 (if (fx= r0 0) (as-launch-one-layer-part1 eng l max-q ddesc ntok ndec npref pure dproj (fx= l 0) st) r0))
+           (r2 (if (fx= r1 0) (launch-res-norm eng ddesc (ffi-read-u64 rec (cu/LYR_POST_LN)) ntok h eps st) r1)))
+      (if (fx= r2 0) (as-launch-one-layer-part2 eng l ddesc ntok dproj st) r2)))
+
+  ;; Tail-recursively executes ALL TP=1 transformer layers [l..nl).
   (def- launch-layers-loop ((eng int) (l i64) (nl i64) (max-q i64) (ddesc int) (ntok i64)
                             (ndec i64) (npref i64) (pure i64) (st int)) -> i64 !ffi
     (if (fx>= l nl) 0
@@ -383,30 +520,39 @@
         (if (not (fx= r 0)) r
           (launch-layers-loop eng (fx+ l 1) nl max-q ddesc ntok ndec npref pure st)))))
 
-  ;; Launches final norm, distinct LM-head projection, AlienFSM masking/advance (non-speculative steps only: the FSM
-  ;; state may only ever advance on ACCEPTED tokens, never on rejected drafts), sampling, and spec verify.
-  (def- launch-head ((eng int) (ddesc int) (dsamp int) (dspec int) (dlog int) (nlog i64)
-                     (fsm-act i64) (speck i64) (st int)) -> i64 !ffi
+  ;; Launches final norm + vocab-sharded LM-head projection into dlog (reused by TP=1 and TP=2).
+  (def as-launch-rank-head-lm ((eng int) (ddesc int) (dlog int) (nlog i64) (add-proj? bool) (st int)) -> i64 !ffi
     (let* ((mc (cu/eng-u64 eng (cu/ENG_MOD_CORE)))
            (h (cu/info-i32 eng 8))
            (tp (ffi-read-i32 (+ eng (cu/ENG_TP_INFO)) 8))
-           (v (cu/info-i32 eng 32))
-           (v-l (fx/ v tp))
+           (v-l (let ((vl (cu/eng-i32 eng (cu/ENG_TP_VLOC)))) (if (fx> vl 0) vl (fx/ (cu/info-i32 eng 32) tp))))
            (eps (cu/info-f32 eng 72))
-           (use-tp (not (fx= (cu/eng-i32 eng (cu/ENG_USE_TP)) 0)))
            (r1 (progn
                  (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DLOG_HID)))
                  (cu/karg-u64 eng 1 (cu/eng-u64 eng (cu/ENG_DHID)))
-                 (cu/karg-u64 eng 2 (cu/eng-u64 eng (cu/ENG_DPROJ)))
-                 (cu/karg-u64 eng 3 (cu/eng-u64 eng (cu/ENG_DFINAL_NORM)))
-                 (cu/karg-u64 eng 4 ddesc)
+                 (if add-proj?
+                   (progn
+                     (cu/karg-u64 eng 2 (cu/eng-u64 eng (cu/ENG_DPROJ)))
+                     (cu/karg-u64 eng 3 (cu/eng-u64 eng (cu/ENG_DFINAL_NORM)))
+                     (cu/karg-u64 eng 4 ddesc))
+                   (progn
+                     (cu/karg-u64 eng 2 (cu/eng-u64 eng (cu/ENG_DFINAL_NORM)))
+                     (cu/karg-u64 eng 3 ddesc) (cu/karg-i32 eng 4 nlog)
+                     (cu/karg-u64 eng 7 (cu/eng-u64 eng (cu/ENG_DTP_ABORT)))))
                  (cu/karg-i32 eng 5 h) (cu/karg-f32 eng 6 eps)
-                 (cu/klaunch eng mc "k_gather_final_rmsnorm" nlog 1 1 256 1 1 0 st)))
-           (r2 (if (fx= r1 0)
-                 (launch-proj-bf16 eng dlog (cu/eng-u64 eng (cu/ENG_DLOG_HID))
-                                   (cu/eng-u64 eng (cu/ENG_DLM_HEAD)) ddesc nlog v-l h st)
-                 r1))
-           (r3 (if (and (fx= r2 0) (not (fx= fsm-act 0)) (not use-tp) (fx<= speck 0))
+                 (cu/klaunch eng mc (if add-proj? "k_gather_final_rmsnorm" "k_gather_final_rmsnorm_ro") nlog 1 1 256 1 1 0 st))))
+      (if (fx= r1 0)
+        (launch-proj-bf16 eng dlog (cu/eng-u64 eng (cu/ENG_DLOG_HID))
+                          (cu/eng-u64 eng (cu/ENG_DLM_HEAD)) ddesc nlog v-l h st)
+        r1)))
+
+  ;; Launches TP=1 final norm, LM-head, AlienFSM masking/advance, sampling, and spec verify.
+  (def- launch-head ((eng int) (ddesc int) (dsamp int) (dspec int) (dlog int) (nlog i64)
+                     (fsm-act i64) (speck i64) (st int)) -> i64 !ffi
+    (let* ((mc (cu/eng-u64 eng (cu/ENG_MOD_CORE)))
+           (v (cu/info-i32 eng 32))
+           (r2 (as-launch-rank-head-lm eng ddesc dlog nlog t st))
+           (r3 (if (and (fx= r2 0) (not (fx= fsm-act 0)) (fx<= speck 0))
                  (progn
                    (cu/karg-u64 eng 0 dlog)
                    (cu/karg-u64 eng 1 (cu/eng-u64 eng (cu/ENG_DFSM_SID)))
@@ -421,10 +567,10 @@
                    (cu/karg-u64 eng 0 dsamp)
                    (cu/karg-u64 eng 1 dlog)
                    (cu/karg-u64 eng 2 ddesc)
-                   (cu/karg-i32 eng 3 v-l)
-                   (cu/klaunch eng mc (if use-tp "k_sample_rows_tp_finite" "k_sample_rows") nlog 1 1 256 1 1 0 st))
+                   (cu/karg-i32 eng 3 v)
+                   (cu/klaunch eng mc "k_sample_rows" nlog 1 1 256 1 1 0 st))
                  r3))
-           (r5 (if (and (fx= r4 0) (not (fx= fsm-act 0)) (not use-tp) (fx<= speck 0))
+           (r5 (if (and (fx= r4 0) (not (fx= fsm-act 0)) (fx<= speck 0))
                  (progn
                    (cu/karg-u64 eng 0 (cu/eng-u64 eng (cu/ENG_DFSM_ST)))
                    (cu/karg-u64 eng 1 (cu/eng-u64 eng (cu/ENG_DFSM_SID)))
@@ -545,8 +691,8 @@
   (def- launch-step-body ((eng int) (ddesc int) (psamp int) (dsamp int) (dspec int) (dlog int)
                           (ntok i64) (ndec i64) (npref i64) (nlog i64) (pure i64)
                           (fsm-act i64) (speck i64) (max-q i64) (nl i64) (st int)) -> i64 !ffi
-    (let* ((r1 (launch-embed eng ddesc psamp ntok st))
-           (r1b (if (and (fx= r1 0) (fx> ntok 0)) (launch-prefix-detect eng ddesc ndec pure st) r1))
+    (let* ((r1 (as-launch-rank-setup eng ddesc 0 0 psamp ntok 0 0 st))
+           (r1b (if (and (fx= r1 0) (fx> ntok 0)) (as-launch-rank-prefix eng ddesc ndec pure st) r1))
            (r2 (if (and (fx= r1b 0) (fx> ntok 0))
                  (launch-layers-loop eng 0 nl max-q ddesc ntok ndec npref pure st)
                  r1b)))
@@ -673,13 +819,13 @@
         (use-graph
          (launch-step-graphed eng slot ddesc psamp dsamp dspec dlog ntok ndec nlog pure fsm-act speck nl st))
         (t
-         (let ((max-q (if (fx> npref 0) (max-prefill-q hdesc 0 npref 1) 1)))
+         (let ((max-q (if (fx> npref 0) (as-max-prefill-q hdesc 0 npref 1) 1)))
            (launch-step-body eng ddesc psamp dsamp dspec dlog ntok ndec npref nlog pure fsm-act speck max-q nl st))))))
 
   ;; Drains the engine stream. A failed drain means kernels or DMA may still be running: the engine is poisoned and
   ;; the caller MUST leak (quarantine) every buffer it handed to the stream. Returns 0, or -24 when poisoned.
   (def- drain-or-poison! ((eng int) (st int)) -> i64 !ffi
-    (if (fx= (cu/cu-stream-sync st) 0) 0 (cu/eng-poison! eng -24)))
+    (if (fx= (cu/wait-stream! eng st) 0) 0 (cu/eng-poison! eng -24)))
 
   ;; Maps proj_id (0=qkv, 1=o, 2=gate_up, 3=down) to layer record byte offset.
   (def- proj-offset ((proj i64)) -> i64

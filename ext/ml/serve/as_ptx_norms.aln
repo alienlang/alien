@@ -464,7 +464,7 @@
                   nil))))
           nil))))
 
-  ;; k_marlin_splitk_reduce: deterministic FP32 split-K reduction to BF16 output [M, N].
+  ;; k_marlin_splitk_reduce: vectorized 128-bit FP32 split-K reduction to BF16 output [M, N] (4 cols/thread).
   (def- k-marlin-splitk-reduce () -> any
     (let* ((col (c/vi32 "col")) (n (c/vi32 "N")) (row (c/vi32 "row")))
       (cg/make-cabikernel "k_marlin_splitk_reduce"
@@ -474,17 +474,42 @@
           (cg/c-let "row" 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'bid-y)))
           (c/desc-i32-or "m_lim" 8 nil (c/vi32 "M_bucket"))
           (cg/c-if (cg/c-cmp 'ge 'i32 row (c/vi32 "m_lim")) (list (cg/c-return)) nil)
-          (cg/c-let "col" 'i32 (cg/c-bitcast 'i32 'u32 (cg/c-mad 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x) (cg/c-coord 'tid-x))))
+          (cg/c-let "col" 'i32 (cg/c-binop 'i32 'shl
+            (cg/c-bitcast 'i32 'u32 (cg/c-mad 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x) (cg/c-coord 'tid-x)))
+            (c/u32i 2)))
           (cg/c-if (cg/c-cmp 'ge 'i32 col n) (list (cg/c-return)) nil)
           (cg/c-let "sk_st" 'u64 (cg/c-binop 'u64 'shl
             (cg/c-binop 'u64 'mul (cg/c-cast 'u64 'i32 (c/vi32 "M_bucket")) (cg/c-cast 'u64 'i32 n)) (c/u32i 2)))
-          (cg/c-let "p0" 'u64 (c/row-ptr-f32 (c/vu64 "partial") row n col))
-          (cg/c-let "acc" 'f32 (c/f32f 0.0))
-          (cg/c-for "sk" 'i32 (c/i32i 0) (c/vi32 "split_k") (c/i32i 1)
-            (list (cg/c-set "acc" 'f32 (c/add-f32 (c/vf32 "acc")
-                    (cg/c-ld 'f32 'global (cg/c-ptr-add (c/vu64 "p0")
-                      (cg/c-binop 'u64 'mul (cg/c-cast 'u64 'i32 (c/vi32 "sk")) (c/vu64 "sk_st"))))))))
-          (cg/c-st 'global 'u16 (c/row-ptr-bf16 (c/vu64 "Y") row n col) (cg/c-f32-to-bf16 (c/vf32 "acc")))))))
+          (cg/c-if (cg/c-binop 'bool 'bit-and
+                     (cg/c-cmp 'eq 'i32 (cg/c-binop 'i32 'bit-and n (c/i32i 3)) (c/i32i 0))
+                     (cg/c-cmp 'lt 'i32 (c/add-i32 col (c/i32i 3)) n))
+            (list
+              (cg/c-let "p0" 'u64 (c/row-ptr-f32 (c/vu64 "partial") row n col))
+              (cg/c-let "a0" 'f32 (c/f32f 0.0)) (cg/c-let "a1" 'f32 (c/f32f 0.0))
+              (cg/c-let "a2" 'f32 (c/f32f 0.0)) (cg/c-let "a3" 'f32 (c/f32f 0.0))
+              (cg/c-let "v0" 'f32 (c/f32f 0.0)) (cg/c-let "v1" 'f32 (c/f32f 0.0))
+              (cg/c-let "v2" 'f32 (c/f32f 0.0)) (cg/c-let "v3" 'f32 (c/f32f 0.0))
+              (cg/c-for "sk" 'i32 (c/i32i 0) (c/vi32 "split_k") (c/i32i 1)
+                (list
+                  (cg/c-ldv 'global 'f32 4 '("v0" "v1" "v2" "v3") (c/vu64 "p0"))
+                  (cg/c-set "a0" 'f32 (c/add-f32 (c/vf32 "a0") (c/vf32 "v0")))
+                  (cg/c-set "a1" 'f32 (c/add-f32 (c/vf32 "a1") (c/vf32 "v1")))
+                  (cg/c-set "a2" 'f32 (c/add-f32 (c/vf32 "a2") (c/vf32 "v2")))
+                  (cg/c-set "a3" 'f32 (c/add-f32 (c/vf32 "a3") (c/vf32 "v3")))
+                  (cg/c-set "p0" 'u64 (cg/c-ptr-add (c/vu64 "p0") (c/vu64 "sk_st")))))
+              (cg/c-stv 'global 'u32 2 (c/row-ptr-bf16 (c/vu64 "Y") row n col)
+                (list (cg/c-pack-bf16x2 (c/vf32 "a0") (c/vf32 "a1"))
+                      (cg/c-pack-bf16x2 (c/vf32 "a2") (c/vf32 "a3")))))
+            (list
+              (cg/c-for "c" 'i32 col (cg/c-binop 'i32 'min (c/add-i32 col (c/i32i 4)) n) (c/i32i 1)
+                (list
+                  (cg/c-let "ps" 'u64 (c/row-ptr-f32 (c/vu64 "partial") row n (c/vi32 "c")))
+                  (cg/c-let "acc" 'f32 (c/f32f 0.0))
+                  (cg/c-for "sk" 'i32 (c/i32i 0) (c/vi32 "split_k") (c/i32i 1)
+                    (list
+                      (cg/c-set "acc" 'f32 (c/add-f32 (c/vf32 "acc") (cg/c-ld 'f32 'global (c/vu64 "ps"))))
+                      (cg/c-set "ps" 'u64 (cg/c-ptr-add (c/vu64 "ps") (c/vu64 "sk_st")))))
+                  (cg/c-st 'global 'u16 (c/row-ptr-bf16 (c/vu64 "Y") row n (c/vi32 "c")) (cg/c-f32-to-bf16 (c/vf32 "acc")))))))))))
 
   ;; Returns all 10 normalization, RoPE, SwiGLU, and split-K epilogue kernels.
   (def norm-kernels () -> (list any)

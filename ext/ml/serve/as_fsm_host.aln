@@ -386,7 +386,7 @@
           (dtab (cu/eng-u64 eng (cu/ENG_DFSM_TAB))))
       (if (= dtab 0) 0
         (let* ((mr (cu/cu-memset-async (+ dtab (* sid 32)) 0 32 st))
-               (sr (cond ((not (fx= mr 0)) mr) ((= st 0) 0) (t (cu/cu-stream-sync st)))))
+               (sr (cond ((not (fx= mr 0)) mr) ((= st 0) 0) (t (cu/wait-stream! eng st)))))
           (if (fx= sr 0) 0 (cu/eng-poison! eng -25))))))
 
   ;; Frees the device table at fmeta[off] (bytes resident) and un-accounts it only after cuMemFree confirmed the release;

@@ -9,8 +9,9 @@
   (import as_cuda_ffi :as cu)
   (import sjson :as sj)
   (export st-read-file st-open st-close st-find
-          st-upload-bf16! st-upload-raw! st-upload-scales-f32! st-shard-name-ok?
-          st-shape-eq? st-tensor-nbytes ST_CHUNK_BYTES)
+          st-upload-bf16! st-upload-raw! st-upload-scales-f32!
+          st-upload-bf16-slice! st-upload-raw-slice! st-upload-scales-f32-slice!
+          st-shard-name-ok? st-shape-eq? st-tensor-nbytes ST_CHUNK_BYTES)
 
   ;; Returns the maximum host staging chunk size (16 MiB) used by every tensor upload.
   (def ST_CHUNK_BYTES () -> i64 16777216)
@@ -351,4 +352,100 @@
             ((not (or (equal dt "BF16") (equal dt "F16") (equal dt "F32"))) -2)
             ((not (st-shape-eq? tv want-shape)) -2)
             (t (upload-tensor! tv d-dst (if (equal dt "F32") 4 2)
-                               (cond ((equal dt "F16") 3) ((equal dt "BF16") 4) (t 5)) own))))))))
+                               (cond ((equal dt "F16") 3) ((equal dt "BF16") 4) (t 5)) own)))))))
+
+  ;; Reads `rows` strided row slices [c0, c0+nc) from fp into contiguous staging buffer sbuf (zero full-tensor host buffer).
+  (def- read-strided-rows! ((fp int) (base-off i64) (row-bytes i64) (col-off-b i64) (slice-b i64)
+                            (sbuf int) (i i64) (rows i64)) -> i64 !ffi
+    (if (fx>= i rows) 0
+      (let ((rr (cu/c-fread-at fp (fx+ base-off (fx+ (fx* i row-bytes) col-off-b)) (+ sbuf (fx* i slice-b)) slice-b)))
+        (if (not (fx= rr 0)) -4
+          (read-strided-rows! fp base-off row-bytes col-off-b slice-b sbuf (fx+ i 1) rows)))))
+
+  ;; Streams 2D sub-rectangle [r0..r0+nr) x [c0..c0+nc) of [R, C] tensor into d-dst in bounded <=16 MiB chunks.
+  (def- upload-2d-strided-loop! ((fp int) (off i64) (row-b i64) (col-off-b i64) (slice-b i64) (nc i64)
+                                 (r-done i64) (nr i64) (cap-rows i64) (mode i64) (d-dst int) (d-done i64)
+                                 (sbuf int) (dbuf int) (own int)) -> i64 !ffi
+    (if (fx>= r-done nr) 0
+      (let* ((rem (fx- nr r-done))
+             (take (if (fx< rem cap-rows) rem cap-rows))
+             (rr (read-strided-rows! fp (fx+ off (fx* r-done row-b)) row-b col-off-b slice-b sbuf 0 take)))
+        (if (not (fx= rr 0)) rr
+          (let* ((n-el (fx* take nc))
+                 (cr (if (fx= mode 0) 0 (conv-chunk! mode sbuf dbuf 0 n-el)))
+                 (ob (cond ((fx= mode 0) (fx* take slice-b)) ((or (fx= mode 1) (fx= mode 2)) (fx* n-el 2)) (t (fx* n-el 4)))))
+            (if (not (fx= cr 0)) cr
+              (let ((hr (cu/cu-htod-sync own (+ d-dst d-done) (if (fx= mode 0) sbuf dbuf) ob)))
+                (if (not (fx= hr 0)) -6
+                  (upload-2d-strided-loop! fp off row-b col-off-b slice-b nc (fx+ r-done take) nr cap-rows
+                                           mode d-dst (fx+ d-done ob) sbuf dbuf own)))))))))
+
+  ;; Streams 2D slice [r0..r0+nr) x [c0..c0+nc) of validated [R, C] tensor tv into d-dst (contiguous fast path when nc == C).
+  (def- upload-2d-slice! ((tv any) (full-c i64) (r0 i64) (nr i64) (c0 i64) (nc i64)
+                          (d-dst int) (esz i64) (mode i64) (own int)) -> i64 !ffi
+    (let* ((fp (nth 5 tv))
+           (row-b (fx* full-c esz))
+           (base-off (fx+ (nth 2 tv) (fx* r0 row-b))))
+      (cond
+        ((= fp 0) -3)
+        ((and (fx= c0 0) (fx= nc full-c))
+         (let* ((total (fx* nr row-b))
+                (cap (fx/ (ST_CHUNK_BYTES) esz))
+                (need (fx/ total esz))
+                (cap-e (cond ((fx< need 1) 1) ((fx< need cap) need) (t cap)))
+                (sbuf (cu/c-calloc 1 (fx* cap-e esz)))
+                (dbuf (if (fx= mode 0) 0 (cu/c-calloc 1 (fx* cap-e 4)))))
+           (if (or (= sbuf 0) (and (not (fx= mode 0)) (= dbuf 0)))
+             (progn (cu/c-free sbuf) (cu/c-free dbuf) -3)
+             (let ((r (upload-loop! fp base-off 0 total esz mode d-dst 0 sbuf dbuf cap-e own)))
+               (cu/c-free sbuf) (cu/c-free dbuf) r))))
+        (t
+         (let* ((slice-b (fx* nc esz))
+                (cap-r0 (fx/ (ST_CHUNK_BYTES) (if (fx> slice-b 0) slice-b 1)))
+                (cap-r (cond ((fx< cap-r0 1) 1) ((fx> cap-r0 nr) nr) (t cap-r0)))
+                (sbuf (cu/c-calloc 1 (fx* cap-r slice-b)))
+                (dbuf (if (fx= mode 0) 0 (cu/c-calloc 1 (fx* (fx* cap-r nc) 4)))))
+           (if (or (= sbuf 0) (and (not (fx= mode 0)) (= dbuf 0)))
+             (progn (cu/c-free sbuf) (cu/c-free dbuf) -3)
+             (let ((r (upload-2d-strided-loop! fp base-off row-b (fx* c0 esz) slice-b nc 0 nr cap-r
+                                               mode d-dst 0 sbuf dbuf own)))
+               (cu/c-free sbuf) (cu/c-free dbuf) r)))))))
+
+  ;; Uploads 2D slice [r0..r0+nr) x [c0..c0+nc) of BF16/F16/F32 tensor [full-r, full-c] as BF16 to d-dst.
+  (def st-upload-bf16-slice! ((repo any) (tname str) (full-r i64) (full-c i64)
+                              (r0 i64) (nr i64) (c0 i64) (nc i64) (d-dst int) (own int)) -> i64 !ffi
+    (let ((tv (st-find repo tname)))
+      (if (null tv) -1
+        (let ((dt (nth 1 tv)))
+          (cond
+            ((not (or (equal dt "BF16") (equal dt "F16") (equal dt "F32"))) -2)
+            ((or (not (st-shape-eq? tv (list full-r full-c)))
+                 (fx< r0 0) (fx<= nr 0) (fx> (fx+ r0 nr) full-r)
+                 (fx< c0 0) (fx<= nc 0) (fx> (fx+ c0 nc) full-c)) -2)
+            (t (upload-2d-slice! tv full-c r0 nr c0 nc d-dst (if (equal dt "F32") 4 2)
+                                 (cond ((equal dt "BF16") 0) ((equal dt "F16") 1) (t 2)) own)))))))
+
+  ;; Uploads 2D slice [r0..r0+nr) x [c0..c0+nc) of raw 4-byte tensor [full-r, full-c] (AWQ I32 qweight/qzeros).
+  (def st-upload-raw-slice! ((repo any) (tname str) (want-dt str) (full-r i64) (full-c i64)
+                             (r0 i64) (nr i64) (c0 i64) (nc i64) (d-dst int) (own int)) -> i64 !ffi
+    (let ((tv (st-find repo tname)))
+      (cond
+        ((null tv) -1)
+        ((or (not (equal (nth 1 tv) want-dt)) (not (st-shape-eq? tv (list full-r full-c)))
+             (fx< r0 0) (fx<= nr 0) (fx> (fx+ r0 nr) full-r)
+             (fx< c0 0) (fx<= nc 0) (fx> (fx+ c0 nc) full-c)) -2)
+        (t (upload-2d-slice! tv full-c r0 nr c0 nc d-dst 4 0 own)))))
+
+  ;; Uploads 2D slice [r0..r0+nr) x [c0..c0+nc) of AutoAWQ scales [full-r, full-c] widened to validated FP32.
+  (def st-upload-scales-f32-slice! ((repo any) (tname str) (full-r i64) (full-c i64)
+                                    (r0 i64) (nr i64) (c0 i64) (nc i64) (d-dst int) (own int)) -> i64 !ffi
+    (let ((tv (st-find repo tname)))
+      (if (null tv) -1
+        (let ((dt (nth 1 tv)))
+          (cond
+            ((not (or (equal dt "BF16") (equal dt "F16") (equal dt "F32"))) -2)
+            ((or (not (st-shape-eq? tv (list full-r full-c)))
+                 (fx< r0 0) (fx<= nr 0) (fx> (fx+ r0 nr) full-r)
+                 (fx< c0 0) (fx<= nc 0) (fx> (fx+ c0 nc) full-c)) -2)
+            (t (upload-2d-slice! tv full-c r0 nr c0 nc d-dst (if (equal dt "F32") 4 2)
+                                 (cond ((equal dt "F16") 3) ((equal dt "BF16") 4) (t 5)) own))))))))

@@ -464,9 +464,9 @@
         (cg/c-let "mix" 'u32 (c/xor-u32 (c/add-u32 (c/mul-u32 (cg/c-bitcast 'u32 'i32 (c/vi32 "idx")) (c/u32i 2654435761))
                                                    (c/mul-u32 (c/vu32 "layer") (c/u32i 131)))
                                         (c/shl-u32 (c/vu32 "rank") (c/u32i 7))))
-        (cg/c-let "v" 'f32 (c/mul-f32 (cg/c-cast 'f32 'u32 (c/and-u32 (c/vu32 "mix") (c/u32i 1023))) (c/f32f 0.001)))
+        ;; Use nonzero finite BF16 bit patterns that the host can verify without floating-point conversion.
         (cg/c-st 'global 'u16 (cg/c-ptr-add (c/vu64 "out_buf") (c/idx-i32 (c/vi32 "idx") 2))
-                 (cg/c-f32-to-bf16 (c/vf32 "v"))))))
+                 (cg/c-cast 'u16 'u32 (c/add-u32 (c/u32i 8192) (c/and-u32 (c/vu32 "mix") (c/u32i 16383))))))))
 
   ;; Returns all 7 Tensor-Parallel collective, argmax, embed, and self-test kernels.
   (def tp-kernels () -> (list any)

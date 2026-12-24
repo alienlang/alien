@@ -141,8 +141,18 @@
           (list
             (cg/c-let "kvh" 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'bid-x)))
             (cg/c-let "row" 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'bid-y)))
-            (cg/c-if (cg/c-cmp 'ge 'i32 (c/vi32 "row") (c/desc-i32 12)) (list (cg/c-return)) nil)
             (cg/c-let "gqa" 'i32 (cg/c-binop 'i32 'div (c/vi32 "n_q_heads") (c/vi32 "n_kv_heads")))
+            ;; Grid Y is the execution bucket. Each padded CTA clears its own contiguous group of heads.
+            (cg/c-if (cg/c-cmp 'ge 'i32 (c/vi32 "row") (c/desc-i32 12))
+              (list
+                (cg/c-let "pad_dst" 'u64 (cg/c-select 'u64 (cg/c-cmp 'ne 'u64 (c/vu64 "out_f16") (c/u64i 0))
+                                                        (c/vu64 "out_f16") (c/vu64 "out")))
+                (cg/c-let "pad_base" 'i32 (c/add-i32 (c/mul-i32 (c/vi32 "row") (c/vi32 "n_q_heads"))
+                                                     (c/mul-i32 (c/vi32 "kvh") (c/vi32 "gqa"))))
+                (cg/c-for "ph" 'i32 (c/i32i 0) (c/vi32 "gqa") (c/i32i 1)
+                  (list (cg/c-st 'global 'u16 (c/row-ptr-bf16 (c/vu64 "pad_dst") (c/add-i32 (c/vi32 "pad_base") (c/vi32 "ph"))
+                    (c/i32i 128) (cg/c-cast 'i32 'u32 (cg/c-coord 'tid-x))) (cg/c-lit 'u16 0))))
+                (cg/c-return)) nil)
             (cg/c-let "kv_len" 'i32 (c/desc-row-i32 66668 (c/vi32 "row")))
             (cg/c-let "nblks" 'i32 (cg/c-binop 'i32 'shr (c/add-i32 (c/vi32 "kv_len") (c/i32i 15)) (c/u32i 4)))
             (cg/c-let "seq" 'i32 (c/desc-row-i32 65644 (c/vi32 "row")))

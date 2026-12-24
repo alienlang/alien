@@ -1,12 +1,12 @@
 ;;; ext/ml/serve/as_ptx_all.aln -- Pure-Alien (--caps none) 9-module AlienServe PTX bundle.
 ;;;
-;;; Covers all 92 AlienServe GPU kernels (89 sm_80/sm_90a C-ABI + 3 sm_90a Hopper WGMMA+TMA):
+;;; Covers all 99 AlienServe GPU kernels (95 sm_80/sm_90a C-ABI + 4 sm_90a Hopper WGMMA+TMA):
 ;;;   Mod 1 (setup_tp,     18 kernels): setup(5) + signals(6) + tp(7)
 ;;;   Mod 2 (norms_sample, 16 kernels): norms/epilogues(10) + sample/fsm/spec(6)
 ;;;   Mod 3 (gemv,         13 kernels): bf16 gemv(8) + awq repack/dequant(5)
-;;;   Mod 4 (awq,          18 kernels): awq gemv(6) + marlin v4/v7/outer128(12)
+;;;   Mod 4 (awq,          24 kernels): probe(1) + awq gemv(11) + marlin v4/v7/outer128(12)
 ;;;   Mod 5 (attn,          8 kernels): decode(5) + prefill(3)
-;;;   Mod 6 (hopper,        3 kernels): sm_90a Hopper WGMMA+TMA AWQ(3)
+;;;   Mod 6 (hopper,        4 kernels): sm_90a Hopper WGMMA+TMA AWQ(4)
 ;;;   Mod 7 (fq4,           4 kernels): group-256 asymmetric INT4 GEMV/SwiGLU/MMA(4)
 ;;;   Mod 8 (nvfp4,         4 kernels): OCP NVFP4 fp4_e2m1 + fp8_e4m3fn gs=16 GEMV/SwiGLU/MMA(4)
 ;;;   Mod 9 (hybrid_gqa,    8 kernels): SWA ring/NoPE Q4_1 KV, 16:1 GQA+splitK+gate, fused norm, LM-head(8)
@@ -54,9 +54,9 @@
   (def as-gemv-ptx-str ((arch sym)) -> str
     (emit-cabi-arch arch (gemv/gemv-kernels arch)))
 
-  ;; Emits Module 4 (awq, 18 kernels) for arch ('sm_80 or 'sm_90a).
+  ;; Emits Module 4 (awq, 24 kernels) for arch ('sm_80 or 'sm_90a).
   (def as-awq-ptx-str ((arch sym)) -> str
-    (emit-cabi-arch arch (awq/awq-kernels)))
+    (emit-cabi-arch arch (awq/awq-kernels arch)))
 
   ;; Emits Module 5 (attn, 8 kernels) for arch ('sm_80 or 'sm_90a).
   (def as-attn-ptx-str ((arch sym)) -> str
@@ -82,13 +82,13 @@
           (append (tp/tp-kernels)
             (append (norms/norm-kernels) (sf/sample-fsm-kernels)))))))
 
-  ;; Emits combined projections module (gemv + awq, 31 kernels <= 48) for default BF16/AWQ arch-keyed pinning.
+  ;; Emits combined projections module (gemv + awq, 37 kernels <= 48) for default BF16/AWQ arch-keyed pinning.
   ;; Optional quantization modules (as-fq4-ptx-str, as-nvfp4-ptx-str, as-hybrid-gqa-ptx-str) stay separate so
   ;; default BF16/AWQ engine creation pays zero extra JIT compilation overhead.
   (def as-proj-ptx-str ((arch sym)) -> str
-    (emit-cabi-arch arch (append (gemv/gemv-kernels arch) (awq/awq-kernels))))
+    (emit-cabi-arch arch (append (gemv/gemv-kernels arch) (awq/awq-kernels arch))))
 
-  ;; Emits Module 6 (hopper, 3 sm_90a WGMMA+TMA kernels).
+  ;; Emits Module 6 (hopper, 4 sm_90a WGMMA+TMA kernels).
   (def as-hopper-ptx-str () -> str
     (unwrap-ptx (hop/emit-sm90-serve-module)))
 

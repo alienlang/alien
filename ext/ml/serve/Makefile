@@ -39,7 +39,7 @@ AS_PTX_SRCS := as_ptx_common.aln as_ptx_setup.aln as_ptx_signals.aln as_ptx_norm
                as_ptx_tp.aln as_ptx_hopper.aln as_ptx_fq4.aln as_ptx_nvfp4.aln \
                as_ptx_hybrid_gqa.aln as_ptx_all.aln
 AS_ENG_SRCS := as_cuda_ffi.aln as_quar.aln as_st.aln as_ckpt.aln as_fsm_json.aln as_fsm_nfa.aln as_fsm_dfa.aln as_fsm_host.aln \
-               as_launch.aln as_launch_diag.aln as_engine_mem.aln as_engine_step.aln as_host_engine.aln
+               as_launch.aln as_launch_tp.aln as_launch_diag.aln as_engine_mem.aln as_engine_step.aln as_host_engine.aln
 AS_LIB_DEPS := $(ALIEN_LIB)/sjson.aln $(ALIEN_LIB)/json_scan.aln \
                $(ALIEN_LIB)/ptx_emit_cabi.aln $(ALIEN_LIB)/ptx_emit_cabi_verify.aln \
                $(ALIEN_LIB)/ptx_emit_sm90a.aln $(ALIEN_LIB)/gpu_verify_sm90a.aln \
@@ -68,7 +68,7 @@ check-headers: alien_serve_cuda.h
 	  | $(CC) -std=c11 -Wall -Wextra -Werror -pedantic -I. -fsyntax-only -x c -
 	@echo "[PASS] C11 -Wall -Wextra -Werror -pedantic header check (alien_serve_cuda.h)"
 
-# Statically verifies all 92 Pure-Alien PTX kernels (sm_80 + sm_90a + Hopper WGMMA/TMA)
+# Statically verifies all 99 Pure-Alien PTX kernels (sm_80 + sm_90a + Hopper WGMMA/TMA)
 # and runs the ptxas -O3 --verbose zero-spill/zero-warning gate when ptxas is present.
 ptx-check: $(ALIEN_RUN_DEP) $(AS_PTX_SRCS) $(AS_LIB_DEPS) emit_serve_ptx.aln
 	$(ALIEN_RUN) --lib-dir $(ALIEN_LIB) emit_serve_ptx.aln --verify-all

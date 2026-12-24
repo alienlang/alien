@@ -9,8 +9,8 @@
     c-calloc c-malloc c-free c-memset c-mkdir c-exit truncate-file
     ;; Stable alien_serve_cuda.h C-ABI
     as-engine-create as-engine-destroy as-engine-launch-step as-engine-wait-step as-engine-get-desc as-engine-get-res
-    as-engine-copy-logits-fp32 as-engine-verify-awq-dequant
-    as-ffi-create as-ffi-destroy as-ffi-get-info as-ffi-reset-step as-ffi-set-pure-decode
+    as-engine-copy-logits-fp32 as-engine-verify-awq-dequant as-engine-last-step-used-graph as-engine-verify-tp-parity
+    as-ffi-create as-ffi-create-tp as-ffi-get-tp-info as-ffi-destroy as-ffi-get-info as-ffi-reset-step as-ffi-set-pure-decode
     as-ffi-add-block-delta as-ffi-add-token as-ffi-add-decode-row as-ffi-add-prefill-seq
     as-ffi-add-logits-row as-ffi-launch as-ffi-wait as-ffi-get-sampled as-ffi-unix-time-sec
     as-ffi-compile-fsm as-ffi-fsm-release as-ffi-fsm-start-state as-ffi-fsm-advance-host as-ffi-bind-fsm
@@ -42,7 +42,11 @@
   (extern-c r-as-engine-wait-step "as_engine_wait_step" ((e c-ptr) (sl i32)) -> i32)
   (extern-c r-as-engine-copy-logits-fp32 "as_engine_copy_logits_fp32" ((e c-ptr) (r i32) (d c-ptr) (v i32)) -> i32)
   (extern-c r-as-engine-verify-awq-dequant "as_engine_verify_awq_dequant" ((e c-ptr) (l i32) (ref c-ptr) (r i32) (c i32)) -> f32)
+  (extern-c r-as-engine-last-step-graph "as_engine_last_step_used_graph" ((e c-ptr)) -> i32)
+  (extern-c r-as-engine-verify-tp-parity "as_engine_verify_tp_parity" ((e c-ptr) (nh i32) (nl i32) (om c-ptr) (onf c-ptr)) -> i32)
   (extern-c r-as-ffi-create "as_ffi_create" ((dir c-str) (um i64) (mkb i64) (eg i64)) -> u64)
+  (extern-c r-as-ffi-create-tp "as_ffi_create_tp" ((dir c-str) (um i64) (mkb i64) (eg i64) (tp i64) (tr i64) (mb i64) (dcsv c-str)) -> u64)
+  (extern-c r-as-ffi-get-tp-info "as_ffi_get_tp_info" ((h u64) (f i64)) -> i64)
   (extern-c r-as-ffi-destroy "as_ffi_destroy" ((h u64)) -> void)
   (extern-c r-as-ffi-get-info "as_ffi_get_info" ((h u64) (fid i64)) -> i64)
   (extern-c r-as-ffi-reset-step "as_ffi_reset_step" ((h u64) (sl i64) (pd i64)) -> void)
@@ -77,54 +81,103 @@
 
   ;; Exported 1-line FFI wrappers
   (def c-calloc ((n int) (sz int)) -> int !ffi (r-calloc n sz))
+  ;; Reserve an uninitialized fixture buffer.
   (def c-malloc ((sz int)) -> int !ffi (r-malloc sz))
+  ;; Release storage owned by the host fixture.
   (def c-free ((p int)) -> i64 !ffi (r-free p) 0)
+  ;; Fill a native buffer with a test pattern.
   (def c-memset ((p int) (v i64) (n int)) -> int !ffi (r-memset p v n))
+  ;; Create an isolated synthetic checkpoint directory.
   (def c-mkdir ((p str) (m i64)) -> i64 !ffi (r-mkdir p m))
+  ;; Terminate the test caller with the requested status.
   (def c-exit ((code i64)) -> i64 !ffi (r-exit code) 0)
   ;; Sets the size of file p to n bytes (a sparse extension past its end); 0 on success.
   (def truncate-file ((p str) (n i64)) -> i64 !ffi (r-truncate p n))
 
+  ;; Open a checkpoint through the public model-info ABI.
   (def as-engine-create ((d str) (u f64) (mkb i64) (eg i64) (o int)) -> int !ffi (r-as-engine-create d u mkb eg o))
+  ;; Release the engine and its driver state.
   (def as-engine-destroy ((e int)) -> i64 !ffi (r-as-engine-destroy e) 0)
+  ;; Borrow the writable descriptor for a pipeline slot.
   (def as-engine-get-desc ((e int) (sl i64)) -> int !ffi (r-as-engine-get-desc e sl))
+  ;; Borrow a slot's completed result buffer.
   (def as-engine-get-res ((e int) (sl i64)) -> int !ffi (r-as-engine-get-res e sl))
+  ;; Submit a descriptor through the public engine entrypoint.
   (def as-engine-launch-step ((e int) (sl i64)) -> i64 !ffi (r-as-engine-launch-step e sl))
+  ;; Synchronize a submitted slot before inspecting its result.
   (def as-engine-wait-step ((e int) (sl i64)) -> i64 !ffi (r-as-engine-wait-step e sl))
+  ;; Read back one vocabulary row for host checks.
   (def as-engine-copy-logits-fp32 ((e int) (r i64) (d int) (v i64)) -> i64 !ffi (r-as-engine-copy-logits-fp32 e r d v))
+  ;; Compare device dequantization against reference weights.
   (def as-engine-verify-awq-dequant ((e int) (l i64) (rf int) (r i64) (c i64)) -> f64 !ffi (r-as-engine-verify-awq-dequant e l rf r c))
+  ;; Exercise the flat engine constructor with integer memory settings.
   (def as-ffi-create ((d str) (um i64) (mkb i64) (eg i64)) -> int !ffi (r-as-ffi-create d um mkb eg))
+  ;; Drop a flat engine handle after the test.
   (def as-ffi-destroy ((h int)) -> i64 !ffi (r-as-ffi-destroy h) 0)
+  ;; Inspect a model field without mapping the C structure.
   (def as-ffi-get-info ((h int) (fid i64)) -> i64 !ffi (r-as-ffi-get-info h fid))
+  ;; Clear a descriptor before adding fresh rows.
   (def as-ffi-reset-step ((h int) (sl i64) (pd i64)) -> i64 !ffi (r-as-ffi-reset-step h sl pd) 0)
+  ;; Set the finalized decode mode independently of the reset.
   (def as-ffi-set-pure-decode ((h int) (sl i64) (pd i64)) -> i64 !ffi (r-as-ffi-set-pure-decode h sl pd) 0)
+  ;; Queue one logical-to-physical KV mapping.
   (def as-ffi-add-block-delta ((h int) (sl i64) (ss i64) (lb i64) (pb i64)) -> i64 !ffi (r-as-ffi-add-block-delta h sl ss lb pb))
+  ;; Append a token and its optional prior output reference.
   (def as-ffi-add-token ((h int) (sl i64) (tid i64) (pos i64) (ss i64) (po i64)) -> i64 !ffi (r-as-ffi-add-token h sl tid pos ss po))
+  ;; Describe the visible KV span of a decode row.
   (def as-ffi-add-decode-row ((h int) (sl i64) (ss i64) (kv i64)) -> i64 !ffi (r-as-ffi-add-decode-row h sl ss kv))
+  ;; Register a prompt segment in the current batch.
   (def as-ffi-add-prefill-seq ((h int) (sl i64) (ss i64) (to i64) (tl i64) (kv i64)) -> i64 !ffi (r-as-ffi-add-prefill-seq h sl ss to tl kv))
+  ;; Request sampling with per-row parameters.
   (def as-ffi-add-logits-row ((h int) (sl i64) (ti i64) (tm i64) (tp i64) (tk i64) (sd i64) (ap i64)) -> i64 !ffi (r-as-ffi-add-logits-row h sl ti tm tp tk sd ap))
+  ;; Submit a step through the flat handle API.
   (def as-ffi-launch ((h int) (sl i64)) -> i64 !ffi (r-as-ffi-launch h sl))
+  ;; Distinguish actual graph replay from an eager fallback.
+  (def as-engine-last-step-used-graph ((e int)) -> i64 !ffi (r-as-engine-last-step-graph e))
+  ;; Check both ranks for mismatching or nonfinite results.
+  (def as-engine-verify-tp-parity ((e int) (nh i64) (nl i64) (om int) (onf int)) -> i64 !ffi (r-as-engine-verify-tp-parity e nh nl om onf))
+  ;; Select rank devices, transport and overlap through the flat ABI.
+  (def as-ffi-create-tp ((dir str) (um i64) (mkb i64) (eg i64) (tp i64) (tr i64) (mb i64) (dcsv str)) -> int !ffi
+    (r-as-ffi-create-tp dir um mkb eg tp tr mb dcsv))
+  ;; Read the negotiated multi-rank policy field.
+  (def as-ffi-get-tp-info ((h int) (f i64)) -> i64 !ffi (r-as-ffi-get-tp-info h f))
+  ;; Complete the flat API step before reading samples.
   (def as-ffi-wait ((h int) (sl i64)) -> i64 !ffi (r-as-ffi-wait h sl))
+  ;; Read the token chosen for one output row.
   (def as-ffi-get-sampled ((h int) (sl i64) (oi i64)) -> i64 !ffi (r-as-ffi-get-sampled h sl oi))
+  ;; Obtain a timestamp through the serving ABI.
   (def as-ffi-unix-time-sec () -> i64 !ffi (r-as-ffi-unix-time-sec))
+  ;; Compile a tokenizer-aware constraint for the fixture.
   (def as-ffi-compile-fsm ((h int) (sc str)) -> i64 !ffi (r-as-ffi-compile-fsm h sc))
+  ;; Drop the fixture's schema reference.
   (def as-ffi-fsm-release ((h int) (sid i64)) -> i64 !ffi (r-as-ffi-fsm-release h sid) 0)
+  ;; Query the initial state of a compiled schema.
   (def as-ffi-fsm-start-state ((h int) (sid i64)) -> i64 !ffi (r-as-ffi-fsm-start-state h sid))
+  ;; Check one token transition on the host.
   (def as-ffi-fsm-advance-host ((h int) (sid i64) (st i64) (tok i64)) -> i64 !ffi (r-as-ffi-fsm-advance-host h sid st tok))
+  ;; Queue a schema state for a sequence slot.
   (def as-ffi-bind-fsm ((h int) (sl i64) (ss i64) (sid i64) (st i64)) -> i64 !ffi (r-as-ffi-bind-fsm h sl ss sid st))
 
+  ;; Count unreleased device allocations.
   (def mock-live-dev () -> i64 !ffi (r-mock-live-dev))
+  ;; Count unreleased pinned buffers.
   (def mock-live-host () -> i64 !ffi (r-mock-live-host))
+  ;; Read the mock device's outstanding byte count.
   (def mock-mem-used () -> int !ffi (r-mock-mem-used))
+  ;; Check primary context ownership for one rank.
   (def mock-ctx-ref ((d i64)) -> i64 !ffi (r-mock-ctx-ref d))
+  ;; Constrain the mock device budget for allocation tests.
   (def mock-set-mem-total ((v int)) -> i64 !ffi (r-mock-set-mem-total v) 0)
   ;; Fails the next n driver calls of kind k (alien_serve_mock_libcuda.aln INJ_* order: 3 = async enqueue, 1 = stream sync).
   (def mock-inject ((k i64) (n i64)) -> i64 !ffi (r-mock-inject k n) 0)
+  ;; Inspect the number of kernel submissions.
   (def mock-launches () -> i64 !ffi (r-mock-launches))
+  ;; Isolate counters between driver scenarios.
   (def mock-reset-counts () -> i64 !ffi (r-mock-reset-counts) 0)
-  ;; True iff the mock driver holds no device / pinned allocation, stream, event, graph, memory or device-0 context reference.
+  ;; True iff the mock driver holds no device / pinned allocation, stream, event, graph, memory or context reference.
   (def mock-leak-free? () -> bool !ffi
-    (and (fx= (r-mock-live-dev) 0) (fx= (r-mock-live-host) 0) (= (r-mock-mem-used) 0) (fx= (r-mock-ctx-ref 0) 0)
+    (and (fx= (r-mock-live-dev) 0) (fx= (r-mock-live-host) 0) (= (r-mock-mem-used) 0)
+         (fx= (r-mock-ctx-ref 0) 0) (fx= (r-mock-ctx-ref 1) 0)
          (fx= (r-mock-live-streams) 0) (fx= (r-mock-live-events) 0)
          (fx= (r-mock-live-graphs) 0) (fx= (r-mock-live-gexecs) 0)))
 
@@ -247,9 +300,11 @@
            (hdr (cat "{" (car built) (if (stringp extra-entry) (cat "," extra-entry) "") "}" hdr-pad)))
       (write-st-header-zeros (cat dir "/model.safetensors") hdr (cdr built))))
 
+  ;; Use the default geometry for a synthetic checkpoint.
   (def write-model ((dir str) (cfg-json str) (extra-entry (? str))) -> i64 (!io !ffi)
     (write-model-ex dir cfg-json 1 1 1 nil 16 extra-entry ""))
 
+  ;; Expand projection names into packed AWQ tensor metadata.
   (def- awq-proj-ts ((ps (list str)) (acc (list any))) -> (list any)
     (if (null ps) (reverse acc)
       (let ((p (car ps)))
