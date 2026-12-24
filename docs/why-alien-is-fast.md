@@ -654,7 +654,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       - [JSON Schema](../bench/jsonschema/results.json): `1.329x`.
       - [Datalog](../bench/datalog/results.json): `4.114x`.
       - [Ropes and CRDTs](../bench/rope_crdt/results.json): `1.395x`.
-      - [Vector search](../bench/ann/README.md): `1.563x`.
+      - [Vector search](../bench/ann/README.md): `1.632x`.
       - [Graph analytics](../bench/graph_analytics/README.md): `1.715x`.
       - [JSON and web formats](../bench/json_web/README.md): `2.998x`.
       - [PEG parsing](../bench/peg/README.md): `1.663x`.
@@ -768,10 +768,10 @@ The aggregate uses each suite's selected metric. It does not always compare the 
       `med/min <= 1.018`), `geo` (`5/5 #1`, CPU 54, 7r, `2.15x` suite geomean: `hull` `2.63` [`8.16x` C /
       `9.18x` Rust], `pip` `52.25` [`2.73x` C / `3.12x` Rust], `wkb` `6.92` [`1.56x` C / `1.93x` Rust],
       `delaunay` `18.88` [`1.16x` Rust / `1.22x` C], `rtree` `27.17 ms` [`1.14x` C / `1.47x` Rust], all 29
-      arms `med/min <= 1.084`), `bzip2_xz` (`4/4 #1`, CPU 54, 7r, `1.62x` suite geomean vs system CLIs:
-      `bzip2_enc` `103.59` [`1.88x` CLI `195.19`], `bzip2_dec` `31.25` [`1.61x` CLI `50.42` / `1.92x` Go
-      `60.07`], `xz_enc` `13.50` [`2.00x` CLI `26.97`, smaller `28,516` vs `28,908 B`], `xz_dec` `14.19 ms`
-      [`1.14x` CLI `16.18`], all 13 arms `med/min <= 1.126`), `interp_rbf` (`3/3 #1`, CPU 54, 7r, `1.53x`
+      arms `med/min <= 1.084`), `bzip2_xz` (`4/4 #1`, CPU 14, 7r, `1.80x` [`1.796x`] suite geomean vs system CLIs:
+      `bzip2_enc` `97.62` [`2.11x` CLI `205.93`], `bzip2_dec` `25.70` [`1.99x` CLI `51.23` / `2.29x` Go
+      `58.77`], `xz_enc` `13.19` [`2.10x` CLI `27.67`, smaller `29,548` vs `29,988 B`], `xz_dec` `11.02 ms`
+      [`1.18x` CLI `12.99`], all 13 arms `med/min <= 1.150`), `interp_rbf` (`3/3 #1`, CPU 54, 7r, `1.53x`
       suite geomean: `spline` `2.12` [`1.06x` C / `1.14x` Rust], `bicubic` `7.03` [`2.04x` C / `2.21x`
       Rust], `rbf` `49.75 ms` [`1.65x` C / `1.93x` Rust], all 18 arms `med/min <= 1.092`), `combust_cea`
       (`2/2 #1`, CPU 38, 7r, `6.03x` suite geomean: `w0` `6.07` [`1.32x` Rust / `1.91x` C], `w1` `3.06 ms`

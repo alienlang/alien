@@ -1,74 +1,74 @@
 {
   "language_baselines": {
     "best_native": {
-      "suite_geomean": 2.012,
+      "suite_geomean": 2.015,
       "suite_median": 1.693,
       "suites": 34,
       "suites_faster": 34,
-      "workload_geomean": 2.019,
+      "workload_geomean": 2.022,
       "workload_median": 1.583,
-      "workload_p25": 1.249,
-      "workload_p75": 2.803,
+      "workload_p25": 1.23,
+      "workload_p75": 2.849,
       "workloads": 161,
       "workloads_faster": 158
     },
     "c": {
-      "suite_geomean": 2.059,
-      "suite_median": 1.713,
+      "suite_geomean": 2.062,
+      "suite_median": 1.76,
       "suites": 34,
       "suites_faster": 34,
-      "workload_geomean": 2.06,
-      "workload_median": 1.659,
+      "workload_geomean": 2.064,
+      "workload_median": 1.646,
       "workload_p25": 1.25,
-      "workload_p75": 2.849,
+      "workload_p75": 2.885,
       "workloads": 149,
       "workloads_faster": 146
     },
     "go": {
-      "suite_geomean": 3.788,
+      "suite_geomean": 3.808,
       "suite_median": 3.602,
       "suites": 32,
       "suites_faster": 32,
-      "workload_geomean": 3.924,
-      "workload_median": 3.255,
-      "workload_p25": 2.194,
+      "workload_geomean": 3.937,
+      "workload_median": 3.34,
+      "workload_p25": 2.265,
       "workload_p75": 5.873,
       "workloads": 140,
       "workloads_faster": 140
     },
     "node": {
-      "suite_geomean": 11.528,
-      "suite_median": 10.482,
+      "suite_geomean": 11.618,
+      "suite_median": 10.622,
       "suites": 30,
       "suites_faster": 30,
-      "workload_geomean": 11.953,
-      "workload_median": 11.011,
-      "workload_p25": 5.413,
+      "workload_geomean": 12.065,
+      "workload_median": 11.188,
+      "workload_p25": 5.643,
       "workload_p75": 20.429,
       "workloads": 126,
       "workloads_faster": 126
     },
     "python": {
-      "suite_geomean": 19.61,
-      "suite_median": 18.512,
+      "suite_geomean": 19.763,
+      "suite_median": 19.799,
       "suites": 35,
       "suites_faster": 34,
-      "workload_geomean": 14.566,
+      "workload_geomean": 14.693,
       "workload_median": 11.513,
       "workload_p25": 3.735,
-      "workload_p75": 60.179,
+      "workload_p75": 63.357,
       "workloads": 159,
       "workloads_faster": 153
     },
     "rust": {
-      "suite_geomean": 2.113,
+      "suite_geomean": 2.116,
       "suite_median": 2.022,
       "suites": 20,
       "suites_faster": 20,
-      "workload_geomean": 2.199,
+      "workload_geomean": 2.203,
       "workload_median": 1.838,
       "workload_p25": 1.428,
-      "workload_p75": 3.133,
+      "workload_p75": 3.255,
       "workloads": 87,
       "workloads_faster": 87
     }
@@ -102,12 +102,12 @@
   "methodology": "Equal-suite geometric mean of (rival_time / alien_time) across all checked-in non-pillar bench/*/results.json stdlib suites (1.00x = parity; >1.00x = Alien faster), plus exact geometric means of dedicated production C/C++ library suites (OpenSSL 3.5.9, libjpeg-turbo/libpng/Wuffs/libwebp, JUCE 8.0.6, and C libicu). No outliers removed; no suites cherry-picked.",
   "per_suite": {
     "ann": {
-      "best_native": 1.563,
-      "c": 1.662,
-      "go": 4.147,
-      "node": 10.38,
-      "python": 16.493,
-      "rust": 1.67,
+      "best_native": 1.632,
+      "c": 1.767,
+      "go": 4.474,
+      "node": 13.118,
+      "python": 22.14,
+      "rust": 1.714,
       "workloads": 5
     },
     "arrow_ipc": {
@@ -140,10 +140,10 @@
       "workloads": 3
     },
     "bzip2_xz": {
-      "best_native": 1.794,
-      "c": 1.794,
-      "go": 2.076,
-      "python": 3.057,
+      "best_native": 1.796,
+      "c": 1.796,
+      "go": 2.287,
+      "python": 2.988,
       "workloads": 4
     },
     "datalog": {
