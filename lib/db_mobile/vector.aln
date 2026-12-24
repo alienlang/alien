@@ -43,6 +43,13 @@
   (import db_mobile.codec :as cd)
   (import db_mobile.vector_seg_view :as vsv)
 
+  ;; Forward the error payload (the success type can change across a step), evaluate expr once
+  ;; and keep body in tail position.
+  (defmacro with-ok (name expr body)
+    `(match ,expr
+       ((res/Err e#) (res/Err e#))
+       ((res/Ok ,name) ,body)))
+
   ;; Minimum allowed vector dimension (section 8.2).
   (def VEC-MIN-DIM () -> i64 1)
 
@@ -266,18 +273,16 @@
       ((or (fx< dim (VEC-MIN-DIM)) (fx> dim (VEC-MAX-DIM))) (res/Err (VecBadDim)))
       ((not (fx= (vec-len raw) dim)) (res/Err (VecBadDim)))
       (t
-       (match (check-lanes-norm2 raw 0 dim 0.0)
-         ((res/Err e) (res/Err e))
-         ((res/Ok n2)
-          (match metric
-            ((MetricCosine)
-             (if (or (not (vsv/f64-finite-p n2)) (f64< n2 (VEC-COSINE-MIN-NORM2)))
-               (res/Err (VecDegenerate))
-               (let ((inv (f64/ 1.0 (det-sqrt n2))))
-                 (if (not (vsv/f64-finite-p inv))
-                   (res/Err (VecDegenerate))
-                   (res/Ok (pack-f32-scaled raw 0 dim inv (f32-vec-make dim 0.0)))))))
-            (_ (res/Ok (pack-f32-unscaled raw 0 dim (f32-vec-make dim 0.0))))))))))
+       (with-ok n2 (check-lanes-norm2 raw 0 dim 0.0)
+         (match metric
+           ((MetricCosine)
+            (if (or (not (vsv/f64-finite-p n2)) (f64< n2 (VEC-COSINE-MIN-NORM2)))
+              (res/Err (VecDegenerate))
+              (let ((inv (f64/ 1.0 (det-sqrt n2))))
+                (if (not (vsv/f64-finite-p inv))
+                  (res/Err (VecDegenerate))
+                  (res/Ok (pack-f32-scaled raw 0 dim inv (f32-vec-make dim 0.0)))))))
+           (_ (res/Ok (pack-f32-unscaled raw 0 dim (f32-vec-make dim 0.0)))))))))
 
   ;; Zero-branch IEEE-754 bit-exact lane invalidity bit (bit 63 == 1 iff NaN, +-Inf, |x| > 2^30, or -0.0).
   (defmacro lane-bad-bit63 (x)
@@ -313,12 +318,10 @@
   (def vec-validate-canon-f32 ((metric VecMetric) (dim i64) (fv f32-vec)) -> (res/Result bool VecErr)
     (if (not (fx= (f32-vec-len fv) dim))
       (res/Err (VecBadDim))
-      (match (check-canon-f32-loop fv 0 dim 0.0 0)
-        ((res/Err e) (res/Err e))
-        ((res/Ok n2)
-         (match metric
-           ((MetricCosine) (if (cosine-unit-norm2-p dim n2) (res/Ok t) (res/Err (VecDegenerate))))
-           (_ (res/Ok t)))))))
+      (with-ok n2 (check-canon-f32-loop fv 0 dim 0.0 0)
+        (match metric
+          ((MetricCosine) (if (cosine-unit-norm2-p dim n2) (res/Ok t) (res/Err (VecDegenerate))))
+          (_ (res/Ok t))))))
 
   ;; Accumulate fixed-order L2 squared distance in f64 over canonical f32 lanes (4x unrolled, exact left-to-right
   ;; f64 association order, 100% tail-recursive).
@@ -784,24 +787,22 @@
   ;; Set or replace canonical vector for pk with row incarnation token `tok` in O(1):
   ;; checks domain, cosine norm, AND promotion-safe physical bytes (including `ShardMapped` bytes & tombstones).
   (def vec-put ((vs VecSidecar) (pk i64) (raw (vec f64)) (tok VecToken)) -> (res/Result VecSidecar VecErr)
-    (match (vec-validate-and-canon (vecsidecar-metric vs) (vecsidecar-dim vs) raw)
-      ((res/Err e) (res/Err e))
-      ((res/Ok fv)
-       (let* ((vs0 (vec-delete vs pk))
-              (d0 (vecsidecar-delta vs0))
-              (next-d-live (fx+ (vecdelta-live-count d0) 1))
-              (mb (mapped-shards-bytes (vecsidecar-shards vs0) 0))
-              (est-heap (est-physical-bytes (vecsidecar-dim vs0) (vecsidecar-shard-alloc-slots vs0)
-                                            next-d-live (vecdelta-del-count d0)))
-              (est-b (if (or (fx< mb 0) (fx< est-heap 0)) -1 (cd/add-u60 est-heap mb))))
-         (if (or (fx< est-b 0) (fx> est-b (vecsidecar-max-bytes vs0)))
-           (res/Err (VecCapacityExceeded))
-           (let* ((dp (delta-append d0 pk fv (vecsidecar-dim vs0)))
-                  (d1 (car dp)) (sl (cdr dp))
-                  (pm1 (put (vecsidecar-pk-map vs0) pk (make-pkentry (LocDelta sl) tok))))
-             (res/Ok (make-vecsidecar (vecsidecar-metric vs0) (vecsidecar-dim vs0) (vecsidecar-max-bytes vs0)
-                                      (vecsidecar-next-shard-id vs0) (fx+ (vecsidecar-live-count vs0) 1)
-                                      (vecsidecar-shard-alloc-slots vs0) pm1 (vecsidecar-shards vs0) d1))))))))
+    (with-ok fv (vec-validate-and-canon (vecsidecar-metric vs) (vecsidecar-dim vs) raw)
+      (let* ((vs0 (vec-delete vs pk))
+             (d0 (vecsidecar-delta vs0))
+             (next-d-live (fx+ (vecdelta-live-count d0) 1))
+             (mb (mapped-shards-bytes (vecsidecar-shards vs0) 0))
+             (est-heap (est-physical-bytes (vecsidecar-dim vs0) (vecsidecar-shard-alloc-slots vs0)
+                                           next-d-live (vecdelta-del-count d0)))
+             (est-b (if (or (fx< mb 0) (fx< est-heap 0)) -1 (cd/add-u60 est-heap mb))))
+        (if (or (fx< est-b 0) (fx> est-b (vecsidecar-max-bytes vs0)))
+          (res/Err (VecCapacityExceeded))
+          (let* ((dp (delta-append d0 pk fv (vecsidecar-dim vs0)))
+                 (d1 (car dp)) (sl (cdr dp))
+                 (pm1 (put (vecsidecar-pk-map vs0) pk (make-pkentry (LocDelta sl) tok))))
+            (res/Ok (make-vecsidecar (vecsidecar-metric vs0) (vecsidecar-dim vs0) (vecsidecar-max-bytes vs0)
+                                     (vecsidecar-next-shard-id vs0) (fx+ (vecsidecar-live-count vs0) 1)
+                                     (vecsidecar-shard-alloc-slots vs0) pm1 (vecsidecar-shards vs0) d1)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Shard Promotion (hnsw-build-batch), Delta Compaction & Bounded Shard Rebuild
@@ -1245,18 +1246,16 @@
   (def- vec-validate-and-canon-mv-reals ((metric VecMetric) (dim i64) (raw str) (qpos i64)) -> (res/Result f32-vec VecErr)
     (if (or (fx< dim (VEC-MIN-DIM)) (fx> dim (VEC-MAX-DIM)))
       (res/Err (VecBadDim))
-      (match (check-mv-lanes-norm2 raw qpos 0 dim 0.0)
-        ((res/Err e) (res/Err e))
-        ((res/Ok n2)
-         (match metric
-           ((MetricCosine)
-            (if (or (not (vsv/f64-finite-p n2)) (f64< n2 (VEC-COSINE-MIN-NORM2)))
-              (res/Err (VecDegenerate))
-              (let ((inv (f64/ 1.0 (det-sqrt n2))))
-                (if (not (vsv/f64-finite-p inv))
-                  (res/Err (VecDegenerate))
-                  (res/Ok (pack-mv-f32-scaled raw qpos 0 dim inv (f32-vec-make dim 0.0)))))))
-           (_ (res/Ok (pack-mv-f32-unscaled raw qpos 0 dim (f32-vec-make dim 0.0)))))))))
+      (with-ok n2 (check-mv-lanes-norm2 raw qpos 0 dim 0.0)
+        (match metric
+          ((MetricCosine)
+           (if (or (not (vsv/f64-finite-p n2)) (f64< n2 (VEC-COSINE-MIN-NORM2)))
+             (res/Err (VecDegenerate))
+             (let ((inv (f64/ 1.0 (det-sqrt n2))))
+               (if (not (vsv/f64-finite-p inv))
+                 (res/Err (VecDegenerate))
+                 (res/Ok (pack-mv-f32-scaled raw qpos 0 dim inv (f32-vec-make dim 0.0)))))))
+          (_ (res/Ok (pack-mv-f32-unscaled raw qpos 0 dim (f32-vec-make dim 0.0))))))))
 
   ;; Search local vector sidecar `vs` using a pre-canonicalized `f32-vec` query `qv`.
   (def- vec-search-canon ((vs VecSidecar) (qv f32-vec) (k i64) (ef-search i64) (exact bool)
@@ -1265,11 +1264,9 @@
            (dim (vecsidecar-dim vs))
            (rw (padded-row-width dim))
            (d (vecsidecar-delta vs)))
-      (match (query-shards-loop (vecsidecar-shards vs) m dim rw qv k ef-search exact allowed nil)
-        ((res/Err e) (res/Err e))
-        ((res/Ok h1)
-         (let ((h2 (scan-delta-exact d 0 (vecdelta-next-slot d) m dim qv allowed h1)))
-           (res/Ok (take-vechits (sort-hits h2 nil) k nil)))))))
+      (with-ok h1 (query-shards-loop (vecsidecar-shards vs) m dim rw qv k ef-search exact allowed nil)
+        (let ((h2 (scan-delta-exact d 0 (vecdelta-next-slot d) m dim qv allowed h1)))
+          (res/Ok (take-vechits (sort-hits h2 nil) k nil))))))
 
   ;; Zero-intermediate search directly from ADMQ tagged `MvReal` bytes at `raw[qpos..qpos+dim*9)`.
   (def vec-search-mv-reals ((vs VecSidecar) (raw str) (qpos i64) (qdim i64) (k i64) (ef-search i64)
@@ -1279,9 +1276,8 @@
       ((not (fx= qdim (vecsidecar-dim vs))) (res/Err (VecBadDim)))
       ((or (fx< qpos 0) (fx> (fx* qdim 9) (fx- (len raw) qpos))) (res/Err (VecBadArg)))
       (t
-       (match (vec-validate-and-canon-mv-reals (vecsidecar-metric vs) qdim raw qpos)
-         ((res/Err e) (res/Err e))
-         ((res/Ok qv) (vec-search-canon vs qv k ef-search exact nil))))))
+       (with-ok qv (vec-validate-and-canon-mv-reals (vecsidecar-metric vs) qdim raw qpos)
+         (vec-search-canon vs qv k ef-search exact nil)))))
 
   ;; Search local vector sidecar `vs` for top-k nearest vectors (section 8.3):
   ;; validates/normalizes query identically to writes, queries heap & mapped shards + flat delta, ordered `(dist ASC, pk ASC)`.
@@ -1290,9 +1286,8 @@
     (cond
       ((or (fx< k 1) (fx< ef-search 1)) (res/Err (VecBadArg)))
       (t
-       (match (vec-validate-and-canon (vecsidecar-metric vs) (vecsidecar-dim vs) query)
-         ((res/Err e) (res/Err e))
-         ((res/Ok qv) (vec-search-canon vs qv k ef-search exact allowed))))))
+       (with-ok qv (vec-validate-and-canon (vecsidecar-metric vs) (vecsidecar-dim vs) query)
+         (vec-search-canon vs qv k ef-search exact allowed)))))
 
   ;; Accumulate Reciprocal Rank Fusion scores `1.0 / (rrf-k + rank)` over the first 100 raw input positions
   ;; (deduplicating repeated PKs within those 100 raw entries, 100% tail-recursive).
@@ -1521,14 +1516,12 @@
           (bind (tb ok2) (read-i64-le raw (fx+ off 16))
             (if (or (not ok0) (not ok1) (not ok2) (and has-p (fx<= pk prev-pk)))
               (res/Err (VecBadSegment))
-              (match (decode-lanes-loop raw (fx+ off 24) 0 dim 0.0 (f32-vec-make dim 0.0))
-                ((res/Err e) (res/Err e))
-                ((res/Ok pr)
-                 (let ((fv (car pr)) (n2 (cdr pr)))
-                   (if (match metric ((MetricCosine) (not (cosine-unit-norm2-p dim n2))) (_ nil))
-                     (res/Err (VecBadSegment))
-                     (decode-entries-loop raw (fx+ off (fx+ 24 (fx* dim 4))) (fx- rem 1) metric dim t pk
-                                          (cons (cons pk (cons (make-vectoken ta tb) fv)) acc))))))))))))
+              (with-ok pr (decode-lanes-loop raw (fx+ off 24) 0 dim 0.0 (f32-vec-make dim 0.0))
+                (let ((fv (car pr)) (n2 (cdr pr)))
+                  (if (match metric ((MetricCosine) (not (cosine-unit-norm2-p dim n2))) (_ nil))
+                    (res/Err (VecBadSegment))
+                    (decode-entries-loop raw (fx+ off (fx+ 24 (fx* dim 4))) (fx- rem 1) metric dim t pk
+                                         (cons (cons pk (cons (make-vectoken ta tb) fv)) acc)))))))))))
 
   ;; Decode and CRC-verify `ADMV` v1 logical vector segment bytes, returning `(metric . (dim . entries))`.
   (def vec-seg-decode ((raw str))
@@ -1551,9 +1544,8 @@
                 (let ((need (cd/add-u60 12 (cd/mul-u60 cnt (fx+ 24 (fx* dim 4))))))
                   (if (not (fx= need body-len))
                     (res/Err (VecBadSegment))
-                    (match (decode-entries-loop raw 12 cnt m dim nil 0 nil)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok es) (res/Ok (cons m (cons dim es))))))))))))))
+                    (with-ok es (decode-entries-loop raw 12 cnt m dim nil 0 nil)
+                      (res/Ok (cons m (cons dim es)))))))))))))
 
   ;; Validate every recovery entry for unique PK, exact dim, canonical lanes, and cosine unit norm (tail-rec).
   (def- validate-dec-entries ((es (list (pair i64 (pair VecToken f32-vec)))) (metric VecMetric) (dim i64)
@@ -1565,9 +1557,8 @@
              (fv (cdr (cdr e))))
         (if (has seen pk)
           (res/Err (VecBadArg))
-          (match (vec-validate-canon-f32 metric dim fv)
-            ((res/Err err) (res/Err err))
-            ((res/Ok _) (validate-dec-entries (cdr es) metric dim (put seen pk t) (fx+ cnt 1))))))))
+          (with-ok _ (vec-validate-canon-f32 metric dim fv)
+            (validate-dec-entries (cdr es) metric dim (put seen pk t) (fx+ cnt 1)))))))
 
   ;; Fill affine `!vec i64` of PKs from decoded recovery entries (100% tail-recursive).
   (def- fill-dec-pks ((es (list (pair i64 (pair VecToken f32-vec)))) (i i64) (out (!vec i64))) -> (vec i64)
@@ -1652,16 +1643,14 @@
                     (not (fx= (dv/hnsw-slot-count h) n))
                     (not (fx= (dv/hnsw-deleted-count h) 0)))
               (res/Err (VecBadSegment))
-              (match (fill-shard-pm sh 0 n toks 0 pm)
-                ((res/Err e) (res/Err e))
-                ((res/Ok pr)
-                 (let ((sh-live (car pr)) (pm1 (cdr pr)))
-                   (if (or (not (fx= sh-live (vecshard-live-count sh)))
-                           (not (fx= (len (vec-shard-deleted sh)) (fx- n sh-live))))
-                     (res/Err (VecBadSegment))
-                     (fold-prebuilt-shards (cdr shs) want-m dim cap toks (put seen-sids sid t)
-                                           (fx+ live sh-live) (fx+ alloc n)
-                                           (if (fx> sid msid) sid msid) pm1)))))))))))
+              (with-ok pr (fill-shard-pm sh 0 n toks 0 pm)
+                (let ((sh-live (car pr)) (pm1 (cdr pr)))
+                  (if (or (not (fx= sh-live (vecshard-live-count sh)))
+                          (not (fx= (len (vec-shard-deleted sh)) (fx- n sh-live))))
+                    (res/Err (VecBadSegment))
+                    (fold-prebuilt-shards (cdr shs) want-m dim cap toks (put seen-sids sid t)
+                                          (fx+ live sh-live) (fx+ alloc n)
+                                          (if (fx> sid msid) sid msid) pm1))))))))))
 
   ;; Map `ADMH v1` metric header code (`0=L2, 1=Cosine, 2=IP`) to `VecMetric`.
   (def- metric-from-vseg-code ((c i64)) -> (? VecMetric)
@@ -1762,26 +1751,24 @@
   (def vec-seg-encode-checked ((vs VecSidecar)) -> (res/Result str VecErr)
     (if (not (vec-sidecar-has-mapped-p vs))
       (res/Ok (vec-seg-encode vs))
-      (match (vec-sidecar-collect-live-checked vs)
-        ((res/Err e) (res/Err e))
-        ((res/Ok ents)
-         (let* ((sorted (sort-ents-asc (ents-to-runs ents nil)))
-                (cnt (len sorted))
-                (dim (vecsidecar-dim vs))
-                (body-len (fx+ 12 (fx* cnt (fx+ 24 (fx* dim 4)))))
-                ((sb0 !strbuf) (strbuf-new (fx+ body-len 4)))
-                ((sb1 !strbuf) (strbuf-push-u32!
-                                 (strbuf-push-u16!
-                                   (strbuf-push-byte!
-                                     (strbuf-push-byte!
-                                       (strbuf-push-str! sb0 "ADMV")
-                                       (VEC-SEG-VERSION))
-                                     (metric-to-tag (vecsidecar-metric vs)))
-                                   dim)
-                                 cnt))
-                (body (strbuf-to-str (push-admv-ents! sorted dim sb1)))
-                (crc (bytes-crc32c body 0 body-len)))
-           (res/Ok (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ body-len 4)) body) crc))))))))
+      (with-ok ents (vec-sidecar-collect-live-checked vs)
+        (let* ((sorted (sort-ents-asc (ents-to-runs ents nil)))
+               (cnt (len sorted))
+               (dim (vecsidecar-dim vs))
+               (body-len (fx+ 12 (fx* cnt (fx+ 24 (fx* dim 4)))))
+               ((sb0 !strbuf) (strbuf-new (fx+ body-len 4)))
+               ((sb1 !strbuf) (strbuf-push-u32!
+                                (strbuf-push-u16!
+                                  (strbuf-push-byte!
+                                    (strbuf-push-byte!
+                                      (strbuf-push-str! sb0 "ADMV")
+                                      (VEC-SEG-VERSION))
+                                    (metric-to-tag (vecsidecar-metric vs)))
+                                  dim)
+                                cnt))
+               (body (strbuf-to-str (push-admv-ents! sorted dim sb1)))
+               (crc (bytes-crc32c body 0 body-len)))
+          (res/Ok (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ body-len 4)) body) crc)))))))
 
   ;; Reconstruct a VecSidecar directly from pre-built/decoded HNSW shards without rebuilding any graph;
   ;; fails closed on dim/metric mismatch, empty/oversized/deleted-HNSW shards, duplicate shard IDs, or duplicate PKs.
@@ -1792,17 +1779,16 @@
       ((or (fx< dim (VEC-MIN-DIM)) (fx> dim (VEC-MAX-DIM))) (res/Err (VecBadDim)))
       ((fx<= max-bytes 0) (res/Err (VecBadArg)))
       (t
-       (match (fold-prebuilt-shards shards (metric-to-dv metric) dim (vec-shard-cap-for-dim dim) toks (map) 0 0 0 (map))
-         ((res/Err e) (res/Err e))
-         ((res/Ok res0)
-          (let* ((live (car (car res0)))
-                 (alloc (cdr (car res0)))
-                 (msid (car (cdr res0)))
-                 (pm (cdr (cdr res0)))
-                 (est-b (est-physical-bytes dim alloc 0 0)))
-            (if (or (fx< est-b 0) (fx> est-b max-bytes))
-              (res/Err (VecCapacityExceeded))
-              (res/Ok (make-vecsidecar metric dim max-bytes (fx+ msid 1) live alloc pm shards (empty-vec-delta))))))))))
+       (with-ok res0
+           (fold-prebuilt-shards shards (metric-to-dv metric) dim (vec-shard-cap-for-dim dim) toks (map) 0 0 0 (map))
+         (let* ((live (car (car res0)))
+                (alloc (cdr (car res0)))
+                (msid (car (cdr res0)))
+                (pm (cdr (cdr res0)))
+                (est-b (est-physical-bytes dim alloc 0 0)))
+           (if (or (fx< est-b 0) (fx> est-b max-bytes))
+             (res/Err (VecCapacityExceeded))
+             (res/Ok (make-vecsidecar metric dim max-bytes (fx+ msid 1) live alloc pm shards (empty-vec-delta)))))))))
 
   ;; Reconstruct a full VecSidecar with single-copy HNSW shards from validated canonical entries (section 8.4):
   ;; rejects duplicate PKs, wrong dimensions, invalid/non-canonical lanes, and capacity overflow before building.
@@ -1813,12 +1799,10 @@
       ((or (fx< dim (VEC-MIN-DIM)) (fx> dim (VEC-MAX-DIM))) (res/Err (VecBadDim)))
       ((fx<= max-bytes 0) (res/Err (VecBadArg)))
       (t
-       (match (validate-dec-entries entries metric dim (map) 0)
-         ((res/Err e) (res/Err e))
-         ((res/Ok cnt)
-          (let ((est-b (est-physical-bytes dim cnt 0 0)))
-            (if (or (fx< est-b 0) (fx> est-b max-bytes))
-              (res/Err (VecCapacityExceeded))
-              (bind (shs pm nsid)
-                    (build-shards-from-dec entries metric dim (vec-shard-cap-for-dim dim) 1 (map) nil)
-                (res/Ok (make-vecsidecar metric dim max-bytes nsid cnt cnt pm shs (empty-vec-delta))))))))))))
+       (with-ok cnt (validate-dec-entries entries metric dim (map) 0)
+         (let ((est-b (est-physical-bytes dim cnt 0 0)))
+           (if (or (fx< est-b 0) (fx> est-b max-bytes))
+             (res/Err (VecCapacityExceeded))
+             (bind (shs pm nsid)
+                   (build-shards-from-dec entries metric dim (vec-shard-cap-for-dim dim) 1 (map) nil)
+               (res/Ok (make-vecsidecar metric dim max-bytes nsid cnt cnt pm shs (empty-vec-delta)))))))))))

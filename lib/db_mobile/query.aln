@@ -42,6 +42,25 @@
   (import db_mobile.row_seg_view :as rsv)
   (import db_mobile.engine :as en)
 
+  ;; Forward the error payload (the success type can change across a step), evaluate expr once
+  ;; and keep body in tail position.
+  (defmacro with-ok (name expr body)
+    `(match ,expr
+       ((res/Err e#) (res/Err e#))
+       ((res/Ok ,name) ,body)))
+
+  ;; Short-circuit validation before a query has acquired any cache state.
+  (defmacro with-check (name expr body)
+    `(match ,expr ((res/Err e#) (qr-err e#)) ((res/Ok ,name) ,body)))
+
+  ;; Preserve the input cache on a query error before any verified reads.
+  (defmacro with-query (name vc expr body)
+    `(match ,expr ((res/Err e#) (qerr ,vc e#)) ((res/Ok ,name) ,body)))
+
+  ;; Forward the access path's cache and corruption marker on failure.
+  (defmacro with-query-result (name result body)
+    `(match (vv/vblkresult-val ,result) ((res/Err e#) (qfwd ,result e#)) ((res/Ok ,name) ,body)))
+
   ;; Maximum predicate nesting depth (section 6.2).
   (def QRY-MAX-PRED-DEPTH () -> i64 8)
 
@@ -274,11 +293,9 @@
     (cond
       ((null vs) (if (fx= cnt 0) (qr-err (QryBadPlan)) (res/Ok (cons cost lit-w))))
       ((fx>= cnt (QRY-MAX-IN-ITEMS)) (qr-err (QryBadPlan)))
-      (t (match (check-literal-budgeted (car vs) lit-w max-w)
-           ((res/Err e) (qr-err e))
-           ((res/Ok lw1)
-            (let ((nxt (cd/add-u60 cost w)))
-              (if (fx< nxt 0) (qr-err (QryWorkLimit)) (check-in-list (cdr vs) w (fx+ cnt 1) nxt lw1 max-w))))))))
+      (t (with-check lw1 (check-literal-budgeted (car vs) lit-w max-w)
+           (let ((nxt (cd/add-u60 cost w)))
+             (if (fx< nxt 0) (qr-err (QryWorkLimit)) (check-in-list (cdr vs) w (fx+ cnt 1) nxt lw1 max-w)))))))
 
   ;; Validate predicate tree (depth <= 8, col bounds, budgeted literal validation) and return
   ;; `(per-row-work . fixed-lit-work)`. Recursion depth is strictly capped at QRY-MAX-PRED-DEPTH = 8.
@@ -304,11 +321,9 @@
          (let ((lw1 (cd/add-u60 lit-w 1)))
            (if (or (fx< lw1 0) (fx> lw1 max-w))
              (qr-err (QryWorkLimit))
-             (match (check-pred a mt ncols (fx+ depth 1) lw1 max-w)
-               ((res/Err e) (qr-err e))
-               ((res/Ok pr)
-                (let ((tot (cd/add-u60 (car pr) 1)))
-                  (if (fx< tot 0) (qr-err (QryWorkLimit)) (res/Ok (cons tot (cdr pr))))))))))
+             (with-check pr (check-pred a mt ncols (fx+ depth 1) lw1 max-w)
+               (let ((tot (cd/add-u60 (car pr) 1)))
+                 (if (fx< tot 0) (qr-err (QryWorkLimit)) (res/Ok (cons tot (cdr pr)))))))))
         ((QPredAnd a b) (check-bin-pred a b mt ncols (fx+ depth 1) lit-w max-w))
         ((QPredOr a b) (check-bin-pred a b mt ncols (fx+ depth 1) lit-w max-w)))))
 
@@ -318,23 +333,18 @@
     (let ((lw0 (cd/add-u60 lit-w 1)))
       (if (or (fx< lw0 0) (fx> lw0 max-w))
         (qr-err (QryWorkLimit))
-        (match (check-pred a mt ncols ndepth lw0 max-w)
-          ((res/Err e) (qr-err e))
-          ((res/Ok pa)
-           (match (check-pred b mt ncols ndepth (cdr pa) max-w)
-             ((res/Err e) (qr-err e))
-             ((res/Ok pb)
-              (let ((tot (cd/add-u60 (car pa) (car pb))))
-                (if (fx< tot 0) (qr-err (QryWorkLimit)) (res/Ok (cons tot (cdr pb))))))))))))
+        (with-check pa (check-pred a mt ncols ndepth lw0 max-w)
+          (with-check pb (check-pred b mt ncols ndepth (cdr pa) max-w)
+            (let ((tot (cd/add-u60 (car pa) (car pb))))
+              (if (fx< tot 0) (qr-err (QryWorkLimit)) (res/Ok (cons tot (cdr pb))))))))))
 
   ;; Helper: validate one comparison leaf (precharging literal length BEFORE utf8-valid-p).
   (def- check-cmp-pred ((c i64) (v dbt/DbVal) (mt val/MobileTable) (ncols i64) (lit-w i64) (max-w i64))
       -> (res/Result (pair i64 i64) QryErr)
     (if (or (fx< c 0) (fx>= c ncols))
       (qr-err (QryBadPlan))
-      (match (check-literal-budgeted v lit-w max-w)
-        ((res/Err e) (qr-err e))
-        ((res/Ok lw1) (res/Ok (cons (col-width mt c) lw1))))))
+      (with-check lw1 (check-literal-budgeted v lit-w max-w)
+        (res/Ok (cons (col-width mt c) lw1)))))
 
   ;; Validate SortKey list (<= QRY-MAX-SORT-KEYS, cols in [0..ncols)) and sum comparison width (+ 16 B PK tie-break).
   (def- check-sorts ((sks (list SortKey)) (mt val/MobileTable) (ncols i64) (cnt i64) (acc i64))
@@ -614,10 +624,9 @@
                     (if (null chg)
                       (qerr vc (QryWorkLimit))
                       (let ((rmap (en/tablesnap-all-delta-rows ts)))
-                        (match (range-pks-loop (map-keys rmap) lo hi cap 0 nil)
-                          ((res/Err e) (qerr vc e))
-                          ((res/Ok pks)
-                           (vv/make-vblkresult vc nil nil (res/Ok (cons (filter-pks-loop pks rmap pred nil) chg)))))))))))))
+                        (with-query pks vc (range-pks-loop (map-keys rmap) lo hi cap 0 nil)
+                          (vv/make-vblkresult vc nil nil
+                            (res/Ok (cons (filter-pks-loop pks rmap pred nil) chg))))))))))))
           ((AccScan)
            (let ((chg (if (fx> rc (qrybudget-max-rows b)) nil
                         (chk-sbud rc rc (cd/add-u60 pred-w extra-w-per-row) sort-w extra-w-fixed per-h extra-h-fixed b))))
@@ -751,32 +760,24 @@
            (if (not (null pg-err))
              (qerr vc pg-err)
              (let ((eff-sorts (match page ((PagePkCursor _ _ _) nil) (_ sorts))))
-               (match (check-pred pred mt ncols 0 0 max-w)
-                 ((res/Err e) (qerr vc e))
-                 ((res/Ok pr-pred)
-                  (match (check-sorts eff-sorts mt ncols 0 0)
-                    ((res/Err e) (qerr vc e))
-                    ((res/Ok sort-w)
-                     (let ((proj-r (if (null proj)
-                                     (let ((aw (sum-all-cols-width mt 0 ncols 0)))
-                                       (if (fx< aw 0) (res/Err (QryWorkLimit)) (res/Ok (cons aw 0))))
-                                     (check-proj mt proj ncols 0 0))))
-                       (match proj-r
-                         ((res/Err e) (qerr vc e))
-                         ((res/Ok pr-proj)
-                          (let* ((proj-cnt (cdr pr-proj))
-                                 (proj-row-w (cd/mul-u60 proj-cnt (QRY-MIN-COL-WIDTH)))
-                                 (fixed-w (if (fx< proj-row-w 0) -1 (cd/add-u60 (cdr pr-pred) proj-row-w))))
-                            (if (or (fx< proj-row-w 0) (fx< fixed-w 0))
-                              (qerr vc (QryWorkLimit))
-                              (let ((raf (run-access-and-filter ts acc pred (car pr-pred) sort-w (car pr-proj)
-                                           proj-row-w fixed-w 0 (QRY-RESULT-WRAPPER-HEAP) budget vc)))
-                                (match (vv/vblkresult-val raf)
-                                  ((res/Err e) (qfwd raf e))
-                                  ((res/Ok af)
-                                   (vv/make-vblkresult (vv/vblkresult-vcache raf) (vv/vblkresult-dirty raf) nil
-                                     (res/Ok (finish-qry-rows (car af) (car (cdr af)) (cdr (cdr af))
-                                               eff-sorts page proj proj-cnt (qrybudget-max-rows budget)))))))))))))))))))))))
+               (with-query pr-pred vc (check-pred pred mt ncols 0 0 max-w)
+                 (with-query sort-w vc (check-sorts eff-sorts mt ncols 0 0)
+                   (let ((proj-r (if (null proj)
+                                   (let ((aw (sum-all-cols-width mt 0 ncols 0)))
+                                     (if (fx< aw 0) (res/Err (QryWorkLimit)) (res/Ok (cons aw 0))))
+                                   (check-proj mt proj ncols 0 0))))
+                     (with-query pr-proj vc proj-r
+                       (let* ((proj-cnt (cdr pr-proj))
+                              (proj-row-w (cd/mul-u60 proj-cnt (QRY-MIN-COL-WIDTH)))
+                              (fixed-w (if (fx< proj-row-w 0) -1 (cd/add-u60 (cdr pr-pred) proj-row-w))))
+                         (if (or (fx< proj-row-w 0) (fx< fixed-w 0))
+                           (qerr vc (QryWorkLimit))
+                           (let ((raf (run-access-and-filter ts acc pred (car pr-pred) sort-w (car pr-proj)
+                                        proj-row-w fixed-w 0 (QRY-RESULT-WRAPPER-HEAP) budget vc)))
+                             (with-query-result af raf
+                               (vv/make-vblkresult (vv/vblkresult-vcache raf) (vv/vblkresult-dirty raf) nil
+                                 (res/Ok (finish-qry-rows (car af) (car (cdr af)) (cdr (cdr af))
+                                           eff-sorts page proj proj-cnt (qrybudget-max-rows budget)))))))))))))))))))
 
   ;; Execute a budgeted single-table row query on snapshot snap with incarnation sid, threading VerifiedCache.
   (def qry-exec-vcache ((snap en/DbSnap) (sid SnapId) (tid i64) (acc AccessPath) (pred QPred) (sorts (list SortKey))
@@ -838,13 +839,11 @@
          (let ((h-tot (cd/add-u60 h-acc (QRY-RESULT-WRAPPER-HEAP))))
            (if (fx< h-tot 0) (qr-err (QryWorkLimit)) (res/Ok (cons w-acc h-tot))))))
       ((fx>= cnt (QRY-MAX-AGG-OPS)) (qr-err (QryBadPlan)))
-      (t (match (check-one-agg (car ops) mt ncols)
-           ((res/Err e) (qr-err e))
-           ((res/Ok pr)
-            (let ((nw (cd/add-u60 w-acc (car pr))) (nh (cd/add-u60 h-acc (cdr pr))))
-              (if (or (fx< nw 0) (fx< nh 0))
-                (qr-err (QryWorkLimit))
-                (check-agg-ops (cdr ops) mt ncols (fx+ cnt 1) nw nh))))))))
+      (t (with-check pr (check-one-agg (car ops) mt ncols)
+           (let ((nw (cd/add-u60 w-acc (car pr))) (nh (cd/add-u60 h-acc (cdr pr))))
+             (if (or (fx< nw 0) (fx< nh 0))
+               (qr-err (QryWorkLimit))
+               (check-agg-ops (cdr ops) mt ncols (fx+ cnt 1) nw nh)))))))
 
   ;; Count non-NULL values in column col (100% tail-recursive).
   (def- eval-count-col ((rs (list dbt/DbRow)) (col i64) (acc i64)) -> i64
@@ -901,30 +900,27 @@
 
   ;; Shared sum/avg evaluator over eval-num-sum.
   (def- eval-sum-or-avg ((rs (list dbt/DbRow)) (c i64) (is-avg bool)) -> (res/Result dbt/DbVal QryErr)
-    (match (eval-num-sum rs c 0 0.0 0.0 0 0)
-      ((res/Err e) (res/Err e))
-      ((res/Ok pr)
-       (if (not is-avg)
-         (res/Ok (cdr pr))
-         (let ((cnt (car pr)) (sv (cdr pr)))
-           (if (fx= cnt 0)
-             (res/Ok (dbt/DbNull))
-             (let* ((cntf (f64 (fx+ cnt 0)))
-                    (avg (match sv
-                           ((dbt/DbInt n) (f64/ (f64 (fx+ n 0)) cntf))
-                           ((dbt/DbReal r) (f64/ r cntf))
-                           (_ 0.0))))
-               (if (sl/dbm-f64-finite-p avg) (res/Ok (dbt/DbReal (val/canonicalize-f64 avg)))
-                 (res/Err (QryNumericRange))))))))))
+    (with-ok pr (eval-num-sum rs c 0 0.0 0.0 0 0)
+      (if (not is-avg)
+        (res/Ok (cdr pr))
+        (let ((cnt (car pr)) (sv (cdr pr)))
+          (if (fx= cnt 0)
+            (res/Ok (dbt/DbNull))
+            (let* ((cntf (f64 (fx+ cnt 0)))
+                   (avg (match sv
+                          ((dbt/DbInt n) (f64/ (f64 (fx+ n 0)) cntf))
+                          ((dbt/DbReal r) (f64/ r cntf))
+                          (_ 0.0))))
+              (if (sl/dbm-f64-finite-p avg) (res/Ok (dbt/DbReal (val/canonicalize-f64 avg)))
+                (res/Err (QryNumericRange)))))))))
 
   ;; Evaluate a list of AggOps over rows rs (100% tail-recursive).
   (def- eval-aggs-loop ((ops (list AggOp)) (rs (list dbt/DbRow)) (acc (list dbt/DbVal)))
       -> (res/Result (list dbt/DbVal) QryErr)
     (if (null ops)
       (res/Ok (reverse acc))
-      (match (eval-one-agg (car ops) rs)
-        ((res/Err e) (res/Err e))
-        ((res/Ok v) (eval-aggs-loop (cdr ops) rs (cons v acc))))))
+      (with-ok v (eval-one-agg (car ops) rs)
+        (eval-aggs-loop (cdr ops) rs (cons v acc)))))
 
   ;; Shared preflight + access-and-filter driver for ungrouped (`has-g = nil`) and grouped (`has-g = t`) aggregates.
   (def- run-agg-filter ((snap en/DbSnap) (tid i64) (acc AccessPath) (pred QPred) (has-g bool) (gcol i64)
@@ -940,38 +936,32 @@
                 (ncols (vec-len (val/mobiletable-col-ids mt))) (max-w (qrybudget-max-work budget)))
            (if (and has-g (or (fx< gcol 0) (fx>= gcol ncols)))
              (qerr vc (QryBadPlan))
-             (match (check-agg-ops ops mt ncols 0 0 0)
-               ((res/Err e) (qerr vc e))
-               ((res/Ok op-c)
-                (let* ((ops-w (car op-c)) (out-h (cdr op-c))
-                       (g-w (if has-g (col-width mt gcol) 0))
-                       (split-w (if has-g (cd/mul-u60 g-w 2) 0))
-                       (per-w (if (fx< split-w 0) -1 (cd/add-u60 ops-w split-w)))
-                       (per-h (if has-g (cd/add-u60 (cd/add-u60 g-w out-h) (QRY-AGG-CELL-HEAP)) 0))
-                       (ops-fixed-w (cd/mul-u60 (len ops) (QRY-MIN-COL-WIDTH))))
-                  (match (check-pred pred mt ncols 0 0 max-w)
-                    ((res/Err e) (qerr vc e))
-                    ((res/Ok pr-pred)
-                     (let* ((fixed-w (if (fx< ops-fixed-w 0) -1 (cd/add-u60 ops-fixed-w (cdr pr-pred))))
-                            (sort-w (if has-g (cd/add-u60 g-w (QRY-MIN-COL-WIDTH)) 0))
-                            (aw (sum-all-cols-width mt 0 ncols 0)))
-                       (if (or (fx< per-w 0) (fx< fixed-w 0) (fx< aw 0) (fx< per-h 0) (fx< sort-w 0))
-                         (qerr vc (QryWorkLimit))
-                         (run-access-and-filter ts acc pred (car pr-pred) sort-w aw per-w fixed-w per-h out-h
-                                                budget vc))))))))))))))
+             (with-query op-c vc (check-agg-ops ops mt ncols 0 0 0)
+               (let* ((ops-w (car op-c)) (out-h (cdr op-c))
+                      (g-w (if has-g (col-width mt gcol) 0))
+                      (split-w (if has-g (cd/mul-u60 g-w 2) 0))
+                      (per-w (if (fx< split-w 0) -1 (cd/add-u60 ops-w split-w)))
+                      (per-h (if has-g (cd/add-u60 (cd/add-u60 g-w out-h) (QRY-AGG-CELL-HEAP)) 0))
+                      (ops-fixed-w (cd/mul-u60 (len ops) (QRY-MIN-COL-WIDTH))))
+                 (with-query pr-pred vc (check-pred pred mt ncols 0 0 max-w)
+                   (let* ((fixed-w (if (fx< ops-fixed-w 0) -1 (cd/add-u60 ops-fixed-w (cdr pr-pred))))
+                          (sort-w (if has-g (cd/add-u60 g-w (QRY-MIN-COL-WIDTH)) 0))
+                          (aw (sum-all-cols-width mt 0 ncols 0)))
+                     (if (or (fx< per-w 0) (fx< fixed-w 0) (fx< aw 0) (fx< per-h 0) (fx< sort-w 0))
+                       (qerr vc (QryWorkLimit))
+                       (run-access-and-filter ts acc pred (car pr-pred) sort-w aw per-w fixed-w per-h out-h
+                                              budget vc))))))))))))
 
   ;; Execute ungrouped aggregates on snapshot snap threading VerifiedCache.
   (def qry-exec-agg-vcache ((snap en/DbSnap) (_sid SnapId) (tid i64) (acc AccessPath) (pred QPred) (ops (list AggOp))
                             (budget QryBudget) (vc vv/VerifiedCache)) -> (vv/VblkResult (res/Result AggResult QryErr))
     (let ((raf (run-agg-filter snap tid acc pred nil 0 ops budget vc)))
-      (match (vv/vblkresult-val raf)
-        ((res/Err e) (qfwd raf e))
-        ((res/Ok af)
-         (let ((vc1 (vv/vblkresult-vcache raf)) (d1 (vv/vblkresult-dirty raf)))
-           (match (eval-aggs-loop ops (car af) nil)
-             ((res/Err e) (vv/make-vblkresult vc1 d1 nil (res/Err e)))
-             ((res/Ok vals)
-              (vv/make-vblkresult vc1 d1 nil (res/Ok (make-aggresult vals (car (cdr af)) (cdr (cdr af))))))))))))
+      (with-query-result af raf
+        (let ((vc1 (vv/vblkresult-vcache raf)) (d1 (vv/vblkresult-dirty raf)))
+          (match (eval-aggs-loop ops (car af) nil)
+            ((res/Err e) (vv/make-vblkresult vc1 d1 nil (res/Err e)))
+            ((res/Ok vals)
+             (vv/make-vblkresult vc1 d1 nil (res/Ok (make-aggresult vals (car (cdr af)) (cdr (cdr af)))))))))))
 
   ;; Execute ungrouped aggregates on snapshot snap (eager compatibility wrapper).
   (def qry-exec-agg ((snap en/DbSnap) (sid SnapId) (tid i64) (acc AccessPath) (pred QPred) (ops (list AggOp))
@@ -997,24 +987,21 @@
       (t (let* ((raw-k (vec-ref (dbt/dbrow-vals (car rs)) gcol))
                 (gk (match raw-k ((dbt/DbReal r) (dbt/DbReal (val/canonicalize-f64 r))) (_ raw-k)))
                 (sp (take-same-group rs gcol gk nil)))
-           (match (eval-aggs-loop ops (car sp) nil)
-             ((res/Err e) (res/Err e))
-             ((res/Ok vs) (eval-groups-loop (cdr sp) gcol ops cap (fx+ cnt 1) (cons (make-grouprow gk vs) acc))))))))
+           (with-ok vs (eval-aggs-loop ops (car sp) nil)
+             (eval-groups-loop (cdr sp) gcol ops cap (fx+ cnt 1) (cons (make-grouprow gk vs) acc)))))))
 
   ;; Execute single-column GROUP BY aggregates on snapshot snap threading VerifiedCache.
   (def qry-exec-group-vcache ((snap en/DbSnap) (_sid SnapId) (tid i64) (acc AccessPath) (pred QPred) (gcol i64)
                               (ops (list AggOp)) (budget QryBudget) (vc vv/VerifiedCache))
       -> (vv/VblkResult (res/Result GroupResult QryErr))
     (let ((raf (run-agg-filter snap tid acc pred t gcol ops budget vc)))
-      (match (vv/vblkresult-val raf)
-        ((res/Err e) (qfwd raf e))
-        ((res/Ok af)
-         (let* ((vc1 (vv/vblkresult-vcache raf)) (d1 (vv/vblkresult-dirty raf))
-                (sk (list (make-sortkey gcol nil nil))))
-           (match (eval-groups-loop (sort-rows (car af) sk) gcol ops (qrybudget-max-rows budget) 0 nil)
-             ((res/Err e) (vv/make-vblkresult vc1 d1 nil (res/Err e)))
-             ((res/Ok grps)
-              (vv/make-vblkresult vc1 d1 nil (res/Ok (make-groupresult grps (car (cdr af)) (cdr (cdr af))))))))))))
+      (with-query-result af raf
+        (let* ((vc1 (vv/vblkresult-vcache raf)) (d1 (vv/vblkresult-dirty raf))
+               (sk (list (make-sortkey gcol nil nil))))
+          (match (eval-groups-loop (sort-rows (car af) sk) gcol ops (qrybudget-max-rows budget) 0 nil)
+            ((res/Err e) (vv/make-vblkresult vc1 d1 nil (res/Err e)))
+            ((res/Ok grps)
+             (vv/make-vblkresult vc1 d1 nil (res/Ok (make-groupresult grps (car (cdr af)) (cdr (cdr af)))))))))))
 
   ;; Execute single-column GROUP BY aggregates on snapshot snap (eager compatibility wrapper).
   (def qry-exec-group ((snap en/DbSnap) (sid SnapId) (tid i64) (acc AccessPath) (pred QPred) (gcol i64)

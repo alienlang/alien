@@ -25,6 +25,13 @@
   (import db_mobile.engine :as en)
   (import db_mobile.query :as qr)
 
+  ;; Forward the error payload (the success type can change across a step), evaluate expr once
+  ;; and keep body in tail position.
+  (defmacro with-ok (name expr body)
+    `(match ,expr
+       ((res/Err e#) (res/Err e#))
+       ((res/Ok ,name) ,body)))
+
   ;; ---------------------------------------------------------------------------
   ;; 1. Declarative Versioned Schema Migration Runner
   ;; ---------------------------------------------------------------------------
@@ -108,17 +115,14 @@
           ((or (fx> nops (fx- (dbt/DB-U60-MAX) cur-ver)) (not (fx= step-ver (fx+ cur-ver nops))))
            (res/Err (MigBadPlan)))
           (t
-           (match (apply-step-ops eng (migrationstep-ops st) free-bytes frames)
-             ((res/Err me) (res/Err me))
-             ((res/Ok pr)
-              (apply-plan-loop (car pr) (cdr steps) free-bytes (fx+ applied 1) (cdr pr)))))))))
+           (with-ok pr (apply-step-ops eng (migrationstep-ops st) free-bytes frames)
+             (apply-plan-loop (car pr) (cdr steps) free-bytes (fx+ applied 1) (cdr pr))))))))
 
   ;; Validate and apply all pending declarative schema migration steps atomically (skips already-applied versions).
   (def migrate-apply-plan ((eng en/Engine) (steps (list MigrationStep)) (free-bytes i64))
       -> (res/Result MigPlanResult MigErr)
-    (match (migrate-validate-plan steps)
-      ((res/Err e) (res/Err e))
-      ((res/Ok _) (apply-plan-loop eng steps free-bytes 0 nil))))
+    (with-ok _ (migrate-validate-plan steps)
+      (apply-plan-loop eng steps free-bytes 0 nil)))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Multi-Table Hash Equi-Join & Multi-Column GROUP BY
@@ -236,9 +240,8 @@
           (let ((ms (get-or hm (dbval-key kv) nil)))
             (if (null ms)
               (probe-left-join (cdr ls) lcol hm max-rows cnt acc)
-              (match (emit-join-matches lv ms max-rows cnt acc)
-                ((res/Err e) (res/Err e))
-                ((res/Ok pr) (probe-left-join (cdr ls) lcol hm max-rows (car pr) (cdr pr))))))))))
+              (with-ok pr (emit-join-matches lv ms max-rows cnt acc)
+                (probe-left-join (cdr ls) lcol hm max-rows (car pr) (cdr pr)))))))))
 
   ;; Extract `(vec DbVal)` list from a `qr/QryResult` (tail-rec).
   (def- qry-rows-to-vecs ((rs (list dbt/DbRow)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
@@ -269,15 +272,11 @@
              (fx< right-col 0) (fx>= right-col (len (dbt/tableschema-cols (val/mobiletable-schema (en/tablesnap-table rts))))))
          (res/Err (SqlUnknownCol)))
         (t
-         (match (snap-table-rows snap left-tid max-rows)
-           ((res/Err e) (res/Err e))
-           ((res/Ok lrows)
-            (match (snap-table-rows snap right-tid max-rows)
-              ((res/Err e) (res/Err e))
-              ((res/Ok rrows)
-               (let* ((hm0 (build-right-hash rrows right-col (map)))
-                      (hm (rev-hash-buckets (map-keys hm0) hm0)))
-                 (probe-left-join lrows left-col hm max-rows 0 nil))))))))))
+         (with-ok lrows (snap-table-rows snap left-tid max-rows)
+           (with-ok rrows (snap-table-rows snap right-tid max-rows)
+             (let* ((hm0 (build-right-hash rrows right-col (map)))
+                    (hm (rev-hash-buckets (map-keys hm0) hm0)))
+               (probe-left-join lrows left-col hm max-rows 0 nil))))))))
 
   ;; Bounds-checked row column lookup returning DbNull when c is outside [0, vec-len(rv)).
   (def- row-col-or-null ((rv (vec dbt/DbVal)) (c i64)) -> dbt/DbVal
@@ -650,13 +649,11 @@
            (t
             (let ((ltok (car (cdr (cdr ts))))
                   (rest (cdr (cdr (cdr ts)))))
-              (match (parse-sql-lit ltok)
-                ((res/Err e) (res/Err e))
-                ((res/Ok lv)
-                 (let ((acc1 (cons (cons cidx (cons op lv)) acc)))
-                   (if (and (not (null rest)) (equal (up (car rest)) "AND"))
-                     (parse-where (cdr rest) cols acc1 (fx+ cnt 1))
-                     (res/Ok (cons (reverse acc1) rest)))))))))))))
+              (with-ok lv (parse-sql-lit ltok)
+                (let ((acc1 (cons (cons cidx (cons op lv)) acc)))
+                  (if (and (not (null rest)) (equal (up (car rest)) "AND"))
+                    (parse-where (cdr rest) cols acc1 (fx+ cnt 1))
+                    (res/Ok (cons (reverse acc1) rest))))))))))))
 
   ;; Parse comma-separated column names for `GROUP BY` capped at SQL-MAX-GROUP-COLS (tail-rec).
   (def- parse-group-cols ((ts (list str)) (cols (list str)) (acc (list i64)) (cnt i64))
@@ -706,9 +703,8 @@
                      (acc (list (pair str (pair i64 i64))))) -> (res/Result (list (pair str (pair i64 i64))) SqlErr)
     (if (null its)
       (res/Ok (reverse acc))
-      (match (parse-one-proj (car its) cols)
-        ((res/Err e) (res/Err e))
-        ((res/Ok p) (parse-projs (cdr its) cols (cons p acc))))))
+      (with-ok p (parse-one-proj (car its) cols)
+        (parse-projs (cdr its) cols (cons p acc)))))
 
   ;; Project one row tuple `rv` across non-aggregate column indices `cidxs` (tail-rec).
   (def- proj-row-cols ((rv (vec dbt/DbVal)) (cidxs (list i64)) (i i64) (out (!vec dbt/DbVal))) -> (vec dbt/DbVal)
@@ -820,31 +816,27 @@
                                        (cdr t2) t2)))
                             (res/Ok (cons (sort-row-runs (rows-to-runs rows nil) ocol desc) t3)))))))))
                (res/Ok (cons rows rest)))))
-      (match r-ord
-        ((res/Err e) (res/Err e))
-        ((res/Ok opr)
-          (let* ((rows1 (car opr))
-                 (rem1 (cdr opr))
-                 (r-lim
-                   (if (and (not (null rem1)) (equal (up (car rem1)) "LIMIT"))
-                     (if (null (cdr rem1))
-                       (res/Err (SqlParseErr))
-                       (let* ((ltok (car (cdr rem1)))
-                              (lv (if (and (fx> (len ltok) 0) (fx= (byte ltok 0) 45))
-                                    nil
-                                    (parse-i64-tok ltok 0 (len ltok) nil 0 nil))))
-                         (if (or (null lv) (fx< lv 0))
-                           (res/Err (SqlBadExpr))
-                           (res/Ok (cons (take-rows rows1 lv nil) (cdr (cdr rem1)))))))
-                     (res/Ok (cons rows1 rem1)))))
-            (match r-lim
-              ((res/Err e) (res/Err e))
-              ((res/Ok lpr)
-               (let ((rem2 (cdr lpr)))
-                 (if (and (not (null rem2)) (not (and (equal (car rem2) ";") (null (cdr rem2)))))
-                   (res/Err (SqlParseErr))
-                   (res/Ok (make-sqlresult (str-list-to-vec out-cols 0 (vec-make (len out-cols) ""))
-                                           (car lpr))))))))))))
+      (with-ok opr r-ord
+         (let* ((rows1 (car opr))
+                (rem1 (cdr opr))
+                (r-lim
+                  (if (and (not (null rem1)) (equal (up (car rem1)) "LIMIT"))
+                    (if (null (cdr rem1))
+                      (res/Err (SqlParseErr))
+                      (let* ((ltok (car (cdr rem1)))
+                             (lv (if (and (fx> (len ltok) 0) (fx= (byte ltok 0) 45))
+                                   nil
+                                   (parse-i64-tok ltok 0 (len ltok) nil 0 nil))))
+                        (if (or (null lv) (fx< lv 0))
+                          (res/Err (SqlBadExpr))
+                          (res/Ok (cons (take-rows rows1 lv nil) (cdr (cdr rem1)))))))
+                    (res/Ok (cons rows1 rem1)))))
+           (with-ok lpr r-lim
+             (let ((rem2 (cdr lpr)))
+               (if (and (not (null rem2)) (not (and (equal (car rem2) ";") (null (cdr rem2)))))
+                 (res/Err (SqlParseErr))
+                 (res/Ok (make-sqlresult (str-list-to-vec out-cols 0 (vec-make (len out-cols) ""))
+                                         (car lpr))))))))))
 
   ;; Execute parsed FROM / JOIN / WHERE / GROUP BY / SELECT / ORDER BY / LIMIT pipeline over `snap`.
   (def- exec-sql-from ((snap en/DbSnap) (raw-items (list (list str))) (after-from (list str))
@@ -887,83 +879,65 @@
                                      (ri (if swapped (find-col-idx c2 lc-nm 0) ri0)))
                                 (if (or (fx< li 0) (fx< ri 0))
                                   (res/Err (SqlUnknownCol))
-                                  (match (join-tables-equi snap tid1 li tid2 ri max-rows)
-                                    ((res/Err e) (res/Err e))
-                                    ((res/Ok jrows) (res/Ok (cons (append c1 c2) (cons jrows rest-j)))))))))))
-                       (match (snap-table-rows snap tid1 max-rows)
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok rows1) (res/Ok (cons c1 (cons rows1 rest0)))))))))
-            (match jstep
-              ((res/Err e) (res/Err e))
-              ((res/Ok jpr)
-               (let* ((cols (car jpr))
-                      (rows0 (car (cdr jpr)))
-                      (rest1 (cdr (cdr jpr))))
-                 (match (parse-projs raw-items cols nil)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok projs)
-                    (let ((wstep
-                            (if (and (not (null rest1)) (equal (up (car rest1)) "WHERE"))
-                              (match (parse-where (cdr rest1) cols nil 0)
-                                ((res/Err e) (res/Err e))
-                                ((res/Ok wpr) (res/Ok (cons (filter-rows rows0 (car wpr) nil) (cdr wpr)))))
-                              (res/Ok (cons rows0 rest1)))))
-                      (match wstep
-                        ((res/Err e) (res/Err e))
-                        ((res/Ok wpr)
-                         (let* ((rows1 (car wpr))
-                                (rest2 (cdr wpr))
-                                (aggs (projs-to-aggs projs nil))
-                                (has-gb (and (not (null rest2)) (not (null (cdr rest2)))
-                                             (equal (up (car rest2)) "GROUP") (equal (up (car (cdr rest2))) "BY"))))
-                           (cond
-                             (has-gb
-                              (match (parse-group-cols (cdr (cdr rest2)) cols nil 0)
-                                ((res/Err e) (res/Err e))
-                                ((res/Ok gpr)
-                                 (let ((gcols (car gpr))
-                                       (rest3 (cdr gpr)))
-                                   (match (build-group-proj-plan projs (build-gcol-map gcols 0 (map)) 0 nil)
-                                     ((res/Err e) (res/Err e))
-                                     ((res/Ok gplan)
-                                      (let* ((grs (group-rows-multi rows1 gcols aggs))
-                                             (out-rows (proj-group-rows grs gplan (len gplan) nil))
-                                             (out-cols (proj-labels projs nil)))
-                                        (if (not (rows-finite-p out-rows))
-                                          (res/Err (SqlBadExpr))
-                                          (finish-order-limit rest3 out-cols out-rows)))))))))
-                             ((not (null aggs))
-                              (match (build-group-proj-plan projs (map) 0 nil)
-                                ((res/Err e) (res/Err e))
-                                ((res/Ok gplan)
-                                 (let* ((grs (group-rows-multi rows1 nil aggs))
-                                        (out-rows (if (null grs)
-                                                    (let ((z0 (init-aggs-loop aggs 0 (vec-make (len aggs) (dbt/DbNull)))))
-                                                      (list z0))
-                                                    (proj-group-rows grs gplan (len gplan) nil)))
+                                  (with-ok jrows (join-tables-equi snap tid1 li tid2 ri max-rows)
+                                    (res/Ok (cons (append c1 c2) (cons jrows rest-j))))))))))
+                       (with-ok rows1 (snap-table-rows snap tid1 max-rows)
+                         (res/Ok (cons c1 (cons rows1 rest0))))))))
+            (with-ok jpr jstep
+              (let* ((cols (car jpr))
+                     (rows0 (car (cdr jpr)))
+                     (rest1 (cdr (cdr jpr))))
+                (with-ok projs (parse-projs raw-items cols nil)
+                  (let ((wstep
+                          (if (and (not (null rest1)) (equal (up (car rest1)) "WHERE"))
+                            (with-ok wpr (parse-where (cdr rest1) cols nil 0)
+                              (res/Ok (cons (filter-rows rows0 (car wpr) nil) (cdr wpr))))
+                            (res/Ok (cons rows0 rest1)))))
+                    (with-ok wpr wstep
+                      (let* ((rows1 (car wpr))
+                             (rest2 (cdr wpr))
+                             (aggs (projs-to-aggs projs nil))
+                             (has-gb (and (not (null rest2)) (not (null (cdr rest2)))
+                                          (equal (up (car rest2)) "GROUP") (equal (up (car (cdr rest2))) "BY"))))
+                        (cond
+                          (has-gb
+                           (with-ok gpr (parse-group-cols (cdr (cdr rest2)) cols nil 0)
+                             (let ((gcols (car gpr))
+                                   (rest3 (cdr gpr)))
+                               (with-ok gplan (build-group-proj-plan projs (build-gcol-map gcols 0 (map)) 0 nil)
+                                 (let* ((grs (group-rows-multi rows1 gcols aggs))
+                                        (out-rows (proj-group-rows grs gplan (len gplan) nil))
                                         (out-cols (proj-labels projs nil)))
                                    (if (not (rows-finite-p out-rows))
                                      (res/Err (SqlBadExpr))
-                                     (finish-order-limit rest2 out-cols out-rows))))))
-                             ((and (fx= (len projs) 1) (fx= (car (cdr (car projs))) -1))
-                              (finish-order-limit rest2 cols rows1))
-                             ((projs-has-star-p projs) (res/Err (SqlBadExpr)))
-                             (t
-                              (let* ((cidxs (proj-plain-cidxs projs nil))
-                                     (out-rows (proj-rows rows1 cidxs (len cidxs) nil))
-                                     (out-cols (proj-labels projs nil)))
-                                (finish-order-limit rest2 out-cols out-rows))))))))))))))))))
+                                     (finish-order-limit rest3 out-cols out-rows)))))))
+                          ((not (null aggs))
+                           (with-ok gplan (build-group-proj-plan projs (map) 0 nil)
+                             (let* ((grs (group-rows-multi rows1 nil aggs))
+                                    (out-rows (if (null grs)
+                                                (let ((z0 (init-aggs-loop aggs 0 (vec-make (len aggs) (dbt/DbNull)))))
+                                                  (list z0))
+                                                (proj-group-rows grs gplan (len gplan) nil)))
+                                    (out-cols (proj-labels projs nil)))
+                               (if (not (rows-finite-p out-rows))
+                                 (res/Err (SqlBadExpr))
+                                 (finish-order-limit rest2 out-cols out-rows)))))
+                          ((and (fx= (len projs) 1) (fx= (car (cdr (car projs))) -1))
+                           (finish-order-limit rest2 cols rows1))
+                          ((projs-has-star-p projs) (res/Err (SqlBadExpr)))
+                          (t
+                           (let* ((cidxs (proj-plain-cidxs projs nil))
+                                  (out-rows (proj-rows rows1 cidxs (len cidxs) nil))
+                                  (out-cols (proj-labels projs nil)))
+                             (finish-order-limit rest2 out-cols out-rows)))))))))))))))
 
   ;; Parse and execute a declarative SQL SELECT query (with optional INNER JOIN, WHERE, multi-col GROUP BY,
   ;; COUNT/SUM/MIN/MAX aggregates, ORDER BY, LIMIT) directly over an immutable AlienDB Mobile snapshot `snap`.
   (def sql-exec-snap ((snap en/DbSnap) (sql str) (max-rows i64)) -> (res/Result SqlResult SqlErr)
     (if (fx> (len sql) (SQL-MAX-QUERY-BYTES))
       (res/Err (SqlBudgetExceeded))
-      (match (tok-sql sql 0 (len sql) nil)
-        ((res/Err e) (res/Err e))
-        ((res/Ok ts)
-         (if (or (null ts) (not (equal (up (car ts)) "SELECT")))
-           (res/Err (SqlParseErr))
-           (match (parse-sel-items (cdr ts) nil nil 0)
-             ((res/Err e) (res/Err e))
-             ((res/Ok spr) (exec-sql-from snap (car spr) (cdr spr) max-rows)))))))))
+      (with-ok ts (tok-sql sql 0 (len sql) nil)
+        (if (or (null ts) (not (equal (up (car ts)) "SELECT")))
+          (res/Err (SqlParseErr))
+          (with-ok spr (parse-sel-items (cdr ts) nil nil 0)
+            (exec-sql-from snap (car spr) (cdr spr) max-rows)))))))
