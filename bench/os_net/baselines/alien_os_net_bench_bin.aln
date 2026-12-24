@@ -340,35 +340,32 @@
            ((dst1 !u8-vec) (u8-vec-copy dst 0 src 0 plen)))
       (s1b-ring-warm st1 req src dst1 plen (fx- rem 1)))))
 
-;; Cold outer batch-timer tail-call partner for Suite 1b (isolates sys-time-ns from the hot inner loop).
-(def- s1b-ring-batch-end ((st !i64-vec) (samps !i64-vec) (req &i64-vec) (src &u8-vec) (dst !u8-vec)
-                          (bidx i64)) -> !i64-vec !io
-  (let* ((dt (fx- (sys-time-ns) (i64-vec-ref samps bidx)))
-         ((s1 !i64-vec) (i64-vec-set samps bidx dt))
-         (nb (fx+ bidx 1)))
-    (if (fx>= nb 2000)
-      (let ((plen (len src)))
-        (if (or (not (fx= (i64-vec-ref st 6) (fx* 21000 plen)))
-                (not (u8-vec-eq-range dst 0 src 0 plen)))
-          (error "s1b delivered_bytes or payload verification mismatch")
-          s1))
-      (s1b-ring-meas st (i64-vec-set s1 nb (sys-time-ns)) req src dst (fxor (fxshl nb 4) 10)))))
-
-;; Measured hot inner loop for Suite 1b zero-alloc provenance loopback ring (2,000 batches x 10 = 20,000 ops).
-;; Zero sys-time-ns calls in this function; u8-vec-set immediately precedes u8-vec-copy so PWF stays proven writable.
+;; Measured loop for Suite 1b with the batch layout of run_size in c_loopback_ring.c: 2,000 timed batches x 10 ops, batch
+;; start `a` in a local. Unlike the noinline C11/Rust steps, the compiler inlines loopback-ring-step-req! here. `state`
+;; packs (batch << 4) | ops-left; the last batch also checks delivered_bytes and the payload.
 (def- s1b-ring-meas ((st !i64-vec) (samps !i64-vec) (req &i64-vec) (src &u8-vec) (dst !u8-vec)
-                     (state i64)) -> !i64-vec !io
-  (if (fx= (fxand state 15) 0)
-    (s1b-ring-batch-end st samps req src dst (fxshr state 4))
-    (let* ((plen (len src))
-           ((st1 !i64-vec) (lb/loopback-ring-step-req! st req plen))
-           ((dst0 !u8-vec) (u8-vec-set dst 0 (fxxor (u8-vec-ref src 0) 255)))
-           ((dst1 !u8-vec) (u8-vec-copy dst0 0 src 0 plen))
-           (last (fx- plen 1)))
-      (if (not (fx= (fxor (fxxor (u8-vec-ref dst1 0) (u8-vec-ref src 0))
-                          (fxxor (u8-vec-ref dst1 last) (u8-vec-ref src last))) 0))
-        (error "s1b payload copy verification failed")
-        (s1b-ring-meas st1 samps req src dst1 (fx- state 1))))))
+                     (state i64) (a i64)) -> !i64-vec !io
+  (let ((plen (len src)))
+    (cond
+      ((or (fx< plen 1) (fx> plen 1600)) (error "s1b payload length out of range"))
+      ((fx= (fxand state 15) 0)
+       (let* ((bidx (fxshr state 4))
+              ((s1 !i64-vec) (i64-vec-set samps bidx (fx- (sys-time-ns) a))))
+         (cond
+           ((fx< bidx 1999) (s1b-ring-meas st s1 req src dst (fx+ state 26) (sys-time-ns)))
+           ((or (not (fx= (i64-vec-ref st 6) (fx* 21000 plen)))
+                (not (u8-vec-eq-range dst 0 src 0 plen)))
+            (error "s1b delivered_bytes or payload verification mismatch"))
+           (t s1))))
+      (t
+       (let* (((st1 !i64-vec) (lb/loopback-ring-step-req! st req plen))
+              ((dst0 !u8-vec) (u8-vec-set dst 0 (fxxor (u8-vec-ref src 0) 255)))
+              ((dst1 !u8-vec) (u8-vec-copy dst0 0 src 0 plen))
+              (last (fx- plen 1)))
+         (if (not (fx= (fxor (fxxor (u8-vec-ref dst1 last) (u8-vec-ref src last))
+                             (fxxor (u8-vec-ref dst1 0) (u8-vec-ref src 0))) 0))
+           (error "s1b payload copy verification failed")
+           (s1b-ring-meas st1 samps req src dst1 (fx- state 1) a)))))))
 
 ;; Benchmark Suite 1b for a given payload length (1,000 warmup + 20,000 measured = 2,000 x 10, matching C11/Rust 1-to-1).
 (def- bench-suite-1b-size ((d0 ds/DualStackState) (plen i64)) -> (map str any) !io
@@ -387,7 +384,7 @@
          ((st1 !i64-vec) (s1b-ring-warm (lb/loopback-ring-init br q 10 9 0 0) req src-v (u8-vec-make 1600 0) plen 1000))
          ((dst0 !u8-vec) (u8-vec-make 1600 0))
          (t0 (sys-time-ns))
-         ((sv !i64-vec) (s1b-ring-meas st1 (i64-vec-set sv0 0 (sys-time-ns)) req src-v dst0 10))
+         ((sv !i64-vec) (s1b-ring-meas st1 sv0 req src-v dst0 10 (sys-time-ns)))
          (tot (fx- (sys-time-ns) t0)))
     (stats-map-batched (i64v->list sv 1999 nil) tot 2000 10 plen)))
 

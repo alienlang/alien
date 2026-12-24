@@ -1097,7 +1097,42 @@
          (r-ovf (xa-try (lambda ()
                           (let* (((v !i64-vec) (make-lb-ring-slot-ex st1 0 0 mx))
                                  (rq (make-lb-req (i64-vec-ref v 7) 1000)))
-                            (lb/loopback-ring-step-req! v rq 1))))))
+                            (lb/loopback-ring-step-req! v rq 1)))))
+         ;; 4. Source foreign HWM 1 (p0 bit 12) over destination 0 is not a fixed point: the step must join it into bit 28.
+         (r-fhwm (xa-try (lambda ()
+                           (let* (((v0 !i64-vec) (make-lb-ring-slot-ex st1 0 0 0))
+                                  (rq (make-lb-req (i64-vec-ref v0 7) 1000))
+                                  (p0 (fxor (i64-vec-ref v0 0) 4096))
+                                  ((v !i64-vec) (lb/loopback-ring-step-req! (i64-vec-set v0 0 p0) rq 64)))
+                             (and (fx= (i64-vec-ref v 0) (fxor p0 268435456)) (fx= (i64-vec-ref v 6) 64))))))
+         ;; Likewise source HWM 1 (p0 bit 8) over destination 0 must be joined into bit 24.
+         (r-hwm (xa-try (lambda ()
+                          (let* (((v0 !i64-vec) (make-lb-ring-slot-ex st1 0 0 0))
+                                 (rq (make-lb-req (i64-vec-ref v0 7) 1000))
+                                 (p0 (fxor (i64-vec-ref v0 0) 256))
+                                 ((v !i64-vec) (lb/loopback-ring-step-req! (i64-vec-set v0 0 p0) rq 64)))
+                            (and (fx= (i64-vec-ref v 0) (fxor p0 16777216)) (fx= (i64-vec-ref v 6) 64))))))
+         ;; A valid p0 with only bit 62 added is outside the 61-bit fixnum range and must be rejected.
+         (r-p0hi (xa-try (lambda ()
+                           (let* (((v !i64-vec) (make-lb-ring-slot-ex st1 0 0 0))
+                                  (rq (make-lb-req (i64-vec-ref v 7) 1000))
+                                  (w (+ (i64-vec-ref v 0) 4611686018427387904)))
+                             (lb/loopback-ring-step-req! (i64-vec-set v 0 w) rq 64)))))
+         ;; 5. Unsigned wraparound: negative or bit-63 qb, plen, prev and p0 words all stay rejected.
+         (bad-p (lambda ((idx i64) (word i64) (n i64)) -> bool
+                  (let ((r (xa-try (lambda ()
+                             (let* (((v !i64-vec) (make-lb-ring-slot-ex st1 0 0 0))
+                                    (rq (make-lb-req (i64-vec-ref v 7) 1000)))
+                               (lb/loopback-ring-step-req! (i64-vec-set v idx word) rq n))))))
+                    (eq (at r 0) 'err))))
+         ;; 6. Destination lease expiring at 5000: accepted through the cold path at 5000, rejected at 5001.
+         (dl-ok (lambda ((ms i64)) -> bool
+                  (let ((r (xa-try (lambda ()
+                             (let* ((q0 (lb/make-loopbackconnqueue 9 1 2 1 2 1 1 0 0 nil nil "1:2:80:80"))
+                                    ((v !i64-vec) (lb/loopback-ring-init st1 q0 1 2 0 5000))
+                                    (rq (make-lb-req (i64-vec-ref v 7) ms)))
+                               (lb/loopback-ring-step-req! v rq 64))))))
+                    (eq (at r 0) 'ok)))))
     (chk (and (eq (at r-fast 0) 'ok) (fx= (at r-fast 1) 64)
               (eq (at r-qb 0) 'ok) (fx= (at r-qb 1) 64)
               (eq (at r-qbedge 0) 'ok) (fx= (at r-qbedge 1) 1)
@@ -1107,8 +1142,14 @@
               (eq (at r-l-exp 0) 'err)
               (eq (at r-sv 0) 'err) (eq (at r-sr 0) 'err)
               (eq (at r-p0 0) 'err) (eq (at r-pbig 0) 'err)
-              (eq (at r-ts 0) 'err) (eq (at r-badk 0) 'err) (eq (at r-ovf 0) 'err))
-         "loopback-ring-step-req! unit tests: fast/qb>0/lease/short/plen/ts>=2^52/key/overflow"
+              (eq (at r-ts 0) 'err) (eq (at r-badk 0) 'err) (eq (at r-ovf 0) 'err)
+              (eq (at r-fhwm 0) 'ok) (eq (at r-fhwm 1) t)
+              (eq (at r-hwm 0) 'ok) (eq (at r-hwm 1) t)
+              (eq (at r-p0hi 0) 'err) (equal (at r-p0hi 1) "loopback-ring-step-fast!: invalid key56 or wide-ID ring")
+              (bad-p 1 -1 64) (bad-p 1 -64 64) (bad-p 1 -64 65536) (bad-p 6 -1 64) (bad-p 6 -64 64)
+              (bad-p 1 0 -1) (bad-p 1 0 (fx- -1 mx)) (bad-p 0 -1 64) (bad-p 0 (fx- -1 mx) 64)
+              (dl-ok 5000) (not (dl-ok 5001)))
+         "loopback-ring-step-req! unit tests: fast/qb>0/lease/short/plen/ts>=2^52/key/overflow/foreign-HWM join/wraparound/dst-lease"
          ok)))
 
 ;; Build a minimal NetBrokerState with one principal (dom 3) and custom slots/counters/ids.

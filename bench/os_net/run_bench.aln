@@ -746,6 +746,45 @@
            (hit (and (f64> a 0.0) (f64> b 0.0) (or (not wins-only) (f64> a b)))))
       (count-ranked (cdr ps) wins-only (if hit (fx+ acc 1) acc)))))
 
+;; Fastest of the two ranked loopback rivals (C11, Rust) at one payload size, or 0 when either is unmeasured.
+(def- best-rival ((c f64) (r f64)) -> f64
+  (cond ((not (and (f64> c 0.0) (f64> r 0.0))) 0.0) ((f64> c r) c) (t r)))
+
+;; Score loopback as one ranked pair won only when Alien beats the fastest rival (b64, b1220) at BOTH payload sizes: a
+;; missing value yields an unmeasured (0 . 0) pair, a 64 B loss or tie yields that pair, else the 1,220 B pair decides.
+(def- loopback-pair ((a64 f64) (b64 f64) (a1220 f64) (b1220 f64)) -> (pair f64 f64)
+  (cond
+    ((not (and (f64> a64 0.0) (f64> b64 0.0) (f64> a1220 0.0) (f64> b1220 0.0))) (cons 0.0 0.0))
+    ((not (f64> a64 b64)) (cons a64 b64))
+    (t (cons a1220 b1220))))
+
+;; Chart badge note naming the loopback sizes Alien does not win outright, or "" when it wins both.
+(def- loopback-wip ((a64 f64) (b64 f64) (a1220 f64) (b1220 f64)) -> str
+  (let ((w64 (f64> a64 b64)) (w1220 (f64> a1220 b1220)))
+    (cond
+      ((and w64 w1220) "")
+      (w1220 "64 B loopback Active WIP")
+      (w64 "1220 B loopback Active WIP")
+      (t "Loopback Active WIP"))))
+
+;; One --check scoring fixture: Alien/C11/Rust at 64 B and 1,220 B must yield the expected win count and badge note.
+(def- loopback-case-ok-p ((v (vec f64)) (want i64) (note str)) -> bool
+  (let ((b64 (best-rival (at v 1) (at v 2))) (b1220 (best-rival (at v 4) (at v 5))))
+    (and (fx= (count-ranked (list (loopback-pair (at v 0) b64 (at v 3) b1220)) t 0) want)
+         (equal (loopback-wip (at v 0) b64 (at v 3) b1220) note))))
+
+;; Fixture guard for --check: win both, then a C11 loss, Rust loss, C11 tie and Rust tie at each size, then missing rivals.
+(def- loopback-score-ok-p () -> bool
+  (let ((n64 "64 B loopback Active WIP") (n1220 "1220 B loopback Active WIP"))
+    (and (loopback-case-ok-p (vec 3.0 1.0 2.0 3.0 2.0 1.0) 1 "")
+         (loopback-case-ok-p (vec 3.0 4.0 2.0 3.0 2.0 1.0) 0 n64) (loopback-case-ok-p (vec 3.0 2.0 4.0 3.0 2.0 1.0) 0 n64)
+         (loopback-case-ok-p (vec 3.0 3.0 2.0 3.0 2.0 1.0) 0 n64) (loopback-case-ok-p (vec 3.0 2.0 3.0 3.0 2.0 1.0) 0 n64)
+         (loopback-case-ok-p (vec 3.0 1.0 2.0 3.0 4.0 1.0) 0 n1220) (loopback-case-ok-p (vec 3.0 1.0 2.0 3.0 2.0 4.0) 0 n1220)
+         (loopback-case-ok-p (vec 3.0 1.0 2.0 3.0 3.0 1.0) 0 n1220) (loopback-case-ok-p (vec 3.0 1.0 2.0 3.0 2.0 3.0) 0 n1220)
+         (loopback-case-ok-p (vec 3.0 4.0 2.0 3.0 4.0 1.0) 0 "Loopback Active WIP")
+         (fx= (count-ranked (list (loopback-pair 3.0 (best-rival 1.0 0.0) 3.0 (best-rival 0.0 1.0))) nil 0) 0)
+         (fx= (count-ranked (list (loopback-pair 3.0 4.0 3.0 2.0)) nil 0) 1))))
+
 ;; Light/Dark SVG palette shared by both os-net panels.
 (struct Pal (bg str) (bdr str) (fg str) (sub str) (trk str) (c-al str) (c-bl str) (c-sl str) (c-box str) (c-bb str))
 
@@ -756,7 +795,8 @@
     (make-pal "#f6f8fa" "#d0d7de" "#1f2328" "#57606a" "#eaeef2" "#0f766e" "#0284c7" "#475569" "#ccfbf1" "#5eead4")))
 
 ;; Render os-net-1-{light,dark}.svg (Suites 1-3: strictly matched 2-bar ranked pairs + standalone reference section).
-(def- render-svg-1 ((dark bool) (a-s1a f64) (lwip-s1a f64) (a-s1b f64) (c-s1b f64)
+(def- render-svg-1 ((dark bool) (a-s1a f64) (lwip-s1a f64) (a-s1b f64) (c-s1b f64) (a-lb64 f64) (c-lb64 f64)
+                    (b-s1b f64) (b-lb64 f64)
                     (a-h1 f64) (g-h1 f64) (a-h1s f64) (c-h1s f64)
                     (a-h2 f64) (c-h2 f64) (a-h3 f64) (c-h3 f64)
                     (a-tls-hs f64) (o-tls-hs-pq f64)
@@ -767,15 +807,16 @@
          (h1-x (if (f64> g-h1 0.0) (fmt2 (f64/ a-h1 g-h1)) "n/a"))
          ;; Strictly matched ranked pairs only (HTTP/3 QPACK is unranked standalone due to static vs Huffman mode).
          (p0a (and (f64> a-s1a 0.0) (f64> lwip-s1a 0.0)))
-         (pairs (list (cons a-s1a lwip-s1a) (cons a-s1b c-s1b) (cons a-h1 g-h1) (cons a-h1s c-h1s) (cons a-h2 c-h2)
+         (pairs (list (cons a-s1a lwip-s1a) (loopback-pair a-lb64 b-lb64 a-s1b b-s1b) (cons a-h1 g-h1) (cons a-h1s c-h1s) (cons a-h2 c-h2)
                       (cons a-tls-seal o-tls-seal) (cons a-tls-rw o-tls-rw) (cons a-q1rtt o-q1rtt)))
          (tot-p (count-ranked pairs nil 0))
+         (wip (loopback-wip a-lb64 b-lb64 a-s1b b-s1b))
          (win-p (count-ranked pairs t 0)))
-    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 894\" width=\"390\" height=\"894\" role=\"img\" aria-label=\"AlienNet v3 Suites 1-3 Throughput\">\n"
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 954\" width=\"390\" height=\"954\" role=\"img\" aria-label=\"AlienNet v3 Suites 1-3 Throughput\">\n"
          "  <title>AlienNet v3 Suites 1-3 Throughput</title>\n"
          "  <desc>Pinned 1-core AlienNet v3 suites with strictly matched 2-bar ranked pairs and unranked standalone references.</desc>\n"
          "  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>\n"
-         "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"890.0\" rx=\"10\" fill=\"" (pal-bg p) "\" stroke=\"" (pal-bdr p) "\" stroke-width=\"1\"/>\n"
+         "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"950.0\" rx=\"10\" fill=\"" (pal-bg p) "\" stroke=\"" (pal-bdr p) "\" stroke-width=\"1\"/>\n"
          "  <text x=\"16.0\" y=\"29.0\" font-size=\"16.5\" font-weight=\"700\" fill=\"" (pal-fg p) "\">AlienNet v3: Ring, Codecs &amp; TLS</text>\n"
          "  <text x=\"16.0\" y=\"48.0\" font-size=\"13.5\" fill=\"" (pal-sub p) "\">Pinned 1-core | 3-round median | Matched pairs</text>\n"
          "  <rect x=\"16.0\" y=\"59.0\" width=\"10.0\" height=\"10.0\" rx=\"2.5\" fill=\"" (pal-c-al p) "\"/>\n"
@@ -792,31 +833,34 @@
                      (cat (fmt-ops a-s1a) " seg/s") a-s1a a-s1a (pal-fg p) (pal-trk p) (pal-c-al p)))
          (svg-bar2 170 "Loopback 1220 B HWM (vs C11 -O3)"
                    (cat (fmt-ops a-s1b) " msg/s") (cat (fmt-ops c-s1b) " msg/s") a-s1b c-s1b (pal-fg p) (pal-sub p) (pal-trk p) (pal-c-al p) (pal-c-sl p))
-         "  <line x1=\"16.0\" y1=\"228.0\" x2=\"370.0\" y2=\"228.0\" stroke=\"" (pal-bdr p) "\" stroke-width=\"1\"/>\n"
-         "  <text x=\"16.0\" y=\"246.0\" font-size=\"16.2\" font-weight=\"700\" fill=\"" (pal-sub p) "\">Suite 2 &amp; 3: Matched Ranked Pairs</text>\n"
-         (svg-bar2 266 "HTTP/1.1 12-Header Codec (vs Go)"
+         (svg-bar2 230 "Loopback 64 B HWM (vs C11 -O3)"
+                   (cat (fmt-ops a-lb64) " msg/s") (cat (fmt-ops c-lb64) " msg/s") a-lb64 c-lb64 (pal-fg p) (pal-sub p) (pal-trk p) (pal-c-al p) (pal-c-sl p))
+         "  <line x1=\"16.0\" y1=\"288.0\" x2=\"370.0\" y2=\"288.0\" stroke=\"" (pal-bdr p) "\" stroke-width=\"1\"/>\n"
+         "  <text x=\"16.0\" y=\"306.0\" font-size=\"16.2\" font-weight=\"700\" fill=\"" (pal-sub p) "\">Suite 2 &amp; 3: Matched Ranked Pairs</text>\n"
+         (svg-bar2 326 "HTTP/1.1 12-Header Codec (vs Go)"
                    (cat (fmt-ops a-h1) " ops/s") (cat (fmt-ops g-h1) " ops/s") a-h1 g-h1 (pal-fg p) (pal-sub p) (pal-trk p) (pal-c-al p) (pal-c-bl p))
-         (svg-bar2 326 "HTTP/1.1 12-Hdr Span Parse (vs llhttp)"
+         (svg-bar2 386 "HTTP/1.1 12-Hdr Span Parse (vs llhttp)"
                    (cat (fmt-ops a-h1s) " ops/s") (cat (fmt-ops c-h1s) " ops/s") a-h1s c-h1s (pal-fg p) (pal-sub p) (pal-trk p) (pal-c-al p) (pal-c-sl p))
-         (svg-bar2 386 "HTTP/2 HPACK Huffman + 16K (vs nghttp2)"
+         (svg-bar2 446 "HTTP/2 HPACK Huffman + 16K (vs nghttp2)"
                    (cat (fmt-ops a-h2) " ops/s") (cat (fmt-ops c-h2) " ops/s") a-h2 c-h2 (pal-fg p) (pal-sub p) (pal-trk p) (pal-c-al p) (pal-c-sl p))
-         (svg-bar2 446 "TLS 1.3 16 KiB Seal-Only (vs OpenSSL)"
+         (svg-bar2 506 "TLS 1.3 16 KiB Seal-Only (vs OpenSSL)"
                    (cat (fmt1 a-tls-seal) " MiB/s") (cat (fmt1 o-tls-seal) " MiB/s") a-tls-seal o-tls-seal (pal-fg p) (pal-sub p) (pal-trk p) (pal-c-al p) (pal-c-sl p))
-         (svg-bar2 506 "TLS 1.3 16 KiB Record Seal + Open"
+         (svg-bar2 566 "TLS 1.3 16 KiB Record Seal + Open"
                    (cat (fmt1 a-tls-rw) " MiB/s") (cat (fmt1 o-tls-rw) " MiB/s") a-tls-rw o-tls-rw (pal-fg p) (pal-sub p) (pal-trk p) (pal-c-al p) (pal-c-sl p))
-         (svg-bar2 566 "QUIC v1 1-RTT 1200B Seal+HP+Open"
+         (svg-bar2 626 "QUIC v1 1-RTT 1200B Seal+HP+Open"
                    (cat (fmt-ops a-q1rtt) " ops/s") (cat (fmt-ops o-q1rtt) " ops/s") a-q1rtt o-q1rtt (pal-fg p) (pal-sub p) (pal-trk p) (pal-c-al p) (pal-c-sl p))
-         "  <line x1=\"16.0\" y1=\"624.0\" x2=\"370.0\" y2=\"624.0\" stroke=\"" (pal-bdr p) "\" stroke-width=\"1\"/>\n"
-         "  <text x=\"16.0\" y=\"642.0\" font-size=\"16.2\" font-weight=\"700\" fill=\"" (pal-sub p) "\">Standalone References (unranked)</text>\n"
-         (svg-bar2 662 "H3 QPACK Static vs ls-qpack Huffman"
+         "  <line x1=\"16.0\" y1=\"684.0\" x2=\"370.0\" y2=\"684.0\" stroke=\"" (pal-bdr p) "\" stroke-width=\"1\"/>\n"
+         "  <text x=\"16.0\" y=\"702.0\" font-size=\"16.2\" font-weight=\"700\" fill=\"" (pal-sub p) "\">Standalone References (unranked)</text>\n"
+         (svg-bar2 722 "H3 QPACK Static vs ls-qpack Huffman"
                    (cat (fmt-ops a-h3) " ops/s") (cat (fmt-ops c-h3) " ops/s") a-h3 c-h3 (pal-fg p) (pal-sub p) (pal-trk p) (pal-c-al p) (pal-c-sl p))
-         (svg-bar1 726 "Alien PQ Client-Only HS (X25519MLKEM768)"
+         (svg-bar1 786 "Alien PQ Client-Only HS (X25519MLKEM768)"
                    (cat (fmt-ops a-tls-hs) " client HS/s (PIN-verified)") a-tls-hs a-tls-hs (pal-fg p) (pal-trk p) (pal-c-al p))
-         (svg-bar1 774 "OpenSSL PQ Client+Server Pair HS"
+         (svg-bar1 834 "OpenSSL PQ Client+Server Pair HS"
                    (cat (fmt-ops o-tls-hs-pq) " pair HS/s (X25519MLKEM768)") o-tls-hs-pq o-tls-hs-pq (pal-fg p) (pal-trk p) (pal-c-sl p))
-         "  <rect x=\"16.0\" y=\"854.0\" width=\"354.0\" height=\"28.0\" rx=\"6\" fill=\"" (pal-c-box p) "\" stroke=\"" (pal-c-bb p) "\" stroke-width=\"0.9\"/>\n"
-         "  <text x=\"193.0\" y=\"873.0\" text-anchor=\"middle\" font-size=\"13.0\" font-weight=\"700\" fill=\"" (pal-c-al p) "\">"
-         (str win-p) "/" (str tot-p) " Ranked #1 | HTTP/1.1 " h1-x "x vs Go</text>\n"
+         "  <rect x=\"16.0\" y=\"914.0\" width=\"354.0\" height=\"28.0\" rx=\"6\" fill=\"" (pal-c-box p) "\" stroke=\"" (pal-c-bb p) "\" stroke-width=\"0.9\"/>\n"
+         "  <text x=\"193.0\" y=\"933.0\" text-anchor=\"middle\" font-size=\"13.0\" font-weight=\"700\" fill=\"" (pal-c-al p) "\">"
+         (str win-p) "/" (str tot-p) " Ranked #1 | "
+         (if (equal wip "") (cat "HTTP/1.1 " h1-x "x vs Go") wip) "</text>\n"
          "</svg>\n")))
 
 ;; Render os-net-2-{light,dark}.svg (Suite 4: Uniform smaps_probe Pss & Wasm Bundles, unranked where unmatched).
@@ -1089,6 +1133,11 @@
          (lwip-s1a (mget-f64 (mget-map lwip-m "seg1220") "ops_per_sec"))
          (a-s1b (mget-f64 (mget-map s1b-m "seg1220") "ops_per_sec"))
          (c-s1b (mget-f64 (mget-map clb-m "seg1220") "ops_per_sec"))
+         (a-lb64 (mget-f64 (mget-map s1b-m "seg64") "ops_per_sec"))
+         (c-lb64 (mget-f64 (mget-map clb-m "seg64") "ops_per_sec"))
+         (rlb-m (ok-row-metrics doc "suite1_packet_and_loopback" "rust_loopback_ring"))
+         (b-s1b (best-rival c-s1b (mget-f64 (mget-map rlb-m "seg1220") "ops_per_sec")))
+         (b-lb64 (best-rival c-lb64 (mget-f64 (mget-map rlb-m "seg64") "ops_per_sec")))
          (a-h1 (mget-f64 (ok-row-metrics doc "suite2_http_codecs" "alien_os_net_http1_codec") "ops_per_sec"))
          (g-h1 (mget-f64 (ok-row-metrics doc "suite2_http_codecs" "go_net_http") "ops_per_sec"))
          (a-h1s (mget-f64 (ok-row-metrics doc "suite2_http_codecs" "alien_os_net_http1_span_parse") "ops_per_sec"))
@@ -1114,8 +1163,8 @@
          (os-pss (mget-i64 (ok-row-metrics doc "suite4_memory_and_size" "c_openssl3_bio_proc") "pss_kb"))
          (wp-gz (mget-i64 (ok-row-metrics doc "suite4_memory_and_size" "T3-Wasm-prod") "bundle_total_gzip_bytes"))
          (wv-gz (mget-i64 (ok-row-metrics doc "suite4_memory_and_size" "T3-Wasm-browser-v2") "bundle_total_gzip_bytes")))
-    (vec (render-svg-1 nil a-s1a lwip-s1a a-s1b c-s1b a-h1 g-h1 a-h1s c-h1s a-h2 c-h2 a-h3 c-h3 a-hs o-hs-pq a-seal o-seal a-rw o-rw a-q1rtt o-q1rtt)
-         (render-svg-1 t a-s1a lwip-s1a a-s1b c-s1b a-h1 g-h1 a-h1s c-h1s a-h2 c-h2 a-h3 c-h3 a-hs o-hs-pq a-seal o-seal a-rw o-rw a-q1rtt o-q1rtt)
+    (vec (render-svg-1 nil a-s1a lwip-s1a a-s1b c-s1b a-lb64 c-lb64 b-s1b b-lb64 a-h1 g-h1 a-h1s c-h1s a-h2 c-h2 a-h3 c-h3 a-hs o-hs-pq a-seal o-seal a-rw o-rw a-q1rtt o-q1rtt)
+         (render-svg-1 t a-s1a lwip-s1a a-s1b c-s1b a-lb64 c-lb64 b-s1b b-lb64 a-h1 g-h1 a-h1s c-h1s a-h2 c-h2 a-h3 c-h3 a-hs o-hs-pq a-seal o-seal a-rw o-rw a-q1rtt o-q1rtt)
          (render-svg-2 nil t1l-pss t1c-pss t2d-pss t2h-pss go-pss os-pss wp-gz wv-gz)
          (render-svg-2 t t1l-pss t1c-pss t2d-pss t2h-pss go-pss os-pss wp-gz wv-gz))))
 
@@ -1315,7 +1364,7 @@
 
 ;; Verify Suite 1b loopback numbers for Alien, C11, and Rust in bench/os_net/README.md match results.json.
 (def- check-readme-s1b-p ((readme str) (doc (map str any))) -> bool !io
-  (and (check-readme-s1b-row-p readme doc "alien_os_net_loopback" "**Alien `os_net_loopback`" "alien loopback")
+  (and (check-readme-s1b-row-p readme doc "alien_os_net_loopback" "**Alien `os.net_loopback`" "alien loopback")
        (check-readme-s1b-row-p readme doc "c_loopback_ring" "**C11 `-O3 -march=native` (`c_loopback_ring.c`" "C11 loopback")
        (check-readme-s1b-row-p readme doc "rust_loopback_ring" "**Rust `-O3 -C target-cpu=native` (`rust_loopback_ring.rs`" "Rust loopback")))
 
@@ -1377,12 +1426,19 @@
       t
       (progn (print-err (cat "[FAIL] --check: Suite 2 README must mark " label " unavailable with zero ops/s or ratio items")) nil))))
 
+;; Extract the "W/N Ranked #1" score text from a rendered os-net-1 SVG badge ("" when the badge is missing).
+(def- ranked-badge ((svg str)) -> str
+  (let ((e (string-find svg " Ranked #1 | " 0)))
+    (if (fx< e 3) "" (sub svg (fx- e 3) (fx+ e 10)))))
+
 ;; Verify checked-in SVGs and bench/os_net/README.md match bench/os_net/results.json (--check).
 (def- run-check-mode () -> i64 (!io !fs-ro)
   (let ((doc (load-scorecard-doc "--check")))
     (if (null doc)
       1
-       (let* ((stale (stale-svgs (svg-names) (render-svgs-from-doc doc) 0))
+       (let* ((svgs (render-svgs-from-doc doc))
+              (stale (stale-svgs (svg-names) svgs 0))
+              (badge (ranked-badge (at svgs 0)))
               (readme (read-file "bench/os_net/README.md"))
               (a-h1 (mget-f64 (ok-row-metrics doc "suite2_http_codecs" "alien_os_net_http1_codec") "ops_per_sec"))
               (g-h1 (mget-f64 (ok-row-metrics doc "suite2_http_codecs" "go_net_http") "ops_per_sec"))
@@ -1394,6 +1450,12 @@
               (o-seal (mget-f64 (ok-row-metrics doc "suite3_tls13_bio" "c_openssl3_bio_record_16k_seal_only") "mib_per_sec"))
               (a-q1 (mget-f64 (ok-row-metrics doc "suite3_tls13_bio" "alien_os_net_quic_1rtt_1200b_seal_open") "mib_per_sec"))
               (ok-s1b (check-readme-s1b-p readme doc))
+              (ok-score (or (loopback-score-ok-p)
+                            (progn (print-err "[FAIL] --check: loopback ranking must require beating C11 and Rust at both 64 B and 1,220 B") nil)))
+              ;; The README score line must carry the same win count as the rendered chart badge.
+              (ok-rank (if (equal badge "")
+                         (progn (print-err "[FAIL] --check: os-net-1 chart has no ranked score badge") nil)
+                         (check-readme-needle readme "ranked score" (cat "Suites 1-3 score: " badge))))
               (ok-r1 (check-readme-needle readme "alien H1 ops/s" (cat (fmt-ops a-h1) " ops/s")))
               (ok-r2 (check-readme-needle readme "go H1 ops/s" (cat (fmt-ops g-h1) " ops/s")))
               (ok-r2s (check-readme-needle readme "alien H1 span ops/s" (cat (fmt-ops a-h1s) " ops/s")))
@@ -1408,7 +1470,7 @@
               (ok-r4 (check-readme-needle readme "openssl TLS seal MiB/s" (cat (fmt1 o-seal) " MiB/s")))
               (ok-r5 (check-readme-needle readme "alien QUIC 1-RTT MiB/s" (cat (fmt1 a-q1) " MiB/s")))
               (ok-s4 (check-readme-s4-p readme doc)))
-         (if (and (null stale) ok-s1b ok-r1 ok-r2 ok-r2s ok-r2c1 ok-r2b ok-r2c ok-r3 ok-r4 ok-r5 ok-s4)
+         (if (and (null stale) ok-s1b ok-score ok-rank ok-r1 ok-r2 ok-r2s ok-r2c1 ok-r2b ok-r2c ok-r3 ok-r4 ok-r5 ok-s4)
            (progn (print "[PASS] bench/os_net/run_bench.aln --check: SVGs and README match results.json") 0)
            (progn (print-stale stale) 1))))))
 
