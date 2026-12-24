@@ -1,0 +1,113 @@
+;;; tests/web/web_ambient_list_shadow_test.aln -- A program's own car and cdr do not disturb
+;;; the HTML markup and builder-program tables. Top-level definitions of a program are ambient:
+;;; they shadow builtins inside imported modules, macro-time code included. web.html builds the
+;;; case clauses of its tag and attribute tables at macro time. This program defines a car and
+;;; a cdr that abort on a list of the table names or codes, so a table walked with either call
+;;; breaks the build ("own car: names"). They are macros because no single typed function
+;;; covers lib/web's lists and pairs.
+;;; Companions: web_ambient_{str,u32,u64,u64lt,fxadd,store}_shadow_test.aln,
+;;; web_ambient_shadow_test.aln.
+;;; Run with:
+;;;   build/alien --lib-dir lib --strict-types -O2 --caps none \
+;;;     --file tests/web/web_ambient_list_shadow_test.aln --run main
+;;;   (also -O1 and --gc-size 65536)
+
+(import web.html :as wh)
+
+;; App-local car: exact, except that it aborts on nil, on a list led by 54 (a tag code) and on
+;; one led by div span, class id or disabled checked (the first names of each table).
+(defmacro car (x)
+  `(let ((x# ,x))
+     (match x#
+       ((cons a# _)
+        (cond ((equal a# 54) (error "own car: codes"))
+              ((or (and (equal a# 'div) (equal (nth 1 x#) 'span))
+                   (and (equal a# 'class) (equal (nth 1 x#) 'id))
+                   (and (equal a# 'disabled) (equal (nth 1 x#) 'checked)))
+               (error "own car: names"))
+              (t a#)))
+       (_ (error "own car: nil")))))
+
+;; App-local cdr: exact, except that it aborts where car does.
+(defmacro cdr (x)
+  `(let ((x# ,x))
+     (match x#
+       ((cons a# b#)
+        (cond ((equal a# 54) (error "own cdr: codes"))
+              ((or (and (equal a# 'div) (equal (nth 1 x#) 'span))
+                   (and (equal a# 'class) (equal (nth 1 x#) 'id))
+                   (and (equal a# 'disabled) (equal (nth 1 x#) 'checked)))
+               (error "own cdr: names"))
+              (t b#)))
+       (_ (error "own cdr: nil")))))
+
+;; Abort unless got equals want, with the label and got.
+(def- chk ((label str) (got str) (want str)) -> bool
+  (if (equal got want) t (error (cat "FAIL web_ambient_list_shadow_test: " label ": " got))))
+
+;; Every allowlisted tag, last code first.
+(def- tags-rev () -> (list sym)
+  '(link meta title body head html tfoot legend fieldset textarea option select h6 h5 h4
+    figcaption figure blockquote time small pre code dd dt dl ol hr br img aside main nav
+    footer header article section form button input label h3 h2 h1 thead tbody table th tr td
+    em strong ul li a p span div))
+
+;; Every allowlisted plain or URL attribute, last code first.
+(def- attrs-rev () -> (list sym)
+  '(poster cite formaction lang content charset loading height width cols rows maxlength step
+    max min scope rowspan colspan autocomplete target rel placeholder role title alt src method
+    action for value name type href id class))
+
+;; Every allowlisted boolean attribute, last name first.
+(def- bools-rev () -> (list sym)
+  '(open autofocus multiple required readonly selected checked disabled))
+
+;; Finished markup of a builder.
+(def- done ((b wh/SafeHtmlBuilder)) -> str (wh/safehtml-bytes (wh/html-sb-finish b)))
+
+;; Tags count down from code k to 0; opened by name and by code, each gives its own markup.
+(def- tag-checks ((xs (list sym)) (k i64)) -> i64
+  (match xs
+    ((cons x rest)
+     (let* ((nm (str x)) (void (wh/html-void-tag-p x))
+            (want (if void (cat "<" nm ">") (cat "<" nm "></" nm ">")))
+            (b (wh/html-sb-open (wh/html-builder-new) x))
+            (prog (cat "o" (wh/html-prog-char k) "e")))
+       (chk (cat "tag code " nm) (str (wh/html-prog-tag-code x)) (str k))
+       (chk (cat "tag by name " nm) (done (if void b (wh/html-sb-close b))) want)
+       (chk (cat "tag by code " nm)
+            (done (wh/html-sb-run (wh/html-builder-new) prog (vec ""))) want)
+       (tag-checks rest (fx- k 1))))
+    (_ k)))
+
+;; Attributes count down from code k to 0; each gives its own markup on a div.
+(def- attr-checks ((xs (list sym)) (k i64)) -> i64
+  (match xs
+    ((cons x rest)
+     (let* ((nm (str x)) (b (wh/html-sb-open (wh/html-builder-new) 'div))
+            (b1 (if (wh/html-url-attr-p x) (wh/html-sb-attr-url b x "/v")
+                  (wh/html-sb-attr b x "/v")))
+            (v (if (or (eq x 'id) (eq x 'name)) "u-/v" "/v")))
+       (chk (cat "attr code " nm) (str (wh/html-prog-attr-code x)) (str k))
+       (chk (cat "attr " nm) (done (wh/html-sb-close b1)) (cat "<div " nm "=\"" v "\"></div>"))
+       (attr-checks rest (fx- k 1))))
+    (_ k)))
+
+;; Boolean attributes give their own markup on a div; counts down from k.
+(def- bool-checks ((xs (list sym)) (k i64)) -> i64
+  (match xs
+    ((cons x rest)
+     (let ((b (wh/html-sb-bool (wh/html-sb-open (wh/html-builder-new) 'div) x t)))
+       (chk (cat "bool " (str x)) (done (wh/html-sb-close b)) (cat "<div " (str x) "></div>"))
+       (bool-checks rest (fx- k 1))))
+    (_ k)))
+
+;; The own car and cdr build and work, and every table is intact and complete.
+(def main () -> str
+  (progn
+    (chk "own car" (str (car (list 7 8))) "7")
+    (chk "own cdr" (str (len (cdr (list 7 8)))) "1")
+    (chk "tag count" (str (tag-checks (tags-rev) 56)) "-1")
+    (chk "attr count" (str (attr-checks (attrs-rev) 34)) "-1")
+    (chk "bool count" (str (bool-checks (bools-rev) 7)) "-1")
+    "PASS web_ambient_list_shadow_test"))

@@ -1,0 +1,59 @@
+;;; tests/web/web_ambient_fxadd_shadow_test.aln -- A program's own fx+ does not renumber the
+;;; HTML builder-program codes. Top-level definitions of a program are ambient: they shadow
+;;; builtins inside imported modules, macro-time code included. The tag and attribute codes of
+;;; web.html are fixed at macro time, so this program defines an fx+ that stops counting at 54:
+;;; numbering with it would repeat code 54 and break the build ("Duplicate case key 54").
+;;; Companions: web_ambient_{str,u32,u64,store}_shadow_test.aln, web_ambient_shadow_test.aln.
+;;; Run with:
+;;;   build/alien --lib-dir lib --strict-types -O2 --caps none \
+;;;     --file tests/web/web_ambient_fxadd_shadow_test.aln --run main
+;;;   (also -O1 and --gc-size 65536)
+
+(import web.html :as wh)
+
+;; App-local add: exact, except that 54 + 1 stays 54.
+(def fx+ ((a i64) (b i64)) -> i64
+  (if (and (fx= a 54) (fx= b 1)) a (fx- a (fx- 0 b))))
+
+;; Abort on the first failing check with its label.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL web_ambient_fxadd_shadow_test: " label))))
+
+;; Every allowlisted tag, last code first.
+(def- tags-rev () -> (list sym)
+  '(link meta title body head html tfoot legend fieldset textarea option select h6 h5 h4
+    figcaption figure blockquote time small pre code dd dt dl ol hr br img aside main nav
+    footer header article section form button input label h3 h2 h1 thead tbody table th tr td
+    em strong ul li a p span div))
+
+;; Every allowlisted plain or URL attribute, last code first.
+(def- attrs-rev () -> (list sym)
+  '(poster cite formaction lang content charset loading height width cols rows maxlength step
+    max min scope rowspan colspan autocomplete target rel placeholder role title alt src method
+    action for value name type href id class))
+
+;; Tags count down from code k to 0, and each code opens its own tag. Code k is written as byte
+;; k + 35 directly: html-prog-char adds with the shadowed fx+.
+(def- tag-checks ((xs (list sym)) (k i64)) -> i64
+  (if (null xs) k
+    (let* ((nm (str (car xs)))
+           (prog (cat "o" (bytes-byte (fx- k -35)) "e"))
+           (b (wh/html-sb-run (wh/html-builder-new) prog (vec ""))))
+      (chk (cat "tag code " nm) (fx= (wh/html-prog-tag-code (car xs)) k))
+      (chk (cat "tag open " nm)
+           (string-eq-at (wh/safehtml-bytes (wh/html-sb-finish b)) 0 (cat "<" nm ">")))
+      (tag-checks (cdr xs) (fx- k 1)))))
+
+;; Attributes count down from code k to 0.
+(def- attr-checks ((xs (list sym)) (k i64)) -> i64
+  (if (null xs) k
+    (progn (chk (cat "attr code " (str (car xs))) (fx= (wh/html-prog-attr-code (car xs)) k))
+           (attr-checks (cdr xs) (fx- k 1)))))
+
+;; The shadowing fx+ is live, and both code tables are intact and complete.
+(def main () -> str
+  (progn
+    (chk "own fx+" (and (fx= (fx+ 3 4) 7) (fx= (fx+ 54 1) 54)))
+    (chk "tag count" (fx= (tag-checks (tags-rev) 56) -1))
+    (chk "attr count" (fx= (attr-checks (attrs-rev) 34) -1))
+    "PASS web_ambient_fxadd_shadow_test"))

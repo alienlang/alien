@@ -150,43 +150,71 @@
   ;; 2b. Static Tag & Attribute Literal Tables (Builder Program Codes)
   ;; ---------------------------------------------------------------------------
 
-  ;; Macro-time list of every allowlisted tag (html-tag-allowed-p), most frequent first so symbol dispatch chains
-  ;; stay short. A tag's position is its builder-program code: append new tags, never reorder.
-  (def- tag-table ()
-    '(div span p a li ul strong em td tr th table tbody thead h1 h2 h3 label input button form section article
-      header footer nav main aside img br hr ol dl dt dd code pre small time blockquote figure figcaption h4 h5 h6
-      select option textarea fieldset legend tfoot html head body title meta link))
+  ;; These tables are literal case dispatch, evaluated at macro time: list walks and arithmetic
+  ;; would call a program's own top-level car, cdr or +, and one match in a macro helper sends
+  ;; every macro of the module through the slow expander.
 
-  ;; Macro-time list of every allowlisted plain (html-attr-allowed-p) and URL (html-url-attr-p) attribute name, most
-  ;; frequent first. Its position is its builder-program code: append new names, never reorder.
-  (def- attr-table ()
-    '(class id href type name value for action method src alt title role placeholder rel target autocomplete
-      colspan rowspan scope min max step maxlength rows cols width height loading charset content lang
-      formaction cite poster))
+  ;; Allowlisted tag (html-tag-allowed-p) with builder-program code i, nil past the last; most
+  ;; frequent first so symbol dispatch chains stay short. Append new tags, never reorder.
+  (def- tag-at (i)
+    (case i
+      (0 'div) (1 'span) (2 'p) (3 'a) (4 'li) (5 'ul) (6 'strong) (7 'em) (8 'td) (9 'tr)
+      (10 'th) (11 'table) (12 'tbody) (13 'thead) (14 'h1) (15 'h2) (16 'h3) (17 'label)
+      (18 'input) (19 'button) (20 'form) (21 'section) (22 'article) (23 'header)
+      (24 'footer) (25 'nav) (26 'main) (27 'aside) (28 'img) (29 'br) (30 'hr) (31 'ol)
+      (32 'dl) (33 'dt) (34 'dd) (35 'code) (36 'pre) (37 'small) (38 'time) (39 'blockquote)
+      (40 'figure) (41 'figcaption) (42 'h4) (43 'h5) (44 'h6) (45 'select) (46 'option)
+      (47 'textarea) (48 'fieldset) (49 'legend) (50 'tfoot) (51 'html) (52 'head) (53 'body)
+      (54 'title) (55 'meta) (56 'link) (else nil)))
 
-  ;; Macro-time list of the allowlisted boolean attributes (html-bool-attr-p).
-  (def- bool-table ()
-    '(disabled checked selected readonly required multiple autofocus open))
+  ;; Allowlisted plain (html-attr-allowed-p) or URL (html-url-attr-p) attribute name with
+  ;; builder-program code i, nil past the last; most frequent first. Append, never reorder.
+  (def- attr-at (i)
+    (case i
+      (0 'class) (1 'id) (2 'href) (3 'type) (4 'name) (5 'value) (6 'for) (7 'action)
+      (8 'method) (9 'src) (10 'alt) (11 'title) (12 'role) (13 'placeholder) (14 'rel)
+      (15 'target) (16 'autocomplete) (17 'colspan) (18 'rowspan) (19 'scope) (20 'min)
+      (21 'max) (22 'step) (23 'maxlength) (24 'rows) (25 'cols) (26 'width) (27 'height)
+      (28 'loading) (29 'charset) (30 'content) (31 'lang) (32 'formaction) (33 'cite)
+      (34 'poster) (else nil)))
 
-  ;; Macro-time case clauses for one table: each name mapped to its literal markup (open, close, lead and bare
-  ;; kinds), to its code (code kind) or, keyed by code, back to the quoted symbol (sym kind).
-  (def- table-clauses (xs i kind)
-    (if (null xs) nil
-      (let ((nm (str (car xs))))
-        (cons (case kind
-                (open (list (car xs) (cat "<" nm)))
-                (open-code (list i (cat "<" nm)))
-                (close (list (car xs) (cat "</" nm ">")))
-                (lead (list (car xs) (cat " " nm "=\"")))
-                (bare (list (car xs) (cat " " nm)))
-                (code (list (car xs) i))
-                (else (list i (list 'quote (car xs)))))
-              (table-clauses (cdr xs) (+ i 1) kind)))))
+  ;; Allowlisted boolean attribute (html-bool-attr-p) number i, nil past the last.
+  (def- bool-at (i)
+    (case i
+      (0 'disabled) (1 'checked) (2 'selected) (3 'readonly) (4 'required) (5 'multiple)
+      (6 'autofocus) (7 'open) (else nil)))
+
+  ;; Successor of code i, nil after the last code of the longest table (tag-at).
+  (def- code-after (i)
+    (case i
+      (0 1) (1 2) (2 3) (3 4) (4 5) (5 6) (6 7) (7 8) (8 9) (9 10) (10 11) (11 12) (12 13)
+      (13 14) (14 15) (15 16) (16 17) (17 18) (18 19) (19 20) (20 21) (21 22) (22 23) (23 24)
+      (24 25) (25 26) (26 27) (27 28) (28 29) (29 30) (30 31) (31 32) (32 33) (33 34) (34 35)
+      (35 36) (36 37) (37 38) (38 39) (39 40) (40 41) (41 42) (42 43) (43 44) (44 45) (45 46)
+      (46 47) (47 48) (48 49) (49 50) (50 51) (51 52) (52 53) (53 54) (54 55) (55 56)
+      (else nil)))
+
+  ;; Macro-time case clauses for one table from code i on: each name mapped to its markup
+  ;; (open, close, lead and bare kinds), to its code (code kind) or, keyed by code, back to the
+  ;; quoted symbol (sym kind).
+  (def- table-clauses (table i kind)
+    (let ((x (case table (tags (tag-at i)) (attrs (attr-at i)) (else (bool-at i)))))
+      (if x
+        (let ((nm (str x)))
+          (cons (case kind
+                  (open (list x (cat "<" nm)))
+                  (open-code (list i (cat "<" nm)))
+                  (close (list x (cat "</" nm ">")))
+                  (lead (list x (cat " " nm "=\"")))
+                  (bare (list x (cat " " nm)))
+                  (code (list x i))
+                  (else (list i (list 'quote x))))
+                (table-clauses table (code-after i) kind)))
+        nil)))
 
   ;; Expand a constant case dispatch over a literal table, so every lookup returns a preallocated literal.
   (defmacro table-case (x table kind dflt)
-    `(case ,x ,@(table-clauses (case table (tags (tag-table)) (attrs (attr-table)) (else (bool-table))) 0 kind)
-       (else ,dflt)))
+    `(case ,x ,@(table-clauses table 0 kind) (else ,dflt)))
 
   ;; "<tag" for an allowlisted tag ("" otherwise), with no allocation (non-acyclic so -O2 keeps one copy).
   (def- tag-open-lit ((tag sym)) -> str
@@ -1791,9 +1819,12 @@
       (let* ((uid (fx+ base i)) (nm (funcall name-fn uid)) (u (funcall url-fn uid))
              ((sb1 !strbuf) (esc/strbuf-push-i64-fast! sb uid))
              ((sb5 !strbuf) (if (or (fx<= (fx* 6 (fx+ (fx+ (string-length nm) (string-length u)) 2)) room) (esc/html-escaped-fit-p u nm room))
-               (let* (((sb3 !strbuf) (esc/strbuf-push-html-text! (strbuf-push-byte! (strbuf-push-u64! sb1 (u64 7238476739762204476)) 62) nm))
-                      ((sb4 !strbuf) (strbuf-push-u16! (strbuf-push-u64! (strbuf-push-u64! sb3 (u64 7238476739762204476)) (u64 7378429356061834302)) 8765)))
-                 (esc/strbuf-push-safe-url! sb4 u))
+               (let* (((sb2 !strbuf)
+                       (strbuf-push-byte! (esc/push-lit64! sb1 7238476739762204476) 62))
+                      ((sb3 !strbuf) (esc/strbuf-push-html-text! sb2 nm))
+                      ((sb4 !strbuf) (esc/push-lit64! sb3 7238476739762204476))
+                      ((sb5 !strbuf) (esc/push-lit64! sb4 7378429356061834302)))
+                 (esc/strbuf-push-safe-url! (strbuf-push-u16! sb5 8765) u))
                (strbuf-push-str! sb1 "</td><td></td><td><a href=\"#blocked-url"))))
         (table-rows-safe-loop (fx+ i 1) end rows base name-fn url-fn tail-mid tail-last room
           (strbuf-push-str! sb5 (if (fx< (fx+ i 1) rows) tail-mid tail-last))))))

@@ -1,0 +1,82 @@
+;;; tests/web/web_ambient_u64lt_shadow_test.aln -- A program's own u64< does not open the
+;;; request-target or URL gates. Top-level definitions of a program are ambient: they shadow
+;;; builtins inside imported modules. The 8-byte validators of lib/web test a mask for zero
+;;; with u64=; (u64< mask 1) reads the same but would hand the verdict to this program, whose
+;;; u64< is wrong on every such call: false for 0, true for any other first word. Hostile bytes
+;;; at every position, with and without a leading '?', must match a byte-by-byte spec.
+;;; Companions: web_ambient_{str,u32,u64,list,fxadd,store}_shadow_test.aln,
+;;; web_ambient_shadow_test.aln.
+;;; Run with:
+;;;   build/alien --lib-dir lib --strict-types -O2 --caps none \
+;;;     --file tests/web/web_ambient_u64lt_shadow_test.aln --run main
+;;;   (also -O1 and --gc-size 65536)
+
+(import web.html_escape :as esc)
+(import web.types :as wt)
+(import web.h1 :as h1)
+
+;; App-local u64<: true unless a is 0, so a zero test written (u64< m 1) or (u64< 0 m) inverts.
+(def u64< ((a int) (b int)) -> bool (not (u64= a 0)))
+
+;; Abort on the first failing check with its label.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL web_ambient_u64lt_shadow_test: " label))))
+
+;; Spec request target s[i..end) without '%': -2 invalid, -1 no '?', else the first '?' index.
+(def- spec-vt ((s str) (i i64) (end i64) (q i64)) -> i64
+  (if (fx>= i end) q
+    (let ((b (byte s i)))
+      (cond ((fx= b 63) (spec-vt s (fx+ i 1) end (if (fx< q 0) i q)))
+            ((or (fx< b 33) (fx> b 126) (fx= b 35)) -2)
+            (t (spec-vt s (fx+ i 1) end q))))))
+
+;; Hostile or special byte number k (0..7): SP, LF, NUL, '#', DEL, 0x80, 0xFF, '?'.
+(def- special ((k i64)) -> str
+  (bytes-byte (case k (0 32) (1 10) (2 0) (3 35) (4 127) (5 128) (6 255) (else 63))))
+
+;; Fast GET builder result for target tg: its path length, or -2 when it declines.
+(def- fast-get ((tg str) (tail str) (base wt/WebReq)) -> i64
+  (let* ((raw (cat "GET " tg tail))
+         (r (h1/try-fast-get-req-base raw (len raw) 65536 tail (len tail) base)))
+    (if (null r) -2 (len (wt/webreq-path r)))))
+
+;; Special byte k at every position j of "/" or "/?" (lead bytes) + filler, n bytes long.
+(def- target-sweep ((lead str) (n i64) (j i64) (k i64) (fill str) (tail str) (base wt/WebReq)
+                    (cnt i64)) -> i64
+  (cond
+    ((fx> n 60) cnt)
+    ((fx>= j n) (target-sweep lead (fx+ n 1) (len lead) 0 fill tail base cnt))
+    ((fx> k 7) (target-sweep lead n (fx+ j 1) 0 fill tail base cnt))
+    (t (let* ((tg (cat lead (sub fill (len lead) j) (special k) (sub fill (fx+ j 1) n)))
+              (want (spec-vt tg 0 n -1))
+              (lbl (cat " " lead " n=" (str n) " j=" (str j) " k=" (str k))))
+         (chk (cat "target" lbl) (fx= (h1/valid-target-split tg 0 0 n) want))
+         (chk (cat "fast" lbl) (fx= (fast-get tg tail base) (if (fx= want -1) n want)))
+         (target-sweep lead n j (fx+ k 1) fill tail base (fx+ cnt 2))))))
+
+;; Special byte k at every position j of n filler bytes behind "https://" or "/".
+(def- url-sweep ((pfx str) (n i64) (j i64) (k i64) (fill str) (cnt i64)) -> i64
+  (cond
+    ((fx> n 26) cnt)
+    ((fx>= j n) (url-sweep pfx (fx+ n 1) 0 0 fill cnt))
+    ((fx> k 7) (url-sweep pfx n (fx+ j 1) 0 fill cnt))
+    (t (let* ((u (cat pfx (sub fill 0 j) (special k) (sub fill (fx+ j 1) n)))
+              (got (strbuf-to-str (esc/strbuf-push-safe-url! (strbuf-new 16) u))))
+         (chk (cat "url " pfx " n=" (str n) " j=" (str j) " k=" (str k))
+              (equal got (esc/html-escape-text (esc/html-safe-url u))))
+         (url-sweep pfx n j (fx+ k 1) fill (fx+ cnt 1))))))
+
+;; Witnesses first, then the sweeps.
+(def main () -> str
+  (let* ((fill "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-._~")
+         (tail " HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n")
+         (base (wt/make-webreq (wt/ProtoH1) "GET" "" "" "example.com" nil (vec) (wt/ReqEmpty)
+                 "" "" 0 "rid")))
+    (chk "own u64<" (and (not (u64< 0 1)) (u64< 5 1)))
+    (chk "sp behind '?'" (fx= (h1/valid-target-split "/?abcdefghij klmnop" 0 0 19) -2))
+    (chk "fast sp" (fx= (fast-get "/abcdef g/zz" tail base) -2))
+    (let* ((c0 (target-sweep "/" 2 1 0 fill tail base 0))
+           (c1 (target-sweep "/?" 3 2 0 fill tail base c0))
+           (c2 (url-sweep "https://" 1 0 0 fill c1))
+           (c3 (url-sweep "/" 1 0 0 fill c2)))
+      (cat "PASS web_ambient_u64lt_shadow_test (" (str (fx+ c3 3)) " checks)"))))
