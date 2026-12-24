@@ -604,7 +604,7 @@
                    (let (((b1 !u8-vec) (u8-vec-set-u32 buf op (fxor 238 (fxshl d 8)))))
                      (scan-enc-fast! s ec ec 32 flim olim (fx+ op 6)
                        (u8-vec-set-u32 b1 (fx+ op 3) (fxor (fx- (fxshl (fx- k 60) 2) 2) (fxshl d 8))))))))))))
-      ((or (fx< p 1) (fx> p flim)) (exit-snap! buf p lit op 0))
+      ((or (fx< p 0) (fx> p flim)) (exit-snap! buf p lit op 0))
       (t
        (let* ((w64 (bytes-u64-at s p))
               (toff (snap-hash-u64 w64))
@@ -653,7 +653,7 @@
       (if (and (fx>= sn 64) (fx>= un 16576)
                (fx>= flim 1) (fx< flim 268435456) (fx<= flim (fx- sn 64))
                (fx>= olim 16448) (fx< olim 268435456) (fx<= olim (fx- un 128))
-               (fx>= p 1) (fx<= p flim) (fx>= lit 0) (fx<= lit flim) (fx>= op 16448) (fx<= op olim))
+               (fx>= p 0) (fx<= p flim) (fx>= lit 0) (fx<= lit flim) (fx>= op 16448) (fx<= op olim))
         (scan-enc-fast! s p lit 32 flim olim op buf)
         (exit-snap! buf p lit op 0))))
 
@@ -678,7 +678,7 @@
     (let ((lim4 (fx- end 4)))
       (cond
         ((fx> p lim4) (finish-snap! s lit end op buf))
-        ((and (fx>= p 1) (fx<= p flim))
+        ((and (fx>= p 0) (fx<= p flim))
          (let* ((olim (fx- (u8-vec-len buf) 128))
                 ((b1 !u8-vec) (if (fx<= op olim) (enter-snap-enc! s p lit flim olim op buf) (exit-snap! buf p lit op 0)))
                 (p1 (u8-vec-u32-at b1 16384))
@@ -739,7 +739,7 @@
         ((fx= n 0) (r/Ok (bytes-byte 0)))
         (t
          (let* ((init (if (fx<= n 4096) (fx+ 32 (fx+ n (fxshr n 5)))
-                        (let ((est (fx+ 32768 (fxshr n 3))))
+                        (let ((est (fx+ 32768 (fx+ (fxshr n 2) (fxshr n 4)))))
                           (if (fx> est 16777216) 16777216 est))))
                 (hl (uvar-len n))
                 ((b0 !u8-vec) (write-uvar! (u8-vec-make (fx+ init 16576) 0) 16448 n)))

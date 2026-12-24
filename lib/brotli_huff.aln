@@ -949,15 +949,15 @@
       (read-cmodes-loop (i32-vec-make n 0) st (br-safe-slen st) 0 n
                         (brbits-pos st) (brbits-bb st) (brbits-bc st) (brbits-work st))))
 
-  ;; Forward 8-byte word copy loop (valid whenever dst-i - src-i >= 8, including overlapping matches).
+  ;; Forward 8-byte word copy loop using unboxed u8-vec-copy (0 BigInt alloc, valid whenever dst-i - src-i >= 8).
   (def- copy-fwd-u64 ((out !u8-vec) (src-i i64) (dst-i i64) (rem i64)) -> !u8-vec
     (cond
       ((fx>= rem 16)
-       (let* (((o0 !u8-vec) (u8-vec-set-u64 out dst-i (u8-vec-u64-at out src-i)))
-              ((o1 !u8-vec) (u8-vec-set-u64 o0 (fx+ dst-i 8) (u8-vec-u64-at o0 (fx+ src-i 8)))))
+       (let* (((o0 !u8-vec) (u8-vec-copy out dst-i out src-i 8))
+              ((o1 !u8-vec) (u8-vec-copy o0 (fx+ dst-i 8) o0 (fx+ src-i 8) 8)))
          (copy-fwd-u64 o1 (fx+ src-i 16) (fx+ dst-i 16) (fx- rem 16))))
       ((fx>= rem 8)
-       (copy-fwd-u64 (u8-vec-set-u64 out dst-i (u8-vec-u64-at out src-i)) (fx+ src-i 8) (fx+ dst-i 8) (fx- rem 8)))
+       (copy-fwd-u64 (u8-vec-copy out dst-i out src-i 8) (fx+ src-i 8) (fx+ dst-i 8) (fx- rem 8)))
       ((fx>= rem 4)
        (copy-fwd-u64 (u8-vec-set-u32 out dst-i (u8-vec-u32-at out src-i)) (fx+ src-i 4) (fx+ dst-i 4) (fx- rem 4)))
       ((fx>= rem 2)
@@ -965,6 +965,12 @@
          (if (fx= rem 3) (u8-vec-set o0 (fx+ dst-i 2) (u8-vec-ref o0 (fx+ src-i 2))) o0)))
       ((fx= rem 1) (u8-vec-set out dst-i (u8-vec-ref out src-i)))
       (t out)))
+
+  ;; Doubling SIMD copy for long overlapping backrefs (span >= 16, rem >= 64) using AVX2 u8-vec-copy.
+  (def- copy-overlap-dbl ((out !u8-vec) (dst-i i64) (span i64) (rem i64)) -> !u8-vec
+    (if (fx<= rem 0) out
+      (let ((k (if (fx< rem span) rem span)))
+        (copy-overlap-dbl (u8-vec-copy out dst-i out (fx- dst-i span) k) (fx+ dst-i k) (fxshl span 1) (fx- rem k)))))
 
   ;; Forward 4-byte word copy loop (valid whenever dst-i - src-i >= 4, including overlapping matches).
   (def- copy-fwd-u32 ((out !u8-vec) (src-i i64) (dst-i i64) (rem i64)) -> !u8-vec
@@ -1011,6 +1017,9 @@
       (cond
         ((or (fx<= rem 0) (fx< src-i 0) (fx<= dist 0) (fx> dst-i olen) (fx> rem (fx- olen dst-i)))
          out)
+        ((fx>= dist rem) (u8-vec-copy out dst-i out src-i rem))
+        ((and (fx>= dist 16) (fx>= rem 64))
+         (copy-overlap-dbl (u8-vec-copy out dst-i out src-i dist) (fx+ dst-i dist) (fxshl dist 1) (fx- rem dist)))
         ((fx>= dist 8) (copy-fwd-u64 out src-i dst-i rem))
         ((fx>= dist 4) (copy-fwd-u32 out src-i dst-i rem))
         ((fx= dist 1) (u8-vec-fill out dst-i rem (u8-vec-ref out src-i)))
