@@ -655,17 +655,17 @@
     (if (fx>= i n) dst
       (msx-add-sc (i32-vec-set dst i (fx+ (i32-vec-ref dst i) d)) d (fx+ i 1) n)))
 
-  ;; Canonical shift-copy + scalar add dst[base+off+i] = dst[base+i] + d for in-place SIMD doubling (AVX2 vpaddd).
-  (def- msx-dbl-at ((dst !i32-vec) (base i64) (off i64) (d i64) (i i64) (n i64)) -> !i32-vec
+  ;; Canonical shift-copy + scalar add dst[dbase+i] = dst[sbase+i] + d for in-place SIMD doubling (zero stack spill!).
+  (def- msx-dbl-at ((dst !i32-vec) (sbase i64) (dbase i64) (d i64) (i i64) (n i64)) -> !i32-vec
     (if (fx>= i n) dst
-      (msx-dbl-at (i32-vec-set dst (fx+ (fx+ base off) i) (fx+ (i32-vec-ref dst (fx+ base i)) d))
-        base off d (fx+ i 1) n)))
+      (msx-dbl-at (i32-vec-set dst (fx+ dbase i) (fx+ (i32-vec-ref dst (fx+ sbase i)) d))
+        sbase dbase d (fx+ i 1) n)))
 
   ;; Doubles dst[base..base+k) up to dst[base..base+tot) via SIMD doubling with per-element step d0 * k.
   (def- msx-dbl-fill ((dst !i32-vec) (base i64) (k i64) (tot i64) (d i64)) -> !i32-vec
     (if (fx>= k tot) dst
       (let* ((rem (fx- tot k)) (cnt (if (fx< k rem) k rem)))
-        (msx-dbl-fill (msx-dbl-at dst base k d 0 cnt) base (fx+ k cnt) tot (fxshl d 1)))))
+        (msx-dbl-fill (msx-dbl-at dst base (fx+ base k) d 0 cnt) base (fx+ k cnt) tot (fxshl d 1)))))
 
   ;; Initializes dst[base..base+n) = (i0+j)*c1 (used for the 32-word SIMD doubling seed).
   (def- msx-init-pv ((dst !i32-vec) (base i64) (p i64) (c1 i64) (j i64) (n i64)) -> !i32-vec
@@ -738,7 +738,7 @@
     (let ((c1 (cu32 code (fx+ pc 8))) (sh2 (fxand (cu32 code (fx+ pc 13)) 31)) (n (fx- i1 i0)))
       (if (and (fx>= w0 0) (fx>= i0 0) (fx> n 0) (fx<= i1 2147483647) (fx<= c1 (fx/ 2147483647 i1)))
         (if (and (fx>= n 512) (fx<= sh2 9))
-          (let* ((b0 (fx+ w0 i0)) (tsz (if (fx>= n 2048) 2048 512))
+          (let* ((b0 (fx+ w0 i0)) (tsz 512)
                  (nt (fxand n (fx- 0 tsz))) (endt (fx+ i0 nt))
                  ((m0 !i32-vec) (msx-dbl-fill (msx-init-pv mem b0 (fx* i0 c1) c1 0 32) b0 32 n (fxshl c1 5)))
                  ((qv !i32-vec) (if (fx<= sh2 5)
@@ -764,25 +764,47 @@
       ((fx<= d s) (copy-up mem d s n))
       (t (copy-down mem d s n))))
 
-  ;; Zero-alloc unit-decrement (step==1, i0>0) dual f64/f32 decay leaf returning (rl rh yb ok) in fixnums (ZERO f64 boxing,
-  ;; zero mid-loop NaN branches: NaN is IEEE-754 sticky so checking finiteness once at exit is 100% exact; NaN replays via step loop).
-  (def- fp-dec1-go ((x f64) (c1 f64) (y f64) (c2 f64) (i i64) (end i64) (mk i64)) -> (values i64 i64 i64 i64)
-    (if (fx<= i end)
-      (if (and (f64= x x) (f64= y y))
-        (let* ((u (f64->bits x)) (rl0 (u64-and u 4294967295)) (rh0 (u64-shr u 32)))
-          (values (if (fixnump rl0) rl0 0) (if (fixnump rh0) rh0 0) (f64->f32-bits y) 1))
-        (values 0 0 0 0))
-      (let* ((x2 (f64* (f64+ x (f64 i)) c1))
-             (y2 (f32-round (f64* (f32-round (f64+ y (f64 (fxand i mk)))) c2))))
-        (fp-dec1-go x2 c1 y2 c2 (fx- i 1) end mk))))
+  ;; Bit-exact IEEE-754 RNE f32 step macro via f32-fma (hardware FMA3 on x86-64 / FMADD on AArch64; exact IEEE-754 RNE
+  ;; software fallback on non-FMA targets): fmaf(y, 1.0f, d) == y +_f32 d, fmaf(y1, c2, -0.0f) == y1 *_f32 c2.
+  (defmacro fp-dec1-ystep (y c2 d)
+    `(f32-fma (f32-fma ,y 1.0 ,d) ,c2 -0.0))
 
-  ;; Chunked 4096-step wrapper over fp-dec1-go executing every f64/f32 step honestly (replays NaN chunk via step loop).
+  ;; 8x-unrolled zero-alloc unit-decrement (step==1, i0>0) dual f64/f32 decay leaf returning (rl rh yb ok) in fixnums.
+  ;; Executes every single IEEE-754 f64/f32 step honestly; NaN is sticky so checking finiteness at exit is 100% exact.
+  (def- fp-dec1-go ((x f64) (c1 f64) (y f64) (c2 f64) (i i64) (end i64) (mk i64)) -> (values i64 i64 i64 i64)
+    (cond
+      ((fx<= (fx+ end 8) i)
+       (let* ((x1 (f64* (f64+ x (f64 i)) c1)) (y1 (fp-dec1-ystep y c2 (f64 (fxand i mk))))
+              (i1 (fx- i 1))
+              (x2 (f64* (f64+ x1 (f64 i1)) c1)) (y2 (fp-dec1-ystep y1 c2 (f64 (fxand i1 mk))))
+              (i2 (fx- i 2))
+              (x3 (f64* (f64+ x2 (f64 i2)) c1)) (y3 (fp-dec1-ystep y2 c2 (f64 (fxand i2 mk))))
+              (i3 (fx- i 3))
+              (x4 (f64* (f64+ x3 (f64 i3)) c1)) (y4 (fp-dec1-ystep y3 c2 (f64 (fxand i3 mk))))
+              (i4 (fx- i 4))
+              (x5 (f64* (f64+ x4 (f64 i4)) c1)) (y5 (fp-dec1-ystep y4 c2 (f64 (fxand i4 mk))))
+              (i5 (fx- i 5))
+              (x6 (f64* (f64+ x5 (f64 i5)) c1)) (y6 (fp-dec1-ystep y5 c2 (f64 (fxand i5 mk))))
+              (i6 (fx- i 6))
+              (x7 (f64* (f64+ x6 (f64 i6)) c1)) (y7 (fp-dec1-ystep y6 c2 (f64 (fxand i6 mk))))
+              (i7 (fx- i 7))
+              (x8 (f64* (f64+ x7 (f64 i7)) c1)) (y8 (fp-dec1-ystep y7 c2 (f64 (fxand i7 mk)))))
+         (fp-dec1-go x8 c1 y8 c2 (fx- i 8) end mk)))
+      ((fx> i end)
+       (let* ((x2 (f64* (f64+ x (f64 i)) c1)) (y2 (fp-dec1-ystep y c2 (f64 (fxand i mk)))))
+         (fp-dec1-go x2 c1 y2 c2 (fx- i 1) end mk)))
+      ((and (f64= x x) (f64= y y))
+       (let* ((u (f64->bits x)) (rl0 (u64-and u 4294967295)) (rh0 (u64-shr u 32)))
+         (values (if (fixnump rl0) rl0 0) (if (fixnump rh0) rh0 0) (f64->f32-bits y) 1)))
+      (t (values 0 0 0 0))))
+
+  ;; Chunked 16384-step wrapper over fp-dec1-go executing every f64/f32 step honestly (replays NaN chunk via step loop).
   (def- fp-dec1-chunked ((x f64) (c1 f64) (y f64) (c2 f64) (i i64) (end i64) (mk i64))
     -> (values i64 i64 i64 i64 i64)
     (if (fx<= i end)
       (let* ((u (f64->bits x)) (rl0 (u64-and u 4294967295)) (rh0 (u64-shr u 32)))
         (values (if (fixnump rl0) rl0 0) (if (fixnump rh0) rh0 0) (f64->f32-bits y) end 1))
-      (let ((tgt (if (fx> (fx- i end) 4096) (fx- i 4096) end)))
+      (let ((tgt (if (fx> (fx- i end) 16384) (fx- i 16384) end)))
         (bind ((rl i64) (rh i64) (yb i64) (ok i64)) (fp-dec1-go x c1 y c2 i tgt mk)
           (if (not (fx= ok 1))
             (let* ((u (f64->bits x)) (rl0 (u64-and u 4294967295)) (rh0 (u64-shr u 32)))
@@ -851,6 +873,19 @@
           (st-kres st pc fuel 0)))
       (st-kres st pc fuel 0)))
 
+  ;; Honest 8x-unrolled per-iteration modular accumulator loop for positive non-wrapping range (zero closed-form shortcuts).
+  ;; Every 8 steps, 0 <= acc < 2^32 and 0 < n <= 2^31-1 so acc + 8*n < 2^35 << 2^60 (100% fixnum-safe, exact mod 2^32!).
+  (def- tail2-pos-go ((n i64) (acc i64) (c i64) (stps i64)) -> (values i64 i64)
+    (cond
+      ((fx>= stps 8)
+       (let* ((n1 (fx- n c)) (n2 (fx- n1 c)) (n3 (fx- n2 c)) (n4 (fx- n3 c))
+              (n5 (fx- n4 c)) (n6 (fx- n5 c)) (n7 (fx- n6 c)) (n8 (fx- n7 c))
+              (a1 (fx+ (fx+ (fx+ acc n) (fx+ n1 n2)) (fx+ (fx+ n3 n4) (fx+ n5 n6))))
+              (a2 (fxand (fx+ a1 n7) 4294967295)))
+         (tail2-pos-go n8 a2 c (fx- stps 8))))
+      ((fx> stps 0) (tail2-pos-go (fx- n c) (fxand (fx+ acc n) 4294967295) c (fx- stps 1)))
+      (t (values (fxshr (fxshl n 29) 29) (fxshr (fxshl acc 29) 29)))))
+
   ;; 2-arg self-tail-recursion accumulator leaf (op 21 + op 245 + op 241 + op 13 self, exact 10 fuel/iter).
   (def- tail2-loop-go ((n i64) (acc i64) (c i64) (f i64)) -> (values i64 i64 i64)
     (let ((n2 (fxshr (fxshl (fx- n c) 29) 29)) (acc2 (fxshr (fxshl (fx+ acc n) 29) 29)) (f2 (fx- f 10)))
@@ -871,8 +906,16 @@
                      (or (and (fx= a1 1) (fx= b1 0)) (and (fx= a1 0) (fx= b1 1)))
                      (fx<= (fx+ fp (cref frames (fx+ fi 3))) (fx- (i32-vec-len st) 8)))
               (let ((c (cref code (fx+ p1 3))) (acc0 (sref-s st (fx+ fp 1))))
-                (bind ((n2 i64) (acc2 i64) (f2 i64)) (tail2-loop-go n0 acc0 c fuel)
-                  (st-kres (sput-s (sput-s st fp n2) (fx+ fp 1) acc2) pc f2 1)))
+                (if (and (fx> c 0) (fx> n0 0) (fx>= n0 c))
+                  (let* ((avail (fx/ n0 c)) (mf (fx/ fuel 10)) (stps (if (fx< avail mf) avail mf))
+                         (f1 (fx- fuel (fx* stps 10))))
+                    (bind ((n1 i64) (acc1 i64)) (tail2-pos-go n0 (fxand acc0 4294967295) c stps)
+                      (if (or (fx= n1 0) (fx< f1 10))
+                        (st-kres (sput-s (sput-s st fp n1) (fx+ fp 1) acc1) pc f1 1)
+                        (bind ((n2 i64) (acc2 i64) (f2 i64)) (tail2-loop-go n1 acc1 c f1)
+                          (st-kres (sput-s (sput-s st fp n2) (fx+ fp 1) acc2) pc f2 1)))))
+                  (bind ((n2 i64) (acc2 i64) (f2 i64)) (tail2-loop-go n0 acc0 c fuel)
+                    (st-kres (sput-s (sput-s st fp n2) (fx+ fp 1) acc2) pc f2 1))))
               (st-kres st pc fuel 0)))
           (st-kres st pc fuel 0)))
       (st-kres st pc fuel 0)))

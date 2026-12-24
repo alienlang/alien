@@ -49,33 +49,29 @@
   (defmacro u64-fx-ets (x)
     `(let ((u# ,x)) (if (fixnump u#) (fx+ u# 0) 0)))
 
-  ;; Accumulate decimal digits with 8-digit & 4-digit Lemire SWAR fast paths and zero-div overflow check; nil on bad input.
+  ;; Accumulate decimal digits with single-branch 8-digit & 4-digit Lemire SWAR fast paths and zero-div overflow check.
   (def- parse-digits ((s str) (i i64) (n i64) (acc i64)) -> (? i64)
     (cond
       ((fx>= i n) acc)
       ((and (fx<= (fx+ i 8) n) (fx< acc 11529215046))
-       (let ((w (bytes-u64-at s i)))
-         (if (not (u64= (u64-and w 17361641481138401520) 3472328296227680304))
+       (let* ((w (bytes-u64-at s i))
+              (d (u64-xor w 3472328296227680304)))
+         (if (not (u64= (u64-and (u64-or d (u64+ d 434041037028460038)) 17361641481138401520) 0))
            nil
-           (let ((d (u64-xor w 3472328296227680304)))
-             (if (not (u64= (u64-and (u64+ d 434041037028460038) 1157442765409226768) 0))
-               nil
-               (let* ((p1 (u64+ (u64* (u64-and d 71777214294589695) 10)
-                                (u64-and (u64-shr d 8) 71777214294589695)))
-                      (p2 (u64+ (u64* (u64-and p1 281470681808895) 100)
-                                (u64-and (u64-shr p1 16) 281470681808895)))
-                      (v8 (u64-fx-ets (u64+ (u64* (u64-and p2 4294967295) 10000) (u64-shr p2 32)))))
-                 (parse-digits s (fx+ i 8) n (fx+ (fx* acc 100000000) v8))))))))
+           (let* ((p1 (u64+ (u64* (u64-and d 71777214294589695) 10)
+                            (u64-and (u64-shr d 8) 71777214294589695)))
+                  (p2 (u64+ (u64* (u64-and p1 281470681808895) 100)
+                            (u64-and (u64-shr p1 16) 281470681808895)))
+                  (v8 (u64-fx-ets (u64-and (u64+ (u64* (u64-and p2 4294967295) 10000) (u64-shr p2 32)) 134217727))))
+             (parse-digits s (fx+ i 8) n (fx+ (fx* acc 100000000) v8))))))
       ((and (fx<= (fx+ i 4) n) (fx< acc 115292150460684))
-       (let ((w (bytes-u32-at s i)))
-         (if (not (fx= (fxand w 4042322160) 808464432))
+       (let* ((w (bytes-u32-at s i))
+              (d (fxxor w 808464432)))
+         (if (not (fx= (fxand (fxor d (fx+ d 101058054)) 4042322160) 0))
            nil
-           (let ((d (fxxor w 808464432)))
-             (if (not (fx= (fxand (fx+ d 101058054) 269488144) 0))
-               nil
-               (let* ((p1 (fx+ (fx* (fxand d 16711935) 10) (fxand (fxshr d 8) 16711935)))
-                      (v4 (fx+ (fx* (fxand p1 65535) 100) (fxshr p1 16))))
-                 (parse-digits s (fx+ i 4) n (fx+ (fx* acc 10000) v4))))))))
+           (let* ((p1 (fx+ (fx* (fxand d 16711935) 10) (fxand (fxshr d 8) 16711935)))
+                  (v4 (fx+ (fx* (fxand p1 65535) 100) (fxshr p1 16))))
+             (parse-digits s (fx+ i 4) n (fx+ (fx* acc 10000) v4))))))
       (t
        (let ((b (byte s i)))
          (if (or (fx< b 48) (fx> b 57))
@@ -130,14 +126,14 @@
   ;; Keyed 2-Round 61-Bit SplitMix Hash & 2-Cycle Lemire Fastrange
   ;; ---------------------------------------------------------------------------
 
-  ;; Inline keyed 2-round 61-bit SplitMix permutation (zero call overhead in i64t/strt hot loops).
+  ;; Inline keyed 2-round 61-bit SplitMix permutation in unboxed u64 (bit-exact with 61-bit fx, zero intermediate tag shifts!).
   (defmacro splitmix61-seeded-m (x seed)
     `(let* ((sd# ,seed) (m# 1152921504606846975)
             (s# (fx+ (fxxor ,x sd#) 712545724962285505))
-            (a# (fxand (fxxor s# (fxshr s# 30)) m#))
-            (b# (fxand (fx* a# 1105712113983612345) m#))
-            (c# (fxand (fx* (fxxor (fxxor b# (fxshr b# 27)) sd#) 346858237876965867) m#)))
-       (fxxor c# (fxshr c# 31))))
+            (a# (u64-and (u64+ (fxxor s# (fxshr s# 30)) 0) m#))
+            (b# (u64-and (u64* a# 1105712113983612345) m#))
+            (c# (u64-and (u64* (u64-xor (u64-xor b# (u64-shr b# 27)) (u64+ sd# 0)) 346858237876965867) m#)))
+       (u64-fx-ets (u64-and (u64-xor c# (u64-shr c# 31)) m#))))
 
   ;; Keyed 2-round 61-bit SplitMix permutation (XOR-keyed before both rounds to resist HashDoS).
   (def splitmix61-seeded ((x i64) (seed i64)) -> i64
@@ -151,7 +147,7 @@
   (def fastrange60 ((h60 i64) (n i64)) -> i64
     (fxmulhi h60 n))
 
-  ;; Keyed allocation-free 60-bit string hash: inline word loads for <= 8 B, seeded XXH32 for > 8 B.
+  ;; Keyed allocation-free 60-bit string hash: unboxed u64 inline word loads for <= 8 B, seeded XXH32 for > 8 B.
   (def hash-str60-seeded ((s str) (seed i64)) -> i64
     (let ((n (len s)))
       (cond
@@ -163,11 +159,11 @@
            (splitmix61-seeded-m w seed)))
         ((fx<= n 8)
          (let* ((m 1152921504606846975)
-                (lo (fxxor (bytes-u32-at s 0) seed))
-                (hi (fxxor (bytes-u32-at s (fx- n 4)) (fxshr seed 17)))
-                (a (fxand (fx* (fx+ lo (fxshl n 32)) 1105712113983612345) m))
-                (b (fxand (fx* (fxxor (fxxor a (fxshr a 27)) hi) 346858237876965867) m)))
-           (fxxor b (fxshr b 31))))
+                (lo (u64-xor (u64+ (bytes-u32-at s 0) 0) (u64+ seed 0)))
+                (hi (u64-xor (u64+ (bytes-u32-at s (fx- n 4)) 0) (u64+ (fxshr seed 17) 0)))
+                (a (u64-and (u64* (u64+ lo (u64-shl (u64+ n 0) 32)) 1105712113983612345) m))
+                (b (u64-and (u64* (u64-xor (u64-xor a (u64-shr a 27)) hi) 346858237876965867) m)))
+           (u64-fx-ets (u64-and (u64-xor b (u64-shr b 31)) m))))
         (t
          (let ((s32 (fxand (fxxor seed 2654435761) 4294967295)))
            (splitmix61-seeded-m (fxor (bytes-xxh32 s 0 n s32) (fxshl n 32)) seed))))))
@@ -324,12 +320,12 @@
         ((fx= k 0) (fx- -1 slot))
         (t (i64t-probe tab key (fxand (fx+ slot 1) mask) mask)))))
 
-  ;; Locate key: -2 if key == 0 and present, >= 0 for nonzero hit slot, -1 if absent.
+  ;; Locate key: -2 if key == 0 and present, >= 0 for nonzero hit slot, -1 if absent (high-offset-first BCE).
   (def i64t-find-slot ((tab &i64-vec) (key i64)) -> i64
     (if (fx= key 0)
       (if (fx= (i64-vec-ref tab (it-off-has0)) 1) -2 -1)
-      (let* ((mask (fx+ (i64-vec-ref tab (it-off-mask)) 0))
-             (seed (fx+ (i64-vec-ref tab (it-off-seed)) 0))
+      (let* ((seed (fx+ (i64-vec-ref tab (it-off-seed)) 0))
+             (mask (fxand (fx+ (i64-vec-ref tab (it-off-mask)) 0) 8388607))
              (r (i64t-probe tab key (fxand (splitmix61-seeded-m key seed) mask) mask)))
         (if (fx>= r 0) r -1))))
 
@@ -337,8 +333,8 @@
   (def i64t-get ((tab &i64-vec) (key i64)) -> (? i64)
     (if (fx= key 0)
       (if (fx= (i64-vec-ref tab (it-off-has0)) 1) (fx+ (i64-vec-ref tab (it-off-val0)) 0) nil)
-      (let* ((mask (fx+ (i64-vec-ref tab (it-off-mask)) 0))
-             (seed (fx+ (i64-vec-ref tab (it-off-seed)) 0))
+      (let* ((seed (fx+ (i64-vec-ref tab (it-off-seed)) 0))
+             (mask (fxand (fx+ (i64-vec-ref tab (it-off-mask)) 0) 8388607))
              (slot (fxand (splitmix61-seeded-m key seed) mask))
              (off (fx+ (it-off-slots) (fxshl slot 1)))
              (v0 (fx+ (i64-vec-ref tab (fx+ off 1)) 0))
@@ -435,8 +431,8 @@
                                                       (it-off-val0) val)
                                          (it-off-cnt) (if (fx= was0 0) (fx+ cnt 1) cnt))))
         (i64-vec-set t1 (it-off-ret0) -2))
-      (let* ((mask (fx+ (i64-vec-ref tab (it-off-mask)) 0))
-             (seed (fx+ (i64-vec-ref tab (it-off-seed)) 0))
+      (let* ((seed (fx+ (i64-vec-ref tab (it-off-seed)) 0))
+             (mask (fxand (fx+ (i64-vec-ref tab (it-off-mask)) 0) 8388607))
              (slot0 (fxand (splitmix61-seeded-m key seed) mask))
              (k0 (fx+ (i64-vec-ref tab (fx+ (it-off-slots) (fxshl slot0 1))) 0))
              (r (cond ((fx= k0 key) slot0) ((fx= k0 0) (fx- -1 slot0))
@@ -834,17 +830,17 @@
        (and (fx= (tag-klen tag) klen)
             (slab-eq-str slab soff key klen)))))
 
-  ;; Linear probe for small key (klen < 16383): checks both h31 and klen in one integer compare.
+  ;; 6-param zero-TLS-spill linear probe for small key (klen < 16383): checks h31 + klen in one compare (klen in low 14 bits).
   (def- strt-probe-small ((meta &i64-vec) (slab &u8-vec) (mask i64) (key str)
-                          (klen i64) (want-hk i64) (slot i64)) -> i64
+                          (want-hk i64) (slot i64)) -> i64
     (let* ((moff (fx+ (sm-off-slots) (fxshl slot 1)))
            (tag (i64-vec-ref meta moff)))
       (cond
         ((fx= tag 0) (fx- -1 slot))
         ((and (fx= (fxshr tag 14) want-hk)
-              (slab-eq-str slab (i64-vec-ref meta (fx+ moff 1)) key klen))
+              (slab-eq-str slab (i64-vec-ref meta (fx+ moff 1)) key (fxand want-hk 16383)))
          slot)
-        (t (strt-probe-small meta slab mask key klen want-hk (fxand (fx+ slot 1) mask))))))
+        (t (strt-probe-small meta slab mask key want-hk (fxand (fx+ slot 1) mask))))))
 
   ;; Linear probe for large key (klen >= 16383).
   (def- strt-probe-large ((meta &i64-vec) (slab &u8-vec) (mask i64) (key str)
@@ -858,10 +854,10 @@
 
   ;; Locate string key: returns slot >= 0 on hit, or -(empty_slot + 1) < 0 on miss.
   (def strt-find-slot ((meta &i64-vec) (slab &u8-vec) (key str) (h31 i64)) -> i64
-    (let ((mask (fx+ (i64-vec-ref meta (sm-off-mask)) 0))
+    (let ((mask (fxand (fx+ (i64-vec-ref meta (sm-off-mask)) 0) 8388607))
           (klen (len key)))
       (if (fx< klen (sm-large))
-        (strt-probe-small meta slab mask key klen (fxor (fxshl h31 14) klen) (fxand h31 mask))
+        (strt-probe-small meta slab mask key (fxor (fxshl h31 14) klen) (fxand h31 mask))
         (strt-probe-large meta slab mask key klen h31 (fxand h31 mask)))))
 
   ;; Return the stored value at occupied slot s (zero-copy from bigs for >=1 KiB values; high-offset-first BCE).
@@ -885,7 +881,7 @@
   ;; Peels probe-0 directly with high-offset-first BCE so hits/empty misses make zero helper calls and load meta once!
   (def strt-get ((meta &i64-vec) (slab &u8-vec) (bigs (&vec str)) (key str) (h31 i64)) -> (? str)
     (let ((klen (len key))
-          (mask (fx+ (i64-vec-ref meta (sm-off-mask)) 0)))
+          (mask (fxand (fx+ (i64-vec-ref meta (sm-off-mask)) 0) 8388607)))
       (if (fx< klen (sm-large))
         (let* ((slot (fxand h31 mask))
                (moff (fx+ (sm-off-slots) (fxshl slot 1)))
@@ -898,7 +894,7 @@
              (if (tag-side-val-p tag)
                (vec-ref bigs (u8-vec-u32-at slab (fx+ soff klen)))
                (slab-read-str slab (fx+ soff klen) (tag-vlen tag))))
-            (t (let ((r (strt-probe-small meta slab mask key klen want-hk (fxand (fx+ slot 1) mask))))
+            (t (let ((r (strt-probe-small meta slab mask key want-hk (fxand (fx+ slot 1) mask))))
                  (if (fx>= r 0) (strt-slot-val-at meta slab bigs r) nil)))))
         (let ((r (strt-probe-large meta slab mask key klen h31 (fxand h31 mask))))
           (if (fx>= r 0) (strt-slot-val-at meta slab bigs r) nil)))))

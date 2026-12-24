@@ -249,30 +249,38 @@
       (i64-vec-set (i64-vec-set w2 (w-off-exp-cnt) (if (fx> ec 0) (fx- ec 1) 0))
                    (fx+ nb 3) (pack-meta (w-bkt-none) (meta-ht meta)))))
 
-  ;; Schedule or refresh a TTL for ht-slot; returns new/reused nid in wheel-ret0 (O(1) same-bucket update fast path).
+  ;; Schedule or refresh a TTL for ht-slot; returns new/reused nid in wheel-ret0 (fast path for new old-nid < 0 & same-bucket).
   (def wheel-schedule ((w !i64-vec) (old-nid i64) (ht i64) (exp i64)) -> !i64-vec
     (let* ((cur (i64-vec-ref w (w-off-cur)))
-           (bkt (bucket-for cur exp))
-           (obkt (if (valid-nid-p w old-nid) (meta-bkt (i64-vec-ref w (fx+ (node-base old-nid) 3))) (w-bkt-none))))
-      (cond
-        ((fx= obkt bkt)
-         (let ((nb (node-base old-nid)))
-           (i64-vec-set (i64-vec-set (i64-vec-set w nb exp) (fx+ nb 3) (pack-meta bkt ht)) (w-off-ret0) old-nid)))
-        ((fx< obkt 161)
-         (let* (((w1 !i64-vec) (wheel-unlink w old-nid))
-                ((w2 !i64-vec) (wheel-link w1 old-nid bkt ht exp)))
-           (i64-vec-set w2 (w-off-ret0) old-nid)))
-        ((fx= obkt (w-bkt-exp))
-         (let* (((w1 !i64-vec) (wheel-unlink-exp w old-nid))
-                ((w2 !i64-vec) (wheel-link w1 old-nid bkt ht exp))
-                (live (i64-vec-ref w2 (w-off-live))))
-           (i64-vec-set (i64-vec-set w2 (w-off-live) (fx+ live 1)) (w-off-ret0) old-nid)))
-        (t
-         (let* (((w1 !i64-vec) (wheel-alloc-node w))
-                (nid (i64-vec-ref w1 (w-off-ret0)))
-                ((w2 !i64-vec) (wheel-link w1 nid bkt ht exp))
-                (live (i64-vec-ref w2 (w-off-live))))
-           (i64-vec-set (i64-vec-set w2 (w-off-live) (fx+ live 1)) (w-off-ret0) nid))))))
+           (bkt (bucket-for cur exp)))
+      (if (fx< old-nid 0)
+        (let* (((w1 !i64-vec) (wheel-alloc-node w))
+               (nid (i64-vec-ref w1 (w-off-ret0)))
+               ((w2 !i64-vec) (wheel-link w1 nid bkt ht exp))
+               (live (i64-vec-ref w2 (w-off-live))))
+          (i64-vec-set w2 (w-off-live) (fx+ live 1)))
+        (let ((obkt (if (fx< old-nid (i64-vec-ref w (w-off-plen)))
+                      (meta-bkt (i64-vec-ref w (fx+ (node-base old-nid) 3)))
+                      (w-bkt-none))))
+          (cond
+            ((fx= obkt bkt)
+             (let ((nb (node-base old-nid)))
+               (i64-vec-set (i64-vec-set (i64-vec-set w nb exp) (fx+ nb 3) (pack-meta bkt ht)) (w-off-ret0) old-nid)))
+            ((fx< obkt 161)
+             (let* (((w1 !i64-vec) (wheel-unlink w old-nid))
+                    ((w2 !i64-vec) (wheel-link w1 old-nid bkt ht exp)))
+               (i64-vec-set w2 (w-off-ret0) old-nid)))
+            ((fx= obkt (w-bkt-exp))
+             (let* (((w1 !i64-vec) (wheel-unlink-exp w old-nid))
+                    ((w2 !i64-vec) (wheel-link w1 old-nid bkt ht exp))
+                    (live (i64-vec-ref w2 (w-off-live))))
+               (i64-vec-set (i64-vec-set w2 (w-off-live) (fx+ live 1)) (w-off-ret0) old-nid)))
+            (t
+             (let* (((w1 !i64-vec) (wheel-alloc-node w))
+                    (nid (i64-vec-ref w1 (w-off-ret0)))
+                    ((w2 !i64-vec) (wheel-link w1 nid bkt ht exp))
+                    (live (i64-vec-ref w2 (w-off-live))))
+               (i64-vec-set w2 (w-off-live) (fx+ live 1)))))))))
 
   ;; Cancel an active or pending-expired TTL node in O(1) and return it to the freelist (idempotent on free/unallocated nodes).
   (def wheel-cancel ((w !i64-vec) (nid i64)) -> !i64-vec
@@ -361,32 +369,36 @@
           w
           (drain-chain (i64-vec-set w b-off -1) head now)))))
 
-  ;; Advance the timing wheel to now, queuing all due entries onto W-EXP-HEAD in O(1) idle / O(K) due.
+  ;; Advance the timing wheel to now, queuing all due entries onto W-EXP-HEAD (short-circuits upper levels on L0/L1 ticks!).
   (def wheel-advance ((w !i64-vec) (now i64)) -> !i64-vec
     (let ((cur (i64-vec-ref w (w-off-cur))))
       (cond
         ((fx<= now cur) w)
         ((fx= (i64-vec-ref w (w-off-live)) 0) (i64-vec-set w (w-off-cur) now))
         (t
-         (let* (((w0 !i64-vec) (sweep-level w 0 cur now))
-                ((w1 !i64-vec) (sweep-level w0 1 cur now))
-                ((w2 !i64-vec) (sweep-level w1 2 cur now))
-                ((w3 !i64-vec) (sweep-level w2 3 cur now))
-                ((w4 !i64-vec) (sweep-level w3 4 cur now))
-                ((w5 !i64-vec) (sweep-overflow w4 cur now)))
-           (i64-vec-set w5 (w-off-cur) now))))))
+         (let (((w0 !i64-vec) (sweep-level w 0 cur now)))
+           (if (fx= (fxshr cur 5) (fxshr now 5))
+             (i64-vec-set w0 (w-off-cur) now)
+             (let (((w1 !i64-vec) (sweep-level w0 1 cur now)))
+               (if (fx= (fxshr cur 10) (fxshr now 10))
+                 (i64-vec-set w1 (w-off-cur) now)
+                 (let* (((w2 !i64-vec) (sweep-level w1 2 cur now))
+                        ((w3 !i64-vec) (sweep-level w2 3 cur now))
+                        ((w4 !i64-vec) (sweep-level w3 4 cur now))
+                        ((w5 !i64-vec) (sweep-overflow w4 cur now)))
+                   (i64-vec-set w5 (w-off-cur) now))))))))))
 
   ;; Pop one expired node from W-EXP-HEAD, free it, and return (ht-slot in ret0, nid in ret1; -1 when empty).
   (def wheel-pop-expired ((w !i64-vec)) -> !i64-vec
-    (let ((eh (i64-vec-ref w (w-off-exp-head))))
+    (let* ((ec (i64-vec-ref w (w-off-exp-cnt)))
+           (eh (i64-vec-ref w (w-off-exp-head))))
       (if (fx< eh 0)
-        (i64-vec-set (i64-vec-set w (w-off-ret0) -1) (w-off-ret1) -1)
+        (i64-vec-set (i64-vec-set w (w-off-ret1) -1) (w-off-ret0) -1)
         (let* ((nb (node-base eh))
                (ht (meta-ht (i64-vec-ref w (fx+ nb 3))))
                (nxt (i64-vec-ref w (fx+ nb 2)))
-               (ec (i64-vec-ref w (w-off-exp-cnt)))
                ((w0 !i64-vec) (if (fx>= nxt 0) (i64-vec-set w (fx+ (node-base nxt) 1) -1) w))
-               ((w1 !i64-vec) (i64-vec-set (i64-vec-set w0 (w-off-exp-head) nxt)
-                                           (w-off-exp-cnt) (if (fx> ec 0) (fx- ec 1) 0)))
+               ((w1 !i64-vec) (i64-vec-set (i64-vec-set w0 (w-off-exp-cnt) (if (fx> ec 0) (fx- ec 1) 0))
+                                           (w-off-exp-head) nxt))
                ((w2 !i64-vec) (wheel-free-node w1 eh)))
-          (i64-vec-set (i64-vec-set w2 (w-off-ret0) ht) (w-off-ret1) eh))))))
+          (i64-vec-set (i64-vec-set w2 (w-off-ret1) eh) (w-off-ret0) ht))))))
