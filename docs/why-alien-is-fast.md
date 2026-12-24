@@ -597,11 +597,10 @@ Low-level compiler and kernel tuning normally stalls when subtle miscompilations
 
 ### Core benchmark gaps
 
-Alien leads on 34 of 34 suite averages in the [standard library summary](../bench/stdlib_summary.json), but not on every workload. These three of 161 comparisons trail the fastest eligible native rival and remain **Active WIP (optimization in progress)**. Ratios are rival time divided by Alien time; below `1.00x` means the rival is faster.
+Alien leads on 34 of 34 suite averages in the [standard library summary](../bench/stdlib_summary.json), but not on every workload. These two of 161 comparisons trail the fastest eligible native rival and remain **Active WIP (optimization in progress)**. Ratios are rival time divided by Alien time; below `1.00x` means the rival is faster.
 
 - [Archives](../bench/netarch/README.md), TAR: `0.891x` vs `libarchive`. Alien leads on both ZIP workloads.
 - [Sparse matrix-vector multiplication](../bench/scicomp/README.md), eight cores: `0.820x` vs C with OpenMP.
-- [Zstd](../bench/zstd/README.md), `pages_64k_l3_nocheck`: `0.9965x` vs the C decoder with a reused output buffer. The sample ranges overlap.
 
 The aggregate uses each suite's selected metric. It does not always compare the same number of cores:
 

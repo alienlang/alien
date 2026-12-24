@@ -17,7 +17,7 @@
   <text x="16.0" y="165.0" font-size="14.5" font-weight="600" fill="#94a3b8">C + CLI | 34 suites</text>
   <text x="370.0" y="165.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">2.10x</text>
   <rect x="16.0" y="172.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="172.0" width="62.4" height="11.0" rx="4" fill="#94a3b8"/>
+  <rect x="16.0" y="172.0" width="62.5" height="11.0" rx="4" fill="#94a3b8"/>
   <text x="16.0" y="203.0" font-size="14.5" font-weight="600" fill="#94a3b8">Rust (-O) | 20 suites</text>
   <text x="370.0" y="203.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">2.16x</text>
   <rect x="16.0" y="210.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
