@@ -1,0 +1,578 @@
+;;; tests/ml/cpu/m58_ocp_mxfp_cdna4_xattn_test.aln -- OCP MXFP, CDNA4 K128, cross-attention suite.
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/cpu/m58_ocp_mxfp_cdna4_xattn_test.aln --run main
+;;;
+;;; The references here are deliberately independent of the implementation: hardcoded OCP level
+;;; tables, a bit-by-bit packer, and real execution of every emitted PTX decoder over every code
+;;; through ptx_interp after ptx_verify_o2 ISA verification. A uniform-grid, NaN-saturating, or user-bleeding mutant cannot pass.
+
+(import sh :as sh)
+(import sjson :as json)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.ocp_mxfp :as mx)
+(import ml.simt_sim :as sim)
+(import ml.ptx_interp :as pi)
+(import ml.ptx_verify_o2 :as o2)
+
+;; Raises a descriptive error unless c is truthy.
+(def- assert-true ((msg str) (c any)) -> bool
+  (if c t (error (cat "ASSERTION FAILED: " msg))))
+
+;; Raises a descriptive error unless expected and actual are structurally equal.
+(def- assert-eq ((msg str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " msg ": expected " (format-sexp expected)
+                " got " (format-sexp actual)))))
+
+;; Raises unless thunk raises, which is how the fail-closed contracts are pinned down.
+(def- assert-raises ((msg str) (thunk any)) -> bool !try
+  (let ((r (xa-try thunk)))
+    (if (eq (at r 0) 'err)
+      t
+      (error (cat "ASSERTION FAILED in " msg ": expected an error, got " (format-sexp r))))))
+
+;; Compares f64 values by bit pattern, so -0.0 and +0.0 do not pass for each other.
+(def- assert-f64-bits ((msg str) (expected f64) (actual f64)) -> bool
+  (assert-eq msg (bc/f64-to-bits expected) (bc/f64-to-bits actual)))
+
+;; Builds (f 0) .. (f n-1) in order; most exhaustive loops below are phrased this way.
+(def- gen-loop (f i n acc)
+  (if (fx>= i n) (reverse acc) (gen-loop f (fx+ i 1) n (cons (funcall f i) acc))))
+
+;; Builds (f 0) .. (f n-1) in order.
+(def- gen (f n) (gen-loop f 0 n nil))
+
+;; Runs f over 0..n-1 for its assertions and returns t.
+(def- for-each-index (f i n)
+  (if (fx>= i n) t (progn (funcall f i) (for-each-index f (fx+ i 1) n))))
+
+;; The eight non-negative OCP E2M1 levels, written out rather than derived.
+(def- e2m1-levels () -> (list f64)
+  (list 0.0 0.5 1.0 1.5 2.0 3.0 4.0 6.0))
+
+;; The 32 non-negative OCP E2M3 levels: subnormals, then three normal binades up to 7.5.
+(def- e2m3-levels () -> (list f64)
+  (list 0.0 0.125 0.25 0.375 0.5 0.625 0.75 0.875
+        1.0 1.125 1.25 1.375 1.5 1.625 1.75 1.875
+        2.0 2.25 2.5 2.75 3.0 3.25 3.5 3.75
+        4.0 4.5 5.0 5.5 6.0 6.5 7.0 7.5))
+
+;; Looks a full code up in a magnitude table, applying the sign bit at limit.
+(def- table-value ((levels (list f64)) (limit i64) (code i64)) -> f64
+  (let ((m (nth (fxmod code limit) levels)))
+    (if (fx>= code limit) (num/f64-neg m) m)))
+
+;; Checks every code of one format against its table: decode, re-encode, and sign symmetry.
+(def- check-codes ((name str) (levels (list f64)) (limit i64) (decode any) (encode any)) -> bool !try
+  (for-each-index
+    (lambda (code)
+      (let ((want (table-value levels limit code))
+            (got (funcall decode code)))
+        (assert-f64-bits (cat name " decode " (str code)) want got)
+        (assert-eq (cat name " bijection " (str code)) code (funcall encode got))
+        (assert-f64-bits (cat name " symmetry " (str code))
+                         (num/f64-neg (funcall decode (fxmod code limit)))
+                         (funcall decode (fx+ (fxmod code limit) limit)))))
+    0 (fx* limit 2))
+  (assert-raises (cat name " rejects -1") (lambda () (funcall decode -1)))
+  (assert-raises (cat name " rejects past-the-end") (lambda () (funcall decode (fx* limit 2))))
+  (assert-raises (cat name " encode rejects NaN") (lambda () (funcall encode (num/f64-nan)))))
+
+;; Checks round-to-nearest-even at, just below, and just above every midpoint between levels.
+(def- check-rne ((name str) (levels (list f64)) (limit i64) (encode any)) -> bool
+  (for-each-index
+    (lambda (i)
+      (let* ((lo (nth i levels))
+             (hi (nth (fx+ i 1) levels))
+             (mid (f64/ (f64+ lo hi) 2.0))
+             (eps (f64/ (f64- hi lo) 64.0))
+             (even (if (fx= (fxand i 1) 0) i (fx+ i 1))))
+        (assert-eq (cat name " tie to even " (str i)) even (funcall encode mid))
+        (assert-eq (cat name " below midpoint " (str i)) i (funcall encode (f64- mid eps)))
+        (assert-eq (cat name " above midpoint " (str i)) (fx+ i 1) (funcall encode (f64+ mid eps)))
+        (assert-eq (cat name " negative tie " (str i)) (fx+ limit even)
+                   (funcall encode (num/f64-neg mid)))
+        (assert-eq (cat name " negative below " (str i)) (fx+ limit (fx+ i 1))
+                   (funcall encode (num/f64-neg (f64+ mid eps))))))
+    0 (fx- limit 1)))
+
+;; Verifies both element formats exhaustively, including saturation and signed zero.
+(def- test-elements () -> bool (!io !try)
+  (check-codes "e2m1" (e2m1-levels) 8 (lambda (c) (mx/e2m1-decode-nibble c))
+               (lambda (x) (mx/e2m1-encode-f64 x)))
+  (check-codes "e2m3" (e2m3-levels) 32 (lambda (c) (mx/e2m3-decode-code c))
+               (lambda (x) (mx/e2m3-encode-f64 x)))
+  (check-rne "e2m1" (e2m1-levels) 8 (lambda (x) (mx/e2m1-encode-f64 x)))
+  (check-rne "e2m3" (e2m3-levels) 32 (lambda (x) (mx/e2m3-encode-f64 x)))
+  (assert-eq "e2m1 saturates finite" 7 (mx/e2m1-encode-f64 1.0e308))
+  (assert-eq "e2m1 saturates -inf" 15 (mx/e2m1-encode-f64 (num/f64-ninf)))
+  (assert-eq "e2m3 saturates finite" 63 (mx/e2m3-encode-f64 -1.0e308))
+  (assert-eq "e2m3 saturates +inf" 31 (mx/e2m3-encode-f64 (num/f64-inf)))
+  (assert-eq "e2m1 keeps -0" 8 (mx/e2m1-encode-f64 -0.0))
+  (assert-eq "e2m3 tiny negative rounds to -0" 32 (mx/e2m3-encode-f64 -1.0e-300))
+  (print "  [OK] all 16 E2M1 and 64 E2M3 codes: table, bijection, symmetry, RNE boundaries")
+  t)
+
+;; Returns a 32-element block that is zero except for v at index idx.
+(def- block-with ((idx i64) (v f64)) -> (list f64)
+  (gen (lambda (i) (if (fx= i idx) v 0.0)) 32))
+
+;; Verifies all 256 UE8M0 codes by f64 bit pattern, plus every scale-selection boundary.
+(def- test-ue8m0 () -> bool (!io !try)
+  (for-each-index
+    (lambda (e)
+      (let ((v (mx/ue8m0-decode e)))
+        (if (fx= e 255)
+          (assert-true "ue8m0 255 is NaN" (num/f64-nan-p v))
+          (let ((bits (bc/f64-to-bits v)))
+            (assert-eq (cat "ue8m0 mantissa " (str e)) 0 (car bits))
+            (assert-eq (cat "ue8m0 exponent field " (str e))
+                       (fxshl (fx+ (fx- e 127) 1023) 20) (cdr bits))
+            (if (fx< e 254)
+              (assert-f64-bits (cat "ue8m0 doubles " (str e))
+                               (mx/ue8m0-decode (fx+ e 1)) (f64* v 2.0))
+              t)))))
+    0 256)
+  (assert-raises "ue8m0 rejects 256" (lambda () (mx/ue8m0-decode 256)))
+  (assert-raises "ue8m0 rejects -1" (lambda () (mx/ue8m0-decode -1)))
+  (assert-eq "zero block scale" 127 (mx/ue8m0-encode-block (gen (lambda (i) 0.0) 32)))
+  (assert-eq "negative zero block scale" 127 (mx/ue8m0-encode-block (gen (lambda (i) -0.0) 32)))
+  ;; e = floor(log2(max)) + 125: 1.0 -> 125, and max normal levels 6.0/7.5 both land on 127.
+  (for-each-index
+    (lambda (i)
+      (let ((cc (nth i (list (list 0.5 124) (list 1.0 125) (list 1.999 125) (list 2.0 126)
+                               (list -3.99 126) (list 4.0 127) (list 6.0 127) (list 7.5 127)
+                               (list 7.999 127) (list 8.0 128) (list -1024.0 135)
+                               (list 1.0e-300 0) (list 1.0e300 254)))))
+        (assert-eq (cat "ue8m0 scale case " (str i)) (cadr cc)
+                   (mx/ue8m0-encode-block (block-with 7 (car cc))))))
+    0 13)
+  (assert-eq "inf clamps to 254" 254 (mx/ue8m0-encode-block (block-with 3 (num/f64-inf))))
+  (assert-eq "f64 subnormal clamps to 0" 0
+             (mx/ue8m0-encode-block (block-with 3 (bc/bits-to-f64 (cons 1 0)))))
+  (for-each-index
+    (lambda (i)
+      (assert-eq (cat "NaN at " (str (nth i (list 0 15 31)))) 255
+                 (mx/ue8m0-encode-block (block-with (nth i (list 0 15 31)) (num/f64-nan)))))
+    0 3)
+  (assert-raises "31 elements is not a block"
+                 (lambda () (mx/ue8m0-encode-block (gen (lambda (i) 1.0) 31))))
+  (print "  [OK] all 256 UE8M0 codes, NaN sentinel, clamped and boundary scale selection")
+  t)
+
+;; Expands codes to a LSB-first bit list, the slow independent reference for both packers.
+(def- bits-of-loop ((codes (list i64)) (width i64) (acc (list i64))) -> (list i64)
+  (if (null codes)
+    (reverse acc)
+    (bits-of-loop (cdr codes) width
+                  (let ((go (lambda (self b a)
+                              (if (fx>= b width)
+                                a
+                                (funcall self self (fx+ b 1)
+                                         (cons (fxand (fxshr (car codes) b) 1) a))))))
+                    (funcall go go 0 acc)))))
+
+;; Groups a LSB-first bit list into bytes, eight bits at a time.
+(def- bytes-of-bits ((bits (list i64)) (acc (list i64))) -> (list i64)
+  (if (null bits)
+    (reverse acc)
+    (bytes-of-bits (cddr (cddr (cddr (cddr bits))))
+                   (cons (let ((go (lambda (self b a)
+                                     (if (fx>= b 8)
+                                       a
+                                       (funcall self self (fx+ b 1)
+                                                (fx+ a (fxshl (nth b bits) b)))))))
+                           (funcall go go 0 0))
+                         acc))))
+
+;; Packs codes bit by bit, which shares no grouping arithmetic with the implementation.
+(def- ref-pack ((codes (list i64)) (width i64)) -> (list i64)
+  (bytes-of-bits (bits-of-loop codes width nil) nil))
+
+;; Asserts two f64 lists match bit for bit, element by element.
+(def- assert-f64-list ((msg str) (want (list f64)) (got (list f64))) -> bool
+  (assert-eq (cat msg " length") (length want) (length got))
+  (for-each-index (lambda (i) (assert-f64-bits (cat msg " [" (str i) "]")
+                                               (nth i want) (nth i got)))
+                  0 (length want)))
+
+;; Quantizes exact table values and checks scale, packed bytes, and the exact round trip.
+(def- check-exact-block ((name str) (levels (list f64)) (limit i64) (codes (list i64))
+                         (width i64) (quant any) (dequant any)) -> bool
+  (let* ((xs (gen (lambda (i) (table-value levels limit (nth i codes))) 32))
+         (packed (funcall quant xs)))
+    (assert-eq (cat name " scale") 127 (car packed))
+    (assert-eq (cat name " packed bytes") (ref-pack codes width) (cdr packed))
+    (assert-f64-list (cat name " round trip") xs (funcall dequant packed))))
+
+;; Verifies tight packing, NaN propagation, error bounds, and malformed packed blocks.
+(def- test-blocks () -> bool (!io !try)
+  ;; Every E2M1 code twice; every E2M3 code across two blocks, so no code escapes packing.
+  (check-exact-block "mxfp4 all codes" (e2m1-levels) 8 (gen (lambda (i) (fxmod i 16)) 32) 4
+                     (lambda (x) (mx/mxfp4-quantize-block32 x))
+                     (lambda (x) (mx/mxfp4-dequantize-block32 x)))
+  (check-exact-block "mxfp6 positive codes" (e2m3-levels) 32 (gen (lambda (i) i) 32) 6
+                     (lambda (x) (mx/mxfp6-quantize-block32 x))
+                     (lambda (x) (mx/mxfp6-dequantize-block32 x)))
+  (check-exact-block "mxfp6 negative codes" (e2m3-levels) 32 (gen (lambda (i) (fx+ i 32)) 32) 6
+                     (lambda (x) (mx/mxfp6-quantize-block32 x))
+                     (lambda (x) (mx/mxfp6-dequantize-block32 x)))
+  (assert-eq "mxfp4 is 17 bytes" 17 (length (mx/mxfp4-quantize-block32 (block-with 0 1.0))))
+  (assert-eq "mxfp6 is 25 bytes" 25 (length (mx/mxfp6-quantize-block32 (block-with 0 1.0))))
+  (for-each-index
+    (lambda (j)
+      (let* ((idx (nth j (list 0 15 31)))
+             (xs (gen (lambda (i) (if (fx= i idx) (num/f64-nan) (f64 (fx- i 16)))) 32)))
+        (for-each-index
+          (lambda (k)
+            (let* ((packed (if (fx= k 0) (mx/mxfp4-quantize-block32 xs) (mx/mxfp6-quantize-block32 xs)))
+                   (back (if (fx= k 0) (mx/mxfp4-dequantize-block32 packed)
+                             (mx/mxfp6-dequantize-block32 packed))))
+              (assert-eq "NaN block scale is 0xFF" 255 (car packed))
+              (assert-eq "NaN block payload is canonical zero"
+                         (gen (lambda (i) 0) (fx- (length packed) 1)) (cdr packed))
+              (for-each-index (lambda (i) (assert-true "every decoded element is NaN"
+                                                       (num/f64-nan-p (nth i back))))
+                              0 32)))
+          0 2)))
+    0 3)
+  ;; A hand-crafted 0xFF scale must poison the whole block, not just nonzero elements.
+  (for-each-index
+    (lambda (i) (assert-true "crafted 0xFF mxfp6 is all NaN"
+                             (num/f64-nan-p (nth i (mx/mxfp6-dequantize-block32
+                                                     (cons 255 (gen (lambda (j) 255) 24)))))))
+    0 32)
+  ;; Deterministic non-trivial blocks: bounded error, exact scale, stable re-quantization.
+  (for-each-index
+    (lambda (s)
+      (let* ((xs (gen (lambda (i) (f64* (f64/ (f64 (fx- (fxmod (fx* (fx+ i 1) (fx+ s 37)) 401) 200)) 16.0)
+                                        (nth s (list 0.001 1.0 64.0 4096.0 1.0e12)))) 32)))
+        (for-each-index
+          (lambda (k)
+            (let* ((packed (if (fx= k 0) (mx/mxfp4-quantize-block32 xs) (mx/mxfp6-quantize-block32 xs)))
+                   (back (if (fx= k 0) (mx/mxfp4-dequantize-block32 packed)
+                             (mx/mxfp6-dequantize-block32 packed)))
+                   (again (if (fx= k 0) (mx/mxfp4-quantize-block32 back)
+                              (mx/mxfp6-quantize-block32 back)))
+                   (scale (mx/ue8m0-decode (car packed)))
+                   ;; Widest level gap is 2.0 (E2M1 4..6) or 0.5 (E2M3), plus scale saturation
+                   ;; slack for a block maximum in (7.5, 8) style positions.
+                   (tol (f64* scale (if (fx= k 0) 2.01 0.51))))
+              (assert-eq "re-quantization is stable" packed again)
+              (for-each-index
+                (lambda (i)
+                  (assert-true "quantization error within a level gap"
+                               (num/f64-le (num/f64-abs (f64- (nth i back) (nth i xs))) tol))
+                  (assert-true "decoded element is a scaled level"
+                               (let ((q (f64/ (nth i back) scale)))
+                                 (f64= q (table-value (if (fx= k 0) (e2m1-levels) (e2m3-levels))
+                                                      (if (fx= k 0) 8 32)
+                                                      (if (fx= k 0) (mx/e2m1-encode-f64 q)
+                                                          (mx/e2m3-encode-f64 q)))))))
+                0 32)))
+          0 2)))
+    0 5)
+  ;; +-Inf saturates to the extreme levels at scale 254, while NaN + Inf still gives the NaN sentinel.
+  (for-each-index
+    (lambda (k)
+      (let* ((xs (gen (lambda (i) (cond ((fx= i 0) (num/f64-inf)) ((fx= i 1) (num/f64-ninf)) (t 1.0))) 32))
+             (packed (if (fx= k 0) (mx/mxfp4-quantize-block32 xs) (mx/mxfp6-quantize-block32 xs)))
+             (back (if (fx= k 0) (mx/mxfp4-dequantize-block32 packed) (mx/mxfp6-dequantize-block32 packed)))
+             (top (f64* (if (fx= k 0) 6.0 7.5) (mx/ue8m0-decode 254)))
+             (nan-inf (gen (lambda (i) (cond ((fx= i 0) (num/f64-nan)) ((fx= i 31) (num/f64-inf)) (t 1.0))) 32))
+             (poisoned (if (fx= k 0) (mx/mxfp4-quantize-block32 nan-inf) (mx/mxfp6-quantize-block32 nan-inf))))
+        (assert-eq "Inf block scale clamps to 254" 254 (car packed))
+        (assert-f64-list "+-Inf saturates, finite lanes vanish at that scale"
+                         (gen (lambda (i) (cond ((fx= i 0) top) ((fx= i 1) (num/f64-neg top)) (t 0.0))) 32) back)
+        (assert-eq "mixed NaN + Inf scale is 0xFF" 255 (car poisoned))
+        (assert-eq "mixed NaN + Inf payload is canonical zero"
+                   (gen (lambda (i) 0) (fx- (length poisoned) 1)) (cdr poisoned))))
+    0 2)
+  (assert-raises "mxfp4 wrong length" (lambda () (mx/mxfp4-dequantize-block32 (gen (lambda (i) 0) 16))))
+  (assert-raises "mxfp6 wrong length" (lambda () (mx/mxfp6-dequantize-block32 (gen (lambda (i) 0) 26))))
+  (assert-raises "byte 256 rejected"
+                 (lambda () (mx/mxfp4-dequantize-block32 (cons 127 (gen (lambda (i) 256) 16)))))
+  (assert-raises "negative byte rejected"
+                 (lambda () (mx/mxfp6-dequantize-block32 (cons 127 (gen (lambda (i) -1) 24)))))
+  (assert-raises "33 elements rejected" (lambda () (mx/mxfp6-quantize-block32 (gen (lambda (i) 1.0) 33))))
+  (print "  [OK] 16B/24B tight packing vs a bitwise reference, NaN blocks, stability, bounds")
+  t)
+
+;; Builds PTX that decodes codes 0..n-1 with emitter f and stores each f32 result in order.
+(def- ptx-body-loop (f i n acc)
+  (if (fx>= i n)
+    acc
+    (ptx-body-loop f (fx+ i 1) n
+                   (cat acc "    mov.u32 %rin0, " (str i) ";\n" (funcall f "%f0" "%rin0" "mx")
+                        "    st.global.f32 [%rd0], %f0;\n    add.u64 %rd0, %rd0, 4;\n"))))
+
+;; Executes an emitted decoder over every code in ptx_interp and returns the f32 bit patterns.
+(def- run-ptx-decoder (f n)
+  (let* ((src (cat ".version 7.0\n.target sm_80\n.address_size 64\n\n"
+                   ".visible .entry mxfp(\n    .param .u64 p_out_ptr,\n    .param .u64 p_out_len\n)\n"
+                   ".maxntid 1, 1, 1\n{\n"
+                   "    .reg .u64 %rd0;\n    .reg .u32 %rin0;\n    .reg .f32 %f0;\n"
+                   (mx/ptx-mxfp-reg-decls "mx")
+                   "    ld.param.u64 %rd0, [p_out_ptr];\n"
+                   (ptx-body-loop f 0 n "")
+                   "    ret;\n}\n"))
+         (v (o2/verify-lowered-ptx-isa src))
+         (_ (if (eq (car v) 'ok) t (error (cat "PTX ISA verification failed: " (format-sexp v)))))
+         (r (pi/ptx-launch src (list 1 1 1) (list 1 1 1)
+                           (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make n 0.0))) 1000000)))
+    (if (eq (car r) 'ok)
+      (let ((buf (map-get (nth 1 (cdr r)) "out")))
+        (gen (lambda (i) (bc/f32-to-bits (sim/buf-f32-ref buf i))) n))
+      (error (cat "PTX launch failed: " (format-sexp r))))))
+
+;; Rejects every scratch register in xs as both dst and src for one emitter.
+(def- check-scratch-names (f xs) !try
+  (if (null xs)
+    t
+    (progn
+      (assert-raises (cat "PTX dst collides with " (car xs)) (lambda () (funcall f (car xs) "%r0" "mx")))
+      (assert-raises (cat "PTX src collides with " (car xs)) (lambda () (funcall f "%f0" (car xs) "mx")))
+      (check-scratch-names f (cdr xs)))))
+
+;; Aliased dst/src or any %mx_* scratch register would corrupt the code the snippets keep reading.
+(def- check-emitter-names (f) !try
+  (assert-raises "PTX dst == src" (lambda () (funcall f "%f0" "%f0" "mx")))
+  (check-scratch-names f (list "%mx_r0" "%mx_r4" "%mx_f0" "%mx_p0" "%mx_custom"))
+  ;; A register that merely shares the prefix letters is not in the scratch namespace.
+  (assert-true "PTX %mxfoo is not scratch" (fx> (len (funcall f "%mxfoo" "%r0" "mx")) 0)))
+
+;; Executes all three PTX decoders over their full code spaces against the hardcoded tables.
+(def- test-ptx () -> bool (!io !try)
+  (let ((scales (run-ptx-decoder (lambda (d s p) (mx/ptx-emit-ue8m0-to-f32 d s p)) 256)))
+    (for-each-index
+      (lambda (e)
+        (assert-eq (cat "PTX ue8m0 " (str e))
+                   (cond ((fx= e 255) 2143289344) ((fx= e 0) 4194304) (t (fxshl e 23)))
+                   (nth e scales)))
+      0 256))
+  (let ((vals (run-ptx-decoder (lambda (d s p) (mx/ptx-emit-e2m1-lut-decode d s p)) 16)))
+    (for-each-index (lambda (c) (assert-eq (cat "PTX e2m1 " (str c))
+                                           (bc/f32-to-bits (table-value (e2m1-levels) 8 c))
+                                           (nth c vals)))
+                    0 16))
+  (let ((vals (run-ptx-decoder (lambda (d s p) (mx/ptx-emit-e2m3-decode d s p)) 64)))
+    (for-each-index (lambda (c) (assert-eq (cat "PTX e2m3 " (str c))
+                                           (bc/f32-to-bits (table-value (e2m3-levels) 32 c))
+                                           (nth c vals)))
+                    0 64))
+  ;; Register names are the one injection surface these emitters have; keep it shut.
+  (assert-raises "PTX dst injection"
+                 (lambda () (mx/ptx-emit-ue8m0-to-f32 "%f0;\n    ret" "%r0" "mx")))
+  (assert-raises "PTX src without %" (lambda () (mx/ptx-emit-e2m3-decode "%f0" "r0" "mx")))
+  (assert-raises "PTX digit prefix" (lambda () (mx/ptx-emit-e2m1-lut-decode "%f0" "%r0" "9mx")))
+  (assert-raises "PTX empty prefix" (lambda () (mx/ptx-mxfp-reg-decls "")))
+  (check-emitter-names (lambda (d s p) (mx/ptx-emit-ue8m0-to-f32 d s p)))
+  (check-emitter-names (lambda (d s p) (mx/ptx-emit-e2m1-lut-decode d s p)))
+  (check-emitter-names (lambda (d s p) (mx/ptx-emit-e2m3-decode d s p)))
+  (print "  [OK] PTX ISA-verified, then executed in ptx_interp over 256 + 16 + 64 codes, bit-exact")
+  t)
+
+;; Deterministic exact-binary matrix values, so inner products compare without a tolerance.
+(def- matrix ((rows i64) (k i64) (seed i64)) -> (list f64)
+  (gen (lambda (i) (f64/ (f64 (fx- (fxmod (fx* (fx+ i seed) 37) 129) 64)) 8.0)) (fx* rows k)))
+
+;; Sums a[i] * b[i] over a window, left to right, matching how a kernel would accumulate.
+(def- dot-loop ((a (list f64)) (b (list f64)) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (dot-loop a b (fx+ i 1) n (f64+ acc (f64* (nth i a) (nth i b))))))
+
+;; Slices one row out of a flat row-major matrix.
+(def- row-of ((a (list f64)) (r i64) (k i64)) -> (list f64)
+  (gen (lambda (i) (nth (fx+ (fx* r k) i) a)) k))
+
+;; Verifies CDNA4 alignment, exact zero tails, and inner-product invariance across many K.
+(def- test-cdna4 () -> bool (!io !try)
+  (let ((ks (list 1 31 32 63 64 127 128 129 255 256 384))
+        (want (list 128 128 128 128 128 128 128 256 256 256 384)))
+    (for-each-index
+      (lambda (j)
+        (let* ((k (nth j ks))
+               (kp (nth j want))
+               (a (matrix 3 k 3))
+               (b (matrix 3 k 101))
+               (ap (mx/cdna4-pad-matrix-k128 a 3 k))
+               (bp (mx/cdna4-pad-matrix-k128 b 3 k)))
+          (assert-eq (cat "align " (str k)) kp (mx/cdna4-align-k128 k))
+          (assert-eq (cat "needs pad " (str k)) (not (fx= k kp)) (mx/cdna4-needs-k128-pad-p k))
+          (assert-eq "padded length" (fx* 3 kp) (length ap))
+          (for-each-index
+            (lambda (r)
+              (let ((row (row-of ap r kp)))
+                (assert-f64-list "row prefix preserved" (row-of a r k)
+                                 (gen (lambda (i) (nth i row)) k))
+                (for-each-index (lambda (i) (assert-f64-bits "tail is +0.0" 0.0 (nth (fx+ k i) row)))
+                                0 (fx- kp k))
+                (for-each-index
+                  (lambda (r2)
+                    (assert-f64-bits (cat "inner product invariance K=" (str k))
+                                     (dot-loop (row-of a r k) (row-of b r2 k) 0 k 0.0)
+                                     (dot-loop row (row-of bp r2 kp) 0 kp 0.0)))
+                  0 3)))
+            0 3)))
+      0 (length ks)))
+  (assert-eq "aligned matrix is unchanged" (matrix 2 128 5)
+             (mx/cdna4-pad-matrix-k128 (matrix 2 128 5) 2 128))
+  (assert-eq "zero rows stay empty" nil (mx/cdna4-pad-matrix-k128 nil 0 37))
+  (assert-raises "K = 0" (lambda () (mx/cdna4-align-k128 0)))
+  (assert-raises "K < 0" (lambda () (mx/cdna4-pad-matrix-k128 (list 1.0) 1 -4)))
+  (assert-raises "huge K" (lambda () (mx/cdna4-align-k128 1125899906842625)))
+  (assert-raises "length is not rows x K" (lambda () (mx/cdna4-pad-matrix-k128 (matrix 2 10 1) 3 10)))
+  (assert-raises "negative rows" (lambda () (mx/cdna4-pad-matrix-k128 nil -1 10)))
+  (print "  [OK] CDNA4 K-mod-128 across 11 K values, exact inner products, fail-closed shapes")
+  t)
+
+;; Expands per-user row counts into sorted batch-indices, users numbered from zero.
+(def- batch-of-loop ((counts (list i64)) (u i64) (acc (list i64))) -> (list i64)
+  (if (null counts)
+    (reverse acc)
+    (batch-of-loop (cdr counts) (fx+ u 1)
+                   (let ((go (lambda (self i a)
+                               (if (fx>= i (car counts)) a (funcall self self (fx+ i 1) (cons u a))))))
+                     (funcall go go 0 acc)))))
+
+;; The partition invariant, checked from scratch: CTAs tile [0, N) in order without gaps, none
+;; exceeds block-m, and every row inside a CTA belongs to the user that CTA claims.
+(def- check-partition ((name str) (batch (list i64)) (block-m i64)) -> bool
+  (let* ((ctas (mx/xattn-partition-user-ctas batch block-m))
+         (users (if (null batch) (vec) (apply vec batch)))
+         (go (lambda (self rest next)
+               (if (null rest)
+                 next
+                 (let* ((cta (car rest)) (u (nth 0 cta)) (start (nth 1 cta)) (n (nth 2 cta)))
+                   (assert-eq (cat name ": no gap or overlap") next start)
+                   (assert-true (cat name ": CTA size in [1, block-m]")
+                                (and (fx>= n 1) (fx<= n block-m)))
+                   (for-each-index (lambda (i) (assert-eq (cat name ": zero cross-user bleed")
+                                                          u (at users (fx+ start i))))
+                                   0 n)
+                   (funcall self self (cdr rest) (fx+ start n)))))))
+    (assert-eq (cat name ": covers every row exactly once") (length batch)
+               (funcall go go ctas 0))))
+
+;; Verifies user-boundary partitioning and per-user tail-K masking, garbage tails included.
+(def- test-xattn () -> bool (!io !try)
+  (let ((batch (batch-of-loop (list 3 7 1 19) 0 nil)))
+    (assert-eq "exact CTAs for [3 7 1 19] at block-m 4"
+               (list (list 0 0 3) (list 1 3 4) (list 1 7 3) (list 2 10 1)
+                     (list 3 11 4) (list 3 15 4) (list 3 19 4) (list 3 23 4) (list 3 27 3))
+               (mx/xattn-partition-user-ctas batch 4))
+    (for-each-index (lambda (j) (check-partition (cat "[3 7 1 19] block-m " (str (nth j (list 1 4 8 16 19 30 1000))))
+                                                 batch (nth j (list 1 4 8 16 19 30 1000))))
+                    0 7)
+    ;; A block larger than the whole batch still may not merge users into one CTA.
+    (assert-eq "oversized block keeps users apart"
+               (list (list 0 0 3) (list 1 3 7) (list 2 10 1) (list 3 11 19))
+               (mx/xattn-partition-user-ctas batch 1000)))
+  (check-partition "many small users" (batch-of-loop (gen (lambda (i) (fx+ 1 (fxmod (fx* i 7) 13))) 40) 0 nil) 8)
+  (assert-eq "empty batch" nil (mx/xattn-partition-user-ctas nil 8))
+  (assert-eq "single row" (list (list 5 0 1)) (mx/xattn-partition-user-ctas (list 5) 8))
+  (assert-eq "sparse user ids keep their ids" (list (list -2 0 2) (list 9 2 1))
+             (mx/xattn-partition-user-ctas (list -2 -2 9) 8))
+  (assert-raises "unsorted batch" (lambda () (mx/xattn-partition-user-ctas (list 0 1 1 0) 4)))
+  (assert-raises "block-m = 0" (lambda () (mx/xattn-partition-user-ctas (list 0) 0)))
+  (assert-raises "block-m < 0" (lambda () (mx/xattn-partition-user-ctas (list 0) -4)))
+  ;; Rows for users [0 0 1 2] with KV lengths [3 0 5] at max-kv 5: tails hold huge garbage and
+  ;; NaN on purpose, since masking must not let either leak into the softmax.
+  (let* ((scores (list 1.0 2.0 3.0 1.0e20 (num/f64-nan)
+                       -0.0 0.5 -2.5 1.0e20 1.0e20
+                       9.0 9.0 9.0 9.0 9.0
+                       4.0 5.0 6.0 7.0 8.0))
+         (masked (mx/xattn-tail-k-mask-scores scores (list 0 0 1 2) (list 3 0 5) 5))
+         (m (mx/xattn-mask-value)))
+    (assert-f64-list "tail-K mask" (list 1.0 2.0 3.0 m m
+                                         -0.0 0.5 -2.5 m m
+                                         m m m m m
+                                         4.0 5.0 6.0 7.0 8.0)
+                     masked)
+    (assert-f64-bits "mask value is true -Inf" (num/f64-ninf) m)
+    ;; Masking an already masked tile changes nothing, which catches off-by-one tails.
+    (assert-f64-list "mask is idempotent" masked
+                     (mx/xattn-tail-k-mask-scores masked (list 0 0 1 2) (list 3 0 5) 5)))
+  ;; -Inf stays below even -1e31 and -1e300, so the masked lane can never win the softmax.
+  (assert-f64-list "very negative valid score still beats the mask" (list 1.0 0.0)
+                   (mx/xattn-masked-softmax
+                     (mx/xattn-tail-k-mask-scores (list -1.0e31 7.0) (list 0) (list 1) 2) 1))
+  (assert-f64-list "extreme valid scores" (list 0.0 1.0 0.0)
+                   (mx/xattn-masked-softmax (list -1.0e300 1.0e300 1.0e300) 2))
+  (assert-f64-list "kv-len = 0 gives all zeros, never uniform" (list 0.0 0.0)
+                   (mx/xattn-masked-softmax (list 1.0 2.0) 0))
+  (assert-f64-list "kv-len = 0 masked row" (list 0.0 0.0 0.0)
+                   (mx/xattn-masked-softmax
+                     (mx/xattn-tail-k-mask-scores (list 1.0 2.0 (num/f64-nan)) (list 0) (list 0) 3) 0))
+  (assert-f64-list "ordinary row excludes the tail" (list 0.5 0.5 0.0)
+                   (mx/xattn-masked-softmax (list 3.0 3.0 1.0e20) 2))
+  (assert-f64-list "tail NaN never enters the reductions" (list 1.0 0.0)
+                   (mx/xattn-masked-softmax (list 2.0 (num/f64-nan)) 1))
+  (assert-f64-list "+Inf lanes share the weight" (list 0.5 0.0 0.5 0.0)
+                   (mx/xattn-masked-softmax (list (num/f64-inf) 1.0e300 (num/f64-inf) 9.0) 3))
+  (assert-f64-list "no valid score above -Inf" (list 0.0 0.0)
+                   (mx/xattn-masked-softmax (list (num/f64-ninf) 5.0) 1))
+  (assert-raises "valid NaN score" (lambda () (mx/xattn-masked-softmax (list (num/f64-nan) 1.0) 1)))
+  (assert-raises "softmax kv-len above row" (lambda () (mx/xattn-masked-softmax (list 1.0) 2)))
+  (assert-raises "softmax kv-len negative" (lambda () (mx/xattn-masked-softmax (list 1.0) -1)))
+  (assert-raises "negative user id"
+                 (lambda () (mx/xattn-tail-k-mask-scores (list 1.0 2.0) (list -1) (list 2) 2)))
+  (assert-eq "empty scores" nil (mx/xattn-tail-k-mask-scores nil nil (list 2) 4))
+  (assert-raises "kv-len above max-kv, even unused"
+                 (lambda () (mx/xattn-tail-k-mask-scores (list 1.0 2.0) (list 0) (list 2 3) 2)))
+  (assert-raises "negative kv-len"
+                 (lambda () (mx/xattn-tail-k-mask-scores (list 1.0 2.0) (list 0) (list -1) 2)))
+  (assert-raises "user without a kv-len"
+                 (lambda () (mx/xattn-tail-k-mask-scores (list 1.0 2.0) (list 7) (list 2) 2)))
+  (assert-raises "unsorted rows"
+                 (lambda () (mx/xattn-tail-k-mask-scores (list 1.0 2.0) (list 1 0) (list 1 1) 1)))
+  (assert-raises "scores are not rows x max-kv"
+                 (lambda () (mx/xattn-tail-k-mask-scores (list 1.0 2.0 3.0) (list 0) (list 2) 2)))
+  (assert-raises "max-kv = 0" (lambda () (mx/xattn-tail-k-mask-scores nil nil nil 0)))
+  (print "  [OK] CTA partitioning with zero bleed and exact coverage, per-user tail-K masking")
+  t)
+
+;; Exact @opt-hot target set of lib/ml/ocp_mxfp.aln, sorted as in the compiler report.
+(def- opt-targets () -> (list str)
+  (list "block-scan" "codes-loop" "copy-n" "dequant-loop" "ident-loop" "mask-row"
+        "pack4" "pack6" "pad-rows" "pow2-loop" "rne-loop" "run-scan" "softmax-weights"))
+
+;; Missing, inlined-only, additional, or inactive @opt-hot targets must fail the gate.
+(def- opt-active ((xs (list str)) names states (i i64)) -> bool
+  (if (null xs)
+    (and (fx= i (len states)) (fx= i (len names)))
+    (let ((fn (cat "ml.ocp_mxfp/" (car xs))))
+      (and (fx< i (len names)) (fx< i (len states)) (equal fn (at names i))
+           (equal fn (get (at states i) "function")) (equal "active" (get (at states i) "status"))
+           (opt-active (cdr xs) names states (fx+ i 1))))))
+
+;; Checks the original module with --opt-notes --json --fail-on-opt-fallback: 0 bailouts, all active.
+(def- test-opt-hot () -> bool (!io !exec)
+  (let* ((r (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" "lib/ml/ocp_mxfp.aln"
+                                "-O2" "--check-only" "--opt-notes" "--json" "--fail-on-opt-fallback") ""))
+         (_ (assert-true (cat "opt-notes gate: " (at r 2)) (fx= (at r 0) 0)))
+         (doc (json/decode (at r 1)))
+         (_ (assert-true "opt-notes JSON" (eq (car doc) 'ok)))
+         (on (get (cdr doc) "opt_notes"))
+         (pure (sh/exec-cmd (list "./build/alien" "-O1" "--caps" "none" "--lib-dir" "lib"
+                                   "--file" "lib/ml/ocp_mxfp.aln" "--check-only") ""))
+         (_ (assert-true (cat "--caps none: " (at pure 2)) (fx= (at pure 0) 0))))
+    (assert-true "0 @opt-hot bailouts, exact active target set"
+                 (and (fx= (get on "target_bailout_count") 0)
+                      (opt-active (opt-targets) (get on "targets") (get on "target_status") 0)))
+    (print "  [OK] @opt-hot gate: 13 targets active, 0 bailouts; module is --caps none")
+    t))
+
+;; Runs the whole Wave 12C suite and prints the pass marker the ML runner looks for.
+(def main () (!io !exec !try)
+  (print "=== M58 OCP MXFP6/MXFP4, CDNA4 K128, grouped cross-attention suite ===")
+  (test-elements)
+  (test-ue8m0)
+  (test-blocks)
+  (test-ptx)
+  (test-cdna4)
+  (test-xattn)
+  (test-opt-hot)
+  (print "M58_OCP_MXFP_CDNA4_XATTN_OK")
+  0)
