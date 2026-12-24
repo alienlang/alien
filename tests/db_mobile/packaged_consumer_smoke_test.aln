@@ -510,6 +510,7 @@
     "static void m_gbreg(JNIEnv *e, jbyteArray a, jsize st, jsize ln, jbyte *buf) {\n"
     "  (void)e;\n"
     "  if (m_pending()) return;\n"
+    "  if (!a || st || ln != ((MockBytes *)a)->len || !((MockBytes *)a)->data) _exit(71);\n"
     "  g_gbreg_calls++;\n"
     "#ifdef ADM_JNI_WRAP\n"
     "  if (a == g_seal_src && a != NULL) {\n"
@@ -1342,11 +1343,12 @@
     "void __wrap_free(void *p);\n"
     "int64_t __real_adm_jni_s_slot_op(uint8_t *b, int64_t l, int64_t op, int64_t a0, int64_t a1, int64_t *io);\n"
     "int64_t __wrap_adm_jni_s_slot_op(uint8_t *b, int64_t l, int64_t op, int64_t a0, int64_t a1, int64_t *io);\n"
-    "/* While armed, every 4 MiB malloc (a response buffer) fails, else g_resp_mallocs counts it; g_ops counts slot\n"
+    "/* Fail allocations matching the armed size, count successful response allocations; g_ops counts slot\n"
     "   ops by code (5 shell pin, 6 DB pin, 7 unpin), g_unpins counts unpins as no-op / live shell / live DB, and\n"
     "   g_live_pins is the pin balance (a successful publish consumes its shell pin, and every unpin call, even a\n"
     "   no-op one, must drop a live pin); all run under the adm_jni.c mutex. */\n"
-    "static int g_oom_armed = 0, g_oom_hits = 0, g_resp_mallocs = 0, g_ops[32], g_unpins[3];\n"
+    "static size_t g_oom_size;\n"
+    "static int g_oom_hits, g_resp_mallocs, g_ops[32], g_unpins[3];\n"
     "static long g_live_pins = 0;\n"
     "/* Mirror of adm_jni.c's 32-byte AdmJniPin (handle, shell/dbh, resp, is_shell): an unpin's words are copied out\n"
     "   by memcpy, so the counters never read the pin through an incompatible lvalue type or index past a member. */\n"
@@ -1358,7 +1360,7 @@
     "} MockPin;\n"
     "_Static_assert(sizeof(MockPin) == 32u, \"MockPin must mirror AdmJniPin\");\n"
     "void *__wrap_malloc(size_t n) {\n"
-    "  if (g_oom_armed && n == 4194304u) {\n"
+    "  if (g_oom_size && n == g_oom_size) {\n"
     "    g_oom_hits++;\n"
     "    return NULL;\n"
     "  }\n"
@@ -1399,18 +1401,18 @@
     "  g_gbreg_calls = 0;\n"
     "  st_arr[0] = 77;\n"
     "  fl_arr[0] = 77;\n"
-    "  g_oom_armed = 1;\n"
+    "  g_oom_size = 4194304u;\n"
     "}\n"
     "static int ops_sum(void) {\n"
     "  int n = 0;\n"
     "  for (int i = 0; i < 32; i++) n += g_ops[i];\n"
     "  return n;\n"
     "}\n"
-    "/* Disarm; 1 iff the call returned NULL with ADM_ERR_CAPACITY_EXCEEDED after exactly one failed 4 MiB malloc and\n"
+    "/* Disarm; 1 iff the call returned NULL with ADM_ERR_CAPACITY_EXCEEDED after exactly one failed malloc and\n"
     "   `gbreg` GetByteArrayRegion calls, with exactly one pin of the right kind (`db`: DB pin op 6, else shell pin\n"
     "   op 5), one unpin call that drops it live, and no other slot op. */\n"
     "static int oom_ok(jbyteArray r, jint status, int db, int gbreg) {\n"
-    "  g_oom_armed = 0;\n"
+    "  g_oom_size = 0;\n"
     "  int acq = g_ops[db ? 6 : 5], rel = g_unpins[db ? 2 : 1], other = ops_sum() - acq - g_ops[7];\n"
     "  int ok = r == NULL && status == ADM_ERR_CAPACITY_EXCEEDED && g_oom_hits == 1 && g_gbreg_calls == gbreg &&\n"
     "      acq == 1 && rel == 1 && g_ops[7] == 1 && other == 0;\n"
@@ -1431,6 +1433,39 @@
     "    case 6: return JN(nativeDbSyncPassSealed)(&env, NULL, db, (jstring)\"p\", 1, 1, &fl);\n"
     "    default: return JN(nativeDbSyncStepSealed)(&env, NULL, db, 0, (jstring)\"p\", &req, 0, 0, &fl);\n"
     "  }\n"
+    "}\n"
+    "/* Invalid lengths must stop before the first pin, allocation or copy. A JNI fault suppresses status. */\n"
+    "static int buffer_faults(jlong shell) {\n"
+    "  jlong db = JN(nativeDbOpen)(&env, NULL, shell, (jstring)\"notes\", JNI_TRUE, &fl);\n"
+    "  if (db <= 0) return 103;\n"
+    "  for (int fault = 0; fault <= 1; ++fault) {\n"
+    "    MockBytes bad = {fault ? 4 : 16777217, NULL};\n"
+    "    g_alen_fault = fault ? &bad : NULL;\n"
+    "    oom_arm();\n"
+    "    if (JN(nativeDbExecRaw)(&env, NULL, db, &bad, &st)) return 62;\n"
+    "    if (g_exc_pending != fault || st_arr[0] != (fault ? 77 : ADM_ERR_BAD_ARG)) return 62;\n"
+    "    g_exc_pending = 0;\n"
+    "    bad.len = fault ? 4 : 16777197;\n"
+    "    if (JN(nativeOpenWithOpts)(&env, NULL, shell, (jstring)\"notes\", JNI_TRUE, 1, &bad, &fl)) return 63;\n"
+    "    if (g_exc_pending != fault || fl_arr[0] != (fault ? 77 : ADM_ERR_BAD_ARG)) return 63;\n"
+    "    if (ops_sum() || g_gbreg_calls || g_oom_hits || g_resp_mallocs) return 64;\n"
+    "    g_alen_fault = NULL;\n"
+    "    g_exc_pending = 0;\n"
+    "  }\n"
+    "  /* A request OOM after allocating the response must return that buffer to the slot for retry. */\n"
+    "  oom_arm();\n"
+    "  g_oom_size = (size_t)req.len;\n"
+    "  jbyteArray r = JN(nativeDbExecRaw)(&env, NULL, db, &req, &st);\n"
+    "  if (!oom_ok(r, st_arr[0], 1, 0) || g_resp_mallocs != 1 || g_live_pins) return 65;\n"
+    "  r = JN(nativeDbExecRaw)(&env, NULL, db, &req, &st);\n"
+    "  if (!r || st_arr[0] || g_resp_mallocs != 1 || g_gbreg_calls != 1 || g_live_pins) return 66;\n"
+    "  m_del(&env, r);\n"
+    "  if (JN(nativeDbClose)(&env, NULL, db)) return 67;\n"
+    "  oom_arm();\n"
+    "  g_oom_size = (size_t)req.len;\n"
+    "  jlong h = JN(nativeOpenWithOpts)(&env, NULL, shell, (jstring)\"notes\", JNI_TRUE, 1, &req, &fl);\n"
+    "  if (h || !oom_ok(NULL, fl_arr[0], 0, 0) || g_resp_mallocs || g_live_pins) return 70;\n"
+    "  return 0;\n"
     "}\n"
     "/* Each DB op runs on a fresh slot (its response buffer attaches lazily); the released slot then serves an\n"
     "   exec that attaches the buffer once. Creates skip the request copy once the private buffer fails. */\n"
@@ -1465,6 +1500,8 @@
     "  r = JN(nativeDbCreateSealed)(&env, NULL, s3, (jstring)\"sealed\", 1, 1 << 20, &bk, &bk, 7, &bk, &req, &st);\n"
     "  int wiped = key_zeroed(3, 1);\n"
     "  if (!oom_ok(r, st_arr[0], 0, 3) || !wiped || g_seal_calls != calls0) return 121;\n"
+    "  int rc = buffer_faults(s3);\n"
+    "  if (rc) return rc;\n"
     "  if (JN(nativeShellDestroy)(&env, NULL, s3) != ADM_OK) return 122;\n"
     "  printf(\"[PASS] adm_jni OOM: 8 DB byte ops + 2 creates (4 MiB), exact-once pin release\\n\");\n"
     "  return 0;\n"
@@ -1825,7 +1862,7 @@
         (vec "    call_end(&c);\n    if (write_region(env, out_flags" "    if (write_region(env, out_flags" "26")
         (vec "    call_end(&c);\n    if (write_region(env, out," "    if (write_region(env, out," "33")
         (vec "    call_end(&c);\n    jsize n" "    jsize n" "35")
-        (vec "adm_jni_s_wipe_inputs(plan, (c).req, (c).req_len," "adm_jni_s_wipe_inputs(plan, (c).req, 0," "9")
+        (vec "adm_jni_s_wipe_inputs(plan, (c).req, (c).sizes[0]," "adm_jni_s_wipe_inputs(plan, (c).req, 0," "9")
         (vec "WIPE_INPUTS(c, plan[0]);" "int64_t saved = plan[0];" "9"
              "    adm_jni_s_wipe_aligned(c.pin.resp,"
              "    WIPE_INPUTS(c, saved);\n    adm_jni_s_wipe_aligned(c.pin.resp,")
@@ -1835,11 +1872,11 @@
         (vec "sizeof((c).keys.key))" "0)" "82")
         (vec "sizeof((c).keys.key))" "sizeof((c).keys.key[0]))" "82")
         (vec "        if (c->pin.resp == NULL) return ADM_ERR_CAPACITY_EXCEEDED;\n" "" "104")
-        (vec "(plan & ADM_JNI_PLAN_RESP) != 0 && c->pin.resp == NULL)" "(plan & ADM_JNI_PLAN_RESP) != 0)" "112")
-        (vec "(plan & ADM_JNI_PLAN_RESP) != 0 && c" "op == ADM_JNI_PIN_DB && c" "5")
+        (vec "c->sizes[1] && !c->pin.resp" "c->sizes[1]" "112")
+        (vec "c->sizes[1] && !c->pin.resp" "op == ADM_JNI_PIN_DB && c->sizes[1] && !c->pin.resp" "5")
         (vec "locked_op(op, handle," "locked_op(op == ADM_JNI_PIN_DB ? ADM_JNI_PIN_SHELL : ADM_JNI_PIN_DB, handle," "2")
-        (vec "(ADM_JNI_PLAN_REQ | ADM_JNI_PLAN_DEFS)" "ADM_JNI_PLAN_REQ" "42")
-        (vec "(ADM_JNI_PLAN_REQ | ADM_JNI_PLAN_DEFS)" "ADM_JNI_PLAN_DEFS" "5")
+        (vec "req ? jarray_len(env, req)" "req && (plan & 1) ? jarray_len(env, req)" "42")
+        (vec "req ? jarray_len(env, req)" "req && (plan & 1024) ? jarray_len(env, req)" "5")
         (vec "if ((plan & ADM_JNI_PLAN_NAME)" "if (!(plan & ADM_JNI_PLAN_NAME)" "2")
         (vec "if (plan & ADM_JNI_PLAN_SEAL) {" "if (ka != NULL && ka->arr[2] != NULL) {" "83")
         (vec "    return pending(env) ? ADM_ERR_BAD_ARG : ADM_OK;" "    return ADM_OK;" "102")
@@ -1869,7 +1906,7 @@
         (vec "dst, n, mode) > 0 ? ADM_OK" "dst, n, mode | ADM_JNI_STR_NAME) > 0 ? ADM_OK" "15")
         (vec "dst, n, mode) > 0 ? ADM_OK" "dst, n, mode) >= 0 ? ADM_OK" "15")
         (vec "    opts.open_defs_mv = c.req;\n" "" "42")
-        (vec "    opts.open_defs_mv_len = c.req_len;\n" "" "42")
+        (vec "    opts.open_defs_mv_len = c.sizes[0];\n" "" "42")
         (vec "require_writable, mmap_override, open_verify, seg_format, io)"
              "require_writable | 1, mmap_override, open_verify, seg_format, io)" "47")
         (vec "require_writable, mmap_override, open_verify, seg_format, io)"
@@ -1894,7 +1931,7 @@
         (vec "(int32_t)plan[1]);" "(int32_t)plan[2]);" "33")
         (vec "(jsize)plan[3], c.status" "plan[3] ? 1 : 0, c.status" "54")
         (vec "(jsize)io[0], c.status" "io[0] == 1 ? 0 : (jsize)io[0], c.status" "52")
-        (vec "adm_jni_s_pin_plan(n, plan)" "adm_jni_s_pin_plan(n, plan & ~ADM_JNI_PLAN_REQ)" "8")
+        (vec " : 0, plan, c->sizes)" " : 0, req ? plan : plan & ~1, c->sizes)" "8")
         (vec "kind == SC_DESTROY_DB ? NULL : obj" "obj" "13")
         (vec "kind == SC_DESTROY_DB ? NULL : obj" "NULL" "3")
         (vec "op, handle, owner, io)" "op, owner, handle, io)" "1")
@@ -1904,10 +1941,26 @@
         (vec "adm_jni_s_publish_post(handle," "adm_jni_s_publish_post(c.pin.handle," "25")
         (vec "adm_jni_s_publish_post(handle, (uint8_t *)&c, sizeof(c))"
              "adm_jni_s_publish_post(handle, (uint8_t *)&c, sizeof(c.pin))" "6")
-        (vec "    c->req_len = (size_t)n;\n" "" "5")
+        (vec "#define DB_REQ c->req, c->sizes[0]" "#define DB_REQ c->req, 0" "5")
         (vec "if (c->pin.resp == NULL) return ADM_ERR_CAPACITY_EXCEEDED;"
              "if (c->pin.resp == NULL) rc = ADM_ERR_CAPACITY_EXCEEDED;" "104"
              "return pending(env) ? ADM_ERR_BAD_ARG : ADM_OK;" "return pending(env) ? ADM_ERR_BAD_ARG : rc;")))
+
+;; The plan must reach both allocators and the copy with the exact checked lengths, even on failed acquisitions.
+(def- buffer-host-mutants () -> (list (vec str))
+  (list (vec " : 0, plan, c->sizes)" " : 0, plan, NULL)" "2")
+        (vec "jarray_len(env, req) : 0" "jarray_len(env, req) & 0xffffff : 0" "62")
+        (vec "jarray_len(env, req) : 0" "jarray_len(env, req) == -2 ? 0 : jarray_len(env, req) : 0" "64")
+        (vec "malloc(c->sizes[0])" "malloc(c->sizes[0] + 1)" "65")
+        (vec "malloc(c->sizes[1])" "malloc(c->sizes[1] + 1)" "104")
+        (vec "(jsize)c->sizes[0], (jbyte *)c->req" "(jsize)c->sizes[0] - 1, (jbyte *)c->req" "71")
+        (vec "if (c->req == NULL) return ADM_ERR_CAPACITY_EXCEEDED;"
+             "if (c->req == NULL) return ADM_ERR_BAD_ARG;" "65")
+        (vec "if (c->req == NULL) return ADM_ERR_CAPACITY_EXCEEDED;"
+             "if (!c->req) return c->pin.is_shell ? ADM_ERR_IO : ADM_ERR_CAPACITY_EXCEEDED;" "70")
+        (vec "if (c->req == NULL) return ADM_ERR_CAPACITY_EXCEEDED;"
+             (cat "if (!c->req && c->pin.resp) {\n        free(c->pin.resp);\n        c->pin.resp = NULL;\n    }\n"
+                  "    if (!c->req) return ADM_ERR_CAPACITY_EXCEEDED;") "66")))
 
 ;; Wave 14E shell-create rollback mutants: a published handle after a failed status write, or a leaked core shell or
 ;; table slot.
@@ -1993,8 +2046,8 @@
   -> i64 (!io !fs !fs-ro !exec)
   (if (equal os-name "Linux")
     (run-jni-host-mutants cc jni-c cflags lflags wd
-                          (append (region-host-mutants) (request-mutants) (jni-host-mutants) (shell-rollback-mutants)
-                                  (string-bound-mutants)))
+                          (append (buffer-host-mutants) (region-host-mutants) (request-mutants) (jni-host-mutants)
+                                  (shell-rollback-mutants) (string-bound-mutants)))
     (progn (print "[SKIP] packaged_consumer_smoke adm_jni.c host mutants: -Wl,--wrap needs a Linux linker") 0)))
 
 ;; Compile adm_jni.c under -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic (plus ASan/UBSan when available) and

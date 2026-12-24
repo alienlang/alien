@@ -2,10 +2,6 @@
 #ifndef ADM_JNI_LEAF_S_H
 #define ADM_JNI_LEAF_S_H
 #include <stdint.h>
-#if !defined(__cplusplus) && __STDC_VERSION__ >= 201112L
-#include <stddef.h>
-#include "adm_core.h"
-#endif
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "adm_jni_leaf_s requires a little-endian target"
 #endif
@@ -21,6 +17,22 @@
 #ifdef __cplusplus
 extern "C" {
 #elif __STDC_VERSION__ >= 201112L
+#include <stddef.h>
+#include "adm_core.h"
+/* Opaque slot storage: 16 shells, 64 DBs and two counters. */
+typedef uint64_t AdmJniTable[562];
+_Static_assert(sizeof(AdmJniTable) == 4496u && _Alignof(AdmJniTable) == 8u, "opaque table ABI drift");
+#ifdef JNIEXPORT
+_Static_assert(_Generic((jint *)0, int32_t *: 1, default: 0) && _Generic((jlong *)0, int64_t *: 1, default: 0),
+               "JNI integer ABI drift");
+/* Sealed create and open borrow the three arrays in AdmJniSealKeys order through the synchronous call. */
+typedef struct {
+    jbyteArray arr[3];
+    jlong group_id, min_gen;
+} AdmJniKeyArgs;
+#define ADM_KEY_ARGS jbyteArray db_id, jbyteArray at_rest, jlong group, jbyteArray sync
+#define ADM_KEYS(gen) (&(AdmJniKeyArgs){ { db_id, at_rest, sync }, group, gen })
+#endif
 /* Pin ops write four words. Unpin returns resp to its DB slot and clears the borrowed shell/dbh. */
 typedef struct {
     int64_t handle;
@@ -38,7 +50,8 @@ typedef struct {
     AdmJniPin pin;
     int32_t status[3]; /* rc/class, writable/aux, degraded/skew */
     uint8_t *req;
-    size_t req_len, resp_len;
+    uint64_t sizes[2]; /* request length, response capacity */
+    size_t resp_len;
     AdmJniSealKeys keys;
     char name[128];
 } AdmJniCall;
@@ -58,6 +71,12 @@ _Static_assert(sizeof(AdmJniSealKeys) == 160u && _Alignof(AdmJniSealKeys) == 8u 
                JNI_FIELD(AdmJniSealKeys, key, 0, 96) && JNI_FIELD(AdmJniSealKeys, cfg, 96, 64) &&
                JNI_KEY(db_id, 0) && JNI_KEY(dek_atrest, 2) && JNI_KEY(dek_sync, 5) &&
                JNI_WORD(AdmSealKeyConfig, group_id, 4) && JNI_WORD(AdmSealKeyConfig, min_generation, 7), "Seal ABI");
+_Static_assert(sizeof(uintptr_t) == 8u && sizeof(size_t) == 8u && sizeof(void *) == 8u && sizeof(_Bool) == 1u &&
+               ADM_BRIDGE_MAX_NAME_BYTES == 64u && ADM_ADMR_MAX_BYTES == 4194304u && ADM_SEAL_KEY_BYTES == 32u &&
+               ADM_U60_MAX == UINT64_C(1152921504606846975) && ADM_SEAL_DB_ID_BYTES == 32u &&
+               ADM_OK == 0 && ADM_ERR_BAD_ARG == -1 && ADM_ERR_BAD_RECORD == -2 && ADM_ERR_LOCKED == -5 &&
+               ADM_ERR_CAPACITY_EXCEEDED == -11 && ADM_ERR_UNKNOWN_OUTCOME == -14 && ADM_ERR_IO == -16 &&
+               ADM_ERR_WRONG_KEY == -19, "LP64/core constant ABI drift");
 #undef JNI_FIELD
 #undef JNI_WORD
 #undef JNI_OPT
@@ -76,10 +95,9 @@ ADM_JNI_LEAF adm_jni_s_valid_utf8_no_nul(const uint8_t *s_base, int64_t s_len);
 ADM_JNI_LEAF adm_jni_s_valid_bridge_ident(const uint8_t *s_base, int64_t s_len, int64_t allow_tag);
 ADM_JNI_LEAF adm_jni_s_valid_jstr(const uint8_t *s_base, int64_t s_len, int64_t mode);
 ADM_JNI_LEAF adm_jni_s_check_args(int64_t mode, int64_t a, int64_t b, int64_t c);
-ADM_JNI_LEAF adm_jni_s_pin_plan(int64_t n, int64_t plan);
-/* Steps consumed by the host. Input wipe policy stays private to the leaf. */
-enum { ADM_JNI_PLAN_REQ = 1, ADM_JNI_PLAN_NAME = 2,
-       ADM_JNI_PLAN_SEAL = 256, ADM_JNI_PLAN_RESP = 512, ADM_JNI_PLAN_DEFS = 1024 };
+ADM_JNI_LEAF adm_jni_s_pin_plan(int64_t n, int64_t plan, uint64_t *sizes);
+/* Only JNI strings and key arrays need host dispatch. */
+enum { ADM_JNI_PLAN_NAME = 2, ADM_JNI_PLAN_SEAL = 256 };
 ADM_JNI_LEAF adm_jni_s_wipe(uint8_t *buf_base, int64_t buf_len);
 /* Safe for any span; `start` repeats its base. 64-bit volatile stores need 8-byte alignment, else bytes. */
 ADM_JNI_LEAF adm_jni_s_wipe_aligned(uint8_t *span_base, int64_t span_len, const uint8_t *start);
@@ -101,6 +119,10 @@ enum {
     SC_DESTROY_DB, SC_PROFILE, SC_DUR_CLASS, SC_FREE_SPACE, SC_SET_MMAP, SC_MMAP,
     SC_FLUSH, SC_DUR_CB, SC_MANIFEST_GEN, SC_MAPPED, SC_SEG_FMT
 };
+#if !defined(__cplusplus) && __STDC_VERSION__ >= 201112L
+_Static_assert(SC_SEG_FMT == 10 && BYTE_CREATE_SEALED == 9 && ADM_JNI_PIN_SHELL == 5 && ADM_JNI_PIN_DB == 6,
+               "JNI plan ABI drift");
+#endif
 ADM_JNI_LEAF adm_jni_s_call_pre(int64_t kind, int64_t has_env, int64_t out_len, int64_t arg, int64_t *io);
 /* Region: +1 int, -1 long, 0 skip. */
 ADM_JNI_LEAF adm_jni_s_call_post(int64_t kind, int64_t raw, int64_t v, int64_t *io);

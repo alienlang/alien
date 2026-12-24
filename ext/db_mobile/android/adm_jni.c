@@ -16,27 +16,8 @@
 #define ADM_NATIVE(type, name, ...) \
     JNIEXPORT type JNICALL Java_com_alien_dbmobile_AlienDBNative_##name(ADM_JNI_ARGS, __VA_ARGS__)
 
-/* Opaque table: 16 shell slots, 64 DB slots and two counters. Only adm_jni_leaf_s.aln knows the layout. */
-static uint64_t g_tab[562];
-
-/* Borrowed JNI seal-key arguments (arr in AdmJniSealKeys key order) shared by the sealed create/open entrypoints. */
-typedef struct {
-    jbyteArray arr[3];
-    jlong      group_id, min_gen;
-} AdmJniKeyArgs;
-
-_Static_assert(sizeof(uintptr_t) == 8u && sizeof(size_t) == 8u && sizeof(void *) == 8u && sizeof(bool) == 1u &&
-               _Generic((jint *)0, int32_t *: 1, default: 0) && ADM_BRIDGE_MAX_NAME_BYTES == 64u &&
-               ADM_ADMR_MAX_BYTES == 4194304u && ADM_U60_MAX == UINT64_C(1152921504606846975) &&
-               ADM_SEAL_KEY_BYTES == 32u && ADM_SEAL_DB_ID_BYTES == 32u &&
-               ADM_OK == 0 && ADM_ERR_BAD_ARG == -1 && ADM_ERR_BAD_RECORD == -2 && ADM_ERR_LOCKED == -5 &&
-               ADM_ERR_CAPACITY_EXCEEDED == -11 && ADM_ERR_UNKNOWN_OUTCOME == -14 && ADM_ERR_IO == -16 &&
-               ADM_ERR_WRONG_KEY == -19 && SC_SEG_FMT == 10 && BYTE_CREATE_SEALED == 9, "LP64/constant ABI drift");
-_Static_assert(_Generic((jlong *)0, int64_t *: 1, default: 0), "jlong must be int64_t");
-_Static_assert(sizeof(g_tab) == 4496u && _Alignof(uint64_t) == 8u, "opaque table ABI drift");
-_Static_assert(ADM_JNI_PIN_SHELL == 5 && ADM_JNI_PIN_DB == 6, "pin plan ABI drift");
-
-/* g_adm_jni_mu guards g_tab; JNI entrypoints and the core callback start without it. */
+/* Only the slot leaf interprets the table. Entry points and callbacks start without the mutex. */
+static AdmJniTable           g_tab;
 static pthread_mutex_t       g_adm_jni_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local int64_t g_thread_owner;
 
@@ -110,11 +91,9 @@ static ADM_SHARED int32_t call_begin(JNIEnv *env, AdmJniCall *c, int32_t rc, int
     memset(c, 0, sizeof(*c));
     if (rc != ADM_OK) return rc;
     if ((plan & ADM_JNI_PLAN_NAME) && COPY_STR(name, c->name, NAME)) return ADM_ERR_BAD_ARG;
-    jsize n = (plan & (ADM_JNI_PLAN_REQ | ADM_JNI_PLAN_DEFS)) ? jarray_len(env, req) : 0;
-    int64_t op = adm_jni_s_pin_plan(n, plan);
+    int64_t op = adm_jni_s_pin_plan(req ? jarray_len(env, req) : 0, plan, c->sizes);
     if (op < 0) return (int32_t)op;
     if (plan & ADM_JNI_PLAN_SEAL) {
-        /* The leaf validates ids and lengths and points cfg at the selected key buffers (sync is optional). */
         if (!ka) return ADM_ERR_BAD_ARG;
         AdmJniSealKeys *k = &c->keys;
         int64_t lens[3];
@@ -129,21 +108,20 @@ static ADM_SHARED int32_t call_begin(JNIEnv *env, AdmJniCall *c, int32_t rc, int
     }
     rc = (int32_t)locked_op(op, handle, (int64_t *)&c->pin);
     if (rc != ADM_OK) return rc;
-    if ((plan & ADM_JNI_PLAN_RESP) != 0 && c->pin.resp == NULL) {
-        c->pin.resp = malloc(ADM_ADMR_MAX_BYTES);
+    if (c->sizes[1] && !c->pin.resp) {
+        c->pin.resp = malloc(c->sizes[1]);
         if (c->pin.resp == NULL) return ADM_ERR_CAPACITY_EXCEEDED;
     }
-    if (!n) return ADM_OK;
-    c->req = malloc((size_t)n);
+    if (!c->sizes[0]) return ADM_OK;
+    c->req = malloc(c->sizes[0]);
     if (c->req == NULL) return ADM_ERR_CAPACITY_EXCEEDED;
-    c->req_len = (size_t)n;
-    (*env)->GetByteArrayRegion(env, req, 0, n, (jbyte *)c->req);
+    (*env)->GetByteArrayRegion(env, req, 0, (jsize)c->sizes[0], (jbyte *)c->req);
     return pending(env) ? ADM_ERR_BAD_ARG : ADM_OK;
 }
 
 /* Wipe once after the last core use or a failed acquisition/copy. Never include cfg in the key span. */
 #define WIPE_INPUTS(c, plan) \
-    adm_jni_s_wipe_inputs(plan, (c).req, (c).req_len, (uint8_t *)(c).keys.key, sizeof((c).keys.key))
+    adm_jni_s_wipe_inputs(plan, (c).req, (c).sizes[0], (uint8_t *)(c).keys.key, sizeof((c).keys.key))
 
 /* DB pins return their response buffer to the slot. Only live pins require the mutex. */
 static ADM_SHARED void call_end(AdmJniCall *c) {
@@ -177,7 +155,7 @@ static jlong open_db_common(JNIEnv *env, jlong shell_handle, jstring db_name, jb
     AdmJniCall c;
     rc = call_begin(env, &c, rc, io[1], shell_handle, db_name, defs_arr, ka);
     opts.open_defs_mv = c.req;
-    opts.open_defs_mv_len = c.req_len;
+    opts.open_defs_mv_len = c.sizes[0];
     AdmDbHandle *dbh = NULL;
     if (rc == ADM_OK)
         rc = (io[1] & ADM_JNI_PLAN_SEAL)
@@ -202,8 +180,8 @@ static jlong open_db_common(JNIEnv *env, jlong shell_handle, jstring db_name, jb
 }
 
 /* Keep each pointer and its extent together at the core ABI boundary. */
-#define DB_REQ c->req, c->req_len
-#define DB_RESP c->pin.resp, ADM_ADMR_MAX_BYTES, &c->resp_len
+#define DB_REQ c->req, c->sizes[0]
+#define DB_RESP c->pin.resp, c->sizes[1], &c->resp_len
 #define DB_OP(op, fn, ...) case BYTE_##op: return adm_db_##fn(c->pin.dbh, __VA_ARGS__)
 static int32_t bytes_core(ByteOp kind, AdmJniCall *c, jint arg, jlong x, jlong y) {
     switch (kind) {
@@ -371,14 +349,11 @@ ADM_NATIVE(jint, nativeEmitLiveHint, jstring store_id, jstring query_tag, jlong 
     return COPY_STR(query_tag, buf, TAG);
 }
 
-/* Sealed create and open borrow the same three key arrays through the synchronous call. */
-#define KEY_ARGS jbyteArray db_id, jbyteArray at_rest, jlong group, jbyteArray sync
-#define KEYS(gen) (&(AdmJniKeyArgs){ { db_id, at_rest, sync }, group, gen })
 ADM_FORWARD(jbyteArray, nativeDbCreate, bytes_op(env, h, BYTE_CREATE, dur, name, req, heap, 0, NULL, out),
             jlong h, jstring name, jint dur, jlong heap, jbyteArray req, jintArray out)
 ADM_FORWARD(jbyteArray, nativeDbCreateSealed,
-            bytes_op(env, h, BYTE_CREATE_SEALED, dur, name, req, heap, 0, KEYS(0), out),
-            jlong h, jstring name, jint dur, jlong heap, KEY_ARGS, jbyteArray req, jintArray out)
+            bytes_op(env, h, BYTE_CREATE_SEALED, dur, name, req, heap, 0, ADM_KEYS(0), out),
+            jlong h, jstring name, jint dur, jlong heap, ADM_KEY_ARGS, jbyteArray req, jintArray out)
 ADM_FORWARD(jbyteArray, nativeDbSyncPassSealed, bytes_op(env, h, BYTE_SYNC_PASS, 0, peer, NULL, pass, rts, NULL, out),
             jlong h, jstring peer, jlong pass, jlong rts, jintArray out)
 ADM_FORWARD(jbyteArray, nativeDbSyncStepSealed, bytes_op(env, h, BYTE_SYNC_STEP, role, peer, req, ms, rows, NULL, out),
@@ -389,7 +364,7 @@ ADM_FORWARD(jbyteArray, nativeDbSyncStepSealed, bytes_op(env, h, BYTE_SYNC_STEP,
                 open_db_common(env, h, name, rw, ADM_JNI_OPEN_##mode, mm, verify, fmt, defs, keys, out), \
                 jlong h, jstring name, jboolean rw, __VA_ARGS__)
 ADM_OPEN(nativeDbOpen, PLAIN, 0, 0, 0, NULL, NULL, jintArray out)
-ADM_OPEN(nativeDbOpenSealed, SEALED, 0, 0, 0, NULL, KEYS(min_gen), KEY_ARGS, jlong min_gen, jintArray out)
+ADM_OPEN(nativeDbOpenSealed, SEALED, 0, 0, 0, NULL, ADM_KEYS(min_gen), ADM_KEY_ARGS, jlong min_gen, jintArray out)
 ADM_OPEN(nativeOpenWithOpts, OPTS, mm, 0, 0, defs, NULL, jint mm, jbyteArray defs, jintArray out)
 ADM_OPEN(nativeOpenWithOpts2, OPTS, mm, verify, fmt, defs, NULL,
          jint mm, jint verify, jint fmt, jbyteArray defs, jintArray out)

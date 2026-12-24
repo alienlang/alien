@@ -21,8 +21,9 @@
   (if (u> kind 9) (return -1))
   (let ((fl i64 (table-ref AdmJniBytesFlags kind)))
     (ptr-put-i64! io 0 fl)
-    (ptr-put-i64! io 1 (if (or (= kind 1) (= kind 3)) -14 -11))
-    (ptr-put-i64! io 2 (if (and (>= kind 4) (<= kind 7)) -11 -2))
+    ;; Only write and durable (1 and 3) have uncertain outcomes; the sync family spans 4..7.
+    (ptr-put-i64! io 1 (if (= (bit-or kind 2) 3) -14 -11))
+    (ptr-put-i64! io 2 (if (u< (- kind 4) 4) -11 -2))
     (ptr-put-i64! io 4 (if (= kind 1) (if (!= arg 0) 1 0) arg))
     (if (< out_len 0) (return -1))
     (if (> out_len 0) (ptr-put-i64! io 3 1))
@@ -51,11 +52,12 @@
   (ptr-put-i64! io 0 0)
   (if (or (slice-null? u) (< (len u) 40) (< mode 1) (> mode 3)) (return -1))
   (if (< out_len 0) (return -1))
-  (if (and (!= mode 1) (< out_len 3))
-    (progn
-      (if (and (= mode 3) (> out_len 0)) (ptr-put-i64! io 0 1))
-      (return -1)))
-  (if (>= out_len 3) (ptr-put-i64! io 0 3))
+  (if (>= out_len 3)
+    (ptr-put-i64! io 0 3)
+    (if (!= mode 1)
+      (progn
+        (if (and (= mode 3) (> out_len 0)) (ptr-put-i64! io 0 1))
+        (return -1))))
   (if (or (u> mmap 2) (u> verify 2) (u> fmt 2)) (return -1))
   (ptr-put-i64! io 1 (if (= mode 3) 1410 1154))
   (field-put! AdmJniOpenOpts size u 0 40)
@@ -103,11 +105,13 @@
       (ptr-put-u64! k 19 min_gen)
       (return (+ 2 sy_ok)))))
 
-;; Reject failed reads. Requests need 1 byte to 16 MiB; optional defs reserve 20 bytes of that limit for a header.
-;; Non-copying calls pass zero. Return the slot operation directly: 5 for a shell pin or 6 for a DB pin.
-(def adm_jni_s_pin_plan ((n i64) (plan i64)) -> i64
-  (let ((req i64 (bit-and plan 1)))
-    (if (or (< n req) (> n (if (!= req 0) 16777216 16777196))) (return -1))
+;; Plan both buffer sizes before pinning. Requests need 1 byte to 16 MiB; defs reserve 20 bytes for a header.
+;; Reject failed reads and unexpected input without touching sizes. Only byte ops need a response, reusable on DB pins.
+(def adm_jni_s_pin_plan ((n i64) (plan i64) (sizes (ptr u64 mut))) -> i64
+  (let ((req i64 (bit-and plan 1)) (defs_max i64 (if (!= (bit-and plan 1024) 0) 16777196 0)))
+    (if (or (ptr-null? sizes) (< n req) (> n (if (!= req 0) 16777216 defs_max))) (return -1))
+    (ptr-put-u64! sizes 0 n)
+    (ptr-put-u64! sizes 1 (if (!= (bit-and plan 512) 0) 4194304 0))
     (return (- 6 (bit-and (shr plan 7) 1)))))
 
 ;; Volatile wipe of any span: 64-bit stores when its base is 8-byte aligned, plus a byte tail; else bytes only.
