@@ -1114,25 +1114,11 @@
   (def- agg-num-f64 ((v SqlValue)) -> f64
     (match v ((SqlReal r) r) (_ (f64/ 0.0 0.0))))
 
-  ;; Single-value revenue-style f64 evaluator (x1 * x2) * (kf - x3), returning NaN on fallback (zero rt_call_clo!).
-  (def- sql-eval-a4 ((x1 SqlValue) (x2 SqlValue) (x3 SqlValue) (kf f64)) -> f64
-    (let* ((v1 (match x1 ((SqlReal r) r) ((SqlInt n) (let ((i (int64-v n))) (if (and (fixnump i) (fx> i -1073741824) (fx< i 1073741824)) (f64 i) (f64/ 0.0 0.0)))) (_ (f64/ 0.0 0.0))))
-           (v2 (match x2 ((SqlReal r) r) ((SqlInt n) (let ((i (int64-v n))) (if (and (fixnump i) (fx> i -1073741824) (fx< i 1073741824)) (f64 i) (f64/ 0.0 0.0)))) (_ (f64/ 0.0 0.0))))
-           (v3 (match x3 ((SqlReal r) r) ((SqlInt n) (let ((i (int64-v n))) (if (and (fixnump i) (fx> i -1073741824) (fx< i 1073741824)) (f64 i) (f64/ 0.0 0.0)))) (_ (f64/ 0.0 0.0)))))
-      (f64* (f64* v1 v2) (f64- kf v3))))
-
-  ;; Single-value binary real arithmetic evaluator (ak 1..3: x1 +|-|* x2 when either side is SqlReal), returning NaN on fallback.
-  (def- sql-eval-a2f ((ak i64) (x1 SqlValue) (x2 SqlValue)) -> f64
-    (match x1
-      ((SqlReal r1)
-       (match x2
-         ((SqlReal r2) (cond ((fx= ak 1) (f64+ r1 r2)) ((fx= ak 2) (f64- r1 r2)) (t (f64* r1 r2))))
-         ((SqlInt n2) (let ((i2 (int64-v n2))) (if (fixnump i2) (let ((v2 (f64 i2))) (cond ((fx= ak 1) (f64+ r1 v2)) ((fx= ak 2) (f64- r1 v2)) (t (f64* r1 v2)))) (f64/ 0.0 0.0))))
-         (_ (f64/ 0.0 0.0))))
-      ((SqlInt n1)
-       (match x2
-         ((SqlReal r2) (let ((i1 (int64-v n1))) (if (fixnump i1) (let ((v1 (f64 i1))) (cond ((fx= ak 1) (f64+ v1 r2)) ((fx= ak 2) (f64- v1 r2)) (t (f64* v1 r2)))) (f64/ 0.0 0.0))))
-         (_ (f64/ 0.0 0.0))))
+  ;; Single-value f64 extractor for revenue-style (x1 * x2) * (kf - x3): SqlReal or small SqlInt -> f64, else NaN.
+  (def- agg-val-f64 ((v SqlValue)) -> f64
+    (match v
+      ((SqlReal r) r)
+      ((SqlInt n) (let ((i (int64-v n))) (if (and (fixnump i) (fx> i -1073741824) (fx< i 1073741824)) (f64 i) (f64/ 0.0 0.0))))
       (_ (f64/ 0.0 0.0))))
 
   ;; Fast numeric classifier for streaming aggregation: (0 null) | (1 fixnum-int) | (2 real) | (3 fallback).
@@ -1314,7 +1300,7 @@
                      (try-fused-agg src1 (ctx-schema env) gb specs (env-maxrows env)
                                     (lambda ((cs (list (BExpr SqlValue)))) -> (fn ((vec SqlValue)) bool) (mk-pred-env cs env))
                                     int-probe-key1 int-probe-key2 env ev ev-arith-plain vkey agg-scalar-key agg-int-key sql-text-of
-                                    agg-num-fast agg-num-i64 agg-num-f64 sql-eval-a4 sql-eval-a2f null-p agg-num-info
+                                    agg-num-fast agg-num-i64 agg-num-f64 agg-val-f64 null-p agg-num-info
                                     vcompare mk-sql-null mk-sql-int64 sql-real vcat-vec)
                      (values nil nil))
                (let* ((rows (if fh nil
@@ -1328,7 +1314,7 @@
                                                      (specs2 (if (null rows) specs (hoist-specs specs env nil))))
                                                  (if (and (pairp rows) (streamable-specs-p specs2))
                                                    (stream-group-agg rows gb2 specs2 env ev ev-arith-plain vkey agg-scalar-key agg-int-key sql-text-of
-                                                                     agg-num-fast agg-num-i64 agg-num-f64 sql-eval-a4 sql-eval-a2f null-p agg-num-info
+                                                                     agg-num-fast agg-num-i64 agg-num-f64 agg-val-f64 null-p agg-num-info
                                                                      vcompare mk-sql-null mk-sql-int64 sql-real vcat-vec)
                                                    (group-posts (if (null gb2) (list rows) (group-rows rows gb2 env)) width specs2 env nil)))))
                                      (posts (if (or (null posts0) (null having)) posts0 (filter-rows posts0 (hoist-maybe having env) env nil)))
