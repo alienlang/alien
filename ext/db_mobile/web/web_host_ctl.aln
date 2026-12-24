@@ -153,7 +153,7 @@
          "reqLsn,endLsn,endRec,opcode,plen,flsn,mode,cls,heapBudget,edId,encName,bootKnown,bootId,"
          "generation,length,crc32c,seg,fmt,reg,seq,salt,firstLsn,replayEndLsn,selectedSlot,logs,unsealedSlot,"
          "stateId,state,stbValid,rec,destroyRec,gate,ok,alreadyDestroying,error,persist-failed,"
-         "type,durability-lost,logName,fromLsn,toLsn,.destroying,.stable,.created"))
+         "type,durability-lost,logName,fromLsn,toLsn,.destroying,.stable,.created,sum"))
 
   ;; Compile-time key id (blob offset * 256 + byte length) for key or comma-separated key run k.
   (defmacro K (k)
@@ -309,15 +309,18 @@
           t
           (has-post-create-p in n (mv-skip in n cur 0) (fx- rem 1))))))
 
+  ;; Edition record span length l (-1 when absent) clamped to 0 unless it is 1..404 bytes.
+  (def- rec-len ((l i64)) -> i64
+    (if (and (fx> l 0) (fx<= l 404)) l 0))
+
   ;; Handle op 19: opfs_inspect_ed [edId, encName, aCls, sCls, fl, log1Sz, dB, cB, tB, s0B, s1B, l1H, postCreate]
   ;; where postCreate is MvBool true iff the listing holds a post-create engine file (JS scans it via op 5 kind 9).
   (def- ctl-opfs-inspect ((in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
     (let* ((o0 (mv-at in n 0 0)) (o1 (mv-at in n 0 1))
            (edl (mv-sp-len in n o0)) (nml (mv-sp-len in n o1))
            (ac (arg-int in n 2 0)) (scl (arg-int in n 3 0)) (fl0 (arg-int in n 4 0)) (l1sz (arg-int in n 5 0))
-           (dl (let ((l (mv-sp-len in n (mv-at in n 0 6)))) (if (and (fx> l 0) (fx<= l 404)) l 0)))
-           (cl (let ((l (mv-sp-len in n (mv-at in n 0 7)))) (if (and (fx> l 0) (fx<= l 404)) l 0)))
-           (tl (let ((l (mv-sp-len in n (mv-at in n 0 8)))) (if (and (fx> l 0) (fx<= l 404)) l 0)))
+           (d0 (mv-sp-len in n (mv-at in n 0 6))) (t0 (mv-sp-len in n (mv-at in n 0 8)))
+           (dl (rec-len d0)) (cl (rec-len (mv-sp-len in n (mv-at in n 0 7)))) (tl (rec-len t0))
            (h0 (fx= (mv-sp-len in n (mv-at in n 0 9)) 65536))
            (h1 (fx= (mv-sp-len in n (mv-at in n 0 10)) 65536))
            (l1o (mv-at in n 0 11)) (l1p (mv-sp-ptr in n l1o)) (l1l (mv-sp-len in n l1o))
@@ -342,14 +345,32 @@
             (if (not (fx= (wo/web-opfs-inspect-ed pkt p insp-sc res 32) 0))
               -1
               (inspect-rec res (ffi-ptr-add sc 136256) (mv-sp-ptr in n o0) edl (mv-sp-ptr in n o1) nml
+                           (fx+ (if (fx< d0 0) 0 1) (cond ((fx= (ffi-read-u8 res 4) 1) 2) ((fx< t0 0) 0) (t 4)))
                            out cap)))))))
 
-  ;; Encode op 19 inspect result res into {stateId, state, stbValid, rec, destroyRec, gate} MvRec at out.
-  (def- inspect-rec ((res int) (sn-buf int) (edp int) (edl i64) (nmp int) (nml i64) (out int) (cap i64)) -> i64 !ffi
+  ;; Field k (0..9) of the op 20 edition summary [stateId, rec mode, rec cls, gate ok, gate mode, gate cls, gate
+  ;; alreadyDestroying, fl, destroyRec mode, destroyRec cls] from op 19 inspect result res; absent parts read 0.
+  (def- ed-sum-at ((res int) (fl i64) (k i64)) -> i64 !ffi
+    (let ((rk (ffi-read-u8 res 1)))
+      (cond
+        ((fx= k 0) (ffi-read-u8 res 0))
+        ((fx< k 3) (if (fx= rk 1) (ffi-read-u8 res (fx+ k 1)) 0))
+        ((fx< k 7) (if (fx= (ffi-read-u8 res 5) 1) (ffi-read-u8 res (fx+ k 2)) 0))
+        ((fx= k 7) fl)
+        (t (if (fx= rk 2) (ffi-read-u8 res (fx- k 6)) 0)))))
+
+  ;; Write edition summary fields k..9 (ed-sum-at) as MvU32 JS Numbers at out+p; returns next offset or -1.
+  (def- mw-ed-sum ((res int) (fl i64) (k i64) (out int) (cap i64) (p i64)) -> i64 !ffi
+    (if (fx>= k 10) p (mw-ed-sum res fl (fx+ k 1) out cap (mw-num out cap p (ed-sum-at res fl k)))))
+
+  ;; Encode op 19 inspect result res into {stateId, state, stbValid, rec, destroyRec, sum, gate} MvRec at out; sum is
+  ;; the edition's op 20 input row, with fl = .destroying present (1) | valid .stable (2) | invalid .stable (4).
+  (def- inspect-rec ((res int) (sn-buf int) (edp int) (edl i64) (nmp int) (nml i64) (fl i64)
+                     (out int) (cap i64)) -> i64 !ffi
     (let* ((st-id (ffi-read-u8 res 0))
            (rk (ffi-read-u8 res 1))
            (sn-len (wc/web-err-str 6 st-id sn-buf 64))
-           (q (kv-num out cap (mw-rec out cap 0 6) (K "stateId") st-id))
+           (q (kv-num out cap (mw-rec out cap 0 7) (K "stateId") st-id))
            (q (kv-span out cap q (K "state") 5 sn-buf (if (fx> sn-len 0) sn-len 0)))
            (q (kv-bool out cap q (K "stbValid") (fx= (ffi-read-u8 res 4) 1)))
            (q (mw-lit out cap q (K "rec")))
@@ -360,6 +381,7 @@
            (q (if (fx= rk 2)
                 (mw-ed-rec out cap q (ffi-read-u8 res 2) (ffi-read-u8 res 3) nil 0 edp edl nmp nml)
                 (mw-null out cap q)))
+           (q (mw-ed-sum res fl 0 out cap (mw-list out cap (mw-lit out cap q (K "sum")) 10)))
            (q (mw-lit out cap q (K "gate"))))
       (if (fx= (ffi-read-u8 res 5) 1)
         (let* ((q (kv-bool out cap (mw-rec out cap q 4) (K "ok") t))
@@ -516,9 +538,9 @@
   ;; Dispatch ops 0..10 (ABI probe, strings, enums, scalar queries, ADML frame check).
   (def- ctl-lo ((op i64) (in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
     (cond
-      ;; Op 0: ctl ABI version probe (6: op 20 plans resumable passes over <= 4096-edition chunks);
-      ;; older codecs answer -1, 2, 3, 4 or 5, so mixed-version hosts fail closed at init.
-      ((fx= op 0) (mw-num out cap 0 6))
+      ;; Op 0: ctl ABI version probe (7: op 19 answers the op 20 edition summary, heap-charge op 29 is retired);
+      ;; older codecs answer -1 or 2..6, so mixed-version hosts fail closed at init.
+      ((fx= op 0) (mw-num out cap 0 7))
       ((fx= op 1)
        (let ((rl (wc/web-err-str (arg-int in n 0 -1) (arg-int in n 1 0) (ffi-ptr-add out 5) (fx- cap 5))))
          (if (fx< rl 0) -1 (progn (ffi-write-u8 out 0 5) (wc/write-u32-le! out 1 rl) (fx+ 5 rl)))))
@@ -631,7 +653,8 @@
                        (fx= (wc/web-check-inner-adms-v1 (mv-sp-ptr in n o0) (arg-int in n 1 0)) 1)))))
       (t -1)))
 
-  ;; Dispatch ops 19..29 (OPFS inspect/lifecycle, policy/ring/durLost/ckpt/admission/clamp/sync/heapCharge).
+  ;; Dispatch ops 19..26 (OPFS inspect and lifecycle, open policy, seal ring, durability lost, checkpoint chunk,
+  ;; admission).
   (def- ctl-hi ((op i64) (in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
     (cond
       ((fx= op 19) (ctl-opfs-inspect in n sc out cap))
@@ -678,10 +701,6 @@
                     ((or (fx< rsv 0) (fx< bud 0) (fx< nd 0)) -2)
                     (t (ws/web-admission-check (i31-clamp u) (i31-clamp mx) rsv bud nd s2)))))
          (mw-i64 out cap 0 rc)))
-      ((fx= op 29)
-       (let ((o0 (mv-at in n 0 0)))
-         (mw-i64 out cap 0 (wc/web-admp-heap-charge (mv-sp-ptr in n o0) (mv-sp-len in n o0)
-                                                    (arg-int in n 1 0)))))
       (t -1)))
 
   ;; Resolve string enum kind at ptr[off..end) via web-rpc-enum; returns enum >= 0 or -1.
@@ -691,25 +710,17 @@
         (if (fx<= n (fx- end (fx+ off 5))) (wr/web-rpc-enum kind (ffi-ptr-add ptr (fx+ off 5)) n) -1))
       -1))
 
-  ;; Copy raw Mv value at in[off..next) into out+p; returns new p or -1 on error/overflow.
-  (def- mw-copy-mv ((in int) (end i64) (off i64) (out int) (cap i64) (p i64)) -> i64 !ffi
-    (let ((nxt (mv-skip in end off 0)))
-      (if (or (fx< p 0) (fx< nxt 0) (fx> (fx+ p (fx- nxt off)) cap))
+  ;; Copy k consecutive raw Mv values starting at in[off] into out+p as one span; returns new p or -1 on
+  ;; error/overflow.
+  (def- copy-k-mv ((in int) (end i64) (off i64) (k i64) (out int) (cap i64) (p i64)) -> i64 !ffi
+    (let* ((nxt (mv-skip-n in end off k 0)) (sz (fx- nxt off)))
+      (if (or (fx< p 0) (fx< nxt 0) (fx> (fx+ p sz) cap))
         -1
-        (let ((sz (fx- nxt off)))
-          (wc/copy-b! out p in off 0 sz)
-          (fx+ p sz)))))
+        (progn (wc/copy-b! out p in off 0 sz) (fx+ p sz)))))
 
-  ;; Copy k consecutive Mv items starting at fcur into out+p; returns new p or -1 on error/overflow.
-  (def- copy-k-mv ((in int) (n i64) (fcur i64) (k i64) (out int) (cap i64) (p i64)) -> i64 !ffi
-    (cond
-      ((or (fx< p 0) (fx<= k 0)) p)
-      ((fx< fcur 0) -1)
-      (t (let ((nxt (mv-skip in n fcur 0)))
-           (if (or (fx< nxt 0) (fx> (fx+ p (fx- nxt fcur)) cap))
-             -1
-             (progn (wc/copy-b! out p in fcur 0 (fx- nxt fcur))
-                    (copy-k-mv in n nxt (fx- k 1) out cap (fx+ p (fx- nxt fcur)))))))))
+  ;; Copy the raw Mv value at in[off] into out+p; returns new p or -1 on error/overflow.
+  (def- mw-copy-mv ((in int) (end i64) (off i64) (out int) (cap i64) (p i64)) -> i64 !ffi
+    (copy-k-mv in end off 1 out cap p))
 
   ;; True iff in[off..n) holds an MvInt (tag 3) with a canonical signed 61-bit payload.
   (def- mv-int-p ((in int) (n i64) (off i64)) -> bool !ffi
@@ -931,12 +942,13 @@
     (cond
       ((fx<= op 10) (ctl-lo op in-ptr in-len sc out cap))
       ((fx<= op 18) (ctl-mid op in-ptr in-len sc out cap))
-      ((fx<= op 29) (ctl-hi op in-ptr in-len sc out cap))
+      ((fx<= op 26) (ctl-hi op in-ptr in-len sc out cap))
       ((fx<= op 37) (ctl-proto op in-ptr in-len out cap))
       ((fx= op 44) (shape-stats in-ptr in-len out cap))
       (t -1)))
 
-  ;; Unified C-ABI control entrypoint: decodes Mv list at in-ptr[0..in-len), uses scratch sc (which must span at
+  ;; Unified C-ABI control entrypoint: decodes the op's MvList (op 44: the raw stats body, also an MvList) at
+  ;; in-ptr[0..in-len), answers -1 for unknown or retired ops (22, 27..29, 31, 35), uses scratch sc (which must span at
   ;; least sc-used(op) bytes; op 20 uses at most its scCap, input arg 3 defaulting to and clamped at the host's fixed
   ;; 196608-byte = 192 KiB scratch, so sc must span min(scCap, 192 KiB) bytes, and stages its 12 * count packed
   ;; editions in out, so cap must exceed them), writes Mv to out, and zeroizes the scratch the op may have written

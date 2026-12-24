@@ -40,15 +40,15 @@ const rmEntry = async (d, n, ctx, opts) => {
 };
 async function openSyncHandle(dir, fn, opts = {}) {
   const { create = false, soft = false, notFoundCode = 'persist-failed', ctx = 'open', details } = opts;
-  let fh;
-  try { fh = await dir.getFileHandle(fn, { create }); } catch (e) {
+  let fh = null;
+  try {
+    fh = await dir.getFileHandle(fn, { create });
+    const sh = await fh.createSyncAccessHandle();
+    return soft ? { kind: 'ok', sh } : sh;
+  } catch (e) {
+    if (fh && e?.name === 'NoModificationAllowedError') throw dbErr('locked', `${fn} locked`);
     if (soft) return isNotFound(e) ? { kind: 'absent' } : { kind: 'unreadable', err: e };
-    throw dbErr(isNotFound(e) ? notFoundCode : 'persist-failed', `${ctx} ${fn}: ${errMsg(e)}`, 0, details);
-  }
-  try { const sh = await fh.createSyncAccessHandle(); return soft ? { kind: 'ok', sh } : sh; } catch (e) {
-    if (e?.name === 'NoModificationAllowedError') throw dbErr('locked', `${fn} locked`);
-    if (soft) return isNotFound(e) ? { kind: 'absent' } : { kind: 'unreadable', err: e };
-    throw dbErr('persist-failed', `${ctx} ${fn}: ${errMsg(e)}`, 0, details);
+    throw dbErr(!fh && isNotFound(e) ? notFoundCode : 'persist-failed', `${ctx} ${fn}: ${errMsg(e)}`, 0, details);
   }
 }
 export class QuarantineRegistry {
@@ -187,8 +187,7 @@ export class OpfsDbSession {
     if (this._lockLease) { const l = this._lockLease; this._lockLease = null; await l.release(); }
   }
 }
-for (const k of ['poisoned', 'closed'])
-  Object.defineProperty(OpfsDbSession.prototype, k, { get() { return this[`_${k}`]; } });
+C.roProps(OpfsDbSession, 'poisoned closed');
 async function rmEdDir(s, nd, ed, keep) {
   await s._rmDirEntries(ed.edDir, keep); if (keep) await rmEntry(ed.edDir, keep, `rm ${keep}`);
   await rmEntry(nd, ed.edDirName, `rm ${ed.edDirName}`, { recursive: false }); s.invalidateSpaceSample();
@@ -217,9 +216,7 @@ export class OpfsAdapter {
     try {
       const est = typeof this._storage?.estimate === 'function' ? await this._storage.estimate() : null;
       const toB = (v) => (typeof v === 'bigint' ? v : Number.isFinite(v) && v >= 0 ? BigInt(Math.floor(v)) : -1n);
-      if (est?.quota !== undefined && est.usage !== undefined) {
-        const q = toB(est.quota), u = toB(est.usage); if (q >= 0n && u >= 0n) fb = C.clampFreeSpace(q, u, 0n);
-      }
+      if (est) fb = C.clampFreeSpace(toB(est.quota), toB(est.usage)); // -1n (absent or bad estimate) clamps to 0n
     } catch { fb = 0n; }
     this._spaceCache = { freeBytes: fb, sampledAt: this._nowMs() }; this._writtenSinceSample = 0n; return fb;
   }
@@ -261,8 +258,7 @@ export class OpfsAdapter {
     try { return f(op.sh); } catch (e) { return { kind: 'unreadable', err: e }; } finally { closeQuiet(op.sh); }
   }
   _readFileVal(d, fn, opts = null) {
-    const ex = typeof opts === 'number' ? opts : (opts?.exactBytes ?? null);
-    const mx = typeof opts === 'object' && opts !== null ? (opts.maxBytes ?? null) : null;
+    const ex = typeof opts === 'number' ? opts : (opts?.exactBytes ?? null), mx = opts?.maxBytes ?? null;
     return this._withReadSync(d, fn, (sh) => {
       const sz = sh.getSize();
       if ((ex !== null && sz !== ex) || (mx !== null && sz > mx))
@@ -372,14 +368,6 @@ export class OpfsAdapter {
     }
     if (toRemove.length > 0) this.invalidateSpaceSample();
   }
-  // Wasm op 20 packs each 10-field edition summary (JS Number or bigint fields) into its 12-byte plan struct.
-  _edSums(eds) {
-    return eds.map((e) => [
-      e.stateId, e.rec?.mode ?? 0, e.rec?.cls ?? 0, e.gate?.ok ? 1 : 0, e.gate?.mode ?? 0, e.gate?.cls ?? 0,
-      e.gate?.alreadyDestroying ? 1 : 0, (e.destRv?.kind === 'ok' ? 1 : 0) | (e.stbValid ? 2 : 0)
-        | (e.stbInvalidPresent ? 4 : 0), e.destroyRec?.mode ?? 0, e.destroyRec?.cls ?? 0,
-    ]);
-  }
   async removeGarbageEdition(nd, ed) { await rmEdDir(this, nd, ed, null); }
   async finishDestroyingEdition(nd, ed, { skipBarrier = false } = {}) {
     const rec = ed.destroyRec;
@@ -389,8 +377,14 @@ export class OpfsAdapter {
     await rmEntry(ed.edDir, '.created', 'rm .created'); this.invalidateSpaceSample();
     await rmEdDir(this, nd, ed, '.destroying');
   }
+  _edSums(eds) { // op 20 input rows: Wasm op 19's `sum`, else the same ten fields packed from the edition
+    return eds.map((e) => ('sum' in e ? e.sum : [e.stateId, e.rec?.mode ?? 0, e.rec?.cls ?? 0, e.gate?.ok ? 1 : 0,
+      e.gate?.mode ?? 0, e.gate?.cls ?? 0, e.gate?.alreadyDestroying ? 1 : 0,
+      (e.destRv?.kind === 'ok' ? 1 : 0) | (e.stbValid ? 2 : 0) | (e.stbInvalidPresent ? 4 : 0),
+      e.destroyRec?.mode ?? 0, e.destroyRec?.cls ?? 0]));
+  }
   // Run a Wasm op 20 lifecycle plan (0=CREATE, 1=OPEN, 2=DESTROY, 3=STABILIZE; returns OPEN's selected index): one
-  // call per pass per 4096-edition chunk answers [err, acts, next pass (-1 = done), carry] with global indices.
+  // call per pass per chunk of 4096 op 19 summaries answers [err, acts, next pass (-1 = done), carry], global indices.
   async _execPlan(op, nd, eds, encName) {
     const dc = this._durabilityClass & 0xff;
     for (let p = 0, c = 0, np = -1; p >= 0; p = np) {
@@ -480,5 +474,4 @@ export class OpfsAdapter {
     });
   }
 }
-for (const k of ['durabilityClass', 'strongestRootClass'])
-  Object.defineProperty(OpfsAdapter.prototype, k, { get() { return this[`_${k}`]; } });
+C.roProps(OpfsAdapter, 'durabilityClass strongestRootClass');
