@@ -1,0 +1,951 @@
+;;; White-box qdecode regressions. Compile with --out-obj and link against the
+;;; sanitized m14_qdecode_hardening_test.c; no RPC or mock of the CPU kernels.
+(import str :as s)
+
+(extern-c env-var "getenv" ((name c-str)) -> c-ptr)
+(extern-c temp-dir "mkdtemp" ((tmpl c-ptr)) -> c-ptr)
+(extern-c rm-dir "rmdir" ((dir c-str)) -> i32)
+(extern-c rm-path "unlink" ((path c-str)) -> i32)
+
+(extern-c alloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+(extern-c fill "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c init "qh_init" ((seed u32)) -> i32)
+(extern-c finish "qh_close" () -> void)
+(extern-c traps "qh_traps" ((on i32)) -> i32)
+(extern-c avx2 "qh_avx2" () -> i32)
+(extern-c vnni "qh_vnni" () -> i32)
+(extern-c quant "qh_quant" ((x c-ptr) (n i64) (bias i32) (q c-ptr) (d c-ptr)
+                           (c c-ptr) (tier i32)) -> i32)
+(extern-c ref-row "qh_ref" ((fmt i32) (x c-ptr) (n i64) (raw c-ptr)) -> i32)
+(extern-c rne "qh_rne" ((bits u32)) -> i32)
+(extern-c panels "qh_panels" ((n i64)) -> i64)
+(extern-c panel-bytes "qh_panel_bytes" ((fmt i32)) -> i64)
+(extern-c nr "qh_nr" () -> i32)
+(extern-c active "qh_active" () -> i64)
+(extern-c reset "qh_reset" () -> void)
+(extern-c code-ptr "qh_code" () -> c-ptr)
+(extern-c msg-ptr "qh_msg" () -> c-ptr)
+(extern-c output "qh_out" () -> u64)
+(extern-c slot "qh_alloc" ((dt i32) (n i64) (plain i32)) -> u64)
+(extern-c drop-slot "qh_drop" ((h u64)) -> void)
+(extern-c slot-ptr "qh_data" ((h u64)) -> c-ptr)
+(extern-c numel "qh_len" ((h u64)) -> i64)
+(extern-c dtype "qh_type" ((h u64)) -> i32)
+(extern-c pool "qh_kv" ((h u64) (blocks i32) (heads i32) (bs i32) (hd i32)) -> void)
+(extern-c pack "qh_pack" ((w i32) (f c-str) (raw u64) (n i64) (k i64) (heads i32)) -> i32)
+(extern-c quantize "qh_quantize" ((f c-str) (src u64) (n i64) (k i64)) -> i32)
+(extern-c gemm "qh_gemm" ((f c-str) (src u64) (w u64) (s u64) (m i32) (n i64) (k i64)) -> i32)
+(extern-c gather "qh_gather" ((f c-str) (w u64) (s u64) (i u64) (n i64) (k i64)) -> i32)
+(extern-c verify-cpu "qh_verify" ((d u64) (m u64) (k u64) (n i32) (logits i32)) -> i32)
+(extern-c spec "qh_spec" ((d u64) (m u64) (k i32) (n i32)) -> i32)
+(extern-c probe "qh_probe" ((x c-ptr) (n i32)) -> f64)
+
+;; Keep the actual runtime diagnostic on an unexpected result.
+(def- code () -> str !ffi (or (ffi-read-cstr (code-ptr) 64) ""))
+
+;; No failed assertion may reach the success marker.
+(def- check! ((label str) (ok bool)) -> bool (!io !ffi)
+  (if ok t
+    (let ((msg (cat "FAIL " label ": " (code) " " (or (ffi-read-cstr (msg-ptr) 256) ""))))
+      (print-err msg)
+      (error msg))))
+
+;; Allocate exact byte counts so sanitizer red zones still bound each array.
+(def- buf ((n i64)) -> int (!io !ffi)
+  (let ((p (alloc n 1))) (check! "calloc" (not (= p 0))) p))
+
+;; Free each separately allocated array after its last observation.
+(def- free-all ((ps (list int))) -> bool !ffi
+  (if (null ps) t (progn (release (car ps)) (free-all (cdr ps)))))
+
+;; Store bit patterns directly: conversion through a float would quiet signaling NaNs.
+(def- bits! ((p int) (i i64) (v i64)) -> bool !ffi
+  (let ((off (fx* i 4)))
+    (ffi-write-u16 p off (fxand v 65535))
+    (ffi-write-u16 p (fx+ off 2) (fxshr v 16))
+    t))
+
+;; Round exactly once at the same precision as the C fixture.
+(def- f32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+;; Fill a half-open interval of float elements.
+(def- floats! ((p int) (i i64) (end i64) (v f64)) -> bool !ffi
+  (if (fx>= i end) t
+    (progn (ffi-write-f32 p (fx* i 4) v) (floats! p (fx+ i 1) end v))))
+
+;; Scalar first; compare each compiled SIMD path to that same baseline.
+(def- tiers () -> (list i64) !ffi
+  (let ((tail (if (= (vnni) 0) nil (list 2))))
+    (cons 0 (if (= (avx2) 0) tail (cons 1 tail)))))
+
+;; The last block has ordinary nontrivial quantization and correction terms.
+(def- ordinary! ((x int) (i i64)) -> bool !ffi
+  (if (fx= i 160) t
+    (progn
+      (ffi-write-f32 x (fx* 4 i) (f64* (f64 (fx- i 144)) (f32 0.37)))
+      (ordinary! x (fx+ i 1)))))
+
+;; Tiny normals, subnormals, exact zero tie, first positive half scale, normal.
+(def- scale-edges! ((x int)) -> bool !ffi
+  (ffi-write-f32 x 0 1.0e-37)
+  (ffi-write-f32 x 4 -2.0e-38)
+  (bits! x 5 8388608)
+  (bits! x 7 1)
+  (bits! x 32 4194304)
+  (bits! x 40 2147483651)
+  (ffi-write-f32 x 256 (f64/ 127.0 33554432.0))
+  (ffi-write-f32 x 260 -1.0e-6)
+  (ffi-write-f32 x 384 (f64/ 128.0 33554432.0))
+  (ffi-write-f32 x 388 (f64/ -64.0 33554432.0))
+  (ffi-write-f32 x 508 (f64/ 1.0 33554432.0))
+  (ordinary! x 128))
+
+;; Assert each byte, including zeros that would terminate a C string.
+(def- bytes! ((p int) (i i64) (end i64) (v i64)) -> bool (!io !ffi)
+  (if (fx>= i end) t
+    (progn
+      (check! (cat "byte " (str i)) (= (ffi-read-u8 p i) v))
+      (bytes! p (fx+ i 1) end v))))
+
+;; Preserve all three bitwise comparisons, including signed zeros.
+(def- scale-tiers! ((ts (list i64)) (x int) (base str)) -> bool (!io !ffi)
+  (if (null ts) t
+    (let ((q (buf 160)) (d (buf 20)) (c (buf 20)))
+      (fill q 85 160)
+      (fill d 85 20)
+      (fill c 85 20)
+      (check! "quant edge" (= (quant x 5 128 q d c (car ts)) 1))
+      (bytes! q 0 96 0)
+      (bytes! c 0 12 0)
+      (check! "zero scales" (and (f64= (ffi-read-f32 d 0) 0.0)
+                                 (f64= (ffi-read-f32 d 4) 0.0)
+                                 (f64= (ffi-read-f32 d 8) 0.0)))
+      (check! "first half" (and (f64= (ffi-read-f32 d 12) (f64/ 1.0 16777216.0))
+                                (= (ffi-read-u8 q 96) 127) (= (ffi-read-u8 q 97) 192)
+                                (= (ffi-read-u8 q 127) 1) (f64> (ffi-read-f32 d 16) 0.0)))
+      (let ((got (cat (ffi-read-str q 160) (ffi-read-str d 20) (ffi-read-str c 20))))
+        (check! "tier parity" (or (= (car ts) 0) (equal base got)))
+        (free-all (list q d c))
+        (scale-tiers! (cdr ts) x got)))))
+
+;; Compare all compiled tiers on the same activation row.
+(def- scale-zero! () -> bool (!io !ffi)
+  (let ((x (buf 640)))
+    (scale-edges! x)
+    (scale-tiers! (tiers) x "")
+    (release x) t))
+
+;; A zero stored scale need not imply zero nibbles when the reciprocal is finite.
+(def- reference! () -> bool (!io !ffi)
+  (let ((x (buf 128)) (raw (buf 34)))
+    (ffi-write-f32 x 0 1.0e-37)
+    (ffi-write-f32 x 12 -5.0e-38)
+    (fill raw 85 34)
+    (check! "tiny q8" (= (ref-row 1 x 1 raw) 1))
+    (bytes! raw 0 34 0)
+    (fill x 0 128)
+    (bits! x 2 5)
+    (fill raw 85 34)
+    (check! "tiny q4" (and (= (ref-row 2 x 1 raw) 1)
+                           (= (fxand (ffi-read-u16 raw 0) 32767) 0)))
+    (bytes! raw 2 18 0)
+    (fill x 0 128)
+    (ffi-write-f32 x 36 1.0e-37)
+    (check! "finite reciprocal" (and (= (ref-row 2 x 1 raw) 1)
+                                     (= (fxand (ffi-read-u16 raw 0) 32767) 0)
+                                     (= (ffi-read-u8 raw 11) 128)
+                                     (= (ffi-read-u8 raw 2) 136)))
+    (free-all (list x raw))))
+
+;; All ISA variants must refuse an unrepresentable row without trapping.
+(def- reject-tiers! ((ts (list i64)) (x int) (n i64)) -> bool (!io !ffi)
+  (if (null ts) t
+    (let ((q (buf (fx* n 32))) (d (buf (fx* n 4))) (c (buf (fx* n 4))))
+      (check! "invalid row" (= (quant x n 128 q d c (car ts)) 0))
+      (free-all (list q d c))
+      (reject-tiers! (cdr ts) x n))))
+
+;; Initialize a repeating integer sequence, exactly representable as binary32.
+(def- cycle! ((p int) (i i64) (n i64) (modulus i64) (bias i64) (scale f64)) -> bool !ffi
+  (if (fx= i n) t
+    (let ((value (fx- (fxmod i modulus) bias)))
+      (ffi-write-f32 p (fx* 4 i) (f64* scale (f64 value)))
+      (cycle! p (fx+ i 1) n modulus bias scale))))
+
+;; Separate finite inputs for activation overflow and the two reference formats.
+(def- fp16-inf! () -> bool (!io !ffi)
+  (let ((x (buf 128)) (raw (buf 34)))
+    (cycle! x 0 32 3 0 1.0e7)
+    (reject-tiers! (tiers) x 1)
+    (floats! x 0 32 1.0e7)
+    (check! "q8 scale inf" (= (ref-row 1 x 1 raw) 0))
+    (floats! x 0 32 -6.0e5)
+    (check! "q4 scale inf" (= (ref-row 2 x 1 raw) 0))
+    (free-all (list x raw))))
+
+;; Each bit pattern is tested in a fresh row at every offset.
+(def- bad-rows! ((x int) (raw int) (bad (vec i64)) (i i64)) -> bool (!io !ffi)
+  (if (fx= i 24) t
+    (progn
+      (cycle! x 0 64 7 3 1.0)
+      (bits! x (at (vec 0 17 31 47) (fxmod i 4)) (at bad (fxshr i 2)))
+      (reject-tiers! (tiers) x 2)
+      (check! "q8 nonfinite" (= (ref-row 1 x 2 raw) 0))
+      (check! "q4 nonfinite" (= (ref-row 2 x 2 raw) 0))
+      (bad-rows! x raw bad (fx+ i 1)))))
+
+;; Exercise both signs of quiet/signaling NaNs and infinities at four offsets.
+(def- nonfinite! () -> bool (!io !ffi)
+  (let ((x (buf 256)) (raw (buf 68))
+        (bad (vec 2143289344 2141192192 4290772993 4286578689 2139095040 4286578688)))
+    (bad-rows! x raw bad 0)
+    (free-all (list x raw))))
+
+;; Check saturation before shifting or negating, then ties to even.
+(def- rounding! () -> bool (!io !ffi)
+  (let ((hi 2147483647) (lo -2147483648))
+    (check! "huge" (and (= (rne (f64->f32-bits 1.0e30)) hi)
+                        (= (rne (f64->f32-bits -1.0e30)) lo)))
+    (check! "inf" (and (= (rne 2139095040) hi) (= (rne 4286578688) lo)))
+    (check! "nan" (and (= (rne 2143289344) hi) (= (rne 4288675840) lo)))
+    (check! "in range" (and (= (rne (f64->f32-bits 2147483520.0)) 2147483520)
+                            (= (rne (f64->f32-bits -2147483520.0)) -2147483520)))
+    (check! "ties" (and (= (rne (f64->f32-bits 2.5)) 2) (= (rne (f64->f32-bits 3.5)) 4)
+                        (= (rne (f64->f32-bits -2.5)) -2)
+                        (= (rne (f64->f32-bits 0.49999997)) 0)))))
+
+;; Require an actual live allocation before using a private slot accessor.
+(def- new! ((dt i64) (n i64) (plain i64)) -> int (!io !ffi)
+  (let ((h (slot dt n plain)))
+    (check! "slot" (and (not (= h 0)) (not (= (slot-ptr h) 0)) (= (numel h) n)
+                        (= (dtype h) dt))) h))
+
+;; Release handles by identity, never by scanning all active slots (would hide leaks).
+(def- drops! ((hs (list int))) -> bool !ffi
+  (if (null hs) t (progn (drop-slot (car hs)) (drops! (cdr hs)))))
+
+;; Test full signed 64-bit extents, not fixnum approximations.
+(def- extent! () -> bool (!io !ffi)
+  (let* ((mx 9223372036854775807) (k 9223372036854775776)
+         (q8 "ggml_q8_0") (q4 "ggml_q4_0")
+         (r (new! 9 64 1)) (x (new! 0 64 1)) (i (new! 2 1 1)) (before (active)))
+    (check! "panel rounding" (and (= (panels mx) 576460752303423488)
+                                  (= (panels 0) 0) (= (panels 1) 2)
+                                  (= (panels 17) 2) (= (panels 33) 4)))
+    (check! "pack w" (= (pack 1 q8 r mx 32 0) 0))
+    (check! "pack s" (= (pack 0 q4 r mx 32 0) 0))
+    (check! "pack k" (= (pack 1 q8 r 1 k 0) 0))
+    (check! "quant k" (= (quantize q8 x 1 k) 0))
+    (check! "quant n" (= (quantize q4 x mx 32) 0))
+    (check! "gemm n" (= (gemm q8 x r r 2 mx 32) 0))
+    (check! "gemm k" (= (gemm q4 x r r 2 16 k) 0))
+    (check! "gather n" (= (gather q8 r r i mx 32) 0))
+    (check! "no publication" (and (= (active) before) (= (output) 0)))
+    (drops! (list r x i))))
+
+(extern-c png "qh_png" ((rgb c-ptr) (w u32) (h u32) (n c-ptr)) -> c-ptr)
+(extern-c gif "qh_gif" ((rgb c-ptr) (f u32) (w u32) (h u32) (delay u32) (n c-ptr)) -> c-ptr)
+(extern-c conf "qh_conf" ((p c-ptr) (key c-str) (v c-ptr) (n u64)) -> i32)
+(extern-c sha-file "qh_sha" ((p c-str) (hex c-ptr)) -> i32)
+(extern-c cached "qh_cached" ((p c-str) (q c-str)) -> i32)
+(extern-c fifo "mkfifo" ((p c-str) (mode u32)) -> i32)
+(extern-c sym-link "symlink" ((target c-str) (p c-str)) -> i32)
+(extern-c dir-fd "qh_dir" ((p c-str)) -> i32)
+(extern-c file-kind "qh_kind" ((p c-str)) -> i32)
+(extern-c delta "qh_delta" ((fd i32) (leaf c-str) (d i32) (size i32) (p c-ptr) (n u64)) -> i32)
+(extern-c pid "getpid" () -> i32)
+(extern-c shm-rm "shm_unlink" ((name c-str)) -> i32)
+(extern-c shm-new "qh_shm_create" ((name c-str) (mode i32)) -> i32)
+(extern-c os-open "qh_os" ((name c-str) (world i32) (size i32) (rank i32)) -> i32)
+(extern-c truncate-fd "ftruncate" ((fd i32) (n i64)) -> i32)
+(extern-c chmod-fd "fchmod" ((fd i32) (mode u32)) -> i32)
+(extern-c close-fd "close" ((fd i32)) -> i32)
+(extern-c smp "qh_smp" ((n i32) (cap i32) (add i32) (info c-ptr)) -> i32)
+(extern-c dcn "qh_dcn" ((n i32) (cap i32) (add i32) (info c-ptr)) -> i32)
+(extern-c marks "qh_marks" ((n u32) (cap u32) (info c-ptr)) -> i32)
+(extern-c sites "qh_sites" ((n i32) (cap i32)) -> i32)
+(extern-c node "qh_node" ((n i32) (cap i32)) -> c-ptr)
+(extern-c graph "qh_graph" () -> c-ptr)
+(extern-c pin "qh_pin" ((p c-ptr) (id i32) (n i32) (cap i32) (pool i32) (nbytes u64)) -> i32)
+(extern-c add-ref "qh_add_ref" ((p c-ptr) (id i32) (n i32) (cap i32) (ref i32)) -> i32)
+(extern-c owned "qh_owned" ((p c-ptr) (id i32)) -> i32)
+(extern-c log-note "qh_log" ((p c-ptr) (n i32) (cap i32) (slot i32) (nbytes u64)) -> i32)
+(extern-c escaped "st_as_json_escaped_len" ((p c-str) (n i64)) -> i64)
+(extern-c header "qh_header" ((p c-str) (len i32) (dt i32) (dim i32) (bytes i32)
+                             (rn i32) (sn i32) (h c-ptr) (cap i32)) -> i64)
+(extern-c wav "qh_wav" ((p c-ptr) (n u64) (data c-ptr) (ns c-ptr) (fmt c-ptr)
+                       (hz c-ptr)) -> i32)
+
+;; Use separate buffers for all nullable arguments, including the output length.
+(def- images! () -> bool (!io !ffi)
+  (let ((p (buf 12)) (n (buf 8)))
+    (ffi-write-bytes p 12 (cat (bytes-u32 255) (bytes-u32 255) (bytes-u32 16777215)))
+    (check! "png null rgb" (= (png 0 2 2 n) 0))
+    (check! "png null length" (= (png p 2 2 0) 0))
+    (check! "png width" (= (png p 0 2 n) 0))
+    (check! "png height" (= (png p 2 0 n) 0))
+    (check! "png stride wrap" (= (png p 1431655766 1 n) 0))
+    (check! "png stride tie" (= (png p 1431655765 1 n) 0))
+    (check! "png IDAT" (= (png p 32768 32768 n) 0))
+    (let ((r (png p 2 2 n)))
+      (check! "png" (and (not (= r 0)) (> (ffi-read-u64 n 0) 33)
+                         (= (ffi-read-u8 r 0) 137) (equal (ffi-read-str (+ r 1) 3) "PNG")))
+      (release r))
+    (check! "gif null rgb" (= (gif 0 1 2 2 10 n) 0))
+    (check! "gif null length" (= (gif p 1 2 2 10 0) 0))
+    (check! "gif frames" (= (gif p 0 2 2 10 n) 0))
+    (check! "gif width" (= (gif p 1 0 2 10 n) 0))
+    (check! "gif height" (= (gif p 1 2 0 10 n) 0))
+    (check! "gif wide" (= (gif p 1 65536 1 10 n) 0))
+    (check! "gif tall" (= (gif p 1 1 65536 10 n) 0))
+    (let* ((r (gif p 1 2 2 10 n)) (size (ffi-read-u64 n 0)))
+      (check! "gif" (and (not (= r 0)) (> size 20) (equal (ffi-read-str r 6) "GIF89a")
+                         (= (ffi-read-u8 r (- size 1)) 59)))
+      (release r))
+    (free-all (list p n))))
+
+;; NUL-terminated copy for APIs that also need a genuine NULL path.
+(def- c-path ((path str)) -> int (!io !ffi)
+  (let ((p (buf (fx+ 1 (len path))))) (ffi-write-bytes p (len path) path) p))
+
+;; Use a private directory without requiring process execution in the linked object.
+(def- directory! ((prefix str)) -> str (!io !ffi)
+  (let* ((env (env-var "TMPDIR"))
+         (root (if (= env 0) "" (or (ffi-read-cstr env 4096) (error "long TMPDIR"))))
+         (tmpl (cat (if (equal root "") "/tmp" root) "/" prefix "XXXXXX"))
+         (p (c-path tmpl)))
+    (check! "mkdtemp" (= (temp-dir p) p))
+    (let ((path (ffi-read-str p (len tmpl)))) (release p) path)))
+
+;; Remove only the files created by this group; unexpected leftovers fail the test.
+(def- clean! ((dir str) (names (list str))) -> bool (!io !ffi)
+  (if (null names) (check! "rmdir" (= (rm-dir dir) 0))
+    (progn
+      (check! "unlink" (= (rm-path (cat dir "/" (car names))) 0))
+      (clean! dir (cdr names)))))
+
+;; A long comment must not spoof a setting. FIFO probes must return without a writer.
+(def- paths! ((dir str)) -> bool (!io !ffi)
+  (let* ((pipe (cat dir "/pipe.fifo")) (cfg (cat dir "/nccl.conf"))
+         (k "NCCL_SHM_DISABLE") (v (buf 32)) (hex (buf 65))
+         (a (c-path pipe)) (b (c-path dir)) (c (c-path cfg)))
+    (check! "mkfifo" (= (fifo pipe 384) 0))
+    (check! "fifo config" (= (conf a k v 32) 0))
+    (check! "directory config" (= (conf b k v 32) 0))
+    (check! "null config" (= (conf 0 k v 32) 0))
+    (check! "fifo hash" (= (sha-file pipe hex) 0))
+    (check! "directory hash" (= (sha-file dir hex) 0))
+    (check! "fifo cache" (= (cached pipe pipe) 0))
+    (let* ((line (cat "#" (s/repeat "x" 1040) k "=999\n" k "=1\r\n"))
+           (p (c-path line)) (fd (open-rw cfg)))
+      (check! "open config" (>= fd 0))
+      (check! "write config" (= (write-fd fd p (len line)) (len line)))
+      (check! "close config" (= (close-fd fd) 0))
+      (release p))
+    (check! "empty destination" (= (conf c k v 0) 0))
+    (check! "null destination" (= (conf c k 0 32) 0))
+    (check! "long key" (= (conf c (s/repeat "A" 1039) v 32) 0))
+    (check! "real line" (and (= (conf c k v 32) 1) (equal (ffi-read-cstr v 32) "1")))
+    (free-all (list a b c v hex))))
+
+;; Check inode types with lstat, not by following the planted symlink.
+(def- delta! ((dir str)) -> bool (!io !ffi)
+  (let ((fd (dir-fd dir)) (link (cat dir "/sym.delta")) (p (buf 64)))
+    (check! "open directory" (>= fd 0))
+    (check! "symlink" (= (sym-link "/etc/hosts" link) 0))
+    (check! "reject link" (= (delta fd "sym.delta" 4 4 p 64) 0))
+    (check! "still link" (= (file-kind link) 1))
+    (check! "write regular" (= (delta fd "reg.delta" 4 4 p 64) 1))
+    (check! "regular" (= (file-kind (cat dir "/reg.delta")) 2))
+    (release p)
+    (check! "close directory" (= (close-fd fd) 0))))
+
+;; Unlink before asserting the result, including on a failed mode or size change.
+(def- shared! () -> bool (!io !ffi)
+  (let ((name (cat "/alien-r667-mode-" (str (pid)))))
+    (check! "nested shm" (= (os-open "/bad/traversal" 2 4096 1) 0))
+    (shm-rm name)
+    (let* ((fd (shm-new name 384))
+           (ready (and (>= fd 0) (= (truncate-fd fd 4096) 0) (= (chmod-fd fd 420) 0))))
+      (if (>= fd 0) (close-fd fd) 0)
+      (let ((ok (and ready (= (os-open name 2 4096 1) 0))))
+        (if (>= fd 0) (shm-rm name) 0)
+        (check! "reject mode 0644" ok)))))
+
+;; Observe capacity and both allocation pointers, not just the return code.
+(def- reserved? ((p int) (both bool)) -> bool !ffi
+  (and (>= (ffi-read-i64 p 0) 2) (= (ffi-read-i64 p 8) 1)
+       (or (not both) (= (ffi-read-i64 p 16) 1))))
+
+;; Overflow at signed addition, signed doubling and unsigned marks growth.
+(def- reserves! () -> bool (!io !ffi)
+  (let ((mx 2147483647) (half 1073741824) (p (buf 32)) (g (graph)))
+    (check! "sampling max" (= (smp mx mx 1 p) 0))
+    (check! "sampling add" (= (smp 2147483646 2147483646 2 p) 0))
+    (check! "sampling grow" (and (= (smp 0 0 2 p) 1) (reserved? p t)))
+    (check! "dcn null" (= (dcn 0 0 1 0) 0))
+    (check! "dcn negative" (= (dcn 0 0 -1 p) 0))
+    (check! "dcn empty" (= (dcn 0 0 0 p) 1))
+    (check! "dcn max" (= (dcn mx mx 1 p) 0))
+    (check! "dcn double" (= (dcn half half half p) 0))
+    (check! "dcn grow" (and (= (dcn 0 0 2 p) 1) (reserved? p nil)))
+    (check! "marks wrap" (= (marks 4294967294 4294967295 p) 0))
+    (check! "marks double" (= (marks 2147483648 2147483648 p) 0))
+    (check! "marks grow" (and (= (marks 0 0 p) 1) (reserved? p t) (= (ffi-read-i64 p 24) 2)))
+    (check! "sites" (= (sites half half) 0))
+    (check! "node" (= (node half half) 0))
+    (check! "graph allocation" (not (= g 0)))
+    (check! "pin" (= (pin g 1 half half 0 64) 0))
+    (check! "add ref" (= (add-ref g 1 half half 0) 0))
+    (check! "reserve owned" (= (owned g 1) 0))
+    (check! "log overflow" (= (log-note g half half 0 64) 1))
+    (free-all (list g p))))
+
+;; Escape a quote and a control byte in a real safetensors record.
+(def- writer! () -> bool (!io !ffi)
+  (let ((name (cat "a\"b" (sub (bytes-u32 1) 0 1))) (p (buf 160)))
+    (check! "negative length" (< (escaped "a" -1) 0))
+    (check! "escaped length" (= (escaped name 4) 10))
+    (let ((n (header name 4 0 1 4 88 28 p 152)))
+      (check! "header" (and (> n 64) (<= n 152)
+                            (s/contains (or (ffi-read-cstr (+ p 8) 152) "")
+                                        "\"a\\\"b\\u0001\":"))))
+    (check! "negative record" (< (header name 4 0 1 4 -1 28 p 152) 0))
+    (release p) t))
+
+;; An odd JUNK chunk with padding followed by a truncated one, then valid PCM16.
+(def- wave! () -> bool (!io !ffi)
+  (let* ((fmt (cat "fmt " (bytes-u32 16) (bytes-u32 65537) (bytes-u32 16000)
+                   (bytes-u32 0) (bytes-u32 1048576)))
+         (bad (cat "RIFF" (bytes-u32 47) "WAVEJUNK" (bytes-u32 3) (bytes-u32 0)
+                   fmt "JUNK" (sub (bytes-u32 0) 0 3)))
+         (good (cat "RIFF" (bytes-u32 40) "WAVE" fmt "data" (bytes-u32 4) (bytes-u32 0)))
+         (a (buf 55)) (b (buf 48)) (d (buf 8)) (n (buf 8)) (f (buf 4)) (hz (buf 4)))
+    (ffi-write-bytes a 55 bad)
+    (ffi-write-bytes b 48 good)
+    (check! "wav null" (= (wav 0 64 d n f hz) 0))
+    (check! "wav truncated" (= (wav a 55 d n f hz) 0))
+    (check! "wav valid" (= (wav b 48 d n f hz) 1))
+    (check! "wav data" (and (= (ffi-read-u64 d 0) (+ b 44)) (= (ffi-read-u64 n 0) 2)
+                            (= (ffi-read-u32 f 0) 1) (= (ffi-read-u32 hz 0) 16000)))
+    (free-all (list a b d n f hz))))
+
+;; Run native host hardening with FP traps disabled as in the standalone TU.
+(def- native! ((dir str)) -> bool (!io !ffi)
+  (images!)
+  (paths! dir)
+  (reserves!)
+  (shared!)
+  (writer!)
+  (wave!)
+  (delta! dir))
+
+(extern-c new-spec "qh_new_spec" () -> c-ptr)
+(extern-c fast "qh_fast" ((sp c-ptr) (dd c-ptr) (kv c-ptr) (meta c-ptr) (tokens c-ptr)
+                         (threads i32) (steps i32) (info c-ptr)) -> void)
+(extern-c open-rw "qh_open" ((path c-str)) -> i32)
+(extern-c map-ro "qh_map" ((fd i32) (n u64)) -> c-ptr)
+(extern-c unmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c write-fd "write" ((fd i32) (p c-ptr) (n u64)) -> i64)
+(extern-c pack-file "qh_file" ((f c-str) (path c-str) (n i32) (k i32) (sc u64)) -> i32)
+(extern-c mapped "qh_mapped" ((fd i32) (mm c-ptr) (len i32) (fmt i32) (n i32) (nb i32)
+                             (np i32) (sc u64)) -> i32)
+(extern-c bus-init "qh_sigbus_init" () -> i32)
+(extern-c worker "qh_worker" ((mm c-ptr) (fmt i32) (n i32) (nb i32) (np i32) (w c-ptr)
+                             (s c-ptr)) -> i32)
+
+;; Write an exact list of signed words to a descriptor or metadata buffer.
+(def- words! ((p int) (xs (list int)) (size i64) (off i64)) -> bool !ffi
+  (if (null xs) t
+    (progn
+      (if (= size 8) (ffi-write-i64 p off (car xs)) (ffi-write-i32 p off (car xs)))
+      (words! p (cdr xs) size (fx+ off size)))))
+
+;; Fail before copying if a fixture changes length or element type.
+(def- load! ((h int) (xs (list int))) -> bool (!io !ffi)
+  (check! "descriptor size" (= (numel h) (len xs)))
+  (check! "descriptor type" (or (= (dtype h) 4) (= (dtype h) 2)))
+  (words! (slot-ptr h) xs (if (= (dtype h) 4) 8 4) 0))
+
+;; Allocate a zeroed tensor; the public allocator is not required to clear reused slots.
+(def- zeros! ((dt i64) (n i64) (size i64)) -> int (!io !ffi)
+  (let ((h (new! dt n 0))) (fill (slot-ptr h) 0 (fx* n size)) h))
+
+;; All KV slots have identical storage, even the intentionally invalid V geometry.
+(def- kv! ((hd i64)) -> int (!io !ffi)
+  (let ((h (new! 0 512 0))) (pool h 4 1 4 hd) h))
+
+;; Reusable target and draft headers: one layer, 32 channels, one head.
+(def- geometry ((v i64)) -> (list int)
+  (list 1 32 32 1 1 32 v 8 2 4 (f64->f32-bits 1.0e-5) (f64->f32-bits 0.1767767)))
+
+;; Slot identities shared by both models. Keep the deliberately bad V distinct.
+(struct Model (emb int) (norm int) (w int) (cosine int) (sine int) (qw int) (qs int)
+              (dk int) (dv int) (bad int) (tk int) (tv int))
+
+;; The target uses a shared zero matrix for all seven projections.
+(def- target ((m Model) (v i64) (emb int) (lm int)) -> (list int)
+  (let ((w (model-w m)) (n (model-norm m)))
+    (append (geometry v) (list emb n lm (model-cosine m) (model-sine m) n w w w w n w w w))))
+
+;; Portable Q8 draft (35), F32 target (26), draft and target KV handles (4).
+(def- descriptor ((m Model) (v i64) (emb int) (lm int) (dv int)) -> (list int)
+  (let* ((n (model-norm m)) (q (model-qw m)) (s (model-qs m))
+         (draft (list 1 emb n lm 0 (model-cosine m) (model-sine m)
+                      n q s q s q s q s n q s q s q s))
+         (kv (list (model-dk m) dv (model-tk m) (model-tv m))))
+    (append (geometry v) (append draft (append (target m v emb lm) kv)))))
+
+;; Keep one pending token, no prefix and two distinct physical pages on each side.
+(def- metadata ((eos i64)) -> (list int) (list 1 0 0 0 0 0 2 2 1 eos 0 1 0 1))
+
+;; Never accept a stale error code from a prior negative case.
+(def- reject! ((d int) (m int) (k i64) (n i64) (reason str)) -> bool (!io !ffi)
+  (reset)
+  (check! (cat "spec reject " reason) (= (spec d m k n) 0))
+  (check! "error code" (or (equal reason "") (equal reason (code))))
+  (check! "no result" (= (output) 0)))
+
+;; Require actual publication on success, before reading even the status word.
+(def- run-spec! ((d int) (m int) (k i64) (n i64) (size i64) (status i64)) -> int (!io !ffi)
+  (reset)
+  (check! "spec run" (= (spec d m k n) 1))
+  (let ((h (output)))
+    (check! "result slot" (and (not (= h 0)) (not (= (slot-ptr h) 0))
+                               (= (dtype h) 4) (= (numel h) size)))
+    (check! "spec status" (= (ffi-read-i64 (slot-ptr h) 0) status))
+    h))
+
+;; Mutate one draft/target field and restore the pristine descriptor each time.
+(def- bad-field! ((sd int) (sm int) (base (list int)) (idx i64) (v int) (reason str))
+    -> bool (!io !ffi)
+  (load! sd base)
+  (ffi-write-i64 (slot-ptr sd) (fx* idx 8) v)
+  (reject! sd sm 2 4 reason))
+
+;; Independently exercise verify geometry and alias checks before any decode.
+(def- verify-guards! ((m Model) (vd int) (vm int) (vk int)) -> bool (!io !ffi)
+  (load! vk (list (model-tk m) (model-tv m)))
+  (load! vd (target m 4 (model-emb m) (model-emb m)))
+  (ffi-write-i64 (slot-ptr vd) 56 2305843009213693951)
+  (reset)
+  (check! "verify extent" (= (verify-cpu vd vm vk 2 0) 0))
+  (ffi-write-i64 (slot-ptr vd) 56 8)
+  (load! vm (list 0 1 3 4 0 3 0 0 0 0))
+  (reset)
+  (check! "verify page alias" (= (verify-cpu vd vm vk 2 0) 0)))
+
+;; Invalid pool, eps, scale, extent, alias; matched EOS never becomes a KV row.
+(def- spec-guards! ((m Model) (sd int) (sm int) (base (list int))) -> bool (!io !ffi)
+  (load! sm (metadata 0))
+  (bad-field! sd sm base 62 (model-bad m) "BAD_HANDLE")
+  (bad-field! sd sm base 10 (f64->f32-bits -1.0) "BAD_ARGS")
+  (bad-field! sd sm base 10 2143289344 "BAD_ARGS")
+  (bad-field! sd sm base 11 0 "BAD_ARGS")
+  (bad-field! sd sm base 45 (f64->f32-bits -1.0) "BAD_ARGS")
+  (bad-field! sd sm base 46 (f64->f32-bits -1.0) "BAD_ARGS")
+  (bad-field! sd sm base 7 2305843009213693951 "")
+  (load! sd base)
+  (ffi-write-i32 (slot-ptr sm) 44 0)
+  (reject! sd sm 2 6 "BAD_ARGS")
+  (load! sm (metadata 0))
+  (let* ((h (run-spec! sd sm 2 4 10 0)) (p (slot-ptr h)))
+    (check! "matched EOS" (and (= (ffi-read-i64 p 8) 2) (= (ffi-read-i64 p 40) 1)
+                               (= (ffi-read-i64 p 48) 1) (= (ffi-read-i64 p 56) 1)
+                               (= (ffi-read-i64 p 64) 1) (= (ffi-read-i64 p 72) 0)))
+    (drop-slot h) t))
+
+;; Verify both probe values are NaN, not just that some output was returned.
+(def- nan-probes! ((vd int) (vm int) (vk int)) -> bool (!io !ffi)
+  (reset)
+  (check! "probe run" (= (verify-cpu vd vm vk 2 0) 1))
+  (let ((h (output)))
+    (check! "probe result" (and (not (= h 0)) (not (= (slot-ptr h) 0)) (= (numel h) 4)))
+    (let ((a (ffi-read-f32 (slot-ptr h) 0)) (b (ffi-read-f32 (slot-ptr h) 4)))
+      (check! "NaN probes" (and (not (f64= a a)) (not (f64= b b)))))
+    (drop-slot h) t))
+
+;; A finite logit per token, but overflow in the float32 sum.
+(def- overflow! ((m Model) (vd int) (vm int) (vk int)) -> bool (!io !ffi)
+  (let ((p (slot-ptr (model-emb m))))
+    (floats! p 0 32 1.0)
+    (floats! p 32 128 (f64/ (f32 2.0e38) 32.0))
+    (load! vd (target m 4 (model-emb m) (model-emb m)))
+    (load! vm (list 0 0 0 1 0 0 0 1 0 1))
+    (nan-probes! vd vm vk)
+    (fill p 0 512) t))
+
+;; No draft mode, draft layer handles, or draft KV handles.
+(def- target-only! ((sd int) (base (list int))) -> bool (!io !ffi)
+  (load! sd base)
+  (fill (+ (slot-ptr sd) 96) 0 184)
+  (fill (+ (slot-ptr sd) 488) 0 16) t)
+
+;; Compare all four tokens with a live speculative run, never a fixed golden.
+(def- token-parity! ((sd int) (sm int) (base (list int))) -> bool (!io !ffi)
+  (load! sd base)
+  (load! sm (metadata 0))
+  (let* ((h (run-spec! sd sm 2 1 9 0)) (p (slot-ptr h)))
+    (check! "one token" (and (= (ffi-read-i64 p 8) 1) (= (ffi-read-i64 p 48) 0)
+                             (= (ffi-read-i64 p 56) 0) (= (ffi-read-i64 p 64) 1)))
+    (drop-slot h))
+  (load! sd base)
+  (load! sm (metadata 9))
+  (let* ((ref (run-spec! sd sm 2 4 12 0)) (tokens (ffi-read-str (+ (slot-ptr ref) 64) 32)))
+    (drop-slot ref)
+    (target-only! sd base)
+    (load! sm (metadata 9))
+    (let* ((h (run-spec! sd sm 0 4 12 0)) (p (slot-ptr h)))
+      (check! "target only" (and (= (ffi-read-i64 p 8) 4) (= (ffi-read-i64 p 16) 0)
+                                 (= (ffi-read-i64 p 24) 0) (= (ffi-read-i64 p 32) 3)
+                                 (= (ffi-read-i64 p 48) 0) (= (ffi-read-i64 p 56) 3)))
+      (check! "token parity" (equal tokens (ffi-read-str (+ p 64) 32)))
+      (drop-slot h)))
+  (load! sd base)
+  (reject! sd sm 0 4 "")
+  (target-only! sd base)
+  (let ((bad (new! 2 15 0)))
+    (load! bad (list 1 1 0 1 1 0 2 2 1 1 9 0 1 0 1))
+    (reject! sd bad 0 4 "")
+    (drop-slot bad) t))
+
+;; Only the first column contributes to each hidden state after RMSNorm.
+(def- embed! ((p int) (i i64)) -> bool !ffi
+  (if (= i 18) t (progn (ffi-write-f32 p (fx* 128 i) 1.0) (embed! p (fx+ i 1)))))
+
+;; Positive tail overflows before the final negative term can cancel it.
+(def- tail-values! ((p int) (stride i64) (v f64)) -> bool !ffi
+  (ffi-write-f32 p 0 v)
+  (ffi-write-f32 p (fx* 16 stride) v)
+  (ffi-write-f32 p (fx* 17 stride) (f64- 0.0 v)) t)
+
+;; Run the actual four-thread fast worker, independent of the spec operator.
+(def- fast! ((sd int) (vk int)) -> bool (!io !ffi)
+  (let ((sp (new-spec)) (meta (buf 24)) (tokens (buf 16)) (info (buf 16)))
+    (check! "new fast spec" (not (= sp 0)))
+    (words! meta (list 0 0 0 0 0 1) 4 0)
+    (words! tokens (list -1 -1) 8 0)
+    (fast sp (slot-ptr sd) (slot-ptr vk) meta tokens 4 1 info)
+    (check! "fast tail" (and (= (ffi-read-i64 info 0) 2) (= (ffi-read-i64 info 8) 0)))
+    (free-all (list sp meta tokens info))))
+
+;; Exact 18-way mixed-sign probe order, plus the independent prefill shape guard.
+(def- mixed! ((m Model) (vm int) (vk int) (sm int)) -> bool (!io !ffi)
+  (let ((lg (buf 72)) (v (f32 2.0e38)))
+    (tail-values! lg 4 v)
+    (let ((sum (probe lg 18))) (check! "nonfinite sum" (not (f64= (f64- sum sum) 0.0))))
+    (release lg)
+    (let ((emb (zeros! 0 576 4)) (lm (zeros! 0 576 4))
+          (vd (new! 4 26 0)) (sd (new! 4 65 0)))
+      (embed! (slot-ptr emb) 0)
+      (tail-values! (slot-ptr lm) 128 (f64* v (f32 (f64/ 1.0 (f32 (f64sqrt 32.0))))))
+      (load! vd (target m 18 emb lm))
+      (load! vm (list 0 1 0 1 0 0 0 1 0 1))
+      (nan-probes! vd vm vk)
+      (load! sd (descriptor m 18 emb lm (model-dv m)))
+      (load! sm (metadata 9))
+      (drop-slot (run-spec! sd sm 2 4 8 2))
+      (let ((bad (new! 2 16 1)))
+        (load! bad (list 0 2 2 0 0 2 2 2 1 3 4 9 0 1 0 1))
+        (reject! sd bad 1 2 "BAD_SHAPE")
+        (drop-slot bad))
+      (fast! sd vk)
+      (drops! (list sd vd lm emb)))))
+
+;; Fill 32 Q8 rows with the half representation of 1.0.
+(def- scales! ((p int) (i i64)) -> bool !ffi
+  (if (= i 32) t (progn (ffi-write-u16 p (fx* i 34) 15360) (scales! p (fx+ i 1)))))
+
+;; Populate, map and then shrink the real file. The caller owns both resources.
+(def- shrink! ((fd i64) (p int) (size i64) (n i64)) -> int (!io !ffi)
+  (check! "open mapping" (>= fd 0))
+  (check! "write mapping" (= (write-fd fd p size) size))
+  (let ((mm (map-ro fd size)))
+    (check! "mmap" (not (= mm 0)))
+    (check! "truncate" (= (truncate-fd fd n) 0)) mm))
+
+;; The truncated page must trip the actual signal guard, not just return an error.
+(def- sigbus! ((path str)) -> bool (!io !ffi)
+  (let* ((p (buf 4096)) (fd (open-rw path)) (mm (shrink! fd p 4096 0))
+         (w (buf 1024)) (sc (buf 64)))
+    (check! "signal guard" (= (bus-init) 1))
+    (check! "SIGBUS observed" (= (worker mm 1 32 1 2 w sc) 1))
+    (check! "munmap" (= (unmap mm 4096) 0))
+    (check! "close" (= (close-fd fd) 0))
+    (free-all (list p w sc))))
+
+;; NaN in panel two and same-page truncation must both preserve every scale byte.
+(def- files! ((dir str)) -> bool (!io !ffi)
+  (let* ((p (buf 1088)) (path (cat dir "/raw_q8.bin")) (fd (open-rw path)))
+    (scales! p 0)
+    (ffi-write-u16 p 680 32256)
+    (check! "raw file" (and (>= fd 0) (= (write-fd fd p 1088) 1088) (= (close-fd fd) 0)))
+    (let* ((h (new! 7 32 0)) (sc (slot-ptr h)))
+      (fill sc 90 64)
+      (reset)
+      (check! "NaN scale" (and (= (pack-file "ggml_q8_0" path 32 32 h) 0)
+                               (equal (code) "NON_FINITE")))
+      (bytes! sc 0 64 90)
+      (sigbus! (cat dir "/trunc.bin"))
+      (scales! p 0)
+      (let* ((fd2 (open-rw (cat dir "/samepage.bin"))) (mm (shrink! fd2 p 1088 512)))
+        (fill sc 90 64)
+        (reset)
+        (check! "same page" (and (= (mapped fd2 mm 1088 1 32 1 2 h) 0)
+                                 (equal (code) "IO_ERROR") (= (output) 0)))
+        (bytes! sc 0 64 90))
+      (drop-slot h))
+    (release p) t))
+
+(extern-c ops-new "qh_ops" ((n i32)) -> c-ptr)
+(extern-c op "qh_op" ((p c-ptr) (i i32) (kind i32) (sub c-str)) -> void)
+(extern-c operand "qh_ref_at" ((p c-ptr) (i i32) (j i32) (kind i32) (id i32) (h u64)) -> void)
+(extern-c set-type "qh_dtype" ((p c-ptr) (i i32) (dt i32) (v i32)) -> void)
+(extern-c dim "qh_dim" ((p c-ptr) (i i32) (j i32) (v i32)) -> void)
+(extern-c stride "qh_stride" ((p c-ptr) (i i32) (j i32) (n i32) (in i32) (out i32)) -> void)
+(extern-c param "qh_param" ((p c-ptr) (i i32) (value f64)) -> void)
+(extern-c matches "qh_match" ((p c-ptr) (n i32) (inputs i32) (regs c-ptr) (bs i32)
+                             (meta i32) (kv c-ptr) (sp c-ptr)) -> i32)
+
+;; Small operand constructors use the pinned RtPlanRef tags.
+(def- reg ((p int) (i i64) (j i64) (r i64)) !ffi (operand p i j 1 r 0))
+
+;; A handle reference never doubles as a register index.
+(def- handle ((p int) (i i64) (j i64) (h int)) !ffi (operand p i j 3 0 h))
+
+;; Set consecutive dimensions; all other fields stay zero from calloc.
+(def- dims ((p int) (i i64) (j i64) (ds (list i64))) -> bool !ffi
+  (if (null ds) t (progn (dim p i j (car ds)) (dims p i (fx+ j 1) (cdr ds)))))
+
+;; Two-register operation (binary arithmetic or concat).
+(def- pair-op ((p int) (i i64) (kind i64) (name str) (a i64) (b i64)) !ffi
+  (op p i kind name)
+  (reg p i 0 a)
+  (reg p i 1 b))
+
+;; One-dimensional reduction preserving the outer and inner unit extents.
+(def- reduce-op ((p int) (i i64) (name str) (r i64) (n i64)) -> bool !ffi
+  (op p i 4 name)
+  (reg p i 0 r)
+  (dims p i 0 (list 1 n 1)))
+
+;; Reuse the exact same seven operations for attention, MLP and final RMSNorm.
+(def- rms! ((p int) (b i64) (x i64) (inv int) (eps int) (norm int)) !ffi
+  (pair-op p b 2 "mul" x x)
+  (reduce-op p (fx+ b 1) "sum" b 32)
+  (op p (fx+ b 2) 2 "mul")
+  (reg p (fx+ b 2) 0 (fx+ b 1))
+  (handle p (fx+ b 2) 1 inv)
+  (op p (fx+ b 3) 2 "add")
+  (reg p (fx+ b 3) 0 (fx+ b 2))
+  (handle p (fx+ b 3) 1 eps)
+  (op p (fx+ b 4) 5 "rsqrt")
+  (reg p (fx+ b 4) 0 (fx+ b 3))
+  (pair-op p (fx+ b 5) 2 "mul" x (fx+ b 4))
+  (op p (fx+ b 6) 2 "mul")
+  (reg p (fx+ b 6) 0 (fx+ b 5))
+  (handle p (fx+ b 6) 1 norm))
+
+;; All seven projections have the same Q8 geometry but distinct input registers.
+(def- projections! ((p int) (w int) (s int) (j i64)) -> bool !ffi
+  (if (= j 7) t
+    (let ((i (at (vec 18 19 20 31 40 42 44) j)) (x (at (vec 17 17 17 30 39 39 43) j)))
+      (op p i 6 "ggml_q8_0")
+      (reg p i 0 x)
+      (handle p i 1 w)
+      (handle p i 2 s)
+      (dims p i 0 (list 1 32 32))
+      (projections! p w s (fx+ j 1)))))
+
+;; Slice either input zero (metadata) or a computed register.
+(def- slice! ((p int) (i i64) (kind i64) (id i64) (off i64) (n i64)) !ffi
+  (op p i 0 "")
+  (operand p i 0 kind id 0)
+  (dims p i 0 (list 1 off n 0))
+  (stride p i 0 n 1 1))
+
+;; Gather and broadcast the current position across both heads.
+(def- trig! ((p int) (i i64) (h int)) !ffi
+  (op p i 3 "")
+  (handle p i 0 h)
+  (reg p i 1 1)
+  (dims p i 0 (list 8 32))
+  (let ((j (fx+ i 1)))
+    (op p j 0 "")
+    (reg p j 0 i)
+    (dims p j 0 (list 2 0 64 0))
+    (stride p j 0 2 0 32)
+    (stride p j 1 32 1 1)))
+
+;; Decode token, position, context lengths and page table; gather the embedding.
+(def- prefix! ((p int) (m Model)) -> bool !ffi
+  (slice! p 0 2 0 0 1)
+  (slice! p 1 2 0 1 1)
+  (op p 2 1 "")
+  (set-type p 2 2 1)
+  (dim p 2 0 1)
+  (pair-op p 3 2 "add" 1 2)
+  (slice! p 4 2 0 2 2)
+  (slice! p 5 2 0 4 2)
+  (trig! p 6 (model-cosine m))
+  (trig! p 8 (model-sine m))
+  (op p 10 3 "")
+  (handle p 10 0 (model-emb m))
+  (reg p 10 1 0)
+  (dims p 10 0 (list 4 32)))
+
+;; RoPE, paged attention, residuals and SwiGLU between the shared norms and GEMMs.
+(def- layer! ((p int)) !ffi
+  (pair-op p 21 7 "" 18 19)
+  (dims p 21 0 (list 1 32 32))
+  (op p 22 8 "")
+  (set-type p 22 1 0)
+  (reg p 22 0 21)
+  (op p 23 0 "")
+  (reg p 23 0 22)
+  (dims p 23 0 (list 3 16 64 0))
+  (stride p 23 0 2 32 32)
+  (stride p 23 1 2 -16 16)
+  (stride p 23 2 16 1 1)
+  (pair-op p 24 2 "mul" 23 9)
+  (pair-op p 25 2 "mul" 22 7)
+  (pair-op p 26 2 "add" 25 24)
+  (op p 27 8 "")
+  (set-type p 27 0 0)
+  (reg p 27 0 26)
+  (slice! p 28 1 27 0 32)
+  (slice! p 29 1 27 32 32)
+  (op p 30 9 "")
+  (reg p 30 0 28)
+  (reg p 30 1 29)
+  (reg p 30 2 20)
+  (operand p 30 3 2 1 0)
+  (operand p 30 4 2 2 0)
+  (reg p 30 5 5)
+  (reg p 30 6 3)
+  (reg p 30 7 4)
+  (dims p 30 0 (list 1 1 2 4 32))
+  (param p 30 0.1767767)
+  (pair-op p 32 2 "add" 10 31)
+  (op p 41 5 "silu")
+  (reg p 41 0 40)
+  (pair-op p 43 2 "mul" 41 42)
+  (pair-op p 45 2 "add" 32 44))
+
+;; Exact probe dimensions and tie priorities are part of the match contract.
+(def- suffix! ((p int) (emb int) (neg int) (floor-h int)) -> bool !ffi
+  (op p 53 10 "")
+  (reg p 53 0 52)
+  (handle p 53 1 emb)
+  (dims p 53 0 (list 1 4 32 0 1))
+  (reduce-op p 54 "max" 53 4)
+  (pair-op p 55 2 "eq" 53 54)
+  (op p 56 11 "")
+  (reg p 56 0 55)
+  (handle p 56 1 neg)
+  (handle p 56 2 floor-h)
+  (reduce-op p 57 "max" 56 4)
+  (reduce-op p 58 "sum" 53 4)
+  (pair-op p 59 7 "" 57 58)
+  (dims p 59 0 (list 1 1 1)))
+
+;; Reuse the same spec output across probes to catch stale success.
+(def- mutations! ((p int) (regs int) (kv int) (sp int) (neg int)) -> bool (!io !ffi)
+  (check! "match" (= (matches p 60 3 regs 4 6 kv sp) 1))
+  (check! "short meta" (= (matches p 60 3 regs 4 5 kv sp) 0))
+  (ffi-write-f32 neg 4 -99.0)
+  (check! "interior priority" (= (matches p 60 3 regs 4 6 kv sp) 0))
+  (ffi-write-f32 neg 4 -1.0)
+  (stride p 7 0 2 1 32)
+  (check! "rope stride" (= (matches p 60 3 regs 4 6 kv sp) 0))
+  (stride p 7 0 2 0 32)
+  (dim p 54 0 2)
+  (check! "probe max" (= (matches p 60 3 regs 4 6 kv sp) 0))
+  (dim p 54 0 1)
+  (dim p 57 2 2)
+  (check! "probe tie" (= (matches p 60 3 regs 4 6 kv sp) 0))
+  (dim p 57 2 1)
+  (dim p 58 0 2)
+  (check! "probe sum" (= (matches p 60 3 regs 4 6 kv sp) 0))
+  (dim p 58 0 1)
+  (dim p 59 1 2)
+  (check! "probe concat" (= (matches p 60 3 regs 4 6 kv sp) 0))
+  (dim p 59 1 1)
+  (check! "restored plan" (= (matches p 60 3 regs 4 6 kv sp) 1)))
+
+;; Assemble the complete 60-op plan independently of the runtime matcher.
+(def- plan! ((m Model) (kv int)) -> bool (!io !ffi)
+  (let* ((inv (new! 0 1 0)) (eps (new! 0 1 0)) (floor-h (new! 0 1 0))
+         (neg (new! 0 4 0)) (np (panels 32)) (w (new! 9 (* np (panel-bytes 1)) 0))
+         (s (new! 7 (* np (nr)) 0)) (p (ops-new 60)) (regs (buf 8)) (sp (new-spec)))
+    (check! "plan buffers" (and (not (= p 0)) (not (= sp 0))))
+    (ffi-write-f32 (slot-ptr inv) 0 0.03125)
+    (ffi-write-f32 (slot-ptr eps) 0 1.0e-5)
+    (ffi-write-f32 (slot-ptr floor-h) 0 -1073741824.0)
+    (cycle! (slot-ptr neg) 0 4 4 0 -1.0)
+    (words! regs (list 59 53) 4 0)
+    (prefix! p m)
+    (rms! p 11 10 inv eps (model-norm m))
+    (rms! p 33 32 inv eps (model-norm m))
+    (rms! p 46 45 inv eps (model-norm m))
+    (projections! p w s 0)
+    (layer! p)
+    (suffix! p (model-emb m) neg floor-h)
+    (mutations! p regs kv sp (slot-ptr neg))
+    (free-all (list p regs sp))
+    (drops! (list inv eps floor-h neg w s))))
+
+;; Run all speculative and file probes with one state; keep unused Q4 slots live too.
+(def- spec-qd! ((dir str)) -> bool (!io !ffi)
+  (let* ((e (new! 0 128 0)) (n (new! 0 32 0)) (w (new! 0 1024 0))
+         (c (new! 1 256 0)) (s (new! 1 256 0)) (q4 (new! 9 512 0)) (s4 (new! 0 32 0))
+         (dk (kv! 32)) (dv (kv! 32)) (bad (kv! 16)) (tk (kv! 32)) (tv (kv! 32))
+         (vd (new! 4 26 0)) (vm (new! 2 10 0)) (vk (new! 4 2 0))
+         (np (panels 32)) (qw (zeros! 9 (* np (panel-bytes 1)) 1))
+         (qs (zeros! 7 (* np (nr)) 2)) (sd (new! 4 65 0)) (sm (new! 2 14 0))
+         (m (make-model e n w c s qw qs dk dv bad tk tv)) (base (descriptor m 4 e e dv)))
+    (verify-guards! m vd vm vk)
+    (fill (slot-ptr e) 0 512)
+    (fill (slot-ptr w) 0 4096)
+    (fill (slot-ptr c) 0 2048)
+    (fill (slot-ptr s) 0 2048)
+    (floats! (slot-ptr n) 0 32 1.0)
+    (spec-guards! m sd sm base)
+    (overflow! m vd vm vk)
+    (token-parity! sd sm base)
+    (mixed! m vm vk sm)
+    (files! dir)
+    (reset)
+    (plan! m (slot-ptr vk))
+    (drops! (list e n w c s q4 s4 qw qs dk dv bad tk tv vd vm vk sd sm))))
+
+;; Run a single named group or the entire fixture.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((args (cdr (sys-argv))) (only (if (pairp args) (car args) ""))
+         (all (equal only "")))
+    (check! "group" (or all (equal only "scale-zero") (equal only "reference")
+                        (equal only "fp16-inf") (equal only "nonfinite") (equal only "rne")
+                        (equal only "extent") (equal only "native") (equal only "spec-qd")))
+    (check! "state" (= (init 4660) 1))
+    (check! "enable traps" (>= (traps 1) 0))
+    (if (or all (equal only "scale-zero")) (scale-zero!) t)
+    (if (or all (equal only "reference")) (reference!) t)
+    (if (or all (equal only "fp16-inf")) (fp16-inf!) t)
+    (if (or all (equal only "nonfinite")) (nonfinite!) t)
+    (if (or all (equal only "rne")) (rounding!) t)
+    (if (or all (equal only "extent")) (extent!) t)
+    (check! "disable traps" (>= (traps 0) 0))
+    (reset)
+    (if (or all (equal only "native"))
+      (let ((dir (directory! "m14-harden-")))
+        (native! dir)
+        (clean! dir (list "pipe.fifo" "nccl.conf" "sym.delta" "reg.delta"))) t)
+    (if (or all (equal only "spec-qd"))
+      (let ((dir (directory! "m14-packfile-")))
+        (spec-qd! dir)
+        (clean! dir (list "raw_q8.bin" "trunc.bin" "samepage.bin"))) t)
+    (check! "active handles" (= (active) 0))
+    (finish)
+    (print "M14_QD_HARDEN_C_OK")
+    0))

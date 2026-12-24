@@ -1,19 +1,17 @@
-;;; tests/ml/m14_qdecode_hardening_test.aln -- hostile-input regressions for GGUF block-quantized decode
+;;; Hostile-input regressions for GGUF block-quantized decode.
 ;;;
-;;; 1. C harnesses under ASan + UBSan with FP traps ([SKIP] without a sanitizer-capable C compiler):
-;;;    tests/ml/m14_qdecode_hardening_test.c (fp16 scales that round to zero or overflow, quiet and
-;;;    signaling NaN rows, rt_qd_rne saturation, extents near INT64_MAX) and
-;;;    tests/ml/ffi/m14_qdecode_ffi_leak_cabi_test.aln (the QGEMM scratch belongs to the session, not an exiting thread).
-;;; 2. Hostile GGUF headers: an array count, a string length and a tensor offset that would wrap a 61-bit
-;;;    fixnum sum, u64 fields at or above 2^60, an array byte count beyond the fixnums, and a 2^30 alignment
-;;;    all fail with "gguf:" errors; 50,000 seeded mutations of a valid file either parse with every tensor
-;;;    inside the file or fail with a "gguf:" error, never anything else.
-;;; 3. Loader: a 1-D token_embd.weight gives (err ...) from gguf-llama-config, a permuted tensor whose rows
-;;;    are not whole even-width heads gives (err ...) from gguf-load-llama!, and gguf-open-rt stops at its
-;;;    64 MiB header prefix cap.
-;;; 4. PLAN_DECODE_GREEDY: a plan without exactly [probe, logits] is refused before running (no leaked
-;;;    handle), a run whose last step fills the final context slot reports status 0, block sizes above
-;;;    INT32_MAX are rejected, and positions never wrap past INT32_MAX.
+;;; 1. Alien drivers with sanitizer-instrumented C runtime boundaries and FP traps:
+;;;    tests/ml/ffi/m14_qdecode_hardening_cabi_test.aln (quantization, native helpers,
+;;;    speculative decoding, mapped files, SIGBUS and plan matching) and
+;;;    tests/ml/ffi/m14_qdecode_ffi_leak_cabi_test.aln (the QGEMM scratch belongs to the
+;;;    session, not an exiting thread).
+;;; 2. Reject lengths and offsets that wrap a 61-bit sum, oversized u64 fields, array
+;;;    byte counts beyond fixnums and a 2^30 alignment. Each of 50,000 mutations must
+;;;    produce in-bounds tensors or a "gguf:" error.
+;;; 3. Reject 1-D token embeddings and permuted rows that are not whole even-width
+;;;    heads. Check the loader's 64 MiB header cap.
+;;; 4. PLAN_DECODE_GREEDY requires [probe, logits] without leaking handles. The last
+;;;    context slot reports status 0; block sizes and positions respect INT32_MAX.
 ;;;
 ;;; Run from repo root:
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/m14_qdecode_hardening_test.aln --run main
@@ -36,13 +34,15 @@
 
 ;; Payload of (ok . v) or raise.
 (def- ok! ((name str) (r any)) -> any
-  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "ASSERTION FAILED in " name ": " (format-sexp r)))))
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
+    (error (cat "ASSERTION FAILED in " name ": " (format-sexp r)))))
 
 ;; ---------------------------------------------------------------------------
-;; Section 1: C harnesses
+;; Section 1: compiled Alien harnesses with C runtime boundaries
 ;; ---------------------------------------------------------------------------
 
-;; Resolves a candidate compiler name or path to an executable path, or nil if absent/non-executable.
+;; Resolves a candidate compiler name or path to an executable path, or nil if
+;; absent/non-executable.
 (def- resolve-cc ((cand (? str))) -> (? str) (!fs-ro !exec)
   (cond
     ((or (null cand) (equal cand "")) nil)
@@ -61,12 +61,16 @@
 
 ;; First sanitizer-capable compiler of cands, or "".
 (def- first-san-cc ((cands (list str)) (dir str)) -> str (!fs !fs-ro !exec !try)
-  (cond ((null cands) "") ((san-works-p (car cands) dir) (car cands)) (t (first-san-cc (cdr cands) dir))))
+  (cond ((null cands) "") ((san-works-p (car cands) dir) (car cands))
+    (t (first-san-cc (cdr cands) dir))))
 
-;; Compile job #(id argv env cwd timeout) building src into out with cc, sanitizer list, and extra objs.
-(def- harness-job ((cc str) (sans str) (src str) (extra (list str)) (out str)) -> any (!fs !fs-ro !exec)
+;; Compile job #(id argv env cwd timeout) building src into out with cc, sanitizer list, and
+;; extra objs.
+(def- harness-job ((cc str) (sans str) (src str) (extra (list str)) (out str)) -> any
+  (!fs !fs-ro !exec)
   (vec src (rb/with-cpu-leaves
-             (append (list cc "-std=c11" "-O1" "-g" "-march=native" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+             (append (list cc "-std=c11" "-O1" "-g" "-march=native" "-Wall" "-Wextra"
+                       "-Werror" "-Iext/ml"
                            (cat "-fsanitize=" sans) "-fno-sanitize-recover=all" src)
                      (append extra (list "-o" out "-pthread" "-ldl" "-lm"))))
        nil nil 1800))
@@ -74,29 +78,34 @@
 ;; Asserts every parallel build succeeded, showing the compiler output of a failure.
 (def- builds-ok ((results (list any))) -> bool
   (or (null results)
-      (and (check (cat "build " (str (at (car results) 0)) ": " (at (car results) 3)) (fx= (at (car results) 1) 0))
+      (and (check (cat "build " (str (at (car results) 0)) ": " (at (car results) 3))
+             (fx= (at (car results) 1) 0))
            (builds-ok (cdr results)))))
 
 ;; Runs a harness binary with leak detection and asserts its exit code and marker.
 (def- run-harness! ((bin str) (marker str)) -> bool (!exec)
-  (let ((r (sh/exec-in-dir "." (list (cons "ASAN_OPTIONS" "detect_leaks=1") (cons "UBSAN_OPTIONS" "print_stacktrace=1"))
+  (let ((r (sh/exec-in-dir "." (list (cons "ASAN_OPTIONS" "detect_leaks=1")
+              (cons "UBSAN_OPTIONS" "print_stacktrace=1"))
                            (list bin) "")))
     (check (cat bin " (exit " (str (at r 0)) "): " (at r 1) (at r 2))
            (and (fx= (at r 0) 0) (strx/contains (at r 1) marker)))))
 
-;; Minimal C shim: compiles alien_ml_rt_lib.c in and runs one RPC on a short-lived pthread for LeakSanitizer.
+;; Minimal C shim: compiles alien_ml_rt_lib.c in and runs one RPC on a short-lived pthread for
+;; LeakSanitizer.
 (def- ffi-leak-shim-src () -> str
   (string-join
     (list
       "#include \"alien_ml_rt_lib.c\""
       "#include <pthread.h>"
-      "typedef struct { RtFfiState *h; const char *cmd; char *out; uint64_t cap; int32_t rc; } QdRpcJob;"
+      "typedef struct { RtFfiState *h; const char *cmd; char *out;"
+      "                 uint64_t cap; int32_t rc; } QdRpcJob;"
       "static void *qd_run_rpc(void *arg) {"
       "  QdRpcJob *j = (QdRpcJob *)arg; uint64_t n = 0;"
       "  j->rc = alien_ml_ffi_rpc(j->h, j->cmd, strlen(j->cmd), j->out, j->cap - 1, &n);"
       "  j->out[n < j->cap ? n : j->cap - 1] = '\\0'; return NULL;"
       "}"
-      "int32_t qd_rpc_on_worker_thread(RtFfiState *h, const char *cmd, char *out, uint64_t cap) {"
+      "int32_t qd_rpc_on_worker_thread(RtFfiState *h, const char *cmd,"
+      "                                char *out, uint64_t cap) {"
       "  if (!h || !cmd || !out || cap < 2) return RT_FFI_E_INVAL;"
       "  out[0] = '\\0'; QdRpcJob j = {h, cmd, out, cap, -99}; pthread_t th;"
       "  if (pthread_create(&th, NULL, qd_run_rpc, &j) != 0) return -99;"
@@ -104,76 +113,108 @@
       "}")
     "\n"))
 
-;; Plain non-ASan build + Valgrind Memcheck for m14_qdecode_ffi_leak_cabi_test.aln (independent of ASan availability).
-(def- run-ffi-leak-valgrind! ((plain-cc str) (dir str) (shim-c str) (cabi-o str) (leaves (list str))) -> bool (!io !fs !fs-ro !exec !try)
+;; Plain non-ASan build + Valgrind Memcheck for m14_qdecode_ffi_leak_cabi_test.aln (independent
+;; of ASan availability).
+(def- run-ffi-leak-valgrind! ((plain-cc str) (dir str) (shim-c str) (cabi-o str)
+            (leaves (list str))) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((shim-vg-o (sh/path-join dir "qd_ffi_leak_shim_vg.o"))
          (fb-vg (sh/path-join dir "qd_ffi_leak_vg"))
          (cb-vg (sh/exec-cmd (rb/with-cpu-leaves
                                (list plain-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
                                      "-Iext/ml" "-c" shim-c "-o" shim-vg-o)) ""))
-         (_cvg (check (cat "build qd_ffi_leak shim (plain/valgrind): " (at cb-vg 2)) (fx= (at cb-vg 0) 0)))
+         (_cvg (check (cat "build qd_ffi_leak shim (plain/valgrind): " (at cb-vg 2))
+                 (fx= (at cb-vg 0) 0)))
          (lk-vg (sh/exec-cmd (append (list plain-cc "-O1" "-g" cabi-o shim-vg-o)
-                                     (append leaves (list "-o" fb-vg "-pthread" "-ldl" "-lm"))) ""))
-         (_lvg (check (cat "link qd_ffi_leak (plain/valgrind): " (at lk-vg 2)) (fx= (at lk-vg 0) 0)))
+                                     (append leaves
+                                       (list "-o" fb-vg "-pthread" "-ldl" "-lm"))) ""))
+         (_lvg (check (cat "link qd_ffi_leak (plain/valgrind): " (at lk-vg 2))
+                 (fx= (at lk-vg 0) 0)))
          (rp (sh/exec-cmd (list fb-vg) ""))
-         (_rp (check (cat "plain qd_ffi_leak failed (rc=" (str (at rp 0)) "): " (at rp 1) (at rp 2))
+         (_rp (check (cat "plain qd_ffi_leak failed (rc=" (str (at rp 0)) "): " (at rp 1)
+                     (at rp 2))
                      (and (fx= (at rp 0) 0) (strx/contains (at rp 1) "M14_QD_FFI_LEAK_OK"))))
          (vg (sh/which "valgrind")))
     (if (null vg)
       (progn (print "[SKIP] valgrind m14_qdecode_ffi_leak_cabi_test: valgrind not found") t)
       (let ((rv (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full"
                                    "--errors-for-leak-kinds=definite,indirect" fb-vg) "")))
-        (check (cat "valgrind m14_qdecode_ffi_leak_cabi_test failed (rc=" (str (at rv 0)) "): " (at rv 2))
+        (check (cat "valgrind m14_qdecode_ffi_leak_cabi_test failed (rc="
+                 (str (at rv 0)) "): " (at rv 2))
                (and (fx= (at rv 0) 0) (strx/contains (at rv 1) "M14_QD_FFI_LEAK_OK")))
-        (print "[PASS] valgrind Memcheck m14_qdecode_ffi_leak_cabi_test: 0 errors, 0 definite/indirect leaks")
+        (print (cat "[PASS] valgrind Memcheck m14_qdecode_ffi_leak_cabi_test: "
+                    "0 errors, 0 definite/indirect leaks"))
         t))))
 
-;; Section 1 driver: selects plain C11 compiler independently of ALIEN_ML_SAN_CC, runs plain + Valgrind Memcheck, then runs ASan+UBSan when available.
+;; Link a compiled Alien driver into the sanitized white-box runtime, not a daemon.
+(def- hardening-job ((alien str) (cc str) (dir str) (extra (list str)) (out str))
+    -> any (!fs !fs-ro !exec)
+  (let* ((obj (sh/path-join dir "qd_hardening.o"))
+         (src "tests/ml/ffi/m14_qdecode_hardening_cabi_test.aln")
+         (r (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file" src
+                               "--out-obj" obj) "")))
+    (check (cat "build " src ": " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (harness-job cc "address,undefined,float-cast-overflow"
+                 "tests/ml/m14_qdecode_hardening_test.c" (cons obj extra) out)))
+
+;; Select plain C11 independently of ALIEN_ML_SAN_CC for the Valgrind run.
 (def- c-harnesses! ((dir str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let* ((plain-ccs (present (list (resolve-cc (sh/getenv "ALIEN_ML_CC"))
                                    (sh/which "cc") (sh/which "clang") (sh/which "gcc")) nil))
-         (san-ccs (present (list (sh/getenv "ALIEN_ML_SAN_CC") (sh/which "clang") (sh/which "gcc")) nil))
+         (san-ccs (present (list (sh/getenv "ALIEN_ML_SAN_CC")
+                                 (sh/which "clang") (sh/which "gcc")) nil))
          (san-cc (first-san-cc san-ccs dir))
          (plain-cc (if (null plain-ccs) san-cc (car plain-ccs))))
     (if (equal plain-cc "")
-      (progn (print "[SKIP] m14 qdecode C/Valgrind harnesses: no C11 compiler found (ALIEN_ML_CC, cc, clang, gcc)") t)
-      (let* ((alien (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") "build/alien")))
-             (lr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                    "--out-dir" dir) ""))
-             (_lr (check (cat "compile freestanding rt_lib leaves: " (at lr 2)) (fx= (at lr 0) 0)))
+      (progn
+        (print (cat "[SKIP] m14 qdecode C/Valgrind harnesses: "
+                    "no C11 compiler found (ALIEN_ML_CC, cc, clang, gcc)")) t)
+      (let* ((alien (if (sh/exec-p "build/alien") "build/alien"
+                      (or (sh/which "alien") "build/alien")))
+             (lr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
+                                    "ext/ml/build_rt_lib_leaves.aln" "--out-dir" dir) ""))
+             (_lr (check (cat "compile freestanding rt_lib leaves: " (at lr 2))
+                    (fx= (at lr 0) 0)))
              (w2r (rb/emit-ptx-overlays-into "." dir "w2+w4"))
              (_w2 (check (cat "build W2+W4 leaves: " (str (cdr w2r))) (eq (car w2r) 'ok)))
              (w2f (cdr w2r))
-             (leaves (append (list (sh/path-join dir "rt_dlpack_leaves.o") (sh/path-join dir "rt_dw_stream_leaves.o")) w2f))
+             (leaves (append (list (sh/path-join dir "rt_dlpack_leaves.o")
+                                   (sh/path-join dir "rt_dw_stream_leaves.o")) w2f))
              (shim-c (sh/path-join dir "qd_ffi_leak_shim.c"))
              (cabi-o (sh/path-join dir "m14_qdecode_ffi_leak_cabi.o"))
              (_ws (write-file shim-c (ffi-leak-shim-src)))
              (ro (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file"
-                                    "tests/ml/ffi/m14_qdecode_ffi_leak_cabi_test.aln" "--out-obj" cabi-o) ""))
-             (_co (check (cat "build m14_qdecode_ffi_leak_cabi_test.aln: " (at ro 1) (at ro 2)) (fx= (at ro 0) 0))))
+                                    "tests/ml/ffi/m14_qdecode_ffi_leak_cabi_test.aln"
+                                    "--out-obj" cabi-o) ""))
+             (_co (check (cat "build m14_qdecode_ffi_leak_cabi_test.aln: " (at ro 1)
+                         (at ro 2)) (fx= (at ro 0) 0))))
         (run-ffi-leak-valgrind! plain-cc dir shim-c cabi-o leaves)
         (if (equal san-cc "")
           (progn
-            (print "[SKIP] m14 qdecode ASan+UBSan C harnesses: no C compiler with ASan + UBSan (ALIEN_ML_SAN_CC, clang, gcc)")
+            (print (cat "[SKIP] m14 qdecode ASan+UBSan C harnesses: "
+                        "no C compiler with ASan + UBSan (ALIEN_ML_SAN_CC, clang, gcc)"))
             t)
           (let* ((hb (sh/path-join dir "qd_harden"))
                  (shim-o (sh/path-join dir "qd_ffi_leak_shim.o"))
                  (fb (sh/path-join dir "qd_ffi_leak")))
             (builds-ok (sh/run-parallel 2
-                         (list (harness-job san-cc "address,undefined,float-cast-overflow"
-                                            "tests/ml/m14_qdecode_hardening_test.c" w2f hb)
+                         (list (hardening-job alien san-cc dir w2f hb)
                                (vec shim-c (rb/with-cpu-leaves
-                                             (list san-cc "-std=c11" "-O1" "-g" "-march=native" "-Wall" "-Wextra" "-Werror"
-                                                   "-Iext/ml" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
+                                             (list san-cc "-std=c11" "-O1" "-g"
+                                                   "-march=native" "-Wall" "-Wextra" "-Werror"
+                                                   "-Iext/ml" "-fsanitize=address,undefined"
+                                                   "-fno-sanitize-recover=all"
                                                    "-c" shim-c "-o" shim-o)) nil nil 1800))))
-            (let ((lk (sh/exec-cmd (append (list san-cc "-O1" "-g" "-fsanitize=address,undefined"
-                                                 "-fno-sanitize-recover=all" cabi-o shim-o)
-                                           (append leaves (list "-o" fb "-pthread" "-ldl" "-lm"))) "")))
+            (let* ((flags (list san-cc "-O1" "-g" "-fsanitize=address,undefined"
+                                "-fno-sanitize-recover=all" cabi-o shim-o))
+                   (libs (append leaves (list "-o" fb "-pthread" "-ldl" "-lm")))
+                   (lk (sh/exec-cmd (append flags libs) "")))
               (check (cat "link qd_ffi_leak: " (at lk 2)) (fx= (at lk 0) 0)))
             (run-harness! hb "M14_QD_HARDEN_C_OK")
             (run-harness! fb "M14_QD_FFI_LEAK_OK")
-            (print (cat "[PASS] C harnesses (" (sh/basename san-cc) ", ASan + UBSan + FP traps): zero / infinite fp16 scales, "
-                        "NaN rows, rne saturation, INT64_MAX extents, session-owned QGEMM scratch (LeakSanitizer)"))
+            (print (cat "[PASS] C harnesses (" (sh/basename san-cc)
+                        ", ASan + UBSan + FP traps): zero / infinite fp16 scales, "
+                        "NaN rows, rne saturation, INT64_MAX extents, "
+                        "session-owned QGEMM scratch (LeakSanitizer)"))
             t))))))
 
 ;; ---------------------------------------------------------------------------
@@ -202,27 +243,36 @@
 ;; The hand-built hostile headers.
 (def- hostile-cases! () -> bool (!io !try)
   (expect-gguf-error "E1 u8 array count 2^60-1"
-                     (bytes-concat (list (head 0 1) (bytes-u64 1) "a" (bytes-u32 9) (bytes-u32 0) (u64-of 4294967295 268435455))))
+                     (bytes-concat (list (head 0 1) (bytes-u64 1) "a" (bytes-u32 9)
+                                 (bytes-u32 0) (u64-of 4294967295 268435455))))
   (expect-gguf-error "E2 string length 2^60-1"
-                     (bytes-concat (list (head 0 1) (bytes-u64 1) "a" (bytes-u32 8) (u64-of 4294967295 268435455))))
+                     (bytes-concat (list (head 0 1) (bytes-u64 1) "a" (bytes-u32 8)
+                                 (u64-of 4294967295 268435455))))
   (expect-gguf-error "E3 tensor offset 2^60-32"
-                     (bytes-concat (list (head 1 0) (bytes-u64 1) "w" (bytes-u32 1) (bytes-u64 1) (bytes-u32 0)
+                     (bytes-concat (list (head 1 0) (bytes-u64 1) "w" (bytes-u32 1)
+                                 (bytes-u64 1) (bytes-u32 0)
                                          (u64-of 4294967264 268435455))))
-  (expect-gguf-error "tensor count 2^60" (bytes-concat (list "GGUF" (bytes-u32 3) (u64-of 0 268435456) (bytes-u64 0))))
+  (expect-gguf-error "tensor count 2^60"
+    (bytes-concat (list "GGUF" (bytes-u32 3) (u64-of 0 268435456) (bytes-u64 0))))
   (expect-gguf-error "u64 array byte count beyond the fixnums"
-                     (bytes-concat (list (head 0 1) (bytes-u64 1) "a" (bytes-u32 9) (bytes-u32 10) (u64-of 1 33554432))))
+                     (bytes-concat (list (head 0 1) (bytes-u64 1) "a" (bytes-u32 9)
+                                 (bytes-u32 10) (u64-of 1 33554432))))
   (expect-gguf-error "general.alignment 2^30"
-                     (bytes-concat (list (head 0 1) (bytes-u64 17) "general.alignment" (bytes-u32 4) (bytes-u32 1073741824))))
+                     (bytes-concat (list (head 0 1) (bytes-u64 17) "general.alignment"
+                                 (bytes-u32 4) (bytes-u32 1073741824))))
   (let* ((empty-img (gg/gguf-encode nil nil))
          (rn (xa-try (lambda () (gg/gguf-parse "hostile.gguf" empty-img -1))))
          (rs (xa-try (lambda () (gg/gguf-parse "hostile.gguf" empty-img 10))))
          (r-mis (xa-try (lambda () (gg/gguf-encode nil (list (list "w" 0 (list 4) "short"))))))
          (r-dkv (xa-try (lambda () (gg/gguf-encode (list (cons "k" 1) (cons "k" 2)) nil))))
-         (r-dt (xa-try (lambda () (gg/gguf-encode nil (list (list "w" 0 (list 1) (bytes-u32 0)) (list "w" 0 (list 1) (bytes-u32 0)))))))
+         (r-dt (xa-try (lambda () (gg/gguf-encode nil
+           (list (list "w" 0 (list 1) (bytes-u32 0)) (list "w" 0 (list 1) (bytes-u32 0)))))))
          (r-al0 (xa-try (lambda () (gg/gguf-encode (list (cons "general.alignment" 0)) nil))))
          (r-al3 (xa-try (lambda () (gg/gguf-encode (list (cons "general.alignment" 3)) nil))))
-         (r-als (xa-try (lambda () (gg/gguf-encode (list (cons "general.alignment" "64")) nil))))
-         (r-albig (xa-try (lambda () (gg/gguf-encode (list (cons "general.alignment" 33554432)) nil))))
+         (r-als
+           (xa-try (lambda () (gg/gguf-encode (list (cons "general.alignment" "64")) nil))))
+         (r-albig (xa-try
+           (lambda () (gg/gguf-encode (list (cons "general.alignment" 33554432)) nil))))
          (img64 (gg/gguf-encode (list (cons "general.alignment" 64))
                                 (list (list "w0" 0 (list 4) "ABCDEFGHIJKLMNOP")
                                       (list "w1" 0 (list 4) "0123456789abcdef"))))
@@ -232,7 +282,8 @@
          (o0 (gg/gguftensor-offset ti0))
          (o1 (gg/gguftensor-offset ti1))
          (img16 (gg/gguf-encode (list (cons "general.alignment" 16))
-                                (list (list "a" 0 (list 1) "WXYZ") (list "b" 0 (list 1) "1234"))))
+                                (list (list "a" 0 (list 1) "WXYZ")
+                                  (list "b" 0 (list 1) "1234"))))
          (gf16 (gg/gguf-parse "align16.gguf" img16 (len img16)))
          (ia (get (gg/gguffile-tensors gf16) "a"))
          (ib (get (gg/gguffile-tensors gf16) "b"))
@@ -240,7 +291,8 @@
                                  (list (list "z" 0 (list 4) "PONMLKJIHGFEDCBA"))))
          (gf128 (gg/gguf-parse "align128.gguf" img128 (len img128)))
          (iz (get (gg/gguffile-tensors gf128) "z"))
-         (img64b (gg/gguf-encode (list (cons "general.name" "nonfirst-align") (cons "general.alignment" 64))
+         (img64b (gg/gguf-encode (list (cons "general.name" "nonfirst-align")
+                     (cons "general.alignment" 64))
                                  (list (list "u0" 0 (list 4) "QRSTUVWXYZabcdef")
                                        (list "u1" 0 (list 4) "fedcba9876543210"))))
          (gf64b (gg/gguf-parse "align64b.gguf" img64b (len img64b)))
@@ -249,15 +301,22 @@
          (ou0 (gg/gguftensor-offset tu0))
          (ou1 (gg/gguftensor-offset tu1))
          (ov-hdr (bytes-concat (list (head 2 0)
-                                     (bytes-u64 1) "a" (bytes-u32 1) (bytes-u64 16) (bytes-u32 0) (bytes-u64 0)
-                                     (bytes-u64 1) "b" (bytes-u32 1) (bytes-u64 16) (bytes-u32 0) (bytes-u64 32))))
+                                     (bytes-u64 1) "a" (bytes-u32 1) (bytes-u64 16)
+                                       (bytes-u32 0) (bytes-u64 0)
+                                     (bytes-u64 1) "b" (bytes-u32 1) (bytes-u64 16)
+                                       (bytes-u32 0) (bytes-u64 32))))
          (ov-pad (fxmod (fx- 32 (fxmod (len ov-hdr) 32)) 32))
          (ov-img (bytes-concat (list ov-hdr (s-zeros ov-pad) (s-zeros 96)))))
-    (check "negative file size fails with gguf: error" (and (eq (at rn 0) 'err) (strx/contains (str (at rn 1)) "gguf:")))
-    (check "file size < prefix len fails with gguf: error" (and (eq (at rs 0) 'err) (strx/contains (str (at rs 1)) "gguf:")))
-    (check "gguf-encode rejects tensor payload byte mismatch" (and (eq (at r-mis 0) 'err) (strx/contains (str (at r-mis 1)) "gguf-encode:")))
-    (check "gguf-encode rejects duplicate metadata keys" (and (eq (at r-dkv 0) 'err) (strx/contains (str (at r-dkv 1)) "gguf-encode:")))
-    (check "gguf-encode rejects duplicate tensor names" (and (eq (at r-dt 0) 'err) (strx/contains (str (at r-dt 1)) "gguf-encode:")))
+    (check "negative file size fails with gguf: error" (and (eq (at rn 0) 'err)
+                (strx/contains (str (at rn 1)) "gguf:")))
+    (check "file size < prefix len fails with gguf: error" (and (eq (at rs 0) 'err)
+                (strx/contains (str (at rs 1)) "gguf:")))
+    (check "gguf-encode rejects tensor payload byte mismatch"
+      (and (eq (at r-mis 0) 'err) (strx/contains (str (at r-mis 1)) "gguf-encode:")))
+    (check "gguf-encode rejects duplicate metadata keys" (and (eq (at r-dkv 0) 'err)
+                (strx/contains (str (at r-dkv 1)) "gguf-encode:")))
+    (check "gguf-encode rejects duplicate tensor names" (and (eq (at r-dt 0) 'err)
+                (strx/contains (str (at r-dt 1)) "gguf-encode:")))
     (check "gguf-encode rejects invalid general.alignment (0, non-pow2, str, >16MiB)"
            (and (eq (at r-al0 0) 'err) (strx/contains (str (at r-al0 1)) "gguf-encode:")
                 (eq (at r-al3 0) 'err) (strx/contains (str (at r-al3 1)) "gguf-encode:")
@@ -269,23 +328,30 @@
                 (equal (sub img64 o1 (fx+ o1 16)) "0123456789abcdef")
                 (fx= (fxmod (gg/gguftensor-offset ia) 16) 0)
                 (fx= (fxmod (gg/gguftensor-offset ib) 16) 0)
-                (equal (sub img16 (gg/gguftensor-offset ia) (fx+ (gg/gguftensor-offset ia) 4)) "WXYZ")
-                (equal (sub img16 (gg/gguftensor-offset ib) (fx+ (gg/gguftensor-offset ib) 4)) "1234")
+                (equal (sub img16 (gg/gguftensor-offset ia) (fx+ (gg/gguftensor-offset ia) 4))
+                  "WXYZ")
+                (equal (sub img16 (gg/gguftensor-offset ib) (fx+ (gg/gguftensor-offset ib) 4))
+                  "1234")
                 (fx= (fxmod (gg/gguftensor-offset iz) 128) 0)
-                (equal (sub img128 (gg/gguftensor-offset iz) (fx+ (gg/gguftensor-offset iz) 16)) "PONMLKJIHGFEDCBA")))
-    (check "gguf-encode honors non-first general.alignment (64 after general.name) on roundtrip"
+                (equal (sub img128 (gg/gguftensor-offset iz)
+                         (fx+ (gg/gguftensor-offset iz) 16)) "PONMLKJIHGFEDCBA")))
+    (check
+      "gguf-encode honors non-first general.alignment (64 after general.name) on roundtrip"
            (and (fx= (fxmod ou0 64) 0) (fx= (fxmod ou1 64) 0)
                 (fx= (fx- ou1 ou0) 64)
                 (equal (sub img64b ou0 (fx+ ou0 16)) "QRSTUVWXYZabcdef")
                 (equal (sub img64b ou1 (fx+ ou1 16)) "fedcba9876543210")))
     (expect-gguf-error "overlapping tensor byte ranges" ov-img))
-  (print "[PASS] hostile GGUF headers (61-bit wraparound lengths / offsets, u64 >= 2^60, array bytes, alignment, bad size) fail with gguf: errors")
+  (print (cat "[PASS] hostile GGUF headers (61-bit wraparound lengths / offsets, "
+              "u64 >= 2^60, array bytes, alignment, bad size) fail with gguf: errors"))
   t)
 
 ;; A valid small GGUF: three keys and F32 / F16 / Q8_0 tensors.
 (def- fuzz-base () -> str
-  (gg/gguf-encode (list (cons "general.architecture" "llama") (cons "general.alignment" 32) (cons "x.eps" 0.5))
-                  (list (list "a" 0 (list 4) (bytes-concat (list (bytes-u32 0) (bytes-u32 0) (bytes-u32 0) (bytes-u32 0))))
+  (gg/gguf-encode (list (cons "general.architecture" "llama") (cons "general.alignment" 32)
+              (cons "x.eps" 0.5))
+                  (list (list "a" 0 (list 4) (bytes-concat (list (bytes-u32 0) (bytes-u32 0)
+                              (bytes-u32 0) (bytes-u32 0))))
                         (list "b" 1 (list 8 2) (s-zeros 32))
                         (list "c" 8 (list 32 2) (s-zeros 68)))))
 
@@ -306,13 +372,14 @@
 (def- put-byte ((buf str) (p i64) (v i64)) -> str
   (cat (sub buf 0 p) (bytes-byte (fxand v 255)) (sub buf (fx+ p 1) (len buf))))
 
-;; buf with the 8 bytes at p replaced by a u64 whose high half is one of the fixnum edge values or random
-;; (r1, r2 are independent draws).
+;; Replace eight bytes at p using independent draws r1 and r2. The high half is
+;; random or a fixnum boundary.
 (def- put-u64 ((buf str) (p i64) (r1 i64) (r2 i64)) -> str
   (let* ((his (list 0 268435455 268435456 4294967295 (fx+ (fx* 2 r2) (fxand r1 1))))
          (hi (nth (fxmod r1 5) his))
          (lo (fx+ (fx* 2 r2) (fxand (fxshr r1 3) 1))))
-    (if (fx> (fx+ p 8) (len buf)) buf (cat (sub buf 0 p) (u64-of lo hi) (sub buf (fx+ p 8) (len buf))))))
+    (if (fx> (fx+ p 8) (len buf)) buf (cat (sub buf 0 p) (u64-of lo hi)
+                (sub buf (fx+ p 8) (len buf))))))
 
 ;; One seeded mutation of base from four draws: two byte pokes, an edge u64, or a truncation.
 (def- mutate ((base str) (s1 i64) (s2 i64) (s3 i64) (s4 i64)) -> str
@@ -326,11 +393,13 @@
 (def- tensors-inside-p ((g gg/GgufFile) (size i64) (ks (list str))) -> bool
   (if (null ks) t
     (let ((ti (get (gg/gguffile-tensors g) (car ks))))
-      (and (fx>= (gg/gguftensor-offset ti) 0) (fx<= (gg/gguftensor-nbytes ti) (fx- size (gg/gguftensor-offset ti)))
+      (and (fx>= (gg/gguftensor-offset ti) 0) (fx<= (gg/gguftensor-nbytes ti)
+                  (fx- size (gg/gguftensor-offset ti)))
            (tensors-inside-p g size (cdr ks))))))
 
 ;; Runs n mutations from seed s, returning (violations . first bad outcome).
-(def- fuzz-loop ((base str) (i i64) (n i64) (s i64) (bad i64) (first str)) -> (pair i64 str) !try
+(def- fuzz-loop ((base str) (i i64) (n i64) (s i64) (bad i64) (first str)) ->
+  (pair i64 str) !try
   (if (fx>= i n)
     (cons bad first)
     (let* ((s2 (lcg s))
@@ -356,8 +425,10 @@
   (let* ((base (fuzz-base))
          (_v (check "fuzz base parses" (not (stringp (parse-outcome base)))))
          (r (fuzz-loop base 0 50000 12345 0 "")))
-    (check (cat (str (car r)) " of 50000 mutated GGUF headers ended in a non-gguf failure: " (cdr r)) (fx= (car r) 0))
-    (print "[PASS] 50000 seeded GGUF header mutations: parsed with every tensor in bounds or failed with gguf: errors")
+    (check (cat (str (car r)) " of 50000 mutated GGUF headers ended in a non-gguf failure: "
+             (cdr r)) (fx= (car r) 0))
+    (print (cat "[PASS] 50000 seeded GGUF header mutations: "
+                "parsed with every tensor in bounds or failed with gguf: errors"))
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -366,7 +437,8 @@
 
 ;; Llama geometry keys of a d-wide, 4-head, 1-layer model.
 (def- llama-kvs () -> (list any)
-  (list (cons "general.architecture" "llama") (cons "llama.block_count" 1) (cons "llama.embedding_length" 64)
+  (list (cons "general.architecture" "llama") (cons "llama.block_count" 1)
+    (cons "llama.embedding_length" 64)
         (cons "llama.feed_forward_length" 128) (cons "llama.attention.head_count" 4)
         (cons "llama.attention.head_count_kv" 2) (cons "llama.rope.dimension_count" 16)))
 
@@ -380,7 +452,8 @@
     (let ((bits (fx+ 1056964608 (fxand (fx* (fx+ i seed) 2654435761) 16777215))))
       (f32-pattern-loop (fx+ i 1) n seed (cons (bytes-u32 bits) acc)))))
 
-;; Deterministic nonzero Q8_0 block bytes (fp16 scale 1.0 + 32 distinct nonzero int8 weights per block) in O(n).
+;; Deterministic nonzero Q8_0 block bytes (fp16 scale 1.0 + 32 distinct nonzero int8 weights
+;; per block) in O(n).
 (def- q8-block-bytes ((blk i64) (j i64) (acc (list str))) -> str
   (if (fx>= j 32) (bytes-concat (reverse acc))
     (let ((v (fx+ 1 (fxmod (fx+ (fx* blk 37) (fx* j 13)) 120))))
@@ -390,20 +463,26 @@
 (def- q8-pattern-loop ((b i64) (nblocks i64) (acc (list str))) -> str
   (if (fx>= b nblocks) (bytes-concat (reverse acc))
     (q8-pattern-loop (fx+ b 1) nblocks
-                     (cons (cat (cat (bytes-byte 0) (bytes-byte 60)) (q8-block-bytes b 0 nil)) acc))))
+                     (cons (cat (cat (bytes-byte 0) (bytes-byte 60)) (q8-block-bytes b 0 nil))
+                       acc))))
 
 ;; Asserts every fp key downloads to bit-identical bytes between mw-a and mw-b.
-(def- check-fp-parity! ((sess rt/RtSession) (mw-a mdl/ModelWeights) (mw-b mdl/ModelWeights) (ks (list str)))
+(def- check-fp-parity! ((sess rt/RtSession) (mw-a mdl/ModelWeights) (mw-b mdl/ModelWeights)
+            (ks (list str)))
   -> bool (!io !fs-ro !net !try)
   (if (null ks) t
     (let* ((k (car ks))
-           (ba (ok! (cat "dl-a " k) (rt/rt-download-bytes sess (get (mdl/modelweights-fp-handles mw-a) k))))
-           (bb (ok! (cat "dl-b " k) (rt/rt-download-bytes sess (get (mdl/modelweights-fp-handles mw-b) k))))
+           (ba (ok! (cat "dl-a " k) (rt/rt-download-bytes sess
+                       (get (mdl/modelweights-fp-handles mw-a) k))))
+           (bb (ok! (cat "dl-b " k) (rt/rt-download-bytes sess
+                       (get (mdl/modelweights-fp-handles mw-b) k))))
            (_eq (check (cat "pad4 vs 2-D bit-identical bytes for " k) (equal ba bb))))
       (check-fp-parity! sess mw-a mw-b (cdr ks)))))
 
-;; Writes a hostile GGUF tensor list, loads via gguf-load-llama!, and checks error + message substring.
-(def- check-load-reject! ((sess rt/RtSession) (dir str) (fname str) (tensors (list (list any))) (label str) (needle str))
+;; Writes a hostile GGUF tensor list, loads via gguf-load-llama!, and checks error + message
+;; substring.
+(def- check-load-reject! ((sess rt/RtSession) (dir str) (fname str)
+            (tensors (list (list any))) (label str) (needle str))
   -> bool (!io !fs !fs-ro !net !try)
   (let* ((p (sh/path-join dir fname))
          (_w (bytes-write-file (gg/gguf-encode (llama-kvs) tensors) p 420))
@@ -412,7 +491,8 @@
     (check (cat label " (got " (format-sexp r) ")")
            (and (eq (car r) 'err) (strx/contains (str (cdr r)) needle)))))
 
-;; Verifies GGML 4-D trailing-1 padded tensors match ordinary 2-D/1-D tensors bit-for-bit and malformed ranks/shapes fail closed.
+;; Verifies GGML 4-D trailing-1 padded tensors match ordinary 2-D/1-D tensors bit-for-bit and
+;; malformed ranks/shapes fail closed.
 (def- padded-4d-load-cases! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((emb-raw (f32-pattern-loop 0 (fx* 64 96) 11 nil))
          (q-raw (q8-pattern-loop 0 (fx/ (fx* 64 64) 32) nil))
@@ -443,17 +523,26 @@
                         (list "output_norm.weight" 0 (list 64 1 1 1) n-raw)
                         (list "rope_freqs.weight" 0 (list 8 1 1 1) r-raw)))
                 pad4-path 420))
-         (mw-p (ok! "gguf-load-llama! plain-nz" (gg/gguf-load-llama! sess (ok! "open plain" (gg/gguf-open-rt sess plain-path)))))
-         (mw-4 (ok! "gguf-load-llama! pad4-nz" (gg/gguf-load-llama! sess (ok! "open pad4" (gg/gguf-open-rt sess pad4-path)))))
-         (_qm (check "pad4-nz loaded as ggml_q8_0" (eq (mdl/modelweights-quant-mode mw-4) 'ggml_q8_0)))
+         (mw-p (ok! "gguf-load-llama! plain-nz" (gg/gguf-load-llama! sess
+                     (ok! "open plain" (gg/gguf-open-rt sess plain-path)))))
+         (mw-4 (ok! "gguf-load-llama! pad4-nz" (gg/gguf-load-llama! sess
+                     (ok! "open pad4" (gg/gguf-open-rt sess pad4-path)))))
+         (_qm (check "pad4-nz loaded as ggml_q8_0"
+                (eq (mdl/modelweights-quant-mode mw-4) 'ggml_q8_0)))
          (_fp (check-fp-parity! sess mw-p mw-4
-                                (list "model.embed_tokens.weight" "model.layers.0.self_attn.k_proj.weight"
-                                      "model.layers.0.self_attn.v_proj.weight" "model.layers.0.self_attn.o_proj.weight"
+                                (list "model.embed_tokens.weight"
+                                  "model.layers.0.self_attn.k_proj.weight"
+                                      "model.layers.0.self_attn.v_proj.weight"
+                                        "model.layers.0.self_attn.o_proj.weight"
                                       "model.norm.weight" "rope_freqs.weight")))
-         ;; Verify k_proj actually unpermuted nonzero rows while v_proj stayed identical to raw bytes.
-         (k-dl (ok! "dl k_proj" (rt/rt-download-bytes sess (get (mdl/modelweights-fp-handles mw-4) "model.layers.0.self_attn.k_proj.weight"))))
-         (v-dl (ok! "dl v_proj" (rt/rt-download-bytes sess (get (mdl/modelweights-fp-handles mw-4) "model.layers.0.self_attn.v_proj.weight"))))
-         (_kp (check "pad4 k_proj unpermuted nonzero rows (differs from raw GGUF order)" (not (equal k-dl k-raw))))
+         ;; Verify k_proj actually unpermuted nonzero rows while v_proj stayed identical to raw
+         ;; bytes.
+         (k-dl (ok! "dl k_proj" (rt/rt-download-bytes sess
+           (get (mdl/modelweights-fp-handles mw-4) "model.layers.0.self_attn.k_proj.weight"))))
+         (v-dl (ok! "dl v_proj" (rt/rt-download-bytes sess
+           (get (mdl/modelweights-fp-handles mw-4) "model.layers.0.self_attn.v_proj.weight"))))
+         (_kp (check "pad4 k_proj unpermuted nonzero rows (differs from raw GGUF order)"
+                (not (equal k-dl k-raw))))
          (_vp (check "pad4 v_proj preserved raw GGUF bytes" (equal v-dl v-raw)))
          ;; Verify Q8_0 packed weight & scale buffers match 2-D bit-for-bit and are nonzero.
          (qp (get (mdl/modelweights-q-weights mw-p) "model.layers.0.self_attn.q_proj.weight"))
@@ -462,97 +551,133 @@
          (q4w (ok! "dl q4 w" (rt/rt-download-bytes sess (quant/quantweight-w-handle q4))))
          (qps (ok! "dl qp s" (rt/rt-download-bytes sess (quant/quantweight-s-handle qp))))
          (q4s (ok! "dl q4 s" (rt/rt-download-bytes sess (quant/quantweight-s-handle q4))))
-         (_qw (check "pad4 Q8_0 packed weights match 2-D bit-for-bit" (and (fx> (len q4w) 0) (equal qpw q4w))))
-         (_qs (check "pad4 Q8_0 packed scales match 2-D bit-for-bit" (and (fx> (len q4s) 0) (equal qps q4s))))
+         (_qw (check "pad4 Q8_0 packed weights match 2-D bit-for-bit"
+                (and (fx> (len q4w) 0) (equal qpw q4w))))
+         (_qs (check "pad4 Q8_0 packed scales match 2-D bit-for-bit"
+                (and (fx> (len q4s) 0) (equal qps q4s))))
          (_f1 (ok! "free plain-nz weights" (mdl/infer-free-weights! sess mw-p)))
          (_f2 (ok! "free pad4-nz weights" (mdl/infer-free-weights! sess mw-4)))
          (emb-t (list "token_embd.weight" 0 (list 64 96) (f32-zeros (fx* 64 96)))))
     (check-load-reject! sess dir "bad3d-q8.gguf"
-                        (list emb-t (list "blk.0.attn_q.weight" 8 (list 64 64 2 1) (s-zeros (fx* (fx/ (fx* 64 128) 32) 34))))
+                        (list emb-t (list "blk.0.attn_q.weight" 8 (list 64 64 2 1)
+                                    (s-zeros (fx* (fx/ (fx* 64 128) 32) 34))))
                         "true 3-D Q8_0 tensor rejected" "must be 2-D")
     (check-load-reject! sess dir "bad3d-q-f32.gguf"
-                        (list emb-t (list "blk.0.attn_q.weight" 0 (list 64 64 2 1) (f32-zeros (fx* 64 128))))
+                        (list emb-t (list "blk.0.attn_q.weight" 0 (list 64 64 2 1)
+                                    (f32-zeros (fx* 64 128))))
                         "true 3-D permuted F32 tensor rejected" "whole even-width heads")
     (check-load-reject! sess dir "bad3d-v-f32.gguf"
-                        (list emb-t (list "blk.0.attn_v.weight" 0 (list 64 32 2) (f32-zeros (fx* 64 64))))
+                        (list emb-t (list "blk.0.attn_v.weight" 0 (list 64 32 2)
+                                    (f32-zeros (fx* 64 64))))
                         "true 3-D non-permuted V proj rejected" "unexpected tensor shape")
     (check-load-reject! sess dir "bad4d-o-f32.gguf"
-                        (list emb-t (list "blk.0.attn_output.weight" 0 (list 64 64 1 2) (f32-zeros (fx* 64 128))))
+                        (list emb-t (list "blk.0.attn_output.weight" 0 (list 64 64 1 2)
+                                    (f32-zeros (fx* 64 128))))
                         "true 4-D non-permuted O proj rejected" "unexpected tensor shape")
     (check-load-reject! sess dir "bad-v-swap.gguf"
-                        (list emb-t (list "blk.0.attn_v.weight" 0 (list 32 64) (f32-zeros (fx* 32 64))))
+                        (list emb-t (list "blk.0.attn_v.weight" 0 (list 32 64)
+                                    (f32-zeros (fx* 32 64))))
                         "swapped-dims non-permuted V proj rejected" "unexpected tensor shape")
     (check-load-reject! sess dir "bad2d-norm.gguf"
                         (list emb-t (list "output_norm.weight" 0 (list 64 2) (f32-zeros 128)))
                         "true 2-D output_norm rejected" "unexpected tensor shape")
     (check-load-reject! sess dir "bad-q8-norm.gguf"
-                        (list emb-t (list "output_norm.weight" 8 (list 64 1 1 1) (s-zeros (fx* 2 34))))
+                        (list emb-t (list "output_norm.weight" 8 (list 64 1 1 1)
+                                    (s-zeros (fx* 2 34))))
                         "quantized 1-D norm rejected" "must be 2-D")))
 
 ;; Section 3 driver.
 (def- loader-cases! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((one-d (gg/gguf-encode (llama-kvs) (list (list "token_embd.weight" 0 (list 96) (f32-zeros 96)))))
-         (g1 (ok! "parse 1-D token_embd" (cons 'ok (gg/gguf-parse "one-d.gguf" one-d (len one-d)))))
+  (let* ((one-d (gg/gguf-encode (llama-kvs)
+              (list (list "token_embd.weight" 0 (list 96) (f32-zeros 96)))))
+         (g1 (ok! "parse 1-D token_embd"
+               (cons 'ok (gg/gguf-parse "one-d.gguf" one-d (len one-d)))))
          (rc (xa-try (lambda () (gg/gguf-llama-config g1))))
-         (_c (check (cat "1-D token_embd.weight gives (err ...) from gguf-llama-config, got " (format-sexp rc))
+         (_c (check (cat "1-D token_embd.weight gives (err ...) from gguf-llama-config, got "
+                     (format-sexp rc))
                     (and (eq (at rc 0) 'ok) (pairp (at rc 1)) (eq (car (at rc 1)) 'err))))
-         ;; GGML 1.2+ 4-D trailing-1 padded 2-D tensors accepted; non-unit 3-D/4-D tensors still rejected.
-         (pad4 (gg/gguf-encode (llama-kvs) (list (list "token_embd.weight" 0 (list 64 96 1 1) (f32-zeros (fx* 64 96))))))
+         ;; GGML 1.2+ 4-D trailing-1 padded 2-D tensors accepted; non-unit 3-D/4-D tensors
+         ;; still rejected.
+         (pad4 (gg/gguf-encode (llama-kvs)
+                 (list (list "token_embd.weight" 0 (list 64 96 1 1) (f32-zeros (fx* 64 96))))))
          (g4 (gg/gguf-parse "pad4.gguf" pad4 (len pad4)))
          (r4 (gg/gguf-llama-config g4))
          (_p4 (check "GGML 4-D trailing-1 padded token_embd.weight accepted"
-                     (and (eq (car r4) 'ok) (fx= (mdl/infermodelconfig-vocab-size (cdr r4)) 96))))
-         (bad3d (gg/gguf-encode (llama-kvs) (list (list "token_embd.weight" 0 (list 64 96 2 1) (f32-zeros (fx* 64 192))))))
+                     (and (eq (car r4) 'ok)
+                       (fx= (mdl/infermodelconfig-vocab-size (cdr r4)) 96))))
+         (bad3d (gg/gguf-encode (llama-kvs)
+           (list (list "token_embd.weight" 0 (list 64 96 2 1) (f32-zeros (fx* 64 192))))))
          (r-b3 (gg/gguf-llama-config (gg/gguf-parse "bad3d.gguf" bad3d (len bad3d))))
          (_b3 (check "true 3-D token_embd.weight rejected"
                      (and (eq (car r-b3) 'err) (strx/contains (str (cdr r-b3)) "2-D"))))
-         (bad4d (gg/gguf-encode (llama-kvs) (list (list "token_embd.weight" 0 (list 64 96 1 2) (f32-zeros (fx* 64 192))))))
+         (bad4d (gg/gguf-encode (llama-kvs)
+           (list (list "token_embd.weight" 0 (list 64 96 1 2) (f32-zeros (fx* 64 192))))))
          (r-b4 (gg/gguf-llama-config (gg/gguf-parse "bad4d.gguf" bad4d (len bad4d))))
          (_b4 (check "true 4-D token_embd.weight rejected"
                      (and (eq (car r-b4) 'err) (strx/contains (str (cdr r-b4)) "2-D"))))
          (_q4 (padded-4d-load-cases! sess dir))
          (path (sh/path-join dir "bad-heads.gguf"))
          (_w (bytes-write-file (gg/gguf-encode (llama-kvs)
-                                               (list (list "token_embd.weight" 0 (list 64 96) (f32-zeros (fx* 64 96)))
-                                                     (list "blk.0.attn_q.weight" 0 (list 64 2) (f32-zeros 128))))
+                                               (list (list "token_embd.weight" 0 (list 64 96)
+                                                       (f32-zeros (fx* 64 96)))
+                                                     (list "blk.0.attn_q.weight" 0 (list 64 2)
+                                                       (f32-zeros 128))))
                                path 420))
          (g2 (ok! "gguf-open-rt bad heads" (gg/gguf-open-rt sess path)))
          (rl (xa-try (lambda () (gg/gguf-load-llama! sess g2))))
-         (_l (check (cat "attn_q with 2 rows for 4 heads gives (err ...) from gguf-load-llama!, got " (format-sexp rl))
+         (_l
+           (check
+             (cat "attn_q with 2 rows for 4 heads gives (err ...) from gguf-load-llama!, got "
+               (format-sexp rl))
                     (and (eq (at rl 0) 'ok) (pairp (at rl 1)) (eq (car (at rl 1)) 'err))))
-         ;; Empty dims in gguf-tensor-bytes raises a clean error instead of crashing on (car nil).
+         ;; Empty dims in gguf-tensor-bytes raises a clean error instead of crashing on (car
+         ;; nil).
          (re (xa-try (lambda () (gg/gguf-tensor-bytes 0 nil))))
          (_e (check "gguf-tensor-bytes rejects empty dims cleanly"
-                    (and (eq (at re 0) 'err) (strx/contains (str (at re 1)) "bad tensor dims"))))
-         ;; Invalid llama hyperparams (context_length=0, eps<=0, rope.freq_base<=0) rejected by gguf-llama-config.
+                    (and (eq (at re 0) 'err)
+                      (strx/contains (str (at re 1)) "bad tensor dims"))))
+         ;; Invalid llama hyperparams (context_length=0, eps<=0, rope.freq_base<=0) rejected by
+         ;; gguf-llama-config.
          (bad-ctx (gg/gguf-encode (cons (cons "llama.context_length" 0) (llama-kvs))
-                                  (list (list "token_embd.weight" 0 (list 64 96) (f32-zeros (fx* 64 96))))))
-         (bad-eps (gg/gguf-encode (cons (cons "llama.attention.layer_norm_rms_epsilon" 0.0) (llama-kvs))
-                                  (list (list "token_embd.weight" 0 (list 64 96) (f32-zeros (fx* 64 96))))))
+                                  (list (list "token_embd.weight" 0 (list 64 96)
+                                          (f32-zeros (fx* 64 96))))))
+         (bad-eps (gg/gguf-encode (cons (cons "llama.attention.layer_norm_rms_epsilon" 0.0)
+                     (llama-kvs))
+                                  (list (list "token_embd.weight" 0 (list 64 96)
+                                          (f32-zeros (fx* 64 96))))))
          (bad-th (gg/gguf-encode (cons (cons "llama.rope.freq_base" -10.0) (llama-kvs))
-                                 (list (list "token_embd.weight" 0 (list 64 96) (f32-zeros (fx* 64 96))))))
+                                 (list (list "token_embd.weight" 0 (list 64 96)
+                                         (f32-zeros (fx* 64 96))))))
          (_bc (check "gguf-llama-config rejects context_length=0"
-                     (eq (car (gg/gguf-llama-config (gg/gguf-parse "c.gguf" bad-ctx (len bad-ctx)))) 'err)))
+                     (eq (car (gg/gguf-llama-config (gg/gguf-parse "c.gguf" bad-ctx
+                                 (len bad-ctx)))) 'err)))
          (_be (check "gguf-llama-config rejects rms_epsilon=0"
-                     (eq (car (gg/gguf-llama-config (gg/gguf-parse "e.gguf" bad-eps (len bad-eps)))) 'err)))
+                     (eq (car (gg/gguf-llama-config (gg/gguf-parse "e.gguf" bad-eps
+                                 (len bad-eps)))) 'err)))
          (_bt (check "gguf-llama-config rejects negative rope.freq_base"
-                     (eq (car (gg/gguf-llama-config (gg/gguf-parse "t.gguf" bad-th (len bad-th)))) 'err)))
-         ;; Control/whitespace bytes in path rejected by both gguf-open-rt and gguf-load-llama! (no RPC token injection).
+                     (eq (car (gg/gguf-llama-config (gg/gguf-parse "t.gguf" bad-th
+                                 (len bad-th)))) 'err)))
+         ;; Control/whitespace bytes in path rejected by both gguf-open-rt and gguf-load-llama!
+         ;; (no RPC token injection).
          (cr-path (cat dir "/bad" (bytes-byte 13) "name.gguf"))
-         (_wcr (bytes-write-file (gg/gguf-encode (llama-kvs) (list (list "token_embd.weight" 0 (list 64 96) (f32-zeros (fx* 64 96))))) cr-path 420))
+         (_wcr (bytes-write-file (gg/gguf-encode (llama-kvs) (list
+           (list "token_embd.weight" 0 (list 64 96) (f32-zeros (fx* 64 96))))) cr-path 420))
          (rcr (gg/gguf-open-rt sess cr-path))
          (_cr (check "gguf-open-rt rejects CR in path" (eq (car rcr) 'err)))
          (gsp (gg/gguf-parse "bad path\nINJECT.gguf" bad-ctx (len bad-ctx)))
          (rsp (gg/gguf-load-llama! sess gsp))
-         (_sp (check "gguf-load-llama! rejects whitespace/newline in path" (eq (car rsp) 'err))))
+         (_sp (check "gguf-load-llama! rejects whitespace/newline in path"
+                (eq (car rsp) 'err))))
     (header-cap! sess dir)
     (short-gguf-open-rt! sess dir)
     (spec-fast-guards! sess)
     (file-read-confinement! sess dir)
-    (print "[PASS] loader: 1-D token_embd, bad heads, empty dims, bad llama hyperparams, short files, spec_fast guards, path confinement & 64 MiB cap")
+    (print (cat "[PASS] loader: 1-D token_embd, bad heads, empty dims, bad llama "
+                "hyperparams, short files, spec_fast guards, path confinement & 64 MiB cap"))
     t))
 
-;; 0-byte and sub-header (<24 B) GGUF files fail closed with a gguf: truncated error, while a valid 24-byte header opens.
+;; 0-byte and sub-header (<24 B) GGUF files fail closed with a gguf: truncated error, while a
+;; valid 24-byte header opens.
 (def- short-gguf-open-rt! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((zpath (sh/path-join dir "empty.gguf"))
          (spath (sh/path-join dir "short.gguf"))
@@ -580,46 +705,72 @@
     (check (cat "gguf-open-rt accepts valid 24-byte empty GGUF header, got " (format-sexp r24))
            (eq (car r24) 'ok))))
 
-;; spec-bounds-ok-p, build-draft-desc, and spec-target-only-run! fail closed without div-by-zero or 61-bit wrap.
+;; spec-bounds-ok-p, build-draft-desc, and spec-target-only-run! fail closed without
+;; div-by-zero or 61-bit wrap.
 (def- spec-fast-guards! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((cfg1 (mdl/make-infermodelconfig 'llama 1 1 1 32 32 32 32 16 1e-5 10000.0 1 nil nil))
          (mw1 (mdl/make-modelweights 'llama cfg1 'none (map) (map) nil (map)))
          (plan (ok! "infer-fwd-plan!" (mdl/infer-fwd-plan! sess mw1 16)))
          (cfg0 (mdl/make-infermodelconfig 'llama 1 0 0 32 32 32 32 16 1e-5 10000.0 1 nil nil))
          (mw0 (mdl/make-modelweights 'llama cfg0 'none (map) (map) nil (map)))
-         (cfg-nk0 (mdl/make-infermodelconfig 'llama 1 1 0 32 32 32 32 16 1e-5 10000.0 1 nil nil))
+         (cfg-nk0 (mdl/make-infermodelconfig 'llama 1 1 0 32 32 32 32 16 1e-5 10000.0 1 nil
+                    nil))
          (dmw-nk0 (mdl/make-modelweights 'llama cfg-nk0 'ggml_q8_0 (map) (map) nil (map)))
          (tmw-nk0 (mdl/make-modelweights 'llama cfg-nk0 'none (map) (map) nil (map)))
          (fxmax 1152921504606846975)
          (fxmin (fx+ fxmax 1))
-         (_1 (check "spec-bounds-ok-p rejects d-bs=0" (not (sf/spec-bounds-ok-p plan 4 0 0 0 plan 4 4 0 0 0 4))))
-         (_2 (check "spec-bounds-ok-p rejects t-bs=0" (not (sf/spec-bounds-ok-p plan 4 4 0 0 plan 4 0 0 0 0 4))))
-         (_3 (check "spec-bounds-ok-p rejects negative base-pos" (not (sf/spec-bounds-ok-p plan 4 4 -2 0 plan 4 4 -2 0 -2 4))))
-         (_4 (check "spec-bounds-ok-p rejects negative d-base" (not (sf/spec-bounds-ok-p plan 4 4 -1 1 plan 4 4 0 0 0 4))))
-         (_5 (check "spec-bounds-ok-p rejects negative t-base" (not (sf/spec-bounds-ok-p plan 4 4 0 0 plan 4 4 -1 1 0 4))))
-         (_5b (check "spec-bounds-ok-p rejects negative d-plen" (not (sf/spec-bounds-ok-p plan 4 4 1 -1 plan 4 4 0 0 0 4))))
-         (_5c (check "spec-bounds-ok-p rejects negative t-plen" (not (sf/spec-bounds-ok-p plan 4 4 0 0 plan 4 4 1 -1 0 4))))
-         (_6 (check "spec-bounds-ok-p rejects max-new < 2" (not (sf/spec-bounds-ok-p plan 4 4 0 0 plan 4 4 0 0 0 1))))
-         (_6b (check "spec-bounds-ok-p rejects max-new 61-bit wrap" (not (sf/spec-bounds-ok-p plan 4 4 3 0 plan 4 4 3 0 3 fxmax))))
-         (_6c (check "spec-bounds-ok-p rejects base+plen 61-bit wrap" (not (sf/spec-bounds-ok-p plan 4 4 fxmax 1 plan 4 4 fxmax 1 fxmin 2))))
-         (_6d (check "spec-bounds-ok-p rejects base-pos+max-new 61-bit wrap" (not (sf/spec-bounds-ok-p plan 4 4 fxmax 0 plan 4 4 fxmax 0 fxmax 3))))
-         (_7 (check "spec-bounds-ok-p accepts valid bounds" (sf/spec-bounds-ok-p plan 4 4 0 0 plan 4 4 0 0 0 4)))
-         (_7b (check "spec-bounds-ok-p accepts min valid bounds" (sf/spec-bounds-ok-p plan 4 1 0 0 plan 4 1 0 0 0 2)))
-         (r-pre-nk0 (sf/spec-pre-reserve-eligible-p sess dmw-nk0 plan (list 1) (list 2) 4 nil tmw-nk0 plan (list 1) (list 2) 4 nil nil 1 4))
-         (r-el-nk0 (sf/spec-fast-eligible-p sess dmw-nk0 plan (list 1) (list 2) (list 0) 4 0 nil tmw-nk0 plan (list 1) (list 2) (list 0) 4 0 nil 0 nil 1 4))
-         (r-run-nk0 (sf/spec-run-in-daemon! sess dmw-nk0 plan (list 1) (list 2) (list 0) 4 0 nil tmw-nk0 plan (list 1) (list 2) (list 0) 4 0 nil 0 0 nil 1 4))
-         (_7c (check "spec-pre-reserve-eligible-p rejects nk=0 without div-by-zero" (not r-pre-nk0)))
+         (_1 (check "spec-bounds-ok-p rejects d-bs=0"
+               (not (sf/spec-bounds-ok-p plan 4 0 0 0 plan 4 4 0 0 0 4))))
+         (_2 (check "spec-bounds-ok-p rejects t-bs=0"
+               (not (sf/spec-bounds-ok-p plan 4 4 0 0 plan 4 0 0 0 0 4))))
+         (_3 (check "spec-bounds-ok-p rejects negative base-pos"
+               (not (sf/spec-bounds-ok-p plan 4 4 -2 0 plan 4 4 -2 0 -2 4))))
+         (_4 (check "spec-bounds-ok-p rejects negative d-base"
+               (not (sf/spec-bounds-ok-p plan 4 4 -1 1 plan 4 4 0 0 0 4))))
+         (_5 (check "spec-bounds-ok-p rejects negative t-base"
+               (not (sf/spec-bounds-ok-p plan 4 4 0 0 plan 4 4 -1 1 0 4))))
+         (_5b (check "spec-bounds-ok-p rejects negative d-plen"
+                (not (sf/spec-bounds-ok-p plan 4 4 1 -1 plan 4 4 0 0 0 4))))
+         (_5c (check "spec-bounds-ok-p rejects negative t-plen"
+                (not (sf/spec-bounds-ok-p plan 4 4 0 0 plan 4 4 1 -1 0 4))))
+         (_6 (check "spec-bounds-ok-p rejects max-new < 2"
+               (not (sf/spec-bounds-ok-p plan 4 4 0 0 plan 4 4 0 0 0 1))))
+         (_6b (check "spec-bounds-ok-p rejects max-new 61-bit wrap"
+                (not (sf/spec-bounds-ok-p plan 4 4 3 0 plan 4 4 3 0 3 fxmax))))
+         (_6c (check "spec-bounds-ok-p rejects base+plen 61-bit wrap"
+                (not (sf/spec-bounds-ok-p plan 4 4 fxmax 1 plan 4 4 fxmax 1 fxmin 2))))
+         (_6d (check "spec-bounds-ok-p rejects base-pos+max-new 61-bit wrap"
+                (not (sf/spec-bounds-ok-p plan 4 4 fxmax 0 plan 4 4 fxmax 0 fxmax 3))))
+         (_7 (check "spec-bounds-ok-p accepts valid bounds"
+               (sf/spec-bounds-ok-p plan 4 4 0 0 plan 4 4 0 0 0 4)))
+         (_7b (check "spec-bounds-ok-p accepts min valid bounds"
+                (sf/spec-bounds-ok-p plan 4 1 0 0 plan 4 1 0 0 0 2)))
+         (r-pre-nk0 (sf/spec-pre-reserve-eligible-p sess dmw-nk0 plan (list 1)
+                     (list 2) 4 nil tmw-nk0 plan (list 1) (list 2) 4 nil nil 1 4))
+         (r-el-nk0 (sf/spec-fast-eligible-p sess dmw-nk0 plan (list 1) (list 2)
+           (list 0) 4 0 nil tmw-nk0 plan (list 1) (list 2) (list 0) 4 0 nil 0 nil 1 4))
+         (r-run-nk0 (sf/spec-run-in-daemon! sess dmw-nk0 plan (list 1) (list 2)
+           (list 0) 4 0 nil tmw-nk0 plan (list 1) (list 2) (list 0) 4 0 nil 0 0 nil 1 4))
+         (_7c (check "spec-pre-reserve-eligible-p rejects nk=0 without div-by-zero"
+                (not r-pre-nk0)))
          (_7d (check "spec-fast-eligible-p rejects nk=0 without div-by-zero" (not r-el-nk0)))
-         (_7e (check "spec-run-in-daemon! falls back cleanly on nk=0" (eq (car r-run-nk0) 'fallback)))
-         (r-nh0 (sf/spec-target-only-run! sess mw0 plan (list 1) (list 2) (list 0) 4 0 nil 0 0 nil 2))
-         (r-bs0 (sf/spec-target-only-run! sess mw1 plan (list 1) (list 2) (list 0) 0 0 nil 0 0 nil 2))
-         (_8 (check "spec-target-only-run! falls back cleanly on nh=0" (eq (car r-nh0) 'fallback)))
-         (_9 (check "spec-target-only-run! falls back cleanly on t-bs=0" (eq (car r-bs0) 'fallback))))
+         (_7e (check "spec-run-in-daemon! falls back cleanly on nk=0"
+                (eq (car r-run-nk0) 'fallback)))
+         (r-nh0 (sf/spec-target-only-run! sess mw0 plan (list 1) (list 2)
+                  (list 0) 4 0 nil 0 0 nil 2))
+         (r-bs0 (sf/spec-target-only-run! sess mw1 plan (list 1) (list 2)
+                  (list 0) 0 0 nil 0 0 nil 2))
+         (_8 (check "spec-target-only-run! falls back cleanly on nh=0"
+               (eq (car r-nh0) 'fallback)))
+         (_9 (check "spec-target-only-run! falls back cleanly on t-bs=0"
+               (eq (car r-bs0) 'fallback))))
     (mdl/infer-free-fwd-plan! sess plan)
     t))
 
-;; FILE_READ must enforce rt_path_guard confinement (no /etc, no .., no symlink escape) and never wedge on a FIFO.
-(def- file-read-confinement! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+;; FILE_READ must enforce rt_path_guard confinement (no /etc, no .., no symlink escape) and
+;; never wedge on a FIFO.
+(def- file-read-confinement! ((sess rt/RtSession) (dir str)) -> bool
+  (!io !fs !fs-ro !net !exec !try)
   (let* ((sym (sh/path-join dir "esc.bin"))
          (fifo (sh/path-join dir "hang.fifo"))
          (_ln (sh/exec-cmd (list "ln" "-s" "/etc/passwd" sym) ""))
@@ -628,15 +779,21 @@
          (r-dot (rt/rt-rpc sess "FILE_READ /tmp/../etc/passwd 0 u8 16"))
          (r-sym (rt/rt-rpc sess (cat "FILE_READ " sym " 0 u8 16")))
          (r-fifo (rt/rt-rpc sess (cat "FILE_READ " fifo " 0 u8 1"))))
-    (check (cat "FILE_READ rejects /etc/passwd, got " (format-sexp r-etc)) (eq (car r-etc) 'err))
-    (check (cat "FILE_READ rejects .. traversal, got " (format-sexp r-dot)) (eq (car r-dot) 'err))
-    (check (cat "FILE_READ rejects symlink escape, got " (format-sexp r-sym)) (eq (car r-sym) 'err))
-    (check (cat "FILE_READ rejects FIFO without hanging, got " (format-sexp r-fifo)) (eq (car r-fifo) 'err))))
+    (check (cat "FILE_READ rejects /etc/passwd, got " (format-sexp r-etc))
+      (eq (car r-etc) 'err))
+    (check (cat "FILE_READ rejects .. traversal, got " (format-sexp r-dot))
+      (eq (car r-dot) 'err))
+    (check (cat "FILE_READ rejects symlink escape, got " (format-sexp r-sym))
+      (eq (car r-sym) 'err))
+    (check (cat "FILE_READ rejects FIFO without hanging, got " (format-sexp r-fifo))
+      (eq (car r-fifo) 'err))))
 
-;; A sparse 100 MiB file whose header declares an 80 MB string: gguf-open-rt stops at its prefix cap.
+;; A sparse 100 MiB file whose header declares an 80 MB string: gguf-open-rt stops at its
+;; prefix cap.
 (def- header-cap! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((path (sh/path-join dir "huge-header.gguf"))
-         (_w (bytes-write-file (bytes-concat (list (head 0 1) (bytes-u64 1) "a" (bytes-u32 8) (bytes-u64 80000000))) path 420))
+         (_w (bytes-write-file (bytes-concat (list (head 0 1) (bytes-u64 1) "a" (bytes-u32 8)
+                     (bytes-u64 80000000))) path 420))
          (tr (sh/exec-cmd (list "truncate" "-s" "104857600" path) ""))
          (_t (check (cat "truncate: " (at tr 2)) (fx= (at tr 0) 0)))
          (r (gg/gguf-open-rt sess path)))
@@ -650,23 +807,28 @@
 ;; A one-input plan whose outputs are [probe, logits] with the probe always choosing token 5.
 (def- probe-plan! ((sess rt/RtSession)) -> i64 (!io !fs !net !try)
   (ok! "probe plan" (rt/rt-plan-create sess 1 (list 2 3)
-                                       (list (cat "FILL f32 1 " (pr/f32-hex-wire -5.0)) (cat "FILL f32 1 " (pr/f32-hex-wire 1.0))
-                                             "CONCAT2 r:0 r:1 1 1 1" (cat "FILL f32 8 " (pr/f32-hex-wire 0.0))))))
+                                       (list (cat "FILL f32 1 " (pr/f32-hex-wire -5.0))
+                                         (cat "FILL f32 1 " (pr/f32-hex-wire 1.0))
+                                             "CONCAT2 r:0 r:1 1 1 1"
+                                               (cat "FILL f32 8 " (pr/f32-hex-wire 0.0))))))
 
 ;; Live handle count of the session.
 (def- active ((sess rt/RtSession)) -> str (!io !net !try)
   (map-get-or (ok! "info" (rt/rt-info sess)) "active_handles" "?"))
 
 ;; Runs PLAN_DECODE_GREEDY over metadata ints and returns the raw RPC result.
-(def- greedy! ((sess rt/RtSession) (plan i64) (n i64) (bs str) (meta (list i64))) -> (pair sym any) (!io !fs !net !try)
+(def- greedy! ((sess rt/RtSession) (plan i64) (n i64) (bs str) (meta (list i64))) ->
+  (pair sym any) (!io !fs !net !try)
   (let* ((mh (ok! "meta" (rt/rt-upload-i32 sess (i32-vec-from-list meta))))
-         (r (rt/rt-rpc sess (cat "PLAN_DECODE_GREEDY " (str plan) " " (str n) " " bs " " (str mh) " 0 0")))
+         (r (rt/rt-rpc sess (cat "PLAN_DECODE_GREEDY " (str plan) " " (str n) " " bs " "
+                     (str mh) " 0 0")))
          (_f (rt/rt-free sess mh)))
     r))
 
 ;; Section 4 driver.
 (def- greedy-cases! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
-  (let* ((one (ok! "one-output plan" (rt/rt-plan-create sess 1 (list 0) (list (cat "FILL f32 2 " (pr/f32-hex-wire 0.0))))))
+  (let* ((one (ok! "one-output plan" (rt/rt-plan-create sess 1 (list 0)
+              (list (cat "FILL f32 2 " (pr/f32-hex-wire 0.0))))))
          (before (active sess))
          (r1 (greedy! sess one 1 "4" (list 0 0 0 0 0)))
          (_1 (check (cat "a one-output plan is refused up front, got " (format-sexp r1))
@@ -674,17 +836,22 @@
          (_1b (check "a refused plan leaks no handle" (equal (active sess) before)))
          (p (probe-plan! sess))
          (r2 (greedy! sess p 4 "4" (list 0 0 0 0 0)))
-         (_2 (check (cat "the last step may fill the final context slot (status 0), got " (format-sexp r2))
+         (_2 (check (cat "the last step may fill the final context slot (status 0), got "
+                     (format-sexp r2))
                     (and (eq (car r2) 'ok) (equal (cdr r2) "0 4 5 5 5 5"))))
          (r3 (greedy! sess p 2 "2147483648" (list 0 0 0 0 0)))
          (_3 (check (cat "block size above INT32_MAX is rejected, got " (format-sexp r3))
                     (and (eq (car r3) 'err) (strx/contains (str (cdr r3)) "ERR_PARSE"))))
          (r4 (greedy! sess p 3 "2147483647" (list 0 2147483646 0 0 0 0 0)))
-         (_4 (check (cat "positions never wrap past INT32_MAX (context full after 2 steps), got " (format-sexp r4))
+         (_4
+           (check
+             (cat "positions never wrap past INT32_MAX (context full after 2 steps), got "
+               (format-sexp r4))
                     (and (eq (car r4) 'ok) (equal (cdr r4) "3 2 5 5")))))
     (ok! "free plan" (rt/rt-plan-free sess one))
     (ok! "free plan" (rt/rt-plan-free sess p))
-    (print "[PASS] PLAN_DECODE_GREEDY: non-[probe, logits] plans refused without leaks, final-slot status 0, INT32 bounds")
+    (print (cat "[PASS] PLAN_DECODE_GREEDY: non-[probe, logits] plans refused "
+                "without leaks, final-slot status 0, INT32 bounds"))
     t))
 
 ;; Verifies CKPT_ASYNC_ADD and CKPT_LOAD_SLICE refuse read-only TBE_MMAP_OPEN slots cleanly.
@@ -692,45 +859,57 @@
   (let* ((mm-path (sh/path-join dir "ro-mm.f32"))
          (ckpt-path (sh/path-join dir "shard0.ckpt"))
          (_w (bytes-write-file (f32-zeros 16) mm-path 420))
-         (mm-h (ok! "tbe mmap open" (rt/rt-rpc sess (cat "TBE_MMAP_OPEN " mm-path " f32 16 0"))))
-         (src-h (ok! "upload src" (rt/rt-upload-f32 sess (f32-vec-from-list (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0)))))
-         (dst-h (ok! "upload dst" (rt/rt-upload-f32 sess (f32-vec-from-list (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))))
-         (jid (ok! "ckpt begin" (rt/rt-rpc sess (cat "CKPT_ASYNC_BEGIN " ckpt-path " 1 0 1 1 0"))))
+         (mm-h (ok! "tbe mmap open"
+                 (rt/rt-rpc sess (cat "TBE_MMAP_OPEN " mm-path " f32 16 0"))))
+         (src-h (ok! "upload src" (rt/rt-upload-f32 sess (f32-vec-from-list
+           (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0)))))
+         (dst-h (ok! "upload dst" (rt/rt-upload-f32 sess (f32-vec-from-list
+                     (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))))
+         (jid (ok! "ckpt begin"
+                (rt/rt-rpc sess (cat "CKPT_ASYNC_BEGIN " ckpt-path " 1 0 1 1 0"))))
          (r-add (rt/rt-rpc sess (cat "CKPT_ASYNC_ADD " jid " bad_mm " mm-h)))
          (_1 (check (cat "CKPT_ASYNC_ADD refuses mmap slot, got " (format-sexp r-add))
-                    (and (eq (car r-add) 'err) (strx/contains (str (cdr r-add)) "ERR_INVALID_ARG"))))
-         (_2 (ok! "ckpt add regular" (rt/rt-rpc sess (cat "CKPT_ASYNC_ADD " jid " w " (str src-h)))))
+                    (and (eq (car r-add) 'err)
+                      (strx/contains (str (cdr r-add)) "ERR_INVALID_ARG"))))
+         (_2 (ok! "ckpt add regular" (rt/rt-rpc sess (cat "CKPT_ASYNC_ADD " jid " w "
+                     (str src-h)))))
          (_3 (ok! "ckpt commit" (rt/rt-rpc sess (cat "CKPT_ASYNC_COMMIT " jid))))
          (open-pay (ok! "ckpt open" (rt/rt-rpc sess (cat "CKPT_LOAD_OPEN " ckpt-path))))
          (lid (car (strx/split-ws open-pay)))
          (r-load (rt/rt-rpc sess (cat "CKPT_LOAD_SLICE " lid " w " mm-h)))
          (_4 (check (cat "CKPT_LOAD_SLICE refuses mmap slot, got " (format-sexp r-load))
-                    (and (eq (car r-load) 'err) (strx/contains (str (cdr r-load)) "ERR_INVALID_ARG"))))
-         (_5 (ok! "ckpt load regular" (rt/rt-rpc sess (cat "CKPT_LOAD_SLICE " lid " w " (str dst-h)))))
+                    (and (eq (car r-load) 'err)
+                      (strx/contains (str (cdr r-load)) "ERR_INVALID_ARG"))))
+         (_5 (ok! "ckpt load regular"
+               (rt/rt-rpc sess (cat "CKPT_LOAD_SLICE " lid " w " (str dst-h)))))
          (_6 (ok! "ckpt close" (rt/rt-rpc sess (cat "CKPT_LOAD_CLOSE " lid))))
          (_f1 (ok! "free mm" (rt/rt-rpc sess (cat "FREE " mm-h))))
          (_f2 (rt/rt-free sess src-h))
          (_f3 (rt/rt-free sess dst-h)))
-    (print "[PASS] CKPT_ASYNC_ADD / CKPT_LOAD_SLICE: read-only TBE_MMAP_OPEN slots refused cleanly without SIGSEGV/SIGBUS")
+    (print (cat "[PASS] CKPT_ASYNC_ADD / CKPT_LOAD_SLICE: read-only TBE_MMAP_OPEN "
+                "slots refused cleanly without SIGSEGV/SIGBUS"))
     t))
 
 ;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
-;; Strictly parses optional --rt-bin from argv, rejecting duplicates, empty/flag-like values, and unknown flags.
+;; Strictly parses optional --rt-bin from argv, rejecting duplicates, empty/flag-like values,
+;; and unknown flags.
 (def- parse-test-rt-flag ((args (list str)) (seen (? str))) -> (? str)
   (cond
     ((null args) seen)
     ((equal (car args) "--rt-bin")
      (cond
        ((not (null seen)) (error "--rt-bin given more than once"))
-       ((or (null (cdr args)) (fx= (len (car (cdr args))) 0) (strx/starts-with (car (cdr args)) "-"))
+       ((or (null (cdr args)) (fx= (len (car (cdr args))) 0)
+          (strx/starts-with (car (cdr args)) "-"))
         (error "--rt-bin requires a non-empty executable path"))
        (t (parse-test-rt-flag (cdr (cdr args)) (car (cdr args))))))
     (t (error (cat "unknown argument: " (car args))))))
 
-;; Resolves and validates --rt-bin or env overrides (failing closed on bad flags, empty env, or unusable path).
+;; Resolves and validates --rt-bin or env overrides (failing closed on bad flags, empty env, or
+;; unusable path).
 (def- resolve-rt-env! () -> str (!io !fs-ro !exec)
   (let* ((raw (sys-argv))
          (tail-argv (if (pairp raw) (cdr raw) nil))
@@ -760,7 +939,8 @@
                       (_m (ckpt-mmap-guard-cases! sess dir))
                       (left (active sess))
                       (_s (ok! "rt-stop" (rt/rt-stop sess))))
-                 (check (cat "no leaked daemon handles (active_handles=" left ")") (equal left "0"))
+                 (check (cat "no leaked daemon handles (active_handles=" left ")")
+                   (equal left "0"))
                  (print "M14_QDECODE_HARDENING_PASSED")
                  0))))
          (_rm (sh/rm-rf dir)))
