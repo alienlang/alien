@@ -13,7 +13,8 @@
     br-read-context-map br-pack-cmap br-decode-block-count
     br-cur-refill br-cur-read-bits br-cur-huff-decode br-cur-flat-decode br-cur-decode-block-count
     CatCfg make-catcfg catcfg-ntypes catcfg-bt catcfg-bc catcfg-init-blen
-    br-read-cat-cfg br-read-cmodes br-copy-backref-4)
+    br-read-cat-cfg br-read-cmodes br-copy-backref-4 br-copy-str-slice! br-dict-xform-u8!
+    br-xform-canonical-bytes br-cmd-lut-u32)
 
   (import result :as res)
 
@@ -1022,4 +1023,176 @@
                 (b2 (u8-vec-ref out (fx+ src-i 2)))
                 (w32 (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b0 24))))
                 (w16 (fxor b1 (fxshl b2 8))))
-           (copy-rep-3 out src-i dst-i rem w32 w16)))))))
+           (copy-rep-3 out src-i dst-i rem w32 w16))))))
+
+  ;; Zero-alloc u64/u32/u16/u8 slice copy from str s[off..off+n) into !u8-vec out[dst..dst+n) (eliminates sub allocations).
+  (def- copy-str-slice-loop ((out !u8-vec) (dst i64) (s str) (off i64) (rem i64)) -> !u8-vec
+    (cond
+      ((fx>= rem 8)
+       (copy-str-slice-loop (u8-vec-set-u64 out dst (bytes-u64-at s off)) (fx+ dst 8) s (fx+ off 8) (fx- rem 8)))
+      ((fx>= rem 4)
+       (copy-str-slice-loop (u8-vec-set-u32 out dst (bytes-u32-at s off)) (fx+ dst 4) s (fx+ off 4) (fx- rem 4)))
+      ((fx>= rem 2)
+       (copy-str-slice-loop (u8-vec-set-u16 out dst (bytes-u16-at s off)) (fx+ dst 2) s (fx+ off 2) (fx- rem 2)))
+      ((fx= rem 1) (u8-vec-set out dst (byte s off)))
+      (t out)))
+
+  ;; Bounds-guarded copy of s[off..off+n) into out[dst..dst+n): zero-alloc u64 loop for short slices (< 256 B, static dict words),
+  ;; bulk SIMD u8-vec-copy-str for >= 256 B (uncompressed meta-blocks).
+  (def br-copy-str-slice! ((out !u8-vec) (dst i64) (s str) (off i64) (n i64)) -> !u8-vec
+    (let ((sn (len s))
+          (un (u8-vec-len out)))
+      (cond
+        ((or (fx<= n 0) (fx< off 0) (fx< dst 0) (fx> n (fx- sn off)) (fx> n (fx- un dst)))
+         out)
+        ((fx>= n 256) (u8-vec-copy-str out dst (sub s off (fx+ off n))))
+        (t (copy-str-slice-loop out dst s off n)))))
+
+  ;; Compile-time .rodata RFC 7932 Appendix B prefix/suffix byte pool (all 50 entries concatenated, incl. 49 = 0xC2 0xA0).
+  (defmacro mk-xform-pool ()
+    (let* ((xs (list "" " " ", " " of the " " the " " of " " and " " in "
+                     " to " " for " " a " " that " " with " " from " " by " " on "
+                     " as " " is " " at " " not " "s " "e " "\"" "."
+                     "\">" "\n" "]" ". " "'" ". The " "ing " "\n\t"
+                     ":" "ed " "(" "ly " "=\"" ".com/" ". This " ","
+                     "er " "al " "='" "ful " "ive " "less " "est " "ize " "ous "))
+           (go (lambda (self ls sb)
+                 (if (null ls) (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! sb 194) 160))
+                   (self self (cdr ls) (strbuf-push-str! sb (car ls)))))))
+      (go go xs (strbuf-new 160))))
+
+  ;; Compile-time .rodata 100-byte (offset, len) index for the 50 prefix/suffix pool entries.
+  (defmacro mk-xform-pool-idx ()
+    (let* ((ls (list 0 1 2 8 5 4 5 4 4 5 3 6 6 6 4 4 4 4 4 5 2 2 1 1 2 1 1 2 1 6 4 2 1 3 1 3 2 5 7 1 3 3 2 4 4 5 4 4 4 2))
+           (go (lambda (self xs off sb)
+                 (if (null xs) (strbuf-to-str sb)
+                   (self self (cdr xs) (fx+ off (car xs)) (strbuf-push-byte! (strbuf-push-byte! sb off) (car xs)))))))
+      (go go ls 0 (strbuf-new 100))))
+
+  ;; Compile-time .rodata 363-byte packed (pre, ty, suf) table for all 121 RFC 7932 Appendix B transforms.
+  (defmacro mk-xform-triples ()
+    (let* ((ts #(0 0 0 0 0 1 1 0 1 0 12 0 0 10 1 0 0 4 1 0 0 20 0 1 0 0 5 0 10 0 0 0 6 0 13 0
+                 0 1 0 2 0 1 0 0 2 1 10 1 0 0 7 0 0 8 21 0 1 0 0 22 0 0 23 0 0 24 0 0 25 0 3 0
+                 0 0 26 0 0 9 0 14 0 0 2 0 0 0 10 0 0 11 1 10 0 0 0 27 23 0 0 1 0 2 0 15 0 0 0 12
+                 0 0 28 0 0 13 0 0 14 0 16 0 0 17 0 4 0 0 0 4 0 0 0 29 0 11 0 0 0 15 0 0 16 0 0 17
+                 0 7 0 0 1 30 0 0 31 0 0 32 1 0 27 0 0 33 0 20 0 0 18 0 0 6 0 0 0 34 0 10 2 0 8 0
+                 0 0 18
+                 0 0 35 4 0 5 0 5 0 0 9 0 1 10 2 0 10 22 23 0 34 0 11 1 0 10 24 0 0 36 1 0 23 37 0 0
+                 4 0 3 0 10 28 0 0 38 0 0 39 23 0 1 0 10 34 0 10 23 0 0 19 1 0 36 0 0 40 1 11 1 0 0 41
+                 1 11 0 0 0 42 0 11 22 0 10 27 1 0 34 0 0 43 1 10 27 0 0 44 0 0 45 0 11 28 0 0 46 1 10 23
+                 0 11 24 1 0 42 0 10 39 0 0 47 0 11 23 49 0 0 1 0 39 0 10 36 0 11 36 0 0 48 0 11 2 0 10 42
+                 1 10 39 1 11 36 1 11 2 0 11 39 0 11 34 0 11 27 1 11 23 0 11 42 1 11 27 1 10 36 1 11 42 1 10 42))
+           (go (lambda (self i sb)
+                 (if (fx>= i 363) (strbuf-to-str sb)
+                   (self self (fx+ i 1) (strbuf-push-byte! sb (vec-ref ts i)))))))
+      (go go 0 (strbuf-new 363))))
+
+  ;; Static .rodata RFC 7932 transform pool, index, and triple tables (0 alloc, 100% nogc!).
+  (def- xform-pool () -> str (mk-xform-pool))
+  (def- xform-pool-idx () -> str (mk-xform-pool-idx))
+  (def- xform-triples () -> str (mk-xform-triples))
+
+  ;; In-place zero-alloc RFC 7932 section 8 UppercaseAll over out[dst..dst+n) (100% nogc!).
+  (def- upper-u8-loop ((out !u8-vec) (i i64) (end i64)) -> !u8-vec
+    (if (fx>= i end) out
+      (let ((c (u8-vec-ref out i)))
+        (cond
+          ((fx< c 192)
+           (upper-u8-loop (if (and (fx>= c 97) (fx<= c 122)) (u8-vec-set out i (fxxor c 32)) out) (fx+ i 1) end))
+          ((fx< c 224)
+           (if (fx< (fx+ i 1) end)
+             (upper-u8-loop (u8-vec-set out (fx+ i 1) (fxxor (u8-vec-ref out (fx+ i 1)) 32)) (fx+ i 2) end)
+             out))
+          ((fx< (fx+ i 2) end)
+           (upper-u8-loop (u8-vec-set out (fx+ i 2) (fxxor (u8-vec-ref out (fx+ i 2)) 5)) (fx+ i 3) end))
+          (t out)))))
+
+  ;; In-place zero-alloc RFC 7932 section 8 UppercaseFirst on out[dst..dst+n) (100% nogc!).
+  (def- upper-u8-first ((out !u8-vec) (dst i64) (n i64)) -> !u8-vec
+    (if (fx<= n 0) out
+      (let ((c (u8-vec-ref out dst)))
+        (cond
+          ((fx< c 192) (if (and (fx>= c 97) (fx<= c 122)) (u8-vec-set out dst (fxxor c 32)) out))
+          ((fx< c 224)
+           (if (fx> n 1) (u8-vec-set out (fx+ dst 1) (fxxor (u8-vec-ref out (fx+ dst 1)) 32)) out))
+          ((fx> n 2) (u8-vec-set out (fx+ dst 2) (fxxor (u8-vec-ref out (fx+ dst 2)) 5)))
+          (t out)))))
+
+  ;; 100% zero-alloc nogc RFC 7932 static dictionary + ALL 121 Appendix B transforms writer into out[olen..).
+  ;; Stamps (tlen + 1024) on success, (-100 + 1024) if out needs grow, or (err + 1024) on RFC error into out[ulen-8..u-4).
+  (def br-dict-xform-u8! ((out !u8-vec) (olen i64) (dict str) (off i64) (cpy-len i64) (xfid i64)
+                          (max-out i64) (cap-lim i64) (rem i64) (work i64)) -> !u8-vec
+    (let* ((ulen (u8-vec-len out))
+           (t3 (fx* xfid 3))
+           (tr (xform-triples)) (pi (xform-pool-idx)) (pp (xform-pool))
+           (pidx (fxshl (byte tr t3) 1))
+           (ty (byte tr (fx+ t3 1)))
+           (sidx (fxshl (byte tr (fx+ t3 2)) 1))
+           (poff (byte pi pidx)) (plen (byte pi (fx+ pidx 1)))
+           (soff (byte pi sidx)) (slen (byte pi (fx+ sidx 1)))
+           (moff (if (fx>= ty 12) (fx+ off (fx- ty 11)) off))
+           (mlen (cond ((fx= ty 0) cpy-len)
+                       ((fx<= ty 9) (if (fx>= ty cpy-len) 0 (fx- cpy-len ty)))
+                       ((fx<= ty 11) cpy-len)
+                       (t (let ((k (fx- ty 11))) (if (fx>= k cpy-len) 0 (fx- cpy-len k))))))
+           (tlen (fx+ (fx+ plen mlen) slen)))
+      (cond
+        ((fx> tlen rem) (u8-vec-set-u32 out (fx- ulen 8) (fx+ -12 1024)))
+        ((fx> (fx+ olen tlen) max-out) (u8-vec-set-u32 out (fx- ulen 8) (fx+ -7 1024)))
+        ((fx< work tlen) (u8-vec-set-u32 out (fx- ulen 8) (fx+ -1 1024)))
+        ((fx> (fx+ olen tlen) cap-lim) (u8-vec-set-u32 out (fx- ulen 8) (fx+ -100 1024)))
+        (t
+         (let* (((o1 !u8-vec) (if (fx= plen 0) out (br-copy-str-slice! out olen pp poff plen)))
+                (mpos (fx+ olen plen))
+                ((o2 !u8-vec) (if (fx= mlen 0) o1 (br-copy-str-slice! o1 mpos dict moff mlen)))
+                ((o3 !u8-vec) (cond ((fx= ty 10) (upper-u8-first o2 mpos mlen))
+                                    ((fx= ty 11) (upper-u8-loop o2 mpos (fx+ mpos mlen)))
+                                    (t o2)))
+                ((o4 !u8-vec) (if (fx= slen 0) o3 (br-copy-str-slice! o3 (fx+ mpos mlen) pp soff slen))))
+           (u8-vec-set-u32 o4 (fx- ulen 8) (fx+ tlen 1024)))))))
+
+  ;; Append canonical 648-byte RFC 7932 Appendix B transform encoding for ids i..120 from the fast .rodata tables.
+  (def- xform-canon-loop ((i i64) (pp str) (pi str) (xt str) (sb !strbuf)) -> str
+    (if (fx>= i 121)
+      (strbuf-to-str sb)
+      (let* ((ti (fx* i 3))
+             (pidx (fxshl (byte xt ti) 1)) (ty (byte xt (fx+ ti 1))) (sidx (fxshl (byte xt (fx+ ti 2)) 1))
+             (poff (byte pi pidx)) (plen (byte pi (fx+ pidx 1)))
+             (soff (byte pi sidx)) (slen (byte pi (fx+ sidx 1)))
+             ((sb1 !strbuf) (strbuf-push-slice! (strbuf-push-byte! sb plen) pp poff (fx+ poff plen)))
+             ((sb2 !strbuf) (strbuf-push-byte! sb1 ty))
+             ((sb3 !strbuf) (strbuf-push-slice! (strbuf-push-byte! sb2 slen) pp soff (fx+ soff slen))))
+        (xform-canon-loop (fx+ i 1) pp pi xt sb3))))
+
+  ;; Return the canonical 648-byte serialization of the fast .rodata transform table for pinned SHA-256 verification.
+  (def br-xform-canonical-bytes () -> str
+    (xform-canon-loop 0 (xform-pool) (xform-pool-idx) (xform-triples) (strbuf-new 648)))
+
+  ;; Compile-time 4,096-byte .rodata packed 32-bit command LUT (1024 x u32 LE; 1 single 0-BCE movl, 0 heap alloc!).
+  ;; Covers ic<=18 (0..577B lits) & ALL cc<=23 (2..16MiB copies!) => ieb<=8, ceb<=24 => ctot+ieb+ceb<=47<=49 ALWAYS!
+  ;; Bits: ins-base(0..8) | ieb(9..12) | cpy-base-lo11(13..23) | ceb(24..28) | imp0(29) | wcost(30..31);
+  ;; for cc==23 (cb=2118, ceb=24), bit 4 of ceb (ceb>>4 == 1) supplies the +2048 high bit of cb; ce==0 iff ic>=19 or cmd>=704.
+  (defmacro mk-cmd-lut-u32 ()
+    (let* ((ir "0000880@8@@") (cr "080808@0@8@")
+           (ibs #(0 1 2 3 4 5 6 8 10 14 18 26 34 50 66 98 130 194 322 578 1090 2114 6210 22594))
+           (ies "AAAAAABBCCDDEEFFGHIJKMOY")
+           (cbs #(2 3 4 5 6 7 8 9 10 12 14 18 22 30 38 54 70 102 134 198 326 582 1094 2118))
+           (ces "AAAAAAAABBCCDDEEFFGHIJKY")
+           (go (lambda (self cmd sb)
+                 (if (fx>= cmd 1024) (strbuf-to-str sb)
+                   (let ((v (if (fx>= cmd 704) 0
+                              (let* ((g (fxshr cmd 6))
+                                     (ic (fx+ (fx- (byte ir g) 48) (fxand (fxshr cmd 3) 7)))
+                                     (cc (fx+ (fx- (byte cr g) 48) (fxand cmd 7))))
+                                (if (fx>= ic 19) 0
+                                  (let* ((ib (vec-ref ibs ic)) (ieb (fx- (byte ies ic) 65))
+                                         (cb (fxand (vec-ref cbs cc) 2047)) (ceb (fx- (byte ces cc) 65))
+                                         (imp0 (if (fx< cmd 128) 1 0))
+                                         (wcost (fx+ 1 (fx+ (if (fx> ieb 0) 1 0) (if (fx> ceb 0) 1 0)))))
+                                    (fxor ib (fxor (fxshl ieb 9) (fxor (fxshl cb 13)
+                                         (fxor (fxshl ceb 24) (fxor (fxshl imp0 29) (fxshl wcost 30))))))))))))
+                     (self self (fx+ cmd 1) (strbuf-push-u32! sb v)))))))
+      (go go 0 (strbuf-new 4096))))
+
+  ;; Static 4,096-byte .rodata 32-bit packed command LUT (1024 x u32 -> 1 single 0-BCE movl on cmd & 1023, 0 runtime alloc).
+  (def br-cmd-lut-u32 () -> str (mk-cmd-lut-u32)))
