@@ -72,9 +72,10 @@
          (w1 (bwh/w1-sec-hdrs))
          (json (bwh/json-hdrs))
          (html (bwh/html-hdrs))
+         (w4p (bwh/make-w4-table-plan))
          (opts (h1/h1-opts-with-capture (h1/default-h1-opts) t))
          (handler (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
-                    (bwh/bench-http-handler router kv w1 json html req env)))
+                    (bwh/bench-http-handler-plan router kv w1 json html w4p req env)))
          (expected (responses opts handler)))
     (if (or (fx= ctx 0) (stress-with-evidence ctx opts handler expected))
       (progn (write-stdout (bytes-concat (list (at expected 0) (at expected 1) (at expected 2)))) 0)
