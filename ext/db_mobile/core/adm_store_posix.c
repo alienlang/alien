@@ -100,7 +100,8 @@ static inline int open_ro_nf(int dirfd, const char *name) {
     return openat(dirfd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
 }
 
-static inline void close_fd_p(int *fd) {
+/* Share the close-and-invalidate sequence across pin transfers and open rollback. */
+static __attribute__((noinline)) void close_fd_p(int *fd) {
     if (*fd >= 0) close(*fd);
     *fd = -1;
 }
@@ -277,7 +278,7 @@ uint8_t *adm_store_borrow_slot_buf(AdmStore *store) {
     return (uint8_t *)malloc(ADM_SLOT_FRAME_HEAD + ADM_ADMN_SLOT_BYTES + ADM_SLOT_FRAME_TAIL);
 }
 
-void adm_store_release_slot_buf(AdmStore *store, uint8_t *buf) {
+__attribute__((noinline)) void adm_store_release_slot_buf(AdmStore *store, uint8_t *buf) {
     if (buf == NULL) return;
     if (store != NULL && buf == store->slot_scratch) {
         pthread_mutex_lock(&store->mu); store->slot_scratch_in_use = false; pthread_mutex_unlock(&store->mu); return;
@@ -617,45 +618,23 @@ static bool check_active_intent_quarantine(AdmStore *store, int ed_fd, const cha
  * Section 3.2 6-state edition classifier + evidence-of-use check
  * -------------------------------------------------------------------------- */
 
-/* Slow-path read of manifest.<k> into out's slot k fields; with h, the slot buffer becomes h's cached slot k. */
-static void inspect_slot(AdmStore *store, int ed_fd, int k, AdmEdClass *out, AdmStoreHandle *h) {
-    bool *valid = k ? &out->slot1_valid : &out->slot0_valid, *unr = k ? &out->slot1_unreadable : &out->slot0_unreadable;
-    uint8_t *slot = (uint8_t *)malloc(ADM_SLOT_FRAME_HEAD + ADM_ADMN_SLOT_BYTES + ADM_SLOT_FRAME_TAIL);
-    if (slot == NULL) { *unr = true; return; }
-    uint8_t *payload = slot + ADM_SLOT_FRAME_HEAD; size_t got = 0;
-    ReadState rs = read_file_bounded(store, ed_fd, k ? "manifest.1" : "manifest.0", payload, ADM_ADMN_SLOT_BYTES, &got);
-    AdmSlotHeader *hdr = k ? &out->slot1_hdr : &out->slot0_hdr;
-    if (rs == READ_UNREADABLE) *unr = true;
-    else if (rs == READ_OK) {
-        if (got == ADM_ADMN_SLOT_BYTES && adm_admn_slot_header(payload, got, hdr) == ADM_OK) *valid = true;
-        if (h != NULL && got <= ADM_ADMN_SLOT_BYTES) {
-            *(k ? &h->cached_m1 : &h->cached_m0) = slot;
-            *(k ? &h->cached_m1_len : &h->cached_m0_len) = got;
-            return;
-        }
-    }
-    free(slot);
-}
-
 #if defined(__linux__) && defined(SYS_getdents64)
 typedef struct EdScanVisitCtx {
     AdmStoreHandle *h;
-    bool hint_lazy_v2;
-    int64_t st[6];
     char *best_row_seg;
+    bool lazy;
+    int64_t st[6];
 } EdScanVisitCtx;
 
 static int ed_scan_visit(const char *dn, void *vctx) {
-    EdScanVisitCtx *c = (EdScanVisitCtx *)vctx;
-    size_t dlen = strlen(dn);
-    int64_t k = adm_s_ed_scan_classify_name((const uint8_t *)dn, (int64_t)dlen);
-    if ((k < 1 || k > 5) && name_class(dn) < 2) return 0;
-    c->st[5] = (c->hint_lazy_v2 && k < 1) ? adm_sp_s_seq_name(1, (const uint8_t *)dn, (int64_t)dlen) : 0;
-    c->st[4] = k;
-    if (adm_s_ed_scan_step((const uint8_t *)dn, (int64_t)dlen, (uint8_t *)c->h->cached_eng_files,
-                           (int64_t)sizeof(c->h->cached_eng_files), c->st) != 0) {
-        memcpy(c->best_row_seg, dn, dlen + 1u);
-    }
+    EdScanVisitCtx *c = vctx;
+    const uint8_t *nm = (const uint8_t *)dn;
+    size_t n = strlen(dn);
+    c->st[4] = adm_s_ed_scan_classify_name(nm, n);
+    if (!c->st[4] && adm_sp_s_name_class(nm, n) < 2) return 0;
+    c->st[5] = c->lazy && !c->st[4] ? adm_sp_s_seq_name(1, nm, n) : 0;
+    if (adm_s_ed_scan_step(nm, n, (uint8_t *)c->h->cached_eng_files, sizeof(c->h->cached_eng_files), c->st))
+        memcpy(c->best_row_seg, dn, n + 1);
     return 0;
 }
 #endif
@@ -667,16 +646,14 @@ static void ed_prefetch_adrs_root(int idx_sfd, size_t idx_sfd_sz) {
     uint64_t blks[16];
     if (idx_sfd_sz < 65616u || pread_all(idx_sfd, hbuf, sizeof(hbuf), 80u, &hgot, NULL) < 0) return;
     int64_t cnt = adm_s_adrs_prefetch_targets(hbuf, (int64_t)hgot, (int64_t)idx_sfd_sz, blks);
-    for (int64_t i = 0; i < cnt; i++) {
+    for (int64_t i = 0; i < cnt; i++)
         (void)posix_fadvise(idx_sfd, (off_t)blks[i * 2], (off_t)blks[i * 2 + 1], POSIX_FADV_WILLNEED);
-    }
 }
 #endif
 
 typedef struct EdManPref { /* fd, m: index k = manifest.<k>; m and the plan bits: see adm_sp_s_man_plan */
     int fd[2], idx_sfd;
     int64_t m[2][5], plan;
-    size_t idx_sfd_sz;
     struct stat st; /* scratch of open_manifest_pref_fd */
 } EdManPref;
 
@@ -696,6 +673,24 @@ static void open_manifest_pref_fd(int ed_fd, int k, bool want_rw, EdManPref *p) 
     p->m[k][4] = (int64_t)p->st.st_mtim.tv_nsec;
 }
 
+/* Return fd or negative AdmStatus. Optional pins ignore open failure (-1), never a bad stat.
+ * Latch creation on successful O_CREAT after ENOENT, even if stat fails. */
+enum { PIN_MANIFEST = -1, PIN_LOG = -2 };
+static int open_reg_in_ed(int ed_fd, const char *fname, int acc, int site, uint64_t *out_sz, bool *dirty) {
+    struct stat st;
+    bool missed = dirty && (acc & O_CREAT) && fstatat(ed_fd, fname, &st, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT;
+    int fd = openat(ed_fd, fname, acc | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    if (fd < 0) return site < 0 ? -1 : errno_status(site, errno);
+    if (missed) *dirty = true;
+    int rc = fstat(fd, &st);
+    if (rc < 0 || !S_ISREG(st.st_mode) || (site == PIN_MANIFEST && st.st_nlink != 1)) {
+        close(fd);
+        return rc < 0 && site == 7 ? ADM_ERR_IO : ADM_ERR_CORRUPT;
+    }
+    if (out_sz) *out_sz = st.st_size > 0 || site == PIN_LOG ? (uint64_t)st.st_size : 0;
+    return fd;
+}
+
 /* Prefetch the manifests seen by the scan (scan bits sm 5, 6) and the lazy-v2 segment into p and h. */
 static void ed_prefetch_manifest_and_seg(int ed_fd, uint32_t sm, bool want_rw_man, const char *best_row_seg,
                                          AdmStoreHandle *h, EdManPref *p) {
@@ -703,28 +698,22 @@ static void ed_prefetch_manifest_and_seg(int ed_fd, uint32_t sm, bool want_rw_ma
         if ((sm & (32u << k)) != 0u) open_manifest_pref_fd(ed_fd, k, want_rw_man, p);
     p->plan = adm_sp_s_man_plan((const uint8_t *)p->m, (int64_t)sizeof(p->m));
     /* Lazy-v2 premap of best_row_seg; a cold segment (or no premap attempt at all) also prefetches the manifests. */
-    int sfd = (best_row_seg[0] != '\0') ? open_ro_nf(ed_fd, best_row_seg) : -2;
-    struct stat sst;
-    bool seg_ok = sfd >= 0 && fstat(sfd, &sst) == 0 && S_ISREG(sst.st_mode) &&
-                  sst.st_size >= (off_t)ADM_ADMS_V2_MIN_BYTES && (uint64_t)sst.st_size <= ADM_ADMS_V2_MAX_FILE_BYTES;
-    size_t ssz = seg_ok ? (size_t)sst.st_size : 0u;
-    void *pm = seg_ok ? mmap(NULL, ssz, PROT_READ, MAP_PRIVATE, sfd, 0) : MAP_FAILED;
+    uint64_t ssz = 0;
+    int sfd = *best_row_seg ? open_reg_in_ed(ed_fd, best_row_seg, O_RDONLY, 7, &ssz, NULL) : -1;
+    void *pm = ssz >= ADM_ADMS_V2_MIN_BYTES && ssz <= ADM_ADMS_V2_MAX_FILE_BYTES
+               ? mmap(NULL, ssz, PROT_READ, MAP_PRIVATE, sfd, 0) : MAP_FAILED;
     char p0 = 0; /* void * fits Linux and Apple mincore vec types */
     bool cold = pm != MAP_FAILED && !(mincore(pm, 4096u, (void *)&p0) == 0 && (((unsigned char)p0) & 1u) != 0u);
     int64_t sp[5] = {0};
     if (cold) (void)adm_s_seg_prefetch_spans((int64_t)ssz, sp);
 #if defined(POSIX_FADV_WILLNEED) && !defined(ADM_NO_POSIX_FADVISE)
     int win = (p->plan & 2) != 0;
-    for (int k = 0; k < 2 && (sfd == -2 || cold); k++) /* the slot read first, whole, and the other's header page */
+    for (int k = 0; k < 2 && (!*best_row_seg || cold); k++) /* whole first slot, other header page */
         if (p->fd[k] >= 0)
             (void)posix_fadvise(p->fd[k], 0, (k == win) ? (off_t)ADM_ADMN_SLOT_BYTES : 4096, POSIX_FADV_WILLNEED);
     if (cold) (void)posix_fadvise(sfd, 0, (off_t)sp[0], POSIX_FADV_WILLNEED);
     if (sp[2] > 0) (void)posix_fadvise(sfd, (off_t)sp[1], (off_t)sp[2], POSIX_FADV_WILLNEED);
-    if (sp[3] != 0) {
-        p->idx_sfd = sfd;
-        p->idx_sfd_sz = ssz;
-        sfd = -1;
-    }
+    if (sp[3]) p->idx_sfd = sfd; /* retain until the manifest read, using premmap_len */
 #endif
     if (sp[4] != 0) (void)madvise(pm, ssz, MADV_RANDOM); /* sp stays 0 unless cold */
     if (pm != MAP_FAILED) {
@@ -733,37 +722,38 @@ static void ed_prefetch_manifest_and_seg(int ed_fd, uint32_t sm, bool want_rw_ma
         h->premmap_len = ssz;
         h->premmap_adaptive_random = sp[4] != 0;
     }
-    if (sfd >= 0) close(sfd);
+    if (sfd >= 0 && sfd != p->idx_sfd) close(sfd);
 }
 
-/* Fast open slot pick: read the guessed-newer slot whole plus the other's 32-byte header, then (only when the other
- * wins) the rest of the other slot; the winning slot buffer lands in h's cached slot of that index. */
-static bool ed_try_fast_manifest_slots(AdmStore *store, const EdManPref *p, AdmEdClass *out, AdmStoreHandle *h) {
-    const int *fds = p->fd;
-    uint8_t *slot = adm_store_borrow_slot_buf(store);
-    if (slot == NULL) return false;
-    int win = (p->plan & 2) != 0, oth = 1 - win;
-    bool opres = (fds[oth] >= 0);
-    uint8_t *pay = slot + ADM_SLOT_FRAME_HEAD, ho[32];
-    int64_t dec = -1;
-    if (pread_all(fds[win], pay, ADM_ADMN_SLOT_BYTES, 0, NULL, NULL) == 0 &&
-        (!opres || pread_all(fds[oth], ho, 32, 0, NULL, NULL) == 0))
-        dec = adm_s_admn_fast_pair_decide(pay, 32, opres ? ho : NULL, opres ? 32 : 0, opres ? 1 : 0);
-    if (dec == 1) {
-        win = oth;
-        memcpy(pay, ho, 32u);
-    }
-    AdmSlotHeader whdr;
-    if (dec >= 0 && (dec != 1 || pread_all(fds[win], pay + 32, ADM_ADMN_SLOT_BYTES - 32, 32, NULL, NULL) == 0) &&
-        adm_admn_slot_header(pay, ADM_ADMN_SLOT_BYTES, &whdr) == ADM_OK) {
-        *(win ? &out->slot1_valid : &out->slot0_valid) = true;
-        *(win ? &out->slot1_hdr : &out->slot0_hdr) = whdr;
-        *(win ? &h->cached_m1 : &h->cached_m0) = slot;
-        *(win ? &h->cached_m1_len : &h->cached_m0_len) = ADM_ADMN_SLOT_BYTES;
-        return true;
-    }
-    adm_store_release_slot_buf(store, slot);
-    return false;
+/* Read the guessed winner whole and the other header, fetching its tail only if the guess was wrong. */
+static int fast_slot(const EdManPref *p, uint8_t *pay) {
+    int win = (p->plan & 2) != 0, oth = p->fd[1 - win];
+    uint8_t hdr[32];
+    if (pread_all(p->fd[win], pay, ADM_ADMN_SLOT_BYTES, 0, NULL, NULL) ||
+        (oth >= 0 && pread_all(oth, hdr, 32, 0, NULL, NULL))) return -1;
+    int64_t dec = adm_s_admn_fast_pair_decide(pay, 32, hdr, oth >= 0 ? 32 : 0, oth >= 0);
+    if (dec <= 0) return dec < 0 ? -1 : win;
+    memcpy(pay, hdr, 32);
+    return pread_all(oth, pay + 32, ADM_ADMN_SLOT_BYTES - 32, 32, NULL, NULL) ? -1 : 1 - win;
+}
+
+/* Fast selection caches only a valid winner. Slow inspection caches even a short readable manifest. */
+static bool inspect_slot(AdmStore *s, int fd, int k, AdmEdClass *ed, AdmStoreHandle *h, const EdManPref *p) {
+    uint8_t *slot = adm_store_borrow_slot_buf(p ? s : NULL);
+    uint8_t *pay = slot ? slot + ADM_SLOT_FRAME_HEAD : NULL;
+    size_t n = ADM_ADMN_SLOT_BYTES;
+    const char *name = k ? "manifest.1" : "manifest.0";
+    ReadState rs = !slot ? READ_UNREADABLE : p ? READ_OK : read_file_bounded(s, fd, name, pay, n, &n);
+    if (!p && rs == READ_UNREADABLE) *(k ? &ed->slot1_unreadable : &ed->slot0_unreadable) = true;
+    if (p) k = slot ? fast_slot(p, pay) : -1;
+    AdmSlotHeader *hdr = k ? &ed->slot1_hdr : &ed->slot0_hdr;
+    bool valid = k >= 0 && rs == READ_OK && n == ADM_ADMN_SLOT_BYTES && adm_admn_slot_header(pay, n, hdr) == ADM_OK;
+    if (valid) *(k ? &ed->slot1_valid : &ed->slot0_valid) = true;
+    if (h && (p ? valid : rs == READ_OK && n <= ADM_ADMN_SLOT_BYTES)) {
+        *(k ? &h->cached_m1 : &h->cached_m0) = slot;
+        *(k ? &h->cached_m1_len : &h->cached_m0_len) = n;
+    } else adm_store_release_slot_buf(s, slot);
+    return valid;
 }
 
 static int ev_use_visit(const char *dname, void *vctx) {
@@ -794,16 +784,23 @@ static void ed_settle_state(AdmStore *store, int ed_fd, const char *ed_dir, uint
 /* Decode marker kind 0 = .destroying, 1 = .created, 2 = .stable into out (setting its _unreadable flag). */
 static bool read_ed_marker_rec(AdmStore *store, int ed_fd, const char *enc_name, AdmEdClass *out, int kind) {
     static const char *const fnames[3] = { ".destroying", ".created", ".stable" };
-    bool *unr = (kind == 0) ? &out->destroying_unreadable
-              : (kind == 1) ? &out->created_unreadable : &out->stable_unreadable;
-    uint8_t rbuf[512]; size_t rlen = 0u;
-    ReadState rs = read_file_bounded(store, ed_fd, fnames[kind], rbuf, sizeof(rbuf), &rlen);
-    if (rs == READ_UNREADABLE) { *unr = true; return false; }
-    if (rs != READ_OK || rlen > sizeof(rbuf)) return false;
-    AdmStatus ds = (kind == 0) ? adm_admd_decode(rbuf, rlen, out->ed_id, enc_name, &out->destroy_rec)
-                 : ((kind == 1) ? adm_admk_decode(rbuf, rlen, out->ed_id, enc_name, &out->created_rec)
-                                : adm_admt_decode(rbuf, rlen, out->ed_id, enc_name, &out->stable_rec));
-    return ds == ADM_OK;
+    uint8_t buf[512];
+    size_t n;
+    ReadState rs = read_file_bounded(store, ed_fd, fnames[kind], buf, sizeof(buf), &n);
+    bool *unreadable[] = { &out->destroying_unreadable, &out->created_unreadable, &out->stable_unreadable };
+    if (rs == READ_UNREADABLE) *unreadable[kind] = true;
+    if (rs != READ_OK || n > sizeof(buf)) return false;
+    if (!kind) return adm_admd_decode(buf, n, out->ed_id, enc_name, &out->destroy_rec) == ADM_OK;
+    if (kind == 1) return adm_admk_decode(buf, n, out->ed_id, enc_name, &out->created_rec) == ADM_OK;
+    return adm_admt_decode(buf, n, out->ed_id, enc_name, &out->stable_rec) == ADM_OK;
+}
+
+/* Identity is optional for a sole edition. A reopened directory must never inherit stale identity. */
+static void ed_identity(int fd, AdmEdClass *ed) {
+    struct stat st;
+    ed->ed_stat_valid = fstat(fd, &st) == 0;
+    ed->ed_dev = ed->ed_stat_valid ? (uint64_t)st.st_dev : 0;
+    ed->ed_ino = ed->ed_stat_valid ? (uint64_t)st.st_ino : 0;
 }
 
 /* Classify ed_dir into out. With h (open path), one getdents64 scan puts the open products (engine listing, lazy-v2
@@ -814,20 +811,18 @@ static AdmStatus classify_edition_internal(AdmStore *store, int name_fd, const c
                                            AdmEdClass *out, int *out_ed_fd, bool hint_lazy_v2, bool want_rw_man,
                                            AdmStoreHandle *h, uint32_t *saw) {
     if (out_ed_fd != NULL) *out_ed_fd = -1;
-    if (store == NULL || name_fd < 0 || enc_name == NULL || out == NULL || name_class(ed_dir) != 1)
-        return ADM_ERR_BAD_ARG;
+    if (!store || name_fd < 0 || !enc_name || !out || name_class(ed_dir) != 1) return ADM_ERR_BAD_ARG;
     memset(out, 0, sizeof(*out));
     memcpy(out->ed_id, ed_dir + 3, ADM_EDITION_ID_BYTES + 1u);
 
     int ed_fd = open_dir_nf(name_fd, ed_dir);
     if (ed_fd < 0) { AdmStatus est = errno_status(1, errno); if (est != ADM_OK) return est; out->state = ADM_ED_UNREADABLE_META; return ADM_OK; }
-    struct stat ed_st;
-    if (fstat(ed_fd, &ed_st) == 0) { out->ed_stat_valid = true; out->ed_dev = (uint64_t)ed_st.st_dev; out->ed_ino = (uint64_t)ed_st.st_ino; }
+    ed_identity(ed_fd, out);
 
     char best_row_seg[64] = {0}; uint32_t sm = 0xFFu; /* all bits = probe on disk unless the scan succeeds */
 #if defined(__linux__) && defined(SYS_getdents64)
     if (h != NULL && store->faults.fail_op == ADM_FAULT_NONE) {
-        EdScanVisitCtx vc = { .h = h, .hint_lazy_v2 = hint_lazy_v2, .best_row_seg = best_row_seg };
+        EdScanVisitCtx vc = { h, best_row_seg, hint_lazy_v2, {0} };
         if (walk_dir_entries(ed_fd, false, ed_scan_visit, &vc) == 0) {
             sm = (uint32_t)vc.st[0];
             h->cached_eng_cnt = (size_t)vc.st[1];
@@ -847,18 +842,18 @@ static AdmStatus classify_edition_internal(AdmStore *store, int name_fd, const c
     if ((sm & 2u) != 0u) out->has_created = read_ed_marker_rec(store, ed_fd, enc_name, out, 1);
     if ((sm & 4u) != 0u) out->has_stable = read_ed_marker_rec(store, ed_fd, enc_name, out, 2);
 
-    bool fast_slot_ok = (mp.plan & 1) != 0 && out->has_created && out->has_stable &&
-                        ed_try_fast_manifest_slots(store, &mp, out, h);
+    bool pair = out->has_created && out->has_stable;
+    bool fast_slot_ok = pair && (mp.plan & 1) != 0 && inspect_slot(store, ed_fd, 0, out, h, &mp);
     for (int k = 0; k < 2; k++) { /* a pinnable prefetched manifest fd moves into h, any other one closes */
         if (fast_slot_ok && (mp.plan & (4 << k)) != 0) *(k ? &h->m1_fd : &h->m0_fd) = mp.fd[k];
         else close_fd_p(&mp.fd[k]);
     }
 #if defined(POSIX_FADV_WILLNEED) && !defined(ADM_NO_POSIX_FADVISE)
-    if (mp.idx_sfd >= 0) { ed_prefetch_adrs_root(mp.idx_sfd, mp.idx_sfd_sz); close(mp.idx_sfd); }
+    if (mp.idx_sfd >= 0) ed_prefetch_adrs_root(mp.idx_sfd, h->premmap_len);
+    close_fd_p(&mp.idx_sfd);
 #endif
-    for (int k = 0; k < 2 && !fast_slot_ok; k++) inspect_slot(store, ed_fd, k, out, h);
-    bool need_ev_scan = !(h != NULL && out->has_created && out->has_stable && store->faults.fail_op == ADM_FAULT_NONE);
-    ed_settle_state(store, ed_fd, ed_dir, sm, need_ev_scan, out);
+    for (int k = 0; k < 2 && !fast_slot_ok; k++) inspect_slot(store, ed_fd, k, out, h, NULL);
+    ed_settle_state(store, ed_fd, ed_dir, sm, !h || !pair || store->faults.fail_op != ADM_FAULT_NONE, out);
     if (out_ed_fd != NULL) *out_ed_fd = ed_fd; else close(ed_fd);
     return ADM_OK;
 }
@@ -1207,7 +1202,7 @@ fail_unlock:
  * S7/S8 Opening (section 5.2) and Open Handle Operations (sections 3.3, 6.2)
  * -------------------------------------------------------------------------- */
 
-/* Drop one open candidate's products from h: pinned manifest fds, premmap, cached slots, and the engine listing. */
+/* Release the candidate's manifest pins, premmap, cached slots, engine listing and edition fd together. */
 static void handle_drop_products(AdmStoreHandle *h) {
     close_fd_p(&h->m0_fd);
     close_fd_p(&h->m1_fd);
@@ -1217,41 +1212,31 @@ static void handle_drop_products(AdmStoreHandle *h) {
     h->cached_m0 = h->cached_m1 = NULL;
     h->cached_m0_len = h->cached_m1_len = 0u;
     h->cached_eng_valid = false;
+    close_fd_p(&h->ed_fd);
 }
 
-/* Classify every edition of the open name. The first non-garbage one is the selection (sel, *sel_fd, *saw) with
- * its products in h; a garbage edition before it drops them again. An edition after the selection only needs its
- * garbage verdict (any other state is CORRUPT), so it is classified without products. */
-static AdmStatus open_select_ed(AdmStore *store, AdmStoreHandle *h, const char *enc_name, bool hint_lazy_v2,
-                                bool want_rw_man, char ed_dirs[64][ADM_EDITION_DIR_BYTES + 1], size_t *out_ed_cnt,
-                                size_t *out_sel_idx, AdmEdClass *sel, uint32_t *saw, int *sel_fd) {
-    AdmStatus st = list_edition_dirs_opt(store, h->name_fd, true, ed_dirs, 64u, out_ed_cnt);
-    AdmEdClass tcls;
-    size_t ng_cnt = 0u;
-    for (size_t i = 0; i < *out_ed_cnt && st == ADM_OK; i++) {
-        bool first = (ng_cnt == 0u);
-        AdmEdClass *c = first ? sel : &tcls;
-        int efd = -1;
-        st = classify_edition_internal(store, h->name_fd, enc_name, ed_dirs[i], c, first ? &efd : NULL,
-                                       hint_lazy_v2, want_rw_man, first ? h : NULL, first ? saw : NULL);
-        if (st == ADM_OK && c->state != ADM_ED_GARBAGE && ng_cnt++ == 0u) {
-            *out_sel_idx = i;
-            *sel_fd = efd;
-        } else if (first) {
-            close_fd_p(&efd);
-            handle_drop_products(h);
-        }
+/* Keep only the first live candidate's products. Continue after duplicates: a later classification error wins. */
+static int open_select_ed(AdmStoreHandle *h, bool lazy, bool rw, char dirs[][ADM_EDITION_DIR_BYTES + 1],
+                          size_t *count, AdmEdClass *sel, uint32_t *saw) {
+    AdmStore *s = h->store;
+    AdmStatus st = list_edition_dirs_opt(s, h->name_fd, true, dirs, 64, count);
+    int pick = ADM_ERR_NOT_FOUND;
+    for (size_t i = 0; i < *count && st == ADM_OK; i++) {
+        AdmEdClass other;
+        bool first = pick == ADM_ERR_NOT_FOUND;
+        AdmEdClass *ed = first ? sel : &other;
+        st = classify_edition_internal(s, h->name_fd, h->enc_name, dirs[i], ed, first ? &h->ed_fd : NULL,
+                                       lazy, rw, first ? h : NULL, first ? saw : NULL);
+        if (st == ADM_OK) pick = (int)adm_sp_s_pick(pick, i, *count, ed->state, h->ed_fd, ed->ed_stat_valid);
+        if (st == ADM_OK && pick == ADM_ERR_NOT_FOUND) handle_drop_products(h);
     }
-    if (st != ADM_OK || ng_cnt > 1u) {
-        close_fd_p(sel_fd);
-        handle_drop_products(h);
-        return (st != ADM_OK) ? st : ADM_ERR_CORRUPT;
+    if (st != ADM_OK || pick == ADM_ERR_CORRUPT) handle_drop_products(h);
+    if (st != ADM_OK) return st;
+    for (size_t i = 0; pick == ADM_ERR_NOT_FOUND && i < *count; i++) {
+        if (adm_store_is_unmap_quarantined(s, h->enc_name, dirs[i] + 3)) return ADM_ERR_IO;
+        (void)remove_garbage_edition(s, h->name_fd, dirs[i]);
     }
-    for (size_t i = 0; i < *out_ed_cnt && ng_cnt == 0u; i++) {
-        if (adm_store_is_unmap_quarantined(store, enc_name, ed_dirs[i] + 3u)) return ADM_ERR_IO;
-        (void)remove_garbage_edition(store, h->name_fd, ed_dirs[i]);
-    }
-    return (ng_cnt == 0u) ? ADM_ERR_NOT_FOUND : ADM_OK;
+    return pick;
 }
 
 /* Entries open must probe on disk: the ones the scan saw, or all under an armed fault. */
@@ -1260,38 +1245,92 @@ static uint32_t scan_need_mask(const AdmStore *store, uint32_t saw) {
 }
 
 static AdmStatus open_pin_writable_fds(AdmStore *store, AdmStoreHandle *out, uint32_t saw) {
+    /* Scan bits 5..7: require a single-linked manifest before trying the optional log. */
+    static const char *const names[] = { "manifest.0", "manifest.1", "log-1.adml" };
+    int *fds[] = { &out->m0_fd, &out->m1_fd, &out->active_log_fd };
+    uint32_t need = scan_need_mask(store, saw);
     if (!out->writable) {
-        close_fd_p(&out->m0_fd);
-        close_fd_p(&out->m1_fd);
+        for (int i = 0; i < 2; i++) close_fd_p(fds[i]);
         return ADM_OK;
     }
-    /* Scan bits 5..7 (manifest.0, manifest.1, log-1.adml); a pinned manifest must be single-linked. */
-    static const char *const names[3] = { "manifest.0", "manifest.1", "log-1.adml" };
-    int *fds[3] = { &out->m0_fd, &out->m1_fd, &out->active_log_fd };
-    uint32_t need = scan_need_mask(store, saw);
-    struct stat st;
-    int fd = -1;
     for (int i = 0; i < 3; i++) {
         if (i == 2 && out->m0_fd < 0 && out->m1_fd < 0) return ADM_ERR_CORRUPT;
-        fd = (*fds[i] < 0 && (need & (32u << i)) != 0u)
-             ? openat(out->ed_fd, names[i], O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : -1;
-        if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (i < 2 && st.st_nlink != 1))) {
-            close(fd);
-            return ADM_ERR_CORRUPT;
+        if (*fds[i] >= 0 || !(need & (32u << i))) continue;
+        uint64_t size;
+        int fd = open_reg_in_ed(out->ed_fd, names[i], O_RDWR, i < 2 ? PIN_MANIFEST : PIN_LOG, &size, NULL);
+        if (fd < -1) return (AdmStatus)fd;
+        *fds[i] = fd;
+        if (i == 2 && fd >= 0) {
+            out->active_log_seq = 1;
+            out->logs[0] = (AdmLogLedger){ .active = true, .log_seq = 1, .end_offset = size };
         }
-        if (fd >= 0) *fds[i] = fd;
-    }
-    if (fd >= 0) { /* the last pass pinned log-1.adml (st is its stat): its ledger starts at the current size */
-        out->active_log_seq = 1u;
-        out->logs[0] = (AdmLogLedger){ .active = true, .log_seq = 1u, .end_offset = (uint64_t)st.st_size };
     }
     return ADM_OK;
 }
 
+/* S7: evaluate the unique edition before adopting, rechecking or reopening its directory. */
+static AdmStatus open_locked_edition(AdmStoreHandle *h, const AdmStoreOpenOpts *opts, bool lazy) {
+    AdmStore *s = h->store;
+    const char *name = h->enc_name;
+    char dirs[64][ADM_EDITION_DIR_BYTES + 1];
+    size_t n;
+    AdmEdClass ed;
+    uint32_t saw = 0xFFu;
+    int pick = open_select_ed(h, lazy, !opts->read_only_requested, dirs, &n, &ed, &saw);
+    if (pick < 0) return (AdmStatus)pick;
+    h->had_garbage_eds = n > 1;
+    const char *dir = dirs[pick & 63];
+    if (adm_store_is_unmap_quarantined(s, name, ed.ed_id)) return ADM_ERR_IO;
+    int64_t ev[3] = {0};
+    int64_t rc = adm_s_open_ed_eval((const uint8_t *)&ed, sizeof(ed), 0, NULL, ev);
+    if (rc == 1) { /* A destroying edition was already closed by the classifier. */
+        AdmStatus st = finish_destruction(s, h->root_fd, h->name_fd, name, dir, &ed.destroy_rec, true, false);
+        return st == ADM_OK ? ADM_ERR_NOT_FOUND : st;
+    }
+    if (rc) return (AdmStatus)rc;
+    if (pick & 64) {
+        struct stat st;
+        if (fstatat(h->name_fd, dir, &st, AT_SYMLINK_NOFOLLOW) || !S_ISDIR(st.st_mode) ||
+            (uint64_t)st.st_dev != ed.ed_dev || (uint64_t)st.st_ino != ed.ed_ino) return ADM_ERR_PERSIST_FAILED;
+    } else if (pick & 128) {
+        handle_drop_products(h);
+        h->ed_fd = open_dir_nf(h->name_fd, dir);
+        if (h->ed_fd < 0) return ADM_ERR_PERSIST_FAILED;
+        ed_identity(h->ed_fd, &ed);
+        saw = 0xFFu; /* Probe on disk without the scan products. */
+    }
+    h->ed_stat_valid = ed.ed_stat_valid;
+    h->ed_dev = ed.ed_dev;
+    h->ed_ino = ed.ed_ino;
+    strcpy(h->ed_id, ed.ed_id);
+    h->dur_mode = ed.created_rec.mode;
+    h->dur_class = ed.created_rec.cls;
+    h->heap_budget = ed.created_rec.heap_budget;
+    h->stable_valid = ed.has_stable;
+    h->selected_manifest_gen = (uint64_t)ev[0];
+    h->was_unstable = ev[1] != 0;
+    int cls = ev[2] ? adm_store_detect_class(s) : 0;
+    bool quar = adm_store_is_data_quarantined(s, name, h->ed_id) || ((scan_need_mask(s, saw) & 8) &&
+                check_disk_write_failed(s, h->ed_fd, name, h->ed_id, &h->had_diff_boot_wf));
+    int64_t v[] = { opts->read_only_requested, opts->require_writable, ev[1], h->dur_mode, h->dur_class, cls, quar };
+    rc = adm_s_open_ed_eval(NULL, 0, 1, v, ev);
+    h->dur_degraded = ev[0] != 0;
+    h->writable = ev[1] != 0;
+    if (rc) return (AdmStatus)rc;
+    if (h->writable && (scan_need_mask(s, saw) & 16)) { /* fail_op may change */
+        int fd = open_dir_nf(h->ed_fd, "vec_staging");
+        if (fd >= 0) {
+            (void)delete_edition_contents_except_depth(s, fd, NULL, false);
+            close(fd);
+        }
+    }
+    return open_pin_writable_fds(s, h, saw);
+}
+
 AdmStatus adm_store_open_edition_v2(AdmStore *store, const char *raw_name, const AdmStoreOpenOpts *opts,
                                     bool hint_lazy_v2, AdmStoreHandle *out) {
-    if (store == NULL || raw_name == NULL || opts == NULL || out == NULL ||
-        (opts->require_writable && opts->read_only_requested)) return ADM_ERR_BAD_ARG;
+    if (!store || !raw_name || !opts || !out) return ADM_ERR_BAD_ARG;
+    if (opts->require_writable && opts->read_only_requested) return ADM_ERR_BAD_ARG;
     handle_init(out, store);
     AdmNameDirScope nd = { store, out->enc_name, -1, -1, false };
     AdmStatus st = store_open_locked_name_dir(&nd, raw_name, 0);
@@ -1299,68 +1338,8 @@ AdmStatus adm_store_open_edition_v2(AdmStore *store, const char *raw_name, const
     out->name_fd = nd.name_fd;
     out->lock_held = nd.lock_held;
     if (out->lock_held) strcpy(out->raw_name, raw_name);
-    if (st != ADM_OK) goto fail;
-    const char *enc_name = out->enc_name;
-
-    char ed_dirs[64][ADM_EDITION_DIR_BYTES + 1];
-    size_t ed_cnt = 0u, ng_idx = 0u;
-    AdmEdClass sel;
-    uint32_t saw = 0xFFu;
-    int sel_fd = -1;
-    if ((st = open_select_ed(store, out, enc_name, hint_lazy_v2, !opts->read_only_requested, ed_dirs, &ed_cnt,
-                             &ng_idx, &sel, &saw, &sel_fd)) != ADM_OK) goto fail;
-    out->had_garbage_eds = (ed_cnt > 1u);
-    const AdmEdClass *ed = &sel;
-    const char *ed_dir = ed_dirs[ng_idx], *eid = ed_dir + 3u; /* validated "ed-" + 16 hex */
-    if (adm_store_is_unmap_quarantined(store, enc_name, eid)) { st = ADM_ERR_IO; goto fail_ed; }
-    int64_t ev_out[3] = {0}, ev_r = adm_s_open_ed_eval((const uint8_t *)ed, (int64_t)sizeof(*ed), 0, NULL, ev_out);
-    if (ev_r == 1) {
-        close_fd_p(&sel_fd);
-        st = finish_destruction(store, out->root_fd, out->name_fd, enc_name, ed_dir, &ed->destroy_rec, true, false);
-        if (st == ADM_OK) st = ADM_ERR_NOT_FOUND;
-        goto fail;
-    }
-    if (ev_r != 0) { st = (AdmStatus)ev_r; goto fail_ed; }
-
-    if (sel_fd >= 0 && (ed->ed_stat_valid || ed_cnt == 1u)) {
-        struct stat chk_st;
-        if (ed_cnt > 1u && (fstatat(out->name_fd, ed_dir, &chk_st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(chk_st.st_mode) ||
-                            (uint64_t)chk_st.st_dev != ed->ed_dev || (uint64_t)chk_st.st_ino != ed->ed_ino)) {
-            st = ADM_ERR_PERSIST_FAILED; goto fail_ed;
-        }
-        out->ed_fd = sel_fd; out->ed_stat_valid = ed->ed_stat_valid; out->ed_dev = ed->ed_dev; out->ed_ino = ed->ed_ino;
-    } else {
-        close_fd_p(&sel_fd);
-        if ((out->ed_fd = open_dir_nf(out->name_fd, ed_dir)) < 0) { st = ADM_ERR_PERSIST_FAILED; goto fail; }
-        struct stat ed_st;
-        if (fstat(out->ed_fd, &ed_st) == 0) { out->ed_stat_valid = true; out->ed_dev = (uint64_t)ed_st.st_dev; out->ed_ino = (uint64_t)ed_st.st_ino; }
-        saw = 0xFFu; /* no classified identity to match: probe on disk without the scan products */
-        handle_drop_products(out);
-    }
-    strcpy(out->ed_id, ed->ed_id); out->dur_mode = ed->created_rec.mode; out->dur_class = ed->created_rec.cls;
-    out->heap_budget = ed->created_rec.heap_budget; out->was_unstable = (ev_out[1] != 0);
-    out->stable_valid = ed->has_stable; out->selected_manifest_gen = (uint64_t)ev_out[0];
-
-    int64_t adp_c = (ev_out[2] != 0) ? (int64_t)adm_store_detect_class(store) : 0;
-    bool skip_wf = (scan_need_mask(store, saw) & 8u) == 0u;
-    bool quar = adm_store_is_data_quarantined(store, enc_name, out->ed_id) ||
-                (!skip_wf && check_disk_write_failed(store, out->ed_fd, enc_name, out->ed_id, &out->had_diff_boot_wf));
-    int64_t fin_v[7] = { opts->read_only_requested, opts->require_writable, out->was_unstable,
-                         out->dur_mode, out->dur_class, adp_c, quar }, fin_o[2] = {0};
-    st = (AdmStatus)adm_s_open_ed_eval(NULL, 0, 1, fin_v, fin_o);
-    out->dur_degraded = (fin_o[0] != 0); out->writable = (fin_o[1] != 0);
-    if (st != ADM_OK) goto fail;
-
-    if (out->writable && out->ed_fd >= 0 && (scan_need_mask(store, saw) & 16u) != 0u) { /* fail_op may change */
-        int sfd = open_dir_nf(out->ed_fd, "vec_staging");
-        if (sfd >= 0) { (void)delete_edition_contents_except_depth(store, sfd, NULL, false); close(sfd); }
-    }
-    if ((st = open_pin_writable_fds(store, out, saw)) != ADM_OK) goto fail;
-    return ADM_OK;
-fail_ed:
-    close_fd_p(&sel_fd);
-fail:
-    adm_store_handle_close(out);
+    if (st == ADM_OK) st = open_locked_edition(out, opts, hint_lazy_v2);
+    if (st != ADM_OK) adm_store_handle_close(out);
     return st;
 }
 
@@ -1423,22 +1402,6 @@ static bool early_flush(AdmStoreHandle *h, const char *fname, bool rec) {
     int64_t seq = rec ? (int64_t)(++h->early_seq) : 0;
     return adm_s_early_flush_op((uint8_t *)h->early_flushed, (int64_t)(ADM_EARLY_FLUSH_CAP * sizeof(AdmEarlyFlushEntry)),
                                 (const uint8_t *)fname, (int64_t)strlen(fname), seq, rec ? 0 : 1) != 0;
-}
-
-/* Return fd or negative AdmStatus. Latch creation on successful O_CREAT after ENOENT, even if stat fails. */
-static int open_reg_in_ed(int ed_fd, const char *fname, int acc, int site, uint64_t *out_sz, bool *dirty) {
-    struct stat st;
-    bool missed = dirty && (acc & O_CREAT) && fstatat(ed_fd, fname, &st, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT;
-    int fd = openat(ed_fd, fname, acc | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
-    if (fd < 0) return errno_status(site, errno);
-    if (missed) *dirty = true;
-    int rc = fstat(fd, &st);
-    if (rc < 0 || !S_ISREG(st.st_mode)) {
-        close(fd);
-        return rc < 0 && site == 7 ? ADM_ERR_IO : ADM_ERR_CORRUPT;
-    }
-    if (out_sz) *out_sz = st.st_size > 0 ? (uint64_t)st.st_size : 0;
-    return fd;
 }
 
 /* Close a used cache slot's fd and reset the slot to unused with fd -1. */
@@ -1793,7 +1756,6 @@ void adm_store_handle_close(AdmStoreHandle *h) {
     for (size_t i = 0; i < ADM_MAX_LOGS; i++) h->logs[i].active = false;
     close_fd_p(&h->active_log_fd); h->active_log_seq = 0u;
     handle_drop_products(h);
-    close_fd_p(&h->ed_fd);
     free(h->early_flushed); h->early_flushed = NULL;
     AdmNameDirScope nd = { h->store, h->enc_name, h->root_fd, h->name_fd, h->lock_held };
     name_dir_scope_close(&nd);
@@ -1805,25 +1767,17 @@ void adm_store_handle_close(AdmStoreHandle *h) {
  * S9 Destruction (section 5.3)
  * -------------------------------------------------------------------------- */
 
-_Static_assert(sizeof(AdmEdClass) == 944u && offsetof(AdmEdClass, state) == 0u &&
-               offsetof(AdmEdClass, destroying_unreadable) == 22u &&
-               offsetof(AdmEdClass, destroy_rec) + offsetof(AdmDestroyRec, mode) == 23u &&
-               offsetof(AdmEdClass, destroy_rec) + offsetof(AdmDestroyRec, cls) == 24u &&
-               offsetof(AdmEdClass, has_created) == 283u && offsetof(AdmEdClass, created_unreadable) == 284u &&
-               offsetof(AdmEdClass, created_rec) + offsetof(AdmCreationRec, mode) == 288u &&
-               offsetof(AdmEdClass, created_rec) + offsetof(AdmCreationRec, cls) == 289u &&
-               offsetof(AdmEdClass, created_rec) + offsetof(AdmCreationRec, heap_budget) == 296u &&
-               offsetof(AdmEdClass, has_stable) == 568u && offsetof(AdmEdClass, stable_unreadable) == 569u &&
-               offsetof(AdmEdClass, stable_rec) + offsetof(AdmCreationRec, mode) == 576u &&
-               offsetof(AdmEdClass, stable_rec) + offsetof(AdmCreationRec, cls) == 577u &&
-               offsetof(AdmEdClass, stable_rec) + offsetof(AdmCreationRec, heap_budget) == 584u &&
-               offsetof(AdmEdClass, slot0_valid) == 857u && offsetof(AdmEdClass, slot0_unreadable) == 858u &&
-               offsetof(AdmEdClass, slot0_hdr) == 864u &&
-               offsetof(AdmEdClass, slot1_valid) == 888u && offsetof(AdmEdClass, slot1_unreadable) == 889u &&
-               offsetof(AdmEdClass, slot1_hdr) == 896u && offsetof(AdmEdClass, evidence_of_use) == 856u &&
-               sizeof(AdmEdStateKind) == 4u && sizeof(bool) == 1u &&
-               offsetof(AdmSlotHeader, generation) == 0u && offsetof(AdmSlotHeader, dur_mode) == 8u &&
-               offsetof(AdmSlotHeader, dur_class) == 9u && offsetof(AdmSlotHeader, heap_budget) == 16u &&
+#define ED_AT(field, byte) (offsetof(AdmEdClass, field) == (byte))
+_Static_assert(sizeof(AdmEdClass) == 944 && ED_AT(state, 0) && ED_AT(destroying_unreadable, 22) &&
+               ED_AT(destroy_rec.mode, 23) && ED_AT(destroy_rec.cls, 24) &&
+               ED_AT(has_created, 283) && ED_AT(created_unreadable, 284) && ED_AT(created_rec.mode, 288) &&
+               ED_AT(created_rec.cls, 289) && ED_AT(created_rec.heap_budget, 296) &&
+               ED_AT(has_stable, 568) && ED_AT(stable_unreadable, 569) && ED_AT(stable_rec.mode, 576) &&
+               ED_AT(stable_rec.cls, 577) && ED_AT(stable_rec.heap_budget, 584) && ED_AT(evidence_of_use, 856) &&
+               ED_AT(slot0_valid, 857) && ED_AT(slot0_unreadable, 858) && ED_AT(slot0_hdr, 864) &&
+               ED_AT(slot1_valid, 888) && ED_AT(slot1_unreadable, 889) && ED_AT(slot1_hdr, 896) &&
+               ED_AT(slot0_hdr.generation, 864) && ED_AT(slot0_hdr.dur_mode, 872) && ED_AT(slot0_hdr.dur_class, 873) &&
+               ED_AT(slot0_hdr.heap_budget, 880) && sizeof(AdmEdStateKind) == 4 && sizeof(bool) == 1 &&
                ADM_ED_DESTROYING == 1 && ADM_ED_UNREADABLE_META == 2 && ADM_ED_STABLE == 3 &&
                ADM_ED_UNSTABLE == 4 && ADM_ED_CORRUPT == 5 && ADM_ED_GARBAGE == 6 && ADM_MMAP_FLAG_RANDOM == 0x0200 &&
                ADM_ERR_DURABILITY_UNAVAILABLE == -8 && sizeof(void *) == 8u && sizeof(long) == 8u &&
@@ -1834,6 +1788,7 @@ _Static_assert(sizeof(AdmEdClass) == 944u && offsetof(AdmEdClass, state) == 0u &
                _Generic(((AdmLogLedger *)0)->flushed_lsn, uint64_t: 1, default: 0) == 1 &&
                _Generic(((AdmCacheSlot *)0)->lru_tick, uint64_t: 1, default: 0) == 1,
                "AdmEdClass & store_leaf_s constants + LP64 signedness");
+#undef ED_AT
 
 /* S4 refuses live editions immediately and preflights each inherited intent in finish_destruction. S9 checks
  * unmap quarantine before classification and preflights the entire batch before writing any new intent. */
