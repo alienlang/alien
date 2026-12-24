@@ -128,22 +128,27 @@
              (u64-and (u64-not (u64+ yb--w ,c60))
                       (u64+ (u64-xor yb--w ,c0a) ,c7f)))))))
 
-  ;; 32-byte (4x u64) leaf 6-op SWAR ASCII+LF fast-scanner (3 params, 0 spills, 2x fewer branches, compact Wasm32).
+  ;; 64-byte (8x u64) leaf 6-op SWAR ASCII+LF fast-scanner (1-reg OR accumulator, zero spills, exact 16B hit locator).
   (def- validate-clean-lf-swar ((s str) (i i64) (n i64)) -> i64
     (cond
-      ((fx<= (fx+ i 32) n)
-       (let ((a0 (u64-or (yaml-bad-raw (bytes-u64-at s i)) (yaml-bad-raw (bytes-u64-at s (fx+ i 8)))))
-             (a1 (u64-or (yaml-bad-raw (bytes-u64-at s (fx+ i 16))) (yaml-bad-raw (bytes-u64-at s (fx+ i 24))))))
-         (cond
-           ((u64= (u64-and (u64-or a0 a1) 9259542123273814144) 0) (validate-clean-lf-swar s (fx+ i 32) n))
-           ((not (u64= (u64-and a0 9259542123273814144) 0)) i)
-           (t (fx+ i 16)))))
+      ((fx<= (fx+ i 64) n)
+       (let ((a (u64-or (u64-or (u64-or (yaml-bad-raw (bytes-u64-at s i)) (yaml-bad-raw (bytes-u64-at s (fx+ i 8))))
+                                (u64-or (yaml-bad-raw (bytes-u64-at s (fx+ i 16))) (yaml-bad-raw (bytes-u64-at s (fx+ i 24)))))
+                        (u64-or (u64-or (yaml-bad-raw (bytes-u64-at s (fx+ i 32))) (yaml-bad-raw (bytes-u64-at s (fx+ i 40))))
+                                (u64-or (yaml-bad-raw (bytes-u64-at s (fx+ i 48))) (yaml-bad-raw (bytes-u64-at s (fx+ i 56))))))))
+         (if (u64= (u64-and a 9259542123273814144) 0)
+           (validate-clean-lf-swar s (fx+ i 64) n)
+           (validate-clean-lf-16 s i (fx+ i 64)))))
+      ((fx<= (fx+ i 16) n) (validate-clean-lf-16 s i n))
+      ((fx< i n) i)
+      (t -1)))
+
+  ;; 16-byte tail & hit-locator companion for validate-clean-lf-swar.
+  (def- validate-clean-lf-16 ((s str) (i i64) (n i64)) -> i64
+    (cond
       ((fx<= (fx+ i 16) n)
-       (let ((acc (u64-or (yaml-bad-raw (bytes-u64-at s i))
-                          (yaml-bad-raw (bytes-u64-at s (fx+ i 8))))))
-         (if (u64= (u64-and acc 9259542123273814144) 0)
-           (validate-clean-lf-swar s (fx+ i 16) n)
-           i)))
+       (let ((acc (u64-or (yaml-bad-raw (bytes-u64-at s i)) (yaml-bad-raw (bytes-u64-at s (fx+ i 8))))))
+         (if (u64= (u64-and acc 9259542123273814144) 0) (validate-clean-lf-16 s (fx+ i 16) n) i)))
       ((fx< i n) i)
       (t -1)))
 
