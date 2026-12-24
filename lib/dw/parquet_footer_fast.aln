@@ -778,7 +778,7 @@
       (t -1)))
 
   ;; Validate and skip one V1 or flat V2 PLAIN data page without decompressing it (used ONLY by half-RG partitioning where the
-  ;; sibling half-RG task inflates and validates every skipped page). Returns (next-pos, nv, raw) or (-1, 0, 0).
+  ;; sibling half-RG task inflates and validates every skipped page). Returns (next-pos, nv, full-raw) or (-1, 0, 0).
   (def- skip-one-plain-page-nv ((raw-s str) (pos i64) (end i64) (cod i64) (ldef i64) (elem-sz i64) (rem i64) (rem-raw i64))
                                -> (values i64 i64 i64)
     (bind ((q i64) (kind i64) (raw i64) (csz i64) (nv i64) (enc i64) (de i64) (has-crc bool))
@@ -802,14 +802,14 @@
     (bind ((np i64) (nv i64) (raw i64)) (skip-one-plain-page-nv raw-s pos end cod ldef elem-sz expect-nv rem-raw)
       (if (and (fx>= np 0) (fx= nv expect-nv)) (values np raw) (values -1 0))))
 
-  ;; Count V1 or flat V2 PLAIN pages in a column chunk via O(#pages) header jumps (returns 0 on any mismatch/violation).
+  ;; Count V1 or flat V2 PLAIN pages in a column chunk in O(header bytes + definition-level bytes) without value decompression (0 on violation).
   (def- count-plain-pages-lp ((raw-s str) (pos i64) (end i64) (cod i64) (ldef i64) (elem-sz i64) (rem i64) (rem-raw i64) (npg i64)) -> i64
     (if (fx= rem 0)
       (if (fx= pos end) npg 0)
       (bind ((np i64) (nv i64) (raw i64)) (skip-one-plain-page-nv raw-s pos end cod ldef elem-sz rem rem-raw)
         (if (fx< np 0) 0 (count-plain-pages-lp raw-s np end cod ldef elem-sz (fx- rem nv) (fx- rem-raw raw) (fx+ npg 1))))))
 
-  ;; Count valid V1 or flat V2 PLAIN pages in column chunk `raw-s` via O(#pages) header jumps (returns 0 on any mismatch/violation).
+  ;; Count valid V1 or flat V2 PLAIN pages in column chunk `raw-s` in O(header bytes + definition-level bytes) without value decompression.
   (def dw-pq-fast-count-plain-pages ((raw-s str) (ch m/Chunk) (want-pty i64) (elem-sz i64) (rows i64)) -> i64
     (if (not (fast-col-ok-p ch want-pty elem-sz rows)) 0
       (count-plain-pages-lp raw-s 0 (len raw-s) (m/chunk-codec ch) (m/leaf-def (m/chunk-leaf ch)) elem-sz rows (s/DW-MAX-COL-UNCOMP) 0)))
