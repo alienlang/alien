@@ -583,7 +583,7 @@ The opt-in `db.acr_dist_aql_join` runs over `daq/DaqSess` (never imported by cor
 - Plan equivalence is modeled in Lean section 27; benchmarked in [section 11](db-internals.md#cost-based-optimizer-copy-on-write-branching--agent-memory).
 
 ### O(1) Copy-on-Write Branching & Time Travel (`db.branch`)
-- `br/branch-create` starts a branch at a root and time; `br/branch-fork` shares the entire persistent root and history with no traversal or copying (`7.36 ns` at 100k rows).
+- `br/branch-create` starts a branch at a root and time. `br/branch-fork` shares the persistent root and history without traversing or copying either. See the [fork timings at two table sizes](db-internals.md#cost-based-optimizer-copy-on-write-branching--agent-memory).
 - `br/branch-commit` appends a monotonically numbered revision with a caller-supplied LSN and timestamp (branch-local), and the previous branch value stays valid.
 - `br/branch-as-of` returns the historical `DbSnap` at or before an LSN for ordinary read-only AQL; `br/branch-revision-as-of` returns the revision itself.
 - `br/branch-diff` computes an exact row-only diff (`Inserted`, `Updated`, `Deleted`) in table-id then PK order; DDL is not a row change.
