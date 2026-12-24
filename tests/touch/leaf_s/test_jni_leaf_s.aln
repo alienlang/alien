@@ -41,21 +41,21 @@
 (def- cstr-at ((bs str) (off i64) (lim i64)) -> str
   (if (or (fx< off 0) (fx>= off lim)) "" (sub bs off (cstr-end bs off lim))))
 
-;; Return the canonical list of all 12 expected `am_jni_s_*` Typed Alien-S leaf symbol names.
+;; Canonical list of the expected `am_jni_s_*` Typed Alien-S leaf symbols.
 (def- expected-jni-leaf-names () -> (list str)
-  (list "am_jni_s_slot_op" "am_jni_s_cstr_eq" "am_jni_s_aot_op" "am_jni_s_tape_turn"
+  (list "am_jni_s_slot_op" "am_jni_s_key_eq" "am_jni_s_registry" "am_jni_s_tape_turn"
         "am_jni_s_check_len" "am_jni_s_check_args" "am_jni_s_pack_staged_meta"
         "am_jni_s_pack_receipts" "am_jni_s_anim_op" "am_jni_s_pack_v2"
-        "am_jni_s_sticky_op" "am_jni_s_aot_match"))
+        "am_jni_s_sticky_op"))
 
-;; Map `nm` to its index 0..11 in `names`, or -1 if unexpected.
+;; Map `nm` to its index in `names`, or -1 if unexpected.
 (def- jni-leaf-bit ((nm str) (names (list str)) (idx i64)) -> i64
   (cond
     ((null names) -1)
     ((equal nm (car names)) idx)
     (t (jni-leaf-bit nm (cdr names) (fx+ idx 1)))))
 
-;; Mark `nm` in 12-bit `seen` mask; returns -1 on unexpected or duplicate leaf symbol.
+;; Mark `nm` in the `seen` mask; returns -1 on unexpected or duplicate leaf symbol.
 (def- mark-jni-leaf-sym ((nm str) (seen i64)) -> i64
   (let ((b (jni-leaf-bit nm (expected-jni-leaf-names) 0)))
     (if (fx< b 0)
@@ -63,26 +63,26 @@
       (let ((bit (fxshl 1 b)))
         (if (not (fx= (fxand seen bit) 0)) -1 (fxor seen bit))))))
 
-;; Walk ELF64 SHT_SYMTAB entries: verify 0 SHN_UNDEF and exact 12 STB_GLOBAL+STV_HIDDEN `am_jni_s_*` leaves.
+;; Walk SHT_SYMTAB entries: reject undefined symbols and require hidden global leaf functions.
 (def- scan-elf-syms ((bs str) (symoff i64) (entsz i64) (nsyms i64) (stroff i64) (strend i64) (i i64) (seen i64)) -> i64
   (if (fx>= i nsyms)
     seen
     (let* ((e (fx+ symoff (fx* i entsz)))
            (st-name (rd-u32 bs e))
-           (st-bind (fxshr (byte bs (fx+ e 4)) 4))
+           (st-info (byte bs (fx+ e 4)))
            (st-other (byte bs (fx+ e 5)))
            (st-shndx (rd-u16 bs (fx+ e 6))))
       (if (fx= st-shndx 0)
         -1
         (let ((nm (cstr-at bs (fx+ stroff st-name) strend)))
           (if (s/starts-with nm "am_jni_s_")
-            (let ((nseen (if (and (fx= st-bind 1) (fx= (fxand st-other 3) 2))
+            (let ((nseen (if (and (fx= st-info 18) (fx= (fxand st-other 3) 2))
                            (mark-jni-leaf-sym nm seen)
                            -1)))
               (if (fx< nseen 0) -1 (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) nseen)))
             (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) seen)))))))
 
-;; Locate ELF64 SHT_SYMTAB (type=2) section header and verify 0 UND + exact 12 STB_GLOBAL+STV_HIDDEN leaves.
+;; Locate SHT_SYMTAB and require exactly one STB_GLOBAL/STT_FUNC/STV_HIDDEN entry per expected leaf.
 (def- audit-elf-symtab ((bs str) (shoff i64) (shent i64) (shnum i64) (i i64)) -> i64
   (if (fx>= i shnum)
     -1
@@ -103,10 +103,11 @@
                    (strsz (rd-u64 bs (fx+ str-sh 32))))
               (cond
                 ((or (fx< stroff 0) (fx< strsz 0) (fx> stroff blen) (fx> strsz (fx- blen stroff))) -1)
-                ((fx= (scan-elf-syms bs symoff entsz (fx/ symsz entsz) stroff (fx+ stroff strsz) 1 0) 4095) 0)
+                ((fx= (scan-elf-syms bs symoff entsz (fx/ symsz entsz) stroff (fx+ stroff strsz) 1 0)
+                      (fx- (fxshl 1 (len (expected-jni-leaf-names))) 1)) 0)
                 (t -1)))))))))
 
-;; Verify ELF64 relocatable object magic, e_machine, 0 UND, and exact 12 STB_GLOBAL+STV_HIDDEN leaves (0=ok, 1=skip, -1=fail).
+;; Verify ELF64 magic, e_machine, zero UND and the hidden leaf set (0=ok, 1=skip, -1=fail).
 (def- verify-elf-obj ((obj str) (want-mach i64) (nm (? str))) -> i64 (!fs-ro !exec)
   (let* ((bs (read-file obj))
          (blen (len bs)))
@@ -143,7 +144,8 @@
       (if (fx< vr 0)
         (progn (print-err (cat "[FAIL] test_jni_leaf_s target " tgt ":\n" (at rc 1) (at rc 2))) -1)
         (progn
-          (print (cat "[OK] test_jni_leaf_s target " tgt " (" (str (len (read-file obj))) " B, 0 UND, 12 hidden)"))
+          (print (cat "[OK] test_jni_leaf_s target " tgt " (" (str (len (read-file obj))) " B, 0 UND, "
+                      (str (len (expected-jni-leaf-names))) " hidden)"))
           (run-target-specs alien src wd hdr nm (cdr xs) nil (fx+ skips vr)))))))
 
 ;; Return true iff `text` contains register token `reg` bounded by non-identifier characters.
@@ -341,22 +343,32 @@
 (def- unit-c-part2 () -> str
   (cat
     "static int test_aot_tape_and_validators(void) {\n"
-    "  uint8_t tab[16 * 144]; memset(tab, 0, sizeof(tab));\n"
-    "  CHK(am_jni_s_cstr_eq((const uint8_t *)\"default\", (const uint8_t *)\"default\", 128) == 1, 30);\n"
-    "  CHK(am_jni_s_cstr_eq((const uint8_t *)\"default\", (const uint8_t *)\"defaul\", 128) == 0, 31);\n"
-    "  CHK(am_jni_s_aot_op(tab, (int64_t)sizeof(tab), NULL, 0x100, 1) == AM_ERR_INVALID, 32);\n"
-    "  CHK(am_jni_s_aot_op(tab, (int64_t)sizeof(tab), (const uint8_t *)\"\", 0x100, 1) == AM_ERR_INVALID, 33);\n"
-    "  char long_name[132]; memset(long_name, 'a', 131); long_name[131] = '\\0';\n"
-    "  CHK(am_jni_s_aot_op(tab, (int64_t)sizeof(tab), (const uint8_t *)long_name, 0x100, 1) == AM_ERR_INVALID, 34);\n"
+    "  uint8_t tab[16 * 144] = {0};\n"
+    "  const uint8_t key[] = \"default\";\n"
+    "  const uint8_t alias[] = \"pulse_feed\";\n"
+    "#define REG(n, v) am_jni_s_registry(tab, sizeof(tab), (const uint8_t *)(n), v, 1, NULL)\n"
+    "#define LOOK(n) am_jni_s_registry(tab, sizeof(tab), (const uint8_t *)(n), 42, 0, alias)\n"
+    "  CHK(am_jni_s_key_eq(key, key, 7) == 1 && am_jni_s_key_eq(key, key, 8) == 1, 30);\n"
+    "  CHK(!am_jni_s_key_eq(key, key, 6) && !am_jni_s_key_eq(key, key, -1), 31);\n"
+    "  CHK(LOOK(NULL) == 42 && LOOK(\"\") == 42 && LOOK(key) == 42, 83);\n"
+    "  CHK(LOOK(alias) == 42 && !LOOK(\"other\") && !LOOK(\"default_\") && !LOOK(\"pulse\"), 84);\n"
+    "  CHK(REG(NULL, 0x100) == AM_ERR_INVALID, 32);\n"
+    "  CHK(REG(\"\", 0x100) == AM_ERR_INVALID, 33);\n"
+    "  uint8_t long_name[128];\n"
+    "  memset(long_name, 'a', sizeof(long_name));\n"
+    "  CHK(REG(long_name, 0x100) == AM_ERR_INVALID && !tab[0], 34);\n"
+    "  CHK(!am_jni_s_registry(tab, sizeof(tab), long_name, 42, 0, long_name), 89);\n"
     "  for (int i = 0; i < 16; ++i) {\n"
-    "    char nm[16]; snprintf(nm, sizeof(nm), \"mod_%d\", i);\n"
-    "    CHK(am_jni_s_aot_op(tab, (int64_t)sizeof(tab), (const uint8_t *)nm, 0x1000 + i, 1) == AM_OK, 35);\n"
+    "    char nm[16];\n"
+    "    snprintf(nm, sizeof(nm), \"mod_%d\", i);\n"
+    "    CHK(REG(nm, 0x1000 + i) == AM_OK && LOOK(nm) == 0x1000 + i, 35);\n"
     "  }\n"
-    "  CHK(am_jni_s_aot_op(tab, (int64_t)sizeof(tab), (const uint8_t *)\"mod_16\", 0x2000, 1) == AM_ERR_OOM, 36);\n"
-    "  CHK(am_jni_s_aot_op(tab, (int64_t)sizeof(tab), (const uint8_t *)long_name, 0x2000, 1) == AM_ERR_OOM, 37);\n"
-    "  CHK(am_jni_s_aot_op(tab, (int64_t)sizeof(tab), (const uint8_t *)\"mod_5\", 0x9999, 1) == AM_OK, 38);\n"
-    "  CHK(am_jni_s_aot_op(tab, (int64_t)sizeof(tab), (const uint8_t *)\"mod_5\", 0, 0) == 0x9999, 39);\n"
-    "  CHK(am_jni_s_aot_op(tab, (int64_t)sizeof(tab), (const uint8_t *)\"missing\", 0, 0) == 0, 40);\n"
+    "  CHK(REG(\"mod_16\", 0x2000) == AM_ERR_OOM, 36);\n"
+    "  CHK(REG(long_name, 0x2000) == AM_ERR_OOM, 37);\n"
+    "  CHK(REG(\"mod_5\", 0x9999) == AM_OK, 38);\n"
+    "  CHK(LOOK(\"mod_5\") == 0x9999 && LOOK(alias) == 42 && LOOK(key) == 42, 39);\n"
+    "  CHK(!LOOK(\"missing\"), 40);\n"
+    "#undef REG\n#undef LOOK\n"
     "  static uint8_t turn[65549], ev[65537];\n"
     "  for (size_t i = 0; i < sizeof(ev); ++i) ev[i] = (uint8_t)(i + 1);\n"
     "  const int sizes[] = {-1, 0, 1, 7, 8, 9, 19, 65535, 65536, 65537};\n"
@@ -490,13 +502,11 @@
     "  CHK(am_jni_s_sticky_op((uint8_t *)secs, sizeof(secs), ids, tops, hs, sm) == 0, 78);\n"
     "  int64_t sm_ov[3] = { INT64_MAX, 1, -AM_VARLIST_COORD_MAX };\n"
     "  CHK(am_jni_s_sticky_op((uint8_t *)secs, sizeof(secs), ids, tops, hs, sm_ov) == 0, 79);\n"
-    "  /* Wave 6D: sticky solve, aot_match, receipts null-ptr guard, check_args modes 4/5 */\n"
+    "  /* Sticky solve, receipts null-ptr guard, check_args modes 4/5 */\n"
     "  tops[1] = 200; sm[2] = -AM_VARLIST_COORD_MAX;\n"
     "  CHK(am_jni_s_sticky_op((uint8_t *)secs, sizeof(secs), ids, tops, hs, sm) == 1, 80);\n"
     "  int64_t ps1[2] = {2, 180}; CHK(am_jni_s_sticky_op((uint8_t *)secs, sizeof(secs), NULL, NULL, NULL, ps1) == 1 && ps1[0] == 1 && ps1[1] == -12, 81);\n"
     "  int64_t ps2[2] = {2, 50}; CHK(am_jni_s_sticky_op((uint8_t *)secs, sizeof(secs), NULL, NULL, NULL, ps2) == 0, 82);\n"
-    "  CHK(am_jni_s_aot_match(NULL, NULL) == 1 && am_jni_s_aot_match((const uint8_t *)\"\", NULL) == 1 && am_jni_s_aot_match((const uint8_t *)\"default\", NULL) == 1, 83);\n"
-    "  CHK(am_jni_s_aot_match((const uint8_t *)\"pulse_feed\", (const uint8_t *)\"pulse_feed\") == 1 && am_jni_s_aot_match((const uint8_t *)\"other\", (const uint8_t *)\"pulse_feed\") == 0, 84);\n"
     "  CHK(am_jni_s_check_args(4, 10, 12, 0, 0) == 1 && am_jni_s_check_args(4, 128, 12, 0, 0) == 0, 85);\n"
     "  CHK(am_jni_s_check_args(5, 2, 1, 0, 1) == 1 && am_jni_s_check_args(5, 2, 1, 1, 0) == 2 && am_jni_s_check_args(5, 2, 2, 1, 1) == 3 && am_jni_s_check_args(5, 2, 1, 1, 1) == 0, 86);\n"
     "  return 0;\n}\n\n"

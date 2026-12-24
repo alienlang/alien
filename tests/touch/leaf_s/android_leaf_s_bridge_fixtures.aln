@@ -6,7 +6,8 @@
   ;; Exercise real slot acquisition and output publication. Count destination queries separately from outLen.
   (def- effects-probe () -> str
     (cat
-      "#define ALIEN_TOUCH_ANDROID_SHIM 1\n#include \"am_jni_bridge.c\"\n#include \"bridge_emit.h\"\n"
+      "#define ALIEN_TOUCH_ANDROID_SHIM 1\n#define ALIEN_TOUCH_EMBED_AOT 1\n"
+      "#define AM_ANDROID_EMBEDDED_AOT_NAME \"demo\"\n#include \"am_jni_bridge.c\"\n#include \"bridge_emit.h\"\n"
       "static uint8_t payload[2] = {7, 9}, dst[2], fresh[2];\n"
       "static jint length, capacity, queries, copies, deleted, pending, fail_publish;\n"
       "static const uint8_t *source;\n"
@@ -146,12 +147,16 @@
   (def- wrapper-probe () -> str
     (cat
       "#include \"host_probe.c\"\n"
-      "static int alias_calls, wrong_order, written, fail_alias, fail_class, released;\n"
+      "static int alias_calls, wrong_order, written, fail_alias, fail_class, released, locals;\n"
+      "static void release_local(void *e, jobject o) {\n"
+      "  (void)e;\n"
+      "  locals += o == dst ? 1 : 10;\n"
+      "}\n"
       "static jclass find_class(void *e, const char *name) {\n"
       "  (void)e;\n"
       "  (void)name;\n"
-      "  pending = fail_class == 1;\n"
-      "  return dst;\n"
+      "  pending = fail_class == 1 || fail_class == 3;\n"
+      "  return fail_class == 3 ? NULL : dst;\n"
       "}\n"
       "static jobject global_ref(void *e, jobject o) {\n"
       "  (void)e;\n"
@@ -197,17 +202,18 @@
       "  static const struct JNINativeInterface_ ops = {\n"
       "    .GetArrayLength = query, .ExceptionCheck = exception, .IsSameObject = same,\n"
       "    .GetByteArrayRegion = delta_get, .SetByteArrayRegion = emit, .IsInstanceOf = instance,\n"
-      "    .FindClass = find_class, .NewGlobalRef = global_ref, .DeleteLocalRef = drop,\n"
+      "    .FindClass = find_class, .NewGlobalRef = global_ref, .DeleteLocalRef = release_local,\n"
       "    .DeleteGlobalRef = release_ref, .GetPrimitiveArrayCritical = unexpected_pin\n"
       "  };\n"
       "  JNIEnv env = &ops;\n"
-      "  for (fail_class = 1; fail_class <= 2; ++fail_class) {\n"
-      "    pending = 0;\n"
+      "  for (fail_class = 1; fail_class <= 3; ++fail_class) {\n"
+      "    pending = locals = 0;\n"
       "    if (leaf_esz(&env, dst, 2) != -1 || late_calls || !pending || leaf_cls[2]) return 130 + fail_class;\n"
+      "    if (locals != (fail_class != 3)) return 137 + fail_class;\n"
       "  }\n"
-      "  if (released != 1) return 133;\n"
+      "  if (released != 1) return 141;\n"
       "  pending = 0;\n"
-      "  if (leaf_esz(&env, dst, 2) != 8 || !leaf_cls[2]) return 134;\n"
+      "  if (leaf_esz(&env, dst, 2) != 8 || !leaf_cls[2] || locals != 1) return 134;\n"
       "  for (fail_len = 1; fail_len <= 4; ++fail_len) {\n"
       "    pending = len_calls = late_calls = alias_calls = in_copies = written = 0;\n"
       "    jint r = Java_com_alien_touch_AlienJniBridge_nativeLeafAmev(\n"
@@ -272,9 +278,82 @@
       "  return 0;\n"
       "}\n"))
 
+  ;; Exercise bounded keys, dense registration, replacements, full-table misses and embedded precedence.
+  (def- registry-probe () -> str
+    (cat
+      "const AmAotVTable am_aot_vtable = {0};\n"
+      "static const AmAotVTable *bound;\n"
+      "int am_app_register_aot(AmApp *app, const AmAotVTable *vt) {\n"
+      "  bound = vt;\n"
+      "  return app && vt ? AM_OK : AM_ERR_INVALID;\n"
+      "}\n"
+      "static jsize name_len(void *e, jstring name) {\n"
+      "  (void)e;\n"
+      "  const char *s = name;\n"
+      "  jsize n = 0;\n"
+      "  while (s[n]) ++n;\n"
+      "  return n;\n"
+      "}\n"
+      "static void name_copy(void *e, jstring name, jsize start, jsize n, char *out) {\n"
+      "  (void)e;\n"
+      "  for (jsize i = 0; i < n; ++i) out[i] = ((char *)name)[start + i];\n"
+      "}\n"
+      "static int registry_probe(void) {\n"
+      "  uint8_t tab[2304] = {0}, key[129] = {0};\n"
+      "  const uint8_t alias[] = \"demo\";\n"
+      "#define REG(n, v) am_jni_s_registry(tab, sizeof(tab), (const uint8_t *)(n), v, 1, NULL)\n"
+      "#define GET(n) am_jni_s_registry(tab, sizeof(tab), (const uint8_t *)(n), 99, 0, alias)\n"
+      "  if (am_jni_s_registry(tab, 2303, alias, 1, 1, NULL) != -1) return 142;\n"
+      "  if (am_jni_s_registry(NULL, 2304, NULL, 99, 0, NULL)) return 143;\n"
+      "  if (REG(NULL, 1) != -1 || REG(\"\", 1) != -1) return 144;\n"
+      "  if (REG(alias, 0) != -1) return 145;\n"
+      "  if (GET(NULL) != 99 || GET(\"\") != 99) return 146;\n"
+      "  if (GET(\"default\") != 99) return 147;\n"
+      "  if (GET(\"defaultX\") || GET(\"defaul\")) return 148;\n"
+      "  if (GET(alias) != 99) return 149;\n"
+      "  if (GET(\"demoX\") || GET(\"dem\")) return 150;\n"
+      "  if (am_jni_s_registry(tab, 2304, alias, 99, 0, NULL)) return 151;\n"
+      "  if (am_jni_s_registry(tab, 2304, alias, 0, 0, alias)) return 152;\n"
+      "  for (int i = 0; i < 128; ++i) key[i] = 'a';\n"
+      "  if (REG(key, 7) != -1 || tab[0]) return 153;\n"
+      "  if (am_jni_s_registry(tab, 2304, key, 99, 0, key)) return 154;\n"
+      "  key[127] = 0;\n"
+      "  if (REG(key, 7) || GET(key) != 7) return 155;\n"
+      "  if (REG(\"default\", 8) || GET(\"default\") != 8) return 156;\n"
+      "  if (REG(alias, 9) || GET(alias) != 9) return 157;\n"
+      "  if (REG(alias, 10) || GET(alias) != 10 || GET(key) != 7) return 158;\n"
+      "  for (int i = 3; i < 16; ++i) {\n"
+      "    key[0] = (uint8_t)('a' + i);\n"
+      "    if (REG(key, i) || GET(key) != i) return 159;\n"
+      "  }\n"
+      "  if (REG(\"extra\", 1) != -7 || GET(\"extra\")) return 160;\n"
+      "  if (REG(key, 321) || GET(key) != 321) return 161;\n"
+      "  if (am_jni_s_key_eq(key, key, 126)) return 162;\n"
+      "  if (!am_jni_s_registry(tab, 2304, (const uint8_t *)\"other\", 1, 0, (const uint8_t *)\"other\"))\n"
+      "    return 163;\n"
+      "#undef REG\n#undef GET\n"
+      "  static const struct JNINativeInterface_ ops = {\n"
+      "    .GetStringLength = name_len, .GetStringUTFLength = name_len,\n"
+      "    .GetStringUTFRegion = name_copy, .ExceptionCheck = exception\n"
+      "  };\n"
+      "  static AmApp app;\n"
+      "  static const AmAotVTable custom = {0};\n"
+      "  JNIEnv env = &ops;\n"
+      "  jlong h = jni_install_app(&app);\n"
+      "  pending = 0;\n"
+      "#define BIND(n) Java_com_alien_touch_AlienJniBridge_nativeRegisterAot(&env, NULL, h, n)\n"
+      "  if (BIND(NULL) || bound != &am_aot_vtable) return 164;\n"
+      "  if (BIND(\"demo\") || bound != &am_aot_vtable) return 165;\n"
+      "  if (am_jni_register_aot_vtable(\"demo\", &custom)) return 166;\n"
+      "  if (BIND(\"demo\") || bound != &custom) return 167;\n"
+      "  if (BIND(\"missing\") != AM_ERR_INVALID || bound != &custom) return 168;\n"
+      "#undef BIND\n"
+      "  return Java_com_alien_touch_AlienJniBridge_nativeDestroy(&env, NULL, h) == AM_OK ? 0 : 169;\n"
+      "}\n"))
+
   ;; Independent C-ABI vectors for the bridge. Each reject exits uniquely before exercising the JNI shim.
   (def bridge-plan-c () -> str
-    (cat (effects-probe) (delta-probe) (wrapper-probe) (batch-probe)
+    (cat (effects-probe) (delta-probe) (wrapper-probe) (batch-probe) (registry-probe)
       "int main(void) {\n"
       "  if (am_jni_s_check_len(5, 9, 0, 1) != 9) return 11;\n"
       "  if (am_jni_s_check_len(5, 9, 1, 1) != 0) return 12;\n"
@@ -330,7 +409,9 @@
       "  int effects = effects_probe();\n"
       "  if (effects) return effects;\n"
       "  int batch = batch_probe();\n"
-      "  return batch ? batch : wrapper_probe();\n}\n"))
+      "  if (batch) return batch;\n"
+      "  int reg = registry_probe();\n"
+      "  return reg ? reg : wrapper_probe();\n}\n"))
 
   ;; [unique production needle, replacement, expected normal exit]. A build failure or signal never counts.
   (def bridge-plan-mutants () -> (list (vec str))
@@ -381,7 +462,30 @@
           (vec "(>= op 3)" "(>= op 2)" "123")
           (vec "(if (= op 2) patch token)" "token" "124")
           (vec "(<= op 0)" "(< op 0)" "125")
-          (vec "(< (len staged) 65548)" "(< (len staged) 65547)" "126")))
+          (vec "(< (len staged) 65548)" "(< (len staged) 65547)" "126")
+          (vec "(< (len table) 2304)" "(< (len table) 2303)" "142")
+          (vec "(slice-null? table)" "(< (len table) 0)" "143")
+          (vec "(if (= reg 0) vt -1)" "vt" "144")
+          (vec "(and (!= reg 0) (= vt 0))" "(and (!= reg 0) (= vt -1))" "145")
+          (vec "(if (= reg 0) vt -1)" "(if (= reg 0) 0 -1)" "146")
+          (vec "(bytes \"default\")" "(bytes \"Default\")" "147")
+          (vec "(and (< i 128) (= (ptr-load-u8 name i) 0))" "(< i 128)" "148")
+          (vec "(ptr-load-u8 alias i)" "(ptr-load-u8 alias 0)" "149")
+          (vec "(if (= (ptr-load-u8 name i) 0) (return vt))" "(if (= i 2) (return vt))" "150")
+          (vec "(if (ptr-null? alias) (return 0))" "(if (ptr-null? alias) (return vt))" "151")
+          (vec "(if (or (= vt 0) (!= (call-leaf" "(if (= vt 0) (return -1))\n        (if (or (!= (call-leaf" "152")
+          (vec "(if (= i 128) (return -1))" "(if (= i 128) (return 0))" "153")
+          (vec "(< i 128) (= (ptr-load-u8 name i) (ptr-load-u8 alias i))"
+               "(<= i 128) (= (ptr-load-u8 name i) (ptr-load-u8 alias i))" "154")
+          (vec "(if (= i 128) (return -1))" "(if (>= i 127) (return -1))" "155")
+          (vec "(put! table off 1)" "(put! table off 0)" "155")
+          (vec "(put-u64! table (+ off 136) vt)" "(put-u64! table (+ off 136) 7)" "156")
+          (vec "(load-u64 table (+ off 136))" "(load-u64 table 136)" "156")
+          (vec "(!= (call-leaf am_jni_s_key_eq name key) 0)" "(= (call-leaf am_jni_s_key_eq name key) 0)" "155")
+          (vec "((= (at table off) 0)" "((!= (at table off) 0) (return 0))\n      ((= (at table off) 0)" "158")
+          (vec "((= off 2304) (return -7))" "((>= off 2160) (return -7))" "159")
+          (vec "((= off 2304) (return -7))" "((= off 2304) (return -1))" "160")
+          (vec "(if (= (at key i) 0) (return 1))" "(if (= (at key i) 0) (return 0))" "155")))
 
   ;; Reintroduce the old eager length query and drop each independent short circuit. Restore pristine C last.
   (def wrapper-mutants () -> (list (vec str))
@@ -391,7 +495,11 @@
           (vec "  if ((*env)->ExceptionCheck(env)) return -1;\n  if (sl > 0)" "  if (sl > 0)" "103")
           (vec "  if (bl < 0) return -1;\n" "" "108")
           (vec "if (!loc || (*env)->ExceptionCheck(env))" "if (!loc)" "131")
-          (vec "if ((*env)->ExceptionCheck(env)) {\n    if (g)" "if (0) {\n    if (g)" "132")
+          (vec "if (pending) {\n    if (g)" "if (!pending) {\n    if (g)" "132")
+          (vec "    if (loc) (*env)->DeleteLocalRef(env, loc);\n" "" "138")
+          (vec "  (*env)->DeleteLocalRef(env, loc);\n  if (pending)" "  if (pending)" "139")
+          (vec "if (loc) (*env)->DeleteLocalRef" "(*env)->DeleteLocalRef" "140")
+          (vec "    if (g) (*env)->DeleteGlobalRef(env, g);\n" "" "141")
           (vec "IsSameObject(env, a, b)) || (*env)->ExceptionCheck(env)" "IsSameObject(env, a, b))" "135")
           (vec "IsSameObject(env, a, c)) || (*env)->ExceptionCheck(env)" "IsSameObject(env, a, c))" "136")
           (vec "IsSameObject(env, b, c)) || (*env)->ExceptionCheck(env)" "IsSameObject(env, b, c))" "137")
@@ -403,6 +511,10 @@
                     "  int64_t cap = am_jni_s_check_len(3, base_len,")
                "  int64_t cap = am_jni_s_check_len(3, jni_arr_len(env, base)," "81")
           (vec "  if (base_len < 0) return NULL;\n" "" "81")
+          (vec "lookup_aot_vtable(nb, AM_JNI_EMBED, false)" "lookup_aot_vtable(nb, NULL, false)" "164")
+          (vec "(const uint8_t *)AM_ANDROID_EMBEDDED_AOT_NAME" "NULL" "165")
+          (vec "(int)lookup_aot_vtable(name, vtable, true)" "lookup_aot_vtable(name, vtable, false) != 0" "166")
+          (vec "lookup_aot_vtable(nb, AM_JNI_EMBED, false)" "lookup_aot_vtable(\"default\", AM_JNI_EMBED, false)" "167")
           (vec "baseline" "" "0")))
 
   ;; Build the unmodified source first, then rebuild each one-change mutant and check raw status and both streams.
