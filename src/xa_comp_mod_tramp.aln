@@ -398,7 +398,9 @@
               (xa-asm acc
                 (label "rt_gc_entry")
                 (push 5) (mov-rr 5 4) (push-i 2) (push 3) (push 14)
-                (call "rt_gc_run")
+                ;; R15 holds the TC, not a third root. Pad below the two scanned slots
+                ;; so RSP is 16-byte aligned at the call, then discard into scratch R11.
+                (push-i 0) (call "rt_gc_run") (pop 11)
                 (pop 14) (pop 3) (mov-rr 4 5) (pop 5) (ret)))
              (t
               (xa-asm acc
