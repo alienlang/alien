@@ -27,6 +27,7 @@
 (import result :as r)
 (import ml_recsys_test_helpers :only (check legacy))
 (import ml_recsys_runtime_helpers :only (rpc!))
+(import ml_recsys_str_pure_helpers :only (sh-quote))
 
 ;; Unwraps a typed Result or raises with its error.
 (def- (value a) ((x (r/Result a str))) -> a
@@ -37,10 +38,6 @@
   (let* (((info (map str str)) (legacy (rt/rt-info sess)))
          (n (s/parse-int-strict (get-or info key ""))))
     (if (null n) (error (cat "missing INFO counter " key)) n)))
-
-;; Single-quotes v for /bin/sh.
-(def- shq ((v str)) -> str
-  (cat "'" (s/replace-all v "'" "'\"'\"'") "'"))
 
 ;; Finds a C compiler on PATH (cc, then gcc), or "" when none exists.
 (def- find-cc () -> str (!fs-ro !exec)
@@ -83,8 +80,8 @@
 (def- launcher ((dir str) (bin str) (cuda-so str) (blas-so str)) -> str (!fs !try)
   (let ((path (sh/path-join dir "daemon-defer-cuda")))
     (if (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_ALLOW_MOCK=1\nexport ALIEN_ML_PLAN_CGRAPH=1\n"
-                                   "export ALIEN_ML_CUDA_LIB=" (shq cuda-so) "\nexport ALIEN_ML_CUBLAS_LIB=" (shq blas-so)
-                                   "\nexec " (shq bin) " \"$@\"\n") 448)
+                                   "export ALIEN_ML_CUDA_LIB=" (sh-quote cuda-so) "\nexport ALIEN_ML_CUBLAS_LIB=" (sh-quote blas-so)
+                                   "\nexec " (sh-quote bin) " \"$@\"\n") 448)
       path (error "could not write the mock daemon launcher"))))
 
 ;; Fills v[q..n) with base + (q mod 64), a pattern every identity GEMM keeps exact.

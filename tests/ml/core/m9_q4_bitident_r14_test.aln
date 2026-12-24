@@ -32,6 +32,7 @@
 (import ml.gpu_fe :as fe)
 (import ml.gpu_bank_check :as gbc)
 (import ml_core_test_helpers :only (assert-eq assert-ok))
+(import ml_core_pure_helpers :only (abs-f64))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers
@@ -48,10 +49,6 @@
   (if (and (pairp res) (eq (car res) 'err) (strx/contains (str (cdr res)) needle))
     t
     (error (cat "ASSERTION FAILED in " name ": expected err containing '" needle "', got " (format-sexp res)))))
-
-;; Returns |x| for an f64.
-(def- abs-f64 ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; ---------------------------------------------------------------------------
 ;; Section 1: QGEMM q4 bit-identity across m, column split, threads, and compilers

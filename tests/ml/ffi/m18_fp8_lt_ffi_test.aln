@@ -10,43 +10,14 @@
 (import str :as s)
 (import testkit :as tk)
 (import ml.runtime_build :as rb)
+(import ml_ffi_effect_helpers :only (prepend-ld))
+(import ml_ffi_pure_helpers :only (c-flags c-libs))
+(import ml_ffi_str_effect_helpers :only (relay run-step!))
+(import ml_ffi_str_pure_helpers :only (host-nonempty-lines))
 
 ;; Reports a failed check and aborts.
 (def- check! ((label str) (ok bool)) -> bool
   (if ok t (error (cat "m18_fp8_lt_ffi_test: " label))))
-
-;; Prints each line of txt with prefix pfx.
-(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
-  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
-
-;; Relays non-empty output lines with prefix pfx.
-(def- relay ((pfx str) (txt str)) -> bool !io
-  (if (fx= (len txt) 0) t (relay-lines pfx (s/split-lines (s/rstrip-nl txt)))))
-
-;; Strict C11 warning and FP flags matching libalien_ml_rt.so builds.
-(def- c-flags () -> (list str)
-  (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
-
-;; Standard link libraries for libalien_ml_rt.so and C test binaries.
-(def- c-libs () -> (list str)
-  (list "-pthread" "-ldl" "-lm"))
-
-;; Prepends dir to LD_LIBRARY_PATH.
-(def- prepend-ld ((dir str)) -> str !exec
-  (let ((cur (sh/getenv "LD_LIBRARY_PATH")))
-    (if (and (stringp cur) (fx> (len cur) 0)) (cat dir ":" cur) dir)))
-
-;; Runs one command, prints [PASS]/[FAIL], relays output on failure or show-out.
-(def- run-step! ((label str) (argv (list str)) (env (list (pair str str))) (show-out bool)) -> bool (!io !exec)
-  (let* ((res (sh/exec-env env argv ""))
-         (ok (fx= (at res 0) 0)))
-    (print (cat (if ok "[PASS] " "[FAIL] ") label))
-    (if (or show-out (not ok))
-      (progn
-        (relay "  " (at res 1))
-        (relay "  [err] " (at res 2)))
-      nil)
-    ok))
 
 ;; Runs one command expecting non-zero exit and an expected substring in stdout+stderr.
 (def- run-expect-fail! ((label str) (argv (list str)) (env (list (pair str any))) (needle str)) -> bool (!io !exec)
@@ -2391,12 +2362,6 @@
                     (p (host-parse-u64-exact t1 7 (len t1)))
                     (f (host-parse-u64-exact t2 5 (len t2))))
                 (if (and (fx>= d 0) (fx>= p 0) (fx>= f 0)) (vec d p f) nil)))))))))
-
-;; Collects trimmed non-empty lines from a captured stdout transcript.
-(def- host-nonempty-lines ((lines (list str)) (acc (list str))) -> (list str)
-  (if (null lines) (reverse acc)
-    (let ((tln (s/trim (car lines))))
-      (host-nonempty-lines (cdr lines) (if (fx= (len tln) 0) acc (cons tln acc))))))
 
 ;; Cross-checks parsed OBS_ABI invariants and both summary lines against OBS_ABI values.
 (def- verify-live-cprobe-parsed-p ((csk i64) (om any) (sc any) (dp any)) -> bool

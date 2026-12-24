@@ -26,16 +26,9 @@
 (import ml.cuda_recsys_adamw_fused :as faw)
 (import ml.bin_codec :as bc)
 (import ml.runtime :as rt)
-(import ml_recsys_test_helpers :only (param-refs))
+(import ml_recsys_test_helpers :only (assert-true count-sub param-refs unwrap))
 (import ml_recsys_numeric_helpers :only (bit-eq-lp))
-
-;; Fail immediately with message if cond is nil.
-(def- assert-true ((msg str) (cond bool)) -> bool
-  (if cond t (error (cat "ASSERT_FAIL: " msg))))
-
-;; Unwrap a (cons 'ok val) / (cons 'err msg) pair.
-(def- unwrap ((tag str) (r any)) -> any
-  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat tag ": " (format-sexp r)))))
+(import ml_recsys_pure_helpers :only (list-to-f32-lp mk-f64-loop))
 
 ;; True when calling pure thunk raises a Lisp error.
 (def- raises-p ((th (fn () any))) -> bool !try
@@ -63,21 +56,13 @@
 (def- det-pos-f32 ((n i64) (seed i64) (sc f64)) -> f32-vec
   (det-pos-f32-lp 0 n seed sc (f32-vec-make n 0.0)))
 
-;; Build an f32-vec from a list of f64 values.
-(def- list-to-f32-lp ((xs (list f64)) (i i64) (v !f32-vec)) -> f32-vec
-  (if (null xs) v (list-to-f32-lp (cdr xs) (fx+ i 1) (f32-vec-set v i (car xs)))))
-
 ;; Convert (list f64) -> f32-vec.
 (def- list-to-f32 ((xs (list f64))) -> f32-vec
   (list-to-f32-lp xs 0 (f32-vec-make (len xs) 0.0)))
 
-;; Build an f64-vec from a list of f64 values.
-(def- list-to-f64-lp ((xs (list f64)) (i i64) (v !f64-vec)) -> f64-vec
-  (if (null xs) v (list-to-f64-lp (cdr xs) (fx+ i 1) (f64-vec-set v i (car xs)))))
-
 ;; Convert (list f64) -> f64-vec.
 (def- list-to-f64 ((xs (list f64))) -> f64-vec
-  (list-to-f64-lp xs 0 (f64-vec-make (len xs) 0.0)))
+  (mk-f64-loop xs 0 (f64-vec-make (len xs) 0.0)))
 
 ;; True when f64 value is finite (not NaN and not +/-Inf).
 (def- finite-p ((x f64)) -> bool
@@ -294,11 +279,6 @@
     ((null xs) t)
     ((map-get-or seen (car xs) nil) nil)
     (t (distinct-i64-p (cdr xs) (put seen (car xs) t)))))
-
-;; Count occurrences of substring pat in s.
-(def- count-sub ((hay str) (pat str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay pat pos)))
-    (if (fx< i 0) acc (count-sub hay pat (fx+ i (len pat)) (fx+ acc 1)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gates 1a / 1b / 1c (CPU Purity, Invariants, and 32-Compile ptxas -v Sweep)

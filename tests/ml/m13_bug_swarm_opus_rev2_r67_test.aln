@@ -36,14 +36,11 @@
 (import sh :as sh)
 (import ml.runtime_build :as rb)
 (import str :as s)
+(import ml_root_pure_helpers :only (present strict-flags))
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool
   (if condition t (error (cat "m13_bug_swarm_opus_rev2_r67_test: " label))))
-
-;; Strict flags shared by every C build (the library flags match rt-build-daemon's).
-(def- strict-flags () -> (list str)
-  (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
 
 ;; -c jobs compiling the C boundary (dlopen variant) under every given compiler with -O2 -Werror.
 (def- boundary-jobs ((ccs (list str)) (src str) (tmp str)) -> (list any) (!fs !fs-ro !exec)
@@ -71,13 +68,6 @@
     ((null cands) "")
     ((san-works-p (car cands) tmp) (car cands))
     (t (first-san-cc (cdr cands) tmp))))
-
-;; Collects the non-empty compiler paths among xs.
-(def- present ((xs (list (? str))) (acc (list str))) -> (list str)
-  (cond
-    ((null xs) (reverse acc))
-    ((and (stringp (car xs)) (fx> (len (car xs)) 0)) (present (cdr xs) (cons (str (car xs)) acc)))
-    (t (present (cdr xs) acc))))
 
 ;; Prints every line of out with a prefix, so failures keep their context.
 (def- relay ((pfx str) (out str)) -> bool !io

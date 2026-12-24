@@ -33,6 +33,9 @@
 (import str :as s)
 (import san_probe :as sp)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_common_pure_helpers :only (rnd-lens))
+(import ml_recsys_perf_pure_helpers :only (cli-has f64-abs iv nans offs-of))
+(import ml_recsys_perf_str_pure_helpers :only (field))
 
 ;; Fails the gate with its assertion label.
 (def- check ((label str) (ok bool)) -> bool
@@ -273,23 +276,6 @@
   (let (((v !f32-vec) (mh/rnd-fill! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 7)) scale)))
     (if (and (fx>= nan-at 0) (fx< nan-at n)) (put v nan-at (f64/ 0.0 0.0)) v)))
 
-;; i64-vec from a list.
-(def- iv ((xs (list i64))) -> i64-vec
-  (let (((v !i64-vec) (i64-vec-make (length xs) 0)))
-    (iv-fill! v 0 xs)))
-
-;; Tail loop of iv.
-(def- iv-fill! ((v !i64-vec) (i i64) (xs (list i64))) -> !i64-vec
-  (if (null xs) v (let (((v1 !i64-vec) (put v i (car xs)))) (iv-fill! v1 (fx+ i 1) (cdr xs)))))
-
-;; Prefix offsets of a length list.
-(def- offs-of ((lens (list i64)) (acc i64) (out (list i64))) -> (list i64)
-  (if (null lens) (reverse (cons acc out)) (offs-of (cdr lens) (fx+ acc (car lens)) (cons acc out))))
-
-;; n lengths in [1, s] (deterministic).
-(def- rnd-lens ((seed i64) (n i64) (s i64) (acc (list i64))) -> (list i64)
-  (if (fx<= n 0) acc (rnd-lens (mh/lcg seed) (fx- n 1) s (cons (fx+ 1 (fxmod (fx/ seed 13) s)) acc))))
-
 ;; One parity case: bias 0 none, 1 rel (bias_H = H), 2 rel (bias_H = 1), -1..-4 dense codes; nan-t picks the
 ;; tensor (0 Q, 1 K, 2 V, 3 dO, -1 none) that gets a NaN at element nan-at.
 (struct Case (label str) (b i64) (s i64) (h i64) (d i64) (dt sym) (bias i64) (causal bool) (norm i64) (lens (list i64))
@@ -367,10 +353,6 @@
     (mh/free-all! sess (list h))
     (list g raw (fx- l1 l0))))
 
-;; Absolute value.
-(def- fabs ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
-
 ;; max_i |a - b| / (1 + |b|); both NaN agrees, one NaN or a length mismatch counts as 1e30.
 (def- max-rel ((a f32-vec) (b f32-vec) (i i64) (best f64)) -> f64
   (cond
@@ -378,13 +360,8 @@
     ((fx>= i (f32-vec-len a)) best)
     (t (let* ((x (f64 (f32-vec-ref a i))) (y (f64 (f32-vec-ref b i)))
               (xn (not (f64= x x))) (yn (not (f64= y y)))
-              (d (cond ((and xn yn) 0.0) ((or xn yn) 1.0e30) (t (f64/ (fabs (f64- x y)) (f64+ 1.0 (fabs y)))))))
+              (d (cond ((and xn yn) 0.0) ((or xn yn) 1.0e30) (t (f64/ (f64-abs (f64- x y)) (f64+ 1.0 (f64-abs y)))))))
          (max-rel a b (fx+ i 1) (if (f64> d best) d best))))))
-
-;; Number of NaN entries.
-(def- nans ((a f32-vec) (i i64) (acc i64)) -> i64
-  (if (fx>= i (f32-vec-len a)) acc
-    (nans a (fx+ i 1) (if (f64= (f64 (f32-vec-ref a i)) (f64 (f32-vec-ref a i))) acc (fx+ acc 1)))))
 
 ;; Total rows of a case.
 (def- total-l ((c Case)) -> i64
@@ -500,14 +477,6 @@
 (def- zero-rows ((a f32-vec) (i i64) (n i64)) -> bool
   (cond ((fx>= i n) t) ((not (f64= (f64 (f32-vec-ref a i)) 0.0)) nil) (t (zero-rows a (fx+ i 1) n))))
 
-;; Reads integer key=value from a PLAN_INFO payload, or -1.
-(def- field ((payload str) (key str)) -> i64
-  (let* ((kw (cat key "=")) (i (string-find payload kw 0)))
-    (if (fx< i 0) -1
-      (let* ((st (fx+ i (len kw))) (j (string-find payload " " st))
-             (v (s/parse-int-strict (sub payload st (if (fx< j 0) (len payload) j)))))
-        (if (null v) -1 v)))))
-
 ;; HSTU_ATTN_FWD + HSTU_ATTN_BWD plan over plan inputs q k v offs bias dO; returns the plan id.
 (def- plan! ((sess rt/RtSession) (c Case) (tl i64)) -> i64 (!io !fs !net !try)
   (let ((dims (cat (str (case-b c)) " " (str tl) " " (str (case-h c)) " " (str (case-d c)) " " (str (case-s c)) " "
@@ -600,15 +569,11 @@
     (check (cat "live suite: " (str (at r 1))) (eq (at r 0) 'ok))
     (if (null abin) t (print "[PASS] the fast daemon above was the ASan + UBSan build"))))
 
-;; True when flag appears in argv.
-(def- has-flag ((argv (list str)) (flag str)) -> bool
-  (cond ((null argv) nil) ((equal (car argv) flag) t) (t (has-flag (cdr argv) flag))))
-
 ;; Runs the gates with scratch cleanup even on a failing assertion.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((dir (sh/mktemp-dir "alien-cr6-hstu"))
          (live (equal (sh/getenv-or "ALIEN_ML_HSTU_FAST_GPU" "0") "1"))
-         (asan (or (has-flag (sys-argv) "--asan") (equal (sh/getenv-or "ALIEN_ML_HSTU_FAST_ASAN" "0") "1")))
+         (asan (or (cli-has (sys-argv) "--asan") (equal (sh/getenv-or "ALIEN_ML_HSTU_FAST_ASAN" "0") "1")))
          (r (xa-try (lambda ()
                       (ptx-gate! dir)
                       (cache-gate! dir live)

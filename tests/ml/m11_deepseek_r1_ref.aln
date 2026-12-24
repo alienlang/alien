@@ -9,6 +9,7 @@
 (import ml.num :as num)
 (import m11_ref_common :as rc)
 (import m11_ref_math :as rm)
+(import ml_root_pure_helpers :only (copy-row get-row has-flag? i32v-json opt-val row-f64s row-i32s slice-gu sort-f64s vec-add))
 
 ;; Builds header specs for one expert's 3 compressed-tensors projections (9 tensors).
 (def- exp-specs ((p str) (e i64) (ni i64) (d i64)) -> (list any)
@@ -128,12 +129,6 @@
     (cons w rng)
     (let ((s (put-layer! w rng l dense))) (put-layers! (car s) (cdr s) (fx+ l 1) nl dense))))
 
-;; Formats i32-vec as JSON integer array string.
-(def- i32v-json ((v i32-vec) (i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n)
-    (cat "[" (string-join (reverse acc) ",") "]")
-    (i32v-json v (fx+ i 1) n (cons (str (i32-vec-ref v i)) acc))))
-
 ;; Builds DeepSeek-V3 synthetic config.json text.
 (def- ds-config-json ((dense bool)) -> str
   (let ((nl (if dense "2" "3")) (fk (if dense "2" "1")))
@@ -178,35 +173,17 @@
     (let (((out1 !f64-vec) (copy-row emb (fx* (car ids) d) out (fx* r d) 0 d)))
       (gather-emb emb (cdr ids) d out1 (fx+ r 1)))))
 
-;; Copies d elements from src[soff..] into dst[doff..].
-(def- copy-row ((src f64-vec) (soff i64) (dst !f64-vec) (doff i64) (j i64) (d i64)) -> !f64-vec
-  (if (fx>= j d) dst (copy-row src soff (f64-vec-set dst (fx+ doff j) (f64-vec-ref src (fx+ soff j))) doff (fx+ j 1) d)))
-
 ;; Extracts slice [0..512) of each row of kva[S, 576] -> f64-vec[S*512].
 (def- slice-ckv ((kva f64-vec) (out !f64-vec) (r i64) (s0 i64)) -> f64-vec
   (if (fx>= r s0) out
     (let (((out1 !f64-vec) (copy-row kva (fx* r 576) out (fx* r 512) 0 512)))
       (slice-ckv kva out1 (fx+ r 1) s0))))
 
-;; Elementwise sum a + b into fresh f64-vec.
-(def- vec-add-loop ((a f64-vec) (b f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
-  (if (fx>= i n) out
-    (vec-add-loop a b (f64-vec-set out i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) (fx+ i 1) n)))
-
-;; Adds two equal-length f64-vecs.
-(def- vec-add ((a f64-vec) (b f64-vec)) -> f64-vec
-  (let* ((n (f64-vec-len a)) ((ob !f64-vec) (f64-vec-make n 0.0)))
-    (vec-add-loop a b ob 0 n)))
-
 ;; Accumulates wt * y[0..d) into dst[row*d .. (row+1)*d).
 (def- axpy-row! ((dst !f64-vec) (y f64-vec) (doff i64) (wt f64) (j i64) (d i64)) -> !f64-vec
   (if (fx>= j d) dst
     (let ((v (f64+ (f64-vec-ref dst (fx+ doff j)) (f64* wt (f64-vec-ref y j)))))
       (axpy-row! (f64-vec-set dst (fx+ doff j) v) y doff wt (fx+ j 1) d))))
-
-;; Extracts row r of x[S, D] into f64-vec[D].
-(def- get-row ((x f64-vec) (r i64) (d i64)) -> f64-vec
-  (let (((b !f64-vec) (f64-vec-make d 0.0))) (copy-row x (fx* r d) b 0 0 d)))
 
 ;; Loads or fetches cached dequantized expert (wg wu wd) from checkpoint ck.
 (def- get-ds-expert ((ck any) (cache (map i64 any)) (p str) (e i64) (ni i64) (d i64)) -> any (!fs !fs-ro)
@@ -402,14 +379,6 @@
                 " ref_logit_scale=" (str (rm/max-abs-vec ref)) rtxt))
     (if ok 0 1)))
 
-;; Extracts rows [i0, i0+n) of gate[ni, d] concatenated with rows [i0, i0+n) of up[ni, d].
-(def- slice-gu ((g f64-vec) (u f64-vec) (i0 i64) (n i64) (d i64) (out !f64-vec) (r i64)) -> f64-vec
-  (if (fx>= r n)
-    out
-    (let* (((o1 !f64-vec) (copy-row g (fx* (fx+ i0 r) d) out (fx* r d) 0 d))
-           ((o2 !f64-vec) (copy-row u (fx* (fx+ i0 r) d) o1 (fx* (fx+ n r) d) 0 d)))
-      (slice-gu g u i0 n d o2 (fx+ r 1)))))
-
 ;; Extracts columns [i0, i0+n) of down[d, ni].
 (def- slice-dn ((dn f64-vec) (d i64) (ni i64) (i0 i64) (n i64) (out !f64-vec) (r i64)) -> f64-vec
   (if (fx>= r d)
@@ -475,22 +444,6 @@
     (print "DS_REF ROUTER_MADE 64x256")
     0))
 
-;; Inserts f64 ascending for comparing sorted weight lists.
-(def- ins-asc ((x f64) (xs (list f64))) -> (list f64)
-  (cond ((null xs) (list x)) ((not (f64> x (car xs))) (cons x xs)) (t (cons (car xs) (ins-asc x (cdr xs))))))
-
-;; Sorts a list of f64 ascending.
-(def- sort-f64s ((xs (list f64)) (acc (list f64))) -> (list f64)
-  (if (null xs) acc (sort-f64s (cdr xs) (ins-asc (car xs) acc))))
-
-;; Reads k elements of i32-vec starting at base into list.
-(def- row-i32s ((v i32-vec) (base i64) (j i64) (k i64) (acc (list i64))) -> (list i64)
-  (if (fx>= j k) (reverse acc) (row-i32s v base (fx+ j 1) k (cons (i32-vec-ref v (fx+ base j)) acc))))
-
-;; Reads k elements of f64-vec starting at base into list.
-(def- row-f64s ((v f64-vec) (base i64) (j i64) (k i64) (acc (list f64))) -> (list f64)
-  (if (fx>= j k) (reverse acc) (row-f64s v base (fx+ j 1) k (cons (f64-vec-ref v (fx+ base j)) acc))))
-
 ;; Max abs diff between two equal-length f64 lists.
 (def- list-mad ((a (list f64)) (b (list f64)) (mx f64)) -> f64
   (if (null a) mx
@@ -527,16 +480,6 @@
     (print (cat "DS_REF ROUTER rows=64 experts=256 groups=8 topk_group=4 top8_agree="
                 (if (car res) "True" "False") " weight_max_err=" (str (cdr res))))
     (if ok 0 1)))
-
-;; Looks up optional `--flag val` in argv list.
-(def- opt-val ((xs (list str)) (flag str) (dflt str)) -> str
-  (cond ((null xs) dflt)
-        ((equal (car xs) flag) (if (null (cdr xs)) dflt (car (cdr xs))))
-        (t (opt-val (cdr xs) flag dflt))))
-
-;; True iff flag appears in argv list.
-(def- has-flag? ((xs (list str)) (flag str)) -> bool
-  (cond ((null xs) nil) ((equal (car xs) flag) t) (t (has-flag? (cdr xs) flag))))
 
 ;; Entrypoint dispatching all 7 DeepSeek-R1 reference subcommands.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)

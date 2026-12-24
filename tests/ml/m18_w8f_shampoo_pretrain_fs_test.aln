@@ -27,34 +27,13 @@
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
+(import ml_root_effect_helpers :only (find-bin))
+(import ml_root_pure_helpers :only (patch-byte read-cstr syms-to-map u16-le u32-le))
+(import ml_root_str_effect_helpers :only (darwin-host? file-loc))
 
 ;; Fails closed with label when cond is false.
 (def- check! ((label str) (ok bool)) -> bool !io
   (if ok t (error (cat "m18_w8f_shampoo_pretrain_fs_test FAIL: " label))))
-
-;; Resolves a host binary from build/ or PATH.
-(def- find-bin ((local-path str) (name str)) -> str (!fs-ro !exec)
-  (cond
-    ((sh/exec-p local-path) local-path)
-    ((not (null (sh/which name))) (str (sh/which name)))
-    (t local-path)))
-
-;; True iff running on macOS/Darwin.
-(def- darwin-host? () -> bool !exec
-  (let ((r (sh/exec-cmd (list "uname" "-s") "")))
-    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Darwin"))))
-
-;; Counts lines in a file.
-(def- file-loc ((path str)) -> i64 !fs-ro
-  (let* ((txt (read-file path)) (n (len txt)))
-    (if (fx= n 0) 0 (length (s/split-lines txt)))))
-
-;; Overflow-safe little-endian binary readers (never truncate bit 63).
-(def- u16-le ((b str) (off i64)) -> i64
-  (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
-
-(def- u32-le ((b str) (off i64)) -> i64
-  (fxor (u16-le b off) (fxshl (u16-le b (fx+ off 2)) 16)))
 
 ;; True iff the 64-bit LE word at b[off..off+8) is non-zero (checks both u32 halves).
 (def- rd-u64-nz ((b str) (off i64)) -> bool
@@ -67,12 +46,6 @@
       -1
       (let ((v (fxor lo (fxshl hi 32))))
         (if (or (fx< v 0) (fx> v lim)) -1 v)))))
-
-(def- read-cstr-end ((b str) (off i64) (lim i64)) -> i64
-  (if (or (fx>= off lim) (fx= (byte b off) 0)) off (read-cstr-end b (fx+ off 1) lim)))
-
-(def- read-cstr ((b str) (off i64) (lim i64)) -> str
-  (if (or (fx< off 0) (fx>= off lim)) "" (sub b off (read-cstr-end b off lim))))
 
 ;; Strips optional leading Mach-O '_' from a symbol name.
 (def- strip-sym-lead ((nm str)) -> str
@@ -364,9 +337,6 @@
 ;; Binary Mutation Helpers & 42 Negative Mutated-Object Parser Self-Tests
 ;; ---------------------------------------------------------------------------
 
-(def- patch-byte ((b str) (idx i64) (val i64)) -> str
-  (bytes-concat (list (sub b 0 idx) (bytes-byte (fxand val 255)) (sub b (fx+ idx 1) (len b)))))
-
 (def- patch-u16 ((b str) (idx i64) (val i64)) -> str
   (patch-byte (patch-byte b idx val) (fx+ idx 1) (fxshr val 8)))
 
@@ -550,9 +520,6 @@
                       (and (fx>= so 0) (fx>= ns 0) (fx<= ns (fx/ (fx- n so) 16))
                            (fx>= sto 0) (fx> sts 0) (fx<= sts (fx- n sto))))))
     (macho64-walk-filter b so ns sto (fx+ sto sts) want-und 0 nil)))
-
-(def- syms-to-map ((xs (list str)) (m (map str bool))) -> (map str bool)
-  (if (null xs) m (syms-to-map (cdr xs) (put m (car xs) t))))
 
 (def- assert-all-present! ((lbl str) (want (list str)) (have (map str bool))) -> bool !io
   (if (null want) t

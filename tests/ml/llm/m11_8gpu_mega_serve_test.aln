@@ -27,6 +27,7 @@
 (import ml.llama3_70b_tp4 :as l3)
 (import ml.qwen3_serve :as q3)
 (import ml.qwen3_tp8 :as q8)
+(import ml_llm_pure_helpers :only (int-strs mem-i64 opt))
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers
@@ -40,12 +41,6 @@
 (def- check ((label str) (passed bool)) -> bool
   (if passed t (error (cat "FAILED: " label))))
 
-;; Value after `key`, or `fallback`.
-(def- opt ((args (list str)) (key str) (fallback str)) -> str
-  (cond ((null args) fallback)
-        ((equal (car args) key) (if (null (cdr args)) (error (cat "missing value for " key)) (car (cdr args))))
-        (t (opt (cdr args) key fallback))))
-
 ;; Strict integer in [lo, hi].
 (def- req-int ((label str) (v str) (lo i64) (hi i64)) -> i64
   (let ((n (s/parse-int-strict v)))
@@ -56,17 +51,9 @@
   (let ((n (s/parse-int-strict (get-or (must "info" (rt/rt-info sess)) key ""))))
     (if (null n) (error (cat "INFO field missing " key)) n)))
 
-;; Decimal strings of xs.
-(def- int-strs ((xs (list i64)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (int-strs (cdr xs) (cons (str (car xs)) acc))))
-
 ;; Every lane of v as decimals (vocabulary order).
 (def- f32-strs ((v f32-vec) (i i64) (acc (list str))) -> (list str)
   (if (fx< i 0) acc (f32-strs v (fx- i 1) (cons (str (f32-vec-ref v i)) acc))))
-
-;; True when x is an element of xs.
-(def- member-p ((x i64) (xs (list i64))) -> bool
-  (cond ((null xs) nil) ((fx= x (car xs)) t) (t (member-p x (cdr xs)))))
 
 ;; Absolute value.
 (def- fabs1 ((x f64)) -> f64
@@ -371,7 +358,7 @@
     (q8/q8-model-free! sess md)
     (emit dir (cat "live235-" (str rank) ".txt") (string-join (int-strs ids nil) " "))
     (check (cat "live Qwen3-235B-A22B TP=8 / EP x TP answers Paris (" (string-join (int-strs ids nil) " ") ")")
-           (or (member-p 12095 ids) (member-p 59604 ids)))
+           (or (mem-i64 12095 ids) (mem-i64 59604 ids)))
     (if (fx= rank 0) (print (cat "[PASS] live Qwen3-235B-A22B TP=8 / EP 2 x TP 4: load " (str (q8/q8model-load-ms md)) " ms, ids "
                                  (string-join (int-strs ids nil) " "))) nil)
     (check-no-leaks sess "live 235B")))

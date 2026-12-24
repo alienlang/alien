@@ -20,6 +20,8 @@
 (import ml.bin_codec :as bc)
 (import ml.runtime :as rt)
 (import ml_gpu_test_helpers :only (det-f32))
+(import ml_gpu_bin_codec_pure_helpers :only (bit-eq-f32-lp round-f32))
+(import ml_gpu_pure_helpers :only (count-sub finite-p))
 
 ;; Fail immediately with message if cond is nil.
 (def- assert-true ((msg str) (cond bool)) -> bool
@@ -36,10 +38,6 @@
 ;; Map key list to positional PLAN_CREATE input references "p:0", "p:1", ...
 (def- param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
   (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
-
-;; True when f64 value is finite (not NaN and not +/-Inf).
-(def- finite-p ((x f64)) -> bool
-  (and (f64= x x) (f64= (f64- x x) 0.0)))
 
 ;; FP64 exp(x) via scaling-and-squaring Taylor series (exact to ~1e-15 on [-90, 90]).
 (def- exp-taylor ((x f64) (k i64) (term f64) (acc f64)) -> f64
@@ -164,17 +162,9 @@
     (assert-true "max-norm-err len" (fx= n (f64-vec-len ref)))
     (max-norm-err-lp gpu ref 0 n 0.0)))
 
-;; Check bit-exact f32-vec equality across all elements.
-(def- bit-eq-lp ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
-  (cond
-    ((fx>= i n) t)
-    ((fx= (bc/f32-to-bits (f32-vec-ref a i)) (bc/f32-to-bits (f32-vec-ref b i)))
-     (bit-eq-lp a b (fx+ i 1) n))
-    (t nil)))
-
 ;; True iff two f32-vec values are bit-for-bit identical.
 (def- bit-eq-p ((a f32-vec) (b f32-vec)) -> bool
-  (and (fx= (f32-vec-len a) (f32-vec-len b)) (bit-eq-lp a b 0 (f32-vec-len a))))
+  (and (fx= (f32-vec-len a) (f32-vec-len b)) (bit-eq-f32-lp a b 0 (f32-vec-len a))))
 
 ;; True iff all integers in xs are pairwise distinct.
 (def- distinct-i64-p ((xs (list i64)) (seen (map i64 bool))) -> bool
@@ -182,11 +172,6 @@
     ((null xs) t)
     ((map-get-or seen (car xs) nil) nil)
     (t (distinct-i64-p (cdr xs) (put seen (car xs) t)))))
-
-;; Count occurrences of substring pat in hay.
-(def- count-sub ((hay str) (pat str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay pat pos)))
-    (if (fx< i 0) acc (count-sub hay pat (fx+ i (len pat)) (fx+ acc 1)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gates 1a / 1b / 1c (CPU Purity, Invariants, and 48-Compile ptxas -v Sweep)
@@ -613,8 +598,6 @@
 ;; ---------------------------------------------------------------------------
 
 (def- u32-m ((x i64)) -> i64 (fxand x 4294967295))
-
-(def- round-f32 ((x f64)) -> f64 (bc/bits-to-f32 (bc/f32-to-bits x)))
 
 (def- hex-parse-lp ((s0 str) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n) acc

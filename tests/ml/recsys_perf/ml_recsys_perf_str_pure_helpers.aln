@@ -1,0 +1,114 @@
+;; ML recsys_perf tests: shared typed pure helpers (deduplicated from sibling suites).
+(module ml_recsys_perf_str_pure_helpers
+  (export
+    any-contains-p any-line-contains-p code-of count-prefix count-sub field first-line g-trim-all g-val
+    has-code-dyn-p line-index median-us no-nonzero-stack-or-spill pattern ptx-for-arch reg-of shq vec-base)
+
+  (import str :as s)
+  (import ml_recsys_perf_pure_helpers :only (pattern-bytes to-f64s))
+
+  ;; True iff any wire line in ops contains substring sub.
+  (def any-contains-p ((ops (list str)) (sub str)) -> bool
+    (cond
+      ((null ops) nil)
+      ((s/contains (car ops) sub) t)
+      (t (any-contains-p (cdr ops) sub))))
+
+  ;; True when any line in xs contains needle.
+  (def any-line-contains-p ((xs (list str)) (needle str)) -> bool
+    (and (not (null xs)) (or (s/contains (car xs) needle) (any-line-contains-p (cdr xs) needle))))
+
+  ;; True when s contains any of pats.
+  (def- any-sub ((s str) (pats (list str))) -> bool
+    (cond ((null pats) nil) ((s/contains s (car pats)) t) (t (any-sub s (cdr pats)))))
+
+  ;; Tail helper for code-of.
+  (def- code-lines ((ls (list str)) (acc (list str))) -> (list str)
+    (cond ((null ls) (reverse acc)) ((s/starts-with (s/trim (car ls)) ";") (code-lines (cdr ls) acc)) (t (code-lines (cdr ls) (cons (car ls) acc)))))
+
+  ;; Strips comment lines from source text.
+  (def code-of ((src str)) -> str
+    (string-join (code-lines (s/split-lines src) nil) "\n"))
+
+  ;; Number of lines starting with prefix.
+  (def count-prefix ((ls (list str)) (pre str) (acc i64)) -> i64
+    (if (null ls) acc (count-prefix (cdr ls) pre (if (s/starts-with (car ls) pre) (fx+ acc 1) acc))))
+
+  ;; Counts occurrences of needle in hay.
+  (def count-sub ((hay str) (needle str) (pos i64) (n i64)) -> i64
+    (let ((i (string-find hay needle pos)))
+      (if (or (fx< i 0) (fx= (len needle) 0)) n (count-sub hay needle (fx+ i (len needle)) (fx+ n 1)))))
+
+  ;; Reads integer key=value from a PLAN_INFO payload, or -1.
+  (def field ((payload str) (key str)) -> i64
+    (let* ((kw (cat key "=")) (i (string-find payload kw 0)))
+      (if (fx< i 0) -1
+        (let* ((st (fx+ i (len kw))) (j (string-find payload " " st))
+               (v (s/parse-int-strict (sub payload st (if (fx< j 0) (len payload) j)))))
+          (if (null v) -1 v)))))
+
+  ;; Index of the first line of ls containing any of pats, or -1.
+  (def first-line ((ls (list str)) (pats (list str)) (i i64)) -> i64
+    (cond ((null ls) -1) ((any-sub (car ls) pats) i) (t (first-line (cdr ls) pats (fx+ i 1)))))
+
+  ;; Trims a list of strings in order.
+  (def g-trim-all ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (g-trim-all (cdr xs) (cons (s/trim (car xs)) acc))))
+
+  ;; Value of operand x in guard state m: a register or special register (unset reads 0) or a decimal immediate.
+  (def g-val ((m (map str i64)) (x str)) -> i64
+    (if (fx= (byte x 0) 37) (get-or m x 0) (s/parse-int-strict x)))
+
+  ;; True if any non-comment line of txt contains "!dyn".
+  (def has-code-dyn-p ((lines (list str))) -> bool
+    (if (null lines) nil
+      (let ((ln (s/trim (car lines))))
+        (if (and (fx> (len ln) 0) (not (s/starts-with ln ";")) (s/contains ln "!dyn"))
+          t
+          (has-code-dyn-p (cdr lines))))))
+
+  ;; Index of the first line of ls containing needle (counting from i), or -1.
+  (def line-index ((ls (list str)) (needle str) (i i64)) -> i64
+    (cond ((null ls) -1)
+          ((s/contains (car ls) needle) i)
+          (t (line-index (cdr ls) needle (fx+ i 1)))))
+
+  ;; Median of ns samples in microseconds.
+  (def median-us ((xs (list i64))) -> f64
+    (let ((v (s/sort-f64s (to-f64s xs nil)))) (if (null v) 0.0 (f64/ (nth (fx/ (length v) 2) v) 1000.0))))
+
+  ;; True when every stack/spill line in ptxas -v output reports 0 bytes.
+  (def no-nonzero-stack-or-spill ((ls (list str))) -> bool
+    (cond
+      ((null ls) t)
+      ((and (s/contains (car ls) "bytes stack frame")
+            (not (s/contains (car ls) "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")))
+       nil)
+      (t (no-nonzero-stack-or-spill (cdr ls)))))
+
+  ;; Deterministic bytes that differ per seed and position (every byte value appears).
+  (def pattern ((n i64) (seed i64)) -> str
+    (let ((block (bytes-concat (pattern-bytes 0 seed nil))))
+      (sub (s/repeat block (fx+ 1 (fx/ n 251))) 0 n)))
+
+  ;; Rewrites .target sm_80 -> .target sm_90 for native sm_90/sm_100 compilation.
+  (def ptx-for-arch ((ptx str) (arch str)) -> str
+    (if (or (equal arch "sm_90") (equal arch "sm_100"))
+      (s/replace-all (s/replace-all ptx ".version 7.4" ".version 8.0") ".target sm_80" ".target sm_90")
+      ptx))
+
+  ;; Destination register of instruction line l ("  op %reg, ...").
+  (def reg-of ((l str)) -> str
+    (sub l (s/index-of l "%") (s/index-of l ",")))
+
+  ;; Single-quoted shell word.
+  (def shq ((x str)) -> str
+    (cat "'" (s/replace-all x "'" "'\"'\"'") "'"))
+
+  ;; Base register addressed by the vector access after rev (its preceding lines, nearest first): the operand of the
+  ;; nearest "add.u64 <ar>, <ar>, <base>" step of address register ar.
+  (def vec-base ((rev (list str)) (ar str)) -> str
+    (let ((pfx (cat "  add.u64 " ar ", " ar ", ")))
+      (cond ((null rev) "")
+            ((s/starts-with (car rev) pfx) (sub (car rev) (len pfx) (fx- (len (car rev)) 1)))
+            (t (vec-base (cdr rev) ar))))))

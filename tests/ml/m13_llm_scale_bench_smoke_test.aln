@@ -26,14 +26,11 @@
 (import ml.sampling :as samp)
 (import ml.infer_model :as mdl)
 (import ml.infer_engine :as eng)
+(import ml_root_pure_helpers :only (abs-f64 assert-true))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and pure helpers
 ;; ---------------------------------------------------------------------------
-
-;; Raises an error with label when cond-val is false.
-(def- assert-true ((label str) (cond-val bool)) -> bool
-  (if cond-val t (error (cat "ASSERTION FAILED: " label))))
 
 ;; Unwraps an (ok . val) pair or raises with label.
 (def- assert-ok ((label str) (res any)) -> any
@@ -46,10 +43,6 @@
   (if (equal expected actual) t
     (error (cat "ASSERTION FAILED (" label "): expected "
                 (format-sexp expected) " got " (format-sexp actual)))))
-
-;; Returns absolute value of f64.
-(def- abs-f64 ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Asserts daemon active_handles equals want.
 (def- assert-active-handles! ((label str) (sess rt/RtSession) (want i64)) -> bool (!io !net !try)

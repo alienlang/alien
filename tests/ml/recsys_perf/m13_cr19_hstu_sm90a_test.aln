@@ -23,6 +23,10 @@
 (import ml.cuda_hstu_sm90a :as h90)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :only (count-sub fails-p fill-f32! strip-comments))
+(import ml_recsys_perf_math_pure_helpers :only (my-sqrt rel-l2 silu64))
+(import ml_recsys_perf_pure_helpers :only (dot-f64 lw-f32 pair-u64-and pair-u64-or pair-u64-shl parse-ptxas-regs ref-e4m3-decode u64-add u64-eq u64-lt u64-mk u64-mul32 u64-of))
+(import ml_recsys_perf_str_pure_helpers :only (g-trim-all))
 
 ;; Aborts with a descriptive message when pass is nil.
 (def- check ((label str) (pass bool)) -> bool
@@ -33,55 +37,9 @@
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
     (error (cat "m13_cr19_hstu_sm90a_test " label ": " (format-sexp r)))))
 
-;; Counts non-overlapping occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
-
-;; True when thunk raises an error.
-(def- fails-p ((thunk (fn () any))) -> bool !try
-  (eq (at (xa-try thunk) 0) 'err))
-
-;; Strips ; comments from source lines.
-(def- strip-comments ((lines (list str)) (acc (list str))) -> str
-  (if (null lines) (string-join (reverse acc) "\n")
-    (let* ((ln (car lines))
-           (i (string-find ln ";" 0))
-           (clean (if (fx< i 0) ln (sub ln 0 i))))
-      (strip-comments (cdr lines) (cons clean acc)))))
-
 ;; ---------------------------------------------------------------------------
 ;; Pure CPU FP64 Jagged Flash-HSTU Reference & FP8 Helpers
 ;; ---------------------------------------------------------------------------
-
-;; Deterministic LCG step.
-(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
-;; Fills v[i..n) with deterministic values in (-scale, scale).
-(def- fill-f32! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
-  (if (fx>= i n) v
-    (let* ((nx (lcg seed))
-           (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0))
-           ((v1 !f32-vec) (put v i (f64* scale u))))
-      (fill-f32! v1 (fx+ i 1) n nx scale))))
-
-;; Positive f64 square root via ml.math_pure/rsqrt.
-(def- my-sqrt ((x f64)) -> f64 (if (not (f64> x 0.0)) 0.0 (f64/ 1.0 (mp/rsqrt x))))
-
-;; FP64 SiLU(x) = x / (1 + exp(-x)).
-(def- silu64 ((x f64)) -> f64 (f64/ x (f64+ 1.0 (mp/exp (f64- 0.0 x)))))
-
-;; Relative L2 error between f32-vec a and f64-vec ref over [0, n).
-(def- rel-l2 ((a f32-vec) (ref f64-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
-  (if (fx>= i n)
-    (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
-    (let* ((rv (at ref i)) (df (f64- (at a i) rv)))
-      (rel-l2 a ref (fx+ i 1) n (f64+ d2 (f64* df df)) (f64+ r2 (f64* rv rv))))))
-
-;; FP64 dot product of q[qo..qo+d) and k[ko..ko+d).
-(def- dot-f64 ((q f32-vec) (qo i64) (k f32-vec) (ko i64) (i i64) (d i64) (acc f64)) -> f64
-  (if (fx>= i d) acc
-    (dot-f64 q qo k ko (fx+ i 1) d (f64+ acc (f64* (at q (fx+ qo i)) (at k (fx+ ko i)))))))
 
 ;; Accumulates out[oo..oo+d) += p * v[vo..vo+d).
 (def- axpy-f64! ((out !f64-vec) (oo i64) (p f64) (v f32-vec) (vo i64) (i i64) (d i64)) -> !f64-vec
@@ -116,22 +74,6 @@
            (ref-hstu-loop q k v offs b h d bi (fx+ hi 1) 0 causal scale inv-norm out)
            (let (((o1 !f64-vec) (ref-hstu-k-loop q k v s0 slen h hi d qp 0 causal scale inv-norm out)))
              (ref-hstu-loop q k v offs b h d bi hi (fx+ qp 1) causal scale inv-norm o1)))))))
-
-;; Computes 2^k in FP64 for small integer exponent k.
-(def- pow2-f64 ((k i64)) -> f64
-  (cond ((fx= k 0) 1.0)
-        ((fx> k 0) (f64* 2.0 (pow2-f64 (fx- k 1))))
-        (t (f64* 0.5 (pow2-f64 (fx+ k 1))))))
-
-;; Exact OCP FP8 E4M3FN byte decode to FP64.
-(def- ref-e4m3-decode ((b i64)) -> f64
-  (let* ((sgn (fxand (fxshr b 7) 1))
-         (exp (fxand (fxshr b 3) 15))
-         (man (fxand b 7))
-         (mag (cond ((and (fx= exp 15) (fx= man 7)) 0.0)
-                    ((fx= exp 0) (f64* (f64 man) (pow2-f64 -9)))
-                    (t (f64* (f64+ 1.0 (f64/ (f64 man) 8.0)) (pow2-f64 (fx- exp 7)))))))
-    (if (fx= sgn 1) (f64- 0.0 mag) mag)))
 
 ;; Finds nearest finite OCP E4M3FN code for non-negative value v.
 (def- ref-e4m3-best ((v f64) (code i64) (best-c i64) (best-d f64)) -> i64
@@ -345,14 +287,6 @@
           ((sh/exec-p (cat "/usr/local/cuda/bin/" name)) (cat "/usr/local/cuda/bin/" name))
           (t ""))))
 
-;; Parses integer after "Used " in ptxas -v output, or -1 if absent.
-(def- parse-ptxas-regs ((txt str)) -> i64
-  (let ((i (string-find txt "Used " 0)))
-    (if (fx< i 0) -1
-      (let* ((st (fx+ i 5))
-             (sp (string-find txt " " st)))
-        (if (fx< sp 0) -1 (int (sub txt st sp)))))))
-
 ;; Register ceiling per Hopper Flash-HSTU kernel (prevents spill/occupancy regressions across ptxas).
 (def- hstu-reg-cap ((nm str)) -> i64
   (cond
@@ -423,58 +357,12 @@
 ;; Gate 1e: Pure GPU-Free Semantic PTX Guard & SiLU Evaluator
 ;; ---------------------------------------------------------------------------
 
-;; Exact 64-bit unsigned integer represented as (hi32 . lo32) fixnum pair.
-(def- u64-mk ((hi i64) (lo i64)) -> (pair i64 i64)
-  (cons (fxand hi 4294967295) (fxand lo 4294967295)))
-
-;; Converts non-negative fixnum x into a (hi32 . lo32) u64 pair.
-(def- u64-of ((x i64)) -> (pair i64 i64)
-  (u64-mk (fxshr x 32) x))
-
-;; Adds two (hi32 . lo32) u64 pairs modulo 2^64.
-(def- u64-add ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
-  (let* ((lo (fx+ (cdr a) (cdr b)))
-         (c (fxshr lo 32)))
-    (u64-mk (fx+ (fx+ (car a) (car b)) c) lo)))
-
-;; Shifts (hi32 . lo32) left by k bits (0 <= k < 32).
-(def- pair-u64-shl ((a (pair i64 i64)) (k i64)) -> (pair i64 i64)
-  (if (fx= k 0) a
-    (u64-mk (fxor (fxshl (car a) k) (fxshr (cdr a) (fx- 32 k))) (fxshl (cdr a) k))))
-
 ;; Shifts (hi32 . lo32) right logically by k bits (0 <= k < 64).
 (def- pair-u64-shr ((a (pair i64 i64)) (k i64)) -> (pair i64 i64)
   (cond
     ((fx= k 0) a)
     ((fx>= k 32) (u64-mk 0 (fxshr (car a) (fx- k 32))))
     (t (u64-mk (fxshr (car a) k) (fxor (fxshr (cdr a) k) (fxshl (car a) (fx- 32 k)))))))
-
-;; Bitwise OR/AND and unsigned comparisons on (hi32 . lo32) u64 pairs.
-(def- pair-u64-or ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
-  (u64-mk (fxor (car a) (car b)) (fxor (cdr a) (cdr b))))
-
-;; Bitwise AND on (hi32 . lo32) u64 pairs.
-(def- pair-u64-and ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
-  (u64-mk (fxand (car a) (car b)) (fxand (cdr a) (cdr b))))
-
-;; Unsigned equality on (hi32 . lo32) u64 pairs.
-(def- u64-eq ((a (pair i64 i64)) (b (pair i64 i64))) -> bool
-  (and (fx= (car a) (car b)) (fx= (cdr a) (cdr b))))
-
-;; Unsigned less-than on (hi32 . lo32) u64 pairs.
-(def- u64-lt ((a (pair i64 i64)) (b (pair i64 i64))) -> bool
-  (or (fx< (car a) (car b)) (and (fx= (car a) (car b)) (fx< (cdr a) (cdr b)))))
-
-;; Multiplies two 32-bit unsigned ints into a 64-bit (hi32 . lo32) pair.
-(def- u64-mul32 ((a i64) (b i64)) -> (pair i64 i64)
-  (let* ((a0 (fxand a 65535)) (a1 (fxand (fxshr a 16) 65535))
-         (b0 (fxand b 65535)) (b1 (fxand (fxshr b 16) 65535))
-         (p0 (fx* a0 b0))
-         (pm (fx+ (fx* a0 b1) (fx* a1 b0)))
-         (p2 (fx* a1 b1))
-         (lo (fx+ p0 (fxshl (fxand pm 65535) 16)))
-         (hi (fx+ (fx+ p2 (fxshr pm 16)) (fxshr lo 32))))
-    (u64-mk hi lo)))
 
 ;; Multiplies (hi32 . lo32) a by small u32 factor b (mod 2^64).
 (def- u64-mul-lo ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
@@ -513,11 +401,7 @@
 
 ;; Splits operand list on commas and trims each token.
 (def- split-ops ((s str)) -> (list str)
-  (map-trim (s/split-str s ",") nil))
-
-;; Trims each string in xs.
-(def- map-trim ((xs (list str)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (map-trim (cdr xs) (cons (s/trim (car xs)) acc))))
+  (g-trim-all (s/split-str s ",") nil))
 
 ;; Signed 32-bit view of u32 value x.
 (def- u32->s32 ((x i64)) -> i64
@@ -674,13 +558,6 @@
          (rp0 (put (make-map) "%p_val" p-val)))
     (eval-silu-stmts stmts rf0 rp0)))
 
-;; Simulates f32 rounding/overflow for SiLU evaluator.
-(def- to-f32-sim ((x f64)) -> f64
-  (cond ((not (f64= x x)) x)
-        ((f64> x 3.4028234663852886e38) (f64/ 1.0 0.0))
-        ((f64< x -3.4028234663852886e38) (f64/ -1.0 0.0))
-        (t x)))
-
 ;; Steps emitted SiLU statements on f32 register map rf and pred map rp.
 (def- eval-silu-stmts ((stmts (list str)) (rf (map str f64)) (rp (map str bool))) -> f64
   (if (null stmts) (map-get-or rf "%f_p0" 0.0)
@@ -690,9 +567,9 @@
            (ops (split-ops (sub st (fx+ sp 1) (len st)))))
       (cond
         ((equal op "mul.rn.f32")
-         (eval-silu-stmts rest (put rf (at ops 0) (to-f32-sim (f64* (rd-f32 rf (at ops 1)) (rd-f32 rf (at ops 2))))) rp))
+         (eval-silu-stmts rest (put rf (at ops 0) (lw-f32 (f64* (rd-f32 rf (at ops 1)) (rd-f32 rf (at ops 2))))) rp))
         ((equal op "add.rn.f32")
-         (eval-silu-stmts rest (put rf (at ops 0) (to-f32-sim (f64+ (rd-f32 rf (at ops 1)) (rd-f32 rf (at ops 2))))) rp))
+         (eval-silu-stmts rest (put rf (at ops 0) (lw-f32 (f64+ (rd-f32 rf (at ops 1)) (rd-f32 rf (at ops 2))))) rp))
         ((equal op "setp.le.f32")
          (eval-silu-stmts rest rf (put rp (at ops 0) (cmp-f32 op (rd-f32 rf (at ops 1)) (rd-f32 rf (at ops 2))))))
         ((equal op "selp.f32")
@@ -703,13 +580,13 @@
                 (v (cond ((not (f64= a a)) a)
                          ((f64> a 128.0) (f64/ 1.0 0.0))
                          ((f64< a -150.0) 0.0)
-                         (t (to-f32-sim (mp/exp (f64* a 0.6931471805599453)))))))
+                         (t (lw-f32 (mp/exp (f64* a 0.6931471805599453)))))))
            (eval-silu-stmts rest (put rf (at ops 0) v) rp)))
         ((equal op "rcp.approx.f32")
          (let* ((a (rd-f32 rf (at ops 1)))
                 (v (cond ((not (f64= a a)) a)
                          ((not (f64= (f64- a a) 0.0)) 0.0)
-                         (t (to-f32-sim (f64/ 1.0 a))))))
+                         (t (lw-f32 (f64/ 1.0 a))))))
            (eval-silu-stmts rest (put rf (at ops 0) v) rp)))
         (t (error (cat "hstu-silu-sem: unsupported op " op)))))))
 

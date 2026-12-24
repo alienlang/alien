@@ -19,6 +19,7 @@
 (import str :as s)
 (import ml_recsys_test_helpers :only (count-sub cuda-masked-p gen-f32 lcg))
 (import ml_recsys_try_helpers :only (fails-p))
+(import ml_recsys_pure_helpers :only (dt-tol make-refs to-f64!))
 
 ;; Aborts with a descriptive message when pass is nil.
 (def- check ((label str) (pass bool)) -> bool
@@ -39,11 +40,6 @@
 
 (def- gen-mask ((n i64) (seed i64)) -> f32-vec
   (fill-mask! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 31))))
-
-;; Copies f32-vec to f64-vec.
-(def- to-f64! ((d !f64-vec) (src f32-vec) (i i64) (n i64)) -> !f64-vec
-  (if (fx>= i n) d
-    (let (((d1 !f64-vec) (put d i (at src i)))) (to-f64! d1 src (fx+ i 1) n))))
 
 (def- to-f64 ((src f32-vec)) -> f64-vec
   (to-f64! (f64-vec-make (len src) 0.0) src 0 (len src)))
@@ -83,9 +79,6 @@
     (check (cat "--caps none compile failed: " (at r 2)) (and (fx= (at r 0) 0) (s/contains (at r 1) "OK")))
     (print "[PASS] Gate 1a: ml.cuda_node_tree pure (--caps none, 0 dynamic effects, 0 bra.uni)")
     t))
-
-(def- make-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
-  (if (null ks) acc (make-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
 
 (def- make-fake-kids ((ks (list nt/NodeTreeKSpec)) (i i64) (acc (map str i64))) -> (map str i64)
   (if (null ks) acc (make-fake-kids (cdr ks) (fx+ i 1) (put acc (nt/nodetreekspec-name (car ks)) i))))
@@ -402,9 +395,6 @@
 ;; ---------------------------------------------------------------------------
 ;; GPU runtime helpers
 ;; ---------------------------------------------------------------------------
-
-(def- dt-tol ((dt sym)) -> f64
-  (cond ((eq dt 'f32) 1e-4) ((eq dt 'f16) 2e-2) (t 4e-2)))
 
 (def- live-handles ((sess rt/RtSession)) -> i64 (!io !net !try)
   (let* ((info (ok "INFO" (rt/rt-rpc sess "INFO")))

@@ -13,11 +13,8 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime_build :as rb)
-
-;; Resolves a repo-local tool under build/ or falls back to PATH.
-(def- find-tool ((name str)) -> str (!fs-ro !exec)
-  (let ((local (sh/path-join "build" name)))
-    (if (sh/exec-p local) local (or (sh/which name) name))))
+(import ml_ffi_test_helpers :only (find-tool))
+(import ml_ffi_pure_helpers :only (syms->map))
 
 ;; Raises a diagnostic error unless ok is true.
 (def- chk! ((msg str) (ok bool)) -> bool
@@ -57,10 +54,6 @@
       (chk! (cat "libalien_ml_rt.so leaked leaf symbol: " sym)
             (and (not (has dyn-set sym)) (not (has dyn-set (cat "_" sym)))))
       (assert-no-leaks! (cdr leaf-syms) dyn-set))))
-
-;; Builds a lookup map from a list of symbol names.
-(def- syms->map ((xs (list str)) (m (map str bool))) -> (map str bool)
-  (if (null xs) m (syms->map (cdr xs) (put m (car xs) t))))
 
 ;; Audits REQUIRED ext/ml/build/libalien_ml_rt.{so,dylib} against EVERY defined global symbol of all 5 leaf .o files.
 (def- audit-so-no-leaks! ((leaf-syms (list str))) -> bool (!io !fs-ro !exec)

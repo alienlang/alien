@@ -27,6 +27,7 @@
 (import ml.ops :as ops)
 (import ml.graph :as gr)
 (import ml.bpe :as bpe)
+(import ml_llm_pure_helpers :only (lcg))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers
@@ -515,15 +516,11 @@
 ;; BPE differential fuzz (train + encode + decode vs naive reference)
 ;; ---------------------------------------------------------------------------
 
-;; Advances a 31-bit LCG state.
-(def- rnd ((s i64)) -> i64
-  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
-
 ;; Draws an n-byte string over alphabet bytes, returning (seed . str).
 (def- rand-bytes ((seed i64) (n i64) (alpha (list i64)) (acc (list str))) -> (pair i64 str)
   (if (fx<= n 0)
     (cons seed (bytes-concat acc))
-    (let* ((s1 (rnd seed))
+    (let* ((s1 (lcg seed))
            (k (fxmod (fxshr s1 8) (length alpha))))
       (rand-bytes s1 (fx- n 1) alpha (cons (bytes-byte (nth k alpha)) acc)))))
 

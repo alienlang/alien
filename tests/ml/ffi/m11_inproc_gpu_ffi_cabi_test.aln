@@ -7,6 +7,7 @@
 
 (import str :as s)
 (import ml.runtime :as rt)
+(import ml_ffi_effect_helpers :only (fails))
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -98,9 +99,6 @@
       (print-err (cat "[FAIL] " what " (last_error=" (last-err) ")"))
       (ffi-write-i64 fp 0 (fx+ (ffi-read-i64-fx fp 0) 1))
       nil)))
-
-;; Reads failure count from fp.
-(def- fails ((fp int)) -> i64 !ffi (ffi-read-i64-fx fp 0))
 
 ;; Executes alien_ml_ffi_exec_cmd on Alien string cmd (supporting embedded NUL/CR/LF); returns (rc . resp).
 (def- exec-str! ((st int) (cmd str) (rcap i64)) -> (pair i64 str) !ffi

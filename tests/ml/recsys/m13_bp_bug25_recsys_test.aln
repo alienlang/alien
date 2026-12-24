@@ -26,15 +26,11 @@
 (import str :as s)
 (import ml_recsys_test_helpers :only (check legacy san-flags strict-flags tool))
 (import ml_recsys_runtime_helpers :only (rpc!))
+(import ml_recsys_str_pure_helpers :only (parse-i64!))
 
 ;; Prints one line to stdout.
 (def- say ((msg str)) -> any !io
   (print (cat msg "\n")))
-
-;; Parses a strict integer payload or raises.
-(def- parse-i64! ((v str)) -> i64
-  (let ((n (s/parse-int-strict (s/trim v))))
-    (if (null n) (error (cat "expected integer, got: " v)) n)))
 
 ;; Builds an f32-vec of n deterministic values ((i * mul) mod modulo - bias) * scale.
 (def- pattern-f32 ((n i64) (mul i64) (modulo i64) (bias i64) (scale f64)) -> f32-vec

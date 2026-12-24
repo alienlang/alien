@@ -9,6 +9,7 @@
 (import ml.num :as num)
 (import sh :as sh)
 (import str :as s)
+(import ml_recsys_str_pure_helpers :only (sh-quote))
 
 ;; Fails the gate with its specific assertion label.
 (def- check ((ok bool) (label str)) -> bool
@@ -375,10 +376,6 @@
     (check (eq (at res 0) 'ok) (str (at res 1)))
     (at res 1)))
 
-;; Quotes the executable path as one shell word, even when it contains spaces or quotes.
-(def- shell-path ((path str)) -> str
-  (cat "'" (s/replace-all path "'" "'\"'\"'") "'"))
-
 ;; The test, not the caller's shell, enables graph capture. Scope overrides to this daemon only.
 (def- launcher ((dir str) (bin str) (mode sym)) -> str (!fs !try)
   (let* ((path (sh/path-join dir (cat "daemon-" (str mode))))
@@ -387,7 +384,7 @@
                     ((eq mode 'mma) "export ALIEN_ML_FP8_NATIVE=1 ALIEN_ML_FP8_LT=0\n")
                     (t "export ALIEN_ML_FP8_NATIVE=1\n"))))
     (check (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\n" fp8-env
-                                      "exec " (shell-path bin) " \"$@\"\n") 448) "write CUDA test launcher")
+                                      "exec " (sh-quote bin) " \"$@\"\n") 448) "write CUDA test launcher")
     path))
 
 ;; Distinguishes the two eager Lt launches from native MMA and tests guard failure under replay.

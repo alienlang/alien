@@ -18,10 +18,9 @@
 (import sh :as sh)
 (import str :as s)
 (import result :as r)
-
-;; Raise inside the suite's cleanup boundary with a precise failing invariant.
-(def- check ((good bool) (msg str)) -> bool
-  (if good t (error msg)))
+(import ml_common_helpers :only (lcg rnd-fill!))
+(import ml_recsys_perf_pure_helpers :only (check same-bytes?))
+(import ml_recsys_perf_str_pure_helpers :only (pattern))
 
 ;; Bridge the legacy runtime Result convention at the test boundary.
 (def- legacy ((value (pair sym any))) -> any
@@ -41,16 +40,6 @@
          (n (s/parse-int-strict (get-or info key ""))))
     (if (null n) (error (cat "missing counter " key)) n)))
 
-;; Deterministic bytes that differ per seed and position (a 251-byte prime period).
-(def- pattern ((n i64) (seed i64)) -> str
-  (let ((block (bytes-concat (pattern-bytes 0 seed nil))))
-    (sub (s/repeat block (fx+ 1 (fx/ n 251))) 0 n)))
-
-;; Build one 251-byte period.
-(def- pattern-bytes ((i i64) (seed i64) (acc (list str))) -> (list str)
-  (if (fx= i 251) (reverse acc)
-    (pattern-bytes (fx+ i 1) seed (cons (bytes-byte (fxand (fx+ (fx* i 37) seed) 255)) acc))))
-
 ;; A u8 tensor of n patterned bytes.
 (def- u8t ((n i64) (seed i64)) -> bulk/BulkTensor
   (bulk/make-bulktensor "u8" n (pattern n seed)))
@@ -66,13 +55,6 @@
     (and (fx= (bulk/arenaview-size v) n) (fx= (u8-vec-len got) n)
          (fx= (bytes-crc32c got 0 n) (bytes-crc32c raw 0 n))
          (or (fx> n 262144) (same-bytes? got raw 0 n)))))
-
-;; Byte-by-byte comparison loop.
-(def- same-bytes? ((a u8-vec) (b str) (i i64) (n i64)) -> bool
-  (cond
-    ((fx= i n) t)
-    ((not (fx= (u8-vec-ref a i) (byte b i))) nil)
-    (t (same-bytes? a b (fx+ i 1) n))))
 
 ;; Typed metadata and bytes of every view, in wire order.
 (def- views-match? ((xs (list bulk/BulkTensor)) (vs (list bulk/ArenaView)) (hs (list i64))) -> bool !fs-ro
@@ -340,19 +322,9 @@
 ;; Gate 4: live HSTU parity across ALIEN_ML_HSTU_FAST modes (CUDA)
 ;; ---------------------------------------------------------------------------
 
-;; LCG step for deterministic data.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
 ;; n f32 values in (-scale, scale).
 (def- rnd ((seed i64) (n i64) (scale f64)) -> f32-vec
   (rnd-fill! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 7)) scale))
-
-;; Tail loop of rnd.
-(def- rnd-fill! ((v !f32-vec) (i i64) (n i64) (x i64) (scale f64)) -> !f32-vec
-  (if (fx>= i n) v
-    (let (((v1 !f32-vec) (put v i (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0)))))
-      (rnd-fill! v1 (fx+ i 1) n (lcg x) scale))))
 
 ;; Prefix offsets of b sequences with lengths uniform in [1, s].
 (def- offs-fill! ((v !i64-vec) (i i64) (b i64) (s i64) (x i64) (acc i64)) -> !i64-vec

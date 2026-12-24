@@ -20,6 +20,7 @@
 (import ml.simt_sim :as sim)
 (import ml.bin_codec :as bc)
 (import ml_ffi_test_helpers :only (has? ptxas-has-arch? ptxas-info-body))
+(import ml_ffi_str_pure_helpers :only (rewrite-interp-body))
 
 ;; Fails the suite immediately with msg when cond-val is nil.
 (def- check! ((msg str) (cond-val bool)) -> bool !io
@@ -380,13 +381,6 @@
         (rewrite-interp-params (cdr ps) ptrs
           (cons (cat "    .param .u64 " nm "_len") (cons (cat "    .param .u64 " nm "_ptr") acc)))
         (rewrite-interp-params (cdr ps) ptrs (cons (cat "    .param ." ty " " nm) acc))))))
-
-;; Rewrites [p_<nm>] parameter loads in body to [p_<nm>_ptr] for pointer parameters in ptrs.
-(def- rewrite-interp-body ((body str) (ptrs (list str))) -> str
-  (if (null ptrs)
-    body
-    (let ((nm (car ptrs)))
-      (rewrite-interp-body (s/replace-all body (cat "[" nm "]") (cat "[" nm "_ptr]")) (cdr ptrs)))))
 
 ;; Finds an indexed entry record by kernel name.
 (def- find-entry ((recs (list (vec any))) (name str)) -> (vec any) !io

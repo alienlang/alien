@@ -21,22 +21,14 @@
 (import str :as st)
 (import sh :as sh)
 (import ml_llm_test_helpers :only (f64-abs))
+(import ml_llm_effect_helpers :only (find-ptxas))
+(import ml_llm_pure_helpers :only (count-sub-lp det-val has-sub-line-p param-refs))
 
 (def- assert-true ((msg str) (ok bool)) -> bool (if ok t (error (cat "m41 FAIL: " msg))))
 (def- unwrap ((who str) (r (pair sym any))) -> any (if (eq (car r) 'ok) (cdr r) (error (cat "m41 " who ": " (str (cdr r))))))
 (def- finite-p ((x f64)) -> bool (and (f64= x x) (f64< (f64-abs x) 1.0e30)))
 
-(def- count-sub-lp ((s str) (sub str) (pos i64) (acc i64)) -> i64
-  (let ((idx (string-find s sub pos))) (if (fx< idx 0) acc (count-sub-lp s sub (fx+ idx (len sub)) (fx+ acc 1)))))
 (def- count-sub ((s str) (sub str)) -> i64 (count-sub-lp s sub 0 0))
-
-(def- has-sub-line-p ((ls (list str)) (needle str)) -> bool
-  (cond ((null ls) nil) ((fx>= (string-find (car ls) needle 0) 0) t) (t (has-sub-line-p (cdr ls) needle))))
-
-(def- det-val ((i i64) (seed i64) (sc f64)) -> f64
-  (let* ((x (fxmod (fx+ (fx* i 1103515245) (fx* seed 12345)) 65536))
-         (u (f64- (f64* (f64 x) (f64/ 2.0 65536.0)) 1.0)))
-    (f64* u sc)))
 
 (def- det-f32-lp ((v !f32-vec) (i i64) (n i64) (seed i64) (sc f64)) -> f32-vec
   (if (fx>= i n) v (det-f32-lp (f32-vec-set v i (det-val i seed sc)) (fx+ i 1) n seed sc)))
@@ -254,15 +246,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Gate 1c: ptxas -v (40+4 compiles across sm_80/86/90/100, 0-warn/0-stack/0-spill + exact reg ceilings)
 ;; ---------------------------------------------------------------------------
-
-(def- find-ptxas () -> str (!io !fs-ro !exec)
-  (let* ((env-p (sh/getenv-or "PTXAS_BIN" "")) (p0 (sh/which "ptxas")))
-    (cond
-      ((and (fx> (len env-p) 0) (sh/exec-p env-p)) env-p)
-      ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
-      ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
-      ((and (not (null p0)) (sh/exec-p (str p0))) (str p0))
-      (t ""))))
 
 (def- parse-used-regs ((out str)) -> i64
   (let ((idx (string-find out "Used " 0)))
@@ -1148,9 +1131,6 @@
     (if (fx< pos 0) -1
       (let* ((s (fx+ pos 15)) (sp (string-find info " " s)) (e (if (fx< sp 0) (len info) sp)))
         (int (substring info s e))))))
-
-(def- param-refs ((ks (list str)) (idx i64) (acc (map str str))) -> (map str str)
-  (if (null ks) acc (param-refs (cdr ks) (fx+ idx 1) (put acc (car ks) (cat "p:" (str idx))))))
 
 ;; FP64 oracle for single (b, hq) query against contiguous K/V:
 (def- dot-f64 ((q f32-vec) (qb i64) (k f32-vec) (kb i64) (i i64) (d i64) (acc f64)) -> f64

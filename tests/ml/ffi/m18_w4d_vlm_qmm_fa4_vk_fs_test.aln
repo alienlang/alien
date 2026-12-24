@@ -8,11 +8,10 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime_build :as rb)
-
-;; Finds a repo-local tool binary under build/ or on PATH.
-(def- find-tool ((name str)) -> str (!fs-ro !exec)
-  (let ((local (sh/path-join "build" name)))
-    (if (sh/exec-p local) local (or (sh/which name) name))))
+(import ml_ffi_test_helpers :only (find-tool))
+(import ml_ffi_pure_helpers :only (syms->map))
+(import ml_ffi_str_effect_helpers :only (check-elf-all-hidden! collect-objs-syms))
+(import ml_ffi_str_pure_helpers :only (parse-nm-posix-syms))
 
 ;; Pure-Alien C-ABI driver preamble + extern decls + low-level memory helpers.
 (def- driver-preamble () -> str
@@ -454,38 +453,6 @@
         (check-objs-zero-und (cdr objs))
         (cat (car objs) " has undefs: " (at r 1) (at r 2))))))
 
-;; Parses the symbol name (first whitespace token) from each POSIX `-P` nm line into a list.
-(def- parse-nm-posix-syms ((lines (list str)) (acc (list str))) -> (list str)
-  (if (null lines)
-    (reverse acc)
-    (let ((toks (s/split-ws (car lines))))
-      (if (null toks)
-        (parse-nm-posix-syms (cdr lines) acc)
-        (parse-nm-posix-syms (cdr lines) (cons (car toks) acc))))))
-
-;; Builds a hash set of dynamic symbol names for O(1) leak lookups.
-(def- sym-set-from ((syms (list str)) (acc (map str bool))) -> (map str bool)
-  (if (null syms) acc (sym-set-from (cdr syms) (put acc (car syms) t))))
-
-;; Extracts defined global symbol names from an ELF64/Mach-O object via portable POSIX `nm -P`.
-(def- obj-global-syms ((obj str) (darwin bool)) -> (list str) (!io !exec)
-  (let* ((cmd (if darwin (list "nm" "-gU" "-P" obj) (list "nm" "--defined-only" "-g" "-P" obj)))
-         (r (sh/exec-cmd cmd "")))
-    (if (fx= (at r 0) 0)
-      (parse-nm-posix-syms (s/split-lines (at r 1)) nil)
-      (error (cat "nm defined globals failed on " obj ": " (at r 2))))))
-
-;; Filters paths to existing regular files without effectful closures.
-(def- filter-existing-files ((ps (list str)) (acc (list str))) -> (list str) !fs-ro
-  (if (null ps) (reverse acc)
-    (filter-existing-files (cdr ps) (if (sh/file-p (car ps)) (cons (car ps) acc) acc))))
-
-;; Collects all defined global symbols across a list of .o files.
-(def- collect-objs-syms ((objs (list str)) (darwin bool) (acc (list str))) -> (list str) (!io !exec)
-  (if (null objs)
-    acc
-    (collect-objs-syms (cdr objs) darwin (append acc (obj-global-syms (car objs) darwin)))))
-
 ;; Returns any symbol in ks that appears (plain or underscore-prefixed) in exported symbol map so-m.
 (def- find-leaked-syms ((ks (list str)) (so-m (map str bool)) (acc (list str))) -> (list str)
   (if (null ks)
@@ -494,27 +461,6 @@
       (if (or (has so-m k) (has so-m (cat "_" k)))
         (find-leaked-syms (cdr ks) so-m (cons k acc))
         (find-leaked-syms (cdr ks) so-m acc)))))
-
-;; Scans readelf -sW lines for defined GLOBAL symbols whose visibility column is not HIDDEN.
-(def- find-non-hidden-elf-globals ((lines (list str)) (acc (list str))) -> (list str)
-  (if (null lines)
-    (reverse acc)
-    (let ((toks (s/split-ws (car lines))))
-      (if (and (fx>= (length toks) 8)
-               (equal (nth 4 toks) "GLOBAL")
-               (not (equal (nth 6 toks) "UND"))
-               (not (equal (nth 5 toks) "HIDDEN")))
-        (find-non-hidden-elf-globals (cdr lines) (cons (cat (nth 7 toks) "(" (nth 5 toks) ")") acc))
-        (find-non-hidden-elf-globals (cdr lines) acc)))))
-
-;; Verifies every defined global symbol in ELF64 object obj has STV_HIDDEN visibility via readelf.
-(def- check-elf-all-hidden! ((re str) (obj str)) -> bool (!io !exec)
-  (let* ((r (sh/exec-cmd (list re "-sW" obj) ""))
-         (lines (s/split-lines (at r 1)))
-         (bad (find-non-hidden-elf-globals lines nil)))
-    (if (and (fx= (at r 0) 0) (null bad))
-      t
-      (progn (print-err (cat "[FAIL] non-HIDDEN global symbols in " obj ": " (string-join bad ", "))) nil))))
 
 ;; Checks STV_HIDDEN on every defined global symbol across a list of ELF64 objects.
 (def- check-objs-all-hidden! ((re str) (objs (list str))) -> bool (!io !exec)
@@ -554,7 +500,7 @@
       (t
        (let* ((r-so (sh/exec-cmd (if darwin (list "nm" "-gU" "-P" so-p) (list "nm" "-D" "--defined-only" "-P" so-p)) ""))
               (w4d-ks (collect-objs-syms objs darwin nil))
-              (so-m (sym-set-from (parse-nm-posix-syms (s/split-lines (at r-so 1)) nil) (map)))
+              (so-m (syms->map (parse-nm-posix-syms (s/split-lines (at r-so 1)) nil) (map)))
               (has-pub (or (has so-m "ml_test_pub_sentinel") (has so-m "_ml_test_pub_sentinel")))
               (leaked (find-leaked-syms w4d-ks so-m nil)))
          (if (and (fx= (at r-so 0) 0) has-pub (fx>= (length w4d-ks) 39) (null leaked))

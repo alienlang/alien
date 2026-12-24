@@ -32,7 +32,9 @@
 (import ml.runtime :as rt)
 (import ml.tensor :as ten)
 (import sh :as sh)
-(import str :as s)
+(import ml_common_helpers :only (lcg))
+(import ml_recsys_perf_pure_helpers :only (none-left num-of rep))
+(import ml_recsys_perf_str_pure_helpers :only (count-sub))
 
 ;; One graph: feeds in input order, the graph function (top-K function, inputs) -> outputs, the rt-ops
 ;; that must vanish from the CR8 plan, the number of op-topk nodes, whether the SIMT gate runs it, and an
@@ -51,10 +53,6 @@
 ;; Deterministic data
 ;; ---------------------------------------------------------------------------
 
-;; LCG step for reproducible data.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
 ;; n uniform values in (-scale, scale).
 (def- vals ((n i64) (seed i64) (scale f64)) -> (list f64)
   (vals-loop 0 n (lcg (fx+ (fx* seed 7919) 101)) scale nil))
@@ -63,10 +61,6 @@
 (def- vals-loop ((i i64) (n i64) (x i64) (scale f64) (acc (list f64))) -> (list f64)
   (if (fx>= i n) (reverse acc)
     (vals-loop (fx+ i 1) n (lcg x) scale (cons (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0)) acc))))
-
-;; Element count of a shape.
-(def- num-of ((shape (list i64)) (acc i64)) -> i64
-  (if (null shape) acc (num-of (cdr shape) (fx* acc (car shape)))))
 
 ;; An f32 tensor of the given shape with values in (-scale, scale).
 (def- tf ((shape (list i64)) (seed i64) (scale f64)) -> ten/Tensor
@@ -294,10 +288,6 @@
 (def- topk-steps ((ops (list sym))) -> i64
   (fx+ (count-op 'topk-values ops 0) (count-op 'topk-indices ops 0)))
 
-;; First of the listed ops that remains, or nil.
-(def- none-left ((gone (list sym)) (ops (list sym))) -> (? sym)
-  (cond ((null gone) nil) ((member (car gone) ops) (car gone)) (t (none-left (cdr gone) ops))))
-
 ;; True when every fused kernel takes at most 64 launch arguments.
 (def- args-ok-p ((steps (list fu/FusedStep))) -> bool
   (or (null steps)
@@ -357,11 +347,6 @@
 ;; Gate 2: ptxas
 ;; ---------------------------------------------------------------------------
 
-;; Counts occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str) (pos i64) (n i64)) -> i64
-  (let ((i (s/index-of (sub hay pos (len hay)) needle)))
-    (if (fx< i 0) n (count-sub hay needle (fx+ pos (fx+ i (len needle))) (fx+ n 1)))))
-
 ;; Assembles one kernel for arch and requires a clean 0-stack, 0-spill, warning-free report.
 (def- ptxas-one ((ptxas str) (dir str) (label str) (k ir/GirKernel) (arch str)) -> bool (!io !fs !exec !try)
   (let* ((target (if (or (equal arch "sm_80") (equal arch "sm_86")) 'sm_80 'sm_90))
@@ -413,10 +398,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Gate 3: SIMT plan interpreter vs pure evaluation
 ;; ---------------------------------------------------------------------------
-
-;; n copies of v.
-(def- rep ((n i64) (v f64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (rep (fx- n 1) v (cons v acc))))
 
 ;; A simulator buffer of f32 values, or of i64 index values (the simulator's 64-bit limb pairs).
 (def- sim-buf ((ty sym) (xs (list any))) -> any

@@ -27,6 +27,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_gpu_test_helpers :only (abs-f64 arg-after expect-ok fill-f32! fill-i64! info-field))
+(import ml_gpu_pure_helpers :only (count-sub get-u32-le))
 
 ;; Resolves a ptxas binary without ANY hardcoded proprietary path. Callers may
 ;; point us at one via ALIEN_ML_PTXAS or PTXAS_BIN; otherwise we fall back to
@@ -92,14 +93,7 @@
 
 ;; Counts non-overlapping occurrences of `needle` in `hay`; needle must be non-empty.
 (def- count-substr ((hay str) (needle str)) -> i64
-  (count-substr-at hay needle 0 0))
-
-;; Tail-recursive helper for count-substr; advances by len(needle) on each hit.
-(def- count-substr-at ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0)
-      acc
-      (count-substr-at hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+  (count-sub hay needle 0 0))
 
 ;; Verifies ptxas reports exactly `expected` "0 bytes spill stores / loads" lines.
 (def- assert-zero-spills ((label str) (verbose-out str) (expected i64)) -> bool !io
@@ -996,21 +990,16 @@
       (i64s->bytes (cdr xs) (cat (u32s->bytes (list (fxand v 4294967295)) acc)
                                  (u32s->bytes (list (fxand (fxshr v 32) 4294967295)) ""))))))
 
-;; Decodes a little-endian u32 at byte offset off.
-(def- rd-u32 ((raw str) (off i64)) -> i64
-  (fxor (fxor (byte raw off) (fxshl (byte raw (fx+ off 1)) 8))
-        (fxor (fxshl (byte raw (fx+ off 2)) 16) (fxshl (byte raw (fx+ off 3)) 24))))
-
 ;; Decodes n u32 words from raw bytes.
 (def- bytes->u32s ((raw str) (i i64) (n i64) (acc (list i64))) -> (list i64)
-  (if (fx>= i n) (reverse acc) (bytes->u32s raw (fx+ i 1) n (cons (rd-u32 raw (fx* i 4)) acc))))
+  (if (fx>= i n) (reverse acc) (bytes->u32s raw (fx+ i 1) n (cons (get-u32-le raw (fx* i 4)) acc))))
 
 ;; Decodes n little-endian i64 values (61-bit range) from raw bytes.
 (def- bytes->i64s ((raw str) (i i64) (n i64) (acc (list i64))) -> (list i64)
   (if (fx>= i n)
     (reverse acc)
-    (let* ((lo (rd-u32 raw (fx* i 8)))
-           (hi (rd-u32 raw (fx+ (fx* i 8) 4)))
+    (let* ((lo (get-u32-le raw (fx* i 8)))
+           (hi (get-u32-le raw (fx+ (fx* i 8) 4)))
            (shi (if (fx>= hi 2147483648) (fx- hi 4294967296) hi)))
       (bytes->i64s raw (fx+ i 1) n (cons (fxor lo (fxshl shi 32)) acc)))))
 

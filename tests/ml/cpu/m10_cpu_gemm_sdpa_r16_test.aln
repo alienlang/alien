@@ -28,16 +28,13 @@
 (import ml.ops :as ops)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
+(import ml_cpu_test_helpers :only (assert-true fabs))
+(import ml_cpu_num_pure_helpers :only (gen-loop))
+(import ml_cpu_pure_helpers :only (hr pos-vals range-list trap-cflags trap-wrapper-src))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and pure helpers
 ;; ---------------------------------------------------------------------------
-
-;; Raises a descriptive error unless cond-val holds.
-(def- assert-true ((name str) (cond-val bool)) -> bool
-  (if cond-val
-    t
-    (error (cat "ASSERTION FAILED (expected true): " name))))
 
 ;; Returns the payload of an (ok . val) result, raising otherwise.
 (def- assert-ok ((name str) (res any)) -> any
@@ -45,30 +42,9 @@
     (cdr res)
     (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
 
-;; Absolute value for f64.
-(def- fabs ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
-
-;; Generates n deterministic f32-representable values in [-scale, scale] from an LCG.
-(def- gen-loop ((i i64) (n i64) (seed i64) (scale f64) (acc (list f64))) -> (list f64)
-  (if (fx>= i n)
-    (reverse acc)
-    (let* ((s (fxmod (fx+ (fx* seed 1103515245) 12345) 2147483648))
-           (u (f64/ (f64 (fxmod (fxshr s 4) 1000003)) 1000003.0))
-           (v (num/f32-round (f64* scale (f64- (f64* 2.0 u) 1.0)))))
-      (gen-loop (fx+ i 1) n s scale (cons v acc)))))
-
 ;; Deterministic pseudo-random values for test tensors.
 (def- gen ((n i64) (seed i64) (scale f64)) -> (list f64)
   (gen-loop 0 n (fx+ (fx* seed 7919) 17) scale nil))
-
-;; Builds the list [lo, hi).
-(def- range-list ((lo i64) (hi i64)) -> (list i64)
-  (range-list-loop (fx- hi 1) lo nil))
-
-;; Accumulates integers from hi down to lo.
-(def- range-list-loop ((i i64) (lo i64) (acc (list i64))) -> (list i64)
-  (if (fx< i lo) acc (range-list-loop (fx- i 1) lo (cons i acc))))
 
 ;; Elements [lo, hi) of f32 vector v as a list.
 (def- vec-slice ((v any) (lo i64) (hi i64)) -> (list f64)
@@ -124,10 +100,6 @@
 ;; Uploads values as an f32 tensor and returns the handle.
 (def- up! ((sess rt/RtSession) (vals (list f64))) -> i64 (!io !fs !net !try)
   (assert-ok "upload f32" (rt/rt-upload-f32 sess (f32-vec-from-list vals))))
-
-;; Formats a handle reference for batch op lines.
-(def- hr ((h i64)) -> str
-  (cat "h:" (str h)))
 
 ;; Frees every handle in hs.
 (def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
@@ -479,18 +451,6 @@
 ;; FP-trapping daemons (FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO, GCC and Clang)
 ;; ---------------------------------------------------------------------------
 
-;; Flags of the trapping daemon build: the -O3 -march=native flags of rt-build-daemon. This block
-;; matches m10_fused_cpu_perf_test Gate 8 exactly, so both tests share its cached builds.
-(def- trap-cflags () -> (list str)
-  (list "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
-
-;; The wrapper that enables the traps in main before the daemon starts.
-(def- trap-wrapper-src () -> str
-  (cat "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n#include <fenv.h>\n"
-       "int feenableexcept(int);\nint main(int argc, char **argv) {\n"
-       "    feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);\n"
-       "    return rt_daemon_main(argc, argv);\n}\n"))
-
 ;; Keeps the C sources and headers of a directory listing.
 (def- c-h-names ((names (list str)) (acc (list str))) -> (list str)
   (cond ((null names) acc)
@@ -538,18 +498,6 @@
         (sys-rename tmp out)
         (write-file side (cat key "\n"))
         out))))
-
-;; n strictly positive f32-exact values, so no product or sum of the reference kernels forms
-;; Inf - Inf or 0 * Inf from them.
-(def- pos-vals ((n i64) (seed i64)) -> (list f64)
-  (pos-vals-loop (fx- n 1) seed nil))
-
-;; Accumulates value i = 0.25 + 0.125 * ((7i + 3seed) mod 5) from the top index down.
-(def- pos-vals-loop ((i i64) (seed i64) (acc (list f64))) -> (list f64)
-  (if (fx< i 0)
-    acc
-    (pos-vals-loop (fx- i 1) seed
-                   (cons (f64+ 0.25 (f64* 0.125 (f64 (fxmod (fx+ (fx* i 7) (fx* seed 3)) 5)))) acc))))
 
 ;; n copies of x.
 (def- fill-vals ((n i64) (x f64)) -> (list f64)

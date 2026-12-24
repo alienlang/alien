@@ -28,6 +28,7 @@
 (import ml.recsys_sharded_hstu_4gpu :as rh4)
 (import sh :as sh)
 (import str :as s)
+(import ml_recsys_perf_pure_helpers :only (fill-i64-vec))
 
 ;; Fails the test with a diagnostic message.
 (def- check ((label str) (pass bool)) -> bool
@@ -68,10 +69,6 @@
   (let ((tr (xa-try thunk)))
     (check (cat label " should have failed closed") (not (eq (at tr 0) 'ok)))
     t))
-
-;; Builds an i64-vec from a list.
-(def- fill-i64v ((xs (list i64)) (v !i64-vec) (i i64)) -> !i64-vec
-  (if (null xs) v (let (((v1 !i64-vec) (put v i (car xs)))) (fill-i64v (cdr xs) v1 (fx+ i 1)))))
 
 ;; Builds an i32-vec from a list.
 (def- fill-i32v ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
@@ -120,9 +117,9 @@
          (o-i32 (sopt/sharded-opts-with-i32-csr d t))
          (o-fo (sopt/sharded-opts-with-fused-optim o-i32 t))
          (o-jg (sopt/sharded-opts-with-jagged o-fo '(8 4 12 8)))
-         (v64-ok (fill-i64v '(0 3 7 15) (i64-vec-make 4 0) 0))
-         (v64-neg (fill-i64v '(0 -1 7 15) (i64-vec-make 4 0) 0))
-         (v64-big (fill-i64v '(0 2147483648 7 15) (i64-vec-make 4 0) 0))
+         (v64-ok (fill-i64-vec '(0 3 7 15) (i64-vec-make 4 0) 0))
+         (v64-neg (fill-i64-vec '(0 -1 7 15) (i64-vec-make 4 0) 0))
+         (v64-big (fill-i64-vec '(0 2147483648 7 15) (i64-vec-make 4 0) 0))
          (r-ok (sopt/sharded-csr-i64->i32 v64-ok))
          (r-neg (sopt/sharded-csr-i64->i32 v64-neg))
          (r-big (sopt/sharded-csr-i64->i32 v64-big))

@@ -13,6 +13,7 @@
 (import ml.runtime_build :as rb)
 (import ml.exec_rt :as ex)
 (import ml.graph :as gr)
+(import ml_cpu_pure_helpers :only (dv-to-list))
 
 ;; Unwraps res/Result or raises with context label.
 (def- rok! ((lbl str) (r any)) -> any
@@ -25,11 +26,6 @@
   (if (fx>= i n) v
     (let ((x (f64+ (f64* 0.6 (mp/sin (f64* (f64 i) 0.17))) (f64* 0.4 (mp/cos (f64* (f64 i) 0.31))))))
       (mk-sig (f64-vec-set v i x) (fx+ i 1) n))))
-
-;; Converts an f64-vec into a list of f64 values.
-(def- f64v-to-list ((v f64-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
-  (if (fx>= i n) (reverse acc)
-    (f64v-to-list v (fx+ i 1) n (cons (f64-vec-ref v i) acc))))
 
 ;; Computes maximum absolute difference between a Tensor's f64 list and an f64-vec.
 (def- max-diff-list-f64v ((xs (list any)) (v f64-vec) (i i64) (acc f64)) -> f64
@@ -53,15 +49,15 @@
          (nb (fft/stftresult-bins sp))
          (ref-c (rok! "ref-c" (fft/istft-opts sp nfft hop win t 0)))
          (ref-u (rok! "ref-u" (fft/istft-opts sp nfft hop win nil 0)))
-         (t-re (ten/tensor-from-f64-list (list nf nb) (f64v-to-list (fft/stftresult-re sp) 0 (fx* nf nb) nil)))
-         (t-im (ten/tensor-from-f64-list (list nf nb) (f64v-to-list (fft/stftresult-im sp) 0 (fx* nf nb) nil)))
-         (t-w (ten/tensor-from-f64-list (list nfft) (f64v-to-list win 0 nfft nil)))
+         (t-re (ten/tensor-from-f64-list (list nf nb) (dv-to-list (fft/stftresult-re sp) 0 (fx* nf nb) nil)))
+         (t-im (ten/tensor-from-f64-list (list nf nb) (dv-to-list (fft/stftresult-im sp) 0 (fx* nf nb) nil)))
+         (t-w (ten/tensor-from-f64-list (list nfft) (dv-to-list win 0 nfft nil)))
          (ev-c (ten/ml-eval-pure (ops/t-istft t-re t-im t-w nfft hop t 0)))
          (ev-u (ten/ml-eval-pure (ops/t-istft t-re t-im t-w nfft hop nil 0)))
          (dc (max-diff-list-f64v (ten/tensor-to-list ev-c) ref-c 0 0.0))
          (du (max-diff-list-f64v (ten/tensor-to-list ev-u) ref-u 0 0.0))
          (w-huge (f64-vec-scale win 1.0e200))
-         (t-wh (ten/tensor-from-f64-list (list nfft) (f64v-to-list w-huge 0 nfft nil)))
+         (t-wh (ten/tensor-from-f64-list (list nfft) (dv-to-list w-huge 0 nfft nil)))
          (ev-h (ten/ml-eval-pure (ops/t-istft t-re t-im t-wh nfft hop t 0)))
          (h0 (car (ten/tensor-to-list ev-h)))
          (exp0 (f64* (f64-vec-ref ref-c 0) 1.0e-200))

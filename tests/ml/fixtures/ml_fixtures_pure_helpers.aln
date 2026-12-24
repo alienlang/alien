@@ -1,0 +1,39 @@
+;; ML fixtures tests: shared typed pure helpers (deduplicated from sibling suites).
+(module ml_fixtures_pure_helpers
+  (export
+    finite-f64? finite? nan32? nan? neg-inf parse-leading-u64 pos-inf same32? selected?)
+
+  ;; True iff binary32 bit pattern u is finite.
+  (def finite-f64? ((u i64)) -> bool (fx< (fxand u 2147483647) 2139095040))
+
+  ;; True iff x is finite (neither NaN nor +/-Inf).
+  (def finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; True iff binary32 bit pattern u is NaN.
+  (def nan32? ((u i64)) -> bool (fx> (fxand u 2147483647) 2139095040))
+
+  ;; True iff x is IEEE NaN.
+  (def nan? ((x f64)) -> bool (not (f64= x x)))
+
+  ;; Returns IEEE -Inf.
+  (def neg-inf () -> f64 (f64/ -1.0 0.0))
+
+  ;; Parses leading unsigned decimal integer from s starting at idx.
+  (def parse-leading-u64 ((str-v str) (idx i64) (acc int)) -> int
+    (if (fx>= idx (len str-v))
+      acc
+      (let ((b (byte str-v idx)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (parse-leading-u64 str-v (fx+ idx 1) (+ (* acc 10) (fx- b 48)))
+          acc))))
+
+  ;; Returns IEEE +Inf.
+  (def pos-inf () -> f64 (f64/ 1.0 0.0))
+
+  ;; Bitwise equality with every NaN equal to every NaN (trap-safe).
+  (def same32? ((a i64) (b i64)) -> bool
+    (if (or (nan32? a) (nan32? b)) (and (nan32? a) (nan32? b)) (fx= a b)))
+
+  ;; True iff name appears in args.
+  (def selected? ((name str) (args (list str))) -> bool
+    (cond ((null args) nil) ((equal name (car args)) t) (t (selected? name (cdr args))))))

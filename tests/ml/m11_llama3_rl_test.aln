@@ -23,14 +23,12 @@
 (import ml.llama3_qlora :as ql)
 (import ml.llama3_rl_posttrain :as rl)
 (import ml_root_test_helpers :only (arg-or find-torch-python has-flag read-i32-list))
+(import ml_root_effect_helpers :only (check!))
+(import ml_root_pure_helpers :only (f64-lines))
 
 ;; Raises a labelled error when a result pair is not (ok . val).
 (def- must ((label str) (r (pair sym any))) -> any
   (if (eq (car r) 'ok) (cdr r) (error (cat "FAILED [" label "]: " (str (cdr r))))))
-
-;; Raises unless cond is true; prints a PASS marker otherwise.
-(def- check! ((label str) (cond bool)) -> bool !io
-  (if cond (progn (print (cat "[PASS] " label)) t) (error (cat "FAILED [" label "]"))))
 
 ;; Uploads raw binary f32 file into a temporary slot and downloads as f64 list.
 (def- read-f32-list! ((sess rt/RtSession) (path str) (n i64)) -> (list f64) (!io !fs !fs-ro !net !try)
@@ -66,10 +64,6 @@
     (let ((ly (car ls)))
       (dump-layer-grads! sess dir pfx (ql/qloralayer-idx ly) (ql/qloralayer-projs ly))
       (dump-all-grads! sess dir pfx (cdr ls)))))
-
-;; Formats a list of f64 as newline-delimited text.
-(def- f64-lines ((xs (list f64)) (acc (list str))) -> str
-  (if (null xs) (string-join (reverse acc) "\n") (f64-lines (cdr xs) (cons (str (car xs)) acc))))
 
 ;; Runs n DPO steps and collects loss values.
 (def- run-dpo-steps! ((sess rt/RtSession) (eng rl/RlEngine) (toks (list i64)) (tgts (list i64))

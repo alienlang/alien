@@ -8,6 +8,7 @@
 ;;; with full assertion parity.
 
 (import str :as s)
+(import ml_ffi_str_pure_helpers :only (has-ws?))
 
 ;; C shim for O_NOFOLLOW/O_EXCL POSIX file I/O, mallopt threshold hint, chdir, and procfs read.
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
@@ -406,10 +407,6 @@
     (check! (fx= (ffi-destroy st) 0) "bench destroy")
     (c-free cmd) (c-free ob) (c-free olen) (c-free x) (c-free oh)
     t))
-
-;; Returns true iff sv contains ASCII whitespace.
-(def- has-ws? ((sv str)) -> bool
-  (or (s/contains sv " ") (s/contains sv "\t") (s/contains sv "\n") (s/contains sv "\r")))
 
 ;; Entrypoint: requires 1 CLI argument (private whitespace-free fixture dir used as CWD and TMPDIR).
 (def xa-cli-main () -> i64 (!io !ffi)

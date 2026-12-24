@@ -17,16 +17,11 @@
 (import ml.simt_sim :as sim)
 (import ml.ptx_emit :as pe)
 (import ml.ptx_interp :as pi)
+(import ml_gpu_test_helpers :only (assert-eq))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and launch helpers
 ;; ---------------------------------------------------------------------------
-
-;; Raises a descriptive error unless expected and actual are structurally equal.
-(def- assert-eq ((msg str) (expected any) (actual any)) -> bool
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED in " msg ": expected " (format-sexp expected) " got " (format-sexp actual)))))
 
 ;; Raises unless c is truthy.
 (def- assert-true ((msg str) (c any)) -> bool

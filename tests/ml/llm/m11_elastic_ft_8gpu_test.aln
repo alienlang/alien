@@ -28,6 +28,7 @@
 (import ml.fsdp2_8gpu :as f2)
 (import ml.elastic_ft_8gpu :as eft)
 (import ml_llm_test_helpers :only (abs-f64 after-dd check cli-get i64-csv int-or))
+(import ml_llm_pure_helpers :only (del-rid))
 
 ;; Unwraps an (ok . v) result or aborts with context.
 (def must ((r (pair sym any)) (ctx str)) -> any !io
@@ -514,12 +515,6 @@
           (check (cat "slot " (str sl) " wedged=0") (fx= wg 0))
           (wait-all-faulted! rv-dir ep (cdr slots) (if (f64> dm mx-det) dm mx-det) (if (f64> am mx-ab) am mx-ab)))))))
 
-;; Filters target out of an i64 list.
-(def list-remove ((xs (list i64)) (target i64) (acc (list i64))) -> (list i64)
-  (cond ((null xs) (reverse acc))
-        ((fx= (car xs) target) (list-remove (cdr xs) target acc))
-        (t (list-remove (cdr xs) target (cons (car xs) acc)))))
-
 ;; Reads all completed step losses [0, total) from rv-dir.
 (def read-step-losses ((rv-dir str) (i i64) (total i64) (acc (list f64))) -> (list f64) (!io !fs-ro)
   (if (fx>= i total)
@@ -616,7 +611,7 @@
                (t-kill (eft/eft-now-ms))
                (_k (eft/eft-kill-pids! pids))
                (vrc (proc-wait (get procs f-slot)))
-               (surv (list-remove active f-slot nil))
+               (surv (del-rid active f-slot nil))
                (fstat (wait-all-faulted! rv-dir ep surv 0.0 0.0))
                (teardown-ms (f64- (eft/eft-now-ms) t-kill))
                (procs1 (del procs f-slot)))

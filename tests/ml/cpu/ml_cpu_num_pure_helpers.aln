@@ -1,0 +1,15 @@
+;; ML cpu tests: shared typed pure helpers (deduplicated from sibling suites).
+(module ml_cpu_num_pure_helpers
+  (export
+    gen-loop)
+
+  (import ml.num :as num)
+
+  ;; Generates n deterministic f32-representable values in [-scale, scale] from an LCG.
+  (def gen-loop ((i i64) (n i64) (seed i64) (scale f64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((s (fxmod (fx+ (fx* seed 1103515245) 12345) 2147483648))
+             (u (f64/ (f64 (fxmod (fxshr s 4) 1000003)) 1000003.0))
+             (v (num/f32-round (f64* scale (f64- (f64* 2.0 u) 1.0)))))
+        (gen-loop (fx+ i 1) n s scale (cons v acc))))))

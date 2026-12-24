@@ -5,6 +5,7 @@
 ;;; inverse roots, diagonal & sharded Shampoo, sparse rowwise Adagrad, --dump-ptx, --bench, --require-gpu.
 
 (import ml.bin_codec :as bc)
+(import ml_ffi_pure_helpers :only (dt-f32))
 
 ;; ---------------------------------------------------------------------------
 ;; C ABI imports (thin static-inline forwarder shampoo_abi.o + libc/libm)
@@ -71,9 +72,6 @@
 
 ;; Returns RT_SHAMPOO_ERR_NOT_CONVERGED status code (-5).
 (def- sh-noconv () -> i64 -5)
-
-;; Returns RT_SHAMPOO_F32 dtype constant (0).
-(def- dt-f32 () -> i64 0)
 
 ;; Returns RT_SHAMPOO_BF16 dtype constant (1).
 (def- dt-bf16 () -> i64 1)

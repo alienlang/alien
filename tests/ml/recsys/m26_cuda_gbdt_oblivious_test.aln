@@ -18,6 +18,7 @@
 (import ml.cuda_gbdt_oblivious :as cg)
 (import ml.cuda_moe_route_fused :as mr)
 (import ml_recsys_test_helpers :only (unwrap))
+(import ml_recsys_pure_helpers :only (count-diff-i32 count-f32-bit-diffs f64->f32-loop max-abs-diff))
 
 (def- assert-true ((msg str) (ok bool)) -> i64
   (if ok 0 (error (cat "ASSERT_FAIL: " msg))))
@@ -73,9 +74,6 @@
                (t 0.0))))
       (make-labels xr (f64-vec-set dst r yv) (fx+ r 1) n nf is-mse))))
 
-(def- f64->f32-vec ((src f64-vec) (dst !f32-vec) (i i64) (n i64)) -> f32-vec
-  (if (fx>= i n) dst (f64->f32-vec src (f32-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
-
 ;; Pack CPU column-major i64-vec qmat [nf * n] into u8x4 i32-vec [nf * nw] for bit-exact quantizer check.
 (def- pack-qmat-ref ((qm i64-vec) (dst !i32-vec) (f i64) (w i64) (n i64) (nw i64) (nf i64)) -> i32-vec
   (cond
@@ -89,20 +87,6 @@
             (b3 (if (fx< (fx+ r0 3) n) (i64-vec-ref qm (fx+ base (fx+ r0 3))) 0))
             (pk (fx+ b0 (fx+ (fx* b1 256) (fx+ (fx* b2 65536) (fx* b3 16777216))))))
        (pack-qmat-ref qm (i32-vec-set dst (fx+ (fx* f nw) w) pk) f (fx+ w 1) n nw nf)))))
-
-(def- max-abs-diff-f32-f64 ((a f32-vec) (b f64-vec) (i i64) (n i64) (mx f64)) -> f64
-  (if (fx>= i n) mx
-    (let* ((d (f64- (f32-vec-ref a i) (f64-vec-ref b i)))
-           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
-      (max-abs-diff-f32-f64 a b (fx+ i 1) n (if (f64> ad mx) ad mx)))))
-
-(def- count-i32-diffs ((a i32-vec) (b i32-vec) (i i64) (n i64) (c i64)) -> i64
-  (if (fx>= i n) c
-    (count-i32-diffs a b (fx+ i 1) n (if (fx= (i32-vec-ref a i) (i32-vec-ref b i)) c (fx+ c 1)))))
-
-(def- count-f32-bit-diffs ((a f32-vec) (b f32-vec) (i i64) (n i64) (c i64)) -> i64
-  (if (fx>= i n) c
-    (count-f32-bit-diffs a b (fx+ i 1) n (if (f64= (f32-vec-ref a i) (f32-vec-ref b i)) c (fx+ c 1)))))
 
 (def- append-i32-slice ((src i32-vec) (dst !i32-vec) (off i64) (i i64) (n i64)) -> !i32-vec
   (if (fx>= i n) dst (append-i32-slice src (i32-vec-set dst (fx+ off i) (i32-vec-ref src i)) off (fx+ i 1) n)))
@@ -175,7 +159,7 @@
          ;; Upload raw features + cuts and test GPU gbdt_quantize_u8!
          (xc-f32 (let (((v !f32-vec) (f32-vec-make (fx* nf n) 0.0))) (make-x-colmajor-f32 xr v 0 0 n nf)))
          (cuts-f32 (let* ((nc (fx* nf (fx- nb 1))) ((v !f32-vec) (f32-vec-make nc 0.0)))
-                     (f64->f32-vec (gbdt/quantspec-cuts qspec) v 0 nc)))
+                     (f64->f32-loop (gbdt/quantspec-cuts qspec) v 0 nc)))
          (hx (unwrap "ux" (rt/rt-upload-f32 sess xc-f32)))
          (hcuts (unwrap "uc" (rt/rt-upload-f32 sess cuts-f32)))
          (h-q (unwrap "pq" (cg/gbdt-quantize-plan-compile!
@@ -186,7 +170,7 @@
          (q-outs (unwrap "rq" (rt/rt-plan-run sess pq-id (list hx hcuts) nil)))
          (hq (car q-outs))
          (gpu-pack (unwrap "dlq" (rt/rt-download-i32 sess hq)))
-         (q-diffs (count-i32-diffs gpu-pack ref-pack 0 (fx* nf nw) 0))
+         (q-diffs (count-diff-i32 gpu-pack ref-pack 0 (fx* nf nw) 0))
          (_aq (assert-true (cat lbl " quantizer diffs=" (str q-diffs)) (fx= q-diffs 0)))
          ;; Now train exact same ntrees depth-D oblivious trees on GPU via 1-CUDA-Graph gbdt-tree-train-plan-compile!
          ;; f32 bits: lr=0.1 (1036831949), l2=2.0 (1073741824), min_h=1.0 (1065353216)
@@ -201,7 +185,7 @@
          (base-sc (gbdt/gbdtmodel-base-score cpu-m))
          (hp-a (unwrap "pa" (rt/rt-fill sess 'f32 n base-sc)))
          (hp-b (unwrap "pb" (rt/rt-fill sess 'f32 n base-sc)))
-         (hy (unwrap "uy" (rt/rt-upload-f32 sess (let (((v !f32-vec) (f32-vec-make n 0.0))) (f64->f32-vec yv v 0 n)))))
+         (hy (unwrap "uy" (rt/rt-upload-f32 sess (let (((v !f32-vec) (f32-vec-make n 0.0))) (f64->f32-loop yv v 0 n)))))
          (hw (unwrap "uw" (rt/rt-fill sess 'f32 n 1.0)))
          (hcm (unwrap "ucm" (rt/rt-upload-i32 sess (i32-vec-make nf 1))))
          (ra (let (((tf0 !i32-vec) (i32-vec-make (fx* ntrees dep) 0))
@@ -221,7 +205,7 @@
                            (and (fx= aba-p 0) (fx= aba-l 0))))
          ;; Verify exact split-for-split & leaf-for-leaf match against CPU ml.gbdt!
          (max-ld (check-cpu-gpu-trees (gbdt/gbdtmodel-trees cpu-m) (at ra 0) (at ra 1) (at ra 2) 0 ntrees dep nl 0.0))
-         (max-pd (max-abs-diff-f32-f64 gp-a cpu-preds 0 n 0.0))
+         (max-pd (max-abs-diff gp-a cpu-preds 0 n 0.0))
          (_ald (assert-true (cat lbl " max_leaf_diff=" (str max-ld)) (f64< max-ld 2.0e-5)))
          (_apd (assert-true (cat lbl " max_train_pred_diff=" (str max-pd)) (f64< max-pd 1.0e-4)))
          ;; Verify branchless GPU inference kernel gbdt_oblivious_infer_u8 matches train preds & CPU preds!

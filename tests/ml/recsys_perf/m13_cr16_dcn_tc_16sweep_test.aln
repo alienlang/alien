@@ -9,7 +9,12 @@
 (import ml.cuda_dcn_tc_bwd :as b)
 (import sh :as sh)
 (import str :as s)
-(import ml.runtime_build :as rb)
+(import ml_common_helpers :only (find-cc))
+(import ml_recsys_perf_cuda_dcn_tc_dyn_pure_helpers :only (dummy-kids format-kmap))
+(import ml_recsys_perf_effect_helpers :only (cuda-env-enabled-p cuda-required-p find-compute-sanitizer relay-lines))
+(import ml_recsys_perf_pure_helpers :only (idx-or-end ints-to-strs p-refs))
+(import ml_recsys_perf_runtime_build_effect_helpers :only (ensure-rt-so!))
+(import ml_recsys_perf_str_pure_helpers :only (any-line-contains-p))
 
 ;; Aborts the test with a clear diagnostic when an invariant fails.
 (def- check ((label str) (ok bool)) -> bool
@@ -18,15 +23,6 @@
 ;; True when thunk raises an error (used to verify fail-closed guards).
 (def- raises-p ((thunk (fn () any))) -> bool !try
   (eq (at (xa-try thunk) 0) 'err))
-
-;; Prints every line of captured child output with a prefix.
-(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
-  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
-
-;; Finds a C compiler on PATH, or "".
-(def- find-cc () -> str (!fs-ro !exec !try)
-  (let ((g (sh/which "gcc")) (c (sh/which "cc")) (cl (sh/which "clang")))
-    (cond ((not (null g)) g) ((not (null c)) c) ((not (null cl)) cl) (t ""))))
 
 ;; Locates ptxas on PATH or standard CUDA toolkit paths, or "".
 (def- find-ptxas () -> str (!fs-ro !exec !try)
@@ -37,47 +33,10 @@
       ((sh/exists-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
       (t ""))))
 
-;; Locates compute-sanitizer on PATH or standard CUDA toolkit paths, or "".
-(def- find-compute-sanitizer () -> str (!fs-ro !exec !try)
-  (let ((p (sh/which "compute-sanitizer")))
-    (cond
-      ((not (null p)) p)
-      ((sh/exists-p "/usr/local/cuda-12.8/bin/compute-sanitizer") "/usr/local/cuda-12.8/bin/compute-sanitizer")
-      ((sh/exists-p "/usr/local/cuda/bin/compute-sanitizer") "/usr/local/cuda/bin/compute-sanitizer")
-      (t ""))))
-
-;; True when CUDA is not explicitly masked off via CUDA_VISIBLE_DEVICES="".
-(def- cuda-env-enabled-p () -> bool (!fs-ro !exec !try)
-  (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
-    (not (and (stringp cvd) (equal cvd "")))))
-
-;; True when ALIEN_ML_REQUIRE_CUDA=1 is set in the environment.
-(def- cuda-required-p () -> bool (!fs-ro !exec !try)
-  (let ((req (sh/getenv "ALIEN_ML_REQUIRE_CUDA")))
-    (and (stringp req) (equal req "1"))))
-
 ;; True when ALIEN_CR16_SANITIZE=1 is set in the environment.
 (def- sanitize-enabled-p () -> bool (!fs-ro !exec !try)
   (let ((v (sh/getenv "ALIEN_CR16_SANITIZE")))
     (and (stringp v) (equal v "1"))))
-
-;; Returns the first index of needle in s, or (len s) when absent.
-(def- idx-or-end ((s str) (needle str)) -> i64
-  (let ((i (string-find s needle 0))) (if (fx< i 0) (len s) i)))
-
-;; True when any line in xs contains needle.
-(def- any-line-contains-p ((xs (list str)) (needle str)) -> bool
-  (and (not (null xs)) (or (s/contains (car xs) needle) (any-line-contains-p (cdr xs) needle))))
-
-;; Builds a deterministic placeholder kernel-id map from a kernel spec list.
-(def- dummy-kids ((ks (list d/DcnTcDynKSpec)) (idx i64) (acc (map str i64))) -> (map str i64)
-  (if (null ks) acc
-    (dummy-kids (cdr ks) (fx+ idx 1) (put acc (d/dcntcdynkspec-name (car ks)) idx))))
-
-;; Builds a plan input-ref map ("p:0", "p:1", ...) for keys.
-(def- input-refs-map ((keys (list str)) (idx i64) (acc (map str str))) -> (map str str)
-  (if (null keys) acc
-    (input-refs-map (cdr keys) (fx+ idx 1) (put acc (car keys) (cat "p:" (str idx))))))
 
 ;; Verifies every individual fail-closed guard, trap ordering, and zero bra.uni in one prep8w or prep8w_nodx0 entry.
 (def- check-prep8w-entry ((name str) (ptx str) (has-dx0 bool) (pfx str)) -> bool
@@ -139,7 +98,7 @@
   (check-prep8w-nodx0-ptx 'bf16) (check-prep8w-nodx0-ptx 'f16)
   (let* ((fwd-ptx (d/dcn-tc-dyn-ptx-module (list (d/dcn-tc-dyn-fwd-ptx 'bf16 t 'f32)) t))
          (c-tr (d/make-dcntcdyncfg 2048 4096 16 'bf16 t t 'f32))
-         (in-refs (input-refs-map (d/dcn-tc-dyn-input-keys c-tr) 0 (map)))
+         (in-refs (p-refs (d/dcn-tc-dyn-input-keys c-tr) 0 (map)))
          (ks-tr (d/dcn-tc-dyn-kernels c-tr))
          (p-tr (d/dcn-tc-dyn-plan-compile! c-tr (dummy-kids ks-tr 1 (map)) in-refs))
          (ks-det (d/dcn-tc-dyn-kernels-ex c-tr t))
@@ -213,17 +172,6 @@
       (write-file (cat dir "/" (d/dcntcdynkspec-name k) ".ptx") (d/dcntcdynkspec-ptx k))
       (write-kspecs dir (cdr ks)))))
 
-;; Converts a list of integers to strings.
-(def- ints-to-strs ((xs (list i64)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (ints-to-strs (cdr xs) (cons (str (car xs)) acc))))
-
-;; Formats KMAP lines (<placeholder_id> <kernel_name> <block_x>) for write-compiled-plan.
-(def- format-kmap ((ks (list d/DcnTcDynKSpec)) (idx i64) (acc (list str))) -> (list str)
-  (if (null ks) (reverse acc)
-    (let ((k (car ks)))
-      (format-kmap (cdr ks) (fx+ idx 1)
-                   (cons (cat (str idx) " " (d/dcntcdynkspec-name k) " " (str (d/dcntcdynkspec-block k))) acc)))))
-
 ;; Serializes a compiled DcnTcDynPlan manifest (mode: 'full, 'det-dx, or 'params-only) to path and writes its PTX kernels to pdir.
 (def- write-compiled-plan-mode ((pdir str) (path str) (c d/DcnTcDynCfg) (mode sym)) -> bool !fs
   (let* ((ks (cond ((eq mode 'params-only) (d/dcn-tc-dyn-kernels-params-only c))
@@ -231,7 +179,7 @@
                    (t (d/dcn-tc-dyn-kernels-ex c nil))))
          (kids (dummy-kids ks 1001 (map)))
          (in-keys (d/dcn-tc-dyn-input-keys c))
-         (refs (input-refs-map in-keys 0 (map)))
+         (refs (p-refs in-keys 0 (map)))
          (plan (cond ((eq mode 'params-only) (d/dcn-tc-dyn-plan-compile-params-only! c kids refs))
                      ((eq mode 'det-dx) (d/dcn-tc-dyn-plan-compile-ex! c kids refs t))
                      (t (d/dcn-tc-dyn-plan-compile-ex! c kids refs nil))))
@@ -244,28 +192,6 @@
     (write-kspecs pdir ks)
     (write-file path (string-join (append hdr kmap-lines (list "LINES") (d/dcntcdynplan-lines plan)) "\n"))
     t))
-
-;; Builds a private libalien_ml_rt.so with Pure-Alien PTX overlays inside tmp at -O2.
-(def- ensure-rt-so! ((cc str) (tmp str)) -> (pair sym str) (!fs !fs-ro !exec !try)
-  (if (equal cc "")
-    (cons 'err "C compiler not found to build libalien_ml_rt.so")
-    (let ((ov (rb/emit-ptx-overlays-into "." tmp "all")))
-      (if (not (eq (car ov) 'ok))
-        (cons 'err (str (cdr ov)))
-        (let* ((so (cat tmp "/libalien_ml_rt.so"))
-               (lr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp) ""))
-               (r (if (not (fx= (at lr 0) 0))
-                    lr
-                    (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math")
-                                         (cdr ov)
-                                         (list "-fPIC" "-shared" "-fvisibility=hidden"
-                                               "ext/ml/alien_ml_rt_lib.c"
-                                               (cat tmp "/rt_dlpack_leaves.o")
-                                               (cat tmp "/rt_dw_stream_leaves.o")
-                                               "-o" so "-pthread" "-ldl" "-lm")) ""))))
-          (if (not (fx= (at r 0) 0))
-            (cons 'err (cat "build libalien_ml_rt.so failed: " (at r 2)))
-            (cons 'ok tmp)))))))
 
 ;; Embedded C GPU driver part 1: headers, half conversions, and FFI/plan helpers.
 (def- c-driver-p1 () -> str

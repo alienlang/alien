@@ -20,18 +20,9 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_ffi_test_helpers :only (check! count-zero-spill-lines entry-from-map extract-c-ptx find-alien-run))
-
-;; Locates build/alien or PATH alien.
-(def- find-alien () -> str (!fs-ro !exec)
-  (if (and (sh/file-p "build/alien") (sh/exec-p "build/alien"))
-    "./build/alien"
-    (let ((w (sh/which "alien")))
-      (if (stringp w) w (error "alien not found")))))
-
-;; Counts non-overlapping occurrences of needle in hay starting at pos.
-(def- count-substr ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((idx (string-find hay needle pos)))
-    (if (fx< idx 0) acc (count-substr hay needle (fx+ idx (len needle)) (fx+ acc 1)))))
+(import ml_ffi_effect_helpers :only (find-alien))
+(import ml_ffi_pure_helpers :only (count-substr))
+(import ml_ffi_str_pure_helpers :only (trim-list))
 
 ;; Indexes all .visible .entry blocks in ONE linear O(N) pass, returning (ordered-names . entry-map).
 (def- index-entries-go ((ptx str) (pos i64) (n i64) (names (list str)) (emap any)) -> (pair (list str) any) !io
@@ -49,10 +40,6 @@
 ;; Builds (ordered-names . entry-map) in O(N) over module ptx.
 (def- index-entries ((ptx str)) -> (pair (list str) any) !io
   (index-entries-go ptx 0 (len ptx) nil (map)))
-
-;; Trims each string in xs in O(N) tail-recursively.
-(def- trim-list ((xs (list str)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (trim-list (cdr xs) (cons (s/trim (car xs)) acc))))
 
 ;; Extracts entry names from (name . params) specs in O(N) tail-recursively.
 (def- spec-names ((specs (list (pair str (list str)))) (acc (list str))) -> (list str)

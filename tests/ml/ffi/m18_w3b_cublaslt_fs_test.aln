@@ -10,6 +10,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime_build :as rb)
+(import ml_ffi_pure_helpers :only (syms->map))
 
 ;; Reports a failed check and aborts the test suite.
 (def- fail! ((msg str)) -> any
@@ -62,10 +63,6 @@
            (r (sh/exec-cmd args "")))
       (check! (fx= (at r 0) 0) (cat "nm failed on " (car objs)))
       (collect-leaf-globals nm darwin (cdr objs) (append acc (parse-nm-names (s/split-lines (at r 1)) nil))))))
-
-;; Converts symbol list into an O(1)-lookup map.
-(def- syms->map ((syms (list str)) (m (map str bool))) -> (map str bool)
-  (if (null syms) m (syms->map (cdr syms) (put m (car syms) t))))
 
 ;; Returns any symbol from leaf-syms that appears in exported-map (O(N+M)).
 (def- find-leaked-syms ((leaf-syms (list str)) (exp-map (map str bool)) (acc (list str))) -> (list str)

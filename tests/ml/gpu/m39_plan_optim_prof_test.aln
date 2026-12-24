@@ -22,7 +22,6 @@
 (import str :as s)
 (import sh :as sh)
 (import ml.cabi_harness :as ch)
-(import ml.bin_codec :as bc)
 (import ml.tensor :as ten)
 (import ml.ops :as ops)
 (import ml.autograd :as ag)
@@ -38,6 +37,8 @@
 (import ml.simt_sim :as sim)
 (import ml.ptx_interp :as pi)
 (import ml_gpu_test_helpers :only (det-f32))
+(import ml_gpu_bin_codec_pure_helpers :only (f32-bit-diffs))
+(import ml_gpu_pure_helpers :only (f32-to-list finite-p))
 
 ;; ---------------------------------------------------------------------------
 ;; Common assertions, deterministic vectors, and Mock-CUDA launcher helpers
@@ -81,10 +82,6 @@
 (def- round-f32 ((x f64)) -> f64
   (f32-vec-ref (f32-vec-make 1 x) 0))
 
-;; True iff x is finite (neither NaN nor +/-Inf).
-(def- finite-p ((x f64)) -> bool
-  (and (f64= x x) (f64= (f64- x x) 0.0)))
-
 ;; Creates a zero-filled immutable f32-vec of length n.
 (def- zeros-f32 ((n i64)) -> f32-vec
   (f32-vec-make n 0.0))
@@ -97,26 +94,10 @@
 (def- seq-f32 ((n i64) (base f64)) -> f32-vec
   (seq-f32-lp 0 n base (f32-vec-make n 0.0)))
 
-;; Converts an f32-vec to a (list f64).
-(def- f32-vec-to-list-lp ((v f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
-  (if (fx>= i n) (reverse acc) (f32-vec-to-list-lp v (fx+ i 1) n (cons (f32-vec-ref v i) acc))))
-
-;; Returns all elements of f32-vec as a list of f64.
-(def- f32-to-list ((v f32-vec)) -> (list f64)
-  (f32-vec-to-list-lp v 0 (f32-vec-len v) nil))
-
-;; Counts bitwise IEEE-754 f32 differences between two f32-vecs of equal length.
-(def- f32-bit-diffs-lp ((a f32-vec) (b f32-vec) (i i64) (n i64) (acc i64)) -> i64
-  (if (fx>= i n)
-    acc
-    (let ((ba (bc/f32-to-bits (f32-vec-ref a i)))
-          (bb (bc/f32-to-bits (f32-vec-ref b i))))
-      (f32-bit-diffs-lp a b (fx+ i 1) n (if (fx= ba bb) acc (fx+ acc 1))))))
-
 ;; Asserts 0 bitwise f32 diffs between f32-vecs a and b.
 (def- assert-f32-bit-exact ((msg str) (a f32-vec) (b f32-vec)) -> bool
   (assert-eq (cat msg " len") (f32-vec-len a) (f32-vec-len b))
-  (assert-eq (cat msg " bit-diffs") 0 (f32-bit-diffs-lp a b 0 (f32-vec-len a) 0)))
+  (assert-eq (cat msg " bit-diffs") 0 (f32-bit-diffs a b 0 (f32-vec-len a) 0)))
 
 ;; Returns maximum absolute difference between two f32-vecs.
 (def- f32-max-diff-lp ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64

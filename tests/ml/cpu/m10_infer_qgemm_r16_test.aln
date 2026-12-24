@@ -26,16 +26,13 @@
 (import ml.runtime :as rt)
 (import ml.quant :as qnt)
 (import ml.runtime_build :as rb)
+(import ml_cpu_test_helpers :only (assert-true fabs))
+(import ml_cpu_num_pure_helpers :only (gen-loop))
+(import ml_cpu_pure_helpers :only (dot-f64-loop f64-list-max href iota make-seq-slots slice-loop))
 
 ;; ---------------------------------------------------------------------------
 ;; Pure helpers and assertions
 ;; ---------------------------------------------------------------------------
-
-;; Raises an error unless cond-val holds.
-(def- assert-true ((name str) (cond-val bool)) -> bool
-  (if cond-val
-    t
-    (error (cat "ASSERTION FAILED (expected true): " name))))
 
 ;; Returns payload of an (ok . val) pair or raises.
 (def- assert-ok ((name str) (res any)) -> any
@@ -48,19 +45,6 @@
   (if (and (pairp res) (eq (car res) 'err) (strx/contains (str (cdr res)) needle))
     t
     (error (cat "ASSERTION FAILED in " name ": expected err containing '" needle "', got " (format-sexp res)))))
-
-;; Returns |x| for f64.
-(def- fabs ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
-
-;; Generates n deterministic f32-rounded floats in [-scale, scale] into a list.
-(def- gen-f32-loop ((i i64) (n i64) (seed i64) (scale f64) (acc (list f64))) -> (list f64)
-  (if (fx>= i n)
-    (reverse acc)
-    (let* ((s (fxmod (fx+ (fx* seed 1103515245) 12345) 2147483648))
-           (u (f64/ (f64 (fxmod (fxshr s 4) 1000003)) 1000003.0))
-           (v (num/f32-round (f64* scale (f64- (f64* 2.0 u) 1.0)))))
-      (gen-f32-loop (fx+ i 1) n s scale (cons v acc)))))
 
 ;; Fills an f32-vec directly without an intermediate list for large buffers.
 (def- gen-f32-vec-loop ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
@@ -78,7 +62,7 @@
 
 ;; Generates a deterministic f32 list of length n.
 (def- gen-f32 ((n i64) (seed i64) (scale f64)) -> (list f64)
-  (gen-f32-loop 0 n (fx+ (fx* seed 7919) 17) scale nil))
+  (gen-loop 0 n (fx+ (fx* seed 7919) 17) scale nil))
 
 ;; Returns the first index where f32-vecs a[ao..ao+n) and b[0..n) differ in bits, or -1.
 (def- bits-diff-at ((a f32-vec) (ao i64) (b f32-vec) (i i64) (n i64)) -> i64
@@ -172,9 +156,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Daemon helpers
 ;; ---------------------------------------------------------------------------
-
-;; Formats a handle as h:<id> for daemon batch ops.
-(def- href ((h i64)) -> str (cat "h:" (str h)))
 
 ;; Writes an executable shell wrapper pinning ALIEN_ML_QGEMM_IMPL and ALIEN_ML_THREADS.
 (def- make-env-wrapper! ((wrapper str) (rt-bin str) (impl str) (threads i64)) -> str (!fs !exec)
@@ -703,24 +684,14 @@
                      (fx= (bc/f32-to-bits (f32-vec-ref src src-i)) (bc/f32-to-bits (f32-vec-ref got idx))))
         (verify-r3-bcast src got (fx+ idx 1) tlen heads hd)))))
 
-;; Pure f64 dot product of q[qo..qo+d) and k[ko..ko+d).
-(def- f64-dot ((q f32-vec) (qo i64) (k f32-vec) (ko i64) (j i64) (d i64) (acc f64)) -> f64
-  (if (fx>= j d)
-    acc
-    (f64-dot q qo k ko (fx+ j 1) d (f64+ acc (f64* (f32-vec-ref q (fx+ qo j)) (f32-vec-ref k (fx+ ko j)))))))
-
 ;; Computes pure f64 attention score list [0..klen) for one head against dense K [klen, nkv, D].
 (def- f64-attn-scores ((q f32-vec) (qo i64) (k f32-vec) (nkv i64) (kvh i64) (d i64)
                        (scale f64) (ti i64) (klen i64) (acc (list f64))) -> (list f64)
   (if (fx>= ti klen)
     (reverse acc)
     (let* ((ko (fx* (fx+ (fx* ti nkv) kvh) d))
-           (sc (f64* (f64-dot q qo k ko 0 d 0.0) scale)))
+           (sc (f64* (dot-f64-loop q qo k ko 0 d 0.0) scale)))
       (f64-attn-scores q qo k nkv kvh d scale (fx+ ti 1) klen (cons sc acc)))))
-
-;; Finds max of a non-empty f64 list.
-(def- f64-list-max ((xs (list f64)) (best f64)) -> f64
-  (if (null xs) best (f64-list-max (cdr xs) (if (f64> (car xs) best) (car xs) best))))
 
 ;; Computes exp(s - m) weights and their sum.
 (def- f64-exp-weights ((xs (list f64)) (m f64) (acc (list f64)) (tot f64)) -> (pair (list f64) f64)
@@ -762,16 +733,6 @@
         (verify-attn-head-cols (car wt) (cdr wt) v nkv kvh d got (fx* qh d) 0 1.0e-5 (cat tag " h=" (str qh)))
         (verify-attn-all-heads q k v got nh nkv d klen scale (fx+ qh 1) tag)))))
 
-;; Builds a slot map placing klen tokens sequentially across blocks of size blk-sz.
-(def- make-seq-slots ((i i64) (klen i64) (blk-sz i64) (acc (list i64))) -> (list i64)
-  (if (fx>= i klen)
-    (reverse acc)
-    (make-seq-slots (fx+ i 1) klen blk-sz (cons (fxmod i blk-sz) (cons (fx/ i blk-sz) acc)))))
-
-;; Builds block table [0, 1, ..., nblk-1].
-(def- make-iota ((i i64) (n i64) (acc (list i64))) -> (list i64)
-  (if (fx>= i n) (reverse acc) (make-iota (fx+ i 1) n (cons i acc))))
-
 ;; Runs one D=32 paged attention test on sess and returns the output f32-vec.
 (def- run-pa-d32! ((sess rt/RtSession) (q f32-vec) (k f32-vec) (v f32-vec)
                    (nh i64) (nkv i64) (blk-sz i64) (klen i64) (scale f64)) -> f32-vec (!io !fs !net !try)
@@ -783,7 +744,7 @@
          (hsm (assert-ok "pa sm" (rt/rt-upload-i32 sess (i32-vec-from-list (make-seq-slots 0 klen blk-sz nil)))))
          (_ap (assert-ok "pa apply" (rt/rt-kv-pool-apply! sess kp vp 0 0 hk hv hsm klen)))
          (hq (assert-ok "pa hq" (rt/rt-upload-f32 sess q)))
-         (hbt (assert-ok "pa bt" (rt/rt-upload-i32 sess (i32-vec-from-list (make-iota 0 nblk nil)))))
+         (hbt (assert-ok "pa bt" (rt/rt-upload-i32 sess (i32-vec-from-list (iota 0 nblk nil)))))
          (hql (assert-ok "pa ql" (rt/rt-upload-i32 sess (i32-vec-from-list (list 1)))))
          (hsl (assert-ok "pa sl" (rt/rt-upload-i32 sess (i32-vec-from-list (list klen)))))
          (ho (assert-ok "pa run" (rt/rt-paged-attn! sess hq kp vp hbt hql hsl 1 nh nkv nblk t scale)))
@@ -806,7 +767,7 @@
       (check-pa-case! s-1t s-8t 4 2 16 25 scale 104 "d32 gqa2 S=16 L=25")
       ;; 3) D=32 GQA-2 NaN fallback: head 0 has NaN in Q -> head 0 all NaN, head 1 stays finite and accurate!
       (let* ((q-base (gen-f32-vec (fx* 4 32) 105 0.8))
-             (q-nan (f32-vec-from-list (replace-at (vec-to-list-f32 q-base 0 (fx* 4 32) nil) 5 (f64/ 0.0 0.0))))
+             (q-nan (f32-vec-from-list (replace-at (slice-loop q-base 0 (fx* 4 32) nil) 5 (f64/ 0.0 0.0))))
              (k (gen-f32-vec (fx* 11 (fx* 2 32)) 106 0.8))
              (v (gen-f32-vec (fx* 11 (fx* 2 32)) 107 0.8))
              (o1 (run-pa-d32! s-1t q-nan k v 4 2 8 11 scale))
@@ -821,12 +782,6 @@
                  (wt (f64-exp-weights scores mx nil 0.0)))
             (verify-attn-head-cols (car wt) (cdr wt) v 2 0 32 o8 32 0 1.0e-5 "d32 gqa2 nan-sibling h=1"))))
       t)))
-
-;; Converts f32-vec slice [i..n) to a list of f64.
-(def- vec-to-list-f32 ((v f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
-  (if (fx>= i n)
-    (reverse acc)
-    (vec-to-list-f32 v (fx+ i 1) n (cons (f32-vec-ref v i) acc))))
 
 ;; Checks one D=32 paged attention configuration for f64 accuracy (< 1e-5) and 1T == 8T bitwise parity.
 (def- check-pa-case! ((s-1t rt/RtSession) (s-8t rt/RtSession) (nh i64) (nkv i64) (blk-sz i64)

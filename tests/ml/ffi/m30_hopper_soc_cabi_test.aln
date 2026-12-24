@@ -6,6 +6,8 @@
 ;; C ABI imports (thin fake-CUDA callback shim hsoc_abi.o + rt_cuda_hopper_soc.o)
 ;; ---------------------------------------------------------------------------
 
+(import ml_ffi_pure_helpers :only (cu-ok))
+
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-strstr "strstr" ((hay c-ptr) (needle c-str)) -> c-ptr)
@@ -46,9 +48,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Constants & helpers
 ;; ---------------------------------------------------------------------------
-
-;; Returns CUDA_SUCCESS constant (0).
-(def- cu-ok () -> i64 0)
 
 ;; Returns RT_SM90_INELIGIBLE sentinel (-1).
 (def- sm90-ineligible () -> i64 -1)

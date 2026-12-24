@@ -20,6 +20,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_pure_helpers :only (u16-nan-p u16-ord))
 
 ;; Fails the test with a diagnostic message.
 (def- check ((label str) (pass bool)) -> bool
@@ -179,15 +180,6 @@
     (mh/free-all! gpu o1)
     (ok "PLAN_FREE" (rt/rt-plan-free gpu plan))
     y))
-
-;; Maps a 16-bit IEEE/bf16 bit pattern to a signed monotonic integer order for exact ULP distance.
-(def- u16-ord ((u i64)) -> i64
-  (if (fx>= u 32768) (fx- 0 (fxand u 32767)) u))
-
-;; True when u is a NaN bit pattern for dt (bf16 or f16).
-(def- u16-nan-p ((dt sym) (u i64)) -> bool
-  (let ((mag (fxand u 32767)))
-    (if (eq dt 'bf16) (fx> mag 32640) (fx> mag 31744))))
 
 ;; Counts differing 16-bit elements and max ULP distance between two raw little-endian 16-bit byte strings.
 (def- ulp-diff-bytes ((dt sym) (a str) (b str) (i i64) (n i64) (cnt i64) (max-ulp i64)) -> (pair i64 i64)

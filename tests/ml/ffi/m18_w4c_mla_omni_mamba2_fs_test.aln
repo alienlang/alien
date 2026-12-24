@@ -13,6 +13,7 @@
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import ml_ffi_test_helpers :only (find-tool))
+(import ml_ffi_pure_helpers :only (syms->map))
 
 ;; Pure-Alien C-ABI driver preamble + extern declarations + buffer writers.
 (def- drv-preamble () -> str
@@ -313,10 +314,6 @@
       (if (fx>= (length ws) 3)
         (nm-sym-names txt (cdr lines) (cons (nth 2 ws) acc))
         (nm-sym-names txt (cdr lines) acc)))))
-
-;; Indexes symbol names into an O(1) lookup map for O(S + D) leak checks.
-(def- syms->map ((xs (list str)) (m (map str bool))) -> (map str bool)
-  (if (null xs) m (syms->map (cdr xs) (put m (car xs) t))))
 
 ;; Collects all defined global symbols across the 4 W4C leaf .o files and verifies 0 UND + 0 leaks in libalien_ml_rt.{so,dylib}.
 (def- audit-symbols! ((objs (list str))) -> bool (!io !fs-ro !exec)

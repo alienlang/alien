@@ -6,6 +6,8 @@
 ;;; (run under plain -O3, ASan+UBSan+LSan when available, and Valgrind in m13_ffi_inproc_rt_test).
 
 (import str :as s)
+(import ml_ffi_pure_helpers :only (push-repeat!))
+(import ml_ffi_str_pure_helpers :only (has-ws?))
 
 ;; C shim for DLManagedTensor->deleter invocation and O_NOFOLLOW/O_EXCL POSIX file helpers.
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
@@ -552,12 +554,6 @@
     sb
     (push-range! (strbuf-push-str! (strbuf-push-byte! sb 32) (str i)) (fx+ i 1) hi)))
 
-;; Appends `rep` copies of `tok` to sb in O(N).
-(def- push-repeat! ((sb !strbuf) (tok str) (rep i64)) -> !strbuf
-  (if (fx<= rep 0)
-    sb
-    (push-repeat! (strbuf-push-str! sb tok) tok (fx- rep 1))))
-
 ;; Exact port of st_large_plan: 4096 inputs, 4096 outputs, 16384 ops across plan_run, plan_run_handles, plan_sync_io.
 (def- test-large-plan! () -> bool (!io !ffi)
   (let* ((nio 4096) (nops 16384)
@@ -856,10 +852,6 @@
     (progn
       (test-dlpack-one-mode! mode n)
       (run-dlpack-modes! n (fx+ mode 1)))))
-
-;; Returns true iff s contains ASCII whitespace (disallowed in whitespace-delimited TBE_MMAP_OPEN RPC paths).
-(def- has-ws? ((sv str)) -> bool
-  (or (s/contains sv " ") (s/contains sv "\t") (s/contains sv "\n") (s/contains sv "\r")))
 
 ;; Entrypoint: requires 1 CLI argument (non-empty private, whitespace-free temp dir for mmap fixtures).
 (def xa-cli-main () -> i64 (!io !ffi)

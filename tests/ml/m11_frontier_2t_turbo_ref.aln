@@ -7,10 +7,7 @@
 (import ml.num :as num)
 (import m11_ref_common :as rc)
 (import m11_ref_math :as rm)
-
-;; Copies f64-vec into fresh affine !f64-vec.
-(def- copy-f64-loop ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
-  (if (fx>= i n) dst (copy-f64-loop src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
+(import ml_root_pure_helpers :only (copy-f64-loop w4-dot))
 
 ;; Applies row-specific edge patterns to qkva[66, 640]: zero row 5, tiny row 6, spiky row 7, log-uniform row 8.
 (def- patch-qkva! ((src f64-vec) (rng i64-vec)) -> (pair f64-vec i64-vec)
@@ -423,15 +420,6 @@
     (print (cat "MLA_PREFILL_ATTN vs float64: max_abs_err=" (str err)
                 " (scale " (str mag) ", rows 70 at p0 30, 4 heads)" (if ok " PASS" " FAIL")))
     (if ok 0 1)))
-
-;; Dequantized W4 row dot product for moe-check.
-(def- w4-dot ((codes u8-vec) (scales f64-vec) (x f64-vec) (cbase i64) (sbase i64) (xbase i64)
-              (c i64) (cols i64) (acc f64)) -> f64
-  (if (fx>= c cols) acc
-    (let* ((q (f64 (fx- (u8-vec-ref codes (fx+ cbase c)) 8)))
-           (sc (f64-vec-ref scales (fx+ sbase (fxshr c 7))))
-           (xv (f64-vec-ref x (fx+ xbase c))))
-      (w4-dot codes scales x cbase sbase xbase (fx+ c 1) cols (f64+ acc (f64* (f64* q sc) xv))))))
 
 ;; Computes inter row[0..128) for moe-check (E=24, D=256, I=128).
 (def- moe-gu-row ((guc u8-vec) (gus f64-vec) (x f64-vec) (row !f64-vec) (e i64) (t0 i64) (r i64)) -> f64-vec

@@ -10,6 +10,10 @@
 (import ml.runtime :as rt)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :only (count-code-lines cuda-required-p f32-eq-p find-cc find-cuda-tool))
+(import ml_recsys_perf_effect_helpers :only (sanitize-enabled-p))
+(import ml_recsys_perf_pure_helpers :only (fill-rnd! idx-or-end list->f64v-acc list->i32v list->i64v lw-f32 pair-u64-and pair-u64-or pair-u64-shl parse-kv-i64 parse-ptxas-regs u64-add u64-eq u64-lt u64-mk u64-mul32 u64-of))
+(import ml_recsys_perf_str_pure_helpers :only (g-trim-all))
 
 ;; Aborts with a clear diagnostic when an invariant fails.
 (def- check ((label str) (ok bool)) -> bool
@@ -23,54 +27,10 @@
 (def- raises-p ((thunk (fn () any))) -> bool !try
   (eq (at (xa-try thunk) 0) 'err))
 
-;; Returns first index of needle in hay, or (len hay) when absent.
-(def- idx-or-end ((hay str) (needle str)) -> i64
-  (let ((i (string-find hay needle 0))) (if (fx< i 0) (len hay) i)))
-
-;; Counts non-comment lines containing needle.
-(def- count-code-lines ((ls (list str)) (needle str) (acc i64)) -> i64
-  (if (null ls) acc
-    (let ((tr (s/trim-left (car ls))))
-      (count-code-lines (cdr ls) needle
-                        (if (and (not (s/starts-with tr ";")) (s/contains tr needle)) (fx+ acc 1) acc)))))
-
-;; Locates a host tool on PATH or standard CUDA 12.8 locations, or "".
-(def- find-cuda-tool ((name str)) -> str (!fs-ro !exec !try)
-  (let ((p (sh/which name)))
-    (cond
-      ((not (null p)) p)
-      ((sh/exists-p (cat "/usr/local/cuda-12.8/bin/" name)) (cat "/usr/local/cuda-12.8/bin/" name))
-      ((sh/exists-p (cat "/usr/local/cuda/bin/" name)) (cat "/usr/local/cuda/bin/" name))
-      (t ""))))
-
-;; Finds a C compiler on PATH, or "".
-(def- find-cc () -> str (!fs-ro !exec !try)
-  (let ((g (sh/which "gcc")) (c (sh/which "cc")) (cl (sh/which "clang")))
-    (cond ((not (null g)) g) ((not (null c)) c) ((not (null cl)) cl) (t ""))))
-
 ;; True when CUDA is not masked off via CUDA_VISIBLE_DEVICES="".
 (def- cuda-enabled-p () -> bool (!fs-ro !exec !try)
   (let ((v (sh/getenv "CUDA_VISIBLE_DEVICES")))
     (not (and (stringp v) (equal v "")))))
-
-;; True when ALIEN_ML_REQUIRE_CUDA=1 is set.
-(def- cuda-required-p () -> bool (!fs-ro !exec !try)
-  (let ((v (sh/getenv "ALIEN_ML_REQUIRE_CUDA")))
-    (and (stringp v) (equal v "1"))))
-
-;; True when ALIEN_CR19_SANITIZE=1 is set.
-(def- sanitize-enabled-p () -> bool (!fs-ro !exec !try)
-  (let ((v (sh/getenv "ALIEN_CR19_SANITIZE")))
-    (and (stringp v) (equal v "1"))))
-
-;; Parses an integer value after key (e.g. "captures=") in a space-delimited info string.
-(def- parse-kv-i64 ((txt str) (key str)) -> i64
-  (let ((i (string-find txt key 0)))
-    (if (fx< i 0) -1
-      (let* ((st (fx+ i (len key)))
-             (sp (string-find txt " " st))
-             (en (if (fx< sp 0) (len txt) sp)))
-        (int (sub txt st en))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: Pure --caps none, 0 !dyn, 0 bra.uni, 24/24 ptxas -v & CPU FD Gradcheck
@@ -97,23 +57,6 @@
 (def- list->f64v ((xs (list f64))) -> f64-vec
   (let ((n (length xs)))
     (list->f64v-acc xs 0 (f64-vec-make n 0.0))))
-
-(def- list->f64v-acc ((xs (list f64)) (i i64) (v f64-vec)) -> f64-vec
-  (if (null xs) v (list->f64v-acc (cdr xs) (fx+ i 1) (put v i (car xs)))))
-
-;; Builds an i64-vec from a list of i64 values.
-(def- list->i64v ((xs (list i64))) -> i64-vec
-  (list->i64v-acc xs 0 (i64-vec-make (length xs) 0)))
-
-(def- list->i64v-acc ((xs (list i64)) (i i64) (v i64-vec)) -> i64-vec
-  (if (null xs) v (list->i64v-acc (cdr xs) (fx+ i 1) (put v i (car xs)))))
-
-;; Builds an i32-vec from a list of i64 values.
-(def- list->i32v ((xs (list i64))) -> i32-vec
-  (list->i32v-acc xs 0 (i32-vec-make (length xs) 0)))
-
-(def- list->i32v-acc ((xs (list i64)) (i i64) (v i32-vec)) -> i32-vec
-  (if (null xs) v (list->i32v-acc (cdr xs) (fx+ i 1) (put v i (car xs)))))
 
 ;; Verifies config validators, plan builders, and pure CPU FP64 finite-difference gradchecks.
 (def- gate-contracts-and-fd! () -> bool (!io !try)
@@ -196,14 +139,6 @@
     (check (cat name ": has mul.wide.u32") (s/contains ptx "mul.wide.u32"))
     t))
 
-;; Parses integer after "Used " in ptxas -v output, or -1 when absent.
-(def- parse-ptxas-regs ((txt str)) -> i64
-  (let ((i (string-find txt "Used " 0)))
-    (if (fx< i 0) -1
-      (let* ((st (fx+ i 5))
-             (sp (string-find txt " " st)))
-        (if (fx< sp 0) -1 (int (sub txt st sp)))))))
-
 ;; Compiles one PTX file with ptxas -v on arch and verifies 0 stack, 0 spills, 0 warnings, and reg cap.
 (def- check-ptxas-one! ((ptxas str) (dir str) (tag str) (arch str) (ptx str) (reg-cap i64)) -> bool (!fs !exec !try)
   (let* ((pf (cat dir "/" tag "_" arch ".ptx"))
@@ -257,51 +192,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Gate 1d: GPU-Free Semantic PTX Guard & Math Evaluator
 ;; ---------------------------------------------------------------------------
-
-;; Exact 64-bit unsigned integer as (hi32 . lo32) pair.
-(def- u64-mk ((hi i64) (lo i64)) -> (pair i64 i64)
-  (cons (fxand hi 4294967295) (fxand lo 4294967295)))
-
-;; Converts non-negative fixnum into (hi32 . lo32) u64 pair.
-(def- u64-of ((x i64)) -> (pair i64 i64) (u64-mk (fxshr x 32) x))
-
-;; Adds two u64 pairs modulo 2^64.
-(def- u64-add ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
-  (let* ((lo (fx+ (cdr a) (cdr b))) (c (fxshr lo 32)))
-    (u64-mk (fx+ (fx+ (car a) (car b)) c) lo)))
-
-;; Shifts u64 pair left by k bits (0 <= k < 32).
-(def- pair-u64-shl ((a (pair i64 i64)) (k i64)) -> (pair i64 i64)
-  (if (fx= k 0) a (u64-mk (fxor (fxshl (car a) k) (fxshr (cdr a) (fx- 32 k))) (fxshl (cdr a) k))))
-
-;; Bitwise OR on u64 pairs.
-(def- pair-u64-or ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
-  (u64-mk (fxor (car a) (car b)) (fxor (cdr a) (cdr b))))
-
-;; Bitwise AND on u64 pairs.
-(def- pair-u64-and ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
-  (u64-mk (fxand (car a) (car b)) (fxand (cdr a) (cdr b))))
-
-;; Unsigned equality on u64 pairs.
-(def- u64-eq ((a (pair i64 i64)) (b (pair i64 i64))) -> bool
-  (and (fx= (car a) (car b)) (fx= (cdr a) (cdr b))))
-
-;; Unsigned less-than on u64 pairs.
-(def- u64-lt ((a (pair i64 i64)) (b (pair i64 i64))) -> bool
-  (or (fx< (car a) (car b)) (and (fx= (car a) (car b)) (fx< (cdr a) (cdr b)))))
-
-;; Multiplies two u32 ints into a (hi32 . lo32) u64 pair.
-(def- u64-mul32 ((a i64) (b i64)) -> (pair i64 i64)
-  (let* ((a0 (fxand a 65535)) (a1 (fxand (fxshr a 16) 65535))
-         (b0 (fxand b 65535)) (b1 (fxand (fxshr b 16) 65535))
-         (p0 (fx* a0 b0)) (pm (fx+ (fx* a0 b1) (fx* a1 b0))) (p2 (fx* a1 b1))
-         (lo (fx+ p0 (fxshl (fxand pm 65535) 16)))
-         (hi (fx+ (fx+ p2 (fxshr pm 16)) (fxshr lo 32))))
-    (u64-mk hi lo)))
-
-;; Trims every string in xs.
-(def- trim-list ((xs (list str)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (trim-list (cdr xs) (cons (s/trim (car xs)) acc))))
 
 ;; Appends trimmed non-empty statements from semicolon-split parts onto acc.
 (def- push-semi-stmts ((parts (list str)) (acc (list str))) -> (list str)
@@ -364,7 +254,7 @@
         (t
          (let* ((sp (string-find st " " 0))
                 (op (if (fx< sp 0) st (sub st 0 sp)))
-                (ops (if (fx< sp 0) nil (trim-list (s/split-str (sub st (fx+ sp 1) (len st)) ",") nil))))
+                (ops (if (fx< sp 0) nil (g-trim-all (s/split-str (sub st (fx+ sp 1) (len st)) ",") nil))))
            (cond
              ((equal op "ld.param.u64")
               (let ((pn (sub (at ops 1) 1 (fx- (len (at ops 1)) 1))))
@@ -401,13 +291,6 @@
               (eval-lw-guard rest r32 r64 (put rp (at ops 0) (lw-cmp-int op r32 r64 (at ops 1) (at ops 2))) sl0))
              (t (error (cat "lw-sem: unsupported guard op " op))))))))))
 
-;; Simulates f32 overflow rounding to +/-Inf for inner-loop PTX evaluator.
-(def- lw-f32 ((x f64)) -> f64
-  (cond ((not (f64= x x)) x)
-        ((f64> x 3.4028234663852886e38) (f64/ 1.0 0.0))
-        ((f64< x -3.4028234663852886e38) (f64/ -1.0 0.0))
-        (t x)))
-
 ;; Reads f32 register or PTX 0f hex constant.
 (def- lw-rdf ((rf (map str f64)) (tok str)) -> f64
   (cond
@@ -443,7 +326,7 @@
             (eval-lw-math rest rf rp)))
         (let* ((sp (string-find st " " 0))
                (op (sub st 0 sp))
-               (ops (trim-list (s/split-str (sub st (fx+ sp 1) (len st)) ",") nil)))
+               (ops (g-trim-all (s/split-str (sub st (fx+ sp 1) (len st)) ",") nil)))
           (cond
             ((equal op "add.rn.f32") (eval-lw-math rest (put rf (at ops 0) (lw-f32 (f64+ (lw-rdf rf (at ops 1)) (lw-rdf rf (at ops 2))))) rp))
             ((equal op "sub.rn.f32") (eval-lw-math rest (put rf (at ops 0) (lw-f32 (f64- (lw-rdf rf (at ops 1)) (lw-rdf rf (at ops 2))))) rp))
@@ -850,13 +733,6 @@
 (def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
   (if (null hs) t (progn (rt/rt-free sess (car hs)) (free-hs! sess (cdr hs)))))
 
-;; Fills an f32-vec with deterministic pseudo-random values in [-sc, sc].
-(def- fill-rnd! ((v f32-vec) (i i64) (n i64) (s i64) (sc f64)) -> f32-vec
-  (if (fx>= i n) v
-    (let* ((s1 (fx+ (fx* s 1103515245) 12345))
-           (u (f64/ (f64 (fxand (fxshr s1 16) 32767)) 16384.0)))
-      (fill-rnd! (put v i (f64* (f64- u 1.0) sc)) (fx+ i 1) n s1 sc))))
-
 ;; Fills non-negative relevance labels in {0, 1, 2, 3}.
 (def- fill-lbl! ((v f32-vec) (i i64) (n i64) (s i64)) -> f32-vec
   (if (fx>= i n) v
@@ -876,10 +752,6 @@
     ((eq dt 'bf16) (ok "dl-bf16" (rt/rt-download-bf16 sess h)))
     ((eq dt 'f16) (ok "dl-f16" (rt/rt-download-f16 sess h)))
     (t (ok "dl-f32" (rt/rt-download-f32 sess h)))))
-
-;; True when two f32-vecs are bit-for-bit identical across n elements.
-(def- f32-eq-p ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
-  (cond ((fx>= i n) t) ((not (f64= (at a i) (at b i))) nil) (t (f32-eq-p a b (fx+ i 1) n))))
 
 ;; Runs one A/B/A CUDA-Graph capture + replay check on either ListNet or LambdaRank for dtype dt.
 (def- run-cgraph-aba! ((sess rt/RtSession) (is-lr bool) (dt sym)) -> bool (!io !fs !fs-ro !net !try)

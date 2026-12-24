@@ -38,6 +38,8 @@
 (import ml.runtime_build :as rb)
 (import sh :as sh)
 (import str :as s)
+(import ml_recsys_perf_effect_helpers :only (sanitizer))
+(import ml_recsys_perf_pure_helpers :only (f64-abs))
 
 ;; Fails the test with a diagnostic message.
 (def- check ((label str) (pass bool)) -> bool
@@ -262,10 +264,6 @@
 (def- run-mixed-f32! ((r Rig) (k i64)) -> (pair (list str) f32-vec) (!io !fs-ro !net !try)
   (let* ((hs (run-on! r (set-of r k))) (g (ok "download GEMM" (rt/rt-download-f32 (rig-sess r) (nth 2 hs)))))
     (cons (take-bytes! (rig-sess r) hs) g)))
-
-;; |x|.
-(def- f64-abs ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; One rotating step on the three GPU rigs: every output bit-identical; returns the patched bytes.
 (def- gpu-step! ((eg Rig) (sg Rig) (pg Rig) (k i64)) -> (list str) (!io !fs-ro !net !try)
@@ -654,12 +652,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Gate 2e: compute-sanitizer memcheck
 ;; ---------------------------------------------------------------------------
-
-;; Absolute compute-sanitizer path or "".
-(def- sanitizer () -> str (!fs-ro)
-  (cond ((sh/exec-p "/usr/local/cuda-12.8/bin/compute-sanitizer") "/usr/local/cuda-12.8/bin/compute-sanitizer")
-        ((sh/exec-p "/usr/local/cuda/bin/compute-sanitizer") "/usr/local/cuda/bin/compute-sanitizer")
-        (t "")))
 
 ;; The patched mixed and elementwise plans plus a pool trim under memcheck: 0 errors.
 (def- gate-memcheck! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)

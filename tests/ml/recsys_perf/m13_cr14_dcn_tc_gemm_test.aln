@@ -25,6 +25,10 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ml_recsys_perf_common_pure_helpers :only (gen-vec))
+(import ml_recsys_perf_effect_helpers :only (find-ptxas))
+(import ml_recsys_perf_pure_helpers :only (copy-f32-loop rel-of))
+(import ml_recsys_perf_str_pure_helpers :only (code-of line-index no-nonzero-stack-or-spill))
 
 ;; Fails the test with a descriptive message.
 (def- check ((label str) (pass bool)) -> bool
@@ -34,28 +38,6 @@
 (def- ok ((label str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
     (error (cat "m13_cr14_dcn_tc_gemm_test " label ": " (format-sexp r)))))
-
-;; Fills v[i..n) with deterministic values in (-scale, scale).
-(def- fill-vec! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
-  (if (fx>= i n) v
-    (let* ((nx (mh/lcg seed))
-           (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0))
-           ((v1 !f32-vec) (put v i (f64* scale u))))
-      (fill-vec! v1 (fx+ i 1) n nx scale))))
-
-;; Generates n deterministic f32 values in (-scale, scale).
-(def- gen-vec ((n i64) (seed i64) (scale f64)) -> f32-vec
-  (fill-vec! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 17)) scale))
-
-;; Strips comment lines from source text.
-(def- code-of ((src str)) -> str
-  (string-join (code-lines (s/split-lines src) nil) "\n"))
-
-;; Tail helper for code-of.
-(def- code-lines ((ls (list str)) (acc (list str))) -> (list str)
-  (cond ((null ls) (reverse acc))
-        ((s/starts-with (s/trim (car ls)) ";") (code-lines (cdr ls) acc))
-        (t (code-lines (cdr ls) (cons (car ls) acc)))))
 
 ;; Formats a floating-point number to 1 decimal place.
 (def- fmt1 ((x f64)) -> str
@@ -129,14 +111,6 @@
     (print "[PASS] Gate 1b: fail-closed dtype/bias/shape/index/missing-kernel/invalid-kid/ref guards")
     t))
 
-;; Finds ptxas on PATH or standard CUDA toolkit path, or nil if absent.
-(def- find-ptxas () -> (? str) (!fs-ro !exec !try)
-  (let ((p (sh/which "ptxas")))
-    (cond ((not (null p)) p)
-          ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
-          ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
-          (t nil))))
-
 ;; Collects all kernel PTX entries across bf16/f16, nk/kn, f32/dt bias, fwd/train/bwd/prep/general.
 (def- all-ptx-entries ((dts (list sym)) (acc (list (list str)))) -> (list (list str))
   (if (null dts) (reverse acc)
@@ -155,15 +129,6 @@
                      (dcn/dcn-tc-general-fwd-ptx dt nil dt t)
                      (dcn/dcn-tc-general-bwd-dx-ptx dt nil t))
                acc)))))
-
-;; True when every stack/spill line in ptxas -v output reports 0 bytes.
-(def- no-nonzero-stack-or-spill ((ls (list str))) -> bool
-  (cond
-    ((null ls) t)
-    ((and (s/contains (car ls) "bytes stack frame")
-          (not (s/contains (car ls) "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")))
-     nil)
-    (t (no-nonzero-stack-or-spill (cdr ls)))))
 
 ;; Checks ptxas -v output for 0 stack frame, 0 spills, and 0 warnings on one arch.
 (def- check-ptxas-arch! ((ptxas str) (ptx-path str) (cubin str) (arch str)) -> bool (!io !exec !try)
@@ -200,12 +165,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Gate 1d: fail-closed launch guards + alignment / shape dispatch (structural, GPU-free)
 ;; ---------------------------------------------------------------------------
-
-;; Index of the first line of ls containing needle (counting from i), or -1.
-(def- line-index ((ls (list str)) (needle str) (i i64)) -> i64
-  (cond ((null ls) -1)
-        ((s/contains (car ls) needle) i)
-        (t (line-index (cdr ls) needle (fx+ i 1)))))
 
 ;; Index of the first global memory access (ld / st / red / cp.async) or barrier of ls (from i), or -1.
 (def- first-global ((ls (list str)) (i i64)) -> i64
@@ -395,10 +354,6 @@
                     (put acc (dcn/dcntckspec-name k)
                          (mh/load-ptx-i64! sess (dcn/dcntckspec-name k) (dcn/dcntckspec-ptx k) (dcn/dcntckspec-block k)))))))
 
-;; Relative L2 error from squared diff e2 and squared ref r2.
-(def- rel-of ((e2 f64) (r2 f64)) -> f64
-  (if (not (f64> r2 1.0e-30)) (f64sqrt e2) (f64sqrt (f64/ e2 r2))))
-
 ;; Tolerance by dtype (bf16 has 7-bit mantissa, f16 10-bit).
 (def- dt-tol ((dt sym)) -> f64
   (if (eq dt 'f16) 4.0e-3 2.5e-2))
@@ -551,13 +506,7 @@
 
 ;; Copies src[0..n) into a new f32-vec of length n+1 with 7.0 at index n.
 (def- vec-with-canary ((src f32-vec) (n i64)) -> f32-vec
-  (vec-copy-canary! src (f32-vec-make (fx+ n 1) 7.0) 0 n))
-
-;; Tail helper for vec-with-canary.
-(def- vec-copy-canary! ((src f32-vec) (dst !f32-vec) (i i64) (n i64)) -> !f32-vec
-  (if (fx>= i n) dst
-    (let (((d1 !f32-vec) (put dst i (at src i))))
-      (vec-copy-canary! src d1 (fx+ i 1) n))))
+  (copy-f32-loop src (f32-vec-make (fx+ n 1) 7.0) 0 n))
 
 ;; FP64 reference for bwd-prep: computes dy, dx0, and db over rows [0, m) and cols [0, n).
 (def- ref-bwd-prep! ((dout f32-vec) (x0 f32-vec) (yb f32-vec) (dx0-init (? f32-vec))

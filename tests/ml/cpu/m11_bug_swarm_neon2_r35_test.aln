@@ -25,6 +25,7 @@
 (import ml.ann :as ann)
 (import ml.ann_rt :as art)
 (import ml.plan_opt_rt :as popt)
+(import ml_cpu_pure_helpers :only (assert-true))
 
 ;; Unwraps an (ok . v) result or raises a descriptive test failure.
 (def- assert-ok ((label str) (res (pair sym any))) -> any
@@ -37,12 +38,6 @@
   (if (eq (car res) 'err)
     t
     (error (cat "FAIL [" label "]: expected err, got " (format-sexp res)))))
-
-;; Asserts cond-v is true, raising label otherwise.
-(def- assert-true ((label str) (cond-v bool)) -> bool
-  (if cond-v
-    t
-    (error (cat "FAIL [" label "]"))))
 
 ;; Converts a numeric value (f64 or integer) to f64.
 (def- to-f64 ((v any)) -> f64

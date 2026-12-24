@@ -11,6 +11,10 @@
 (import testkit :as tk)
 (import ml.runtime_build :as rt-build)
 (import ml_ffi_test_helpers :only (count-occ))
+(import ml_ffi_effect_helpers :only (prepend-ld))
+(import ml_ffi_pure_helpers :only (c-flags c-libs f32-bits-to-f8 host-push-u32))
+(import ml_ffi_str_effect_helpers :only (relay run-step!))
+(import ml_ffi_str_pure_helpers :only (host-nonempty-lines))
 
 ;; Reports a failed check and aborts.
 (def- check! ((label str) (ok bool)) -> bool
@@ -145,39 +149,6 @@
     (check! "SwishLN has no other rsqrt.approx site" (fx= (count-occ hdr "rsqrt.approx" 0 0) nr))
     (print "[PASS] PTX SwishLN rsqrt NR finite + non-subnormal ssq guard pins (positive + 6 mutant guards)")
     t))
-
-;; Prints each line of txt with prefix pfx.
-(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
-  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
-
-;; Relays non-empty output lines with prefix pfx.
-(def- relay ((pfx str) (txt str)) -> bool !io
-  (if (fx= (len txt) 0) t (relay-lines pfx (s/split-lines (s/rstrip-nl txt)))))
-
-;; Strict C11 warning and FP flags matching libalien_ml_rt.so builds.
-(def- c-flags () -> (list str)
-  (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
-
-;; Standard link libraries for libalien_ml_rt.so and C test binaries.
-(def- c-libs () -> (list str)
-  (list "-pthread" "-ldl" "-lm"))
-
-;; Prepends dir to LD_LIBRARY_PATH.
-(def- prepend-ld ((dir str)) -> str !exec
-  (let ((cur (sh/getenv "LD_LIBRARY_PATH")))
-    (if (and (stringp cur) (fx> (len cur) 0)) (cat dir ":" cur) dir)))
-
-;; Runs one command, prints [PASS]/[FAIL], relays output on failure or show-out.
-(def- run-step! ((label str) (argv (list str)) (env (list (pair str str))) (show-out bool)) -> bool (!io !exec)
-  (let* ((res (sh/exec-env env argv ""))
-         (ok (fx= (at res 0) 0)))
-    (print (cat (if ok "[PASS] " "[FAIL] ") label))
-    (if (or show-out (not ok))
-      (progn
-        (relay "  " (at res 1))
-        (relay "  [err] " (at res 2)))
-      nil)
-    ok))
 
 ;; Builds (or reuses via ALIEN_ML_RT_LIBDIR) libalien_ml_rt.so, mock_libcuda.so, and Pure-Alien m16_swish_ln_cabi_test.
 (def- build-c-artifacts! ((cc str) (alien-bin str) (tmp str) (ptx-dir str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec !try)
@@ -482,89 +453,11 @@
 (def- swishln-codec-probe-source () -> str
   (cat (swishln-codec-probe-src-1) "\n" (swishln-codec-probe-src-2) "\n"))
 
-;; Pure-Alien IEEE-754 RNE satfinite E4M3FN and E5M2 bit-level reference encoders for the SM80 codec corpus.
-(def- pow2-int ((n i64) (acc i64)) -> i64
-  (if (fx<= n 0) acc (pow2-int (fx- n 1) (fx* acc 2))))
-
 ;; Encodes a 32-bit IEEE binary32 bit pattern into exact IEEE RNE satfinite E4M3FN (matching _sw_f32_to_e4m3).
-(def- ref-f32-bits-to-e4m3 ((u i64)) -> i64
-  (let* ((sign (fxand (fx/ u 16777216) 128))
-         (mag (fxand u 2147483647))
-         (e32 (fxand (fx/ mag 8388608) 255))
-         (frac (fxand mag 8388607)))
-    (cond
-      ((fx> mag 2139095040) 127)
-      ((fx= mag 2139095040) (fx+ sign 126))
-      ((fx= mag 0) sign)
-      (t
-       (let ((exp (fx- e32 127)))
-         (cond
-           ((fx> exp 8) (fx+ sign 126))
-           ((fx< exp -10) sign)
-           ((fx>= exp -6)
-            (let* ((e0 (fx+ exp 7))
-                   (m0 (fx/ frac 1048576))
-                   (rem (fxand frac 1048575))
-                   (inc (or (fx> rem 524288) (and (fx= rem 524288) (fx= (fxand m0 1) 1))))
-                   (m1 (if inc (fx+ m0 1) m0))
-                   (e1 (if (fx= m1 8) (fx+ e0 1) e0))
-                   (m2 (if (fx= m1 8) 0 m1))
-                   (code (fx+ (fx* e1 8) m2)))
-              (fx+ sign (if (fx> code 126) 126 code))))
-           (t
-            (let* ((sig (fx+ 8388608 frac))
-                   (sh (fx+ 20 (fx- -6 exp)))
-                   (div (pow2-int sh 1))
-                   (half (fx/ div 2))
-                   (m0 (fx/ sig div))
-                   (rem (fxmod sig div))
-                   (m1 (if (or (fx> rem half) (and (fx= rem half) (fx= (fxand m0 1) 1))) (fx+ m0 1) m0)))
-              (fx+ sign (fxand m1 127))))))))))
+(def- ref-f32-bits-to-e4m3 ((u i64)) -> i64 (f32-bits-to-f8 u 3 7 8 126 nil))
 
 ;; Encodes a 32-bit IEEE binary32 bit pattern into exact IEEE RNE satfinite E5M2 (matching _sw_f32_to_e5m2).
-(def- ref-f32-bits-to-e5m2 ((u i64)) -> i64
-  (let* ((sign (fxand (fx/ u 16777216) 128))
-         (mag (fxand u 2147483647))
-         (e32 (fxand (fx/ mag 8388608) 255))
-         (frac (fxand mag 8388607)))
-    (cond
-      ((fx> mag 2139095040) 127)
-      ((fx= mag 2139095040) (fx+ sign 123))
-      ((fx= mag 0) sign)
-      (t
-       (let ((exp (fx- e32 127)))
-         (cond
-           ((fx> exp 15) (fx+ sign 123))
-           ((fx< exp -17) sign)
-           ((fx>= exp -14)
-            (let* ((e0 (fx+ exp 15))
-                   (m0 (fx/ frac 2097152))
-                   (rem (fxand frac 2097151))
-                   (inc (or (fx> rem 1048576) (and (fx= rem 1048576) (fx= (fxand m0 1) 1))))
-                   (m1 (if inc (fx+ m0 1) m0))
-                   (e1 (if (fx= m1 4) (fx+ e0 1) e0))
-                   (m2 (if (fx= m1 4) 0 m1))
-                   (code (fx+ (fx* e1 4) m2)))
-              (fx+ sign (if (fx> code 123) 123 code))))
-           (t
-            (let* ((sig (fx+ 8388608 frac))
-                   (sh (fx+ 21 (fx- -14 exp)))
-                   (div (pow2-int sh 1))
-                   (half (fx/ div 2))
-                   (m0 (fx/ sig div))
-                   (rem (fxmod sig div))
-                   (m1 (if (or (fx> rem half) (and (fx= rem half) (fx= (fxand m0 1) 1))) (fx+ m0 1) m0)))
-              (fx+ sign (fxand m1 127))))))))))
-
-;; Appends one little-endian u32 word to a unique strbuf.
-(def- push-le-u32 ((sb !strbuf) (u i64)) -> !strbuf
-  (strbuf-push-byte!
-    (strbuf-push-byte!
-      (strbuf-push-byte!
-        (strbuf-push-byte! sb (fxand u 255))
-        (fxand (fx/ u 256) 255))
-      (fxand (fx/ u 65536) 255))
-    (fxand (fx/ u 16777216) 255)))
+(def- ref-f32-bits-to-e5m2 ((u i64)) -> i64 (f32-bits-to-f8 u 2 15 15 123 nil))
 
 ;; Critical IEEE-754 F32 edge bit patterns (23 positive/special values, paired with sign-flipped twins for 46 edge inputs).
 (def- codec-edge-bits () -> (list i64)
@@ -596,14 +489,14 @@
 
 ;; Appends all 65,536 BF16-aligned F32 bit patterns to the corpus strbuf.
 (def- push-bf16-corpus-in ((sb !strbuf) (i i64)) -> !strbuf
-  (if (fx>= i 65536) sb (push-bf16-corpus-in (push-le-u32 sb (fx* i 65536)) (fx+ i 1))))
+  (if (fx>= i 65536) sb (push-bf16-corpus-in (host-push-u32 sb (fx* i 65536)) (fx+ i 1))))
 
 ;; Appends edge patterns (and sign-flipped twins) to the corpus strbuf.
 (def- push-edge-corpus-in ((sb !strbuf) (es (list i64))) -> !strbuf
   (if (null es) sb
     (let* ((u (car es))
            (neg (if (fx>= u 2147483648) (fx- u 2147483648) (fx+ u 2147483648))))
-      (push-edge-corpus-in (push-le-u32 (push-le-u32 sb u) neg) (cdr es)))))
+      (push-edge-corpus-in (host-push-u32 (host-push-u32 sb u) neg) (cdr es)))))
 
 ;; Computes expected E4M3FN or E5M2 byte string over all 65,582 corpus entries in pure Alien.
 (def- push-bf16-corpus-ref ((sb !strbuf) (i i64) (e5-p bool)) -> !strbuf
@@ -710,16 +603,10 @@
 (def- build-bf16-cast-want () -> str
   (strbuf-to-str (push-bf16-cast-in-loop (strbuf-new 1024) 0)))
 
-;; Collects non-empty trimmed lines for strict single-line outcome checks.
-(def- m16-nonempty-lines ((lines (list str)) (acc (list str))) -> (list str)
-  (if (null lines) (reverse acc)
-    (let ((tln (s/trim (car lines))))
-      (m16-nonempty-lines (cdr lines) (if (fx= (len tln) 0) acc (cons tln acc))))))
-
 ;; Fail-closed verifier for --mock-verify codec probe: requires strictly one exact mock-pass completion line
 ;; and rejects empty output, [SKIP], or conflicting lines.
 (def- verify-mock-codec-outcome-p ((out str)) -> bool
-  (let ((ne (m16-nonempty-lines (s/split-lines out) nil)))
+  (let ((ne (host-nonempty-lines (s/split-lines out) nil)))
     (and (not (null ne)) (null (cdr ne))
          (equal (car ne) "[PASS] mock SwishLN SM80 software FP8 codec + raw unaligned/neg-M + 2B BF16 CAST launch-only (Alien oracle self-checked, no GPU numeric comparison)"))))
 

@@ -21,14 +21,11 @@
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
 (import ml_recsys_test_helpers :only (relay-lines san-flags tool))
+(import ml_recsys_pure_helpers :only (strict-flags))
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool
   (if condition t (error (cat "m13_bp_bug12_recsys_test: " label))))
-
-;; Strict flags shared by every daemon build (C11, no _GNU_SOURCE, warnings are errors).
-(def- strict-flags () -> (list str)
-  (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
 
 ;; One daemon build: its label, compiler (empty when skipped), flags, output binary and soft stack limit in KiB.
 (struct Build (label str) (cc str) (opt (list str)) (exe str) (stack-kib i64))
