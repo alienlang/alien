@@ -155,33 +155,30 @@
   (def wgmma-sw128-verify-bank-conflicts () -> bool
     (and (verify-store-banks-loop 0 0) (verify-gmma-banks-loop 0 0 0)))
 
-  ;; Drops oldest entries from FIFO queue xs until (length xs) <= max-keep.
-  (def- drain-fifo ((xs (list i64)) (max-keep i64)) -> (list i64)
-    (if (fx<= (length xs) max-keep) xs (drain-fifo (cdr xs) max-keep)))
+  ;; Drops excess oldest FIFO entries; the caller tracks the length, so no rescan is needed.
+  ;; @opt-hot
+  (def- drain-fifo ((xs (list i64)) (excess i64)) -> (list i64)
+    (if (fx<= excess 0) xs (drain-fifo (cdr xs) (fx- excess 1))))
 
-  ;; Models 4 independent per-warp WGMMA FIFOs across bar.sync boundaries for n-stages and wait-n.
+  ;; Models the per-warp WGMMA FIFOs across bar.sync boundaries for n-stages and wait-n.
+  ;; Warps 1-3 always hold the same pre-wait FIFO and warp 0 holds a suffix of it, so checking
+  ;; that one FIFO (with its tracked length) decides every warp exactly.
+  ;; @opt-hot
   (def- sim-pipe-per-warp-one ((n-stages i64) (wait-n i64) (num-k i64) (t-idx i64) (stg i64)
-                               (w0 (list i64)) (w1 (list i64)) (w2 (list i64)) (w3 (list i64))) -> bool
+                               (fifo (list i64)) (fifo-len i64)) -> bool
     (cond
-      ((fx>= t-idx num-k)
-       (and (null (drain-fifo w0 0)) (null (drain-fifo w1 0))
-            (null (drain-fifo w2 0)) (null (drain-fifo w3 0))))
-      ((or (_cu/stop-p stg w0) (_cu/stop-p stg w1) (_cu/stop-p stg w2) (_cu/stop-p stg w3)) nil)
-      (t (let* ((pre-wait (append (drain-fifo w1 wait-n) (list stg)))
-                (post-wait (drain-fifo pre-wait wait-n)))
-           (sim-pipe-per-warp-one n-stages wait-n num-k (fx+ t-idx 1) (fxmod (fx+ stg 1) n-stages)
-                                  post-wait pre-wait pre-wait pre-wait)))))
-
-  ;; Verifies per-warp pipeline safety for all num-k-tiles in 1..max-k-tiles.
-  (def- verify-pipe-per-warp-range ((n-stages i64) (wait-n i64) (k i64) (max-k i64)) -> bool
-    (cond ((fx> k max-k) t)
-          ((not (sim-pipe-per-warp-one n-stages wait-n k 0 0 nil nil nil nil)) nil)
-          (t (verify-pipe-per-warp-range n-stages wait-n (fx+ k 1) max-k))))
+      ((fx>= t-idx num-k) t)
+      ((_cu/stop-p stg fifo) nil)
+      (t (sim-pipe-per-warp-one n-stages wait-n num-k (fx+ t-idx 1) (fxmod (fx+ stg 1) n-stages)
+                                (append (drain-fifo fifo (fx- fifo-len wait-n)) (list stg))
+                                (fx+ (if (fx> fifo-len wait-n) wait-n fifo-len) 1)))))
 
   ;; Pure 4-warp FIFO verifier: proves zero cross-warp SMEM overwrite for (n-stages, wait-n, 1..max-k).
+  ;; One max-k run decides the range: shorter runs are its prefixes, and a failure at tile t
+  ;; also fails the t+1 run, so replaying every length would only repeat the same tiles.
   (def wgmma-pipe-verify-per-warp ((n-stages i64) (wait-n i64) (max-k-tiles i64)) -> bool
-    (and (fx>= n-stages 1) (fx>= wait-n 0) (fx>= max-k-tiles 1)
-         (verify-pipe-per-warp-range n-stages wait-n 1 max-k-tiles)))
+    (and (fx>= max-k-tiles 1) (fx>= n-stages 1) (fx>= wait-n 0)
+         (sim-pipe-per-warp-one n-stages wait-n max-k-tiles 0 0 nil 0)))
 
   ;; Pure proof that the 4-stage wait_group 2 pipeline is per-warp race-free for K=1..max-k-tiles.
   (def wgmma-pipe4-verify-state-machine ((max-k-tiles i64)) -> bool
@@ -247,6 +244,7 @@
     (if (null ys) acc (rev-prepend (cdr ys) (cons (car ys) acc))))
 
   ;; Flattens a list of PTX line lists into one line list.
+  ;; @opt-hot
   (def- cat-lists ((xs (list (list str))) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc) (cat-lists (cdr xs) (rev-prepend (car xs) acc))))
 
@@ -562,7 +560,7 @@
               nil)
             (emit-epi-loop prec 0
               (lambda ((rr str) (co i64) (idx i64) (sc str))
-                (append (list (cat "  add.u32 %e_c, %c_base, " (str co) ";\n  mul.rn.f32 %f_g, %g" (str idx) ", " sc ";"))
+                (cons (cat "  add.u32 %e_c, %c_base, " (str co) ";\n  mul.rn.f32 %f_g, %g" (str idx) ", " sc ";")
                         (emit-moe-act-store mode rr (cat "%u" (str idx)) sc)))
               nil)
             '("  bra MOE_DONE;")
@@ -592,9 +590,9 @@
 
   ;; Emits circular 3-stage index + phase advance for warp-specialized producer/consumer loops.
   (def- emit-ws-stage-step ((bk i64) (extra (list str)) (loop-lbl str)) -> (list str)
-    (append (list (cat "  add.u32 %k_it, %k_it, " (str bk) ";"))
-            extra
-            (list (cat "  add.u32 %stg, %stg, 1; setp.eq.u32 %p_wrap, %stg, 3;\n  selp.u32 %stg, 0, %stg, %p_wrap;\n  xor.b32 %u32_t, %phase, 1; selp.u32 %phase, %u32_t, %phase, %p_wrap;\n  bra " loop-lbl ";"))))
+    (cons (cat "  add.u32 %k_it, %k_it, " (str bk) ";")
+            (append extra
+            (list (cat "  add.u32 %stg, %stg, 1; setp.eq.u32 %p_wrap, %stg, 3;\n  selp.u32 %stg, 0, %stg, %p_wrap;\n  xor.b32 %u32_t, %phase, 1; selp.u32 %phase, %u32_t, %phase, %p_wrap;\n  bra " loop-lbl ";")))))
 
   ;; Emits 2-warpgroup (256-thread) warp-specialized cp.async.bulk + mbarrier DCN-V2 PTX.
   (def dcn-sm90a-ws-fwd-ptx ((prec sym)) -> str

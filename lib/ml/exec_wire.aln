@@ -133,23 +133,21 @@
   ;; only 19-digit refs need the exact numeric range check.
   (def- cpu-fused-ref-p ((arg any)) -> bool
     (if (not (stringp arg)) nil
-      (let* ((n (len arg))
-             (h (s/starts-with arg "h:"))
-             (r (s/starts-with arg "r:"))
-             (p (s/starts-with arg "p:")))
-        (cond
-          ((not (and (or h r p) (fx>= n 3) (fx<= n 21)
-                     (or (and (or r p) (fx= n 3)) (not (fx= (byte arg 2) 48)))))
-           nil)
-          ((fx<= n 20) (ascii-digits-from-p arg 2 n))
-          (t
-           (let ((i (s/parse-uint (sub arg 2 n))))
-             (and (not (null i)) (>= i (if h 1 0)) (<= i 9223372036854775807))))))))
+      (let ((n (len arg)))
+        (if (or (fx< n 3) (fx> n 21) (not (fx= (byte arg 1) 58))) nil
+          (let* ((c (byte arg 0)) (h (fx= c 104)))
+            (cond
+              ((not (and (or h (fx= c 114) (fx= c 112))
+                         (or (and (not h) (fx= n 3)) (not (fx= (byte arg 2) 48))))) nil)
+              ((fx<= n 20) (ascii-digits-from-p arg 2 n))
+              (t (let ((i (s/parse-uint (sub arg 2 n))))
+                   (and (not (null i)) (>= i (if h 1 0)) (<= i 9223372036854775807))))))))))
 
-  ;; Validates the number and types of tokens before assembling the batch command.
-  (def- cpu-fused-tokens ((schema (list any)) (args (list any)) (rev (list str))) -> (pair sym str)
+  ;; Validates tokens before assembling opcode and args; opcode stays out of the reversed list.
+  ;; @opt-hot
+  (def- cpu-fused-tokens ((opcode str) (schema (list any)) (args (list any)) (rev (list str))) -> (pair sym str)
     (cond
-      ((and (null schema) (null args)) (cons 'ok (string-join (reverse rev) " ")))
+      ((and (null schema) (null args)) (cons 'ok (string-join (cons opcode (reverse rev)) " ")))
       ((or (null schema) (null args)) (cons 'err "CPU fusion: wrong argument count"))
       (t
        (let* ((kind (car schema))
@@ -165,7 +163,7 @@
                        (t nil))))
          (if (null token)
            (cons 'err "CPU fusion: invalid wire argument")
-           (cpu-fused-tokens (cdr schema) (cdr args) (cons token rev)))))))
+           (cpu-fused-tokens opcode (cdr schema) (cdr args) (cons token rev)))))))
 
   ;; Wire argument kinds of a CPU fusion verb after its opcode (ref, opt-ref, none-ref, i64, f64, flag), or
   ;; nil for an unknown verb. ml.cpu_lower checks hints against it before formatting them directly.
@@ -177,7 +175,7 @@
     (let ((schema (cpu-fused-schema verb)))
       (if (null schema)
         (cons 'err "CPU fusion: unsupported verb")
-        (cpu-fused-tokens (cdr schema) args (list (car schema))))))
+        (cpu-fused-tokens (car schema) (cdr schema) args nil))))
 
   ;; ---------------------------------------------------------------------------
   ;; Shape-list, view and COPY_STRIDED helpers
@@ -366,23 +364,23 @@
       acc
       (bytes->bool-list-loop raw (fx- i 1) (cons (if (fx= (byte raw i) 0) nil t) acc))))
 
-  ;; Packs f32 lanes directly from a contiguous pure-buf (f32-vec or pvec) into one pre-sized !strbuf.
-  (def- pack-f32-pvec-sb ((pv any) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+  ;; Packs f32 lanes from a contiguous pure-buf into a pre-sized !strbuf; typed-p is decided once.
+  ;; @opt-hot
+  (def- pack-f32-pvec-sb ((pv any) (typed-p bool) (i i64) (end i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i end) sb
-      (let* ((raw (if (f32-vecp pv) (f32-vec-ref pv i) (pvec-ref pv i)))
-             (x (if (f64p raw) raw (to-f64 raw))))
-        (pack-f32-pvec-sb pv (fx+ i 1) end (strbuf-push-u32! sb (bc/f32-to-bits x))))))
+      (pack-f32-pvec-sb pv typed-p (fx+ i 1) end
+        (strbuf-push-u32! sb (bc/f32-to-bits (if typed-p (f32-vec-ref pv i) (to-f64 (pvec-ref pv i))))))))
 
   ;; Packs f32 lanes from contiguous pure-buf (f32-vec or pvec) into a single little-endian byte string.
   (def- pack-f32-pvec-bytes ((pv any) (end i64)) -> str
-    (strbuf-to-str (pack-f32-pvec-sb pv 0 end (strbuf-new (fxshl end 2)))))
+    (strbuf-to-str (pack-f32-pvec-sb pv (f32-vecp pv) 0 end (strbuf-new (fxshl end 2)))))
 
-  ;; Copies f64 lanes from a contiguous pure-buf (f64-vec or pvec) directly into an affine !f64-vec (zero cons list).
-  (def- pvec->f64-vec-loop ((pv any) (i i64) (end i64) (v !f64-vec)) -> !f64-vec
+  ;; Copies f64 lanes from a contiguous pure-buf into an affine !f64-vec; typed-p is decided once.
+  ;; @opt-hot
+  (def- pvec->f64-vec-loop ((pv any) (typed-p bool) (i i64) (end i64) (v !f64-vec)) -> !f64-vec
     (if (fx>= i end) v
-      (let* ((raw (if (f64-vecp pv) (f64-vec-ref pv i) (pvec-ref pv i)))
-             (x (if (f64p raw) raw (to-f64 raw))))
-        (pvec->f64-vec-loop pv (fx+ i 1) end (f64-vec-set v i x)))))
+      (pvec->f64-vec-loop pv typed-p (fx+ i 1) end
+        (f64-vec-set v i (if typed-p (f64-vec-ref pv i) (to-f64 (pvec-ref pv i)))))))
 
   ;; Copies i32 lanes from a contiguous pure-buf pvec into an affine !i32-vec without intermediate lists.
   (def- pvec->i32-vec-loop ((pv any) (i i64) (end i64) (v !i32-vec)) -> !i32-vec
@@ -413,6 +411,7 @@
     (strbuf-to-str (pack-half-list-sb xs is-bf16 (strbuf-new (fxshl n 1)))))
 
   ;; Iterates one dimension of a strided view, accumulating elements in reverse order.
+  ;; @opt-hot
   (def- gather-strided-dim ((v vec)
                             (dim i64)
                             (stride i64)
@@ -423,8 +422,8 @@
                             (acc (list any))) -> (list any)
     (if (fx>= i dim)
       acc
-      (let ((acc1 (gather-strided-rec v (fx+ off (fx* i stride)) rem-sh rem-st acc)))
-        (gather-strided-dim v dim stride (fx+ i 1) off rem-sh rem-st acc1))))
+      (gather-strided-dim v dim stride (fx+ i 1) (fx+ off stride) rem-sh rem-st
+                          (gather-strided-rec v off rem-sh rem-st acc))))
 
   ;; Recursively gathers elements of vec v according to (offset, shape, strides) in row-major order.
   (def- gather-strided-rec ((v vec)
@@ -491,7 +490,7 @@
                   (up-bytes 'f32 n (if (null pv) (pack-f32-list-bytes vals n) (pack-f32-pvec-bytes pv n))))
                  ((eq dt 'f64)
                   (let (((v !f64-vec) (f64-vec-make n 0.0)))
-                    (up-f64 (if (null pv) (list->f64-vec-loop vals v 0) (pvec->f64-vec-loop pv 0 n v)))))
+                    (up-f64 (if (null pv) (list->f64-vec-loop vals v 0) (pvec->f64-vec-loop pv (f64-vecp pv) 0 n v)))))
                  ((eq dt 'i32)
                   (let (((v !i32-vec) (i32-vec-make n 0)))
                     (up-i32 (if (null pv) (list->i32-vec-loop vals v 0) (pvec->i32-vec-loop pv 0 n v)))))

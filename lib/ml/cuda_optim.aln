@@ -92,11 +92,8 @@
     (let ((n (len tok)))
       (if (fx= n 0)
         nil
-        (let* ((c0 (byte tok 0))
-               (start (if (or (fx= c0 43) (fx= c0 45)) 1 0))
-               (body (sub tok start n)))
-          (or (equal body "nan")
-              (equal body "inf")
+        (let* ((c0 (byte tok 0)) (start (if (or (fx= c0 43) (fx= c0 45)) 1 0)))
+          (or (and (fx= (fx- n start) 3) (or (string-eq-at tok start "nan") (string-eq-at tok start "inf")))
               (_iu/float-mant-loop tok start n nil nil))))))
   ;; Parses whitespace-separated numbers into f64s (nil on any bad token).
   (def- parse-f64s-go ((toks (list str)) (acc (list f64))) -> (? (list f64))
@@ -136,6 +133,7 @@
       (cons 'err (cat "unknown optim list kind: " kind))
       (rpc-i64! sess (cat "OPTIM_LIST_NEW " kind " " (str n)))))
   ;; Stringifies a list of numbers (reversed accumulator).
+  ;; @opt-hot
   (def- strs-go ((xs (list any)) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc) (strs-go (cdr xs) (cons (str (car xs)) acc))))
   ;; Joins i64 handles with spaces.
@@ -186,6 +184,7 @@
   (def- kind-arity ((kind str)) -> i64
     (cond ((equal kind "G") 1) ((equal kind "ADAM") 4) ((equal kind "AMP") 5) ((equal kind "SGD") 3) (t 0)))
   ;; Flattens a list of handle tuples.
+  ;; @opt-hot
   (def- flatten-go ((ts (list (list i64))) (acc (list i64))) -> (list i64)
     (if (null ts) (reverse acc) (flatten-go (cdr ts) (_cu/rev-onto (car ts) acc))))
   ;; Frees a runtime list id after a failed setup step and returns the original error.
@@ -248,28 +247,23 @@
   (def- rev-str-onto ((xs (list str)) (acc (list str))) -> (list str)
     (if (null xs) acc (rev-str-onto (cdr xs) (cons (car xs) acc))))
   ;; Flattens string ref tuples of arbitrary arity in order for multi-tensor AdamW plan lines.
+  ;; @opt-hot
   (def- flatten-ref-tuples ((ts (list (list str))) (acc (list str))) -> (list str)
     (if (null ts) (reverse acc) (flatten-ref-tuples (cdr ts) (rev-str-onto (car ts) acc))))
   ;; Formats one GRAD_NORM_MULTI plan op line from state ref, max-norm, flags, and gradient refs.
   (def optim-grad-norm-multi-line ((state-ref str) (max-norm f64) (flags i64) (grefs (list str))) -> str
-    (string-join (append (list "GRAD_NORM_MULTI" state-ref (str max-norm) (str flags) (str (length grefs))) grefs) " "))
+    (string-join (cons "GRAD_NORM_MULTI" (cons state-ref (cons (str max-norm) (cons (str flags) (cons (str (length grefs)) grefs))))) " "))
   ;; Formats one ADAMW_MULTI_STEP plan op line from state ref, hyperparams, flags, and ((p g m v) ...) ref tuples.
   (def optim-adamw-multi-line ((state-ref str) (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64)
                                (flags i64) (tuples (list (list str)))) -> str
-    (string-join
-      (append (list "ADAMW_MULTI_STEP" state-ref (str lr) (str beta1) (str beta2) (str eps)
-                    (str wd) (str flags) (str (length tuples)))
-              (flatten-ref-tuples tuples nil))
-      " "))
+    (string-join (cons "ADAMW_MULTI_STEP" (cons state-ref (cons (str lr) (cons (str beta1) (cons (str beta2)
+      (cons (str eps) (cons (str wd) (cons (str flags) (cons (str (length tuples)) (flatten-ref-tuples tuples nil)))))))))) " "))
   ;; Formats one ADAMW_AMP_MULTI_STEP plan op line from state ref, hyperparams, flags, and
   ;; ((master grad m v model) ...) 5-element ref tuples (f32 master/m/v, bf16 grad/model).
   (def optim-adamw-amp-multi-line ((state-ref str) (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64)
                                    (flags i64) (tuples (list (list str)))) -> str
-    (string-join
-      (append (list "ADAMW_AMP_MULTI_STEP" state-ref (str lr) (str beta1) (str beta2) (str eps)
-                    (str wd) (str flags) (str (length tuples)))
-              (flatten-ref-tuples tuples nil))
-      " "))
+    (string-join (cons "ADAMW_AMP_MULTI_STEP" (cons state-ref (cons (str lr) (cons (str beta1) (cons (str beta2)
+      (cons (str eps) (cons (str wd) (cons (str flags) (cons (str (length tuples)) (flatten-ref-tuples tuples nil)))))))))) " "))
   ;; Runs standalone ADAMW_MULTI_STEP over K (p-h g-h m-h v-h) handle tuples in one fused GPU/CPU launch.
   (def optim-adamw-multi-step! ((sess rt/RtSession) (state i64) (lr f64) (beta1 f64) (beta2 f64)
                                 (eps f64) (wd f64) (flags i64) (tuples (list (list i64))))
@@ -295,6 +289,5 @@
       (if (eq (car rn) 'err)
         rn
         (optim-adamw! sess l state lr beta1 beta2 eps wd
-                      (optim-flags (append (list 'use-norm 'decoupled)
-                                           (append (if use-scaler (list 'use-scaler 'scaler-update) nil)
-                                                   (if zero-grad (list 'zero-grad) nil)))))))))
+                      (optim-flags (cons 'use-norm (cons 'decoupled
+                        (let ((z (if zero-grad '(zero-grad) nil))) (if use-scaler (cons 'use-scaler (cons 'scaler-update z)) z))))))))))

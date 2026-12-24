@@ -303,6 +303,7 @@
                                         (dynembstats-inserts st) (dynembstats-evictions st)))))
 
   ;; Adds row src[0..dim-1] into unique out[base..base+dim-1] in place using exact f32 addition.
+  ;; @opt-hot
   (def- accum-bag-loop ((out !f32-vec) (base i64) (src f32-vec)
                         (d i64) (dim i64)) -> !f32-vec
     (if (fx>= d dim)
@@ -358,14 +359,14 @@
                              dim mode insert-missing out1)))))))
 
   ;; Verifies CSR offsets[0..batch] are monotonic and within [0, n-ids], failing closed before any vector indexing.
-  (def- check-csr-offsets-loop ((ctx str) (offsets i64-vec) (i i64) (batch i64) (n-ids i64)) -> bool
+  ;; @opt-hot
+  (def- check-csr-offsets-loop ((ctx str) (offsets i64-vec) (i i64) (batch i64) (n-ids i64) (s0 i64)) -> bool
     (if (fx>= i batch)
       t
-      (let ((s0 (i64-vec-ref offsets i))
-            (s1 (i64-vec-ref offsets (fx+ i 1))))
+      (let ((s1 (i64-vec-ref offsets (fx+ i 1))))
         (if (or (fx< s0 0) (fx< s1 s0) (fx> s1 n-ids))
           (error (cat ctx ": invalid or out-of-bounds CSR bag offsets"))
-          (check-csr-offsets-loop ctx offsets (fx+ i 1) batch n-ids)))))
+          (check-csr-offsets-loop ctx offsets (fx+ i 1) batch n-ids s1)))))
 
   ;; Validates CSR offsets, pooling mode, and overflow-free batch * dim product before lookup/backward.
   (def- validate-csr-inputs ((ctx str) (ids i64-vec) (offsets i64-vec) (dim i64) (mode sym)) -> i64
@@ -378,10 +379,10 @@
         (t
          (let ((batch (fx- olen 1)))
            (cond
-             ((and (fx> batch 0) (fx> batch (fx/ 134217724 dim)))
+             ((fx> batch (fx/ 134217724 dim))
               (error (cat ctx ": batch * dim exceeds f32-vec limit")))
              (t
-              (let ((_ok (check-csr-offsets-loop ctx offsets 0 batch (i64-vec-len ids))))
+              (let ((_ok (check-csr-offsets-loop ctx offsets 0 batch (i64-vec-len ids) (i64-vec-ref offsets 0))))
                 batch))))))))
 
   ;; Pure reference for DYN_EMB_LOOKUP returning (cons updated-ref pooled-[B*D]-f32-vec).
@@ -399,22 +400,28 @@
               (s1 (i64-vec-ref offsets 1)))
           (lookup-bags-go ref ids offsets 0 batch s0 s1 (fx- s1 s0) dim mode insert-missing out)))))
 
-  ;; Accumulates scaled upstream gradient dout[base..base+dim-1] into gvec.
-  (def- accum-grad-vec-loop ((g !f32-vec) (dout f32-vec) (base i64)
+  ;; Writes a first sighting's scaled gradient into fresh g; 0.0 + keeps -0.0 exact.
+  ;; @opt-hot
+  (def- first-grad-vec-loop ((g !f32-vec) (dout f32-vec) (base i64)
                              (scale f64) (d i64) (dim i64)) -> !f32-vec
     (if (fx>= d dim)
       g
-      (let* ((gs (num/f32-round (f64* (f32-vec-ref dout (fx+ base d)) scale)))
-             (ng (num/f32-round (f64+ (f32-vec-ref g d) gs))))
-        (accum-grad-vec-loop (put g d ng) dout base scale (fx+ d 1) dim))))
+      (first-grad-vec-loop
+        (put g d (num/f32-round (f64+ 0.0 (num/f32-round (f64* (f32-vec-ref dout (fx+ base d)) scale)))))
+        dout base scale (fx+ d 1) dim)))
 
-  ;; Copies an immutable f32-vec into a fresh affine !f32-vec for gradient accumulation.
-  (def- copy-f32-vec-loop ((src f32-vec) (dst !f32-vec) (i i64) (n i64)) -> !f32-vec
-    (if (fx>= i n)
-      dst
-      (copy-f32-vec-loop src (put dst i (f32-vec-ref src i)) (fx+ i 1) n)))
+  ;; Adds scaled dout[base..] to old directly into fresh g, whose length is the row dimension.
+  ;; @opt-hot
+  (def- accum-grad-vec-loop ((g !f32-vec) (old f32-vec) (dout f32-vec) (base i64)
+                             (scale f64) (d i64)) -> !f32-vec
+    (if (fx>= d (f32-vec-len g))
+      g
+      (let* ((gs (num/f32-round (f64* (f32-vec-ref dout (fx+ base d)) scale)))
+             (ng (num/f32-round (f64+ (f32-vec-ref old d) gs))))
+        (accum-grad-vec-loop (put g d ng) old dout base scale (fx+ d 1)))))
 
   ;; Accumulates gradients for keys ids[k..s1-1] into the active gradient map.
+  ;; @opt-hot
   (def- bwd-bag-keys-loop ((ws (map i64 f32-vec)) (ids i64-vec) (dout f32-vec)
                            (k i64) (s1 i64) (base i64) (dim i64) (scale f64)
                            (gmap (map i64 f32-vec)) (order (list i64))) -> (pair (map i64 f32-vec) (list i64))
@@ -424,28 +431,24 @@
         (if (not (has ws key))
           (bwd-bag-keys-loop ws ids dout (fx+ k 1) s1 base dim scale gmap order)
           (let* ((seen (has gmap key))
-                 ((base-g !f32-vec) (if seen
-                                      (copy-f32-vec-loop (get gmap key) (f32-vec-make dim 0.0) 0 dim)
-                                      (f32-vec-make dim 0.0)))
-                 (ng (accum-grad-vec-loop base-g dout base scale 0 dim))
+                 (ng (if seen (accum-grad-vec-loop (f32-vec-make dim 0.0) (get gmap key) dout base scale 0) (first-grad-vec-loop (f32-vec-make dim 0.0) dout base scale 0 dim)))
                  (next-order (if seen order (cons key order))))
             (bwd-bag-keys-loop ws ids dout (fx+ k 1) s1 base dim scale
                                (put gmap key ng) next-order))))))
 
   ;; Accumulates sparse active-row gradients across all B bags.
+  ;; @opt-hot
   (def- bwd-bags-loop ((ws (map i64 f32-vec)) (ids i64-vec) (offsets i64-vec) (dout f32-vec)
-                       (b i64) (batch i64) (dim i64) (mode sym)
+                       (b i64) (batch i64) (dim i64) (mode sym) (s0 i64)
                        (gmap (map i64 f32-vec)) (order (list i64))) -> (pair (map i64 f32-vec) (list i64))
     (if (fx>= b batch)
       (cons gmap (reverse order))
-      (let* ((s0 (i64-vec-ref offsets b))
-             (s1 (i64-vec-ref offsets (fx+ b 1)))
-             (bag-len (fx- s1 s0)))
+      (let* ((s1 (i64-vec-ref offsets (fx+ b 1))) (bag-len (fx- s1 s0)))
         (if (fx<= bag-len 0)
-          (bwd-bags-loop ws ids offsets dout (fx+ b 1) batch dim mode gmap order)
+          (bwd-bags-loop ws ids offsets dout (fx+ b 1) batch dim mode s1 gmap order)
           (let* ((scale (if (eq mode 'mean) (num/f32-round (f64/ 1.0 (f64 bag-len))) 1.0))
                  (r (bwd-bag-keys-loop ws ids dout s0 s1 (fx* b dim) dim scale gmap order)))
-            (bwd-bags-loop ws ids offsets dout (fx+ b 1) batch dim mode (car r) (cdr r)))))))
+            (bwd-bags-loop ws ids offsets dout (fx+ b 1) batch dim mode s1 (car r) (cdr r)))))))
 
   ;; Computes sum of squared effective gradients for one active row.
   (def- row-sum-sq-loop ((w f32-vec) (g f32-vec) (wdf f64) (d i64) (dim i64) (acc f64)) -> f64
@@ -533,28 +536,29 @@
         ((or (not (num/f64-finite-p wd)) (f64< wd 0.0))
          (error "dyn-emb-ref-bwd-adagrad: wd must be finite and non-negative"))
         (t
-         (let* ((acc-r (bwd-bags-loop (dynembref-weights ref) ids offsets dout 0 batch dim mode (map) '()))
+         (let* ((acc-r (bwd-bags-loop (dynembref-weights ref) ids offsets dout 0 batch dim mode (i64-vec-ref offsets 0) (map) '()))
                 (gmap (car acc-r))
-                (active-keys (cdr acc-r))
-                (n-act (length active-keys))
-                (lrf (num/f32-round lr))
-                (epsf (num/f32-round eps))
-                (wdf (num/f32-round wd))
-                (inv-d (num/f32-round (f64/ 1.0 (f64 dim))))
-                (upd (apply-adagrad-loop active-keys gmap (dynembref-weights ref) (dynembref-acc ref)
-                                         dim dt lrf epsf wdf inv-d))
-                (ref1 (make-dynembref cfg
-                                      (car upd)
-                                      (cdr upd)
-                                      (dynembref-freq ref)
-                                      (dynembref-tick ref)
-                                      (dynembref-slots ref)
-                                      (dynembref-key-slot ref)
-                                      (dynembref-hkeys ref)
-                                      (dynembref-hsnap ref)
-                                      (dynembref-clock ref)
-                                      (dynembref-stats ref))))
-           (cons ref1 n-act))))))
+                (active-keys (cdr acc-r)))
+           (if (null active-keys) (cons ref 0)
+             (let* ((n-act (length active-keys))
+                    (lrf (num/f32-round lr))
+                    (epsf (num/f32-round eps))
+                    (wdf (num/f32-round wd))
+                    (inv-d (num/f32-round (f64/ 1.0 (f64 dim))))
+                    (upd (apply-adagrad-loop active-keys gmap (dynembref-weights ref) (dynembref-acc ref)
+                                             dim dt lrf epsf wdf inv-d))
+                    (ref1 (make-dynembref cfg
+                                          (car upd)
+                                          (cdr upd)
+                                          (dynembref-freq ref)
+                                          (dynembref-tick ref)
+                                          (dynembref-slots ref)
+                                          (dynembref-key-slot ref)
+                                          (dynembref-hkeys ref)
+                                          (dynembref-hsnap ref)
+                                          (dynembref-clock ref)
+                                          (dynembref-stats ref))))
+               (cons ref1 n-act))))))))
 
   ;; Copies row-v[0..dim-1] into flat[base..base+dim-1].
   (def- write-flat-row-loop ((flat !f32-vec) (base i64) (row-v f32-vec)
