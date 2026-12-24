@@ -130,14 +130,21 @@
         (t 0))))
 
   ;; Single-function self-tail-recursive UTF-8 validator entered strictly at non-ASCII bytes (s[i] >= 128):
-  ;; 8-byte u64 zero-bounds-check multibyte decode handing ASCII runs straight to AVX2 bytes-find-non-ascii.
+  ;; 8-byte u64 multibyte decode + 8B u64 non-ASCII lookahead avoids AVX2 call overhead on clustered non-ASCII prose.
   (def- utf8-valid-at ((s str) (i i64) (n i64)) -> bool
     (if (fx> (fx+ i 8) n)
       (utf8-valid-tail s i n)
       (let ((d (utf8-step8 s i)))
         (cond
           ((fx= d 0) nil)
-          ((fx= d 8) (utf8-valid-at s (bytes-find-non-ascii s (fx+ i 8)) n))
+          ((fx= d 8)
+           (let ((j (fx+ i 8)))
+             (if (fx<= (fx+ j 8) n)
+               (let ((h (u64-and (bytes-u64-at s j) (u64-or (u64-shl 2155905152 32) 2155905152))))
+                 (if (not (u64= h 0))
+                   (utf8-valid-at s (fx+ j (fxshr (i64-ctz h) 3)) n)
+                   (utf8-valid-at s (bytes-find-non-ascii s (fx+ j 8)) n)))
+               (utf8-valid-at s (bytes-find-non-ascii s j) n))))
           (t (utf8-valid-at s (fx+ i d) n))))))
 
   ;; True when s[i..n) is well-formed UTF-8, launching directly at the first SIMD non-ASCII byte.

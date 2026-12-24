@@ -10,7 +10,7 @@
   (export SExpr SNil SBool SInt SBigInt SFloat SStr SSym SList SVec SDotted
           ParseOut make-parseout parseout-p parseout-expr parseout-next
           FeStep StepOk StepErr
-          parse-source-forms expand-list expand-sexpr sexpr-list-depth-ok?
+          parse-source-forms parse-one-body expand-list expand-sexpr sexpr-list-depth-ok?
           ascii-lower str-starts-with? str-in-list? int-in-list?
           effect-tag? check-user-ident
           cap-sym-bit parse-caps-list scan-forbidden-effects
@@ -56,33 +56,36 @@
     (let ((nl (bytes-find-byte s pos 10)))
       (if (fx< nl 0) n nl)))
 
-  ;; Advance past ASCII whitespace and ';' line comments in s starting at pos (space-first fast path).
+  ;; Advance past ASCII whitespace and ';' line comments in s starting at pos (8-space u64 indent skip + space-first path).
   (def- skip-ws ((s str) (pos i64) (n i64)) -> i64
     (if (fx>= pos n)
       pos
       (let ((b (byte s pos)))
         (cond
-          ((fx= b 32) (skip-ws s (fx+ pos 1) n))
+          ((fx= b 32)
+           (if (and (fx<= (fx+ pos 8) n) (u64= (bytes-u64-at s pos) 2314885530818453536))
+             (skip-ws s (fx+ pos 8) n)
+             (skip-ws s (fx+ pos 1) n)))
           ((fx> b 32)
            (if (fx= b 59) (skip-ws s (skip-comment s (fx+ pos 1) n) n) pos))
           ((or (fx= b 10) (fx= b 9) (fx= b 13)) (skip-ws s (fx+ pos 1) n))
           (t pos)))))
 
-  ;; Fast-path scan for unescaped string literals: zero per-byte allocations until '\\'.
-  (def- scan-str-fast ((s str) (start i64) (pos i64) (n i64)) -> FeStep
+  ;; Fast-path scan for unescaped string literals: tracks ASCII bitmask `hi` to skip c/utf8-valid? on pure-ASCII strings.
+  (def- scan-str-fast ((s str) (start i64) (pos i64) (n i64) (hi i64)) -> FeStep
     (if (fx>= pos n)
       (StepErr (p/AM-ERR-INVALID) "unterminated string literal")
       (let ((b (byte s pos)))
         (cond
           ((fx= b 34)
            (let ((out (sub s start pos)))
-             (if (c/utf8-valid? out)
+             (if (or (fx< hi 128) (c/utf8-valid? out))
                (StepOk (make-parseout (SStr out) (fx+ pos 1)))
                (StepErr (p/AM-ERR-UTF8) "invalid UTF-8 in string literal"))))
           ((fx= b 92)
            (let ((acc (if (fx> pos start) (list (sub s start pos)) nil)))
              (scan-str-loop s pos n acc)))
-          (t (scan-str-fast s start (fx+ pos 1) n))))))
+          (t (scan-str-fast s start (fx+ pos 1) n (fxor hi b)))))))
 
   ;; Scan a canonical double-quoted string literal preserving embedded NUL bytes.
   (def- scan-str-loop ((s str) (pos i64) (n i64) (acc (list str))) -> FeStep
@@ -212,15 +215,16 @@
           -1
           (parse-uint-fast s (fx+ i 1) end (fx+ (fx* acc 10) d))))))
 
-  ;; Single-pass unsigned decimal literal scanner for <= 17 digits ending at space or ')'; returns (values end val) or (values -1 0).
-  (def- scan-uint-delim ((s str) (i i64) (n i64) (rem i64) (acc i64)) -> (values i64 i64)
-    (if (fx>= i n) (values i acc)
+  ;; Single-pass unsigned decimal literal scanner for <= 9 digits (fits in 31 bits) ending at space or ')';
+  ;; packs `val | (end << 31)` into one i64 (zero multi-value _rmv!), or -1 on non-digit/overflow fallback.
+  (def- scan-uint-pk ((s str) (i i64) (n i64) (rem i64) (acc i64)) -> i64
+    (if (fx>= i n) (fxor acc (fxshl i 31))
       (let ((b (byte s i)))
         (cond
-          ((or (fx= b 32) (fx= b 41)) (values i acc))
+          ((or (fx= b 32) (fx= b 41)) (fxor acc (fxshl i 31)))
           ((and (fx>= b 48) (fx<= b 57) (fx> rem 0))
-           (scan-uint-delim s (fx+ i 1) n (fx- rem 1) (fx+ (fx* acc 10) (fx- b 48))))
-          (t (values -1 0))))))
+           (scan-uint-pk s (fx+ i 1) n (fx- rem 1) (fx+ (fx* acc 10) (fx- b 48))))
+          (t -1)))))
 
   ;; Lowercase ASCII slice s[i..end) directly into affine !strbuf (sb FIRST -> PWF!) with 8B u64-SWAR fast path.
   (def- ascii-lower-slice ((sb !strbuf) (s str) (i i64) (end i64)) -> str
@@ -271,7 +275,7 @@
         (SFloat tok)
         (SSym (if has-up (ascii-lower-slice (strbuf-new (fx- end p0)) tok 0 (fx- end p0)) tok)))))
 
-  ;; Classify a scanned bare atom slice s[p0..end) directly without allocating substrings for integers/bools/nil.
+  ;; Classify a scanned bare atom slice s[p0..end) directly without allocating substrings for integers/bools/nil (compact Wasm32!).
   (def- classify-atom-slice ((s str) (p0 i64) (end i64) (has-up bool)) -> SExpr
     (let ((n (fx- end p0)))
       (if (fx= n 0)
@@ -320,127 +324,140 @@
     (PFDot (acc (list SExpr)) (is-vec bool) (depth i64))
     (PFPref (tag str) (depth i64)))
 
-  ;; Self-tail-recursive SExpr parser keeping the innermost open list in registers (cur-acc, cur-vec) to avoid
-  ;; per-element PFList and stack cons allocations (mode 0=form, 1=in-list, 2=deliver val; O(1) Wasm32 stack).
-  (def- parse-loop ((mode i64) (s str) (pos i64) (n i64) (depth i64)
-                    (cur-acc (list SExpr)) (cur-vec bool) (val SExpr) (stk (list ParseFrame))) -> FeStep
-    (cond
-      ((fx= mode 1)
-       (if (fx> depth 128)
-         (StepErr (p/AM-ERR-INVALID) "expression nesting depth exceeds 128")
-         (let ((p0 (if (fx>= pos n) pos
-                     (let ((c0 (byte s pos)))
-                       (cond
-                         ((and (fx> c0 32) (not (fx= c0 59))) pos)
-                         ((fx= c0 32)
-                          (let ((p1 (fx+ pos 1)))
-                            (if (and (fx< p1 n) (let ((c1 (byte s p1))) (and (fx> c1 32) (not (fx= c1 59)))))
-                              p1
-                              (skip-ws s p1 n))))
-                         (t (skip-ws s pos n)))))))
-           (if (fx>= p0 n)
-             (StepErr (p/AM-ERR-INVALID) "unterminated list")
-             (let ((b (byte s p0))
-                   (p1 (fx+ p0 1)))
-               (cond
-                 ((fx= b 41)
-                  (parse-loop 2 s p1 n (fx- depth 1) nil nil
-                    (if cur-vec (SVec (reverse cur-acc))
-                      (if (null cur-acc) (SNil) (SList (rev-sexpr-list cur-acc)))) stk))
-                 ((fx= b 40)
-                  (parse-loop 1 s p1 n (fx+ depth 1) nil nil val (cons (PFList cur-acc cur-vec depth) stk)))
-                 ((and (fx>= b 48) (fx<= b 57))
-                  (if (and (fx< p1 n) (let ((nb (byte s p1))) (or (fx= nb 32) (fx= nb 41))))
-                    (parse-loop 1 s p1 n depth (cons (SInt (fx- b 48)) cur-acc) cur-vec val stk)
-                    (bind ((ue i64) (uv i64)) (scan-uint-delim s p1 n 16 (fx- b 48))
-                      (if (fx>= ue 0)
-                        (parse-loop 1 s ue n depth (cons (SInt uv) cur-acc) cur-vec val stk)
-                        (let* ((pk (scan-atom-end-pk s p0 n 0))
-                               (end (fxand pk 288230376151711743)))
-                          (parse-loop 1 s end n depth
-                                      (cons (classify-atom-slice s p0 end (not (fx= (fxand pk 288230376151711744) 0))) cur-acc)
-                                      cur-vec val stk))))))
-                 ((or (fx= b 34) (fx= b 39) (fx= b 96) (fx= b 44) (fx= b 124)
-                      (and (fx= b 35) (fx< p1 n) (fx= (byte s p1) 40)))
-                  (parse-loop 0 s p0 n depth nil nil val (cons (PFList cur-acc cur-vec depth) stk)))
-                 ((and (fx= b 46) (pairp cur-acc)
-                       (or (fx>= p1 n) (delim-byte? (byte s p1))))
-                  (let ((p2 (skip-ws s p1 n)))
-                    (if (or (fx>= p2 n) (fx= (byte s p2) 41))
-                      (parse-loop 1 s p1 n depth (cons (SSym ".") cur-acc) cur-vec val stk)
-                      (parse-loop 0 s p2 n depth nil nil val (cons (PFDot cur-acc cur-vec depth) stk)))))
-                 (t
-                  (let ((s1 (if (and (fx< p1 n) (let ((nb (byte s p1))) (or (fx= nb 32) (fx= nb 41)))) (sym-1byte b) "")))
-                    (if (fx> (len s1) 0)
-                      (parse-loop 1 s p1 n depth (cons (SSym s1) cur-acc) cur-vec val stk)
-                      (let* ((pk (scan-atom-end-pk s p0 n 0))
-                             (end (fxand pk 288230376151711743)))
-                        (if (fx= end p0)
-                          (StepErr (p/AM-ERR-INVALID) "unexpected character in form")
-                          (parse-loop 1 s end n depth
-                                      (cons (classify-atom-slice s p0 end (not (fx= (fxand pk 288230376151711744) 0))) cur-acc)
-                                      cur-vec val stk))))))))))))
-      ((fx= mode 0)
-       (let ((p0 (skip-ws s pos n)))
-         (cond
-           ((fx> depth 128) (StepErr (p/AM-ERR-INVALID) "expression nesting depth exceeds 128"))
-           ((fx>= p0 n) (StepErr (p/AM-ERR-INVALID) "unexpected end of input"))
-           (t
-            (let ((b (byte s p0)))
-              (cond
-                ((fx= b 40) (parse-loop 1 s (fx+ p0 1) n (fx+ depth 1) nil nil val stk))
-                ((fx= b 41) (StepErr (p/AM-ERR-INVALID) "unexpected ')'"))
-                ((and (fx= b 35) (fx< (fx+ p0 1) n) (fx= (byte s (fx+ p0 1)) 40))
-                 (parse-loop 1 s (fx+ p0 2) n (fx+ depth 1) nil t val stk))
-                ((or (fx= b 39) (fx= b 96) (fx= b 44))
-                 (if (fx>= depth 128)
-                   (StepErr (p/AM-ERR-INVALID) "expression nesting depth exceeds 128")
-                   (let* ((splice? (and (fx= b 44) (fx< (fx+ p0 1) n) (fx= (byte s (fx+ p0 1)) 64)))
-                          (tag (cond ((fx= b 39) "quote") ((fx= b 96) "quasiquote")
-                                     (splice? "unquote-splicing") (t "unquote")))
-                          (p1 (skip-ws s (fx+ p0 (if splice? 2 1)) n)))
-                     (if (or (fx>= p1 n) (fx= (byte s p1) 41))
-                       (StepErr (p/AM-ERR-INVALID) "dangling quote prefix")
-                       (parse-loop 0 s p1 n (fx+ depth 1) nil nil val (cons (PFPref tag depth) stk))))))
-                ((fx= b 34)
-                 (match (scan-str-fast s (fx+ p0 1) (fx+ p0 1) n)
-                   ((StepErr code msg) (StepErr code msg))
-                   ((StepOk po) (parse-loop 2 s (parseout-next po) n depth nil nil (parseout-expr po) stk))))
-                ((fx= b 124)
-                 (match (scan-pipe-sym s (fx+ p0 1) n nil)
-                   ((StepErr code msg) (StepErr code msg))
-                   ((StepOk po) (parse-loop 2 s (parseout-next po) n depth nil nil (parseout-expr po) stk))))
-                (t
-                 (let* ((pk (scan-atom-end-pk s p0 n 0))
-                        (end (fxand pk 288230376151711743)))
-                   (if (fx= end p0)
-                     (StepErr (p/AM-ERR-INVALID) "unexpected character in form")
-                     (parse-loop 2 s end n depth nil nil
-                                 (classify-atom-slice s p0 end (not (fx= (fxand pk 288230376151711744) 0))) stk))))))))))
-      ((null stk) (StepOk (make-parseout val pos)))
-      (t
-       (let ((rest (cdr stk)))
-         (match (car stk)
-           ((PFPref tag d0)
-            (parse-loop 2 s pos n d0 nil nil (SList (list (SSym tag) val)) rest))
-           ((PFList acc is-vec d0)
-            (parse-loop 1 s pos n d0 (cons val acc) is-vec val rest))
-           ((PFDot acc is-vec d0)
-            (let ((p2 (skip-ws s pos n)))
-              (if (and (fx< p2 n) (fx= (byte s p2) 41))
-                (if is-vec
-                  (StepErr (p/AM-ERR-INVALID) "dotted pair syntax not allowed inside vector literal")
-                  (let ((dotted-expr
-                          (match val
-                            ((SNil) (SList (reverse acc)))
-                            ((SList tail) (SList (append (reverse acc) tail)))
-                            (_ (SDotted)))))
-                    (parse-loop 2 s (fx+ p2 1) n (fx- d0 1) nil nil dotted-expr rest)))
-                (parse-loop 1 s pos n d0 (cons val (cons (SSym ".") acc)) is-vec val rest)))))))))
+  ;; Self-tail-recursive 6-GPR SExpr parser (zero TLS spills! mvd = mode(0..1) | depth<<2(2..15) | is-vec<<16):
+  ;; pops PFList directly on ')' (skipping mode-2 bounce) and emits lowercase SSym directly without classify-atom-slice.
+  (def- parse-loop ((s str) (pos i64) (mvd i64) (cur-acc (list SExpr)) (val SExpr) (stk (list ParseFrame))) -> FeStep
+    (let ((mode (fxand mvd 3))
+          (depth (fxand (fxshr mvd 2) 16383))
+          (n (len s)))
+      (cond
+        ((fx= mode 1)
+         (if (fx> depth 128)
+           (StepErr (p/AM-ERR-INVALID) "expression nesting depth exceeds 128")
+           (let ((p0 (if (fx>= pos n) pos
+                       (let ((c0 (byte s pos)))
+                         (cond
+                           ((and (fx> c0 32) (not (fx= c0 59))) pos)
+                           ((fx= c0 32)
+                            (let ((p1 (fx+ pos 1)))
+                              (if (and (fx< p1 n) (let ((c1 (byte s p1))) (and (fx> c1 32) (not (fx= c1 59)))))
+                                p1
+                                (skip-ws s p1 n))))
+                           (t (skip-ws s pos n)))))))
+             (if (fx>= p0 n)
+               (StepErr (p/AM-ERR-INVALID) "unterminated list")
+               (let ((b (byte s p0))
+                     (p1 (fx+ p0 1)))
+                 (cond
+                   ((fx= b 41)
+                    (let ((closed
+                            (cond
+                              ((not (fx= (fxand mvd 65536) 0))
+                               (SVec (reverse cur-acc)))
+                              ((null cur-acc) (SNil))
+                              (t (SList (rev-sexpr-list cur-acc))))))
+                      (if (null stk)
+                        (StepOk (make-parseout closed p1))
+                        (match (car stk)
+                          ((PFList acc is-vec d0)
+                           (parse-loop s p1 (fxor 1 (fxor (fxshl d0 2) (if is-vec 65536 0))) (cons closed acc) closed (cdr stk)))
+                          (_ (parse-loop s p1 (fxor 2 (fxshl (fx- depth 1) 2)) nil closed stk))))))
+                   ((fx= b 40)
+                    (parse-loop s p1 (fxor 1 (fxshl (fx+ depth 1) 2)) nil val
+                                (cons (PFList cur-acc (not (fx= (fxand mvd 65536) 0)) depth) stk)))
+                   ((and (fx>= b 48) (fx<= b 57))
+                    (if (and (fx< p1 n) (let ((nb (byte s p1))) (or (fx= nb 32) (fx= nb 41))))
+                      (parse-loop s p1 mvd (cons (SInt (fx- b 48)) cur-acc) val stk)
+                      (let ((upk (scan-uint-pk s p1 n 8 (fx- b 48))))
+                        (if (fx>= upk 0)
+                          (parse-loop s (fxshr upk 31) mvd (cons (SInt (fxand upk 2147483647)) cur-acc) val stk)
+                          (let* ((pk (scan-atom-end-pk s p0 n 0)) (end (fxand pk 288230376151711743)))
+                            (parse-loop s end mvd
+                                        (cons (classify-atom-slice s p0 end (not (fx= (fxand pk 288230376151711744) 0))) cur-acc)
+                                        val stk))))))
+                   ((or (fx= b 34) (fx= b 39) (fx= b 96) (fx= b 44) (fx= b 124)
+                        (and (fx= b 35) (fx< p1 n) (fx= (byte s p1) 40)))
+                    (parse-loop s p0 (fxshl depth 2) nil val
+                                (cons (PFList cur-acc (not (fx= (fxand mvd 65536) 0)) depth) stk)))
+                   ((and (fx= b 46) (pairp cur-acc) (or (fx>= p1 n) (delim-byte? (byte s p1))))
+                    (let ((p2 (skip-ws s p1 n)))
+                      (if (or (fx>= p2 n) (fx= (byte s p2) 41))
+                        (parse-loop s p1 mvd (cons (SSym ".") cur-acc) val stk)
+                        (parse-loop s p2 (fxshl depth 2) nil val
+                                    (cons (PFDot cur-acc (not (fx= (fxand mvd 65536) 0)) depth) stk)))))
+                   (t
+                    (let ((s1 (if (and (fx< p1 n) (let ((nb (byte s p1))) (or (fx= nb 32) (fx= nb 41)))) (sym-1byte b) "")))
+                      (if (fx> (len s1) 0)
+                        (parse-loop s p1 mvd (cons (SSym s1) cur-acc) val stk)
+                        (let* ((pk (scan-atom-end-pk s p0 n 0)) (end (fxand pk 288230376151711743)) (al (fx- end p0)))
+                          (cond
+                            ((fx= al 0) (StepErr (p/AM-ERR-INVALID) "unexpected character in form"))
+                            ((and (fx>= b 97) (fx<= b 122) (fx> al 1) (fx= (fxand pk 288230376151711744) 0)
+                                  (not (and (fx= al 3) (fx= b 110))) (not (and (fx= al 5) (fx= b 102))))
+                             (parse-loop s end mvd (cons (SSym (sub s p0 end)) cur-acc) val stk))
+                            (t (parse-loop s end mvd
+                                           (cons (classify-atom-slice s p0 end (not (fx= (fxand pk 288230376151711744) 0))) cur-acc)
+                                           val stk)))))))))))))
+         ((fx= mode 0)
+          (let ((p0 (skip-ws s pos n)))
+            (cond
+              ((fx> depth 128) (StepErr (p/AM-ERR-INVALID) "expression nesting depth exceeds 128"))
+              ((fx>= p0 n) (StepErr (p/AM-ERR-INVALID) "unexpected end of input"))
+              (t
+               (let ((b (byte s p0)))
+                 (cond
+                   ((fx= b 40) (parse-loop s (fx+ p0 1) (fxor 1 (fxshl (fx+ depth 1) 2)) nil val stk))
+                   ((fx= b 41) (StepErr (p/AM-ERR-INVALID) "unexpected ')'"))
+                   ((and (fx= b 35) (fx< (fx+ p0 1) n) (fx= (byte s (fx+ p0 1)) 40))
+                    (parse-loop s (fx+ p0 2) (fxor 65537 (fxshl (fx+ depth 1) 2)) nil val stk))
+                   ((or (fx= b 39) (fx= b 96) (fx= b 44))
+                    (if (fx>= depth 128)
+                      (StepErr (p/AM-ERR-INVALID) "expression nesting depth exceeds 128")
+                      (let* ((splice? (and (fx= b 44) (fx< (fx+ p0 1) n) (fx= (byte s (fx+ p0 1)) 64)))
+                             (tag (cond ((fx= b 39) "quote") ((fx= b 96) "quasiquote")
+                                        (splice? "unquote-splicing") (t "unquote")))
+                             (p1 (skip-ws s (fx+ p0 (if splice? 2 1)) n)))
+                        (if (or (fx>= p1 n) (fx= (byte s p1) 41))
+                          (StepErr (p/AM-ERR-INVALID) "dangling quote prefix")
+                          (parse-loop s p1 (fxshl (fx+ depth 1) 2) nil val (cons (PFPref tag depth) stk))))))
+                   ((fx= b 34)
+                    (match (scan-str-fast s (fx+ p0 1) (fx+ p0 1) n 0)
+                      ((StepErr code msg) (StepErr code msg))
+                      ((StepOk po) (parse-loop s (parseout-next po) (fxor 2 (fxshl depth 2)) nil (parseout-expr po) stk))))
+                   ((fx= b 124)
+                    (match (scan-pipe-sym s (fx+ p0 1) n nil)
+                      ((StepErr code msg) (StepErr code msg))
+                      ((StepOk po) (parse-loop s (parseout-next po) (fxor 2 (fxshl depth 2)) nil (parseout-expr po) stk))))
+                   (t
+                    (let* ((pk (scan-atom-end-pk s p0 n 0)) (end (fxand pk 288230376151711743)))
+                      (if (fx= end p0)
+                        (StepErr (p/AM-ERR-INVALID) "unexpected character in form")
+                        (parse-loop s end (fxor 2 (fxshl depth 2)) nil
+                                    (classify-atom-slice s p0 end (not (fx= (fxand pk 288230376151711744) 0))) stk))))))))))
+         ((null stk) (StepOk (make-parseout val pos)))
+         (t
+          (let ((rest (cdr stk)))
+            (match (car stk)
+              ((PFPref tag d0)
+               (parse-loop s pos (fxor 2 (fxshl d0 2)) nil (SList (list (SSym tag) val)) rest))
+              ((PFList acc is-vec d0)
+               (parse-loop s pos (fxor 1 (fxor (fxshl d0 2) (if is-vec 65536 0))) (cons val acc) val rest))
+              ((PFDot acc is-vec d0)
+               (let ((p2 (skip-ws s pos n)))
+                 (if (and (fx< p2 n) (fx= (byte s p2) 41))
+                   (if is-vec
+                     (StepErr (p/AM-ERR-INVALID) "dotted pair syntax not allowed inside vector literal")
+                     (let ((dotted-expr
+                             (match val
+                               ((SNil) (SList (reverse acc)))
+                               ((SList tail) (SList (append (reverse acc) tail)))
+                               (_ (SDotted)))))
+                       (parse-loop s (fx+ p2 1) (fxor 2 (fxshl (fx- d0 1) 2)) nil dotted-expr rest)))
+                   (parse-loop s pos (fxor 1 (fxor (fxshl d0 2) (if is-vec 65536 0))) (cons val (cons (SSym ".") acc)) val rest))))))))))
 
   ;; Parse one SExpr directly from Alien source text at offset pos (depth-bounded, O(1) Wasm32 stack).
   (def- parse-one ((s str) (pos i64) (n i64) (depth i64)) -> FeStep
-    (parse-loop 0 s pos n depth nil nil (SNil) nil))
+    (parse-loop s pos (fxshl depth 2) nil (SNil) nil))
 
   ;; Parse all top-level SExpr forms from s[pos..n) directly without parse-lisp / format-sexp round-tripping.
   (def- parse-top-forms ((s str) (pos i64) (n i64) (acc (list SExpr))) -> (res/Result (list SExpr) str)
@@ -450,6 +467,15 @@
         (match (parse-one s p0 n 0)
           ((StepErr _ msg) (res/Err msg))
           ((StepOk po) (parse-top-forms s (parseout-next po) n (cons (parseout-expr po) acc)))))))
+
+  ;; Parse a single function body expression inside `(def ... <body>)` at pos, deriving n=(len s) and requiring final ')'.
+  (def parse-one-body ((s str) (pos i64)) -> (? SExpr)
+    (let ((n (len s)))
+      (if (or (fx< pos 0) (fx>= pos (fx- n 1)) (not (fx= (byte s (fx- n 1)) 41)))
+        nil
+        (match (parse-loop s pos 4 nil (SNil) nil)
+          ((StepErr _ _) nil)
+          ((StepOk po) (if (fx= (skip-ws s (parseout-next po) n) (fx- n 1)) (parseout-expr po) nil))))))
 
   ;; Parse source string directly into typed SExpr list (One-Reader compatible, zero f64/BigInt pull-in).
   (def parse-source-forms ((src str)) -> (res/Result (list SExpr) str)
@@ -494,12 +520,17 @@
   (def str-starts-with? ((s str) (pre str)) -> bool
     (string-eq-at s 0 pre))
 
-  ;; Return true iff string name is present in string list xs.
+  ;; Return true iff string name is present in string list xs (eq shortcut + length/byte-0 reject + zero-equal 1-byte hit).
   (def str-in-list? ((name str) (xs (list str))) -> bool
-    (cond
-      ((null xs) nil)
-      ((equal name (car xs)) t)
-      (t (str-in-list? name (cdr xs)))))
+    (if (null xs)
+      nil
+      (let ((k (car xs)))
+        (if (or (eq k name)
+                (let ((n (len name)))
+                  (and (fx= (len k) n)
+                       (or (fx= n 0) (and (fx= (byte k 0) (byte name 0)) (or (fx= n 1) (equal k name)))))))
+          t
+          (str-in-list? name (cdr xs))))))
 
   ;; Return true iff integer x appears in integer list xs.
   (def int-in-list? ((x i64) (xs (list i64))) -> bool

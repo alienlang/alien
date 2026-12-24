@@ -51,24 +51,38 @@
           ((fx= b 92) (if (fx>= (fx+ i 1) n) -1 (scan-form-quoted src (fx+ i 2) n q)))
           (t (scan-form-quoted src (fx+ i 1) n q))))))
 
-  ;; Fast-path list scanner without pipe-symbol state tracking; returns -2 if an unquoted '|' is hit so caller falls back.
+  ;; Fast-path list scanner with 8-byte u64 SWAR delimiter skip (single shared delimiter dispatch -> compact Wasm32!).
   (def- scan-form-fast ((src str) (i i64) (n i64) (depth i64)) -> i64
     (if (fx>= i n)
       -1
-      (let ((b (byte src i)) (next (fx+ i 1)))
-        (cond
-          ((fx> b 59) (if (fx= b 124) -2 (scan-form-fast src next n depth)))
-          ((fx< b 40)
-           (if (fx= b 34)
-             (let ((after (scan-form-quoted src next n 34)))
-               (if (fx< after 0) -1 (scan-form-fast src after n depth)))
-             (scan-form-fast src next n depth)))
-          ((fx= b 40) (scan-form-fast src next n (fx+ depth 1)))
-          ((fx= b 41) (if (fx= depth 1) next (scan-form-fast src next n (fx- depth 1))))
-          ((fx= b 59)
-           (let ((nl (bytes-find-byte src next 10)))
-             (if (fx< nl 0) -1 (scan-form-fast src (fx+ nl 1) n depth))))
-          (t (scan-form-fast src next n depth))))))
+      (let ((j (if (fx<= (fx+ i 8) n)
+                 (let* ((w (bytes-u64-at src i))
+                        (l8 72340172838076673)
+                        (m8 (u64-or (u64-shl 2155905152 32) 2155905152))
+                        (xp (u64-xor (u64-and w (u64-not l8)) 2893606913523066920))
+                        (xq (u64-xor w 2459565876494606882))
+                        (xs (u64-xor w 4268070197446523707))
+                        (xi (u64-xor w 8970181431921507452))
+                        (h (u64-and (u64-or (u64-or (u64-and (u64- xp l8) (u64-not xp))
+                                                    (u64-and (u64- xq l8) (u64-not xq)))
+                                            (u64-or (u64-and (u64- xs l8) (u64-not xs))
+                                                    (u64-and (u64- xi l8) (u64-not xi)))) m8)))
+                   (if (u64= h 0) -1 (fx+ i (fxshr (i64-ctz h) 3))))
+                 i)))
+        (if (fx< j 0)
+          (scan-form-fast src (fx+ i 8) n depth)
+          (let ((b (byte src j)) (next (fx+ j 1)))
+            (cond
+              ((fx= b 40) (scan-form-fast src next n (fx+ depth 1)))
+              ((fx= b 41) (if (fx= depth 1) next (scan-form-fast src next n (fx- depth 1))))
+              ((fx= b 34)
+               (let ((after (scan-form-quoted src next n 34)))
+                 (if (fx< after 0) -1 (scan-form-fast src after n depth))))
+              ((fx= b 59)
+               (let ((nl (bytes-find-byte src next 10)))
+                 (if (fx< nl 0) -1 (scan-form-fast src (fx+ nl 1) n depth))))
+              ((fx= b 124) -2)
+              (t (scan-form-fast src next n depth))))))))
 
   ;; Scan one list to its matching close without computing FNV-1a-64 (falls back to scan-form only on unquoted '|').
   (def- scan-form-end ((src str) (i i64) (n i64) (depth i64) (state i64) (_quote-byte i64)) -> i64
@@ -140,15 +154,15 @@
   (def inc-split-forms ((src str)) -> (list TopForm)
     (split-loop src (shebang-end src) (len src) nil))
 
-  ;; Cache source identity separately from the function chunk indexed by fn-idx.
-  (struct CachedForm (form TopForm) (fn-idx i64) (fn-name str))
+  ;; Cache source identity separately from the function chunk indexed by fn-idx (`hdr` caches `(def[-] name params -> ret-ty`).
+  (struct CachedForm (form TopForm) (fn-idx i64) (fn-name str) (hdr str))
 
   ;; One module of a multi-file session: its SHA-256 and its slice of the form cache.
   (struct CachedMod (name str) (sha str) (first i64) (count i64))
 
   ;; Snapshot of the cold declarations, immutable pool prefixes and flat compiled function cache.
-  ;; `forms` and `fns` are flat vectors for O(1) indexed scan/assembly; `chunks` holds exact 8-form source spans
-  ;; (empty string = invalidated) so `stage-edits` skips 8 unchanged forms per single AVX2 `string-eq-at` call.
+  ;; `forms` and `fns` are flat vectors for O(1) indexed scan/assembly; `chunks` holds exact 4-form source spans
+  ;; (empty string = invalidated) so `stage-edits` skips 4 unchanged forms per single AVX2 `string-eq-at` call.
   (struct IncSession (env fe/FeEnv) (meta fe/MirMod) (forms (vec CachedForm)) (fns (vec bc/CompiledFn))
     (pools bc/BcPools) (pool-bytes bc/BcPoolBytes) (ambc str) (ambc-sha256 str)
     (base-const-count i64) (base-str-count i64) (mods (pvec CachedMod)) (chunks (vec str)))
@@ -160,21 +174,50 @@
   (data IncResult (IncOk (session IncSession) (ambc str) (delta-amdp str) (stats IncStats))
     (IncErr (code i64) (msg str)))
 
+  ;; Strict positive-allowlist header validator + return-type end scanner: allows only ws, balanced parens (dp==1 at p4),
+  ;; ident chars ([0-9A-Za-z_-]), and '>' strictly at p4+2; requires reader ws (SP/LF/TAB/CR) immediately after ret-ty token.
+  (def- hdr-ok-end ((s str) (i i64) (p5 i64) (n i64) (dp i64)) -> i64
+    (if (fx>= i n) -1
+      (let* ((b (byte s i))
+             (ws? (or (fx= b 32) (fx= b 10) (fx= b 9) (fx= b 13)))
+             (id? (or (fx= b 45) (fx= b 95) (and (fx>= b 48) (fx<= b 57))
+                      (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)))))
+        (cond
+          ((fx>= i p5) (cond (id? (hdr-ok-end s (fx+ i 1) p5 n dp)) (ws? i) (t -1)))
+          (id? (hdr-ok-end s (fx+ i 1) p5 n dp))
+          (ws? (if (and (fx= i (fx- p5 4)) (not (fx= dp 1))) -1 (hdr-ok-end s (fx+ i 1) p5 n dp)))
+          ((fx= b 40) (hdr-ok-end s (fx+ i 1) p5 n (fx+ dp 1)))
+          ((fx= b 41) (if (fx<= dp 1) -1 (hdr-ok-end s (fx+ i 1) p5 n (fx- dp 1))))
+          ((and (fx= b 62) (fx= i (fx- p5 2))) (hdr-ok-end s (fx+ i 1) p5 n dp))
+          (t -1)))))
+
+  ;; Extract cached literal `(def[-] name params -> ret-ty` header prefix once at cold init ("" when untyped/threaded/complex).
+  (def- cached-hdr ((raw str)) -> str
+    (let* ((n (len raw))
+           (p4 (if (and (fx>= n 10) (string-eq-at raw 0 "(def")
+                        (let ((b4 (byte raw 4))) (or (fx= b4 32) (and (fx= b4 45) (fx= (byte raw 5) 32)))))
+                 (string-find raw " -> " 5) -1))
+           (p5 (fx+ p4 4))
+           (e5 (if (and (fx> p4 0) (fx< p5 n)) (hdr-ok-end raw 0 p5 n 0) -1)))
+      (if (fx> e5 p5)
+        (let ((bp (skip-trivia raw e5 n))) (if (and (fx< bp n) (fx= (byte raw bp) 40)) (sub raw 0 e5) ""))
+        "")))
+
   ;; Fill flat affine CachedForm vector from raw forms and frontend declaration indices.
   (def- fill-cached-forms ((forms (list TopForm)) (env fe/FeEnv) (fns (list fe/MirFn)) (i i64)
                            (out (!vec CachedForm))) -> (vec CachedForm)
     (if (null forms) out
-      (let ((idx (fe/fe-form-fn-index env i)))
+      (let ((idx (fe/fe-form-fn-index env i)) (tf (car forms)))
         (if (fx< idx 0)
-          (fill-cached-forms (cdr forms) env fns (fx+ i 1) (put out i (make-cachedform (car forms) -1 "")))
+          (fill-cached-forms (cdr forms) env fns (fx+ i 1) (put out i (make-cachedform tf -1 "" "")))
           (fill-cached-forms (cdr forms) env (cdr fns) (fx+ i 1)
-            (put out i (make-cachedform (car forms) idx (fe/mirfn-name (car fns)))))))))
+            (put out i (make-cachedform tf idx (fe/mirfn-name (car fns)) (cached-hdr (topform-raw tf)))))))))
 
   ;; Pair raw forms with the frontend's actual declaration positions into an O(1)-indexed flat vector.
   (def- cache-forms ((forms (list TopForm)) (env fe/FeEnv) (fns (list fe/MirFn))) -> (vec CachedForm)
     (if (null forms)
-      (vec-make 0 (make-cachedform (make-topform 0 0 "" "") -1 ""))
-      (fill-cached-forms forms env fns 0 (vec-make (len forms) (make-cachedform (car forms) -1 "")))))
+      (vec-make 0 (make-cachedform (make-topform 0 0 "" "") -1 "" ""))
+      (fill-cached-forms forms env fns 0 (vec-make (len forms) (make-cachedform (car forms) -1 "" "")))))
 
   ;; Keep checked module metadata, not the cold MIR bodies already represented by code chunks.
   (def- mod-meta ((m fe/MirMod)) -> fe/MirMod
@@ -187,18 +230,18 @@
   (def- digest ((ambc str)) -> str
     (sub ambc (fx- (len ambc) 32) (len ambc)))
 
-  ;; Build coarse 8-form verbatim source chunks for single-source sessions (1 AVX2 string-eq-at skips 8 unchanged forms).
+  ;; Build coarse 4-form verbatim source chunks for single-source sessions (halves miss blast radius per edit!).
   (def- build-chunks-loop ((src str) (forms (vec CachedForm)) (ci i64) (nc i64) (out (!vec str))) -> (vec str)
     (if (fx>= ci nc)
       out
-      (let* ((f0 (fxshl ci 3))
+      (let* ((f0 (fxshl ci 2))
              (s0 (topform-start (cachedform-form (vec-ref forms f0))))
-             (e0 (topform-end (cachedform-form (vec-ref forms (fx+ f0 7))))))
+             (e0 (topform-end (cachedform-form (vec-ref forms (fx+ f0 3))))))
         (build-chunks-loop src forms (fx+ ci 1) nc (put out ci (sub src s0 e0))))))
 
-  ;; Build coarse 8-form chunks vector (empty for multi-file sessions or < 8 forms).
+  ;; Build coarse 4-form chunks vector (empty for multi-file sessions or < 4 forms).
   (def- build-chunks ((src str) (forms (vec CachedForm)) (is-single bool)) -> (vec str)
-    (let ((nc (if is-single (fxshr (vec-len forms) 3) 0)))
+    (let ((nc (if is-single (fxshr (vec-len forms) 2) 0)))
       (if (fx<= nc 0) (vec-make 0 "") (build-chunks-loop src forms 0 nc (vec-make nc "")))))
 
   ;; Compile from scratch for initialization, schema changes and incompatible edits.
@@ -336,10 +379,10 @@
     (let ((n (vec-len src)))
       (if (or (fx= n 0) (null ps)) src (vec-patch-loop (vec-clone-loop (vec-make n (vec-ref src 0)) src 0 n) ps))))
 
-  ;; Invalidate any 8-form chunk containing a patched form position (dst FIRST -> PWF!).
+  ;; Invalidate any 4-form chunk containing a patched form position (dst FIRST -> PWF!).
   (def- invalidate-chunks ((dst (!vec str)) (ps (list (pair i64 CachedForm))) (nc i64)) -> (vec str)
     (if (null ps) dst
-      (let ((ci (fxshr (car (car ps)) 3)))
+      (let ((ci (fxshr (car (car ps)) 2)))
         (invalidate-chunks (if (fx< ci nc) (put dst ci "") dst) (cdr ps) nc))))
 
   ;; Return updated chunks vector with touched chunks cleared (shares old vector when no chunk was touched).
@@ -354,20 +397,22 @@
                    (edit StagedEdit)) -> (res/Option StagedEdit)
     (let ((idx (cachedform-fn-idx old)))
       (if (fx< idx 0) (res/None)
-        (match (fe/fe-lower-single-def (topform-raw new) (incsession-env sess) idx)
-          ((res/Err _) (res/None))
-          ((res/Ok fn)
-           (if (not (fe/fe-init-schema-stable? (incsession-meta sess) fn)) (res/None)
-             (match (bc/bc-compile-one-fn-fast fn (stagededit-pools edit))
-               ((res/Err _) (res/None))
-               ((res/Ok fp)
-                (res/Some (make-stagededit
-                            (cons (cons pos (make-cachedform new idx (cachedform-fn-name old)))
-                                  (stagededit-form-patches edit))
-                            (cons (cons idx (car fp)) (stagededit-fn-patches edit)) (cdr fp)
-                            (cons idx (stagededit-changed edit))))))))))))
+        (let ((raw (topform-raw new)) (nm (cachedform-fn-name old)) (hdr (cachedform-hdr old)))
+          (match (fe/fe-lower-cached-body raw hdr nm (incsession-env sess) idx)
+            ((res/Err _) (res/None))
+            ((res/Ok fn)
+             (if (not (fe/fe-init-schema-stable? (incsession-meta sess) fn)) (res/None)
+               (match (bc/bc-compile-one-fn-fast fn (stagededit-pools edit))
+                 ((res/Err _) (res/None))
+                 ((res/Ok fp)
+                  (let ((nhdr (if (and (fx> (len hdr) 0) (string-eq-at raw 0 hdr)) hdr (cached-hdr raw))))
+                    (res/Some (make-stagededit
+                                (cons (cons pos (make-cachedform new idx nm nhdr))
+                                      (stagededit-form-patches edit))
+                                (cons (cons idx (car fp)) (stagededit-fn-patches edit)) (cdr fp)
+                                (cons idx (stagededit-changed edit))))))))))))))
 
-  ;; Recognize unchanged forms by coarse 8-form AVX2 chunk compare, falling back to per-form string-eq-at.
+  ;; Recognize unchanged forms by coarse 4-form AVX2 chunk compare, falling back to per-form string-eq-at.
   ;; Byte equality proves both hash and closing offset of all skipped forms without scanning trivia or parens.
   (def- stage-edits ((sess IncSession) (forms (vec CachedForm)) (chunks (vec str)) (nc i64)
                      (src str) (pos i64) (n i64) (i i64) (nf i64)
@@ -377,12 +422,12 @@
         ((fx= start n) (if (fx= i nf) (res/Some edit) (res/None)))
         ((fx= i nf) (res/None))
         (t
-         (let ((hit-len (if (and (fx= (fxand i 7) 0) (fx< (fxshr i 3) nc))
-                          (let ((cstr (vec-ref chunks (fxshr i 3))))
+         (let ((hit-len (if (and (fx= (fxand i 3) 0) (fx< (fxshr i 2) nc))
+                          (let ((cstr (vec-ref chunks (fxshr i 2))))
                             (if (and (fx> (len cstr) 0) (string-eq-at src start cstr)) (len cstr) 0))
                           0)))
            (if (fx> hit-len 0)
-             (stage-edits sess forms chunks nc src (fx+ start hit-len) n (fx+ i 8) nf edit)
+             (stage-edits sess forms chunks nc src (fx+ start hit-len) n (fx+ i 4) nf edit)
              (let* ((old (vec-ref forms i)) (raw (topform-raw (cachedform-form old))))
                (cond
                  ((string-eq-at src start raw)
@@ -449,6 +494,11 @@
     (or (fx> (bc/bcpools-const-count pools) (fx+ (fx* 2 (incsession-base-const-count sess)) 1024))
         (fx> (bc/bcpools-str-count pools) (fx+ (fx* 2 (incsession-base-str-count sess)) 1024))))
 
+  ;; Return minimum function index in non-empty changed-id list for prefix-reusing incremental assembly.
+  (def- min-changed-id ((ids (list i64)) (best i64)) -> i64
+    (if (null ids) best
+      (let ((x (car ids))) (min-changed-id (cdr ids) (if (fx< x best) x best)))))
+
   ;; Seal the new image and delta atomically, falling back if old pool baggage will not fit.
   (def- publish ((sess IncSession) (edit StagedEdit) (in ColdInput) (schema str)
                  (mods (pvec CachedMod))) -> IncResult
@@ -461,7 +511,8 @@
         (t
          (let* ((fns (vec-clone-patch (incsession-fns sess) (stagededit-fn-patches edit)))
                 (packed (bc/bc-pack-pools (incsession-pool-bytes sess) pools)))
-           (match (bc/bc-assemble meta packed fns)
+           (match (bc/bc-assemble-inc meta packed fns (incsession-ambc sess) (incsession-pool-bytes sess)
+                                      (min-changed-id ids (vec-len fns)))
              ((bc/BcErr _ _) (recompile in schema))
              ((bc/BcOk ambc)
               (let* ((new-forms (vec-clone-patch (incsession-forms sess) (stagededit-form-patches edit)))

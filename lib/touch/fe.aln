@@ -35,7 +35,7 @@
           mirmod-fns mirmod-entry-init mirmod-entry-update
           mirmod-entry-view mirmod-entry-migrate mirmod-entry-render-row
           FeResult FeOk FeErr fe-ok? fe-err? fe-ok-mir fe-err-code fe-err-msg
-          FeEnv fe-compile-env fe-form-fn-index fe-lower-single-def fe-init-schema-stable?
+          FeEnv fe-compile-env fe-form-fn-index fe-lower-single-def fe-lower-cached-body fe-init-schema-stable?
           fe-compile fe-schema-hash-hex fe-pack-layout-flags-body fe-format-diag enc-sd-types)
 
   ;; ---------------------------------------------------------------------------
@@ -1486,12 +1486,15 @@
            ((ExErr c m) (LsErr c m))
            ((ExOk me) (LsRet me stk))))))
 
-  ;; Schedule a list of argument expressions (SVec=0, and=1, or=2, call=3) onto the lowering stack.
+  ;; Schedule a list of argument expressions (SVec=0, and=1, or=2, call=3), draining leading fast args with zero LfList frames.
   (def- start-list ((kind i64) (hd str) (es (list sx/SExpr)) (env FeEnv) (locals (list str))
                     (in-tail bool) (stk (list LowFrame))) -> LowStep
     (if (null es)
       (finish-list kind hd nil env locals in-tail stk)
-      (LsEval (car es) locals nil (cons (LfList kind hd (cdr es) nil locals in-tail) stk))))
+      (let* ((pr (drain-fast-args es nil locals env)) (rem (car pr)) (acc (cdr pr)))
+        (if (null rem)
+          (finish-list kind hd (reverse acc) env locals in-tail stk)
+          (LsEval (car rem) locals nil (cons (LfList kind hd (cdr rem) acc locals in-tail) stk))))))
 
   ;; Non-recursive evaluation step for one SExpr in the Touch Pure Profile lowering machine.
   (def- lower-eval ((e sx/SExpr) (env FeEnv) (locals (list str)) (in-tail bool) (stk (list LowFrame))) -> LowStep
@@ -1639,26 +1642,10 @@
        (step-match-arm sc rem env locals in-tail (cons (make-mirmatcharm cnm tidx cid bvs m) acc) rest))
       (_ (LsErr (p/AM-ERR-INVALID) "internal: unexpected LowFrame in lower-apply"))))
 
-  ;; Inline short-list reversal for 1..4 MirExpr call argument lists before falling back to rt_b_reverse.
-  (def- rev-mir-list ((xs (list MirExpr))) -> (list MirExpr)
-    (let ((r1 (cdr xs)))
-      (if (null r1)
-        xs
-        (let ((r2 (cdr r1)))
-          (if (null r2)
-            (cons (car r1) (cons (car xs) nil))
-            (let ((r3 (cdr r2)))
-              (cond
-                ((null r3)
-                 (cons (car r2) (cons (car r1) (cons (car xs) nil))))
-                ((null (cdr r3))
-                 (cons (car r3) (cons (car r2) (cons (car r1) (cons (car xs) nil)))))
-                (t (reverse xs)))))))))
-
   ;; Lower a simple leaf SExpr (SSym or SInt) without stack traffic; returns nil if non-leaf or invalid.
   (def- try-lower-leaf ((e sx/SExpr) (locals (list str))) -> (? MirExpr)
     (match e
-      ((sx/SSym nm) (if (and (not (sx/effect-tag? nm)) (sx/str-in-list? nm locals)) (MEVar nm) nil))
+      ((sx/SSym nm) (if (and (or (fx= (len nm) 0) (not (fx= (byte nm 0) 33))) (sx/str-in-list? nm locals)) (MEVar nm) nil))
       ((sx/SInt v) (if (p/am-i-mob-in-range v) (MEInt v) nil))
       (_ nil)))
 
@@ -1689,12 +1676,18 @@
   ;; Fast inline lowering of SSym, SInt, or leaf-arg SList without allocating LowStep (returns nil on cold/error fallback).
   (def- try-lower-expr-fast ((e sx/SExpr) (locals (list str)) (env FeEnv)) -> (? MirExpr)
     (match e
-      ((sx/SSym nm) (if (and (not (sx/effect-tag? nm)) (sx/str-in-list? nm locals)) (MEVar nm) nil))
-      ((sx/SInt v) (if (p/am-i-mob-in-range v) (MEInt v) nil))
       ((sx/SList items) (try-lower-fast-list items locals env))
-      (_ nil)))
+      (_ (try-lower-leaf e locals))))
 
-  ;; Register-threaded direct self-tail-recursive lowering driver (compact single-step-dispatch Wasm32 layout).
+  ;; Drain consecutive fast-lowerable arguments in a list/call without allocating per-arg LfList frames or bouncing lower-loop.
+  (def- drain-fast-args ((rem (list sx/SExpr)) (acc (list MirExpr)) (locals (list str)) (env FeEnv))
+    -> (pair (list sx/SExpr) (list MirExpr))
+    (if (null rem) (cons nil acc)
+      (let ((m1 (try-lower-expr-fast (car rem) locals env)))
+        (if (null m1) (cons rem acc)
+          (drain-fast-args (cdr rem) (cons m1 acc) locals env)))))
+
+  ;; Register-threaded direct self-tail-recursive lowering driver with zero-frame leaf-arg draining.
   (def- lower-loop ((mode i64) (e sx/SExpr) (m MirExpr) (locals (list str)) (in-tail bool)
                     (stk (list LowFrame)) (env FeEnv)) -> ExprRes
     (cond
@@ -1711,10 +1704,11 @@
        (let ((fr (car stk)) (rest (cdr stk)))
          (match fr
            ((LfList kind hd rem acc l2 it2)
-            (let ((acc1 (cons m acc)))
-              (if (not (null rem))
-                (lower-loop 0 (car rem) m l2 nil (cons (LfList kind hd (cdr rem) acc1 l2 it2) rest) env)
-                (let ((es (rev-mir-list acc1)))
+            (let* ((pr (drain-fast-args rem (cons m acc) l2 env))
+                   (rem1 (car pr)) (acc1 (cdr pr)))
+              (if (not (null rem1))
+                (lower-loop 0 (car rem1) m l2 nil (cons (LfList kind hd (cdr rem1) acc1 l2 it2) rest) env)
+                (let ((es (reverse acc1)))
                   (if (fx= kind 3)
                     (match (lower-call hd es env l2 it2)
                       ((ExErr c msg) (ExErr c msg))
@@ -1921,6 +1915,25 @@
               ((res/Ok fn) (res/Ok fn))
               ((res/Err ep) (res/Err (cdr ep))))
             (res/Err "function signature changed")))))))
+
+  ;; Fast body-only lowering when raw preserves the cached `(def[-] name params -> ret-ty` header prefix byte-for-byte.
+  ;; Requires exact reader whitespace at hl, no ->>/|, and verified final ')' via parse-one-body; single fallback site.
+  (def fe-lower-cached-body ((raw str) (hdr str) (fn-name str) (env FeEnv) (idx i64)) -> (res/Result MirFn str)
+    (let* ((hl (len hdr))
+           (body (if (and (fx> hl 0) (fx< hl (len raw)) (string-eq-at raw 0 hdr)
+                          (let ((c (byte raw hl))) (or (fx= c 32) (fx= c 10) (fx= c 9) (fx= c 13)))
+                          (fx< (string-find raw "->>" 0) 0) (fx< (bytes-find-byte raw 0 124) 0))
+                   (sx/parse-one-body raw hl) nil))
+           (fast (if (null body) nil
+                   (match (find-env-fn env fn-name)
+                     ((res/Some old)
+                      (if (fx= (fnsig-fn-idx old) idx)
+                        (match (lower-fn (fnsig-with-body-sexpr old body) env)
+                          ((res/Ok mf) mf)
+                          ((res/Err _) nil))
+                        nil))
+                     ((res/None) nil)))))
+      (if (null fast) (fe-lower-single-def raw env idx) (res/Ok fast))))
 
   ;; Parse and expand one raw definition; an error asks the caller to use cold diagnostics.
   ;; When raw contains neither "->>" nor '|', no ->> symbol can exist and parse-source-forms already proved depth <= 128.
